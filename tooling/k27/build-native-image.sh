@@ -6,6 +6,7 @@ set -euo pipefail
 set -f
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 . "$D/tooling/kc/kc-inputs.sh"
 kc_select_line
 if [ -n "${K27_RECIPE_DIR:-}" ]; then
@@ -67,9 +68,15 @@ fi
 if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
   export PIANO_USBHOST_STACK
   DROP_DEFAULT=PianoTouch
-  if [ "${KC_NATIVE_PLACEMENT:-best-fit}" = best-fit ] &&
-     { [ -z "${KC_BUILDER:-}" ] || grep -qs KC_NATIVE_PLACEMENT "${PIANO_K27_TREE:-$D}/scripts/kc-build.py"; }; then
-    DROP_DEFAULT=
+  if [ "${KC_NATIVE_PLACEMENT:-best-fit}" = best-fit ] && [ -z "${PIANO_USBHOST_STACK_DROP+set}" ]; then
+    # An override that knows KC_NATIVE_PLACEMENT places best-fit too: the legacy tree's scripts/kc-build.py (its wrappers run
+    # it), or the KC_BUILDER file itself when no legacy tree is named.
+    placement=${PIANO_K27_TREE:+$PIANO_K27_TREE/scripts/kc-build.py}
+    placement=${placement:-${KC_BUILDER:-}}
+    if [ -z "${KC_BUILDER:-}" ] || probe_match "KC builder placement (else PianoTouch is left out)" \
+         grep -q KC_NATIVE_PLACEMENT "$placement"; then
+      DROP_DEFAULT=
+    fi
   fi
   KEPT=
   for k in $LIST; do case " ${PIANO_USBHOST_STACK_DROP-$DROP_DEFAULT} " in *" $k "*) echo "PIANO_USBHOST_STACK=1: $k left out" >&2 ;; *) KEPT="$KEPT $k" ;; esac; done

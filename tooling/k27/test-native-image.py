@@ -44,7 +44,7 @@ class ImageBuildTests(unittest.TestCase):
             kexts = k27 / 'kext'
             kexts.mkdir(parents=True)
             for name in ('build-native-image.sh', 'k27-tree.sh', 'k27-sdk-env.sh', 'k27_tree.py',
-                         'plugin-name.py', 'render-native-kexts.py'):
+                         'plugin-name.py', 'probe.sh', 'render-native-kexts.py'):
                 shutil.copyfile(HERE / name, k27 / name)
             header = repo / 'package/PianoA830/adreno830/NativeAdrenoABI.h'
             header.parent.mkdir(parents=True)
