@@ -625,9 +625,10 @@ public:
   pianotouch::MtSurface fSurface = {kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};   // the cover's, not MtHid.h's square family
   volatile uint8_t fAsked = 0;          // the report a setReport 0x01 asked about
   volatile uint32_t fGets = 0, fSets = 0, fUnknown = 0, fLogged = 0;
-  // A frame of the cover's that macOS took was the user's doing: sendMt tickles IOHIDSystem through this (PianoHidActivity.h). Its own
-  // limiter: this is a second device beside the trackpad's pointer device, which send tickles through its own.
+  // A finger that lands, lifts or moves in a frame macOS took is the user's doing: sendMt tickles IOHIDSystem through this
+  // (PianoHidActivity.h). Its own limiter: this is a second device beside the trackpad's pointer device, which send tickles through its own.
   pianohid::SystemUserActivity fActivity;
+  pianohid::ContactActivity<kMtFrameFingers> fContacts;   // sendMt's, on the serving thread
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
@@ -1445,9 +1446,10 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, O
 }
 
 // One multitouch frame to macOS (MtHid.h's report 0x02), its timestamp in ms since the device's publish epoch (24-bit,
-// wrapping ~35 min; PianoTouch's sendMt pattern, the stamp monotonic over the dtMs of an end sequence). A frame macOS took was
-// the user's doing: under the default piano-keyboard-mt=1 a touch of two or more fingers leaves by here, not by send. releaseAll's
-// end sequence leaves by here too, as Origin::driver: delivered, not counted (send).
+// wrapping ~35 min; PianoTouch's sendMt pattern, the stamp monotonic over the dtMs of an end sequence). Under the default
+// piano-keyboard-mt=1 a touch of two or more fingers leaves by here, not by send, one frame per pad report while they are down, moving
+// or not: a frame macOS took is user activity when a finger landed, lifted or moved in it (W-186, PianoHidActivity.h), as on the touch
+// screen. releaseAll's end sequence leaves by here too, as Origin::driver: delivered, not counted (send).
 void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origin)
 {
   if (!fMtHid) return;
@@ -1460,7 +1462,16 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now, Origin origi
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
-  if (rc == kIOReturnSuccess && origin == Origin::cover) fMtHid->fActivity.tickle(fMtHid);   // IOHIDSystem counts the cover trackpad's multitouch frame as user activity (ledger 25)
+  if (rc == kIOReturnSuccess && origin == Origin::cover) {
+    pianohid::ActivityContact down[kMtFrameFingers];
+    unsigned n = 0;
+    for (unsigned i = 0; i < frame.n; ++i)
+      if (frame.f[i].state == pianotouch::kMtStateStart || frame.f[i].state == pianotouch::kMtStateTouching)
+        down[n++] = {frame.f[i].id, frame.f[i].x, frame.f[i].y};
+    fMtHid->fContacts.user(down, n, kMtActivityMoveX, kMtActivityMoveY, [this] { return fMtHid->fActivity.tickle(fMtHid); });
+  } else if (rc == kIOReturnSuccess) {
+    fMtHid->fContacts.driver();
+  }
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
   if (fMtSent <= 40) {

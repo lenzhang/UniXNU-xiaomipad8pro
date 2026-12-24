@@ -219,7 +219,9 @@ PDC reference routes GPIO80 via PDC 122 → SPI 633 and GPIO95 via PDC 128 → S
   system sleep, a detach, a closing cover) still reach macOS and no longer count as user activity. Until then each display off woke
   the display again at once (pad2, step 3.1, no cover: `PMRD: requestUserActive from PianoKeyboardHID (0x100000294 | 0x100000297)
   for kIOHIDSystemActivityTickle nxEvent: 0x5230000`, 66 and 93 ms after the off) and `pmset sleepnow` never slept. A key, a touch or
-  a consumer key the cover itself sends still wakes a dark display. Test: `package/include/tests/hid_delivery_host.cpp`.
+  a consumer key the cover itself sends still wakes a dark display. Test: `package/include/tests/hid_delivery_host.cpp`. Since
+  2026-12-24 (W-186) fingers resting on the cover's trackpad do not count either: of its multitouch frames only those in which a
+  finger lands, lifts, or has gone 4.4 mm (`kMtActivityMoveX/Y`) since it last counted.
 - **System sleep** ([power.md](../power.md) §4): PianoKeyboard is in the power tree (`pianopower::join`). `setPowerState(off)`
   asks the serving thread to park (the interrupt and polled waits are both kicked, with a 900 ms acknowledgement budget), and the thread, which owns the
   bus and the pins: with `piano-keyboard-blank=1` blanks the MCU (if the display had not); masks gpio97 when its interrupt is live

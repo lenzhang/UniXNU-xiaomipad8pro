@@ -4,6 +4,7 @@
 // at most one per device per 100 ms, whatever the report rate and whichever threads deliver.
 // Built with hid_delivery_host.cpp by run-hid-activity-host.sh (ASan/UBSan); not standalone (scripts/ci/self-tests.skip).
 #include <algorithm>
+#include <initializer_list>
 #include <atomic>
 #include <mutex>
 #include <stdint.h>
@@ -179,6 +180,42 @@ static void threads()
   CHECK(gTimes.size() >= 1400 && gTimes.size() <= 1600);
 }
 
+// ContactActivity alone (hid_delivery_host.cpp has it behind the two devices that use it).
+static void contacts()
+{
+  using C = pianohid::ActivityContact;
+  pianohid::ContactActivity<2> a;
+  unsigned asked = 0;
+  bool open = true;   // what the limiter answers
+  const auto report = [&](std::initializer_list<C> c) {
+    const unsigned before = asked;
+    a.user(c.begin(), unsigned(c.size()), 10, 20, [&] { ++asked; return open; });
+    return asked - before;
+  };
+  CHECK(report({}) == 0);
+  CHECK(report({{7, 100, 100}}) == 1);
+  // each axis has its own distance, measured from where the contact last counted, not from the last report
+  CHECK(report({{7, 109, 119}}) == 0 && report({{7, 91, 81}}) == 0 && report({{7, 110, 100}}) == 1);
+  CHECK(report({{7, 101, 100}}) == 0 && report({{7, 101, 120}}) == 1);
+  // refused by the limiter: the way stays owed until a tickle goes out, also when the finger has stopped
+  open = false;
+  CHECK(report({{7, 200, 120}}) == 1 && report({{7, 200, 120}}) == 1);
+  open = true;
+  CHECK(report({{7, 200, 120}}) == 1 && report({{7, 200, 120}}) == 0);
+  // one that moves takes nothing from one that creeps: each has its own position
+  CHECK(report({{7, 200, 120}, {8, 0, 0}}) == 1);
+  CHECK(report({{7, 206, 120}, {8, 50, 0}}) == 1 && report({{7, 210, 120}, {8, 50, 0}}) == 1);
+  // the order of the contacts does not matter; one lift is one, and so is a lift with a landing in the same report
+  CHECK(report({{8, 50, 0}, {7, 210, 120}}) == 0);
+  CHECK(report({{8, 50, 0}}) == 1 && report({{8, 50, 0}}) == 0 && report({{9, 50, 0}}) == 1);
+  // more contacts than it holds: the rest are not counted, and nothing repeats
+  CHECK(report({{9, 50, 0}, {1, 0, 0}, {2, 0, 0}}) == 1 && report({{9, 50, 0}, {1, 0, 0}, {2, 0, 0}}) == 0);
+  // the driver's release ends them unasked, and the next report's contacts are new
+  const unsigned before = asked;
+  a.driver();
+  CHECK(asked == before && report({}) == 0 && report({{9, 50, 0}}) == 1);
+}
+
 int main()
 {
   taken();
@@ -188,6 +225,7 @@ int main()
   stream(240);
   stream(90);   // a cover trackpad's report rate
   threads();
+  contacts();
   if (failures) {
     fprintf(stderr, "hid_activity_host: %d failure(s)\n", failures);
     return 1;

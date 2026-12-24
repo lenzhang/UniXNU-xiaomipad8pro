@@ -487,6 +487,11 @@ inline int32_t mtCoverY(int32_t y)   // the pad's y points down, the MT surface'
   return v < pianotouch::kMtMinY ? pianotouch::kMtMinY : v > pianotouch::kMtMaxY ? pianotouch::kMtMaxY : int32_t(v);
 }
 
+// How far a finger of a multitouch frame goes before its movement counts as user activity (PianoHidActivity.h, W-186), in the frame's
+// units: 4.4 mm, the travel that still is a tap (PointerConfig::tapTravel, 150 X counts at 34 a mm; Y has 51).
+constexpr int32_t kMtActivityMoveX = 150 * (pianotouch::kMtMaxX - pianotouch::kMtMinX) / int32_t(kTouchXMax);
+constexpr int32_t kMtActivityMoveY = 225 * (pianotouch::kMtMaxY - pianotouch::kMtMinY) / int32_t(kTouchYMax);
+
 // One multitouch tracker (Pointer owns one, gated by PointerConfig::mt). Integer only, no allocation, no I/O:
 // tests/cover_mt_host.cpp runs it with the frame encoding on the host.
 class CoverMt {

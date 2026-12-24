@@ -127,5 +127,17 @@ inline unsigned screenReport(const ScreenSlot slots[kScreenSlots], uint8_t out[k
   return kScreenReportBytes;
 }
 
+// The contacts a report leaves down in macOS (tip, and not the Untouch of a cancel). Contact: an identifier and the report's x and y.
+template <class Contact>
+inline unsigned screenContacts(const uint8_t report[kScreenReportBytes], Contact out[kScreenSlots])
+{
+  unsigned n = 0;
+  for (unsigned s = 0; s < kScreenSlots; ++s) {
+    const uint8_t *p = report + 1 + s * kScreenSlotBytes;
+    if ((p[0] & (kSlotTip | kSlotUntouch)) == kSlotTip) out[n++] = Contact{p[1], p[2] | p[3] << 8, p[4] | p[5] << 8};
+  }
+  return n;
+}
+
 }  // namespace pianotouch
 #endif

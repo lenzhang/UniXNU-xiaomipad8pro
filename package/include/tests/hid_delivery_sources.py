@@ -19,7 +19,7 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parents[2]
 FUNCTIONS = (
     ('piano_touch_send_native.inc', 'PianoTouch/PianoTouch.cpp',
-     'bool PianoTouch::sendNative(const uint8_t *bytes)'),
+     'bool PianoTouch::sendNative(const uint8_t *bytes, const NativeSource &source)'),
     ('piano_keyboard_send.inc', 'PianoKeyboard/PianoKeyboard.cpp',
      'IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length, Origin origin)'),
     # The cover trackpad's multitouch frames (piano-keyboard-mt=1): the second device a trackpad touch leaves by.

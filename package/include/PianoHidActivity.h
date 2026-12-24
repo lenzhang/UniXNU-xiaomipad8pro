@@ -16,8 +16,14 @@
 // of two or more fingers leaves by them, through the multitouch device) and PianoDwc3.cpp hidSend (the debug-HID pointer). At most
 // one tickle per device per kMinGapNs: a touch stream runs at 120-240 Hz. The cover trackpad is two devices, a pointer device and a
 // multitouch one, each with its own gap: nothing is shared between send and sendMt.
-// Every taken report tickles, whatever it carries: the release reports of releaseAll (a blank, a detach, a closed cover, a system
-// sleep) included.
+// What counts (W-186): what the user does, never what a driver does or what merely lasts.
+//   - A report a driver made (a cancel, a release: PianoKeyboard's Origin::driver, PianoTouch's NativeOrigin::driver) never tickles.
+//   - The touch screen and the cover's multitouch device report every contact in every frame, so a taken report says nothing by itself:
+//     ContactActivity below counts a new contact, a lift, and a contact that moved. A finger that rests counts once, when it lands.
+//     Until 2026-12-24 every such frame tickled (one per kMinGapNs), and a tickle between a sleep request and the display-off cancel
+//     (37 to 75 ms) puts the kernel back to full wake: the power button with a finger on the glass did not sleep
+//     (host-checks/20261217-display/rea-1222/REA-touch-sleep-no-sleep-1224.md).
+//   - A key, a button and a pointer movement are reported when they happen, so a report of theirs is the user's doing as it is.
 // Not reached by this: the level-2 panel devices (PianoTouch.cpp sendBytes and sendMt).
 // The report forms do not change. Host tests: package/include/tests/hid_activity_host.cpp (this class) and hid_delivery_host.cpp
 // (the four delivery points, each compiled out of its kext's own source).
@@ -39,8 +45,8 @@ class UserActivity {
   UserActivity(TickleFn tickle, ClockFn clock) : tickle_(tickle), clock_(clock) {}
 
   // After handleReport returned kIOReturnSuccess. The first report of a device always tickles, then one per kMinGapNs: whichever of
-  // the device's threads claims the gap tickles, the others inside it do nothing.
-  void tickle(void *sender)
+  // the device's threads claims the gap tickles, the others inside it do nothing. True: this call told IOHIDSystem.
+  bool tickle(void *sender)
   {
     const uint64_t now = clock_();
     uint64_t next = __atomic_load_n(&nextNs_, __ATOMIC_RELAXED);
@@ -48,9 +54,10 @@ class UserActivity {
       if (__atomic_compare_exchange_n(&nextNs_, &next, now + kMinGapNs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         __atomic_add_fetch(&sent_, 1, __ATOMIC_RELAXED);
         tickle_(kNullEvent, sender);
-        return;
+        return true;
       }
     }
+    return false;
   }
   uint32_t sent() const { return __atomic_load_n(&sent_, __ATOMIC_RELAXED); }
 
@@ -59,6 +66,72 @@ class UserActivity {
   ClockFn clock_;
   uint64_t nextNs_ = 0;   // the earliest time of the next tickle
   uint32_t sent_ = 0;
+};
+
+// Which reports of a device that sends all its contacts in every frame are the user's doing. It holds the contacts macOS has (those of
+// the last report it took), each with the position at which it last counted: where it landed, or where it was at the last tickle its
+// own movement gave. So a slow drag counts each time it has gone the distance, however little it moves per frame, and the wobble of a
+// resting finger never adds up. A landing or a lift inside the limiter's gap is covered by the tickle at most kMinGapNs before it; a
+// movement inside it stays owed, and a later report gives it. The caller serialises the calls (one device, one delivery thread or lock).
+struct ActivityContact {
+  uint8_t id;      // the device's own contact identifier
+  int32_t x, y;    // the report's units
+};
+template <unsigned Contacts>
+class ContactActivity {
+ public:
+  // A report of the user's that macOS took: c[0..n) are the contacts down in it. A contact counts as moved once either axis is moveX or
+  // moveY (the report's units) away from where it last counted. tickle: UserActivity's, true when it told IOHIDSystem.
+  template <class Tickle>
+  void user(const ActivityContact *c, unsigned n, int32_t moveX, int32_t moveY, const Tickle &tickle)
+  {
+    bool acted = false, moved[Contacts] = {};
+    for (unsigned i = 0; i < Contacts; ++i) {
+      Held &h = held_[i];
+      if (!h.down) continue;
+      const ActivityContact *now = find(c, n, h.at.id);
+      if (!now) {
+        h.down = false;
+        acted = true;
+      } else if (far(now->x, h.at.x, moveX) || far(now->y, h.at.y, moveY)) {
+        moved[i] = acted = true;
+      }
+    }
+    for (unsigned k = 0; k < n; ++k) acted |= land(c[k]);
+    if (!acted || !tickle()) return;
+    for (unsigned i = 0; i < Contacts; ++i)
+      if (moved[i]) held_[i].at = *find(c, n, held_[i].at.id);
+  }
+  // A report the driver made and macOS took (a cancel, a release): it ends every contact, and nobody did anything.
+  void driver()
+  {
+    for (Held &h : held_) h.down = false;
+  }
+
+ private:
+  struct Held {
+    bool down = false;
+    ActivityContact at = {};
+  } held_[Contacts];
+
+  static bool far(int32_t a, int32_t b, int32_t move) { return a - b >= move || b - a >= move; }
+  static const ActivityContact *find(const ActivityContact *c, unsigned n, uint8_t id)
+  {
+    for (unsigned k = 0; k < n; ++k)
+      if (c[k].id == id) return &c[k];
+    return nullptr;
+  }
+  // True: a contact macOS did not have.
+  bool land(const ActivityContact &c)
+  {
+    Held *free = nullptr;
+    for (Held &h : held_) {
+      if (h.down && h.at.id == c.id) return false;
+      if (!h.down && !free) free = &h;
+    }
+    if (free) *free = Held{true, c};
+    return free != nullptr;
+  }
 };
 
 }  // namespace pianohid

@@ -8,6 +8,9 @@
 // clock, a counting tickle. The model's device holds the real limiter the kext's device holds; a multitouch frame and its builder
 // are the kexts' own (Wn8030Piano.h, MtHid.h).
 //   a report macOS took tickles once: the device is the sender, the type NX_NULLEVENT;
+//   the touch screen and the cover's multitouch device report resting fingers too: only a finger that lands, lifts or moves tickles, a
+//   resting one never does, and neither does a cancel or a release of the driver's own (W-186; the touch screen's through its own
+//   router and delivery, TouchNative.h);
 //   a report macOS refused, a missing device or a report that could not be built never tickles;
 //   a second report inside 100 ms does not tickle, one after it does; another device's report follows its own gap;
 //   the cover trackpad's multitouch frames count through the multitouch device, whose limiter is its own beside the pointer's;
@@ -19,10 +22,12 @@
 #include <stdio.h>
 #include <cstring>
 #include <initializer_list>
+#include <utility>
 #include "PianoHidActivity.h"
 #include "HidDescriptors.h"
 #include "Wn8030Piano.h"
 #include "CoverPower.h"
+#include "../../PianoTouch/TouchNative.h"
 #include "../../PianoBacklight/PianoBacklightClient.h"
 
 static int failures;
@@ -70,6 +75,7 @@ struct IOBufferMemoryDescriptor {
 // A virtual IOHIDDevice as the three functions see it: the kext's device class with its activity limiter, and handleReport.
 struct FakeHid {
   pianohid::UserActivity fActivity{countTickle, clockNs};
+  pianohid::ContactActivity<10> fContacts;   // the contacts of a device that reports them all (the kexts size theirs)
   IOReturn answer = kIOReturnSuccess;        // what handleReport returns
   unsigned reports = 0;                      // how many reports it had
   IOReturn handleReport(IOBufferMemoryDescriptor *) { ++reports; return answer; }
@@ -82,14 +88,16 @@ static struct { unsigned calls; void note() { ++calls; } } gGpuBoost;
 template <class... A> static void note(const char *, A...) {}
 
 // ----------------------------------------------------------------------------------------------------------------- PianoTouch.cpp
-constexpr unsigned kScreenReportBytes = 61;   // TouchScreenHid.h: report ID 1 and ten finger slots
+namespace touch {
+using namespace pianotouch;   // as the kext's source has it
 using PianoTouchScreen = FakeHid;
 struct PianoTouch {
   PianoTouchScreen *fScreen = nullptr;
   uint32_t fNativeDropped = 0, fNativeSent = 0, fNativeErrors = 0;
-  bool sendNative(const uint8_t *bytes);
+  bool sendNative(const uint8_t *bytes, const NativeSource &source);
 };
 #include PIANO_HID_DELIVERY_TOUCH
+}  // namespace touch
 
 // ------------------------------------------------------------------------------------------------------------- PianoKeyboard.cpp
 using namespace pianokeyboard;   // as the kext's source has it: send's parameter is Kind, unqualified
@@ -154,43 +162,196 @@ static void reset()
   gLastType = -1;
 }
 
+// The touch screen as PianoTouch's frame thread runs it: TouchNative.h's router, its delivery, the kext's own sendNative. Contacts are
+// {track, palm, desktop x, y, panel x, y}; a frame every 8 ms, as the panel's and the injection's.
+struct TouchRig {
+  static constexpr int32_t kW = pianotouch::kPanelW, kH = pianotouch::kPanelH;
+  touch::PianoTouch driver;
+  FakeHid screen;
+  pianotouch::NativeRouter router;
+  pianotouch::NativeDelivery delivery;
+  TouchRig() { driver.fScreen = &screen; }
+  void deliver(const pianotouch::NativeOut &o)
+  {
+    delivery.submit(o, [&](const uint8_t *bytes, const pianotouch::NativeSource &source) { return driver.sendNative(bytes, source); });
+  }
+  static pianotouch::NativeContact at(uint8_t track, int32_t x, int32_t y, bool palm = false) { return {track, palm, x, y, x, y}; }
+  // How many tickles this frame gave.
+  unsigned frame(std::initializer_list<pianotouch::NativeContact> c)
+  {
+    advance(8);
+    const unsigned before = gTickles;
+    pianotouch::NativeOut o;
+    pianotouch::nativeUpdate(router, c.begin(), unsigned(c.size()), kW, kH, kW, kH, o);
+    deliver(o);
+    return gTickles - before;
+  }
+  unsigned cancel()
+  {
+    const unsigned before = gTickles;
+    pianotouch::NativeOut o;
+    pianotouch::nativeCancel(router, o);
+    deliver(o);
+    return gTickles - before;
+  }
+};
+
 static void touchScreen()
 {
+  using namespace pianotouch;
   reset();
-  PianoTouch driver;
+  const NativeSource finger{NativeOrigin::finger, screenScale(kActivityMovePx, kPanelW), screenScale(kActivityMovePx, kPanelH)};
+  const auto touching = [](int32_t x, int32_t y, uint8_t (&report)[kScreenReportBytes]) {
+    ScreenSlot slots[kScreenSlots] = {};
+    slots[0] = {uint8_t(kSlotTip | kSlotInRange | kSlotValid), 1, screenScale(x, kPanelW), screenScale(y, kPanelH)};
+    screenReport(slots, report);
+  };
+  touch::PianoTouch driver;
   uint8_t report[kScreenReportBytes] = {};
+  touching(100, 500, report);
   // no screen published: nothing delivered, nothing tickled
-  CHECK(driver.sendNative(report) == false && gTickles == 0 && driver.fNativeSent == 0);
-  PianoTouchScreen screen;
+  CHECK(driver.sendNative(report, finger) == false && gTickles == 0 && driver.fNativeSent == 0);
+  FakeHid screen;
   driver.fScreen = &screen;
-  // macOS took it: once, the screen as the sender, NX_NULLEVENT as the type; the counters as before
-  CHECK(driver.sendNative(report) == true);
+  // macOS took the landing: once, the screen as the sender, NX_NULLEVENT as the type; the counters as before
+  CHECK(driver.sendNative(report, finger) == true);
   CHECK(gTickles == 1 && gLastSender == &screen && gLastType == 0);
   CHECK(screen.reports == 1 && driver.fNativeSent == 1 && driver.fNativeDropped == 0 && driver.fNativeErrors == 0);
-  // a stream at 250 Hz: the frames at 4 ms ... 96 ms do not tickle again
+  // a drag at 250 Hz, 20 px a frame: the frames at 4 ms ... 96 ms do not tickle again
   for (unsigned i = 1; i < 25; ++i) {
     advance(4);
-    CHECK(driver.sendNative(report) == true);
+    touching(100 + int32_t(i) * 20, 500, report);
+    CHECK(driver.sendNative(report, finger) == true);
   }
   CHECK(screen.reports == 25 && gTickles == 1);
   // the frame at 100 ms does
   advance(4);
-  CHECK(driver.sendNative(report) == true && gTickles == 2);
+  touching(600, 500, report);
+  CHECK(driver.sendNative(report, finger) == true && gTickles == 2);
   // macOS has the screen offline: dropped and counted as an error, never a tickle, however long since the last
   screen.answer = kIOReturnOffline;
   advance(1000);
-  CHECK(driver.sendNative(report) == false);
+  touching(800, 500, report);
+  CHECK(driver.sendNative(report, finger) == false);
   CHECK(gTickles == 2 && driver.fNativeDropped == 1 && driver.fNativeErrors == 1);
   // another refusal
   screen.answer = kIOReturnNotReady;
-  CHECK(driver.sendNative(report) == false && gTickles == 2 && driver.fNativeDropped == 1 && driver.fNativeErrors == 2);
+  CHECK(driver.sendNative(report, finger) == false && gTickles == 2 && driver.fNativeDropped == 1 && driver.fNativeErrors == 2);
   // the report could not be built: handleReport is never reached
   screen.answer = kIOReturnSuccess;
   gNoMemory = true;
-  CHECK(driver.sendNative(report) == false && gTickles == 2 && screen.reports == 28 && driver.fNativeErrors == 3);
+  CHECK(driver.sendNative(report, finger) == false && gTickles == 2 && screen.reports == 28 && driver.fNativeErrors == 3);
   gNoMemory = false;
-  // taken again: the gap is long over, so at once
-  CHECK(driver.sendNative(report) == true && gTickles == 3 && gLastSender == &screen);
+  // taken again: the way since the last tickle still counts, and the gap is long over, so at once
+  CHECK(driver.sendNative(report, finger) == true && gTickles == 3 && gLastSender == &screen);
+}
+
+// W-186: what a finger does on the glass counts, a finger that rests does not, and nothing the driver does.
+static void touchScreenActivity()
+{
+  using namespace pianotouch;
+  constexpr int32_t kMove = kActivityMovePx;
+  // A finger resting for ten minutes with a wobble inside the threshold (the widest hold recorded ended 52 px away): its landing, no
+  // more, though macOS has a report of every frame. Then the lift: one.
+  {
+    reset();
+    TouchRig rig;
+    CHECK(rig.frame({rig.at(1, 1000, 1000)}) == 1);
+    unsigned tickles = 0;
+    for (unsigned i = 0; i < 75000; ++i) tickles += rig.frame({rig.at(1, 1000 + int32_t(i * 7 % 105) - 52, 1000 - int32_t(i * 11 % 105) + 52)});
+    CHECK(tickles == 0 && rig.screen.reports == 75001);
+    CHECK(rig.frame({}) == 1 && rig.frame({}) == 0 && rig.screen.reports == 75002);
+  }
+  // Either axis, either way: one pixel short of the threshold nothing, at it one; and from there it counts anew.
+  for (const auto &[dx, dy] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+    reset();
+    TouchRig rig;
+    rig.frame({rig.at(1, 1000, 1000)});
+    advance(1000);
+    CHECK(rig.frame({rig.at(1, 1000 + dx * (kMove - 2), 1000 + dy * (kMove - 2))}) == 0);
+    CHECK(rig.frame({rig.at(1, 1000 + dx * (kMove + 1), 1000 + dy * (kMove + 1))}) == 1);
+    advance(1000);
+    CHECK(rig.frame({rig.at(1, 1000 + dx * (2 * kMove - 1), 1000 + dy * (2 * kMove - 1))}) == 0);
+    CHECK(rig.frame({rig.at(1, 1000 + dx * (2 * kMove + 2), 1000 + dy * (2 * kMove + 2))}) == 1);
+  }
+  // A slow drag: one pixel every 10 frames (12.5 px/s), 640 px in 51 s. No frame moves far, the way adds up: a tickle per threshold.
+  {
+    reset();
+    TouchRig rig;
+    rig.frame({rig.at(1, 1000, 1000)});
+    unsigned tickles = 0;
+    for (int32_t i = 1; i <= 6400; ++i) tickles += rig.frame({rig.at(1, 1000 + i / 10, 1000)});
+    CHECK(tickles >= 640 / (kMove + 1) && tickles <= 640 / kMove);
+    // it stops: nothing more
+    tickles = 0;
+    for (unsigned i = 0; i < 1000; ++i) tickles += rig.frame({rig.at(1, 1640, 1000)});
+    CHECK(tickles == 0);
+  }
+  // A movement inside the limiter's 100 ms stays owed: a finger that lands, goes 200 px in one frame and rests tickles once more, at
+  // the end of the gap, and then never.
+  {
+    reset();
+    TouchRig rig;
+    CHECK(rig.frame({rig.at(1, 1000, 1000)}) == 1);
+    unsigned tickles = 0, at = 0;
+    for (unsigned i = 1; i <= 200; ++i)
+      if (rig.frame({rig.at(1, 1200, 1000)})) { ++tickles; at = i; }
+    CHECK(tickles == 1 && at == 13);   // 104 ms
+  }
+  // Two fingers, one resting, one moving: the moving one's movement counts, the resting one adds nothing; when the mover rests too,
+  // nothing; its lift counts and leaves the resting one silent.
+  {
+    reset();
+    TouchRig rig;
+    CHECK(rig.frame({rig.at(1, 500, 500)}) == 1);
+    advance(1000);
+    CHECK(rig.frame({rig.at(1, 500, 500), rig.at(2, 1000, 1000)}) == 1);
+    unsigned tickles = 0;
+    for (int32_t i = 1; i <= 500; ++i) tickles += rig.frame({rig.at(1, 500 + i % 3, 500), rig.at(2, 1000 + 2 * i, 1000)});
+    CHECK(tickles == 1000 / (kMove + 2) || tickles == 1000 / kMove);
+    tickles = 0;
+    for (unsigned i = 0; i < 500; ++i) tickles += rig.frame({rig.at(1, 500, 500), rig.at(2, 2000, 1000)});
+    CHECK(tickles == 0);
+    CHECK(rig.frame({rig.at(1, 500, 500)}) == 1);
+    for (unsigned i = 0; i < 500; ++i) tickles += rig.frame({rig.at(1, 500, 500)});
+    CHECK(tickles == 0);
+  }
+  // The driver's own cancel (the display off, a system sleep, frames lost) with two fingers down, seconds after the last tickle: two
+  // reports delivered, none counted; and a finger that lands afterwards is a new one.
+  {
+    reset();
+    TouchRig rig;
+    rig.frame({rig.at(1, 500, 500), rig.at(2, 1000, 1000)});
+    advance(5000);
+    const unsigned reports = rig.screen.reports;
+    CHECK(rig.cancel() == 0 && rig.screen.reports == reports + 2);
+    advance(5000);
+    CHECK(rig.frame({rig.at(3, 500, 500)}) == 1);
+    // a finger that turns palm: the router cancels every touch, nobody did anything
+    advance(5000);
+    CHECK(rig.frame({rig.at(3, 500, 500, true)}) == 0 && rig.screen.reports == reports + 5);
+  }
+  // The touch-sleep row (two fingers held from an injected script; the display goes off 2.5 s later): of its 313 frames only the
+  // first tickles, so none falls between the sleep request and the cancel, and the cancel is none.
+  {
+    reset();
+    TouchRig rig;
+    unsigned later = 0;
+    CHECK(rig.frame({rig.at(1, 1400, 1068), rig.at(2, 1800, 1068)}) == 1);
+    for (unsigned i = 1; i < 313; ++i) later += rig.frame({rig.at(1, 1400, 1068), rig.at(2, 1800, 1068)});
+    CHECK(later == 0 && rig.cancel() == 0 && gTickles == 1);
+  }
+  // A cancel macOS refused is given again by NativeDelivery as a release: the driver's too.
+  {
+    reset();
+    TouchRig rig;
+    rig.frame({rig.at(1, 500, 500)});
+    advance(5000);
+    rig.screen.answer = kIOReturnOffline;
+    CHECK(rig.cancel() == 0 && rig.delivery.retry);
+    rig.screen.answer = kIOReturnSuccess;
+    CHECK(rig.frame({}) == 0 && !rig.delivery.retry && gTickles == 1);
+  }
 }
 
 static void coverKeyboard()
@@ -245,13 +406,14 @@ static void coverKeyboard()
 }
 
 // A frame of the cover trackpad's multitouch route as CoverMt hands it to sendMt: two fingers touching (a scroll), the button's bit.
-static pianokeyboard::CoverMtFrame twoFingers()
+// by: how far both have gone up.
+static pianokeyboard::CoverMtFrame twoFingers(int32_t by = 0)
 {
   pianokeyboard::CoverMtFrame frame = {};
   for (unsigned i = 0; i < 2; ++i) {
     frame.f[i].id = uint8_t(i + 1);
     frame.f[i].x = i ? pianotouch::kMtMaxX : pianotouch::kMtMinX;
-    frame.f[i].y = i ? pianotouch::kMtMaxY : pianotouch::kMtMinY;
+    frame.f[i].y = (i ? 0 : pianotouch::kMtMinY) + by;
     frame.f[i].type = uint8_t(pianotouch::kMtTypeIndex + i);
     frame.f[i].state = pianotouch::kMtStateTouching;
   }
@@ -269,7 +431,13 @@ static void coverTrackpadMultitouch()
   reset();
   gNowMs = 5000;
   PianoKeyboard driver;
-  const pianokeyboard::CoverMtFrame frame = twoFingers();
+  // a scroll: every frame is further up, by enough to count (kMtActivityMoveY) from one frame to the next
+  int32_t by = 0;
+  pianokeyboard::CoverMtFrame frame = twoFingers();
+  const auto scroll = [&] {
+    by = by ? 0 : pianokeyboard::kMtActivityMoveY;
+    frame = twoFingers(by);
+  };
   const uint8_t pointer[7] = {};
   // no multitouch device (piano-keyboard-mt=0, or it failed to publish): nothing delivered, nothing tickled
   driver.sendMt(frame, gNowMs);
@@ -288,16 +456,19 @@ static void coverTrackpadMultitouch()
   // a two-finger scroll at the pad's rate (a frame every 8 ms): the frames at 8 ms ... 96 ms do not tickle again
   for (unsigned i = 0; i < 12; ++i) {
     advanceMs(8);
+    scroll();
     driver.sendMt(frame, gNowMs);
   }
   CHECK(mt.reports == 13 && driver.fMtSent == 13 && gTickles == 1);
   // the frame at 104 ms does
   advanceMs(8);
+  scroll();
   driver.sendMt(frame, gNowMs);
   CHECK(gTickles == 2 && gLastSender == &mt && mt.reports == 14);
   // macOS has the device offline: taken as refused, counted as an error, never a tickle, however long since the last
   mt.answer = kIOReturnOffline;
   advanceMs(1000);
+  scroll();
   driver.sendMt(frame, gNowMs);
   CHECK(gTickles == 2 && mt.reports == 15 && driver.fMtSent == 15 && driver.fMtErrors == 1);
   // another refusal
@@ -326,15 +497,38 @@ static void coverTrackpadMultitouch()
   CHECK(gTickles == 4 && gLastSender == &pad && pad.reports == 1 && keys.reports == 0);
   // at 1128 ms neither gap is over: the multitouch device's runs from 1104 ms, the pointer device's from 1120 ms
   advanceMs(8);
+  scroll();
   driver.sendMt(frame, gNowMs);
   driver.send(Kind::touchpad, pointer, sizeof pointer);
   CHECK(gTickles == 4 && mt.reports == 19 && pad.reports == 2);
   // at 1220 ms both gaps are over (1204 and 1220): each device tickles
   advanceMs(92);
+  scroll();
   driver.sendMt(frame, gNowMs);
   CHECK(gTickles == 5 && gLastSender == &mt);
   driver.send(Kind::touchpad, pointer, sizeof pointer);
   CHECK(gTickles == 6 && gLastSender == &pad && mt.reports == 20 && pad.reports == 3);
+  // W-186, the touch screen's rule: two fingers resting on the pad are a frame each 8 ms and count no more (a wobble under the
+  // threshold included); moved past it: once; lifted: once, and the gone and empty frames after the lift are nobody's.
+  const uint32_t rest = gTickles;
+  for (unsigned i = 0; i < 1000; ++i) {
+    advanceMs(8);
+    driver.sendMt(twoFingers(by + (i % 2 ? pianokeyboard::kMtActivityMoveY - 1 : 0)), gNowMs);
+  }
+  CHECK(gTickles == rest && mt.reports == 1020);
+  advanceMs(8);
+  driver.sendMt(twoFingers(by + pianokeyboard::kMtActivityMoveY), gNowMs);
+  CHECK(gTickles == rest + 1);
+  advanceMs(1000);
+  pianokeyboard::CoverMtFrame end = twoFingers(by);
+  for (auto &f : end.f) f.state = pianotouch::kMtStateLift;
+  driver.sendMt(end, gNowMs);
+  CHECK(gTickles == rest + 2);
+  advanceMs(1000);
+  for (auto &f : end.f) f.state = pianotouch::kMtStateGone;
+  driver.sendMt(end, gNowMs);
+  driver.sendMt(empty, gNowMs);
+  CHECK(gTickles == rest + 2);
 }
 
 // ------------------------------------------------------------------------------------------------------------------- the power changes
@@ -553,6 +747,7 @@ static void usbPointer()
 int main()
 {
   touchScreen();
+  touchScreenActivity();
   coverKeyboard();
   coverTrackpadMultitouch();
   coverPowerChanges();

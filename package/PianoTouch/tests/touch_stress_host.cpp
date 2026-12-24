@@ -474,8 +474,10 @@ void testTimeAndReleaseRetry()
   NativeDelivery delivery;
   unsigned failures = 0;
   bool touched = false;
-  auto sendNative = [&](const uint8_t *report) {
+  std::vector<NativeOrigin> origins;   // of the reports taken: the finger's frame, then the driver's cancel and release
+  auto sendNative = [&](const uint8_t *report, const NativeSource &source) {
     if (failures) { --failures; return false; }
+    origins.push_back(source.origin);
     CHECK(report[2] == 1);
     touched = report[1] & kSlotTip;
     return true;
@@ -488,6 +490,7 @@ void testTimeAndReleaseRetry()
   delivery.submit(nd, sendNative);
   CHECK(delivery.retry && touched);
   CHECK(delivery.flush(sendNative) && !delivery.retry && !touched);
+  CHECK(origins == (std::vector<NativeOrigin>{NativeOrigin::finger, NativeOrigin::driver}));
 
   TrackConfig cfg;
   cfg.palmLingerMs = 10;
