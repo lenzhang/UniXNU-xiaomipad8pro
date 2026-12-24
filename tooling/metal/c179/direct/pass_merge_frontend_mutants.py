@@ -9,7 +9,8 @@
 Each mutant drops one rule that keeps the boundary between two render encoders (the adjacency and
 fence-wait checks of endRenderEncoder:link: and the attachment-read checks that end an open pass before
 a replay reads its attachments' storage) or adds a boundary the Maps frame must not have, and the
-worker's drain before a CPU task, which a pattern fill after a direct indexed draw relies on. Source files are relative to tooling/metal/c179/direct. The
+worker's drain before a CPU task, which a pattern fill after a direct indexed draw relies on. The last three
+break the display hold rule of commitAndWaitUntilSubmitted (W-180). Source files are relative to tooling/metal/c179/direct. The
 named bundle host case must fail against every mutant. A mutant whose text is not found exactly once
 is an error, so a refactor cannot silently empty the list.
 """
@@ -44,6 +45,15 @@ MUTANTS = [
      "        [self.commandBuffer trackRange:range write:true];\n"
      "        readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n",
      "        [self.commandBuffer trackRange:range write:true];\n", CASE),
+    ("a client asks for a display hold at every submit", C,
+     "if (!_displayHold && !gDirectHoldNotPrivileged.load(std::memory_order_relaxed)) {",
+     "if (!_displayHold) {", "dm-196-refused-display-hold"),
+    ("any refused display hold ends the requests", C,
+     "else if (status == kIOReturnNotPrivileged)",
+     "else", "dm-196-refused-display-hold"),
+    ("a submit without a display hold does not wait", C,
+     "            waitForSubmission = _displayHold == 0;\n",
+     "            waitForSubmission = false;\n", "dm-33-submit-wait-queue-gating"),
 ]
 
 
