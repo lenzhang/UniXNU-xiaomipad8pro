@@ -28,10 +28,11 @@ probe_answer() {
   local _probe_target=$1 _probe_title=$2
   shift 3
   probe_output _probe_got "$_probe_title" "$@"
-  case "|$_probe_words|" in
-    *"|$_probe_got|"*) printf -v "$_probe_target" '%s' "$_probe_got" ;;
-    *) probe_failed "$_probe_title" "answer \"$_probe_got\" is none of $_probe_words, from: $*" ;;
+  case "$_probe_got:|$_probe_words|" in
+    *"|"*":|"*) ;;   # not one word
+    *"|$_probe_got|"*) printf -v "$_probe_target" '%s' "$_probe_got"; return 0 ;;
   esac
+  probe_failed "$_probe_title" "answer \"$_probe_got\" is none of $_probe_words, from: $*"
 }
 
 # probe_match NAME COMMAND...: for tools that answer with their exit status, 0 yes and 1 no (grep, git apply --check); any other
