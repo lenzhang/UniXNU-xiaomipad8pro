@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MIT
+// A continue leaves two nested switches. Mesa 9232a22c366: the code after the
+// inner switch must be skipped, and must still run after a plain break.
+#version 450
+layout(local_size_x = 4, local_size_y = 64) in;
+layout(std430, binding = 0) readonly buffer In { uint v[8]; } a;
+layout(std430, binding = 1) writeonly buffer Out { uint v[2]; } r;
+
+void main() {
+  uint x = 0u, y = 0u;
+  for (uint i = 0u; i < 4u; y += x, ++i) {
+    switch (a.v[i]) {
+    case 0u:
+      if (a.v[4] == i) break;
+      switch (a.v[5]) {
+      case 0u:
+        if (a.v[6] == i) break;
+        if (a.v[7] == i) continue;
+        x += 1u;
+        break;
+      default:
+        x += 2u;
+        break;
+      }
+      x += 100u;
+      break;
+    default:
+      x += 1000u;
+      break;
+    }
+    x += 10000u;
+  }
+  r.v[0] = x;
+  r.v[1] = y;
+}

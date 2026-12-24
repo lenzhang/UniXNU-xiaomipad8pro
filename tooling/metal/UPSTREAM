@@ -122,6 +122,9 @@ Mesa (MIT): https://github.com/Droid-VM/mesa cecc0e96d7193c72356a31abb0cc589e4fc
   df84ca3e695f, 3fb7bed416d3, d1ceff6dccc9 (icsel_eqz case only), df4ac9017f82, 2790a65528c4, d0a176967a7c, 4c26c74aa490,
   944d5eccf884, fb38354364de, 9fe3d908e7f0, f8f832edda3c and 9e285a37f995, each three-way rebased onto that base with the
   full upstream object ID in its header. The Turnip ICD build does not take this series.
+  0023..0038 (MIT, also src/compiler/nir and src/compiler/spirv, same rules): 471d48f8195a, d1f184ac6c13,
+  4bc7286d17ee, e775390f214f, 69e0bf9e5177, 327109ecb420, 2755d64a645b, 87afb02bc7e5, 5a9db0be64e0, 8511f446715c,
+  1de349c3df97, 9b0a38cabb83, 60e008560fce, 2f052e90bfce, c53e5fee410c, 9232a22c366f.
   Direct's A830 ROP state uses the hardware workaround documented in Mesa
   e9532f4a05d0dc39de45772451b53e654d2616a7 (QCTDD11454083). Triangle draws use
   LINES for PC_DGEN_RAST_CNTL so repeated-index triangles reach downstream rasterization.

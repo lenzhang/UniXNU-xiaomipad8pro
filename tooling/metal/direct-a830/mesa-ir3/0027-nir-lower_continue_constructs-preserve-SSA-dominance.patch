@@ -1,0 +1,63 @@
+From 69e0bf9e517784abef00ce1fe684400fbe2ad996 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Daniel=20Sch=C3=BCrmann?= <daniel@schuermann.dev>
+Date: Tue, 20 Oct 2026 16:44:07 +0200
+Subject: [PATCH] nir/lower_continue_constructs: preserve SSA dominance across
+ nested exits
+
+Recognize branch legs that unconditionally exit through nested conditionals.
+Move following code into the surviving branch leg before lowering its jumps,
+so direct SSA uses retain dominance without an SSA repair pass.
+
+Fixes: 31af989270f ("nir/lower_continue_constructs: Simplify loops before lowering continue constructs")
+Generated-by: LLM
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45440>
+
+(cherry picked from commit 69e0bf9e517784abef00ce1fe684400fbe2ad996)
+---
+ .../nir/nir_lower_continue_constructs.c       | 26 +++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/src/compiler/nir/nir_lower_continue_constructs.c b/src/compiler/nir/nir_lower_continue_constructs.c
+index c5f1155..ff52766 100644
+--- a/src/compiler/nir/nir_lower_continue_constructs.c
++++ b/src/compiler/nir/nir_lower_continue_constructs.c
+@@ -86,6 +86,24 @@ lower_jump(nir_block *block, struct loop_simplify_state *state)
+    return true;
+ }
+ 
++static bool
++cf_list_ends_in_jump(struct exec_list *cf_list)
++{
++   foreach_list_typed(nir_cf_node, node, node, cf_list) {
++      if (node->type == nir_cf_node_block) {
++         if (nir_block_ends_in_jump(nir_cf_node_as_block(node)))
++            return true;
++      } else if (node->type == nir_cf_node_if) {
++         nir_if *nif = nir_cf_node_as_if(node);
++         if (cf_list_ends_in_jump(&nif->then_list) &&
++             cf_list_ends_in_jump(&nif->else_list))
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ static bool
+ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+ {
+@@ -98,8 +116,12 @@ lower_jumps_in_if(nir_if *nif, struct loop_simplify_state *state)
+ 
+    nir_block *then_block = nir_if_last_then_block(nif);
+    nir_block *else_block = nir_if_last_else_block(nif);
+-   bool then_jumps = nir_block_ends_in_jump(then_block);
+-   bool else_jumps = nir_block_ends_in_jump(else_block);
++   /* A branch leg can also exit through jumps in both sides of a nested if.
++    * Detect this before lowering so following code is moved into the
++    * surviving branch leg before any of its jumps are removed.
++    */
++   bool then_jumps = cf_list_ends_in_jump(&nif->then_list);
++   bool else_jumps = cf_list_ends_in_jump(&nif->else_list);
+ 
+    bool progress = false;
+    progress |= lower_jump(then_block, state);
