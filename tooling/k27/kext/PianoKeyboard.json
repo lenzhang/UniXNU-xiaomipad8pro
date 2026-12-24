@@ -32,8 +32,8 @@
       "IOProbeScore": 3000
     },
     "PianoCoverMultitouch": {
-      "CFBundleIdentifier": "com.apple.driver.AppleMultitouchDriver",
-      "IOClass": "AppleMultitouchHIDEventDriverV2",
+      "CFBundleIdentifier": "com.apple.driver.AppleTopCaseHIDEventDriver",
+      "IOClass": "AppleMultitouchTrackpadHIDEventDriver",
       "IOProviderClass": "IOHIDInterface",
       "VendorID": 1452,
       "ProductID": 641,
@@ -44,7 +44,7 @@
           "DeviceUsage": 2
         }
       ],
-      "IOProbeScore": 5000,
+      "IOProbeScore": 6000,
       "MTEventSource": true,
       "HIDServiceSupport": false,
       "BuildAMDWithMTInit": true,

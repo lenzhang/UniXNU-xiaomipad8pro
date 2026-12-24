@@ -615,9 +615,9 @@ IOReturn PianoKeyboardHID::setReport(IOMemoryDescriptor *report, IOHIDReportType
 // The cover trackpad as a trackpad of Apple's multitouch family (piano-keyboard-mt=1, Wn8030Piano.h CoverMt): MtHid.h's
 // descriptor, identity and feature answers, the surface 9400 x 4200 (the 94 x 42 mm pad in 0.01 mm) and OUR location ID
 // 'PKM' (the panel publishes no MT device since 2026-12-24; no real Apple trackpad is ever taken - the
-// PianoCoverMultitouch personality in tooling/k27/kext/PianoKeyboard.json matches this location). AppleMultitouchDriver's
-// AppleMultitouchHIDEventDriverV2 takes it, builds an AppleMultitouchDevice from the answers, and the MultitouchHID
-// plug-in turns CoverMt's frames into gestures. Mirrors the deleted PianoTouchMT (which the mt2 run proved in RAM).
+// PianoCoverMultitouch personality in tooling/k27/kext/PianoKeyboard.json matches this location). AppleTopCaseHIDEventDriver's
+// AppleMultitouchTrackpadHIDEventDriver takes it (V2 alone drops report 0x02; this subclass turns it into 0x31), builds an
+// AppleMultitouchDevice from the answers, and the MultitouchHID plug-in turns CoverMt's frames into gestures (mt2 proved it).
 class PianoKeyboardMT : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoKeyboardMT)
 

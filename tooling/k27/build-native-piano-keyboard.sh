@@ -63,6 +63,9 @@ fi
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
+# W-176: PianoCoverMultitouch binds TopCase's AppleMultitouchTrackpadHIDEventDriver (V2 alone drops report 0x02), its owner kept.
+python3 "$D/tooling/k27/check-cover-trackpad-class.py" --self-test >&2
+python3 "$D/tooling/k27/check-cover-trackpad-class.py" "$D" >&2
 python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
   -I "$P" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
   --obj "${K27_OBJ:-k27-native-obj}" >&2
