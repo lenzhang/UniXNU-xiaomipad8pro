@@ -3831,12 +3831,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             const auto &f = fFrameInfoStats;
             if (f.stamped + f.unstamped + f.packets != fFrameInfoLogged) {
                 fFrameInfoLogged = f.stamped + f.unstamped + f.packets;
-                GOPLOG("frame info: mode %u phase %d us send %u; since boot %llu schema queries, %llu masks (%llu refused), %llu swaps "
-                       "reported with their latch, %llu without one (not flipped or send 0: nothing sent; %llu latched while send 0), "
-                       "%llu packets, %llu send errors, %llu times that did not advance\n", fFrameInfoMode,
+                GOPLOG(gopframeinfo::kStatsFormat, fFrameInfoMode,
                        __atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE), __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE),
                        __atomic_load_n(&fFrameInfoStats.queries, __ATOMIC_RELAXED), f.masks, f.badMasks, f.stamped, f.unstamped,
-                       f.held, f.packets, f.sendErrors, f.notAdvancing);
+                       f.held, f.packets, f.sendErrors, f.notAdvancing, f.noPort);
             }
         }
         if (fLateBoostRegistered) {
@@ -9324,8 +9322,8 @@ IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int
 #if NATIVE_GOP_IOMFB_ABI == 2
 bool NativeGopDisplay::finfo_support_io_shared_queue()
 {
-    // This driver builds OSAsyncReference64 packets. Have the family initialize that transport for the opt-in schema.
-    return !fRelbufInfo && IOMobileFramebufferLegacy::finfo_support_io_shared_queue();
+    // This driver only builds classic OSAsyncReference64 packets. The family must initialise that reference for either schema.
+    return fFrameInfoMode ? false : IOMobileFramebufferLegacy::finfo_support_io_shared_queue();
 }
 #endif
 IOReturn NativeGopDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
@@ -9426,12 +9424,16 @@ IOReturn NativeGopDisplay::do_swap_info_notify_gated(IOMFBNotifyRequest *request
                 ++fFrameInfoStats.notAdvancing;
             return kIOReturnSuccess;
         }
+        auto &reference = at<io_user_reference_t>(request, kNotifyAsyncReference);
+        if (!gopframeinfo::hasAsyncPort(reference)) {
+            ++fFrameInfoStats.noPort;
+            return kIOReturnSuccess;
+        }
         at<uint64_t>(request, kNotifyLastTime) = info->words[0];
         io_user_reference_t args[2 + 2 * gopframeinfo::kExtendedCount];
         for (unsigned i = 0; i < packet.count; ++i)
             args[i] = packet.args[i];
-        const IOReturn result = userClientSendAsyncResult(&at<io_user_reference_t>(request, kNotifyAsyncReference), kIOReturnSuccess,
-                                                          args, packet.count, kIOUserNotifyOptionCanDrop);
+        const IOReturn result = userClientSendAsyncResult(&reference, kIOReturnSuccess, args, packet.count, kIOUserNotifyOptionCanDrop);
         ++fFrameInfoStats.packets;
         if (result != kIOReturnSuccess)
             ++fFrameInfoStats.sendErrors;

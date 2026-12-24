@@ -257,6 +257,31 @@ static void testSendSwitch()
     CHECK(cold.samples == 0 && cold.last == 0 && coldDrift > 7e-3);
 }
 
+static void testStatsFormat()
+{
+    CHECK(!hasAsyncPort(0) && !hasAsyncPort(1) && !hasAsyncPort(2) && !hasAsyncPort(3));
+    CHECK(hasAsyncPort(4) && hasAsyncPort(0x1000) && hasAsyncPort(0x1001));
+    Stats s;
+    s.queries = 6;
+    s.masks = 3;
+    s.badMasks = 0;
+    s.stamped = 3600;
+    s.unstamped = 4;
+    s.held = 2;
+    s.packets = 3599;
+    s.sendErrors = 1;
+    s.notAdvancing = 1;
+    s.noPort = 0;
+    char line[512];
+    const int length = std::snprintf(line, sizeof line, kStatsFormat, 2, 500, 1, s.queries, s.masks, s.badMasks, s.stamped,
+                                     s.unstamped, s.held, s.packets, s.sendErrors, s.notAdvancing, s.noPort);
+    const char expected[] =
+        "frame info: mode 2 phase 500 us send 1; since boot 6 schema queries, 3 masks (0 refused), 3600 swaps reported with "
+        "their latch, 4 without one (not flipped or send 0: nothing sent; 2 latched while send 0), 3599 packets, 1 send errors, "
+        "1 times that did not advance, 0 no port\n";
+    CHECK(length == int(std::strlen(expected)) && !std::strcmp(line, expected));
+}
+
 int main()
 {
     testSchema();
@@ -266,6 +291,7 @@ int main()
     testStamp();
     testPhaseLock();
     testSendSwitch();
+    testStatsFormat();
     std::printf("gop_frame_info_host: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

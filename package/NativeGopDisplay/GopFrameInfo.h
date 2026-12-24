@@ -14,8 +14,8 @@
 //   phase > 0:  latch + phase - one period (the same point of the grid, one period back: a time in the future is refused).
 // The heartbeat then sits `phase` after every latch, where the swap's completion is already visible to can_update_.
 // A swap that was not flipped (copied, re-shown, undrawn) reports nothing, as before: no time is made up.
-// The daily schema is Presentation_time and Presentation_delta (mask 3). gop-relbufinfo=1 adds Requested_presentation
-// and uses classic async notifications on the same verified display path (see NOTICE).
+// The daily schema is Presentation_time and Presentation_delta (mask 3). gop-relbufinfo=1 adds Requested_presentation;
+// both schemas use classic async notifications on the same verified display path (see NOTICE).
 #pragma once
 #include <stdint.h>
 
@@ -136,7 +136,15 @@ struct Pending {
 };
 struct Stats {
     uint64_t queries = 0, masks = 0, badMasks = 0, stamped = 0, unstamped = 0, packets = 0, sendErrors = 0, notAdvancing = 0;
+    uint64_t noPort = 0;  // packets not sent because reference word 0 had no wake port (the kernel would report success anyway)
     uint64_t held = 0;   // latched swaps not reported because machdep.native_gop_frame_info_send was 0 (also in unstamped)
 };
+
+// IOUserClient::sendAsyncResult64WithOptions masks the two flag bits in reference word 0 and silently sends nothing for zero.
+constexpr bool hasAsyncPort(uint64_t reference) { return (reference & ~uint64_t(3)) != 0; }
+inline constexpr char kStatsFormat[] =
+    "frame info: mode %u phase %d us send %u; since boot %llu schema queries, %llu masks (%llu refused), %llu swaps "
+    "reported with their latch, %llu without one (not flipped or send 0: nothing sent; %llu latched while send 0), "
+    "%llu packets, %llu send errors, %llu times that did not advance, %llu no port\n";
 
 }  // namespace gopframeinfo

@@ -604,6 +604,7 @@ void testFrameInfoNotifications()
   NativeGopDisplay::SwapInfo noPort{11, {150, 0, 0, 0, 0}};
   assert(d.do_swap_info_notify_gated(&subscriber, reinterpret_cast<SwapInfoBlob *>(&noPort)) == kIOReturnSuccess);
   assert(frameInfoPacket.empty() && d.fFrameInfoStats.packets == 1 && d.fFrameInfoStats.sendErrors == 0);
+  assert(d.fFrameInfoStats.noPort == 1 && at<uint64_t>(&subscriber, kNotifyLastTime) == 100);
   modelFrameInfoAddNotification(&d);
 
   d.fRelbufInfo = true;
@@ -643,6 +644,9 @@ void testFrameInfoNotifications()
   assert(d.completed == kIOReturnSuccess && relbufCalls == 3);
   assert(d.set_frame_info_notification_state_gated(&subscriber, false) == kIOReturnSuccess);
   assert(at<uint32_t>(&subscriber, kNotifyMask) == 0 && at<uint64_t>(&subscriber, kNotifyLastTime) == 0);
+  assert(d.fFrameInfoStats.packets == 3 && d.fFrameInfoStats.noPort == 1 && d.fFrameInfoStats.sendErrors == 0);
+  d.fFrameInfoMode = gopframeinfo::kOff;
+  assert(d.finfo_support_io_shared_queue());  // no frame-info client: the family's answer is unchanged
 }
 
 void testCursorLayerPolicy()
