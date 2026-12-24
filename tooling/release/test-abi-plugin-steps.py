@@ -135,6 +135,11 @@ class PreEsp(unittest.TestCase):
                  ('Contents/MacOS/libpiano_a830_direct.dylib', direct_bytes),
                  ('Contents/Resources/gpu_bvh.metallib', b'fixture metallib')]
         rows = stage.gpu_app2_layer('gpu-nativeadrenometal6', 'NativeAdrenoMetal6', files)
+        seal = 'Contents/_CodeSignature/CodeResources'
+        seal_data = b'fixture code resources'
+        rows.append((stager.file_row('gpu-nativeadrenometal6',
+                                    '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/' + seal,
+                                    seal, seal_data), seal_data))
         stage.sync_tree(self.staging, stage.staging_tree({}, rows))
         parsed, payloads = stage.read_staging(self.staging)
         for fields in parsed:
@@ -157,7 +162,7 @@ class PreEsp(unittest.TestCase):
     def test_correct_push_passes_without_revert_or_esp_write(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('8 staged rows', result.stdout)
+        self.assertIn('9 staged rows', result.stdout)
         self.assertFalse(self.revert_log.exists())
         self.assertFalse(self.esp_log.exists())
 
@@ -192,10 +197,24 @@ class PreEsp(unittest.TestCase):
         manifest = self.staging / 'manifest.tsv'
         original = manifest.read_text()
         addons = '/private/var/ngpu/addons/NativeAdrenoMetal6.bundle/Contents/'
-        for relative in ('Info.plist', 'MacOS/NativeAdrenoMetal', 'MacOS/libpiano_a830_direct.dylib'):
+        for relative in ('Info.plist', 'MacOS/NativeAdrenoMetal', 'MacOS/libpiano_a830_direct.dylib',
+                         'Resources/gpu_bvh.metallib'):
             with self.subTest(relative=relative):
                 manifest.write_text(''.join(line for line in original.splitlines(keepends=True)
                                             if addons + relative not in line))
+                result = self.run_check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('required staged rows are absent', result.stderr)
+                manifest.write_text(original)
+
+    def test_shader_library_and_app_seal_are_required(self):
+        manifest = self.staging / 'manifest.tsv'
+        original = manifest.read_text()
+        base = '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle/Contents/'
+        for relative in ('Resources/gpu_bvh.metallib', '_CodeSignature/CodeResources'):
+            with self.subTest(relative=relative):
+                manifest.write_text(''.join(line for line in original.splitlines(keepends=True)
+                                            if base + relative not in line))
                 result = self.run_check()
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn('required staged rows are absent', result.stderr)

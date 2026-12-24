@@ -148,9 +148,12 @@ def bundle_rows(staging, kc):
         f'{base}/Contents/Info.plist': 'file',
         f'{base}/Contents/MacOS/NativeAdrenoMetal': 'file',
         f'{base}/Contents/MacOS/libpiano_a830_direct.dylib': 'file',
+        f'{base}/Contents/Resources/gpu_bvh.metallib': 'file',
+        f'{base}/Contents/_CodeSignature/CodeResources': 'file',
         f'{addons}/Contents/Info.plist': 'file',
         f'{addons}/Contents/MacOS/NativeAdrenoMetal': 'link',
         f'{addons}/Contents/MacOS/libpiano_a830_direct.dylib': 'link',
+        f'{addons}/Contents/Resources/gpu_bvh.metallib': 'file',
     }
     present = {fields[8]: fields[1] for fields, _ in selected}
     missing = sorted(set(required) - set(present))
