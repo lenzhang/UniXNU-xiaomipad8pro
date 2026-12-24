@@ -414,6 +414,15 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 - (void)recordIndirectTask:(dispatch_block_t)task afterCompute:(native::Engine::Batch*)compute
                      blits:(std::vector<render::Blit>*)blits
 {
+    [self recordEncoderTask:task afterCompute:compute uploads:uploads blits:blits pipelined:NO];
+}
+// A pipelined task orders its own engine work in the render queue (or waits per allocation on its
+// CPU path), so the task loop runs it without draining the queue first (W-098 review F1).
+- (void)recordEncoderTask:(dispatch_block_t)task afterCompute:(native::Engine::Batch*)compute
+                   uploads:(std::vector<DirectTextureUpload>*)uploads
+                     blits:(std::vector<render::Blit>*)blits
+                 pipelined:(BOOL)pipelined
+{
     @synchronized(self) {
         if (!_active || _status >= MTLCommandBufferStatusCommitted) {
             [self fail:@"Direct indirect operation outside an active encoder"];
@@ -432,6 +441,8 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             _blits.swap(*blits);
             [self flushBlits];
         }
+        if (pipelined)
+            _pipelinedBlitTasks.insert(_tasks.count);
         [_tasks addObject:[task copy]];
     }
 }
