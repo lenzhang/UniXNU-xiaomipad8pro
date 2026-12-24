@@ -243,7 +243,10 @@ def validate_kext_build(root, names):
     # The default LIST drives both the wrapper dispatch and descriptor staging, in inventory order.
     if not re.search(r'^LIST=\$\(.*"\$\{PIANO_KEXT_LIST:-' + re.escape(KEXT_LIST) + r'\}"', script, re.M):
         raise ValueError(f'{IMAGE_BUILD}: LIST must default to {KEXT_LIST}')
-    if not re.search(r'^for k in \$LIST; do\b[^\n]*"tooling/k27/kext/\$k\.json"', script, re.M):
+    # Every descriptor is rendered from tooling/k27/kext by the shared renderer, and the collection takes the rendered copies.
+    render = re.search(r'^python3 tooling/k27/render-native-kexts\.py [^\n]*-- \$LIST$', script, re.M)
+    stage = re.search(r'^for k in \$LIST; do\b[^\n]*"\$D/out/k27/kext/\$k\.json"', script, re.M)
+    if not render or not stage or stage.start() < render.start():
         raise ValueError(f'{IMAGE_BUILD}: expected to stage descriptors from LIST')
     dispatch = re.search(r'^for k in \$LIST; do\b.*?^done$', script, re.M | re.S)
     loop = dispatch[0] if dispatch else ''
@@ -404,13 +407,14 @@ class Regressions(unittest.TestCase):
             validate_descriptors(self.root, ['Consumer', 'Provider'])
 
     def test_native_build_requires_the_declared_source(self):
-        self.write(IMAGE_BUILD,
-                   'LIST=$(cat "${PIANO_KEXT_LIST:-configs/k27-native-kexts.txt}")\n'
-                   'for k in $LIST; do\n'
-                   '  case $k in Example) b=example ;; *) b= ;; esac\n'
-                   '  tooling/k27/build-native-$b.sh > build.log\n'
-                   'done\n'
-                   'for k in $LIST; do cat "tooling/k27/kext/$k.json"; done\n')
+        build = ('LIST=$(cat "${PIANO_KEXT_LIST:-configs/k27-native-kexts.txt}")\n'
+                 'for k in $LIST; do\n'
+                 '  case $k in Example) b=example ;; *) b= ;; esac\n'
+                 '  tooling/k27/build-native-$b.sh > build.log\n'
+                 'done\n')
+        render = 'python3 tooling/k27/render-native-kexts.py --repo "$D" --out-root "$D/out" -- $LIST\n'
+        stage = 'for k in $LIST; do DESCRIPTORS+=("$D/out/k27/kext/$k.json"); done\n'
+        self.write(IMAGE_BUILD, build + render + stage)
         self.write(COMPILER, '# stub compiler\n')
         wrapper = KEXT_TOOLS / 'build-native-example.sh'
         self.write(wrapper,
@@ -423,6 +427,12 @@ class Regressions(unittest.TestCase):
         source = package / 'Example.cpp'
         self.write(source, '// Example source\n')
         validate_kext_build(self.root, ['Example'])
+        # Unrendered templates, a missing renderer or a stage before the renderer never pass.
+        for bad in (stage, stage + render, render + 'for k in $LIST; do cat "tooling/k27/kext/$k.json"; done\n'):
+            self.write(IMAGE_BUILD, build + bad)
+            with self.assertRaisesRegex(ValueError, 'expected to stage descriptors from LIST'):
+                validate_kext_build(self.root, ['Example'])
+        self.write(IMAGE_BUILD, build + render + stage)
         (self.root / source).unlink()
         with self.assertRaisesRegex(ValueError, r'missing source package/Example/Example\.cpp'):
             validate_kext_build(self.root, ['Example'])

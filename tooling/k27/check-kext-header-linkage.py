@@ -215,7 +215,7 @@ HOOKS = (('pageManagedHook', 'pageManaged'), ('dramTopHook', 'dramTop'))
 CASES = (
     ('DpuFlip', 'PianoDpu', 'package/PianoDpu/DpuFlip.cpp', ('package/PianoDpu',), 'pianodpu', 'ref'),
     ('PianoDpu', 'PianoDpu', 'package/PianoDpu/PianoDpu.cpp', ('package/PianoDpu',), 'pianodpu', 'def'),
-    ('PianoVideo', 'PianoVideo', 'package/PianoVideo/PianoVideo.cpp', ('package/PianoVideo', 'package/common'), 'pianovideo', 'def'),
+    ('PianoVideo', 'PianoVideo', 'package/PianoVideo/PianoVideo.cpp', ('package/PianoVideo', 'package/PianoPower', 'package/common'), 'pianovideo', 'def'),
 )
 VIDEO_PINS_STUB = '''#pragma once
 #include <PianoFirmware.h>
