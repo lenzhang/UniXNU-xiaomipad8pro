@@ -889,6 +889,11 @@ void flipQuarantinePresentation()
   gFlipper.quarantine();
 }
 
+void flipRouteChanged()
+{
+  gFlipper.routeChanged();
+}
+
 bool flipClearCursor()
 {
   return gFlipper.clearCursor();  // caller holds the flip transaction lock
@@ -937,6 +942,7 @@ void flipPanelEnd(bool paused)
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
     gPanelPaused = paused;
+    flipRouteChanged();
     IOLockUnlock(lock);
     gWatch.kick();
   }

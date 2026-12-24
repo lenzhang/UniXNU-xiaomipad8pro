@@ -155,8 +155,15 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    idle at 120 Hz during pointer motion and drops back to `idleHz` after `idleMs` of stillness, while incrementing a
    separate `cursors=` counter in `machdep.piano_dpu_idle_state` instead of `frames=` or `content_frames`.
 
-   The route is checked before every cursor request (`cursorRoute`, `DpuFlip.h`): the boot path's crossbar exactly as the plan
-   has it, so that a quarantining flush puts back what was there. A refusal names its first failing check: PianoDpu notes each
+   The route is the boot path's crossbar exactly as the plan has it, so that a quarantining flush puts back what was there
+   (`cursorRoute`, `DpuFlip.h`: some 140 register reads). Since 2026-12-24 (W-202) a cursor request reads it back only when it can
+   have changed (`verifyRoute`, the epoch `routeChanged()` counts): the first request; a latch that did not come or a word that did
+   not read back; a base program of another kind (the boot framebuffer, a surface, UBWC, a video, a scale); mixers blanked or
+   revealed; any register store of the slices (mode, refresh, PCC, panel); the end of a panel power transaction; a DP store to a
+   controller or a mixer. After a flip of the same program the next request reads the four words that flip wrote (address and pitch
+   of both pipes). A refusal leaves the route unproven, so every request reads it whole until it matches. The cursor's own words
+   are read back where they are written. `cursor route: verified N after-flip N mismatched N` in the periodic lines and the snapshot
+   counts them; `verified` must grow with a mode switch and stay still while the pointer moves. A refusal names its first failing check: PianoDpu notes each
    new check once with the read word and the word it wanted (`DMA4 cursor route refused: pipe1-qseed: read 00100000 expected
    00200000`) and counts every refusal of it; the request carries the check (`routeReason`) and NativeGopDisplay's flip-mode
    line prints the counts after the total (`refusals=route=4318,route.pipe1-qseed=4318`). The names: `base`, `counter`, `bond`
@@ -581,6 +588,7 @@ NativeGopDisplay: flip mode: N swaps flipped (no copy, no refresh copies), M cop
 PianoDpu: clean: shown N maps N evictions N passes N init N renewed N skip N failed 0
 PianoDpu: clean: fallback handoff N unknown-mode N mode N generation N attrs N backing 0 init-clean 0
 PianoDpu: clean: pixel-us N check-us N
+PianoDpu: cursor route: verified N after-flip N mismatched N
 ```
 Record: the latch mean/max, the clean mean (the CPU cost of a clean of up to 27 MB by VA), the maps count (WindowServer's swap chain
 length). In the clean lines `init` counts the first walk of a window, `renewed` the walks after the kernel changed an attribute,

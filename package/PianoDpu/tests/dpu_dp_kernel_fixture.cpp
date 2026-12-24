@@ -85,6 +85,7 @@ namespace pianodpu {
 IOLock *flipTransactionLock() { return &flipLock; }
 bool flipPanelPaused() { return false; }
 bool flipYieldDirectAndCursor(IOLock *, uint32_t);
+void flipRouteChanged();
 }
 
 #include "DpuDpKernelApi.inc"
@@ -149,6 +150,7 @@ struct Hardware {
   uint32_t actualVote = savedVote;
   const char *stepResult = nullptr;
   unsigned reads = 0, writes = 0, steps = 0, retired = 0, unconfigured = 0, vbifReleased = 0;
+  unsigned routeStores = 0, routeChanges = 0;
   bool early = false, current = true, configured = false, video = false, enteredRelease = false;
   bool observeUnlock = false;
   unsigned vbifReleaseReads = 0;
@@ -229,6 +231,15 @@ void pianoirq::wr32(uintptr_t addr, uint32_t value)
     }
   }
   hw.regs[addr] = value;
+  const uint64_t ctl = addr - kMdp - kCtlBase, lm = addr - kMdp - kLmBase;
+  CHECK(hw.routeStores == hw.routeChanges);
+  if ((ctl < kCtlCount * kCtlStride && ctl % kCtlStride != kCtlFlush) || lm < kLmCount * kLmStride) ++hw.routeStores;
+}
+
+// Each store to a controller or a mixer is told to the flip engine, after it went out; a frame's flush is not.
+void pianodpu::flipRouteChanged()
+{
+  CHECK(++hw.routeChanges == hw.routeStores);
 }
 
 bool pianodpu::flipYieldDirectAndCursor(IOLock *lock, uint32_t mask)
@@ -422,6 +433,7 @@ void checkRelease(bool early, Fault fault)
     CHECK(request(Action::disconnect).result == Result::held);
     CHECK(watch.triggers == 2);
   }
+  CHECK(hw.routeStores == hw.routeChanges && (hw.routeStores > 0) == !early);
   CHECK(dpHeadWatch(&watch, false) == kIOReturnSuccess && gHeadWatch == nullptr);
   CHECK(hw.enteredRelease && !hw.observeUnlock && hw.pipesAtLock == pipes);
   CHECK(hw.retired == unsigned(!early) && hw.unconfigured == unsigned(!early) && hw.vbifReleased == unsigned(!early));

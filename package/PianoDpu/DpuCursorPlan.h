@@ -37,12 +37,15 @@ inline void addCursorStage(Plan &base)
     lm.fg[kCursorStage] = {kCursorSource, kCursorBlend, kFullForegroundAlpha};
 }
 
+// Writes what changed from shown to next and reads those words back: true when the pipe holds them. The others were read back when
+// they were written.
 template<class Io>
 bool cursorPipe(Io &io, const CursorTarget &shown, const CursorTarget &next)
 {
   const uint64_t pipe = kCursorSspp;
   const auto set = [&](uint32_t reg, uint32_t value, bool changed) {
-    if (changed) io.wr(pipe + reg, value);
+    if (!changed) return true;
+    io.wr(pipe + reg, value);
     return io.rd(pipe + reg) == value;
   };
   const bool start = !shown.visible();

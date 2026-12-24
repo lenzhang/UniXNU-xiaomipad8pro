@@ -225,6 +225,7 @@ void refresh()
   flip::CursorSnapshot cursor;
   if (flipStatsSnapshot(stats, clean, gSnapshotOn && s.readable ? &cursor : nullptr)) {
     stats.formatClean([&](auto... args) { out.line(args...); });
+    stats.formatRoute([&](auto... args) { out.line(args...); });
     out.line("clean: latched %llu full %llu to-boot %llu underruns %llu pending %08x serving %u", (unsigned long long)stats.flips,
              (unsigned long long)stats.cleanFull, (unsigned long long)stats.toBoot, (unsigned long long)stats.cleanUnderruns,
              clean.pendingUnderruns, unsigned(clean.serving));

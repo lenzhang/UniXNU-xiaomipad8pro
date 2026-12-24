@@ -194,6 +194,12 @@ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
   return t.base + (offset / kSplashStride) * t.stride + offset % kSplashStride;
 }
+// The same program in the pipes but for the addresses and the pitch: a flip from one to the other writes nothing else of the route
+// the cursor plane needs (Flipper::cursorRoute).
+inline bool sameProgram(const Target &a, const Target &b)
+{
+  return a.surface == b.surface && a.scale == b.scale && a.video == b.video && a.matrix == b.matrix && a.ubwc == b.ubwc;
+}
 inline bool sameTarget(const Target &a, const Target &b)
 {
   return a.base == b.base && a.stride == b.stride && a.surface == b.surface && a.scale == b.scale && a.video == b.video &&
@@ -447,6 +453,9 @@ struct Stats {
   // Per-frame recovery (Recovery): frames dropped for a latch that did not come (cursorDrops of them the cursor's own requests),
   // frames that latched with an underrun and stayed, the settle attempts that latched and that did not, the give-ups and the re-arms.
   uint64_t dropped = 0, cursorDrops = 0, underrunFrames = 0, settled = 0, unsettled = 0, gaveUps = 0, rearmed = 0;
+  // The cursor plane's route (Flipper::verifyRoute): the whole route read back, the base words read back after a flip of the same
+  // program, and how many of either did not match.
+  uint64_t routeVerified = 0, routeBaseChecks = 0, routeMismatches = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
   {
@@ -466,6 +475,13 @@ struct Stats {
          reason(CleanReason::handoff), reason(CleanReason::unknownMode), reason(CleanReason::mode), reason(CleanReason::generation),
          reason(CleanReason::attributes), reason(CleanReason::backing), reason(CleanReason::initialClean));
     line("clean: pixel-us %llu check-us %llu", n(cleanUs), n(cleanCheckUs));
+  }
+
+  template<class Line>
+  void formatRoute(Line line) const
+  {
+    const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    line("cursor route: verified %llu after-flip %llu mismatched %llu", n(routeVerified), n(routeBaseChecks), n(routeMismatches));
   }
 
   // The per-frame recovery counters (Recovery): frames dropped for a latch that did not come, the cursor's own requests among
@@ -574,6 +590,11 @@ class Flipper {
     uint64_t count = 0;
   };
   RouteCount routeRefused[kPianoDpuRouteChecks] = {};
+  // When the cursor's route was last read back (verifyRoute). routeEpoch counts what can change it, routeProven is the epoch it
+  // matched in (0: not yet), baseMoved says a flip of the same program latched since. The epoch alone is written without the
+  // transaction lock too: a slice's store with the flips paused, a DP store.
+  uint64_t routeEpoch = 1, routeProven = 0;
+  bool baseMoved = false;
   Recovery rec;               // a latch that did not come drops its frame (the safety section)
   uint32_t watchUnderruns = 0;  // the watch's checks in a row that found an underrun
 
@@ -582,6 +603,9 @@ class Flipper {
   // The caller owns the transaction lock. Keep current/pending windows and
   // their pins in place until an external recovery can prove quiescence.
   void quarantine() { __atomic_store_n(&presentationQuarantined, true, __ATOMIC_RELEASE); }
+
+  // A store that may have changed the route went out (after it, so that a check between the two is not taken for the new state).
+  void routeChanged() { __atomic_fetch_add(&routeEpoch, 1, __ATOMIC_RELEASE); }
 
   void invalidateCleanEpochs()
   {
@@ -971,6 +995,8 @@ class Flipper {
       }
       if (!l.ok) l.readback = true;
     }
+    if (!l.ok || !sameProgram(current, t)) routeChanged();
+    else baseMoved |= !sameTarget(current, t);
     if (l.ok) {
       if (scalerStaged && !t.scale.scaled())
         hw.note("RGB scaler restored inherited VIG geometry and registers");
@@ -1020,12 +1046,14 @@ class Flipper {
     const auto done = [&](Latch l) {
       l.mask = flush | cursorMask;
       if (l.ok && !l.acceptedFrame && !l.frame) l.frame = frames();
+      if (!l.ok) routeChanged();   // staged words and shown state can differ from here on
       lastLatch = l;
       return l;
     };
     if (!flush && !cursorMask) return done({.ok = true});
     const bool retire = cursorMask && (cursorStaged || (cursorShown.visible() && cursorShown.slot != cursor->slot));
     const uint64_t ctl = path.flushPa() - kCtlFlush;
+    const bool stages = cursorMask == overlay::kCursorStageFlush;   // the mixer stage is written: a show, a hide, a repair
     const bool asyncStuck = cursorAsyncPending && (hw.nowUs() - cursorAsyncSinceUs >= latchLimitUs());
     // Same-slot visible cursor-only update: write the cursor SSPP shadow registers and set CTL_FLUSH bit 13
     // asynchronously without waiting for VBlank (matching drm/msm legacy cursor plane updates). Show, hide,
@@ -1062,9 +1090,9 @@ class Flipper {
         if (result) *result = Result::readback;
         return done({.ok = false, .readback = true});
       }
-      if (cursorMask == overlay::kCursorStageFlush) overlay::cursorStage(hw, ctl, cursor->visible());
+      if (stages) overlay::cursorStage(hw, ctl, cursor->visible());
       hw.barrier();
-      if (cursor->visible() && !overlay::cursorStageReads(hw, ctl, true)) {
+      if (stages && cursor->visible() && !overlay::cursorStageReads(hw, ctl, true)) {
         cursorStaged = true;
         if (result) *result = Result::readback;
         return done({.ok = false, .readback = true});
@@ -1108,7 +1136,7 @@ class Flipper {
       rec.cursorHeld = -1;
     }
     if (cursorMask) {
-      if (l.ok && !overlay::cursorStageReads(hw, ctl, cursor->visible())) {
+      if (l.ok && stages && !overlay::cursorStageReads(hw, ctl, cursor->visible())) {
         l.ok = false;
         l.readback = true;
         if (result) *result = Result::readback;
@@ -1773,6 +1801,48 @@ class Flipper {
                                       cursorAsyncPending ? overlay::kCursorFlush : 0u, overlay::kCursorFetch, why, true);
   }
 
+  // The base words a flip of the same program wrote: what current says of both pipes (cursorRoute checked the rest).
+  bool cursorBaseReads(overlay::RouteRefusal &why)
+  {
+    using C = PianoDpuRouteCheck;
+    for (unsigned side = 0; side < 2; ++side) {
+      const uint64_t b = kMdp + kPipes[side].base;
+      const uint32_t addr = hw.rd(b + kSrc0Addr), stride = hw.rd(b + kYStride0) & 0xffffu;
+      if (addr != current.base) {
+        why = {C::pipeAddr, side, 0, addr, current.base};
+        return false;
+      }
+      if (stride != current.stride) {
+        why = {C::pipeStride, side, 0, stride, current.stride};
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // The route check of a cursor request. Reading the route back is about a hundred register reads, so it is done when the route can
+  // have changed (routeChanged: the first request, a latch that did not come, a base program of another kind, mixers blanked or
+  // revealed, a store of the slices, of the panel's power or of DP), not per request. After a flip of the same program the four words
+  // that flip wrote are read. A refusal leaves the epoch unproven: every request reads the whole route until it matches again.
+  PianoDpuCursorResult verifyRoute(overlay::RouteRefusal &why)
+  {
+    using R = PianoDpuCursorResult;
+    const uint64_t epoch = __atomic_load_n(&routeEpoch, __ATOMIC_ACQUIRE);   // before the reads: a store during them counts as after
+    R result = R::shown;
+    if (routeProven != epoch) {
+      ++st.routeVerified;
+      if (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true)) result = R::readback;
+      else if (!cursorRoute(&why)) result = R::route;
+    } else if (baseMoved) {
+      ++st.routeBaseChecks;
+      if (!cursorBaseReads(why)) result = R::route;
+    }
+    baseMoved = false;
+    routeProven = result == R::shown ? epoch : 0;
+    if (result != R::shown) ++st.routeMismatches;
+    return result;
+  }
+
   // A route refusal: counted under its check, the first one of a check noted with its words.
   void noteRoute(const overlay::RouteRefusal &why)
   {
@@ -1886,14 +1956,14 @@ class Flipper {
     if (state != State::ready || !smmuOn) return R::off;
     // A suspended engine (giveUp) shows no cursor before its quiet time passed.
     if (rec.suspended() && !rearmDue(hw.nowUs())) return R::off;
-    if (cursorStaged || (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true)))
-      return R::readback;
+    if (cursorStaged) return R::readback;
     overlay::RouteRefusal route;
-    if (!cursorRoute(&route)) {
+    const R verified = verifyRoute(route);
+    if (verified == R::route) {
       noteRoute(route);
       r.routeReason = route.reason();
-      return R::route;
     }
+    if (verified != R::shown) return verified;
     return r.glyph.surface ? mapCursor(r, next, positionOnly) : R::shown;
   }
 
@@ -2557,6 +2627,7 @@ class Flipper {
             state != State::ready ? state == State::failed ? "off for the boot (copies)" : "not serving"
                                   : rec.suspended() ? "gave up (copies until a flip latches again)" : "serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
+    st.formatRoute([&](auto... args) { hw.note(args...); });
     if (st.dropped || st.underrunFrames) st.formatRecovery([&](auto... args) { hw.note(args...); }, rec.suspended(), rec.probes);
     st.windowStartUs = now;
     st.windowFlips = st.windowRefused = 0;
@@ -2590,7 +2661,8 @@ class Flipper {
     const uint64_t ctl = path.flushPa() - kCtlFlush;
     if (cursorStaged || cursorAsyncPending || rec.cursorHeld >= 0) {
       cursorStaged = true;   // the stage words go with this flush, whatever cursorFlush says of an unchanged cursor
-      if (cursorShown.visible()) overlay::cursorPipe(hw, overlay::CursorTarget{}, cursorShown);   // every word of the cursor shown
+      // Every word of the cursor shown, read back here: present sees no change in it and reads none.
+      if (cursorShown.visible() && !overlay::cursorPipe(hw, overlay::CursorTarget{}, cursorShown)) return {.ok = false, .readback = true};
       overlay::cursorStage(hw, ctl, cursorShown.visible());
     }
     const overlay::CursorTarget *cursor = cursorStaged ? &cursorShown : nullptr;
@@ -2829,6 +2901,7 @@ class Flipper {
     hw.barrier();
     const auto l = waitDirectLatch(scalerLatchLimitUs());
     vsyncOff();
+    routeChanged();
     bool confirmed = l.ok;
     for (const auto &lm : savedMixer)
       confirmed &= hw.rd(lm.source) == (blank ? overlay::kNoSource : lm.selector) &&

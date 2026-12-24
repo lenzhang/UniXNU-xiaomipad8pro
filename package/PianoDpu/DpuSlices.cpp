@@ -333,6 +333,7 @@ struct KernelIo {
     if (!displayWindowReady(pa, [this](uint64_t reg) { return loadMapped(reg); }, gA.ahbVote == 1)) return false;
     ++gStores;
     wr32(va + uintptr_t(pa & 0xfff), v);
+    flipRouteChanged();
     return true;
   }
   uint32_t modeUnderruns()

@@ -521,14 +521,23 @@ struct HostHw {
   unsigned leafInvalidations = 0;
   HostHw(DpuModel &d, SmmuModel &s, Ram &r) : dpu(d), smmu(s), ram(r) {}
 
-  uint32_t rd(uint64_t pa) { return dpu.rd(pa); }
+  unsigned reads = 0;   // the driver's register reads, DPU and SMMU (the models read their own registers too, not counted)
+  uint32_t rd(uint64_t pa)
+  {
+    ++reads;
+    return dpu.rd(pa);
+  }
   void wr(uint64_t pa, uint32_t v)
   {
     if (traceClean && v && pa == DpuModel::kFlush) cleanEvents.emplace_back("flush");
     dpu.wr(pa, v);
   }
   void barrier() { if (traceClean) cleanEvents.emplace_back("barrier"); }
-  uint32_t smmuRd(uint32_t off) { return smmu.rd(off); }
+  uint32_t smmuRd(uint32_t off)
+  {
+    ++reads;
+    return smmu.rd(off);
+  }
   void smmuWr(uint32_t off, uint32_t v) { smmu.wr(off, v); }
   void smmuWr64(uint32_t off, uint64_t value)
   {
@@ -3371,7 +3380,10 @@ static void testCursorRefusals()
       case R::size: next.glyph.width = 129; break;
       case R::mapping: alt.mapFails = true; break;
       case R::clean: r.hw.failCleanBytes = alt.length; break;
-      case R::route: r.dpu.regs[kMdp + kCtlBase + kCtlStride + kCtlFetchActive] = overlay::kCursorFetch; break;
+      case R::route:
+        r.dpu.regs[kMdp + kCtlBase + kCtlStride + kCtlFetchActive] = overlay::kCursorFetch;
+        r.f.routeChanged();   // whoever stores there says so
+        break;
       case R::readback: r.dpu.ignoredWrite = overlay::kCursorSspp + kOutXy; break;
       case R::direct: r.f.directShown = next.flipFrame = true; break;
       case R::scaled: r.f.current.scale = {1600, 1068}; break;
@@ -3839,6 +3851,105 @@ static void testCursorRouteReasons()
   r.f.revert("model done");
   CHECK(!glyph.refs && !r.hw.liveCookies);
   std::printf("PianoDpu DMA4: the route names its first failing check (%u cases), takes the firmware's 1:1 scaler and idle stages\n", reasons);
+}
+
+// The route is read back when it can have changed, not for every request (W-202): a request of an unchanged route costs a few register
+// reads, each event that can change it one verification, and a verification that does not match has today's consequences.
+static void testCursorRouteEpoch()
+{
+  using R = PianoDpuCursorResult;
+  using C = PianoDpuRouteCheck;
+  Rig r;
+  CHECK(readyCursor(r));
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+  const Stats &st = r.f.st;
+  int32_t x = 100;
+  unsigned reads = 0;   // of the last request
+  const auto move = [&](FakeSurface *frame = nullptr) {
+    auto c = cursorReq(&glyph, ++x);
+    if (frame) {
+      c.flipFrame = true;
+      c.frame = req(frame);
+    }
+    const unsigned before = r.hw.reads;
+    const R got = r.f.requestCursor(c);
+    reads = r.hw.reads - before;
+    r.hw.advance(9000);
+    return got;
+  };
+  const auto full = [&](uint64_t from) { return st.routeVerified - from; };
+  // Power-up: the first request verifies, and pays for it.
+  CHECK(st.routeVerified == 0 && move() == R::shown && st.routeVerified == 1 && st.routeMismatches == 0);
+  const unsigned firstReads = reads;
+  // A thousand moves, and a hide and a show (the plane's own mixer stage, read back where it is written): none.
+  unsigned most = 0;
+  for (unsigned i = 0; i < 1000; ++i) {
+    CHECK(move() == R::shown);
+    most = std::max(most, reads);
+  }
+  CHECK(st.routeVerified == 1 && st.routeBaseChecks == 0 && firstReads > 100 && most <= 10);
+  CHECK(r.f.clearCursor() && move() == R::shown && st.routeVerified == 1);
+  // The first surface over the boot framebuffer is another program (the alpha bit): one verification, at the request after it.
+  uint64_t was = st.routeVerified;
+  CHECK(move(&a) == R::shown && full(was) == 0 && move() == R::shown && full(was) == 1 && move() == R::shown && full(was) == 1);
+  // From then on a flip changes addresses: the request after it reads the four words the flip wrote, once.
+  was = st.routeVerified;
+  for (unsigned i = 0; i < 100; ++i) CHECK(move(i % 2 ? &a : &b) == R::shown);
+  CHECK(full(was) == 0 && st.routeBaseChecks == 99);
+  CHECK(move() == R::shown && move() == R::shown && full(was) == 0 && st.routeBaseChecks == 100 && st.routeMismatches == 0);
+  // The store of another owner (a slice, the panel's power, DP): one.
+  r.f.routeChanged();
+  r.f.routeChanged();
+  CHECK(move() == R::shown && move() == R::shown && full(was) == 1);
+  // A frame whose latch does not come: the frame before it is put back, and the next request verifies once.
+  was = st.routeVerified;
+  const unsigned flushes = r.dpu.flushWrites;
+  r.hw.beforeFrame = [&] { r.dpu.latchNever = r.dpu.flushWrites < flushes + 2; };   // the flip's flush is not taken, the settle's is
+  auto q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipLatch && st.dropped == 1);
+  r.hw.beforeFrame = {};
+  r.dpu.latchNever = false;
+  CHECK(move() == R::shown && full(was) == 1 && move() == R::shown && full(was) == 1);
+  // A route that changed and does not match: refused with its reason, the plane taken off, and read back whole by each request until it
+  // matches again: what every request did before.
+  const uint64_t fetch1 = kMdp + kCtlBase + kCtlStride + kCtlFetchActive;
+  was = st.routeVerified;
+  r.dpu.regs[fetch1] = overlay::kCursorFetch;
+  r.f.routeChanged();
+  for (unsigned i = 1; i <= 3; ++i) {
+    auto c = cursorReq(&glyph, 200);
+    CHECK(r.f.requestCursor(c) == R::route && c.routeReason == pianoDpuRouteReason(C::ctlFetch, 1) && !r.f.cursorVisible());
+    CHECK(full(was) == i && st.routeMismatches == i && r.f.routeRefused[unsigned(C::ctlFetch)].count == i);
+  }
+  checkCursorStage(r, false);
+  r.dpu.regs[fetch1] = 0;
+  CHECK(move() == R::shown && full(was) == 4 && move() == R::shown && full(was) == 4 && st.routeMismatches == 3);
+  // The plane's own mixer stage lost under a visible cursor: a readback refusal, as before, and counted.
+  r.dpu.regs[cursorStagePa(0) + kLmBlendOp] ^= 1u;
+  r.f.routeChanged();
+  CHECK(move() == R::readback && st.routeMismatches == 4 && !r.f.cursorVisible() && move() == R::shown);
+  // A base address that is not the one the flip wrote: refused by the short check, and the next one is whole.
+  q = req(&b);
+  CHECK(r.f.request(q) == kPianoDpuFlipShown);
+  was = st.routeVerified;
+  const uint64_t base1 = kMdp + kPipes[1].base + kSrc0Addr;
+  const uint32_t good = r.dpu.regs[base1];
+  r.dpu.regs[base1] = good + 64;
+  auto wrong = cursorReq(&glyph, 200);
+  CHECK(r.f.requestCursor(wrong) == R::route && wrong.routeReason == pianoDpuRouteReason(C::pipeAddr, 1) && full(was) == 0 &&
+        st.routeMismatches == 5);
+  r.dpu.regs[base1] = good;
+  CHECK(move() == R::shown && full(was) == 1);
+  // The periodic lines carry the counters.
+  r.f.summary(true);
+  char want[128];
+  std::snprintf(want, sizeof want, "cursor route: verified %llu after-flip %llu mismatched 5", (unsigned long long)st.routeVerified,
+                (unsigned long long)st.routeBaseChecks);
+  CHECK(r.hw.said(want));
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
+  std::printf("PianoDpu DMA4: the route is read back when it can have changed: %u register reads for the first request, at most %u for a move\n",
+              firstReads, most);
 }
 
 // A DP lease that routes the cursor plane's pipe is the plane's other owner: the cursor request is refused like one beside a direct
@@ -5044,6 +5155,7 @@ int main(int argc, char **argv)
   testVideoFlip();
 #endif
   std::puts("PianoDpu UBWC: off/on write traces, plane admission, split fetch, linear restoration and fail-soft recovery");
+  testCursorRouteEpoch();
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();

@@ -37,6 +37,7 @@ bool voteVideoBandwidth(uint32_t hz, uint32_t videoKBps);
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();
 void flipInvalidateCleanEpochs();   // caller holds flipTransactionLock()
+void flipRouteChanged();   // after a store that may have changed what the cursor plane's route check reads; any thread, no lock
 void flipSetFramePeriodUs(uint32_t us);   // caller holds flipTransactionLock(); 0 = 120 Hz (the latch timeout as configured)
 bool flipDirectBusy();             // caller holds flipTransactionLock()
 bool flipClearCursor();            // caller holds flipTransactionLock()

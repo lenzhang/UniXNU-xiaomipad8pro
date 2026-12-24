@@ -412,6 +412,9 @@ const Backend kBackend{
     auto &s = *static_cast<Live *>(p);
     if (reg >= kMdpBytes || (reg & 3) || !s.gate().readable) return false;
     wr32(s.mdp + reg, value);
+    // The controllers and the mixers are the panel's too. The flush alone goes out with every DP frame and routes nothing.
+    const bool controller = reg - kCtlBase < kCtlCount * kCtlStride && (reg - kCtlBase) % kCtlStride != kCtlFlush;
+    if (controller || reg - kLmBase < kLmCount * kLmStride) flipRouteChanged();
     return true;
   },
   [](void *) { dsb(); },

@@ -36,6 +36,12 @@ assert 'voteScanoutDdr(gEnginesStopped ? 0u' in publication
 flip = (package / 'DpuFlip.cpp').read_text()
 panel_begin = flip.split('bool flipPanelBegin(bool requireShadow)', 1)[1].split('\n}', 1)[0]
 assert panel_begin.index('IOLockLock(lock)') < panel_begin.index('!flipClearCursor()') < panel_begin.index('gPanelPaused = true')
+# The cursor's route is read back when it can have changed (DpuFlip.h verifyRoute): every store of a slice says so after it went out,
+# and so does the end of a panel power transaction.
+slice_store = slices.split('  bool wr(uint64_t pa, uint32_t v, int panelCtl = -1)', 1)[1].split('\n  }', 1)[0]
+assert slice_store.index('wr32(') < slice_store.index('flipRouteChanged();')
+panel_end = flip.split('void flipPanelEnd(bool paused)', 1)[1].split('\n}', 1)[0]
+assert panel_end.index('IOLockLock(lock)') < panel_end.index('flipRouteChanged();') < panel_end.index('IOLockUnlock(lock)')
 for method, transaction in [('bool doSwitch(', 'refresh::switchTo('),
                             ('IOReturn doModeSwitch(', 'modes::switchRuntime('),
                             ('IdleOutcome doIdleSwitch(', 'modes::switchRuntime(')]:
