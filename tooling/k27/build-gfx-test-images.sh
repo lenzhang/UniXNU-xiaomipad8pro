@@ -34,7 +34,7 @@
 #
 # Inputs (this repository's out/ unless set): GFX_KC (out/k27/kc-k27-native.bin, built with PianoA830 linked, e.g.
 # `PIANO_GPU=2 PIANO_VMM_PRESENT=0 tooling/k27/build-native-image.sh`), GFX_ADT (out/adt/piano-k27.adt), GFX_FD, GFX_INPUT_SEED
-# (out/inputs/scratch-data.img), GFX_INPUT_TRUST (out/inputs/kernel.macho.trustcache), GFX_BUNDLE (out/turnip-a830/NativeAdrenoMetal.bundle,
+# (out/inputs/scratch-data.img), GFX_INPUT_TRUST (out/inputs/kernel.macho.trustcache), GFX_BUNDLE (out/turnip-a830/NativeAdrenoMetal6.bundle,
 # tooling/metal/build-turnip-a830.sh; rebuilt here when missing), GFX_EXTRA (added to every image), GFX_RESET (piano-reset-after,
 # default 720), GFX_SLEEP (the test sleep, default 240 s; 0 none).
 set -euo pipefail
@@ -44,7 +44,7 @@ ADT=${GFX_ADT:-out/adt/piano-k27.adt}
 FD=${GFX_FD:-out/fd/piano-uefi-A-bundled.fd}
 INPUT_SEED=${GFX_INPUT_SEED:-out/inputs/scratch-data.img}
 INPUT_TRUST=${GFX_INPUT_TRUST:-out/inputs/kernel.macho.trustcache}
-BUNDLE=${GFX_BUNDLE:-out/turnip-a830/NativeAdrenoMetal.bundle}
+BUNDLE=${GFX_BUNDLE:-out/turnip-a830/NativeAdrenoMetal6.bundle}
 LOG=${GFX_LOG-'process == "WindowServer" OR process == "SecurityAgent" OR process == "loginwindow"'}
 WALLPAPER=${DESK_WALLPAPER:-still}
 case $WALLPAPER in still|video) ;; *) echo "build-gfx-test-images: DESK_WALLPAPER=$WALLPAPER: still or video" >&2; exit 1 ;; esac

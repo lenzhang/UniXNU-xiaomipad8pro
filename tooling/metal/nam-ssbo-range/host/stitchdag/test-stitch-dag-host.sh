@@ -36,8 +36,8 @@ if [ "$#" -eq 0 ]; then
     if [ -n "$nam_input" ]; then
         is_stitch_nam "$nam_input" || { echo "FAIL: STITCH_DAG_NAM lacks bridge DAG stitching: $nam_input" >&2; exit 2; }
     else
-        for cand in "$root/out/metal-unified/hybrid/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" \
-                    ${common_root:+"$common_root/out/metal-unified/hybrid/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"} \
+        for cand in "$root/out/metal-unified/hybrid/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal" \
+                    ${common_root:+"$common_root/out/metal-unified/hybrid/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal"} \
                     "$user_home/scratch/nam-ws-frame-overlap-1214/out/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal" \
                     "$user_home/scratch/nam-memoryless-1214/out/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"; do
             if is_stitch_nam "$cand"; then

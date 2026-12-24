@@ -1889,7 +1889,7 @@ def addon_tests(tmp):
     check(code != 0 and 'copy or move' in text, 'PIANO_GPU_ADDON=yes: refused')
     code, text = stage_run('--manifest', manifest, '--seed', seed_a, '--trust', trust_a, '--out', tmp / 'out/none',
                            env={'PIANO_GPU_ADDON': 'copy'})
-    check(code != 0 and 'no /Library/GPUBundles/NativeAdrenoMetal.bundle' in text, 'the default name without that plugin: refused')
+    check(code != 0 and 'no /Library/GPUBundles/NativeAdrenoMetal6.bundle' in text, 'the default name without that plugin: refused')
     code, text = stage_run('--manifest', manifest, '--live', tmp / 'out/live', env={'PIANO_GPU_ADDON': 'copy'})
     check(code != 0 and 'seed-only' in text, 'a live layer with PIANO_GPU_ADDON: refused')
     unset = tmp / 'out/unset'

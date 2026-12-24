@@ -5,7 +5,7 @@
 the seed's own /Library/GPUBundles/<name>.bundle cloned to /private/var/ngpu/addons/<name>.bundle (stage.py's seed_gpu_addon), the
 source of the k27 kernel's boot-time view over /System/Library/Extensions (boot-arg sheng-gpu-addon=1).
 
-    seed-gpu-addon.py MATERIAL_DIR OUT_DIR [--mode copy|move] [--name NativeAdrenoMetal]
+    seed-gpu-addon.py MATERIAL_DIR OUT_DIR [--mode copy|move] [--name NativeAdrenoMetal6]
 
 Why a separate step (gpu/safari1, private/host-checks/20261124-browser-gpu/ANALYSIS.md section 10.8): the daily image builder replaces
 the seed with its pinned material (PIANO_V131_MATERIAL) after PAD_USERLAND's staging, so a PIANO_GPU_ADDON staging never reached the
@@ -43,7 +43,7 @@ def main():
     p.add_argument('material', type=Path)
     p.add_argument('out', type=Path)
     p.add_argument('--mode', choices=('copy', 'move'), default='copy')
-    p.add_argument('--name', default='NativeAdrenoMetal')
+    p.add_argument('--name', default='NativeAdrenoMetal6')
     a = p.parse_args()
     material, out = a.material.resolve(), a.out.resolve()
     seed, trust, record = material / 'scratch-data.img', material / 'kernel.macho.trustcache', material / 'userland.json'
