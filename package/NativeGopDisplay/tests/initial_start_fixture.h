@@ -332,7 +332,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
     struct {
-      uint64_t idle = 0, lt2 = 0;
+      uint64_t taken = 0, idle = 0, lt2 = 0;
       unsigned left = 0;
     } completionVbl;
     uint32_t activeCursorSwapID = 0;

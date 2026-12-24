@@ -1116,9 +1116,10 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
 
     // Serialized by the family work loop. Each successful base completion while lit owes WindowServer two vsyncs; a later one
     // extends the same debt, since those vsyncs follow both. Dark drops the debt; cursor-only completions never take it.
-    // idle counts completions that found the tick idle; lt2 counts a prior debt found already stopped.
+    // taken counts the completions that took the debt (the known positive beside lt2's expected 0), idle those of them that found the
+    // tick idle, lt2 a prior debt found already stopped.
     struct {
-        uint64_t idle = 0, lt2 = 0;
+        uint64_t taken = 0, idle = 0, lt2 = 0;
         unsigned left = 0;
     } completionVbl;
     Job refresh, programmed, queued;
@@ -3617,10 +3618,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         absolutetime_to_nanoseconds(reportNow - fReportStart, &periodNs);
         fReportStart = reportNow;
         fReportNext = reportNow + tenSeconds;
-        GOPLOG("period %llu ms: %llu VBL ticks, %llu times the tick stopped while nothing moved%s; completion_idle=%llu "
-               "completion_lt2_ticks=%llu\n", periodNs / 1000000, fTickRuns,
+        GOPLOG("period %llu ms: %llu VBL ticks, %llu times the tick stopped while nothing moved%s; completion_vbl=%llu "
+               "completion_idle=%llu completion_lt2_ticks=%llu\n", periodNs / 1000000, fTickRuns,
                fIdleStops, fVblIdleStop || fFlipMode ? "" : " (native-gop-display-vbl < 2: it runs while the display is on)",
-               fSwapTimeline->completionVbl.idle, fSwapTimeline->completionVbl.lt2);
+               fSwapTimeline->completionVbl.taken, fSwapTimeline->completionVbl.idle, fSwapTimeline->completionVbl.lt2);
         if (fTimedPresent) {
             const bool phase = fTimedPhase.usable(reportNow, fTimedPeriod);
             uint64_t measuredNs = 0;
@@ -3630,7 +3631,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                    fTimedEstimate ? 2u : 1u, unsigned(phase), fTimedEvaluated, fTimedDeferred, fTimedEscapes, fTimedEstimates, measuredNs);
         }
         fTickRuns = fIdleStops = 0;
-        fSwapTimeline->completionVbl.idle = fSwapTimeline->completionVbl.lt2 = 0;
+        fSwapTimeline->completionVbl.taken = fSwapTimeline->completionVbl.idle = fSwapTimeline->completionVbl.lt2 = 0;
         if (fDamageMode) {
             const uint64_t damageFrames = fDamageCopies + fDamageNothing + fWholeNoRegion + fWholeUncovered + fWholePeriodic + fWholeOther;
             GOPLOG("damage: %llu of %llu frames from their dirty regions, mean %llu.%llu%% of the panel, %llu us mean, %llu us max "
@@ -4245,7 +4246,7 @@ IOReturn NativeGopDisplay::do_power_state_change_gated()
     // pending swap to drive a notification after a long sleep.
     if (on && holdChanged)
         flushSwapInfo_gated();
-    if (on && !fDpuPanel && !fDirectEnabled && (fVblStopped || fVblIdle))
+    if (on && !fDpuPanel && !fDirectEnabled && fVblIdle)
         swap_begin_gated();
     return kIOReturnSuccess;
 }
@@ -4313,6 +4314,10 @@ void NativeGopDisplay::publishDisplayPower(bool on)
         fVblIdle = true;
         fVblStopped = true;
         fSwapTimeline->completionVbl.left = 0;
+    } else if (fVblStopped) {
+        // Lit again: idle, not stopped. No tick starts here; the next swap, or a client that waits for a vblank, starts one.
+        fVblStopped = false;
+        fVblIdle = true;
     }
     if (!on) {
         __atomic_store_n(&fCursorDisplayOff, true, __ATOMIC_RELEASE);
@@ -9382,6 +9387,7 @@ void NativeGopDisplay::completeDisplaySwap_gated(IOMFBSwapIORequest *swap)
     const IOReturn status = swap_complete_gated();
     if (builtin && status == kIOReturnSuccess && !cursorOnly && (!fPowerPublished || fPowerPublishedOn)) {
         auto &completion = fSwapTimeline->completionVbl;
+        ++completion.taken;
         if (completion.left && fVblIdle && !fVBLDue)
             ++completion.lt2;   // the previous completion's tick died before both family vsyncs (a regression probe)
         completion.left = goptimed::VblankPhase::kIdleFrames;

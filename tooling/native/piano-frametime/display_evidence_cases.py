@@ -44,7 +44,8 @@ class DisplayEvidenceTests(unittest.TestCase):
             'iv n 0 p50 0 p95 0 p99 0 max 0 us\n'
             'PianoDpu: flips: 120 in the last 1 s (1000 in all: latch mean 20 us\n'
             'PianoDpu: flips: 0 in the last 1 s (18446744073709551615 in all:\n'
-            'NativeGopDisplay: period 1000 ms: 119 VBL ticks, 2 times the tick stopped while nothing moved\n'
+            'NativeGopDisplay: period 1000 ms: 119 VBL ticks, 2 times the tick stopped while nothing moved; '
+            'completion_vbl=61 completion_idle=2 completion_lt2_ticks=0\n'
             'NativeGopDisplay-ext: period 1000 ms: 60 VBL ticks, 0 times the tick stopped while nothing moved\n'
         )
         result = self.report(snapshot(first=2**32 - 56), snapshot(2, 2_000_000, 64, 320), log)

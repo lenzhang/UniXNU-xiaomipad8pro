@@ -88,7 +88,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         struct {
-            uint64_t idle = 0, lt2 = 0;
+            uint64_t taken = 0, idle = 0, lt2 = 0;
             unsigned left = 0;
         } completionVbl;
         struct {

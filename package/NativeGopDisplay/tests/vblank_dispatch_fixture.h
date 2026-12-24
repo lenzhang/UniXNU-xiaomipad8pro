@@ -6,6 +6,7 @@
 #include "../GopRefresh.h"
 #include "../GopSubmitDiagnostics.h"
 #include "../GopTimedPresent.h"
+#include "../SwapChainTimeline.h"
 #include "../../PianoDp/DpObserve.h"
 #include "../../PianoDpu/DpuModes.h"
 #include "../../PianoDpu/PianoDpuFlipClient.h"
@@ -25,6 +26,8 @@ constexpr IOReturn kIOReturnBusy = static_cast<IOReturn>(0xe00002d5);
 constexpr IOReturn kIOReturnOffline = static_cast<IOReturn>(0xe00002d7);
 constexpr IOReturn kIOReturnAborted = static_cast<IOReturn>(0xe00002eb);
 constexpr IOReturn kIOReturnNotReady = static_cast<IOReturn>(0xe00002d8);
+constexpr IOReturn kIOReturnTimeout = static_cast<IOReturn>(0xe00002d6);
+constexpr int THREAD_INTERRUPTED = 2, THREAD_ABORTSAFE = 1;
 constexpr unsigned kIOMessageServicePropertyChange = 1;
 
 static uint64_t now;
@@ -137,7 +140,8 @@ template<class T> T &at(void *object, size_t offset)
     return *reinterpret_cast<T *>(static_cast<unsigned char *>(object) + offset);
 }
 
-#define GOPLOG(...) std::printf(__VA_ARGS__)
+static char gLastLog[1024];
+#define GOPLOG(...) (std::snprintf(gLastLog, sizeof(gLastLog), __VA_ARGS__), std::fputs(gLastLog, stdout))
 #define IOLog(...) GOPLOG(__VA_ARGS__)
 struct NativeGopDisplay : OSObject {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
@@ -161,22 +165,15 @@ struct NativeGopDisplay : OSObject {
     const OSSymbol *fDpuVblankSymbol = nullptr;
     IOService *fDpuVblank = nullptr;
     IOInterruptEventSource *fVblankIrq;
-    struct SwapState {
+    struct SwapState : gopswap::SwapChainTimeline {
         IOInterruptEventSource *dpHeadEvent = nullptr;
         bool dpHeadWatching = false;
         struct {
-            uint64_t idle = 0, lt2 = 0;
+            uint64_t taken = 0, idle = 0, lt2 = 0;
             unsigned left = 0;
         } completionVbl;
-        uint32_t activeCursorSwapID = 0;
-        uint64_t vblankCount = 0, lastVblankTimestampNs = 0;
-        bool isMarkedCursorSwap(uint32_t id) const { return id && activeCursorSwapID == id; }
-        void markCursorSwap(uint32_t id) { activeCursorSwapID = id; }
-        void noteVblank(uint64_t, uint64_t ns)
-        {
-            ++vblankCount;
-            if (ns > lastVblankTimestampNs) lastVblankTimestampNs = ns;
-        }
+        unsigned submitting = 0;
+        uint64_t timeouts = 0;
     } swapState, *fSwapTimeline = &swapState;
     bool dpDisconnected = true;
     IOTimerEventSource timer;
@@ -186,7 +183,31 @@ struct NativeGopDisplay : OSObject {
     gopsubmit::SubmitTimes fSubmitTimes;
     struct { unsigned refreshLeft = 0; } fPipe;
 
-    IOMFBSwapIORequest *queued = nullptr;
+    IOMFBSwapIORequest *queued = nullptr, *current = nullptr, *fence = nullptr;
+    uint32_t lastCompleted = 0, powered = 1;
+    uint8_t started = 1;
+    bool fDirectMayFetch = false;
+    uint64_t fWaitReleased = 0;
+    uint64_t fTicks = 0, fReportStart = 0, fReportNext = 0, fReported = 0, fSubmitted = 0, fDropped = 0, fStalled = 0;
+    // A sleeping waiter lets the timer run: its next callback, or the wait's own deadline when nothing is armed before it.
+    struct ModeGate {
+        NativeGopDisplay *display;
+        unsigned sleeps = 0;
+        int commandSleep(void *, uint64_t deadline, int)
+        {
+            ++sleeps;
+            if (display->timer.due && display->timer.due < deadline) {
+                now = display->timer.due;
+                display->timer.due = 0;
+                vblFired(display, display->fVBL);
+            } else {
+                now = deadline;
+            }
+            return 0;
+        }
+    } modeGate{this}, *fModeGate = &modeGate;
+    bool swapActive_gated() const;
+    IOReturn waitForSwap_gated(uint32_t, uint32_t, uint64_t);
     IOMFBSwapIORequest *fWaitingSwap = nullptr;
     bool runScheduler = false;
     bool presentationOnline() const { return true; }
@@ -263,7 +284,13 @@ struct NativeGopDisplay : OSObject {
     void commitDynamicMode(unsigned);
 };
 
-constexpr size_t kSwapQueueFirst = offsetof(NativeGopDisplay, queued);
+template<class T> T &at(NativeGopDisplay *display, T NativeGopDisplay::*field) { return display->*field; }
+constexpr auto kSwapQueueFirst = &NativeGopDisplay::queued;
+constexpr auto kCurrentSwap = &NativeGopDisplay::current;
+constexpr auto kFenceQueueFirst = &NativeGopDisplay::fence;
+constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
+constexpr auto kHardwarePowered = &NativeGopDisplay::powered;
+constexpr auto kHardwareStarted = &NativeGopDisplay::started;
 
 static void testHardwareTimedPresent(IOInterruptEventSource &irq)
 {
@@ -827,6 +854,84 @@ static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
     std::puts("GOP cursor completion: 119 cursor-only completions cause no debt/re-arm/idle-stop; a base completion does");
 }
 
+// A client waits for the next vblank (ID 0) after wake, before the first swap ends. Both wakes of the DPU path: published by the
+// power change itself, and by jobDoneAction once the worker lit the panel (it runs swap_begin_gated after the publication).
+static void testVblankWaitAfterWake(IOInterruptEventSource &irq)
+{
+    const uint64_t period = goprefresh::periodNs(120);
+    for (const bool workerWake : {false, true}) {
+        NativeGopDisplay display;
+        IOMFBSwapIORequest swap{};
+        beginCompletionGrace(display, irq, swap, 700 * period);
+        display.publishDisplayPower(false);
+        display.swap_begin_gated();
+        now += 1000 * period;
+        display.publishDisplayPower(true);
+        if (workerWake)
+            display.swap_begin_gated();
+        assert(display.fVblIdle && !display.fVBLDue && !display.timer.due && !display.fVblankArmed);   // no tick nobody asked for
+
+        const uint64_t start = now;
+        const IOReturn status = display.waitForSwap_gated(0, 8, start + 3 * period);
+        if (status != kIOReturnSuccess)
+            std::fprintf(stderr, "vblank wait after wake (worker=%d): status=%#x waited_ns=%llu stopped=%d\n", workerWake,
+                         static_cast<unsigned>(status), static_cast<unsigned long long>(now - start), display.fVblStopped);
+        assert(status == kIOReturnSuccess && now == start + period);   // at the edge, not at the deadline
+        assert(display.modeGate.sleeps == 1 && !display.swapState.timeouts);
+        assert(!display.fVblStopped && display.fVblIdle && !display.fVBLDue && !display.timer.due && !display.fVblankArmed);   // one shot
+    }
+
+    // The copy path with native-gop-display-vbl=1: the dark stop leaves the tick "stopped, not idle". Wake must leave it idle, which is
+    // what do_power_state_change_gated restarts on.
+    NativeGopDisplay copy;
+    copy.runScheduler = true;
+    copy.fFlipMode = false;
+    copy.publishDisplayPower(false);
+    copy.swap_begin_gated();
+    assert(copy.fVblStopped && !copy.fVblIdle && !copy.timer.due);
+    copy.publishDisplayPower(true);
+    assert(!copy.fVblStopped && copy.fVblIdle && !copy.timer.due);
+    copy.swap_begin_gated();
+    assert(!copy.fVblStopped && !copy.fVblIdle && copy.timer.due);
+    std::puts("GOP wake: idle, not stopped; a vblank wait before the first swap ends at one on-demand edge");
+}
+
+// completion_vbl= is the known positive beside completion_lt2_ticks=0: base completions that took the debt, nothing else.
+static void testCompletionCounter()
+{
+    NativeGopDisplay display;
+    display.fTimedPresent = display.fTimedEstimate = false;
+    const auto &completion = display.fSwapTimeline->completionVbl;
+    IOMFBSwapIORequest swap{};
+    const auto complete = [&](uint32_t id) {
+        swap.id = id;
+        display.completeDisplaySwap_gated(&swap);
+    };
+    for (uint32_t id = 1; id <= 3; ++id)
+        complete(id);
+    assert(completion.taken == 3);
+    display.fSwapTimeline->markCursorSwap(4);
+    complete(4);                                          // cursor-only
+    display.familyCompletionStatus = kIOReturnAborted;
+    complete(5);                                          // failed
+    display.familyCompletionStatus = kIOReturnSuccess;
+    display.publishDisplayPower(false);
+    complete(6);                                          // dark
+    assert(display.familyCompletions == 6 && completion.taken == 3);
+    display.publishDisplayPower(true);
+    complete(7);
+    assert(completion.taken == 4);
+
+    // The production period line prints it and starts the next period at zero.
+    display.swap_begin_gated();
+    display.fSubmitted = 7;
+    now = display.fReportNext;
+    display.swap_begin_gated();
+    assert(strstr(gLastLog, "; completion_vbl=4 completion_idle=1 completion_lt2_ticks=0\n"));
+    assert(!completion.taken && !completion.idle && !completion.lt2);
+    std::puts("GOP completion counter: lit base completions only; printed and reset with the period line");
+}
+
 static int regressionCase(const char *name, IOInterruptEventSource &irq)
 {
     if (!strcmp(name, "dark-debt")) testDebtDroppedAtDark(irq);
@@ -835,6 +940,8 @@ static int regressionCase(const char *name, IOInterruptEventSource &irq)
     else if (!strcmp(name, "dark-waiting")) testWaitingSwapPowersOff(irq);
     else if (!strcmp(name, "completion-result")) testFailedCompletion();
     else if (!strcmp(name, "cursor-idle")) testCursorCompletionIdleStops(irq);
+    else if (!strcmp(name, "wake-vblank-wait")) testVblankWaitAfterWake(irq);
+    else if (!strcmp(name, "completion-counter")) testCompletionCounter();
     else return -1;
     return 0;
 }
@@ -854,6 +961,8 @@ int main(int argc, char **argv)
     testWaitingSwapPowersOff(irq);
     testFailedCompletion();
     testCursorCompletionIdleStops(irq);
+    testVblankWaitAfterWake(irq);
+    testCompletionCounter();
     testHardwareTimedPresent(irq);
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
@@ -903,5 +1012,5 @@ int main(int argc, char **argv)
     PianoDpuVblankRequest request{sizeof(request), kPianoDpuVblankVersion, 1, kPianoDpuVsyncIntf1, 0};
     assert(dpu.callPlatformFunction(name, false, &request, &irq, nullptr, nullptr) == kIOReturnOffline);
     assert(!request.outLive && gFlipper.intrEn == 0);
-    std::puts("GOP vblank dispatch: 14 cases passed (timed present, queue idle, power and watchdog, software pacing, completion latencies, idle completion, timer completion, dark debt/wake/completion/waiting, completion admission, cursor idle stops, refusal status)");
+    std::puts("GOP vblank dispatch: 16 cases passed (timed present, queue idle, power and watchdog, software pacing, completion latencies, idle completion, timer completion, dark debt/wake/completion/waiting, completion admission, cursor idle stops, vblank wait after wake, completion counter, refusal status)");
 }

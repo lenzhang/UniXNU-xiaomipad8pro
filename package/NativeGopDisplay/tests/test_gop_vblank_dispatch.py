@@ -42,6 +42,7 @@ def main():
          'void NativeGopDisplay::vblankIrqFired', 'bool NativeGopDisplay::deferTimedPresent',
          'void NativeGopDisplay::vblFired', 'void NativeGopDisplay::publishDisplayPower',
          'void NativeGopDisplay::swapEdge_gated', 'void NativeGopDisplay::completeDisplaySwap_gated',
+         'bool NativeGopDisplay::swapActive_gated', 'IOReturn NativeGopDisplay::waitForSwap_gated',
          'IOReturn NativeGopDisplay::swap_begin_gated'], args.revision)
     eligibility = methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                           optional=['bool NativeGopDisplay::timedVblankEligible'])
@@ -53,12 +54,15 @@ def main():
                                   'void NativeGopDisplay::commitDynamicMode']))
     hotplug = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                            optional=['void NativeGopDisplay::dpHeadChanged']))
-    # Run the production power/dark prologue and drain call, then the production
-    # VBL scheduling tail. Only queue admission and the large diagnostic block
-    # are fixture code; the dark early return and debt decrement are production.
+    # Run the production power/dark prologue and drain call, the period line with
+    # its counters, then the production VBL scheduling tail. Only queue admission
+    # and the rest of the diagnostic block are fixture code; the dark early return
+    # and debt decrement are production.
     prologue = swap_begin.split('    // The refresh countdown', 1)[0]
     _, schedule = swap_begin.split('    // D6: no tick', 1)
-    begin = prologue + '''    (void)frames;
+    report = swap_begin.split('    // About every 10 s while swaps arrive', 1)[1].split('        if (fDamageMode) {', 1)[0]
+    begin = prologue + '    // About every 10 s while swaps arrive' + report + '''    }
+    (void)frames;
     (void)pacedWake;
     (void)waitingForTime;
     (void)waitingForHold;
