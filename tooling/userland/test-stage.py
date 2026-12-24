@@ -144,7 +144,7 @@ def manifest_tests(tmp):
     ofiles = {f['dest']: f for f in osk['files']}
     wjob = plistlib.loads((D / ofiles[watcher]['sources'][0]).read_bytes())
     check(osk['on'] and wjob['LimitLoadToSessionType'] == 'LoginWindow' and
-          wjob['ProgramArguments'] == ['/bin/bash', setup, '--watch-session'] and
+          wjob['ProgramArguments'][4:] == ['/bin/bash', setup, '--watch-session'] and
           ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
           'OSK stages the ordered session setup and Simplified Pinyin helper')
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
@@ -393,7 +393,31 @@ case "$1" in
              esac ;;
         esac ;;
     esac ;;
-  print-disabled) while read -r x; do case $x in "$2"/*) printf '\t"%s" => disabled\n' "${x#"$2"/}" ;; esac; done < "$L/disabled" ;;
+  # The LoginWindow domain has no override list; user/<uid> and gui/<uid> share one. launchd answers before its file
+  # (disabled.plist, disabled.<uid>.plist) is written; $LAUNCHD/override-delay is that delay ("never": it is not written).
+  # $LAUNCHD/no-user-domain: no process of uid 501 yet, so its domain exists only once an override makes it.
+  print-disabled|disable|enable)
+    case "$2" in gui/0|gui/0/*) echo 'Domain does not support specified action' >&2; exit 125 ;; gui/*) t=user/${2#gui/} ;; *) t=$2 ;; esac
+    if [ "$1" = print-disabled ]; then
+      case "$t" in user/*) if [ -e "$L/no-user-domain" ]; then echo "Could not find domain for user: ${t#user/}" >&2; exit 113; fi ;; esac
+      while read -r x; do case $x in "$t"/*) printf '\t"%s" => disabled\n' "${x#"$t"/}" ;; esac; done < "$L/disabled"
+      while read -r x; do case $x in "$t"/*) printf '\t"%s" => enabled\n' "${x#"$t"/}" ;; esac; done < "$L/enabled"
+      exit 0
+    fi
+    label=${t##*/}; d=${t%/*}
+    rm -f "$L/no-user-domain"
+    for f in disabled enabled; do grep -vxF "$t" "$L/$f" > "$L/$f.new"; mv "$L/$f.new" "$L/$f"; done
+    if [ "$1" = disable ]; then echo "$t" >> "$L/disabled"; value=true; else echo "$t" >> "$L/enabled"; value=false; fi
+    delay=0; [ ! -f "$L/override-delay" ] || delay=$(cat "$L/override-delay")
+    [ "$delay" != never ] || exit 0
+    db=$PIANO_USERLAND_ROOT/private/var/db/com.apple.xpc.launchd
+    case "$d" in system) f=$db/disabled.plist ;; *) f=$db/disabled.${d#user/}.plist ;; esac
+    record() {
+      mkdir -p "$db"
+      /usr/libexec/PlistBuddy -c "Set :$label $value" "$f" > /dev/null 2>&1 ||
+        /usr/libexec/PlistBuddy -c "Add :$label bool $value" "$f" > /dev/null 2>&1
+    }
+    if [ "$delay" = 0 ]; then record; else (sleep "$delay"; record) > /dev/null 2>&1 & fi ;;
   bootstrap) label=$(basename "$3" .plist)
     if grep -qxF "$2/$label" "$L/disabled"; then echo "Bootstrap failed: 119: Service is disabled" >&2; exit 119; fi
     if [ "$(plutil -extract Disabled raw -o - "$3" 2>/dev/null)" = true ] && ! grep -qxF "$2/$label" "$L/enabled"; then

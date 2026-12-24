@@ -136,8 +136,8 @@ with `KeepAlive={SuccessfulExit=false}` and `ThrottleInterval=30`; success remai
 - **Exceptions.** The USB recovery shell keeps its own legacy job, byte for byte, at
   `/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist`: it must not depend on this mechanism. The seed's boot job
   `org.droidvm.run.0` (and a desktop seed's `com.unixnu.piano-userland-bootstrap`) is the seed's, untouched.
-- **No switches.** Nothing here is user-disableable from Settings; owner choices recorded by Step 87
-  (`/Library/Preferences/com.unixnu.piano.startup-migrated`) no longer apply and the file is left alone.
+- **Switches.** Nothing here has a switch in Settings. `launchctl disable` turns a task off for good, and what was off before
+  the hand-over is off after it ("Owner choices" below).
 - **Guard.** No Piano plist but the USB shell's is staged under `/Library/LaunchDaemons` or `/Library/LaunchAgents`
   (`test-startup-jobs.py`); `install.sh --check` requires every view label's loaded definition at its expected App-cryptex
   path (the alias or canonical Preboot spelling), accepts a completed LaunchOnlyOnce job and an unavailable session domain,
@@ -169,6 +169,43 @@ registration profile is durable, then are retired by rename before the journal c
 live while a hand-over or reboot is pending, so no registration, bootstrap or bootout changes the running boot.
 `test-startup-jobs.py` models the old and new BTM sets and both `-aqua` labels at every cut, resumes the installer from the
 cuts, and executes the arbitration helper against pending, done and parked-failed profiles.
+
+### Owner choices: off before, off after
+
+A task that does not run today because it was switched off does not run after the hand-over, in either direction. `install.sh`
+reads the state before its first change, records it (`/private/var/db/piano-userland/startup-choices.tsv`: domain, label, on or
+off, why), sets the new layout's switches, waits until launchd's own file holds them, flushes the volume, and only then opens
+the hand-over journal. So at every cut both layouts find the task switched off. If the state cannot be read or recorded, no
+startup job changes and the old layout keeps running.
+
+| Task runs in the 92k layout from | It is off when |
+| --- | --- |
+| the supervisor (28 tasks) | its label is in `/Library/Preferences/com.unixnu.piano.startup-disabled`; or `startup-migrated` has `disabled`, `default-off`, `pending` or `unregistered` for it in `system`, `gui/<uid>` or `gui/0`; or its supervisor is disabled in launchd or off in Login Items |
+| its own `/Library` plist (`lw-quiet`, `power-settings`, `wifi-join`, `osk-watch-loginwindow`, Bluetooth) | launchd has it disabled, or its Login Items record is off |
+| Piano Monitor's bundle (`osk-watch`, `passd-policy`; per account) | launchd has it disabled, its Login Items record is off, or it is not registered although the account's registration ran |
+
+The switch in the view layout:
+
+- **System jobs:** `sudo launchctl disable system/<label>`; `enable` turns the job on again at the next boot.
+- **Session jobs (`-aqua` agents and the other Aqua ones):** `sudo launchctl disable user/<uid>/<label>`, per account.
+  `user/<uid>` and `gui/<uid>` use one override list (`/private/var/db/com.apple.xpc.launchd/disabled.<uid>.plist`), and launchd
+  makes the `user/<uid>` domain on demand, so root sets it with nobody logged in. An account made later starts with every task on.
+- **The two LoginWindow jobs:** launchd keeps no override list for that domain (`launchctl disable gui/0/<label>` fails with
+  125). Their plists look for their own label in `/Library/Preferences/com.unixnu.piano.startup-disabled`, one label per line,
+  and exit successfully when it is there. Only these two jobs read that file in the view layout.
+
+`install.sh --check` prints one line per task, `startup task <label>: on ...` or `off (<why>; on again: <command>)`; a task that
+is off is not a failure. The USB recovery shell has no line and no switch.
+
+Rollback starts from the two preference files as they were before the upgrade and edits only the lines of tasks whose state
+changed since, so without a change both are byte-equal. The bundled agents get their override under the old label; a job with
+its own `/Library` plist keeps the one it has. The 92k layout can switch `osk-watch-loginwindow` off only in Login Items, which
+no supported command can write: while that task is off, its view plist and its line in `startup-disabled` stay, and launchd
+refuses the later `/Library` job of the same label. Rolling back with 92k's own `install.sh` instead of the current one (the
+commands are in userland.md, 7.4) carries nothing over.
+
+No Piano program has a user interface for these switches. Piano Monitor toggles its own login item, and Piano Tablet Settings
+has no startup setting. A switch in either app is a new Mach-O, so it needs a boot trust-cache change.
 
 ## Step 87 design (superseded 2026-12-24)
 

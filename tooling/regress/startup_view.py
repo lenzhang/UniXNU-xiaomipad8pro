@@ -48,7 +48,7 @@ def rule():
     clauses = []
     for label, directory, domain, once in jobs():
         expected = '/System/(?:Cryptexes|Volumes/Preboot/Cryptexes)/App/System/Library/' + directory + '/' + re.escape(label) + r'\.plist'
-        states = [expected]
+        states = [expected, 'off-by-owner']   # launchctl disable: the owner's choice (install.sh --check names its reason)
         if once:
             states.append('complete')
         if domain in ('aqua', 'loginwindow'):
@@ -68,7 +68,7 @@ def rule():
 
 
 def evidence(prefix=ALIAS, *, once=False, aqua='loaded', loginwindow='loaded', bluetooth=False,
-             omit=None, wrong=None, btm=()):
+             omit=None, wrong=None, off=None, btm=()):
     """Host fixture in the report grammar; PREFIX can be the measured canonical path."""
     lines = []
     for label, directory, domain, run_once in jobs():
@@ -77,6 +77,8 @@ def evidence(prefix=ALIAS, *, once=False, aqua='loaded', loginwindow='loaded', b
         selected = loginwindow if domain == 'loginwindow' else aqua if domain == 'aqua' else 'loaded'
         if selected == 'deferred':
             state = 'deferred-' + domain
+        elif label == off:
+            state = 'off-by-owner'
         elif once and run_once:
             state = 'complete'
         elif wrong == label:
@@ -100,5 +102,5 @@ def command():
         target = 'system' if domain == 'system' else 'gui/0' if domain == 'loginwindow' else 'gui/$u'
         reports.append(f'report {label} {directory} {target}')
     reports = '; '.join(reports)
-    body = r'''u=$(/usr/bin/stat -f %u /dev/console); report() { l=$1; dir=$2; d=$3; alias=/System/Cryptexes/App/System/Library/$dir/$l.plist; canonical=/System/Volumes/Preboot/Cryptexes/App/System/Library/$dir/$l.plist; if [ "$d" = gui/0 ] && ! /bin/launchctl print gui/0 >/dev/null 2>&1; then echo "job $l deferred-loginwindow"; return; fi; if [ "$d" = "gui/$u" ] && [ "$u" -lt 501 ] 2>/dev/null; then echo "job $l deferred-aqua"; return; fi; out=$(/bin/launchctl print "$d/$l" 2>/dev/null); rc=$?; once=0; case "$rc" in 3|113|125) once=1;; esac; p=$(printf '%s\n' "$out" | /usr/bin/sed -n 's/^[[:space:]]*path = //p' | /usr/bin/head -1); case "$p" in "$alias"|"$canonical") echo "job $l $p" ;; *) if [ "$once" = 1 ] && [ "$(/usr/bin/plutil -extract LaunchOnlyOnce raw -o - "$alias" 2>/dev/null)" = true ]; then echo "job $l complete"; elif [ -n "$p" ]; then echo "job $l wrong $p"; else echo "job $l missing"; fi ;; esac; }; REPORTS; if [ -f /System/Cryptexes/App/System/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist ]; then report com.unixnu.piano-bluetooth-path1 LaunchDaemons system; else echo 'optional com.unixnu.piano-bluetooth-path1 absent'; fi; for f in /Library/LaunchDaemons/com.unixnu.piano* /Library/LaunchAgents/com.unixnu.piano*; do [ ! -e "$f" ] || echo "library ${f##*/}"; done; /usr/bin/sfltool dumpbtm 2>&1 | /usr/bin/awk 'function record( id) { id=identifier; sub(/^(0x[0-9a-fA-F]+|[0-9]+)[.]/,"",id); if (url ~ /PianoMonitor[.]app\/Contents\/Library\/LaunchAgents\/|^Contents\/Library\/LaunchAgents\//) { id=url; sub(/^.*\//,"",id); sub(/[.]plist\/?$/,"",id) } if (id ~ /^com[.]unixnu[.]piano[A-Za-z0-9_.-]*$/ && type != "") print "btm", id, type, enabled && allowed ? "enabled" : "blocked"; identifier=url=type=""; enabled=allowed=0 } /^[[:space:]]*#[0-9]+:[[:space:]]*$/ {record(); next} {sub(/^[[:space:]]*/,"")} /^Identifier:/ {identifier=$2} /^URL:/ {url=$2} /^Type: legacy daemon/ {type="daemon"} /^Type: legacy agent/ {type="loose-agent"} /^Type: agent[[:space:]]/ {type="bundled-agent"} /^Type: app[[:space:]]/ {type="app"} /^Disposition:/ {enabled=($0 ~ /[\[,][[:space:]]*enabled[,\]]/); allowed=($0 ~ /[\[,][[:space:]]*allowed[,\]]/)} END {record()}';'''
+    body = r'''u=$(/usr/bin/stat -f %u /dev/console); report() { l=$1; dir=$2; d=$3; alias=/System/Cryptexes/App/System/Library/$dir/$l.plist; canonical=/System/Volumes/Preboot/Cryptexes/App/System/Library/$dir/$l.plist; if [ "$d" = gui/0 ] && ! /bin/launchctl print gui/0 >/dev/null 2>&1; then echo "job $l deferred-loginwindow"; return; fi; if [ "$d" = "gui/$u" ] && [ "$u" -lt 501 ] 2>/dev/null; then echo "job $l deferred-aqua"; return; fi; out=$(/bin/launchctl print "$d/$l" 2>/dev/null); rc=$?; once=0; case "$rc" in 3|113|125) once=1;; esac; p=$(printf '%s\n' "$out" | /usr/bin/sed -n 's/^[[:space:]]*path = //p' | /usr/bin/head -1); case "$p" in "$alias"|"$canonical") echo "job $l $p" ;; *) if [ -z "$p" ] && /bin/launchctl print-disabled "$d" 2>/dev/null | /usr/bin/grep -F "\"$l\" " | /usr/bin/grep -Eq 'disabled|true'; then echo "job $l off-by-owner"; elif [ "$once" = 1 ] && [ "$(/usr/bin/plutil -extract LaunchOnlyOnce raw -o - "$alias" 2>/dev/null)" = true ]; then echo "job $l complete"; elif [ -n "$p" ]; then echo "job $l wrong $p"; else echo "job $l missing"; fi ;; esac; }; REPORTS; if [ -f /System/Cryptexes/App/System/Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist ]; then report com.unixnu.piano-bluetooth-path1 LaunchDaemons system; else echo 'optional com.unixnu.piano-bluetooth-path1 absent'; fi; for f in /Library/LaunchDaemons/com.unixnu.piano* /Library/LaunchAgents/com.unixnu.piano*; do [ ! -e "$f" ] || echo "library ${f##*/}"; done; /usr/bin/sfltool dumpbtm 2>&1 | /usr/bin/awk 'function record( id) { id=identifier; sub(/^(0x[0-9a-fA-F]+|[0-9]+)[.]/,"",id); if (url ~ /PianoMonitor[.]app\/Contents\/Library\/LaunchAgents\/|^Contents\/Library\/LaunchAgents\//) { id=url; sub(/^.*\//,"",id); sub(/[.]plist\/?$/,"",id) } if (id ~ /^com[.]unixnu[.]piano[A-Za-z0-9_.-]*$/ && type != "") print "btm", id, type, enabled && allowed ? "enabled" : "blocked"; identifier=url=type=""; enabled=allowed=0 } /^[[:space:]]*#[0-9]+:[[:space:]]*$/ {record(); next} {sub(/^[[:space:]]*/,"")} /^Identifier:/ {identifier=$2} /^URL:/ {url=$2} /^Type: legacy daemon/ {type="daemon"} /^Type: legacy agent/ {type="loose-agent"} /^Type: agent[[:space:]]/ {type="bundled-agent"} /^Type: app[[:space:]]/ {type="app"} /^Disposition:/ {enabled=($0 ~ /[\[,][[:space:]]*enabled[,\]]/); allowed=($0 ~ /[\[,][[:space:]]*allowed[,\]]/)} END {record()}';'''
     return 'sudo ' + body.replace('REPORTS', reports)

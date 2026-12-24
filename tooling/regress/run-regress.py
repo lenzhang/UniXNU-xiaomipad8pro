@@ -62,7 +62,7 @@ HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
 # Read-only launchctl queries for the override table, the two services checked by the rows, and one service per startup job
 # plist of the App-cryptex view (row startup-jobs-system-view-no-login-items: "$l" is the plist's label, "$u" the console uid).
 READONLY_LAUNCHCTL = re.compile(
-    r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|"
+    r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+|\"\$d\")|"
     r"print system/(?:com\.unixnu\.piano-lw-quiet|com\.apple\.WindowServer)|"
     r"print gui/0|"
     r'print "(?:(?:system|gui/\$u)/\$l|\$d/\$l)")(?![\w./-])')

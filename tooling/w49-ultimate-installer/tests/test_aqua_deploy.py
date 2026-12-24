@@ -357,6 +357,13 @@ mkdir -p "$TABLET/loaded/gui/501"; touch "$TABLET/loaded/gui/501/{AGENT}"
 
         session = AquaSession("", "gui/501", evidence())
         self.assertIsNone(qualify_jobs(manifest, session))
+        # A task the owner switched off is evidence too, and the per-task summary of --check is no job line.
+        rotation = "com.unixnu.piano-rotated"
+        off = evidence(omit=rotation) + (
+            f"piano-userland: {rotation}: on in the manifest, turned off by the owner (launchctl disable)\n"
+            f"piano-userland: startup task {rotation}: off (uid 501: owner preference startup-migrated: disabled; "
+            f"on again: sudo launchctl enable user/501/{rotation})\n")
+        self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", off)))
         with self.assertRaisesRegex(ValueError, "Missing job evidence.*wifi-supplicant"):
             qualify_jobs(manifest, AquaSession("", "gui/501", evidence(omit="com.unixnu.piano-wifi-supplicant")))
         with self.assertRaisesRegex(ValueError, "Missing job evidence"):

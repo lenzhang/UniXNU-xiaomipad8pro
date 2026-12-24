@@ -527,7 +527,7 @@ loaded = set((state / "loaded").read_text().split()) if (state / "loaded").exist
 if args[0] == "print":
     sys.exit(0 if args[1] in loaded else 113)
 if args[0] == "print-disabled":
-    sys.exit(1)
+    sys.exit(0)
 if args[0] == "bootstrap":
     label = Path(args[1]) / Path(args[2]).stem
     (state / "loaded").write_text(" ".join(sorted(loaded | {str(label)})) + "\n")
