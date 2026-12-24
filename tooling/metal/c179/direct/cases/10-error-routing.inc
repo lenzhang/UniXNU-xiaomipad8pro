@@ -94,20 +94,20 @@ id<MTLRenderCommandEncoder> checkFailure(id<MTLCommandQueue> queue, id<MTLBuffer
     require(encoder && indirect && !command.error, "create the missing indirect draw fixture");
     encoder.label = @"dm10 indirect draw";
     [command presentDrawable:drawable];
-    // A draw the encoder does not answer (the tessellation indirect draw; the plain indirect draws
+    // A draw the encoder does not answer (the mesh indirect draw; the plain indirect draws
     // are dm-114's): its selector reaches the base class's missing-selector path.
-    const SEL selector = @selector(drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:);
-    require(![encoder respondsToSelector:selector], "the patch indirect draw must enter selector forwarding");
+    const SEL selector = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+    require(![encoder respondsToSelector:selector], "the mesh indirect draw must enter selector forwarding");
     const auto count = failures();
-    [encoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
-           indirectBuffer:indirect indirectBufferOffset:0];
+    [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
+            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
     NSError* first = command.error;
     require(first && [first.domain isEqualToString:MTLCommandBufferErrorDomain] &&
             [first.localizedDescription containsString:NSStringFromSelector(selector)] &&
             [first.localizedDescription containsString:encoder.label],
             "first command error needs its domain, selector and label");
-    [encoder drawPatches:MTLPrimitiveTypeTriangleStrip patchIndexBuffer:indirect patchIndexBufferOffset:0
-           indirectBuffer:indirect indirectBufferOffset:0];
+    [encoder drawMeshThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
+            threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
     [encoder endEncoding];
     [encoder endEncoding];
 
@@ -299,7 +299,7 @@ static void dm10(id<MTLDevice> device, char** argv)
     expectOnce(log, texture, @selector(newSharedTextureHandle));
     expectOnce(log, detached, setter);
     expectOnce(log, failedEncoder,
-               @selector(drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:));
+               @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:));
     require(log.find(" selector=protectionOptions\n") == std::string::npos &&
             log.find(" selector=setProtectionOptions:\n") == std::string::npos &&
             log.find(" selector=setImageblockWidth:height:\n") == std::string::npos,
