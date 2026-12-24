@@ -14,7 +14,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "piano-swap-vm"
-PLIST = HERE / "com.unixnu.piano-swap-vm.plist"
+PLIST = HERE / "startup-jobs/LaunchDaemons/com.unixnu.piano-swap-vm.plist"   # a view job (docs/startup-jobs.md)
+VIEW_JOB = "/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-swap-vm.plist"
 REAL = "--real-apfs" in sys.argv
 MIB = 1 << 20
 PREFIX = "/System/Volumes/VM/swapfile"
@@ -506,7 +507,7 @@ def install_tests(tmp):
     unit = next((u for u in manifest["unit"] if u["name"] == "piano-swap-vm"), None)
     files = {f["dest"]: f for f in (unit or {}).get("file", [])}
     check(unit is not None and unit.get("default_on") is True and files.get("/usr/local/libexec/piano-swap-vm", {}).get("mode") == "0755"
-          and files.get("/Library/LaunchDaemons/com.unixnu.piano-swap-vm.plist", {}).get("mode") == "0644"
+          and files.get("@startup/LaunchDaemons/com.unixnu.piano-swap-vm.plist", {}).get("mode") == "0644"
           and all(f.get("build") == "copy" for f in files.values())
           and all((HERE.parents[1] / f["source"]).is_file() for f in files.values()) and len(files) == 2,
           "configs/userland.toml: the unit is on, its script 0755 and its job file 0644, copied from the two sources")
@@ -561,7 +562,7 @@ class Layer:
         import stage
         built = []
         for dest, mode, data in ([( "/usr/local/libexec/piano-swap-vm", "0755", SCRIPT.read_bytes()),
-                                  ("/Library/LaunchDaemons/com.unixnu.piano-swap-vm.plist", "0644", PLIST.read_bytes())] if unit else []):
+                                  (VIEW_JOB, "0644", PLIST.read_bytes())] if unit else []):
             item = {"unit": "piano-swap-vm", "dest": dest, "name": Path(dest).name, "kind": stage.dest_kind(dest),
                     "owner": "root:wheel", "mode": mode, "on": True, "sha256": hashlib.sha256(data).hexdigest()}
             if item["kind"] != "file":
@@ -585,9 +586,9 @@ def installer_tests(tmp):
         code, out = layer.run()
         check(code == 0 and "--boot done: ok" in out and len(layer.rig.added()) == 1 and "piano-swap-vm: volume: /dev/disk9s2" in out
               and "; added)" in out, f"{tag}: the first install adds the volume once: {[l for l in out.splitlines() if 'swap' in l]}")
-        check((layer.root / "private/var/db/piano-swap-vm/volume").is_file() and
-              any(c.startswith("bootstrap system ") and c.endswith("com.unixnu.piano-swap-vm.plist") for c in layer.calls),
-              f"{tag}: recorded, and the job loaded")
+        check((layer.root / "private/var/db/piano-swap-vm/volume").is_file() and (layer.root / VIEW_JOB.lstrip("/")).is_file()
+              and not any("com.unixnu.piano-swap-vm" in c for c in layer.calls),
+              f"{tag}: recorded, and the job file in the view for launchd's next boot scan (nothing loaded now)")
         code, out = layer.run("--live")
         check(code == 0 and len(layer.rig.added()) == 1 and "; recorded)" in out and "--live done: ok" in out, f"{tag}: a second install adds nothing")
         code, out = layer.run("--check")
@@ -595,7 +596,7 @@ def installer_tests(tmp):
         layer.render(False)
         code, out = layer.run("--live")
         check(code == 0 and "piano-swap-vm: no fallback to roll back" in out and not (layer.root / "usr/local/libexec/piano-swap-vm").exists()
-              and any(c == "bootout system/com.unixnu.piano-swap-vm" for c in layer.calls), f"{tag}: dropped from the manifest: rolled back, out, removed")
+              and not (layer.root / VIEW_JOB.lstrip("/")).exists(), f"{tag}: dropped from the manifest: rolled back, its files removed")
         layer = Layer(tmp / f"{tag}-refused", shell)
         layer.rig.volume(roles=())
         code, out = layer.run()

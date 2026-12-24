@@ -55,19 +55,23 @@ class PrepareOverlay(unittest.TestCase):
         rows, files = stage.read_staging(tmp / 'prepared/staging')
         by_dest = {r[8]: r for r in rows}
         self.assertNotIn(legacy, by_dest)
-        self.assertEqual(by_dest[stage.AGENT_DIR + coreimage + '.plist'][2], '0')
-        self.assertEqual(sum(r[2] == '1' for r in rows if stage.BUNDLED_AGENT.fullmatch(r[8])), 8)
+        self.assertNotIn(stage.AGENT_DIR + coreimage + '.plist', by_dest)   # the Core Image apply agent has no job any more
+        # Piano Monitor's two embedded agents stay in its seal as inert resources; no other agent is embedded.
+        self.assertEqual({Path(r[8]).stem for r in rows if stage.BUNDLED_AGENT.fullmatch(r[8])},
+                         {'com.unixnu.piano-osk-watch', 'com.unixnu.piano-passd-policy'})
         self.assertEqual(files[by_dest[stage.MONITOR][7]], (app / 'Contents/MacOS/PianoMonitor').read_bytes())
-        self.assertEqual(by_dest['/Library/LaunchDaemons/com.unixnu.piano-first-login.plist'][1:3], ['daemon', '1'])
+        view = '/private/var/ngpu/app-library/'
+        self.assertEqual(by_dest[view + 'LaunchDaemons/com.unixnu.piano-first-login.plist'][1:3], ['file', '1'])
         self.assertEqual(by_dest[daemon][1], 'daemon')
         self.assertEqual(plistlib.loads(files[by_dest[daemon][7]])['ProgramArguments'], [helper])
         for name in ('osk-watch', 'rotated'):
-            row = by_dest[f'/Library/LaunchAgents/com.unixnu.piano-{name}-loginwindow.plist']
-            self.assertEqual(row[1:3], ['agent', '1'])
+            row = by_dest[f'{view}LaunchAgents/com.unixnu.piano-{name}-loginwindow.plist']
+            self.assertEqual(row[1:3], ['file', '1'])
             job = plistlib.loads(files[row[7]])
-            self.assertEqual(job['AssociatedBundleIdentifiers'], ['com.unixnu.piano-monitor'])
-            self.assertTrue(job['ProgramArguments'][0].startswith('/usr/local/libexec/piano-'))
-
+            self.assertEqual(job['LimitLoadToSessionType'], 'LoginWindow')
+            self.assertNotIn('AssociatedBundleIdentifiers', job)
+        # Nothing of ours under /Library's launchd directories but the fixture's own historical daemon.
+        self.assertEqual([d for d in by_dest if d.startswith(('/Library/LaunchAgents/', '/Library/LaunchDaemons/'))], [daemon])
 
 if __name__ == '__main__':
     unittest.main()

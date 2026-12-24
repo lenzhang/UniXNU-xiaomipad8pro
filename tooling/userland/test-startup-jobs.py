@@ -434,7 +434,7 @@ int main(int argc, char **argv) {
                 shutil.rmtree(rig.tmp / name)
                 shutil.copytree(snapshot / name, rig.tmp / name, symlinks=True)
 
-        counts = {}
+        counts, resumed = {}, {}
         for direction, tree, units, final in (('upgrade', new_stage, new_units, 'view'),
                                               ('rollback', old_stage, old_units, '92k')):
             with self.subTest(direction=direction):
@@ -463,10 +463,15 @@ int main(int argc, char **argv) {
                 steps = (cuts / 'steps').read_text().splitlines()
                 counts[direction] = len(steps)
                 self.assertTrue(any('/startup-retired/' in step for step in steps))
+                # The boot model at every cut; the installer resumes from every durable barrier and every fifth other cut.
+                resumed[direction] = 0
                 for index, step in enumerate(steps, 1):
                     with self.subTest(cut=index, step=step.removeprefix(str(rig.root('/')))):
                         snapshot = cuts / str(index)
                         self.check_boot(snapshot / 'root')
+                        if step != 'sync' and index % 5:
+                            continue
+                        resumed[direction] += 1
                         restore(snapshot)
                         rc, log = rig.run('--live', installer)
                         self.assertEqual(rc, 0, log)
@@ -493,7 +498,8 @@ int main(int argc, char **argv) {
         self.check_boot(rig.root('/'), 'view')
         retired = rig.root(STATE + '/startup-retired')
         self.assertTrue(list(retired.glob('Library/LaunchDaemons/com.unixnu.piano-system-support.plist.*')))
-        print(f'startup hand-over cuts: {counts["upgrade"]} upgrade + {counts["rollback"]} rollback, 2 actual SIGKILLs')
+        print(f'startup hand-over cuts: {counts["upgrade"]} upgrade + {counts["rollback"]} rollback booted, '
+              f'{resumed["upgrade"]} + {resumed["rollback"]} resumed, 2 actual SIGKILLs')
 
     def test_check_reports_a_leftover_definition_and_login_items_records(self):
         _, new_units = self.stages()

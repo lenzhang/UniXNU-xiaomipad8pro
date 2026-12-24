@@ -51,18 +51,8 @@ def prepare(source, output, trust):
     if sealed:
         monitor_files.extend(older_agents)
         all_files.extend(older_agents)
-    consolidated = '/usr/local/libexec/piano-startup-retired.tsv' in by_dest
-    if not consolidated:
-        worker = next(u for u in plan['units'] if u['name'] == 'piano-first-login')
-        all_files.append(stage.first_login_definition(worker))
-        legacy_rotation = 'com.unixnu.piano-rotated-loginwindow.plist'
-        problems = []
-        all_files.append(stage.check_file({
-            'source': 'package/PianoAuto/daemon/' + legacy_rotation,
-            'dest': '/Library/LaunchAgents/' + legacy_rotation, 'build': 'copy', 'mode': '0644',
-        }, next(u for u in plan['units'] if u['name'] == 'piano-rotated'), problems))
-        if problems:
-            raise SystemExit('\n'.join(problems))
+    # The first-login worker and the pre-login rotation are startup jobs of the plan itself (App-cryptex view plists of the
+    # piano-first-login and piano-rotated units, docs/startup-jobs.md): nothing of theirs goes under /Library any more.
     loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
     loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
     companions = stage.DESKTOP_UNITS - {'piano-first-login', 'piano-monitor-app'} | {'piano-power-settings'}
@@ -70,6 +60,11 @@ def prepare(source, output, trust):
     legacy = set(loose.values())
     if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
+    # A loose /Library job of a label the plan runs from the App-cryptex view, or of the Core Image apply agent (no job any more),
+    # is not carried: nothing Piano stays under /Library but the USB recovery shell's job (docs/startup-jobs.md).
+    view_labels = {Path(f['dest']).stem for f in all_files if stage.view_job(f['dest'])} | {'com.unixnu.piano-coreimage-compat'}
+    legacy |= {dest for dest in by_dest if re.fullmatch(r'/Library/Launch(?:Agents|Daemons)/com\.unixnu\.piano-[\w.-]+\.plist', dest)
+               and Path(dest).stem in view_labels}
 
     # Typed rows carry the profile. A generic pad-install app row says only
     # that the file is present, including the default-off Core Image agent.
