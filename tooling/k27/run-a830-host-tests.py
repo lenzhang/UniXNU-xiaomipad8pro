@@ -181,7 +181,11 @@ def submit_close_test(root, out, plain):
         end = source.index('\n}\n', start) + 3
         methods.append(source[start:end])
     (out / 'submit_close_methods.inc').write_text('\n'.join(methods))
-    return publish_test(root, out, 'submit_close', (root / 'tests/submit_close_fixture.cpp.in').read_text(), plain)
+    # The publish shell's clientClose calls the weak perf-counter release hook (defined under ADRENO830_MACOS in
+    # NativeAdrenoPublish.cpp, which the fixture's extracted methods do not carry).
+    text = '#include <cstdint>\nextern "C" __attribute__((weak)) void adreno830_perfctr_release(uint64_t) {}\n' + \
+        (root / 'tests/submit_close_fixture.cpp.in').read_text()
+    return publish_test(root, out, 'submit_close', text, plain)
 
 
 def submit_entry_test(root, out, plain):
