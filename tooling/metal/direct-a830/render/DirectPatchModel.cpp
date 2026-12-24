@@ -216,6 +216,39 @@ struct Invocation {
             break;
         }
         case nir_intrinsic_barrier: break;
+        // The subgroup of one invocation, lane 0.
+        case nir_intrinsic_load_subgroup_invocation: (*result)[0] = value(0, size); break;
+        case nir_intrinsic_elect: (*result)[0] = value(1, size); break;
+        case nir_intrinsic_ballot:
+            for (unsigned c = 0; c < count; ++c)
+                (*result)[c] = value(!c && scalar(instr->src[0]), size);
+            break;
+        case nir_intrinsic_vote_any:
+        case nir_intrinsic_vote_all:
+        case nir_intrinsic_reduce:
+        case nir_intrinsic_reduce_clusters_ir3:
+        case nir_intrinsic_inclusive_scan:
+        case nir_intrinsic_inclusive_scan_clusters_ir3:
+        case nir_intrinsic_read_first_invocation:
+        case nir_intrinsic_read_invocation_cond_ir3:
+            *result = operand(instr->src[0]);
+            break;
+        case nir_intrinsic_exclusive_scan:
+        case nir_intrinsic_exclusive_scan_clusters_ir3:
+            for (unsigned c = 0; c < count; ++c)
+                (*result)[c] = nir_alu_binop_identity(nir_op(nir_intrinsic_reduction_op(instr)), size);
+            break;
+        case nir_intrinsic_read_invocation:
+        case nir_intrinsic_shuffle:
+        case nir_intrinsic_rotate:
+        case nir_intrinsic_shuffle_xor:
+        case nir_intrinsic_shuffle_xor_uniform_ir3:
+        case nir_intrinsic_shuffle_up_uniform_ir3:
+        case nir_intrinsic_shuffle_down_uniform_ir3:
+            if (scalar(instr->src[1]))
+                fail("a value of another lane");
+            *result = operand(instr->src[0]);
+            break;
         default: fail(std::string("no model of ") + info.name);
         }
     }

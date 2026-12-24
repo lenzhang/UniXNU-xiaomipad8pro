@@ -15,7 +15,7 @@
 
 // A software model of a patch pipeline's hull and domain stages for the host tests: it runs the NIR
 // the Direct compiler hands to ir3's back end, one invocation at a time, against the driver block the
-// engine uploads and memory of exact extents. A load outside those extents throws, whatever the shader
+// engine uploads and memory of exact extents. A subgroup is the one invocation. A load outside those extents throws, whatever the shader
 // would have done with the value.
 namespace piano::a830::model {
 
