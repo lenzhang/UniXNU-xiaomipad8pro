@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 12;
+inline constexpr uint32_t format_version = 14;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
