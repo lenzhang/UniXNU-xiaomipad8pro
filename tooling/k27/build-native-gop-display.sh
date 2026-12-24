@@ -9,6 +9,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 KC_BASE=${KC_BASE:-$K27_BASE}
 [ -f "$KC_BASE" ] || { echo "Set KC_BASE to the Apple collection for framebuffer ABI generation" >&2; exit 1; }
 export PATH="${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}:$PATH"
@@ -57,49 +58,19 @@ if [ ! -f "$CACHE/IOMobileFramebufferABI.h" ] || [ ! -f "$CACHE/abi" ]; then
   fi
 fi
 # The allocation layout accessors have to bind in the actual target IOSurface.
-IOSURFACE_LAYOUT=0
-if python3 -B - "$D/tooling/kc" "$KC_BASE" <<'PYTHON'
-from pathlib import Path
-from struct import error as StructError
-import sys
-
-sys.path.insert(0, sys.argv[1])
-try:
-    from fileset_kc import Kernelcache
-    kc = Kernelcache(Path(sys.argv[2]).read_bytes())
-    symbols = kc.symbols(kc.macho('com.apple.iokit.IOSurface'))
-except (ImportError, OSError, ValueError, KeyError, StructError):
-    sys.exit(1)
-defined = [name for name, kind, _, _, value in symbols if kind & 0xef == 0x0f and value]
-sys.exit(any(defined.count(name) != 1 for name in (
-    '__ZN9IOSurface7isTiledEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj',
-)))
-PYTHON
-then
-  IOSURFACE_LAYOUT=1
-else
+probe_answer accessors "IOSurface layout accessors" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" \
+  --bundle com.apple.iokit.IOSurface "$KC_BASE" __ZN9IOSurface7isTiledEv __ZNK9IOSurface25getCompressionTypeOfPlaneEj
+IOSURFACE_LAYOUT=1
+if [ "$accessors" = absent ]; then
+  IOSURFACE_LAYOUT=0
   echo "NativeGopDisplay: IOSurface layout accessors unavailable; rejecting unverified layouts for direct scanout" >&2
 fi
 # The flip trace names a surface by IOSurface's id when the target's IOSurface defines getSurfaceID once; else by its address' low word.
-IOSURFACE_ID=0
-if python3 -B - "$D/tooling/kc" "$KC_BASE" <<'PYTHON'
-from pathlib import Path
-from struct import error as StructError
-import sys
-
-sys.path.insert(0, sys.argv[1])
-try:
-    from fileset_kc import Kernelcache
-    kc = Kernelcache(Path(sys.argv[2]).read_bytes())
-    symbols = kc.symbols(kc.macho('com.apple.iokit.IOSurface'))
-except (ImportError, OSError, ValueError, KeyError, StructError):
-    sys.exit(1)
-defined = [name for name, kind, _, _, value in symbols if kind & 0xef == 0x0f and value]
-sys.exit(defined.count('__ZNK9IOSurface12getSurfaceIDEv') != 1)
-PYTHON
-then
-  IOSURFACE_ID=1
-else
+probe_answer accessors "IOSurface getSurfaceID" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" \
+  --bundle com.apple.iokit.IOSurface "$KC_BASE" __ZNK9IOSurface12getSurfaceIDEv
+IOSURFACE_ID=1
+if [ "$accessors" = absent ]; then
+  IOSURFACE_ID=0
   echo "NativeGopDisplay: IOSurface getSurfaceID unavailable; the flip trace names a surface by its address" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" NativeGopDisplay "$P/NativeGopDisplay.cpp" "$P/NativeGOPPresenter.cpp" \

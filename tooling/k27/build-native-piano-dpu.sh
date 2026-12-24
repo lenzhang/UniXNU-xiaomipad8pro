@@ -13,6 +13,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoDpu; O=$D/out/native-kexts/PianoDpu; G=$O/gen
 mkdir -p "$O/host-tests" "$G"
 # The panel tables (data/panel, DpuPanel.h's replay and PPS): the tool's self-test, then the data as pinned
@@ -32,25 +33,12 @@ for test in "$P"/tests/*_host.cpp; do
 done
 # Bind the optional accessor only when the target IOSurface supplies a unique definition.
 IOSURFACE_CACHE_MODE=0
-if python3 -B - "$D/tooling/kc" "${KC_BASE:-$K27_BASE}" <<'PY'
-from pathlib import Path
-from struct import error as StructError
-import sys
-
-sys.path.insert(0, sys.argv[1])
-try:
-    from fileset_kc import Kernelcache
-    kc = Kernelcache(Path(sys.argv[2]).read_bytes())
-    symbols = kc.symbols(kc.macho('com.apple.iokit.IOSurface'))
-except (ImportError, OSError, ValueError, KeyError, StructError):
-    sys.exit(1)
-matches = [name for name, kind, _, _, _ in symbols
-           if name == '__ZNK9IOSurface12getCacheModeEv' and kind & 0xee == 0x0e]
-sys.exit(len(matches) != 1)
-PY
-then
-  IOSURFACE_CACHE_MODE=1
-else
+if probe_input "IOSurface cache-mode accessor (KC_BASE)" "${KC_BASE:-$K27_BASE}"; then
+  probe_answer accessor "IOSurface cache-mode accessor" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" \
+    --bundle com.apple.iokit.IOSurface "${KC_BASE:-$K27_BASE}" __ZNK9IOSurface12getCacheModeEv
+  if [ "$accessor" = present ]; then IOSURFACE_CACHE_MODE=1; fi
+fi
+if [ "$IOSURFACE_CACHE_MODE" = 0 ]; then
   echo "PianoDpu: IOSurface cache-mode accessor unavailable; every flip will clean its rows" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" \
