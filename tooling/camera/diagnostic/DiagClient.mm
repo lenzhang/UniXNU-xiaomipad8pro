@@ -7,7 +7,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-static NSString *const SeedPlugin = @"/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal";
+static NSString *const SeedPlugin = @"/Library/GPUBundles/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal";
 
 @interface CaptureSink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate> {
     @public

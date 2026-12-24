@@ -179,11 +179,13 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
         stitch = (ROOT / 'tooling/metal/nam-ssbo-range/host/stitchdag/test-stitch-dag-host.sh').read_text()
         stage = (ROOT / 'tooling/userland/stage.py').read_text()
         seed = (ROOT / 'tooling/userland/seed-gpu-addon.py').read_text()
+        camera = (ROOT / 'tooling/camera/diagnostic/DiagClient.mm').read_text()
         self.assertIn('out/turnip-a830/NativeAdrenoMetal6.bundle', gfx)
         self.assertRegex(clone, r"ABI_NAM_DEFAULT = '.*NativeAdrenoMetal6\.bundle'")
         self.assertIn('out/metal-unified/hybrid/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal', stitch)
         self.assertIn("os.environ.get('PIANO_GPU_ADDON_NAME', 'NativeAdrenoMetal6')", stage)
         self.assertIn("p.add_argument('--name', default='NativeAdrenoMetal6')", seed)
+        self.assertIn('/Library/GPUBundles/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal', camera)
 
     def test_kernel_consumers_and_frameworks_probe(self):
         start = (ROOT / 'package/PianoA830/adreno830/Adreno830Start.cpp').read_text()
