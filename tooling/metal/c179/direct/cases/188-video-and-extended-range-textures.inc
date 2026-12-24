@@ -1,0 +1,302 @@
+/* SPDX-License-Identifier: MIT */
+// dm-188: the video (MTL 500-510, 520-530, 540-545, 550, 551, 562) and extended-range (552-555) formats that
+// CoreAnimation and AVFoundation use on an Apple1-Apple3 device. The mock runs no shaders; it reports each draw's
+// target and sampled addresses, which show the route a texture takes: sampled in place (one draw), or decoded into
+// its companion image before the encoder and encoded back after it, plane by plane, in the same command buffer.
+// The conversions themselves are compared with Apple's GPU in kernels/video_codec_tests.mm.
+
+namespace dm188Fixture {
+
+struct Surface {
+    IOSurfaceRef ref = nullptr;
+    Surface(uint32_t code, unsigned width, unsigned height, std::initializer_list<std::array<unsigned, 3>> planes,
+            NSString* matrix = nil, unsigned align = 64)
+    {
+        NSMutableArray* info = [NSMutableArray array];
+        size_t offset = 0;
+        for (const auto& [w, h, bytes] : planes) {
+            const size_t row = (w * bytes + align - 1) / align * align;
+            [info addObject:@{(id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h),
+                              (id)kIOSurfacePlaneBytesPerElement: @(bytes), (id)kIOSurfacePlaneBytesPerRow: @(row),
+                              (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(row * h)}];
+            offset += (row * h + 63) / 64 * 64;
+        }
+        NSMutableDictionary* all = [@{(id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height),
+                                      (id)kIOSurfacePixelFormat: @(code), (id)kIOSurfaceAllocSize: @(offset)} mutableCopy];
+        if (planes.size() > 1) {
+            all[(id)kIOSurfacePlaneInfo] = info;
+        } else {
+            all[(id)kIOSurfaceBytesPerElement] = info[0][(id)kIOSurfacePlaneBytesPerElement];
+            all[(id)kIOSurfaceBytesPerRow] = info[0][(id)kIOSurfacePlaneBytesPerRow];
+        }
+        ref = IOSurfaceCreate((__bridge CFDictionaryRef)all);
+        require(ref && IOSurfaceGetBaseAddress(ref), "dm188 IOSurface");
+        if (matrix)
+            IOSurfaceSetValue(ref, CFSTR("IOSurfaceYCbCrMatrix"), (__bridge CFStringRef)matrix);
+    }
+    ~Surface() { CFRelease(ref); }
+    Surface(const Surface&) = delete;
+    uint64_t plane(size_t i) const
+    {
+        return uint64_t(static_cast<const char*>(IOSurfaceGetBaseAddressOfPlane(ref, i)) -
+                        static_cast<const char*>(IOSurfaceGetBaseAddress(ref)));
+    }
+};
+
+MTLTextureDescriptor* describe(NSUInteger format, NSUInteger width, NSUInteger height, NSUInteger samples = 1)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(format) width:width height:height mipmapped:NO];
+    desc.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+    desc.sampleCount = samples;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.storageMode = samples > 1 ? MTLStorageModePrivate : MTLStorageModeShared;
+    return desc;
+}
+
+using Draws = std::vector<DirectHostKernelDraw>;
+
+Draws run(id<MTLCommandQueue> queue, void (^record)(id<MTLCommandBuffer>))
+{
+    const auto recordKernel = symbol<decltype(&piano_phase3_host_record_kernel)>("piano_phase3_host_record_kernel");
+    const auto kernelDraws = symbol<decltype(&piano_phase3_host_kernel_draws)>("piano_phase3_host_kernel_draws");
+    recordKernel(true);
+    auto commands = [queue commandBuffer];
+    record(commands);
+    finish(commands);
+    Draws draws(64);
+    draws.resize(std::min(draws.size(), kernelDraws(draws.data(), draws.size())));
+    recordKernel(false);
+    return draws;
+}
+
+void expect(bool condition, const char* what, const Draws& draws)
+{
+    if (condition)
+        return;
+    for (const auto& draw : draws)
+        std::fprintf(stderr, "  target=%llx pitch=%u sampled=%u [%llx %llx] scissor=%dx%d\n", draw.target, draw.targetPitch,
+                     draw.sampledCount, draw.sampled[0], draw.sampled[1], draw.scissor[2], draw.scissor[3]);
+    require(false, what);
+}
+
+} // namespace dm188Fixture
+
+static void dm188(id<MTLDevice> device, char** argv)
+{
+    using namespace dm188Fixture;
+    auto shaders = library(device, argv[2]);
+    auto queue = [device newCommandQueue];
+    const auto pipeline = [&](NSUInteger format, NSUInteger samples = 1) {
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [shaders newFunctionWithName:@"xr_vs"];
+        desc.fragmentFunction = [shaders newFunctionWithName:@"xr_fs"];
+        desc.rasterSampleCount = samples;
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormat(format);
+        desc.colorAttachments[0].blendingEnabled = YES;
+        desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        NSError* error = nil;
+        id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+        require(state, error.localizedDescription.UTF8String ?: "dm188 pipeline");
+        return state;
+    };
+    auto sampler = [device newSamplerStateWithDescriptor:[MTLSamplerDescriptor new]];
+    auto target = [device newTextureWithDescriptor:describe(MTLPixelFormatBGRA8Unorm, 32, 32)];
+    auto plain = [device newTextureWithDescriptor:describe(MTLPixelFormatRGBA8Unorm, 32, 32)];
+    auto screen = pipeline(MTLPixelFormatBGRA8Unorm);
+    require(sampler && target && plain, "dm188 resources");
+
+    const auto draw = [&](id<MTLCommandBuffer> commands, id<MTLRenderPipelineState> state, id<MTLTexture> into, id<MTLTexture> from,
+                          MTLLoadAction load, id<MTLTexture> resolve = nil, unsigned draws = 1) {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = into;
+        pass.colorAttachments[0].loadAction = load;
+        pass.colorAttachments[0].resolveTexture = resolve;
+        pass.colorAttachments[0].storeAction = resolve ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        require(encoder, commands.error.localizedDescription.UTF8String ?: "dm188 encoder");
+        [encoder setRenderPipelineState:state];
+        [encoder setFragmentSamplerState:sampler atIndex:1];
+        for (unsigned i = 0; i < draws; ++i) {
+            [encoder setFragmentTexture:from atIndex:3];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [encoder endEncoding];
+    };
+    const auto sampling = [&](id<MTLTexture> source, unsigned draws = 1) {
+        return run(queue, ^(id<MTLCommandBuffer> commands) {
+            draw(commands, screen, target, source, MTLLoadActionClear, nil, draws);
+        });
+    };
+
+    // Which textures exist: Apple's device makes the two-plane YCbCr and RGB formats over an IOSurface only.
+    for (NSUInteger format : {500, 502, 503, 505, 506, 507, 508, 509, 510, 520, 522, 523, 525, 526, 527, 528, 529, 530, 540, 541, 542, 543, 544, 545})
+        require(![device newTextureWithDescriptor:describe(format, 32, 32)], "dm188 two-plane format without a surface");
+    for (NSUInteger format : {501, 504, 550, 551, 552, 553, 554, 555, 562}) {
+        auto texture = [device newTextureWithDescriptor:describe(format, 32, 32)];
+        require(texture && texture.pixelFormat == format, "dm188 plain video or extended-range texture");
+        require(((NSUInteger (*)(id, SEL))objc_msgSend)(texture, sel_registerName("colorSpaceConversionMatrix")) == 0,
+                "dm188 plain texture matrix");
+    }
+
+    // The matrix a descriptor leaves at 0, from the surface's fourcc and IOSurfaceYCbCrMatrix value.
+    struct Matrix { uint32_t code; NSString* name; NSUInteger expected; };
+    for (const auto& [code, name, expected] : {Matrix{'420v', nil, 5}, {'420f', nil, 6}, {'420v', @"ITU_R_709_2", 7},
+                                               {'420f', @"ITU_R_709_2", 8}, {'420v', @"ITU_R_2020", 9}, {'420f', @"ITU_R_2020", 10},
+                                               {'420v', @"SMPTE_240M_1995", 7}, {'420v', @"ITU_R_601_4", 5}}) {
+        Surface surface(code, 32, 32, {{32, 32, 1}, {16, 16, 2}}, name);
+        auto texture = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:surface.ref plane:0];
+        require(texture && ((NSUInteger (*)(id, SEL))objc_msgSend)(texture, sel_registerName("colorSpaceConversionMatrix")) == expected,
+                "dm188 surface matrix");
+        require(![device newTextureWithDescriptor:describe(500, 32, 32) iosurface:surface.ref plane:1], "dm188 video texture on plane 1");
+        require(![device newTextureWithDescriptor:describe(500, 32, 33) iosurface:surface.ref plane:0], "dm188 rows outside the plane");
+    }
+
+    // An 8-bit two-plane 4:2:0 surface is sampled where it lies, whatever the matrix.
+    Surface nv12('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
+    auto video = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:nv12.ref plane:0];
+    auto draws = sampling(video);
+    expect(draws.size() == 1 && draws[0].sampledCount == 1, "dm188 420v is sampled in place", draws);
+    const uint64_t luma = draws[0].sampled[0], screenAddress = draws[0].target;
+
+    // Rendering into it: decode both planes for the load, draw into the companion, encode the two planes.
+    auto videoPipeline = pipeline(500);
+    draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, videoPipeline, video, plain, MTLLoadActionLoad); });
+    expect(draws.size() == 4 && draws[0].sampledCount >= 2 && draws[0].sampled[0] == luma && draws[0].sampled[1] == luma + nv12.plane(1) &&
+           draws[1].target == draws[0].target && draws[2].sampled[0] == draws[0].target && draws[3].sampled[0] == draws[0].target &&
+           draws[2].target == luma && draws[3].target == luma + nv12.plane(1), "dm188 load and store of a 420v target", draws);
+    require(draws[0].targetPitch >= 32 * 8, "dm188 companion holds 16 bits per channel");
+    draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, videoPipeline, video, plain, MTLLoadActionClear); });
+    expect(draws.size() == 3 && draws[1].target == luma, "dm188 a cleared 420v target needs no decode", draws);
+
+    // The unsupported in-place shapes decode once per encoder, however many draws use them.
+    Surface wide('x420', 32, 32, {{32, 32, 2}, {16, 16, 4}});
+    auto ten = [device newTextureWithDescriptor:describe(505, 32, 32) iosurface:wide.ref plane:0];
+    draws = sampling(ten, 3);
+    expect(draws.size() == 4 && draws[0].sampledCount >= 2 && draws[0].sampled[1] == draws[0].sampled[0] + wide.plane(1) &&
+           draws[1].sampled[0] == draws[0].target && draws[3].sampled[0] == draws[0].target && draws[3].target == screenAddress,
+           "dm188 ten-bit 4:2:0 decodes once per encoder", draws);
+
+    // One-plane formats, and the IOSurface codes CoreAnimation maps to 501, 562, 550 and 508.
+    struct Code { uint32_t code; NSUInteger format; std::initializer_list<std::array<unsigned, 3>> planes; size_t passes; };
+    for (const auto& [code, format, planes, passes] : {
+             Code{'yuvs', 501, {{32, 32, 2}}, 1}, {'2vuy', 562, {{32, 32, 2}}, 1},
+             {'b3a8', 550, {{32, 32, 4}, {32, 32, 1}}, 1}, {'b3a8', 551, {{32, 32, 4}, {32, 32, 1}}, 1},
+             {'p420', 508, {{11, 32, 4}, {11, 16, 4}}, 1}, {'422v', 502, {{32, 32, 1}, {16, 32, 2}}, 1},
+             {'x444', 507, {{32, 32, 2}, {32, 32, 4}}, 1}, {'420v', 540, {{32, 32, 1}, {16, 16, 2}}, 1}}) {
+        Surface surface(code, 32, 32, planes);
+        auto texture = [device newTextureWithDescriptor:describe(format, 32, 32) iosurface:surface.ref plane:0];
+        require(texture, "dm188 video surface texture");
+        draws = sampling(texture);
+        expect(draws.size() == 1 + passes && draws[passes].sampled[0] == draws[0].target, "dm188 decoded surface", draws);
+        auto state = pipeline(format);
+        draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, state, texture, plain, MTLLoadActionClear); });
+        expect(draws.size() == 1 + planes.size(), "dm188 encoded surface", draws);
+    }
+
+    // Extended range: sampled in place; rendered, blended, cleared and resolved in binary16, then encoded.
+    for (NSUInteger format : {552, 553, 554, 555}) {
+        auto texture = [device newTextureWithDescriptor:describe(format, 32, 32)];
+        draws = sampling(texture);
+        expect(draws.size() == 1, "dm188 extended range is sampled in place", draws);
+        // The engine linearizes the sRGB codes of 553 and 555 into an image of its own before it filters them.
+        const uint64_t inPlace = draws[0].sampled[0];
+        auto state = pipeline(format);
+        draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, state, texture, plain, MTLLoadActionLoad); });
+        const uint64_t memory = draws.back().target;
+        expect(draws.size() == 3 && draws[0].sampled[0] == memory && ((format & 1) || memory == inPlace) && draws[1].target == draws[0].target && draws[1].targetPitch >= 32 * 8 &&
+               draws[2].sampled[0] == draws[0].target, "dm188 extended-range target", draws);
+        auto multisample = [device newTextureWithDescriptor:describe(format, 32, 32, 4)];
+        auto msaa = pipeline(format, 4);
+        require(multisample && multisample.pixelFormat == format, "dm188 multisample extended range");
+        draws = run(queue, ^(id<MTLCommandBuffer> commands) {
+            draw(commands, msaa, multisample, plain, MTLLoadActionClear, texture);
+        });
+        expect(draws.size() == 2 && draws[1].target == memory, "dm188 multisample resolve encodes the target once", draws);
+    }
+
+    // A shader that writes an extended-range texture writes its companion; the encoder's end stores the codes.
+    auto computePipeline = ^(NSString* name) {
+        NSError* error = nil;
+        id<MTLComputePipelineState> state = [device newComputePipelineStateWithFunction:[shaders newFunctionWithName:name] error:&error];
+        require(state, error.localizedDescription.UTF8String ?: "dm188 compute pipeline");
+        return state;
+    };
+    auto reader = computePipeline(@"xr_compute");
+    auto output = [device newBufferWithLength:64 options:shared];
+    draws = run(queue, ^(id<MTLCommandBuffer> commands) {
+        auto encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:reader];
+        [encoder setTexture:video atIndex:0];
+        [encoder setBuffer:output offset:0 atIndex:0];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [encoder endEncoding];
+    });
+    expect(draws.size() == 1 && draws[0].sampled[0] == luma, "dm188 a kernel reads the decoded 420v surface", draws);
+
+    // An argument buffer's texture has no place for the plane pair: the draw takes the decoded companion.
+    auto* argumentPipeline = [MTLRenderPipelineDescriptor new];
+    argumentPipeline.vertexFunction = [shaders newFunctionWithName:@"quad_vs"];
+    argumentPipeline.fragmentFunction = [shaders newFunctionWithName:@"indirect_fs"];
+    argumentPipeline.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    auto* vertex = [MTLVertexDescriptor new];
+    vertex.attributes[0].format = MTLVertexFormatFloat4;
+    vertex.attributes[3].format = MTLVertexFormatFloat2;
+    vertex.attributes[3].offset = 16;
+    vertex.layouts[0].stride = sizeof(Vertex);
+    argumentPipeline.vertexDescriptor = vertex;
+    NSError* error = nil;
+    id<MTLRenderPipelineState> indirect = [device newRenderPipelineStateWithDescriptor:argumentPipeline error:&error];
+    require(indirect, error.localizedDescription.UTF8String ?: "dm188 argument pipeline");
+    auto* argumentSampler = [MTLSamplerDescriptor new];
+    argumentSampler.supportArgumentBuffers = YES;
+    id<MTLSamplerState> __attribute__((objc_precise_lifetime)) filter = [device newSamplerStateWithDescriptor:argumentSampler];
+    auto arguments = [argumentPipeline.fragmentFunction newArgumentEncoderWithBufferIndex:4];
+    auto data = [device newBufferWithLength:arguments.encodedLength options:shared];
+    [arguments setArgumentBuffer:data offset:0];
+    [arguments setTexture:video atIndex:0];
+    [arguments setSamplerState:filter atIndex:1];
+    *static_cast<float*>([arguments constantDataAtIndex:2]) = 1;
+    draws = run(queue, ^(id<MTLCommandBuffer> commands) {
+        auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        const std::array<float, 4> offset{};
+        [encoder setRenderPipelineState:indirect];
+        [encoder setVertexBytes:vertices.data() length:sizeof(vertices) atIndex:0];
+        [encoder setVertexBytes:offset.data() length:sizeof(offset) atIndex:1];
+        [encoder setFragmentBuffer:data offset:0 atIndex:4];
+        [encoder useResource:video usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+    });
+    expect(draws.size() == 2 && draws[0].sampled[0] == luma && draws[1].target == screenAddress,
+           "dm188 an argument buffer names the decoded companion", draws);
+
+    // A texture copy moves both planes, the buffer copy plane 0 alone.
+    Surface other('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
+    auto copy = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:other.ref plane:0];
+    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(nv12.ref));
+    auto* copied = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(other.ref));
+    const auto pitch = IOSurfaceGetBytesPerRowOfPlane(nv12.ref, 0);
+    for (unsigned y = 0; y < 48; ++y)
+        for (unsigned x = 0; x < 32; ++x)
+            bytes[(y < 32 ? y * pitch : nv12.plane(1) + (y - 32) * IOSurfaceGetBytesPerRowOfPlane(nv12.ref, 1)) + x] = uint8_t(7 * y + x);
+    auto readback = [device newBufferWithLength:32 * 32 options:shared];
+    auto commands = [queue commandBuffer];
+    auto blit = [commands blitCommandEncoder];
+    [blit copyFromTexture:video sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(32, 32, 1)
+                toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [blit copyFromTexture:video sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(32, 32, 1)
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:32 destinationBytesPerImage:1024];
+    [blit endEncoding];
+    finish(commands);
+    for (unsigned y = 0; y < 48; ++y)
+        for (unsigned x = 0; x < 32; ++x) {
+            const auto at = (y < 32 ? y * pitch : nv12.plane(1) + (y - 32) * IOSurfaceGetBytesPerRowOfPlane(nv12.ref, 1)) + x;
+            require(copied[at] == bytes[at], "dm188 texture copy moves luma and chroma");
+            require(y >= 32 || static_cast<const uint8_t*>(readback.contents)[32 * y + x] == bytes[at], "dm188 buffer copy reads luma");
+        }
+    std::puts("dm-188: video and extended-range textures: creation, matrices, in-place and companion routes, copies");
+}

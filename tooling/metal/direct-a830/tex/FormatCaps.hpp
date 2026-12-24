@@ -128,9 +128,6 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
                   (caps.aspects & (uint8_t(AspectMask::color) | uint8_t(AspectMask::depth)))
                     ? Path::native
                     : Path::none;
-    // XR is a numeric class, not a transfer function; the Mesa color table
-    // sets COLOR_ATTACHMENT_BLEND on every non-integer row that carries an
-    // RB encoding, which includes the XR rows.
     caps.blend = !integer && !buffer_only && (caps.aspects & uint8_t(AspectMask::color)) && !blocked &&
                  caps.rb != 0xffff
                     ? Path::native
@@ -143,6 +140,9 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
         caps.store = Path::none;
         caps.render = caps.blend = Path::staged;
     }
+    // The render backend would blend and clear XR rows as biased codes: they render through the companion too.
+    if (numeric == Numeric::XR)
+        caps.render = caps.blend = Path::staged;
     // Blocked formats route through the retained-shadow staging path; native
     // block blits are added where the R2D support is proven.
     caps.blit = blocked ? Path::staged : (buffer_only ? Path::none : Path::native);

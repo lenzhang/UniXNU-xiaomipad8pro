@@ -1,0 +1,400 @@
+/* SPDX-License-Identifier: MIT */
+
+// Video (MTL 500-510, 520-530, 540-545, 550, 551, 562) and extended-range (552-555) textures keep YCbCr, split
+// planes or biased codes in memory, which the render backend cannot blend and the texture unit mostly cannot
+// return. Such a texture has a companion image of 16 bits per channel. A draw, a pass or a kernel that needs the
+// texture uses the companion; ordinary render passes (video_codec.metal) in the same command buffer decode the
+// memory into it before that encoder and encode it back after an encoder that wrote it. Nothing waits on the CPU.
+// Sampling an 8-bit two-plane 4:2:0 surface, or an XR texture, in a draw needs no companion.
+
+#include "kernels/video_codec.hpp"
+
+static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface, const char*& error);
+
+static constexpr double directXRMinimum = -384.0 / 510, directXRMaximum = 639.0 / 510;
+
+// The codec of a texture whose memory holds the coded texels. A multisample or memoryless XR texture is
+// stored as the companion's format to begin with (directAttachmentStorage) and has none.
+static std::optional<tex::VideoCodec> directCodec(NAMDirectTexture* texture)
+{
+    return texture && texture->layout ? tex::video_codec(texture->layout->spec().format) : std::nullopt;
+}
+
+static bool directVideoFormat(MTLPixelFormat format)
+{
+    const auto known = directFormat(format);
+    return known && tex::format_info(known->texture).numeric == tex::Numeric::Video;
+}
+
+// The raw texels of one plane: an ordinary UNORM texture over the same memory.
+static NAMDirectTexture* directRawPlane(NAMDirectTexture* texture, const tex::VideoCodec& codec, unsigned plane,
+                                        NSUInteger level, NSUInteger slice)
+{
+    const auto format = MTLPixelFormat(tex::format_info(codec.raw[plane]).metal);
+    if (tex::format_info(texture->layout->spec().format).numeric == tex::Numeric::XR) {
+        auto* view = (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format textureType:MTLTextureType2D
+            levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)
+            swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                  MTLTextureSwizzleAlpha)];
+        if (!view)
+            throw std::runtime_error("Direct extended-range texture has no raw view");
+        return view;
+    }
+    NAMDirectTexture* root = texture->_rootTexture ?: texture;
+    const auto& mip = root->layout->mips().front();
+    const auto& import = root->layout->spec().linear_import;
+    if (plane && (!import || !import->chroma_pitch))
+        throw std::runtime_error("Direct video texture has no second plane");
+    auto* memory = root.buffer;
+    if (!memory) {
+        memory = [NAMDirectBuffer new];
+        memory.device = root.device;
+        memory.resourceOptions = root.resourceOptions;
+        memory.length = render::unwrap(root->backing.get()).size();
+        memory->backing = root->backing;
+    }
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+        width:codec.elements(plane, u32(texture.width)) height:codec.rows(plane, u32(texture.height)) mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    const char* cause = "Direct video plane layout";
+    auto layout = tryDirectTextureLayout(desc, codec.raw[plane], cause, false,
+        plane ? import->chroma_offset : mip.offset, plane ? import->chroma_pitch : mip.row_pitch);
+    if (!layout)
+        throw std::runtime_error(cause);
+    auto* result = metalTexture(root.device, desc, std::move(*layout), memory, nullptr, 0, "op=videoPlane");
+    if (!result)
+        throw std::runtime_error("Direct video plane has no texture");
+    return result;
+}
+
+@implementation NAMDirectCompanion
+@end
+
+static NAMDirectCompanion* directCompanion(NAMDirectTexture* texture, const tex::VideoCodec& codec)
+{
+    @synchronized(texture) {
+        if (texture->_companion)
+            return texture->_companion;
+        MTLTextureDescriptor* desc = [texture.descriptor copy];
+        desc.pixelFormat = MTLPixelFormat(tex::format_info(codec.image).metal);
+        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                     MTLTextureSwizzleAlpha);
+        auto* companion = [NAMDirectCompanion new];
+        companion->image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
+        if (!companion->image)
+            throw std::runtime_error("Direct companion image allocation failed");
+        companion->sampled = texture->layout->swizzle() == tex::identity_swizzle ? companion->image :
+            (NAMDirectTexture*)[companion->image newTextureViewWithPixelFormat:desc.pixelFormat textureType:desc.textureType
+                levels:NSMakeRange(0, texture.mipmapLevelCount) slices:NSMakeRange(0, texture.numFaces * texture.arrayLength)
+                swizzle:texture.swizzle];
+        if (!companion->sampled)
+            throw std::runtime_error("Direct companion view creation failed");
+        texture->_companion = companion;
+        return companion;
+    }
+}
+
+static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSString* fragment, MTLPixelFormat format)
+{
+    static std::mutex* mutex = new std::mutex;
+    static NSMutableDictionary* pipelines = [NSMutableDictionary dictionary];
+    static id<MTLLibrary> library;
+    NSArray* key = @[[NSValue valueWithNonretainedObject:device], fragment, @(format)];
+    std::lock_guard lock(*mutex);
+    if (id<MTLRenderPipelineState> known = pipelines[key])
+        return known;
+    NSError* error = nil;
+    if (!library || library.device != device) {
+        const auto bytes = piano::a830::video_codec_library();
+        library = metalLibrary(device, [NSData dataWithBytesNoCopy:const_cast<std::byte*>(bytes.data()) length:bytes.size()
+                                                      freeWhenDone:NO], @"video-codec", nil, &error, false);
+    }
+    auto* desc = [MTLRenderPipelineDescriptor new];
+    desc.label = @"video-codec";
+    desc.vertexFunction = [library newFunctionWithName:@"video_codec_vs"];
+    desc.fragmentFunction = [library newFunctionWithName:fragment];
+    desc.colorAttachments[0].pixelFormat = format;
+    id<MTLRenderPipelineState> state = library ? [device newRenderPipelineStateWithDescriptor:desc error:&error] : nil;
+    if (!state)
+        throw std::runtime_error(error.localizedDescription.UTF8String ?: "Direct video conversion pipeline failed");
+    pipelines[key] = state;
+    return state;
+}
+
+static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment, NAMDirectTexture* target, NSUInteger level,
+                            NSUInteger slice, NAMDirectTexture* first, NAMDirectTexture* second, const piano_video_codec& uniforms)
+{
+    auto pipeline = directCodecPipeline(commands.device, fragment, target.pixelFormat);
+    auto* pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].level = level;
+    pass.colorAttachments[0].slice = slice;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the draw covers the image
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder)
+        return; // the command buffer has failed and says why
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setFragmentTexture:first atIndex:0];
+    [encoder setFragmentTexture:second ?: first atIndex:1];
+    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+}
+
+static piano_video_codec directCodecUniforms(NAMDirectTexture* texture, const tex::VideoCodec& codec, NSUInteger level)
+{
+    return tex::video_uniforms(codec, texture->_videoMatrix, u32(std::max<NSUInteger>(1, texture.width >> level)),
+                               u32(std::max<NSUInteger>(1, texture.height >> level)));
+}
+
+// `hold`: the pass that follows loads the picture and stores it again, so chroma must come back unchanged.
+static void directDecode(NAMDirectCommandBuffer* commands, NAMDirectTexture* texture, const tex::VideoCodec& codec,
+                         NSUInteger level, NSUInteger slice, bool hold)
+{
+    auto uniforms = directCodecUniforms(texture, codec, level);
+    if (hold)
+        uniforms.flags |= PIANO_VIDEO_HOLD;
+    auto* companion = directCompanion(texture, codec);
+    auto* first = directRawPlane(texture, codec, 0, level, slice);
+    auto* second = codec.planes > 1 ? directRawPlane(texture, codec, 1, level, slice) : nil;
+    [commands recordConversions:^{
+        directCodecPass(commands, @"video_decode_fs", companion->image, level, slice, first, second, uniforms);
+    }];
+}
+
+static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* texture, const tex::VideoCodec& codec,
+                         NSUInteger level, NSUInteger slice)
+{
+    auto uniforms = directCodecUniforms(texture, codec, level);
+    auto* image = directCompanion(texture, codec)->image;
+    auto* source = image.mipmapLevelCount == 1 && image.textureType == MTLTextureType2D ? image :
+        (NAMDirectTexture*)[image newTextureViewWithPixelFormat:image.pixelFormat textureType:MTLTextureType2D
+            levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
+    for (unsigned plane = 0; plane < codec.planes; ++plane) {
+        uniforms.plane = plane;
+        auto* target = directRawPlane(texture, codec, plane, level, slice);
+        [commands recordConversions:^{
+            directCodecPass(commands, @"video_encode_fs", target, 0, 0, source, nil, uniforms);
+        }];
+    }
+}
+
+// What a shader of `encoder` binds for `texture`. `writes`: the shader may store to it (XR formats; a store to
+// a video format has no effect on Apple's device either). Decodes once per encoder.
+static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
+{
+    const auto codec = directCodec(texture);
+    if (!codec)
+        return texture;
+    auto* companion = directCompanion(texture, *codec);
+    auto found = std::ranges::find_if(encoder->_conversions, [&](const auto& item) { return item.texture == texture; });
+    if (found == encoder->_conversions.end()) {
+        if (texture.textureType == MTLTextureType3D)
+            throw std::invalid_argument("Direct 3D extended-range textures are only sampled");
+        for (NSUInteger slice = 0; slice < texture.numFaces * texture.arrayLength; ++slice)
+            for (NSUInteger level = 0; level < texture.mipmapLevelCount; ++level)
+                directDecode(encoder.commandBuffer, texture, *codec, level, slice, false);
+        encoder->_conversions.push_back({texture, 0, texture.mipmapLevelCount, 0, texture.numFaces * texture.arrayLength, false});
+        found = encoder->_conversions.end() - 1;
+    }
+    found->write = found->write || (writes && codec->extended());
+    return companion->sampled;
+}
+
+static bool directShaderWritesCoded(NAMDirectTexture* texture)
+{
+    return texture.descriptor.usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly);
+}
+
+// A draw samples XR texels and 8-bit two-plane 4:2:0 surfaces in place (gfx_texture_classes).
+static bool directSampledInPlace(NAMDirectTexture* texture)
+{
+    const auto& spec = texture->layout->spec();
+    if (tex::format_info(spec.format).numeric == tex::Numeric::XR)
+        return !directShaderWritesCoded(texture);
+    const auto& import = spec.linear_import;
+    return tex::format_info(spec.format).two_plane() && import && import->chroma_pitch && !(import->chroma_pitch % 64) &&
+           import->chroma_pitch < 65536 && !(import->chroma_offset % 64) && !(import->offset % 64) &&
+           !texture->layout->needs_linear_repack() && texture->layout->swizzle() == tex::identity_swizzle;
+}
+
+static NAMDirectTexture* directDrawTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture)
+{
+    return !directCodec(texture) || directSampledInPlace(texture) ? texture
+        : directShaderTexture(encoder, texture, directShaderWritesCoded(texture));
+}
+
+// A kernel reads XR texels in place and never reads or writes a video format in place.
+static NAMDirectTexture* directKernelTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
+{
+    const auto codec = directCodec(texture);
+    writes = writes && codec && directShaderWritesCoded(texture);
+    const bool video = codec && tex::format_info(texture->layout->spec().format).numeric == tex::Numeric::Video;
+    return video || writes ? directShaderTexture(encoder, texture, writes) : texture;
+}
+
+// Publishes what the ended encoder wrote into companions.
+static void directFinishConversions(NAMDirectEncoder* encoder)
+{
+    auto conversions = std::exchange(encoder->_conversions, {});
+    try {
+        for (const auto& item : conversions)
+            for (NSUInteger slice = item.slice; item.write && slice < item.slice + item.slices; ++slice)
+                for (NSUInteger level = item.level; level < item.level + item.levels; ++level)
+                    directEncode(encoder.commandBuffer, item.texture, *directCodec(item.texture), level, slice);
+    } catch (const std::exception& error) {
+        [encoder.commandBuffer fail:@(error.what())];
+    }
+}
+
+// The storage of an attachment that has no memory to encode into.
+static std::optional<tex::Format> directAttachmentStorage(MTLTextureDescriptor* desc, tex::Format format)
+{
+    const auto codec = tex::video_codec(format);
+    if (codec && codec->extended() && (desc.sampleCount > 1 || desc.storageMode == MTLStorageModeMemoryless))
+        return codec->image;
+    return std::nullopt;
+}
+
+static bool directStoresCompanion(NAMDirectTexture* texture)
+{
+    const auto known = texture ? directFormat(texture.pixelFormat) : std::nullopt;
+    return known && texture->layout && tex::video_codec(known->texture) && !directCodec(texture);
+}
+
+// The pass with every coded colour attachment replaced by its companion. Records the decodes the pass needs
+// before it, and in `after` what to encode when it ends.
+static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* commands, MTLRenderPassDescriptor* descriptor,
+                                                    std::vector<DirectConversion>& after)
+{
+    const auto coded = [](id<MTLTexture> texture) {
+        return [texture isKindOfClass:NAMDirectTexture.class] &&
+               (directCodec((NAMDirectTexture*)texture) || directStoresCompanion((NAMDirectTexture*)texture));
+    };
+    MTLRenderPassDescriptor* pass = nil;
+    const auto replace = [&](NAMDirectTexture* texture, NSUInteger level, NSUInteger slice, bool load, bool store) -> NAMDirectTexture* {
+        if (directStoresCompanion(texture)) {
+            const auto format = MTLPixelFormat(tex::format_info(texture->layout->spec().format).metal);
+            return (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format];
+        }
+        const auto codec = directCodec(texture);
+        const NSUInteger layers = std::max<NSUInteger>(1, descriptor.renderTargetArrayLength);
+        // Bounds: the attachment must exist before its planes are addressed.
+        if (texture.textureType == MTLTextureType3D || level >= texture.mipmapLevelCount ||
+            layers > texture.numFaces * texture.arrayLength || slice > texture.numFaces * texture.arrayLength - layers)
+            throw std::invalid_argument("Direct coded attachment subresource is out of bounds");
+        const NSUInteger width = std::max<NSUInteger>(1, texture.width >> level), height = std::max<NSUInteger>(1, texture.height >> level);
+        const bool partial = (descriptor.renderTargetWidth && descriptor.renderTargetWidth < width) ||
+                             (descriptor.renderTargetHeight && descriptor.renderTargetHeight < height);
+        for (NSUInteger i = 0; (load || partial) && i < layers; ++i)
+            directDecode(commands, texture, *codec, level, slice + i, true);
+        if (store)
+            after.push_back({texture, level, 1, slice, layers, true});
+        return directCompanion(texture, *codec)->image;
+    };
+    for (NSUInteger i = 0; i < 8; ++i) {
+        auto* input = descriptor.colorAttachments[i];
+        if (!coded(input.texture) && !coded(input.resolveTexture))
+            continue;
+        if (!pass)
+            pass = [descriptor copy];
+        auto* output = pass.colorAttachments[i];
+        const auto action = input.storeAction;
+        if (coded(input.texture)) {
+            auto* texture = (NAMDirectTexture*)input.texture;
+            const auto codec = tex::video_codec(directFormat(texture.pixelFormat)->texture);
+            output.texture = replace(texture, input.level, input.slice, input.loadAction == MTLLoadActionLoad,
+                action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve);
+            auto clear = input.clearColor;
+            if (codec->extended())
+                for (double* value : {&clear.red, &clear.green, &clear.blue})
+                    *value = std::clamp(std::isnan(*value) ? 0 : *value, directXRMinimum, directXRMaximum);
+            if (!codec->alpha)
+                clear.alpha = 1;
+            output.clearColor = clear;
+        }
+        if (coded(input.resolveTexture))
+            output.resolveTexture = replace((NAMDirectTexture*)input.resolveTexture, input.resolveLevel, input.resolveSlice, false,
+                action != MTLStoreActionDontCare && action != MTLStoreActionStore);
+    }
+    return pass ?: descriptor;
+}
+
+// The matrix a texture converts with: the descriptor's, or the one the IOSurface asks for.
+static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surface)
+{
+    static const SEL selector = sel_registerName("colorSpaceConversionMatrix");
+    const NSUInteger chosen = [desc respondsToSelector:selector] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, selector) : 0;
+    if (chosen || !surface)
+        return uint8_t(std::min<NSUInteger>(chosen, 15));
+    auto standard = tex::VideoStandard::bt601;
+    id value = CFBridgingRelease(IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix")));
+    if ([value isKindOfClass:NSString.class]) {
+        if ([value isEqualToString:@"ITU_R_709_2"] || [value isEqualToString:@"SMPTE_240M_1995"])
+            standard = tex::VideoStandard::bt709;
+        else if ([value isEqualToString:@"ITU_R_2020"])
+            standard = tex::VideoStandard::bt2020;
+    }
+    return uint8_t(tex::video_matrix(standard, tex::video_full_range(IOSurfaceGetPixelFormat(surface))));
+}
+
+// A video texture over an IOSurface, or (surface null) over its own memory. Metal's two-plane YCbCr and RGB
+// formats exist only over a surface; the one-plane formats and 550 / 551 also alone, here as one 2D level.
+static NAMDirectTexture* directVideoTexture(id<MTLDevice> device, MTLTextureDescriptor* desc, tex::Format format,
+                                            IOSurfaceRef surface, NSUInteger plane, const char* context)
+{
+    const auto codec = *tex::video_codec(format);
+    if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
+        desc.storageMode == MTLStorageModeMemoryless || !desc.width || !desc.height || std::max(desc.width, desc.height) > 16384)
+        return refuseDirectTexture(context, "Direct video textures are single 2D images with memory");
+    const auto width = u32(desc.width), height = u32(desc.height);
+    const auto rowBytes = [&](unsigned p) { return uint64_t(codec.elements(p, width)) * tex::format_info(codec.raw[p]).bytes; };
+    uint64_t offset[2]{}, pitch[2]{};
+    NAMDirectBuffer* memory = nil;
+    if (surface) {
+        const auto planes = IOSurfaceGetPlaneCount(surface);
+        const auto* base = static_cast<const char*>(IOSurfaceGetBaseAddress(surface));
+        if (plane || !base || (codec.planes == 1 ? planes > 1 : planes < codec.planes))
+            return refuseDirectTexture(context, "Direct IOSurface planes do not match the video format");
+        const uint64_t allocation = IOSurfaceGetAllocSize(surface);
+        for (unsigned p = 0; p < codec.planes; ++p) {
+            const auto* start = planes ? static_cast<const char*>(IOSurfaceGetBaseAddressOfPlane(surface, p)) : base;
+            pitch[p] = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, p) : IOSurfaceGetBytesPerRow(surface);
+            const uint64_t rows = codec.rows(p, height), limit = planes ? IOSurfaceGetHeightOfPlane(surface, p) : IOSurfaceGetHeight(surface);
+            // Bounds: every row of the plane must lie inside the surface's allocation.
+            if (start < base || rows > limit || pitch[p] < rowBytes(p) || pitch[p] > UINT32_MAX ||
+                (offset[p] = uint64_t(start - base)) >= allocation || (rows - 1) * pitch[p] + rowBytes(p) > allocation - offset[p])
+                return refuseDirectTexture(context, "Direct IOSurface texture exceeds its plane");
+        }
+        const char* cause = nullptr;
+        memory = importSurface(device, surface, cause);
+        if (!memory)
+            return refuseDirectTexture(context, cause);
+    } else {
+        if (codec.planes == 2 && !codec.extended())
+            return refuseDirectTexture(context, "two-plane video formats need an IOSurface");
+        uint64_t size = 0;
+        for (unsigned p = 0; p < codec.planes; ++p) {
+            offset[p] = size;
+            pitch[p] = (rowBytes(p) + 63) / 64 * 64;
+            size += (pitch[p] * codec.rows(p, height) + 63) / 64 * 64;
+        }
+        memory = (NAMDirectBuffer*)[device newBufferWithLength:size options:desc.resourceOptions];
+        if (!memory)
+            return refuseDirectTexture(context, "Direct video texture allocation failed");
+    }
+    const char* cause = "Direct video texture layout";
+    auto layout = tryDirectTextureLayout(desc, format, cause, false, offset[0], pitch[0]);
+    if (layout && codec.planes > 1) {
+        auto spec = layout->spec();
+        spec.linear_import->chroma_offset = offset[1];
+        spec.linear_import->chroma_pitch = u32(pitch[1]);
+        layout = tex::TextureLayout::try_create(spec, cause);
+    }
+    if (!layout)
+        return refuseDirectTexture(context, cause);
+    return metalTexture(device, desc, std::move(*layout), memory, surface, 0, context);
+}

@@ -48,8 +48,8 @@ uint32_t ufloat(double value, unsigned fraction)
 }
 
 // Independent Metal/Hardware quantization model, for inputs that float and
-// binary16 hold exactly: the small floats truncate and the XR codes round to
-// even, as Apple's driver does (tooling/metal/probes/clearconv). This does
+// binary16 hold exactly: the small floats truncate, as Apple's driver does
+// (tooling/metal/probes/clearconv). XR attachments clear as RGBA16Float (dm-188). This does
 // not call rop::pack_clear, so deleting a production clear case cannot make
 // the expected words disappear along with the actual words.
 Words referenceClear(const tex::FormatCaps& row)
@@ -84,18 +84,6 @@ Words referenceClear(const tex::FormatCaps& row)
         const int exponent = peak ? std::max(-15, 1 + std::ilogb(peak)) : -15;
         const auto channel = [&](double value) { return uint32_t(std::floor(std::ldexp(value, 9 - exponent))); };
         return {channel(c[0]) | channel(c[1]) << 9 | channel(c[2]) << 18 | uint32_t(exponent + 15) << 27};
-    }
-    case F::bgr10_xr: case F::bgr10_xr_srgb:
-    case F::bgra10_xr: case F::bgra10_xr_srgb: {
-        if (row.key == F::bgr10_xr_srgb || row.key == F::bgra10_xr_srgb)
-            for (unsigned i = 0; i < 3; ++i)
-                c[i] = eotf(c[i]);
-        const auto xr = [](double value) {
-            return uint32_t(std::clamp(std::nearbyint(value * 510 + 384), 0., 1023.));
-        };
-        if (row.key == F::bgr10_xr || row.key == F::bgr10_xr_srgb)
-            return {xr(c[0]) | xr(c[1]) << 10 | xr(c[2]) << 20};
-        return {xr(c[2]) << 6 | xr(c[1]) << 22, xr(c[0]) << 6 | xr(c[3]) << 22};
     }
     default: break;
     }
@@ -240,7 +228,7 @@ static void dm25(id<MTLDevice> device, char** argv)
         if (metal == MTLPixelFormatRGBA8Unorm)
             validTexture = texture;
     }
-    require(formats == 55 && validTexture,
+    require(formats == 51 && validTexture,
             "render-native clear catalog changed; add and verify its colorClear encoding");
 
     // A sample-only format remains creatable for sampling, but must not be

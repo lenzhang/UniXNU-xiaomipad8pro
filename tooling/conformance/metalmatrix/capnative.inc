@@ -23,6 +23,9 @@
 //                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control;
 //                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR;
 //                          argpair: an RGBA8 and an R32Float argument-buffer image through one cubic sampler in one draw.
+//   cap.ycbcr.<code>.*     Apple1-Apple3: the video formats CoreAnimation maps an IOSurface code to (MTL 500-510, 550, 562) and
+//                          the split-plane RGB of 540: texture.read, a linear 2x magnification, and a render whose planes the
+//                          CPU reads back as codes; kernel: the same surface read by a kernel; copy: both planes of a blit.
 
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/message.h>
@@ -65,6 +68,86 @@ static void capSolidBlock(const CapBlockFmt *F, int i, uint8_t *o) {
   o[0] = o[1] = 0xFF;                                      // BC3: alpha endpoints 255, alpha indices 0
   memcpy(o + 8, &c565, 2);
   memcpy(o + 10, &c565, 2);
+}
+
+// One IOSurface code and the Metal format CoreAnimation gives it on an Apple3 device: up to two planes of `bytes` per element.
+typedef struct { const char *name; uint32_t code; NSUInteger format; int planes, sx, sy, bytes0, bytes1, bits, packed; } CapVideoFmt;
+static const CapVideoFmt CAP_VIDEO_FMTS[] = {
+  {"420v", '420v', 500, 2, 1, 1, 1, 2, 8, 0},  {"420f", '420f', 500, 2, 1, 1, 1, 2, 8, 0},  {"yuvs", 'yuvs', 501, 1, 0, 0, 2, 0, 8, 0},
+  {"2vuy", '2vuy', 562, 1, 0, 0, 2, 0, 8, 0},  {"422v", '422v', 502, 2, 1, 0, 1, 2, 8, 0},  {"444f", '444f', 503, 2, 0, 0, 1, 2, 8, 0},
+  {"x420", 'x420', 505, 2, 1, 1, 2, 4, 10, 0}, {"xf22", 'xf22', 506, 2, 1, 0, 2, 4, 10, 0}, {"x444", 'x444', 507, 2, 0, 0, 2, 4, 10, 0},
+  {"p420", 'p420', 508, 2, 1, 1, 4, 4, 30, 1}, {"p444", 'p444', 510, 2, 0, 0, 4, 4, 30, 1}, {"b3a8", 'b3a8', 550, 2, 0, 0, 4, 1, 30, 0},
+  {"split420", '420v', 540, 2, 1, 1, 1, 2, 8, 0},
+};
+enum { CAP_VIDEO_W = 48, CAP_VIDEO_H = 32 };
+static int capVideoElements(const CapVideoFmt *F, int plane) {
+  const int w = plane ? CAP_VIDEO_W >> F->sx : CAP_VIDEO_W;
+  return F->packed ? (w * (plane ? 2 : 1) + 2) / 3 : w;
+}
+static int capVideoRows(const CapVideoFmt *F, int plane) { return plane ? CAP_VIDEO_H >> F->sy : CAP_VIDEO_H; }
+
+static IOSurfaceRef capVideoSurface(const CapVideoFmt *F) {
+  NSMutableArray *planes = [NSMutableArray array];
+  size_t offset = 0;
+  for (int p = 0; p < F->planes; p++) {
+    const int w = capVideoElements(F, p), h = capVideoRows(F, p), bytes = p ? F->bytes1 : F->bytes0;
+    const size_t bpr = IOSurfaceAlignProperty(kIOSurfacePlaneBytesPerRow, (size_t)w * bytes), size = IOSurfaceAlignProperty(kIOSurfacePlaneSize, bpr * h);
+    [planes addObject:@{(id)kIOSurfacePlaneWidth: @(w), (id)kIOSurfacePlaneHeight: @(h), (id)kIOSurfacePlaneBytesPerElement: @(bytes),
+                        (id)kIOSurfacePlaneBytesPerRow: @(bpr), (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(size)}];
+    offset += size;
+  }
+  NSMutableDictionary *d = [@{(id)kIOSurfaceWidth: @(CAP_VIDEO_W), (id)kIOSurfaceHeight: @(CAP_VIDEO_H), (id)kIOSurfacePixelFormat: @(F->code),
+                              (id)kIOSurfaceAllocSize: @(IOSurfaceAlignProperty(kIOSurfaceAllocSize, offset))} mutableCopy];
+  if (F->planes > 1) d[(id)kIOSurfacePlaneInfo] = planes;
+  else { d[(id)kIOSurfaceBytesPerElement] = @(F->bytes0); d[(id)kIOSurfaceBytesPerRow] = planes[0][(id)kIOSurfacePlaneBytesPerRow]; }
+  return IOSurfaceCreate((__bridge CFDictionaryRef)d);
+}
+// Codes that vary slowly enough for a filter to matter and stay inside the range most conversions do not clamp.
+static uint32_t capVideoCode(int x, int y, int c, int bits) {
+  const uint32_t top = (1u << bits) - 1, code = (uint32_t)((x * 11 + y * 7 + c * 61) % 128) + 64;
+  return bits == 8 ? code : (code * 4 + (uint32_t)(x & 3)) & top;
+}
+static void capVideoWalk(IOSurfaceRef s, const CapVideoFmt *F, BOOL write) {
+  IOSurfaceLock(s, write ? 0 : kIOSurfaceLockReadOnly, NULL);
+  for (int p = 0; p < F->planes; p++) {
+    uint8_t *base = F->planes > 1 ? IOSurfaceGetBaseAddressOfPlane(s, p) : IOSurfaceGetBaseAddress(s);
+    const size_t bpr = F->planes > 1 ? IOSurfaceGetBytesPerRowOfPlane(s, p) : IOSurfaceGetBytesPerRow(s);
+    const int bytes = p ? F->bytes1 : F->bytes0;
+    const BOOL words = bytes == 4 && F->bits == 30;                     // three ten-bit samples per word
+    const int n = capVideoElements(F, p) * (words ? 3 : F->bits == 10 ? bytes / 2 : bytes);
+    for (int y = 0; y < capVideoRows(F, p); y++)
+      for (int i = 0; i < n; i++) {
+        uint8_t *at = base + (size_t)y * bpr;
+        const int bits = words || F->bits == 10 ? 10 : 8;
+        uint32_t code = capVideoCode(i / (p ? 2 : 1), y, p + (p ? i & 1 : 0), bits), word = 0;
+        if (words) {
+          memcpy(&word, at + i / 3 * 4, 4);
+          if (write) { word = (i % 3 ? word : 0) | code << (i % 3 * 10); memcpy(at + i / 3 * 4, &word, 4); }
+          code = word >> (i % 3 * 10) & 1023;
+        } else if (bits == 10) {
+          uint16_t half = (uint16_t)(code << 6);
+          if (write) memcpy(at + i * 2, &half, 2);
+          memcpy(&half, at + i * 2, 2);
+          code = half >> 6;
+        } else {
+          if (write) at[i] = (uint8_t)code;
+          code = at[i];
+        }
+        if (!write) {
+          const float o[4] = {(float)code, 0, 0, 1};
+          [gRaw appendBytes:o length:sizeof o];
+          gW++;
+        }
+      }
+  }
+  gH = 1;
+  IOSurfaceUnlock(s, write ? 0 : kIOSurfaceLockReadOnly, NULL);
+}
+static id<MTLTexture> capVideoTexture(IOSurfaceRef s, const CapVideoFmt *F) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)F->format width:CAP_VIDEO_W height:CAP_VIDEO_H mipmapped:NO];
+  d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  d.storageMode = MTLStorageModeShared;
+  return [D newTextureWithDescriptor:d iosurface:s plane:0];
 }
 
 static void famCapNative(void) {
@@ -393,6 +476,94 @@ static void famCapNative(void) {
       TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
       gTol = tolF(2.0f / 510, 0);
       return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
+    });
+  }
+
+  // ---- the video formats of Apple1 (500, 501, 562), Apple2 (502-510) and Apple3 (540, 550) over an IOSurface
+  for (int fi = 0; fi < (int)(sizeof CAP_VIDEO_FMTS / sizeof CAP_VIDEO_FMTS[0]); fi++) {
+    const CapVideoFmt *F = &CAP_VIDEO_FMTS[fi];
+    const char *ops[] = {"read", "linear", "render"};
+    // Apple's GPU stores 16-bit samples into the packed ten-bit planes (M5 Pro), which nothing can read: no render row.
+    for (int op = 0; op < (F->packed ? 2 : 3); op++) {
+      add([NSString stringWithFormat:@"cap.ycbcr.%s.%s", F->name, ops[op]], ^NSString * {
+        const int W = CAP_VIDEO_W, H = CAP_VIDEO_H;
+        IOSurfaceRef s = capVideoSurface(F);
+        if (!s) return @"unsupported: IOSurfaceCreate";
+        capVideoWalk(s, F, YES);
+        id<MTLTexture> t = capVideoTexture(s, F);
+        if (!t) { CFRelease(s); return @"unsupported: video texture"; }
+        NSString *e = nil;
+        if (op < 2) {
+          // the subsampled eight-bit chroma of Apple's sampler is rounded to a code: half a code times the largest coefficient
+          gTol = tolF(F->bits == 8 ? 0.012f : 0.006f, 0);
+          MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+          sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+          const int k = op ? 2 : 1;
+          TUni tu = {(float)(W * k), (float)(H * k), 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+          e = drawTextured(t, [D newSamplerStateWithDescriptor:sd], op ? "fs_tex" : "fs_tex_read", tu, W * k, H * k);
+        } else {
+          PipeDesc pd = pipeDefault((MTLPixelFormat)F->format);
+          NSString *err = nil;
+          id<MTLRenderPipelineState> ps = mkpipe(&pd, &err);
+          if (!ps) { CFRelease(s); return err; }
+          Uni u = uni(W, H);
+          Vtx v[6];
+          quadGrad(v, 8, 8, W - 8, H - 8);              // the border keeps the loaded picture
+          id<MTLCommandBuffer> cb = [Q commandBuffer];
+          id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionLoad, MTLClearColorMake(0, 0, 0, 1))];
+          [re setRenderPipelineState:ps];
+          [re setVertexBytes:v length:sizeof v atIndex:0];
+          [re setVertexBytes:&u length:sizeof u atIndex:1];
+          [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+          [re endEncoding];
+          e = finish(cb);
+          gTol = tolF(F->bits == 8 ? 1.0f : 2.0f, 0);     // codes
+          if (!e) capVideoWalk(s, F, NO);
+        }
+        CFRelease(s);
+        return e;
+      });
+    }
+  }
+  for (int op = 0; op < 2; op++) {
+    add([NSString stringWithFormat:@"cap.ycbcr.%s", op ? "copy" : "kernel"], ^NSString * {
+      const CapVideoFmt *F = &CAP_VIDEO_FMTS[0];
+      IOSurfaceRef s = capVideoSurface(F), o = capVideoSurface(F);
+      if (!s || !o) return @"unsupported: IOSurfaceCreate";
+      capVideoWalk(s, F, YES);
+      id<MTLTexture> t = capVideoTexture(s, F), c = capVideoTexture(o, F);
+      if (!t || !c) { CFRelease(s); CFRelease(o); return @"unsupported: video texture"; }
+      NSString *e = nil;
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      if (op) {
+        id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromTexture:t toTexture:c];
+        [be endEncoding];
+        e = finish(cb);
+        gTol = tolF(0, 0);
+        if (!e) capVideoWalk(o, F, NO);
+      } else {
+        NSError *ne = nil;
+        id<MTLLibrary> lib = [D newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void video_read(texture2d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+            "  out[p.y * t.get_width() + p.x] = t.read(p); }\n" options:nil error:&ne];
+        id<MTLComputePipelineState> ps = lib ? [D newComputePipelineStateWithFunction:[lib newFunctionWithName:@"video_read"] error:&ne] : nil;
+        if (!ps) { CFRelease(s); CFRelease(o); return ne.localizedDescription ?: @"pipeline"; }
+        const NSUInteger n = CAP_VIDEO_W * CAP_VIDEO_H;
+        id<MTLBuffer> out = [D newBufferWithLength:n * 16 options:MTLResourceStorageModeShared];
+        id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:ps];
+        [ce setTexture:t atIndex:0];
+        [ce setBuffer:out offset:0 atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake(CAP_VIDEO_W / 8, CAP_VIDEO_H / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [ce endEncoding];
+        e = finish(cb);
+        gTol = tolF(0.012f, 0);
+        if (!e) readBufferF32(out, n * 4);
+      }
+      CFRelease(s);
+      CFRelease(o);
+      return e;
     });
   }
 

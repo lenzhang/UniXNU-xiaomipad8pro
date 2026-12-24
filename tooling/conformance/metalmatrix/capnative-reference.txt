@@ -1,4 +1,4 @@
-# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair 2026-12-24)
+# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair, cap.ycbcr.* 2026-12-24)
 # id status w h tol hash (mtlmatrix --run; compare readbacks with conformance.py; the tablet must match before an answer flips)
 cap.vol.bc1.sample status=ok w=468 h=1 tol=f32:0.00588235:0 hash=7d26b8cd440f83a8
 cap.vol.bc1.copy status=ok w=8 h=1 tol=f32:0:0 hash=d6d5be43eee7a95b
@@ -34,3 +34,42 @@ cap.cubic.astchdr.linear status=ok w=4096 h=1 tol=f32:0.01:0 hash=ecd476ff533859
 cap.cubic.astcldr.2d status=ok w=4096 h=1 tol=f32:0.01:0 hash=42420f1415018cf8
 cap.cubic.argpair status=ok w=2048 h=1 tol=f32:0.01:0 hash=6390c77a1b1c561f
 cap.featureset.agree status=ok w=22 h=1 tol=f32:0:0 hash=aa0913f0d09b0273
+cap.ycbcr.420v.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=32c7d591930f134f
+cap.ycbcr.420v.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=df05fa2b1d13d75c
+cap.ycbcr.420v.render status=ok w=2304 h=1 tol=f32:1:0 hash=4ece9df385702850
+cap.ycbcr.420f.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=10fb29ec32b97d01
+cap.ycbcr.420f.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=7ab9351c9f4237a9
+cap.ycbcr.420f.render status=ok w=2304 h=1 tol=f32:1:0 hash=233942d7244c24c7
+cap.ycbcr.yuvs.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=bd12e9240157259f
+cap.ycbcr.yuvs.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=c01b81fb31df0764
+cap.ycbcr.yuvs.render status=ok w=3072 h=1 tol=f32:1:0 hash=1998f921e877059b
+cap.ycbcr.2vuy.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=9e00c35539a9adcf
+cap.ycbcr.2vuy.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=7d5d29cdf404cd8b
+cap.ycbcr.2vuy.render status=ok w=3072 h=1 tol=f32:1:0 hash=33ead9c3ffc96c93
+cap.ycbcr.422v.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=693a9865955abf0e
+cap.ycbcr.422v.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=168bde8c3b76c24b
+cap.ycbcr.422v.render status=ok w=3072 h=1 tol=f32:1:0 hash=995bceff361bfdfe
+cap.ycbcr.444f.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=96d7f1b47dede26a
+cap.ycbcr.444f.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=a6157984d578e78e
+cap.ycbcr.444f.render status=ok w=4608 h=1 tol=f32:1:0 hash=0c09fbb42fa3b619
+cap.ycbcr.x420.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=cd4346f9474ba272
+cap.ycbcr.x420.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=17b5c10d35cff76a
+cap.ycbcr.x420.render status=ok w=2304 h=1 tol=f32:2:0 hash=411c9835c994fd74
+cap.ycbcr.xf22.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=ec4662f76525a07f
+cap.ycbcr.xf22.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=9b4c1f765c10ad01
+cap.ycbcr.xf22.render status=ok w=3072 h=1 tol=f32:2:0 hash=735ab58c7849789f
+cap.ycbcr.x444.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=73b88e5e1df30949
+cap.ycbcr.x444.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=d4035dfa906695f9
+cap.ycbcr.x444.render status=ok w=4608 h=1 tol=f32:2:0 hash=aa43a809976572d4
+cap.ycbcr.p420.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=cd4346f9474ba272
+cap.ycbcr.p420.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=17b5c10d35cff76a
+cap.ycbcr.p444.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=73b88e5e1df30949
+cap.ycbcr.p444.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=d4035dfa906695f9
+cap.ycbcr.b3a8.read status=ok w=1536 h=1 tol=f32:0.006:0 hash=c83e3e42cd3c2bf9
+cap.ycbcr.b3a8.linear status=ok w=6144 h=1 tol=f32:0.006:0 hash=8b85d95d5baa9117
+cap.ycbcr.b3a8.render status=ok w=6144 h=1 tol=f32:2:0 hash=673b48c589d71305
+cap.ycbcr.split420.read status=ok w=1536 h=1 tol=f32:0.012:0 hash=7e4bc0907804cbec
+cap.ycbcr.split420.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=0e7df1aceb6f9cbb
+cap.ycbcr.split420.render status=ok w=2304 h=1 tol=f32:1:0 hash=b54102a47380b7b0
+cap.ycbcr.kernel status=ok w=1536 h=1 tol=f32:0.012:0 hash=32c7d591930f134f
+cap.ycbcr.copy status=ok w=2304 h=1 tol=f32:0:0 hash=e430a6c92f165701

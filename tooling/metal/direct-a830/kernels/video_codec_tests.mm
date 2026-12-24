@@ -1,0 +1,309 @@
+/* SPDX-License-Identifier: MIT */
+// Runs video_codec.metal on this machine's Apple GPU and compares it with what the same GPU does with the
+// formats themselves: decode (the texels a shader reads) and encode (the plane bytes a render pass leaves).
+// Apple's GPU is the reference; without one the test is skipped. The shaders and the uniforms are the
+// ones the driver uses.
+#include "../tex/FormatCaps.hpp"
+#include "../tex/VideoFormats.hpp"
+
+#import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <objc/message.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <stdexcept>
+#include <string>
+
+using namespace piano::a830;
+
+namespace {
+
+constexpr uint32_t W = 48, H = 16;
+id<MTLDevice> device;
+id<MTLCommandQueue> queue;
+id<MTLLibrary> codecs, probes;
+
+void require(bool ok, const std::string& what)
+{
+    if (!ok) throw std::runtime_error(what);
+}
+
+struct Image {
+    CVPixelBufferRef pixels = nullptr;
+    id<MTLBuffer> bytes;
+    id<MTLTexture> native, planes[2];
+    uint64_t offset[2]{};
+    uint32_t pitch[2]{};
+    ~Image() { if (pixels) CVPixelBufferRelease(pixels); }
+};
+
+id<MTLTexture> image2d(tex::Format format, uint32_t width, uint32_t height)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(tex::format_info(format).metal)
+                                                                    width:width height:height mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModeShared;
+    return [device newTextureWithDescriptor:desc];
+}
+
+// Raw plane textures are ordinary private copies; the harness moves the bytes between them and the surface.
+void planes(Image& image, const tex::VideoCodec& codec, bool to_surface)
+{
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceLock(surface, 0, nullptr);
+    for (unsigned p = 0; p < codec.planes; ++p) {
+        const auto width = codec.elements(p, W), height = codec.rows(p, H);
+        if (!image.planes[p]) image.planes[p] = image2d(codec.raw[p], width, height);
+        const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+        auto* base = static_cast<uint8_t*>(planar ? IOSurfaceGetBaseAddressOfPlane(surface, p) : IOSurfaceGetBaseAddress(surface));
+        const auto pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, p) : IOSurfaceGetBytesPerRow(surface);
+        const auto region = MTLRegionMake2D(0, 0, width, height);
+        if (to_surface) [image.planes[p] getBytes:base bytesPerRow:pitch fromRegion:region mipmapLevel:0];
+        else [image.planes[p] replaceRegion:region mipmapLevel:0 withBytes:base bytesPerRow:pitch];
+    }
+    IOSurfaceUnlock(surface, 0, nullptr);
+}
+
+void open(Image& image, uint32_t fourcc, MTLPixelFormat format, unsigned matrix)
+{
+    require(CVPixelBufferCreate(nullptr, W, H, fourcc, (__bridge CFDictionaryRef)@{
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES}, &image.pixels) == 0,
+        "create the surface");
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+    desc.pixelFormat = format;
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    if (matrix)
+        ((void (*)(id, SEL, NSUInteger))objc_msgSend)(desc, sel_registerName("setColorSpaceConversionMatrix:"), matrix);
+    image.native = [device newTextureWithDescriptor:desc iosurface:CVPixelBufferGetIOSurface(image.pixels) plane:0];
+    require(image.native != nil, "Apple's device opens the format");
+}
+
+std::vector<uint8_t> surface_bytes(Image& image, const tex::VideoCodec& codec)
+{
+    std::vector<uint8_t> out;
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+    for (unsigned p = 0; p < codec.planes; ++p) {
+        const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+        auto* base = static_cast<uint8_t*>(planar ? IOSurfaceGetBaseAddressOfPlane(surface, p) : IOSurfaceGetBaseAddress(surface));
+        const auto pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, p) : IOSurfaceGetBytesPerRow(surface);
+        const auto row = codec.elements(p, W) * tex::format_info(codec.raw[p]).bytes;
+        for (uint32_t y = 0; y < codec.rows(p, H); ++y) out.insert(out.end(), base + y * pitch, base + y * pitch + row);
+    }
+    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+    return out;
+}
+
+void finish(id<MTLCommandBuffer> commands)
+{
+    [commands commit];
+    [commands waitUntilCompleted];
+    require(commands.status == MTLCommandBufferStatusCompleted, commands.error.description.UTF8String ?: "command buffer");
+}
+
+void draw(id<MTLLibrary> library, NSString* vertex, NSString* fragment, id<MTLTexture> target,
+          id<MTLTexture> a, id<MTLTexture> b, const void* bytes, size_t length)
+{
+    auto* desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [library newFunctionWithName:vertex];
+    desc.fragmentFunction = [library newFunctionWithName:fragment];
+    desc.colorAttachments[0].pixelFormat = target.pixelFormat;
+    NSError* error = nil;
+    auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "pipeline");
+    auto* pass = [MTLRenderPassDescriptor new];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    auto commands = [queue commandBuffer];
+    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:pipeline];
+    [encoder setFragmentTexture:a atIndex:0];
+    [encoder setFragmentTexture:b ?: a atIndex:1];
+    [encoder setFragmentBytes:bytes length:length atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    finish(commands);
+}
+
+std::vector<float> texels(id<MTLTexture> texture)
+{
+    static id<MTLComputePipelineState> pipeline;
+    NSError* error = nil;
+    if (!pipeline) pipeline = [device newComputePipelineStateWithFunction:[probes newFunctionWithName:@"read_all"] error:&error];
+    require(pipeline != nil, "read pipeline");
+    auto out = [device newBufferWithLength:W * H * 16 options:MTLResourceStorageModeShared];
+    auto commands = [queue commandBuffer];
+    auto encoder = [commands computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline];
+    [encoder setTexture:texture atIndex:0];
+    [encoder setBuffer:out offset:0 atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(W, H, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [encoder endEncoding];
+    finish(commands);
+    const auto* values = static_cast<const float*>(out.contents);
+    return {values, values + W * H * 4};
+}
+
+struct Case { unsigned format; uint32_t fourcc; unsigned matrix; bool encode = true; };
+
+void run(const Case& test)
+{
+    const auto format = tex::metalKey(test.format);
+    require(format.has_value(), "catalogue row");
+    const auto codec = tex::video_codec(*format);
+    require(codec.has_value(), "codec row");
+    const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix);
+    Image image;
+    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix);
+    if (!test.matrix && !codec->extended() && !codec->rgb) {
+        const auto answer = ((NSUInteger (*)(id, SEL))objc_msgSend)(image.native, sel_registerName("colorSpaceConversionMatrix"));
+        require(answer == tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc)),
+                name + ": the default matrix follows the surface");
+    }
+    const auto matrix = test.matrix ? test.matrix : tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc));
+    auto uniforms = tex::video_uniforms(*codec, matrix, W, H);
+
+    // Decode: random codes in every sample, the unused low bits of sixteen-bit samples clear.
+    std::mt19937 random(test.format * 31 + test.matrix);
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceLock(surface, 0, nullptr);
+    auto* bytes = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(surface));
+    for (size_t i = 0; i + 1 < IOSurfaceGetAllocSize(surface); i += 2) {
+        uint16_t v = uint16_t(random());
+        if (codec->flags & PIANO_VIDEO_TEN_IN_16 || codec->kind == PIANO_VIDEO_XR_WIDE) v &= 0xffc0;
+        std::memcpy(bytes + i, &v, 2);
+    }
+    IOSurfaceUnlock(surface, 0, nullptr);
+    planes(image, *codec, false);
+    const auto companion = image2d(tex::Format::rgba32_float, W, H);
+    draw(codecs, @"video_codec_vs", @"video_decode_fs", companion, image.planes[0], image.planes[1], &uniforms, sizeof uniforms);
+    const auto want = texels(image.native), got = texels(companion);
+    float worst = 0;
+    for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::abs(want[i] - got[i]));
+    printf("decode %-14s worst %.5f\n", name.c_str(), worst);
+    // Apple's texture unit rounds an interpolated chroma sample to the format's own depth: half a code
+    // times the largest coefficient (2.15), and the slope of the sRGB curve at one (2.28) for the twins.
+    const bool interpolated = codec->shift_x || codec->shift_y;
+    const float bound = (.0004f + (interpolated ? 2.15f * .5f / (codec->ten_bit ? 1023 : 255) : 0)) *
+                        (codec->flags & PIANO_VIDEO_SRGB ? 2.3f : 1);
+    if (getenv("TEXELS"))
+        for (size_t i = 0; i < 16; ++i) printf("  %zu.%zu apple %.4f ours %.4f\n", i / 4, i % 4, want[i], got[i]);
+    require(worst < bound, "decode of " + name + " differs from Apple's device");
+
+    // A pass that loads and stores leaves every byte as it was.
+    if (!test.encode) return;
+    std::vector<uint8_t> before = surface_bytes(image, *codec);
+    // Encode: the same picture drawn into the format by Apple, and into the companion's format, then encoded.
+    const float seed[4]{float(random() % 7), 0, 0, 0};
+    const auto drawn = image2d(codec->image, W, H);
+    draw(probes, @"fill_vs", @"fill_fs", drawn, companion, nil, seed, sizeof seed);
+    draw(probes, @"fill_vs", @"fill_fs", image.native, companion, nil, seed, sizeof seed);
+    const auto apple = surface_bytes(image, *codec);
+    require(apple != before, name + ": the draw reached the surface");
+    for (unsigned p = 0; p < codec->planes; ++p) {
+        uniforms.plane = p;
+        draw(codecs, @"video_codec_vs", @"video_encode_fs", image.planes[p], drawn, nil, &uniforms, sizeof uniforms);
+    }
+    planes(image, *codec, true);
+    const auto ours = surface_bytes(image, *codec);
+    int difference = 0;
+    const auto sample = [&](const std::vector<uint8_t>& data, size_t i, unsigned& count) -> std::array<int, 4> {
+        // One sample group per 32-bit word where samples are ten bits, else per byte or half word.
+        const auto raw = codec->raw[0];
+        if (raw == tex::Format::bgr10a2_unorm || raw == tex::Format::rgb10a2_unorm) {
+            if (codec->flags & PIANO_VIDEO_ALPHA && i >= size_t(W) * H * 4) { count = 1; return {data[i]}; }
+            uint32_t v; std::memcpy(&v, &data[i], 4); count = 4;
+            return {int(v & 1023), int(v >> 10 & 1023), int(v >> 20 & 1023), int(v >> 30)};
+        }
+        if (codec->flags & PIANO_VIDEO_TEN_IN_16 || codec->kind == PIANO_VIDEO_XR_WIDE) {
+            uint16_t v; std::memcpy(&v, &data[i], 2); count = 2; return {v >> 6, v & 63};
+        }
+        count = 1;
+        return {data[i]};
+    };
+    for (size_t i = 0; i < ours.size();) {
+        unsigned n = 0, m = 0;
+        const auto a = sample(apple, i, n), b = sample(ours, i, m);
+        for (unsigned c = 0; c < n; ++c) difference = std::max(difference, std::abs(a[c] - b[c]));
+        i += n;
+    }
+    printf("encode %-14s worst %d code(s)\n", name.c_str(), difference);
+    require(difference <= 1, "encode of " + name + " differs from Apple's device");
+
+    // Load and store: decode with held chroma, encode, and the codes of in-range colours come back.
+    uniforms.flags |= PIANO_VIDEO_HOLD;
+    const auto held = image2d(codec->image, W, H);
+    draw(codecs, @"video_codec_vs", @"video_decode_fs", held, image.planes[0], image.planes[1], &uniforms, sizeof uniforms);
+    for (unsigned p = 0; p < codec->planes; ++p) {
+        uniforms.plane = p;
+        draw(codecs, @"video_codec_vs", @"video_encode_fs", image.planes[p], held, nil, &uniforms, sizeof uniforms);
+    }
+    planes(image, *codec, true);
+    const auto again = surface_bytes(image, *codec);
+    size_t moved = 0;
+    for (size_t i = 0; i < again.size();) {
+        unsigned n = 0, m = 0;
+        const auto a = sample(ours, i, n), b = sample(again, i, m);
+        for (unsigned c = 0; c < n; ++c) moved += std::abs(a[c] - b[c]) > 1;
+        i += n;
+    }
+    printf("reload %-14s moved %zu of %zu\n", name.c_str(), moved, again.size());
+    require(moved == 0, "a load and a store of " + name + " keep the picture");
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    @autoreleasepool {
+        device = MTLCreateSystemDefaultDevice();
+        if (argc != 2 || !device || ![device.name hasPrefix:@"Apple"] || ![device supportsFamily:MTLGPUFamilyApple3]) {
+            puts("SKIP: no Apple GPU to compare with");
+            return 77;
+        }
+        queue = [device newCommandQueue];
+        NSError* error = nil;
+        codecs = [device newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&error];
+        probes = [device newLibraryWithSource:@R"(
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void read_all(texture2d<float> t [[texture(0)]], device float4* o [[buffer(0)]], uint2 p [[thread_position_in_grid]])
+            { o[p.y * t.get_width() + p.x] = t.read(p); }
+            vertex float4 fill_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
+            // In-gamut colours, smooth enough that neighbours differ on both axes.
+            fragment float4 fill_fs(float4 p [[position]], constant float4& seed [[buffer(0)]])
+            { float2 t = p.xy / float2(48, 16); return float4(t.x * .9, t.y * .8 + .1, fract(t.x * 3 + seed.x * .1) * .5 + .25, .25 + .5 * t.y); })"
+                                      options:nil error:&error];
+        try {
+            require(codecs && probes, error.localizedDescription.UTF8String ?: "libraries");
+            const Case cases[] = {
+                {500, '420v', 0}, {500, '420f', 0}, {500, '420v', 7}, {500, '420f', 10}, {500, '420f', 1}, {520, '420v', 7},
+                {501, 'yuvs', 0}, {501, 'yuvf', 8}, {521, 'yuvs', 7}, {562, '2vuy', 0}, {562, '2vuy', 9},
+                {502, '422v', 0}, {502, '422f', 8}, {503, '444v', 0}, {503, '444f', 6}, {523, '444f', 8},
+                {504, 'x44p', 0}, {505, 'x420', 0}, {505, 'xf20', 0}, {505, 'x420', 9}, {525, 'x420', 7}, {506, 'x422', 7},
+                {507, 'x444', 0}, {507, 'xf44', 10},
+                // Apple's device renders sixteen-bit samples into the packed surfaces, which no decoder reads back.
+                {508, 'p420', 0, false}, {509, 'p422', 7, false}, {510, 'p444', 0, false},
+                {540, '420f', 0}, {542, '444f', 0},
+                {550, 'b3a8', 0}, {551, 'b3a8', 0}, {552, 'w40a', 0}, {553, 'w40a', 0}, {554, 'w30r', 0}, {555, 'w30r', 0},
+            };
+            bool failed = false;
+            for (const auto& test : cases) {
+                if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(test.format)) continue;
+                try { run(test); }
+                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+            }
+            if (failed) return 1;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "FAIL: %s\n", e.what());
+            return 1;
+        }
+        printf("%s: conversions agree\n", device.name.UTF8String);
+    }
+    return 0;
+}
