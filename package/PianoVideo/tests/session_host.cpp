@@ -706,7 +706,7 @@ static void av1StartRefusalStopTests() {
     tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedDepth = 8; tx.expectedTier = 0;
     tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
     tx.psc.profile = 0; tx.psc.level = 8; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
-    tx.sessionId = 0x5636000b; tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    tx.sessionId = 0x5636000b; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
     const int rc = tx.prepareInput();
     // The refusal shape of the capture: START port 1 echoed with SESSION_ERROR, plus the 0x00001009 sub-packet.
     CHECK(rc == kErrHfi && tx.r.errorType == 0x01000005u && tx.r.errorFlags == kHfiFwSessionError && tx.r.errorPort == 1);
@@ -769,7 +769,7 @@ static void av1PropertyRefusalTests() {
     tx.expectedProfile = 0; tx.expectedLevel = 8; tx.expectedDepth = 8; tx.expectedTier = 0;
     tx.psc.resolution = (1920u << 16) | 1088; tx.psc.crop[0] = 0; tx.psc.crop[1] = 8; tx.psc.depth = 0x00080008;
     tx.psc.profile = 0; tx.psc.level = 8; tx.psc.tier = 0; tx.psc.n = 11; tx.initialPsc = tx.psc;
-    tx.checkGolden = false; tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
+    tx.accessUnit = nullptr; tx.accessUnitBytes = 0;
     stream::NativeSlots<int> slots; uint32_t sid = 0, next = 0; unsigned phase = 0;
     CHECK(slots.acquire(&sid, &phase) == 0);
     const int slot = slots.find(sid);
@@ -822,6 +822,7 @@ static void av1PropertyRefusalTests() {
       p.arena.assign(avc.arenaBytes(), 0); p.dma.arena = p.arena.data();
       const unsigned closes = p.closes;
       SelfTest<Peer> s(p, avc);
+      CHECK(s.nativeInput(kSessionId, kAccessUnit, sizeof kAccessUnit, kTimestamp));   // no built-in access unit any more
       CHECK(s.run() == 0 && !s.r.error && s.r.decoded == 1 && s.r.closed && p.closes == closes + 1);
     }
     // And a VP9 session (the codec WebKit lost on the tablet) opens, starts and decodes its key frame.
@@ -838,7 +839,7 @@ static void av1PropertyRefusalTests() {
       s.expectedProfile = 0; s.expectedLevel = 3; s.expectedDepth = 8; s.expectedTier = 0;
       s.psc.resolution = (1280u << 16) | 736; s.psc.crop[0] = 0; s.psc.crop[1] = 16; s.psc.depth = 0x00080008;
       s.psc.profile = 0; s.psc.level = 3; s.psc.tier = 0; s.initialPsc = s.psc;
-      s.sessionId = next; s.checkGolden = false; s.accessUnit = nullptr; s.accessUnitBytes = 0;
+      s.sessionId = next; s.accessUnit = nullptr; s.accessUnitBytes = 0;
       CHECK(s.prepareInput() == 0);
       p.hw.clock += 10000000;
       CHECK(s.pump() == 0);
@@ -940,7 +941,7 @@ struct CaptureModel {
     tx.psc.resolution = (width << 16) | height;
     tx.psc.crop[1] = crop; tx.psc.profile = 0; tx.psc.level = tx.expectedLevel; tx.psc.n = 11;
     tx.initialPsc = tx.psc;
-    tx.streaming = true; tx.directOutput = direct; tx.checkGolden = false;
+    tx.streaming = true; tx.directOutput = direct;
     tx.sessionId = 0x56360100;
     dispatcher.completionTrace = &trace;
     CHECK(dispatcher.attach(0, tx));
