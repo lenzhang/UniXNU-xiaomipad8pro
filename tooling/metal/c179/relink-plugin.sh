@@ -6,6 +6,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
+. "$REPO/tooling/k27/probe.sh"
 usage() {
   echo "usage: $0 PREPARED-DIR BRIDGE-ARCHIVE [DIRECT-DYLIB TURNIP-ICD]" >&2
   echo "       $0 --no-vulkan-icd PREPARED-DIR DIRECT-DYLIB" >&2
@@ -44,7 +45,8 @@ U=$S/work/frontend
 O=$S/build
 EXE=$S/NativeAdrenoMetal
 DIRECT=$HERE/direct
-RELEASE=$(cat "$S/release" 2>/dev/null || true)
+# The marker of prepare-bridge.sh (c178, c179) or prepare-unified-lineage.py (installed-direct) picks the pins and the patches.
+probe_answer RELEASE "release marker of the prepared directory" 'c178|c179|installed-direct' cat "$S/release"
 INSTALLED=0
 if [ "$RELEASE" = installed-direct ]; then INSTALLED=1; fi
 DIRECT_LINK=()
