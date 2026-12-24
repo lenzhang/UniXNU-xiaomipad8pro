@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// dm-130: render-pass merge keeps every pass's store and resolve actions (Dawn
+// dm-186: render-pass merge keeps every pass's store and resolve actions (Dawn
 // MultisampledRenderingTest.ResolveOneMultisampledTextureTwice).
 //
 // On this device MTLGPUFamilyCommon2 is NO (DirectDevice.inc), so Dawn enables
@@ -10,7 +10,7 @@
 // The variants pin the table: same resolve target merges; another resolve target or a later Clear
 // takes the boundary; depth resolves follow the same rule; store+resolve+resolve merge to one pass.
 
-namespace dm130Fixture {
+namespace dm186Fixture {
 
 struct Event {
     uint64_t dest;
@@ -33,9 +33,9 @@ std::vector<Event> eventsSince(size_t start)
             std::memcpy(words.data(), records[r].data.data(), words.size() * sizeof(uint32_t));
         for (size_t i = 0; i < words.size();) {
             const bool registers = pkt_is_type4(words[i]);
-            require(registers || pkt_is_type7(words[i]), "dm130 PM4 packet");
+            require(registers || pkt_is_type7(words[i]), "dm186 PM4 packet");
             const size_t count = registers ? type4_pkt_size(words[i]) : type7_pkt_size(words[i]);
-            require(i + 1 + count <= words.size(), "dm130 truncated PM4 packet");
+            require(i + 1 + count <= words.size(), "dm186 truncated PM4 packet");
             if (registers) {
                 for (size_t j = 0; j < count; ++j)
                     regs[type4_pkt_offset(words[i]) + uint32_t(j)] = words[i + 1 + j];
@@ -68,16 +68,16 @@ uint64_t textureAddress(id<MTLTexture> texture)
     return ((uint64_t (*)(id, SEL))objc_msgSend)(texture, sel_registerName("gpuAddress"));
 }
 
-} // namespace dm130Fixture
+} // namespace dm186Fixture
 
-static void dm130(id<MTLDevice> device, char** argv)
+static void dm186(id<MTLDevice> device, char** argv)
 {
-    using namespace dm130Fixture;
+    using namespace dm186Fixture;
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatRGBA8Unorm, false, true, false);
     auto depthPipeline = renderPipeline(device, shaders, MTLPixelFormatRGBA8Unorm, true, true, false);
     auto queue = [device newCommandQueue];
-    require(pipeline && depthPipeline && queue, "dm130 pipelines and queue");
+    require(pipeline && depthPipeline && queue, "dm186 pipelines and queue");
     const auto texture = [&](MTLPixelFormat format, NSUInteger samples) {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:3 height:3 mipmapped:NO];
         desc.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
@@ -85,7 +85,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         id<MTLTexture> result = [device newTextureWithDescriptor:desc];
-        require(result != nil, "dm130 texture");
+        require(result != nil, "dm186 texture");
         return result;
     };
     auto color = texture(MTLPixelFormatRGBA8Unorm, 4);
@@ -93,10 +93,10 @@ static void dm130(id<MTLDevice> device, char** argv)
     auto depth = texture(MTLPixelFormatDepth32Float, 4);
     auto da = texture(MTLPixelFormatDepth32Float, 1), db = texture(MTLPixelFormatDepth32Float, 1);
     auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
-    require(color && a && b && depth && da && db && vertex, "dm130 resources");
+    require(color && a && b && depth && da && db && vertex, "dm186 resources");
     const uint64_t mAddr = textureAddress(color), aAddr = textureAddress(a), bAddr = textureAddress(b);
     const uint64_t dAddr = textureAddress(depth), daAddr = textureAddress(da), dbAddr = textureAddress(db);
-    require(mAddr != aAddr && aAddr != bAddr && daAddr != dbAddr, "dm130 distinct addresses");
+    require(mAddr != aAddr && aAddr != bAddr && daAddr != dbAddr, "dm186 distinct addresses");
 
     const auto draw = [&](id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> state, unsigned count) {
         if (!count)
@@ -115,7 +115,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         if (resolve)
             pass.colorAttachments[0].resolveTexture = resolve;
         auto encoder = [cb renderCommandEncoderWithDescriptor:pass];
-        require(encoder != nil, "dm130 color encoder");
+        require(encoder != nil, "dm186 color encoder");
         draw(encoder, pipeline, draws);
         [encoder endEncoding];
     };
@@ -130,7 +130,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         pass.depthAttachment.storeAction = MTLStoreActionStoreAndMultisampleResolve;
         pass.depthAttachment.resolveTexture = depthResolve;
         auto encoder = [cb renderCommandEncoderWithDescriptor:pass];
-        require(encoder != nil, "dm130 depth encoder");
+        require(encoder != nil, "dm186 depth encoder");
         draw(encoder, depthPipeline, draws);
         [encoder endEncoding];
     };
@@ -151,8 +151,8 @@ static void dm130(id<MTLDevice> device, char** argv)
         require(after.renders - before.renders == 2 && after.resolves - before.resolves == 2 &&
                 count(events, aAddr, false) == 1 && count(events, bAddr, false) == 1 &&
                 count(events, mAddr, true) == 2 &&
-                events.size() == 4, "dm130 Dawn emulated sequence stores M and resolves A and B");
-        printf("dm-130 Dawn emulated 4-encoder: 2 passes, resolve A + B, store M twice\n");
+                events.size() == 4, "dm186 Dawn emulated sequence stores M and resolves A and B");
+        printf("dm-186 Dawn emulated 4-encoder: 2 passes, resolve A + B, store M twice\n");
     }
     // 2. The direct Metal shape: pass 1 resolves A, pass 2 resolves B; different targets keep both
     //    resolves (2 passes), the same target twice merges into one pass with one resolve.
@@ -167,7 +167,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 2 && count(events, aAddr, false) == 1 &&
                 count(events, bAddr, false) == 1 && count(events, mAddr, true) == 2 &&
-                events.size() == 4, "dm130 different resolve targets keep two passes and both resolves");
+                events.size() == 4, "dm186 different resolve targets keep two passes and both resolves");
     }
     {
         const auto before = readStats();
@@ -180,8 +180,8 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 1 && after.resolves - before.resolves == 1 &&
                 count(events, aAddr, false) == 1 && count(events, mAddr, true) == 1 &&
-                events.size() == 2, "dm130 the same resolve target twice merges to one pass and one resolve");
-        printf("dm-130 same resolve target twice: 1 pass, 1 resolve\n");
+                events.size() == 2, "dm186 the same resolve target twice merges to one pass and one resolve");
+        printf("dm-186 same resolve target twice: 1 pass, 1 resolve\n");
     }
     // 3. Clear vs Load in pass 2: Load merges and the merged pass keeps the store; Clear is a clear
     //    at the boundary and starts a new GPU pass.
@@ -196,7 +196,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 1 && count(events, bAddr, false) == 1 &&
                 count(events, mAddr, true) == 1 && events.size() == 2,
-                "dm130 a Load pass merges and keeps the earlier Store");
+                "dm186 a Load pass merges and keeps the earlier Store");
     }
     {
         const auto before = readStats();
@@ -209,7 +209,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 2 && count(events, bAddr, false) == 1 &&
                 count(events, mAddr, true) == 1 && events.size() == 2,
-                "dm130 a Clear pass takes the boundary");
+                "dm186 a Clear pass takes the boundary");
     }
     // 4. Depth resolve follows the same rules: a repeated depth target merges, another depth
     //    target keeps its own pass and both resolves.
@@ -224,8 +224,8 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 1 && count(events, daAddr, false) == 1 &&
                 count(events, dAddr, true) == 1 && count(events, mAddr, true) == 1 &&
-                events.size() == 3, "dm130 a repeated depth resolve merges to one pass");
-        printf("dm-130 depth resolve same target: 1 pass\n");
+                events.size() == 3, "dm186 a repeated depth resolve merges to one pass");
+        printf("dm-186 depth resolve same target: 1 pass\n");
     }
     {
         const auto before = readStats();
@@ -240,7 +240,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         require(after.renders - before.renders == 2 && count(events, daAddr, false) == 1 &&
                 count(events, dbAddr, false) == 1 && count(events, dAddr, true) == 2 &&
                 count(events, mAddr, true) == 1 && events.size() == 5,
-                "dm130 different depth resolve targets keep two passes");
+                "dm186 different depth resolve targets keep two passes");
     }
     // 5. Three passes: a store, a resolve and a repeated resolve merge to one pass and one resolve;
     //    a store, a store and a final resolve keep the middle store.
@@ -256,7 +256,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 1 && after.resolves - before.resolves == 1 &&
                 count(events, aAddr, false) == 1 && count(events, mAddr, true) == 1 &&
-                events.size() == 2, "dm130 three passes with a repeated resolve merge to one pass");
+                events.size() == 2, "dm186 three passes with a repeated resolve merge to one pass");
     }
     {
         const auto before = readStats();
@@ -270,8 +270,8 @@ static void dm130(id<MTLDevice> device, char** argv)
         const auto events = eventsSince(traceStart);
         require(after.renders - before.renders == 1 && count(events, aAddr, false) == 1 &&
                 count(events, mAddr, true) == 1 && events.size() == 2,
-                "dm130 three passes ending in a resolve keep the middle store");
-        printf("dm-130 three passes: store + resolve + resolve and store + store + resolve merge to 1 pass\n");
+                "dm186 three passes ending in a resolve keep the middle store");
+        printf("dm-186 three passes: store + resolve + resolve and store + store + resolve merge to 1 pass\n");
     }
     // 6. An earlier resolve that the later store action does not repeat takes the boundary.
     {
@@ -287,7 +287,7 @@ static void dm130(id<MTLDevice> device, char** argv)
         // is the only backing store event.
         require(after.renders - before.renders == 2 && count(events, aAddr, false) == 1 &&
                 count(events, mAddr, true) == 1 && events.size() == 2,
-                "dm130 an unrepeated resolve keeps the boundary");
+                "dm186 an unrepeated resolve keeps the boundary");
     }
-    puts("dm-130 render pass merge actions: Dawn sequence, Clear vs Load, same/different resolve targets, depth resolve, three passes");
+    puts("dm-186 render pass merge actions: Dawn sequence, Clear vs Load, same/different resolve targets, depth resolve, three passes");
 }
