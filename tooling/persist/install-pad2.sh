@@ -43,6 +43,7 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 PERSIST="$REPO/tooling/persist"
+. "$REPO/tooling/k27/probe.sh" || exit 1
 SERIAL=${PIANO_SERIAL:-}                 # never a default unit: -s SERIAL or PIANO_SERIAL
 PROFILE_ARG=
 ATTACH=0
@@ -74,16 +75,21 @@ confirm() {   # an attended step: the owner's hands are never scripted (LAYOUT.m
 }
 ESP=${PIANO_INSTALL_ESP:-esp-pad2.img}
 BOOT_IMAGE=${PIANO_INSTALL_BOOT:-}
-[ -n "$BOOT_IMAGE" ] || BOOT_IMAGE=$(python3 - "$OUT/boot.json" <<'PY' 2>/dev/null || echo boot-pad2-signed.img
+# The boot_a image is the one boot.json records as signed. Only the stages that plan or write boot_a ask (build with a boot.json,
+# system): a guessed name could be an older image left in OUT, and the other stages need no boot image.
+need_boot_image() {
+    [ -z "$BOOT_IMAGE" ] || return 0
+    probe_output BOOT_IMAGE "signed boot image of boot.json" python3 -c '
 import json, sys
-try:
-    print(next(iter(json.load(open(sys.argv[1])).get("signed", {}))))
-except Exception:
-    print("boot-pad2-signed.img")
-PY
-)
+signed = json.load(open(sys.argv[1])).get("signed")
+if not signed:
+    sys.exit(f"{sys.argv[1]}: no signed image recorded (build-boot.py + sign)")
+print(next(iter(signed)))' "$OUT/boot.json"
+    SESSION_ARGS+=(--boot-image "$BOOT_IMAGE")
+}
 SESSION_ARGS=(--serial "$SERIAL")
-SESSION_ARGS+=(--esp "$ESP" --boot-image "$BOOT_IMAGE")
+SESSION_ARGS+=(--esp "$ESP")
+[ -n "$BOOT_IMAGE" ] && SESSION_ARGS+=(--boot-image "$BOOT_IMAGE")
 [ -n "${PIANO_INSTALL_HTTP_PORT:-}" ] && SESSION_ARGS+=(--http-port "$PIANO_INSTALL_HTTP_PORT")
 [ -n "${PIANO_INSTALL_NC_PORT:-}" ] && SESSION_ARGS+=(--nc-port "$PIANO_INSTALL_NC_PORT")
 if [ "$ATTACH" = 1 ] || [ -n "${PIANO_INSTALL_MAINT_ATTACH:-}" ]; then PREFIX=(maint-attach); else PREFIX=(maint-boot); fi
@@ -202,6 +208,7 @@ PY
     fi
     plan_args=(--profile "$PROFILE" --out "$OUT" --backup-dir "$set_dir" --gpt-record "$OUT/gpt.json")
     [ -f "$esp_json" ] && plan_args+=(--esp-record "$esp_json")
+    [ ! -f "$OUT/boot.json" ] || need_boot_image
     [ -f "$OUT/boot.json" ] && plan_args+=(--boot-record "$OUT/boot.json" --boot-image "$BOOT_IMAGE")
     [ -f "$OUT/store-header.bin" ] && plan_args+=(--store-header "$OUT/store-header.bin")
     [ -f "$OUT/store-runs.txt" ] && plan_args+=(--store-runs "$OUT/store-runs.txt" --store-pages "$OUT/store-pages.img")
@@ -241,6 +248,7 @@ system)
     esp_json="$OUT/${ESP%.img}.json"
     [ -f "$esp_json" ] || die "no $esp_json: build the pool ESP (write-plan-pad2.py --profile ... prints the exact build-esp args)"
     [ -f "$OUT/store-header.bin" ] || die 'no store-header.bin: stage build emits it (write-plan-pad2.py --emit-header)'
+    need_boot_image
     confirm 'stage system writes store-fresh + shared-format + boot_a (selector) + the ESP, in that order (the pair rule)'
     [ -f "$OUT/store-header.bin" ] && SESSION_ARGS+=(--store-header "$OUT/store-header.bin")
     [ -f "$OUT/store-runs.txt" ] && SESSION_ARGS+=(--store-runs "$OUT/store-runs.txt" --store-pages "$OUT/store-pages.img")
