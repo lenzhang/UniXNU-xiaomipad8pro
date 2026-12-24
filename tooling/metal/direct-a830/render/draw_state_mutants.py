@@ -38,11 +38,11 @@ MUTANTS = [
      "if (!group_dirty(kRopState) && rop::same_state(state, rop_state_))",
      "if (!group_dirty(kRopState))"),
     ("the bindless bases are static", G,
-     "    heap(0, vs.bindless_tex || vs.bindless_samp, vertex.descriptors);\n"
-     "    heap(1, fs && (fs->bindless_tex || fs->bindless_samp), fragment.descriptors);\n",
+     "    heap(0, uses_heap(vs), vertex.descriptors);\n"
+     "    heap(1, fs && uses_heap(*fs), fragment.descriptors);\n",
      "    if (emit_statics) {\n"
-     "    heap(0, vs.bindless_tex || vs.bindless_samp, vertex.descriptors);\n"
-     "    heap(1, fs && (fs->bindless_tex || fs->bindless_samp), fragment.descriptors);\n    }\n"),
+     "    heap(0, uses_heap(vs), vertex.descriptors);\n"
+     "    heap(1, fs && uses_heap(*fs), fragment.descriptors);\n    }\n"),
 ]
 
 
