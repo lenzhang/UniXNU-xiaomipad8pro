@@ -461,7 +461,67 @@ int main()
         CHECK(p.describe(line,sizeof line)>0 && std::strstr(line,"groups=none active=0 owners=0 refs=0"));
         ++cases;
     }
-    /* ---- 7. The ABI record ----------------------------------------------------------------------------------------- */
+    /* ---- 7. A release whose power-up list update times out (review P1-3): the release stands, the kept image follows the
+     *         references at once (a re-apply never writes a released select), the list catches up at the next update or CP
+     *         start that gets the cpu_gpu_lock; an update that adds counters stays all-or-nothing --------------------------- */
+    {
+        Fixture f;
+        A830Perfctr p;
+        A830PerfctrResult res[16];
+        uint16_t fresh[16];uint32_t nf=0;
+        std::memset(page,0xee,sizeof page);
+        CHECK(f.cp.patchPwrup(page)==kIOReturnSuccess);
+        const uint32_t tail=4+(A830_HWINIT_IFPC_COUNT+A830_HWINIT_PWRUP_COUNT)*2+A830_HWINIT_DYN_TRIPLETS*3;
+        A830PerfctrRequest req[3]={R(SP,7),R(HLSQ,12),R(BV_LRZ,3)};
+        CHECK(p.get(1,req,3,res,fresh,&nf)==kIOReturnSuccess);
+        const uint32_t count=p.image(image);
+        CHECK(f.cp.setPerfctr(image,count,writes,p.writesFor(fresh,nf,writes))==kIOReturnSuccess);
+        /* the CP holds the list for longer than the 1 s bound; a Put of HLSQ (its select and HLSQ_SEL_2 dependency) */
+        uint32_t held=1;std::memcpy(page,&held,4);
+        A830PerfctrRequest gone=R(HLSQ,12);
+        CHECK(p.put(1,&gone,1,res)==kIOReturnSuccess);
+        const uint32_t kept=p.image(image);
+        CHECK(kept==count-2);
+        CHECK(f.cp.setPerfctr(image,kept,nullptr,0)==kIOReturnSuccess);   /* the release stands: no Busy after it */
+        CHECK(f.cp.perfTriplets()==kept && f.cp.record().perf_lock_timeouts==1 && word(1)==0);
+        CHECK(dynamicLength()==A830_HWINIT_DYN_TRIPLETS+count);   /* the list itself waits for the lock */
+        /* a power collapse while the CP still holds the list: the CP start re-applies the held selects only, and does not
+         * wait for the list (one look) */
+        m.regs.clear();m.piped.clear();m.writes.clear();
+        uint64_t before=m.clock;
+        CHECK(f.cp.reapplyPerfctr()==kIOReturnSuccess);
+        CHECK(!pipedSet(1,0xae60) && !pipedSet(1,0xaec0) && m.regs[0xae80]==7 && piped(2,0x8730)==3 && m.regs[0x500]==1);
+        CHECK(m.clock-before<1000 && dynamicLength()==A830_HWINIT_DYN_TRIPLETS+count && word(1)==0);
+        /* the next CP start finds the list free: the re-apply also brings the list to the kept image */
+        std::memset(page,0,4);
+        m.regs.clear();m.piped.clear();
+        CHECK(f.cp.reapplyPerfctr()==kIOReturnSuccess && !pipedSet(1,0xae60));
+        CHECK(dynamicLength()==A830_HWINIT_DYN_TRIPLETS+kept && word(1)==0);
+        for(uint32_t i=0;i<kept*3;++i)CHECK(word(tail+i)==image[i]);
+        for(uint32_t i=kept*3;i<count*3;++i)CHECK(word(tail+i)==0);
+        /* the close of the last holder under a held list: nothing kept, nothing re-applied; a later update reconciles the list */
+        std::memcpy(page,&held,4);
+        CHECK(p.release(1)==2 && p.image(image)==0);
+        CHECK(f.cp.setPerfctr(image,0,nullptr,0)==kIOReturnSuccess && f.cp.perfTriplets()==0);
+        m.writes.clear();
+        CHECK(f.cp.reapplyPerfctr()==kIOReturnSuccess && m.writes.empty() && dynamicLength()==A830_HWINIT_DYN_TRIPLETS+kept);
+        std::memset(page,0,4);
+        A830PerfctrRequest next=R(TP,4);
+        CHECK(p.get(2,&next,1,res,fresh,&nf)==kIOReturnSuccess);
+        const uint32_t now=p.image(image);
+        CHECK(f.cp.setPerfctr(image,now,writes,p.writesFor(fresh,nf,writes))==kIOReturnSuccess);
+        CHECK(dynamicLength()==A830_HWINIT_DYN_TRIPLETS+now);
+        for(uint32_t i=0;i<now*3;++i)CHECK(word(tail+i)==image[i]);
+        for(uint32_t i=now*3;i<kept*3;++i)CHECK(word(tail+i)==0);
+        /* adding under a held list is still refused whole (section 5): nothing kept changes */
+        std::memcpy(page,&held,4);
+        A830PerfctrRequest more=R(UCHE,20);
+        CHECK(p.get(2,&more,1,res,fresh,&nf)==kIOReturnSuccess);
+        CHECK(f.cp.setPerfctr(image,p.image(image),nullptr,0)==kIOReturnBusy && f.cp.perfTriplets()==now);
+        ++refusals;
+        ++cases;
+    }
+    /* ---- 8. The ABI record ----------------------------------------------------------------------------------------- */
     {
         CHECK(NativeAdrenoMethodPerfCounters==24 && sizeof(NativeAdrenoAbiPerfCounters)==80 && sizeof(NativeAdrenoAbiPerfCountersReply)==144);
         CHECK(uint32_t(A830Perfctr::MaxRequests)==uint32_t(NativeAdrenoAbiPerfMaxEntries) && std::string(NativeAdrenoAbiMarker)=="piano-a830-uc-abi="+std::to_string(NativeAdrenoAbiVersion));   /* unchanged by method 24 */

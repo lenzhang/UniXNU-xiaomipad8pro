@@ -171,6 +171,7 @@ class A830Cp final {
     uint32_t perf_count_=0;
     void *pwrup_page_=nullptr;
     uint32_t pwrup_tail_=0,pwrup_dynamic_=0,pwrup_tail_count_=0;
+    bool pwrup_stale_=false;   /* the list's client tail lags perf_ (a release whose list update timed out) */
     IOReturn fail(uint16_t step,uint16_t reason,uint32_t reg,uint64_t value,uint64_t expect,IOReturn result);
     IOReturn write(uint16_t step,uint32_t reg,uint32_t value);
     IOReturn read(uint16_t step,uint32_t reg,uint32_t *value);
@@ -192,7 +193,8 @@ class A830Cp final {
     void dumpLocked();
     IOReturn semaphoreLocked();
     void semaphoreReleaseLocked();
-    bool pwrupLock();
+    bool pwrupLock(uint64_t bound_us);
+    bool perfSubsetLocked(const uint32_t *image,uint32_t count) const;
     void pwrupUnlock();
     void pwrupTailLocked();
     IOReturn perfWritesLocked(const uint32_t *triplets,uint32_t count);
@@ -279,10 +281,15 @@ public:
      * the triplets to write now by MMIO; with n > 0 GX must be up (the caller holds A830PowerState access) and the call first
      * takes the CP semaphore (CP_SEMAPHORE_REG_0 = BIT(8), read back nonzero, 10 tries 10 us apart; kIOReturnBusy and nothing
      * changed when it is not granted), then updates the list, writes each triplet through its aperture, puts the aperture back
-     * at 0 and releases the semaphore. All under the MMIO lock. */
+     * at 0 and releases the semaphore. All under the MMIO lock.
+     * An update that only removes triplets (a Put, a close, the undo of a refused Get: n == 0 and every triplet already kept)
+     * cannot be refused: the kept image follows at once, so no re-apply writes a released select; when the list lock times
+     * out the list keeps its old tail (counted in perf_lock_timeouts) until the next update or CP start that gets the lock. An
+     * update that adds triplets stays all-or-nothing (kIOReturnBusy, nothing changed). */
     IOReturn setPerfctr(const uint32_t *image,uint32_t count,const uint32_t *writes,uint32_t n);
     /* KGSL adreno_perfcounter_start at a CP start (cpStartOnce, after hwInit, before the ring): every kept triplet by MMIO under
-     * the CP semaphore. Nothing kept: no access. A semaphore timeout is counted and returned; the start goes on. */
+     * the CP semaphore. Nothing kept: no access. A semaphore timeout is counted and returned; the start goes on. A list tail
+     * left behind by a release is rewritten first when the cpu_gpu_lock is free at one look (the start never waits for it). */
     IOReturn reapplyPerfctr();
     uint32_t perfTriplets() const {return perf_count_;}
     enum : uint32_t {PerfTripletsMax=PerfTriplets};

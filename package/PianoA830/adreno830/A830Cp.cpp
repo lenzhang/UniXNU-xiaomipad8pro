@@ -715,7 +715,7 @@ IOReturn A830Cp::patchPwrup(void *page)
     size_t written=0;
     s=NativeAdrenoPwrup::buildGen8(tables,page,PwrupPage,&written);
     if(!s) {
-        pwrup_page_=page;pwrup_dynamic_=base;pwrup_tail_count_=perf_count_;
+        pwrup_page_=page;pwrup_dynamic_=base;pwrup_tail_count_=perf_count_;pwrup_stale_=false;
         pwrup_tail_=uint32_t(NativeAdrenoPwrup::HeaderBytes+(A830_HWINIT_IFPC_COUNT+A830_HWINIT_PWRUP_COUNT)*NativeAdrenoPwrup::PairBytes+
                              base*NativeAdrenoPwrup::TripletBytes);
     }
@@ -746,7 +746,7 @@ IOReturn A830Cp::semaphoreLocked()
 }
 void A830Cp::semaphoreReleaseLocked() {(void)write(A830CpStepPerfctr,A8XX_CP_SEMAPHORE_REG_0,0);}
 /* kgsl_hwlock / kgsl_hwunlock on the page's cpu_gpu_lock words {gpu_req, cpu_req, turn}. */
-bool A830Cp::pwrupLock()
+bool A830Cp::pwrupLock(uint64_t bound_us)
 {
     volatile uint32_t *words=static_cast<volatile uint32_t *>(pwrup_page_);
     words[1]=1;
@@ -755,7 +755,7 @@ bool A830Cp::pwrupLock()
     (void)io_.barrier(io_.cookie);
     const uint64_t start=now();
     while(words[0] && words[2]==0) {
-        if(now()-start>=ListLockUs)return false;
+        if(now()-start>=bound_us)return false;
         io_.delay_us(io_.cookie,1);
     }
     return true;
@@ -787,6 +787,16 @@ IOReturn A830Cp::perfWritesLocked(const uint32_t *triplets,uint32_t count)
     if(!s)s=back;
     return s?s:barrier(A830CpStepPerfctr);
 }
+/* Every triplet of image is kept already (the update only removes counters). */
+bool A830Cp::perfSubsetLocked(const uint32_t *image,uint32_t count) const
+{
+    for(uint32_t i=0;i<count;++i) {
+        uint32_t k=0;
+        while(k<perf_count_ && memcmp(perf_+k*3,image+i*3,3*sizeof(uint32_t)))++k;
+        if(k==perf_count_)return false;
+    }
+    return true;
+}
 IOReturn A830Cp::setPerfctr(const uint32_t *image,uint32_t count,const uint32_t *writes,uint32_t n)
 {
     if(!attached_)return kIOReturnNotReady;
@@ -796,16 +806,24 @@ IOReturn A830Cp::setPerfctr(const uint32_t *image,uint32_t count,const uint32_t 
     for(uint32_t i=0;i<n;++i)
         if(writes[i*3]&~0xf000u || (writes[i*3]>>12)>A8XX_PIPE_BV)return kIOReturnBadArgument;
     lock();
+    const bool removes=!n && perfSubsetLocked(image,count);
     IOReturn s=n?semaphoreLocked():kIOReturnSuccess;
     const bool semaphore=n && !s;
-    if(!s && pwrup_page_ && !pwrupLock()) {
-        pwrupUnlock();
-        ++record_.perf_lock_timeouts;
-        s=kIOReturnBusy;
-    } else if(!s) {
-        memcpy(perf_,image,count*3*sizeof(uint32_t));
-        perf_count_=count;
-        if(pwrup_page_) {pwrupTailLocked();pwrupUnlock();}
+    if(!s) {
+        const bool listed=!pwrup_page_ || pwrupLock(ListLockUs);
+        if(listed || removes) {
+            memcpy(perf_,image,count*3*sizeof(uint32_t));
+            perf_count_=count;
+        }
+        if(pwrup_page_) {
+            if(listed) {pwrupTailLocked();pwrup_stale_=false;}
+            else {
+                ++record_.perf_lock_timeouts;
+                if(removes)pwrup_stale_=true;
+                else s=kIOReturnBusy;
+            }
+            pwrupUnlock();
+        }
     }
     if(!s && n)s=perfWritesLocked(writes,n);
     if(semaphore)semaphoreReleaseLocked();
@@ -816,6 +834,10 @@ IOReturn A830Cp::reapplyPerfctr()
 {
     if(!attached_)return kIOReturnNotReady;
     lock();
+    if(pwrup_stale_ && pwrup_page_) {
+        if(pwrupLock(0)) {pwrupTailLocked();pwrup_stale_=false;}
+        pwrupUnlock();
+    }
     IOReturn s=kIOReturnSuccess;
     if(perf_count_ && !(s=semaphoreLocked())) {
         s=perfWritesLocked(perf_,perf_count_);
