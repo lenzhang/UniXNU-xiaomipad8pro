@@ -275,6 +275,7 @@ def build_kext(repo, common, kext, script, binp, shared, timeout):
     dtb = shared['dtb']
     env['PIANO_DTB'] = str(dtb) if ('gen-piano-gpu-inputs.py' in text and dtb) else '/nonexistent-dtb'
     env['PIANO_STOP_AFTER'] = 'kexts'   # the objects only: no wrapper's own link check
+    env['PIANO_PROBE_INPUTS'] = 'none'   # no kernel and no DT below is deliberate: nothing links these objects (tooling/k27/probe.sh)
     # Two wrappers refuse to build without a kernel. Their own import check is stubbed here, this tool's replaces it.
     if kext == 'PianoA830' and not env.get('K27_KERNEL'):
         env['K27_KERNEL'] = '/dev/null'
