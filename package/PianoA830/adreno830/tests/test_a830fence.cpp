@@ -265,7 +265,9 @@ void newestLostAfterEarlierIrq()
     CHECK(waitFor(handshake_ms,[&] {return rig->fence.irqSeq()==1 && a830HostWaiting(rig->fence.event())==1;}));
     rig->publish(2);   /* job 2 completes; its interrupt is lost */
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT(a830HostWaiting(rig->fence.event())==1);   /* no slice found it */
+    /* No slice found it: the waiter is asleep. On a loaded host it may only now be on its way back from job 1's wake-up; a waiter that
+     * had found job 2 never comes back to sleep. */
+    EXPECT(waitFor(handshake_ms,[&] {return a830HostWaiting(rig->fence.event())==1;}));
     rig->fence.watchdogTick();   /* one tick of the same period */
     waiter.join();
     a830HostRunCalls(true);
