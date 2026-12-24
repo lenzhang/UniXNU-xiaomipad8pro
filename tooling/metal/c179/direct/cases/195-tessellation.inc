@@ -2,7 +2,12 @@
 // dm-195: patch draws through the Metal objects. A pipeline of a [[patch(...)]] vertex function, the
 // factor buffer (CPU-written, and written by a blit of the same command buffer), the four draws of the
 // drawPatches: family with their buffers, reflection of the function, vertex amplification, and the
-// refusals: a draw of the other kind, malformed state, a misaligned or short indirect record.
+// refusals: a draw of the other kind, malformed state, a misaligned or short indirect record. Of each draw
+// the case reads what the hull stage is told (buffers, stride, scale) and the pipeline's winding, spacing and
+// step function; a missing factor buffer only culls, so nothing else would show one. A pass whose draws read
+// the attachment's own storage as a patch input stays a pass of its own.
+
+#include "gfx/DirectGraphicsCompiler.h"
 
 namespace dm195Fixture {
 
@@ -10,42 +15,86 @@ struct PatchPacket {
     uint32_t opcode = 0, initiator = 0, subdraw = 0;
     uint32_t count = 0, instances = 0, first = 0, baseInstance = 0;
     uint64_t arguments = 0;
+    std::map<uint32_t, uint32_t> regs;  // the registers at the draw
+    std::vector<uint32_t> hull;         // the hull stage's driver block
 };
 
-std::vector<PatchPacket> draws(size_t start)
-{
-    std::vector<PatchPacket> result;
-    const auto records = dm05Fixture::readTrace();
-    for (size_t r = start; r < records.size(); ++r) {
-        if (records[r].meta.kind != uint32_t(DMTraceKind::ib))
-            continue;
-        std::vector<uint32_t> words(records[r].data.size() / 4);
-        if (!words.empty())
-            std::memcpy(words.data(), records[r].data.data(), words.size() * 4);
-        std::map<uint32_t, uint32_t> regs;
-        uint32_t subdraw = 0;
-        for (size_t i = 0; i < words.size();) {
-            const bool registers = pkt_is_type4(words[i]);
-            require(registers || pkt_is_type7(words[i]), "dm195 PM4 packet");
-            const size_t count = registers ? type4_pkt_size(words[i]) : type7_pkt_size(words[i]);
-            require(i + 1 + count <= words.size(), "dm195 truncated PM4 packet");
-            const auto* data = &words[i + 1];
+// The draws of the submissions recorded since `start`, each with the state its command stream and the
+// draw states it links to had set by then.
+struct DrawReader {
+    const std::vector<dm05Fixture::Record>& records;
+    std::map<uint32_t, uint32_t> regs{};
+    std::vector<uint32_t> hull{};
+    uint32_t subdraw = 0;
+    std::vector<PatchPacket> result{};
+
+    static std::vector<uint32_t> words(const dm05Fixture::Record& record)
+    {
+        std::vector<uint32_t> result(record.data.size() / 4);
+        if (!result.empty())
+            std::memcpy(result.data(), record.data.data(), result.size() * 4);
+        return result;
+    }
+    void stream(size_t index)
+    {
+        const auto packets = words(records[index]);
+        for (size_t i = 0; i < packets.size();) {
+            const bool registers = pkt_is_type4(packets[i]);
+            require(registers || pkt_is_type7(packets[i]), "dm195 PM4 packet");
+            const size_t count = registers ? type4_pkt_size(packets[i]) : type7_pkt_size(packets[i]);
+            require(i + 1 + count <= packets.size(), "dm195 truncated PM4 packet");
+            const auto* data = &packets[i + 1];
             if (registers) {
                 for (size_t j = 0; j < count; ++j)
-                    regs[type4_pkt_offset(words[i]) + uint32_t(j)] = data[j];
-            } else if (const auto opcode = cp_type7_opcode(words[i]); opcode == CP_SET_SUBDRAW_SIZE) {
+                    regs[type4_pkt_offset(packets[i]) + uint32_t(j)] = data[j];
+            } else if (const auto opcode = cp_type7_opcode(packets[i]); opcode == CP_SET_SUBDRAW_SIZE) {
                 subdraw = data[0];
             } else if (opcode == CP_DRAW_INDX_OFFSET) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), data[2], data[1],
-                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0});
+                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0, regs, hull});
             } else if (opcode == CP_DRAW_INDIRECT_MULTI) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), 0, 0, 0, 0,
-                                  data[3] | uint64_t(data[4]) << 32});
+                                  data[3] | uint64_t(data[4]) << 32, regs, hull});
+            } else {
+                const bool hullState = opcode == CP_LOAD_STATE6_GEOM &&
+                    (data[0] & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) == CP_LOAD_STATE6_0_STATE_BLOCK(SB6_HS_SHADER);
+                for (size_t r = index + 1; r < records.size() && records[r].meta.seq == records[index].meta.seq; ++r) {
+                    if (records[r].payload.parent != index + 1 || records[r].payload.parentOffset != i * 4)
+                        continue;
+                    if (records[r].meta.kind == uint32_t(DMTraceKind::ib))
+                        stream(r);
+                    else if (hullState && records[r].meta.kind == uint32_t(DMTraceKind::upload) &&
+                             records[r].data.size() >= (GFX_PUSH_START + 6) * 4)
+                        hull = words(records[r]);
+                }
             }
             i += 1 + count;
         }
     }
-    return result;
+};
+
+std::vector<PatchPacket> draws(size_t start)
+{
+    const auto records = dm05Fixture::readTrace();
+    DrawReader reader{records};
+    for (size_t r = start; r < records.size(); ++r)
+        if (const auto parent = records[r].payload.parent; records[r].meta.kind == uint32_t(DMTraceKind::ib) && parent &&
+            records[parent - 1].meta.kind == uint32_t(DMTraceKind::attempt))
+            reader.stream(r);
+    return std::move(reader.result);
+}
+
+// The hull stage's buffers (factors, patch indices, control point indices: where the word of their first
+// element is, zero for none) and its words: the factors' offset in that word, the instance stride, the
+// scale, the patch indices' offset and whether they are bound, the control point indices' offset.
+bool hullReads(const PatchPacket& packet, std::array<uint64_t, 3> buffers, std::array<uint32_t, 6> words)
+{
+    if (packet.hull.size() < GFX_PUSH_START + words.size())
+        return false;
+    for (size_t i = 0; i < buffers.size(); ++i)
+        if ((packet.hull[4 * i] | uint64_t(packet.hull[4 * i + 1]) << 32) != buffers[i])
+            return false;
+    return std::equal(words.begin(), words.end(), packet.hull.begin() + GFX_PUSH_START);
 }
 
 bool patches(const PatchPacket& packet) { return packet.initiator >> 17 & 1 && packet.subdraw; }
@@ -118,6 +167,9 @@ static void dm195(id<MTLDevice> device, char** argv)
         require(![device newRenderPipelineStateWithDescriptor:desc error:&error] && error, what);
     };
     refusedPipeline("dm195 an odd limit with even fractions", ^(MTLRenderPipelineDescriptor* desc) { desc.maxTessellationFactor = 7; });
+    refusedPipeline("dm195 a factor format other than half", ^(MTLRenderPipelineDescriptor* desc) {
+        desc.tessellationFactorFormat = MTLTessellationFactorFormat(1); // supportsFP32TessFactors is NO
+    });
     // The same descriptor state beside an ordinary vertex function is ignored.
     auto* ignored = descriptor(@"mesh_vs", @"flat_fs");
     ignored.maxTessellationFactor = 7;
@@ -196,7 +248,89 @@ static void dm195(id<MTLDevice> device, char** argv)
                 seen[1].arguments == arguments.gpuAddress + sizeof(MTLDrawPatchIndirectArguments) &&
                 seen[4].arguments == arguments.gpuAddress, "dm195 the indirect records");
         require((seen[0].initiator >> 12 & 3) == 1 && (seen[3].initiator >> 12 & 3) == 0, "dm195 triangle and quad patches");
+        const uint32_t half = std::bit_cast<uint32_t>(0.5f);
+        const uint64_t blitted = privateFactors.gpuAddress + 8, patchList = patchIndices.gpuAddress,
+                       controlList = controlIndices.gpuAddress;
+        require(hullReads(seen[0], {blitted, 0, 0}, {0, 32, half, 0, 0, 0}) &&
+                hullReads(seen[1], {blitted, patchList + 4, 0}, {0, 32, half, 0, 1, 0}) &&
+                hullReads(seen[3], {factors.gpuAddress, patchList, controlList}, {0, 0, half, 0, 1, 2}) &&
+                hullReads(seen[4], {factors.gpuAddress, 0, controlList}, {0, 0, half, 0, 0, 0}),
+                "dm195 the factors, indices, stride and scale of each draw");
+        for (const size_t i : {0u, 1u, 3u, 4u})
+            require(seen[i].regs.at(REG_A8XX_PC_DS_PARAM) == (A8XX_PC_DS_PARAM_SPACING(TESS_FRACTIONAL_EVEN) |
+                    A8XX_PC_DS_PARAM_OUTPUT(TESS_CCW_TRIS)), "dm195 fractional even spacing, counterclockwise triangles");
     }
+
+    // The descriptor's winding and factor step function reach the pipeline: the winding by its register, the
+    // step function by the hull stage's code, whose length is not the same for all four.
+    {
+        const size_t start = dm05Fixture::readTrace().size();
+        @autoreleasepool {
+            auto commands = [queue commandBuffer];
+            auto encoder = [commands renderCommandEncoderWithDescriptor:makePass()];
+            [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+            for (const auto step : {MTLTessellationFactorStepFunctionConstant, MTLTessellationFactorStepFunctionPerPatch,
+                                    MTLTessellationFactorStepFunctionPerInstance,
+                                    MTLTessellationFactorStepFunctionPerPatchAndPerInstance}) {
+                auto* desc = descriptor(@"patch_triangle_vs", @"flat_fs");
+                desc.tessellationOutputWindingOrder = MTLWindingClockwise;
+                desc.tessellationFactorStepFunction = step;
+                bind(encoder, create(desc));
+                [encoder drawPatches:3 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0
+                       instanceCount:1 baseInstance:0];
+            }
+            [encoder endEncoding];
+            finish(commands);
+        }
+        const auto seen = draws(start);
+        require(seen.size() == 4, "dm195 a draw per step function");
+        std::set<uint32_t> lengths;
+        for (const auto& draw : seen) {
+            require((draw.regs.at(REG_A8XX_PC_DS_PARAM) & A8XX_PC_DS_PARAM_OUTPUT__MASK) ==
+                    A8XX_PC_DS_PARAM_OUTPUT(TESS_CW_TRIS), "dm195 clockwise triangles");
+            lengths.insert(draw.regs.at(REG_A6XX_SP_HS_INSTR_SIZE));
+        }
+        require(lengths.size() > 1, "dm195 the hull stage of the factor step function");
+    }
+
+    // Two passes over one target are one GPU pass, unless a patch draw of the later one reads the target's
+    // storage (here through another import of the same host pages, as dm-126).
+    const size_t page = vm_page_size;
+    void* pages = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(pages != MAP_FAILED, "dm195 mmap");
+    @autoreleasepool {
+        auto whole = [device newBufferWithBytesNoCopy:pages length:2 * page options:shared deallocator:nil];
+        auto alias = [device newBufferWithBytesNoCopy:pages length:page options:shared deallocator:nil];
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64
+                                                                       height:32 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageRenderTarget;
+        auto hostTarget = [whole newTextureWithDescriptor:desc offset:0 bytesPerRow:256];
+        require(alias && hostTarget && whole.gpuAddress != alias.gpuAddress, "dm195 two imports of the same pages");
+        for (const int input : {0, 1, 2, 3, 4}) { // none, factors, patch indices, control point indices, arguments
+            const auto before = readStats();
+            @autoreleasepool {
+                auto commands = [queue commandBuffer];
+                for (const bool later : {false, true}) {
+                    auto* pass = makePass();
+                    pass.colorAttachments[0].texture = hostTarget;
+                    pass.colorAttachments[0].loadAction = later ? MTLLoadActionLoad : MTLLoadActionClear;
+                    const auto reads = [&](int which, id<MTLBuffer> buffer) { return later && input == which ? alias : buffer; };
+                    auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                    bind(encoder, trianglePipeline);
+                    [encoder setTessellationFactorBuffer:reads(1, factors) offset:0 instanceStride:0];
+                    [encoder drawIndexedPatches:3 patchIndexBuffer:reads(2, patchIndices) patchIndexBufferOffset:0
+                         controlPointIndexBuffer:reads(3, controlIndices) controlPointIndexBufferOffset:0
+                                  indirectBuffer:reads(4, arguments) indirectBufferOffset:0];
+                    [encoder endEncoding];
+                }
+                finish(commands);
+            }
+            require(readStats().renders - before.renders == (input ? 2u : 1u),
+                    "dm195 a patch input on the attachment's host pages keeps the pass boundary");
+        }
+    }
+    munmap(pages, 2 * page);
 
     // Buffers that are absent or too short cull patches; they are not errors. The app may release its
     // factor buffer behind the draw.
