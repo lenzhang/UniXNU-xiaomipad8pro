@@ -49,8 +49,9 @@ esac
 stage_source mesa "$mesa_pin" https://github.com/Droid-VM/mesa.git "${DIRECT_A830_MESA_GIT:-}"
 stage_source translator "$air_pin" https://github.com/steelbrain/metal2vulkan.git "${DIRECT_A830_TRANSLATOR_GIT:-}"
 standalone_patch="$here/../render/standalone-stage.patch"
-if ! patch -s -f -F 0 -R -C -d "$out/translator" -p1 < "$standalone_patch" >/dev/null 2>&1; then
-    patch -s -f -F 0 -d "$out/translator" -p1 < "$standalone_patch"
+apply_standalone=(git -C "$out/translator" apply --no-index)
+if ! GIT_CEILING_DIRECTORIES="$out" "${apply_standalone[@]}" --reverse --check "$standalone_patch" 2>/dev/null; then
+    GIT_CEILING_DIRECTORIES="$out" "${apply_standalone[@]}" "$standalone_patch"
 fi
 ordered_attachment_patch="$root/tooling/metal/nam-ssbo-range/source/bridge-inputs/patches/translator-framebuffer-raster-order-groups.patch"
 apply_ordered_attachments=(git -C "$out/translator" apply --no-index
@@ -60,12 +61,14 @@ if ! GIT_CEILING_DIRECTORIES="$out" "${apply_ordered_attachments[@]}" --reverse 
 fi
 
 source="$out/mesa/src/piano-direct-a830"
-mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$out/air"
+mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$source/render" "$out/air"
 rsync --checksum "$here/meson.build" \
-    "$root"/package/PianoA830/kits/AdrenoPM4/AdrenoPM4.{c,h} "$source/"
-rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$here/../tex/DirectFormats.inc" "$source/tex/"
+    "$root"/package/PianoA830/kits/AdrenoPM4/AdrenoPM4.{c,h} "$here/../compiler.h" "$source/"
+rsync --checksum "$here/../tex"/DirectTextureDescriptors.{cpp,hpp} "$here/../tex/DirectFormats.inc" \
+    "$here/../tex/FormatCaps.hpp" "$here/../tex/DirectTextureIO.hpp" "$source/tex/"
 rsync --checksum "$here/../tiler"/DirectGmemTiler.{hpp,cpp} "$here/../tiler"/{DirectGmemPm4.cpp,GmemPass.hpp} "$source/tiler/"
 rsync --checksum "$here"/DirectGraphics* "$here/air.h" "$source/gfx/"
+rsync --checksum "$here/../render/DirectRuntimeTrace.hpp" "$here/../render/DirectBrspAblation.h" "$source/render/"
 rsync --checksum "$here/air.rs" "$here/../air/"Cargo.{lock,toml} "$out/air/"
 rsync --checksum "$here/../air/LibraryCache.rs" "$out/air/"
 

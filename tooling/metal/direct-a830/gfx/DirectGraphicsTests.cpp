@@ -116,6 +116,7 @@ std::string check_program(const ProgramInfo& info, bool inspect_opcodes)
     isa_decode_options options{};
     options.gpu_id = 830;
     options.show_errors = true;
+    options.branch_labels = true;
     options.no_match_cb = [](FILE* file, const BITSET_WORD*, size_t) { fputs("UNDECODED", file); };
     ir3_isa_disasm(const_cast<uint32_t*>(info.binary.data()), int(info.instruction_units * 128),
                    stream, &options);
@@ -129,6 +130,61 @@ std::string check_program(const ProgramInfo& info, bool inspect_opcodes)
     check(text.find("end") != std::string::npos, "ir3 shader terminator");
     ++decoded;
     return text;
+}
+
+std::pair<unsigned, unsigned> loop_global_loads(std::string_view assembly)
+{
+    std::vector<std::string> lines;
+    std::map<std::string, size_t> labels;
+    size_t start = 0;
+    while (start <= assembly.size()) {
+        size_t end = assembly.find('\n', start);
+        if (end == std::string_view::npos)
+            end = assembly.size();
+        lines.emplace_back(assembly.substr(start, end - start));
+        const auto& line = lines.back();
+        const size_t colon = line.find(':');
+        if (colon != std::string::npos) {
+            for (size_t i = 0; i < colon; ++i) {
+                if (line[i] == 'l' && (i == 0 || line[i - 1] == ' ' || line[i - 1] == '\t') &&
+                    i + 1 < colon && line.find_first_not_of("0123456789", i + 1) == colon) {
+                    labels[line.substr(i, colon - i)] = lines.size() - 1;
+                    break;
+                }
+            }
+        }
+        if (end == assembly.size())
+            break;
+        start = end + 1;
+    }
+
+    std::vector<std::pair<size_t, size_t> > intervals;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const size_t jump = lines[i].find("jump #l");
+        if (jump == std::string::npos)
+            continue;
+        const size_t name = jump + 6;
+        const size_t end = lines[i].find_first_not_of("0123456789", name + 1);
+        const auto label = labels.find(lines[i].substr(name, end - name));
+        if (label == labels.end() || label->second >= i)
+            continue;
+        intervals.emplace_back(label->second, i);
+    }
+    size_t loop_begin = 0, loop_end = 0;
+    for (const auto& [begin, end] : intervals)
+        if (end - begin > loop_end - loop_begin) {
+            loop_begin = begin;
+            loop_end = end;
+        }
+    std::vector<bool> nested(lines.size());
+    for (const auto& [begin, end] : intervals)
+        if (begin > loop_begin && end < loop_end)
+            for (size_t i = begin; i <= end; ++i)
+                nested[i] = true;
+    unsigned loads = 0;
+    for (size_t i = loop_begin; i <= loop_end && i < lines.size(); ++i)
+        loads += !nested[i] && lines[i].find("ldg") != std::string::npos;
+    return {unsigned(intervals.size()), loads};
 }
 
 ResidentStage resident(uint64_t base, const ProgramInfo& program, const StageUpload& upload)
@@ -305,7 +361,7 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
     packets += count;
 }
 
-enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, Msaa, Coverage, VertexTexture, VertexWrite };
+enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, GlobalLoop, Msaa, Coverage, VertexTexture, VertexWrite };
 
 void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
              const char* vertex, const char* fragment)
@@ -339,7 +395,9 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     StageBindings bindings;
     bindings.buffers[0] = {0x4000000, 512};
     bindings.buffers[4] = {0x4100000, 64};
+    bindings.buffers[5] = {0x4180000, 4};
     bindings.buffers[6] = {0x4300000, 64};
+    bindings.buffers[7] = {0x4380000, 64};
     bindings.buffers[30] = {0x4200000, 64};
     bindings.textures[0].descriptor = &y;
     bindings.textures[2].descriptor = &y;
@@ -482,6 +540,15 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
               "AIR push constants share the stage data UBO");
         check(depth == A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE(A6XX_EARLY_Z), "read-only fragment shader can use early Z");
         break;
+    case Scenario::GlobalLoop: {
+        const auto [loops, loads] = loop_global_loads(fs_asm);
+        check(fs_asm.find("atomic.g") != std::string::npos,
+              "pointer-table fixture retains its device atomics");
+        check(loops > 0, "pointer-table fixture retains a backward-branch loop");
+        check(loads <= 36, "only nine chased loads per source iteration remain in the four-way "
+                            "unrolled pointer-table loop, got " + std::to_string(loads));
+        break;
+    }
     case Scenario::Msaa:
         check(fs.per_sample && render_pm4.reg(REG_A6XX_RB_PS_SAMPLEFREQ_CNTL), "per-sample fragment scheduling");
         check(render_pm4.reg(REG_A6XX_RB_PS_INPUT_CNTL) & A6XX_RB_PS_INPUT_CNTL_SAMPLEID, "sample ID input");
@@ -515,6 +582,7 @@ int main(int argc, char** argv)
     if (argc != 3)
         return 2;
     try {
+        std::cout << std::unitbuf;
         std::ifstream file(argv[1], std::ios::binary);
         check(file.good(), "read test metallib");
         const std::vector<uint8_t> library{std::istreambuf_iterator<char>(file), {}};
@@ -525,6 +593,7 @@ int main(int argc, char** argv)
         fixture(library, Scenario::GBuffer, "sparse MRT G-buffer and depth", "quad_vs", "gbuffer_fs");
         fixture(library, Scenario::Cutout, "alpha cutout", "quad_vs", "cutout_fs");
         fixture(library, Scenario::Transform, "constant-buffer transforms", "transform_vs", "transform_fs");
+        fixture(library, Scenario::GlobalLoop, "read-only device-pointer table loop", "quad_vs", "global_loop_fs");
         fixture(library, Scenario::Msaa, "4x MSAA per-sample fragment shader", "quad_vs", "msaa_fs");
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");
@@ -607,12 +676,11 @@ int main(int argc, char** argv)
             check(pid.validate(Pass::Rendering, vbo, fbo, {}, render), "fragment primitive_id round-trip");
             const auto& link = pid.linkage(Pass::Rendering);
             check_link(link, pm4);
-            check(pm4.reg(REG_A6XX_VFD_CNTL_6) == A6XX_VFD_CNTL_6(.primid4psen = true).value,
+            check(pm4.reg(REG_A6XX_VFD_CNTL_6) == A6XX_VFD_CNTL_6_PRIMID4PSEN,
                   "VFD_CNTL_6 enables primid4psen");
-            check(pm4.reg(PC_PS_CNTL(A8XX, .primitiveiden = true).reg) ==
-                  PC_PS_CNTL(A8XX, .primitiveiden = true).value,
+            check(pm4.reg(REG_A8XX_PC_PS_CNTL) == A8XX_PC_PS_CNTL_PRIMITIVEIDEN,
                   "PC_PS_CNTL enables primitiveiden");
-            const uint32_t vpc_ps = pm4.reg(VPC_PS_CNTL(A8XX).reg);
+            const uint32_t vpc_ps = pm4.reg(REG_A8XX_VPC_PS_CNTL);
             const uint32_t primid_loc = (vpc_ps >> 8) & 0xff;
             check(primid_loc < link.fragment_components && primid_loc != 0xff,
                   "VPC_PS_CNTL assigns valid non-0xff primidloc within fragment varyings");

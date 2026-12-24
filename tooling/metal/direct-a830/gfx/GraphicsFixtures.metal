@@ -72,17 +72,29 @@ fragment float4 transform_fs(Quad in [[stage_in]], constant float4 &color [[buff
     return color * float4(in.uv, in.alpha, in.position.w);
 }
 
-struct UboParticle {
-    float4 color;
-    float4 weight;
+// A writable-by-declaration table of device pointers, only read by this module.
+// The three entries are needed three times per iteration, with atomics through
+// another argument between the groups, like a particle emitter's pointer table.
+struct GlobalTable {
+    device float *entries[3];
 };
-fragment float4 ubo_loop_fs(Quad in [[stage_in]],
-                            constant UboParticle *particles [[buffer(4)]],
-                            constant uint &count [[buffer(5)]]) {
-    float4 sum = float4(0);
-    for (uint i = 0; i < count; ++i)
-        sum += particles[i].color * particles[i].weight;
-    return sum + float4(in.uv, in.alpha, 0);
+fragment float4 global_loop_fs(Quad in [[stage_in]],
+                               device GlobalTable &table [[buffer(4)]],
+                               constant uint &count [[buffer(5)]],
+                               device atomic_uint *stats [[buffer(6)]]) {
+    device atomic_uint *dynamic_stats = reinterpret_cast<device atomic_uint *>(
+        reinterpret_cast<ulong>(stats) + ulong(count & 0x80000000));
+    float sum = 0;
+#pragma clang loop unroll_count(1)
+    for (uint i = 0; i < count; ++i) {
+        float a = table.entries[0][i] + table.entries[1][i] + table.entries[2][i];
+        atomic_fetch_add_explicit(dynamic_stats, 1, memory_order_relaxed);
+        float b = table.entries[0][i + 1] + table.entries[1][i + 1] + table.entries[2][i + 1];
+        atomic_fetch_or_explicit(dynamic_stats, 2, memory_order_relaxed);
+        float c = table.entries[0][i + 2] + table.entries[1][i + 2] + table.entries[2][i + 2];
+        sum += a + b + c;
+    }
+    return float4(sum, in.uv, in.alpha);
 }
 
 fragment float4 msaa_fs(Quad in [[stage_in]], uint sample [[sample_id]]) {

@@ -6,7 +6,7 @@ gfx_headers = [include_directories('.'), inc_src, inc_include, inc_freedreno, in
 gfx_cpp = ['cpp_std=c++20']
 
 gfx_library = shared_library('piano_a830_gfx',
-  ['gfx/DirectGraphicsPipeline.cpp', 'gfx/DirectGraphicsCompiler.c',
+  ['gfx/DirectGraphicsPipeline.cpp', 'gfx/DirectGraphicsCompiler.c', 'gfx/DirectGraphicsTraceStub.cpp',
    'tex/DirectTextureDescriptors.cpp', 'AdrenoPM4.c', freedreno_xml_header_files],
   include_directories : gfx_headers,
   dependencies : [idep_vtn, idep_nir, idep_mesautil, idep_libfreedreno_common, idep_libir3decode],
