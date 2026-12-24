@@ -72,6 +72,19 @@ fragment float4 transform_fs(Quad in [[stage_in]], constant float4 &color [[buff
     return color * float4(in.uv, in.alpha, in.position.w);
 }
 
+struct UboParticle {
+    float4 color;
+    float4 weight;
+};
+fragment float4 ubo_loop_fs(Quad in [[stage_in]],
+                            constant UboParticle *particles [[buffer(4)]],
+                            constant uint &count [[buffer(5)]]) {
+    float4 sum = float4(0);
+    for (uint i = 0; i < count; ++i)
+        sum += particles[i].color * particles[i].weight;
+    return sum + float4(in.uv, in.alpha, 0);
+}
+
 fragment float4 msaa_fs(Quad in [[stage_in]], uint sample [[sample_id]]) {
     return float4(in.uv, float(sample) / 4, in.alpha);
 }
