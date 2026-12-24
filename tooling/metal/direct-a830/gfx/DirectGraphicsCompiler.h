@@ -16,8 +16,7 @@ struct ir3_shader_variant;
 enum {
     GFX_BLOB_SLOT = GFX_BUFFER_SLOTS,
     GFX_ID_SLOT = GFX_BLOB_SLOT + 1,
-    /* The stage's linear-view set: bit k is set where descriptor slot k holds a sampled view
-     * without the cubic filter (gfx_linear_twin). */
+    /* The stage's view-class row: linear-view bits, then ASTC LDR/sRGB result-clamp bits. */
     GFX_LINEAR_SLOT = GFX_ID_SLOT + 2,
     GFX_ARGUMENT_SLOT = GFX_LINEAR_SLOT + 1,
     GFX_PUSH_START = GFX_ARGUMENT_SLOT * 4,

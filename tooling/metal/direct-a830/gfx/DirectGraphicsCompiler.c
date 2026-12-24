@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsCompiler.h"
 #include "DirectGraphicsXRNir.h"
+#include "DirectTextureClampNir.h"
 #include "../render/DirectBrspAblation.h"
 
 #include "compiler/glsl_types.h"
@@ -260,15 +261,17 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
     return true;
 }
 
-/* The bit of descriptor slot `texture` in the stage's linear-view set (GFX_LINEAR_SLOT): 1 where
- * the slot holds a sampled view without the cubic filter. The engine sizes the set to the stage's
- * descriptor table; a heap index past it reads the set's last word, never memory past it. */
+/* The stage's view-class row holds linear-view bits followed by ASTC LDR/sRGB clamp bits. A heap
+ * index past either set reads its last word, never memory past the row. */
 static nir_def *
-linear_view_bit(nir_builder *b, struct lowering *lower, nir_def *texture)
+view_class_bit(nir_builder *b, struct lowering *lower, nir_def *texture, bool clamp)
 {
     nir_def *record = ir3_load_driver_ubo(b, 4, lower->data, GFX_LINEAR_SLOT * 4);
-    nir_def *last = nir_iadd_imm(b, nir_ushr_imm(b, nir_channel(b, record, 2), 2), -1);
+    nir_def *words = nir_ushr_imm(b, nir_channel(b, record, 2), 3);
+    nir_def *last = nir_iadd_imm(b, words, -1);
     nir_def *word = nir_umin(b, nir_ushr_imm(b, texture, 5), last);
+    if (clamp)
+        word = nir_iadd(b, word, words);
     nir_def *address = nir_iadd(b, nir_pack_64_2x32(b, nir_trim_vector(b, record, 2)),
                                 nir_u2u64(b, nir_ishl_imm(b, word, 2)));
     nir_def *bits = nir_load_global(b, 1, 32, address, .align_mul = 4,
@@ -343,13 +346,15 @@ lower_texture(nir_builder *b, nir_instr *instr, void *state)
         /* A twinned sampler is decided per sampled pair: its linear twin where this texture's
          * view does not take the cubic filter. */
         if (twin && texture_slot)
-            sampler_slot = nir_iadd(b, sampler_slot, linear_view_bit(b, lower, texture_slot));
+            sampler_slot = nir_iadd(b, sampler_slot, view_class_bit(b, lower, texture_slot, false));
         nir_def *handle = nir_bindless_resource_ir3(b, 32, sampler_slot, .desc_set = lower->heap_set);
         nir_src_rewrite(&tex->src[sampler_src].src, handle);
         tex->src[sampler_src].src_type = nir_tex_src_sampler_handle;
     }
     if (!found)
         lower->unsupported = true;
+    if (texture_slot)
+        gfx_clamp_unorm_texture(b, tex, view_class_bit(b, lower, texture_slot, true));
     if (xr != GFX_XR_NONE)
         gfx_decode_xr_texture(b, tex, xr);
     return found;
