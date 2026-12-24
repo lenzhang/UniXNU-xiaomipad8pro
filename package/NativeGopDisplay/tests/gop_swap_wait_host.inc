@@ -188,8 +188,111 @@ static void testFailedHoldUsesFamilyTimestamp()
     continuousOffset = 0;
 }
 
+// The family's callers (swap_cancel, swap_cancel_all, a closing client, obsolete and aborted drops, a failed fence) abort through the
+// override and ignore its result. Each abort is recorded and wakes the waiters, whatever the family left in the return register.
+static void testAbortOrder()
+{
+    constexpr uint32_t poll = gopswap::kSwapWaitNonBlocking | gopswap::kSwapWaitCompleted;
+    constexpr uint32_t block = gopswap::kSwapWaitCompleted;
+    const auto start = [](NativeGopDisplay &d, IOMFBSwapIORequest &running, IOMFBSwapIORequest &tail) {
+        d.lastCompleted = 50;
+        d.timeline.noteSubmit(50);
+        d.timeline.noteComplete(50);
+        d.timeline.noteSubmit(running.id);
+        d.timeline.noteSubmit(tail.id);
+        d.current = &running;
+        d.queue = &tail;
+    };
+    {
+        // The newest swap aborted behind the current one, nothing after it: its wait ends when the current swap completes, as idle.
+        NativeGopDisplay d;
+        IOMFBSwapIORequest running{51}, tail{52};
+        start(d, running, tail);
+        d.gate.onSleep = [](OSObject *o) {
+            auto &g = *static_cast<NativeGopDisplay *>(o);
+            if (g.gate.sleeps == 1) {
+                const int wakes = g.gate.wakes;
+                const IOReturn status = g.abort_swap_gated(g.queue, reinterpret_cast<IOMFBSwapIORequestHeadName *>(&g.queue), 8);
+                if (g.gate.wakes == wakes || !g.timeline.isAborted(52))
+                    std::fprintf(stderr, "abort of a queued swap: status=%#x recorded=%d wakes=%d\n", static_cast<unsigned>(status),
+                                 g.timeline.isAborted(52), g.gate.wakes - wakes);
+                assert(status == kIOReturnSuccess && g.gate.wakes == wakes + 1 && g.timeline.isAborted(52) && !g.queue);
+                assert(g.swap_wait(nullptr, 52, poll, 0) == kIOReturnBusy);   // 51 is still in flight: not answered at the abort
+                return;
+            }
+            g.lastCompleted = 51;
+            assert(!g.swap_complete_gated());
+        };
+        assert(!d.swap_wait(nullptr, 52, block, 0) && d.gate.sleeps == 2);
+        assert(d.timeline.completedSwapID == 51 && !d.timeline.timeouts && tail.surfaceReleases == 1);   // 52 was not shown
+
+        // The last swap in flight aborted while its waiter sleeps: the abort itself ends the wait, not the 25 ms budget.
+        IOMFBSwapIORequest last{53};
+        d.timeline.noteSubmit(53);
+        d.fence = &last;
+        d.gate.sleeps = 0;
+        d.gate.onSleep = [](OSObject *o) {
+            auto &g = *static_cast<NativeGopDisplay *>(o);
+            const int wakes = g.gate.wakes;
+            assert(!g.abort_swap_gated(g.fence, nullptr, 8) && g.gate.wakes == wakes + 1);   // io_fence_notify_gated names no queue
+        };
+        assert(!d.swap_wait(nullptr, 53, block, 0) && d.gate.sleeps == 1 && !d.fence);
+        assert(d.timeline.completedSwapID == 51 && !d.timeline.timeouts && !d.timeline.hasPendingBase());
+    }
+    {
+        // A swap aborted behind the current one, then a later swap shown: Busy until that latch, not at the older swap's.
+        NativeGopDisplay d;
+        IOMFBSwapIORequest running{51}, tail{52}, later{54};
+        start(d, running, tail);
+        assert(!d.abort_swap_gated(&tail, nullptr, 8));
+        d.timeline.noteSubmit(54);
+        d.queue = &later;
+        d.lastCompleted = 51;
+        assert(!d.swap_complete_gated());
+        assert(d.swap_wait(nullptr, 52, poll, 0) == kIOReturnBusy);
+        d.current = &later;
+        d.queue = nullptr;
+        d.lastCompleted = 54;
+        assert(!d.swap_complete_gated());
+        assert(d.swap_wait(nullptr, 52, poll, 0) == kIOReturnSuccess && !d.timeline.isAborted(52));
+    }
+    {
+        // Dark: the waiter of a swap aborted after the display went off wakes and is told Offline. After the wake nothing is in flight.
+        NativeGopDisplay d;
+        IOMFBSwapIORequest running{51}, tail{52};
+        start(d, running, tail);
+        d.current = nullptr;
+        d.timeline.noteComplete(51);
+        d.gate.onSleep = [](OSObject *o) {
+            auto &g = *static_cast<NativeGopDisplay *>(o);
+            g.powered = 0;
+            g.fPowerPublishedOn = false;
+            const int wakes = g.gate.wakes;
+            assert(!g.abort_swap_gated(g.queue, nullptr, 8) && g.gate.wakes == wakes + 1);
+        };
+        assert(d.swap_wait(nullptr, 52, block, 0) == kIOReturnOffline && d.gate.sleeps == 1);
+        assert(!d.timeline.completionVbl.left && !d.fVblankArmed);   // an abort starts no tick
+        d.powered = 1;
+        d.fPowerPublishedOn = true;
+        assert(!d.swap_wait(nullptr, 52, block, 0) && d.gate.sleeps == 1 && d.timeline.completedSwapID == 51);
+    }
+    {
+        // The current swap: no caller aborts it (they walk the two queues). The family would leave it current, and only its real
+        // completion marks it shown.
+        NativeGopDisplay d;
+        IOMFBSwapIORequest running{51}, tail{52};
+        start(d, running, tail);
+        assert(!d.abort_swap_gated(&running, nullptr, 8) && d.current == &running && d.timeline.completedSwapID == 50);
+        assert(d.swap_wait(nullptr, 51, poll, 0) == kIOReturnBusy);
+        d.lastCompleted = 51;
+        assert(!d.swap_complete_gated() && d.timeline.completedSwapID == 51 && !d.timeline.isAborted(51));
+        assert(d.swap_wait(nullptr, 51, poll, 0) == kIOReturnSuccess);
+    }
+}
+
 int main()
 {
+    testAbortOrder();
     testFailedHoldUsesFamilyTimestamp();
     testFailedHoldDropsBothQueues();
     testMissingDiagnosticTimestamp(0);
@@ -238,8 +341,6 @@ int main()
     d.fence=&fence;
     d.timeline.noteSubmit(11);
     assert(d.swap_wait(nullptr,11,highBit|8,0)==kIOReturnBusy && !d.gate.sleeps);
-    d.abortResult=kIOReturnBusy;
-    assert(d.abort_swap_gated(&fence,nullptr,0)==kIOReturnBusy && !d.gate.wakes);
     d.gate.onSleep=[](OSObject *o){static_cast<NativeGopDisplay *>(o)->swapEdge_gated(nowAbs);};
     nowAbs=0;
     assert(d.swap_wait(nullptr,11,1,999)==kIOReturnTimeout && d.gate.sleeps==25);
@@ -251,10 +352,7 @@ int main()
     d.gate.sleeps=0;
     d.gate.onSleep=[](OSObject *o){
         auto &g=*static_cast<NativeGopDisplay *>(o);
-        auto *s=g.fence;
-        g.fence=nullptr;
-        g.abortResult=0;
-        assert(!g.abort_swap_gated(s,nullptr,0));
+        assert(!g.abort_swap_gated(g.fence,nullptr,8) && !g.fence);
     };
     assert(!d.swap_wait(nullptr,11,1,0) && d.gate.sleeps==1);
     d.gate.sleeps=0;

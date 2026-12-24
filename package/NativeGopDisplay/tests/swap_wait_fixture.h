@@ -29,6 +29,7 @@ struct IOMFBSwapIORequest : OSObject {
     uint32_t sequence = 0;
     IOMFBSwapIORequest *next = nullptr;
     unsigned surfaceReleases = 0;
+    bool aborted = false;
     uint64_t submittedAt = 0;
     uint32_t layers = 1, fenceReady = 1;
 };
@@ -70,7 +71,6 @@ static constexpr IOReturn kIOReturnUnsupported = -5, kIOReturnNotReady = -6;
 #define GOPLOG(...) ((void)0)
 
 struct IOMobileFramebufferLegacy : OSObject {
-    IOReturn abortResult=0;
     IOReturn abort_swap_gated(IOMFBSwapIORequest *, IOMFBSwapIORequestHeadName *, unsigned);
     IOReturn swap_complete_gated();
     IOReturn familyResult = kIOReturnBusy;
@@ -220,21 +220,29 @@ inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()
     return 0x318001ea;   // the leftover of the family's last trace call, not a status (REA-swap-complete-return-1224.md)
 }
 
+// Every path of the family's function that returns has aborted the swap: aborted flag, surfaces released, unlinked from the given
+// queue, or from whichever queue holds it. The current swap is in neither queue and stays current. The return register holds the
+// low word of the owning client's pointer (REA-audit-family-returns-1224.md N2).
 inline IOReturn IOMobileFramebufferLegacy::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,
                                                            unsigned state)
 {
-    if (head && abortResult == kIOReturnSuccess) {
-        auto *display = static_cast<NativeGopDisplay *>(this);
-        assert(state == 8 && display->current != swap);
-        assert(head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->queue) ||
-               head == reinterpret_cast<IOMFBSwapIORequestHeadName *>(&display->fence));
-        auto **link = reinterpret_cast<IOMFBSwapIORequest **>(head);
+    auto *display = static_cast<NativeGopDisplay *>(this);
+    IOMFBSwapIORequest **const queues[] = {&display->fence, &display->queue};
+    assert(state == 8 || state == 6);   // 6: swap_expiration_timeout_gated
+    swap->aborted = true;
+    ++swap->surfaceReleases;
+    bool unlinked = false;
+    for (auto **link : queues) {
+        if (head && head != reinterpret_cast<IOMFBSwapIORequestHeadName *>(link))
+            continue;
         while (*link && *link != swap)
             link = &(*link)->next;
-        assert(*link == swap);
-        ++swap->surfaceReleases;
-        *link = swap->next;
-        return kIOReturnUnsupported;   // the family caller ignores the return register after unlinking
+        if (*link) {
+            *link = swap->next;
+            unlinked = true;
+            break;
+        }
     }
-    return abortResult;
+    assert(unlinked || !head);
+    return 0x4c1a2e80;
 }

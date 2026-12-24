@@ -2761,7 +2761,8 @@ IOReturn NativeGopDisplay::last_client_close()
             return IOReturn(kIOReturnSuccess);
         }, this);
     }
-    return IOMobileFramebufferLegacy::last_client_close();
+    IOMobileFramebufferLegacy::last_client_close();   // empty in the family: it leaves "this" in the return register
+    return kIOReturnSuccess;
 }
 
 // D6: the second display's frame store, RAM only this kext writes (its copies and thumbnails) and nothing scans out.
@@ -3985,14 +3986,15 @@ void NativeGopDisplay::swapChanged_gated(uint32_t aborted)
     fModeGate->commandWakeup(&fSwapTimeline, false);
 }
 
+// The family's function has no status: its return register holds the owning client's pointer (rea-1222/REA-audit-family-returns-1224.md N2),
+// and every path that returns has marked the swap aborted and released its surfaces. The caller releases the swap afterwards.
 IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,
                                             IOMFBSwapCompletionState state)
 {
     const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
-    const IOReturn status = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
-    if (status == kIOReturnSuccess)
-        swapChanged_gated(id);
-    return status;
+    IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
+    swapChanged_gated(id);
+    return kIOReturnSuccess;
 }
 
 // kIOReturnSuccess: the family retired the current swap (it releases it and clears kCurrentSwap). Its own return register is the leftover

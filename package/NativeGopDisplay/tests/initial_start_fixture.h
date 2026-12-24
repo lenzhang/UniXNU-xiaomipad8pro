@@ -265,7 +265,7 @@ struct IOMobileFramebufferLegacy : OSObject {
   alignas(8) uint8_t familyState[9120] = {};
   bool finfo_support_io_shared_queue() { return true; }
   unsigned clientCloses = 0;
-  IOReturn last_client_close() { ++clientCloses; return kIOReturnAborted; }
+  IOReturn last_client_close() { ++clientCloses; return 0x4c1a2e80; }   // its body is `ret`: the low word of "this"
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
@@ -1227,7 +1227,7 @@ int main()
       d.fHardwareAttached = true;
       d.fPipe.serial = 7;
       d.canRetire = settled;
-      assert(d.last_client_close() == kIOReturnAborted && d.clientCloses == 1);
+      assert(d.last_client_close() == kIOReturnSuccess && d.clientCloses == 1);
       assert(d.fDirectClosedThrough == (enabled ? 7u : 0u));
       assert(d.pauses == unsigned(enabled) && d.resumes == unsigned(enabled && settled));
     }
