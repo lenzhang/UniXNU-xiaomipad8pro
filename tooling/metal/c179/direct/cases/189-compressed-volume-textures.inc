@@ -6,6 +6,8 @@
 
 static void dm189(id<MTLDevice> device, char** argv)
 {
+    require([[(id)device valueForKey:@"supports3DBCTextures"] boolValue] && [[(id)device valueForKey:@"supports3DASTCTextures"] boolValue],
+            "dm189 device answers");
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     auto* pipelineDesc = [MTLRenderPipelineDescriptor new];
