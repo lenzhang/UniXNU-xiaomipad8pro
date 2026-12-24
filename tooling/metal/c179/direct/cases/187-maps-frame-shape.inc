@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-// dm-127: the Maps frame as the tablet ran it on 12-23 (Step 3.6.92 boot, pad2 mapsdiag direct.txt: 1393 Maps
+// dm-187: the Maps frame as the tablet ran it on 12-23 (Step 3.6.92 boot, pad2 mapsdiag direct.txt: 1393 Maps
 // command buffers, 1364 of them with gpu_submissions=4 chunks=4 tile_transfer_bytes=629145600 merged_passes=0;
 // the most frequent row draws=287 direct_index_draws=269). One command buffer, four render encoders on a
 // 2048x1536 4x MSAA BGRA8 target with depth and stencil (unmerged they move the tablet's 629145600 tile bytes): clear->store, load->store, load->store and a drawless
@@ -12,14 +12,14 @@
 // passes, which gives the unmerged tile traffic in the same run; test-bundle-host.sh reads both command buffers'
 // statistics lines (PIANO_METAL_DIRECT_STATS=1) and checks the pass-end reasons and tile bytes.
 
-static void dm127(id<MTLDevice> device, char** argv)
+static void dm187(id<MTLDevice> device, char** argv)
 {
     constexpr NSUInteger width = 2048, height = 1536;
     auto shaders = library(device, argv[2]);
     auto pipeline = renderPipeline(device, shaders, MTLPixelFormatBGRA8Unorm, true, true, false,
                                    MTLPixelFormatDepth32Float_Stencil8);
     auto queue = [device newCommandQueue];
-    require(pipeline && queue, "dm127 pipeline and queue");
+    require(pipeline && queue, "dm187 pipeline and queue");
     const auto texture = [&](MTLPixelFormat format, NSUInteger w, NSUInteger h, NSUInteger samples,
                              MTLTextureUsage usage) {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
@@ -28,7 +28,7 @@ static void dm127(id<MTLDevice> device, char** argv)
         desc.storageMode = MTLStorageModePrivate;
         desc.usage = usage;
         id<MTLTexture> result = [device newTextureWithDescriptor:desc];
-        require(result != nil, "dm127 texture");
+        require(result != nil, "dm187 texture");
         return result;
     };
     auto color = texture(MTLPixelFormatBGRA8Unorm, width, height, 4, MTLTextureUsageRenderTarget);
@@ -45,7 +45,7 @@ static void dm127(id<MTLDevice> device, char** argv)
     auto fence = [device newFence];
     auto outside = [device newFence];
     auto scratch = [device newBufferWithLength:64 options:shared];
-    require(sampler && vertex && index && uniforms && fence && outside && scratch, "dm127 resources");
+    require(sampler && vertex && index && uniforms && fence && outside && scratch, "dm187 resources");
     {
         // `outside` is updated by an earlier command buffer (only the unmerged frame waits for it).
         auto producer = [queue commandBuffer];
@@ -77,7 +77,7 @@ static void dm127(id<MTLDevice> device, char** argv)
             pass.stencilAttachment.loadAction = load;
             pass.stencilAttachment.storeAction = MTLStoreActionStore;
             auto enc = [cb renderCommandEncoderWithDescriptor:pass];
-            require(enc != nil, "dm127 render encoder");
+            require(enc != nil, "dm187 render encoder");
             if (waitOutside && i)
                 [enc waitForFence:outside beforeStages:MTLRenderStageVertex];
             [enc setRenderPipelineState:pipeline];
@@ -99,16 +99,16 @@ static void dm127(id<MTLDevice> device, char** argv)
             [enc endEncoding];
         }
         finish(cb);
-        require(cb.status == MTLCommandBufferStatusCompleted, "dm127 the Maps frame completed");
+        require(cb.status == MTLCommandBufferStatusCompleted, "dm187 the Maps frame completed");
         return readStats().renders - before.renders;
     };
 
     const auto merged = frame(false);
-    std::printf("dm-127: Maps frame (fence update in every pass) reached the GPU as %u render pass(es)\n",
+    std::printf("dm-187: Maps frame (fence update in every pass) reached the GPU as %u render pass(es)\n",
                 unsigned(merged));
-    require(merged == 1, "dm127 the tablet's Maps frame, a fence update in every pass, is one GPU pass");
+    require(merged == 1, "dm187 the tablet's Maps frame, a fence update in every pass, is one GPU pass");
     const auto unmerged = frame(true);
-    std::printf("dm-127: the same frame waiting for another command buffer's fence: %u render passes\n",
+    std::printf("dm-187: the same frame waiting for another command buffer's fence: %u render passes\n",
                 unsigned(unmerged));
-    require(unmerged == 4, "dm127 a wait for another command buffer's fence in each later pass keeps four passes");
+    require(unmerged == 4, "dm187 a wait for another command buffer's fence in each later pass keeps four passes");
 }

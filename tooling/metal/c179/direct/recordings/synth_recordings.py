@@ -5,7 +5,7 @@
 usage: synth_recordings.py OUTDIR [NAME ...]     NAME: vectorkit-fence-every-encoder, ws-loginwindow (default: both)
 
 vectorkit-fence-every-encoder (Maps on the Step 3.6.92 boot, 12-23: R92/mapsdiag direct.txt, 1393 command buffers,
-1364 of them gpu_submissions=4 tile_transfer_bytes=629145600 merged_passes=0; the shape of dm-127 on the Maps fix
+1364 of them gpu_submissions=4 tile_transfer_bytes=629145600 merged_passes=0; the shape of dm-187 on the Maps fix
 branch): per frame one command buffer of four render encoders on a 2048x1536 4x MSAA BGRA8 target with a 4x D32S8
 depth/stencil target, clear->store, load->store, load->store and a drawless load->resolve into the drawable; 182+60+27
 indexed draws and 18 plain draws (287); every encoder binds vertex and uniform buffers and a sampled 256x256 tile

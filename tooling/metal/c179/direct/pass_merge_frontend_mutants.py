@@ -32,7 +32,7 @@ MUTANTS = [
     ("a fence update ends the pass (the 92 rule Maps never merged under)", C,
      "        use.updateEncoder = _encoderIndex;\n    }\n",
      "        use.updateEncoder = _encoderIndex;\n        _fenceBoundaryEncoder = _encoderIndex;\n    }\n",
-     "dm-127-maps-frame-shape"),
+     "dm-187-maps-frame-shape"),
     ("the worker runs a CPU task (a pattern fill) without draining the render work", C,
      "                            directDrainPendingRender(DirectDrainWhy::task);\n"
      "                            directRetireRender(false);\n",
