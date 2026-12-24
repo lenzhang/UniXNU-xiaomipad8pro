@@ -61,6 +61,7 @@
 # and the images go to out/ram-<NAME>-<identity>/ (the dump image keeps the input ADT: it only reads the previous run's log).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+. tooling/k27/probe.sh
 KC=${DESK_KC:-out/k27/kc-k27-native.bin}
 ADT=${DESK_ADT:-out/adt/piano-k27.adt}
 FD=${DESK_FD:-out/fd/piano-uefi-A-bundled.fd}
@@ -149,7 +150,8 @@ mkdir -p out/desk-stage
 WALL=()
 if [ "$WALLPAPER" = still ]; then
   WALL=(--file tooling/k27/still-wallpaper.sh:private/var/piano/still-wallpaper.sh)
-  while read -r flag spec; do WALL+=("$flag" "$spec"); done < <(python3 tooling/k27/still-wallpaper.py out/wallpaper)
+  probe_output files "still wallpaper files" python3 tooling/k27/still-wallpaper.py out/wallpaper
+  while read -r flag spec; do WALL+=("$flag" "$spec"); done <<< "$files"
   WALL+=(--boot-run "sh /private/var/piano/still-wallpaper.sh")
 fi
 NAMES=${*:-$ORDER}

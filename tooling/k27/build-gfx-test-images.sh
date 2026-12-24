@@ -39,6 +39,7 @@
 # default 720), GFX_SLEEP (the test sleep, default 240 s; 0 none).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+. tooling/k27/probe.sh
 KC=${GFX_KC:-out/k27/kc-k27-native.bin}
 ADT=${GFX_ADT:-out/adt/piano-k27.adt}
 FD=${GFX_FD:-out/fd/piano-uefi-A-bundled.fd}
@@ -50,7 +51,8 @@ WALLPAPER=${DESK_WALLPAPER:-still}
 case $WALLPAPER in still|video) ;; *) echo "build-gfx-test-images: DESK_WALLPAPER=$WALLPAPER: still or video" >&2; exit 1 ;; esac
 # The still wallpaper's files and boot command (tooling/k27/still-wallpaper.py, .sh): --file and --boot-run arguments.
 STILL=(--file tooling/k27/still-wallpaper.sh:private/var/piano/still-wallpaper.sh)
-while read -r flag spec; do STILL+=("$flag" "$spec"); done < <(python3 tooling/k27/still-wallpaper.py out/wallpaper)
+probe_output files "still wallpaper files" python3 tooling/k27/still-wallpaper.py out/wallpaper
+while read -r flag spec; do STILL+=("$flag" "$spec"); done <<< "$files"
 STILL+=(--boot-run "sh /private/var/piano/still-wallpaper.sh")
 for f in "$KC" "$ADT" "$FD" "$INPUT_SEED" "$INPUT_TRUST"; do [ -f "$f" ] || { echo "build-gfx-test-images: $f is missing" >&2; exit 1; }; done
 grep -a -q com.unixnu.driver.PianoA830 "$KC" || { echo "build-gfx-test-images: $KC has no PianoA830" >&2; exit 1; }
