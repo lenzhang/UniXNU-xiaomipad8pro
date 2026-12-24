@@ -12,9 +12,7 @@ dst=$(cd "$3" && pwd)
 tmp=$(mktemp -d "$dst/.link.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-header="$2/work/piano/package/PianoA830/adreno830/NativeAdrenoABI.h"
-[ -f "$header" ] || header="$repo/package/PianoA830/adreno830/NativeAdrenoABI.h"
-bundle_name=$(python3 "$repo/tooling/k27/plugin-name.py" --header "$header" --bundle)
+bundle_name=$(python3 "$repo/tooling/k27/plugin-name.py" --header "$repo/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
 bundle="$dst/$bundle_name"
 mac="$bundle/Contents/MacOS"
 mkdir -p "$mac"

@@ -78,8 +78,7 @@ if [ "$#" -eq 0 ]; then
             echo "CA-DESKTOP FAIL build: pure-direct bundle relink"
             exit 1
         }
-        relinked_bundle_name=$(python3 "$root/tooling/k27/plugin-name.py" --header "$inputs/piano/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
-        bundle="$stage/$relinked_bundle_name"
+        bundle="$stage/$bundle_name"
     fi
 elif [ "$#" -lt 3 ]; then
     echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]" >&2

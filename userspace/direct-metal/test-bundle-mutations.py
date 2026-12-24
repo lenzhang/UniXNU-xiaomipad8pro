@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(dir=out) as folder:
     c179 = root / 'src/tooling/metal/c179'
     bundle_name = subprocess.check_output(
         ['python3', str(root / 'src/tooling/k27/plugin-name.py'), '--header',
-         str(args.prepared / 'work/piano/package/PianoA830/adreno830/NativeAdrenoABI.h'), '--bundle'],
+         str(root / 'src/package/PianoA830/adreno830/NativeAdrenoABI.h'), '--bundle'],
         text=True).strip()
     commands = c179 / 'direct/DirectCommands.inc'
     original = commands.read_text()

@@ -65,11 +65,11 @@ done
 "$src/package-universal.sh" "$variant/arm64" "$variant/arm64e" "$variant/universal"
 for arch in arm64 arm64e; do
     PIANO_BUNDLE_ARCH=$arch bash "$c179/direct/test-bundle-host.sh" \
-        "$variant/universal/NativeAdrenoMetal.bundle" "out/direct-a830/$arch" "$variant/test-$arch"
+        "$variant/universal/NativeAdrenoMetal6.bundle" "out/direct-a830/$arch" "$variant/test-$arch"
     python3 "$src/test-metrics.py" "$variant/test-$arch"
 done
 PIANO_BUNDLE_ARCH=arm64e bash "$c179/direct/test-bundle-host.sh" \
-    "$variant/universal/NativeAdrenoMetal.bundle" out/direct-a830/arm64e "$variant/test-split" \
+    "$variant/universal/NativeAdrenoMetal6.bundle" out/direct-a830/arm64e "$variant/test-split" \
     adaptive-split-off adaptive-split-window
 python3 "$src/test-policy.py"
 python3 "$src/test-bundle-mutations.py" "$prepared" "$stage/libpiano_a830_direct.dylib" out/direct-a830/arm64e

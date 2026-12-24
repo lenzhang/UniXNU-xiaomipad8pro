@@ -9,10 +9,11 @@
 # usage: frontend-replay.sh RECORDING TREE [--fast] [--keep DIR] [--record-to DIR] [--expect 'NAME OP VALUE' ...]
 #   RECORDING  a .pfr file, or synthetic:NAME (recordings/synth_recordings.py: vectorkit-fence-every-encoder,
 #              ws-loginwindow)
-#   TREE       a source tree built with the producer recipe (TREE/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle
-#              and TREE/out/direct-a830/arm64e beside its mesa sources); DIRECT_BUNDLE / DIRECT_A830_BUILD override
-#              the two paths. The interposer and the mock kernel are compiled from TREE's sources (the fake kernel
-#              speaks TREE's ABI); the replay host and the analyzer are this checkout's.
+#   TREE       a source tree built with the producer recipe (its bundle in TREE/out/metal-unified/pure-direct, named
+#              after TREE's ABI by plugin-name.py, and TREE/out/direct-a830/arm64e beside its mesa sources);
+#              DIRECT_BUNDLE / DIRECT_A830_BUILD override the two paths. The interposer and the mock kernel are
+#              compiled from TREE's sources (the fake kernel speaks TREE's ABI); the replay host and the analyzer are
+#              this checkout's.
 #   --fast     do not pace commits by their recorded time stamps
 #   --expect   e.g. 'merged_passes>0', 'gpu_submissions<=60', 'holds_failed==0' (analyze-frontend-replay.py)
 #   --record-to DIR  arm TREE's front-end recorder (DirectFrontRecord.inc) for the replay itself: a trigger with a
@@ -42,7 +43,12 @@ while [ "$#" -gt 0 ]; do
         *) echo "unknown argument $1" >&2; exit 2 ;;
     esac
 done
-bundle=${DIRECT_BUNDLE:-$tree/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle}
+bundle=${DIRECT_BUNDLE:-}
+if [ -z "$bundle" ]; then
+    bundle_name=$(python3 "$here/../../../k27/plugin-name.py" \
+        --header "$tree/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle) || exit 1
+    bundle=$tree/out/metal-unified/pure-direct/$bundle_name
+fi
 build=${DIRECT_A830_BUILD:-$tree/out/direct-a830/arm64e}
 [ -f "$bundle/Contents/MacOS/NativeAdrenoMetal" ] || { echo "REPLAY GATE FAIL: no bundle at $bundle"; exit 1; }
 [ -f "$build/src/piano-direct-a830/render/DirectRenderTests.metallib" ] ||

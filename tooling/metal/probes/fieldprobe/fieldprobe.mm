@@ -4,7 +4,7 @@
 // primitive restart) on Mac host and on A830 pads (installed or --bundle).
 //
 // Usage:
-//   fieldprobe [--bundle /path/to/NativeAdrenoMetal.bundle] [--out <dir> | <dir>]
+//   fieldprobe [--bundle <plugin .bundle, or the folder that holds this tree's>] [--out <dir> | <dir>]
 
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
@@ -38,6 +38,8 @@ extern char **environ;
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "NativeAdrenoABI.h"   // the plugin bundle's name
 
 @interface NSObject (FieldProbeDirectInit)
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
@@ -229,7 +231,7 @@ static id<MTLDevice> openIsolatedBundleDevice(const char *bundlePath) {
     }
 
     NSString *path = [[@(bundlePath) stringByExpandingTildeInPath] stringByStandardizingPath];
-    NSString *nested = [path stringByAppendingPathComponent:@"NativeAdrenoMetal.bundle"];
+    NSString *nested = [path stringByAppendingPathComponent:@NATIVE_ADRENO_PLUGIN_NAME ".bundle"];
     if (![path hasSuffix:@".bundle"] && [[NSFileManager defaultManager] fileExistsAtPath:nested])
         path = nested;
 
@@ -970,7 +972,7 @@ int main(int argc, char **argv) {
             }
         }
         if (outDir.empty()) {
-            fprintf(stderr, "Usage: fieldprobe [--bundle <NativeAdrenoMetal.bundle>] [--also-system-before] [--out <dir> | <dir>]\n");
+            fprintf(stderr, "Usage: fieldprobe [--bundle <plugin .bundle or its folder>] [--also-system-before] [--out <dir> | <dir>]\n");
             return 2;
         }
         mkdir(outDir.c_str(), 0755);

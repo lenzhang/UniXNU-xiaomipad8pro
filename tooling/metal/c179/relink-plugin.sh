@@ -37,7 +37,8 @@ case "$ARCH" in arm64|arm64e) ;; *) usage ;; esac
 SANITIZE=${PIANO_BUNDLE_SANITIZE:-none}
 case "$SANITIZE" in none|address|address,undefined|thread) ;; *) usage ;; esac
 D=$S/work/piano
-BUNDLE_NAME=$(python3 "$REPO/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
+# The header the Direct sources below are compiled against; the prepared tree (work/piano) carries none.
+BUNDLE_NAME=$(python3 "$REPO/tooling/k27/plugin-name.py" --header "$REPO/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
 P=$D/tooling/metal/turnip-a830
 U=$S/work/frontend
 O=$S/build
