@@ -288,7 +288,10 @@ def check_bundle_trust(bundle, trust_cache):
 def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False, trust_cache=None):
     lines = []
     if bundle:
-        kc_v, _ = kc_version(kc)
+        try:
+            kc_v, _, _, _ = PLUGIN_NAME.kc_definition(kc)
+        except (OSError, ValueError) as error:
+            raise Refused(f'A830 KC PERSONALITY MISMATCH: {error}') from error
         check_bundle_name(kc_v, bundle)
         if trust_cache:
             check_bundle_trust(bundle, trust_cache)
@@ -316,6 +319,16 @@ def synthetic(directory, kc_marker=None, dylib_imm=3, dylib_marker=None, bridge=
     exe = d / 'NativeAdrenoMetal'
     exe.write_bytes(b'\0' * 16 + (b'_nmb_piano_purgeable_abi_%d\0' % bridge if bridge else b''))
     return kc, dylib, exe
+
+
+def named_kc_bytes(version, extra=b''):
+    """Synthetic KC prelinked info for the embedded self-test, plus its executable marker."""
+    import plistlib
+    entry = {'CFBundleIdentifier': 'com.unixnu.driver.PianoA830',
+             'IOKitPersonalities': {'AGXAccelerator': {
+                 'MetalPluginName': PLUGIN_NAME.name_for(version),
+                 'MetalPluginClassName': PLUGIN_NAME.CLASS_NAME}}}
+    return plistlib.dumps({'_PrelinkInfoDictionary': [entry]}) + f'\0piano-a830-uc-abi={version}\0'.encode() + extra
 
 
 def self_test(legacy_kc=None, legacy_nam=None):
@@ -358,15 +371,15 @@ def self_test(legacy_kc=None, legacy_nam=None):
         expect('header enum and marker differ', 'REFUSE', lambda: check(kc, dylib, exe, hdr))
         d = Path(tmp) / 'NativeAdrenoMetal6.bundle'
         (d / 'Contents/MacOS').mkdir(parents=True)
-        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0')
+        (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(6))
         (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
         (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
         expect('pure Direct bundle v6 vs a v6 KC', 'PASS', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
-        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=5\0')
+        (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(5))
         expect('pure Direct bundle v6 vs a v5 KC (Maps line, SubmitPins)', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
-        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=3\0')
+        (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(3))
         expect('pure Direct bundle v6 vs a v3 KC', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
-        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0')
+        (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(6))
         for name in ('libpiano_a830_direct.dylib', 'NativeAdrenoMetal'):
             (d / 'Contents/MacOS' / name).write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=5\0')
         expect('pure Direct bundle v5 (SubmitPins) vs a v6 KC', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))
@@ -375,7 +388,7 @@ def self_test(legacy_kc=None, legacy_nam=None):
                                        (b'', b'piano-a830-perfctr-client=1\0', 'stays off'),
                                        (b'piano-a830-perfctr=1\0', b'', 'nothing calls the method'),
                                        (b'piano-a830-perfctr=1\0', b'piano-a830-perfctr-client=1\0', 'can program counters')):
-            (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0' + kc_extra)
+            (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(6, kc_extra))
             (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0' + client)
             (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
             name = f'perfctr KC {kc_extra[:-1].decode() or "-"} userland {client[:-1].decode() or "-"}'
@@ -385,7 +398,7 @@ def self_test(legacy_kc=None, legacy_nam=None):
                 if not any(line.startswith('perfctr:') and want in line for line in lines):
                     raise Refused('perfctr line missing or wrong')
             expect(name, 'PASS', probe)
-        (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0')
+        (Path(tmp) / 'kc.bin').write_bytes(named_kc_bytes(6))
         (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
         (d / 'Contents/MacOS/NativeAdrenoMetal').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=3\0')
         expect('pure Direct bundle whose plugin marker disagrees', 'REFUSE', lambda: run(Path(tmp) / 'kc.bin', d, quiet=True))

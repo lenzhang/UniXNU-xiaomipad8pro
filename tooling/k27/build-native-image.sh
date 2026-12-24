@@ -230,13 +230,11 @@ if [ "$A830_METAL" = 1 ]; then
   PIANO_TRUST=${PIANO_TRUST:-$METAL_OUT/stage/kernel.macho.trustcache}
 fi
 fi
-# The descriptors with their objects' absolute place (@OUT@ = this repository's out/), plus PIANO_EXTRA_KEXTS (JSON paths) for a test.
-mkdir -p out/k27/kext
-# Escape the path for a JSON string, then for the sed replacement.
-OUT_JSON=$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1])[1:-1])' "$D/out")
-OUT_SED=$(printf '%s' "$OUT_JSON" | sed 's/[\\&#]/\\&/g')
+# Every descriptor placeholder is resolved by the one host-callable renderer. In particular, this final step must not
+# overwrite plugin-name.py's A830 personality with the unexpanded template.
 DESCRIPTORS=()
-for k in $LIST; do sed "s#@OUT@#$OUT_SED#g" "tooling/k27/kext/$k.json" > "out/k27/kext/$k.json"; DESCRIPTORS+=("$D/out/k27/kext/$k.json"); done
+python3 tooling/k27/render-native-kexts.py --repo "$D" --out-root "$D/out" -- $LIST
+for k in $LIST; do DESCRIPTORS+=("$D/out/k27/kext/$k.json"); done
 # When an explicit USB host profile owns the shared consumer libraries, retain
 # its original personalities and gate checks. Bluetooth owns only its Family.
 if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
@@ -253,6 +251,10 @@ PY
 fi
 NATIVE='' tooling/kc/build-kc-k27.sh "$KERNEL" "$KC_OUT" \
   ${DESCRIPTORS[@]+"${DESCRIPTORS[@]}"} ${EXTRA_NATIVE[@]+"${EXTRA_NATIVE[@]}"} > out/k27/build-kc.log 2>&1 || { tail -5 out/k27/build-kc.log; exit 1; }
+# The binary ABI marker alone is not enough: IOGPU reads these exact personality properties from the finished KC.
+case " $LIST ${PIANO_EXTRA_KEXTS:-} " in
+  *PianoA830*) python3 tooling/k27/plugin-name.py --kc "$KC_OUT" --bundle > out/k27/plugin-name.txt ;;
+esac
 # The Bluetooth daemon requires the real consumer UC, while its hardware dependencies
 # must stay inert on this board. Check the linked metadata, not just the descriptor.
 if [ "$BT_STACK_CHECK" = 1 ]; then

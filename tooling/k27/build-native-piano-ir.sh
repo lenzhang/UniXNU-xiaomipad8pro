@@ -87,6 +87,7 @@ for entry in \
   __ZN12_GLOBAL__N_15gpiUpEv; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoIR.o" "$entry" --max 2048 --brief >&2
 done
-sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoIR.json" > "$D/out/k27/kext/PianoIR.json"
+python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+  --json "$D/tooling/k27/kext/PianoIR.json" --out "$D/out/k27/kext/PianoIR.json" --out-root "$D/out"
 python3 "$D/tooling/k27/check-native-kexts.py" "$D" "$D/out/k27/kext/PianoIR.json" >&2
 echo "$D/out/k27/kext/PianoIR.json"

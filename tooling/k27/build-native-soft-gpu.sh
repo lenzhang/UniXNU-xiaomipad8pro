@@ -11,5 +11,6 @@ k27_graphics_headers
 python3 "$D/tooling/k27/build-native-kext.py" NativeSoftGpu "$D/package/NativeSoftGpu/NativeSoftGpu.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   -I "$GFX" --obj "${K27_OBJ:-k27-native-obj}"
 mkdir -p "$D/out/k27/kext"
-sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/NativeSoftGpu.json" > "$D/out/k27/kext/NativeSoftGpu.json"
+python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+  --json "$D/tooling/k27/kext/NativeSoftGpu.json" --out "$D/out/k27/kext/NativeSoftGpu.json" --out-root "$D/out"
 echo "$D/out/k27/kext/NativeSoftGpu.json"

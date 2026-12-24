@@ -11,7 +11,9 @@ import argparse
 import ast
 import json
 import os
+import plistlib
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -80,16 +82,56 @@ def definition(header, clang=None):
     return abi, plugin, plugin_class, marker
 
 
+def kc_personality(data, path):
+    """AGXAccelerator from the KC's __PRELINK_INFO plist (or a raw-plist test fixture)."""
+    blob = None
+    if data[:4] == b'\xcf\xfa\xed\xfe':
+        try:
+            at = 32
+            for _ in range(struct.unpack_from('<I', data, 16)[0]):
+                command, size = struct.unpack_from('<II', data, at)
+                if size < 8:
+                    raise ValueError('short Mach-O load command')
+                if command == 0x19:
+                    for index in range(struct.unpack_from('<I', data, at + 64)[0]):
+                        section = at + 72 + 80 * index
+                        name, segment, _, length, offset = struct.unpack_from('<16s16sQQI', data, section)
+                        if name.rstrip(b'\0') == b'__info' and segment.rstrip(b'\0') == b'__PRELINK_INFO':
+                            blob = data[offset:offset + length].rstrip(b'\0')
+                at += size
+        except struct.error as error:
+            raise ValueError(f'{path}: malformed KC Mach-O: {error}') from error
+    elif data.lstrip().startswith((b'<?xml', b'<plist')):
+        blob = data.split(b'\0', 1)[0]
+    if blob is None:
+        raise ValueError(f'{path}: no __PRELINK_INFO,__info prelinked-info plist')
+    info = plistlib.loads(blob)
+    rows = info.get('_PrelinkInfoDictionary') if isinstance(info, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError(f'{path}: prelinked info has no _PrelinkInfoDictionary array')
+    matches = [entry['IOKitPersonalities']['AGXAccelerator'] for entry in rows
+               if isinstance(entry, dict) and isinstance(entry.get('IOKitPersonalities'), dict)
+               and 'AGXAccelerator' in entry['IOKitPersonalities']]
+    if len(matches) != 1 or not isinstance(matches[0], dict):
+        raise ValueError(f'{path}: expected one AGXAccelerator personality, found {len(matches)}')
+    return matches[0]
+
+
 def kc_definition(path):
-    """The selector published by a finished KC, tied to its one ABI marker."""
+    """The exact selector properties in a finished KC, tied to its one ABI marker."""
     data = Path(path).read_bytes()
     versions = {int(match) for match in re.findall(rb'piano-a830-uc-abi=(\d+)', data)}
     if len(versions) != 1:
         raise ValueError(f'{path}: expected one A830 ABI marker, found {sorted(versions)}')
     abi = versions.pop()
     plugin = name_for(abi)
-    if plugin.encode() not in data:
-        raise ValueError(f'{path}: ABI {abi} selects {plugin}, but the KC does not carry that MetalPluginName')
+    entry = kc_personality(data, path)
+    actual = entry.get('MetalPluginName')
+    if actual != plugin:
+        raise ValueError(f'{path}: AGXAccelerator MetalPluginName is {actual!r}, ABI {abi} requires exactly {plugin!r}')
+    actual_class = entry.get('MetalPluginClassName')
+    if actual_class != CLASS_NAME:
+        raise ValueError(f'{path}: AGXAccelerator MetalPluginClassName is {actual_class!r}, requires exactly {CLASS_NAME!r}')
     return abi, plugin, CLASS_NAME, f'piano-a830-uc-abi={abi}'
 
 
@@ -100,13 +142,32 @@ def personality(document):
         raise ValueError('kext JSON has no AGXAccelerator personality') from error
 
 
+PLACEHOLDER = re.compile(r'@([A-Z][A-Z0-9_]*)@')
+
+
 def render_json(header, template, output, out_root):
+    """Render any native-kext JSON; every @NAME@ is resolved here or refused."""
     abi, plugin, plugin_class, _ = definition(header)
-    text = Path(template).read_text().replace('@OUT@', str(Path(out_root).resolve()))
+    values = {'OUT': str(Path(out_root).resolve()),
+              'NATIVE_ADRENO_PLUGIN_NAME': plugin,
+              'NATIVE_ADRENO_PLUGIN_CLASS_NAME': plugin_class}
+
+    def resolve(match):
+        try:
+            return values[match[1]]
+        except KeyError as error:
+            raise ValueError(f'{template}: unresolved kext JSON placeholder {match[0]}') from error
+
+    text = PLACEHOLDER.sub(resolve, Path(template).read_text())
     document = json.loads(text)
-    entry = personality(document)
-    entry['MetalPluginName'] = plugin
-    entry['MetalPluginClassName'] = plugin_class
+    serialized = json.dumps(document)
+    unresolved = PLACEHOLDER.findall(serialized)
+    if unresolved:
+        raise ValueError(f'{template}: unresolved kext JSON placeholders: {sorted(set(unresolved))}')
+    entry = document.get('personalities', {}).get('AGXAccelerator')
+    if entry is not None:
+        entry['MetalPluginName'] = plugin
+        entry['MetalPluginClassName'] = plugin_class
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(document, indent=2) + '\n')
@@ -115,7 +176,11 @@ def render_json(header, template, output, out_root):
 
 def check_json(header, descriptor):
     abi, plugin, plugin_class, _ = definition(header)
-    entry = personality(json.loads(Path(descriptor).read_text()))
+    text = Path(descriptor).read_text()
+    unresolved = PLACEHOLDER.findall(text)
+    if unresolved:
+        raise ValueError(f'{descriptor}: unresolved kext JSON placeholders: {sorted(set(unresolved))}')
+    entry = personality(json.loads(text))
     for key, expected in (('MetalPluginName', plugin), ('MetalPluginClassName', plugin_class)):
         if entry.get(key) != expected:
             raise ValueError(f'{descriptor}: {key} is {entry.get(key)!r}, header says {expected!r}')

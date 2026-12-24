@@ -76,7 +76,7 @@ def named_kc(path, abi=6, name=None, extra=b''):
              'IOKitPersonalities': {'AGXAccelerator': {
                  'MetalPluginName': name, 'MetalPluginClassName': 'NativeAdrenoMetalDevice'}}}
     path.write_bytes(plistlib.dumps({'_PrelinkInfoDictionary': [entry]}) +
-                     f'\0piano-a830-uc-abi={abi}\0'.encode() + extra)
+                     f'\0piano-a830-uc-abi={abi}\0'.encode() + mod.PLUGIN_NAME.name_for(abi).encode() + b'\0' + extra)
     return path
 
 

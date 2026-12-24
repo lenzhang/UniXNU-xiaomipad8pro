@@ -119,5 +119,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
   --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
   --library-prefix _sm8750_gcc_vote_owner | cut -c1-160 >&2
-sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoTouch.json" > "$D/out/k27/kext/PianoTouch.json"
+python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+  --json "$D/tooling/k27/kext/PianoTouch.json" --out "$D/out/k27/kext/PianoTouch.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoTouch.json"

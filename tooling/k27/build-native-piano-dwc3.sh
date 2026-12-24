@@ -81,7 +81,8 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   mkdir -p "$D/out/k27/kext"
   python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
     --json "$D/tooling/k27/kext/PianoA830.json" --out "$A830" --out-root "$D/out"
-  sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/NativeGopDisplay.json" > "$GOP"
+  python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+    --json "$D/tooling/k27/kext/NativeGopDisplay.json" --out "$GOP" --out-root "$D/out"
   C=$D/out/k27/kext-check
   mkdir -p "$C"
   # The mini-link keeps every stock kext the keep list pulls in. Since a83a3fc8 keep AppleCredentialManager,
@@ -91,16 +92,19 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   # before this kext (configs/k27-native-kexts.txt order); its absence would fail the link as before.
   STANDIN=""
   if [ -f "$D/out/native-kexts/ARMPlatformStandIn/objects.json" ]; then
-    sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/ARMPlatformStandIn.json" > "$C/ARMPlatformStandIn.json"
     STANDIN="$C/ARMPlatformStandIn.json"
+    python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+      --json "$D/tooling/k27/kext/ARMPlatformStandIn.json" --out "$STANDIN" --out-root "$D/out"
   else
     echo "extra vtable check without ARMPlatformStandIn (no objects yet: the keep closure may pull AppleSEPManager)" >&2
   fi
-  for cls in $(python3 - "$D" "$C" <<'EOF'
+  python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+    --json "$D/tooling/k27/kext/PianoDwc3.json" --out "$C/PianoDwc3.json" --out-root "$D/out"
+  for cls in $(python3 - "$C" <<'EOF'
 import json, sys
 from pathlib import Path
-repo, out = Path(sys.argv[1]), Path(sys.argv[2])
-spec = json.loads((repo / 'tooling/k27/kext/PianoDwc3.json').read_text().replace('@OUT@', str(repo / 'out')))
+out = Path(sys.argv[1])
+spec = json.loads((out / 'PianoDwc3.json').read_text())
 for extra in spec.pop('extra_vtables', []):
     (out / f'PianoDwc3-{extra["class"]}.json').write_text(json.dumps(dict(spec, vtable=extra), indent=1))
     print(extra['class'])

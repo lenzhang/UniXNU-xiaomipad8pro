@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import plistlib
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -27,6 +28,30 @@ abi_check = load('check_gpu_abi_match', HERE / 'check-gpu-abi-match.py')
 def abi5_header():
     return subprocess.check_output(['git', '-C', str(ROOT), 'show',
                                     '8be477768:package/PianoA830/adreno830/NativeAdrenoABI.h'], text=True)
+
+
+def kc_fixture(path, abi, name, plugin_class='NativeAdrenoMetalDevice', macho=False):
+    """A KC's prelinked-info plist plus the marker from its executable."""
+    entry = {'CFBundleIdentifier': 'com.unixnu.driver.PianoA830',
+             'IOKitPersonalities': {'AGXAccelerator': {
+                 'MetalPluginName': name, 'MetalPluginClassName': plugin_class}}}
+    plist = plistlib.dumps({'_PrelinkInfoDictionary': [entry]})
+    suffix = f'\0piano-a830-uc-abi={abi}\0'.encode() + plugin.name_for(abi).encode() + b'\0'
+    if not macho:
+        path.write_bytes(plist + suffix)
+        return path
+    header = bytearray(184)
+    header[:4] = b'\xcf\xfa\xed\xfe'
+    struct.pack_into('<II', header, 16, 1, 152)
+    struct.pack_into('<II', header, 32, 0x19, 152)
+    header[40:56] = b'__PRELINK_INFO'.ljust(16, b'\0')
+    struct.pack_into('<I', header, 96, 1)
+    header[104:120] = b'__info\0'.ljust(16, b'\0')
+    header[120:136] = b'__PRELINK_INFO'.ljust(16, b'\0')
+    struct.pack_into('<Q', header, 144, len(plist))
+    struct.pack_into('<I', header, 152, 256)
+    path.write_bytes(bytes(header).ljust(256, b'\0') + plist + suffix)
+    return path
 
 
 class PluginNameTest(unittest.TestCase):
@@ -74,6 +99,10 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
             old.write_text(abi5_header())
             self.assertEqual(plugin.render_json(old, HERE / 'kext/PianoA830.json', out, Path(tmp) / 'out'),
                              (5, 'NativeAdrenoMetal'))
+            unknown = Path(tmp) / 'NativeUfs.json'
+            unknown.write_text((HERE / 'kext/NativeUfs.json').read_text().replace('@OUT@', '@UNKNOWN@'))
+            with self.assertRaisesRegex(ValueError, 'unresolved.*@UNKNOWN@'):
+                plugin.render_json(HEADER, unknown, out, Path(tmp) / 'out')
 
     def test_fixture_bundle_and_kc_agree(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,19 +114,64 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
             executable.write_bytes(b'fixture\0piano-a830-uc-abi=6\0')
             direct.write_bytes(b'fixture\0piano-a830-uc-abi=6\0')
             (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': executable.name}))
-            kc = Path(tmp) / 'KC.bin'
-            kc.write_bytes(b'NativeAdrenoMetal6\0piano-a830-uc-abi=6\0')
+            kc = kc_fixture(Path(tmp) / 'KC.bin', 6, 'NativeAdrenoMetal6')
             abi, name, _, marker = plugin.definition(HEADER)
             self.assertEqual(bundle.name, name + '.bundle')
             info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
             self.assertTrue((macos / info['CFBundleExecutable']).is_file())
             self.assertIn(marker.encode(), executable.read_bytes())
-            self.assertIn(name.encode(), kc.read_bytes())
             self.assertEqual(abi_check.run(kc, bundle, quiet=True)[0], abi)
             self.assertEqual(plugin.kc_definition(kc)[:2], (6, 'NativeAdrenoMetal6'))
-            kc.write_bytes(b'NativeAdrenoMetal\0piano-a830-uc-abi=6\0')
-            with self.assertRaisesRegex(ValueError, 'does not carry'):
+            kc_fixture(kc, 6, 'NativeAdrenoMetal')
+            with self.assertRaisesRegex(ValueError, 'MetalPluginName'):
                 plugin.kc_definition(kc)
+
+    def test_finished_kc_requires_exact_personality_at_every_abi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = Path(tmp) / 'KC.bin'
+            for abi, name in ((5, 'NativeAdrenoMetal'), (6, 'NativeAdrenoMetal6')):
+                kc_fixture(kc, abi, name)
+                self.assertEqual(plugin.kc_definition(kc)[:2], (abi, name))
+                kc_fixture(kc, abi, name, macho=True)
+                self.assertEqual(plugin.kc_definition(kc)[:2], (abi, name))
+            # The executable/log strings are deliberately right: only the property is wrong.
+            for abi, wrong in ((6, '@NATIVE_ADRENO_PLUGIN_NAME@'),
+                               (6, 'NativeAdrenoMetal'),
+                               (5, 'NativeAdrenoMetal6'),
+                               (5, 'NativeAdrenoMetalX')):
+                kc_fixture(kc, abi, wrong)
+                with self.subTest(abi=abi, wrong=wrong), self.assertRaisesRegex(ValueError, 'MetalPluginName'):
+                    plugin.kc_definition(kc)
+            kc_fixture(kc, 6, 'NativeAdrenoMetal6', 'WrongClass')
+            with self.assertRaisesRegex(ValueError, 'MetalPluginClassName'):
+                plugin.kc_definition(kc)
+
+    def test_real_native_image_render_step_resolves_every_kext_json(self):
+        renderer = HERE / 'render-native-kexts.py'
+        builder = (HERE / 'build-native-image.sh').read_text()
+        self.assertIn('render-native-kexts.py --repo "$D" --out-root "$D/out" -- $LIST', builder)
+        self.assertIn('plugin-name.py --kc "$KC_OUT" --bundle', builder)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'out'
+            subprocess.run(['python3', str(renderer), '--repo', str(ROOT), '--out-root', str(out),
+                            '--list', str(ROOT / 'configs/k27-native-kexts.txt')], check=True)
+            descriptors = sorted((out / 'k27/kext').glob('*.json'))
+            names = [line.split('#', 1)[0].split()[0] for line in
+                     (ROOT / 'configs/k27-native-kexts.txt').read_text().splitlines() if line.split('#', 1)[0].split()]
+            self.assertEqual([path.stem for path in descriptors], sorted(names))
+            for descriptor in descriptors:
+                document = json.loads(descriptor.read_text())
+                self.assertNotRegex(descriptor.read_text(), r'@[A-Z][A-Z0-9_]*@', descriptor)
+                self.assertEqual(document['objects'], str(out.resolve() / 'native-kexts' / descriptor.stem / 'objects.json'))
+            entry = json.loads((out / 'k27/kext/PianoA830.json').read_text())['personalities']['AGXAccelerator']
+            self.assertEqual((entry['MetalPluginName'], entry['MetalPluginClassName']),
+                             ('NativeAdrenoMetal6', 'NativeAdrenoMetalDevice'))
+            bad = out / 'k27/kext/PianoA830.json'
+            document = json.loads(bad.read_text())
+            document['personalities']['AGXAccelerator']['MetalPluginName'] = '@NATIVE_ADRENO_PLUGIN_NAME@'
+            bad.write_text(json.dumps(document))
+            with self.assertRaises(ValueError):
+                plugin.check_json(HEADER, bad)
 
     def test_kernel_consumers_and_frameworks_probe(self):
         start = (ROOT / 'package/PianoA830/adreno830/Adreno830Start.cpp').read_text()

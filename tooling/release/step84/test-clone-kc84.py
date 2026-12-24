@@ -49,6 +49,10 @@ def main():
             runner = commit(repo, {'tooling/k27/run-a830-host-tests.py': '#!/usr/bin/env python3\n'}, 'host runner')
             assert clone.check_diff(repo, runner) == ['tooling/k27/run-a830-host-tests.py']
             assert 'tooling/k27/run-a830-host-tests.py|' in clone.transformed(OLD_PATTERN)
+            renderer = commit(repo, {'tooling/k27/render-native-kexts.py': '#!/usr/bin/env python3\n'}, 'shared renderer')
+            assert set(clone.check_diff(repo, renderer)) == {
+                'tooling/k27/run-a830-host-tests.py', 'tooling/k27/render-native-kexts.py'}
+            assert 'tooling/k27/render-native-kexts.py|' in clone.transformed(OLD_PATTERN)
 
             # Kernel-path changes are refused until KC84_KERNEL supplies the rebuilt kernel, and admitted then.
             kernel = commit(repo, {
@@ -67,6 +71,7 @@ def main():
             assert sorted(clone.check_diff(repo, kernel)) == sorted([
                 'patches/k27/0171-k27-piano-usb-console-log-wake.patch',
                 'tooling/k27/build-native-piano-dwc3.sh',
+                'tooling/k27/render-native-kexts.py',
                 'tooling/k27/run-a830-host-tests.py'])
             pattern = clone.transformed(OLD_PATTERN)
             assert 'patches/k27/0171-k27-piano-usb-console-log-wake.patch|' in pattern, pattern
