@@ -24,6 +24,7 @@
 #
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+. "$D/tooling/k27/probe.sh"
 if [ "$#" = 1 ] && [ "$1" = verify ]; then
   exec python3 -B "$D/scripts/fetch-pins.py" --verify --only xnu,AvailabilityVersions,libplatform,libdispatch
 fi
@@ -63,8 +64,9 @@ say() { printf '== %s\n' "$*"; }
 check_platform_options() {
   local src=$M/out/k27/src/platform/ArmDTPlatform
   if [ "$ARMDT" != 1 ] && { [ -f "$OPTIONS_STATE" ] ||
-    { [ -f "$src/ArmDTPlatform.cpp" ] && git -C "$src" --git-dir=/dev/null apply --reverse --check \
-      "$D/patches/armdtplatform/0001-exclude-options-from-createNubs.patch" 2>/dev/null; }; }; then
+    { [ -f "$src/ArmDTPlatform.cpp" ] && probe_match "ArmDTPlatform options patch in $src" \
+      git -C "$src" --git-dir=/dev/null apply --reverse --check \
+      "$D/patches/armdtplatform/0001-exclude-options-from-createNubs.patch"; }; }; then
     echo "ArmDTPlatform options patch is already selected for this tree. Use a clean CI tree or set PIANO_K27_ARMDT_OPTIONS=1." >&2
     exit 1
   fi

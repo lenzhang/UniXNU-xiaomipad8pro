@@ -47,9 +47,8 @@ fi
 cp "$K" "$OUT/kernel-k273-native.macho"
 # Only the linked kext objects in each wrapper's output directory.
 objects=()
-while IFS= read -r object; do objects+=("$object"); done < <(
-  cd out && find native-kexts -mindepth 2 -maxdepth 2 -type f -name '*.o' | LC_ALL=C sort
-)
+listing=$(cd out && find native-kexts -mindepth 2 -maxdepth 2 -type f -name '*.o' | LC_ALL=C sort)   # a failed find ends the build
+while IFS= read -r object; do [ -z "$object" ] || objects+=("$object"); done <<< "$listing"
 [ "${#objects[@]}" -gt 0 ] || { echo "no kext objects under out/native-kexts" >&2; exit 1; }
 tar -czf "$OUT/piano-kexts.tar.gz" -C "$D/out" "${objects[@]}" -C "$D" tooling/k27/kext
 ( cd "$OUT" && shasum -a 256 piano-kexts.tar.gz kernel-k273-native.macho > kexts.sha256 && cat kexts.sha256 )

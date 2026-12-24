@@ -30,6 +30,7 @@ if [ -n "${K27_BUILD_ROOT:-}" ] || [ -z "${PIANO_K27_TREE:-}" ]; then
 fi
 cd "$D"
 . "$D/tooling/k27/k27-tree.sh"
+. "$D/tooling/k27/probe.sh"
 SRC=$PIANO_K27_TREE
 WC=${PIANO_K27_GPU_TIER_WC:-0}
 ARMDT=${PIANO_K27_ARMDT_OPTIONS:-0}
@@ -77,7 +78,8 @@ selected=$T
 if [ ! -d "$T" ]; then selected=$SRC; fi
 if [ "$ARMDT" != 1 ] && { [ -f "$selected/${ARCHIVE%/*}/.piano-armdt-options" ] ||
   { [ -f "$selected/$PLATFORM/ArmDTPlatform.cpp" ] &&
-    git -C "$selected/$PLATFORM" --git-dir=/dev/null apply --reverse --check "$OPTIONS_PATCH" 2>/dev/null; }; }; then
+    probe_match "ArmDTPlatform options patch in $selected" \
+      git -C "$selected/$PLATFORM" --git-dir=/dev/null apply --reverse --check "$OPTIONS_PATCH"; }; }; then
   echo "ArmDTPlatform options patch is already present in the selected tree. Use an unpatched tree or set PIANO_K27_ARMDT_OPTIONS=1." >&2
   exit 1
 fi
@@ -160,7 +162,8 @@ for p in "$D"/patches/k27/0*.patch; do
 done
 # patches/k27/HELD: the held patches applied with the rest so the later hunks' context holds; the daily kernel takes
 # them out of the clone again (PIANO_K27_HELD_PATCHES=1 keeps them).
-if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && [ -d "$XNU/.git" ] && [ -n "$(grep -Ev '^[[:space:]]*(#|$)' "$D/patches/k27/HELD")" ]; then
+if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && [ -d "$XNU/.git" ] && 
+  probe_match "held k27 patches" grep -qEv '^[[:space:]]*(#|$)' "$D/patches/k27/HELD"; then
   python3 "$D/tooling/kernel/k27-source.py" --withhold-held "$T"
 fi
 if [ "$WC" = 1 ]; then
