@@ -59,6 +59,11 @@ apply_ordered_attachments=(git -C "$out/translator" apply --no-index
 if ! GIT_CEILING_DIRECTORIES="$out" "${apply_ordered_attachments[@]}" --reverse --check "$ordered_attachment_patch" 2>/dev/null; then
     GIT_CEILING_DIRECTORIES="$out" "${apply_ordered_attachments[@]}" "$ordered_attachment_patch"
 fi
+readonly_patch="$here/../air/0069-translator-read-only-device-places.patch"
+apply_readonly=(git -C "$out/translator" apply --no-index)
+if ! GIT_CEILING_DIRECTORIES="$out" "${apply_readonly[@]}" --reverse --check "$readonly_patch" 2>/dev/null; then
+    GIT_CEILING_DIRECTORIES="$out" "${apply_readonly[@]}" "$readonly_patch"
+fi
 
 source="$out/mesa/src/piano-direct-a830"
 mkdir -p "$source/tex" "$source/tiler" "$source/gfx" "$source/render" "$out/air"
