@@ -194,6 +194,16 @@ inline constexpr std::array<CounterSet, 4> counter_sets{{
 }};
 const CounterSet* find_set(std::string_view name) noexcept;
 
+// The highest submit fence this process has issued, for the frame lines. Fences are one ring-wide seqno (the kernel's
+// A830Fence), so every connection of the process counts on the same scale.
+inline std::atomic<uint64_t> issued_fence{0};
+inline void note_issued(uint64_t fence) noexcept
+{
+    uint64_t seen = issued_fence.load(std::memory_order_relaxed);
+    while (fence > seen && !issued_fence.compare_exchange_weak(seen, fence, std::memory_order_relaxed)) {
+    }
+}
+
 // Two kernel calls of NativeAdrenoAbiPerfMaxEntries each.
 inline constexpr size_t max_counters = 32;
 // Value 0 of a sample is the always-on clock (19.2 MHz), then the set's counters in table order.

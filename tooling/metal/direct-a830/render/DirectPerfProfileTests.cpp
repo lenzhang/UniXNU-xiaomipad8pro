@@ -784,6 +784,18 @@ void profiler_keys()
     require(std::system(cleanup.c_str()) == 0, "temp dir removed");
 }
 
+// The frame lines' fence: the highest issued, whatever order the connections issue in.
+void issued_fence()
+{
+    perf::issued_fence = 0;
+    perf::note_issued(5);
+    perf::note_issued(3);
+    require(perf::issued_fence == 5, "an older fence does not lower it");
+    perf::note_issued(9);
+    require(perf::issued_fence == 9, "a newer fence raises it");
+    perf::issued_fence = 0;
+}
+
 } // namespace
 
 int main()
@@ -796,8 +808,9 @@ int main()
     sets_fit_the_allowlist();
     draw_brackets();
     profiler_keys();
+    issued_fence();
     std::printf("perf-profile: PASS (%u checks: reference shapes, 7 refusals, parser errors, merged pass, trigger, "
                 "kernel unsupported/refused, capture file, sets vs the allowlist, per-draw brackets, trigger keys, "
-                "compact/frame/fsv/draw lines)\n", checks);
+                "compact/frame/fsv/draw lines, issued fence)\n", checks);
     return 0;
 }
