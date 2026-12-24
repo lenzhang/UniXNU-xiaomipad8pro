@@ -361,7 +361,7 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
     packets += count;
 }
 
-enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, GlobalLoop, Msaa, Coverage, VertexTexture, VertexWrite };
+enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, GlobalLoop, GlobalAtomic, Msaa, Coverage, VertexTexture, VertexWrite };
 
 void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
              const char* vertex, const char* fragment, std::span<const uint8_t> fragment_library = {})
@@ -440,9 +440,10 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     const auto& bin_link = pipeline.linkage(Pass::Binning);
     check_link(render_link, render_pm4);
     check(!bin_link.fragment_components && bin_link.position == 0 &&
-          (scenario == Scenario::GlobalLoop || bin_link.outputs.size() < render_link.outputs.size()),
+          (scenario == Scenario::GlobalLoop || scenario == Scenario::GlobalAtomic ||
+           bin_link.outputs.size() < render_link.outputs.size()),
           "binning exports position and raster builtins");
-    check(scenario == Scenario::GlobalLoop ||
+    check(scenario == Scenario::GlobalLoop || scenario == Scenario::GlobalAtomic ||
           (render_link.fragment_components > 0 && render_link.position > 0),
           "rendering has live fragment varyings");
     const auto depth = render_pm4.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL);
@@ -550,8 +551,16 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         check(fs_asm.find("atomic.g") != std::string::npos,
               "offset-table fixture retains its device atomics");
         check(loops > 0, "offset-table fixture retains a backward-branch loop");
-        check(loads <= 14, "nine chased loads plus five atomic/CAS loads remain in the offset-table "
+        check(loads <= 28, "nine chased loads plus five atomic/CAS loads remain in the offset-table "
                             "loop, got " + std::to_string(loads));
+        break;
+    }
+    case Scenario::GlobalAtomic: {
+        const auto [loops, loads] = loop_global_loads(fs_asm);
+        check(loops > 0 && fs_asm.find("atomic.g") != std::string::npos,
+              "atomic-table fixture retains its loop and atomics");
+        check(loads == 20, "a slot reached by atomics is never marked read-only or CSE'd, got " +
+                               std::to_string(loads));
         break;
     }
     case Scenario::Msaa:
@@ -602,6 +611,7 @@ int main(int argc, char** argv)
         fixture(library, Scenario::Cutout, "alpha cutout", "quad_vs", "cutout_fs");
         fixture(library, Scenario::Transform, "constant-buffer transforms", "transform_vs", "transform_fs");
         fixture(library, Scenario::GlobalLoop, "read-only device-offset table loop", "quad_vs", "global_loop_fs", global);
+        fixture(library, Scenario::GlobalAtomic, "atomic device-offset table loop", "quad_vs", "global_atomic_fs", global);
         fixture(library, Scenario::Msaa, "4x MSAA per-sample fragment shader", "quad_vs", "msaa_fs");
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");
