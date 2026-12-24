@@ -1,44 +1,57 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Check Step 87 startup inventory, native triggers, live manifests and rollback."""
+"""Startup jobs as launchd system jobs in the App-cryptex view (docs/startup-jobs.md).
+
+Checks the inventory against the installed Step 3.6.92k kit (its supervisor's own task table, compiled from the 92k source), the
+regression guard (no Piano job under /Library but the USB recovery shell's), the trust of every program, and the installer's
+hand-over: upgrade from and rollback to the 92k file list, with a boot model at every cut of both directions."""
+from collections import Counter
 import importlib.util
-import json
 from pathlib import Path
 import plistlib
 import shutil
 import signal
 import subprocess
 import tempfile
-import time
 import tomllib
-from types import SimpleNamespace
 import unittest
 
 import stage
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SUPPORT = HERE / 'startup-jobs'
-BASE = 'ab55630f639e30e72ffe70c5393790de486f80b9'
+PREDECESSOR = 'e1176c0aa'   # the installed userland kit, Step 3.6.92k
 CONFIG = 'configs/userland.toml'
-OBSOLETE = {'com.unixnu.piano-coreimage-compat', 'com.unixnu.piano-camera-grab', 'com.unixnu.piano-en0-wifi-service'}
-# See docs/startup-jobs.md for the purpose and constraints of each exception.
-EXCEPTIONS = {'com.unixnu.pianousb-shell', 'com.unixnu.piano-lw-quiet',
-              'com.unixnu.piano-power-settings', 'com.unixnu.piano-osk-watch',
-              'com.unixnu.piano-osk-watch-loginwindow', 'com.unixnu.piano-wifi-join',
-              'com.unixnu.piano-bluetooth-path1', 'com.unixnu.piano-passd-policy'}
-PROFILES = {'piano-system-support', 'piano-session-support', 'piano-loginwindow-support'}
-SUPERVISORS = {'com.unixnu.' + name for name in PROFILES}
-LIST = '/usr/local/libexec/piano-startup-retired.tsv'
+VIEW_DAEMONS = '/private/var/ngpu/app-library/LaunchDaemons'
+VIEW_AGENTS = '/private/var/ngpu/app-library/LaunchAgents'
+VIEW_DIRS = (VIEW_DAEMONS, VIEW_AGENTS)
+LIBRARY_DIRS = ('/Library/LaunchDaemons', '/Library/LaunchAgents')
+USB_SHELL = '/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist'
 BINARY = '/usr/local/libexec/PianoSupport'
+CATALOG = '/usr/local/libexec/piano-startup-retired.tsv'
 STATE = '/private/var/db/piano-userland'
-MONITOR = '/Applications/PianoMonitor.app'
-MIGRATED = '/Library/Preferences/com.unixnu.piano.startup-migrated'
-TRANSITION = '/Library/Preferences/com.unixnu.piano.startup-transition'
-FIRST_LOGIN = 'com.unixnu.piano-first-login'
+SUPERVISOR_PLISTS = {'system': '/Library/LaunchDaemons/com.unixnu.piano-system-support.plist',
+                     'aqua': '/Library/LaunchAgents/com.unixnu.piano-session-support.plist',
+                     'loginwindow': '/Library/LaunchAgents/com.unixnu.piano-loginwindow-support.plist'}
+SUPERVISORS = {Path(p).stem for p in SUPERVISOR_PLISTS.values()}
+# 92k's own launchd jobs beside the supervisor (docs/startup-jobs.md, Step 87 exceptions), with their view labels. The two
+# Piano Monitor agents get new labels: unregistering the bundled agent boots out its label, which must not stop the view job.
+EXCEPTIONS = {'com.unixnu.piano-lw-quiet': 'com.unixnu.piano-lw-quiet',
+              'com.unixnu.piano-power-settings': 'com.unixnu.piano-power-settings',
+              'com.unixnu.piano-wifi-join': 'com.unixnu.piano-wifi-join',
+              'com.unixnu.piano-osk-watch-loginwindow': 'com.unixnu.piano-osk-watch-loginwindow',
+              'com.unixnu.piano-osk-watch': 'com.unixnu.piano-osk-watch-aqua',
+              'com.unixnu.piano-passd-policy': 'com.unixnu.piano-passd-policy-aqua'}
+BLUETOOTH = 'com.unixnu.piano-bluetooth-path1'
+NETWORK = {'com.unixnu.piano-wifi-join', 'com.unixnu.piano-wifi-supplicant', 'com.unixnu.piano-wifi-controls',
+           'com.unixnu.piano-airportd-kick', 'com.unixnu.piano-usbnet-address'}
+SCOPES = {None: 'system', 'Aqua': 'aqua', 'LoginWindow': 'loginwindow'}
+JOB_KEYS = {'Label', 'ProgramArguments', 'RunAtLoad', 'LaunchOnlyOnce', 'KeepAlive', 'ThrottleInterval', 'StartInterval',
+            'WatchPaths', 'QueueDirectories', 'EnvironmentVariables', 'StandardOutPath', 'StandardErrorPath',
+            'LimitLoadToSessionType', 'MachServices', 'ExitTimeOut', 'ProcessType'}
 
-# Record a cut after each exposed handoff operation. Commands in a command
-# substitution inherit the installer's PID and share the same cut sequence.
+# A cut after each rename, publication, receipt write and durable barrier. Commands in a command substitution inherit the
+# installer's PID and share the same cut sequence.
 CUTPOINTS = r'''
 installer_pid=$$
 checkpoint() {
@@ -54,20 +67,14 @@ cut_path() {
   local last
   for last; do :; done
   case "$last" in
-    "$R"/Library/Launch*/*.plist|"$R"/Applications/PianoMonitor.app|"$R$STARTUP_BIN"|"$R$STARTUP_LIST"|\
-    "$STARTUP_TRANSITION"|"$STARTUP_CHOICES"|"$STARTUP_BACKUP"/paths|"$STARTUP_BACKUP"/*.plist|\
-    "$STARTUP_RESTART"|"$STATE/receipt.tsv"|"$STATE/pending.tsv")
+    "$R"/Library/Launch*/*.plist|"$R"/private/var/ngpu/app-library/Launch*/*.plist|"$R/usr/local/libexec/PianoSupport"|\
+    "$R/usr/local/libexec/piano-startup-retired.tsv"|"$STATE"/startup-retired/*|"$STATE"/startup-handover|\
+    "$STATE"/startup-reboot-pending|"$STATE/receipt.tsv"|"$STATE/pending.tsv")
       checkpoint "$last" ;;
   esac
 }
 mv() { command mv "$@" && cut_path "$@"; }
 rm() { command rm "$@" && cut_path "$@"; }
-launchctl() {
-  local code=0
-  command launchctl "$@" || code=$?
-  case "$1:$code" in bootout:0|bootstrap:0|disable:0|kickstart:0) checkpoint "$*";; esac
-  return "$code"
-}
 '''
 
 spec = importlib.util.spec_from_file_location('stage_fixtures', HERE / 'test-stage.py')
@@ -75,17 +82,39 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 
 
+def git(*args):
+    return subprocess.check_output(['git', *args], cwd=ROOT, timeout=30)
+
+
 def base_file(path):
-    return subprocess.check_output(['git', 'show', f'{BASE}:{path}'], cwd=ROOT, timeout=15)
+    return git('show', f'{PREDECESSOR}:{path}')
 
 
-def launch_definition(dest):
-    return stage.dest_kind(dest) in ('daemon', 'agent') or bool(stage.BUNDLED_AGENT.fullmatch(dest))
+def unchanged(paths):
+    """True when PATHS (git pathspecs) are the same in the worktree as in the installed kit."""
+    return subprocess.run(['git', 'diff', '--quiet', PREDECESSOR, '--', *paths], cwd=ROOT, timeout=30).returncode == 0
 
 
 def compile_program(src, dest):
     subprocess.run(['xcrun', 'clang', '-Wall', '-Wextra', '-Werror', '-O2', str(src), '-o', str(dest)],
-                   check=True, timeout=60)
+                   check=True, timeout=120)
+
+
+def flags_of(job):
+    """The 92k supervisor's trigger bits (startup-jobs/PianoSupport.c) for the launchd keys of JOB."""
+    flags = (1 if job.get('RunAtLoad') else 0) | (2 if job.get('LaunchOnlyOnce') else 0)
+    if job.get('KeepAlive') is True:
+        flags |= 4
+    if job.get('KeepAlive') == {'SuccessfulExit': False}:
+        flags |= 8
+    path = ''
+    if job.get('WatchPaths'):
+        flags |= 16
+        path, = job['WatchPaths']
+    if job.get('QueueDirectories'):
+        flags |= 32
+        path, = job['QueueDirectories']
+    return flags, path
 
 
 class StartupJobs(unittest.TestCase):
@@ -94,11 +123,15 @@ class StartupJobs(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix='piano-startup-tests-')
         cls.addClassCleanup(temp.cleanup)
         cls.tmp = Path(temp.name).resolve()
+        # The installed kit's supervisor, built from its own source: its task table and its yield rule (legacy_owns).
+        old = cls.tmp / '92k'
+        old.mkdir()
+        for name in ('PianoSupport.c', 'tasks.h', 'test-scheduler.c'):
+            (old / name).write_bytes(base_file(f'tooling/userland/startup-jobs/{name}'))
         cls.scheduler = cls.tmp / 'scheduler'
-        compile_program(SUPPORT / 'test-scheduler.c', cls.scheduler)
-        binary = cls.tmp / 'PianoSupport'
-        compile_program(SUPPORT / 'PianoSupport.c', binary)
-        cls.binary = binary.read_bytes()
+        compile_program(old / 'test-scheduler.c', cls.scheduler)
+        cls.binary = cls.tmp / 'PianoSupport'
+        compile_program(old / 'PianoSupport.c', cls.binary)
         probe = cls.tmp / 'boot-probe.c'
         probe.write_text('''
 #include <stdio.h>
@@ -122,7 +155,7 @@ static uid_t test_uid(void) { return uid; }
 #define fopen rooted_open
 #define getuid test_uid
 #define main support_main
-''' + f'#include "{SUPPORT / "PianoSupport.c"}"\n' + '''
+''' + f'#include "{old / "PianoSupport.c"}"\n' + '''
 #undef main
 int main(int argc, char **argv) {
     if (argc != 3) return 1;
@@ -142,335 +175,259 @@ int main(int argc, char **argv) {
         cls.boot_probe = cls.tmp / 'boot-probe'
         compile_program(probe, cls.boot_probe)
         cls.base = tomllib.loads(base_file(CONFIG).decode())
+        root = cls.base['startup_job_root']   # the installed kit's @startup/ (stage.py)
+        for unit in cls.base['unit']:
+            for f in unit.get('file', []):
+                if f['dest'].startswith('@startup/'):
+                    f['dest'] = root + f['dest'][len('@startup'):]
         cls.plan = stage.load_manifest(ROOT / CONFIG)
+        cls.tasks = cls.inventory()
 
-    def inventory(self):
-        output = subprocess.check_output([self.scheduler, 'inventory'], text=True, timeout=5)
+    @classmethod
+    def inventory(cls):
+        output = subprocess.check_output([cls.scheduler, 'inventory'], text=True, timeout=5)
         rows = {}
         for line in output.splitlines():
             scope, label, flags, throttle, interval, path, env, out, err, *argv = line.split('\t')
-            self.assertNotIn(label, rows)
+            assert label not in rows, label
             rows[label] = (scope, int(flags), int(throttle), int(interval), path, env, out, err, argv)
         return rows
 
-    def test_every_old_and_current_kit_job(self):
-        old = {}
-        scripts = {}
-        for unit in self.base['unit']:
-            for f in unit.get('file', []):
-                if launch_definition(f['dest']):
-                    job = plistlib.loads(base_file(f['source']))
-                    old[job['Label']] = job
-                elif f.get('source') and f.get('build') == 'copy' and f['mode'] == '0755':
-                    scripts[f['dest']] = base_file(f['source']).split(b'\n', 1)[0]
-        bt = plistlib.loads(base_file('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist'))
-        old[bt['Label']] = bt
+    def scripts(self):
+        """Staged scripts: dest -> first line."""
+        return {f['dest']: (ROOT / f['sources'][0]).read_bytes().split(b'\n', 1)[0].decode()
+                for unit in self.plan['units'] for f in unit['files'] if f['build'] == 'copy' and f['mode'] == '0755'}
 
-        tasks = self.inventory()
-        self.assertEqual(set(old), set(tasks) | OBSOLETE | EXCEPTIONS)
-        self.assertFalse(set(tasks) & (OBSOLETE | EXCEPTIONS))
-        for label, row in tasks.items():
-            with self.subTest(task=label):
-                job = old[label]
-                stage.name_script(job, scripts)
-                scope = {None: 'system', 'Aqua': 'aqua', 'LoginWindow': 'loginwindow'}[job.get('LimitLoadToSessionType')]
-                argv = job['ProgramArguments']
-                if scope == 'aqua':
-                    self.assertEqual(argv[:2], ['PianoMonitor', '--run-agent'])
-                    argv = argv[2:]
-                flags = (1 if job.get('RunAtLoad') else 0) | (2 if job.get('LaunchOnlyOnce') else 0)
-                if job.get('KeepAlive') is True:
-                    flags |= 4
-                if job.get('KeepAlive') == {'SuccessfulExit': False}:
-                    flags |= 8
-                path = ''
-                if job.get('WatchPaths'):
-                    flags |= 16
-                    path, = job['WatchPaths']
-                if job.get('QueueDirectories'):
-                    flags |= 32
-                    path, = job['QueueDirectories']
-                env = ' '.join(f'{k}={v}' for k, v in job.get('EnvironmentVariables', {}).items())
-                self.assertEqual(row, (scope, flags, job.get('ThrottleInterval', 0), job.get('StartInterval', 0),
-                                       path, env, job.get('StandardOutPath', ''), job.get('StandardErrorPath', ''), argv))
-        listed = [line.split('\t') for line in (SUPPORT / 'retired.tsv').read_text().splitlines() if line and not line.startswith('#')]
-        self.assertEqual({name for _, name in listed}, set(tasks) | OBSOLETE)
-        self.assertEqual(len(listed), len(tasks) + len(OBSOLETE))
-        self.assertTrue(all(scope == tasks[name][0] for scope, name in listed if name in tasks))
+    def direct(self, argv):
+        """ARGV as the 92k supervisor ran it: it executed a script itself (the kernel read its #! line); a view job names the
+        interpreter, an Apple program, so launchd's program is never our file."""
+        line = self.scripts().get(argv[1]) if len(argv) > 1 else None
+        if argv[0] in ('/bin/sh', '/bin/bash') and line == '#!' + argv[0]:
+            return argv[1:]
+        return argv
 
-        current = {}
-        dests = {f['dest'] for unit in self.plan['units'] for f in unit['files']}
+    def view_jobs(self):
+        jobs = {}
         for unit in self.plan['units']:
             for f in unit['files']:
-                if launch_definition(f['dest']):
+                if stage.view_job(f['dest']):
                     job = plistlib.loads((ROOT / f['sources'][0]).read_bytes())
-                    self.assertNotIn(job['Label'], current)
-                    current[job['Label']] = job
-        self.assertEqual(set(current), SUPERVISORS | (EXCEPTIONS - {bt['Label']}))
-        self.assertTrue(all(row[-1][0] in dests or row[-1][0].startswith(stage.SYSTEM_PROGRAMS) for row in tasks.values()))
-        for label in SUPERVISORS:
-            self.assertEqual(current[label]['ProgramArguments'][0], BINARY)
+                    self.assertNotIn(job['Label'], jobs)
+                    self.assertEqual(Path(f['dest']).stem, job['Label'])
+                    self.assertEqual((f['mode'], f['owner'], f['build']), ('0644', 'root:wheel', 'copy'))
+                    jobs[job['Label']] = (unit['name'], f['dest'], job)
+        return jobs
 
-    def test_restart_backoff(self):
-        subprocess.run([self.scheduler, 'retry'], check=True, timeout=5)
+    def base_jobs(self):
+        """The installed kit's own launchd definitions (outside the supervisor): label -> (unit, dest, plist)."""
+        jobs = {}
+        for unit in self.base['unit']:
+            for f in unit.get('file', []):
+                if f['dest'].endswith('.plist') and ('/LaunchDaemons/' in f['dest'] or '/LaunchAgents/' in f['dest']):
+                    job = plistlib.loads(base_file(f['source']))
+                    jobs[job['Label']] = (unit['name'], f['dest'], job)
+        return jobs
 
-    def test_interval(self):
-        subprocess.run([self.scheduler, 'interval'], check=True, timeout=5)
+    # ---- inventory ------------------------------------------------------------------------------------------------------------
 
-    def test_path_and_queue_watch(self):
-        root = self.tmp / 'watched'
-        root.mkdir()
-        subprocess.run([self.scheduler, 'paths', root], check=True, timeout=10)
+    def test_every_92k_task_and_exception_is_one_view_job_with_the_same_triggers(self):
+        jobs = self.view_jobs()
+        self.assertEqual(set(jobs), set(self.tasks) | set(EXCEPTIONS.values()))
+        self.assertEqual(len(jobs), 34)
+        for label, (unit, dest, job) in jobs.items():
+            with self.subTest(job=label):
+                self.assertLessEqual(set(job), JOB_KEYS)
+                scope = SCOPES[job.get('LimitLoadToSessionType')]
+                self.assertEqual(dest.startswith(VIEW_DAEMONS + '/'), scope == 'system')
+                self.assertNotIn('Disabled', job)
+        for label, row in self.tasks.items():
+            with self.subTest(task=label):
+                job = jobs[label][2]
+                flags, path = flags_of(job)
+                env = ' '.join(f'{k}={v}' for k, v in job.get('EnvironmentVariables', {}).items())
+                self.assertEqual((SCOPES[job.get('LimitLoadToSessionType')], flags, job.get('ThrottleInterval', 0),
+                                  job.get('StartInterval', 0), path, env, job.get('StandardOutPath', ''),
+                                  job.get('StandardErrorPath', ''), self.direct(job['ProgramArguments'])), row)
+        old = self.base_jobs()
+        for old_label, label in EXCEPTIONS.items():
+            with self.subTest(exception=old_label):
+                before = dict(old[old_label][2])
+                after = dict(jobs[label][2])
+                # A bundled agent ran through Piano Monitor's helper and named its bundle; the view job names its program.
+                for key in ('BundleProgram', 'AssociatedBundleIdentifiers'):
+                    before.pop(key, None)
+                if old[old_label][1].startswith('/Applications/'):
+                    before.setdefault('LimitLoadToSessionType', 'Aqua')
+                    self.assertEqual(before['ProgramArguments'][:2], ['PianoMonitor', '--run-agent'])
+                    before['ProgramArguments'] = before['ProgramArguments'][2:]
+                before['Label'] = label
+                after['ProgramArguments'] = self.direct(after['ProgramArguments'])
+                before['ProgramArguments'] = self.direct(before['ProgramArguments'])
+                self.assertEqual(after, before)
+        listed = [line.split('\t')[1] for line in base_file(
+            'tooling/userland/startup-jobs/retired.tsv').decode().splitlines() if line and not line.startswith('#')]
+        self.assertLessEqual(set(self.tasks), set(listed))
+        bt = plistlib.loads(base_file('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist'))
+        self.assertEqual(bt['Label'], BLUETOOTH)
+        self.assertEqual(stage.BT_VIEW_JOB, f'{VIEW_DAEMONS}/{BLUETOOTH}.plist')
 
-    def test_native_event_loop_and_payload_refresh(self):
-        root = self.tmp / 'runtime'
-        root.mkdir()
-        helper = root / 'helper'
-        log = root / 'calls'
-        other = root / 'other'
-        disabled = root / 'disabled'
-        transition = root / 'transition'
+    def test_no_piano_job_under_library_but_the_usb_shell(self):
+        # The regression guard: anything Piano under /Library/LaunchDaemons or /Library/LaunchAgents is a Login Items row.
+        library = sorted(f['dest'] for unit in self.plan['units'] for f in unit['files']
+                         if f['dest'].startswith(tuple(d + '/' for d in LIBRARY_DIRS)) and 'piano' in f['dest'].lower())
+        self.assertEqual(library, [USB_SHELL])
+        shell = next(f for unit in self.plan['units'] for f in unit['files'] if f['dest'] == USB_SHELL)
+        old = next(f for unit in self.base['unit'] for f in unit.get('file', []) if f['dest'] == USB_SHELL)
+        self.assertEqual((ROOT / shell['sources'][0]).read_bytes(), base_file(old['source']))
+        self.assertEqual((shell['mode'], shell['owner']), (old.get('mode', '0644'), 'root:wheel'))
+        self.assertFalse(any(u['name'] in SUPERVISORS | {'piano-system-support', 'piano-session-support',
+                                                        'piano-loginwindow-support'} for u in self.plan['units']))
+        self.assertFalse(any(f['dest'] in (BINARY, CATALOG) for u in self.plan['units'] for f in u['files']))
+        self.assertTrue(stage.BT_VIEW_JOB.startswith(VIEW_DAEMONS + '/'))
+        # Piano Monitor (its own Login Items app entry) is byte-identical: same seal, same CDHash in the installed trust cache.
+        monitor = [f for unit in self.plan['units'] if unit['name'] == 'piano-monitor-app' for f in unit['files']]
+        self.assertTrue(monitor)
+        self.assertTrue(unchanged(sorted({f':(glob){p}' for f in monitor for p in (*f['sources'], *f['inputs'], *f['command'])})))
+        app = next(u for u in self.base['unit'] if u['name'] == 'piano-monitor-app')
+        self.assertEqual(sorted(f['dest'] for f in monitor), sorted(f['dest'] for f in app['file']))
 
-        def helper_text(value):
-            return f'#!/bin/sh\nprintf "%s\\n" {value} >> "{log}"\n'
+    def test_every_program_is_already_trusted(self):
+        files = {f['dest']: f for unit in self.plan['units'] for f in unit['files']}
+        old = {f['dest']: f for unit in self.base['unit'] for f in unit.get('file', [])}
+        proven = Counter()
+        for label, (unit, dest, job) in self.view_jobs().items():
+            with self.subTest(job=label):
+                argv = job['ProgramArguments']
+                program = argv[0]
+                if program.startswith(stage.SYSTEM_PROGRAMS):
+                    proven['apple'] += 1
+                    if program in ('/bin/sh', '/bin/bash') and argv[1] in files:
+                        script = files[argv[1]]
+                        self.assertEqual(script['build'], 'copy')
+                        line = (ROOT / script['sources'][0]).read_bytes().split(b'\n', 1)[0]
+                        self.assertIn(line, (b'#!/bin/sh', b'#!/bin/bash'))
+                    continue
+                self.assertIn(program, files)
+                f = files[program]
+                if f['build'] == 'copy':
+                    # A script run directly: its #! interpreter is the program the kernel checks.
+                    line = (ROOT / f['sources'][0]).read_bytes().split(b'\n', 1)[0]
+                    self.assertIn(line, (b'#!/bin/sh', b'#!/bin/bash'), program)
+                    proven['script'] += 1
+                    continue
+                # Our Mach-O: built exactly as in the installed kit from unchanged inputs, so its CDHash is in the installed
+                # boot trust cache (stage.py --installed-trust adds no new hash for it).
+                self.assertTrue(f['trust'])
+                self.assertIn(program, old)
+                before = old[program]
+                self.assertEqual(f['build'], before.get('build'))
+                inputs = [*f['sources'], *f['inputs'], *f['command']]
+                self.assertTrue(inputs)
+                self.assertEqual(sorted(f['sources']), sorted(before.get('sources', [before['source']] if 'source' in before else [])))
+                self.assertTrue(unchanged([f':(glob){p}' for p in inputs]), program)
+                proven['mach-o'] += 1
+        print(f'view job programs: {dict(proven)}')
 
-        fixtures.write(helper, helper_text('original'), 0o755)
-        fixtures.write(other, helper_text('other'), 0o755)
-        disabled.write_text('com.unixnu.test.disabled\n')
-        source = (SUPPORT / 'PianoSupport.c').read_text()
-        source = source.replace('"/Library/Preferences/com.unixnu.piano.startup-disabled"', json.dumps(str(disabled)))
-        source = source.replace(f'"{TRANSITION}"', json.dumps(str(transition)))
-        source = source.replace(f'"{MIGRATED}"', json.dumps(str(root / 'migrated')))
-        mkdir_state = '    if (mkdir(directory, 0700)'
-        source = source.replace(mkdir_state,
-                                f'    strlcpy(directory, {json.dumps(str(root / "state"))}, sizeof(directory));\n'
-                                + mkdir_state)
-        fixture = root / 'PianoSupport.c'
-        fixture.write_text(source)
-        (root / 'tasks.h').write_text(f'''
-static const struct Task tasks[] = {{
-    {{ .scope = AQUA, .label = "com.unixnu.test.refresh", .flags = AT_LOAD,
-       .argv = (const char *const[]){{{json.dumps(str(helper))}, NULL}} }},
-    {{ .scope = AQUA, .label = "com.unixnu.test.once", .flags = AT_LOAD,
-       .argv = (const char *const[]){{{json.dumps(str(other))}, NULL}} }},
-    {{ .scope = AQUA, .label = "com.unixnu.test.disabled", .flags = AT_LOAD,
-       .argv = (const char *const[]){{{json.dumps(str(other))}, NULL}} }},
-}};
-''')
-        program = root / 'PianoSupport'
-        compile_program(fixture, program)
+    # ---- the hand-over --------------------------------------------------------------------------------------------------------
 
-        def await_lines(count):
-            expire = time.monotonic() + 4
-            while time.monotonic() < expire:
-                if log.exists() and (lines := log.read_text().splitlines()) and len(lines) >= count:
-                    return lines
-                time.sleep(0.025)
-            self.fail(f'expected {count} launches, saw {log.read_text() if log.exists() else ""}')
-
-        transition.write_text(subprocess.check_output(['/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'], text=True))
-        with subprocess.Popen([program, 'aqua']) as proc:
-            try:
-                time.sleep(0.25)
-                self.assertIsNone(proc.poll())
-                self.assertFalse(log.exists())
-                transition.unlink()
-                self.assertCountEqual(await_lines(2), ['original', 'other'])
-                fixtures.write(helper.with_suffix('.new'), helper_text('updated'), 0o755).replace(helper)
-                proc.send_signal(signal.SIGUSR1)
-                self.assertCountEqual(await_lines(3), ['original', 'other', 'updated'])
-            finally:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=7)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-            self.assertEqual(proc.returncode, 0)
-
-    def stage_live(self, out, *, carry=None, trust=None):
-        plan = stage.load_manifest(ROOT / CONFIG)
-        plan['units'] = [u for u in plan['units'] if u['name'] in
-                         PROFILES | {'piano-monitor-app', 'piano-osk', 'piano-first-login', 'piano-passd-policy'}]
-        # These are the real supervisor, app seal, OSK definitions and queue
-        # worker. The unrelated OSK watcher build has its own host suite.
-        osk = next(u for u in plan['units'] if u['name'] == 'piano-osk')
-        osk['files'] = [f for f in osk['files'] if f['dest'] not in
-                        {'/usr/local/libexec/piano-osk-watch', '/usr/local/libexec/piano-osk-pinyin'}]
-        plan['desktop'] = False
-        plan['addons'] = []
-        if not trust:
-            trust = out.with_suffix('.installed')
-            trust.write_bytes(fixtures.trust_cache([[b'q' * 20]]))
-        args = SimpleNamespace(live=out, installed_trust=trust, carry=carry, carry_unit=[], drop=[],
-                               carry_file=[], no_carry=False,
-                               trust_rekey_release=bool(carry))
-        return stage.stage_live(args, plan)
-
-    def test_live_manifest_and_trust(self):
-        output = self.tmp / 'live'
-        report = self.stage_live(output)
-        rows, files = stage.read_staging(output / 'staging')
-        installed = {r[8]: r for r in rows}
-        self.assertEqual(installed[BINARY][1:6], ['file', '1', '0755', 'root', 'wheel'])
-        self.assertEqual(files[installed[LIST][7]], (SUPPORT / 'retired.tsv').read_bytes())
-        source = output / 'staging' / installed[BINARY][7]
-        subprocess.run(['codesign', '--verify', '--strict', source], check=True, timeout=20)
-        trust = stage.common.trust_hashes((output / 'kernel.macho.trustcache').read_bytes())
-        hashes = {str(f['dest']): bytes.fromhex(f['cdhash']) for f in report['files'] if f['cdhash']}
-        self.assertEqual(set(hashes), {BINARY, stage.MONITOR})
-        self.assertEqual(trust, {b'q' * 20, *hashes.values()})
-        self.assertEqual(set(report['trust']['added_cdhashes']), {h.hex() for h in hashes.values()})
-        self.assertEqual({r[9] for r in rows if r[1] in ('daemon', 'agent')},
-                         SUPERVISORS | {'com.unixnu.piano-osk-watch-loginwindow'})
-
-    def new_units(self, binary=None):
-        return [(u['name'], True,
-                 [(f['dest'], f['mode'], (ROOT / f['sources'][0]).read_bytes() if f['build'] == 'copy'
-                   else (self.binary if binary is None else binary))
-                  for f in u['files']])
-                for u in self.plan['units'] if u['name'] in PROFILES]
-
-    def old_units(self):
-        labels = {'com.unixnu.piano-airplay-420',
-                  'com.unixnu.piano-rotated-loginwindow', FIRST_LOGIN}
-        return [(u['name'], True, [(f['dest'], '0644', base_file(f['source']))])
-                for u in self.base['unit'] for f in u.get('file', [])
-                if f['dest'].endswith('.plist') and Path(f['dest']).stem in labels]
-
-    def full_legacy_jobs(self):
-        return {Path(f['dest']).stem: (u['name'], f['dest'], base_file(f['source']))
-                for u in self.base['unit'] for f in u.get('file', []) if launch_definition(f['dest'])}
-
-    def monitor_unit(self, name, jobs):
-        app = self.tmp / name / 'PianoMonitor.app'
-        fixtures.write(app / 'Contents/MacOS/PianoMonitor', self.binary, 0o755)
-        fixtures.write(app / 'Contents/Info.plist', plistlib.dumps({
-            'CFBundleIdentifier': 'com.unixnu.piano-monitor', 'CFBundleExecutable': 'PianoMonitor',
-            'CFBundlePackageType': 'APPL', 'CFBundleVersion': name,
-        }))
-        for dest, data in jobs:
-            fixtures.write(app / dest.removeprefix(MONITOR + '/'), data)
-        subprocess.run(['codesign', '--sign', '-', '--force', app], check=True, timeout=30, capture_output=True)
-        return ('piano-monitor-app', True,
-                [(MONITOR + '/' + path.relative_to(app).as_posix(), f'{path.stat().st_mode & 0o777:04o}', path.read_bytes())
-                 for path in sorted(app.rglob('*')) if path.is_file()])
-
-    def probe_boot(self, root, uid=501):
-        output = subprocess.check_output([self.boot_probe, root, str(uid)], text=True, timeout=5)
-        return {name: (legacy == '1', disabled == '1')
-                for name, legacy, disabled in map(str.split, output.splitlines())}
-
-    def instrument(self, rig, *, btm=False, cuts=False):
+    def instrument(self, rig, *, cuts=False, btm=None):
         source = (HERE / 'install.sh').read_text()
         source = source.replace('[ -n "$R" ] || dscl', 'dscl')
         fixtures.write(rig.tmp / 'bin/dscl', '#!/bin/sh\nprintf "%s\\n" "owner 501" "other 502"\n', 0o755)
-        launchctl = rig.tmp / 'bin/launchctl'
-        source_ctl = launchctl.read_text().replace('  print)', '''
-  asuser) cat "$L/status.$2" ;;
-  disable) printf '%s\\n' "$2" | sed 's|^user/|gui/|' >> "$L/disabled" ;;
-  enable) awk -v path="gui/${2#user/}" '$0 != path' "$L/disabled" > "$L/disabled.next"
-    mv "$L/disabled.next" "$L/disabled" ;;
-  print)''')
-        launchctl.write_text(source_ctl)
-        if btm:
-            source = source.replace('if [ -z "$R" ]; then btm=$(startup_btm)', 'if true; then btm=$(startup_btm)')
-            source = source.replace('[ -n "$startup_paths" ] && [ -z "$R" ]; then\n  startup_check_btm',
-                                    '[ -n "$startup_paths" ]; then\n  startup_check_btm')
+        if btm is not None:
+            source = source.replace('[ -z "$R" ] && ! reboot_pending; then\n  startup_check_btm', 'true; then\n  startup_check_btm')
             fixtures.write(rig.tmp / 'bin/sfltool', '#!/bin/sh\ncat "$LAUNCHD/btm"\n', 0o755)
+            (rig.tmp / 'launchd/btm').write_text(btm)
         if cuts:
-            source = source.replace("trap '' HUP", "trap '' HUP\n" + CUTPOINTS)
-            source = source.replace('sync-volume "$1"; }', 'sync-volume "$1" && checkpoint "sync $1"; }')
-            source = source.replace('exchange "$startup_monitor" "$R$MONITOR_APP" || return 1',
-                                    'exchange "$startup_monitor" "$R$MONITOR_APP" || return 1\n'
-                                    '    checkpoint "exchange $MONITOR_APP"')
+            source = source.replace("trap '' HUP", "trap '' HUP\n" + CUTPOINTS, 1)
+            marker = '"$STATE/sync-barrier"\n}'
+            self.assertEqual(source.count(marker), 1)
+            source = source.replace(marker, '"$STATE/sync-barrier" && checkpoint sync\n}')
         return fixtures.write(rig.tmp / 'instrumented-install.sh', source, 0o755)
 
-    def test_shared_binary_update_restarts_all_active_domains_and_retries(self):
-        rig = fixtures.Rig(self.tmp / 'shared-update', '/bin/sh')
-        installer = self.instrument(rig)
-        (rig.tmp / 'launchd/loaded').write_text('gui/0\ngui/501\ngui/502\n')
-        rig.files(self.new_units())
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        targets = {'system/com.unixnu.piano-system-support', 'gui/0/com.unixnu.piano-loginwindow-support',
-                   'gui/501/com.unixnu.piano-session-support', 'gui/502/com.unixnu.piano-session-support'}
-        self.assertTrue(targets <= rig.loaded())
-        # Change only the shared Mach-O and inject one failed restart.
-        new_source = rig.tmp / 'updated.c'
-        new_source.write_text(f'#include "{SUPPORT / "PianoSupport.c"}"\n'
-                              '__attribute__((used)) static const char revision[] = "updated fixture";\n')
-        new_binary = rig.tmp / 'PianoSupport'
-        compile_program(new_source, new_binary)
-        self.assertNotEqual(new_binary.read_bytes(), self.binary)
-        rig.files(self.new_units(new_binary.read_bytes()))
-        launchctl = rig.tmp / 'bin/launchctl'
-        original = launchctl.read_text()
-        launchctl.write_text(original.replace('  kickstart) ', '''  kickstart)
-    [ "$3" != gui/502/com.unixnu.piano-session-support ] || exit 5
-    '''))
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 1, log)
-        self.assertTrue(rig.root(STATE + '/startup-restart').exists())
-        launchctl.write_text(original)
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        self.assertEqual({call.removeprefix('kickstart -k ') for call in rig.calls if call.startswith('kickstart -k ')},
-                         targets)
-        self.assertFalse(any(call.startswith('kill SIGUSR1 ') for call in rig.calls))
-        self.assertFalse(rig.root(STATE + '/startup-restart').exists())
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        self.assertFalse(any(call.startswith('kickstart ') for call in rig.calls))
+    def stages(self):
+        """The 92k file list of every launchd definition, the supervisor and its catalog, and the view stage of this kit."""
+        helpers = {'piano-boot-quiet': [('/usr/local/libexec/piano-boot-quiet.sh', '0755', b'#!/bin/sh\nexit 0\n')],
+                   'piano-swap-vm': [('/usr/local/libexec/piano-swap-vm', '0755', b'#!/bin/sh\nexit 0\n')]}
+        shell = [('pianousb-shell', True, [(USB_SHELL, '0644', base_file('tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist'))])]
+        bt_data = base_file('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist')
+        old = {}
+        for unit in self.base['unit']:
+            for f in unit.get('file', []):
+                dest = f['dest']
+                if dest == USB_SHELL or not dest.startswith(tuple(d + '/' for d in LIBRARY_DIRS)):
+                    if dest not in (BINARY, CATALOG):
+                        continue
+                data = self.binary.read_bytes() if dest == BINARY else base_file(f['source'])
+                old.setdefault(unit['name'], []).append((dest, f.get('mode', '0644'), data))
+        old.setdefault('piano-bluetooth-path1', []).append((stage.BT_LEGACY_JOB, '0644', bt_data))
+        new = {}
+        for unit in self.plan['units']:
+            for f in unit['files']:
+                if stage.view_job(f['dest']):
+                    new.setdefault(unit['name'], []).append((f['dest'], '0644', (ROOT / f['sources'][0]).read_bytes()))
+        new.setdefault('piano-bluetooth-path1', []).append((stage.BT_VIEW_JOB, '0644', bt_data))
+        for name, files in helpers.items():
+            old.setdefault(name, []).extend(files)
+            new.setdefault(name, []).extend(files)
+        return ([*shell, *((n, True, f) for n, f in sorted(old.items()))],
+                [*shell, *((n, True, f) for n, f in sorted(new.items()))])
 
-    def test_interrupted_upgrade_and_rollback_boot_and_resume_at_each_cut(self):
-        jobs = self.full_legacy_jobs()
-        tasks = self.inventory()
-        old_jobs = {label: jobs[label] for label in set(tasks) | OBSOLETE}
-        old_monitor = self.monitor_unit('1', [(path, data) for _, path, data in old_jobs.values()
-                                              if path.startswith(MONITOR + '/')])
-        new_monitor = self.monitor_unit('2', [])
-        policy_helpers = {
-            'piano-boot-quiet': [('/usr/local/libexec/piano-boot-quiet.sh', '0755', b'#!/bin/sh\nexit 0\n')],
-            'piano-swap-vm': [('/usr/local/libexec/piano-swap-vm', '0755', b'#!/bin/sh\nexit 0\n')],
-        }
-        old_units = [old_monitor] + [(unit, True, [(path, '0644', data), *policy_helpers.get(unit, [])])
-                                     for unit, path, data in sorted(old_jobs.values())
-                                     if not path.startswith(MONITOR + '/')]
-        new_units = [new_monitor, *self.new_units(), *((unit, True, files) for unit, files in policy_helpers.items())]
+    def probe_boot(self, root, uid=501):
+        output = subprocess.check_output([self.boot_probe, root, str(uid)], text=True, timeout=5)
+        return {name: legacy == '1' for name, legacy, _ in map(str.split, output.splitlines())}
+
+    def runners(self, root):
+        """The boot after a cut: launchd's view scan first, then /Library (one job per label and domain), then the 92k
+        supervisor, which starts when its plist and program are both there and yields every task whose /Library plist exists."""
+        count = Counter()
+        for directory in (*VIEW_DIRS, *LIBRARY_DIRS):
+            path = root / directory.lstrip('/')
+            labels = set()
+            for plist in sorted(path.glob('*.plist')) if path.is_dir() else ():
+                label = plistlib.loads(plist.read_bytes())['Label']
+                self.assertEqual(label, plist.stem)
+                labels.add(label)
+            for label in labels - SUPERVISORS:
+                count[label] = 1   # a second definition of a loaded label is refused
+        owned = self.probe_boot(root)
+        for label, (scope, *_) in self.tasks.items():
+            supervisor = (root / SUPERVISOR_PLISTS[scope].lstrip('/')).is_file() and (root / BINARY.lstrip('/')).is_file()
+            if supervisor and not owned[label]:
+                count[label] += 1
+        return count
+
+    def check_boot(self, root, final=None):
+        count = self.runners(root)
+        expected = set(self.tasks) | set(EXCEPTIONS) - {'com.unixnu.piano-osk-watch', 'com.unixnu.piano-passd-policy'} | {BLUETOOTH}
+        for label in sorted(expected):
+            self.assertEqual(count[label], 1, f'{label}: {count[label]} runners')
+        self.assertTrue(all(count[label] == 1 for label in NETWORK))
+        if final == 'view':
+            self.assertFalse([p for d in LIBRARY_DIRS for p in (root / d.lstrip('/')).glob('com.unixnu.piano*')
+                              if p.name != Path(USB_SHELL).name])
+            self.assertFalse((root / BINARY.lstrip('/')).exists())
+        elif final == '92k':
+            self.assertFalse([p for d in VIEW_DIRS for p in (root / d.lstrip('/')).glob('*')])
+            self.assertTrue(all((root / p.lstrip('/')).is_file() for p in SUPERVISOR_PLISTS.values()))
+
+    def installed(self, rig, units):
+        for _, _, files in units:
+            for dest, _, data in files:
+                self.assertEqual(rig.root(dest).read_bytes(), data, dest)
+
+    def test_upgrade_and_rollback_keep_one_runner_per_task_at_every_cut(self):
+        old_units, new_units = self.stages()
         rig = fixtures.Rig(self.tmp / 'cuts', '/bin/sh')
         installer = self.instrument(rig, cuts=True)
-        loaded_domains = rig.tmp / 'launchd/loaded'
-        loaded_domains.write_text('gui/0\ngui/501\n')
-        (rig.tmp / 'launchd/status.501').write_text(''.join(f'{name}.plist status=1\n' for name in tasks))
+        (rig.tmp / 'launchd/loaded').write_text('gui/0\ngui/501\n')
         old_stage = rig.files(old_units)
-        rc, log = rig.run('--live', installer)
+        rc, log = rig.run('--live', installer)   # the installed 92k layout
         self.assertEqual(rc, 0, log)
-        for label, (scope, *_) in tasks.items():
-            if scope == 'aqua':
-                with loaded_domains.open('a') as stream:
-                    print(f'gui/501/{label}', file=stream)
+        self.installed(rig, old_units)
+        self.check_boot(rig.root('/'), '92k')
+        shell = rig.root(USB_SHELL).read_bytes()
         new_stage = rig.files(new_units)
-        definitions = {'system': '/Library/LaunchDaemons/com.unixnu.piano-system-support.plist',
-                       'aqua': '/Library/LaunchAgents/com.unixnu.piano-session-support.plist',
-                       'loginwindow': '/Library/LaunchAgents/com.unixnu.piano-loginwindow-support.plist'}
-
-        def check_boot(root, final=None):
-            bundle = root / MONITOR.lstrip('/')
-            subprocess.run(['codesign', '--verify', '--strict', bundle], check=True, timeout=20, capture_output=True)
-            probe = self.probe_boot(root)
-            for label, (scope, *_) in tasks.items():
-                _, path, _ = jobs[label]
-                legacy = (root / path.lstrip('/')).is_file()
-                self.assertEqual(probe[label], (legacy, False), label)
-                # launchd can see the supervisor only when both the
-                # definition and shared executable are present.
-                supervisor = ((root / definitions[scope].lstrip('/')).is_file()
-                              and (root / BINARY.lstrip('/')).is_file()
-                              and not probe[label][0])
-                self.assertEqual(legacy + supervisor, 1, label)
-                if final is not None:
-                    self.assertEqual(legacy, final, label)
 
         def restore(snapshot):
             for name in ('root', 'launchd'):
@@ -478,51 +435,89 @@ static const struct Task tasks[] = {{
                 shutil.copytree(snapshot / name, rig.tmp / name, symlinks=True)
 
         counts = {}
-        for direction, stage_tree, expect_legacy in (('upgrade', new_stage, False), ('rollback', old_stage, True)):
+        for direction, tree, units, final in (('upgrade', new_stage, new_units, 'view'),
+                                              ('rollback', old_stage, old_units, '92k')):
             with self.subTest(direction=direction):
                 start = self.tmp / f'{direction}-start'
                 for name in ('root', 'launchd'):
                     shutil.copytree(rig.tmp / name, start / name, symlinks=True)
                 cuts = self.tmp / f'{direction}-cuts'
                 cuts.mkdir()
-                stage.sync_tree(rig.tmp / 'stage', stage_tree)
+                stage.sync_tree(rig.tmp / 'stage', tree)
                 rig.env['CUTS'] = str(cuts)
                 rc, log = rig.run('--live', installer)
+                del rig.env['CUTS']
                 self.assertEqual(rc, 0, log)
-                check_boot(rig.root('/'), expect_legacy)
+                self.assertIn(f'startup hand-over ({direction}): complete; reboot to start the new layout', log)
+                # The running boot is left alone: no job of ours is loaded, unloaded or restarted.
+                self.assertFalse([c for c in rig.calls if c.split()[0] in ('bootstrap', 'bootout', 'kickstart', 'kill')
+                                  and 'com.unixnu.piano' in c], rig.calls)
+                self.installed(rig, units)
+                self.check_boot(rig.root('/'), final)
+                self.assertEqual(rig.root(USB_SHELL).read_bytes(), shell)
+                rc, log = rig.run('--check', installer)
+                self.assertEqual(rc, 0, log)
                 result = self.tmp / f'{direction}-result'
                 for name in ('root', 'launchd'):
                     shutil.copytree(rig.tmp / name, result / name, symlinks=True)
                 steps = (cuts / 'steps').read_text().splitlines()
                 counts[direction] = len(steps)
-                self.assertIn(f'exchange {MONITOR}', steps)
-                self.assertTrue(any(step.startswith('bootout ') for step in steps))
-                del rig.env['CUTS']
-                # The trace freezes the filesystem and mock launchd state at
-                # each publication, journal, stop, restart, and sync boundary.
+                self.assertTrue(any('/startup-retired/' in step for step in steps))
                 for index, step in enumerate(steps, 1):
                     with self.subTest(cut=index, step=step.removeprefix(str(rig.root('/')))):
                         snapshot = cuts / str(index)
-                        check_boot(snapshot / 'root')
+                        self.check_boot(snapshot / 'root')
                         restore(snapshot)
                         rc, log = rig.run('--live', installer)
                         self.assertEqual(rc, 0, log)
-                        check_boot(rig.root('/'), expect_legacy)
-                # Also kill the actual installer at the app exchange and
-                # rerun against the files and launchd state it left behind.
+                        self.installed(rig, units)
+                        self.check_boot(rig.root('/'), final)
+                # Kill the real installer at its first retirement and resume from what it left.
                 restore(start)
                 killed = self.tmp / f'{direction}-killed'
                 killed.mkdir()
-                rig.env.update(CUTS=str(killed), CUT_AT=str(steps.index(f'exchange {MONITOR}') + 1))
+                first = next(i for i, step in enumerate(steps, 1) if '/startup-retired/' in step)
+                rig.env.update(CUTS=str(killed), CUT_AT=str(first))
                 rc, log = rig.run('--live', installer)
-                self.assertEqual(rc, -signal.SIGKILL, log)
                 del rig.env['CUTS'], rig.env['CUT_AT']
-                check_boot(rig.root('/'))
+                self.assertEqual(rc, -signal.SIGKILL, log)
+                self.check_boot(rig.root('/'))
                 rc, log = rig.run('--live', installer)
                 self.assertEqual(rc, 0, log)
-                check_boot(rig.root('/'), expect_legacy)
+                self.check_boot(rig.root('/'), final)
                 restore(result)
-        print(f'startup interruption cuts: {counts["upgrade"]} upgrade + {counts["rollback"]} rollback, 2 actual SIGKILLs')
+        # Again forward after the rollback: the earlier retirements stay, under dated names.
+        stage.sync_tree(rig.tmp / 'stage', new_stage)
+        rc, log = rig.run('--live', installer)
+        self.assertEqual(rc, 0, log)
+        self.check_boot(rig.root('/'), 'view')
+        retired = rig.root(STATE + '/startup-retired')
+        self.assertTrue(list(retired.glob('Library/LaunchDaemons/com.unixnu.piano-system-support.plist.*')))
+        print(f'startup hand-over cuts: {counts["upgrade"]} upgrade + {counts["rollback"]} rollback, 2 actual SIGKILLs')
+
+    def test_check_reports_a_leftover_definition_and_login_items_records(self):
+        _, new_units = self.stages()
+        allowed = self.btm_dump([(0, 'com.unixnu.pianousb-shell', 'daemon', True),
+                                 (501, 'com.unixnu.piano-monitor', 'app', True),
+                                 (501, 'com.unixnu.piano-osk-watch', 'bundled', False)])
+        rig = fixtures.Rig(self.tmp / 'check', '/bin/sh')
+        installer = self.instrument(rig, btm=allowed)
+        rig.files(new_units)
+        rc, log = rig.run('--live', installer)
+        self.assertEqual(rc, 0, log)
+        rc, log = rig.run('--check', installer)
+        self.assertEqual(rc, 0, log)
+        (rig.tmp / 'launchd/btm').write_text(self.btm_dump([(0, 'com.unixnu.pianousb-shell', 'daemon', True),
+                                                             (0, 'com.unixnu.piano-wifi-join', 'daemon', True)]))
+        rc, log = rig.run('--check', installer)
+        self.assertEqual(rc, 1, log)
+        self.assertIn('Login Items record com.unixnu.piano-wifi-join (daemon', log)
+        (rig.tmp / 'launchd/btm').write_text(allowed)
+        stray = rig.root('/Library/LaunchDaemons/com.unixnu.piano-keepawake.plist')
+        fixtures.write(stray, rig.root(f'{VIEW_DAEMONS}/com.unixnu.piano-keepawake.plist').read_bytes())
+        rc, log = rig.run('--check', installer)
+        self.assertEqual(rc, 1, log)
+        self.assertIn('legacy startup definition still present', log)
 
     @staticmethod
     def btm_dump(records):
@@ -535,249 +530,14 @@ static const struct Task tasks[] = {{
             for index, (label, kind, allowed) in enumerate(rows, 1):
                 item_type, value = {'daemon': ('legacy daemon', '16'), 'loose': ('legacy agent', '8'),
                                     'bundled': ('agent', '8'), 'app': ('app', '2')}[kind]
-                disposition = 'enabled, allowed, notified' if allowed else 'enabled, disallowed, notified'
+                disposition = 'enabled, allowed, notified' if allowed else 'disabled, allowed, notified'
+                url = (f'file:///Applications/PianoMonitor.app/Contents/Library/LaunchAgents/{label}.plist'
+                       if kind == 'bundled' else f'file:///Library/LaunchDaemons/{label}.plist')
                 dump.extend((f' #{index}:', f'    Type: {item_type} (0x{int(value):02x})',
-                             f'    Disposition: [{disposition}]', f'    Identifier: {value}.{label}',
-                             '    Developer Name: (null)', '    Unknown Future Field: ignored'))
+                             f'    Identifier: {value}.{label}', f'    URL: {url}',
+                             f'    Disposition: [{disposition}] (0x0)'))
         return '\n'.join(dump) + '\n'
-
-    def test_migrated_disable_and_approval_are_per_domain_and_survive_rollback(self):
-        rig = fixtures.Rig(self.tmp / 'choices', '/bin/sh')
-        installer = self.instrument(rig, btm=True)
-        launchd = rig.tmp / 'launchd'
-        (launchd / 'loaded').write_text('gui/0\ngui/501\n')
-        (launchd / 'disabled').write_text('system/com.unixnu.piano-battery-saver\n'
-                                         'gui/0/com.unixnu.piano-rotated-loginwindow\n')
-        camera = 'com.unixnu.piano-camera-default'
-        wallpaper = 'com.unixnu.piano-aerial-idle-still'
-        slim = 'com.unixnu.piano-slim-session'
-        front = 'com.unixnu.piano-login-front'
-        original_status = (f'{camera}.plist status=2\n{wallpaper}.plist status=0\n'
-                           f'{slim}.plist status=1\n{front}.plist status=2\n')
-        (launchd / 'status.501').write_text(original_status)
-        (launchd / 'btm').write_text(self.btm_dump([
-            (501, camera, 'bundled', False),
-            (502, camera, 'bundled', True),
-            (502, wallpaper, 'bundled', True),
-        ]))
-        jobs = self.full_legacy_jobs()
-        old_app = self.monitor_unit('3', [(jobs[label][1], jobs[label][2]) for label in (camera, wallpaper, slim, front)])
-        new_app = self.monitor_unit('4', [])
-        startup_daemons = ('com.unixnu.piano-battery-saver', 'com.unixnu.piano-rotated-loginwindow')
-        old_units = [old_app] + [(unit, True, [(dest, '0644', data)]) for unit, dest, data in
-                                 (jobs[label] for label in startup_daemons)]
-        old_stage = rig.files(old_units)
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        rig.files([new_app, *self.new_units()])
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        policy = rig.root(MIGRATED).read_text().splitlines()
-        self.assertIn(f'gui/501 {camera} pending', policy)
-        self.assertIn(f'gui/501 {wallpaper} unregistered', policy)
-        self.assertIn(f'gui/502 {camera} enabled', policy)
-        self.assertIn(f'gui/502 {slim} unregistered', policy)
-        expected = set(startup_daemons)
-        self.assertEqual({label for label, (legacy, off) in self.probe_boot(rig.root('/'), 501).items() if off},
-                         expected | {camera, wallpaper, front})
-        self.assertEqual({label for label, (legacy, off) in self.probe_boot(rig.root('/'), 502).items() if off},
-                         expected | {slim, front})
-        self.assertEqual({label for label, (legacy, off) in self.probe_boot(rig.root('/'), 503).items() if off}, expected)
-        # Reapplying the layer must never resample the new app as the old one.
-        (launchd / 'status.501').write_text('main status=1\n')
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        self.assertEqual(rig.root(MIGRATED).read_text().splitlines(), policy)
-        stage.sync_tree(rig.tmp / 'stage', old_stage)
-        (launchd / 'status.501').write_text(original_status)
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        self.assertFalse(rig.root(MIGRATED).exists())
-        self.assertEqual(set((launchd / 'disabled').read_text().splitlines()), {
-            'system/com.unixnu.piano-battery-saver', 'gui/0/com.unixnu.piano-rotated-loginwindow',
-            f'gui/501/{wallpaper}', f'gui/502/{slim}', f'gui/502/{front}',
-        })
-        self.assertIn(f'disable user/501/{front}', rig.calls)
-        self.assertIn(f'enable user/501/{front}', rig.calls)
-        self.assertTrue(all(self.probe_boot(rig.root('/'))[label] == (True, False)
-                            for label in (*startup_daemons, camera, wallpaper, slim, front)))
-
-    def test_installed_login_items_check_compares_step87_profile_to_real_records(self):
-        rig = fixtures.Rig(self.tmp / 'btm-check', '/bin/sh')
-        installer = self.instrument(rig, btm=True)
-        launchd = rig.tmp / 'launchd'
-        (launchd / 'loaded').write_text('gui/0\ngui/501\n')
-        (launchd / 'status.501').write_text('main status=1\n')
-        old = self.full_legacy_jobs()
-        bt = 'com.unixnu.piano-bluetooth-path1'
-        old[bt] = (bt, f'/Library/LaunchDaemons/{bt}.plist',
-                   base_file(f'tooling/native/piano-bluetooth/{bt}.plist'))
-        unit, _, files = self.monitor_unit('5', [(old[label][1], old[label][2]) for label in EXCEPTIONS
-                                               if old[label][1].startswith(MONITOR + '/')])
-        units = [(unit, False, files), *self.new_units()]
-        units += [(unit.removeprefix('com.unixnu.'), True, [(path, '0644', data)])
-                  for label, (unit, path, data) in sorted(old.items())
-                  if label in EXCEPTIONS and not path.startswith(MONITOR + '/')]
-        rig.files(units)
-        rc, log = rig.run('--live', installer)
-        self.assertEqual(rc, 0, log)
-        outside = [(501, 'com.unixnu.pianosnap', 'loose', True), (501, 'com.unixnu.piano-monitor', 'app', True)]
-        old_daemons = [(-2, label, 'daemon', True) for label, (_, dest, _) in old.items()
-                       if dest.startswith('/Library/LaunchDaemons/')]
-        old_agents = [(uid, label, 'loose', True) for label, (_, dest, _) in old.items()
-                      if dest.startswith('/Library/LaunchAgents/') for uid in (-2, 501)]
-        self.assertEqual(len(old_daemons + old_agents + outside), 34)
-        (launchd / 'btm').write_text(self.btm_dump(old_daemons + old_agents + outside))
-        rc, log = rig.run('--check', installer)
-        self.assertEqual(rc, 1, log)
-        self.assertIn('retired record com.unixnu.piano-airplay-420', log)
-        self.assertIn('missing com.unixnu.piano-system-support (daemon)', log)
-        new_records = ([row for row in old_daemons + old_agents if row[1] in EXCEPTIONS] + outside
-                       + [(-2, 'com.unixnu.piano-system-support', 'daemon', True)]
-                       + [(uid, label, 'loose', True) for uid in (-2, 501)
-                          for label in sorted(SUPERVISORS - {'com.unixnu.piano-system-support'})])
-        self.assertEqual(len(new_records), 14)
-        (launchd / 'btm').write_text(self.btm_dump(new_records))
-        rc, log = rig.run('--check', installer)
-        self.assertEqual(rc, 0, log)
-        # Embedded exceptions are allowed in addition to the captured profile.
-        extra = [(501, 'com.unixnu.piano-osk-watch', 'bundled', True),
-                 (501, 'com.unixnu.piano-passd-policy', 'bundled', False)]
-        (launchd / 'btm').write_text(self.btm_dump(new_records + extra))
-        self.assertEqual(rig.run('--check', installer)[0], 0)
-        removed = [row for row in new_records if row[1] != 'com.unixnu.piano-monitor']
-        (launchd / 'btm').write_text(self.btm_dump(removed + [removed[0]]))
-        rc, log = rig.run('--check', installer)
-        self.assertEqual(rc, 1, log)
-        self.assertIn('duplicate record', log)
-        self.assertIn('missing PianoMonitor app in UID 501', log)
-
-    def test_upgrade_uninstall_and_rollback(self):
-        rig = fixtures.Rig(self.tmp / 'transition', '/bin/sh')
-        old_units = self.old_units()
-        old = rig.files(old_units)
-        # As launchd does, print each job's definition path.
-        launchctl = rig.tmp / 'bin/launchctl'
-        ctl = launchctl.read_text().replace('  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;', '''
-  print) grep -qxF "$2" "$L/loaded" || exit 113
-    if [ -f "$L/paths/$2" ]; then printf '\\tpath = %s\\n' "$(cat "$L/paths/$2")"; fi ;;''')
-        ctl = ctl.replace('    echo "$2/$label" >> "$L/loaded" ;;', '''
-    mkdir -p "$L/paths/$2"
-    printf '%s\\n' "${3#"$PIANO_USERLAND_ROOT"}" > "$L/paths/$2/$label"
-    echo "$2/$label" >> "$L/loaded" ;;''')
-        launchctl.write_text(ctl)
-        loaded_domain = rig.tmp / 'launchd/loaded'
-        loaded_domain.write_text('gui/0\n')
-        rc, log = rig.run()
-        self.assertEqual(rc, 0, log)
-        by_label = {Path(dest).stem: dest for _, _, files in old_units for dest, _, _ in files}
-        old_loose = 'com.unixnu.piano-rotated'
-        loose = '/Library/LaunchAgents/' + old_loose + '.plist'
-        loose_data = base_file('package/PianoAuto/daemon/' + old_loose + '.plist')
-        fixtures.write(rig.root(loose), loose_data)
-        with loaded_domain.open('a') as stream:
-            print(f'gui/{rig.uid}/{old_loose}', file=stream)
-            print('system/com.unixnu.piano-camera-grab', file=stream)
-        old_camera = '/Library/LaunchDaemons/com.unixnu.piano-camera-grab.plist'
-        for job, path in ((f'gui/{rig.uid}/{old_loose}', loose), ('system/com.unixnu.piano-camera-grab', old_camera)):
-            fixtures.write(rig.tmp / 'launchd/paths' / job, path + '\n')
-        fixtures.write(rig.root(old_camera), base_file('tooling/native/piano-camera-grab/' + Path(old_camera).name))
-
-        rig.files(self.new_units())
-        rc, log = rig.run('--live')
-        self.assertEqual(rc, 0, log)
-        first_bootstrap = next(i for i, call in enumerate(rig.calls) if call.startswith('bootstrap '))
-        for domain, label in (('system', FIRST_LOGIN), (f'gui/{rig.uid}', old_loose),
-                              ('system', 'com.unixnu.piano-camera-grab'),
-                              ('gui/0', 'com.unixnu.piano-rotated-loginwindow')):
-            self.assertIn(f'bootout {domain}/{label}', rig.calls[:first_bootstrap])
-        self.assertFalse(any(rig.root(p).exists() for p in [loose, old_camera, *by_label.values()]))
-        self.assertTrue(SUPERVISORS <= {path.split('/')[-1] for path in rig.loaded()})
-        rc, log = rig.run('--check')
-        self.assertEqual(rc, 0, log)
-        rc, log = rig.run('--live')
-        self.assertEqual(rc, 0, log)
-        self.assertFalse(any(call.startswith('bootout ') for call in rig.calls))
-
-        stage.sync_tree(rig.tmp / 'stage', old)
-        rc, log = rig.run('--live')
-        self.assertEqual(rc, 0, log)
-        self.assertFalse(SUPERVISORS & {path.split('/')[-1] for path in rig.loaded()})
-        self.assertTrue({FIRST_LOGIN, old_loose} <= {path.split('/')[-1] for path in rig.loaded()})
-        self.assertEqual(rig.root(loose).read_bytes(), loose_data)
-        for _, _, files in old_units:
-            for dest, _, data in files:
-                self.assertEqual(rig.root(dest).read_bytes(), data)
-
-        rig.files(self.new_units())
-        self.assertEqual(rig.run('--live')[0], 0)
-        rig.files([])
-        rc, log = rig.run('--live')
-        self.assertEqual(rc, 0, log)
-        self.assertFalse(rig.root(BINARY).exists())
-        self.assertFalse(rig.root(loose).exists())
-        self.assertFalse(SUPERVISORS & {path.split('/')[-1] for path in rig.loaded()})
-
-    def test_fresh_install_has_three_scopes(self):
-        rig = fixtures.Rig(self.tmp / 'fresh', '/bin/sh')
-        (rig.tmp / 'launchd/loaded').write_text('gui/0\n')
-        rig.files(self.new_units())
-        rc, log = rig.run('--boot')
-        self.assertEqual(rc, 0, log)
-        self.assertEqual(rig.loaded() - {'gui/0'},
-                         {'system/com.unixnu.piano-system-support', f'gui/{rig.uid}/com.unixnu.piano-session-support',
-                          'gui/0/com.unixnu.piano-loginwindow-support'})
-
-    def test_carry_prunes_exact_historical_jobs(self):
-        rig = fixtures.Rig(self.tmp / 'carry', '/bin/sh')
-        old = '/Library/LaunchAgents/com.unixnu.piano-rotated.plist'
-        extra = '/usr/local/libexec/piano-other'
-        bundled = stage.AGENT_DIR + 'com.unixnu.piano-slim-session.plist'
-        rig.files([
-            ('pad-install', True, [(old, '0644', base_file('package/PianoAuto/daemon/com.unixnu.piano-rotated.plist')),
-                                   (extra, '0755', b'old addon')]),
-            ('piano-slim-session', True, [(bundled, '0644', base_file('tooling/native/piano-monitor-app/LaunchAgents/' +
-                                                                   Path(bundled).name))]),
-        ])
-        args = SimpleNamespace(carry=rig.tmp / 'stage', carry_unit=['pad-install'], carry_dest=[old],
-                               drop=[], carry_file=[], no_carry=False)
-        files, report = stage.carry_units(args, dict(self.plan, addons=[]), [])
-        self.assertEqual({f['dest']: data for f, data in files}, {extra: b'old addon'})
-        self.assertEqual(set(report['retired_startup_jobs']), {old, bundled})
-        self.assertEqual(report['dropped'], ['piano-slim-session'])
-
-    def test_failed_legacy_bootout_keeps_definitions_and_can_retry(self):
-        rig = fixtures.Rig(self.tmp / 'retry-install', '/bin/sh')
-        label = 'com.unixnu.piano-airplay-420'
-        legacy = f'/Library/LaunchDaemons/{label}.plist'
-        data = base_file(f'tooling/userland/{label}.plist')
-        rig.files([('piano-airplay-420', True, [(legacy, '0644', data)])])
-        self.assertEqual(rig.run('--boot')[0], 0)
-        launcher = rig.tmp / 'bin/launchctl'
-        original = launcher.read_text()
-        launch_error = f'''
-if [ "$1" = print ] && [ "$2" = system/{label} ]; then
-    echo "launchd query failed" >&2
-    exit 5
-fi
-'''
-        launcher.write_text(original.replace('L=$LAUNCHD', launch_error + 'L=$LAUNCHD'))
-        rig.files(self.new_units())
-        rc, output = rig.run('--live')
-        self.assertEqual(rc, 1, output)
-        self.assertIn('startup job retirement incomplete', output)
-        self.assertEqual(rig.root(legacy).read_bytes(), data)
-        for _, _, files in self.new_units():
-            for path, _, _ in files:
-                if path.endswith('.plist'):
-                    self.assertFalse(rig.root(path).exists(), path)
-        launcher.write_text(original)
-        rc, output = rig.run('--live')
-        self.assertEqual(rc, 0, output)
-        self.assertFalse(rig.root(legacy).exists())
-        self.assertEqual(SUPERVISORS - {'com.unixnu.piano-loginwindow-support'},
-                         {name.split('/')[-1] for name in rig.loaded()})
 
 
 if __name__ == '__main__':
-    unittest.main()
+    unittest.main(verbosity=2)

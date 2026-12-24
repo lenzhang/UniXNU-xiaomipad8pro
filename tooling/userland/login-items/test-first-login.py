@@ -14,13 +14,14 @@ WORKER = HERE / 'piano-first-login.sh'
 AGENT = 'com.unixnu.piano-camera-default.plist'
 BUNDLE = '/Applications/PianoMonitor.app'
 MONITOR = BUNDLE + '/Contents/MacOS/PianoMonitor'
-# What --queue writes for uid 501: the on bundled agents, then the menu-bar app.
-PROFILE = f'{AGENT}\nmain\n'
+# What --queue writes for uid 501: the menu-bar app only. An agent sealed in the bundle is never a login item, even with its
+# manifest row on (its task runs as a launchd job from the App-cryptex view, docs/startup-jobs.md).
+PROFILE = 'main\n'
 MANIFEST = ''.join(
     f'piano-monitor-app\tfile\t1\t0755\troot\twheel\t{"0" * 64}\tfiles/piano-monitor-app/{name}\t{dest}\t-\n'
     for name, dest in (('PianoMonitor', MONITOR), (AGENT, BUNDLE + '/Contents/Library/LaunchAgents/' + AGENT)))
-MAIN_ONLY = MANIFEST.replace(f'\t1\t0755\troot\twheel\t{"0" * 64}\tfiles/piano-monitor-app/{AGENT}\t',
-                             f'\t0\t0644\troot\twheel\t{"0" * 64}\tfiles/piano-monitor-app/{AGENT}\t')
+MAIN_OFF = MANIFEST.replace(f'\t1\t0755\troot\twheel\t{"0" * 64}\tfiles/piano-monitor-app/PianoMonitor\t',
+                            f'\t0\t0755\troot\twheel\t{"0" * 64}\tfiles/piano-monitor-app/PianoMonitor\t')
 SHELLS = ['/bin/sh'] + (['/bin/dash'] if os.path.exists('/bin/dash') else [])
 STATE = 'private/var/db/piano-userland/login-items'
 STAMP = r'failed \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ'
@@ -71,7 +72,7 @@ class FirstLogin(unittest.TestCase):
         write(tmp / 'launchd/exit-monitor', '0\n')
         write(tmp / 'launchd/exit-open', '0\n')
         write(tmp / 'manifest.tsv', MANIFEST)
-        write(tmp / 'main-only.tsv', MAIN_ONLY)
+        write(tmp / 'main-off.tsv', MAIN_OFF)
         write(tmp / 'root' / STATE / 'pending/501', PROFILE)
         self.root, self.launchd = tmp / 'root', tmp / 'launchd'
         self.env = {**os.environ, 'PATH': f'{tmp / "bin"}:{os.environ["PATH"]}', 'LAUNCHD': str(self.launchd),
@@ -122,7 +123,7 @@ class FirstLogin(unittest.TestCase):
                 self.parked('registration failed', 1)
                 # A partially registered account is still reverted by --revert.
                 self.assertEqual(self.entries('started'), ['501'])
-                configure = f'501 {MONITOR} --configure-login-items {AGENT} main'
+                configure = f'501 {MONITOR} --configure-login-items main'
                 self.assertEqual(self.calls(), [configure])
                 # The queue is empty: a second launchd activation makes no second attempt.
                 self.run_worker(shell, '--run')
@@ -130,7 +131,7 @@ class FirstLogin(unittest.TestCase):
                 # The installer waits for this exact line and treats any other --check failure as final.
                 proc = self.run_worker(shell, '--check', str(tmp / 'manifest.tsv'), status=1)
                 self.assertEqual(proc.stderr, 'piano-first-login: registration pending for uid 501\n')
-                proc = self.run_worker(shell, '--check', str(tmp / 'main-only.tsv'), status=1)
+                proc = self.run_worker(shell, '--check', str(tmp / 'main-off.tsv'), status=1)
                 self.assertEqual(proc.stderr, f'piano-first-login: stale profile: {self.root / STATE}/failed/501\n')
                 # What the next install or boot does: one new request replaces the parked one.
                 self.run_worker(shell, '--queue', str(tmp / 'manifest.tsv'))
@@ -161,7 +162,7 @@ class FirstLogin(unittest.TestCase):
                 self.exit_code('open', 1)
                 self.run_worker(shell, '--run')
                 self.parked('first open failed', 1)
-                self.assertEqual(self.calls(), [f'501 {MONITOR} --configure-login-items {AGENT} main',
+                self.assertEqual(self.calls(), [f'501 {MONITOR} --configure-login-items main',
                                                 f'501 /usr/bin/open -g {BUNDLE}'])
                 # The registration itself may have succeeded: --revert still unregisters and drops the note.
                 self.run_worker(shell, '--revert')
@@ -176,7 +177,7 @@ class FirstLogin(unittest.TestCase):
                 proc = self.run_worker(shell, '--run')
                 self.assertEqual((proc.stdout + proc.stderr), '')
                 self.assertEqual((self.root / STATE / 'done/501').read_text(), PROFILE)
-                self.assertEqual(self.calls(), [f'501 {MONITOR} --configure-login-items {AGENT} main',
+                self.assertEqual(self.calls(), [f'501 {MONITOR} --configure-login-items main',
                                                 f'501 /usr/bin/open -g {BUNDLE}', self.menu_query()])
                 for folder in ('pending', 'started', 'failed'):
                     self.assertEqual(self.entries(folder), [])
@@ -201,7 +202,7 @@ class FirstLogin(unittest.TestCase):
                 self.run_worker(shell, '--queue', str(tmp / 'new.tsv'))
                 self.run_worker(shell, '--run-live')
                 pattern = '(/System/Volumes/Data)?/Applications/PianoMonitor[.]app/Contents/MacOS/PianoMonitor( -psn_[0-9_]+)?'
-                cycle = [f'501 {MONITOR} --configure-login-items {AGENT} main',
+                cycle = [f'501 {MONITOR} --configure-login-items main',
                          f'501 /usr/bin/pkill -TERM -f -x -u 501 {pattern}',
                          f'501 /usr/bin/pgrep -q -f -x -u 501 {pattern}',
                          f'501 /usr/bin/open -g {BUNDLE}']
@@ -210,19 +211,15 @@ class FirstLogin(unittest.TestCase):
                 self.run_worker(shell, '--run-live')
                 self.assertEqual(self.calls(), cycle * 2 + [self.menu_query()])
 
-    def test_queue_accepts_a_plain_agent_for_a_bundled_job_the_manifest_turns_off(self):
-        # r5u9r 12-08 21:37: the installed lineage ships the nine Aqua jobs as /Library/LaunchAgents agents with their bundled
-        # copies off (legacy_agents.py); --queue refused "legacy job still present" because the r5u3 coexistence rule lived only
-        # in the packaging transform. An ON bundled job with a plain twin still fails.
+    def test_sealed_agents_are_never_login_items(self):
+        # The bundled agent's row is on and a plain /Library twin exists: neither makes it a login item any more.
         for shell in SHELLS:
             with self.subTest(shell=shell):
-                tmp = self.fixture(Path(shell).name + '-coexist')
+                tmp = self.fixture(Path(shell).name + '-sealed')
                 write(self.root / BUNDLE.lstrip('/') / 'Contents/Library/LaunchAgents' / AGENT, '<plist/>\n')
                 write(self.root / 'Library/LaunchAgents' / AGENT, '<plist/>\n')
-                self.run_worker(shell, '--queue', str(tmp / 'main-only.tsv'))
-                proc = self.run_worker(shell, '--queue', str(tmp / 'manifest.tsv'), status=1)
-                self.assertIn(f'legacy job still present: {AGENT}', proc.stderr)
-
+                self.run_worker(shell, '--queue', str(tmp / 'manifest.tsv'))
+                self.assertEqual((self.root / STATE / 'pending/501').read_text(), PROFILE)
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,11 +23,10 @@ RESTORE = 'com.unixnu.piano-coreimage-restore'
 # BTM1 analysis: the default-off apply agent and active restore agent share
 # one helper. This exception is for exactly these two labels and operations.
 CORE_IMAGE_PAIR = {(CORE_IMAGE, COMPAT, ('--apply',)), (CORE_IMAGE, RESTORE, ('--remove',))}
-SUPPORT_SCOPES = {
-    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-system-support', ('system',)),
-    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-session-support', ('aqua',)),
-    ('/usr/local/libexec/PianoSupport', 'com.unixnu.piano-loginwindow-support', ('loginwindow',)),
-}
+# Piano Monitor's two embedded agents stay in its seal byte for byte (the app's CDHash is the installed trust cache's) but are
+# never registered: their tasks run as the view jobs -aqua (docs/startup-jobs.md). Inert resources, not jobs.
+SEALED_AGENTS = {Path('tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist'),
+                 Path('tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist')}
 
 
 def checked_job(path, job):
@@ -81,8 +80,7 @@ def check_duplicates(jobs):
         if len(paths) > 1:
             raise ValueError(f'duplicate Label {label}: {", ".join(map(str, paths))}')
     for name, attributions in helpers.items():
-        if (len(attributions) > 1 and set(attributions) != CORE_IMAGE_PAIR
-                and not set(attributions) <= SUPPORT_SCOPES):
+        if len(attributions) > 1 and set(attributions) != CORE_IMAGE_PAIR:
             raise ValueError(f'duplicate helper attribution for {name}: {attributions}')
 
 
@@ -108,9 +106,11 @@ class ManifestAudit(unittest.TestCase):
                     plist_bytes[path] = data
         # The independent rotation development kit can still target a pre-SM install.
         standalone = Path('package/PianoAuto/daemon/com.unixnu.piano-rotated.plist')
-        aqua = Path('tooling/native/piano-monitor-app/LaunchAgents') / standalone.name
-        self.assertEqual(helper(standalone, jobs[standalone]), helper(aqua, jobs[aqua]))
-        check_duplicates({p: j for p, j in jobs.items() if p != standalone})
+        kit = {standalone, standalone.with_name('com.unixnu.piano-rotated-loginwindow.plist')}
+        for path in kit:
+            view = Path('tooling/userland/startup-jobs/LaunchAgents') / path.name
+            self.assertEqual(helper(path, jobs[path]), helper(view, jobs[view]))
+        check_duplicates({p: j for p, j in jobs.items() if p not in kit | SEALED_AGENTS})
 
         # Bluetooth ships as a pinned, opt-in runtime outside the TOML plans.
         bluetooth = Path('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist')
@@ -130,7 +130,7 @@ class ManifestAudit(unittest.TestCase):
         dests = {f['dest'] for unit in plan['units'] if not unit['planned'] for f in unit['files']}
         for unit in plan['units']:
             for f in unit['files']:
-                if f['kind'] == 'file' and not stage.BUNDLED_AGENT.fullmatch(f['dest']):
+                if f['kind'] == 'file' and not stage.BUNDLED_AGENT.fullmatch(f['dest']) and not stage.view_job(f['dest']):
                     continue
                 dest = PurePosixPath(f['dest'])
                 self.assertEqual(f['build'], 'copy', str(dest))
@@ -141,7 +141,9 @@ class ManifestAudit(unittest.TestCase):
                 if unit['planned']:
                     continue
                 sources[f['dest']] = source
-                if program in ('/bin/sh', '/bin/bash') and len(argv) > 1 and argv[1] in dests:
+                # A /Library job names its script for Login Items (stage.name_script); a view job keeps the Apple interpreter.
+                if (program in ('/bin/sh', '/bin/bash') and len(argv) > 1 and argv[1] in dests
+                        and not stage.view_job(f['dest'])):
                     job['ProgramArguments'] = argv[1:]
                 if job['Label'] in (COMPAT, RESTORE):
                     self.assertEqual(unit['default_on'], job['Label'] == RESTORE, str(dest))
@@ -163,11 +165,12 @@ class ManifestAudit(unittest.TestCase):
         with patch.object(stage, 'build_file', side_effect=read_fixture), patch.object(stage, 'soft_metal') as native:
             native.return_value.cdhash.return_value = bytes(20)
             built = stage.build_all(plan, None)
-        staged = {PurePosixPath(f['dest']): plistlib.loads(data) for f, data in built if f['kind'] != 'file' or stage.BUNDLED_AGENT.fullmatch(f['dest'])}
+        staged = {PurePosixPath(f['dest']): plistlib.loads(data) for f, data in built
+                  if f['kind'] != 'file' or stage.BUNDLED_AGENT.fullmatch(f['dest']) or stage.view_job(f['dest'])}
         self.assertEqual(staged.keys(), expected.keys())
         for dest, job in staged.items():
             self.assertEqual(job, expected[dest], str(dest))
-        check_duplicates(staged)
+        check_duplicates({d: j for d, j in staged.items() if Path(sources[str(d)]) not in SEALED_AGENTS} if sources else staged)
 
     def test_duplicate_guard(self):
         def job(label, argv, directory=''):

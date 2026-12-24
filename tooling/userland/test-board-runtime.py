@@ -14,8 +14,8 @@ import stage
 
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = 'macos-27.3-26C5035r'
-JOB = 'com.unixnu.piano-system-support'
-UNIT = 'piano-system-support'
+JOB = 'com.unixnu.piano-data-concurrent'   # board.toml launchd_job_environment: a view job (docs/startup-jobs.md)
+UNIT = 'piano-data-concurrent'
 MANIFEST = ROOT / 'configs/userland.toml'
 
 
@@ -62,7 +62,7 @@ class BoardRuntime(unittest.TestCase):
         self.assertEqual(plain.keys(), opted.keys())
         self.assertEqual({key for key in plain if plain[key] != opted[key]}, {job_path, 'manifest.tsv', 'SHA256SUMS'})
         job = plistlib.loads(opted[job_path][0])
-        self.assertEqual(job['EnvironmentVariables'], {'PIANO_DC_WAIT': '180'})
+        self.assertEqual(job['EnvironmentVariables'], {'PIANO_DATA_CONCURRENT_AT_BOOT': '1', 'PIANO_DC_WAIT': '180'})
         self.assertNotIn('Disabled', job)
         self.assertEqual(opted[job_path][1], 0o644)
         digest = hashlib.sha256(opted[job_path][0]).hexdigest().encode()
