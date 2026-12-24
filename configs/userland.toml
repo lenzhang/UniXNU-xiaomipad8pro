@@ -11,7 +11,10 @@
 # [[unit.file]]  one installed file:
 #   dest         its path on the tablet: /Library/LaunchDaemons/<Label>.plist, /Library/LaunchAgents/<Label>.plist (a launchd job,
 #                root:wheel 0644: launchd refuses any other), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
-#                /usr/local/share/piano/wallpaper/<name> (the still wallpaper's data files)
+#                /usr/local/share/piano/wallpaper/<name> (the still wallpaper's data files),
+#                @startup/LaunchDaemons/<Label>.plist and @startup/LaunchAgents/<Label>.plist (a startup job: launchd reads it at
+#                boot from the App-cryptex view, no Login Items row; root:wheel 0644; the installer never loads it live; agents
+#                name their LimitLoadToSessionType). Only the USB recovery shell keeps a /Library job (docs/startup-jobs.md).
 #   owner, mode  default "root:wheel"; mode in octal ("0755" programs and scripts, "0644" job files)
 #   build        "copy": `source` as it is
 #                "cc": xcrun clang for `arch` (arm64, or arm64e), macOS `min_os` (default 14.0), -O2 -Wall -Wextra -Werror, `cflags`,
@@ -22,7 +25,7 @@
 #   trust        a Mach-O's CDHash goes into the trust cache (default true; a script or plist has none)
 
 format = 1
-startup_job_root = "/private/var/ngpu/app-library"
+startup_job_root = "/private/var/ngpu/app-library"   # @startup/: kernel 0074's App-cryptex view source (docs/startup-jobs.md)
 desktop = true
 staging = "/private/var/piano/userland"
 

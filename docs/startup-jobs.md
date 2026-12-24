@@ -101,7 +101,67 @@ these paths and no staged `WatchPaths` or `StartInterval` definitions.
 The separate Login Items analysis was unavailable at inventory time. No
 placement choice relies on a system-volume listing or an Apple-private API.
 
-## Design
+## Design (2026-12-24): launchd system jobs from the App-cryptex view
+
+The Step 87 design below the inventory (one native supervisor, PianoSupport, in `/Library`) is replaced. Every Piano startup
+task is its own launchd job, and its plist lives in the App-cryptex view source of kernel patch 0074:
+
+- system jobs: `/private/var/ngpu/app-library/LaunchDaemons/<label>.plist` (24, plus the Bluetooth runtime's when installed);
+- session jobs: `/private/var/ngpu/app-library/LaunchAgents/<label>.plist` (10), each with `LimitLoadToSessionType` `Aqua`
+  or `LoginWindow`.
+
+launchd sees them as `/System/Cryptexes/App/System/Library/LaunchDaemons` (an entry of its one early system scan,
+`Bootstrap.Paths`) and `.../LaunchAgents` (in every user domain's path list, before `/Library/LaunchAgents`). Jobs from
+these paths are never handed to smd, so Background Task Management keeps no record of them: no Login Items row, no switch.
+launchd itself does what the supervisor did: RunAtLoad, LaunchOnlyOnce, KeepAlive (always or on failure), ThrottleInterval,
+StartInterval, WatchPaths, QueueDirectories, MachServices, environment and log paths, per job, with the 92k task table's
+values (`tooling/userland/test-startup-jobs.py` compares them to the 92k supervisor's own table, compiled from its source).
+
+Why it works before anything else of ours runs: `load_init_program` mounts Data and then the 0074 view (`sheng-gpu-addon=1`,
+which the installed Metal layout already needs) before it executes launchd, and the k27 union mount merges per directory, so
+Apple's ten App-cryptex agents stay visible beside ours. A job starts at launchd's system scan (seconds before smd hands over
+`/Library/LaunchDaemons`); each script keeps its own bounded, logged wait for what it needs (the Data volume, the USB
+network interface, airportd, the console user), so nothing waits with a bare sleep.
+
+- **Programs.** No new Mach-O. A script job names its Apple interpreter (`/bin/sh` or `/bin/bash`, the script's own `#!`); the
+  Mach-O jobs (rotation, keep-awake, power settings, the Wi-Fi tools, brightness, the camera default, Core Image restore) run
+  the binaries the installed kit already trusts, built from unchanged inputs (same CDHash; the test proves it per job).
+- **Piano Monitor** keeps exactly one login item: the menu-bar app's own Launch at login (it is a user-visible app). The two
+  agents sealed in its bundle (`osk-watch`, `passd-policy`) stay byte for byte (the app's CDHash and seal are unchanged) but
+  are never registered: `piano-first-login` asks only for `main`, so an earlier registration is undone. Their tasks run as
+  the view jobs `com.unixnu.piano-osk-watch-aqua` and `com.unixnu.piano-passd-policy-aqua`; new labels, because unregistering
+  the bundled agent boots out its label.
+- **Exceptions.** The USB recovery shell keeps its own legacy job, byte for byte, at
+  `/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist`: it must not depend on this mechanism. The seed's boot job
+  `org.droidvm.run.0` (and a desktop seed's `com.unixnu.piano-userland-bootstrap`) is the seed's, untouched.
+- **No switches.** Nothing here is user-disableable from Settings; owner choices recorded by Step 87
+  (`/Library/Preferences/com.unixnu.piano.startup-migrated`) no longer apply and the file is left alone.
+- **Guard.** No Piano plist but the USB shell's is staged under `/Library/LaunchDaemons` or `/Library/LaunchAgents`
+  (`test-startup-jobs.py`); `install.sh --check` fails on any such file on the tablet and on any Login Items record of ours
+  but the shell's and Piano Monitor's app; `tooling/regress` row `startup-jobs-system-view-no-login-items` reads it back.
+
+### Hand-over (install.sh), effective at the next boot
+
+The installer never loads, unloads or restarts a startup job in the running boot; it changes files, and the next boot reads the
+new layout. At every cut there is exactly one runner per task (none of the Wi-Fi and USB-network tasks is ever without one),
+from two launchd facts and the supervisor's own rule: one job per label in a domain (the view is read first, a later
+`/Library` plist of a loaded label is refused), and PianoSupport yields every task whose `/Library` plist exists. So while the
+supervisor and the view plists are both on disk, a same-label `/Library` copy of the view plist (a bridge) makes the supervisor
+yield and launchd runs the label once.
+
+- upgrade: bridges, then the view plists (payload), then the supervisor's three plists, then every `/Library` Piano plist whose
+  label runs from the view (bridges, the old exception jobs), then PianoSupport and its catalog;
+- rollback (the 92k stage applied with this installer): bridges for the on-disk view plists, then 92k's supervisor, plists and
+  jobs (payload, none loaded), then the view plists, then the bridges.
+
+Every retirement is a rename into `/private/var/db/piano-userland/startup-retired/` (a dated name when one is there), each
+step behind a full flush of the Data volume. `startup-handover` marks an unfinished hand-over (the next run resumes it);
+`startup-reboot-pending` holds the boot session of a finished one, during which `--check` reports the moved jobs as taking
+effect at the next boot. `test-startup-jobs.py` runs both directions against the real 92k file list with a boot model at
+every cut, and resumes the installer from the cuts.
+
+## Step 87 design (superseded 2026-12-24)
+
 
 Use a native supervisor named PianoSupport in the ordinary Data-volume
 LaunchDaemons and LaunchAgents locations. Keep the placement together in
