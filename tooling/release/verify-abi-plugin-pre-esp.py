@@ -143,11 +143,22 @@ def bundle_rows(staging, kc):
         if sha(payload) != digest:
             raise ValueError(f'{dest}: staged payload sha256 differs from its manifest row')
         selected.append((fields, payload))
-    required = {f'{base}/Contents/Info.plist', f'{base}/Contents/MacOS/NativeAdrenoMetal',
-                f'{base}/Contents/MacOS/libpiano_a830_direct.dylib'}
-    missing = sorted(required - {fields[8] for fields, _ in selected})
+    addons = f'{GPU_ADDONS}/{bundle}'
+    required = {
+        f'{base}/Contents/Info.plist': 'file',
+        f'{base}/Contents/MacOS/NativeAdrenoMetal': 'file',
+        f'{base}/Contents/MacOS/libpiano_a830_direct.dylib': 'file',
+        f'{addons}/Contents/Info.plist': 'file',
+        f'{addons}/Contents/MacOS/NativeAdrenoMetal': 'link',
+        f'{addons}/Contents/MacOS/libpiano_a830_direct.dylib': 'link',
+    }
+    present = {fields[8]: fields[1] for fields, _ in selected}
+    missing = sorted(set(required) - set(present))
     if missing:
         raise ValueError(f'{bundle}: required staged rows are absent: {missing}')
+    wrong_kind = sorted(dest for dest, kind in required.items() if present[dest] != kind)
+    if wrong_kind:
+        raise ValueError(f'{bundle}: required app-library/addons rows have the wrong kind: {wrong_kind}')
     marker = f'piano-a830-uc-abi={abi}'.encode()
     for fields, payload in selected:
         if fields[1] == 'file' and fields[8].endswith(('/Contents/MacOS/NativeAdrenoMetal',

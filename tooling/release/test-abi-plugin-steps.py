@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -92,6 +93,10 @@ class StepTable(unittest.TestCase):
         base = '/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal6.bundle'
         kept = stager.carried_without_current_gpu([old, other, current], base)
         self.assertEqual(kept, [old, other])
+        bench = row('piano-direct-metal', '/usr/local/libexec/piano-direct-metal/dm-130')
+        kept_tip = stager.carried_without_current_gpu([old, other, current, bench], base,
+                                                      replace_stager_owned=True)
+        self.assertEqual(kept_tip, [old, other])
         for unit, name in (('gpu-nativeadrenometal', 'NativeAdrenoMetal'),
                            ('gpu-nativeadrenometal6', 'NativeAdrenoMetal6')):
             rows = stage.gpu_app2_layer(unit, name, [('Contents/Info.plist', b'plist'),
@@ -113,7 +118,10 @@ class PreEsp(unittest.TestCase):
         self.root = self.work / 'root'
         self.trust = self.work / 'trust.bin'
         self.kc = self.work / 'KC.bin'
-        self.kc.write_bytes(b'NativeAdrenoMetal6\0piano-a830-uc-abi=6\0')
+        entry = {'CFBundleIdentifier': 'com.unixnu.driver.PianoA830',
+                 'IOKitPersonalities': {'AGXAccelerator': {
+                     'MetalPluginName': 'NativeAdrenoMetal6', 'MetalPluginClassName': 'NativeAdrenoMetalDevice'}}}
+        self.kc.write_bytes(plistlib.dumps({'_PrelinkInfoDictionary': [entry]}) + b'\0piano-a830-uc-abi=6\0')
         plugin_bytes, plugin_hash = signed_fixture(b'piano-a830-uc-abi=6')
         direct_bytes, direct_hash = signed_fixture(b'piano-a830-uc-abi=6', b'direct')
         self.trust.write_bytes(trust_cache({plugin_hash, direct_hash}))
@@ -178,6 +186,27 @@ class PreEsp(unittest.TestCase):
         result = self.run_check()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('link target differs', result.stderr)
+        self.assertEqual(self.revert_log.read_text().strip(), 'rollback-fixture')
+
+    def test_addons_rows_are_required_not_optional(self):
+        manifest = self.staging / 'manifest.tsv'
+        original = manifest.read_text()
+        addons = '/private/var/ngpu/addons/NativeAdrenoMetal6.bundle/Contents/'
+        for relative in ('Info.plist', 'MacOS/NativeAdrenoMetal', 'MacOS/libpiano_a830_direct.dylib'):
+            with self.subTest(relative=relative):
+                manifest.write_text(''.join(line for line in original.splitlines(keepends=True)
+                                            if addons + relative not in line))
+                result = self.run_check()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('required staged rows are absent', result.stderr)
+                manifest.write_text(original)
+
+    def test_addons_on_disk_copy_is_verified(self):
+        target = self.root / 'private/var/ngpu/addons/NativeAdrenoMetal6.bundle/Contents/Info.plist'
+        target.write_bytes(b'altered addons copy')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('on-disk sha256 differs', result.stderr)
         self.assertEqual(self.revert_log.read_text().strip(), 'rollback-fixture')
 
 
