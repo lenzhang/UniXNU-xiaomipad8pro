@@ -66,8 +66,20 @@ struct gfx_native {
     struct fd_dev_id id;
     struct fd_dev_info info;
     struct ir3_compiler *compiler;
-    struct gfx_native_stage stages[2];
+    struct gfx_native_stage stages[GFX_STAGE_COUNT];
 };
+
+/* A post-tessellation vertex function is the evaluation stage. */
+static mesa_shader_stage
+mesa_stage(enum gfx_stage stage, const struct gfx_air_stage *air)
+{
+    switch (stage) {
+    case GFX_FRAGMENT: return MESA_SHADER_FRAGMENT;
+    case GFX_HULL: return MESA_SHADER_TESS_CTRL;
+    case GFX_VERTEX: return air->patch_type ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
+    default: return MESA_SHADER_VERTEX;
+    }
+}
 
 struct lowering {
     const struct gfx_air_stage *air;
@@ -192,6 +204,11 @@ lower_data(nir_builder *b, nir_intrinsic_instr *intr, void *state)
             return false;
         }
         uint64_t byte = nir_scalar_as_uint(offset) + (push ? nir_intrinsic_base(intr) : 0);
+        if (push && byte < lower->air->push_base) {
+            lower->unsupported = true;
+            return false;
+        }
+        byte -= push ? lower->air->push_base : 0;
         const unsigned max_dwords = push ? GFX_PUSH_DWORDS : GFX_MAX_UBO_DWORDS - GFX_ARGUMENT_START;
         unsigned components = address ? 2 : intr->def.num_components;
         if (byte % 4 || byte > 4u * (max_dwords - components)) {
@@ -580,7 +597,7 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         .min_ubo_alignment = 16,
     };
     nir_shader *nir = spirv_to_nir(air->words, air->word_count, spec,
-                                  stage == GFX_VERTEX ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT,
+                                  mesa_stage(stage, air),
                                   air->entry, &options, ir3_get_compiler_options(native->compiler));
     if (spec)
         vtn_free_specialization(spec);
@@ -699,6 +716,43 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
     return nir;
 }
 
+/* The hardware's primitive id behind the tessellator is the word the hull stage stores with the
+ * patch's factors. Turnip stores the draw's patch count there (ir3's tcs_store_primid); Metal's
+ * [[primitive_id]] is the patch's position, patchStart included, which the translator's vertex stage
+ * hands the hull stage in its first output (TessellationStage::PATCH_INDEX_LOCATION). */
+static void
+store_patch_position(nir_shader *hull)
+{
+    nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(hull)));
+    nir_def *zero = nir_imm_int(&b, 0);
+    nir_def *position = nir_load_per_vertex_input(&b, 1, 32, zero, zero, .base = 0,
+        .dest_type = nir_type_uint32,
+        .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+    nir_store_output(&b, position, zero, .src_type = nir_type_uint32,
+        .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID, .num_slots = 1});
+    nir_shader_gather_info(hull, nir_shader_get_entrypoint(hull));
+}
+
+/* The execution modes may stand on either tessellation stage; ir3 and the register state read them
+ * from the evaluation stage, and the output vertices from the control stage (Turnip, tu_shader.cc). */
+static unsigned
+merge_tessellation(nir_shader *hull, nir_shader *domain)
+{
+    if (domain->info.tess._primitive_mode == TESS_PRIMITIVE_UNSPECIFIED)
+        domain->info.tess._primitive_mode = hull->info.tess._primitive_mode;
+    domain->info.tess.point_mode |= hull->info.tess.point_mode;
+    domain->info.tess.ccw |= hull->info.tess.ccw;
+    if (domain->info.tess.spacing == TESS_SPACING_UNSPECIFIED)
+        domain->info.tess.spacing = hull->info.tess.spacing;
+    if (hull->info.tess.tcs_vertices_out == 0)
+        hull->info.tess.tcs_vertices_out = domain->info.tess.tcs_vertices_out;
+    switch (domain->info.tess._primitive_mode) {
+    case TESS_PRIMITIVE_TRIANGLES: return IR3_TESS_TRIANGLES;
+    case TESS_PRIMITIVE_QUADS: return IR3_TESS_QUADS;
+    default: return IR3_TESS_NONE;
+    }
+}
+
 static nir_shader *
 create_noop_fs(struct gfx_native *native)
 {
@@ -716,7 +770,7 @@ create_noop_fs(struct gfx_native *native)
 }
 
 static struct gfx_native *
-compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
+compile_native(const struct gfx_air_stage *const air[GFX_STAGE_COUNT], unsigned stages,
                const uint64_t xr[2], const char **error)
 {
     struct gfx_native *native = calloc(1, sizeof(*native));
@@ -763,53 +817,69 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
         gfx_ir3_compile_rdlock();
     }
 
-    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
+    /* The tessellation stages are compiled for one another: import every stage first. */
+    nir_shader *imported[GFX_STAGE_COUNT] = {0};
+    struct ir3_shader_key shader_key = {0};
+    for (unsigned i = 0; i < GFX_STAGE_COUNT; ++i) {
+        native->stages[i].data.idx = -1;
         if (!(stages & BITFIELD_BIT(i)))
             continue;
-        struct gfx_native_stage *target = &native->stages[i];
-        target->data.idx = -1;
-        nir_shader *nir = NULL;
         if (i == GFX_FRAGMENT && !air[i]) {
-            nir = create_noop_fs(native);
+            imported[i] = create_noop_fs(native);
         } else if (!air[i]) {
             *error = "missing graphics shader stage input";
             goto fail;
         } else {
-            nir = import_stage(native, i, air[i], xr[i], error);
+            imported[i] = import_stage(native, i, air[i], i < 2 ? xr[i] : 0, error);
         }
-        if (!nir)
+        if (!imported[i])
             goto fail;
+    }
+    if (stages & BITFIELD_BIT(GFX_HULL)) {
+        shader_key.tessellation = merge_tessellation(imported[GFX_HULL], imported[GFX_VERTEX]);
+        if (shader_key.tessellation == IR3_TESS_NONE || imported[GFX_HULL]->info.tess.tcs_vertices_out != 1) {
+            *error = "the patch stages state no triangle or quad domain";
+            goto fail;
+        }
+        if (imported[GFX_FRAGMENT]->info.inputs_read & VARYING_BIT_PRIMITIVE_ID)
+            store_patch_position(imported[GFX_HULL]);
+    }
+    const bool binning_stage = !(stages & BITFIELD_BIT(GFX_HULL));
+    for (unsigned i = 0; i < GFX_STAGE_COUNT; ++i) {
+        if (!(stages & BITFIELD_BIT(i)))
+            continue;
+        struct gfx_native_stage *target = &native->stages[i];
         const enum ir3_wavesize_option waves = i == GFX_FRAGMENT &&
             native->info.props.supports_double_threadsize ? IR3_SINGLE_OR_DOUBLE : IR3_SINGLE_ONLY;
         const struct ir3_shader_options options = {
             .api_wavesize = waves,
             .real_wavesize = waves,
         };
-        const struct ir3_shader_key key = {0};
-        ir3_finalize_nir(native->compiler, &options.nir_options, nir);
-        target->shader = ir3_shader_from_nir(native->compiler, nir, &options);
-        target->variant = ir3_shader_create_variant(target->shader, &key, false);
-        if (!target->variant || (i == GFX_VERTEX && !target->variant->binning)) {
-            *error = i == GFX_VERTEX ? "Gen8 vertex or binning compilation failed" :
-                                       "Gen8 fragment compilation failed";
+        ir3_finalize_nir(native->compiler, &options.nir_options, imported[i]);
+        target->shader = ir3_shader_from_nir(native->compiler, imported[i], &options);
+        imported[i] = NULL;
+        target->variant = ir3_shader_create_variant(target->shader, &shader_key, false);
+        if (!target->variant || (i == GFX_VERTEX && binning_stage && !target->variant->binning)) {
+            *error = i == GFX_FRAGMENT ? "Gen8 fragment compilation failed" :
+                     binning_stage ? "Gen8 vertex or binning compilation failed" :
+                                     "Gen8 tessellation stage compilation failed";
             goto fail;
         }
     }
-    const mesa_shader_stage mesa_stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
-    const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {
-        [MESA_SHADER_VERTEX] = native->stages[GFX_VERTEX].variant,
-        [MESA_SHADER_FRAGMENT] = native->stages[GFX_FRAGMENT].variant,
-    };
+    const struct ir3_shader_variant *variants[MESA_SHADER_STAGES] = {0};
+    for (unsigned i = 0; i < GFX_STAGE_COUNT; ++i)
+        if (native->stages[i].variant)
+            variants[native->stages[i].variant->type] = native->stages[i].variant;
     uint32_t trim = ir3_trim_constlen(variants, native->compiler);
-    for (unsigned i = 0; i < ARRAY_SIZE(native->stages); ++i) {
-        if (!(trim & BITFIELD_BIT(mesa_stages[i])))
-            continue;
+    shader_key.safe_constlen = true;
+    for (unsigned i = 0; i < GFX_STAGE_COUNT; ++i) {
         struct gfx_native_stage *stage = &native->stages[i];
-        const struct ir3_shader_key key = {.safe_constlen = true};
+        if (!stage->variant || !(trim & BITFIELD_BIT(stage->variant->type)))
+            continue;
         ralloc_free(stage->variant);
-        stage->variant = ir3_shader_create_variant(stage->shader, &key, false);
-        if (!stage->variant || (i == GFX_VERTEX && !stage->variant->binning)) {
-            *error = "ir3 could not fit the combined VS/FS constant budget";
+        stage->variant = ir3_shader_create_variant(stage->shader, &shader_key, false);
+        if (!stage->variant || (i == GFX_VERTEX && binning_stage && !stage->variant->binning)) {
+            *error = "ir3 could not fit the pipeline's combined constant budget";
             goto fail;
         }
     }
@@ -819,6 +889,8 @@ compile_native(const struct gfx_air_stage *const air[2], unsigned stages,
     return native;
 
 fail:
+    for (unsigned i = 0; i < GFX_STAGE_COUNT; ++i)
+        ralloc_free(imported[i]);
     if (no_preamble)
         ir3_shader_debug = saved_debug;
     pthread_rwlock_unlock(&g_gfx_ir3_compile_rwlock);
@@ -827,18 +899,20 @@ fail:
 }
 
 struct gfx_native *
-gfx_compile_native(const struct gfx_air_stage *vs, const struct gfx_air_stage *fs,
+gfx_compile_native(const struct gfx_air_stage *const air[GFX_STAGE_COUNT],
                    const uint64_t xr[2], const char **error)
 {
-    const struct gfx_air_stage *air[] = {vs, fs};
-    return compile_native(air, BITFIELD_BIT(GFX_VERTEX) | BITFIELD_BIT(GFX_FRAGMENT), xr, error);
+    unsigned stages = BITFIELD_BIT(GFX_VERTEX) | BITFIELD_BIT(GFX_FRAGMENT);
+    if (air[GFX_VERTEX] && air[GFX_VERTEX]->patch_type)
+        stages |= BITFIELD_BIT(GFX_PATCH_VERTEX) | BITFIELD_BIT(GFX_HULL);
+    return compile_native(air, stages, xr, error);
 }
 
 struct gfx_native *
 gfx_compile_native_stage(enum gfx_stage stage, const struct gfx_air_stage *input,
                          const char **error)
 {
-    const struct gfx_air_stage *air[2] = {0};
+    const struct gfx_air_stage *air[GFX_STAGE_COUNT] = {0};
     const uint64_t xr[2] = {0, 0};
     air[stage] = input;
     return compile_native(air, BITFIELD_BIT(stage), xr, error);
@@ -891,6 +965,11 @@ gfx_vertex(const struct gfx_native *native, int binning)
 const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *native)
 {
     return native->stages[GFX_FRAGMENT].variant;
+}
+
+const struct ir3_shader_variant *gfx_patch_stage(const struct gfx_native *native, enum gfx_stage stage)
+{
+    return native->stages[stage].variant;
 }
 
 int gfx_data_slot(const struct gfx_native *native, enum gfx_stage stage)

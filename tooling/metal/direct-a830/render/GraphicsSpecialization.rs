@@ -149,7 +149,7 @@ fn translate_with_constants(
     vertex: &str,
     options: &Options,
     specialization: [StageInputs; 2],
-    consume: impl FnOnce(&AirStage, Option<&AirStage>) -> i32,
+    consume: impl FnOnce(&[*const AirStage; STAGE_COUNT]) -> i32,
 ) -> Result<i32, String> {
     let budget = Budget::standard();
     let vs_bytes = vs;
@@ -157,7 +157,11 @@ fn translate_with_constants(
     if vs.info().stage != FunctionStage::Vertex {
         return Err("expected a vertex entry".into());
     }
-    let attributes = vertex_descriptor(&vs, &budget)?;
+    let patch = patch_state(&vs, options, &budget)?;
+    let attributes = match &patch {
+        Some((_, layout)) => layout.clone(),
+        None => vertex_descriptor(&vs, &budget)?,
+    };
     let [vertex_inputs, fragment_inputs] = specialization;
     let stage = |function, input: StageInputs| {
         let mut descriptor = FunctionDescriptor::new(function).with_linked(input.links);
@@ -167,6 +171,7 @@ fn translate_with_constants(
     };
     let vertex = stage(vs, vertex_inputs);
     let mut descriptor = RenderPipelineDescriptor::new(StageSource::Function(vertex));
+    descriptor.tessellation = patch.as_ref().map(|(state, _)| *state);
     if let Some((fs_bytes, fragment)) = fs {
         let fs_fn = library(fs_bytes)?.function(fragment).map_err(|e| e.to_string())?;
         if fs_fn.info().stage != FunctionStage::Fragment {
@@ -215,7 +220,7 @@ fn translate_with_constants(
     let limit = declared(&descriptor.vertex) + descriptor.fragment.as_ref().map_or(0, declared);
     let mut zeroed = 0;
     let pipeline = loop {
-        match device()?.compile_render_pipeline(&descriptor, &budget) {
+        match pipeline_device(patch.is_some())?.compile_render_pipeline(&descriptor, &budget) {
             Err(Error::NeedsInput(RuntimeInput::FunctionConstant { index })) if zeroed < limit => {
                 let zeroed_fs = match descriptor.fragment.as_mut() {
                     Some(fragment) => zero_unset_constant(fragment, index)?,
@@ -229,18 +234,7 @@ fn translate_with_constants(
             other => break other.map_err(|e| e.to_string())?,
         }
     };
-    match (fs.is_some(), pipeline.stages.as_slice()) {
-        (true, [vs, fs]) => {
-            let vs = vertex_translation(&pipeline, vs, vs_bytes, options.samples, options.amplification_count.max(1))?;
-            let fs = Translation::new(&pipeline, fs, Stage::Fragment, options.samples, options.amplification_count.max(1))?;
-            Ok(consume(&vs.view(), Some(&fs.view())))
-        }
-        (false, [vs]) => {
-            let vs = vertex_translation(&pipeline, vs, vs_bytes, options.samples, options.amplification_count.max(1))?;
-            Ok(consume(&vs.view(), None))
-        }
-        _ => Err("direct render requires linked VS/FS stages".into()),
-    }
+    consume_pipeline(&pipeline, vs_bytes, fs.is_some(), options, consume)
 }
 
 #[unsafe(no_mangle)]
@@ -284,7 +278,7 @@ unsafe extern "C" fn piano_render_translate_air(
             vertex,
             unsafe { &*options },
             specialization,
-            |vs, fs| unsafe { consume(context, vs, fs.map_or(std::ptr::null(), |s| s as *const _)) },
+            |stages| unsafe { consume(context, stages.as_ptr()) },
         )
     });
     let message = match result {

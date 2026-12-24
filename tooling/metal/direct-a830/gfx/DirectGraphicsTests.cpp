@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "DirectGraphicsPipeline.hpp"
+#include "air.h"
 #include "AdrenoPM4.h"
 #include "../tiler/DirectGmemTiler.hpp"
 
@@ -16,6 +17,16 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+
+struct fd_reg_pair {
+    uint32_t reg;
+    uint64_t value;
+    bool is_address;
+};
+
+#define TU_CS_H
+#include "a6xx-pack.xml.h"
+#undef TU_CS_H
 
 using namespace piano::a830;
 using namespace piano::a830::gfx;
@@ -55,8 +66,10 @@ struct PacketStream {
     std::span<const uint32_t> words;
     std::vector<AdrenoPM4Packet> plan;
     std::map<uint32_t, size_t> registers;
+    std::map<std::pair<unsigned, unsigned>, size_t> loads; // {state block, UBO slot}: the address's low word.
 
-    explicit PacketStream(std::span<const uint32_t> stream)
+    // With `patches`, the hull and domain stages load UBOs as well.
+    explicit PacketStream(std::span<const uint32_t> stream, bool patches = false)
         : words(stream), plan(stream.size())
     {
         size_t count = 0;
@@ -78,8 +91,12 @@ struct PacketStream {
                 check((packet.identifier == CP_LOAD_STATE6_GEOM ||
                        packet.identifier == CP_LOAD_STATE6_FRAG) && packet.payload_words == 5,
                       "only stage-local UBO loads are emitted");
-                const unsigned stage = packet.identifier == CP_LOAD_STATE6_GEOM ? SB6_VS_SHADER : SB6_FS_SHADER;
                 const uint32_t control = words[cursor + 1];
+                unsigned stage = packet.identifier == CP_LOAD_STATE6_GEOM ? SB6_VS_SHADER : SB6_FS_SHADER;
+                const unsigned block = (control & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) >> CP_LOAD_STATE6_0_STATE_BLOCK__SHIFT;
+                if (patches && stage == SB6_VS_SHADER && (block == SB6_HS_SHADER || block == SB6_DS_SHADER))
+                    stage = block;
+                loads[{block, (control & CP_LOAD_STATE6_0_DST_OFF__MASK) >> CP_LOAD_STATE6_0_DST_OFF__SHIFT}] = cursor + 4;
                 check((control & (CP_LOAD_STATE6_0_STATE_TYPE__MASK | CP_LOAD_STATE6_0_STATE_SRC__MASK |
                                   CP_LOAD_STATE6_0_STATE_BLOCK__MASK | CP_LOAD_STATE6_0_NUM_UNIT__MASK)) ==
                       (CP_LOAD_STATE6_0_STATE_TYPE(ST6_UBO) | CP_LOAD_STATE6_0_STATE_SRC(SS6_DIRECT) |
@@ -127,7 +144,11 @@ std::string check_program(const ProgramInfo& info, bool inspect_opcodes)
     check(text.find("UNDECODED") == std::string::npos &&
           text.find("dontcare bits") == std::string::npos &&
           text.find("bitset conflict") == std::string::npos, "all ir3 opcodes decode");
-    check(text.find("end") != std::string::npos, "ir3 shader terminator");
+    if (std::getenv("PIANO_TEST_SHOW_DISASSEMBLY"))
+        std::cout << text << '\n';
+    // A vertex stage in front of a hull stage hands its wave on (chmask, chsh).
+    check(text.find("end") != std::string::npos || text.find("chsh") != std::string::npos, "ir3 shader terminator");
+
     ++decoded;
     return text;
 }
@@ -589,6 +610,170 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
               << '/' << fs.instruction_units << " instruction units, FS wave" << fs.wave_size << ")\n";
 }
 
+// Turnip's tessellation state (tu6_emit_hs, tu6_emit_ds, tu6_emit_patch_control_points and
+// tu6_draw_common of the pinned Mesa) for patches of one control point.
+void patches(std::span<const uint8_t> library)
+{
+    const bool inspect_opcodes = !std::getenv("PIANO_TEST_NO_DISASSEMBLY");
+    Options options;
+    auto& tess = options.tessellation;
+    tess.attributes[0] = {30, 0, 1};  // float3
+    tess.attributes[1] = {29, 12, 1}; // float2
+    tess.attributes[2] = {31, 0, 2};  // float4
+    tess.buffers[1] = {20, 4, 1};     // per patch control point
+    tess.buffers[2] = {16, 3, 1};     // per patch
+    enum { pow2, integer, fractional_odd, fractional_even };
+    for (const bool quad : {false, true}) {
+        const char* entry = quad ? "quad_patch_vs" : "triangle_patch_vs";
+        for (const uint32_t partition : {pow2, integer, fractional_odd, fractional_even}) {
+            for (const uint32_t winding : {0u, 1u}) {
+                tess.partition_mode = partition;
+                tess.output_winding = winding;
+                const auto pipeline = DirectGraphicsPipeline::compile({library, entry}, {library, "msaa_fs"}, options);
+                const auto* patch = pipeline.patch();
+                check(patch && patch->quad == quad && patch->control_points == (quad ? 4 : 3), "patch type and size");
+                check(pipeline.programs().size() == 4 && !pipeline.can_bin(), "four stages and no binning");
+                rejects("a patch pipeline has no binning program", [&] { pipeline.program(Program::BinningVertex); });
+
+                StageBindings bindings;
+                bindings.buffers[1] = {0x4000000, 0x1000};
+                bindings.buffers[2] = {0x4100000, 0x1000};
+                bindings.buffers[4] = {0x4200000, 64};
+                bindings.base_vertex = 17;
+                bindings.base_instance = 23;
+                rejects("the fetches need the strides", [&] { pipeline.prepare(Program::RenderingVertex, bindings); });
+                bindings.vertex_strides[1] = 20;
+                bindings.vertex_strides[2] = 16;
+                StageBindings hull_bindings;
+                hull_bindings.buffers[GFX_HULL_FACTORS] = {0x5000000, 0x100};
+                hull_bindings.patch = {.factor_offset = 2, .instance_stride = 48, .factor_scale = 1.5f};
+                const auto domain = pipeline.program(Program::RenderingVertex), fs = pipeline.program(Program::Fragment);
+                const auto vs = pipeline.program(Program::PatchVertex), hull = pipeline.program(Program::Hull);
+                const bool inspect = inspect_opcodes && !winding && partition == pow2;
+                for (const auto& program : {domain, fs, vs, hull})
+                    check_program(program, inspect);
+                check(vs.attributes.empty() && domain.attributes.empty(), "the domain stage fetches the attributes");
+                const auto domain_data = pipeline.prepare(Program::RenderingVertex, bindings);
+                const auto fs_data = pipeline.prepare(Program::Fragment, bindings);
+                const auto vs_data = pipeline.prepare(Program::PatchVertex, bindings);
+                const auto hull_data = pipeline.prepare(Program::Hull, hull_bindings);
+                check((domain_data.buffer_mask & 6) == 6 && !domain_data.written_buffers, "attribute buffers");
+                check(hull_data.buffer_mask & 1 << GFX_HULL_FACTORS && !hull_data.written_buffers, "factor buffer");
+                for (const uint32_t word : {2u, 48u})
+                    check(std::ranges::find(hull_data.data, word) != hull_data.data.end(), "factor offset and stride");
+
+                const auto dbo = resident(0x100000100000, domain, domain_data);
+                const auto fbo = resident(0x100000900000, fs, fs_data);
+                constexpr uint64_t buffer = 0x100002000000, constants = 0x100001800000;
+                const auto words = pipeline.patch_constants(buffer);
+                PatchStages stages{resident(0x100000500000, vs, vs_data), resident(0x100001100000, hull, hull_data),
+                                   {constants, words.size() * 4}, buffer};
+                const auto stream = pipeline.emit(Pass::Rendering, dbo, fbo, {}, &stages);
+                const PacketStream pm4(stream, true);
+                check(pipeline.validate(Pass::Rendering, dbo, fbo, {}, stream, &stages), "round-trip patch pipeline");
+                check(pm4.qword(REG_A6XX_SP_VS_BASE) == stages.vertex.binary.iova &&
+                      pm4.qword(REG_A6XX_SP_HS_BASE) == stages.hull.binary.iova &&
+                      pm4.qword(REG_A6XX_SP_DS_BASE) == dbo.binary.iova &&
+                      pm4.qword(REG_A6XX_SP_PS_BASE) == fbo.binary.iova, "each stage's binary");
+                check(pm4.reg(REG_A6XX_SP_HS_INSTR_SIZE) == hull.instruction_units &&
+                      pm4.reg(REG_A6XX_SP_DS_INSTR_SIZE) == domain.instruction_units, "hull and domain length");
+                for (const auto config : {REG_A6XX_SP_VS_CONFIG, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG})
+                    check(pm4.reg(config) & A6XX_SP_VS_CONFIG_ENABLED, "enabled stage");
+                check(!pm4.reg(REG_A6XX_SP_GS_CONFIG), "no geometry stage");
+
+                check(pm4.qword(__PC_TESS_BASE<A8XX>({}).reg) == buffer && pm4.reg(PC_TF_BUFFER_SIZE(A8XX).reg) == 0x4040 &&
+                      pm4.reg(PC_HS_BUFFER_SIZE(A8XX).reg) == 0x40000, "TU_TESS<A8XX>");
+                check(pm4.reg(PC_HS_PARAM_0(A8XX).reg) == 1, "one output control point");
+                const uint32_t spacing = partition == fractional_odd ? TESS_FRACTIONAL_ODD :
+                                         partition == fractional_even ? TESS_FRACTIONAL_EVEN : TESS_EQUAL;
+                const uint32_t ds_param = pm4.reg(PC_DS_PARAM(A8XX).reg);
+                check(ds_param == PC_DS_PARAM(A8XX, .spacing = a6xx_tess_spacing(spacing), .output = TESS_CW_TRIS).value ||
+                      ds_param == PC_DS_PARAM(A8XX, .spacing = a6xx_tess_spacing(spacing), .output = TESS_CCW_TRIS).value,
+                      "tessellation spacing");
+                static uint32_t clockwise[2][4];
+                if (!winding)
+                    clockwise[quad][partition] = ds_param;
+                else
+                    check(ds_param != clockwise[quad][partition], "the output winding reaches the tessellator");
+                // Three outer and one inner float with the patch header word, or four and two.
+                const uint32_t factor_stride = quad ? 28 : 20;
+                check(patch->subdraw_size && patch->subdraw_size <= 0x4040 / factor_stride / 2, "half of the factor buffer");
+
+                // ir3's hull and domain parameters: the parameter buffer behind the factors.
+                const uint64_t params = buffer + 0x4040;
+                size_t parameter_loads = 0;
+                for (const auto& [slot, at] : pm4.loads) {
+                    const uint64_t address = pm4.words[at] | uint64_t(pm4.words[at + 1] & 0xffff) << 32;
+                    if (address < constants || address >= constants + words.size() * 4)
+                        continue;
+                    const auto* load = words.data() + (address - constants) / 4;
+                    ++parameter_loads;
+                    if (slot.first == SB6_VS_SHADER)
+                        check(load[0] == load[1] && load[0], "one vertex per patch");
+                    else if (load + 8 <= words.data() + words.size() && load[4] == uint32_t(params))
+                        check(load[5] == params >> 32 && load[6] == uint32_t(buffer) && load[7] == buffer >> 32,
+                              "factor and parameter addresses");
+                }
+                check(parameter_loads >= 3, "parameters for the vertex, hull and domain stages");
+
+                const auto domain_xyz = pm4.reg(REG_A6XX_VFD_CNTL_3);
+                check((domain_xyz >> 16 & 0xff) != 0xfc && (domain_xyz >> 24 & 0xff) == (domain_xyz >> 16 & 0xff) + 1,
+                      "the domain coordinate's registers");
+                check(patch->system_values[1] == domain_xyz, "the fetch state carries the domain system values");
+
+                const auto change = [&](uint32_t reg, std::string_view what) {
+                    std::vector changed(stream.begin(), stream.end());
+                    changed.at(pm4.registers.at(reg)) ^= 1;
+                    check(!pipeline.validate(Pass::Rendering, dbo, fbo, {}, changed, &stages), what);
+                    ++negatives;
+                };
+                for (const uint32_t reg : std::to_array<uint32_t>({__PC_TESS_BASE<A8XX>({}).reg, PC_TF_BUFFER_SIZE(A8XX).reg,
+                         PC_HS_BUFFER_SIZE(A8XX).reg, PC_HS_PARAM_0(A8XX).reg, PC_HS_PARAM_1(A8XX).reg,
+                         PC_DS_PARAM(A8XX).reg, REG_A6XX_SP_HS_CNTL_1, REG_A6XX_SP_HS_BASE, REG_A6XX_SP_DS_BASE,
+                         REG_A6XX_VFD_CNTL_2, REG_A6XX_VFD_CNTL_3}))
+                    change(reg, "reject tessellation state mutation");
+                rejects("patch stages are required", [&] { pipeline.emit(Pass::Rendering, dbo, fbo); });
+                rejects("patches cannot be binned", [&] { pipeline.emit(Pass::Binning, dbo, {}, {}, &stages); });
+                auto bad = stages;
+                bad.buffer += 4;
+                rejects("tessellation buffer alignment", [&] { pipeline.emit(Pass::Rendering, dbo, fbo, {}, &bad); });
+                bad = stages;
+                bad.buffer = 0;
+                rejects("missing tessellation buffer", [&] { pipeline.emit(Pass::Rendering, dbo, fbo, {}, &bad); });
+                bad = stages;
+                bad.buffer = dbo.binary.iova & ~uint64_t(31);
+                rejects("tessellation buffer over a shader", [&] { pipeline.emit(Pass::Rendering, dbo, fbo, {}, &bad); });
+                bad = stages;
+                bad.constants.bytes -= 4;
+                rejects("short patch constants", [&] { pipeline.emit(Pass::Rendering, dbo, fbo, {}, &bad); });
+                bad = stages;
+                bad.hull.data.bytes -= 4;
+                rejects("short hull data", [&] { pipeline.emit(Pass::Rendering, dbo, fbo, {}, &bad); });
+            }
+        }
+    }
+    tess.partition_mode = tess.output_winding = 0;
+
+    // The fragment function's primitive id arrives as a varying behind the tessellator.
+    const auto primitive = DirectGraphicsPipeline::compile({library, "triangle_patch_vs"}, {library, "primid_fs"}, options);
+    check(primitive.linkage(Pass::Rendering).fragment_components > 0, "primitive id varying");
+    // A pipeline without a fragment function, and one whose state the pipeline does not state.
+    check(!DirectGraphicsPipeline::compile({library, "quad_patch_vs"}, {}, options).has_fragment(), "depth-only patches");
+    auto bad = options;
+    bad.tessellation.partition_mode = 9;
+    rejects("unknown partition mode", [&] {
+        DirectGraphicsPipeline::compile({library, "quad_patch_vs"}, {library, "msaa_fs"}, bad); });
+    bad = options;
+    bad.tessellation.max_factor = 65;
+    rejects("maximum factor above Metal's 64", [&] {
+        DirectGraphicsPipeline::compile({library, "quad_patch_vs"}, {library, "msaa_fs"}, bad); });
+    bad = options;
+    bad.tessellation.attributes[2] = {};
+    rejects("a patch attribute the descriptor lacks", [&] {
+        DirectGraphicsPipeline::compile({library, "quad_patch_vs"}, {library, "msaa_fs"}, bad); });
+    std::cout << "PASS patch pipelines\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -616,6 +801,8 @@ int main(int argc, char** argv)
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");
         fixture(library, Scenario::VertexWrite, "vertex device-buffer store", "writes_vs", "coverage_fs");
+
+        patches(library);
 
         std::ifstream raw(argv[2], std::ios::binary);
         const std::vector<uint8_t> air{std::istreambuf_iterator<char>(raw), {}};

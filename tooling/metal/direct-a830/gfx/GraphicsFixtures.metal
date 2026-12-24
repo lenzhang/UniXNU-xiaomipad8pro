@@ -98,3 +98,26 @@ vertex Quad writes_vs(QuadIn in [[stage_in]], uint id [[vertex_id]],
     feedback[id] = in.uv.x;
     return {float4(in.xy, .5, 1), in.uv, in.uv.x};
 }
+
+// Post-tessellation vertex functions: a patch of control points with per-patch attributes, both
+// domains. The varyings are quad_vs's.
+struct PatchPoint {
+    float3 position [[attribute(0)]];
+    float2 uv [[attribute(1)]];
+};
+struct PatchIn {
+    patch_control_point<PatchPoint> points;
+    float4 tint [[attribute(2)]];
+};
+[[patch(triangle, 3)]] vertex Quad triangle_patch_vs(PatchIn in [[stage_in]], float3 at [[position_in_patch]],
+                                                     uint id [[patch_id]], uint instance [[instance_id]]) {
+    const float3 position = in.points[0].position * at.x + in.points[1].position * at.y + in.points[2].position * at.z;
+    const float2 uv = in.points[0].uv * at.x + in.points[1].uv * at.y + in.points[2].uv * at.z;
+    return {float4(position + float3(id, instance, 0), 1), uv, in.tint.a};
+}
+[[patch(quad, 4)]] vertex Quad quad_patch_vs(PatchIn in [[stage_in]], float2 at [[position_in_patch]],
+                                             constant float4x4 &matrix [[buffer(4)]]) {
+    const float3 low = mix(in.points[0].position, in.points[1].position, at.x);
+    const float3 high = mix(in.points[3].position, in.points[2].position, at.x);
+    return {matrix * float4(mix(low, high, at.y), 1), at, in.tint.a};
+}

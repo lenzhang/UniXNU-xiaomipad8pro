@@ -1,0 +1,165 @@
+Subject: [PATCH] link: a fragment [[primitive_id]] behind an evaluation stage
+
+A pipeline whose vertex function is post-tessellation and whose fragment function reads
+`[[primitive_id]]` was refused (`NotImplemented(Tessellation)`), because Vulkan's `PrimitiveId`
+there counts the draw's patches from 0 while Metal's is the patch's position `patchStart + p`
+(measured upstream for the emulated form, `lower::tessellation`).
+
+The Direct engine compiles the linked stages with its own ir3 driver code, whose hull stage chooses
+the value the hardware hands the fragment stage: it stores the position the synthesized vertex stage
+writes (`TessellationStage::PATCH_INDEX_LOCATION`). So link admits the builtin and says what the
+consumer owes; the Direct line has no Vulkan consumer of this path. The emulated form is unchanged.
+---
+diff --git a/crates/metal2vulkan/src/lower/tessellation/mod.rs b/crates/metal2vulkan/src/lower/tessellation/mod.rs
+--- a/crates/metal2vulkan/src/lower/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/lower/tessellation/mod.rs
+@@ -86,7 +86,7 @@
+ //! primitive the same value for that output. The output values assigned are those of the
+ //! provoking vertex of the primitive.", Fixed-Function Vertex Post-Processing, Flat Shading); every
+ //! vertex of a triangle writes its record's position, so any provoking vertex gives it. Behind an
+-//! evaluation stage a fragment `[[primitive_id]]` stays refused (`NotImplemented(Tessellation)`).
++//! evaluation stage a fragment `[[primitive_id]]` is the `PrimitiveId` builtin (`link::tessellation`).
+ //!
+ //! Every attribute is pulled, so the lowering inputs must project each one it reads
+ //! (`VertexFetch::Pulled`); without a projection the compile needs the vertex descriptor
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs
+@@ -32,9 +32,12 @@
+ //! buffers of the control stage ([`ControlPlan::slots`]), among set 0's bindings and places the control stage's push range
+ //! ([`control::PUSH_BYTES`]) at the first 4-byte-aligned offset no other stage's range covers
+ //! ([`push_offset`]), within `maxPushConstantsSize` (`Unsupported{Tessellation; Limit}`
+-//! otherwise). A fragment function that reads `[[primitive_id]]` behind the evaluation stage is
+-//! not implemented ([`check_fragment`]): Vulkan's primitive id there counts patches, and what
+-//! Metal's is for a tessellated triangle has not been read.
++//! otherwise). A fragment function that reads `[[primitive_id]]` behind the evaluation stage reads
++//! the `PrimitiveId` builtin. Metal's value there is the patch's position `patchStart + p` (as
++//! `lower::tessellation` writes it to the emulated form's varying). Vulkan's counts the draw's
++//! patches from 0, so the consumer's control stage hands on the position the vertex stage writes to
++//! `TessellationStage::PATCH_INDEX_LOCATION`: a consumer that compiles the stages itself (the
++//! Direct graphics compiler does) stores it as the patch's primitive id.
+ 
+ pub mod control;
+ 
+@@ -59,7 +62,7 @@
+ use crate::pipeline::interface::{StageInterface, TessellationStage};
+ use crate::pipeline::layout::PushConstantRange;
+ use crate::pipeline::lower_inputs::{VertexFetch, VertexFetchProjection};
+-use crate::pipeline::stage_io::{IoNumeric, StageBuiltin};
++use crate::pipeline::stage_io::IoNumeric;
+ use crate::pipeline::sym::ResourceSlot;
+ use crate::pipeline::vertex::{PulledAttribute, VertexInputState, VertexStride};
+ use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
+@@ -276,22 +279,6 @@
+         control_points: stage.control_points,
+         descriptor: desc,
+     })
+-}
+-
+-/// A fragment stage `fs` behind an evaluation stage: one that reads `[[primitive_id]]`, from the
+-/// builtin or from its varying (`IoRole::PrimitiveId`), is not implemented (the module docs).
+-pub fn check_fragment(fs: Option<&StageInterface>) -> Result<(), Error> {
+-    let reads = |f: &StageInterface| {
+-        f.io.builtins.contains(&StageBuiltin::PrimitiveId)
+-            || f.io
+-                .inputs
+-                .iter()
+-                .any(|v| v.role == crate::pipeline::stage_io::IoRole::PrimitiveId)
+-    };
+-    if fs.is_some_and(reads) {
+-        return Err(Unsupported::not_implemented(Feature::Tessellation).into());
+-    }
+-    Ok(())
+ }
+ 
+ /// The byte offset of the control stage's push range beside the stages' `ranges`: the first
+diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs
+--- a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs
+@@ -1,6 +1,6 @@
+ //! The control plan's checks: the descriptor's factor maximum, the device's generation level,
+-//! multiview; the control-point index type's bindings; the fragment stage's primitive id; and the
+-//! control stage's push range placement.
++//! multiview; the control-point index type's bindings; and the control stage's push
++//! range placement.
+ 
+ use super::*;
+ use crate::device::DevicePolicy;
+@@ -147,23 +147,6 @@
+     }
+     control_plan(None, stage(), 1, &m3).expect("one view");
+     control_plan(None, stage(), 2, &profile("amd-rdna3-radv")).expect("radv");
+-}
+-
+-/// A fragment stage reading `[[primitive_id]]` behind an evaluation stage is not implemented.
+-#[test]
+-fn a_fragment_primitive_id_is_refused() {
+-    let mut fs = crate::pipeline::link::tests::iface(
+-        crate::pipeline::sym::Stage::Fragment,
+-        Vec::new(),
+-        Vec::new(),
+-    );
+-    check_fragment(Some(&fs)).expect("no primitive id");
+-    check_fragment(None).expect("no fragment stage");
+-    fs.io.builtins.push(StageBuiltin::PrimitiveId);
+-    match check_fragment(Some(&fs)) {
+-        Err(Error::Unsupported(u)) => assert_eq!(u.feature, Feature::Tessellation),
+-        other => panic!("{other:?}"),
+-    }
+ }
+ 
+ /// The control stage's push range takes the first 4-aligned gap of its size no stage's range
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -330,7 +330,6 @@
+     };
+     let plan = match (inputs, ifaces.first().and_then(|i| i.tessellation)) {
+         (LinkInputs::Render(r), Some(stage)) if stage.emulated.is_none() => {
+-            tessellation::check_fragment(ifaces.get(1).copied())?;
+             Some(tessellation::control_plan(
+                 r.tessellation.as_ref(),
+                 stage,
+diff --git a/crates/metal2vulkan/src/tests/engine_tessellation.rs b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+--- a/crates/metal2vulkan/src/tests/engine_tessellation.rs
++++ b/crates/metal2vulkan/src/tests/engine_tessellation.rs
+@@ -1732,7 +1732,7 @@
+ /// `LoweringInputs::primitive_id_varying`; without it, as every fragment function there reads it.
+ /// The vertex function never takes the plain vertex function's form (`(VertexIndex - first) / n`):
+ /// its pipeline reads no `PushField::VerticesPerPrimitive`. A pipeline whose fragment function
+-/// reads no `[[primitive_id]]` carries no varying. Behind an evaluation stage it stays refused.
++/// reads no `[[primitive_id]]` carries no varying. Behind an evaluation stage it is the builtin.
+ #[test]
+ fn an_emulated_pipeline_reads_the_primitive_id_from_the_patch_position() {
+     let Some(bc) = fixture() else { return };
+@@ -1814,12 +1814,10 @@
+             Some("tess_fragment_primitive"),
+             None,
+         );
+-        match device(stem).compile_render_pipeline(&d, &budget) {
+-            Err(Error::Unsupported(u)) => {
+-                assert_eq!(u.feature, Feature::Tessellation, "{stem}");
+-                assert_eq!(u.needs, Needs::NotImplemented, "{stem}");
+-            }
+-            other => panic!("{stem}: {:?}", other.map(|_| ())),
+-        }
++        let p = device(stem)
++            .compile_render_pipeline(&d, &budget)
++            .unwrap_or_else(|e| panic!("{stem}: {e}"));
++        assert_eq!(p.stages.len(), 4, "{stem}: native tessellation");
++        assert!(p.graphics.reads_primitive_id, "{stem}: the builtin");
+     }
+ }
+diff --git a/docs/API.md b/docs/API.md
+--- a/docs/API.md
++++ b/docs/API.md
+@@ -689,7 +689,8 @@
+ contract (buffers, order, barriers). The scan binds four storage buffers; the vertex function
+ binds two to four beside its own, counted against `maxPerStageDescriptorStorageBuffers`
+ (`DescriptorCount` past it). A fragment `[[primitive_id]]` reads the patch's position in the draw
+-from the primitive ID's varying (`NotImplemented(Tessellation)` behind tessellation stages), and
++from the primitive ID's varying (behind tessellation stages it is the `PrimitiveId` builtin, whose
++value the consumer's control stage stores: `link::tessellation`), and
+ an indirect patch draw's `[[base_instance]]` is read on the GPU.
+ 
+ ### Mesh pipelines

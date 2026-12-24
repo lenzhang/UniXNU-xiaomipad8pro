@@ -31,9 +31,9 @@ enum {
 };
 
 struct gfx_native;
-struct gfx_native *gfx_compile_native(const struct gfx_air_stage *,
-                                      const struct gfx_air_stage *, const uint64_t xr[2],
-                                      const char **error);
+/* `air` by gfx_stage; a missing fragment stage compiles the empty one. */
+struct gfx_native *gfx_compile_native(const struct gfx_air_stage *const air[GFX_STAGE_COUNT],
+                                      const uint64_t xr[2], const char **error);
 struct gfx_native *gfx_compile_native_stage(enum gfx_stage, const struct gfx_air_stage *,
                                             const char **error);
 void gfx_free_native(struct gfx_native *);
@@ -41,6 +41,8 @@ size_t gfx_native_bytes(const struct gfx_native *);
 const struct fd_dev_info *gfx_device(const struct gfx_native *);
 const struct ir3_shader_variant *gfx_vertex(const struct gfx_native *, int binning);
 const struct ir3_shader_variant *gfx_fragment(const struct gfx_native *);
+/* GFX_PATCH_VERTEX or GFX_HULL of a patch pipeline; null for every other pipeline. */
+const struct ir3_shader_variant *gfx_patch_stage(const struct gfx_native *, enum gfx_stage);
 int gfx_data_slot(const struct gfx_native *, enum gfx_stage);
 uint32_t gfx_data_words(const struct gfx_native *, enum gfx_stage);
 
