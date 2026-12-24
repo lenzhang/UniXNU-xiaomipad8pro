@@ -24,6 +24,15 @@ static void dm191(id<MTLDevice> device, char** argv)
 {
     using namespace dm191Fixture;
     (void)argv;
+    const auto count = [&](const char* name) {
+        return ((NSUInteger (*)(id, SEL))objc_msgSend)(device, sel_registerName(name));
+    };
+    for (const char* name : {"maxFragmentTextures", "maxVertexTextures", "maxVertexAttributes", "maxVertexBuffers",
+                             "maxFragmentBuffers", "maxComputeBuffers"})
+        require(count(name) == 31, name);
+    require(count("maxFragmentSamplers") == 16 && count("maxVertexSamplers") == 16, "dm191 samplers");
+    require(count("maxInterpolatedComponents") >= 60, "dm191 fragment inputs");
+
     const std::string source = "#include <metal_stdlib>\nusing namespace metal;\n"
         "struct In {\n" + list(31, "float4 a# [[attribute(#)]];", "\n") + "\n};\n"
         "struct Out {\nfloat4 position [[position]];\n" + list(60, "float v#;", "\n") + "\n};\n"
