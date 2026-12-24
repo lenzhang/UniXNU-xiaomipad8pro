@@ -102,6 +102,16 @@ def main():
                 os.environ['KC84_KERNEL'] = saved
             if saved_sha is not None:
                 os.environ['KC84_KERNEL_SHA256'] = saved_sha
+    # KC84_ABI_NAM replaces the bundle path of the audit template, which keeps the old folder name.
+    line = 'step a830-abi --nam "/Volumes/extssd2tb/scratch/s36p29-staging/direct-metal-m207-gmem/hybrid/NativeAdrenoMetal.bundle"'
+    saved = os.environ.get('KC84_ABI_NAM')
+    os.environ['KC84_ABI_NAM'] = '/ref/NativeAdrenoMetal6.bundle'
+    try:
+        assert clone.transformed(line) == 'step a830-abi --nam "/ref/NativeAdrenoMetal6.bundle"', clone.transformed(line)
+    finally:
+        os.environ.pop('KC84_ABI_NAM')
+        if saved is not None:
+            os.environ['KC84_ABI_NAM'] = saved
     print('test-clone-kc84: host runner admitted; 0171 + dwc3 conditional on KC84_KERNEL; other paths refused')
 
 
