@@ -151,7 +151,7 @@ Refusal instrument(std::span<const uint32_t> words, uint64_t render_ib, uint64_t
     wraps = {};
     if (insertions)
         insertions->at.clear();
-    if (registers.size() != counters.size() || !render_ib)
+    if (registers.empty() || registers.size() > max_counters || !render_ib)
         return Refusal::malformed;
     // First pass: find the calls and refuse what a bracket would break.
     struct Call { size_t at, words; Site site; };
@@ -180,7 +180,8 @@ Refusal instrument(std::span<const uint32_t> words, uint64_t render_ib, uint64_t
     }
     if (calls.empty())
         return Refusal::no_call;
-    const size_t total = words.size() + calls.size() * (begin_words + end_words);
+    const size_t n = registers.size();
+    const size_t total = words.size() + calls.size() * (begin_words(n) + end_words(n));
     if (total > max_words)
         return Refusal::too_large;
     out.reserve(total);
@@ -194,8 +195,8 @@ Refusal instrument(std::span<const uint32_t> words, uint64_t render_ib, uint64_t
         copied = call.at + call.words;
         ++(call.site == Site::rendering ? wraps.rendering : wraps.binning);
         if (insertions) {
-            insertions->at.push_back({call.at, begin_words});
-            insertions->at.push_back({call.at + call.words, end_words});
+            insertions->at.push_back({call.at, begin_words(n)});
+            insertions->at.push_back({call.at + call.words, end_words(n)});
         }
     }
     out.insert(out.end(), words.begin() + std::ptrdiff_t(copied), words.end());
@@ -275,41 +276,203 @@ Shape parse(std::span<const uint32_t> words, uint64_t render_ib, uint64_t binnin
     return shape;
 }
 
-std::array<uint64_t, values> sums(const std::byte* cpu, Site site)
+Refusal instrument_draws(std::vector<uint32_t>& ib, std::span<const DrawWords> draws, uint64_t samples,
+                         std::span<const uint16_t> registers, size_t max_words)
 {
-    std::array<uint64_t, values> out{};
-    std::memcpy(out.data(), cpu + sum_offset(site), sizeof(out));
+    if (draws.empty())
+        return Refusal::no_call;
+    if (registers.empty() || registers.size() > max_counters)
+        return Refusal::malformed;
+    // Every boundary must start a packet outside any conditional body: a bracket there changes no skip count.
+    std::vector<size_t> boundaries;
+    for (const auto& d : draws) {
+        if (d.begin >= d.end || d.end > ib.size() || (!boundaries.empty() && d.begin < boundaries.back()))
+            return Refusal::malformed;
+        boundaries.push_back(d.begin);
+        boundaries.push_back(d.end);
+    }
+    std::vector<size_t> bodies;
+    size_t next_boundary = 0;
+    auto rest = std::span<const uint32_t>(ib);
+    Packet p{};
+    const auto check = [&](size_t at) {
+        if (next_boundary < boundaries.size() && boundaries[next_boundary] < at)
+            return Refusal::malformed;   // a boundary fell inside the previous packet
+        while (next_boundary < boundaries.size() && boundaries[next_boundary] == at) {
+            if (!bodies.empty())
+                return Refusal::conditional;
+            ++next_boundary;
+        }
+        return Refusal::none;
+    };
+    while (!rest.empty()) {
+        const size_t at = size_t(rest.data() - ib.data());
+        while (!bodies.empty() && bodies.back() <= at)
+            bodies.pop_back();
+        if (const auto r = check(at); r != Refusal::none)
+            return r;
+        if (!read_packet(rest, p))
+            return Refusal::malformed;
+        const size_t next = size_t(rest.data() - ib.data());
+        if (const size_t body = conditional_body(p))
+            bodies.push_back(next + body);
+    }
+    while (!bodies.empty() && bodies.back() <= ib.size())
+        bodies.pop_back();
+    if (const auto r = check(ib.size()); r != Refusal::none)
+        return r;
+    if (next_boundary != boundaries.size())
+        return Refusal::malformed;
+    const size_t n = registers.size();
+    const size_t total = ib.size() + draws.size() * (begin_words(n) + end_words(n));
+    if (total > max_words)
+        return Refusal::too_large;
+    std::vector<uint32_t> out;
+    out.reserve(total);
+    size_t copied = 0;
+    for (size_t i = 0; i < draws.size(); ++i) {
+        const uint64_t base = samples + i * site_bytes;   // this draw's begin/end/sum, laid out as one site
+        out.insert(out.end(), ib.begin() + std::ptrdiff_t(copied), ib.begin() + std::ptrdiff_t(draws[i].begin));
+        emit_begin(out, registers, base, Site::binning);
+        out.insert(out.end(), ib.begin() + std::ptrdiff_t(draws[i].begin), ib.begin() + std::ptrdiff_t(draws[i].end));
+        emit_end(out, registers, base, Site::binning);
+        copied = draws[i].end;
+    }
+    out.insert(out.end(), ib.begin() + std::ptrdiff_t(copied), ib.end());
+    ib = std::move(out);
+    return Refusal::none;
+}
+
+DrawSyncs count_syncs(std::span<const uint32_t> words)
+{
+    DrawSyncs out;
+    Packet p{};
+    while (!words.empty() && read_packet(words, p)) {
+        if (p.register_write)
+            continue;
+        const auto bump = [](uint16_t& v) { v = uint16_t(std::min<uint32_t>(v + 1u, UINT16_MAX)); };
+        switch (p.id) {
+        case CP_WAIT_FOR_IDLE: bump(out.wfi); break;
+        case CP_WAIT_FOR_ME: bump(out.wait_for_me); break;
+        case CP_WAIT_MEM_WRITES: bump(out.wait_mem_writes); break;
+        case CP_EVENT_WRITE7: bump(out.events); break;
+        case CP_MEMCPY: case CP_MEM_TO_MEM: bump(out.memcpy); break;
+        default: break;
+        }
+    }
+    return out;
+}
+
+const CounterSet* find_set(std::string_view name) noexcept
+{
+    for (const auto& set : counter_sets)
+        if (name == set.name)
+            return &set;
+    return nullptr;
+}
+
+std::array<uint64_t, max_values> sums(const std::byte* site)
+{
+    std::array<uint64_t, max_values> out{};
+    std::memcpy(out.data(), site + 2 * max_values * sizeof(uint64_t), sizeof(out));
     out[0] &= clock_mask;
     return out;
 }
 
-std::string format_line(const Sample& sample, std::span<const uint64_t, values> binning,
-                        std::span<const uint64_t, values> rendering, uint64_t chunk_ticks, double t_ms)
+std::array<uint64_t, max_values> sums(const std::byte* cpu, Site site)
 {
-    char head[256];
+    return sums(cpu + begin_offset(site));
+}
+
+namespace {
+
+// Full: " p.us=.. p.name=v ..."; compact: " p=us,v,v,..." in the set's order.
+void append_site(std::string& line, const char* prefix, const CounterSet& set, std::span<const uint64_t> v,
+                 bool compact)
+{
+    char text[64];
+    std::snprintf(text, sizeof(text), compact ? " %s=%.1f" : " %s.us=%.1f", prefix,
+                  double(v[0]) * 1e6 / clock_frequency);
+    line += text;
+    for (size_t i = 0; i < set.counters.size(); ++i) {
+        if (compact)
+            std::snprintf(text, sizeof(text), ",%" PRIu64, v[i + 1]);
+        else
+            std::snprintf(text, sizeof(text), " %s.%s=%" PRIu64, prefix, set.counters[i].name, v[i + 1]);
+        line += text;
+    }
+}
+
+} // namespace
+
+std::string format_line(const Sample& sample, const CounterSet& set, std::span<const uint64_t> binning,
+                        std::span<const uint64_t> rendering, uint64_t chunk_ticks, double t_ms, uint64_t fence,
+                        bool compact)
+{
+    char head[320];
     const auto& info = sample.info;
     std::snprintf(head, sizeof(head),
-                  "pass %" PRIu64 " t_ms=%.1f mode=%s size=%ux%u draws=%u tiles=%u first_tile=%u ibs=%u calls=b%u/r%u "
-                  "chunk_us=%.1f",
+                  compact ? "p %" PRIu64 " t=%.1f m=%s s=%ux%u d=%u ti=%u ft=%u ib=%u c=b%u/r%u cu=%.1f fe=%" PRIu64
+                          : "pass %" PRIu64 " t_ms=%.1f mode=%s size=%ux%u draws=%u tiles=%u first_tile=%u ibs=%u "
+                            "calls=b%u/r%u chunk_us=%.1f fence=%" PRIu64,
                   sample.pass, t_ms, info.mode, info.width, info.height, info.draws, info.tiles, info.first_tile,
-                  info.ibs, sample.wraps.binning, sample.wraps.rendering, double(chunk_ticks) * 1e6 / clock_frequency);
+                  info.ibs, sample.wraps.binning, sample.wraps.rendering, double(chunk_ticks) * 1e6 / clock_frequency,
+                  fence);
     std::string line = head;
-    line += " fs=";
+    line += compact ? " f=" : " fs=";
     line += info.fragments.empty() ? "none" : info.fragments;
-    const auto site = [&](const char* prefix, std::span<const uint64_t, values> v) {
-        char text[64];
-        std::snprintf(text, sizeof(text), " %s.us=%.1f", prefix, double(v[0]) * 1e6 / clock_frequency);
-        line += text;
-        for (size_t i = 0; i < counters.size(); ++i) {
-            std::snprintf(text, sizeof(text), " %s.%s=%" PRIu64, prefix, counters[i].name, v[i + 1]);
-            line += text;
-        }
-    };
+    if (!info.variants.empty()) {
+        line += compact ? " v=" : " fsv=";
+        line += info.variants;
+    }
     if (sample.wraps.binning)
-        site("b", binning);
+        append_site(line, "b", set, binning, compact);
     if (sample.wraps.rendering)
-        site("r", rendering);
+        append_site(line, "r", set, rendering, compact);
     return line;
+}
+
+std::string format_draws(const Sample& sample, const CounterSet& set)
+{
+    static constexpr const char* primitives[] = {"point", "line", "linestrip", "tri", "tristrip"};
+    std::string out;
+    for (size_t i = 0; i < sample.info.draw_facts.size(); ++i) {
+        const auto& d = sample.info.draw_facts[i];
+        char text[384];
+        std::snprintf(text, sizeof(text),
+                      "draw %" PRIu64 " %zu fsv=%012" PRIx64 " prim=%s index=%u indirect=%u vertices=%u instances=%u "
+                      "blend=%u fbf=%u params=%u depth_test=%u depth_write=%u samples=%u words=%u wfi=%u "
+                      "wait_for_me=%u wait_mem_writes=%u events=%u memcpy=%u\n",
+                      sample.pass, i, d.fsv, d.primitive < 5 ? primitives[d.primitive] : "?", unsigned(d.index_type),
+                      unsigned(d.indirect), d.vertices, d.instances, unsigned(d.blend), unsigned(d.fbf),
+                      unsigned(d.params), unsigned(d.depth_test), unsigned(d.depth_write), d.samples, d.words,
+                      d.syncs.wfi, d.syncs.wait_for_me, d.syncs.wait_mem_writes, d.syncs.events, d.syncs.memcpy);
+        out += text;
+        if (sample.draw_cpu) {
+            const auto v = sums(sample.draw_cpu + i * site_bytes);
+            std::string line = "drawc " + std::to_string(sample.pass) + " " + std::to_string(i);
+            append_site(line, "r", set, v, true);
+            out += line;
+            out += '\n';
+        }
+    }
+    if (!out.empty())
+        out.pop_back();
+    return out;
+}
+
+std::string format_variant(uint64_t id, const VariantStats& v)
+{
+    char text[512];
+    std::snprintf(text, sizeof(text),
+                  "fsv %012" PRIx64 " name=%s instrs=%u nops=%u preamble=%u mov=%u cov=%u cat=%u,%u,%u,%u,%u,%u,%u,%u "
+                  "loops=%u ss=%u sy=%u sstall=%u systall=%u full_regs=%u half_regs=%u max_waves=%u wave=%u "
+                  "constlen=%u branchstack=%u private_bytes=%" PRIu64 " discard=%u",
+                  id, v.name.empty() ? "none" : v.name.c_str(), v.instrs, v.nops, v.preamble, v.mov, v.cov, v.cat[0],
+                  v.cat[1], v.cat[2], v.cat[3], v.cat[4], v.cat[5], v.cat[6], v.cat[7], v.loops, v.ss, v.sy, v.sstall,
+                  v.systall, v.full_regs, v.half_regs, v.max_waves, v.wave, v.constlen, v.branchstack,
+                  v.private_bytes, unsigned(v.discard));
+    return text;
 }
 
 namespace {
@@ -329,9 +492,36 @@ os_log_t log_handle()
     return handle;
 }
 
-// Mesa a8xx_perfcntrs.json order, split in kernel-sized calls.
-constexpr size_t first_call = NativeAdrenoAbiPerfMaxEntries;
-static_assert(counters.size() > first_call && counters.size() <= 2 * first_call);
+// A set is reserved in kernel-sized calls of at most NativeAdrenoAbiPerfMaxEntries.
+constexpr size_t per_call = NativeAdrenoAbiPerfMaxEntries;
+static_assert(max_counters == 2 * per_call);
+constexpr bool sets_fit()
+{
+    for (const auto& set : counter_sets)
+        if (set.counters.empty() || set.counters.size() > max_counters ||
+            std::string_view(set.counters.back().name) != "cp_always")
+            return false;
+    return true;
+}
+static_assert(sets_fit(), "every set fits two kernel calls and ends with the GPU clock");
+
+// The value of key= in the trigger text: [A-Za-z0-9_.-], at most size - 1 characters; empty when absent.
+void trigger_value(const char* text, const char* key, char* out, size_t size)
+{
+    out[0] = 0;
+    const size_t len = std::strlen(key);
+    for (const char* at = text; (at = std::strstr(at, key)); at += len) {
+        if (at != text && !std::isspace(static_cast<unsigned char>(at[-1])))
+            continue;   // "xset=" is not "set="
+        size_t n = 0;
+        for (at += len; n + 1 < size && (std::isalnum(static_cast<unsigned char>(*at)) || *at == '_' || *at == '-' ||
+                                        *at == '.');
+             ++at)
+            out[n++] = *at;
+        out[n] = 0;
+        return;
+    }
+}
 
 } // namespace
 
@@ -486,6 +676,22 @@ void Profiler::poll_locked(const std::shared_ptr<Transport>& transport, uint64_t
         seconds = unsigned(std::clamp(std::atol(s + 8), 1L, long(max_seconds)));
     if (const char* m = std::strstr(text, "max_mb="))
         cap = uint64_t(std::clamp(std::atol(m + 7), 1L, long(max_bytes >> 20))) << 20;
+    char set_name[16], format[16], brackets[16];
+    trigger_value(text, "set=", set_name, sizeof(set_name));
+    trigger_value(text, "format=", format, sizeof(format));
+    trigger_value(text, "brackets=", brackets, sizeof(brackets));
+    const CounterSet* set = set_name[0] ? find_set(set_name) : &counter_sets[0];
+    const bool known_format = !format[0] || !std::strcmp(format, "full") || !std::strcmp(format, "compact");
+    const bool known_brackets = !brackets[0] || !std::strcmp(brackets, "pass") || !std::strcmp(brackets, "draw");
+    if (!set || !known_format || !known_brackets) {
+        os_log(log_handle(), "gpu-profile: ignored token %{public}s: unknown %{public}s", token,
+               !set ? "set= (work, sp, ras, cp)" : !known_format ? "format= (full, compact)" : "brackets= (pass, draw)");
+        return;
+    }
+    set_ = set;
+    compact_ = !std::strcmp(format, "compact");
+    trigger_value(text, "draws=", draws_, sizeof(draws_));
+    brackets_ = draws_[0] && !std::strcmp(brackets, "draw");
     std::snprintf(name_, sizeof(name_), "%s.%s.txt", trigger_, token);
     fd_ = openat(dir_fd_, name_, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     struct stat out {};
@@ -511,12 +717,16 @@ void Profiler::poll_locked(const std::shared_ptr<Transport>& transport, uint64_t
     end_ = now + seconds * second_;
     next_summary_ = now + 10 * second_;
     ++capture_;
-    passes_ = lines_ = gpu_ticks_ = late_ = lost_ = dropped_ = window_passes_ = window_ticks_ = 0;
+    passes_ = lines_ = gpu_ticks_ = late_ = lost_ = dropped_ = window_passes_ = window_ticks_ = frames_ = 0;
+    variants_.clear();
     std::fill(std::begin(skipped_), std::end(skipped_), 0);
-    std::string header = "gpuprof 1 program=" + std::string(program_) + " token=" + token +
+    std::string header = "gpuprof 2 program=" + std::string(program_) + " token=" + token + " set=" + set_->name +
+                         " format=" + (compact_ ? "compact" : "full") + " draws=" + (draws_[0] ? draws_ : "none") +
+                         " brackets=" + (brackets_ ? "draw" : "pass") +
                          " seconds=" + std::to_string(seconds) + " max_bytes=" + std::to_string(cap) +
                          " generation=" + std::to_string(generation_) + " reapplies=" + std::to_string(reapplies_) +
                          " deferred=" + std::to_string(deferred_) + " counters=";
+    const auto counters = set_->counters;
     for (size_t i = 0; i < counters.size(); ++i) {
         char text[64];
         std::snprintf(text, sizeof(text), "%s%s:%u:%u:0x%x", i ? "," : "", counters[i].name, counters[i].group,
@@ -536,6 +746,7 @@ void Profiler::poll_locked(const std::shared_ptr<Transport>& transport, uint64_t
 
 bool Profiler::reserve_locked(Transport& transport, const char* token)
 {
+    const auto counters = set_->counters;
     NativeAdrenoAbiPerfCountersReply reply{};
     const auto call = [&](size_t first, size_t count, uint32_t op) {
         NativeAdrenoAbiPerfCounters request{};
@@ -547,7 +758,8 @@ bool Profiler::reserve_locked(Transport& transport, const char* token)
         return transport.request(NativeAdrenoMethodPerfCounters, request, reply);
     };
     const auto refuse = [&](const char* what, IOReturn status, size_t first) {
-        std::string text = "gpuprof 1 program=" + std::string(program_) + " token=" + token + " status=" + what;
+        std::string text = "gpuprof 2 program=" + std::string(program_) + " token=" + token + " set=" + set_->name +
+                           " status=" + what;
         char hex[16];
         std::snprintf(hex, sizeof(hex), "0x%x", status);
         text += " ioreturn=";
@@ -555,7 +767,7 @@ bool Profiler::reserve_locked(Transport& transport, const char* token)
         if (status == kIOReturnSuccess || status == kIOReturnNotPermitted || status == kIOReturnBusy ||
             status == kIOReturnBadArgument)
             for (size_t i = 0; i < std::min<size_t>(reply.count, NativeAdrenoAbiPerfMaxEntries); ++i)
-                if (reply.slots[i].status)
+                if (reply.slots[i].status && first + i < counters.size())
                     text += " refused=" + std::string(counters[first + i].name) + ":" +
                             std::to_string(reply.slots[i].status);
         line_locked(text);
@@ -576,25 +788,22 @@ bool Profiler::reserve_locked(Transport& transport, const char* token)
     };
     if (unsupported_)
         return refuse("unsupported", kIOReturnUnsupported, 0);   // said by an earlier call on this process
-    auto status = call(0, first_call, NativeAdrenoPerfGet);
-    if (status == kIOReturnUnsupported) {
-        unsupported_ = true;   // an older kernel: the method does not exist on this connection
-        return refuse("unsupported", status, 0);
-    }
-    if (status != kIOReturnSuccess || !granted(0, first_call)) {
-        if (status == kIOReturnSuccess)
-            call(0, first_call, NativeAdrenoPerfPut);
-        return refuse("refused", status, 0);
-    }
-    const size_t rest = counters.size() - first_call;
-    status = call(first_call, rest, NativeAdrenoPerfGet);
-    if (status != kIOReturnSuccess || !granted(first_call, rest)) {
-        const auto refused = reply;
-        if (status == kIOReturnSuccess)
-            call(first_call, rest, NativeAdrenoPerfPut);
-        call(0, first_call, NativeAdrenoPerfPut);
-        reply = refused;
-        return refuse("refused", status, first_call);
+    for (size_t first = 0; first < counters.size(); first += per_call) {
+        const size_t count = std::min(per_call, counters.size() - first);
+        const auto status = call(first, count, NativeAdrenoPerfGet);
+        if (status == kIOReturnUnsupported && first == 0) {
+            unsupported_ = true;   // an older kernel: the method does not exist on this connection
+            return refuse("unsupported", status, 0);
+        }
+        if (status != kIOReturnSuccess || !granted(first, count)) {
+            const auto refused = reply;
+            if (status == kIOReturnSuccess)
+                call(first, count, NativeAdrenoPerfPut);
+            for (size_t earlier = 0; earlier < first; earlier += per_call)
+                call(earlier, std::min(per_call, counters.size() - earlier), NativeAdrenoPerfPut);
+            reply = refused;
+            return refuse("refused", status, first);
+        }
     }
     generation_ = reply.generation;
     reapplies_ = reply.reapplies;
@@ -608,9 +817,10 @@ void Profiler::release_locked()
     transport_.reset();
     if (!transport)
         return;   // the connection closed: the kernel dropped its references
+    const auto counters = set_->counters;
     uint32_t reapplies = reapplies_;
-    for (const auto& [first, count] : {std::pair{size_t(0), first_call},
-                                       std::pair{first_call, counters.size() - first_call}}) {
+    for (size_t first = 0; first < counters.size(); first += per_call) {
+        const size_t count = std::min(per_call, counters.size() - first);
         NativeAdrenoAbiPerfCounters request{};
         request.op = NativeAdrenoPerfPut;
         request.count = uint32_t(count);
@@ -684,7 +894,9 @@ void Profiler::close_locked(const char* reason)
     summary_locked(now, true);
     release_locked();
     capturing_ = false;
+    // The end line always fits (reserve_bytes): it says how many lines the cap dropped.
     line_locked("end reason=" + std::string(reason) + " passes=" + std::to_string(passes_) +
+                " frames=" + std::to_string(frames_) + " dropped=" + std::to_string(dropped_) +
                 " reapplies=" + std::to_string(reapplies_) + "->" + std::to_string(end_reapplies_));
     flush_locked();
     close(fd_);
@@ -707,7 +919,7 @@ void Profiler::skipped(Refusal refusal) noexcept
     ++skipped_[std::min<size_t>(size_t(refusal), std::size(skipped_) - 1)];
 }
 
-void Profiler::retired(const Sample& sample, bool ok, uint64_t chunk_ticks) noexcept
+void Profiler::retired(const Sample& sample, bool ok, uint64_t chunk_ticks, uint64_t fence) noexcept
 {
     std::lock_guard locked(lock_);
     try {
@@ -721,7 +933,10 @@ void Profiler::retired(const Sample& sample, bool ok, uint64_t chunk_ticks) noex
         }
         const auto binning = sums(sample.cpu, Site::binning), rendering = sums(sample.cpu, Site::rendering);
         const uint64_t now = mach_absolute_time();
-        line_locked(format_line(sample, binning, rendering, chunk_ticks, double(now - start_) * 1e3 / double(second_)));
+        line_locked(format_line(sample, *set_, binning, rendering, chunk_ticks,
+                                double(now - start_) * 1e3 / double(second_), fence, compact_));
+        if (!sample.info.draw_facts.empty())
+            line_locked(format_draws(sample, *set_));
         const uint64_t ticks = (sample.wraps.binning ? binning[0] : 0) + (sample.wraps.rendering ? rendering[0] : 0);
         gpu_ticks_ += ticks;
         window_ticks_ += ticks;
@@ -730,6 +945,63 @@ void Profiler::retired(const Sample& sample, bool ok, uint64_t chunk_ticks) noex
             close_locked("time");
         else
             summary_locked(now, false);
+    } catch (...) {
+        close_locked("error");
+    }
+}
+
+bool Profiler::wants_draws(std::string_view fragments) noexcept
+{
+    std::lock_guard locked(lock_);
+    if (!capturing_ || !draws_[0])
+        return false;
+    const std::string_view want(draws_);
+    while (!fragments.empty()) {
+        const size_t comma = fragments.find(',');
+        if (fragments.substr(0, comma) == want)
+            return true;
+        if (comma == std::string_view::npos)
+            break;
+        fragments.remove_prefix(comma + 1);
+    }
+    return false;
+}
+
+bool Profiler::draw_brackets() noexcept
+{
+    std::lock_guard locked(lock_);
+    return capturing_ && brackets_;
+}
+
+bool Profiler::variant_known(uint64_t id) noexcept
+{
+    std::lock_guard locked(lock_);
+    return !capturing_ || std::find(variants_.begin(), variants_.end(), id) != variants_.end();
+}
+
+void Profiler::variant(uint64_t id, const VariantStats& stats) noexcept
+{
+    std::lock_guard locked(lock_);
+    try {
+        if (!capturing_ || std::find(variants_.begin(), variants_.end(), id) != variants_.end())
+            return;
+        variants_.push_back(id);
+        line_locked(format_variant(id, stats));
+    } catch (...) {
+        close_locked("error");
+    }
+}
+
+void Profiler::frame(const char* kind, uint64_t fence) noexcept
+{
+    std::lock_guard locked(lock_);
+    try {
+        if (!capturing_)
+            return;
+        char text[128];
+        std::snprintf(text, sizeof(text), "frame %" PRIu64 " kind=%s fence=%" PRIu64 " t_ms=%.1f", ++frames_, kind,
+                      fence, double(mach_absolute_time() - start_) * 1e3 / double(second_));
+        line_locked(text);
     } catch (...) {
         close_locked("error");
     }

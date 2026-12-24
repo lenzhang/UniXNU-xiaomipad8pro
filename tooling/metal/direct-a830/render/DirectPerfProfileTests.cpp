@@ -5,6 +5,7 @@
 #include "../RegisterPack.hpp"
 #include "adreno_pm4.xml.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,9 +37,9 @@ void require(bool condition, const std::string& what)
 constexpr uint64_t render_ib = 0x1'0000'1000, binning_ib = 0x1'0000'8000, samples = 0x1'2000'0000;
 constexpr uint64_t other_ib = 0x1'0000'9000;
 
-std::array<uint16_t, perf::counters.size()> registers()
+std::array<uint16_t, perf::work_counters.size()> registers()
 {
-    std::array<uint16_t, perf::counters.size()> r{};
+    std::array<uint16_t, perf::work_counters.size()> r{};
     for (size_t i = 0; i < r.size(); ++i)
         r[i] = uint16_t(0x200 + 2 * i);
     return r;
@@ -107,11 +108,14 @@ uint64_t qword(std::span<const uint32_t> w) { return w[0] | (uint64_t(w[1]) << 3
 // (WFI, CP_BARRIER 1) then one CP_REG_TO_MEM per counter (counter_reg_lo | 64B) into begin; end = barrier, the reads
 // into end, barrier, CP_MEM_TO_MEM(WAIT_FOR_MEM_WRITES | DOUBLE | NEG_C, result, result, end, begin) per counter, then
 // CP_WAIT_MEM_WRITES. Our value 0 is the always-on clock (CmdWriteTimestamp's CP_REG_TO_MEM CNT 2, 64B).
-size_t check_bracket(const std::vector<Packet>& p, size_t i, perf::Site site, uint64_t ib, const std::string& label)
+// ib: the call the bracket wraps; 0: the bracket wraps `inner` packets (a per-draw bracket). base: the samples.
+size_t check_bracket(const std::vector<Packet>& p, size_t i, perf::Site site, uint64_t ib, const std::string& label,
+                     uint64_t base = samples, size_t inner = 0)
 {
     const auto regs = registers();
-    const uint64_t begin = samples + perf::begin_offset(site), end = samples + perf::end_offset(site),
-                   sum = samples + perf::sum_offset(site);
+    const size_t values = regs.size() + 1;
+    const uint64_t begin = base + perf::begin_offset(site), end = base + perf::end_offset(site),
+                   sum = base + perf::sum_offset(site);
     const uint32_t clock = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) | CP_REG_TO_MEM_0_CNT(2) |
                            CP_REG_TO_MEM_0_64B;
     const auto barrier = [&](const std::string& where) {
@@ -122,7 +126,7 @@ size_t check_bracket(const std::vector<Packet>& p, size_t i, perf::Site site, ui
         ++i;
     };
     const auto reads = [&](uint64_t base, const std::string& where) {
-        for (size_t v = 0; v < perf::values; ++v, ++i) {
+        for (size_t v = 0; v < values; ++v, ++i) {
             require(!p[i].register_write && p[i].id == CP_REG_TO_MEM && p[i].payload.size() == 3,
                     label + where + ": CP_REG_TO_MEM " + std::to_string(v));
             const uint32_t want = v ? CP_REG_TO_MEM_0_REG(regs[v - 1]) | CP_REG_TO_MEM_0_64B : clock;
@@ -132,12 +136,16 @@ size_t check_bracket(const std::vector<Packet>& p, size_t i, perf::Site site, ui
     };
     barrier(" begin");
     reads(begin, " begin");
-    require(!p[i].register_write && p[i].id == CP_INDIRECT_BUFFER && qword(p[i].payload) == ib, label + ": the call");
-    ++i;
+    if (ib) {
+        require(!p[i].register_write && p[i].id == CP_INDIRECT_BUFFER && qword(p[i].payload) == ib, label + ": the call");
+        ++i;
+    } else {
+        i += inner;
+    }
     barrier(" end");
     reads(end, " end");
     barrier(" accumulate");
-    for (size_t v = 0; v < perf::values; ++v, ++i) {
+    for (size_t v = 0; v < values; ++v, ++i) {
         require(!p[i].register_write && p[i].id == CP_MEM_TO_MEM && p[i].payload.size() == 9, label + ": MEM_TO_MEM");
         require(p[i].payload[0] == (CP_MEM_TO_MEM_0_WAIT_FOR_MEM_WRITES | CP_MEM_TO_MEM_0_DOUBLE | CP_MEM_TO_MEM_0_NEG_C),
                 label + ": sum += end - begin flags");
@@ -160,7 +168,7 @@ void reference_shapes()
     require(perf::instrument(plain, render_ib, 0, samples, regs, 0xfffff, out, wraps, &ins) == perf::Refusal::none,
             "sysmem pass instruments");
     require(wraps.rendering == 1 && wraps.binning == 0, "sysmem: one rendering bracket");
-    require(out.size() == plain.size() + perf::begin_words + perf::end_words, "sysmem: begin + end words");
+    require(out.size() == plain.size() + perf::begin_words(regs.size()) + perf::end_words(regs.size()), "sysmem: begin + end words");
     auto p = packets(out);
     size_t i = 3;   // thread, state, WFI
     i = check_bracket(p, i, perf::Site::rendering, render_ib, "sysmem");
@@ -235,8 +243,11 @@ void refusals()
     broken.resize(broken.size() - 2);   // the event's payload and the last WFI: a header without its payload
     require(perf::instrument(broken, render_ib, 0, samples, regs, 0xfffff, out, wraps) == perf::Refusal::malformed,
             "an unreadable stream is refused");
-    require(perf::instrument(pass, render_ib, 0, samples, std::span(regs).first(3), 0xfffff, out, wraps) ==
-                perf::Refusal::malformed, "a short register list is refused");
+    require(perf::instrument(pass, render_ib, 0, samples, {}, 0xfffff, out, wraps) == perf::Refusal::malformed,
+            "an empty register list is refused");
+    std::vector<uint16_t> too_many(perf::max_counters + 1, 0x200);
+    require(perf::instrument(pass, render_ib, 0, samples, too_many, 0xfffff, out, wraps) == perf::Refusal::malformed,
+            "more registers than two kernel calls hold is refused");
 }
 
 void parser_errors()
@@ -257,7 +268,7 @@ void parser_errors()
             at += 1 + q.payload.size();
         }
         auto cut = out;
-        cut.erase(cut.begin() + std::ptrdiff_t(last_call), cut.begin() + std::ptrdiff_t(last_call + perf::end_words));
+        cut.erase(cut.begin() + std::ptrdiff_t(last_call), cut.begin() + std::ptrdiff_t(last_call + perf::end_words(regs.size())));
         const auto shape = perf::parse(cut, render_ib, binning_ib, samples, regs);
         require(shape.error.find("missing end") == 0, "missing end is found: " + shape.error);
         auto partial = out;
@@ -270,9 +281,10 @@ void parser_errors()
         std::vector<uint32_t> once;
         require(perf::instrument(sysmem_pass(), render_ib, 0, samples, regs, 0xfffff, once, wraps) ==
                     perf::Refusal::none, "sysmem");
-        std::vector<uint32_t> begin(once.begin() + 5, once.begin() + 5 + std::ptrdiff_t(perf::begin_words));
+        const auto words = std::ptrdiff_t(perf::begin_words(regs.size()));
+        std::vector<uint32_t> begin(once.begin() + 5, once.begin() + 5 + words);
         auto nested = once;
-        nested.insert(nested.begin() + 5 + std::ptrdiff_t(perf::begin_words), begin.begin(), begin.end());
+        nested.insert(nested.begin() + 5 + words, begin.begin(), begin.end());
         const auto shape = perf::parse(nested, render_ib, 0, samples, regs);
         require(shape.error.find("nested bracket") == 0, "nested bracket is found: " + shape.error);
         // An unwrapped call is found too.
@@ -308,7 +320,7 @@ void merged_pass()
     // Head sync [0, call) and tail sync [after call, end) of pass a.
     const size_t call_at = 5, after = 9;
     require(call_at + ins.shift(call_at, true) == call_at, "a range ending at the call ends before the begin bracket");
-    require(after + ins.shift(after) == after + perf::begin_words + perf::end_words,
+    require(after + ins.shift(after) == after + perf::begin_words(regs.size()) + perf::end_words(regs.size()),
             "a range starting after the call starts after the end bracket");
     require(ia[after + ins.shift(after)] == a[after], "the tail range starts at the same packet");
 }
@@ -467,7 +479,7 @@ void profiler()
         write_trigger(d, "token=r1\n");
         require(!p.active(kernel) && kernel->held() == 0 && kernel->puts == 0, "first call refused: nothing held");
         require(read_file(d + "/piano-gpu-profile.probe.r1.txt").find("status=refused ioreturn=0xe00002e2 refused=" +
-                                                                       std::string(perf::counters[2].name) + ":4") !=
+                                                                       std::string(perf::work_counters[2].name) + ":4") !=
                     std::string::npos, "the refusal names the counter and its status");
         kernel->refuse_call = kernel->gets + 1;   // the second Get of the next attempt
         kernel->refuse_entry = 0;
@@ -481,7 +493,7 @@ void profiler()
         perf::Profiler p("probe", dir, geteuid());
         perf::Profiler::Scope scope(p);
         write_trigger(d, "token=c1 seconds=30\n");
-        require(p.active(kernel) && kernel->gets == 2 && kernel->held() == int(perf::counters.size()),
+        require(p.active(kernel) && kernel->gets == 2 && kernel->held() == int(perf::work_counters.size()),
                 "capture: two kernel calls hold every counter");
         auto other = std::make_shared<FakeKernel>();
         require(!p.active(other), "another connection is not profiled");
@@ -493,33 +505,34 @@ void profiler()
         s.wraps = {1, 4};
         s.info = {1587, 966, 12, 20, 0, 3, "gmem", "particle_quad_frag,sky_frag"};
         p.claim(s);
-        std::array<uint64_t, perf::values> sums{};
-        for (size_t v = 0; v < perf::values; ++v)
+        std::array<uint64_t, perf::max_values> sums{};
+        for (size_t v = 0; v < perf::max_values; ++v)
             sums[v] = 1000 + v;
         sums[0] = 19'200 | (uint64_t{0xab} << 48);   // 1 ms, with bits above the 48-bit clock
         std::memcpy(mem.data() + perf::sum_offset(perf::Site::rendering), sums.data(), sizeof(sums));
         sums[0] = 1'920;
         std::memcpy(mem.data() + perf::sum_offset(perf::Site::binning), sums.data(), sizeof(sums));
-        p.retired(s, true, 19'200 * 2);
-        p.retired(s, false, 0);
+        p.retired(s, true, 19'200 * 2, 77);
+        p.retired(s, false, 0, 78);
         perf::Sample stale = s;
         stale.capture = 0;
-        p.retired(stale, true, 0);
+        p.retired(stale, true, 0, 79);
         p.stop("test");
-        require(kernel->held() == 0 && kernel->puts == 2 && kernel->put_entries == perf::counters.size(),
+        require(kernel->held() == 0 && kernel->puts == 2 && kernel->put_entries == perf::work_counters.size(),
                 "the end puts every counter back");
         const auto text = read_file(d + "/piano-gpu-profile.probe.c1.txt");
-        require(text.find("gpuprof 1 program=probe token=c1 seconds=30") == 0, "header first: " + text.substr(0, 80));
+        require(text.find("gpuprof 2 program=probe token=c1 set=work format=full draws=none brackets=pass seconds=30") == 0,
+                "header first: " + text.substr(0, 120));
         require(text.find("deferred=1") != std::string::npos && text.find("cp_busy:0:3:0x1b6") != std::string::npos,
                 "header: deferred flag and counter offsets");
         require(text.find("pass 1 t_ms=") != std::string::npos &&
                     text.find(" mode=gmem size=1587x966 draws=12 tiles=20 first_tile=0 ibs=3 calls=b1/r4 chunk_us=2000.0 "
-                              "fs=particle_quad_frag,sky_frag b.us=100.0 b.cp_busy=1001") != std::string::npos &&
+                              "fence=77 fs=particle_quad_frag,sky_frag b.us=100.0 b.cp_busy=1001") != std::string::npos &&
                     text.find(" r.us=1000.0 r.cp_busy=1001 r.sp_busy=1002") != std::string::npos &&
                     text.find(" r.ccu_gmem_write=1028 r.cp_always=1029\n") != std::string::npos,
                 "the pass line: " + text);
         require(text.find("late=1 lost=1") != std::string::npos, "a lost and a late pass are counted, not written");
-        require(text.find("end reason=test passes=1 reapplies=3->5") != std::string::npos, "end line");
+        require(text.find("end reason=test passes=1 frames=0 dropped=0 reapplies=3->5") != std::string::npos, "end line");
         write_trigger(d, "token=c1 seconds=30\n");
         p.poll_now_for_test();
         require(!p.active(kernel), "a used token does not start again");
@@ -530,14 +543,18 @@ void profiler()
         perf::Sample big = s;
         p.claim(big);
         for (int i = 0; i < 4000; ++i)
-            p.retired(big, true, 0);
+            p.retired(big, true, 0, 1);
         p.stop("test");
         struct stat st {};
         require(stat((d + "/piano-gpu-profile.probe.c2.txt").c_str(), &st) == 0 && st.st_size <= (1 << 20),
                 "the file stays under max_mb");
         const auto capped = read_file(d + "/piano-gpu-profile.probe.c2.txt");
+        const size_t end_at = capped.find("end reason=test");
         require(capped.find("dropped=") != std::string::npos && capped.find("dropped=0 ") == std::string::npos &&
-                    capped.find("end reason=test") != std::string::npos, "dropped lines are counted; the end fits");
+                    end_at != std::string::npos, "dropped lines are counted; the end fits");
+        const size_t dropped_at = capped.find(" dropped=", end_at);
+        require(dropped_at != std::string::npos && std::atol(capped.c_str() + dropped_at + 9) > 1000,
+                "the end line says how many lines the cap dropped");
         // A connection that closed: the kernel dropped its references; stop does not call it.
         write_trigger(d, "token=c3\n");
         p.poll_now_for_test();
@@ -553,6 +570,220 @@ void profiler()
     require(std::system(cleanup.c_str()) == 0, "temp dir removed");
 }
 
+// Every set against the kernel's allowlist (package/PianoA830/adreno830/A830PerfctrTable.h on the perf-counter kernel
+// branches, generated by scripts/derive-a830-perfctr.py): allowed group, countable below the group's bound (Mesa enum
+// maximum + 1), per-group count within the group's counters (CP: 13, the kernel keeps counter 0), at most two
+// kernel calls, names unique, cp_always last.
+void sets_fit_the_allowlist()
+{
+    struct Limit { int counters; int bound; };
+    std::map<uint16_t, Limit> allow{{0, {13, 91}},  {2, {8, 87}},   {3, {8, 28}},   {4, {6, 137}},  {5, {6, 71}},
+                                    {6, {4, 119}},  {7, {4, 39}},   {8, {24, 203}}, {9, {12, 143}}, {10, {24, 205}},
+                                    {11, {8, 56}},  {12, {2, 8}},   {13, {5, 137}}, {14, {4, 34}},  {15, {4, 63}},
+                                    {16, {4, 49}}};
+    require(perf::find_set("work") == &perf::counter_sets[0] && perf::find_set("sp") && perf::find_set("ras") &&
+                perf::find_set("cp") && !perf::find_set("busy") && !perf::find_set(""), "find_set");
+    for (const auto& set : perf::counter_sets) {
+        const std::string name = set.name;
+        require(!set.counters.empty() && set.counters.size() <= perf::max_counters &&
+                    set.counters.size() <= 2 * NativeAdrenoAbiPerfMaxEntries, name + ": two kernel calls");
+        require(std::string(set.counters.back().name) == "cp_always" && set.counters.back().group == perf::CP &&
+                    set.counters.back().countable == 1, name + ": the GPU clock last");
+        std::map<uint16_t, int> per_group;
+        std::map<std::string, int> names;
+        for (const auto& c : set.counters) {
+            const auto limit = allow.find(c.group);
+            require(limit != allow.end(), name + ": " + c.name + " in an allowed group");
+            require(c.countable > 0 && c.countable < limit->second.bound, name + ": " + c.name + " countable in bounds");
+            ++per_group[c.group];
+            require(++names[c.name] == 1, name + ": " + c.name + " once");
+        }
+        for (const auto& [group, n] : per_group)
+            require(n <= allow[group].counters, name + ": group " + std::to_string(group) + " holds " +
+                                                    std::to_string(n) + " counters");
+    }
+    require(perf::sp_counters.size() == 32 && perf::ras_counters.size() == 31 && perf::cp_counters.size() == 23 &&
+                perf::work_counters.size() == 29, "set sizes");
+}
+
+// Per-draw brackets inside a draw IB: each draw's words wrapped in place, its sums in its own site; boundaries that
+// are not packet starts, or lie in a conditional body, are refused with the IB unchanged.
+void draw_brackets()
+{
+    const auto regs = registers();
+    std::vector<uint32_t> ib;
+    std::vector<perf::DrawWords> draws;
+    const auto draw = [&](bool sync) {
+        perf::DrawWords d{uint32_t(ib.size()), 0, false, sync};
+        if (sync) {
+            op(ib, CP_WAIT_FOR_ME);
+            op(ib, CP_MEMCPY, {4, 0, 1, 0, 1});
+            op(ib, CP_WAIT_MEM_WRITES);
+            op(ib, CP_EVENT_WRITE7, {CACHE_INVALIDATE7});
+            op(ib, CP_WAIT_FOR_IDLE);
+        }
+        reg(ib, 0x8e07, 0x10);
+        op(ib, CP_DRAW_INDX_OFFSET, {0, 1, 3});
+        d.end = uint32_t(ib.size());
+        draws.push_back(d);
+    };
+    reg(ib, 0x8800, 1);   // IB preamble outside any draw
+    draw(false);
+    draw(true);
+    draw(false);
+    op(ib, CP_WAIT_FOR_IDLE);   // the tail
+    const auto plain = ib;
+    const auto syncs = perf::count_syncs(std::span(plain).subspan(draws[1].begin, draws[1].end - draws[1].begin));
+    require(syncs.wfi == 1 && syncs.wait_for_me == 1 && syncs.wait_mem_writes == 1 && syncs.events == 1 &&
+                syncs.memcpy == 1, "count_syncs: the indirect-parameter drain of one draw");
+    const auto quiet = perf::count_syncs(std::span(plain).subspan(draws[0].begin, draws[0].end - draws[0].begin));
+    require(quiet.wfi == 0 && quiet.events == 0 && quiet.memcpy == 0, "count_syncs: a plain draw");
+    auto bracketed = plain;
+    require(perf::instrument_draws(bracketed, draws, samples, regs, 0xfffff) == perf::Refusal::none, "3 draws");
+    const size_t per = perf::begin_words(regs.size()) + perf::end_words(regs.size());
+    require(bracketed.size() == plain.size() + 3 * per, "3 brackets added");
+    auto p = packets(bracketed);
+    size_t i = 1;   // the preamble register write
+    const size_t inner[3] = {2, 7, 2};
+    for (size_t d = 0; d < 3; ++d)
+        i = check_bracket(p, i, perf::Site::binning, 0, "draw " + std::to_string(d), samples + d * perf::site_bytes,
+                          inner[d]);
+    require(i + 1 == p.size() && p[i].id == CP_WAIT_FOR_IDLE, "the tail stays after the last bracket");
+    // Refusals keep the IB as it was.
+    auto mid = draws;
+    mid[1].begin += 1;   // inside the WAIT_FOR_ME header's packet? it has no payload: inside the MEMCPY then
+    mid[1].begin += 1;
+    auto copy = plain;
+    require(perf::instrument_draws(copy, mid, samples, regs, 0xfffff) == perf::Refusal::malformed && copy == plain,
+            "a boundary inside a packet is refused");
+    std::vector<uint32_t> cond;
+    std::vector<perf::DrawWords> in_body;
+    op(cond, CP_COND_REG_EXEC, {CP_COND_REG_EXEC_0_MODE(PRED_TEST), 4});
+    in_body.push_back({uint32_t(cond.size()), 0, false, false});
+    op(cond, CP_DRAW_INDX_OFFSET, {0, 1, 3});
+    in_body.back().end = uint32_t(cond.size());
+    copy = cond;
+    require(perf::instrument_draws(copy, in_body, samples, regs, 0xfffff) == perf::Refusal::conditional && copy == cond,
+            "a draw inside a conditional body is refused");
+    copy = plain;
+    require(perf::instrument_draws(copy, draws, samples, regs, plain.size() + per) == perf::Refusal::too_large &&
+                copy == plain, "over the IB limit is refused");
+    require(perf::instrument_draws(copy, {}, samples, regs, 0xfffff) == perf::Refusal::no_call, "no draws");
+}
+
+// The trigger's set=, format=, draws=, brackets=; compact lines; frame, fsv and draw lines.
+void profiler_keys()
+{
+    const char* base = std::getenv("TMPDIR");
+    std::string pattern = std::string(base && *base ? base : "/tmp") + "/perfkeys.XXXXXX";
+    std::vector<char> buf(pattern.begin(), pattern.end());
+    buf.push_back(0);
+    const char* dir = mkdtemp(buf.data());
+    require(dir != nullptr, "temp dir");
+    chmod(dir, 0700);
+    const std::string d = dir;
+    auto kernel = std::make_shared<FakeKernel>();
+    perf::Profiler p("probe", dir, geteuid());
+    perf::Profiler::Scope scope(p);
+    // Unknown values: ignored, nothing reserved, no file.
+    for (const char* bad : {"token=k0 set=busy\n", "token=k1 format=xml\n", "token=k2 brackets=tile\n"}) {
+        write_trigger(d, bad);
+        p.poll_now_for_test();
+        require(!p.active(kernel) && kernel->gets == 0, std::string("ignored: ") + bad);
+    }
+    struct stat st {};
+    require(stat((d + "/piano-gpu-profile.probe.k0.txt").c_str(), &st) != 0, "no file for an unknown set");
+    // set=sp, compact, a detailed pass with per-draw brackets.
+    write_trigger(d, "token=k3 seconds=30 set=sp format=compact draws=particle_quad_frag brackets=draw\n");
+    p.poll_now_for_test();
+    require(p.active(kernel) && kernel->gets == 2 && kernel->held() == 32 && p.registers().size() == 32,
+            "set=sp: 32 counters in two calls");
+    require(&p.set() == perf::find_set("sp"), "the set");
+    require(p.wants_draws("fragment_skybox_texture1d,particle_quad_frag") && !p.wants_draws("post_process") &&
+                !p.wants_draws("particle_quad_frag_x") && p.draw_brackets(), "draws= names one fragment function");
+    perf::VariantStats v{.name = "particle_quad_frag", .instrs = 21, .loops = 1};
+    v.cat[4] = 3;
+    v.full_regs = 40;
+    require(!p.variant_known(0xabc), "a new variant");
+    p.variant(0xabc, v);
+    p.variant(0xabc, v);
+    require(p.variant_known(0xabc), "known after its line");
+    std::vector<std::byte> mem(perf::sample_bytes), draws_mem(perf::draw_sample_bytes(2));
+    perf::Sample s;
+    s.cpu = mem.data();
+    s.draw_cpu = draws_mem.data();
+    s.draw_bytes = draws_mem.size();
+    s.wraps = {0, 2};
+    s.info.width = 252;
+    s.info.height = 96;
+    s.info.draws = 2;
+    s.info.mode = "gmem";
+    s.info.fragments = "fragment_skybox_texture1d,particle_quad_frag";
+    s.info.variants = "000000000def,000000000abc";
+    perf::DrawFacts f;
+    f.fsv = 0xabc;
+    f.vertices = 4;
+    f.instances = 300;
+    f.primitive = 4;
+    f.indirect = true;
+    f.params = true;
+    f.syncs.wfi = 1;
+    s.info.draw_facts = {f, f};
+    p.claim(s);
+    std::array<uint64_t, perf::max_values> sums{};
+    for (size_t k = 0; k < sums.size(); ++k)
+        sums[k] = 10 + k;
+    sums[0] = 19'200;
+    std::memcpy(mem.data() + perf::sum_offset(perf::Site::rendering), sums.data(), sizeof(sums));
+    sums[0] = 1'920;
+    std::memcpy(draws_mem.data() + perf::site_bytes + 2 * perf::max_values * 8, sums.data(), sizeof(sums));
+    p.retired(s, true, 0, 501);
+    p.frame("swap", 501);
+    p.stop("test");
+    const auto text = read_file(d + "/piano-gpu-profile.probe.k3.txt");
+    require(text.find("gpuprof 2 program=probe token=k3 set=sp format=compact draws=particle_quad_frag brackets=draw") == 0,
+            "header: " + text.substr(0, 120));
+    require(text.find("sp_nonexec:10:7:") != std::string::npos && text.find("hlsq_l0_ins_miss:4:81:") != std::string::npos,
+            "header lists the sp set");
+    const size_t fsv = text.find("fsv 000000000abc name=particle_quad_frag instrs=21 ");
+    require(fsv != std::string::npos && text.find("fsv 000000000abc", fsv + 1) == std::string::npos &&
+                text.find("cat=0,0,0,0,3,0,0,0 loops=1") != std::string::npos &&
+                text.find("full_regs=40") != std::string::npos, "one fsv line per variant: " + text);
+    require(text.find("p 1 t=") != std::string::npos &&
+                text.find(" m=gmem s=252x96 d=2 ti=0 ft=0 ib=0 c=b0/r2 cu=0.0 fe=501 "
+                          "f=fragment_skybox_texture1d,particle_quad_frag v=000000000def,000000000abc r=1000.0,11,12,") !=
+                    std::string::npos, "compact pass line: " + text);
+    const size_t line = text.find("p 1 t=");
+    const size_t eol = text.find('\n', line);
+    const std::string pass = text.substr(line, eol - line);
+    const std::string values = pass.substr(pass.find(" r=") + 3);
+    require(size_t(std::count(values.begin(), values.end(), ',')) == perf::sp_counters.size(),
+            "compact: the clock then one value per counter");
+    require(text.find("draw 1 0 fsv=000000000abc prim=tristrip index=0 indirect=1 vertices=4 instances=300 blend=0 "
+                      "fbf=0 params=1 depth_test=0 depth_write=0 samples=1 words=0 wfi=1 ") != std::string::npos,
+            "draw facts line");
+    require(text.find("drawc 1 0 r=0.0,0,0,") != std::string::npos && text.find("drawc 1 1 r=100.0,11,12,") !=
+                std::string::npos, "per-draw counter lines (draw 1's site)");
+    require(text.find("frame 1 kind=swap fence=501 t_ms=") != std::string::npos, "frame line");
+    require(text.find("end reason=test passes=1 frames=1 dropped=0 ") != std::string::npos, "end line counts frames");
+    // A plain capture afterwards is the work set again, full format, no draws.
+    write_trigger(d, "token=k4\n");
+    p.poll_now_for_test();
+    require(p.active(kernel) && p.registers().size() == perf::work_counters.size() && !p.draw_brackets() &&
+                !p.wants_draws("particle_quad_frag"), "defaults: work, no draws");
+    p.frame("present", 0);
+    p.stop("test");
+    require(read_file(d + "/piano-gpu-profile.probe.k4.txt").find("set=work format=full draws=none brackets=pass") !=
+                std::string::npos, "default header");
+    // brackets=draw without draws= has no pass to bracket.
+    write_trigger(d, "token=k5 brackets=draw\n");
+    p.poll_now_for_test();
+    require(p.active(kernel) && !p.draw_brackets(), "brackets=draw needs draws=");
+    p.stop("test");
+    std::string cleanup = std::string("rm -rf '") + dir + "'";
+    require(std::system(cleanup.c_str()) == 0, "temp dir removed");
+}
+
 } // namespace
 
 int main()
@@ -562,7 +793,11 @@ int main()
     parser_errors();
     merged_pass();
     profiler();
-    std::printf("perf-profile: PASS (%u checks: reference shapes, 6 refusals, parser errors, merged pass, trigger, "
-                "kernel unsupported/refused, capture file)\n", checks);
+    sets_fit_the_allowlist();
+    draw_brackets();
+    profiler_keys();
+    std::printf("perf-profile: PASS (%u checks: reference shapes, 7 refusals, parser errors, merged pass, trigger, "
+                "kernel unsupported/refused, capture file, sets vs the allowlist, per-draw brackets, trigger keys, "
+                "compact/frame/fsv/draw lines)\n", checks);
     return 0;
 }
