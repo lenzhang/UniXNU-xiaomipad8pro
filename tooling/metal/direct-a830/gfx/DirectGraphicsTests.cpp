@@ -154,7 +154,8 @@ std::string check_program(const ProgramInfo& info, bool inspect_opcodes)
     return text;
 }
 
-std::pair<unsigned, unsigned> loop_global_loads(std::string_view assembly)
+std::pair<unsigned, unsigned> loop_global_loads(std::string_view assembly,
+                                                 std::string_view opcode = "ldg.u32")
 {
     std::vector<std::string> lines;
     std::map<std::string, size_t> labels;
@@ -205,8 +206,23 @@ std::pair<unsigned, unsigned> loop_global_loads(std::string_view assembly)
                 nested[i] = true;
     unsigned loads = 0;
     for (size_t i = loop_begin; i <= loop_end && i < lines.size(); ++i)
-        loads += !nested[i] && lines[i].find("ldg.u32") != std::string::npos;
+        loads += !nested[i] && lines[i].find(opcode) != std::string::npos;
     return {unsigned(intervals.size()), loads};
+}
+
+unsigned opcode_count(std::string_view assembly, std::string_view opcode)
+{
+    unsigned count = 0;
+    size_t start = 0;
+    while (start <= assembly.size()) {
+        const size_t end = assembly.find('\n', start);
+        const std::string_view line = assembly.substr(start, end - start);
+        count += line.find(opcode) != std::string_view::npos;
+        if (end == std::string_view::npos)
+            break;
+        start = end + 1;
+    }
+    return count;
 }
 
 ResidentStage resident(uint64_t base, const ProgramInfo& program, const StageUpload& upload)
@@ -383,7 +399,17 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
     packets += count;
 }
 
-enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, GlobalLoop, GlobalAtomic, Msaa, Coverage, VertexTexture, VertexWrite };
+enum class Scenario {
+    Quad, Mesh, GBuffer, Cutout, Transform,
+    GlobalLoop, GlobalAtomic, GlobalDynamicLoadStoreLoad, GlobalDynamicStores,
+    GlobalDynamicAtomic, GlobalDynamicVolatile, GlobalAlias, GlobalConditional,
+    Msaa, Coverage, VertexTexture, VertexWrite
+};
+
+bool global_scenario(Scenario scenario)
+{
+    return scenario >= Scenario::GlobalLoop && scenario <= Scenario::GlobalConditional;
+}
 
 void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
              const char* vertex, const char* fragment, std::span<const uint8_t> fragment_library = {})
@@ -462,10 +488,9 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     const auto& bin_link = pipeline.linkage(Pass::Binning);
     check_link(render_link, render_pm4);
     check(!bin_link.fragment_components && bin_link.position == 0 &&
-          (scenario == Scenario::GlobalLoop || scenario == Scenario::GlobalAtomic ||
-           bin_link.outputs.size() < render_link.outputs.size()),
+          (global_scenario(scenario) || bin_link.outputs.size() < render_link.outputs.size()),
           "binning exports position and raster builtins");
-    check(scenario == Scenario::GlobalLoop || scenario == Scenario::GlobalAtomic ||
+    check(global_scenario(scenario) ||
           (render_link.fragment_components > 0 && render_link.position > 0),
           "rendering has live fragment varyings");
     const auto depth = render_pm4.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL);
@@ -573,7 +598,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
         check(fs_asm.find("atomic.g") != std::string::npos,
               "offset-table fixture retains its device atomics");
         check(loops > 0, "offset-table fixture retains a backward-branch loop");
-        check(loads <= 28, "nine chased loads plus five atomic/CAS loads remain in the offset-table "
+        check(loads <= 14, "nine chased loads plus five atomic/CAS loads remain in the offset-table "
                             "loop, got " + std::to_string(loads));
         break;
     }
@@ -583,6 +608,34 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
               "atomic-table fixture retains its loop and atomics");
         check(loads == 20, "a slot reached by atomics is never marked read-only or CSE'd, got " +
                                std::to_string(loads));
+        break;
+    }
+    case Scenario::GlobalDynamicLoadStoreLoad:
+    case Scenario::GlobalDynamicAtomic:
+    case Scenario::GlobalDynamicVolatile:
+    case Scenario::GlobalAlias: {
+        const unsigned loads = opcode_count(fs_asm, "ldg.u32");
+        const unsigned expected = scenario == Scenario::GlobalAlias ? 14 : 9;
+        check(loads == expected, "a write through a loaded or aliased pointer keeps both data loads; "
+                                 "expected " + std::to_string(expected) + " total plain global loads, got " +
+                                 std::to_string(loads));
+        check(opcode_count(fs_asm, "stg.u32") == 1 ||
+                  (scenario == Scenario::GlobalDynamicAtomic && fs_asm.find("atomic.g") != std::string::npos),
+              "the intervening wide store, atomic, or volatile access remains");
+        break;
+    }
+    case Scenario::GlobalDynamicStores: {
+        const unsigned stores = opcode_count(fs_asm, "stg.u32");
+        check(stores == 3, "three wide stores through a loaded pointer all remain, got " +
+                               std::to_string(stores));
+        check(opcode_count(fs_asm, "ldg.u32") == 8, "the final wide load and root reads remain");
+        break;
+    }
+    case Scenario::GlobalConditional: {
+        const auto [loops, loads] = loop_global_loads(fs_asm, "ldg.u32");
+        check(loops > 0, "conditional fixture retains its zero-trip loop");
+        check(loads > 0 && opcode_count(fs_asm, "ldg.u32") >= loads,
+              "a conditional global load is not hoisted above its condition");
         break;
     }
     case Scenario::Msaa:
@@ -808,6 +861,14 @@ int main(int argc, char** argv)
         fixture(library, Scenario::Transform, "constant-buffer transforms", "transform_vs", "transform_fs");
         fixture(library, Scenario::GlobalLoop, "read-only device-offset table loop", "quad_vs", "global_loop_fs", global);
         fixture(library, Scenario::GlobalAtomic, "atomic device-offset table loop", "quad_vs", "global_atomic_fs", global);
+        fixture(library, Scenario::GlobalDynamicLoadStoreLoad, "loaded-pointer load/store/load", "quad_vs", "global_dynamic_lsl_fs", global);
+        fixture(library, Scenario::GlobalDynamicStores, "three loaded-pointer stores", "quad_vs", "global_dynamic_stores_fs", global);
+        fixture(library, Scenario::GlobalDynamicAtomic, "loaded-pointer atomic ordering", "quad_vs", "global_dynamic_atomic_fs", global);
+        fixture(library, Scenario::GlobalDynamicVolatile, "loaded-pointer volatile ordering", "quad_vs", "global_dynamic_volatile_fs", global);
+        // Coherent device accesses require VulkanMemoryModel, which the Direct profile does not expose;
+        // their ordering is covered by the translator's coherent-profile tests.
+        fixture(library, Scenario::GlobalAlias, "aliasing through two buffer arguments", "quad_vs", "global_alias_fs", global);
+        fixture(library, Scenario::GlobalConditional, "conditional load in a zero-trip loop", "quad_vs", "global_conditional_fs", global);
         fixture(library, Scenario::Msaa, "4x MSAA per-sample fragment shader", "quad_vs", "msaa_fs");
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");

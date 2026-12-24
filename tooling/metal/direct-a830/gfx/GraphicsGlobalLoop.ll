@@ -179,11 +179,125 @@ exit:
   ret <4 x float> %o0
 }
 
-!air.fragment = !{!0, !17}
+define <4 x float> @global_dynamic_lsl_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  %x = load float, ptr addrspace(1) %q, align 4
+  store float 1.000000e+00, ptr addrspace(1) %q, align 4
+  %y = load float, ptr addrspace(1) %q, align 4
+  %sum = fadd float %x, %y
+  %out = insertelement <4 x float> zeroinitializer, float %sum, i64 0
+  ret <4 x float> %out
+}
+
+define <4 x float> @global_dynamic_stores_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  store float 1.000000e+00, ptr addrspace(1) %q, align 4
+  store float 2.000000e+00, ptr addrspace(1) %q, align 4
+  store float 3.000000e+00, ptr addrspace(1) %q, align 4
+  %v = load float, ptr addrspace(1) %q, align 4
+  %out = insertelement <4 x float> zeroinitializer, float %v, i64 0
+  ret <4 x float> %out
+}
+
+define <4 x float> @global_dynamic_atomic_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 4
+  %x = load float, ptr addrspace(1) %q, align 4
+  %old = atomicrmw add ptr addrspace(1) %q, i32 1 monotonic, align 4
+  %y = load float, ptr addrspace(1) %q, align 4
+  %sum = fadd float %x, %y
+  %oldf = sitofp i32 %old to float
+  %result = fadd float %sum, %oldf
+  %out = insertelement <4 x float> zeroinitializer, float %result, i64 0
+  ret <4 x float> %out
+}
+
+define <4 x float> @global_dynamic_volatile_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  %x = load float, ptr addrspace(1) %q, align 4
+  store volatile float 1.000000e+00, ptr addrspace(1) %q, align 4
+  %y = load float, ptr addrspace(1) %q, align 4
+  %sum = fadd float %x, %y
+  %out = insertelement <4 x float> zeroinitializer, float %sum, i64 0
+  ret <4 x float> %out
+}
+
+define <4 x float> @global_dynamic_coherent_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  %x = load float, ptr addrspace(1) %q, align 4
+  call void @air.store.device_coherent.f32.p1f32(float 1.000000e+00, ptr addrspace(1) %q)
+  %y = load float, ptr addrspace(1) %q, align 4
+  %sum = fadd float %x, %y
+  %out = insertelement <4 x float> zeroinitializer, float %sum, i64 0
+  ret <4 x float> %out
+}
+
+declare void @air.store.device_coherent.f32.p1f32(float, ptr addrspace(1))
+
+define <4 x float> @global_alias_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs_a, ptr addrspace(1) noundef %ptrs_b) {
+entry:
+  %p = load ptr addrspace(1), ptr addrspace(1) %ptrs_a, align 8
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs_b, align 8
+  %x = load float, ptr addrspace(1) %p, align 4
+  store float 1.000000e+00, ptr addrspace(1) %q, align 4
+  %y = load float, ptr addrspace(1) %p, align 4
+  %sum = fadd float %x, %y
+  %out = insertelement <4 x float> zeroinitializer, float %sum, i64 0
+  ret <4 x float> %out
+}
+
+define <4 x float> @global_conditional_fs(<4 x float> noundef %pos, ptr addrspace(1) noundef %ptrs, ptr addrspace(1) noundef %count) {
+entry:
+  %q = load ptr addrspace(1), ptr addrspace(1) %ptrs, align 8
+  %n = load i32, ptr addrspace(1) %count, align 4
+  %empty = icmp eq i32 %n, 0
+  br i1 %empty, label %exit, label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next_i, %skip ]
+  %sum = phi float [ 0.000000e+00, %entry ], [ %next_sum, %skip ]
+  %odd = and i32 %i, 1
+  %take = icmp eq i32 %odd, 0
+  br i1 %take, label %conditional_load, label %skip
+
+conditional_load:
+  %v = load float, ptr addrspace(1) %q, align 4
+  br label %skip
+
+skip:
+  %selected = phi float [ 0.000000e+00, %loop ], [ %v, %conditional_load ]
+  %next_sum = fadd float %sum, %selected
+  %next_i = add i32 %i, 1
+  %more = icmp ult i32 %next_i, %n
+  br i1 %more, label %loop, label %exit
+
+exit:
+  %result = phi float [ 0.000000e+00, %entry ], [ %next_sum, %skip ]
+  %out = insertelement <4 x float> zeroinitializer, float %result, i64 0
+  ret <4 x float> %out
+}
+
+!air.fragment = !{!0, !17, !30, !31, !32, !33, !34, !35, !36}
 !air.version = !{!9}
 !air.language_version = !{!10}
 !0 = !{ptr @global_loop_fs, !1, !2}
 !17 = !{ptr @global_atomic_fs, !1, !2}
+!30 = !{ptr @global_dynamic_lsl_fs, !1, !20}
+!31 = !{ptr @global_dynamic_stores_fs, !1, !20}
+!32 = !{ptr @global_dynamic_atomic_fs, !1, !20}
+!33 = !{ptr @global_dynamic_volatile_fs, !1, !20}
+!34 = !{ptr @global_dynamic_coherent_fs, !1, !20}
+!35 = !{ptr @global_alias_fs, !1, !22}
+!36 = !{ptr @global_conditional_fs, !1, !24}
+!20 = !{!12, !21}
+!21 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"device float *", !"air.arg_name", !"ptrs"}
+!22 = !{!12, !21, !23}
+!23 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"device float *", !"air.arg_name", !"ptrs_b"}
+!24 = !{!12, !21, !14}
 !1 = !{!11}
 !11 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !2 = !{!12, !13, !14, !15, !16}

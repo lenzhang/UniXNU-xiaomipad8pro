@@ -1,0 +1,444 @@
+--- a/crates/metal2vulkan/src/lower/access/dynamic.rs
++++ b/crates/metal2vulkan/src/lower/access/dynamic.rs
+@@ -1017,8 +1017,6 @@
+     /// The entry's `size` and the sink's address, under containment.
+     bounds: Option<(SValue, SValue)>,
+     ops: WordOps,
+-    /// No store, atomic, volatile, or coherent access can reach any buffer this pointer may name.
+-    read_only: bool,
+ }
+ 
+ /// Resolve wide pointer value `p` (a `u64vec2`) for the accesses of `a`: with its coherence (a
+@@ -1068,13 +1066,6 @@
+                 .unwrap_or_else(|| crate::lower::sync::memory_model::coherence(cx.plan)),
+             volatile: ops.1,
+         },
+-        read_only: cx
+-            .plan
+-            .slots
+-            .iter()
+-            .flatten()
+-            .all(|slot| !slot.access.write)
+-            && cx.plan.families.access.ordered.is_empty(),
+     })
+ }
+ 
+@@ -1112,7 +1103,7 @@
+         }
+         None => (base, low, None),
+     };
+-    let mut mem = PsbMem::at(base).with_read_only(b.read_only).with(b.ops);
++    let mut mem = PsbMem::at(base).with(b.ops);
+     match stored {
+         None => {
+             let v = leaf::load(fb, &mut mem, leaf, low)?;
+@@ -1491,7 +1482,7 @@
+             leaf,
+             coherence: None,
+             volatile: false,
+-            }),
++        }),
+         _ => return Err(refuse()),
+     })
+ }
+--- a/crates/metal2vulkan/src/lower/access/emit.rs
++++ b/crates/metal2vulkan/src/lower/access/emit.rs
+@@ -263,7 +263,11 @@
+     if let Some(SlotLowering::Psb { start }) = lowering {
+         let table = cx.push_field(fb, PushField::RootTableAddress)?;
+         let contained = cx.plan.families.access.psb_contained;
+-        let read_only = !choice.access.write && !cx.plan.families.access.ordered.contains(&t.slot);
++        let access = &cx.plan.families.access;
++        let read_only = !choice.access.write
++            && !access.ordered.contains(&t.slot)
++            && !access.dynamic_write
++            && !access.dynamic_ordered;
+         let a = psb::prepare(fb, table, t.root, m, start, n, contained, read_only)?;
+         return Ok(Prepared {
+             mem: Mem::Psb(a.mem.with(ops)),
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -723,6 +723,12 @@
+     pub blob: Option<crate::memory::blob::BlobUse>,
+     /// Wide pointers and the slots they reach ([`dynamic`]).
+     pub dynamic: dynamic::DynamicPlan,
++    /// A store or atomic passes through a wide pointer. This is plan-wide, not a property of the
++    /// slots provenance happened to name: a loaded pointer may name an allocation with no slot.
++    pub dynamic_write: bool,
++    /// A volatile, coherent, or atomic access passes through a wide pointer. Like `dynamic_write`,
++    /// this remains set when the access has no addressed slot, and blocks PSB read-only proofs.
++    pub dynamic_ordered: bool,
+     /// Slots a typed atomic (`u64`, or a native `f32` add) reaches: reached by device address,
+     /// the only typed alias of a slot's words ([`atomic`]).
+     pub typed_slots: BTreeSet<usize>,
+@@ -2174,7 +2180,9 @@
+         return Ok(AccessStrategy::Value(s));
+     }
+     if let Some(s) = dynamic::select(cx, at, inst, m)? {
+-        return Ok(AccessStrategy::Dynamic(s));
++        let s = AccessStrategy::Dynamic(s);
++        note_ordered(cx, &s);
++        return Ok(s);
+     }
+     if let Some(s) = local::select(cx, at, inst, m)? {
+         return Ok(AccessStrategy::Local(s));
+@@ -2273,18 +2281,63 @@
+     }
+ }
+ 
+-/// Record the static slots a volatile, coherent, or atomic access `s` reaches
+-/// (`AccessPlan::ordered`). An atomic's words are reached through a storage-view pointer, which a
+-/// uniform view has none of, and an atomic load reads words other invocations may write.
++/// Record ordered accesses, including the plan-wide reach of a loaded pointer. A wide store or
++/// atomic can name an allocation with no slot, so `dynamic_write` / `dynamic_ordered` do not rely
++/// on the addressed-slot set.
+ fn note_ordered(cx: &mut SelectCx<'_>, s: &AccessStrategy) {
+-    if let AccessStrategy::Atomic(atomic::AtomicAccess {
+-        mem: atomic::AtomicMem::Buffer { targets, .. },
+-        ..
+-    }) = s
+-    {
+-        let slots: Vec<usize> = targets.iter().map(|t| t.slot).collect();
+-        cx.families.access.ordered.extend(slots);
+-        return;
++    match s {
++        AccessStrategy::Atomic(atomic::AtomicAccess {
++            mem: atomic::AtomicMem::Buffer { targets, .. },
++            ..
++        }) => {
++            let slots: Vec<usize> = targets.iter().map(|t| t.slot).collect();
++            cx.families.access.ordered.extend(slots);
++            return;
++        }
++        AccessStrategy::Atomic(atomic::AtomicAccess {
++            mem: atomic::AtomicMem::Wide { .. },
++            ..
++        }) => {
++            cx.families.access.dynamic_write = true;
++            cx.families.access.dynamic_ordered = true;
++            return;
++        }
++        AccessStrategy::Dynamic(d) => {
++            match d {
++                dynamic::DynStrategy::Load(a) => {
++                    cx.families.access.dynamic_ordered |= a.volatile || a.coherence.is_some();
++                }
++                dynamic::DynStrategy::Store(a) => {
++                    cx.families.access.dynamic_write = true;
++                    cx.families.access.dynamic_ordered |= a.volatile || a.coherence.is_some();
++                }
++                dynamic::DynStrategy::LoadPointer(source)
++                | dynamic::DynStrategy::StorePointer { to: source, .. } => {
++                    let write = matches!(d, dynamic::DynStrategy::StorePointer { .. });
++                    match source {
++                        dynamic::Source::Static(a) => {
++                            let ordered = a.volatile || a.coherence.is_some();
++                            cx.families.access.dynamic_ordered |= ordered;
++                            if ordered {
++                                cx.families
++                                    .access
++                                    .ordered
++                                    .extend(a.targets.iter().map(|t| t.slot));
++                            }
++                        }
++                        dynamic::Source::Wide(a) => {
++                            cx.families.access.dynamic_write |= write;
++                            cx.families.access.dynamic_ordered |=
++                                a.volatile || a.coherence.is_some();
++                        }
++                        dynamic::Source::Arena(_) => {}
++                    }
++                }
++                _ => {}
++            }
++            return;
++        }
++        _ => {}
+     }
+     let ordered = |a: &Access| a.volatile || a.coherence.is_some();
+     let accesses: Vec<&Access> = match s {
+--- a/crates/metal2vulkan/src/lower/access/pulled.rs
++++ b/crates/metal2vulkan/src/lower/access/pulled.rs
+@@ -230,8 +230,9 @@
+     start: i64,
+     n: u32,
+     contained: bool,
++    read_only: bool,
+ ) -> BResult<SourceRead> {
+-    let a = psb::prepare(fb, table, slot_root(buffer), m, start, n, contained, true)?;
++    let a = psb::prepare(fb, table, slot_root(buffer), m, start, n, contained, read_only)?;
+     Ok(SourceRead {
+         mem: SourceMem(Mem::Psb(a.mem)),
+         off: a.off,
+@@ -270,6 +271,20 @@
+             .map(|(_, v)| *v),
+         None => return Err(cx.fail(format!("source buffer {slot:?} has no planned slot"))),
+     };
++    let read_only = !access.dynamic_write
++        && !access.dynamic_ordered
++        && match reach {
++            Some(Reach::Shared { slot }) => cx
++                .plan
++                .slots
++                .get(slot)
++                .and_then(Option::as_ref)
++                .is_some_and(|choice| {
++                    !choice.access.write && !access.ordered.contains(&slot)
++                }),
++            Some(Reach::Own(_)) => true,
++            None => false,
++        };
+     match (lowering, view) {
+         (Some(SlotLowering::View(ViewKind::Storage)), Some(view)) => {
+             let residual = cx.push_field(fb, PushField::SlotBindOffset(slot))?;
+@@ -278,7 +293,7 @@
+         (Some(SlotLowering::Psb { start }), _) => {
+             let table = cx.push_field(fb, PushField::RootTableAddress)?;
+             let contained = cx.plan.families.access.psb_contained;
+-            psb_read(fb, table, buffer, m, start, n, contained)
++            psb_read(fb, table, buffer, m, start, n, contained, read_only)
+         }
+         _ => Err(cx.fail(format!(
+             "source buffer {slot:?} is neither a declared storage view nor a device address"
+--- a/crates/metal2vulkan/src/lower/stage_io/fetch/tests.rs
++++ b/crates/metal2vulkan/src/lower/stage_io/fetch/tests.rs
+@@ -104,7 +104,7 @@
+                 })
+                 .expect("table");
+             let table = fb.module().const_value(table).expect("table");
+-            let read = pulled::psb_read(fb, table, PSB_BUFFER, m, 0, encoding.bytes(), contained)
++            let read = pulled::psb_read(fb, table, PSB_BUFFER, m, 0, encoding.bytes(), contained, true)
+                 .expect("psb read");
+             fetch_from(fb, read, encoding, form).expect("fetch")
+         }
+--- a/crates/metal2vulkan/src/tests/engine_pointer_memory.rs
++++ b/crates/metal2vulkan/src/tests/engine_pointer_memory.rs
+@@ -395,6 +395,34 @@
+                 .buffers
+         })
+         .collect()
++}
++
++/// Whether the PhysicalStorageBuffer place reached by `ptr` has a NonWritable member zero.
++fn non_writable_place(m: &TypedModule, mut ptr: crate::spirv::ids::Value) -> bool {
++    loop {
++        let inst = m
++            .blocks()
++            .iter()
++            .flat_map(|b| &b.insts)
++            .find(|n| n.result == Some(ptr))
++            .map(|n| &n.inst);
++        let Some(Inst::AccessChain { base, .. }) = inst else {
++            break;
++        };
++        ptr = *base;
++    }
++    let pointer = m.value(ptr).expect("place base").ty;
++    let Type::Pointer { pointee, .. } = m.types().get(pointer).expect("place pointer") else {
++        panic!("place base is not a pointer");
++    };
++    let Type::Struct {
++        layout: Some(layout),
++        ..
++    } = m.types().get(*pointee).expect("place block")
++    else {
++        panic!("place base does not point to a laid-out block");
++    };
++    layout.members[0].non_writable
+ }
+ 
+ /// The uses of the strategy named `name`, the memory it reaches included (`.psb`,
+@@ -745,6 +773,99 @@
+     }
+ }
+ 
++/// Two pointer cells may name the same resident allocation even though their top-level Metal
++/// buffer arguments do not alias. The store between the loads is observed, and a loop whose count
++/// is zero never reads the loaded pointer. The interpreter checks values; the place check keeps
++/// the alias case's two loads writable in SPIR-V so a later optimizer cannot merge them.
++#[test]
++fn loaded_pointer_alias_and_zero_trip_results() {
++    const ALIAS: &str = "  %p = load ptr addrspace(1), ptr addrspace(1) %b0, align 8
++  %q = load ptr addrspace(1), ptr addrspace(1) %b1, align 8
++  %x = load i32, ptr addrspace(1) %p, align 4
++  store i32 7, ptr addrspace(1) %q, align 4
++  %y = load i32, ptr addrspace(1) %p, align 4
++  %sum = add i32 %x, %y
++  store i32 %sum, ptr addrspace(1) %p, align 4
++";
++    const ZERO_TRIP: &str = "  %q = load ptr addrspace(1), ptr addrspace(1) %b0, align 8
++  %n = load i32, ptr addrspace(1) %b1, align 4
++  %empty = icmp eq i32 %n, 0
++  br i1 %empty, label %exit, label %loop
++loop:
++  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
++  %sum = phi i32 [ 0, %entry ], [ %acc, %loop ]
++  %v = load i32, ptr addrspace(1) %q, align 4
++  %acc = add i32 %sum, %v
++  %next = add i32 %i, 1
++  %more = icmp ult i32 %next, %n
++  br i1 %more, label %loop, label %exit
++exit:
++  %result = phi i32 [ 0, %entry ], [ %acc, %loop ]
++  store i32 %result, ptr addrspace(1) %b2, align 4
++";
++    let (Some(alias), Some(zero_trip)) = (
++        assemble("read_only_alias", &kernel("read_only_alias", 2, ALIAS, "")),
++        assemble(
++            "read_only_zero_trip",
++            &kernel("read_only_zero_trip", 3, ZERO_TRIP, ""),
++        ),
++    ) else {
++        return;
++    };
++    for (what, p) in profiles() {
++        let (plan, m) = checked(&alias, "read_only_alias", &p, &LowerInputs::new(), &what);
++        assert!(plan.families.access.dynamic_write, "{what}");
++        let mut data_loads = 0;
++        for b in m.blocks() {
++            for n in &b.insts {
++                let Inst::Load { ptr, .. } = &n.inst else {
++                    continue;
++                };
++                let Some(result) = n.result else {
++                    continue;
++                };
++                if matches!(
++                    m.types().get(m.value(result).expect("load result").ty),
++                    Ok(Type::Int { width: 32, .. })
++                ) {
++                    assert!(!non_writable_place(&m, *ptr), "{what}: aliasing load");
++                    data_loads += 1;
++                }
++            }
++        }
++        assert!(data_loads >= 2, "{what}");
++        let mut ptrs = vec![0u8; 8];
++        ptrs.copy_from_slice(&alloc_guest(0).to_le_bytes());
++        let mem = Memory {
++            slots: vec![ptrs.clone(), ptrs.clone()],
++            allocs: vec![le_words(&[11])],
++        };
++        let (res, at) = resources(&plan, &mem, 1);
++        for out in run_orders(&m, &res, &what) {
++            assert_eq!(words(&out[at.alloc(0)]), [18], "{what}: alias result");
++        }
++
++        for (n, want) in [(0, 0), (3, 33)] {
++            let (plan, m) = checked(
++                &zero_trip,
++                "read_only_zero_trip",
++                &p,
++                &LowerInputs::new(),
++                &what,
++            );
++            let mem = Memory {
++                slots: vec![ptrs.clone(), le_words(&[n]), vec![0; 4]],
++                allocs: vec![le_words(&[11])],
++            };
++            let (res, at) = resources(&plan, &mem, 1);
++            for out in run_orders(&m, &res, &what) {
++                assert_eq!(words(&out[at.slot(2)]), [want], "{what}: n={n}");
++                assert_eq!(words(&out[at.alloc(0)]), [11], "{what}: n={n} source");
++            }
++        }
++    }
++}
++
+ /// Every thread stores `3t` coherently to word `t` of the loaded pointer `b0[0]`'s allocation,
+ /// meets the others at a device barrier, and loads its neighbour's word coherently into `b1`.
+ const COHERENT_BODY: &str = "  %p = load ptr addrspace(1), ptr addrspace(1) %b0, align 8
+@@ -799,12 +920,14 @@
+         for b in m.blocks() {
+             for n in &b.insts {
+                 match &n.inst {
+-                    Inst::Store { access, .. } if access.make_available.is_some() => {
++                    Inst::Store { ptr, access, .. } if access.make_available.is_some() => {
+                         assert!(access.non_private, "{what}");
++                        assert!(!non_writable_place(&m, *ptr), "{what}: coherent store place");
+                         available += 1;
+                     }
+-                    Inst::Load { access, .. } if access.make_visible.is_some() => {
++                    Inst::Load { ptr, access } if access.make_visible.is_some() => {
+                         assert!(access.non_private && access.volatile, "{what}");
++                        assert!(!non_writable_place(&m, *ptr), "{what}: coherent load place");
+                         visible += 1;
+                     }
+                     _ => {}
+--- a/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs
++++ b/crates/metal2vulkan/src/tests/engine_vertex_fetch.rs
+@@ -46,6 +46,7 @@
+     engine_dir, llvm_assemble, meter, profile, typed_module_with, AssembleError, Scratch,
+ };
+ use crate::spirv::interp::{run, Buffer, Config, Resources};
++use crate::spirv::ir::{Inst, StorageClass, Type, TypedModule};
+ use crate::spirv::testing::check_words_valid;
+ use crate::vk;
+ 
+@@ -223,6 +224,38 @@
+ 
+ fn placed(a: &FunctionArtifact, f: PushField) -> bool {
+     a.interface.push.fields.iter().any(|x| x.field == f)
++}
++
++/// Whether the PhysicalStorageBuffer place reached by `ptr` has a NonWritable member zero.
++fn non_writable_place(m: &TypedModule, mut ptr: crate::spirv::ids::Value) -> Option<bool> {
++    loop {
++        let inst = m
++            .blocks()
++            .iter()
++            .flat_map(|b| &b.insts)
++            .find(|n| n.result == Some(ptr))
++            .map(|n| &n.inst);
++        let Some(Inst::AccessChain { base, .. }) = inst else {
++            break;
++        };
++        ptr = *base;
++    }
++    let pointer = m.value(ptr).expect("place base").ty;
++    let Type::Pointer {
++        class: StorageClass::PhysicalStorageBuffer,
++        pointee,
++    } = m.types().get(pointer).ok()?
++    else {
++        return None;
++    };
++    let Type::Struct {
++        layout: Some(layout),
++        ..
++    } = m.types().get(*pointee).ok()?
++    else {
++        return None;
++    };
++    Some(layout.members[0].non_writable)
+ }
+ 
+ /// The buffer slot the artifact states for Metal index `b`.
+@@ -912,6 +945,27 @@
+                     assert!(!non_writable(&a, buffer(1)), "{what}");
+                 } else {
+                     assert_eq!(s.form, BufferForm::Psb, "{what}");
++                    let (_, m) = typed_module_with(bc, "probe", &p, &i).expect("typed module");
++                    let mut fetched = 0;
++                    for b in m.blocks() {
++                        for n in &b.insts {
++                            let Inst::Load { ptr, .. } = &n.inst else {
++                                continue;
++                            };
++                            let Some(result) = n.result else {
++                                continue;
++                            };
++                            let ty = m.value(result).expect("load result").ty;
++                            if matches!(m.types().get(ty), Ok(Type::Int { width: 32, .. })) {
++                                let Some(non_writable) = non_writable_place(&m, *ptr) else {
++                                    continue;
++                                };
++                                assert!(!non_writable, "{what}: shared PSB fetch");
++                                fetched += 1;
++                            }
++                        }
++                    }
++                    assert!(fetched > 0, "{what}: pulled f32 fetch ran");
+                 }
+                 assert!(placed(&a, PushField::VertexBufferStride(1)), "{what}");
+             }
