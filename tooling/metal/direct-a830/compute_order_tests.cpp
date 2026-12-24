@@ -60,6 +60,11 @@ Order order(piano_direct_shader shader, Size local, Size groups, bool indirect =
     dispatch.root_table = {0x50000, sizeof(RootTable)};
     dispatch.air_data = {0x52000, sizeof(AirData)};
     dispatch.descriptors = {0x54000, 64 * 64};
+    dispatch.storage = {0x5a000, sizeof(ArgumentTable)};
+    dispatch.ibo_table = {0x5c000, 64 * 64};
+    for (unsigned slot = 0; slot < PIANO_DIRECT_BINDINGS; ++slot)
+        if (shader.bindings & (1u << slot))
+            dispatch.arguments[slot] = {0x60000 + 0x1000 * slot, 256};
     if (indirect)
         dispatch.indirect = {0x58000, sizeof(Size)};
     const auto words = build_dispatch(dispatch);
@@ -105,7 +110,7 @@ void test(const char* path)
     input.seekg(0);
     REQUIRE(input.read(reinterpret_cast<char*>(air.data()), air.size()));
 
-    for (const char* entry : {"order_write_3d", "order_write_array"}) {
+    for (const char* entry : {"order_write_3d", "order_write_array", "order_write_heap_3d"}) {
         Shader shader;
         compile(air, entry, shader);
         REQUIRE(shader.code.writes_3d_image);
