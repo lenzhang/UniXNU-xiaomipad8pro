@@ -277,8 +277,10 @@ Shape parse(std::span<const uint32_t> words, uint64_t render_ib, uint64_t binnin
 }
 
 Refusal instrument_draws(std::vector<uint32_t>& ib, std::span<const DrawWords> draws, uint64_t samples,
-                         std::span<const uint16_t> registers, size_t max_words)
+                         std::span<const uint16_t> registers, size_t max_words, Insertions* insertions)
 {
+    if (insertions)
+        insertions->at.clear();
     if (draws.empty())
         return Refusal::no_call;
     if (registers.empty() || registers.size() > max_counters)
@@ -337,6 +339,10 @@ Refusal instrument_draws(std::vector<uint32_t>& ib, std::span<const DrawWords> d
         out.insert(out.end(), ib.begin() + std::ptrdiff_t(draws[i].begin), ib.begin() + std::ptrdiff_t(draws[i].end));
         emit_end(out, registers, base, Site::binning);
         copied = draws[i].end;
+        if (insertions) {
+            insertions->at.push_back({draws[i].begin, begin_words(n)});
+            insertions->at.push_back({draws[i].end, end_words(n)});
+        }
     }
     out.insert(out.end(), ib.begin() + std::ptrdiff_t(copied), ib.end());
     ib = std::move(out);

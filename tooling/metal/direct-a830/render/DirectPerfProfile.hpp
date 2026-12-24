@@ -264,9 +264,10 @@ struct DrawWords {
 constexpr size_t draw_sample_bytes(size_t draws) { return draws * site_bytes; }
 // Brackets each draw's words in place, draw i's sums at samples + i * site_bytes (its begin/end/sum layout as one
 // site). Refused (ib unchanged) when a draw boundary is not a packet boundary (malformed) or lies inside a
-// CP_COND_REG_EXEC / CP_COND_EXEC body (conditional), or the result exceeds max_words (too_large).
+// CP_COND_REG_EXEC / CP_COND_EXEC body (conditional), or the result exceeds max_words (too_large). When insertions
+// is non-null it receives every original begin/end offset and its inserted word count, for rebasing draw-IB patches.
 Refusal instrument_draws(std::vector<uint32_t>& ib, std::span<const DrawWords> draws, uint64_t samples,
-                         std::span<const uint16_t> registers, size_t max_words);
+                         std::span<const uint16_t> registers, size_t max_words, Insertions* insertions = nullptr);
 
 // Packets of one draw's words that order or flush the GPU, as emitted (counted only while a capture asks for draws).
 struct DrawSyncs {
