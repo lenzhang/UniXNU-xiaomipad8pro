@@ -389,11 +389,43 @@ static void irq_now(Model *m)
     Sm8750ScmWaitqIrq(m->scm);
 }
 
+/* Failure-shape seam: the unchanged layer has no shared formatter yet; its strong definition replaces this one. */
+__attribute__((weak)) size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const Sm8750SmcResult *r)
+{
+    if (!buf || !size)
+        return 0;
+    return (size_t)snprintf(buf, size,
+        "smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u interrupted %u session %#llx "
+        "min_us %u max_us %u", event, (long long)r->x0, (unsigned long long)r->x1, (unsigned long long)r->x2,
+        r->wq_ctx, r->call_ctx, r->status, r->calls, r->interrupted, (unsigned long long)r->session,
+        r->resume_min_us, r->resume_max_us);
+}
+
+static void event_format(void)
+{
+    char text[384];
+    Sm8750SmcResult formatted;
+    memset(&formatted, 0, sizeof(formatted));
+    formatted.x0 = Sm8750ScmX0WaitqSleep;
+    formatted.waitq_age_us = 2000000;
+    formatted.waitq_polls = 1990;
+    size_t n = Sm8750ScmFormatEvent(text, sizeof(text), SM8750_SCM_EVENT_WAITQ_STALL, &formatted);
+    CHECK(n < sizeof(text) && strstr(text, "smc: waitq-stall: ") == text && strstr(text, " age_us 2000000 polls 1990") != NULL,
+          "waitq-stall event text: %s", text);
+    const char *others[] = {SM8750_SCM_EVENT_STALL, SM8750_SCM_EVENT_WAITQ_CTX};
+    for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+        Sm8750ScmFormatEvent(text, sizeof(text), others[i], &formatted);
+        CHECK(strstr(text, "age_us") == NULL && strstr(text, "polls") == NULL, "other event has wait age: %s", text);
+    }
+}
+
 int main(void)
 {
     Model model, *m;
     Sm8750SmcResult r;
     Sm8750ScmStatus s;
+
+    event_format();
 
     /* Function ids and argument words as Linux builds them. */
     CHECK(SM8750_SCM_GPU_INIT_REGS == 0x42002801u && SM8750_SCM_IS_CALL_AVAIL == 0x42000601u &&

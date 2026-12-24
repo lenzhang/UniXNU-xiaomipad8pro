@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "QcomGlink.h"
+#include "../PianoA830/board/PianoGpuInputs.h"  /* PIANO_GPU_IRQ_SCM_WAITQ: the live DT's GIC INTID (SPI + 32) */
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -183,18 +184,20 @@ int piano_cdsp_retry_after_teardown(PianoCdspRetryState *state, int teardown_com
  * for a DSP started before us at first boot). slave_bits is gSlaveBits (-1: unknown). */
 int piano_cdsp_already_running(int first_boot, int32_t slave_bits);
 
-/* The SCM stall line's GICv3 snapshot (PianoCdsp.cpp scmLog): the distributor GICD (0x10000 bytes) and the calling
+/* The SCM baseline/stall lines' GICv3 snapshot (PianoCdsp.cpp scmGicLog): the distributor GICD (0x10000 bytes) and the calling
  * CPU's redistributor frame in GICR (0x40000 bytes each, 8 CPUs), read through callbacks so the host tests model the
  * device. Offsets are from the window base; every 32-bit read is 4-aligned, every 64-bit read 8-aligned, nothing is
  * read outside a mapped window or outside the calling CPU's GICR frame (none at all for cpu >= 8). */
 enum { PIANO_CDSP_GIC_GICD = 0, PIANO_CDSP_GIC_GICR = 1 };
 enum { PIANO_CDSP_GIC_GICD_BYTES = 0x10000, PIANO_CDSP_GIC_GICR_BYTES = 0x40000, PIANO_CDSP_GIC_CPUS = 8 };
+enum { PIANO_CDSP_GIC_WAITQ_INTID = PIANO_GPU_IRQ_SCM_WAITQ };
 typedef uint32_t (*PianoCdspGicRead32)(void *cookie, int window, uint32_t offset);
 typedef uint64_t (*PianoCdspGicRead64)(void *cookie, int window, uint32_t offset);
 typedef struct {
     unsigned id;
     uint32_t en, act, grp, pri;
     uint64_t router;
+    uint32_t pend;              /* wait-queue state; generic pending-list entries are known pending */
 } PianoCdspGicPending;
 typedef struct {
     unsigned cpu;
@@ -206,6 +209,7 @@ typedef struct {
     PianoCdspGicPending first[4];
     uint32_t top_word;          /* highest pending word 31 bits (INTID <= 1019) */
     unsigned top_word_at;
+    PianoCdspGicPending wq;     /* secure world's wait-queue INTID, whether pending or not */
 } PianoCdspGicSnapshot;
 typedef struct {
     unsigned cpu;
@@ -214,7 +218,7 @@ typedef struct {
     uint64_t session;
     uint32_t resume_min_us, resume_max_us;
 } PianoCdspGicLine;
-/* The per-CPU reads (GICR frame of cpu) and the distributor walk (GICD), split so scmLog can take the per-CPU part
+/* The per-CPU reads (GICR frame of cpu) and the distributor walk (GICD), split so scmGicLog can take the per-CPU part
  * with interrupts masked; piano_cdsp_gic_snapshot does both. */
 void piano_cdsp_gic_cpu(PianoCdspGicRead32 read32, void *cookie, unsigned cpu, int have_gicr, PianoCdspGicSnapshot *out);
 void piano_cdsp_gic_dist(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, void *cookie, int have_gicd,
@@ -224,6 +228,9 @@ void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read6
 /* Writes the stall line ("smc: stall: resumes=... GICR_ISPENDR0=... GICD_ISPENDR=... pending=[...] (...) +more
  * gicr=unmapped") into buf, always terminated when size > 0; returns the length snprintf would have written. */
 size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s);
+/* The start-of-day line: "smc: gic baseline: cpu=...", with no request/resume/session fields. */
+size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGicLine *line,
+                                      const PianoCdspGicSnapshot *s);
 
 #ifdef __cplusplus
 }

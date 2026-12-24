@@ -13,9 +13,12 @@
 #include "Sm8750Scm.h"
 #include <PianoMmVotes.h>
 #include <array>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 
 static unsigned checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
@@ -648,6 +651,18 @@ static size_t gicLine(char *buf, size_t size, unsigned cpu, uint64_t hppir1, con
     const PianoCdspGicLine line = {cpu, 0x3c0, 0xff, hppir1, 1, 2, 0xabc, 20, 20};
     return piano_cdsp_gic_format(buf, size, &line, &s);
 }
+/* Failure-shape seam: the unchanged Plan.c has no baseline formatter; its strong definition replaces this one. */
+extern "C" __attribute__((weak)) size_t piano_cdsp_gic_baseline_format(char *buf, size_t size,
+                                                                       const PianoCdspGicLine *, const PianoCdspGicSnapshot *)
+{
+    if (!buf || !size) return 0;
+    return (size_t)snprintf(buf, size, "smc: gic baseline unavailable");
+}
+static size_t gicBaseline(char *buf, size_t size, const PianoCdspGicSnapshot &s)
+{
+    const PianoCdspGicLine line = {s.cpu, 0, 0xff, 1023, 0, 0, 0, 0, 0};
+    return piano_cdsp_gic_baseline_format(buf, size, &line, &s);
+}
 static void gic_snapshot()
 {
     char buf[1024];
@@ -658,12 +673,13 @@ static void gic_snapshot()
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
         CHECK(s.gicd_ok && s.gicr_ok && s.pending == 0 && s.listed == 0 && s.top_word == 0);
         CHECK_EQ(f.gicr_reads, 3);
-        CHECK_EQ(f.gicd_reads, 62);
-        CHECK_EQ(f.reads64, 0);
+        CHECK_EQ(f.gicd_reads, 65);
+        CHECK_EQ(f.reads64, 1);
         gicLine(buf, sizeof buf, 0, 1023, s);
         CHECK(strstr(buf, "smc: stall: resumes=1 calls=2 session=0xabc min_us=20 max_us=20 cpu=0 daif=0x3c0 I=1 ICC_PMR_EL1=0xff ICC_HPPIR1_EL1=1023 top=1023 ") != nullptr);
         CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 GICD_ISPENDR=0 GICD_ISACTIVER=0 pending=[] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])") != nullptr);
         CHECK(strstr(buf, "unmapped") == nullptr && strstr(buf, "+more") == nullptr);
+        CHECK(strstr(buf, "wq994=[e0 a0 p0 g0 p00 r0]") != nullptr);
     }
     // 2. One pending SPI for each id & 3 value (1016..1019): the aligned priority word is read and the right byte is
     //    reported for each; the listed fields are there; a valid highest pending interrupt is passed through as top.
@@ -803,10 +819,128 @@ static void gic_snapshot()
         f.have_gicr = false;
         PianoCdspGicSnapshot s{};
         piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 0, &s);
-        CHECK(!s.gicr_ok && f.gicr_reads == 0 && f.gicd_reads == 62);
+        CHECK(!s.gicr_ok && f.gicr_reads == 0 && f.gicd_reads == 65);
         gicLine(buf, sizeof buf, 0, 1023, s);
         CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 ") != nullptr && strstr(buf, " gicr=unmapped") != nullptr);
     }
+}
+
+static void gic_baseline()
+{
+    char buf[1024];
+    constexpr unsigned id = PIANO_CDSP_GIC_WAITQ_INTID, word = id / 32, bit = 1u << (id % 32);
+    static_assert(id == 994 && word == 31 && bit == 4);  // repository constant: SPI 962 + 32 = INTID 994
+    const uint32_t pend = 0x200 + 4 * word, active = 0x300 + 4 * word, enable = 0x100 + 4 * word;
+    const uint32_t group = 0x080 + 4 * word, priority = 0x400 + (id & ~3u), router = 0x6000 + 8 * id;
+
+    // Enabled, not pending: the wq state is present even though the generic pending list is empty.
+    {
+        GicFake f;
+        f.set32(PIANO_CDSP_GIC_GICD, enable, bit);
+        f.set32(PIANO_CDSP_GIC_GICD, priority, 0x00800000u);  // byte 2, INTID 994
+        f.set64(PIANO_CDSP_GIC_GICD, router, 0x1234);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        const size_t n = gicBaseline(buf, sizeof buf, s);
+        CHECK(n < sizeof buf && strncmp(buf, "smc: gic baseline: ", 19) == 0);
+        CHECK(strstr(buf, "cpu=0 daif=0 I=0 ICC_PMR_EL1=0xff ICC_HPPIR1_EL1=1023 top=1023 ") != nullptr);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0 GICR_ISACTIVER0=0 GICR_ISENABLER0=0 ") != nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=0 GICD_ISACTIVER=0 pending=[] ") != nullptr);
+        CHECK(strstr(buf, "wq994=[e1 a0 p0 g0 p80 r1234]") != nullptr);
+        CHECK(strstr(buf, "resumes=") == nullptr && strstr(buf, "calls=") == nullptr && strstr(buf, "session=") == nullptr);
+        CHECK(strstr(buf, "min_us=") == nullptr && strstr(buf, "max_us=") == nullptr && strstr(buf, "unmapped") == nullptr);
+        CHECK_EQ(s.wq.en, 1); CHECK_EQ(s.wq.act, 0); CHECK_EQ(s.wq.grp, 0); CHECK_EQ(s.wq.pri, 0x80);
+        CHECK_EQ(f.gicd_reads, 65); CHECK_EQ(f.reads64, 1);
+    }
+    // Enabled, pending and active, Group1: it appears both in pending=[...] and in the unconditional wq field.
+    {
+        GicFake f;
+        f.cpu = 3;
+        f.set32(PIANO_CDSP_GIC_GICD, pend, bit);
+        f.set32(PIANO_CDSP_GIC_GICD, active, bit);
+        f.set32(PIANO_CDSP_GIC_GICD, enable, bit);
+        f.set32(PIANO_CDSP_GIC_GICD, group, bit);
+        f.set32(PIANO_CDSP_GIC_GICD, priority, 0x00400000u);
+        f.set64(PIANO_CDSP_GIC_GICD, router, 0xabcdef);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 3, 1, 1, &s);
+        gicBaseline(buf, sizeof buf, s);
+        CHECK(strstr(buf, "smc: gic baseline: cpu=3 ") == buf);
+        CHECK(strstr(buf, "GICD_ISPENDR=w31=00000004 GICD_ISACTIVER=w31=00000004 ") != nullptr);
+        CHECK(strstr(buf, "pending=[994[e1 a1 g1 p40 rabcdef]] ") != nullptr);
+        CHECK(strstr(buf, "wq994=[e1 a1 p1 g1 p40 rabcdef]") != nullptr && strstr(buf, "top=994 ") != nullptr);
+        CHECK(s.wq.id == id && s.wq.en == 1 && s.wq.act == 1 && s.wq.grp == 1 && s.wq.pri == 0x40);
+    }
+    // Disabled: all three state bits are zero, but priority and routing still identify the line.
+    {
+        GicFake f;
+        f.set32(PIANO_CDSP_GIC_GICD, priority, 0x00a00000u);
+        f.set64(PIANO_CDSP_GIC_GICD, router, 0x55);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        gicBaseline(buf, sizeof buf, s);
+        CHECK(strstr(buf, "wq994=[e0 a0 p0 g0 pa0 r55]") != nullptr);
+    }
+    // Every pending word set: formatting remains terminated and wholly inside its caller's buffer.
+    {
+        GicFake f;
+        for (unsigned w = 1; w <= 31; ++w) f.set32(PIANO_CDSP_GIC_GICD, 0x200 + 4 * w, 0xffffffffu);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 1, &s);
+        memset(buf, 0xaa, sizeof buf);
+        const size_t n = gicBaseline(buf, sizeof buf, s);
+        CHECK(n < sizeof buf && memchr(buf, 0, sizeof buf) != nullptr && strlen(buf) < sizeof buf);
+        CHECK(strstr(buf, "GICD_ISPENDR=w1=ffffffff,w2=ffffffff") != nullptr && strstr(buf, "+more]") != nullptr);
+    }
+    // Either mapping may fail independently; the other half and the wq/unmapped diagnosis are still printed.
+    {
+        GicFake f;
+        f.have_gicd = false;
+        f.set32(PIANO_CDSP_GIC_GICR, 0x10200, 1);
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 0, 1, &s);
+        gicBaseline(buf, sizeof buf, s);
+        CHECK(strstr(buf, "GICR_ISPENDR0=0x1 ") != nullptr && strstr(buf, "gicr=unmapped") == nullptr);
+        CHECK(strstr(buf, "GICD_ISPENDR=unmapped GICD_ISACTIVER=unmapped pending=[] ") != nullptr);
+        CHECK(strstr(buf, "wq994=unmapped") != nullptr && f.gicd_reads == 0 && f.reads64 == 0 && f.gicr_reads == 3);
+    }
+    {
+        GicFake f;
+        f.have_gicr = false;
+        PianoCdspGicSnapshot s{};
+        piano_cdsp_gic_snapshot(gicFakeRead32, gicFakeRead64, &f, 0, 1, 0, &s);
+        gicBaseline(buf, sizeof buf, s);
+        CHECK(strstr(buf, "GICD_ISPENDR=0 GICD_ISACTIVER=0 ") != nullptr && strstr(buf, "wq994=[") != nullptr);
+        CHECK(strstr(buf, "gicr=unmapped") != nullptr && f.gicr_reads == 0 && f.gicd_reads == 65);
+    }
+}
+
+static void gic_start_source()
+{
+    std::string path = __FILE__;
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos) path.resize(slash + 1);
+    path += "../PianoCdsp.cpp";
+    std::ifstream stream(path);
+    const std::string src((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+    CHECK(stream.good() || stream.eof());
+    const size_t start = src.find("extern \"C\" void piano_cdsp_start(void)");
+    const size_t gicd = src.find("mapWindow(gDiagGicd", start);
+    const size_t gicr = src.find("mapWindow(gDiagGicr", gicd);
+    const size_t baseline = src.find("scmGicLog(true, nullptr)", gicr);
+    const size_t init = src.find("Sm8750ScmInit(&gScm", gicr);
+    CHECK(start != std::string::npos && gicd > start && gicr > gicd && baseline > gicr && init > baseline);
+    CHECK(baseline != std::string::npos && src.find("scmGicLog(true, nullptr)", baseline + 1) == std::string::npos);
+    const size_t log = src.find("void scmLog("), ops = src.find("const Sm8750ScmOps", log);
+    const size_t stall = src.find("scmGicLog(false, r)", log);
+    CHECK(log != std::string::npos && stall > log && stall < ops);
+    auto count = [&src](const char *needle) {
+        size_t n = 0, at = 0;
+        while ((at = src.find(needle, at)) != std::string::npos) { ++n; at += strlen(needle); }
+        return n;
+    };
+    CHECK_EQ(count("piano_cdsp_gic_cpu("), 1);  // scmGicLog is the only kernel caller of the two-part walk
+    CHECK_EQ(count("piano_cdsp_gic_dist("), 1);
 }
 
 // F5: the "DSP is running already" guard: only a first boot with a known READY bit refuses; a restart after a stop and
@@ -834,6 +968,8 @@ int main()
     smp2p_handshake();
     retry_gate();
     gic_snapshot();
+    gic_baseline();
+    gic_start_source();
     already_running_guard();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;

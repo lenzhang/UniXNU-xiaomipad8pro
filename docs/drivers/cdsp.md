@@ -81,6 +81,8 @@ boot unless a stop was requested: `machdep.piano_cdsp_state` carries `bringup re
 failures=M first_fail=<step> (<name>) error=<code>`; a second failure parks as before with
 both reasons logged. The shared SCM layer never abandons an INTERRUPTED call; a stall logs
 one line with CPU, DAIF, the GIC pending/active bits and the x6 session.
+At CDSP start, immediately after its two GIC mappings, `PianoCdsp: smc: gic baseline: cpu=...` runs that same register walk once and includes the secure wait-queue state as `wq994=[e... a... p... g... p... r...]`.
+A good boot's baseline line has numeric GICD/GICR fields and no `unmapped`; `unmapped` or a missing baseline line means the later stall diagnostic is not trustworthy.
 
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.

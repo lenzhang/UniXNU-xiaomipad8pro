@@ -889,9 +889,9 @@ void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODe
 // Sm8750ScmOps.log: the shared layer's diagnostics (INTERRUPTED stall, WAITQ_SLEEP with an unknown context); called with the
 // SCM lock held, never sleeps. PianoCdsp's log carries the full GIC/DAIF line; here the fields are the layer's.
 void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
-    say("smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u interrupted %u session %#llx "
-        "min_us %u max_us %u", event, (long long)r->x0, (unsigned long long)r->x1, (unsigned long long)r->x2, r->wq_ctx,
-        r->call_ctx, r->status, r->calls, r->interrupted, (unsigned long long)r->session, r->resume_min_us, r->resume_max_us);
+    char text[384];
+    Sm8750ScmFormatEvent(text, sizeof text, event, r);
+    say("%s", text);
 }
 // The kernel-wide secure-call lock (package/include/PianoScmLock.h, docs/scm-lock.md): PianoA830's word, imported (PianoPower.json
 // names PianoA830 as a library). Taken after our own SCM mutex around every yielding request, and once around each image's PAS

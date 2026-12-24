@@ -1,6 +1,28 @@
 /* SPDX-License-Identifier: MIT */
 #include "Sm8750Scm.h"
 #include <stddef.h>
+/* Both the host tests (stdio/string) and the kext (kernel libkern) provide these; the kext recipe has no stdio.h. */
+int snprintf(char *buf, size_t size, const char *format, ...);
+int strcmp(const char *left, const char *right);
+
+size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const Sm8750SmcResult *r)
+{
+    if (!buf || !size)
+        return 0;
+    if (!event || !r) {
+        buf[0] = 0;
+        return 0;
+    }
+    char wait[48] = "";
+    if (!strcmp(event, SM8750_SCM_EVENT_WAITQ_STALL))
+        (void)snprintf(wait, sizeof(wait), " age_us %u polls %u", r->waitq_age_us, r->waitq_polls);
+    const int n = snprintf(buf, size,
+        "smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u interrupted %u session %#llx "
+        "min_us %u max_us %u%s", event, (long long)r->x0, (unsigned long long)r->x1, (unsigned long long)r->x2,
+        r->wq_ctx, r->call_ctx, r->status, r->calls, r->interrupted, (unsigned long long)r->session,
+        r->resume_min_us, r->resume_max_us, wait);
+    return n < 0 ? 0 : (size_t)n;
+}
 
 /* Request policy: when is x0/x1 a success. */
 typedef enum {

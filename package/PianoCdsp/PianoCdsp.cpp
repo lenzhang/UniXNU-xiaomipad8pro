@@ -122,7 +122,7 @@ PianoCdspRetryState gRetry;  // the one bounded bring-up retry per boot (PianoCd
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
-    char line[384];
+    char line[768];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
@@ -160,7 +160,7 @@ void note(const char *prefix, const char *text) {
 }
 
 Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
-// The stall diagnostic's GICv3 views (mapped in piano_cdsp_start): distributor 0x16000000 and the 8 redistributor frames.
+// The boot baseline and stall diagnostic's GICv3 views (mapped in piano_cdsp_start): distributor 0x16000000 and the 8 redistributor frames.
 constexpr uint64_t kDiagGicd = 0x16000000, kDiagGicr = 0x16080000, kDiagGicrStride = 0x40000;
 constexpr unsigned kDiagCpus = 8;
 Window gDiagGicd, gDiagGicr;
@@ -446,7 +446,7 @@ void scmLock(void *) {IOLockLock(gScmLock); piano_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {piano_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
 // Sm8750ScmOps.alive: the holder's liveness beat on the kernel-wide lock (every INTERRUPTED resume and WAITQ slice).
 void scmAlive(void *) {piano_scm_lock_beat(&gScmShared.lock);}
-// Sm8750ScmOps.log: the layer's diagnostics, called with the SCM lock held (no sleeping). A stall prints the pending-interrupt
+// Sm8750ScmOps.log: the layer's diagnostics, called with the SCM lock held (no sleeping). The start baseline and a stall print
 // identity at EL1: CPU, DAIF, ICC_PMR_EL1 and ICC_HPPIR1_EL1, GICR_ISPENDR0/ISACTIVER0/ISENABLER0 of that CPU and the
 // distributor's pending/active SPI words, the GICD_ISENABLER bit, priority and GICD_IROUTER of the first pending SPIs, the
 // session x6 and min/max resume us. The register walk and the line are PianoCdspPlan.c's pure functions (F1: every read
@@ -459,30 +459,35 @@ uint64_t gicDiagRead64(void *, int window, uint32_t offset) {
     const Window &w = window == PIANO_CDSP_GIC_GICR ? gDiagGicr : gDiagGicd;
     return *reinterpret_cast<volatile uint64_t *>(w.va + offset);
 }
-void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
-    if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
-        say("smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u", event, (long long)r->x0,
-            (unsigned long long)r->x1, (unsigned long long)r->x2, r->wq_ctx, r->call_ctx, r->status, r->calls);
-        return;
-    }
+// One walk for the boot baseline and the interrupted-stall line. The per-CPU part is masked so cpu_number, the ICC
+// registers and the GICR frame belong to one CPU; the previous mask state is restored before the distributor walk.
+void scmGicLog(bool baseline, const Sm8750SmcResult *r) {
     uint64_t daif = 0;
     __asm__ volatile("mrs %0, daif" : "=r"(daif) :: "memory");  // the caller's interrupt-mask state, before masking
     PianoCdspGicSnapshot snapshot = {};
-    // The per-CPU snapshot with interrupts masked so cpu_number, ICC_PMR_EL1, ICC_HPPIR1_EL1 and the GICR frame belong
-    // to one CPU (the thread must not migrate between them); the previous mask state is restored straight after.
     const boolean_t irq = ml_set_interrupts_enabled(FALSE);
     const uint64_t pmr = __builtin_arm_rsr64("S3_0_C4_C6_0");      // ICC_PMR_EL1
     const uint64_t hppir1 = __builtin_arm_rsr64("S3_0_C12_C12_2");  // ICC_HPPIR1_EL1
     const unsigned cpu = unsigned(cpu_number());
     piano_cdsp_gic_cpu(gicDiagRead32, nullptr, cpu, gDiagGicr.va != nullptr, &snapshot);
     ml_set_interrupts_enabled(irq);
-    // The distributor walk, the formatting and the print run after the restore.
     piano_cdsp_gic_dist(gicDiagRead32, gicDiagRead64, nullptr, gDiagGicd.va != nullptr, &snapshot);
-    const PianoCdspGicLine line = {cpu, daif, pmr, hppir1, r->interrupted, r->calls, r->session, r->resume_min_us,
-                                   r->resume_max_us};
-    char text[600];
-    piano_cdsp_gic_format(text, sizeof text, &line, &snapshot);
+    const PianoCdspGicLine line = {cpu, daif, pmr, hppir1, baseline ? 0 : r->interrupted, baseline ? 0 : r->calls,
+                                   baseline ? 0 : r->session, baseline ? 0 : r->resume_min_us,
+                                   baseline ? 0 : r->resume_max_us};
+    char text[768];
+    if (baseline) piano_cdsp_gic_baseline_format(text, sizeof text, &line, &snapshot);
+    else piano_cdsp_gic_format(text, sizeof text, &line, &snapshot);
     say("%s", text);
+}
+void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
+    if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
+        char text[384];
+        Sm8750ScmFormatEvent(text, sizeof text, event, r);
+        say("%s", text);
+        return;
+    }
+    scmGicLog(false, r);
 }
 const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog,
                               scmAlive};
@@ -1335,6 +1340,7 @@ extern "C" void piano_cdsp_start(void) {
     if (!gBridgeLock) say("bridge lock: not allocated; no client kext channel");
     mapWindow(gDiagGicd, kDiagGicd, 0x10000);
     mapWindow(gDiagGicr, kDiagGicr, kDiagGicrStride * kDiagCpus);
+    scmGicLog(true, nullptr);  // prove the diagnostic mappings and reads once on the good path, before any SCM wait
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
     piano_cdsp_retry_init(&gRetry);

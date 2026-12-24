@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef SM8750_SCM_H
 #define SM8750_SCM_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -111,6 +112,8 @@ enum {
 #define SM8750_SCM_EVENT_WAITQ_STALL "waitq-stall"
 
 struct Sm8750SmcResult;
+/* The generic diagnostic line shared by all four kext log ops. Only WAITQ_STALL appends age_us/polls. */
+size_t Sm8750ScmFormatEvent(char *buf, size_t size, const char *event, const struct Sm8750SmcResult *r);
 
 typedef struct {
     void *cookie;

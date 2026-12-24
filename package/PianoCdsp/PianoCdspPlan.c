@@ -208,6 +208,7 @@ void piano_cdsp_gic_dist(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, v
     out->listed = 0;
     out->top_word = 0;
     out->top_word_at = 0;
+    out->wq = (PianoCdspGicPending){.id = PIANO_CDSP_GIC_WAITQ_INTID};
     for (unsigned i = 0; i < 31; ++i) out->pend[i] = out->act[i] = 0;
     if (!out->gicd_ok) return;
     for (unsigned w = 1; w <= 31; ++w) {   /* SPI INTID 32..1019 */
@@ -236,9 +237,22 @@ void piano_cdsp_gic_dist(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, v
             const uint32_t pri = (pri_word >> ((id & 3u) * 8)) & 0xffu;
             const uint64_t router = read64(cookie, PIANO_CDSP_GIC_GICD, 0x6000 + 8 * id);          /* GICD_IROUTER */
             out->first[out->listed++] =
-                (PianoCdspGicPending){id, en, act, grp, pri, router};
+                (PianoCdspGicPending){id, en, act, grp, pri, router, 1};
         }
     }
+    /* The secure world's wait-queue line matters even when it is not pending. Its pending/active bits were just walked;
+     * read the remaining state through the same aligned callbacks (IPRIORITYR's aligned word, IROUTER as one u64). */
+    const unsigned id = PIANO_CDSP_GIC_WAITQ_INTID, w = id / 32, b = id % 32;
+    const uint32_t pri_word = read32(cookie, PIANO_CDSP_GIC_GICD, 0x400 + (id & ~3u));
+    out->wq = (PianoCdspGicPending){
+        id,
+        (read32(cookie, PIANO_CDSP_GIC_GICD, 0x100 + 4 * w) >> b) & 1u,
+        (out->act[w - 1] >> b) & 1u,
+        (read32(cookie, PIANO_CDSP_GIC_GICD, 0x080 + 4 * w) >> b) & 1u,
+        (pri_word >> ((b & 3u) * 8)) & 0xffu,
+        read64(cookie, PIANO_CDSP_GIC_GICD, 0x6000 + 8 * id),
+        (out->pend[w - 1] >> b) & 1u,
+    };
 }
 
 void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read64, void *cookie, unsigned cpu,
@@ -250,7 +264,8 @@ void piano_cdsp_gic_snapshot(PianoCdspGicRead32 read32, PianoCdspGicRead64 read6
     piano_cdsp_gic_dist(read32, read64, cookie, have_gicd, out);
 }
 
-size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s)
+static size_t gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s,
+                         int baseline)
 {
     if (!buf || !size) return 0;
     buf[0] = 0;
@@ -278,14 +293,36 @@ size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *lin
         if (s->gicr_ok && s->gicr_pend) top = 31u - (unsigned)__builtin_clz(s->gicr_pend);
         else if (s->top_word) top = s->top_word_at * 32 + 31u - (unsigned)__builtin_clz(s->top_word);
     }
+    char request[144] = "";
+    if (!baseline)
+        (void)snprintf(request, sizeof request, "resumes=%u calls=%u session=%#llx min_us=%u max_us=%u ",
+                       line->resumes, line->calls, (unsigned long long)line->session, line->resume_min_us,
+                       line->resume_max_us);
+    char wq[96];
+    if (s->gicd_ok)
+        (void)snprintf(wq, sizeof wq, "wq%u=[e%u a%u p%u g%u p%02x r%llx]", s->wq.id, s->wq.en, s->wq.act,
+                       s->wq.pend, s->wq.grp, s->wq.pri, (unsigned long long)s->wq.router);
+    else
+        (void)snprintf(wq, sizeof wq, "wq%u=unmapped", (unsigned)PIANO_CDSP_GIC_WAITQ_INTID);
     return (size_t)snprintf(buf, size,
-        "smc: stall: resumes=%u calls=%u session=%#llx min_us=%u max_us=%u cpu=%u daif=%#llx I=%u ICC_PMR_EL1=%#llx "
+        "smc: %s: %scpu=%u daif=%#llx I=%u ICC_PMR_EL1=%#llx "
         "ICC_HPPIR1_EL1=%u top=%u GICR_ISPENDR0=%#x GICR_ISACTIVER0=%#x GICR_ISENABLER0=%#x GICD_ISPENDR=%s%s GICD_ISACTIVER=%s%s "
-        "pending=[%s%s] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])%s",
-        line->resumes, line->calls, (unsigned long long)line->session, line->resume_min_us, line->resume_max_us, line->cpu,
+        "pending=[%s%s] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER]) %s%s",
+        baseline ? "gic baseline" : "stall", request, line->cpu,
         (unsigned long long)line->daif, (unsigned)((line->daif >> 7) & 1u), (unsigned long long)line->pmr,
         (unsigned)(line->hppir1 & 0xffffffu), top, s->gicr_ok ? s->gicr_pend : 0, s->gicr_ok ? s->gicr_act : 0,
         s->gicr_ok ? s->gicr_en : 0, pendWords[0] ? pendWords : (s->gicd_ok ? "0" : ""), s->gicd_ok ? "" : "unmapped",
         actWords[0] ? actWords : (s->gicd_ok ? "0" : ""), s->gicd_ok ? "" : "unmapped", details,
-        s->pending > listed ? "+more" : "", s->gicr_ok ? "" : " gicr=unmapped");
+        s->pending > listed ? "+more" : "", wq, s->gicr_ok ? "" : " gicr=unmapped");
+}
+
+size_t piano_cdsp_gic_format(char *buf, size_t size, const PianoCdspGicLine *line, const PianoCdspGicSnapshot *s)
+{
+    return gic_format(buf, size, line, s, 0);
+}
+
+size_t piano_cdsp_gic_baseline_format(char *buf, size_t size, const PianoCdspGicLine *line,
+                                      const PianoCdspGicSnapshot *s)
+{
+    return gic_format(buf, size, line, s, 1);
 }
