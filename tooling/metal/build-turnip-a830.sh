@@ -60,7 +60,7 @@ abi_version() {   # the kernel interface's version: NativeAdrenoAbiVersion in a 
   python3 "$D/tooling/k27/plugin-name.py" --header "$1" --abi
 }
 CHECKOUT_VERSION=
-[ ! -f "$ABI" ] || CHECKOUT_VERSION=$(abi_version "$ABI")
+[ ! -f "$ABI" ] || CHECKOUT_VERSION=$(abi_version "$ABI" 2>/dev/null || true)
 ABI_OVERRIDE=${PIANO_A830_ABI:-}
 if [ ! -f "$ABI" ]; then
   ABI_OVERRIDE=${ABI_OVERRIDE:-${ADRENO830_TREE:+$ADRENO830_TREE/NativeAdrenoABI.h}}
@@ -69,11 +69,11 @@ if [ -n "$ABI_OVERRIDE" ]; then
   ABI=$ABI_OVERRIDE
   require_digest "$(sha "$ABI")" "${PIANO_A830_ABI_SHA256:-$ABI_PIN}" PIANO_A830_ABI
 fi
-ABI_VERSION=$(abi_version "$ABI")
-BUNDLE_NAME=$(python3 "$D/tooling/k27/plugin-name.py" --header "$ABI" --bundle)
+ABI_VERSION=$(abi_version "$ABI" 2>/dev/null || true)
 [ -n "$ABI_VERSION" ] || { echo "$ABI names no NativeAdrenoAbiVersion" >&2; exit 1; }
 [ "$ABI_VERSION" = "${CHECKOUT_VERSION:-$ABI_VERSION}" ] || {
   echo "$ABI is ABI version $ABI_VERSION, this checkout's kernel speaks $CHECKOUT_VERSION" >&2; exit 1; }
+BUNDLE_NAME=$(python3 "$D/tooling/k27/plugin-name.py" --header "$ABI" --bundle)
 if [ "$MODE" = --check-inputs ]; then echo 'Metal inputs verified'; exit 0; fi
 
 # Source and build directories must be disjoint before rsync stages Mesa.
