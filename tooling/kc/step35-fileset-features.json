@@ -185,7 +185,7 @@
   "HEVC Main PSC profile-2 compatibility": {
     "entry": "com.unixnu.driver.PianoVideo",
     "hex": [
-      "3f0100714009487a0009427ae8179f1a"
+      "3f0100714009487a0009427af3179f1a"
     ],
     "section": [
       "__TEXT_EXEC",
@@ -294,7 +294,7 @@
   "Transport-lifetime IOSurface client checkout": {
     "entry": "com.unixnu.driver.PianoVideo",
     "hex": [
-      "a83640f9a80000b409414039c9080037080540f9a8ffffb5"
+      "a8f645f9a80000b409414039e9080037080540f9a8ffffb5"
     ],
     "section": [
       "__TEXT_EXEC",

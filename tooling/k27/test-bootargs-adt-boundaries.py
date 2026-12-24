@@ -301,9 +301,9 @@ class PatchGuards(unittest.TestCase):
         # The baseline 0001–0052 lives upstream. docs/bringup-debugging.md records the 0072 gap and 0084 (patches/k27-armcpu).
         # The series also has no 0096 (0097, the halt-trace port, was numbered past it), and 0106–0119 are reserved: the
         # Round 2 upstream ports are numbered from 0120 (patches/k27/NOTICE.md). Nothing here has ever existed and gone missing.
-        # 0172 (EL0 timebase fast trap) and 0173 (sleep/wake interrupts without polling) are numbered on other lines (proof C2,
-        # the media line) and are not in this composition yet; their arrival makes this test fail until they leave the list.
-        gaps = (72, 84, 96) + tuple(range(106, 120)) + (172, 173)
+        # 0173 (sleep/wake interrupts without polling, W-068) is numbered on another line and is not in this composition: its sleep
+        # proof failed. Its arrival makes this test fail until it leaves the list.
+        gaps = (72, 84, 96) + tuple(range(106, 120)) + (173,)
         self.assertGreaterEqual(max(numbers, default=0), 77)
         self.assertEqual(numbers, [n for n in range(53, max(numbers) + 1) if n not in gaps])
         result = subprocess.run(['git', 'apply', '--numstat', *map(str, patches)], cwd=ROOT,
