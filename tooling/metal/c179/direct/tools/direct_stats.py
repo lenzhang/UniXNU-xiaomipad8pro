@@ -18,7 +18,7 @@ import re
 import sys
 
 VERSION = 1
-GROUPS = ("header", "queue", "schedule", "cpu_copy", "pipeline", "submit", "end")
+GROUPS = ("header", "queue", "schedule", "cpu_copy", "texture_transfer", "pipeline", "submit", "end")
 _FIELD = re.compile(r"([A-Za-z0-9_]+)=(\S*)")
 _NUMBER = re.compile(r"-?\d+(\.\d+)?")
 

@@ -246,6 +246,13 @@ log show --last 2m --style compact --info \
 | cpu_copy | `texture_copy` | texture to texture blits copied by the CPU |
 | cpu_copy | `mipmap` | `generateMipmaps` levels read and written by the CPU |
 | cpu_copy | `staging` | engine copies through a staging buffer in `transfer_texture` (also counted in the cause above them) |
+| texture_transfer | `uploads_direct` `uploads_staged_busy` `uploads_staged_ubwc` `uploads_waited` | `replaceRegion` uploads: written by the CPU directly, staged and copied by the 2D engine because the texture is busy or UBWC, or written after waiting for that texture's jobs |
+| texture_transfer | `upload_bytes_direct` `upload_bytes_staged` | uploaded bytes by path |
+| texture_transfer | `readbacks_cpu` `readbacks_waited` `readbacks_gpu` `readback_bytes` | `getBytes` readbacks: CPU copies, those that waited for the texture's writers, UBWC copies by the 2D engine, bytes |
+| texture_transfer | `gpu_copies` `gpu_copy_blits` `gpu_copy_bytes` | texture-to-texture copies on the 2D engine: calls, rectangles, bytes |
+| texture_transfer | `cpu_copies_wide_samples` `cpu_copies_unaligned` `cpu_copy_bytes` | texture copies by the CPU: wide MSAA blocks, unaligned linear planes, bytes |
+| texture_transfer | `cpu_upload_us` `cpu_staging_us` `cpu_readback_us` `cpu_copy_us` | CPU time of the copies above, µs |
+| texture_transfer | `uploads_staging_refused` | busy uploads that found no staging memory and waited for the texture |
 | pipeline | `render_created` `render_failed` `compute_created` `compute_failed` | pipeline state objects asked for |
 | pipeline | `render_create_us` `compute_create_us` | µs creating them: sum,max |
 | pipeline | `creating_peak` | most pipeline creations at once |

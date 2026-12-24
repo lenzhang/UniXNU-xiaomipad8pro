@@ -100,6 +100,36 @@ unsigned long long dm175Number(const DM175Block& block, const char* group, const
         require(bool(std::getline(fields, value, ',')), "dm175 value field present");
     return std::stoull(value);
 }
+
+// The texture_transfer group: every replaceRegion is counted once in an upload counter and every
+// getBytes once in a readback counter.
+struct DM175Transfers {
+    unsigned long long uploads = 0, readbacks = 0, uploadBytes = 0, readbackBytes = 0, waited = 0;
+};
+
+DM175Transfers dm175Transfers(const DM175Block& block)
+{
+    const auto n = [&](const char* key) { return dm175Number(block, "texture_transfer", key); };
+    DM175Transfers t;
+    t.uploads = n("uploads_direct") + n("uploads_staged_busy") + n("uploads_staged_ubwc") + n("uploads_waited");
+    t.readbacks = n("readbacks_cpu") + n("readbacks_waited") + n("readbacks_gpu");
+    t.uploadBytes = n("upload_bytes_direct") + n("upload_bytes_staged");
+    t.readbackBytes = n("readback_bytes");
+    t.waited = n("uploads_waited") + n("readbacks_waited");
+    return t;
+}
+
+// True when the other thread's transfers made progress while the frames ran: between two frame
+// boundaries before the last frame ended, more transfers had finished. boundaries[0] is before the
+// first frame and boundaries.back() after the last; transfers blocked until the frames end leave
+// every boundary equal and fail this check.
+bool dm175Progressed(const std::vector<unsigned long long>& boundaries)
+{
+    for (size_t i = 1; i + 1 < boundaries.size(); ++i)
+        if (boundaries[i] > boundaries[i - 1])
+            return true;
+    return false;
+}
 } // namespace
 
 static void dm175(id<MTLDevice> device, char** argv)
@@ -177,7 +207,7 @@ static void dm175(id<MTLDevice> device, char** argv)
     require(notify_post("com.unixnu.piano.direct.stats") == NOTIFY_STATUS_OK, "dm175 notify_post");
     waitForDump(before);
     const auto quiet = snapshot();
-    for (const char* group : {"header", "queue", "schedule", "cpu_copy", "pipeline", "submit", "end"})
+    for (const char* group : {"header", "queue", "schedule", "cpu_copy", "texture_transfer", "pipeline", "submit", "end"})
         require(quiet.groups.count(group), "dm175 every group is present");
     require(dm175Number(quiet, "queue", "recorded") == kFrames && dm175Number(quiet, "queue", "records") == kFrames &&
                 dm175Number(quiet, "queue", "dropped") == 0 && dm175Number(quiet, "queue", "errors") == 0,
@@ -206,7 +236,9 @@ static void dm175(id<MTLDevice> device, char** argv)
             "dm175 the command buffers and kernel jobs are counted");
 
     // 2. worker_jobs under transfers on another thread: each replaceRegion / getBytes on the shared
-    // texture submits its own job (kernel_jobs rises by them), none in a buffer's record.
+    // texture is counted in texture_transfer (uploads + readbacks = issued, bytes equal, none
+    // waited) and advances at frame boundaries while the frames run; the queued copies' kernel jobs
+    // may batch (a pair can share one job, or join a frame's), never fewer than the frames + one.
     std::atomic<bool> stop{false};
     std::atomic<unsigned> transfers{0};
     std::thread transferer([&] {
@@ -219,17 +251,48 @@ static void dm175(id<MTLDevice> device, char** argv)
             }
         }
     });
-    for (unsigned i = 0; i < kBusyFrames; ++i)
+    std::vector<unsigned long long> boundaries;
+    boundaries.reserve(kBusyFrames + 1);
+    {
+        const auto t = dm175Transfers(snapshot());
+        boundaries.push_back(t.uploads + t.readbacks);
+    }
+    for (unsigned i = 0; i < kBusyFrames; ++i) {
         frame();
+        const auto t = dm175Transfers(snapshot());
+        boundaries.push_back(t.uploads + t.readbacks);
+    }
     stop = true;
     transferer.join();
     const auto busy = snapshot();
+    const auto counted = dm175Transfers(busy);
+    boundaries.back() = counted.uploads + counted.readbacks;
     const auto transferJobs = dm175Number(busy, "submit", "kernel_jobs") - dm175Number(quiet, "submit", "kernel_jobs");
-    printf("dm-175: concurrent transfers=%u kernel_jobs_delta=%llu worker_jobs=%llu,%llu (quiet max %llu)\n",
+    printf("dm-175: concurrent transfers=%u kernel_jobs_delta=%llu worker_jobs=%llu,%llu (quiet max %llu) "
+           "uploads=%llu readbacks=%llu upload_bytes=%llu readback_bytes=%llu waited=%llu\n",
            transfers.load(), transferJobs, dm175Number(busy, "queue", "worker_jobs", 0),
-           dm175Number(busy, "queue", "worker_jobs", 1), workerJobs);
-    require(transfers.load() >= 2 && transferJobs >= kBusyFrames * workerJobs + transfers.load() / 2,
+           dm175Number(busy, "queue", "worker_jobs", 1), workerJobs, counted.uploads, counted.readbacks,
+           counted.uploadBytes, counted.readbackBytes, counted.waited);
+    constexpr unsigned long long pixelBytes = 32 * 32 * sizeof(uint32_t);
+    const auto expected = 1 + transfers.load() / 2; // the initial pair, then one pair per loop
+    require(transfers.load() % 2 == 0 && transfers.load() >= 2 &&
+                counted.uploads == expected && counted.readbacks == expected &&
+                counted.uploads + counted.readbacks == 2 + transfers.load(),
+            "dm175 every transfer is counted: uploads + readbacks = the transfers issued");
+    require(counted.waited == 0 && counted.uploadBytes == expected * pixelBytes &&
+                counted.readbackBytes == expected * pixelBytes,
+            "dm175 every transferred byte is accounted and none waited");
+    require(dm175Progressed(boundaries),
+            "dm175 the transfers on the other thread advanced between frame boundaries");
+    require(transferJobs >= kBusyFrames * workerJobs + 1,
             "dm175 the transfers on the other thread submitted jobs while the frames ran");
+    // Negative check: transfers blocked until the frames end leave every in-frame boundary where
+    // it was and finish only at the end, so the same progress check fails.
+    auto blocked = boundaries;
+    for (size_t i = 1; i + 1 < blocked.size(); ++i)
+        blocked[i] = blocked.front();
+    blocked.back() = boundaries.back();
+    require(!dm175Progressed(blocked), "dm175 transfers blocked until the frames end still fail");
     require(dm175Number(busy, "queue", "records") == kFrames + kBusyFrames &&
                 dm175Number(busy, "queue", "worker_jobs", 1) == workerJobs,
             "dm175 another thread's transfer jobs are not charged to a command buffer");
