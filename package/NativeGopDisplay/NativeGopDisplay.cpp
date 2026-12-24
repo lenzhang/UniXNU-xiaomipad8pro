@@ -1114,8 +1114,9 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     } fenceCursor;  // fCopyLock
     bool fenceCursorNeedsDrain = false;  // fCopyLock: a position arrived before the worker opened the fence lane
 
-    // Serialized by the family work loop. Each completion owes WindowServer two vsyncs; a later completion extends the same debt,
-    // since those vsyncs follow both. idle counts completions that found the tick idle; lt2 counts a prior debt found already stopped.
+    // Serialized by the family work loop. Each successful base completion while lit owes WindowServer two vsyncs; a later one
+    // extends the same debt, since those vsyncs follow both. Dark drops the debt; cursor-only completions never take it.
+    // idle counts completions that found the tick idle; lt2 counts a prior debt found already stopped.
     struct {
         uint64_t idle = 0, lt2 = 0;
         unsigned left = 0;
@@ -3560,7 +3561,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         if (fPipeline)
             fTickets.clear();   // nothing read before the display went off is used after it
         fVblStopped = true;
+        fVblIdle = true;
+        if (fVblankArmed) vblankArm(false);
+        fVBL->cancelTimeout();
         fVBLDue = 0;
+        fSwapTimeline->completionVbl.left = 0;   // no client waits for a drawable edge on a dark display
         return kIOReturnSuccess;
     }
     if (fPipeline)
@@ -4299,10 +4304,15 @@ void NativeGopDisplay::publishDisplayPower(bool on)
     setProperty("piano-display-power", on);
     if (fPowerPublished && on == fPowerPublishedOn)
         return;
-    if (!on && fVblIdle && fVBLDue && fVblankArmed) {
-        vblankArm(false);
+    if (!on) {
+        // Dark is a hard tick boundary, not an idle-state-dependent one. Drop
+        // the grace debt: no client is waiting for a drawable edge while dark.
+        if (fVblankArmed) vblankArm(false);
         fVBL->cancelTimeout();
         fVBLDue = 0;
+        fVblIdle = true;
+        fVblStopped = true;
+        fSwapTimeline->completionVbl.left = 0;
     }
     if (!on) {
         __atomic_store_n(&fCursorDisplayOff, true, __ATOMIC_RELEASE);
@@ -9364,7 +9374,13 @@ IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRe
 // The family calls notify_swap_done_gated synchronously for this swap. Keep its release-buffer context inside that call.
 void NativeGopDisplay::completeDisplaySwap_gated(IOMFBSwapIORequest *swap)
 {
-    if (!fExternal && !fPhysical) {
+    const bool builtin = !fExternal && !fPhysical;
+    // A cursor present releases no app drawable: it takes no grace debt and cannot re-arm an idle tick.
+    const bool cursorOnly = builtin && swap && fSwapTimeline->isMarkedCursorSwap(at<uint32_t>(swap, kSwapID));
+    if (fRelbufInfo)
+        fRelbufInfoSwap = swap;
+    const IOReturn status = swap_complete_gated();
+    if (builtin && status == kIOReturnSuccess && !cursorOnly && (!fPowerPublished || fPowerPublishedOn)) {
         auto &completion = fSwapTimeline->completionVbl;
         if (completion.left && fVblIdle && !fVBLDue)
             ++completion.lt2;   // the previous completion's tick died before both family vsyncs (a regression probe)
@@ -9374,13 +9390,10 @@ void NativeGopDisplay::completeDisplaySwap_gated(IOMFBSwapIORequest *swap)
             // The old grace may already be fully disarmed. A completion is a new edge: its own two vsyncs start here.
             fVblIdle = false;
             fVBLDue = 0;
-            if (!fVblankArmed && vblankReady() && (!fPowerPublished || fPowerPublishedOn))
+            if (!fVblankArmed && vblankReady())
                 vblankArm(true);   // a fully stopped tick has no client to deliver the completion's two vsyncs
         }
     }
-    if (fRelbufInfo)
-        fRelbufInfoSwap = swap;
-    swap_complete_gated();
     if (fRelbufInfo) {
         fRelbufInfoSwap = nullptr;
         fFrameInfoPending.absoluteLatch = 0;

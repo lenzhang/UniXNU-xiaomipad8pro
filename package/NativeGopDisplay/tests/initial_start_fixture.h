@@ -335,6 +335,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       uint64_t idle = 0, lt2 = 0;
       unsigned left = 0;
     } completionVbl;
+    uint32_t activeCursorSwapID = 0;
+    bool isMarkedCursorSwap(uint32_t id) const { return id && activeCursorSwapID == id; }
     struct Hold {
       Event *kick = nullptr;
       gophold::DisplayQueue queue;
@@ -506,10 +508,11 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   IOReturn do_swap_info_notify_gated(IOMFBNotifyRequest *, const SwapInfoBlob *);
   void completeDisplaySwap_gated(IOMFBSwapIORequest *);
   void flushSwapInfo_gated();
-  void swap_complete_gated()
+  IOReturn swap_complete_gated()
   {
     auto *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     completed = notify_swap_done_gated(at<uint32_t>(swap, kSwapID), nullptr, nullptr, 0);
+    return completed;
   }
   bool presentationOnline() const { return online; }
   struct SwapInfo {

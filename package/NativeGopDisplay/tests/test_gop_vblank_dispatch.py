@@ -31,6 +31,7 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument('--revision', help='read production methods from this Git revision')
     parser.add_argument('--mutate-idle-window', action='store_true', help='restore the 66-frame idle window')
+    parser.add_argument('--case', help='run only one named regression case in the extracted binary')
     args = parser.parse_args()
     dispatch = methods('package/PianoDpu/PianoDpu.cpp', ['IOReturn PianoDpu::callPlatformFunction'], args.revision)
     client = methods('package/PianoDpu/DpuFlip.cpp',
@@ -40,7 +41,7 @@ def main():
         ['bool NativeGopDisplay::vblankArm', 'void NativeGopDisplay::vblankTick',
          'void NativeGopDisplay::vblankIrqFired', 'bool NativeGopDisplay::deferTimedPresent',
          'void NativeGopDisplay::vblFired', 'void NativeGopDisplay::publishDisplayPower',
-         'void NativeGopDisplay::completeDisplaySwap_gated',
+         'void NativeGopDisplay::swapEdge_gated', 'void NativeGopDisplay::completeDisplaySwap_gated',
          'IOReturn NativeGopDisplay::swap_begin_gated'], args.revision)
     eligibility = methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                           optional=['bool NativeGopDisplay::timedVblankEligible'])
@@ -52,8 +53,20 @@ def main():
                                   'void NativeGopDisplay::commitDynamicMode']))
     hotplug = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
                            optional=['void NativeGopDisplay::dpHeadChanged']))
-    # Model queue processing, then run the production VBL scheduling tail.
+    # Run the production power/dark prologue and drain call, then the production
+    # VBL scheduling tail. Only queue admission and the large diagnostic block
+    # are fixture code; the dark early return and debt decrement are production.
+    prologue = swap_begin.split('    // The refresh countdown', 1)[0]
     _, schedule = swap_begin.split('    // D6: no tick', 1)
+    begin = prologue + '''    (void)frames;
+    (void)pacedWake;
+    (void)waitingForTime;
+    (void)waitingForHold;
+    if (runScheduler)
+        return scheduleVblank();
+    return kIOReturnSuccess;
+}
+'''
     scheduler = 'IOReturn NativeGopDisplay::scheduleVblank()\n{\n    const uint64_t pacedWake = 0;\n    // D6: no tick' + schedule
     if args.mutate_idle_window:
         scheduler = scheduler.replace('goptimed::VblankPhase::kIdleFrames', '(goptimed::VblankPhase::kSpanFrames + 2)')
@@ -63,12 +76,13 @@ def main():
                                      f'#define HAS_CURSOR_VBLANK {int(bool(cursor_phase))}',
                                      f'#define HAS_DYNAMIC_MODE {int(len(mode) == 2)}',
                                      '#include "vblank_dispatch_fixture.h"', *dispatch, *client, *display,
-                                     *eligibility, *cursor_phase, *mode, *hotplug, scheduler]))
+                                     *eligibility, *cursor_phase, *mode, *hotplug, begin, scheduler]))
         binary = source.with_suffix('')
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', TESTS,
                         source, '-o', binary], check=True)
-        return subprocess.run([binary]).returncode
+        command = [binary] + ([args.case] if args.case else [])
+        return subprocess.run(command).returncode
 
 
 if __name__ == '__main__':

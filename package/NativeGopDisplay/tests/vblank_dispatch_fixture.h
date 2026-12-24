@@ -145,6 +145,7 @@ struct NativeGopDisplay : OSObject {
     bool fBuiltin = true, fNativeModes = false;
     bool fTimedPresent = true, fTimedEstimate = true;  // fixed 120 Hz, timed-present mode 2
     bool fDpuSwaps = false, fCursorMode = true;
+    bool fDpuPanel = false, fDirectEnabled = false, fPipeline = false;
     bool fPowerPublished = true, fPowerPublishedOn = true, fVblankArmed = false, fVblankDead = false;
     bool fExternal = false, fPlugged = true, fVblIdleStop = false, fVblDarkStop = true;
     bool fVblIdle = false, fVblStopped = false, fUnfinished = false;
@@ -167,6 +168,15 @@ struct NativeGopDisplay : OSObject {
             uint64_t idle = 0, lt2 = 0;
             unsigned left = 0;
         } completionVbl;
+        uint32_t activeCursorSwapID = 0;
+        uint64_t vblankCount = 0, lastVblankTimestampNs = 0;
+        bool isMarkedCursorSwap(uint32_t id) const { return id && activeCursorSwapID == id; }
+        void markCursorSwap(uint32_t id) { activeCursorSwapID = id; }
+        void noteVblank(uint64_t, uint64_t ns)
+        {
+            ++vblankCount;
+            if (ns > lastVblankTimestampNs) lastVblankTimestampNs = ns;
+        }
     } swapState, *fSwapTimeline = &swapState;
     bool dpDisconnected = true;
     IOTimerEventSource timer;
@@ -193,23 +203,25 @@ struct NativeGopDisplay : OSObject {
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }
     uint64_t vsyncs = 0, familyCompletions = 0;
+    IOReturn familyCompletionStatus = kIOReturnSuccess;
     bool fRelbufInfo = false;
     IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
     struct { uint64_t absoluteLatch = 0; } fFrameInfoPending;
-    void swapEdge_gated(uint64_t)
+    void swapChanged_gated() { ++vsyncs; }
+    void swapEdge_gated(uint64_t);
+    IOReturn swap_complete_gated()
     {
-        ++vsyncs;
-        if (fSwapTimeline->completionVbl.left)
-            --fSwapTimeline->completionVbl.left;
+        ++familyCompletions;
+        return familyCompletionStatus;
     }
-    void swap_complete_gated() { ++familyCompletions; }
     void completeDisplaySwap_gated(IOMFBSwapIORequest *);
-    void swap_begin_gated()
+    struct DrainResult { uint64_t pacedWake; bool waitingForTime, waitingForHold; };
+    DrainResult drainSwaps_gated(uint64_t)
     {
-        timer.cancelTimeout();
         if (queued && !deferTimedPresent(queued)) queued = nullptr;
-        if (runScheduler) assert(scheduleVblank() == kIOReturnSuccess);
+        return {0, false, false};
     }
+    IOReturn swap_begin_gated();
     IOReturn scheduleVblank();
     bool timedVblankEligible() const;
     bool cursorVblankEligible() const;
@@ -231,7 +243,12 @@ struct NativeGopDisplay : OSObject {
     {
         assert(action(owner, value, nullptr, nullptr, nullptr) == kIOReturnSuccess);
     }
-    bool modePaused = false;
+    bool modePaused = false, fModeGateAttached = true, fModeClosing = false;
+    IOService *fDpVblank = nullptr;
+    uint64_t fFrames = 0;
+    struct Tickets { void clear() {} } fTickets;
+    uint64_t dpGeneration() const { return 0; }
+    void observeTickets() {}
     bool pausePresentation(bool) { return modePaused = true; }
     void resumePresentation() { modePaused = false; }
     void disconnectMode(gopmodes::Presentation) { assert(false); }
@@ -649,9 +666,194 @@ static void testCompletionSoftwareTimer()
     std::puts("GOP completion VBL: the software timer also delivers two events before stopping");
 }
 
-int main()
+static void beginCompletionGrace(NativeGopDisplay &display, IOInterruptEventSource &irq,
+                                 IOMFBSwapIORequest &swap, uint64_t start)
+{
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    display.fCursorMode = false;
+    display.fTimedEstimate = false;
+    display.fDpuPanel = true;          // the production direct/dark early return
+    now = start;
+    display.fPipe.refreshLeft = 1;
+    assert(display.swap_begin_gated() == kIOReturnSuccess && display.fVblankArmed);
+    display.fPipe.refreshLeft = 0;
+    display.fWaitingSwap = &swap;
+    display.swap_begin_gated();
+    display.fWaitingSwap = nullptr;
+    display.completeDisplaySwap_gated(&swap);
+    display.swap_begin_gated();       // jobDoneAction's completion tail
+    assert(display.familyCompletions == 1 && display.fSwapTimeline->completionVbl.left == 2);
+    assert(display.fVblIdle && display.fVblankArmed && display.fVBLDue && display.timer.due);
+}
+
+static void testDebtDroppedAtDark(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    IOMFBSwapIORequest swap{};
+    const uint64_t period = goprefresh::periodNs(120);
+    beginCompletionGrace(display, irq, swap, 400 * period);
+    display.publishDisplayPower(false);
+    assert(!display.fVblankArmed && !display.timer.due && !display.fVBLDue);
+    assert(display.fVblIdle && display.fVblStopped);
+    // A dark display owes no client another drawable edge. The production
+    // drain/dark early return must preserve that cancellation, not revive it.
+    display.swap_begin_gated();
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fVblIdle && !display.fVblankArmed && !display.timer.due);
+    std::puts("GOP dark debt: power-off and the production dark drain drop an open completion debt");
+}
+
+static void testWakeAfterDark(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    IOMFBSwapIORequest swap{};
+    const uint64_t period = goprefresh::periodNs(120);
+    beginCompletionGrace(display, irq, swap, 500 * period);
+    display.publishDisplayPower(false);
+    display.publishDisplayPower(true);
+    display.swap_begin_gated();
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(!display.fVblankArmed && !display.timer.due);   // no dark debt to repay, no spurious wake tick
+
+    display.completeDisplaySwap_gated(&swap);              // the first real completion after wake
+    display.swap_begin_gated();
+    assert(display.fSwapTimeline->completionVbl.lt2 == 0);
+    assert(display.fSwapTimeline->completionVbl.left == 2);
+    const uint64_t before = display.vsyncs;
+    uint64_t edge = now + period;
+    for (unsigned i = 0; i < 5 && (display.fVblankArmed || display.timer.due); ++i, edge += period) {
+        now = edge;
+        hardwareEdge(display, irq);
+    }
+    assert(display.vsyncs - before == 2 && display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fSwapTimeline->completionVbl.lt2 == 0 && !display.fVblankArmed && !display.timer.due);
+    std::puts("GOP dark debt: wake starts no debt tick; the next completion gets two vsyncs and no false lt2");
+}
+
+static void testCompletionWhileDark(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    display.fDpuPanel = true;
+    display.fVblIdle = true;
+    IOMFBSwapIORequest swap{};
+    display.publishDisplayPower(false);
+    display.completeDisplaySwap_gated(&swap);
+    display.swap_begin_gated();       // production drain plus dark early return
+    assert(display.familyCompletions == 1);
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fSwapTimeline->completionVbl.idle == 0 && display.fSwapTimeline->completionVbl.lt2 == 0);
+    assert(display.fVblIdle && !display.fVblankArmed && !display.timer.due && !display.fVBLDue);
+    std::puts("GOP dark debt: a completion delivered while dark takes no debt and starts no tick");
+}
+
+static void testWaitingSwapPowersOff(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    display.fCursorMode = false;
+    display.fTimedEstimate = false;
+    display.fDpuPanel = true;
+    const uint64_t period = goprefresh::periodNs(120);
+    now = 600 * period;
+    display.fPipe.refreshLeft = 1;
+    display.swap_begin_gated();
+    IOMFBSwapIORequest swap{};
+    display.fPipe.refreshLeft = 0;
+    display.fWaitingSwap = &swap;
+    display.swap_begin_gated();
+    assert(!display.fVblIdle && display.fVblankArmed);
+
+    display.publishDisplayPower(false);                   // active waiting swap: the old gate missed this
+    display.fWaitingSwap = nullptr;
+    display.completeDisplaySwap_gated(&swap);             // queued jobDoneAction completion while dark
+    display.swap_begin_gated();
+    const uint64_t before = display.vsyncs;
+    irq.pending = false;
+    fireVblankClients(kPianoDpuVsyncIntf1);
+    if (irq.pending) {
+        irq.pending = false;
+        display.vblankIrqFired(&display, &irq, 1);
+    }
+    assert(!display.fVblankArmed && !display.timer.due && !display.fVBLDue && gFlipper.intrEn == 0);
+    assert(display.fVblIdle && display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.vsyncs == before);                     // no family tick in the dark
+    std::puts("GOP dark tick: off with a waiting swap disarms; dark completion/drain cannot restart it");
+}
+
+static void testFailedCompletion()
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = nullptr;
+    display.fVblIdle = true;
+    display.familyCompletionStatus = kIOReturnAborted;
+    IOMFBSwapIORequest swap{};
+    display.completeDisplaySwap_gated(&swap);
+    assert(display.familyCompletions == 1);
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fSwapTimeline->completionVbl.idle == 0 && display.fVblIdle);
+    std::puts("GOP completion admission: a failed family completion takes no debt");
+}
+
+static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    display.fCursorMode = false;
+    display.fTimedEstimate = false;
+    display.fVblIdle = true;                              // an idle desktop's tick is already stopped
+    IOMFBSwapIORequest cursor{};
+    for (uint32_t id = 1; id <= 119; ++id) {              // one second of coalesced pointer moves at 120 Hz
+        cursor.id = id;
+        display.fSwapTimeline->markCursorSwap(id);
+        display.completeDisplaySwap_gated(&cursor);
+        display.swap_begin_gated();
+    }
+    assert(display.familyCompletions == 119);
+    assert(display.fIdleStops == 0);                      // the old counter counts stop episodes, not cursor presents
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fSwapTimeline->completionVbl.idle == 0);
+    assert(display.fVblIdle && !display.fVblankArmed && !display.timer.due);
+
+    IOMFBSwapIORequest base{};
+    base.id = 1000;                                       // a cursor present does not release this app drawable
+    display.completeDisplaySwap_gated(&base);
+    assert(display.fSwapTimeline->completionVbl.left == 2);
+    assert(display.fSwapTimeline->completionVbl.idle == 1 && display.fSwapTimeline->completionVbl.lt2 == 0);
+    std::puts("GOP cursor completion: 119 cursor-only completions cause no debt/re-arm/idle-stop; a base completion does");
+}
+
+static int regressionCase(const char *name, IOInterruptEventSource &irq)
+{
+    if (!strcmp(name, "dark-debt")) testDebtDroppedAtDark(irq);
+    else if (!strcmp(name, "dark-wake")) testWakeAfterDark(irq);
+    else if (!strcmp(name, "dark-completion")) testCompletionWhileDark(irq);
+    else if (!strcmp(name, "dark-waiting")) testWaitingSwapPowersOff(irq);
+    else if (!strcmp(name, "completion-result")) testFailedCompletion();
+    else if (!strcmp(name, "cursor-idle")) testCursorCompletionIdleStops(irq);
+    else return -1;
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     IOInterruptEventSource irq;
+    if (argc == 2) {
+        const int result = regressionCase(argv[1], irq);
+        if (result < 0) std::fprintf(stderr, "unknown regression case: %s\n", argv[1]);
+        return result < 0 ? 2 : 0;
+    }
+    if (argc != 1) return 2;
+    testDebtDroppedAtDark(irq);
+    testWakeAfterDark(irq);
+    testCompletionWhileDark(irq);
+    testWaitingSwapPowersOff(irq);
+    testFailedCompletion();
+    testCursorCompletionIdleStops(irq);
     testHardwareTimedPresent(irq);
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
@@ -701,5 +903,5 @@ int main()
     PianoDpuVblankRequest request{sizeof(request), kPianoDpuVblankVersion, 1, kPianoDpuVsyncIntf1, 0};
     assert(dpu.callPlatformFunction(name, false, &request, &irq, nullptr, nullptr) == kIOReturnOffline);
     assert(!request.outLive && gFlipper.intrEn == 0);
-    std::puts("GOP vblank dispatch: 8 cases passed (timed present, queue idle, power and watchdog, software pacing, completion latencies, idle completion, timer completion, refusal status)");
+    std::puts("GOP vblank dispatch: 14 cases passed (timed present, queue idle, power and watchdog, software pacing, completion latencies, idle completion, timer completion, dark debt/wake/completion/waiting, completion admission, cursor idle stops, refusal status)");
 }
