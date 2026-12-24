@@ -256,6 +256,54 @@ void run(const Case& test)
     require(moved == 0, "a load and a store of " + name + " keep the picture");
 }
 
+// PVRTC: Apple's GPU and pvrtc_decode_fs read the same random blocks at every mip level, texel for texel.
+void run_pvrtc(unsigned format)
+{
+    const auto codec = *tex::video_codec(*tex::metalKey(format));
+    constexpr uint32_t edge = 64;
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(format) width:edge height:edge mipmapped:YES];
+    desc.storageMode = MTLStorageModeShared;
+    auto native = [device newTextureWithDescriptor:desc];
+    require(native != nil, "Apple's device creates the PVRTC texture");
+    NSError* error = nil;
+    auto reader = [device newComputePipelineStateWithFunction:[probes newFunctionWithName:@"compare"] error:&error];
+    require(reader != nil, error.localizedDescription.UTF8String ?: "compare pipeline");
+    std::mt19937_64 random(format);
+    unsigned wrong = 0;
+    for (uint32_t level = 0; level < native.mipmapLevelCount; ++level) {
+        const uint32_t size = edge >> level, width = codec.elements(0, size), height = codec.rows(0, size);
+        std::vector<uint64_t> file(size_t(width) * height), rows(file.size());
+        for (auto& block : file) block = random();
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = file[tex::pvrtc_block_order(uint32_t(i % width), uint32_t(i / width))];
+        const auto region = MTLRegionMake2D(0, 0, size, size);
+        [native replaceRegion:region mipmapLevel:level withBytes:file.data() bytesPerRow:0];
+        auto blocks = image2d(codec.raw[0], width, height);
+        [blocks replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:rows.data() bytesPerRow:width * 8];
+        auto* target = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(tex::format_info(codec.image).metal)
+                                                                          width:size height:size mipmapped:NO];
+        target.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+        auto companion = [device newTextureWithDescriptor:target];
+        const auto uniforms = tex::video_uniforms(codec, 0, size, size);
+        draw(codecs, @"video_codec_vs", @"pvrtc_decode_fs", companion, blocks, nil, &uniforms, sizeof uniforms);
+        auto sampled = [companion newTextureViewWithPixelFormat:MTLPixelFormat(tex::format_info(codec.sampled).metal)];
+        auto count = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
+        *static_cast<uint32_t*>(count.contents) = 0;
+        auto commands = [queue commandBuffer];
+        auto encoder = [commands computeCommandEncoder];
+        [encoder setComputePipelineState:reader];
+        [encoder setTexture:native atIndex:0];
+        [encoder setTexture:sampled atIndex:1];
+        [encoder setBytes:&level length:4 atIndex:0];
+        [encoder setBuffer:count offset:0 atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(size, size, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [encoder endEncoding];
+        finish(commands);
+        wrong += *static_cast<uint32_t*>(count.contents);
+    }
+    printf("pvrtc  %-14u wrong texels %u\n", format, wrong);
+    require(!wrong, "PVRTC " + std::to_string(format) + " differs from Apple's device");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -274,6 +322,9 @@ int main(int argc, char** argv)
             using namespace metal;
             kernel void read_all(texture2d<float> t [[texture(0)]], device float4* o [[buffer(0)]], uint2 p [[thread_position_in_grid]])
             { o[p.y * t.get_width() + p.x] = t.read(p); }
+            kernel void compare(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], constant uint& level [[buffer(0)]],
+                                device atomic_uint& wrong [[buffer(1)]], uint2 p [[thread_position_in_grid]])
+            { if (any(abs(a.read(p, level) - b.read(p)) > 1e-6)) atomic_fetch_add_explicit(&wrong, 1, memory_order_relaxed); }
             vertex float4 fill_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
             // In-gamut colours, smooth enough that neighbours differ on both axes.
             fragment float4 fill_fs(float4 p [[position]], constant float4& seed [[buffer(0)]])
@@ -296,6 +347,11 @@ int main(int argc, char** argv)
             for (const auto& test : cases) {
                 if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(test.format)) continue;
                 try { run(test); }
+                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+            }
+            for (unsigned format = 160; format < 168; ++format) {
+                if (getenv("FORMAT") && unsigned(atoi(getenv("FORMAT"))) != format) continue;
+                try { run_pvrtc(format); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
             if (failed) return 1;

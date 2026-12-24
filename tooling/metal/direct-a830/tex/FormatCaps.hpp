@@ -140,6 +140,8 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
         caps.store = Path::none;
         caps.render = caps.blend = Path::staged;
     }
+    if (blocked && sp == 0xffff) // PVRTC: FormatInfo::texture_unit()
+        caps.sample = caps.filter = Path::shader;
     // The render backend would blend and clear XR rows as biased codes: they render through the companion too.
     if (numeric == Numeric::XR)
         caps.render = caps.blend = Path::staged;

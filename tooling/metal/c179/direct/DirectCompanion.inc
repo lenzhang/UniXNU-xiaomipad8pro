@@ -2,7 +2,8 @@
 
 // Video (MTL 500-510, 520-530, 540-545, 550, 551, 562) and extended-range (552-555) textures keep YCbCr, split
 // planes or biased codes in memory, which the render backend cannot blend and the texture unit mostly cannot
-// return. Such a texture has a companion image of 16 bits per channel. A draw, a pass or a kernel that needs the
+// return; PVRTC blocks (160-167) no Adreno decodes. Such a texture has a companion image, of 16 bits per channel
+// (8 for PVRTC, which is only sampled). A draw, a pass or a kernel that needs the
 // texture uses the companion; ordinary render passes (video_codec.metal) in the same command buffer decode the
 // memory into it before that encoder and encode it back after an encoder that wrote it. Nothing waits on the CPU.
 // Sampling an 8-bit two-plane 4:2:0 surface, or an XR texture, in a draw needs no companion.
@@ -20,10 +21,10 @@ static std::optional<tex::VideoCodec> directCodec(NAMDirectTexture* texture)
     return texture && texture->layout ? tex::video_codec(texture->layout->spec().format) : std::nullopt;
 }
 
-static bool directVideoFormat(MTLPixelFormat format)
+// A coded texture whose texels no shader reads in place, except a two-plane surface in a draw (directSampledInPlace).
+static bool directReadsCompanion(NAMDirectTexture* texture)
 {
-    const auto known = directFormat(format);
-    return known && tex::format_info(known->texture).numeric == tex::Numeric::Video;
+    return directCodec(texture) && tex::format_info(texture->layout->spec().format).numeric != tex::Numeric::XR;
 }
 
 // The raw texels of one plane: an ordinary UNORM texture over the same memory.
@@ -41,7 +42,11 @@ static NAMDirectTexture* directRawPlane(NAMDirectTexture* texture, const tex::Vi
         return view;
     }
     NAMDirectTexture* root = texture->_rootTexture ?: texture;
-    const auto& mip = root->layout->mips().front();
+    auto mip = root->layout->mips().front();
+    if (codec.kind == PIANO_VIDEO_PVRTC) {
+        mip = texture->layout->mips()[level];
+        mip.offset += slice * texture->layout->layer_stride(u32(level));
+    }
     const auto& import = root->layout->spec().linear_import;
     if (plane && (!import || !import->chroma_pitch))
         throw std::runtime_error("Direct video texture has no second plane");
@@ -54,7 +59,8 @@ static NAMDirectTexture* directRawPlane(NAMDirectTexture* texture, const tex::Vi
         memory->backing = root->backing;
     }
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-        width:codec.elements(plane, u32(texture.width)) height:codec.rows(plane, u32(texture.height)) mipmapped:NO];
+        width:codec.elements(plane, u32(std::max<NSUInteger>(1, texture.width >> level)))
+        height:codec.rows(plane, u32(std::max<NSUInteger>(1, texture.height >> level))) mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     const char* cause = "Direct video plane layout";
     auto layout = tryDirectTextureLayout(desc, codec.raw[plane], cause, false,
@@ -77,7 +83,9 @@ static NAMDirectCompanion* directCompanion(NAMDirectTexture* texture, const tex:
             return texture->_companion;
         MTLTextureDescriptor* desc = [texture.descriptor copy];
         desc.pixelFormat = MTLPixelFormat(tex::format_info(codec.image).metal);
-        desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        desc.usage = codec.sampled == codec.image
+            ? MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget
+            : MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView | MTLTextureUsageRenderTarget;
         desc.storageMode = MTLStorageModePrivate;
         desc.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
                                                      MTLTextureSwizzleAlpha);
@@ -85,8 +93,9 @@ static NAMDirectCompanion* directCompanion(NAMDirectTexture* texture, const tex:
         companion->image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
         if (!companion->image)
             throw std::runtime_error("Direct companion image allocation failed");
-        companion->sampled = texture->layout->swizzle() == tex::identity_swizzle ? companion->image :
-            (NAMDirectTexture*)[companion->image newTextureViewWithPixelFormat:desc.pixelFormat textureType:desc.textureType
+        companion->sampled = texture->layout->swizzle() == tex::identity_swizzle && codec.sampled == codec.image ? companion->image :
+            (NAMDirectTexture*)[companion->image newTextureViewWithPixelFormat:MTLPixelFormat(tex::format_info(codec.sampled).metal)
+                textureType:desc.textureType
                 levels:NSMakeRange(0, texture.mipmapLevelCount) slices:NSMakeRange(0, texture.numFaces * texture.arrayLength)
                 swizzle:texture.swizzle];
         if (!companion->sampled)
@@ -161,7 +170,7 @@ static void directDecode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     auto* first = directRawPlane(texture, codec, 0, level, slice);
     auto* second = codec.planes > 1 ? directRawPlane(texture, codec, 1, level, slice) : nil;
     [commands recordConversions:^{
-        directCodecPass(commands, @"video_decode_fs", companion->image, level, slice, first, second, uniforms);
+        directCodecPass(commands, codec.kind == PIANO_VIDEO_PVRTC ? @"pvrtc_decode_fs" : @"video_decode_fs", companion->image, level, slice, first, second, uniforms);
     }];
 }
 
@@ -227,13 +236,12 @@ static NAMDirectTexture* directDrawTexture(NAMDirectEncoder* encoder, NAMDirectT
         : directShaderTexture(encoder, texture, directShaderWritesCoded(texture));
 }
 
-// A kernel reads XR texels in place and never reads or writes a video format in place.
+// A kernel reads XR texels in place, and every other coded format through its companion.
 static NAMDirectTexture* directKernelTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
 {
     const auto codec = directCodec(texture);
     writes = writes && codec && directShaderWritesCoded(texture);
-    const bool video = codec && tex::format_info(texture->layout->spec().format).numeric == tex::Numeric::Video;
-    return video || writes ? directShaderTexture(encoder, texture, writes) : texture;
+    return directReadsCompanion(texture) || writes ? directShaderTexture(encoder, texture, writes) : texture;
 }
 
 // Publishes what the ended encoder wrote into companions.

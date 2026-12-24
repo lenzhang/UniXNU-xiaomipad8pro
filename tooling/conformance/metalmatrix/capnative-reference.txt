@@ -1,4 +1,4 @@
-# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair, cap.ycbcr.* 2026-12-24)
+# capnative probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-23 (cap.cubic.astc*, cap.cubic.argpair, cap.ycbcr.*, cap.pvrtc.* 2026-12-24)
 # id status w h tol hash (mtlmatrix --run; compare readbacks with conformance.py; the tablet must match before an answer flips)
 cap.vol.bc1.sample status=ok w=468 h=1 tol=f32:0.00588235:0 hash=7d26b8cd440f83a8
 cap.vol.bc1.copy status=ok w=8 h=1 tol=f32:0:0 hash=d6d5be43eee7a95b
@@ -73,3 +73,11 @@ cap.ycbcr.split420.linear status=ok w=6144 h=1 tol=f32:0.012:0 hash=0e7df1aceb6f
 cap.ycbcr.split420.render status=ok w=2304 h=1 tol=f32:1:0 hash=b54102a47380b7b0
 cap.ycbcr.kernel status=ok w=1536 h=1 tol=f32:0.012:0 hash=32c7d591930f134f
 cap.ycbcr.copy status=ok w=2304 h=1 tol=f32:0:0 hash=e430a6c92f165701
+cap.pvrtc.160 status=ok w=1365 h=1 tol=f32:0.006:0 hash=899628a0a5bd9488
+cap.pvrtc.161 status=ok w=1365 h=1 tol=f32:0.006:0 hash=fa11678e2cfcfffc
+cap.pvrtc.162 status=ok w=1365 h=1 tol=f32:0.006:0 hash=f192019ac23f96fa
+cap.pvrtc.163 status=ok w=1365 h=1 tol=f32:0.006:0 hash=5b16b3dee271548b
+cap.pvrtc.164 status=ok w=1365 h=1 tol=f32:0.006:0 hash=ff95ecb3f800b544
+cap.pvrtc.165 status=ok w=1365 h=1 tol=f32:0.006:0 hash=162fa54fed9d2295
+cap.pvrtc.166 status=ok w=1365 h=1 tol=f32:0.006:0 hash=3c5ca2a619639c08
+cap.pvrtc.167 status=ok w=1365 h=1 tol=f32:0.006:0 hash=b2576ab3f2477376

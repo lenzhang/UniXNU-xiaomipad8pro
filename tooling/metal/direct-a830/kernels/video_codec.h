@@ -7,6 +7,7 @@ enum piano_video_kind {
     PIANO_VIDEO_PACKED,      // the same, three ten-bit samples per 32-bit word
     PIANO_VIDEO_INTERLEAVED, // Y0 Cb Y1 Cr in one plane, reversed: Cb Y0 Cr Y1
     PIANO_VIDEO_WORD,        // Y, Cb, Cr from the low bits of one 32-bit word
+    PIANO_VIDEO_PVRTC,       // PowerVR blocks, 64 bits each, in rows; decoded by pvrtc_decode_fs
     PIANO_VIDEO_XR,          // BGR ten-bit extended range, alpha alone in plane 1 where there is one
     PIANO_VIDEO_XR_WIDE,     // BGRA extended range, ten bits at the top of sixteen
 };
@@ -16,7 +17,8 @@ enum piano_video_flag {
     PIANO_VIDEO_REVERSED = 2,
     PIANO_VIDEO_TEN_IN_16 = 4, // samples in the high ten bits of sixteen
     PIANO_VIDEO_HOLD = 8,      // decode: repeat the chroma sample, so that an encode returns it unchanged
-    PIANO_VIDEO_ALPHA = 16,    // plane 1 holds alpha
+    PIANO_VIDEO_ALPHA = 16,    // plane 1, or the PVRTC block, holds alpha
+    PIANO_VIDEO_TWO_BITS = 32, // PVRTC: 8x4 texels per block instead of 4x4
 };
 
 struct piano_video_codec {

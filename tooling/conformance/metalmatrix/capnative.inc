@@ -23,6 +23,7 @@
 //                          (Catmull-Rom on the Mac), R32Float (bilinear on the Mac), a 3D view, and a linear control;
 //                          ASTC 4x4 HDR (Catmull-Rom on the Mac, M5 Pro 12-24) with its linear control, and ASTC LDR;
 //                          argpair: an RGBA8 and an R32Float argument-buffer image through one cubic sampler in one draw.
+//   cap.pvrtc.<n>          Apple1: the eight PVRTC formats (MTL 160-167), pseudo-random blocks at every mip level read back.
 //   cap.ycbcr.<code>.*     Apple1-Apple3: the video formats CoreAnimation maps an IOSurface code to (MTL 500-510, 550, 562) and
 //                          the split-plane RGB of 540: texture.read, a linear 2x magnification, and a render whose planes the
 //                          CPU reads back as codes; kernel: the same surface read by a kernel; copy: both planes of a blit.
@@ -564,6 +565,31 @@ static void famCapNative(void) {
       CFRelease(s);
       CFRelease(o);
       return e;
+    });
+  }
+
+  // ---- PVRTC (Apple1): 32x32 with six levels, uploaded by the CPU in Metal's Morton order
+  for (NSUInteger pf = 160; pf < 168; pf++) {
+    add([NSString stringWithFormat:@"cap.pvrtc.%lu", (unsigned long)pf], ^NSString * {
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)pf width:32 height:32 mipmapped:YES];
+      d.storageMode = MTLStorageModeShared;
+      id<MTLTexture> t = [D newTextureWithDescriptor:d];
+      if (!t) return @"unsupported: PVRTC texture";
+      gTol = tolF(0.006f, 0);
+      uint32_t state = 0x1234567u + (uint32_t)pf;
+      for (int l = 0; l < 6; l++) {
+        const int n = 32 >> l, bytes = MAX(1, n / (pf & 2 ? 4 : 8)) * MAX(1, n / 4) * 8;
+        uint8_t data[512];
+        for (int i = 0; i < bytes; i++) { state = state * 1103515245u + 12345u; data[i] = (uint8_t)(state >> 16); }
+        [t replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:l withBytes:data bytesPerRow:0];
+      }
+      for (int l = 0; l < 6; l++) {
+        id<MTLTexture> v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(l, 1) slices:NSMakeRange(0, 1)];
+        TUni tu = {(float)(32 >> l), (float)(32 >> l), 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+        NSString *e = drawTextured(v, nil, "fs_tex_read", tu, 32 >> l, 32 >> l);
+        if (e) return e;
+      }
+      return nil;
     });
   }
 

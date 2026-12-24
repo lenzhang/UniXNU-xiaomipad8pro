@@ -195,4 +195,14 @@ DIRECT_FORMAT(rgb10_444_2p, RGB10_444_2P, 545, R16_UNORM, 2, 0x15, 0, Video, 3, 
 DIRECT_FORMAT(rgb10a8_2p_xr10, RGB10A8_2P_XR10, 550, B10G10R10A2_UNORM, 4, 0x36, 1, Video, 4, 1, 1)
 DIRECT_FORMAT(rgb10a8_2p_xr10_srgb, RGB10A8_2P_XR10_sRGB, 551, B10G10R10A2_UNORM, 4, 0x36, 1, Video, 4, 1, 1)
 DIRECT_FORMAT(ycbcr8_422_1p_rev, YCBCR8_422_1P_REV, 562, B8G8_R8G8_UNORM, 4, 0x8c, 0, Video, 3, 2, 1)
+// PVRTC (Apple1): no Adreno decodes it (no FMT6 encoding). The texture keeps the blocks, in rows, and its companion
+// (VideoFormats.hpp) the texels.
+DIRECT_FORMAT(pvrtc_rgb_2bpp, PVRTC_RGB_2BPP, 160, NONE, 8, 0xffff, 0, Unorm, 3, 8, 4)
+DIRECT_FORMAT(pvrtc_rgb_2bpp_srgb, PVRTC_RGB_2BPP_sRGB, 161, NONE, 8, 0xffff, 0, Srgb, 3, 8, 4)
+DIRECT_FORMAT(pvrtc_rgb_4bpp, PVRTC_RGB_4BPP, 162, NONE, 8, 0xffff, 0, Unorm, 3, 4, 4)
+DIRECT_FORMAT(pvrtc_rgb_4bpp_srgb, PVRTC_RGB_4BPP_sRGB, 163, NONE, 8, 0xffff, 0, Srgb, 3, 4, 4)
+DIRECT_FORMAT(pvrtc_rgba_2bpp, PVRTC_RGBA_2BPP, 164, NONE, 8, 0xffff, 0, Unorm, 4, 8, 4)
+DIRECT_FORMAT(pvrtc_rgba_2bpp_srgb, PVRTC_RGBA_2BPP_sRGB, 165, NONE, 8, 0xffff, 0, Srgb, 4, 8, 4)
+DIRECT_FORMAT(pvrtc_rgba_4bpp, PVRTC_RGBA_4BPP, 166, NONE, 8, 0xffff, 0, Unorm, 4, 4, 4)
+DIRECT_FORMAT(pvrtc_rgba_4bpp_srgb, PVRTC_RGBA_4BPP_sRGB, 167, NONE, 8, 0xffff, 0, Srgb, 4, 4, 4)
 #undef DIRECT_COLOR

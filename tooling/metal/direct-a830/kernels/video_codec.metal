@@ -165,3 +165,87 @@ fragment float4 video_encode_fs(float4 position [[position]], constant piano_vid
     }
     }
 }
+
+// PVRTC1. A block carries two low-resolution colours, five bits per colour channel and four of alpha, and one
+// modulation value per texel. Both colours are interpolated bilinearly between block centres, in integers, and
+// the grid of blocks repeats at the edges.
+struct PvrtcImage {
+    texture2d<uint, access::read> blocks;
+    bool two_bits;
+    int2 grid, extent; // blocks and texels per block
+
+    uint2 block(int2 at) const { return blocks.read(uint2(at & (grid - 1))).xy; }
+
+    // The modulation of a texel in eighths; 14 is one half with a transparent texel. -1: a checkerboard texel of a
+    // two-bit block, and `mode` says which neighbours give its value.
+    int stored(int2 texel, thread uint& mode) const
+    {
+        const uint2 bits = block(texel >> int2(two_bits ? 3 : 2, 2));
+        const uint2 p = uint2(texel & (extent - 1));
+        const uint modulation = bits.x;
+        mode = 0;
+        const int4 eighths(0, 3, 5, 8);
+        if (!two_bits) {
+            const uint value = modulation >> (2 * (4 * p.y + p.x)) & 3;
+            return bits.y & 1 ? int4(0, 4, 14, 8)[value] : eighths[value];
+        }
+        if (!(bits.y & 1))
+            return modulation >> (8 * p.y + p.x) & 1 ? 8 : 0;
+        // The low bits of texel (0, 0) and of the centre texel choose the interpolation; both read as their high bit.
+        mode = !(modulation & 1) ? 1 : modulation >> 20 & 1 ? 3 : 2;
+        if ((p.x ^ p.y) & 1)
+            return -1;
+        const uint index = 4 * p.y + p.x / 2;
+        uint value = modulation >> (2 * index) & 3;
+        if (!index || (mode > 1 && index == 10))
+            value = value >> 1 ? 3 : 0;
+        return eighths[value];
+    }
+    int modulation(int2 texel) const
+    {
+        uint mode, unused;
+        const int value = stored(texel, mode);
+        if (value >= 0)
+            return value;
+        const int2 dx(1, 0), dy(0, 1);
+        const int across = mode == 3 ? 0 : stored(texel - dx, unused) + stored(texel + dx, unused);
+        const int along = mode == 2 ? 0 : stored(texel - dy, unused) + stored(texel + dy, unused);
+        return mode == 1 ? (across + along + 2) / 4 : (across + along + 1) / 2;
+    }
+};
+
+static int4 pvrtc_colour(uint bits, bool second)
+{
+    // The first colour gives its lowest bit to the block's modulation mode: one blue bit less.
+    const uint v = second ? bits >> 16 : bits & 0xfffe;
+    if (v & 0x8000)
+        return int4(v >> 10 & 31, v >> 5 & 31, second ? v & 31 : (v & 30) | (v >> 4 & 1), 15);
+    const uint r = v >> 8 & 15, g = v >> 4 & 15, b = v & 15;
+    return int4(r << 1 | r >> 3, g << 1 | g >> 3, second ? b << 1 | b >> 3 : b << 1 | b >> 2, (v >> 12 & 7) << 1);
+}
+
+fragment float4 pvrtc_decode_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
+                                texture2d<uint, access::read> blocks [[texture(0)]])
+{
+    const bool two_bits = codec.flags & PIANO_VIDEO_TWO_BITS;
+    const PvrtcImage image{blocks, two_bits, int2(blocks.get_width(), blocks.get_height()), int2(two_bits ? 8 : 4, 4)};
+    const int2 texel = int2(position.xy), corner = texel - image.extent / 2;
+    const int2 base = corner >> int2(two_bits ? 3 : 2, 2), f = corner & (image.extent - 1);
+    int4 first = 0, second = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int2 side(i & 1, i >> 1);
+        const int2 weight = select(image.extent - f, f, side != 0);
+        const uint bits = image.block(base + side).y;
+        first += pvrtc_colour(bits, false) * (weight.x * weight.y);
+        second += pvrtc_colour(bits, true) * (weight.x * weight.y);
+    }
+    const int4 high = int4(int3(two_bits ? 2 : 1), two_bits ? 1 : 0), low = int4(int3(two_bits ? 7 : 6), two_bits ? 5 : 4);
+    first = (first >> high) + (first >> low);
+    second = (second >> high) + (second >> low);
+    const int m = image.modulation(texel);
+    const bool clear = m > 10;
+    int4 value = (first * (8 - (clear ? 4 : m)) + second * (clear ? 4 : m)) / 8;
+    if (clear)
+        value.w = 0;
+    return float4(float3(value.xyz) / 255.0f, codec.flags & PIANO_VIDEO_ALPHA ? value.w / 255.0f : 1.0f);
+}

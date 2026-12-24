@@ -7,8 +7,8 @@
 
 namespace piano::a830::tex {
 
-// A format whose memory the render backend or the texture unit cannot use directly. Its texture has a
-// companion image; video_codec.metal converts between the two (DirectCompanion.inc).
+// A format whose memory the render backend or the texture unit cannot use directly: video, extended range and
+// PVRTC. Its texture has a companion image; video_codec.metal converts between the two (DirectCompanion.inc).
 struct VideoCodec {
     uint8_t kind = 0, flags = 0, shift_x = 0, shift_y = 0;
     uint8_t planes = 1;
@@ -17,6 +17,7 @@ struct VideoCodec {
     bool alpha = false; // the format stores alpha; it reads as one otherwise
     Format raw[2]{};    // the UNORM format each plane is read and written through
     Format image{};     // of the companion
+    Format sampled{};   // the view of it a shader samples
 
     constexpr bool extended() const { return kind >= PIANO_VIDEO_XR; }
     // Pixels one element of plane 0 covers, and the elements per row of either plane.
@@ -27,19 +28,20 @@ struct VideoCodec {
         case PIANO_VIDEO_PACKED: return ((plane ? 2 * chroma : width) + 2) / 3;
         case PIANO_VIDEO_INTERLEAVED: return chroma;
         case PIANO_VIDEO_PLANAR: return plane ? chroma : width;
+        case PIANO_VIDEO_PVRTC: return flags & PIANO_VIDEO_TWO_BITS ? (width + 7) / 8 : (width + 3) / 4;
         default: return width;
         }
     }
     constexpr uint32_t rows(unsigned plane, uint32_t height) const
     {
-        return plane ? (height + (1u << shift_y) - 1) >> shift_y : height;
+        return kind == PIANO_VIDEO_PVRTC ? (height + 3) / 4 : plane ? (height + (1u << shift_y) - 1) >> shift_y : height;
     }
 };
 
 constexpr std::optional<VideoCodec> video_codec(Format format)
 {
     const auto metal = format_info(format).metal;
-    VideoCodec codec{.image = Format::rgba16_unorm};
+    VideoCodec codec{.image = Format::rgba16_unorm, .sampled = Format::rgba16_unorm};
     auto planar = [&](unsigned layout, bool ten) { // 0: 4:2:0, 1: 4:2:2, 2: 4:4:4
         codec.kind = PIANO_VIDEO_PLANAR;
         codec.planes = 2;
@@ -55,12 +57,22 @@ constexpr std::optional<VideoCodec> video_codec(Format format)
         codec.raw[0] = metal < 554 ? Format::rgba16_unorm : Format::bgr10a2_unorm;
         codec.alpha = metal < 554;
         codec.flags = metal & 1 ? PIANO_VIDEO_SRGB : 0;
-        codec.image = Format::rgba16_float;
+        codec.image = codec.sampled = Format::rgba16_float;
+        return codec;
+    }
+    if (metal >= 160 && metal <= 167) { // the companion holds the decoded codes, sRGB only when sampled
+        codec.kind = PIANO_VIDEO_PVRTC;
+        codec.flags = (metal & 2 ? 0 : PIANO_VIDEO_TWO_BITS) | (metal & 4 ? PIANO_VIDEO_ALPHA : 0);
+        codec.alpha = metal & 4;
+        codec.raw[0] = Format::rg32_uint;
+        codec.image = Format::rgba8_unorm;
+        codec.sampled = metal & 1 ? Format::rgba8_srgb : Format::rgba8_unorm;
         return codec;
     }
     if (metal == 550 || metal == 551) {
         codec = {.kind = PIANO_VIDEO_XR, .flags = uint8_t(PIANO_VIDEO_ALPHA | (metal & 1 ? PIANO_VIDEO_SRGB : 0)), .planes = 2,
-                 .alpha = true, .raw = {Format::bgr10a2_unorm, Format::r8_unorm}, .image = Format::rgba16_float};
+                 .alpha = true, .raw = {Format::bgr10a2_unorm, Format::r8_unorm}, .image = Format::rgba16_float,
+                 .sampled = Format::rgba16_float};
         return codec;
     }
     if (metal >= 540 && metal <= 545) {
@@ -95,6 +107,15 @@ constexpr std::optional<VideoCodec> video_codec(Format format)
         return std::nullopt;
     }
     return codec;
+}
+
+// The index of a PVRTC block in the file, and in Metal's replaceRegion / getBytes data: Morton order, y first.
+constexpr size_t pvrtc_block_order(uint32_t x, uint32_t y)
+{
+    size_t index = 0;
+    for (unsigned bit = 0; bit < 16; ++bit)
+        index |= size_t(y >> bit & 1) << (2 * bit) | size_t(x >> bit & 1) << (2 * bit + 1);
+    return index;
 }
 
 // Metal's colorSpaceConversionMatrix of a texture whose descriptor leaves it 0: over an IOSurface the
