@@ -163,6 +163,10 @@ struct NativeGopDisplay : OSObject {
     struct SwapState {
         IOInterruptEventSource *dpHeadEvent = nullptr;
         bool dpHeadWatching = false;
+        struct {
+            uint64_t idle = 0, lt2 = 0;
+            unsigned left = 0;
+        } completionVbl;
     } swapState, *fSwapTimeline = &swapState;
     bool dpDisconnected = true;
     IOTimerEventSource timer;
@@ -188,7 +192,13 @@ struct NativeGopDisplay : OSObject {
     void markScaleTerminal() {}
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }
-    void swapEdge_gated(uint64_t) {}
+    uint64_t vsyncs = 0, familyCompletions = 0;
+    bool fRelbufInfo = false;
+    IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
+    struct { uint64_t absoluteLatch = 0; } fFrameInfoPending;
+    void swapEdge_gated(uint64_t) { ++vsyncs; }
+    void swap_complete_gated() { ++familyCompletions; }
+    void completeDisplaySwap_gated(IOMFBSwapIORequest *);
     void swap_begin_gated()
     {
         timer.cancelTimeout();
@@ -485,6 +495,142 @@ static void testCursorModeChangesAcrossQueueIdle(IOInterruptEventSource &irq)
 }
 #endif
 
+static void hardwareEdge(NativeGopDisplay &display, IOInterruptEventSource &irq)
+{
+    fireVblankClients(kPianoDpuVsyncIntf1);
+    assert(irq.pending);
+    irq.pending = false;
+    display.vblankIrqFired(&display, &irq, 1);
+}
+
+static void testCompletionVblanks(IOInterruptEventSource &irq)
+{
+    const uint64_t period = goprefresh::periodNs(120);
+    for (const uint64_t latencyUs : {5ull, 20ull, 62ull}) {
+        NativeGopDisplay display;
+        display.fVblankIrq = &irq;
+        display.runScheduler = true;
+        display.fCursorMode = false;
+        display.fTimedEstimate = false;
+        const uint64_t start = 100 * period;
+        now = start;
+        display.fPipe.refreshLeft = 1;
+        display.swap_begin_gated();       // arm the live tick before programming the swap
+        assert(display.fVblankArmed);
+        IOMFBSwapIORequest swap{};
+        display.fPipe.refreshLeft = 0;
+        display.fWaitingSwap = &swap;
+        display.swap_begin_gated();
+        uint64_t edge = start + period;
+        const uint64_t completion = start + latencyUs * 1000;
+        while (edge <= completion) {
+            now = edge;
+            hardwareEdge(display, irq);
+            edge += period;
+        }
+        now = completion;
+        assert(!display.fVblIdle);       // a waiting swap keeps the tick live at every latency
+        display.fWaitingSwap = nullptr;
+        display.completeDisplaySwap_gated(&swap);
+        display.swap_begin_gated();       // jobDoneAction's completion tail
+        assert(display.familyCompletions == 1);
+        assert(display.fSwapTimeline->completionVbl.left == 2);
+        assert(display.fSwapTimeline->completionVbl.idle == 0);
+        const uint64_t before = display.vsyncs;
+        for (unsigned i = 0; i < 5 && (display.fVblankArmed || display.timer.due); ++i) {
+            now = edge;
+            hardwareEdge(display, irq);
+            edge += period;
+        }
+        assert(display.vsyncs - before >= 2);
+        assert(display.fSwapTimeline->completionVbl.left == 0);
+        assert(display.fSwapTimeline->completionVbl.lt2 == 0);
+        assert(!display.fVblankArmed && !display.timer.due);   // then the ordinary idle stop still runs
+    }
+    std::puts("GOP completion VBL: 5/20/62 ms completions each retain two following vsyncs");
+}
+
+static void testCompletionWhileAlreadyIdle(IOInterruptEventSource &irq)
+{
+    NativeGopDisplay display;
+    display.fVblankIrq = &irq;
+    display.runScheduler = true;
+    display.fCursorMode = false;
+    display.fTimedEstimate = false;
+    const uint64_t period = goprefresh::periodNs(120);
+    now = 200 * period;
+    display.fPipe.refreshLeft = 1;
+    display.swap_begin_gated();
+    display.fPipe.refreshLeft = 0;
+    display.swap_begin_gated();
+    uint64_t edge = now + period;
+    for (unsigned i = 0; i < 4 && (display.fVblankArmed || display.timer.due); ++i) {
+        now = edge;
+        hardwareEdge(display, irq);
+        edge += period;
+    }
+    assert(!display.fVblankArmed && !display.timer.due && display.fVblIdle);
+    assert(display.fIdleStops == 1 && display.fSwapTimeline->completionVbl.idle == 0);
+
+    IOMFBSwapIORequest swap{};
+    display.completeDisplaySwap_gated(&swap);
+    display.swap_begin_gated();
+    assert(display.fSwapTimeline->completionVbl.idle == 1);
+    assert(display.fSwapTimeline->completionVbl.left == 2);
+    const uint64_t before = display.vsyncs;
+    for (unsigned i = 0; i < 5 && (display.fVblankArmed || display.timer.due); ++i) {
+        now = edge;
+        hardwareEdge(display, irq);
+        edge += period;
+    }
+    assert(display.vsyncs - before == 2 && !display.fVblankArmed && !display.timer.due);
+    assert(display.fSwapTimeline->completionVbl.lt2 == 0);
+
+    // Diagnostic: a later completion reports a previous grace that was allowed to die after only one tick.
+    display.fSwapTimeline->completionVbl.left = 1;
+    display.fVblIdle = true;
+    display.fVBLDue = 0;
+    display.completeDisplaySwap_gated(&swap);
+    assert(display.fSwapTimeline->completionVbl.lt2 == 1);
+    std::puts("GOP completion VBL: an already-idle completion rearms two vsyncs; idle and lt2 counters verified");
+}
+
+static void testCompletionSoftwareTimer()
+{
+    NativeGopDisplay display;       // no DPU interrupt: the IOTimer is the only vsync source
+    display.runScheduler = true;
+    display.fCursorMode = false;
+    display.fTimedEstimate = false;
+    display.fVblankDead = true;
+    const uint64_t period = goprefresh::periodNs(120);
+    now = 300 * period;
+    display.fPipe.refreshLeft = 1;
+    display.swap_begin_gated();
+    IOMFBSwapIORequest swap{};
+    display.fPipe.refreshLeft = 0;
+    display.fWaitingSwap = &swap;
+    display.swap_begin_gated();
+    const uint64_t completion = now + 20000;
+    while (display.timer.due && display.timer.due <= completion) {
+        now = display.timer.due;
+        display.vblFired(&display, &display.timer);
+    }
+    now = completion;
+    assert(!display.fVblIdle);
+    display.fWaitingSwap = nullptr;
+    display.completeDisplaySwap_gated(&swap);
+    display.swap_begin_gated();
+    const uint64_t before = display.vsyncs;
+    for (unsigned i = 0; i < 6 && display.timer.due; ++i) {
+        now = display.timer.due;
+        display.vblFired(&display, &display.timer);
+    }
+    assert(display.vsyncs - before == 2);
+    assert(display.fSwapTimeline->completionVbl.left == 0);
+    assert(display.fSwapTimeline->completionVbl.lt2 == 0 && !display.timer.due);
+    std::puts("GOP completion VBL: the software timer also delivers two events before stopping");
+}
+
 int main()
 {
     IOInterruptEventSource irq;
@@ -492,6 +638,9 @@ int main()
     testTimedPresentAcrossQueueIdle(irq);
     testTimedIdleStops(irq);
     testPacedVblank(irq);
+    testCompletionVblanks(irq);
+    testCompletionWhileAlreadyIdle(irq);
+    testCompletionSoftwareTimer();
 #if HAS_CURSOR_VBLANK
     testCursorPhase(irq);
 #endif
@@ -534,5 +683,5 @@ int main()
     PianoDpuVblankRequest request{sizeof(request), kPianoDpuVblankVersion, 1, kPianoDpuVsyncIntf1, 0};
     assert(dpu.callPlatformFunction(name, false, &request, &irq, nullptr, nullptr) == kIOReturnOffline);
     assert(!request.outLive && gFlipper.intrEn == 0);
-    std::puts("GOP vblank dispatch: 5 cases passed (timed present, queue idle, power and watchdog, software pacing, refusal status)");
+    std::puts("GOP vblank dispatch: 8 cases passed (timed present, queue idle, power and watchdog, software pacing, completion latencies, idle completion, timer completion, refusal status)");
 }

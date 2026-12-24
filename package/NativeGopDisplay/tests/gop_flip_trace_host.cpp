@@ -94,7 +94,7 @@ void testFormattingBound()
 {
     // The largest values every column can take.
     Entry e{};
-    e.machNs = ~0ull;
+    e.machNs = e.completeNs = ~0ull;
     e.swapID = e.baseID = e.prevBaseID = e.flushMask = e.latchFrame = e.latchUs = ~0u;
     e.slotKinds = kindAt(0, 4) | kindAt(1, 4) | kindAt(2, 4) | kindAt(3, 4);   // four videos: the longest kinds column
     e.kind = unsigned(Kind::cursorOnly);
@@ -130,6 +130,7 @@ void testFormattingBound()
     check(lines == 1 + kCapacity && at == used, "the header and every record are one line each");
     check(head <= kHeadBytes && longest + 1 <= kLineBytes, "no line is longer than its bound");
     check(std::strstr(text.data(), "#18446744073709551615 t=") != nullptr, "a record names its sequence and time");
+    check(std::strstr(text.data(), "complete=18446744073709.551615") != nullptr, "a record names its completion time on the present clock");
     check(std::strstr(text.data(), "kinds=vvvv op=shmi res=indeterminate cur=underrun covered=1 flags=LBFCYRO") != nullptr,
           "the columns print their largest, including fence coverage");
     // A buffer too small for everything: full to its last byte, terminated, every line whole up to the cut.
@@ -152,34 +153,60 @@ void testRetScanned()
     Ring r;
     // A flip that latched: its swap completes afterwards, the surface it replaced is gone from the panel, its own is scanned.
     const uint64_t e1 = r.record(frame(8, kBase, 100), swap(1, 1, kindAt(0, 1), 7, 8), 1000);
-    check(!r.complete(swap(1, 1, kindAt(0, 1), 7, 8), e1), "a flipped swap's completion is not suspicious");
+    check(!r.complete(swap(1, 1, kindAt(0, 1), 7, 8), e1, 1500), "a flipped swap's completion is not suspicious");
     Entry out[4];
     uint64_t first = 0;
     check(r.snapshot(out, 4, &first) == 1 && out[0].flags == (kLatched | kBaseChanged | kOwnScanned), "its own surface scanned is marked, not counted");
+    check(out[0].completeNs == 1500, "the completion carries the same mach-absolute nanosecond clock as the present");
     uint64_t c[unsigned(Count::count)];
     r.peek(c);
     check(c[unsigned(Count::completions)] == 1 && c[unsigned(Count::retScanned)] == 0, "one completion judged, none suspicious");
     // The job ended without a new latch (the frame before is still scanned): the surface the swap replaced is the one scanned.
-    check(r.complete(swap(2, 1, kindAt(0, 1), 8, 9), kNoEntry) == true, "a completion over the replaced surface is suspicious");
+    check(r.complete(swap(2, 1, kindAt(0, 1), 8, 9), kNoEntry, 1600) == true, "a completion over the replaced surface is suspicious");
     r.snapshot(out, 4, &first);
     check(out[0].flags == (kLatched | kBaseChanged | kOwnScanned), "without an entry of this swap nothing is marked");
     // With the swap's own entry: marked there (its own surface 9 was never latched: scanned is still 8).
     const uint64_t e2 = r.record(frame(9, kBase, 101, kPianoDpuFlipOff), swap(3, 1, kindAt(0, 1), 8, 9), 2000);   // refused
-    check(r.complete(swap(3, 1, kindAt(0, 1), 8, 9), e2) == true, "the refused flip's swap completes over the replaced surface");
+    check(r.complete(swap(3, 1, kindAt(0, 1), 8, 9), e2, 2500) == true, "the refused flip's swap completes over the replaced surface");
     r.snapshot(out, 4, &first);
     check(out[1].flags == kRetScanned && out[1].result == kPianoDpuFlipOff, "marked on its own record (not latched)");
     // An entry that is gone (reused) or another swap's: counted, not marked.
     const uint64_t e3 = r.record(frame(10, kBase, 102, kPianoDpuFlipOff), swap(4, 1, kindAt(0, 1), 8, 10), 3000);
-    check(r.complete(swap(5, 1, kindAt(0, 1), 8, 10), e3) == true, "another swap's entry: counted");
+    check(r.complete(swap(5, 1, kindAt(0, 1), 8, 10), e3, 3500) == true, "another swap's entry: counted");
     r.snapshot(out, 4, &first);
     check(out[2].flags == 0, "... and not marked on it");
-    check(r.complete(swap(6, 1, kindAt(0, 1), 8, 10), e3 - kCapacity) == true, "an entry the ring reused long ago: counted");
+    check(r.complete(swap(6, 1, kindAt(0, 1), 8, 10), e3 - kCapacity, 3600) == true, "an entry the ring reused long ago: counted");
     // A swap that carries no layer 0 (a cursor swap) hands no base back: nothing to judge.
-    check(!r.complete(swap(7, 2, kindAt(1, 2)), kNoEntry), "a cursor swap replaces no base");
+    check(!r.complete(swap(7, 2, kindAt(1, 2)), kNoEntry, 1600), "a cursor swap replaces no base");
     r.peek(c);
     check(c[unsigned(Count::retScanned)] == 4 && c[unsigned(Count::completions)] == 6, "four suspicious completions of six");
     std::printf("ret_scanned: %llu of %llu completions\n", static_cast<unsigned long long>(c[unsigned(Count::retScanned)]),
                 static_cast<unsigned long long>(c[unsigned(Count::completions)]));
+}
+
+void testCompletionTime()
+{
+    Ring r;
+    const JobInfo job = swap(1, 1, kindAt(0, 1));
+    const uint64_t entry = r.record(frame(8, kBase, 100), job, 100000000);
+    check(!r.complete(job, entry, 123456789), "an ordinary completion has no suspicious flags");
+    const uint64_t unfinished = r.record(frame(9, kBase, 101), swap(2, 1, kindAt(0, 1)), 200000000);
+    (void)unfinished;
+    Entry out[2];
+    uint64_t first = 0;
+    check(r.snapshot(out, 2, &first) == 2, "the completed and pending entries read together");
+    check(out[0].completeNs == 123456789 && out[1].completeNs == 0, "completion time is per entry; pending is zero");
+    char line[kLineBytes];
+    formatEntry(line, sizeof line, first, out[0]);
+    check(std::strstr(line, "t=100.000000 complete=123.456789 swap=1") != nullptr,
+          "the text prints present and completion on one clock, in milliseconds and microseconds");
+    formatEntry(line, sizeof line, first + 1, out[1]);
+    check(std::strstr(line, "complete=0.000000") != nullptr, "an entry not completed yet prints a zero completion");
+    uint64_t c[unsigned(Count::count)];
+    r.peek(c);
+    check(c[unsigned(Count::completions)] == 1 && c[unsigned(Count::retScanned)] == 0,
+          "timestamping does not change completion safety counters");
+    std::puts("completion time: per-entry mach-absolute ns, zero while pending");
 }
 
 void testSameFrame()
@@ -337,11 +364,12 @@ void testCounters()
 
 int main()
 {
-    static_assert(sizeof(Entry) == 48, "the record the sysctl's text is formatted from");
+    static_assert(sizeof(Entry) == 56, "the record the sysctl's text is formatted from");
     static_assert(kCapacity == 256 && (kCapacity & (kCapacity - 1)) == 0, "a power of two: the ring's mask");
     testWrap();
     testFormattingBound();
     testRetScanned();
+    testCompletionTime();
     testSameFrame();
     testCursorMixer();
     testLayers();

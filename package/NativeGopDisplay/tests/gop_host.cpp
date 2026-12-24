@@ -1115,7 +1115,7 @@ static void testDamage()
       for (int unfinished = 0; unfinished < 2; unfinished++)
         for (int waiting = 0; waiting < 2; waiting++)
           for (int queued = 0; queued < 2; queued++)
-            CHECK(vblIdleStops(stop, left, unfinished, waiting, queued) == (stop && !left && !unfinished && (waiting || !queued)));
+            CHECK(vblIdleStops(stop, left, unfinished, waiting, queued) == (stop && !left && !unfinished && !waiting && !queued));
 }
 
 // ------------------------------------------------------------------------------------------------------------------ simulation
