@@ -34,9 +34,8 @@ MUTANTS = [
      "        use.updateEncoder = _encoderIndex;\n        _fenceBoundaryEncoder = _encoderIndex;\n    }\n",
      "dm-187-maps-frame-shape"),
     ("the worker runs a CPU task (a pattern fill) without draining the render work", C,
-     "                            directDrainPendingRender(DirectDrainWhy::task);\n"
-     "                            directRetireRender(false);\n",
-     "                            directRetireRender(false);\n", "dm-128-fill-in-draw-command-buffer+hold"),
+     "                        directDrainPendingRender(DirectDrainWhy::task);\n",
+     "", "dm-128-fill-in-draw-command-buffer+hold"),
     ("an argument-declared alias of the attachment continues the pass", A,
      "    readsAttachment = readsAttachment || directOverlapsAny(attachmentRanges, range);\n"
      "    NSArray<NSMutableSet*>* declared",
