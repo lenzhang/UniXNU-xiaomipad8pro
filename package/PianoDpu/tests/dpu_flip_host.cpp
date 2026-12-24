@@ -3887,7 +3887,7 @@ static void testCursorRouteEpoch()
     CHECK(move() == R::shown);
     most = std::max(most, reads);
   }
-  CHECK(st.routeVerified == 1 && st.routeBaseChecks == 0 && firstReads > 100 && most <= 10);
+  CHECK(st.routeVerified == 1 && st.routeBaseChecks == 0 && firstReads > 100);
   CHECK(r.f.clearCursor() && move() == R::shown && st.routeVerified == 1);
   // The first surface over the boot framebuffer is another program (the alpha bit): one verification, at the request after it.
   uint64_t was = st.routeVerified;
@@ -3950,6 +3950,35 @@ static void testCursorRouteEpoch()
   CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
   std::printf("PianoDpu DMA4: the route is read back when it can have changed: %u register reads for the first request, at most %u for a move\n",
               firstReads, most);
+}
+
+// What a pointer costs, by the driver's own register reads alone: a move, and a move with a flip of the same program, are a small part
+// of the first request, which reads the route (W-202).
+static void testCursorReads()
+{
+  using R = PianoDpuCursorResult;
+  Rig r;
+  CHECK(readyCursor(r));
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536), a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+  unsigned first = 0, move = 0, position = 0, flip = 0;
+  for (int32_t i = 0; i < 60; ++i) {
+    auto c = cursorReq(&glyph, 100 + i);
+    if (i >= 40) {
+      c.flipFrame = true;
+      c.frame = req(i % 2 ? &a : &b);
+    }
+    const unsigned before = r.hw.reads;
+    CHECK(r.f.requestCursor(c, i >= 20 && i < 40) == R::shown);
+    const unsigned n = r.hw.reads - before;
+    unsigned &most = !i ? first : i < 20 ? move : i < 40 ? position : flip;
+    if (i < 40 || i >= 44) most = std::max(most, n);   // the first flips change the program
+    r.hw.advance(9000);
+  }
+  std::printf("PianoDpu DMA4: register reads: first request %u, a move %u, a position-only move %u, a move with a flip %u\n", first, move,
+              position, flip);
+  CHECK(first > 100 && move <= 15 && position <= 15 && flip <= 24);
+  r.f.revert("model done");
+  CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
 }
 
 // A DP lease that routes the cursor plane's pipe is the plane's other owner: the cursor request is refused like one beside a direct
@@ -4693,6 +4722,91 @@ static void testUbwcRecovery()
   }
 }
 
+// What a proven route does not vouch for: the two links' line counters (no store moves them apart), a flush the hardware never took, and
+// the second plane of a compressed base.
+static void testCursorRouteHealth()
+{
+  using R = PianoDpuCursorResult;
+  using C = PianoDpuRouteCheck;
+  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
+  int32_t x = 100;
+  for (const bool position : {false, true}) {   // the links leave step under a pointer that only moves
+    Rig r;
+    CHECK(readyCursor(r));
+    auto c = cursorReq(&glyph, ++x);
+    CHECK(r.f.requestCursor(c) == R::shown);
+    r.hw.advance(9000);
+    r.dpu.lineGap = 100;
+    const uint32_t shownAt = r.dpu.regs[overlay::kCursorSspp + kOutXy];
+    c = cursorReq(&glyph, ++x);
+    CHECK(r.f.requestCursor(c, position) == R::route && c.routeReason == pianoDpuRouteReason(C::bond));
+    CHECK(r.dpu.regs[overlay::kCursorSspp + kOutXy] == shownAt);   // the position was not written
+    // Back in step. The removal a full request's refusal asks for waits for a frame of both links, so it is finished now, by the next one.
+    r.dpu.lineGap = 0;
+    r.hw.advance(9000);
+    c = cursorReq(&glyph, ++x);
+    CHECK(r.f.requestCursor(c, position) == (position ? R::shown : R::readback));
+    c = cursorReq(&glyph, ++x);
+    CHECK(r.f.requestCursor(c, position) == R::shown);
+    r.f.revert("model done");
+  }
+  {   // a position-only move finds the flush before it still pending past the latch limit: refused, and the route is not proven any more
+    Rig r;
+    CHECK(readyCursor(r));
+    auto c = cursorReq(&glyph, 200);
+    CHECK(r.f.requestCursor(c) == R::shown);
+    r.hw.advance(9000);
+    r.dpu.latchNever = true;
+    c = cursorReq(&glyph, 201);
+    CHECK(r.f.requestCursor(c, true) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
+    r.hw.advance(r.f.latchLimitUs());
+    c = cursorReq(&glyph, 202);
+    CHECK(r.f.requestCursor(c, true) == R::latch);
+    r.dpu.latchNever = false;
+    r.hw.advance(9000);
+    CHECK(!r.dpu.pendingFlush);
+    // so a crossbar that is not the plan's is seen by the next request
+    const uint64_t fetch1 = kMdp + kCtlBase + kCtlStride + kCtlFetchActive;
+    r.dpu.regs[fetch1] = overlay::kCursorFetch;
+    c = cursorReq(&glyph, 203);
+    CHECK(r.f.requestCursor(c, true) == R::route && c.routeReason == pianoDpuRouteReason(C::ctlFetch, 1));
+    r.dpu.regs[fetch1] = 0;
+    c = cursorReq(&glyph, 204);
+    CHECK(r.f.requestCursor(c, true) == R::shown);
+    r.f.revert("model done");
+  }
+  for (const uint32_t reg : {kSrc2Addr, kYStride1}) {   // the metadata plane a compressed flip wrote is not what the pipe holds
+    Rig r;
+    CHECK(readyCursor(r));
+    r.f.cfg.ubwcScanout = true;
+    FakeSurface a(0x8d0000000ull, kUbwcBytes), b(0x8e0000000ull, kUbwcBytes);
+    auto c = cursorReq(&glyph, ++x);
+    for (FakeSurface *surface : {&a, &b, &a}) {
+      auto u = ubwcRequest(surface);
+      CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
+      c = cursorReq(&glyph, ++x);
+      CHECK(r.f.requestCursor(c) == R::shown);
+      r.hw.advance(9000);
+    }
+    auto u = ubwcRequest(&b);
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
+    const uint64_t word = kMdp + kPipes[1].base + reg;
+    r.dpu.regs[word] ^= 0x40u;
+    const auto reason = pianoDpuRouteReason(reg == kSrc2Addr ? C::pipeAddr : C::pipeStride, 1);
+    for (unsigned i = 0; i < 2; ++i) {   // by the short check, then by the whole one
+      c = cursorReq(&glyph, ++x);
+      CHECK(r.f.requestCursor(c) == R::route && c.routeReason == reason);
+    }
+    r.dpu.regs[word] ^= 0x40u;
+    c = cursorReq(&glyph, ++x);
+    CHECK(r.f.requestCursor(c) == R::shown);
+    r.f.revert("model done");
+    CHECK(!a.refs && !b.refs && !r.hw.liveCookies);
+  }
+  CHECK(!glyph.refs);
+  std::puts("PianoDpu DMA4: a proven route still refuses links out of step, a stuck flush and a lost metadata plane");
+}
+
 // The DMA4 cursor over a compressed base (the route check expects the decoder program, not the linear words) and the decode
 // status: a stale status before the session and a clear request that reads back are not this frame's decode error.
 static void testUbwcCursorAndStatus()
@@ -5156,6 +5270,8 @@ int main(int argc, char **argv)
 #endif
   std::puts("PianoDpu UBWC: off/on write traces, plane admission, split fetch, linear restoration and fail-soft recovery");
   testCursorRouteEpoch();
+  testCursorReads();
+  testCursorRouteHealth();
   testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();

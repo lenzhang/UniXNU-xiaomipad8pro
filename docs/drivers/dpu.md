@@ -160,8 +160,10 @@ the live stream reset the SoC on Linux); the bank itself is reprogrammed in plac
    have changed (`verifyRoute`, the epoch `routeChanged()` counts): the first request; a latch that did not come or a word that did
    not read back; a base program of another kind (the boot framebuffer, a surface, UBWC, a video, a scale); mixers blanked or
    revealed; any register store of the slices (mode, refresh, PCC, panel); the end of a panel power transaction; a DP store to a
-   controller or a mixer. After a flip of the same program the next request reads the four words that flip wrote (address and pitch
-   of both pipes). A refusal leaves the route unproven, so every request reads it whole until it matches. The cursor's own words
+   controller or a mixer; a position-only move that finds the flush before it pending past the latch limit. After a flip of the
+   same program the next request reads the words that flip wrote (address and pitch of both pipes, and of the metadata plane when
+   compressed). The bond is checked by every request (`bondedDirect`, 10 reads): the links' timing engines run by themselves and can
+   leave step with no store. A refusal leaves the route unproven, so every request reads it whole until it matches. The cursor's own words
    are read back where they are written. `cursor route: verified N after-flip N mismatched N` in the periodic lines and the snapshot
    counts them; `verified` must grow with a mode switch and stay still while the pointer moves. A refusal names its first failing check: PianoDpu notes each
    new check once with the read word and the word it wanted (`DMA4 cursor route refused: pipe1-qseed: read 00100000 expected

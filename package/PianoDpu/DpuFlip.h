@@ -1061,6 +1061,7 @@ class Flipper {
     const bool doAsync = update != CursorUpdate::sync && !frame && !flush && !requireFrame && !retire && !cursorStaged &&
                          cursorMask == overlay::kCursorFlush && cursor && cursor->visible() && !asyncStuck;
     if (update == CursorUpdate::position && !doAsync) {
+      if (asyncStuck) routeChanged();   // what the pipe holds of the pending words is not known
       if (result) *result = Result::latch;
       return {.ok = false};
     }
@@ -1716,6 +1717,22 @@ class Flipper {
     yuvBase = {};
   }
 
+  // The words of a base pipe that a flip of the same program writes: what current says of its planes. A compressed base has its metadata
+  // in the second pair; the video's second plane is videoReadback's.
+  bool basePlanes(unsigned side, overlay::RouteRefusal *why)
+  {
+    using C = PianoDpuRouteCheck;
+    const uint64_t b = kMdp + kPipes[side].base;
+    const auto holds = [&](C check, uint32_t read, uint32_t expected) {
+      if (read != expected && why) *why = {check, side, 0, read, expected};
+      return read == expected;
+    };
+    return holds(C::pipeAddr, hw.rd(b + kSrc0Addr), current.base) &&
+           holds(C::pipeStride, hw.rd(b + kYStride0) & 0xffffu, current.stride) &&
+           (!current.ubwc || (holds(C::pipeAddr, hw.rd(b + kSrc2Addr), current.base1) &&
+                              holds(C::pipeStride, hw.rd(b + kYStride1), current.stride1)));
+  }
+
   // The route the cursor plane needs (docs/drivers/dpu.md section 4.2.6): the boot path's crossbar exactly as the plan has it, so
   // that a quarantining flush puts back what was there. Two checks compare what DMA4 needs rather than the boot's words: a VIG
   // QSEED3 scaler left on at 1:1 (source and output one size, unity phase steps) passes the VIG pixels unchanged and DMA4 is
@@ -1775,10 +1792,7 @@ class Flipper {
         if (stepX != scaler::kUnityStep) return fail(C::pipeQseed, side, stepX, scaler::kUnityStep);
         if (stepY != scaler::kUnityStep) return fail(C::pipeQseed, side, stepY, scaler::kUnityStep);
       }
-      const uint32_t addr = hw.rd(b + kSrc0Addr);
-      if (addr != current.base) return fail(C::pipeAddr, side, addr, current.base);
-      const uint32_t stride = hw.rd(b + kYStride0) & 0xffffu;
-      if (stride != current.stride) return fail(C::pipeStride, side, stride, current.stride);
+      if (!basePlanes(side, why)) return false;
       const uint32_t wantUnpack = yuvBase.on ? yuv.unpack : p.unpack;
       const uint32_t unpack = hw.rd(b + kUnpack);
       if (unpack != wantUnpack) return fail(C::pipeUnpack, side, unpack, wantUnpack);
@@ -1801,29 +1815,11 @@ class Flipper {
                                       cursorAsyncPending ? overlay::kCursorFlush : 0u, overlay::kCursorFetch, why, true);
   }
 
-  // The base words a flip of the same program wrote: what current says of both pipes (cursorRoute checked the rest).
-  bool cursorBaseReads(overlay::RouteRefusal &why)
-  {
-    using C = PianoDpuRouteCheck;
-    for (unsigned side = 0; side < 2; ++side) {
-      const uint64_t b = kMdp + kPipes[side].base;
-      const uint32_t addr = hw.rd(b + kSrc0Addr), stride = hw.rd(b + kYStride0) & 0xffffu;
-      if (addr != current.base) {
-        why = {C::pipeAddr, side, 0, addr, current.base};
-        return false;
-      }
-      if (stride != current.stride) {
-        why = {C::pipeStride, side, 0, stride, current.stride};
-        return false;
-      }
-    }
-    return true;
-  }
-
   // The route check of a cursor request. Reading the route back is about a hundred register reads, so it is done when the route can
   // have changed (routeChanged: the first request, a latch that did not come, a base program of another kind, mixers blanked or
-  // revealed, a store of the slices, of the panel's power or of DP), not per request. After a flip of the same program the four words
-  // that flip wrote are read. A refusal leaves the epoch unproven: every request reads the whole route until it matches again.
+  // revealed, a store of the slices, of the panel's power or of DP), not per request. After a flip of the same program the words that
+  // flip wrote are read. The bond is checked by every request: the two links' timing engines run by themselves, so they can leave step
+  // with no store of anybody's, and DMA4 spans both. A refusal leaves the epoch unproven: every request reads the whole route until it matches again.
   PianoDpuCursorResult verifyRoute(overlay::RouteRefusal &why)
   {
     using R = PianoDpuCursorResult;
@@ -1833,9 +1829,11 @@ class Flipper {
       ++st.routeVerified;
       if (cursorShown.visible() && !overlay::cursorStageReads(hw, path.flushPa() - kCtlFlush, true)) result = R::readback;
       else if (!cursorRoute(&why)) result = R::route;
+    } else if (!bondedDirect(&why)) {
+      result = R::route;
     } else if (baseMoved) {
       ++st.routeBaseChecks;
-      if (!cursorBaseReads(why)) result = R::route;
+      if (!basePlanes(0, &why) || !basePlanes(1, &why)) result = R::route;
     }
     baseMoved = false;
     routeProven = result == R::shown ? epoch : 0;
