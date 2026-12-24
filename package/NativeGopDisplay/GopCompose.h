@@ -785,12 +785,11 @@ inline bool vblStops(bool darkStop, bool dark, unsigned refreshLeft, bool unfini
   return darkStop && dark && !refreshLeft && !unfinished && !waiting && !queued;
 }
 // The tick while the display is on and nothing moves (2026-11-12, native-gop-display-vbl=2, flip mode's rule since 2026-11-11): none
-// once no refresh is counting down, no undrawn job waits for a retry, and the queue is empty or its head waits behind a swap whose
-// completion (jobDoneAction) programs it. The family calls swap_begin_gated itself when a swap becomes ready
-// (swap_queue_finalize_gated: on_swap_queued, then swap_begin_gated), so nothing waits for a tick.
+// once no refresh is counting down, no undrawn job waits for a retry, and no swap is queued or waiting for its completion. A waiting
+// swap still needs its completion and the following vsyncs delivered to WindowServer; the family's completion path starts a fresh grace.
 inline bool vblIdleStops(bool idleStop, unsigned refreshLeft, bool unfinished, bool waiting, bool queued)
 {
-  return idleStop && !refreshLeft && !unfinished && (waiting || !queued);
+  return idleStop && !refreshLeft && !unfinished && !waiting && !queued;
 }
 // The family's queue as swap_begin_gated leaves it (a VBL tick, a submission, a deferred completion; the periodic line's counters).
 // Behind: a swap queued behind the current one, which waits for its completion rule (native-gop-display-defer, flip mode):

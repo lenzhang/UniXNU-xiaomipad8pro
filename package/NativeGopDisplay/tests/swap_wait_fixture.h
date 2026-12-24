@@ -6,6 +6,7 @@
 #include "../GopSubmitDiagnostics.h"
 #include "../GopSwapInfo.h"
 #include "../GopSwapTickets.h"
+#include "../GopTimedPresent.h"
 #include "../SwapChainTimeline.h"
 #include <cassert>
 #include <cstdint>
@@ -87,6 +88,10 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
         unsigned submitting = 0;
         uint64_t timeouts = 0;
         struct {
+            uint64_t idle = 0, lt2 = 0;
+            unsigned left = 0;
+        } completionVbl;
+        struct {
             uint32_t swapID = 0;
             uint64_t expired = 0, deferrals = 0, deferredSwaps = 0, unticketed = 0;
         } hold;
@@ -94,6 +99,9 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     SwapState *fSwapTimeline=&timeline;
     Gate gate{this}, *fModeGate=&gate;
     bool fExternal=false,fModeClosing=false,fModeGateAttached=true,fVblIdle=false,fVblStopped=false;
+    bool fPhysical=false,fPowerPublished=true,fPowerPublishedOn=true,fVblankArmed=false;
+    bool vblankReady() const { return false; }
+    void vblankArm(bool armed) { fVblankArmed = armed; }
     uint32_t powered=1,fRefreshHz=120;
     uint8_t started=1;
     Timer *fVBL=nullptr;

@@ -277,7 +277,8 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool fTimedPresent = true;
   uint64_t fTimedVblankStamp = 0;
   goptimed::VblankPhase fTimedPhase;
-  bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false;
+  bool fPowerPublished = false, fPowerPublishedOn = false, fVblankArmed = false, fVblIdle = false;
+  uint64_t fVBLDue = 0;
   unsigned fPendingDynamicMode = gopmodes::kMaxTimings;
   gopcompose::PanelPower fPanelPower;
   void *fCopyLock = nullptr;
@@ -330,6 +331,10 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
       uint32_t count = 0, nativeIndex = 0;
       uint16_t nativeWidth = 0, nativeHeight = 0;
     } dpModes;
+    struct {
+      uint64_t idle = 0, lt2 = 0;
+      unsigned left = 0;
+    } completionVbl;
     struct Hold {
       Event *kick = nullptr;
       gophold::DisplayQueue queue;

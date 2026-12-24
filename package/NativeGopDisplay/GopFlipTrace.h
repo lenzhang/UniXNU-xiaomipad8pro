@@ -11,7 +11,7 @@
 //     cursor_mixer  a cursor-only present or a hide that flushed more than the cursor's own pipe (the mixer stages, the CTL)
 //     layers        two swaps carrying layer 0 in a row whose slots other than the cursor's hold other kinds (a second layer arrived)
 // One writer (the copy thread: record), any number of readers: a reader copies, then drops what the writer may have reused
-// (PianoDpu's DpuFlipRing.h rule). The work loop only ORs a completion's flags into an entry (complete): one byte, atomic by itself.
+// (PianoDpu's DpuFlipRing.h rule). The work loop only adds a completion's flags and timestamp into an entry (complete).
 #pragma once
 #include <stdint.h>
 #include <string.h>
@@ -26,7 +26,7 @@ namespace gopcompose {
 namespace fliptrace {
 
 constexpr uint32_t kCapacity = 256;      // the last 256 presents: seconds of cursor moves, minutes of frames
-constexpr uint32_t kLineBytes = 272;     // a formatted entry never reaches this (the test formats the largest values)
+constexpr uint32_t kLineBytes = 320;     // a formatted entry never reaches this (the test formats the largest values)
 constexpr uint32_t kHeadBytes = 1024;    // the first line (the ring's position and the period's counters)
 constexpr uint32_t kTextBytes = kHeadBytes + kCapacity * kLineBytes;   // the sysctl's text buffer
 constexpr uint64_t kNoEntry = ~0ull;
@@ -51,6 +51,7 @@ constexpr uint8_t kFrameCovered = 128; // the offered frame's producer fence had
 
 struct Entry {
   uint64_t machNs;          // mach_absolute_time in ns, read once the call returned
+  uint64_t completeNs;      // the swap's completion on the same clock; 0 while pending (or no entry named the swap)
   uint32_t swapID;          // the swap whose job presented (0: a refresh, a power or recovery present)
   uint32_t baseID;          // layer 0's IOSurface id as offered (0: the boot framebuffer; a cursor-only or hide present: no base)
   uint32_t prevBaseID;      // the base the previous latch showed (0: the boot framebuffer)
@@ -68,7 +69,7 @@ struct Entry {
   bool cursorArmed;         // position-only flush returned before latch; frame is the frame at arming
   bool cursorMerged;        // a changed position latched with a base in one flush
 };
-static_assert(sizeof(Entry) == 48, "the trace's record");
+static_assert(sizeof(Entry) == 56, "the trace's record");
 
 // What a swap's job carries for the trace: filled when the swap is programmed, read by the copy thread's presents. Not a field of
 // Job (GopCompose.h): a Job sits in the framebuffer's class, which is at its 16 KiB allocation bound. So the jobs' info is a small
@@ -240,21 +241,23 @@ struct Ring {
     return t;
   }
 
-  // A swap's completion (the work loop for one that waited, the gated thread for one that completes at once): whether a surface
-  // WindowServer gets back was the one scanned. entry: the sequence of the job's last present (kNoEntry: none); the flags go there
-  // while it still is that swap's. True: a replaced surface was still scanned (ret_scanned).
-  bool complete(const JobInfo &job, uint64_t entry)
+  // A swap's completion (the work loop for one that waited, the gated thread for one that completes at once): completionNs is the
+  // same mach-absolute nanosecond clock as machNs. entry: the sequence of the job's last present (kNoEntry: none); its timestamp and
+  // flags go there while it still is that swap's. True: a replaced surface was still scanned (ret_scanned).
+  bool complete(const JobInfo &job, uint64_t entry, uint64_t completionNs)
   {
     const uint32_t scanned = __atomic_load_n(&scannedBase, __ATOMIC_ACQUIRE);
     uint8_t flags = 0;
     if (job.replacedID && job.replacedID == scanned) flags |= kRetScanned;
     if (job.ownID && job.ownID == scanned) flags |= kOwnScanned;
     bump(Count::completions);
-    if (!flags) return false;
     if (entry != kNoEntry && job.swapID) {
       const uint64_t t = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
       Entry &e = slots[entry & (kCapacity - 1)];
-      if (t > entry && t - entry < kCapacity && e.swapID == job.swapID) __atomic_fetch_or(&e.flags, flags, __ATOMIC_ACQ_REL);
+      if (t > entry && t - entry < kCapacity && e.swapID == job.swapID) {
+        __atomic_store_n(&e.completeNs, completionNs, __ATOMIC_RELEASE);
+        if (flags) __atomic_fetch_or(&e.flags, flags, __ATOMIC_ACQ_REL);
+      }
     }
     if (flags & kRetScanned) bump(Count::retScanned);
     return (flags & kRetScanned) != 0;
@@ -271,7 +274,11 @@ struct Ring {
     uint64_t n = t1 < kCapacity ? t1 : kCapacity;
     if (n > max) n = max;
     const uint64_t begin = t1 - n;
-    for (uint64_t i = 0; i < n; ++i) out[i] = slots[(begin + i) & (kCapacity - 1)];
+    for (uint64_t i = 0; i < n; ++i) {
+      const Entry &e = slots[(begin + i) & (kCapacity - 1)];
+      out[i] = e;
+      out[i].completeNs = __atomic_load_n(&e.completeNs, __ATOMIC_ACQUIRE);
+    }
     const uint64_t t2 = __atomic_load_n(&total, __ATOMIC_ACQUIRE);
     uint64_t safe = t2 >= kCapacity ? t2 - kCapacity + 1 : 0;   // the oldest sequence still intact
     if (safe > t1) safe = t1;
@@ -322,10 +329,12 @@ static inline size_t formatEntry(char *out, size_t size, uint64_t seq, const Ent
   opText(e.cursorOp, op);
   flagsText(e.flags, flags);
   const unsigned long long ms = e.machNs / 1000000ull, us = e.machNs / 1000ull % 1000000ull;
-  const int n = snprintf(out, size, "#%llu t=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u layers=%02x kinds=%s op=%s "
-                                "res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u\n",
-                          static_cast<unsigned long long>(seq), ms, unsigned(us), e.swapID, kindName(Kind(e.kind)), e.baseID, e.prevBaseID,
-                          e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds, op, pianoDpuFlipResultName(e.result),
+  const unsigned long long completeMs = e.completeNs / 1000000ull, completeUs = e.completeNs / 1000ull % 1000000ull;
+  const int n = snprintf(out, size, "#%llu t=%llu.%06u complete=%llu.%06u swap=%u %s base=%08x prev=%08x flush=%08x frame=%u latch=%u "
+                                "layers=%02x kinds=%s op=%s res=%s cur=%s covered=%u flags=%s arm=%u merged=%u hold_us=%u\n",
+                          static_cast<unsigned long long>(seq), ms, unsigned(us), completeMs, unsigned(completeUs), e.swapID,
+                          kindName(Kind(e.kind)), e.baseID, e.prevBaseID, e.flushMask, e.latchFrame, e.latchUs, unsigned(e.layers), kinds,
+                          op, pianoDpuFlipResultName(e.result),
                           e.cursorResult < unsigned(PianoDpuCursorResult::count) ? kPianoDpuCursorResults[e.cursorResult] : "-",
                           (e.flags & kFrameCovered) != 0, flags, e.cursorArmed, e.cursorMerged, e.cursorHoldUs);
   if (n < 0) return 0;

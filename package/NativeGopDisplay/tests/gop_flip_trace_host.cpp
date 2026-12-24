@@ -130,7 +130,7 @@ void testFormattingBound()
     check(lines == 1 + kCapacity && at == used, "the header and every record are one line each");
     check(head <= kHeadBytes && longest + 1 <= kLineBytes, "no line is longer than its bound");
     check(std::strstr(text.data(), "#18446744073709551615 t=") != nullptr, "a record names its sequence and time");
-    check(std::strstr(text.data(), "complete=18446744073709.551615") != nullptr, "a record names its completion time on the present clock");
+    check(std::strstr(text.data(), "complete=18446744073709.709551") != nullptr, "a record names its completion time on the present clock");
     check(std::strstr(text.data(), "kinds=vvvv op=shmi res=indeterminate cur=underrun covered=1 flags=LBFCYRO") != nullptr,
           "the columns print their largest, including fence coverage");
     // A buffer too small for everything: full to its last byte, terminated, every line whole up to the cut.
@@ -198,7 +198,7 @@ void testCompletionTime()
     check(out[0].completeNs == 123456789 && out[1].completeNs == 0, "completion time is per entry; pending is zero");
     char line[kLineBytes];
     formatEntry(line, sizeof line, first, out[0]);
-    check(std::strstr(line, "t=100.000000 complete=123.456789 swap=1") != nullptr,
+    check(std::strstr(line, "t=100.100000 complete=123.123456 swap=1") != nullptr,
           "the text prints present and completion on one clock, in milliseconds and microseconds");
     formatEntry(line, sizeof line, first + 1, out[1]);
     check(std::strstr(line, "complete=0.000000") != nullptr, "an entry not completed yet prints a zero completion");

@@ -196,7 +196,12 @@ struct NativeGopDisplay : OSObject {
     bool fRelbufInfo = false;
     IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
     struct { uint64_t absoluteLatch = 0; } fFrameInfoPending;
-    void swapEdge_gated(uint64_t) { ++vsyncs; }
+    void swapEdge_gated(uint64_t)
+    {
+        ++vsyncs;
+        if (fSwapTimeline->completionVbl.left)
+            --fSwapTimeline->completionVbl.left;
+    }
     void swap_complete_gated() { ++familyCompletions; }
     void completeDisplaySwap_gated(IOMFBSwapIORequest *);
     void swap_begin_gated()
@@ -542,7 +547,14 @@ static void testCompletionVblanks(IOInterruptEventSource &irq)
             hardwareEdge(display, irq);
             edge += period;
         }
-        assert(display.vsyncs - before >= 2);
+        const uint64_t delivered = display.vsyncs - before;
+        if (delivered < 2)
+            std::fprintf(stderr, "completion latency_us=%llu delivered=%llu left=%u idle=%d armed=%d due=%llu timer=%llu now=%llu next=%llu\n",
+                         static_cast<unsigned long long>(latencyUs), static_cast<unsigned long long>(delivered),
+                         display.fSwapTimeline->completionVbl.left, display.fVblIdle, display.fVblankArmed,
+                         static_cast<unsigned long long>(display.fVBLDue), static_cast<unsigned long long>(display.timer.due),
+                         static_cast<unsigned long long>(now), static_cast<unsigned long long>(edge));
+        assert(delivered >= 2);
         assert(display.fSwapTimeline->completionVbl.left == 0);
         assert(display.fSwapTimeline->completionVbl.lt2 == 0);
         assert(!display.fVblankArmed && !display.timer.due);   // then the ordinary idle stop still runs
@@ -625,7 +637,13 @@ static void testCompletionSoftwareTimer()
         now = display.timer.due;
         display.vblFired(&display, &display.timer);
     }
-    assert(display.vsyncs - before == 2);
+    const uint64_t delivered = display.vsyncs - before;
+    if (delivered != 2)
+        std::fprintf(stderr, "timer completion delivered=%llu left=%u idle=%d due=%llu timer=%llu now=%llu\n",
+                     static_cast<unsigned long long>(delivered), display.fSwapTimeline->completionVbl.left, display.fVblIdle,
+                     static_cast<unsigned long long>(display.fVBLDue), static_cast<unsigned long long>(display.timer.due),
+                     static_cast<unsigned long long>(now));
+    assert(delivered == 2);
     assert(display.fSwapTimeline->completionVbl.left == 0);
     assert(display.fSwapTimeline->completionVbl.lt2 == 0 && !display.timer.due);
     std::puts("GOP completion VBL: the software timer also delivers two events before stopping");

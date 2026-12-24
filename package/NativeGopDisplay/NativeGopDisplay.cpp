@@ -1114,7 +1114,12 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
     } fenceCursor;  // fCopyLock
     bool fenceCursorNeedsDrain = false;  // fCopyLock: a position arrived before the worker opened the fence lane
 
-    // Serialized by the family work loop.
+    // Serialized by the family work loop. Each completion owes WindowServer two vsyncs; a later completion extends the same debt,
+    // since those vsyncs follow both. idle counts completions that found the tick idle; lt2 counts a prior debt found already stopped.
+    struct {
+        uint64_t idle = 0, lt2 = 0;
+        unsigned left = 0;
+    } completionVbl;
     Job refresh, programmed, queued;
     // The flip trace: what each job's swap handed over, by the job's serial (GopFlipTrace.h JobTable). Written under the gate when
     // the job is programmed, read by the copy thread once it took the job; traceInfo is the swap being programmed.
@@ -3086,6 +3091,13 @@ void NativeGopDisplay::vblankTick(bool fromIrq)
     if (fVblIdle) {
         // The absolute idle deadline is already armed. IRQs never extend it.
         if (fVBLDue && now >= fVBLDue) {
+            if (fSwapTimeline->completionVbl.left) {
+                // A timer-only display gets one callback at the two-frame deadline. Keep the tick alive until two real family
+                // vsyncs, rather than treating elapsed time as delivery; hardware normally reaches this with the debt already paid.
+                fVBLDue = now + refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz));
+                fVBL->wakeAtTime(fVBLDue);
+                return;
+            }
             if (fVblankArmed) {
                 vblankArm(false, fPowerPublishedOn && fTimedEstimate && timedVblankEligible());
                 if (!fExternal)
@@ -3600,8 +3612,10 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         absolutetime_to_nanoseconds(reportNow - fReportStart, &periodNs);
         fReportStart = reportNow;
         fReportNext = reportNow + tenSeconds;
-        GOPLOG("period %llu ms: %llu VBL ticks, %llu times the tick stopped while nothing moved%s\n", periodNs / 1000000, fTickRuns,
-              fIdleStops, fVblIdleStop || fFlipMode ? "" : " (native-gop-display-vbl < 2: it runs while the display is on)");
+        GOPLOG("period %llu ms: %llu VBL ticks, %llu times the tick stopped while nothing moved%s; completion_idle=%llu "
+               "completion_lt2_ticks=%llu\n", periodNs / 1000000, fTickRuns,
+               fIdleStops, fVblIdleStop || fFlipMode ? "" : " (native-gop-display-vbl < 2: it runs while the display is on)",
+               fSwapTimeline->completionVbl.idle, fSwapTimeline->completionVbl.lt2);
         if (fTimedPresent) {
             const bool phase = fTimedPhase.usable(reportNow, fTimedPeriod);
             uint64_t measuredNs = 0;
@@ -3611,6 +3625,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
                    fTimedEstimate ? 2u : 1u, unsigned(phase), fTimedEvaluated, fTimedDeferred, fTimedEscapes, fTimedEstimates, measuredNs);
         }
         fTickRuns = fIdleStops = 0;
+        fSwapTimeline->completionVbl.idle = fSwapTimeline->completionVbl.lt2 = 0;
         if (fDamageMode) {
             const uint64_t damageFrames = fDamageCopies + fDamageNothing + fWholeNoRegion + fWholeUncovered + fWholePeriodic + fWholeOther;
             GOPLOG("damage: %llu of %llu frames from their dirty regions, mean %llu.%llu%% of the panel, %llu us mean, %llu us max "
@@ -3886,16 +3901,20 @@ IOReturn NativeGopDisplay::swap_begin_gated()
         if (!fVblIdle) {
             fIdleStops++;
             // Keep two frames for the gaps between closely spaced swaps.
-            fVBLDue = mach_absolute_time() + fTimedPeriod * goptimed::VblankPhase::kIdleFrames;
+            const uint64_t idlePeriod = fTimedPeriod ? fTimedPeriod : refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz));
+            fVBLDue = mach_absolute_time() + idlePeriod * goptimed::VblankPhase::kIdleFrames;
         }
         fVblIdle = true;
         const bool keepPeriod = fTimedEstimate && timedVblankEligible();
-        if (!fExternal && !(fPowerPublished && !fPowerPublishedOn) && fVblankArmed &&
-            (keepPeriod || cursorVblankEligible())) {
+        const bool completionGrace = fSwapTimeline->completionVbl.left != 0;
+        if (!fExternal && !(fPowerPublished && !fPowerPublishedOn) &&
+            (completionGrace || (fVblankArmed && (keepPeriod || cursorVblankEligible())))) {
             if (fVBLDue > mach_absolute_time())
                 return fVBL->wakeAtTime(fVBLDue);
-            vblankArm(false, keepPeriod);
-            __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
+            if (fVblankArmed) {
+                vblankArm(false, keepPeriod);
+                __atomic_fetch_add(&gIdleVblankDisarms, 1, __ATOMIC_RELAXED);
+            }
         }
         if (fVblankArmed) vblankArm(false);
         fVBLDue = 0;
@@ -3993,6 +4012,8 @@ void NativeGopDisplay::swapEdge_gated(uint64_t now)
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(now, &ns);
     fSwapTimeline->noteVblank(0, ns);
+    if (fSwapTimeline->completionVbl.left)
+        --fSwapTimeline->completionVbl.left;   // one family vsync delivered after the latest completion
     swapChanged_gated();
 }
 
@@ -5128,7 +5149,9 @@ void __attribute__((noinline)) NativeGopDisplay::traceComplete(const gopcompose:
 {
     if (fExternal || fPhysical || !info.swapID)
         return;
-    gFlipTrace.complete(info, entry);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    gFlipTrace.complete(info, entry, ns);
 }
 
 int NativeGopDisplay::flipTraceSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -9341,6 +9364,20 @@ IOReturn NativeGopDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRe
 // The family calls notify_swap_done_gated synchronously for this swap. Keep its release-buffer context inside that call.
 void NativeGopDisplay::completeDisplaySwap_gated(IOMFBSwapIORequest *swap)
 {
+    if (!fExternal && !fPhysical) {
+        auto &completion = fSwapTimeline->completionVbl;
+        if (completion.left && fVblIdle && !fVBLDue)
+            ++completion.lt2;   // the previous completion's tick died before both family vsyncs (a regression probe)
+        completion.left = goptimed::VblankPhase::kIdleFrames;
+        if (fVblIdle) {
+            ++completion.idle;
+            // The old grace may already be fully disarmed. A completion is a new edge: its own two vsyncs start here.
+            fVblIdle = false;
+            fVBLDue = 0;
+            if (!fVblankArmed && vblankReady() && (!fPowerPublished || fPowerPublishedOn))
+                vblankArm(true);   // a fully stopped tick has no client to deliver the completion's two vsyncs
+        }
+    }
     if (fRelbufInfo)
         fRelbufInfoSwap = swap;
     swap_complete_gated();
