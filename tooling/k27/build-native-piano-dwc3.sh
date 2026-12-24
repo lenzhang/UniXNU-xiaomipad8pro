@@ -7,10 +7,11 @@
 # is a library of the descriptor and links first (configs/k27-native-kexts.txt); its VRM transaction is PianoBluetooth's BtRpmh.h and
 # its Type-C read PianoPower's ChargerPmic.h (both included, header only).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE),
-#                K27_OBJ (default k27-native-obj), K27_KERNEL (for the import check)
+#                K27_OBJ (default k27-native-obj), K27_KERNEL (the kernel the KC links: its USB log producer, the import check; required)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
+. "$D/tooling/k27/probe.sh"
 HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 [ -f "$NET/IOKit/network/IOEthernetController.h" ] || { echo "Error: no IOKit/network headers at $NET" >&2; exit 1; }
@@ -19,22 +20,10 @@ HID=$K27_HEADER_ROOT/inc-hid NET=$K27_HEADER_ROOT/inc-net-piano
 "$D/package/include/tests/run-hid-activity-host.sh" >&2   # the user-activity tickle after a report macOS took (ledger 25): hidSend, compiled out of this source
 log_wake_source=
 # CI also builds against a k27 reference kernel. Use its actual symbols, including when the kernel is an embedded fileset.
-# The probe prints its answer: a probe that fails stops the build, it does not choose the driver's own wait word.
-if [ -f "$KERNEL" ]; then
-  log_wake=$(python3 -B - "$D" "$KERNEL" <<'PY'
-from pathlib import Path
-import runpy
-import sys
-
-macho = runpy.run_path(str(Path(sys.argv[1]) / 'tooling/k27/check-kext-imports.py'))
-needed = {'_piano_usb_log_select', '_piano_usb_wake_generation'}
-for name, kind, *_ in macho['symbols'](Path(sys.argv[2]).read_bytes()):
-    if not kind & macho['N_STAB'] and kind & macho['N_TYPE'] == macho['N_SECT']:
-        needed.discard(name)
-print('driver' if needed else 'kernel')
-PY
-  )
-  [ "$log_wake" = kernel ] || log_wake_source=$D/package/PianoDwc3/LogWakeFallback.cpp
+if probe_input "USB log wake (K27_KERNEL)" "$KERNEL"; then
+  probe_answer log_wake "USB log wake" 'present|absent' python3 -B "$D/tooling/k27/probe-symbols.py" "$KERNEL" \
+    _piano_usb_log_select _piano_usb_wake_generation
+  if [ "$log_wake" = absent ]; then log_wake_source=$D/package/PianoDwc3/LogWakeFallback.cpp; fi
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDwc3 "$D/package/PianoDwc3/PianoDwc3.cpp" "$D/package/PianoDwc3/PianoUsbNet.cpp" \
   "$D/package/PianoDwc3/UsbIdentity.cpp" \
@@ -52,14 +41,19 @@ if [ -z "$log_wake_source" ] && [ -f "$fallback_object" ]; then unlink "$fallbac
 # and PianoUsbNet.o calling the identity externally (a folded constant would drop the reference).
 for o in "$D/out/native-kexts/PianoDwc3"/*.o; do
   case ${o##*/} in UsbIdentity.o) continue ;; esac
-  if nm "$o" 2> /dev/null | grep -F "unitIdentityMutableEvE" > /dev/null; then
-    echo "Error: ${o##*/} holds a TU-local unit identity static (UsbIdentity.cpp must own the storage)" >&2; exit 1
-  fi
+  probe_output names "unit identity storage" nm "$o"
+  case $names in *unitIdentityMutableEvE*)
+    echo "Error: ${o##*/} holds a TU-local unit identity static (UsbIdentity.cpp must own the storage)" >&2; exit 1 ;;
+  esac
 done
-nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o" 2> /dev/null | grep -F "T __ZN8pianousb19unitIdentityMutableEv" > /dev/null ||
-  { echo "Error: UsbIdentity.o does not define pianousb::unitIdentityMutable()" >&2; exit 1; }
-nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o" 2> /dev/null | grep -F "U __ZN8pianousb19unitIdentityMutableEv" > /dev/null ||
-  { echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1; }
+probe_output names "unit identity storage" nm "$D/out/native-kexts/PianoDwc3/UsbIdentity.o"
+case $names in *"T __ZN8pianousb19unitIdentityMutableEv"*) ;; *)
+  echo "Error: UsbIdentity.o does not define pianousb::unitIdentityMutable()" >&2; exit 1 ;;
+esac
+probe_output names "unit identity storage" nm "$D/out/native-kexts/PianoDwc3/PianoUsbNet.o"
+case $names in *"U __ZN8pianousb19unitIdentityMutableEv"*) ;; *)
+  echo "Error: PianoUsbNet.o does not call the unit identity (a folded constant? UsbDescriptors.h changed?)" >&2; exit 1 ;;
+esac
 # IOHIDDevice's and IOHIDSystemActivityTickle's (PianoHidActivity.h) symbols come from IOHIDFamily and IONetworkingFamily's from
 # IONetworkingFamily (libraries of the descriptor), PianoA830's lock words from PianoA830 (a library too), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoDwc3/objects.json" "$KERNEL" \
@@ -102,7 +96,8 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   fi
   python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
     --json "$D/tooling/k27/kext/PianoDwc3.json" --out "$C/PianoDwc3.json" --out-root "$D/out"
-  for cls in $(python3 - "$C" <<'EOF'
+  # A failed list must not read as a descriptor without extra vtables: the assignment takes the exit status, a for loop's $( ) does not.
+  classes=$(python3 - "$C" <<'EOF'
 import json, sys
 from pathlib import Path
 out = Path(sys.argv[1])
@@ -111,7 +106,8 @@ for extra in spec.pop('extra_vtables', []):
     (out / f'PianoDwc3-{extra["class"]}.json').write_text(json.dumps(dict(spec, vtable=extra), indent=1))
     print(extra['class'])
 EOF
-  ); do
+  ) || probe_failed "extra vtables of PianoDwc3.json" "python3 failed (its stderr is above)"
+  for cls in $classes; do
     NATIVE="$STANDIN $GOP $A830 $C/PianoDwc3-$cls.json" "$D/tooling/kc/build-kc-k27.sh" "$KERNEL" "$C/kc-$cls.bin" > "$C/kc-$cls.out" 2>&1 || { tail -5 "$C/kc-$cls.out"; exit 1; }
     line=$(grep -h "vtable check $cls vs" "$C/kc-$cls.log" "$C/kc-$cls.out" | head -1)
     rm -f "$C/kc-$cls.bin" "$C/kc-$cls.nm"
