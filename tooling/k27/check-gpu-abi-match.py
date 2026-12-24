@@ -31,6 +31,7 @@ usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--head
        check-gpu-abi-match.py --self-test [--legacy-kc KC --legacy-nam BUNDLE]
 Exit 0 = the pair agrees, 1 = refused (the message names both versions), 2 = a binary could not be read / usage."""
 import argparse
+import hashlib
 import importlib.util
 import os
 import re
@@ -216,22 +217,72 @@ def check_bundle_name(kc_version, bundle):
                       f'but the staged bundle is {Path(bundle).name}; IOGPU would not load it')
 
 
+MACHO_64 = b'\xcf\xfa\xed\xfe'
+FAT_MAGICS = {b'\xca\xfe\xba\xbe': '>', b'\xbe\xba\xfe\xca': '<'}
+
+
+def thin_cdhash(data):
+    """SHA-256 (truncated to 20 bytes) of a thin arm64 Mach-O's SHA-256 CodeDirectory."""
+    if data[:4] != MACHO_64:
+        return None
+    try:
+        count, = struct.unpack_from('<I', data, 16)
+        at = 32
+        for _ in range(count):
+            command, size = struct.unpack_from('<II', data, at)
+            if size < 8:
+                raise ValueError('short Mach-O load command')
+            if command == 0x1d:
+                offset, length = struct.unpack_from('<II', data, at + 8)
+                blob = data[offset:offset + length]
+                magic, _, blobs = struct.unpack_from('>III', blob, 0)
+                if magic != 0xfade0cc0:
+                    raise ValueError('no embedded signature')
+                for index in range(blobs):
+                    _, start = struct.unpack_from('>II', blob, 12 + 8 * index)
+                    cd_magic, cd_length = struct.unpack_from('>II', blob, start)
+                    if cd_magic == 0xfade0c02 and blob[start + 37] == 2:
+                        return hashlib.sha256(blob[start:start + cd_length]).digest()[:20]
+                raise ValueError('no SHA-256 CodeDirectory')
+            at += size
+    except (IndexError, struct.error) as error:
+        raise ValueError(f'malformed Mach-O: {error}') from error
+    raise ValueError('Mach-O is not signed')
+
+
+def macho_hashes(data):
+    if data[:4] == MACHO_64:
+        return {thin_cdhash(data)}
+    endian = FAT_MAGICS.get(data[:4])
+    if not endian:
+        return set()
+    try:
+        count, = struct.unpack_from(endian + 'I', data, 4)
+        if not count:
+            raise ValueError('fat Mach-O has no slices')
+        hashes = set()
+        for at in range(8, 8 + 20 * count, 20):
+            offset, size = struct.unpack_from(endian + 'II', data, at + 8)
+            hashes.add(thin_cdhash(data[offset:offset + size]))
+        return hashes
+    except struct.error as error:
+        raise ValueError(f'malformed fat Mach-O: {error}') from error
+
+
 def check_bundle_trust(bundle, trust_cache):
-    spec = importlib.util.spec_from_file_location('stage_soft_metal', Path(__file__).with_name('stage-soft-metal.py'))
-    stage = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(stage)
+    """Every thin or fat bundle Mach-O must be signed and wholly trusted; no kit-side helper import."""
     trusted = trust_hashes(trust_cache)
-    macos = Path(bundle) / 'Contents/MacOS'
-    for path in sorted(macos.iterdir()):
+    for path in sorted(Path(bundle).rglob('*')):
         if not path.is_file():
             continue
         try:
-            cdhash = stage.cdhash(path)
-        except SystemExit as error:
-            raise Unreadable(str(error)) from error
-        if cdhash is not None and cdhash not in trusted:
-            raise Refused(f'A830 PLUGIN TRUST MISMATCH: {path} CDHash {cdhash.hex()} is absent from {trust_cache}; '
-                          'the named bundle would not be trusted on the new kernel')
+            hashes = macho_hashes(path.read_bytes())
+        except (OSError, ValueError) as error:
+            raise Unreadable(f'{path}: {error}') from error
+        for cdhash in sorted(hashes):
+            if cdhash not in trusted:
+                raise Refused(f'A830 PLUGIN TRUST MISMATCH: {path} CDHash {cdhash.hex()} is absent from {trust_cache}; '
+                              'the named bundle would not be trusted on the new kernel')
 
 
 def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False, trust_cache=None):

@@ -8,7 +8,10 @@ pair) the real legacy pair is checked too and must be refused."""
 import importlib.util
 import hashlib
 import os
+import plistlib
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +70,16 @@ def trust_cache(hashes):
     return struct.pack('<II', 1, 8) + module
 
 
+def named_kc(path, abi=6, name=None, extra=b''):
+    name = name or mod.PLUGIN_NAME.name_for(abi)
+    entry = {'CFBundleIdentifier': 'com.unixnu.driver.PianoA830',
+             'IOKitPersonalities': {'AGXAccelerator': {
+                 'MetalPluginName': name, 'MetalPluginClassName': 'NativeAdrenoMetalDevice'}}}
+    path.write_bytes(plistlib.dumps({'_PrelinkInfoDictionary': [entry]}) +
+                     f'\0piano-a830-uc-abi={abi}\0'.encode() + extra)
+    return path
+
+
 class Test(unittest.TestCase):
     def test_self_test(self):
         self.assertEqual(mod.self_test(), 0)
@@ -97,8 +110,7 @@ class Test(unittest.TestCase):
 
     def test_abi6_rejects_the_abi5_bundle_name(self):
         with tempfile.TemporaryDirectory() as tmp:
-            kc = Path(tmp) / 'kc.bin'
-            kc.write_bytes(b'piano-a830-uc-abi=6\0')
+            kc = named_kc(Path(tmp) / 'kc.bin')
             bundle = Path(tmp) / 'NativeAdrenoMetal.bundle'
             (bundle / 'Contents/MacOS').mkdir(parents=True)
             with self.assertRaisesRegex(mod.Refused, 'PLUGIN NAME MISMATCH'):
@@ -106,8 +118,7 @@ class Test(unittest.TestCase):
 
     def test_bundle_cdhashes_must_be_in_the_new_trust_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
-            kc = Path(tmp) / 'kc.bin'
-            kc.write_bytes(b'piano-a830-uc-abi=6\0')
+            kc = named_kc(Path(tmp) / 'kc.bin')
             bundle = Path(tmp) / 'NativeAdrenoMetal6.bundle'
             macos = bundle / 'Contents/MacOS'
             macos.mkdir(parents=True)
@@ -121,6 +132,55 @@ class Test(unittest.TestCase):
                 mod.run(kc, bundle, trust_cache=trust, quiet=True)
             trust.write_bytes(trust_cache({plugin_hash, direct_hash}))
             self.assertEqual(mod.run(kc, bundle, trust_cache=trust, quiet=True)[0], 6)
+
+    def test_trust_check_is_self_contained_in_the_sealed_scripts_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            scripts = work / 'scripts'
+            scripts.mkdir()
+            for name in ('check-gpu-abi-match.py', 'plugin-name.py'):
+                shutil.copy2(HERE / name, scripts / name)
+            kc = named_kc(work / 'kc.bin')
+            bundle = work / 'NativeAdrenoMetal6.bundle'
+            macos = bundle / 'Contents/MacOS'
+            macos.mkdir(parents=True)
+            hashes = set()
+            for name, salt in (('NativeAdrenoMetal', b'plugin'), ('libpiano_a830_direct.dylib', b'direct')):
+                data, cdhash = signed_fixture(b'piano-a830-uc-abi=6', salt)
+                (macos / name).write_bytes(data)
+                hashes.add(cdhash)
+            trust = work / 'trust.bin'
+            trust.write_bytes(trust_cache(hashes))
+            result = subprocess.run([sys.executable, str(scripts / 'check-gpu-abi-match.py'), '--kc', str(kc),
+                                     '--nam', str(bundle), '--trust-cache', str(trust), '--quiet'],
+                                    capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fat_bundle_requires_every_slice_cdhash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = named_kc(Path(tmp) / 'kc.bin')
+            bundle = Path(tmp) / 'NativeAdrenoMetal6.bundle'
+            macos = bundle / 'Contents/MacOS'
+            macos.mkdir(parents=True)
+            first, first_hash = signed_fixture(b'piano-a830-uc-abi=6', b'first')
+            second, second_hash = signed_fixture(b'piano-a830-uc-abi=6', b'second')
+            off1, off2 = 256, 256 + len(first)
+            fat = (struct.pack('>II', 0xcafebabe, 2) +
+                   struct.pack('>IIIII', 0x0100000c, 0, off1, len(first), 0) +
+                   struct.pack('>IIIII', 0x0100000c, 0, off2, len(second), 0))
+            fat = fat.ljust(off1, b'\0') + first + second
+            (macos / 'NativeAdrenoMetal').write_bytes(fat)
+            direct, direct_hash = signed_fixture(b'piano-a830-uc-abi=6', b'direct')
+            (macos / 'libpiano_a830_direct.dylib').write_bytes(direct)
+            trust = Path(tmp) / 'trust.bin'
+            trust.write_bytes(trust_cache({first_hash, direct_hash}))
+            with self.assertRaisesRegex(mod.Refused, 'PLUGIN TRUST MISMATCH'):
+                mod.run(kc, bundle, trust_cache=trust, quiet=True)
+            trust.write_bytes(trust_cache({first_hash, second_hash, direct_hash}))
+            self.assertEqual(mod.run(kc, bundle, trust_cache=trust, quiet=True)[0], 6)
+            (macos / 'NativeAdrenoMetal').write_bytes(first[:32])
+            with self.assertRaises(mod.Unreadable):
+                mod.run(kc, bundle, trust_cache=trust, quiet=True)
 
 
 if __name__ == '__main__':
