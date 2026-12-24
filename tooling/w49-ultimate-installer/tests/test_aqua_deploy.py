@@ -2,6 +2,7 @@
 import gzip
 import os
 from pathlib import Path
+import plistlib
 import shlex
 import shutil
 import subprocess
@@ -328,6 +329,42 @@ mkdir -p "$TABLET/loaded/gui/501"; touch "$TABLET/loaded/gui/501/{AGENT}"
                          [f"gui/UID/{aqua}", f"gui/UID/{embedded}"])
         logged_in = stable + f"piano-userland: {aqua}: loaded in gui/501\n"
         self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", logged_in)))
+
+    def test_view_stage_requires_every_real_job_and_its_expected_path(self):
+        root = Path(__file__).resolve().parents[2]
+        source = root / "userland/startup-jobs"
+        jobs = []
+        for directory in ("LaunchDaemons", "LaunchAgents"):
+            for plist in sorted((source / directory).glob("com.unixnu.piano-*.plist")):
+                label = plistlib.loads(plist.read_bytes())["Label"]
+                jobs.append((label, f"/private/var/ngpu/app-library/{directory}/{plist.name}", directory))
+        self.assertEqual(len(jobs), 34)
+        manifest = "".join(
+            f"unit\tfile\t1\t0644\troot\twheel\t{'a' * 64}\tfiles/unit/{i}\t{dest}\t-\n"
+            for i, (_, dest, _) in enumerate(jobs))
+        canonical = "/System/Volumes/Preboot/Cryptexes/App/System/Library/"
+
+        def evidence(omit=None):
+            lines = []
+            for label, dest, directory in jobs:
+                if label == omit:
+                    continue
+                domain = "system" if directory == "LaunchDaemons" else (
+                    "gui/0" if label.endswith("-loginwindow") else "gui/501")
+                path = canonical + dest.removeprefix("/private/var/ngpu/app-library/")
+                lines.append(f"piano-userland: {label}: loaded in {domain} from {path}\n")
+            return "".join(lines)
+
+        session = AquaSession("", "gui/501", evidence())
+        self.assertIsNone(qualify_jobs(manifest, session))
+        with self.assertRaisesRegex(ValueError, "Missing job evidence.*wifi-supplicant"):
+            qualify_jobs(manifest, AquaSession("", "gui/501", evidence(omit="com.unixnu.piano-wifi-supplicant")))
+        with self.assertRaisesRegex(ValueError, "Missing job evidence"):
+            qualify_jobs(manifest, AquaSession("", "gui/501", ""))
+        wrong = evidence().replace(canonical + "LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist",
+                                   "/Library/LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist")
+        with self.assertRaisesRegex(ValueError, "Unverified system job"):
+            qualify_jobs(manifest, AquaSession("", "gui/501", wrong))
 
     def test_shared_label_still_needs_evidence_for_its_system_job(self):
         manifest = (self.stage / "manifest.tsv").read_text().replace(DAEMON, AGENT)

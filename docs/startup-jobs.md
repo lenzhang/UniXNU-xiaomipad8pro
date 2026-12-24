@@ -121,7 +121,9 @@ Why it works before anything else of ours runs: `load_init_program` mounts Data 
 which the installed Metal layout already needs) before it executes launchd, and the k27 union mount merges per directory, so
 Apple's ten App-cryptex agents stay visible beside ours. A job starts at launchd's system scan (seconds before smd hands over
 `/Library/LaunchDaemons`); each script keeps its own bounded, logged wait for what it needs (the Data volume, the USB
-network interface, airportd, the console user), so nothing waits with a bare sleep.
+network interface, airportd, the console user), so nothing waits with a bare sleep. The two early network-discovery jobs
+(`airportd-kick`, `usbnet-address`) also return nonzero on a transient discovery/address timeout and launchd retries them
+with `KeepAlive={SuccessfulExit=false}` and `ThrottleInterval=30`; success remains terminal, never an unbounded busy loop.
 
 - **Programs.** No new Mach-O. A script job names its Apple interpreter (`/bin/sh` or `/bin/bash`, the script's own `#!`); the
   Mach-O jobs (rotation, keep-awake, power settings, the Wi-Fi tools, brightness, the camera default, Core Image restore) run
@@ -137,8 +139,10 @@ network interface, airportd, the console user), so nothing waits with a bare sle
 - **No switches.** Nothing here is user-disableable from Settings; owner choices recorded by Step 87
   (`/Library/Preferences/com.unixnu.piano.startup-migrated`) no longer apply and the file is left alone.
 - **Guard.** No Piano plist but the USB shell's is staged under `/Library/LaunchDaemons` or `/Library/LaunchAgents`
-  (`test-startup-jobs.py`); `install.sh --check` fails on any such file on the tablet and on any Login Items record of ours
-  but the shell's and Piano Monitor's app; `tooling/regress` row `startup-jobs-system-view-no-login-items` reads it back.
+  (`test-startup-jobs.py`); `install.sh --check` requires every view label's loaded definition at its expected App-cryptex
+  path (the alias or canonical Preboot spelling), accepts a completed LaunchOnlyOnce job and an unavailable session domain,
+  and fails on any such legacy file or enabled Login Items record of ours but the shell's and Piano Monitor's app. A blocked
+  bundled-agent remnant is accepted by both that check and `tooling/regress` row `startup-jobs-system-view-no-login-items`.
 
 ### Hand-over (install.sh), effective at the next boot
 
@@ -157,8 +161,14 @@ yield and launchd runs the label once.
 Every retirement is a rename into `/private/var/db/piano-userland/startup-retired/` (a dated name when one is there), each
 step behind a full flush of the Data volume. `startup-handover` marks an unfinished hand-over (the next run resumes it);
 `startup-reboot-pending` holds the boot session of a finished one, during which `--check` reports the moved jobs as taking
-effect at the next boot. `test-startup-jobs.py` runs both directions against the real 92k file list with a boot model at
-every cut, and resumes the installer from the cuts.
+effect at the next boot. The two renamed Aqua agents also carry BTM registration state in this transaction. Their view
+plists call `piano-startup-aqua-handover`: while the per-user first-login profile names the old bundled plist, the old BTM
+agent is the one runner and the view invocation exits successfully; after the atomically renamed profile selects the other
+layout, the view helper execs its task. On rollback those two view plists and the helper stay hand-over-owned until the 92k
+registration profile is durable, then are retired by rename before the journal closes. The installer never runs that queue
+live while a hand-over or reboot is pending, so no registration, bootstrap or bootout changes the running boot.
+`test-startup-jobs.py` models the old and new BTM sets and both `-aqua` labels at every cut, resumes the installer from the
+cuts, and executes the arbitration helper against pending, done and parked-failed profiles.
 
 ## Step 87 design (superseded 2026-12-24)
 

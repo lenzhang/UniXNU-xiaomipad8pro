@@ -9,6 +9,9 @@
 	<key>ProgramArguments</key>
 	<array>
 		<string>/bin/sh</string>
+		<string>/usr/local/libexec/piano-startup-aqua-handover</string>
+		<string>com.unixnu.piano-passd-policy.plist</string>
+		<string>/bin/sh</string>
 		<string>/usr/local/libexec/piano-passd-policy</string>
 		<string>--apply</string>
 	</array>

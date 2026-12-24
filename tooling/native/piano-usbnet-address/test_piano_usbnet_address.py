@@ -42,7 +42,7 @@ if [ "$1" = en1 ]; then echo "en1: flags=8863<UP> mtu 1500"
   echo "	ether $ether"; [ -s "$T/inet" ] && echo "	inet $(cat "$T/inet") netmask 0xffff0000"
   [ -s "$T/alias" ] && echo "	inet $(cat "$T/alias") netmask 0xffff0000"; exit 0; fi
 echo "$1: flags=8863<UP> mtu 1500"; echo "	ether 02:50:49:41:4e:01"''',
-    'ipconfig': 'echo "ipconfig $*" >> "$T/calls"; [ "$3" = MANUAL ] && echo "$4" > "$T/inet"; exit 0',
+    'ipconfig': 'echo "ipconfig $*" >> "$T/calls"; [ ! -f "$T/fail-ipconfig" ] || exit 1; [ "$3" = MANUAL ] && echo "$4" > "$T/inet"; exit 0',
     'networksetup': '''echo "networksetup $*" >> "$T/calls"
 case "$1" in
   -listnetworkserviceorder) [ -f "$T/service" ] && printf '(1) %s\\n(Hardware Port: USB LAN, Device: en1)\\n\\n(2) Null\\n(Hardware Port: Ethernet, Device: en0)\\n' "$(cat "$T/service")" ;;
@@ -100,7 +100,8 @@ def host_end(ether):
     return documentation_addresses(f'10.80.{o[4]}.{(o[5] & 0xFC) + 1}')
 
 
-def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4, merged=None, denied=False, ether=None, alias=False):
+def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4, merged=None, denied=False, ether=None,
+           alias=False, fail_ipconfig=False):
     stubs = t / 'bin'
     stubs.mkdir()
     for name, body in STUBS.items():
@@ -115,6 +116,8 @@ def run_in(t, bootargs, inet, service=None, replace_after=None, guard=4, wait=4,
     (t / 'inet').write_text(inet + '\n' if inet else '')
     if ether:
         (t / 'ether').write_text(fixture_mac(ether) + '\n')
+    if fail_ipconfig:
+        (t / 'fail-ipconfig').touch()
     if service:
         (t / 'service').write_text(service + '\n')
     env = dict(os.environ, T=str(t), PIANO_USBNET_PATH=f'{stubs}:/usr/bin:/bin', PIANO_USBNET_OUT=str(t / 'console'),
@@ -161,7 +164,8 @@ for args, active in (
         ('x' * (4094 - len(switch)) + ' ' + switch, True),
         (switch + ' ' + 'x' * (4095 - len(switch)), False)):
     rc, console, calls, *_ = run('', '', merged=args, wait=0)
-    check(rc == 0 and bool(console) == active and not calls, f'boot argument of {len(args)} bytes: {args[:60]!r}')
+    check(rc == (1 if active else 0) and bool(console) == active and not calls,
+          f'boot argument of {len(args)} bytes: {args[:60]!r}')
 
 legacy = 'a=' + 'x' * 1013
 rc, console, calls, manual, inet, service = run(legacy, '169.254.80.2', service='Ethernet Adaptor', replace_after=1.5,
@@ -206,16 +210,21 @@ check(derived('02:00:5e:00:53:10') == '192.0.2.194' and host_end('02:00:5e:00:53
 # The prefix match: any 02:50:49:41: MAC is this gadget's, not just the legacy pair.
 rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether='02:00:5e:00:53:16', wait=1)
 check(inet == derived('02:00:5e:00:53:16'), f'an unseen per-unit MAC still derives its own /30 ({inet})')
+# Discovery/address timeouts are transient under the early launchd scan: nonzero makes launchd retry.
+rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether='02:00:5e:00:53:16', wait=1,
+                                               fail_ipconfig=True)
+check(rc != 0 and 'took no' in console and 'retry' in console, 'a per-unit address timeout asks launchd to retry')
 rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether='02:00:5e:00:53:1d', wait=1)
-check('no interface with MAC' in console and calls == '' and manual == '', 'a foreign MAC: no interface, nothing done')
+check(rc != 0 and 'no interface with MAC' in console and 'retry' in console and calls == '' and manual == '',
+      'a foreign MAC: discovery timeout asks launchd to retry')
 
 # The reserved fixed set of the shared derivation contract (UsbDescriptors.h kFixedMacs, same set as desk-ssh.sh): the OUI's
 # fixed identities are never taken for a per-unit link, and the kernel's escape keeps a per-unit MAC off them (a serial ending
 # 4e00..4e05 derives ce:xx, which takes its own /30).
 for fixed, what in (('02:50:49:41:4e:01', "PianoNullEthernet's en0"), ('02:50:49:41:4e:04', 'the Wi-Fi station')):
     rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether=fixed, wait=1)
-    check('no interface with MAC' in console and calls == '' and manual == '' and '10.80.' not in console,
-          f'{fixed} ({what}): reserved, never a per-unit link')
+    check(rc != 0 and 'no interface with MAC' in console and 'retry' in console and calls == '' and manual == ''
+          and '10.80.' not in console, f'{fixed} ({what}): reserved, never a per-unit link; retry remains bounded')
 rc, console, calls, manual, inet, service = run('piano-usb-net=1', '', ether='02:00:5e:00:53:18', wait=1)
 check(inet == derived('02:00:5e:00:53:18') == '198.51.100.2', f'the escaped identity (serial 4e0x -> ce:00) takes its own /30 ({inet})')
 

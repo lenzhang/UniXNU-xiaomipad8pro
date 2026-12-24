@@ -125,4 +125,9 @@ exit 0''')
     assert r.returncode == 0 and any('kickstart -k system/com.apple.airportd' in line for line in kicks), kicks
     assert receipt == BOOT_UUID, receipt
 
+    # Early launchd start: a discovery timeout is transient. A nonzero exit lets the view job's
+    # KeepAlive={SuccessfulExit=false} retry it instead of losing Wi-Fi for the rest of the boot.
+    r, calls, kicks, receipt = run(bootargs=flag, answering=0)
+    assert r.returncode != 0 and 'discovery-timeout' in r.stdout and receipt == 'stale', (r.returncode, r.stdout)
+
 print('airportd-kick gate: all passed')

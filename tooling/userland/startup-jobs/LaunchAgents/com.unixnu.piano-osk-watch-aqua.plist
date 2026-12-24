@@ -15,6 +15,9 @@
 	<string>Adaptive</string>
 	<key>ProgramArguments</key>
 	<array>
+		<string>/bin/sh</string>
+		<string>/usr/local/libexec/piano-startup-aqua-handover</string>
+		<string>com.unixnu.piano-osk-watch.plist</string>
 		<string>/bin/bash</string>
 		<string>/usr/local/libexec/piano-osk-setup</string>
 		<string>--watch-session</string>

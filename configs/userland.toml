@@ -44,6 +44,20 @@ apps = ["PianoCamera.app", "PianoCameraCapture.app"]
 # PAD_USERLAND=1, on a fresh volatile test seed; never applied by the live installer.
 approval_env = "PIANO_CAMERA_APPROVAL"
 
+# This helper must precede every view plist in manifest order: a power cut may
+# boot with an old bundled BTM agent beside a new -aqua definition, and the
+# helper selects exactly one from the durable first-login registration profile.
+[[unit]]
+name = "piano-startup-aqua-handover"
+about = "next-boot-only arbitration of the two renamed bundled Aqua agents during the transactional startup hand-over"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/startup-jobs/piano-aqua-handover.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-startup-aqua-handover"
+mode = "0755"
+
 [[unit]]
 name = "piano-coreimage-compat"
 about = "Core Image preference and environment restoration for older per-user receipts (startup runs --remove)"

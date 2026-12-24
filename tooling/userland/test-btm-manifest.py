@@ -23,6 +23,15 @@ RESTORE = 'com.unixnu.piano-coreimage-restore'
 # BTM1 analysis: the default-off apply agent and active restore agent share
 # one helper. This exception is for exactly these two labels and operations.
 CORE_IMAGE_PAIR = {(CORE_IMAGE, COMPAT, ('--apply',)), (CORE_IMAGE, RESTORE, ('--remove',))}
+AQUA_HANDOVER = '/usr/local/libexec/piano-startup-aqua-handover'
+# The two renamed Aqua jobs intentionally share the hand-over arbitrator. Its first argument selects the old BTM plist; the
+# remaining argv is the unchanged task. No other job may share this helper.
+AQUA_HANDOVER_PAIR = {
+    (AQUA_HANDOVER, 'com.unixnu.piano-osk-watch-aqua',
+     ('com.unixnu.piano-osk-watch.plist', '/bin/bash', '/usr/local/libexec/piano-osk-setup', '--watch-session')),
+    (AQUA_HANDOVER, 'com.unixnu.piano-passd-policy-aqua',
+     ('com.unixnu.piano-passd-policy.plist', '/bin/sh', '/usr/local/libexec/piano-passd-policy', '--apply')),
+}
 # Piano Monitor's two embedded agents stay in its seal byte for byte (the app's CDHash is the installed trust cache's) but are
 # never registered: their tasks run as the view jobs -aqua (docs/startup-jobs.md). Inert resources, not jobs.
 SEALED_AGENTS = {Path('tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist'),
@@ -80,7 +89,7 @@ def check_duplicates(jobs):
         if len(paths) > 1:
             raise ValueError(f'duplicate Label {label}: {", ".join(map(str, paths))}')
     for name, attributions in helpers.items():
-        if len(attributions) > 1 and set(attributions) != CORE_IMAGE_PAIR:
+        if len(attributions) > 1 and set(attributions) not in (CORE_IMAGE_PAIR, AQUA_HANDOVER_PAIR):
             raise ValueError(f'duplicate helper attribution for {name}: {attributions}')
 
 

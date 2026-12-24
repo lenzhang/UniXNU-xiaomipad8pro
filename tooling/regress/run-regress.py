@@ -64,7 +64,8 @@ HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
 READONLY_LAUNCHCTL = re.compile(
     r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|"
     r"print system/(?:com\.unixnu\.piano-lw-quiet|com\.apple\.WindowServer)|"
-    r'print "(?:system|gui/\$u)/\$l")(?![\w./-])')
+    r"print gui/0|"
+    r'print "(?:(?:system|gui/\$u)/\$l|\$d/\$l)")(?![\w./-])')
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 CLOCK_READ = "/usr/sbin/sysctl -n kern.boottime; /bin/date +%s"
 # The one SSH command that reads every need (key=value lines).

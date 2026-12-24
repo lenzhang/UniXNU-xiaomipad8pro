@@ -33,7 +33,10 @@ while [ $i -lt 600 ]; do
   sleep 1
   i=$((i + 1))
 done
-[ -n "$bsd" ] || exit 0
+[ -n "$bsd" ] || {
+  say "PianoWifiAirportdKickV1 discovery-timeout after ${i} s; launchd will retry"
+  exit 1
+}
 # The driver is up: now its gates are trustworthy. A lost race at job start
 # must not end the job before the kext has had its say.
 case "$(/usr/sbin/sysctl -n machdep.piano_wifi_apple80211 2> /dev/null)" in

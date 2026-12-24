@@ -93,9 +93,9 @@ while [ "$w" -lt "$wait_s" ]; do
   sleep 2
   w=$((w + 2))
 done
-[ -n "$ifname" ] || { say "no interface with MAC $prefix... after ${w} s: nothing to keep"; exit 0; }
+[ -n "$ifname" ] || { say "no interface with MAC $prefix... after ${w} s: transient discovery timeout; launchd will retry"; exit 1; }
 if [ -n "$per_unit" ]; then
-  has || { say "$ifname (MAC $(mac_of "$ifname")) took no $fixed/$mask: nothing to keep"; exit 0; }
+  has || { say "$ifname (MAC $(mac_of "$ifname")) took no $fixed/$mask after ${w} s: transient address timeout; launchd will retry"; exit 1; }
   say "$ifname (MAC $(mac_of "$ifname")) set to $fixed/$mask (after ${w} s, per unit): its SystemConfiguration service next, the address guarded for ${guard_s} s"
   if [ "${PIANO_USBNET_COMPAT_ALIAS:-0}" = 1 ]; then
     ifconfig "$ifname" inet "$legacy_fixed" netmask 255.255.0.0 alias 2> /dev/null &&

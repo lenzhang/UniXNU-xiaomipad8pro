@@ -382,7 +382,17 @@ L=$LAUNCHD
 touch "$L/loaded" "$L/disabled" "$L/enabled"
 echo "$*" >> "$L/calls"
 case "$1" in
-  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;
+  print) grep -qxF "$2" "$L/loaded" || exit 113
+    service=$2; label=${service##*/}
+    case "$label" in
+      com.unixnu.piano-*)
+        case "$label" in com.unixnu.pianousb-shell|com.unixnu.piano-*-support) ;;
+          *) case "$service" in
+               system/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchDaemons/%s.plist\n' "$label" ;;
+               gui/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchAgents/%s.plist\n' "$label" ;;
+             esac ;;
+        esac ;;
+    esac ;;
   print-disabled) while read -r x; do case $x in "$2"/*) printf '\t"%s" => disabled\n' "${x#"$2"/}" ;; esac; done < "$L/disabled" ;;
   bootstrap) label=$(basename "$3" .plist)
     if grep -qxF "$2/$label" "$L/disabled"; then echo "Bootstrap failed: 119: Service is disabled" >&2; exit 119; fi
@@ -431,12 +441,12 @@ class Rig:
         stage.sync_tree(self.tmp / 'stage', tree)
         return tree
 
-    def run(self, mode='--boot', installer=None, *, umask=-1):
+    def run(self, mode='--boot', installer=None, *, umask=-1, timeout=120):
         (self.tmp / 'launchd/calls').write_text('')
         stage_path = self.tmp / 'stage'
         script = installer if installer is not None else stage_path / 'install.sh'
         env = self.env if installer is None else dict(self.env, PIANO_USERLAND_STAGE=str(stage_path))
-        r = sh([self.shell, str(script), mode], timeout=120, env=env, capture_output=True, text=True, umask=umask)
+        r = sh([self.shell, str(script), mode], timeout=timeout, env=env, capture_output=True, text=True, umask=umask)
         self.calls = (self.tmp / 'launchd/calls').read_text().splitlines()
         return r.returncode, r.stdout + r.stderr
 
@@ -814,12 +824,11 @@ def legacy_aqua_overlay_tests(tmp):
         path = rig.root(dest)
         launchd = tmp / tag / 'launchd'
         queue = rig.root('/private/var/db/piano-userland/login-items/pending/501')
-        shim = LAUNCHCTL.replace('  print) grep -qxF "$2" "$L/loaded" || exit 113 ;;', f'''  print)
-    grep -qxF "$2" "$L/loaded" || exit 113
-    case "$2" in
+        shim = LAUNCHCTL.replace('    service=$2; label=${service##*/}', f'''    case "$2" in
       {old_service}) printf '\\tpath = %s\\n' '{dest}' ;;
       {bundled_service}) printf '\\tpath = %s\\n' '{stage.AGENT_DIR + name}' ;;
-    esac ;;''').replace('  bootout) ', '''  bootout)
+    esac
+    service=$2; label=${{service##*/}}''').replace('  bootout) ', '''  bootout)
     [ ! -f "$L/block" ] || exit 1
     if [ -f "$L/one-shot" ]; then
       grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded"
@@ -835,22 +844,17 @@ def legacy_aqua_overlay_tests(tmp):
                                          launch_job)]),
         ])
         write(path, legacy)
-        write(launchd / 'loaded', f'{old_service}\n{bundled_service}\n')
+        write(launchd / 'loaded', f'{old_service}\n{bundled_service}\nsystem/com.unixnu.piano-first-login\n')
         (launchd / 'block').touch()
-        code, _ = rig.run('--live', installer=installer)
-        check(code != 0 and path.read_bytes() == legacy and old_service in rig.loaded() and not queue.exists()
-              and f'bootout {old_service}' in rig.calls,
-              f'{tag}: failed legacy bootout leaves the wrapper available for retry')
-        (launchd / 'block').unlink()
-        (launchd / 'one-shot').touch()
         code, output = rig.run('--live', installer=installer)
-        check(code == 0 and not path.exists() and old_service not in rig.loaded() and bundled_service in rig.loaded()
-              and queue.is_file() and '--live done: ok' in output and 'Boot-out failed' not in output,
-              f'{tag}: ESRCH permits loose Aqua retirement and queues the bundled services'
+        retired = rig.root('/private/var/db/piano-userland/startup-retired' + dest)
+        check(code == 0 and not path.exists() and retired.read_bytes() == legacy and old_service in rig.loaded()
+              and bundled_service in rig.loaded() and queue.is_file() and '--live done: ok' in output
+              and not any(c.startswith('bootout ') for c in rig.calls),
+              f'{tag}: view stage retires a loose Aqua job by rename without touching the running service'
               + (f'\n{output}' if code else ''))
-        check(rig.calls.count('dscl') == 1 and rig.calls.count(f'bootout {old_service}') == 1
-              and rig.calls.count(f'print {old_service}') == 2 and rig.calls.count(f'print gui/502/{label}') == 1
-              and f'bootout {bundled_service}' not in rig.calls, f'{tag}: loose retirement visits each domain once')
+        check(rig.calls.count(f'bootout {old_service}') == 0 and f'bootout {bundled_service}' not in rig.calls,
+              f'{tag}: rename-only retirement never visits a live bootout domain')
         for mode in ('--boot', '--check'):
             code, output = rig.run(mode)
             check(code == 0 and not any(c.startswith('bootout ') for c in rig.calls)
@@ -2156,8 +2160,23 @@ def live_tests(tmp):
               f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): expected jobs '
               'loaded, piano-torch and piano-ir in /usr/local/bin, '
               'the still picture in /usr/local/share/piano/wallpaper')
+        # Simulate the next boot's system scan for --check. With no Aqua or LoginWindow domain, those agents report their
+        # defined deferred state; completed LaunchOnlyOnce daemons need no loaded row.
+        loaded = set(rig.loaded())
+        for f in real['files']:
+            if stage.view_job(f['dest']) == 'system':
+                if not f.get('staged'):
+                    loaded.add('system/' + Path(f['dest']).stem)   # carried Bluetooth: Label == filename, not LaunchOnlyOnce
+                    continue
+                job = plistlib.loads((tmp / 'real/live/staging' / f['staged']).read_bytes())
+                if not job.get('LaunchOnlyOnce'):
+                    loaded.add('system/' + job['Label'])
+        write(rig.tmp / 'launchd/loaded', '\n'.join(sorted(loaded)) + '\n')
+        # No GUI domain in this fixture: the console does not claim a UID 501 Aqua session, so the registration queue and
+        # session agents report deferred instead of requiring live evidence that this next-boot model intentionally lacks.
+        rig.root('/dev/console').unlink()
         code, out = rig.run('--check')
-        check(code == 0, 'and --check passes on it')
+        check(code == 0, 'and --check passes on it' + (f'\n{out}' if code else ''))
         derived_desktop_seed_tests(tmp / 'real/seed', installed)
         # The owner's Data: the base's Metal plugin in place; the real layer with --gpu-bundle over it, then the empty layer
         # (configs/userland-none.toml) takes it all out again (docs/persistent-boot.md section 11.6, the layer's rollback).

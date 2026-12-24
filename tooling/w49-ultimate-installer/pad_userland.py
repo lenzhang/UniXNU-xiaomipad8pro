@@ -715,11 +715,17 @@ def aqua_session(run, log, mode, *pins, login=None):
 def qualify_jobs(manifest, session):
     rows, errors = parse_manifest(manifest.splitlines())
     check(not errors, "Invalid qualification manifest")
-    # --check emits job rows in manifest order. A label can exist in both system and Aqua.
+    # --check emits job rows in manifest order. A label can exist in both system and Aqua. View jobs are file rows in the
+    # manifest, but they still require real launchd evidence and the expected definition path (never an empty evidence set).
     jobs = {}
     for _, row in rows.values():
+        view = Path(row[8]).parent.as_posix() in (
+            "/private/var/ngpu/app-library/LaunchDaemons", "/private/var/ngpu/app-library/LaunchAgents")
         if row[1] == "daemon" or (row[1] == "agent" and (row[2] == "1" or session.domain is not None)):
-            jobs.setdefault(row[9], []).append((row[1], row[2]))
+            jobs.setdefault(row[9], []).append((row[1], row[2], row[8]))
+        elif row[1] == "file" and view and row[8].endswith(".plist"):
+            kind = "view-daemon" if "/LaunchDaemons/" in row[8] else "view-agent"
+            jobs.setdefault(Path(row[8]).stem, []).append((kind, row[2], row[8]))
     deferred = {"PENDING no console user session; plist loads at next login",
                 "an agent; nobody is logged in: the next login window or login loads it"}
     policy = "piano-passd-policy: PENDING gui/501 absent; check again after login"
@@ -727,8 +733,8 @@ def qualify_jobs(manifest, session):
     # Older stages can have the same files without this registration job.
     bundled = []
     worker = "/usr/local/libexec/piano-first-login"
-    consolidated = ("daemon", "1") in jobs.get("com.unixnu.piano-system-support", ())
-    if ("daemon", "1") in jobs.get("com.unixnu.piano-first-login", ()) or (
+    consolidated = any(kind == "daemon" and on == "1" for kind, on, _ in jobs.get("com.unixnu.piano-system-support", ()))
+    if any(kind == "daemon" and on == "1" for kind, on, _ in jobs.get("com.unixnu.piano-first-login", ())) or (
             consolidated and any(row[8] == worker and row[2] == "1" for _, row in rows.values())):
         prefix = MONITOR_BUNDLE + "Library/LaunchAgents/"
         for _, row in rows.values():
@@ -738,7 +744,7 @@ def qualify_jobs(manifest, session):
                 elif row[8] == MONITOR_BUNDLE + "MacOS/PianoMonitor":
                     bundled.append("PianoMonitor (login item)")
     passd_job = "com.unixnu.piano-passd-policy"
-    check_policy = ("agent", "1") in jobs.get(passd_job, ()) or passd_job in bundled
+    check_policy = any(kind == "agent" and on == "1" for kind, on, _ in jobs.get(passd_job, ())) or passd_job in bundled
     pending = []
     for line in session.output.splitlines():
         match = re.fullmatch(r"piano-userland: (\S+): (.*)", line)
@@ -750,22 +756,28 @@ def qualify_jobs(manifest, session):
                       f"Unexpected unverified userland item: {line}")
             continue
         label, detail = match.groups()
-        kind, on = jobs[label].pop(0)
+        kind, on, dest = jobs[label].pop(0)
         if not jobs[label]:
             del jobs[label]
-        domain = "system" if kind == "daemon" else (session.domain or "gui/0")
+        domain = "system" if kind in ("daemon", "view-daemon") else (session.domain or "gui/0")
         confirmed = set()
-        if label in LOGIN_WINDOW_JOBS and kind == "agent":
+        if label in LOGIN_WINDOW_JOBS and kind in ("agent", "view-agent"):
             domain = "gui/0"
             # --check's own deferral when launchd has no gui/0 (LoginWindow) domain to load it in.
             confirmed.add(CHECK_DEFERRED_AGENT)
-        confirmed.add(f"loaded in {domain}")
+        if kind.startswith("view-"):
+            relative = dest.removeprefix("/private/var/ngpu/app-library/")
+            for root in ("/System/Cryptexes/App/System/Library/",
+                         "/System/Volumes/Preboot/Cryptexes/App/System/Library/"):
+                confirmed.add(f"loaded in {domain} from {root}{relative}")
+        else:
+            confirmed.add(f"loaded in {domain}")
         if on == "1":
             confirmed.update(("on in the manifest, turned off by the owner (launchctl disable)",
                               "a run-once job (LaunchOnlyOnce): launchd drops it after its run"))
         else:
             confirmed.add(f"off (launchctl enable {domain}/{label} turns it on)")
-        if kind == "agent" and label not in LOGIN_WINDOW_JOBS and session.domain is None:
+        if kind in ("agent", "view-agent") and label not in LOGIN_WINDOW_JOBS and session.domain is None:
             # Some stages also check the OSK agent in gui/0. Its user's domain still awaits login.
             check(detail in deferred or detail in confirmed, f"Unexpected agent state: {line}")
             pending.append("gui/UID/" + label)
