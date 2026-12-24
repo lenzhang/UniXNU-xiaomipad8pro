@@ -1,0 +1,8 @@
+# privatemem probe rows: reference = name=Apple M5 Pro, macOS 27.2.1, MTL_DEBUG_LAYER=1, 2026-12-24
+# id status w h tol hash (mtlmatrix --run); a good run reads back {98304, 6, 0, 0} on every device
+priv.occupancy.scalar.960 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
+priv.occupancy.scalar.1984 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
+priv.occupancy.scalar.3968 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
+priv.occupancy.vector.960 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
+priv.occupancy.vector.1984 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
+priv.occupancy.vector.3968 status=ok w=1 h=1 tol=f32:0:0 hash=999696f917a178cc
