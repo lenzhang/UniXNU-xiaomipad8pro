@@ -11,6 +11,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoTorch; O=$D/out/native-kexts/PianoTorch
 INC=(-I "$P" -I "$D/package/PianoPower")
 mkdir -p "$O/host-tests"
@@ -22,7 +23,7 @@ done
 bash "$D/tooling/native/piano-torch/test-cli.sh" --sanitize
 # The portable headers hold no store of their own: no str instruction and no assignment through a volatile pointer (the kext's
 # stores are the observer's read command and the flash APID's write channel, both through PianoTorch.cpp's wr32).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/FlashHw.h" "$P/TorchCore.h" "$P/TorchSpmi.h"; then
+if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/FlashHw.h" "$P/TorchCore.h" "$P/TorchSpmi.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi
 if [ "$(uname)" = Darwin ]; then

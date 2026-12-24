@@ -25,6 +25,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoIR; O=$D/out/native-kexts/PianoIR
 INC=(-I "$P" -I "$D/package/PianoTouch" -I "$D/package/PianoDwc3" -I "$D/package/include")
 mkdir -p "$O/host-tests" "$D/out/k27/kext"
@@ -45,7 +46,7 @@ HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P/tests/hostkit" "${INC[@]}" "$P/tests/gpi_host.cpp" \
   "$O/host-tests/geni_spi.host.o" -o "$O/host-tests/gpi_host"
 "$O/host-tests/gpi_host" 2> >(grep -v '^PianoIR:' >&2)
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/IrWave.h" "$P/IrValidate.h" "$P/IrBus.h" "$P/PianoIrMsg.h" "$P/IrEncoders.h" "$P/GpiDma.h"; then
+if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/IrWave.h" "$P/IrValidate.h" "$P/IrBus.h" "$P/PianoIrMsg.h" "$P/IrEncoders.h" "$P/GpiDma.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi
 # 2b the transmit modes (TX-RESET 2026-12-01, then ANALYSIS-GPI 2026-12-01): FIFO PIO for FIFO-capable engines, GPI DMA
@@ -53,7 +54,7 @@ fi
 #    the only SMMU write is gpiUp's 0x436 bypass (the engine's own fetch stream) - the wrapper's 0x423 stays read only;
 #    no M_CMD0, FIFO window, watermark or SE-DMA register is ever touched from PianoIR.cpp (those live only in GeniSpi.c's
 #    FIFO path, which a FIFO-disabled engine never reaches). GeniSpi.c stays PianoTouch's pinned copy (UPSTREAM).
-if grep -nE 'use_dma *= *1|surveySmmu\(true\)|applySmmuStream\(p, kQup2Stream|SE_GENI_M_CMD0|SE_GENI_TX_FIFOn|TX_WATERMARK_REG|RFR_WATERMARK|SE_DMA_' "$P/PianoIR.cpp"; then
+if probe_match "PianoIR.cpp wedge vectors" grep -nE 'use_dma *= *1|surveySmmu\(true\)|applySmmuStream\(p, kQup2Stream|SE_GENI_M_CMD0|SE_GENI_TX_FIFOn|TX_WATERMARK_REG|RFR_WATERMARK|SE_DMA_' "$P/PianoIR.cpp"; then
   echo "Error: PianoIR.cpp touches a wedge vector (SE DMA master, 0x423 bypass, M_CMD0/FIFO-window/SE-DMA register)" >&2; exit 1
 fi
 if ! grep -qE 'applySmmuStream\(p, kGpi2Stream' "$P/PianoIR.cpp"; then

@@ -8,14 +8,15 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoDp; O=$D/out/native-kexts/PianoDp
 INC=(-I "$P" -I "$D/package/PianoDpu" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower")
 ("$P/tests/run-dp-host.sh")
 # The survey still has only loads. The opt-in provider owns the write helpers.
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/DpHw.h" "$P/DpSurvey.h" "$P/DpPort.h" "$P/DpFake.h"; then
+if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/DpHw.h" "$P/DpSurvey.h" "$P/DpPort.h" "$P/DpFake.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi
-if grep -nE '"str|wr32|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/PianoDp.cpp"; then
+if probe_match "PianoDp.cpp store-free" grep -nE '"str|wr32|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/PianoDp.cpp"; then
   echo "Error: PianoDp.cpp has a store helper" >&2; exit 1
 fi
 python3 "$D/tooling/dp/dp-phy-tables.py" header "$D/data/dp" "$O/DpQmpTables.h"

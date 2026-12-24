@@ -13,6 +13,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoBluetooth; O=$D/out/native-kexts/PianoBluetooth
 INC=(-I "$P" -I "$D/package/PianoPower" -I "$D/package/PianoKeyboard")
 mkdir -p "$O/host-tests"
@@ -26,11 +27,11 @@ python3 "$P/tests/run-sysctl-host.py"
 python3 "$D/tooling/native/piano-bluetooth/tests/test-start-runtime.py"
 # The level 1 survey headers stay store-free: no str instruction and no assignment through a volatile pointer (the kext's stores are
 # in PianoBluetooth.cpp; levels 2..4 write only through BtBringup.h's callbacks).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/GeniUart.h" "$P/BtHw.h"; then
+if probe_match "survey headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/GeniUart.h" "$P/BtHw.h"; then
   echo "Error: the survey headers have a store" >&2; exit 1
 fi
 # This driver never drives the other radio's pin: no TLMM write to WLAN_EN (gpio16) anywhere in the sequences.
-if grep -nE 'kPinWlanEn[^;]*write|write[^;]*kPinWlanEn' "$P/BtBringup.h" "$P/PianoBluetooth.cpp"; then
+if probe_match "no WLAN_EN write" grep -nE 'kPinWlanEn[^;]*write|write[^;]*kPinWlanEn' "$P/BtBringup.h" "$P/PianoBluetooth.cpp"; then
   echo "Error: PianoBluetooth writes WLAN_EN" >&2; exit 1
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoBluetooth "$P/PianoBluetooth.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \

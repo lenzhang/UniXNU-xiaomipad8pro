@@ -12,6 +12,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifiEthernet
 mkdir -p "$O/host-tests"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
@@ -68,6 +69,7 @@ done
 # family's — IOEthernetInterface's 346 slots, IOEthernetController's 400 — and the one thing a slot count cannot show: the subclass
 # may name only the family's still-reserved IONetworkInterface slots 11..15 (27.3 exports no 5..10; sync-ionetworkinterface-188.py).
 python3 "$D/tooling/k27/check-kext-vtable-slots.py" "$O/PianoWifiEthernet.o" PianoWifiAwdlInterface=346 PianoWifiAwdl=400
-if nm -m "$O/PianoWifiEthernet.o" | grep '(undefined).*_RESERVEDIONetworkInterface' | grep -v 'RESERVEDIONetworkInterface1[1-5]Ev$'; then
+probe_output names "reserved IONetworkInterface slots" nm -m "$O/PianoWifiEthernet.o"
+if grep '(undefined).*_RESERVEDIONetworkInterface' <<< "$names" | grep -v 'RESERVEDIONetworkInterface1[1-5]Ev$'; then
   echo "Error: the object names a reserved IONetworkInterface slot the 27.3 family does not export (header sync)" >&2; exit 1
 fi

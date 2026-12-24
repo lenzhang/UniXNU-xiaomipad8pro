@@ -14,6 +14,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoUsbHost; O=$D/out/native-kexts/PianoUsbHost
 INC=(-I "$P" -I "$D/package/PianoDwc3" -I "$D/package/PianoPower")
 mkdir -p "$O/host-tests"
@@ -25,7 +26,7 @@ done
 # The survey headers stay store-free: no str instruction and no assignment through a volatile pointer (levels 1 and 2 store only the
 # SPMI observer's read command, in PianoUsbHost.cpp; the stores of host sessions are XhciHost.h's and SmmuIdentity.h's, through
 # their Hal, host-tested).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/UsbHostSurvey.h" "$P/UsbHostHw.h"; then
+if probe_match "survey headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/UsbHostSurvey.h" "$P/UsbHostHw.h"; then
   echo "Error: the survey headers have a store" >&2; exit 1
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoUsbHost "$P/PianoUsbHost.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" \

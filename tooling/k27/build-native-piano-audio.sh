@@ -41,6 +41,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 # The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change. BitI2c.h has
@@ -164,4 +165,6 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P
 KC_BASE=${KC_BASE:-$K27_BASE}
 LOG=()
 [ ! -f "$D/out/k27/kc-k27-native.log" ] || LOG=(--kc-log "$D/out/k27/kc-k27-native.log")
-[ ! -f "$KC_BASE" ] || python3 "$D/tooling/k27/check-audio2-family.py" "$KC_BASE" ${LOG[@]+"${LOG[@]}"} >&2
+if probe_input "IOAudio2Family's layout (KC_BASE)" "$KC_BASE"; then
+  python3 "$D/tooling/k27/check-audio2-family.py" "$KC_BASE" ${LOG[@]+"${LOG[@]}"} >&2
+fi

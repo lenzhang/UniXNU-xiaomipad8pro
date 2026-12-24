@@ -11,6 +11,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 # No kernel, no build: a skipped import check reads like a passed one. The log names the kernel that was checked.
 [ -f "$KERNEL" ] || { echo "Error: PianoCamera's import check needs the kernel the KC links: K27_KERNEL (now '$KERNEL')" >&2; exit 1; }
 P=$D/package/PianoCamera; O=$D/out/native-kexts/PianoCamera; G=$O/gen
@@ -35,17 +36,18 @@ run_host_jobs "$O/host-tests" build_host camera_irq_host camera_host
 run_host_jobs "$O/host-tests" run_host camera_irq_host camera_host:{0..3} || { echo "Error: PianoCamera host tests failed" >&2; exit 1; }
 # The survey headers hold no store: no str instruction and no assignment through a volatile pointer (level 1's only store is the SPMI
 # observer's read command, in PianoCamera.cpp). Level 2 stores only through CameraPower.h's put()/putQuiet() (the allowlist).
-if grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/CameraHw.h" "$P/CameraSurvey.h"; then
+if probe_match "survey headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/CameraHw.h" "$P/CameraSurvey.h"; then
   echo "Error: a survey header has a store" >&2; exit 1
 fi
 for f in CameraPower.h CameraStream.h; do   # level 3 likewise through CameraStream.h's put()/putQuiet() (its own allowlist)
-  if grep -nE 'ops\.wr(Quiet)?\(' "$P/$f" | grep -vE '^[0-9]+:    ops\.wr(Quiet)?\(pa, v(alue)?(, what)?\);$'; then
+  if probe_match "$f stores" grep -nE 'ops\.wr(Quiet)?\(' "$P/$f" > "$O/host-tests/stores.txt" &&
+     grep -vE '^[0-9]+:    ops\.wr(Quiet)?\(pa, v(alue)?(, what)?\);$' "$O/host-tests/stores.txt"; then
     echo "Error: $f stores outside put()/putQuiet()" >&2; exit 1
   fi
 done
 # The SMMU route's headers store only through the Write they are given (level 3 routes it through put()); the interrupt handler's too
 # (PianoCamera.cpp gives it the armed CSID's page alone).
-if grep -nE 'asm|"str[ \\]|volatile[^;]*\*[^;]*[^=!<>]=[^=]|ops\.' "$P/CameraSmmu.h" "$P/CameraSmmuWindow.h" "$P/CameraIrq.h"; then
+if probe_match "SMMU and interrupt headers store-free" grep -nE 'asm|"str[ \\]|volatile[^;]*\*[^;]*[^=!<>]=[^=]|ops\.' "$P/CameraSmmu.h" "$P/CameraSmmuWindow.h" "$P/CameraIrq.h"; then
   echo "Error: an SMMU or interrupt header stores other than through its Write" >&2; exit 1
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoCamera "$P/PianoCamera.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "${INC[@]}" -I "$G" \
