@@ -43,8 +43,12 @@ class ImageBuildTests(unittest.TestCase):
             k27 = repo / 'tooling/k27'
             kexts = k27 / 'kext'
             kexts.mkdir(parents=True)
-            for name in ('build-native-image.sh', 'k27-tree.sh', 'k27-sdk-env.sh', 'k27_tree.py'):
+            for name in ('build-native-image.sh', 'k27-tree.sh', 'k27-sdk-env.sh', 'k27_tree.py',
+                         'plugin-name.py', 'render-native-kexts.py'):
                 shutil.copyfile(HERE / name, k27 / name)
+            header = repo / 'package/PianoA830/adreno830/NativeAdrenoABI.h'
+            header.parent.mkdir(parents=True)
+            shutil.copyfile(HERE.parent.parent / header.relative_to(repo), header)
             names = ('PianoPower', 'PianoKeyboard')
             for name, builder in zip(names, ('build-native-piano-power.sh', 'build-native-piano-keyboard.sh')):
                 (kexts / f'{name}.json').write_text(json.dumps({
@@ -60,6 +64,7 @@ class ImageBuildTests(unittest.TestCase):
             (kc.parent / 'kc_layout.py').write_text('print("owned layout ran")\n')
             kc.chmod(0o755)
             shutil.copyfile(HERE / 'check-native-kexts.py', k27 / 'check-native-kexts.py')
+            (k27 / 'check-kext-imports.py').write_text('# collection import gate stub\n')
             (k27 / 'check-kext-sysctls.py').touch()
             (k27 / 'check-args-defaults.py').touch()   # governed-args gate: the real checker runs against the real checkout in CI.
             (k27 / 'normalize-bluetooth-codeless.py').write_text('import sys\nfrom pathlib import Path\nPath(sys.argv[2]).touch()\n')
@@ -118,7 +123,7 @@ class ImageBuildTests(unittest.TestCase):
                     got = json.loads((repo / 'descriptors').read_text())
                     self.assertEqual(got, expected)
                     self.assertEqual(json.loads((output / 'PianoPower.json').read_text())['objects'],
-                                     str(repo / 'out/native-kexts/objects.json'))
+                                     str(repo.resolve() / 'out/native-kexts/objects.json'))
 
             shutil.copyfile(HERE / 'kext/PianoFairPlayStack.json', kexts / 'PianoFairPlayStack.json')
             for flag in ('0', '1'):
