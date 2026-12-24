@@ -162,7 +162,7 @@ for p in "$D"/patches/k27/0*.patch; do
 done
 # patches/k27/HELD: the held patches applied with the rest so the later hunks' context holds; the daily kernel takes
 # them out of the clone again (PIANO_K27_HELD_PATCHES=1 keeps them).
-if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && [ -d "$XNU/.git" ] && 
+if [ "${PIANO_K27_HELD_PATCHES:-0}" != 1 ] && [ -d "$XNU/.git" ] &&
   probe_match "held k27 patches" grep -qEv '^[[:space:]]*(#|$)' "$D/patches/k27/HELD"; then
   python3 "$D/tooling/kernel/k27-source.py" --withhold-held "$T"
 fi
