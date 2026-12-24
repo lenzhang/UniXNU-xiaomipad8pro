@@ -71,6 +71,11 @@ IOReturn A830Perfctr::get(uint64_t owner,const A830PerfctrRequest *requests,uint
             freshList[fresh]=uint16_t(chosen);freshCountable[fresh]=requests[i].countable;++fresh;
         }
         pick[i]=uint16_t(chosen);
+        /* The owner's count of this counter is 16 bits: one more than 65,535 (this entry with the earlier ones of the call)
+         * would wrap it, and release() would then leave the counter counting for nobody. */
+        uint32_t held=o->id?o->refs[chosen]:0;
+        for(uint32_t j=0;j<=i;++j)held+=pick[j]==chosen;
+        if(held>UINT16_MAX)return refuse(i,A830PerfctrRefsFull,kIOReturnBusy);
     }
     if(!o->id)memset(o,0,sizeof *o);
     o->id=owner;

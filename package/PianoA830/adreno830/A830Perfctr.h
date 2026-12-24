@@ -32,6 +32,7 @@ enum : uint8_t {
     A830PerfctrOwnersFull=6,     /* MaxOwners connections already hold counters */
     A830PerfctrActiveFull=7,     /* MaxActive counters already count (bounds the power-up list) */
     A830PerfctrSkipped=8,        /* not looked at: an earlier entry was refused */
+    A830PerfctrRefsFull=9,       /* this owner already holds 65,535 references to the counter (a 16-bit count per owner) */
 };
 class A830Perfctr final {
 public:

@@ -434,15 +434,42 @@ int main()
         for(uint32_t i=0;i<count*3;++i)CHECK(word(tail+i)==image[i]);
         ++cases;
     }
-    /* ---- 6. The ABI record ----------------------------------------------------------------------------------------- */
+    /* ---- 6. One owner's references to one counter stop at 65,535 (review P1-1): the 65,536th would wrap the owner's
+     *         16-bit count, and the close would then leave the counter counting for nobody ----------------------------- */
+    {
+        A830Perfctr p;
+        A830PerfctrResult res[16];
+        uint16_t fresh[16];uint32_t nf=0;
+        A830PerfctrRequest same[16];
+        for(auto &r:same)r=R(SP,7);
+        for(uint32_t i=0;i<4095;++i)CHECK(p.get(1,same,16,res,fresh,&nf)==kIOReturnSuccess);   /* 65,520 */
+        CHECK(p.get(1,same,15,res,fresh,&nf)==kIOReturnSuccess && p.active()==1);                /* 65,535: the bound */
+        const uint32_t gen=p.generation(),refused=p.refusals();
+        CHECK(p.get(1,same,1,res,fresh,&nf)==kIOReturnBusy && res[0].status==A830PerfctrRefsFull && nf==0);
+        CHECK(p.refusals()==refused+1 && p.generation()==gen && p.active()==1 && p.owners()==1);
+        ++refusals;
+        /* duplicates of one call count together: at 65,534, two more are refused whole, one is granted */
+        CHECK(p.put(1,same,1,res)==kIOReturnSuccess);
+        CHECK(p.get(1,same,2,res,fresh,&nf)==kIOReturnBusy && res[0].status==A830PerfctrSkipped && res[1].status==A830PerfctrRefsFull);
+        CHECK(p.get(1,same,1,res,fresh,&nf)==kIOReturnSuccess);
+        /* another owner is not limited by this one's count */
+        CHECK(p.get(2,same,1,res,fresh,&nf)==kIOReturnSuccess && nf==0);
+        CHECK(p.release(2)==1);
+        /* the close drops every reference: nothing counts, no owner, an empty image */
+        CHECK(p.release(1)==65535 && p.active()==0 && p.owners()==0 && p.image(image)==0);
+        char line[256];
+        CHECK(p.describe(line,sizeof line)>0 && std::strstr(line,"groups=none active=0 owners=0 refs=0"));
+        ++cases;
+    }
+    /* ---- 7. The ABI record ----------------------------------------------------------------------------------------- */
     {
         CHECK(NativeAdrenoMethodPerfCounters==24 && sizeof(NativeAdrenoAbiPerfCounters)==80 && sizeof(NativeAdrenoAbiPerfCountersReply)==144);
         CHECK(uint32_t(A830Perfctr::MaxRequests)==uint32_t(NativeAdrenoAbiPerfMaxEntries) && std::string(NativeAdrenoAbiMarker)=="piano-a830-uc-abi="+std::to_string(NativeAdrenoAbiVersion));   /* unchanged by method 24 */
         ++cases;
     }
     std::printf("PASS: %u cases: 28 groups (25 allowed, CP counter 0 kept), %u refusals (shape, group, excluded group, countable "
-                "bound per group, group full, owners, active limit, not held, CP semaphore, list lock, aperture words), two "
-                "connections sharing a counter and one dying, KGSL's select sequence under the CP semaphore, the power-up list "
+                "bound per group, group full, owners, active limit, per-owner references, not held, CP semaphore, list lock, aperture words), two "
+                "connections sharing a counter and one dying, the per-owner reference bound (65,535) and the close after it, KGSL's select sequence under the CP semaphore, the power-up list "
                 "tail, re-application after a power cycle\n",cases,refusals);
     return 0;
 }
