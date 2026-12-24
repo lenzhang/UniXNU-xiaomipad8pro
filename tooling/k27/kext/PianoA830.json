@@ -29,8 +29,8 @@
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",
-      "MetalPluginName": "NativeAdrenoMetal",
-      "MetalPluginClassName": "NativeAdrenoMetalDevice",
+      "MetalPluginName": "@NATIVE_ADRENO_PLUGIN_NAME@",
+      "MetalPluginClassName": "@NATIVE_ADRENO_PLUGIN_CLASS_NAME@",
       "IOGLBundleName": "AppleMetalOpenGLRenderer",
       "IOGLESBundleName": "AppleMetalGLRenderer"
     }

@@ -79,7 +79,8 @@ elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ] &&
   echo "extra vtable check skipped: need PianoA830 and NativeGopDisplay objects" >&2
 elif [ -f "$KERNEL" ] && [ -f "${KC_BASE:-$K27_BASE}" ]; then
   mkdir -p "$D/out/k27/kext"
-  sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$A830"
+  python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
+    --json "$D/tooling/k27/kext/PianoA830.json" --out "$A830" --out-root "$D/out"
   sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/NativeGopDisplay.json" > "$GOP"
   C=$D/out/k27/kext-check
   mkdir -p "$C"

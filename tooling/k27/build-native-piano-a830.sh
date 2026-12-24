@@ -75,5 +75,6 @@ python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix __ZN20IOSurfaceSharedEvent15signalCompletedEy --library-prefix __ZNK20IOSurfaceSharedEvent6retainEv \
   --library-prefix __ZNK20IOSurfaceSharedEvent7releaseEv \
   --library-prefix __ZN20IOSurfaceDeviceCache10setCurrentEv --library-prefix __ZN20IOSurfaceDeviceCache20processorDataUpdatedEb
-sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"
+python3 "$D/tooling/k27/plugin-name.py" --header "$A/NativeAdrenoABI.h" \
+  --json "$D/tooling/k27/kext/PianoA830.json" --out "$D/out/k27/kext/PianoA830.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoA830.json"

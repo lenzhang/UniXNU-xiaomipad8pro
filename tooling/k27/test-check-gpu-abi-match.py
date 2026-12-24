@@ -6,7 +6,9 @@ its marker, one definition of each). Minimal fixtures from the real r5u9z KC and
 purgeable bridge export. With GPU_ABI_LEGACY_KC and GPU_ABI_LEGACY_NAM set (a v3 KC and a v2 NativeAdrenoMetal.bundle, e.g. the KG-d1
 pair) the real legacy pair is checked too and must be refused."""
 import importlib.util
+import hashlib
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -43,6 +45,28 @@ def r5u9z_c462_pair(directory):
     return kc, dylib, exe
 
 
+def signed_fixture(marker, salt=b''):
+    """A minimal thin Mach-O with a SHA-256 CodeDirectory and an ABI marker."""
+    code_directory = bytearray(64)
+    struct.pack_into('>II', code_directory, 0, 0xfade0c02, len(code_directory))
+    code_directory[37] = 2
+    code_directory[40:48] = hashlib.sha256(marker + salt).digest()[:8]
+    cdhash = hashlib.sha256(code_directory).digest()[:20]
+    superblob = struct.pack('>IIIII', 0xfade0cc0, 20 + len(code_directory), 1, 0, 20) + code_directory
+    marker = marker + b'\0'
+    header = bytearray(32)
+    header[:4] = b'\xcf\xfa\xed\xfe'
+    struct.pack_into('<I', header, 16, 1)
+    command = struct.pack('<IIII', 0x1d, 16, 48 + len(marker), len(superblob))
+    return bytes(header) + command + marker + superblob, cdhash
+
+
+def trust_cache(hashes):
+    entries = b''.join(h + b'\x02\0\0\0' for h in sorted(hashes))
+    module = struct.pack('<I16sI', 2, bytes(16), len(hashes)) + entries
+    return struct.pack('<II', 1, 8) + module
+
+
 class Test(unittest.TestCase):
     def test_self_test(self):
         self.assertEqual(mod.self_test(), 0)
@@ -50,7 +74,7 @@ class Test(unittest.TestCase):
     def test_header_marker_matches_enum(self):
         enum, marker = mod.header_versions(HEADER)
         self.assertEqual(enum, marker)
-        self.assertEqual(HEADER.read_text().count('piano-a830-uc-abi='), 1)
+        self.assertEqual(HEADER.read_text().count('static const char NativeAdrenoAbiMarker'), 1)
 
     def test_legacy_pair_is_refused(self):
         kc, nam = os.environ.get('GPU_ABI_LEGACY_KC'), os.environ.get('GPU_ABI_LEGACY_NAM')
@@ -70,6 +94,33 @@ class Test(unittest.TestCase):
             exe.write_bytes(b'_nmb_piano_purgeable_abi_2\0')
             with self.assertRaises(mod.Refused):
                 mod.check(kc, dylib, exe)
+
+    def test_abi6_rejects_the_abi5_bundle_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = Path(tmp) / 'kc.bin'
+            kc.write_bytes(b'piano-a830-uc-abi=6\0')
+            bundle = Path(tmp) / 'NativeAdrenoMetal.bundle'
+            (bundle / 'Contents/MacOS').mkdir(parents=True)
+            with self.assertRaisesRegex(mod.Refused, 'PLUGIN NAME MISMATCH'):
+                mod.run(kc, bundle, quiet=True)
+
+    def test_bundle_cdhashes_must_be_in_the_new_trust_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = Path(tmp) / 'kc.bin'
+            kc.write_bytes(b'piano-a830-uc-abi=6\0')
+            bundle = Path(tmp) / 'NativeAdrenoMetal6.bundle'
+            macos = bundle / 'Contents/MacOS'
+            macos.mkdir(parents=True)
+            plugin, plugin_hash = signed_fixture(b'piano-a830-uc-abi=6')
+            direct, direct_hash = signed_fixture(b'piano-a830-uc-abi=6', b'direct')
+            (macos / 'NativeAdrenoMetal').write_bytes(plugin)
+            (macos / 'libpiano_a830_direct.dylib').write_bytes(direct)
+            trust = Path(tmp) / 'kernel.macho.trustcache'
+            trust.write_bytes(trust_cache({plugin_hash}))
+            with self.assertRaisesRegex(mod.Refused, 'PLUGIN TRUST MISMATCH'):
+                mod.run(kc, bundle, trust_cache=trust, quiet=True)
+            trust.write_bytes(trust_cache({plugin_hash, direct_hash}))
+            self.assertEqual(mod.run(kc, bundle, trust_cache=trust, quiet=True)[0], 6)
 
 
 if __name__ == '__main__':

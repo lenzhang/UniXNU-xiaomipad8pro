@@ -31,12 +31,17 @@ usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--head
        check-gpu-abi-match.py --self-test [--legacy-kc KC --legacy-nam BUNDLE]
 Exit 0 = the pair agrees, 1 = refused (the message names both versions), 2 = a binary could not be read / usage."""
 import argparse
+import importlib.util
 import os
 import re
 import struct
 import sys
 import tempfile
 from pathlib import Path
+
+_PLUGIN_SPEC = importlib.util.spec_from_file_location('plugin_name', Path(__file__).with_name('plugin-name.py'))
+PLUGIN_NAME = importlib.util.module_from_spec(_PLUGIN_SPEC)
+_PLUGIN_SPEC.loader.exec_module(PLUGIN_NAME)
 
 MARKER = re.compile(rb'piano-a830-uc-abi=(\d+)')
 PERFCTR_KC = re.compile(rb'piano-a830-perfctr=(\d+)')
@@ -96,12 +101,13 @@ def bridge_runtime(path):
 
 
 def header_versions(path):
-    text = Path(path).read_text()
-    enum = re.search(r'NativeAdrenoAbiVersion\s*=\s*(\d+)\s*,', text)
-    mark = re.search(r'"piano-a830-uc-abi=(\d+)"', text)
-    if not enum or not mark:
-        raise Unreadable(f'{path}: no NativeAdrenoAbiVersion enum or no piano-a830-uc-abi marker')
-    return int(enum.group(1)), int(mark.group(1))
+    try:
+        abi, _, _, marker = PLUGIN_NAME.definition(path)
+    except PLUGIN_NAME.DefinitionMismatch as error:
+        raise Refused(f'{path}: {error}') from error
+    except (OSError, ValueError) as error:
+        raise Unreadable(f'{path}: {error}') from error
+    return abi, int(marker.rsplit('=', 1)[1])
 
 
 def check(kc, dylib, exe=None, header=None, log=None, allow_old_bridge=False):
@@ -187,9 +193,54 @@ def bundle_files(bundle):
     return macos / 'libvulkan_freedreno.dylib', macos / 'NativeAdrenoMetal'
 
 
-def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False):
+def trust_hashes(path):
+    data = read(path)
+    try:
+        count, = struct.unpack_from('<I', data)
+        hashes = set()
+        for offset in struct.unpack_from(f'<{count}I', data, 4):
+            version, = struct.unpack_from('<I', data, offset)
+            if version != 2:
+                raise ValueError(f'version {version} trust module')
+            entries, = struct.unpack_from('<I', data, offset + 20)
+            hashes.update(data[offset + 24 + 24 * k:offset + 44 + 24 * k] for k in range(entries))
+        return hashes
+    except (struct.error, ValueError) as error:
+        raise Unreadable(f'{path}: not a version-2 trust cache: {error}') from error
+
+
+def check_bundle_name(kc_version, bundle):
+    expected = PLUGIN_NAME.name_for(kc_version) + '.bundle'
+    if Path(bundle).name != expected:
+        raise Refused(f'A830 PLUGIN NAME MISMATCH: the kernel collection speaks ABI v{kc_version} and names {expected}, '
+                      f'but the staged bundle is {Path(bundle).name}; IOGPU would not load it')
+
+
+def check_bundle_trust(bundle, trust_cache):
+    spec = importlib.util.spec_from_file_location('stage_soft_metal', Path(__file__).with_name('stage-soft-metal.py'))
+    stage = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(stage)
+    trusted = trust_hashes(trust_cache)
+    macos = Path(bundle) / 'Contents/MacOS'
+    for path in sorted(macos.iterdir()):
+        if not path.is_file():
+            continue
+        try:
+            cdhash = stage.cdhash(path)
+        except SystemExit as error:
+            raise Unreadable(str(error)) from error
+        if cdhash is not None and cdhash not in trusted:
+            raise Refused(f'A830 PLUGIN TRUST MISMATCH: {path} CDHash {cdhash.hex()} is absent from {trust_cache}; '
+                          'the named bundle would not be trusted on the new kernel')
+
+
+def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False, trust_cache=None):
     lines = []
     if bundle:
+        kc_v, _ = kc_version(kc)
+        check_bundle_name(kc_v, bundle)
+        if trust_cache:
+            check_bundle_trust(bundle, trust_cache)
         dylib, exe = bundle_files(bundle)
         direct = Path(bundle) / 'Contents/MacOS/libpiano_a830_direct.dylib'
         if not dylib.exists() and direct.exists():
@@ -254,7 +305,7 @@ def self_test(legacy_kc=None, legacy_nam=None):
         hdr.write_text('enum { NativeAdrenoAbiVersion = 3, };\nstatic const char m[] = "piano-a830-uc-abi=2";\n')
         kc, dylib, exe = synthetic(tmp, kc_marker=3, dylib_imm=3, bridge=3)
         expect('header enum and marker differ', 'REFUSE', lambda: check(kc, dylib, exe, hdr))
-        d = Path(tmp) / 'direct'
+        d = Path(tmp) / 'NativeAdrenoMetal6.bundle'
         (d / 'Contents/MacOS').mkdir(parents=True)
         (Path(tmp) / 'kc.bin').write_bytes(b'\0' * 64 + b'piano-a830-uc-abi=6\0')
         (d / 'Contents/MacOS/libpiano_a830_direct.dylib').write_bytes(b'\0' * 16 + b'piano-a830-uc-abi=6\0')
@@ -307,6 +358,7 @@ def main(argv=None):
     ap.add_argument('--exe')
     ap.add_argument('--header')
     ap.add_argument('--quiet', action='store_true')
+    ap.add_argument('--trust-cache', help='refuse when a staged bundle Mach-O CDHash is absent')
     ap.add_argument('--allow-old-bridge', action='store_true')
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--legacy-kc')
@@ -317,7 +369,7 @@ def main(argv=None):
     if not args.kc or not (args.nam or args.dylib):
         ap.error('--kc and one of --nam / --dylib are required')
     try:
-        version, _ = run(args.kc, args.nam, args.dylib, args.exe, args.header, args.quiet, args.allow_old_bridge)
+        version, _ = run(args.kc, args.nam, args.dylib, args.exe, args.header, args.quiet, args.allow_old_bridge, args.trust_cache)
     except Refused as error:
         print(f'check-gpu-abi-match: REFUSED: {error}', file=sys.stderr)
         return 1
