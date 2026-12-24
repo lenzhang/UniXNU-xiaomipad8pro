@@ -80,6 +80,19 @@ def definition(header, clang=None):
     return abi, plugin, plugin_class, marker
 
 
+def kc_definition(path):
+    """The selector published by a finished KC, tied to its one ABI marker."""
+    data = Path(path).read_bytes()
+    versions = {int(match) for match in re.findall(rb'piano-a830-uc-abi=(\d+)', data)}
+    if len(versions) != 1:
+        raise ValueError(f'{path}: expected one A830 ABI marker, found {sorted(versions)}')
+    abi = versions.pop()
+    plugin = name_for(abi)
+    if plugin.encode() not in data:
+        raise ValueError(f'{path}: ABI {abi} selects {plugin}, but the KC does not carry that MetalPluginName')
+    return abi, plugin, CLASS_NAME, f'piano-a830-uc-abi={abi}'
+
+
 def personality(document):
     try:
         return document['personalities']['AGXAccelerator']
@@ -111,7 +124,8 @@ def check_json(header, descriptor):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--header', required=True)
+    parser.add_argument('--header', help='NativeAdrenoABI.h of the tree being built')
+    parser.add_argument('--kc', help='finished KC whose MetalPluginName is checked')
     parser.add_argument('--name', action='store_true', help='print the bundle selector (default)')
     parser.add_argument('--bundle', action='store_true', help='print the bundle directory name')
     parser.add_argument('--class-name', action='store_true')
@@ -121,6 +135,10 @@ def main(argv=None):
     parser.add_argument('--out-root', help='replacement for @OUT@ in --json')
     parser.add_argument('--check-json', help='refuse a generated kext JSON that disagrees with the header')
     args = parser.parse_args(argv)
+    if bool(args.header) == bool(args.kc):
+        parser.error('give exactly one of --header or --kc')
+    if (args.json or args.check_json) and not args.header:
+        parser.error('--json and --check-json require --header')
     try:
         if args.json:
             if not args.out or not args.out_root:
@@ -129,7 +147,7 @@ def main(argv=None):
         elif args.check_json:
             _, value = check_json(args.header, args.check_json)
         else:
-            abi, plugin, plugin_class, _ = definition(args.header)
+            abi, plugin, plugin_class, _ = kc_definition(args.kc) if args.kc else definition(args.header)
             value = plugin_class if args.class_name else str(abi) if args.abi else plugin + '.bundle' if args.bundle else plugin
         print(value)
         return 0

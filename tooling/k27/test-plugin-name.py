@@ -94,6 +94,10 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
             self.assertIn(marker.encode(), executable.read_bytes())
             self.assertIn(name.encode(), kc.read_bytes())
             self.assertEqual(abi_check.run(kc, bundle, quiet=True)[0], abi)
+            self.assertEqual(plugin.kc_definition(kc)[:2], (6, 'NativeAdrenoMetal6'))
+            kc.write_bytes(b'NativeAdrenoMetal\0piano-a830-uc-abi=6\0')
+            with self.assertRaisesRegex(ValueError, 'does not carry'):
+                plugin.kc_definition(kc)
 
     def test_kernel_consumers_and_frameworks_probe(self):
         start = (ROOT / 'package/PianoA830/adreno830/Adreno830Start.cpp').read_text()

@@ -34,7 +34,6 @@ FAT_MAGICS = {b'\xca\xfe\xba\xbe': '>', b'\xbe\xba\xfe\xca': '<'}
 GPU_APP_BASE = '/private/var/ngpu/app-library/Frameworks'
 GPU_ADDONS = '/private/var/ngpu/addons'
 GPU_APP_POINT = '/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks'
-MARKER = re.compile(rb'piano-a830-uc-abi=(\d+)')
 SUM = re.compile(r'([0-9a-f]{64})  (.+)')
 
 
@@ -126,14 +125,7 @@ def trust_hashes(path):
 
 
 def bundle_rows(staging, kc):
-    data = Path(kc).read_bytes()
-    versions = {int(match) for match in MARKER.findall(data)}
-    if len(versions) != 1:
-        raise ValueError(f'{kc}: expected one A830 ABI marker, found {sorted(versions)}')
-    abi = versions.pop()
-    name = plugin_name.name_for(abi)
-    if name.encode() not in data:
-        raise ValueError(f'{kc}: ABI {abi} selects {name}, but the KC does not carry that MetalPluginName')
+    abi, name, _, _ = plugin_name.kc_definition(kc)
     bundle = name + '.bundle'
     base = f'{GPU_APP_BASE}/{bundle}'
     prefixes = (base + '/', f'{GPU_ADDONS}/{bundle}/')
