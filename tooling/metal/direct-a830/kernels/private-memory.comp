@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: MIT
+#version 450
+// Private arrays that stay in memory. Scalar words give single dword ldp/stp, which ir3 puts in the per-wave
+// layout. VECTOR words give multi dword accesses, which need the per-fiber layout. WORDS sets the item size.
+#ifdef VECTOR
+#define WORD uvec4
+#define FIRST(w) (w).x
+#else
+#define WORD uint
+#define FIRST(w) (w)
+#endif
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Data { uint data[]; };
+
+void main()
+{
+    WORD words[WORDS];
+    uint id = gl_GlobalInvocationID.x;
+    for (uint i = 0u; i < WORDS; ++i)
+        words[i] = WORD(data[(id + i) & 255u]);
+    uint at = data[id & 255u] % WORDS;
+    for (uint i = 0u; i < 64u; ++i) {
+        WORD next = words[at];
+        words[(at * 7u + i) % WORDS] = next + WORD(i);
+        at = (at + FIRST(next) + i) % WORDS;
+    }
+    data[id & 255u] = at;
+}
