@@ -273,8 +273,8 @@ static void testStatsFormat()
     s.notAdvancing = 1;
     s.noPort = 0;
     char line[512];
-    const int length = std::snprintf(line, sizeof line, kStatsFormat, 2, 500, 1, s.queries, s.masks, s.badMasks, s.stamped,
-                                     s.unstamped, s.held, s.packets, s.sendErrors, s.notAdvancing, s.noPort);
+    const int length = std::snprintf(line, sizeof line, GOP_FRAME_INFO_STATS_FORMAT, 2, 500, 1, s.queries, s.masks, s.badMasks,
+                                     s.stamped, s.unstamped, s.held, s.packets, s.sendErrors, s.notAdvancing, s.noPort);
     const char expected[] =
         "frame info: mode 2 phase 500 us send 1; since boot 6 schema queries, 3 masks (0 refused), 3600 swaps reported with "
         "their latch, 4 without one (not flipped or send 0: nothing sent; 2 latched while send 0), 3599 packets, 1 send errors, "

@@ -3831,7 +3831,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             const auto &f = fFrameInfoStats;
             if (f.stamped + f.unstamped + f.packets != fFrameInfoLogged) {
                 fFrameInfoLogged = f.stamped + f.unstamped + f.packets;
-                GOPLOG(gopframeinfo::kStatsFormat, fFrameInfoMode,
+                GOPLOG(GOP_FRAME_INFO_STATS_FORMAT, fFrameInfoMode,
                        __atomic_load_n(&fFrameInfoPhaseUs, __ATOMIC_ACQUIRE), __atomic_load_n(&fFrameInfoSend, __ATOMIC_ACQUIRE),
                        __atomic_load_n(&fFrameInfoStats.queries, __ATOMIC_RELAXED), f.masks, f.badMasks, f.stamped, f.unstamped,
                        f.held, f.packets, f.sendErrors, f.notAdvancing, f.noPort);

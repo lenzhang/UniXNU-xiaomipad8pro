@@ -142,9 +142,9 @@ struct Stats {
 
 // IOUserClient::sendAsyncResult64WithOptions masks the two flag bits in reference word 0 and silently sends nothing for zero.
 constexpr bool hasAsyncPort(uint64_t reference) { return (reference & ~uint64_t(3)) != 0; }
-inline constexpr char kStatsFormat[] =
-    "frame info: mode %u phase %d us send %u; since boot %llu schema queries, %llu masks (%llu refused), %llu swaps "
-    "reported with their latch, %llu without one (not flipped or send 0: nothing sent; %llu latched while send 0), "
-    "%llu packets, %llu send errors, %llu times that did not advance, %llu no port\n";
+#define GOP_FRAME_INFO_STATS_FORMAT \
+    "frame info: mode %u phase %d us send %u; since boot %llu schema queries, %llu masks (%llu refused), %llu swaps " \
+    "reported with their latch, %llu without one (not flipped or send 0: nothing sent; %llu latched while send 0), " \
+    "%llu packets, %llu send errors, %llu times that did not advance, %llu no port\n"
 
 }  // namespace gopframeinfo
