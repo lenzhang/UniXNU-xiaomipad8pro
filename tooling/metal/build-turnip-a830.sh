@@ -57,7 +57,7 @@ else
 fi
 ABI=$D/package/PianoA830/adreno830/NativeAdrenoABI.h
 abi_version() {   # the kernel interface's version: NativeAdrenoAbiVersion in a header is its one definition
-  sed -nE 's/^.*NativeAdrenoAbiVersion *= *([0-9]+) *,.*$/\1/p' "$1"
+  python3 "$D/tooling/k27/plugin-name.py" --header "$1" --abi
 }
 CHECKOUT_VERSION=
 [ ! -f "$ABI" ] || CHECKOUT_VERSION=$(abi_version "$ABI")
@@ -70,6 +70,7 @@ if [ -n "$ABI_OVERRIDE" ]; then
   require_digest "$(sha "$ABI")" "${PIANO_A830_ABI_SHA256:-$ABI_PIN}" PIANO_A830_ABI
 fi
 ABI_VERSION=$(abi_version "$ABI")
+BUNDLE_NAME=$(python3 "$D/tooling/k27/plugin-name.py" --header "$ABI" --bundle)
 [ -n "$ABI_VERSION" ] || { echo "$ABI names no NativeAdrenoAbiVersion" >&2; exit 1; }
 [ "$ABI_VERSION" = "${CHECKOUT_VERSION:-$ABI_VERSION}" ] || {
   echo "$ABI is ABI version $ABI_VERSION, this checkout's kernel speaks $CHECKOUT_VERSION" >&2; exit 1; }
@@ -322,7 +323,7 @@ if ! python3 "$D/tooling/metal/check-bundle-paths.py" "$EXE" "$TURNIP" --checkou
   exit 1
 fi
 # 7. The bundle: what the VM's had (Contents/Info.plist, MacOS/NativeAdrenoMetal, MacOS/libvulkan_freedreno.dylib).
-B=$O/NativeAdrenoMetal.bundle/Contents
+B=$O/$BUNDLE_NAME/Contents
 mkdir -p "$B/MacOS"
 put "$EXE" "$B/MacOS/NativeAdrenoMetal"
 put "$TURNIP" "$B/MacOS/libvulkan_freedreno.dylib"
@@ -343,4 +344,4 @@ for f in NativeAdrenoMetal libvulkan_freedreno.dylib; do
   echo "$f: $(codesign -dv --verbose=4 "$B/MacOS/$f" 2>&1 | sed -n 's/^CDHash=//p' | head -1) $(lipo -archs "$B/MacOS/$f") $(stat -f %z "$B/MacOS/$f") bytes"
 done
 grep -h 'frontend edit skipped' "$O/plugin/frontend-patch.log" || true
-echo "$O/NativeAdrenoMetal.bundle (Turnip on $(basename "$(dirname "$ABI")")/NativeAdrenoABI.h v$ABI_VERSION)"
+echo "$O/$BUNDLE_NAME (Turnip on $(basename "$(dirname "$ABI")")/NativeAdrenoABI.h v$ABI_VERSION)"

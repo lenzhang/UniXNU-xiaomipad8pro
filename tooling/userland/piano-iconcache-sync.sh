@@ -38,17 +38,21 @@ say() {
 
 # The installed driver binaries, one path per line.
 driver_files() {
-  for bundle in \
-    "$R/System/Library/Extensions/NativeAdrenoMetal.bundle" \
-    "$R/Library/GPUBundles/NativeAdrenoMetal.bundle" \
-    "$R/Library/Application Support/MetalDrivers/NativeAdrenoMetal.bundle" \
-    "$R/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle" \
-    "$R/private/var/ngpu/addons/NativeAdrenoMetal.bundle" \
-    "$R/private/var/piano/direct-pure/NativeAdrenoMetal.bundle"
-  do
-    for bin in NativeAdrenoMetal libpiano_a830_direct.dylib; do
-      f=$bundle/Contents/MacOS/$bin
-      [ -f "$f" ] && printf '%s\n' "$f"
+  # Step 93 carries both units: the running kernel loads only its own ABI's
+  # bundle, but either unit may be the one whose bytes just changed.
+  for name in NativeAdrenoMetal NativeAdrenoMetal6; do
+    for bundle in \
+      "$R/System/Library/Extensions/$name.bundle" \
+      "$R/Library/GPUBundles/$name.bundle" \
+      "$R/Library/Application Support/MetalDrivers/$name.bundle" \
+      "$R/private/var/ngpu/app-library/Frameworks/$name.bundle" \
+      "$R/private/var/ngpu/addons/$name.bundle" \
+      "$R/private/var/piano/direct-pure/$name.bundle"
+    do
+      for bin in NativeAdrenoMetal libpiano_a830_direct.dylib; do
+        f=$bundle/Contents/MacOS/$bin
+        [ -f "$f" ] && printf '%s\n' "$f"
+      done
     done
   done
   return 0

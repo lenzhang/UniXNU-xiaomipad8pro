@@ -1265,6 +1265,18 @@ def link_tests(tmp):
         check(code == 0, f'{tag}: app2: --check passes\n{out}')
         code, out = rig.run('--boot')
         check(code == 0 and 'link ->' not in out and 'changed:)' in out, f'{tag}: app2: a second run changes nothing\n{out}')
+        # Step 93's transition manifest carries the ABI-5 rollback unit and the new ABI-6 unit together.
+        rig_abi = Rig(tmp / (tag + '-abi5-abi6'), shell)
+        abi6 = stage.gpu_app2_layer('gpu-nativeadrenometal6', 'NativeAdrenoMetal6', files)
+        app6 = f'{stage.GPU_APP_LIBRARY}/{stage.GPU_APP_DIR}/NativeAdrenoMetal6.bundle'
+        stage.sync_tree(rig_abi.tmp / 'stage', stage.staging_tree({'staging': '/private/var/piano/userland'}, [*app2, *abi6]))
+        code, out = rig_abi.run('--live')
+        check(code == 0 and
+              rig_abi.root(f'{app}/Contents/MacOS/NativeAdrenoMetal').is_file() and
+              rig_abi.root(f'{app6}/Contents/MacOS/NativeAdrenoMetal').is_file(),
+              f'{tag}: app2: the ABI-5 and ABI-6 units coexist\n{out}')
+        code, out = rig_abi.run('--check')
+        check(code == 0, f'{tag}: app2: --check accepts both ABI-named units\n{out}')
         sh(['/bin/chmod', '-h', '0700', lk], check=True)
         inode = lk.lstat().st_ino
         code, out = rig.run('--check')

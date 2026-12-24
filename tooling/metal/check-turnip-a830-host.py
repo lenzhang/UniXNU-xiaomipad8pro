@@ -271,7 +271,9 @@ def main():
                    help='check patch 0017 packet recording and device policy with the staged Mesa')
     a = p.parse_args()
     check_patch_series()
-    library = (a.library or a.stage / 'NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib').resolve()
+    bundle_name = subprocess.check_output(['python3', str(D / 'tooling/k27/plugin-name.py'), '--header',
+                                           str(A830 / 'NativeAdrenoABI.h'), '--bundle'], text=True).strip()
+    library = (a.library or a.stage / bundle_name / 'Contents/MacOS/libvulkan_freedreno.dylib').resolve()
     if not library.is_file():
         raise SystemExit(f'{library}: build it first (tooling/metal/build-turnip-a830.sh)')
     check_shader_cache(a.stage, library)

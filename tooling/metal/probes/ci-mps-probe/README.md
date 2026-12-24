@@ -112,7 +112,9 @@ case passes.
 `+[NSBundle bundleWithPath:]` followed by `principalClass` (the decoded IOGPU
 imports `_objc_msgSend$bundleWithPath:` at `0x1940ea800` and
 `_objc_msgSend$principalClass` at `0x1940ec6e0`). The redirect swizzles only
-that class method and only in a process with both variables below:
+that class method and only in a process with both variables below. The requested
+basename must equal the replacement bundle's basename, so an ABI-6 candidate
+redirects `NativeAdrenoMetal6.bundle` (not the ABI-5 prefix):
 
 ```sh
 DYLD_INSERT_LIBRARIES="$PWD/ci-mps-probe.redirect.dylib" \

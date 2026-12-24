@@ -211,8 +211,9 @@ if [ "$A830_METAL" = 1 ]; then
   # PIANO_A830_LOG=PREDICATE: the seed's boot job also prints the os_log errors and faults of the processes PREDICATE names
   # (stage-soft-metal.py --log-errors, as PIANO_SOFT_METAL_LOG): a WindowServer, Dock or Finder that aborts after the login says why
   # there (SkyLight, Core Animation, Metal), not on stderr. Off by default; a changed predicate is a new seed.
+  A830_BUNDLE=$(python3 tooling/k27/plugin-name.py --header package/PianoA830/adreno830/NativeAdrenoABI.h --bundle)
   STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
-             find "$METAL_OUT/NativeAdrenoMetal.bundle" -type f -exec shasum -a 256 {} + | LC_ALL=C sort; echo "tu-debug $A830_TU_DEBUG"
+             find "$METAL_OUT/$A830_BUNDLE" -type f -exec shasum -a 256 {} + | LC_ALL=C sort; echo "tu-debug $A830_TU_DEBUG"
              if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | shasum -a 256 | cut -c1-16)
   if [ "$(cat "$METAL_OUT/stage/stamp" 2>/dev/null)" != "$STAMP" ] || [ ! -f "$METAL_OUT/stage/scratch-data.img" ]; then
     FILES=()
@@ -221,7 +222,7 @@ if [ "$A830_METAL" = 1 ]; then
       FILES=(--file "$METAL_OUT/tu-debug":private/var/ngpu/debug/tu-debug)
     fi
     python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out "$METAL_OUT/stage" ${PIANO_A830_LOG:+--log-errors "$PIANO_A830_LOG"} \
-      ${FILES[@]+"${FILES[@]}"} "$METAL_OUT/NativeAdrenoMetal.bundle" \
+      ${FILES[@]+"${FILES[@]}"} "$METAL_OUT/$A830_BUNDLE" \
       > out/k27/stage-turnip-a830.log 2>&1 || { tail -5 out/k27/stage-turnip-a830.log; exit 1; }
     echo "$STAMP" > "$METAL_OUT/stage/stamp"
   fi

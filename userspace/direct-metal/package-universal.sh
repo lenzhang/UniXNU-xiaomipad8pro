@@ -11,19 +11,23 @@ mkdir "$3"
 dst=$(cd "$3" && pwd)
 tmp=$(mktemp -d "$dst/.link.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-bundle="$dst/NativeAdrenoMetal.bundle"
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+header="$2/work/piano/package/PianoA830/adreno830/NativeAdrenoABI.h"
+[ -f "$header" ] || header="$repo/package/PianoA830/adreno830/NativeAdrenoABI.h"
+bundle_name=$(python3 "$repo/tooling/k27/plugin-name.py" --header "$header" --bundle)
+bundle="$dst/$bundle_name"
 mac="$bundle/Contents/MacOS"
 mkdir -p "$mac"
-cp "$2/NativeAdrenoMetal.bundle/Contents/Info.plist" "$bundle/Contents/"
-cp -R "$2/NativeAdrenoMetal.bundle/Contents/Resources" "$bundle/Contents/"
-diff -qr "$1/NativeAdrenoMetal.bundle/Contents/Resources" "$bundle/Contents/Resources"
+cp "$2/$bundle_name/Contents/Info.plist" "$bundle/Contents/"
+cp -R "$2/$bundle_name/Contents/Resources" "$bundle/Contents/"
+diff -qr "$1/$bundle_name/Contents/Resources" "$bundle/Contents/Resources"
 for arch in arm64 arm64e; do
     dir=$1
     if [ "$arch" = arm64e ]; then dir=$2; fi
     objects="$dir/build/plugin"
     slice="$tmp/$arch"
     mkdir "$slice"
-    cp "$dir/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib" "$slice/"
+    cp "$dir/$bundle_name/Contents/MacOS/libpiano_a830_direct.dylib" "$slice/"
     flags=(-target "$arch-apple-macos14.0" -Wl,-dead_strip,-S
            -framework Foundation -framework Metal -framework IOSurface -framework IOKit
            -framework CoreFoundation -F "$dir/work/piano/package/NativeSoftMetal/frameworks"

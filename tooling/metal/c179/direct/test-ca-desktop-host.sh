@@ -27,6 +27,7 @@ set -uo pipefail
 export PATH="$PATH:/opt/homebrew/bin"
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
+bundle_name=$(python3 "$root/tooling/k27/plugin-name.py" --header "$root/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
 if [ "$#" -eq 0 ]; then
     has_ca_build() {
         local cand=$1
@@ -63,9 +64,9 @@ if [ "$#" -eq 0 ]; then
     build_arch=$(xcrun lipo -archs "$build_lib") || exit 1
     if [ -n "${DIRECT_BUNDLE:-}" ]; then
         bundle=$(cd "$DIRECT_BUNDLE" && pwd) || exit 1
-    elif [ -f "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib" ] &&
-         [ "$(xcrun lipo -archs "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib")" = "$build_arch" ]; then
-        bundle=$(cd "$root/out/metal-unified/pure-direct/NativeAdrenoMetal.bundle" && pwd) || exit 1
+    elif [ -f "$root/out/metal-unified/pure-direct/$bundle_name/Contents/MacOS/libpiano_a830_direct.dylib" ] &&
+         [ "$(xcrun lipo -archs "$root/out/metal-unified/pure-direct/$bundle_name/Contents/MacOS/libpiano_a830_direct.dylib")" = "$build_arch" ]; then
+        bundle=$(cd "$root/out/metal-unified/pure-direct/$bundle_name" && pwd) || exit 1
     else
         inputs="$root/tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs"
         stage="$out/pure-direct"
@@ -77,7 +78,8 @@ if [ "$#" -eq 0 ]; then
             echo "CA-DESKTOP FAIL build: pure-direct bundle relink"
             exit 1
         }
-        bundle="$stage/NativeAdrenoMetal.bundle"
+        relinked_bundle_name=$(python3 "$root/tooling/k27/plugin-name.py" --header "$inputs/piano/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
+        bundle="$stage/$relinked_bundle_name"
     fi
 elif [ "$#" -lt 3 ]; then
     echo "usage: $0 BUNDLE DIRECT-A830-BUILD OUTPUT-DIR [VARIANT ...]" >&2

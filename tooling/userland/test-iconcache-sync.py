@@ -124,6 +124,24 @@ class IconCacheSyncTests(unittest.TestCase):
             self.assertStaged(dest, source, data)
             self.assertIsNone(f['cdhash'])
 
+    def test_fingerprint_includes_both_transition_bundles(self):
+        with tempfile.TemporaryDirectory(prefix='iconcache-abi-') as tmp:
+            root = Path(tmp)
+            env = dict(PATH='/usr/bin:/bin', PIANO_USERLAND_ROOT=str(root))
+            def fingerprint():
+                result = subprocess.run(['/bin/sh', str(SCRIPT), '--status'], env=env,
+                                        capture_output=True, text=True, check=True)
+                return result.stdout.split('driver=', 1)[1].split(' ', 1)[0]
+            self.assertEqual(fingerprint(), 'none')
+            for name, payload in (('NativeAdrenoMetal', b'abi5'), ('NativeAdrenoMetal6', b'abi6')):
+                macos = root / f'private/var/ngpu/app-library/Frameworks/{name}.bundle/Contents/MacOS'
+                macos.mkdir(parents=True)
+                (macos / 'NativeAdrenoMetal').write_bytes(payload)
+                self.assertNotEqual(fingerprint(), 'none')
+            before = fingerprint()
+            (macos / 'libpiano_a830_direct.dylib').write_bytes(b'abi6-backend')
+            self.assertNotEqual(fingerprint(), before)
+
     def test_driver_fingerprint_purges_poisoned_caches_once_per_driver_change(self):
         with tempfile.TemporaryDirectory(prefix='iconcache-run-') as td:
             tmp = Path(td)

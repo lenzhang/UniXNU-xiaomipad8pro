@@ -7,6 +7,7 @@ import base64
 import gzip
 import hashlib
 import json
+import re
 import runpy
 import subprocess
 import tempfile
@@ -20,7 +21,7 @@ BOOT = "C3EA3175-391C-4A9B-9952-07159ED6758F"
 OTHER_BOOT = "0D0D0D0D-391C-4A9B-9952-07159ED6758F"
 MARK = "piano-ws-direct-gate mark 0123456789ab"
 T0 = 1797300000   # window start (epoch)
-CRYPTEX = "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS"
+CRYPTEX = "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/" + G["BUNDLE"] + "/Contents/MacOS"
 
 
 def stamp(epoch):
@@ -186,6 +187,18 @@ class Patterns(unittest.TestCase):
                                 capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr[-400:])
         self.assertIn('"finished"', result.stdout)
+
+    def test_abi6_bundle_anchor_does_not_accept_abi5(self):
+        self.assertEqual(G["BUNDLE"], "NativeAdrenoMetal6.bundle")
+        good = "/System/Library/Extensions/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal"
+        old = "/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal"
+        other = "/System/Library/Extensions/NativeAdrenoMetal60.bundle/Contents/MacOS/NativeAdrenoMetal"
+        self.assertEqual(G["on_direct"]([("0123456789abcdef", good),
+                                         ("0123456789abcdef", "/System/Library/Extensions/NativeAdrenoMetal6.bundle/Contents/MacOS/libpiano_a830_direct.dylib")]),
+                         (True, ""))
+        self.assertFalse(G["MAPPED"].search(old))
+        self.assertFalse(G["MAPPED"].search(other))
+        self.assertIn(re.escape(G["BUNDLE"]) + "/Contents/MacOS/", G["PROBE"])
 
     def test_units(self):
         self.assertEqual(G["etime_seconds"]("2-00:00:01"), 172801)

@@ -37,6 +37,10 @@ with tempfile.TemporaryDirectory(dir=out) as folder:
     root = Path(folder)
     subprocess.run([here / 'prepare.sh', root / 'src'], check=True)
     c179 = root / 'src/tooling/metal/c179'
+    bundle_name = subprocess.check_output(
+        ['python3', str(root / 'src/tooling/k27/plugin-name.py'), '--header',
+         str(args.prepared / 'work/piano/package/PianoA830/adreno830/NativeAdrenoABI.h'), '--bundle'],
+        text=True).strip()
     commands = c179 / 'direct/DirectCommands.inc'
     original = commands.read_text()
     for name, old, new, error in [('control', None, None, None), *mutations]:
@@ -53,7 +57,7 @@ with tempfile.TemporaryDirectory(dir=out) as folder:
                        env=env, check=True, stdout=subprocess.DEVNULL)
         scenarios = [name] if old else [m[0] for m in mutations]
         result = subprocess.run(['bash', c179 / 'direct/test-bundle-host.sh',
-                                 dest / 'NativeAdrenoMetal.bundle', args.build, dest / 'host',
+                                 dest / bundle_name, args.build, dest / 'host',
                                  *('adaptive-' + case for case in scenarios)],
                                 env=env, text=True, capture_output=True, timeout=45)
         if not old:

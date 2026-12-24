@@ -943,7 +943,9 @@ int main(int argc, char *argv[])
                 fprintf(stderr, "PIANO_NAM_REDIRECT_BUNDLE is required\n");
                 return 2;
             }
-            NSBundle* bundle = [NSBundle bundleWithPath:@"/System/Library/Extensions/NativeAdrenoMetal.bundle"];
+            NSString* requested = [NSString stringWithFormat:@"/System/Library/Extensions/%@",
+                                   @(expected).lastPathComponent];
+            NSBundle* bundle = [NSBundle bundleWithPath:requested];
             NSString* executable = bundle.executablePath;
             printf("redirect bundle=%s executable=%s\n", bundle.bundlePath.fileSystemRepresentation,
                    executable.fileSystemRepresentation);

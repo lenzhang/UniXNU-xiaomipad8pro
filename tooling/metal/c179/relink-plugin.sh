@@ -37,6 +37,7 @@ case "$ARCH" in arm64|arm64e) ;; *) usage ;; esac
 SANITIZE=${PIANO_BUNDLE_SANITIZE:-none}
 case "$SANITIZE" in none|address|address,undefined|thread) ;; *) usage ;; esac
 D=$S/work/piano
+BUNDLE_NAME=$(python3 "$REPO/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" --bundle)
 P=$D/tooling/metal/turnip-a830
 U=$S/work/frontend
 O=$S/build
@@ -47,13 +48,13 @@ INSTALLED=0
 if [ "$RELEASE" = installed-direct ]; then INSTALLED=1; fi
 DIRECT_LINK=()
 if [ -n "$DIRECT_INPUT" ]; then
-  FINAL_BUNDLE=$S/NativeAdrenoMetal.bundle
+  FINAL_BUNDLE=$S/$BUNDLE_NAME
   [ ! -e "$FINAL_BUNDLE" ] || { echo "output already exists: $FINAL_BUNDLE" >&2; exit 1; }
   xcrun lipo -verify_arch "$ARCH" "$DIRECT_INPUT"
   if [ -n "$ICD_INPUT" ]; then xcrun lipo -verify_arch "$ARCH" "$ICD_INPUT"; fi
   BUNDLE_STAGE=$(mktemp -d "$S/.native-bundle.XXXXXXXX")
   trap 'rm -rf "$BUNDLE_STAGE"' EXIT
-  BUNDLE=$BUNDLE_STAGE/NativeAdrenoMetal.bundle
+  BUNDLE=$BUNDLE_STAGE/$BUNDLE_NAME
   EXE=$BUNDLE/Contents/MacOS/NativeAdrenoMetal
   mkdir -p "$BUNDLE/Contents/MacOS"
   direct_library=$BUNDLE/Contents/MacOS/libpiano_a830_direct.dylib

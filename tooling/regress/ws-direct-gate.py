@@ -48,6 +48,11 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+_plugin_spec = importlib.util.spec_from_file_location("plugin_name", ROOT / "tooling/k27/plugin-name.py")
+plugin_name = importlib.util.module_from_spec(_plugin_spec)
+_plugin_spec.loader.exec_module(plugin_name)
+BUNDLE = plugin_name.definition(ROOT / "package/PianoA830/adreno830/NativeAdrenoABI.h")[1] + ".bundle"
 
 # (name, process the event must come from or None for any, (subsystem, category) or None, substring of the message).
 # Apps render Core Animation through Direct too: all but the SkyLight completion line count in every process.
@@ -86,7 +91,7 @@ MAX_WINDOW_S = 900
 SPINNER_MAX_PCT = 10.0
 TRANSFER_CAP = 20000   # ndjson lines sent whole; beyond it the tablet counts and the head gives the samples
 ETIME = re.compile(r"^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$")
-MAPPED = re.compile(r"/NativeAdrenoMetal\.bundle/Contents/MacOS/(NativeAdrenoMetal|libpiano_a830_direct\.dylib|libvulkan_freedreno\.dylib)$")
+MAPPED = re.compile(r"/" + re.escape(BUNDLE) + r"/Contents/MacOS/(NativeAdrenoMetal|libpiano_a830_direct\.dylib|libvulkan_freedreno\.dylib)$")
 RESIDENCY = re.compile(r"\b(imports|import-bytes|window)=(\d+)")
 
 
@@ -295,7 +300,7 @@ PROBE = ('cu=$(stat -f %Su /dev/console); echo "console=$cu"; echo "now=$(date +
          '[ -n "$w" ] && echo "ws_etime=$(ps -o etime= -p "$w" | tr -d " ")"; '
          'echo "ws_runs=$(launchctl print system/com.apple.WindowServer 2>/dev/null | sed -n "s/^[[:space:]]*runs = //p" | head -n 1)"; '
          '[ -n "$w" ] && { echo "lsof_rc=$(lsof -p "$w" -Fn > /private/var/tmp/' + TAG + '.lsof 2>/dev/null; echo $?)"; '
-         'sed -n "s/^n//p" /private/var/tmp/' + TAG + '.lsof | grep -E "NativeAdrenoMetal.bundle/Contents/MacOS/" | sort -u | '
+         'sed -n "s/^n//p" /private/var/tmp/' + TAG + '.lsof | grep -E "' + re.escape(BUNDLE) + '/Contents/MacOS/" | sort -u | '
          'while IFS= read -r f; do echo "map: $(shasum -a 256 "$f" 2>/dev/null | cut -c1-16) $f"; done; '
          'rm -f /private/var/tmp/' + TAG + '.lsof; }; '
          'echo "ws_res=$(sysctl -n machdep.piano_gpu_refusals 2>/dev/null | grep -m 1 "name=WindowServer")"; '

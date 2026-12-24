@@ -9,9 +9,9 @@ static id (*pianoOriginalBundleWithPath)(id, SEL, NSString*);
 static id pianoRedirectBundleWithPath(id self, SEL selector, NSString* path)
 {
     const char* replacement = getenv("PIANO_NAM_REDIRECT_BUNDLE");
-    if (replacement && *replacement && [path.lastPathComponent isEqual:@"NativeAdrenoMetal.bundle"]) {
+    if (replacement && *replacement) {
         NSString* redirected = @(replacement);
-        if (![path isEqual:redirected]) {
+        if ([path.lastPathComponent isEqual:redirected.lastPathComponent] && ![path isEqual:redirected]) {
             fprintf(stderr, "piano-nam-redirect: %s -> %s\n", path.fileSystemRepresentation, replacement);
             return pianoOriginalBundleWithPath(self, selector, redirected);
         }

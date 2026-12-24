@@ -30,7 +30,7 @@ staging = "/private/var/piano/userland"
 # `stage.py --live DIR --carry <copy of /private/var/piano/userland>` (docs/userland.md section 7). --live refuses to build
 # without --carry (or an explicit --no-carry), so a routine update never prunes them. A unit built by the plan with the same
 # name (PIANO_CAMERA_PACKAGE's piano-camera-apps, a --gpu-bundle or --hal-bundle unit) replaces the carried rows.
-addons = ["gpu-nativeadrenometal", "piano-camera-apps", "audio-pianomicns", "piano-v131-diagnostics",
+addons = ["gpu-nativeadrenometal", "gpu-nativeadrenometal6", "piano-camera-apps", "audio-pianomicns", "piano-v131-diagnostics",
           "piano-bluetooth-path1"]   # the last: PIANO_BT_RUNTIME rebuilds it, else carried
 
 # Explicit opt-in for already verified B-TC code under this worktree's out/.
@@ -812,7 +812,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-iconcache-sync"
-about = "GPU-driver-keyed invalidation for persistent IconServices and Dock icon caches: hashes the installed NativeAdrenoMetal / libpiano_a830_direct binaries once per boot (LaunchOnlyOnce) against /private/var/db/piano-userland/iconcache-sync/driver.sha256; unchanged driver touches nothing, while a driver upgrade clears poisoned /Library/Caches/com.apple.iconservices.store and per-user IconServices/Dock caches and kickstarts loaded cache holders; kill switch iconcache-sync/off"
+about = "GPU-driver-keyed invalidation for persistent IconServices and Dock icon caches: hashes every installed ABI-named NativeAdrenoMetal / libpiano_a830_direct binary once per boot (LaunchOnlyOnce) against /private/var/db/piano-userland/iconcache-sync/driver.sha256; unchanged driver touches nothing, while a driver upgrade clears poisoned /Library/Caches/com.apple.iconservices.store and per-user IconServices/Dock caches and kickstarts loaded cache holders; kill switch iconcache-sync/off"
 default_on = true
 
 [[unit.file]]
