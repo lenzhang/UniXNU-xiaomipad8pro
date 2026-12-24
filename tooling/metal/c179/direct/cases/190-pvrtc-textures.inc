@@ -7,6 +7,7 @@
 static void dm190(id<MTLDevice> device, char** argv)
 {
     using namespace dm188Fixture;
+    require([[(id)device valueForKey:@"supportsPVRTC"] boolValue], "dm190 device answer");
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     auto* pipelineDesc = [MTLRenderPipelineDescriptor new];
