@@ -78,6 +78,15 @@ def main():
             assert 'tooling/k27/build-native-piano-dwc3.sh|' in pattern, pattern
             assert 'tooling/k27/run-a830-host-tests.py|' in pattern, pattern
 
+            # Step 93 merges 9 / 10: the descriptor-rendering builders and the PianoKeyboard cover binding pass both gates.
+            step93 = ['tooling/k27/build-gfx-test-images.sh', 'tooling/k27/build-native-piano-ir.sh',
+                      'tooling/k27/build-native-soft-gpu.sh', 'tooling/k27/build-native-piano-keyboard.sh',
+                      'tooling/k27/kext/PianoKeyboard.json', 'tooling/k27/check-cover-trackpad-class.py']
+            merged = commit(repo, {name: 'x\n' for name in [*step93, 'package/PianoKeyboard/tests/cover_mt_host.cpp']}, 'step 93')
+            assert set(step93) <= set(clone.check_diff(repo, merged))
+            pattern = clone.transformed(OLD_PATTERN)
+            assert all(name + '|' in pattern for name in [*step93, 'package/PianoKeyboard/*']), pattern
+
             # A path outside the scope is still refused even with a rebuilt kernel.
             other = commit(repo, {'tooling/k27/unrelated-tool.py': '#\n'}, 'unrelated')
             try:
