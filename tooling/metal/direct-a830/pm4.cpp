@@ -455,7 +455,8 @@ RootTable pack_roots(const Dispatch& d)
 
 // Keep the fixed UBO prefix (including the sink) at its original offsets.
 // A dynamically sized directory follows it only for indirect residency.
-void append_resident_ranges(RootTable& table, std::vector<GpuRange>& ranges, std::byte* tail)
+void append_resident_ranges(RootTable& table, std::vector<GpuRange>& ranges, std::vector<RecordsRange> records,
+                            std::byte* tail)
 {
     auto& sink = table.entries[1];
     for (size_t i = 0; i < sink[2]; ++i) {
@@ -473,12 +474,20 @@ void append_resident_ranges(RootTable& table, std::vector<GpuRange>& ranges, std
             ranges[count++] = range;
         }
     }
+    // Every records address is above every GPU address, and one records range never joins another.
+    std::ranges::sort(records, {}, &RecordsRange::guest);
+    const auto same = std::ranges::unique(records, {}, &RecordsRange::guest);
+    records.erase(same.begin(), same.end());
     sink[1] = sizeof(RootTable) / sizeof(RootTable::Entry);
-    sink[2] = count;
+    sink[2] = count + records.size();
     for (size_t i = 0; i < count; ++i) {
         const auto range = ranges[i];
         const RootTable::Entry entry{range.address, range.address, range.bytes, 0};
         std::memcpy(tail + i * sizeof(entry), &entry, sizeof(entry));
+    }
+    for (size_t i = 0; i < records.size(); ++i) {
+        const RootTable::Entry entry{records[i].range.address, records[i].guest, records[i].range.bytes, 0};
+        std::memcpy(tail + (count + i) * sizeof(entry), &entry, sizeof(entry));
     }
 }
 

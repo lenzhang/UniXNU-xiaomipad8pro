@@ -3,18 +3,120 @@
 #include "DirectICBRecord.inc"
 static_assert(directICBBufferSlots == native::buffer_slots);
 
-// Command handles retain the ICB and index so they follow resets and copies.
+// What a command keeps beside its record: the objects the CPU's setters named, which the record names by address or
+// ID, and the render states only the CPU can set.
 struct DirectICBResources {
     id pipeline;
     id<MTLDepthStencilState> depth;
     NAMDirectBuffer* indices;
     std::vector<NAMDirectBuffer*> buffers[2];
+    uint32_t cull, winding, fill, clip;
+    float bias, scale, clamp;
     NSString* error;
 };
 
 struct DirectICBEntry {
     DirectICBRecord record;
     DirectICBResources resources;
+};
+
+// The buffer covering a whole heap, whose shader addresses can point anywhere in it (DirectDevice.inc).
+static NAMDirectBuffer* directHeapBuffer(id<MTLHeap> heap);
+
+// Pipelines whose resource ID was asked for: a shader sets one in a command by the ID.
+static NSMapTable<NSNumber*, id>* directIdentifiedPipelines()
+{
+    static NSMapTable* pipelines = [NSMapTable strongToWeakObjectsMapTable];
+    return pipelines;
+}
+static MTLResourceID directPipelineID(NAMDirectObject* pipeline)
+{
+    const uint64_t identity = [pipeline globalTraceObjectID];
+    auto* pipelines = directIdentifiedPipelines();
+    @synchronized(pipelines) { [pipelines setObject:pipeline forKey:@(identity)]; }
+    return {identity};
+}
+
+@interface NAMDirectCommandBuffer (IndirectStorage)
+- (NSSet*)reachableStorage;
+@end
+
+// Finds the objects a shader named in a record. Metal has the program make them resident for the encoder that
+// executes the commands (useResource, useHeap); what the command buffer holds or its residency sets name is
+// resident for it too.
+class DirectICBResolver {
+public:
+    DirectICBResolver(NSSet* declared, NAMDirectCommandBuffer* commands) : declared_(declared), commands_(commands) {}
+
+    NAMDirectBuffer* buffer(uint64_t address, NAMDirectBuffer* owner, NSUInteger& offset)
+    {
+        offset = 0;
+        if (!address)
+            return nil;
+        if (owner && covers({owner.gpuAddress, owner.length, owner}, address, offset))
+            return owner;
+        for (; stage_ <= 2; ++stage_) {
+            if (auto* found = find(address, offset))
+                return found;
+            if (stage_ == 0)
+                add(declared_);
+            else if (stage_ == 1)
+                add([commands_ reachableStorage]);
+        }
+        --stage_;
+        throw std::invalid_argument("an indirect command names a buffer that is not resident for its encoder");
+    }
+    id pipeline(uint64_t identity, id owner, Class type)
+    {
+        if (!identity || (owner && [owner globalTraceObjectID] == identity))
+            return owner;
+        auto* pipelines = directIdentifiedPipelines();
+        id found = nil;
+        @synchronized(pipelines) { found = [pipelines objectForKey:@(identity)]; }
+        if (![found isKindOfClass:type])
+            throw std::invalid_argument("an indirect command names an unknown pipeline state");
+        return found;
+    }
+
+private:
+    struct Storage {
+        uint64_t address, length;
+        NAMDirectBuffer* buffer;
+    };
+    static bool covers(const Storage& storage, uint64_t address, NSUInteger& offset)
+    {
+        offset = NSUInteger(address - storage.address);
+        return address >= storage.address && offset < storage.length;
+    }
+    NAMDirectBuffer* find(uint64_t address, NSUInteger& offset)
+    {
+        if (last_ < storage_.size() && covers(storage_[last_], address, offset))
+            return storage_[last_].buffer;
+        auto at = std::ranges::upper_bound(storage_, address, {}, &Storage::address);
+        while (at != storage_.begin()) {
+            if (covers(*--at, address, offset)) {
+                last_ = size_t(at - storage_.begin());
+                return at->buffer;
+            }
+        }
+        return nil;
+    }
+    void add(NSSet* objects)
+    {
+        for (id object in objects) {
+            NAMDirectBuffer* buffer = [object isKindOfClass:NAMDirectBuffer.class] ? object
+                : [object conformsToProtocol:@protocol(MTLHeap)] ? directHeapBuffer(object) : nil;
+            if (buffer && buffer.gpuAddress)
+                storage_.push_back({buffer.gpuAddress, buffer.length, buffer});
+        }
+        std::ranges::sort(storage_, {}, &Storage::address);
+        last_ = 0;
+    }
+    NSSet* declared_;
+    NAMDirectCommandBuffer* commands_;
+    std::vector<Storage> storage_;
+    size_t last_ = 0;
+    int stage_ = 0;
 };
 
 template<class T>
@@ -44,6 +146,7 @@ static bool directICBRange(NSRange range, NSUInteger size)
 @interface NAMDirectIndirectCommandBuffer : NAMDirectResource <MTLIndirectCommandBuffer>
 @property(nonatomic,readonly) MTLIndirectCommandBufferDescriptor* descriptor;
 @property(nonatomic,readonly) NAMDirectBuffer* directCommandStorage;
+@property(nonatomic,readonly) uint64_t recordsAddress; // where a shader finds the storage
 @property(nonatomic,readonly) BOOL compute;
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLIndirectCommandBufferDescriptor*)descriptor
                          count:(NSUInteger)count options:(MTLResourceOptions)options;
@@ -51,11 +154,14 @@ static bool directICBRange(NSRange range, NSUInteger size)
 - (std::vector<DirectICBEntry>)snapshot:(NSRange)range;
 - (void)replaceAt:(NSUInteger)index entries:(std::vector<DirectICBEntry>&)entries;
 - (void)resetRange:(NSRange)range retired:(std::vector<DirectICBResources>&)retired;
+- (void)checkFault;
 @end
 
 @implementation NAMDirectIndirectCommandBuffer {
+    DirectICBHeader* _header;
     DirectICBRecord* _records;
     std::vector<DirectICBResources> _resources;
+    uint64_t _identity;
 }
 - (instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLIndirectCommandBufferDescriptor*)descriptor
                          count:(NSUInteger)count options:(MTLResourceOptions)options
@@ -67,18 +173,41 @@ static bool directICBRange(NSRange range, NSUInteger size)
     const auto compute = MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
     const auto render = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
     _compute = (types & compute) != 0;
-    if (!count || count > device.maxBufferLength / sizeof(DirectICBRecord) ||
+    if (!count || count > std::min<NSUInteger>(UINT32_MAX, (device.maxBufferLength - sizeof(DirectICBHeader)) / sizeof(DirectICBRecord)) ||
         !types || (types & ~(_compute ? compute : render)))
         return nil;
     self.device = device;
     self.resourceOptions = options;
-    _directCommandStorage = (NAMDirectBuffer*)[device newBufferWithLength:count * sizeof(DirectICBRecord) options:options];
+    const auto bytes = sizeof(DirectICBHeader) + count * sizeof(DirectICBRecord);
+    _directCommandStorage = (NAMDirectBuffer*)[device newBufferWithLength:(bytes + 15) & ~NSUInteger(15) options:options];
     if (!_directCommandStorage)
         return nil;
-    _records = static_cast<DirectICBRecord*>(piano_render_buffer_contents(_directCommandStorage->backing.get()));
-    if (!_records)
+    auto* storage = static_cast<std::byte*>(piano_render_buffer_contents(_directCommandStorage->backing.get()));
+    if (!storage)
         return nil;
-    std::uninitialized_value_construct_n(_records, count);
+    std::memset(storage, 0, bytes);
+    _header = reinterpret_cast<DirectICBHeader*>(storage);
+    _records = reinterpret_cast<DirectICBRecord*>(storage + sizeof(DirectICBHeader));
+    uint32_t policy = _compute ? directICBCompute : directICBRender;
+    if (types & MTLIndirectCommandTypeConcurrentDispatch) policy |= directICBGroups;
+    if (types & MTLIndirectCommandTypeConcurrentDispatchThreads) policy |= directICBThreads;
+    if (types & MTLIndirectCommandTypeDraw) policy |= directICBDraw;
+    if (types & MTLIndirectCommandTypeDrawIndexed) policy |= directICBDrawIndexed;
+    if (_descriptor.inheritPipelineState) policy |= directICBInheritPipeline;
+    if (_descriptor.inheritBuffers) policy |= directICBInheritBuffers;
+    if (@available(macOS 14, *))
+        if (_descriptor.supportDynamicAttributeStride) policy |= directICBDynamicStride;
+    const auto held = [](NSUInteger bindings) { return uint32_t(std::min<NSUInteger>(bindings, directICBBufferSlots)); };
+    *_header = {.capacity = uint32_t(count), .policy = policy,
+                .counts = _compute ? held(_descriptor.maxKernelBufferBindCount) |
+                                         held(_descriptor.maxKernelThreadgroupMemoryBindCount) << 24
+                                   : held(_descriptor.maxVertexBufferBindCount) << 8 |
+                                         held(_descriptor.maxFragmentBufferBindCount) << 16};
+    // Metal's IDs are small integers from 1 as well; records_address takes 31 bits of them.
+    static std::atomic<uint64_t> identities{0};
+    _identity = identities.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (_identity >> 31)
+        return nil;
     _resources.resize(count);
     return self;
 }
@@ -89,9 +218,15 @@ static bool directICBRange(NSRange range, NSUInteger size)
     (void)identity;
     return KERN_NOT_SUPPORTED; // The Direct allocation belongs to the creating task.
 }
-// Argument encoders can retain directCommandStorage and use this address.
-// GPU-authored resource IDs will need resolution against resident objects.
-- (MTLResourceID)gpuResourceID { return {_directCommandStorage.gpuAddress}; }
+- (MTLResourceID)gpuResourceID { return {_identity}; }
+- (uint64_t)recordsAddress { return directICBRecordsAddress(_identity); }
+- (DirectRange)directRange { return [_directCommandStorage directRange]; }
+// On the worker, after the shaders that encode commands have finished.
+- (void)checkFault
+{
+    if (std::exchange(_header->fault, 0))
+        throw std::invalid_argument("a shader encoded a command its indirect command buffer's descriptor does not allow");
+}
 - (id<MTLIndirectComputeCommand>)indirectComputeCommandAtIndex:(NSUInteger)index
 {
     if (!_compute || index >= self.size)
@@ -117,13 +252,7 @@ static bool directICBRange(NSRange range, NSUInteger size)
     DirectICBResources resources;
     @synchronized(self) {
         auto record = _records[index];
-        if (record.resetGeneration == record.commandGeneration) {
-            resources = _resources.at(index);
-        } else {
-            const auto generation = record.resetGeneration;
-            record = {};
-            record.resetGeneration = record.commandGeneration = generation;
-        }
+        resources = _resources.at(index);
         update(record, resources);
         _records[index] = record;
         std::swap(resources, _resources[index]);
@@ -136,15 +265,8 @@ static bool directICBRange(NSRange range, NSUInteger size)
     std::vector<DirectICBEntry> entries;
     entries.reserve(range.length);
     @synchronized(self) {
-        for (NSUInteger i = range.location; i < NSMaxRange(range); ++i) {
-            const auto& record = _records[i];
-            if (record.version != directICBLayoutVersion)
-                throw std::invalid_argument("invalid Direct indirect slot layout version");
-            if (record.resetGeneration == record.commandGeneration)
-                entries.push_back({record, _resources[i]});
-            else
-                entries.push_back({});
-        }
+        for (NSUInteger i = range.location; i < NSMaxRange(range); ++i)
+            entries.push_back({_records[i], _resources[i]});
     }
     return entries;
 }
@@ -154,10 +276,7 @@ static bool directICBRange(NSRange range, NSUInteger size)
         throw std::out_of_range("Direct indirect command copy exceeds destination");
     @synchronized(self) {
         for (auto& entry : entries) {
-            auto& record = _records[index];
-            const auto generation = record.resetGeneration + 1;
-            record = entry.record;
-            record.resetGeneration = record.commandGeneration = generation;
+            _records[index] = entry.record;
             std::swap(_resources[index++], entry.resources);
         }
     }
@@ -174,10 +293,7 @@ static bool directICBRange(NSRange range, NSUInteger size)
     retired.resize(range.length);
     @synchronized(self) {
         for (NSUInteger i = 0; i < range.length; ++i) {
-            auto& record = _records[range.location + i];
-            const auto generation = record.resetGeneration + 1;
-            record = {};
-            record.resetGeneration = record.commandGeneration = generation;
+            _records[range.location + i] = {};
             std::swap(retired[i], _resources[range.location + i]);
         }
     }
@@ -203,6 +319,13 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
     return NSMakeRange(range.location, range.length);
 }
 
+// Metal keeps the low 32 bits of each value.
+template <class... Values>
+static void directICBPut(uint32_t* words, Values... values)
+{
+    ((*words++ = uint32_t(values)), ...);
+}
+
 @implementation NAMDirectIndirectCommand
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)selector
 {
@@ -221,11 +344,14 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 - (void)clearBarrier { [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.barrier = 0; }]; }
 - (void)pipeline:(id)pipeline type:(Class)type
 {
-    [self edit:^(DirectICBRecord&, DirectICBResources& refs) {
-        if (![pipeline isKindOfClass:type] || [pipeline device] != self.owner.device)
+    [self edit:^(DirectICBRecord& r, DirectICBResources& refs) {
+        if (![pipeline isKindOfClass:type] || [pipeline device] != self.owner.device) {
             refs.error = @"foreign Direct indirect pipeline";
-        else
+        } else {
             refs.pipeline = pipeline;
+            r.pipeline = [pipeline globalTraceObjectID];
+            r.state = 0;
+        }
     }];
 }
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset stride:(NSUInteger)stride
@@ -245,9 +371,9 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
         if (slots.size() <= index)
             slots.resize(index + 1);
         slots[index] = (NAMDirectBuffer*)buffer;
-        r.offsets[stage][index] = buffer ? uint32_t(offset) : 0;
-        if (!stage)
-            r.strides[index] = uint32_t(stride);
+        // A vertex buffer follows the kernel's in the record, a fragment buffer the vertex's.
+        r.buffers[self.owner.compute ? 0 : stage + 1][index] = {buffer ? buffer.gpuAddress + offset : 0,
+                                                                 buffer ? uint64_t(stride) : 0};
     }];
 }
 @end
@@ -279,31 +405,29 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 - (void)setStageInRegion:(MTLRegion)region
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
-        r.stageIn = {{region.origin.x, region.origin.y, region.origin.z},
-                     {region.size.width, region.size.height, region.size.depth}};
+        directICBPut(r.arguments + 6, region.origin.x, region.origin.y, region.origin.z,
+                     region.size.width, region.size.height, region.size.depth);
     }];
 }
 - (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
-        r.imageWidth = width;
-        r.imageHeight = height;
+        r.imageblock[0] = uint16_t(width);
+        r.imageblock[1] = uint16_t(height);
     }];
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
-        r.type = MTLIndirectCommandTypeConcurrentDispatch;
-        r.grid = {grid.width, grid.height, grid.depth};
-        r.local = {local.width, local.height, local.depth};
+        r.action = DirectICBAction::groups;
+        directICBPut(r.arguments, grid.width, grid.height, grid.depth, local.width, local.height, local.depth);
     }];
 }
 - (void)concurrentDispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)local
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources&) {
-        r.type = MTLIndirectCommandTypeConcurrentDispatchThreads;
-        r.grid = {grid.width, grid.height, grid.depth};
-        r.local = {local.width, local.height, local.depth};
+        r.action = DirectICBAction::threads;
+        directICBPut(r.arguments, grid.width, grid.height, grid.depth, local.width, local.height, local.depth);
     }];
 }
 @end
@@ -324,27 +448,27 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 }
 - (void)setDepthBias:(float)bias slopeScale:(float)scale clamp:(float)clamp
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) {
-        r.bias = bias;
-        r.scale = scale;
-        r.clamp = clamp;
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) {
+        refs.bias = bias;
+        refs.scale = scale;
+        refs.clamp = clamp;
     }];
 }
 - (void)setCullMode:(MTLCullMode)mode
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.cull = mode; }];
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) { refs.cull = uint32_t(mode); }];
 }
 - (void)setDepthClipMode:(MTLDepthClipMode)mode
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.clip = mode; }];
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) { refs.clip = uint32_t(mode); }];
 }
 - (void)setFrontFacingWinding:(MTLWinding)winding
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.winding = winding; }];
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) { refs.winding = uint32_t(winding); }];
 }
 - (void)setTriangleFillMode:(MTLTriangleFillMode)mode
 {
-    [self edit:^(DirectICBRecord& r, DirectICBResources&) { r.fill = mode; }];
+    [self edit:^(DirectICBRecord&, DirectICBResources& refs) { refs.fill = uint32_t(mode); }];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -362,12 +486,8 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
 {
     [self edit:^(DirectICBRecord& r, DirectICBResources& refs) {
-        r.type = MTLIndirectCommandTypeDraw;
-        r.primitive = primitive;
-        r.start = start;
-        r.count = count;
-        r.instances = instances;
-        r.baseInstance = base;
+        r.action = DirectICBAction::draw;
+        directICBPut(r.arguments, primitive, start, count, instances, base);
         refs.indices = nil;
     }];
 }
@@ -383,14 +503,9 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
             refs.error = @"invalid Direct indirect index buffer";
             return;
         }
-        r.type = MTLIndirectCommandTypeDrawIndexed;
-        r.primitive = primitive;
-        r.indexType = type;
-        r.indexOffset = offset;
-        r.count = count;
-        r.instances = instances;
-        r.baseVertex = vertex;
-        r.baseInstance = base;
+        const uint64_t address = indices.gpuAddress + offset;
+        r.action = DirectICBAction::draw_indexed;
+        directICBPut(r.arguments, primitive, count, type, instances, address, address >> 32, vertex, base);
         refs.indices = (NAMDirectBuffer*)indices;
     }];
 }
@@ -400,6 +515,20 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 // encoders and the current prefix before it. Keep the original encoder live
 // for subsequent dispatches/blits, with its bindings and pipeline unchanged.
 @implementation NAMDirectCommandBuffer (IndirectCommands)
+- (NSSet*)reachableStorage
+{
+    auto* storage = [NSMutableSet set];
+    @synchronized(self) {
+        if (_residency)
+            [storage unionSet:_residency];
+        if (_heldReferences)
+            [storage addObjectsFromArray:_heldReferences];
+        for (NSSet* sets in @[_declaredResidencySets ?: NSSet.set, _queueResidencySets ?: NSSet.set])
+            for (id<MTLResidencySet> set in sets)
+                [storage addObjectsFromArray:set.allAllocations];
+    }
+    return storage;
+}
 - (void)checkIndirectScenes
 {
     // record: retains only the scene generations the selected pipelines use.
@@ -468,35 +597,41 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 }
 - (void)replayIndirectCommands:(NAMDirectIndirectCommandBuffer*)icb range:(NSRange)range
 {
+    [icb checkFault];
     const auto entries = [icb snapshot:range];
+    DirectICBResolver resolver(_indirectResources, self.commandBuffer);
     const bool previousReplay = std::exchange(_inReplay, true);
     for (const auto& entry : entries) {
         const auto& r = entry.record;
         const auto& refs = entry.resources;
         if (refs.error)
             throw std::invalid_argument(refs.error.UTF8String);
-        if (!r.type)
+        if (r.action == DirectICBAction::none)
             continue;
-        if (r.type != MTLIndirectCommandTypeConcurrentDispatch && r.type != MTLIndirectCommandTypeConcurrentDispatchThreads)
+        if (r.action != DirectICBAction::groups && r.action != DirectICBAction::threads)
             throw std::invalid_argument("invalid Direct indirect dispatch type");
         if (r.barrier) {
             gDirectDeviceState->replayBarrierDrains.fetch_add(1, std::memory_order_relaxed);
             [self drainIndirectDispatches];
         }
         if (!icb.descriptor.inheritPipelineState)
-            _pipeline = refs.pipeline;
+            _pipeline = resolver.pipeline(r.pipeline, refs.pipeline, NAMDirectComputePipeline.class);
         if (!icb.descriptor.inheritBuffers) {
             _buffers = {};
-            for (NSUInteger i = 0; i < refs.buffers[0].size(); ++i)
-                [self setBuffer:refs.buffers[0][i] offset:r.offsets[0][i] atIndex:i];
+            for (NSUInteger i = 0; i < directICBBufferSlots; ++i) {
+                if (!r.buffers[0][i].address)
+                    continue;
+                NSUInteger offset = 0;
+                auto* buffer = resolver.buffer(r.buffers[0][i].address, i < refs.buffers[0].size() ? refs.buffers[0][i] : nil, offset);
+                [self setBuffer:buffer offset:offset atIndex:i];
+            }
         }
         for (unsigned i = 0; i < _threadgroup.size(); ++i)
             _threadgroup[i] = r.threadgroup[i];
-        [self setImageblockWidth:r.imageWidth height:r.imageHeight];
-        [self record:MTLSizeMake(r.grid.width, r.grid.height, r.grid.depth)
-               local:MTLSizeMake(r.local.width, r.local.height, r.local.depth)
-             threads:r.type == MTLIndirectCommandTypeConcurrentDispatchThreads
-             indirect:nil offset:0];
+        [self setImageblockWidth:r.imageblock[0] height:r.imageblock[1]];
+        const auto* a = r.arguments;
+        [self record:MTLSizeMake(a[0], a[1], a[2]) local:MTLSizeMake(a[3], a[4], a[5])
+             threads:r.action == DirectICBAction::threads indirect:nil offset:0];
         // record: reports failures to the enclosing command buffer. Stop
         // the worker's task loop as well, including any following events.
         if (NSError* error = self.commandBuffer.error)
@@ -557,68 +692,73 @@ static NSRange directICBExecutionRange(id<MTLDevice> device, id<MTLBuffer> indir
 }
 @end
 
-// Take this snapshot on the worker at the position of the execute operation.
-// Each block owns one draw and its resources. The render lane supplies a live
-// replay encoder with the parent state and restores that state afterwards.
-using DirectIndirectDraw = void (^)(id<MTLRenderCommandEncoder>);
-
+// The draws of a range as calls on a render encoder. The render encoder's replay (DirectRender.inc) runs it on the
+// worker at the position of the execute call, with an encoder that records them, and restores its state afterwards.
 @implementation NAMDirectIndirectCommandBuffer (IndirectDraws)
-- (NSArray<DirectIndirectDraw>*)directDrawsInRange:(NSRange)range indirectBuffer:(id<MTLBuffer>)indirect
-                                           offset:(NSUInteger)offset
+- (void)recordDraws:(NSRange)range into:(id<MTLRenderCommandEncoder>)encoder declared:(NSSet*)declared
+           commands:(NAMDirectCommandBuffer*)commands
 {
     if (self.compute)
         throw std::invalid_argument("Direct compute ICB used for rendering");
-    if (indirect)
-        range = directICBExecutionRange(self.device, indirect, offset);
+    [self checkFault];
     auto* desc = self.descriptor;
-    auto* draws = [NSMutableArray<DirectIndirectDraw> array];
-    for (auto& item : [self snapshot:range]) {
-        if (item.resources.error)
-            throw std::invalid_argument(item.resources.error.UTF8String);
-        if (!item.record.type)
+    DirectICBResolver resolver(declared, commands);
+    std::array<uint32_t, 2> bound{UINT32_MAX, UINT32_MAX}; // slots a command before this one, or the encoder, set
+    for (const auto& entry : [self snapshot:range]) {
+        const auto& r = entry.record;
+        const auto& refs = entry.resources;
+        const auto* a = r.arguments;
+        if (refs.error)
+            throw std::invalid_argument(refs.error.UTF8String);
+        if (r.action == DirectICBAction::none)
             continue;
-        if ((item.record.type != MTLIndirectCommandTypeDraw && item.record.type != MTLIndirectCommandTypeDrawIndexed) ||
-            (!desc.inheritPipelineState && !item.resources.pipeline))
+        if ((r.action != DirectICBAction::draw && r.action != DirectICBAction::draw_indexed) ||
+            a[0] > MTLPrimitiveTypeTriangleStrip)
             throw std::invalid_argument("invalid Direct indirect draw");
-        // Capture a value, not a reference into the temporary snapshot.
-        auto entry = std::move(item);
-        [draws addObject:[^(id<MTLRenderCommandEncoder> encoder) {
-            const auto& r = entry.record;
-            const auto& refs = entry.resources;
-            if (r.barrier)
-                [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                    afterStages:MTLRenderStageVertex | MTLRenderStageFragment
-                    beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
-            if (!desc.inheritPipelineState)
-                [encoder setRenderPipelineState:refs.pipeline];
-            if (@available(macOS 26, *)) {
-                if (!desc.inheritDepthStencilState) [encoder setDepthStencilState:refs.depth];
-                if (!desc.inheritDepthBias) [encoder setDepthBias:r.bias slopeScale:r.scale clamp:r.clamp];
-                if (!desc.inheritDepthClipMode) [encoder setDepthClipMode:MTLDepthClipMode(r.clip)];
-                if (!desc.inheritCullMode) [encoder setCullMode:MTLCullMode(r.cull)];
-                if (!desc.inheritFrontFacingWinding) [encoder setFrontFacingWinding:MTLWinding(r.winding)];
-                if (!desc.inheritTriangleFillMode) [encoder setTriangleFillMode:MTLTriangleFillMode(r.fill)];
+        if (r.barrier)
+            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                afterStages:MTLRenderStageVertex | MTLRenderStageFragment
+                beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
+        if (!desc.inheritPipelineState) {
+            id pipeline = resolver.pipeline(r.pipeline, refs.pipeline, objc_getClass("NAMDirectRenderPipeline"));
+            if (!pipeline)
+                throw std::invalid_argument("a Direct indirect draw has no pipeline state");
+            [encoder setRenderPipelineState:pipeline];
+        }
+        if (@available(macOS 26, *)) {
+            if (!desc.inheritDepthStencilState) [encoder setDepthStencilState:refs.depth];
+            if (!desc.inheritDepthBias) [encoder setDepthBias:refs.bias slopeScale:refs.scale clamp:refs.clamp];
+            if (!desc.inheritDepthClipMode) [encoder setDepthClipMode:MTLDepthClipMode(refs.clip)];
+            if (!desc.inheritCullMode) [encoder setCullMode:MTLCullMode(refs.cull)];
+            if (!desc.inheritFrontFacingWinding) [encoder setFrontFacingWinding:MTLWinding(refs.winding)];
+            if (!desc.inheritTriangleFillMode) [encoder setTriangleFillMode:MTLTriangleFillMode(refs.fill)];
+        }
+        for (unsigned stage = 0; stage < 2 && !desc.inheritBuffers; ++stage) {
+            const auto previous = std::exchange(bound[stage], 0);
+            for (NSUInteger i = 0; i < directICBBufferSlots; ++i) {
+                const auto& slot = r.buffers[1 + stage][i];
+                NSUInteger offset = 0;
+                auto* buffer = resolver.buffer(slot.address, i < refs.buffers[stage].size() ? refs.buffers[stage][i] : nil, offset);
+                bound[stage] |= uint32_t(buffer != nil) << i;
+                if (!buffer && !(previous >> i & 1))
+                    continue;
+                if (stage)
+                    [encoder setFragmentBuffer:buffer offset:offset atIndex:i];
+                else if (buffer && desc.supportDynamicAttributeStride && slot.stride != UINT64_MAX)
+                    [encoder setVertexBuffer:buffer offset:offset attributeStride:slot.stride atIndex:i];
+                else
+                    [encoder setVertexBuffer:buffer offset:offset atIndex:i];
             }
-            if (!desc.inheritBuffers) {
-                for (NSUInteger i = 0; i < native::buffer_slots; ++i) {
-                    auto* vertex = i < refs.buffers[0].size() ? refs.buffers[0][i] : nil;
-                    auto* fragment = i < refs.buffers[1].size() ? refs.buffers[1][i] : nil;
-                    if (vertex && desc.supportDynamicAttributeStride && r.strides[i] != UINT32_MAX)
-                        [encoder setVertexBuffer:vertex offset:r.offsets[0][i] attributeStride:r.strides[i] atIndex:i];
-                    else
-                        [encoder setVertexBuffer:vertex offset:r.offsets[0][i] atIndex:i];
-                    [encoder setFragmentBuffer:fragment offset:r.offsets[1][i] atIndex:i];
-                }
-            }
-            if (r.type == MTLIndirectCommandTypeDrawIndexed)
-                [encoder drawIndexedPrimitives:MTLPrimitiveType(r.primitive) indexCount:r.count indexType:MTLIndexType(r.indexType)
-                    indexBuffer:refs.indices indexBufferOffset:r.indexOffset instanceCount:r.instances
-                    baseVertex:r.baseVertex baseInstance:r.baseInstance];
-            else
-                [encoder drawPrimitives:MTLPrimitiveType(r.primitive) vertexStart:r.start vertexCount:r.count
-                    instanceCount:r.instances baseInstance:r.baseInstance];
-        } copy]];
+        }
+        if (r.action == DirectICBAction::draw) {
+            [encoder drawPrimitives:MTLPrimitiveType(a[0]) vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]];
+            continue;
+        }
+        NSUInteger offset = 0;
+        auto* indices = resolver.buffer(uint64_t(a[5]) << 32 | a[4], refs.indices, offset);
+        [encoder drawIndexedPrimitives:MTLPrimitiveType(a[0]) indexCount:a[1] indexType:MTLIndexType(a[2])
+            indexBuffer:indices indexBufferOffset:offset instanceCount:a[3]
+            baseVertex:int32_t(a[6]) baseInstance:a[7]];
     }
-    return [draws copy];
 }
 @end

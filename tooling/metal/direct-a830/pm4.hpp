@@ -109,7 +109,12 @@ bool isam_range(GpuRange range, unsigned prefix_words = 0);
 bool isam_range(GpuRange range, const piano_direct_shader& shader, unsigned slot);
 IboTable pack_ibo_table(const Dispatch& dispatch);
 RootTable pack_roots(const Dispatch& dispatch);
-void append_resident_ranges(RootTable&, std::vector<GpuRange>&, std::byte*);
+// Records of an indirect command buffer, which a shader finds at `guest` and not at their GPU address.
+struct RecordsRange {
+    uint64_t guest;
+    GpuRange range;
+};
+void append_resident_ranges(RootTable&, std::vector<GpuRange>&, std::vector<RecordsRange>, std::byte*);
 std::vector<uint32_t> build_preamble();
 std::vector<uint32_t> build_dispatch(const Dispatch& dispatch);
 // Packed values from one ordinary direct CS launch in this primary IB.

@@ -341,10 +341,7 @@ void runIndirectRenderBarrierReplay(id<MTLDevice> device, id<MTLLibrary> lib)
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-    NSArray<HostIndirectDraw>* draws = [(id)icb directDrawsInRange:NSMakeRange(0, 2) indirectBuffer:nil offset:0];
-    require(draws.count == 2, "dm65 icb directDrawsInRange");
-    for (HostIndirectDraw draw in draws)
-        draw(enc);
+    [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
     [enc endEncoding];
     finish(cb);
 
