@@ -889,12 +889,15 @@ static id<MTLLibrary> capLibrary(NSString *body, NSString **err) {
   if (!lib) *err = e.localizedDescription ?: @"library";
   return lib;
 }
+static id<MTLComputePipelineState> capPipeline(id<MTLLibrary> lib, NSString *name, NSString **err) {
+  NSError *e = nil;
+  id<MTLComputePipelineState> ps = [D newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e];
+  if (!ps) *err = e.localizedDescription ?: @"compute pipeline";
+  return ps;
+}
 static id<MTLComputePipelineState> capKernel(NSString *body, NSString *name, NSString **err) {
   id<MTLLibrary> lib = capLibrary(body, err);
-  NSError *e = nil;
-  id<MTLComputePipelineState> ps = lib ? [D newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&e] : nil;
-  if (lib && !ps) *err = e.localizedDescription ?: @"compute pipeline";
-  return ps;
+  return lib ? capPipeline(lib, name, err) : nil;
 }
 static id<MTLRenderPipelineState> capRender(id<MTLLibrary> lib, NSString *vs, NSString *fs, void (^set)(MTLRenderPipelineDescriptor *), NSString **err) {
   MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -913,7 +916,139 @@ static id<MTLTexture> capTexture(MTLPixelFormat f, int w, int h, MTLTextureUsage
   d.storageMode = mode;
   return [D newTextureWithDescriptor:d];
 }
+// One row per colour format of Apple's pixel-format table: what the Apple2 / Apple3 columns say it can do. F filter, W write,
+// C colour target, M 4x MSAA, R resolve, B blend, T texture buffer (read and write). Each capability gives one or more float4 of the row.
+typedef struct { MTLPixelFormat f; const char *name, *type, *caps; float tol; } CapColorFmt;
+static const CapColorFmt CAP_COLOR_FMTS[] = {
+  {MTLPixelFormatA8Unorm, "a8unorm", "float", "FWCMRBT", 0.006f},          {MTLPixelFormatR8Unorm, "r8unorm", "float", "FWCMRBT", 0.006f},
+  {MTLPixelFormatR8Unorm_sRGB, "r8srgb", "float", "FWCMRB", 0.01f},        {MTLPixelFormatR8Snorm, "r8snorm", "float", "FWCMRBT", 0.012f},
+  {MTLPixelFormatR8Uint, "r8uint", "uint", "WCMT", 0},                     {MTLPixelFormatR8Sint, "r8sint", "int", "WCMT", 0},
+  {MTLPixelFormatR16Unorm, "r16unorm", "float", "FWCMRBT", 0.002f},        {MTLPixelFormatR16Snorm, "r16snorm", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatR16Uint, "r16uint", "uint", "WCMT", 0},                   {MTLPixelFormatR16Sint, "r16sint", "int", "WCMT", 0},
+  {MTLPixelFormatR16Float, "r16float", "float", "FWCMRBT", 0.002f},        {MTLPixelFormatRG8Unorm, "rg8unorm", "float", "FWCMRBT", 0.006f},
+  {MTLPixelFormatRG8Unorm_sRGB, "rg8srgb", "float", "FWCMRB", 0.01f},      {MTLPixelFormatRG8Snorm, "rg8snorm", "float", "FWCMRBT", 0.012f},
+  {MTLPixelFormatRG8Uint, "rg8uint", "uint", "WCMT", 0},                   {MTLPixelFormatRG8Sint, "rg8sint", "int", "WCMT", 0},
+  {MTLPixelFormatB5G6R5Unorm, "b5g6r5unorm", "float", "FCMRB", 0.034f},    {MTLPixelFormatA1BGR5Unorm, "a1bgr5unorm", "float", "FCMRB", 0.034f},
+  {MTLPixelFormatABGR4Unorm, "abgr4unorm", "float", "FCMRB", 0.068f},      {MTLPixelFormatBGR5A1Unorm, "bgr5a1unorm", "float", "FCMRB", 0.034f},
+  {MTLPixelFormatR32Uint, "r32uint", "uint", "WCT", 0},                    {MTLPixelFormatR32Sint, "r32sint", "int", "WCT", 0},
+  {MTLPixelFormatR32Float, "r32float", "float", "WCMBT", 0.001f},          {MTLPixelFormatRG16Unorm, "rg16unorm", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatRG16Snorm, "rg16snorm", "float", "FWCMRBT", 0.002f},      {MTLPixelFormatRG16Uint, "rg16uint", "uint", "WCMT", 0},
+  {MTLPixelFormatRG16Sint, "rg16sint", "int", "WCMT", 0},                  {MTLPixelFormatRG16Float, "rg16float", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatRGBA8Unorm, "rgba8unorm", "float", "FWCMRBT", 0.006f},    {MTLPixelFormatRGBA8Unorm_sRGB, "rgba8srgb", "float", "FWCMRB", 0.01f},
+  {MTLPixelFormatRGBA8Snorm, "rgba8snorm", "float", "FWCMRBT", 0.012f},    {MTLPixelFormatRGBA8Uint, "rgba8uint", "uint", "WCMT", 0},
+  {MTLPixelFormatRGBA8Sint, "rgba8sint", "int", "WCMT", 0},                {MTLPixelFormatBGRA8Unorm, "bgra8unorm", "float", "FWCMRB", 0.006f},
+  {MTLPixelFormatBGRA8Unorm_sRGB, "bgra8srgb", "float", "FWCMRB", 0.01f},  {MTLPixelFormatRGB10A2Unorm, "rgb10a2unorm", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatBGR10A2Unorm, "bgr10a2unorm", "float", "FWCMRB", 0.002f}, {MTLPixelFormatRGB10A2Uint, "rgb10a2uint", "uint", "WCMT", 0},
+  {MTLPixelFormatRG11B10Float, "rg11b10float", "float", "FWCMRBT", 0.02f}, {MTLPixelFormatRGB9E5Float, "rgb9e5float", "float", "FWCMRB", 0.02f},
+  {MTLPixelFormatRG32Uint, "rg32uint", "uint", "WCT", 0},                  {MTLPixelFormatRG32Sint, "rg32sint", "int", "WCT", 0},
+  {MTLPixelFormatRG32Float, "rg32float", "float", "WCBT", 0.001f},         {MTLPixelFormatRGBA16Unorm, "rgba16unorm", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatRGBA16Snorm, "rgba16snorm", "float", "FWCMRBT", 0.002f},  {MTLPixelFormatRGBA16Uint, "rgba16uint", "uint", "WCMT", 0},
+  {MTLPixelFormatRGBA16Sint, "rgba16sint", "int", "WCMT", 0},              {MTLPixelFormatRGBA16Float, "rgba16float", "float", "FWCMRBT", 0.002f},
+  {MTLPixelFormatRGBA32Uint, "rgba32uint", "uint", "WCT", 0},              {MTLPixelFormatRGBA32Sint, "rgba32sint", "int", "WCT", 0},
+  {MTLPixelFormatRGBA32Float, "rgba32float", "float", "WCBT", 0.001f},
+};
+static id<MTLTexture> capSamples(MTLPixelFormat f, int samples) {
+  MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:8 height:8 mipmapped:NO];
+  if (samples > 1) { d.textureType = MTLTextureType2DMultisample; d.sampleCount = samples; }
+  d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+  d.storageMode = MTLStorageModePrivate;
+  return [D newTextureWithDescriptor:d];
+}
+static NSString *capColorFormat(const CapColorFmt *F) {
+  const BOOL filter = strchr(F->caps, 'F') != NULL, write = strchr(F->caps, 'W') != NULL, msaa = strchr(F->caps, 'M') != NULL,
+             resolve = strchr(F->caps, 'R') != NULL, blend = strchr(F->caps, 'B') != NULL, texels = strchr(F->caps, 'T') != NULL;
+  const BOOL whole = strcmp(F->type, "float") != 0;
+  NSMutableString *body = [NSMutableString stringWithFormat:@"typedef vec<%s, 4> T;\nconstant T a = %s, b = %s;\n"
+      "fragment T a_fs() { return a; }\nstruct One { T c [[color(0)]]; uint m [[sample_mask]]; };\nfragment One one_fs() { return {a, 2}; }\nfragment T stripes_fs(float4 p [[position]]) { return int(p.x) & 1 ? b : a; }\n",
+      F->type, whole ? "T(3, 70, 7, 1)" : "T(0.25, 0.5, 0.625, 1)", whole ? "T(9, 5, 100, 2)" : "T(0.5, 0.25, 0.125, 0)"];
+  if (write) [body appendFormat:@"kernel void write_cs(texture2d<%s, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(p.x & 1 ? a : b, p); }\n", F->type];
+  if (texels) [body appendFormat:@"kernel void texels_cs(texture_buffer<%s, access::write> t [[texture(0)]], uint p [[thread_position_in_grid]]) { t.write(p & 1 ? a : b, p); }\n", F->type];
+  [body appendFormat:@"kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<%s> c [[texture(0)]]", F->type];
+  if (write) [body appendFormat:@", texture2d<%s> w [[texture(1)]]", F->type];
+  if (msaa) [body appendFormat:@", texture2d_ms<%s, access::read> m [[texture(2)]]", F->type];
+  if (resolve) [body appendFormat:@", texture2d<%s> r [[texture(3)]]", F->type];
+  if (blend) [body appendFormat:@", texture2d<%s> l [[texture(4)]]", F->type];
+  if (texels) [body appendFormat:@", texture_buffer<%s> x [[texture(5)]]", F->type];
+  [body appendString:@") {\n  for (uint i = 0; i < 16; ++i) o[i] = -1;\n  o[0] = float4(c.read(uint2(2, 3))); o[1] = float4(c.read(uint2(5, 3)));\n"];
+  if (filter) [body appendString:@"  constexpr sampler s(filter::linear); o[2] = float4(c.sample(s, float2(0.5))); o[3] = float4(c.sample(s, float2(0.40625, 0.5)));\n"];
+  if (write) [body appendString:@"  o[4] = float4(w.read(uint2(2, 3))); o[5] = float4(w.read(uint2(7, 7)));\n"];
+  if (msaa) [body appendString:@"  for (uint i = 0; i < 4; ++i) o[6 + i] = float4(m.read(uint2(4, 4), i));\n"];
+  if (resolve) [body appendString:@"  o[10] = float4(r.read(uint2(4, 4)));\n"];
+  if (blend) [body appendString:@"  o[11] = float4(l.read(uint2(4, 4)));\n"];
+  if (texels) [body appendString:@"  o[12] = float4(x.read(uint(2))); o[13] = float4(x.read(uint(7)));\n"];
+  [body appendString:@"}\n"];
+  NSString *e = nil;
+  id<MTLLibrary> lib = capLibrary(body, &e);
+  if (!lib) return e;
+  id<MTLCommandBuffer> cb = [Q commandBuffer];
+  const MTLClearColor B = whole ? MTLClearColorMake(9, 5, 100, 2) : MTLClearColorMake(0.5, 0.25, 0.125, 0);
+  id<MTLTexture> t[5] = {capSamples(F->f, 1), nil, msaa ? capSamples(F->f, 4) : nil, resolve ? capSamples(F->f, 1) : nil, blend ? capSamples(F->f, 1) : nil};
+  // colour target; four samples with one of them drawn, stored and resolved in one pass; source + destination
+  for (int pass = 0; pass < 3; pass++) {
+    id<MTLTexture> rt = t[pass * 2];
+    if (!rt) { if (pass == 0) return @"no texture"; continue; }
+    id<MTLRenderPipelineState> ps = capRender(lib, @"full_vs", @[@"stripes_fs", @"one_fs", @"a_fs"][pass], ^(MTLRenderPipelineDescriptor *d) {
+      d.colorAttachments[0].pixelFormat = F->f;
+      if (pass == 1) d.rasterSampleCount = 4;
+      if (pass < 2) return;
+      d.colorAttachments[0].blendingEnabled = YES;
+      d.colorAttachments[0].destinationRGBBlendFactor = d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }, &e);
+    if (!ps) return e;
+    MTLRenderPassDescriptor *rp = passColor(rt, MTLLoadActionClear, B);
+    if (pass == 1 && resolve) {
+      rp.colorAttachments[0].resolveTexture = t[3];
+      rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+    }
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+    [re setRenderPipelineState:ps];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+  }
+  id<MTLBuffer> out = buf(NULL, 16 * 16), store = buf(NULL, 256);
+  if (write) {
+    id<MTLComputePipelineState> ps = capPipeline(lib, @"write_cs", &e);
+    if (!ps) return e;
+    t[1] = capTexture(F->f, 8, 8, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps];
+    [ce setTexture:t[1] atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [ce endEncoding];
+  }
+  id<MTLTexture> line = nil;
+  if (texels) {
+    id<MTLComputePipelineState> ps = capPipeline(lib, @"texels_cs", &e);
+    if (!ps) return e;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:F->f width:8 resourceOptions:MTLResourceStorageModeShared
+                                                                                     usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+    line = [store newTextureWithDescriptor:d offset:0 bytesPerRow:256];
+    if (!line) return @"no texture buffer";
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:ps];
+    [ce setTexture:line atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)];
+    [ce endEncoding];
+  }
+  id<MTLComputePipelineState> ps = capPipeline(lib, @"read_cs", &e);
+  if (!ps) return e;
+  id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+  [ce setComputePipelineState:ps];
+  [ce setBuffer:out offset:0 atIndex:0];
+  for (int i = 0; i < 5; i++) if (t[i]) [ce setTexture:t[i] atIndex:i];
+  if (line) [ce setTexture:line atIndex:5];
+  [ce dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+  [ce endEncoding];
+  if ((e = finish(cb))) return e;
+  gTol = tolF(F->tol, 0);
+  readBufferF32(out, 64);
+  return nil;
+}
 static void famCapFamily(void) {
+  for (size_t i = 0; i < sizeof CAP_COLOR_FMTS / sizeof *CAP_COLOR_FMTS; i++) {
+    const CapColorFmt *F = &CAP_COLOR_FMTS[i];
+    add([NSString stringWithFormat:@"cap.family.fmt.%s", F->name], ^NSString * { return capColorFormat(F); });
+  }
   // the argument tables at their limits: row 0 = texture i, row 1 = texture i through sampler i, row 2 = 60 scalar inputs made of
   // attribute i, vertex texture i and i; "array" indexes array<texture2d, 31> and array<sampler, 16> with a buffer's value
   for (int v = 0; v < 2; v++) {
