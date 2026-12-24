@@ -241,16 +241,104 @@ void test_pool_reuse_growing()
         for (size_t i = 0; i < kib; ++i)
             arena.allocate(1024, 16);
     };
-    record(8 << 10);   // warm: a chain of doubling chunks, the largest smaller than the recording
+    // Warm: a chain of doubling chunks, none as large as the recording. 1 KiB above a size class, so
+    // the frames below stay in the class above it.
+    constexpr size_t start = (8 << 10) + 1;
+    record(start);
     const auto before = DirectCommandArena::totals();
     for (size_t frame = 0; frame < 64; ++frame)
-        record((8 << 10) + 4 * (frame + 1));
+        record(start + 4 * (frame + 1));
     const auto after = DirectCommandArena::totals();
     CHECK(after.arenas == before.arenas + 64);
     CHECK(after.chunks == before.chunks + 64);
     CHECK(after.mallocs - before.mallocs <= 1);
     const auto [kept, peak] = DirectCommandArena::pool_bytes();
     CHECK(kept <= peak);
+}
+
+// A second kind of arena, as small and as frequent as a render pass's (PassArena).
+class SmallArena : public piano::a830::render::BumpArena {
+public:
+    SmallArena() noexcept : BumpArena(kind()) {}
+    static Kind& kind()
+    {
+        static Kind kind;
+        return kind;
+    }
+};
+
+// Two kinds share the pool, not their sizes: a small arena neither starts with the large one's chunk
+// size nor takes the large chunk the next command buffer needs, and the other way round.
+void test_two_kinds()
+{
+    const auto large = [] {
+        DirectCommandArena arena;
+        for (int i = 0; i < 3 << 10; ++i)
+            arena.allocate(1024, 16);
+        return arena.stats();
+    };
+    const auto small = [] {
+        SmallArena arena;
+        for (int i = 0; i < 4; ++i)
+            arena.allocate(1024, 16);
+        return arena.stats();
+    };
+    for (int warm = 0; warm < 3; ++warm) {
+        large();
+        small();
+    }
+    const auto before = DirectCommandArena::totals();
+    const auto small_before = SmallArena::kind().totals();
+    for (int frame = 0; frame < 100; ++frame) {
+        const auto big = large();
+        CHECK(big.chunks == 1 && big.used >= 3u << 20);
+        SmallArena open[4];   // passes recorded while the command buffer's own arena is not there
+        for (auto& arena : open)
+            arena.allocate(4096, 16);
+        const auto little = small();
+        CHECK(little.chunks == 1 && little.used < 8192);
+    }
+    CHECK(DirectCommandArena::totals().mallocs == before.mallocs);
+    CHECK(SmallArena::kind().totals().mallocs - small_before.mallocs <= 4);
+    CHECK(SmallArena::kind().last_use.load() < 8192 && DirectCommandArena::last_use().load() >= 3u << 20);
+}
+
+// An arena moved from is empty and usable; what it held goes with the arena it moved to.
+void test_move()
+{
+    std::vector<int> order;
+    Counted::order = &order;
+    {
+        SmallArena keeper;
+        {
+            SmallArena arena;
+            arena.make<Counted>(1);
+            keeper = std::move(arena);
+            arena.make<Counted>(2);
+            CHECK(arena.stats().chunks == 1 && keeper.stats().chunks == 1);
+        }
+        CHECK(order == std::vector<int>{2});
+        SmallArena next(std::move(keeper));
+        CHECK(!keeper.stats().chunks && order.size() == 1);
+        keeper = std::move(next);
+        CHECK(order.size() == 1);
+    }
+    CHECK((order == std::vector<int>{2, 1}));
+    Counted::order = nullptr;
+}
+
+// Single blocks: the block returned last comes back first, and a block is no arena.
+void test_blocks()
+{
+    using piano::a830::render::BumpArena;
+    bool fresh = false;
+    void* block = BumpArena::take_block(3000, fresh);
+    CHECK(reinterpret_cast<uintptr_t>(block) % BumpArena::block_alignment == 0);
+    std::memset(block, 1, 3000);
+    BumpArena::return_block(block);
+    BumpArena::return_block(nullptr);
+    CHECK(BumpArena::take_block(3000, fresh) == block && !fresh);
+    BumpArena::return_block(block);
 }
 
 } // namespace
@@ -264,10 +352,13 @@ int main()
     test_threads();
     test_totals();
     test_pool_reuse_growing();
+    test_two_kinds();
+    test_move();
+    test_blocks();
     if (failures) {
         std::fprintf(stderr, "command-arena-tests: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("command-arena-tests: OK (7 tests)\n");
+    std::printf("command-arena-tests: OK (10 tests)\n");
     return 0;
 }

@@ -259,7 +259,7 @@ public:
             Arena a = arena(engine, {vs1[i], vs1[i] + 64, vs1[i] + 128, fs1[i], fs_alt[i]});
             bind_arena(encoder, a, vs1[i], vs1[i] + 64, vs1[i] + 128, fs1[i],
                        i ? 0 : fs_alt[i], i ? fs_alt[i] : 0);
-            encoder.fragment().textures[3] = i ? chain[i - 1].sampled() : source.sampled();
+            encoder.set_texture(RenderStage::Fragment, 3, i ? chain[i - 1].sampled() : source.sampled());
             draw(encoder);
             submit(encoder);
         }
@@ -300,8 +300,8 @@ public:
             Arena a = arena(engine, {n[0], n[1], n[2], n[3], n[4], n[5]});
             bind_arena(encoder, a, n[0], n[1], n[2], n[3], n[4], n[5]);
             encoder.fragment().buffers[9] = {glass9};
-            encoder.fragment().textures[3] = source.sampled();
-            encoder.fragment().textures[4] = chain.back().sampled();
+            encoder.set_texture(RenderStage::Fragment, 3, source.sampled());
+            encoder.set_texture(RenderStage::Fragment, 4, chain.back().sampled());
             draw(encoder, scissors[i]);
         }
         encoder.set_pipeline(fixed80);
@@ -640,7 +640,7 @@ public:
             encoder.set_pipeline(downsample);
             bind_frame_arena(encoder, *t.arena, vs1[i], vs1[i] + 64, vs1[i] + 128, fs1[i],
                              i ? 0 : fs_alt[i], i ? fs_alt[i] : 0);
-            encoder.fragment().textures[3] = i ? *t.chain_sampled[i - 1] : *t.source_tex;
+            encoder.set_texture(RenderStage::Fragment, 3, i ? *t.chain_sampled[i - 1] : *t.source_tex);
             draw(encoder);
             piano::a830::detail::MockLayout ds_layout;
             ds_layout.key = {0, 0, 0, piano::a830::detail::MockStage::fragment, 1, 1};
@@ -684,8 +684,8 @@ public:
                 encoder.set_pipeline(glass);
                 bind_frame_arena(encoder, *t.arena, n[0], n[1], n[2], n[3], n[4], n[5]);
                 encoder.fragment().buffers[9] = glass9_view;
-                encoder.fragment().textures[3] = *t.source_tex;
-                encoder.fragment().textures[4] = *t.chain_sampled[4];
+                encoder.set_texture(RenderStage::Fragment, 3, *t.source_tex);
+                encoder.set_texture(RenderStage::Fragment, 4, *t.chain_sampled[4]);
                 draw(encoder, scissors[i]);
             }
             encoder.set_pipeline(fixed80);

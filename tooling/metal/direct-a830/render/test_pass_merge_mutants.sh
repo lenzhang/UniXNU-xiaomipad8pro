@@ -1,21 +1,30 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Source mutants of render pass merging (pass_merge_mutants.py). Each one must fail pass-merging
-# or maps-pass-trace. A mutant that still passes both is a rule those scenarios do not pin. The
-# mutants go into the staged copy the build compiles (build.sh rsyncs the sources there), never
-# into the tree; the copy is restored, rebuilt and both scenarios run green before this ends.
-# Usage: test_pass_merge_mutants.sh BUILD
-#   BUILD  the meson build directory of `build.sh --render-test` (out/direct-a830/<arch>)
+# Source mutants of the render encoder. Each one must fail a scenario of its list: render pass
+# merging (pass_merge_mutants.py: pass-merging, maps-pass-trace) or binding snapshots
+# (binding_snapshot_mutants.py: binding-snapshots). A mutant that still passes is a rule those
+# scenarios do not pin. The mutants go into the staged copy the build compiles (build.sh rsyncs the
+# sources there), never into the tree; the copy is restored, rebuilt and the scenarios run green
+# before this ends.
+# Usage: test_pass_merge_mutants.sh BUILD [snapshots]
+#   BUILD      the meson build directory of `build.sh --render-test` (out/direct-a830/<arch>)
+#   snapshots  the binding-snapshots list instead of the pass-merging one
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-build=$(cd "${1:?usage: test_pass_merge_mutants.sh BUILD}" && pwd) || exit 1
+build=$(cd "${1:?usage: test_pass_merge_mutants.sh BUILD [snapshots]}" && pwd) || exit 1
 stage=$(cd "$build/../mesa/src/piano-direct-a830" && pwd) || exit 1
-out="$build/pass-merge-mutants"
+case "${2:-}" in
+  "") mutants=pass_merge_mutants.py; cases=(pass-merging maps-pass-trace) ;;
+  snapshots) mutants=binding_snapshot_mutants.py; cases=(binding-snapshots) ;;
+  *) echo "usage: $0 BUILD [snapshots]" >&2; exit 2 ;;
+esac
+export PYTHONDONTWRITEBYTECODE=1
+out="$build/${mutants%.py}"
 mkdir -p "$out"
 tests=src/piano-direct-a830/render/direct-render-tests
 dylib=src/piano-direct-a830/libpiano_a830_direct.dylib
-list() { python3 "$here/render/pass_merge_mutants.py" "$@"; }
+list() { python3 "$here/render/$mutants" "$@"; }
 files=()
 while IFS= read -r f; do files+=("$f"); done < <(list list | cut -f2 | sort -u)
 export PIANO_METAL_DIRECT_RENDER=1 PIANO_DIRECT_RENDER_MODE=auto PIANO_TEST_NO_REAL_DEVICE=1
@@ -45,7 +54,7 @@ for ((i = 0; i < count; ++i)); do
     echo "ERROR mutant $i ($name): does not build ($out/$i.build.log)"; failed=1; continue
   fi
   verdict=
-  for case_name in pass-merging maps-pass-trace; do
+  for case_name in "${cases[@]}"; do
     scenario "$case_name" > "$out/$i.$case_name.log" 2>&1 && continue
     verdict=$(grep -m 1 '^FAIL ' "$out/$i.$case_name.log" | cut -c 1-150)
     [ -n "$verdict" ] || verdict="$case_name ended without a verdict"
@@ -59,17 +68,17 @@ for ((i = 0; i < count; ++i)); do
 done
 
 restore
-if rebuild > "$out/restore.build.log" 2>&1 && scenario pass-merging > "$out/restore.log" 2>&1 &&
-   scenario maps-pass-trace >> "$out/restore.log" 2>&1; then
-  echo "restored: the tree's own sources pass pass-merging and maps-pass-trace"
+all_pass() { local c; for c in "${cases[@]}"; do scenario "$c" || return 1; done; }
+if rebuild > "$out/restore.build.log" 2>&1 && all_pass > "$out/restore.log" 2>&1; then
+  echo "restored: the tree's own sources pass ${cases[*]}"
 else
   echo "FAIL the restored build does not pass ($out/restore.log)"; failed=1
 fi
 trap - EXIT
 
 if [ "$survived" = 0 ] && [ "$failed" = 0 ]; then
-  echo "PASS mutants: $count of $count source mutants fail a pass-merging scenario"
+  echo "PASS mutants: $count of $count source mutants of $mutants fail ${cases[*]}"
 else
-  echo "FAIL mutants: a source mutant passed both scenarios or did not build"
+  echo "FAIL mutants: a source mutant passed ${cases[*]} or did not build"
 fi
 [ "$failed" = 0 ] && [ "$survived" = 0 ]

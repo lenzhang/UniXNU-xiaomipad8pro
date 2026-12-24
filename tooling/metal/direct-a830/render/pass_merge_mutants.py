@@ -63,7 +63,7 @@ MUTANTS = [
      "    bool open = encoder.visibility_queries_.empty() && !encoder.pending_barrier_scope_;",
      "    bool open = !encoder.pending_barrier_scope_;"),
     ("a storing pass stays open", E,
-     "    open = open && std::ranges::none_of(encoder.draws_, [](const Draw& draw) { return may_store(draw.pipeline.pipeline_); });",
+     "    open = open && std::ranges::none_of(encoder.draws(), [](const Draw& draw) { return may_store(draw.pipeline.pipeline_); });",
      "    open = open && true;"),
     ("later queries merge", E,
      "    if (!next.visibility_queries_.empty() || (!draws.empty() && draws.front().barrier_before_scope) ||",
@@ -78,8 +78,8 @@ MUTANTS = [
      "            if (texture && std::visit([&](const auto& sampled) { return aliases(sampled.storage); }, *texture))\n                return true;\n",
      ""),
     ("indices in attachment memory merge", E,
-     "    return aliases(draw.index_buffer) || aliases(draw.indirect_args) || stage_aliases(draw.vertex) ||",
-     "    return aliases(draw.indirect_args) || stage_aliases(draw.vertex) ||"),
+     "    return aliases(draw.index_buffer) || aliases(draw.indirect_args) || stage_aliases(*draw.vertex) ||",
+     "    return aliases(draw.indirect_args) || stage_aliases(*draw.vertex) ||"),
     ("the merged pass drops the earlier store", E,
      "        const bool stored = stores_plane(into, plane) || stores_plane(next, plane);",
      "        const bool stored = stores_plane(next, plane);"),
@@ -187,19 +187,19 @@ MUTANTS = [
 ];
 
 
-def main():
+def main(mutants=MUTANTS):
     if len(sys.argv) == 2 and sys.argv[1] == "count":
-        print(len(MUTANTS))
+        print(len(mutants))
         return 0
     if len(sys.argv) == 2 and sys.argv[1] == "list":
-        for index, (name, source, _, _) in enumerate(MUTANTS):
+        for index, (name, source, _, _) in enumerate(mutants):
             print(f"{index}\t{source}\t{name}")
         return 0
     if len(sys.argv) != 4 or sys.argv[1] != "apply":
         print(__doc__, file=sys.stderr)
         return 2
     _, _, source, name = sys.argv
-    found = [mutant for mutant in MUTANTS if mutant[0] == name]
+    found = [mutant for mutant in mutants if mutant[0] == name]
     if not found:
         print(f"unknown mutant {name!r}", file=sys.stderr)
         return 2

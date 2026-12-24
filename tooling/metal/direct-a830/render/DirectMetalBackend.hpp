@@ -33,5 +33,6 @@ RenderBuffer unwrap(const piano_render_buffer* buffer);
 piano_render_buffer* wrap(RenderBuffer buffer);
 DirectRenderEngine& unwrap(piano_render_engine* engine);
 const RenderCommands& unwrap(const piano_render_commands* commands);
+const RenderEncoder& unwrap(const piano_render_encoder* encoder);   // host tests
 
 } // namespace piano::a830::render
