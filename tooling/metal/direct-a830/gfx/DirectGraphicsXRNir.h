@@ -35,6 +35,20 @@ gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gat
     return nir_f2fN(b, color, value->bit_size);
 }
 
+// A fragment colour (its channels from `first` on) in the range an extended-range attachment holds.
+static inline nir_def *
+gfx_clamp_extended(nir_builder *b, nir_def *value, unsigned first, bool srgb)
+{
+    nir_def *channels[4];
+    for (unsigned i = 0; i < value->num_components; ++i) {
+        nir_def *x = nir_channel(b, value, i);
+        channels[i] = first + i == 3 ? nir_fsat(b, x) :
+            nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, gfx_xr_minimum(srgb), x->bit_size)),
+                     nir_imm_floatN_t(b, gfx_xr_maximum(srgb), x->bit_size));
+    }
+    return nir_vec(b, channels, value->num_components);
+}
+
 // The affine XR transform commutes with interpolation. Direct binds
 // predecoded RGBA16Float for filterable extended-sRGB images. Raw loads
 // (including texel buffers) still require the transfer function here.

@@ -6,9 +6,10 @@
 // actual ir3 emission and residency separately, without executing an ISA.
 bool piano_test_xr_fold(enum gfx_xr_class format, float *samples, unsigned count);
 bool piano_test_video_fold(unsigned video, float *samples, unsigned count);
+bool piano_test_xr_output_fold(bool srgb, float *colors, unsigned count);
 
 static bool
-fold(enum gfx_xr_class format, unsigned video, float *samples, unsigned count)
+fold(enum gfx_xr_class format, unsigned video, int output, float *samples, unsigned count)
 {
     glsl_type_singleton_init_or_ref();
     const nir_shader_compiler_options options = {0};
@@ -16,7 +17,8 @@ fold(enum gfx_xr_class format, unsigned video, float *samples, unsigned count)
     for (unsigned i = 0; i < count; ++i) {
         const float *v = samples + i * 4;
         nir_def *input = nir_imm_vec4(&b, v[0], v[1], v[2], v[3]);
-        nir_def *color = video ? gfx_convert_video(&b, nir_channel(&b, input, 0), nir_channel(&b, input, 1),
+        nir_def *color = output >= 0 ? gfx_clamp_extended(&b, input, 0, output)
+                       : video ? gfx_convert_video(&b, nir_channel(&b, input, 0), nir_channel(&b, input, 1),
                                                    nir_channel(&b, input, 2), video)
                                : gfx_decode_xr(&b, input, format, false, 0);
         nir_store_output(&b, color, nir_imm_int(&b, 0));
@@ -46,12 +48,19 @@ fold(enum gfx_xr_class format, unsigned video, float *samples, unsigned count)
 bool
 piano_test_xr_fold(enum gfx_xr_class format, float *samples, unsigned count)
 {
-    return fold(format, 0, samples, count);
+    return fold(format, 0, -1, samples, count);
 }
 
 // Samples are (Cr, Y, Cb, one), what the texture unit returns.
 bool
 piano_test_video_fold(unsigned video, float *samples, unsigned count)
 {
-    return fold(GFX_XR_NONE, video, samples, count);
+    return fold(GFX_XR_NONE, video, -1, samples, count);
+}
+
+// Fragment colours for an extended-range attachment, as the blend gets them.
+bool
+piano_test_xr_output_fold(bool srgb, float *colors, unsigned count)
+{
+    return fold(GFX_XR_NONE, 0, srgb, colors, count);
 }

@@ -99,3 +99,10 @@ cap.family.dualsource.color status=ok w=256 h=1 tol=f32:0.002:0 hash=790a1261f24
 cap.family.dualsource.one-minus-color status=ok w=256 h=1 tol=f32:0.002:0 hash=5ca79a00c59b3aeb
 cap.family.dualsource.alpha status=ok w=256 h=1 tol=f32:0.002:0 hash=53da6651ac9ca983
 cap.family.dualsource.one-minus-alpha status=ok w=256 h=1 tol=f32:0.002:0 hash=1cd9f1006a5f6dfb
+cap.xr10.bgr10xr.blend status=ok w=64 h=1 tol=f32:0.00392157:0 hash=1989902b9b4f1303
+cap.xr10.bgr10xr.blend.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=1989902b9b4f1303
+cap.xr10.bgra10xr.blend status=ok w=64 h=1 tol=f32:0.00392157:0 hash=573cd7629dbb9203
+cap.xr10.bgra10xr.blend.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=573cd7629dbb9203
+cap.xr10.bgr10xr.volume status=ok w=64 h=4 tol=f32:0.00392157:0 hash=c44a376ca1e74377
+cap.xr10.bgra10xr.volume status=ok w=64 h=4 tol=f32:0.00392157:0 hash=ad2472ffcbac2e77
+cap.xr10.bgr10xrsrgb.volume status=ok w=64 h=4 tol=f32:0.00392157:0 hash=dc300c4e7551a83b

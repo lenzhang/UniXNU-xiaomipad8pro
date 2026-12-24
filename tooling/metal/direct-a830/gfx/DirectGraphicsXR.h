@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include <stdbool.h>
+
 // The packing in the low two bits, the extended sRGB transfer in the third.
 enum gfx_xr_class { GFX_XR_NONE, GFX_XR_BGR, GFX_XR_BGRA, GFX_XR_SRGB = 4,
                     GFX_XR_BGR_SRGB = 5, GFX_XR_BGRA_SRGB = 6 };
@@ -22,4 +24,15 @@ static inline float gfx_xr_scale(enum gfx_xr_class format)
 static inline float gfx_xr_bias(void)
 {
     return -384.0f / 510.0f;
+}
+
+// The range of a colour in linear light: codes 0 and 1023, decoded for the sRGB formats.
+static inline float gfx_xr_minimum(bool srgb)
+{
+    return srgb ? -0.527115f : -384.0f / 510.0f; // -((384/510 + 0.055) / 1.055) ^ 2.4
+}
+
+static inline float gfx_xr_maximum(bool srgb)
+{
+    return srgb ? 1.674965f : 639.0f / 510.0f; // ((639/510 + 0.055) / 1.055) ^ 2.4
 }

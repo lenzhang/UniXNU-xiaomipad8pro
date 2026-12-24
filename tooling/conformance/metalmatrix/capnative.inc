@@ -451,6 +451,58 @@ static void famCapNative(void) {
   });
   const MTLPixelFormat xr[] = {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR, MTLPixelFormatBGR10_XR_sRGB};
   const char *xrn[] = {"bgr10xr", "bgra10xr", "bgr10xrsrgb"};
+  // Blending into XR: the source is held to the format's range before the blend, alpha to one (both measured on Apple's GPU).
+  // MTL 555 is left out: an M5 Pro clamps its blend source to the range of the encoded values, no other sRGB format's rule.
+  for (int fi = 0; fi < 2; fi++) for (int ms = 1; ms <= 4; ms += 3) {
+    const MTLPixelFormat pf = xr[fi];
+    add([NSString stringWithFormat:@"cap.xr10.%s.blend%s", xrn[fi], ms > 1 ? ".msaa4" : ""], ^NSString * {
+      const int W = 8, H = 8;
+      id<MTLTexture> rt = tex2d(pf, W, H, 1, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, 1);
+      if (!rt) return @"unsupported: XR10 render target";
+      id<MTLTexture> color = rt;
+      if (ms > 1) {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
+        md.textureType = MTLTextureType2DMultisample; md.sampleCount = ms;
+        md.usage = MTLTextureUsageRenderTarget; md.storageMode = MTLStorageModePrivate;
+        if (!(color = [D newTextureWithDescriptor:md])) return @"unsupported: XR10 multisample target";
+      }
+      NSError *ne = nil;
+      id<MTLLibrary> lib = [D newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+          "vertex float4 xr_v(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }\n"
+          "fragment float4 xr_f(constant float4 &c [[buffer(0)]]) { return c; }\n" options:nil error:&ne];
+      if (!lib) return ne.localizedDescription;
+      MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [lib newFunctionWithName:@"xr_v"];
+      pd.fragmentFunction = [lib newFunctionWithName:@"xr_f"];
+      pd.rasterSampleCount = ms;
+      pd.colorAttachments[0].pixelFormat = pf;
+      pd.colorAttachments[0].blendingEnabled = YES;
+      pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+      pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+      pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+      pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+      id<MTLRenderPipelineState> ps = [D newRenderPipelineStateWithDescriptor:pd error:&ne];
+      if (!ps) return ne.localizedDescription;
+      MTLRenderPassDescriptor *rp = passColor(color, MTLLoadActionClear, MTLClearColorMake(0.25, 0.25, 0.25, 0.25));
+      if (ms > 1) { rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; rp.colorAttachments[0].resolveTexture = rt; }
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+      [re setRenderPipelineState:ps];
+      // left: 2 and -2 are outside the range; right: alpha 3 is a factor of one
+      const float left[4] = {2, -2, 0.5f, 0.5f}, right[4] = {0.75f, -0.5f, 1.1f, 3};
+      for (int half = 0; half < 2; half++) {
+        [re setScissorRect:(MTLScissorRect){(NSUInteger)(half * W / 2), 0, (NSUInteger)(W / 2), (NSUInteger)H}];
+        [re setFragmentBytes:half ? right : left length:16 atIndex:0];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      }
+      [re endEncoding];
+      NSString *e = finish(cb);
+      if (e) return e;
+      TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+      gTol = tolF(2.0f / 510, 0);
+      return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
+    });
+  }
   for (int fi = 0; fi < 3; fi++) {
     const MTLPixelFormat pf = xr[fi];
     add([NSString stringWithFormat:@"cap.xr10.%s.render", xrn[fi]], ^NSString * {
@@ -478,6 +530,64 @@ static void famCapNative(void) {
       TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
       gTol = tolF(2.0f / 510, 0);
       return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
+    });
+  }
+
+  // One plane of a 3D XR texture, rendered over planes a kernel wrote; a kernel reads the volume back.
+  for (int fi = 0; fi < 3; fi++) {
+    const MTLPixelFormat pf = xr[fi];
+    add([NSString stringWithFormat:@"cap.xr10.%s.volume", xrn[fi]], ^NSString * {
+      const int W = 8, H = 8, Z = 4;
+      MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+      td.textureType = MTLTextureType3D; td.pixelFormat = pf; td.width = W; td.height = H; td.depth = Z;
+      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+      td.storageMode = MTLStorageModePrivate;
+      id<MTLTexture> t = [D newTextureWithDescriptor:td];
+      if (!t) return @"unsupported: XR10 volume";
+      NSError *ne = nil;
+      id<MTLLibrary> lib = [D newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+          "vertex float4 xr_v(uint i [[vertex_id]]) { return float4(float2((i << 1) & 2, i & 2) * 2 - 1, 0, 1); }\n"
+          "fragment float4 xr_f(float4 p [[position]]) { return float4(1.25 - p.x / 8, p.y / 8 - 0.5, 0.25, 0.5); }\n"
+          "kernel void xr_w(texture3d<float, access::write> t [[texture(0)]], uint3 p [[thread_position_in_grid]]) {\n"
+          "  t.write(float4(p.x / 8.0, p.y / 8.0, p.z / 4.0, 1), p); }\n"
+          "kernel void xr_r(texture3d<float> t [[texture(0)]], device float4 *out [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
+          "  out[(p.z * 8 + p.y) * 8 + p.x] = t.read(p); }\n" options:nil error:&ne];
+      if (!lib) return ne.localizedDescription;
+      MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+      pd.vertexFunction = [lib newFunctionWithName:@"xr_v"];
+      pd.fragmentFunction = [lib newFunctionWithName:@"xr_f"];
+      pd.colorAttachments[0].pixelFormat = pf;
+      id<MTLRenderPipelineState> ps = [D newRenderPipelineStateWithDescriptor:pd error:&ne];
+      id<MTLComputePipelineState> pw = [D newComputePipelineStateWithFunction:[lib newFunctionWithName:@"xr_w"] error:&ne];
+      id<MTLComputePipelineState> pr = [D newComputePipelineStateWithFunction:[lib newFunctionWithName:@"xr_r"] error:&ne];
+      if (!ps || !pw || !pr) return ne.localizedDescription ?: @"pipeline";
+      const NSUInteger bytes = W * H * Z * 16;
+      id<MTLBuffer> out = [D newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+      [ce setComputePipelineState:pw];
+      [ce setTexture:t atIndex:0];
+      [ce dispatchThreadgroups:MTLSizeMake(1, 1, Z) threadsPerThreadgroup:MTLSizeMake(W, H, 1)];
+      [ce endEncoding];
+      MTLRenderPassDescriptor *rp = passColor(t, MTLLoadActionLoad, MTLClearColorMake(0, 0, 0, 1));
+      rp.colorAttachments[0].depthPlane = 2;
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+      [re setRenderPipelineState:ps];
+      [re setScissorRect:(MTLScissorRect){2, 2, 4, 4}];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re endEncoding];
+      ce = [cb computeCommandEncoder];
+      [ce setComputePipelineState:pr];
+      [ce setTexture:t atIndex:0];
+      [ce setBuffer:out offset:0 atIndex:0];
+      [ce dispatchThreadgroups:MTLSizeMake(1, 1, Z) threadsPerThreadgroup:MTLSizeMake(W, H, 1)];
+      [ce endEncoding];
+      NSString *e = finish(cb);
+      if (e) return e;
+      [gRaw appendBytes:out.contents length:bytes];
+      gW = W * H; gH = Z;
+      gTol = tolF(2.0f / 510, 0);
+      return nil;
     });
   }
 

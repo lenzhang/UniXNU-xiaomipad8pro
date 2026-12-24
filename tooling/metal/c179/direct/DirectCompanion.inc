@@ -27,11 +27,32 @@ static bool directReadsCompanion(NAMDirectTexture* texture)
     return directCodec(texture) && tex::format_info(texture->layout->spec().format).numeric != tex::Numeric::XR;
 }
 
+// The 2D images one level holds: faces and array slices, or the depth planes of a 3D texture.
+static NSUInteger directCodedSlices(NAMDirectTexture* texture, NSUInteger level)
+{
+    return texture.textureType == MTLTextureType3D ? std::max<NSUInteger>(1, texture.depth >> level)
+                                                   : texture.numFaces * texture.arrayLength;
+}
+
+// One level of a 3D texture through `format`; a pass and volume_*_fs name the plane.
+static NAMDirectTexture* directVolumeLevel(NAMDirectTexture* texture, MTLPixelFormat format, NSUInteger level)
+{
+    auto* view = (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format textureType:MTLTextureType3D
+        levels:NSMakeRange(level, 1) slices:NSMakeRange(0, 1)
+        swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                              MTLTextureSwizzleAlpha)];
+    if (!view)
+        throw std::runtime_error("Direct extended-range volume has no raw view");
+    return view;
+}
+
 // The raw texels of one plane: an ordinary UNORM texture over the same memory.
 static NAMDirectTexture* directRawPlane(NAMDirectTexture* texture, const tex::VideoCodec& codec, unsigned plane,
                                         NSUInteger level, NSUInteger slice)
 {
     const auto format = MTLPixelFormat(tex::format_info(codec.raw[plane]).metal);
+    if (texture.textureType == MTLTextureType3D)
+        return directVolumeLevel(texture, format, level);
     if (tex::format_info(texture->layout->spec().format).numeric == tex::Numeric::XR) {
         auto* view = (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format textureType:MTLTextureType2D
             levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)
@@ -144,7 +165,10 @@ static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment
     auto* pass = [MTLRenderPassDescriptor new];
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].level = level;
-    pass.colorAttachments[0].slice = slice;
+    if (target.textureType == MTLTextureType3D)
+        pass.colorAttachments[0].depthPlane = slice;
+    else
+        pass.colorAttachments[0].slice = slice;
     pass.colorAttachments[0].loadAction = MTLLoadActionDontCare; // the draw covers the image
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
@@ -216,11 +240,14 @@ static void directDecode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     auto uniforms = directCodecUniforms(texture, codec, level);
     if (hold)
         uniforms.flags |= PIANO_VIDEO_HOLD;
+    uniforms.slice = u32(slice);
+    NSString* fragment = codec.kind == PIANO_VIDEO_PVRTC ? @"pvrtc_decode_fs" :
+        texture.textureType == MTLTextureType3D ? @"volume_decode_fs" : @"video_decode_fs";
     auto* companion = directCompanion(texture, codec);
     auto* first = directRawPlane(texture, codec, 0, level, slice);
     auto* second = codec.planes > 1 ? directRawPlane(texture, codec, 1, level, slice) : nil;
     [commands recordConversions:^{
-        directCodecPass(commands, codec.kind == PIANO_VIDEO_PVRTC ? @"pvrtc_decode_fs" : @"video_decode_fs", companion->image, level, slice, first, second, uniforms);
+        directCodecPass(commands, fragment, companion->image, level, slice, first, second, uniforms);
     }];
 }
 
@@ -229,14 +256,17 @@ static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
 {
     auto uniforms = directCodecUniforms(texture, codec, level);
     auto* image = directCompanion(texture, codec)->image;
-    auto* source = image.mipmapLevelCount == 1 && image.textureType == MTLTextureType2D ? image :
+    const bool volume = texture.textureType == MTLTextureType3D;
+    uniforms.slice = u32(slice);
+    auto* source = volume ? directVolumeLevel(image, image.pixelFormat, level) :
+        image.mipmapLevelCount == 1 && image.textureType == MTLTextureType2D ? image :
         (NAMDirectTexture*)[image newTextureViewWithPixelFormat:image.pixelFormat textureType:MTLTextureType2D
             levels:NSMakeRange(level, 1) slices:NSMakeRange(slice, 1)];
     for (unsigned plane = 0; plane < codec.planes; ++plane) {
         uniforms.plane = plane;
         auto* target = directRawPlane(texture, codec, plane, level, slice);
         [commands recordConversions:^{
-            directCodecPass(commands, @"video_encode_fs", target, 0, 0, source, nil, uniforms);
+            directCodecPass(commands, volume ? @"volume_encode_fs" : @"video_encode_fs", target, 0, volume ? slice : 0, source, nil, uniforms);
         }];
     }
 }
@@ -251,12 +281,10 @@ static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirec
     auto* companion = directCompanion(texture, *codec);
     auto found = std::ranges::find_if(encoder->_conversions, [&](const auto& item) { return item.texture == texture; });
     if (found == encoder->_conversions.end()) {
-        if (texture.textureType == MTLTextureType3D)
-            throw std::invalid_argument("Direct 3D extended-range textures are only sampled");
-        for (NSUInteger slice = 0; slice < texture.numFaces * texture.arrayLength; ++slice)
-            for (NSUInteger level = 0; level < texture.mipmapLevelCount; ++level)
+        for (NSUInteger level = 0; level < texture.mipmapLevelCount; ++level)
+            for (NSUInteger slice = 0; slice < directCodedSlices(texture, level); ++slice)
                 directDecode(encoder.commandBuffer, texture, *codec, level, slice, false);
-        encoder->_conversions.push_back({texture, 0, texture.mipmapLevelCount, 0, texture.numFaces * texture.arrayLength, false});
+        encoder->_conversions.push_back({texture, 0, texture.mipmapLevelCount, 0, directCodedSlices(texture, 0), false});
         found = encoder->_conversions.end() - 1;
     }
     found->write = found->write || (writes && codec->extended());
@@ -303,8 +331,8 @@ static void directFinishConversions(NAMDirectEncoder* encoder)
             if (item.resolve && item.write)
                 directDepthResolve(encoder.commandBuffer, item);
         for (const auto& item : conversions)
-            for (NSUInteger slice = item.slice; item.write && !item.resolve && slice < item.slice + item.slices; ++slice)
-                for (NSUInteger level = item.level; level < item.level + item.levels; ++level)
+            for (NSUInteger level = item.level; item.write && !item.resolve && level < item.level + item.levels; ++level)
+                for (NSUInteger slice = item.slice; slice < std::min(item.slice + item.slices, directCodedSlices(item.texture, level)); ++slice)
                     directEncode(encoder.commandBuffer, item.texture, *directCodec(item.texture), level, slice);
     } catch (const std::exception& error) {
         [encoder.commandBuffer fail:@(error.what())];
@@ -389,8 +417,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
         const auto codec = directCodec(texture);
         const NSUInteger layers = std::max<NSUInteger>(1, descriptor.renderTargetArrayLength);
         // Bounds: the attachment must exist before its planes are addressed.
-        if (texture.textureType == MTLTextureType3D || level >= texture.mipmapLevelCount ||
-            layers > texture.numFaces * texture.arrayLength || slice > texture.numFaces * texture.arrayLength - layers)
+        if (level >= texture.mipmapLevelCount || layers > directCodedSlices(texture, level) ||
+            slice > directCodedSlices(texture, level) - layers)
             throw std::invalid_argument("Direct coded attachment subresource is out of bounds");
         const NSUInteger width = std::max<NSUInteger>(1, texture.width >> level), height = std::max<NSUInteger>(1, texture.height >> level);
         const bool partial = (descriptor.renderTargetWidth && descriptor.renderTargetWidth < width) ||
@@ -412,7 +440,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
         if (coded(input.texture)) {
             auto* texture = (NAMDirectTexture*)input.texture;
             const auto codec = tex::video_codec(directFormat(texture.pixelFormat)->texture);
-            output.texture = replace(texture, input.level, input.slice, input.loadAction == MTLLoadActionLoad,
+            output.texture = replace(texture, input.level, texture.textureType == MTLTextureType3D ? input.depthPlane : input.slice,
+                input.loadAction == MTLLoadActionLoad,
                 action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve);
             auto clear = input.clearColor;
             if (codec->extended())
@@ -423,7 +452,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
             output.clearColor = clear;
         }
         if (coded(input.resolveTexture))
-            output.resolveTexture = replace((NAMDirectTexture*)input.resolveTexture, input.resolveLevel, input.resolveSlice, false,
+            output.resolveTexture = replace((NAMDirectTexture*)input.resolveTexture, input.resolveLevel,
+                input.resolveTexture.textureType == MTLTextureType3D ? input.resolveDepthPlane : input.resolveSlice, false,
                 action != MTLStoreActionDontCare && action != MTLStoreActionStore);
     }
     return pass ?: descriptor;

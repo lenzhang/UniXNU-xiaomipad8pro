@@ -214,6 +214,40 @@ static void dm188(id<MTLDevice> device, char** argv)
         expect(draws.size() == 2 && draws[1].target == memory, "dm188 multisample resolve encodes the target once", draws);
     }
 
+    // A plane of a 3D extended-range texture: decoded, drawn and encoded alone.
+    for (NSUInteger format : {552, 553, 554, 555}) {
+        auto* desc = describe(format, 32, 32);
+        desc.textureType = MTLTextureType3D;
+        desc.depth = 4;
+        desc.mipmapLevelCount = 2;
+        auto volume = [device newTextureWithDescriptor:desc];
+        require(volume, "dm188 extended-range volume");
+        auto state = pipeline(format);
+        const auto plane = [&](NSUInteger z, NSUInteger level, MTLLoadAction load) {
+            const auto result = run(queue, ^(id<MTLCommandBuffer> commands) {
+                auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = volume;
+                pass.colorAttachments[0].depthPlane = z;
+                pass.colorAttachments[0].level = level;
+                pass.colorAttachments[0].loadAction = load;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                require(encoder, "dm188 volume encoder");
+                [encoder setRenderPipelineState:state];
+                [encoder setFragmentSamplerState:sampler atIndex:1];
+                [encoder setFragmentTexture:plain atIndex:3];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encoder endEncoding];
+            });
+            const size_t first = load == MTLLoadActionLoad;
+            expect(result.size() == 2 + first && result[first].target == result[0].target &&
+                   result.back().target != result[0].target, "dm188 extended-range volume target", result);
+            return result.back().target;
+        };
+        const auto base = plane(0, 0, MTLLoadActionLoad), second = plane(2, 0, MTLLoadActionLoad), mip = plane(1, 1, MTLLoadActionClear);
+        require(second > base && mip != base && mip != second, "dm188 each plane and level of a volume has its own texels");
+    }
+
     // A shader that writes an extended-range texture writes its companion; the encoder's end stores the codes.
     auto computePipeline = ^(NSString* name) {
         NSError* error = nil;

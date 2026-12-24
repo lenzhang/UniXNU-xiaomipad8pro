@@ -73,23 +73,52 @@ static float2 chroma_of(texture2d<float, access::read> luma, texture2d<float, ac
                weight.y);
 }
 
+// Value = (code - 384) / 510, codes of ten bits.
+static float4 extended_decoded(constant piano_video_codec& codec, float4 texel, float alpha)
+{
+    const bool wide = codec.kind == PIANO_VIDEO_XR_WIDE;
+    float4 v = (texel * (wide ? 65535.0f / 64.0f : 1023.0f) - 384.0f) / 510.0f;
+    if (wide)
+        v = float4(v.zyx, saturate(v.w));
+    else
+        v.w = alpha;
+    if (codec.flags & PIANO_VIDEO_SRGB)
+        v.xyz = srgb_to_linear(v.xyz);
+    return v;
+}
+
+static float4 extended_encoded(constant piano_video_codec& codec, float4 v)
+{
+    if (codec.plane)
+        return float4(saturate(v.w));
+    if (codec.flags & PIANO_VIDEO_SRGB)
+        v.xyz = linear_to_srgb(v.xyz);
+    const float4 code = clamp(rint(v * 510.0f + 384.0f), 0.0f, 1023.0f);
+    if (codec.kind == PIANO_VIDEO_XR_WIDE)
+        return code.zyxw * (64.0f / 65535.0f);
+    return float4(code.xyz / 1023.0f, codec.flags & PIANO_VIDEO_ALPHA ? 0.0f : 1.0f);
+}
+
+// One plane of a 3D extended-range texture (MTL 552-555); no other coded format has 3D textures.
+fragment float4 volume_decode_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
+                                 texture3d<float, access::read> image [[texture(0)]])
+{
+    return extended_decoded(codec, image.read(uint3(uint2(position.xy), codec.slice)), 1.0f);
+}
+
+fragment float4 volume_encode_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
+                                 texture3d<float, access::read> image [[texture(0)]])
+{
+    return extended_encoded(codec, image.read(uint3(uint2(position.xy), codec.slice)));
+}
+
 fragment float4 video_decode_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
                                 texture2d<float, access::read> plane0 [[texture(0)]],
                                 texture2d<float, access::read> plane1 [[texture(1)]])
 {
     const uint2 p = uint2(position.xy);
-    if (codec.kind >= PIANO_VIDEO_XR) {
-        // Value = (code - 384) / 510, codes of ten bits.
-        const bool wide = codec.kind == PIANO_VIDEO_XR_WIDE;
-        float4 v = (plane0.read(p) * (wide ? 65535.0f / 64.0f : 1023.0f) - 384.0f) / 510.0f;
-        if (wide)
-            v = float4(v.zyx, saturate(v.w));
-        else
-            v.w = codec.flags & PIANO_VIDEO_ALPHA ? plane1.read(p).x : 1.0f;
-        if (codec.flags & PIANO_VIDEO_SRGB)
-            v.xyz = srgb_to_linear(v.xyz);
-        return v;
-    }
+    if (codec.kind >= PIANO_VIDEO_XR)
+        return extended_decoded(codec, plane0.read(p), codec.flags & PIANO_VIDEO_ALPHA ? plane1.read(p).x : 1.0f);
     float3 ycc;
     switch (codec.kind) {
     case PIANO_VIDEO_PACKED: ycc.x = word_sample(plane0, p.x, p.y); break;
@@ -129,18 +158,8 @@ fragment float4 video_encode_fs(float4 position [[position]], constant piano_vid
                                 texture2d<float, access::read> image [[texture(0)]])
 {
     const uint2 p = uint2(position.xy);
-    if (codec.kind >= PIANO_VIDEO_XR) {
-        const float4 source = image.read(p);
-        if (codec.plane)
-            return float4(saturate(source.w));
-        float4 v = source;
-        if (codec.flags & PIANO_VIDEO_SRGB)
-            v.xyz = linear_to_srgb(v.xyz);
-        const float4 code = clamp(rint(v * 510.0f + 384.0f), 0.0f, 1023.0f);
-        if (codec.kind == PIANO_VIDEO_XR_WIDE)
-            return code.zyxw * (64.0f / 65535.0f);
-        return float4(code.xyz / 1023.0f, codec.flags & PIANO_VIDEO_ALPHA ? 0.0f : 1.0f);
-    }
+    if (codec.kind >= PIANO_VIDEO_XR)
+        return extended_encoded(codec, image.read(p));
     switch (codec.kind) {
     case PIANO_VIDEO_WORD: return float4(encoded(image, codec, p), 0);
     case PIANO_VIDEO_INTERLEAVED: {

@@ -28,5 +28,5 @@ struct piano_video_codec {
     unsigned shift_x, shift_y; // log2 of the chroma subsampling
     unsigned width, height;    // of the image, in pixels
     unsigned plane;            // the plane an encode writes
-    unsigned reserved;
+    unsigned slice;            // of a 3D source (volume_decode_fs, volume_encode_fs)
 };
