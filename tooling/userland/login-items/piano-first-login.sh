@@ -11,7 +11,6 @@ R=${PIANO_USERLAND_ROOT:-}
 state=$R/private/var/db/piano-userland/login-items
 app=$R/Applications/PianoMonitor.app
 bin=$app/Contents/MacOS/PianoMonitor
-jobs=$app/Contents/Library/LaunchAgents
 fail() { echo "piano-first-login: $*" >&2; exit 1; }
 mode=${1:---run}
 case "$mode" in --queue|--run|--run-live|--check|--revert) ;; *) fail 'unknown operation' ;; esac
@@ -90,13 +89,10 @@ case "$mode" in
     # A legacy row can be typed "file" in an old overlay. Refuse coexistence
     # even if launchd would allow two definitions of the same service.
     [ ! -e "$R/Library/LaunchAgents/com.unixnu.piano-monitor.plist" ] || fail 'legacy Monitor wrapper still present'
-    for f in "$jobs"/*.plist; do
-        # r5u3: a bundled job the manifest turns off may run as its plain /Library/LaunchAgents agent.
-        awk -F '\t' -v p="${f#"$R"}" '$3 == 1 && $9 == p {on=1} END {exit !on}' "$manifest" || continue
-        [ ! -e "$R/Library/LaunchAgents/${f##*/}" ] || fail "legacy job still present: ${f##*/}"
-    done
-    desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}
-      $3 == 1 && $9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\/Library\/LaunchAgents\// {n=split($9,p,"/"); print p[n]}' "$manifest" | sort)
+    # Only the menu-bar app itself is a login item (its own Launch at login switch). The agents sealed in its
+    # Contents/Library/LaunchAgents are inert resources: their tasks run as launchd system jobs from the App-cryptex
+    # view (/private/var/ngpu/app-library/LaunchAgents, no Login Items row), so a stale registration is undone here.
+    desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}' "$manifest")
     # Hash only bundle contents, so job flags and changes elsewhere do not
     # restart a menu-bar app whose installed bytes are already current.
     bundle=$(awk -F '\t' '$9 ~ /^\/Applications\/PianoMonitor\.app\/Contents\// {print $9, $7}' "$manifest" |

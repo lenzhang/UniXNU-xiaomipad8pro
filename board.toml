@@ -135,6 +135,6 @@ userland_manifest = "configs/userland.toml"
 ["package"."defconfig"]
 "macos-27.3-26C5035r" = "piano_macos_defconfig"
 
-[os_overrides."macos-27.3-26C5035r".payload.runtime.launchd_job_environment."com.unixnu.piano-system-support"]
+[os_overrides."macos-27.3-26C5035r".payload.runtime.launchd_job_environment."com.unixnu.piano-data-concurrent"]
 # Spell out the existing wait limit for this profile's resumed Data store.
 PIANO_DC_WAIT = "180"

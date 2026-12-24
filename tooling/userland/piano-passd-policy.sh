@@ -96,7 +96,8 @@ fi
 # Removal stops the agent before taking the lock, so it cannot re-disable passd
 # after rollback.
 if [ "$MODE" = --remove ]; then
-  bootout_if_loaded "$AGENT" || fail 'cannot unload policy agent'
+  # Both the view job and an older Piano Monitor registration of the bundled agent.
+  bootout_if_loaded "$AGENT" && bootout_if_loaded "$AGENT-aqua" || fail 'cannot unload policy agent'
 fi
 if [ "$MODE" = --check ]; then
   if ! gui; then say 'PENDING gui/501 absent; check again after login'; exit 0; fi
