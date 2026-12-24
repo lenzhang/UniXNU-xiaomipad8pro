@@ -304,6 +304,62 @@ void run_pvrtc(unsigned format)
     require(!wrong, "PVRTC " + std::to_string(format) + " differs from Apple's device");
 }
 
+// The depth resolve filters: Apple's own resolve and depth_resolve_fs reduce the same samples of a slanted plane.
+void run_depth_resolve(bool maximum)
+{
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> resolved[2] = {[device newTextureWithDescriptor:desc], [device newTextureWithDescriptor:desc]};
+    desc.textureType = MTLTextureType2DMultisample;
+    desc.sampleCount = 4;
+    id<MTLTexture> samples = [device newTextureWithDescriptor:desc];
+    auto* state = [MTLDepthStencilDescriptor new];
+    state.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> write = [device newDepthStencilStateWithDescriptor:state];
+    auto commands = [queue commandBuffer];
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        auto* p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = [pass ? codecs : probes newFunctionWithName:pass ? @"video_codec_vs" : @"slope_vs"];
+        p.fragmentFunction = pass ? [codecs newFunctionWithName:@"depth_resolve_fs"] : nil;
+        p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        p.rasterSampleCount = pass ? 1 : 4;
+        NSError* error = nil;
+        id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:&error];
+        require(pipeline != nil, error.localizedDescription.UTF8String ?: "depth pipeline");
+        auto* target = [MTLRenderPassDescriptor renderPassDescriptor];
+        target.depthAttachment.texture = pass ? resolved[1] : samples;
+        target.depthAttachment.loadAction = MTLLoadActionClear;
+        target.depthAttachment.storeAction = pass ? MTLStoreActionStore : MTLStoreActionStoreAndMultisampleResolve;
+        if (!pass) {
+            target.depthAttachment.resolveTexture = resolved[0];
+            target.depthAttachment.depthResolveFilter = maximum ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterMin;
+        }
+        piano_video_codec uniforms{};
+        uniforms.plane = maximum;
+        auto encoder = [commands renderCommandEncoderWithDescriptor:target];
+        [encoder setRenderPipelineState:pipeline];
+        [encoder setDepthStencilState:write];
+        [encoder setFragmentTexture:pass ? samples : nil atIndex:0];
+        [encoder setFragmentBytes:&uniforms length:sizeof uniforms atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [encoder endEncoding];
+    }
+    id<MTLBuffer> bytes[2];
+    auto blit = [commands blitCommandEncoder];
+    for (unsigned i = 0; i < 2; ++i) {
+        bytes[i] = [device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+        [blit copyFromTexture:resolved[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                     toBuffer:bytes[i] destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+    }
+    [blit endEncoding];
+    finish(commands);
+    const auto* apple = static_cast<const float*>(bytes[0].contents);
+    require(apple[0] != apple[1] && apple[0] != apple[W], "the plane is slanted");
+    printf("depth  %-14s %s\n", maximum ? "max" : "min", memcmp(apple, bytes[1].contents, W * H * 4) ? "differs" : "equal");
+    require(!memcmp(apple, bytes[1].contents, W * H * 4), "depth resolve differs from Apple's filter");
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -325,6 +381,8 @@ int main(int argc, char** argv)
             kernel void compare(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], constant uint& level [[buffer(0)]],
                                 device atomic_uint& wrong [[buffer(1)]], uint2 p [[thread_position_in_grid]])
             { if (any(abs(a.read(p, level) - b.read(p)) > 1e-6)) atomic_fetch_add_explicit(&wrong, 1, memory_order_relaxed); }
+            vertex float4 slope_vs(uint i [[vertex_id]])
+            { const float2 p(i == 1 ? 3 : -1, i == 2 ? 3 : -1); return float4(p, .5 + .19 * p.x + .13 * p.y, 1); }
             vertex float4 fill_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
             // In-gamut colours, smooth enough that neighbours differ on both axes.
             fragment float4 fill_fs(float4 p [[position]], constant float4& seed [[buffer(0)]])
@@ -352,6 +410,11 @@ int main(int argc, char** argv)
             for (unsigned format = 160; format < 168; ++format) {
                 if (getenv("FORMAT") && unsigned(atoi(getenv("FORMAT"))) != format) continue;
                 try { run_pvrtc(format); }
+                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+            }
+            for (const bool maximum : {false, true}) {
+                if (getenv("FORMAT")) continue;
+                try { run_depth_resolve(maximum); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
             if (failed) return 1;

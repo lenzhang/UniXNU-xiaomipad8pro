@@ -214,6 +214,21 @@ struct PvrtcImage {
     }
 };
 
+// The nearest or (plane 1) farthest depth of a pixel's samples.
+struct ResolvedDepth { float value [[depth(any)]]; };
+
+fragment ResolvedDepth depth_resolve_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
+                                        depth2d_ms<float> samples [[texture(0)]])
+{
+    const uint2 pixel = uint2(position.xy);
+    float value = samples.read(pixel, 0);
+    for (uint i = 1; i < samples.get_num_samples(); ++i) {
+        const float next = samples.read(pixel, i);
+        value = codec.plane ? max(value, next) : min(value, next);
+    }
+    return {value};
+}
+
 static int4 pvrtc_colour(uint bits, bool second)
 {
     // The first colour gives its lowest bit to the block's modulation mode: one blue bit less.
