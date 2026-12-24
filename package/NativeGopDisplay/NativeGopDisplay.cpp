@@ -3995,20 +3995,23 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
     return status;
 }
 
+// kIOReturnSuccess: the family retired the current swap (it releases it and clears kCurrentSwap). Its own return register is the leftover
+// of a void trace call, 0x318001ea on a normal completion (rea-1222/REA-swap-complete-return-1224.md), and it records the finished ID in
+// kLastCompletedSwap only for drop reasons 0 and 15, while this driver also programs a swap with bit 3 alone.
 IOReturn NativeGopDisplay::swap_complete_gated()
 {
     IOMFBSwapIORequest *cur = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
     const uint32_t curID = cur ? at<uint32_t>(cur, kSwapID) : 0;
     const bool cursorOnly = curID != 0 && fSwapTimeline->isMarkedCursorSwap(curID);
-    const IOReturn status = IOMobileFramebufferLegacy::swap_complete_gated();
-    if (status == kIOReturnSuccess) {
-        if (cursorOnly)
-            fSwapTimeline->noteCursorComplete(curID);
-        else if (curID)
-            fSwapTimeline->noteComplete(curID);
-        swapChanged_gated();
-    }
-    return status;
+    IOMobileFramebufferLegacy::swap_complete_gated();
+    if (!cur || at<IOMFBSwapIORequest *>(this, kCurrentSwap) == cur)
+        return kIOReturnNotReady;
+    if (cursorOnly)
+        fSwapTimeline->noteCursorComplete(curID);
+    else if (curID)
+        fSwapTimeline->noteComplete(curID);
+    swapChanged_gated();
+    return kIOReturnSuccess;
 }
 
 void NativeGopDisplay::swapEdge_gated(uint64_t now)

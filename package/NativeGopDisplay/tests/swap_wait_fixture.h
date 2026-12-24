@@ -216,7 +216,8 @@ inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()
     auto *display = static_cast<NativeGopDisplay *>(this);
     if (display->current && display->fFrameInfoMode)
         display->familyComplete(true);
-    return kIOReturnSuccess;
+    display->current = nullptr;
+    return 0x318001ea;   // the leftover of the family's last trace call, not a status (REA-swap-complete-return-1224.md)
 }
 
 inline IOReturn IOMobileFramebufferLegacy::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *head,

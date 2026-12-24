@@ -143,7 +143,15 @@ template<class T> T &at(void *object, size_t offset)
 static char gLastLog[1024];
 #define GOPLOG(...) (std::snprintf(gLastLog, sizeof(gLastLog), __VA_ARGS__), std::fputs(gLastLog, stdout))
 #define IOLog(...) GOPLOG(__VA_ARGS__)
-struct NativeGopDisplay : OSObject {
+// The family's completion is void in effect: its return register holds what its last trace call left there (0x318001ea on the
+// device, REA-swap-complete-return-1224.md). What it does is retire the current swap; it records the ID only for some drop reasons.
+struct IOMobileFramebufferLegacy : OSObject {
+    uint64_t familyCompletions = 0;
+    IOReturn familyLeftover = 0x318001ea;
+    bool familyRetires = true;
+    IOReturn swap_complete_gated();
+};
+struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint32_t fRefreshHz = pianodpu::modes::kInheritedModeHz, fDpuModeHz = fRefreshHz;
     bool fPhysical = false, fFlipMode = true, fRefreshContract = true, fDynamicRefresh = false;
     bool fBuiltin = true, fNativeModes = false;
@@ -223,18 +231,13 @@ struct NativeGopDisplay : OSObject {
     void markScaleTerminal() {}
     IOService *dpuService(bool) { return nullptr; }
     bool vblankReady() const { return !fVblankDead && fVblankIrq; }
-    uint64_t vsyncs = 0, familyCompletions = 0;
-    IOReturn familyCompletionStatus = kIOReturnSuccess;
+    uint64_t vsyncs = 0;
     bool fRelbufInfo = false;
     IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;
     struct { uint64_t absoluteLatch = 0; } fFrameInfoPending;
     void swapChanged_gated() { ++vsyncs; }
     void swapEdge_gated(uint64_t);
-    IOReturn swap_complete_gated()
-    {
-        ++familyCompletions;
-        return familyCompletionStatus;
-    }
+    IOReturn swap_complete_gated();
     void completeDisplaySwap_gated(IOMFBSwapIORequest *);
     struct DrainResult { uint64_t pacedWake; bool waitingForTime, waitingForHold; };
     DrainResult drainSwaps_gated(uint64_t)
@@ -291,6 +294,24 @@ constexpr auto kFenceQueueFirst = &NativeGopDisplay::fence;
 constexpr auto kLastCompletedSwap = &NativeGopDisplay::lastCompleted;
 constexpr auto kHardwarePowered = &NativeGopDisplay::powered;
 constexpr auto kHardwareStarted = &NativeGopDisplay::started;
+
+inline IOReturn IOMobileFramebufferLegacy::swap_complete_gated()
+{
+    auto *display = static_cast<NativeGopDisplay *>(this);
+    ++familyCompletions;
+    if (familyRetires && display->current) {
+        if (display->current->dropReasons == 0 || display->current->dropReasons == 15)
+            display->lastCompleted = display->current->id;
+        display->current = nullptr;
+    }
+    return familyLeftover;
+}
+
+static void completeCurrent(NativeGopDisplay &display, IOMFBSwapIORequest &swap)
+{
+    display.current = &swap;
+    display.completeDisplaySwap_gated(&swap);
+}
 
 static void testHardwareTimedPresent(IOInterruptEventSource &irq)
 {
@@ -580,7 +601,7 @@ static void testCompletionVblanks(IOInterruptEventSource &irq)
         now = completion;
         assert(!display.fVblIdle);       // a waiting swap keeps the tick live at every latency
         display.fWaitingSwap = nullptr;
-        display.completeDisplaySwap_gated(&swap);
+        completeCurrent(display, swap);
         display.swap_begin_gated();       // jobDoneAction's completion tail
         assert(display.familyCompletions == 1);
         assert(display.fSwapTimeline->completionVbl.left == 2);
@@ -629,7 +650,7 @@ static void testCompletionWhileAlreadyIdle(IOInterruptEventSource &irq)
     assert(display.fIdleStops == 1 && display.fSwapTimeline->completionVbl.idle == 0);
 
     IOMFBSwapIORequest swap{};
-    display.completeDisplaySwap_gated(&swap);
+    completeCurrent(display, swap);
     display.swap_begin_gated();
     assert(display.fSwapTimeline->completionVbl.idle == 1);
     assert(display.fSwapTimeline->completionVbl.left == 2);
@@ -646,7 +667,7 @@ static void testCompletionWhileAlreadyIdle(IOInterruptEventSource &irq)
     display.fSwapTimeline->completionVbl.left = 1;
     display.fVblIdle = true;
     display.fVBLDue = 0;
-    display.completeDisplaySwap_gated(&swap);
+    completeCurrent(display, swap);
     assert(display.fSwapTimeline->completionVbl.lt2 == 1);
     std::puts("GOP completion VBL: an already-idle completion rearms two vsyncs; idle and lt2 counters verified");
 }
@@ -674,7 +695,7 @@ static void testCompletionSoftwareTimer()
     now = completion;
     assert(!display.fVblIdle);
     display.fWaitingSwap = nullptr;
-    display.completeDisplaySwap_gated(&swap);
+    completeCurrent(display, swap);
     display.swap_begin_gated();
     const uint64_t before = display.vsyncs;
     for (unsigned i = 0; i < 6 && display.timer.due; ++i) {
@@ -708,7 +729,7 @@ static void beginCompletionGrace(NativeGopDisplay &display, IOInterruptEventSour
     display.fWaitingSwap = &swap;
     display.swap_begin_gated();
     display.fWaitingSwap = nullptr;
-    display.completeDisplaySwap_gated(&swap);
+    completeCurrent(display, swap);
     display.swap_begin_gated();       // jobDoneAction's completion tail
     assert(display.familyCompletions == 1 && display.fSwapTimeline->completionVbl.left == 2);
     assert(display.fVblIdle && display.fVblankArmed && display.fVBLDue && display.timer.due);
@@ -743,7 +764,7 @@ static void testWakeAfterDark(IOInterruptEventSource &irq)
     assert(display.fSwapTimeline->completionVbl.left == 0);
     assert(!display.fVblankArmed && !display.timer.due);   // no dark debt to repay, no spurious wake tick
 
-    display.completeDisplaySwap_gated(&swap);              // the first real completion after wake
+    completeCurrent(display, swap);              // the first real completion after wake
     display.swap_begin_gated();
     assert(display.fSwapTimeline->completionVbl.lt2 == 0);
     assert(display.fSwapTimeline->completionVbl.left == 2);
@@ -767,7 +788,7 @@ static void testCompletionWhileDark(IOInterruptEventSource &irq)
     display.fVblIdle = true;
     IOMFBSwapIORequest swap{};
     display.publishDisplayPower(false);
-    display.completeDisplaySwap_gated(&swap);
+    completeCurrent(display, swap);
     display.swap_begin_gated();       // production drain plus dark early return
     assert(display.familyCompletions == 1);
     assert(display.fSwapTimeline->completionVbl.left == 0);
@@ -796,7 +817,7 @@ static void testWaitingSwapPowersOff(IOInterruptEventSource &irq)
 
     display.publishDisplayPower(false);                   // active waiting swap: the old gate missed this
     display.fWaitingSwap = nullptr;
-    display.completeDisplaySwap_gated(&swap);             // queued jobDoneAction completion while dark
+    completeCurrent(display, swap);             // queued jobDoneAction completion while dark
     display.swap_begin_gated();
     const uint64_t before = display.vsyncs;
     irq.pending = false;
@@ -811,18 +832,43 @@ static void testWaitingSwapPowersOff(IOInterruptEventSource &irq)
     std::puts("GOP dark tick: off with a waiting swap disarms; dark completion/drain cannot restart it");
 }
 
-static void testFailedCompletion()
+// Whether a swap completed is what the family did with it, never its return register.
+static void testCompletionResult()
 {
-    NativeGopDisplay display;
-    display.fVblankIrq = nullptr;
-    display.fVblIdle = true;
-    display.familyCompletionStatus = kIOReturnAborted;
-    IOMFBSwapIORequest swap{};
-    display.completeDisplaySwap_gated(&swap);
-    assert(display.familyCompletions == 1);
-    assert(display.fSwapTimeline->completionVbl.left == 0);
-    assert(display.fSwapTimeline->completionVbl.idle == 0 && display.fVblIdle);
-    std::puts("GOP completion admission: a failed family completion takes no debt");
+    for (const IOReturn leftover : {IOReturn(0x318001ea), kIOReturnSuccess, kIOReturnAborted}) {
+        NativeGopDisplay display;
+        display.fVblankIrq = nullptr;
+        display.fVblIdle = true;
+        display.familyLeftover = leftover;
+        const auto &completion = display.fSwapTimeline->completionVbl;
+        IOMFBSwapIORequest failed{}, shown{}, cursor{}, reason{};
+        failed.id = 10;
+        display.familyRetires = false;
+        completeCurrent(display, failed);                 // still the current swap: nothing was released
+        assert(display.familyCompletions == 1 && display.current == &failed);
+        assert(!completion.taken && !completion.left && !completion.idle && display.fVblIdle);
+        assert(!display.swapState.hasCompleted && !display.vsyncs);
+
+        display.familyRetires = true;
+        shown.id = 11;
+        completeCurrent(display, shown);
+        if (completion.left != 2)
+            std::fprintf(stderr, "completion with leftover=%#x: left=%u taken=%llu\n", static_cast<unsigned>(leftover), completion.left,
+                         static_cast<unsigned long long>(completion.taken));
+        assert(completion.taken == 1 && completion.left == 2 && completion.idle == 1);
+        assert(display.swapState.completedSwapID == 11 && display.vsyncs == 1);   // noteComplete, and the waiters are woken
+
+        cursor.id = 12;
+        display.fSwapTimeline->markCursorSwap(12);
+        completeCurrent(display, cursor);
+        assert(display.swapState.isCursorCompleted(12) && display.swapState.completedSwapID == 11 && completion.taken == 1);
+
+        reason.id = 13;
+        reason.dropReasons = 8;                           // the driver programs it; the family does not record its ID
+        completeCurrent(display, reason);
+        assert(display.lastCompleted == 12 && completion.taken == 2 && display.swapState.completedSwapID == 13);
+    }
+    std::puts("GOP completion admission: a retired swap completed whatever the return register holds; an unretired one did not");
 }
 
 static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
@@ -837,7 +883,7 @@ static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
     for (uint32_t id = 1; id <= 119; ++id) {              // one second of coalesced pointer moves at 120 Hz
         cursor.id = id;
         display.fSwapTimeline->markCursorSwap(id);
-        display.completeDisplaySwap_gated(&cursor);
+        completeCurrent(display, cursor);
         display.swap_begin_gated();
     }
     assert(display.familyCompletions == 119);
@@ -848,7 +894,7 @@ static void testCursorCompletionIdleStops(IOInterruptEventSource &irq)
 
     IOMFBSwapIORequest base{};
     base.id = 1000;                                       // a cursor present does not release this app drawable
-    display.completeDisplaySwap_gated(&base);
+    completeCurrent(display, base);
     assert(display.fSwapTimeline->completionVbl.left == 2);
     assert(display.fSwapTimeline->completionVbl.idle == 1 && display.fSwapTimeline->completionVbl.lt2 == 0);
     std::puts("GOP cursor completion: 119 cursor-only completions cause no debt/re-arm/idle-stop; a base completion does");
@@ -905,16 +951,16 @@ static void testCompletionCounter()
     IOMFBSwapIORequest swap{};
     const auto complete = [&](uint32_t id) {
         swap.id = id;
-        display.completeDisplaySwap_gated(&swap);
+        completeCurrent(display, swap);
     };
     for (uint32_t id = 1; id <= 3; ++id)
         complete(id);
     assert(completion.taken == 3);
     display.fSwapTimeline->markCursorSwap(4);
     complete(4);                                          // cursor-only
-    display.familyCompletionStatus = kIOReturnAborted;
+    display.familyRetires = false;
     complete(5);                                          // failed
-    display.familyCompletionStatus = kIOReturnSuccess;
+    display.familyRetires = true;
     display.publishDisplayPower(false);
     complete(6);                                          // dark
     assert(display.familyCompletions == 6 && completion.taken == 3);
@@ -938,7 +984,7 @@ static int regressionCase(const char *name, IOInterruptEventSource &irq)
     else if (!strcmp(name, "dark-wake")) testWakeAfterDark(irq);
     else if (!strcmp(name, "dark-completion")) testCompletionWhileDark(irq);
     else if (!strcmp(name, "dark-waiting")) testWaitingSwapPowersOff(irq);
-    else if (!strcmp(name, "completion-result")) testFailedCompletion();
+    else if (!strcmp(name, "completion-result")) testCompletionResult();
     else if (!strcmp(name, "cursor-idle")) testCursorCompletionIdleStops(irq);
     else if (!strcmp(name, "wake-vblank-wait")) testVblankWaitAfterWake(irq);
     else if (!strcmp(name, "completion-counter")) testCompletionCounter();
@@ -959,7 +1005,7 @@ int main(int argc, char **argv)
     testWakeAfterDark(irq);
     testCompletionWhileDark(irq);
     testWaitingSwapPowersOff(irq);
-    testFailedCompletion();
+    testCompletionResult();
     testCursorCompletionIdleStops(irq);
     testVblankWaitAfterWake(irq);
     testCompletionCounter();

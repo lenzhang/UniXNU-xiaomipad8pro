@@ -259,10 +259,10 @@ int main()
     assert(!d.swap_wait(nullptr,11,1,0) && d.gate.sleeps==1);
     d.gate.sleeps=0;
     d.timeline.noteSubmit(12);
-    d.current=&fence;
+    IOMFBSwapIORequest latched{12};
+    d.current=&latched;
     d.gate.onSleep=[](OSObject *o){
         auto &g=*static_cast<NativeGopDisplay *>(o);
-        g.current=nullptr;
         g.lastCompleted=12;
         assert(!g.swap_complete_gated());
     };
@@ -295,6 +295,7 @@ int main()
         h.gate.onSleep=[](OSObject *o){
             auto &g=*static_cast<NativeGopDisplay *>(o);
             if(g.gate.sleeps<3)return;   // the hold ends, 22 is programmed, then latches at the third edge
+            g.current=g.queue;
             g.queue=nullptr;
             g.lastCompleted=22;
             assert(!g.swap_complete_gated());

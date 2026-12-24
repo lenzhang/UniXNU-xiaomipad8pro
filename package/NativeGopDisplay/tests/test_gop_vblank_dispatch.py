@@ -41,7 +41,8 @@ def main():
         ['bool NativeGopDisplay::vblankArm', 'void NativeGopDisplay::vblankTick',
          'void NativeGopDisplay::vblankIrqFired', 'bool NativeGopDisplay::deferTimedPresent',
          'void NativeGopDisplay::vblFired', 'void NativeGopDisplay::publishDisplayPower',
-         'void NativeGopDisplay::swapEdge_gated', 'void NativeGopDisplay::completeDisplaySwap_gated',
+         'IOReturn NativeGopDisplay::swap_complete_gated', 'void NativeGopDisplay::swapEdge_gated',
+         'void NativeGopDisplay::completeDisplaySwap_gated',
          'bool NativeGopDisplay::swapActive_gated', 'IOReturn NativeGopDisplay::waitForSwap_gated',
          'IOReturn NativeGopDisplay::swap_begin_gated'], args.revision)
     eligibility = methods('package/NativeGopDisplay/NativeGopDisplay.cpp', [], args.revision,
