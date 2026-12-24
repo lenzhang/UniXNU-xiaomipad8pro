@@ -65,7 +65,7 @@ struct PrivateMemoryLayout {
     uint32_t per_item, per_sp;
     uint64_t bytes;
 };
-PrivateMemoryLayout private_memory_layout(uint8_t item_units);
+PrivateMemoryLayout private_memory_layout(const piano_direct_shader& shader);
 
 // Limit the experiment to ordinary direct launches on both sides of a
 // boundary. Keep the existing drains around the PS instrlen workaround,

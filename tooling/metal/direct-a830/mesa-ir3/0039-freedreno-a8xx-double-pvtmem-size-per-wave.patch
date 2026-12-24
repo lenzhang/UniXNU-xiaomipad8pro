@@ -1,0 +1,47 @@
+From 791d6d0fafe973e8bfbb9af6feed48c88ed252a8 Mon Sep 17 00:00:00 2001
+From: Rob Clark <rob.clark@oss.qualcomm.com>
+Date: Mon, 23 Nov 2026 09:53:06 -0800
+Subject: [PATCH] freedreno/a8xx: Implement QCTDD10982019 for gen8
+
+First a8xx gen needs to double pvtmem size in per-wave layout.
+
+Signed-off-by: Rob Clark <rob.clark@oss.qualcomm.com>
+Part-of: <https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46640>
+(cherry picked from commit 791d6d0fafe973e8bfbb9af6feed48c88ed252a8)
+
+Direct backport: device info only. The pin has no quirks table, so upstream's
+quirks.QCTDD10982019_double_pvtmem_size is props.double_pvtmem_size_quirk here.
+The size itself is computed in direct-a830/pm4.cpp (private_memory_layout), as
+upstream does in tu_setup_pvtmem. Turnip, computerator and gallium hunks are
+left out: this build does not compile them.
+---
+diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
+--- a/src/freedreno/common/freedreno_dev_info.h
++++ b/src/freedreno/common/freedreno_dev_info.h
+@@ -501,6 +501,12 @@
+        * predt/predf and prede).
+        */
+       bool alias_predication_quirk;
++
++      /* QCTDD10982019: hw calculates pvtmem address using wave128, so
++       * driver needs to account for this by doubling the pvtmem size in
++       * per-wave layout.
++       */
++      bool double_pvtmem_size_quirk;
+    } props;
+ };
+
+diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
+--- a/src/freedreno/common/freedreno_devices.py
++++ b/src/freedreno/common/freedreno_devices.py
+@@ -1354,7 +1354,9 @@
+         gmem_ccu_depth_cache_fraction = CCUColorCacheFraction.FULL.value,
+         gmem_per_ccu_depth_cache_size = 256 * 1024,
+
+-        has_salu_int_narrowing_quirk = True
++        has_salu_int_narrowing_quirk = True,
++
++        double_pvtmem_size_quirk = True,
+ )
+
+ a8xx_gen2 = GPUProps(

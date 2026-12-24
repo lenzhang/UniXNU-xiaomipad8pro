@@ -18,16 +18,19 @@
 
 namespace piano::a830::detail {
 
-PrivateMemoryLayout private_memory_layout(uint8_t item_units)
+PrivateMemoryLayout private_memory_layout(const piano_direct_shader& shader)
 {
-    if (!item_units)
+    if (!shader.private_item_units)
         return {};
     static const auto info = [] {
         const fd_dev_id id{.chip_id = PIANO_GPU_CHIP_ID};
         return fd_dev_info(&id);
     }();
-    const uint32_t item = uint32_t(item_units) * 512;
-    const uint32_t per_sp = (item * info.fibers_per_sp + 4095) & ~4095u;
+    const uint32_t item = uint32_t(shader.private_item_units) * 512;
+    uint32_t per_sp = (item * info.fibers_per_sp + 4095) & ~4095u;
+    // As in Turnip's tu_setup_pvtmem: the first A8xx generation addresses per-wave memory as if waves had 128 fibers.
+    if (shader.private_per_wave && info.props.double_pvtmem_size_quirk)
+        per_sp *= 2;
     return {item, per_sp, uint64_t(per_sp) * info.num_sp_cores};
 }
 
@@ -166,7 +169,7 @@ uint32_t workgroup_tile_height(uint32_t local_y, bool z_column)
 auto shader_registers(const Dispatch& d)
 {
     const auto& v = d.shader;
-    const auto scratch = private_memory_layout(v.private_item_units);
+    const auto scratch = private_memory_layout(v);
     const auto wave = v.supports_double_threadsize && !v.double_threadsize ? THREAD64 : THREAD128;
     const auto const_mode = v.constlen > 256 ? CONSTLEN_512 :
                             v.constlen > 192 ? CONSTLEN_256 :
@@ -237,7 +240,7 @@ bool valid_layout(const Dispatch& d)
         !d.code.contains(d.code.address, v.binary_bytes, 128) ||
         !d.writeback.contains(d.writeback.address, sizeof(uint32_t), 4) || !d.tag)
         return false;
-    const auto scratch = private_memory_layout(v.private_item_units);
+    const auto scratch = private_memory_layout(v);
     if (v.private_per_wave > 1 || (v.private_item_units && !std::has_single_bit(v.private_item_units)) ||
         scratch.per_sp >= (1u << 30) ||
         (scratch.bytes ? !d.private_memory.contains(d.private_memory.address, scratch.bytes, 32) :
