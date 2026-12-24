@@ -458,6 +458,14 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
             else if (op.kind == Kind::draw) printf("model-debug ca %zu %s count=%llu inst=%llu blend=%d target=0x%llx vp=%s sc=%s fn=%s sampled=%zu\n", i, op.selector,
                 (unsigned long long)op.count, (unsigned long long)op.instances, int(op.blend), (unsigned long long)op.target, text(op.viewport).c_str(), text(op.scissor).c_str(), op.functions.c_str(), op.sampled.size());
         }
+        for (size_t i = 0; i < ops.size(); i++) {
+            const Op &op = ops[i];
+            if (op.kind != Kind::dispatch) continue;
+            printf("model-debug dispatch %zu %s", i, op.function.c_str());
+            for (const auto &b : op.bound)
+                printf(" %s0x%llx", std::find(op.writes.begin(), op.writes.end(), b.first) != op.writes.end() ? "write:" : "", (unsigned long long)b.first);
+            printf("\n");
+        }
         for (size_t i = 0; i < kernelDraws.size() && i < 140; i++) {
             const auto &k = kernelDraws[i];
             printf("model-debug kernel %zu target=0x%llx sc=[%d,%d %d,%d] vp=[%g,%g %g,%g] blend=%u mask=%u op=%u verts=%u sampled=%u", i, (unsigned long long)k.target,
@@ -589,8 +597,10 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
                     if (op.kind == Kind::draw && op.target == t) makes = true, inputs = op.sampled;
                     else if (op.kind == Kind::dispatch && std::find(op.writes.begin(), op.writes.end(), t) != op.writes.end()) {
                         makes = compute = true;
+                        // `writes` holds what the dispatch may write; a read-write intermediate (Core Animation's blur
+                        // chain) is an input of the next stage all the same.
                         for (const auto &binding : op.bound)
-                            if (std::find(op.writes.begin(), op.writes.end(), binding.first) == op.writes.end()) inputs.push_back(binding.first);
+                            if (binding.first != t) inputs.push_back(binding.first);
                     }
                     if (!makes) continue;
                     for (uint64_t in : inputs) {
