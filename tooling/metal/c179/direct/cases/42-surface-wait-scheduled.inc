@@ -529,6 +529,64 @@ static void dm120(id<MTLDevice> device, char** argv)
     }
 }
 
+// Three submits while the kernel refuses display holds with `status`: each one waits until its frame is in the
+// ring. Returns how many hold requests they sent.
+static unsigned submitWithRefusedHolds(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLTexture> target,
+                                       id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vertex, IOReturn status)
+{
+    auto refuseHolds = symbol<decltype(&piano_phase3_host_refuse_display_holds)>("piano_phase3_host_refuse_display_holds");
+    auto holdRequests = symbol<decltype(&piano_phase3_host_display_hold_requests)>("piano_phase3_host_display_hold_requests");
+    refuseHolds(status);
+    const unsigned requests = holdRequests();
+    for (unsigned i = 0; i < 3; ++i) {
+        const auto pause = std::make_shared<HostEncodeGate>();
+        auto holder = pauseHostEncodeWorker(device, *pause);
+        const unsigned renders = readStats().renders;
+        auto frame = [queue commandBuffer];
+        dm42Fixture::encodeDrawPass(frame, target, pipeline, vertex, i);
+        auto returned = dispatch_semaphore_create(0);
+        __block BOOL accepted = NO;
+        __block unsigned atReturn = 0;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            accepted = submitToFIFO(frame);
+            atReturn = readStats().renders;
+            dispatch_semaphore_signal(returned);
+        });
+        const bool early = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC)) == 0;
+        dispatch_semaphore_signal(pause->release);
+        require(!early, "dm196 a submit without a hold returned before its frame was in the ring");
+        require(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 && accepted &&
+                    atReturn == renders + 1, "dm196 the submit returns once its frame is in the ring");
+        withinTwoSeconds(^{
+            [holder waitUntilCompleted];
+            [frame waitUntilCompleted];
+        });
+        require(frame.status == MTLCommandBufferStatusCompleted && !frame.error, "dm196 frame completes");
+    }
+    refuseHolds(kIOReturnSuccess);
+    return holdRequests() - requests;
+}
+
+static void dm196(id<MTLDevice> device, char** argv)
+{
+    auto graphics = library(device, argv[2]);
+    auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto queue = [device newCommandQueue];
+    const PixelSurface surface(64, 64, false);
+    auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
+    require(pipeline && vertex && queue && target, "dm196 setup");
+    const auto submit = [&](IOReturn status) {
+        return submitWithRefusedHolds(device, queue, target, pipeline, vertex, status);
+    };
+    const unsigned full = submit(kIOReturnNoResources), notReady = submit(kIOReturnNotReady);
+    const unsigned refused = submit(kIOReturnNotPrivileged), later = submit(kIOReturnNotPrivileged);
+    printf("dm-196: hold requests of 3 submits: no resources=%u not ready=%u not privileged=%u then=%u\n",
+           full, notReady, refused, later);
+    require(full == 3 && notReady == 3, "dm196 a refusal that can change is asked again at every submit");
+    require(refused == 1 && later == 0, "dm196 the process stops asking after NotPrivileged");
+}
+
 static void dm42(id<MTLDevice> device, char** argv)
 {
     auto graphics = library(device, argv[2]);

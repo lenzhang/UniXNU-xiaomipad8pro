@@ -123,6 +123,11 @@ extern "C" void piano_phase3_host_display_hold_stats(DirectHostDisplayHolds*);
 // which answered every out-of-line call kIOReturnUnsupported (W-133).
 enum class DirectHostKernelEntry { descriptor, kc678a9098 };
 extern "C" void piano_phase3_host_kernel_entry(DirectHostKernelEntry);
+// Every display hold request answers status, as the kernel does to a process that is not the display's
+// (kIOReturnNotPrivileged) or while its table is full (kIOReturnNoResources). kIOReturnSuccess: normal again.
+extern "C" void piano_phase3_host_refuse_display_holds(int status);
+// The hold requests (take and end) that reached the kernel.
+extern "C" unsigned piano_phase3_host_display_hold_requests();
 extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.
 extern "C" bool piano_phase3_host_swap_fence_at(uint64_t* fence, uint64_t timeoutMs, uint64_t submittedAt);
