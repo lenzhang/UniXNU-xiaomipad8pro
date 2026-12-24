@@ -22,7 +22,7 @@ tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SA
 | `padside.sh` | target side (bash 3.2, no Python on the tablet): `probe`, `shard` (watchdog), `logwin`, `fetch`, `sums`. |
 | `suites/*.json` | suite specs: kind (gtest, deqp, percase, matrix), program, list/run arguments, name normalization, shard size, timeouts. |
 | `metalmatrix/` | our Metal-level differential matrix (1350 cases; canonical float readback + hash + raw image). |
-| `redirect/redirect_nam.c` | `DYLD_INSERT_LIBRARIES` interposer: loads a candidate `NativeAdrenoMetal.bundle` into the suite processes only. |
+| `redirect/redirect_nam.c` | `DYLD_INSERT_LIBRARIES` interposer: loads a candidate `NativeAdrenoMetal*.bundle` (any submit ABI's name) into the suite processes only. |
 | `fake/fake_suite.c` | fake gtest/percase/matrix suite that passes, fails, skips, crashes, aborts and hangs on command (self-test). |
 | `recipes/pins.txt`, `recipes/suites.sh` | upstream revisions and the build recipe (all trees and outputs outside the repository). |
 | `expectations/S.txt` | known differences: `PATTERN<TAB>CLASSES<TAB>LEDGER-ID[<TAB>NOTE]`; the regression gate. |
@@ -46,7 +46,7 @@ tests/test-conformance.py          # host self-test (fake suite); CONFORMANCE_SA
   never breaks a held lock, waits while a pipeline tmux session (`autogo*`, `rerun*`, `chain-*`, `c1f*`) exists, releases
   the lock after `--max-hold-min` (default 15) and takes it again after `--hold-gap-s`. Files go under
   `--pad-root` (default `/private/var/tmp/conformance-1223`); nothing is installed, nothing outside that folder is written.
-* **Candidate driver**: `--candidate PATH/NativeAdrenoMetal.bundle --redirect-dylib redirect_nam.dylib` pushes the bundle and
+* **Candidate driver**: `--candidate PATH/NativeAdrenoMetal6.bundle --redirect-dylib redirect_nam.dylib` pushes the bundle and
   the interposer next to the suite and sets `DYLD_INSERT_LIBRARIES` + `PIANO_ALT_NAM_EXEC` for the suite processes only.
   Build the interposer with `clang -dynamiclib -O2 redirect/redirect_nam.c -o redirect_nam.dylib`.
 * **GUI session** (`--gui-session SECRET_FILE`, tablet): an ssh login has no window-server bootstrap, and ANGLE's tests

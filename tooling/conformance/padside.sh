@@ -80,9 +80,9 @@ probe)
   echo "PROBE boottime=$(/usr/sbin/sysctl -n kern.boottime 2>/dev/null | /usr/bin/sed -E 's/.*sec = ([0-9]+),.*/\1/') now=$(/bin/date +%s) console=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null) user=$(/usr/bin/id -un)"
   echo "PROBE $(guipids)"
   echo "PROBE free_kb=$(/bin/df -k "$ROOT" | /usr/bin/awk 'NR==2{print $4}')"
-  for f in /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal \
-           /System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/MacOS/libpiano_a830_direct.dylib; do
-    [ -f "$f" ] && echo "PROBE driver $(/usr/bin/shasum -a 256 "$f" | /usr/bin/cut -c1-16) ${f##*/}"
+  for f in /System/Library/Extensions/NativeAdrenoMetal*.bundle/Contents/MacOS/NativeAdrenoMetal \
+           /System/Library/Extensions/NativeAdrenoMetal*.bundle/Contents/MacOS/libpiano_a830_direct.dylib; do
+    [ -f "$f" ] && echo "PROBE driver $(/usr/bin/shasum -a 256 "$f" | /usr/bin/cut -c1-16) ${f#/System/Library/Extensions/}"
   done
   counters | /usr/bin/sed 's/^/PROBE-CTR /'
   echo "PROBE-END"

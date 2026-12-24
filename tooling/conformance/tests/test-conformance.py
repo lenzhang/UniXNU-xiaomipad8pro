@@ -601,8 +601,8 @@ class Redirect(unittest.TestCase):
     def test_redirect(self):
         tmp = Path(tempfile.mkdtemp(prefix='conformance-redirect-'))
         try:
-            def lib(where, value):
-                d = tmp / where / 'NativeAdrenoMetal.bundle' / 'Contents' / 'MacOS'
+            def lib(where, value, bundle='NativeAdrenoMetal6.bundle'):
+                d = tmp / where / bundle / 'Contents' / 'MacOS'
                 d.mkdir(parents=True)
                 src = tmp / f'{where}.c'
                 src.write_text(f'int who(void) {{ return {value}; }}\n')
@@ -622,6 +622,11 @@ class Redirect(unittest.TestCase):
             red = subprocess.run([str(tmp / 'loader'), str(inst)], capture_output=True, env=env)
             self.assertIn(b'who=2', red.stdout, red.stderr)
             self.assertIn(b'redirect_nam: ', red.stderr)
+            for name, who in (('NativeAdrenoMetal.bundle', b'who=2'), ('NativeAdrenoMetal12.bundle', b'who=2'),
+                              ('NativeAdrenoMetalX.bundle', b'who=3'), ('MyNativeAdrenoMetal6.bundle', b'who=3')):
+                path = lib(name, 3, name)
+                got = subprocess.run([str(tmp / 'loader'), str(path)], capture_output=True, env=env)
+                self.assertIn(who, got.stdout, f'{name}: {got.stderr}')
             other = subprocess.run([str(tmp / 'loader'), str(tmp / 'candidate.c')], capture_output=True, env=env)
             self.assertEqual(other.returncode, 9, 'other paths pass through untouched')
         finally:

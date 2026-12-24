@@ -823,7 +823,7 @@ def cmd_run(args):
         cand = Path(args.candidate).resolve()
         redirect = Path(args.redirect_dylib).resolve()
         if not (cand / 'Contents/MacOS/NativeAdrenoMetal').is_file() or not redirect.is_file():
-            raise SystemExit('--candidate needs NativeAdrenoMetal.bundle and --redirect-dylib')
+            raise SystemExit('--candidate needs a NativeAdrenoMetal*.bundle and --redirect-dylib')
         if target.remote:
             extra = [(cand, f'_cand/{cand.name}'), (redirect, '_redirect')]
             base = f'{target.root}/bin'
@@ -1466,7 +1466,7 @@ def main(argv=None):
                    help='stop when this many shards in a row end before their first case')
     p.add_argument('--jobs', type=int, default=1, help='parallel shards on a local target (a tablet always runs one)')
     p.add_argument('--env', action='append', help='VAR=VALUE for the suite process')
-    p.add_argument('--candidate', help='a NativeAdrenoMetal.bundle loaded into the suite processes only (redirect method)')
+    p.add_argument('--candidate', help='a NativeAdrenoMetal*.bundle loaded into the suite processes only (redirect method)')
     p.add_argument('--redirect-dylib', help='the built redirect_nam.dylib for --candidate')
     p.add_argument('--no-log', action='store_true')
     p.add_argument('--log-predicate')
