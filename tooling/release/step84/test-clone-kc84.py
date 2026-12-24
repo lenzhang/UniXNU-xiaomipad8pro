@@ -81,7 +81,8 @@ def main():
             # Step 93 merges 9 / 10: the descriptor-rendering builders and the PianoKeyboard cover binding pass both gates.
             step93 = ['tooling/k27/build-gfx-test-images.sh', 'tooling/k27/build-native-piano-ir.sh',
                       'tooling/k27/build-native-soft-gpu.sh', 'tooling/k27/build-native-piano-keyboard.sh',
-                      'tooling/k27/kext/PianoKeyboard.json', 'tooling/k27/check-cover-trackpad-class.py']
+                      'tooling/k27/kext/PianoKeyboard.json', 'tooling/k27/check-cover-trackpad-class.py',
+                      'tooling/k27/check-kext-header-linkage.py']
             merged = commit(repo, {name: 'x\n' for name in [*step93, 'package/PianoKeyboard/tests/cover_mt_host.cpp']}, 'step 93')
             assert set(step93) <= set(clone.check_diff(repo, merged))
             pattern = clone.transformed(OLD_PATTERN)
