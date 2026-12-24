@@ -164,6 +164,20 @@ void piano_cdsp_glink_wire(const volatile uint32_t *desc, volatile uint8_t *txf,
 #define PIANO_CDSP_STOP_SET PIANO_CDSP_MASTER_STOP
 #define PIANO_CDSP_STOP_WAIT PIANO_CDSP_SLAVE_STOP_ACK
 
+/* One bounded bring-up retry after a full tear-down: at most once per boot, only after the first failed bring-up, only
+ * when the tear-down released everything, never after a stop request. Pure state (the host tests pin it). stage is the
+ * failed step as gStage holds it (negative); error is its code. */
+typedef struct {
+    uint32_t failures;                  /* failed bring-ups recorded */
+    uint32_t retries;                   /* retries performed (0 or 1) */
+    int32_t first_stage, first_error;   /* the first failure's step and error */
+    int32_t last_stage, last_error;     /* the latest failure's step and error */
+} PianoCdspRetryState;
+void piano_cdsp_retry_init(PianoCdspRetryState *state);
+/* Record a failed bring-up and its tear-down: returns 1 to retry bringUp() once now (first failure, tear-down complete,
+ * no stop requested), 0 to park. first_stage/first_error keep the first failure; retries counts the retry. */
+int piano_cdsp_retry_after_teardown(PianoCdspRetryState *state, int teardown_complete, int stop_requested, int stage, int error);
+
 #ifdef __cplusplus
 }
 #endif

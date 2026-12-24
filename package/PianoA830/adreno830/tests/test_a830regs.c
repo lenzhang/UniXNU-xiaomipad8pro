@@ -11,7 +11,7 @@
 #include "../A830Regs.h"
 #include "../platform/sm8750/Sm8750GpuPower.h"
 #include "../platform/sm8750/Sm8750Rpmh.h"
-#include "../platform/sm8750/Sm8750Scm.h"
+#include "Sm8750Scm.h"
 #include "../platform/sm8750/Sm8750SocInfo.h"
 #include "../platform/sm8750/Sm8750GpuLevels.h"
 #include <stddef.h>

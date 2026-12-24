@@ -11,8 +11,9 @@
 #                compilers for the tests, default c++/cc), K27_KERNEL (for the import check; skipped when absent), PIANO_VIDEO_FW
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
-P=$D/package/PianoVideo; O=$D/out/native-kexts/PianoVideo
+. "$D/tooling/pipeline/compute.sh"
+. "$D/tooling/k27/probe.sh"
+P=$D/package/PianoVideo; W=$D/package/PianoPower; O=$D/out/native-kexts/PianoVideo
 mkdir -p "$O/host-tests" "$O/gen"
 # The firmware known-set tables (firmware/known-sets/README.md): the kext embeds them and VideoFirmware.h consults the active
 # set on a pin miss; the host tests link the same table (piano_fwset_*), generated next to the pin header from firmware/known-sets
@@ -20,17 +21,9 @@ mkdir -p "$O/host-tests" "$O/gen"
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$O/gen" -c "$O/gen/PianoFwSets.c" -o "$O/host-tests/PianoFwSets.o"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "$D/package/include/tests/run.sh"   # PianoScmLock.h (the secure-call lock around every SCM request and the PAS 9 sequence, docs/scm-lock.md), PianoMmVotes.h (the shared MXC/MMCX/MM1 votes)
-python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared firmware loader (docs/kc-space.md §6)
-# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
-for f in FatVolume.c FatVolume.h QcomMdt.c QcomMdt.h; do
-  diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
-    || { echo "Error: package/PianoVideo/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
-done
-for f in Sm8750Scm.c Sm8750Scm.h; do
-  diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
-    || { echo "Error: package/PianoVideo/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
-done
+# FatVolume.{c,h} and QcomMdt.{c,h} are compiled straight from PianoPower (as Sm8750Scm.c is).
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/geometry_host.cpp" -o "$O/host-tests/geometry_host"
 "$O/host-tests/geometry_host" || { echo "Error: PianoVideo AVC geometry tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/session_host.cpp" -o "$O/host-tests/session_host"
@@ -41,18 +34,13 @@ done
 "$O/host-tests/irq_host" || { echo "Error: PianoVideo IRIS wake tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/stream_host.cpp" -o "$O/host-tests/stream_host"
 "$O/host-tests/stream_host" || { echo "Error: PianoVideo V6 streaming ownership tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/hevc_host.cpp" -o "$O/host-tests/hevc_host"
-"$O/host-tests/hevc_host" || { echo "Error: PianoVideo HEVC admission tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/vp9_host.cpp" -o "$O/host-tests/vp9_host"
 "$O/host-tests/vp9_host" || { echo "Error: PianoVideo VP9 admission tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/av1_host.cpp" -o "$O/host-tests/av1_host"
 "$O/host-tests/av1_host" || { echo "Error: PianoVideo AV1 admission tests failed" >&2; exit 1; }
-python3 "$P/tests/hevc_files_host.py" --host "$O/host-tests/hevc_host" "$P/tests/fixtures/v9/main10-1080.mp4" "$P/tests/fixtures/v9/main8-1080.mp4" \
-  || { echo "Error: PianoVideo owned HEVC files failed admission" >&2; exit 1; }
-python3 "$P/tests/fixture_host.py" || { echo "Error: PianoVideo own AVC fixture/golden check failed" >&2; exit 1; }
 # E1 (piano-video-enc=1): the encoder geometry/sizes/layout/script and the HFI encode transaction against a scripted peer, then the
 # host stream checker against ffmpeg's own encode of the same pattern (skipped without ffmpeg).
-"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/enc_host.cpp" "$O/host-tests/PianoFwSets.o" -o "$O/host-tests/enc_host"
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" -I "$W" -I "$D/package/include" -I "$O/gen" "$P/tests/enc_host.cpp" "$O/host-tests/PianoFwSets.o" -o "$O/host-tests/enc_host"
 "$O/host-tests/enc_host" || { echo "Error: PianoVideo E1 encoder tests failed" >&2; exit 1; }
 python3 "$P/tests/enc_stream_check.py" --self-test --pattern-tool "$O/host-tests/enc_host" \
   || { echo "Error: PianoVideo E1 stream checker self-test failed" >&2; exit 1; }
@@ -66,23 +54,29 @@ python3 "$P/tests/enc_stream_check.py" --self-test --pattern-tool "$O/host-tests
 "$O/host-tests/vt_contract_host" || { echo "Error: PianoVideo V5a contract tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" -I "$P/vt" "$P/tests/au_4m_host.cpp" -o "$O/host-tests/au_4m_host"
 "$O/host-tests/au_4m_host" || { echo "Error: PianoVideo G16 access-unit tests failed" >&2; exit 1; }
-xcrun clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
-  "$P/tests/vt_serializer_host.mm" -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
-  -o "$O/host-tests/vt_serializer_host"
-"$O/host-tests/vt_serializer_host" || { echo "Error: PianoVideo real CoreMedia HEVC serializer test failed" >&2; exit 1; }
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/QcomMdt.c" -o "$O/host-tests/QcomMdt.o"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/bringup_host.cpp" "$O/host-tests/QcomMdt.o" \
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
+# These need ffmpeg and ffprobe, a Mach-O assembler and Apple's frameworks.
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" "$P/tests/hevc_host.cpp" -o "$O/host-tests/hevc_host"
+"$O/host-tests/hevc_host" || { echo "Error: PianoVideo HEVC admission tests failed" >&2; exit 1; }
+python3 "$P/tests/hevc_files_host.py" --host "$O/host-tests/hevc_host" "$P/tests/fixtures/v9/main10-1080.mp4" "$P/tests/fixtures/v9/main8-1080.mp4" \
+  || { echo "Error: PianoVideo owned HEVC files failed admission" >&2; exit 1; }
+python3 "$P/tests/fixture_host.py" || { echo "Error: PianoVideo own AVC fixture/golden check failed" >&2; exit 1; }
+python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared firmware loader (docs/kc-space.md §6)
+bash "$P/tests/run-serializer-host.sh" "$O/host-tests" || { echo "Error: PianoVideo real CoreMedia HEVC serializer test failed" >&2; exit 1; }
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$W" -c "$W/QcomMdt.c" -o "$O/host-tests/QcomMdt.o"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$W" -I "$D/package/include" -I "$O/gen" "$P/tests/bringup_host.cpp" "$O/host-tests/QcomMdt.o" \
   "$O/host-tests/PianoFwSets.o" -o "$O/host-tests/bringup_host"
-FW=${PIANO_VIDEO_FW:-$D/../xiaomipad-8pro-mainline/firmware/qcom/sm8750/vpu35_4v.mbn}
-[ -f "$FW" ] || FW=$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/qcom/sm8750/vpu35_4v.mbn   # a worktree
+FW=${PIANO_VIDEO_FW:-${PIANO_GPU_FW:-$D/../xiaomipad-8pro-mainline/firmware}/qcom/sm8750/vpu35_4v.mbn}
 VIDEO_HOST_FW=$([ -f "$FW" ] && echo "$FW" || true) "$O/host-tests/bringup_host" \
   || { echo "Error: PianoVideo native startup tests failed" >&2; exit 1; }
 # The pin (VideoHw.h kFirmwareBytes/kFirmwareSha256 hold the same two facts; the host tests run the kernel's check with them).
 python3 "$D/tooling/persist/firmware.py" stage --kext PianoVideo --header "$O/gen/PianoVideoFirmwarePins.h" \
   --source "$O/gen/PianoVideoFirmware.c" "$FW=2409160:95c5882f9b66b93ad2635604b7db563cc310481e017fa6b82e0ce6cbb9eae01b"
 python3 "$D/tooling/k27/build-native-kext.py" PianoVideo "$P/PianoVideo.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
-  "$P/PianoVideoSysctl.cpp" "$P/FatVolume.c" "$P/QcomMdt.c" "$P/Sm8750Scm.c" "$P/vt/PianoVideoVTParavirt.cpp" "$P/vt/PianoVideoVTHost.cpp" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" \
-  "$D/package/common/PianoFirmwareZlib.c" "$O/gen/PianoVideoFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
+  "$P/PianoVideoSysctl.cpp" "$W/FatVolume.c" "$W/QcomMdt.c" "$W/Sm8750Scm.c" "$P/vt/PianoVideoVTParavirt.cpp" "$P/vt/PianoVideoVTHost.cpp" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" \
+  "$D/package/common/PianoFirmwareZlib.c" "$O/gen/PianoVideoFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$W" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # PianoVideoVTParavirt owns two Apple-named IOService classes.  As with the audited accelerator, move its
 # compiler-generated class initializer out of __mod_init_func and export it for preModLoad/postModLoad.
@@ -99,8 +93,9 @@ items = json.loads(open(path).read())
 items = [new if item == old else item for item in items]
 open(path, 'w').write(json.dumps(items, indent=1) + '\n')
 PY
-# PianoA830's lock words (DRV-2, the secure-call lock, the shared multimedia votes' lock and state) and NativeUfs's partition reader (the firmware loader's ESP source) come from
+# PianoA830's lock words (the secure-call lock, the shared multimedia votes' lock and state) and NativeUfs's partition reader (the firmware loader's ESP source) come from
 # those kexts (libraries in PianoVideo.json, both linked before PianoVideo in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \
-  --library-prefix _sm8750_scm_owner --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ \
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ \
+  --library-prefix __ZN13IOSurfaceRoot13lookupSurfaceEjP4task --library-prefix __ZNK9IOSurface \
+  --library-prefix __ZN9IOSurface7isTiledEv --library-prefix __ZN9IOSurface17deviceLockSurfaceEj --library-prefix __ZN9IOSurface19deviceUnlockSurfaceEj \
   --library-prefix __ZN9IOSurface11lockSurfaceEjPj --library-prefix __ZN9IOSurface13unlockSurfaceEjPj | cut -c1-160 >&2

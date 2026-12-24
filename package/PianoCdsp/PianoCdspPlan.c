@@ -140,6 +140,28 @@ void piano_cdsp_share(PianoCdspShare *share, uint64_t phys, uint64_t regs[4])
     regs[3] = phys + offsetof(PianoCdspShare, indirect);
 }
 
+void piano_cdsp_retry_init(PianoCdspRetryState *state)
+{
+    if (state) *state = (PianoCdspRetryState){0};
+}
+
+int piano_cdsp_retry_after_teardown(PianoCdspRetryState *state, int teardown_complete, int stop_requested, int stage, int error)
+{
+    if (!state) return 0;
+    if (!state->failures) {
+        state->first_stage = stage;
+        state->first_error = error;
+    }
+    state->failures++;
+    state->last_stage = stage;
+    state->last_error = error;
+    if (state->failures == 1 && state->retries == 0 && teardown_complete && !stop_requested) {
+        state->retries = 1;
+        return 1;
+    }
+    return 0;
+}
+
 void piano_cdsp_glink_wire(const volatile uint32_t *desc, volatile uint8_t *txf, uint32_t txf_bytes, QcomGlinkFifo *tx,
                            QcomGlinkFifo *rx)
 {

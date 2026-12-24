@@ -46,7 +46,8 @@ GEN8 = ['Adreno830Status.cpp', 'Adreno830Start.cpp', 'A830Smmu.cpp', 'A830GmuFir
         'A830Hfi.cpp', 'A830Cp.cpp', 'A830Zap.cpp', 'A830Irq.cpp', 'A830Fence.cpp', 'A830SelfTest.cpp',
         'A830PowerState.cpp', 'A830Recovery.cpp', 'A830Dcvs.cpp', 'A830Perfctr.cpp']
 # Power-up (M0/M1), RPMh, SCM, SMEM/fuses (M1), AOSS QMP (M3, M13 ACD), LLCC (M11) and tsens (M11 thermal).
-PLATFORM = ['platform/sm8750/Sm8750GpuPower.c', 'platform/sm8750/Sm8750Rpmh.c', 'platform/sm8750/Sm8750Scm.c',
+# Sm8750Scm is the one shared copy in PianoPower (2026-12-24); the other three kexts build the same file.
+PLATFORM = ['platform/sm8750/Sm8750GpuPower.c', 'platform/sm8750/Sm8750Rpmh.c', '../../PianoPower/Sm8750Scm.c',
             'platform/sm8750/Sm8750SocInfo.c', 'platform/sm8750/Sm8750AossQmp.c', 'platform/sm8750/Sm8750Llcc.c',
             'platform/sm8750/Sm8750Tsens.c']
 # Never in the kernel archive: host-only test support. The A7xx/sheng files the architecture retired (NativeAdrenoCpInit,
@@ -310,7 +311,8 @@ def main():
         if not path.is_dir():
             fail(f'{path} missing; Adreno830 depends on the {name} component')
     shim = include_shim(tree, out)
-    includes = ['-I', str(source), '-I', str(source / 'platform/sm8750'), '-I', str(kits['ArmSmmu4K']),
+    includes = ['-I', str(source), '-I', str(source / 'platform/sm8750'), '-I', str(source / '../../PianoPower'),
+                '-I', str(kits['ArmSmmu4K']),
                 '-I', str(kits['AdrenoPM4']), '-I', str(kits['Sm8750Platform']), '-I', str(tree / 'drivers/AdrenoMetal'),
                 '-I', str(shim), '-I', str(tree / '.cache/xnu-work/osfmk')]
     extra = includes + WARNINGS

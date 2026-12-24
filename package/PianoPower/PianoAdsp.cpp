@@ -886,13 +886,20 @@ Sm8750Scm gScm;
 IOLock *gScmLock;
 uint64_t nowUs(void *) {uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns / 1000;}
 void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODelay(us);}
+// Sm8750ScmOps.log: the shared layer's diagnostics (INTERRUPTED stall, WAITQ_SLEEP with an unknown context); called with the
+// SCM lock held, never sleeps. PianoCdsp's log carries the full GIC/DAIF line; here the fields are the layer's.
+void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
+    say("smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u interrupted %u session %#llx "
+        "min_us %u max_us %u", event, (long long)r->x0, (unsigned long long)r->x1, (unsigned long long)r->x2, r->wq_ctx,
+        r->call_ctx, r->status, r->calls, r->interrupted, (unsigned long long)r->session, r->resume_min_us, r->resume_max_us);
+}
 // The kernel-wide secure-call lock (package/include/PianoScmLock.h, docs/scm-lock.md): PianoA830's word, imported (PianoPower.json
 // names PianoA830 as a library). Taken after our own SCM mutex around every yielding request, and once around each image's PAS
 // sequence (startImage), so no other kext's secure call runs between init_image and auth_and_reset.
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagPower, "PianoPower");
 void scmLock(void *) {IOLockLock(gScmLock); piano_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {piano_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr};
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog};
 // A secure call with a line before it (and a moment for the console) and one after it: a call the secure world does not return from
 // leaves the first line last in the log.
 template <typename F> bool secure(const char *what, F call) {

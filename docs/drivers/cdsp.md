@@ -75,6 +75,13 @@ munmap, set option and DSP info. DMA buffer handles belong to the opening
 connection. The reverse file service reads the DSP shell and libraries at run
 time. Vendor firmware and DSP binaries are outside the repository.
 
+A failed bring-up (`bringUp()` false) is torn down completely (PAS shutdown of the DSP then
+the DTB, votes and AOSS load_state off, metadata and files released) and retried once per
+boot unless a stop was requested: `machdep.piano_cdsp_state` carries `bringup retries=N
+failures=M first_fail=<step> (<name>) error=<code>`; a second failure parks as before with
+both reasons logged. The shared SCM layer never abandons an INTERRUPTED call; a stall logs
+one line with CPU, DAIF, the GIC pending/active bits and the x6 session.
+
 Host tests exercise the protocol and build paths. The B1 audio and sensor
 regression boot, B2 PAS and GLINK, and B3 calculator round trip require a tablet.
 

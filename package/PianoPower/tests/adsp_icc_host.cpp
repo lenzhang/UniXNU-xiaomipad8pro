@@ -205,7 +205,7 @@ void testPas(const char *test, int bootArg, int stop, bool dtb, int voteError, b
     state.regs[0xc / 4] = (7u << 12) | (16u << 27);
     state.regs[kStatus / 4] = voteError == Sm8750RpmhBusy ? 0 : 1;
     gKnobs.stop = static_cast<uint32_t>(stop);
-    const Sm8750ScmOps ops{nullptr, smc, nowUs, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr};
+    const Sm8750ScmOps ops{nullptr, smc, nowUs, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr, nullptr};
     Sm8750ScmInit(&gScm, &ops);
     Image image;
     image.mdt.relocatable = 1;

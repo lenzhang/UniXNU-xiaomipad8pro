@@ -6,7 +6,8 @@ protocol: the header's comment.
 
 ## Why
 
-Each kext that calls the secure world (SCM: SMCCC SMC64 yielding SiP calls) has its own `Sm8750Scm` and serialises only its own
+Each kext that calls the secure world (SCM: SMCCC SMC64 yielding SiP calls) has its own `Sm8750Scm` (one shared source:
+`package/PianoPower/Sm8750Scm.c|.h`, built by PianoPower, PianoA830, PianoVideo and PianoCdsp) and serialises only its own
 calls (its `ops->lock`): PianoA830 (GPU_INIT_REGS, the SMMU aperture, PAS 13 for the ZAP shader, SET_REMOTE_STATE on slumber exit)
 and PianoPower (PAS 36 and 1 for the DSP, PAS shutdown) could be in the secure world at the same time, and a PAS load is several
 calls that belong together (init_image → mem_setup → the segments → auth_and_reset). Linux has one global lock per call
@@ -30,7 +31,7 @@ and MP_VIDEO_VAR (`drivers/video.md` §4.3).
 |---|---|---|
 | PianoA830 | `scmLock`/`scmUnlock` in `Adreno830Start.cpp` through the board hook `adreno830_board_scm_hold` (ADRENO830_MACOS; a weak no-op for the host tests) | `stageZap`: `zap.load` (PAS 13 parse, metadata, init_image, mem_setup, the segment, auth_and_reset) |
 | PianoPower | `scmLock`/`scmUnlock` in `PianoAdsp.cpp` | `startImage` (DTB PAS 36, then DSP PAS 1: metadata, init_image, mem_setup, segments, auth_and_reset) |
-| PianoVideo | level 3+: `scmLock`/`scmUnlock` in `PianoVideo.cpp`, its own `Sm8750Scm` (a copy of PianoPower's) | `KernelHw::scmHold` around `VideoFirmware.h`'s PAS 9 init_image .. mem_setup .. segments .. auth_and_reset .. MP_VIDEO_VAR (and a failure's PAS shutdown) as one section; PAS shutdown and SET_REMOTE_STATE (collapse, resume) alone |
+| PianoVideo | level 3+: `scmLock`/`scmUnlock` in `PianoVideo.cpp`, its own `Sm8750Scm` (the shared `package/PianoPower/Sm8750Scm.c`) | `KernelHw::scmHold` around `VideoFirmware.h`'s PAS 9 init_image .. mem_setup .. segments .. auth_and_reset .. MP_VIDEO_VAR (and a failure's PAS shutdown) as one section; PAS shutdown and SET_REMOTE_STATE (collapse, resume) alone |
 | PianoCdsp | `scmLock`/`scmUnlock` in `PianoCdsp.cpp` (builds PianoPower's shared SCM and protocol sources and takes the common lock with tag `CDSP`) | `startImage` (DTB PAS 0x25, then DSP PAS 18) and the stop's PAS shutdowns (DSP first, then DTB) |
 
 Without contention a take is one compare-exchange, so nothing else changes. A new user: define `PIANO_SCM_LOCK_KERNEL`, include

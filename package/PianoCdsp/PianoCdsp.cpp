@@ -34,6 +34,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
+#include <kern/cpu_number.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
@@ -116,6 +117,7 @@ uint64_t gScmX1;
 volatile uint32_t gUp, gEdgeUp, gBringingUp, gStopRequested, gRestartRequested, gPowerAckPending, gHandedOver, gStarted;
 bool gServiceStopping, gThreadRunning;
 char gText[96];
+PianoCdspRetryState gRetry;  // the one bounded bring-up retry per boot (PianoCdspPlan.c; sysctl bringup_retries)
 
 void say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void say(const char *fmt, ...) {
@@ -157,6 +159,10 @@ void note(const char *prefix, const char *text) {
 }
 
 Window gSmemW, gMutex, gIpcc, gAoss, gRsc;
+// The stall diagnostic's GICv3 views (mapped in piano_cdsp_start): distributor 0x16000000 and the 8 redistributor frames.
+constexpr uint64_t kDiagGicd = 0x16000000, kDiagGicr = 0x16080000, kDiagGicrStride = 0x40000;
+constexpr unsigned kDiagCpus = 8;
+Window gDiagGicd, gDiagGicr;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
 bool gHavePart;
@@ -437,7 +443,80 @@ void sleepUs(void *, uint32_t us) {if (us >= 1000) IOSleep(us / 1000); else IODe
 PIANO_SCM_KERNEL_LOCK(gScmShared, PianoScmTagCdsp, "PianoCdsp");
 void scmLock(void *) {IOLockLock(gScmLock); piano_scm_kernel_take(&gScmShared);}
 void scmUnlock(void *) {piano_scm_kernel_give(&gScmShared); IOLockUnlock(gScmLock);}
-const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr};
+// Sm8750ScmOps.log: the layer's diagnostics, called with the SCM lock held (no sleeping). A stall prints the pending-interrupt
+// identity at EL1: CPU, DAIF, ICC_PMR_EL1 and ICC_HPPIR1_EL1, GICR_ISPENDR0/ISACTIVER0/ISENABLER0 of that CPU and the
+// distributor's pending/active SPI words, the GICD_ISENABLER bit, priority and GICD_IROUTER of the first pending SPIs, the
+// session x6 and min/max resume us. A mapping that failed is named "unmapped" and the rest is still printed.
+void scmLog(void *, const char *event, const Sm8750SmcResult *r) {
+    if (strcmp(event, SM8750_SCM_EVENT_STALL) != 0) {
+        say("smc: %s: x0 %lld x1 %#llx x2 %#llx wq_ctx %#x call_ctx %#x status %d calls %u", event, (long long)r->x0,
+            (unsigned long long)r->x1, (unsigned long long)r->x2, r->wq_ctx, r->call_ctx, r->status, r->calls);
+        return;
+    }
+    uint64_t daif = 0;
+    __asm__ volatile("mrs %0, daif" : "=r"(daif) :: "memory");
+    const uint64_t pmr = __builtin_arm_rsr64("S3_0_C4_C6_0");      // ICC_PMR_EL1
+    const uint64_t hppir1 = __builtin_arm_rsr64("S3_0_C12_C12_2");  // ICC_HPPIR1_EL1
+    const unsigned cpu = unsigned(cpu_number());
+    const Window &gd = gDiagGicd;
+    const Window &gr = gDiagGicr;
+    const bool haveGicr = gr.va && cpu < kDiagCpus;
+    uint32_t gicrPend = 0, gicrAct = 0, gicrEn = 0;
+    if (haveGicr) {
+        const uint64_t base = uint64_t(cpu) * kDiagGicrStride;
+        gicrPend = rd(gr, base + 0x10200);  // GICR_ISPENDR0 (SGI_base + 0x200)
+        gicrAct = rd(gr, base + 0x10300);   // GICR_ISACTIVER0
+        gicrEn = rd(gr, base + 0x10100);    // GICR_ISENABLER0
+    }
+    char pendWords[72] = "", actWords[72] = "", details[132] = "";
+    size_t pl = 0, al = 0, dl = 0;
+    unsigned pending = 0, listed = 0;
+    uint32_t topWord = 0;
+    unsigned topWordAt = 0;
+    for (unsigned w = 1; w <= 31; ++w) {   // SPI INTID 32..1019
+        const uint32_t pv = gd.va ? rd(gd, 0x200 + 4 * w) : 0;   // GICD_ISPENDR
+        const uint32_t av = gd.va ? rd(gd, 0x300 + 4 * w) : 0;   // GICD_ISACTIVER
+        const uint32_t topBits = w == 31 ? pv & 0x0fffffffu : pv;  // INTID 992..1019 (word 31) only
+        if (topBits) {topWord = topBits; topWordAt = w;}
+        if (pv && pl + 20 < sizeof pendWords)
+            pl += (size_t)snprintf(pendWords + pl, sizeof pendWords - pl, "%sw%u=%08x", pl ? "," : "", w, pv);
+        if (av && al + 20 < sizeof actWords)
+            al += (size_t)snprintf(actWords + al, sizeof actWords - al, "%sw%u=%08x", al ? "," : "", w, av);
+        uint32_t bits = pv;
+        while (bits) {
+            const unsigned b = unsigned(__builtin_ctz(bits));
+            bits &= bits - 1;
+            const unsigned id = w * 32 + b;
+            if (id > 1019) continue;
+            pending++;
+            if (listed >= 4 || dl + 34 >= sizeof details) continue;
+            const uint32_t en = (rd(gd, 0x100 + 4 * w) >> b) & 1u;   // GICD_ISENABLER
+            const uint32_t act = (rd(gd, 0x300 + 4 * w) >> b) & 1u;  // GICD_ISACTIVER
+            const uint32_t grp = (rd(gd, 0x080 + 4 * w) >> b) & 1u;  // GICD_IGROUPR
+            const uint32_t pri = rd(gd, 0x400 + id) & 0xffu;          // GICD_IPRIORITYR
+            const uint64_t router = *reinterpret_cast<volatile uint64_t *>(gd.va + 0x6000 + 8 * id);  // GICD_IROUTER
+            dl += (size_t)snprintf(details + dl, sizeof details - dl, "%s%u[e%u a%u g%u p%02x r%llx]", dl ? "," : "", id, en,
+                                   act, grp, pri, (unsigned long long)router);
+            listed++;
+        }
+    }
+    unsigned top = (unsigned)(hppir1 & 0xffffffu);
+    if (top >= 1020) {
+        top = 1023;
+        if (gicrPend) top = 31u - unsigned(__builtin_clz(gicrPend));
+        else if (topWord) top = topWordAt * 32 + 31u - unsigned(__builtin_clz(topWord));
+    }
+    say("smc: stall: resumes=%u calls=%u session=%#llx min_us=%u max_us=%u cpu=%u daif=%#llx I=%u ICC_PMR_EL1=%#llx "
+        "ICC_HPPIR1_EL1=%u top=%u GICR_ISPENDR0=%#x GICR_ISACTIVER0=%#x GICR_ISENABLER0=%#x GICD_ISPENDR=%s%s GICD_ISACTIVER=%s%s "
+        "pending=[%s%s] (id[e=GICD_ISENABLER a=active g=group p=priority r=GICD_IROUTER])%s",
+        r->interrupted, r->calls, (unsigned long long)r->session, r->resume_min_us, r->resume_max_us, cpu,
+        (unsigned long long)daif, unsigned((daif >> 7) & 1u), (unsigned long long)pmr, (unsigned)(hppir1 & 0xffffffu), top,
+        haveGicr ? gicrPend : 0, haveGicr ? gicrAct : 0, haveGicr ? gicrEn : 0,
+        pendWords[0] ? pendWords : (gd.va ? "0" : ""), gd.va ? "" : "unmapped",
+        actWords[0] ? actWords : (gd.va ? "0" : ""), gd.va ? "" : "unmapped", details, pending > listed ? "+more" : "",
+        haveGicr ? "" : " gicr=unmapped");
+}
+const Sm8750ScmOps gScmOps = {nullptr, Sm8750ScmSmcInstruction, nowUs, sleepUs, scmLock, scmUnlock, nullptr, nullptr, scmLog};
 template <typename F> bool secure(const char *what, F call) {
     say("smc: %s: calling", what);
     IOSleep(20);
@@ -971,14 +1050,20 @@ bool shutdownDsp() {
     return !gDspImage.pasInitialized && !gDtbImage.pasInitialized;
 }
 
-void tearDown() {
+// Returns true only when the whole tear-down completed: DSP and DTB PAS shutdown returned final ok (or were not
+// initialized), every proxy vote and the AOSS load_state are off, and both images' files and metadata are released.
+// The order is the reverse of bring-up: PAS (DSP then DTB), votes, load_state, metadata.
+bool tearDown() {
     __atomic_store_n(&gEdgeUp, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gUp, 0u, __ATOMIC_RELEASE);
     bridgeTeardown();
     gGlinkStarted = false;
     disarmDoorbells();
     gPollEdge = false;
-    if (shutdownDsp()) {
+    gSmp2pEvents = 0;
+    gSlave = 0;
+    const bool pasDown = shutdownDsp();
+    if (pasDown) {
         dropProxyVotes();
         if (gBcmHeld) voteBcm(false);
         if (gLoadStateSent && !setLoadState(false)) say("qmp: load_state off was not acknowledged");
@@ -988,6 +1073,10 @@ void tearDown() {
         say("shutdown incomplete: keeping PAS state, metadata and votes for cleanup retry");
     }
     __atomic_store_n(&gHandedOver, 0u, __ATOMIC_RELEASE);
+    const bool released = !gCxHeld && !gMxcHeld && !gNspHeld && !gBcmHeld && !gXoHeld && !gLoadStateSent &&
+                          !gDtbImage.file && !gDtbImage.meta && !gDtbImage.metaPrepared && !gDspImage.file &&
+                          !gDspImage.meta && !gDspImage.metaPrepared;
+    return pasDown && released;
 }
 
 bool bringUp() {
@@ -1176,8 +1265,38 @@ void runCdsp() {
         }
         first = false;
         __atomic_store_n(&gRestartRequested, 0u, __ATOMIC_RELEASE);
-        if (bringUp() && startGlink()) __atomic_store_n(&gUp, 1u, __ATOMIC_RELEASE);
-        else tearDown();
+        bool up = false;
+        if (bringUp()) {
+            up = startGlink();
+            if (!up) tearDown();
+        } else {
+            // One bounded retry after a full tear-down (PianoCdspPlan.c): once per boot, not after a stop, and only
+            // when tearDown() released the PAS images, votes, load_state and metadata.
+            const int firstStage = gStage, firstError = gError;
+            const bool complete = tearDown();
+            const bool stop = __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) != 0;
+            const int firstStep = firstStage < 0 ? -firstStage : firstStage;
+            if (piano_cdsp_retry_after_teardown(&gRetry, complete ? 1 : 0, stop ? 1 : 0, firstStage, firstError)) {
+                say("retrying bring-up (attempt 2/2): step %d (%s) failed, error %d; tear-down complete", firstStep,
+                    piano_cdsp_stage_name(firstStage), firstError);
+                up = bringUp() && startGlink();
+                if (!up) {
+                    const int secondStage = gStage, secondError = gError;
+                    const bool complete2 = tearDown();
+                    piano_cdsp_retry_after_teardown(&gRetry, complete2 ? 1 : 0, 0, secondStage, secondError);
+                    say("bring-up retry failed: parking (step %d (%s), error %d; first failure step %d (%s), error %d%s)",
+                        secondStage < 0 ? -secondStage : secondStage, piano_cdsp_stage_name(secondStage), secondError, firstStep,
+                        piano_cdsp_stage_name(firstStage), firstError, complete2 ? "" : "; tear-down incomplete");
+                }
+            } else if (stop) {
+                say("bring-up not retried: stop requested (first failure step %d (%s), error %d)", firstStep,
+                    piano_cdsp_stage_name(firstStage), firstError);
+            } else {
+                say("bring-up not retried: tear-down incomplete (first failure step %d (%s), error %d)", firstStep,
+                    piano_cdsp_stage_name(firstStage), firstError);
+            }
+        }
+        if (up) __atomic_store_n(&gUp, 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&gBringingUp, 0u, __ATOMIC_RELEASE);
         // Service the edge until a stop is requested.
         while (__atomic_load_n(&gUp, __ATOMIC_ACQUIRE)) {
@@ -1241,8 +1360,11 @@ extern "C" void piano_cdsp_start(void) {
     if (!gScmLock) {fail(PIANO_CDSP_MAPPED, -12); return;}
     gBridgeLock = IOLockAlloc();  // the client bridge (PianoCdspGlink.h); its absence only disables the S3 clients
     if (!gBridgeLock) say("bridge lock: not allocated; no client kext channel");
+    mapWindow(gDiagGicd, kDiagGicd, 0x10000);
+    mapWindow(gDiagGicr, kDiagGicr, kDiagGicrStride * kDiagCpus);
     Sm8750ScmInit(&gScm, &gScmOps);
     gScm.budget_us = 30u * 1000u * 1000u;  // a large image's authentication takes longer than the default second
+    piano_cdsp_retry_init(&gRetry);
     thread_t thread = nullptr;
     __atomic_store_n(&gThreadRunning, true, __ATOMIC_RELEASE);
     if (kernel_thread_start(cdspThread, nullptr, &thread) != KERN_SUCCESS) {
@@ -1259,12 +1381,18 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
     readCrashReason(crash, sizeof crash);
     adspipcc::CdspStats irq;
     piano_adsp_ipcc_cdsp_stats(&irq);
+    char firstFail[48] = "none";
+    if (gRetry.failures) {
+        snprintf(firstFail, sizeof firstFail, "%d (%s) error=%d", gRetry.first_stage < 0 ? -gRetry.first_stage : gRetry.first_stage,
+                 piano_cdsp_stage_name(gRetry.first_stage), (int)gRetry.first_error);
+    }
     snprintf(out, capacity,
              "piano-cdsp version=1 enabled=%u stage=%d (%s) error=%d up=%u bringing_up=%u handed_over=%u stops=%u\n"
              "slave=%d ready_ms=%u fatal_reports=%u glink agreed=%u broken=%u rx=%u tx=%u unknown_opens=%u late_opens=%u\n"
              "votes cx=%u mxc=%u nsp=%u co0=%u xo=%u mxc_idx=%u nsp_idx=%u bcm=%#x bcm_addr=%#x rpmh_irq_only=%u\n"
              "scm x0=%lld x1=%#llx crash=\"%s\" text=\"%s\"\n"
-             "ipcc requested=%u armed=%u entries=%llu taken=%llu cdsp_smp2p=%llu cdsp_glink=%llu watchdogs=%llu poll_wakes=%llu misses=%u\n",
+             "ipcc requested=%u armed=%u entries=%llu taken=%llu cdsp_smp2p=%llu cdsp_glink=%llu watchdogs=%llu poll_wakes=%llu misses=%u\n"
+             "bringup retries=%u failures=%u first_fail=%s\n",
              gKnobs.enabled, (int)gStage, piano_cdsp_stage_name((int)gStage), (int)gError, __atomic_load_n(&gUp, __ATOMIC_ACQUIRE),
              __atomic_load_n(&gBringingUp, __ATOMIC_ACQUIRE), __atomic_load_n(&gHandedOver, __ATOMIC_ACQUIRE), gStops,
              __atomic_load_n(&gSlaveBits, __ATOMIC_ACQUIRE), gReadyMs, gRestarts, gGlink.version_agreed,
@@ -1275,7 +1403,8 @@ extern "C" void piano_cdsp_status_text(char *out, size_t capacity) {
              (unsigned long long)irq.taken, (unsigned long long)irq.smp2p, (unsigned long long)irq.glink,
              (unsigned long long)__atomic_load_n(&gIrqWatchdogs, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&gPollWakes, __ATOMIC_RELAXED),
-             __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED));
+             __atomic_load_n(&gIrqMisses, __ATOMIC_RELAXED),
+             gRetry.retries, gRetry.failures, firstFail);
 }
 }  // namespace
 
@@ -1361,7 +1490,7 @@ IOService *PianoCdsp::probe(IOService *provider, SInt32 *score)
 int sysctlCdspState(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
     return pianoobserve::readOnly(req, [](pianoobserve::Text &t) {
-        char line[1100];
+        char line[1300];
         piano_cdsp_status_text(line, sizeof line);
         t.add("%s", line);
     });

@@ -41,7 +41,7 @@
  *
  * 不在这里的东西：非上下文表、保护表、GBIF CX 表、AO HWCG 表、双三次权重、pwrup/ifpc/dyn 表在生成的 A830HwInit.h；
  *   各 bin 档位表、DDR/CNOC/GMU 档表在 platform/sm8750/Sm8750GpuLevels.h（生成，经 Adreno830Board 传入）；
- *   SMC 功能号在 platform/sm8750/Sm8750Scm.h（SM8750_SCM_*）；apps DRV-2 的 TCS 布局在 platform/sm8750/Sm8750Rpmh.h。
+ *   SMC 功能号在 package/PianoPower/Sm8750Scm.h（SM8750_SCM_*，共享的一份）；apps DRV-2 的 TCS 布局在 platform/sm8750/Sm8750Rpmh.h。
  *
  * 本文件可独立用 C11 与 C++17（及内核的 gnu17、gnu++2b）编译，只依赖 <stdint.h>，不定义任何对象或函数。
  */
@@ -1098,7 +1098,7 @@
 #define A830_XO_HZ                      19200000u
 
 /* ===================================================================================================================
- * 15. SCM 取值（ARCH 4.4.1；SMC 功能号与调用层在 platform/sm8750/Sm8750Scm.h）
+ * 15. SCM 取值（ARCH 4.4.1；SMC 功能号与调用层在 package/PianoPower/Sm8750Scm.h）
  * =================================================================================================================== */
 #define A830_SCM_GPU_REQ_ALWAYS_EN      (1u << 0)
 #define A830_SCM_GPU_REQ_BCL_EN         (1u << 1)       /* 先不请求（需要配套 HFI 表） */

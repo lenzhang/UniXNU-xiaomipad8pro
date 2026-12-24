@@ -48,6 +48,7 @@ run glink_return_host.c QcomGlink
 run observe_host.cpp
 run pdo_firmware_host.cpp ChargePolicy PianoMca PianoFwSets
 run platform_host.c FatVolume QcomMdt QcomQmp QcomRpmh QcomSmem QcomSmp2p Sm8750Scm
+run test_sm8750_scm.c Sm8750Scm
 run pon_history_host.cpp
 run port_events_host.cpp PortEvents PianoMca PianoFwSets
 run ports_host.cpp QrtrPorts QcomQrtr PianoMca PianoFwSets QcomGlink

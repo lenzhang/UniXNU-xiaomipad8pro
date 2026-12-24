@@ -50,12 +50,12 @@ GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes 
   A830PowerState A830Recovery A830Dcvs A830Perfctr"
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
-SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,Scm,SocInfo,AossQmp,Llcc,Tsens}.c "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
+SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,SocInfo,AossQmp,Llcc,Tsens}.c "$D/package/PianoPower/Sm8750Scm.c" "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
 SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$B/PianoRscIrq.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
 SRC+=("$O/gen/PianoFwSets.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
-python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "$A/platform/sm8750" -I "$K/ArmSmmu4K" -I "$K/AdrenoPM4" \
+python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "$A/platform/sm8750" -I "$D/package/PianoPower" -I "$K/ArmSmmu4K" -I "$K/AdrenoPM4" \
   -I "$B" -I "$O/gen" -I "$GFX" -I "$D/package/include" -D ADRENO830_MACOS --extra-flag=-Wframe-larger-than=384 --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
 rm -f "$O"/*.o
 # The k27 kernel exports armcpu_spi_attach/armcpu_spi_count (docs/power-irq.md §2.1), but with one definition per symbol the

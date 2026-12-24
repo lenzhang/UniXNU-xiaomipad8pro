@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Zap.cpp Adreno830Status.cpp NativeAdrenoSha256.cpp platform/sm8750/Sm8750Scm.c */
+/* host-test: A830Zap.cpp Adreno830Status.cpp NativeAdrenoSha256.cpp ../../PianoPower/Sm8750Scm.c */
 /* A830Zap against a model of the secure world behind SMC #0 and a model of the memory it uses. The model checks every
  * register of every SMC, the order of the whole sequence (metadata written and pushed out before PAS_INIT_IMAGE, the
  * region mapped only after PAS_MEM_SETUP and unmapped right after PAS_AUTH_AND_RESET, the metadata page freed only after
@@ -152,7 +152,7 @@ void modelUnmap(void *,void *handle)
 }
 void modelBarrier(void *) {++w->barriers;if(w->log.empty() || w->log.back()!=EvBarrier)w->log.push_back(EvBarrier);}
 
-Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr};
+Sm8750ScmOps scmOps={nullptr,modelSmc,modelNow,modelSleep,modelLock,modelUnlock,nullptr,nullptr,nullptr};
 const A830ZapMemoryOps memoryOps={nullptr,modelAlloc,modelFree,modelMap,modelUnmap,modelBarrier};
 Sm8750Scm scm;
 
@@ -484,12 +484,12 @@ int main()
         CHECK((adreno830_status.aux[A830ZapAuxWord]>>40&0xff)==1 && (adreno830_status.aux[A830ZapAuxWord]>>48)==8,
               "wq and SMC counts in the status word");
         done();
-        /* EBUSY forever: Busy after 20 retries, metadata held. */
+        /* EBUSY forever: Busy after Linux's 21 retries (retry_count++ > 20), metadata held. */
         fresh();
         answer(expect(0x42000201,0x82,13,MetaPhys,0,0),-12).repeat=true;
         A830Zap busy;
         busy.init(&scm,&memoryOps);
-        CHECK(busy.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnBusy && busy.report().busy==20 &&
+        CHECK(busy.load(v.data(),v.size(),Region,RegionBytes)==kIOReturnBusy && busy.report().busy==21 &&
               busy.report().metadata_held,"EBUSY forever");
         w->metaLive=false;
         /* WAITQ never woken: the 1 s budget ends it. */

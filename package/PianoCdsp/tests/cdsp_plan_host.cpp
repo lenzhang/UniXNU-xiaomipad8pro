@@ -249,7 +249,7 @@ static void global_sync(void)
         raw[1] = m.result;
         ++m.calls;
         return 0;
-    }, [](void *) -> uint64_t {return 0;}, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr};
+    }, [](void *) -> uint64_t {return 0;}, [](void *, uint32_t) {}, nullptr, nullptr, nullptr, nullptr, nullptr};
     Sm8750Scm scm = {};
     Sm8750ScmInit(&scm, &ops);
     CHECK(Sm8750ScmCallIndirect(&scm, PIANO_CDSP_SHARE_FID, PIANO_CDSP_SHARE_ARGINFO, regs, nullptr) == Sm8750ScmOk);
@@ -549,6 +549,60 @@ static void smp2p_handshake(void)
     CHECK_EQ(qcom_smp2p_in_value(&theirs, seen), 0);
 }
 
+// One bounded bring-up retry after a full tear-down (condition 5d): the pure state pinned here. The weak old-behaviour
+// fallbacks let this test run against a Plan.c without the retry gate yet (failure shape first); Plan.c's strong symbols win.
+extern "C" __attribute__((weak)) void piano_cdsp_retry_init(PianoCdspRetryState *s)
+{
+    if (s) *s = (PianoCdspRetryState){};
+}
+extern "C" __attribute__((weak)) int piano_cdsp_retry_after_teardown(PianoCdspRetryState *, int, int, int, int)
+{
+    return 0;
+}
+static void retry_gate()
+{
+    PianoCdspRetryState s;
+    piano_cdsp_retry_init(&s);
+    CHECK_EQ(s.retries, 0);
+    CHECK_EQ(s.failures, 0);
+    // First failure after a full tear-down, no stop: retry once, counted, first reason kept.
+    CHECK_EQ(piano_cdsp_retry_after_teardown(&s, 1, 0, -15, -5), 1);
+    CHECK_EQ(s.retries, 1);
+    CHECK_EQ(s.failures, 1);
+    CHECK_EQ(s.first_stage, -15);
+    CHECK_EQ(s.first_error, -5);
+    CHECK_EQ(s.last_stage, -15);
+    CHECK_EQ(s.last_error, -5);
+    // The retry fails too: park as today, once only, both reasons kept.
+    CHECK_EQ(piano_cdsp_retry_after_teardown(&s, 1, 0, -19, -5), 0);
+    CHECK_EQ(s.retries, 1);
+    CHECK_EQ(s.failures, 2);
+    CHECK_EQ(s.first_stage, -15);
+    CHECK_EQ(s.first_error, -5);
+    CHECK_EQ(s.last_stage, -19);
+    CHECK_EQ(s.last_error, -5);
+    // No third attempt ever.
+    CHECK_EQ(piano_cdsp_retry_after_teardown(&s, 1, 0, -14, -5), 0);
+    CHECK_EQ(s.retries, 1);
+    CHECK_EQ(s.failures, 3);
+    // Incomplete tear-down: no retry, parks with the first reason recorded.
+    piano_cdsp_retry_init(&s);
+    CHECK_EQ(piano_cdsp_retry_after_teardown(&s, 0, 0, -15, -5), 0);
+    CHECK_EQ(s.retries, 0);
+    CHECK_EQ(s.failures, 1);
+    CHECK_EQ(s.first_stage, -15);
+    CHECK_EQ(s.first_error, -5);
+    // A stop requested: no retry.
+    piano_cdsp_retry_init(&s);
+    CHECK_EQ(piano_cdsp_retry_after_teardown(&s, 1, 1, -15, -5), 0);
+    CHECK_EQ(s.retries, 0);
+    CHECK_EQ(s.first_stage, -15);
+    CHECK_EQ(s.first_error, -5);
+    // NULL state is refused, not dereferenced.
+    CHECK_EQ(piano_cdsp_retry_after_teardown(nullptr, 1, 0, -15, -5), 0);
+    piano_cdsp_retry_init(nullptr);
+}
+
 int main()
 {
     gate();
@@ -558,6 +612,7 @@ int main()
     votes();
     glink_edge();
     smp2p_handshake();
+    retry_gate();
     printf("PianoCdsp plan host tests: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

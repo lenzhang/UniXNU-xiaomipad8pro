@@ -25,9 +25,15 @@ extern "C" {
  *    of x1 (the PAS helpers return res.result[0] as an int).
  *
  * Yielding (standard) calls are serialised by the caller's lock and may sleep; interrupts stay enabled.
- * Fast calls take no lock and never sleep (usable from the interrupt handler). Every yielding request is
- * bounded by budget_us (default 1 s) and 10000 SMC instructions. The SMC instruction itself is an
- * injectable function, so the host tests drive every sequence; Sm8750ScmSmcInstruction is the real one. */
+ * Fast calls take no lock and never sleep (usable from the interrupt handler). A yielding request is bounded by
+ * budget_us (default 1 s) for its WAITQ wait and EBUSY retries only: while the secure world answers INTERRUPTED it is
+ * resumed until a final status (no call cap, no deadline cut). A resume that returned in under
+ * Sm8750ScmInterruptedFastUs counts as immediate; after every Sm8750ScmInterruptedWindowAfter immediate resumes the
+ * layer calls ops->sleep_us(Sm8750ScmInterruptedWindowUs) (a blocking 1 ms sleep, IOSleep in the kexts) so a pending
+ * interrupt can be taken, and at Sm8750ScmInterruptedDiagAfter immediate resumes and at doubling counts it calls
+ * ops->log(SM8750_SCM_EVENT_STALL, r) without ending the call. Fast calls keep their Sm8750ScmFastMaxCalls bound.
+ * The SMC instruction itself is an injectable function, so the host tests drive every sequence;
+ * Sm8750ScmSmcInstruction is the real one. */
 
 /* Function ids: ARM_SMCCC_CALL_VAL(type, SMC_64, OWNER_SIP, svc << 8 | cmd). */
 #define SM8750_SCM_FID(fast, svc, cmd) \
@@ -79,17 +85,26 @@ enum {
 enum { Sm8750ScmWakeOne = 1u << 0, Sm8750ScmWakeAll = 1u << 1 };
 
 enum {
-    Sm8750ScmDefaultBudgetUs = 1000000,     /* per yielding request, EBUSY sleeps included */
-    Sm8750ScmBusyRetries = 20,
-    Sm8750ScmBusySleepUs = 30000,
+    Sm8750ScmDefaultBudgetUs = 1000000,     /* per yielding request: WAITQ wait and EBUSY sleeps */
+    Sm8750ScmBusyRetries = 20,              /* Linux QCOM_SCM_EBUSY_MAX_RETRY: retry_count++ > 20 = 21 sleeps, 22 SMCs */
+    Sm8750ScmBusySleepUs = 30000,           /* Linux QCOM_SCM_EBUSY_WAIT_MS */
     Sm8750ScmWaitqPollUs = 1000,
     Sm8750ScmWaitqIrqGraceUs = 10000,       /* interrupt mode: poll GET_WQ_CTX too once a wait is this old */
-    Sm8750ScmMaxCalls = 10000,              /* SMC instructions per request */
-    Sm8750ScmFastMaxCalls = 64,             /* fast calls: INTERRUPTED resumes are not expected */
+    Sm8750ScmInterruptedFastUs = 100,       /* resume returned in under this: immediate (stuck ~20 us; good boots 1-4 ms) */
+    Sm8750ScmInterruptedWindowAfter = 64,   /* immediate resumes between blocking sleeps */
+    Sm8750ScmInterruptedWindowUs = 1000,    /* the sleep: ops->sleep_us(1000) is IOSleep(1) in every kext */
+    Sm8750ScmInterruptedDiagAfter = 256,    /* first stall log; then at doubling immediate-resume counts */
+    Sm8750ScmFastMaxCalls = 64,             /* fast calls (cannot block): bound on resumes per fast call */
     Sm8750ScmWaitqContexts = 16,            /* DT qcom,max-queues = 2 on PKX110 */
     Sm8750ScmIrqMaxContexts = 16,           /* GET_WQ_CTX rounds per interrupt (more_pending) */
     Sm8750ScmHistoryDepth = 8,
 };
+
+/* Events of the optional log op: non-fatal layer diagnostics, called without sleeping (the SCM lock may be held). */
+#define SM8750_SCM_EVENT_STALL "interrupted-stall"       /* r: interrupted, session, resume_min_us, resume_max_us, calls */
+#define SM8750_SCM_EVENT_WAITQ_CTX "waitq-bad-context"   /* r: x0=2, x1, x2, wq_ctx, call_ctx */
+
+struct Sm8750SmcResult;
 
 typedef struct {
     void *cookie;
@@ -97,7 +112,7 @@ typedef struct {
      * at all (host models); the kernel passes Sm8750ScmSmcInstruction. */
     int (*smc)(void *cookie, uint64_t regs[8]);
     uint64_t (*now_us)(void *cookie);                       /* monotonic */
-    void (*sleep_us)(void *cookie, uint32_t microseconds);  /* blocks; WAITQ polling calls it with the lock held */
+    void (*sleep_us)(void *cookie, uint32_t microseconds);  /* blocks; WAITQ polling and the INTERRUPTED window call it with the lock held */
     /* Optional mutex around yielding calls (NULL: the caller serialises all SCM use). The holder may sleep
      * (WAITQ). */
     void (*lock)(void *cookie);
@@ -106,6 +121,9 @@ typedef struct {
      * (assert_wait_timeout + thread_block / thread_wakeup). A lost wakeup only costs one timeout slice. */
     void (*wait)(void *cookie, const void *event, uint32_t timeout_us);
     void (*wake)(void *cookie, const void *event);
+    /* Optional diagnostics: called with event SM8750_SCM_EVENT_STALL or SM8750_SCM_EVENT_WAITQ_CTX and the request's
+     * state; must not block and must not end the call (the SCM lock is held). The kexts log one line; host tests capture it. */
+    void (*log)(void *cookie, const char *event, const struct Sm8750SmcResult *r);
 } Sm8750ScmOps;
 
 typedef enum {
@@ -114,13 +132,13 @@ typedef enum {
     Sm8750ScmIoError,         /* the smc op refused (host models only) */
     Sm8750ScmError,           /* the secure world returned an error in x0 (see x0) */
     Sm8750ScmBusy,            /* still EBUSY after the retries or the budget */
-    Sm8750ScmTimeout,         /* budget or call limit reached while INTERRUPTED or in WAITQ */
+    Sm8750ScmTimeout,         /* budget reached in WAITQ, or the fast-call call limit */
     Sm8750ScmResultError,     /* x0 == 0 but the call's result in x1 is not (PAS) */
     Sm8750ScmWaitqError,      /* WAITQ_SLEEP with a bad context, or WAITQ_SLEEP from a fast call */
 } Sm8750ScmStatus;
 
 /* Outcome of one request; kept for the status block (x0/x1/calls/wq of the S2 and S7 rows). */
-typedef struct {
+typedef struct Sm8750SmcResult {
     uint32_t fid, arginfo;
     uint64_t args[4];
     int64_t x0;                 /* final status from the secure world */
@@ -132,6 +150,9 @@ typedef struct {
     uint32_t wq_ctx, call_ctx;  /* the last WAITQ_SLEEP's contexts */
     uint32_t elapsed_us;
     int32_t status;             /* Sm8750ScmStatus */
+    uint64_t session;           /* last INTERRUPTED return's x6 (the TZ session) */
+    uint64_t last_resume_us;    /* now_us of the last INTERRUPTED return */
+    uint32_t resume_min_us, resume_max_us;  /* min/max SMC time of this request (0: none yet) */
 } Sm8750SmcResult;
 
 /* Probe bits (Sm8750ScmProbeGpu). */

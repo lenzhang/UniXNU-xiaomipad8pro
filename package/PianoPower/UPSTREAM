@@ -65,8 +65,10 @@ porting.toml), package/:
 Adreno830 (unixnu-research/Adreno830, main 1a1321056ffc5428ae925f4680093718b46ca7c2), MIT (LICENSE sha256
 16fbc0170994a48f60938d9f0d992d3bad113383cf90882f75c206e079c2a2dc; the notice is in this package's LICENSE), platform/sm8750:
     Sm8750Scm.c  6e2c36fc87b68e684223988973ad27ca0b591b3119838abf0d2553ed9c79cc2e   Sm8750Scm.h  0715cbd4e24162ab2b20dcc3c600d8a5d6a7a3f254814afc1983c2deaee1ac7b
-  Taken unchanged: SM8750 SCM calls from EL1 under Gunyah (INTERRUPTED, WAITQ_SLEEP with GET_WQ_CTX polled, EBUSY), verified on the
-  13T for the GPU's PAS.
+  Imported from Adreno830 (the sha256 above are the originals) and extended in place since 2026-12-24 as the one shared copy for
+  PianoPower, PianoA830, PianoVideo and PianoCdsp: SM8750 SCM calls from EL1 under Gunyah (INTERRUPTED resumed until a final status,
+  a 1 ms window each 64 immediate resumes, stall log at 256/doubled, no cap or budget cut while INTERRUPTED; WAITQ_SLEEP with
+  GET_WQ_CTX polled; EBUSY 21 sleeps; CallIndirect), verified on the 13T for the GPU's PAS.
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent: package/PianoInput/SpmiObserver.h (the SPMI arbiter v7 observer reads),
 re-expressed in SpmiObserver.h with reads of up to 8 bytes and the owner table.

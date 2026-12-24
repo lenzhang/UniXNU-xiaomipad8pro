@@ -577,7 +577,9 @@ is not sinking; all normal with the gauges still negative → image I (the board
   stalled the whole system (§5a). A secure-world hang ends in the Gunyah watchdog reset about 30 s later. Since 2026-11-11 no
   secure call of another kext can run inside a PAS sequence or alongside one of ours: every request and each image's whole
   sequence (`startImage`) hold the kernel-wide secure-call lock (`../scm-lock.md`), PianoA830's word.
-  Sm8750Scm's limit of 10000 SMC instructions per request could cut a long authentication short (logged as a status).
+  Sm8750Scm never abandons an INTERRUPTED call: it resumes until a final status, with a blocking 1 ms `IOSleep` window after
+  every 64 immediate resumes and a stall log at 256 immediate resumes and at doubling counts (the budget still bounds WAITQ
+  waits and the 21 EBUSY sleeps).
 - **Memory:** the top 0x50000 of the adspslpi carveout overlaps our UEFI's DXE heap range (gone after ExitBootServices); the
   images are written there only in level 2.
 - **TLMM:** the gauge pins are switched to GPIOs and back every report; a wrong SDA/SCL assignment gives "no ack" lines, not

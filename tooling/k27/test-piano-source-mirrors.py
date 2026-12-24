@@ -9,7 +9,7 @@ MIRRORS = {
     'PianoWifi': ('FatVolume.c', 'FatVolume.h'),
     'PianoAudio': ('FatVolume.c', 'FatVolume.h'),
     'PianoSensors': ('FatVolume.c', 'FatVolume.h'),
-    'PianoVideo': ('FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h', 'Sm8750Scm.c', 'Sm8750Scm.h'),
+    'PianoVideo': ('FatVolume.c', 'FatVolume.h', 'QcomMdt.c', 'QcomMdt.h'),
 }
 RENAMED_MIRRORS = {
     ('PianoAudio', 'SmmuStream.h'): ('PianoDwc3', ((b'namespace pianoaudio', b'namespace pianousb'),)),

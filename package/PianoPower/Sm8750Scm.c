@@ -45,27 +45,65 @@ static void unlock(const Sm8750Scm *scm)
 }
 
 /* One request plus its INTERRUPTED continuations (Linux __scm_smc_do_quirk): x0 = 1 and the returned x6,
- * every other register as in the request. regs holds the first non-INTERRUPTED return. */
+ * every other register as in the request. regs holds the first non-INTERRUPTED return.
+ * Yielding calls (yielding != 0) never stop on a call cap or the request's deadline while the secure world
+ * answers INTERRUPTED; a resume that returned in under Sm8750ScmInterruptedFastUs is "immediate": after every
+ * Sm8750ScmInterruptedWindowAfter immediate resumes the thread calls ops->sleep_us(Sm8750ScmInterruptedWindowUs)
+ * (a blocking 1 ms sleep with interrupts enabled: the kexts' IOSleep(1)) so a pending interrupt can be taken, and
+ * at Sm8750ScmInterruptedDiagAfter immediate resumes and at doubling counts ops->log reports the stall. Neither
+ * ends the call. Fast calls (atomic, may run in interrupt context) keep max_calls and never sleep or log. */
 static Sm8750ScmStatus smc_quirk(const Sm8750Scm *scm, const uint64_t request[8], uint64_t regs[8],
-                                 Sm8750SmcResult *r, uint64_t deadline, uint32_t max_calls)
+                                 Sm8750SmcResult *r, uint32_t max_calls, int yielding)
 {
     const Sm8750ScmOps *ops = scm->ops;
     uint64_t x0 = request[0], x6 = request[6];
+    uint64_t fast_run = 0, diag_next = Sm8750ScmInterruptedDiagAfter;
     for (;;) {
-        if (r->calls >= max_calls || (deadline && ops->now_us(ops->cookie) >= deadline))
+        if (max_calls && r->calls >= max_calls)
             return Sm8750ScmTimeout;
         for (unsigned i = 0; i < 8; i++)
             regs[i] = request[i];
         regs[0] = x0;
         regs[6] = x6;
         r->calls++;
-        if (ops->smc(ops->cookie, regs))
+        uint32_t dt = 0;
+        uint64_t t1 = 0;
+        if (yielding) {
+            const uint64_t t0 = ops->now_us(ops->cookie);
+            if (ops->smc(ops->cookie, regs))
+                return Sm8750ScmIoError;
+            t1 = ops->now_us(ops->cookie);
+            const uint64_t elapsed = t1 - t0;
+            dt = elapsed > UINT32_MAX ? UINT32_MAX : (uint32_t)elapsed;
+            if (!r->resume_max_us || dt > r->resume_max_us)
+                r->resume_max_us = dt;
+            if (!r->resume_min_us || dt < r->resume_min_us)
+                r->resume_min_us = dt;
+        } else if (ops->smc(ops->cookie, regs)) {
             return Sm8750ScmIoError;
+        }
         if ((int64_t)regs[0] != Sm8750ScmX0Interrupted)
             return Sm8750ScmOk;
         r->interrupted++;
         x0 = Sm8750ScmX0Interrupted;
         x6 = regs[6];
+        r->session = x6;
+        if (!yielding)
+            continue;
+        r->last_resume_us = t1;
+        if (dt < Sm8750ScmInterruptedFastUs) {
+            fast_run++;
+            if (fast_run >= diag_next) {
+                if (ops->log)
+                    ops->log(ops->cookie, SM8750_SCM_EVENT_STALL, r);
+                diag_next = diag_next < UINT32_MAX / 2 ? diag_next * 2 : UINT32_MAX;
+            }
+            if (fast_run % Sm8750ScmInterruptedWindowAfter == 0)
+                ops->sleep_us(ops->cookie, Sm8750ScmInterruptedWindowUs);
+        } else {
+            fast_run = 0;
+            diag_next = Sm8750ScmInterruptedDiagAfter;
+        }
     }
 }
 
@@ -85,12 +123,12 @@ static void note_wake(Sm8750Scm *scm, uint32_t context, uint32_t flags)
 
 /* GET_WQ_CTX (fast) until nothing more is pending, bumping the woken contexts. A failing or empty
  * GET_WQ_CTX only counts as an error. Returns nonzero if an SMC could not be issued. */
-static int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r)
+static __attribute__((noinline)) int drain_wq(Sm8750Scm *scm, Sm8750SmcResult *r)
 {
     static const uint64_t get_wq_ctx[8] = {SM8750_SCM_WAITQ_GET_WQ_CTX};
     for (unsigned round = 0; round < Sm8750ScmIrqMaxContexts; round++) {
         uint64_t regs[8];
-        const Sm8750ScmStatus s = smc_quirk(scm, get_wq_ctx, regs, r, 0, r->calls + Sm8750ScmFastMaxCalls);
+        const Sm8750ScmStatus s = smc_quirk(scm, get_wq_ctx, regs, r, r->calls + Sm8750ScmFastMaxCalls, 0);
         if (s || regs[0]) {
             bump(&scm->wq_errors);
             if (!s)
@@ -125,8 +163,6 @@ static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t 
         }
         if (poll) {
             scm->polls++;
-            if (r->calls >= Sm8750ScmMaxCalls)
-                return Sm8750ScmTimeout;
             if (drain_wq(scm, r))
                 return Sm8750ScmIoError;
             if (load32(&all_wakes[context]) != seen[context])
@@ -145,7 +181,8 @@ static Sm8750ScmStatus wait_wq(Sm8750Scm *scm, uint32_t context, const uint32_t 
 
 /* One locked attempt (Linux __scm_smc_do_quirk_handle_waitq): the request, its INTERRUPTED
  * continuations, and WAITQ_SLEEP -> wait -> WAITQ_RESUME(call context) until a final status. */
-static Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r, uint64_t deadline)
+static __attribute__((noinline)) Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750SmcResult *r,
+                                                          uint64_t deadline)
 {
     uint64_t current[8], regs[8];
     uint32_t seen[Sm8750ScmWaitqContexts];
@@ -154,7 +191,7 @@ static Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750
     for (;;) {
         for (unsigned i = 0; i < Sm8750ScmWaitqContexts; i++)
             seen[i] = load32(&all_wakes[i]);
-        Sm8750ScmStatus s = smc_quirk(scm, current, regs, r, deadline, Sm8750ScmMaxCalls);
+        Sm8750ScmStatus s = smc_quirk(scm, current, regs, r, 0, 1);
         if (s)
             return s;
         r->x0 = (int64_t)regs[0];
@@ -166,8 +203,11 @@ static Sm8750ScmStatus attempt(Sm8750Scm *scm, const uint64_t request[8], Sm8750
         r->waitq++;
         r->wq_ctx = (uint32_t)regs[1];
         r->call_ctx = (uint32_t)regs[2];
-        if (r->wq_ctx >= Sm8750ScmWaitqContexts)
+        if (r->wq_ctx >= Sm8750ScmWaitqContexts) {
+            if (scm->ops->log)
+                scm->ops->log(scm->ops->cookie, SM8750_SCM_EVENT_WAITQ_CTX, r);
             return Sm8750ScmWaitqError;
+        }
         if ((s = wait_wq(scm, r->wq_ctx, seen, r, deadline)))
             return s;
         const uint64_t resume[8] = {SM8750_SCM_WAITQ_RESUME, SM8750_SCM_ARGS(1, 0, 0, 0, 0), r->call_ctx};
@@ -200,7 +240,8 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
     return code == Sm8750ScmX0Busy ? Sm8750ScmBusy : Sm8750ScmError;
 }
 
-/* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
+/* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries while retry_count++ <= 20
+ * (21 sleeps, 22 SMCs); the request's budget still bounds the EBUSY sleep loop (WAITQ poll bound). */
 static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
                                Sm8750SmcResult *out, Policy policy, int indirect)
 {
@@ -225,7 +266,7 @@ static Sm8750ScmStatus request_regs(Sm8750Scm *scm, uint32_t fid, uint32_t argin
         unlock(scm);
         if (s || r->x0 != Sm8750ScmX0Busy)
             break;
-        if (r->busy >= Sm8750ScmBusyRetries || ops->now_us(ops->cookie) + Sm8750ScmBusySleepUs > deadline)
+        if (r->busy > Sm8750ScmBusyRetries || ops->now_us(ops->cookie) + Sm8750ScmBusySleepUs > deadline)
             break;
         r->busy++;
         ops->sleep_us(ops->cookie, Sm8750ScmBusySleepUs);
@@ -286,7 +327,7 @@ Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo
     for (unsigned i = 0; i < count; i++)
         r->args[i] = args[i];
     const uint64_t req[8] = {fid, arginfo, r->args[0], r->args[1], r->args[2], r->args[3], 0, 0};
-    Sm8750ScmStatus s = smc_quirk(scm, req, regs, r, 0, Sm8750ScmFastMaxCalls);
+    Sm8750ScmStatus s = smc_quirk(scm, req, regs, r, Sm8750ScmFastMaxCalls, 0);
     if (!s) {
         r->x0 = (int64_t)regs[0];
         r->x1 = regs[1];

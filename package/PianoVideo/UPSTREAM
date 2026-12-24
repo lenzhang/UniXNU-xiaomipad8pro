@@ -10,9 +10,9 @@ are not modified):
   package/PianoPower/QcomMdt.c (sha256 706f4a86624d119282683287bf408ae679275368f9bcc28d6f4ba652d3ad377a) and QcomMdt.h
     (sha256 22d8e567b285e254becf1af41f8ba0c9c1cfcc5295f6246b4b9d09e5fef88477) -> QcomMdt.c / QcomMdt.h (BSD-2-Clause-Patent; the
     same origin): the signed image's headers, metadata, span and segment places.
-  package/PianoPower/Sm8750Scm.c (sha256 6e2c36fc87b68e684223988973ad27ca0b591b3119838abf0d2553ed9c79cc2e) and Sm8750Scm.h
-    (sha256 0715cbd4e24162ab2b20dcc3c600d8a5d6a7a3f254814afc1983c2deaee1ac7b) -> Sm8750Scm.c / Sm8750Scm.h: Adreno830's SCM client
-    (unixnu-research/Adreno830 main 1a1321056ffc5428ae925f4680093718b46ca7c2, platform/sm8750), MIT; the notice is in LICENSE.
+  package/PianoPower/Sm8750Scm.c and Sm8750Scm.h are built directly from package/PianoPower (the one shared copy since 2026-12-24;
+    no mirror in PianoVideo): Adreno830's SCM client (unixnu-research/Adreno830 main 1a1321056ffc5428ae925f4680093718b46ca7c2,
+    platform/sm8750), MIT; the notice is in LICENSE.
 
 Levels 2-4, re-expressed (nothing linked; these files are BSD-2-Clause-Patent, this repository's):
   package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.c (sha256 2afbbe8c4b8d7fb6effa1e30bfc2a1a56fb94c6149e5af752b5bcbfa7c9692a5)
