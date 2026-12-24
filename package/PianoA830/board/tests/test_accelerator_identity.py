@@ -38,6 +38,7 @@ enum : IOReturn {kIOReturnSuccess,kIOReturnNoMemory,kIOReturnBadArgument,kIORetu
 '''
 FIXTURE = r'''
 extern "C" int proc_selfpid(void) {return 1;}
+#include "NativeAdrenoABI.h"   /* start() logs NATIVE_ADRENO_PLUGIN_NAME */
 #include "NativeAdrenoSurfaceSync.cpp"
 #include "HostIOSurface.h"
 #include <cstdio>
