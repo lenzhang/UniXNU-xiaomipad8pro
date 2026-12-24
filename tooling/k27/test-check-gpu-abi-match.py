@@ -133,6 +133,20 @@ class Test(unittest.TestCase):
             trust.write_bytes(trust_cache({plugin_hash, direct_hash}))
             self.assertEqual(mod.run(kc, bundle, trust_cache=trust, quiet=True)[0], 6)
 
+    def test_unmarked_legacy_kc_keeps_exact_personality_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = named_kc(Path(tmp) / 'kc.bin', abi=3)
+            kc.write_bytes(kc.read_bytes().replace(b'piano-a830-uc-abi=3', b'owned-parked'))
+            bundle = Path(tmp) / 'NativeAdrenoMetal.bundle'
+            macos = bundle / 'Contents/MacOS'
+            macos.mkdir(parents=True)
+            for name in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'):
+                (macos / name).write_bytes(b'fixture\0piano-a830-uc-abi=3\0')
+            self.assertEqual(mod.run(kc, bundle, quiet=True)[0], 3)
+            kc.write_bytes(kc.read_bytes().replace(b'NativeAdrenoMetal', b'NativeAdrenoMetalX'))
+            with self.assertRaisesRegex(mod.Refused, 'MetalPluginName'):
+                mod.run(kc, bundle, quiet=True)
+
     def test_trust_check_is_self_contained_in_the_sealed_scripts_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

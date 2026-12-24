@@ -288,8 +288,9 @@ def check_bundle_trust(bundle, trust_cache):
 def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_old_bridge=False, trust_cache=None):
     lines = []
     if bundle:
+        kc_v, kc_how = kc_version(kc)
         try:
-            kc_v, _, _, _ = PLUGIN_NAME.kc_definition(kc)
+            kc_v, _, _, _ = PLUGIN_NAME.kc_definition(kc, None if kc_how == 'marker' else kc_v)
         except (OSError, ValueError) as error:
             raise Refused(f'A830 KC PERSONALITY MISMATCH: {error}') from error
         check_bundle_name(kc_v, bundle)

@@ -117,13 +117,23 @@ def kc_personality(data, path):
     return matches[0]
 
 
-def kc_definition(path):
-    """The exact selector properties in a finished KC, tied to its one ABI marker."""
+def kc_definition(path, legacy_abi=None):
+    """The exact selector properties in a finished KC, tied to its one ABI marker.
+
+    check-gpu-abi-match supplies legacy_abi only after its documented markerless
+    KC fallback has established the version; the command-line --kc form always
+    requires the marker.
+    """
     data = Path(path).read_bytes()
     versions = {int(match) for match in re.findall(rb'piano-a830-uc-abi=(\d+)', data)}
-    if len(versions) != 1:
-        raise ValueError(f'{path}: expected one A830 ABI marker, found {sorted(versions)}')
-    abi = versions.pop()
+    if legacy_abi is None:
+        if len(versions) != 1:
+            raise ValueError(f'{path}: expected one A830 ABI marker, found {sorted(versions)}')
+        abi = versions.pop()
+    else:
+        abi = int(legacy_abi)
+        if versions and versions != {abi}:
+            raise ValueError(f'{path}: legacy ABI {abi} disagrees with markers {sorted(versions)}')
     plugin = name_for(abi)
     entry = kc_personality(data, path)
     actual = entry.get('MetalPluginName')
