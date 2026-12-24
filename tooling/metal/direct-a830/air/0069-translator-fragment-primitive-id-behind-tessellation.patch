@@ -38,9 +38,9 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/
 +//! patches from 0, so the consumer's control stage hands on the position the vertex stage writes to
 +//! `TessellationStage::PATCH_INDEX_LOCATION`: a consumer that compiles the stages itself (the
 +//! Direct graphics compiler does) stores it as the patch's primitive id.
- 
+
  pub mod control;
- 
+
 @@ -59,7 +62,7 @@
  use crate::pipeline::interface::{StageInterface, TessellationStage};
  use crate::pipeline::layout::PushConstantRange;
@@ -71,7 +71,7 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/mod.rs b/crates/
 -    }
 -    Ok(())
  }
- 
+
  /// The byte offset of the control stage's push range beside the stages' `ranges`: the first
 diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs b/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs
 --- a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs
@@ -82,7 +82,7 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs b/crate
 -//! control stage's push range placement.
 +//! multiview; the control-point index type's bindings; and the control stage's push
 +//! range placement.
- 
+
  use super::*;
  use crate::device::DevicePolicy;
 @@ -147,23 +147,6 @@
@@ -107,7 +107,7 @@ diff --git a/crates/metal2vulkan/src/pipeline/link/tessellation/tests.rs b/crate
 -        other => panic!("{other:?}"),
 -    }
  }
- 
+
  /// The control stage's push range takes the first 4-aligned gap of its size no stage's range
 diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
 --- a/crates/metal2vulkan/src/pipeline/link.rs
@@ -161,5 +161,5 @@ diff --git a/docs/API.md b/docs/API.md
 +from the primitive ID's varying (behind tessellation stages it is the `PrimitiveId` builtin, whose
 +value the consumer's control stage stores: `link::tessellation`), and
  an indirect patch draw's `[[base_instance]]` is read on the GPU.
- 
+
  ### Mesh pipelines
