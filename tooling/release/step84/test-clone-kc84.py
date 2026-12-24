@@ -88,6 +88,16 @@ def main():
             pattern = clone.transformed(OLD_PATTERN)
             assert all(name + '|' in pattern for name in [*step93, 'package/PianoKeyboard/*']), pattern
 
+            # The build probes' helper and the builders that source it pass both gates.
+            probes = ['tooling/k27/probe.sh', 'tooling/k27/probe-symbols.py', 'tooling/k27/build-native-ufs.sh',
+                      'tooling/k27/build-native-gop-display.sh', 'tooling/k27/build-native-piano-dp.sh',
+                      'tooling/k27/build-native-piano-torch.sh', 'tooling/k27/build-native-piano-usbhost.sh',
+                      'tooling/k273/prepare-k27-tree.sh']
+            merged = commit(repo, {name: 'x\n' for name in probes}, 'build probes')
+            assert set(probes) <= set(clone.check_diff(repo, merged))
+            pattern = clone.transformed(OLD_PATTERN)
+            assert all(name + '|' in pattern for name in probes), pattern
+
             # A path outside the scope is still refused even with a rebuilt kernel.
             other = commit(repo, {'tooling/k27/unrelated-tool.py': '#\n'}, 'unrelated')
             try:
