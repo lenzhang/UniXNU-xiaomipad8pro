@@ -59,10 +59,12 @@ NEED = re.compile(r"(display-on|content|slept|aerial|vp09|(?:uptime|idle)(?:<=|>
 # A read-back changes nothing: no redirect but the three harmless ones, none of these words.
 MUTATING = re.compile(r">|\btee\b|\brm\b|\bkill\w*|\breboot\b|\bsleepnow\b|sysctl\s+-w\b|\bdefaults\s+write\b|\blaunchctl\b")
 HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
-# Read-only launchctl queries for the override table and the two services checked by the rows.
+# Read-only launchctl queries for the override table, the two services checked by the rows, and one service per startup job
+# plist of the App-cryptex view (row startup-jobs-system-view-no-login-items: "$l" is the plist's label, "$u" the console uid).
 READONLY_LAUNCHCTL = re.compile(
     r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|"
-    r"print system/(?:com\.unixnu\.piano-lw-quiet|com\.apple\.WindowServer))(?![\w./-])")
+    r"print system/(?:com\.unixnu\.piano-lw-quiet|com\.apple\.WindowServer)|"
+    r'print "(?:system|gui/\$u)/\$l")(?![\w./-])')
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 CLOCK_READ = "/usr/sbin/sysctl -n kern.boottime; /bin/date +%s"
 # The one SSH command that reads every need (key=value lines).

@@ -27,6 +27,8 @@ CREDENTIAL = "fake-test-credential"
 spec = importlib.util.spec_from_file_location("run_regress", HERE.parent / "run-regress.py")
 regress = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(regress)
+STARTUP_ROW = next(check for check in regress.load_checks(CHECKS)
+                   if check.id == "startup-two-helpers-no-login-items")
 JOIN_ROW = next(check for check in regress.load_checks(CHECKS) if check.id == "wifi-menu-join-600-ping")
 
 
@@ -78,9 +80,17 @@ VT = ("park-ms 500 created 30 refused-client-busy 0 refused-other 0 started 0 de
       "prepare-failed 0 closed 0 parked 0 parked-frames 0 retired 0 frames-in 0 frames-out 0 {errors} last-refused pid 0 idle-ms 0 "
       "pending 0 last-declined 3840x2160 last-native-busy pid 0 rc 0 au-cap 4194304 largest-au 0")
 DIRECT = "mode 0 wide {wide} sessions 0 direct 0 copied 0 no-destination 0 installs 0 reuses 0"
-CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries 383{i}32 residency 22.9% "
-       "(denied 0, rejected 0, last error 0)")
-CPUIDLE = "level {level} of {level}, platform-coordinated mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
+CPU = ("cpu{i} state wfi entries 145{i}967 residency 23.1%, state ret entries {ret} residency 22.9% "
+       "(denied 0, rejected 0, last error 0, in system sleep {slept})")
+
+
+def cpuidle(ret=(0, 0, 0, 0, 0, 0, 2051, 1327), slept=0, prime=1, others=0, mode="OS-initiated"):
+    """machdep.piano_cpuidle: RET entries per CPU outside system sleep, SLEPT more of each prime core in it (cpu0-5 park in WFI)."""
+    return "\n".join([CPUIDLE.format(prime=prime, others=others, mode=mode),
+                      *(CPU.format(i=i, ret=n + (slept if i > 5 else 0), slept=slept if i > 5 else 0) for i, n in enumerate(ret))])
+
+
+CPUIDLE = "level 1 of 1 (prime cores {prime}, others {others}), {mode} mode, latency limit 44 us; psci version 0x10001, CPU_SUSPEND features 3"
 SLEEP = ("on; state 1, poll 100 ms, wake mask 0x13, max 0 s; suspends {suspends} (aborted 0), last {last} ms by {who}, "
          "total {last} ms; wakes: power-key 0 lid 0 usb 0 volume-down 0 timer 0 irq 0 keyboard 0 cancelled 0 rtc 1")
 # The NPU state sysctls as D1's pad1 boot printed them (2026-12-16, the libdir set staged): the row's passing form.
@@ -195,10 +205,31 @@ ICON_SHA = "5f2b9c1d" * 8
 ICON_RECORDED = f"piano-iconcache-sync: driver={ICON_SHA} recorded={ICON_SHA} kill_switch=off\n"
 ICON_NEVER_RAN = f"piano-iconcache-sync: driver={ICON_SHA} recorded=none kill_switch=off\n"
 
+# The startup row (2026-12-26): both helpers and the recovery shell from the App-cryptex view, nothing of ours in /Library or in BTM.
+STARTUP_ROOT = "/System/Volumes/Preboot/Cryptexes/App/System/Library"
+STARTUP_HELPERS = f"""job com.unixnu.piano-system {STARTUP_ROOT}/LaunchDaemons/com.unixnu.piano-system.plist
+job com.unixnu.pianousb-shell {STARTUP_ROOT}/LaunchDaemons/com.unixnu.pianousb-shell.plist
+job com.unixnu.piano-session {STARTUP_ROOT}/LaunchAgents/com.unixnu.piano-session.plist
+task system com.unixnu.piano-boot-settime absent
+task system com.unixnu.piano-wifi-supplicant on
+task aqua com.unixnu.piano-rotated off
+child /usr/local/libexec/piano-power-settings --run
+child /bin/sh /usr/local/libexec/piano-policy-agent
+btm com.unixnu.piano-monitor app enabled
+btm-records 41
+"""
+STARTUP_SUPERVISED = """job com.unixnu.piano-system 
+job com.unixnu.pianousb-shell /Library/LaunchDaemons/com.unixnu.pianousb-shell.plist
+job com.unixnu.piano-session 
+library /Library/LaunchDaemons/com.unixnu.piano-system-support.plist
+btm com.unixnu.piano-system-support daemon enabled
+btm-records 52
+"""
+
 HEALTHY = [
     ["uuid=$(", probe(), 0, 0, None],
     ["hw.activecpu hw.ncpu", "8\n8", 0, 0, None],
-    ["machdep.piano_cpuidle", CPUIDLE.format(level=0) + "\n" + "\n".join(CPU.format(i=i) for i in range(8)), 0, 0, None],
+    ["machdep.piano_cpuidle", cpuidle() + "\nrpmh aosd 0 entries 0.000 s", 0, 0, None],
     ['] rtc: "', RTC, 0, 0, None],
     ["kern.boottime; /bin/date +%s", "{ sec = {ago:3600}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{host_now}", 0, 0, None],
     ["piano-backlight-lit", "display=on\n" + '    | | |   "piano-backlight-lit" = Yes', 0, 0, None],
@@ -213,7 +244,7 @@ HEALTHY = [
     ["machdep.piano_video_direct_state", DIRECT.format(wide=1), 0, 0, None],
     ["row66 sync-completion", LOG + AERIAL, 0, 0, None],
     ["length(a)", "aerial-pids 1 beside-admits 1\n", 0, 0, None],
-    ["PianoVideo: session arena a", LOG + ARENA, 0, 0, None],
+    ["PianoVideo: session arena ", LOG + ARENA, 0, 0, None],
     ['BEGINSWITH "PianoVideo: V"', LOG + VBRING, 0, 0, None],
     ["-stats pid,mem", "170   1903M\n170   1905M+\n", 0, 0, None],
     ["machdep.piano_sleep", SLEEP.format(suspends=1, last=90091, who="rtc"), 0, 0, None],
@@ -228,7 +259,7 @@ HEALTHY = [
     ["skForPassword", "lock ask=0 delay=300\n" + LOG, 0, 0, None],
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing disabled.\n" + LOG, 0, 0, None],
     ["ASSOCIATE accepted", MENU_WPA2, 0, 0, None],   # the menu join of this boot took the WPA2 path
-    ["print system/com.unixnu.piano-lw-quiet", "lw-quiet=active\nlw-quiet=resumed-at-login", 0, 0, None],
+    ["libexec/piano-lw-quiet", "lw-quiet=active\nlw-quiet=resumed-at-login", 0, 0, None],
     # the step-3.1 rows (2026-12-10): the PIL span adopted (pad2's fdms-pad2-0411 capture), the stage byte, the PON FIFO snapshot
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <574859310300000003000000000001010000000000000000000000001f000000>', 0, 0, None],
     # pad1's plan under the window-at-/pram rule: window 0x880000000 + 0x37fe00000 = /pram 0xbffe00000, MAIN ends 0xc00000000
@@ -237,6 +268,7 @@ HEALTHY = [
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.010 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: entry=00 offset=000 raw=07010000 state=WARM(01) event=07 data=0001 reset-type=WARM\n", 0, 0, None],
     # the NPU row (2026-12-16): D1's pad1 state lines, the libdir set staged, both kexts serving
     ["machdep.piano_fastrpc_state", FASTRPC_UP + "\n" + CDSP_UP, 0, 0, None],
+    ["sfltool dumpbtm", STARTUP_HELPERS, 0, 0, None],
 ]
 
 
@@ -346,7 +378,7 @@ class Rig:
 
 BROKEN = [  # (key, the installed systems' broken form): every fix read back in the form it must not return to
     ["hw.activecpu hw.ncpu", "1\n8"],
-    ["machdep.piano_cpuidle", CPUIDLE.format(level=1)],
+    ["machdep.piano_cpuidle", cpuidle(ret=(999,) * 8)],
     ['] rtc: "', RTC_WRONG],
     ["kern.boottime; /bin/date +%s", "{ sec = {ago:63930}, usec = 621429 } Tue Dec  9 06:46:40 2026\n{ago:60330}"],
     ["piano-backlight-lit", "display=off\n" + '    | | |   "piano-backlight-lit" = Yes'],
@@ -359,7 +391,7 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
      "has not completed the NTB IN armed 2 s ago on a live link: ended so that TX goes on (1 so far)\n"],
     ["machdep.piano_video_direct_state", DIRECT.format(wide=0)],
     ["length(a)", "aerial-pids 0 beside-admits 0\n"],
-    ["PianoVideo: session arena a", LOG + ARENA_REFUSED],
+    ["PianoVideo: session arena ", LOG + ARENA_REFUSED],
     ['BEGINSWITH "PianoVideo: V"', LOG + VBRING_QUARANTINE],   # pad2 step-2 KC e09b37ed: the SMMU bank failed, the core quarantined
     ["-stats pid,mem", "170   1903M\n170   1990M+\n"],
     ["console-uid=", "console-uid=0\nfinder=down"],
@@ -375,17 +407,81 @@ BROKEN = [  # (key, the installed systems' broken form): every fix read back in 
     ["mdutil -s", "/:\n\tIndexing enabled. \n/System/Volumes/Data:\n\tIndexing enabled. \n" + LOG +
      "2026-12-09 05:44:02.000 Df logger[812:2b] volumes: indexing on /System/Volumes/Data (mdutil -i on)\n"
      "2026-12-09 05:47:10.000 Df logger[900:3c] spotlight: indexing paused on /System/Volumes/Data (mdutil -i off)\n"],
-    ["print system/com.unixnu.piano-lw-quiet", "lw-quiet=inactive\nlw-quiet=not-resumed-at-login"],
+    ["libexec/piano-lw-quiet", "lw-quiet=inactive\nlw-quiet=not-resumed-at-login"],
     ["ASSOCIATE accepted", MENU_NONE],   # no SET 20 reached the front end: the join is gone
     ["piano-inherited-dma-why", '    | |   "piano-inherited-dma-why" = <5748593103000000030000000000010100000000000000000000000006000000>'],   # installed step 3 with fd-Guc: pil gate 0x6, mpss n
     ["piano-memory-plan", "window-end 51535413248\npram 51537510400\nmain-end 51539607552\n"],   # the 4 MiB headroom: 2 MiB unmanaged below /pram
     ["machdep.piano_sdam_survey", "sdam 0x7100 0x40..0xbf: 80 bytes read (hex count)\n40: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n50: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n60: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n70: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n80: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\n90: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\na0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nb0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00\nflag 0x49 = 00 (baseline)\n"],   # an FD without the stage byte: the cell stays 0x00
     ["pon-history-v1:", LOG + "2026-12-10 05:00:01.000 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: begin banks=2 sid=0 read-only=1\n2026-12-10 05:00:01.001 Df kernel.development[0:5] (PianoPower) PianoPower: pon-history-v1: end valid=0 reason=not-v7\n"],   # the snapshot ran but read nothing
     ["machdep.piano_fastrpc_state", FASTRPC_PARKED + "\n" + CDSP_UP],   # the NPU row's down form: the worker parked at stage 4, up=0
+    ["sfltool dumpbtm", STARTUP_SUPERVISED],   # Step 3.6.92k: the supervisor's /Library job and its Login Items row
 ]
 
 
 class RunnerTests(unittest.TestCase):
+    def startup_row(self, uid="501", paths=STARTUP_ROOT, tasks="", btm="", library=()):
+        """The startup row's own shell, wrapped as the runner wraps it, over stand-ins of its tools."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            tools = {
+                "launchctl": f"""case "$2" in
+  system/com.unixnu.piano-system) printf '\\tpath = {paths}/LaunchDaemons/%s.plist\\n\\tpid = 77\\n' "${{2##*/}}" ;;
+  system/com.unixnu.pianousb-shell) printf '\\tpath = {paths}/LaunchDaemons/%s.plist\\n\\tpid = 78\\n' "${{2##*/}}" ;;
+  gui/{uid if int(uid) >= 501 else 0}/com.unixnu.piano-session) printf '\\tpath = {paths}/LaunchAgents/%s.plist\\n' "${{2##*/}}" ;;
+  *) exit 113 ;;
+esac""",
+                "stat": f"echo {uid}",
+                "PianoHelper": f"[ \"$1\" = tasks ] && [ \"$2\" -ge 501 ] || exit 64\nprintf 'system com.unixnu.piano-wifi-supplicant on\\n{tasks}'",
+                "ps": "printf '    1 /sbin/launchd\\n   77 /usr/local/libexec/piano-power-settings --run\\n'\n"
+                      "printf '   77 /bin/sh /usr/local/libexec/piano-policy-agent\\n   78 /bin/sh\\n'",
+                "sfltool": "printf ' #1:\\n   Type: app (0x2)\\n   Disposition: [enabled, allowed, notified] (0xb)\\n"
+                           "   Identifier: 2.com.unixnu.piano-monitor\\n'\n" + (f"printf '{btm}'" if btm else ""),
+            }
+            script = STARTUP_ROW.command.removeprefix("sudo ") + f'; echo "{regress.ANCHOR}$?"'
+            for name, body in tools.items():
+                (folder / name).write_text("#!/bin/sh\n" + body + "\n")
+                (folder / name).chmod(0o755)
+                script = re.sub(rf"/(?:usr/)?(?:bin|local/libexec)/{name}\b", str(folder / name), script)
+            (folder / "root/Users").mkdir(parents=True)
+            for name in library:
+                (folder / "root" / name).parent.mkdir(parents=True, exist_ok=True)
+                (folder / "root" / name).touch()
+            script = script.replace(" /Library/", f" {folder}/root/Library/").replace("cd /Users ", f"cd {folder}/root/Users ")
+            run = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.stderr, "")
+        self.assertRegex(run.stdout, rf"{regress.ANCHOR}0\n\Z")
+        return regress.grade(STARTUP_ROW, run.stdout, 0)
+
+    def test_startup_row_passes_on_the_two_helpers(self):
+        for root in (STARTUP_ROOT, "/System/Cryptexes/App/System/Library"):
+            self.assertEqual(self.startup_row(paths=root)[0], "PASS")
+        self.assertEqual(self.startup_row(uid="88")[0], "PASS")   # the login window: the helper of gui/0
+        self.assertEqual(self.startup_row(tasks="aqua com.unixnu.piano-rotated off\\n")[0], "PASS")
+        blocked = " #2:\\n   Type: agent (0x8)\\n   Disposition: [disabled, allowed] (0x2)\\n   URL: Contents/Library/LaunchAgents/com.unixnu.piano-osk-watch.plist\\n"
+        self.assertEqual(self.startup_row(btm=blocked)[0], "PASS")
+
+    def test_startup_row_fails_on_each_shape_of_the_earlier_layouts(self):
+        seed = " #2:\\n   Type: legacy daemon (0x10010)\\n   Disposition: [enabled, allowed] (0x3)\\n   Identifier: 16.org.droidvm.run.0\\n"
+        for case, want in (({"paths": "/Library"}, "no line matches"),
+                           ({"library": ("Library/LaunchAgents/com.unixnu.piano-camera-default.plist",)}, "library "),
+                           ({"library": ("Library/LaunchDaemons/org.droidvm.run.0.plist",)}, "library "),
+                           ({"library": ("Users/x/Library/LaunchAgents/com.unixnu.piano-osk-watch.plist",)}, "library "),
+                           ({"btm": seed}, "btm org.droidvm.run.0 daemon enabled"),
+                           ({"tasks": "system com.unixnu.piano-policy-agent absent\\n"}, "absent"),
+                           ({"tasks": "system com.unixnu.piano-lw-quiet earlier-definition\\n"}, "earlier-definition")):
+            with self.subTest(case=case):
+                status, detail = self.startup_row(**case)
+                self.assertEqual(status, "FAIL")
+                self.assertIn(want, detail)
+
+    def test_a_command_that_ends_with_a_semicolon_is_refused(self):
+        # The runner appends "; echo ...": the row of 2026-12-24 ended with ";" and its shell answered with a syntax error (exit 2).
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "checks.tsv"
+            path.write_text("a-row\tnew\techo a;\tre ^a\ta\t\tyes\tUNVERIFIED\n")
+            with self.assertRaisesRegex(regress.ConfigError, "ends with"):
+                regress.load_checks(path)
+
     def setUp(self):
         self.rig = Rig()
         self.addCleanup(self.rig.close)
@@ -393,7 +489,7 @@ class RunnerTests(unittest.TestCase):
     def test_a_healthy_boot_passes_and_skips_only_what_this_boot_cannot_show(self):
         result = self.rig.run()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("RESULT PASS (PASS=34 FAIL=0 SKIP=2 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
+        self.assertIn("RESULT PASS (PASS=35 FAIL=0 SKIP=2 TIMEOUT=0 ERROR=0; 4 attended rows not run", result.stdout)
         self.assertEqual({name for name, (status, _) in self.rig.rows.items() if status == "SKIP"},
                          {"vp9-first-psc-no-quarantine", "sleep-no-selfwake"})
         self.assertEqual(self.rig.rows["boot-same"], ("PASS", "the same boot session answered at the end"))
@@ -404,6 +500,19 @@ class RunnerTests(unittest.TestCase):
         self.assertIn("kernel-va-bytes 14155776 views 4", check.known_positive)
         self.assertEqual(regress.grade(check, ARENA, 0)[0], "PASS")
         self.assertEqual(regress.grade(check, ARENA.replace("views 4", "views 2"), 0)[0], "FAIL")
+        # A fresh idle cold boot has no session arena line: nothing to count, SKIP on either pad.
+        self.assertEqual(regress.grade(check, LOG, 0)[0], "SKIP")
+        self.assertEqual(regress.grade(check, ARENA_REFUSED, 0)[0], "FAIL")
+        self.assertEqual(regress.grade(check, ARENA_REFUSED.splitlines()[-1], 0)[0], "FAIL")
+
+    def test_an_idle_boot_with_no_aerial_session_skips_the_arena_row(self):
+        for pad in ("pad1", "pad2"):
+            with self.subTest(pad=pad):
+                rig = Rig()
+                self.addCleanup(rig.close)
+                result = rig.run(swap(HEALTHY, "PianoVideo: session arena ", LOG), pad=pad)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(rig.rows["video-arena-kva"][0], "SKIP")
 
     def test_every_fix_read_back_in_its_broken_form_fails(self):
         entries = HEALTHY
@@ -422,10 +531,11 @@ class RunnerTests(unittest.TestCase):
                                             "lock-screen-setting-untouched", "spotlight-flags-not-rewritten",
                                             "lw-quiet-active-resumed-at-login", "wifi-menu-join-600-ping",
                                             "memplan-pil-gate-adopted", "memplan-top-headroom-2mib", "prexnu-stage-byte-handoff",
-                                            "pon-history-snapshot", "npu-cdsp-fastrpc-serving"})
+                                            "pon-history-snapshot", "npu-cdsp-fastrpc-serving",
+                                            "startup-two-helpers-no-login-items"})
         self.assertEqual(self.rig.rows["clock-rtc-cell-at-boot"][0], "PASS")   # row 19 holds while row 24's line is there
         self.assertEqual(self.rig.rows["aerial-hw-decode"][0], "PASS")
-        self.assertIn("RESULT FAIL (PASS=3 FAIL=31 SKIP=2", result.stdout)
+        self.assertIn("RESULT FAIL (PASS=3 FAIL=32 SKIP=2", result.stdout)
         self.assertIn("menu-join none this boot", self.rig.rows["wifi-menu-join-600-ping"][1])
         self.assertIn("is not count", self.rig.rows["clock-boot-calendar"][1])
         self.assertIn("no line matches 'PianoDpu: smmu: translation on in place", self.rig.rows["smmu-translation-on"][1])
@@ -579,15 +689,17 @@ class RunnerTests(unittest.TestCase):
     def test_the_sudo_credential_travels_on_standard_input_only(self):
         self.assertEqual(self.rig.run().returncode, 0)
         root = [call for call in self.rig.calls if call["command"].startswith("/usr/bin/sudo -S -p '' sh -c ")]
-        self.assertEqual(len(root), 7)   # includes the GPU faults row's WindowServer service read and the icon cache unit's --status
+        self.assertEqual(len(root), 8)   # includes the GPU faults row's WindowServer service read, the icon cache unit's --status
+        # and the startup row's BTM dump
         self.assertTrue(all(call["stdin"] == CREDENTIAL + "\n" for call in root))
         self.assertTrue(any("log show --start" in call["command"] and "kern.boottime" in call["command"]
                             and "flip mode:" in call["command"] for call in root))
         self.assertTrue(any("/private/var/db/piano-userland/pmset-defaults" in call["command"] for call in root))
-        self.assertTrue(any("launchctl print system/com.unixnu.piano-lw-quiet" in call["command"] for call in root))
+        self.assertTrue(any("/bin/sh /usr/local/libexec/piano-lw-quiet" in call["command"] for call in root))
         self.assertTrue(any("launchctl print system/com.apple.WindowServer" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_sdam_survey" in call["command"] for call in root))
         self.assertTrue(any("machdep.piano_fastrpc_state" in call["command"] for call in root))
+        self.assertTrue(any("/usr/bin/sfltool dumpbtm" in call["command"] for call in root))
         self.assertTrue(all(call["command"].endswith("echo \"REGRESS-RC=$?\"'") for call in root))
         self.assertTrue(all(call["stdin"] == "" for call in self.rig.calls if call not in root))
         self.assertTrue(all(CREDENTIAL not in call["command"] for call in self.rig.calls))   # never in argv
@@ -778,6 +890,14 @@ class ChecksFileTests(unittest.TestCase):
         attended = {check.id for check in self.checks if not check.owner_free}
         self.assertLessEqual({"sleep-key-press-wake", "passd-owner-state-recorded", "installer-hold-ended"}, attended)
 
+    def test_a_video_core_that_failed_and_started_again_is_still_reported(self):
+        check = next(check for check in self.checks if check.id == "video-bring-up-no-quarantine")
+        stopped = VBRING + ("\n2026-12-27 03:00:00.000 Df kernel.development[0:b7e] (PianoVideo) PianoVideo: V9c controlled stop "
+                            "generation 1 cause -9 watchdog 0 fault 00000000 live-arenas 2")
+        self.assertEqual(regress.grade(check, VBRING, 0)[0], "PASS")
+        self.assertEqual(regress.grade(check, stopped, 0)[0], "FAIL")
+        self.assertEqual(regress.grade(check, VBRING_QUARANTINE, 0)[0], "FAIL")
+
     def test_gpu_fault_row_reports_counts_and_fails_on_recovery_with_restart(self):
         row = next(check for check in self.checks if check.id == "gpu-smmu-faults-recover-events-this-boot")
         self.assertTrue(row.owner_free)
@@ -851,9 +971,12 @@ class ChecksFileTests(unittest.TestCase):
     kern.piano_bootargs) [ "$MERGED" != unavailable ] || exit 1; printf '%s\n' "$MERGED";;
     kern.bootargs) printf '%s\n' "$LEGACY";;
 esac''',
-                "/bin/launchctl": 'printf "state = %s\n" "$JOB"',
                 "/usr/bin/stat": 'printf "%s\n" "$CONSOLE"',
-                "/usr/bin/pgrep": '[ -n "$AUDIO" ] && echo 123',
+                "/usr/bin/pgrep": '''case "$*" in
+    "-x -f /bin/sh /usr/local/libexec/piano-lw-quiet") [ "$JOB" = running ] && echo 122;;
+    "-ox audiomxd") [ -n "$AUDIO" ] && echo 123;;
+    *) exit 2;;
+esac''',
                 "/bin/ps": '[ -n "$4" ] && printf "%s\n" "$AUDIO"',
             }
             for tool, body in stubs.items():
@@ -898,6 +1021,33 @@ esac''',
                 if clause.kind == "nore":
                     self.assertIsNone(clause.pattern.search(predicate), f"{check.id}: {clause.text} is spelled in its predicate")
 
+    def test_cpuidle_reads_the_counters_of_every_cpu(self):
+        # k27 0196: ret on the prime cores only, awake and in system sleep. The level line alone is not enough: the counters must agree with it.
+        check = next(c for c in regress.load_checks(CHECKS) if c.id == "cpuidle-8-cpus-idle")
+        prime = (0,) * 6
+        for want, name, text in (
+                ("PASS", "the prime cores only", cpuidle()),
+                ("PASS", "extra metadata", cpuidle().replace("sleep 0)", "sleep 0, detail 3)")),
+                ("PASS", "reordered CPUs", "\n".join(reversed(cpuidle().splitlines()))),
+                ("FAIL", "duplicate in place of cpu3", cpuidle().replace("cpu3 ", "cpu2 ")),
+                ("FAIL", "disabled cpu6", cpuidle().replace("sleep 0)", "sleep 0, ret off)")),
+                ("PASS", "any count above 0", cpuidle(ret=prime + (1, 10 ** 12))),
+                ("PASS", "after a system sleep, which parks the prime cores in ret", cpuidle(slept=57)),
+                ("FAIL", "cpu5 parked in ret in system sleep", cpuidle(slept=57).replace(CPU.format(i=5, ret=0, slept=0), CPU.format(i=5, ret=57, slept=57))),
+                ("FAIL", "ret on every CPU", cpuidle(ret=(999,) * 8)),
+                ("FAIL", "one entry on cpu3", cpuidle(ret=(0, 0, 0, 1, 0, 0, 2051, 1327))),
+                ("FAIL", "one entry on cpu3 beside the ones in sleep", cpuidle(ret=(0, 0, 0, 1, 0, 0, 2051, 1327), slept=57)),
+                ("FAIL", "none on cpu6", cpuidle(ret=prime + (0, 1327))),
+                ("FAIL", "none on cpu7", cpuidle(ret=prime + (2051, 0))),
+                ("FAIL", "on the prime cores in sleep only", cpuidle(ret=(0,) * 8, slept=57)),
+                ("FAIL", "a deeper state on cpu2", cpuidle().replace("cpu2 state wfi entries 1452967 residency 23.1%, state ret entries 0 residency 22.9%",
+                                                              "cpu2 state wfi entries 1452967 residency 23.1%, state ret entries 0 residency 22.9%, state cl5 entries 3 residency 0.1%")),
+                ("FAIL", "a CPU without a line", cpuidle().replace("cpu4 state", "cpu4 not idle yet")),
+                ("FAIL", "WFI everywhere", cpuidle(prime=0)),
+                ("FAIL", "the other PSCI mode", cpuidle(mode="platform-coordinated")),
+                ("FAIL", "the text of a kernel before 0182", "level 0 of 0, platform-coordinated mode, latency limit 44 us")):
+            self.assertEqual(regress.grade(check, text, 0)[0], want, name)
+
     def test_every_oid_a_command_names_is_registered_in_the_tree(self):
         texts = [(check.command, check.verified) for check in self.checks] + [(regress.PROBE, "")]
         for command, verified in texts:
@@ -940,14 +1090,14 @@ esac''',
                 regress.Check("\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""]), 1)
         self.assertEqual(regress.Check("\t".join(["x", "1", "/usr/bin/log show 2>&1 | /usr/bin/true >/dev/null", "re .",
                                                   "known", "", "yes", "UNVERIFIED", ""]), 1).id, "x")
-        # launchctl may only read the override table or the temporary lw-quiet unit's own service state.
+        # launchctl may only read the override table or the system helper's service state.
         row = lambda command: "\t".join(["x", "1", command, "re .", "known", "", "yes", "UNVERIFIED", ""])   # noqa: E731
         for command in ("/bin/launchctl print-disabled system; /bin/launchctl print-disabled gui/501",
                         "sudo launchctl print-disabled user/501 2>&1",
-                        "sudo /bin/launchctl print system/com.unixnu.piano-lw-quiet 2>/dev/null"):
+                        "sudo /bin/launchctl print system/com.unixnu.piano-system 2>/dev/null"):
             self.assertEqual(regress.Check(row(command), 1).id, "x")
         for command in ("launchctl print-disabled system; launchctl disable system/x", "launchctl print-disabled system/x",
-                        "launchctl print system/com.apple.audiomxd", "launchctl print system/com.unixnu.piano-lw-quiet/extra",
+                        "launchctl print system/com.apple.audiomxd", "launchctl print system/com.unixnu.piano-lw-quiet", "launchctl print system/com.unixnu.piano-system/extra",
                         "launchctl print-disabled", "launchctl print-disabled system >/tmp/x", "launchctl print-disabledx system",
                         "launchctl print-disabled gui/$(pmset sleepnow)"):
             with self.assertRaisesRegex(regress.ConfigError, "not read-only"):

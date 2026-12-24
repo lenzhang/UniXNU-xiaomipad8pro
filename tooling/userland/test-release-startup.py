@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Exercise checksum-bound startup retirement selections on scratch roots."""
+"""Exercise the release apply wrapper (stage.startup_apply) and its rollback on scratch roots.
+
+The Step 87 choice capture and the live stop of retired startup jobs are gone with the supervisor: startup jobs are launchd
+jobs in the App-cryptex view, handed over by install.sh at the next boot (test-startup-jobs.py)."""
 
 import fcntl
 import importlib.util
@@ -17,9 +20,7 @@ fixtures = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 stage = fixtures.stage
 MONITOR = '/Applications/PianoMonitor.app'
-AGENTS = MONITOR + '/Contents/Library/LaunchAgents'
 CATALOG = '/usr/local/libexec/piano-startup-retired.tsv'
-CHOICES = '/Library/Preferences/com.unixnu.piano.startup-migrated'
 TRANSITION = '/Library/Preferences/com.unixnu.piano.startup-transition'
 STAGING = '/private/var/piano/userland'
 STATE = '/private/var/db/piano-userland'
@@ -159,69 +160,6 @@ if mkdir "$LAUNCHD/killed" 2>/dev/null; then kill -KILL "$installer"; fi
         self.assertEqual(source.count(rename), 1)
         script.write_text(source.replace(rename, rename + '''
 if mkdir "$LAUNCHD/publisher-killed" 2>/dev/null; then kill -KILL "$$"; fi'''))
-
-    def test_embedded_only_release_captures_aqua_approval_and_disable(self):
-        pending = 'com.unixnu.piano-camera-default'
-        unregistered = 'com.unixnu.piano-aerial-idle-still'
-        disabled = 'com.unixnu.piano-rotated'
-        labels = (pending, unregistered, disabled)
-        (self.launchd / 'status.501').write_text(
-            f'{pending}.plist status=2\n{unregistered}.plist status=0\n{disabled}.plist status=1\n')
-        (self.launchd / 'disabled').write_text(f'gui/501/{disabled}\n')
-        self.rig.files([self.monitor('1', labels)])
-        self.install()
-        self.successor([self.monitor('2')], [('aqua', label, f'{AGENTS}/{label}.plist') for label in labels])
-        self.install()
-
-        self.assertCountEqual(self.rig.root(CHOICES).read_text().splitlines(), [
-            f'gui/501 {pending} pending', f'gui/501 {unregistered} unregistered', f'gui/501 {disabled} disabled',
-        ])
-
-    def test_retirement_stops_only_loaded_paths_selected_by_release(self):
-        retained = 'com.unixnu.piano-rotated'
-        retired = 'com.unixnu.piano-aerial-idle-still'
-        self.rig.files([self.monitor('1', (retained, retired))])
-        self.install()
-        loaded = {}
-        for label in (retained, retired):
-            path = f'/Library/LaunchAgents/{label}.plist'
-            fixtures.write(self.rig.root(path), fixtures.job_plist(label, ['/usr/bin/true']))
-            job = f'gui/501/{label}'
-            fixtures.write(self.launchd / 'paths' / job, path + '\n')
-            loaded[job] = path
-        with (self.launchd / 'loaded').open('a') as stream:
-            stream.writelines(job + '\n' for job in loaded)
-        (self.launchd / 'status.501').write_text(f'{retained}.plist status=0\n{retired}.plist status=0\n')
-        self.successor([self.monitor('2')], [
-            ('aqua', retained, f'{AGENTS}/{retained}.plist'),
-            ('aqua', retired, f'{AGENTS}/{retired}.plist'),
-            ('aqua', retired, loaded[f'gui/501/{retired}']),
-        ])
-        self.install()
-
-        self.assertIn(f'gui/501/{retained}', self.rig.loaded())
-        self.assertTrue(self.rig.root(loaded[f'gui/501/{retained}']).is_file())
-        self.assertNotIn(f'gui/501/{retired}', self.rig.loaded())
-        self.assertFalse(self.rig.root(loaded[f'gui/501/{retired}']).exists())
-
-    def test_app_registered_agent_stops_for_its_bundle_path_only(self):
-        retired, retained = 'com.unixnu.piano-aerial-idle-still', 'com.unixnu.piano-camera-default'
-        self.rig.files([self.monitor('1', (retired, retained))])
-        self.install()
-        jobs = [f'gui/501/{label}' for label in (retired, retained)]
-        for job in jobs:
-            fixtures.write(self.launchd / 'paths' / job, '(submitted by smd.123)\n')
-        with (self.launchd / 'loaded').open('a') as stream:
-            stream.writelines(job + '\n' for job in jobs)
-        (self.launchd / 'status.501').write_text(f'{retired}.plist status=1\n{retained}.plist status=1\n')
-        self.successor([self.monitor('2')], [
-            ('aqua', retired, f'{AGENTS}/{retired}.plist'),
-            ('aqua', retained, f'/Library/LaunchAgents/{retained}.plist'),
-        ])
-        self.install()
-
-        self.assertNotIn(jobs[0], self.rig.loaded())
-        self.assertIn(jobs[1], self.rig.loaded())
 
     def test_apply_recovers_after_installer_is_killed_at_legacy_bootout(self):
         _, apply = self.handoff_fixture()

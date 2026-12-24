@@ -100,6 +100,13 @@ until a run prints it. Keep captures clean: no address, serial, SSID, MAC or acc
 * `boot-quiet-r2-appdirectory-enabled` judges the R2 restore (docs/userland.md): `com.apple.duetexpertd`, the host of the Apps
   window's app list, reads `enabled` or has no line in `gui/501`. It FAILs on every system that still carries the helper of
   12-09 (pad1 on Step 3.6.75: the Apps grid was empty). The `=> enabled` form was read on pad1 on 2026-12-19.
+* `startup-jobs-system-view-no-login-items` (2026-12-24, docs/startup-jobs.md) judges the startup jobs as launchd system jobs:
+  every Piano plist of the App-cryptex view (`/System/Cryptexes/App/System/Library/LaunchDaemons`, and the Aqua ones of
+  `.../LaunchAgents` in the console user's domain) is a loaded service whose `path =` is that view file (at least 32 jobs);
+  nothing Piano under `/Library/LaunchDaemons` or `/Library/LaunchAgents` but the USB recovery shell's job; and no
+  Background Task Management record (`sfltool dumpbtm`, Identifier lines of ours only) of a `com.unixnu.piano-` job, Piano
+  Monitor's own app item excepted. It FAILs on Step 3.6.92k (the supervisor's /Library jobs, their Login Items rows) and is
+  `UNVERIFIED` until the first boot after the userland kit prints it; the `path =` form was read on the build Mac only.
 * `iconcache-sync-driver-recorded` reads `piano-iconcache-sync --status` as root: the recorded fingerprint is the installed
   Metal driver's, so the icon store was emptied after the last driver change. It FAILs where the unit is not installed (pad1 on
   Step 3.6.75, which kept blank icons of an older driver), never ran, or recorded another driver; the owner's kill switch passes.
