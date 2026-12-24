@@ -5,6 +5,7 @@
  * and format table for the Mesa XML cross-check. */
 #include "DirectVfdPm4.hpp"
 
+#include "../PacketWriter.hpp"
 #include "AdrenoPM4.h"
 
 #include <algorithm>
@@ -1379,6 +1380,61 @@ void incomplete_primitives_test()
     }
 }
 
+// Metal's patch draws: one control point per patch, PATCH_TYPE and TESS_ENABLE in the initiator and
+// the subdraw size before the draw (Turnip's tu_draw_initiator and tu6_draw_common).
+void patch_draw_test()
+{
+    struct Case { PrimitiveType primitive; uint32_t initiator; };
+    // DI_PT_PATCHES1 32, DI_SRC_SEL_AUTO_INDEX 2 << 6, USE_VISIBILITY 1 << 8, TESS_ENABLE 1 << 17.
+    for (const Case& case_ : {Case{PrimitiveType::TrianglePatch, 0x211a0u}, Case{PrimitiveType::QuadPatch, 0x201a0u}}) {
+        VertexState state;
+        state.system_values = {.vertex_id = true, .vertex_id_regid = 0, .instance_id = true, .instance_id_regid = 1};
+        Draw draw;
+        draw.primitive = case_.primitive;
+        draw.vertex_count = 7;
+        draw.instance_count = 3;
+        draw.base_vertex = 11;
+        draw.base_instance = 2;
+        draw.subdraw_size = 0x283;
+        state.draws = {draw};
+        const auto words = checked_encode(state);
+        const VfdStream stream = decoded(words);
+        REQUIRE(stream.draws.size() == 1);
+        same(stream.draws[0].initiator, case_.initiator, "the patch draw initiator");
+        same(stream.draws[0].subdraw_size, 0x283u, "the subdraw size");
+        same(stream.draws[0].count, 7u, "the patch count");
+        same(stream.draws[0].regs.index_offset, 11u, "patchStart is the vertex offset");
+        // The indirect form is the four words of MTLDrawPatchIndirectArguments.
+        state.draws[0] = {.indirect = true, .primitive = case_.primitive, .indirect_multi = true, .subdraw_size = 5};
+        state.indirect_args = {0x4000, 16};
+        const VfdStream indirect = decoded(checked_encode(state));
+        same(indirect.draws.at(0).opcode, kOpcodeDrawIndirectMulti, "an indirect patch draw");
+        same(indirect.draws.at(0).subdraw_size, 5u, "its subdraw size");
+        state.draws = {draw};
+        state.draws[0].subdraw_size = 0;
+        REQUIRE(refusal([&] { encode_vfd_stream(state); }).find("no subdraw size") != std::string::npos);
+        state.draws[0] = draw;
+        state.draws[0].index_type = IndexType::UInt16;
+        state.index_buffer = {0x2000, 64};
+        REQUIRE(refusal([&] { encode_vfd_stream(state); }).find("through an index buffer") != std::string::npos);
+    }
+    VertexState plain = triangle_state();
+    plain.draws[0].subdraw_size = 1;
+    REQUIRE(refusal([&] { encode_vfd_stream(plain); }).find("draws no patches") != std::string::npos);
+    // The hull and domain system values reach VFD_CNTL_2..4; without them the registers are clear.
+    const auto cntl = [](const ShaderRegisters& registers) {
+        std::vector<uint32_t> words;
+        encode_vfd_stream(piano::a830::detail::PacketWriter(words), triangle_state(), registers);
+        return decoded(words).draws.at(0).regs;
+    };
+    ShaderRegisters registers{};
+    same(cntl(registers).cntl[2], 0xf8f8u, "no hull");
+    same(cntl(registers).cntl[3], 0xf8f8f8f8u, "no domain");
+    registers.patch_values = {0x0102u, 0x03040506u, 0xf8u};
+    same(cntl(registers).cntl[2], 0x0102u, "the hull's values");
+    same(cntl(registers).cntl[3], 0x03040506u, "the domain's values");
+}
+
 // The header word of the nth packet of one type and register or opcode.
 size_t packet_at(std::span<const uint32_t> words, uint32_t type, uint32_t identifier, uint32_t nth = 0)
 {
@@ -1827,6 +1883,10 @@ void print_table()
     value(opcodes, "CP_WAIT_FOR_ME", kOpcodeWaitForMe);
     value(opcodes, "CP_LOAD_STATE6_GEOM", kOpcodeLoadState6Geom);
     value(opcodes, "CP_DRAW_INDX_OFFSET", kOpcodeDrawIndxOffset);
+    value(opcodes, "CP_SET_SUBDRAW_SIZE", kOpcodeSetSubdrawSize);
+    value("pc_di_primtype", "DI_PT_PATCHES1", 0x20);
+    value("a6xx_patch_type", "TESS_QUADS", 0);
+    value("a6xx_patch_type", "TESS_TRIANGLES", 1);
     value(opcodes, "CP_DRAW_INDIRECT", kOpcodeDrawIndirect);
     value(opcodes, "CP_DRAW_INDX_INDIRECT", kOpcodeDrawIndxIndirect);
     value(opcodes, "CP_DRAW_INDIRECT_MULTI", kOpcodeDrawIndirectMulti);
@@ -1888,6 +1948,13 @@ void print_table()
     bit("vgt_draw_initiator_a4xx", "SOURCE_SELECT", 6);
     bit("vgt_draw_initiator_a4xx", "VIS_CULL", 8);
     bit("vgt_draw_initiator_a4xx", "INDEX_SIZE", 10);
+    bit("vgt_draw_initiator_a4xx", "PATCH_TYPE", 12);
+    bit("vgt_draw_initiator_a4xx", "TESS_ENABLE", 17);
+    bit("VFD_CNTL_2", "REGID_HSRELPATCHID", 0);
+    bit("VFD_CNTL_2", "REGID_INVOCATIONID", 8);
+    bit("VFD_CNTL_3", "REGID_DSRELPATCHID", 8);
+    bit("VFD_CNTL_3", "REGID_TESSX", 16);
+    bit("VFD_CNTL_3", "REGID_TESSY", 24);
     // The word of each packet field, one after the header.
     for (const auto& row : {std::pair<const char*, const char*>("NUM_INSTANCES", "1"),
                             {"NUM_INDICES", "2"}, {"FIRST_INDX", "3"}})
@@ -1996,6 +2063,7 @@ const struct {
     {"overlap", overlap_test},
     {"refusal", refusal_test},
     {"incomplete-primitives", incomplete_primitives_test},
+    {"patch-draw", patch_draw_test},
     {"mutation", mutation_test},
     {"fuzz", fuzz_test},
 };

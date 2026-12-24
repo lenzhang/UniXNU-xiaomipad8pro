@@ -62,6 +62,7 @@ inline constexpr uint32_t kUnwrittenRegister = 0xc0ffee00u;
 inline constexpr uint32_t kOpcodeWaitForIdle = 0x26;
 inline constexpr uint32_t kOpcodeWaitForMe = 0x13;
 inline constexpr uint32_t kOpcodeLoadState6Geom = 0x32;
+inline constexpr uint32_t kOpcodeSetSubdrawSize = 0x35;
 inline constexpr uint32_t kOpcodeDrawIndxOffset = 0x38;
 inline constexpr uint32_t kOpcodeDrawIndirect = 0x28;
 inline constexpr uint32_t kOpcodeDrawIndxIndirect = 0x29;
@@ -174,7 +175,13 @@ struct GpuRange {
     uint64_t byte_size = 0;
 };
 
-enum class PrimitiveType : uint8_t { Point, Line, LineStrip, Triangle, TriangleStrip };
+// The two patch types draw patches of one control point (Metal's drawPatches:, whose control points
+// the shaders fetch): vertex_count is the patch count and base_vertex the first patch.
+enum class PrimitiveType : uint8_t { Point, Line, LineStrip, Triangle, TriangleStrip, TrianglePatch, QuadPatch };
+constexpr bool is_patch(PrimitiveType type) noexcept
+{
+    return type == PrimitiveType::TrianglePatch || type == PrimitiveType::QuadPatch;
+}
 enum class IndexType : uint8_t { None, UInt16, UInt32 };
 
 struct Draw {
@@ -191,6 +198,9 @@ struct Draw {
     uint32_t args_offset = 0;                // indirect: byte offset of the arguments
     bool indirect_multi = false;            // single full Metal record, including baseInstance
     bool runtime_index_bounds = false;      // direct draw with GPU-read index values
+    // Patch draws: the patches the CP hands the tessellator at once (CP_SET_SUBDRAW_SIZE), which
+    // the shared factor and parameter buffer must hold. Not zero.
+    uint32_t subdraw_size = 0;
 };
 
 struct VertexState {
@@ -245,6 +255,7 @@ struct VfdDraw {
     uint32_t max_indices = 0;                // indexed draws
     uint64_t index_address = 0;              // indexed draws: the index buffer
     uint64_t args_address = 0;               // indirect draws: the arguments
+    uint32_t subdraw_size = 0;               // patch draws: CP_SET_SUBDRAW_SIZE
     bool base_params = false;                // a CP_LOAD_STATE6_GEOM precedes the draw
     uint32_t base_vertex = 0;
     uint32_t base_instance = 0;
@@ -266,6 +277,8 @@ struct VfdStream {
 struct ShaderRegisters {
     std::array<uint32_t, kMaxAttributes> destinations;
     uint32_t system_values;
+    // VFD_CNTL_2..4: the hull and domain stages' system values (none without those stages).
+    std::array<uint32_t, 3> patch_values{0x0000f8f8u, 0xf8f8f8f8u, 0x000000f8u};
 };
 
 void encode_vfd_stream(detail::PacketWriter out, const VertexState& state, const ShaderRegisters& registers);
