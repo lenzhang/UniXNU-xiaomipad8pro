@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: MIT */
-// dm-195: indirect command buffers a shader encodes, and their execution in a render pass (Apple3: "Indirect command
+// dm-197: indirect command buffers a shader encodes, and their execution in a render pass (Apple3: "Indirect command
 // buffer rendering", "Indirect command buffer compute"). The mock runs no shaders: at the encoding dispatch the case
 // writes the records that the translated kernel writes, where the kernel finds them (the resident range at
 // records_address of the ID the argument buffer holds). The probes cap.family.icb-gpu.* run the shaders on a GPU.
 // Before: render pipelines refused supportIndirectCommandBuffers, the render encoder had no executeCommandsInBuffer:
 // and a kernel that encodes commands got no pipeline.
 
-namespace dm195Fixture {
+namespace dm197Fixture {
 
 const char* const source = R"(#include <metal_stdlib>
 using namespace metal;
@@ -96,20 +96,20 @@ std::vector<uint32_t> drawnVertices()
     return vertices;
 }
 
-} // namespace dm195Fixture
+} // namespace dm197Fixture
 
-static void dm195(id<MTLDevice> device, char**)
+static void dm197(id<MTLDevice> device, char**)
 {
-    using namespace dm195Fixture;
+    using namespace dm197Fixture;
     NSError* error = nil;
     auto library = [device newLibraryWithSource:@(source) options:nil error:&error];
-    require(library, error.localizedDescription.UTF8String ?: "dm195 shaders");
+    require(library, error.localizedDescription.UTF8String ?: "dm197 shaders");
     const auto kernel = [&](NSString* name, bool indirect) {
         auto* desc = [MTLComputePipelineDescriptor new];
         desc.computeFunction = [library newFunctionWithName:name];
         desc.supportIndirectCommandBuffers = indirect;
         auto state = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&error];
-        require(state, error.localizedDescription.UTF8String ?: "dm195 compute pipeline");
+        require(state, error.localizedDescription.UTF8String ?: "dm197 compute pipeline");
         return state;
     };
     const auto render = [&](NSString* vertex, NSString* fragment, bool indirect) {
@@ -119,7 +119,7 @@ static void dm195(id<MTLDevice> device, char**)
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         desc.supportIndirectCommandBuffers = indirect;
         auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
-        require(state, error.localizedDescription.UTF8String ?: "dm195 render pipeline");
+        require(state, error.localizedDescription.UTF8String ?: "dm197 render pipeline");
         require(state.supportIndirectCommandBuffers == indirect, "a render pipeline answers its descriptor's flag");
         return state;
     };
@@ -287,12 +287,12 @@ static void dm195(id<MTLDevice> device, char**)
         encodeSpec.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         encodeSpec.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
         auto encodeState = [device newRenderPipelineStateWithDescriptor:encodeSpec error:&error];
-        require(encodeState, error.localizedDescription.UTF8String ?: "dm195 encoding vertex pipeline");
+        require(encodeState, error.localizedDescription.UTF8String ?: "dm197 encoding vertex pipeline");
         encodeSpec.vertexFunction = [library newFunctionWithName:@"drawVertex"];
         encodeSpec.fragmentFunction = [library newFunctionWithName:@"drawColor"];
         encodeSpec.supportIndirectCommandBuffers = YES;
         auto inherited = [device newRenderPipelineStateWithDescriptor:encodeSpec error:&error];
-        require(inherited, error.localizedDescription.UTF8String ?: "dm195 inherited pipeline");
+        require(inherited, error.localizedDescription.UTF8String ?: "dm197 inherited pipeline");
         auto arguments = argumentsOf([library newFunctionWithName:@"encodeInVertex"], icb, drawState);
         for (const bool encodes : {true, false}) {
             const auto before = readStats();
@@ -321,5 +321,5 @@ static void dm195(id<MTLDevice> device, char**)
         }
     }
     callback(nullptr);
-    std::puts("dm-195: draws and dispatches encoded by kernels and vertex functions run");
+    std::puts("dm-197: draws and dispatches encoded by kernels and vertex functions run");
 }
