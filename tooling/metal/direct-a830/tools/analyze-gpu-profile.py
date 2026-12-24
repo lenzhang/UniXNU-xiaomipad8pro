@@ -472,15 +472,25 @@ def row_check(groups):
             ok = False
             continue
         r = rates(g) or {}
-        bad = [f"{s} {r[s][1] * 100:.1f}% outside {lo * 100:.0f}-{hi * 100:.0f}%" if s in r else f"{s} missing"
-               for s, (lo, hi) in want.items() if s not in r or not lo <= r[s][1] <= hi]
+        if not r:
+            lines.append(f"ROW {fs}: FAIL no clock or no ceiling counter")
+            ok = False
+            continue
+        # A set without a ceiling's counter (sp, ras, cp) checks the ceilings it has and says which it could not.
+        bad = [f"{s} {r[s][1] * 100:.1f}% outside {lo * 100:.0f}-{hi * 100:.0f}%"
+               for s, (lo, hi) in want.items() if s in r and not lo <= r[s][1] <= hi]
+        absent = [s for s in want if s not in r]
         expected = next(s for s, (lo, _) in want.items() if lo >= BOUND)
         got, _ = limiter(g)
-        if got != expected:
+        if expected in r and got != expected:
             bad.append(f"limiter {got or 'none'} != {expected}")
         shares = ", ".join(f"{s} {r[s][1] * 100:.1f}%" for s, *_ in CEILINGS if s in r)
         lines.append(f"ROW {fs}: {'PASS' if not bad else 'FAIL'} limiter {got or 'none'} ({shares}; {g.n} passes)" +
+                     (f" [not in this set: {', '.join(absent)}]" if absent else "") +
                      ("" if not bad else ": " + "; ".join(bad)))
+        extra = derived(g)
+        if extra:
+            lines.append("    " + "; ".join(f"{label} {value}" for label, value in extra))
         ok &= not bad
     return ok, lines
 

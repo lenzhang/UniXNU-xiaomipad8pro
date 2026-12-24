@@ -127,6 +127,27 @@ with tempfile.TemporaryDirectory() as d:
             "a fill row limited by texturing fails:\n" + out)
     require("ROW perfrows_tex_fs: MISSING" in out and "ROW perfrows_alu_fs: PASS" in out, "missing row")
 
+    # 2b. An sp-set row capture: no tp_l1_req, so the tex ceiling is not checked; the sp metrics are printed per row.
+    sp_rows = os.path.join(d, "sp-rows.txt")
+    clk = 1_100_000
+    with open(sp_rows, "w") as f:
+        f.write(header(2, "perfrows", "rsp1", SP, "set=sp format=compact"))
+        f.write(compact(1, "sysmem", "2048x2048", "perfrows_fill_fs", 1000.0,
+                        {"cp_always": clk, "rb_3d_pixels": int(34.5 * clk), "sp_fs_instr": 24 * clk,
+                         "sp_quads": int(34.5 * clk / 4)}, SP, draws=1))
+        f.write(compact(2, "sysmem", "1024x1024", "perfrows_tex_fs", 1000.0,
+                        {"cp_always": clk, "rb_3d_pixels": int(1.6 * clk), "sp_fs_instr": 55 * clk,
+                         "sp_fs_tex": 8 * clk}, SP, draws=1))
+        f.write(compact(3, "sysmem", "1024x1024", "perfrows_alu_fs", 1000.0,
+                        {"cp_always": clk, "rb_3d_pixels": int(0.13 * clk), "sp_fs_instr": 400 * clk,
+                         "sp_fs_cflow": int(400 / 3.5 * clk)}, SP, draws=1))
+    rc, out = run([sp_rows], "--rows")
+    require(rc == 0 and "ROW perfrows_tex_fs: PASS limiter none (instr 13.8%, px 4.6%; 1 passes) [not in this set: tex]"
+            in out, "sp rows: the tex ceiling is not in the set:\n" + out)
+    require("ROW perfrows_alu_fs: PASS limiter instr" in out and "flow-control share of FS instr 28.6% [unvalidated]"
+            in out and "quad lanes per pixel (1 = no helpers) 1.00 [unvalidated]" in out,
+            "sp rows: the sp metrics per row:\n" + out)
+
     # 3. A Weather-like capture with frame lines: per-occurrence division, frames by fence, the unexplained time.
     weather = os.path.join(d, "weather.txt")
     px = 1587 * 966
