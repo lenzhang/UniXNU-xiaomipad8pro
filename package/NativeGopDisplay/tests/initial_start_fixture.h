@@ -36,7 +36,7 @@ constexpr unsigned kColorID = gopmodes::kColorID, kTimingID = gopmodes::kTimingI
 enum {
   kElementID, kElementScore, kHardwareStarted, kDisplayWidth, kDisplayHeight, kIOServiceAsynchronous,
   kCurrentSwap, kSwapID, kSwapDropReasons, kSwapInfoTime, kSwapInfoA, kSwapInfoB, kNotifyMask, kNotifyLastTime,
-  kNotifyAsyncReference, kTestOffsets
+  kNotifyAsyncReference, kNotifyAsyncCallback, kNotifyAsyncRefcon, kTestOffsets
 };
 void logMessage(const char *, ...) {}
 #define GOPLOG(...) logMessage(__VA_ARGS__)
@@ -556,6 +556,17 @@ IOReturn userClientSendAsyncResult(io_user_reference_t *, IOReturn result, io_us
   frameInfoPacket.assign(args, args + count);
   return kIOReturnSuccess;
 }
+// IOMobileFramebufferLegacy::add_notification_gated, type 3: only the classic answer fills OSAsyncReference64.
+void modelFrameInfoAddNotification(NativeGopDisplay *display)
+{
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) = 0;
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncCallback) = 0;
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncRefcon) = 0;
+  if (display->finfo_support_io_shared_queue()) return;
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) = 0x1001;  // wake port, 64-bit flag
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncCallback) = 0x2000;
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncRefcon) = 0x3000;
+}
 void iomfbSwapInfoDispatch(NativeGopDisplay *display, void *blob)
 {
   assert(display->do_swap_info_notify_gated(&subscriber, static_cast<SwapInfoBlob *>(blob)) == kIOReturnSuccess);
@@ -571,7 +582,11 @@ void testFrameInfoNotifications()
   at<uint64_t>(&request, kSwapInfoA) = 0x123456789ull;
   unsigned count, flags;
   char key[64];
-  assert(d.finfo_support_io_shared_queue());
+  assert(!d.finfo_support_io_shared_queue());
+  modelFrameInfoAddNotification(&d);
+  assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
+  assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncCallback) == 0x2000);
+  assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncRefcon) == 0x3000);
   assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnBadArgument && count == 2);
   assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnBadArgument);
   assert(d.set_notify_tag_mask_gated(3, &subscriber, 3) == kIOReturnSuccess);
@@ -581,9 +596,20 @@ void testFrameInfoNotifications()
   d.completeDisplaySwap_gated(&request);
   assert(d.completed == kIOReturnSuccess && relbufCalls == 0);
   assert((relbufPacket.empty() && frameInfoPacket == std::vector<uint64_t>{0x80000003, 7, 100, 0, 0, 0}));
+  assert(d.fFrameInfoStats.packets == 1 && d.fFrameInfoStats.sendErrors == 0);
+
+  // The kernel accepts a reference with no port without sending. The driver must not call that a delivered packet.
+  at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) = 3;  // flag bits only: still no port
+  frameInfoPacket.clear();
+  NativeGopDisplay::SwapInfo noPort{11, {150, 0, 0, 0, 0}};
+  assert(d.do_swap_info_notify_gated(&subscriber, reinterpret_cast<SwapInfoBlob *>(&noPort)) == kIOReturnSuccess);
+  assert(frameInfoPacket.empty() && d.fFrameInfoStats.packets == 1 && d.fFrameInfoStats.sendErrors == 0);
+  modelFrameInfoAddNotification(&d);
 
   d.fRelbufInfo = true;
   assert(!d.finfo_support_io_shared_queue());
+  modelFrameInfoAddNotification(&d);
+  assert(at<io_user_reference_t>(&subscriber, kNotifyAsyncReference) == 0x1001);
   assert(d.supported_frame_info(2, &count, &key, &flags) == kIOReturnSuccess && count == 3 && !flags);
   assert(!std::strcmp(key, "Requested_presentation"));
   assert(d.set_notify_tag_mask_gated(3, &subscriber, 7) == kIOReturnSuccess);
