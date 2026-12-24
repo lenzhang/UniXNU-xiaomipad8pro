@@ -167,6 +167,7 @@ Shader make_shader(uint32_t seed, size_t bytes)
     meta.early_preamble = 0;
     meta.round_robin = 1;
     meta.linear_dispatch = 0;
+    meta.writes_3d_image = uint8_t(seed & 1);
     meta.physical_spirv = 1;
     meta.uses_root_table = 1;
     meta.uses_ray_intersection = uint8_t(seed & 1);
@@ -216,6 +217,7 @@ bool same_meta(const piano_direct_shader& a, const piano_direct_shader& b)
            a.supports_double_threadsize == b.supports_double_threadsize &&
            a.merged_regs == b.merged_regs && a.early_preamble == b.early_preamble &&
            a.round_robin == b.round_robin && a.linear_dispatch == b.linear_dispatch &&
+           a.writes_3d_image == b.writes_3d_image &&
            a.physical_spirv == b.physical_spirv && a.uses_root_table == b.uses_root_table &&
            a.uses_ray_intersection == b.uses_ray_intersection && a.uses_air_blob == b.uses_air_blob &&
            a.bindless_textures == b.bindless_textures && a.bindless_samplers == b.bindless_samplers &&
@@ -896,6 +898,7 @@ void test_rejects_malformed(const std::filesystem::path& root)
         {"early_preamble 2", [](piano_direct_shader& s) { s.early_preamble = 2; }},
         {"round_robin 2", [](piano_direct_shader& s) { s.round_robin = 2; }},
         {"linear_dispatch 2", [](piano_direct_shader& s) { s.linear_dispatch = 2; }},
+        {"writes_3d_image 2", [](piano_direct_shader& s) { s.writes_3d_image = 2; }},
         {"physical_spirv 2", [](piano_direct_shader& s) { s.physical_spirv = 2; }},
         {"uses_root_table 2", [](piano_direct_shader& s) { s.uses_root_table = 2; }},
         {"uses_ray_intersection 2", [](piano_direct_shader& s) { s.uses_ray_intersection = 2; }},
@@ -1013,6 +1016,7 @@ void test_forged_entries(const std::filesystem::path& root)
         {"pre-vector prefix", [](FileHeader& h) { h.format_version = 6; }},
         {"unconditional single-group folding", [](FileHeader& h) { h.format_version = 8; }},
         {"pre-native half", [](FileHeader& h) { h.format_version = 7; }},
+        {"no slice order", [](FileHeader& h) { h.format_version = 11; }},
         {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
         {"byte ISAM requirement on streaming binding", [](FileHeader& h) { h.isam_byte_bindings |= 1u; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},

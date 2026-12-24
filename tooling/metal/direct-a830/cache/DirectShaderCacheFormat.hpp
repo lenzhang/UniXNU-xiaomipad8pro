@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-// On-disk layout of one DirectShaderCache entry: a fixed 1340-byte header followed
+// On-disk layout of one DirectShaderCache entry: a fixed 1341-byte header followed
 // by the ir3 binary. Integers are little-endian and every field is encoded
 // separately, so the layout never depends on the padding of struct
 // piano_direct_shader. Two SHA-256 digests cover the payload and the header.
@@ -11,10 +11,10 @@
 //        8      4   header_bytes, always sizeof(FileHeader)
 //       12      4   format_version
 //       16     32   SHA-256 cache key
-//       48    1228   piano_direct_shader metadata, binary_bytes first
-//      1276     32   payload_digest, SHA-256 of the ir3 binary
-//      1308     32   header_digest, SHA-256 of the 1308 bytes before it
-//      1340   ...   ir3 binary, binary_bytes long
+//       48    1229   piano_direct_shader metadata, binary_bytes first
+//      1277     32   payload_digest, SHA-256 of the ir3 binary
+//      1309     32   header_digest, SHA-256 of the 1309 bytes before it
+//      1341   ...   ir3 binary, binary_bytes long
 
 #include "../pm4.hpp"
 
@@ -36,7 +36,7 @@
 namespace piano::a830::direct_cache_format {
 
 inline constexpr std::string_view magic = "PIR3CACH";
-inline constexpr uint32_t format_version = 11;
+inline constexpr uint32_t format_version = 12;
 inline constexpr uint32_t max_binary_bytes = 16u << 20;
 inline constexpr std::string_view entry_suffix = ".ir3cache";
 inline constexpr std::string_view temp_prefix = "tmp.";
@@ -89,7 +89,7 @@ struct takes<T, count, std::index_sequence<index...>>
 template<class T, size_t scalars, size_t bytes>
 concept unchanged = takes<T, scalars>::value && !takes<T, scalars + 1>::value && sizeof(T) == bytes;
 
-static_assert(unchanged<piano_direct_shader, 50 + PIANO_DIRECT_BINDINGS, 1240>, "piano_direct_shader changed");
+static_assert(unchanged<piano_direct_shader, 51 + PIANO_DIRECT_BINDINGS, 1240>, "piano_direct_shader changed");
 static_assert(unchanged<piano_interval_term, 5, 8>);
 static_assert(unchanged<piano_direct_intervals, 160, 1056>);
 static_assert(unchanged<piano_direct_spec, 5, 20>, "piano_direct_spec changed");
@@ -157,14 +157,15 @@ struct FileHeader {
     } terms[PIANO_INTERVAL_TERMS];
     uint8_t isam_prefix_words[PIANO_DIRECT_BINDINGS];
     uint8_t drain_tile_exports;
+    uint8_t writes_3d_image;
     uint8_t payload_digest[32];
     uint8_t header_digest[32];
 };
 #pragma pack(pop)
 
-static_assert(sizeof(FileHeader) == 1340);
-static_assert(offsetof(FileHeader, payload_digest) == 1276);
-static_assert(offsetof(FileHeader, header_digest) == 1308);
+static_assert(sizeof(FileHeader) == 1341);
+static_assert(offsetof(FileHeader, payload_digest) == 1277);
+static_assert(offsetof(FileHeader, header_digest) == 1309);
 
 // Everything the dispatch path reads from the shader must stay representable and
 // inside the binary. These are the guarantees of the compiler in compiler.c.
@@ -215,7 +216,8 @@ inline bool metadata_is_valid(const FileHeader& header)
         return false;
     for (const uint8_t flag : {header.double_threadsize, header.supports_double_threadsize,
                                header.merged_regs, header.early_preamble, header.round_robin,
-                               header.linear_dispatch, header.physical_spirv, header.uses_root_table,
+                               header.linear_dispatch, header.writes_3d_image,
+                               header.physical_spirv, header.uses_root_table,
                                header.uses_ray_intersection, header.uses_air_blob,
                                header.bindless_textures, header.bindless_samplers, header.bindless_images})
         if (flag > 1)
@@ -266,6 +268,7 @@ inline FileHeader encode(const piano_direct_shader& shader, std::span<const uint
     header.early_preamble = shader.early_preamble;
     header.round_robin = shader.round_robin;
     header.linear_dispatch = shader.linear_dispatch;
+    header.writes_3d_image = shader.writes_3d_image;
     header.physical_spirv = shader.physical_spirv;
     header.uses_root_table = shader.uses_root_table;
     header.uses_ray_intersection = shader.uses_ray_intersection;
@@ -327,6 +330,7 @@ inline piano_direct_shader decode(const FileHeader& header)
     shader.early_preamble = header.early_preamble;
     shader.round_robin = header.round_robin;
     shader.linear_dispatch = header.linear_dispatch;
+    shader.writes_3d_image = header.writes_3d_image;
     shader.physical_spirv = header.physical_spirv;
     shader.uses_root_table = header.uses_root_table;
     shader.uses_ray_intersection = header.uses_ray_intersection;

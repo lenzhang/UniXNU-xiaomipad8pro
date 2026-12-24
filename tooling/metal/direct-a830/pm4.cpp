@@ -137,6 +137,32 @@ auto compute_mode()
     return A6XX_SP_MODE_CNTL(.constant_demotion_enable = true, .isammode = ISAMMODE_GL);
 }
 
+// Mesa 38c71656bed, ir3_cs_z_column_order. Z column order launches all
+// workgroups along z of one (x, y) back to back, which keeps data shared by
+// neighbouring slices in the cache. A shader that writes a 3D or array image
+// goes slice by slice when a workgroup spans several slices or a slice is
+// small, so that neighbouring texels of a UBWC block are written together.
+bool z_column_order(const Dispatch& d)
+{
+    const auto& l = d.shader.local;
+    if (!d.shader.writes_3d_image)
+        return true;
+    if (l[2] > 1)
+        return false;
+    if (d.indirect.address)
+        return true; // the group count is not known
+    return uint64_t(d.groups[0]) * l[0] * (uint64_t(d.groups[1]) * l[1]) > 16384;
+}
+
+// Mesa be1c90639d6, ir3_cs_wg_tile_height. In slice order a tile is a multiple
+// of 16 invocations tall and lines up with the UBWC macrotiles.
+uint32_t workgroup_tile_height(uint32_t local_y, bool z_column)
+{
+    if (z_column)
+        return local_y % 8 == 0 ? 3 : local_y % 4 == 0 ? 5 : local_y % 2 == 0 ? 9 : 17;
+    return 16u >> std::min(std::countr_zero(local_y), 4);
+}
+
 auto shader_registers(const Dispatch& d)
 {
     const auto& v = d.shader;
@@ -146,9 +172,7 @@ auto shader_registers(const Dispatch& d)
                             v.constlen > 192 ? CONSTLEN_256 :
                             v.constlen > 128 ? CONSTLEN_192 : CONSTLEN_128;
     const uint32_t shared = std::max((int(v.shared_bytes) - 1) / 1024, 1);
-    const uint32_t height = v.local[1] % 8 == 0 ? 3 :
-                            v.local[1] % 4 == 0 ? 5 :
-                            v.local[1] % 2 == 0 ? 9 : 17;
+    const bool z_column = z_column_order(d);
     return std::array{
         SP_CS_CONST_CONFIG(A8XX, .constlen = v.constlen, .enabled = true),
         A6XX_SP_CS_CONFIG(.bindless_tex = bool(v.bindless_textures),
@@ -168,7 +192,8 @@ auto shader_registers(const Dispatch& d)
         SP_CS_VGS_CNTL(A8XX, 0),
         A6XX_SP_CS_CNTL_1(.shared_size = shared, .constantrammode = const_mode),
         SP_CS_WGE_CNTL(A8XX, .linearlocalidregid = unused_regid, .threadsize = wave,
-                      .workgrouprastorderzfirsten = true, .wgtilewidth = 4, .wgtileheight = height),
+                      .workgrouprastorderzfirsten = z_column, .wgtilewidth = 4,
+                      .wgtileheight = workgroup_tile_height(v.local[1], z_column)),
         SP_PS_WAVE_CNTL(A8XX, .threadsize = THREAD64),
         A6XX_SP_CS_WIE_CNTL_0(.wgidconstid = v.workgroup_id, .wgsizeconstid = unused_regid,
                             .wgoffsetconstid = unused_regid, .localidregid = v.local_id),
