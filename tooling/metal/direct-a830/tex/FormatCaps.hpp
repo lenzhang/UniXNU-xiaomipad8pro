@@ -66,9 +66,12 @@ constexpr bool srgb_transfer_of(Format format)
     switch (format) {
     case Format::bgr10_xr_srgb:
     case Format::bgra10_xr_srgb:
+    case Format::rgb10a8_2p_xr10_srgb:
         return true;
-    default:
-        return false;
+    default: {
+        const auto metal = format_info(format).metal;
+        return metal >= 520 && metal <= 530;
+    }
     }
 }
 
@@ -132,6 +135,14 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
                  caps.rb != 0xffff
                     ? Path::native
                     : Path::none;
+    // Video formats keep YCbCr or split planes in memory: a draw or a pass uses the converted companion
+    // texture (VideoFormats.hpp), and no shader stores to them, as on Apple's device.
+    if (numeric == Numeric::Video) {
+        caps.rb = 0xffff;
+        caps.sample = caps.filter = Path::shader;
+        caps.store = Path::none;
+        caps.render = caps.blend = Path::staged;
+    }
     // Blocked formats route through the retained-shadow staging path; native
     // block blits are added where the R2D support is proven.
     caps.blit = blocked ? Path::staged : (buffer_only ? Path::none : Path::native);
@@ -313,7 +324,7 @@ constexpr std::optional<Projection> project(PlaneKey key, const FormatCaps& row,
         return std::nullopt;
     if (uint32_t(facts.bits) + facts.lsb > uint32_t(row.bytes) * 8)
         return std::nullopt;
-    if (facts.numeric > uint8_t(Numeric::Stencil))
+    if (facts.numeric > uint8_t(Numeric::Video))
         return std::nullopt;
     for (std::size_t index = 0; index < 4; ++index)
         if (facts.map[index] > uint8_t(Swizzle::one))
@@ -331,6 +342,9 @@ constexpr ComponentMapping formatComponents(const FormatInfo& row)
         return {zero, zero, zero, alpha};
     if (row.numeric == Numeric::XR && row.bytes == 8)
         return {blue, green, red, alpha};
+    // (Cr, Y, Cb, one), the order the shader conversion takes (gfx_convert_video_texture).
+    if (row.numeric == Numeric::Video && row.two_plane())
+        return {blue, red, green, one};
     if (row.block_width == 2)
         return {blue, red, green, alpha};
     if (row.format == Format::x24_stencil8)
