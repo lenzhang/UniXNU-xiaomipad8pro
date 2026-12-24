@@ -859,11 +859,12 @@ bool PianoKeyboard::start(IOService *provider)
   note("interrupt: piano-keyboard-irq=%u (%s); panel brightness keys %s (piano-backlight-keys)", gArgs.irq,
        gArgs.irq ? "gpio97 on the TLMM summary when it opens" : "polled", pianobacklight::keysEnabled() ? "on" : "off");
   note("multitouch: piano-keyboard-mt=%u (%s): two or more counted fingers go to macOS's own multitouch stack "
-       "(AppleMultitouchDriver via the PianoCoverMultitouch personality, location %#x 'PKM', surface %u x %u): momentum "
-       "scrolling, pinch, rotate, secondary click and three-finger swipes native; one finger, taps and presses stay the "
-       "plain pointer%s", gArgs.mt, gArgs.mt ? "default on" : "0: the plain wheel + Control+arrow fallback",
+       "(AppleTopCaseHIDEventDriver's AppleMultitouchTrackpadHIDEventDriver via the PianoCoverMultitouch personality, "
+       "location %#x 'PKM', surface %u x %u): momentum scrolling, pinch, rotate, two-finger-tap secondary click and "
+       "three-finger swipes native; one finger and unclaimed taps stay the plain pointer, physical buttons always do%s",
+       gArgs.mt, gArgs.mt ? "default on" : "0: the plain wheel + Control+arrow fallback",
        kMtCoverLocationId, kMtCoverSurfaceWidth, kMtCoverSurfaceHeight,
-       gArgs.mt ? " (the wheel and Control+arrow are off while claimed)" : "");
+       gArgs.mt ? " (motion, the wheel and Control+arrow are off while claimed)" : "");
   fGate.configure(gArgs.lidDrop != 0);
   setProperty("piano-cover-auth-effective", gArgs.auth, 32);
   fCover.configure(gArgs.blank != 0);
