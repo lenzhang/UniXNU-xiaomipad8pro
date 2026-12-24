@@ -159,7 +159,8 @@ static void testMtLifecycleMidGestureLift()
 }
 
 // A claimed touch's tap is the header's pulse (the fingers touching with the button, then lifting with it clear), not
-// the plain device's tap reports; the press travels as the header's left bit (the physical right bit has no header slot).
+// the plain device's tap reports. A physical press still sets the header's left bit (inert under TopCase) and is the plain
+// device's button too (W-176 fix pass: the right button for two fingers together, plus the physical right bit).
 static void testMtTapPulseAndPressBit()
 {
   CoverFixture cover({.mt = true});
@@ -176,11 +177,13 @@ static void testMtTapPulseAndPressBit()
   CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 3000));   // a press with two fingers
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
   CHECK(cover.mt.back().frames[0].button == 1);   // the header's left-press bit
-  CHECK(cover.pointer.empty());   // the plain button is suppressed while claimed
+  CHECK((cover.pointer == std::vector<PointerReport>{{2, 0, 0, 0, 0, 0, 0}}));   // two fingers together: the plain right button
   CHECK(cover.i2cRead(packet({contacts(3, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 3100));   // + the physical right bit
   CHECK(cover.mt.back().frames[0].button == 1);   // still the left bit only
+  CHECK(cover.pointer.size() == 1);   // right | right: no change, no report
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 3200));
   CHECK(cover.mt.back().frames[0].button == 0);
+  CHECK((cover.pointer.size() == 2 && cover.pointer.back() == kPointerUp));
   CHECK(cover.i2cRead(packet({kLift}), 3700));
   expectEndSequence(cover.mt.back(), 3, 0);   // no tap (the press disqualified it)
 }
@@ -241,10 +244,9 @@ static void testMtReleaseAllEndSequence()
   CHECK(cover.mt.back().claimed);   // tracking again after the wake
 }
 
-// Codex P1 (the stuck plain button): a press the plain device holds when the multitouch route claims is released on
-// the plain device once - the frames carry the press from there - so no later button-up is suppressed into a hold the
-// plain mouse never lets go of.
-static void testMtClaimReleasesPlainButton()
+// A button the plain device holds when a claim starts stays held there (W-176 fix pass: no handover release - the
+// frame header's bit reaches nothing under TopCase) and is released by the physical release, during the claim or after.
+static void testMtClaimKeepsPlainButton()
 {
   CoverFixture cover({.mt = true});
   CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
@@ -253,15 +255,15 @@ static void testMtClaimReleasesPlainButton()
   CHECK(!cover.mt.back().claimed && cover.mt.back().frameCount == 0);
 
   CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 200));   // a second finger: the route claims
-  CHECK(cover.mt.back().claimed && cover.mt.back().frames[0].button == 1);   // the frames carry the press
-  CHECK((cover.pointer == std::vector<PointerReport>{{1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));   // the handover release
+  CHECK(cover.mt.back().claimed && cover.mt.back().frames[0].button == 1);
+  CHECK(cover.pointer.size() == 1);   // still held: no handover release
 
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 300));   // the press ends while claimed
   CHECK(cover.mt.back().claimed && cover.mt.back().frames[0].button == 0);
-  CHECK(cover.pointer.size() == 2);   // nothing plain: the plain mouse already let go
+  CHECK((cover.pointer.size() == 2 && cover.pointer.back() == kPointerUp));   // the plain release, once
 
   CHECK(cover.i2cRead(packet({kLift}), 400));   // both fingers up: no stranded hold, no stray press
-  CHECK(cover.pointer.size() == 2 && cover.pointer.back() == kPointerUp);
+  CHECK(cover.pointer.size() == 2);
   CHECK(cover.mt.back().frameCount == 3);   // the end sequence (the press disqualified the tap)
 
   // The plain device stays healthy: a fresh one-finger touch moves the cursor again.
@@ -269,6 +271,115 @@ static void testMtClaimReleasesPlainButton()
   const size_t before = cover.pointer.size();
   CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 1660, 1000}})}), 700));
   CHECK((cover.pointer.size() == before + 1 && cover.pointer.back() == PointerReport{0, 60, 0, 0, 0, 0, 0}));
+}
+
+// W-176 fix pass (Kimi P1-1). What reaches macOS as a button from one cover MT frame under TopCase's
+// AppleMultitouchTrackpadHIDEventDriver (REA-stuck-W-176-1224 1.3; IMPL-cover-trackpad-class-1224 "Fix pass"): header byte 1
+// is read only by the handlePointerEventFromDevice call, which 0x9f23c34 skips while byte 7 bit 1 is set [binary]; then
+// the 8 header bytes are stripped (0x9f23d8c) and the 0x31 frame [31, ts0..2, fingers] goes on to MultitouchHID, whose
+// click bit - if it reads one where hid-magicmouse reads a 0x31 report's (byte 1 bit 0) - is ts0 bit 0 [inferred].
+static uint8_t appleButtonsFromFrame(const CoverMtFrame &fr, uint32_t ms)
+{
+  uint8_t b[pianotouch::kMtMaxReport];
+  const unsigned len = pianotouch::mtFrame(fr.f, fr.n, fr.button, ms, b);
+  CHECK(len >= 12 && b[0] == 0x02 && b[8] == 0x31);
+  uint8_t delivered = 0;
+  if (!(b[7] & 2)) delivered |= b[1] & 7;   // the header's pointer event
+  delivered |= b[9] & 1;                    // the stripped 0x31 frame's byte 1
+  return delivered;
+}
+
+// The buttons macOS sees over a run: the plain pointer device's reports plus anything the MT frames deliver (must be none).
+static std::vector<uint8_t> deliveredButtons(const CoverFixture &cover)
+{
+  for (const CoverMtOut &o : cover.mt)
+    for (unsigned i = 0; i < o.frameCount; ++i)
+      for (uint32_t ms : {0u, 1u, 7u, 1000u, 123457u}) CHECK(appleButtonsFromFrame(o.frames[i], ms) == 0);
+  std::vector<uint8_t> buttons;
+  for (const PointerReport &r : cover.pointer) {
+    CHECK(r[1] == 0 && r[2] == 0 && r[3] == 0 && r[4] == 0 && r[5] == 0 && r[6] == 0);   // buttons only: no motion, no wheel
+    buttons.push_back(r[0]);
+  }
+  return buttons;
+}
+
+// A physical click is the plain pointer device's, claimed or not: exactly one press and one release per click, the
+// right button for two fingers together (or the physical right bit), never a second copy from the MT frames.
+static void testMtPhysicalButtonsDuringClaim()
+{
+  const Finger a{1, 1600, 1000}, b{2, 1700, 1000};
+  {   // one finger press (never claimed)
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(0, 1, {a})}), 100));
+    CHECK(cover.i2cRead(packet({contacts(1, 1, {a})}), 200));
+    CHECK(cover.i2cRead(packet({contacts(0, 1, {a})}), 300));
+    CHECK(cover.i2cRead(packet({kLift}), 400));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{1, 0}));
+  }
+  {   // two fingers down, then press, then release: the secondary click
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {a, b})}), 1000));
+    CHECK(cover.mt.back().claimed);
+    CHECK(cover.i2cRead(packet({contacts(1, 2, {a, b})}), 1100));
+    CHECK(cover.mt.back().claimed);
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2}));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {a, b})}), 1200));
+    CHECK(cover.i2cRead(packet({kLift}), 1300));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2, 0}));
+  }
+  {   // the press held while both fingers move: one press, no plain motion or wheel, the frames carry the fingers
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {a, b})}), 2000));
+    CHECK(cover.i2cRead(packet({contacts(1, 2, {a, b})}), 2100));
+    int32_t lastX = finger(cover.mt.back().frames[0], 0).x;
+    for (int32_t step = 1; step <= 4; ++step) {
+      CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, uint16_t(1600 + 40 * step), 1000}, {2, uint16_t(1700 + 40 * step), 1000}})}),
+                          2100 + 100 * uint64_t(step)));
+      CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
+      CHECK(finger(cover.mt.back().frames[0], 0).x > lastX);
+      lastX = finger(cover.mt.back().frames[0], 0).x;
+    }
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2}));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1760, 1000}, {2, 1860, 1000}})}), 2600));
+    CHECK(cover.i2cRead(packet({kLift}), 2700));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2, 0}));
+  }
+  {   // release order: pressed with one finger, a second lands (the claim keeps the hold), released while claimed
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(1, 1, {a})}), 3000));
+    CHECK(cover.i2cRead(packet({contacts(1, 2, {a, b})}), 3100));
+    CHECK(cover.mt.back().claimed);
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{1}));   // held, not handed over
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {a, b})}), 3200));
+    CHECK(cover.i2cRead(packet({kLift}), 3300));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{1, 0}));
+  }
+  {   // release order: two fingers pressing, one lifts while pressed (the claim ends), then the button, then the last finger
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {a, b})}), 4000));
+    CHECK(cover.i2cRead(packet({contacts(1, 2, {a, b})}), 4100));
+    CHECK(cover.i2cRead(packet({contacts(1, 1, {b})}), 4200));
+    CHECK(cover.i2cRead(packet({contacts(1, 1, {{2, 1760, 1000}})}), 4300));   // the leftover finger moves nothing
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2}));
+    CHECK(cover.i2cRead(packet({contacts(0, 1, {{2, 1760, 1000}})}), 4400));
+    CHECK(cover.i2cRead(packet({kLift}), 4500));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{2, 0}));
+  }
+  {   // the physical right bit while claimed (fingers far apart, press = left): left|right, then left, then none
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 200, 1000}, {2, 3000, 1000}})}), 5000));
+    CHECK(cover.i2cRead(packet({contacts(3, 2, {{1, 200, 1000}, {2, 3000, 1000}})}), 5100));
+    CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, 200, 1000}, {2, 3000, 1000}})}), 5200));
+    CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 200, 1000}, {2, 3000, 1000}})}), 5300));
+    CHECK(cover.i2cRead(packet({kLift}), 5400));
+    CHECK((deliveredButtons(cover) == std::vector<uint8_t>{3, 1, 0}));
+  }
 }
 
 // Codex P1 (the staggered two-finger tap): finger 1 lifting a few ms before finger 2 (2 -> 1 -> 0) ends the gesture's
@@ -380,10 +491,11 @@ int main()
   testMtTapPulseAndPressBit();
   testMtTypingPalmResting();
   testMtReleaseAllEndSequence();
-  testMtClaimReleasesPlainButton();
+  testMtClaimKeepsPlainButton();
+  testMtPhysicalButtonsDuringClaim();
   testMtStaggeredTwoFingerTap();
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
   std::puts("cover_mt_host: fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
-            "release, claim button handover, staggered tap, replacement start and feature answers passed");
+            "release, claim button hold, physical buttons during a claim, staggered tap, replacement start and feature answers passed");
 }

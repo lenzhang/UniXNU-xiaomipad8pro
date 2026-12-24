@@ -450,10 +450,10 @@ class Keys {
 //     lifted once and left out, and when fewer than two remain the gesture ends (the end sequence: everything tracked
 //     lifts, gone 10 ms later with the type undefined, empty 20 ms later - TouchMt's mtEnd); a finger still counted
 //     afterwards moves nothing until every finger is up (no cursor jump);
-//   - the frames carry the left-press bit in the header (a press with two fingers down is the plugin's secondary click),
-//     and a claimed touch's tap is a header pulse (the fingers touching with the button, then lifting with it clear)
-//     instead of the plain device's tap reports;
-//   - one finger plus taps and presses of a touch that was never claimed stay the plain pointer: no double cursor move.
+//   - physical buttons are the plain pointer's, claimed or not (a press with two fingers together is its right button):
+//     the header's left-press bit (still written, as a claimed tap's header pulse is) reaches nothing under TopCase's
+//     trackpad class, whose pointer call skips it while header byte 7 bit 1 is set and which strips the header (W-176);
+//   - one finger plus taps of a touch that was never claimed stay the plain pointer: no double cursor move.
 // The coordinate map (Part 2 of COVER-TRACKPAD-APPLE-MT-REA.md): the pad is X 0..3199 over 94 mm, Y 0..2135 over 42 mm;
 // the MT frame is fixed X -4067..4067, Y -2603..2603 with y UP (the pad's y points down), so per axis, centred, clamped:
 //   xUnit = (x - 1599) * 8134 / 3199  and  yUnit = (1067 - y) * 5206 / 2135;
@@ -751,12 +751,12 @@ class CoverMt {
 //     down = App Exposé, left = the Space to the right, right = the Space to the left (a Mac trackpad's three-finger swipes; the
 //     kext sends Control + arrow through the keyboard device). Off: three fingers scroll; the swipe is still recognised for the log.
 //   - multitouch (`mt`, piano-keyboard-mt=1): two or more counted fingers are the multitouch device's (CoverMt below): momentum
-//     scrolling, pinch, rotate, secondary click and three-finger swipes from macOS's own stack. While a touch is claimed the plain
-//     engine is silent (no wheel, no Control+arrow; presses travel as the frame header's bit, a claimed tap as a header pulse), one
-//     finger plus unclaimed taps and presses keep this device, and a finger left over from a claimed gesture moves nothing until
-//     every finger is up (it would jump). A button the plain device holds when a claim starts is released on it once (the frames
-//     carry the press from there), and a claimed tap whose gesture an earlier lift already ended is the plain device's tap (never
-//     lost, never doubled). mt=0 is byte-identical legacy behavior.
+//     scrolling, pinch, rotate, two-finger-tap secondary click and three-finger swipes from macOS's own stack. While a touch is
+//     claimed the plain engine moves and scrolls nothing (no wheel, no Control+arrow; a claimed tap is a header pulse) but keeps
+//     every physical button (press, two fingers pressing = right, the right bit): the header's bit reaches nothing under TopCase's
+//     trackpad class (W-176). One finger plus unclaimed taps keep this device, a finger left over from a claimed gesture moves
+//     nothing until every finger is up (it would jump), and a claimed tap whose gesture an earlier lift already ended is the plain
+//     device's tap (never lost, never doubled). mt=0 is byte-identical legacy behavior.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
@@ -913,8 +913,8 @@ class Pointer {
     }
     // The multitouch route (piano-keyboard-mt=1) at the counted-contact stage: palms, the resting thumb and a
     // typing-ignored touch never reach it, so the 250 ms guard gates the MT frames too. A claim (two or more counted
-    // fingers, through the end sequence) silences the plain engine below: the wheel, the Control+arrow swipes and the
-    // buttons included - the frames carry the left-press bit, and the plugin scrolls, swipes and secondary-clicks.
+    // fingers, through the end sequence) silences the plain engine's motion, wheel and Control+arrow swipes below (the
+    // plugin scrolls, swipes and taps); its physical buttons stay (the frame header's bit reaches nothing under TopCase).
     if (cfg_.mt) {
       mt_.update(ids, mtx, mty, fingers, (tp[1] & 1) != 0, ignored_, &mo);
       frameClaim_ = mo.claimed;
@@ -984,18 +984,18 @@ class Pointer {
     const bool scrolling = !cfg_.axisLock || lock_;
     const int32_t sy = scrolling ? take(&scrollY_, kYDen * cfg_.scrollCounts, 127) : 0;
     const int32_t sx = scrolling ? take(&scrollX_, cfg_.scrollCounts, 127) : 0;
-    // The claim silences the plain engine - its buttons included. A button the plain device holds when the claim
-    // starts would strand (the report that releases it is suppressed while buttons_ still advances): hand it over,
-    // one plain release (buttons 0, no motion), and the plain device holds nothing for the whole claim.
-    const bool claimRelease = frameClaim_ && buttons_ != 0;
-    const bool emit = !frameClaim_ && (mx || my || sy || sx || buttons != buttons_);
-    buttons_ = frameClaim_ ? 0 : buttons;   // claimed: the plain mouse holds nothing, the frames carry the press
-    if (emit) {
+    // The claim silences the plain engine's motion and wheel, never its physical buttons: under TopCase's trackpad class
+    // the frame header's button reaches nothing (its pointer call is skipped while header byte 7 bit 1 is set, then the
+    // header is stripped), so a press, the two-finger right button and the physical right bit stay this device's,
+    // claimed or not - one report per change, no motion, and a hold carries across the claim's start and end.
+    const bool emit = frameClaim_ ? buttons != buttons_ : (mx || my || sy || sx || buttons != buttons_);
+    buttons_ = buttons;
+    if (emit && frameClaim_) {
+      put(out[n++], buttons, 0, 0, 0, 0);   // buttons only: the multitouch frames carry the fingers
+    } else if (emit) {
       put(out[n++], buttons, mx, my, sy, sx);
       if (mx || my) ++g_.moves;
       if (sx || sy) ++g_.scrolls;
-    } else if (claimRelease) {
-      put(out[n++], 0, 0, 0, 0, 0);   // the plain mouse lets go as the multitouch frames take the press
     }
     // A claimed gesture that this frame ended: its pending end sequence (the tap's header pulse first, then the lift,
     // gone 10 ms later, empty 20 ms later), with the remaining-finger hold kept when a finger is still counted. The
