@@ -463,8 +463,10 @@ static void coverPowerChanges()
   const unsigned n = d.fPointer.touch(tp, gNowMs, pointer, &mo);
   for (unsigned i = 0; i < n; ++i) d.send(Kind::touchpad, pointer[i], kPointerBytes);
   for (unsigned i = 0; i < mo.frameCount; ++i) d.sendMt(mo.frames[i], gNowMs);
-  CHECK(mo.claimed && mo.frameCount == 1 && n == 0);
-  CHECK(gTickles == h0 + 2 && gLastSender == &mt);   // the key by the keyboard device, the fingers' frame by the multitouch device
+  // The press is the plain pointer's even while claimed (W-176: the frame header's button reaches nothing under TopCase's
+  // trackpad class): two fingers together pressing are its right button, buttons only.
+  CHECK(mo.claimed && mo.frameCount == 1 && n == 1 && pointer[0][0] == 2);
+  CHECK(gTickles == h0 + 3 && gLastSender == &mt);   // the key, the press by the pointer device, the fingers' frame by the MT device
   const uint32_t held = gTickles;
   const auto b1 = counts();
   advanceMs(1000);
