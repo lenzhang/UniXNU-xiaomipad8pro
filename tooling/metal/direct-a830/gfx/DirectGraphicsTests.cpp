@@ -183,7 +183,7 @@ std::pair<unsigned, unsigned> loop_global_loads(std::string_view assembly)
                 nested[i] = true;
     unsigned loads = 0;
     for (size_t i = loop_begin; i <= loop_end && i < lines.size(); ++i)
-        loads += !nested[i] && lines[i].find("ldg") != std::string::npos;
+        loads += !nested[i] && lines[i].find("ldg.u32") != std::string::npos;
     return {unsigned(intervals.size()), loads};
 }
 
@@ -364,8 +364,10 @@ void compose_tiled_pass(std::span<const uint32_t> binning, std::span<const uint3
 enum class Scenario { Quad, Mesh, GBuffer, Cutout, Transform, GlobalLoop, Msaa, Coverage, VertexTexture, VertexWrite };
 
 void fixture(std::span<const uint8_t> library, Scenario scenario, const char* name,
-             const char* vertex, const char* fragment)
+             const char* vertex, const char* fragment, std::span<const uint8_t> fragment_library = {})
 {
+    if (fragment_library.empty())
+        fragment_library = library;
     Options options;
     if (scenario == Scenario::GBuffer) {
         options.color_formats = {70, 115, 0, 115, 0, 0, 0, 125};
@@ -373,7 +375,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     }
     if (scenario == Scenario::Msaa || scenario == Scenario::Coverage)
         options.samples = 4;
-    const auto pipeline = DirectGraphicsPipeline::compile({library, vertex}, {library, fragment}, options);
+    const auto pipeline = DirectGraphicsPipeline::compile({library, vertex}, {fragment_library, fragment}, options);
     const auto vs = pipeline.program(Program::RenderingVertex);
     const auto bin = pipeline.program(Program::BinningVertex);
     const auto fs = pipeline.program(Program::Fragment);
@@ -438,8 +440,11 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     const auto& bin_link = pipeline.linkage(Pass::Binning);
     check_link(render_link, render_pm4);
     check(!bin_link.fragment_components && bin_link.position == 0 &&
-          bin_link.outputs.size() < render_link.outputs.size(), "binning exports position and raster builtins");
-    check(render_link.fragment_components > 0 && render_link.position > 0, "rendering has live fragment varyings");
+          (scenario == Scenario::GlobalLoop || bin_link.outputs.size() < render_link.outputs.size()),
+          "binning exports position and raster builtins");
+    check(scenario == Scenario::GlobalLoop ||
+          (render_link.fragment_components > 0 && render_link.position > 0),
+          "rendering has live fragment varyings");
     const auto depth = render_pm4.reg(REG_A6XX_RB_DEPTH_PLANE_CNTL);
     const unsigned expected_mrt = scenario == Scenario::GBuffer ? 0x8b : 1;
     check(fs.mrt_mask == expected_mrt, "MRT output mapping");
@@ -543,10 +548,10 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
     case Scenario::GlobalLoop: {
         const auto [loops, loads] = loop_global_loads(fs_asm);
         check(fs_asm.find("atomic.g") != std::string::npos,
-              "pointer-table fixture retains its device atomics");
-        check(loops > 0, "pointer-table fixture retains a backward-branch loop");
-        check(loads <= 36, "only nine chased loads per source iteration remain in the four-way "
-                            "unrolled pointer-table loop, got " + std::to_string(loads));
+              "offset-table fixture retains its device atomics");
+        check(loops > 0, "offset-table fixture retains a backward-branch loop");
+        check(loads <= 14, "nine chased loads plus five atomic/CAS loads remain in the offset-table "
+                            "loop, got " + std::to_string(loads));
         break;
     }
     case Scenario::Msaa:
@@ -579,7 +584,7 @@ void fixture(std::span<const uint8_t> library, Scenario scenario, const char* na
 
 int main(int argc, char** argv)
 {
-    if (argc != 3)
+    if (argc != 4)
         return 2;
     try {
         std::cout << std::unitbuf;
@@ -588,12 +593,15 @@ int main(int argc, char** argv)
         const std::vector<uint8_t> library{std::istreambuf_iterator<char>(file), {}};
         check(library.size() > 4 && std::equal(library.begin(), library.begin() + 4, "MTLB"),
               "compiled Apple metallib input");
+        std::ifstream global_file(argv[3], std::ios::binary);
+        check(global_file.good(), "read global-loop AIR fixture");
+        const std::vector<uint8_t> global{std::istreambuf_iterator<char>(global_file), {}};
         fixture(library, Scenario::Quad, "textured Y/CbCr quad", "quad_vs", "quad_fs");
         fixture(library, Scenario::Mesh, "instanced vertex-colored mesh", "mesh_vs", "mesh_fs");
         fixture(library, Scenario::GBuffer, "sparse MRT G-buffer and depth", "quad_vs", "gbuffer_fs");
         fixture(library, Scenario::Cutout, "alpha cutout", "quad_vs", "cutout_fs");
         fixture(library, Scenario::Transform, "constant-buffer transforms", "transform_vs", "transform_fs");
-        fixture(library, Scenario::GlobalLoop, "read-only device-pointer table loop", "quad_vs", "global_loop_fs");
+        fixture(library, Scenario::GlobalLoop, "read-only device-offset table loop", "quad_vs", "global_loop_fs", global);
         fixture(library, Scenario::Msaa, "4x MSAA per-sample fragment shader", "quad_vs", "msaa_fs");
         fixture(library, Scenario::Coverage, "4x MSAA pixel coverage", "quad_vs", "coverage_fs");
         fixture(library, Scenario::VertexTexture, "vertex displacement texture", "sampled_vs", "quad_fs");

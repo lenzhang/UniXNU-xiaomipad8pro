@@ -33,6 +33,15 @@ diff --git a/crates/metal2vulkan/src/lower/access/dynamic.rs b/crates/metal2vulk
      match stored {
          None => {
              let v = leaf::load(fb, &mut mem, leaf, low)?;
+@@ -1482,7 +1491,7 @@
+             leaf,
+             coherence: None,
+             volatile: false,
+-        }),
++            }),
+         _ => return Err(refuse()),
+     })
+ }
 diff --git a/crates/metal2vulkan/src/lower/access/emit.rs b/crates/metal2vulkan/src/lower/access/emit.rs
 --- a/crates/metal2vulkan/src/lower/access/emit.rs
 +++ b/crates/metal2vulkan/src/lower/access/emit.rs
@@ -161,6 +170,15 @@ diff --git a/crates/metal2vulkan/src/memory/roots.rs b/crates/metal2vulkan/src/m
      fb.load(
          p,
          MemAccess {
+@@ -289,7 +289,7 @@
+         elem: entry,
+         stride: Some(ENTRY_BYTES as u32),
+     })?;
+-    fb.device_place(table, array)
++    fb.device_place_read_only(table, array, true)
+ }
+
+ /// The `u64` field at byte `field` of entry `root` (a `u64`) of [`entries`] `e`.
 diff --git a/crates/metal2vulkan/src/spirv/builder/module.rs b/crates/metal2vulkan/src/spirv/builder/module.rs
 --- a/crates/metal2vulkan/src/spirv/builder/module.rs
 +++ b/crates/metal2vulkan/src/spirv/builder/module.rs

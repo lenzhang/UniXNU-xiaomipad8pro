@@ -524,6 +524,32 @@ place_second_output(nir_shader *nir, bool readable)
         nir_fixup_deref_modes(nir);
 }
 
+static bool
+licm_contained_global(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+    (void)loop;
+    (void)dominates_exit;
+    if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_deref)
+        return true;
+    if (instr->type != nir_instr_type_intrinsic)
+        return false;
+    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+    switch (intr->intrinsic) {
+    case nir_intrinsic_load_global:
+    case nir_intrinsic_load_global_constant:
+    case nir_intrinsic_load_global_offset:
+    case nir_intrinsic_load_global_constant_offset:
+    case nir_intrinsic_load_global_bounded:
+    case nir_intrinsic_load_global_constant_bounded:
+    case nir_intrinsic_load_global_2x32: {
+        const unsigned required = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+        return (nir_intrinsic_access(intr) & required) == required;
+    }
+    default:
+        return false;
+    }
+}
+
 static nir_shader *
 import_stage(struct gfx_native *native, enum gfx_stage stage,
              const struct gfx_air_stage *air, uint64_t xr, const char **error)
@@ -611,11 +637,20 @@ import_stage(struct gfx_native *native, enum gfx_stage stage,
         NIR_PASS(_, nir, nir_lower_input_attachments, &attachments);
     }
 
+    const nir_opt_access_options access_options = { .is_vulkan = true };
+    NIR_PASS(_, nir, nir_opt_access, &access_options);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const, nir_address_format_32bit_offset);
     NIR_PASS(_, nir, nir_convert_address_format, nir_var_mem_global,
              nir_address_format_64bit_global, nir_address_format_64bit_global_32bit_offset);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
              nir_address_format_64bit_global_32bit_offset);
+    /* Turnip's tu_lower_nir infers reorderable access before explicit IO. Keep the equivalent
+     * CSE/GCM here, before lower_data puts descriptor loads behind bounds-check branches. */
+    NIR_PASS(_, nir, nir_opt_cse);
+    NIR_PASS(_, nir, nir_opt_gcm, true, false);
+    /* This Mesa's GCM keeps non-texture intrinsics in large loops. LICM finishes the read-only
+     * table loads; its filter admits pure address work and contained read-only loads only. */
+    NIR_PASS(_, nir, nir_opt_licm, licm_contained_global);
     NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo | nir_var_mem_ssbo,
              nir_address_format_vec2_index_32bit_offset);
     nir->info.num_ubos = 0;
