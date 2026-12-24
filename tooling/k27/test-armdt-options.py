@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PATCH = Path('patches/armdtplatform/0001-exclude-options-from-createNubs.patch')
 PREPARE = Path('tooling/k273/prepare-k27-tree.sh')
 CI_BUILD = Path('tooling/ci/k27-kernel.sh')
+PROBE = Path('tooling/k27/probe.sh')
 PLATFORM = Path('out/k27/src/platform/ArmDTPlatform/ArmDTPlatform.cpp')
 NATIVE_OBJ = Path('out/x12377/build/xnu/k27-native-obj/DEVELOPMENT_ARM64_BCM2837')
 ARM_LIB = Path('out/x12377/un/build/platform-12377-arm64e/ArmDTPlatform/libArmDTPlatform.a')
@@ -147,7 +148,7 @@ class ArmDTOptionsTests(unittest.TestCase):
                              {name: 'IOPlatformDevice' for name in neighbors})
 
     def build_fixture(self, scripts):
-        for relative in (PATCH, *scripts):
+        for relative in (PATCH, PROBE, *scripts):
             dest = self.root / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / relative, dest)

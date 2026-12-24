@@ -314,9 +314,10 @@ class PatchGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             subprocess.run(['git', 'init', '-q', root], check=True)
-            for relative in ('tooling/k273/prepare-k27-tree.sh', 'tooling/k27/k27-tree.sh', 'tooling/repro/k27-inputs.py'):
+            for relative in ('tooling/k273/prepare-k27-tree.sh', 'tooling/k27/k27-tree.sh', 'tooling/k27/probe.sh',
+                             'tooling/repro/k27-inputs.py'):
                 dest = root / relative
-                dest.parent.mkdir(parents=True)
+                dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / relative, dest)
             wc_header = 'osfmk/arm/pmap/pmap_piano_gpu_wc.h'
             for series, name, target in (
