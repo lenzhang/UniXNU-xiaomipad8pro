@@ -181,7 +181,8 @@ const char *names[] = {NATIVE_ADRENO_PLUGIN_NAME, NATIVE_ADRENO_PLUGIN_CLASS_NAM
         seed = (ROOT / 'tooling/userland/seed-gpu-addon.py').read_text()
         camera = (ROOT / 'tooling/camera/diagnostic/DiagClient.mm').read_text()
         self.assertIn('out/turnip-a830/NativeAdrenoMetal6.bundle', gfx)
-        self.assertRegex(clone, r"ABI_NAM_DEFAULT = '.*NativeAdrenoMetal6\.bundle'")
+        # clone-kc84's constant is the path written in the old audit template, not this tree's bundle: a missing KC84_ABI_NAM must refuse, never fall back to it
+        self.assertIn('KC84_ABI_NAM did not reach audit-lane.sh', clone)
         self.assertIn('out/metal-unified/hybrid/NativeAdrenoMetal6.bundle/Contents/MacOS/NativeAdrenoMetal', stitch)
         self.assertIn("os.environ.get('PIANO_GPU_ADDON_NAME', 'NativeAdrenoMetal6')", stage)
         self.assertIn("p.add_argument('--name', default='NativeAdrenoMetal6')", seed)
