@@ -249,7 +249,8 @@ class EndToEnd(unittest.TestCase):
         count = 240
         code, out, err = self.run_main(tablet, 'drag', '1200', '-720', '--steps', str(count))
         self.assertEqual(code, 0, err)
-        match = re.fullmatch(r'drag: (\d+) events sent, span ([\d.]+) s, ([\d.]+) events/s, (\d+) late steps\n', out)
+        match = re.fullmatch(r'drag: (\d+) events sent, span ([\d.]+) s, ([\d.]+) events/s, (\d+) late steps, asked 120/s, '
+                             r'worst [\d.]+ ms late, (?:real-time|ordinary) thread\n(?:drag: LATE: .*\n)?', out)
         self.assertIsNotNone(match, out)
         self.assertEqual(int(match[1]), count)
         self.assertAlmostEqual(float(match[2]), (count - 1) / 120, delta=0.1)
@@ -266,6 +267,131 @@ class EndToEnd(unittest.TestCase):
         self.assertGreaterEqual(stats['span_s'], 2 / 60 - 0.001)
         self.assertEqual(port.send('?'), 'status keyboard 1 pointer 1 commands 3 errors 0')
         self.assertEqual(tablet.lines, lines + ['?'])
+
+
+class PacedPort(pi.Port):
+    """No port at all: writes advance a fake clock. cost(n) = nanoseconds the n-th write takes, oversleep = what a sleep returns too late."""
+
+    def __init__(self, cost=lambda n: 20_000, oversleep=0, realtime=True, ack=True):
+        self.ack, self.now, self.cost, self.oversleep, self.answer = ack, 5_000_000_000, cost, oversleep, 'ok'
+        self.lines, self.at, self.answers, self.sleeps, self.policy_calls, self.realtime = [], [], deque(), [], [], realtime
+
+    def _write(self, line):
+        self.now += self.cost(len(self.lines))
+        self.lines.append(line)
+        self.at.append(self.now)
+        self.answers.append(self.answer)
+
+    def reply(self, timeout=1.0):
+        return self.answers.popleft() if self.answers else None
+
+    def drain(self):
+        self.answers.clear()
+
+    def clock(self):
+        self.now += 100
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += int(seconds * 1e9) + self.oversleep
+
+    def policy(self, on, period_ns):
+        self.policy_calls.append(on)
+        return self.realtime
+
+    def paced(self, count, rate=120):
+        return self.send_paced((f'P 1 {i} 0' for i in range(count)), rate, clock=self.clock, sleep=self.sleep, policy=self.policy)
+
+
+class Pacing(unittest.TestCase):
+    def test_even_run(self):
+        port = PacedPort()
+        s = port.paced(241)
+        self.assertEqual(port.lines, [f'P 1 {i} 0' for i in range(241)])
+        self.assertEqual((s['events_sent'], s['late_steps'], s['slow'], s['asked_per_s'], s['realtime']), (241, 0, False, 120, True))
+        self.assertAlmostEqual(s['span_s'], 2.0, delta=0.001)
+        self.assertLess(s['worst_late_ms'], 0.1)
+        self.assertEqual(pi.warnings(s), [])
+        gaps = [b - a for a, b in zip(port.at, port.at[1:])]
+        self.assertLess(max(gaps) - min(gaps), 100_000)
+        self.assertEqual(port.policy_calls, [True, False])         # ordinary again afterwards
+        self.assertGreater(len(port.sleeps), 230)                  # it sleeps between reports
+
+    def test_ordinary_thread_never_trusts_a_short_sleep(self):
+        port = PacedPort(oversleep=42_000_000, realtime=False)     # W-115: a sleep of 8 ms returns after 40-50 ms
+        s = port.paced(241)
+        self.assertEqual((s['late_steps'], s['slow'], s['realtime'], port.sleeps), (0, False, False, []))
+        port = PacedPort(oversleep=42_000_000, realtime=False)
+        s = port.paced(6, rate=2)                                  # long gaps are slept, with a guard that covers the stretch
+        self.assertEqual((s['late_steps'], len(port.sleeps)), (0, 5))
+
+    def test_one_pause_keeps_the_schedule_and_is_counted(self):
+        port = PacedPort(cost=lambda n: 100_000_000 if n == 60 else 20_000)
+        s = port.paced(241)
+        self.assertAlmostEqual(s['span_s'], 2.0, delta=0.001)      # caught up
+        self.assertFalse(s['slow'])
+        self.assertEqual(s['late_steps'], 12)                      # 100 ms = 12 periods: reports 60 to 71 left a period or more late
+        self.assertAlmostEqual(s['worst_late_ms'], 100, delta=0.2)
+        self.assertEqual(pi.warnings(s), [])                       # 12 of 241 is just under 5 %
+        s = PacedPort(cost=lambda n: 110_000_000 if n == 60 else 20_000).paced(241)
+        self.assertFalse(s['slow'])                                # the rate is made up for and hides it
+        self.assertEqual(pi.warnings(s), ['LATE: 13 of 241 reports left a period or more late; this run measured the sending Mac, not the tablet'])
+
+    def test_a_run_below_90_percent_says_so(self):
+        for cost_ms, slow in ((9.0, False), (9.2, False), (9.4, True), (20, True)):      # 111, 108.7, 106.4 and 50 events/s; the limit is 108
+            s = PacedPort(cost=lambda n, c=cost_ms: int(c * 1e6)).paced(241)
+            self.assertEqual(s['slow'], slow, (cost_ms, s))
+        self.assertGreater(s['late_steps'], 230)
+        slow_line, late_line = pi.warnings(s)
+        self.assertRegex(slow_line, r'^SLOW: (49\.9|50\.0) events/s is 58% below the asked 120/s; this run measured the sending Mac, not the tablet$')
+        self.assertTrue(late_line.startswith('LATE: '))
+
+    def test_one_or_no_report_has_no_rate(self):
+        self.assertFalse(PacedPort().paced(1)['slow'])
+        self.assertFalse(PacedPort().paced(0)['slow'])
+
+    def test_policy_is_given_back_after_an_error(self):
+        port = PacedPort()
+        port._write = lambda line: (_ for _ in ()).throw(pi.InputError('input port not writable within 1 s'))
+        with self.assertRaises(pi.InputError):
+            port.paced(3)
+        self.assertEqual(port.policy_calls, [True, False])
+        port = PacedPort()
+        port.answer = 'err verb'
+        with self.assertRaises(pi.InputError):
+            port.paced(3)
+        with self.assertRaises(pi.InputError):
+            PacedPort().paced(3, rate=0)
+
+    def test_real_policy_can_be_set_and_reset(self):
+        if sys.platform != 'darwin':
+            self.assertFalse(pi.realtime(True))
+            return
+        result = []
+
+        def body():                                                # its own thread: the test runner's stays ordinary
+            result.extend((pi.realtime(True), pi.realtime(False), pi.realtime(True, 1e9 / 1000), pi.realtime(False)))
+        t = threading.Thread(target=body)
+        t.start(); t.join()
+        self.assertEqual(result, [True] * 4)
+
+    def test_the_command_prints_the_warning_and_still_succeeds(self):
+        tablet = FakeTablet()
+        tablet.start()
+        self.addCleanup(tablet.close)
+        real = pi.Port._write
+
+        def slow_write(port, line):
+            time.sleep(0.03 if line.startswith('P 1 ') else 0)
+            real(port, line)
+        pi.Port._write = slow_write
+        self.addCleanup(setattr, pi.Port, '_write', real)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = pi.main(['--device', tablet.path, '--delay', '0', 'drag', '200', '0', '--steps', '20'])
+        self.assertEqual(code, 0)
+        self.assertRegex(out.getvalue(), r'^drag: 20 events sent, .* late steps, asked 120/s, .*\ndrag: SLOW: [\d.]+ events/s is \d+% below the asked 120/s; .*\ndrag: LATE: \d+ of 20 reports .*\n$')
 
 
 if __name__ == '__main__':
