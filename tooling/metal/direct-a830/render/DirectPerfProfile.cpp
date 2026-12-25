@@ -580,8 +580,10 @@ Profiler::Scope::~Scope()
 
 bool Profiler::gate() noexcept
 {
+    // Several calls per render pass against a one-second poll: the approximate clock (a commpage read, a few milliseconds behind)
+    // does. The exact one enters the kernel on a machine whose counter user space cannot read.
     const uint64_t g = g_gate.load(std::memory_order_relaxed);
-    return g == gate_active || (g != gate_off && mach_absolute_time() >= g);
+    return g == gate_active || (g != gate_off && mach_approximate_time() >= g);
 }
 
 bool Profiler::active(const std::shared_ptr<Transport>& transport) noexcept

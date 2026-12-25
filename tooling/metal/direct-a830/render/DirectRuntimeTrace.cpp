@@ -70,9 +70,8 @@ std::string default_trace_path(const char* env_name, const char* fallback)
 
 uint64_t monotonic_ns_default()
 {
-    timespec time{};
-    clock_gettime(CLOCK_MONOTONIC, &time);
-    return uint64_t(time.tv_sec) * 1000000000ull + uint64_t(time.tv_nsec);
+    // Only the rate limit of the trigger check reads it, on every submission: no kernel entry.
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW_APPROX);
 }
 
 int64_t wall_us_default()
