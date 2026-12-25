@@ -230,6 +230,12 @@ private:
                 if (data.size() != 1 || data[0])
                     return fail(buffer, depth, at, "skipping of called buffers has no rule in StreamWalk.hpp");
                 break;
+            case CP_SET_SUBDRAW_SIZE:
+                // How many vertices of the next patch draws go to the tessellator at a time (tu6_draw_common).
+                // It ends by itself, but a draw cut into pieces of nothing would not.
+                if (data.size() != 1 || !data[0])
+                    return fail(buffer, depth, at, "a subdraw size of zero has no rule in StreamWalk.hpp");
+                break;
             case CP_WAIT_REG_MEM:
             case CP_WAIT_REG_EQ:
             case CP_WAIT_TIMESTAMP:

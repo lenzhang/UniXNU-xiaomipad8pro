@@ -189,6 +189,10 @@ void rules()
     rejects("may not run", {{first, join({state(select), call(second, idle.size())})}, {nested, select}, {second, idle}});
     rejects("known to satisfy", {{first, op(CP_WAIT_REG_MEM, {0, 0, 0, 1, 1, 0})}});
     rejects("has no rule", {{first, op(CP_RESET_CONTEXT_STATE, {0})}});
+    // A patch draw's buffer (DirectVfdPm4.cpp): the pieces the draw is cut into, then the draw.
+    const Words patches = join({op(CP_SET_SUBDRAW_SIZE, {288}), op(CP_DRAW_INDX_OFFSET, {0, 1, 1})});
+    accepts({{first, join({thread(br_only), call(nested, patches.size())})}, {nested, patches}});
+    rejects("subdraw size of zero", {{first, op(CP_SET_SUBDRAW_SIZE, {0})}});
 }
 
 void compute_submission()
