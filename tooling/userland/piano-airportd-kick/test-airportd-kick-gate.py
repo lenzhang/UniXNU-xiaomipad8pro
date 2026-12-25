@@ -51,7 +51,6 @@ ioreg)
 launchctl)
   case "$1 $2" in
     'print system/com.apple.airportd') [ -n "$KICK_AIRPORTD" ] && echo "pid = $KICK_AIRPORTD";;
-    'print system/com.unixnu.piano-wifi-join') exit 0;;
     kickstart*) echo "kicked $*" >> "$KICK_KICKS"; echo "$KICK_AIRPORTD" > "$KICK_ADOPT_FILE";;
   esac;;
 sleep) ;;
@@ -68,6 +67,7 @@ exit 0''')
                  ('/bin/mv', 'mv'), ('/bin/rm', 'rm'),
                  ('/usr/bin/grep', 'grep'), ('/usr/bin/sed', 'sed'), ('/usr/bin/head', 'head'),
                  ('/usr/bin/awk', 'awk'), ('/dev/console', '/dev/null'),
+                 ('/usr/local/libexec/piano-wifi-join >> /private/var/log/piano-wifi-join.log 2>&1', '''sh -c 'echo join >> "$KICK_KICKS"' '''),
                  ('/var/run/piano-airportd-kick', str(state / 'receipt'))):
         assert a in script, a
         script = script.replace(a, b)
@@ -113,7 +113,7 @@ exit 0''')
                                    apple80211='1', native_boot='1', airportd='420', adopted='420')
     assert r.returncode == 0 and probes(calls) == 4, (r.returncode, probes(calls), r.stderr[-400:])
     assert not any('com.apple.airportd' in line for line in kicks), kicks   # adoption succeeded: no kick needed
-    assert any('com.unixnu.piano-wifi-join' in line for line in kicks), kicks
+    assert any(line == 'join' for line in kicks), kicks
     assert receipt == BOOT_UUID, receipt
 
     # The driver answers but says native_boot=0: leave after the wait, the
@@ -125,8 +125,8 @@ exit 0''')
     assert r.returncode == 0 and any('kickstart -k system/com.apple.airportd' in line for line in kicks), kicks
     assert receipt == BOOT_UUID, receipt
 
-    # Early launchd start: a discovery timeout is transient. A nonzero exit lets the view job's
-    # KeepAlive={SuccessfulExit=false} retry it instead of losing Wi-Fi for the rest of the boot.
+    # Early launchd start: a discovery timeout is transient. A nonzero exit lets the system
+    # service retry it instead of losing Wi-Fi for the rest of the boot.
     r, calls, kicks, receipt = run(bootargs=flag, answering=0)
     assert r.returncode != 0 and 'discovery-timeout' in r.stdout and receipt == 'stale', (r.returncode, r.stdout)
 

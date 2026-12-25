@@ -37,13 +37,14 @@ case "$1 $2" in
     echo 43 > '{path / 'pid'}'
     test -e '{path / 'fail-adoption'}' || echo 43 > '{path / 'adopted'}'
     ;;
-  'kickstart system/com.unixnu.piano-wifi-join') test -f '{marker}' ;;
   'print system/com.apple.airportd')
     test -f '{path / 'pid'}' && printf '   pid = %s\n' "$(cat '{path / 'pid'}')"
     ;;
   *) exit 1 ;;
 esac""",
             }
+            join = path / 'join'   # the boot join itself, run after the marker is written
+            scripts['join'] = f"test -f '{marker}' && echo joined >> '{calls}'"
             for name, script in scripts.items():
                 tool = path / name
                 tool.write_text(f'#!/bin/sh\n{script}\n')
@@ -53,6 +54,8 @@ esac""",
                 '/usr/sbin/ioreg': path / 'ioreg',
                 '/bin/launchctl': path / 'launchctl',
                 '/var/run/piano-airportd-kick': marker,
+                '/usr/local/libexec/piano-wifi-join': join,
+                '/private/var/log/piano-wifi-join.log': path / 'join.log',
                 '/dev/console': path / 'console',
                 '/usr/bin/logger': '/usr/bin/true',
                 'sleep ': '/usr/bin/true ',
@@ -71,7 +74,7 @@ esac""",
             (path / 'fail-kick').touch()
             self.assertNotEqual(subprocess.run(['/bin/sh', str(script)], capture_output=True).returncode, 0)
             self.assertFalse(marker.exists())
-            self.assertNotIn('kickstart system/com.unixnu.piano-wifi-join', calls.read_text())
+            self.assertNotIn('joined', calls.read_text())
             (path / 'fail-kick').unlink()
             calls.unlink()
             (path / 'fail-adoption').touch()
@@ -86,8 +89,8 @@ esac""",
             self.assertIn('complete mode=restarted pid=43', result.stdout)
             self.assertEqual(marker.read_text(), 'fixture-boot\n')
             subprocess.run(['/bin/sh', str(script)], check=True, capture_output=True)
-            self.assertEqual([line for line in calls.read_text().splitlines() if line.startswith('kickstart ')],
-                             ['kickstart -k system/com.apple.airportd', 'kickstart system/com.unixnu.piano-wifi-join'])
+            self.assertEqual([line for line in calls.read_text().splitlines() if line.startswith(('kickstart ', 'joined'))],
+                             ['kickstart -k system/com.apple.airportd', 'joined'])
             marker.unlink()
             calls.unlink()
             result = subprocess.run(['/bin/sh', str(script)], check=True, capture_output=True, text=True)

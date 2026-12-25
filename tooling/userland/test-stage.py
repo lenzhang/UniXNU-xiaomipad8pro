@@ -1955,7 +1955,7 @@ def seed_bootstrap_tests(tmp):
     entities = plistlib.dumps({'system-entities': [{'dev-entry': '/dev/testseed', 'mount-point': str(tmp.resolve())}]})
     with patch.object(stage, 'sh', side_effect=[subprocess.CompletedProcess([], 0, stdout=entities),
                                              subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]) as calls:
-        denied = refused(lambda: stage.seed_ownership(tmp / 'copy.raw', tmp, camera=False, bootstrap=state['bootstrap_ownership']),
+        denied = refused(lambda: stage.seed_ownership(tmp / 'copy.raw', tmp, camera=False, plists=[state['bootstrap_ownership']]),
                          match='Noninteractive sudo is required')
     check(denied and [call.args[0][:2] for call in calls.call_args_list]
           == [['hdiutil', 'attach'], ['sudo', '-n'], ['hdiutil', 'detach']],
@@ -2032,7 +2032,7 @@ def seed_tests(tmp):
             check((mnt / 'Library/GPUBundles/T.bundle/Contents/MacOS/retained.dylib').read_bytes() == b'the unchanged backend',
                   'a delta bundle retains the base seed backend')
             check(not (mnt / 'usr/local/libexec/tool').exists(), 'ordinary userland still waits for the root installer')
-            check(dest in gpu_record['seed_gpu_files'] and len(gpu_record['seed_gpu_files']) == 2,
+            check(dest in gpu_record['seed_early_files'] and len(gpu_record['seed_early_files']) == 2,
                   'the build record distinguishes preinstalled GPU files')
         check(sha(seed.read_bytes()) == seed_sha, 'preinstalling GPU files leaves the recipe seed unchanged')
     code, text = stage_run('--manifest', manifest, '--seed', seed, '--trust', trust, '--out', out, '--force')

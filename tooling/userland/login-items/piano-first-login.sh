@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The boot installer queues the factory owner (even before Setup Assistant) and
-# existing local login accounts. launchd runs this system job only for a nonempty
+# existing local login accounts. The system service runs this task only for a nonempty
 # queue. All ServiceManagement calls run in the corresponding user's GUI domain.
 # A request that fails is parked under failed/ with its time and exit code, so the
 # queue empties; the next install or boot queues one new request for that account.
@@ -90,8 +90,8 @@ case "$mode" in
     # even if launchd would allow two definitions of the same service.
     [ ! -e "$R/Library/LaunchAgents/com.unixnu.piano-monitor.plist" ] || fail 'legacy Monitor wrapper still present'
     # Only the menu-bar app itself is a login item (its own Launch at login switch). The agents sealed in its
-    # Contents/Library/LaunchAgents are inert resources: their tasks run as launchd system jobs from the App-cryptex
-    # view (/private/var/ngpu/app-library/LaunchAgents, no Login Items row), so a stale registration is undone here.
+    # Contents/Library/LaunchAgents are inert resources: the session helper and this worker do their tasks
+    # (docs/startup-jobs.md), so a registration made by an earlier kit is undone here.
     desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}' "$manifest")
     # Hash only bundle contents, so job flags and changes elsewhere do not
     # restart a menu-bar app whose installed bytes are already current.
@@ -168,6 +168,10 @@ case "$mode" in
         printf '%s\n' "$bundle" > "$state/applied/$uid.new"
         mv -f "$state/applied/$uid.new" "$state/applied/$uid"
         mv -f "$f" "$state/done/$uid"
+        # The passd policy needs this account's session, which an installer at boot does not have yet.
+        if [ "$uid" = 501 ] && [ -f "$R/usr/local/libexec/piano-passd-policy" ]; then
+            sh "$R/usr/local/libexec/piano-passd-policy" --install || true   # it logs and records its own failure
+        fi
         rm -f "$state/started/$uid"
     done
     if [ "$mode" = --run-live ]; then exit "$failed"; fi ;;

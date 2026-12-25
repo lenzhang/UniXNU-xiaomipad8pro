@@ -12,9 +12,7 @@
 #   dest         its path on the tablet: /Library/LaunchDaemons/<Label>.plist, /Library/LaunchAgents/<Label>.plist (a launchd job,
 #                root:wheel 0644: launchd refuses any other), /usr/local/bin/<name> (commands), /usr/local/libexec/<name> (helpers),
 #                /usr/local/share/piano/wallpaper/<name> (the still wallpaper's data files),
-#                @startup/LaunchDaemons/<Label>.plist and @startup/LaunchAgents/<Label>.plist (a startup job: launchd reads it at
-#                boot from the App-cryptex view, no Login Items row; root:wheel 0644; the installer never loads it live; agents
-#                name their LimitLoadToSessionType). Only the USB recovery shell keeps a /Library job (docs/startup-jobs.md).
+#                @startup/LaunchDaemons|LaunchAgents/<Label>.plist (a job under startup_job_root, read by launchd at the next boot)
 #   owner, mode  default "root:wheel"; mode in octal ("0755" programs and scripts, "0644" job files)
 #   build        "copy": `source` as it is
 #                "cc": xcrun clang for `arch` (arm64, or arm64e), macOS `min_os` (default 14.0), -O2 -Wall -Wextra -Werror, `cflags`,
@@ -25,7 +23,9 @@
 #   trust        a Mach-O's CDHash goes into the trust cache (default true; a script or plist has none)
 
 format = 1
-startup_job_root = "/private/var/ngpu/app-library"   # @startup/: kernel 0074's App-cryptex view source (docs/startup-jobs.md)
+# Where launchd reads @startup/ jobs: the source of kernel 0074's App-cryptex view. launchd scans it itself, at boot and at each login, as
+# /System/Cryptexes/App/System/Library/Launch{Daemons,Agents}: such a job is never announced and has no Login Items row.
+startup_job_root = "/private/var/ngpu/app-library"
 desktop = true
 staging = "/private/var/piano/userland"
 
@@ -44,39 +44,6 @@ apps = ["PianoCamera.app", "PianoCameraCapture.app"]
 # PAD_USERLAND=1, on a fresh volatile test seed; never applied by the live installer.
 approval_env = "PIANO_CAMERA_APPROVAL"
 
-# This helper must precede every view plist in manifest order: a power cut may
-# boot with an old bundled BTM agent beside a new -aqua definition, and the
-# helper selects exactly one from the durable first-login registration profile.
-[[unit]]
-name = "piano-startup-aqua-handover"
-about = "next-boot-only arbitration of the two renamed bundled Aqua agents during the transactional startup hand-over"
-default_on = true
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/piano-aqua-handover.sh"
-build = "copy"
-dest = "/usr/local/libexec/piano-startup-aqua-handover"
-mode = "0755"
-
-[[unit]]
-name = "piano-coreimage-compat"
-about = "Core Image preference and environment restoration for older per-user receipts (startup runs --remove)"
-default_on = true
-
-[[unit.file]]
-source = "tooling/camera/extension/coreimage-compat.m"
-build = "cc"
-arch = "arm64"
-frameworks = ["Foundation"]
-dest = "/usr/local/bin/piano-coreimage-compat"
-mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-coreimage-restore.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-coreimage-restore.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-camera-default"
 about = "one-time choice-preserving front-camera policy for Photo Booth and QuickTime; explicit --set-front and typed --check for fresh previews"
@@ -90,12 +57,6 @@ cflags = ["-fobjc-arc"]
 frameworks = ["Foundation", "AVFoundation"]
 dest = "/usr/local/bin/piano-camera-default"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-camera-default.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-camera-default.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-camera-runtime"
@@ -127,12 +88,6 @@ build = "copy"
 dest = "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist"
 mode = "0644"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-passd-policy-aqua.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-passd-policy-aqua.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-boot-quiet"
 about = "receipt-backed boot storm policy for system and UID 501 jobs plus AC Power Nap; preserves Weather and widgets, restores prior policy when turned off or removed"
@@ -143,12 +98,6 @@ source = "tooling/userland/piano-boot-quiet.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-boot-quiet.sh"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-boot-quiet.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-boot-quiet.plist"
-mode = "0644"
 
 [[unit]]
 name = "pianousb-shell"
@@ -166,7 +115,7 @@ mode = "0755"
 [[unit.file]]
 source = "tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist"
 build = "copy"
-dest = "/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist"
+dest = "@startup/LaunchDaemons/com.unixnu.pianousb-shell.plist"
 mode = "0644"
 
 # TODO(macos-27.3-ga): remove this temporary workaround after upgrading to a newer macOS release.
@@ -180,12 +129,6 @@ source = "tooling/native/piano-lw-quiet/piano-lw-quiet.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-lw-quiet"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-lw-quiet.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-lw-quiet.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-usbnet-address"
@@ -204,12 +147,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-bootargs.sh"
 mode = "0644"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-usbnet-address.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-usbnet-address.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-data-concurrent"
 about = "the direct Data store switched to concurrent admission once per boot, after the mount and the store's state 2 (data-store-concurrent=2 keeps the mount serial: the path qualified by dab-r2/dab-w1 and the power cut; docs/data-store.md \"Concurrent mode at boot\"); nothing without machdep.piano_data_concurrent, on volatile Data or another store state; never switches back; disabled by removing PIANO_DATA_CONCURRENT_AT_BOOT from its plist"
@@ -220,12 +157,6 @@ source = "tooling/native/piano-data-concurrent/piano-data-concurrent.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-data-concurrent"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-data-concurrent.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-data-concurrent.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-policy-agent"
@@ -238,18 +169,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-policy-agent"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-policy-agent.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-policy-agent.plist"
-mode = "0644"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-slim-session.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-slim-session.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-battery-saver"
 about = "on battery (macOS's own power source, debounced 30 s): the console user's animated Aerial desktop becomes the still picture of piano-still-wallpaper, processes named in battery-saver/defer go to the background band; on external power all of it comes back; Spotlight is not touched any more (a volume's indexing flag is macOS's and the owner's; an earlier version's pause receipt is put back once; defaults audit A18); kill switch /private/var/db/piano-userland/battery-saver/off; never touches the CPU/GPU performance mode (docs/policy.md section 4.2)"
@@ -261,12 +180,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-battery-saver"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-battery-saver.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-battery-saver.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-spotlight-index"
 about = "the image's undo for Spotlight (docs/userland.md section 6c): once per boot launchctl enable clears the VM-era seed's disable of com.apple.metadata.mds, .index and .scan and loads them; the unit runs no mdutil -i (a volume's indexing flag is macOS's and the owner's; defaults audit A20) and becomes a one-shot migration once the seed stops disabling the indexers (B1); kill switch spotlight-index/off"
@@ -277,12 +190,6 @@ source = "tooling/userland/piano-spotlight-index.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-spotlight-index"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-spotlight-index.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-spotlight-index.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-spotlight-scope"
@@ -301,12 +208,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-spotlight-plist.pl"
 mode = "0644"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-spotlight-scope.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-spotlight-scope.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-desktop-ux"
 about = "the safe desktop-UX daemons and agents enabled and loaded (docs/userland.md section 6d): once per boot launchctl enable + bootstrap-if-present, each entry naming its launchd label and its plist file separately, for system's com.apple.GameController.gamecontrollerd and gui/501's com.apple.GamePolicyAgent, com.apple.WindowManager.agent (plist file com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (Game Mode, Stage Manager, Notification Center, Focus); none was ever disabled by our policy, they were simply unlaunched; a missing job file is skipped; kill switch desktop-ux/off"
@@ -318,12 +219,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-desktop-ux"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-desktop-ux.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-desktop-ux.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-swap-vm"
 about = "swap for the compressor (docs/swap.md): the APFS VM volume (role V, quota min(1.5 x hw.memsize, a tenth of the pool)) added to the macOS pool, the Data volume's container, once by install.sh's step or by the job; the job mounts it once a boot at /System/Volumes/VM so the kernel's own swap files (vm.swapfileprefix /System/Volumes/VM/swapfile) have a writable place; with no usable volume the fallback for the boot, vm.swapfileprefix=/private/var/vm/swapfile on Data; nothing on a volatile Data volume; ships on, no boot-argument switch; state piano-swap-vm/ under /private/var/db, result /private/var/run/piano-swap-vm.status"
@@ -334,12 +229,6 @@ source = "tooling/userland/piano-swap-vm"
 build = "copy"
 dest = "/usr/local/libexec/piano-swap-vm"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-swap-vm.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-swap-vm.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-rotated"
@@ -354,18 +243,6 @@ inputs = ["tooling/k27/build-piano-rotated.sh", "package/PianoAuto/*.[ch]", "pac
           "package/PianoSensors/*.[ch]", "package/PianoBacklight/*.h", "package/include/*.h"]
 dest = "/usr/local/libexec/piano-rotated"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-rotated.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-rotated.plist"
-mode = "0644"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-rotated-loginwindow.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-torch"
@@ -460,12 +337,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-pmset-defaults"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-pmset-defaults.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-pmset-defaults.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-keepawake"
 about = "no idle sleep while the tablet is worked on over USB (docs/userland.md section 6a): PreventUserIdleSystemSleep only on external power with the USB debug link up (PianoUsbNet's IOLinkStatus), nothing on battery or without the link; the cover, the power key and pmset sleepnow still sleep it; /private/var/piano/keepawake.force keeps the old caffeinate -dims behaviour, keepawake.display adds the display; retires the hand-installed com.unixnu.piano.keepawake job once, its plist copied to /private/var/db/piano-keepawake/legacy/"
@@ -480,12 +351,6 @@ frameworks = ["IOKit", "CoreFoundation"]
 dest = "/usr/local/libexec/piano-keepawake"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-keepawake.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-keepawake.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-power-settings"
 about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), cover close on power (display off | sleep), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _lid_sleep_ac / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so the pane and PianoMonitor read it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
@@ -499,12 +364,6 @@ arch = "arm64"
 frameworks = ["IOKit", "CoreFoundation"]
 dest = "/usr/local/libexec/piano-power-settings"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-power-settings.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-power-settings.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-tablet-settings-pane"
@@ -641,29 +500,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-keyboard-type"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-keyboard-type.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-keyboard-type.plist"
-mode = "0644"
-
-[[unit]]
-name = "piano-login-front"
-about = "once at login, the Finder brought to the front: on the owner's Data the session could start with AccessibilityUIServer frontmost, which keeps the menu bar off the screen (2026-11-13)"
-default_on = true
-
-[[unit.file]]
-source = "tooling/userland/piano-login-front/piano-login-front.sh"
-build = "copy"
-dest = "/usr/local/libexec/piano-login-front"
-mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-login-front.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-login-front.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-still-wallpaper"
 about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): writes absent wallpaper choices and replaces our earlier UniXNU Still/generated choices; an Aerial desktop or login-picture choice is replaced ONCE per account (stamp in /private/var/piano/still-wallpaper-aerial-migrated, WallpaperAerialsExtension crashes), an Aerial picked again later is kept; other user pictures are never touched; no software video decode"
@@ -702,29 +538,6 @@ dest = "/usr/local/share/piano/wallpaper/Index.plist"
 mode = "0644"
 trust = false
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist"
-mode = "0644"
-
-[[unit]]
-name = "piano-aerial-idle-still"
-about = "at first Aqua login, use the stock Golden Gate JPEG for idle and login while preserving the desktop choice and a per-user rollback copy"
-default_on = true
-
-[[unit.file]]
-source = "tooling/userland/aerial-idle-still/piano-aerial-idle-still.sh"
-build = "copy"
-dest = "/usr/local/libexec/piano-aerial-idle-still"
-mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-aerial-idle-still.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-aerial-idle-still.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-wifi-controls"
 about = "hands the protected boot-ON radio to ordinary desktop menu policy after stable console login, published AirPort state and raw ON; no power or location-policy override"
@@ -737,12 +550,6 @@ arch = "arm64"
 frameworks = ["CoreFoundation", "SystemConfiguration"]
 dest = "/usr/local/libexec/piano-wifi-controls"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-wifi-controls.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-wifi-controls.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-brightness-sync"
@@ -758,12 +565,6 @@ cflags = ["-fobjc-arc"]
 frameworks = ["Foundation", "IOKit"]
 dest = "/usr/local/libexec/piano-brightness-sync"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-brightness-sync.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-brightness-sync.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-osk"
@@ -799,18 +600,6 @@ build = "copy"
 dest = "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-osk-watch.plist"
 mode = "0644"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-osk-watch-aqua.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-osk-watch-aqua.plist"
-mode = "0644"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist"
-build = "copy"
-dest = "@startup/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-osk-first-boot"
 about = "Attempt the login-window Accessibility Keyboard feature once as root. Record verified success or an unavailable feature. The Aqua watcher uses the first cover decision to provision user preferences."
@@ -821,12 +610,6 @@ source = "tooling/native/piano-osk/piano-osk-first-boot.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-osk-first-boot"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-osk-first-boot.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-osk-first-boot.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-wifi-supplicant"
@@ -839,12 +622,6 @@ build = "cc"
 arch = "arm64"
 dest = "/usr/local/libexec/piano-wifi-supplicant"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-login-readiness"
@@ -888,12 +665,6 @@ arch = "arm64"
 dest = "/usr/local/libexec/piano-wifi-join"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-wifi-join.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-wifi-join.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-airportd-kick"
 about = "waits for airportd to adopt PianoWifi80211 on native Wi-Fi boots; kicks the daemon only if adoption stalls, then starts the Wi-Fi helper"
@@ -904,12 +675,6 @@ source = "tooling/userland/piano-airportd-kick/piano-airportd-kick.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-airportd-kick"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-airportd-kick.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-airportd-kick.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-wifi"
@@ -978,12 +743,6 @@ source = "tooling/userland/login-items/piano-first-login.sh"
 dest = "/usr/local/libexec/piano-first-login"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-first-login.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-first-login.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-airplay-420"
 about = "the AirPlay 4:2:0 preferences merged with defaults at boot into /Library/Preferences/com.apple.airplay, each of the three keys set to false unless already false, other keys kept. The SM8750 Qualcomm Iris VPU supports 4:2:0 only and rejects 4-tile 4:4:4 HEVC ('444f') with -12910 (kVTVideoDecoderUnsupportedDataFormatErr). The keys receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices make AirPlay IN/OUT negotiate 4:2:0 without binary patches"
@@ -994,12 +753,6 @@ source = "tooling/userland/piano-airplay-420.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-airplay-420"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-airplay-420.plist"
-build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-airplay-420.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-iconcache-sync"
@@ -1012,8 +765,29 @@ build = "copy"
 dest = "/usr/local/libexec/piano-iconcache-sync"
 mode = "0755"
 
+
+# Every startup task is a child of these two launchd jobs (docs/startup-jobs.md). A new task is one row of tasks.h and its program's unit.
+[[unit]]
+name = "piano-helper"
+about = "Piano's one system service (com.unixnu.piano-system) and one session helper (com.unixnu.piano-session: the desktop and the login window); both run PianoHelper, which starts, restarts and stops the tasks of startup-jobs/tasks.h, each as its own child"
+default_on = true
+
 [[unit.file]]
-source = "tooling/userland/startup-jobs/LaunchDaemons/com.unixnu.piano-iconcache-sync.plist"
+source = "tooling/userland/startup-jobs/PianoHelper.c"
+inputs = ["tooling/userland/startup-jobs/tasks.h", "tooling/userland/startup-jobs/relay.h"]
+build = "cc"
+arch = "arm64"
+dest = "/usr/local/libexec/PianoHelper"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/userland/startup-jobs/com.unixnu.piano-system.plist"
 build = "copy"
-dest = "@startup/LaunchDaemons/com.unixnu.piano-iconcache-sync.plist"
+dest = "@startup/LaunchDaemons/com.unixnu.piano-system.plist"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/userland/startup-jobs/com.unixnu.piano-session.plist"
+build = "copy"
+dest = "@startup/LaunchAgents/com.unixnu.piano-session.plist"
 mode = "0644"

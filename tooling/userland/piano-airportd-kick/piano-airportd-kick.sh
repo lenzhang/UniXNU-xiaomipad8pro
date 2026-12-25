@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Normal launchd/IOKit discovery gets the first opportunity to adopt the
 # interface. Start a missing daemon or restart one that failed to adopt it.
-# The CoreWLAN job starts only after the current PID has read the driver.
+# The boot join (piano-wifi-join) starts only after the current PID has read the driver.
 say() {
   /usr/bin/logger -t piano-airportd-kick "$*"
   echo "piano-airportd-kick: $(/bin/date +%T) $*" > /dev/console 2> /dev/null
@@ -86,16 +86,7 @@ if ! printf '%s\n' "$boot" > "$receipt" || ! /bin/mv -f "$receipt" "$marker"; th
   exit 1
 fi
 say "PianoWifiAirportdKickV1 complete mode=$mode pid=$pid"
-# On first provisioning, the staged job may still be getting registered.
-# kickstart without -k will never interrupt an already running fallback.
-i=0
-while [ "$i" -lt 30 ]; do
-  if /bin/launchctl kickstart system/com.unixnu.piano-wifi-join >/dev/null 2>&1; then
-    say "PianoWifiAirportdKickV1 helper=started"
-    exit 0
-  fi
-  sleep 1
-  i=$((i + 1))
-done
-say "PianoWifiAirportdKickV1 helper=unavailable"
-exit 1
+# The boot join (docs/drivers/wifi.md section 13.2) runs once, after this adoption: this process becomes it. The marker above
+# keeps a restart from joining twice.
+say "PianoWifiAirportdKickV1 helper=started"
+exec /usr/local/libexec/piano-wifi-join >> /private/var/log/piano-wifi-join.log 2>&1

@@ -15,7 +15,9 @@
 //                                                                            differs: on = the 80 % hold, the adapter powering the
 //                                                                            system (resume at 75); off = charge to 100 % (the default;
 //                                                                            a boot default never costs a transaction)
-// A root LaunchDaemon (com.unixnu.piano-power-settings: RunAtLoad, KeepAlive; Mach service com.unixnu.piano.power-settings):
+// A root task of Piano's system service (com.unixnu.piano-power-settings in tooling/userland/startup-jobs/tasks.h: started at boot,
+// always restarted). launchd gives the Mach service com.unixnu.piano.power-settings to the service itself, which passes the requests on
+// (tooling/userland/startup-jobs/relay.h):
 //   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
 //      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the three sysctls PianoPolicy
 //      owns and PianoBacklight's automatic mode (only when they differ). A missing plist means
@@ -710,12 +712,11 @@ static void fill_state(xpc_object_t reply)
   xpc_dictionary_set_int64(reply, "bootflag", bootflag);
 }
 
-static void handle(xpc_connection_t peer, xpc_object_t msg)
+static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
 {
   if (xpc_get_type(msg) != XPC_TYPE_DICTIONARY) return;
   xpc_object_t reply = xpc_dictionary_create_reply(msg);
   if (!reply) return;
-  const uid_t euid = xpc_connection_get_euid(peer);
   enum ps_request_status st;
   struct ps_request r = {PS_OP_NONE, -1, -1};
   if (!ps_peer_allowed(euid, euid == 0 ? 1 : is_admin(euid))) {
@@ -776,17 +777,51 @@ static void handle(xpc_connection_t peer, xpc_object_t msg)
   xpc_connection_send_message(peer, reply);
 }
 
+#ifdef PIANO_PS_HOST_TEST
+// The host tests run this program as a launchd job of its own: it holds the Mach service itself.
 static void serve_xpc(void)
 {
   xpc_connection_t listener = xpc_connection_create_mach_service(gService, gQ, XPC_CONNECTION_MACH_SERVICE_LISTENER);
   xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
     if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
     xpc_connection_set_target_queue((xpc_connection_t)peer, gQ);
-    xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t msg) { handle((xpc_connection_t)peer, msg); });
+    xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t msg) {
+      handle((xpc_connection_t)peer, msg, xpc_connection_get_euid((xpc_connection_t)peer));
+    });
     xpc_connection_resume((xpc_connection_t)peer);
   });
   xpc_connection_resume(listener);
 }
+#else
+// Hand the system service an endpoint of ours: it passes every request on with the sender's uid ("peer-euid"). Only the service has
+// the endpoint. A restarted service starts this program again, so one registration per run is enough.
+static void serve_xpc(void)
+{
+  xpc_connection_t listener = xpc_connection_create(NULL, gQ);
+  xpc_connection_set_event_handler(listener, ^(xpc_object_t peer) {
+    if (xpc_get_type(peer) != XPC_TYPE_CONNECTION) return;
+    xpc_connection_set_target_queue((xpc_connection_t)peer, gQ);
+    xpc_connection_set_event_handler((xpc_connection_t)peer, ^(xpc_object_t msg) {
+      if (xpc_get_type(msg) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_value(msg, "peer-euid"))
+        handle((xpc_connection_t)peer, msg, (uid_t)xpc_dictionary_get_uint64(msg, "peer-euid"));
+    });
+    xpc_connection_resume((xpc_connection_t)peer);
+  });
+  xpc_connection_resume(listener);
+  xpc_connection_t service = xpc_connection_create_mach_service(gService, gQ, 0);
+  xpc_connection_set_event_handler(service, ^(xpc_object_t event) {
+    if (event == XPC_ERROR_CONNECTION_INVALID) say("the system service does not answer: no settings requests in this run");
+  });
+  xpc_connection_resume(service);
+  xpc_object_t hello = xpc_dictionary_create(NULL, NULL, 0);
+  xpc_object_t endpoint = (xpc_object_t)xpc_endpoint_create(listener);
+  xpc_dictionary_set_string(hello, "op", "serve");
+  xpc_dictionary_set_value(hello, "endpoint", endpoint);
+  xpc_connection_send_message(service, hello);
+  xpc_release(endpoint);
+  xpc_release(hello);
+}
+#endif
 
 // -------------------------------------------------------------------------------------------------------------- command line
 static void print_settings(const struct ps_settings *s)
