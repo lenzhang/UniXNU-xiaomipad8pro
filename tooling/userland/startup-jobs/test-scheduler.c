@@ -101,6 +101,72 @@ static void paths(const char *root)
     close(queue);
 }
 
+// One run of a one-shot under a helper, as supervise() does it: false when it already finished in this boot.
+static bool begin(int directory, const struct Task *task, struct Child *child)
+{
+    *child = (struct Child){0};
+    refresh(task, child, true, uptime());
+    if (already_finished(directory, "boot", task, child))
+        return false;
+    child->ran = child->executable;
+    assert(spawn_task(task, &child->pid) == 0);
+    return true;
+}
+
+static void end(int directory, const struct Task *task, struct Child *child)
+{
+    for (int i = 0; child->pid && i < 1000; i++) {
+        reap(directory, "boot", task, child, false);
+        usleep(5000);
+    }
+    assert(!child->pid);
+}
+
+static void once(const char *root)
+{
+    char program[PATH_MAX], started[PATH_MAX], pass[PATH_MAX], next[PATH_MAX];
+    assert(snprintf(program, sizeof(program), "%s/program", root) < (int)sizeof(program));
+    assert(snprintf(started, sizeof(started), "%s/started", root) < (int)sizeof(started));
+    assert(snprintf(pass, sizeof(pass), "%s/pass", root) < (int)sizeof(pass));
+    assert(snprintf(next, sizeof(next), "%s/next", root) < (int)sizeof(next));
+    create(program);
+    int directory = open(root, O_RDONLY | O_DIRECTORY);
+    assert(directory >= 0);
+    // Waits for the file "pass"; ends with status 3, which is an end too.
+    const char *const argv[] = {"/bin/sh", "-c", ": > \"$0\"; while [ ! -e \"$1\" ]; do sleep 0.02; done; exit 3", started, pass, NULL};
+    const struct Task task = {.label = "once", .argv = argv, .flags = AT_LOAD | ONLY_ONCE, .payload = program};
+    struct Child child;
+
+    // The helper dies in the middle and launchd ends its process group.
+    pid_t helper = fork();
+    assert(helper >= 0);
+    if (!helper) {
+        setpgid(0, 0);
+        begin(directory, &task, &child);
+        end(directory, &task, &child);
+        _exit(0);
+    }
+    for (int i = 0; access(started, F_OK) && i < 1000; i++)
+        usleep(5000);
+    assert(!access(started, F_OK) && kill(-helper, SIGKILL) == 0 && waitpid(helper, NULL, 0) == helper);
+
+    // The next helper runs it again. Stopped by the helper: not finished either.
+    assert(begin(directory, &task, &child));
+    stop_child(&task, &child, uptime());
+    end(directory, &task, &child);
+    assert(begin(directory, &task, &child));
+    // It ends by itself after its program was replaced: that finishes the program that ran, not the new one.
+    create(next);
+    assert(rename(next, program) == 0);
+    assert(stat(program, &child.executable) == 0);
+    create(pass);
+    end(directory, &task, &child);
+    assert(begin(directory, &task, &child));
+    end(directory, &task, &child);
+    assert(!begin(directory, &task, &child));
+    close(directory);
+}
+
 int main(int argc, char *argv[])
 {
     assert(argc >= 2);
@@ -110,6 +176,8 @@ int main(int argc, char *argv[])
         retry();
     else if (!strcmp(argv[1], "paths") && argc == 3)
         paths(argv[2]);
+    else if (!strcmp(argv[1], "once") && argc == 3)
+        once(argv[2]);
     else
         return EX_USAGE;
     return 0;

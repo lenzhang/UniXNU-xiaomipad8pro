@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import importlib.util
 import json
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -265,6 +266,36 @@ int main(int argc, char **argv) {{
         root = self.tmp / 'watched'
         root.mkdir()
         subprocess.run([self.scheduler, 'paths', root], check=True, timeout=10)
+
+    def test_a_one_shot_is_finished_when_it_ended_by_itself(self):
+        root = self.tmp / 'once'
+        root.mkdir()
+        subprocess.run([self.scheduler, 'once', root], check=True, timeout=20)
+
+    def test_a_helper_killed_in_a_one_shot_runs_it_again(self):
+        """What launchd does with a helper that died: SIGKILL to its process group, then a new helper."""
+        log, go = self.tmp / 'cut-off/calls', self.tmp / 'cut-off-go'
+        install = fixtures.write(self.tmp / 'cut-off-install', f'#!/bin/sh\necho start >> "{log}"\n'
+                                 f'while [ ! -e "{go}" ]; do sleep 0.02; done\necho end >> "{log}"\n', 0o755)
+        short = fixtures.write(self.tmp / 'cut-off-short', f'#!/bin/sh\necho short >> "{log}"\n', 0o755)
+        _, program = self.runtime('cut-off', [('install', 'AT_LOAD | BOOT_ONLY', 10, 0, [install]), ('short', 'AT_LOAD | ONLY_ONCE', 10, 0, [short])])
+        state = self.tmp / 'cut-off/state/com.unixnu.test.short'
+        with subprocess.Popen([program, 'session'], start_new_session=True) as proc:
+            self.await_lines(log, {'start': 1, 'short': 1})
+            for _ in range(200):
+                if state.exists() and state.stat().st_size:
+                    break
+                time.sleep(0.02)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        go.touch()
+        for _ in range(2):   # the second helper completes it, the third has nothing left to do
+            with subprocess.Popen([program, 'session'], start_new_session=True) as proc:
+                self.await_lines(log, {'start': 2, 'end': 1})
+                time.sleep(0.4)
+                proc.terminate()
+                self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertCountEqual(log.read_text().split(), ['start', 'short', 'start', 'end'])
 
     def test_power_settings_relay(self):
         program = self.tmp / 'relay'

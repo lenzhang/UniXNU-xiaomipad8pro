@@ -61,6 +61,7 @@ struct Child {
     bool queued;
     bool available;
     struct stat executable;
+    struct stat ran;      // the program the running child was started from
 };
 
 #include "tasks.h"
@@ -307,8 +308,8 @@ static int read_migrated(enum Scope scope, uid_t uid, bool disabled[COUNT(tasks)
     return result;
 }
 
-// A one-shot remains consumed for its boot or Aqua audit session when the
-// supervisor restarts. An explicit install refresh may run a changed payload.
+// A one-shot that finished stays finished for its boot or Aqua audit session when the helper restarts; one that was cut off runs
+// again. An explicit install refresh may run a changed payload.
 static int session_directory(enum Scope scope, char *identity, size_t capacity)
 {
     size_t size = capacity;
@@ -342,18 +343,17 @@ static int session_directory(enum Scope scope, char *identity, size_t capacity)
     return fd;
 }
 
-static void launch_key(char key[128], const char *session, const struct Task *task, const struct Child *child)
+static void launch_key(char key[128], const char *session, const struct Task *task, const struct stat *exe)
 {
     if (task->flags & BOOT_ONLY) {
         strlcpy(key, session, 128);
         return;
     }
-    const struct stat *exe = &child->executable;
     snprintf(key, 128, "%s:%llu:%lld:%ld", session, (unsigned long long)exe->st_ino,
              (long long)exe->st_mtimespec.tv_sec, exe->st_mtimespec.tv_nsec);
 }
 
-static bool already_started(int directory, const char *session, const struct Task *task, const struct Child *child)
+static bool already_finished(int directory, const char *session, const struct Task *task, const struct Child *child)
 {
     if (directory < 0)
         return false;
@@ -361,27 +361,32 @@ static bool already_started(int directory, const char *session, const struct Tas
     if (fd < 0)
         return false;
     char key[128], buffer[128];
-    launch_key(key, session, task, child);
+    launch_key(key, session, task, &child->executable);
     ssize_t size = read(fd, buffer, sizeof(buffer));
     close(fd);
     return size == (ssize_t)strlen(key) && !memcmp(buffer, key, (size_t)size);
 }
 
-static void mark_started(int directory, const char *session, const struct Task *task, const struct Child *child)
+static void mark_finished(int directory, const char *session, const struct Task *task, const struct Child *child)
 {
     if (directory < 0)
         return;
     int fd = openat(directory, task->label, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     char key[128];
-    launch_key(key, session, task, child);
+    launch_key(key, session, task, &child->ran);
     ssize_t size = fd < 0 ? -1 : write(fd, key, strlen(key));
     if (size != (ssize_t)strlen(key))
-        task_log(task, LOG_WARNING, "could not record session launch, errno", errno);
+        task_log(task, LOG_WARNING, "could not record that it finished, errno", errno);
     if (fd >= 0)
         close(fd);
 }
 
-static void reap(const struct Task *task, struct Child *child, bool stopping)
+static bool run_once(const struct Task *task)
+{
+    return (task->flags & AT_LOAD) && !(task->flags & (ALWAYS | ON_FAILURE));
+}
+
+static void reap(int directory, const char *session, const struct Task *task, struct Child *child, bool stopping)
 {
     if (!child->pid)
         return;
@@ -392,6 +397,8 @@ static void reap(const struct Task *task, struct Child *child, bool stopping)
     task_log(task, failed && !stopping ? LOG_WARNING : LOG_INFO,
              WIFEXITED(status) ? "exited" : "terminated by signal",
              WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
+    if (run_once(task) && WIFEXITED(status) && !child->kill_at)   // it ended by itself: neither this helper nor a signal cut it off
+        mark_finished(directory, session, task, child);
     finished(task, child, failed);
 }
 
@@ -422,11 +429,6 @@ static void refresh(const struct Task *task, struct Child *child, bool initializ
         child->pending = (task->flags & AT_LOAD) != 0;
         child->eligible = 0;
     }
-}
-
-static bool run_once(const struct Task *task)
-{
-    return (task->flags & AT_LOAD) && !(task->flags & (ALWAYS | ON_FAILURE));
 }
 
 static int supervise(enum Scope scope)
@@ -473,7 +475,7 @@ static int supervise(enum Scope scope)
         enabled[i] = true;
         refresh(task, &children[i], true, now);
         children[i].pending = (task->flags & AT_LOAD) &&
-            (!run_once(task) || !already_started(directory, session, task, &children[i]));
+            (!run_once(task) || !already_finished(directory, session, task, &children[i]));
         if (task->flags & RELAY)
             relay_start();
         watches[i].fd = -1;
@@ -495,7 +497,7 @@ static int supervise(enum Scope scope)
                 continue;
             const struct Task *task = &tasks[i];
             struct Child *child = &children[i];
-            reap(task, child, stopping);
+            reap(directory, session, task, child, stopping);
             if (child->pid && child->kill_at && now >= child->kill_at) {
                 task_log(task, LOG_WARNING, "did not stop in time, killed pid", child->pid);
                 kill(child->pid, SIGKILL);
@@ -505,13 +507,12 @@ static int supervise(enum Scope scope)
                 child->queued = queue_nonempty(task->path);
             if (!stopping && child->available && next_start(child) <= now) {
                 started(task, child, now);
+                child->ran = child->executable;
                 int rc = spawn_task(task, &child->pid);
                 if (rc) {
                     task_log(task, LOG_ERR, "spawn error", rc);
                     finished(task, child, true);
                 } else {
-                    if (run_once(task))
-                        mark_started(directory, session, task, child);
                     task_log(task, LOG_INFO, "started pid", child->pid);
                 }
             }
