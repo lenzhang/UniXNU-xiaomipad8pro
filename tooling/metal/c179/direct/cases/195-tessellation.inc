@@ -454,6 +454,59 @@ static void dm195(id<MTLDevice> device, char** argv)
         }
     }
 
+    // Two passes over one target that become one GPU pass: each draw keeps the views, the slices, the viewports and the
+    // patch state of its own encoder, and an ordinary draw at either side of the seam has none of them.
+    {
+        auto* desc = descriptor(@"patch_amplified_vs", @"amp_id_fs");
+        desc.maxVertexAmplificationCount = 2;
+        auto amplified = create(desc);
+        auto* layers = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+        layers.textureType = MTLTextureType2DArray;
+        layers.arrayLength = 2;
+        layers.storageMode = MTLStorageModePrivate;
+        layers.usage = MTLTextureUsageRenderTarget;
+        auto layered = [device newTextureWithDescriptor:layers];
+        const std::array<MTLViewport, 2> ports{{{0, 0, 32, 64, 0, 1}, {16, 0, 48, 64, 0, 1}}};
+        const std::array<std::array<MTLVertexAmplificationViewMapping, 2>, 2> mappings{{{{{0, 0}, {1, 1}}}, {{{1, 0}, {0, 1}}}}};
+        const size_t start = dm05Fixture::readTrace().size();
+        const auto before = readStats();
+        @autoreleasepool {
+            auto commands = [queue commandBuffer];
+            for (const bool later : {false, true}) {
+                auto* pass = makePass();
+                pass.colorAttachments[0].texture = layered;
+                pass.colorAttachments[0].loadAction = later ? MTLLoadActionLoad : MTLLoadActionClear;
+                pass.renderTargetArrayLength = 2;
+                auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                [encoder setViewports:ports.data() count:2];
+                const auto ordinary = [&] {
+                    bind(encoder, plainPipeline);
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                };
+                if (later)
+                    ordinary();
+                bind(encoder, amplified);
+                [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+                [encoder setVertexAmplificationCount:2 viewMappings:mappings[later].data()];
+                [encoder drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0
+                       instanceCount:1 baseInstance:0];
+                [encoder endEncoding];
+            }
+            finish(commands);
+        }
+        require(readStats().renders - before.renders == 1, "dm195 two passes of amplified patches over one target are one GPU pass");
+        const auto seen = draws(start);
+        require(seen.size() == 5, "dm195 the draws of both passes");
+        const std::array<int, 5> view{0, 1, -1, 0, 1}, port{0, 1, 0, 1, 0};
+        for (size_t i = 0; i < seen.size(); ++i) {
+            require(std::bit_cast<float>(seen[i].regs.at(REG_A8XX_GRAS_CL_VIEWPORT(0))) == float(ports[port[i]].originX + ports[port[i]].width / 2),
+                    "dm195 a joined draw's viewport");
+            require(patches(seen[i]) == (view[i] >= 0) && bool(seen[i].subdraw) == (view[i] >= 0), "dm195 a joined draw's patch state");
+            require(view[i] < 0 || (seen[i].domain.size() > GFX_AMP_LAYER && seen[i].domain[GFX_AMP_INDEX] == uint32_t(view[i]) &&
+                                    (seen[i].domain[GFX_AMP_LAYER] & 0xffff) == uint32_t(view[i])), "dm195 a joined draw's id and slice");
+        }
+    }
+
     // A count of one takes its mapping too, in every kind of draw, if the pipeline's maximum is above one (M5 Pro,
     // measured); a pipeline whose maximum is one ignores it. The slice needs a shader that reads the draw's word. A
     // count of one without offsets is an ordinary draw.
