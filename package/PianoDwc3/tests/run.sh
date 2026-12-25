@@ -4,7 +4,8 @@
 # SMMU planner against an SMMU model, the input port's command parser and its reports against PianoKeyboard's HID descriptors, the
 # USB thread's wait tiers and the interrupt handler's decision (UsbIdle.h), the system sleep's steps and the QSCRATCH guard (UsbSleep.h),
 # the controller hand-off's decisions (UsbHandoff.h), the cold start against a model of the USB hardware (UsbCold.h), the console's
-# reader of the kernel log ring against racing writers (LogCursor.h), the USB-C presence word and its follower (UsbcPresence.h), the cacheable DMA pipeline and composite endpoint traffic across resets and handoffs.
+# reader of the kernel log ring against racing writers (LogCursor.h), the USB-C presence word and its follower (UsbcPresence.h), the cacheable DMA pipeline and composite endpoint traffic across resets and handoffs,
+# and the USB thread's own event service with a working and with a dead interrupt route.
 #   package/PianoDwc3/tests/run.sh [v]     v: print the gadget core's notes (the event trace) and the cold start's lines
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
@@ -16,3 +17,4 @@ for t in usb_gadget_host ncm_host smmu_stream_host hid_input_host usb_idle_host 
 done
 python3 "$P/tests/test_piano_usbnet_tx.py"
 python3 "$P/tests/test_log_wake.py"
+python3 "$P/tests/test_completion_loop.py"
