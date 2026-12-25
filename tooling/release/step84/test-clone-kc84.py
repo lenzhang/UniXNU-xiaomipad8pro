@@ -93,7 +93,9 @@ def main():
             probes = ['tooling/k27/probe.sh', 'tooling/k27/probe-symbols.py', 'tooling/k27/build-native-ufs.sh',
                       'tooling/k27/build-native-gop-display.sh', 'tooling/k27/build-native-piano-dp.sh',
                       'tooling/k27/build-native-piano-torch.sh', 'tooling/k27/build-native-piano-usbhost.sh',
-                      'tooling/k273/prepare-k27-tree.sh']
+                      'tooling/k273/prepare-k27-tree.sh', 'tooling/k27/build-native-piano-sensors.sh',
+                      'tooling/k27/build-native-piano-wifi.sh', 'tooling/k27/check-driver-memory.py',
+                      'tooling/k27/check-mipps-packaging.sh', 'tooling/k27/k27_tree.py', 'tooling/k27/prepare-kext-sdk.py']
             merged = commit(repo, {name: 'x\n' for name in probes}, 'build probes')
             assert set(probes) <= set(clone.check_diff(repo, merged))
             pattern = clone.transformed(OLD_PATTERN)
