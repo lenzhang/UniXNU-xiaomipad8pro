@@ -7,6 +7,8 @@
 // texture uses the companion; ordinary render passes (video_codec.metal) in the same command buffer decode the
 // memory into it before that encoder and encode it back after an encoder that wrote it. Nothing waits on the CPU.
 // Sampling an 8-bit two-plane 4:2:0 surface, or an XR texture, in a draw needs no companion.
+// A shader-writable A8 plane in a buffer that ends at its last texel has one too (directTightPlane); copies of its
+// rows, in the same places, keep the two equal.
 
 #include "kernels/video_codec.hpp"
 
@@ -29,8 +31,11 @@ static std::optional<tex::VideoCodec> directCodec(NAMDirectTexture* texture)
 }
 
 // A coded texture whose texels no shader reads in place, except a two-plane surface in a draw (directSampledInPlace).
+static bool directTightPlane(NAMDirectTexture* texture);
 static bool directReadsCompanion(NAMDirectTexture* texture)
 {
+    if (directTightPlane(texture))
+        return true;
     return directCodec(texture) && tex::format_info(texture->layout->spec().format).numeric != tex::Numeric::XR;
 }
 
@@ -278,10 +283,90 @@ static void directEncode(NAMDirectCommandBuffer* commands, NAMDirectTexture* tex
     }
 }
 
+static bool directShaderWritesCoded(NAMDirectTexture* texture)
+{
+    return texture.descriptor.usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly);
+}
+
+// An A8 texture that shaders may write, in a buffer without the padding of its last row. Metal makes one over
+// offset + (height - 1) * bytesPerRow + width bytes (its validation: "Length required by texture offset, bytes per
+// row, height and array length"), but the texture unit takes whole rows of an A8 plane: no shader may address it.
+static bool directTightPlane(NAMDirectTexture* texture)
+{
+    if (!texture || !texture->layout || !texture->backing || !texture.buffer || !directShaderWritesCoded(texture) ||
+        texture->layout->spec().format != tex::Format::a8_unorm)
+        return false;
+    return std::min<uint64_t>(texture.buffer.length, render::unwrap(texture->backing.get()).size()) < texture->layout->size_bytes();
+}
+
+// The root texture's companion; a view's is a view of it.
+static NAMDirectCompanion* directTightCompanion(NAMDirectTexture* texture)
+{
+    NAMDirectTexture* root = texture->_rootTexture ?: texture;
+    @synchronized(root) {
+        if (texture->_companion)
+            return texture->_companion;
+        if (!root->_companion) {
+            auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:root.pixelFormat width:root.width
+                                                                           height:root.height mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+            desc.storageMode = MTLStorageModePrivate;
+            auto* companion = [NAMDirectCompanion new];
+            companion->image = (NAMDirectTexture*)[root.device newTextureWithDescriptor:desc];
+            if (!companion->image)
+                throw std::runtime_error("Direct companion image allocation failed");
+            root->_companion = companion;
+        }
+        auto* companion = [NAMDirectCompanion new];
+        companion->image = companion->sampled = root->_companion->image;
+        if (texture->layout->swizzle() != tex::identity_swizzle || texture.pixelFormat != root.pixelFormat ||
+            texture.textureType != MTLTextureType2D)
+            companion->sampled = (NAMDirectTexture*)[companion->image newTextureViewWithPixelFormat:texture.pixelFormat
+                textureType:texture.textureType levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:texture.swizzle];
+        if (!companion->sampled)
+            throw std::runtime_error("Direct companion view creation failed");
+        return texture->_companion = companion;
+    }
+}
+
+// Copies the rows a tight plane has, never the padding behind its last one.
+static void directCopyTightPlane(NAMDirectCommandBuffer* commands, NAMDirectTexture* root, bool back)
+{
+    [commands recordConversions:^{
+        auto* image = root->_companion->image;
+        auto encoder = [commands blitCommandEncoder];
+        const auto size = MTLSizeMake(root.width, root.height, 1);
+        const auto bytes = root.bufferBytesPerRow * (root.height - 1) + root.width;
+        if (back)
+            [encoder copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:{} sourceSize:size toBuffer:root.buffer
+                   destinationOffset:root.bufferOffset destinationBytesPerRow:root.bufferBytesPerRow destinationBytesPerImage:bytes];
+        else
+            [encoder copyFromBuffer:root.buffer sourceOffset:root.bufferOffset sourceBytesPerRow:root.bufferBytesPerRow
+                sourceBytesPerImage:bytes sourceSize:size toTexture:image destinationSlice:0 destinationLevel:0 destinationOrigin:{}];
+        [encoder endEncoding];
+    }];
+}
+
+static NAMDirectTexture* directTightTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
+{
+    NAMDirectTexture* root = texture->_rootTexture ?: texture;
+    auto* companion = directTightCompanion(texture);
+    auto found = std::ranges::find_if(encoder->_conversions, [&](const auto& item) { return item.texture == root; });
+    if (found == encoder->_conversions.end()) {
+        directCopyTightPlane(encoder.commandBuffer, root, false);
+        encoder->_conversions.push_back({root, 0, 1, 0, 1, false});
+        found = encoder->_conversions.end() - 1;
+    }
+    found->write = found->write || writes;
+    return companion->sampled;
+}
+
 // What a shader of `encoder` binds for `texture`. `writes`: the shader may store to it (XR formats; a store to
 // a video format has no effect on Apple's device either). Decodes once per encoder.
 static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
 {
+    if (directTightPlane(texture))
+        return directTightTexture(encoder, texture, writes);
     const auto codec = directCodec(texture);
     if (!codec)
         return texture;
@@ -298,11 +383,6 @@ static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirec
     return companion->sampled;
 }
 
-static bool directShaderWritesCoded(NAMDirectTexture* texture)
-{
-    return texture.descriptor.usage & (MTLTextureUsageShaderWrite | kDirectTextureUsageBlockWritesOnly);
-}
-
 // A draw samples XR texels and 8-bit two-plane 4:2:0 surfaces in place (gfx_texture_classes).
 static bool directSampledInPlace(NAMDirectTexture* texture)
 {
@@ -317,6 +397,8 @@ static bool directSampledInPlace(NAMDirectTexture* texture)
 
 static NAMDirectTexture* directDrawTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture)
 {
+    if (directTightPlane(texture))
+        return directTightTexture(encoder, texture, true);
     return !directCodec(texture) || directSampledInPlace(texture) ? texture
         : directShaderTexture(encoder, texture, directShaderWritesCoded(texture));
 }
@@ -325,7 +407,7 @@ static NAMDirectTexture* directDrawTexture(NAMDirectEncoder* encoder, NAMDirectT
 static NAMDirectTexture* directKernelTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture, bool writes)
 {
     const auto codec = directCodec(texture);
-    writes = writes && codec && directShaderWritesCoded(texture);
+    writes = writes && (codec || directTightPlane(texture)) && directShaderWritesCoded(texture);
     return directReadsCompanion(texture) || writes ? directShaderTexture(encoder, texture, writes) : texture;
 }
 
@@ -338,7 +420,10 @@ static void directFinishConversions(NAMDirectEncoder* encoder)
             if (item.resolve && item.write)
                 directDepthResolve(encoder.commandBuffer, item);
         for (const auto& item : conversions)
-            for (NSUInteger level = item.level; item.write && !item.resolve && level < item.level + item.levels; ++level)
+            if (item.write && !item.resolve && !directCodec(item.texture))
+                directCopyTightPlane(encoder.commandBuffer, item.texture, true);
+        for (const auto& item : conversions)
+            for (NSUInteger level = item.level; item.write && !item.resolve && directCodec(item.texture) && level < item.level + item.levels; ++level)
                 for (NSUInteger slice = item.slice; slice < std::min(item.slice + item.slices, directCodedSlices(item.texture, level)); ++slice)
                     directEncode(encoder.commandBuffer, item.texture, *directCodec(item.texture), level, slice);
     } catch (const std::exception& error) {
