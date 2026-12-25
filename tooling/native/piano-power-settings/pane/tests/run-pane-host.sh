@@ -12,7 +12,8 @@ fail() { echo "FAIL: $*"; exit 1; }
 flags=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all)
 
 echo '1. model'
-xcrun clang -std=c11 "${flags[@]}" pane_model_host.c -o "$out/model" && "$out/model"
+xcrun clang -std=c11 "${flags[@]}" pane_model_host.c -o "$out/model"
+"$out/model"
 
 echo '2. view'
 xcrun clang -fobjc-arc "${flags[@]}" -I.. pane_view_host.m ../PianoSettingsController.m -framework Cocoa -o "$out/view"

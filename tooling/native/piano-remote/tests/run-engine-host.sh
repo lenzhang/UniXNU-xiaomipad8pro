@@ -28,8 +28,11 @@ run_with_timeout() {                             # $1 = seconds, rest = command
 }
 
 # --- mini irlib (converter is work package A's tooling/ir/build-irlib.py) -----------
-if [ ! -f out/ir/irlib-mini.bin ] || \
-   [ -n "$(find tooling/ir/tests/fixtures -type f -newer out/ir/irlib-mini.bin 2>/dev/null | head -1)" ]; then
+newer=
+if [ -f out/ir/irlib-mini.bin ]; then
+  newer=$(find tooling/ir/tests/fixtures -type f -newer out/ir/irlib-mini.bin) || { echo "run-engine-host: cannot compare the fixtures" >&2; exit 1; }
+fi
+if [ ! -f out/ir/irlib-mini.bin ] || [ -n "$newer" ]; then
   if [ ! -f tooling/ir/build-irlib.py ]; then
     echo "run-engine-host: waiting for the converter (up to 40 min)..." >&2
     deadline=$(( $(date +%s) + 2400 ))

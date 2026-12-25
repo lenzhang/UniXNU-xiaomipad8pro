@@ -15,11 +15,13 @@ bash build-app.sh "$out"
 echo "--- parser fixtures and monitor model selftests ---"
 "$out/PianoMonitor.app/Contents/MacOS/PianoMonitor" --selftest --fixtures "$fixtures"
 
-echo "--- the bundle ---"
-plutil -lint "$out/PianoMonitor.app/Contents/Info.plist" > /dev/null && echo "Info.plist: lint ok"
-/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$out/PianoMonitor.app/Contents/Info.plist" | grep -q true \
-  && echo "LSUIElement: true (menu bar only, no Dock icon)"
-codesign --verify --strict "$out/PianoMonitor.app" && echo "codesign: verifies"
+echo "--- the bundle ---"   # (no "check && echo ok": errexit does not see that check fail)
+plutil -lint "$out/PianoMonitor.app/Contents/Info.plist" > /dev/null
+echo "Info.plist: lint ok"
+/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$out/PianoMonitor.app/Contents/Info.plist" | grep -q true
+echo "LSUIElement: true (menu bar only, no Dock icon)"
+codesign --verify --strict "$out/PianoMonitor.app"
+echo "codesign: verifies"
 codesign -dvvv "$out/PianoMonitor.app" 2>&1 | grep -E '^(Identifier|CDHash)=' | sed 's/^/  /'
 
 # Ledger 13: backgroundtaskmanagementd compares each item's lightweight requirement, the executable's

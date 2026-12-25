@@ -26,13 +26,17 @@ valid() {   # switch value
     esac
 }
 fail=0
-for arm in $("$tool" arms | awk '{print $1}'); do
+arms=$("$tool" arms); arms=$(echo "$arms" | awk '{print $1}')   # assignments, so set -e sees the tool fail; a loop's list does not
+[ -n "$arms" ] || { echo "FAIL: no arms"; exit 1; }
+for arm in $arms; do
     : > "$log"
     "$tool" arm "$arm" 90 > /dev/null
     first=$(head -1 "$log"); last=$(grep -- '-w' "$log" | tail -1)
     [ "$first" = "-w machdep.piano_usbc.lease_s=90" ] || { echo "FAIL $arm: first write '$first'"; fail=1; }
     [ "$last" = "-w machdep.piano_usbc.renew=1" ] || { echo "FAIL $arm: last write '$last'"; fail=1; }
-    for w in $(grep -- '-w' "$log" | sed 's/^-w machdep\.piano_usbc\.//'); do
+    writes=$(sed -n 's/^-w machdep\.piano_usbc\.//p' "$log")
+    [ -n "$writes" ] || { echo "FAIL $arm: no writes"; fail=1; }
+    for w in $writes; do
         name=${w%%=*}; value=${w#*=}
         case " $known " in *" $name "*) ;; *) echo "FAIL $arm: unknown switch $name"; fail=1; continue ;; esac
         [ "$name" = renew ] || valid "$name" "$value" || { echo "FAIL $arm: $name=$value out of range"; fail=1; }
