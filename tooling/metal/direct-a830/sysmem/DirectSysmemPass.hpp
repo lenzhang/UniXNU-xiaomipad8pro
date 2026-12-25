@@ -85,7 +85,8 @@ struct ColorCopy {
 };
 
 // One BR-only stream for the copies in order: a single cache flush and wait on entry and on exit,
-// so the stream is self-contained and may share a kernel job with the work around it.
+// so the stream is self-contained and may share a kernel job with the work around it. A copy into a
+// UBWC block that an earlier one wrote runs after it, as after_previous asks for the source.
 CommandStream copy_colors(std::span<const ColorCopy> copies, uint32_t gmem_capacity);
 
 inline CommandStream copy_color(const tiler::Surface& source, tiler::Rect src,

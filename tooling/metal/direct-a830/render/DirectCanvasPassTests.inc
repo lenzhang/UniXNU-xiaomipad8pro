@@ -190,7 +190,61 @@ void canvas_passes_measure(std::span<const uint8_t> library)
     }
 }
 
-// Core Graphics writes a frame's gradients as hundreds of 2x1 uploads into one 2048x32 texture before the pass that samples them. Such
+// The 2D blits of one stream, and for each whether everything the earlier ones wrote reached memory, and their caches were dropped,
+// before it (tu_copy_image_to_image's step between its two blits).
+struct UploadBlit {
+    uint64_t base = 0, flags = 0;
+    uint32_t x = 0, y = 0, right = 0, bottom = 0;
+    bool ordered = false;
+};
+
+std::vector<UploadBlit> upload_blits(std::span<const uint32_t> words)
+{
+    std::vector<UploadBlit> blits;
+    Registers regs;
+    std::set<uint32_t> events;
+    bool ordered = false;
+    const auto address = [&](uint32_t reg) { return uint64_t(regs[reg + 1]) << 32 | regs[reg]; };
+    for (const auto& packet : packets(words)) {
+        record(regs, packet);
+        if (packet.register_write)
+            continue;
+        if (packet.id == CP_EVENT_WRITE7)
+            events.insert(packet.payload[0] & 0xff);
+        else if (packet.id == CP_WAIT_FOR_IDLE)
+            ordered |= std::ranges::all_of(std::array<uint32_t, 4>{CCU_CLEAN_COLOR, CCU_INVALIDATE_COLOR, CACHE_CLEAN, CACHE_INVALIDATE7},
+                                           [&](uint32_t event) { return events.contains(event); });
+        if (packet.id != CP_BLIT)
+            continue;
+        const auto tl = regs[REG_A8XX_GRAS_A2D_DEST_TL], br = regs[REG_A8XX_GRAS_A2D_DEST_BR];
+        const bool flagged = regs[REG_A6XX_RB_A2D_DEST_BUFFER_INFO] & A6XX_RB_A2D_DEST_BUFFER_INFO_FLAGS;
+        blits.push_back({address(REG_A6XX_RB_A2D_DEST_BUFFER_BASE), flagged ? address(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE) : 0,
+                         tl & 0x3fff, tl >> 16, br & 0x3fff, br >> 16, ordered});
+        events.clear();
+        ordered = false;
+    }
+    return blits;
+}
+
+// Two blits of a stream that write one 16x4 compression block of an RGBA8 image have the step between them: the second reads the
+// block to keep its other texels. No other blit waits. Returns how many do.
+size_t check_block_order(std::span<const UploadBlit> blits, const std::string& what)
+{
+    size_t since = 0, steps = 0;
+    for (size_t i = 0; i < blits.size(); ++i) {
+        const bool shares = std::ranges::any_of(blits.subspan(since, i - since), [&](const auto& earlier) {
+            return blits[i].flags && blits[i].base == earlier.base && blits[i].x / 16 <= earlier.right / 16 &&
+                   earlier.x / 16 <= blits[i].right / 16 && blits[i].y / 4 <= earlier.bottom / 4 && earlier.y / 4 <= blits[i].bottom / 4;
+        });
+        require(!i || blits[i].ordered || !shares, what + ": two copies into one compression block are ordered");
+        require(!i || !blits[i].ordered || shares, what + ": copies into different blocks do not wait for each other");
+        if (i && blits[i].ordered)
+            since = i, ++steps;
+    }
+    return steps;
+}
+
+// Core Graphics writes a frame's gradients as 2x1 uploads down the rows of 2048x32 textures before the pass that samples them. Such
 // a run shares streams; the texture holds what the uploads, done one after the other, leave.
 void upload_join(std::span<const uint8_t>)
 {
@@ -222,6 +276,19 @@ void upload_join(std::span<const uint8_t>)
     for (const auto mode : {M::ubwc, M::tiled}) {
         const std::string name = mode == M::ubwc ? "ubwc" : "tiled";
         Run run(gradients(mode));
+        run.f.transport->set_record_ibs(true);
+        // The copies of the streams that ran since the last call, and how many wait for the ones before them.
+        size_t ran = 0;
+        const auto streams = [&](const std::string& what) {
+            run.f.engine.drain();
+            const auto ibs = run.f.transport->executed_ibs();
+            std::array<size_t, 3> total{};
+            for (; ran < ibs.size(); ++ran)
+                if (const auto blits = upload_blits(ibs[ran]); !blits.empty()) {
+                    total[0]++, total[1] += blits.size(), total[2] += check_block_order(blits, name + ": " + what);
+                }
+            return total;
+        };
         const auto queue_use = [&](Texture& t) { queue_reader(run.f.engine, t.gpu, run.snapshot); };
         const auto counted = [&](auto&& uploads) {
             const auto before = texture_transfer_stats();
@@ -238,6 +305,29 @@ void upload_join(std::span<const uint8_t>)
         std::printf("upload-join %s: %llu of 300 uploads joined the one before\n", name.c_str(), (unsigned long long)d.uploads_joined);
         require(d.uploads_joined >= 300 - 300 / 12, name + ": a run of small uploads shares its streams");
         run.check(run.atlas, name + ": every row holds its gradient");
+
+        streams("300 circles");
+
+        // The page's own order: every texture takes its 32 rows from the top, four uploads to a compression block.
+        queue_use(run.atlas);
+        d = counted([&] {
+            for (uint32_t i = 0; i < 32; ++i)
+                run.upload(run.atlas, {.x = 0, .y = i, .width = 2, .height = 1});
+        });
+        const auto page = streams("a gradient texture");
+        std::printf("upload-join %s: a gradient texture's 32 uploads are %zu streams, %zu steps between copies\n", name.c_str(), page[0], page[2]);
+        require(page[1] == 32 && page[0] <= 3 && d.uploads_joined == 32 - page[0], name + ": the page's uploads share streams");
+        require(mode == M::ubwc ? page[2] >= 32 - 32 / 4 - page[0] : !page[2], name + ": three of four uploads wait for the one before");
+        run.check(run.atlas, name + ": the page's rows");
+
+        // Beside each other in one block, and a copy that reaches into a block two copies back.
+        queue_use(run.atlas);
+        d = counted([&] {
+            for (const auto& [x, width] : std::array<std::pair<uint32_t, uint32_t>, 6>{{{0, 2}, {14, 2}, {40, 2}, {16, 12}, {31, 2}, {34, 2}}})
+                run.upload(run.atlas, {.x = x, .y = 9, .width = width, .height = 1});
+        });
+        require(d.uploads_joined == 5 && streams("one row")[2] == (mode == M::ubwc ? 3 : 0), name + ": which copies of a row are ordered");
+        run.check(run.atlas, name + ": copies along a row");
 
         // An upload over a queued one runs after it.
         queue_use(run.atlas);
@@ -275,6 +365,39 @@ void upload_join(std::span<const uint8_t>)
         });
         require(d.uploads_joined == 0, name + ": one owner, small uploads only");
         run.check(run.atlas, name + ": uploads of two owners and a large one");
-        run.f.engine.drain();
+        streams("the other uploads");
     }
+
+    // Two textures of one heap join, and a view of the first in another format does not: the caches know a block by its format. A
+    // texture the client gives up keeps its range until the stream that writes it has run.
+    Fixture f;
+    const auto layout = tex::TextureLayout::create(gradients(M::ubwc));
+    const auto bgra = tex::TextureLayout::create({.format = F::bgra8_unorm, .mode = M::ubwc, .width = 2048, .height = 32});
+    const auto range = (layout.size_bytes() + 0xffff) & ~uint64_t(0xffff);
+    auto heap = f.engine.allocate(2 * range);
+    std::array<std::weak_ptr<int>, 3> held;
+    const auto lease = [&](size_t i) { auto owner = std::make_shared<int>(0); held[i] = owner; return owner; };
+    const std::array<uint32_t, 2> stops{0xf2ff80a0, 0x4000e060};
+    const auto upload = [&](const tex::TextureLayout& as, const RenderBuffer& into, uint32_t y) {
+        f.engine.transfer_texture(tex::Transfer::region(as, 0, 0, 0, y, 0, 2, 1, 1, 0, 0), into, const_cast<uint32_t*>(stops.data()), true);
+    };
+    const auto before = texture_transfer_stats();
+    auto first = heap.suballocate(0, range, lease(0)), second = heap.suballocate(range, range, lease(1));
+    upload(layout, first, 0);
+    upload(layout, second, 0);
+    require(delta(before).uploads_joined == 1, "two textures of one heap share a stream");
+    second = {};
+    require(!held[1].expired(), "a queued stream holds the heap range of every texture it writes");
+    {
+        // The same allocation with an owner of its own, as an imported surface has.
+        upload(layout, heap.with_import_lifetime(lease(2)), 8);
+        require(delta(before).uploads_joined == 2 && !held[2].expired(), "a queued stream holds the owner of every import it writes");
+    }
+    upload(bgra, first, 16);
+    require(delta(before).uploads_joined == 2, "an upload through another format has its own stream");
+    first = {};
+    require(f.engine.submit_queued() && !held[0].expired() && !held[1].expired() && !held[2].expired(), "a job in flight holds them");
+    f.engine.drain();
+    require(held[0].expired() && held[1].expired() && held[2].expired() && f.transport->violations().empty(),
+            "the ranges go back when the job retires");
 }
