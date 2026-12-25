@@ -58,19 +58,20 @@ std::string walk(const std::map<uint64_t, Words>& memory, const std::vector<uint
 }
 
 unsigned rejected;
+std::string missed; // every wrong verdict, not only the first
 
 void rejects(const char* reason, const std::map<uint64_t, Words>& memory, const std::vector<uint64_t>& primaries = {first})
 {
     const auto why = walk(memory, primaries);
     if (why.find(reason) == std::string::npos)
-        throw std::runtime_error(std::string("expected \"") + reason + "\", got \"" + why + "\"");
+        missed += std::string("\n  expected \"") + reason + "\", got \"" + why + "\"";
     ++rejected;
 }
 
 void accepts(const std::map<uint64_t, Words>& memory, const std::vector<uint64_t>& primaries = {first})
 {
     if (const auto why = walk(memory, primaries); !why.empty())
-        throw std::runtime_error("a finishable stream was rejected: " + why);
+        missed += "\n  a finishable stream was rejected: " + why;
 }
 
 void rules()
@@ -123,12 +124,69 @@ void rules()
     rejects("+5 of 6: a conditional block ends inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR), idle})}});
     rejects("inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR)})}});
 
-    // Waits between the threads, and on memory.
-    const Words signal = op(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) | CP_EVENT_WRITE7_0_INC_BV_COUNT});
-    const Words wait = op(CP_BV_BR_COUNT_OPS, {CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV)});
-    accepts({{first, join({signal, wait, signal, wait})}});
-    rejects("never sends", {{first, wait}});
-    rejects("never sends", {{first, join({signal, wait, wait})}});
+    // Count events and waits. Each pipe advances only its own count, and only its own wait op waits.
+    const Words bv = thread(CP_SET_THREAD_BV), br = thread(CP_SET_THREAD_BR), both = thread(CP_SET_THREAD_BOTH);
+    const Words bv_event = op(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) | CP_EVENT_WRITE7_0_INC_BV_COUNT});
+    const Words br_event = op(CP_EVENT_WRITE7, {CP_EVENT_WRITE7_0_EVENT(DUMMY_EVENT) | CP_EVENT_WRITE7_0_INC_BR_COUNT});
+    const auto count_op = [](uint32_t which) { return op(CP_BV_BR_COUNT_OPS, {CP_BV_BR_COUNT_OPS_0_OP(pipe_count_op(which))}); };
+    const auto br_offset = [](uint32_t n) { return op(CP_BV_BR_COUNT_OPS, {CP_BV_BR_COUNT_OPS_0_OP(PIPE_SET_BR_OFFSET), n}); };
+    const Words br_wait = count_op(PIPE_BR_WAIT_FOR_BV), bv_wait = count_op(PIPE_BV_WAIT_FOR_BR);
+    const Words bv_signal = join({bv, bv_event}); // binning_pass (DirectGmemPm4.cpp): BV signals, BR waits,
+    const Words binned = join({bv_signal, br, br_wait, br_event}); // and BR signals at the end of the pass
+    accepts({{first, binned}});
+    accepts({{first, join({binned, binned})}});
+    accepts({{first, binned}, {second, binned}}, {first, second});
+    // Turnip's tu_init_hw and concurrent binning: BV may run one pass ahead.
+    accepts({{first, join({both, br_offset(1), bv, bv_wait, bv_event, br, br_wait, br_event})}});
+    // The wrong pipe, or both, sends the event.
+    rejects("only BV advances", {{first, join({br, bv_event, br_wait})}});
+    rejects("only BV advances", {{first, join({both, bv_event, br, br_wait})}});
+    rejects("only BR advances", {{first, join({bv, br_event, br, br_wait})}});
+    rejects("not the pipe that waits", {{first, join({bv_signal, br_wait})}});
+    rejects("not the pipe that waits", {{first, join({bv_signal, both, br_wait})}});
+    rejects("not the pipe that waits", {{first, join({br, bv_wait})}});
+    // Other operations change the counts, and the comparison is strict.
+    rejects("no rule in StreamWalk.hpp", {{first, join({bv_signal, both, count_op(PIPE_CLEAR_BV_BR), br, br_wait})}});
+    rejects("no rule in StreamWalk.hpp", {{first, count_op(5)}});
+    rejects("never advances its count", {{first, join({br, br_wait})}});
+    rejects("never advances its count", {{first, join({bv_signal, br, br_event, br_wait})}});
+    rejects("never advances its count", {{first, join({bv, bv_wait})}});
+    rejects("never advances its count", {{first, join({both, br_offset(1), both, br_offset(0), bv, bv_wait})}});
+    rejects("both pipes", {{first, join({br, br_offset(1)})}});
+    rejects("offset is missing", {{first, count_op(PIPE_SET_BR_OFFSET)}});
+    // What this submission leaves behind is where the next one starts.
+    rejects("leaves the counts", {{first, bv_signal}});
+    rejects("leaves the counts", {{first, join({br, br_event})}});
+
+    // A conditional block may be skipped: nothing in it, or in a buffer it calls, may signal, wait or switch.
+    const auto when = [](const Words& body) { return join({op(CP_COND_REG_EXEC, {CP_COND_REG_EXEC_0_MODE(PRED_TEST), uint32_t(body.size())}), body}); };
+    const Words untrue = op(CP_REG_TEST, {A6XX_CP_REG_TEST_0_PRED_UPDATE, 1, 0});
+    const Words quiet = join({op(CP_EVENT_WRITE7, {CACHE_INVALIDATE7}), idle}); // a tile's transfer, a draw buffer
+    accepts({{first, when(join({quiet, call(nested, quiet.size())}))}, {nested, quiet}});
+    accepts({{first, join({when(quiet), binned})}});
+    accepts({{first, join({when(join({when(idle), idle})), binned})}});
+    rejects("may not run", {{first, join({untrue, bv, when(bv_event), br, br_wait, br_event})}});
+    rejects("may not run", {{first, join({bv_signal, br, when(br_wait), br_event})}});
+    rejects("may not run", {{first, join({when(thread(br_only)), call(nested, repeated.size())})}, {nested, repeated}});
+    rejects("may not run", {{first, join({br, when(join({both, idle}))})}});
+    rejects("may not run", {{first, join({bv, when(call(nested, bv_event.size())), br, br_wait, br_event})}, {nested, bv_event}});
+    rejects("may not run", {{first, when(call(nested, 1, CP_INDIRECT_BUFFER_CHAIN))}, {nested, idle}});
+    rejects("may not run", {{first, join({bv, when(join({when(idle), bv_event})), br, br_wait, br_event})}});
+    rejects("may not run", {{first, join({bv, op(CP_COND_EXEC, {0, 0, 0, 0, 0, uint32_t(bv_event.size())}), bv_event, br, br_wait, br_event})}});
+    // The CP may skip a called buffer too, once this is enabled. The engine always writes 0.
+    accepts({{first, join({op(CP_SKIP_IB2_ENABLE_GLOBAL, {0}), op(CP_SKIP_IB2_ENABLE_LOCAL, {0}), idle})}});
+    rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_GLOBAL, {1})}});
+    rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_LOCAL, {1})}});
+
+    // Draw states run at a draw, ambles at a context switch: not where they are set, perhaps never.
+    const auto state = [](const Words& w) { return op(CP_SET_DRAW_STATE, {uint32_t(w.size()), uint32_t(nested), uint32_t(nested >> 32)}); };
+    const auto amble = [](const Words& w) { return op(CP_SET_AMBLE, {uint32_t(nested), uint32_t(nested >> 32), uint32_t(w.size())}); };
+    accepts({{first, join({state(quiet), amble(quiet), binned})}, {nested, quiet}});
+    rejects("may not run", {{first, join({bv, amble(bv_event), br, br_wait, br_event})}, {nested, bv_event}});
+    rejects("may not run", {{first, join({bv, state(bv_event), br, br_wait, br_event})}, {nested, bv_event}});
+    const Words select = thread(br_only);
+    rejects("may not run", {{first, join({amble(select), call(second, idle.size())})}, {nested, select}, {second, idle}});
+    rejects("may not run", {{first, join({state(select), call(second, idle.size())})}, {nested, select}, {second, idle}});
     rejects("known to satisfy", {{first, op(CP_WAIT_REG_MEM, {0, 0, 0, 1, 1, 0})}});
     rejects("has no rule", {{first, op(CP_RESET_CONTEXT_STATE, {0})}});
 }
@@ -179,6 +237,8 @@ int main()
     try {
         rules();
         compute_submission();
+        if (!missed.empty())
+            throw std::runtime_error("wrong verdicts:" + missed);
         std::cout << "stream-walk: " << rejected << " unfinishable streams rejected; the compute submission finishes\n";
         return 0;
     } catch (const std::exception& error) {
