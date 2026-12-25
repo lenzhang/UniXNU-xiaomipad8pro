@@ -446,7 +446,7 @@ static void famCapNative(void) {
     layer.device = D;
     layer.pixelFormat = MTLPixelFormatBGR10_XR;
     const float row[4] = {(float)capAnswer("supportsExtendedXR10Formats"), (float)(layer.pixelFormat == MTLPixelFormatBGR10_XR),
-                          (float)[D supportsFamily:MTLGPUFamilyApple3], 1};
+                          (float)[D supportsFamily:MTLGPUFamilyApple2], 1};
     [gRaw appendBytes:row length:sizeof row];
     gW = 1; gH = 1;
     gTol = tolF(0, 0);
