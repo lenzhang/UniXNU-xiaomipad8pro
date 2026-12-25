@@ -4,6 +4,7 @@
 set -uo pipefail
 [ "$(uname)" = Darwin ] || { echo "SKIP: needs macOS (vm_stat, memory_pressure)"; exit 0; }
 T=$(cd "$(dirname "$0")" && pwd)
+. "$T/../../k27/probe.sh" || exit 1
 W=$(mktemp -d "${TMPDIR:-/tmp}/ram-m0-test.XXXXXX") || exit 1
 trap 'rm -rf "$W"' EXIT
 pass=0 fail=0
@@ -36,7 +37,7 @@ else
 fi
 ok "tab: vm_stat section" grep -q '^Pages free:' "$W/idle.txt"
 ok "tab: tier telemetry attempted" grep -Eq '^(machdep\.piano_gpu_tier=|MISSING sysctl machdep\.piano_gpu_tier$)' "$W/idle.txt"
-if grep -nE 'memory_pressure +-' "$T/ram-m0-tab.sh"; then
+if probe_match "applied pressure" grep -nE 'memory_pressure +-' "$T/ram-m0-tab.sh"; then
   ok "tab: never applies pressure" false
 else
   ok "tab: never applies pressure" true

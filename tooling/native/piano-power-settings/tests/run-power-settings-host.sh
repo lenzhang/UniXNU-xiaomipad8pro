@@ -21,6 +21,7 @@
 #      "off" sends enabled=0 once; a diverged kext is a --check MISMATCH.
 set -euo pipefail
 cd "$(dirname "$0")"
+. ../../../k27/probe.sh
 out=$(mktemp -d /tmp/pps-host-XXXXXX)
 LABEL=
 cleanup() {
@@ -43,18 +44,21 @@ xcrun clang -std=c11 "${flags[@]}" power_settings_model_host.c -framework CoreFo
 echo '2. the installed build'
 xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror ../piano-power-settings.c -framework IOKit \
   -framework CoreFoundation -o "$out/piano-power-settings"
-if strings "$out/piano-power-settings" | grep -E 'PIANO_PS_|pps-host'; then fail 'the installed build carries a host-test hook'; fi
+strings "$out/piano-power-settings" > "$out/installed-strings"
+if probe_match "host-test hooks" grep -E 'PIANO_PS_|pps-host' "$out/installed-strings"; then fail 'the installed build carries a host-test hook'; fi
 for s in machdep.piano_policy_lid_sleep_batt machdep.piano_policy_lid_sleep_ac machdep.piano_policy_powerkey_action \
          machdep.piano_policy_display_sleep_served piano-policy-display-sleep-requests /usr/bin/pmset com.unixnu.piano.power-settings \
          /Library/Preferences/com.unixnu.piano.plist /bin/launchctl AppleARMBacklight piano-backlight-auto piano-backlight-auto-requested \
          AutomaticBrightness \
          ChargeLimit PianoPower PianoCharge ChargeLimitEnabled ChargeConfigRevision ChargeTestInhibitSeconds HealthEnabled ConfigRevision \
          machdep.piano_bootflag piano-bootflag-write=1 bootflag-set "reserved for the Windows tile (once-/default-Windows), not offered yet"; do
-  strings "$out/piano-power-settings" | grep -qxF "$s" || fail "the installed build lacks $s"
+  grep -qxF "$s" "$out/installed-strings" || fail "the installed build lacks $s"
 done
 # A35: the daemon has no path to the owner's Lock Screen setting: neither the preference tool, the domain nor its two keys is in the binary
 for s in /usr/bin/defaults com.apple.screensaver askForPassword askForPasswordDelay; do
-  strings "$out/piano-power-settings" | grep -qxF "$s" && fail "the installed build reaches the Lock Screen setting again ($s)"
+  if probe_match "$s in the installed build" grep -qxF "$s" "$out/installed-strings"; then
+    fail "the installed build reaches the Lock Screen setting again ($s)"
+  fi
 done
 echo '  ok    warning-free, no host hooks, the sysctl, property, service, plist and boot-flag names are there; no Lock Screen preference path'
 
@@ -288,12 +292,16 @@ base=$(cat "$REQ"); echo $((base + 1)) > "$REQ"; dkill USR1 "$L4"   # the power 
 wait_for 'the display-off request runs pmset once' \
   bash -c "[ \"\$(cat $SC/machdep.piano_policy_display_sleep_served)\" = $((base + 1)) ] && [ \"\$(cat $out/pmset.calls | wc -l | tr -d ' ')\" = $((c0 + 1)) ]"
 sleep 0.5
-! grep -q -e 'askForPassword' -e 'screen lock' -e 'require password' -e 'waits for a login' "$LOG" || { cat "$LOG"; fail 'the daemon logged a Lock Screen read or write'; }
+if probe_match "Lock Screen lines in the log" grep -q -e 'askForPassword' -e 'screen lock' -e 'require password' -e 'waits for a login' "$LOG"; then
+  cat "$LOG"; fail 'the daemon logged a Lock Screen read or write'
+fi
 [ "$(calls)" = $((c0 + 1)) ] || fail 'an apply or the request ran pmset again'
 echo '  ok    a start, a login, four applies and a key press with the key on displayOff and uid 501 logged in: pmset alone, no Lock Screen line'
 cli --check > "$out/check4" || { cat "$out/check4"; fail '--check (lock)'; }
 grep -qxF 'console_uid=501' "$out/check4" || { cat "$out/check4"; fail '--check: no console_uid'; }
-! grep -q -e '^screen_lock' -e 'askForPassword' "$out/check4" || { cat "$out/check4"; fail '--check reads or reports the Lock Screen setting'; }
+if probe_match "Lock Screen lines in --check" grep -q -e '^screen_lock' -e 'askForPassword' "$out/check4"; then
+  cat "$out/check4"; fail '--check reads or reports the Lock Screen setting'
+fi
 echo '  ok    --check: the console uid only, no screen_lock line'
 stop_daemon "$L4"
 wait_for 'the L4 daemon is gone' bash -c "! launchctl print gui/$UID_/$L4 > /dev/null 2>&1 && ! launchctl print user/$UID_/$L4 > /dev/null 2>&1"

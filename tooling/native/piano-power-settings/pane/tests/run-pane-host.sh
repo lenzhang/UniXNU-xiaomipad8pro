@@ -5,6 +5,7 @@
 # principal class), the app's --check against a live daemon of this user (a launchd job with its own Mach service name).
 set -euo pipefail
 cd "$(dirname "$0")"
+. ../../../../k27/probe.sh
 out=$(mktemp -d /tmp/pane-host-XXXXXX)
 trap 'launchctl bootout "gui/$(id -u)/com.unixnu.test.panehost.$$" > /dev/null 2>&1 || true; rm -rf "$out"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
@@ -25,8 +26,9 @@ plutil -lint "$out/b/PianoTablet.prefPane/Contents/Info.plist" "$out/b/PianoTabl
 [ -n "$(/usr/libexec/PlistBuddy -c 'Print :NSPrefPaneIconLabel' "$out/b/PianoTablet.prefPane/Contents/Info.plist")" ] || fail 'pane label'
 file "$out/b/PianoTablet.prefPane/Contents/MacOS/PianoTablet" | grep -q 'Mach-O 64-bit bundle arm64' || fail 'the pane is not an arm64 MH_BUNDLE'
 nm -m "$out/b/PianoTablet.prefPane/Contents/MacOS/PianoTablet" > /dev/null 2>&1
-strings "$out/b/PianoTablet.prefPane/Contents/MacOS/PianoTablet" | grep -qx 'PianoTabletPane' || fail 'the principal class is not in the pane'
-if strings "$out/b/PianoTablet.prefPane/Contents/MacOS/PianoTablet" | grep -E 'machdep\.|sysctlbyname'; then fail 'the pane touches a sysctl'; fi
+strings "$out/b/PianoTablet.prefPane/Contents/MacOS/PianoTablet" > "$out/pane-strings"
+grep -qx 'PianoTabletPane' "$out/pane-strings" || fail 'the principal class is not in the pane'
+if probe_match "a sysctl in the pane" grep -E 'machdep\.|sysctlbyname' "$out/pane-strings"; then fail 'the pane touches a sysctl'; fi
 echo '  ok    pane and app build warning-free; the pane is an arm64 bundle with its class; it names no sysctl'
 
 echo '4. the app against a live daemon'

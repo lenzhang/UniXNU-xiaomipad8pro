@@ -12,6 +12,7 @@
 # capture has no log-show header (ssh/log failure must not read as PASS). Fixtures below are the real captures.
 set -euo pipefail
 cd "$(dirname "$0")"
+. ../../../../k27/probe.sh
 fail() { echo "FAIL: $*"; exit 1; }
 
 # The fixed verdict, exactly what the patched install-combined17.sh c17-checks implements over ssh:
@@ -19,7 +20,9 @@ fail() { echo "FAIL: $*"; exit 1; }
 #   grep -q '^Timestamp' capture || CHECK;  grep 'mapped file is not' over non-log(1) lines -> FAIL else PASS
 verdict() {
   grep -q '^Timestamp' "$1" || { echo CHECK; return; }
-  if grep -v -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$1" | grep -q 'mapped file is not'; then
+  # (a grep that fails leaves $( ) with no verdict, which no expectation below takes)
+  probe_match "lines not of log(1)" grep -v -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$1" > "$fx/others" || true
+  if probe_match "refusals" grep -q 'mapped file is not' "$fx/others"; then
     echo FAIL
   else
     echo PASS
@@ -88,7 +91,9 @@ grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]].*log run nonintera
 rc=0; logshow "$P_FIX" > "$fx/s-fix" || rc=$?
 [ "$rc" != 143 ] || { echo 'SKIP: live log-store scan exceeded the 300 s watchdog; fixture checks passed'; exit 0; }
 [ "$rc" = 0 ] || { cat "$fx/s-err" >&2; fail "log show --last boot failed (the fixed predicate): exit $rc"; }
-grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$fx/s-fix" && fail 'the fixed predicate still returned a log(1) line'
+if probe_match "log(1) lines left" grep -q -E '(^|[[:space:]])log\[[0-9]+:[0-9a-f]+\][[:space:]]' "$fx/s-fix"; then
+  fail 'the fixed predicate still returned a log(1) line'
+fi
 verdict "$fx/s-fix" > "$fx/s-verdict"
 [ "$(cat "$fx/s-verdict")" = PASS ] || fail "the fixed verdict on this host's own store must PASS (got $(cat "$fx/s-verdict"))"
 bt=$(sysctl -n kern.boottime | sed -n 's/^{ sec = \([0-9][0-9]*\),.*/\1/p')

@@ -10,6 +10,7 @@
 #      link down, the force file, unknown power, --check, the legacy job retired at start, SIGTERM releasing everything
 set -euo pipefail
 cd "$(dirname "$0")"
+. ../../../k27/probe.sh
 out=$(mktemp -d)
 pid=
 cleanup() {
@@ -37,10 +38,11 @@ echo '3. the installed build'
 mkdir -p "$out/installed" "$out/bin"
 xcrun clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror ../piano-keepawake.c -framework IOKit \
   -framework CoreFoundation -o "$out/installed/piano-keepawake"
-if strings "$out/installed/piano-keepawake" | grep -E 'PIANO_KEEPAWAKE_|sim-power|sim-link'; then
+strings "$out/installed/piano-keepawake" > "$out/installed/strings"
+if probe_match "host-test hooks" grep -E 'PIANO_KEEPAWAKE_|sim-power|sim-link' "$out/installed/strings"; then
   fail 'the installed build carries a host-test hook'
 fi
-strings "$out/installed/piano-keepawake" | grep -q '^/private/var/piano/keepawake.force$' || fail 'no force path in the installed build'
+grep -q '^/private/var/piano/keepawake.force$' "$out/installed/strings" || fail 'no force path in the installed build'
 echo '  ok    warning-free, no host hooks'
 
 echo '4. the daemon'
