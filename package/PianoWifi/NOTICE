@@ -39,6 +39,14 @@ scanReqInfo/scanAskProbes/scanEndKind, WifiScanRefresh.h requestNamed,
 PianoWifi.cpp nameScanTurn). Only BSD-2-Clause-Patent files of that repository
 were read for them.
 
+The interrupt-driven sleep of the driver's thread is from the same repository,
+commit f5787f23a80ae1f2520624d6ac3680b9395ac0fb (read at c5dee36f), same
+licence: WifiIrq.h is an adapted copy of drivers/soc/wifi/Sm8750Wifi/WifiIrq.h
+and tests/irq_sleep_host.cpp of its tests/irq_host.cpp, both with their SPDX
+headers retained; PianoWifi.cpp (msixInterrupt, irqOpen, irqClose, workSleep,
+turnMark, turnMoves, turnSleep), WifiCe.h cePending and WifiDp.h
+dpTrafficPending follow the shape of its Sm8750Wifi.cpp, WifiCe.h and WifiDp.h.
+
 The AWDL (Apple Wireless Direct Link) software engine files are copied from two
 BSD-2-Clause-Patent repositories with their SPDX headers retained:
 package/PianoWifi/awdl/nw_awdl_proto.{h,c} and nw_p2p_awdl.{h,c} are verbatim

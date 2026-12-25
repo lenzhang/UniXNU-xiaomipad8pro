@@ -25,7 +25,7 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   `image/peach/amss20.bin` read at run time from the tablet's own `modem_a`
   (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`piano-wifi-socreset=0` skips it), the BHIe
-  receive vector block cleared, MSI on with one vector into a sink page of the window (`piano-wifi-msi=0`); BHI for the boot
+  receive vector block cleared, MSI on, its address the controller's MSI receiver (`WifiMsix.h`); BHI for the boot
   loader (its status cleared first), the MHI contexts once the device reports READY (`piano-wifi-ctxearly=1` also writes them
   before the doorbell, as the boots before 2026-11-12's fourth round did), BHIe for the second ELF, mission mode. Polled. The
   MHI/BHI/BHIe block is logged before the doorbell, every change of its status words while waiting, the TLP counters of both
@@ -119,6 +119,7 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/tx_pull_host.cpp` | TX pull against the 256-slot queue, with 32-packet batches, concurrent EAPOL, stale and partial reservations, backpressure and the diagnostic room probe and push paths |
 | `tests/reg11d_host.cpp` | `WifiReg11d.h`: the 11d scan-start/stop commands and the new-country event read back from their bytes, the decision sequence (service bit, mode 0, one change per association, no invalid or carried code), and the apply through the SET51 transaction (send once, the regulatory answer applies, the snapshot and its channel list follow, rejection and timeout refuse) |
 | `tests/rejoin_regdb_model_host.cpp` | standalone ASan/UBSan coverage of scan-first recovery and RX buffer accounting after involuntary loss, menu and wake join intent, firmware country and channel filtering, and scan/GET103 security fields |
+| `tests/irq_sleep_host.cpp`, `tests/msix_host.cpp` | `WifiIrq.h`: the masked receiver and the thread's sleep against a register model (an idle minute, a message during a turn, a lost interrupt, a line that is off, power taken away, a time that falls due during the turn); `WifiMsix.h`: the route, the ring words and the counters |
 
 The offline rejoin suite uses synthetic firmware rules and an AP that changes channel across station generations. It models
 SET22 disassociate followed by SET19 OFF/ON and a fresh SET20 from the client's saved network after ON or wake. Multi-AP
