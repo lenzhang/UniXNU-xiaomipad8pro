@@ -79,6 +79,8 @@ def folder(root, name, cpu=(2280, 7330), gpu=None, **kw):
     return d
 
 
+os.environ["PIANO_TEST_NO_REAL_DEVICE"] = "1"   # the gate refuses the real ssh wrapper for this whole suite and its children
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -440,7 +442,16 @@ class FailClosedTests(Base):
         os.environ["GBTEST"] = os.path.abspath(__file__)
         return path
 
+    def no_ssh(self):
+        """A wrapper that answers nothing: no run of this suite may use the default one, which reaches a real tablet."""
+        path = os.path.join(self.root, "no-ssh.sh")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\nexit 255\n")
+        os.chmod(path, 0o755)
+        return path
+
     def run_gate(self, runner, *extra):
+        extra = extra if "--mem-ssh" in extra else (*extra, "--mem-ssh", self.no_ssh())
         buf = io.StringIO()
         out = os.path.join(self.root, "gate")
         with redirect_stdout(buf):
@@ -501,7 +512,7 @@ class FailClosedTests(Base):
         runner = self.runner(HANG_RUNNER)
         out = os.path.join(self.root, "gate")
         p = subprocess.Popen([sys.executable, GATE, "run", "pad1", "--out", out, "--runner", runner, "--ref", self.ref,
-                              "--kit", "K", "--no-raise"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                              "--kit", "K", "--no-raise", "--mem-ssh", self.no_ssh()], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         started = os.path.join(out, "attempt1.started")
         for _ in range(200):
             if os.path.exists(started):
@@ -1173,6 +1184,19 @@ class CpuClocks(unittest.TestCase):
     def test_restarted_counters_are_skipped(self):
         cpt = self.line(100, 0, (0, 5000), (0, 0, 5000)) + self.line(101, 0, (0, 10), (0, 0, 10)) + self.line(102, 0, (0, 1010), (0, 0, 1010))
         self.assertEqual(gbgate.cpu_clocks(cpt, "")["windows"]["all"]["clusters"]["1"]["mean_mhz"], 4320)
+
+
+class HostOnly(unittest.TestCase):
+    def test_the_real_wrapper_is_refused(self):
+        args = type("A", (), {"mem_ssh": gbgate.REAL_SSH, "pad": "pad1"})()
+        with self.assertRaisesRegex(ValueError, "host-only mode"):
+            gbgate.pad_ssh(args)
+        args.mem_ssh = "/usr/bin/false"
+        self.assertEqual(gbgate.pad_ssh(args), "/usr/bin/false")
+
+    def test_no_run_of_this_suite_names_the_real_wrapper(self):
+        with open(__file__) as f:
+            self.assertEqual(f.read().count("/tmp/" + "pssh"), 0)
 
 
 if __name__ == "__main__":

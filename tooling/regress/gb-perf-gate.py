@@ -107,6 +107,7 @@ PLAIN = ("PIANO_IOKIT_COHERENCY=- PIANO_METAL_DIRECT=- PIANO_METAL_DIRECT_COMPUT
          "PIANO_DIRECT_GRID_PARTITION=- PIANO_DIRECT_PACK_TILE_PAYLOAD=- PIANO_DIRECT_COMPUTE_DEPTH=- "
          "PIANO_DIRECT_MAX_DISPATCHES=- PIANO_DIRECT_MAX_ENCODER_DISPATCHES=- PIANO_DIRECT_SHADER_CACHE=- "
          "PIANO_DIRECT_SHADER_CACHE_DIR=- TU_DARWIN_VIRTGPU=- PIANO_ALT_NAM_EXEC=- PIANO_METAL_DIRECT_STATS=1")
+REAL_SSH = "/tmp/pssh.sh"   # the ssh wrapper that reaches the real tablets
 CPU_TOL = 3.0
 GPU_TOL = 5.0
 SPIN_PCT = 20.0
@@ -704,15 +705,23 @@ def parse_mem(text):
     return rec
 
 
+def pad_ssh(args):
+    """The ssh wrapper of the tablet rows. In host-only mode (PIANO_TEST_NO_REAL_DEVICE=1) the real one is refused: the suite's runs named
+    pad1 without --mem-ssh and read the real tablet without its lock (found 2026-12-25)."""
+    if os.environ.get("PIANO_TEST_NO_REAL_DEVICE") == "1" and os.path.realpath(args.mem_ssh) == os.path.realpath(REAL_SSH):
+        raise ValueError(f"host-only mode: {args.mem_ssh} reaches a real tablet")
+    return args.mem_ssh
+
+
 def read_mem(args, d, log):
     """The memory row: --mem-delay after the Metal attempt's runner ended, wired + WindowServer residency (3 tries)."""
     import time
     time.sleep(max(0, args.mem_delay))
-    cmd = [args.mem_ssh, args.pad, "sysctl -n hw.pagesize vm.page_wire_count; sysctl machdep.piano_gpu_refusals"]
+    cmd = [args.pad, "sysctl -n hw.pagesize vm.page_wire_count; sysctl machdep.piano_gpu_refusals"]
     rec, err = None, "not read"
     for _ in range(3):
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
+            r = subprocess.run([pad_ssh(args), *cmd], capture_output=True, text=True, timeout=45, stdin=subprocess.DEVNULL)
             rec = parse_mem(r.stdout)
             rec["raw"] = r.stdout[-3000:]
             break
@@ -807,7 +816,7 @@ def read_direct(args, d, log):
     rec, err = None, "not read"
     for _ in range(3):
         try:
-            r = subprocess.run([args.mem_ssh, args.pad, DIRECT_READ], capture_output=True, text=True, timeout=300,
+            r = subprocess.run([pad_ssh(args), args.pad, DIRECT_READ], capture_output=True, text=True, timeout=300,
                                stdin=subprocess.DEVNULL)
             rec = parse_direct(r.stdout, since)
             break
@@ -1830,7 +1839,7 @@ def main(argv=None):
     p.add_argument("--no-raise", dest="do_raise", action="store_false")
     p.add_argument("--timeout", type=int, default=7200, help="per runner attempt, seconds")
     p.add_argument("--mem-delay", type=int, default=MEM_DELAY_S, help="memory row: seconds after the Metal attempt")
-    p.add_argument("--mem-ssh", default="/tmp/pssh.sh", help="memory row: ssh wrapper called as WRAPPER PAD CMD")
+    p.add_argument("--mem-ssh", default=REAL_SSH, help="memory row: ssh wrapper called as WRAPPER PAD CMD")
     common(p)
     p.set_defaults(func=cmd_run)
 
