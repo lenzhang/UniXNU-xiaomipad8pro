@@ -2812,11 +2812,13 @@ polled mode and no switch; `piano-wifi-msi`, `piano-wifi-msix` and `piano-wifi-p
   interrupt and nothing is slept over.
 - **How long it sleeps.** Up to 1 s; until the next due time of the connection monitor, the scan refresh and the other timed work;
   2 ms steps only while something moves without an interrupt of its own (`turnMoves`: a scan or join in progress, frames waiting
-  for room). A port message, a queued frame, a sysctl write, a country change, dark mode and system wake kick the thread. While
+  for room). A port message, a queued frame, a sysctl write, a country change, an AWDL request
+  (`PianoWifiAwdlControl.h`), dark mode and system sleep and wake kick the thread. While
   AWDL is up its own schedule caps the sleep at 4 ms.
 - **The safety net.** A sleep of 5 ms or more that ends with entries in a ring although no interrupt came counts as `lost`. The
   sleeps then last 10 ms until an interrupt arrives again, and three in a row are logged (`PianoWifiMsixV1 lost`). The sleeps are
-  also 10 ms while the line is not live (attach refused, or the storm guard: more than 2000 empty interrupts in 100 ms).
+  also 10 ms while the line is not live (attach refused, or the storm guard: more than 2000
+  interrupts in 100 ms that were empty or carried a vector nobody owns). The next level 4 turns the line on again.
 - **Power.** `irqClose` turns the line off at the distributor and masks and closes the receiver before the radio's pins or the
   controller's power go; `irqOpen` opens both again at the next level 4. The handler reads no register of a closed receiver.
 - **The counters.** `machdep.piano_wifi_msix_state`: `turns` (the loops' passes), `wakes`, `irqs`, `lost`, then the interrupts by

@@ -260,8 +260,8 @@ struct Msix {
     __atomic_store_n(&dpBits, split ? kMsixSplitDpBits : kMsixSharedDpBit, __ATOMIC_RELEASE);
   }
 
-  // The vectors of one interrupt, never 0.
-  void delivered(uint32_t vectors)
+  // The vectors of one interrupt, never 0. True when one of them is nobody's.
+  bool delivered(uint32_t vectors)
   {
     const uint32_t dp = dpMask();
     if (vectors & (kMsixNonDpBits & ~(1u << kMsixVecCe))) __atomic_add_fetch(&mhiIrqs, 1, __ATOMIC_RELAXED);
@@ -272,12 +272,25 @@ struct Msix {
           __atomic_add_fetch(&dpRingIrqs[__builtin_ctz(rings)], 1, __ATOMIC_RELAXED);
       __atomic_add_fetch(&dpIrqs, 1, __ATOMIC_RELEASE);
     }
-    if (const uint32_t unassigned = vectors & ~(kMsixNonDpBits | dp)) {
+    const uint32_t unassigned = vectors & ~(kMsixNonDpBits | dp);
+    if (unassigned) {
       __atomic_or_fetch(&unassignedBits, unassigned, __ATOMIC_RELAXED);
       __atomic_add_fetch(&unassignedIrqs, 1, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&lastBits, vectors, __ATOMIC_RELAXED);
+    return unassigned != 0;
   }
 };
+
+// One entry of the handler, after MsiReceiver::take: an empty status or a vector nobody owns is one stray for the line's storm
+// guard (`stray()`: true once the line is off). True: wake the thread. It also wakes for a vector nobody owns, because only the
+// thread takes the receiver's mask off again, and when the line goes off, so that its sleeps get short at once.
+template <class Stray>
+inline bool msixEntry(Msix &msix, uint32_t vectors, Stray stray)
+{
+  const bool unexpected = !vectors || msix.delivered(vectors);
+  const bool off = unexpected && stray();
+  return vectors || off;
+}
 
 }  // namespace pianowifi

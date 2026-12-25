@@ -75,22 +75,37 @@ struct FakeLine {
   pianowifi::MsiReceiver receiver;
   pianowifi::Msix msix;
   uint32_t wakes = 0, strays = 0;
+  // PianoIrq.h SpiLine: the guard, and the line it turns off at the distributor
+  pianoirq::StormGuard guard = pianoirq::stormGuard(100, 2000);
+  bool on = true;
+  uint64_t now = 0;
   struct Io {
     FakeReceiver &rx;
     uint32_t read(uint32_t reg) const { return rx.read(reg); }
     void write(uint32_t reg, uint32_t value) const { rx.write(reg, value); }
   };
   void start() { receiver.start(Io{rx}, pianowifi::kMsixTargetAddr); }
+  // the radio pass ends (irqClose) and the next begins (irqOpen)
+  void close()
+  {
+    on = false;
+    receiver.stop(Io{rx});
+  }
+  void open()
+  {
+    start();
+    guard = pianoirq::stormGuard(guard.window, guard.limit);
+    on = true;
+  }
   bool line() const { return (rx.status & rx.enabled & ~rx.masked) != 0; }
   void dispatch()
   {
-    const uint32_t vectors = receiver.take(Io{rx});
-    if (vectors) {
-      msix.delivered(vectors);
-      ++wakes;
-    } else {
+    if (!on) return;
+    wakes += pianowifi::msixEntry(msix, receiver.take(Io{rx}), [&] {
       ++strays;
-    }
+      if (guard.stray(now)) on = false;
+      return !on;
+    });
   }
   void sleep() { receiver.arm(Io{rx}); }
 };
@@ -112,13 +127,13 @@ void receiverVectors()
     l.sleep();
   }
   CHECK(l.msix.mhiIrqs == 3 && l.msix.ceIrqs == 1 && l.msix.dpIrqCount() == 1 && l.msix.unassignedIrqs == 0 && !l.strays);
-  // a vector nobody owns wakes the thread as well: only the thread takes the mask off again
+  // a vector nobody owns is a stray for the line's storm guard, and wakes the thread: only that takes the mask off again
   l.rx.raise(kMsixMsiVectorCount - 1);
   l.dispatch();
-  CHECK(!l.line() && l.wakes == delivered + 1 && l.msix.unassignedIrqs == 1 && l.msix.unassignedBits == 0x80000000u);
+  CHECK(!l.line() && l.wakes == delivered + 1 && l.msix.unassignedIrqs == 1 && l.msix.unassignedBits == 0x80000000u && l.strays == 1);
   l.sleep();
-  l.dispatch();   // nothing latched: a stray for the line's storm guard
-  CHECK(l.strays == 1 && l.wakes == delivered + 1);
+  l.dispatch();   // nothing latched: a stray too, and nothing to wake for
+  CHECK(l.strays == 2 && l.wakes == delivered + 1);
 }
 
 void receiverSplitDp()
@@ -136,6 +151,7 @@ void receiverSplitDp()
   l.sleep();
   CHECK(l.line());
   l.dispatch();
+  CHECK(l.strays == 2);   // one an entry, whatever else the word carries
   CHECK(l.rx.status == 0 && l.wakes == 2 && l.msix.lastBits == 0x80000228u && l.msix.ceIrqs == 1);
   CHECK(l.msix.dpIrqCount() == 1);
   CHECK(l.msix.dpRingIrqCount(DpMsiRing::tcl) == 1 && l.msix.dpRingIrqCount(DpMsiRing::rel3) == 1);
@@ -155,6 +171,66 @@ void receiverSplitDp()
   l.rx.raise(9);
   l.dispatch();
   CHECK(l.msix.dpIrqCount() == 6 && l.msix.unassignedIrqs == 3 && l.msix.unassignedBits == 0x80000210u);
+}
+
+// A vector nobody owns, again and again: every entry masks the receiver and the thread unmasks it before its sleep, so nothing
+// but the guard ends it. With the line off the thread goes on in short sleeps, and the next radio pass has its interrupts back.
+void unassignedStorm()
+{
+  using namespace pianowifi;
+  FakeLine l;
+  l.start();
+  struct Port {
+    FakeLine &l;
+    uint32_t seen;
+    bool ring;
+    uint32_t &waitedMs;
+    bool kicked() const { return l.wakes != seen; }
+    bool entries() const { return ring; }
+    void arm() const { l.sleep(); }
+    bool wait(uint32_t ms) const
+    {
+      waitedMs = ms;
+      if (l.line()) l.dispatch();
+      return kicked();
+    }
+    bool live() const { return l.on && l.receiver.open; }
+    uint64_t interrupts() const { return l.receiver.count(); }
+  };
+  SleepWatch watch;
+  uint32_t waited = 0;
+  auto sleep = [&] { return sleepForWork(watch, Port{l, l.wakes, false, waited}, kSleepMaxMs); };
+
+  // slow ones never trip it
+  for (unsigned i = 0; i < 5000; ++i) {
+    l.now += 1;   // ms: 100 in the guard's window
+    l.rx.raise(31);
+    CHECK(sleep() == Slept::interrupt);
+  }
+  CHECK(l.on && l.strays == 5000);
+  l.now += 1000;
+  unsigned turns = 0;
+  for (; l.on && turns < 10000; ++turns) {   // no time passes: a storm
+    l.rx.raise(31);
+    CHECK(sleep() == Slept::interrupt);      // the last one as well: the thread hears that the line went off
+  }
+  CHECK(!l.on && turns == 2001 && l.strays == 7001 && l.msix.unassignedIrqs == 7001);
+
+  // the line is off: whatever latches interrupts nobody, and the thread looks at its rings every kSleepLostMs
+  const uint32_t wakes = l.wakes;
+  for (unsigned i = 0; i < 100; ++i) {
+    l.rx.raise(31);
+    l.rx.raise(kMsixVecCe);
+    CHECK(sleep() == Slept::clock && waited == kSleepLostMs);
+  }
+  CHECK(l.wakes == wakes && l.strays == 7001);
+
+  l.close();
+  l.open();
+  CHECK(!l.line());
+  l.rx.raise(kMsixVecCe);
+  CHECK(sleep() == Slept::interrupt && l.msix.ceIrqs == 1);
+  CHECK(sleep() == Slept::clock && waited == kSleepMaxMs);
 }
 
 // ---- the ring words: the fields ath12k programs, as this driver's users meet them ----
@@ -775,6 +851,7 @@ int main()
   receiverFacts();
   receiverVectors();
   receiverSplitDp();
+  unassignedStorm();
   ringWords();
   ringProgram();
   lowThresholdWakeRefills();
