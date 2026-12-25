@@ -47,8 +47,8 @@ The raw argv below is read from each source plist. **W** means
 These are effective staging rules, not a readback of production files. All jobs are default-on except the
 retired Core Image compatibility agent, which is still installed with `Disabled = true`.
 
-(Historical table: the per-job sources below were removed on 2026-12-24; the startup jobs are now launchd jobs in the
-App-cryptex view, [startup-jobs.md](../startup-jobs.md).)
+(Historical table: the per-job sources below are gone; the tasks run under two helpers whose plists are in the App-cryptex view,
+[startup-jobs.md](../startup-jobs.md).)
 
 | Repository source plist | Installed plist | Exact Label | Source ProgramArguments | Staging / default |
 |---|---|---|---|---|

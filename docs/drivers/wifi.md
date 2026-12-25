@@ -2445,7 +2445,7 @@ the current implementation or a pending checklist.
    `piano-wifi=6`; a write needs root and exactly one profile; a read returns `not set` or `set (generation N): a network name
    of N byte(s), WPA2-PSK with a passphrase, the access point given/not given, the station's address given/not given`; the
    profile is wiped when the radio stops), and the userland unit `piano-wifi-join` (`configs/userland.toml`):
-   `/usr/local/libexec/piano-wifi-join`, run once at boot by `com.unixnu.piano-wifi-join`, which refuses a profile file that is
+   `/usr/local/libexec/piano-wifi-join`, run once at boot as the last step of the `com.unixnu.piano-airportd-kick` task, which refuses a profile file that is
    not root's with mode 600 in a directory of root's with mode 700, reads it, hands it over and wipes its copy; its log
    and the kernel's line carry lengths only. **The file the owner writes**
    **Boot transaction update (2026-11-18; host verified, tablet qualification pending):** the daemon now waits until

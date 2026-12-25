@@ -150,7 +150,7 @@ and `verified` says what the host test guards. The two owner-free ones run on ev
 |---|---|---|
 | `lock-screen-setting-untouched` | the owner's two Lock Screen values, then this boot's log of `piano-power-settings` | a Lock Screen write: `askForPassword 0 -> 1, askForPasswordDelay 300 -> 0` (written at every start before 2026-12-09, so "after 5 minutes" was "immediately" again after a reboot) |
 | `spotlight-flags-not-rewritten` | `mdutil -s` of `/` and Data, then this boot's log of the two Spotlight units | `volumes: indexing on ... (mdutil -i on)` and `spotlight: indexing paused on ... (mdutil -i off)`: the owner's `mdutil -i off` turned back on |
-| `lw-quiet-active-resumed-at-login` | launchd state of the temporarily restored `piano-lw-quiet`, the console owner and `audiomxd`'s process state | `lw-quiet=active` plus `lw-quiet=resumed-at-login`; `lw-quiet=inactive` or `lw-quiet=not-resumed-at-login` fails. TODO(macos-27.3-ga): remove with the temporary macOS 27.3 beta workaround |
+| `lw-quiet-active-resumed-at-login` | process of the temporarily restored `piano-lw-quiet` task, the console owner and `audiomxd`'s process state | `lw-quiet=active` plus `lw-quiet=resumed-at-login`; `lw-quiet=inactive` or `lw-quiet=not-resumed-at-login` fails. TODO(macos-27.3-ga): remove with the temporary macOS 27.3 beta workaround |
 
 The first two read FAIL on the old units only on a boot where the owner's value was actually being overwritten (the old daemon
 wrote nothing when the values already were 1 and 0): that is the boot where the row matters. A `nore` pattern is never spelled in

@@ -162,7 +162,7 @@ A complete host Core Image replay also exposes missing Metal function return/arg
 The selected legacy path bypasses both missing contracts with the existing seed GPU; no GPU replacement is required.
 The userland compatibility agent therefore selects Core Image's existing legacy CIKL metadata path for UID 501 through its
 `com.apple.coreimage` preference suite and the GUI session environment before apps launch. This affects custom CIKL kernels in that user's apps; it leaves ordinary Metal rendering
-available. The helper saves the prior typed preference and GUI environment value and restores them with `piano-coreimage-compat --remove`. The normal
+available. The helper saves the prior typed preference and GUI environment value and restores them with `piano-coreimage-compat --remove` (helper and agent deleted on 2026-12-26; see the follow-up below). The normal
 Metal CIKL path can return when the frontend supplies full function reflection. No Apple app binary or resource is modified.
 
 2026-12-19 follow-up: the legacy policy is retired (cikl1), and the Direct device repeated the abort at

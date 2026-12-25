@@ -14,13 +14,13 @@ JOB=/Library/LaunchAgents/com.unixnu.piano-rotated.plist
 [ "$(id -u)" = 0 ] || { echo "install-piano-rotated.sh: run as root" >&2; exit 1; }
 install -d -o root -g wheel -m 755 /usr/local/libexec
 install -o root -g wheel -m 755 "$S/piano-rotated" /usr/local/libexec/piano-rotated
-# On a managed installation, the two existing jobs own the session policy.
+# On a managed installation, the session helper (or Piano Monitor's agent of an older kit) runs it.
 # A standalone binary update must not reinstall the legacy mixed-session job.
-if [ -f /usr/local/libexec/piano-startup-retired.tsv ] ||
+if [ -f /usr/local/libexec/PianoHelper ] ||
    [ -f /Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-rotated.plist ]; then
   U=$(stat -f %u /dev/console)
-  if [ -f /usr/local/libexec/piano-startup-retired.tsv ]; then
-    for service in "gui/$U/com.unixnu.piano-session-support" gui/0/com.unixnu.piano-loginwindow-support; do
+  if [ -f /usr/local/libexec/PianoHelper ]; then
+    for service in "gui/$U/com.unixnu.piano-session" gui/0/com.unixnu.piano-session; do
       if launchctl print "$service" >/dev/null 2>&1; then launchctl kill SIGUSR1 "$service"; fi
     done
   else

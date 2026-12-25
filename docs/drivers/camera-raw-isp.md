@@ -283,9 +283,8 @@ budgeted alongside client retention, not multiplied away by a claim of zero-copy
 `kCVPixelBufferMetalCompatibilityKey` permits a compatible buffer; it does not execute Metal.
 The extension has no compute pipeline or command-buffer demosaic. The still verifier's
 [PianoCameraCapture.m][capture]: `FrameSink` uses a **software CIContext** to save PNGs.
-[coreimage-compat.m][ci-compat]: `main` selects legacy CIKL metadata through
-`CI_USE_MTL_DAG_FOR_CIKL_SRC=0` for app effects, preserving/restoring prior typed values.
-That workaround concerns Core Image effect compilation/reflection; it is not camera ISP acceleration.
+The former `coreimage-compat.m` selected legacy CIKL metadata through `CI_USE_MTL_DAG_FOR_CIKL_SRC=0` for app effects. That
+workaround concerned Core Image effect compilation/reflection, not camera ISP acceleration; retired 2026-12-19, deleted 2026-12-26.
 The existing [GPU userspace](gpu-userspace.md) and [installed Core Image results](../results-2026-11-26.md#core-image-and-metal)
 establish a useful platform starting point, not full-resolution camera compute performance.
 
@@ -436,7 +435,6 @@ of the existing daily path unless explicitly scoped to current behavior.
 | GPU full-mode throughput and bounded memory | unknown | `CameraOutput.h:kPianoDeliveryBuffers`; no camera compute benchmark or full-mode retention trial |
 | Native full-CSID/TFE hardware ISP | ours-missing | `CameraStream.h:Stream::up` configures lite RDI only; K `camss-vfe-gen4.c:vfe_pix_start` and `camss-csid-980.c:__csid_configure_ipp_stream` are reference alternatives |
 | Hardware 8160-wide demosaic and output colour contract | unknown | K `camss-vfe-gen4.c:vfe_pix_980_defaults`, `vfe_pix_cst_config`; width note at 7008, full-range BT.601 differs from daily `420v` |
-| Core Image legacy CIKL selection/check/restore | ours-OK | `tooling/camera/extension/coreimage-compat.m:main`; effect compatibility, not Bayer conversion |
 | Daily output cadence, stale limit and buffer bounds | ours-OK | `CameraOutput.h:pianoOutputDurationValid`, `pianoOutputSourceFresh`; provider `readLive`, `tick`; local-buffer provider tests |
 | Front-first discovery and read-only default diagnosis | ours-OK | `PianoCameraExtension.m:PianoProviderSource`; `camera-default.m:checkTargets`, `appChoiceKey`, `validHistory` |
 | Guaranteed front selection in current stock-app state | unknown | `camera-default.m:applyTargets` preserves real choices; QuickTime separate saved choice overrides history; no live preferences read |
@@ -541,7 +539,6 @@ Linux ISP implementation or prior daily movie result cannot independently releas
 [capture]: ../../tooling/camera/extension/PianoCameraCapture.m
 [grab]: ../../tooling/native/piano-camera-grab/piano-camera-grab.c
 [defaults]: ../../tooling/camera/extension/camera-default.m
-[ci-compat]: ../../tooling/camera/extension/coreimage-compat.m
 [app-check]: ../../tooling/native/piano-cam-apps-check
 [extra]: ../extra-ram.md#history
 [ram-patch]: ../../firmware/patches/darwinboot/0002-DarwinBoot-region1-extra-ram-reserve-and-publish.patch

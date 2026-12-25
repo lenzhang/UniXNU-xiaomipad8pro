@@ -201,7 +201,7 @@ def main():
         root = Path(tmp)
         rollback = root / 'rollback-kit'
         pins = {}
-        compose['archive_rollback'](args.previous_live, rollback, pins)
+        compose['archive_rollback'](args.previous_live, rollback, pins, '/private/var/piano/userland')
         for name, expected in pins['userland_rollback'].items():
             assert compose['digest'](rollback / name) == expected
         subprocess.run(['/bin/sh', '-n', rollback / 'apply-update.sh'], check=True)

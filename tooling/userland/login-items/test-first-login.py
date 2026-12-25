@@ -221,5 +221,31 @@ class FirstLogin(unittest.TestCase):
                 self.run_worker(shell, '--queue', str(tmp / 'manifest.tsv'))
                 self.assertEqual((self.root / STATE / 'pending/501').read_text(), PROFILE)
 
+    def test_the_passd_policy_runs_after_the_registration_unless_it_is_switched_off(self):
+        """The step was a login job of its own. Its owner's choice still counts, in either form an earlier layout left it."""
+        label, preferences = 'com.unixnu.piano-passd-policy', 'Library/Preferences/com.unixnu.piano.startup-'
+        cases = (('on', None, None, ['--install']),
+                 ('disabled', 'disabled', f'{label}\n', []),
+                 ('migrated', 'migrated', f'gui/501 {label} disabled\n', []),
+                 ('migrated-on', 'migrated', f'gui/501 {label} enabled\n', ['--install']),
+                 ('other-label', 'disabled', f'{label}-other\n', ['--install']))
+        for name, file, text, expected in cases:
+            with self.subTest(name=name):
+                self.fixture(name)
+                write(self.root / 'usr/local/libexec/piano-passd-policy',
+                      '#!/bin/sh\necho "$*" >> "$LAUNCHD/passd"\nexit 3\n', 0o755)
+                if file:
+                    write(self.root / (preferences + file), text)
+                self.run_worker('/bin/sh', '--run')   # the step's own failure does not park the registration
+                ran = self.launchd / 'passd'
+                self.assertEqual(ran.read_text().splitlines() if ran.exists() else [], expected)
+                self.assertEqual((self.entries('done'), self.entries('failed')), (['501'], []))
+        self.fixture('parked')   # no policy step when the registration itself failed
+        write(self.root / 'usr/local/libexec/piano-passd-policy', '#!/bin/sh\necho "$*" >> "$LAUNCHD/passd"\n', 0o755)
+        self.exit_code('monitor', 1)
+        self.run_worker('/bin/sh', '--run')
+        self.assertFalse((self.launchd / 'passd').exists())
+
+
 if __name__ == '__main__':
     unittest.main()
