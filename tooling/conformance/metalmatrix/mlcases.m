@@ -2,7 +2,7 @@
 // mlcases: the pictures of memoryless render targets, each pixel against the value computed here.
 //   xcrun clang -O2 -fobjc-arc -arch arm64 -mmacosx-version-min=27.0 -framework Foundation -framework Metal mlcases.m -o mlcases
 //   ./mlcases [ROW ...]     one line per row, exit 1 when a row is wrong; run each row in a process of its own on a tablet
-// Rows: msaa.resolve, msaa.array, depth, stencil, d32s8.4x, fetch.rgba16f, fetch.r32f, fetch.layers, fetch.heap, fetch.many
+// Rows: msaa.resolve, msaa.array, depth, stencil, d32s8.4x, fetch.rgba16f, fetch.r32f, fetch.layers, fetch.heap, fetch.clear (cleared, never written by a draw), fetch.many
 // (602 draws, copy and use in turn, CoreGraphics' canvas shape), fetch.screen (3048x2032, the composite pass), unused, twice,
 // refused.sample, refused.blit (the command buffer fails, as on Apple's driver).
 #import <Foundation/Foundation.h>
@@ -139,6 +139,10 @@ static NSString *row(NSString *name) {
     MEMORYLESS(m, one ? MTLPixelFormatR32Float : MTLPixelFormatRGBA16Float, w, h, 1, layers, ML, heap); if (heap.usedSize) return @"heap bytes used";
     MTLRenderPassDescriptor *p = passInto(out); put(p.colorAttachments[1], m, MTLStoreActionDontCare); p.colorAttachments[1].loadAction = MTLLoadActionDontCare;
     if (layers > 1) { MEMORYLESS(d, MTLPixelFormatDepth32Float, w, h, 1, layers, ML, nil); z = d; put(p.depthAttachment, z, MTLStoreActionDontCare); }
+    if ([name isEqual:@"fetch.clear"]) { // the copy's clear value stands for RED * 0.5 + 0.25
+      p.colorAttachments[1].loadAction = MTLLoadActionClear; p.colorAttachments[1].clearColor = MTLClearColorMake(RED.x * 0.5 + 0.25, RED.y * 0.5 + 0.25, RED.z * 0.5 + 0.25, 1);
+      const Draw d[] = {{@"fill", full(BLUE, 0)}, {@"use", left(BLUE, 0)}};
+      return (why = run(p, d, 2, 1, nil)) ? why : check(out, 0, rot(RED, 1), BLUE); }
     if ([name isEqual:@"unused"]) { const Draw d[] = {{@"fill", full(BLUE, 0)}, {@"fill", left(RED, 0)}};
       return (why = run(p, d, 2, 1, nil)) ? why : check(out, 0, RED, BLUE); }
     NSString *cp = one ? @"copy1" : @"copy", *us = one ? @"use1" : @"use";
@@ -166,7 +170,7 @@ int main(int argc, char **argv) { @autoreleasepool {
   SEL sel = sel_registerName("supportsMemorylessRenderTargets");
   printf("device %s supportsMemorylessRenderTargets=%s\n", D.name.UTF8String,
          [(id)D respondsToSelector:sel] ? [[(id)D valueForKey:@"supportsMemorylessRenderTargets"] boolValue] ? "YES" : "NO" : "-");
-  NSArray *rows = [@"unused depth twice stencil msaa.resolve msaa.array d32s8.4x fetch.rgba16f fetch.r32f fetch.layers fetch.heap fetch.many "
+  NSArray *rows = [@"unused depth twice stencil msaa.resolve msaa.array d32s8.4x fetch.rgba16f fetch.r32f fetch.layers fetch.heap fetch.clear fetch.many "
                     "fetch.screen refused.sample refused.blit" componentsSeparatedByString:@" "];
   if (argc > 1) { NSMutableArray *a = [NSMutableArray array]; for (int i = 1; i < argc; ++i) [a addObject:@(argv[i])]; rows = a; }
   int bad = 0;
