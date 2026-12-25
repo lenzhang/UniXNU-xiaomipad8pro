@@ -231,13 +231,13 @@ static unsigned directStatsLines(DirectStatsSink sink, void* context) noexcept
                     " upload_bytes_direct=%llu upload_bytes_staged=%llu readbacks_cpu=%llu readbacks_waited=%llu"
                     " readbacks_gpu=%llu readback_bytes=%llu gpu_copies=%llu gpu_copy_blits=%llu gpu_copy_bytes=%llu"
                     " cpu_copies_wide_samples=%llu cpu_copies_unaligned=%llu cpu_copy_bytes=%llu cpu_upload_us=%llu"
-                    " cpu_staging_us=%llu cpu_readback_us=%llu cpu_copy_us=%llu uploads_staging_refused=%llu",
+                    " cpu_staging_us=%llu cpu_readback_us=%llu cpu_copy_us=%llu uploads_staging_refused=%llu uploads_joined=%llu",
                     U(t.uploads_direct), U(t.uploads_staged_busy), U(t.uploads_staged_ubwc), U(t.uploads_waited),
                     U(t.upload_bytes_direct), U(t.upload_bytes_staged), U(t.readbacks_cpu), U(t.readbacks_waited),
                     U(t.readbacks_gpu), U(t.readback_bytes), U(t.gpu_copies), U(t.gpu_copy_blits),
                     U(t.gpu_copy_bytes), U(t.cpu_copies_wide_samples), U(t.cpu_copies_unaligned),
                     U(t.cpu_copy_bytes), U(t.cpu_upload_us), U(t.cpu_staging_us), U(t.cpu_readback_us),
-                    U(t.cpu_copy_us), U(t.uploads_staging_refused));
+                    U(t.cpu_copy_us), U(t.uploads_staging_refused), U(t.uploads_joined));
     });
     emit("pipeline", [&](dstats::StatsLine& line) {
         static constexpr const char* kinds[] = {"render", "compute"};

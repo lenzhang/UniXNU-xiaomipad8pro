@@ -108,7 +108,6 @@ void canvas_passes_measure(std::span<const uint8_t> library)
     CanvasPage page(library);
     constexpr unsigned buffers = 38, circles = 8, frames = 6; // 912 batched passes and uploads per frame
     const auto frame = [&] {
-        uint64_t retire = 0;
         for (unsigned buffer = 0; buffer < buffers; ++buffer) {
             page.circles(circles);
             page.engine.submit_queued();
@@ -116,7 +115,6 @@ void canvas_passes_measure(std::span<const uint8_t> library)
                 page.engine.drain();
         }
         page.engine.drain();
-        return retire;
     };
     frame();
     for (unsigned sample = 0; sample < 9; ++sample) {
@@ -128,5 +126,133 @@ void canvas_passes_measure(std::span<const uint8_t> library)
         std::printf("measure canvas sample=%u us upload=%.3f record=%.3f encode=%.3f submit=%.3f pass=%.3f frame_ms=%.3f\n", sample,
                     us(0, count), us(1, passes), us(2, passes), us(3, passes), us(1, passes) + us(2, passes) + us(3, passes),
                     double(page.ns[0] + page.ns[1] + page.ns[2] + page.ns[3]) / frames / 1e6);
+    }
+    // Gradient uploads in a row, fewer than one kernel job holds, so that the fake kernel is not timed: into one texture they
+    // share streams, alternating between two they cannot.
+    for (const unsigned textures : {2u, 1u}) {
+        std::array<double, 9> samples;
+        const std::array<uint32_t, 2> stops{0xf2ff80a0, 0x4000e060};
+        for (auto& sample : samples) {
+            uint64_t spent = 0;
+            for (unsigned i = 0; i < 30; ++i) {
+                const auto from = CanvasPage::now();
+                for (unsigned upload = 0; upload < 100; ++upload)
+                    page.engine.transfer_texture(tex::Transfer::region(page.gradient_layout, 0, 0, upload / textures * 2 % 64, 0, 0, 2, 1, 1,
+                                                                       0, 0),
+                                                 page.gradients[upload % textures], const_cast<uint32_t*>(stops.data()), true);
+                spent += CanvasPage::now() - from;
+                page.engine.submit_queued();
+                page.engine.drain();
+            }
+            sample = double(spent) / 3000 / 1e3;
+        }
+        std::ranges::sort(samples);
+        std::printf("measure upload textures=%u us=%.3f\n", textures, samples[samples.size() / 2]);
+    }
+    // One small quad against many draws of the same state: the fixed part of a pass and the part per draw.
+    for (const unsigned draws : {1u, 2u, 16u, 256u}) {
+        std::array<double, 9> samples;
+        for (auto& sample : samples) {
+            page.ns = {};
+            for (unsigned i = 0; i < 480; ++i) {
+                auto mark = CanvasPage::now();
+                page.pass(page.canvas, CanvasPage::canvas_width, CanvasPage::canvas_height, tiler::LoadAction::Load, draws, page.mask,
+                          page.mask_layout, mark);
+                if (i % 16 == 15)
+                    page.engine.submit_queued(), page.engine.drain();
+            }
+            sample = double(page.ns[1] + page.ns[2] + page.ns[3]) / 480 / 1e3;
+        }
+        std::ranges::sort(samples);
+        std::printf("measure pass draws=%u us=%.3f\n", draws, samples[samples.size() / 2]);
+    }
+}
+
+// Core Graphics writes a frame's gradients as hundreds of 2x1 uploads into one 2048x32 texture before the pass that samples them. Such
+// a run shares streams; the texture holds what the uploads, done one after the other, leave.
+void upload_join(std::span<const uint8_t>)
+{
+    using namespace texture_transfer_tests;
+    const auto gradients = [](M mode) { return tex::TextureSpec{.format = F::rgba8_unorm, .mode = mode, .width = 2048, .height = 32}; };
+    struct Run {
+        Fixture f;
+        Texture atlas, other;
+        RenderBuffer snapshot = f.engine.allocate(256);
+        unsigned seed = 3;
+        explicit Run(const tex::TextureSpec& spec) : atlas(texture(f.engine, spec, 1)), other(texture(f.engine, spec, 2)) {}
+        void upload(Texture& t, const Region& where)
+        {
+            const auto region = transfer(t.layout, where);
+            auto source = pattern(region.size, seed++);
+            f.engine.transfer_texture(region, t.gpu, source.data(), true);
+            auto in_tiles = stored(source, region);
+            cpu_view(region).copy(t.reference.contents().data(), in_tiles.data(), true);
+        }
+        void check(const Texture& t, const std::string& what)
+        {
+            const auto whole = transfer(t.layout, {});
+            std::vector<std::byte> read(whole.size), expected(whole.size);
+            f.engine.transfer_texture(whole, t.gpu, read.data(), false);
+            cpu_view(whole).copy(t.reference.contents().data(), expected.data(), false);
+            require(read == stored(std::move(expected), whole), what);
+        }
+    };
+    for (const auto mode : {M::ubwc, M::tiled}) {
+        const std::string name = mode == M::ubwc ? "ubwc" : "tiled";
+        Run run(gradients(mode));
+        const auto queue_use = [&](Texture& t) { queue_reader(run.f.engine, t.gpu, run.snapshot); };
+        const auto counted = [&](auto&& uploads) {
+            const auto before = texture_transfer_stats();
+            uploads();
+            return delta(before);
+        };
+        // 300 circles, each a row and column of its own.
+        queue_use(run.atlas);
+        auto d = counted([&] {
+            for (uint32_t i = 0; i < 300; ++i)
+                run.upload(run.atlas, {.x = (i / 32) * 4 % 2046, .y = i % 32, .width = 2, .height = 1});
+        });
+        require(d.uploads_staged_ubwc + d.uploads_staged_busy == 300 && d.uploads_waited == 0, name + ": 300 staged uploads");
+        std::printf("upload-join %s: %llu of 300 uploads joined the one before\n", name.c_str(), (unsigned long long)d.uploads_joined);
+        require(d.uploads_joined >= 300 - 300 / 12, name + ": a run of small uploads shares its streams");
+        run.check(run.atlas, name + ": every row holds its gradient");
+
+        // An upload over a queued one runs after it.
+        queue_use(run.atlas);
+        d = counted([&] {
+            for (uint32_t i = 0; i < 40; ++i)
+                run.upload(run.atlas, {.x = i % 3, .y = 5, .width = 2, .height = 1});
+        });
+        run.check(run.atlas, name + ": the last of overlapping uploads stands");
+        require(d.uploads_joined <= 40 / 3, name + ": an upload over a queued one keeps its own stream"); // x = 2, then 0, is disjoint
+
+        // A use of the texture between two uploads sees the first alone; an upload elsewhere ends the run.
+        queue_use(run.atlas);
+        queue_use(run.other);
+        d = counted([&] {
+            run.upload(run.atlas, {.x = 0, .y = 0, .width = 64, .height = 1});
+            queue_use(run.atlas);
+            run.upload(run.atlas, {.x = 0, .y = 1, .width = 2, .height = 1});
+            run.upload(run.other, {.x = 0, .y = 1, .width = 2, .height = 1});
+            run.upload(run.atlas, {.x = 0, .y = 2, .width = 2, .height = 1});
+        });
+        require(d.uploads_joined == 0, name + ": no upload joins past a use or another texture's upload");
+        run.check(run.atlas, name + ": uploads around a use");
+        run.check(run.other, name + ": the other texture");
+
+        // Another command buffer's upload is its own job entry; a large one keeps its own staging memory.
+        queue_use(run.atlas);
+        d = counted([&] {
+            run.upload(run.atlas, {.x = 8, .y = 0, .width = 2, .height = 1});
+            {
+                RenderResidencyScope scope(std::make_shared<int>(1));
+                run.upload(run.atlas, {.x = 8, .y = 1, .width = 2, .height = 1});
+            }
+            run.upload(run.atlas, {.x = 0, .y = 8, .width = 2048, .height = 8});
+            run.upload(run.atlas, {.x = 8, .y = 2, .width = 2, .height = 1});
+        });
+        require(d.uploads_joined == 0, name + ": one owner, small uploads only");
+        run.check(run.atlas, name + ": uploads of two owners and a large one");
+        run.f.engine.drain();
     }
 }
