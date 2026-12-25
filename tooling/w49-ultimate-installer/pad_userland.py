@@ -459,6 +459,7 @@ REGISTRATION_UID = re.compile(r"(?:^|: )piano-first-login: registration pending 
 REGISTRATION_ONLY_LINE = re.compile(
     r"PIANO_AQUA\t.*"
     r"|piano-userland: [A-Za-z0-9][\w.-]*: .*"
+    r"|piano-userland: task (?:system|aqua|loginwindow): \S+ (?:on|off|absent)"
     r"|piano-userland: --check done: failed \(changed:\)"
     r"|piano-passd-policy: PASS .*"
     r"|Piano Monitor: queued for first login of uid [1-9][0-9]*"
@@ -715,8 +716,8 @@ def aqua_session(run, log, mode, *pins, login=None):
 def qualify_jobs(manifest, session):
     rows, errors = parse_manifest(manifest.splitlines())
     check(not errors, "Invalid qualification manifest")
-    # --check emits job rows in manifest order. A label can exist in both system and Aqua. View jobs are file rows in the
-    # manifest, but they still require real launchd evidence and the expected definition path (never an empty evidence set).
+    # --check emits job rows in manifest order. A label can exist in both system and Aqua. The startup helpers and the recovery
+    # shell (docs/startup-jobs.md) are file rows of the App-cryptex view: launchd must have loaded each from its view path.
     jobs = {}
     for _, row in rows.values():
         view = Path(row[8]).parent.as_posix() in (
@@ -733,18 +734,20 @@ def qualify_jobs(manifest, session):
     # Older stages can have the same files without this registration job.
     bundled = []
     worker = "/usr/local/libexec/piano-first-login"
+    helper = "com.unixnu.piano-system" in jobs
     consolidated = any(kind == "daemon" and on == "1" for kind, on, _ in jobs.get("com.unixnu.piano-system-support", ()))
     if any(kind == "daemon" and on == "1" for kind, on, _ in jobs.get("com.unixnu.piano-first-login", ())) or (
-            consolidated and any(row[8] == worker and row[2] == "1" for _, row in rows.values())):
+            (helper or consolidated) and any(row[8] == worker and row[2] == "1" for _, row in rows.values())):
         prefix = MONITOR_BUNDLE + "Library/LaunchAgents/"
         for _, row in rows.values():
             if row[1:3] == ["file", "1"]:
-                if row[8].startswith(prefix) and row[8].endswith(".plist"):
+                if row[8].startswith(prefix) and row[8].endswith(".plist") and not helper:   # with the helper they are tasks
                     bundled.append(Path(row[8]).stem)
                 elif row[8] == MONITOR_BUNDLE + "MacOS/PianoMonitor":
                     bundled.append("PianoMonitor (login item)")
     passd_job = "com.unixnu.piano-passd-policy"
-    check_policy = any(kind == "agent" and on == "1" for kind, on, _ in jobs.get(passd_job, ())) or passd_job in bundled
+    check_policy = any(kind == "agent" and on == "1" for kind, on, _ in jobs.get(passd_job, ())) or (
+        passd_job in bundled or helper)
     pending = []
     for line in session.output.splitlines():
         match = re.fullmatch(r"piano-userland: (\S+): (.*)", line)
@@ -755,7 +758,7 @@ def qualify_jobs(manifest, session):
                 check(": PENDING " not in line and ": an agent; nobody is logged in:" not in line,
                       f"Unexpected unverified userland item: {line}")
             continue
-        label, detail = match.groups()
+        label, detail = match[1], re.sub(r" \(deferred: console uid \d+\)$", "", match[2])
         kind, on, dest = jobs[label].pop(0)
         if not jobs[label]:
             del jobs[label]

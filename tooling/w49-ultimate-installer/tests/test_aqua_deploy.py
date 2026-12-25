@@ -2,7 +2,6 @@
 import gzip
 import os
 from pathlib import Path
-import plistlib
 import shlex
 import shutil
 import subprocess
@@ -330,48 +329,38 @@ mkdir -p "$TABLET/loaded/gui/501"; touch "$TABLET/loaded/gui/501/{AGENT}"
         logged_in = stable + f"piano-userland: {aqua}: loaded in gui/501\n"
         self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", logged_in)))
 
-    def test_view_stage_requires_every_real_job_and_its_expected_path(self):
-        root = Path(__file__).resolve().parents[2]
-        source = root / "userland/startup-jobs"
-        jobs = []
-        for directory in ("LaunchDaemons", "LaunchAgents"):
-            for plist in sorted((source / directory).glob("com.unixnu.piano-*.plist")):
-                label = plistlib.loads(plist.read_bytes())["Label"]
-                jobs.append((label, f"/private/var/ngpu/app-library/{directory}/{plist.name}", directory))
-        self.assertEqual(len(jobs), 34)
-        manifest = "".join(
-            f"unit\tfile\t1\t0644\troot\twheel\t{'a' * 64}\tfiles/unit/{i}\t{dest}\t-\n"
-            for i, (_, dest, _) in enumerate(jobs))
-        canonical = "/System/Volumes/Preboot/Cryptexes/App/System/Library/"
+    def test_helper_stage_requires_the_three_jobs_from_the_view(self):
+        view, canonical = "/private/var/ngpu/app-library/", "/System/Volumes/Preboot/Cryptexes/App/System/Library/"
+        jobs = {"com.unixnu.piano-system": "LaunchDaemons", "com.unixnu.pianousb-shell": "LaunchDaemons",
+                "com.unixnu.piano-session": "LaunchAgents"}
+        monitor = "/Applications/PianoMonitor.app/Contents/"
+        files = [f"{view}{folder}/{label}.plist" for label, folder in jobs.items()] + [
+            "/usr/local/libexec/piano-first-login", monitor + "MacOS/PianoMonitor",
+            monitor + "Library/LaunchAgents/com.unixnu.piano-osk-watch.plist"]
+        manifest = "".join(f"unit\tfile\t1\t0644\troot\twheel\t{'a' * 64}\tfiles/unit/{i}\t{dest}\t-\n"
+                           for i, dest in enumerate(files))
 
-        def evidence(omit=None):
-            lines = []
-            for label, dest, directory in jobs:
-                if label == omit:
-                    continue
-                domain = "system" if directory == "LaunchDaemons" else (
-                    "gui/0" if label.endswith("-loginwindow") else "gui/501")
-                path = canonical + dest.removeprefix("/private/var/ngpu/app-library/")
-                lines.append(f"piano-userland: {label}: loaded in {domain} from {path}\n")
-            return "".join(lines)
+        def line(label, folder, domain):
+            return f"piano-userland: {label}: loaded in {domain} from {canonical}{folder}/{label}.plist\n"
 
-        session = AquaSession("", "gui/501", evidence())
-        self.assertIsNone(qualify_jobs(manifest, session))
-        # A task the owner switched off is evidence too, and the per-task summary of --check is no job line.
-        rotation = "com.unixnu.piano-rotated"
-        off = evidence(omit=rotation) + (
-            f"piano-userland: {rotation}: on in the manifest, turned off by the owner (launchctl disable)\n"
-            f"piano-userland: startup task {rotation}: off (uid 501: owner preference startup-migrated: disabled; "
-            f"on again: sudo launchctl enable user/501/{rotation})\n")
-        self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", off)))
-        with self.assertRaisesRegex(ValueError, "Missing job evidence.*wifi-supplicant"):
-            qualify_jobs(manifest, AquaSession("", "gui/501", evidence(omit="com.unixnu.piano-wifi-supplicant")))
-        with self.assertRaisesRegex(ValueError, "Missing job evidence"):
-            qualify_jobs(manifest, AquaSession("", "gui/501", ""))
-        wrong = evidence().replace(canonical + "LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist",
-                                   "/Library/LaunchDaemons/com.unixnu.piano-wifi-supplicant.plist")
+        system = "".join(line(label, folder, "system") for label, folder in jobs.items() if folder == "LaunchDaemons")
+        session = line("com.unixnu.piano-session", "LaunchAgents", "gui/501")
+        task = "piano-userland: task aqua: com.unixnu.piano-rotated off\n"
+        self.assertIsNone(qualify_jobs(manifest, AquaSession("", "gui/501", system + session + task)))
+        waiting = ("piano-userland: com.unixnu.piano-session: an agent; nobody is logged in: the next login window or login loads it "
+                   "(deferred: console uid 88)\npiano-passd-policy: PENDING gui/501 absent; check again after login\n")
+        self.assertEqual(qualify_jobs(manifest, AquaSession("", None, system + waiting)),
+                         ["gui/UID/com.unixnu.piano-session", "gui/501/com.apple.passd policy", "gui/UID/PianoMonitor (login item)"])
+        for label in jobs:
+            kept = "".join(text for text in (system + session).splitlines(True) if f" {label}: " not in text)
+            with self.assertRaisesRegex(ValueError, "Missing job evidence.*" + label):
+                qualify_jobs(manifest, AquaSession("", "gui/501", kept))
+        wrong = (system + session).replace(canonical + "LaunchDaemons/com.unixnu.piano-system", "/Library/LaunchDaemons/com.unixnu.piano-system")
         with self.assertRaisesRegex(ValueError, "Unverified system job"):
             qualify_jobs(manifest, AquaSession("", "gui/501", wrong))
+        pending = "piano-userland: startup layout: in place, takes effect at the next boot\n"
+        with self.assertRaisesRegex(ValueError, "Missing job evidence"):
+            qualify_jobs(manifest, AquaSession("", "gui/501", pending))
 
     def test_shared_label_still_needs_evidence_for_its_system_job(self):
         manifest = (self.stage / "manifest.tsv").read_text().replace(DAEMON, AGENT)
