@@ -47,6 +47,11 @@ static void dm197(id<MTLDevice> device, char**)
         const auto rows = d.lookups[0];
         rowCount = rows.size() / 4;
         require(rowCount && !(rowCount & (rowCount - 1)), "dm197 the table has a power of two of rows");
+        size_t elements = 1;
+        for (size_t i = 0; i < rowCount; ++i)
+            elements += rows[4 * i + 2] != 0;
+        // An element has one descriptor per image class the shader names; the texture's own is the 8x8 one.
+        const size_t stride = d.images.size() / elements;
         for (size_t i = 0; i < count; ++i) {
             uint64_t id;
             std::memcpy(&id, d.arguments[0].bytes.data() + 8 * i, sizeof(id));
@@ -54,8 +59,11 @@ static void dm197(id<MTLDevice> device, char**)
             const uint32_t element = (row[0] | uint64_t(row[1]) << 32) == id ? row[2] : 0;
             uint32_t texel = 0;
             if (element) {
-                require(element < d.images.size(), "dm197 the element is a resident image");
-                std::memcpy(&texel, d.images[element].bytes.data(), 4);
+                const auto image = std::ranges::find_if(d.images, [&](const auto& one) {
+                    return one.slot / stride == element && one.width == 8;
+                });
+                require(image != d.images.end(), "dm197 the element is a resident image");
+                std::memcpy(&texel, image->bytes.data(), 4);
             }
             std::memcpy(d.arguments[1].bytes.data() + 4 * i, &texel, 4);
         }

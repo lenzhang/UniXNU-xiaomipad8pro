@@ -700,10 +700,10 @@
 +        };
 +        let table_kind = ResourceKind::Synthetic(SyntheticBinding::HandleTable);
 +        let mut spec = BTreeMap::new();
-+        spec.insert(SpecKey::LocalSize(Axis::X), LANES);
++        spec.insert(SpecKey::LocalSize(Axis::X), u64::from(LANES));
 +        spec.insert(SpecKey::LocalSize(Axis::Y), 1);
 +        spec.insert(SpecKey::LocalSize(Axis::Z), 1);
-+        spec.insert(SpecKey::FlatLocalSize, LANES);
++        spec.insert(SpecKey::FlatLocalSize, u64::from(LANES));
 +        let res = Resources {
 +            buffers: vec![
 +                buffer(
