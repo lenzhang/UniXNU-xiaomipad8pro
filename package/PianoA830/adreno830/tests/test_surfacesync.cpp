@@ -524,6 +524,50 @@ void imports()
     surface->asSurface()->release();
 }
 
+/* Whether a swap showed the surface: known from the first import to the last free, to the tasks that know the surface (W-220). */
+void shownSurfaces()
+{
+    auto *surface=hostSurfaces.create(62,{TaskA,TaskB}),*other=hostSurfaces.create(63,{TaskA});
+    const auto ask=[](uint32_t id,const void *task) {
+        bool shown=true;
+        const IOReturn status=NativeAdrenoSurfaceShown(id,const_cast<void *>(task),&shown);
+        EXPECT(!status || !shown);
+        return status?int(status):int(shown);
+    };
+    const int none=int(kIOReturnNotFound);
+    Process a(TaskA,0),b(TaskB,1);
+    /* Without an import there is no record: a swap leaves none behind. */
+    NativeAdrenoSurfaceShow(nullptr);
+    NativeAdrenoSurfaceShow(surface->asSurface());
+    EXPECT(ask(62,TaskA)==none && ask(64,TaskA)==none && surface->caches.empty() && surface->references==1);
+    const uint64_t one=a.surface(62),plain=a.surface(63);
+    EXPECT(ask(62,TaskA)==0 && ask(63,TaskA)==0);
+    /* Drawing is not showing. */
+    const uint32_t f=a.submit({{one,true},{plain,true}});
+    gpu->complete(f);a.reap(f);
+    EXPECT(ask(62,TaskA)==0);
+    NativeAdrenoSurfaceShow(surface->asSurface());
+    EXPECT(ask(62,TaskA)==1 && ask(62,TaskB)==1 && ask(63,TaskA)==0 && ask(63,TaskB)==none);
+    EXPECT(surface->caches.size()==1 && surface->caches[0]->references==1 && surface->references==2 && surface->current);
+    /* It lasts while any connection imports the surface, and no longer. */
+    const uint64_t two=b.surface(62);
+    EXPECT(!a.free(one) && ask(62,TaskB)==1);
+    EXPECT(!b.free(two) && ask(62,TaskA)==none && surface->caches.empty() && surface->references==1);
+    const uint64_t again=a.surface(62);
+    EXPECT(ask(62,TaskA)==0);
+    EXPECT(!a.free(again) && !a.free(plain));
+    a.exit();b.exit();
+    surface->asSurface()->release();
+    /* The ID of a dead surface goes to a new one. */
+    auto *reused=hostSurfaces.create(62,{TaskA});
+    Process c(TaskA,0);
+    const uint64_t fresh=c.surface(62);
+    EXPECT(ask(62,TaskA)==0 && !c.free(fresh));
+    c.exit();
+    reused->asSurface()->release();other->asSurface()->release();
+    EXPECT(!hostSurfaces.live_caches);
+}
+
 /* The waiter's clock moves on by `seconds`, and the waiter has looked at it. */
 void pass(double seconds)
 {
@@ -808,6 +852,7 @@ int main()
     processDeath();
     lastImportUnderLockers();
     imports();
+    shownSurfaces();
     stall();
     slowProgress();
     events();

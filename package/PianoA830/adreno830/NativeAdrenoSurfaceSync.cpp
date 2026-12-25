@@ -50,6 +50,7 @@ struct Record {
     IOSurface *surface;     /* the cache holds the reference */
     uint32_t surface_id;
     int writer;             /* proc_selfpid() of the last Submit that writes it */
+    bool shown;             /* a swap put it on a display; gLock */
 };
 
 /* DeviceCacheSignalEvent's argument. IOSurface returns `status` to the caller and sets an error there first. */
@@ -69,7 +70,7 @@ struct PendingEvent {
     int writer;
 };
 
-IOLock *gLock;              /* attach(): gRoot, gAcceleratorId, the control object of a new cache */
+IOLock *gLock;              /* gRoot, gAcceleratorId, the control object of a new cache, Record::shown */
 void *gAccelerator;
 IOSurfaceRoot *gRoot;
 IOSurfaceRoot *(*gFindRoot)(void);
@@ -197,7 +198,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id,0};
+    *record={{0,0},surface,surface_id,0,false};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -223,6 +224,17 @@ IOReturn attach(uint32_t surface_id,void *task_,void **out)
     return status;
 }
 
+/* gLock held. Calls use(record) for the surface's record while a connection imports it; whether there is one. */
+template<class Use> bool withRecord(IOSurface *surface,Use use)
+{
+    IOSurfaceDeviceCache *cache=surface->deviceCacheForAccelerator(gAccelerator,gAcceleratorId,0);
+    if(!cache)return false;
+    Record *record=recordOf(cache);   /* none: IOSurface made the cache for this call */
+    if(record)use(*record);
+    cache->release();
+    return record!=nullptr;
+}
+
 void submitted(void *surface,uint32_t fence,bool write)
 {
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
@@ -246,6 +258,26 @@ void detach(void *surface)
 }
 
 const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach};
+
+void NativeAdrenoSurfaceShow(void *surface)
+{
+    if(!surface || !__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return;
+    IOLockLock(gLock);
+    if(gRoot)withRecord(static_cast<IOSurface *>(surface),[](Record &record) {record.shown=true;});
+    IOLockUnlock(gLock);
+}
+
+IOReturn NativeAdrenoSurfaceShown(uint32_t surface_id,void *task_,bool *shown)
+{
+    *shown=false;
+    if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
+    IOLockLock(gLock);
+    IOSurface *surface=gRoot?gRoot->lookupSurface(surface_id,static_cast<task *>(task_)):nullptr;
+    const bool known=surface && withRecord(surface,[shown](const Record &record) {*shown=record.shown;});
+    IOLockUnlock(gLock);
+    if(surface)surface->release();
+    return known?kIOReturnSuccess:kIOReturnNotFound;
+}
 
 IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter)
 {

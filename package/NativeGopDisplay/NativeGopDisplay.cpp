@@ -1175,6 +1175,8 @@ struct NativeGopDisplay::SwapState : gopswap::SwapChainTimeline {
 static const OSSymbol *gGpuDeadlineSymbol;
 // PianoA830's "native-adreno-surface-fences-v2" (per-surface GPU fence), out of the class for the same reason; interned like the one above.
 static const OSSymbol *gSurfaceFenceSymbol;
+// PianoA830's "native-adreno-surface-show" (which surfaces a swap put on a display, W-220); out of the class and interned like the two above.
+static const OSSymbol *gSurfaceShowSymbol;
 
 OSDefineMetaClassAndStructors(NativeGopDisplay, IOMobileFramebufferLegacy)
 
@@ -1958,6 +1960,13 @@ bool NativeGopDisplay::startOnce(IOService *provider)
             if (surfaceFence && !__atomic_compare_exchange_n(&gSurfaceFenceSymbol, &expected, surfaceFence, false, __ATOMIC_ACQ_REL,
                                                              __ATOMIC_ACQUIRE))
                 surfaceFence->release();
+        }
+        if (!__atomic_load_n(&gSurfaceShowSymbol, __ATOMIC_ACQUIRE)) {
+            const OSSymbol *surfaceShow = OSSymbol::withCStringNoCopy("native-adreno-surface-show");
+            const OSSymbol *expected = nullptr;
+            if (surfaceShow && !__atomic_compare_exchange_n(&gSurfaceShowSymbol, &expected, surfaceShow, false, __ATOMIC_ACQ_REL,
+                                                            __ATOMIC_ACQUIRE))
+                surfaceShow->release();
         }
         if (!__atomic_load_n(&gGpuDeadlineSymbol, __ATOMIC_ACQUIRE)) {
             const OSSymbol *deadline = OSSymbol::withCStringNoCopy("piano-gpu-fence-deadline");
@@ -4463,6 +4472,18 @@ void NativeGopDisplay::setPanelPower(bool on, uintptr_t system, uintptr_t api)
         GOPLOG("panel sleep refused by PianoDpu (%#x)\n", result);
 }
 
+// Tells PianoA830 which surfaces this swap puts on the display: WindowServer hands a frame over on a display hold only if all it writes
+// are such surfaces (NGP_METHOD_SURFACE_SHOWN). The swap keeps them for the call. A swap before the GPU was found is not told; the next is.
+static void __attribute__((noinline)) showSurfaces(IOService *gpu, const gopcompose::SwapLayers &layers)
+{
+    const OSSymbol *symbol = __atomic_load_n(&gSurfaceShowSymbol, __ATOMIC_ACQUIRE);
+    if (!gpu || !symbol)
+        return;
+    for (const void *surface : layers.surface)
+        if (surface)
+            gpu->callPlatformFunction(symbol, false, const_cast<void *>(surface), nullptr, nullptr, nullptr);
+}
+
 // AppleParavirtDisplay::program_hardware_gated (its slot 473): show the swap, then complete it. Every layer the swap hands over goes into
 // the composition (GopCompose.h, since 2026-11-12): layer 0 the frame at (0, 0), layer 1 WindowServer's cursor at its origin (it swaps
 // the cursor as a layer of its own, also alone: 'swap layers 0x2: 1: 128x128'), layers 2 and 3 only logged (no position is known for
@@ -4492,6 +4513,8 @@ void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
         memcpy(&layers.x1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1X, sizeof(layers.x1));
         memcpy(&layers.y1, reinterpret_cast<const uint8_t *>(swap) + kSwapLayer1Y, sizeof(layers.y1));
     }
+    if (!cursorPositionOnly)   // the same surfaces at another place otherwise
+        showSurfaces(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), layers);
     // MaxNumLayers=2 (the cursor's own layer) lets CA detach: whatever slot it uses, layer 0 stays the desktop and layer 1
     // the cursor (GopLayerRoles.h). One layer: the slots are the roles, as before.
     const bool roleMapped = fMaxLayers > 1;

@@ -17,7 +17,8 @@ def main():
     parser.add_argument('--plain', action='store_true')
     args = parser.parse_args()
     display = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp',
-                           ['uint32_t NativeGopDisplay::querySurfaceFence',
+                           ['static void __attribute__((noinline)) showSurfaces',
+                            'uint32_t NativeGopDisplay::querySurfaceFence',
                             'uint64_t NativeGopDisplay::pickSurfaceFence',
                             'bool NativeGopDisplay::checkSurfaceFence',
                             'gopfence::Acquire NativeGopDisplay::waitProducerFence',
@@ -34,6 +35,12 @@ def main():
         'if (fFrameInfoMode && fJobDone)',
     ):
         assert needle in source_text, f'NativeGopDisplay.cpp missing expected wiring: {needle}'
+    # W-220: the swap's own layers, while the swap still holds them, and not again for a cursor that only moved.
+    program = source_text[source_text.index('void NativeGopDisplay::program_hardware_gated('):]
+    program = program[:program.index('\n}')]
+    show = program.index('if (!cursorPositionOnly)   // the same surfaces at another place otherwise\n'
+                         '        showSurfaces(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), layers);')
+    assert program.index('layers.surface[layer] = ') < show < program.index('prepareProgrammed(')
     flags = [] if args.plain else ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'surface_fence.cpp'

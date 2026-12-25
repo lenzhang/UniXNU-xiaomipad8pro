@@ -26,12 +26,17 @@ struct IOService {
     const OSSymbol *lastName = nullptr;
     bool lastWait = true;
     uint64_t lastPa = 0;
+    std::vector<const void *> shown;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
     {
         ++calls;
         lastName = name;
         lastWait = wait;
         if (c || d) { std::fprintf(stderr, "FAIL: unexpected third/fourth argument\n"); std::exit(1); }
+        if (!b) {   // native-adreno-surface-show: the surface alone
+            shown.push_back(a);
+            return status;
+        }
         lastPa = *static_cast<uint64_t *>(a);
         if (status == kIOReturnSuccess) *static_cast<NativeAdrenoSurfaceFenceReply *>(b) = reply;
         return status;
@@ -44,6 +49,8 @@ static uint64_t mach_absolute_time() { return clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t elapsed, uint64_t *ns) { *ns = elapsed; }
 
 static const OSSymbol *gSurfaceFenceSymbol = nullptr;   // production: a file-static interned once (NativeGopDisplay is at 16 KiB)
+static const OSSymbol *gSurfaceShowSymbol = nullptr;
+static void showSurfaces(IOService *gpu, const gopcompose::SwapLayers &layers);
 
 struct NativeGopDisplay {
     struct SwapState {
@@ -149,6 +156,24 @@ int main()
         return a.covered && gopcompose::verdict(job, a.retired, 0, false, false) == gopcompose::Verdict::Draw;
     };
     auto &state = d.swapState;
+
+    // W-220: a programmed swap names every surface it shows, in whatever slot, and nothing for the slots it leaves or empties.
+    {
+        OSSymbol show{"native-adreno-surface-show"};
+        IOSurface desktop, cursor;
+        gopcompose::SwapLayers layers;
+        layers.mask = 0xd;
+        layers.surface[0] = &desktop;
+        layers.surface[3] = &cursor;
+        gpu = {};
+        showSurfaces(&gpu, layers);
+        CHECK(!gpu.calls);   // before the first start interned the symbol
+        gSurfaceShowSymbol = &show;
+        showSurfaces(nullptr, layers);
+        showSurfaces(&gpu, layers);
+        CHECK(gpu.calls == 2 && gpu.lastName == &show && !gpu.lastWait);
+        CHECK((gpu.shown == std::vector<const void *>{&desktop, &cursor}));
+    }
 
     // The writer is still pending and unrelated work is queued behind it.
     reset();

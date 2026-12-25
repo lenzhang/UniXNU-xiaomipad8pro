@@ -1382,11 +1382,11 @@ int main(int argc,char **argv)
         CHECK(NativeAdrenoOpenRefusal(false,0,0,NativeAdrenoClientHangLimit)==NativeAdrenoReturnNotPermitted &&
               NativeAdrenoOpenRefusal(true,0,0,9)==NativeAdrenoReturnNotResponding && NativeAdrenoClientHangLimit==2 &&
               NativeAdrenoReturnNotPermitted==IOReturn(0xe00002e2u));
-        CHECK(NativeAdrenoHandoffLast==0x7006 && NativeAdrenoHandoffBase==0x7000 && NativeAdrenoScanoutType==0x5343);
-        /* M9: BAND (0x7004) and WAIT_SWAP2 (0x7005) reach the presenter, and the display hold (0x7006, 2026-12-14); 0x7007 and the
-         * export method 0x7100 do not. */
+        CHECK(NativeAdrenoHandoffLast==0x7007 && NativeAdrenoHandoffBase==0x7000 && NativeAdrenoScanoutType==0x5343);
+        /* M9: BAND (0x7004) and WAIT_SWAP2 (0x7005) reach the presenter, and the display hold (0x7006, 2026-12-14); the shown surfaces
+         * (0x7007, W-220) belong to the same methods, 0x7008 and the export method 0x7100 do not. */
         CHECK(NativeAdrenoIsHandoffMethod(0x7000) && NativeAdrenoIsHandoffMethod(0x7003) && NativeAdrenoIsHandoffMethod(0x7004) &&
-            NativeAdrenoIsHandoffMethod(0x7005) && NativeAdrenoIsHandoffMethod(0x7006) && !NativeAdrenoIsHandoffMethod(0x7007) &&
+            NativeAdrenoIsHandoffMethod(0x7005) && NativeAdrenoIsHandoffMethod(0x7006) && NativeAdrenoIsHandoffMethod(0x7007) && !NativeAdrenoIsHandoffMethod(0x7008) &&
             !NativeAdrenoIsHandoffMethod(0x6fff) &&
             !NativeAdrenoIsHandoffMethod(0x7100) && !NativeAdrenoIsHandoffMethod(NativeAdrenoFrontendMethod) && !NativeAdrenoIsHandoffMethod(NativeAdrenoMethodSubmitJob));
         ++blocks;

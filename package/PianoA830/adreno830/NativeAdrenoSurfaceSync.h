@@ -18,6 +18,9 @@
  * then loads the fence (a full barrier between the two steps on both sides). Either the locker sees the new fence, or Submit sees
  * the cleared cache and makes it current again for the next locker. A lock that began before Submit returned has no order with it.
  *
+ * The record of a surface also says whether a swap ever put it on a display (W-220). A display hold (GopDisplayHold.h) keeps back swaps
+ * and nothing else, so the render server hands a frame over on one only if the display is the reader of all it writes; it asks here.
+ *
  * This header is free of IOKit: the fences, the wait and the interface to the user client core. NativeAdrenoSurfaceSync.cpp talks to
  * IOSurface; the publish shell supplies the waiter. */
 #ifndef NATIVE_ADRENO_SURFACE_SYNC_H
@@ -180,5 +183,10 @@ struct NativeAdrenoSurfaceSyncStats {
 class IOSurfaceRoot;
 IOReturn NativeAdrenoSurfaceSyncStart(void *accelerator,IOSurfaceRoot *(*root)(void),const NativeAdrenoSurfaceWaiter *waiter);
 extern const NativeAdrenoSurfaceOps native_adreno_surface_ops;
+/* A swap with this IOSurface is being programmed; the caller keeps the surface. Nothing happens unless a connection imported it. */
+void NativeAdrenoSurfaceShow(void *surface);
+/* Whether that ever happened to the surface with this IOSurfaceID as `task` sees it, since its first import that still lasts. NotFound:
+ * no such surface, or no connection imported it. */
+IOReturn NativeAdrenoSurfaceShown(uint32_t surface_id,void *task,bool *shown);
 extern "C" void native_adreno_surface_sync_stats(NativeAdrenoSurfaceSyncStats *out);
 #endif

@@ -425,14 +425,15 @@ static inline NativeAdrenoClientRecord *NativeAdrenoClientRecordFor(Rows &&rows,
 
 /* The display hand-off methods forwarded unchanged to the presenter (NGP_METHOD 0..6 = MODE, PRESENT, WAIT_SWAP, COMPLETE_SWAP,
  * BAND (M9), WAIT_SWAP2 (M12), HOLD (2026-12-14: NativeGopDisplay's GopDisplayHold.h, the render server's display holds)), without
- * any GPU lock; memory type NativeAdrenoScanoutType is the scanout. */
-enum : uint32_t {NativeAdrenoHandoffBase=0x7000,NativeAdrenoHandoffLast=0x7006,NativeAdrenoScanoutType=0x5343,
+ * any GPU lock; memory type NativeAdrenoScanoutType is the scanout. SURFACE_SHOWN (7, W-220) is one of them to its caller, but answered
+ * here: the record of an imported surface is ours (NativeAdrenoSurfaceShown). */
+enum : uint32_t {NativeAdrenoHandoffBase=0x7000,NativeAdrenoHandoffLast=0x7007,NativeAdrenoScanoutType=0x5343,
                  NativeAdrenoHandoffOpenType=0x4148};
 /* The frontend's second (2026-11-01): the render server's record for the per-second line (Adreno830StatusFrontend, AdrenoMetal's
  * FrontendSecond.h), a tunnelled method on any of its connections. Only from the render server; kIOReturnUnsupported without the line, which
  * ends the plugin's sender for good. */
 enum : uint32_t {NativeAdrenoFrontendMethod=0x7101};
-/* Whether a tunnelled method number is forwarded to the presenter (0x7000..0x7006; M9 widened the range from 0x7003, the hold to 0x7006). */
+/* Whether a tunnelled method number is a display hand-off method (0x7000..0x7007; M9 widened the range from 0x7003, the hold to 0x7006). */
 static inline bool NativeAdrenoIsHandoffMethod(uint32_t method)
 {
     return method>=NativeAdrenoHandoffBase && method<=NativeAdrenoHandoffLast;
