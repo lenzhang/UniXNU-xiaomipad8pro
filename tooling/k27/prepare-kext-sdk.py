@@ -129,6 +129,8 @@ def private_destination(path):
     parent = next(p for p in path.parents if p.exists())
     git = subprocess.run(['git', '-C', parent, 'rev-parse', '--show-toplevel'],
                          text=True, capture_output=True)
+    if git.returncode and any((p / '.git').exists() for p in (parent, *parent.parents)):
+        raise ValueError(f'could not decide whether {path} is git-ignored: {git.stderr.strip()}')
     if git.returncode == 0 and subprocess.run(
             ['git', '-C', parent, 'check-ignore', '-q', '--', path]).returncode:
         raise ValueError(f'{path} must be git-ignored (use out/) or outside a checkout')

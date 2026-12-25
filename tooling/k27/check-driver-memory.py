@@ -165,10 +165,7 @@ def scan(root):
         rel = path.relative_to(root).as_posix()
         if path.suffix not in SUFFIXES or any(p in "/" + rel for p in SKIP_PARTS) or any(s in path.name for s in SKIP_NAMES):
             continue
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
-            continue
+        text = path.read_text(errors="replace")   # a source that cannot be read ends the lint: skipped, it would pass
         if "IOBufferMemoryDescriptor::inTask" in text:
             sites += scan_text(rel, text)
     return sites

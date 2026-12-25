@@ -31,8 +31,10 @@ def find_sdk(repo=REPO):
         return local
     try:
         common = subprocess.check_output(['git', 'rev-parse', '--git-common-dir'], cwd=repo,
-                                         stderr=subprocess.DEVNULL, text=True).strip()
-    except (FileNotFoundError, subprocess.CalledProcessError):
+                                         stderr=subprocess.PIPE, text=True).strip()
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        if (repo / '.git').exists():   # a checkout: git failed, which is not "no shared SDK"
+            raise SystemExit(f'Error: build probe "shared kext SDK" could not decide: {getattr(error, "stderr", "") or error}') from None
         return None
     shared = (repo / common).resolve().parent / 'out' / SDK_NAME
     return shared if shared.is_dir() else None

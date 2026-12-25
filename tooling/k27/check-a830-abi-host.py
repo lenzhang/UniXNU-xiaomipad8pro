@@ -85,11 +85,11 @@ def main():
         sys.exit('check-a830-abi-host: the v4 handshake failed')
     if not args.turnip:
         return 0
-    archs = subprocess.run(['lipo', '-archs', str(args.turnip)], capture_output=True, text=True).stdout.split()
+    archs = sh('lipo', '-archs', args.turnip).stdout.split()   # an image lipo cannot read is no answer, so not a SKIP
     if 'arm64' not in archs:
         # A third-party arm64e image does not load into an arm64 host process (and the VM's has a modified ad-hoc signature):
         # the device build is not the host build. Turnip for this check: an arm64 macOS build of the same source.
-        print(f'vulkan_smoke: SKIP: {args.turnip} is {"/".join(archs) or "unreadable"}, not arm64; build an arm64 host Turnip '
+        print(f'vulkan_smoke: SKIP: {args.turnip} is {"/".join(archs)}, not arm64; build an arm64 host Turnip '
               '(-Dtu-darwin-abi-dir=package/PianoA830/abi) for this check')
         return 0
     smoke = out / 'vulkan_smoke'

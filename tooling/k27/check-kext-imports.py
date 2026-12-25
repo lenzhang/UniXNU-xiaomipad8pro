@@ -227,9 +227,11 @@ def build_scripts(repo):
 def common_checkout(repo):
     try:
         out = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--path-format=absolute',
-                                       '--git-common-dir'], text=True, stderr=subprocess.DEVNULL).strip()
+                                       '--git-common-dir'], text=True, stderr=subprocess.PIPE).strip()
         return Path(out).parent if out else None
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError) as error:
+        if (repo / '.git').exists():   # a checkout: git failed, which is not "no common checkout, so no firmware or KC there"
+            raise SystemExit(f'Error: build probe "common checkout" could not decide: {getattr(error, "stderr", "") or error}') from None
         return None
 
 
