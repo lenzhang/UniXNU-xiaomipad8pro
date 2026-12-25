@@ -1104,5 +1104,76 @@ class ForeignCpu(unittest.TestCase):
         self.assertIsNone(gbgate.foreign_cpu("GS lvl=1\n", self.LOG))
 
 
+class CpuClocks(unittest.TestCase):
+    """The sampler's CF lines (machdep.piano_cpufreq_state, once a second): clocks, ceiling with its reason, heat, the sampler's own load."""
+    # The driver's line as printed on a tablet on 2026-12-25, without the sections the sampler drops.
+    REAL = ("c0 now_mhz=384 ceil_mhz=3532 perfcap_mhz=3532 step=-1 bursts=0 burst_ms=0 res_ms=384:2752796,556:49072,748:27564,960:11727,"
+            "1152:5880,1363:4112,1555:3047,1785:666110,1996:28717,2227:33058,2400:89418,2745:56293,2918:42743,3072:6429,3321:6372,3532:60357 "
+            "limit_mhz=3532 hot_dC=455 lad_dn=2885 lad_up=2844 lad_clr=180 lad_trip=0 scene_step=0 scene_mhz=0 sweep_mhz=0 fw_mhz=384 "
+            "demand_mhz=174 lim_min=-1 lim_max=-1 lim_keys=0/0 lim_get=-3 lim_at_ms=966 | c1 now_mhz=4320 ceil_mhz=4320 perfcap_mhz=4320 step=-1 "
+            "bursts=0 burst_ms=0 res_ms=1017:2327680,1209:9505,1401:8596,1689:676029,1958:74942,2246:54379,2438:55285,2649:27720,2841:170151,"
+            "3072:37673,3283:59183,3513:125553,3801:109631,4089:76366,4204:11653,4320:19336 limit_mhz=4320 hot_dC=529 lad_dn=29552 lad_trip=0 "
+            "| power_state=ac-strong charger_mw=9524 lpm_cap=1958 lpm_cap_on=0 soc_pct=100 battery_strict_pct=30 battery_strict=0 "
+            "| env skin_policy=1 battery_guard=1 env_step0=-1 env_cap0=0 env_step1=-1 env_cap1=0 batt_mC=35005 env_skin_mC=34460 env_skin_valid=1 "
+            "| cool_recovery=1 junction_trip_dC=950 prop_junction=0 c0_jn_stage=nominal c0_jn_clamp=0 c1_jn_stage=nominal c1_jn_clamp=0 "
+            "| [3842s] board: batt 35.0 C, charger 34.1 C, conn2 31.2 C, msm 41.3 C, backlight 36.9 C")
+
+    def line(self, t, own, c0, c1, ceil1=4320, perf1=4320, limit1=4320, step1=-1, hot1=500, stage1="nominal", power="ac-strong", lpm=0):
+        return (f"CF {t:.3f} own={own:.2f} c0 now_mhz=3532 ceil_mhz=3532 perfcap_mhz=3532 step=-1 bursts=0 burst_ms=0 res_ms=384:{c0[0]},3532:{c0[1]} "
+                f"limit_mhz=3532 hot_dC=450 lad_dn=0 | c1 now_mhz=4320 ceil_mhz={ceil1} perfcap_mhz={perf1} step={step1} bursts=0 burst_ms=0 "
+                f"res_ms=1017:{c1[0]},2438:{c1[1]},4320:{c1[2]} limit_mhz={limit1} hot_dC={hot1} lad_dn=0 | power_state={power} lpm_cap_on={lpm} "
+                f"battery_strict=0 | env env_skin_mC=34460 | cool_recovery=1 c0_jn_stage=nominal c1_jn_stage={stage1}\n")
+
+    LOG = ("Single-Core\n[+   0.00s d]   Running Clang\nMulti-Core\n[+  10.00s d]   Running Clang\n"
+           "[+  20.00s d]   Single-Core Score   2395\nEXIT_RC=0 TOTAL_WALL_S=30.0 END_EPOCH=130.0\n")
+
+    def test_the_drivers_real_line(self):
+        x = gbgate.cpu_state("CF 1798170725.514 own=1.25 " + self.REAL)
+        self.assertEqual((x["power"], x["skin"], x["own"]), ("ac-strong", 34.46, 1.25))
+        self.assertEqual((x["clusters"][0]["ceil"], x["clusters"][0]["top"], x["clusters"][0]["why"]), (3532, 3532, None))
+        self.assertEqual((x["clusters"][1]["top"], x["clusters"][1]["hot"], len(x["clusters"][1]["levels"])), (4320, 52.9, 16))
+        self.assertEqual(x["board"]["msm"], 41.3); self.assertEqual(len(x["board"]), 5)
+
+    def test_reasons_of_a_lowered_ceiling(self):
+        why = lambda **k: gbgate.cpu_state(self.line(1, 0, (0, 1), (0, 0, 1), **k))["clusters"][1]["why"]
+        self.assertIsNone(why())
+        self.assertEqual(why(ceil1=2438, limit1=2438, hot1=951), "thermal limit")
+        self.assertEqual(why(ceil1=2438, limit1=2438, stage1="trip"), "thermal limit (trip)")
+        self.assertEqual(why(ceil1=2438, perf1=2438, step1=2), "perf cap (envelope step 2)")
+        self.assertEqual(why(ceil1=2438, perf1=2438, lpm=1), "perf cap (low-power cap)")
+        self.assertEqual(why(ceil1=2438, perf1=2438), "perf cap (no envelope step)")
+        self.assertEqual(why(ceil1=2438), "hard or power-source cap")
+
+    def test_a_cut_line_is_no_sample(self):
+        for text in ("CF 1.0 own=0.1 ", "CF 1.0 own=0.1 c0 now_mhz=1 ceil_mhz=2", "GS lvl=1", "CF 1.0 own=0.1 " + self.REAL[:250]):
+            self.assertIsNone(gbgate.cpu_state(text), text)
+        self.assertIsNone(gbgate.cpu_clocks("GS lvl=1\n", self.LOG))
+        self.assertIsNone(gbgate.cpu_clocks("CF 100.0 own=0.1 " + self.REAL + "\n", self.LOG))
+
+    def test_windows_means_and_load(self):
+        # 100..110 s: cluster 1 at the top, cluster 0 idle; 110..120 s: half 4320 and half 2438 under a thermal limit for the last 5 samples
+        cpt, c0, c1 = "", [0, 0], [0, 0, 0]
+        for i in range(0, 31):
+            low = i > 15 and i <= 20
+            cpt += self.line(100 + i, 0.02 * i, c0, c1, ceil1=2438 if low else 4320, limit1=2438 if low else 4320, hot1=951 if low else 600)
+            if i < 10: c0[0] += 1000; c1[2] += 1000
+            elif i < 15: c0[1] += 1000; c1[2] += 1000
+            else: c0[1] += 1000; c1[1] += 1000
+        r = gbgate.cpu_clocks(cpt, self.LOG); w = r["windows"]
+        self.assertEqual(r["sampler_pct"], 2.0); self.assertEqual(list(w), ["SC Clang", "SC", "MC Clang", "MC"])
+        self.assertEqual((w["SC"]["clusters"]["1"]["mean_mhz"], w["SC"]["clusters"]["0"]["mean_mhz"]), (4320, 384))
+        self.assertEqual(w["SC"]["clusters"]["1"]["limited_pct"], 0); self.assertEqual(w["SC"]["clusters"]["1"]["why"], "")
+        self.assertEqual((w["MC"]["clusters"]["1"]["mean_mhz"], w["MC"]["clusters"]["0"]["mean_mhz"]), (3379, 3532))
+        self.assertEqual((w["MC"]["clusters"]["1"]["min_ceil_mhz"], w["MC"]["clusters"]["1"]["limited_pct"]), (2438, 45.5))
+        self.assertEqual(w["MC"]["clusters"]["1"]["why"], "thermal limit 45 %")
+        self.assertEqual((w["MC"]["hot_C"], w["MC"]["hot_zone"]), (95.1, "cpu cluster 1"))
+        text = "\n".join(gbgate.clock_lines(r))
+        self.assertIn("the sampler itself 2.0 % of one core", text); self.assertLess(text.index("    MC: "), text.index("    SC Clang: "))
+
+    def test_restarted_counters_are_skipped(self):
+        cpt = self.line(100, 0, (0, 5000), (0, 0, 5000)) + self.line(101, 0, (0, 10), (0, 0, 10)) + self.line(102, 0, (0, 1010), (0, 0, 1010))
+        self.assertEqual(gbgate.cpu_clocks(cpt, "")["windows"]["all"]["clusters"]["1"]["mean_mhz"], 4320)
+
+
 if __name__ == "__main__":
     unittest.main()

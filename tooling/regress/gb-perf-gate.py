@@ -267,6 +267,131 @@ def foreign_cpu(cpt, log):
     return whole, per
 
 
+CF_DOMAIN = re.compile(r"(?:^|\| )c(\d) now_mhz=(\d+) ceil_mhz=(\d+) perfcap_mhz=(\d+) step=(-?\d+) [^|]*?res_ms=([\d:,]+)([^|]*)")
+
+
+def cpu_state(line):
+    """One "CF <epoch> own=<s> <machdep.piano_cpufreq_state sections>" line of the sampler -> dict, or None when it does not hold a
+    complete cluster: t, own (the sampler's own CPU seconds), power, skin (C), board {zone: C} and per cluster the clock now, the
+    ceiling with why it is below the top level (None at the top), the hottest CPU zone and the residency counters {MHz: ms}."""
+    m = re.match(r"CF ([\d.]+) own=([\d.]+) (.*)", line)
+    if not m:
+        return None
+    text = m[3]
+
+    def num(pattern, default=None):
+        f = re.search(pattern, text)
+        return int(f[1]) if f else default
+    out = {"t": float(m[1]), "own": float(m[2]), "clusters": {}, "board": {}}
+    for d, now, ceil, perfcap, step, res, rest in CF_DOMAIN.findall(text):
+        d, now, ceil, perfcap, step = (int(x) for x in (d, now, ceil, perfcap, step))
+        levels = {int(a): int(b) for a, b in (x.split(":") for x in res.split(",") if re.fullmatch(r"\d+:\d+", x))}
+        limit, hot = re.search(r" limit_mhz=(\d+)", rest), re.search(r" hot_dC=(-?\d+)", rest)
+        if not levels or not limit or not hot:
+            continue   # a cut line
+        # Governor.h ceilingFor(): the lowest of the thermal limit, the perf cap and the hard / power-source cap
+        why = None
+        if ceil < max(levels):
+            if int(limit[1]) <= ceil:
+                stage = re.search(rf"\bc{d}_jn_stage=(\S+)", text)
+                why = "thermal limit" + (f" ({stage[1]})" if stage and stage[1] != "nominal" else "")
+            elif 0 < perfcap <= ceil:
+                on = [n for n, k in (("low-power cap", "lpm_cap_on"), ("low battery", "battery_strict")) if num(rf"\b{k}=(\d+)") == 1]
+                why = "perf cap (" + (", ".join(on + ([f"envelope step {step}"] if step >= 0 else [])) or "no envelope step") + ")"
+            else:
+                why = "hard or power-source cap"
+        out["clusters"][d] = {"now": now, "ceil": ceil, "top": max(levels), "why": why, "hot": int(hot[1]) / 10, "levels": levels}
+    if not out["clusters"]:
+        return None
+    m = re.search(r"\bpower_state=(\S+)", text)
+    out["power"] = m[1] if m else "?"
+    skin = num(r"\benv_skin_mC=(-?\d+)")
+    out["skin"] = skin / 1000 if skin is not None else None
+    m = re.search(r"\] board: ([^|]*)", text)
+    out["board"] = {n.strip(): float(v) for n, v in re.findall(r"([^,]+?) (-?[\d.]+) C\b", m[1])} if m else {}
+    return out
+
+
+def cpu_clocks(cpt, log):
+    """The CPU clocks DURING a part, from the sampler's CF lines (one per second): None when the runner wrote fewer than two.
+    windows: SC, MC, every "SC|MC workload" (a GPU part: "all"), each with, per cluster, the mean clock from the driver's residency
+    counters (exact: no sampling between levels), the 90th percentile of the one-second means, the lowest ceiling and the share of
+    samples below the top level with the reasons; plus the hottest zone and the highest skin value. Evidence only, never a verdict."""
+    snaps = [x for x in (cpu_state(line) for line in cpt.splitlines() if line.startswith("CF ")) if x]
+    if len(snaps) < 2:
+        return None
+
+    def window(a, b):
+        part = [x for x in snaps if a <= x["t"] <= b]
+        if len(part) < 2:
+            return None
+        res = {"samples": len(part), "clusters": {}}
+        zones = [(x["clusters"][d]["hot"], f"cpu cluster {d}") for x in part for d in x["clusters"]] + [(v, n) for x in part for n, v in x["board"].items()]
+        res["hot_C"], res["hot_zone"] = max(zones)
+        skins = [x["skin"] for x in part if x["skin"] is not None]
+        res["skin_C"] = max(skins) if skins else None
+        for d in sorted(part[0]["clusters"]):
+            own = [x for x in part if d in x["clusters"]]
+            means, total, weighted = [], 0, 0
+            for x, y in zip(own, own[1:]):
+                p, q = x["clusters"][d]["levels"], y["clusters"][d]["levels"]
+                dt = {k: q[k] - p.get(k, 0) for k in q}
+                ms = sum(dt.values())
+                if ms <= 0 or min(dt.values()) < 0:   # counters restarted
+                    continue
+                w = sum(k * v for k, v in dt.items())
+                total, weighted = total + ms, weighted + w
+                means.append(w / ms)
+            low = [x["clusters"][d] for x in own if x["clusters"][d]["why"]]
+            why = {}
+            for c in low:
+                why[c["why"]] = why.get(c["why"], 0) + 1
+            res["clusters"][str(d)] = {
+                "mean_mhz": round(weighted / total) if total else None,
+                "p90_mhz": round(sorted(means)[min(len(means) - 1, int(0.9 * len(means)))]) if means else None,
+                "min_ceil_mhz": min(x["clusters"][d]["ceil"] for x in own), "top_mhz": own[-1]["clusters"][d]["top"],
+                "limited_pct": round(100 * len(low) / len(own), 1),
+                "why": "; ".join(f"{k} {100 * v / len(own):.0f} %" for k, v in sorted(why.items(), key=lambda i: -i[1]))}
+        return res
+
+    spans, part = {}, None
+    m = re.search(r"TOTAL_WALL_S=([\d.]+) END_EPOCH=([\d.]+)", log)
+    if m:
+        end, t0 = float(m[2]), float(m[2]) - float(m[1])
+        marks = []
+        for line in log.splitlines():
+            if line.strip() in ("Single-Core", "Multi-Core"):
+                part = "SC" if line.startswith("Single") else "MC"
+            f = re.search(r"\[\+\s*([\d.]+)s[^\]]*\]\s+Running (.+)", line)
+            if f:
+                marks.append((t0 + float(f[1]), part, f[2].strip()))
+            f = re.search(r"\[\+\s*([\d.]+)s[^\]]*\]\s+(?:Single-Core|Metal) Score", line)
+            end = min(end, t0 + float(f[1])) if f else end
+        for i, (t, sec, name) in enumerate(marks):
+            stop = marks[i + 1][0] if i + 1 < len(marks) else end
+            spans[f"{sec} {name}" if sec else name] = (t, stop)
+            whole = sec or "all"
+            spans[whole] = (min(t, spans.get(whole, (t, 0))[0]), stop)
+    if not spans:
+        spans["all"] = (snaps[0]["t"], snaps[-1]["t"])
+    windows = {k: w for k, w in ((k, window(*v)) for k, v in spans.items()) if w}
+    return {"samples": len(snaps), "power": ", ".join(sorted({x["power"] for x in snaps})), "windows": windows,
+            "sampler_pct": round(100 * max(0.0, snaps[-1]["own"] - snaps[0]["own"]) / max(snaps[-1]["t"] - snaps[0]["t"], 0.001), 1)}
+
+
+def clock_lines(clocks):
+    """The report lines of cpu_clocks(): the whole sections first, then the workloads."""
+    out = [f"  CPU clocks during the part: {clocks['samples']} samples, power {clocks['power']}, the sampler itself {clocks['sampler_pct']} % of one core"]
+    order = [k for k in ("all", "SC", "MC") if k in clocks["windows"]]
+    for k in order + [k for k in clocks["windows"] if k not in order]:
+        w = clocks["windows"][k]
+        out.append(f"    {k}: " + "; ".join(
+            f"cluster {d} mean {c['mean_mhz']} MHz (p90 {c['p90_mhz']}, top {c['top_mhz']}), ceiling at least {c['min_ceil_mhz']}, below top {c['limited_pct']:g} %"
+            + (f" [{c['why']}]" if c["why"] else "") for d, c in w["clusters"].items())
+            + f"; hottest {w['hot_zone']} {w['hot_C']:.1f} C, skin {'-' if w['skin_C'] is None else format(w['skin_C'], '.1f')} C")
+    return out
+
+
 def run_part(d, kind, spin_pct=SPIN_PCT, tag=None):
     """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d (only the arm
     `tag`, e.g. PF41_def, when given: an A/B folder holds one scored run per arm)."""
@@ -333,10 +458,16 @@ def run_part(d, kind, spin_pct=SPIN_PCT, tag=None):
     if spinners:
         res["why"].append("SPIN " + ",".join(f"{p}={v:g}%" for p, v in spinners))
     cpt = _read(os.path.join(d, f"{nn}c-cp-timing-{tag}.log"))
-    fc = foreign_cpu(cpt, _read(os.path.join(d, f"{nn}-{'cpu' if kind == 'cpu' else 'gb'}-{tag}.log")))
+    part_log = _read(os.path.join(d, f"{nn}-{'cpu' if kind == 'cpu' else 'gb'}-{tag}.log"))
+    clocks = cpu_clocks(cpt, part_log)
+    if clocks:
+        res["evidence"]["cpu_clocks"] = clocks
+    fc = foreign_cpu(cpt, part_log)
     if fc is None:
         res["evidence"]["foreign_cpu"] = "not recorded during the part (older runner)"
     else:
+        if clocks:   # the sampler is ours, but its load is a load: listed and limited like any other process
+            fc = (sorted(fc[0] + [("our sampler", clocks["sampler_pct"])], key=lambda x: -x[1]), fc[1])
         res["evidence"]["foreign_cpu"] = "; ".join(f"{p} {v:.1f}" for p, v in fc[0]) or "none"
         res["evidence"]["foreign_cpu_per_workload"] = {k: f"{p} {v:.1f}" for k, (p, v) in fc[1].items()}
         over = [(p, v) for p, v in fc[0] if v > spin_pct]
@@ -932,6 +1063,7 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
         out.append(f"  foreign CPU during the part (mean % of one core): {ev.get('foreign_cpu', '-')}")
         if ev.get("foreign_cpu_per_workload"):
             out.append("  foreign CPU per workload: " + "; ".join(f"{k}: {v}" for k, v in ev["foreign_cpu_per_workload"].items()))
+        out += clock_lines(ev["cpu_clocks"]) if ev.get("cpu_clocks") else ["  CPU clocks: not recorded (older runner)"]
         out.append(f"  TOP5: {ev.get('top5', '-')} | XProtect pre-run: {ev.get('xprotect', '-')} | power: {ev.get('power', '-')}")
         if not part["valid"]:
             voids.append(f"{part['kind']} VOID ({', '.join(part['why'])})")
