@@ -20,6 +20,7 @@ def load(name, path):
 
 analyzer = load("analyze_frontend_replay", HERE / "analyze-frontend-replay.py")
 synth = load("synth_recordings", HERE / "recordings" / "synth_recordings.py")
+scanout = load("annotate_scanout", HERE / "recordings" / "annotate_scanout.py")
 
 LOG = """\
 native-metal direct: render_cb=1 draws=287 snapshot_bytes=0 chunks=4 gpu_submissions=4 merged_passes=0 tile_transfer_bytes=629145600 kernel_submits=4
@@ -112,6 +113,52 @@ class SyntheticTest(unittest.TestCase):
             self.assertEqual(synth.main(["synth", d]), 0)
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
                              ["vectorkit-fence-every-encoder.pfr", "ws-loginwindow.pfr"])
+
+
+def recording(*frames):
+    """A desktop of three surfaces (1 to 3) and a private texture (9): each frame a list of the textures its buffer renders into."""
+    rows = ["pfr 1 program=WindowServer source=record", "queue 100"]
+    rows += [f"tex {i} 2 80 64 64 1 1 1 1 4 0 {int(i != 9)}" for i in (1, 2, 3, 9)]
+    for at, targets in enumerate(frames, 200):
+        rows.append(f"cb {at} 100")
+        for n, target in enumerate(targets):
+            rows += [f"render {at}{n} {at} 64 64 c0={target},1,1", f"e{at}{n} end"]
+        rows.append(f"commit {at} 1 {at}")
+    return "\n".join(rows + [f"eof {len(rows) + 1}"]) + "\n"
+
+
+class ScanoutTest(unittest.TestCase):
+    def swaps(self, *frames):
+        text, _ = scanout.annotate(recording(*frames))
+        self.assertIn(" swaps=inferred", text.splitlines()[0])
+        self.assertEqual(text.splitlines()[-1], f"eof {len(text.splitlines())}")
+        return [line.split()[1:] for line in text.splitlines() if line.startswith("swap ")]
+
+    def test_one_swap_a_frame(self):
+        self.assertEqual(self.swaps([9, 1], [2], [1], [2]), [["200", "1"], ["201", "2"], ["202", "1"], ["203", "2"]])
+
+    def test_several_flushes_are_one_frame(self):
+        self.assertEqual(self.swaps([1], [1], [1], [2], [2], [1], [2]), [["202", "1"], ["204", "2"], ["205", "1"], ["206", "2"]])
+
+    def test_a_surface_written_once_is_not_swapped(self):
+        self.assertEqual(self.swaps([1], [2], [3], [1], [2]), [["200", "1"], ["201", "2"], ["203", "1"], ["204", "2"]])
+
+    def test_doubt_is_refused(self):
+        for frame in ([1, 2], [9]):
+            with self.assertRaises(scanout.Ambiguous):
+                scanout.annotate(recording([1], frame, [1]))
+
+    def test_named_swaps_stay(self):
+        text = synth.ws_loginwindow(frames=3)
+        self.assertEqual(scanout.annotate(text)[0], text)
+        self.assertEqual(sum(line.startswith("swap ") for line in text.splitlines()), 3)
+
+    def test_hold_counts_need_swaps(self):
+        log = LOG.replace("sync_commits=0", "sync_commits=2").replace("swaps_timed_out=0", "swaps_timed_out=0 swaps_named={}")
+        self.assertEqual(analyzer.analyze(log.format(2))["holds_taken"], 7)
+        out = analyzer.analyze(log.format(0))
+        self.assertTrue(str(out["holds_taken"]).startswith("n/a") and str(out["holds_unshown"]).startswith("n/a"))
+        self.assertEqual(out["holds_failed"], 2)
 
 
 if __name__ == "__main__":

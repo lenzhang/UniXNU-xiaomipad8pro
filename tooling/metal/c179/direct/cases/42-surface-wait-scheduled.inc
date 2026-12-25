@@ -766,12 +766,12 @@ static void dm197(id<MTLDevice> device, char** argv)
     }
     swapped(screen.surface);
     // No IOSurface written at all: nobody else can read it, so the hold stays.
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                    width:kSize height:kSize mipmapped:NO];
+    desc.storageMode = MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget;
+    auto offscreen = [device newTextureWithDescriptor:desc];
     {
-        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                        width:kSize height:kSize mipmapped:NO];
-        desc.storageMode = MTLStorageModePrivate;
-        desc.usage = MTLTextureUsageRenderTarget;
-        auto offscreen = [device newTextureWithDescriptor:desc];
         auto frame = [queue commandBuffer];
         draw(frame, offscreen);
         expect("private texture", submitWithStoppedWorker(device, @[], frame, nullptr), true, 0);
@@ -961,6 +961,13 @@ static void dm197(id<MTLDevice> device, char** argv)
         fill(frame, captureTarget);
         const auto got = submitWithStoppedWorker(device, @[], frame, capture.surface);
         expect("client", got, false, i == 0);
+        failures += got.holdRequests != 0;
+    }
+    {
+        auto frame = [queue commandBuffer];
+        draw(frame, offscreen);
+        const auto got = submitWithStoppedWorker(device, @[], frame, nullptr);
+        expect("client, private texture", got, false, 0);
         failures += got.holdRequests != 0;
     }
     refuseHolds(kIOReturnSuccess);
