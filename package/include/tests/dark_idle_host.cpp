@@ -352,8 +352,7 @@ static void testNumbers()
   // charger, power key, Wi-Fi, Bluetooth
   CHECK(chargerFloorMs(200, true) == 1000 && chargerFloorMs(200, false) == 200);
   CHECK(powerKeyDarkMs(0, true) == 100 && powerKeyDarkMs(0, false) == 0 && powerKeyDarkMs(150, false) == 150);
-  CHECK(backoffMs(0, true, kWifiBackoffMs) == 20 && backoffMs(0, false, kWifiBackoffMs) == 0 && backoffMs(50, true, kWifiBackoffMs) == 50);
-  CHECK(backoffMs(0, true, kBtBackoffMs) == 10);
+  CHECK(backoffMs(0, true, kBtBackoffMs) == 10 && backoffMs(0, false, kBtBackoffMs) == 0 && backoffMs(50, true, kBtBackoffMs) == 50);
   // the bits of the slots
   CHECK(slotBit(kSlotDpu) == kBitDisplay && slotBit(kSlotGpu) == kBitGpu && slotBit(kSlotCpu) == kBitCpu);
   for (uint32_t s = kSlotAdsp; s < kSlots; ++s) CHECK(slotBit(s) == kBitPollers);
@@ -366,7 +365,6 @@ static void testPollerCadence()
     uint32_t slot, lit, dark;
   };
   const Poller pollers[] = {
-    {kSlotWifi, 20, kWifiJoinIdleMs},
     {kSlotWifi80211, 250, kWifiAssociationMs}, {kSlotAdc, 5000, kAdcRoundMs},
     {kSlotBacklight, 1000, kBacklightPollMs}, {kSlotTouch, 200, kTouchMutedMs}, {kSlotKeyboard, 200, kKeyboardDetachedMs}
   };

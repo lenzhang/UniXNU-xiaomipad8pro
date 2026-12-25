@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// PianoWifi level 6/7, the endpoint's MSI wake (P0 K11 #3, 2026-12-01): the WCN7850's completions (the MHI event rings, the
-// copy engine's rings, the data-path rings) reach the host as PCIe MSIs, and the associated ladder sleeps on them instead of
-// polling the chip every 2 ms. Pure pieces here (the register facts, the word builders, the probe/miss/fallback state
-// machine); the SPI line, the wake word and the ladder's sleep live in PianoWifi.cpp on PianoIrq.h.
+// PianoWifi levels 4 to 8, the chip's interrupt (P0 K11 #3, 2026-12-01; the sleep around it: WifiIrq.h, 2026-12-25): the
+// completions (the MHI event rings, the copy engine's rings, the data-path rings) reach the host as PCIe MSIs. Pure pieces here:
+// the register facts, the route, the ring words and the counters; the SPI line and the wake word live in PianoWifi.cpp on
+// PianoIrq.h.
 //
 // The route (facts, each read from a source named below):
 //   the controller's integrated MSI receiver (DesignWare "iMSI-RX"): an inbound MWr whose address matches MSI_CTRL_ADDR is
@@ -35,10 +35,9 @@
 //   (pci.c msi_config_one_msi: MHI, CE, WAKE and DP all on base vector 0) needs per-user vectors only to spread its NAPI
 //   groups; this driver's whole data path already runs on the ladder's one thread, so the receiver's status word is read,
 //   cleared and turned into one wake.
-//   the hardware gate, honestly: Linux on piano delivers these MSIs through the GIC ITS (DT msi-map), which XNU does not
-//   drive; this path uses the controller's own receiver and its msi0 SPI line instead, the route sheng (SM8550) takes.
-//   Whether the SM8750's receiver is wired to its line is not verifiable from the host, so the bring-up probes it with a
-//   bounded window and every miss ends in the polled fallback — the ladder keeps its own turn and nothing wedges.
+//   Linux on piano delivers these MSIs through the GIC ITS (DT msi-map), which XNU does not drive; this path uses the
+//   controller's own receiver and its msi0 SPI line instead, the route sheng (SM8550) takes. Both tablets' receivers are wired
+//   to their line (measured, 2026-12).
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
@@ -112,7 +111,7 @@ inline bool msixTableInBar0(const MsixCapInfo &i, uint32_t entries, uint64_t bar
   return i.tableOffset <= barBytes && span <= barBytes - i.tableOffset;
 }
 // How many entries this driver programs: the table's own size, bounded (a table smaller than the five vectors is taken as it
-// is — the probe's miss machine stays the judge of the route).
+// is: a vector it cannot carry shows in the sleeps' lost count).
 inline uint32_t msixProgramCount(uint32_t tableSize)
 {
   return tableSize < kMsixTableMaxEntries ? tableSize : kMsixTableMaxEntries;
@@ -140,7 +139,7 @@ inline MsixEntryWords msixEntryWords(uint64_t targetAddr, uint32_t vector)
 // chipRead/chipWrite, whose remap at or above 0x80000 would land a table write on an unrelated register), the
 // capability offsets, the message control as it reads now, the decoded capability, the target address and the mapped
 // BAR0's size. Returns 0, or why it gave up — the caller then puts the level-4 route back (msixRestoreRoute: MSI-X off
-// and confirmed, MSI re-armed) and lets the probe and its miss machine judge.
+// and confirmed, MSI re-armed).
 template <class CfgRd, class CfgWr, class BarRd, class BarWr>
 inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t mxCtl, const MsixCapInfo &mx,
                                     uint64_t targetAddr, uint32_t barBytes, CfgRd cfgRd, CfgWr cfgWr, BarRd barRd, BarWr barWr,
@@ -185,8 +184,8 @@ inline const char *msixProgramRoute(uint32_t msiCap, uint32_t msixCap, uint16_t 
 // CONFIRMED before the peer is touched — per PCIe the two enables are mutually exclusive, and re-arming legacy MSI
 // beside an MSI-X enable that would not clear would leave both live at once. The caller's re-arm step (msiEnable on
 // the receiver's address) runs only on a confirmed quiescence, and this returns what it returned; on a stuck MSI-X
-// enable it returns false without calling it, and the caller logs why and leaves the endpoint quiescent — the ladder
-// keeps its poll, the next boot tries the route again. The re-arm step owns the MSI capability's offset (msiEnable's).
+// enable it returns false without calling it, and the caller logs why and leaves the endpoint quiescent — the
+// ladder's sleeps stay short, the next pass tries the route again. The re-arm step owns the MSI capability's offset (msiEnable's).
 template <class CfgRd, class CfgWr, class MsiOn>
 inline bool msixRestoreRoute(uint32_t msixCap, CfgRd cfgRd, CfgWr cfgWr, MsiOn msiOn)
 {
@@ -196,7 +195,7 @@ inline bool msixRestoreRoute(uint32_t msixCap, CfgRd cfgRd, CfgWr cfgWr, MsiOn m
   return bool(msiOn());
 }
 
-// ---- the words a ring gets when the MSI wake is asked for (block-relative offsets, both ring directions) ----
+// ---- the words a ring that raises an interrupt gets (block-relative offsets, both ring directions) ----
 constexpr uint32_t kRingMsiBaseLo = 0x48, kRingMsiBaseHi = 0x4c, kRingMsiData = 0x50;
 constexpr uint32_t kRingMsiBaseHiAddrShift = 32, kRingMsiBaseHiAddrMask = 0xffu, kRingMsiEnable = 1u << 8;
 // source direction (the ring the host produces into): CONSUMER_INT_SETUP IX0 at kSrcRingConsumerInt0, IX1 at +4;
@@ -241,45 +240,17 @@ inline MsixRingWords msixRingFor(MsixCeRing ring, uint32_t entryWords, uint32_t 
   return msixRingWords(src, kMsixTargetAddr, kMsixVecCe, src ? 0 : 4096, entryWords);
 }
 
-// ---- the probe, the miss guard and the fallback: one state machine the ladder's turn reads ----
-//   off        piano-wifi-msix=0: the polled ladder exactly as before.
-//   probing    the line is attached and everything is programmed; the window (kMsixProbeWindowMs from begin) waits for the
-//              first delivered interrupt (the bring-up itself makes completions); the ladder keeps its old poll meanwhile.
-//   live       the ladder sleeps on the wake word, bounded by kMsixSliceMs; a slice that runs out while the rings moved
-//              (work found, no interrupt delivered) is a miss; missLimit in a row falls back.
-//   fallback   the polled ladder as before, with the line left attached but the wake no longer trusted (the strays' storm
-//              guard at the distributor stays on duty). A new ladder pass starts a fresh probe if the line is usable.
-// Two writers: the interrupt handler (delivered, stray) runs in primary interrupt context on the boot CPU; the ladder's
-// thread runs the rest. The fields they share are volatile and stepped with the kernel's atomics, so both build the same
-// on the host (where the tests call them in sequence).
+// ---- the counters: what the handler took from the receiver (WifiIrq.h MsiReceiver::take), by user ----
+// The handler is the only writer; the ladder's thread and the sysctls read. Since the boot.
 struct Msix {
-  enum Phase : uint8_t { off, probing, live, fallback };
-  static constexpr uint32_t kMsixProbeWindowMs = 4000;
-  static constexpr uint32_t kMsixSliceMs = 50;
-  static constexpr uint32_t kMsixMissLimit = 8;
-
-  volatile uint32_t phase = off;
-  uint32_t missLimit = kMsixMissLimit;
-  uint32_t probeFrom = 0;              // the ladder thread only, from begin() to the probe's end
-  volatile uint32_t irqs = 0;          // delivered interrupts (the handler)
-  volatile uint64_t dpIrqs = 0;        // DP-bearing deliveries since boot, written by the single SPI handler
+  volatile uint64_t mhiIrqs = 0, ceIrqs = 0;   // deliveries that carried a vector of theirs
+  volatile uint64_t dpIrqs = 0;
   volatile uint64_t dpRingIrqs[kDpMsiRingCount] = {};
   volatile uint64_t unassignedIrqs = 0;  // deliveries with at least one unassigned group-0 bit
-  volatile uint32_t unassignedBits = 0;  // union of those bits since boot
+  volatile uint32_t unassignedBits = 0;  // union of those bits
   volatile uint32_t dpBits = kMsixSharedDpBit;
-  volatile uint32_t strays = 0;        // interrupts with no status or with unassigned vector bits (the handler)
-  uint32_t timeouts = 0, misses = 0;   // the ladder thread only
-  volatile uint32_t missRun = 0;       // the handler clears it, the ladder's timeouts raise it
-  volatile uint32_t lastBits = 0;      // the last status word delivered (which vectors fired)
-  const char *why = nullptr;           // a fallback's reason, or why it never probed (set before the phases it explains)
+  volatile uint32_t lastBits = 0;        // the last status word (which vectors fired)
 
-  Phase read() const { return Phase(__atomic_load_n(&phase, __ATOMIC_ACQUIRE)); }
-  bool isProbing() const { return read() == probing; }
-  bool isLive() const { return read() == live; }
-  bool isPolled() const { return read() == off || read() == fallback; }
-  void setPhase(Phase p) { __atomic_store_n(&phase, uint32_t(p), __ATOMIC_RELEASE); }
-  bool probingExpired(uint32_t nowMs) const { return isProbing() && nowMs - probeFrom >= kMsixProbeWindowMs; }
-  uint32_t irqCount() const { return __atomic_load_n(&irqs, __ATOMIC_ACQUIRE); }
   uint64_t dpIrqCount() const { return __atomic_load_n(&dpIrqs, __ATOMIC_ACQUIRE); }
   uint64_t dpRingIrqCount(DpMsiRing ring) const { return __atomic_load_n(&dpRingIrqs[unsigned(ring)], __ATOMIC_RELAXED); }
   uint32_t dpMask() const { return __atomic_load_n(&dpBits, __ATOMIC_ACQUIRE); }
@@ -289,117 +260,24 @@ struct Msix {
     __atomic_store_n(&dpBits, split ? kMsixSplitDpBits : kMsixSharedDpBit, __ATOMIC_RELEASE);
   }
 
-  void begin(bool requested, uint32_t nowMs)
+  // The vectors of one interrupt, never 0.
+  void delivered(uint32_t vectors)
   {
-    if (!requested) {
-      setPhase(off);
-      why = "piano-wifi-msix=0";
-      return;
-    }
-    probeFrom = nowMs;
-    misses = timeouts = 0;
-    __atomic_store_n(&missRun, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&irqs, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&strays, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&lastBits, 0u, __ATOMIC_RELAXED);
-    why = nullptr;
-    setPhase(probing);
-  }
-
-  // An interrupt arrived and its status word had bits (the handler). True when this ends the probe as live.
-  bool delivered(uint32_t status, uint32_t dpMask = kMsixSharedDpBit)
-  {
-    uint32_t dpStatus = status & dpMask;
-    if (dpStatus) {
-      if (dpMask == kMsixSplitDpBits) {
-        dpStatus >>= kMsixVecDpRingFirst;
-        while (dpStatus) {
-          const unsigned ring = unsigned(__builtin_ctz(dpStatus));
-          __atomic_add_fetch(&dpRingIrqs[ring], 1, __ATOMIC_RELAXED);
-          dpStatus &= dpStatus - 1;
-        }
-      }
+    const uint32_t dp = dpMask();
+    if (vectors & (kMsixNonDpBits & ~(1u << kMsixVecCe))) __atomic_add_fetch(&mhiIrqs, 1, __ATOMIC_RELAXED);
+    if (vectors & 1u << kMsixVecCe) __atomic_add_fetch(&ceIrqs, 1, __ATOMIC_RELAXED);
+    if (vectors & dp) {
+      if (dp == kMsixSplitDpBits)
+        for (uint32_t rings = (vectors & dp) >> kMsixVecDpRingFirst; rings; rings &= rings - 1)
+          __atomic_add_fetch(&dpRingIrqs[__builtin_ctz(rings)], 1, __ATOMIC_RELAXED);
       __atomic_add_fetch(&dpIrqs, 1, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&lastBits, status, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&irqs, 1u, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&missRun, 0u, __ATOMIC_RELEASE);
-    if (isProbing()) {
-      setPhase(live);
-      return true;
-    }
-    return false;
-  }
-  // An empty status word or an unassigned vector reached the line; the SPI line's guard does the disabling.
-  void stray(uint32_t unassigned)
-  {
-    if (unassigned) {
+    if (const uint32_t unassigned = vectors & ~(kMsixNonDpBits | dp)) {
       __atomic_or_fetch(&unassignedBits, unassigned, __ATOMIC_RELAXED);
       __atomic_add_fetch(&unassignedIrqs, 1, __ATOMIC_RELAXED);
     }
-    __atomic_add_fetch(&strays, 1u, __ATOMIC_RELAXED);
-  }
-
-  // A live slice ran out with no delivered interrupt (the ladder's thread). `work`: the rings moved since the previous
-  // look (completions arrived that no interrupt reported). Returns the phase after it.
-  Phase sliceTimeout(bool work)
-  {
-    ++timeouts;
-    if (!isLive()) return read();
-    if (!work) return read();   // a quiet slice owes nothing: the miss run stands
-    ++misses;
-    if (__atomic_add_fetch(&missRun, 1u, __ATOMIC_ACQ_REL) >= missLimit) {
-      setPhase(fallback);
-      why = "the completions stopped arriving as interrupts";
-      return read();
-    }
-    return live;
-  }
-  // The probe's window ran out with no interrupt at all.
-  void probeExpired()
-  {
-    if (!isProbing()) return;
-    setPhase(fallback);
-    why = "no interrupt in the probe window";
+    __atomic_store_n(&lastBits, vectors, __ATOMIC_RELAXED);
   }
 };
-
-// Like dw_pcie_msi_init, enable the whole allocated group. A MASK bit of 1 suppresses that vector. The line is held for
-// the boot after a successful attach, so subsequent passes re-arm only the receiver. The DBI writes are ordered.
-template <class DbiWr, class Attach>
-inline bool msixArmReceiver(Msix &msix, bool held, uint32_t nowMs, DbiWr wr, Attach attach)
-{
-  wr(kMsiRxIntrMask(kMsixCtrlCount - 1), kMsixRxEnableWord);   // hold delivery while clearing stale status
-  wr(kMsiRxAddrLo, uint32_t(kMsixTargetAddr));
-  wr(kMsiRxAddrHi, uint32_t(kMsixTargetAddr >> 32));
-  wr(kMsiRxIntrStatus(kMsixCtrlCount - 1), kMsixRxEnableWord);
-  msix.begin(true, nowMs);
-  wr(kMsiRxIntrEnable(kMsixCtrlCount - 1), kMsixRxEnableWord);
-  wr(kMsiRxIntrMask(kMsixCtrlCount - 1), 0);   // unmask after the probe is ready
-  if (held || attach()) return true;
-  wr(kMsiRxIntrEnable(kMsixCtrlCount - 1), 0);
-  msix.begin(false, nowMs);
-  return false;
-}
-
-// Clear the entire snapshot before EOI, including unassigned vectors. Count an empty or unexpected status once against
-// the storm guard. Only the driver's assigned vectors can validate the probe or wake the ladder.
-template <class Ack, class Stray, class Wake>
-inline void msixDispatch(Msix &msix, uint32_t status, Ack ack, Stray stray, Wake wake)
-{
-  if (status) ack(status);
-  const uint32_t dpMask = msix.dpMask();
-  const uint32_t usedBits = kMsixNonDpBits | dpMask;
-  const uint32_t unassigned = status & ~usedBits;
-  if (!status || unassigned) {
-    msix.stray(unassigned);
-    stray();
-  }
-  const uint32_t used = status & usedBits;
-  if (used) {
-    msix.delivered(used, dpMask);
-    wake();
-  }
-}
 
 }  // namespace pianowifi

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of the MSI wake (P0 K11 #3, WifiMsix.h + the ring words WifiCe.h/WifiDp.h program with): the receiver's
-// register layout and the vector decode; the ring words' fields against ath12k's encodings; the probe that ends live or in
-// the polled fallback; the ladder's slice model on a fake MSI-X dispatch (a completion replayed as an interrupt wakes the
-// ladder inside its slice; the poll interval is not slept while live; a queued frame's kick wakes at once); the miss run
-// that falls back and the interrupt that resets it; the strays; and the rings written without the wake keep their
-// registers at zero (piano-wifi-msix=0 is the polled path of before).
+// Host test of the interrupt's route and words (P0 K11 #3, WifiMsix.h + the ring words WifiCe.h/WifiDp.h program with): the
+// receiver's register layout and the vector decode; what the handler takes and counts, by user; the ring words' fields against
+// ath12k's encodings; the copy engine's interrupt that refills a ring. The sleep around them: irq_sleep_host.cpp.
 //   The mission-mode MSI-X route (2026-12-02 REA): the endpoint capability walk (WifiBringup.h endpointCaps) finding the
 // MSI (0x05) and MSI-X (0x11) capabilities in any order and stopping on a broken list; the capability decode and the
 // table's BAR0 bounds (a wild table word never sends a write out of the mapped BAR; a table at or above the chip window's
@@ -19,6 +16,7 @@
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../include msix_host.cpp
 #include "WifiMsix.h"
 #include "WifiBringup.h"
+#include "WifiIrq.h"
 #include "WifiLink.h"
 #include "WifiPbl.h"
 #include <cstdio>
@@ -47,157 +45,116 @@ void receiverFacts()
 }
 
 struct FakeReceiver {
-  pianowifi::Msix msix;
-  pianoirq::StormGuard guard = pianoirq::stormGuard(100, 2000);
-  uint32_t addrLo = 0, addrHi = ~0u, enabled = 0, masked = ~0u, status = ~0u, acked = 0;
-  uint32_t attachCalls = 0, attachResult = 0, disableWrites = 0, wakes = 0;
-  bool held = false, refuse = false;
-
+  uint32_t addrLo = 0, addrHi = ~0u, enabled = 0, masked = ~0u, status = ~0u;
+  uint32_t read(uint32_t reg) const
+  {
+    using namespace pianowifi;
+    CHECK(reg == kMsiRxIntrStatus(0) || reg == kMsiRxIntrMask(0));
+    return reg == kMsiRxIntrStatus(0) ? status : masked;
+  }
   void write(uint32_t reg, uint32_t value)
   {
     using namespace pianowifi;
     switch (reg) {
       case kMsiRxAddrLo: addrLo = value; break;
       case kMsiRxAddrHi: addrHi = value; break;
-      case kMsiRxIntrEnable(0):
-        enabled = value;
-        if (!value) ++disableWrites;
-        break;
+      case kMsiRxIntrEnable(0): enabled = value; break;
       case kMsiRxIntrMask(0): masked = value; break;
-      case kMsiRxIntrStatus(0): acked = value; status &= ~value; break;
+      case kMsiRxIntrStatus(0): status &= ~value; break;
       default: CHECK(false); break;
     }
   }
-
-  bool arm(uint32_t now)
-  {
-    return pianowifi::msixArmReceiver(msix, held, now, [&](uint32_t reg, uint32_t value) { write(reg, value); }, [&] {
-      ++attachCalls;
-      if (held || refuse) {
-        attachResult = 0xe00002c5u;
-        return false;
-      }
-      held = true;
-      return true;
-    });
-  }
-
   void raise(unsigned vector)
   {
-    const uint32_t bit = 1u << pianowifi::kMsixVecBit(vector);
-    if (pianowifi::kMsixVecCtrl(vector) == 0) status |= bit & enabled & ~masked;
-  }
-
-  void dispatch()
-  {
-    using namespace pianowifi;
-    msixDispatch(msix, status, [&](uint32_t bits) { write(kMsiRxIntrStatus(0), bits); },
-                 [&] { guard.stray(1); }, [&] { ++wakes; });
+    if (pianowifi::kMsixVecCtrl(vector) == 0) status |= 1u << pianowifi::kMsixVecBit(vector) & enabled;
   }
 };
+// The handler (PianoWifi.cpp msixInterrupt) and the thread's arm before its sleep.
+struct FakeLine {
+  FakeReceiver rx;
+  pianowifi::MsiReceiver receiver;
+  pianowifi::Msix msix;
+  uint32_t wakes = 0, strays = 0;
+  struct Io {
+    FakeReceiver &rx;
+    uint32_t read(uint32_t reg) const { return rx.read(reg); }
+    void write(uint32_t reg, uint32_t value) const { rx.write(reg, value); }
+  };
+  void start() { receiver.start(Io{rx}, pianowifi::kMsixTargetAddr); }
+  bool line() const { return (rx.status & rx.enabled & ~rx.masked) != 0; }
+  void dispatch()
+  {
+    const uint32_t vectors = receiver.take(Io{rx});
+    if (vectors) {
+      msix.delivered(vectors);
+      ++wakes;
+    } else {
+      ++strays;
+    }
+  }
+  void sleep() { receiver.arm(Io{rx}); }
+};
 
-void receiverArmAndDispatch()
+void receiverVectors()
 {
   using namespace pianowifi;
-  FakeReceiver rx;
-  CHECK(rx.arm(1));
-  CHECK(rx.held && rx.attachCalls == 1 && rx.attachResult == 0 && rx.msix.isProbing());
-  CHECK(rx.addrLo == uint32_t(kMsixTargetAddr) && rx.addrHi == 0);
-  CHECK(kMsixMsiVectorCount == 32 && rx.enabled == 0xffffffffu && rx.masked == 0);
-  CHECK(rx.acked == 0xffffffffu && rx.status == 0);
-
+  FakeLine l;
+  l.start();
+  CHECK(l.rx.addrLo == uint32_t(kMsixTargetAddr) && l.rx.addrHi == 0);
+  CHECK(kMsixMsiVectorCount == 32 && l.rx.enabled == 0xffffffffu && l.rx.masked == 0 && l.rx.status == 0);
   const unsigned used[] = {kMsixVecBhi, kMsixVecMhiCtrl, kMsixVecMhiData, kMsixVecCe, kMsixVecDp};
   unsigned delivered = 0;
   for (unsigned vector : used) {
-    const uint32_t bit = 1u << vector;
-    rx.raise(vector);
-    CHECK(rx.status == bit);
-    rx.dispatch();
-    ++delivered;
-    CHECK(rx.status == 0 && rx.acked == bit && rx.msix.lastBits == bit);
-    CHECK(rx.msix.isLive() && rx.msix.irqCount() == delivered && rx.wakes == delivered);
+    l.rx.raise(vector);
+    CHECK(l.line());
+    l.dispatch();
+    CHECK(!l.line() && l.msix.lastBits == 1u << vector && l.wakes == ++delivered);
+    l.sleep();
   }
-  CHECK(rx.msix.strays == 0 && rx.guard.count == 0);
-
-  // The next pass reprograms the receiver without any disable or second attach.
-  rx.addrLo = 0;
-  rx.masked = ~0u;
-  rx.status = ~0u;
-  CHECK(rx.arm(2));
-  CHECK(rx.held && rx.attachCalls == 1 && rx.attachResult == 0 && rx.disableWrites == 0);
-  CHECK(rx.addrLo == uint32_t(kMsixTargetAddr) && rx.enabled == 0xffffffffu && rx.masked == 0);
-  CHECK(rx.status == 0 && rx.msix.isProbing() && rx.msix.lastBits == 0);
-  const unsigned last = kMsixMsiVectorCount - 1;
-  rx.raise(last);
-  rx.dispatch();
-  CHECK(rx.acked == 0x80000000u && rx.status == 0);
-  CHECK(rx.msix.isProbing() && rx.msix.irqCount() == 0 && rx.wakes == delivered);
-  CHECK(rx.msix.strays == 1 && rx.guard.count == 1);
-
-  for (unsigned vector = 0; vector < kMsixMsiVectorCount; ++vector) rx.raise(vector);
-  CHECK(rx.status == 0xffffffffu);
-  rx.dispatch();
-  CHECK(rx.acked == 0xffffffffu && rx.status == 0);
-  CHECK(rx.msix.isLive() && rx.msix.lastBits == 0x1fu && rx.msix.irqCount() == 1 && rx.wakes == delivered + 1);
-  CHECK(rx.msix.strays == 2 && rx.guard.count == 2);
-
-  rx.dispatch();   // an empty entry takes the same guard path
-  CHECK(rx.msix.strays == 3 && rx.guard.count == 3 && rx.wakes == delivered + 1);
-  for (unsigned i = rx.guard.count; i < 2000; ++i) {
-    rx.raise(last);
-    rx.dispatch();
-  }
-  CHECK(!rx.guard.tripped && rx.guard.count == 2000);
-  rx.raise(last);
-  rx.dispatch();
-  CHECK(rx.guard.tripped && rx.msix.strays == 2001 && rx.status == 0 && rx.wakes == delivered + 1);
-  CHECK(rx.arm(3));   // the tripped distributor line still belongs to this driver
-  CHECK(rx.guard.tripped && rx.attachCalls == 1 && rx.disableWrites == 0 && rx.enabled == 0xffffffffu);
-
-  FakeReceiver refused;
-  refused.refuse = true;
-  CHECK(!refused.arm(1));
-  CHECK(refused.attachCalls == 1 && refused.attachResult == 0xe00002c5u && !refused.held);
-  CHECK(refused.enabled == 0 && refused.disableWrites == 1 && refused.msix.read() == Msix::off);
+  CHECK(l.msix.mhiIrqs == 3 && l.msix.ceIrqs == 1 && l.msix.dpIrqCount() == 1 && l.msix.unassignedIrqs == 0 && !l.strays);
+  // a vector nobody owns wakes the thread as well: only the thread takes the mask off again
+  l.rx.raise(kMsixMsiVectorCount - 1);
+  l.dispatch();
+  CHECK(!l.line() && l.wakes == delivered + 1 && l.msix.unassignedIrqs == 1 && l.msix.unassignedBits == 0x80000000u);
+  l.sleep();
+  l.dispatch();   // nothing latched: a stray for the line's storm guard
+  CHECK(l.strays == 1 && l.wakes == delivered + 1);
 }
 
 void receiverSplitDp()
 {
   using namespace pianowifi;
-  FakeReceiver rx;
-  CHECK(rx.arm(1));
-  rx.msix.setSplitDp(true);
-  rx.raise(4);   // a residual message on the old shared DP vector
-  rx.dispatch();
-  CHECK(rx.acked == 0x10u && rx.status == 0 && rx.wakes == 0 && rx.msix.isProbing());
-  CHECK(rx.msix.unassignedIrqs == 1 && rx.msix.unassignedBits == 0x10u);
-  rx.dispatch();
-  CHECK(rx.msix.unassignedIrqs == 1 && rx.msix.strays == 2);
-
-  // Each latched bit is counted independently. A snapshot with two DP bits and CE still wakes once.
-  rx.raise(5);
-  rx.raise(9);
-  rx.raise(3);
-  rx.raise(31);
-  rx.dispatch();
-  CHECK(rx.acked == 0x80000228u && rx.status == 0 && rx.wakes == 1 && rx.msix.isLive());
-  CHECK(rx.msix.dpIrqCount() == 1 && rx.msix.irqCount() == 1);
-  CHECK(rx.msix.dpRingIrqCount(DpMsiRing::tcl) == 1 && rx.msix.dpRingIrqCount(DpMsiRing::rel3) == 1);
-  CHECK(rx.msix.dpRingIrqCount(DpMsiRing::reo) == 0);
-  CHECK(rx.msix.unassignedIrqs == 2 && rx.msix.unassignedBits == 0x80000010u && rx.guard.count == 3);
+  FakeLine l;
+  l.start();
+  l.msix.setSplitDp(true);
+  l.rx.raise(4);   // a residual message on the old shared DP vector
+  l.dispatch();
+  CHECK(l.msix.unassignedIrqs == 1 && l.msix.unassignedBits == 0x10u && l.msix.dpIrqCount() == 0);
+  // Each latched bit is counted independently, while the receiver is masked too. Two DP bits and CE still wake once.
+  for (unsigned vector : {5u, 9u, 3u, 31u}) l.rx.raise(vector);
+  CHECK(!l.line());
+  l.sleep();
+  CHECK(l.line());
+  l.dispatch();
+  CHECK(l.rx.status == 0 && l.wakes == 2 && l.msix.lastBits == 0x80000228u && l.msix.ceIrqs == 1);
+  CHECK(l.msix.dpIrqCount() == 1);
+  CHECK(l.msix.dpRingIrqCount(DpMsiRing::tcl) == 1 && l.msix.dpRingIrqCount(DpMsiRing::rel3) == 1);
+  CHECK(l.msix.dpRingIrqCount(DpMsiRing::reo) == 0);
+  CHECK(l.msix.unassignedIrqs == 2 && l.msix.unassignedBits == 0x80000010u);
   for (unsigned vector = 5; vector <= 9; ++vector) {
-    rx.raise(vector);
-    rx.dispatch();
+    l.sleep();
+    l.rx.raise(vector);
+    l.dispatch();
   }
-  CHECK(rx.msix.dpIrqCount() == 6 && rx.wakes == 6);
+  CHECK(l.msix.dpIrqCount() == 6 && l.wakes == 7);
   for (unsigned ring = 0; ring < kDpMsiRingCount; ++ring) {
-    CHECK(rx.msix.dpRingIrqCount(DpMsiRing(ring)) == (ring == 0 || ring == 4 ? 2 : 1));
+    CHECK(l.msix.dpRingIrqCount(DpMsiRing(ring)) == (ring == 0 || ring == 4 ? 2 : 1));
   }
-  rx.msix.setSplitDp(false);
-  rx.raise(9);
-  rx.dispatch();
-  CHECK(rx.msix.dpIrqCount() == 6 && rx.wakes == 6 && rx.msix.unassignedIrqs == 3);
-  CHECK(rx.msix.unassignedBits == 0x80000210u);
+  l.msix.setSplitDp(false);
+  l.sleep();
+  l.rx.raise(9);
+  l.dispatch();
+  CHECK(l.msix.dpIrqCount() == 6 && l.msix.unassignedIrqs == 3 && l.msix.unassignedBits == 0x80000210u);
 }
 
 // ---- the ring words: the fields ath12k programs, as this driver's users meet them ----
@@ -219,7 +176,7 @@ void ringWords()
   CHECK(tcl.intSetup == 0x03e80800u && tcl.intSetupLow == 0);   // raw 1000 us, batch 256
 }
 
-// ---- the ring registers a program writes, with and without the wake ----
+// ---- the ring registers a program writes ----
 struct FakeChip {
   static constexpr uint32_t unwritten = 0x5a5a5a5a;
   std::vector<std::pair<uint32_t, uint32_t>> writes;
@@ -244,21 +201,21 @@ void ringProgram()
   if (!planned) return;
   const CeRing &src = ce.pipes[kCePipeCtrlOut].src;
   const CePipe &data = ce.pipes[kCePipeDataIn], &msg = ce.pipes[kCePipeMsgIn];
-  for (bool msix : {false, true}) {
+  {
     FakeChip chip;
     ChipIo io = {&chip, FakeChip::read, FakeChip::write};
-    ceProgram(ce, io, msix);
-    CHECK(chip.at(src.r0 + kSrcRingConsumerInt0) == (msix ? 0x00000004u : 0));
+    ceProgram(ce, io);
+    CHECK(chip.at(src.r0 + kSrcRingConsumerInt0) == 0x00000004u);
     CHECK(chip.at(src.r0 + kSrcRingConsumerInt1) == 0);
-    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt0) == (msix ? 0x04000000u : 0));
-    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt1) == (msix ? 58u : 0));
-    CHECK(chip.at(msg.dst.r0 + kSrcRingConsumerInt1) == (msix ? 122u : 0));
-    CHECK(chip.at(data.status.r0 + kDstRingProducerInt) == (msix ? 0x02000004u : 0));
+    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt0) == 0x04000000u);
+    CHECK(chip.at(data.dst.r0 + kSrcRingConsumerInt1) == 58u);
+    CHECK(chip.at(msg.dst.r0 + kSrcRingConsumerInt1) == 122u);
+    CHECK(chip.at(data.status.r0 + kDstRingProducerInt) == 0x02000004u);
     for (const CeRing *ring : {&src, &data.dst, &data.status}) {
-      CHECK(chip.at(ring->r0 + kRingMsiBaseLo) == (msix ? uint32_t(kMsixTargetAddr) : FakeChip::unwritten));
+      CHECK(chip.at(ring->r0 + kRingMsiBaseLo) == uint32_t(kMsixTargetAddr));
       CHECK(chip.at(ring->r0 + kRingMsiBaseHi) ==
-            (msix ? (uint32_t(kMsixTargetAddr >> 32) | kRingMsiEnable) : FakeChip::unwritten));
-      CHECK(chip.at(ring->r0 + kRingMsiData) == (msix ? kMsixVecCe : FakeChip::unwritten));
+            (uint32_t(kMsixTargetAddr >> 32) | kRingMsiEnable));
+      CHECK(chip.at(ring->r0 + kRingMsiData) == kMsixVecCe);
     }
   }
 }
@@ -275,7 +232,7 @@ void lowThresholdWakeRefills()
   if (!planned) return;
   FakeChip chip;
   const ChipIo io = {&chip, FakeChip::read, FakeChip::write};
-  ceProgram(ce, io, true);
+  ceProgram(ce, io);
   CePipe &pipe = ce.pipes[kCePipeMsgIn];
   CHECK(cePostRx(ce, io, kCePipeMsgIn) == 62);
 
@@ -289,88 +246,22 @@ void lowThresholdWakeRefills()
   *pipe.dst.theirs = cedetail::pointerOf(pipe.dst, received);
   *pipe.status.theirs = cedetail::pointerOf(pipe.status, received);
 
-  FakeReceiver rx;
-  CHECK(rx.arm(0));
-  if (filledWords - *pipe.dst.theirs < low) rx.raise(chip.at(pipe.dst.r0 + kRingMsiData));
-  rx.dispatch();
-  CHECK(rx.wakes == 1 && rx.msix.isLive() && rx.msix.lastBits == 0x8);
+  FakeLine l;
+  l.start();
+  CHECK(cePending(ce));   // and the sleep would not begin before they are taken
+  if (filledWords - *pipe.dst.theirs < low) l.rx.raise(chip.at(pipe.dst.r0 + kRingMsiData));
+  l.dispatch();
+  CHECK(l.wakes == 1 && l.msix.lastBits == 0x8);
   Link link;
   link.ce = &ce;
   link.io = io;
   link.step = kLinkHandOff;
-  if (rx.wakes) linkRun(link, 1);
+  if (l.wakes) linkRun(link, 1);
+  CHECK(!cePending(ce));
   CHECK(ce.received == received && ce.posted == pipe.rxCount + received);
   CHECK(pipe.dst.ours == 0 && chip.at(pipe.dst.r2) == 0);
   CHECK(chip.at(pipe.status.r2 + 4) == cedetail::pointerOf(pipe.status, received));
 }
-
-// ---- the ladder on a fake dispatch: completions replayed as interrupts, kicks from above, timeouts judged ----
-struct LadderModel {
-  pianowifi::Msix msix;
-  uint32_t gen = 0;            // the wake word's generation
-  uint64_t now = 0;            // ms
-  uint64_t irqAt = ~0ull;      // when the chip's next completion becomes an interrupt
-  uint32_t irqBits = 0;
-  uint64_t kickAt = ~0ull;     // when a frame is queued from above
-  uint64_t rxAt = ~0ull;       // when the rings move with no interrupt (a dead wake: the next poll finds the work)
-  bool pending = false;        // the rings moved since the ladder last looked
-  uint32_t turns = 0, sliceWakes = 0, kickWakes = 0, timeouts = 0;
-
-  void deliver(uint32_t bits)
-  {
-    gen += 1;
-    irqBits = bits;
-    msix.delivered(bits);
-  }
-  // One turn + its sleep, in simulated time.
-  void turn()
-  {
-    ++turns;
-    if (msix.probingExpired(uint32_t(now))) msix.probeExpired();
-    const bool work = pending;
-    pending = false;
-    if (irqAt <= now) {   // the chip's completion, delivered whatever the phase (the probe's interrupt among them)
-      deliver(irqBits);
-      irqAt = ~0ull;
-      if (!msix.isLive()) return;
-      ++sliceWakes;
-      return;
-    }
-    if (!msix.isLive()) {
-      now += 2;   // the polled interval (the fast rung; the back-off is poll_backoff_wifi_host's business)
-      return;
-    }
-    if (kickAt <= now) {   // a queued frame: no sleep at all
-      ++kickWakes;
-      gen += 1;
-      kickAt = ~0ull;
-      return;
-    }
-    uint64_t wake = now + pianowifi::Msix::kMsixSliceMs;
-    if (irqAt < wake) wake = irqAt;
-    if (kickAt < wake) wake = kickAt;
-    if (rxAt > now && rxAt <= wake) pending = true;   // the rings moved during the sleep, and no interrupt reported it
-    now = wake;
-    if (irqAt == now) {   // waking at the completion inside the slice: under a millisecond
-      deliver(irqBits);
-      ++sliceWakes;
-      irqAt = ~0ull;
-      return;
-    }
-    if (kickAt == now) {   // waking at the kick inside the slice
-      ++kickWakes;
-      gen += 1;
-      kickAt = ~0ull;
-      return;
-    }
-    ++timeouts;
-    msix.sliceTimeout(work);
-  }
-  void run(uint64_t until)
-  {
-    while (now < until && msix.read() != pianowifi::Msix::fallback) turn();
-  }
-};
 
 // ---- the endpoint's capability walk (WifiBringup.h endpointCaps) over fake config spaces ----
 // 1 KiB of dwords; unwritten words read 0, whose next-pointer 0 ends every walk.
@@ -882,7 +773,7 @@ void msiReArm()
 int main()
 {
   receiverFacts();
-  receiverArmAndDispatch();
+  receiverVectors();
   receiverSplitDp();
   ringWords();
   ringProgram();
@@ -894,118 +785,6 @@ int main()
   routeSplitDp();
   routeRollback();
   msiReArm();
-
-  {
-    // piano-wifi-msix=0: off, the polled path of before
-    pianowifi::Msix m;
-    m.begin(false, 100);
-    CHECK(m.isPolled() && !m.isLive() && !m.isProbing());
-    CHECK(m.sliceTimeout(true) == pianowifi::Msix::off);
-    m.probeExpired();
-    CHECK(m.read() == pianowifi::Msix::off);
-  }
-  {
-    // the probe: one interrupt inside the window ends it live
-    LadderModel l;
-    l.msix.begin(true, 0);
-    CHECK(l.msix.isProbing());
-    l.irqAt = 700;
-    l.run(1000);
-    CHECK(l.msix.isLive());
-    CHECK(l.msix.irqCount() == 1 && l.msix.lastBits == l.irqBits);
-    CHECK(l.turns >= 100);   // the poll ran until the interrupt ended the probe
-  }
-  {
-    // the probe's window ran out with nothing: fallback, and the poll interval is slept from here
-    LadderModel l;
-    l.msix.begin(true, 0);
-    l.run(pianowifi::Msix::kMsixProbeWindowMs + 100);
-    CHECK(l.msix.read() == pianowifi::Msix::fallback);
-    CHECK(l.msix.why && l.msix.irqCount() == 0);
-    const uint64_t at = l.now;
-    l.run(at + 100);
-    CHECK(l.turns >= 40);   // the 2 ms poll is back (the ladder turns again)
-  }
-  {
-    // a completion inside a live slice: the ladder is woken by the interrupt, the poll interval is not slept
-    LadderModel l;
-    l.msix.begin(true, 0);
-    l.now = 100;
-    l.irqAt = 100;
-    l.run(200);
-    CHECK(l.msix.isLive());
-    // steady state: a completion every 9 ms, slices of 50 ms: each completion wakes the ladder at once
-    uint64_t until = l.now;
-    for (unsigned i = 0; i < 10; ++i) {
-      l.irqAt = until + 9;
-      until += 50;
-      l.run(until);
-      CHECK(l.msix.isLive());
-    }
-    CHECK(l.sliceWakes >= 9 && l.timeouts <= 12);   // each window: one completion wake, one quiet timeout
-    CHECK(l.turns <= 25);   // no 2 ms polling turns while live: one wake and one timeout per window
-  }
-  {
-    // a frame queued from above ends the sleep at once (the pollKickTx path), even mid-slice
-    LadderModel l;
-    l.msix.begin(true, 0);
-    l.now = 0;
-    l.irqAt = 0;
-    l.run(10);
-    CHECK(l.msix.isLive());
-    l.kickAt = 10;
-    const uint64_t before = l.now;
-    l.run(60);
-    CHECK(l.kickWakes >= 1 && l.now <= before + pianowifi::Msix::kMsixSliceMs);
-    CHECK(l.timeouts <= 2);   // at most the quiet slice before the kick and the one after it
-  }
-  {
-    // a dead wake under load: timeouts whose rings moved are misses; eight in a row fall back
-    LadderModel l;
-    l.msix.begin(true, 0);
-    l.now = 0;
-    l.irqAt = 0;
-    l.run(10);
-    CHECK(l.msix.isLive());
-    l.irqAt = ~0ull;   // the wake never fires again
-    for (unsigned i = 0; i < 100 && l.msix.read() != pianowifi::Msix::fallback; ++i) {
-      l.rxAt = l.now + 1;   // work each slice, delivered by no interrupt
-      l.run(l.now + pianowifi::Msix::kMsixSliceMs + 1);
-    }
-    CHECK(l.msix.read() == pianowifi::Msix::fallback);
-    CHECK(l.msix.misses >= pianowifi::Msix::kMsixMissLimit);
-    CHECK(l.msix.why);
-    const uint64_t at = l.now;
-    l.run(at + 20);
-    CHECK(l.turns >= 10);   // the polled ladder is back at once
-  }
-  {
-    // an interrupt inside a miss run resets it; a quiet slice raises nothing
-    pianowifi::Msix m;
-    m.begin(true, 0);
-    m.delivered(1u << pianowifi::kMsixVecMhiData);
-    CHECK(m.isLive());
-    for (unsigned i = 0; i < pianowifi::Msix::kMsixMissLimit - 1; ++i) CHECK(m.sliceTimeout(true) == pianowifi::Msix::live);
-    CHECK(!m.delivered(1u << pianowifi::kMsixVecCe));   // delivered: the run starts over
-    CHECK(m.isLive());
-    for (unsigned i = 0; i < pianowifi::Msix::kMsixMissLimit - 1; ++i) CHECK(m.sliceTimeout(true) == pianowifi::Msix::live);
-    for (unsigned i = 0; i < 100; ++i) CHECK(m.sliceTimeout(false) == pianowifi::Msix::live);   // quiet slices owe nothing
-    CHECK(m.sliceTimeout(true) == pianowifi::Msix::fallback);
-    CHECK(m.misses == 2 * (pianowifi::Msix::kMsixMissLimit - 1) + 1);
-  }
-  {
-    // strays count and the probe expiry never lands on a live phase
-    pianowifi::Msix m;
-    m.begin(true, 0);
-    for (unsigned i = 0; i < 5; ++i) m.stray(0);
-    CHECK(m.isProbing() && m.strays == 5);
-    m.delivered(1u << pianowifi::kMsixVecBhi);
-    CHECK(m.isLive());
-    m.probeExpired();
-    CHECK(m.isLive());
-    m.sliceTimeout(false);
-    CHECK(m.isLive());
-  }
 
   if (failures) {
     std::printf("msix_host: %u failure(s)\n", failures);

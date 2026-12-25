@@ -17,7 +17,7 @@
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifi
 mkdir -p "$O/host-tests" "$O/gen"
@@ -27,47 +27,49 @@ mkdir -p "$O/host-tests" "$O/gen"
 # real sets (a host-test fixture set must never reach a kext).
 python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
+python3 "$D/tooling/persist/wifi_board_header.py" > "$O/gen/WifiBoard.h"
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "$D/package/include/tests/run.sh"   # PianoWcnRails.h: the rails shared with PianoBluetooth (docs/drivers/bluetooth.md section 7)
 # WifiQrtr.c (the copy of PianoPower's QRTR codec) is a C source: the level 5 test links its object.
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -c "$P/WifiQrtr.c" -o "$O/host-tests/WifiQrtr.o"
-for t in user_control_host wifi_host qmi_host assoc_host profile_host sta_host dp_host dp_cache_host dma_layout_host phy_host width_host ba_host aspm_host poll_backoff_wifi_host deaf_join_host reg11d_host rpmh_irq_only_host wow_host; do
+for t in user_control_host wifi_host qmi_host assoc_host profile_host sta_host dp_host dp_cache_host dma_layout_host phy_host width_host ba_host aspm_host deaf_join_host reg11d_host; do
   EXTRA=; [ "$t" = qmi_host ] && EXTRA="$O/host-tests/WifiQrtr.o"
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" $EXTRA -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
 done
-for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host dma_layout_host wow_host; do
+# The restart, power and wait paths of PianoWifi.cpp itself, on a virtual clock (tests/latewifi_host.cpp).
+python3 "$P/tests/latewifi_sources.py" "$O/gen/latewifi.inc"
+# Its receive turn, with AirDrop's data beside the station's (tests/awdl_transfer_host.cpp).
+python3 "$P/tests/awdl_transfer_sources.py" "$O/gen/awdl_transfer.inc"
+# The held log's helper, likewise (tests/log_worker_host.cpp).
+python3 "$P/tests/log_worker_sources.py" "$O/gen/log_worker.inc"
+for t in latewifi_host log_worker_host bringup_host pcie_sleep_host msix_host irq_sleep_host awdl_bridge_host awdl_radio_host awdl_transfer_host net_host wmi_host he_host sae_host rejoin_regdb_model_host tx_pull_host wifi_reo_wmi_stress_host addba_churn_host wifi_conn_monitor_host dp_host dp_cache_host datapath_host datapath_vht_host dma_layout_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
     -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoWifi host tests failed ($t)" >&2; exit 1; }
 done
-# FatVolume.c must stay the byte-for-byte copy of PianoPower's (but for its provenance line), which PianoPower never has to change.
-for f in FatVolume.c FatVolume.h; do
-  probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
-    || { echo "Error: package/PianoWifi/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
-done
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
+# FatVolume.{c,h} is compiled straight from PianoPower.
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifi "$P/PianoWifi.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
-  "$P/WifiFirmware.c" "$P/FatVolume.c" "$P/WifiQrtr.c" "$P/WifiProfileFile.c" "$P/WifiProbeRoute.c" "$O/gen/PianoFwSets.c" \
-  "$P/awdl/nw_awdl_proto.c" "$P/awdl/nw_p2p_awdl.c" --extra-flag-for "nw_*" -fno-sanitize=signed-integer-overflow \
-  -I "$D/tooling/k27/kext-shim" -I "$P" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  "$P/WifiFirmware.c" "$D/package/PianoPower/FatVolume.c" "$P/WifiQrtr.c" "$P/WifiProfileFile.c" "$P/WifiProbeRoute.c" "$O/gen/PianoFwSets.c" \
+  -I "$P" -I "$D/package/PianoPower" -I "$O/gen" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"
 # The ladder's own frames stay well inside its 16 KiB kernel stack (boots 10c, 10d and 10d-ctl, 2026-11-14, overflowed it as level
 # 6 began, with about 16 KiB of them: whole-object resets inlined into level 6, now renew() in place): at most 6 KiB from each
 # thread's entry, the function-pointer targets of the I/O tables, the hooks and en0's callbacks included (an over-estimate).
 IND=spmiRd,spmiWr,spmiDelay,hwRead,hwWrite,hwUdelay,hwMsleep,hwNow,hwVoteLock,hwVrm,hwPmic,hwStep,barRd,barWr,chipIoRead,chipIoWrite
 IND=$IND,linkNote,publishRegulatory,staNote,staReport,staHook,wlfwClaim,wlfwSendMessage,wlfwFileSize,wlfwFileRead,wlfwMemory,wlfwRegion,wlfwStepNote,wlfwEventNote
-IND=$IND,lockCountryTransport,piano_wifi_assoc_regulatory_end,macModeNote,awdlBegin
+IND=$IND,lockCountryTransport,piano_wifi_assoc_regulatory_end,macModeNote,awdlOnlyHook
 for entry in __ZN9PianoWifi6threadEPvi __ZN9PianoWifi10stopThreadEPvi __ZN9PianoWifi10parkThreadEPvi deferPrinter portSend haltWatch; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" "$entry" --max 6144 --brief --indirect "$IND" >&2
 done
 # Keep the direct ladder chain and all discovery entries under 4 KiB. The older all-to-all indirect check
 # above includes unrelated paths (e.g. SPMI reads calling staHook) and keeps its original 6 KiB ceiling.
 python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" __ZN9PianoWifi6threadEPvi --max 4096 --brief >&2
-for entry in awdlTurn awdlPollMo awdlEnd staHook AwdlEngine piano_wifi_awdl_; do
+for entry in awdlTurn awdlEnd staHook WifiAwdlBridge piano_wifi_awdl_; do
   python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoWifi.o" "$entry" --max 4096 --brief --indirect "$IND" >&2
 done
-for obj in nw_awdl_proto nw_p2p_awdl; do
-  python3 "$D/tooling/k27/check-kext-stack.py" "$O/$obj.o" _nw_ --max 4096 --brief >&2
-done
 # PianoA830's locks, NativeUfs's partition reader and PianoPower's ADSP timestamp are resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_wcn_ --library-prefix _native_ufs_part_ --library-prefix _piano_spmi_words \
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_wcn_ --library-prefix _native_ufs_part_ --library-prefix _piano_spmi_words \
   --library-prefix _piano_adsp_ready_at_ms | cut -c1-160 >&2
