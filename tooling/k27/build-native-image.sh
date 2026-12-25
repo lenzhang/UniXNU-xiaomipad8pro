@@ -185,8 +185,8 @@ if [ -z "$SOFT_METAL" ]; then
 fi
 if [ "$SOFT_METAL" = 1 ]; then
   tooling/k27/build-soft-metal-plugin.sh > out/k27/build-soft-metal-plugin.log 2>&1 || { grep -E "error" out/k27/build-soft-metal-plugin.log | head; exit 1; }
-  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
-             find out/soft-metal/NativeSoftMetal.bundle -type f | sort | xargs shasum -a 256; echo "log ${PIANO_SOFT_METAL_LOG:-} rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | shasum -a 256 | cut -c1-16)
+  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py &&   # &&: a list that failed is no stamp
+             find out/soft-metal/NativeSoftMetal.bundle -type f | sort | xargs shasum -a 256 && echo "log ${PIANO_SOFT_METAL_LOG:-} rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | shasum -a 256 | cut -c1-16)
   if [ "$(cat out/soft-metal/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/soft-metal/scratch-data.img ]; then
     RT=; [ "${PIANO_REDUCE_TRANSPARENCY:-1}" = 1 ] && RT=--reduce-transparency
     python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" ${PIANO_SOFT_METAL_LOG:+--log-errors "$PIANO_SOFT_METAL_LOG"} $RT > out/k27/stage-soft-metal.log 2>&1 \
@@ -219,8 +219,8 @@ if [ "$A830_METAL" = 1 ]; then
   # (stage-soft-metal.py --log-errors, as PIANO_SOFT_METAL_LOG): a WindowServer, Dock or Finder that aborts after the login says why
   # there (SkyLight, Core Animation, Metal), not on stderr. Off by default; a changed predicate is a new seed.
   A830_BUNDLE=$(python3 tooling/k27/plugin-name.py --header package/PianoA830/adreno830/NativeAdrenoABI.h --bundle)
-  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
-             find "$METAL_OUT/$A830_BUNDLE" -type f -exec shasum -a 256 {} + | LC_ALL=C sort; echo "tu-debug $A830_TU_DEBUG"
+  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py &&
+             find "$METAL_OUT/$A830_BUNDLE" -type f -exec shasum -a 256 {} + | LC_ALL=C sort && echo "tu-debug $A830_TU_DEBUG" &&
              if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | shasum -a 256 | cut -c1-16)
   if [ "$(cat "$METAL_OUT/stage/stamp" 2>/dev/null)" != "$STAMP" ] || [ ! -f "$METAL_OUT/stage/scratch-data.img" ]; then
     FILES=()

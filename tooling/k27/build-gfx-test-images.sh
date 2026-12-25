@@ -89,8 +89,8 @@ stage() {   # stage NAME: the Data seed and trust cache for image NAME's tu-debu
   printf '%s\n' "$TU" > "out/turnip-a830/tu-debug-gfx-$1"
   local wall=()
   if [ "$WALL" = still ]; then wall=("${STILL[@]}"); fi
-  stamp=$( { shasum -a 256 "$INPUT_SEED" "$INPUT_TRUST" tooling/k27/stage-soft-metal.py "out/turnip-a830/tu-debug-gfx-$1"
-             find "$BUNDLE" -type f | sort | xargs shasum -a 256; echo "log $ILOG ${FILES[*]+${FILES[*]}} wallpaper $WALL"
+  stamp=$( { shasum -a 256 "$INPUT_SEED" "$INPUT_TRUST" tooling/k27/stage-soft-metal.py "out/turnip-a830/tu-debug-gfx-$1" &&   # &&: a list that failed is no stamp
+             find "$BUNDLE" -type f | sort | xargs shasum -a 256 && echo "log $ILOG ${FILES[*]+${FILES[*]}} wallpaper $WALL" &&
              if [ "$WALL" = still ]; then shasum -a 256 tooling/k27/still-wallpaper.sh out/wallpaper/*; fi; } | shasum -a 256 | cut -c1-16)
   if [ "$(cat "$out/stamp" 2>/dev/null)" != "$stamp" ] || [ ! -f "$out/scratch-data.img" ]; then
     mkdir -p "$out"
