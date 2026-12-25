@@ -8,7 +8,8 @@
 // those frames. That needs the surface to have exactly the VPU's linear layout:
 //   plane 0 on a 4 KiB boundary, both planes at the VPU's byte stride, plane 1 at stride x scanlines after plane 0.
 // CoreVideo builds that layout from ordinary pixel buffer attributes (BytesPerRowAlignment = the VPU's stride alignment,
-// PlaneAlignment = 4096, ExtendedPixelsBottom = scanlines - height): attributes() below. Anything else is copied as before.
+// PlaneAlignment = 4096, ExtendedPixelsBottom/Right = the coded size's rest, IOSurfaceAllocSize when the picture ends inside a
+// page): VideoDirectAttributes.h. Anything else is copied as before.
 //
 // Portable: tests/direct_host.cpp. The kernel side (wiring, cache maintenance, TLB) is PianoVideo.cpp's.
 #pragma once

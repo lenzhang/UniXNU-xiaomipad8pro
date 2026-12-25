@@ -247,7 +247,7 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
 
   // Direct output: CoreVideo's layout for the attributes the session sends (row alignment 128, plane alignment 4096,
   // 16 extended rows) is the VPU's (measured on a Mac: 3840 alloc 12545408 UV at 8359936; 4096 alloc 13374848 UV at 8916992).
-  const auto a = session::directAttributes(cfg.s.height, cfg.depth);
+  const auto a = session::directAttributes(cfg.s.width, cfg.s.height, cfg.s.codedWidth, cfg.s.codedHeight, cfg.depth);
   CHECK(a.bytesPerRowAlignment == 128 && a.planeAlignment == 4096 && a.extendedPixelsBottom == 16);
   session::DirectSurface d;
   d.size = width == 4096 ? 13374848 : 12545408;

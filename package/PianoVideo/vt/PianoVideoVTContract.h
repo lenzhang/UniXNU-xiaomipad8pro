@@ -580,17 +580,29 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
   return ok;
 }
 // The decoder's pixel buffer attributes (Dpba). Direct output asks CoreVideo for the VPU's own linear layout
-// (VideoDirectAttributes.h); the rows below the picture are extended pixels, so the buffer's size and clean aperture stay
-// the active picture.
+// (VideoDirectAttributes.h); the rows and columns outside the picture are extended pixels, so the buffer's size and clean
+// aperture stay the active picture.
 inline int pixelBufferAttributes(vtwire::Plist &p, const codec::Config &config, bool direct) {
   const int format = p.integer(config.pixelFormat());
-  const auto d = session::directAttributes(config.s.height, config.depth);
-  const int keys[] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"), p.string("BytesPerRowAlignment"),
-                      p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), p.string("ExtendedPixelsBottom")};
-  const int values[] = {p.integer(config.s.width), p.integer(config.s.height), p.array(&format, 1),
-                        p.integer(direct ? d.bytesPerRowAlignment : 64), p.integer(direct ? d.planeAlignment : 256),
-                        p.dict(nullptr, nullptr, 0), p.integer(d.extendedPixelsBottom)};
-  return p.dict(keys, values, direct && d.extendedPixelsBottom ? 7 : 6);
+  const auto d = session::directAttributes(config.s.width, config.s.height, config.s.codedWidth, config.s.codedHeight, config.depth);
+  int keys[8] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"), p.string("BytesPerRowAlignment"),
+                 p.string("PlaneAlignment"), p.string("IOSurfaceProperties")};
+  int values[8] = {p.integer(config.s.width), p.integer(config.s.height), p.array(&format, 1),
+                   p.integer(direct ? d.bytesPerRowAlignment : 64), p.integer(direct ? d.planeAlignment : 256)};
+  unsigned count = 6;
+  if (direct && d.allocationBytes) {
+    const int key = p.string("IOSurfaceAllocSize"), value = p.integer(d.allocationBytes);
+    values[5] = p.dict(&key, &value, 1);
+  } else {
+    values[5] = p.dict(nullptr, nullptr, 0);
+  }
+  const auto extend = [&](const char *name, uint32_t pixels) {
+    if (!direct || !pixels) return;
+    keys[count] = p.string(name); values[count++] = p.integer(pixels);
+  };
+  extend("ExtendedPixelsBottom", d.extendedPixelsBottom);
+  extend("ExtendedPixelsRight", d.extendedPixelsRight);
+  return p.dict(keys, values, count);
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
   return enc::planeFits(offset, stride, rows, width, size);

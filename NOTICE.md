@@ -164,8 +164,16 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
   (BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors) — its
   repository hygiene (root `NOTICE`, the `LICENSES/` texts, the bilingual
   `CHANGELOG.md`/`CHANGELOG.en.md` pair) and documentation conventions
-  informed ours; facts were read as reference only and no source text was
-  copied.
+  informed ours. For these, facts were read as reference only and no source
+  text was copied; code taken from that repository is listed per path (the
+  table above and the next entry).
+- `package/PianoVideo/VideoDirectAttributes.h`, `pixelBufferAttributes` in
+  `package/PianoVideo/vt/PianoVideoVTContract.h` and the size cases of
+  `package/PianoVideo/tests/direct_host.cpp`: adapted from
+  `yzddmr6/onepluspad-2pro-macos` `c5dee36f` (`d49f153e`, `a4cc9c7e`;
+  `drivers/soc/video/VideoZeroCopy.h`, `vt/Sm8750VideoVTContract.h`,
+  `tests/direct_host.cpp`), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6
+  and contributors; the changes are in `package/PianoVideo/UPSTREAM`.
 - `scripts/fetch-pins.py` was first written by SorasakiHinaHusband (pull request #2); it carries this repository's licence (GPL-2.0-or-later).
 - `tooling/camera/extension/` is our code based on UniXNU-piano `87bc68f2` (BSD-2-Clause-Patent); it carries this repository's GPL-2.0-or-later.
 - Boot-picker sprites and icons are generated from neutral self-drawn art committed in this repository; the picker's font masks are derived from rasterizations of the Apple system font.

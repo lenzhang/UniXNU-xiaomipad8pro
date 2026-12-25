@@ -661,7 +661,7 @@ inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = f
   int keys[7] = {p.string("PixelFormatType"), p.string("Width"), p.string("Height"), p.string("IOSurfaceProperties")};
   int values[7] = {formats, p.integer(width), p.integer(height), p.dict(nullptr, nullptr, 0)};
   if (!direct) return p.dict(keys, values, 4);
-  const auto alignment = session::directAttributes(height, tenBit ? 10 : 8);
+  const auto alignment = session::directAttributes(width, height, width, height, tenBit ? 10 : 8);
   keys[4] = p.string("BytesPerRowAlignment");
   keys[5] = p.string("PlaneAlignment");
   keys[6] = p.string("ExtendedPixelsBottom");

@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Leo Zhang.
 // Direct output (VideoDirect.h): the layout predicate against CoreVideo's measured layouts, the leaf retargeting walked as
 // the SMMU would, and the slot choice.
-// c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../../include direct_host.cpp -o /tmp/direct_host && /tmp/direct_host
+// c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include direct_host.cpp -o /tmp/direct_host && /tmp/direct_host
 #include <cstdio>
 #include <cstring>
 #include <vector>
 #include "VideoDirect.h"
+#include "vt/PianoVideoVTContract.h"
 #include "RamModel.h"
 #include "VideoDecodeControls.h"
 #include "Wide8k.h"
@@ -33,16 +34,111 @@ static void attributeTests()
   // The VPU's stride alignment and scanline count (VideoGeometry.h) as CoreVideo attributes.
   for (uint32_t depth : {8u, 10u})
     for (uint32_t h : {240u, 256u, 720u, 1080u, 1088u, 2160u}) {
-      const DirectAttributes a = directAttributes(h, depth);
+      const uint32_t w = 3840 >= h * 16 / 9 ? ((h * 16 / 9 + 1) & ~1u) : 3840;
+      const DirectAttributes a = directAttributes(w, h, w, h, depth);
       HevcGeometry g;
-      CHECK(g.configure(3840 >= h * 16 / 9 ? ((h * 16 / 9 + 1) & ~1u) : 3840, h, depth));
+      CHECK(g.configure(w, h, depth));
       CHECK(a.planeAlignment == 4096 && a.bytesPerRowAlignment == (depth == 10 ? 256u : 128u));
       CHECK(h + a.extendedPixelsBottom == g.scanlines && g.stride % a.bytesPerRowAlignment == 0);
       // Plane 0 of height + extension rows is a 4 KiB multiple, so PlaneAlignment 4096 adds nothing between the planes.
       CHECK((uint64_t(g.stride) * g.scanlines) % 4096 == 0 && g.uvOffset == g.stride * g.scanlines);
     }
   AvcGeometry avc;
-  CHECK(avc.configure(1920, 1080) && 1080 + directAttributes(1080, 8).extendedPixelsBottom == avc.scanlines && avc.stride % 128 == 0);
+  CHECK(avc.configure(1920, 1080) && 1080 + directAttributes(1920, 1080, 1920, 1088, 8).extendedPixelsBottom == avc.scanlines && avc.stride % 128 == 0);
+
+  // The size cases of onepluspad-2pro-macos c5dee36f drivers/soc/video/tests/direct_host.cpp (BSD-2-Clause-Patent; UPSTREAM),
+  // with our allocation: 0 for whole pages, else plane 0's 4096 bytes and the RAW buffer the VPU is given.
+  const struct { uint32_t w, h, codedW, codedH, depth, bottom, right, allocation; } cases[] = {
+    {320, 240, 320, 240, 8, 16, 0, 0},
+    {640, 480, 640, 480, 8, 0, 0, 466944},
+    {854, 480, 864, 480, 8, 0, 0, 651264},
+    {1600, 900, 1600, 912, 8, 28, 0, 2322432},
+    {3440, 1440, 3456, 1440, 8, 0, 0, 7471104},
+    {1280, 720, 1280, 720, 8, 16, 0, 0},
+    {1920, 1080, 1920, 1088, 8, 8, 0, 0},
+    {1920, 1080, 1920, 1088, 10, 8, 0, 0},
+    {2560, 1440, 2560, 1440, 10, 0, 0, 0},
+    {3840, 2160, 3840, 2160, 8, 16, 0, 0},
+    {3840, 2160, 3840, 2160, 10, 16, 0, 0},
+    {7680, 4320, 7680, 4320, 10, 0, 0, 0},
+    {1280, 720, 1344, 768, 8, 48, 64, 0},
+    {1920, 1080, 1920, 1120, 10, 40, 0, 0},
+  };
+  for (const auto &c : cases) {
+    const DirectAttributes a = directAttributes(c.w, c.h, c.codedW, c.codedH, c.depth);
+    HevcGeometry g;
+    CHECK(g.pictureLayout(c.codedW, c.codedH, c.depth));
+    CHECK(a.extendedPixelsBottom == c.bottom && a.extendedPixelsRight == c.right && a.allocationBytes == c.allocation);
+    CHECK(!a.allocationBytes || a.allocationBytes == 4096 + g.raw);
+  }
+
+  // Every coded size: CoreVideo's stride for width + right is the VPU's, height + bottom its scanlines, and a surface of the
+  // size asked for plans in place with plane 0 at 4096 (or at 0), the whole RAW buffer and nothing past it.
+  unsigned partial = 0;
+  for (uint32_t depth : {8u, 10u})
+    for (uint32_t codedW = 96; codedW <= 8192; codedW += 16)
+      for (uint32_t codedH = 96; codedH <= 4352; codedH += 16)
+        for (uint32_t crop : {0u, 10u, 64u}) {
+          if (codedW < 96 + crop || codedH < 96 + crop) continue;
+          const uint32_t w = codedW - crop, h = codedH - crop, sample = depth == 10 ? 2 : 1;
+          const DirectAttributes a = directAttributes(w, h, codedW, codedH, depth);
+          HevcGeometry g, native;
+          bool ok = g.pictureLayout(codedW, codedH, depth);
+          // PianoVideo.cpp rounds the coded size of HEVC, VP9 and AV1 up to 32 before the layout: the same picture.
+          ok = ok && native.pictureLayout((codedW + 31) & ~31u, (codedH + 31) & ~31u, depth) && native.stride == g.stride &&
+            native.scanlines == g.scanlines && native.raw == g.raw;
+          const uint32_t row = a.bytesPerRowAlignment, picture = g.stride * g.scanlines * 3 / 2;
+          ok = ok && (((w + a.extendedPixelsRight) * sample + row - 1) & ~(row - 1)) == g.stride && h + a.extendedPixelsBottom == g.scanlines;
+          ok = ok && (a.allocationBytes ? a.allocationBytes == 4096 + g.raw && picture < g.raw : picture == g.raw);
+          for (uint64_t p0 : {uint64_t(0), uint64_t(4096)}) {
+            const uint64_t size = a.allocationBytes ? a.allocationBytes : p0 + picture;
+            const DirectPlan p = directPlan(surface(size, p0, g.stride, p0 + g.uvOffset, g.stride), g.stride, g.scanlines, g.raw);
+            ok = ok && p.reason == CopyReason::None && p.offset == p0 && uint64_t(p.pages) * 4096 == g.raw && p0 + g.raw <= size;
+          }
+          if (a.allocationBytes) {
+            ++partial;
+            // One byte less, or the RAW size without plane 0's offset, is still refused: no short mapping.
+            for (uint64_t size : {uint64_t(a.allocationBytes) - 1, uint64_t(g.raw)})
+              ok = ok && directPlan(surface(size, 4096, g.stride, 4096 + g.uvOffset, g.stride), g.stride, g.scanlines, g.raw).refused;
+          }
+          if (!ok) { CHECK(!"attributes for a coded size"); std::printf("  coded %ux%u crop %u depth %u\n", codedW, codedH, crop, depth); return; }
+        }
+  CHECK(partial);
+  std::printf("direct_host: %u coded size and crop pairs end inside a page\n", partial);
+}
+
+// The dictionary itself (Dpba): what it carries in each mode, and that the widest one fits the endpoint's 640-byte message.
+static void dictionaryTests()
+{
+  const auto has = [](const uint8_t *b, uint32_t n, const char *name) {
+    const size_t length = std::strlen(name);
+    for (uint32_t i = 0; i + length <= n; ++i) if (!std::memcmp(b + i, name, length)) return true;
+    return false;
+  };
+  const auto write = [](uint32_t w, uint32_t h, uint32_t codedW, uint32_t codedH, uint32_t depth, bool direct, uint8_t *out) {
+    codec::Config c;
+    c.depth = depth;
+    c.s.width = w; c.s.height = h; c.s.codedWidth = codedW; c.s.codedHeight = codedH;
+    vtwire::Plist p;
+    const uint8_t uuid[16] = {};
+    const int top = vtcontract::pixelBufferAttributes(p, c, direct);
+    vtwire::Writer message(out, 640);
+    message.header(vtwire::cc("Dpba"), 0, uuid, 0);
+    message.plist(vtwire::cc(",pba"), p, top);
+    return message.ok() ? message.size() : 0;
+  };
+  uint8_t b[640];
+  uint32_t n = write(1280, 720, 1280, 720, 8, true, b);
+  CHECK(n && !has(b, n, "IOSurfaceAllocSize") && has(b, n, "ExtendedPixelsBottom") && !has(b, n, "ExtendedPixelsRight"));
+  n = write(854, 480, 864, 480, 8, true, b);
+  CHECK(n && has(b, n, "IOSurfaceAllocSize") && !has(b, n, "ExtendedPixels"));
+  // Cropped on both sides and ending inside a page: all nine keys.
+  n = write(1200, 700, 1408, 736, 8, true, b);
+  CHECK(n && has(b, n, "IOSurfaceAllocSize") && has(b, n, "ExtendedPixelsBottom") && has(b, n, "ExtendedPixelsRight"));
+  std::printf("direct_host: the widest Dpba message is %u of 640 bytes\n", n);
+  // The explicit copy mode asks for nothing of the VPU's layout.
+  n = write(1200, 700, 1408, 736, 8, false, b);
+  CHECK(n && !has(b, n, "IOSurfaceAllocSize") && !has(b, n, "ExtendedPixels"));
 }
 
 static void planTests()
@@ -287,6 +383,7 @@ int main()
   testram::bind();
   syncTraceTests();
   attributeTests();
+  dictionaryTests();
   planTests();
   retargetTests();
   retarget8kTests();
