@@ -27,7 +27,7 @@ TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {']
 ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
 GLOBALS = ['ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t',
            'void gpuWorkNotice(']
-DRIVER = ['kick()', 'cpuPauseScheduler(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
+DRIVER = ['kick()', 'cpuSample(', 'cpuPauseScheduler(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
           'cpuThermalLimits(', 'cpuJunctionInputs(', 'publishChange(', 'updatePolicy(', 'refreshTrips(', 'passDark(', 'passRebase(',
           'passLoad(', 'guardHolds(', 'clusterLimited(', 'passSweep(', 'polledLoadMs(', 'passLoadDue(', 'passDeadlines(', 'passSettle(',
           'pollLoop(']
@@ -114,6 +114,10 @@ MUTANTS = {
     'the furthest trip bounds the window': (T, '} else if (l.trip[i].deci < w.high) {', '} else if (l.trip[i].deci > w.high || w.high == kMaxDeci) {',
                                             'uplow_host'),
     'a trip without hysteresis': (T, '(was & trip.bit() ? trip.release : trip.deci)', '(was && false ? trip.release : trip.deci)', 'uplow_host'),
+    # the 105 C state (Envelope.h JunctionEnvelope)
+    '105 C is entered on an old power reading (the code before the 12-25 review)': ('Envelope.h', 'holds && (coolState_ || in.powerFresh)',
+                                                                                    'holds', 'coolpower'),
+    'the missing power reading is not asked for': (D, 'if (junctionEnvelope_.needsPower()) powerAtNs_ = inputAtNs_ = 0;', '', 'coolpower'),
     'no window at the passive trip': (T, '    out.add(Role::limit, passive, passive - passiveHystOf(sn), true);\n', '    (void)passive;\n', 'uplow_host'),
     'no window at the junction': (T, '    out.add(Role::limit, sensorHot(sn, in.junction), sensorRelease(sn, in.junction), true);\n', '', 'uplow_host'),
     'the junction is not polled': (T, 'sensorRelease(sn, in.junction), true);', 'sensorRelease(sn, in.junction), false);', 'junction_host'),

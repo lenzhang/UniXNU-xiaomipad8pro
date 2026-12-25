@@ -184,6 +184,7 @@ inline bool batteryHoldsBoosts(BatteryHeat h) { return h >= BatteryHeat::hot; }
 struct JunctionInputs {
   PowerSource measured;       // the power source as read, not the profile's
   PowerState state;
+  bool powerFresh;            // what `measured` and `state` stand on was read on this pass or under kCoolTripSourceNs ago
   bool highPower;             // High Power under the safety envelope with the full table
   const Skin &skin;           // the virtual blend; invalid once stale
   const BatteryGuard &battery;
@@ -191,7 +192,9 @@ struct JunctionInputs {
 
 // The CPU junction trips in force, one decision per pass. The 105 C state needs measured external power in ac-strong (the first
 // column of the hot row), and the cool-recovery test: High Power, a valid skin under 40.5 C, a battery reading under 45 C (43 C once
-// it was reached). Whatever is missing means 95 C on this pass. The skin gate has no hysteresis of its own, so a skin that ended the
+// it was reached). Whatever is missing means 95 C on this pass. Entering also needs a fresh power reading: outside the state the
+// source is read every 10 s, and an unplug in between must not be missed. Without one the pass stays at 95 C and needsPower() asks for
+// the read. The skin gate has no hysteresis of its own, so a skin that ended the
 // state keeps it closed until it is under 39.5 C; that latch selects the trip only, not cool recovery.
 class JunctionEnvelope {
  public:
@@ -199,15 +202,18 @@ class JunctionEnvelope {
   {
     if (in.skin.valid && in.skin.milliC < kCoolTripReentryMilli) skinHolds_ = false;
     else if (coolState_ && in.skin.valid && in.skin.milliC >= kCoolRecoverySkinMilli) skinHolds_ = true;
-    coolState_ = in.measured == PowerSource::external && in.state == PowerState::acStrong && !skinHolds_ &&
+    const bool holds = in.measured == PowerSource::external && in.state == PowerState::acStrong && !skinHolds_ &&
         coolJunctionRecovery(in.highPower, in.skin, in.battery.level());
+    coolState_ = holds && (coolState_ || in.powerFresh);
+    needsPower_ = holds && !coolState_;
     return junctionEnvelope(cpuJunctionTrips(configured, junctionCeilingC(hotC, coolState_), fullOpp, fullReleaseDeci), in.highPower,
                             in.skin, in.battery.level());
   }
   bool coolState() const { return coolState_; }
+  bool needsPower() const { return needsPower_; }   // only a fresh power reading is missing
 
  private:
-  bool coolState_ = false, skinHolds_ = false;
+  bool coolState_ = false, skinHolds_ = false, needsPower_ = false;
 };
 
 // At warm and above both performance floors go away. The pack GPU ladder has a separate ceiling.

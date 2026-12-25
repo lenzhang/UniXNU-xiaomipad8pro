@@ -229,8 +229,16 @@ static volatile uint32_t gFastWords[kDomains];
 struct Board {                               // the ADC round's snapshot and PianoPower's reading
   int32_t adcMilli = 32000, packMilli = 32000, packMa = -150;   // the pack current: + charging
   bool adcValid = true, packValid = true, packMaValid = true;
+  PowerSource source = PowerSource::external;                   // IOPMPowerSource's ExternalConnected
+  bool strong = true;                                           // PianoCharge: a charger that carries the load
 };
 static Board gBoard;
+struct IOService {};
+static IOService gPowerService;
+static IOService *copyService(const char *) { return &gPowerService; }
+static PowerSource powerSource(IOService *) { return gBoard.source; }
+#define OSSafeReleaseNULL(object) ((void)(object))
+static uint32_t gLoadSamples;
 
 class PianoThermal {
  public:
@@ -260,6 +268,7 @@ class PianoThermal {
   };
 
   // as shipped (thermal_events.inc)
+  bool cpuSample(const Monitor &m, uint64_t now, bool fullBefore, bool loadTick, bool sensorsDue, int32_t (&busy)[kDomains]);
   void kick();
   void pollLoop();
   void passDark();
@@ -289,6 +298,8 @@ class PianoThermal {
   bool park(bool &stop);
   void cpuTick(const Monitor &m, bool slow, bool loadTick, bool sensorsDue, uint64_t loadWindowNs);
   void hotAccount(uint64_t) {}
+  void cpuAndroidInputs(uint64_t) {}
+  void cpuSampleSoc(IOService *, bool) { ++sourceReads_; }
   void reportDark(bool, uint32_t) {}
   void measureSweep() {}
   void haltIfCritical() { halted_ |= policy_.state() == State::critical; }
@@ -345,6 +356,11 @@ class PianoThermal {
   ClusterTrips junctionTrips_;
   perf::JunctionEnvelope junctionEnvelope_;
   PowerSource power_ = PowerSource::external;
+  IOService *androidPower_ = nullptr;
+  uint64_t inputAtNs_ = 0;
+  bool acReleased_ = false, socSampled_ = true;
+  uint32_t fullSeen_ = 1, sourceReads_ = 0;
+  unsigned boostCapLevel_[kDomains] = {};
   perf::BatteryGuard batteryGuard_;
   uint64_t battAtNs_ = 0;
   int32_t battChargeMilli_ = 0;
@@ -419,6 +435,7 @@ struct World {
     model.nowMs = nowNs() / kMs;
     machine.configure(Config{});
     gBoard = {};
+    gLoadSamples = 0;
     gVotes.clear();
     gLaunchNs = gInputNs = 0;
     gIrqOn = true;
@@ -660,7 +677,7 @@ void PianoThermal::start()
   cpuOk_ = governing_ = true;
   sweeps_.configure(gArgs.fastMs, SweepClock::kRestMs);
   refreshTrips();
-  poll_.lastLog = poll_.lastCpuLog = nowNs();
+  poll_.lastLog = poll_.lastCpuLog = powerAtNs_ = nowNs();
 }
 
 bool PianoThermal::park(bool &stop)
@@ -689,14 +706,11 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   cpuPauseScheduler(now);
   CpuDomainPolicy &config = cpuPolicy_;
   config.busy[0] = config.busy[1] = -1;
-  if (loadTick) {
-    if (loadEvents_) {
-      for (unsigned d = 0; d < kDomains; ++d) config.busy[d] = loadNow_[d];
-    } else {
-      domainBusy(config.busy);
-      loadCadence_.observe(now, config.busy[0], config.busy[1]);
-    }
-    ++loadSamples_;
+  cpuSample(m, now, true, loadTick, sensorsDue, config.busy);
+  loadSamples_ = gLoadSamples;
+  if (!inputAtNs_ || now - inputAtNs_ >= kSec) {          // cpuUpdateBalance: once a second, on the source as last read
+    inputAtNs_ = now;
+    acReleased_ = power_ == PowerSource::external && gBoard.strong;
   }
   const bool sweep = battSweep_;
   battSweep_ = false;
@@ -711,6 +725,8 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
   int32_t milli = 0;
   const bool valid = perf::batteryTemp(gBoard.adcValid, gBoard.adcMilli, battChargeValid_, battChargeMilli_, milli) != 0;
   const perf::BatteryHeat heat = batteryGuard_.update(valid, milli);
+  config.pstate = perf::batteryDemoted(perf::powerState(power_ == PowerSource::external, power_ == PowerSource::battery, acReleased_, false,
+                                                        config.highNow), heat);
   const uint64_t launchNs = __atomic_load_n(&gLaunchNs, __ATOMIC_ACQUIRE), inputNs = __atomic_load_n(&gInputNs, __ATOMIC_ACQUIRE);
   config.now = now;
   config.hotC = gCpuHotC;
@@ -1783,11 +1799,11 @@ static void testLimitMoves()
 static void testCoolState()
 {
   void (*const leave[])(PianoThermal &) = {
-      [](PianoThermal &t) { t.power_ = PowerSource::battery; },
-      [](PianoThermal &t) { t.cpuPolicy_.pstate = perf::PowerState::acWeak; },
       [](PianoThermal &t) { t.cpuPolicy_.highNow = false; },
       [](PianoThermal &t) { t.skin_.milliC = 40500; },
       [](PianoThermal &t) { t.skin_ = {}; },
+      [](PianoThermal &) { gBoard.source = PowerSource::battery; },
+      [](PianoThermal &) { gBoard.strong = false; },
       [](PianoThermal &) { gBoard.packMilli = 45000; },
       [](PianoThermal &) { gBoard.adcValid = gBoard.packValid = false; },
   };
@@ -1814,12 +1830,59 @@ static void testCoolState()
       if (!acted && w.thermal->governor_[1].limit() < 15) acted = nowNs();
     };
     w.go(6 * kSec);
-    // PianoPower's battery is read once a second; the others are in the next pass.
-    const uint64_t bound = i < 5 ? 6 * kMs : 1006 * kMs;
+    // The power source, the charger and PianoPower's battery are read once a second; the others are in the next pass.
+    const uint64_t bound = i < 3 ? 6 * kMs : 1006 * kMs;
     CHECK(full && tripped && acted);
     CHECK(tripped - left <= bound && acted - tripped <= 1 * kMs);
     CHECK(gJunctionTripDeci == 950 && w.thermal->governor_[1].limit() == 0);   // 101 C is over the 95 C trip's backstop
   }
+}
+
+// Back into High Power within the 10 s that the power source is read at outside the state: unplugged meanwhile, no pass takes the trip
+// to 105 C on what was read before; plugged in all along, it is 105 C again within a second.
+static void testCoolPower()
+{
+  unsigned old = 0;
+  uint64_t longest = 0;
+  for (const bool unplug : {true, false})
+    for (unsigned i = 0; i < 40; ++i) {
+      World w(60 + i);
+      PianoThermal &t = *w.thermal;
+      const uint64_t t0 = nowNs(), out = t0 + 3 * kSec + w.rng() % 1000 * kMs, pull = out + 1100 * kMs + w.rng() % 400 * kMs,
+                     back = pull + 100 * kMs + w.rng() % 7000 * kMs;
+      gCpuHotC = 105;
+      bool was = false, left = false, unplugged = false, returned = false, stale = false;
+      uint64_t again = 0;
+      unsigned wrong = 0;
+      w.script = [&](uint64_t at) {
+        if (at >= out && !left) {
+          left = true;
+          was = t.junctionTrips_.hotDeci == 1050;
+          t.cpuPolicy_.highNow = false;
+          t.kick();
+        }
+        if (at >= pull && !unplugged) unplugged = true, gBoard.source = unplug ? PowerSource::battery : PowerSource::external;
+        if (at >= back && !returned) {
+          returned = true;
+          stale = t.power_ == PowerSource::external && t.acReleased_ && t.powerAtNs_ < pull;   // the thread knows nothing of it yet
+          t.cpuPolicy_.highNow = true;
+          t.kick();
+        }
+      };
+      w.onPass = [&] {
+        if (!returned || t.junctionTrips_.hotDeci != 1050) return;
+        if (!again) again = nowNs();
+        wrong += gBoard.source != PowerSource::external;
+      };
+      w.go(back - nowNs() + 15 * kSec);
+      CHECK(was && !wrong && (unplug ? !again : again && again - back <= 1006 * kMs));
+      old += unplug && stale;
+      if (again) longest = std::max(longest, again - back);
+      if (!unplug) CHECK(t.sourceReads_ <= 26);          // asked for once, then once a second: never on every pass
+    }
+  CHECK(old >= 20);                                       // the case was there
+  std::printf("  back in High Power, 40 phases each: unplugged meanwhile (%u of 40 with the old reading still cached) never 105 C; plugged in, "
+              "105 C again after at most %.1f ms\n", old, longest / 1e6);
 }
 
 // 125 C on a zone that only Policy watches: critical one second after it is reached, from readings 5 ms apart.
@@ -2002,7 +2065,7 @@ int main(int argc, char **argv)
   } scenes[] = {
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
-      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"cool", testCoolState}, {"critical", testCritical},
+      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"cool", testCoolState}, {"coolpower", testCoolPower}, {"critical", testCritical},
       {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging}, {"gpustart", testGpuStart},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},

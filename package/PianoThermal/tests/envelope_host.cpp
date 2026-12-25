@@ -855,7 +855,7 @@ struct ZoneRamp {
 // switch machdep.piano_cpufreq_battery_guard sets to normal when it is 0), then JunctionEnvelope.
 struct CoolPass {
   PowerSource source = PowerSource::external;
-  bool strong = true, lowPower = false, highPower = true, guardOn = true, battValid = true, fullOpp = true;
+  bool strong = true, lowPower = false, highPower = true, guardOn = true, battValid = true, fullOpp = true, fresh = true;
   int32_t battMilli = 35000;
   Skin skin{true, 35000, kSkinMask};
   uint32_t hotC = 105;
@@ -870,7 +870,7 @@ struct CoolPass {
   ClusterTrips pass()
   {
     guard.update(battValid, battMilli);
-    return envelope.update({}, hotC, fullOpp, 0, {source, state(), highPower, skin, guard});
+    return envelope.update({}, hotC, fullOpp, 0, {source, state(), fresh, highPower, skin, guard});
   }
   bool at105()
   {
@@ -924,6 +924,27 @@ struct CoolPass {
   CHECK(!p.at105());
   p.battMilli = 42999;
   CHECK(p.at105());
+}
+
+// Entering takes a fresh power reading, staying does not (the source is read every second then). The read is asked for only while it is
+// all that is missing.
+[[gnu::noinline]] static void testCoolTripFreshness()
+{
+  CoolPass p;
+  p.fresh = false;
+  for (unsigned i = 0; i < 10; ++i) CHECK(!p.at105() && p.envelope.needsPower());
+  p.skin.milliC = 40500;
+  CHECK(!p.at105() && !p.envelope.needsPower());
+  p.skin.milliC = 35000, p.source = PowerSource::battery;
+  CHECK(!p.at105() && !p.envelope.needsPower());
+  p.source = PowerSource::external, p.fresh = true;
+  CHECK(p.at105() && !p.envelope.needsPower());
+  p.fresh = false;
+  CHECK(p.at105() && !p.envelope.needsPower());
+  p.highPower = false;                   // out, and back on the old reading
+  CHECK(!p.at105() && !p.envelope.needsPower());
+  p.highPower = true;
+  CHECK(!p.at105() && p.envelope.needsPower());
 }
 
 // The stock 8 C hysteresis at the 105 C trip, for every zone; at 95 C the releases stay 87 / 92 C.
@@ -992,12 +1013,13 @@ struct CoolPass {
         for (const bool high : {false, true})
           for (const Skin &skin : {Skin{true, 30000, kSkinMask}, Skin{true, 40499, kSkinMask}, Skin{true, 40500, kSkinMask}, Skin{}})
             for (const int32_t battery : {20000, 44999, 45000, 48000, 55000, -1})
-              for (const bool fullOpp : {true, false}) {
+              for (const unsigned flags : {0u, 1u, 2u, 3u}) {
+                const bool fullOpp = flags & 1u, fresh = flags & 2u;
                 BatteryGuard guard;
                 guard.update(battery >= 0, battery);
                 JunctionEnvelope e;
-                const ClusterTrips t = e.update({}, hotC, fullOpp, 0, {source, state, high, skin, guard});
-                const bool allowed = state == PowerState::acStrong && source == PowerSource::external && high && skin.valid &&
+                const ClusterTrips t = e.update({}, hotC, fullOpp, 0, {source, state, fresh, high, skin, guard});
+                const bool allowed = fresh && state == PowerState::acStrong && source == PowerSource::external && high && skin.valid &&
                     skin.milliC < 40500 && battery >= 0 && battery < 45000;
                 const int32_t most = allowed ? 1050 : 950;
                 CHECK(t.hotDeci > 0 && t.hotDeci <= most);
@@ -1017,6 +1039,7 @@ struct CoolPass {
 int main()
 {
   testCoolTripConditions();
+  testCoolTripFreshness();
   testCoolTripRelease();
   testCoolTripSkinNoise();
   testCoolTripInvariants();
