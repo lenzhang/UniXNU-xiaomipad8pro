@@ -15,6 +15,7 @@
 # for the 0061/0062 symbols.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+. "$D/tooling/k27/probe.sh"
 KC=${PM_KC:-out/k27/kc-k27-native.bin}
 ADT=${PM_ADT:-out/adt/piano-k27.adt}
 FD=${PM_FD:-out/fd/piano-uefi-A-bundled.fd}
@@ -93,7 +94,7 @@ COMMON=(--fd "$FD" --fd-name A-bundled --kc "$KC" --trust "$TRUST" --seed "$SEED
 for n in ${*:-$ORDER}; do
   image "$n" || { echo "build-pm-test-images: no image $n (one of: $ORDER)" >&2; exit 2; }
   case " $K64 " in *" $n "*)
-    grep -a -q piano_s2idle_cancel_window "$KC" || { echo "build-pm-test-images: $n needs k27 0064 ($KC's kernel lacks it): skipped" >&2; continue; } ;;
+    probe_match "k27 0064 in the kernel" grep -a -q piano_s2idle_cancel_window "$KC" || { echo "build-pm-test-images: $n needs k27 0064 ($KC's kernel lacks it): skipped" >&2; continue; } ;;
   esac
   dir=out/ram-pm-$n
   case $n in p8*) dir=out/ram-p8-${n#p8} ;; esac
