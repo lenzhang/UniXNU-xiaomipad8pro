@@ -26,7 +26,7 @@ bash "$D/tooling/native/piano-torch/test-cli.sh" --sanitize
 if probe_match "portable headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^=!<>]=[^=]' "$P/FlashHw.h" "$P/TorchCore.h" "$P/TorchSpmi.h"; then
   echo "Error: a portable header has a store" >&2; exit 1
 fi
-if [ "$(uname)" = Darwin ]; then
+if [[ $OSTYPE == darwin* ]]; then   # bash's own: no uname to fail
   "${CC:-cc}" -O2 -Wall -Wextra -Werror -framework IOKit -framework CoreFoundation "$D/tooling/native/piano-torch/piano-torch.c" \
     -o "$O/host-tests/piano-torch" || { echo "Error: tooling/native/piano-torch does not build" >&2; exit 1; }
 fi

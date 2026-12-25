@@ -64,7 +64,7 @@ GENI_SPI_SHA=$(shasum -a 256 "$D/package/PianoTouch/GeniSpi.c" | cut -d' ' -f1)
 if [ "$GENI_SPI_SHA" != f9372506718763ee71eec80230bc2ef08ac65543ca20f208a54e5388b7ca4e2c ]; then
   echo "Error: PianoTouch's GeniSpi.c changed (sha256 $GENI_SPI_SHA, pinned in package/PianoIR/UPSTREAM)" >&2; exit 1
 fi
-if [ "$(uname)" = Darwin ]; then
+if [[ $OSTYPE == darwin* ]]; then   # bash's own: no uname to fail
   "${CC:-cc}" -O2 -Wall -Wextra -Werror -I "$P" -framework IOKit -framework CoreFoundation \
     "$D/tooling/native/piano-ir/piano-ir.c" -o "$O/host-tests/piano-ir" \
     || { echo "Error: tooling/native/piano-ir does not build" >&2; exit 1; }
