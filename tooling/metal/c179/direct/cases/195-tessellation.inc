@@ -16,7 +16,7 @@ struct PatchPacket {
     uint32_t count = 0, instances = 0, first = 0, baseInstance = 0;
     uint64_t arguments = 0;
     std::map<uint32_t, uint32_t> regs;  // the registers at the draw
-    std::vector<uint32_t> hull;         // the hull stage's driver block
+    std::vector<uint32_t> hull, domain; // the driver blocks of the hull stage and of the Metal vertex function
 };
 
 // The draws of the submissions recorded since `start`, each with the state its command stream and the
@@ -24,7 +24,7 @@ struct PatchPacket {
 struct DrawReader {
     const std::vector<dm05Fixture::Record>& records;
     std::map<uint32_t, uint32_t> regs{};
-    std::vector<uint32_t> hull{};
+    std::vector<uint32_t> hull{}, domain{};
     uint32_t subdraw = 0;
     std::vector<PatchPacket> result{};
 
@@ -51,13 +51,16 @@ struct DrawReader {
                 subdraw = data[0];
             } else if (opcode == CP_DRAW_INDX_OFFSET) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), data[2], data[1],
-                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0, regs, hull});
+                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0, regs, hull, domain});
             } else if (opcode == CP_DRAW_INDIRECT_MULTI) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), 0, 0, 0, 0,
-                                  data[3] | uint64_t(data[4]) << 32, regs, hull});
+                                  data[3] | uint64_t(data[4]) << 32, regs, hull, domain});
             } else {
-                const bool hullState = opcode == CP_LOAD_STATE6_GEOM &&
-                    (data[0] & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) == CP_LOAD_STATE6_0_STATE_BLOCK(SB6_HS_SHADER);
+                const auto state = [&](a6xx_state_block block) {
+                    return opcode == CP_LOAD_STATE6_GEOM &&
+                           (data[0] & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) == CP_LOAD_STATE6_0_STATE_BLOCK(block);
+                };
+                const bool hullState = state(SB6_HS_SHADER), domainState = state(SB6_DS_SHADER);
                 for (size_t r = index + 1; r < records.size() && records[r].meta.seq == records[index].meta.seq; ++r) {
                     if (records[r].payload.parent != index + 1 || records[r].payload.parentOffset != i * 4)
                         continue;
@@ -66,6 +69,9 @@ struct DrawReader {
                     else if (hullState && records[r].meta.kind == uint32_t(DMTraceKind::upload) &&
                              records[r].data.size() >= (GFX_PUSH_START + 6) * 4)
                         hull = words(records[r]);
+                    else if (domainState && records[r].meta.kind == uint32_t(DMTraceKind::upload) &&
+                             records[r].data.size() > GFX_AMP_LAYER * 4)
+                        domain = words(records[r]);
                 }
             }
             i += 1 + count;
@@ -359,26 +365,43 @@ static void dm195(id<MTLDevice> device, char** argv)
         finish(commands);
     }
 
-    // Two amplifications are two patch draws.
+    // Two amplifications are two patch draws, each of every patch and instance, with its own id and slice.
+    // Which view paints last where two share a pixel is not checked: Metal does not say, and an Apple GPU
+    // alternates between them within a draw (metalmatrix tess.inc, tessViewsApart).
     {
         auto* desc = descriptor(@"patch_amplified_vs", @"amp_id_fs");
         desc.maxVertexAmplificationCount = 2;
         auto amplified = create(desc);
+        auto* layers = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+        layers.textureType = MTLTextureType2DArray;
+        layers.arrayLength = 2;
+        layers.storageMode = MTLStorageModePrivate;
+        layers.usage = MTLTextureUsageRenderTarget;
+        auto* pass = makePass();
+        pass.colorAttachments[0].texture = [device newTextureWithDescriptor:layers];
+        pass.renderTargetArrayLength = 2;
         const size_t start = dm05Fixture::readTrace().size();
+        const std::array<MTLVertexAmplificationViewMapping, 2> mappings{{{0, 1}, {0, 0}}};
         @autoreleasepool {
             auto commands = [queue commandBuffer];
-            auto encoder = [commands renderCommandEncoderWithDescriptor:makePass()];
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
             bind(encoder, amplified);
-            [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
-            const std::array<MTLVertexAmplificationViewMapping, 2> mappings{};
+            [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:16];
             [encoder setVertexAmplificationCount:2 viewMappings:mappings.data()];
-            [encoder drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0
-                   instanceCount:1 baseInstance:0];
+            [encoder drawPatches:4 patchStart:0 patchCount:2 patchIndexBuffer:nil patchIndexBufferOffset:0
+                   instanceCount:3 baseInstance:0];
             [encoder endEncoding];
             finish(commands);
         }
         const auto seen = draws(start);
-        require(seen.size() == 2 && patches(seen[0]) && patches(seen[1]), "dm195 one patch draw per amplification");
+        require(seen.size() == 2, "dm195 one patch draw per amplification");
+        for (uint32_t view = 0; view < 2; ++view) {
+            const auto& packet = seen[view];
+            require(patches(packet) && packet.count == 2 && packet.instances == 3, "dm195 each view draws every patch and instance");
+            require(packet.domain.size() > GFX_AMP_LAYER && packet.domain[GFX_AMP_INDEX] == view, "dm195 each view has its id");
+            require((packet.domain[GFX_AMP_LAYER] & 0xffff) == mappings[view].renderTargetArrayIndexOffset,
+                    "dm195 each view has its slice");
+        }
     }
 
     // A refused draw fails its command buffer and reaches no hardware.
