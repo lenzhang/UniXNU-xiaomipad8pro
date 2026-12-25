@@ -1,0 +1,692 @@
+diff --git a/crates/metal2vulkan-air/src/canon/merged_loads.rs b/crates/metal2vulkan-air/src/canon/merged_loads.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/merged_loads.rs
+@@ -0,0 +1,383 @@
++//! Loads that LLVM merged out of alternatives of different widths.
++//!
++//! A shader that reads a value as a `float4` or as a `half4`, chosen by a function constant,
++//! reads both at one address: `c ? *(constant float4 *)p : float4(*(constant half4 *)p)`. LLVM
++//! hoists the two reads over the choice as one `load <4 x float>, align 16` and lets the `half4`
++//! side take lanes 0 and 1 of it. Bound to `half`, the load states a width and an alignment that
++//! belong to the side not taken: the shader steps `p` by 8 bytes and reads 8. Apple's GPU loads
++//! from the address as it is, and a read past the buffer's end costs nothing where its bytes are
++//! dropped (MetalPerformanceShaders' `cnnConvWinograd_8x8_3x3_32x32_256` reads its bias so).
++//!
++//! Lowering believes both statements. An access of 16 bytes aligned to 16 reads one `uvec4` at
++//! `offset / 16`, which rounds an offset of 8 modulo 16 down, and its containment check covers all
++//! 16 bytes, which makes the last 8 bytes of a buffer read as zero.
++//!
++//! This pass runs once SCCP has settled which side is taken. The narrow side of a merged load shows
++//! itself by its uses: no use reads the vector's last lanes (each is an `extractelement` at a
++//! constant lane, or a `shufflevector` whose other operand gives no lane), and a `bitcast` reads
++//! the leading lanes a `shufflevector` takes as lanes of another width. Where the address's own
++//! arithmetic does not show the alignment such a load states (some `getelementptr` on the way adds
++//! an offset not known to be a multiple of it), the pass drops the unread lanes, down to two, and
++//! states an alignment above a word only as far as the arithmetic shows it.
++//!
++//! Every other load keeps its form. The wide side of a merged one is the vector the shader's source
++//! loads, which Metal requires to be aligned as stated; so is a vector read whole in two halves
++//! of another width (`short8` as two `short4`).
++
++use std::collections::BTreeMap;
++
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{AddrSpace, Align, BinOp, Body, CastOp, Const, Constant, InstId, InstKind};
++use crate::ir::{ModuleParts, Type, TypeLayouts, Value};
++
++use super::rewrite::{apply, invariant, scoped, BodyEdit};
++
++/// The instructions an address's arithmetic is followed through; past it an offset counts as
++/// unaligned and a base pointer as stated.
++const DEPTH: u32 = 16;
++
++/// The alignment, as a power of two, of an address nothing contradicts.
++const STATED: u32 = 32;
++
++/// A load to restate.
++struct Merged {
++    load: InstId,
++    /// The lanes some use reads, counted from lane 0: fewer than the load's.
++    lanes: u32,
++    align: Align,
++}
++
++/// Restate every merged load of `body` (module docs). Returns `body` itself when there is none.
++pub(super) fn restate(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Result<Body, Error> {
++    let found = find(&body, parts, m)?;
++    if found.is_empty() {
++        return Ok(body);
++    }
++    let rebuilt = scoped(m, |m, held| {
++        let mut edit = BodyEdit::keep_all(&body, m, held)?;
++        let mut narrowed = BTreeMap::new();
++        // The type each narrowed load had, which the other operand of its shuffles has.
++        let mut wide = BTreeMap::new();
++        for x in &found {
++            let Some(inst) = body.insts.get(x.load) else {
++                continue;
++            };
++            let mut kind = inst.kind.clone();
++            if let InstKind::Load { align, .. } = &mut kind {
++                *align = Some(x.align);
++            }
++            edit.rewrite.insert(x.load, kind);
++            if let Some(&Type::Vector { elem, .. }) = parts.types.get(inst.ty) {
++                let len = x.lanes;
++                let ty = parts.types.intern(Type::Vector { elem, len }, m)?;
++                edit.retype.insert(x.load, ty);
++                narrowed.insert(x.load, ty);
++                wide.insert(x.load, inst.ty);
++            }
++        }
++        // A shuffle's operands are of one type: the other one, which gives no lane, becomes
++        // poison of the narrowed load's. `extractelement` reads either type.
++        for (id, inst) in body.insts.iter() {
++            m.tick(1)?;
++            let InstKind::ShuffleVector { a, b, mask } = &inst.kind else {
++                continue;
++            };
++            let of = |v: &Value| match v {
++                Value::Inst(i) => narrowed.get(i).copied(),
++                _ => None,
++            };
++            if of(a).is_none() && of(b).is_none() {
++                continue;
++            }
++            // The lanes all come from one operand, whose type the shuffle now has.
++            let was = [a, b]
++                .iter()
++                .find_map(|v| match v {
++                    Value::Inst(i) => wide.get(i).copied(),
++                    _ => None,
++                })
++                .ok_or_else(|| invariant("a shuffle of a narrowed load without its type"))?;
++            let old = parts.types.lanes(was).unwrap_or(1);
++            let from = match mask.iter().flatten().next() {
++                Some(&l) if l >= old => *b,
++                _ => *a,
++            };
++            let ty = of(&from).unwrap_or(was);
++            let poison = parts.consts.intern(
++                Constant {
++                    ty,
++                    value: Const::Poison,
++                },
++                m,
++            )?;
++            let mask = mask.iter().map(|l| l.map(|l| l % old)).collect();
++            edit.rewrite.insert(
++                id,
++                InstKind::ShuffleVector {
++                    a: from,
++                    b: Value::Const(poison),
++                    mask,
++                },
++            );
++        }
++        apply(&body, &edit, &|c| c, m)
++    })?;
++    body.release(m);
++    Ok(rebuilt)
++}
++
++fn find(body: &Body, parts: &ModuleParts, m: &mut Meter) -> Result<Vec<Merged>, Error> {
++    let mut found = Vec::new();
++    let mut layouts = None;
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let InstKind::Load {
++            ptr,
++            align: Some(align),
++            volatile: false,
++            atomic: None,
++            ..
++        } = inst.kind
++        else {
++            continue;
++        };
++        let Some(&Type::Vector { elem, len }) = parts.types.get(inst.ty) else {
++            continue;
++        };
++        if !matches!(
++            space(body, parts, ptr),
++            Some(AddrSpace::Device | AddrSpace::Constant)
++        ) {
++            continue;
++        }
++        if layouts.is_none() {
++            layouts = Some(TypeLayouts::new(&parts.data_layout, &parts.types, m)?);
++        }
++        let Some(layouts) = layouts.as_ref() else {
++            continue;
++        };
++        let (Some(bytes), Some(lane)) = (layouts.store_size(inst.ty), layouts.store_size(elem))
++        else {
++            continue;
++        };
++        // An alignment short of the size (a packed vector, a `float3`'s 12 bytes) promises
++        // nothing the lowering uses beyond its words.
++        if align.bytes() < bytes || align.bytes() <= 4 || !matches!(lane, 1 | 2 | 4 | 8) {
++            continue;
++        }
++        let shown = 1u64 << address(body, parts, layouts, ptr, DEPTH).min(STATED);
++        if shown >= align.bytes() {
++            continue;
++        }
++        m.tick(u32::try_from(body.insts.len()).unwrap_or(u32::MAX))?;
++        if !read_as_another_width(body, parts, id, len) {
++            continue;
++        }
++        let Some(lanes) = named_lanes(body, parts, id, len).filter(|&k| k < len) else {
++            continue;
++        };
++        let Some(align) = Align::from_bytes(shown.max(4)) else {
++            continue;
++        };
++        found.push(Merged {
++            load: id,
++            lanes,
++            align,
++        });
++    }
++    Ok(found)
++}
++
++fn space(body: &Body, parts: &ModuleParts, ptr: Value) -> Option<AddrSpace> {
++    match ptr {
++        Value::Inst(i) => parts.types.ptr_space(body.insts.get(i)?.ty),
++        _ => None,
++    }
++}
++
++/// Whether a use of load `load` of `len` lanes takes only leading lanes of it, fewer than `len`,
++/// for a bitcast to lanes of another width: the other side of a load merged from two widths.
++fn read_as_another_width(body: &Body, parts: &ModuleParts, load: InstId, len: u32) -> bool {
++    let me = Value::Inst(load);
++    let bits = |ty| {
++        let lane = match parts.types.get(ty) {
++            Some(&Type::Vector { elem, .. }) => elem,
++            _ => ty,
++        };
++        let int = parts.types.int_bits(lane).map(u32::from);
++        int.or_else(|| parts.types.float_bits(lane))
++    };
++    body.insts.iter().any(|(_, cast)| {
++        let InstKind::Cast {
++            op: CastOp::Bitcast,
++            v: Value::Inst(taken),
++        } = cast.kind
++        else {
++            return false;
++        };
++        let Some(inst) = body.insts.get(taken) else {
++            return false;
++        };
++        let InstKind::ShuffleVector { a, b, mask } = &inst.kind else {
++            return false;
++        };
++        let leading = (0u32..).zip(mask.iter()).all(|(at, l)| match l {
++            Some(l) if *l < len => *a == me && *l == at,
++            Some(l) => *b == me && *l - len == at,
++            None => true,
++        });
++        mask.len() < len as usize
++            && mask.iter().any(Option::is_some)
++            && leading
++            && bits(cast.ty) != bits(inst.ty)
++    })
++}
++
++/// How many lanes from lane 0 the uses of load `load` of `len` lanes read, at least two; `None`
++/// where some use may read any of them, or there is no use.
++fn named_lanes(body: &Body, parts: &ModuleParts, load: InstId, len: u32) -> Option<u32> {
++    let me = Value::Inst(load);
++    let mut last = None;
++    for (_, inst) in body.insts.iter() {
++        let mut used = false;
++        inst.kind.for_each_value(|v| used |= v == me);
++        if !used {
++            continue;
++        }
++        let top = match &inst.kind {
++            InstKind::ExtractElement {
++                vec,
++                idx: Value::Const(c),
++            } if *vec == me => match parts.consts.get(*c)?.value {
++                Const::Int(x) => u32::try_from(x).ok().filter(|x| *x < len)?,
++                Const::Null => 0,
++                _ => return None,
++            },
++            InstKind::ShuffleVector { a, b, mask } => {
++                let mut top = 0;
++                for l in mask.iter().flatten() {
++                    let (from, lane) = if *l < len { (a, *l) } else { (b, *l - len) };
++                    if *from != me {
++                        return None;
++                    }
++                    top = top.max(lane);
++                }
++                top
++            }
++            _ => return None,
++        };
++        last = last.max(Some(top));
++    }
++    Some((last? + 1).max(2))
++}
++
++/// The power of two the address `ptr` is shown to be a multiple of.
++fn address(body: &Body, parts: &ModuleParts, layouts: &TypeLayouts, ptr: Value, depth: u32) -> u32 {
++    let Value::Inst(i) = ptr else {
++        return STATED;
++    };
++    let (Some(inst), Some(depth)) = (body.insts.get(i), depth.checked_sub(1)) else {
++        return STATED;
++    };
++    match &inst.kind {
++        InstKind::Cast {
++            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
++            v,
++        } => address(body, parts, layouts, *v, depth),
++        InstKind::Gep {
++            src_ty,
++            base,
++            indices,
++            ..
++        } => {
++            let mut known = address(body, parts, layouts, *base, depth);
++            let mut ty = *src_ty;
++            for (n, index) in indices.iter().enumerate() {
++                if n > 0 {
++                    match parts.types.get(ty) {
++                        Some(Type::Struct { fields, .. }) => {
++                            let field = constant(parts, *index)
++                                .and_then(|x| usize::try_from(x).ok())
++                                .and_then(|x| {
++                                    Some((*fields.get(x)?, *layouts.field_offsets(ty)?.get(x)?))
++                                });
++                            let Some((field, offset)) = field else {
++                                return 0;
++                            };
++                            known = known.min(power(offset));
++                            ty = field;
++                            continue;
++                        }
++                        Some(Type::Array { elem, .. } | Type::Vector { elem, .. }) => ty = *elem,
++                        _ => return 0,
++                    }
++                }
++                let Some(stride) = layouts.alloc_size(ty) else {
++                    return 0;
++                };
++                known = known.min(
++                    power(stride)
++                        .saturating_add(multiple(body, parts, *index, depth))
++                        .min(STATED),
++                );
++            }
++            known
++        }
++        _ => STATED,
++    }
++}
++
++/// The power of two integer `v` is shown to be a multiple of.
++fn multiple(body: &Body, parts: &ModuleParts, v: Value, depth: u32) -> u32 {
++    if let Some(x) = constant(parts, v) {
++        return power(x);
++    }
++    let Value::Inst(i) = v else {
++        return 0;
++    };
++    let (Some(inst), Some(depth)) = (body.insts.get(i), depth.checked_sub(1)) else {
++        return 0;
++    };
++    let of = |v: Value| multiple(body, parts, v, depth);
++    match inst.kind {
++        // The low bits of a narrower integer are the wider one's.
++        InstKind::Cast {
++            op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
++            v,
++        } => of(v),
++        InstKind::BinOp { op, a, b, .. } => match op {
++            BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => of(a).min(of(b)),
++            BinOp::Mul => of(a).saturating_add(of(b)).min(STATED),
++            BinOp::And => of(a).max(of(b)),
++            BinOp::Shl => match constant(parts, b) {
++                Some(s) => of(a)
++                    .saturating_add(u32::try_from(s).unwrap_or(0))
++                    .min(STATED),
++                None => of(a),
++            },
++            _ => 0,
++        },
++        InstKind::Select { t, f, .. } => of(t).min(of(f)),
++        _ => 0,
++    }
++}
++
++fn constant(parts: &ModuleParts, v: Value) -> Option<u64> {
++    let Value::Const(c) = v else {
++        return None;
++    };
++    match parts.consts.get(c)?.value {
++        Const::Int(x) => Some(x),
++        Const::Null => Some(0),
++        _ => None,
++    }
++}
++
++fn power(x: u64) -> u32 {
++    if x == 0 {
++        STATED
++    } else {
++        x.trailing_zeros().min(STATED)
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -85,6 +85,9 @@
+ #[cfg(test)]
+ mod link_tests;
+ mod matmul2d;
++mod merged_loads;
++#[cfg(test)]
++mod merged_loads_tests;
+ mod out;
+ mod pieces;
+ mod prune;
+@@ -670,6 +673,9 @@
+         next.release(m);
+         body = solved;
+     }
++    // A load two alternatives of different widths were merged into states the wider one's width
++    // and alignment: with the choice settled, it states what is read.
++    let body = merged_loads::restate(body, &mut parts, m)?;
+     matmul2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
+     post_check(
+         &body,
+diff --git a/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
+@@ -0,0 +1,276 @@
++//! What a vector load merged from two widths states after [`restate`], over bodies built with the
++//! typed test builder: the width its uses name, and the alignment its address shows.
++
++use super::merged_loads::restate;
++use crate::budget::{Budget, Meter};
++use crate::ir::build::{FunctionBuilder, ModuleBuilder};
++use crate::ir::{AddrSpace, Align, BinOp, Body, CastOp, Const, InstKind, ModuleParts, Type};
++use crate::ir::{TypeId, Value};
++
++struct Types {
++    i32t: TypeId,
++    f32t: TypeId,
++    half: TypeId,
++    float4: TypeId,
++}
++
++/// How the test load is made.
++#[derive(Clone, Copy)]
++struct Shape {
++    space: AddrSpace,
++    /// The `half`s the address steps by, as a shift of the thread's index.
++    shift: u64,
++    /// The `half`s added to that.
++    plus: u64,
++    align: u64,
++    volatile: bool,
++    /// The address is the parameter itself.
++    direct: bool,
++}
++
++const BIAS: Shape = Shape {
++    space: AddrSpace::Constant,
++    shift: 2,
++    plus: 0,
++    align: 16,
++    volatile: false,
++    direct: false,
++};
++
++/// The body of `fn(ptr, i32)` that loads a `<4 x float>` of `shape` and uses it as `uses` writes,
++/// restated.
++fn restated(
++    shape: Shape,
++    uses: impl FnOnce(&mut FunctionBuilder<'_>, &Types, Value),
++) -> (Body, ModuleParts) {
++    let mut m = ModuleBuilder::new();
++    let void = m.void();
++    let half = m.ty(Type::Half);
++    let f32t = m.float();
++    let t = Types {
++        i32t: m.int(32),
++        f32t,
++        half,
++        float4: m.vector(f32t, 4),
++    };
++    let ptr = m.ptr(shape.space);
++    let fty = m.fn_ty(void, &[ptr, t.i32t]);
++    let two = m.const_int(t.i32t, shape.shift);
++    let plus = m.const_int(t.i32t, shape.plus);
++    let mut f = m.define("f", fty);
++    let mut address = f.arg(0);
++    if !shape.direct {
++        let index = f.arg(1);
++        let index = f.bin(BinOp::Shl, index, two);
++        let index = f.bin(BinOp::Add, index, plus);
++        address = f.push(
++            ptr,
++            InstKind::Gep {
++                src_ty: t.half,
++                base: address,
++                indices: Box::new([index]),
++                inbounds: true,
++            },
++        );
++        address = f.push(
++            ptr,
++            InstKind::Cast {
++                op: CastOp::Bitcast,
++                v: address,
++            },
++        );
++    }
++    let load = f.push(
++        t.float4,
++        InstKind::Load {
++            ptr: address,
++            align: Align::from_bytes(shape.align),
++            volatile: shape.volatile,
++            atomic: None,
++            range: None,
++        },
++    );
++    uses(&mut f, &t, load);
++    f.ret(None);
++    let id = f.finish();
++    let mut parts = m.finish_parts().expect("body");
++    let body = parts
++        .funcs
++        .get_mut(id)
++        .and_then(|func| func.body.take())
++        .expect("a defined body");
++    let mut meter = Meter::new(&Budget::default());
++    let body = restate(body, &mut parts, &mut meter).expect("restated");
++    (body, parts)
++}
++
++/// The lanes and the alignment of the body's one load.
++fn load(body: &Body, parts: &ModuleParts) -> (u32, u64) {
++    let mut found = body.insts.iter().filter_map(|(_, i)| match i.kind {
++        InstKind::Load { align, .. } => Some((
++            parts.types.lanes(i.ty).expect("a vector"),
++            align.expect("an alignment").bytes(),
++        )),
++        _ => None,
++    });
++    let one = found.next().expect("a load");
++    assert!(found.next().is_none());
++    one
++}
++
++/// Lane `lane` of `v`.
++fn extract(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, lane: u64) {
++    let idx = f.module().const_int(t.i32t, lane);
++    f.push(t.f32t, InstKind::ExtractElement { vec: v, idx });
++}
++
++/// The half4 side of a merged load: lanes `mask` of `v` (or of it as the second operand), read as
++/// `half`s.
++fn narrow_side(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, second: bool) {
++    let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++    let float2 = f.module().vector(t.f32t, 2);
++    let half4 = f.module().vector(t.half, 4);
++    let (a, b, from) = if second { (p, v, 4) } else { (v, p, 0) };
++    let mask = Box::new([Some(from), Some(from + 1)]);
++    let taken = f.push(float2, InstKind::ShuffleVector { a, b, mask });
++    f.push(
++        half4,
++        InstKind::Cast {
++            op: CastOp::Bitcast,
++            v: taken,
++        },
++    );
++}
++
++/// The operands and mask of the body's one shuffle.
++fn shuffled(body: &Body) -> (Value, Value, Vec<Option<u32>>) {
++    body.insts
++        .iter()
++        .find_map(|(_, i)| match &i.kind {
++            InstKind::ShuffleVector { a, b, mask } => Some((*a, *b, mask.to_vec())),
++            _ => None,
++        })
++        .expect("a shuffle")
++}
++
++/// The bias of a convolution: 8 bytes read at a multiple of 8 through a `float4` load.
++#[test]
++fn the_narrow_side_of_a_merged_load_reads_its_own_bytes() {
++    let (body, parts) = restated(BIAS, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 8));
++}
++
++/// The load as a shuffle's second operand: the lanes are counted from the operand they come from.
++#[test]
++fn a_shuffle_of_the_second_operand_narrows_too() {
++    let (body, parts) = restated(BIAS, |f, t, v| narrow_side(f, t, v, true));
++    assert_eq!(load(&body, &parts), (2, 8));
++    let (a, b, mask) = shuffled(&body);
++    assert!(matches!(a, Value::Inst(_)) && matches!(b, Value::Const(_)));
++    assert_eq!(mask, [Some(0), Some(1)]);
++}
++
++/// Lanes are dropped only past the last one a use names; a load some use reads to its last lane,
++/// or whole, keeps its form.
++#[test]
++fn only_unread_lanes_are_dropped() {
++    for (lane, want) in [(0, (2, 8)), (1, (2, 8)), (2, (3, 8)), (3, (4, 16))] {
++        let (body, parts) = restated(BIAS, |f, t, v| {
++            narrow_side(f, t, v, false);
++            extract(f, t, v, lane);
++        });
++        assert_eq!(load(&body, &parts), want, "lane {lane}");
++    }
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        narrow_side(f, t, v, false);
++        f.push(t.float4, InstKind::Freeze(v));
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "the whole vector");
++}
++
++/// An index that shows nothing leaves a word's alignment.
++#[test]
++fn an_address_that_shows_less_than_a_word_states_a_word() {
++    let shape = Shape { shift: 0, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 4));
++}
++
++/// An address is as aligned as the least aligned of the terms its index adds.
++#[test]
++fn a_sum_shows_what_its_least_aligned_term_does() {
++    let shape = Shape { plus: 8, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 8));
++}
++
++/// The wide side of a merged load, and a vector the shader takes leading lanes of itself, are read
++/// as the source loads them.
++#[test]
++fn a_load_read_at_one_width_is_unchanged() {
++    let (body, parts) = restated(BIAS, |f, t, v| extract(f, t, v, 3));
++    assert_eq!(load(&body, &parts), (4, 16), "a lane");
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++        let float2 = f.module().vector(t.f32t, 2);
++        let mask = Box::new([Some(0), Some(1)]);
++        f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "v.xy");
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++        let float2 = f.module().vector(t.f32t, 2);
++        let int2 = f.module().vector(t.i32t, 2);
++        let mask = Box::new([Some(0), Some(1)]);
++        let v = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
++        f.push(
++            int2,
++            InstKind::Cast {
++                op: CastOp::Bitcast,
++                v,
++            },
++        );
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "as_type<uint2>(v.xy)");
++}
++
++/// Nothing contradicts these loads: they keep their form.
++#[test]
++fn a_load_nothing_contradicts_is_unchanged() {
++    for (what, shape) in [
++        ("steps of 16 bytes", Shape { shift: 3, ..BIAS }),
++        (
++            "the parameter",
++            Shape {
++                direct: true,
++                ..BIAS
++            },
++        ),
++        (
++            "volatile",
++            Shape {
++                volatile: true,
++                ..BIAS
++            },
++        ),
++        ("a packed vector", Shape { align: 4, ..BIAS }),
++        (
++            "an alignment short of the size",
++            Shape {
++                shift: 1,
++                align: 8,
++                ..BIAS
++            },
++        ),
++        (
++            "threadgroup memory",
++            Shape {
++                space: AddrSpace::Threadgroup,
++                ..BIAS
++            },
++        ),
++    ] {
++        let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++        assert_eq!(load(&body, &parts), (4, shape.align), "{what}");
++    }
++}
