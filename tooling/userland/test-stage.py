@@ -1742,7 +1742,7 @@ def derived_desktop_seed_tests(tmp, trust):
         return
     original = json.loads((staged / 'userland.json').read_text())
     manifest_rows = (row.split('\t') for row in (staged / 'staging/manifest.tsv').read_text().splitlines() if row)
-    job_path = next(row[7] for row in manifest_rows if row[8].endswith('/com.unixnu.piano-session.plist'))
+    sealed = next(row[7] for row in manifest_rows if row[8].endswith('/PianoMonitor.app/Contents/Info.plist'))
     payload = write(tmp / 'fixture', 'derived desktop seed fixture\n')
     command = [sys.executable, str(D / 'tooling/k27/stage-boot-run.py'), '--seed', str(staged / 'scratch-data.img'),
                '--trust', str(staged / 'kernel.macho.trustcache')]
@@ -1757,10 +1757,10 @@ def derived_desktop_seed_tests(tmp, trust):
     check(receipt is not None and receipt['manifest_sha256'] == original['desktop_manifest_sha256'],
           'derived desktop seed carries a receipt for its own packed bytes')
     edited = tmp / 'edited'
-    result = sh([*command, '--out', str(edited), '--file', f'{payload}:{original["staging"]}/{job_path}'],
+    result = sh([*command, '--out', str(edited), '--file', f'{payload}:{original["staging"]}/{sealed}'],
                 capture_output=True, text=True)
     check(result.returncode != 0 and 'staged file differs from manifest SHA-256' in result.stderr and
-          not (edited / 'scratch-data.img').exists(), 'derived seed refuses an altered startup job')
+          not (edited / 'scratch-data.img').exists(), 'derived seed refuses an altered file of a bundle')
 
 
 def live_tests(tmp):
