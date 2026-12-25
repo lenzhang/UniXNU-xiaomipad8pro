@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import os
+import shlex
 import shutil
 import struct
 import subprocess
@@ -52,8 +53,18 @@ NM = '''#!/bin/sh
 case "$*" in
   *UsbIdentity.o) echo "0000 T __ZN8pianousb19unitIdentityMutableEv" ;;
   *PianoUsbNet.o) echo "     U __ZN8pianousb19unitIdentityMutableEv" ;;
+  *PianoWifiEthernet.o)
+    echo "                 (undefined) external _other"
+    for n in $NM_SLOTS; do echo "                 (undefined) external __ZN18IONetworkInterface31_RESERVEDIONetworkInterface${n}Ev"; done ;;
   *) echo "     U _other" ;;
 esac
+'''
+
+
+# The system's tool, but for the one command line that holds the chosen word: the probe under test fails, its neighbours do not.
+SELECTIVE = '''#!/bin/sh
+case "$*" in *{word}*) echo "{name}: broken on purpose" >&2; exit 2 ;; esac
+exec "{real}" "$@"
 '''
 
 
@@ -105,6 +116,13 @@ class Fixture:
         self.env.update(PATH=f'{self.tools}:/usr/bin:/bin:/usr/sbin:/sbin', CALLS=str(self.calls), FIXTURE=str(self.root),
                         HOME=str(base), REAL_PYTHON=sys.executable, PYTHONDONTWRITEBYTECODE='1', PIANO_STOP_AFTER='kexts')
 
+    def break_tool(self, name, word=''):
+        """NAME fails when its arguments hold WORD (always, without one) and is the real tool otherwise; returns the undo."""
+        path = self.tools / name
+        executable(path, SELECTIVE.format(name=name, word=shlex.quote(word) if word else '',
+                                          real=shutil.which(name, path='/usr/bin:/bin:/usr/sbin:/sbin') or '/usr/bin/false'))
+        return path.unlink
+
     def link(self, source, target, own):
         for path in source.iterdir():
             below = [p.relative_to(path.name) for p in own if p.parts and p.parts[0] == path.name]
@@ -151,10 +169,34 @@ class Case(unittest.TestCase):
         self.assertEqual(result[0], 0, result[1][-1500:])
         self.assertNotIn(UNDECIDED, result[1])
 
-    def kext(self, name, builder):
+    def broken_tool(self, fixture, tool, word, run, words=UNDECIDED):
+        """RUN with TOOL failing on the one command that holds WORD: it stops, naming the probe; RUN is healthy again afterwards."""
+        with self.subTest(tool=tool, word=word):
+            undo = fixture.break_tool(tool, word)
+            code, text = run()
+            undo()
+            self.assertNotEqual(code, 0, 'it went on:\n' + text[-1500:])
+            self.assertIn(words, text)
+            self.assertIn(f'{tool}: broken on purpose', text)
+
+    def lines(self, script, first, end):
+        """SCRIPT's own lines from the one that holds FIRST up to (not with) the next that holds END, for a script no host test runs whole."""
+        rows = (REPO / script).read_text().splitlines(True)
+        start = next(n for n, row in enumerate(rows) if first in row)
+        return ''.join(rows[start:next(n for n in range(start + 1, len(rows)) if end in rows[n])])
+
+    def shell(self, fixture, *text, **env):
+        """The lines under the builders' shell options, in the scratch repository; 'went on' in the output when they were passed."""
+        fixture.write('lines.sh', '\n'.join(('set -euo pipefail', f'. {shlex.quote(str(REPO / "tooling/k27/probe.sh"))}',
+                                             'fail() { echo "FAIL: $*"; exit 1; }', *text, 'echo went on')))
+        return fixture.run('lines.sh', **env)
+
+    def kext(self, name, builder, *own):
         """A builder without its shell host suites; returns run(env) -> (result, the recorded build-native-kext.py command)."""
         script = f'tooling/k27/build-native-{builder}.sh'
-        fixture = self.fixture(script)
+        fixture = self.fixture(script, *own)
+        for path in own:
+            fixture.write(path, (REPO / path).read_bytes())
         executable(fixture.root / script, imports.object_step_script((REPO / script).read_text(), REPO, None))
         fixture.kernel = fixture.write('inputs/kernel', macho([HOLD, *USB_LOG]))
         fixture.kc = fixture.write('inputs/kc', collection([*LAYOUT, SURFACE_ID, CACHE_MODE]))
@@ -273,6 +315,244 @@ class Case(unittest.TestCase):
                     self.assertIn(f'build-native-kext.py {name} ', command, healthy[1][-1500:])
                     self.assertNotIn(UNDECIDED, healthy[1])
                     self.stopped(*broken)
+
+    # The review of 12-25: each command of a chain by itself, not its neighbours.
+    def test_camera_store_allowlist(self):
+        header = 'package/PianoCamera/CameraStream.h'
+        fixture = self.kext('PianoCamera', 'piano-camera', header)
+        run = lambda: fixture.build()[0]
+        self.passed(run())
+        self.broken_tool(fixture, 'grep', 'ops\\.wr(Quiet)?\\(', run)               # both greps of the pair
+        self.broken_tool(fixture, 'grep', 'pa, v(alue)?', run)                      # the second, which reads the first's lines
+        self.passed(run())
+        with (fixture.root / header).open('a') as stream:
+            stream.write('    ops.wr(pa, 5);\n')
+        code, text = run()
+        self.assertNotEqual(code, 0)
+        self.assertIn('Error: CameraStream.h stores outside put()/putQuiet()', text)
+
+    def test_wifi_reserved_slots(self):
+        fixture = self.kext('PianoWifiEthernet', 'piano-wifi-ethernet')
+        run = lambda slots='11 15': fixture.build(NM_SLOTS=slots)[0]
+        self.passed(run())
+        self.passed(run(''))
+        for slots in ('7', '11 7 15', '16'):
+            with self.subTest(slots=slots):
+                code, text = run(slots)
+                self.assertNotEqual(code, 0)
+                self.assertIn('names a reserved IONetworkInterface slot', text)
+
+    def test_wifi_reserved_slot_probe(self):
+        fixture = self.kext('PianoWifiEthernet', 'piano-wifi-ethernet')
+        run = lambda: fixture.build(NM_SLOTS='7')[0]                                # a slot the healthy check refuses
+        self.broken_tool(fixture, 'grep', '(undefined)', run)
+        self.broken_tool(fixture, 'grep', '1[1-5]Ev', run)
+        self.stopped(fixture.build(NM_STATUS='1')[0], False)
+
+    def test_copies_have_not_drifted(self):
+        """Two readers that both fail are not two equal files."""
+        def check(row):
+            name, builder, files = row
+            own = [f'package/{name}/{file}' for file in files]
+            fixture = self.kext(name, builder, *own)
+            run = lambda: fixture.build()[0]
+            healthy, results = run(), []
+            for file, path in zip(files, own):
+                undo = fixture.break_tool('tail', '/' + file)
+                results.append((file, 'tail', run()))
+                undo()
+                text = (fixture.root / path).read_text()
+                fixture.write(path, text + 'int drifted;\n')
+                results.append((file, 'drift', run()))
+                fixture.write(path, text)
+            undo = fixture.break_tool('sed', 'namespace piano')
+            results.append(('SmmuStream.h', 'sed', run()) if 'SmmuStream.h' in files else ('', '', None))
+            undo()
+            return name, healthy, results
+        volume = ('FatVolume.c', 'FatVolume.h')
+        kexts = (('PianoAudio', 'piano-audio', (*volume, 'SmmuStream.h', 'BitI2c.h')),
+                 ('PianoSensors', 'piano-sensors', (*volume, 'SmmuStream.h')),
+                 ('PianoVideo', 'piano-video', (*volume, 'QcomMdt.c', 'QcomMdt.h')), ('PianoWifi', 'piano-wifi', volume))
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for name, healthy, results in pool.map(check, kexts):
+                self.assertNotIn('has drifted', healthy[1])
+                self.assertNotIn(UNDECIDED, healthy[1])
+                for file, what, result in results:
+                    if result is None:
+                        continue
+                    with self.subTest(kext=name, file=file, what=what):
+                        self.assertNotEqual(result[0], 0, result[1][-1500:])
+                        self.assertIn(f'{name}/{file} has drifted' if what == 'drift' else UNDECIDED, result[1])
+
+    def test_mac_tools_are_built(self):
+        """The user-space tool's build check needs no uname: a failed one skipped it."""
+        for name, builder, tool in (('PianoIR', 'piano-ir', 'piano-ir'), ('PianoTorch', 'piano-torch', 'piano-torch')):
+            fixture = self.kext(name, builder)
+            product = fixture.root / f'out/native-kexts/{name}/host-tests/{tool}'
+            executable(fixture.tools / 'uname', '#!/bin/sh\nexit 1\n')
+            for system, there in (('darwin27', True), ('linux-gnu', False)):
+                with self.subTest(kext=name, system=system):
+                    fixture.build(OSTYPE=system)
+                    self.assertEqual(product.exists(), there)
+
+    def test_mipps_packaging(self):
+        fixture = self.fixture()
+        script = 'tooling/k27/check-mipps-packaging.sh'
+        executable(fixture.tools / 'mdir', '#!/bin/sh\nexit ${MDIR_STATUS:-0}\n')
+        without = f'built without a key file ({"priv" + "ate"}/charging/mipps-keys.bin)'
+        pinned = '(private pin matched): MiPPS ready'
+        run = lambda *text, args='piano-power-mipps=1', **env: fixture.run(
+            script, fixture.write('in/kc', '\0'.join(('kc', *text))), 'esp', args, **env)
+        self.passed(run(pinned))
+        self.passed(run(without, args=''))
+        for result in (run(), run(without), run(pinned, without), run(pinned, MDIR_STATUS='1')):
+            self.assertEqual(result[0], 1)
+            self.assertIn('MiPPS is not packaged', result[1])
+        self.broken_tool(fixture, 'grep', 'built without', lambda: run(pinned, without))
+        self.broken_tool(fixture, 'grep', 'pin matched', lambda: run(pinned))
+
+    def test_pm_image_kernel_support(self):
+        fixture = self.fixture()
+        symbols = 'piano_cpuidle_enter piano_s2idle_enter '
+        env = {name: fixture.write(f'in/{name}', symbols) for name in ('PM_KC', 'PM_ADT', 'PM_FD', 'PM_SEED', 'PM_TRUST')}
+        def run():
+            result = fixture.run('tooling/k27/build-pm-test-images.sh', 'cancel0', **env)
+            return result[0], result[1] + fixture.called
+        built = '--out out/ram-pm-cancel0'
+        _, text = run()
+        self.assertIn('skipped', text)
+        self.assertNotIn(built, text)
+        fixture.write('in/PM_KC', symbols + 'piano_s2idle_cancel_window')
+        self.assertIn(built, run()[1])
+        self.broken_tool(fixture, 'grep', 'piano_s2idle_cancel_window', run)
+
+    def test_turnip_environment(self):
+        """The driver's own variables never reach the build; no failed env or grep keeps them."""
+        fixture = self.fixture()
+        script = 'tooling/metal/build-turnip-a830.sh'
+        body = self.lines(script, 'for v in $(', 'export PATH=')
+        check = 'echo "left:${IR3_SHADER_DEBUG-}${TU_DEBUG-}${MESA_SHADER_CACHE_DIR-}${NIR_DEBUG-}${FD_MESA_DEBUG-}:${MESA_OTHER-}"'
+        env = dict(IR3_SHADER_DEBUG='a', TU_DEBUG='b', MESA_SHADER_CACHE_DIR='c', NIR_DEBUG='d', FD_MESA_DEBUG='two words', MESA_OTHER='kept')
+        for tool in (None, 'grep', 'env'):
+            with self.subTest(broken=tool):
+                undo = fixture.break_tool(tool) if tool else lambda: None
+                self.assertIn('left::kept\n', self.shell(fixture, body, check, **env)[1])
+                undo()
+
+    def test_stamps(self):
+        """The input lists that decide "nothing changed": a list that could not be made is no stamp."""
+        fixture = self.fixture()
+        for name in ('src/a/x', 'src/k/x', 'src/tests/x', 'src/piano-gpu-firmware.json', 'seed', 'trust', 'out/turnip-a830/tu-debug-gfx-n',
+                     'out/soft-metal/NativeSoftMetal.bundle/x', 'metal/bundle/x', 'out/wallpaper/x'):
+            fixture.write(name, name)
+        names = {'A': 'src/a', 'K': 'src/k', 'B': 'src', 'D': str(fixture.root), 'BASE_SEED': 'seed', 'BASE_TRUST': 'trust',
+                 'METAL_OUT': 'metal', 'A830_BUNDLE': 'bundle', 'A830_TU_DEBUG': 'sysmem', 'INPUT_SEED': 'seed', 'INPUT_TRUST': 'trust',
+                 'BUNDLE': 'metal/bundle', 'ILOG': '', 'WALL': 'still'}
+        image, end = 'tooling/k27/build-native-image.sh', '  if [ "$(cat '
+        for script, first, end, broken in (
+                ('tooling/k27/build-native-piano-a830.sh', 'STAMP=$( {', 'if [ "$HT"', (('find', 'src/tests'), ('shasum', 'src/a/x'))),
+                (image, 'STAMP=$( {', end, (('shasum', 'stage-soft-metal.py'), ('find', 'NativeSoftMetal'), ('shasum', 'bundle/x'))),
+                (image, 'find "$METAL_OUT', end, (('shasum', 'stage-soft-metal.py'), ('find', 'metal/bundle'), ('shasum', 'bundle/x'))),
+                ('tooling/k27/build-gfx-test-images.sh', 'stamp=$( {', end,
+                 (('shasum', 'stage-soft-metal.py'), ('find', 'metal/bundle'), ('shasum', 'bundle/x'), ('shasum', 'still-wallpaper.sh')))):
+            body = self.lines(script, first, end)
+            if 'STAMP=$(' not in body and 'stamp=$(' not in body:      # found by its second line: take the first as well
+                rows = (REPO / script).read_text().splitlines(True)
+                body = rows[next(n for n, row in enumerate(rows) if first in row) - 1] + body
+            run = lambda: self.shell(fixture, 'set -- n; FILES=()', body, 'echo "stamp:${STAMP:-${stamp:-}}"', **names)
+            code, text = run()
+            self.assertEqual(code, 0, text)
+            self.assertRegex(text, r'stamp:[0-9a-f]{16}\n')
+            for tool, word in broken:
+                self.broken_tool(fixture, tool, word, run, words='')
+
+    def test_native_host_lints(self):
+        """The host tests of the tools under tooling/native: "the installed build carries no ..." with a grep that failed."""
+        native = 'tooling/native/'
+        settings = native + 'piano-power-settings/tests/run-power-settings-host.sh'
+        pane = native + 'piano-power-settings/pane/tests/'
+        # The words the installed build has to have, from the script's own list.
+        wanted = shlex.split(self.lines(settings, 'for s in machdep.', '; do').replace('\\\n', ' ').replace('for s in', ''))
+        wanted += ['machdep.piano_bootflag', 'piano-bootflag-write=1', 'bootflag-set',
+                   'reserved for the Windows tile (once-/default-Windows), not offered yet']
+        log = "eventMessage: mapped file is not"
+        out = 'out=$PWD; mkdir -p b installed; '
+        rows = (
+            (native + 'piano-keepawake/tests/run-keepawake-host.sh', 'strings "$out/installed', "echo '  ok    warning-free", out, '',
+             ['/private/var/piano/keepawake.force'], 'sim-power', ['PIANO_KEEPAWAKE_']),
+            (pane + 'run-pane-host.sh', 'strings "$out/b/', "echo '  ok    pane and app", out, '', ['PianoTabletPane'], 'sysctlbyname',
+             ['machdep']),
+            (settings, 'strings "$out/piano-power-settings"', "echo '  ok    warning-free", out, '', wanted, 'askForPassword',
+             ['PIANO_PS_', 'com.apple.screensaver', 'askForPassword']),
+            (settings, "'waits for a login'", '[ "$(calls)"', 'LOG=text', '', ['applied'], 'screen lock', ['askForPassword']),
+            (settings, "'^screen_lock'", "echo '  ok    --check:", 'out=$PWD; cp text check4', '', ['console_uid=501'], 'screen_lock 1',
+             ['askForPassword']),
+            (pane + 'run-pane-check-host.sh', """[[:space:]]' "$fx/s-fix\"""", 'verdict "$fx/s-fix"', 'fx=$PWD; cp text s-fix', '',
+             ['Timestamp'], 'x log[1:a] y', ['log\\[']),
+            (pane + 'run-pane-check-host.sh', 'verdict() {', 'old_verdict() {', 'fx=$PWD',
+             'verdict text > got; [ "$(cat got)" = PASS ] || fail refused', ['Timestamp', f'x log[1:a] {log}'], f'x Finder[1:a] {log}',
+             ['-v', 'mapped file is not']),
+            (native + 'ram-m0/test-ram-m0.sh', "memory_pressure +-'", 'summary_rc=0',
+             'T=$PWD; cp text ram-m0-tab.sh; ok() { "$2" || fail "$1"; }', '', ['memory_pressure'], 'memory_pressure -l warn',
+             ['memory_pressure']))
+        for script, first, end, before, after, clean, dirty, words in rows:
+            fixture = self.fixture()
+            executable(fixture.tools / 'strings', '#!/bin/sh\ncat text\n')
+            body = self.lines(script, first, end)
+
+            def run(extra=()):
+                fixture.write('text', '\n'.join((*clean, *extra)) + '\n')
+                return self.shell(fixture, before, body, after)
+            with self.subTest(script=script, first=first):
+                self.passed(run())
+                code, text = run([dirty])
+                self.assertNotEqual(code, 0)
+                self.assertIn('FAIL: ', text)
+                for word in words:
+                    self.broken_tool(fixture, 'grep', word, lambda: run([dirty]))
+
+    def test_python_lookups(self):
+        """The same shape in the Python tools: git, lipo or an unreadable source is an error, not an answer."""
+        fixture = self.fixture()
+        k27 = REPO / 'tooling/k27'
+
+        def python(*args, **env):
+            result = subprocess.run([sys.executable, '-B', *map(str, args)], env=fixture.env | env, cwd=fixture.root, capture_output=True,
+                                    text=True, timeout=60)
+            return result.returncode, result.stdout + result.stderr
+        load = ('import importlib.util, pathlib, sys; sys.path.insert(0, sys.argv[1]); '
+                's = importlib.util.spec_from_file_location("m", sys.argv[1] + "/" + sys.argv[2]); m = importlib.util.module_from_spec(s); '
+                's.loader.exec_module(m); print("answer", getattr(m, sys.argv[3])(pathlib.Path(sys.argv[4])))')
+        for tool, function in (('k27_tree.py', 'find_sdk'), ('check-kext-imports.py', 'common_checkout'),
+                               ('prepare-kext-sdk.py', 'private_destination')):
+            with self.subTest(tool=tool):
+                checkout = fixture.root / f'checkout-{function}'
+                checkout.mkdir()
+                target = checkout / 'sdk.tar' if function == 'private_destination' else checkout
+                run = lambda: python('-c', load, k27, tool, function, target)
+                self.assertIn('answer None', run()[1])                       # no checkout: that is an answer
+                subprocess.run(['git', 'init', '-q', checkout], env=fixture.env, check=True)
+                if function == 'private_destination':
+                    self.assertIn('must be git-ignored', run()[1])
+                else:
+                    self.assertEqual(run()[0], 0)
+                self.broken_tool(fixture, 'git', '', run, words=UNDECIDED)
+        # Turnip on the host: an arm64e image is skipped in as many words, an unreadable one is not.
+        executable(fixture.tools / 'xcrun', COMPILER.replace('exit 0', 'echo PASS'))
+        executable(fixture.tools / 'lipo', '#!/bin/sh\necho arm64e\n')
+        run = lambda: python(k27 / 'check-a830-abi-host.py', '--turnip', fixture.write('turnip', 'x'), '--out', fixture.root / 'hostsim')
+        code, text = run()
+        self.assertEqual(code, 0, text)
+        self.assertIn('SKIP', text)
+        self.broken_tool(fixture, 'lipo', '', run, words='lipo -archs')
+        # The memory lint reads every source or fails.
+        source = Path(fixture.write('lint/package/P/a.cpp', 'int x;\n'))
+        run = lambda: python(k27 / 'check-driver-memory.py', '--root', fixture.root / 'lint', '--baseline', fixture.root / 'none.json')
+        self.assertEqual(run()[0], 0, run()[1])
+        source.chmod(0)
+        code, text = run()
+        self.assertNotEqual(code, 0, text)
+        self.assertIn('a.cpp', text)
 
     def test_audio_family_check(self):
         fixture = self.kext('PianoAudio', 'piano-audio')
@@ -451,6 +731,8 @@ class Case(unittest.TestCase):
                           ("probe_answer v name 'yes|no' echo no; echo \"$v\"", 'no\nwent on\n'),
                           ('if probe_match name grep -c b <<< b; then echo yes; fi', '1\nyes\nwent on\n'),
                           ('probe_match name grep -q a <<< b || echo no', 'no\nwent on\n'),
+                          ("probe_copy name <(printf '1\\n2\\n3\\nab\\n') <(printf '1\\nAb\\n') s/a/A/ && echo same", 'same\nwent on\n'),
+                          ("probe_copy name <(printf '1\\n2\\n3\\nab\\n\\n') <(printf '1\\nab\\n') || echo drifted", 'drifted\nwent on\n'),
                           ('probe_input name /dev/null || true', None)):
             with self.subTest(body=body):
                 code, stdout, stderr = shell(body)
@@ -464,6 +746,9 @@ class Case(unittest.TestCase):
                             ("probe_answer v name 'yes|no' echo maybe", ('"maybe" is none of yes|no',)),
                             ("probe_answer v name 'yes|no' echo 'yes|no'", ('is none of',)),
                             ('if probe_match name grep -q a /no/such/file; then :; fi', ('/no/such/file', 'exit status 2')),
+                            ('if probe_copy name /no/such/a /no/such/b; then :; fi', ('cannot read /no/such/a',)),
+                            ("if probe_copy name <(printf '1\\n2\\n3\\na\\n') /no/such/b; then :; fi", ('cannot read /no/such/b',)),
+                            ('if probe_copy name /dev/null /dev/null; then :; fi', ('nothing to compare',)),
                             ('probe_input name ""', ('no file is named',))):
             with self.subTest(body=body):
                 code, stdout, stderr = shell(body)
