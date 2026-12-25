@@ -73,6 +73,7 @@ def analyze(text):
     for key in ("command_buffers", "committed", "completed", "failed", "not_completed", "uncommitted", "unknown_lines",
                 "missing_refs", "render_encoders", "blit_encoders", "compute_encoders", "encoder_refused", "draws",
                 "indexed_draws", "fence_updates", "sync_commits", "swaps_shown", "swaps_dropped", "swaps_timed_out", "swaps_named",
+                "heap_full",
                 "presents", "resources", "resource_bytes", "wall_ms"):
         out[key] = result.get(key, "n/a")
     for key in ("taken", "ended", "refused", "failed", "strays", "errors", "slow", "unshown"):

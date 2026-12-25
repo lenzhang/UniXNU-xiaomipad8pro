@@ -116,7 +116,7 @@ struct Counters {
     uint64_t lines = 0, unknown = 0, cbs = 0, committed = 0, syncCommits = 0, presents = 0;
     uint64_t render = 0, blit = 0, compute = 0, draws = 0, indexedDraws = 0, dispatches = 0, blitOps = 0;
     uint64_t fenceUpdates = 0, fenceWaits = 0, signals = 0, waits = 0, resources = 0, resourceBytes = 0;
-    uint64_t swapsShown = 0, swapsDropped = 0, swapsTimedOut = 0, swapsNamed = 0, encoderRefused = 0, missingRefs = 0;
+    uint64_t swapsShown = 0, swapsDropped = 0, swapsTimedOut = 0, swapsNamed = 0, heapFull = 0, encoderRefused = 0, missingRefs = 0;
 };
 
 struct Completion {
@@ -250,14 +250,14 @@ public:
                     "render_encoders=%llu blit_encoders=%llu compute_encoders=%llu encoder_refused=%llu draws=%llu "
                     "indexed_draws=%llu dispatches=%llu blit_ops=%llu fence_updates=%llu fence_waits=%llu "
                     "event_signals=%llu event_waits=%llu resources=%llu resource_bytes=%llu sync_commits=%llu "
-                    "swaps_shown=%llu swaps_dropped=%llu swaps_timed_out=%llu swaps_named=%llu presents=%llu wall_ms=%llu\n",
+                    "swaps_shown=%llu swaps_dropped=%llu swaps_timed_out=%llu swaps_named=%llu heap_full=%llu presents=%llu wall_ms=%llu\n",
                     program_.c_str(), U(c_.lines), U(c_.unknown), U(c_.missingRefs), U(c_.cbs), U(c_.committed),
                     U(done_.completed), U(done_.failed),
                     U(c_.committed - std::min(c_.committed, done_.completed + done_.failed + done_.other)),
                     U(uncommitted), U(c_.render), U(c_.blit), U(c_.compute), U(c_.encoderRefused), U(c_.draws),
                     U(c_.indexedDraws), U(c_.dispatches), U(c_.blitOps), U(c_.fenceUpdates), U(c_.fenceWaits),
                     U(c_.signals), U(c_.waits), U(c_.resources), U(c_.resourceBytes), U(c_.syncCommits),
-                    U(c_.swapsShown), U(c_.swapsDropped), U(c_.swapsTimedOut), U(c_.swapsNamed), U(c_.presents),
+                    U(c_.swapsShown), U(c_.swapsDropped), U(c_.swapsTimedOut), U(c_.swapsNamed), U(c_.heapFull), U(c_.presents),
                     U(absToNanos(mach_absolute_time() - start_) / 1000000));
         for (const auto& [detail, count] : done_.details)
             std::printf("replay-failure count=%llu detail=%s\n", U(count), detail.c_str());
@@ -271,6 +271,7 @@ public:
         std::fflush(stdout);
     }
 
+    void release(uint64_t key) { [objects_ removeObjectForKey:@(key)]; }
     void setNamedSwaps(bool named) { namedSwaps_ = named; }
     void setProgram(const std::string& program) { program_ = program; }
     uint64_t elapsedNs() const { return absToNanos(mach_absolute_time() - start_); }
@@ -339,6 +340,11 @@ private:
             }
         } else {
             texture = heap ? [heap newTextureWithDescriptor:desc] : [device_ newTextureWithDescriptor:desc];
+            // The app reuses a heap's memory as its buffers complete, which is at other moments in a replay.
+            if (!texture && heap) {
+                texture = [device_ newTextureWithDescriptor:desc];
+                ++c_.heapFull;
+            }
         }
         ++c_.resources;
         c_.resourceBytes += desc.width * desc.height * desc.depth * desc.arrayLength * desc.sampleCount * bpe;
@@ -802,9 +808,38 @@ int main(int argc, char** argv)
         Replay replay(device, shaders, pace);
         replay.setProgram(program.empty() ? "?" : program);
         replay.setNamedSwaps(header.find(" swaps=") != std::string::npos);
-        for (std::string text; std::getline(in, text);) {
+        std::vector<std::string> lines;
+        for (std::string text; std::getline(in, text);)
+            lines.push_back(std::move(text));
+        // The recorder sees no release of a heap's texture, and a compositor makes thousands of them in the same few megabytes:
+        // each one goes after the last line that has its number.
+        std::unordered_map<uint64_t, size_t> lastUse;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const char* at = lines[i].c_str();
+            const bool made = lines[i].rfind("htex ", 0) == 0;
+            for (char* end; *at; at = end) {
+                while (*at && !std::isdigit(static_cast<unsigned char>(*at)))
+                    ++at;
+                const uint64_t number = std::strtoull(at, &end, 10);
+                if (end == at)
+                    break;
+                if (const auto use = lastUse.find(number); use != lastUse.end())
+                    use->second = i;
+                else if (made)
+                    lastUse.emplace(number, i);
+                if (made)
+                    break;   // the texture's own number comes first
+            }
+        }
+        std::unordered_map<size_t, std::vector<uint64_t>> releases;
+        for (const auto& [number, line] : lastUse)
+            releases[line].push_back(number);
+        for (size_t i = 0; i < lines.size(); ++i) {
             @autoreleasepool {
-                replay.line(text);
+                replay.line(lines[i]);
+                if (const auto over = releases.find(i); over != releases.end())
+                    for (const auto number : over->second)
+                        replay.release(number);
             }
         }
         replay.finish();
