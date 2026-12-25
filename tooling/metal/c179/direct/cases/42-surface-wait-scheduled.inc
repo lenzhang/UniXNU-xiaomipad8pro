@@ -597,7 +597,7 @@ static void dm196(id<MTLDevice> device, char** argv)
 }
 
 // dm-197 (W-220). One submit with the encode worker stopped, and a reader that locks `read` the moment the submit returned, as the
-// process a screenshot is handed to does.
+// process a screenshot is handed to does. `submitted` is committed before all of `committed` and is in the ring by then.
 struct SubmitResult {
     bool early;            // returned before the worker could issue anything
     unsigned missing;      // pixels of `read` without the opaque alpha every draw leaves
@@ -605,7 +605,8 @@ struct SubmitResult {
     unsigned holdRequests, shownRequests;
 };
 static SubmitResult submitWithStoppedWorker(id<MTLDevice> device, NSArray<id<MTLCommandBuffer>>* committed,
-                                            id<MTLCommandBuffer> last, IOSurfaceRef read)
+                                            id<MTLCommandBuffer> last, IOSurfaceRef read,
+                                            id<MTLCommandBuffer> submitted = nil)
 {
     auto holdStats = symbol<decltype(&piano_phase3_host_display_hold_stats)>("piano_phase3_host_display_hold_stats");
     auto holdRequests = symbol<decltype(&piano_phase3_host_display_hold_requests)>("piano_phase3_host_display_hold_requests");
@@ -613,10 +614,25 @@ static SubmitResult submitWithStoppedWorker(id<MTLDevice> device, NSArray<id<MTL
     DirectHostDisplayHolds before{}, after{};
     holdStats(&before);
     const unsigned holdsBefore = holdRequests(), shownBefore = shownRequests();
-    const auto pause = std::make_shared<HostEncodeGate>();
+    auto pause = std::make_shared<HostEncodeGate>();
     auto holder = pauseHostEncodeWorker(device, *pause);
-    for (id<MTLCommandBuffer> buffer in committed)
-        [buffer commit];
+    [submitted commit];
+    if (submitted) {
+        // The worker stops again behind it, with the others already committed.
+        const auto first = std::exchange(pause, std::make_shared<HostEncodeGate>());
+        holder = [[device newCommandQueue] commandBuffer];
+        encodeHostWorkerGate(holder, *pause);
+        [holder commit];
+        for (id<MTLCommandBuffer> buffer in committed)
+            [buffer commit];
+        dispatch_semaphore_signal(first->release);
+        require(dispatch_semaphore_wait(pause->entered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
+                "dm197 the worker stops behind the submitted buffer");
+        withinTwoSeconds(^{ [submitted waitUntilCompleted]; });
+    } else {
+        for (id<MTLCommandBuffer> buffer in committed)
+            [buffer commit];
+    }
     auto returned = dispatch_semaphore_create(0), checked = dispatch_semaphore_create(0);
     __block BOOL accepted = NO;
     __block unsigned missing = 0, holdsAsked = 0, shownAsked = 0;
@@ -769,6 +785,15 @@ static void dm197(id<MTLDevice> device, char** argv)
         auto next = [queue commandBuffer];
         draw(next, screenTarget);
         expect("display, after the picture", submitWithStoppedWorker(device, @[], next, nullptr), true, 0);
+    }
+    // Two earlier buffers write the picture and only the first is in the ring.
+    {
+        clear();
+        auto begin = [queue commandBuffer], finish = [queue commandBuffer], last = [queue commandBuffer];
+        draw(begin, captureTarget);
+        fill(finish, captureTarget);
+        draw(last, screenTarget);
+        expect("picture in two buffers", submitWithStoppedWorker(device, @[finish], last, capture.surface, begin), false, 1);
     }
     // Two display surfaces in one frame (the desktop and the cursor's layer).
     {

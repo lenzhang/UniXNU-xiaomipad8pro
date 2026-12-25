@@ -9,8 +9,8 @@
 Each mutant drops one rule that keeps the boundary between two render encoders (the adjacency and
 fence-wait checks of endRenderEncoder:link: and the attachment-read checks that end an open pass before
 a replay reads its attachments' storage) or adds a boundary the Maps frame must not have, and the
-worker's drain before a CPU task, which a pattern fill after a direct indexed draw relies on. The last three
-break the display hold rule of commitAndWaitUntilSubmitted (W-180). Source files are relative to tooling/metal/c179/direct. The
+worker's drain before a CPU task, which a pattern fill after a direct indexed draw relies on. The last twelve
+break the display hold rules of commitAndWaitUntilSubmitted (W-180, W-220). Source files are relative to tooling/metal/c179/direct. The
 named bundle host case must fail against every mutant. A mutant whose text is not found exactly once
 is an error, so a refactor cannot silently empty the list.
 """
@@ -19,6 +19,7 @@ import sys
 C = "DirectCommands.inc"
 A = "DirectArguments.inc"
 CASE = "dm-126-render-pass-merge"
+SHOWN = "dm-197-capture-submit-wait"
 # name, source file, old, new, bundle case
 MUTANTS = [
     ("a wait for another command buffer's fence continues the pass", C,
@@ -49,11 +50,35 @@ MUTANTS = [
      "if (!_displayHold && !gDirectHoldNotPrivileged.load(std::memory_order_relaxed)) {",
      "if (!_displayHold) {", "dm-196-refused-display-hold"),
     ("any refused display hold ends the requests", C,
-     "else if (status == kIOReturnNotPrivileged)",
-     "else", "dm-196-refused-display-hold"),
+     "        _displayHold = reply.ticket;\n    else if (status == kIOReturnNotPrivileged)\n",
+     "        _displayHold = reply.ticket;\n    else\n", "dm-196-refused-display-hold"),
     ("a submit without a display hold does not wait", C,
      "            waitForSubmission = _displayHold == 0;\n",
      "            waitForSubmission = false;\n", "dm-33-submit-wait-queue-gating"),
+    ("a picture for another reader is handed over on a display hold", C,
+     "                if (![self.queue unsubmittedWritesAreShown])\n",
+     "                if (false)\n", SHOWN),
+    ("one display surface is enough for a hold", C,
+     "return std::ranges::all_of(surfaces, directSurfaceShown);",
+     "return surfaces.empty() || std::ranges::any_of(surfaces, directSurfaceShown);", SHOWN),
+    ("the kernel's no counts as a yes", C,
+     "    if (status != kIOReturnSuccess || !answer.shown)\n",
+     "    if (status != kIOReturnSuccess)\n", SHOWN),
+    ("every frame asks for its display surfaces again", C,
+     "        state.shownSurfaces.insert(surface);\n", "        ;\n", SHOWN),
+    ("a kernel without shown surfaces is asked at every submit", C,
+     "        gDirectShownUnsupported.store(true, std::memory_order_relaxed);\n", "        ;\n", SHOWN + "+real"),
+    ("a client asks for its surfaces at every submit", C,
+     "    else if (status == kIOReturnNotPrivileged)\n"
+     "        gDirectHoldNotPrivileged.store(true, std::memory_order_relaxed);\n"
+     "    if (status != kIOReturnSuccess || !answer.shown)\n",
+     "    if (status != kIOReturnSuccess || !answer.shown)\n", SHOWN),
+    ("a submitted write still counts as unsubmitted", C,
+     "        [self.queue noteSubmittedWrites:_writtenSurfaces];\n", "        ;\n", SHOWN),
+    ("the first submitted writer of a surface clears the others", C,
+     "&& --found->second == 0)", "&& (--found->second, true))", SHOWN),
+    ("a shown surface stays known after its last import", "DirectSurface.inc",
+     "                            gDirectDeviceState->shownSurfaces.erase(surfaceID);\n", "", SHOWN),
 ]
 
 
