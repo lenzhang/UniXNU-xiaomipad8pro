@@ -74,7 +74,7 @@ plan FAILs (NO-RECOVERY-PLAN). Below S36p42 a known row naming the workload coun
 No known rows from S36p42 on: `known-add` refuses a kit >= S36p42 and existing rows never apply to it (a culprit is reverted,
 not excused). `ab-verdict` writes the landing line for a single-change A/B (LAND / LAND-WITH-PLAN / REJECT / REVERT-CULPRIT) into AB-VERDICTS.md;
 those lines decide what goes into an installed kit (a REJECT or culprit is reverted before the kit is composed).
-DIRECT client row (owner 12-15 23:5x, after installed S41 passed every gate with 5,622 failed WindowServer command buffers
+DIRECT client row, only what the run itself added since 12-25 (earlier failures of the same boot are listed) (owner 12-15 23:5x, after installed S41 passed every gate with 5,622 failed WindowServer command buffers
 and FramebufferFetch pipeline failures in the RenderBox clients; pad1 20261215-pad1-render-errors cap-2345): with a
 `direct` row in the pad's reference (`direct-set`), `run` reads our own Direct failure accounting of this boot after the
 Metal attempt (the clients' first / milestone / summary lines, ws-direct-gate.py's parser); per client (benchmark and
@@ -619,8 +619,19 @@ DIRECT_READ = (r"""s=$(sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+),.*
                r"""OR (processID == 0 AND eventMessage CONTAINS "R3b DISPLAY")'""")
 
 
-def parse_direct(text):
-    """Our Direct failure lines of this boot from DIRECT_READ's output -> record (clients, exempt tools, known-positive)."""
+def _event_epoch(rec):
+    """log show's ndjson timestamp ("2026-12-25 10:25:41.906123+0800") as an epoch, None when it does not parse."""
+    try:
+        return datetime.datetime.strptime(rec.get("timestamp") or "", "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+    except ValueError:
+        return None
+
+
+def parse_direct(text, since=None):
+    """Our Direct failure lines of this boot from DIRECT_READ's output -> record (clients, exempt tools, known-positive).
+    SINCE (epoch of the run's start): `clients` holds only what was added during the run; what the same boot had logged
+    before is in `before`, reported and not judged. The counters are cumulative per process, so the run's share is the
+    difference. An event without a readable time counts as the run's own (fail closed)."""
     wsd = _wsd()
     boot = (re.search(r"^boot=(\S+)", text, re.M) or [None, None])[1]
     if not boot:
@@ -638,22 +649,36 @@ def parse_direct(text):
     display = sum(1 for e in events if e.get("processID") == 0 and wsd.KNOWN_POSITIVE in (e.get("eventMessage") or ""))
     if not display:
         raise ValueError(f"the kernel known-positive ({wsd.KNOWN_POSITIVE}) of this boot is missing")
-    clients, exempt = wsd.direct_counts((os.path.basename(e.get("processImagePath") or ""), e.get("processID"),
-                                          e.get("subsystem"), e.get("category"), e.get("eventMessage") or "")
-                                         for e in events)
-    return {"boot": boot, "display": display, "events": len(events),
-            "clients": {k: dict(v) for k, v in clients.items()}, "exempt": {k: dict(v) for k, v in exempt.items()}}
+
+    def counts(evs):
+        return wsd.direct_counts((os.path.basename(e.get("processImagePath") or ""), e.get("processID"),
+                                  e.get("subsystem"), e.get("category"), e.get("eventMessage") or "") for e in evs)
+
+    clients, exempt = counts(events)
+    out = {"boot": boot, "display": display, "events": len(events), "exempt": {k: dict(v) for k, v in exempt.items()}}
+    if since is None:
+        out["clients"] = {k: dict(v) for k, v in clients.items()}
+        return out
+    earlier, _ = counts([e for e in events if (_event_epoch(e) or since) < since])
+    own = {k: {why: n - earlier.get(k, {}).get(why, 0) for why, n in v.items()} for k, v in clients.items()}
+    out["clients"] = {k: {why: n for why, n in v.items() if n > 0} for k, v in own.items() if any(n > 0 for n in v.values())}
+    out["before"] = {k: dict(v) for k, v in earlier.items()}
+    out["since"] = since
+    return out
 
 
 def read_direct(args, d, log):
-    """The Direct client row: this boot's Direct failure lines, read after the Metal attempt (3 tries)."""
+    """The Direct client row: the Direct failure lines the run itself added (its folder's birth to now), read after the
+    Metal attempt (3 tries). Lines the same boot logged before the run are recorded beside them, not judged."""
     import time
+    st = os.stat(d)
+    since = getattr(st, "st_birthtime", st.st_ctime) - 5   # 5 s: the Mac's and the tablet's clocks agree to about 1.5 s
     rec, err = None, "not read"
     for _ in range(3):
         try:
             r = subprocess.run([args.mem_ssh, args.pad, DIRECT_READ], capture_output=True, text=True, timeout=300,
                                stdin=subprocess.DEVNULL)
-            rec = parse_direct(r.stdout)
+            rec = parse_direct(r.stdout, since)
             break
         except (OSError, subprocess.SubprocessError, ValueError) as e:
             err = f"{e.__class__.__name__}: {e}"[:200]
@@ -686,6 +711,9 @@ def grade_direct(d, row):
     lines = [f"direct clients ({row.get('label', '-')}): " + ("; ".join(
         f"{c} " + " ".join(f"{r}={n}" for r, n in sorted(v.items())) for c, v in sorted(rec.get("clients", {}).items()))
         or "no Direct failure lines") + f" (R3b {rec.get('display')}, boot {str(rec.get('boot'))[:8]})"]
+    if rec.get("before"):
+        lines.append("  direct failures of this boot before the run (reported, not judged): " + "; ".join(
+            f"{c} " + " ".join(f"{r}={n}" for r, n in sorted(v.items())) for c, v in sorted(rec["before"].items())))
     if rec.get("exempt"):
         lines.append("  direct exempt tools: " + "; ".join(f"{c} {sum(v.values())}" for c, v in sorted(rec["exempt"].items())))
     return ["DIRECT " + b for b in bad], lines

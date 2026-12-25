@@ -819,6 +819,27 @@ class FloorTests(Base):
         with self.assertRaises(ValueError):
             gbgate.parse_direct("\n".join(["boot=B1", r3b, ws]))          # unfinished read
 
+    def test_only_the_run_s_own_failures_are_judged(self):
+        """12-25, tablet 1: a test tool had failed 21 shader variants hours before the gate on the same boot; that was charged to the kit."""
+        def ev(when, proc, pid, msg, pid0=False):
+            return json.dumps({"bootUUID": "B1", "timestamp": when, "processID": 0 if pid0 else pid, "processImagePath": f"/x/{proc}",
+                               "subsystem": "com.unixnu.piano.direct", "category": "failure", "eventMessage": msg})
+        fail = "native-metal direct: direct-failure first reason=%s count=%d op=x detail=y"
+        wsd = gbgate._wsd()
+        text = "\n".join(["boot=B1", ev("2026-12-25 05:00:00.000000+0800", "kernel", 0, wsd.KNOWN_POSITIVE, True),
+                          ev("2026-12-25 05:58:00.000000+0800", "ane_sweep", 11, fail % ("dispatch_variant_failed", 21)),
+                          ev("2026-12-25 09:00:00.000000+0800", "WindowServer", 171, fail % ("command_buffer_failed", 2)),
+                          ev("2026-12-25 10:30:00.000000+0800", "WindowServer", 171, fail % ("command_buffer_failed", 5)),
+                          ev("2026-12-25 10:31:00.000000+0800", "Maps", 900, fail % ("selector_fallthrough", 1)),
+                          json.dumps({"count": 5, "finished": 1})])
+        since = gbgate.datetime.datetime(2026, 12, 25, 10, 26, tzinfo=gbgate.datetime.timezone(gbgate.datetime.timedelta(hours=8))).timestamp()
+        rec = gbgate.parse_direct(text, since)
+        self.assertEqual(rec["clients"], {"WindowServer": {"command_buffer_failed": 3}, "Maps": {"selector_fallthrough": 1}})
+        self.assertEqual(rec["before"]["ane_sweep"], {"dispatch_variant_failed": 21})
+        self.assertEqual(gbgate.parse_direct(text)["clients"]["ane_sweep"], {"dispatch_variant_failed": 21})   # known positive: without a start it is counted
+        unread = text.replace("2026-12-25 10:31:00.000000+0800", "?")                                       # no readable time: still judged
+        self.assertIn("Maps", gbgate.parse_direct(unread, since)["clients"])
+
     def test_direct_read_command_parses_with_log_show(self):
         if not os.path.exists("/usr/bin/log"):
             self.skipTest("no unified log")
