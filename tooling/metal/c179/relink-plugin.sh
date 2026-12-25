@@ -238,6 +238,7 @@ echo "linked $EXE"
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
   cp "$DIRECT/Info.plist" "$BUNDLE/Contents/Info.plist"
   python3 "$REPO/tooling/metal/check-bundle-paths.py" "$BUNDLE" --checkout "$REPO" --checkout "$S"
+  python3 "$REPO/tooling/k27/check-gpu-abi-match.py" --built-plugin "$BUNDLE"   # W-232: the linker kept the marker
   codesign --force --sign - --timestamp=none "$BUNDLE"
   codesign --verify --deep --strict "$BUNDLE"
   mv "$BUNDLE" "$FINAL_BUNDLE"

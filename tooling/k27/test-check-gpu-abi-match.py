@@ -70,6 +70,22 @@ def trust_cache(hashes):
     return struct.pack('<II', 1, 8) + module
 
 
+PLUGIN_NEED = b'\0piano-a830-needs-scanout=1\0'
+KC_SCANOUT = b'\0native-adreno-scanout\0'
+
+
+def tablet_folder(directory, need=b'', flat=False):
+    """What the RAM-boot runner copies from a tablet: the executable, the Direct dylib and Info.plist, nothing else."""
+    bundle = Path(directory) / 'NativeAdrenoMetal6.bundle'
+    shutil.rmtree(bundle, ignore_errors=True)
+    macos = bundle if flat else bundle / 'Contents/MacOS'
+    macos.mkdir(parents=True)
+    (macos / 'NativeAdrenoMetal').write_bytes(b'x\0piano-a830-uc-abi=6\0' + need)
+    (macos / 'libpiano_a830_direct.dylib').write_bytes(b'x\0piano-a830-uc-abi=6\0')
+    (macos if flat else bundle / 'Contents').joinpath('Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'NativeAdrenoMetal'}))
+    return bundle
+
+
 def named_kc(path, abi=6, name=None, extra=b''):
     name = name or mod.PLUGIN_NAME.name_for(abi)
     entry = {'CFBundleIdentifier': 'com.unixnu.driver.PianoA830',
@@ -132,6 +148,49 @@ class Test(unittest.TestCase):
                 mod.run(kc, bundle, trust_cache=trust, quiet=True)
             trust.write_bytes(trust_cache({plugin_hash, direct_hash}))
             self.assertEqual(mod.run(kc, bundle, trust_cache=trust, quiet=True)[0], 6)
+
+    def test_scanout_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old, new = named_kc(Path(tmp) / 'old.bin'), named_kc(Path(tmp) / 'new.bin', extra=KC_SCANOUT)
+            for flat in (False, True):
+                for need, kc, refused in ((PLUGIN_NEED, old, True), (PLUGIN_NEED, new, False), (b'', new, False), (b'', old, False)):
+                    with self.subTest(flat=flat, need=bool(need), kc=kc.name):
+                        bundle = tablet_folder(tmp, need, flat)
+                        run = subprocess.run([sys.executable, str(HERE / 'check-gpu-abi-match.py'), '--kc', str(kc), '--nam', str(bundle)],
+                                             capture_output=True, text=True, check=False)
+                        self.assertEqual(run.returncode, int(refused), run.stdout + run.stderr)
+                        if refused:       # the line names both sides
+                            for part in ('REFUSED', 'NativeAdrenoMetal6.bundle', 'piano-a830-needs-scanout=1', str(kc), 'native-adreno-scanout'):
+                                self.assertIn(part, run.stderr)
+
+    def test_scanout_needs_the_whole_kernel_string(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = tablet_folder(tmp, PLUGIN_NEED)
+            for near in (b'\0native-adreno-scanout-x\0', b'\0not-native-adreno-scanout\0', b'\0native-adreno-scanout', b'\0native-adreno-scan\0'):
+                kc = named_kc(Path(tmp) / 'kc.bin', extra=near)
+                with self.subTest(near=near), self.assertRaisesRegex(mod.Refused, 'SCANOUT MISMATCH'):
+                    mod.run(kc, bundle, quiet=True)
+            kc = named_kc(Path(tmp) / 'kc.bin', extra=KC_SCANOUT)
+            bundle = tablet_folder(tmp, PLUGIN_NEED.replace(b'=1', b'=2'))
+            with self.assertRaisesRegex(mod.Refused, 'knows only 1'):
+                mod.run(kc, bundle, quiet=True)
+
+    def test_scanout_marker_of_a_built_plugin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = tablet_folder(tmp, PLUGIN_NEED)
+            self.assertEqual(mod.main(['--built-plugin', str(bundle)]), 0)
+            dylib = bundle / 'Contents/MacOS/libpiano_a830_direct.dylib'
+            dylib.write_bytes(dylib.read_bytes() + PLUGIN_NEED)
+            self.assertEqual(mod.main(['--built-plugin', str(bundle)]), 1)
+            self.assertEqual(mod.main(['--built-plugin', str(tablet_folder(tmp))]), 1)
+            self.assertEqual(mod.main(['--built-plugin', str(Path(tmp) / 'absent')]), 1)
+        sources = subprocess.run(['git', '-C', str(HERE), 'grep', '-l', 'piano-a830-needs-scanout=1', '--', ':/tooling/metal', ':/package'],
+                                 capture_output=True, text=True, check=False)
+        if sources.returncode == 0:       # beside the request, in no other source
+            self.assertEqual(sources.stdout.split(), ['../metal/c179/direct/DirectCommands.inc'])
+        built = os.environ.get('GPU_ABI_BUILT_PLUGIN')
+        if built:
+            mod.check_built_plugin(built)
 
     def test_unmarked_legacy_kc_keeps_exact_personality_check(self):
         with tempfile.TemporaryDirectory() as tmp:

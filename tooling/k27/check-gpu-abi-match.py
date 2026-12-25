@@ -21,6 +21,12 @@ What it reads
   Direct   a pure Direct bundle (no Turnip ICD; owner 12-15 Direct-first): libpiano_a830_direct.dylib and the plugin
            executable carry the userland's own `piano-a830-uc-abi=N` (the same NativeAdrenoABI.h marker the open sends); every
            marker found must be the one version the KC answers.
+  scanout  the plugin executable's `piano-a830-needs-scanout=1` (DirectCommands.inc, beside the request 0x7007 it stands for): its
+           WindowServer frames take a display hold only where the kernel names the surfaces the display shows. On a KC without that
+           (no C string `native-adreno-scanout`: PianoA830 and NativeGopDisplay carry it since W-220) every frame would wait for its
+           submission, and both sides say ABI v6: refused (W-232). A plugin without the marker never asks and passes on any KC.
+           The marker is read from the executable alone, so a folder with only NativeAdrenoMetal, libpiano_a830_direct.dylib and
+           Info.plist, copied from a tablet, gets the same answer.
   perfctr  optional, never a refusal: the KC's `piano-a830-perfctr=N` (A830Perfctr.cpp: NativeAdrenoMethodPerfCounters, method
            24, outside the ABI version) and the Direct dylib's `piano-a830-perfctr-client=N` (the per-pass profile). Reported
            only: a client on a KC without the method gets kIOReturnUnsupported and keeps its profile off; a KC with it and an
@@ -28,6 +34,7 @@ What it reads
 
 usage: check-gpu-abi-match.py --kc KC.bin --nam NativeAdrenoMetal.bundle [--header NativeAdrenoABI.h] [--allow-old-bridge] [--quiet]
        check-gpu-abi-match.py --kc KC.bin --dylib libvulkan_freedreno.dylib [--exe NativeAdrenoMetal]
+       check-gpu-abi-match.py --built-plugin NativeAdrenoMetal6.bundle   (relink-plugin.sh: the finished plugin carries the marker)
        check-gpu-abi-match.py --self-test [--legacy-kc KC --legacy-nam BUNDLE]
 Exit 0 = the pair agrees, 1 = refused (the message names both versions), 2 = a binary could not be read / usage."""
 import argparse
@@ -47,6 +54,8 @@ _PLUGIN_SPEC.loader.exec_module(PLUGIN_NAME)
 MARKER = re.compile(rb'piano-a830-uc-abi=(\d+)')
 PERFCTR_KC = re.compile(rb'piano-a830-perfctr=(\d+)')
 PERFCTR_CLIENT = re.compile(rb'piano-a830-perfctr-client=(\d+)')
+NEEDS_SCANOUT = re.compile(rb'piano-a830-needs-scanout=(\d+)\0')
+KC_SCANOUT = re.compile(rb'(?<![0-9A-Za-z_.-])native-adreno-scanout\0')
 BRIDGE_SYM = re.compile(rb'_nmb_piano_purgeable_abi_(\d+)')
 LEGACY_V3_EVIDENCE = b'owned-parked'
 CMP_W8 = 0x7100011f          # SUBS WZR, W8, #imm12 (32-bit, no shift): imm12 in bits 10..21
@@ -172,6 +181,29 @@ def check_direct(kc, direct, exe=None, header=None, log=None):
     return kc_v
 
 
+def check_scanout(kc, exe, log=None):
+    """Refuse a plugin that asks which surfaces the display shows (0x7007) on a KC that cannot answer."""
+    log = log or (lambda line: None)
+    needs = sorted({int(n) for n in NEEDS_SCANOUT.findall(read(exe))})
+    knows = KC_SCANOUT.search(read(kc)) is not None
+    log(f'scanout: plugin {f"needs v{chr(44).join(map(str, needs))}" if needs else "does not ask"}, '
+        f'KC {"answers" if knows else "does not know shown surfaces"}')
+    if needs and needs != [1]:
+        raise Refused(f'{exe}: piano-a830-needs-scanout={needs}: this check knows only 1')
+    if needs and not knows:
+        raise Refused(f'A830 SCANOUT MISMATCH: the plugin {exe} carries piano-a830-needs-scanout=1, but the kernel collection {kc} has no '
+                      '"native-adreno-scanout": it cannot say which surfaces the display shows (0x7007) and every WindowServer frame '
+                      'would wait for its submission. Install this userland together with a kernel that has the W-220 half.')
+
+
+def check_built_plugin(bundle):
+    """The finished bundle carries the scanout marker once, in the plugin executable and in no other file."""
+    exe = bundle_files(bundle)[1]
+    carriers = {path: len(NEEDS_SCANOUT.findall(read(path))) for path in [exe, *sorted(p for p in Path(bundle).rglob('*') if p.is_file())]}
+    if carriers.pop(exe) != 1 or any(carriers.values()):
+        raise Refused(f'{bundle}: piano-a830-needs-scanout=1 must be once in {exe.name} and nowhere else')
+
+
 def perfctr_line(kc_data, direct_data):
     """The optional performance-counter method (never a refusal): what the KC offers and what the userland would ask for."""
     offered = sorted({int(m) for m in PERFCTR_KC.findall(kc_data)})
@@ -191,6 +223,8 @@ def perfctr_line(kc_data, direct_data):
 
 def bundle_files(bundle):
     macos = Path(bundle) / 'Contents/MacOS'
+    if not macos.is_dir():
+        macos = Path(bundle)     # the files alone, copied flat from a tablet
     return macos / 'libvulkan_freedreno.dylib', macos / 'NativeAdrenoMetal'
 
 
@@ -297,13 +331,16 @@ def run(kc, bundle=None, dylib=None, exe=None, header=None, quiet=False, allow_o
         if trust_cache:
             check_bundle_trust(bundle, trust_cache)
         dylib, exe = bundle_files(bundle)
-        direct = Path(bundle) / 'Contents/MacOS/libpiano_a830_direct.dylib'
+        direct = exe.with_name('libpiano_a830_direct.dylib')
         if not dylib.exists() and direct.exists():
             version = check_direct(kc, direct, exe, header, lines.append)
+            check_scanout(kc, exe, lines.append)
             if not quiet:
                 print('\n'.join(lines))
             return version, lines
     version = check(kc, dylib, exe, header, lines.append, allow_old_bridge)
+    if exe:
+        check_scanout(kc, exe, lines.append)
     if not quiet:
         print('\n'.join(lines))
     return version, lines
@@ -425,12 +462,20 @@ def main(argv=None):
     ap.add_argument('--quiet', action='store_true')
     ap.add_argument('--trust-cache', help='refuse when a staged bundle Mach-O CDHash is absent')
     ap.add_argument('--allow-old-bridge', action='store_true')
+    ap.add_argument('--built-plugin', metavar='BUNDLE', help='only: this finished bundle carries the scanout marker, in the plugin alone')
     ap.add_argument('--self-test', action='store_true')
     ap.add_argument('--legacy-kc')
     ap.add_argument('--legacy-nam')
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test(args.legacy_kc, args.legacy_nam)
+    if args.built_plugin:
+        try:
+            check_built_plugin(args.built_plugin)
+        except (Refused, Unreadable) as error:
+            print(f'check-gpu-abi-match: REFUSED: {error}', file=sys.stderr)
+            return 1
+        return 0
     if not args.kc or not (args.nam or args.dylib):
         ap.error('--kc and one of --nam / --dylib are required')
     try:
