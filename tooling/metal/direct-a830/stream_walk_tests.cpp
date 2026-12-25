@@ -174,6 +174,8 @@ void rules()
     rejects("may not run", {{first, join({bv, when(join({when(idle), bv_event})), br, br_wait, br_event})}});
     rejects("may not run", {{first, join({bv, op(CP_COND_EXEC, {0, 0, 0, 0, 0, uint32_t(bv_event.size())}), bv_event, br, br_wait, br_event})}});
     // The CP may skip a called buffer too, once this is enabled. The engine always writes 0.
+    // A skippable call still counts as one: IB2 calls no deeper.
+    rejects("deeper than IB2", {{first, join({op(CP_COND_REG_EXEC, {0, 4}), call(nested, 4)})}, {nested, call(second, 1)}, {second, idle}});
     accepts({{first, join({op(CP_SKIP_IB2_ENABLE_GLOBAL, {0}), op(CP_SKIP_IB2_ENABLE_LOCAL, {0}), idle})}});
     rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_GLOBAL, {1})}});
     rejects("no rule in StreamWalk.hpp", {{first, op(CP_SKIP_IB2_ENABLE_LOCAL, {1})}});
