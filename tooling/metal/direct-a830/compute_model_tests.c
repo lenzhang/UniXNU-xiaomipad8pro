@@ -1,0 +1,238 @@
+/* SPDX-License-Identifier: MIT */
+/* Compute kernels compiled as an application's are (translator, then this
+ * compiler) and run on the software model: what a dispatch writes, checked
+ * against what Metal specifies.
+ *
+ *   compute_model_tests CASE METALLIB */
+#include "nir.h"
+#include "ir3/ir3_shader.h"
+
+/* The shader ir3 received last: the variant the compiler keeps. */
+static nir_shader *received;
+
+static struct ir3_shader *
+model_capture(struct ir3_compiler *ir3, nir_shader *nir, const struct ir3_shader_options *options)
+{
+   ralloc_free(received);
+   received = nir_shader_clone(NULL, nir);
+   return ir3_shader_from_nir(ir3, nir, options);
+}
+
+#define ir3_shader_from_nir model_capture
+#include "compiler.c"
+#undef ir3_shader_from_nir
+#include "compute_model.h"
+
+#define CHECK(test) do { if (!(test)) { fprintf(stderr, "%d: %s\n", __LINE__, #test); exit(1); } } while (0)
+
+enum { METAL_BOOL = 53, SOURCE = 64 };
+
+struct kernel {
+   uint32_t isam;
+   uint32_t bound; /* the word of the sampler in slot 0 */
+   uint32_t subgroup, views;
+   uint32_t sampler[MODEL_HEAP];
+   int slot[MODEL_HEAP];
+};
+
+static int
+compile_kernel(void *context, const uint32_t *words, size_t count, const char *entry,
+               const struct piano_direct_air_abi *abi)
+{
+   struct kernel *k = context;
+   for (unsigned h = 0; h < MODEL_HEAP; ++h)
+      k->slot[h] = -1;
+   for (size_t i = 0; i < abi->descriptor_count; ++i) {
+      const struct piano_direct_descriptor *d = &abi->descriptors[i];
+      CHECK(d->heap_index < MODEL_HEAP);
+      k->slot[d->heap_index] = d->texture_slot;
+      k->sampler[d->heap_index] = d->sampler_slot == UINT32_MAX ? d->sampler_state : k->bound;
+   }
+   /* As the engine specializes a dispatch to the sampler it binds. */
+   struct piano_direct_spec specs[16];
+   struct piano_direct_air_abi specialized = *abi;
+   CHECK(abi->spec_count <= ARRAY_SIZE(specs));
+   for (size_t i = 0; i < abi->spec_count; ++i) {
+      specs[i] = abi->specs[i];
+      if (specs[i].kind == PIANO_DIRECT_SPEC_SAMPLER_STATE)
+         specs[i].value = k->bound & specs[i].mask;
+   }
+   specialized.specs = specs;
+   struct piano_direct_shader shader;
+   const char *error = NULL;
+   if (piano_direct_compile_grid_partition(PIANO_GPU_CHIP_ID, 0x1fffffffff000ull, words, count, entry, &specialized, k->isam,
+                                           PIANO_GRID_WHOLE, &shader, &error)) {
+      fprintf(stderr, "%s: %s\n", entry, error);
+      return -1;
+   }
+   k->subgroup = shader.subgroup_size;
+   k->views = shader.isam_bindings;
+   free(shader.binary);
+   return 0;
+}
+
+static struct kernel
+build(const char *path, const char *entry, const uint32_t local[3], uint32_t isam, uint32_t bound,
+      const struct piano_direct_function_constant *constants, size_t constant_count)
+{
+   struct kernel k = {.isam = isam, .bound = bound};
+   FILE *file = fopen(path, "rb");
+   CHECK(file && !fseek(file, 0, SEEK_END));
+   const long size = ftell(file);
+   uint8_t *bytes = malloc(size);
+   char error[1024] = "";
+   rewind(file);
+   CHECK(size > 0 && bytes && fread(bytes, 1, size, file) == (size_t)size);
+   fclose(file);
+   if (piano_direct_translate_linked_air(bytes, size, entry, local, false, constants, constant_count, NULL, 0,
+                                         piano_direct_compute_capabilities(PIANO_GPU_CHIP_ID), compile_kernel, &k,
+                                         error, sizeof(error))) {
+      fprintf(stderr, "%s: %s\n", entry, error);
+      exit(1);
+   }
+   free(bytes);
+   CHECK(received);
+   return k;
+}
+
+/* W-223, fault 1. Four biases of four halves in a buffer of just their 32
+ * bytes: each thread reads its own eight bytes, the last ones included. With
+ * `wide` the same load reads four biases of four floats. */
+static unsigned
+merged_bias(const char *path)
+{
+   static struct model m;
+   const uint32_t local[3] = {4, 1, 1};
+   unsigned wrong = 0;
+   for (unsigned run = 0; run < 4; ++run) {
+      const uint8_t wide = run & 1;
+      const struct piano_direct_function_constant constant = {
+         .index = 0, .metal_data_type = METAL_BOOL, .bytes = &wide, .length = 1,
+      };
+      const struct kernel k = build(path, "merged_bias", local, run & 2 ? UINT32_MAX : 0, 0, &constant, 1);
+      uint16_t half_bias[16];
+      float float_bias[16], out[4][4];
+      for (unsigned i = 0; i < 16; ++i)
+         half_bias[i] = _mesa_float_to_half(float_bias[i] = 1.0f + i);
+      memset(out, 0xff, sizeof(out));
+      model_begin(&m, received, k.subgroup, k.views);
+      if (wide)
+         model_buffer(&m, 28, float_bias, sizeof(float_bias));
+      else
+         model_buffer(&m, 28, half_bias, sizeof(half_bias));
+      model_buffer(&m, 0, out, sizeof(out));
+      model_group(&m, 0, 0, 0);
+      model_end(&m);
+      for (unsigned i = 0; i < 4; ++i)
+         for (unsigned c = 0; c < 4; ++c) {
+            const float want = 1.0f + 4 * i + c;
+            if (out[i][c] == want)
+               continue;
+            fprintf(stderr, "merged-bias: %s, %s: bias %u lane %u is %g, not %g\n", wide ? "float4" : "half4",
+                    run & 2 ? "buffer view" : "global load", i, c, out[i][c], want);
+            wrong++;
+         }
+   }
+   return wrong;
+}
+
+/* W-223, fault 2. Every column and row of an image whose texels hold their own
+ * position, and two texels past each edge, which read zero, or the edge's texel
+ * where a bound sampler clamps to it. Under the word of a linear sampler the
+ * coordinate must stay on the texel's edge, whose two sides that filter weighs:
+ * the model, which samples nearest, then reads the texel before wherever the
+ * reciprocal falls short. An integer texture is not filtered under that word. */
+static unsigned
+pixel_reads(const char *path)
+{
+   static const unsigned sizes[][2] = {{2016, 4}, {4, 1512}, {76, 56}};
+   static struct model m;
+   const uint32_t local[3] = {4, 4, 1};
+   unsigned wrong = 0;
+   enum { PIXEL = 1, LINEAR = 6, ZERO_S = 4 << 5, ZERO_T = 4 << 8 }; /* sampler_word() */
+   static const struct {
+      const char *name;
+      uint32_t bound;
+   } entries[] = {
+      {"pixel_reads"},
+      {"pixel_reads_offset"},
+      {"pixel_reads_bound", PIXEL},
+      {"pixel_reads_bound", PIXEL | ZERO_S | ZERO_T},
+      {"pixel_reads_bound", PIXEL | LINEAR},
+      {"pixel_reads_integer", PIXEL | LINEAR},
+   };
+   for (unsigned entry = 0; entry < ARRAY_SIZE(entries); ++entry) {
+      const char *const name = entries[entry].name;
+      const bool edge = entries[entry].bound && !(entries[entry].bound & ZERO_S);
+      const bool linear = entries[entry].bound & LINEAR && strcmp(name, "pixel_reads_integer");
+      const struct kernel k = build(path, name, local, UINT32_MAX, entries[entry].bound, NULL, 0);
+      for (unsigned run = 0; run < 3 * ARRAY_SIZE(sizes); ++run) {
+         const unsigned w = sizes[run / 3][0], h = sizes[run / 3][1];
+         const int ulps = (int)(run % 3) - 1;
+         struct model_texture in = {.width = w, .height = h, .layers = 1};
+         struct model_texture out = {.width = w + 4, .height = h + 4, .layers = 1};
+         int16_t origin[2] = {-2, -2};
+         unsigned bad = 0;
+         in.texel = calloc(w * h, 4 * sizeof(float));
+         out.texel = malloc((size_t)out.width * out.height * 4 * sizeof(float));
+         CHECK(in.texel && out.texel);
+         for (unsigned i = 0; i < w * h; ++i) {
+            in.texel[4 * i] = i % w;
+            in.texel[4 * i + 1] = i / w;
+            in.texel[4 * i + 2] = in.texel[4 * i + 3] = 1.0f;
+         }
+         for (unsigned i = 0; i < 4 * out.width * out.height; ++i)
+            out.texel[i] = -1.0f;
+         model_begin(&m, received, k.subgroup, k.views);
+         m.ulps = ulps;
+         model_buffer(&m, 30, origin, sizeof(origin));
+         for (unsigned i = 0; i < MODEL_HEAP; ++i) {
+            if (k.slot[i] == SOURCE) {
+               in.sampler = k.sampler[i] & ~LINEAR;
+               m.heap[i] = &in;
+            } else if (k.slot[i] == 0) {
+               m.heap[i] = &out;
+            }
+         }
+         for (unsigned y = 0; y < out.height; y += 4)
+            for (unsigned x = 0; x < out.width; x += 4)
+               model_group(&m, x / 4, y / 4, 0);
+         model_end(&m);
+         for (unsigned i = 0; i < out.width * out.height; ++i) {
+            int x = (int)(i % out.width) - 2, y = (int)(i / out.width) - 2;
+            if (edge)
+               x = CLAMP(x, 0, (int)w - 1), y = CLAMP(y, 0, (int)h - 1);
+            const bool inside = x >= 0 && y >= 0 && x < (int)w && y < (int)h;
+            const float *t = &out.texel[4 * i];
+            if (t[0] == (inside ? x : 0) && t[1] == (inside ? y : 0) && t[2] == inside && t[3] == inside)
+               continue;
+            if (!bad++ && !linear)
+               fprintf(stderr, "%s: %u x %u, reciprocal %+d ulp: texel %d, %d reads %g, %g, %g\n", name, w, h, ulps, x,
+                       y, t[0], t[1], t[2]);
+         }
+         if (linear) {
+            bad = ulps < 0 && !bad;
+            if (bad)
+               fprintf(stderr, "%s: %u x %u: a linear sampler's coordinate was moved\n", name, w, h);
+         } else if (bad) {
+            fprintf(stderr, "%s: %u x %u, reciprocal %+d ulp: %u texels wrong\n", name, w, h, ulps, bad);
+         }
+         wrong += bad;
+         free(in.texel);
+         free(out.texel);
+      }
+   }
+   return wrong;
+}
+
+int
+main(int argc, char **argv)
+{
+   CHECK(argc == 3);
+   glsl_type_singleton_init_or_ref();
+   const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) : pixel_reads(argv[2]);
+   ralloc_free(received);
+   glsl_type_singleton_decref();
+   printf("%s: %u wrong\n", argv[1], wrong);
+   return wrong != 0;
+}
