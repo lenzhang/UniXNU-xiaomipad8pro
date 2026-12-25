@@ -320,13 +320,14 @@ void upload_join(std::span<const uint8_t>)
         require(mode == M::ubwc ? page[2] >= 32 - 32 / 4 - page[0] : !page[2], name + ": three of four uploads wait for the one before");
         run.check(run.atlas, name + ": the page's rows");
 
-        // Beside each other in one block, and a copy that reaches into a block two copies back.
+        // Along a row, blocks of 16 texels: 14 waits for the copy to 0, two before it; 50 does not, since that wait covered 48; 31 to
+        // 32 waits for 16 to 27, and 34 for 31.
         queue_use(run.atlas);
         d = counted([&] {
-            for (const auto& [x, width] : std::array<std::pair<uint32_t, uint32_t>, 6>{{{0, 2}, {14, 2}, {40, 2}, {16, 12}, {31, 2}, {34, 2}}})
+            for (const auto& [x, width] : std::array<std::pair<uint32_t, uint32_t>, 8>{{{48, 2}, {0, 2}, {40, 2}, {14, 2}, {50, 2}, {16, 12}, {31, 2}, {34, 2}}})
                 run.upload(run.atlas, {.x = x, .y = 9, .width = width, .height = 1});
         });
-        require(d.uploads_joined == 5 && streams("one row")[2] == (mode == M::ubwc ? 3 : 0), name + ": which copies of a row are ordered");
+        require(d.uploads_joined == 7 && streams("one row")[2] == (mode == M::ubwc ? 3 : 0), name + ": which copies of a row are ordered");
         run.check(run.atlas, name + ": copies along a row");
 
         // An upload over a queued one runs after it.
