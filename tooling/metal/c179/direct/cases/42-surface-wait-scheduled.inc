@@ -714,7 +714,7 @@ static void dm197(id<MTLDevice> device, char** argv)
     if (argv[5] && std::string_view(argv[5]).ends_with("+real")) {
         // A kernel from before W-220 cannot tell a display surface: every frame waits, and it is asked once.
         symbol<decltype(&piano_phase3_host_knows_shown_surfaces)>("piano_phase3_host_knows_shown_surfaces")(false);
-        dm42Fixture::swapped(screen.surface);
+        dm42Fixture::turnedOver(screen.surface);
         for (unsigned i = 0; i < 3; ++i) {
             auto frame = [queue commandBuffer];
             draw(frame, screenTarget);
@@ -725,32 +725,46 @@ static void dm197(id<MTLDevice> device, char** argv)
         return;
     }
 
-    // Pictures for another reader: a fresh surface, drawn, then read as soon as the submit returned.
-    for (unsigned i = 0; i < 2; ++i) {
-        const PixelSurface capture(kSize, kSize, false);
-        auto target = dm42Fixture::wrapSurface(device, capture.surface, kSize, kSize);
+    using dm42Fixture::swapped;
+    const auto endScanout = symbol<decltype(&piano_phase3_host_end_scanout)>("piano_phase3_host_end_scanout");
+    const auto foreignWrite = symbol<decltype(&piano_phase3_host_foreign_write)>("piano_phase3_host_foreign_write");
+    const auto clear = [&](const PixelSurface& surface) {
+        IOSurfaceLock(surface.surface, 0, nullptr);
+        std::memset(IOSurfaceGetBaseAddress(surface.surface), 0, IOSurfaceGetAllocSize(surface.surface));
+        IOSurfaceUnlock(surface.surface, 0, nullptr);
+    };
+    // A frame of the desktop: drawn into a surface, handed over, swapped.
+    const auto desktop = [&](const char* what, const PixelSurface& surface, id<MTLTexture> target, bool hold) {
         auto frame = [queue commandBuffer];
-        if (i == 0)
-            fill(frame, target);
-        else {
-            draw(frame, target);
-            fill(frame, target);
-        }
-        expect(i ? "capture, render and blit" : "capture, blit",
-               submitWithStoppedWorker(device, @[], frame, capture.surface), false, 1);
+        draw(frame, target);
+        expect(what, submitWithStoppedWorker(device, @[], frame, nullptr), hold, 1);
+        swapped(surface.surface);
+    };
+    // A picture for another reader, who reads it the moment the submit returned.
+    const auto picture = [&](const char* what, const PixelSurface& surface, id<MTLTexture> target, unsigned shownRequests = 1) {
+        clear(surface);
+        auto frame = [queue commandBuffer];
+        fill(frame, target);
+        expect(what, submitWithStoppedWorker(device, @[], frame, surface.surface), false, shownRequests);
+    };
+
+    for (unsigned i = 0; i < 2; ++i) {
+        const PixelSurface fresh(kSize, kSize, false);
+        auto target = dm42Fixture::wrapSurface(device, fresh.surface, kSize, kSize);
+        picture("picture in a new surface", fresh, target);
     }
-    // A display surface: its first frame waits (no swap has shown it), every later one takes its hold and asks nothing.
-    {
-        auto first = [queue commandBuffer];
-        draw(first, screenTarget);
-        expect("display, not shown yet", submitWithStoppedWorker(device, @[], first, nullptr), false, 1);
-        dm42Fixture::swapped(screen.surface);
-        for (unsigned i = 0; i < 2; ++i) {
-            auto frame = [queue commandBuffer];
-            draw(frame, screenTarget);
-            expect(i ? "display, later" : "display, shown", submitWithStoppedWorker(device, @[], frame, nullptr), true, i == 0);
-        }
+    // The desktop turns over two surfaces: the first frame into each waits, no swap has shown it; every later one has its hold.
+    desktop("first frame into A", screen, screenTarget, false);
+    desktop("first frame into B", second, secondTarget, false);
+    for (unsigned i = 0; i < 4; ++i)
+        desktop(i % 2 ? "frame into B" : "frame into A", i % 2 ? second : screen, i % 2 ? secondTarget : screenTarget, true);
+    // Weather's desktop (measured): three flushes a frame and one swap.
+    for (unsigned i = 0; i < 3; ++i) {
+        auto flush = [queue commandBuffer];
+        draw(flush, screenTarget);
+        expect("one of three flushes", submitWithStoppedWorker(device, @[], flush, nullptr), true, 1);
     }
+    swapped(screen.surface);
     // No IOSurface written at all: nobody else can read it, so the hold stays.
     {
         auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -764,54 +778,154 @@ static void dm197(id<MTLDevice> device, char** argv)
     }
     const PixelSurface capture(kSize, kSize, false);
     auto captureTarget = dm42Fixture::wrapSurface(device, capture.surface, kSize, kSize);
-    const auto clear = [&] {
-        IOSurfaceLock(capture.surface, 0, nullptr);
-        std::memset(IOSurfaceGetBaseAddress(capture.surface), 0, IOSurfaceGetAllocSize(capture.surface));
-        IOSurfaceUnlock(capture.surface, 0, nullptr);
-    };
-    // One buffer writes the display surface and the picture, in either order.
+    // One buffer writes the display's surface and the picture, in either order. (A is on the screen.)
     for (bool captureFirst : {false, true}) {
-        clear();
+        clear(capture);
         auto frame = [queue commandBuffer];
         if (captureFirst)
             fill(frame, captureTarget);
-        draw(frame, screenTarget);
+        draw(frame, secondTarget);
         if (!captureFirst)
             fill(frame, captureTarget);
         expect(captureFirst ? "mixed, picture first" : "mixed, picture last",
-               submitWithStoppedWorker(device, @[], frame, capture.surface), false, 1);
+               submitWithStoppedWorker(device, @[], frame, capture.surface), false, 2);
     }
-    // The picture is drawn by an earlier buffer of the queue, the last one touches the display surface alone.
+    // An earlier buffer draws the picture, the last one touches the display's surface alone: on the same queue, and on another one.
+    auto otherQueue = [device newCommandQueue];
+    for (id<MTLCommandQueue> writer in @[queue, otherQueue]) {
+        clear(capture);
+        auto drawn = [writer commandBuffer], last = [queue commandBuffer];
+        fill(drawn, captureTarget);
+        draw(last, secondTarget);
+        expect(writer == queue ? "picture in an earlier buffer" : "picture in a buffer of another queue",
+               submitWithStoppedWorker(device, @[drawn], last, capture.surface), false, 2);
+    }
+    // Another queue has two of them, and starts the second one only once the first is complete.
     {
-        clear();
-        auto picture = [queue commandBuffer];
-        fill(picture, captureTarget);
-        auto last = [queue commandBuffer];
-        draw(last, screenTarget);
-        expect("picture in an earlier buffer", submitWithStoppedWorker(device, @[picture], last, capture.surface), false, 1);
-        // That buffer is in the ring now: the next display frame has its hold again.
-        auto next = [queue commandBuffer];
-        draw(next, screenTarget);
-        expect("display, after the picture", submitWithStoppedWorker(device, @[], next, nullptr), true, 0);
+        clear(capture);
+        auto begin = [otherQueue commandBuffer], finish = [otherQueue commandBuffer], last = [queue commandBuffer];
+        draw(begin, captureTarget);
+        fill(finish, captureTarget);
+        draw(last, secondTarget);
+        expect("picture in two buffers of another queue", submitWithStoppedWorker(device, @[begin, finish], last, capture.surface),
+               false, 2);
     }
     // Two earlier buffers write the picture and only the first is in the ring.
     {
-        clear();
+        clear(capture);
         auto begin = [queue commandBuffer], finish = [queue commandBuffer], last = [queue commandBuffer];
         draw(begin, captureTarget);
         fill(finish, captureTarget);
-        draw(last, screenTarget);
-        expect("picture in two buffers", submitWithStoppedWorker(device, @[finish], last, capture.surface, begin), false, 1);
+        draw(last, secondTarget);
+        expect("picture in two buffers", submitWithStoppedWorker(device, @[finish], last, capture.surface, begin), false, 2);
     }
-    // Two display surfaces in one frame (the desktop and the cursor's layer).
+    // Those buffers are in the ring now: the next frame has its hold again.
+    desktop("frame after the pictures", second, secondTarget, true);
+    // A buffer of another queue that waits for an event nobody has signalled is not waited for.
     {
-        dm42Fixture::swapped(second.surface);
+        auto event = [device newSharedEvent];
+        auto parked = [otherQueue commandBuffer], last = [queue commandBuffer];
+        [parked encodeWaitForEvent:event value:1];
+        fill(parked, captureTarget);
+        [parked commit];
+        draw(last, screenTarget);
+        __block BOOL accepted = NO;
+        withinTwoSeconds(^{ accepted = submitToFIFO(last); });
+        require(accepted && parked.status < MTLCommandBufferStatusCompleted, "dm197 a parked writer does not stop the submit");
+        event.signaledValue = 1;
+        withinTwoSeconds(^{
+            [parked waitUntilCompleted];
+            [last waitUntilCompleted];
+        });
+        swapped(screen.surface);
+    }
+    // Two frames before the worker issues either. The second asks for its own surface alone: the first one's hold covers the first.
+    const PixelSurface third(kSize, kSize, false);
+    auto thirdTarget = dm42Fixture::wrapSurface(device, third.surface, kSize, kSize);
+    desktop("first frame into C", third, thirdTarget, false);
+    swapped(second.surface);
+    swapped(screen.surface);
+    swapped(third.surface);
+    {
+        auto one = [queue commandBuffer], two = [queue commandBuffer];
+        draw(one, secondTarget);
+        draw(two, screenTarget);
+        auto holdStats = symbol<decltype(&piano_phase3_host_display_hold_stats)>("piano_phase3_host_display_hold_stats");
+        auto shownRequests = symbol<decltype(&piano_phase3_host_shown_surface_requests)>("piano_phase3_host_shown_surface_requests");
+        DirectHostDisplayHolds before{}, after{};
+        holdStats(&before);
+        const unsigned asked = shownRequests();
+        const auto pause = std::make_shared<HostEncodeGate>();
+        auto holder = pauseHostEncodeWorker(device, *pause);
+        auto returned = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            submitToFIFO(one);
+            submitToFIFO(two);
+            dispatch_semaphore_signal(returned);
+        });
+        const bool early = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC)) == 0;
+        holdStats(&after);
+        const unsigned requests = shownRequests() - asked;
+        dispatch_semaphore_signal(pause->release);
+        withinTwoSeconds(^{
+            [holder waitUntilCompleted];
+            [one waitUntilCompleted];
+            [two waitUntilCompleted];
+        });
+        const bool ok = early && after.taken - before.taken == 2 && requests == 2;
+        std::printf("dm197 two frames in flight: returned_early=%d holds=%llu shown_requests=%u%s\n", early,
+                    (unsigned long long)(after.taken - before.taken), requests, ok ? "" : " WRONG");
+        failures += !ok;
+        swapped(second.surface);
+        swapped(screen.surface);
+    }
+
+    // A surface that was on the display becomes the target of a picture. It is still imported, and it is not the display's now.
+    picture("picture in the surface on the screen", screen, screenTarget);
+    // C is off the screen and written, B has had its turn since: what is drawn into C now is not the next frame.
+    {
+        auto drawn = [queue commandBuffer];
+        fill(drawn, thirdTarget);
+        [drawn commit];
+        withinTwoSeconds(^{ [drawn waitUntilCompleted]; });
+        desktop("frame into B, C written before", second, secondTarget, true);
+        picture("picture in a surface written before", third, thirdTarget);
+    }
+    // Another process wrote A while it was off the screen.
+    foreignWrite(IOSurfaceGetID(screen.surface));
+    picture("picture in a surface another process wrote", screen, screenTarget);
+    // The desktop goes on without C.
+    for (unsigned i = 0; i < 5; ++i) {
+        swapped(screen.surface);
+        swapped(second.surface);
+    }
+    picture("picture in a surface that left the rotation", third, thirdTarget);
+    desktop("frame into A", screen, screenTarget, true);
+    // A mode change, or the display went off and on: each surface waits for its first swap again.
+    endScanout(0);
+    picture("picture after a mode change or a wake", second, secondTarget);
+    desktop("first frame into A after it", screen, screenTarget, false);
+    desktop("first frame into B after it", second, secondTarget, false);
+    desktop("frame into A after it", screen, screenTarget, true);
+    // The desktop moves to a new pair of surfaces: the old ones are not the display's from its first swap on.
+    {
+        const PixelSurface newer(kSize, kSize, false);
+        auto newerTarget = dm42Fixture::wrapSurface(device, newer.surface, kSize, kSize);
+        desktop("first frame into a new pool", newer, newerTarget, false);
+        picture("picture in a surface of the old pool", second, secondTarget);
+        swapped(third.surface);
+        desktop("frame into the new pool", newer, newerTarget, true);
+    }
+    // The desktop and the cursor's layer in one frame.
+    dm42Fixture::turnedOver(screen.surface);
+    dm42Fixture::turnedOver(second.surface, 1);
+    {
         auto frame = [queue commandBuffer];
         draw(frame, screenTarget);
         draw(frame, secondTarget);
-        expect("two display surfaces", submitWithStoppedWorker(device, @[], frame, nullptr), true, 1);
+        expect("desktop and cursor", submitWithStoppedWorker(device, @[], frame, nullptr), true, 2);
     }
-    // The mark ends with the import: the same IOSurface, let go and imported again, is asked for again.
+    // The state ends with the import: the same IOSurface, let go and imported again, starts from nothing.
     {
         const auto hostStats = symbol<void (*)(DirectHostStats*)>("piano_phase3_host_stats");
         DirectHostStats before{};
@@ -821,7 +935,7 @@ static void dm197(id<MTLDevice> device, char** argv)
             @autoreleasepool {
                 auto target = dm42Fixture::wrapSurface(device, again.surface, kSize, kSize);
                 if (i == 0)
-                    dm42Fixture::swapped(again.surface);
+                    dm42Fixture::turnedOver(again.surface);
                 @autoreleasepool {
                     auto frame = [queue commandBuffer];
                     draw(frame, target);
@@ -842,7 +956,7 @@ static void dm197(id<MTLDevice> device, char** argv)
     // A process that is not WindowServer: one privileged request in its life, whichever it is, and every submit waits.
     refuseHolds(kIOReturnNotPrivileged);
     for (unsigned i = 0; i < 3; ++i) {
-        clear();
+        clear(capture);
         auto frame = [queue commandBuffer];
         fill(frame, captureTarget);
         const auto got = submitWithStoppedWorker(device, @[], frame, capture.surface);
@@ -850,7 +964,7 @@ static void dm197(id<MTLDevice> device, char** argv)
         failures += got.holdRequests != 0;
     }
     refuseHolds(kIOReturnSuccess);
-    require(failures == 0, "dm197 a hold only for display surfaces, a wait for every other surface");
+    require(failures == 0, "dm197 a hold only for what the display reads next, a wait for every other surface");
     puts("dm-197: a picture for another reader waits for its submission, display frames keep their hold");
 }
 
