@@ -789,7 +789,7 @@ struct HeavyReplay {
   CHECK(cal.peakSettled <= kTrip + 30);
 }
 
-// 3j. The same load at the 105 C trip of the cool state (Envelope.h JunctionEnvelope), then the 105 -> 95 C transition: a condition
+// 3j. The same load at the 105 C trip (Envelope.h JunctionEnvelope), then the 105 -> 95 C transition: a condition
 // leaves with the die at 105 C. The backstop (trip + 5 C on any trend) takes one level per 5 ms poll until the die is under 100 C,
 // and the ladder holds until it is under 95 C. Against the same replay with the 95 C trip throughout, from the transition:
 //   dip         until the 100 ms mean clock is back within 3 % of that replay's at the same moment, and the lowest such ratio;

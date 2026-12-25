@@ -890,8 +890,6 @@ struct CoolPass {
       {"power: weak charger (ac-weak)", [](CoolPass &p) { p.strong = false; }, true},
       {"mode: not High Power", [](CoolPass &p) { p.highPower = false; }, false},
       {"mode: Low Power", [](CoolPass &p) { p.lowPower = true; p.highPower = false; }, false},
-      {"skin: 40.5 C", [](CoolPass &p) { p.skin.milliC = 40500; }, false},
-      {"skin: missing or stale", [](CoolPass &p) { p.skin = {}; }, false},
       {"battery: 45.0 C", [](CoolPass &p) { p.battMilli = 45000; }, false},
       {"battery: missing or stale", [](CoolPass &p) { p.battValid = false; }, false},
       {"battery: 45.0 C, guard switch 0", [](CoolPass &p) { p.battMilli = 45000; p.guardOn = false; }, false},
@@ -910,13 +908,13 @@ struct CoolPass {
       CHECK(sensorHot(zone, t) == 950 && sensorRelease(zone, t) == (c.recovery ? 920 : 870));   // as before the 105 C state
       for (unsigned i = 0; i < 10; ++i) CHECK(!p.at105());
       p.source = PowerSource::external, p.strong = p.highPower = p.guardOn = p.battValid = true, p.lowPower = false;
-      p.skin = {true, 35000, kSkinMask}, p.battMilli = 35000;
+      p.battMilli = 35000;
       CHECK(p.at105());
       if (failures != before) std::printf("  cool trip: %s\n", c.name);
     }
   // Each edge, and the battery's 45 / 43 C hysteresis.
   CoolPass p;
-  p.skin.milliC = 40499, p.battMilli = 44999;
+  p.battMilli = 44999;
   CHECK(p.at105());
   p.battMilli = 45000;
   CHECK(!p.at105());
@@ -933,9 +931,9 @@ struct CoolPass {
   CoolPass p;
   p.fresh = false;
   for (unsigned i = 0; i < 10; ++i) CHECK(!p.at105() && p.envelope.needsPower());
-  p.skin.milliC = 40500;
+  p.battMilli = 45000;
   CHECK(!p.at105() && !p.envelope.needsPower());
-  p.skin.milliC = 35000, p.source = PowerSource::battery;
+  p.battMilli = 35000, p.source = PowerSource::battery;
   CHECK(!p.at105() && !p.envelope.needsPower());
   p.source = PowerSource::external, p.fresh = true;
   CHECK(p.at105() && !p.envelope.needsPower());
@@ -965,38 +963,42 @@ struct CoolPass {
   }
 }
 
-// Skin noise of +-0.3 C around 40.5 C, one reading per 5 s ADC round and a pass every 5 ms: one leave at most. The latch touches the
-// trip alone.
-[[gnu::noinline]] static void testCoolTripSkinNoise()
+// The skin has no part in the 105 C state: warm, missing or stale it neither keeps it closed nor ends it; the battery does. It decides
+// cool recovery as before, and with it the release of the 95 C trip.
+[[gnu::noinline]] static void testCoolTripIgnoresSkin()
 {
-  for (uint32_t seed = 1; seed <= 200; ++seed) {
+  const Skin skins[] = {{true, 39000, kSkinMask}, {true, 41000, kSkinMask}, {true, 46000, kSkinMask}, {}, {false, 39000, kSkinMask}};
+  const Sensor &zone = kMap[1].sensors[kMap[1].cpuFirst];
+  for (const Skin &skin : skins) {
+    const int before = failures;
+    const bool cool = skin.valid && skin.milliC < 40500;
     CoolPass p;
-    p.skin.milliC = 40000;
-    CHECK(p.at105());
-    uint32_t lcg = seed * 2654435761u;
-    unsigned leaves = 0, enters = 0;
-    bool was = true;
-    for (unsigned round = 0; round < 200; ++round) {
-      lcg = lcg * 1664525u + 1013904223u;
-      p.skin.milliC = 40200 + int32_t((lcg >> 12) % 601u);
-      for (unsigned i = 0; i < 4; ++i) {
-        const ClusterTrips t = p.pass();
-        const bool now = t.hotDeci == 1050;
-        leaves += was && !now, enters += !was && now;
-        was = now;
-        CHECK(t.coolRecovery == (p.skin.milliC < 40500));
-        if (!now) CHECK(t.hotDeci == 950 && sensorRelease(kMap[0].sensors[1], t) == (t.coolRecovery ? 920 : 870));
-      }
+    p.skin = skin;
+    for (unsigned i = 0; i < 100; ++i) {             // entered with this skin, and held
+      const ClusterTrips t = p.pass();
+      CHECK(t.hotDeci == 1050 && t.releaseDeci == 970 && t.coolRecovery == cool && sensorRelease(zone, t) == 970);
     }
-    CHECK(leaves == 1 && enters == 0 && !was);
-    p.skin.milliC = 39500;
-    CHECK(!p.at105());
-    p.skin = {};                       // a lost reading does not open the latch
-    CHECK(!p.at105());
-    p.skin = {true, 39500, kSkinMask};
-    CHECK(!p.at105());
-    p.skin.milliC = 39499;
+    for (const Skin &next : skins) {                 // every change to another one, and back
+      p.skin = next;
+      CHECK(p.at105());
+      p.skin = skin;
+      CHECK(p.at105());
+    }
+    p.battMilli = 44999;
     CHECK(p.at105());
+    p.battMilli = 45000;                             // the next pass, and closed down to 43.0 C
+    const ClusterTrips warm = p.pass();
+    CHECK(warm.hotDeci == 950 && !warm.coolRecovery && sensorRelease(zone, warm) == 870);
+    for (const int32_t milli : {44000, 43000, 44999, 43000}) {
+      p.battMilli = milli;
+      CHECK(!p.at105());
+    }
+    p.battMilli = 42999;
+    CHECK(p.at105());
+    p.strong = false;                                // the 95 C trip keeps the skin test
+    const ClusterTrips ordinary = p.pass();
+    CHECK(ordinary.hotDeci == 950 && ordinary.coolRecovery == cool && sensorRelease(zone, ordinary) == (cool ? 920 : 870));
+    if (failures != before) std::printf("  cool trip: skin %d.%d C, valid %d\n", skin.milliC / 1000, skin.milliC / 100 % 10, skin.valid);
   }
 }
 
@@ -1019,10 +1021,11 @@ struct CoolPass {
                 guard.update(battery >= 0, battery);
                 JunctionEnvelope e;
                 const ClusterTrips t = e.update({}, hotC, fullOpp, 0, {source, state, fresh, high, skin, guard});
-                const bool allowed = fresh && state == PowerState::acStrong && source == PowerSource::external && high && skin.valid &&
-                    skin.milliC < 40500 && battery >= 0 && battery < 45000;
+                const bool allowed = fresh && state == PowerState::acStrong && source == PowerSource::external && high &&
+                    battery >= 0 && battery < 45000;
                 const int32_t most = allowed ? 1050 : 950;
                 CHECK(t.hotDeci > 0 && t.hotDeci <= most);
+                CHECK(t.coolRecovery == (high && skin.valid && skin.milliC < 40500 && battery >= 0 && battery < 45000));
                 CHECK(t.hotDeci == (hotC && hotC < uint32_t(most / 10) ? int32_t(hotC) * 10 : most));
                 for (unsigned c = 0; c < 2; ++c)
                   for (unsigned s = kMap[c].cpuFirst; s <= kMap[c].cpuLast; ++s) {
@@ -1032,7 +1035,7 @@ struct CoolPass {
                 above95 += t.hotDeci > 950;
                 ++runs;
               }
-  CHECK(above95 == 11u * 2u * 2u * 2u);   // ten asked values above 95 C and "no value"; two skins, two batteries, full OPP or not
+  CHECK(above95 == 11u * 4u * 2u * 2u);   // ten asked values above 95 C and "no value"; every skin, two batteries, full OPP or not
   std::printf("envelope: cool trip %u input sets, %u of them above 95 C\n", runs, above95);
 }
 
@@ -1041,7 +1044,7 @@ int main()
   testCoolTripConditions();
   testCoolTripFreshness();
   testCoolTripRelease();
-  testCoolTripSkinNoise();
+  testCoolTripIgnoresSkin();
   testCoolTripInvariants();
   testShape();
   testRisingAgainstComfort();

@@ -4,7 +4,7 @@
 // tests/envelope_host.cpp. Three limits, each one only ever lowering a ceiling:
 //
 //   1. the SoC junction: step down at the configured passive trip: 95 C, and 105 C only on strong external power in High Power with
-//      a cool skin and battery (JunctionEnvelope below). High Power with cool skin and battery also recovers sooner at 95 C.
+//      a battery under 45 C (JunctionEnvelope below). High Power with cool skin and battery also recovers sooner at 95 C.
 //   2. the skin's touch safety (machdep.piano_cpufreq_skin_policy, root 0/1; boot default piano-cpufreq-skin-policy, 1): 1 = the curve
 //      below as the limiting skin curve in every Energy Mode, instead of the stock comfort scenes (Perf.h SceneCaps: normal steps
 //      from 37 C, nolimits at 51 C); 0 = those scenes exactly as before;
@@ -105,10 +105,9 @@ inline bool allowTopRetry(PerfMaxOptions options, bool lease, PowerSource measur
 // The CPU die trip. kOrdinaryJunctionC is stock's: the stock DT binds each cluster's cpufreq cooling device to its cpu-*-* zones at
 // 95 C with 8 C hysteresis (step_wise, 4 ms passive polling; android-ref root/rootcap/05-live.dtb). kMaxJunctionC, the highest value a
 // row, boot argument or sysctl can ask for, is the passive trip of the mainline board table (Tsens.h). Owner 2026-12-25: up to 105 C
-// while the skin is under 40.5 C and the battery under 45 C. JunctionEnvelope grants anything above 95 C in that state only, whatever
-// asked for it.
+// while the battery is under 45 C, whatever the skin reads (limit 2 above keeps the touch safety). JunctionEnvelope grants anything
+// above 95 C in that state only, whatever asked for it.
 constexpr int kMinJunctionC = 85, kMaxJunctionC = 105, kOrdinaryJunctionC = 95;
-constexpr int32_t kCoolTripReentryMilli = 39500;       // after the skin ended the 105 C state: again only under this
 constexpr uint64_t kCoolTripSourceNs = 1000000000ull;  // the power source is measured this often while the 105 C state holds
 
 inline int cpuHotWriteError(bool root, int hotC)
@@ -123,7 +122,7 @@ inline ClusterTrips junctionEnvelope(ClusterTrips trips, bool highPowerEnvelope,
   return trips;
 }
 
-// The ceiling in force for a configured one: never above 95 C outside the cool state, nor above 105 C in it. 0 (no value) is the
+// The ceiling in force for a configured one: never above 95 C outside the 105 C state, nor above 105 C in it. 0 (no value) is the
 // ceiling itself, never a zone's own 105 / 118 C passive trip.
 inline uint32_t junctionCeilingC(uint32_t hotC, bool coolState)
 {
@@ -186,24 +185,21 @@ struct JunctionInputs {
   PowerState state;
   bool powerFresh;            // what `measured` and `state` stand on was read on this pass or under kCoolTripSourceNs ago
   bool highPower;             // High Power under the safety envelope with the full table
-  const Skin &skin;           // the virtual blend; invalid once stale
+  const Skin &skin;           // the virtual blend, invalid once stale: for cool recovery only, the trip does not look at it
   const BatteryGuard &battery;
 };
 
 // The CPU junction trips in force, one decision per pass. The 105 C state needs measured external power in ac-strong (the first
-// column of the hot row), and the cool-recovery test: High Power, a valid skin under 40.5 C, a battery reading under 45 C (43 C once
-// it was reached). Whatever is missing means 95 C on this pass. Entering also needs a fresh power reading: outside the state the
-// source is read every 10 s, and an unplug in between must not be missed. Without one the pass stays at 95 C and needsPower() asks for
-// the read. The skin gate has no hysteresis of its own, so a skin that ended the
-// state keeps it closed until it is under 39.5 C; that latch selects the trip only, not cool recovery.
+// column of the hot row), High Power, and a battery reading under 45 C (43 C once it was reached). Whatever is missing means 95 C on
+// this pass. Entering also needs a fresh power reading: outside the state the source is read every 10 s, and an unplug in between must
+// not be missed. Without one the pass stays at 95 C and needsPower() asks for the read. The skin has no part in it (owner 2026-12-25);
+// it decides cool recovery, which moves the release of a trip up to 95 C only.
 class JunctionEnvelope {
  public:
   ClusterTrips update(const ClusterTrips &configured, uint32_t hotC, bool fullOpp, int32_t fullReleaseDeci, const JunctionInputs &in)
   {
-    if (in.skin.valid && in.skin.milliC < kCoolTripReentryMilli) skinHolds_ = false;
-    else if (coolState_ && in.skin.valid && in.skin.milliC >= kCoolRecoverySkinMilli) skinHolds_ = true;
-    const bool holds = in.measured == PowerSource::external && in.state == PowerState::acStrong && !skinHolds_ &&
-        coolJunctionRecovery(in.highPower, in.skin, in.battery.level());
+    const bool holds = in.measured == PowerSource::external && in.state == PowerState::acStrong && in.highPower &&
+        in.battery.level() == BatteryHeat::normal;
     coolState_ = holds && (coolState_ || in.powerFresh);
     needsPower_ = holds && !coolState_;
     return junctionEnvelope(cpuJunctionTrips(configured, junctionCeilingC(hotC, coolState_), fullOpp, fullReleaseDeci), in.highPower,
@@ -213,7 +209,7 @@ class JunctionEnvelope {
   bool needsPower() const { return needsPower_; }   // only a fresh power reading is missing
 
  private:
-  bool coolState_ = false, skinHolds_ = false, needsPower_ = false;
+  bool coolState_ = false, needsPower_ = false;
 };
 
 // At warm and above both performance floors go away. The pack GPU ladder has a separate ceiling.

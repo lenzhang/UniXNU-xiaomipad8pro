@@ -1817,8 +1817,6 @@ static void testCoolState()
 {
   void (*const leave[])(PianoThermal &) = {
       [](PianoThermal &t) { t.cpuPolicy_.highNow = false; },
-      [](PianoThermal &t) { t.skin_.milliC = 40500; },
-      [](PianoThermal &t) { t.skin_ = {}; },
       [](PianoThermal &) { gBoard.source = PowerSource::battery; },
       [](PianoThermal &) { gBoard.strong = false; },
       [](PianoThermal &) { gBoard.packMilli = 45000; },
@@ -1847,11 +1845,30 @@ static void testCoolState()
       if (!acted && w.thermal->governor_[1].limit() < 15) acted = nowNs();
     };
     w.go(6 * kSec);
-    // The power source, the charger and PianoPower's battery are read once a second; the others are in the next pass.
-    const uint64_t bound = i < 3 ? 6 * kMs : 1006 * kMs;
+    // The power source, the charger and PianoPower's battery are read once a second; the mode is in the next pass.
+    const uint64_t bound = i < 1 ? 6 * kMs : 1006 * kMs;
     CHECK(full && tripped && acted);
     CHECK(tripped - left <= bound && acted - tripped <= 1 * kMs);
     CHECK(gJunctionTripDeci == 950 && w.thermal->governor_[1].limit() == 0);   // 101 C is over the 95 C trip's backstop
+  }
+  // A skin at 46 C or without a reading ends cool recovery alone: 105 C and the top level stay.
+  for (const perf::Skin skin : {perf::Skin{true, 46000, perf::kSkinMask}, perf::Skin{}}) {
+    World w(50);
+    const uint64_t at0 = nowNs() + 3300 * kMs;
+    const unsigned z = kMap[1].cpuFirst;
+    gCpuHotC = 105;
+    unsigned seen = 0, wrong = 0;
+    w.script = [&](uint64_t at) {
+      w.model.ctl[1].temp[z] = 1010;
+      if (at >= at0) w.thermal->skin_ = skin;
+    };
+    w.onPass = [&] {
+      if (w.thermal->junctionTrips_.coolRecovery || nowNs() < at0) return;
+      ++seen;
+      wrong += w.thermal->junctionTrips_.hotDeci != 1050 || w.thermal->governor_[1].limit() != 15;
+    };
+    w.go(6 * kSec);
+    CHECK(seen >= 25 && !wrong && gJunctionTripDeci == 1050);
   }
 }
 
