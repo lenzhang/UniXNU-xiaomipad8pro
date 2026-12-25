@@ -51,8 +51,6 @@ def prepare(source, output, trust):
     if sealed:
         monitor_files.extend(older_agents)
         all_files.extend(older_agents)
-    # The first-login worker and the pre-login rotation are startup jobs of the plan itself (App-cryptex view plists of the
-    # piano-first-login and piano-rotated units, docs/startup-jobs.md): nothing of theirs goes under /Library any more.
     loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
     loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
     companions = stage.DESKTOP_UNITS - {'piano-first-login', 'piano-monitor-app'} | {'piano-power-settings'}
@@ -60,11 +58,8 @@ def prepare(source, output, trust):
     legacy = set(loose.values())
     if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
-    # A loose /Library job of a label the plan runs from the App-cryptex view, or of the Core Image apply agent (no job any more),
-    # is not carried: nothing Piano stays under /Library but the USB recovery shell's job (docs/startup-jobs.md).
-    view_labels = {Path(f['dest']).stem for f in all_files if stage.view_job(f['dest'])} | {'com.unixnu.piano-coreimage-compat'}
-    legacy |= {dest for dest in by_dest if re.fullmatch(r'/Library/Launch(?:Agents|Daemons)/com\.unixnu\.piano-[\w.-]+\.plist', dest)
-               and Path(dest).stem in view_labels}
+    # No startup job of ours is carried in /Library: they are tasks of PianoHelper now (docs/startup-jobs.md).
+    legacy |= {dest for dest in by_dest if stage.OWN_LIBRARY_JOB.fullmatch(dest)}
 
     # Typed rows carry the profile. A generic pad-install app row says only
     # that the file is present, including the default-off Core Image agent.

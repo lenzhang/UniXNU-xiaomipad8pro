@@ -23,13 +23,10 @@ stage = ts.stage
 UNIT = 'piano-airplay-420'
 LABEL = f'com.unixnu.{UNIT}'
 SCRIPT = HERE / f'{UNIT}.sh'
-DAEMON = HERE / f'{LABEL}.plist'
 SCRIPT_DEST = f'/usr/local/libexec/{UNIT}'
-DAEMON_DEST = f'/Library/LaunchDaemons/{DAEMON.name}'
 DOMAIN = '/Library/Preferences/com.apple.airplay'
 FILES = {
     SCRIPT_DEST: (SCRIPT, '0755', 'file', '-'),
-    DAEMON_DEST: (DAEMON, '0644', 'daemon', LABEL),
 }
 DEFAULTS = {
     'receiverSupports444': False,
@@ -43,32 +40,12 @@ def airplay_plan():
     return dict(plan, units=[u for u in plan['units'] if u['name'] == UNIT])
 
 
-def staged_form(dest, source):
-    """What stage installs: the script byte for byte; the daemon with its /bin/sh wrapper named directly (stage.name_script:
-    the script's own #!/bin/sh shebang runs it), the form the BTM manifest audit requires of every shell-wrapper job."""
-    if dest != DAEMON_DEST:
-        return source.read_bytes()
-    job = plistlib.loads(source.read_bytes())
-    return dict(job, ProgramArguments=job['ProgramArguments'][1:])
-
-
 class AirPlay420Tests(unittest.TestCase):
-    def assertStaged(self, dest, source, data):
-        expected = staged_form(dest, source)
-        self.assertEqual(plistlib.loads(data) if isinstance(expected, dict) else data, expected, dest)
-
-    def test_source_daemon_parses_and_runs_once(self):
-        self.assertTrue(DAEMON.is_file() and not DAEMON.is_symlink())
-        job = plistlib.loads(DAEMON.read_bytes())
-        self.assertEqual(job['Label'], LABEL)
-        self.assertEqual(job['ProgramArguments'], ['/bin/sh', SCRIPT_DEST])
-        self.assertNotIn('Program', job, 'a Program key keeps stage from naming the script (BTM manifest audit)')
-        self.assertIs(job['RunAtLoad'], True)
-        self.assertIs(job['LaunchOnlyOnce'], True)
-        if Path('/usr/bin/plutil').exists():
-            res = subprocess.run(['/usr/bin/plutil', '-lint', str(DAEMON)],
-                                 capture_output=True, text=True, timeout=30)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+    def test_it_is_a_once_per_boot_task_of_the_helper(self):
+        rows = (HERE / 'startup-jobs/tasks.h').read_text().split('{ .scope')
+        [row] = [row for row in rows if f'"{LABEL}"' in row]
+        self.assertIn(f'"{SCRIPT_DEST}", NULL', row)
+        self.assertIn('AT_LOAD | ONLY_ONCE', row)
 
     def test_manifest_and_plan_include_unit_default_on(self):
         [unit] = airplay_plan()['units']
@@ -104,7 +81,7 @@ class AirPlay420Tests(unittest.TestCase):
         expected_rows = []
         for dest, (source, mode, kind, label) in FILES.items():
             f, data = next((f, data) for f, data in built if f['dest'] == dest)
-            self.assertStaged(dest, source, data)
+            self.assertEqual(data, source.read_bytes(), dest)
             self.assertIsNone(f['cdhash'])
             self.assertFalse(f.get('slice_cdhashes'))
             staged = f'files/{UNIT}/{Path(dest).name}'
@@ -179,13 +156,11 @@ class AirPlay420Tests(unittest.TestCase):
 
                 rc, out = rig.run('--boot')
                 self.assertEqual(rc, 0, out)
-                self.assertIn(f'bootstrap system {rig.root(DAEMON_DEST)}', rig.calls)
-                self.assertEqual(rig.loaded(), {f'system/{LABEL}'})
                 self.assertEqual(prefs.read_bytes(), original_prefs)
                 for dest, (source, mode, _, _) in FILES.items():
                     installed = rig.root(dest)
                     self.assertFalse(installed.is_symlink())
-                    self.assertStaged(dest, source, installed.read_bytes())
+                    self.assertEqual(installed.read_bytes(), source.read_bytes(), dest)
                     self.assertEqual(stat.S_IMODE(installed.stat().st_mode), int(mode, 8))
                 manifest = tree['manifest.tsv'][0].decode().splitlines()[1:]
                 self.assertCountEqual((state / 'receipt.tsv').read_text().splitlines(), manifest)
@@ -215,8 +190,6 @@ class AirPlay420Tests(unittest.TestCase):
                 stage.sync_tree(staging, empty_tree)
                 rc, out = rig.run('--live')
                 self.assertEqual(rc, 0, out)
-                self.assertIn(f'bootout system/{LABEL}', rig.calls)
-                self.assertEqual(rig.loaded(), set())
                 for dest in FILES:
                     self.assertFalse(rig.root(dest).exists())
                 self.assertEqual(prefs.read_bytes(), original_prefs)

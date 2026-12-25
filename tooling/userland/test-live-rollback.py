@@ -147,20 +147,17 @@ class LiveRollback(unittest.TestCase):
             self.assertEqual((previous / 'files/fixture/fixture').read_bytes(), b'current')
             self.assertEqual(rig.root(DEST).read_bytes(), b'new')
 
-    def test_release_rollback_applies_startup_handoff_before_publishing_old_stage(self):
+    def test_release_rollback_puts_the_files_back_before_publishing_the_old_stage(self):
         rig = fixtures.Rig(self.root, '/bin/sh')
         fixtures.write(self.root / 'bin/id', '#!/bin/sh\necho 0\n', 0o755)
         active = rig.root(STAGING)
-        catalog = '/usr/local/libexec/piano-startup-retired.tsv'
-        current = rig.files([('fixture', True, [(DEST, '0755', b'new')]),
-                             ('piano-system-support', True, [(catalog, '0644', b'startup catalog')])])
+        current = rig.files([('fixture', True, [(DEST, '0755', b'new')])])
         stage.sync_tree(active, current)
         previous = self.stage_file(rig, b'old')
         archive = stage.deterministic_tar(previous, 'userland')
         prior = self.root / 'prior-live'
         fixtures.write(prior / 'userland-update.tar', archive)
         fixtures.write(prior / 'kernel.macho.trustcache', b'trust fixture')
-        fixtures.write(prior / 'apply-update.sh', stage.APPLY.format(staging=STAGING, tar_sha=stage.sha(archive)))
         fake_repo = self.root / 'repo'
         fixtures.write(fake_repo / 'tooling/userland/install.sh', f'''#!/bin/sh
 set -eu
@@ -168,13 +165,14 @@ set -eu
 [ "$(cat "$PIANO_USERLAND_ROOT{STAGING}/files/fixture/fixture")" = new ]
 [ "$(cat "$PIANO_USERLAND_STAGE/files/fixture/fixture")" = old ]
 [ "${{FAIL_ROLLBACK:-0}}" = 0 ] || exit 1
-printf 'handoff completed\n'
+mkdir -p "$(dirname "$PIANO_USERLAND_ROOT{DEST}")"
+cp "$PIANO_USERLAND_STAGE/files/fixture/fixture" "$PIANO_USERLAND_ROOT{DEST}"
 ''')
         release = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'release/compose-step36p16.py'))
         emit = release['archive_rollback']
         package = self.root / 'rollback'
         with patch.dict(emit.__globals__, REPO=fake_repo):
-            emit(prior, package, {})
+            emit(prior, package, {}, STAGING)
         wrapper = ['/bin/sh', str(package / 'apply-update.sh')]
 
         failed = subprocess.run(wrapper, env=dict(rig.env, FAIL_ROLLBACK='1'),
@@ -184,9 +182,8 @@ printf 'handoff completed\n'
         self.assertFalse(active.with_suffix('.prev').exists())
         applied = subprocess.run(wrapper, env=rig.env, capture_output=True, text=True, timeout=15)
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
-        self.assertIn('startup rollback complete', applied.stdout)
+        self.assertIn('startup handoff complete (live: ok; ', rig.root(STATE + '/live.log').read_text())
         self.assertEqual((active / 'SHA256SUMS').read_bytes(), previous['SHA256SUMS'][0])
-        self.assertEqual(rig.root(STATE + '/live.log').read_text(), 'handoff completed\n')
 
 
 if __name__ == '__main__':

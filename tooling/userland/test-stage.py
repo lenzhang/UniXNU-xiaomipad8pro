@@ -775,8 +775,8 @@ def own_overlay_tests(tmp, shell, tag):
     rig.files([cli, unit])
     code, out = rig.run('--live')
     prev = tmp / f'{tag}-own/root/private/var/db/piano-userland/prev'
-    check(code == 0 and out.count('was not installed by this installer') == 3 and f'system/{label}' in rig.loaded(),
-          f'{tag}: own overlay: the earlier copies taken over (snapshots made), the job loaded')
+    check(code == 0 and out.count('was not installed by this installer') == 3,
+          f'{tag}: own overlay: the earlier copies taken over (snapshots made) ({out[-200:]})')
     rig.files([cli])
     code, out = rig.run('--live')
     check(code == 0 and not rig.root(job).exists() and not rig.root(helper).exists() and f'system/{label}' not in rig.loaded() and
@@ -1809,7 +1809,7 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-wifi-join', '/usr/local/bin/piano-camera-grab',
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
                               '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/vtenc-probe', '/usr/local/bin/vdec-probe',
-                              '/usr/local/bin/piano-coreimage-compat', '/usr/local/libexec/piano-brightness-sync',
+                              '/usr/local/libexec/PianoHelper', '/usr/local/libexec/piano-brightness-sync',
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings',
@@ -1826,7 +1826,7 @@ def live_tests(tmp):
               'the fat pane: both slice CDHashes derived from the staged file, both in the emitted ESP trust cache')
         jobs = {}
         for f in real['files']:
-            if f['kind'] in ('daemon', 'agent'):
+            if stage.view_job(f['dest']):
                 jobs[f['dest']] = plistlib.loads((tmp / 'real/live/staging/files' / f['unit'] / Path(f['dest']).name).read_bytes())
         # A job's identity must be a real program, not a shell or open. A /bin/sh -c wrapper
         # is acceptable only when its last action execs a staged Mach-O.
@@ -1852,8 +1852,7 @@ def live_tests(tmp):
         shutil.rmtree(tmp / 'real/rig/stage')
         shutil.copytree(tmp / 'real/live/staging', tmp / 'real/rig/stage')
         code, out = rig.run()
-        # The startup jobs are view plists launchd reads at boot: an install loads only the USB recovery shell's job.
-        want = {'system/com.unixnu.pianousb-shell'}
+        want = set()   # the three startup jobs are view plists: launchd reads them at boot, an install loads nothing
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/Library/PreferencePanes/PianoTablet.prefPane/Contents/MacOS/PianoTablet').is_file() and
@@ -1863,18 +1862,8 @@ def live_tests(tmp):
               f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): expected jobs '
               'loaded, piano-torch and piano-ir in /usr/local/bin, '
               'the still picture in /usr/local/share/piano/wallpaper')
-        # Simulate the next boot's system scan for --check. With no Aqua or LoginWindow domain, those agents report their
-        # defined deferred state; completed LaunchOnlyOnce daemons need no loaded row.
-        loaded = set(rig.loaded())
-        for f in real['files']:
-            if stage.view_job(f['dest']) == 'system':
-                if not f.get('staged'):
-                    loaded.add('system/' + Path(f['dest']).stem)   # carried Bluetooth: Label == filename, not LaunchOnlyOnce
-                    continue
-                job = plistlib.loads((tmp / 'real/live/staging' / f['staged']).read_bytes())
-                if not job.get('LaunchOnlyOnce'):
-                    loaded.add('system/' + job['Label'])
-        write(rig.tmp / 'launchd/loaded', '\n'.join(sorted(loaded)) + '\n')
+        # The next boot's system domain. No GUI domain here: the session helper reports its deferred state.
+        write(rig.tmp / 'launchd/loaded', ''.join(f'system/{Path(d).stem}\n' for d in jobs if stage.view_job(d) == 'system'))
         # No GUI domain in this fixture: the console does not claim a UID 501 Aqua session, so the registration queue and
         # session agents report deferred instead of requiring live evidence that this next-boot model intentionally lacks.
         rig.root('/dev/console').unlink()

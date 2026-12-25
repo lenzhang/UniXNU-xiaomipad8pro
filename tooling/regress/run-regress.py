@@ -59,13 +59,10 @@ NEED = re.compile(r"(display-on|content|slept|aerial|vp09|(?:uptime|idle)(?:<=|>
 # A read-back changes nothing: no redirect but the three harmless ones, none of these words.
 MUTATING = re.compile(r">|\btee\b|\brm\b|\bkill\w*|\breboot\b|\bsleepnow\b|sysctl\s+-w\b|\bdefaults\s+write\b|\blaunchctl\b")
 HARMLESS = ("2>/dev/null", "2>&1", ">/dev/null")
-# Read-only launchctl queries for the override table, the two services checked by the rows, and one service per startup job
-# plist of the App-cryptex view (row startup-jobs-system-view-no-login-items: "$l" is the plist's label, "$u" the console uid).
+# Read-only launchctl queries for the override table, the two services checked by the rows, and the startup row's three jobs ("$j").
 READONLY_LAUNCHCTL = re.compile(
-    r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+|\"\$d\")|"
-    r"print system/(?:com\.unixnu\.piano-lw-quiet|com\.apple\.WindowServer)|"
-    r"print gui/0|"
-    r'print "(?:(?:system|gui/\$u)/\$l|\$d/\$l)")(?![\w./-])')
+    r"\blaunchctl (?:print-disabled (?:system|gui/[0-9]+|user/[0-9]+)|"
+    r'print system/(?:com\.unixnu\.piano-lw-quiet|com\.unixnu\.piano-system|com\.apple\.WindowServer)|print "\$j")(?![\w./-])')
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 CLOCK_READ = "/usr/sbin/sysctl -n kern.boottime; /bin/date +%s"
 # The one SSH command that reads every need (key=value lines).
@@ -165,6 +162,8 @@ def load_checks(path):
         if not line.strip() or line.startswith("#"):
             continue
         check = Check(line, number)
+        if check.command.rstrip().endswith((";", "&")):
+            raise ConfigError(f"{check.id}: the command ends with {check.command.rstrip()[-1]!r}; the runner appends its own command")
         if check.id in seen:
             raise ConfigError(f"line {number}: id {check.id} appears twice")
         seen.add(check.id)

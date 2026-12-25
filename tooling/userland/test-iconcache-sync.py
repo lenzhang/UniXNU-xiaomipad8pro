@@ -24,12 +24,9 @@ stage = ts.stage
 UNIT = 'piano-iconcache-sync'
 LABEL = f'com.unixnu.{UNIT}'
 SCRIPT = HERE / f'{UNIT}.sh'
-DAEMON = HERE / f'{LABEL}.plist'
 SCRIPT_DEST = f'/usr/local/libexec/{UNIT}'
-DAEMON_DEST = f'/Library/LaunchDaemons/{DAEMON.name}'
 FILES = {
     SCRIPT_DEST: (SCRIPT, '0755', 'file', '-'),
-    DAEMON_DEST: (DAEMON, '0644', 'daemon', LABEL),
 }
 FORBIDDEN = ('killall', 'pkill', 'SIGSTOP')
 
@@ -37,13 +34,6 @@ FORBIDDEN = ('killall', 'pkill', 'SIGSTOP')
 def iconcache_plan():
     plan = stage.load_manifest(ROOT / 'configs/userland.toml')
     return dict(plan, units=[u for u in plan['units'] if u['name'] == UNIT])
-
-
-def staged_form(dest, source):
-    if dest != DAEMON_DEST:
-        return source.read_bytes()
-    job = plistlib.loads(source.read_bytes())
-    return dict(job, ProgramArguments=job['ProgramArguments'][1:])
 
 
 LAUNCHCTL_STUB = r'''#!/bin/sh
@@ -79,13 +69,8 @@ exit 0
 
 
 class IconCacheSyncTests(unittest.TestCase):
-    def assertStaged(self, dest, source, data):
-        expected = staged_form(dest, source)
-        self.assertEqual(plistlib.loads(data) if isinstance(expected, dict) else data, expected, dest)
-
-    def test_source_daemon_and_shell_syntax(self):
+    def test_shell_syntax_and_its_task(self):
         self.assertTrue(SCRIPT.is_file() and not SCRIPT.is_symlink())
-        self.assertTrue(DAEMON.is_file() and not DAEMON.is_symlink())
         script_text = SCRIPT.read_text()
         for word in FORBIDDEN:
             self.assertNotIn(word, script_text)
@@ -95,16 +80,10 @@ class IconCacheSyncTests(unittest.TestCase):
             r = subprocess.run([sh, '-n', str(SCRIPT)], capture_output=True, text=True, timeout=15)
             self.assertEqual(r.returncode, 0, r.stderr)
 
-        job = plistlib.loads(DAEMON.read_bytes())
-        self.assertEqual(job['Label'], LABEL)
-        self.assertEqual(job['ProgramArguments'], ['/bin/sh', SCRIPT_DEST])
-        self.assertNotIn('Program', job)
-        self.assertIs(job['RunAtLoad'], True)
-        self.assertIs(job['LaunchOnlyOnce'], True)
-        if Path('/usr/bin/plutil').exists():
-            res = subprocess.run(['/usr/bin/plutil', '-lint', str(DAEMON)],
-                                 capture_output=True, text=True, timeout=30)
-            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rows = (HERE / 'startup-jobs/tasks.h').read_text().split('{ .scope')
+        [row] = [row for row in rows if f'"{LABEL}"' in row]
+        self.assertIn(f'"{SCRIPT_DEST}", NULL', row)
+        self.assertIn('AT_LOAD | ONLY_ONCE', row)
 
     def test_manifest_plan_and_staging_tree(self):
         units = iconcache_plan()['units']
@@ -121,7 +100,7 @@ class IconCacheSyncTests(unittest.TestCase):
             tree = stage.staging_tree(plan, built)
         for dest, (source, mode, kind, label) in FILES.items():
             f, data = next((f, data) for f, data in built if f['dest'] == dest)
-            self.assertStaged(dest, source, data)
+            self.assertEqual(data, source.read_bytes(), dest)
             self.assertIsNone(f['cdhash'])
 
     def test_fingerprint_includes_both_transition_bundles(self):
@@ -336,12 +315,10 @@ class IconCacheSyncTests(unittest.TestCase):
 
                 rc, out = rig.run('--boot')
                 self.assertEqual(rc, 0, out)
-                self.assertIn(f'bootstrap system {rig.root(DAEMON_DEST)}', rig.calls)
-                self.assertEqual(rig.loaded(), {f'system/{LABEL}'})
                 for dest, (source, mode, _, _) in FILES.items():
                     installed = rig.root(dest)
                     self.assertFalse(installed.is_symlink())
-                    self.assertStaged(dest, source, installed.read_bytes())
+                    self.assertEqual(installed.read_bytes(), source.read_bytes(), dest)
                     self.assertEqual(stat.S_IMODE(installed.stat().st_mode), int(mode, 8))
 
                 rc, out = rig.run('--check')
@@ -350,8 +327,6 @@ class IconCacheSyncTests(unittest.TestCase):
                 stage.sync_tree(staging, empty_tree)
                 rc, out = rig.run('--live')
                 self.assertEqual(rc, 0, out)
-                self.assertIn(f'bootout system/{LABEL}', rig.calls)
-                self.assertEqual(rig.loaded(), set())
                 for dest in FILES:
                     self.assertFalse(rig.root(dest).exists())
 
