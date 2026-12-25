@@ -754,15 +754,16 @@ diff --git a/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs b/crates/me
 new file mode 100644
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
-@@ -0,0 +1,549 @@
+@@ -0,0 +1,635 @@
 +//! What a vector load merged from two widths states after [`restate`], over bodies built with the
 +//! typed test builder: the bytes its uses read, and the alignment its address shows.
 +
 +use super::merged_loads::restate;
 +use crate::budget::{Budget, Meter};
++use crate::intrinsics::AirIntrinsic;
 +use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 +use crate::ir::{AddrSpace, Align, BinOp, Body, CastOp, Const, ConstExpr, FastMath, InstKind};
-+use crate::ir::{Global, Linkage, ModuleParts, Type, TypeId, Value};
++use crate::ir::{Call, Callee, Global, Linkage, ModuleParts, TailKind, Type, TypeId, Value};
 +
 +struct Types {
 +    i32t: TypeId,
@@ -1020,6 +1021,26 @@ new file mode 100644
 +    bitcast(f, ty, v)
 +}
 +
++/// `v` converted to integers.
++fn convert(f: &mut FunctionBuilder<'_>, t: &Types, v: Value) {
++    let name = "air.convert.s.v4i32.f.v4f32";
++    let int4 = f.module().vector(t.i32t, 4);
++    let ty = f.module().fn_ty(int4, &[t.float4]);
++    let decl = f.module().declare(name, ty);
++    let op = AirIntrinsic::parse(name).expect("a conversion");
++    f.push(
++        int4,
++        InstKind::Call(Box::new(Call {
++            callee: Callee::Air { decl, op },
++            args: Box::new([v]),
++            fmf: FastMath::NONE,
++            tail: TailKind::None,
++            attrs: None,
++            range: None,
++        })),
++    );
++}
++
 +/// Lane 0 of `v`, integers of `bits` bits, as `len` `half`s.
 +fn first(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, bits: u8, len: u32) {
 +    let elem = f.module().int(bits);
@@ -1141,6 +1162,20 @@ new file mode 100644
 +        first(f, t, int, 32, 2);
 +    });
 +    assert_eq!(load(&body, &parts), (2, 8), "both");
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let int = ints(f, v, 32, 4);
++        first(f, t, int, 32, 2);
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++    });
++    assert_eq!(load(&body, &parts), (2, 8), "both, the int first");
++    // Three lanes are no whole number of longs: all four stay.
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++        extract(f, t, v, 2);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "and the third lane");
 +    // The other lanes of a bitcast are the wide side's.
 +    let (body, parts) = restated(BIAS, |f, t, v| {
 +        let long = ints(f, v, 64, 2);
@@ -1148,6 +1183,44 @@ new file mode 100644
 +        extract(f, t, v, 3);
 +    });
 +    assert_eq!(load(&body, &parts), (4, 16), "and the last lane");
++}
++
++/// Below a word the merge shows by a lane's own bitcast, to another width only.
++#[test]
++fn a_lane_bitcast_to_another_width_shows_the_merge() {
++    let shape = Shape { shift: 0, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| {
++        let int = ints(f, v, 32, 4);
++        first(f, t, int, 32, 2);
++    });
++    assert_eq!(load(&body, &parts), (1, 2), "as_type<half2>");
++    let (body, parts) = restated(shape, |f, t, v| {
++        let idx = f.module().const_int(t.i32t, 0);
++        let x = f.push(t.f32t, InstKind::ExtractElement { vec: v, idx });
++        let x = bitcast(f, t.i32t, x);
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "as_type<uint>");
++}
++
++/// A shuffle that takes a lane of another vector keeps the load.
++#[test]
++fn a_shuffle_of_two_vectors_keeps_the_load() {
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let other = Value::Const(f.module().constant(t.float4, Const::Null));
++        let float2 = f.module().vector(t.f32t, 2);
++        let mask = Box::new([Some(0), Some(5)]);
++        let x = f.push(
++            float2,
++            InstKind::ShuffleVector {
++                a: v,
++                b: other,
++                mask,
++            },
++        );
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (4, 16));
 +}
 +
 +/// One lane is a scalar load: `half2` by an `extractelement`, and one `half` put in four lanes by a
@@ -1175,6 +1248,18 @@ new file mode 100644
 +    assert_eq!(load(&body, &parts), (1, 2), "half");
 +    let (a, _, mask) = shuffled(&body);
 +    assert_eq!(mask, [Some(0); 4]);
++    // The value kept is still the shuffle's, past the instruction placed before it.
++    let kept = body.insts.iter().find_map(|(_, i)| match i.kind {
++        InstKind::Store {
++            val: Value::Inst(v),
++            ..
++        } => body.insts.get(v),
++        _ => None,
++    });
++    assert!(matches!(
++        kept.map(|i| &i.kind),
++        Some(InstKind::ShuffleVector { .. })
++    ));
 +    let Value::Inst(a) = a else {
 +        panic!("{a:?}");
 +    };
@@ -1199,6 +1284,7 @@ new file mode 100644
 +    let (body, parts) = restated(BIAS, |f, t, v| {
 +        let int = ints(f, v, 32, 4);
 +        f.push(t.float4, InstKind::Freeze(v));
++        convert(f, t, v);
 +        let long = ints(f, v, 64, 2);
 +        first(f, t, long, 64, 4);
 +        let idx = f.module().const_int(t.i32t, 3);
