@@ -527,7 +527,7 @@ static void dm195(id<MTLDevice> device, char** argv)
         auto plainTwo = pipelineOf(@"amp_vs", 2), patchTwo = pipelineOf(@"patch_amplified_vs", 2), plainOne = pipelineOf(@"amp_vs", 1);
         const std::array<MTLViewport, 2> ports{{{0, 0, 32, 64, 0, 1}, {16, 0, 48, 64, 0, 1}}};
         const std::array<MTLScissorRect, 2> rects{{{0, 0, 8, 64}, {20, 0, 8, 64}}};
-        const MTLVertexAmplificationViewMapping second{1, 1}, zero{0, 0};
+        const MTLVertexAmplificationViewMapping second{1, 1}, onlyPort{1, 0}, onlySlice{0, 1}, zero{0, 0};
         const size_t start = dm05Fixture::readTrace().size();
         @autoreleasepool {
             auto commands = [queue commandBuffer];
@@ -558,23 +558,29 @@ static void dm195(id<MTLDevice> device, char** argv)
             [encoder setVertexAmplificationCount:1 viewMappings:&second];
             [encoder setVertexAmplificationCount:1 viewMappings:nil];
             plain();
+            [encoder setVertexAmplificationCount:1 viewMappings:&onlyPort];
+            plain();
+            [encoder setVertexAmplificationCount:1 viewMappings:&onlySlice];
+            indexed();
             [encoder endEncoding];
             finish(commands);
         }
         const auto seen = draws(start);
-        const std::array<bool, 9> mapped{false, true, true, true, false, false, false, false, false};
+        const std::array<bool, 11> mapped{false, true, true, true, false, false, false, false, false, true, true};
+        const std::array<uint32_t, 11> views{0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0}, slices{0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1};
         require(seen.size() == mapped.size(), "dm195 one draw for each of count one");
         for (size_t i = 0; i < seen.size(); ++i) {
             const auto reg = [&](uint32_t name) { return seen[i].regs.at(name); };
-            const auto& port = ports[mapped[i]];
+            const auto& port = ports[views[i]];
             require(std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0))) == float(port.originX + port.width / 2),
                     "dm195 the viewport of a count of one");
-            require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[mapped[i]].x, "dm195 the scissor of a count of one");
+            require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[views[i]].x, "dm195 the scissor of a count of one");
             const bool patch = patches(seen[i]);
             const bool writesSlice = reg(patch ? REG_A8XX_PC_DS_CNTL : REG_A8XX_PC_VS_CNTL) & A8XX_PC_VS_CNTL_LAYER;
             require(writesSlice == mapped[i], "dm195 only a mapped draw's function writes a slice");
             const auto& block = patch ? seen[i].domain : seen[i].vertex;
-            require(!mapped[i] || (block.size() > GFX_AMP_LAYER && block[GFX_AMP_INDEX] == 0 && block[GFX_AMP_LAYER] == 0x10001),
+            require(!mapped[i] || (block.size() > GFX_AMP_LAYER && block[GFX_AMP_INDEX] == 0 &&
+                                   (block[GFX_AMP_LAYER] & 0xffff) == slices[i]),
                     "dm195 the slice of a count of one");
         }
     }
