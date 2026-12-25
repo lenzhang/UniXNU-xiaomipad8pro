@@ -168,9 +168,9 @@ class M2SleepArgs(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn([name, 'E', value], rows)
                 self.assertNotIn(name, self.names, 'the daily profile must use this compiled default')
-        # Use CpuKnobs.h's stock 95 C row in every power state. Drop the c17 boot override by name
+        # Use CpuKnobs.h's row (105 C in ac-strong, 95 C elsewhere). Drop the c17 boot override by name
         # so future changes to the compiled row take effect in the profile.
-        self.assertIn(['piano-cpufreq-hot', 'E', '95'], rows)
+        self.assertIn(['piano-cpufreq-hot', 'E', '105'], rows)
         self.assertNotIn('piano-cpufreq-hot', {r[0] for r in rows if len(r) > 1 and r[1] in 'BCDX'})
         self.assertIn(['piano-cpufreq-walt', 'E', '0'], rows)
         self.assertIn('piano-cpufreq-hot=95', self.base)

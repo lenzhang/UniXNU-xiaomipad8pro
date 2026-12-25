@@ -294,9 +294,8 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   const auto normal = BatteryHeat::normal;
   const ClusterTrips boot{950};
   CHECK(cpuJunctionTrips(boot, 95, true, 0).releaseDeci == 870);
-  // The write handler refuses anything above the stock 95 C die trip (smooth-1220 round 7: 105 was allowed before); 95 is the
-  // highest setting, and the next policy decision uses it.
-  CHECK(cpuHotWriteError(true, 105) == EINVAL && cpuHotWriteError(true, 95) == 0);
+  // The write handler takes up to 105 C; whether more than 95 C is in force is JunctionEnvelope's decision (testCoolTrip*).
+  CHECK(cpuHotWriteError(true, 106) == EINVAL && cpuHotWriteError(true, 105) == 0);
   const auto requested = cpuJunctionTrips(boot, 95, true, 0);
   const ClusterTrips raised = junctionEnvelope(requested, true, cool, normal);
   CHECK(raised.coolRecovery);
@@ -316,7 +315,7 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   const ClusterTrips cool85 = junctionEnvelope({850, 870}, true, cool, normal);
   CHECK(sensorHot(zone, cool85) == 850 && sensorRelease(zone, cool85) == 820);
   const ClusterTrips cool102 = junctionEnvelope({1020, 870}, true, cool, normal);
-  CHECK(sensorHot(zone, cool102) == 1020 && sensorRelease(zone, cool102) == 990);
+  CHECK(sensorHot(zone, cool102) == 1020 && sensorRelease(zone, cool102) == 870);   // the 3 C margin ends at the 95 C trip
   const auto checkOrdinaryRecovery = [&](ClusterTrips trips) {
     CHECK(!trips.coolRecovery && trips.hotDeci == 950 && sensorHot(zone, trips) == 950 && sensorRelease(zone, trips) == 870);
   };
@@ -330,11 +329,11 @@ static uint32_t orTop(unsigned cluster, uint32_t khz) { return khz ? khz : kTop[
   CHECK(sensorRelease(zone, cpuJunctionTrips({}, 95, false, 0)) == 870);
   CHECK(sensorRelease(zone, cpuJunctionTrips({950, 990}, 105, false, 870)) == 990);
 
-  for (int hot : {-1, 0, 84, 96, 100, 105, 106, 118}) {
+  for (int hot : {-1, 0, 84, 106, 107, 118}) {
     CHECK(cpuHotWriteError(true, hot) == EINVAL);
     CHECK(cpuHotWriteError(false, hot) == EPERM);
   }
-  for (int hot : {85, 90, 95}) {
+  for (int hot : {85, 90, 95, 96, 100, 105}) {
     CHECK(cpuHotWriteError(true, hot) == 0);
     CHECK(cpuHotWriteError(false, hot) == EPERM);
   }
@@ -404,7 +403,7 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
   constexpr auto normal = BatteryHeat::normal;
   constexpr uint64_t tick = 20;
   const Skin cool{true, 40499, kSkinMask};
-  ClusterTrips trips = junctionEnvelope({1000, 870}, true, cool, normal);
+  ClusterTrips trips = junctionEnvelope(cpuJunctionTrips({}, 105, true, 0), true, cool, normal);   // 105 / 97 C
   auto governor = std::make_unique<Governor>();
   GovernorConfig config;
   config.stepMs = 5;
@@ -417,16 +416,16 @@ static CycleResult runCoolRecoveryCycle(const ClusterTrips &trips)
     governor->thermal({true, junction - sensorHot(zone, trips), junction - sensorRelease(zone, trips), false, junction}, 5 + poll * tick);
     return governor->tick({1000, power, kTop[cluster]});
   };
-  CHECK(sample(1000, 0) == 14 && sample(1001, 1) == 13 && sample(1001, 2) == 13);   // first, rising, stable hold
-  CHECK(sample(1000, 3) == 13 && governor->ladderTripped());                         // falling at trip -> hold (no lift)
+  CHECK(sample(1050, 0) == 14 && sample(1051, 1) == 13 && sample(1051, 2) == 13);   // first, rising, stable hold
+  CHECK(sample(1050, 3) == 13 && governor->ladderTripped());                         // falling at trip -> hold (no lift)
   CHECK(sample(880, 4) == 15 && !governor->ladderTripped());                         // falling under 97 C release -> clear
-  CHECK(sample(1000, 5) == 14 && sample(1002, 6) == 13);
-  CHECK(sample(990, 7) == 14 && sample(995, 8) == 14 && governor->ladderTripped());  // falling in band +1, rising in band holds
-  CHECK(sample(980, 9) == 15 && governor->ladderTripped());                          // falling in band reaches top, still tripped
-  CHECK(sample(960, 10) == 15 && !governor->ladderTripped() && governor->khz(governor->level()) == kTop[cluster]);
-  trips = junctionEnvelope({1000, 870}, true, {true, 40500, kSkinMask}, normal);
+  CHECK(sample(1050, 5) == 14 && sample(1052, 6) == 13);
+  CHECK(sample(1040, 7) == 14 && sample(1045, 8) == 14 && governor->ladderTripped());  // falling in band +1, rising in band holds
+  CHECK(sample(970, 9) == 15 && governor->ladderTripped());                          // falling in band reaches top, still tripped
+  CHECK(sample(969, 10) == 15 && !governor->ladderTripped() && governor->khz(governor->level()) == kTop[cluster]);
+  trips = junctionEnvelope({950, 870}, true, {true, 40500, kSkinMask}, normal);
   governor->setBridgeReleaseBand(trips.coolRecovery);
-  CHECK(sample(1000, 17) == 14 && governor->ladderTripped());
+  CHECK(sample(950, 17) == 14 && governor->ladderTripped());
   CHECK(sample(940, 18) == 15 && governor->ladderTripped());                         // falling in band reaches top; 87 C release keeps tripped
   CHECK(sample(940, 24) == 15 && governor->ladderTripped());
 }
@@ -701,11 +700,12 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
 }
 
 // smooth-1220 round 7: a heat ramp against the stock die trip. The stock DT throttles each cluster's cpufreq at 95 C (step_wise,
-// 4 ms passive polling); our ceiling may never exceed it (kMaxJunctionC) and, in every envelope (AC/High Power with a cool or warm
-// skin, battery), no CPU zone may sit at or above 95 C without the ladder tripped and the clock below the top.
+// 4 ms passive polling); outside the 105 C state our ceiling may never exceed it (kOrdinaryJunctionC) and, in every envelope
+// (AC/High Power with a cool or warm skin, battery), no CPU zone may sit at or above 95 C without the ladder tripped and the clock
+// below the top.
 [[gnu::noinline]] static void testStockDieTripRamp()
 {
-  CHECK(perf::kMaxJunctionC == 95 && cpuHotWriteError(true, 96) == EINVAL);
+  CHECK(kOrdinaryJunctionC == 95 && kMaxJunctionC == 105);
   const Skin skins[] = {{true, 40499, kSkinMask}, {true, 45000, kSkinMask}, {false, 0, 0}};
   unsigned hotSamples = 0;
   for (unsigned c = 0; c < 2; ++c) {
@@ -715,7 +715,7 @@ inline ThermalInput hotEvery(uint64_t ms)   // the junction at its 95 C trip for
         for (const Skin &skin : skins)
           for (bool fullOpp : {true, false}) {
             const ClusterTrips trips =
-                junctionEnvelope(cpuJunctionTrips({}, perf::kMaxJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
+                junctionEnvelope(cpuJunctionTrips({}, kOrdinaryJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
             CHECK(sensorHot(sensor, trips) <= 950 && sensorRelease(sensor, trips) <= 920);
             auto gStorage = std::make_unique<Governor>();
             auto &g = *gStorage;
@@ -827,7 +827,7 @@ struct ZoneRamp {
         for (const Skin &skin : skins)
           for (bool fullOpp : {true, false}) {
             const ClusterTrips trips =
-                junctionEnvelope(cpuJunctionTrips({}, perf::kMaxJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
+                junctionEnvelope(cpuJunctionTrips({}, kOrdinaryJunctionC, fullOpp, 0), highPower, skin, BatteryHeat::normal);
             hot += runZoneRamp(c, heat, trips);
             ++runs;
           }
@@ -836,7 +836,7 @@ struct ZoneRamp {
 
   // The seven cpu-0-* zones whose stock passive trip is 118 C (stock: core pause only): at the daily 95 C trip they trip the
   // cluster ladder at 95 C like the others (ours stricter, unchanged); with the stock trips their own 118 / 110 C.
-  const ClusterTrips daily = cpuJunctionTrips({}, perf::kMaxJunctionC, true, 0), stock{};
+  const ClusterTrips daily = cpuJunctionTrips({}, kOrdinaryJunctionC, true, 0), stock{};
   unsigned at118 = 0;
   for (unsigned s = kMap[0].cpuFirst; s <= kMap[0].cpuLast; ++s) {
     const Sensor &sn = kMap[0].sensors[s];
@@ -850,8 +850,176 @@ struct ZoneRamp {
               hot);
 }
 
+// ------------------------------------------------------------------------------------------------ the 105 C state
+// One pass of cpuTick's inputs: the battery reading through BatteryGuard, the power state demoted by the guard's verdict (which the
+// switch machdep.piano_cpufreq_battery_guard sets to normal when it is 0), then JunctionEnvelope.
+struct CoolPass {
+  PowerSource source = PowerSource::external;
+  bool strong = true, lowPower = false, highPower = true, guardOn = true, battValid = true, fullOpp = true;
+  int32_t battMilli = 35000;
+  Skin skin{true, 35000, kSkinMask};
+  uint32_t hotC = 105;
+  BatteryGuard guard;
+  JunctionEnvelope envelope;
+
+  PowerState state() const
+  {
+    return batteryDemoted(powerState(source == PowerSource::external, source == PowerSource::battery, strong, lowPower, highPower),
+                          guardOn ? guard.level() : BatteryHeat::normal);
+  }
+  ClusterTrips pass()
+  {
+    guard.update(battValid, battMilli);
+    return envelope.update({}, hotC, fullOpp, 0, {source, state(), highPower, skin, guard});
+  }
+  bool at105()
+  {
+    const ClusterTrips t = pass();
+    CHECK(t.hotDeci == (envelope.coolState() ? 1050 : 950));
+    return t.hotDeci == 1050;
+  }
+};
+
+// Each condition that leaves takes the trip to 95 C on the next pass, and back once it holds again.
+[[gnu::noinline]] static void testCoolTripConditions()
+{
+  struct Case { const char *name; void (*leave)(CoolPass &); bool recovery; };
+  const Case cases[] = {
+      {"power: on battery, High Power", [](CoolPass &p) { p.source = PowerSource::battery; }, true},
+      {"power: source unknown", [](CoolPass &p) { p.source = PowerSource::unknown; }, true},
+      {"power: weak charger (ac-weak)", [](CoolPass &p) { p.strong = false; }, true},
+      {"mode: not High Power", [](CoolPass &p) { p.highPower = false; }, false},
+      {"mode: Low Power", [](CoolPass &p) { p.lowPower = true; p.highPower = false; }, false},
+      {"skin: 40.5 C", [](CoolPass &p) { p.skin.milliC = 40500; }, false},
+      {"skin: missing or stale", [](CoolPass &p) { p.skin = {}; }, false},
+      {"battery: 45.0 C", [](CoolPass &p) { p.battMilli = 45000; }, false},
+      {"battery: missing or stale", [](CoolPass &p) { p.battValid = false; }, false},
+      {"battery: 45.0 C, guard switch 0", [](CoolPass &p) { p.battMilli = 45000; p.guardOn = false; }, false},
+      {"battery: missing, guard switch 0", [](CoolPass &p) { p.battValid = false; p.guardOn = false; }, false},
+  };
+  for (const Case &c : cases)
+    for (const bool fullOpp : {true, false}) {
+      const int before = failures;
+      CoolPass p;
+      p.fullOpp = fullOpp;
+      CHECK(p.at105());
+      c.leave(p);
+      const ClusterTrips t = p.pass();
+      CHECK(t.hotDeci == 950 && t.releaseDeci == 870 && t.coolRecovery == c.recovery);
+      const Sensor &zone = kMap[1].sensors[kMap[1].cpuFirst];
+      CHECK(sensorHot(zone, t) == 950 && sensorRelease(zone, t) == (c.recovery ? 920 : 870));   // as before the 105 C state
+      for (unsigned i = 0; i < 10; ++i) CHECK(!p.at105());
+      p.source = PowerSource::external, p.strong = p.highPower = p.guardOn = p.battValid = true, p.lowPower = false;
+      p.skin = {true, 35000, kSkinMask}, p.battMilli = 35000;
+      CHECK(p.at105());
+      if (failures != before) std::printf("  cool trip: %s\n", c.name);
+    }
+  // Each edge, and the battery's 45 / 43 C hysteresis.
+  CoolPass p;
+  p.skin.milliC = 40499, p.battMilli = 44999;
+  CHECK(p.at105());
+  p.battMilli = 45000;
+  CHECK(!p.at105());
+  p.battMilli = 43000;
+  CHECK(!p.at105());
+  p.battMilli = 42999;
+  CHECK(p.at105());
+}
+
+// The stock 8 C hysteresis at the 105 C trip, for every zone; at 95 C the releases stay 87 / 92 C.
+[[gnu::noinline]] static void testCoolTripRelease()
+{
+  for (const bool fullOpp : {true, false}) {
+    CoolPass p;
+    p.fullOpp = fullOpp;
+    const ClusterTrips hot = p.pass();
+    p.hotC = 95;
+    const ClusterTrips ordinary = p.pass();
+    CHECK(hot.coolRecovery && ordinary.coolRecovery);
+    for (unsigned c = 0; c < 2; ++c)
+      for (unsigned s = kMap[c].cpuFirst; s <= kMap[c].cpuLast; ++s) {
+        CHECK(sensorHot(kMap[c].sensors[s], hot) == 1050 && sensorRelease(kMap[c].sensors[s], hot) == 970);
+        CHECK(sensorHot(kMap[c].sensors[s], ordinary) == 950 && sensorRelease(kMap[c].sensors[s], ordinary) == 920);
+      }
+  }
+}
+
+// Skin noise of +-0.3 C around 40.5 C, one reading per 5 s ADC round and a pass every 5 ms: one leave at most. The latch touches the
+// trip alone.
+[[gnu::noinline]] static void testCoolTripSkinNoise()
+{
+  for (uint32_t seed = 1; seed <= 200; ++seed) {
+    CoolPass p;
+    p.skin.milliC = 40000;
+    CHECK(p.at105());
+    uint32_t lcg = seed * 2654435761u;
+    unsigned leaves = 0, enters = 0;
+    bool was = true;
+    for (unsigned round = 0; round < 200; ++round) {
+      lcg = lcg * 1664525u + 1013904223u;
+      p.skin.milliC = 40200 + int32_t((lcg >> 12) % 601u);
+      for (unsigned i = 0; i < 4; ++i) {
+        const ClusterTrips t = p.pass();
+        const bool now = t.hotDeci == 1050;
+        leaves += was && !now, enters += !was && now;
+        was = now;
+        CHECK(t.coolRecovery == (p.skin.milliC < 40500));
+        if (!now) CHECK(t.hotDeci == 950 && sensorRelease(kMap[0].sensors[1], t) == (t.coolRecovery ? 920 : 870));
+      }
+    }
+    CHECK(leaves == 1 && enters == 0 && !was);
+    p.skin.milliC = 39500;
+    CHECK(!p.at105());
+    p.skin = {};                       // a lost reading does not open the latch
+    CHECK(!p.at105());
+    p.skin = {true, 39500, kSkinMask};
+    CHECK(!p.at105());
+    p.skin.milliC = 39499;
+    CHECK(p.at105());
+  }
+}
+
+// Whatever a row, sysctl or boot argument asked for, in every power state: never above 105.0 C, above 95.0 C in the one state only.
+[[gnu::noinline]] static void testCoolTripInvariants()
+{
+  constexpr uint32_t asked[] = {0, 40, 85, 95, 96, 100, 104, 105, 106, 110, 118, 1000, 0x7fffffffu, 0xffffffffu};
+  constexpr PowerState states[] = {PowerState::acStrong, PowerState::acWeak, PowerState::batteryHigh, PowerState::batteryAuto,
+                                   PowerState::lowPower, PowerState::batteryLow};
+  unsigned above95 = 0, runs = 0;
+  for (const uint32_t hotC : asked)
+    for (const PowerState state : states)
+      for (const PowerSource source : {PowerSource::external, PowerSource::battery, PowerSource::unknown})
+        for (const bool high : {false, true})
+          for (const Skin &skin : {Skin{true, 30000, kSkinMask}, Skin{true, 40499, kSkinMask}, Skin{true, 40500, kSkinMask}, Skin{}})
+            for (const int32_t battery : {20000, 44999, 45000, 48000, 55000, -1})
+              for (const bool fullOpp : {true, false}) {
+                BatteryGuard guard;
+                guard.update(battery >= 0, battery);
+                JunctionEnvelope e;
+                const ClusterTrips t = e.update({}, hotC, fullOpp, 0, {source, state, high, skin, guard});
+                const bool allowed = state == PowerState::acStrong && source == PowerSource::external && high && skin.valid &&
+                    skin.milliC < 40500 && battery >= 0 && battery < 45000;
+                const int32_t most = allowed ? 1050 : 950;
+                CHECK(t.hotDeci > 0 && t.hotDeci <= most);
+                CHECK(t.hotDeci == (hotC && hotC < uint32_t(most / 10) ? int32_t(hotC) * 10 : most));
+                for (unsigned c = 0; c < 2; ++c)
+                  for (unsigned s = kMap[c].cpuFirst; s <= kMap[c].cpuLast; ++s) {
+                    const int32_t hot = sensorHot(kMap[c].sensors[s], t);
+                    CHECK(hot <= most && sensorRelease(kMap[c].sensors[s], t) < hot);
+                  }
+                above95 += t.hotDeci > 950;
+                ++runs;
+              }
+  CHECK(above95 == 11u * 2u * 2u * 2u);   // ten asked values above 95 C and "no value"; two skins, two batteries, full OPP or not
+  std::printf("envelope: cool trip %u input sets, %u of them above 95 C\n", runs, above95);
+}
+
 int main()
 {
+  testCoolTripConditions();
+  testCoolTripRelease();
+  testCoolTripSkinNoise();
+  testCoolTripInvariants();
   testShape();
   testRisingAgainstComfort();
   testHysteresis();

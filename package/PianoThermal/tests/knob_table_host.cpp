@@ -13,7 +13,7 @@ static void checkRows()
   assert(table.replace("hot=80,96,99,100,110,100000000000000000000 perf_tick_ms=2"));
   static char text[256], copy[256];
   assert(table.format(text, sizeof text));
-  assert(strstr(text, "hot=85,95,95,95,95,95"));   // never above the stock 95 C die trip
+  assert(strstr(text, "hot=85,96,99,100,105,105"));   // never above 105 C (above 95 C: Envelope.h JunctionEnvelope decides)
   assert(strstr(text, "perf_tick_ms=4,4,4,4,4,4"));
   static Table parsed(kCpuKnobs);
   assert(parsed.replace(text));
@@ -53,12 +53,20 @@ static void checkStates()
 
   static Table defaults(kCpuKnobs);
   const PowerState states[] = {PowerState::acStrong, PowerState::batteryAuto, PowerState::lowPower, PowerState::acStrong};
-  const unsigned expected[] = {0, 1, 1, 0}, expectedHot[] = {95, 95, 95, 95};
+  const unsigned expected[] = {0, 1, 1, 0}, expectedHot[] = {105, 95, 95, 105};
   for (unsigned i = 0; i < 4; ++i) {
     defaults.select(states[i]);
     assert(defaults.effective(launchClamp) == expected[i]);
     assert(defaults.effective(hot) == expectedHot[i]);
   }
+
+  // The boot argument piano-cpufreq-hot fills the row; 0 keeps the compiled one. 0 stays a value where the row has it.
+  static char text[256];
+  defaults.fillRow(hot, 0);
+  assert(defaults.format(text, sizeof text) && strstr(text, "hot=105,95,95,95,95,95"));
+  defaults.fillRow(hot, 90);
+  defaults.fillRow(launchClamp, 0);
+  assert(defaults.format(text, sizeof text) && strstr(text, "hot=90,90,90,90,90,90 launch_clamp=0,0,0,0,0,0"));
 }
 
 // Model the source/capacity poll and the column selection within a CPU tick.
@@ -127,7 +135,7 @@ static void checkPerfMaxTableWriteDuringTick()
   const auto finishTick = [&](uint32_t hotC, uint32_t snapshotRevision, uint64_t nowMs) {
     const auto trips = cpuJunctionTrips({}, hotC, true, 0);
     const auto &sensor = kMap[1].sensors[kMap[1].cpuFirst];
-    constexpr int32_t temperature = 900;
+    constexpr int32_t temperature = 1000;
     const ThermalInput thermal{true, temperature - sensorHot(sensor, trips),
                                temperature - sensorRelease(sensor, trips), false, temperature};
     lease.updateGuard(true, false, false, thermal, thermal);
@@ -137,9 +145,9 @@ static void checkPerfMaxTableWriteDuringTick()
 
   const uint32_t hotBefore = table.effective(hot);
   const uint32_t revisionBefore = revision;
-  assert(hotBefore == 95 && !table.effective(perfMax));
+  assert(hotBefore == 105 && !table.effective(perfMax));
   // A single table write lands after the snapshot and before admission.
-  assert(table.replace("hot=85 perf_max=60"));
+  assert(table.replace("hot=95 perf_max=60"));
   ++revision;
   pending = true;
   assert(finishTick(hotBefore, revisionBefore, 100) == -50);

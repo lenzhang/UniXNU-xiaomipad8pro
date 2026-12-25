@@ -85,9 +85,10 @@ class Table {
     return true;
   }
 
-  // Compatibility values from the old boot readers have already been normalized.
+  // Compatibility values from the old boot readers have already been normalized. 0 keeps the compiled row where 0 is no value of it.
   void fillRow(unsigned i, uint32_t value)
   {
+    if (!value && specs_[i].min) return;
     for (auto &column : rows_[i].values) column = value;
   }
 

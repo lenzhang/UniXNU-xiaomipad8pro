@@ -343,6 +343,8 @@ class PianoThermal {
   perf::Skin skin_{true, 32000, perf::kSkinMask};
   bool boostOn_[kDomains] = {};
   ClusterTrips junctionTrips_;
+  perf::JunctionEnvelope junctionEnvelope_;
+  PowerSource power_ = PowerSource::external;
   perf::BatteryGuard batteryGuard_;
   uint64_t battAtNs_ = 0;
   int32_t battChargeMilli_ = 0;
@@ -1776,6 +1778,50 @@ static void testLimitMoves()
   CHECK(w.machine.armedWindow(1, z).high >= 850 && w.machine.armedWindow(1, z).low == sensorRelease(kMap[1].sensors[z], w.thermal->junctionTrips_) - 1);
 }
 
+// The 105 C state through the pass's own functions: a zone at 101 C at full speed; the trip is 95 C, its window armed and the ladder
+// moving in the pass that sees a condition gone, between sweeps too.
+static void testCoolState()
+{
+  void (*const leave[])(PianoThermal &) = {
+      [](PianoThermal &t) { t.power_ = PowerSource::battery; },
+      [](PianoThermal &t) { t.cpuPolicy_.pstate = perf::PowerState::acWeak; },
+      [](PianoThermal &t) { t.cpuPolicy_.highNow = false; },
+      [](PianoThermal &t) { t.skin_.milliC = 40500; },
+      [](PianoThermal &t) { t.skin_ = {}; },
+      [](PianoThermal &) { gBoard.packMilli = 45000; },
+      [](PianoThermal &) { gBoard.adcValid = gBoard.packValid = false; },
+  };
+  for (unsigned i = 0; i < sizeof leave / sizeof leave[0]; ++i) {
+    World w(40 + i);
+    const uint64_t t0 = nowNs(), at0 = t0 + 3300 * kMs;
+    const unsigned z = kMap[1].cpuFirst;
+    gCpuHotC = 105;
+    uint64_t left = 0, tripped = 0, acted = 0;
+    bool full = false;
+    w.script = [&](uint64_t at) {
+      w.model.ctl[1].temp[z] = 1010;
+      if (at >= at0 && !left) {
+        full = w.thermal->junctionTrips_.hotDeci == 1050 && w.thermal->governor_[1].limit() == 15 && gJunctionTripDeci == 1050 &&
+            w.machine.armedWindow(1, z).high == 1050;
+        left = at;
+        leave[i](*w.thermal);
+        w.thermal->kick();
+      }
+    };
+    w.onPass = [&] {
+      if (!left) return;
+      if (!tripped && w.thermal->junctionTrips_.hotDeci == 950) tripped = nowNs();
+      if (!acted && w.thermal->governor_[1].limit() < 15) acted = nowNs();
+    };
+    w.go(6 * kSec);
+    // PianoPower's battery is read once a second; the others are in the next pass.
+    const uint64_t bound = i < 5 ? 6 * kMs : 1006 * kMs;
+    CHECK(full && tripped && acted);
+    CHECK(tripped - left <= bound && acted - tripped <= 1 * kMs);
+    CHECK(gJunctionTripDeci == 950 && w.thermal->governor_[1].limit() == 0);   // 101 C is over the 95 C trip's backstop
+  }
+}
+
 // 125 C on a zone that only Policy watches: critical one second after it is reached, from readings 5 ms apart.
 static void testCritical()
 {
@@ -1956,7 +2002,7 @@ int main(int argc, char **argv)
   } scenes[] = {
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
-      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"critical", testCritical},
+      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"cool", testCoolState}, {"critical", testCritical},
       {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging}, {"gpustart", testGpuStart},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},

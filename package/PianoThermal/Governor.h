@@ -16,8 +16,8 @@
 //           4089.6 MHz), the thermal limit); floor piano-cpufreq-min0/1. A ceiling that drops applies at once.
 // thermal limit (both modes): the step_wise ladder runs per poll and per cpu-* zone on the zone's own trend, with
 //   the deepest zone target applied (the cooling device's max over its instances); the rules below are per zone: tripped is set at
-//   hotExcessDeci >= 0 (piano-cpufreq-hot, 95 C in every power state: the stock die trip, Envelope.h kMaxJunctionC;
-//   never above a zone's stock passive trip, 105/118 C; 0 = stock trips)
+//   hotExcessDeci >= 0 (piano-cpufreq-hot: 95 C, the stock die trip; 105 C on strong external power in High Power with a cool
+//   skin and battery, Envelope.h JunctionEnvelope; never above a zone's stock passive trip, 105/118 C)
 //   and cleared only when under the active release point and falling (limit -> top). At/over the
 //   trip: first crossing, unknown trend, rising, or >= trip + 5 C backstop -> one level down; falling -> one level up (never
 //   above top-1); stable -> hold. Tripped under the trip: falling -> one level up to top (in band) or clear (under release);
