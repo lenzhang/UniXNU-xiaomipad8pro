@@ -237,6 +237,7 @@ static void composed_primary(std::span<const uint32_t> spirv, unsigned mode)
         const auto times = timing::timestamps(submission);
         CHECK(times && times->end > times->begin);
     }
+    CHECK(stats.walked == 3 && stats.ibs == 3); // StreamWalk.hpp followed every submission
 }
 
 static void logical_endpoints(std::span<const uint32_t> spirv)
