@@ -319,6 +319,16 @@ static std::shared_ptr<DirectPassSampling> directRenderPassSampling(MTLRenderPas
         });
 }
 
+// Few passes carry a sample buffer: the two readers of the attachments below run only for one that does.
+static bool directRenderPassHasSamples(MTLRenderPassDescriptor* descriptor)
+{
+    auto* attachments = descriptor.sampleBufferAttachments;
+    for (NSUInteger i = 0; i < 4; ++i)
+        if (attachments[i].sampleBuffer)
+            return true;
+    return false;
+}
+
 // The render pass asks for its vertex/fragment transition: its binned chunks stamp it.
 static bool directRenderPassSamplesStages(MTLRenderPassDescriptor* descriptor)
 {
