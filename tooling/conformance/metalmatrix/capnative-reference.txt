@@ -185,3 +185,17 @@ cap.family.fmt.bgrg422 status=ok w=16 h=1 tol=f32:0.006:0 hash=ec544bd7a20b75ea
 cap.family.sampler status=ok w=16 h=1 tol=f32:0.002:0 hash=1fb3cf712f4ad910
 cap.family.heap status=ok w=16 h=1 tol=f32:0.003:0 hash=ab45c17dbd687343
 cap.family.archive status=ok w=16 h=1 tol=f32:0:0 hash=f765cbaca1ddb630
+cap.xr10.bgr10xrsrgb.blend status=ok w=64 h=1 tol=f32:0.00392157:0 hash=d4e2fbfa4f0d8603
+cap.xr10.bgr10xrsrgb.blend.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=d4e2fbfa4f0d8603
+cap.xr10.bgr10xr.chain status=ok w=64 h=1 tol=f32:0.00392157:0 hash=b20b0829551c9843
+cap.xr10.bgr10xr.chain.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=b20b0829551c9843
+cap.xr10.bgra10xr.chain status=ok w=64 h=1 tol=f32:0.00392157:0 hash=98498ffbdef6f643
+cap.xr10.bgra10xr.chain.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=98498ffbdef6f643
+cap.xr10.bgr10xrsrgb.chain status=ok w=64 h=1 tol=f32:0.00392157:0 hash=f418eb1fe6878a03
+cap.xr10.bgr10xrsrgb.chain.msaa4 status=ok w=64 h=1 tol=f32:0.00392157:0 hash=f418eb1fe6878a03
+cap.family.sampler.fragment status=ok w=16 h=1 tol=f32:0.002:0 hash=85da229e8d461083
+cap.family.sampler.vertex status=ok w=16 h=1 tol=f32:0.002:0 hash=8b4240a458156f83
+cap.family.tight-a8 status=ok w=85 h=1 tol=f32:0.003:0 hash=2e338bcc33680975
+cap.family.heap-argument.166 status=ok w=16 h=1 tol=f32:0.006:0 hash=0f70c28ef9196ff4
+cap.family.heap-argument.501 status=ok w=16 h=1 tol=f32:0.006:0 hash=733cb88549892de3
+cap.family.heap-argument.160 status=ok w=16 h=1 tol=f32:0.006:0 hash=db53aeffd570be58

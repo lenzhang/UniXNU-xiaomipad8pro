@@ -33,6 +33,9 @@
 #import <objc/message.h>
 
 // A device answer that is not in the public MTLDevice protocol: -1 when the device does not implement the selector.
+static id<MTLLibrary> capLibrary(NSString *body, NSString **err);
+static id<MTLRenderPipelineState> capRender(id<MTLLibrary> lib, NSString *vs, NSString *fs, void (^set)(MTLRenderPipelineDescriptor *), NSString **err);
+static id<MTLTexture> capTexture(MTLPixelFormat f, int w, int h, MTLTextureUsage usage, MTLStorageMode mode);
 static int capAnswer(const char *selector) {
   SEL sel = sel_registerName(selector);
   if (![(id)D respondsToSelector:sel]) return -1;
@@ -452,8 +455,7 @@ static void famCapNative(void) {
   const MTLPixelFormat xr[] = {MTLPixelFormatBGR10_XR, MTLPixelFormatBGRA10_XR, MTLPixelFormatBGR10_XR_sRGB};
   const char *xrn[] = {"bgr10xr", "bgra10xr", "bgr10xrsrgb"};
   // Blending into XR: the source is held to the format's range before the blend, alpha to one (both measured on Apple's GPU).
-  // MTL 555 is left out: an M5 Pro clamps its blend source to the range of the encoded values, no other sRGB format's rule.
-  for (int fi = 0; fi < 2; fi++) for (int ms = 1; ms <= 4; ms += 3) {
+  for (int fi = 0; fi < 3; fi++) for (int ms = 1; ms <= 4; ms += 3) {
     const MTLPixelFormat pf = xr[fi];
     add([NSString stringWithFormat:@"cap.xr10.%s.blend%s", xrn[fi], ms > 1 ? ".msaa4" : ""], ^NSString * {
       const int W = 8, H = 8;
@@ -498,6 +500,54 @@ static void famCapNative(void) {
       [re endEncoding];
       NSString *e = finish(cb);
       if (e) return e;
+      TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+      gTol = tolF(2.0f / 510, 0);
+      return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
+    });
+  }
+  // Every blend of a pass holds its result to the range too: two sums beyond the maximum and a difference, and the other way round.
+  for (int fi = 0; fi < 3; fi++) for (int ms = 1; ms <= 4; ms += 3) {
+    const MTLPixelFormat pf = xr[fi];
+    add([NSString stringWithFormat:@"cap.xr10.%s.chain%s", xrn[fi], ms > 1 ? ".msaa4" : ""], ^NSString * {
+      const int W = 8, H = 8;
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary(@"fragment float4 color_fs(constant float4 &c [[buffer(0)]]) { return c; }\n", &e);
+      if (!lib) return e;
+      id<MTLRenderPipelineState> ps[2];
+      for (int minus = 0; minus < 2; minus++) {
+        ps[minus] = capRender(lib, @"full_vs", @"color_fs", ^(MTLRenderPipelineDescriptor *d) {
+          MTLRenderPipelineColorAttachmentDescriptor *a = d.colorAttachments[0];
+          d.rasterSampleCount = ms;
+          a.pixelFormat = pf; a.blendingEnabled = YES;
+          a.sourceRGBBlendFactor = a.destinationRGBBlendFactor = MTLBlendFactorOne;
+          a.sourceAlphaBlendFactor = MTLBlendFactorZero; a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+          a.rgbBlendOperation = minus ? MTLBlendOperationReverseSubtract : MTLBlendOperationAdd;
+        }, &e);
+        if (!ps[minus]) return e;
+      }
+      id<MTLTexture> rt = capTexture(pf, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate), color = rt;
+      if (ms > 1) {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
+        md.textureType = MTLTextureType2DMultisample; md.sampleCount = ms;
+        md.usage = MTLTextureUsageRenderTarget; md.storageMode = MTLStorageModePrivate;
+        color = [D newTextureWithDescriptor:md];
+      }
+      if (!rt || !color) return @"unsupported: XR10 target";
+      MTLRenderPassDescriptor *rp = passColor(color, MTLLoadActionClear, MTLClearColorMake(0.25, 0.25, 0.25, 0.5));
+      if (ms > 1) { rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; rp.colorAttachments[0].resolveTexture = rt; }
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+      const float amount[4] = {0.9f, 0.7f, 0.3f, 1};
+      for (int half = 0; half < 2; half++) {
+        [re setScissorRect:(MTLScissorRect){(NSUInteger)(half * W / 2), 0, (NSUInteger)(W / 2), (NSUInteger)H}];
+        [re setFragmentBytes:amount length:16 atIndex:0];
+        for (int i = 0; i < 3; i++) {
+          [re setRenderPipelineState:ps[(i == 2) != half]];
+          [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+      }
+      [re endEncoding];
+      if ((e = finish(cb))) return e;
       TUni tu = {W, H, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
       gTol = tolF(2.0f / 510, 0);
       return drawTextured(rt, nil, "fs_tex_read", tu, W, H);
@@ -1160,6 +1210,126 @@ static void famCapFamilyRows(void) {
     sd.lodMinClamp = 1.5f; sd.lodMaxClamp = 3.25f;
     return capReadback([Q commandBuffer], lib, @[t], [D newSamplerStateWithDescriptor:sd], 0.002f);
   });
+  // min_lod_clamp() in a fragment function (an interpolated coordinate, a bias, a gradient) and in a vertex function: level n is n / 8
+  for (int vertex = 0; vertex < 2; vertex++) add(vertex ? @"cap.family.sampler.vertex" : @"cap.family.sampler.fragment", ^NSString * {
+    NSString *e = nil;
+    id<MTLLibrary> lib = capLibrary(@"struct V { float4 p [[position]]; float2 uv; float lod [[flat]]; };\n"
+        "vertex V plain_vs(uint id [[vertex_id]]) { float2 c(id & 1, id >> 1); return {float4(c * 4 - 1, 0.5, 1), c * 2, 0}; }\n"
+        "vertex V clamped_vs(uint id [[vertex_id]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  float2 c(id & 1, id >> 1); return {float4(c * 4 - 1, 0.5, 1), c * 2, t.sample(s, float2(0.5), gradient2d(float2(0), float2(0)), min_lod_clamp(3)).x}; }\n"
+        "fragment float4 passed_fs(V v [[stage_in]]) { return v.lod; }\n"
+        "fragment float4 clamped_fs(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  return float4(t.sample(s, v.uv, min_lod_clamp(2)).x, t.sample(s, v.uv, bias(1), min_lod_clamp(3.5)).x,\n"
+        "                t.sample(s, v.uv, gradient2d(float2(0), float2(0)), min_lod_clamp(4)).x, t.sample(s, v.uv).x); }\n"
+        "kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> c [[texture(0)]]) { for (uint i = 0; i < 16; ++i) o[i] = c.read(uint2(i % 4, i / 4) * 16 + 8); }\n", &e);
+    if (!lib) return e;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float width:64 height:64 mipmapped:YES];
+    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [D newTextureWithDescriptor:d];
+    const uint16_t half[] = {0x0000, 0x3000, 0x3400, 0x3600, 0x3800, 0x3900, 0x3a00}; // 0, 1/8 .. 6/8
+    uint16_t texels[64 * 64];
+    for (int l = 0; l < 7; l++) {
+      for (int i = 0; i < 64 * 64; i++) texels[i] = half[l];
+      [t replaceRegion:MTLRegionMake2D(0, 0, 64 >> l, 64 >> l) mipmapLevel:l withBytes:texels bytesPerRow:128 >> l];
+    }
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.mipFilter = MTLSamplerMipFilterLinear;
+    id<MTLSamplerState> sampler = [D newSamplerStateWithDescriptor:sd];
+    id<MTLRenderPipelineState> ps = capRender(lib, vertex ? @"clamped_vs" : @"plain_vs", vertex ? @"passed_fs" : @"clamped_fs", nil, &e);
+    if (!ps) return e;
+    id<MTLTexture> rt = capTexture(MTLPixelFormatRGBA32Float, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate);
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0))];
+    [re setRenderPipelineState:ps];
+    [re setVertexTexture:t atIndex:0]; [re setVertexSamplerState:sampler atIndex:0];
+    [re setFragmentTexture:t atIndex:0]; [re setFragmentSamplerState:sampler atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    return capReadback(cb, lib, @[rt], nil, 0.002f);
+  });
+  // a writable A8 texture over a buffer of Metal's minimum length, which ends at its last texel: a kernel stores two rows, a draw samples
+  // all, and the bytes of the buffer (the gaps between the rows included) are read by the CPU
+  add(@"cap.family.tight-a8", ^NSString * {
+    enum { W = 17, H = 5, PITCH = 64, BYTES = PITCH * (H - 1) + W };
+    NSString *e = nil;
+    id<MTLLibrary> lib = capLibrary(@"kernel void store_cs(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(0, 0, 0, (p.x + 20 * p.y + 1) / 255.0), uint2(p.x, p.y * 4)); }\n"
+        "fragment float4 sample_fs(float4 p [[position]], texture2d<float> t [[texture(0)]]) { constexpr sampler s; return t.sample(s, p.xy / float2(17, 5)); }\n"
+        "kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> c [[texture(0)]]) { for (uint i = 0; i < 16; ++i) o[i] = c.read(uint2(i * 5 % 17, i % 5)); }\n", &e);
+    if (!lib) return e;
+    id<MTLComputePipelineState> store = capPipeline(lib, @"store_cs", &e);
+    id<MTLRenderPipelineState> ps = store ? capRender(lib, @"full_vs", @"sample_fs", nil, &e) : nil;
+    if (!ps) return e;
+    id<MTLBuffer> bytes = [D newBufferWithLength:BYTES options:MTLResourceStorageModeShared];
+    for (int i = 0; i < BYTES; i++) ((uint8_t *)bytes.contents)[i] = (uint8_t)(i * 7 + 3);
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatA8Unorm width:W height:H mipmapped:NO];
+    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> t = [bytes newTextureWithDescriptor:d offset:0 bytesPerRow:PITCH];
+    id<MTLTexture> rt = capTexture(MTLPixelFormatRGBA32Float, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate);
+    if (!t || !rt) return @"no texture";
+    id<MTLCommandBuffer> cb = [Q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:store];
+    [ce setTexture:t atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(W, 2, 1) threadsPerThreadgroup:MTLSizeMake(W, 1, 1)];
+    [ce endEncoding];
+    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0))];
+    [re setRenderPipelineState:ps];
+    [re setFragmentTexture:t atIndex:0];
+    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [re endEncoding];
+    if ((e = capReadback(cb, lib, @[rt], nil, 0.003f))) return e;
+    id<MTLBuffer> stored = buf(NULL, 4 * 276);
+    for (int i = 0; i < 276; i++) ((float *)stored.contents)[i] = i < BYTES ? ((uint8_t *)bytes.contents)[i] / 255.0f : 0;
+    readBufferF32(stored, 276);
+    return nil;
+  });
+  // textures that an argument buffer names and only useHeap: declares: two PVRTC images and a one-plane video image
+  for (int hi = 0; hi < 3; hi++) {
+    const MTLPixelFormat pf = (MTLPixelFormat[]){MTLPixelFormatPVRTC_RGBA_4BPP, MTLPixelFormatPVRTC_RGB_2BPP, (MTLPixelFormat)501}[hi];
+    add([NSString stringWithFormat:@"cap.family.heap-argument.%lu", (unsigned long)pf], ^NSString * {
+      NSString *e = nil;
+      id<MTLLibrary> lib = capLibrary(@"struct Bag { texture2d<float> t [[id(0)]]; };\n"
+          "fragment float4 bag_fs(float4 p [[position]], constant Bag &b [[buffer(0)]]) { return b.t.read(uint2(p.xy)); }\n"
+          "kernel void read_cs(device float4 *o [[buffer(0)]], texture2d<float> c [[texture(0)]]) { for (uint i = 0; i < 16; ++i) o[i] = c.read(uint2(i * 7 % 32, i * 2)); }\n", &e);
+      if (!lib) return e;
+      id<MTLRenderPipelineState> ps = capRender(lib, @"full_vs", @"bag_fs", nil, &e);
+      if (!ps) return e;
+      id<MTLTexture> rt = capTexture(MTLPixelFormatRGBA32Float, 32, 32, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate);
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:32 height:32 mipmapped:NO];
+      d.usage = MTLTextureUsageShaderRead | (hi == 2 ? MTLTextureUsageRenderTarget : 0);
+      d.storageMode = MTLStorageModeShared;
+      const MTLSizeAndAlign size = [D heapTextureSizeAndAlignWithDescriptor:d];
+      if (!size.size) return @"unsupported: format in a heap";
+      MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+      hd.storageMode = MTLStorageModeShared; hd.size = 2 * (size.size + size.align);
+      id<MTLHeap> heap = [D newHeapWithDescriptor:hd];
+      id<MTLTexture> t = [heap newTextureWithDescriptor:d];
+      if (!t || !rt) return @"no heap texture";
+      id<MTLCommandBuffer> cb = [Q commandBuffer];
+      id<MTLRenderCommandEncoder> re;
+      if (hi == 2) {
+        re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionClear, MTLClearColorMake(0.25, 0.5, 0.75, 1))];
+        [re endEncoding];
+      } else {
+        uint8_t blocks[512];
+        uint32_t state = 0x2468ace;
+        for (int i = 0; i < 512; i++) { state = state * 1103515245u + 12345u; blocks[i] = (uint8_t)(state >> 16); }
+        [t replaceRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0 withBytes:blocks bytesPerRow:0];
+      }
+      id<MTLFunction> fs = [lib newFunctionWithName:@"bag_fs"];
+      id<MTLArgumentEncoder> ae = [fs newArgumentEncoderWithBufferIndex:0];
+      id<MTLBuffer> bag = buf(NULL, ae.encodedLength);
+      [ae setArgumentBuffer:bag offset:0];
+      [ae setTexture:t atIndex:0];
+      re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0))];
+      [re setRenderPipelineState:ps];
+      [re useHeap:heap stages:MTLRenderStageFragment];
+      [re setFragmentBuffer:bag offset:0 atIndex:0];
+      [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+      [re endEncoding];
+      return capReadback(cb, lib, @[rt], nil, 0.006f);
+    });
+  }
   // a placement heap: two buffers and a texture at chosen offsets, one of them aliased; a linear texture over a buffer of the heap
   add(@"cap.family.heap", ^NSString * {
     NSString *e = nil;
