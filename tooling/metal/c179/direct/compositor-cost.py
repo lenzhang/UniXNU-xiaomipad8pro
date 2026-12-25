@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""compositor-cost.sh's limits: compositor-cost.py INSTALLED-LINES NEW-LINES"""
+import re
+import sys
+
+PER_FRAME = ["cpu_ms", "kernel_calls", "submits", "waits", "allocs", "maps", "transient_mib", "cache_cleans", "peak_transient_mib"]
+SCRATCH_MIB, IDLE_MIB, LATE = 50, 4, 1.20
+
+
+def numbers(line):
+    row = {k: float(v) for k, v in re.findall(r"(\w+)=(-?[\d.]+)(?=\s|$)", line)}
+    row["cache_cleans"] = row["passes"] + row["flushes"]
+    return row
+
+
+def read(path):
+    """(scene, frames in flight) -> the least of each number over the runs."""
+    rows = {}
+    with open(path) as lines:
+        for line in lines:
+            row = numbers(line)
+            key = re.search(r"scene=(\w+)", line)[1], int(row["in_flight"])
+            best = rows.setdefault(key, row)
+            for name, value in row.items():
+                best[name] = min(best.get(name, value), value)
+    return rows
+
+
+def limits(scene, flight, old):
+    for name in PER_FRAME:
+        if name == "cpu_ms" and flight == 2:
+            continue    # run side by side
+        # A twentieth of an event per frame, or of a MiB, is one event of the whole run.
+        yield name, old[name] * 1.05 + 0.05
+    yield "end_mib", old["end_mib"] + SCRATCH_MIB
+    yield "peak_mib", old["peak_mib"] + SCRATCH_MIB
+    if flight == 2:
+        yield "idle_mib", old["idle_mib"] + IDLE_MIB
+    if scene == "capture":
+        yield "early_captures", old["early_captures"]
+        yield "ring_late_ms", old["ring_late_ms"] * LATE + 0.5
+
+
+def compare(old, new):
+    """(row, installed, new, limit, holds) of every limit."""
+    for key in sorted(old):
+        if key not in new:
+            yield f"{key[0]}/{key[1]}", 0, 0, 0, False
+            continue
+        for name, limit in limits(*key, old[key]):
+            yield f"{key[0]}/{key[1]} {name}", old[key][name], new[key][name], limit, new[key][name] <= limit
+
+
+def main(argv):
+    rows = list(compare(read(argv[1]), read(argv[2])))
+    failed = sum(not row[4] for row in rows)
+    print(f"{'row':32} {'installed':>10} {'new':>10} {'limit':>10}")
+    for name, was, now, limit, holds in rows:
+        print(f"{name:32} {was:10.2f} {now:10.2f} {limit:10.2f}{'' if holds else '  FAIL'}")
+    print(f"COMPOSITOR COST {'FAIL' if failed or not rows else 'PASS'}: {failed} of {len(rows)} rows over their limit")
+    return bool(failed or not rows)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

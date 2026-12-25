@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include "DirectBundleHost.hpp"
+#include "../../direct-a830/render/DirectRenderC.h"
 
 @interface NSObject (CompositorCost)
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
@@ -121,6 +122,10 @@ int main(int argc, char** argv)
         if (!bundle) { std::printf("FAIL: dlopen %s\n", dlerror()); return 1; }
         id<MTLDevice> device = [[NSClassFromString(@"NativeAdrenoMetalDevice") alloc] initWithAcceleratorPort:0x1000u];
         if (!device) { std::puts("FAIL: no device"); return 1; }
+        void* engine = dlopen([@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/libpiano_a830_direct.dylib"].fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW);
+        auto* fetches = reinterpret_cast<decltype(&piano_render_fbf_sync_stats)>(engine ? dlsym(engine, "piano_render_fbf_sync_stats") : nullptr);
+        if (!fetches) { std::puts("FAIL: no piano_render_fbf_sync_stats in the engine"); return 1; }
+        struct piano_render_fbf_sync_stats fetchedBefore{}, fetched{};
         host<void()>("piano_phase3_host_enable_display_holds")();
         host<void(uint32_t, uint32_t)>("piano_phase3_host_gpu_timeline")(20000, weather ? 60000 : 30000);
         // Tablet 1, u5-m, Weather: 6.9 ms and 3.7 ms for a 52 MiB BO (WindowServer's samples over its allocations).
@@ -213,6 +218,7 @@ int main(int argc, char** argv)
                 if (f == warm) {
                     host<void()>("piano_phase3_host_reset_peaks")();
                     before = stats();
+                    fetches(&fetchedBefore);
                     cpu = cpuMs();
                 }
                 [CATransaction begin];
@@ -253,20 +259,22 @@ int main(int argc, char** argv)
         [shown.back() waitUntilCompleted];
         const double spent = cpuMs() - cpu;
         const auto after = stats();
+        fetches(&fetched);
         unsigned failed = 0;
         for (auto cb : shown)
             failed += cb.status != MTLCommandBufferStatusCompleted;
         shown.clear();
-        usleep(6000000);   // longer than the idle pool (250 ms) and the pass scratch (two periods of 2 s, each up to 0.5 s late)
+        if (!getenv("COMPOSITOR_COST_NO_IDLE"))
+            usleep(6000000);   // longer than the idle pool (250 ms) and the pass scratch (two periods of 2 s, each up to 0.5 s late)
         const auto idle = stats();
         const auto per = [&](double v) { return v / frames; };
         std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u cpu_ms=%.2f kernel_calls=%.1f submits=%.2f "
-                    "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f transient_mib=%.2f "
+                    "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f flushes=%.1f transient_mib=%.2f "
                     "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u ring_late_ms=%.2f ring_latest_ms=%.2f\n",
                     scene.c_str(), frames, inFlight, W, H, failed, per(spent), per(after.kernelCalls - before.kernelCalls),
                     per(after.submits - before.submits), per(after.waits - before.waits), per(after.sleepingWaits - before.sleepingWaits),
                     per(after.boAllocs - before.boAllocs), per(after.boFrees - before.boFrees), per(after.freesRefused - before.freesRefused), per(after.boMaps - before.boMaps),
-                    per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles),
+                    per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles), per(fetched.sysmem_flushes - fetchedBefore.sysmem_flushes),
                     per((after.transientBytes - before.transientBytes) / 1048576.0), after.peakTransientBytes / 1048576.0,
                     after.peakLiveBytes / 1048576.0, after.liveBytes / 1048576.0, idle.liveBytes / 1048576.0, handed, early, early ? lateMs / early : 0, latestMs);
         return failed ? 1 : 0;
