@@ -41,7 +41,7 @@ if probe_match "survey headers store-free" grep -nE '"str|volatile[^;]*\*[^;]*[^
 fi
 for f in CameraPower.h CameraStream.h; do   # level 3 likewise through CameraStream.h's put()/putQuiet() (its own allowlist)
   if probe_match "$f stores" grep -nE 'ops\.wr(Quiet)?\(' "$P/$f" > "$O/host-tests/stores.txt" &&
-     grep -vE '^[0-9]+:    ops\.wr(Quiet)?\(pa, v(alue)?(, what)?\);$' "$O/host-tests/stores.txt"; then
+     probe_match "$f stores outside put()" grep -vE '^[0-9]+:    ops\.wr(Quiet)?\(pa, v(alue)?(, what)?\);$' "$O/host-tests/stores.txt"; then
     echo "Error: $f stores outside put()/putQuiet()" >&2; exit 1
   fi
 done
