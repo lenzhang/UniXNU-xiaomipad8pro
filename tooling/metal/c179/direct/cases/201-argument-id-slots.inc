@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-// dm-197: an argument buffer outlives the objects its IDs name. An ID carries the table row the shader reads
+// dm-201: an argument buffer outlives the objects its IDs name. An ID carries the table row the shader reads
 // (HandleTable.hpp), so the row of a texture that is gone goes to the next object, and the old ID, still in the
 // buffer or copied there by the GPU, must read the neutral image, not the new texture. Zero and an ID nobody was
 // given read it too. The table grows with the live IDs, and every live ID keeps finding its own texture.
 
-static void dm197(id<MTLDevice> device, char**)
+static void dm201(id<MTLDevice> device, char**)
 {
     NSError* error = nil;
     auto library = [device newLibraryWithSource:@R"msl(
@@ -16,9 +16,9 @@ static void dm197(id<MTLDevice> device, char**)
             out[i] = a.t[i].read(uint2(0)).x;
         }
     )msl" options:nil error:&error];
-    require(library != nil, error.localizedDescription.UTF8String ?: "dm197 compile the kernel");
+    require(library != nil, error.localizedDescription.UTF8String ?: "dm201 compile the kernel");
     auto pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"readImages"] error:&error];
-    require(pipeline != nil, error.localizedDescription.UTF8String ?: "dm197 create the pipeline");
+    require(pipeline != nil, error.localizedDescription.UTF8String ?: "dm201 create the pipeline");
     constexpr size_t count = 48;
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
                                                                     width:8 height:8 mipmapped:NO];
@@ -26,7 +26,7 @@ static void dm197(id<MTLDevice> device, char**)
     desc.usage = MTLTextureUsageShaderRead;
     const auto texture = [&](uint32_t value) {
         id<MTLTexture> result = [device newTextureWithDescriptor:desc];
-        require(result != nil, "dm197 texture");
+        require(result != nil, "dm201 texture");
         std::array<uint32_t, 64> texels;
         texels.fill(value);
         [result replaceRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0 withBytes:texels.data() bytesPerRow:32];
@@ -36,7 +36,7 @@ static void dm197(id<MTLDevice> device, char**)
     auto data = [device newBufferWithLength:count * 8 options:MTLResourceStorageModeShared];
     auto source = [device newBufferWithLength:count * 8 options:MTLResourceStorageModeShared];
     auto output = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
-    require(queue && data && source && output, "dm197 buffers");
+    require(queue && data && source && output, "dm201 buffers");
     auto* ids = static_cast<uint64_t*>(source.contents);
     auto* read = static_cast<uint32_t*>(output.contents);
 
@@ -46,7 +46,7 @@ static void dm197(id<MTLDevice> device, char**)
     callback(+[](const detail::MockDispatch& d) {
         const auto rows = d.lookups[0];
         rowCount = rows.size() / 4;
-        require(rowCount && !(rowCount & (rowCount - 1)), "dm197 the table has a power of two of rows");
+        require(rowCount && !(rowCount & (rowCount - 1)), "dm201 the table has a power of two of rows");
         size_t elements = 1;
         for (size_t i = 0; i < rowCount; ++i)
             elements += rows[4 * i + 2] != 0;
@@ -62,7 +62,7 @@ static void dm197(id<MTLDevice> device, char**)
                 const auto image = std::ranges::find_if(d.images, [&](const auto& one) {
                     return one.slot / stride == element && one.width == 8;
                 });
-                require(image != d.images.end(), "dm197 the element is a resident image");
+                require(image != d.images.end(), "dm201 the element is a resident image");
                 std::memcpy(&texel, image->bytes.data(), 4);
             }
             std::memcpy(d.arguments[1].bytes.data() + 4 * i, &texel, 4);
@@ -97,7 +97,7 @@ static void dm197(id<MTLDevice> device, char**)
         [resident addObject:gone];
         [resident addObject:kept];
         run();
-        require(read[0] == 0x11 && read[1] == 0x22 && !read[2] && !read[3], "dm197 live, zero and unknown IDs");
+        require(read[0] == 0x11 && read[1] == 0x22 && !read[2] && !read[3], "dm201 live, zero and unknown IDs");
         [resident removeObject:gone];
     }
     // Command buffers and their encoders let go of the texture.
@@ -111,11 +111,11 @@ static void dm197(id<MTLDevice> device, char**)
         if (!next)
             usleep(10000);
     }
-    require(next && next.gpuResourceID._impl != stale, "dm197 the next texture takes the row, not the ID");
+    require(next && next.gpuResourceID._impl != stale, "dm201 the next texture takes the row, not the ID");
     ids[2] = next.gpuResourceID._impl;
     [resident addObject:next];
     run();
-    require(!read[0] && read[1] == 0x22 && read[2] == 0x33, "dm197 an ID that outlives its texture reads zero");
+    require(!read[0] && read[1] == 0x22 && read[2] == 0x33, "dm201 an ID that outlives its texture reads zero");
 
     const size_t before = rowCount;
     for (size_t i = 4; i < count; ++i) {
@@ -124,10 +124,10 @@ static void dm197(id<MTLDevice> device, char**)
     }
     run();
     callback(nullptr);
-    require(rowCount > before && rowCount >= count, "dm197 the table grows");
-    require(!read[0] && read[1] == 0x22 && read[2] == 0x33 && !read[3], "dm197 the first IDs over the grown table");
+    require(rowCount > before && rowCount >= count, "dm201 the table grows");
+    require(!read[0] && read[1] == 0x22 && read[2] == 0x33 && !read[3], "dm201 the first IDs over the grown table");
     for (size_t i = 4; i < count; ++i)
-        require(read[i] == 0x100 + i, "dm197 every live ID reads its own texture");
-    printf("dm-197: rows %zu then %zu; stale 0x%llx, its row's next 0x%llx\n", before, rowCount,
+        require(read[i] == 0x100 + i, "dm201 every live ID reads its own texture");
+    printf("dm-201: rows %zu then %zu; stale 0x%llx, its row's next 0x%llx\n", before, rowCount,
            (unsigned long long)stale, (unsigned long long)next.gpuResourceID._impl);
 }
