@@ -90,7 +90,7 @@ static NAMDirectFunctionHandle* directHandle(id<MTLDevice> device, id pipeline, 
 @end
 
 @implementation NAMDirectTable
-- (MTLResourceID)gpuResourceID { return {[self globalTraceObjectID]}; }
+- (MTLResourceID)gpuResourceID { return {[self argumentID]}; }
 - (NSUInteger)allocatedSize { return _storage.allocatedSize; }
 - (void)writeWord:(uint32_t)word atIndex:(NSUInteger)index
 {

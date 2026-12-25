@@ -1017,6 +1017,7 @@ void test_forged_entries(const std::filesystem::path& root)
         {"unconditional single-group folding", [](FileHeader& h) { h.format_version = 8; }},
         {"pre-native half", [](FileHeader& h) { h.format_version = 7; }},
         {"no slice order", [](FileHeader& h) { h.format_version = 11; }},
+        {"searched handle tables", [](FileHeader& h) { h.format_version = 14; }},
         {"vector prefix on streaming binding", [](FileHeader& h) { h.isam_prefix_words[0] = 2; }},
         {"byte ISAM requirement on streaming binding", [](FileHeader& h) { h.isam_byte_bindings |= 1u; }},
         {"previous native lowering", [](FileHeader& h) { h.format_version = 5; }},

@@ -1,0 +1,752 @@
+--- a/crates/metal2vulkan/src/bind/heap.rs
++++ b/crates/metal2vulkan/src/bind/heap.rs
+@@ -685,6 +685,18 @@
+         shape: &BindShape,
+         reach: impl Fn(metal::RenderStages) -> Vec<Stage>,
+     ) -> Result<Option<HeapPlanner<'a>>, BindError> {
++        if profile.fields().handle_domain != crate::device::HandleDomain::Table
++            && [
++                SyntheticBinding::HandleTable,
++                SyntheticBinding::SamplerTable,
++                SyntheticBinding::FunctionTableDirectory,
++            ]
++            .into_iter()
++            .any(|kind| !tables(layout, kind).is_empty())
++        {
++            // The tables below are sorted; a slotted domain's are its consumer's.
++            return Err(internal("a slotted handle table is its consumer's to write"));
++        }
+         let sampler_tables = tables(layout, SyntheticBinding::SamplerTable);
+         let directories = tables(layout, SyntheticBinding::FunctionTableDirectory);
+         let snapshots = tables(layout, SyntheticBinding::FunctionTableSnapshot);
+--- a/crates/metal2vulkan/src/device/policy.rs
++++ b/crates/metal2vulkan/src/device/policy.rs
+@@ -18,7 +18,7 @@
+ pub struct DevicePolicy {
+     /// How pointer values resolve to resources (v1 ships `ResidentTable` only).
+     pub pointer_domain: PointerDomain,
+-    /// How resource handles resolve (v1 ships `Table` only).
++    /// How resource handles resolve (`Table`: any IDs, and the only one the binder plans).
+     pub handle_domain: HandleDomain,
+     /// Whether accesses are contained to the resources the binder supplied.
+     pub containment: ContainmentPolicy,
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -666,13 +666,22 @@
+     ResidentTable,
+ }
+ 
+-/// How resource handles are resolved. v1 ships `Table` only.
++/// How resource handles are resolved: the handle table's order, and with it how a shader finds a
++/// resource ID's entry.
+ #[non_exhaustive]
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+ pub enum HandleDomain {
+-    /// The handle table plus the set-1 heap.
++    /// The handle table plus the set-1 heap, the table sorted by resource ID: any 64-bit IDs, each
++    /// found by a binary search. The binder's form ([`crate::bind`]).
+     Table,
++    /// The handle table plus the set-1 heap, for a consumer that makes its own resource IDs: an
++    /// ID's low word is its slot, and the table's length a power of two in which the slots of its
++    /// IDs, modulo that length, are nonzero and distinct. An ID's entry is at its slot modulo the
++    /// length, so one entry's read and one compare resolve it. Entry 0 is the null entry, and an
++    /// entry no ID takes is one too. The consumer writes the tables: [`crate::bind`] refuses a
++    /// profile of this domain.
++    SlottedTable,
+ }
+ 
+ /// Out-of-bounds containment encoding.
+--- a/crates/metal2vulkan/src/lower/access/function_table.rs
++++ b/crates/metal2vulkan/src/lower/access/function_table.rs
+@@ -229,6 +229,11 @@
+         )
+         .into());
+     }
++    let order = handles::Order::of(cx.profile.fields().handle_domain);
++    if addressed && order == handles::Order::Slotted {
++        // The null entry's reads take the last entry's address, which a slotted table leaves null.
++        return Err(cx.invariant("an addressed function-table directory of slotted ids"));
++    }
+     let (words, storage_buffers) = match (addressed, has_array(cx)) {
+         (true, _) => (TableWords::Addressed, 1),
+         (false, true) => (TableWords::Heap, 1),
+@@ -237,6 +242,7 @@
+     let reads = TableReads { ids, words };
+     if cx.families.access.function_tables.is_none() {
+         cx.families.access.function_tables = Some(reads);
++        cx.families.access.table_order = order;
+         cx.descriptors = cx.descriptors.plus(&DescriptorCounts {
+             storage_buffers,
+             ..DescriptorCounts::default()
+@@ -259,11 +265,17 @@
+ 
+ /// The words of the directory's search, counted once per module, with the census name of the reads
+ /// that call it.
+-pub fn routine_words(tables: Option<TableReads>) -> impl Iterator<Item = (&'static str, u64)> {
++pub fn routine_words(
++    tables: Option<TableReads>,
++    order: handles::Order,
++) -> impl Iterator<Item = (&'static str, u64)> {
+     tables
+         .map(|reads| {
+-            let words =
+-                handles::lookup_routine_words(reads.ids == HandleIds::U64, lookup_form(reads));
++            let words = handles::lookup_routine_words(
++                reads.ids == HandleIds::U64,
++                order,
++                lookup_form(reads),
++            );
+             ("access.function_table.word", u64::from(words))
+         })
+         .into_iter()
+@@ -290,6 +302,7 @@
+         mb,
+         directory_symbol(plan.stage),
+         reads.ids == HandleIds::U64,
++        plan.families.access.table_order,
+     )?;
+     let lookup = handles::define_lookup(mb, directory, lookup_form(reads))?;
+     if reads.words == TableWords::Addressed {
+--- a/crates/metal2vulkan/src/lower/access/handle.rs
++++ b/crates/metal2vulkan/src/lower/access/handle.rs
+@@ -795,6 +795,7 @@
+     };
+     if planned.is_none() {
+         *planned = Some(ids);
++        cx.families.access.table_order = handles::Order::of(cx.profile.fields().handle_domain);
+         cx.descriptors = cx.descriptors.plus(&DescriptorCounts {
+             storage_buffers: 1,
+             ..DescriptorCounts::default()
+@@ -810,13 +811,14 @@
+ /// The words of the handle-table and sampler-table searches a function's heap handle loads call,
+ /// with the census name of the strategy that calls each: counted once per module, not per load.
+ pub fn routine_words(plan: &AccessPlan) -> impl Iterator<Item = (&'static str, u64)> {
+-    let form = plan.lookup();
++    let (form, order) = (plan.lookup(), plan.table_order);
+     let handles = plan.handle_table.map(move |ids| {
+-        let words = handles::lookup_routine_words(ids == HandleIds::U64, form);
++        let words = handles::lookup_routine_words(ids == HandleIds::U64, order, form);
+         ("access.handle.lookup", u64::from(words))
+     });
+-    let samplers = plan.sampler_table.map(|ids| {
+-        let words = handles::lookup_routine_words(ids == HandleIds::U64, handles::Lookup::Entry);
++    let samplers = plan.sampler_table.map(move |ids| {
++        let words =
++            handles::lookup_routine_words(ids == HandleIds::U64, order, handles::Lookup::Entry);
+         ("access.handle.sampler_lookup", u64::from(words))
+     });
+     handles.into_iter().chain(samplers)
+@@ -865,7 +867,12 @@
+     let Some(ids) = plan.families.access.handle_table else {
+         return Ok(None);
+     };
+-    let table = handles::declare_table(mb, table_symbol(plan.stage), ids == HandleIds::U64)?;
++    let table = handles::declare_table(
++        mb,
++        table_symbol(plan.stage),
++        ids == HandleIds::U64,
++        plan.families.access.table_order,
++    )?;
+     let lookup = handles::define_lookup(mb, table, plan.families.access.lookup())?;
+     Ok(Some(HandleTable { lookup, table }))
+ }
+@@ -877,7 +884,8 @@
+         return Ok(None);
+     };
+     let sym = sampler_table_symbol(plan.stage);
+-    let table = handles::declare_table(mb, sym, ids == HandleIds::U64)?;
++    let order = plan.families.access.table_order;
++    let table = handles::declare_table(mb, sym, ids == HandleIds::U64, order)?;
+     let lookup = handles::define_lookup(mb, table, handles::Lookup::Entry)?;
+     Ok(Some(HandleTable { lookup, table }))
+ }
+--- a/crates/metal2vulkan/src/lower/access/mod.rs
++++ b/crates/metal2vulkan/src/lower/access/mod.rs
+@@ -742,6 +742,9 @@
+     /// sampler table ([`handle`]), one more storage descriptor, and its search reads the ids as
+     /// this.
+     pub sampler_table: Option<handle::HandleIds>,
++    /// Where the function's handle table, sampler table and function-table directory hold an id's
++    /// entry: the profile's `HandleDomain`.
++    pub table_order: crate::memory::handles::Order,
+     /// Memory-plan slots whose Metal address (`SlotGuestBase`) a pointer compare reads
+     /// ([`mod@pointer`]): a slot no access bounds gets the window `Whole`, so the binder plans it
+     /// and writes the field.
+@@ -869,7 +872,10 @@
+ /// handle-table and function-table-directory searches and the resident-set search.
+ pub fn routine_words(plan: &AccessPlan) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+     handle::routine_words(plan)
+-        .chain(function_table::routine_words(plan.function_tables))
++        .chain(function_table::routine_words(
++            plan.function_tables,
++            plan.table_order,
++        ))
+         .chain(dynamic::routine_words(&plan.dynamic))
+ }
+ 
+--- a/crates/metal2vulkan/src/memory/handles.rs
++++ b/crates/metal2vulkan/src/memory/handles.rs
+@@ -33,7 +33,10 @@
+ //! has the static domain's null handle and needs no switch. The table's first entry is the null
+ //! entry `{0, 0, 0}` (Metal's nil resource id), so it is never empty and every entry the search
+ //! reads is inside it; it holds at most [`TABLE_CAPACITY`] entries, the reach of the
+-//! [`SEARCH_STEPS`]-step branch-free search. A value whose roots are `Dynamic` and possibly null is
++//! [`SEARCH_STEPS`]-step branch-free search. Under `HandleDomain::SlottedTable` the IDs are the
++//! consumer's own, their low word a slot, and an ID's entry is at its slot modulo the table's length,
++//! a power of two ([`Order::Slotted`]): one read in place of the search, whatever the handle's index
++//! is, with the same compare and the same neutral for a miss. A value whose roots are `Dynamic` and possibly null is
+ //! a heap handle ([`Domain::Heap`]); mixing static candidates with heap handles is
+ //! `Unsupported{ArgumentBufferTextures, NotImplemented}`. [`HeapGroups`] joins the heap handles
+ //! that `phi`, `select`, `freeze`, and casts merge, so the texture family declares one heap class
+@@ -85,6 +88,7 @@
+ };
+ use super::union_find::UnionFind;
+ use crate::budget::Meter;
++use crate::device::HandleDomain;
+ 
+ /// The null handle.
+ pub const NULL_HANDLE: u32 = 0;
+@@ -1220,17 +1224,44 @@
+     /// in one instruction; `None` for a word view `{ u32 words[]; }`, which compares an id's two
+     /// words.
+     u64_ty: Option<TypeId>,
++    order: Order,
+ }
+ 
+-/// Declare the handle table at binding symbol `sym`: an entry array when `int64` (the profile
+-/// has `shaderInt64`), else a word storage view.
+-pub fn declare_table(mb: &mut ModuleBuilder, sym: ResourceSlot, int64: bool) -> BResult<Table> {
++/// Where a handle table holds a resource id's entry, by the profile's `HandleDomain`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Order {
++    /// In the ids' order (`HandleDomain::Table`): found by the binary search.
++    #[default]
++    Sorted,
++    /// At the id's low word modulo the table's length, a power of two
++    /// (`HandleDomain::SlottedTable`).
++    Slotted,
++}
++
++impl Order {
++    pub fn of(domain: HandleDomain) -> Order {
++        match domain {
++            HandleDomain::Table => Order::Sorted,
++            HandleDomain::SlottedTable => Order::Slotted,
++        }
++    }
++}
++
++/// Declare the handle table at binding symbol `sym`, its entries in `order`: an entry array when
++/// `int64` (the profile has `shaderInt64`), else a word storage view.
++pub fn declare_table(
++    mb: &mut ModuleBuilder,
++    sym: ResourceSlot,
++    int64: bool,
++    order: Order,
++) -> BResult<Table> {
+     if !int64 {
+         let v = views::declare_at(mb, sym, views::ViewKind::Storage)?;
+         return Ok(Table {
+             global: v.global,
+             u32_ty: v.u32_ty,
+             u64_ty: None,
++            order,
+         });
+     }
+     let int = |width| SType::Int {
+@@ -1258,6 +1289,7 @@
+         global,
+         u32_ty,
+         u64_ty: Some(u64_ty),
++        order,
+     })
+ }
+ 
+@@ -1390,8 +1422,9 @@
+ }
+ 
+ /// The heap element of the resource whose 64-bit id is `(lo, hi)`, through the handle table `t`
+-/// (the module docs' layout): a branch-free binary search of [`SEARCH_STEPS`] steps for the last
+-/// entry whose id is at most the key, then the entry's element if its id is the key, else
++/// (the module docs' layout): in a sorted table, a branch-free binary search of [`SEARCH_STEPS`]
++/// steps for the last entry whose id is at most the key; in a slotted one, the entry at `lo` modulo
++/// the table's length; then the entry's element if its id is the key, else
+ /// [`NEUTRAL_ELEMENT`]. Entry 0 is the null entry (id 0), so the search always finds an entry,
+ /// and every entry it reads is below the table's length (`OpArrayLength`). An entry array
+ /// compares each id as one `u64`; a word view compares its two words. [`Lookup::Flagged`] also
+@@ -1441,15 +1474,24 @@
+             }
+         }
+     };
+-    let mut base = zero;
+-    let mut len = count;
+-    for _ in 0..SEARCH_STEPS {
+-        let half = fb.binary(BinOp::ShiftRightLogical, len, one)?;
+-        let mid = fb.binary(BinOp::IAdd, base, half)?;
+-        let take = at_most_key(fb, mid)?;
+-        base = fb.select(take, mid, base)?;
+-        len = fb.binary(BinOp::ISub, len, half)?;
+-    }
++    let base = match t.order {
++        Order::Slotted => {
++            let last = fb.binary(BinOp::ISub, count, one)?;
++            fb.binary(BinOp::BitwiseAnd, lo, last)?
++        }
++        Order::Sorted => {
++            let mut base = zero;
++            let mut len = count;
++            for _ in 0..SEARCH_STEPS {
++                let half = fb.binary(BinOp::ShiftRightLogical, len, one)?;
++                let mid = fb.binary(BinOp::IAdd, base, half)?;
++                let take = at_most_key(fb, mid)?;
++                base = fb.select(take, mid, base)?;
++                len = fb.binary(BinOp::ISub, len, half)?;
++            }
++            base
++        }
++    };
+     let hit = match t.u64_ty {
+         Some(_) => {
+             let id = entry_member(fb, t, base, 0)?;
+@@ -1488,11 +1530,16 @@
+ /// a word view, two word reads (about 20 words each) and a five-instruction compare; then the
+ /// entry's id and element, and the function's own instructions and types. The flagged form also
+ /// reads the entry's flags (a word read) and moves each carried field (three instructions and two
+-/// constants); the entry form reads no element.
+-pub fn lookup_routine_words(int64: bool, form: Lookup) -> u32 {
++/// constants); the entry form reads no element. A slotted table's routine has no step: its index is
++/// two instructions of the function's own.
++pub fn lookup_routine_words(int64: bool, order: Order, form: Lookup) -> u32 {
+     let step = if int64 { 48 } else { 96 };
++    let steps = match order {
++        Order::Sorted => SEARCH_STEPS,
++        Order::Slotted => 0,
++    };
+     let carried = 48 * form.carried().len() as u32;
+-    SEARCH_STEPS * step + 160 + carried
++    steps * step + 160 + carried
+ }
+ 
+ /// Define the module's handle-table search: a function `fn(lo: u32, hi: u32) -> u32`, the heap
+@@ -1508,6 +1555,15 @@
+     fb.finish()
+ }
+ 
++/// [`lookup`] in a slotted table, on the host: the element of `id` in `table`, entries of
++/// [`Order::Slotted`].
++pub fn slotted_lookup_host(table: &[(u64, u32)], id: u64) -> u32 {
++    match table.get(id as u32 as usize & table.len().wrapping_sub(1)) {
++        Some((k, e)) if *k == id => *e,
++        _ => NEUTRAL_ELEMENT,
++    }
++}
++
+ /// The search [`lookup`] emits, on the host: the element of `id` in `table`, a slice of
+ /// `(resource_id, element)` entries sorted by id whose first entry is the null entry. The
+ /// emitter's reference model, which every table a binder builds must satisfy.
+@@ -1714,9 +1770,13 @@
+ 
+     /// A kernel that looks up the [`KEYS`] ids (low, high word pairs) at the start of the
+     /// buffer at slot 1 in the handle table at slot 0 by calling [`define_lookup`]'s search in
+-    /// `form`, and writes each element after them. The table is an entry array when `int64`, else
+-    /// a word view.
+-    fn lookup_module(int64: bool, form: Lookup) -> BResult<crate::spirv::ir::TypedModule> {
++    /// `form`, and writes each element after them. The table, in `order`, is an entry array when
++    /// `int64`, else a word view.
++    fn lookup_module(
++        int64: bool,
++        order: Order,
++        form: Lookup,
++    ) -> BResult<crate::spirv::ir::TypedModule> {
+         use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+         use crate::spirv::builder::ModuleBuilder;
+         use crate::spirv::ir::{ExecMode, ExecModel, MemAccess, Type};
+@@ -1726,7 +1786,7 @@
+             index,
+         };
+         let mut b = ModuleBuilder::new();
+-        let t = declare_table(&mut b, sym(0), int64)?;
++        let t = declare_table(&mut b, sym(0), int64, order)?;
+         let io = views::declare_at(&mut b, sym(1), views::ViewKind::Storage)?;
+         let search = define_lookup(&mut b, t, form)?;
+         let void = b.ty(Type::Void)?;
+@@ -1776,6 +1836,104 @@
+         }
+     }
+ 
++    /// A slotted table: `len` entries, a power of two, with an id of its own generation in each
++    /// slot `taken` holds (modulo the length) and the null entry elsewhere.
++    fn slotted_table(len: usize, taken: &[u32]) -> Vec<(u64, u32)> {
++        let mut t = vec![(0, NEUTRAL_ELEMENT); len];
++        for (i, &slot) in taken.iter().enumerate() {
++            let at = slot as usize % len;
++            assert!(at != 0 && t[at].0 == 0, "slot {slot} modulo {len}");
++            t[at] = (slotted_id(i as u32 + 1, slot), 1000 + i as u32);
++        }
++        t
++    }
++
++    fn slotted_id(generation: u32, slot: u32) -> u64 {
++        u64::from(generation) << 32 | u64::from(slot)
++    }
++
++    /// In a slotted table every id finds its own entry, whatever the ids beside it in one call of
++    /// the kernel are, and an id the table does not hold is the neutral's: the null id, an id of a
++    /// free slot, of a taken slot in another generation (a dead resource's, whose slot a later one
++    /// took), of another slot that the length folds onto a taken one, and of no slot at all. The
++    /// emitted lookup is the host model's in every form, over an entry array and a word view.
++    #[test]
++    fn a_slotted_table_resolves_an_id_in_one_read() {
++        let tables = [
++            slotted_table(1, &[]),
++            slotted_table(2, &[1]),
++            slotted_table(4, &[1, 2, 3]),
++            // The slots of a few resources among many: distinct modulo a length far below them.
++            slotted_table(8, &[9, 70_002, 131_075, 4_000_000_007]),
++            slotted_table(65_536, &(1..=65_535).collect::<Vec<_>>()),
++        ];
++        for t in &tables {
++            let len = t.len() as u32;
++            let mut keys = vec![0, 1, u64::MAX, 1 << 32, slotted_id(7, 0), slotted_id(7, len)];
++            for &(id, element) in t.iter().skip(1).rev().take(6) {
++                if id == 0 {
++                    continue;
++                }
++                assert_eq!(slotted_lookup_host(t, id), element, "len {len} id {id:#x}");
++                let (generation, slot) = ((id >> 32) as u32, id as u32);
++                let others = [
++                    slotted_id(generation + 1, slot),
++                    slotted_id(generation, slot.wrapping_add(len)),
++                    u64::from(slot),
++                ];
++                for other in others {
++                    assert_eq!(slotted_lookup_host(t, other), NEUTRAL_ELEMENT, "{other:#x}");
++                }
++                keys.push(id);
++                keys.extend(others);
++            }
++            for int64 in [true, false] {
++                for form in [
++                    Lookup::Element,
++                    Lookup::Flagged {
++                        alpha: true,
++                        class: true,
++                    },
++                    Lookup::Entry,
++                ] {
++                    let got = emitted_handles(t, &keys, int64, Order::Slotted, form);
++                    for (id, got) in keys.iter().zip(got) {
++                        let e = slotted_lookup_host(t, *id);
++                        let want = match form {
++                            Lookup::Element => e,
++                            Lookup::Flagged { .. } => {
++                                let alpha = flags(e) & FLAG_OUT_OF_BOUNDS_ALPHA_ONE != 0;
++                                e | flags(e) & FLAG_TEXEL_CLASS
++                                    | if alpha { HANDLE_ALPHA_ONE } else { 0 }
++                            }
++                            Lookup::Entry if e == NEUTRAL_ELEMENT => 0,
++                            Lookup::Entry => *id as u32 % len,
++                        };
++                        assert_eq!(got, want, "int64 {int64} {form:?} len {len} id {id:#x}");
++                    }
++                }
++            }
++        }
++    }
++
++    /// A slotted table's lookup is one entry's read: no step of the search is left in its routine,
++    /// whose words stay within their estimate.
++    #[test]
++    fn a_slotted_lookup_reads_one_entry() {
++        let words = |order| {
++            let m = lookup_module(true, order, Lookup::Element).expect("module");
++            let module = crate::spirv::serialize::serialize(m).expect("words");
++            module.words.len() as u32
++        };
++        let (sorted, slotted) = (words(Order::Sorted), words(Order::Slotted));
++        // Each step of the search is a shift, two adds, a compare, a select, and the id's chain
++        // and load: above 30 words.
++        assert!(sorted - slotted > 30 * SEARCH_STEPS, "{sorted} {slotted}");
++        let estimate = |order| lookup_routine_words(true, order, Lookup::Element);
++        assert_eq!(estimate(Order::Slotted), 160);
++        assert!(estimate(Order::Sorted) - estimate(Order::Slotted) >= sorted - slotted);
++    }
++
+     /// Each flagged form's element mask clears exactly the bits it carries.
+     #[test]
+     fn a_flagged_handle_masks_off_the_bits_it_carries() {
+@@ -1803,10 +1961,55 @@
+         (element % 64) | ((element.wrapping_mul(2_654_435_761) >> 7) & FLAG_TEXEL_CLASS)
+     }
+ 
++    /// The handles the emitted lookup finds for `keys` in table `t`, on the interpreter.
++    fn emitted_handles(
++        t: &[(u64, u32)],
++        keys: &[u64],
++        int64: bool,
++        order: Order,
++        form: Lookup,
++    ) -> Vec<u32> {
++        use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
++        use crate::spirv::interp::{run, Buffer, Config, Resources};
++        let m = lookup_module(int64, order, form).expect("module");
++        let buffer = |index, bytes| Buffer {
++            slot: Some(ResourceSlot {
++                stage: Stage::Kernel,
++                kind: ResourceKind::Buffer,
++                index,
++            }),
++            address: None,
++            bytes,
++        };
++        let entries: Vec<u8> = t
++            .iter()
++            .flat_map(|&(id, e)| [id as u32, (id >> 32) as u32, e, flags(e)])
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let mut out = Vec::new();
++        for chunk in keys.chunks(KEYS as usize) {
++            let mut io: Vec<u8> = chunk.iter().flat_map(|id| id.to_le_bytes()).collect();
++            io.resize(12 * KEYS as usize, 0);
++            let res = Resources {
++                buffers: vec![buffer(0, entries.clone()), buffer(1, io)],
++                push: Vec::new(),
++                spec: Default::default(),
++            };
++            let ran = run(&m, &Config::default(), res).expect("run");
++            let words = ran.buffers[1][8 * KEYS as usize..].chunks_exact(4);
++            out.extend(
++                words
++                    .take(chunk.len())
++                    .map(|w| u32::from_le_bytes(w.try_into().expect("word"))),
++            );
++        }
++        out
++    }
++
+     fn emitted_search_matches_the_host_model(int64: bool, form: Lookup) {
+         use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+         use crate::spirv::interp::{run, Buffer, Config, Resources};
+-        let m = lookup_module(int64, form).expect("module");
++        let m = lookup_module(int64, Order::Sorted, form).expect("module");
+         let sym = |index| ResourceSlot {
+             stage: Stage::Kernel,
+             kind: ResourceKind::Buffer,
+--- a/crates/metal2vulkan/src/tests/engine_heap_binder.rs
++++ b/crates/metal2vulkan/src/tests/engine_heap_binder.rs
+@@ -47,11 +47,11 @@
+ };
+ use crate::budget::Budget;
+ use crate::device::requirements::FormatUsage;
+-use crate::device::{Device, DeviceDescription, DevicePolicy};
++use crate::device::{Device, DeviceDescription, DevicePolicy, HandleDomain};
+ use crate::error::{BindError, Capability, Feature, Needs, Unsupported};
+ use crate::library::{FunctionArtifact, Library};
+ use crate::memory::handles::{
+-    declare_table, define_lookup, lookup_host, Lookup, FLAG_OUT_OF_BOUNDS_ALPHA_ONE,
++    declare_table, define_lookup, lookup_host, Lookup, Order, FLAG_OUT_OF_BOUNDS_ALPHA_ONE,
+     FLAG_TEXEL_CLASS, HANDLE_ALPHA_ONE, TABLE_ENTRY_BYTES,
+ };
+ use crate::memory::leaf::k32;
+@@ -295,7 +295,7 @@
+         index,
+     };
+     let mut b = ModuleBuilder::new();
+-    let t = declare_table(&mut b, sym(0), int64).expect("table");
++    let t = declare_table(&mut b, sym(0), int64, Order::Sorted).expect("table");
+     let io = views::declare_at(&mut b, sym(1), views::ViewKind::Storage).expect("io");
+     let search = define_lookup(&mut b, t, form).expect("search");
+     let void = b.ty(Type::Void).expect("void");
+@@ -655,6 +655,46 @@
+         planned += 1;
+     }
+     assert!(planned > 0);
++}
++
++/// Under `HandleDomain::SlottedTable` a pipeline that loads a handle compiles to a module without
++/// the search, and the binder, whose tables are sorted, refuses to plan it: the consumer that
++/// chose the domain writes them. One that loads none plans as ever.
++#[test]
++fn a_slotted_domain_is_its_consumers_to_bind() {
++    let Some(bc) = assembled("handles", llvm_assemble(&engine_dir().join("handles.ll"))) else {
++        return;
++    };
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
++    let text = std::fs::read_to_string(path).expect("profile");
++    let device = |handle_domain| {
++        let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
++        let policy = DevicePolicy {
++            handle_domain,
++            ..DevicePolicy::default()
++        };
++        Device::new(desc, policy).expect("device")
++    };
++    let (sorted, slotted) = (
++        device(HandleDomain::Table),
++        device(HandleDomain::SlottedTable),
++    );
++    let read = |dev: &Device| compute(dev, &bc, "argument_buffer_read");
++    let words = |p: &ComputePipeline| p.stage.spirv.len();
++    assert!(words(&read(&sorted)) > words(&read(&slotted)) + 400);
++    let state = BindState {
++        used_resources: vec![used(
++            1,
++            TextureType::Type2D,
++            PixelFormat::RGBA8Unorm,
++            TextureUsage::SHADER_READ,
++            Some(A),
++        )],
++        ..Default::default()
++    };
++    assert!(read(&sorted).plan(&sorted, &state.shape()).is_ok());
++    assert!(read(&slotted).plan(&slotted, &state.shape()).is_err());
+ }
+ 
+ /// The most members a `moltenvk-m3` heap holds: its capacity (`TABLE_CAPACITY`) less the null
+--- a/crates/metal2vulkan/src/tests/engine_texture_oob.rs
++++ b/crates/metal2vulkan/src/tests/engine_texture_oob.rs
+@@ -34,7 +34,7 @@
+ use crate::budget::Budget;
+ use crate::device::profile::{Containment, DeviceProfile, GuestIsolation, Robustness};
+ use crate::device::requirements::VkFeature;
+-use crate::device::{ContainmentPolicy, Device, DeviceDescription, DevicePolicy};
++use crate::device::{ContainmentPolicy, Device, DeviceDescription, DevicePolicy, HandleDomain};
+ use crate::error::{Error, Feature, LowerFamily, Unsupported};
+ use crate::library::Library;
+ use crate::lower::select::{LowerInputs, Plan};
+@@ -2189,6 +2189,123 @@
+     assert_eq!(ran, ALL);
+ }
+ 
++/// A handle whose index varies by invocation, in one subgroup: each lane (each pixel of a quad)
++/// reads its own texture, and a null, stale, unknown or foreign ID is the null texture to its lane
++/// alone. The kernel compiled for a sorted table and for a slotted one writes the same bytes from
++/// the same argument buffer, each through its own table of the same resources.
++#[test]
++fn neighbouring_lanes_read_the_textures_of_their_own_handles_in_either_table() {
++    let bc = match llvm_assemble(&engine_dir().join("handles.ll")) {
++        Ok(b) => b,
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            return;
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected handles.ll: {why}"),
++    };
++    let id = |generation: u64, slot: u64| generation << 32 | slot;
++    let (a, b, c) = (id(9, 1), id(3, 2), id(7, 5));
++    // Beside the live ones: the null ID, the ID of `a`'s slot before `a`, one of an empty slot, one
++    // of a slot the slotted table's length (8) folds onto `b`'s, and `c`'s without a generation.
++    let ids = [a, b, 0, id(8, 1), c, id(3, 6), id(3, 10), 5];
++    let elements = [1, 2, 0, 0, 3, 0, 0, 0];
++    const LANES: u32 = 8;
++    let entry = "argument_buffer_struct_array";
++    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
++    let text = std::fs::read_to_string(path).expect("profile");
++    let mut wrote = Vec::new();
++    for domain in [HandleDomain::Table, HandleDomain::SlottedTable] {
++        let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
++        let policy = DevicePolicy {
++            handle_domain: domain,
++            ..DevicePolicy::default()
++        };
++        let dev = Device::new(desc, policy).expect("device");
++        let (plan, m) = typed_module(&bc, entry, dev.profile()).expect("module");
++        let mut table = [(0, 0), (a, 1), (b, 2), (0, 0), (0, 0), (c, 3), (0, 0), (0, 0)];
++        if domain == HandleDomain::Table {
++            table.sort_unstable();
++        }
++        let table: Vec<u8> = table
++            .iter()
++            .flat_map(|&(id, e)| [id as u32, (id >> 32) as u32, e, 0])
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        // Element `i` of the argument buffer: its ID, a swizzle of `i`, and padding.
++        let atlas = (0..LANES).flat_map(|i| {
++            let id = ids[i as usize];
++            [id as u32, (id >> 32) as u32, i * 0x0101_0101, 0]
++        });
++        let heap = plan
++            .families
++            .texture
++            .heap
++            .values()
++            .find_map(|h| h.class)
++            .expect("a heap class");
++        let slot = |kind, index| ResourceSlot {
++            stage: Stage::Kernel,
++            kind,
++            index,
++        };
++        let texel = |e: u32, x: u32| [fl(10.0 * e as f32), fl(x as f32), fl(0.5), fl(1.0)];
++        let images: Vec<Image> = (0..4)
++            .map(|e| {
++                let kind = ResourceKind::Heap(HandleClass::Image(heap));
++                let extent = if e == 0 { [1, 1, 1] } else { [LANES, 1, 1] };
++                let mut img = Image::new(slot(kind, 0), extent, 1, 1, 1).at_element(e);
++                for (x, t) in img.texels.iter_mut().enumerate() {
++                    *t = if e == 0 { [0; 4] } else { texel(e, x as u32) };
++                }
++                img.robust = robust(class(dev.profile(), false), 0);
++                img
++            })
++            .collect();
++        let buffer = |slot, bytes| Buffer {
++            slot: Some(slot),
++            address: None,
++            bytes,
++        };
++        let table_kind = ResourceKind::Synthetic(SyntheticBinding::HandleTable);
++        let mut spec = BTreeMap::new();
++        spec.insert(SpecKey::LocalSize(Axis::X), LANES);
++        spec.insert(SpecKey::LocalSize(Axis::Y), 1);
++        spec.insert(SpecKey::LocalSize(Axis::Z), 1);
++        spec.insert(SpecKey::FlatLocalSize, LANES);
++        let res = Resources {
++            buffers: vec![
++                buffer(
++                    slot(ResourceKind::Buffer, 0),
++                    atlas.flat_map(u32::to_le_bytes).collect(),
++                ),
++                buffer(slot(ResourceKind::Buffer, 1), vec![0xAB; 16 * LANES as usize]),
++                buffer(slot(table_kind, 0), table),
++            ],
++            push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
++            spec,
++        };
++        let want: Vec<u8> = (0..LANES)
++            .flat_map(|i| match elements[i as usize] {
++                0 => [fl(i as f32); 4],
++                e => texel(e, i),
++            })
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        for order in [Order::Forward, Order::Reverse] {
++            let cfg = Config {
++                order,
++                ..Config::default()
++            };
++            let (o, _) = run_with_images(&m, &cfg, res.clone(), images.clone())
++                .unwrap_or_else(|e| panic!("{domain:?}: {e:?}"));
++            assert_eq!(o.buffers[1], want, "{domain:?} {order:?}");
++            wrote.push(o.buffers[1].clone());
++        }
++    }
++    assert!(wrote.windows(2).all(|w| w[0] == w[1]));
++}
++
+ /// [`EDGE_READS`] with `edge_2d`'s read edited by hand to take 16-bit coordinates and offset
+ /// `(-1, -1)`. Metal 4.1 has no such overload: its `read(sampler, ...)` takes `int` coordinates,
+ /// and `metal -std=metal4.1` rejects a `short2` one.
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -12388,6 +12388,7 @@
+ variant	metal2vulkan::device::GuestIsolation::On	On
+ variant	metal2vulkan::device::HalfChainPolicy::AtExits	AtExits
+ variant	metal2vulkan::device::HalfChainPolicy::EachOperation	EachOperation
++variant	metal2vulkan::device::HandleDomain::SlottedTable	SlottedTable
+ variant	metal2vulkan::device::HandleDomain::Table	Table
+ variant	metal2vulkan::device::HeapCompressionPolicy::Compressed	Compressed
+ variant	metal2vulkan::device::HeapCompressionPolicy::Uncompressed	Uncompressed
