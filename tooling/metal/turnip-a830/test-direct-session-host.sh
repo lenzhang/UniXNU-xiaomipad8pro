@@ -21,7 +21,8 @@ source="$root/tooling/metal/turnip-a830/tests/direct-session-host.cpp"
 link=("$library" "-Wl,-rpath,$(dirname "$library")" -framework IOKit -framework CoreFoundation)
 xcrun clang++ "${flags[@]}" "${includes[@]}" -DPIANO_HOST_INTERPOSER -dynamiclib "$source" "${link[@]}" -o "$out/fake-iokit.dylib"
 xcrun clang++ "${flags[@]}" "${includes[@]}" -x objective-c++ -fobjc-arc -c "$source" -o "$out/direct-session-host.o"
-xcrun clang++ "${flags[@]}" "$out/direct-session-host.o" "${link[@]}" -framework Foundation -framework Metal -o "$out/direct-session-host"
+xcrun clang++ "${flags[@]}" "$out/direct-session-host.o" \
+  "$(dirname "$library")/libpiano_a830_direct_mock.a" "${link[@]}" -framework Foundation -framework Metal -o "$out/direct-session-host"
 host_env=(env -u PIANO_METAL_DIRECT -u PIANO_METAL_DIRECT_COMPUTE -u PIANO_METAL_DIRECT_RT
           DYLD_INSERT_LIBRARIES="$out/fake-iokit.dylib" TU_DARWIN_VIRTGPU=0
           TU_DARWIN_SERVICE=PianoHostFakeAdreno NMB_DEVICE_BASE_NSOBJECT=1)

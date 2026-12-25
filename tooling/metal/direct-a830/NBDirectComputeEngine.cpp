@@ -23,13 +23,6 @@ bool NBDirectComputeEngine::enabled(std::optional<std::string_view> environment,
     return native_adreno_direct_compute_enabled(environment, boot_args);
 }
 
-std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(Backend backend)
-{
-    if (!compute_requested())
-        return {};
-    return std::unique_ptr<NBDirectComputeEngine>(new NBDirectComputeEngine(std::make_shared<Engine>(backend)));
-}
-
 std::unique_ptr<NBDirectComputeEngine> NBDirectComputeEngine::create_if_enabled(mach_port_t connection,
                                                                                IovaWindow aperture)
 {

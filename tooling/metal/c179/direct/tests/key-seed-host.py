@@ -69,7 +69,8 @@ cxx = ["xcrun", "clang++", "-target", f"{arch}-apple-macos14.0", "-std=c++20", "
        "-fobjc-arc", "-Wno-incomplete-implementation", "-Wno-protocol",
        "-Wno-objc-protocol-property-synthesis", "-Wno-deprecated-declarations"]
 test = work / "key-seed-host"
-subprocess.run(cxx + ["-I", work, "-I", direct.parent.parent / "direct-a830", here / "key-seed-host.mm", dylib,
+subprocess.run(cxx + ["-I", work, "-I", direct.parent.parent / "direct-a830", here / "key-seed-host.mm",
+                      args.direct_dylib.with_name("libpiano_a830_direct_mock.a"), dylib,
                       "-framework", "Foundation", "-framework", "Metal", "-o", test], check=True)
 
 run = subprocess.run([test, *fixtures], capture_output=True, text=True)

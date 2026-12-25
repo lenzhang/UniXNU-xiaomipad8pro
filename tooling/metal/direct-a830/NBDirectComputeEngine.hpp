@@ -21,6 +21,7 @@ public:
     static bool compute_requested();
     static bool raytracing_requested();
     static bool enabled(std::optional<std::string_view> environment, std::string_view boot_args);
+    // Defined in the test-only library piano_a830_direct_mock (mock.cpp), like Engine(Backend).
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(Backend backend = Backend::iokit);
     static std::unique_ptr<NBDirectComputeEngine> create_if_enabled(mach_port_t connection,
                                                                    IovaWindow aperture);

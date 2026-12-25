@@ -92,7 +92,7 @@ fi
 mkdir -p "$out/home/Library/Preferences" "$out/tmp"
 xcrun clang++ "${flags[@]}" -dynamiclib -Wl,-headerpad_max_install_names -x objective-c++ -Wno-deprecated-declarations \
     "$src/DirectBundleInterposer.cpp" -x c++ "$direct/render/DirectRenderMock.cpp" -x none \
-    "$library" -framework IOKit -framework CoreFoundation -framework Foundation -framework Metal -framework IOSurface \
+    "$build/src/piano-direct-a830/libpiano_a830_direct_mock.a" "$library" -framework IOKit -framework CoreFoundation -framework Foundation -framework Metal -framework IOSurface \
     -o "$out/phase3-iokit.dylib" >"$out/build.log" 2>&1 || { tail -20 "$out/build.log"; echo "REPLAY GATE FAIL: interposer build"; exit 1; }
 xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$out/phase3-iokit.dylib"
 codesign --force --sign - --timestamp=none "$out/phase3-iokit.dylib" 2>/dev/null

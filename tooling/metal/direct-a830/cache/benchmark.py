@@ -17,7 +17,7 @@ work = out / ("benchmark-" + arch)
 work.mkdir(exist_ok=True)
 exe = work / "benchmark"
 subprocess.run(["xcrun", "clang++", "-target", arch + "-apple-macos14.0", "-std=c++20", "-O3",
-                here / "Benchmark.cpp", fixtures / "libpiano_a830_direct.dylib",
+                here / "Benchmark.cpp", fixtures / "libpiano_a830_direct_mock.a", fixtures / "libpiano_a830_direct.dylib",
                 "-Wl,-rpath," + str(fixtures), "-o", exe], check=True)
 
 # Distinct conditional blocks and long dependent chains survive optimization.
