@@ -36,6 +36,12 @@ struct DirectHostStats {
     unsigned surfaceLockWaits = 0;
     // Linear-to-linear 2D copies the GPU was given (a staged surface's store, dm-129).
     unsigned linearCopies = 0;
+    // What the compositor cost gate counts (compositor-cost.sh): every IOKit call into the driver, the BOs the kernel made and
+    // freed, the bytes of the ones it holds now and at most, the jobs, their declared temporary bytes (the last field: the
+    // most that unfinished jobs declared at once), the waits that had to sleep for a job and the BOs whose free was refused because one
+    // was unfinished (both only with piano_phase3_host_gpu_timeline).
+    unsigned kernelCalls = 0, boAllocs = 0, boFrees = 0, submits = 0, sleepingWaits = 0, freesRefused = 0;
+    uint64_t liveBytes = 0, peakLiveBytes = 0, transientBytes = 0, peakTransientBytes = 0;
 };
 
 struct DirectHostFenceEvent {
@@ -108,6 +114,12 @@ inline bool dmExpectLayout(const DMLayoutKey& key, uint32_t count, const uint8_t
 
 extern "C" void piano_phase3_host_setup(DirectHostMode);
 extern "C" void piano_phase3_host_stats(DirectHostStats*);
+// A GPU that takes time: jobs run one after another in ring order, nsPerJob plus nsPerDraw for each of their draws, and a fence
+// passes when its job ends. A zero-time query before that answers kIOReturnTimeout, a wait sleeps until it. Off (0, 0): every
+// job is done when it is asked for, so a host never has two frames in flight.
+extern "C" void piano_phase3_host_gpu_timeline(uint32_t nsPerJob, uint32_t nsPerDraw);
+// peakLiveBytes and peakTransientBytes start again from the present state.
+extern "C" void piano_phase3_host_reset_peaks();
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();

@@ -1,0 +1,266 @@
+/* SPDX-License-Identifier: MIT */
+// What one displayed frame costs WindowServer in our driver: Core Animation's own renderer draws a full-size desktop into a
+// chain of IOSurfaces on the Direct device, over the fake PianoA830 with a GPU that takes time (piano_phase3_host_gpu_timeline),
+// so two or three frames are in flight as on the tablet. compositor-cost.sh runs it on two bundles and compares the lines.
+//
+// usage: compositor-cost-host BUNDLE SCENE FRAMES IN-FLIGHT [WIDTH HEIGHT]
+//   SCENE  desktop   wallpaper, menu bar, four windows with rounded clips and shadows (one moves), a blurred dock with icons
+//          weather   the desktop, and in front a 2116x1288 window whose picture changes every frame, with twelve blurred cards
+//                    of rounded, clipped content: many backdrop copies and several composite passes per frame
+//          capture   the desktop; every frame is also drawn into a new IOSurface and handed to a reader after
+//                    commitAndWaitUntilSubmitted, as WindowServer answers a screenshot
+#import <Foundation/Foundation.h>
+#import <IOSurface/IOSurface.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
+#include <dlfcn.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <objc/message.h>
+#include <sys/resource.h>
+#include <algorithm>
+#include <deque>
+#include <string>
+#include <vector>
+#include "DirectBundleHost.hpp"
+
+@interface NSObject (CompositorCost)
+- (instancetype)initWithAcceleratorPort:(uint32_t)port;
+- (BOOL)commitAndWaitUntilSubmitted;
+@end
+
+namespace {
+template<class F> F* host(const char* name)
+{
+    auto* fn = reinterpret_cast<F*>(dlsym(RTLD_DEFAULT, name));
+    if (!fn) { std::printf("FAIL: %s is missing (DYLD_INSERT_LIBRARIES)\n", name); std::exit(1); }
+    return fn;
+}
+DirectHostStats stats()
+{
+    struct { DirectHostStats s; unsigned spare[64]; } room{};
+    host<decltype(piano_phase3_host_stats)>("piano_phase3_host_stats")(&room.s);
+    return room.s;
+}
+double cpuMs()
+{
+    rusage u{};
+    getrusage(RUSAGE_SELF, &u);
+    return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
+}
+CGColorRef rgb(double r, double g, double b, double a)
+{
+    static NSMutableArray* keep = [NSMutableArray new];
+    CGColorRef c = CGColorCreateGenericRGB(r, g, b, a);
+    [keep addObject:(__bridge_transfer id)c];
+    return c;
+}
+id picture(int w, int h, double r, double g, double b)
+{
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(nullptr, w, h, 8, 0, cs, uint32_t(kCGImageAlphaPremultipliedFirst) | uint32_t(kCGBitmapByteOrder32Little));
+    for (int y = 0; y < h; y += 8) {
+        const double t = double(y) / h;
+        CGContextSetRGBFillColor(c, r * (1 - t) + 0.2 * t, g * (1 - t) + 0.4 * t, b * (1 - t) + 0.7 * t, 1);
+        CGContextFillRect(c, CGRectMake(0, y, w, 8));
+    }
+    CGImageRef image = CGBitmapContextCreateImage(c);
+    CGContextRelease(c);
+    CGColorSpaceRelease(cs);
+    return (__bridge_transfer id)image;
+}
+CALayer* box(CGRect frame, CGColorRef color, double radius = 0, bool clip = false)
+{
+    CALayer* l = [CALayer layer];
+    l.frame = frame;
+    l.backgroundColor = color;
+    l.cornerRadius = radius;
+    l.masksToBounds = clip;
+    return l;
+}
+CALayer* backdrop(CGRect frame, double radius, double blurRadius)
+{
+    CALayer* l = [objc_getClass("CABackdropLayer") layer];
+    l.frame = frame;
+    l.cornerRadius = radius;
+    l.masksToBounds = YES;
+    id blur = ((id (*)(id, SEL, id))objc_msgSend)(objc_getClass("CAFilter"), sel_registerName("filterWithType:"), @"gaussianBlur");
+    [blur setValue:@(blurRadius) forKey:@"inputRadius"];
+    l.filters = @[blur];
+    return l;
+}
+// A clipped, rounded container with content: Core Animation masks its corners with framebuffer fetch.
+CALayer* card(CGRect frame, double radius, id content)
+{
+    CALayer* l = box(frame, rgb(0.95, 0.96, 0.98, 0.35), radius, true);
+    CALayer* head = box(CGRectMake(0, 0, frame.size.width, 40), rgb(0.3, 0.4, 0.6, 0.4));
+    [l addSublayer:head];
+    CALayer* icon = box(CGRectMake(16, 56, 78, 78), nullptr, 18, true);
+    icon.contents = content;
+    [l addSublayer:icon];
+    return l;
+}
+IOSurfaceRef newSurface(int w, int h)
+{
+    return IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+        (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @(uint32_t('BGRA'))});
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    @autoreleasepool {
+        if (argc < 5) { std::puts("usage: compositor-cost-host BUNDLE SCENE FRAMES IN-FLIGHT [WIDTH HEIGHT]"); return 2; }
+        const std::string scene = argv[2];
+        const int frames = atoi(argv[3]), inFlight = atoi(argv[4]), warm = 12;
+        const int W = argc > 6 ? atoi(argv[5]) : 3048, H = argc > 6 ? atoi(argv[6]) : 2032;
+        const bool weather = scene == "weather", capture = scene == "capture";
+        host<void(unsigned)>("piano_phase3_host_setup")(0);
+        void* bundle = dlopen([@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"].fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
+        if (!bundle) { std::printf("FAIL: dlopen %s\n", dlerror()); return 1; }
+        id<MTLDevice> device = [[NSClassFromString(@"NativeAdrenoMetalDevice") alloc] initWithAcceleratorPort:0x1000u];
+        if (!device) { std::puts("FAIL: no device"); return 1; }
+        host<void()>("piano_phase3_host_enable_display_holds")();
+        host<void(uint32_t, uint32_t)>("piano_phase3_host_gpu_timeline")(20000, weather ? 60000 : 30000);
+        id<MTLCommandQueue> queue = [device newCommandQueue];
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeShared;
+        std::vector<id<MTLTexture>> chain;
+        for (int i = 0; i < inFlight + 1; ++i) {
+            IOSurfaceRef surface = newSurface(W, H);
+            chain.push_back([device newTextureWithDescriptor:td iosurface:surface plane:0]);
+            CFRelease(surface);
+        }
+
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        CALayer* root = box(CGRectMake(0, 0, W, H), nullptr);
+        root.geometryFlipped = YES;
+        CALayer* wall = box(root.bounds, nullptr);
+        wall.contents = picture(W / 2, H / 2, 0.1, 0.5, 0.6);
+        [root addSublayer:wall];
+        id photo = picture(256, 256, 0.8, 0.3, 0.2), glyph = picture(100, 100, 0.3, 0.6, 0.9);
+        CALayer* moved = nil;
+        for (int i = 0; i < 4; ++i) {
+            CALayer* w = box(CGRectMake(160 + i * 420, 140 + i * 130, 1120, 760), rgb(0.97, 0.97, 0.97, 1), 20);
+            w.shadowOpacity = 0.45;
+            w.shadowRadius = 36;
+            w.shadowPath = (__bridge CGPathRef)CFBridgingRelease(CGPathCreateWithRoundedRect(w.bounds, 20, 20, nullptr));
+            CALayer* clip = card(w.bounds, 20, photo);
+            [w addSublayer:clip];
+            [root addSublayer:w];
+            moved = w;
+        }
+        CALayer* menu = box(CGRectMake(0, 0, W, 66), rgb(0.95, 0.95, 0.95, 0.5));
+        [root addSublayer:backdrop(menu.frame, 0, 30)];
+        [root addSublayer:menu];
+        CALayer* sky = nil;
+        if (weather) {
+            CALayer* window = box(CGRectMake(466, 330, 2116, 1288), rgb(0.2, 0.4, 0.8, 1), 24, true);
+            sky = box(window.bounds, nullptr);
+            sky.contents = picture(1058, 644, 0.2, 0.4, 0.9);
+            [window addSublayer:sky];
+            for (int i = 0; i < 12; ++i) {
+                const CGRect place = CGRectMake(560 + (i % 4) * 380, 40 + (i / 4) * 410, 350, 380);
+                [window addSublayer:backdrop(place, 28, 40)];
+                [window addSublayer:card(place, 28, glyph)];
+            }
+            [root addSublayer:window];
+        }
+        const CGRect dockFrame = CGRectMake(W / 2 - 760, H - 190, 1520, 160);
+        [root addSublayer:backdrop(dockFrame, 44, 40)];
+        CALayer* dock = box(dockFrame, rgb(1, 1, 1, 0.25), 44);
+        for (int i = 0; i < 13; ++i) {
+            CALayer* icon = box(CGRectMake(22 + i * 114, 30, 100, 100), nullptr, 22, true);
+            icon.contents = glyph;
+            [dock addSublayer:icon];
+        }
+        [root addSublayer:dock];
+        [CATransaction commit];
+        [CATransaction flush];
+
+        CARenderer* renderer = [CARenderer rendererWithMTLTexture:chain[0] options:@{kCARendererMetalCommandQueue: queue}];
+        renderer.layer = root;
+        renderer.bounds = root.bounds;
+        const auto draw = [&](id<MTLTexture> target) {
+            [renderer setDestination:target];
+            [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:nullptr];
+            [renderer addUpdateRect:root.bounds];
+            [renderer render];
+            [renderer endFrame];
+            // WindowServer's MetalContext::Flush.
+            id<MTLCommandBuffer> flush = [queue commandBuffer];
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            [[flush renderCommandEncoderWithDescriptor:pass] endEncoding];
+            [(id)flush commitAndWaitUntilSubmitted];
+            return flush;
+        };
+        std::deque<id<MTLCommandBuffer>> shown;
+        DirectHostStats before{};
+        double cpu = 0;
+        unsigned early = 0, handed = 0;
+        const CGPoint home = moved.position;
+        for (int f = 0; f < warm + frames; ++f) {
+            @autoreleasepool {
+                if (f == warm) {
+                    host<void()>("piano_phase3_host_reset_peaks")();
+                    before = stats();
+                    cpu = cpuMs();
+                }
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                if (weather)
+                    sky.contentsRect = CGRectMake(0, 0, 1, 1 - (f % 20) * 0.01);
+                else
+                    moved.position = CGPointMake(home.x + (f % 60) * 6, home.y + (f % 60) * 3);
+                [CATransaction commit];
+                [CATransaction flush];
+                shown.push_back(draw(chain[f % chain.size()]));
+                if (capture) {
+                    // A frame of its own surface, and the reader the moment the call returns.
+                    IOSurfaceRef surface = newSurface(W, H);
+                    id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
+                    const auto was = stats().renders;
+                    id<MTLCommandBuffer> done = draw(target);
+                    const auto at = stats().renders;
+                    [done waitUntilCompleted];
+                    const auto all = stats().renders;
+                    if (f >= warm) {
+                        ++handed;
+                        early += at < all;
+                    }
+                    (void)was;
+                    CFRelease(surface);
+                }
+                while (shown.size() > size_t(inFlight)) {
+                    [shown.front() waitUntilCompleted];
+                    shown.pop_front();
+                }
+            }
+        }
+        [shown.back() waitUntilCompleted];
+        const double spent = cpuMs() - cpu;
+        const auto after = stats();
+        unsigned failed = 0;
+        for (auto cb : shown)
+            failed += cb.status != MTLCommandBufferStatusCompleted;
+        shown.clear();
+        usleep(600000);   // longer than the idle pool's 250 ms
+        const auto idle = stats();
+        const auto per = [&](double v) { return v / frames; };
+        std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u cpu_ms=%.2f kernel_calls=%.1f submits=%.2f "
+                    "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f transient_mib=%.2f "
+                    "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u\n",
+                    scene.c_str(), frames, inFlight, W, H, failed, per(spent), per(after.kernelCalls - before.kernelCalls),
+                    per(after.submits - before.submits), per(after.waits - before.waits), per(after.sleepingWaits - before.sleepingWaits),
+                    per(after.boAllocs - before.boAllocs), per(after.boFrees - before.boFrees), per(after.freesRefused - before.freesRefused), per(after.boMaps - before.boMaps),
+                    per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles),
+                    per((after.transientBytes - before.transientBytes) / 1048576.0), after.peakTransientBytes / 1048576.0,
+                    after.peakLiveBytes / 1048576.0, after.liveBytes / 1048576.0, idle.liveBytes / 1048576.0, handed, early);
+        return failed ? 1 : 0;
+    }
+}
