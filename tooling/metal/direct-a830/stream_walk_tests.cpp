@@ -85,6 +85,9 @@ void rules()
     accepts({{first, join({thread(br_only), call(nested, repeated.size())})}, {nested, repeated}});
     // Both threads enter, and both see the synchronization.
     accepts({{first, call(nested, repeated.size())}, {nested, repeated}});
+    // The ring calls every primary on both threads, whatever the primary before it selected.
+    accepts({{first, thread(br_only)}, {second, join({thread(CP_SET_THREAD_BOTH), call(nested, repeated.size())})},
+             {nested, repeated}}, {first, second});
 
     // 5a3204123: BR alone enters the preamble, which then synchronizes with BV.
     const Words block = join({thread(br_only), stream_start});
@@ -100,6 +103,7 @@ void rules()
     // Buffers.
     rejects("a cycle", {{first, join({idle, call(first, 5)})}});
     rejects("a cycle", {{first, call(nested, 4, CP_INDIRECT_BUFFER_CHAIN)}, {nested, call(first, 4, CP_INDIRECT_BUFFER_CHAIN)}});
+    accepts({{first, join({call(nested, 1), call(nested, 1)})}, {nested, idle}}); // twice, but not from itself
     accepts({{first, call(nested, 1, CP_INDIRECT_BUFFER_CHAIN)}, {nested, idle}});
     rejects("never read", {{first, join({call(nested, 1, CP_INDIRECT_BUFFER_CHAIN), idle})}, {nested, idle}});
     rejects("not mapped memory", {{first, call(nested, 8)}});
@@ -116,7 +120,7 @@ void rules()
     accepts({{first, join({op(CP_COND_REG_EXEC, {0, 1}), idle, idle})}});
     accepts({{first, join({op(CP_COND_REG_EXEC, {0, 1}), idle})}});
     rejects("past the end", {{first, join({op(CP_COND_REG_EXEC, {0, 2}), idle})}});
-    rejects("inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR), idle})}});
+    rejects("+5 of 6: a conditional block ends inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR), idle})}});
     rejects("inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR)})}});
 
     // Waits between the threads, and on memory.
