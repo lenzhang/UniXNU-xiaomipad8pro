@@ -5,7 +5,8 @@
 #
 # usage: compositor-cost.sh INSTALLED.bundle NEW.bundle TREE
 #   TREE       a built source tree: its out/direct-a830/arm64e (DIRECT_A830_BUILD overrides) has the register headers. The
-#              fake kernel is this checkout's, so both bundles must speak its ABI.
+#              fake kernel is this checkout's, so both bundles must speak its ABI. A bundle since 760c4c87c has no compute
+#              fake kernel in its library: it gets the tree's libpiano_a830_direct_mock.a.
 #
 # Limits, NEW against INSTALLED (compositor-cost.py):
 #   + 5 %      CPU ms, kernel calls, submits, waits, allocations, maps, temporary bytes, passes + colour flushes (each cleans the
@@ -16,7 +17,7 @@
 # Exit 0 only when every row holds.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-[ "$#" = 3 ] || { sed -n '3,19p' "$0" >&2; exit 2; }
+[ "$#" = 3 ] || { sed -n '3,20p' "$0" >&2; exit 2; }
 installed=$(cd "$1" && pwd) && new=$(cd "$2" && pwd) && tree=$(cd "$3" && pwd) || exit 2
 root=$(cd "$here/../../../.." && pwd)
 build=${DIRECT_A830_BUILD:-$tree/out/direct-a830/arm64e}
@@ -31,12 +32,13 @@ prepare() { # NAME BUNDLE
     local dir=$out/$1 library="$2/Contents/MacOS/libpiano_a830_direct.dylib" arch
     mkdir -p "$dir/home/Library/Preferences"
     arch=$(xcrun lipo -archs "$library") || return 1
-    local flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20)
+    local flags=(-target "$arch-apple-macos14.0" -O2 -std=c++20) link=("$library")
+    xcrun nm -gU "$library" | grep make_mock >/dev/null || link=("$build/src/piano-direct-a830/libpiano_a830_direct_mock.a" "$library")
     xcrun clang++ "${flags[@]}" -DHAVE_PTHREAD -DHAVE_STRUCT_TIMESPEC -I "$direct" -I "$root/package/PianoA830/adreno830" \
         -I "$root/package/PianoA830/kits/AdrenoPM4" -I "$root/package/NativeGopDisplay" -I "$mesa/include" -I "$mesa/src" \
         -I "$mesa/src/freedreno/common" -I "$build/src/freedreno/registers/adreno" -I "$root/tooling/metal/turnip-a830/frontend" \
         -dynamiclib -Wl,-headerpad_max_install_names -x objective-c++ -Wno-deprecated-declarations \
-        "$here/DirectBundleInterposer.cpp" -x c++ "$direct/render/DirectRenderMock.cpp" -x none "$library" \
+        "$here/DirectBundleInterposer.cpp" -x c++ "$direct/render/DirectRenderMock.cpp" -x none "${link[@]}" \
         -framework IOKit -framework CoreFoundation -framework Foundation -framework Metal -framework IOSurface \
         -o "$dir/iokit.dylib" >"$dir/build.log" 2>&1 &&
     xcrun install_name_tool -change @loader_path/libpiano_a830_direct.dylib "$library" "$dir/iokit.dylib" 2>>"$dir/build.log" &&
