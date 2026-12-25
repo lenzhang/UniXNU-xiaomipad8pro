@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// Adaptive idle back-off of a polling loop (2026-11-29). PianoBluetooth's worker polls its UART every 1 ms: about 1000 wake-ups a
-// second while nothing happens, which keeps a CPU out of deep idle. This is the policy, and nothing else: a number of
-// milliseconds to sleep after each turn. (PianoWifi's ladder used it until 2026-12-25; its interrupt wakes it now, WifiIrq.h.)
+// Adaptive idle back-off of a polling loop (2026-11-29). PianoWifi's
+// ladder thread polls the chip every 2 ms while associated and PianoBluetooth's worker polls its UART every 1 ms: together about
+// 1500 wake-ups a second while nothing happens, which keeps a CPU out of deep idle. This is the policy both loops share, and
+// nothing else: a number of milliseconds to sleep after each turn.
 //
 //   - max == 0 (the default): the fixed interval `base`, exactly as before; only the counters run.
 //   - max  > 0: the longest interval an idle loop may reach, in ms. After kQuietPolls turns in a row with no work at one rung the

@@ -13,7 +13,7 @@
 //   bit 2 (4)  CPU: PianoThermal's external-power CPU / GPU floors released, the governor tick 250 ms while cool, the firmware level
 //              check every 10 s;
 //   bit 3 (8)  pollers and links: the ADSP thread 200 ms with no reply pending, the charger policy thread 1 s, the power-key poll
-//              100 ms, Wi-Fi ASPM L1, Bluetooth waits on host/UART activity with no links.
+//              100 ms, Wi-Fi ASPM L1 and longer idle maintenance waits, Bluetooth waits on host/UART activity with no links.
 //              The ADC, GPU logger, backlight, touch and keyboard also reduce their idle checks.
 // Default 0: nothing changes (no driver enters a dark branch, the pre-lit point waits for nothing).
 //
@@ -99,8 +99,10 @@ constexpr uint32_t kAdspSliceMs = 200;           // the ADSP thread's slice whil
 constexpr uint32_t kAdspQuietMs = 1000;          // ... quiet: no doorbell or send for this long (an audio stream keeps it lit)
 constexpr uint32_t kChargerMs = 1000;            // the charger policy thread's floor while dark (lit: 200 ms)
 constexpr uint32_t kPowerKeyMs = 100;            // the power key's idle poll while dark (lit: piano-input-idle, 40 ms)
+constexpr uint32_t kWifiBackoffMs = 20;          // Wi-Fi's associated poll back-off cap while dark (lit: piano-wifi-poll-backoff)
 constexpr uint32_t kBtBackoffMs = 10;            // the Bluetooth worker's back-off cap while dark (lit: piano-bt-poll-backoff)
 constexpr uint32_t kLitWaitMs = 100;             // the owner's bound on the pre-lit wait (the backlight goes on after it anyway)
+constexpr uint32_t kWifiJoinIdleMs = 100;
 constexpr uint32_t kWifiAssociationMs = 1000;
 constexpr uint32_t kAdcRoundMs = 10000;
 constexpr uint32_t kAdcEocMs = 5;
@@ -430,7 +432,7 @@ inline uint32_t adspSliceMs(uint32_t litSliceMs, uint32_t steadyMs, bool dark, u
 inline uint32_t chargerFloorMs(uint32_t litMs, bool dark) { return dark && litMs < kChargerMs ? kChargerMs : litMs; }
 // PianoInput: the dark idle period (piano-input-dark wins when it is set).
 inline uint32_t powerKeyDarkMs(uint32_t inputDarkArg, bool dark) { return inputDarkArg ? inputDarkArg : dark ? kPowerKeyMs : 0u; }
-// Bluetooth and the slow checks: the back-off cap in force (the user's switch, raised to the dark cap while dark; the user's larger cap stays).
+// Wi-Fi / Bluetooth: the back-off cap in force (the user's switch, raised to the dark cap while dark; the user's larger cap stays).
 inline uint32_t backoffMs(uint32_t userMs, bool dark, uint32_t darkMs) { return dark && userMs < darkMs ? darkMs : userMs; }
 
 }  // namespace pianodark

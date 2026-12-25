@@ -21,7 +21,7 @@ constexpr uint32_t packetIovaBytes(uint32_t level, uint32_t pre)
 struct DmaConfig {
   uint32_t level = 0;
   uint32_t imageSegments = 0, phyBytes = 0, auxBytes = 0;
-  bool crashDump = false, mode = false, rx = false, dp = false, reoPool = false, awdl = false;
+  bool crashDump = false, msiSink = false, mode = false, rx = false, dp = false, reoPool = false, awdl = false;
 };
 
 // AWDL TX DMA slot pools (only allocated when piano-wifi-awdl=1):
@@ -53,6 +53,7 @@ inline uint32_t dmaWindowBytes(const DmaConfig &c)
     place(kRddmSegBytes, (kRddmBytes + kRddmSegBytes - 1) / kRddmSegBytes);
     place(kRddmTableBytes);
   }
+  if (c.msiSink) place(4096);
   if (c.level >= 5) {
     place(kIpcrElements * kMhiElement, 2);
     place(kIpcrBufferBytes, kIpcrRxBuffers + kIpcrOutBuffers);

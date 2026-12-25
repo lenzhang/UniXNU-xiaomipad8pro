@@ -378,9 +378,7 @@ void testApProbeFallback()
   Station station;
   WifiConnMonitor monitor;
   join(station);
-  CHECK(monitor.dueAt() == 0);
   monitor.sync(1, true, 0);
-  CHECK(monitor.dueAt() == kConnIdleMs && !monitor.due(kConnIdleMs - 1) && monitor.due(monitor.dueAt()));
   unsigned sent = 0;
   const auto send = [&](bool broadcast) {
     CHECK(broadcast == (sent >= 2));

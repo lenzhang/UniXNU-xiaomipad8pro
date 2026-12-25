@@ -35,6 +35,7 @@ static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail,
     Rddm rddm;
     assert(rddmPlan(rddm, arena, kRddmBytes));
   }
+  if (c.msiSink) alloc(4096);
   WifiCalDb db;
   if (c.level >= 5) {
     Ipcr ipcr;
@@ -88,7 +89,7 @@ static uint32_t exercise(DmaConfig c, uint64_t base, bool dpFirst, bool calTail,
 
 int main()
 {
-  DmaConfig c{4, 13, 200000, 300000, true, true, true, true, true};
+  DmaConfig c{4, 13, 200000, 300000, true, true, true, true, true, true};
   const uint32_t l4 = exercise(c, kIovaWindowBase, false, false);
   assert(l4 < (24u << 20));
   c.crashDump = false;
@@ -120,7 +121,7 @@ int main()
 
   // OS4.0.5 pinned AMSS, PHY and AUX sizes, including the modeled WLFW retry region, RDDM, and the REO pool.
   constexpr uint32_t imageSegments = (6930496 - kMhiSblBytes + kMhiSegBytes - 1) / kMhiSegBytes;
-  const DmaConfig production{8, imageSegments, 290816, 61440, true, true, true, true, true};
+  const DmaConfig production{8, imageSegments, 290816, 61440, true, true, true, true, true, true};
   // The window the driver takes for this firmware: piano-wifi-dma's value, or the computed one (PianoWifi.cpp:2636) — 60 MiB
   // with these ring depths, inside the 64 MiB the SMMU window is cut to. The two capacities are the ones the images boot with.
   for (uint32_t mib : {50u, 58u}) {

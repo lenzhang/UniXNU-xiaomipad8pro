@@ -185,7 +185,6 @@ constexpr unsigned kWlanEnLowMs = 150, kPmuPowerUpMs = 50;
 constexpr uint32_t kParfMhiClockResetCtrl = 0x174, kParfAxiMstrWrAddrHalt = 0x1a8, kParfIntAllClear = 0x228,
                    kParfIntAllMask = 0x22c, kParfDbiBaseHi = 0x354, kParfSlvSpaceHi = 0x35c, kParfAtuBaseHi = 0x638,
                    kParfBdfToSidTable = 0x2000;
-constexpr uint32_t kParfIntMsiLines = 0xffu << 23;   // kParfIntAllMask: the receiver's eight group lines (msi0..msi7), 1 = let through
 constexpr uint32_t kParfDeviceTypeRc = 4, kParfPhyTestPwrDown = 1u << 0, kParfBdfToSidBypass = 1u << 0,
                    kParfSysCtrlMstrAxiClkEnable = 1u << 29, kParfMhiClockResetCtrlBypass = 1u << 4, kParfPmCtrlReqNotEntr = 1u << 5,
                    kParfAxiMstrWrHaltEnable = 1u << 31;

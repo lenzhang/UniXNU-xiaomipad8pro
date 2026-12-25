@@ -46,7 +46,6 @@ public:
 
   bool active() const { return active_; }
   bool due(uint64_t now) const { return active_ && now >= deadline_; }
-  uint64_t dueAt() const { return active_ ? deadline_ : 0; }   // 0: no deadline runs
   bool probing() const { return active_ && (arpTarget_.arp() || apAttempts_ != 0); }
   bool starting() const { return !probing(); }
 

@@ -304,12 +304,3 @@ BSD-2-Clause-Patent notice and provenance comments are retained. Source
 digests before the local provenance lines are inserted:
   FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
   FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe
-
-onepluspad-2pro-macos (yzddmr6/onepluspad-2pro-macos, commit f5787f23a80ae1f2520624d6ac3680b9395ac0fb, read at c5dee36f),
-BSD-2-Clause-Patent, drivers/soc/wifi/Sm8750Wifi (2026-12-25):
-  Adapted copies: WifiIrq.h (the masked MSI receiver, the sleep and its lost-interrupt watch) and tests/irq_host.cpp (here
-  tests/irq_sleep_host.cpp). Followed in shape: the handler, irqOpen / irqClose, workSleep, turnMark / turnMoves / turnSleep.
-  Ours: sleepUntilDue (a time that falls due during the turn ends it), the conditions without an interrupt of their own that keep
-  2 ms steps, the MSI-X route after mission mode, the line kept attached and switched at the distributor, PARF's gate by
-  read-modify-write, the kicks of the producers the 50 ms slice had hidden. The bounded waits of the bring-up and the teardown
-  keep their own steps.

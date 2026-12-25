@@ -31,11 +31,9 @@ namespace {
 // INTID of a GIC SPI (the DT's <0 N type> is SPI N).
 constexpr uint32_t intid(uint32_t spi) { return spi + 32; }
 
-// The GICv3 distributor (DT interrupt-controller@16000000; ADT /arm-io/intc): GICD_ISENABLER and GICD_ICENABLER, both
-// write-one words, for SpiLine's enable and disable.
+// The GICv3 distributor (DT interrupt-controller@16000000; ADT /arm-io/intc): GICD_ICENABLER for the storm guard.
 constexpr uint64_t kGicd = 0x16000000;
 constexpr uint32_t kGicdBytes = 0x10000;
-constexpr uint32_t gicdIsenabler(uint32_t id) { return 0x100 + 4 * (id / 32); }
 constexpr uint32_t gicdIcenabler(uint32_t id) { return 0x180 + 4 * (id / 32); }
 constexpr uint32_t gicdBit(uint32_t id) { return 1u << (id % 32); }
 
@@ -352,15 +350,6 @@ struct SpiLine {
       wr32(gicd + gicdIcenabler(id), gicdBit(id));
       dsb();
     }
-  }
-  // An attached line on again after disable(), with a fresh storm guard: a source that goes away with its power and comes back.
-  void enable()
-  {
-    if (!up || !gicd) return;
-    guard = stormGuard(guard.window, guard.limit);
-    tripped = false;
-    wr32(gicd + gicdIsenabler(id), gicdBit(id));
-    dsb();
   }
   // From the handler: an entry with nothing to deassert. True once the line has been disabled.
   bool stray()
