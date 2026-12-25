@@ -1,0 +1,1277 @@
+diff --git a/crates/metal2vulkan-air/src/canon/merged_loads.rs b/crates/metal2vulkan-air/src/canon/merged_loads.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/merged_loads.rs
+@@ -0,0 +1,635 @@
++//! Loads that LLVM merged out of alternatives of different widths.
++//!
++//! A shader that reads a value as a `float4` or as a `half4`, chosen by a function constant,
++//! reads both at one address: `c ? *(constant float4 *)p : float4(*(constant half4 *)p)`. LLVM
++//! hoists the two reads over the choice as one `load <4 x float>, align 16` and lets the `half4`
++//! side take the first 8 bytes of it. Bound to `half`, the load states a width and an alignment that
++//! belong to the side not taken: the shader steps `p` by 8 bytes and reads 8. Apple's GPU loads
++//! from the address as it is, and a read past the buffer's end costs nothing where its bytes are
++//! dropped (MetalPerformanceShaders' `cnnConvWinograd_8x8_3x3_32x32_256` reads its bias so).
++//!
++//! Lowering believes both statements. An access of 16 bytes aligned to 16 reads one `uvec4` at
++//! `offset / 16`, which rounds an offset of 8 modulo 16 down, and its containment check covers all
++//! 16 bytes, which makes the last 8 bytes of a buffer read as zero.
++//!
++//! This pass runs once SCCP has settled which side is taken. The narrow side of a merged load shows
++//! itself by its uses, not counting the ones left of the other sides, whose values nothing uses:
++//! none reads the vector's last bytes (each is an `extractelement` at a constant lane, a
++//! `shufflevector` whose other operand gives no lane, or a `bitcast` of the whole vector to other
++//! lanes that are used in these ways), and some leading lanes are read as lanes of another width,
++//! by a `bitcast` before or after they are taken. Where the address's own arithmetic does not show
++//! the alignment such a load states, the pass drops the bytes no use reads, down to one lane of
++//! the type they are read as, and states the alignment the arithmetic shows. The arithmetic starts
++//! from a parameter or a global, whose alignment is as stated; an address with any other origin (a
++//! pointer loaded from memory, chosen, or returned by a call) shows none.
++//!
++//! Every other load keeps its form. The wide side of a merged one is the vector the shader's source
++//! loads, which Metal requires to be aligned as stated; so is a vector read whole in two halves
++//! of another width (`short8` as two `short4`).
++
++use std::collections::BTreeMap;
++
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::intrinsics::AirIntrinsic;
++use crate::ir::{AddrSpace, Align, BinOp, Body, Callee, CastOp, Const, Constant, Idx, Inst};
++use crate::ir::{InstId, InstKind, ModuleParts, Type, TypeId, TypeLayouts, Value};
++
++use super::rewrite::{apply, filled, scoped, BodyEdit};
++use super::sccp::is_pure;
++
++/// The instructions an address's arithmetic is followed through; past it nothing is shown.
++const DEPTH: u32 = 16;
++
++/// The alignment, as a power of two, of an address nothing contradicts.
++const STATED: u32 = 32;
++
++/// A load to restate.
++struct Merged {
++    load: InstId,
++    /// The lanes it had.
++    len: u32,
++    /// The lanes it gets, counted from the address, and their type.
++    lanes: u32,
++    elem: TypeId,
++    align: Align,
++    /// The bitcasts of the whole vector.
++    casts: Vec<Cast>,
++}
++
++/// A bitcast of a whole load to `len` lanes, of which it keeps `lanes`.
++struct Cast {
++    id: InstId,
++    elem: TypeId,
++    len: u32,
++    lanes: u32,
++}
++
++/// A narrowed value: the lanes it had, and its type now, a scalar for one lane.
++struct Narrowed {
++    len: u32,
++    lanes: u32,
++    ty: TypeId,
++}
++
++/// What the instructions of a body do with each other's values, per instruction.
++struct Uses {
++    /// Has an effect, or gives a value to one that is live.
++    live: Vec<bool>,
++    /// Some live bitcast reads the value as lanes of another width.
++    recast: Vec<bool>,
++}
++
++/// Restate every merged load of `body` (module docs). Returns `body` itself when there is none.
++pub(super) fn restate(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Result<Body, Error> {
++    let rebuilt = scoped(m, |m, held| {
++        let mut uses = None;
++        let found = find(&body, parts, &mut uses, m, held)?;
++        let Some(uses) = uses.filter(|_| !found.is_empty()) else {
++            return Ok(None);
++        };
++        let edit = edit(&body, parts, &found, uses, m, held)?;
++        apply(&body, &edit, &|c| c, m).map(Some)
++    })?;
++    Ok(match rebuilt {
++        Some(rebuilt) => {
++            body.release(m);
++            rebuilt
++        }
++        None => body,
++    })
++}
++
++fn edit(
++    body: &Body,
++    parts: &mut ModuleParts,
++    found: &[Merged],
++    uses: Uses,
++    m: &mut Meter,
++    held: &mut usize,
++) -> Result<BodyEdit, Error> {
++    let mut edit = BodyEdit::keep_all(body, m, held)?;
++    let mut narrowed = BTreeMap::new();
++    for x in found {
++        let Some(inst) = body.insts.get(x.load) else {
++            continue;
++        };
++        let mut kind = inst.kind.clone();
++        if let InstKind::Load { align, .. } = &mut kind {
++            *align = Some(x.align);
++        }
++        let ty = lanes_of(parts, x.elem, x.lanes, m)?;
++        edit.rewrite.insert(x.load, kind);
++        edit.retype.insert(x.load, ty);
++        let (len, lanes) = (x.len, x.lanes);
++        narrowed.insert(x.load, Narrowed { len, lanes, ty });
++        for c in &x.casts {
++            let ty = lanes_of(parts, c.elem, c.lanes, m)?;
++            if c.elem == x.elem {
++                edit.replace(c.id, Value::Inst(x.load));
++            } else {
++                edit.retype.insert(c.id, ty);
++            }
++            let (len, lanes) = (c.len, c.lanes);
++            narrowed.insert(c.id, Narrowed { len, lanes, ty });
++        }
++    }
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        if !uses.live.get(id.index()).copied().unwrap_or(true) {
++            continue;
++        }
++        match &inst.kind {
++            InstKind::ExtractElement {
++                vec: Value::Inst(v),
++                ..
++            } if narrowed.get(v).is_some_and(|n| n.lanes == 1) => {
++                edit.replace(id, Value::Inst(*v));
++            }
++            InstKind::ShuffleVector { a, b, mask } => {
++                // The lanes all come from one operand, whose type the shuffle now has.
++                let from = [a, b].into_iter().find_map(|v| match v {
++                    Value::Inst(i) => Some((*i, narrowed.get(i)?)),
++                    _ => None,
++                });
++                let Some((v, n)) = from else {
++                    continue;
++                };
++                let mut value = Value::Inst(v);
++                let mut ty = n.ty;
++                if n.lanes == 1 {
++                    // A shuffle reads a vector: the lane becomes the first of two.
++                    ty = lanes_of(parts, n.ty, 2, m)?;
++                    let i32t = parts.types.intern(Type::Int(32), m)?;
++                    let zero = parts.consts.intern(
++                        Constant {
++                            ty: i32t,
++                            value: Const::Int(0),
++                        },
++                        m,
++                    )?;
++                    let kind = InstKind::InsertElement {
++                        vec: poison(parts, ty, m)?,
++                        elt: value,
++                        idx: Value::Const(zero),
++                    };
++                    edit.before.insert(id, Inst { ty, kind });
++                    value = Value::Inst(id);
++                }
++                let kind = InstKind::ShuffleVector {
++                    a: value,
++                    b: poison(parts, ty, m)?,
++                    mask: mask.iter().map(|l| l.map(|l| l % n.len)).collect(),
++                };
++                edit.rewrite.insert(id, kind);
++            }
++            _ => {}
++        }
++    }
++    // What is left of the sides not taken would read lanes that are gone.
++    for (dead, live) in edit.delete.iter_mut().zip(&uses.live) {
++        *dead = !live;
++    }
++    Ok(edit)
++}
++
++/// The type of `lanes` lanes of `elem`: `elem` itself for one.
++fn lanes_of(
++    parts: &mut ModuleParts,
++    elem: TypeId,
++    len: u32,
++    m: &mut Meter,
++) -> Result<TypeId, Error> {
++    if len == 1 {
++        return Ok(elem);
++    }
++    parts.types.intern(Type::Vector { elem, len }, m)
++}
++
++fn poison(parts: &mut ModuleParts, ty: TypeId, m: &mut Meter) -> Result<Value, Error> {
++    let value = Const::Poison;
++    Ok(Value::Const(
++        parts.consts.intern(Constant { ty, value }, m)?,
++    ))
++}
++
++fn find(
++    body: &Body,
++    parts: &ModuleParts,
++    uses: &mut Option<Uses>,
++    m: &mut Meter,
++    held: &mut usize,
++) -> Result<Vec<Merged>, Error> {
++    let mut found = Vec::new();
++    let mut layouts = None;
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let InstKind::Load {
++            ptr,
++            align: Some(align),
++            volatile: false,
++            atomic: None,
++            ..
++        } = inst.kind
++        else {
++            continue;
++        };
++        let Some(&Type::Vector { elem, len }) = parts.types.get(inst.ty) else {
++            continue;
++        };
++        if !matches!(
++            space(body, parts, ptr),
++            Some(AddrSpace::Device | AddrSpace::Constant)
++        ) {
++            continue;
++        }
++        if layouts.is_none() {
++            layouts = Some(TypeLayouts::new(&parts.data_layout, &parts.types, m)?);
++        }
++        let Some(layouts) = layouts.as_ref() else {
++            continue;
++        };
++        let (Some(bytes), Some(lane)) = (layouts.store_size(inst.ty), layouts.store_size(elem))
++        else {
++            continue;
++        };
++        // An alignment short of the size (a packed vector, a `float3`'s 12 bytes) promises
++        // nothing the lowering uses beyond its words.
++        if align.bytes() < bytes || align.bytes() <= 4 || !matches!(lane, 1 | 2 | 4 | 8) {
++            continue;
++        }
++        let shown = 1u64 << address(body, parts, layouts, ptr, DEPTH).min(STATED);
++        if shown >= align.bytes() {
++            continue;
++        }
++        if uses.is_none() {
++            *uses = Some(uses_of(body, parts, m, held)?);
++        }
++        let Some(uses) = uses.as_ref() else {
++            continue;
++        };
++        let Some(align) = Align::from_bytes(shown) else {
++            continue;
++        };
++        found.extend(narrow_side(
++            (body, parts, layouts, uses),
++            (id, elem, len),
++            align,
++            m,
++        )?);
++    }
++    Ok(found)
++}
++
++/// Load `load` of `len` lanes `elem` as the uses of a merged load's narrow side read it; `None`
++/// when they are not that.
++fn narrow_side(
++    (body, parts, layouts, uses): (&Body, &ModuleParts, &TypeLayouts, &Uses),
++    (load, elem, len): (InstId, TypeId, u32),
++    align: Align,
++    m: &mut Meter,
++) -> Result<Option<Merged>, Error> {
++    let size = |ty| {
++        let bytes = layouts.store_size(ty)?;
++        u32::try_from(bytes).ok().filter(|b| b.is_power_of_two())
++    };
++    let mut ids = Vec::new();
++    let Some(own) = lanes_read(body, parts, uses, load, len, Some(&mut ids), m)? else {
++        return Ok(None);
++    };
++    let Some(lane) = size(elem) else {
++        return Ok(None);
++    };
++    let whole = lane * len;
++    let mut bytes = own.lanes * lane;
++    let mut other_width = own.recast;
++    // The lanes to load: the vector's own where a use takes one of them, else the smallest any
++    // bitcast reads.
++    let mut unit = (own.lanes > 0).then_some((lane, elem));
++    let mut casts = Vec::new();
++    for id in ids {
++        let to = body.insts.get(id).and_then(|c| parts.types.get(c.ty));
++        let Some(&Type::Vector { elem, len }) = to else {
++            return Ok(None);
++        };
++        let Some(size) = size(elem).filter(|s| s * len == whole) else {
++            return Ok(None);
++        };
++        let Some(read) = lanes_read(body, parts, uses, id, len, None, m)? else {
++            return Ok(None);
++        };
++        bytes = bytes.max(read.lanes * size);
++        other_width |= read.recast || size != lane;
++        if own.lanes == 0 && unit.is_none_or(|(least, _)| size < least) {
++            unit = Some((size, elem));
++        }
++        casts.push((id, elem, len, size));
++    }
++    // Every bitcast reads whole lanes of what is left.
++    if !casts.is_empty() {
++        bytes = bytes.next_power_of_two();
++    }
++    let Some((size, elem)) = unit.filter(|_| other_width && bytes < whole) else {
++        return Ok(None);
++    };
++    Ok(Some(Merged {
++        load,
++        len,
++        lanes: bytes / size,
++        elem,
++        align,
++        casts: casts
++            .into_iter()
++            .map(|(id, elem, len, size)| Cast {
++                id,
++                elem,
++                len,
++                lanes: bytes / size,
++            })
++            .collect(),
++    }))
++}
++
++fn uses_of(
++    body: &Body,
++    parts: &ModuleParts,
++    m: &mut Meter,
++    held: &mut usize,
++) -> Result<Uses, Error> {
++    let mut live = filled(m, held, body.insts.len(), false)?;
++    let mut recast = filled(m, held, body.insts.len(), false)?;
++    // Each instruction is marked, and so listed, once.
++    let mut list = filled(m, held, body.insts.len(), InstId::new(0))?;
++    list.clear();
++    for (id, inst) in body.insts.iter() {
++        let unused = is_pure(&inst.kind)
++            || matches!(&inst.kind, InstKind::Call(c) if matches!(c.callee, Callee::Air {
++                op: AirIntrinsic::Math(_) | AirIntrinsic::Convert(_) | AirIntrinsic::Pack(_), ..
++            }));
++        if !unused {
++            if let Some(slot) = live.get_mut(id.index()) {
++                *slot = true;
++            }
++            list.push(id);
++        }
++    }
++    while let Some(id) = list.pop() {
++        m.tick(1)?;
++        let Some(inst) = body.insts.get(id) else {
++            continue;
++        };
++        inst.kind.for_each_value(|v| {
++            if let Value::Inst(i) = v {
++                if let Some(slot) = live.get_mut(i.index()).filter(|live| !**live) {
++                    *slot = true;
++                    list.push(i);
++                }
++            }
++        });
++    }
++    let bits = |ty| {
++        let lane = match parts.types.get(ty) {
++            Some(&Type::Vector { elem, .. }) => elem,
++            _ => ty,
++        };
++        let int = parts.types.int_bits(lane).map(u32::from);
++        int.or_else(|| parts.types.float_bits(lane))
++    };
++    for (id, inst) in body.insts.iter() {
++        let InstKind::Cast {
++            op: CastOp::Bitcast,
++            v: Value::Inst(of),
++        } = inst.kind
++        else {
++            continue;
++        };
++        let taken = body.insts.get(of).map(|x| x.ty);
++        if live.get(id.index()) == Some(&true) && taken.is_some_and(|ty| bits(ty) != bits(inst.ty))
++        {
++            if let Some(slot) = recast.get_mut(of.index()) {
++                *slot = true;
++            }
++        }
++    }
++    Ok(Uses { live, recast })
++}
++
++fn space(body: &Body, parts: &ModuleParts, ptr: Value) -> Option<AddrSpace> {
++    match ptr {
++        Value::Inst(i) => parts.types.ptr_space(body.insts.get(i)?.ty),
++        _ => None,
++    }
++}
++
++/// The lanes of a vector its uses name.
++struct Read {
++    /// How many, counted from lane 0.
++    lanes: u32,
++    /// Leading lanes, fewer than all, are taken for a bitcast to lanes of another width.
++    recast: bool,
++}
++
++/// The lanes the live uses of vector `v` of `len` lanes read; `None` where some use may read any of
++/// them, or there is none. Bitcasts of the whole vector go to `casts`, if given.
++fn lanes_read(
++    body: &Body,
++    parts: &ModuleParts,
++    uses: &Uses,
++    v: InstId,
++    len: u32,
++    mut casts: Option<&mut Vec<InstId>>,
++    m: &mut Meter,
++) -> Result<Option<Read>, Error> {
++    m.tick(u32::try_from(body.insts.len()).unwrap_or(u32::MAX))?;
++    let me = Value::Inst(v);
++    let mut read = Read {
++        lanes: 0,
++        recast: false,
++    };
++    let mut any = false;
++    for (id, inst) in body.insts.iter() {
++        let mut used = false;
++        inst.kind.for_each_value(|x| used |= x == me);
++        if !used || uses.live.get(id.index()) != Some(&true) {
++            continue;
++        }
++        any = true;
++        let taken = match (&inst.kind, casts.as_deref_mut()) {
++            (
++                InstKind::ExtractElement {
++                    vec,
++                    idx: Value::Const(c),
++                },
++                _,
++            ) if *vec == me => {
++                let lane = match parts.consts.get(*c).map(|c| &c.value) {
++                    Some(Const::Int(x)) => u32::try_from(*x).ok().filter(|x| *x < len),
++                    Some(Const::Null) => Some(0),
++                    _ => None,
++                };
++                lane.map(|lane| (lane + 1, lane == 0))
++            }
++            (InstKind::ShuffleVector { a, b, mask }, _) => shuffled(me, (a, b, mask), len),
++            (
++                InstKind::Cast {
++                    op: CastOp::Bitcast,
++                    ..
++                },
++                Some(casts),
++            ) => {
++                casts.push(id);
++                continue;
++            }
++            _ => None,
++        };
++        let Some((lanes, leading)) = taken else {
++            return Ok(None);
++        };
++        read.lanes = read.lanes.max(lanes);
++        read.recast |= leading && uses.recast.get(id.index()) == Some(&true);
++    }
++    Ok(any.then_some(read))
++}
++
++/// How many lanes from lane 0 a shuffle reads of `me`, which has `len`, and whether it takes just
++/// the leading ones in order; `None` where the other operand gives a lane, or no lane is taken.
++fn shuffled(
++    me: Value,
++    (a, b, mask): (&Value, &Value, &[Option<u32>]),
++    len: u32,
++) -> Option<(u32, bool)> {
++    let mut lanes = 0;
++    let mut leading = mask.len() < len as usize;
++    for (at, l) in (0u32..).zip(mask) {
++        let Some(l) = *l else {
++            continue;
++        };
++        let (from, lane) = if l < len { (a, l) } else { (b, l - len) };
++        if *from != me {
++            return None;
++        }
++        lanes = lanes.max(lane + 1);
++        leading &= lane == at;
++    }
++    (lanes > 0).then_some((lanes, leading))
++}
++
++/// The power of two the address `ptr` is shown to be a multiple of.
++fn address(body: &Body, parts: &ModuleParts, layouts: &TypeLayouts, ptr: Value, depth: u32) -> u32 {
++    let i = match ptr {
++        Value::Inst(i) => i,
++        Value::Arg(_) => return STATED,
++        Value::Const(c) => {
++            return match parts.consts.get(c).map(|c| &c.value) {
++                Some(Const::GlobalAddr(g)) => {
++                    let align = parts.globals.get(*g).and_then(|g| g.align);
++                    align.map_or(0, |a| power(a.bytes()))
++                }
++                _ => 0,
++            }
++        }
++    };
++    let (Some(inst), Some(depth)) = (body.insts.get(i), depth.checked_sub(1)) else {
++        return 0;
++    };
++    match &inst.kind {
++        InstKind::Cast {
++            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
++            v,
++        } => address(body, parts, layouts, *v, depth),
++        InstKind::Gep {
++            src_ty,
++            base,
++            indices,
++            ..
++        } => {
++            let mut known = address(body, parts, layouts, *base, depth);
++            let mut ty = *src_ty;
++            for (n, index) in indices.iter().enumerate() {
++                if n > 0 {
++                    match parts.types.get(ty) {
++                        Some(Type::Struct { fields, .. }) => {
++                            let field = constant(parts, *index)
++                                .and_then(|x| usize::try_from(x).ok())
++                                .and_then(|x| {
++                                    Some((*fields.get(x)?, *layouts.field_offsets(ty)?.get(x)?))
++                                });
++                            let Some((field, offset)) = field else {
++                                return 0;
++                            };
++                            known = known.min(power(offset));
++                            ty = field;
++                            continue;
++                        }
++                        Some(Type::Array { elem, .. } | Type::Vector { elem, .. }) => ty = *elem,
++                        _ => return 0,
++                    }
++                }
++                let Some(stride) = layouts.alloc_size(ty) else {
++                    return 0;
++                };
++                known = known.min(
++                    power(stride)
++                        .saturating_add(multiple(body, parts, *index, depth))
++                        .min(STATED),
++                );
++            }
++            known
++        }
++        _ => 0,
++    }
++}
++
++/// The power of two integer `v` is shown to be a multiple of.
++fn multiple(body: &Body, parts: &ModuleParts, v: Value, depth: u32) -> u32 {
++    if let Some(x) = constant(parts, v) {
++        return power(x);
++    }
++    let Value::Inst(i) = v else {
++        return 0;
++    };
++    let (Some(inst), Some(depth)) = (body.insts.get(i), depth.checked_sub(1)) else {
++        return 0;
++    };
++    let of = |v: Value| multiple(body, parts, v, depth);
++    match inst.kind {
++        // The low bits of a narrower integer are the wider one's.
++        InstKind::Cast {
++            op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
++            v,
++        } => of(v),
++        InstKind::BinOp { op, a, b, .. } => match op {
++            BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => of(a).min(of(b)),
++            BinOp::Mul => of(a).saturating_add(of(b)).min(STATED),
++            BinOp::And => of(a).max(of(b)),
++            BinOp::Shl => match constant(parts, b) {
++                Some(s) => of(a)
++                    .saturating_add(u32::try_from(s).unwrap_or(0))
++                    .min(STATED),
++                None => of(a),
++            },
++            _ => 0,
++        },
++        InstKind::Select { t, f, .. } => of(t).min(of(f)),
++        _ => 0,
++    }
++}
++
++fn constant(parts: &ModuleParts, v: Value) -> Option<u64> {
++    let Value::Const(c) = v else {
++        return None;
++    };
++    match parts.consts.get(c)?.value {
++        Const::Int(x) => Some(x),
++        Const::Null => Some(0),
++        _ => None,
++    }
++}
++
++fn power(x: u64) -> u32 {
++    if x == 0 {
++        STATED
++    } else {
++        x.trailing_zeros().min(STATED)
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -85,6 +85,9 @@
+ #[cfg(test)]
+ mod link_tests;
+ mod matmul2d;
++mod merged_loads;
++#[cfg(test)]
++mod merged_loads_tests;
+ mod out;
+ mod pieces;
+ mod prune;
+@@ -670,6 +673,9 @@
+         next.release(m);
+         body = solved;
+     }
++    // A load two alternatives of different widths were merged into states the wider one's width
++    // and alignment: with the choice settled, it states what is read.
++    let body = merged_loads::restate(body, &mut parts, m)?;
+     matmul2d::refuse_left(&body, &parts, &ep.stage, &name, m)?;
+     post_check(
+         &body,
+diff --git a/crates/metal2vulkan-air/src/canon/rewrite.rs b/crates/metal2vulkan-air/src/canon/rewrite.rs
+--- a/crates/metal2vulkan-air/src/canon/rewrite.rs
++++ b/crates/metal2vulkan-air/src/canon/rewrite.rs
+@@ -35,6 +35,9 @@
+     pub moved: BTreeMap<InstId, BlockId>,
+     /// Instructions whose rewritten operation (`rewrite`) has another type than the old one.
+     pub retype: BTreeMap<InstId, TypeId>,
++    /// An instruction to place right before a rewritten one that survives, whose new operation
++    /// names it by its own id.
++    pub before: BTreeMap<InstId, Inst>,
+ }
+ 
+ impl BodyEdit {
+@@ -47,6 +50,7 @@
+             delete: filled(m, held, body.insts.len(), false)?,
+             moved: BTreeMap::new(),
+             retype: BTreeMap::new(),
++            before: BTreeMap::new(),
+         })
+     }
+ 
+@@ -183,6 +187,7 @@
+             let deleted = edit.delete.get(i.index()).copied().unwrap_or(true);
+             if !deleted && edit.replace.get(i.index()).is_some_and(Option::is_none) {
+                 if let Some(slot) = new_inst.get_mut(i.index()) {
++                    ni += u32::from(edit.before.contains_key(&i));
+                     *slot = Some(InstId::new(ni));
+                     ni += 1;
+                 }
+@@ -240,16 +245,16 @@
+             // Blocks first: a PHI entry from a dropped block goes with its block, and its value
+             // (which may be defined only in that block) is never mapped.
+             map_targets(&mut kind, &map_block)?;
+-            let mut failed = None;
+-            kind.for_each_value_mut(|v| match map_value(*v) {
+-                Ok(n) => *v = n,
+-                Err(e) => {
+-                    failed.get_or_insert(e);
+-                }
+-            });
+-            if let Some(e) = failed {
+-                return Err(e);
++            let mut prior = None;
++            if let Some(before) = edit.before.get(&i) {
++                let mut before = before.clone();
++                map_operands(&mut before.kind, &map_value)?;
++                prior = Some(Value::Inst(out.push_inst(before, m)?));
+             }
++            map_operands(&mut kind, &|v| match prior {
++                Some(prior) if v == Value::Inst(i) => Ok(prior),
++                _ => map_value(v),
++            })?;
+             let ty = edit.retype.get(&i).copied().unwrap_or(old.ty);
+             out.push_inst(Inst { ty, kind }, m)?;
+         }
+@@ -291,6 +296,21 @@
+     phis.chain(arrivals).chain(rest)
+ }
+ 
++/// Rename the value operands of an operation.
++fn map_operands(
++    kind: &mut InstKind,
++    map_value: &dyn Fn(Value) -> Result<Value, Error>,
++) -> Result<(), Error> {
++    let mut failed = None;
++    kind.for_each_value_mut(|v| match map_value(*v) {
++        Ok(n) => *v = n,
++        Err(e) => {
++            failed.get_or_insert(e);
++        }
++    });
++    failed.map_or(Ok(()), Err)
++}
++
+ /// Rename the block operands of a terminator or PHI. PHI entries from dropped blocks are removed
+ /// here; a branch to a dropped block is an invariant failure (the pass must have rewritten it).
+ fn map_targets(
+diff --git a/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
+@@ -0,0 +1,532 @@
++//! What a vector load merged from two widths states after [`restate`], over bodies built with the
++//! typed test builder: the bytes its uses read, and the alignment its address shows.
++
++use super::merged_loads::restate;
++use crate::budget::{Budget, Meter};
++use crate::ir::build::{FunctionBuilder, ModuleBuilder};
++use crate::ir::{AddrSpace, Align, BinOp, Body, CastOp, Const, ConstExpr, FastMath, InstKind};
++use crate::ir::{Global, Linkage, ModuleParts, Type, TypeId, Value};
++
++struct Types {
++    i32t: TypeId,
++    f32t: TypeId,
++    half: TypeId,
++    float4: TypeId,
++}
++
++/// How the test load is made.
++#[derive(Clone, Copy)]
++struct Shape {
++    space: AddrSpace,
++    /// The `half`s the address steps by, as a shift of the thread's index.
++    shift: u64,
++    /// The `half`s added to that.
++    plus: u64,
++    align: u64,
++    volatile: bool,
++    base: Base,
++}
++
++/// The pointer the load's address is an offset from.
++#[derive(Clone, Copy, Debug)]
++enum Base {
++    Parameter,
++    /// The address is the parameter itself.
++    Direct,
++    /// A pointer read from the parameter's memory.
++    Loaded,
++    /// The parameter or itself: a choice nothing decides.
++    Chosen,
++    /// The parameter after this many steps of 16 bytes.
++    Steps(u32),
++    /// A constant table of this alignment.
++    Table(u64),
++    /// 16 bytes into such a table, as a constant expression.
++    Inside,
++}
++
++const BIAS: Shape = Shape {
++    space: AddrSpace::Constant,
++    shift: 2,
++    plus: 0,
++    align: 16,
++    volatile: false,
++    base: Base::Parameter,
++};
++
++/// The body of `fn(ptr, i32)` that loads a `<4 x float>` of `shape` and uses it as `uses` writes,
++/// restated.
++fn restated(
++    shape: Shape,
++    uses: impl FnOnce(&mut FunctionBuilder<'_>, &Types, Value),
++) -> (Body, ModuleParts) {
++    let mut m = ModuleBuilder::new();
++    let void = m.void();
++    let half = m.ty(Type::Half);
++    let f32t = m.float();
++    let t = Types {
++        i32t: m.int(32),
++        f32t,
++        half,
++        float4: m.vector(f32t, 4),
++    };
++    let ptr = m.ptr(shape.space);
++    let fty = m.fn_ty(void, &[ptr, t.i32t]);
++    let two = m.const_int(t.i32t, shape.shift);
++    let plus = m.const_int(t.i32t, shape.plus);
++    let mut f = m.define("f", fty);
++    let mut address = f.arg(0);
++    let sixteen = f.module().const_int(t.i32t, 16);
++    match shape.base {
++        Base::Parameter | Base::Direct => {}
++        Base::Loaded => {
++            address = f.push(
++                ptr,
++                InstKind::Load {
++                    ptr: address,
++                    align: Align::from_bytes(8),
++                    volatile: false,
++                    atomic: None,
++                    range: None,
++                },
++            );
++        }
++        Base::Chosen => {
++            let i1 = f.module().int(1);
++            let index = f.arg(1);
++            let c = f.push(
++                i1,
++                InstKind::Cast {
++                    op: CastOp::Trunc,
++                    v: index,
++                },
++            );
++            address = f.push(
++                ptr,
++                InstKind::Select {
++                    c,
++                    t: address,
++                    f: address,
++                    fmf: FastMath::default(),
++                },
++            );
++        }
++        Base::Steps(n) => {
++            for _ in 0..n {
++                address = f.push(
++                    ptr,
++                    InstKind::Gep {
++                        src_ty: t.half,
++                        base: address,
++                        indices: Box::new([sixteen]),
++                        inbounds: true,
++                    },
++                );
++            }
++        }
++        Base::Table(align) => address = table(f.module(), &t, shape.space, align),
++        Base::Inside => {
++            let base = table(f.module(), &t, shape.space, 16);
++            let (Value::Const(base), Value::Const(index)) = (base, sixteen) else {
++                unreachable!("constants");
++            };
++            address = Value::Const(f.module().constant(
++                ptr,
++                Const::Expr(ConstExpr::Gep {
++                    src_ty: t.half,
++                    inbounds: true,
++                    ops: Box::new([base, index]),
++                }),
++            ));
++        }
++    }
++    if !matches!(shape.base, Base::Direct) {
++        let index = f.arg(1);
++        let index = f.bin(BinOp::Shl, index, two);
++        let index = f.bin(BinOp::Add, index, plus);
++        address = f.push(
++            ptr,
++            InstKind::Gep {
++                src_ty: t.half,
++                base: address,
++                indices: Box::new([index]),
++                inbounds: true,
++            },
++        );
++        address = f.push(
++            ptr,
++            InstKind::Cast {
++                op: CastOp::Bitcast,
++                v: address,
++            },
++        );
++    }
++    let load = f.push(
++        t.float4,
++        InstKind::Load {
++            ptr: address,
++            align: Align::from_bytes(shape.align),
++            volatile: shape.volatile,
++            atomic: None,
++            range: None,
++        },
++    );
++    uses(&mut f, &t, load);
++    f.ret(None);
++    let id = f.finish();
++    let mut parts = m.finish_parts().expect("body");
++    let body = parts
++        .funcs
++        .get_mut(id)
++        .and_then(|func| func.body.take())
++        .expect("a defined body");
++    let mut meter = Meter::new(&Budget::default());
++    let body = restate(body, &mut parts, &mut meter).expect("restated");
++    (body, parts)
++}
++
++/// The address of a table of 64 `half`s aligned to `align`.
++fn table(m: &mut ModuleBuilder, t: &Types, space: AddrSpace, align: u64) -> Value {
++    let ty = m.array(t.half, 64);
++    let name = m.sym("table");
++    let g = m.global(Global {
++        name,
++        value_ty: ty,
++        space,
++        constant: true,
++        init: None,
++        externally_initialized: false,
++        linkage: Linkage::External,
++        visibility: Default::default(),
++        unnamed_addr: Default::default(),
++        align: Align::from_bytes(align),
++        section: None,
++    });
++    m.global_addr(g)
++}
++
++/// Give `v` a use that has an effect.
++fn keep(f: &mut FunctionBuilder<'_>, v: Value) {
++    let ptr = f.arg(0);
++    f.push_void(InstKind::Store {
++        ptr,
++        val: v,
++        align: Align::from_bytes(1),
++        volatile: false,
++        atomic: None,
++    });
++}
++
++/// The lanes and the alignment of the body's one vector load, or of the scalar one it became.
++fn load(body: &Body, parts: &ModuleParts) -> (u32, u64) {
++    let mut found = body.insts.iter().filter_map(|(_, i)| match i.kind {
++        InstKind::Load { align, .. } if parts.types.ptr_space(i.ty).is_none() => Some((
++            parts.types.lanes(i.ty).unwrap_or(1),
++            align.expect("an alignment").bytes(),
++        )),
++        _ => None,
++    });
++    let one = found.next().expect("a load");
++    assert!(found.next().is_none());
++    one
++}
++
++/// Lane `lane` of `v`.
++fn extract(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, lane: u64) {
++    let idx = f.module().const_int(t.i32t, lane);
++    let x = f.push(t.f32t, InstKind::ExtractElement { vec: v, idx });
++    keep(f, x);
++}
++
++/// The half4 side of a merged load: lanes `mask` of `v` (or of it as the second operand), read as
++/// `half`s.
++fn narrow_side(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, second: bool) {
++    let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++    let float2 = f.module().vector(t.f32t, 2);
++    let half4 = f.module().vector(t.half, 4);
++    let (a, b, from) = if second { (p, v, 4) } else { (v, p, 0) };
++    let mask = Box::new([Some(from), Some(from + 1)]);
++    let taken = f.push(float2, InstKind::ShuffleVector { a, b, mask });
++    let x = bitcast(f, half4, taken);
++    keep(f, x);
++}
++
++fn bitcast(f: &mut FunctionBuilder<'_>, ty: TypeId, v: Value) -> Value {
++    let op = CastOp::Bitcast;
++    f.push(ty, InstKind::Cast { op, v })
++}
++
++/// `v` as `len` integers of `bits` bits.
++fn ints(f: &mut FunctionBuilder<'_>, v: Value, bits: u8, len: u32) -> Value {
++    let elem = f.module().int(bits);
++    let ty = f.module().vector(elem, len);
++    bitcast(f, ty, v)
++}
++
++/// Lane 0 of `v`, integers of `bits` bits, as `len` `half`s.
++fn first(f: &mut FunctionBuilder<'_>, t: &Types, v: Value, bits: u8, len: u32) {
++    let elem = f.module().int(bits);
++    let half = t.half;
++    let ty = f.module().vector(half, len);
++    let idx = f.module().const_int(t.i32t, 0);
++    let x = f.push(elem, InstKind::ExtractElement { vec: v, idx });
++    let x = bitcast(f, ty, x);
++    keep(f, x);
++}
++
++/// The operands and mask of the body's one shuffle.
++fn shuffled(body: &Body) -> (Value, Value, Vec<Option<u32>>) {
++    body.insts
++        .iter()
++        .find_map(|(_, i)| match &i.kind {
++            InstKind::ShuffleVector { a, b, mask } => Some((*a, *b, mask.to_vec())),
++            _ => None,
++        })
++        .expect("a shuffle")
++}
++
++/// The bias of a convolution: 8 bytes read at a multiple of 8 through a `float4` load.
++#[test]
++fn the_narrow_side_of_a_merged_load_reads_its_own_bytes() {
++    let (body, parts) = restated(BIAS, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 8));
++}
++
++/// The load as a shuffle's second operand: the lanes are counted from the operand they come from.
++#[test]
++fn a_shuffle_of_the_second_operand_narrows_too() {
++    let (body, parts) = restated(BIAS, |f, t, v| narrow_side(f, t, v, true));
++    assert_eq!(load(&body, &parts), (2, 8));
++    let (a, b, mask) = shuffled(&body);
++    assert!(matches!(a, Value::Inst(_)) && matches!(b, Value::Const(_)));
++    assert_eq!(mask, [Some(0), Some(1)]);
++}
++
++/// Lanes are dropped only past the last one a use names; a load some use reads to its last lane,
++/// or whole, keeps its form.
++#[test]
++fn only_unread_lanes_are_dropped() {
++    for (lane, want) in [(0, (2, 8)), (1, (2, 8)), (2, (3, 8)), (3, (4, 16))] {
++        let (body, parts) = restated(BIAS, |f, t, v| {
++            narrow_side(f, t, v, false);
++            extract(f, t, v, lane);
++        });
++        assert_eq!(load(&body, &parts), want, "lane {lane}");
++    }
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        narrow_side(f, t, v, false);
++        let v = f.push(t.float4, InstKind::Freeze(v));
++        keep(f, v);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "the whole vector");
++}
++
++/// An address that shows less than a word states no more: lowering takes a load aligned to a word
++/// from the word its address lies in.
++#[test]
++fn an_address_that_shows_less_than_a_word_states_what_it_shows() {
++    let shape = Shape { shift: 0, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 2));
++    let shape = Shape { plus: 1, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(
++        load(&body, &parts),
++        (2, 2),
++        "one half past a step of 8 bytes"
++    );
++}
++
++/// Only a parameter and a global are aligned as stated. A pointer of another origin shows nothing,
++/// and neither does what lies past the arithmetic that is followed.
++#[test]
++fn an_address_shows_no_more_than_its_origin_does() {
++    for (base, want) in [
++        (Base::Parameter, (4, 16)),
++        (Base::Steps(1), (4, 16)),
++        (Base::Steps(20), (2, 1)),
++        (Base::Loaded, (2, 1)),
++        (Base::Chosen, (2, 1)),
++        (Base::Table(16), (4, 16)),
++        (Base::Table(2), (2, 2)),
++        (Base::Inside, (2, 1)),
++    ] {
++        let shape = Shape {
++            shift: 3,
++            base,
++            ..BIAS
++        };
++        let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++        assert_eq!(load(&body, &parts), want, "{base:?}");
++    }
++}
++
++/// A bitcast of the whole vector names the lanes its own uses take, the form the merge has where
++/// the narrow side reads one lane of its width.
++#[test]
++fn lanes_taken_of_a_bitcast_are_bytes_of_the_load() {
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let v = ints(f, v, 64, 2);
++        first(f, t, v, 64, 4);
++    });
++    assert_eq!(load(&body, &parts), (1, 8), "half4 as a long");
++    let shape = Shape { shift: 1, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| {
++        let v = ints(f, v, 32, 4);
++        first(f, t, v, 32, 2);
++    });
++    assert_eq!(load(&body, &parts), (1, 4), "half2 as an int");
++    // Two widths of one load: the long's 8 bytes, read as two ints.
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++        let int = ints(f, v, 32, 4);
++        first(f, t, int, 32, 2);
++    });
++    assert_eq!(load(&body, &parts), (2, 8), "both");
++    // The other lanes of a bitcast are the wide side's.
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++        extract(f, t, v, 3);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "and the last lane");
++}
++
++/// One lane is a scalar load: `half2` by an `extractelement`, and one `half` put in four lanes by a
++/// shuffle of the lanes it was among.
++#[test]
++fn one_lane_is_loaded_as_a_scalar() {
++    let shape = Shape { shift: 1, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| {
++        let half2 = f.module().vector(t.half, 2);
++        let idx = f.module().const_int(t.i32t, 0);
++        let x = f.push(t.f32t, InstKind::ExtractElement { vec: v, idx });
++        let x = bitcast(f, half2, x);
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (1, 4), "half2");
++    let shape = Shape { shift: 0, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| {
++        let (half8, half4) = (f.module().vector(t.half, 8), f.module().vector(t.half, 4));
++        let p = Value::Const(f.module().constant(half8, Const::Poison));
++        let v = bitcast(f, half8, v);
++        let mask = Box::new([Some(0); 4]);
++        let x = f.push(half4, InstKind::ShuffleVector { a: v, b: p, mask });
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (1, 2), "half");
++    let (a, _, mask) = shuffled(&body);
++    assert_eq!(mask, [Some(0); 4]);
++    let Value::Inst(a) = a else {
++        panic!("{a:?}");
++    };
++    let lane = body.insts.get(a).expect("the shuffle's operand");
++    assert_eq!(parts.types.lanes(lane.ty), Some(2));
++    let InstKind::InsertElement {
++        elt: Value::Inst(x),
++        ..
++    } = lane.kind
++    else {
++        panic!("{:?}", lane.kind);
++    };
++    assert!(matches!(
++        body.insts.get(x).map(|x| &x.kind),
++        Some(InstKind::Load { .. })
++    ));
++}
++
++/// What the sides not taken left over, whose value nothing uses, does not count as a use, and goes.
++#[test]
++fn a_use_whose_value_is_dead_reads_nothing() {
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let int = ints(f, v, 32, 4);
++        f.push(t.float4, InstKind::Freeze(v));
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++        let idx = f.module().const_int(t.i32t, 3);
++        f.push(t.i32t, InstKind::ExtractElement { vec: int, idx });
++    });
++    assert_eq!(load(&body, &parts), (1, 8));
++    let count = body.insts.iter().count();
++    let (alone, _) = restated(BIAS, |f, t, v| {
++        let long = ints(f, v, 64, 2);
++        first(f, t, long, 64, 4);
++    });
++    assert_eq!(count, alone.insts.iter().count());
++}
++
++/// An address is as aligned as the least aligned of the terms its index adds.
++#[test]
++fn a_sum_shows_what_its_least_aligned_term_does() {
++    let shape = Shape { plus: 8, ..BIAS };
++    let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++    assert_eq!(load(&body, &parts), (2, 8));
++}
++
++/// The wide side of a merged load, and a vector the shader takes leading lanes of itself, are read
++/// as the source loads them.
++#[test]
++fn a_load_read_at_one_width_is_unchanged() {
++    let (body, parts) = restated(BIAS, |f, t, v| extract(f, t, v, 3));
++    assert_eq!(load(&body, &parts), (4, 16), "a lane");
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++        let float2 = f.module().vector(t.f32t, 2);
++        let mask = Box::new([Some(0), Some(1)]);
++        let x = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "v.xy");
++    let (body, parts) = restated(BIAS, |f, t, v| {
++        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++        let float2 = f.module().vector(t.f32t, 2);
++        let int2 = f.module().vector(t.i32t, 2);
++        let mask = Box::new([Some(0), Some(1)]);
++        let v = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
++        let x = bitcast(f, int2, v);
++        keep(f, x);
++    });
++    assert_eq!(load(&body, &parts), (4, 16), "as_type<uint2>(v.xy)");
++}
++
++/// Nothing contradicts these loads: they keep their form.
++#[test]
++fn a_load_nothing_contradicts_is_unchanged() {
++    for (what, shape) in [
++        ("steps of 16 bytes", Shape { shift: 3, ..BIAS }),
++        (
++            "the parameter",
++            Shape {
++                base: Base::Direct,
++                ..BIAS
++            },
++        ),
++        (
++            "volatile",
++            Shape {
++                volatile: true,
++                ..BIAS
++            },
++        ),
++        ("a packed vector", Shape { align: 4, ..BIAS }),
++        (
++            "an alignment short of the size",
++            Shape {
++                shift: 1,
++                align: 8,
++                ..BIAS
++            },
++        ),
++        (
++            "threadgroup memory",
++            Shape {
++                space: AddrSpace::Threadgroup,
++                ..BIAS
++            },
++        ),
++    ] {
++        let (body, parts) = restated(shape, |f, t, v| narrow_side(f, t, v, false));
++        assert_eq!(load(&body, &parts), (4, shape.align), "{what}");
++    }
++}
