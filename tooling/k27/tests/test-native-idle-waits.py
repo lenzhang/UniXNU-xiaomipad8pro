@@ -37,7 +37,7 @@ def fixture():
     hid = between(dwc, "if (!gRx2.used() && !gHidReleaseWanted)", "const uint32_t n = gRx2.get")
     net = between("PianoDwc3/PianoUsbNet.cpp", "if (!gFromHost.used() && !gLinkChanged", "const bool changed =")
     torch = between("PianoTorch/PianoTorch.cpp", "if (!gStopping && !gReq.pending)", "const bool stopping = gStopping;")
-    nub = between("PianoUsbHost/PianoUsbHost.cpp", "if (!q.gate.enabled()) {", "IOSleep(1);", "void nubPoll(")
+    nub = between("PianoUsbHost/PianoUsbHost.cpp", "if (!q.gate.enabled()) {", "const uint32_t session =", "void nubWatchdog(")
     ram = between("NativeRamBlock/NativeRamBlock.cpp", "void idle() {", "void unlock()", "void NativeRamBlock::volatileRefillThread")
     adc = between("PianoThermal/PianoThermalAdc.cpp", "if (!ok || gBoard.adc.stopped", "const uint64_t t0 = nowNs();",
                   "void adcThread(")
@@ -164,11 +164,13 @@ void torchWait() {{ {torch} }}
 
 struct UsbNub {{
     struct {{ bool enabled() const {{ return false; }} }} gate;
-    pianoirq::Waiter pollWake;
+    pianoirq::Waiter watchdogWake;
+    bool watchdogParked = false;
 }};
 void nubWait(UsbNub &q) {{
+    struct {{ void sample(bool) {{}} }} stall;
     do {{
-        const auto seen = q.pollWake.now();
+        const uint32_t seen = q.watchdogWake.now();
         {nub}
     }} while (false);
 }}
@@ -483,8 +485,8 @@ int main() {
     ++tests;
 
     UsbNub nub;
-    minute("USB host polled IRQ disabled", 1, [&] { nubWait(nub); });
-    event("USB host enable interrupt", [&] { nubWait(nub); }, [&] { nub.pollWake.kick(); });
+    minute("USB host completion watchdog without an enabled line", 1, [&] { nubWait(nub); });
+    event("USB host enable interrupt", [&] { nubWait(nub); }, [&] { nub.watchdogWake.kick(); });
     RamDisk disk;
     RamRefill refill{&disk};
     minute("RAM disk refill reserve satisfied", 10000, [&] { refill.idle(); });

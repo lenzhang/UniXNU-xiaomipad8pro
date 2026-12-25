@@ -1,4 +1,4 @@
-PianoXhciHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the three-override subclass of the kernel
+PianoXhciHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the four-override subclass of the kernel
 collection's generic Apple xHCI driver that PianoUsbHost's nub needs (path A2, docs/drivers/usb-host.md §5.4). What it takes
 from other work, and from where:
 
@@ -8,6 +8,11 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoUsbHostStandIn/PianoUsbHostStandIn.cpp: the shape of a kext that exists only in the USB-host-stack build.
   data/usb-xhci/abi-26C5035r-mac17j.json: the ABI data the generated declarations come from (its own provenance:
     data/usb-xhci/README.md).
+
+yzddmr6/onepluspad-2pro-macos 8a23d1c11b95ffafcf94838780212e0745eab81f (BSD-2-Clause-Patent):
+  PianoXhciHost.cpp, XHCI_PRIMARY_INTERRUPT: the isochronous hand-over after the original primary interrupt.
+  tests/isochronous_completion.py: their test, with our class name and paths and more cases; the licence header is kept.
+  tooling/k27/xhci-abi.py: reading the isochronous work word from the collection, and its self-test cases.
 
 QcomDwc3 (unixnu-research/QcomDwc3, main e4efe95c903a737e0f5955e5b50a8fb4d2a7d718; BSD-2-Clause-Patent). QcomDwc3.cpp
 (sha256 4b29c0aa6ed893c9b11b1c129795a2c1ddd9bf44e39ad79e2294de61113250f2) has the same idea for SM8550 on iPadOS 27: a

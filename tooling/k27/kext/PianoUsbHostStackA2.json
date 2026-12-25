@@ -5,7 +5,7 @@
   "comment": [
     "Path A2's stack (docs/drivers/usb-host.md section 5.4): the libraries bring the collection's xHCI, host family, hub, composite,",
     "HID, mass-storage (+ the SCSI block-commands device: IOSCSIPeripheralDeviceType00, without which a stick stops at its",
-    "IOSCSIPeripheralDeviceNub and no IOMedia appears) and USB-Ethernet drivers. The kernel's IOUSBHostHIDDevice has only a",
+    "IOSCSIPeripheralDeviceNub and no IOMedia appears), USB-Ethernet and USB-audio drivers. The kernel's IOUSBHostHIDDevice has only a",
     "boot-keyboard personality (deferred until the IOKit daemon is up) and the generic IOHIDEventDriver personalities live in codeless",
     "bundles this collection does not carry; stock macOS serves other HID interfaces with driver extensions, untested on this port.",
     "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
@@ -23,6 +23,7 @@
     "com.apple.driver.usb.cdc.ecm": "5.0.0",
     "com.apple.driver.usb.ethernet.asix": "5.0.0",
     "com.apple.iokit.IOSCSIBlockCommandsDevice": "1.0.0",
+    "com.apple.driver.AppleUSBAudio": "910.2",
     "com.apple.iokit.IOHIDFamily": "2.0.0"
   },
   "personalities": {

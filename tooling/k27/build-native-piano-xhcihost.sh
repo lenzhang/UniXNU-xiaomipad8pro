@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build package/PianoXhciHost (path A2: the three-override subclass of this collection's generic Apple xHCI driver,
+# Build package/PianoXhciHost (path A2: the four-override subclass of this collection's generic Apple xHCI driver,
 # docs/drivers/usb-host.md §5.4) as a k27 native kext: objects in out/native-kexts/PianoXhciHost for
 # tooling/k27/kext/PianoXhciHost.json. Linked only with PIANO_USBHOST_A2=1 (tooling/k27/build-native-image.sh).
 #
@@ -14,7 +14,7 @@
 #                                             fabricated declaration name no collection defines; the branches are resolved by
 #                                             name by the collection builder, so no address is hard-coded
 #   7. xhci-abi.py check-object               the compiled vtable: exactly 427 slots, every entry signed with the collection's
-#                                             diversity, only slots 292/419/421 (and the destructors/getMetaClass) ours, and every
+#                                             diversity, only slots 292/395/419/421 (and the destructors/getMetaClass) ours, and every
 #                                             other slot reaching the recorded symbol - directly or through a checked thunk
 #
 #   environment: KC_BASE (the Apple collection the KC is built from; default the 27.3 mac17j input),

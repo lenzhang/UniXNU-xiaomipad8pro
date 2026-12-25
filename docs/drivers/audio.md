@@ -162,8 +162,9 @@ Level 1 is a plain `IOService` on `IOPlatformExpertDevice` (`com.apple.kpi.*` on
 
 **What the KC offers.** The base vma2 KC (`kc27.bin`, 26A434) has `com.apple.iokit.IOAudioFamily` 800.1 (25 KB executable),
 `IOAudio2Family` (a 2.5 KB shell, a dependency of IOAVFamily), `AppleUSBAudio` (needs IOAudioFamily) and `AppleVirtIO` (with
-`AppleVirtIOSound`). The native KC keeps 48 kexts: only `IOAudio2Family` (with IOAVFamily) of these; `AppleAudioClockLibs` and
-`AppleIISController` are ARMPlatformStandIn's stand-ins. No AppleHDA, no `IOUserAudio`/AudioDriverKit support; `IOUserServer` exists.
+`AppleVirtIOSound`). The native KC keeps 48 kexts: only `IOAudio2Family` (with IOAVFamily) of these; `AppleIISController` is an
+ARMPlatformStandIn stand-in. (Since 2026-12-25 the USB host stack brings `AppleUSBAudio`, `IOAudioFamily` and Apple's own
+`AppleAudioClockLibs` into the collection.) No AppleHDA, no `IOUserAudio`/AudioDriverKit support; `IOUserServer` exists.
 
 | Option | For | Against | Verdict |
 |---|---|---|---|

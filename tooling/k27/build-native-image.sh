@@ -38,7 +38,7 @@ BASE_TRUST=${PIANO_BASE_TRUST:-out/inputs/kernel.macho.trustcache}
 # (default PianoTouch: inert without piano-touch=N) is left out; with the repo-owned KC builder (best-fit
 # placement, docs/kc-space.md) it fits, and the default is to drop nothing. Checked after the link: tooling/k27/check-usbhost-stack.py.
 # PIANO_USBHOST_A2=1 (docs/drivers/usb-host.md §5.4, path A2) implies the stack and replaces A1's codeless personality with our own
-# subclass PianoXhciHost (three overrides of the collection's AppleUSBXHCI; it carries the stack's libraries and the gate, so the
+# subclass PianoXhciHost (four overrides of the collection's AppleUSBXHCI; it carries the stack's libraries and the gate, so the
 # codeless bundle loses its personality: PianoUsbHostStackA2). Exactly one automatic client on the nub either way
 # (check-usbhost-stack.py refuses two). The A2 subclass is matched by piano-usbhost=6 piano-usbhost-a2=1.
 # PIANO_KEXT_PROFILE=usbhost-a2 (U1, the first attended real-device USB host session; default: no profile, the list as it is): PIANO_USBHOST_A2=1

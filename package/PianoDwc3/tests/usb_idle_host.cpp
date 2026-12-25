@@ -124,8 +124,45 @@ static void completionsWhileKicksSkipArm()
   CHECK(!watch.pollUnarmed(false, pending) && watch.due(280));
 }
 
+// The debug shell with an interrupt that never comes: the USB thread's own deadlines still serve every host transfer. The loop is
+// PianoDwc3's: sample when due, then wait for the shorter of the tier's period and the watchdog's deadline.
+static uint64_t worstShellLatency(bool live)
+{
+  uint64_t worst = 0;
+  for (uint64_t arrival = 1000; arrival < 1600; ++arrival) {
+    DeviceCompletionWatchdog watch;
+    uint64_t now = 0, served = 0, lastActivity = 0;
+    while (!served && now < arrival + 5000) {
+      const auto pending = [&] { return now >= arrival; };
+      bool service = watch.pollUnarmed(live, pending);
+      if (watch.due(now)) service |= watch.observe(pending());
+      if (service && pending()) {
+        served = now;
+        break;
+      }
+      const UsbActivity open{true, true, false, false, false, 0, now - lastActivity, now};
+      const uint32_t period = watch.waitMs(now, usbPeriodMs(usbTier(open)), live);
+      watch.armed(live);
+      now += period;
+    }
+    CHECK(served >= arrival);
+    if (served - arrival > worst) worst = served - arrival;
+  }
+  return worst;
+}
+
+static void shellWithoutInterrupt()
+{
+  const uint64_t silent = worstShellLatency(true), closed = worstShellLatency(false);
+  std::printf("debug shell without its interrupt: served within %llu ms (silent line), %llu ms (line not live)\n",
+              (unsigned long long)silent, (unsigned long long)closed);
+  CHECK(silent <= 250 + 2 * CompletionStall::kPeriodMs);
+  CHECK(closed <= CompletionStall::kPeriods * CompletionStall::kPeriodMs);
+}
+
 int main()
 {
+  shellWithoutInterrupt();
   recoveryWaits();
   completionDeadlines();
   completionWait();

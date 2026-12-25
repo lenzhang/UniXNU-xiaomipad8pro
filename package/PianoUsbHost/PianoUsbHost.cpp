@@ -21,8 +21,8 @@
 //                    stream 0x40 identity-mapped write-back (SmmuIdentity.h) for coherency; the host stack's resource gate
 //                    PianoUsbHostStack published first (the stack is linked only with PIANO_USBHOST_STACK=1, and its
 //                    IOResources personalities wait for that gate). With piano-usbhost-a2=1 the client is **our own**
-//                    PianoXhciHost instead (path A2: package/PianoXhciHost, three overrides of the collection's AppleUSBXHCI -
-//                    always-on power, and the 64-bit register read/write pair a DWC3 needs; linked with PIANO_USBHOST_A2=1,
+//                    PianoXhciHost instead (path A2: package/PianoXhciHost, four overrides of the collection's AppleUSBXHCI -
+//                    always-on power, the isochronous hand-over, and the 64-bit register read/write pair a DWC3 needs; linked with PIANO_USBHOST_A2=1,
 //                    whose collection has no A1 personality, so only one client can ever match the nub).
 // Standalone level 6 requires the controller to be free from PianoDwc3.
 // piano-usbhost-back=S bounds the standalone host session. The host stack
@@ -145,7 +145,7 @@ void readArgs()
   if (gArgs.smmu > 2) gArgs.smmu = 2;
   gArgs.attach = bootArg("piano-usbhost-attach", 1);   // 0 nub only, 1 the personality, 2 an allocation by name, 3 one then the other
   if (gArgs.attach > 3) gArgs.attach = 1;
-  // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: three overrides of the collection's
+  // piano-usbhost-a2=1 (level 6): the controller class is our own PianoXhciHost (path A2: four overrides of the collection's
   // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a PIANO_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
   gArgs.a2 = bootArg("piano-usbhost-a2", 1) != 0;
   gArgs.handoff = bootArg("piano-usbhost-handoff", 6);   // levels 3/4: 0 the decision only, 6 with Apple's xHCI
@@ -1343,7 +1343,7 @@ unsigned usbDevices(uint32_t *vidPid)
   return count;
 }
 
-// The controller class level 6 attaches to the nub: Apple's own (path A1) or our three-override subclass (path A2,
+// The controller class level 6 attaches to the nub: Apple's own (path A1) or our four-override subclass (path A2,
 // piano-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
 const char *controllerClass() { return gArgs.a2 ? "PianoXhciHost" : "AppleUSBXHCI"; }
 const char *controllerKext() { return gArgs.a2 ? "com.unixnu.driver.PianoXhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }

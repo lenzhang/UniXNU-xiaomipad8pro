@@ -37,6 +37,31 @@ class ImageBuildTests(unittest.TestCase):
                     self.assertIn(name, checker.check_resource_gates(entries)[0])
                     entry['IOKitPersonalities'][name] = gated
 
+    def test_usb_host_consumers(self):
+        checker = importlib.import_module('check-usbhost-stack')
+        stack = json.loads((HERE / 'kext/PianoUsbHostStackA2.json').read_text())
+        standin = json.loads((HERE / 'kext/ARMPlatformStandIn.json').read_text())
+        self.assertIn(checker.USB_AUDIO, stack['libraries'])
+        self.assertNotIn(checker.AUDIO_CLOCK, standin['stands_in_for'])
+        audio = {'OSBundleLibraries': {checker.AUDIO_CLOCK: '1.0'}, 'IOKitPersonalities': {
+            name: {'IOProviderClass': 'IOUSBHostInterface', 'bInterfaceClass': 1, 'bInterfaceSubClass': subclass}
+            for name, subclass in (('control', 1), ('stream', 2))}}
+        entries = {
+            checker.A2_STACK: {'IOKitPersonalities': stack['personalities']},
+            checker.SCSI_BLOCK: {'IOKitPersonalities': {'disk': {
+                'IOClass': 'IOSCSIPeripheralDeviceType00', 'IOProviderClass': 'IOSCSIPeripheralDeviceNub'}}},
+            checker.USB_AUDIO: audio, checker.AUDIO_CLOCK: {},
+        }
+        self.assertEqual(checker.check_a2_consumers(entries), [])
+        stand_in = dict(audio, OSBundleLibraries={standin['bundle']: standin['version']})
+        no_stream = dict(audio, IOKitPersonalities={'control': audio['IOKitPersonalities']['control']})
+        for what, changed in (('no driver', None), ('no stream', no_stream), ('the clock stand-in', stand_in)):
+            with self.subTest(what=what):
+                drifted = {k: v for k, v in entries.items() if k != checker.USB_AUDIO}
+                if changed:
+                    drifted[checker.USB_AUDIO] = changed
+                self.assertTrue(any(checker.USB_AUDIO in problem for problem in checker.check_a2_consumers(drifted)))
+
     def test_descriptor_paths_and_order(self):
         with tempfile.TemporaryDirectory(prefix='native-image-') as temp:
             repo = Path(temp, 'worktree # & with spaces')
@@ -69,6 +94,9 @@ class ImageBuildTests(unittest.TestCase):
             (k27 / 'check-args-defaults.py').touch()   # governed-args gate: the real checker runs against the real checkout in CI.
             (k27 / 'normalize-bluetooth-codeless.py').write_text('import sys\nfrom pathlib import Path\nPath(sys.argv[2]).touch()\n')
             (k27 / 'kc-space.py').touch()
+            (k27 / 'xhci-abi.py').write_text(             # the k273 pre-link routing step: a marked copy of its input
+                'import sys\nfrom pathlib import Path\nassert sys.argv[1] == "route-ir0"\n'
+                'Path(sys.argv[4]).write_bytes(Path(sys.argv[2]).read_bytes() + b"routed")\n')
             (repo / 'k27').mkdir()
             (repo / 'k27/kc27-layout.py').touch()
             (repo / 'scripts').mkdir()
@@ -82,6 +110,7 @@ class ImageBuildTests(unittest.TestCase):
                 'from kc_fixture import kc_bytes, prelink_plist\n'
                 'paths = sys.argv[sys.argv.index("--native") + 1:]\n'
                 'Path("descriptors").write_text(json.dumps(paths))\n'
+                'print("linked a routed base:", Path(sys.argv[1]).read_bytes().endswith(b"routed"))\n'
                 'bundles = [json.loads(Path(path).read_text())["bundle"] for path in paths]\n'
                 'Path(sys.argv[3]).write_bytes(kc_bytes(prelink_plist(*bundles)))\n'
                 'print("wrote KC")\n')
@@ -193,6 +222,7 @@ class ImageBuildTests(unittest.TestCase):
                 result = subprocess.run(cmd, cwd=temp, env=dict(standalone, KC_LINE=line),
                                         capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'linked a routed base: {line == "k273"}', (repo / 'out/k27/kc-k27-native.log').read_text())
                 self.assertIn('owned layout ran', (repo / 'out/k27/build-kc.log').read_text())
             shutil.copyfile(repo / 'k27/kc-build27-piano.py', repo / 'k27/kc-build273-piano.py')
             k273_env = dict(env, KC_LINE='k273', KC_BASE=base.name)

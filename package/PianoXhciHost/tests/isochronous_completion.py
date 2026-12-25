@@ -28,6 +28,7 @@ ENDPOINT, RING, REQUEST = ('__ZTV31AppleUSBXHCIIsochronousEndpoint', '__ZTV35App
                            '__ZTV30AppleUSBXHCIIsochronousRequest')
 STATE, REGISTERS, DEVICES, INTERRUPTER, RINGS, LAST_RING = 0x2b0, 0x658, 0x6b0, 0xeb8, 0xf68, 0xf70
 HEAP, STACK, RETURN = 0xfffffe2000000000, 0xfffffe3000000000, 0xfffffe4000000000
+ISOCHRONOUS_WORK = 0xf40
 SLOT, OUT, FEEDBACK = 1, 2, 3
 ISOCHRONOUS_TRB, LINK_TRB, TRANSFER_EVENT, SUCCESS = 5 << 10, 6 << 10, 32 << 10, 1 << 24
 
@@ -55,8 +56,8 @@ class Machine:
         self.uc.mem_map(low, high - low + 0x3fff & ~0x3fff)
         for s in segments:
             self.uc.mem_write(s['va'], bytes(image[s['fileoff']:s['fileoff'] + s['filesize']]))
-        for region in (HEAP, STACK, RETURN):
-            self.uc.mem_map(region, 0x100000)
+        for region, size in ((HEAP, 0x2000000), (STACK, 0x100000), (RETURN, 0x100000)):
+            self.uc.mem_map(region, size)
         self.uc.mem_write(RETURN, bytes.fromhex('c0035fd6') * 0x100)    # ret
         self.next, self.answers, self.events, self.delivered = HEAP, {}, [], []
         self.locked, self.interrupts, self.clock = 0, 1, 1000
@@ -67,7 +68,8 @@ class Machine:
         self.answer(symbols['_ml_get_interrupts_enabled'], lambda _: self.interrupts)
         self.answer(symbols['_ml_at_interrupt_context'], lambda _: 0)
         self.answer(symbols['_mach_absolute_time'], self.time)
-        self.answer(symbols['__ZNK9IOService10isInactiveEv'], lambda _: 0)
+        self.inactive = 0
+        self.answer(symbols['__ZNK9IOService10isInactiveEv'], lambda _: self.inactive)
         self.answer(symbols['__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass'], lambda x0: x0)
         self.answer(symbols['__ZN24AppleUSBRequestCompleter20completeRequestChainEP15AppleUSBRequest'], self.deliver)
         self.answer(self.slot(REQUEST, 0x248), lambda _: 0)             # checkpoint: a signpost
@@ -119,7 +121,7 @@ class Machine:
             self.uc.reg_write(UC_ARM64_REG_X0 + i, value)
         self.uc.reg_write(UC_ARM64_REG_SP, STACK + 0x80000)
         self.uc.reg_write(UC_ARM64_REG_LR, RETURN)
-        self.uc.emu_start(function, RETURN, count=1000000)
+        self.uc.emu_start(function, RETURN, count=10000000)
         assert self.uc.reg_read(UC_ARM64_REG_PC) == RETURN, 'the handler did not return'
 
 
@@ -162,6 +164,12 @@ class Controller(Machine):
         self.write(ring + 0x48, 'Q', tail)
         return ring, queued
 
+    def interrupt(self):
+        self.call(self.slot(HOST, PRIMARY_INTERRUPT), self.host, 0, 1)
+
+    def work(self):
+        return self.read(self.host + ISOCHRONOUS_WORK) & 0xffffffff
+
     def complete(self, endpoint, bus):
         event = self.new()
         self.write(event, 'QII', bus, SUCCESS, SLOT << 24 | endpoint << 16 | TRANSFER_EVENT)
@@ -188,6 +196,63 @@ class IsochronousCompletion(unittest.TestCase):
 
     def test_last_sweep_before_a_stopped_endpoint_aborts_its_requests(self):
         self.completions(MANUALLY_PROCESS_INTERRUPTS)
+
+    def test_playback_far_beyond_the_first_queue(self):
+        controller = Controller(*COLLECTION)
+        play, sent = controller.stream(OUT, 600)
+        feedback, received = controller.stream(FEEDBACK, 600)
+        for i in range(599):
+            controller.complete(OUT, sent[i][1])
+            controller.complete(FEEDBACK, received[i][1])
+            controller.interrupt()
+            self.assertEqual(len(controller.delivered), 2 * (i + 1), 'a request waits for a later interrupt')
+        self.assertEqual(sorted(controller.delivered), sorted(r for r, _, _ in sent[:599] + received[:599]))
+        self.assertEqual((controller.read(play + 0x40), controller.read(feedback + 0x40)), (sent[599][0], received[599][0]))
+
+    def test_one_service_after_lost_interrupts_hands_everything_back(self):
+        controller = Controller(*COLLECTION)
+        _play, sent = controller.stream(OUT, 65)
+        for _request, bus, _transaction in sent[:64]:
+            controller.complete(OUT, bus)
+        controller.interrupt()                                          # what the nub's watchdog delivers after a stall
+        self.assertEqual(controller.delivered, [r for r, _, _ in sent[:64]])
+
+    def test_nothing_complete_hands_nothing_back(self):
+        controller = Controller(*COLLECTION)
+        play, sent = controller.stream(OUT, 2)
+        for _ in range(3):
+            controller.interrupt()
+        self.assertEqual((controller.delivered, controller.read(play + 0x40), controller.work()), ([], sent[0][0], 0))
+        controller.complete(OUT, sent[0][1])
+        controller.interrupt()
+        controller.interrupt()
+        self.assertEqual((controller.delivered, controller.work()), ([sent[0][0]], 0))
+
+    def test_no_stream_registered(self):
+        controller = Controller(*COLLECTION)
+        controller.interrupt()
+        self.assertEqual((controller.delivered, controller.work()), ([], 0))
+
+    def test_an_unregistered_stream_is_left_alone(self):
+        controller = Controller(*COLLECTION)
+        _play, sent = controller.stream(OUT, 2)
+        controller.write(controller.host + RINGS, 'QQ', 0, controller.host + RINGS)
+        controller.complete(OUT, sent[0][1])
+        controller.interrupt()
+        self.assertEqual((controller.delivered, controller.events, controller.work()), ([], [], 0))
+
+    def test_a_stopped_controller_is_left_alone(self):
+        for what in ('off', 'terminated'):
+            with self.subTest(what=what):
+                controller = Controller(*COLLECTION)
+                _play, sent = controller.stream(OUT, 2)
+                controller.complete(OUT, sent[0][1])
+                if what == 'off':
+                    controller.write(controller.host + STATE, 'I', 0)
+                else:
+                    controller.inactive = 1
+                controller.interrupt()
+                self.assertEqual((controller.delivered, len(controller.events)), ([], 1))
 
 
 if __name__ == '__main__':

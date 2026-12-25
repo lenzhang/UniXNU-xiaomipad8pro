@@ -12,7 +12,8 @@ own bundles pull in (the closure of the stack bundle's and PianoXhciHost's libra
     itself publishes;
   - a stack personality on a provider that exists at boot (IOPlatformExpertDevice, IOPlatformDevice, IOService, AppleARMIODevice,
     IODTNub) without a name match (name-matched ones are listed: the ADT must not have such a node).
-  - A2 without the SCSI block driver or the three kernel HID fallbacks scoped to the host nub.
+  - A2 without the SCSI block driver, the three kernel HID fallbacks scoped to the host nub, or USB audio with Apple's own
+    AppleAudioClockLibs (a sound card would enumerate and stop there).
 Exit 0 when the stack is gated, 1 otherwise. With none of the stack bundles in the collection: nothing to check (exit 0).
 
 Path A2 (PianoXhciHost, docs/drivers/usb-host.md §5.4) differs in one way that is printed, not refused: our own subclass names
@@ -34,6 +35,7 @@ BUNDLES = ('com.unixnu.driver.PianoUsbHostStack', A2_STACK, 'com.unixnu.driver.P
 A2_BUNDLE = 'com.unixnu.driver.PianoXhciHost'
 NUB = 'PianoUsbHostNub'
 SCSI_BLOCK = 'com.apple.iokit.IOSCSIBlockCommandsDevice'
+USB_AUDIO, AUDIO_CLOCK = 'com.apple.driver.AppleUSBAudio', 'com.apple.driver.AppleAudioClockLibs'
 RESOURCE_GATES = (
     ('com.apple.iokit.IOUSBHostFamily', 'AppleUSBHostResources'),
     ('com.apple.iokit.IOUSBHostFamily', 'AppleUSBHostResourcesTypeC'),
@@ -60,6 +62,14 @@ def check_a2_consumers(by_id):
     if not any(p.get('IOClass') == 'IOSCSIPeripheralDeviceType00' and
                p.get('IOProviderClass') == 'IOSCSIPeripheralDeviceNub' for p in scsi.values()):
         problems.append('A2: no SCSI direct-access block personality on IOSCSIPeripheralDeviceNub')
+
+    audio = by_id.get(USB_AUDIO, {})
+    streams = {p.get('bInterfaceSubClass') for p in (audio.get('IOKitPersonalities') or {}).values()
+               if p.get('IOProviderClass') == 'IOUSBHostInterface' and p.get('bInterfaceClass') == 1}
+    if not {1, 2} <= streams:
+        problems.append(f'A2: no {USB_AUDIO} personalities for the audio control and streaming interfaces')
+    if AUDIO_CLOCK not in by_id or AUDIO_CLOCK not in audio.get('OSBundleLibraries', {}):
+        problems.append(f'A2: {USB_AUDIO} is not linked against {AUDIO_CLOCK}')
 
     interfaces, event_driver = set(), False
     fallbacks = by_id[A2_STACK].get('IOKitPersonalities') or {}
@@ -141,7 +151,7 @@ def main():
         consumer_problems = check_a2_consumers(by_id)
         problems.extend(consumer_problems)
         if not consumer_problems:
-            print('usbhost stack: A2 SCSI direct-access block driver and host-nub-scoped HID fallbacks present')
+            print('usbhost stack: A2 SCSI direct-access block driver, USB audio and host-nub-scoped HID fallbacks present')
     gated = 0
     for name in only:
         for pname, p in (by_id[name].get('IOKitPersonalities') or {}).items():

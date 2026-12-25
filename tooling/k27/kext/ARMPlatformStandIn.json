@@ -8,7 +8,6 @@
   "stands_in_for": [
     "com.apple.driver.AppleARMPlatform",
     "com.apple.driver.AppleIISController",
-    "com.apple.driver.AppleAudioClockLibs",
     "com.apple.driver.AppleSMC",
     "com.apple.driver.RTBuddy",
     "com.apple.driver.AppleA7IOP",

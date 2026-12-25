@@ -137,7 +137,7 @@ Run the sanitizer suite with `python3 scripts/ci/self-tests.py --only package/Pi
 > against a register model (`XhciHost.h`, §6.2a); **level 6 (H6 preparation, path A1)** Apple's `AppleUSBXHCI` on our
 > `PianoUsbHostNub` through a codeless personality, stream 0x40 identity-mapped write-back (`SmmuIdentity.h`, after QcomDwc3),
 > interrupt 0 over SPI 133 or polled (§6.5a); **path A2 (2026-11-14, built and host-tested, not booted):**
-> `package/PianoXhciHost`, our own three-override subclass of the collection's `AppleUSBXHCI` (slot 292 always-on power, slots 419
+> `package/PianoXhciHost`, our own four-override subclass of the collection's `AppleUSBXHCI` (slot 292 always-on power, slot 395 the isochronous hand-over, slots 419
 > and 421 the 64-bit register pair a DWC3 needs), generated from our ABI data `data/usb-xhci/abi-26C5035r-mac17j.json` with a build
 > that fails closed on any collection or vtable drift (§5.4); first 27.3 probe and its checklist: §8.4.
 > Apple's host stack links natively with `PIANO_USBHOST_STACK=1` (§5.2a: a new
@@ -320,7 +320,7 @@ largest-first or best-fit placement in the KC builder (the k27 tree's, read-only
 | | Option | Private ABI | Effort | Main risks |
 |---|---|---|---|---|
 | **A1** | `AppleUSBXHCI` on our nub through a **codeless personality** (IOClass AppleUSBXHCI, IOProviderClass `PianoUsbHostNub`), QcomDwc3's nub (memory, name, bus-number, interrupts) | none (IOService public; the stand-in symbols) | ~1 week after H5; **prepared** (§5.2a, §6.5a, H6 images §8.2) | the class may be abstract; the base class's 64-bit write order (DWC3 needs hi-lo); the controller idling to off with no Type-C transport to wake it |
-| **A2** | our own subclass with 3 overrides (`package/PianoXhciHost`) | AppleUSBXHCI's vtable of the 27.3 mac17j collection (slot numbers + PAC diversities): **our data file** `data/usb-xhci/abi-26C5035r-mac17j.json` | **built and host-tested** 2026-11-14 (§5.4); owner approved the analysis the same day | the slot layout is pinned to one collection (the build gate refuses another); a thunk-bound inherited slot; the same hi-lo, coherency and idle-power questions until a tablet log |
+| **A2** | our own subclass with 4 overrides (`package/PianoXhciHost`) | AppleUSBXHCI's vtable of the 27.3 mac17j collection (slot numbers + PAC diversities): **our data file** `data/usb-xhci/abi-26C5035r-mac17j.json` | **built and host-tested** 2026-11-14 (§5.4); owner approved the analysis the same day | the slot layout is pinned to one collection (the build gate refuses another); a thunk-bound inherited slot; the same hi-lo, coherency and idle-power questions until a tablet log |
 | **B** | a fake PCI host bridge: our `IOPCIBridge` subclass with a software config space (class 0x0c0330, BAR0 = 0xa600000/32 KiB, no MSI capability), an `IOPCIDevice` nub, our IOInterruptController over `armcpu_spi_attach`; Apple's `AppleUSBXHCIPCI` unchanged | IOPCIBridge/IOPCIDevice public SDK headers; IOPCIFamily is open source (APSL) to follow its behaviour | 3–6 weeks | IOPCIFamily's configurator, power and link management expecting a real host bridge; the same hi-lo order question |
 | **C** | our own minimal host stack without IOUSBHostFamily: xHCI + hub + HID boot protocol + bulk-only mass storage + CDC-NCM/ECM host, publishing IOHIDDevice / IOBlockStorageDevice / IOEthernetController (all proven here) | none | 6–10 weeks for that set | narrow device coverage (no USB audio, no vendor class drivers) |
 | D | user space (`AppleUSBUserHCI`) | private user-client protocol | — | no |
@@ -339,20 +339,21 @@ Ubuntu parity (5 Gbit/s both orientations, docks with pass-through charging, rol
 #### 5.4 Path A2: `PianoXhciHost`, our subclass of the collection's `AppleUSBXHCI` (built, host-tested, not booted)
 
 The 2026-11-14 analysis of the 27.3 mac17j collection (SHA-256 `d1003b51…`) established that the class has **427 slots**, an
-instance size of **0xf88** and no pure virtual slot. The minimal subclass needs three overrides. The reviewed UniXNU-sheng
+instance size of **0xf88** and no pure virtual slot. The minimal subclass needs four overrides (three until 2026-12-25, when slot 395 was added). The reviewed UniXNU-sheng
 fixture pins the same collection. [Tracked ABI fixture](../../data/usb-xhci/abi-26C5035r-mac17j.json)
 
 **The data file.** `data/usb-xhci/abi-26C5035r-mac17j.json` (+ `data/usb-xhci/README.md`) is ours: slot numbers, PAC diversities,
-the symbol every slot must reach, the instance size, the fabricated declarations of the private slots, and the three slots we
+the symbol every slot must reach, the instance size, the fabricated declarations of the private slots, and the four slots we
 implement. Provenance (the fixture's repository, commit and sha256; the collection's sha256) is in the file, and every value was
 re-derived from our own collection with `tooling/k27/xhci-abi.py check-kc`. No Apple code, no Apple bytes; the generated header is
 a build output.
 
-**The subclass** (`package/PianoXhciHost`, GPL-2.0-or-later, own code): no instance field, three overrides —
+**The subclass** (`package/PianoXhciHost`, GPL-2.0-or-later, own code): no instance field, four overrides —
 
 | Slot | Override | Why |
 |---:|---|---|
 | 292 | desired/default power state = 3 (on) | with no Apple Type-C transport, an idle root port would let the controller fall to a state nothing wakes it from; our role manager creates it only while a peripheral is on the cable |
+| 395 | primary interrupt: the original, then the isochronous interrupt with its work bit set | every event arrives on interrupter 0; the original only marks isochronous requests complete there, so USB audio stopped after its first queue ([mechanism](../../data/usb-xhci/README.md)) |
 | 419 | 64-bit read: two 32-bit loads, low half first | symmetry with the write; one 8-byte access is not promised by this controller |
 | 421 | 64-bit write: high half first, `dmb ishst`, low half, `dmb ishst` | Linux's `write-64-hi-lo-quirk` for every DWC3 host. **The base class's 64-bit write reaches a 4-byte helper in this collection**, so a ring above 4 GiB would be latched with half an address; `regOr64` / `regAnd64` dispatch through 419 and 421, so these two fix them too |
 
@@ -985,7 +986,7 @@ and do not read that as a touch regression. The 900 s reset timer returns the pr
 
 | # | Question | The line |
 |---:|---|---|
-| 1 | Is the A2 subclass in the collection, and is its instance size the original's? | `PianoXhciHost: linked (AppleUSBXHCI subclass, 3 overrides: …; instance size 3976 bytes, the original's)` at boot. 3976 = `0xf88`. No line → the image was not built with `PIANO_USBHOST_A2=1` |
+| 1 | Is the A2 subclass in the collection, and is its instance size the original's? | `PianoXhciHost: linked (AppleUSBXHCI subclass, 4 overrides: …; instance size 3976 bytes, the original's)` at boot. 3976 = `0xf88`. No line → the image was not built with `PIANO_USBHOST_A2=1` |
 | 2 | Does the kernel start the A2 kext at all (the collection links AppleUSBXHCI and IOUSBHostFamily at boot for it)? | the same line, before any `PianoUsbHost:` stage; a panic in `OSKext::load` instead would name the kext |
 | 3 | Does level 6 pick our class? | `PianoUsbHost: level 6: attach=3 probe=1 a2=1 (our own subclass: slot 292 power on, slot 419 read64 low-high, slot 421 write64 high-low)` and `PianoXhciHost: kext load 0x0, class registered (instance size 3976) (path A2: …)` |
 | 4 | Does the hardware path still pass before Apple's code runs (the H5 gate: the switch, HCRST, the rings, the No-Op)? | `PianoUsbHost: No-Op: event …: type 33 code 1 for TRB 0x… …: PASS`, then `xHCI stop before our subclass of Apple's driver: halted and reset: … ok`. A failure here is an H5 regression, not an A2 result: read §8.1's failure table |

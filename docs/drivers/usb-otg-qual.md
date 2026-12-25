@@ -172,10 +172,10 @@ mass-storage interface and SCSI peripheral to `IOSCSIPeripheralDeviceType00`, bl
 is insufficient. Do not infer UAS support or filesystem success from the BOT/SCSI personality closure.
 
 [check-usbhost-stack.py](../../tooling/k27/check-usbhost-stack.py) `check_a2_consumers` checks linked metadata, the SCSI direct-access
-personality and the scoped HID matches. `PIANO_KEXT_PROFILE=usbhost-a2` selects the opt-in stack; a daily collection must remain
-inert. USB Ethernet personalities cover specific protocols/chips, not all dongles. AppleUSBAudio is **not** in this A2 descriptor's
-library list; another dependency might incidentally pull it in, but USB UAC matching/isochronous operation is unproven. The native
-internal speaker driver is not evidence for USB audio. Inspect the actual collection before adding UAC to a later attended arm.
+personality and the scoped HID matches. The daily collection carries this stack (`PIANO_KEXT_PROFILE=usbhost-a2`); it must stay
+inert until the nub is published. USB Ethernet personalities cover specific protocols/chips, not all dongles. AppleUSBAudio is in
+this descriptor's library list since 2026-12-25, with IOAudioFamily and Apple's own AppleAudioClockLibs, and the check requires it.
+USB audio on the tablet is unproven until the 600 s playback row passes; the native internal speaker driver is not evidence for it.
 
 ## Path & Check Matrix
 
@@ -208,7 +208,7 @@ settle the runtime or electrical result. Each row grades only its stated check; 
 | D3 | Device release and host/device glue sequence | ours-OK | `package/PianoDwc3/PianoDwc3.cpp:handoffRelease`; `UsbHandoff.h:handoffCoreFree`; `package/PianoUsbHost/XhciHost.h:hostSwitch`, `glueStore`, `backToDevice`. Require confirmed halt and clocked glue. |
 | D4 | No-Op and root-port power/reset machinery | ours-OK | `package/PianoUsbHost/XhciHost.h:xhciReset`, `xhciInit`, `portReset`; `PianoUsbHost.cpp:xhciProbe`, `liveUp`. Require completion code 1/correct TRB, not just a running bit. |
 | D5 | Apple subclass attach and 64-bit access order | ours-OK | `package/PianoUsbHost/PianoUsbHost.cpp:appleUp`, `makeNub`; `package/PianoXhciHost/PianoXhciHost.cpp:XHCI_DESIRED_POWER`, `XHCI_READ64`, `XHCI_WRITE64`; `Reg64.h`. Pin ABI/KC, exactly one client. |
-| D6 | Borrowed SPI ownership and callback teardown | ours-OK | `package/PianoUsbHost/PianoUsbHost.cpp:start`, `nubPoll`, `nubDrain`, `appleDown`. Live handoff forces polling, drains before reset; no SPI detach assumption. |
+| D6 | Borrowed SPI ownership and callback teardown | ours-OK | `package/PianoUsbHost/PianoUsbHost.cpp:start`, `nubWatchdog`, `nubDrain`, `appleDown`. Live handoff shares SPI 133 with the gadget, drains before reset; no SPI detach assumption. |
 | D7 | Apple ring-pointer coverage and actual transfers | unknown | `package/PianoUsbHost/AppleDmaReadback.h:AppleDmaReadback::failure`; `PianoUsbHost.cpp:liveUp`. Require readable-covered=1 and real HID/read traffic without valid SMMU fault; CRCR raw zero is not failure. |
 | D8 | Deadline/unplug/role/relay return and same-cable latch | ours-OK | `package/PianoUsbHost/ControllerLoan.h:begin`, `end`, `returned`, `disconnected`; `PianoUsbHost.cpp:portManager`. Deadline begins before release; held state on unsafe return. |
 | D9 | Real USB2 enumeration in both orientations | unknown | `package/PianoUsbHost/XhciHost.h:portMajor`; `PianoUsbHost.cpp:portLine`, `usbDevices`, `appleTick`. Require CCS/PED/speed and IOUSBHostDevice under this nub plus class function. |
@@ -220,8 +220,8 @@ settle the runtime or electrical result. Each row grades only its stated check; 
 | A3 | MSC/SCSI media, bounded read and readonly filesystem | unknown | A2 `IOSCSIBlockCommandsDevice` dependency and SCSI Type00 metadata check. Require IOMedia/block ancestry and fixture hash; UAS and writes are unqualified. |
 | A4 | Hub children and disconnect cleanup | unknown | A2 libraries `AppleUSBHub`, `AppleUSBHostCompositeDevice`; `PianoUsbHost.cpp:usbDevices` counts descendants. Need real hub port/child hotplug; a hub-only descriptor is insufficient. |
 | A5 | USB Ethernet protocol/chip driver and traffic | unknown | A2 libraries CDC ECM/NCM/ASIX. Require correct USB interface ancestry, network service and bounded traffic later; enumeration is not link/IP function. |
-| A6 | Explicit UAC collection dependency | ours-missing | `tooling/k27/kext/PianoUsbHostStackA2.json:libraries` lacks AppleUSBAudio. Inspect linked metadata before claiming availability; no UAC test is authorized by this analysis. |
-| A7 | UAC stream/isochronous audio and recovery | unknown | `package/PianoUsbHost/PianoUsbHost.cpp:appleTick` observes devices, not audio transfers. Need UAC descriptors, audio service, playback/capture, underrun checks and recovery in a later attended arm. |
+| A6 | Explicit UAC collection dependency | ours-OK | `tooling/k27/kext/PianoUsbHostStackA2.json:libraries` names AppleUSBAudio; `check-usbhost-stack.py:check_a2_consumers` requires its control and streaming personalities and Apple's AppleAudioClockLibs in the linked collection. |
+| A7 | UAC stream/isochronous audio and recovery | unknown | `package/PianoXhciHost/PianoXhciHost.cpp:XHCI_PRIMARY_INTERRUPT` hands completed isochronous requests over; emulated on the linked collection by `tests/isochronous_completion.py`, not measured on the tablet. Need UAC descriptors, audio service, playback/capture, underrun checks and recovery in a later attended arm. |
 
 ## One bounded attended RAM protocol
 

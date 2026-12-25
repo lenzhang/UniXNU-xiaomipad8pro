@@ -3,7 +3,7 @@
 `abi-26C5035r-mac17j.json` is what `PianoXhciHost` (`package/PianoXhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
 order to be a direct subclass of the generic Apple xHCI driver of **one** kernel collection: the class's 427 virtual slots with the
 PAC diversity and the symbol each slot must reach, the instance size `0xf88`, synthetic declarations for the private slots, and the
-three slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
+four slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
 Nothing generated from it is committed either — the declaration header `OriginalUsbXhciABI.h` is a build output under
 `out/native-kexts/PianoXhciHost/`.
 
@@ -13,7 +13,8 @@ Nothing generated from it is committed either — the declaration header `Origin
 | Kernel collection | macOS **27.3** build **26C5035r**, `kernelcache.release.mac17j`, our input `out/inputs/k273/kc/kc273-mac17j.bin` |
 | Collection SHA-256 | `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` |
 | Slots / instance size | 427 / `0xf88`; IOService prefix 272 slots; no pure virtual slot |
-| Overridden slots | **292** desired power state (`XHCI_DESIRED_POWER`, diversity `0x4c77`), **419** 64-bit register read (`XHCI_READ64`, `0xe26f`), **421** 64-bit register write (`XHCI_WRITE64`, `0x6089`) |
+| Overridden slots | **292** desired power state (`XHCI_DESIRED_POWER`, diversity `0x4c77`), **395** primary interrupt (`XHCI_PRIMARY_INTERRUPT`, `0x4133`), **419** 64-bit register read (`XHCI_READ64`, `0xe26f`), **421** 64-bit register write (`XHCI_WRITE64`, `0x6089`) |
+| Isochronous work word | `0xf40`: bit 0 tells slot 391 (the isochronous interrupt) that completed requests wait |
 
 ## Provenance
 
@@ -33,11 +34,12 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
 
 - `tooling/k27/xhci-abi.py header --out DIR` generates `OriginalUsbXhciABI.h` at build time (`build-native-piano-xhcihost.sh`).
 - `xhci-abi.py check-kc KC` refuses a collection whose SHA-256, vtable or instance size is not the recorded one. The build runs it
-  against `KC_BASE` **before** compiling, so a new macOS seed stops the A2 build instead of producing a collection that links and
+  against `KC_BASE` **before** compiling, and reads the isochronous work word again from the collection's own
+  `manuallyProcessInterrupts`, so a new macOS seed stops the A2 build instead of producing a collection that links and
   then traps (the collection builder's own vtable check compares inherited targets only: not diversities, not the slot count, not
   the instance size).
 - `xhci-abi.py check-object OBJECT.o` refuses a compiled subclass whose vtable is not exactly the original's 427 slots, whose
-  entries are not IA + address-diversified with the original diversities, or which implements any slot other than 292, 419 and 421.
+  entries are not IA + address-diversified with the original diversities, or which implements any slot other than 292, 395, 419 and 421.
 - `xhci-abi.py self-test` (also run by the build) proves on synthetic objects that those gates refuse a changed diversity, an added
   virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
   collection.
@@ -62,3 +64,17 @@ For a new donor, run `xhci-abi.py route-ir0 KC.bin --dry-run` and disassemble th
 their stores or call arguments and the other request producers before recording the new rows and routed hash in the selected
 ABI fixture. The dry run shows eight instruction words on either side of each candidate and writes no file. Keep donor files and
 disassembly listings local.
+
+## Isochronous completions
+
+Apple's driver finishes isochronous transfers in two steps. The primary interrupt (slot 395) takes the transfer events and marks
+the requests complete; the isochronous interrupt (slot 391) hands them to their clients, and only when bit 0 of the word at
+`isochronous_work` is set. On a Mac interrupter 2 sets that bit. Here every event arrives on interrupter 0, so without help a sound
+card plays its first queue of requests, about one second, and stops.
+
+`PianoXhciHost` overrides slot 395: the original, then the bit, then slot 391, on the same work loop pass. This is what the
+driver's own `manuallyProcessInterrupts` (slot 397) does. The hand-over does nothing when no isochronous request is complete.
+
+The override and `package/PianoXhciHost/tests/isochronous_completion.py` are adapted from yzddmr6/onepluspad-2pro-macos
+`8a23d1c11b95ffafcf94838780212e0745eab81f` (BSD-2-Clause-Patent). The test runs the driver's code from a linked collection in an emulator
+(`pip install unicorn`): `isochronous_completion.py KC.bin`, with the `KC.natives.json` that the link writes beside it.
