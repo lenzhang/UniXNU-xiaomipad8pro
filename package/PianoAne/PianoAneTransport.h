@@ -598,7 +598,9 @@ public:
 
     bool helperAttached() const { return fAttached; }
     bool helperDetaching() const { return fDetaching; }
-    bool forwarding() const { return fAttached && !fDetaching; }   // calls go to the helper (2.5), else 2.1
+    // Client calls go to the helper (2.5) only while it is ready, the state in which an engine is offered; else 2.1. A
+    // helper that is attached and not ready changes nothing for any client.
+    bool forwarding() const { return fAttached && fReady && !fDetaching; }
     uint64_t generation() const { return fGeneration; }
     bool isHelper(uint64_t generation) const { return fAttached && !fDetaching && generation == fGeneration; }
 

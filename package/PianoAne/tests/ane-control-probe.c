@@ -2,17 +2,20 @@
 /*
  * ane-control-probe: the PianoAne transport's own tablet test (docs/drivers/ane.md section 6), independent of the real
  * helper. Root; opening PianoAneControl makes this process THE helper while it runs (a second helper is refused with
- * kIOReturnExclusiveAccess), and every matched client call is forwarded to it from the moment it attaches.
+ * kIOReturnExclusiveAccess). Client calls are forwarded to it only while it is ready (SetReady 1): ready, serve-refuse
+ * and die-mid-request say so and thereby OFFER AN ENGINE to every application until they end. RAM boots only.
  *
  *   ane-control-probe hello                    attach, print the kext's ABI version and limits, detach
  *   ane-control-probe stats                    GetStats by name (machdep.piano_ane_state when a helper is attached)
  *   ane-control-probe ready TYPE ARCH SECONDS  SetReady(1, TYPE, ARCH), hold, SetReady(0): the rows appear and go
- *   ane-control-probe serve-refuse SECONDS     WaitRequest loop: each header and its inline bytes in hex, CopyIn of
- *                                              every named range (first 64 bytes), MapCallerRange of named ranges
+ *   ane-control-probe serve-refuse SECONDS     SetReady(1), then a WaitRequest loop: each header and its inline
+ *                                              bytes in hex, CopyIn of every named range (first 64 bytes),
+ *                                              MapCallerRange of named ranges
  *                                              above 64 KiB (first 16 bytes, the length, and the count of nonzero
  *                                              bytes the mapping shows outside the range: 0), then Complete with
  *                                              kIOReturnUnsupported
- *   ane-control-probe die-mid-request [SECONDS] take one call and exit without completing it (the helper-death sweep)
+ *   ane-control-probe die-mid-request [SECONDS] SetReady(1), take one call and exit without completing it (the
+ *                                              helper-death sweep)
  *   ane-control-probe open SERVICE TYPE        a client open of ANEDriver or H11ANEIn with TYPE: status and the user
  *                                              client's class (no helper needed; for the sandbox profile check)
  *   ane-control-probe self-test                host check: the wire layout and the range scanner (no kext needed)
@@ -265,6 +268,14 @@ static int serveRefuse(unsigned seconds, bool dieMidRequest)
     io_connect_t c = helper();
     uint8_t *buffer = calloc(1, kPianoAneWaitBytes);
     if (!buffer) return 1;
+    const uint64_t yes[2] = {1, 0xd0};   /* h16, the kext's own defaults (PianoAneProperties.h) */
+    const kern_return_t kr = IOConnectCallMethod(c, kPianoAneSelSetReady, yes, 2, NULL, 0, NULL, NULL, NULL, NULL);
+    printf("SetReady(1, 0xd0): 0x%x\n", kr);
+    if (kr != KERN_SUCCESS) {
+        free(buffer);
+        IOServiceClose(c);
+        return 1;
+    }
     const double until = nowSeconds() + seconds;
     unsigned calls = 0;
     int got;

@@ -37,7 +37,8 @@
       "IOProviderClass": "IOResources",
       "IOResourceMatch": "IOKit",
       "IOMatchCategory": "PianoAneControl",
-      "IOUserClientClass": "PianoAneControlUserClient"
+      "IOUserClientClass": "PianoAneControlUserClient",
+      "ForwardsWhenReady": true
     }
   },
   "vtable": {

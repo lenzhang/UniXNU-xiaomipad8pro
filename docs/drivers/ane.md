@@ -38,7 +38,13 @@ No user client takes IOKit's default locking: calls run concurrently, the core s
 
 ## 2. Forwarding
 
-A call that matches one of the 22 method rows, with inline structures, is forwarded while a helper is attached:
+A call that matches one of the 22 method rows, with inline structures, is forwarded while a helper is attached AND
+ready (SetReady 1), the state in which an engine is offered (section 5). A helper that is attached and not ready
+changes nothing for any client: every call gets the no-helper reply from the kext itself, whatever the helper does
+(it may be stopped, die, or be replaced), and a request's shared events are not looked at. After SetReady 0 new calls
+get the no-helper reply again; calls already in the table still finish. The control service's personality says so with
+`ForwardsWhenReady` = true: a helper that must stay without effect reads the key before it opens the service (on a
+kext without it, attaching alone forwards every call). A forwarded call:
 
 1. the kext snapshots the call (scalars, the inline input up to `0xc50` bytes, sizes, the async reference words) into
    a request with a 10 s deadline and wakes the helper; the caller sleeps interruptibly;
@@ -245,8 +251,8 @@ Tablet (root, the transport's own test, independent of the real helper):
 ane-control-probe hello
 ane-control-probe stats
 ane-control-probe ready 0x220 h16 60        # rows appear, then go; watch the console lines and piano_ane_state
-ane-control-probe serve-refuse 120          # every forwarded call printed, its named ranges read, then refused
-ane-control-probe die-mid-request 60        # the helper-death sweep: the caller returns, nothing is left
+ane-control-probe serve-refuse 120          # SetReady 1 (offers an engine), then every forwarded call printed, its named ranges read, then refused
+ane-control-probe die-mid-request 60        # SetReady 1, then the helper-death sweep: the caller returns, nothing is left
 ane-control-probe open ANEDriver 1          # status and user-client class
 ane-proof-probe admission                   # as the user, while ready and after: MobileGestalt's answer, Core ML devices
 sandbox-exec -p '(version 1)(allow default)(deny iokit-open-user-client)(allow iokit-open-user-client (iokit-user-client-class "H11ANEInDirectPathClient" "H1xANELoadBalancerDirectPathClient"))' ane-control-probe open ANEDriver 1

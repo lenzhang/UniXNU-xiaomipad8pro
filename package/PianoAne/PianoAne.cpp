@@ -3,10 +3,10 @@
 // PianoAne: the neural-engine IOKit interface (ANEDriver, H11ANEIn and their user clients) and the bounded transport to
 // ONE root helper (PianoAneControl / PianoAneControlUserClient). docs/drivers/ane.md.
 //
-// Without a helper every call keeps the proof kext's reply (PianoAneAbi.h recordAndReply) and nothing is published in
-// the device tree, so MobileGestalt answers "no neural engine". With a helper every call that matches a method row is
-// forwarded to it; the helper's access to a caller is bounded by PianoAneTransport.h (the kext's own snapshots decide
-// what a caller named). The kext knows method shapes only, never a structure's content.
+// Without a ready helper every call keeps the proof kext's reply (PianoAneAbi.h recordAndReply) and nothing is published
+// in the device tree, so MobileGestalt answers "no neural engine". While a helper is ready every call that matches a
+// method row is forwarded to it; the helper's access to a caller is bounded by PianoAneTransport.h (the kext's own
+// snapshots decide what a caller named). The kext knows method shapes only, never a structure's content.
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -1233,6 +1233,7 @@ IOReturn PianoAneControlUserClient::setReady(IOExternalMethodArguments *args)
     if (helper) {
         gAne.core->setReady(ready, static_cast<uint32_t>(args->scalarInput[1]));
         if (ready) memcpy(gAne.arch, arch, sizeof arch);
+        noteForwarding();
     }
     IOLockUnlock(gAne.lock);
     if (!helper) return kIOReturnNotAttached;

@@ -2321,6 +2321,135 @@ static void testNoHelperIdentity()
     std::printf("no-helper identity: 22 rows, %u variants\n", variants);
 }
 
+// What a client of the kext gets (H11ANEInUserClient::externalMethod's branch): the recorded reply while the core does
+// not forward, else the helper's. In the call the helper does what `serve` says.
+struct ClientReply {
+    bool forwarded;
+    uint32_t status;
+    std::vector<uint8_t> out;
+    uint64_t waitedUs;
+    bool operator==(const ClientReply &o) const { return status == o.status && out == o.out && waitedUs == o.waitedUs; }
+};
+enum class Serve { Reply, Silent, Dies };
+constexpr uint32_t kServed = 0xe00002bcu;   // the helper's own status: no reply of the kext
+
+static ClientReply clientCall(Harness &h, uint32_t selector, bool async, Serve serve = Serve::Reply,
+                              const std::vector<uint8_t> *events = nullptr)
+{
+    const Method &m = kDirectMethods[selector];
+    std::vector<uint8_t> in(m.structureIn, 0);
+    const uint64_t forwarded = h.stat(kPianoAneStat_calls_forwarded);
+    if (!h.core->forwarding()) {
+        ClientReply r{false, 0, std::vector<uint8_t>(m.structureOut, 0xee), 0};
+        const Call call{m.structureIn, m.structureOut, m.scalarIn, 0, async ? uint32_t(kAsync) : 0u, in.data(), r.out.data()};
+        const CallResult result = recordAndReply(Path::Direct, selector, call, nullptr);
+        h.core->countDirectReply(!h.core->forwarding(), result.matched, result.status, selector, Path::Direct);
+        r.status = result.status;
+        if (r.status) r.out.clear();   // IPC returns no output with an error
+        CHECK(h.stat(kPianoAneStat_calls_forwarded) == forwarded);
+        return r;
+    }
+    auto c = h.call(Path::Direct, selector, in, m.structureOut, 0, async, 1, false, events, events ? 0 : 1);
+    if (!c.queued) {
+        h.refusedSubmission(c);
+        return {false, c.refusal.status, {}, 0};
+    }
+    CHECK(h.stat(kPianoAneStat_calls_forwarded) == forwarded + 1);
+    if (c.answered) return {true, kReturnSuccess, {}, 0};
+    PianoAneRequestHeader hdr{};
+    const uint64_t start = h.now;
+    CHECK(h.takeNext(hdr) && hdr.requestId == c.id);
+    if (serve == Serve::Reply) CHECK(h.complete(hdr.requestId, kServed) == kReturnSuccess);
+    else if (serve == Serve::Dies) h.detach();
+    else h.now += kDefaultDeadlineUs + 1;
+    CHECK(h.callerDone(c));
+    ClientReply r{true, 0, {}, h.now - start};
+    r.status = h.finish(c, &r.out).status;
+    if (r.status) r.out.clear();
+    return r;
+}
+
+// Client calls go to a helper only while it is ready. The six cases in which an attached helper that is not ready used
+// to change a client's answer (DESIGN-helper-installed-job-1225): three requests with shared events, which the kext
+// serves before the helper sees them, and an open while the helper is silent, dies, or its table is full.
+static void testForwardOnlyWhenReady()
+{
+    resetEvents();
+    newEvent(0x901);
+    const auto good = eventList({}, {{0x901, kSignalAtEnd, 1}}), noPort = eventList({}, {{0x9ff, kSignalAtEnd, 1}}),
+               tooMany = eventList({}, {}, kMaxEvents + 1, 0);
+    struct Case {
+        uint32_t selector;
+        bool async;
+        Serve serve;
+        const std::vector<uint8_t> *events;
+        bool full;
+    };
+    const Case cases[] = {{2, true, Serve::Reply, &good, false},   {2, true, Serve::Reply, &noPort, false},
+                          {2, true, Serve::Reply, &tooMany, false}, {0, false, Serve::Silent, nullptr, false},
+                          {0, false, Serve::Dies, nullptr, false},  {0, false, Serve::Reply, nullptr, true}};
+    for (const Case &k : cases) {
+        Harness none, h;
+        const ClientReply today = clientCall(none, k.selector, k.async, k.serve, k.events);
+        CHECK(!today.forwarded && today.status == (k.selector ? kReturnUnsupported : kReturnSuccess));
+        CHECK(today.out.size() == (k.selector ? 0u : kOpenBytes));
+        h.attach();
+        h.open(1, 0x1000, 0x2000);
+        const auto fill = [&] {
+            std::vector<Harness::Call> held;
+            for (unsigned i = 0; i < kMaxInFlight; ++i) held.push_back(h.call(Path::Regular, 6, blob(0x10), 0, 0, false));
+            return held;
+        };
+        const auto empty = [&](std::vector<Harness::Call> &held) {
+            for (auto &c : held) CHECK(h.callerDone(c, true) && h.finish(c).status == kReturnAborted);
+        };
+        // Attached, not ready: today's answer at once, nothing forwarded, no event touched, counted as without a helper.
+        CHECK(!h.core->forwarding());
+        std::vector<Harness::Call> held;
+        if (k.full) held = fill();
+        const uint64_t forwarded = h.stat(kPianoAneStat_calls_forwarded), noHelper = h.stat(kPianoAneStat_calls_no_helper);
+        CHECK(clientCall(h, k.selector, k.async, k.serve, k.events) == today);
+        CHECK(h.stat(kPianoAneStat_calls_forwarded) == forwarded && h.stat(kPianoAneStat_events_requests) == 0);
+        CHECK(h.stat(kPianoAneStat_calls_no_helper) == noHelper + 1 && h.stat(kPianoAneStat_refused_bad_events) == 0);
+        // The known positive: ready, the same call reaches the transport and its answer is another one.
+        h.core->setReady(true, 0xd0);
+        CHECK(h.core->forwarding());
+        CHECK(!(clientCall(h, k.selector, k.async, k.serve, k.events) == today));
+        if (k.full) empty(held);
+        if (h.core->helperAttached()) h.detach();
+        CHECK(!h.core->forwarding());
+        CHECK(clientCall(h, k.selector, k.async, k.serve, k.events) == today);
+    }
+
+    // Ready, not ready, ready; a call in flight when the helper says "not ready" still ends with the helper's answer.
+    Harness h;
+    h.attach();
+    const ClientReply today = clientCall(h, 0, false);
+    CHECK(!today.forwarded);
+    h.core->setReady(true, 0xd0);
+    const ClientReply served = clientCall(h, 0, false);
+    CHECK(served.forwarded && served.status == kServed);
+    auto taken = h.call(Path::Direct, 0, blob(kOpenBytes), kOpenBytes, 0, false);
+    auto queued = h.call(Path::Direct, 0, blob(kOpenBytes), kOpenBytes, 0, false);
+    PianoAneRequestHeader hdr{};
+    CHECK(h.takeNext(hdr) && hdr.requestId == taken.id);
+    h.core->setReady(false, 0);
+    const ClientReply after = clientCall(h, 0, false);
+    CHECK(!after.forwarded && after == today);
+    std::vector<uint8_t> out;
+    CHECK(h.complete(taken.id, 0, blob(kOpenBytes, 0x5a)) == kReturnSuccess && h.callerDone(taken));
+    CHECK(h.finish(taken, &out).status == kReturnSuccess && out == blob(kOpenBytes, 0x5a));
+    CHECK(h.takeNext(hdr) && hdr.requestId == queued.id && h.complete(queued.id, kServed) == kReturnSuccess);
+    CHECK(h.callerDone(queued) && h.finish(queued).status == kServed);
+    h.core->setReady(true, 0xd0);
+    CHECK(clientCall(h, 0, false).forwarded);
+    h.detach();
+    CHECK(clientCall(h, 0, false) == today);
+    CHECK(h.core->idle());
+    checkEventsBalanced();
+    checkBalanced();
+}
+
 static void testMethodsShapes()
 {
     CHECK(pathForUsage(0) == Path::Regular);
@@ -3822,6 +3951,7 @@ int main(int argc, char **argv)
     testSurfaces();
     testThreads();
     testNoHelperIdentity();
+    testForwardOnlyWhenReady();
     testMethodsShapes();
     testOpenRules();
     testProperties();

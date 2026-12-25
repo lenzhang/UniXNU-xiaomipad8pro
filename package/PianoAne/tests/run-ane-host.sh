@@ -27,6 +27,12 @@ for sanitizer in address,undefined thread; do
     TSAN_OPTIONS=halt_on_error=1 "$O/ane_host" "$O/trace.bin"
 done
 
+# What a helper reads before it opens the control service (docs/drivers/ane.md section 2).
+python3 -c "import json, sys
+have = {name: p.get('ForwardsWhenReady') for name, p in json.load(open(sys.argv[1]))['personalities'].items()}
+assert have == {'ANEDriver': None, 'H11ANEIn': None, 'PianoAneControl': True}, have" "$T/../../../tooling/k27/kext/PianoAne.json"
+echo "PianoAne host: ForwardsWhenReady on PianoAneControl only"
+
 echo "PianoAne host: read_trace.py"
 python3 "$T/read_trace.py" "$O/trace.bin" > "$O/trace.txt"
 grep -q "seq=1 pid=321 process='probe' usage=1 path=direct sel=2 scalars=1/0 struct=0xc50/0x40 flags=0x39 captured=4 rc=0xe00002c7 reason=deadline request=17 client=4 wait_us=10000123" "$O/trace.txt"
