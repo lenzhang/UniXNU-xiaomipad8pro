@@ -22,7 +22,10 @@
 //   tess.ids                      [[patch_id]], [[instance_id]], [[base_instance]]
 //   tess.primitiveid              the fragment function's [[primitive_id]] behind a patch index buffer
 //   tess.winding.*                front faces and culling for both output windings and both front-facing windings
-//   tess.msaa, tess.depth, tess.amplify
+//   tess.msaa, tess.depth
+//   tess.amplify                  two views beside each other in one layer: [[amplification_id]] and [[amplification_count]]
+//   tess.amplify.layers, .layers6, .viewports   two and six views in a layer each, three in a viewport each, in another
+//                                 order than their ids: the view mappings. No two views of a row share a pixel.
 //   tess.compute                  the factors come from a compute encoder of the same command buffer
 //   tess.rate.<n>.<base>          a per-instance attribute of step rate n from a base instance
 //   tess.tail, .tail16            attributes and 16-bit indices whose last element ends at the last byte of an odd-sized buffer
@@ -68,7 +71,7 @@ typedef struct {
   const char *vs, *fs;
   int mode, step, max, samples;
   BOOL scale, blend, depth, ccw, indexed32, indexed;
-  int amplify, rate;
+  int amplify, rate, layers;
   BOOL tail;
   MTLPixelFormat format;
 } TessPipe;
@@ -113,6 +116,7 @@ static id<MTLRenderPipelineState> tessMake(const TessPipe *p, NSString **err) {
   d.rasterSampleCount = p->samples;
   if (p->depth) d.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
   if (p->amplify > 1) d.maxVertexAmplificationCount = p->amplify;
+  if (p->layers) d.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
   MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[0];
   c.pixelFormat = p->format;
   if (p->blend) {
@@ -133,8 +137,17 @@ static NSString *tessRender(const TessPipe *p, int W, int H, float bendPx, int p
   id<MTLRenderPipelineState> ps = tessMake(p, &err);
   if (!ps) return err;
   id<MTLTexture> rt = target(p->format, W, H);
+  if (p->layers) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p->format width:W height:H mipmapped:NO];
+    td.textureType = MTLTextureType2DArray;
+    td.arrayLength = p->layers;
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    rt = [D newTextureWithDescriptor:td];
+  }
   id<MTLTexture> ms = p->samples > 1 ? tex2d(p->format, W, H, p->samples, MTLTextureUsageRenderTarget, 1) : nil;
   MTLRenderPassDescriptor *rp = passColor(ms ?: rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0));
+  if (p->layers) rp.renderTargetArrayLength = p->layers;
   if (ms) {
     rp.colorAttachments[0].resolveTexture = rt;
     rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
@@ -165,7 +178,8 @@ static NSString *tessRender(const TessPipe *p, int W, int H, float bendPx, int p
   [en endEncoding];
   NSString *e = finish(cb);
   if (out) *out = rt;
-  return e ?: readColor(rt, 0, 0, NO);
+  for (int layer = 0; !e && layer < MAX(1, p->layers); layer++) e = readColor(rt, 0, layer, NO);
+  return e;
 }
 
 // Metal promises no order between the views of an amplified draw: an M5 Pro paints them batch by batch, and a batch is as long
@@ -451,16 +465,14 @@ static void famTess(void) {
       }, NULL);
     });
 
-  // ---- with 4x MSAA, a depth buffer, two amplifications, and factors from a compute encoder
-  for (int kind = 0; kind < 4; kind++) {
-    static const char *names[] = {"msaa", "depth", "amplify", "compute"};
+  // ---- with 4x MSAA, a depth buffer, and factors from a compute encoder
+  for (int kind = 0; kind < 3; kind++) {
+    static const char *names[] = {"msaa", "depth", "compute"};
     tessAdd(@(names[kind]), ^NSString * {
-      if (kind == 2 && ![D supportsVertexAmplificationCount:2]) return @"unsupported: vertex amplification";
-      TessPipe p = tessPipe(kind == 2 ? "tess_amplified" : "tess_quad");
+      TessPipe p = tessPipe("tess_quad");
       p.mode = 3;
       p.samples = kind == 0 ? 4 : 1;
       p.depth = kind == 1;
-      p.amplify = kind == 2 ? 2 : 1;
       id<MTLBuffer> points = tessRow(4), factors;
       const float levels[4] = {2, 7.5f, 4, 11};
       factors = tessQuadFactors(levels, 4);
@@ -468,7 +480,7 @@ static void famTess(void) {
       for (int i = 0; i < 16; i++) { const float one = 1; [w appendBytes:&one length:4]; }
       void (^before)(id<MTLCommandBuffer>) = nil;
       NSString *err = nil;
-      if (kind == 3) {
+      if (kind == 2) {
         factors = [D newBufferWithLength:4 * sizeof(TessQuadF) options:MTLResourceStorageModePrivate];
         id<MTLLibrary> lib = tessLibrary(&err);
         id<MTLComputePipelineState> cs = lib ? [D newComputePipelineStateWithFunction:[lib newFunctionWithName:@"tess_factors"] error:nil] : nil;
@@ -485,16 +497,50 @@ static void famTess(void) {
         };
       }
       gTol = tolF(kind == 0 ? 0.006f : 0.004f, 0);
+      return tessRender(&p, 48, 8, 0, 0, points, buf(w.bytes, w.length), nil, before, ^(id<MTLRenderCommandEncoder> en) {
+        [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        TESS_DRAW(en, 4, 0, 4, 1, 0);
+      }, NULL);
+    });
+  }
+
+  // ---- vertex amplification: each view's id and count as a colour, each view at a place of its own
+  for (int k = 0; k < 4; k++) {
+    static const struct { const char *name; int views, layers, W; float shift; } rows[] = {
+      {"amplify", 2, 0, 80, 40}, {"amplify.layers", 2, 2, 32, 0}, {"amplify.layers6", 6, 6, 32, 0}, {"amplify.viewports", 3, 0, 96, 0}};
+    const int views = rows[k].views, layers = rows[k].layers, W = rows[k].W;
+    const float shift = rows[k].shift;
+    tessAdd(@(rows[k].name), ^NSString * {
+      if (![D supportsVertexAmplificationCount:views]) return @"unsupported: vertex amplification";
+      TessPipe p = tessPipe("tess_amplified");
+      p.mode = 3; p.amplify = views; p.layers = layers;
+      // Four patches 32 pixels wide; in a viewport of a third of the width, the whole target's width.
+      const BOOL ports = !layers && !shift;
+      const float wide = ports ? 24 : 8;
+      TessPoint q[16];
+      for (int i = 0; i < 4; i++) {
+        q[4 * i] = tp(i * wide, 0, i); q[4 * i + 1] = tp((i + 1) * wide, 0, i);
+        q[4 * i + 2] = tp((i + 1) * wide, 8, i); q[4 * i + 3] = tp(i * wide, 8, i);
+      }
+      const float levels[4] = {2, 7.5f, 4, 11};
+      id<MTLBuffer> points = buf(q, sizeof q), factors = tessQuadFactors(levels, 4);
       TessDraw draw = ^(id<MTLRenderCommandEncoder> en) {
         [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
-        if (kind == 2) {
-          const MTLVertexAmplificationViewMapping views[2] = {{0, 0}, {0, 0}};
-          [en setVertexAmplificationCount:2 viewMappings:views];
+        MTLVertexAmplificationViewMapping map[6] = {{0}};
+        MTLViewport port[3];
+        for (int v = 0; v < 3; v++) port[v] = (MTLViewport){v * 32, 0, 32, 8, 0, 1};
+        for (int v = 0; v < views; v++) {                   // never the place of its own id
+          if (layers) map[v].renderTargetArrayIndexOffset = (v + 1) % layers;
+          if (ports) map[v].viewportArrayIndexOffset = (v + 1) % 3;
         }
+        if (ports) [en setViewports:port count:3];
+        [en setVertexAmplificationCount:views viewMappings:map];
         TESS_DRAW(en, 4, 0, 4, 1, 0);
       };
-      if (kind == 2 && (err = tessViewsApart(&p, 48, 8, 0, points, draw))) return err;
-      return tessRender(&p, 48, 8, 0, 0, points, buf(w.bytes, w.length), nil, before, draw, NULL);
+      NSString *err = tessViewsApart(&p, W, 8, shift, points, draw);
+      if (err) return err;
+      gTol = tolF(0.004f, 0);
+      return tessRender(&p, W, 8, shift, 0, points, nil, nil, nil, draw, NULL);
     });
   }
 

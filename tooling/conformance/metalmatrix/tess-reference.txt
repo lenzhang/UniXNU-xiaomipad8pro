@@ -124,8 +124,11 @@ tess.winding.quad.ccw.back status=ok w=512 h=1 tol=f32:0.004:0 hash=dc24be26a6b7
 tess.winding.quad.ccw.ccwfront status=ok w=512 h=1 tol=f32:0.004:0 hash=1d00c08067be8383
 tess.msaa status=ok w=384 h=1 tol=f32:0.006:0 hash=a0919ecfda655b18
 tess.depth status=ok w=384 h=1 tol=f32:0.004:0 hash=ee126401aaf0dec3
-tess.amplify status=ok w=384 h=1 tol=f32:0.004:0 hash=78d1cf58633d4e97
 tess.compute status=ok w=384 h=1 tol=f32:0.004:0 hash=bda60d03a0c9ff8c
+tess.amplify status=ok w=640 h=1 tol=f32:0.004:0 hash=be932e9e8137255f
+tess.amplify.layers status=ok w=512 h=1 tol=f32:0.004:0 hash=f2fb962d7477f4cf
+tess.amplify.layers6 status=ok w=1536 h=1 tol=f32:0.004:0 hash=b90576ebb25b28df
+tess.amplify.viewports status=ok w=768 h=1 tol=f32:0.004:0 hash=6c0da43f7773f2fb
 tess.mesh.tri.pow2.even status=ok w=65536 h=1 tol=f32:0.01:16 hash=6b031549e7310d4a
 tess.mesh.tri.pow2.odd status=ok w=65536 h=1 tol=f32:0.01:16 hash=2262349721402419
 tess.mesh.tri.pow2.wide status=ok w=65536 h=1 tol=f32:0.01:16 hash=ba6b5705c25eef5a

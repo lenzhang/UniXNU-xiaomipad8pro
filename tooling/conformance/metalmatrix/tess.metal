@@ -5,7 +5,7 @@ using namespace metal;
 
 struct TessUni {
     float2 size;      // target in pixels
-    float bend;       // displacement in pixels, 0 at the target's border
+    float bend;       // displacement in pixels, 0 at the target's border; tess_amplified: from one view to the next
     uint patches;     // patches per row of the grid cases
 };
 struct TessPoint {
@@ -85,7 +85,7 @@ static void mark(device TessMarks &out, uint patch_id, float2 at) {
                                                  uint amp [[amplification_id]], uint count [[amplification_count]],
                                                  constant TessUni &u [[buffer(4)]]) {
     const float2 p = mix(mix(in.cp[0].pos, in.cp[1].pos, at.x), mix(in.cp[3].pos, in.cp[2].pos, at.x), at.y);
-    return {clip(p + float2(amp * 16, 0), u), float4(at, float(amp + 1) / count, 1)};
+    return {clip(p + float2(amp * u.bend, 0), u), float4(at, amp, count)};
 }
 
 // Colour = a value of each domain point that no plane fits: which three points make a triangle shows in every pixel of it.
