@@ -75,7 +75,7 @@ def analyze(text):
                 "indexed_draws", "fence_updates", "sync_commits", "swaps_shown", "swaps_dropped", "swaps_timed_out",
                 "presents", "resources", "resource_bytes", "wall_ms"):
         out[key] = result.get(key, "n/a")
-    for key in ("taken", "ended", "refused", "failed", "strays", "errors", "slow"):
+    for key in ("taken", "ended", "refused", "failed", "strays", "errors", "slow", "unshown"):
         out[f"holds_{key}"] = hold.get(key, "n/a") if hold else "n/a"
     out["render_cb_lines"] = len(cb_rows)
     for key in ("merged_passes", "gpu_submissions", "tile_transfer_bytes", "tile_transfer_events", "kernel_submits",
