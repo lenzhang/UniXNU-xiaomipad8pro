@@ -174,15 +174,33 @@ cuts, and executes the arbitration helper against pending, done and parked-faile
 
 A task that does not run today because it was switched off does not run after the hand-over, in either direction. `install.sh`
 reads the state before its first change, records it (`/private/var/db/piano-userland/startup-choices.tsv`: domain, label, on or
-off, why), sets the new layout's switches, waits until launchd's own file holds them, flushes the volume, and only then opens
-the hand-over journal. So at every cut both layouts find the task switched off. If the state cannot be read or recorded, no
-startup job changes and the old layout keeps running.
+off, why), sets the new layout's switches, waits until launchd's own file holds every one of them, the tasks that are on as well
+as those that are off, flushes the volume, and only then opens the hand-over journal. So at every cut both layouts find the task
+as it was. A switch made a moment before the hand-over that launchd has not written yet is set again and awaited first. If the
+state cannot be read or recorded, no startup job changes and the old layout keeps running.
 
-| Task runs in the 92k layout from | It is off when |
-| --- | --- |
-| the supervisor (28 tasks) | its label is in `/Library/Preferences/com.unixnu.piano.startup-disabled`; or `startup-migrated` has `disabled`, `default-off`, `pending` or `unregistered` for it in `system`, `gui/<uid>` or `gui/0`; or its supervisor is disabled in launchd or off in Login Items |
-| its own `/Library` plist (`lw-quiet`, `power-settings`, `wifi-join`, `osk-watch-loginwindow`, Bluetooth) | launchd has it disabled, or its Login Items record is off |
-| Piano Monitor's bundle (`osk-watch`, `passd-policy`; per account) | launchd has it disabled, its Login Items record is off, or it is not registered although the account's registration ran |
+One function, `startup_evaluate`, decides whether a task was on. The first row that fits counts
+(`test-startup-jobs.py` has a test for every row):
+
+| Task runs in the 92k layout from | launchd override | Login Items record | Saved startup preference or request | Task |
+| --- | --- | --- | --- | --- |
+| the supervisor (28 tasks) | any, of the task's own label (stale) | - | label in `/Library/Preferences/com.unixnu.piano.startup-disabled` | off |
+| | | - | `startup-migrated` has `disabled`, `default-off`, `pending` or `unregistered` in `system`, `gui/<uid>` or `gui/0` | off |
+| | supervisor disabled | - | none | off |
+| | - | supervisor's record off | none | off |
+| | - | supervisor's record on or absent | none | on |
+| its own `/Library` plist (`lw-quiet`, `power-settings`, `wifi-join`, `osk-watch-loginwindow`, Bluetooth) | disabled | any | not read | off |
+| | - | off | not read | off |
+| | - | on or absent | not read | on |
+| Piano Monitor's bundle (`osk-watch`, `passd-policy`; per account) | disabled | any | any | off |
+| | - | on | any | on |
+| | - | switched off (not `allowed`) | any, also a pending request or none | off |
+| | - | unregistered (`allowed`, not `enabled`) or absent | a pending request names it, or the account has no request at all | on |
+| | - | unregistered or absent | a finished or failed request, or a pending one without it | off |
+| a view job that an earlier rollback kept (below) | disabled | any | not read | off |
+| | - | any | not read (a LoginWindow job: in `startup-disabled` = off) | on |
+
+The two files may have CRLF lines.
 
 The switch in the view layout:
 
@@ -192,16 +210,25 @@ The switch in the view layout:
   makes the `user/<uid>` domain on demand, so root sets it with nobody logged in. An account made later starts with every task on.
 - **The two LoginWindow jobs:** launchd keeps no override list for that domain (`launchctl disable gui/0/<label>` fails with
   125). Their plists look for their own label in `/Library/Preferences/com.unixnu.piano.startup-disabled`, one label per line,
-  and exit successfully when it is there. Only these two jobs read that file in the view layout.
+  CRLF or not, and exit successfully when it is there. Only these two jobs read that file in the view layout.
 
 `install.sh --check` prints one line per task, `startup task <label>: on ...` or `off (<why>; on again: <command>)`; a task that
 is off is not a failure. The USB recovery shell has no line and no switch.
 
 Rollback starts from the two preference files as they were before the upgrade and edits only the lines of tasks whose state
 changed since, so without a change both are byte-equal. The bundled agents get their override under the old label; a job with
-its own `/Library` plist keeps the one it has. The 92k layout can switch `osk-watch-loginwindow` off only in Login Items, which
-no supported command can write: while that task is off, its view plist and its line in `startup-disabled` stay, and launchd
-refuses the later `/Library` job of the same label. Rolling back with 92k's own `install.sh` instead of the current one (the
+its own `/Library` plist keeps the one it has.
+
+What a rollback cannot do is turn on a Login Items switch: no supported command writes one. A task that is on in the view while
+its old runner is off there (its own record, its supervisor's, or the bundled agent's) keeps its view job: launchd reads the view
+first and refuses the later `/Library` job of the same label, the supervisor is told to leave the task alone (its line in
+`startup-disabled`; `rotated-loginwindow`, which reads that file itself, has a `gui/0` line in `startup-migrated`), and a bundled
+agent is disabled in launchd under its old label for that account. The login window's keyboard watcher stays the same way while
+it is off, because Login Items is the only switch 92k has for it. `/private/var/db/piano-userland/startup-kept` lists these jobs
+(`view <plist>`, `agent <uid> <old plist>`); the installer prints a line for each, and the next upgrade removes the file. The
+installer never switches a task off that is on, and it never names the USB recovery shell.
+
+Rolling back with 92k's own `install.sh` instead of the current one (the
 commands are in userland.md, 7.4) carries nothing over.
 
 No Piano program has a user interface for these switches. Piano Monitor toggles its own login item, and Piano Tablet Settings

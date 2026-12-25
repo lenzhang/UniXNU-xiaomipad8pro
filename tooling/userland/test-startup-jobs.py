@@ -12,10 +12,13 @@ import importlib.util
 import os
 from pathlib import Path
 import plistlib
+import random
+import re
 import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import tomllib
 import unittest
 
@@ -54,10 +57,12 @@ NETWORK = {'com.unixnu.piano-wifi-join', 'com.unixnu.piano-wifi-supplicant', 'co
            'com.unixnu.piano-airportd-kick', 'com.unixnu.piano-usbnet-address'}
 PREF_OFF = '/Library/Preferences/com.unixnu.piano.startup-disabled'
 PREF_MIGRATED = '/Library/Preferences/com.unixnu.piano.startup-migrated'
+KEPT = STATE + '/startup-kept'
 OVERRIDES = '/private/var/db/com.apple.xpc.launchd'
 SESSION_SUPERVISOR = 'com.unixnu.piano-session-support'
 OSK, OSK_VIEW, OSK_LOGIN = ('com.unixnu.piano-osk-watch' + suffix for suffix in ('', '-aqua', '-loginwindow'))
 ROTATED = 'com.unixnu.piano-rotated'
+RUN_LIMIT = 900   # seconds for one installer run; it takes 5 to 10 on an idle Mac and over 300 beside heavy builds
 SCOPES = {None: 'system', 'Aqua': 'aqua', 'LoginWindow': 'loginwindow'}
 JOB_KEYS = {'Label', 'ProgramArguments', 'RunAtLoad', 'LaunchOnlyOnce', 'KeepAlive', 'ThrottleInterval', 'StartInterval',
             'WatchPaths', 'QueueDirectories', 'EnvironmentVariables', 'StandardOutPath', 'StandardErrorPath',
@@ -72,8 +77,8 @@ checkpoint() {
   printf '%s\n' "$*" >> "$CUTS/steps" || exit 99
   n=$(wc -l < "$CUTS/steps" | tr -d ' ')
   snapshot=$CUTS/$n
-  /bin/mkdir "$snapshot" && /bin/cp -pPR "$PIANO_USERLAND_ROOT" "$snapshot/root" &&
-    /bin/cp -pPR "$LAUNCHD" "$snapshot/launchd" || exit 99
+  /bin/mkdir "$snapshot" && clone-tree "$PIANO_USERLAND_ROOT" "$snapshot/root" &&
+    clone-tree "$LAUNCHD" "$snapshot/launchd" || exit 99
   if [ "${CUT_AT:-}" = "$n" ]; then kill -KILL "$installer_pid"; fi
 }
 cut_path() {
@@ -87,7 +92,7 @@ cut_path() {
     "$R/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/"*.plist|\
     "$STATE"/login-items/pending/*|"$STATE"/login-items/done/*|"$STATE"/startup-retired/*|"$STATE"/startup-handover|\
     "$STATE"/startup-reboot-pending|"$STATE/receipt.tsv"|"$STATE/pending.tsv"|\
-    "$R"/Library/Preferences/com.unixnu.piano.startup-*|"$STATE"/startup-choices.tsv)
+    "$R"/Library/Preferences/com.unixnu.piano.startup-*|"$STATE"/startup-choices.tsv|"$STATE"/startup-kept)
       checkpoint "$last" ;;
   esac
 }
@@ -197,6 +202,42 @@ int main(int argc, char **argv) {
 ''')
         cls.boot_probe = cls.tmp / 'boot-probe'
         compile_program(probe, cls.boot_probe)
+        # The system's shasum is a perl script; the installer runs it for every file of every pass.
+        digest = cls.tmp / 'shasum.c'
+        digest.write_text('''
+#include <CommonCrypto/CommonDigest.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc < 3 || strcmp(argv[1], "-a") || strcmp(argv[2], "256")) return 64;
+    FILE *file = argc > 3 ? fopen(argv[3], "rb") : stdin;
+    if (!file) { perror(argv[3]); return 1; }
+    CC_SHA256_CTX context;
+    unsigned char data[65536], sum[CC_SHA256_DIGEST_LENGTH];
+    size_t count;
+    CC_SHA256_Init(&context);
+    while ((count = fread(data, 1, sizeof(data), file))) CC_SHA256_Update(&context, data, (CC_LONG)count);
+    CC_SHA256_Final(sum, &context);
+    for (size_t i = 0; i < sizeof(sum); i++) printf("%02x", sum[i]);
+    printf("  %s\\n", argc > 3 ? argv[3] : "-");
+    return 0;
+}
+''')
+        cls.shasum = cls.tmp / 'shasum'
+        compile_program(digest, cls.shasum)
+        # A snapshot is one clonefile(2) of the whole tree on APFS, a copy elsewhere.
+        clone = cls.tmp / 'clone-tree.c'
+        clone.write_text('''
+#include <sys/clonefile.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 3) return 64;
+    if (!clonefile(argv[1], argv[2], CLONE_NOFOLLOW)) return 0;
+    return execl("/bin/cp", "cp", "-pPR", argv[1], argv[2], (char *)0);
+}
+''')
+        cls.clone_tree = cls.tmp / 'clone-tree'
+        compile_program(clone, cls.clone_tree)
         cls.base = tomllib.loads(base_file(CONFIG).decode())
         cls.usb_shell = base_file('tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist')
         root = cls.base['startup_job_root']   # the installed kit's @startup/ (stage.py)
@@ -378,6 +419,8 @@ int main(int argc, char **argv) {
         source = source.replace('[ -n "$R" ] || dscl', 'dscl').replace('/usr/bin/codesign', 'codesign')
         fixtures.write(rig.tmp / 'bin/dscl', '#!/bin/sh\nprintf "%s\\n" "owner 501" "other 502"\n', 0o755)
         fixtures.write(rig.tmp / 'bin/codesign', '#!/bin/sh\nexit 0\n', 0o755)
+        shutil.copy2(self.shasum, rig.tmp / 'bin/shasum')
+        shutil.copy2(self.clone_tree, rig.tmp / 'bin/clone-tree')
         asuser = r'''  asuser) shift; uid=$1; shift
     [ "$1 $2 $3 $4" = "sudo -H -u #$uid" ] || exit 70
     shift 4
@@ -395,6 +438,7 @@ int main(int argc, char **argv) {
         fixtures.write(rig.tmp / 'bin/launchctl', launchctl, 0o755)
         if btm is not None:
             source = source.replace('[ -z "$R" ] || return 0\n  records=', 'true\n  records=')
+            source = source.replace('[ -z "$R" ] || return 0\n  dump=', 'true\n  dump=')
             source = source.replace('[ -z "$R" ] && ! reboot_pending; then\n  startup_check_btm', 'true; then\n  startup_check_btm')
             fixtures.write(rig.tmp / 'bin/sfltool', '#!/bin/sh\ncat "$LAUNCHD/btm"\n', 0o755)
             (rig.tmp / 'launchd/btm').write_text(btm)
@@ -475,26 +519,40 @@ int main(int argc, char **argv) {
         if profile is not None:
             desired = set(profile.splitlines())
             for old in AQUA:
-                if old + '.plist' in desired:
+                if old + '.plist' in desired:   # a switched-off record stays switched off (LoginItems.swift, requiresApproval)
                     registered.add(old)
                 else:
                     registered.discard(old)   # unregistered; a blocked record may remain, but it is not a runner
         return registered
 
-    def aqua_view_active(self, root, old):
-        """Python twin of piano-aqua-handover.sh, separately tested against the real shell below."""
+    def aqua_view_active(self, root, old, uid=501):
+        """Python twin of piano-aqua-handover.sh, compared with the real shell below. It runs as the account, not as root."""
+        def text(path):
+            return path.read_text() if path.is_file() and path.stat().st_mode & 0o004 else None
         if not (root / AQUA_HELPER.lstrip('/')).is_file():
             return True   # the pre-fix plist has no arbitration helper
-        marker = root / (STATE + '/startup-handover').lstrip('/')
-        if not marker.is_file():
+        state = root / STATE.lstrip('/')
+        if not state.stat().st_mode & 0o001:
+            return True   # it sees no journal at all
+        if f'agent {uid} {old}.plist' in (text(root / KEPT.lstrip('/')) or '').splitlines():
             return True
-        direction = marker.read_text().split()[0]
-        profile = self.registration_profile(root)
+        if not (state / 'startup-handover').is_file():
+            kept = (root / KEPT.lstrip('/')).is_file()
+            return not (kept and (root / BINARY.lstrip('/')).exists())
+        marker = text(state / 'startup-handover')
+        if marker is None:
+            return False   # exit 1
+        profile = None
+        for folder in ('pending', 'done', 'failed'):
+            path = state / 'login-items' / folder / str(uid)
+            if all(p.stat().st_mode & 0o001 for p in (path.parent.parent, path.parent) if p.is_dir()) and path.is_file():
+                profile = text(path)
+                if profile is None:
+                    return marker.split()[0] == 'upgrade'   # queued by the hand-over itself, under first-login's umask
+                break
         if profile is None:
-            registered = direction == 'upgrade'
-        else:
-            registered = old + '.plist' in profile.splitlines()
-        return not registered
+            return marker.split()[0] != 'upgrade'
+        return old + '.plist' not in profile.splitlines()
 
     @staticmethod
     def lines(path):
@@ -506,11 +564,22 @@ int main(int argc, char **argv) {
         path = root / OVERRIDES.lstrip('/') / name
         return {k for k, off in plistlib.loads(path.read_bytes()).items() if off} if path.is_file() else set()
 
+    gates = {}
+
+    def gate(self, job, root):
+        """True when a LoginWindow job's own command finds its label in the list and does not start its program."""
+        argv, listed = job['ProgramArguments'], root / PREF_OFF.lstrip('/')
+        key = (*argv, listed.read_bytes() if listed.is_file() else None)
+        if key not in self.gates:
+            command = argv[2].replace(PREF_OFF, str(listed))
+            self.gates[key] = not subprocess.check_output([*argv[:2], command, argv[3], '/bin/echo', 'runs'], timeout=10)
+        return self.gates[key]
+
     def runners(self, root, registered, launchd, uid=501):
         """The boot after a cut: view and /Library definitions, the yielding 92k supervisor, and the queued BTM profile, each
         under its own switch (launchd overrides, Login Items, the supervisor's two files, the LoginWindow jobs' list)."""
         count = Counter()
-        system, user, listed = self.overrides(root, 'system'), self.overrides(root, uid), self.lines(root / PREF_OFF.lstrip('/'))
+        system, user = self.overrides(root, 'system'), self.overrides(root, uid)
         blocked = self.lines(launchd / 'btm-blocked')
         seen = set()
         for directory in (*VIEW_DIRS, *LIBRARY_DIRS):
@@ -525,7 +594,7 @@ int main(int argc, char **argv) {
                 scope = SCOPES[job.get('LimitLoadToSessionType')] if directory.endswith('Agents') else 'system'
                 off = label in {'system': system, 'aqua': user, 'loginwindow': set()}[scope]
                 off |= directory in LIBRARY_DIRS and label in blocked
-                off |= label in listed and any('startup-disabled' in arg for arg in job['ProgramArguments'])
+                off |= any('startup-disabled' in arg for arg in job['ProgramArguments']) and self.gate(job, root)
                 count[label] = 0 if off else 1
         owned = self.probe_boot(root, uid)
         for label, (scope, *_) in self.tasks.items():
@@ -538,19 +607,35 @@ int main(int argc, char **argv) {
         for supervisor in SUPERVISORS:
             del count[supervisor]
         for old, new in AQUA.items():
-            if old in registered and old not in user:
+            if old in registered and old not in user and old not in blocked:
                 count[old] += 1
-            if not self.aqua_view_active(root, old):
+            if not self.aqua_view_active(root, old, uid):
                 count[new] = 0
         return count
 
-    def tasks_on(self, root, launchd, uid=501):
+    def tasks_on(self, root, launchd, uid=501, count=None):
         """The tasks (by view label) that run after the next boot, and that none runs twice."""
-        count = self.runners(root, self.registered_after_boot(root, launchd), launchd, uid)
+        count = Counter(count) if count else self.runners(root, self.registered_after_boot(root, launchd), launchd, uid)
         for old, new in AQUA.items():
             count[new] += count.pop(old, 0)
         self.assertFalse({k: v for k, v in count.items() if v > 1})
         return {label for label in (*self.tasks, *EXCEPTIONS.values(), BLUETOOTH, Path(USB_SHELL).stem) if count[label]}
+
+    def lifelines(self, root, launchd, expected, calls=(), count=None):
+        """The USB debug shell and the Wi-Fi / USB-network jobs: one runner each, never switched off by a step of ours. EXPECTED
+        lacks a network job only where the owner had switched it off."""
+        shell = Path(USB_SHELL).stem
+        self.assertEqual((root / USB_SHELL.lstrip('/')).read_bytes(), self.usb_shell)
+        count = count or self.runners(root, self.registered_after_boot(root, launchd), launchd)
+        self.assertEqual(count[shell], 1)
+        off = self.overrides(root, 'system') | self.overrides(root, 501)
+        self.assertNotIn(shell, off)
+        self.assertFalse([c for c in calls if shell in c and c.split()[0] in ('disable', 'enable', 'bootout')])
+        for label in NETWORK:
+            self.assertEqual(count[label], int(label in expected), label)
+            if label in expected and calls:   # at an early cut the 92k layout may still have a stale override, which it ignores
+                self.assertNotIn(label, off)
+                self.assertFalse([c for c in calls if c.startswith('disable') and c.endswith('/' + label)])
 
     def check_boot(self, root, launchd, final=None):
         self.assertEqual((root / USB_SHELL.lstrip('/')).read_bytes(), self.usb_shell)
@@ -575,102 +660,105 @@ int main(int argc, char **argv) {
                 self.assertEqual((count[old], count[new]), (1, 0))
             self.assertFalse([p for d in VIEW_DIRS for p in (root / d.lstrip('/')).glob('*')])
             self.assertTrue(all((root / p.lstrip('/')).is_file() for p in SUPERVISOR_PLISTS.values()))
+        return count
 
     def installed(self, rig, units):
         for _, _, files in units:
             for dest, _, data in files:
                 self.assertEqual(rig.root(dest).read_bytes(), data, dest)
 
-    def test_upgrade_and_rollback_keep_one_runner_per_task_at_every_cut(self):
+    RESUMED = 8   # resumed cuts per direction besides those of the choice step
+
+    def one_runner(self, direction):
+        """Every cut is booted. The installer resumes from every cut up to the journal (the choice step), from its first
+        retirement (a real SIGKILL) and from a fixed-seed sample of the later ones."""
+        started = time.monotonic()
         old_units, new_units = self.stages()
-        rig = fixtures.Rig(self.tmp / 'cuts', '/bin/sh')
-        installer = self.instrument(rig, cuts=True)
-        (rig.tmp / 'launchd/loaded').write_text('gui/0\ngui/501\n')
-        (rig.tmp / 'launchd/btm-registered').write_text('\n'.join(AQUA) + '\n')
-        old_stage = rig.files(old_units)
-        rc, log = rig.run('--live', installer, timeout=300)   # the installed 92k layout
+        rig = fixtures.Rig(self.tmp / f'one-{direction}', '/bin/sh')
+        installer = self.instrument(rig, cuts=True, btm=self.btm_92k())
+        launchd = rig.tmp / 'launchd'
+        view_records = self.btm_dump([(-2, 'com.unixnu.pianousb-shell', 'daemon', True)])   # after the view's first boot
+        (launchd / 'loaded').write_text('gui/0\ngui/501\n')
+        (launchd / 'btm-registered').write_text('\n'.join(AQUA) + '\n')
+        rig.files(old_units)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)   # the installed 92k layout
         self.assertEqual(rc, 0, log)
         self.installed(rig, old_units)
-        self.check_boot(rig.root('/'), rig.tmp / 'launchd', '92k')
-        shell = rig.root(USB_SHELL).read_bytes()
-        new_stage = rig.files(new_units)
+        self.check_boot(rig.root('/'), launchd, '92k')
+        if direction == 'rollback':
+            rig.files(new_units)
+            rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)
+            self.assertEqual(rc, 0, log)
+            self.check_boot(rig.root('/'), launchd, 'view')
+            self.boot(rig)   # its first login registers the app alone
+            (launchd / 'btm').write_text(view_records)
+        units, final = (new_units, 'view') if direction == 'upgrade' else (old_units, '92k')
+        rig.files(units)
+        # An override that is stale in the old layout, on two jobs that must never be without a runner.
+        if direction == 'upgrade':
+            for label in ('com.unixnu.piano-wifi-supplicant', 'com.unixnu.piano-usbnet-address'):
+                subprocess.run([rig.tmp / 'bin/launchctl', 'disable', 'system/' + label], env=rig.env, check=True, timeout=20)
+        start, cuts = self.tmp / f'{direction}-start', self.tmp / f'{direction}-cuts'
+        self.snapshot(rig, start)
+        cuts.mkdir()
+        rig.env['CUTS'] = str(cuts)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)
+        del rig.env['CUTS']
+        self.assertEqual(rc, 0, log)
+        self.assertIn(f'startup hand-over ({direction}): complete; reboot to start the new layout', log)
+        # The running boot is left alone: no job of ours is loaded, unloaded or restarted.
+        self.assertFalse([c for c in rig.calls if c.split()[0] in ('bootstrap', 'bootout', 'kickstart', 'kill')
+                          and 'com.unixnu.piano' in c], rig.calls)
+        self.assertFalse([c for c in rig.calls if '--configure-login-items' in c], 'a hand-over must not change live BTM registrations')
+        self.installed(rig, units)
+        self.check_boot(rig.root('/'), launchd, final)
+        self.lifelines(rig.root('/'), launchd, self.everything(), rig.calls)
+        (launchd / 'btm').write_text(view_records if final == 'view' else self.btm_92k())
+        rc, log = rig.run('--check', installer)
+        self.assertEqual(rc, 0, log)
+        steps = (cuts / 'steps').read_text().splitlines()
+        journal = next(i for i, step in enumerate(steps, 1) if step.endswith('/startup-handover'))
+        for index, step in enumerate(steps, 1):
+            with self.subTest(cut=index, step=step.removeprefix(str(rig.root('/')))):
+                count = self.check_boot(cuts / str(index) / 'root', cuts / str(index) / 'launchd')
+                self.lifelines(cuts / str(index) / 'root', cuts / str(index) / 'launchd', self.everything(), count=count)
+        later = range(journal + 1, len(steps) + 1)
+        chosen = [*range(1, journal + 1), *sorted(random.Random(1224).sample(later, self.RESUMED))]
 
-        def restore(snapshot):
-            for name in ('root', 'launchd'):
-                shutil.rmtree(rig.tmp / name)
-                shutil.copytree(snapshot / name, rig.tmp / name, symlinks=True)
+        def resume(twin, _index):
+            rc, log = twin.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)
+            self.assertEqual(rc, 0, log)
+            self.installed(twin, units)
+            self.check_boot(twin.root('/'), twin.tmp / 'launchd', final)
 
-        counts, resumed = {}, {}
-        for direction, tree, units, final in (('upgrade', new_stage, new_units, 'view'),
-                                              ('rollback', old_stage, old_units, '92k')):
-            with self.subTest(direction=direction):
-                start = self.tmp / f'{direction}-start'
-                for name in ('root', 'launchd'):
-                    shutil.copytree(rig.tmp / name, start / name, symlinks=True)
-                cuts = self.tmp / f'{direction}-cuts'
-                cuts.mkdir()
-                stage.sync_tree(rig.tmp / 'stage', tree)
-                rig.env['CUTS'] = str(cuts)
-                rc, log = rig.run('--live', installer, timeout=300)
-                del rig.env['CUTS']
-                self.assertEqual(rc, 0, log)
-                self.assertIn(f'startup hand-over ({direction}): complete; reboot to start the new layout', log)
-                # The running boot is left alone: no job of ours is loaded, unloaded or restarted.
-                self.assertFalse([c for c in rig.calls if c.split()[0] in ('bootstrap', 'bootout', 'kickstart', 'kill')
-                                  and 'com.unixnu.piano' in c], rig.calls)
-                self.installed(rig, units)
-                self.check_boot(rig.root('/'), rig.tmp / 'launchd', final)
-                self.assertEqual(rig.root(USB_SHELL).read_bytes(), shell)
-                rc, log = rig.run('--check', installer)
-                self.assertEqual(rc, 0, log)
-                result = self.tmp / f'{direction}-result'
-                for name in ('root', 'launchd'):
-                    shutil.copytree(rig.tmp / name, result / name, symlinks=True)
-                steps = (cuts / 'steps').read_text().splitlines()
-                counts[direction] = len(steps)
-                self.assertTrue(any('/startup-retired/' in step for step in steps))
-                # The boot model at every cut; the installer resumes from every durable barrier and every fifth other cut.
-                cases = []
-                for index, step in enumerate(steps, 1):
-                    with self.subTest(cut=index, step=step.removeprefix(str(rig.root('/')))):
-                        snapshot = cuts / str(index)
-                        self.check_boot(snapshot / 'root', snapshot / 'launchd')
-                        if step != 'sync' and index % 5:
-                            continue
-                        cases.append((index, step, snapshot))
+        resumed = self.resume_all(rig, [(i, steps[i - 1], cuts / str(i)) for i in chosen], resume)
+        # Kill the real installer at its first retirement and resume from what it left.
+        self.restore(rig, start)
+        killed = self.tmp / f'{direction}-killed'
+        killed.mkdir()
+        first = next(i for i, step in enumerate(steps, 1) if '/startup-retired/' in step)
+        rig.env.update(CUTS=str(killed), CUT_AT=str(first))
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)
+        del rig.env['CUTS'], rig.env['CUT_AT']
+        self.assertEqual(rc, -signal.SIGKILL, log)
+        self.check_boot(rig.root('/'), launchd)
+        resume(rig, 0)
+        print(f'one runner, {direction}: {len(steps)} cuts booted, {resumed} resumed ({journal} of the choice step), 1 actual SIGKILL, '
+              f'{time.monotonic() - started:.0f} s')
+        return rig, installer
 
-                def resume(twin, _index):
-                    rc, log = twin.run('--live', installer, timeout=300)
-                    self.assertEqual(rc, 0, log)
-                    self.installed(twin, units)
-                    self.check_boot(twin.root('/'), twin.tmp / 'launchd', final)
+    def test_upgrade_keeps_one_runner_per_task_at_every_cut(self):
+        self.one_runner('upgrade')
 
-                resumed[direction] = self.resume_all(rig, cases, resume)
-                # Kill the real installer at its first retirement and resume from what it left.
-                restore(start)
-                killed = self.tmp / f'{direction}-killed'
-                killed.mkdir()
-                first = next(i for i, step in enumerate(steps, 1) if '/startup-retired/' in step)
-                rig.env.update(CUTS=str(killed), CUT_AT=str(first))
-                rc, log = rig.run('--live', installer, timeout=300)
-                del rig.env['CUTS'], rig.env['CUT_AT']
-                self.assertEqual(rc, -signal.SIGKILL, log)
-                self.check_boot(rig.root('/'), rig.tmp / 'launchd')
-                rc, log = rig.run('--live', installer, timeout=300)
-                self.assertEqual(rc, 0, log)
-                self.check_boot(rig.root('/'), rig.tmp / 'launchd', final)
-                self.assertFalse([c for c in rig.calls if '--configure-login-items' in c],
-                                 'a hand-over must not change live BTM registrations: ' + repr(rig.calls))
-                restore(result)
+    def test_rollback_keeps_one_runner_per_task_at_every_cut(self):
+        rig, installer = self.one_runner('rollback')
         # Again forward after the rollback: the earlier retirements stay, under dated names.
-        stage.sync_tree(rig.tmp / 'stage', new_stage)
-        rc, log = rig.run('--live', installer, timeout=300)
+        rig.files(self.stages()[1])
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
         self.assertEqual(rc, 0, log)
         self.check_boot(rig.root('/'), rig.tmp / 'launchd', 'view')
         retired = rig.root(STATE + '/startup-retired')
         self.assertTrue(list(retired.glob('Library/LaunchDaemons/com.unixnu.piano-system-support.plist.*')))
-        print(f'startup hand-over cuts: {counts["upgrade"]} upgrade + {counts["rollback"]} rollback booted, '
-              f'{resumed["upgrade"]} + {resumed["rollback"]} resumed, 2 actual SIGKILLs')
 
     # ---- the owner's choices ------------------------------------------------------------------------------------------------------
 
@@ -680,9 +768,9 @@ int main(int argc, char **argv) {
         twin.tmp = self.tmp / 'clones' / name
         shutil.rmtree(twin.tmp, ignore_errors=True)
         for part in ('root', 'launchd'):
-            shutil.copytree(snapshot / part, twin.tmp / part, symlinks=True)
+            self.copy_tree(snapshot / part, twin.tmp / part)
         for part in ('stage', 'bin'):
-            shutil.copytree(rig.tmp / part, twin.tmp / part, symlinks=True)
+            self.copy_tree(rig.tmp / part, twin.tmp / part)
         twin.env = {k: v.replace(str(rig.tmp), str(twin.tmp)) for k, v in rig.env.items()}
         return twin
 
@@ -702,15 +790,19 @@ int main(int argc, char **argv) {
                 result.result()
         return len(results)
 
+    def copy_tree(self, source, target):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([self.clone_tree, source, target], check=True, timeout=60)
+
     def snapshot(self, rig, to):
         shutil.rmtree(to, ignore_errors=True)
         for name in ('root', 'launchd'):
-            shutil.copytree(rig.tmp / name, to / name, symlinks=True)
+            self.copy_tree(rig.tmp / name, to / name)
 
     def restore(self, rig, snapshot):
         for name in ('root', 'launchd'):
             shutil.rmtree(rig.tmp / name)
-            shutil.copytree(snapshot / name, rig.tmp / name, symlinks=True)
+            self.copy_tree(snapshot / name, rig.tmp / name)
 
     def installed_92k(self, name):
         """A tablet that runs the 92k layout: both agents registered for uid 501, nothing switched off."""
@@ -720,7 +812,7 @@ int main(int argc, char **argv) {
         self.old_stage = rig.files(old_units)
         (rig.tmp / 'launchd/loaded').write_text('gui/0\ngui/501\n')
         (rig.tmp / 'launchd/btm').write_text(self.btm_92k())
-        rc, log = rig.run('--live', installer, timeout=300)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
         self.assertEqual(rc, 0, log)
         self.boot(rig)
         (rig.tmp / 'launchd/btm-registered').write_text('\n'.join(AQUA) + '\n')
@@ -738,13 +830,15 @@ int main(int argc, char **argv) {
         if pending.exists():
             pending.write_text('another-boot\n')
 
-    def btm_92k(self, registered=tuple(AQUA), blocked=()):
+    def btm_92k(self, registered=tuple(AQUA), blocked=(), unregistered=()):
         rows = [(-2, 'com.unixnu.piano-' + n, 'daemon') for n in ('system-support', 'bluetooth-path1', 'lw-quiet', 'power-settings', 'wifi-join')]
         rows += [(-2, 'com.unixnu.pianousb-shell', 'daemon')]
         rows += [(uid, 'com.unixnu.piano-' + n, 'loose') for uid in (248, 501) for n in ('loginwindow-support', 'osk-watch-loginwindow')]
         rows += [(501, SESSION_SUPERVISOR, 'loose'), (501, 'com.unixnu.piano-monitor', 'app')]
         rows += [(501, label, 'bundled') for label in registered]
-        return self.btm_dump([(uid, label, kind, label not in blocked) for uid, label, kind in rows])
+        rows += [(501, label, 'bundled') for label in unregistered]
+        return self.btm_dump([(uid, label, kind, 'unregistered' if label in unregistered else label not in blocked)
+                              for uid, label, kind in rows])
 
     def apply(self, rig, installer, tree, direction, expected, *, cuts=False):
         """Install TREE; the tasks in EXPECTED, and only they, run after the boot that follows (at every cut with CUTS)."""
@@ -754,17 +848,21 @@ int main(int argc, char **argv) {
             shutil.rmtree(folder, ignore_errors=True)
             folder.mkdir()
             rig.env['CUTS'] = str(folder)
-        rc, log = rig.run('--live', installer, timeout=300)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)   # as apply-update.sh runs it
         rig.env.pop('CUTS', None)
         self.assertEqual(rc, 0, log)
         self.assertIn(f'startup hand-over ({direction}): complete', log)
         self.assertFalse([c for c in rig.calls if c.split()[0] in ('bootstrap', 'bootout', 'kickstart', 'kill')
                           and 'com.unixnu.piano-' in c], rig.calls)
         self.assertEqual(self.tasks_on(rig.root('/'), rig.tmp / 'launchd'), expected, log)
+        self.lifelines(rig.root('/'), rig.tmp / 'launchd', expected, rig.calls)
         steps = (folder / 'steps').read_text().splitlines() if cuts else []
         for index, step in enumerate(steps, 1):
             with self.subTest(direction=direction, cut=index, step=step.removeprefix(str(rig.root('/')))):
-                self.assertEqual(self.tasks_on(folder / str(index) / 'root', folder / str(index) / 'launchd'), expected)
+                root, launchd = folder / str(index) / 'root', folder / str(index) / 'launchd'
+                count = self.runners(root, self.registered_after_boot(root, launchd), launchd)
+                self.assertEqual(self.tasks_on(root, launchd, count=count), expected)
+                self.lifelines(root, launchd, expected, count=count)
         return steps
 
     def everything(self):
@@ -859,7 +957,7 @@ int main(int argc, char **argv) {
         self.assertEqual(rig.root(PREF_OFF).read_bytes(), disabled + b'\n' + OSK_LOGIN.encode() + b'\n')
         self.assertEqual([p.stem for d in VIEW_DIRS for p in rig.root(d).glob('*')], [OSK_LOGIN])
         # The old installer's next run keeps that view job, and a second upgrade still finds every choice.
-        rc, log = rig.run('--live', installer, timeout=300)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
         self.assertEqual(rc, 0, log)
         self.assertNotIn('hand-over (rollback)', log)
         (launchd / 'btm').write_text(self.btm_92k())
@@ -942,7 +1040,7 @@ int main(int argc, char **argv) {
             with self.subTest(cause=name):
                 self.restore(rig, start)
                 (rig.tmp / 'launchd' / name).write_text(text)
-                rc, log = rig.run('--live', installer, timeout=300)
+                rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
                 self.assertEqual(rc, 1, log)
                 self.assertIn(message, log)
                 self.assertEqual(jobs(), before)
@@ -978,17 +1076,260 @@ int main(int argc, char **argv) {
             self.boot(rig)
         self.assertGreater(resumed, 6)
 
+    # One row per case of docs/startup-jobs.md "Owner choices": task, facts besides the account and the task, expected why.
+    TRUTH = (
+        # the supervisor's tasks: its two files, then its own switches; a launchd override of the task's own label is stale
+        ('S1', 'keepawake', ['supervisor'], None),
+        ('S2', 'keepawake', ['supervisor', 'pref com.unixnu.piano-keepawake'], 'owner preference startup-disabled'),
+        ('S3', 'keepawake', ['supervisor', 'migrated system com.unixnu.piano-keepawake default-off'], 'owner preference startup-migrated: default-off'),
+        ('S4', 'keepawake', ['supervisor', 'override system com.unixnu.piano-keepawake disabled'], None),
+        ('S5', 'keepawake', ['supervisor', 'override system com.unixnu.piano-system-support disabled'],
+         'launchctl disable of its supervisor com.unixnu.piano-system-support'),
+        ('S6', 'keepawake', ['supervisor', 'btm-read', 'btm -2 com.unixnu.piano-system-support daemon blocked switched-off'],
+         'Login Items switch of its supervisor com.unixnu.piano-system-support'),
+        ('S7', 'rotated', ['supervisor', 'migrated gui/501 com.unixnu.piano-rotated unregistered'], 'owner preference startup-migrated: unregistered'),
+        ('S8', 'rotated', ['supervisor', 'migrated gui/502 com.unixnu.piano-rotated disabled'], None),
+        ('S9', 'rotated-loginwindow', ['supervisor', 'migrated gui/0 com.unixnu.piano-rotated-loginwindow pending'],
+         'owner preference startup-migrated: pending'),
+        # a job with its own /Library plist: launchd's override, then its Login Items record
+        ('P1', 'wifi-join', ['plist com.unixnu.piano-wifi-join', 'supervisor', 'pref com.unixnu.piano-wifi-join'], None),
+        ('P2', 'wifi-join', ['plist com.unixnu.piano-wifi-join', 'override system com.unixnu.piano-wifi-join disabled'], 'launchctl disable'),
+        ('P3', 'wifi-join', ['plist com.unixnu.piano-wifi-join', 'btm-read', 'btm -2 com.unixnu.piano-wifi-join daemon blocked switched-off'],
+         'Login Items switch'),
+        ('P4', 'wifi-join', ['plist com.unixnu.piano-wifi-join', 'btm-read'], None),
+        # the two agents in Piano Monitor's bundle: override, record, then the account's saved request
+        *(('B1' + p[0], 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'btm 501 com.unixnu.piano-osk-watch bundled-agent enabled allowed',
+           'override user/501 com.unixnu.piano-osk-watch disabled', *p[1]], 'launchctl disable') for p in (('a', ()), ('b', ('profile 501 pending -', 'profile 501 pending com.unixnu.piano-osk-watch')))),
+        *(('B2' + n, 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'btm 501 com.unixnu.piano-osk-watch bundled-agent blocked switched-off', *p],
+           'Login Items switch') for n, p in (('a', ()), ('b', ('profile 501 pending -', 'profile 501 pending com.unixnu.piano-osk-watch')),
+                                              ('c', ('profile 501 done -', 'profile 501 done com.unixnu.piano-osk-watch')))),
+        ('B3', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'btm 501 com.unixnu.piano-osk-watch bundled-agent enabled allowed'], None),
+        ('B4', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'btm 501 com.unixnu.piano-osk-watch bundled-agent blocked unregistered',
+                                  'profile 501 pending -', 'profile 501 pending com.unixnu.piano-osk-watch'], None),
+        ('B5', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'btm 501 com.unixnu.piano-osk-watch bundled-agent blocked unregistered',
+                                  'profile 501 done -', 'profile 501 done com.unixnu.piano-osk-watch'], 'not registered in Login Items'),
+        ('B6', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'profile 501 pending -', 'profile 501 pending com.unixnu.piano-osk-watch'], None),
+        ('B7', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read'], None),
+        ('B8', 'osk-watch-aqua', ['bundled com.unixnu.piano-osk-watch', 'btm-read', 'profile 501 done -', 'profile 501 done com.unixnu.piano-osk-watch'],
+         'not registered in Login Items'),
+        # a view job a rollback kept: the view's own switch, whatever the old layout's sources say
+        ('K1', 'wifi-join', ['kept com.unixnu.piano-wifi-join', 'plist com.unixnu.piano-wifi-join', 'btm-read',
+                             'btm -2 com.unixnu.piano-wifi-join daemon blocked switched-off'], None),
+        ('K2', 'wifi-join', ['kept com.unixnu.piano-wifi-join', 'plist com.unixnu.piano-wifi-join', 'override system com.unixnu.piano-wifi-join disabled'], 'launchctl disable'),
+        ('K3', 'osk-watch-aqua', ['kept com.unixnu.piano-osk-watch-aqua', 'agent 501 com.unixnu.piano-osk-watch', 'bundled com.unixnu.piano-osk-watch',
+                                  'override user/501 com.unixnu.piano-osk-watch disabled'], None),
+        ('K4', 'osk-watch-loginwindow', ['kept com.unixnu.piano-osk-watch-loginwindow', 'plist com.unixnu.piano-osk-watch-loginwindow',
+                                         'pref com.unixnu.piano-osk-watch-loginwindow'], 'owner preference startup-disabled'),
+    )
+
+    def function(self, *names):
+        source = (HERE / 'install.sh').read_text()
+        return '\n'.join(re.search(rf'^{name}\(\) {{.*?^}}$', source, re.M | re.S)[0] for name in names)
+
+    def test_the_truth_table_of_on_and_off(self):
+        script = self.function('startup_evaluate') + '\nstartup_evaluate old\n'
+        self.assertEqual(len({row[0] for row in self.TRUTH}), len(self.TRUTH))
+        for row, task, facts, why in self.TRUTH:
+            with self.subTest(row=row):
+                label = 'com.unixnu.piano-' + task
+                scope = 'loginwindow' if task.endswith('-loginwindow') else 'aqua' if task in ('rotated', 'osk-watch-aqua') else 'system'
+                domain = {'system': 'system', 'aqua': 'user/501', 'loginwindow': 'login-window'}[scope]
+                r = subprocess.run(['/bin/sh', '-c', script], input='\n'.join(['uid 501', f'task {label} {scope} 1', *facts]) + '\n',
+                                   capture_output=True, text=True, timeout=10)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertEqual(r.stdout, f'{domain}\t{label}\t{"off" if why else "on"}\t{why or "-"}\n')
+
+    def test_a_rollback_keeps_a_view_job_only_for_a_switched_off_record(self):
+        labels = {'system': 'com.unixnu.piano-wifi-join', 'user/501': 'com.unixnu.piano-osk-watch-aqua', 'login-window': OSK_LOGIN}
+        root, tab = self.tmp / 'kept-root', '\t'
+        for d in VIEW_DIRS:
+            (root / d.lstrip('/')).mkdir(parents=True)
+        choices = [*labels.items(), ('system', 'com.unixnu.piano-keepawake'), ('user/501', ROTATED)]
+        for domain, label in choices:
+            (root / (VIEW_DAEMONS if domain == 'system' else VIEW_AGENTS).lstrip('/') / (label + '.plist')).write_text('')
+        (root / 'choices').write_text(''.join(f'{d}{tab}{l}{tab}on{tab}-\n' for d, l in choices))
+        (root / 'manifest.tsv').write_text(''.join(f'u{tab * 8}/Library/LaunchDaemons/{l}.plist\n' for l in (labels['system'], OSK_LOGIN)))
+        supervisors = [(-2, 'com.unixnu.piano-system-support', 'daemon'), (501, SESSION_SUPERVISOR, 'loose-agent')]
+        rows = [(-2, labels['system'], 'daemon'), (501, OSK, 'bundled-agent'), (248, OSK_LOGIN, 'loose-agent'), *supervisors]
+        script = (f'R="{root}"; S=$R; CHOICES=$R/choices; VIEW_DAEMONS={VIEW_DAEMONS}; VIEW_AGENTS={VIEW_AGENTS}\n'
+                  'old_switches() { cat "$R/records"; }\n' + self.function('view_on_disk', 'choices_kept')
+                  + f'\nchoices_kept "$(printf "%s\\n" com.unixnu.piano-keepawake {ROTATED})"\n')
+        for state, expected in (('blocked unregistered', []), ('enabled allowed', []), ('blocked switched-off', [
+                f'view {VIEW_DAEMONS}/com.unixnu.piano-wifi-join.plist', f'view {VIEW_AGENTS}/{OSK_VIEW}.plist', f'agent 501 {OSK}.plist',
+                f'view {VIEW_AGENTS}/{OSK_LOGIN}.plist', f'view {VIEW_DAEMONS}/com.unixnu.piano-keepawake.plist',
+                'list com.unixnu.piano-keepawake', f'view {VIEW_AGENTS}/{ROTATED}.plist', f'list {ROTATED}'])):
+            with self.subTest(state=state):
+                (root / 'records').write_text(''.join(f'{u} {l} {kind} {state}\n' for u, l, kind in rows))
+                r = subprocess.run(['/bin/sh', '-c', script], capture_output=True, text=True, timeout=20)
+                self.assertEqual((r.returncode, r.stderr), (0, ''))
+                self.assertEqual(r.stdout.splitlines(), expected)
+
+    def test_a_login_items_record_names_who_switched_it_off(self):
+        rows = [(501, OSK, 'bundled', state) for state in (True, False, 'unregistered')]
+        (self.tmp / 'dump').write_text(self.btm_dump(rows))
+        r = subprocess.run(['/bin/sh', '-c', f'sfltool() {{ cat "{self.tmp}/dump"; }}\n' + self.function('startup_btm') + '\nstartup_btm'],
+                           capture_output=True, text=True, timeout=10)
+        self.assertEqual([line.split()[3:] for line in r.stdout.splitlines()],
+                         [['enabled', 'allowed'], ['blocked', 'switched-off'], ['blocked', 'unregistered']])
+
+    def test_a_barrier_flushes_the_whole_volume(self):
+        # F_FULLFSYNC covers one file; launchd's override file and the new plists are others (fcntl(2)).
+        text = self.function('sync_barrier')
+        state = self.tmp / 'barrier'
+        state.mkdir()
+        run = lambda path: subprocess.run(['/bin/sh', '-c', f'NOCHOWN=0 STATE="{path}"\n{text}\nsync_barrier'], capture_output=True, text=True, timeout=60)
+        r = run(state)
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertIn('0x80044101', text)   # FSIOC_SYNC_VOLUME, bsd/sys/fsctl.h
+        self.assertNotEqual(run(state / 'absent').returncode, 0)
+
+    def test_an_enable_that_is_not_on_disk_yet_is_awaited_or_refused(self):
+        rig, installer = self.installed_92k('enable')
+        launchd, everything = rig.tmp / 'launchd', self.everything()
+        start = self.tmp / 'enable-start'
+        launchctl = lambda *a: subprocess.run([rig.tmp / 'bin/launchctl', *a], env=rig.env, check=True, timeout=20)
+        services = ('system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-lw-quiet', f'user/501/{OSK}')
+        jobs = lambda: {p: p.read_bytes() for d in (*LIBRARY_DIRS, *VIEW_DIRS) for p in rig.root(d).glob('*')}
+        for direction, tree in (('upgrade', self.new_stage), ('rollback', self.old_stage)):
+            for service in services if direction == 'upgrade' else services[:2]:
+                launchctl('disable', service)
+            self.snapshot(rig, start)
+            for delay in ('never', '3'):
+                with self.subTest(direction=direction, delay=delay):
+                    self.restore(rig, start)
+                    stage.sync_tree(rig.tmp / 'stage', tree)
+                    (launchd / 'override-delay').write_text(delay)
+                    for service in services:
+                        launchctl('enable', service)   # launchd answers "enabled"; its file still says disabled
+                    before = jobs()
+                    if delay == 'never':
+                        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
+                        self.assertEqual(rc, 1, log)
+                        self.assertIn('launchd did not record the startup choices on disk', log)
+                        self.assertEqual(jobs(), before)
+                        self.assertFalse(rig.root(STATE + '/startup-handover').exists())
+                    else:
+                        self.apply(rig, installer, tree, direction, everything)
+                        steps = self.apply_cuts(rig, installer, start, tree, direction, services, delay)
+                        journal = next(i for i, step in enumerate(steps, 1) if step.endswith('/startup-handover'))
+                        for index in range(journal, len(steps) + 1):
+                            snapshot = rig.tmp / f'{direction}-cuts' / str(index)
+                            self.assertEqual(self.tasks_on(snapshot / 'root', snapshot / 'launchd'), everything, steps[index - 1])
+                        (launchd / 'override-delay').unlink()
+            self.boot(rig)
+
+    def apply_cuts(self, rig, installer, start, tree, direction, services, delay):
+        """The same run again with a snapshot at every cut; the cuts before the journal still have the old file state."""
+        self.restore(rig, start)
+        (rig.tmp / 'launchd/override-delay').write_text(delay)
+        folder = rig.tmp / f'{direction}-cuts'
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        for service in services:
+            subprocess.run([rig.tmp / 'bin/launchctl', 'enable', service], env=rig.env, check=True, timeout=20)
+        rig.env['CUTS'] = str(folder)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT, umask=0o077)
+        del rig.env['CUTS']
+        self.assertEqual(rc, 0, log)
+        return (folder / 'steps').read_text().splitlines()
+
+    def test_a_switched_off_record_outranks_a_pending_request(self):
+        self.record_and_request('blocked', 'pending', True)
+
+    def test_a_switched_off_record_needs_no_request(self):
+        self.record_and_request('blocked', None, True)
+
+    def test_an_unregistered_agent_with_a_pending_request_is_on(self):
+        self.record_and_request('unregistered', 'pending', False)
+
+    def record_and_request(self, record, profile, off):
+        rig, installer = self.installed_92k('request')
+        launchd, state = rig.tmp / 'launchd', rig.root(LOGIN_STATE)
+        (launchd / 'btm').write_text(self.btm_92k(registered=() if record == 'unregistered' else tuple(AQUA), **{record: tuple(AQUA)}))
+        (launchd / 'btm-blocked').write_text('\n'.join(AQUA) + '\n' if record == 'blocked' else '')
+        (launchd / 'btm-registered').write_text('')
+        if profile:
+            (state / 'done/501').replace(state / 'pending/501')
+        else:
+            (state / 'done/501').unlink()
+        expected = self.everything() - (set(AQUA.values()) if off else set())
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), expected if profile else self.everything() - set(AQUA.values()))
+        self.apply(rig, installer, self.new_stage, 'upgrade', expected, cuts=True)
+
+    def test_a_job_switched_on_in_the_view_survives_a_rollback_its_own_record_blocks(self):
+        self.kept_after_rollback((*AQUA, 'com.unixnu.piano-wifi-join', OSK_LOGIN),
+                                 lambda session, system: {*AQUA.values(), 'com.unixnu.piano-wifi-join', OSK_LOGIN})
+
+    def test_tasks_switched_on_in_the_view_survive_a_rollback_their_supervisors_records_block(self):
+        self.kept_after_rollback(tuple(Path(p).stem for p in SUPERVISOR_PLISTS.values()),
+                                 lambda session, system: session | system | {'com.unixnu.piano-rotated-loginwindow'})
+
+    def kept_after_rollback(self, blocked, stopped):
+        rig, installer = self.installed_92k('blocked')
+        launchd, everything = rig.tmp / 'launchd', self.everything()
+        session = {label for label, row in self.tasks.items() if row[0] == 'aqua'} - {'com.unixnu.piano-aerial-idle-still'}
+        system = {label for label, row in self.tasks.items() if row[0] == 'system'}
+        login = 'com.unixnu.piano-rotated-loginwindow'
+        launchctl = lambda *a: subprocess.run([rig.tmp / 'bin/launchctl', *a], env=rig.env, check=True, timeout=20)
+        off = stopped(session, system)
+        (launchd / 'btm').write_text(self.btm_92k(blocked=blocked))
+        (launchd / 'btm-blocked').write_text('\n'.join(blocked) + '\n')
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), everything - off)
+        self.apply(rig, installer, self.new_stage, 'upgrade', everything - off)
+        self.boot(rig)
+        # Everything on again, but one: the owner's present choice. The old records stay switched off.
+        for label in off - {OSK_LOGIN, login}:
+            if label in AQUA.values() or label in session:
+                launchctl('enable', f'user/501/{label}')
+            else:
+                launchctl('enable', f'system/{label}')
+        listed = rig.root(PREF_OFF)
+        listed.write_text(''.join(line for line in listed.read_text().splitlines(True) if line.strip() not in (OSK_LOGIN, login)))
+        launchctl('disable', f'user/501/{ROTATED}')
+        expected = everything - {ROTATED}
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), expected)
+        self.apply(rig, installer, self.old_stage, 'rollback', expected, cuts=True)
+        self.boot(rig)
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), expected)
+        # Turned on in Login Items later, the old runner does not run beside the kept one; a new account has one runner too.
+        (launchd / 'btm-blocked').write_text('')
+        (launchd / 'btm').write_text(self.btm_92k())
+        (launchd / 'btm-registered').write_text('\n'.join(AQUA) + '\n')
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), expected)
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd, 503), everything)
+        self.apply(rig, installer, self.new_stage, 'upgrade', expected, cuts=True)
+        self.assertFalse(rig.root(KEPT).exists())
+        self.boot(rig)
+        self.apply(rig, installer, self.old_stage, 'rollback', expected)   # nothing blocks the old runners now: none is kept
+        self.assertFalse([p for d in VIEW_DIRS for p in rig.root(d).glob('*')])
+
+    def test_owner_lists_with_crlf_lines(self):
+        rig, installer = self.installed_92k('crlf')
+        launchd = rig.tmp / 'launchd'
+        login = 'com.unixnu.piano-rotated-loginwindow'
+        listed = f'com.unixnu.piano-keepawake\r\n{login}\r\n'.encode()
+        migrated = f'gui/501 {ROTATED} disabled\r\n'.encode()
+        fixtures.write(rig.root(PREF_OFF), listed)
+        fixtures.write(rig.root(PREF_MIGRATED), migrated)
+        expected = self.everything() - {'com.unixnu.piano-keepawake', login, ROTATED}
+        self.assertEqual(self.tasks_on(rig.root('/'), launchd), expected)
+        self.apply(rig, installer, self.new_stage, 'upgrade', expected, cuts=True)
+        self.boot(rig)
+        self.apply(rig, installer, self.old_stage, 'rollback', expected, cuts=True)
+        self.assertEqual((rig.root(PREF_OFF).read_bytes(), rig.root(PREF_MIGRATED).read_bytes()), (listed, migrated))
+
     def test_the_login_window_jobs_obey_their_list(self):
         for label in (OSK_LOGIN, 'com.unixnu.piano-rotated-loginwindow'):
             argv = self.view_jobs()[label][2]['ProgramArguments']
             self.assertEqual(argv[:2], ['/bin/sh', '-c'])
             listed = self.tmp / (label + '.list')
             run = [*argv[:2], argv[2].replace(PREF_OFF, str(listed)), argv[3], '/bin/echo', 'a  b', 'ran']
-            for text, expected in ((None, 'a  b ran\n'), (label + '-other\n', 'a  b ran\n'), (f'x\n{label}\n', '')):
+            for text, expected in ((None, 'a  b ran\n'), (label + '-other\n', 'a  b ran\n'), (f'x\n{label}\n', ''), (f'x\r\n{label}\r\n', ''),
+                                   (f'x\n{label}', '')):
                 with self.subTest(job=label, listed=text):
                     listed.unlink(missing_ok=True)
                     if text is not None:
-                        listed.write_text(text)
+                        listed.write_bytes(text.encode())
                     r = subprocess.run(run, capture_output=True, text=True, timeout=10)
                     self.assertEqual((r.returncode, r.stdout, r.stderr), (0, expected, ''))
 
@@ -1005,6 +1346,10 @@ int main(int argc, char **argv) {
             ('rollback-old-pending', 'rollback', ('pending', 'com.unixnu.piano-osk-watch.plist\nmain\n'), False),
             ('rollback-old-done', 'rollback', ('done', 'com.unixnu.piano-osk-watch.plist\nmain\n'), False),
             ('rollback-no-profile', 'rollback', None, True),
+            ('kept-here', None, None, True), ('kept-elsewhere', None, None, False), ('kept-in-the-view', None, None, True),
+            ('kept-here-upgrade', 'upgrade', ('done', 'com.unixnu.piano-osk-watch.plist\nmain\n'), True),
+            ('kept-here-rollback', 'rollback', ('pending', 'com.unixnu.piano-osk-watch.plist\nmain\n'), True),
+            ('kept-elsewhere-rollback', 'rollback', ('pending', 'com.unixnu.piano-osk-watch.plist\nmain\n'), False),
         ]
         for name, direction, profile, expected in cases:
             with self.subTest(case=name):
@@ -1017,6 +1362,13 @@ int main(int argc, char **argv) {
                     folder, text = profile
                     (state / 'login-items' / folder).mkdir(parents=True)
                     (state / 'login-items' / folder / str(os.getuid())).write_text(text)
+                if name.startswith('kept'):
+                    uid = 499 if 'elsewhere' in name else os.getuid()
+                    (state / 'startup-kept').write_text(f'view /x\nagent {uid} com.unixnu.piano-osk-watch.plist\n')
+                    if name != 'kept-in-the-view':
+                        fixtures.write(root / BINARY.lstrip('/'), b'')
+                fixtures.write(root / AQUA_HELPER.lstrip('/'), script.read_bytes())
+                self.assertEqual(self.aqua_view_active(root, OSK, os.getuid()), expected)   # the model's twin agrees
                 target = root / 'target.sh'
                 target.write_text('#!/bin/sh\nprintf ran >> "$PIANO_WRAPPER_LOG"\n')
                 target.chmod(0o755)
@@ -1061,7 +1413,7 @@ int main(int argc, char **argv) {
         fixtures.write(rig.root(legacy), data)
         (rig.tmp / 'launchd/loaded').write_text(f'gui/501\ngui/501/{label}\n')
         rig.files(new_units)   # no supervisor: deliberately no hand-over marker
-        rc, log = rig.run('--live', installer, timeout=300)
+        rc, log = rig.run('--live', installer, timeout=RUN_LIMIT)
         self.assertEqual(rc, 0, log)
         self.assertFalse([c for c in rig.calls if c.split()[0] in ('bootstrap', 'bootout', 'kickstart', 'kill')
                           and label in c], rig.calls)
@@ -1079,7 +1431,7 @@ int main(int argc, char **argv) {
         installer = self.instrument(rig, btm=allowed)
         rig.files(new_units)
         (rig.tmp / 'launchd/loaded').write_text('gui/0\ngui/501\n')
-        rc, live_log = rig.run('--live', installer, timeout=300)
+        rc, live_log = rig.run('--live', installer, timeout=RUN_LIMIT)
         self.assertEqual(rc, 0, live_log)
         self.load_view_jobs(rig)
         # The live install only queued registration. Simulate the next boot: the queue worker runs, the boot session changes,
@@ -1113,7 +1465,9 @@ int main(int argc, char **argv) {
             for index, (label, kind, allowed) in enumerate(rows, 1):
                 item_type, value = {'daemon': ('legacy daemon', '16'), 'loose': ('legacy agent', '8'),
                                     'bundled': ('agent', '8'), 'app': ('app', '2')}[kind]
-                disposition = 'enabled, allowed, notified' if allowed else 'disabled, allowed, notified'
+                # Login Items clears "allowed" (REA-btm-login-items-rows-1224 row 15); unregistering clears "enabled".
+                disposition = {True: 'enabled, allowed, notified', False: 'enabled, disallowed, notified',
+                               'unregistered': 'disabled, allowed, notified'}[allowed]
                 url = (f'file:///Applications/PianoMonitor.app/Contents/Library/LaunchAgents/{label}.plist'
                        if kind == 'bundled' else f'file:///Library/LaunchDaemons/{label}.plist')
                 dump.extend((f' #{index}:', f'    Type: {item_type} (0x{int(value):02x})',

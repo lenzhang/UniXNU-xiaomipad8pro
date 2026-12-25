@@ -15,7 +15,7 @@
 	<array>
 		<string>/bin/sh</string>
 		<string>-c</string>
-		<string>/usr/bin/grep -qxF com.unixnu.piano-rotated-loginwindow /Library/Preferences/com.unixnu.piano.startup-disabled 2&gt;/dev/null || exec "$@"</string>
+		<string>/usr/bin/tr -d '\r' 2&gt;/dev/null &lt; /Library/Preferences/com.unixnu.piano.startup-disabled | /usr/bin/grep -qxF com.unixnu.piano-rotated-loginwindow || exec "$@"</string>
 		<string>piano-startup-gate</string>
 		<string>/usr/local/libexec/piano-rotated</string>
 	</array>

@@ -65,8 +65,8 @@ def helper(path, job):
     args = argv[1:]
     if program == '/bin/sh':
         # A login window job looks for its label in the owner's list first, then execs its command (docs/startup-jobs.md).
-        gate = (f'/usr/bin/grep -qxF {job["Label"]} /Library/Preferences/com.unixnu.piano.startup-disabled '
-                '2>/dev/null || exec "$@"')
+        gate = ("/usr/bin/tr -d '\\r' 2>/dev/null < /Library/Preferences/com.unixnu.piano.startup-disabled | "
+                f'/usr/bin/grep -qxF {job["Label"]} || exec "$@"')
         if argv[1:4] == ['-c', gate, 'piano-startup-gate']:
             args = argv[4:]
         elif argv[:3] == BTM_WRAPPER:
