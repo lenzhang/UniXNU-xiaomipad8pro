@@ -2,7 +2,7 @@ diff --git a/crates/metal2vulkan-air/src/canon/merged_loads.rs b/crates/metal2vu
 new file mode 100644
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/merged_loads.rs
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,647 @@
 +//! Loads that LLVM merged out of alternatives of different widths.
 +//!
 +//! A shader that reads a value as a `float4` or as a `half4`, chosen by a function constant,
@@ -21,16 +21,20 @@ new file mode 100644
 +//! itself by its uses, not counting the ones left of the other sides, whose values nothing uses:
 +//! none reads the vector's last bytes (each is an `extractelement` at a constant lane, a
 +//! `shufflevector` whose other operand gives no lane, or a `bitcast` of the whole vector to other
-+//! lanes that are used in these ways), and some leading lanes are read as lanes of another width,
-+//! by a `bitcast` before or after they are taken. Where the address's own arithmetic does not show
-+//! the alignment such a load states, the pass drops the bytes no use reads, down to one lane of
-+//! the type they are read as, and states the alignment the arithmetic shows. The arithmetic starts
-+//! from a parameter or a global, whose alignment is as stated; an address with any other origin (a
++//! lanes that are used in these ways). Where the address's own arithmetic does not show the
++//! alignment such a load states, the pass drops the bytes no use reads, down to one lane of the
++//! type they are read as, and states the alignment the arithmetic shows. The arithmetic starts from
++//! a parameter or a global, whose alignment is as stated; an address with any other origin (a
 +//! pointer loaded from memory, chosen, or returned by a call) shows none.
 +//!
++//! The source may also load the vector itself and use some lanes of it, from an address Metal
++//! requires to be aligned as stated. Reading fewer bytes from the words they lie in is right for
++//! that too and costs nothing. Reading them from an address of no known word costs a shift, so
++//! there the merge must show: leading lanes are read as lanes of another width, by a `bitcast`
++//! before or after they are taken. A `half` that shares a `half4`'s load stays unseen.
++//!
 +//! Every other load keeps its form. The wide side of a merged one is the vector the shader's source
-+//! loads, which Metal requires to be aligned as stated; so is a vector read whole in two halves
-+//! of another width (`short8` as two `short4`).
++//! loads; so is a vector read whole in two halves of another width (`short8` as two `short4`).
 +
 +use std::collections::BTreeMap;
 +
@@ -263,23 +267,22 @@ new file mode 100644
 +        if align.bytes() < bytes || align.bytes() <= 4 || !matches!(lane, 1 | 2 | 4 | 8) {
 +            continue;
 +        }
-+        let shown = 1u64 << address(body, parts, layouts, ptr, DEPTH).min(STATED);
-+        if shown >= align.bytes() {
++        let shown = |origin| 1u64 << address(body, parts, layouts, ptr, origin, DEPTH).min(STATED);
++        let stated = align.bytes();
++        let Some(align) = Align::from_bytes(shown(0)).filter(|a| a.bytes() < stated) else {
 +            continue;
-+        }
++        };
 +        if uses.is_none() {
 +            *uses = Some(uses_of(body, parts, m, held)?);
 +        }
 +        let Some(uses) = uses.as_ref() else {
 +            continue;
 +        };
-+        let Some(align) = Align::from_bytes(shown) else {
-+            continue;
-+        };
 +        found.extend(narrow_side(
 +            (body, parts, layouts, uses),
 +            (id, elem, len),
 +            align,
++            shown(STATED) < stated && align.bytes() >= 4,
 +            m,
 +        )?);
 +    }
@@ -287,11 +290,12 @@ new file mode 100644
 +}
 +
 +/// Load `load` of `len` lanes `elem` as the uses of a merged load's narrow side read it; `None`
-+/// when they are not that.
++/// when they are not that. Unless `any_width`, one must read lanes of another width.
 +fn narrow_side(
 +    (body, parts, layouts, uses): (&Body, &ModuleParts, &TypeLayouts, &Uses),
 +    (load, elem, len): (InstId, TypeId, u32),
 +    align: Align,
++    any_width: bool,
 +    m: &mut Meter,
 +) -> Result<Option<Merged>, Error> {
 +    let size = |ty| {
@@ -334,7 +338,7 @@ new file mode 100644
 +    if !casts.is_empty() {
 +        bytes = bytes.next_power_of_two();
 +    }
-+    let Some((size, elem)) = unit.filter(|_| other_width && bytes < whole) else {
++    let Some((size, elem)) = unit.filter(|_| (any_width || other_width) && bytes < whole) else {
 +        return Ok(None);
 +    };
 +    Ok(Some(Merged {
@@ -519,8 +523,16 @@ new file mode 100644
 +    (lanes > 0).then_some((lanes, leading))
 +}
 +
-+/// The power of two the address `ptr` is shown to be a multiple of.
-+fn address(body: &Body, parts: &ModuleParts, layouts: &TypeLayouts, ptr: Value, depth: u32) -> u32 {
++/// The power of two the address `ptr` is shown to be a multiple of, where a pointer whose origin
++/// says nothing is one of `origin`.
++fn address(
++    body: &Body,
++    parts: &ModuleParts,
++    layouts: &TypeLayouts,
++    ptr: Value,
++    origin: u32,
++    depth: u32,
++) -> u32 {
 +    let i = match ptr {
 +        Value::Inst(i) => i,
 +        Value::Arg(_) => return STATED,
@@ -528,27 +540,27 @@ new file mode 100644
 +            return match parts.consts.get(c).map(|c| &c.value) {
 +                Some(Const::GlobalAddr(g)) => {
 +                    let align = parts.globals.get(*g).and_then(|g| g.align);
-+                    align.map_or(0, |a| power(a.bytes()))
++                    align.map_or(origin, |a| power(a.bytes()))
 +                }
-+                _ => 0,
++                _ => origin,
 +            }
 +        }
 +    };
 +    let (Some(inst), Some(depth)) = (body.insts.get(i), depth.checked_sub(1)) else {
-+        return 0;
++        return origin;
 +    };
 +    match &inst.kind {
 +        InstKind::Cast {
 +            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
 +            v,
-+        } => address(body, parts, layouts, *v, depth),
++        } => address(body, parts, layouts, *v, origin, depth),
 +        InstKind::Gep {
 +            src_ty,
 +            base,
 +            indices,
 +            ..
 +        } => {
-+            let mut known = address(body, parts, layouts, *base, depth);
++            let mut known = address(body, parts, layouts, *base, origin, depth);
 +            let mut ty = *src_ty;
 +            for (n, index) in indices.iter().enumerate() {
 +                if n > 0 {
@@ -581,7 +593,7 @@ new file mode 100644
 +            }
 +            known
 +        }
-+        _ => 0,
++        _ => origin,
 +    }
 +}
 +
@@ -742,7 +754,7 @@ diff --git a/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs b/crates/me
 new file mode 100644
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/merged_loads_tests.rs
-@@ -0,0 +1,532 @@
+@@ -0,0 +1,549 @@
 +//! What a vector load merged from two widths states after [`restate`], over bodies built with the
 +//! typed test builder: the bytes its uses read, and the alignment its address shows.
 +
@@ -1209,30 +1221,47 @@ new file mode 100644
 +    assert_eq!(load(&body, &parts), (2, 8));
 +}
 +
-+/// The wide side of a merged load, and a vector the shader takes leading lanes of itself, are read
-+/// as the source loads them.
++/// The wide side of a merged load is read as the source loads it.
 +#[test]
-+fn a_load_read_at_one_width_is_unchanged() {
++fn a_load_read_to_its_last_lane_is_unchanged() {
 +    let (body, parts) = restated(BIAS, |f, t, v| extract(f, t, v, 3));
-+    assert_eq!(load(&body, &parts), (4, 16), "a lane");
-+    let (body, parts) = restated(BIAS, |f, t, v| {
-+        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
-+        let float2 = f.module().vector(t.f32t, 2);
-+        let mask = Box::new([Some(0), Some(1)]);
-+        let x = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
-+        keep(f, x);
-+    });
-+    assert_eq!(load(&body, &parts), (4, 16), "v.xy");
-+    let (body, parts) = restated(BIAS, |f, t, v| {
-+        let p = Value::Const(f.module().constant(t.float4, Const::Poison));
-+        let float2 = f.module().vector(t.f32t, 2);
-+        let int2 = f.module().vector(t.i32t, 2);
-+        let mask = Box::new([Some(0), Some(1)]);
-+        let v = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
-+        let x = bitcast(f, int2, v);
-+        keep(f, x);
-+    });
-+    assert_eq!(load(&body, &parts), (4, 16), "as_type<uint2>(v.xy)");
++    assert_eq!(load(&body, &parts), (4, 16));
++}
++
++/// A vector whose leading lanes are used at its own width may be the source's own or a merged one
++/// (`half4` and `half2`). It is reduced where the address shows a word, which costs nothing; not
++/// where that would cost a shift, nor where only the pointer's origin is unknown.
++#[test]
++fn lanes_of_one_width_are_dropped_where_a_word_is_shown() {
++    let chosen = Shape {
++        base: Base::Chosen,
++        ..BIAS
++    };
++    for (shape, want) in [
++        (BIAS, (2, 8)),
++        (Shape { shift: 1, ..BIAS }, (2, 4)),
++        (Shape { shift: 0, ..BIAS }, (4, 16)),
++        (chosen, (4, 16)),
++        (Shape { shift: 3, ..chosen }, (4, 16)),
++    ] {
++        let Shape { shift, base, .. } = shape;
++        let (body, parts) = restated(shape, |f, t, v| {
++            let p = Value::Const(f.module().constant(t.float4, Const::Poison));
++            let float2 = f.module().vector(t.f32t, 2);
++            let mask = Box::new([Some(0), Some(1)]);
++            let x = f.push(float2, InstKind::ShuffleVector { a: v, b: p, mask });
++            keep(f, x);
++        });
++        assert_eq!(load(&body, &parts), want, "v.xy, {base:?} << {shift}");
++        let (body, parts) = restated(shape, |f, t, v| {
++            let v = ints(f, v, 32, 4);
++            let idx = f.module().const_int(t.i32t, 1);
++            let x = f.push(t.i32t, InstKind::ExtractElement { vec: v, idx });
++            keep(f, x);
++        });
++        let what = "as_type<uint4>(v).y";
++        assert_eq!(load(&body, &parts), want, "{what}, {base:?} << {shift}");
++    }
 +}
 +
 +/// Nothing contradicts these loads: they keep their form.

@@ -163,7 +163,7 @@ merged_widths(const char *path)
          .index = 1, .metal_data_type = METAL_INT, .bytes = (const uint8_t *)&reads[r].kind, .length = sizeof(reads[r].kind),
       };
       const struct kernel k = build(path, reads[r].entry, local, run & 1 ? UINT32_MAX : 0, 0, &constant, 1);
-      uint16_t halves[17];
+      uint16_t halves[18];
       float floats[16], out[4][4];
       for (unsigned i = 0; i < ARRAY_SIZE(halves); ++i)
          halves[i] = _mesa_float_to_half(1.0f + i);
@@ -174,7 +174,8 @@ merged_widths(const char *path)
       if (step == 8)
          model_buffer(&m, 28, floats, sizeof(floats));
       else
-         model_buffer(&m, 28, halves, (reads[r].first + 4 * step) * sizeof(halves[0]));
+         /* A read less aligned than a word is of whole words: 34 bytes are bound as 36. */
+         model_buffer(&m, 28, halves, ALIGN_POT((reads[r].first + 4 * step) * sizeof(halves[0]), 4));
       model_buffer(&m, 0, out, sizeof(out));
       model_group(&m, 0, 0, 0);
       model_end(&m);
