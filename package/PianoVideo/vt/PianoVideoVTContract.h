@@ -5,6 +5,7 @@
 #include "PianoVideoCadence.h"
 #include "PianoVideoVTWire.h"
 #include "PianoVideoNative.h"
+#include "../VideoDirectAttributes.h"
 #include "../VideoEncode.h"
 #include "../VideoFixture.h"
 #include "PianoVideoCodec.h"
@@ -577,6 +578,19 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
   const bool ok = formatDescription(m,n,r,d) && format(d, &r, config, wide, wideAvc, hevcL61);
   if (!ok) logAv1Refusal(m,n,r);
   return ok;
+}
+// The decoder's pixel buffer attributes (Dpba). Direct output asks CoreVideo for the VPU's own linear layout
+// (VideoDirectAttributes.h); the rows below the picture are extended pixels, so the buffer's size and clean aperture stay
+// the active picture.
+inline int pixelBufferAttributes(vtwire::Plist &p, const codec::Config &config, bool direct) {
+  const int format = p.integer(config.pixelFormat());
+  const auto d = session::directAttributes(config.s.height, config.depth);
+  const int keys[] = {p.string("Width"), p.string("Height"), p.string("PixelFormatType"), p.string("BytesPerRowAlignment"),
+                      p.string("PlaneAlignment"), p.string("IOSurfaceProperties"), p.string("ExtendedPixelsBottom")};
+  const int values[] = {p.integer(config.s.width), p.integer(config.s.height), p.array(&format, 1),
+                        p.integer(direct ? d.bytesPerRowAlignment : 64), p.integer(direct ? d.planeAlignment : 256),
+                        p.dict(nullptr, nullptr, 0), p.integer(d.extendedPixelsBottom)};
+  return p.dict(keys, values, direct && d.extendedPixelsBottom ? 7 : 6);
 }
 inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t width, uint64_t size) {
   return enc::planeFits(offset, stride, rows, width, size);
