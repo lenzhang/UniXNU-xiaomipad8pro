@@ -187,7 +187,9 @@ OPTS_COMMON=(-Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=darw
 BUILD_ID=$( { echo "$MESA_ID"; echo "$ICD_ARCH"; printf '%s\n' "${OPTS_COMMON[@]}"
               cat "$ABI" "$P/NativeAdrenoABICompat.h" "$P/DroidVMVirtgpuABI.h" "$P/frontend/NativeAdrenoDirectShared.h"; } | shasum -a 256 | cut -c1-40)
 OPTS=("${OPTS_COMMON[@]}" "-Dtu-darwin-abi-dir=$O/abi" "-Dtu-build-id=$BUILD_ID")
-for v in $(env | grep -oE '^(IR3_|FD_MESA_|NIR_|MESA_SHADER_|TU_)[A-Za-z0-9_]*' || true); do unset "$v"; done
+for v in $(compgen -e); do   # bash's own list of the environment: a failed env or grep would leave them all set
+  case $v in IR3_*|FD_MESA_*|NIR_*|MESA_SHADER_*|TU_*) unset "$v" ;; esac
+done
 export PATH="/opt/homebrew/opt/bison/bin:$O/venv/bin:/opt/homebrew/bin:$PATH" CC=$(tool clang) CXX=$(tool clang++) CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS=
 # Mesa's Python generators iterate sets in places: a fixed hash seed makes two cold builds byte for byte the same (the staged seed's
 # identity, and data-persist=2's store with it, then survives a rebuild).
