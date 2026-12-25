@@ -688,17 +688,19 @@ class Governor {
     release = zones_->releaseDeci[z];
   }
 
-  // The step_wise ladder, one decision per zone and poll (Linux gov_step_wise.c get_target_state per thermal instance, from the
+  // The step_wise ladder, one decision per zone and poll (gov_step_wise.c get_target_state per thermal instance, from the
   // cooling device's present state cur = top - limit), the cluster's limit = the deepest zone target (thermal_cdev_update: the
   // max over the instances). Per zone, on its own trend (its reading against its previous one):
   //   at/over its trip: first crossing, unknown trend, rising, or >= trip + 5 C (backstop) -> cur + 1; stable or falling -> cur
-  //     (Linux keeps the zone's own target when stable and lifts one level when dropping; holding cur keeps a zone that stays
+  //     (stock Android's GKI 6.6 holds here as well; Linux 7.4, the Ubuntu port, lifts one level when dropping, and both keep
+  //     the zone's own target when stable; holding cur keeps a zone that stays
   //     over the trip from letting another zone's fall lift the limit, and no lift at/over the trip at all: the hotspot answers
   //     a one-level step within a 10 ms poll, so the lift on the reading its own step made fall turned every poll into a step
   //     and left the level ungoverned between the trip and the backstop, pad2 Step 84 heavy load 97.7 C median, 17.6k steps
   //     each way in 300 s; ANALYSIS-cpufreq-heat-1220.md section 9);
   //   tripped under its trip: under its release point and falling -> no target (cleared); in the band and falling -> cur - 1;
-  //     else keep its target; not tripped under its trip: no target.
+  //     else keep its target; not tripped under its trip: no target. (6.6 has no clear: a falling zone under the trip lifts one
+  //     state per poll all the way; 7.4 clears under trip - hysteresis.)
   // All zones decide from the same cur (one TSENS sweep), so the limit moves at most one level down per poll; a zone at/over the
   // trip and rising holds the throttle against another zone that falls, which the single hottest series could not (the hottest
   // zone changing between polls reads as rising/falling noise: the pad1 Step 83 Weather dither, 335 down / 342 up at 98-99 C).

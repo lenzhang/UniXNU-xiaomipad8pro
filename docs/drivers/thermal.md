@@ -164,7 +164,7 @@ only); SCMI = Arm DEN0056; A830 = Adreno830 `Sm8750Tsens` (13T, SM8750); K90 = t
 | Board NTCs | 11 `generic-adc-thermal` sensors on the PMK8550 ADC5 gen3 (xo, msm, flash, wifi, display, backlight, conn2, battery, conn, quiet, charger1), monitoring only on Ubuntu | DT, UH | verified; read by B6 with `piano-thermal-adc=1` (§12: a conversion is a write to the ADC's SDAM) |
 | CPU clusters | cpu0-5 (MPIDR Aff1 0..5, `E`), cpu6-7 (Aff2 1, `P`); `power-domains` "perf" = SCMI perf domain 0 / 1; no `qcom,cpufreq-hw` node, no CPU OPP table (the levels come from the firmware) | DT, `dts/piano.dts` | verified |
 | SCMI | `arm,scmi`, `protocol@13` (perf); `mboxes` CPUCP channel 0 (tx), 2 (rx); `shmem` `0x17b4e000` + `0x200` (tx), `+0x200` (rx) | DT | verified |
-| CPUCP mailbox | `qcom,sm8750-cpucp-mbox`: reg 0 rx `0x16430000`, reg 1 tx `0x17830000`; doorbell = tx + `0x100 + 8*ch + 4` = `0x17830104` (any value) | DT, CPUCP | verified (source); hardware-verified on K90 |
+| CPUCP mailbox | `qcom,sm8750-cpucp-mbox`: reg 0 rx `0x16430000`, reg 1 tx `0x17830000`; doorbell = tx + `0x100 + 8*ch + 4` = `0x17830104` (any value); rx slot i = `0x100 + 8*i`, read only (18.12) | DT, CPUCP | verified (source); hardware-verified on K90 |
 | SCMI fast channel | the CPUCP's `DESCRIBE_FASTCHANNEL` names the LEVEL_SET channel at `0x17842040` (perf domain 0) / `0x17842144` (domain 1) on pad1, a 4 KiB DCVS page (`0x17842000`+`0x1000`) that no DT of this SoC names and Linux `arm_scmi` maps unconditionally; PianoThermal maps a described channel or doorbell only inside the SCMI SRAM, the CPUCP tx range, or exactly that page, and stays on the mailbox `LEVEL_SET` for anything else | CPUCP (pad1 2026-12-08), Linux `drivers/firmware/arm_scmi/driver.c` | addresses seen on pad1 (the `fast-channel refused` lines); **needs-boot**: `cpufreq: domain N: SCMI fast-channel active` |
 | Levels | K90: perf 4.0 with level indexing, "NCC0" 16 levels 384-3532.8 MHz, "NCC1" 16 levels 1017.6-4320 MHz, sustained 4089.6 MHz (above it: boost); Ubuntu's minima 384 / 1017.6 MHz | K90, UH | **needs-boot** on piano (`piano-cpufreq=1` logs them and the level the boot stages left) |
 | Profiles | Ubuntu (schedutil): Power Saver cpu0-5 ≤ 1785.6, cpu6-7 ≤ 1958.4 MHz, GPU ≤ 342; Balanced 3532.8 / 4089.6 MHz (boost off), GPU ≤ 1100; Performance 3532.8 / 4320 (boost) | UH | verified (Ubuntu, on the device) |
@@ -267,7 +267,7 @@ once); the fixed level (mode 2) has no power caps and ignores it. One line per c
 | `piano-cpufreq-boost=S` | 0 | (2026-11-14, `docs/boot-time.md` §11) the boot boost: every cluster that allows LEVEL_SET at its sustained level (3532.8 / 4089.6 MHz) from the start until S s of uptime (0..3600), the cluster thermal limit (`piano-cpufreq-hot`, 90 C) on top in every mode, then the mode's own level; implies `piano-cpufreq=1` (whose clusters then go back to the level the boot stages left: ~2.0 / ~1.0 GHz on 2026-11-14's boots). Ran on the tablet 2026-11-15 (probe ufs5): the clocks were the boot-time lever, but the 120-s boost peaked 97.3 C against the 92 C line (the cluster limit's ladder traded levels against an all-core ramp and its release let the peaks re-climb), so the boost now carries its own back-off (`-step` / `-end` below). Lines: `cpufreq: boot boost: ...` and `cpufreq: boot boost back-off: ...` at the start, `domain N: boot boost at M MHz (uptime T ms)`, `domain N: boost: capped at N C: M MHz` per step, `boost: N C ends the boot boost (the thermal back-off, ...)`, `domain N: boot boost over at S s of uptime / at N C: ...`. Host test `thermal_host` testBoost |
 | `piano-cpufreq-boost-cap=<MHz>` | 0 | the boost no faster than that (both clusters) |
 | `piano-cpufreq-boost-step=<C>` / `-end=<C>` | 88 / 90 | (2026-11-15, ufs5r3) the boost's own thermal back-off, absolute C on the hottest CPU sensor of both clusters (Cluster.h `cpuHottest`): at `-step` the boost's own cap steps one level down per `piano-thermal-fast-ms` — never up again in that boot, unlike the cluster limit, which releases — and at `-end` the boost is over at once (every domain takes its boost-over transition on that poll). `-step=0`: the end alone. Host test `thermal_host` testBoost |
-| `piano-cpufreq-hot` / `-release` / `-cut` | knob table: 95 in every power state, the stock Android die trip and the highest value accepted (105 on AC and battery High Power from 2026-12-15 to 2026-12-20) / 87 (stock 8 °C hysteresis) / 125 - margin | Cluster thermal limit at every `piano-thermal` level. Explicit trips from 40 to 105 °C apply to both clusters. Higher values remain bounded by each zone's stock DT passive trip (105 or 118 °C). `piano-cpufreq-hot=0` uses the stock DT trips and, for the ordinary governor release, their 5 or 8 °C hysteresis. See §15 for full OPP. |
+| `piano-cpufreq-hot` / `-release` / `-cut` | knob table: 95 in every power state, the stock Android die trip and the highest value accepted / 87 (stock 8 °C hysteresis) / 125 - margin | Cluster thermal limit at every `piano-thermal` level. Explicit trips from 40 to 95 °C apply to both clusters; a higher one is taken as 95. `piano-cpufreq-hot=0` keeps the compiled row; no value selects a zone's own passive trip (105 or 118 °C). See §15 for full OPP. |
 | `piano-thermal-adc=N` | 0 | B6 (§12): 0 off (no SPMI access); 1 the eleven board thermistors on the PMIC ADC (writes: the ADC SDAM's conversion bytes); 2 the same with each round's raw codes. Implies `piano-thermal=1` |
 | `piano-thermal-adc-s` | `-log-s` (30) | the ADC round period, 5..3600 s (the first round right after the start survey, after `-delay`) |
 | `piano-thermal-sleep-mask=1` | 0 | a system sleep also masks the threshold interrupts (the suspend hooks, §5); 0: the thread is parked only |
@@ -684,7 +684,7 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | Interrupt registers | TM_INT_EN 0x04 [2:0]: v2's separate critical, upper and lower enables (which bit is which is not stated; Linux writes 7); TM_UPPER_LOWER_INT_STATUS 0x08, _CLEAR 0x0c, _MASK 0x10: sensor n's lower interrupt at bit n, its upper at bit 16 + n | TSV2 | spec |
 | Thresholds | TM_Sn_UPPER_LOWER_THRESHOLD 0x20 + 4n: lower [11:0], upper [23:12], signed deci-C; v2 clamps trips to -204..204 C | TSV2 | spec; the readout's decode is verified on SM8750 (§2) |
 | Semantics | a threshold is violated while TM_Sn_STATUS bit 17 (LOWER) / 18 (UPPER) is set (Linux reads those, not 0x08); enable = mask bit 0; disable = mask bit 1, then the clear bit 1 and 0; set_trips writes the window, then unmasks; before system suspend every lower interrupt masked, the upper ones armed (08e750858038) | TSV2 | spec |
-| Delivery | ArmCpu's `armcpu_spi_attach` (INTID = SPI + 32: 803-806), level, routed to the boot CPU, priority 0xa0, one handler per INTID, no detach and no mask (a storm is stopped with GICD_ICENABLER) | PI | verified on the tablet (47 sensors armed, interrupts delivered, 0 misses, 2026-12-23) |
+| Delivery | ArmCpu's `armcpu_spi_attach` (INTID = SPI + 32: 803-806), level, routed to the boot CPU, priority 0xa0, one handler per INTID, no detach (a storm is stopped with `armcpu_spi_mask`) | PI | verified on the tablet (47 sensors armed, interrupts delivered, 0 misses, 2026-12-23) |
 
 #### 13.3 Design
 
@@ -728,14 +728,14 @@ specification only); PI = `docs/power-irq.md` §2.1.
 | `guard` | 100 ms; 50 ms while any trip is reached | a core or the GPU works (the busiest core, or the GPU's load, from 200 ‰ until under 150 ‰; the GPU's start also through its notice, below), the battery charges (PianoPower's pack current from 100 mA until under 50 mA), the load is no event (the fixed level `piano-cpufreq=2`, report mode, the polled governor), the interrupt path is not proven (off, starting, a controller not trusted), a sensor has no reading, or the boot boost |
 | `rest` | 1 s (`piano-thermal-irq-poll-ms`: 250..1000, never longer, never off) | none of the above |
 
-A scheduler event is an input of the clock and of the DDR vote, never a reason to read the sensors: a sweep is due at an interrupt
+A scheduler event is an input of the clock and with it of the memory vote, never a reason to read the sensors: a sweep is due at an interrupt
 or at a time of this table only. The guard is there for an interrupt that never comes while the die heats: with every interrupt lost
 the limits still act within what the 100 ms sweep gave before (§13.7).
 
 The thread has no load timer. The scheduler's callbacks set the clock (below), and they also wake the thread when a core's load
-passes the armed level (200, 500, 900 ‰; one wake-up per arming, `Schedutil.h` `LoadArm`), which is what the DDR vote's tiers, the
+passes the armed level (200, 500, 900 ‰; one wake-up per arming, `Schedutil.h` `LoadArm`), which is what the
 bursts and the guard need to know. Other wake-ups: input, a launch, a knob, a finished board-temperature round, one-shot
-deadlines (the end of a boost or burst, a DDR vote that may drop, a publication, the report), and PianoPower's battery reading:
+deadlines (the end of a boost or burst, a publication, the report), and PianoPower's battery reading:
 the pack temperature for the 48 C guard and the pack current, with every sweep but the 5 ms trip polls and a second after the last
 one in any case, in every state and whatever the ADC reads (`Cadence.h` `BatteryRead`). Its deadline is exact: the wait goes
 without the kernel's 1/8 timer leeway when that would pass it (the young-change publication's deadline is exact too). At rest it
@@ -813,6 +813,7 @@ of the older ones found. CPU idle and cluster power collapse do not touch the TS
   PianoCdsp), a streaming camera (PianoCamera), an active video decode (PianoVideo calls `piano-thermal-skin-temps` on
   PianoThermal's messages and on a 5 s tick while its cap is open, a call PianoA830 and PianoPower make too, without the session's
   state), the torch (PianoTorch only reads `TemperaturesDeciC`), the modem and Wi-Fi.
+- `test_thermal_stall.py` with `thermal_stall.cpp`, and `stall_watch_host.cpp`: the thread stopped at every place of a pass (§18).
 - `test_thermal_events.py --mutants`: one fault at a time (a scheduler event that brings a sweep, no guard, a window that does not
   move, no heartbeat, ...); each must be found.
 
@@ -875,34 +876,47 @@ A saturated core climbs a duration curve (2026-12-20; it replaced the 2026-12-13
 ceiling as soon as a core read 85 % busy, at any clock). A core's unbroken run (no idle gap of 1 ms or more) raises
 its demand to 65 % of the top after 8 ms (Prime 2841.6, Perf 2400 MHz), 80 % after 16 ms (3513.6 / 2918.4 MHz: the
 last levels before the firmware cost table's +15 % per MHz step) and the top after 32 ms (one PELT half-life), under
-the cluster ceiling (thermal limit, power and perf caps). A Geekbench-class single-core phase reaches 4320 MHz 32 ms
-into its run (the snap: ~29 ms) and stays there; a load that idles 1 ms or more between frames or handoff bursts stays
-on its load estimate. An idle cluster still drops at once. On battery High Power the ceiling is the firmware's
-sustained level (Prime 4089.6 MHz, never 4204.8 / 4320) and the load estimate alone stops at the 80 % rung; the curve
-and the launch / input boosts go above that rung, up to 4089.6 MHz. Every Energy Mode on a measured battery (High Power,
-Balanced, Low Power, the battery-low range) has the same sustained cap; a lower scene step or Low Power cap stays. It is the
+the cluster ceiling (thermal limit, power and perf caps). The 16 ms rung is a floor. A short run with high
+estimated demand can request more in battery High Power. An idle cluster still drops at once.
+A 4320 MHz request does not establish delivery. Check the firmware level and clock sample separately.
+Every Energy Mode on a measured battery (High Power,
+Balanced, Low Power, the battery-low range) keeps the firmware sustained ceiling (Prime 4089.6 MHz) or any lower applicable cap. It is the
 last step of every poll's cap selection (`perf::applyOnBatteryCap`, after the full-table / policy / sweep branch, the burst
 and the launch pin), so it also holds with the default full table, in a sweep, on unplugging at 4320 and on an Energy Mode
-change on battery; external power is unchanged and 4320 returns on the next poll. Host replays: `tests/schedutil_host.cpp`
+change on battery. External power permits a 4320 MHz request when eligible. Host replays include `tests/schedutil_host.cpp`
 testCurveReplays; cap selection: `tests/thermal_host.cpp` testBatteryCap.
 
 Read `machdep.piano_cpufreq_sched` for readiness, mode, context switch and quantum update counts, the number
-of scheduler-driven FastChannel changes, `saturated_permille` (0 since the curve), the poll decisions on the
-curve's top rung (`saturated_snaps`) and the rungs (`sat_curve`). As root, write `machdep.piano_cpufreq_schedutil=0` to use the polled
+of scheduler-driven FastChannel changes, the poll decisions at the top step (`saturated_snaps`) and the two
+load shares (`target_permille`, `boost_permille`). As root, write `machdep.piano_cpufreq_schedutil=0` to use the polled
 governor or `1` to resume event-driven requests. Tracking continues while requests are disabled.
 `piano-cpufreq-schedutil=0` starts in polled mode. The separate `piano-cpufreq-inherit=0` boot option leaves
 utility and background thread-group recommendations at XNU defaults. The load intervals below describe the
-polled path.
+polled path. The Android comparison mode retains its own governor.
+
+### The clusters' memory vote
+
+Each cluster needs the DRAM rate that stock's `qcom,memlat` maps its clock to (`Sm8750ClusterMemoryKbps`, from 547 MHz up to 4761 MHz
+at the last step), and the higher of the two is voted (`PianoCpuIcc.cpp` over `Sm8750BandwidthVotes.h`). The scheduler's callbacks,
+the storage clock floor, the stall watch and the end of each pass of the thermal thread say when a clock moved. A higher need counts
+once it lasted 8 ms, so a burst that ends sooner moves nothing. A lower one counts after 64 ms without more, by the most needed in
+that time. Two thread calls send it; the thermal thread never waits for the RSC. A vote the RSC did not take is sent again after 64 ms.
+No vote stands while the thermal thread forbids it (critical, a cut, a hot battery, an invalid sensor, an unresolved SCMI request:
+`cpuicc::voteAllowed`) or across a system sleep, which waits for the withdrawal. The vote is this client's part of the shared RPMh words
+(SH1, SH0, MC0, ACV), so the GPU's, the display's and the DSPs' stand beside it. `machdep.piano_cpufreq_state` shows it as
+`cpu_bcm=1 ready=1 want_kBps= applied_kBps= changes= failures= park_failures= error=` with the MC0 and SH0 fields.
+`piano-cpufreq-mem-bcm=0` leaves the clusters without a vote.
 
 ### 14. The stock-level CPU policy: `machdep.piano_cpufreq_perf` (2026-11-22)
 
 The owner's priority of 2026-11-21 (performance first: CPU clocks and DVFS behaviour at the stock Android levels, under the same
 thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance switch). `Perf.h` (portable, host-tested in
 `thermal_host` testPerf), selected at run time by the root sysctl `machdep.piano_cpufreq_perf` (boot default `piano-cpufreq-perf`,
-1), only with `piano-cpufreq=3`:
+0), only with `piano-cpufreq=3`:
 
 | policy | power caps | hard cap | skin step table | burst | load decisions |
 |---|---|---|---|---|---|
+| 0 (before) | by the measured power source | `piano-cpufreq-legacy-cap0/1` (2400 / 2438: the v13.1x line's cap0/1) | none | none | 100 ms, 3 ticks down |
 | 1 (stock-level) | by PianoPolicy's profile whatever the source (Balanced / Power Saver) | `piano-cpufreq-cap0/1` when given | on (`piano-cpufreq-skin`) | to 2745 / 4089 MHz (`-burst0/1`) | `machdep.piano_cpufreq_perf_tick_ms` (20), downs held `piano-cpufreq-perf-down-ms` (100) |
 | 2 (beyond stock) | as 1 | as 1 | off (the sustained 3532.8 / 4089.6 ceilings) | to 3532 / 4320 MHz (`-burst-max0/1`), over sustained only while open | as 1 |
 
@@ -925,10 +939,10 @@ thermal limits) and of 2026-11-22 (macOS Low Power Mode is the one performance s
 - PianoPolicy `piano-policy-profile=2` (docs/policy.md): Low Power Mode on = Power Saver (profile 1, the GPU ceiling), off =
   Balanced (profile 2) whatever the power source.
 - **High Power** (profile 3, 2026-11-22, macOS Energy Mode's third option, docs/policy.md §12): the external-power caps whatever the
-  source and the clusters' top levels as the perf cap (`piano-cpufreq-hpm0/1`, 3532 / 4320 MHz), over
+  source and, with the perf policy >= 1, the clusters' top levels as the perf cap (`piano-cpufreq-hpm0/1`, 3532 / 4320 MHz), over
   the firmware's sustained level unless a level above it was refused this boot (then sustained, 4089.6 on cpu6-7), no skin table,
   no onset burst; the hard caps (`piano-cpufreq-cap0/1` when given), the boosts and the thermal limit (`piano-cpufreq-hot`) stay on
-  top. The service publishes `piano-thermal-profiles` = 3
+  top. With policy 0 High Power changes nothing (the measured source's caps). The service publishes `piano-thermal-profiles` = 3
   (PianoPolicy sends 3 only then); `machdep.piano_cpufreq_state` begins `perf=N profile=M above_refused=A/B` and ends each cluster
   with `limit_mhz=N hot_dC=N` (the thermal limit's level, the hottest cpu zone). energy-e23 (2026-11-22): the mode plumbing works
   (High Power ran a 1-thread load in 10.9 s vs 14.5 s Automatic, 20.9 s Low Power); cpu6-7 stayed at the 95 C limit's level
@@ -1084,8 +1098,8 @@ the order in `perf::PowerState`. Startup uses `battery-auto` until the first pow
   override count. Root writes `1` to clear the overrides. `machdep.piano_cpufreq_state` appends `knob_state` and each selected row as
   `name=value(t)` for a table value or `name=value(o)` for an override.
 - `piano-knob-<row>=<values>` sets a boot row. For rows with a legacy boot argument, `piano-cpufreq-<row-with-hyphens>=N`
-  sets all six columns and the row argument takes precedence. The legacy `piano-cpufreq-hot` boot argument also accepts `0` for
-  the DT passive trips.
+  sets all six columns and the row argument takes precedence. The legacy `piano-cpufreq-hot` boot argument accepts `0` for the
+  compiled row.
 - `perf_max` keeps its guard and lease duration. A newly selected nonzero table value requests one lease when the guard admits
   it. `1` requests 1800 seconds and larger values specify seconds up to 1800. A successful sysctl write retains override precedence
   after the lease ends, and the existing sysctl read reports whether the lease is active.
@@ -1096,20 +1110,16 @@ The owner's direction of 2026-11-29 13:3x: macOS draws more power than Android, 
 comfort limits as long as the hardware temperatures stay safe. `Envelope.h` (portable, host tests `envelope_host`) replaces the
 stock skin steps of §14/§15 as the limiting skin curve; the silicon rules stay as they are.
 
-- **Junction**. `piano-cpufreq-hot` defaults to 95 °C in every power state: the stock Android DT binds each cluster's cpufreq cooling device at 95 °C / 8 °C (step_wise, 4 ms passive polling). Settings above 95 °C are refused (smooth-1220 round 7). Explicit settings
-  accept 40–105 °C, and `0` selects the stock 105/118 °C DT passive trips. In High Power with `perf=1`, `fullopp=1`, the
-  safety-envelope policy, valid skin under 40.5 °C and a normal battery, the ladder clears on a falling poll below 92 °C.
-  That 92 °C release applies with the stock trips or a `piano-cpufreq-hot` ceiling of at least 95 °C, 3 °C above it. An explicit 93 or 94 °C ceiling keeps the
-  ordinary release (5 °C under the ceiling, or `piano-cpufreq-release`), never recovering under its own step-down point. An explicit
-  `piano-cpufreq-fullopp-release` also takes priority. `machdep.piano_cpufreq_state` reports whether the 92 °C release is
-  selected as `cool_recovery`. Emergency trips remain in force.
-  Why 105 °C (2026-12-15): Android's live `cpu-1-*` zones carry passive trips 95/105/120 °C and the stock system runs at
-  104–105 °C under sustained load (never above 105.5 °C); our TSENS `PT_CPU105` zones are passive 105, hot 120, critical 125 °C.
-  The step-down backstop (hot + 5 = 110 °C) stays 10 °C under the hot trip and 15 °C under critical. On the installed line the
-  105 °C ceiling alone raised GB7.1 single-core from 2356 to 2461 (multi-core 8197 to 8341); it acts only under sustained load.
-  Its cost: idle none, light use (ui-score S7 app launches) 9.74 W against the default band 8.57–8.98 W (prime mean +6 °C), so the
-  knob table keeps 95 °C on battery Automatic, Low Power and battery-low (owner rule 2026-12-15: a knob with a battery cost is on
-  only on AC and in High Power).
+- **Junction**. The trip is 95 °C with the stock 8 °C hysteresis in every power state and Energy Mode: the stock Android DT binds each
+  cluster's cpufreq cooling device there (step_wise, 4 ms passive polling). The ladder clears on a falling poll below 87 °C, and
+  below 92 °C with cool recovery: High Power with `perf=1`, `fullopp=1` and the safety-envelope skin policy, a valid skin under
+  40.5 °C and a normal battery. Cool recovery raises a lower release to 3 °C under the trip. An explicit
+  `piano-cpufreq-fullopp-release` replaces the 87 °C. `machdep.piano_cpufreq_hot` accepts 85 to 95 °C, the knob table clamps to
+  them; a boot value goes down to 40 °C. The step-down backstop is the trip + 5 °C (100 °C), the cut is at 115 °C.
+  `machdep.piano_cpufreq_state` tells the trip (`junction_trip_dC`) and why: `power_state`, `cool_recovery`, `skin_mC`, `batt_mC`. The
+  skin's cap shows as `env_step0/1` from 0 up with `env_cap0/1` in MHz, and `perfcap_mhz` at or under it; the die trip as `limit_mhz`
+  under the top level (3532 / 4320) with `lad_trip=1` and `lad_dn` rising. `ceil_mhz` is the lower of the two.
+  History: a 105 °C trip on strong external power in High Power was tried on 2026-12-25 and removed on 2026-12-26: under an all-core load the firmware held cpu0-5 at 2200-3072 MHz of the 3532 requested (181 of 181 checks) and 10 minutes gave 3.6 % less work than at 95 °C (one run each).
 - **Skin touch safety** (`machdep.piano_cpufreq_skin_policy`, root 0/1, boot default `piano-cpufreq-skin-policy`, 1; 0 = the
   stock comfort scenes exactly as before), on the same virtual skin, in every Energy Mode:
 
@@ -1198,26 +1208,223 @@ at 0 / -1 / intermediate targets) decides whether a lower target returns in 82.
   `sysctl -n machdep.piano_cpufreq_gpu_floor` engages/releases before and after a GPU load window; per-run GPU cap residency (the
   tablet lane's cap-residency.py), because a CPU-zone 105 C trip capping the GPU would undo the gain until the cpu-trip GPU-cap fix is in.
 
+### 18. The watch over the thermal thread: `machdep.piano_thermal_gap` (2026-12-26)
+
+**18.1 Why.** Since Step 93 one pass of the thermal thread stands still for 2 to 25 s at random points, on both tablets (measured,
+consoles of run-A-3, run-B-1 and run-B-2). Nothing else enforces the CPU temperature: the clusters keep their last level, and the
+95 °C ladder, the 115 °C cut and the 125 °C halt do not act. The cause is not shown yet (18.8). This section holds whatever it is.
+`StallWatch.h` has the limits, the word and the record; `StallWatch.inc` what is done; `PianoThermal.cpp` the hand-over.
+
+**18.2 Who watches.** The scheduler callbacks that already set the clock (context switch, quantum expiry). They need no wake-up, timer
+or thread of their own. They go on during a stall: measured, `load_kicks`, which only they count, rises while `sensor_polls` stands
+(run-B-1 4638 to 4639, run-B-2 7818 to 7819, run-A-3 4667 to 4668), and the clusters' levels still move (run-B-1 lines 353 to 362).
+A loaded core passes one at least every 10 ms (its quantum), so a loaded cluster is always watched; at rest the idle switches do it.
+The cost is one comparison of one word per callback.
+
+**18.3 How long the thread may be silent**, from the top of a pass (about when it read the sensors) or from the event that shortened the
+limit, to the end of the next pass:
+
+| State | Limit | The thread's own cadence | Derivation |
+|---|---|---|---|
+| load: a core or the GPU at work | **150 ms** | 100 ms guard, 112.5 ms with the timer's leeway | the steepest recorded rise is 299 °C/s (eight loops from cold). 150 ms and 20 ms for the cut are 51 °C: a die at 47 °C reaches 98 °C |
+| hot: a sweep period of 50 ms or less (from 85 °C), or an upper-threshold interrupt | **75 ms** | 50 ms guard, 56 ms with the leeway | 30 °C up to the cut at 299 °C/s are 100 ms, less the 20 ms; from the 95 °C trip, where the ladder holds the die, 20 °C at the 62 °C/s measured there are 320 ms |
+| rest | **2 s** | 1 s sweep, 1.125 s with the leeway | no clock to cut; a wake-up and the record only |
+
+- 20 ms for a cut: at most 10 ms to the next quantum, at most 10 ms until the firmware takes a FastChannel word (**inferred**; the
+  firmware's pick-up has never been measured by itself).
+- Slopes (measured): 295 and 299 °C/s on pad1, 274 °C/s on pad2, eight loops from cold (`thload/samples.txt` lines 11 and 12 of
+  the s94bcand and s94busbl runs, `load-B-L/samples.txt` lines 11 and 12); near the trip 62 and 46 °C/s.
+- A pass that waits for a silent mailbox lasts up to 60 ms, and its reading is that old: hence from the top. After so long a pass the
+  next follows at once and has at least a quarter of the limit.
+- An event (load, a threshold interrupt, GPU work) may only raise the pace and bring the time forward, also when the time is over
+  already. One that comes while a pass runs outlives the end of that pass, because the pass may have missed it. What the watch notes
+  belongs to the pass it saw late; a callback that ends after that pass changes nothing for the next.
+- The GPU's start brings the limit forward from its own notice. A look at rest also reads the GPU's load, for a start without one.
+- The early look at the sensors before the limit, for the 105 °C state, is gone with that state: no scene needs it with the 95 °C trip.
+
+**18.4 What it does when a pass is late under load** (`stallLook`):
+
+1. Both clusters go to at most **1785.6 / 1689.6 MHz**, by FastChannel, under the domain's own lock taken with a try. The thread
+   never stands while it holds that lock (it masks interrupts), so the path is safe wherever the pass stands, also between
+   `cpuPauseScheduler` and `cpuResumeScheduler`. It never writes a faster level than the thread asked for. When the lock is busy the
+   next look is 1 ms later. Derivation of the level: eight loops held 95 °C at about 2078 / 2092 MHz with the board at 46.5 °C
+   (measured); the chosen levels cost 78 % and 73 % of that in the firmware's own power table, about 84 °C on the same hot board
+   (**inferred**).
+2. A mailbox request that is in flight, or was never answered, may be taken by the firmware at any time, also after the watch's
+   word. So while there is one every look writes again, every 10 ms, and always a word that differs from the last: the level or the
+   one below it, at the slowest level the two slowest in turn. (Whether the firmware looks at changes only is not known; the test
+   model assumes it.) The hold is stamped when it is written, not when the look began.
+3. The protections act on the watch's own reading, with its own critical hold: a cpu zone at 115 °C or without a reading takes both
+   clusters to their slowest level; one second over 125 °C parks the GPU, whatever `piano-thermal-shutdown` says, and halts if it is
+   on. The sensors' status words are plain loads without a lock, and the threshold interrupt's handler reads the same registers in
+   interrupt context, so a callback may read them. **Not when the thread itself stands in a sensor stage** (`sweep`, `thresholds`,
+   `windows`): a second core must not follow it into an access that may not return. There the safe level is all that remains: it holds
+   the die under the trip, but nothing halts at 125 °C from another cause. The same holds once one of the watch's own looks has not
+   come back within 10 ms.
+4. The thread gets a new wake-up, from the callback and again from a thread call. The thread call also writes the console lines, counts
+   the interrupts, parks the GPU and halts, for none of that may be done in a callback.
+
+**18.5 The boot guard is left alone.** The guard resets the tablet when a core takes no interrupt for 20 to 30 s, and its call feeds
+Gunyah's watchdog. The watch neither feeds that watchdog nor calls the guard (a static check in `tests/test_thermal_stall.py`). Its
+thread call has priority HIGH; the guard's has KERNEL_HIGH, another group, so it cannot be kept waiting by this one. The watch's
+signal to a core only adds to a count when the core takes it, so it cannot make a hung core look alive.
+
+**18.6 How the thread takes the clock back.** While the watch holds a cluster, every write of the thread is clamped to the held level. The
+FastChannel write tests it under the lock; the mailbox request, which is too long for a spin lock, is announced before, tested again
+after, and written over once more when the watch wrote meanwhile. The first pass after the stall adopts the held level as the
+request in force. It releases a cluster only when it has read the sensors after the watch wrote it, every zone answered and all cpu
+zones are under the trip; each cluster by itself, under its own lock. Until then the callbacks go on under the held level as their
+ceiling. No lock is held across the two, and there is no switch and no boot argument.
+
+**18.7 The record.** `sysctl -n machdep.piano_thermal_gap` (read only). First line: the three limits; `longest_ms` (under load or heat) and
+`longest_rest_ms` between two passes since boot; `over` (passes over their limit); `acted` (times the watch took the clock); and for a
+pass that is late at this moment `late_now_ms`, `stage_now`, `core_now`, `signal_now`. Then the last eight late passes, newest first:
+
+| Field | Meaning |
+|---|---|
+| `up_ms` | uptime at its end |
+| `len_ms`, `late_ms` | from the end of the pass before to its own end; the part over the limit |
+| `limit_ms`, `pace` | the limit that held, and why |
+| `stage` | where it spent its longest time (list below); `.0` to `.3` is the TSENS controller or the CPU domain |
+| `own_us` | the thread's own CPU time in the gap |
+| `cpu=a>b` | its core at the start and the end |
+| `watch` | 1: the watch took the clock |
+| `core`, `signal` | at the watch's last look: the core the thread was on, `-1` none, `-2` the watch did not look; whether that core took a signal within 5 ms: `yes`, `NO` (stays for that pass and core, also when it answers later), `-` not asked |
+| `irq=ID:N` | the most frequent device interrupt since the limit, by its GIC number, and how often it came |
+| `irq_others`, `irq_timer`, `irq_signals`, `irq_ms` | all other devices' interrupts; the timer interrupts and signals of the thread's core (of cpu0 when it was on none); the time counted |
+
+- **The signal** is `cpu_signal(cpu_datap(core), SIGPnop)`, which leaves no work on the target, so the sender never waits; the count is
+  ArmCpu's `armcpu_core_sgi[core]`, written by the core that takes it. A look sends, the next look compares. `cpu_xcall`, a broadcast
+  and a stack dump wait for the other core or panic, and are not used.
+- **The interrupts** are `armcpu_spi_count(ID)` for every ID from 32 to 1019, and `armcpu_core_timer`. The thread call counts first when the
+  watch has seen the late pass; whoever reports counts again. The time spent in each handler is not known: ArmCpu does not measure it.
+- **GIC numbers** in our drivers: 37 RSC, 165 USB (device and host), 172 and 173 to 180 Wi-Fi's PCIe, 206 video, 240 all TLMM pins (touch,
+  keyboard, hall sensors), 261 ADSP doorbell, 297 UFS,
+  332 GPU, 336 and 337 GPU management unit, 493 Bluetooth, 778 PMIC arbiter, 803 to 806 TSENS thresholds, 994 secure world.
+- **Stages**: `wait` between passes; `park`, `dark`, `rebase` (sleep, display off, after a wake); `load` (domain locks); `sweep.N` (sensor
+  status); `thresholds`, `windows` (TSENS mask, clear and threshold registers); `policy`; `pause`, `plan`, `resume` (domain locks, memory);
+  `battery`, `charger`, `skin`, `gpu`, `clients` (calls into another driver or IOKit); `knobs`, `status`, `console` (our own mutexes and
+  the log); `request.N` (FastChannel store); `mailbox.N`, `readback.N`, `limits.N` (a mailbox exchange with the CPU control
+  processor); `inputs`, `work`, `clocks`, `report`, `settle` (computing). A test stops the thread at every foreign call and register
+  access and fails when the stage there is one of the computing ones.
+- **Console**, for a stall that ends in a reset (then `machdep.piano_last_console_tail` has it): a `STALL` line at the limit, one when the core
+  has answered or not, one after 1, 2, 4, 8, 12 ... s, each with stage, time in it, core, signal, clocks and hottest cpu zone; from 1 s on
+  a second line with the interrupts. A `pass gap` line when the pass ends. The first 20 stalls and then every 100th.
+- `own work` in the console is CPU time now. **A stall that uses no CPU time no longer shows there**; use the sysctl.
+
+**18.8 What each candidate of the cause would look like**
+
+| Candidate | `core` | `signal` | `own_us` | `irq` | `stage` |
+|---|---|---|---|---|---|
+| **A device interrupt that fires again and again** on the thread's core (the live read of 12-26 points here: the time is kernel CPU time on cpu0, which goes on taking its timer; best guess a GPU line nobody serves while the GPU sleeps; **inferred**) | 0 (`cpu=0>0`) | `yes` | about `len_ms` | one ID far over all others: 336, 337 or 332 for the GPU lines | another one each time |
+| Another kernel thread keeps the core | `-1` | `-` | near 0 | ordinary | another one each time |
+| A loop or slow poll in our own pass | any | `yes` | about `len_ms` | ordinary | the same each time; `mailbox`, `readback`, `limits`: the firmware does not answer |
+| An access that does not return, or masked interrupts | any | `NO` | about `len_ms` | nothing more for cpu0 if it is cpu0 | the same register block each time; after 20 to 30 s the guard resets: console tail |
+| It waits for a lock or another driver | `-1` | `-` | near 0 | ordinary | `battery`, `charger`, `skin`, `gpu`, `clients`, `knobs`, `status`, `console` |
+| Woken, but not started | `-1` | `-` | near 0 | ordinary | `wait` |
+
+An interrupt with few but long handler runs shows a modest count and still `own_us` about `len_ms` at changing stages.
+
+**18.9 Tests.** `tests/thermal_stall.cpp` compiles the whole `PianoThermal.cpp` on the host, with a die that heats and cools at the recorded
+slopes, and stops the thread at every kernel call and register access of a pass (the onset scenes at every ninth; the pass with a
+silent mailbox at about 60 of 14,574). Its firmware can take a mailbox request late and look at changed words only; the thread can
+stand a second time; a callback can stand still in its write, before a lock or in the sensors; a core can take signals or none; an
+interrupt can storm. Host model, no prediction for the tablet: it has no firmware limiter of its own.
+Every scene runs twice, with a firmware that offers the level word (18.12) and with one that does not.
+
+| | Before | Now |
+|---|---|---|
+| the first 54 stall scenes | s94b: 54 fail; the clock stays high for the whole stall, die up to 242 °C | 0 fail |
+| 30 scenes of the second round | first version (299ccd7b9): 28 fail; the other two guard new code | 0 fail |
+| 11 scenes without an answer from the mailbox (18.11) | second version (8947bcead): 11 fail, die 127 to 317 °C | 0 fail |
+| 8 more: late answers, a lost level check | third version (04137a314): 5 fail, die up to 129 °C | 0 fail |
+| 9 more: the firmware's level and limit words (18.12) | no such words read | 0 fail |
+| highest die, the first 84 (without those that heat the board) | | 112.8 °C |
+| clock over the safe level | | at most 166 ms |
+
+Four runs without a stall (600 s of load three times, 1800 s at rest): no late pass and no action; the longest gaps are 63 ms hot,
+112 ms under load, 1000 ms at rest. `--mutants` puts in 59 faults one at a time; each must be noticed. `stall_watch_host.cpp` tests
+`StallWatch.h` alone.
+
+**18.10 Not covered.**
+
+- The first pass after boot and after a system sleep: there is no earlier pass to count from.
+- A kernel without the callbacks (`piano-cpufreq` other than schedutil, or no FastChannel): only the sysctl's record.
+- A core that no longer takes interrupts while it holds a domain's lock: that cluster cannot be written. If every core stands, nothing
+  in software runs.
+- The firmware taking the held level is not confirmed by the watch (a readback needs the mailbox, which the thread may be using).
+- With interrupts lost and a stall that begins under 85 °C, the 150 ms limit applies and not 75 ms.
+- The thread's CPU time is booked in one read at the end of a pass: a stall in that very instruction has it in the next record.
+
+**18.11 A mailbox that gives no answer, with the thread running** (`cpuLower`, 2026-12-26). The ladder, the 115 °C cut and the 125 °C path
+send a lower ceiling by the mailbox, because they want the firmware's status; until now they had nothing else when no answer came, and in
+the model the die passed 115 °C. Now:
+
+- A request that lowers a level and gets no answer goes out over the FastChannel in the same pass. In the passes after it both clusters'
+  FastChannel words come before the next mailbox request, which no longer waits 10 ms for a channel that is still taken, nor longer than
+  5 ms for its answer. The mailbox is asked in each pass as before, and only its answer ends the state: nothing is raised until then.
+- That request asks for the level in force and not for the ladder's when that is faster: the firmware may take it at any time.
+- Because a lost request may be taken late, the word is written again and again, each time a new one (the level, then the one below; at the
+  slowest level the one above). Each stands for 12 ms: a firmware that looks every 8 ms, and for a change only, saw the same word each time
+  while it went to and fro with every pass of 5.7 ms, and a cluster stayed at 4.3 GHz (model, up to 129 °C in the first version, 04137a314).
+- A lost level check does not end the level checks. Before, one `LEVEL_GET` without an answer stopped them until some other message had one.
+
+In the model the first lost request costs 60 ms and the die reaches 109.9 °C (101.6 °C with a mailbox that answers; 114.9 °C on an 80 °C
+board); with every answer 52 ms to 3 s late, at most 112 °C. **Not covered:** a mailbox that answers every message, but only after 20 to 50 ms
+(0.2 ms on average on the tablet). Nothing is lost then, only each pass is slow, and the model reaches 113 to 151 °C, as in every version
+before. The FastChannel does not help for a cluster that has none or allows no LEVEL_SET (then the mailbox alone, as before; the watch has
+no way either), nor when the CPU control processor itself stands: then only the halt at 125 °C is left. A level above sustained becomes
+sustained. Whether the firmware reads the word while its mailbox is silent is not known. `machdep.piano_cpufreq_state` has `scmi_msgs`,
+`scmi_failed`, `scmi_unanswered` (of the failed: no valid answer), `scmi_last_failed=message:status` and `fc_lowered` (these writes).
+
+**18.12 The firmware's own level and limit words** (W-236, 2026-12-26). The receive half of the CPUCP mailbox has one 64-bit word per slot,
+at `0x16430100 + 8*i` (Linux `qcom-cpucp-mbox.c`). `DESCRIBE_FASTCHANNEL` names slots 3 and 4 (`0x16430118`, `0x16430120`) for the level of
+domains 0 and 1; until now the window check refused them (`refused outside CPUCP windows`, `get=0`). Slots 5 and 6 (`0x16430128`,
+`0x16430130`) are where stock's `qcom-cpufreq-thermal` takes the firmware's limit, in kHz. Linux and the OnePlus port read the level there.
+
+- **The window**: the first page of `0x16430000`, mapped read only, and only for a LEVEL_GET channel. A channel to write or a doorbell in it
+  is refused, and so is the rest of the block with its status, clear and enable registers. Nothing is acknowledged or enabled.
+- **The level word replaces the message only when there is nothing to correct**: it equals the driver's request, no ceiling is lowered (heat,
+  skin, battery, Power Saver, a cap, a sweep pin), no High Power lease, no lost request. Any other case asks by message as before, also
+  when the word is no level of the table or there is no word; and 1 of 16 checks that could use the word asks both and compares.
+- **A wrong or old word cannot lead to a higher clock.** It is never a request: every request, correction and repeat needs the message's
+  answer. A word that differs from the request costs one message. One that wrongly equals it hides the true level for at most 16
+  checks (about 16 s), and only while no limit is lowered; then the top level is allowed anyway, so what it can hide is a slower clock.
+- **Time and mailbox load**: a check by word is one uncached read; a message takes about 80 us and up to 60 ms without an answer. s94b sends
+  two level messages a second. In the model at rest 20 messages do the work of 316 (160 s). Under a lowered ceiling the load stays as
+  it was. The failed messages (609 of 34,126 on tablet 1) were level checks and should fall with their number (inferred).
+- **`machdep.piano_cpufreq_state`** has per cluster `fc_level=` and `fw_limit=` (the two words, raw, hex; missing when the page is not
+  mapped), read by the caller's own thread, so also while the thermal thread stands still; and `fc_checks=` (checks that could use the word),
+  `fc_same=`, `fc_differs=` (word against message, wherever both were read; a level change between the two reads counts as a difference).
+- **`fw_limit` decides nothing in the driver.** Zero proves nothing: the word may stay 0 while its slot's enable bit (`0x16434c00`), which we
+  leave alone, is clear.
+
+Not shown on a tablet yet: that our kernel may read the page, and that the word follows the level.
+
 ### CPU junction ladder = step_wise (2026-12-15)
 
-`Governor::thermal` uses the step-wise ladder for both CPU clusters and mirrors Linux/Android `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
+`Governor::thermal`'s ladder path (both CPU clusters; the default when `machdep.piano_cpufreq_prop_junction=0`, with the proportional loop unchanged) now follows `step_wise` per sensor poll instead of trend-blind 50 ms step-downs and `riseMs`/bridge-band cool dwells. Per-domain telemetry appends `lad_dn`, `lad_up`, `lad_clr`, and `lad_trip` right after `hot_dC` in `machdep.piano_cpufreq_state`. Host coverage: [stepwise_host.cpp](../../package/PianoThermal/tests/stepwise_host.cpp).
 
-| # | Linux / Android (`drivers/thermal`, behaviour only) | PianoThermal (`package/PianoThermal`) | Before | Decision |
-|---|---|---|---|---|
-| 1 | 95 °C trip, 8 °C hysteresis (Android DT cpu0/cpu6 emergency trips) | Trip 95 °C (`Cluster.h:33`), release 87 °C (`Cluster.h:33,:41`) or 92 °C cool recovery (`Cluster.h:53`) | same / justified | Unchanged |
-| 2 | Throttled at/over threshold; threshold is trip before crossing, trip − hysteresis after (`thermal_core.c:376-388`, `gov_step_wise.c:83`) | Tripped state set at `hotExcessDeci >= 0`, cleared only by row 8 (`Governor.h:509-531`) | different | Adopted |
-| 3 | Per-poll trend from current vs previous zone temperature: rising, falling, or stable (`thermal_helpers.c:25-40`) | Trend of each cpu-* zone's own reading against its previous poll; none = unknown (`Governor.h` thermalLadder) | missing | Adopted (per zone since 2026-12-20) |
-| 4 | First evaluation over threshold steps down one cooling state regardless of trend (`gov_step_wise.c:46-51`) | First trip crossing or unknown trend at/over trip steps one level down (`Governor.h:510-516`) | same | Kept |
-| 5 | Throttled and rising steps down one state per poll (`gov_step_wise.c:53-55`) | At/over trip (`hotExcessDeci >= 0`) and rising: one level down per poll, no 50 ms minimum; tripped under the trip and rising: hold (`Governor.h:512-516`) | different | Adopted over trip; hold under trip (deliberate: trip stays the bound under bursty light load) |
-| 5b | None in `step_wise` (Android relies on LMh and a 105 °C daemon trip behind it) | Backstop at `hotExcessDeci >= 50` (trip + 5 °C): one level down per poll regardless of trend (`Governor.h:512-516`) | missing | Added (prevents sensor noise stalling above the trip; never stacks with row 5) |
-| 6 | Throttled and falling steps up one state per poll while keeping at least one state of throttling (`gov_step_wise.c:63-66`) | At/over the trip and falling: hold (no lift at/over the trip, since 2026-12-20); tripped under the trip, in the band and falling: one level up per poll, up to `top` (`Governor.h` thermalLadder) | different | Changed 2026-12-20: the hotspot answers a one-level step within a 10 ms poll, so the lift on the fall its own step made turned every poll into a step and left the level ungoverned between the trip and the +5 °C backstop (pad2 Step 84 heavy load: c1 median 97.7 °C, 70 % of the load at/over 97 °C, 17.6k steps each way in 300 s). Linux polls the 95 °C nodes every 250 ms; stock Android's zones run to 104-105 °C. stepwise_host 3i replays the trace (at/over 97 °C 91.9 % -> 0.1 %, settled peak 101.8 -> 97.4 °C, mean cap 2584 -> 2320 MHz); 3c soak mean 97.9 -> 95.0 °C |
-| 7 | Throttled and stable holds (`gov_step_wise.c:76`) | Tripped and stable holds (`Governor.h:509-537`) | different | Adopted |
-| 8 | Below threshold and falling clears the cap at once (`gov_step_wise.c:67-73`) | Tripped, `releaseExcessDeci < 0`, and falling: restore `top` and clear tripped at once (`Governor.h:526-531`) | different | Adopted (replaces `riseMs` cool dwell and bridge band) |
-| 9 | Below threshold and rising/stable keeps target (`gov_step_wise.c:76`) | Tripped, under release, rising/stable/unknown: hold until the next falling poll clears (`Governor.h:526-531`) | different | Adopted |
-| 10 | 4 ms passive polling while crossed (`thermal_core.c:291-294`) | 5 ms fast poll within 10 °C of a trip or while limited (`Cluster.h:168-176`) | same | Unchanged (one step per `thermal()` call) |
-| 11 | Per-zone instances; cooling device takes deepest target (`thermal_helpers.c:166-178`) | One decision per cpu-* zone from the cluster's present state (`Cluster.h` clusterThermal fills `ZoneReadings`, `Governor::bindZones`), the cluster limit = the deepest zone target; a zone stable at/over its trip holds the present state (Linux keeps that zone's own target) | different (single hottest series until 2026-12-20) | Adopted 2026-12-20: the hottest series read a change of the hottest zone as rising/falling noise and dithered down/up at 98-99 C (pad1 Step 83 Weather, c1 335 down / 342 up in 60 s, 99.2 C peak); stepwise_host 3h replays it (single series 99.4 C, per zone 95.4 C sustained / 96.9 C burst peak) |
-| 12 | Cooling state *n* maps to the *n*-th OPP below top (`cpufreq_cooling.c:473-488`) | One OPP level per step (`Governor.h:514,:520,:534`) | same | Unchanged |
-| 13 | Critical/hot trips handled outside `step_wise` (`gov_step_wise.c:132-135`) | Invalid reading or cut forces slowest level at once (`Governor.h:499-504`) with tripped kept set for rows 6/8 recovery | same intent | Kept |
+Two references with different rules (corrected 2026-12-25; the table used to give the Linux 7.4 rules as "Linux / Android"): the
+tablet's stock Android runs GKI 6.6, the Ubuntu port runs Linux 7.4. The file:line references are to `drivers/thermal` of the
+kernel named in the column.
+
+| # | Stock Android (GKI 6.6) | Ubuntu port (Linux 7.4) | PianoThermal (`package/PianoThermal`) | Before | Decision |
+|---|---|---|---|---|---|
+| 1 | 95 °C trip, 8 °C hysteresis on nine of the sixteen cpu zones (cpu0/cpu6 emergency trips) | 105 °C trip, 5 °C hysteresis on the same nine zones, 118 °C on the other seven | Trip 95 °C, release 87 °C or 92 °C cool recovery (`Cluster.h` cpuJunctionTrips, sensorRelease) | same / justified | Unchanged |
+| 2 | Throttled at/over the trip itself; the hysteresis only sets the interrupt window (`gov_step_wise.c:92`, `thermal_trip.c:69`) | Throttled at/over threshold; threshold is trip before crossing, trip − hysteresis after (`thermal_core.c:376-388`, `gov_step_wise.c:83`) | Tripped state set at `hotExcessDeci >= 0`, cleared only by row 8 (`Governor.h:509-531`) | different | Adopted |
+| 3 | The same trend | Per-poll trend from current vs previous zone temperature: rising, falling, or stable (`thermal_helpers.c:25-40`) | Trend of each cpu-* zone's own reading against its previous poll; none = unknown (`Governor.h` thermalLadder) | missing | Adopted (per zone since 2026-12-20) |
+| 4 | The same: an instance's first evaluation at/over the trip steps down one state regardless of trend | First evaluation over threshold steps down one cooling state regardless of trend (`gov_step_wise.c:46-51`) | First trip crossing or unknown trend at/over trip steps one level down (`Governor.h:510-516`) | same | Kept |
+| 5 | The same, at/over the trip only (`gov_step_wise.c:57-58`) | Throttled and rising steps down one state per poll (`gov_step_wise.c:53-55`) | At/over trip (`hotExcessDeci >= 0`) and rising: one level down per poll, no 50 ms minimum; tripped under the trip and rising: hold (`Governor.h:512-516`) | different | Adopted over trip; hold under trip (deliberate: trip stays the bound under bursty light load) |
+| 5b | None | None | Backstop at `hotExcessDeci >= 50` (trip + 5 °C): one level down per poll regardless of trend (`Governor.h:512-516`) | missing | Added (prevents sensor noise stalling above the trip; never stacks with row 5) |
+| 6 | At/over the trip and falling: holds ("do nothing", `gov_step_wise.c:23`); under it and falling: up one state per poll (`:60-64`) | Throttled and falling steps up one state per poll while keeping at least one state of throttling (`gov_step_wise.c:63-66`) | At/over the trip and falling: hold (no lift at/over the trip, since 2026-12-20); tripped under the trip, in the band and falling: one level up per poll, up to `top` (`Governor.h` thermalLadder) | different | Changed 2026-12-20: the hotspot answers a one-level step within a 10 ms poll, so the lift on the fall its own step made turned every poll into a step and left the level ungoverned between the trip and the +5 °C backstop (pad2 Step 84 heavy load: c1 median 97.7 °C, 70 % of the load at/over 97 °C, 17.6k steps each way in 300 s). Stock 6.6 holds here too. stepwise_host 3i replays the trace (at/over 97 °C 91.9 % -> 0.1 %, settled peak 101.8 -> 97.4 °C, mean cap 2584 -> 2320 MHz); 3c soak mean 97.9 -> 95.0 °C |
+| 7 | Holds | Throttled and stable holds (`gov_step_wise.c:76`) | Tripped and stable holds (`Governor.h:509-537`) | different | Adopted |
+| 8 | No clear: up one state per poll all the way (`gov_step_wise.c:60-64`) | Below threshold and falling clears the cap at once (`gov_step_wise.c:67-73`) | Tripped, `releaseExcessDeci < 0`, and falling: restore `top` and clear tripped at once (`Governor.h:526-531`) | different | Adopted (replaces `riseMs` cool dwell and bridge band) |
+| 9 | Holds (only a falling zone lifts) | Below threshold and rising/stable keeps target (`gov_step_wise.c:76`) | Tripped, under release, rising/stable/unknown: hold until the next falling poll clears (`Governor.h:526-531`) | different | Adopted |
+| 10 | 4 ms passive polling | 10 ms passive polling while crossed (`thermal_core.c:291-294`) | 5 ms fast poll within 10 °C of a trip or while limited (`Cluster.h:168-176`) | same | Unchanged (one step per `thermal()` call) |
+| 11 | One work item per zone, each stepping in turn from the live state (up to four steps per interval on the prime cluster); the deepest target applies | The same, zones in turn; the deepest target applies (`thermal_helpers.c:166-178`) | One decision per cpu-* zone from the cluster's present state (`Cluster.h` clusterThermal fills `ZoneReadings`, `Governor::bindZones`), the cluster limit = the deepest zone target; a zone stable at/over its trip holds the present state (Linux keeps that zone's own target) | different (single hottest series until 2026-12-20) | Adopted 2026-12-20: the hottest series read a change of the hottest zone as rising/falling noise and dithered down/up at 98-99 C (pad1 Step 83 Weather, c1 335 down / 342 up in 60 s, 99.2 C peak); stepwise_host 3h replays it (single series 99.4 C, per zone 95.4 C sustained / 96.9 C burst peak) |
+| 12 | The same | Cooling state *n* maps to the *n*-th OPP below top (`cpufreq_cooling.c:473-488`) | One OPP level per step (`Governor.h:514,:520,:534`) | same | Unchanged |
+| 13 | The same; a 120 °C core pause above | Critical/hot trips handled outside `step_wise` (`gov_step_wise.c:132-135`) | Invalid reading or cut forces slowest level at once (`Governor.h:499-504`) with tripped kept set for rows 6/8 recovery | same intent | Kept |
 
 ### A CPU-zone trip never caps the GPU (2026-12-17)
 
