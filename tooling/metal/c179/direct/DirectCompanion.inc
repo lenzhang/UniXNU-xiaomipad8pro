@@ -12,7 +12,14 @@
 
 static NAMDirectBuffer* importSurface(id<MTLDevice> device, IOSurfaceRef surface, const char*& error);
 
-static constexpr double directXRMinimum = -384.0 / 510, directXRMaximum = 639.0 / 510;
+// The range Apple's GPUs keep an extended-range colour in (gfx/air.h): MTL 555 alone blends in another range than
+// it stores.
+static uint8_t directExtendedRange(const tex::VideoCodec& codec)
+{
+    if (!(codec.flags & PIANO_VIDEO_SRGB))
+        return GFX_RANGE_ENCODED;
+    return codec.alpha ? GFX_RANGE_LINEAR : GFX_RANGE_SPLIT;
+}
 
 // The codec of a texture whose memory holds the coded texels. A multisample or memoryless XR texture is
 // stored as the companion's format to begin with (directAttachmentStorage) and has none.
@@ -444,9 +451,13 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                 input.loadAction == MTLLoadActionLoad,
                 action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve);
             auto clear = input.clearColor;
-            if (codec->extended())
+            if (codec->extended()) {
+                const auto range = directExtendedRange(*codec);
+                const double low = gfx_xr_minimum(range == GFX_RANGE_LINEAR), high = gfx_xr_maximum(range != GFX_RANGE_ENCODED);
                 for (double* value : {&clear.red, &clear.green, &clear.blue})
-                    *value = std::clamp(std::isnan(*value) ? 0 : *value, directXRMinimum, directXRMaximum);
+                    *value = std::clamp(std::isnan(*value) ? 0 : *value, low, high);
+                clear.alpha = std::clamp(std::isnan(clear.alpha) ? 0 : clear.alpha, 0.0, 1.0);
+            }
             if (!codec->alpha)
                 clear.alpha = 1;
             output.clearColor = clear;

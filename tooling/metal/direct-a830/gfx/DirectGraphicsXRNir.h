@@ -3,7 +3,9 @@
 
 #include "DirectGraphicsXR.h"
 #include "DirectVideoConversion.h"
+#include "air.h"
 #include "nir_builder.h"
+#include "nir_lower_blend.h"
 
 // Shared with the host differential test, which folds these NIR operations
 // on the sampled UNORM values computed from a Gen8 texture descriptor.
@@ -35,19 +37,88 @@ gfx_decode_xr(nir_builder *b, nir_def *value, enum gfx_xr_class format, bool gat
     return nir_f2fN(b, color, value->bit_size);
 }
 
-// A fragment colour (its channels from `first` on) in the range an extended-range attachment holds.
+// A colour (its channels from `first` on) in the range of an extended-range attachment: one that is only written,
+// or one that a blend or a framebuffer fetch works on.
 static inline nir_def *
-gfx_clamp_extended(nir_builder *b, nir_def *value, unsigned first, bool srgb)
+gfx_clamp_extended(nir_builder *b, nir_def *value, unsigned first, enum gfx_extended_range range, bool written)
 {
+    const float low = gfx_xr_minimum(range == GFX_RANGE_LINEAR);
+    const float high = gfx_xr_maximum(range == GFX_RANGE_LINEAR || (range == GFX_RANGE_SPLIT && written));
     nir_def *channels[4];
     for (unsigned i = 0; i < value->num_components; ++i) {
         nir_def *x = nir_channel(b, value, i);
         channels[i] = first + i == 3 ? nir_fsat(b, x) :
-            nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, gfx_xr_minimum(srgb), x->bit_size)),
-                     nir_imm_floatN_t(b, gfx_xr_maximum(srgb), x->bit_size));
+            nir_fmin(b, nir_fmax(b, x, nir_imm_floatN_t(b, low, x->bit_size)),
+                     nir_imm_floatN_t(b, high, x->bit_size));
     }
     return nir_vec(b, channels, value->num_components);
 }
+
+static inline enum pipe_blendfactor
+gfx_blend_factor(uint8_t metal, bool source)
+{
+    static const uint8_t factors[] = {
+        PIPE_BLENDFACTOR_ZERO, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_SRC_COLOR, PIPE_BLENDFACTOR_INV_SRC_COLOR,
+        PIPE_BLENDFACTOR_SRC_ALPHA, PIPE_BLENDFACTOR_INV_SRC_ALPHA, PIPE_BLENDFACTOR_DST_COLOR, PIPE_BLENDFACTOR_INV_DST_COLOR,
+        PIPE_BLENDFACTOR_DST_ALPHA, PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE,
+        PIPE_BLENDFACTOR_CONST_COLOR, PIPE_BLENDFACTOR_INV_CONST_COLOR, PIPE_BLENDFACTOR_CONST_ALPHA, PIPE_BLENDFACTOR_INV_CONST_ALPHA,
+        PIPE_BLENDFACTOR_SRC1_COLOR, PIPE_BLENDFACTOR_INV_SRC1_COLOR, PIPE_BLENDFACTOR_SRC1_ALPHA, PIPE_BLENDFACTOR_INV_SRC1_ALPHA};
+    if (metal < ARRAY_SIZE(factors))
+        return (enum pipe_blendfactor)factors[metal];
+    return source ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_ZERO; // Metal's Unspecialized factor
+}
+
+static inline enum pipe_blend_func
+gfx_blend_func(uint8_t metal)
+{
+    static const uint8_t funcs[] = {PIPE_BLEND_ADD, PIPE_BLEND_SUBTRACT, PIPE_BLEND_REVERSE_SUBTRACT, PIPE_BLEND_MIN, PIPE_BLEND_MAX};
+    return (enum pipe_blend_func)(metal < ARRAY_SIZE(funcs) ? funcs[metal] : PIPE_BLEND_ADD);
+}
+
+// One blend of an extended-range attachment on 32-bit RGBA vectors: Apple's GPUs clamp the sources, the
+// destination, the blend colour (NULL: no factor names it) and the result.
+static inline nir_def *
+gfx_blend_extended(nir_builder *b, const struct gfx_extended_output *out, nir_def *source, nir_def *source1,
+                   nir_def *destination, nir_def *color)
+{
+    const enum gfx_extended_range range = (enum gfx_extended_range)out->range;
+    const nir_lower_blend_rt rt = {
+        .format = PIPE_FORMAT_R16G16B16A16_FLOAT,
+        .rgb = {gfx_blend_func(out->rgb_operation), gfx_blend_factor(out->source_rgb, true),
+                gfx_blend_factor(out->destination_rgb, false)},
+        .alpha = {gfx_blend_func(out->alpha_operation), gfx_blend_factor(out->source_alpha, true),
+                  gfx_blend_factor(out->destination_alpha, false)},
+        .colormask = 0xf,
+    };
+    color = color ? gfx_clamp_extended(b, color, 0, range, false) : nir_imm_zero(b, 4, 32);
+    nir_def *result = nir_color_blend(b, gfx_clamp_extended(b, source, 0, range, false),
+                                      source1 ? gfx_clamp_extended(b, source1, 0, range, false) : NULL,
+                                      gfx_clamp_extended(b, destination, 0, range, false), &rt, false);
+    // Mesa's helper loads the blend colour as a system value, which ir3 does not have.
+    nir_foreach_instr_reverse_safe(instr, nir_cursor_current_block(b->cursor)) {
+        if (instr->type != nir_instr_type_intrinsic ||
+            nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_load_blend_const_color_rgba)
+            continue;
+        nir_def_rewrite_uses(&nir_instr_as_intrinsic(instr)->def, color);
+        nir_instr_remove(instr);
+        break;
+    }
+    return gfx_clamp_extended(b, result, 0, range, false);
+}
+
+static inline bool
+gfx_blend_names(const struct gfx_extended_output *out, unsigned first, unsigned last)
+{
+    const uint8_t factors[] = {out->source_rgb, out->destination_rgb, out->source_alpha, out->destination_alpha};
+    for (unsigned i = 0; i < ARRAY_SIZE(factors); ++i)
+        if (factors[i] >= first && factors[i] <= last)
+            return true;
+    return false;
+}
+
+// MTLBlendFactorBlendColor ... OneMinusBlendAlpha, MTLBlendFactorSource1Color ... OneMinusSource1Alpha
+static inline bool gfx_blend_names_color(const struct gfx_extended_output *out) { return gfx_blend_names(out, 11, 14); }
+static inline bool gfx_blend_names_source1(const struct gfx_extended_output *out) { return gfx_blend_names(out, 15, 18); }
 
 // The affine XR transform commutes with interpolation. Direct binds
 // predecoded RGBA16Float for filterable extended-sRGB images. Raw loads

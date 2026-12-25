@@ -207,6 +207,12 @@ struct BlendAttachment {
 // and one of its four factors is a Source1 one.
 bool reads_second_source(const BlendAttachment& attachment);
 
+// Whether the blend of colours inside a range that holds 0 and of alphas in [0, 1] cannot leave it: the blender
+// clamps nothing on a float attachment, Apple's GPUs clamp every blend of an extended-range one. False too for a
+// colour that depends on the destination, if the attachment may hold (clamp_destination) or a factor may be
+// (BlendColor) a value outside the range.
+bool blend_stays_in_range(const BlendAttachment& attachment, bool clamp_destination);
+
 // MTLRenderPipelineDescriptor blend state plus setBlendColor: and the sample
 // mask the pipeline carries (all samples enabled by default).
 struct BlendState {
