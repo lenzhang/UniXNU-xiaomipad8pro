@@ -120,13 +120,14 @@ constexpr uint32_t event_word(vgt_event_type event)
 
 // tu_init_hw's static block (render/DirectStreamState.hpp), which Turnip writes for compute-only
 // command buffers too: a compute stream starts from the reference's state, not from what the
-// previous client left (TPL1_MODE_CNTL, read by every texture fetch, among it). The compute thread
-// selection follows it again.
+// previous client left (TPL1_MODE_CNTL, read by every texture fetch, among it). Only the registers,
+// on BR, which the preamble has selected and compute runs on. The preamble is an IB2 that BV does
+// not enter, because IB1 selected BR first (timing endpoints): selecting both threads here waits for
+// BV for ever and hangs the GPU (StreamWalk.hpp).
 std::vector<uint32_t> compute_stream_state()
 {
-    const std::array restore{pm4_pkt7_hdr(CP_THREAD_CONTROL, 1), br_compute};
     std::vector<uint32_t> words;
-    render::emit_stream_state(words, restore);
+    render::append_stream_registers(words);
     return words;
 }
 

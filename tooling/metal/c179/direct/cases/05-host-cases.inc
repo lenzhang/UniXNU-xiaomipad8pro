@@ -126,9 +126,9 @@ std::vector<uint32_t> computeProgram(Mapping& buffer, uint32_t tag = computeTag)
     constexpr uint32_t thread = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) | CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
     std::vector<uint32_t> preamble{pm4_pkt7_hdr(CP_THREAD_CONTROL, 1), thread,
         pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_INVALIDATE7, pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0)};
-    // The stream-start block the engine's compute preamble carries (pm4.cpp build_preamble), then the
-    // compute thread selection again and the cs_state update.
-    piano::a830::render::emit_stream_state(preamble, std::array{pm4_pkt7_hdr(CP_THREAD_CONTROL, 1), thread});
+    // The stream-start block the engine's compute preamble carries (pm4.cpp build_preamble), on the
+    // thread already selected, then the cs_state update.
+    piano::a830::render::append_stream_registers(preamble);
     const auto update = SP_UPDATE_CNTL(A8XX, .cs_state = true);
     appendRegister(preamble, update.reg, {static_cast<uint32_t>(update.value)});
     preamble.insert(preamble.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0),

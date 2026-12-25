@@ -31,8 +31,11 @@
 // staging / UBWC copies run only the 2D engine (CP_BLIT), which reads none of
 // the block's registers; their stream grammar (decode_blit_stream, and the
 // render mock's copy interpreter) admits no other register write. The block goes right after
-// the stream's own thread selection, on both CP threads (tu_init_hw selects
-// CP_SET_THREAD_BOTH first), and the stream's selection is then repeated.
+// the stream's own thread selection. A pass primary (IB1) writes it on both CP
+// threads (tu_init_hw selects CP_SET_THREAD_BOTH first) and then repeats its
+// selection. The compute preamble writes it on BR alone, the thread compute
+// runs on: it is an IB2, and a thread switch in a buffer that BV did not enter
+// stops the ring (StreamWalk.hpp). Turnip's block is in IB1.
 
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +61,9 @@ struct StreamStateRegister {
 // One entry per register, in register order; the last value the reference
 // leaves in the register.
 std::span<const StreamStateRegister> stream_state();
+
+// Appends the block alone, as runs of consecutive registers, for the threads already selected.
+void append_stream_registers(std::vector<uint32_t>& words);
 
 // Appends CP_THREAD_CONTROL(BOTH), the block as runs of consecutive registers,
 // and then `restore` (the pass builder's own thread selection) to `words`.

@@ -150,9 +150,8 @@ std::span<const StreamStateRegister> stream_state()
     return table;
 }
 
-void emit_stream_state(std::vector<uint32_t>& words, std::span<const uint32_t> restore)
+void append_stream_registers(std::vector<uint32_t>& words)
 {
-    detail::append_packet(words, CP_THREAD_CONTROL, {CP_SET_THREAD_BOTH});
     const auto table = stream_state();
     std::vector<uint32_t> run;
     for (size_t i = 0; i < table.size();) {
@@ -165,6 +164,12 @@ void emit_stream_state(std::vector<uint32_t>& words, std::span<const uint32_t> r
         detail::append_registers(words, table[i].reg, run);
         i = end;
     }
+}
+
+void emit_stream_state(std::vector<uint32_t>& words, std::span<const uint32_t> restore)
+{
+    detail::append_packet(words, CP_THREAD_CONTROL, {CP_SET_THREAD_BOTH});
+    append_stream_registers(words);
     words.insert(words.end(), restore.begin(), restore.end());
 }
 
