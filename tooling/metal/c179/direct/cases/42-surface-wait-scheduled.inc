@@ -805,6 +805,9 @@ static void dm197(id<MTLDevice> device, char** argv)
     }
     // The mark ends with the import: the same IOSurface, let go and imported again, is asked for again.
     {
+        const auto hostStats = symbol<void (*)(DirectHostStats*)>("piano_phase3_host_stats");
+        DirectHostStats before{};
+        hostStats(&before);
         const PixelSurface again(kSize, kSize, false);
         for (unsigned i = 0; i < 2; ++i) {
             @autoreleasepool {
@@ -818,15 +821,14 @@ static void dm197(id<MTLDevice> device, char** argv)
                            i == 0, 1);
                 }
             }
-            const auto imports = symbol<void (*)(DirectHostStats*)>("piano_phase3_host_stats");
             DirectHostStats stats{};
             for (unsigned tries = 0; tries < 200; ++tries) {
-                imports(&stats);
-                if (stats.liveImports <= 3)   // screen, second, capture
+                hostStats(&stats);
+                if (stats.liveImports <= before.liveImports)
                     break;
                 usleep(5000);
             }
-            require(stats.liveImports <= 3, "dm197 the import ends with its texture");
+            require(stats.liveImports <= before.liveImports, "dm197 the import ends with its texture");
         }
     }
     // A process that is not WindowServer: one privileged request in its life, whichever it is, and every submit waits.
