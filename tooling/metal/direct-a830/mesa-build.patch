@@ -278,6 +278,47 @@ diff --git a/src/compiler/nir/nir_clone.c b/src/compiler/nir/nir_clone.c
     nloop->partially_unrolled = loop->partially_unrolled;
     nloop->do_while = loop->do_while;
  
+diff --git a/src/compiler/nir/nir_loop_analyze.c b/src/compiler/nir/nir_loop_analyze.c
+--- a/src/compiler/nir/nir_loop_analyze.c
++++ b/src/compiler/nir/nir_loop_analyze.c
+@@ -66,6 +66,24 @@
+ 
+    /* The pass flags are only correct within the loop. */
+    return instr->block->index >= nir_loop_first_block(state->loop)->index;
++}
++
++/* Whether a whole number is moved to a texel's centre: x + 0.5. */
++static bool
++is_texel_centre(const nir_alu_instr *alu)
++{
++   if (alu->op != nir_op_fadd || alu->def.num_components != 1 || alu->def.bit_size != 32)
++      return false;
++
++   for (unsigned i = 0; i < 2; i++) {
++      const nir_alu_instr *whole = nir_src_as_alu(alu->src[!i].src);
++      if (nir_src_is_const(alu->src[i].src) && whole &&
++          nir_src_comp_as_float(alu->src[i].src, alu->src[i].swizzle[0]) == 0.5 &&
++          (whole->op == nir_op_u2f32 || whole->op == nir_op_i2f32))
++         return true;
++   }
++
++   return false;
+ }
+ 
+ /** Calculate an estimated cost in number of instructions
+@@ -108,6 +126,12 @@
+       return 0;
+    }
+ 
++   /* Piano: the translator reads a nearest sampler's texel at its centre
++    * (W-223). Such a loop unrolls as it would reading at the whole number.
++    */
++   if (is_texel_centre(alu))
++      return 0;
++
+    if (alu->op == nir_op_flrp) {
+       if ((options->lower_flrp16 && alu->def.bit_size == 16) ||
+           (options->lower_flrp32 && alu->def.bit_size == 32) ||
 diff --git a/src/compiler/nir/nir_opt_loop_unroll.c b/src/compiler/nir/nir_opt_loop_unroll.c
 index 9b259b5..3168ca4 100644
 --- a/src/compiler/nir/nir_opt_loop_unroll.c

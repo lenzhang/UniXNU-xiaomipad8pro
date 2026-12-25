@@ -851,6 +851,77 @@ merge:
    out[1] = 0;
 }
 
+/* ---- mesa-build.patch, nir_loop_analyze: a texel's centre is free ------- */
+
+/* Whether a loop of two trips unrolls that reads at a whole number and adds
+ * `filler` more instructions; with an offset it reads at x + offset, or adds
+ * the offset to the last of these instructions instead. */
+static bool
+unrolls(unsigned filler, bool is_signed, float offset, bool last)
+{
+   nir_builder b = begin("texel-centre");
+   nir_def *at = input(&b, 0);
+   nir_def *step = input(&b, 1);
+   nir_variable *i = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_variable *sum = nir_local_variable_create(b.impl, glsl_float_type(), "sum");
+   nir_store_var(&b, i, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, sum, nir_imm_float(&b, 0), 1);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_def *n = nir_load_var(&b, i);
+      nir_break_if(&b, nir_uge_imm(&b, n, 2));
+      nir_def *x = nir_iadd(&b, at, n);
+      x = is_signed ? nir_i2f32(&b, x) : nir_u2f32(&b, x);
+      if (offset && !last)
+         x = nir_fadd_imm(&b, x, offset);
+      for (unsigned k = 0; k < filler; ++k)
+         x = nir_fmax(&b, x, step);
+      if (offset && last)
+         x = nir_fadd_imm(&b, x, offset);
+      nir_store_var(&b, sum, nir_fadd(&b, nir_load_var(&b, sum), x), 1);
+      nir_store_var(&b, i, nir_iadd_imm(&b, n, 1), 1);
+   }
+   nir_pop_loop(&b, loop);
+   output(&b, 0, nir_load_var(&b, sum));
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_copy_prop(b.shader);
+   nir_opt_loop_unroll(b.shader);
+   bool looped = false;
+   foreach_list_typed(nir_cf_node, node, node, &nir_shader_get_entrypoint(b.shader)->body)
+      looped |= node->type == nir_cf_node_loop;
+   ralloc_free(b.shader);
+   return !looped;
+}
+
+static bool
+texel_centre(void)
+{
+   /* The largest loop that still unrolls does so with the centre added, and
+    * with nothing else added. */
+   unsigned filler = 0;
+   while (filler < 2048 && unrolls(filler + 1, false, 0, false))
+      ++filler;
+   CHECK(filler && filler < 2048);
+   static const struct {
+      bool is_signed;
+      float offset;
+      bool last, want;
+   } reads[] = {{false, 0.5f, false, true}, {true, 0.5f, false, true}, {false, 0.25f, false, false},
+                {true, -0.5f, false, false}, {false, 0.5f, true, false}};
+   bool ok = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(reads); ++i) {
+      if (unrolls(filler, reads[i].is_signed, reads[i].offset, reads[i].last) != reads[i].want) {
+         fprintf(stderr, "texel-centre: at the limit (%u instructions) %s + %g %s\n", filler,
+                 reads[i].last ? "another number" : reads[i].is_signed ? "i2f32(x)" : "u2f32(x)", reads[i].offset,
+                 reads[i].want ? "keeps the loop" : "unrolls the loop");
+         ok = false;
+      }
+   }
+   if (ok)
+      printf("texel-centre: a texel's centre does not count towards the unroll limit\n");
+   return ok;
+}
+
 /* 9232a22c366: ir3-nested-continue.comp */
 static void
 nested_continue_reference(const uint32_t *in, const uint32_t *id, uint32_t *out)
@@ -950,6 +1021,7 @@ main(int argc, char **argv)
       {"integer-saturate", integer_saturate},
       {"relative-output", relative_output},
       {"bool-shuffle", bool_shuffle},
+      {"texel-centre", texel_centre},
       {"early-merge", NULL, early_merge_reference},
       {"nested-continue", NULL, nested_continue_reference},
       {"image-coherence"},
