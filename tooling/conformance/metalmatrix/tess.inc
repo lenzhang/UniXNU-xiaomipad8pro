@@ -168,6 +168,21 @@ static NSString *tessRender(const TessPipe *p, int W, int H, float bendPx, int p
   return e ?: readColor(rt, 0, 0, NO);
 }
 
+// Metal promises no order between the views of an amplified draw: an M5 Pro paints them batch by batch, and a batch is as long
+// as the vertex function's outputs allow. A row whose views share a pixel shows that order, not the views, so it is refused.
+static NSString *tessViewsApart(const TessPipe *p, int W, int H, float shift, id<MTLBuffer> points, TessDraw draw) {
+  TessPipe once = *p;
+  once.fs = "tess_fs_one"; once.blend = YES;
+  gRaw.length = 0;
+  NSString *e = tessRender(&once, W, H, shift, 0, points, nil, nil, nil, draw, NULL);
+  int shared = 0;
+  const float *v = gRaw.bytes;
+  for (size_t i = 0; i < gRaw.length / 16; i++) shared += v[4 * i] > 1;
+  gRaw.length = 0;                       // the picture is not the result
+  gW = 0;
+  return e ?: shared ? [NSString stringWithFormat:@"%d pixels belong to more than one view: their order is not defined", shared] : nil;
+}
+
 static TessPoint tp(float x, float y, float r) { TessPoint p = {x, y, {r, 0, 0, 1}}; return p; }
 
 // The set of domain points of one patch (tess_*_mark), as a bitmap in readBufferU32 form.
@@ -470,14 +485,16 @@ static void famTess(void) {
         };
       }
       gTol = tolF(kind == 0 ? 0.006f : 0.004f, 0);
-      return tessRender(&p, 48, 8, 0, 0, points, buf(w.bytes, w.length), nil, before, ^(id<MTLRenderCommandEncoder> en) {
+      TessDraw draw = ^(id<MTLRenderCommandEncoder> en) {
         [en setTessellationFactorBuffer:factors offset:0 instanceStride:0];
         if (kind == 2) {
           const MTLVertexAmplificationViewMapping views[2] = {{0, 0}, {0, 0}};
           [en setVertexAmplificationCount:2 viewMappings:views];
         }
         TESS_DRAW(en, 4, 0, 4, 1, 0);
-      }, NULL);
+      };
+      if (kind == 2 && (err = tessViewsApart(&p, 48, 8, 0, points, draw))) return err;
+      return tessRender(&p, 48, 8, 0, 0, points, buf(w.bytes, w.length), nil, before, draw, NULL);
     });
   }
 
