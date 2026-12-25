@@ -7,8 +7,9 @@
 //   SCENE  desktop   wallpaper, menu bar, four windows with rounded clips and shadows (one moves), a blurred dock with icons
 //          weather   the desktop, and in front a 2116x1288 window whose picture changes every frame, with twelve blurred cards
 //                    of rounded, clipped content: many backdrop copies and several composite passes per frame
-//          capture   the desktop; every frame is also drawn into a new IOSurface and handed to a reader after
-//                    commitAndWaitUntilSubmitted, as WindowServer answers a screenshot
+//          capture   weather; every fifth frame is also drawn into a new IOSurface and handed to a reader after
+//                    commitAndWaitUntilSubmitted, as WindowServer answers a screenshot. ring_late_ms is how long after
+//                    that the ring has all of its passes: until then the reader's lock finds nothing to wait for (W-220)
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -114,7 +115,7 @@ int main(int argc, char** argv)
         const std::string scene = argv[2];
         const int frames = atoi(argv[3]), inFlight = atoi(argv[4]), warm = 12;
         const int W = argc > 6 ? atoi(argv[5]) : 3048, H = argc > 6 ? atoi(argv[6]) : 2032;
-        const bool weather = scene == "weather", capture = scene == "capture";
+        const bool capture = scene == "capture", weather = capture || scene == "weather";
         host<void(unsigned)>("piano_phase3_host_setup")(0);
         void* bundle = dlopen([@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"].fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
         if (!bundle) { std::printf("FAIL: dlopen %s\n", dlerror()); return 1; }
@@ -122,6 +123,8 @@ int main(int argc, char** argv)
         if (!device) { std::puts("FAIL: no device"); return 1; }
         host<void()>("piano_phase3_host_enable_display_holds")();
         host<void(uint32_t, uint32_t)>("piano_phase3_host_gpu_timeline")(20000, weather ? 60000 : 30000);
+        // Tablet 1, u5-m, Weather: 6.9 ms and 3.7 ms for a 52 MiB BO (WindowServer's samples over its allocations).
+        host<void(uint32_t, uint32_t)>("piano_phase3_host_large_bo_cost")(133000, 71000);
         id<MTLCommandQueue> queue = [device newCommandQueue];
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -203,6 +206,7 @@ int main(int argc, char** argv)
         DirectHostStats before{};
         double cpu = 0;
         unsigned early = 0, handed = 0;
+        double lateMs = 0, latestMs = 0;   // from the reader's turn to the ring having all of the picture's passes
         const CGPoint home = moved.position;
         for (int f = 0; f < warm + frames; ++f) {
             @autoreleasepool {
@@ -220,20 +224,24 @@ int main(int argc, char** argv)
                 [CATransaction commit];
                 [CATransaction flush];
                 shown.push_back(draw(chain[f % chain.size()]));
-                if (capture) {
+                if (capture && f % 5 == 0) {
                     // A frame of its own surface, and the reader the moment the call returns.
                     IOSurfaceRef surface = newSurface(W, H);
                     id<MTLTexture> target = [device newTextureWithDescriptor:td iosurface:surface plane:0];
-                    const auto was = stats().renders;
                     id<MTLCommandBuffer> done = draw(target);
-                    const auto at = stats().renders;
+                    const auto at = stats().submits;
+                    const auto returned = CACurrentMediaTime();
+                    [done waitUntilScheduled];   // a buffer that writes an IOSurface: every job of it is in the ring
+                    const double late = (CACurrentMediaTime() - returned) * 1e3;
                     [done waitUntilCompleted];
-                    const auto all = stats().renders;
                     if (f >= warm) {
                         ++handed;
-                        early += at < all;
+                        if (at < stats().submits) {
+                            ++early;
+                            lateMs += late;
+                            latestMs = std::max(latestMs, late);
+                        }
                     }
-                    (void)was;
                     CFRelease(surface);
                 }
                 while (shown.size() > size_t(inFlight)) {
@@ -249,18 +257,18 @@ int main(int argc, char** argv)
         for (auto cb : shown)
             failed += cb.status != MTLCommandBufferStatusCompleted;
         shown.clear();
-        usleep(600000);   // longer than the idle pool's 250 ms
+        usleep(6000000);   // longer than the idle pool (250 ms) and the pass scratch (two periods of 2 s, each up to 0.5 s late)
         const auto idle = stats();
         const auto per = [&](double v) { return v / frames; };
         std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u cpu_ms=%.2f kernel_calls=%.1f submits=%.2f "
                     "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f transient_mib=%.2f "
-                    "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u\n",
+                    "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u ring_late_ms=%.2f ring_latest_ms=%.2f\n",
                     scene.c_str(), frames, inFlight, W, H, failed, per(spent), per(after.kernelCalls - before.kernelCalls),
                     per(after.submits - before.submits), per(after.waits - before.waits), per(after.sleepingWaits - before.sleepingWaits),
                     per(after.boAllocs - before.boAllocs), per(after.boFrees - before.boFrees), per(after.freesRefused - before.freesRefused), per(after.boMaps - before.boMaps),
                     per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles),
                     per((after.transientBytes - before.transientBytes) / 1048576.0), after.peakTransientBytes / 1048576.0,
-                    after.peakLiveBytes / 1048576.0, after.liveBytes / 1048576.0, idle.liveBytes / 1048576.0, handed, early);
+                    after.peakLiveBytes / 1048576.0, after.liveBytes / 1048576.0, idle.liveBytes / 1048576.0, handed, early, early ? lateMs / early : 0, latestMs);
         return failed ? 1 : 0;
     }
 }

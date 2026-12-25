@@ -118,6 +118,9 @@ extern "C" void piano_phase3_host_stats(DirectHostStats*);
 // passes when its job ends. A zero-time query before that answers kIOReturnTimeout, a wait sleeps until it. Off (0, 0): every
 // job is done when it is asked for, so a host never has two frames in flight.
 extern "C" void piano_phase3_host_gpu_timeline(uint32_t nsPerJob, uint32_t nsPerDraw);
+// What an allocation and a free of a BO over the kernel's chunk ceiling (NativeAdrenoChunkMaxBoBytes: its pages come one by one)
+// cost the calling thread, in CPU time. 0, 0: nothing.
+extern "C" void piano_phase3_host_large_bo_cost(uint32_t allocNsPerMiB, uint32_t freeNsPerMiB);
 // peakLiveBytes and peakTransientBytes start again from the present state.
 extern "C" void piano_phase3_host_reset_peaks();
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
