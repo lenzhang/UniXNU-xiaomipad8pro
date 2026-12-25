@@ -180,5 +180,31 @@ static void dm194(id<MTLDevice> device, char**)
             o[0] = t.sample(s, float2(0.5), gradient2d(float2(0), float2(0)), min_lod_clamp(3)); })" options:nil error:&clampError];
     require(clampLibrary && [device newComputePipelineStateWithFunction:[clampLibrary newFunctionWithName:@"clamped"] error:&clampError],
             clampError ? clampError.localizedDescription.UTF8String : "dm194 min_lod_clamp");
+    // The same argument in a vertex and in a fragment function, in each form that takes it.
+    id<MTLLibrary> clampDraws = [device newLibraryWithSource:@R"(#include <metal_stdlib>
+        using namespace metal;
+        struct V { float4 p [[position]]; float3 c; };
+        vertex V gradient_v(uint i [[vertex_id]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+            V o; o.p = float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); o.c = t.sample(s, float2(0.5), gradient2d(float2(0), float2(0)), min_lod_clamp(3)).xyz; return o; }
+        vertex V plain_v(uint i [[vertex_id]]) { V o; o.p = float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); o.c = o.p.xyx; return o; }
+        fragment float4 passed(V v [[stage_in]]) { return float4(v.c, 1); }
+        fragment float4 implicit(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c.xy, min_lod_clamp(v.c.z)); }
+        fragment float4 biased(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c.xy, bias(1), min_lod_clamp(2.5), int2(1, 2)); }
+        fragment float4 gradient(V v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c.xy, gradient2d(v.c.xy, v.c.yz), min_lod_clamp(2)); }
+        fragment float4 layered(V v [[stage_in]], texture2d_array<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c.xy, 1, min_lod_clamp(2)); }
+        fragment float4 cubed(V v [[stage_in]], texturecube<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c, min_lod_clamp(2)); }
+        fragment float4 volume(V v [[stage_in]], texture3d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, v.c, min_lod_clamp(2)); }
+        fragment float4 compared(V v [[stage_in]], depth2d<float> t [[texture(0)]]) { constexpr sampler c(compare_func::less); return t.sample_compare(c, v.c.xy, v.c.z, min_lod_clamp(2)); })"
+                                                 options:nil error:&clampError];
+    require(clampDraws, clampError ? clampError.localizedDescription.UTF8String : "dm194 min_lod_clamp draws");
+    for (NSString* name in @[@"gradient_v", @"implicit", @"biased", @"gradient", @"layered", @"cubed", @"volume", @"compared"]) {
+        const bool vertex = [name isEqualToString:@"gradient_v"];
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [clampDraws newFunctionWithName:vertex ? name : @"plain_v"];
+        desc.fragmentFunction = [clampDraws newFunctionWithName:vertex ? @"passed" : name];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        require([device newRenderPipelineStateWithDescriptor:desc error:&clampError],
+                [NSString stringWithFormat:@"dm194 min_lod_clamp in %@: %@", name, clampError.localizedDescription].UTF8String);
+    }
     std::puts("dm-194: fast resource loading, spatial scaling, shared depth-stencil and multisample blits");
 }
