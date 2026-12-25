@@ -28,6 +28,9 @@ static void dm127(id<MTLDevice> device, char** argv)
     auto target = makeTarget(device, screen);
     const PixelSurface cursorSurface(64, 64, false);
     auto cursor = makeTarget(device, cursorSurface);
+    auto showSurface = symbol<decltype(&piano_phase3_host_show_surface)>("piano_phase3_host_show_surface");
+    showSurface(IOSurfaceGetID(screen.surface));
+    showSurface(IOSurfaceGetID(cursorSurface.surface));
 
     auto kernelEntry = symbol<decltype(&piano_phase3_host_kernel_entry)>("piano_phase3_host_kernel_entry");
     constexpr unsigned kLayers = 60, kSourcesPerLayer = 4, kFrames = 8, kIcons = 600, kOldFrames = 2;

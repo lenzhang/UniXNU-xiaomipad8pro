@@ -130,9 +130,11 @@ public:
         objects_ = [NSMutableDictionary dictionary];
         encoders_ = [NSMutableDictionary dictionary];
         cbs_ = [NSMutableDictionary dictionary];
+        scanout_ = [NSMutableDictionary dictionary];
         committed_ = [NSMutableArray array];
         holdSwap_ = reinterpret_cast<bool (*)(uint64_t*, uint64_t, uint64_t)>(
             dlsym(RTLD_DEFAULT, "piano_phase3_host_swap_fence_at"));
+        showSurface_ = reinterpret_cast<void (*)(uint32_t)>(dlsym(RTLD_DEFAULT, "piano_phase3_host_show_surface"));
         start_ = mach_absolute_time();
         mach_timebase_info(&timebase_);
     }
@@ -425,6 +427,9 @@ private:
                 ++c_.missingRefs;
             attachment.loadAction = MTLLoadAction(a[1]);
             attachment.storeAction = MTLStoreAction(a[2]);
+            // A recording does not name the surface a swap scans out: it is the last IOSurface the synchronous buffer renders into.
+            if (key[0] == 'c' && attachment.texture.iosurface)
+                scanout_[@(n(t, 2))] = attachment.texture;
             if (a[3])
                 attachment.resolveTexture = get(a[3]);
             attachments |= attachment.texture != nil;
@@ -701,8 +706,12 @@ private:
         const uint64_t submittedAt = mach_absolute_time();
         uint64_t fence = 0;
         const uint64_t before = elapsedNs();
-        if (holdSwap_(&fence, 2000, submittedAt))
+        if (holdSwap_(&fence, 2000, submittedAt)) {
             ++c_.swapsShown;
+            id<MTLTexture> shown = scanout_[@(n(t, 1))];
+            if (shown && showSurface_)
+                showSurface_(IOSurfaceGetID(shown.iosurface));
+        }
         else if (elapsedNs() - before >= 1900ull * 1000000)
             ++c_.swapsTimedOut;
         else
@@ -715,11 +724,13 @@ private:
     NSMutableDictionary<NSNumber*, id>* objects_;
     NSMutableDictionary<NSNumber*, id>* encoders_;
     NSMutableDictionary<NSNumber*, id<MTLCommandBuffer>>* cbs_;
+    NSMutableDictionary<NSNumber*, id<MTLTexture>>* scanout_;
     NSMutableArray<id<MTLCommandBuffer>>* committed_;
     id<MTLBuffer> vertices_ = nil;
     id<MTLTexture> computeTexture_ = nil;
     id<MTLBuffer> computeBuffer_ = nil;
     bool (*holdSwap_)(uint64_t*, uint64_t, uint64_t) = nullptr;
+    void (*showSurface_)(uint32_t) = nullptr;
     uint64_t start_ = 0;
     mach_timebase_info_data_t timebase_{};
     Counters c_;

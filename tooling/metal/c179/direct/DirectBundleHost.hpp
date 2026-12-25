@@ -128,6 +128,12 @@ extern "C" void piano_phase3_host_kernel_entry(DirectHostKernelEntry);
 extern "C" void piano_phase3_host_refuse_display_holds(int status);
 // The hold requests (take and end) that reached the kernel.
 extern "C" unsigned piano_phase3_host_display_hold_requests();
+// A swap put this IOSurface on the display. As in the kernel the mark ends with the last import of the surface.
+extern "C" void piano_phase3_host_show_surface(uint32_t surfaceID);
+// Whether the kernel knows shown surfaces (NGP_METHOD_SURFACE_SHOWN). false: a kernel from before W-220, which answers Unsupported.
+extern "C" void piano_phase3_host_knows_shown_surfaces(bool);
+// The shown-surface requests that reached the kernel.
+extern "C" unsigned piano_phase3_host_shown_surface_requests();
 extern "C" bool piano_phase3_host_swap_fence(uint64_t* fence, uint64_t timeoutMs);
 // As above for a swap submitted at submittedAt (mach time); false also when the swap is dropped.
 extern "C" bool piano_phase3_host_swap_fence_at(uint64_t* fence, uint64_t timeoutMs, uint64_t submittedAt);

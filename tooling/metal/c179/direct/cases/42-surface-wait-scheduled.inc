@@ -401,6 +401,12 @@ void testFailingSurfaceBufferWakesScheduled(id<MTLDevice> device, id<MTLCommandQ
             "dm42 failing IOSurface buffer did not wake waitUntilScheduled with Error");
 }
 
+// A swap put the surface on the display once: from then on a frame on it is handed over by a display hold.
+void showSurface(IOSurfaceRef surface)
+{
+    symbol<decltype(&piano_phase3_host_show_surface)>("piano_phase3_host_show_surface")(IOSurfaceGetID(surface));
+}
+
 } // namespace dm42Fixture
 
 static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -411,6 +417,7 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
     enableHolds();
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
+    dm42Fixture::showSurface(surface.surface);
     const auto pause = std::make_shared<HostEncodeGate>();
     auto holder = pauseHostEncodeWorker(device, *pause);
     const auto before = readStats();
@@ -448,6 +455,7 @@ static void dm120(id<MTLDevice> device, char** argv)
     auto queue = [device newCommandQueue];
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
+    dm42Fixture::showSurface(surface.surface);
     auto scratch = [device newBufferWithLength:64 options:shared];
     auto event = [device newSharedEvent];
     unsigned wronglyAuthorized = 0;
@@ -576,6 +584,7 @@ static void dm196(id<MTLDevice> device, char** argv)
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
     require(pipeline && vertex && queue && target, "dm196 setup");
+    dm42Fixture::showSurface(surface.surface);
     const auto submit = [&](IOReturn status) {
         return submitWithRefusedHolds(device, queue, target, pipeline, vertex, status);
     };
@@ -585,6 +594,229 @@ static void dm196(id<MTLDevice> device, char** argv)
            full, notReady, refused, later);
     require(full == 3 && notReady == 3, "dm196 a refusal that can change is asked again at every submit");
     require(refused == 1 && later == 0, "dm196 the process stops asking after NotPrivileged");
+}
+
+// dm-197 (W-220). One submit with the encode worker stopped, and a reader that locks `read` the moment the submit returned, as the
+// process a screenshot is handed to does.
+struct SubmitResult {
+    bool early;            // returned before the worker could issue anything
+    unsigned missing;      // pixels of `read` without the opaque alpha every draw leaves
+    uint64_t holds;        // display holds taken
+    unsigned holdRequests, shownRequests;
+};
+static SubmitResult submitWithStoppedWorker(id<MTLDevice> device, NSArray<id<MTLCommandBuffer>>* committed,
+                                            id<MTLCommandBuffer> last, IOSurfaceRef read)
+{
+    auto holdStats = symbol<decltype(&piano_phase3_host_display_hold_stats)>("piano_phase3_host_display_hold_stats");
+    auto holdRequests = symbol<decltype(&piano_phase3_host_display_hold_requests)>("piano_phase3_host_display_hold_requests");
+    auto shownRequests = symbol<decltype(&piano_phase3_host_shown_surface_requests)>("piano_phase3_host_shown_surface_requests");
+    DirectHostDisplayHolds before{}, after{};
+    holdStats(&before);
+    const unsigned holdsBefore = holdRequests(), shownBefore = shownRequests();
+    const auto pause = std::make_shared<HostEncodeGate>();
+    auto holder = pauseHostEncodeWorker(device, *pause);
+    for (id<MTLCommandBuffer> buffer in committed)
+        [buffer commit];
+    auto returned = dispatch_semaphore_create(0), checked = dispatch_semaphore_create(0);
+    __block BOOL accepted = NO;
+    __block unsigned missing = 0, holdsAsked = 0, shownAsked = 0;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        accepted = submitToFIFO(last);
+        holdsAsked = holdRequests() - holdsBefore;   // the end of a hold is a request too, later
+        shownAsked = shownRequests() - shownBefore;
+        if (read) {
+            IOSurfaceLock(read, kIOSurfaceLockReadOnly, nullptr);
+            const auto* base = static_cast<const uint8_t*>(IOSurfaceGetBaseAddress(read));
+            for (size_t y = 0; y < IOSurfaceGetHeight(read); ++y)
+                for (size_t x = 0; x < IOSurfaceGetWidth(read); ++x)
+                    missing += base[y * IOSurfaceGetBytesPerRow(read) + x * 4 + 3] != 0xff;
+            IOSurfaceUnlock(read, kIOSurfaceLockReadOnly, nullptr);
+        }
+        dispatch_semaphore_signal(returned);
+        dispatch_semaphore_signal(checked);
+    });
+    const bool early = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)) == 0;
+    dispatch_semaphore_signal(pause->release);
+    require(dispatch_semaphore_wait(checked, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0 && accepted,
+            "dm197 the submit and its reader finish");
+    withinTwoSeconds(^{
+        [holder waitUntilCompleted];
+        for (id<MTLCommandBuffer> buffer in committed)
+            [buffer waitUntilCompleted];
+        [last waitUntilCompleted];
+    });
+    require(last.status == MTLCommandBufferStatusCompleted && !last.error, "dm197 the buffer completes");
+    holdStats(&after);
+    return {early, missing, after.taken - before.taken, holdsAsked, shownAsked};
+}
+
+static void dm197(id<MTLDevice> device, char** argv)
+{
+    using dm42Fixture::encodeDrawPass;
+    symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds")();
+    auto refuseHolds = symbol<decltype(&piano_phase3_host_refuse_display_holds)>("piano_phase3_host_refuse_display_holds");
+    auto graphics = library(device, argv[2]);
+    auto pipeline = renderPipeline(device, graphics, MTLPixelFormatBGRA8Unorm, false, false, false);
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto queue = [device newCommandQueue];
+    constexpr unsigned kSize = 64;
+    const PixelSurface screen(kSize, kSize, false), second(kSize, kSize, false);
+    auto screenTarget = dm42Fixture::wrapSurface(device, screen.surface, kSize, kSize);
+    auto secondTarget = dm42Fixture::wrapSurface(device, second.surface, kSize, kSize);
+    auto opaque = [device newBufferWithLength:kSize * kSize * 4 options:shared];
+    std::memset(opaque.contents, 0xff, opaque.length);
+    require(pipeline && vertex && queue && opaque, "dm197 setup");
+    unsigned step = 0;
+    const auto draw = [&](id<MTLCommandBuffer> buffer, id<MTLTexture> target) {
+        encodeDrawPass(buffer, target, pipeline, vertex, step++);
+    };
+    // Every pixel by a blit: the software GPU executes copies, so the reader sees whether they were made.
+    const auto fill = [&](id<MTLCommandBuffer> buffer, id<MTLTexture> target) {
+        auto blit = [buffer blitCommandEncoder];
+        [blit copyFromBuffer:opaque sourceOffset:0 sourceBytesPerRow:kSize * 4 sourceBytesPerImage:kSize * kSize * 4
+                  sourceSize:MTLSizeMake(kSize, kSize, 1) toTexture:target destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    };
+    unsigned failures = 0;
+    const auto expect = [&](const char* what, const SubmitResult& got, bool hold, unsigned shownRequests) {
+        const bool ok = got.early == hold && got.holds == hold && (hold || got.missing == 0) &&
+                        got.shownRequests == shownRequests;
+        std::printf("dm197 %s: returned_early=%d holds=%llu missing_pixels=%u hold_requests=%u shown_requests=%u%s\n", what,
+                    got.early, (unsigned long long)got.holds, got.missing, got.holdRequests, got.shownRequests, ok ? "" : " WRONG");
+        failures += !ok;
+    };
+
+    if (argv[5] && std::string_view(argv[5]).ends_with("+real")) {
+        // A kernel from before W-220 cannot tell a display surface: every frame waits, and it is asked once.
+        symbol<decltype(&piano_phase3_host_knows_shown_surfaces)>("piano_phase3_host_knows_shown_surfaces")(false);
+        dm42Fixture::showSurface(screen.surface);
+        for (unsigned i = 0; i < 3; ++i) {
+            auto frame = [queue commandBuffer];
+            draw(frame, screenTarget);
+            expect("older kernel", submitWithStoppedWorker(device, @[], frame, nullptr), false, i == 0);
+        }
+        require(failures == 0, "dm197 an older kernel makes every frame wait");
+        puts("dm-197: without shown surfaces in the kernel every submit waits for its submission");
+        return;
+    }
+
+    // Pictures for another reader: a fresh surface, drawn, then read as soon as the submit returned.
+    for (unsigned i = 0; i < 2; ++i) {
+        const PixelSurface capture(kSize, kSize, false);
+        auto target = dm42Fixture::wrapSurface(device, capture.surface, kSize, kSize);
+        auto frame = [queue commandBuffer];
+        if (i == 0)
+            fill(frame, target);
+        else {
+            draw(frame, target);
+            fill(frame, target);
+        }
+        expect(i ? "capture, render and blit" : "capture, blit",
+               submitWithStoppedWorker(device, @[], frame, capture.surface), false, 1);
+    }
+    // A display surface: its first frame waits (no swap has shown it), every later one takes its hold and asks nothing.
+    {
+        auto first = [queue commandBuffer];
+        draw(first, screenTarget);
+        expect("display, not shown yet", submitWithStoppedWorker(device, @[], first, nullptr), false, 1);
+        dm42Fixture::showSurface(screen.surface);
+        for (unsigned i = 0; i < 2; ++i) {
+            auto frame = [queue commandBuffer];
+            draw(frame, screenTarget);
+            expect(i ? "display, later" : "display, shown", submitWithStoppedWorker(device, @[], frame, nullptr), true, i == 0);
+        }
+    }
+    // No IOSurface written at all: nobody else can read it, so the hold stays.
+    {
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                        width:kSize height:kSize mipmapped:NO];
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageRenderTarget;
+        auto offscreen = [device newTextureWithDescriptor:desc];
+        auto frame = [queue commandBuffer];
+        draw(frame, offscreen);
+        expect("private texture", submitWithStoppedWorker(device, @[], frame, nullptr), true, 0);
+    }
+    const PixelSurface capture(kSize, kSize, false);
+    auto captureTarget = dm42Fixture::wrapSurface(device, capture.surface, kSize, kSize);
+    const auto clear = [&] {
+        IOSurfaceLock(capture.surface, 0, nullptr);
+        std::memset(IOSurfaceGetBaseAddress(capture.surface), 0, IOSurfaceGetAllocSize(capture.surface));
+        IOSurfaceUnlock(capture.surface, 0, nullptr);
+    };
+    // One buffer writes the display surface and the picture, in either order.
+    for (bool captureFirst : {false, true}) {
+        clear();
+        auto frame = [queue commandBuffer];
+        if (captureFirst)
+            fill(frame, captureTarget);
+        draw(frame, screenTarget);
+        if (!captureFirst)
+            fill(frame, captureTarget);
+        expect(captureFirst ? "mixed, picture first" : "mixed, picture last",
+               submitWithStoppedWorker(device, @[], frame, capture.surface), false, 1);
+    }
+    // The picture is drawn by an earlier buffer of the queue, the last one touches the display surface alone.
+    {
+        clear();
+        auto picture = [queue commandBuffer];
+        fill(picture, captureTarget);
+        auto last = [queue commandBuffer];
+        draw(last, screenTarget);
+        expect("picture in an earlier buffer", submitWithStoppedWorker(device, @[picture], last, capture.surface), false, 1);
+        // That buffer is in the ring now: the next display frame has its hold again.
+        auto next = [queue commandBuffer];
+        draw(next, screenTarget);
+        expect("display, after the picture", submitWithStoppedWorker(device, @[], next, nullptr), true, 0);
+    }
+    // Two display surfaces in one frame (the desktop and the cursor's layer).
+    {
+        dm42Fixture::showSurface(second.surface);
+        auto frame = [queue commandBuffer];
+        draw(frame, screenTarget);
+        draw(frame, secondTarget);
+        expect("two display surfaces", submitWithStoppedWorker(device, @[], frame, nullptr), true, 1);
+    }
+    // The mark ends with the import: the same IOSurface, let go and imported again, is asked for again.
+    {
+        const PixelSurface again(kSize, kSize, false);
+        for (unsigned i = 0; i < 2; ++i) {
+            @autoreleasepool {
+                auto target = dm42Fixture::wrapSurface(device, again.surface, kSize, kSize);
+                if (i == 0)
+                    dm42Fixture::showSurface(again.surface);
+                @autoreleasepool {
+                    auto frame = [queue commandBuffer];
+                    draw(frame, target);
+                    expect(i ? "imported again" : "imported and shown", submitWithStoppedWorker(device, @[], frame, nullptr),
+                           i == 0, 1);
+                }
+            }
+            const auto imports = symbol<void (*)(DirectHostStats*)>("piano_phase3_host_stats");
+            DirectHostStats stats{};
+            for (unsigned tries = 0; tries < 200; ++tries) {
+                imports(&stats);
+                if (stats.liveImports <= 3)   // screen, second, capture
+                    break;
+                usleep(5000);
+            }
+            require(stats.liveImports <= 3, "dm197 the import ends with its texture");
+        }
+    }
+    // A process that is not WindowServer: one privileged request in its life, whichever it is, and every submit waits.
+    refuseHolds(kIOReturnNotPrivileged);
+    for (unsigned i = 0; i < 3; ++i) {
+        clear();
+        auto frame = [queue commandBuffer];
+        fill(frame, captureTarget);
+        const auto got = submitWithStoppedWorker(device, @[], frame, capture.surface);
+        expect("client", got, false, i == 0);
+        failures += got.holdRequests != 0;
+    }
+    refuseHolds(kIOReturnSuccess);
+    require(failures == 0, "dm197 a hold only for display surfaces, a wait for every other surface");
+    puts("dm-197: a picture for another reader waits for its submission, display frames keep their hold");
 }
 
 static void dm42(id<MTLDevice> device, char** argv)
