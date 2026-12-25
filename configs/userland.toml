@@ -82,12 +82,6 @@ build = "copy"
 dest = "/usr/local/libexec/piano-passd-policy"
 mode = "0755"
 
-[[unit.file]]
-source = "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist"
-build = "copy"
-dest = "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist"
-mode = "0644"
-
 [[unit]]
 name = "piano-boot-quiet"
 about = "receipt-backed boot storm policy for system and UID 501 jobs plus AC Power Nap; preserves Weather and widgets, restores prior policy when turned off or removed"
@@ -454,8 +448,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/Info-app.plist"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
 
@@ -471,8 +464,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/PkgInfo"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/Info-app.plist"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
 trust = false
@@ -483,8 +475,7 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist",
-          "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist", "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-monitor-app/Info-app.plist"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 mode = "0644"
 trust = false
@@ -593,12 +584,6 @@ source = "tooling/native/piano-osk/piano-osk-setup.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-osk-setup"
 mode = "0755"
-
-[[unit.file]]
-source = "tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist"
-build = "copy"
-dest = "/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-osk-watch.plist"
-mode = "0644"
 
 [[unit]]
 name = "piano-osk-first-boot"

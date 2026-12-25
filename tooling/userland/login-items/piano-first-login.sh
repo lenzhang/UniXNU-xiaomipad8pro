@@ -94,9 +94,8 @@ case "$mode" in
     # A legacy row can be typed "file" in an old overlay. Refuse coexistence
     # even if launchd would allow two definitions of the same service.
     [ ! -e "$R/Library/LaunchAgents/com.unixnu.piano-monitor.plist" ] || fail 'legacy Monitor wrapper still present'
-    # Only the menu-bar app itself is a login item (its own Launch at login switch). The agents sealed in its
-    # Contents/Library/LaunchAgents are inert resources: the session helper and this worker do their tasks
-    # (docs/startup-jobs.md), so a registration made by an earlier kit is undone here.
+    # Only the menu-bar app itself is a login item (its own Launch at login switch). The agents an earlier kit
+    # sealed in its bundle are gone (docs/startup-jobs.md); a registration left of them is undone here.
     desired=$(awk -F '\t' '$3 == 1 && $9 == "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor" {print "main"}' "$manifest")
     # Hash only bundle contents, so job flags and changes elsewhere do not
     # restart a menu-bar app whose installed bytes are already current.

@@ -4,21 +4,9 @@ import ServiceManagement
 import os
 
 enum LoginItems {
-  static let commands = ["--run-agent", "--configure-login-items", "--revert-login-items", "--verify-login-items", "--login-status"]
-  static let directory = Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents")
+  static let commands = ["--configure-login-items", "--revert-login-items", "--verify-login-items", "--login-status"]
   static let main = "main"
   static let mainOptOutKey = "MonitorLaunchAtLoginOptOut"
-
-  static func migratedAgents(available: Set<String>) -> Set<String> {
-    let path = "/usr/local/libexec/piano-startup-retired.tsv"
-    guard let catalog = try? String(contentsOfFile: path, encoding: .utf8) else { return [] }
-    return Set(catalog.split(separator: "\n").compactMap { line in
-      let columns = line.split(separator: "\t", maxSplits: 1)
-      guard columns.count == 2, columns[0] == "aqua" else { return nil }
-      let name = String(columns[1]) + ".plist"
-      return available.contains(name) ? nil : name
-    })
-  }
 
   static func setMainEnabled(_ enabled: Bool) throws {
     if enabled { try SMAppService.mainApp.register() }
@@ -39,26 +27,9 @@ enum LoginItems {
   }
 
   static func run(_ command: String, arguments: [String]) throws {
-    if command == "--run-agent" {
-      // Only execute an exact command declared in this app's sealed plists.
-      let jobs = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-      for job in jobs where job.pathExtension == "plist" {
-        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: job), format: nil) as? [String: Any]
-        if let argv = plist?["ProgramArguments"] as? [String], argv == ["PianoMonitor", command] + arguments,
-           let executable = arguments.first, executable.hasPrefix("/") {
-          let pointers = arguments.map { strdup($0) } + [nil]
-          defer { for pointer in pointers { free(pointer) } }
-          execv(executable, pointers)
-          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-      }
-      throw Failure("unknown session command")
-    }
     guard getuid() >= 501 else { throw Failure("requires a login account") }
-    let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-    let available = Set(files.filter { $0.hasSuffix(".plist") }).union([main])
     let desired = Set(arguments)
-    guard desired.isSubset(of: available) else { throw Failure("unknown login item") }
+    guard desired.isSubset(of: [main]) else { throw Failure("unknown login item") }
     func service(_ name: String) -> SMAppService { name == main ? .mainApp : .agent(plistName: name) }
     let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PianoMonitor", category: "LoginItems")
     func status(_ name: String) -> SMAppService.Status {
@@ -77,7 +48,7 @@ enum LoginItems {
       }
     }
     if command == "--login-status" {
-      for name in available.sorted() { print("\(name) status=\(status(name).rawValue)") }
+      print("\(main) status=\(status(main).rawValue)")
       return
     }
     let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
@@ -85,14 +56,12 @@ enum LoginItems {
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     let url = folder.appendingPathComponent("login-items-v1.plist")
     let mainOptOut = UserDefaults.standard.bool(forKey: mainOptOutKey)
-    let migrated = migratedAgents(available: available)
     if command == "--verify-login-items" {
       let receipt = try PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url))
-      guard receipt.configured.subtracting(migrated) == desired else { throw Failure("installed login-item profile differs") }
+      guard receipt.configured == desired else { throw Failure("installed login-item profile differs") }
       for name in desired {
         let current = status(name)
-        // The in-app toggle unregisters mainApp. A system-settings opt-out of a
-        // bundled agent is represented by requiresApproval.
+        // The in-app toggle unregisters mainApp.
         let ownerOptOut = name == main && (current == .notRegistered || (mainOptOut && current == .notFound))
         guard current == .enabled || current == .requiresApproval || ownerOptOut else {
           throw Failure("\(name) registration status \(current.rawValue)")
@@ -102,21 +71,26 @@ enum LoginItems {
     }
     guard command != "--revert-login-items" || desired.isEmpty else { throw Failure("unexpected revert arguments") }
     try configure(desired, receiptURL: url, removing: command == "--revert-login-items",
-                  mainOptOut: mainOptOut, preserving: migrated, status: status, register: register,
-                  unregister: { try service($0).unregister() })
+                  mainOptOut: mainOptOut, status: status, register: register,
+                  unregister: { name in
+                    do { try service(name).unregister() }
+                    catch {
+                      // An agent an earlier app had: its definition is gone, so nothing can start it, with or without a record.
+                      if name == main { throw error }
+                      log.log("unregister \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    }
+                  })
     if desired.contains(main) && status(main) == .enabled { print("main-enabled") }
   }
 
   static func configure(_ desired: Set<String>, receiptURL url: URL, removing: Bool,
-                        mainOptOut: Bool = false, preserving: Set<String> = [],
+                        mainOptOut: Bool = false,
                         status: (String) -> SMAppService.Status, register: (String) throws -> Void,
                         unregister: (String) throws -> Void) throws {
     var receipt = try FileManager.default.fileExists(atPath: url.path)
       ? PropertyListDecoder().decode(Receipt.self, from: Data(contentsOf: url)) : Receipt()
     func save() throws { try PropertyListEncoder().encode(receipt).write(to: url, options: .atomic) }
-    // Retain the SM record and ownership receipt for legacy Aqua agents so
-    // restoring their sealed definitions can recover the user's approval.
-    for name in receipt.configured.union(receipt.added).subtracting(desired).subtracting(preserving).sorted() {
+    for name in receipt.configured.union(receipt.added).subtracting(desired).sorted() {
       // A missing BTM record (.notFound) has nothing to unregister, same as .notRegistered.
       if receipt.added.contains(name) {
         let current = status(name)

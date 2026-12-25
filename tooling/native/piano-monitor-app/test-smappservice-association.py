@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Host guard for PianoMonitor's bundled SMAppService agents and stale per-user app retirement."""
+"""Host guard: PianoMonitor carries no launchd agent, and a stale per-user copy of it is retired."""
 import importlib.util
-import plistlib
 import subprocess
 import tempfile
 import traceback
@@ -10,18 +9,6 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-
-
-def associated_plists(directory, bundle_id, expected):
-    agents = sorted(directory.glob('*.plist'))
-    if {path.name for path in agents} != expected:
-        raise AssertionError(f'{directory}: expected {sorted(expected)}, found {[path.name for path in agents]}')
-    for agent in agents:
-        with agent.open('rb') as stream:
-            job = plistlib.load(stream)
-        actual = job.get('AssociatedBundleIdentifiers')
-        if actual != [bundle_id]:
-            raise AssertionError(f'{agent.name}: AssociatedBundleIdentifiers={actual!r}, expected {[bundle_id]!r}')
 
 
 def installer_check(tmp):
@@ -40,13 +27,11 @@ def installer_check(tmp):
 
 
 def main():
-    with (HERE / 'Info-app.plist').open('rb') as stream:
-        bundle_id = plistlib.load(stream)['CFBundleIdentifier']
     failures = []
     with tempfile.TemporaryDirectory(prefix='monitor-association-') as tmp:
         tmp = Path(tmp)
         cases = [
-            ('built agents', lambda: build_and_check(tmp / 'build', bundle_id)),
+            ('no agent in the app', lambda: build_and_check(tmp / 'build')),
             ('stale per-user app retirement', lambda: installer_check(tmp / 'installer')),
         ]
         for name, case in cases:
@@ -59,17 +44,18 @@ def main():
             else:
                 print(f'PASS {name}')
     if failures:
-        raise SystemExit(f'FAIL: {len(failures)} SMAppService association guard case(s): {", ".join(failures)}')
-    print('PASS: the bundled OSK and passd agents are associated; stale per-user app retirement has a dated revert receipt')
+        raise SystemExit(f'FAIL: {len(failures)} Piano Monitor guard case(s): {", ".join(failures)}')
+    print('PASS: the app has no agent; stale per-user app retirement has a dated revert receipt')
 
 
-def build_and_check(out, bundle_id):
+def build_and_check(out):
     result = subprocess.run(['bash', str(HERE / 'build-app.sh'), str(out)], cwd=ROOT,
                             capture_output=True, text=True, timeout=180)
     if result.returncode:
         raise AssertionError('build-app.sh failed:\n' + result.stdout + result.stderr)
-    associated_plists(out / 'PianoMonitor.app/Contents/Library/LaunchAgents', bundle_id,
-                      {'com.unixnu.piano-osk-watch.plist', 'com.unixnu.piano-passd-policy.plist'})
+    plists = [str(path.relative_to(out)) for path in out.rglob('*.plist')]
+    if plists != ['PianoMonitor.app/Contents/Info.plist']:
+        raise AssertionError(f'expected the Info.plist only, found {plists}')
 
 
 if __name__ == '__main__':

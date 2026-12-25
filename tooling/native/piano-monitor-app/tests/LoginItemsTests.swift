@@ -12,8 +12,8 @@ import ServiceManagement
     var calls: [String] = []
     var fail = true
     let wanted: Set<String> = ["agent", "main", "prior", "retry", "blocked"]
-    func configure(_ items: Set<String>, removing: Bool = false, preserving: Set<String> = []) throws {
-      try LoginItems.configure(items, receiptURL: url, removing: removing, preserving: preserving,
+    func configure(_ items: Set<String>, removing: Bool = false) throws {
+      try LoginItems.configure(items, receiptURL: url, removing: removing,
         status: { states[$0] ?? .notRegistered },
         register: { name in
           calls.append("add " + name)
@@ -74,18 +74,13 @@ import ServiceManagement
     try LoginItems.configure(["main"], receiptURL: url, removing: false, mainOptOut: true,
       status: { states[$0] ?? .notFound }, register: { _ in fatalError("owner opt-out was ignored") },
       unregister: { _ in fatalError("owner opt-out was ignored") })
-    let legacy: Set = ["migrated-allowed", "migrated-pending", "migrated-unregistered"]
-    try configure(legacy)
-    states["migrated-pending"] = .requiresApproval
-    states["migrated-unregistered"] = .notRegistered
+    // The agents of an earlier app leave the receipt, with or without a record.
+    try configure(["main", "agent", "gone"])
+    states["gone"] = .notFound
     calls = []
-    try configure([], preserving: legacy)
-    try configure([], preserving: legacy)
+    try configure(["main"])
     let saved = try PropertyListDecoder().decode(LoginItems.Receipt.self, from: Data(contentsOf: url))
-    precondition(saved.configured == legacy && saved.added == legacy && calls.isEmpty)
-    try configure(legacy)
-    precondition(calls.isEmpty && states["migrated-allowed"] == .enabled &&
-                 states["migrated-pending"] == .requiresApproval && states["migrated-unregistered"] == .notRegistered)
-    print("16 login-item checks passed (including migrated choices and ownership on rollback)")
+    precondition(saved.configured == ["main"] && calls == ["remove agent"])
+    print("15 login-item checks passed")
   }
 }

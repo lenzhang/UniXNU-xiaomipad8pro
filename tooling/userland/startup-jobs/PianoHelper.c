@@ -87,8 +87,8 @@ static bool present(const char *directory, const char *label, const char *suffix
     return length < 0 || (size_t)length >= sizeof(path) || exists(path);
 }
 
-// An earlier definition owns its task whenever its plist is on disk: the PianoSupport supervisor's, the task's own /Library plist, or
-// its plist of the one-job-per-task layout. A boot from an interrupted installation or rollback therefore runs each task once.
+// An earlier definition owns its task whenever its plist is on disk: the PianoSupport supervisor's, the task's own in /Library or in
+// Piano Monitor's bundle, or the one-job-per-task layout's. A boot from an interrupted installation or rollback therefore runs each task once.
 static bool legacy_owns(const struct Task *task)
 {
     static const char *const supervisor[] = {
@@ -99,7 +99,8 @@ static bool legacy_owns(const struct Task *task)
     return ((task->flags & SUPERVISED) && exists(supervisor[task->scope])) || (task->legacy && exists(task->legacy)) ||
         present(system ? "/Library/LaunchDaemons" : "/Library/LaunchAgents", task->label, "") ||
         present(system ? VIEW "/LaunchDaemons" : VIEW "/LaunchAgents", task->label, "") ||
-        (task->scope == AQUA && present(VIEW "/LaunchAgents", task->label, "-aqua"));
+        (task->scope == AQUA && (present(VIEW "/LaunchAgents", task->label, "-aqua") ||
+                                 present("/Applications/PianoMonitor.app/Contents/Library/LaunchAgents", task->label, "")));
 }
 
 static uint64_t next_start(const struct Child *child)

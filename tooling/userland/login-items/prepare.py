@@ -36,30 +36,18 @@ def prepare(source, output, trust):
     rows, files = stage.read_staging(source)
     by_dest = {row[8]: (row, files[row[7]]) for row in rows}
     all_files = [f for unit in plan['units'] for f in unit['files']]
-    monitor_files = [f for f in all_files if f['unit'] == 'piano-monitor-app' or stage.BUNDLED_AGENT.fullmatch(f['dest'])]
-    expected = {f['dest'] for f in monitor_files}
-    # The historical login-item migration can reuse a sealed predecessor
-    # which already includes agents absent from the current Monitor layout.
-    # Verify all of its sealed members together before carrying them.
-    older_agents = [
-        dict(unit=row[0], dest=dest, name=Path(dest).name, kind='file',
-             mode=row[3], owner=f'{row[4]}:{row[5]}', build='carry', trust=False)
-        for dest, (row, _) in by_dest.items()
-        if stage.BUNDLED_AGENT.fullmatch(dest) and dest not in expected
-    ]
-    sealed = released_monitor(monitor_files + older_agents, by_dest)
-    if sealed:
-        monitor_files.extend(older_agents)
-        all_files.extend(older_agents)
-    loose = {f['dest']: '/Library/LaunchAgents/' + f['name'] for f in monitor_files if stage.BUNDLED_AGENT.fullmatch(f['dest'])}
-    loose[stage.MONITOR] = '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'
+    monitor_files = [f for f in all_files if f['unit'] == 'piano-monitor-app']
+    # An installed app that still has agents of an earlier kit in its seal is not reused: they are tasks of PianoHelper.
+    agents = {dest for dest in by_dest if stage.BUNDLED_AGENT.fullmatch(dest)}
+    sealed = {} if agents else released_monitor(monitor_files, by_dest)
+    loose = {stage.MONITOR: '/Library/LaunchAgents/com.unixnu.piano-monitor.plist'}
     companions = stage.DESKTOP_UNITS - {'piano-first-login', 'piano-monitor-app'} | {'piano-power-settings'}
     rebuild = {f['unit'] for f in all_files if f['unit'] in companions and f['dest'] not in by_dest}
     legacy = set(loose.values())
     if not (legacy <= by_dest.keys() or all(f['dest'] in by_dest for f in monitor_files)):
         raise SystemExit('expected the legacy Piano login layer or a complete Piano Monitor app')
-    # No startup job of ours is carried in /Library: they are tasks of PianoHelper now (docs/startup-jobs.md).
-    legacy |= {dest for dest in by_dest if stage.OWN_LIBRARY_JOB.fullmatch(dest)}
+    # No startup job of ours is carried in /Library or in the app: they are tasks of PianoHelper now (docs/startup-jobs.md).
+    legacy |= {dest for dest in by_dest if stage.announced_job(dest)}
 
     # Typed rows carry the profile. A generic pad-install app row says only
     # that the file is present, including the default-off Core Image agent.

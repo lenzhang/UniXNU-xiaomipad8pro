@@ -17,11 +17,8 @@ cd "$ROOT" || exit 1
 out=${1:?usage: build-app.sh DIR}
 app=$out/PianoMonitor.app
 bin=$app/Contents/MacOS
-jobs=$app/Contents/Library/LaunchAgents
-mkdir -p "$bin" "$jobs"
-rm -f "$jobs"/com.unixnu.piano-*.plist
-cp tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist \
-   tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist "$jobs/"
+rm -rf "$app/Contents/Library"   # an earlier build's agents: no agent is sealed in the app any more (docs/startup-jobs.md)
+mkdir -p "$bin"
 if ! xcrun swiftc -O -target arm64-apple-macos14.0 \
   tooling/native/piano-monitor-app/PianoMonitorApp.swift tooling/native/piano-monitor-app/MonitorCore.swift \
   tooling/native/piano-monitor-app/LoginItems.swift -o "$bin/PianoMonitor"; then

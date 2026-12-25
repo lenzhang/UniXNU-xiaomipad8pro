@@ -16,6 +16,8 @@ HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('stage_tests', HERE / 'test-stage.py')
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
+AGENT = subprocess.check_output(['git', 'show', 'a0c924bea:tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist'],
+                                cwd=HERE, timeout=15)
 
 LAUNCHCTL = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -70,10 +72,12 @@ class PolicyTests(unittest.TestCase):
         return rig
 
     def units(self, on=True):
+        """The unit of the kits up to Step 3.6.94, which a rollback installs: with an agent in Piano Monitor's bundle. (The unit of
+        this tree has no agent; test-startup-jobs.py installs it.)"""
         return [('piano-passd-policy', on, [
             ('/usr/local/libexec/piano-passd-policy', '0755', (HERE / 'piano-passd-policy.sh').read_bytes()),
             ('/Applications/PianoMonitor.app/Contents/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist', '0644',
-             (HERE.parent / 'native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist').read_bytes())])]
+             AGENT)])]
 
     def model(self, rig, **changes):
         p = rig.tmp / 'launchd/model.json'

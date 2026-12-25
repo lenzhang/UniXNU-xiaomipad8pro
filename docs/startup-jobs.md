@@ -39,14 +39,16 @@ Measured on pad2 on 2026-12-25 with 34 plists in this view: no record in `sfltoo
 that night came from seven other plists the installer of that layout put into `/Library/LaunchAgents` for a few seconds. This
 installer writes nothing of ours there, not even for a moment, except in a rollback to a kit whose own jobs live there.
 
-Piano Monitor's menu bar app keeps its own "open at login" switch: a visible app the user controls. The two agents sealed in its
-bundle stay in the seal and are not registered.
+Piano Monitor's menu bar app keeps its own "open at login" switch: a visible app the user controls. Its bundle has
+no launchd agent: the two that earlier kits sealed in it (the keyboard watcher, the Wallet policy) are a task and a step of a task now,
+so an old registration has nothing to load.
 
 ## PianoHelper
 
 - It starts, reaps, restarts and stops children, and does no work of its own. A task that hangs or crashes affects nothing else. If
   the helper dies, launchd ends its process group and starts it again after 5 s (`KeepAlive`); a restarted helper starts the
-  long-running tasks again and leaves alone what is done for this boot or this session.
+  long-running tasks again. A run-once task counts as done when it ended by itself, in success or not: one that was cut off with the
+  helper (or stopped by it) runs again, a finished one does not.
 - Policy per row: start at load, once per boot, always restart, restart after a failure, or run while a directory has entries;
   seconds between two starts (default 10); seconds from SIGTERM to SIGKILL (default 15); environment; output files.
 - `SIGUSR1` (sent by `install.sh`) restarts exactly the tasks whose program changed. A new PianoHelper or plist waits for the next boot.
@@ -58,7 +60,7 @@ What a task used from launchd, and what does it now:
 | --- | --- | --- |
 | `MachServices` | power-settings | declared on the system job's plist, since launchd gives a declared service only to that process. The helper passes each request and the sender's uid to the task (`relay.h`), on a queue of its own |
 | `QueueDirectories` | first-login | the helper watches the directory (kqueue) and runs the task while it has entries |
-| `LaunchOnlyOnce` | eight run-once tasks, the three boot steps | a mark per boot session and task in `/private/var/run` |
+| `LaunchOnlyOnce` | eight run-once tasks, the three boot steps | a mark per boot session and task in `/private/var/run`, written when the task ended |
 | on-demand start | wifi-join | the last step of airportd-kick, its only caller |
 | `LimitLoadToSessionType=LoginWindow` | rotation, keyboard | the session job's plist lists `Aqua` and `LoginWindow`; uid 0 means login window |
 | `ProcessType=Background` | lw-quiet | `taskpolicy -b` in the row |
@@ -72,7 +74,7 @@ with the seconds between two starts. Labels have the prefix `com.unixnu.piano-`.
 | Task | Runs | What it does |
 | --- | --- | --- |
 | airplay-420 | S once | decoder preferences AirPlay receiving needs |
-| airportd-kick | S load, failure 30 | waits for the Wi-Fi driver, wakes airportd, then the saved-network join (`piano-wifi-join`) |
+| airportd-kick | S load, failure 30 | waits for the Wi-Fi driver, wakes airportd, then the saved-network join (`piano-wifi-join`); after a cut only the join is made up for |
 | battery-saver | S always 10 | low-power settings by power source |
 | bluetooth-path1 | S load | starts the Bluetooth runtime (kits that have it) |
 | boot-settime | S once | clock and time zone when the RTC has no date (`/private/var/settime.sh`, of the seed) |
@@ -132,19 +134,24 @@ and the next boot starts the new layout. It moves both earlier layouts: the Pian
 and the one-plist-per-task view of 2026-12-24.
 
 Upgrade: (1) copy the lists of switched-off tasks and add what the earlier layout kept elsewhere (launchd overrides, Login Items
-registrations); (2) programs; (3) flush the volume; (4) the three view plists; (5) flush; (6) rename the earlier plists, the seed's
-boot job included, to `/private/var/db/piano-userland/startup-previous`. Programs only the running layout needs go at the next boot.
+registrations); (2) programs; (3) flush the volume; (4) the three view plists; (5) flush; (6) rename the earlier plists, the two in
+Piano Monitor's bundle and the seed's boot job included, to `/private/var/db/piano-userland/startup-previous`. Programs only the running layout needs go at the next boot.
 
 Rollback, with the current installer on the earlier stage (the release's rollback archive does this): (1) programs; (2) flush;
 (3) the earlier plists back into `/Library`; (4) the lists as they were, and accounts whose agents were unregistered stay so;
 (5) flush; (6) the view plists out. The archive publishes the earlier stage only after all files are in place. macOS announces the
 earlier kit's `/Library` jobs again: that is a property of that kit.
 
-A cut at any step leaves a tablet that boots with each task started once, because PianoHelper leaves a task alone while an earlier
-definition of it is on disk. The recovery shell has a plist at every moment. The next `install.sh --boot` completes the move.
+A cut at any step leaves a tablet that boots with one owner per task, because PianoHelper leaves a task alone while an earlier
+definition of it is on disk. One exception: while only the seed's boot job is left, keyboard-type and still-wallpaper run from it and
+from the helper, as they did from the seed and the supervisor on every boot before; both write the same preferences. The recovery shell has a plist at every moment. The next `install.sh --boot` completes the move.
 
 Not cleaned up: launchd's own list `/private/var/db/com.apple.xpc.launchd/disabled.501.plist` keeps the labels the 2026-12-24 layout
 disabled. launchd ignores entries without a job, this kit adds none, and no supported command removes one.
+
+`install.sh --check` says whether the installation is healthy: files, the three jobs and where they are loaded from, no leftover
+plist. It prints the Login Items records of ours for information and never fails for one, because macOS drops the record of a job that
+is gone in its own time. The judge of the records is the regress row; the first boot after the change may still show the seed's.
 
 Checks: `install.sh --check`; `tooling/userland/test-startup-jobs.py` and `test-release-startup.py` (host);
 `tooling/userland/rehearse-transition.py --rollback` (two real stages on a scratch root); the regress row

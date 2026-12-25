@@ -36,6 +36,7 @@ SEED_JOB = '/Library/LaunchDaemons/org.droidvm.run.0.plist'
 STATE = '/private/var/db/piano-userland'
 MIGRATED = '/Library/Preferences/com.unixnu.piano.startup-migrated'
 MONITOR = '/Applications/PianoMonitor.app'
+AGENTS = MONITOR + '/Contents/Library/LaunchAgents'
 FIRST_LOGIN = '/usr/local/libexec/piano-first-login'
 OLD_PLISTS = {'system': '/Library/LaunchDaemons/com.unixnu.piano-system-support.plist',
               'aqua': '/Library/LaunchAgents/com.unixnu.piano-session-support.plist',
@@ -116,6 +117,7 @@ def base_name(label):
 
 
 class StartupJobs(unittest.TestCase):
+    monitors = {}
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix='piano-startup-tests-')
@@ -249,9 +251,9 @@ int main(int argc, char **argv) {{
         plan = stage.load_manifest(ROOT / CONFIG)
         plan['units'] = [u for u in plan['units'] if u['name'] == 'piano-helper']
         problems = []
-        for directory in ('LaunchDaemons', 'LaunchAgents'):
+        for directory in ('/Library/LaunchDaemons', '/Library/LaunchAgents', AGENTS):
             unit = {'name': 'extra', 'about': '', 'on': True, 'default_on': True, 'planned': False, 'files': []}
-            unit['files'].append(stage.check_file({'source': str(plist), 'dest': f'/Library/{directory}/{plist.name}', 'mode': '0644'},
+            unit['files'].append(stage.check_file({'source': str(plist), 'dest': f'{directory}/{plist.name}', 'mode': '0644'},
                                                   unit, problems))
             self.assertEqual(problems, [])
             with self.assertRaisesRegex(SystemExit, 'announced by macOS'):
@@ -426,26 +428,26 @@ int main(int argc, char **argv) {{
 
     # ---- the installer ----------------------------------------------------------------------------------------------------
 
-    def monitor_units(self):
-        """Piano Monitor with its two sealed agents: byte-identical in the supervisor kit and in this one."""
-        if not hasattr(type(self), '_monitor'):
-            app = self.tmp / 'app/PianoMonitor.app'
+    def monitor_units(self, agents=True):
+        """Piano Monitor: with the two sealed agents of the earlier kits, and as it is now, without any."""
+        if agents not in self.monitors:
+            app = self.tmp / f'app-{agents}/PianoMonitor.app'
             fixtures.write(app / 'Contents/MacOS/PianoMonitor', self.helper.read_bytes(), 0o755)
             fixtures.write(app / 'Contents/Info.plist', plistlib.dumps({
                 'CFBundleIdentifier': 'com.unixnu.piano-monitor', 'CFBundleExecutable': 'PianoMonitor',
                 'CFBundlePackageType': 'APPL', 'CFBundleVersion': '1'}))
-            for name in ('osk-watch', 'passd-policy'):
+            for name in ('osk-watch', 'passd-policy') if agents else ():
                 plist = f'com.unixnu.piano-{name}.plist'
                 fixtures.write(app / 'Contents/Library/LaunchAgents' / plist,
                                git_file(SUPERVISOR_KIT, f'tooling/native/piano-monitor-app/LaunchAgents/{plist}'))
             subprocess.run(['codesign', '--sign', '-', '--force', app], check=True, timeout=30, capture_output=True)
-            type(self)._monitor = [(MONITOR + '/' + path.relative_to(app).as_posix(), f'{path.stat().st_mode & 0o777:04o}', path.read_bytes())
-                                   for path in sorted(app.rglob('*')) if path.is_file()]
+            self.monitors[agents] = [(MONITOR + '/' + path.relative_to(app).as_posix(), f'{path.stat().st_mode & 0o777:04o}', path.read_bytes())
+                                     for path in sorted(app.rglob('*')) if path.is_file()]
         units = {'piano-monitor-app': [], 'piano-osk': [], 'piano-passd-policy': [('/usr/local/libexec/piano-passd-policy', '0755', b'#!/bin/sh\nexit 0\n')]}
-        for file in type(self)._monitor:
+        for file in self.monitors[agents]:
             owner = 'piano-osk' if 'osk-watch' in file[0] else 'piano-passd-policy' if 'passd' in file[0] else 'piano-monitor-app'
             units[owner].append(file)
-        return [(name, True, files) for name, files in units.items()]
+        return [(name, True, files) for name, files in units.items() if files]
 
     def old_units(self):
         """The supervisor kit's startup side, from its own commit: the units with a launchd job, their programs as stand-ins."""
@@ -470,7 +472,7 @@ int main(int argc, char **argv) {{
         read = lambda f: (helper or self.helper.read_bytes()) if f['dest'] == HELPER else (ROOT / f['sources'][0]).read_bytes()
         units = [(u['name'], True, [(f['dest'], f['mode'], read(f)) for f in u['files'] if f['dest'] != '/usr/local/libexec/pianousb-shell'])
                  for u in self.plan['units'] if u['name'] in ('piano-helper', 'pianousb-shell', 'piano-first-login')]
-        return [*self.monitor_units(), *units, ('piano-lw-quiet', True, [('/usr/local/libexec/piano-lw-quiet', '0755', b'#!/bin/sh\nexit 0\n')])]
+        return [*self.monitor_units(agents=False), *units, ('piano-lw-quiet', True, [('/usr/local/libexec/piano-lw-quiet', '0755', b'#!/bin/sh\nexit 0\n')])]
 
     def rig(self, name, *, view=True, status='main status=1\n'):
         rig = fixtures.Rig(self.tmp / name, '/bin/sh')
@@ -515,6 +517,8 @@ int main(int argc, char **argv) {{
     def boot(self, root, uid=501):
         """What the next boot of ROOT runs: {label: set of runners}, and the state each helper task has."""
         states = {}
+        status = root.parent / f'launchd/status.{uid}'
+        registered = {line.split()[0] for line in status.read_text().splitlines() if line.endswith(' status=1')} if status.exists() else set()
         for line in subprocess.check_output([self.probe, root, str(uid)], text=True, timeout=10).splitlines():
             scope, label, state = line.split()
             states[label] = (scope, state)
@@ -529,6 +533,8 @@ int main(int argc, char **argv) {{
                 runs.add('own job')
             if label.startswith('com.unixnu.piano-boot-') and label.split('-')[-1] in ('settime', 'install', 'dev') and there(SEED_JOB):
                 runs.add('seed job')
+            if label + '.plist' in registered and there(f'{AGENTS}/{label}.plist'):
+                runs.add('app agent')
             if there(SYSTEM_JOB if scope == 'system' else SESSION_JOB) and there(HELPER) and state != 'earlier-definition':
                 runs.add('helper')
         shell = there(SHELL_JOB) or there('/Library/LaunchDaemons/com.unixnu.pianousb-shell.plist')
@@ -538,9 +544,8 @@ int main(int argc, char **argv) {{
         runners, states, shell = self.boot(root)
         self.assertTrue(shell, 'no recovery shell')
         for label, runs in runners.items():
-            # osk-watch in the supervisor kit is an app registration, which has no file.
-            if label == 'com.unixnu.piano-osk-watch' and not runs:
-                continue
+            if label == 'com.unixnu.piano-osk-watch' and not runs and (root / f'{AGENTS}/{label}.plist'.lstrip('/')).exists():
+                continue   # the earlier kit's agent, on an account whose owner has it off
             if label == 'com.unixnu.piano-bluetooth-path1' and not runs:
                 continue   # this kit does not have it
             self.assertEqual(len(runs), 1, (label, runs))
@@ -678,8 +683,35 @@ int main(int argc, char **argv) {{
         old_stage = self.install_supervisor_kit(rig)
         self.assertEqual(rig.run('--check', rig.old)[0], 0)
         rig.files(self.new_units())
+        # At every cut the keyboard watcher runs once: from the app's agent or from the helper, and it is never taken for switched off.
+        cuts = rig.tmp / 'cuts'
+        cuts.mkdir()
+        rig.env['CUTS'] = str(cuts)
         code, log = rig.run('--live', rig.new)
+        del rig.env['CUTS']
+        steps = (cuts / 'steps').read_text().splitlines()
+        watcher = 'com.unixnu.piano-osk-watch'
+
+        def cut(index):
+            """The boot after this cut, then the next run of the installer."""
+            runs = self.boot(cuts / str(index) / 'root')[0][watcher]
+            again = copy.copy(rig)
+            again.tmp = cuts / str(index) / 'again'
+            again.tmp.mkdir()
+            for name, source in (('root', cuts / str(index)), ('launchd', cuts / str(index)), ('stage', rig.tmp)):
+                subprocess.run(['cp', '-cpPR', source / name, again.tmp / name], check=True)
+            again.env = dict(rig.env, LAUNCHD=str(again.tmp / 'launchd'), PIANO_USERLAND_ROOT=str(again.tmp / 'root'))
+            result = again.run('--live', rig.new)
+            return runs, result, self.boot(again.root('/'))[1][watcher]
+
+        with ThreadPoolExecutor(6) as pool:
+            results = list(pool.map(cut, range(1, len(steps) + 1)))
+        for step, (runs, (code_, text), state) in zip(steps, results):
+            with self.subTest(step=step.removeprefix(str(rig.root('/')))):
+                self.assertEqual((len(runs), code_, state), (1, 0, 'on'), (runs, text))
+        self.assertEqual(set().union(*(runs for runs, _, _ in results)), {'app agent', 'helper'})
         self.assertEqual(code, 0, log)
+        self.assertEqual(list(rig.root(AGENTS).glob('*')), [])
         self.assertNotIn('osk-watch', rig.root(MIGRATED).read_text() if rig.root(MIGRATED).exists() else '')
         self.assertIn('com.unixnu.piano-osk-watch.plist status=3', (rig.tmp / 'launchd/status.501').read_text())
         stage.sync_tree(rig.tmp / 'stage', old_stage)
@@ -783,6 +815,15 @@ int main(int argc, char **argv) {{
         self.assertIn('a startup job is still in place', rig.run('--check', rig.new)[1])
         self.assertEqual(rig.run('--check', rig.new)[0], 1)
         stray.unlink()
+        # A record in Login Items is information, not a fault.
+        checker = fixtures.write(rig.tmp / 'btm.sh', '\n'.join(['R=', 'say() { echo "$*"; }', *(HERE / 'install.sh').read_text()[
+            (HERE / 'install.sh').read_text().index('startup_btm() {'):].split('\n}\n')[0].splitlines(), '}',
+            *[line for line in (HERE / 'install.sh').read_text().splitlines() if line.lstrip().startswith('startup_btm | while')]]) + '\n')
+        fixtures.write(rig.tmp / 'bin/sfltool', """#!/bin/sh
+printf ' Records for UID 0 : X\\n #1:\\n  Type: legacy daemon (0x10010)\\n  Disposition: [enabled, allowed, notified] (0xb)\\n  Identifier: 16.org.droidvm.run.0\\n  URL: file:///x\\n'
+""", 0o755)
+        self.assertEqual(subprocess.run(['/bin/sh', checker], env=rig.env, capture_output=True, text=True, timeout=10).stdout,
+                         'Login Items: record of uid 0: org.droidvm.run.0 (daemon, enabled)\n')
         (rig.tmp / 'launchd/loaded').write_text('\n'.join(loaded[:2] + loaded[3:]) + '\n')
         code, log = rig.run('--check', rig.new)
         self.assertEqual(code, 1, log)

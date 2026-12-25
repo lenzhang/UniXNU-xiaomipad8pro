@@ -27,9 +27,12 @@ class PrepareOverlay(unittest.TestCase):
                                 on=True, sha256=stage.sha(data)), data))
 
         app = tmp / 'PianoMonitor.app'
+        # The installed app of an earlier kit has two agents in its seal.
         archived_agents = app / 'Contents/Library/LaunchAgents'
-        for old_agent in (monitor / 'LaunchAgents').glob('*.plist'):
-            shutil.copyfile(old_agent, archived_agents / old_agent.name)
+        archived_agents.mkdir(parents=True)
+        for name in ('osk-watch', 'passd-policy'):
+            path = f'tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-{name}.plist'
+            (archived_agents / Path(path).name).write_bytes(subprocess.check_output(['git', 'show', 'a0c924bea:' + path], cwd=stage.D, timeout=15))
         subprocess.run(['codesign', '--force', '--sign', '-', '-r-', app],
                        input='designated => identifier "com.unixnu.piano-monitor"\n',
                        text=True, check=True, capture_output=True)
@@ -56,10 +59,14 @@ class PrepareOverlay(unittest.TestCase):
         by_dest = {r[8]: r for r in rows}
         self.assertNotIn(legacy, by_dest)
         self.assertNotIn(stage.AGENT_DIR + coreimage + '.plist', by_dest)   # the Core Image apply agent has no job any more
-        # Piano Monitor's two embedded agents stay in its seal as inert resources; no other agent is embedded.
-        self.assertEqual({Path(r[8]).stem for r in rows if stage.BUNDLED_AGENT.fullmatch(r[8])},
-                         {'com.unixnu.piano-osk-watch', 'com.unixnu.piano-passd-policy'})
-        self.assertEqual(files[by_dest[stage.MONITOR][7]], (app / 'Contents/MacOS/PianoMonitor').read_bytes())
+        self.assertEqual([r[8] for r in rows if stage.BUNDLED_AGENT.fullmatch(r[8])], [])   # none is left in the app
+        fresh = tmp / 'fresh'
+        for row in rows:
+            if row[8].startswith(stage.MONITOR_APP + '/'):
+                path = fresh / row[8].removeprefix('/Applications/')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(files[row[7]])
+        subprocess.run(['codesign', '--verify', '--strict', fresh / 'PianoMonitor.app'], check=True, capture_output=True)
         # The programs of the login layer are files: PianoHelper starts them.
         self.assertEqual(by_dest['/usr/local/libexec/piano-first-login'][1:3], ['file', '1'])
         self.assertEqual(by_dest[daemon][1], 'daemon')
