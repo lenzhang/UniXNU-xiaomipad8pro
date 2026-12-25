@@ -405,7 +405,8 @@ static void dm195(id<MTLDevice> device, char** argv)
     }
 
     // Each view is drawn in the viewport and the scissor rectangle its mapping names; an index past the count is
-    // number 0, so one rectangle holds for every view. A later setViewport: is the one of every view again.
+    // number 0, so one rectangle holds for every view. A later setViewport: is the one of every view again. An
+    // ordinary draw after the views is in number 0, not in the last view's.
     {
         auto* desc = descriptor(@"patch_amplified_vs", @"amp_id_fs");
         desc.maxVertexAmplificationCount = 3;
@@ -413,7 +414,7 @@ static void dm195(id<MTLDevice> device, char** argv)
         const size_t start = dm05Fixture::readTrace().size();
         const std::array<MTLViewport, 3> ports{{{0, 0, 32, 64, 0, 1}, {16, 0, 48, 64, 0, 1}, {8, 0, 56, 64, 0, 1}}};
         const std::array<MTLScissorRect, 3> rects{{{0, 0, 8, 64}, {20, 0, 8, 64}, {40, 0, 8, 64}}};
-        const std::array<MTLVertexAmplificationViewMapping, 3> mappings{{{2, 0}, {0, 0}, {7, 0}}};
+        const std::array<MTLVertexAmplificationViewMapping, 3> mappings{{{2, 0}, {7, 0}, {1, 0}}};
         @autoreleasepool {
             auto commands = [queue commandBuffer];
             auto encoder = [commands renderCommandEncoderWithDescriptor:makePass()];
@@ -427,6 +428,9 @@ static void dm195(id<MTLDevice> device, char** argv)
             [encoder setViewports:ports.data() count:3];
             [encoder setScissorRects:rects.data() count:3];
             draw();
+            [encoder setVertexAmplificationCount:1 viewMappings:nil];
+            draw();
+            [encoder setVertexAmplificationCount:3 viewMappings:mappings.data()];
             [encoder setScissorRect:rects[1]];
             draw();
             [encoder setViewport:ports[1]];
@@ -435,14 +439,14 @@ static void dm195(id<MTLDevice> device, char** argv)
             finish(commands);
         }
         const auto seen = draws(start);
-        require(seen.size() == 9, "dm195 three draws of three views");
-        const std::array<std::array<uint32_t, 3>, 3> views{{{2, 0, 0}, {2, 0, 0}, {1, 1, 1}}}, scissors{{{2, 0, 0}, {1, 1, 1}, {1, 1, 1}}};
+        const std::array<uint32_t, 10> views{2, 0, 1, 0, 2, 0, 1, 1, 1, 1}, scissors{2, 0, 1, 0, 1, 1, 1, 1, 1, 1};
+        require(seen.size() == views.size(), "dm195 three draws of three views and an ordinary one");
         for (size_t i = 0; i < seen.size(); ++i) {
-            const auto& port = ports[views[i / 3][i % 3]];
+            const auto& port = ports[views[i]];
             const auto reg = [&](uint32_t name) { return seen[i].regs.at(name); };
             require(std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0))) == float(port.originX + port.width / 2) &&
                     std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0) + 1)) == float(port.width / 2), "dm195 a view's viewport");
-            require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[scissors[i / 3][i % 3]].x, "dm195 a view's scissor rectangle");
+            require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[scissors[i]].x, "dm195 a view's scissor rectangle");
         }
     }
 
