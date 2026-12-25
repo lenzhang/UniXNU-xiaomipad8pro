@@ -511,6 +511,50 @@ class Case(unittest.TestCase):
                 for word in words:
                     self.broken_tool(fixture, 'grep', word, lambda: run([dirty]))
 
+    def test_checks_before_and(self):
+        """"check && next" as a statement: errexit does not see the check fail."""
+        native = 'tooling/native/'
+        monitor = native + 'piano-monitor-app/tests/run-monitor-app-host.sh'
+        remote = native + 'piano-remote/tests/run-engine-host.sh'
+        for script, first, end, before, tool, word in (
+                ('tooling/k27/build-piano-micns.sh', 'tests/tap_host.c', '\n', 'CC=cc A=a T=$PWD', 'cc', 'tap_host.c'),
+                ('tooling/k27/build-native-gop-display.sh', 'gen-iomfb-abi.py" "$KC_BASE"', 'else', 'D=d KC_BASE=kc CACHE=$PWD; touch IOMobileFramebufferABI.h.tmp',
+                 'python3', 'gen-iomfb-abi.py'),
+                (native + 'piano-power-settings/pane/tests/run-pane-host.sh', 'pane_model_host.c', "echo '2. view'", 'out=$PWD flags=(-O1)',
+                 'xcrun', 'pane_model_host.c'),
+                (monitor, 'plutil -lint', '/usr/libexec', 'out=$PWD', 'plutil', '-lint'),
+                (monitor, 'codesign --verify', 'codesign -dvvv', 'out=$PWD', 'codesign', '--verify'),
+                (remote, '# --- mini irlib', 'if [ ! -f tooling/ir/build-irlib.py ]', 'mkdir -p out/ir; touch out/ir/irlib-mini.bin', 'find', '-newer')):
+            with self.subTest(script=script, tool=tool):
+                fixture = self.fixture()
+                for name in ('plutil', 'codesign'):
+                    executable(fixture.tools / name, '#!/bin/sh\n')
+                body = self.lines(script, first, end)
+                if script.endswith('micns.sh'):        # the compiler's line and the one that runs its product
+                    rows = (REPO / script).read_text().splitlines(True)
+                    at = next(n for n, row in enumerate(rows) if first in row)
+                    body = ''.join(rows[at:at + 2])
+                if script == remote:
+                    body += ':; fi\n'
+                run = lambda: self.shell(fixture, before, body)
+                self.passed(run())
+                self.broken_tool(fixture, tool, word, run, words='')
+        # The bundle's key: the value is not "true".
+        fixture = self.fixture()
+        plist = fixture.write('PianoMonitor.app/Contents/Info.plist', '{ LSUIElement = false; }')
+        body = self.lines(monitor, 'Print :LSUIElement', 'codesign --verify')
+        self.assertNotEqual(self.shell(fixture, 'out=$PWD', body)[0], 0)
+        Path(plist).write_text('{ LSUIElement = true; }')
+        self.passed(self.shell(fixture, 'out=$PWD', body))
+
+    def test_usbc_arms(self):
+        script = 'tooling/native/tests/test-piano-usbc.sh'
+        fixture = self.fixture()
+        run = lambda: fixture.run(script)
+        self.passed(run())
+        self.broken_tool(fixture, 'awk', '{print $1}', run, words='')
+        self.broken_tool(fixture, 'sed', 'piano_usbc', run, words='')
+
     def test_python_lookups(self):
         """The same shape in the Python tools: git, lipo or an unreadable source is an error, not an answer."""
         fixture = self.fixture()
