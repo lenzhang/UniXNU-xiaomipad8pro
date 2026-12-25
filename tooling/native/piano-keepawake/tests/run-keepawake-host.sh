@@ -88,12 +88,17 @@ wait_status() {   # wait_status LINE...: within 5 s the status file holds every 
   cat "$STATUS" 2> /dev/null || true
   fail "the status file never showed: $*"
 }
-ours() { pmset -g assertions | grep -F "pid $pid(piano-keepawake)" || true; }
+ours() {   # this daemon's lines, or none; a pmset or grep that fails is not "none"
+  local all rc=0
+  all=$(pmset -g assertions) || return 2
+  grep -F "pid $pid(piano-keepawake)" <<< "$all" || rc=$?
+  [ "$rc" -le 1 ]
+}
 wait_pmset() {   # wait_pmset COUNT [TEXT]: within 5 s powerd lists COUNT assertions of this daemon, each line with TEXT
   [ "$pmset_ok" = 1 ] || { echo '  skip  pmset -g assertions (not available)'; return 0; }
   local lines
   for _ in $(seq 50); do
-    lines=$(ours)
+    lines=$(ours) || fail 'pmset -g assertions could not be read'
     if [ "$(printf '%s' "$lines" | grep -c .)" = "$1" ] && { [ -z "${2:-}" ] || [ "$1" = 0 ] ||
        [ "$(printf '%s\n' "$lines" | grep -cF "$2")" = "$1" ]; }; then
       echo "  ok    pmset: $1 assertion(s) of pid $pid${2:+ ($2)}"
@@ -170,7 +175,8 @@ wait "$pid" || rc=$?
 [ "$rc" = 0 ] || fail "SIGTERM: exit status $rc"
 wait_status 'state=stopped' 'held=none'
 if [ "$pmset_ok" = 1 ]; then
-  [ -z "$(ours)" ] || fail 'assertions left after SIGTERM'
+  left=$(ours) || fail 'pmset -g assertions could not be read'
+  [ -z "$left" ] || fail 'assertions left after SIGTERM'
   echo '  ok    SIGTERM: exit 0, nothing left in pmset'
 fi
 pid=

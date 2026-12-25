@@ -547,6 +547,23 @@ class Case(unittest.TestCase):
         Path(plist).write_text('{ LSUIElement = true; }')
         self.passed(self.shell(fixture, 'out=$PWD', body))
 
+    def test_keepawake_assertions(self):
+        """"No assertion is left" is an answer of pmset, not of a pmset that failed."""
+        script = 'tooling/native/piano-keepawake/tests/run-keepawake-host.sh'
+        fixture = self.fixture()
+        executable(fixture.tools / 'sleep', '#!/bin/sh\n')
+        body = self.lines(script, 'ours() {', 'sim power battery')
+        run = lambda count='0': self.shell(fixture, 'pid=1 pmset_ok=1', body, f'wait_pmset {count}')
+        executable(fixture.tools / 'pmset', '#!/bin/sh\necho "  pid 2(other): x"\n')
+        self.passed(run())
+        self.assertIn('0 assertion(s)', run()[1])
+        self.assertNotEqual(run('1')[0], 0)
+        self.broken_tool(fixture, 'grep', 'pid 1(piano-keepawake)', run, words='could not be read')
+        executable(fixture.tools / 'pmset', '#!/bin/sh\necho "pmset: broken on purpose" >&2\nexit 1\n')
+        code, text = run()
+        self.assertNotEqual(code, 0, text)
+        self.assertIn('could not be read', text)
+
     def test_usbc_arms(self):
         script = 'tooling/native/tests/test-piano-usbc.sh'
         fixture = self.fixture()
