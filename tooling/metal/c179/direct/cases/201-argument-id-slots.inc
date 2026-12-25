@@ -3,6 +3,8 @@
 // (HandleTable.hpp), so the row of a texture that is gone goes to the next object, and the old ID, still in the
 // buffer or copied there by the GPU, must read the neutral image, not the new texture. Zero and an ID nobody was
 // given read it too. The table grows with the live IDs, and every live ID keeps finding its own texture.
+// No ID takes a slot that is a multiple of 64 (row zero would make its table longer than 64 rows), and a
+// sampler's slot does not depend on the textures alive: its table is in every draw that uses samplers.
 
 static void dm201(id<MTLDevice> device, char**)
 {
@@ -128,6 +130,18 @@ static void dm201(id<MTLDevice> device, char**)
     require(!read[0] && read[1] == 0x22 && read[2] == 0x33 && !read[3], "dm201 the first IDs over the grown table");
     for (size_t i = 4; i < count; ++i)
         require(read[i] == 0x100 + i, "dm201 every live ID reads its own texture");
+    auto* many = [NSMutableArray<id<MTLTexture>> array];
+    uint32_t highest = 0;
+    for (size_t i = 0; i < 160; ++i) {
+        [many addObject:texture(1)];
+        const auto slot = uint32_t(many.lastObject.gpuResourceID._impl);
+        require(slot % 64, "dm201 no texture has a slot that is a multiple of 64");
+        highest = std::max(highest, slot);
+    }
+    auto* state = [MTLSamplerDescriptor new];
+    state.supportArgumentBuffers = YES;
+    const auto sampler = [device newSamplerStateWithDescriptor:state].gpuResourceID._impl;
+    require(highest > 160 && uint32_t(sampler) && uint32_t(sampler) < 32, "dm201 samplers have slots of their own");
     printf("dm-201: rows %zu then %zu; stale 0x%llx, its row's next 0x%llx\n", before, rowCount,
            (unsigned long long)stale, (unsigned long long)next.gpuResourceID._impl);
 }

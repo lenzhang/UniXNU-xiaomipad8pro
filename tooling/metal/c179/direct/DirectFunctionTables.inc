@@ -91,6 +91,7 @@ static NAMDirectFunctionHandle* directHandle(id<MTLDevice> device, id pipeline, 
 
 @implementation NAMDirectTable
 - (MTLResourceID)gpuResourceID { return {[self argumentID]}; }
+- (piano::a830::HandleKind)argumentKind { return piano::a830::HandleKind::function_table; }
 - (NSUInteger)allocatedSize { return _storage.allocatedSize; }
 - (void)writeWord:(uint32_t)word atIndex:(NSUInteger)index
 {

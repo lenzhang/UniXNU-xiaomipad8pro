@@ -135,3 +135,16 @@ kernel void phase2_heap_classes(constant HeapClasses& args [[buffer(0)]], device
     args.volume.write(args.volume.read(uint3(tid, 0, 1)) + 1u, uint3(tid, 0, 1));
     args.line.write(uint4(tid), tid);
 }
+
+// Two samplers of one argument buffer (host_tests argument_samplers).
+struct SamplerPair {
+    texture2d<float> color [[id(0)]];
+    sampler first [[id(1)]];
+    sampler second [[id(2)]];
+};
+kernel void phase2_argument_samplers(constant SamplerPair& args [[buffer(0)]], device float4* out [[buffer(1)]],
+                                     uint2 tid [[thread_position_in_grid]])
+{
+    const float2 at = (float2(tid) + 0.25f) / 8.0f;
+    out[8 * tid.y + tid.x] = args.color.sample(args.first, at) - args.color.sample(args.second, at);
+}
