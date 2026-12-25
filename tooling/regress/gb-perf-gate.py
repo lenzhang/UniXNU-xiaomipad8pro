@@ -227,6 +227,46 @@ def runner_record(d):
     return f"RUNNER-RC {rc}"
 
 
+OWN_PROCS = ("WindowServer", "kernel_task", "launchd", "ps", "sysctl", "caffeinate", "python3", "Python", "sshd", "sshd-session", "sudo", "bash", "logd")
+
+
+def foreign_cpu(cpt, log):
+    """The foreign CPU load DURING a part, from the sampler's PS lines (cumulative CPU seconds per process, every 6 s):
+    ([(process, mean % of one core)], {workload: (process, %)}). None when the runner wrote fewer than two PS lines."""
+    snaps = []
+    for line in cpt.splitlines():
+        if line.startswith("PS "):
+            f = line.split(" ")
+            snaps.append((float(f[1]), {k: (n.rsplit("=", 1)[0], float(n.rsplit("=", 1)[1])) for k, n in (x.split(":", 1) for x in f[2:] if ":" in x)}))
+    if len(snaps) < 2:
+        return None
+
+    def shares(a, b):
+        dt = max(b[0] - a[0], 0.001)
+        out = {}
+        for pid, (name, v) in b[1].items():
+            if name.startswith("Geekbench") or name in OWN_PROCS:
+                continue
+            out[name] = out.get(name, 0.0) + 100 * max(0.0, v - a[1].get(pid, (name, v if pid not in a[1] else 0.0))[1]) / dt
+        return sorted(out.items(), key=lambda x: -x[1])
+
+    whole = shares(snaps[0], snaps[-1])[:5]
+    m = re.search(r"TOTAL_WALL_S=([\d.]+) END_EPOCH=([\d.]+)", log)
+    per = {}
+    if m:
+        t0 = float(m[2]) - float(m[1])
+        marks = [(t0 + float(a), b.strip()) for a, b in re.findall(r"\[\+\s*([\d.]+)s[^\]]*\]\s+Running ([^\n]+)", log)]
+        for i, (t, name) in enumerate(marks):
+            end = marks[i + 1][0] if i + 1 < len(marks) else float(m[2])
+            before = [x for x in snaps if x[0] <= t + 3] or snaps[:1]
+            after = [x for x in snaps if x[0] >= end - 3] or snaps[-1:]
+            if after[0][0] > before[-1][0]:
+                top = shares(before[-1], after[0])
+                if top:
+                    per.setdefault(name, top[0])
+    return whole, per
+
+
 def run_part(d, kind, spin_pct=SPIN_PCT, tag=None):
     """kind cpu|gpu -> dict(valid, why, scores, evidence) for the first run of that kind in folder d (only the arm
     `tag`, e.g. PF41_def, when given: an A/B folder holds one scored run per arm)."""
@@ -293,6 +333,15 @@ def run_part(d, kind, spin_pct=SPIN_PCT, tag=None):
     if spinners:
         res["why"].append("SPIN " + ",".join(f"{p}={v:g}%" for p, v in spinners))
     cpt = _read(os.path.join(d, f"{nn}c-cp-timing-{tag}.log"))
+    fc = foreign_cpu(cpt, _read(os.path.join(d, f"{nn}-{'cpu' if kind == 'cpu' else 'gb'}-{tag}.log")))
+    if fc is None:
+        res["evidence"]["foreign_cpu"] = "not recorded during the part (older runner)"
+    else:
+        res["evidence"]["foreign_cpu"] = "; ".join(f"{p} {v:.1f}" for p, v in fc[0]) or "none"
+        res["evidence"]["foreign_cpu_per_workload"] = {k: f"{p} {v:.1f}" for k, (p, v) in fc[1].items()}
+        over = [(p, v) for p, v in fc[0] if v > spin_pct]
+        if over:   # one rule for both parts: a foreign process above the limit during the part voids that part
+            res["why"].append("SPIN-DURING " + ",".join(f"{p}={v:.1f}%" for p, v in over))
     gs = [ln for ln in cpt.splitlines() if ln.startswith("GS ")]
     hard = sum(1 for ln in gs if " latched=1" in ln or " why=hard" in ln)
     res["evidence"]["gs_samples"] = len(gs)
@@ -852,6 +901,9 @@ def grade(pad, dirs, ref_path, kit, cpu_tol=CPU_TOL, gpu_tol=GPU_TOL, spin_pct=S
                    f"({os.path.basename(part['dir'])}) chill: {ev.get('chill', '-')}")
         out.append(f"  settle: {ev.get('settle', '-')} | latch samples {ev.get('latch_samples', '-')}"
                    f" of {ev.get('gs_samples', '-')} | WindowServer pre-run {ev.get('windowserver_pct', '-')} %")
+        out.append(f"  foreign CPU during the part (mean % of one core): {ev.get('foreign_cpu', '-')}")
+        if ev.get("foreign_cpu_per_workload"):
+            out.append("  foreign CPU per workload: " + "; ".join(f"{k}: {v}" for k, v in ev["foreign_cpu_per_workload"].items()))
         out.append(f"  TOP5: {ev.get('top5', '-')} | XProtect pre-run: {ev.get('xprotect', '-')} | power: {ev.get('power', '-')}")
         if not part["valid"]:
             voids.append(f"{part['kind']} VOID ({', '.join(part['why'])})")
