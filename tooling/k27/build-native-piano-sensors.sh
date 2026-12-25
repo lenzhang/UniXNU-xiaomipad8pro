@@ -12,6 +12,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoSensors; O=$D/out/native-kexts/PianoSensors
 mkdir -p "$O"
 python3 "$P/tests/run-host-tests.py" > "$O/host-tests.log" 2>&1 \
@@ -22,11 +23,11 @@ python3 "$D/package/PianoAuto/tests/run-host-tests.py" --only c --only kernel > 
 tail -1 "$O/host-tests-auto.log"
 # The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
 for f in FatVolume.c FatVolume.h; do
-  diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
+  probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
     || { echo "Error: package/PianoSensors/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
 done
-diff <(tail -n +4 "$P/SmmuStream.h" | sed 's/namespace pianosensors/namespace pianousb/') <(tail -n +2 "$D/package/PianoDwc3/SmmuStream.h") \
-  > /dev/null || { echo "Error: package/PianoSensors/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
+probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3/SmmuStream.h" 's/namespace pianosensors/namespace pianousb/' \
+  || { echo "Error: package/PianoSensors/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoSensors "$P/PianoSensors.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/SensorsRpc.c" "$P/SensorsArena.c" "$P/SensorsPack.c" "$P/SensorsSsc.c" "$P/SensorsPb.c" "$P/SensorsClient.c" "$P/SensorsGuard.c" \
   "$P/SensorsPolicy.c" "$P/SensorsFixed.c" "$P/SensorsOrient.c" "$P/SensorsLoad.c" "$P/FatVolume.c" "$P/SensorsStream.c" "$P/SensorsAddon.c" \

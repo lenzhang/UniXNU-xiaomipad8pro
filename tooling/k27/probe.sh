@@ -46,6 +46,17 @@ probe_match() {
   probe_failed "$_probe_name" "exit status $_probe_status from: $*"
 }
 
+# probe_copy NAME COPY ORIGINAL [SED]: COPY without its three provenance lines, its declared edits undone by the SED script, is
+# ORIGINAL without its first line. 0 the same, 1 it has drifted; a side that cannot be read, or has nothing to compare, ends the
+# build (diff <(...) <(...) sees neither: two failed readers are two equal, empty inputs).
+probe_copy() {
+  local _probe_copy _probe_original
+  _probe_copy=$(set -o pipefail; tail -n +4 "$2" | sed "${4:-}" && echo .) || probe_failed "$1" "cannot read $2 (tail | sed)"
+  _probe_original=$(tail -n +2 "$3" && echo .) || probe_failed "$1" "cannot read $3 (tail)"
+  if [ "$_probe_copy" = . ] || [ "$_probe_original" = . ]; then probe_failed "$1" "nothing to compare in $2 or $3"; fi
+  [ "$_probe_copy" = "$_probe_original" ]
+}
+
 # probe_input NAME FILE: the probe's input is a readable file, or the build ends. PIANO_PROBE_INPUTS=none is the caller's statement
 # that it has no kernel, collection or DT and that nothing links these objects (check-kext-imports.py --collection): a missing
 # input then answers 1 and the caller skips the probe, in as many words.

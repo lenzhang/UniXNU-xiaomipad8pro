@@ -18,6 +18,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/k27/probe.sh"
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifi
 mkdir -p "$O/host-tests" "$O/gen"
 # The known-set tables (firmware/known-sets/README.md): hashes and sizes only, no blob; the level 4 image hash names the
@@ -41,7 +42,7 @@ for t in bringup_host msix_host net_host wmi_host he_host sae_host rejoin_regdb_
 done
 # FatVolume.c must stay the byte-for-byte copy of PianoPower's (but for its provenance line), which PianoPower never has to change.
 for f in FatVolume.c FatVolume.h; do
-  diff <(tail -n +4 "$P/$f") <(tail -n +2 "$D/package/PianoPower/$f") > /dev/null \
+  probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
     || { echo "Error: package/PianoWifi/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
 done
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifi "$P/PianoWifi.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
