@@ -101,5 +101,98 @@ static void dm190(id<MTLDevice> device, char** argv)
     auto* attachment = describePvrtc(162, 16, 16);
     attachment.usage = MTLTextureUsageRenderTarget;
     require(![device newTextureWithDescriptor:attachment], "dm190 no PVRTC attachment");
+    // A texture that only its heap's declaration makes reachable: an argument buffer names the decoded companion, for a
+    // texture placed after the declaration, a view, and an ID the application first takes after the encoder has ended.
+    id<MTLLibrary> bags = [device newLibraryWithSource:@R"(#include <metal_stdlib>
+        using namespace metal;
+        struct Bag { texture2d<float> t [[id(0)]]; };
+        vertex float4 full(uint i [[vertex_id]]) { return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1); }
+        vertex float4 moved(uint i [[vertex_id]], constant Bag& b [[buffer(0)]]) { constexpr sampler s; return float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1) + b.t.sample(s, float2(0.5), level(0)); }
+        fragment float4 white() { return 1; }
+        fragment float4 bagged(float4 p [[position]], constant Bag& b [[buffer(0)]]) { constexpr sampler s; return b.t.sample(s, p.xy / 32); }
+        kernel void read(constant Bag& b [[buffer(0)]], device float4* o [[buffer(1)]]) { o[0] = b.t.read(uint2(1, 1)); })"
+                                          options:nil error:&error];
+    require(bags, error.localizedDescription.UTF8String ?: "dm190 argument library");
+    const auto bagPipeline = [&](NSString* vertex, NSString* fragment) {
+        pipelineDesc.vertexFunction = [bags newFunctionWithName:vertex];
+        pipelineDesc.fragmentFunction = [bags newFunctionWithName:fragment];
+        auto state = [device newRenderPipelineStateWithDescriptor:pipelineDesc error:&error];
+        require(state, error.localizedDescription.UTF8String ?: "dm190 argument pipeline");
+        return state;
+    };
+    auto inFragment = bagPipeline(@"full", @"bagged"), inVertex = bagPipeline(@"moved", @"white");
+    auto kernel = [device newComputePipelineStateWithFunction:[bags newFunctionWithName:@"read"] error:&error];
+    require(kernel, error.localizedDescription.UTF8String ?: "dm190 argument kernel");
+    // Apple's heaps (measured on an M5 Pro) hold the one-plane video formats, 550 and 551, but no two-plane YCbCr format.
+    for (const NSUInteger format : {500, 505, 508, 540})
+        require(![device heapTextureSizeAndAlignWithDescriptor:describe(format, 32, 32)].size, "dm190 no heap place for a two-plane format");
+    enum { before, after, late, viewed, vertices, kernels };
+    for (const NSUInteger format : {NSUInteger(MTLPixelFormatPVRTC_RGBA_4BPP), NSUInteger(MTLPixelFormatPVRTC_RGB_2BPP_sRGB), NSUInteger(501), NSUInteger(504),
+                                    NSUInteger(550), NSUInteger(551), NSUInteger(562)})
+        for (const int use : {before, after, late, viewed, vertices, kernels}) {
+            auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(format) width:32 height:32 mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead | (use == viewed ? MTLTextureUsagePixelFormatView : 0);
+            desc.storageMode = MTLStorageModePrivate;
+            const auto size = [device heapTextureSizeAndAlignWithDescriptor:desc];
+            auto* heapDesc = [MTLHeapDescriptor new];
+            heapDesc.storageMode = MTLStorageModePrivate;
+            heapDesc.size = 4 * (size.size + size.align);
+            auto heap = [device newHeapWithDescriptor:heapDesc];
+            __block id<MTLTexture> texture = nil, named = nil;
+            const auto place = ^{
+                texture = named = [heap newTextureWithDescriptor:desc];
+                if (use == viewed)
+                    named = [texture newTextureViewWithPixelFormat:texture.pixelFormat];
+                require(texture && named && texture.heap == heap, "dm190 heap texture");
+            };
+            if (use != after)
+                place();
+            auto arguments = [device newBufferWithLength:8 options:shared];
+            auto result = [device newBufferWithLength:16 options:shared];
+            const auto fill = ^{
+                const auto handle = named.gpuResourceID;
+                std::memcpy(arguments.contents, &handle, sizeof(handle));
+            };
+            const auto found = run(queue, ^(id<MTLCommandBuffer> commands) {
+                if (use == kernels) {
+                    fill();
+                    auto encoder = [commands computeCommandEncoder];
+                    [encoder setComputePipelineState:kernel];
+                    [encoder setBuffer:arguments offset:0 atIndex:0];
+                    [encoder setBuffer:result offset:0 atIndex:1];
+                    [encoder useHeap:heap];
+                    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                    [encoder endEncoding];
+                    return;
+                }
+                auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.colorAttachments[0].texture = target;
+                pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+                pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                [encoder setRenderPipelineState:use == vertices ? inVertex : inFragment];
+                if (use == vertices)
+                    [encoder setVertexBuffer:arguments offset:0 atIndex:0];
+                else
+                    [encoder setFragmentBuffer:arguments offset:0 atIndex:0];
+                [encoder useHeap:heap stages:use == vertices ? MTLRenderStageVertex : MTLRenderStageFragment];
+                if (use == after)
+                    place();
+                if (use != late)
+                    fill();
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encoder endEncoding];
+                if (use == late)
+                    fill();
+            });
+            const std::string name = "dm190 format " + std::to_string(format) + " in a declared heap, use " + std::to_string(use);
+            const size_t passes = found.size() - (use != kernels);
+            expect(!found.empty() && passes >= 1, (name + ": decoded before the encoder").c_str(), found);
+            if (use == kernels)
+                continue;
+            const auto& last = found.back();
+            const auto* end = last.sampled + last.sampledCount;
+            expect(std::find(last.sampled, end, found[0].target) != end, (name + ": the draw's heap holds the companion").c_str(), found);
+        }
     std::puts("dm-190: PVRTC textures: uploads, copies, readback, views and decoded draws for 8 formats");
 }

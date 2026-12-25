@@ -39,6 +39,15 @@ static bool directReadsCompanion(NAMDirectTexture* texture)
     return directCodec(texture) && tex::format_info(texture->layout->spec().format).numeric != tex::Numeric::XR;
 }
 
+// Argument buffers may take the ID of a heap's coded texture after the encoder that declared the heap has ended, too
+// late to decode it: every such texture is known from its creation (directDecodeHeapMembers).
+static MTLResourceID directArgumentID(NAMDirectObject* object);
+static void directNoteHeapTexture(NAMDirectTexture* texture)
+{
+    if (texture.heap && directReadsCompanion(texture))
+        directArgumentID(texture);
+}
+
 // The 2D images one level holds: faces and array slices, or the depth planes of a 3D texture.
 static NSUInteger directCodedSlices(NAMDirectTexture* texture, NSUInteger level)
 {
@@ -573,18 +582,61 @@ static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surfac
     return uint8_t(tex::video_matrix(standard, tex::video_full_range(IOSurfaceGetPixelFormat(surface))));
 }
 
+struct DirectVideoPlanes {
+    uint64_t offset[2]{}, pitch[2]{}, size = 0;
+};
+
+static uint64_t directVideoRowBytes(const tex::VideoCodec& codec, unsigned plane, uint32_t width)
+{
+    return uint64_t(codec.elements(plane, width)) * tex::format_info(codec.raw[plane]).bytes;
+}
+
+// What keeps `desc` from being a video texture, or null.
+static const char* directVideoRefusal(MTLTextureDescriptor* desc, const tex::VideoCodec& codec, bool surface)
+{
+    if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
+        desc.storageMode == MTLStorageModeMemoryless || !desc.width || !desc.height || std::max(desc.width, desc.height) > 16384)
+        return "Direct video textures are single 2D images with memory";
+    return codec.planes == 2 && !codec.extended() && !surface ? "two-plane video formats need an IOSurface" : nullptr;
+}
+
+// The planes of a video texture one after the other in memory of its own (a buffer or a place in a heap).
+static DirectVideoPlanes directVideoPlanes(MTLTextureDescriptor* desc, const tex::VideoCodec& codec)
+{
+    DirectVideoPlanes result;
+    for (unsigned p = 0; p < codec.planes; ++p) {
+        result.offset[p] = result.size;
+        result.pitch[p] = (directVideoRowBytes(codec, p, u32(desc.width)) + 63) / 64 * 64;
+        result.size += (result.pitch[p] * codec.rows(p, u32(desc.height)) + 63) / 64 * 64;
+    }
+    return result;
+}
+
+static std::optional<tex::TextureLayout> directVideoLayout(MTLTextureDescriptor* desc, tex::Format format,
+                                                           const DirectVideoPlanes& planes, const char*& cause)
+{
+    cause = "Direct video texture layout";
+    auto layout = tryDirectTextureLayout(desc, format, cause, false, planes.offset[0], planes.pitch[0]);
+    if (layout && tex::video_codec(format)->planes > 1) {
+        auto spec = layout->spec();
+        spec.linear_import->chroma_offset = planes.offset[1];
+        spec.linear_import->chroma_pitch = u32(planes.pitch[1]);
+        layout = tex::TextureLayout::try_create(spec, cause);
+    }
+    return layout;
+}
+
 // A video texture over an IOSurface, or (surface null) over its own memory. Metal's two-plane YCbCr and RGB
 // formats exist only over a surface; the one-plane formats and 550 / 551 also alone, here as one 2D level.
 static NAMDirectTexture* directVideoTexture(id<MTLDevice> device, MTLTextureDescriptor* desc, tex::Format format,
                                             IOSurfaceRef surface, NSUInteger plane, const char* context)
 {
     const auto codec = *tex::video_codec(format);
-    if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
-        desc.storageMode == MTLStorageModeMemoryless || !desc.width || !desc.height || std::max(desc.width, desc.height) > 16384)
-        return refuseDirectTexture(context, "Direct video textures are single 2D images with memory");
+    if (const char* refusal = directVideoRefusal(desc, codec, surface))
+        return refuseDirectTexture(context, refusal);
     const auto width = u32(desc.width), height = u32(desc.height);
-    const auto rowBytes = [&](unsigned p) { return uint64_t(codec.elements(p, width)) * tex::format_info(codec.raw[p]).bytes; };
-    uint64_t offset[2]{}, pitch[2]{};
+    DirectVideoPlanes layoutPlanes;
+    auto& [offset, pitch, size] = layoutPlanes;
     NAMDirectBuffer* memory = nil;
     if (surface) {
         const auto planes = IOSurfaceGetPlaneCount(surface);
@@ -597,8 +649,8 @@ static NAMDirectTexture* directVideoTexture(id<MTLDevice> device, MTLTextureDesc
             pitch[p] = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, p) : IOSurfaceGetBytesPerRow(surface);
             const uint64_t rows = codec.rows(p, height), limit = planes ? IOSurfaceGetHeightOfPlane(surface, p) : IOSurfaceGetHeight(surface);
             // Bounds: every row of the plane must lie inside the surface's allocation.
-            if (start < base || rows > limit || pitch[p] < rowBytes(p) || pitch[p] > UINT32_MAX ||
-                (offset[p] = uint64_t(start - base)) >= allocation || (rows - 1) * pitch[p] + rowBytes(p) > allocation - offset[p])
+            if (start < base || rows > limit || pitch[p] < directVideoRowBytes(codec, p, width) || pitch[p] > UINT32_MAX ||
+                (offset[p] = uint64_t(start - base)) >= allocation || (rows - 1) * pitch[p] + directVideoRowBytes(codec, p, width) > allocation - offset[p])
                 return refuseDirectTexture(context, "Direct IOSurface texture exceeds its plane");
         }
         const char* cause = nullptr;
@@ -606,26 +658,13 @@ static NAMDirectTexture* directVideoTexture(id<MTLDevice> device, MTLTextureDesc
         if (!memory)
             return refuseDirectTexture(context, cause);
     } else {
-        if (codec.planes == 2 && !codec.extended())
-            return refuseDirectTexture(context, "two-plane video formats need an IOSurface");
-        uint64_t size = 0;
-        for (unsigned p = 0; p < codec.planes; ++p) {
-            offset[p] = size;
-            pitch[p] = (rowBytes(p) + 63) / 64 * 64;
-            size += (pitch[p] * codec.rows(p, height) + 63) / 64 * 64;
-        }
+        layoutPlanes = directVideoPlanes(desc, codec);
         memory = (NAMDirectBuffer*)[device newBufferWithLength:size options:desc.resourceOptions];
         if (!memory)
             return refuseDirectTexture(context, "Direct video texture allocation failed");
     }
-    const char* cause = "Direct video texture layout";
-    auto layout = tryDirectTextureLayout(desc, format, cause, false, offset[0], pitch[0]);
-    if (layout && codec.planes > 1) {
-        auto spec = layout->spec();
-        spec.linear_import->chroma_offset = offset[1];
-        spec.linear_import->chroma_pitch = u32(pitch[1]);
-        layout = tex::TextureLayout::try_create(spec, cause);
-    }
+    const char* cause;
+    auto layout = directVideoLayout(desc, format, layoutPlanes, cause);
     if (!layout)
         return refuseDirectTexture(context, cause);
     return metalTexture(device, desc, std::move(*layout), memory, surface, 0, context);
