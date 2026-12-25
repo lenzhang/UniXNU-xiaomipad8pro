@@ -27,7 +27,8 @@ IOReturn NativeAdrenoMaintainOwnedPages(void *,size_t,NativeAdrenoCacheOperation
 IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t,size_t,NativeAdrenoCacheOperation) {return kIOReturnSuccess;}
 IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *,size_t,bool) {return kIOReturnSuccess;}
 IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *,size_t,uint32_t *) {return kIOReturnSuccess;}
-extern "C" int proc_selfpid(void) {return 100;}
+static int runningProcess=100;
+extern "C" int proc_selfpid(void) {return runningProcess;}
 struct IOLock {std::mutex mutex;};
 static IOLock *IOLockAlloc() {return new IOLock;}
 static void IOLockLock(IOLock *lock) {lock->mutex.lock();}
@@ -524,8 +525,162 @@ void imports()
     surface->asSurface()->release();
 }
 
-/* Whether a swap showed the surface: known from the first import to the last free, to the tasks that know the surface (W-220). */
-void shownSurfaces()
+/* Which surfaces are the display's own (W-220, NativeAdrenoScanout.h): asked at every hand-over, true for the frame the display reads
+ * next and for nothing else. */
+struct Scanout {
+    enum : uint32_t {First=62,Count=5,Desktop=0,Cursor=1};
+    HostSurface *surfaces[Count];
+    uint64_t handles[Count];
+    Process server{TaskA,0},client{TaskB,1};
+    uint64_t client_handles[Count]={};
+
+    Scanout()
+    {
+        for(uint32_t i=0;i<Count;++i) {
+            surfaces[i]=hostSurfaces.create(First+i,{TaskA,TaskB});
+            handles[i]=server.surface(First+i);
+        }
+    }
+    ~Scanout()
+    {
+        server.exit();client.exit();
+        for(auto *surface:surfaces)surface->asSurface()->release();
+        for(uint32_t lane=0;lane<NativeAdrenoScanout::Lanes;++lane)NativeAdrenoSurfaceScanout(nullptr,lane);
+        EXPECT(!hostSurfaces.live_caches);
+    }
+    bool handOver(unsigned i,const void *task=TaskA)
+    {
+        bool shown=true;
+        EXPECT(!NativeAdrenoSurfaceShown(First+i,const_cast<void *>(task),&shown));
+        return shown;
+    }
+    void draw(unsigned i) {const uint32_t f=server.submit({{handles[i],true}});gpu->complete(f);server.reap(f);}
+    void clientDraws(unsigned i)
+    {
+        if(!client_handles[i])client_handles[i]=client.surface(First+i);
+        runningProcess=200;
+        const uint32_t f=client.submit({{client_handles[i],true}});
+        runningProcess=100;
+        gpu->complete(f);client.reap(f);
+    }
+    void swap(unsigned i,uint32_t lane=Desktop) {NativeAdrenoSurfaceScanout(surfaces[i]->asSurface(),lane);}
+    /* A frame of the desktop: handed over, drawn, swapped. Whether it was the display's. */
+    bool frame(unsigned i,unsigned flushes=1)
+    {
+        bool shown=true;
+        while(flushes--) {shown=handOver(i) && shown;draw(i);}
+        swap(i);
+        return shown;
+    }
+};
+
+void scanoutRotation()
+{
+    Scanout s;
+    /* Drawing is not showing; each surface's first frame is no display's yet. */
+    EXPECT(!s.handOver(0));
+    s.draw(0);
+    EXPECT(!s.handOver(0));
+    s.swap(0);
+    EXPECT(!s.frame(1));
+    for(unsigned i=0;i<6;++i)EXPECT(s.frame(i&1));
+    /* Several flushes make one frame, handed over before or after their jobs are issued. */
+    EXPECT(s.frame(0,3) && s.frame(1,3));
+    s.draw(0);
+    EXPECT(s.handOver(0));
+    s.swap(0);
+    /* Two frames in flight, of three surfaces. The first one is over when the second one is handed over. */
+    s.swap(2);s.swap(0);s.swap(1);s.swap(2);
+    EXPECT(s.handOver(0) && s.handOver(1) && !s.handOver(0));
+    s.draw(0);s.draw(1);s.swap(0);s.swap(1);
+    EXPECT(s.frame(2) && s.frame(0));
+    /* The cursor's layer turns over its own surfaces beside the desktop's. */
+    s.swap(3,Scanout::Cursor);s.swap(4,Scanout::Cursor);
+    EXPECT(s.handOver(1) && s.handOver(3) && s.handOver(1) && !s.handOver(4));
+    /* A swap that shows the same surface again starts another frame and moves nothing. */
+    s.swap(1);s.swap(1);
+    EXPECT(!s.handOver(1) && s.handOver(2));
+}
+
+void scanoutReuse()
+{
+    Scanout s;
+    for(unsigned i=0;i<6;++i)s.frame(i%3);
+    /* A picture in the surface on the screen; the next frame of the desktop is not touched by it. */
+    EXPECT(!s.handOver(2));
+    s.draw(2);
+    EXPECT(s.frame(0) && s.frame(1));
+    /* A picture in a surface that was written for no swap, once another frame came between. */
+    s.draw(2);
+    EXPECT(s.frame(0) && !s.handOver(2));
+    s.swap(2);
+    /* A picture in a surface that the desktop no longer uses. */
+    for(unsigned i=0;i<=NativeAdrenoScanout::Turns;++i)s.swap(i&1);
+    EXPECT(!s.handOver(2) && s.frame(1) && s.frame(0));
+}
+
+void scanoutEnds()
+{
+    /* A mode change, or the display went off and on (NativeGopDisplay ends the lane at each). */
+    Scanout s;
+    s.frame(0);s.frame(1);
+    EXPECT(s.frame(0) && s.frame(1));
+    s.swap(3,Scanout::Cursor);s.swap(4,Scanout::Cursor);
+    NativeAdrenoSurfaceScanout(nullptr,Scanout::Desktop);
+    EXPECT(!s.handOver(0) && !s.handOver(1) && s.handOver(3));
+    EXPECT(!s.frame(0) && !s.frame(1) && s.frame(0) && s.frame(1));
+    /* The desktop moves to another pool of surfaces: none of the old one is the display's from its first swap on. */
+    s.swap(2);
+    EXPECT(!s.handOver(0) && !s.handOver(1));
+    s.swap(3);
+    EXPECT(s.frame(2) && !s.handOver(0));
+    /* A pool that keeps a surface of the old one: that one starts over as well. */
+    EXPECT(s.frame(3) && s.frame(2));
+    s.swap(4);
+    EXPECT(!s.handOver(3) && !s.handOver(2));
+    /* The new pool comes round without its first surface: that one is out. */
+    NativeAdrenoSurfaceScanout(nullptr,Scanout::Desktop);
+    s.swap(2);s.swap(3);s.swap(4);s.swap(3);
+    EXPECT(!s.handOver(2) && s.handOver(4));
+    /* A surface no connection imported takes its turn too. */
+    auto *unknown=hostSurfaces.create(90,{TaskA});
+    NativeAdrenoSurfaceScanout(nullptr,Scanout::Desktop);
+    s.frame(0);s.frame(4);
+    EXPECT(s.frame(0) && s.frame(4) && s.handOver(0));
+    NativeAdrenoSurfaceScanout(unknown->asSurface(),Scanout::Desktop);
+    EXPECT(!s.handOver(0) && !s.handOver(4) && unknown->caches.empty() && unknown->references==1);
+    unknown->asSurface()->release();
+    /* A lane there is not. */
+    s.swap(0,NativeAdrenoScanout::Lanes);
+    NativeAdrenoSurfaceScanout(nullptr,NativeAdrenoScanout::Lanes);
+    EXPECT(!s.handOver(0));
+}
+
+void scanoutOtherProcess()
+{
+    Scanout s;
+    s.frame(0);s.frame(1);
+    EXPECT(s.frame(0) && s.frame(1));
+    /* It wrote before the render server, or after it. */
+    s.clientDraws(0);
+    EXPECT(!s.handOver(0));
+    s.draw(0);
+    EXPECT(!s.handOver(0));
+    s.swap(0);
+    EXPECT(s.handOver(1));
+    s.draw(1);s.clientDraws(1);
+    EXPECT(!s.handOver(1));
+    s.swap(1);
+    /* Its pixels were shown: the render server's next frame there waits once more. */
+    EXPECT(s.frame(0) && !s.frame(1) && s.frame(0));
+    /* It asks for a surface the render server drew. */
+    runningProcess=200;
+    EXPECT(!s.handOver(1,TaskB));
+    runningProcess=100;
+    EXPECT(s.frame(1));
+}
+
+void scanoutImports()
 {
     auto *surface=hostSurfaces.create(62,{TaskA,TaskB}),*other=hostSurfaces.create(63,{TaskA});
     const auto ask=[](uint32_t id,const void *task) {
@@ -534,21 +689,20 @@ void shownSurfaces()
         EXPECT(!status || !shown);
         return status?int(status):int(shown);
     };
+    const auto turnOver=[&] {
+        NativeAdrenoSurfaceScanout(surface->asSurface(),0);
+        NativeAdrenoSurfaceScanout(other->asSurface(),0);
+    };
     const int none=int(kIOReturnNotFound);
     Process a(TaskA,0),b(TaskB,1);
     /* Without an import there is no record: a swap leaves none behind. */
-    NativeAdrenoSurfaceShow(nullptr);
-    NativeAdrenoSurfaceShow(surface->asSurface());
+    turnOver();
     EXPECT(ask(62,TaskA)==none && ask(64,TaskA)==none && surface->caches.empty() && surface->references==1);
     const uint64_t one=a.surface(62),plain=a.surface(63);
     EXPECT(ask(62,TaskA)==0 && ask(63,TaskA)==0);
-    /* Drawing is not showing. */
-    const uint32_t f=a.submit({{one,true},{plain,true}});
-    gpu->complete(f);a.reap(f);
-    EXPECT(ask(62,TaskA)==0);
-    NativeAdrenoSurfaceShow(surface->asSurface());
+    turnOver();
     EXPECT(ask(62,TaskA)==1 && ask(62,TaskB)==1 && ask(63,TaskA)==0 && ask(63,TaskB)==none);
-    EXPECT(surface->caches.size()==1 && surface->caches[0]->references==1 && surface->references==2 && surface->current);
+    EXPECT(surface->caches.size()==1 && surface->caches[0]->references==1 && surface->references==2);
     /* It lasts while any connection imports the surface, and no longer. */
     const uint64_t two=b.surface(62);
     EXPECT(!a.free(one) && ask(62,TaskB)==1);
@@ -557,14 +711,8 @@ void shownSurfaces()
     EXPECT(ask(62,TaskA)==0);
     EXPECT(!a.free(again) && !a.free(plain));
     a.exit();b.exit();
-    surface->asSurface()->release();
-    /* The ID of a dead surface goes to a new one. */
-    auto *reused=hostSurfaces.create(62,{TaskA});
-    Process c(TaskA,0);
-    const uint64_t fresh=c.surface(62);
-    EXPECT(ask(62,TaskA)==0 && !c.free(fresh));
-    c.exit();
-    reused->asSurface()->release();other->asSurface()->release();
+    NativeAdrenoSurfaceScanout(nullptr,0);
+    surface->asSurface()->release();other->asSurface()->release();
     EXPECT(!hostSurfaces.live_caches);
 }
 
@@ -852,7 +1000,11 @@ int main()
     processDeath();
     lastImportUnderLockers();
     imports();
-    shownSurfaces();
+    scanoutRotation();
+    scanoutReuse();
+    scanoutEnds();
+    scanoutOtherProcess();
+    scanoutImports();
     stall();
     slowProgress();
     events();

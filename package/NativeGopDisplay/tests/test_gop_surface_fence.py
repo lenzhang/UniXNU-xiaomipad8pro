@@ -17,7 +17,9 @@ def main():
     parser.add_argument('--plain', action='store_true')
     args = parser.parse_args()
     display = list(methods('package/NativeGopDisplay/NativeGopDisplay.cpp',
-                           ['static void __attribute__((noinline)) showSurfaces',
+                           ['static void scanoutEvent',
+                            'static void __attribute__((noinline)) admitScanout',
+                            'static void __attribute__((noinline)) endScanout',
                             'uint32_t NativeGopDisplay::querySurfaceFence',
                             'uint64_t NativeGopDisplay::pickSurfaceFence',
                             'bool NativeGopDisplay::checkSurfaceFence',
@@ -35,12 +37,20 @@ def main():
         'if (fFrameInfoMode && fJobDone)',
     ):
         assert needle in source_text, f'NativeGopDisplay.cpp missing expected wiring: {needle}'
-    # W-220: the swap's own layers, while the swap still holds them, and not again for a cursor that only moved.
-    program = source_text[source_text.index('void NativeGopDisplay::program_hardware_gated('):]
-    program = program[:program.index('\n}')]
-    show = program.index('if (!cursorPositionOnly)   // the same surfaces at another place otherwise\n'
-                         '        showSurfaces(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), layers);')
-    assert program.index('layers.surface[layer] = ') < show < program.index('prepareProgrammed(')
+    # W-220: the admitted job's layers, after the roles and the cursor switch and while the layers hold them; never a swap's raw slots.
+    def body(name):
+        text = source_text[source_text.index(name):]
+        return text[:text.index('\n}')]
+    admit = body('void NativeGopDisplay::admitProgrammed(')
+    call = admit.index('admitScanout(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), fExternal, job, change);')
+    assert admit.index('admitSwapInto(') < admit.index('IOLockUnlock(fCopyLock);') < call < admit.index('change.released')
+    assert source_text.count('admitScanout(') == 2 and source_text.count('scanoutEvent(') == 4   # the functions and their only uses
+    # What the display showed says nothing any more: a mode change, the display off or on (not the same state again), its head gone.
+    end = 'endScanout(__atomic_load_n(&fGpu, __ATOMIC_ACQUIRE), fExternal);'
+    power = body('void NativeGopDisplay::publishDisplayPower(')
+    assert power.index('on == fPowerPublishedOn)\n        return;') < power.index(end) < power.index('if (!on)')
+    for name in 'void NativeGopDisplay::commitDynamicMode(', 'bool NativeGopDisplay::clearDpFrames(':
+        assert body(name).count(end) == 1, name
     flags = [] if args.plain else ['-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / 'surface_fence.cpp'

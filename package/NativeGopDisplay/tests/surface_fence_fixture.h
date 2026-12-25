@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using gopcompose::Job;
@@ -26,15 +27,15 @@ struct IOService {
     const OSSymbol *lastName = nullptr;
     bool lastWait = true;
     uint64_t lastPa = 0;
-    std::vector<const void *> shown;
+    std::vector<std::pair<const void *, uintptr_t>> scanout;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d)
     {
         ++calls;
         lastName = name;
         lastWait = wait;
         if (c || d) { std::fprintf(stderr, "FAIL: unexpected third/fourth argument\n"); std::exit(1); }
-        if (!b) {   // native-adreno-surface-show: the surface alone
-            shown.push_back(a);
+        if (!strcmp(name->name, "native-adreno-scanout")) {
+            scanout.push_back({a, uintptr_t(b)});
             return status;
         }
         lastPa = *static_cast<uint64_t *>(a);
@@ -49,8 +50,10 @@ static uint64_t mach_absolute_time() { return clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t elapsed, uint64_t *ns) { *ns = elapsed; }
 
 static const OSSymbol *gSurfaceFenceSymbol = nullptr;   // production: a file-static interned once (NativeGopDisplay is at 16 KiB)
-static const OSSymbol *gSurfaceShowSymbol = nullptr;
-static void showSurfaces(IOService *gpu, const gopcompose::SwapLayers &layers);
+static const OSSymbol *gScanoutSymbol = nullptr;
+static void scanoutEvent(IOService *gpu, bool external, unsigned role, const void *surface);
+static void admitScanout(IOService *gpu, bool external, const gopcompose::Job &job, const gopcompose::LayerChange &change);
+static void endScanout(IOService *gpu, bool external);
 
 struct NativeGopDisplay {
     struct SwapState {
@@ -157,22 +160,42 @@ int main()
     };
     auto &state = d.swapState;
 
-    // W-220: a programmed swap names every surface it shows, in whatever slot, and nothing for the slots it leaves or empties.
+    // W-220: the display's own surfaces are what a swap left on the desktop's and the cursor's layer once it was admitted.
     {
-        OSSymbol show{"native-adreno-surface-show"};
-        IOSurface desktop, cursor;
-        gopcompose::SwapLayers layers;
-        layers.mask = 0xd;
-        layers.surface[0] = &desktop;
-        layers.surface[3] = &cursor;
+        using Events = std::vector<std::pair<const void *, uintptr_t>>;
+        OSSymbol scanout{"native-adreno-scanout"};
+        IOSurface desktop, cursor, video;
+        gopcompose::Pipeline pipe;
+        const auto swap = [&](bool external, uint8_t mask, const void *layer0, const void *layer1, const void *layer2 = nullptr,
+                              bool cursorMoved = false) {
+            gopcompose::SwapLayers layers;
+            layers.mask = mask;
+            layers.surface[0] = layer0;
+            layers.surface[1] = layer1;
+            layers.surface[2] = layer2;
+            gopcompose::LayerChange change;
+            auto admitted = pipe.swapJob(layers, false, 0, true, &change, layer2 ? 2 : gopcompose::kLayers);
+            admitted.cursorPositionOnly = cursorMoved;
+            gpu = {};
+            admitScanout(&gpu, external, admitted, change);
+            return gpu.scanout;
+        };
+        CHECK(swap(false, 1, &desktop, nullptr).empty());   // before the first start interned the symbol
+        gScanoutSymbol = &scanout;
+        admitScanout(nullptr, false, {}, {});
+        CHECK((swap(false, 1, &desktop, nullptr) == Events{{&desktop, 0}}) && gpu.lastName == &scanout && !gpu.lastWait);
+        CHECK((swap(false, 3, &desktop, &cursor) == Events{{&desktop, 0}, {&cursor, 1}}));
+        CHECK((swap(true, 3, &desktop, &cursor) == Events{{&desktop, 2}, {&cursor, 3}}));
+        // A layer the swap leaves alone is not shown again; a cursor that only moved, a hidden one and the video's layer are no event.
+        CHECK((swap(false, 1, &desktop, nullptr) == Events{{&desktop, 0}}));
+        CHECK((swap(false, 2, nullptr, &cursor) == Events{{&cursor, 1}}));
+        CHECK(swap(false, 2, nullptr, &cursor, nullptr, true).empty());
+        CHECK(swap(false, 2, nullptr, nullptr).empty() && swap(false, 1, nullptr, nullptr).empty() && swap(false, 0, nullptr, nullptr).empty());
+        CHECK(swap(false, 4, nullptr, nullptr, &video).empty());
         gpu = {};
-        showSurfaces(&gpu, layers);
-        CHECK(!gpu.calls);   // before the first start interned the symbol
-        gSurfaceShowSymbol = &show;
-        showSurfaces(nullptr, layers);
-        showSurfaces(&gpu, layers);
-        CHECK(gpu.calls == 2 && gpu.lastName == &show && !gpu.lastWait);
-        CHECK((gpu.shown == std::vector<const void *>{&desktop, &cursor}));
+        endScanout(&gpu, false);
+        endScanout(&gpu, true);
+        CHECK((gpu.scanout == Events{{nullptr, 0}, {nullptr, 1}, {nullptr, 2}, {nullptr, 3}}));
     }
 
     // The writer is still pending and unrelated work is queued behind it.

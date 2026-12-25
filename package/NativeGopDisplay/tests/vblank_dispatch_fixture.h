@@ -71,6 +71,10 @@ struct IOService {
     static IOService *copyMatchingService(OSDictionary *);
 };
 
+// The display's own surfaces end with a mode and with the display's power (test_gop_surface_fence.py has the function).
+static unsigned scanoutEnds;
+[[maybe_unused]] static void endScanout(IOService *, bool) { ++scanoutEnds; }
+
 struct PianoDpu : IOService {
     bool fDpArena = false;
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
@@ -171,7 +175,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
     uint64_t fTimedEstimates = 0, fTimedEvaluated = 0, fTimedEscapes = 0, fTimedDeferred = 0;
     void observeVblankStamp_gated();
     const OSSymbol *fDpuVblankSymbol = nullptr;
-    IOService *fDpuVblank = nullptr;
+    IOService *fDpuVblank = nullptr, *fGpu = nullptr;
     IOInterruptEventSource *fVblankIrq;
     struct SwapState : gopswap::SwapChainTimeline {
         IOInterruptEventSource *dpHeadEvent = nullptr;
@@ -453,11 +457,18 @@ static void testTimedIdleStops(IOInterruptEventSource &irq)
     display.fPipe.refreshLeft = 0;
     display.swap_begin_gated();
     assert(display.fVblankArmed && display.timer.due);
+    scanoutEnds = 0;
+    display.publishDisplayPower(true);
+    assert(scanoutEnds == 0);   // it was on
     display.publishDisplayPower(false);
+    assert(scanoutEnds == 1);
+    display.publishDisplayPower(false);
+    assert(scanoutEnds == 1);
     assert(!display.fVblankArmed && !display.timer.due && !display.fVblankDead);
     assert(!display.fTimedPhase.anchor && gFlipper.intrEn == 0);
 
     display.publishDisplayPower(true);
+    assert(scanoutEnds == 2);
     display.fPipe.refreshLeft = 1;
     display.swap_begin_gated();
     assert(display.fVblankArmed);
@@ -538,7 +549,9 @@ static void testCursorModeChangesAcrossQueueIdle(IOInterruptEventSource &irq)
         for (unsigned index : {1u, 2u, 0u}) {
             if (index == 2 && !native)
                 continue;
+            scanoutEnds = 0;
             assert(display.applyDynamicMode(index) == kIOReturnSuccess);
+            assert(scanoutEnds == 1);
             const uint64_t period = goprefresh::periodNs(gopmodes::kTimings[index].hz);
             assert(display.fVblankArmed && !display.fTimedVblankStamp && !display.fTimedPhase.anchor);
             assert(display.fTimedPeriod == period && display.fDpuModeHz == 120);
