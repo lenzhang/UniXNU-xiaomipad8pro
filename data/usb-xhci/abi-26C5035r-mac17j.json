@@ -41,6 +41,7 @@
  "collection_slide": "0x1f000000000",
  "vtable": "0xfffffe0008a0dc70",
  "instance_size": "0xf88",
+ "isochronous_work": "0xf40",
  "base_slots": 272,
  "pure_target": "0xfffffe000c494f84",
  "kernel_text": [
@@ -2781,9 +2782,9 @@
    "parameters": ""
   },
   "391": {
-   "name": "opaque391_225204",
+   "name": "isochronousInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "392": {
    "name": "opaque392_173046",
@@ -2801,9 +2802,9 @@
    "parameters": ""
   },
   "395": {
-   "name": "opaque395_208540",
+   "name": "primaryInterrupt",
    "returns": "void",
-   "parameters": ""
+   "parameters": "IOInterruptEventSource *,int"
   },
   "396": {
    "name": "opaque396_123417",
@@ -2963,6 +2964,7 @@
  },
  "macros": {
   "292": "XHCI_DESIRED_POWER",
+  "395": "XHCI_PRIMARY_INTERRUPT",
   "419": "XHCI_READ64",
   "421": "XHCI_WRITE64"
  },
