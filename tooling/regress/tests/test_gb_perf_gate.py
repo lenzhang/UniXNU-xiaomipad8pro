@@ -1067,9 +1067,9 @@ class TargetTests(Base):
 
 class ForeignCpu(unittest.TestCase):
     """One rule for the CPU and the GPU part: a foreign process above the limit DURING the part, from the sampler's PS lines."""
-    CPT = ("PS 100.0 1:Helper=10.00 2:Geekbench_7=5.00 3:WindowServer=9.00\n"
-           "PS 110.0 1:Helper=12.50 2:Geekbench_7=95.00 3:WindowServer=99.10\n"
-           "PS 120.0 1:Helper=13.00 2:Geekbench_7=190.00 3:WindowServer=99.10\n")
+    CPT = ("PS 100.0 1:Helper=10.00 2:geekbench_aarch64=5.00 3:WindowServer=9.00\n"
+           "PS 110.0 1:Helper=12.50 2:geekbench_aarch64=95.00 3:WindowServer=99.10\n"
+           "PS 120.0 1:Helper=13.00 2:geekbench_aarch64=190.00 3:WindowServer=99.10\n")
     LOG = ("[+   0.10s d]   Running Photo Editor\n[+  10.00s d]   Running Clang\n"
            "EXIT_RC=0 TOTAL_WALL_S=20.0 END_EPOCH=120.0\n")
 
@@ -1077,7 +1077,7 @@ class ForeignCpu(unittest.TestCase):
         whole, per = gbgate.foreign_cpu(self.CPT, self.LOG)
         self.assertEqual(whole[0], ("Helper", 15.0))
         self.assertEqual((per["Photo Editor"], per["Clang"]), (("Helper", 25.0), ("Helper", 5.0)))
-        self.assertNotIn("Geekbench_7", dict(whole)); self.assertNotIn("WindowServer", dict(whole))
+        self.assertNotIn("geekbench_aarch64", dict(whole)); self.assertNotIn("WindowServer", dict(whole))
 
     def test_not_recorded(self):
         self.assertIsNone(gbgate.foreign_cpu("GS lvl=1\n", self.LOG))

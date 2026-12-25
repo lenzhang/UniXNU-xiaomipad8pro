@@ -245,7 +245,7 @@ def foreign_cpu(cpt, log):
         dt = max(b[0] - a[0], 0.001)
         out = {}
         for pid, (name, v) in b[1].items():
-            if name.startswith("Geekbench") or name in OWN_PROCS:
+            if name.lower().startswith("geekbench") or name in OWN_PROCS:
                 continue
             out[name] = out.get(name, 0.0) + 100 * max(0.0, v - a[1].get(pid, (name, v if pid not in a[1] else 0.0))[1]) / dt
         return sorted(out.items(), key=lambda x: -x[1])
