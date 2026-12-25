@@ -342,8 +342,12 @@ static int session_directory(enum Scope scope, char *identity, size_t capacity)
     return fd;
 }
 
-static void launch_key(char key[128], const char *session, const struct Child *child)
+static void launch_key(char key[128], const char *session, const struct Task *task, const struct Child *child)
 {
+    if (task->flags & BOOT_ONLY) {
+        strlcpy(key, session, 128);
+        return;
+    }
     const struct stat *exe = &child->executable;
     snprintf(key, 128, "%s:%llu:%lld:%ld", session, (unsigned long long)exe->st_ino,
              (long long)exe->st_mtimespec.tv_sec, exe->st_mtimespec.tv_nsec);
@@ -357,7 +361,7 @@ static bool already_started(int directory, const char *session, const struct Tas
     if (fd < 0)
         return false;
     char key[128], buffer[128];
-    launch_key(key, session, child);
+    launch_key(key, session, task, child);
     ssize_t size = read(fd, buffer, sizeof(buffer));
     close(fd);
     return size == (ssize_t)strlen(key) && !memcmp(buffer, key, (size_t)size);
@@ -369,7 +373,7 @@ static void mark_started(int directory, const char *session, const struct Task *
         return;
     int fd = openat(directory, task->label, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     char key[128];
-    launch_key(key, session, child);
+    launch_key(key, session, task, child);
     ssize_t size = fd < 0 ? -1 : write(fd, key, strlen(key));
     if (size != (ssize_t)strlen(key))
         task_log(task, LOG_WARNING, "could not record session launch, errno", errno);

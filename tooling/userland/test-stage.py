@@ -385,8 +385,8 @@ case "$1" in
   print) grep -qxF "$2" "$L/loaded" || exit 113
     service=$2; label=${service##*/}
     case "$label" in
-      com.unixnu.piano-*)
-        case "$label" in com.unixnu.pianousb-shell|com.unixnu.piano-*-support) ;;
+      com.unixnu.piano*)
+        case "$label" in com.unixnu.piano-*-support) ;;
           *) case "$service" in
                system/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchDaemons/%s.plist\n' "$label" ;;
                gui/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchAgents/%s.plist\n' "$label" ;;
