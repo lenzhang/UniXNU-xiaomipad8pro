@@ -236,6 +236,12 @@ int main(int argc, char **argv) {{
             self.assertIs(jobs[dest]['KeepAlive'], True)
         self.assertNotIn(HELPER, str(jobs[SHELL_JOB]))   # the recovery shell does not depend on either helper
 
+    def test_the_manifest_the_stager_and_the_installer_name_one_place(self):
+        root = tomllib.loads((ROOT / 'configs/userland.toml').read_text())['startup_job_root']
+        self.assertEqual(set(stage.VIEW_JOB_DIRS), {root + '/LaunchDaemons', root + '/LaunchAgents'})
+        self.assertIn(f'\nVIEW={root}\n', (HERE / 'install.sh').read_text())
+        self.assertIn(f'#define VIEW "{root}"\n', (HERE / 'startup-jobs/PianoHelper.c').read_text())
+
     def test_a_kit_with_a_job_of_ours_in_library_is_refused(self):
         plist = self.tmp / 'com.unixnu.piano-extra.plist'
         plist.write_bytes(plistlib.dumps({'Label': plist.stem, 'ProgramArguments': ['/usr/bin/true'], 'RunAtLoad': True}))

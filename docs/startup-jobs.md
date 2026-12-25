@@ -31,7 +31,8 @@ Management. The three plists of this layout are in the App-cryptex view instead,
 The kernel (k27 patch 0074, `sheng-gpu-addon=1`) mounts that directory read-only over `/System/Cryptexes/App/System/Library` before it
 starts launchd. The Metal plugin comes through the same view. A boot without the view has no Metal plugin and none of these jobs; the
 installer therefore refuses to move a tablet whose running kernel does not have the view. A new or changed plist is seen at the next
-boot. The place is one constant, `startup_job_root` in `configs/userland.toml`; `stage.py` refuses any kit that has a
+boot. The place is `startup_job_root` in `configs/userland.toml`; the stager's
+`VIEW_JOB_DIRS` and the installer's `VIEW` name the same one, and a host test compares them. `stage.py` refuses any kit that has a
 `/Library/Launch*/com.unixnu.piano*.plist` beside the helpers.
 
 Measured on pad2 on 2026-12-25 with 34 plists in this view: no record in `sfltool dumpbtm`, no banner from them. The seven banners of
