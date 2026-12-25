@@ -20,7 +20,21 @@ esac
 boot=$(/usr/sbin/sysctl -n kern.bootsessionuuid) || exit 1
 [ -n "$boot" ] || exit 1
 marker=/var/run/piano-airportd-kick
-[ "$(/bin/cat "$marker" 2>/dev/null)" != "$boot" ] || exit 0
+# The boot join (docs/drivers/wifi.md section 13.2): once per boot, after the adoption. A join that ended, in success or in failure,
+# is not tried again; one that was cut off with its helper is started once more by the next run of this task.
+join() {
+  say "PianoWifiAirportdKickV1 helper=started"
+  trap '[ -z "$!" ] || { kill "$!"; wait "$!"; }; exit 143' TERM
+  /usr/local/libexec/piano-wifi-join >> /private/var/log/piano-wifi-join.log 2>&1 &
+  wait "$!"
+  rc=$?
+  [ "$rc" -ge 128 ] || printf '%s\n' "$boot" > "$marker.joined"
+  exit "$rc"
+}
+if [ "$(/bin/cat "$marker" 2>/dev/null)" = "$boot" ]; then
+  [ "$(/bin/cat "$marker.joined" 2>/dev/null)" != "$boot" ] || exit 0
+  join
+fi
 # the controller answers and its interface has a name (the BSD name on PianoWifi80211's interface child)
 bsd=""
 i=0
@@ -86,7 +100,4 @@ if ! printf '%s\n' "$boot" > "$receipt" || ! /bin/mv -f "$receipt" "$marker"; th
   exit 1
 fi
 say "PianoWifiAirportdKickV1 complete mode=$mode pid=$pid"
-# The boot join (docs/drivers/wifi.md section 13.2) runs once, after this adoption: this process becomes it. The marker above
-# keeps a restart from joining twice.
-say "PianoWifiAirportdKickV1 helper=started"
-exec /usr/local/libexec/piano-wifi-join >> /private/var/log/piano-wifi-join.log 2>&1
+join

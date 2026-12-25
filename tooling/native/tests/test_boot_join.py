@@ -3,8 +3,10 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 """Offline acceptance of the actual boot transaction and SET22 owner latch."""
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -91,6 +93,52 @@ esac""",
             subprocess.run(['/bin/sh', str(script)], check=True, capture_output=True)
             self.assertEqual([line for line in calls.read_text().splitlines() if line.startswith(('kickstart ', 'joined'))],
                              ['kickstart -k system/com.apple.airportd', 'joined'])
+            joined = path / 'marker.joined'
+            self.assertEqual(joined.read_text(), 'fixture-boot\n')
+
+            def kick():
+                """A run by a helper: its own process group, which launchd ends with the helper."""
+                return subprocess.Popen(['/bin/sh', str(script)], start_new_session=True, stdout=subprocess.DEVNULL)
+
+            def joins():
+                return calls.read_text().split().count('joined') if calls.exists() else 0
+
+            # Killed between the adoption's marker and the join, and killed inside the join: the next run joins, without a new adoption.
+            slow, fast = f"#!/bin/sh\necho joined >> '{calls}'\nexec /bin/sleep 30\n", join.read_text()
+            for cut in ('before the join', 'in the join', 'stopped in the join'):
+                with self.subTest(cut=cut):
+                    joined.unlink(missing_ok=True)
+                    calls.unlink(missing_ok=True)
+                    if cut != 'before the join':
+                        join.write_text(slow)
+                        run = kick()
+                        for _ in range(400):
+                            if joins():
+                                break
+                            time.sleep(0.01)
+                        self.assertEqual(joins(), 1)
+                        if cut == 'in the join':
+                            os.killpg(run.pid, signal.SIGKILL)
+                        else:
+                            run.terminate()   # PianoHelper's SIGTERM goes to the task itself: the join ends with it
+                        run.wait(timeout=5)
+                        time.sleep(0.05)
+                        with self.assertRaises(ProcessLookupError):
+                            os.killpg(run.pid, 0)
+                        calls.unlink()
+                        join.write_text(fast)
+                    self.assertFalse(joined.exists())
+                    for _ in range(2):   # the second run finds a finished join
+                        self.assertEqual(kick().wait(timeout=10), 0)
+                    self.assertEqual(calls.read_text().split(), ['joined'])
+            # A join that ended in failure is finished too: no new attempt.
+            joined.unlink()
+            calls.unlink()
+            join.write_text(fast + 'exit 1\n')
+            self.assertEqual(kick().wait(timeout=10), 1)
+            self.assertEqual(kick().wait(timeout=10), 0)
+            self.assertEqual(joins(), 1)
+            join.write_text(fast)
             marker.unlink()
             calls.unlink()
             result = subprocess.run(['/bin/sh', str(script)], check=True, capture_output=True, text=True)
