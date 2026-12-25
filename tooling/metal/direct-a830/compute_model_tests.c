@@ -25,7 +25,7 @@ model_capture(struct ir3_compiler *ir3, nir_shader *nir, const struct ir3_shader
 
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "%d: %s\n", __LINE__, #test); exit(1); } } while (0)
 
-enum { METAL_BOOL = 53, SOURCE = 64 };
+enum { METAL_INT = 29, METAL_BOOL = 53, SOURCE = 64 };
 
 struct kernel {
    uint32_t isam;
@@ -136,6 +136,62 @@ merged_bias(const char *path)
    return wrong;
 }
 
+/* Every alternative of a merged read, each over a buffer of just the bytes its
+ * four threads read: a read past the last element's own is one past the end. */
+static unsigned
+merged_widths(const char *path)
+{
+   static const struct {
+      const char *entry, *name;
+      int kind;
+      unsigned step, first, lanes; /* in halves; lanes past `lanes` are zero */
+   } reads[] = {
+      {"merged_widths", "float4", 0, 8, 0, 4},
+      {"merged_widths", "half4", 1, 4, 0, 4},
+      {"merged_widths", "half2", 2, 2, 0, 2},
+      {"merged_widths", "half", 3, 1, 0, 1},
+      {"merged_widths", "packed half4", 4, 4, 1, 4},
+      {"merged_halves", "half4 of half4", 0, 4, 0, 4},
+      {"merged_halves", "half2 of half4", 1, 2, 0, 2},
+   };
+   static struct model m;
+   const uint32_t local[3] = {4, 1, 1};
+   unsigned wrong = 0;
+   for (unsigned run = 0; run < 2 * ARRAY_SIZE(reads); ++run) {
+      const unsigned r = run / 2, step = reads[r].step, lanes = reads[r].lanes;
+      const struct piano_direct_function_constant constant = {
+         .index = 1, .metal_data_type = METAL_INT, .bytes = (const uint8_t *)&reads[r].kind, .length = sizeof(reads[r].kind),
+      };
+      const struct kernel k = build(path, reads[r].entry, local, run & 1 ? UINT32_MAX : 0, 0, &constant, 1);
+      uint16_t halves[17];
+      float floats[16], out[4][4];
+      for (unsigned i = 0; i < ARRAY_SIZE(halves); ++i)
+         halves[i] = _mesa_float_to_half(1.0f + i);
+      for (unsigned i = 0; i < ARRAY_SIZE(floats); ++i)
+         floats[i] = 1.0f + i;
+      memset(out, 0xff, sizeof(out));
+      model_begin(&m, received, k.subgroup, k.views);
+      if (step == 8)
+         model_buffer(&m, 28, floats, sizeof(floats));
+      else
+         model_buffer(&m, 28, halves, (reads[r].first + 4 * step) * sizeof(halves[0]));
+      model_buffer(&m, 0, out, sizeof(out));
+      model_group(&m, 0, 0, 0);
+      model_end(&m);
+      for (unsigned i = 0; i < 4; ++i)
+         for (unsigned c = 0; c < 4; ++c) {
+            const unsigned at = reads[r].first + i * MIN2(step, 4) + (lanes > 1 ? c : 0);
+            const float want = c < lanes || lanes == 1 ? 1.0f + at : 0.0f;
+            if (out[i][c] == want)
+               continue;
+            fprintf(stderr, "merged-bias: %s, %s: element %u lane %u is %g, not %g\n", reads[r].name,
+                    run & 1 ? "buffer view" : "global load", i, c, out[i][c], want);
+            wrong++;
+         }
+   }
+   return wrong;
+}
+
 /* W-223, fault 2. Every column and row of an image whose texels hold their own
  * position, and two texels past each edge, which read zero, or the edge's texel
  * where a bound sampler clamps to it. Under the word of a linear sampler the
@@ -235,7 +291,7 @@ main(int argc, char **argv)
 {
    CHECK(argc == 3);
    glsl_type_singleton_init_or_ref();
-   const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) : pixel_reads(argv[2]);
+   const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) : pixel_reads(argv[2]);
    ralloc_free(received);
    glsl_type_singleton_decref();
    printf("%s: %u wrong\n", argv[1], wrong);
