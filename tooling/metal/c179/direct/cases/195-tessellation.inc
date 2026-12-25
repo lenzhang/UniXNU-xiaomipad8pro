@@ -17,6 +17,7 @@ struct PatchPacket {
     uint64_t arguments = 0;
     std::map<uint32_t, uint32_t> regs;  // the registers at the draw
     std::vector<uint32_t> hull, domain; // the driver blocks of the hull stage and of the Metal vertex function
+    std::vector<uint32_t> vertex;       // that of an ordinary draw's vertex function
 };
 
 // The draws of the submissions recorded since `start`, each with the state its command stream and the
@@ -24,7 +25,7 @@ struct PatchPacket {
 struct DrawReader {
     const std::vector<dm05Fixture::Record>& records;
     std::map<uint32_t, uint32_t> regs{};
-    std::vector<uint32_t> hull{}, domain{};
+    std::vector<uint32_t> hull{}, domain{}, vertex{};
     uint32_t subdraw = 0;
     std::vector<PatchPacket> result{};
 
@@ -51,16 +52,16 @@ struct DrawReader {
                 subdraw = data[0];
             } else if (opcode == CP_DRAW_INDX_OFFSET) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), data[2], data[1],
-                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0, regs, hull, domain});
+                                  regs[REG_A6XX_VFD_INDEX_OFFSET], regs[REG_A6XX_VFD_INSTANCE_START_OFFSET], 0, regs, hull, domain, vertex});
             } else if (opcode == CP_DRAW_INDIRECT_MULTI) {
                 result.push_back({opcode, data[0], std::exchange(subdraw, 0u), 0, 0, 0, 0,
-                                  data[3] | uint64_t(data[4]) << 32, regs, hull, domain});
+                                  data[3] | uint64_t(data[4]) << 32, regs, hull, domain, vertex});
             } else {
                 const auto state = [&](a6xx_state_block block) {
                     return opcode == CP_LOAD_STATE6_GEOM &&
                            (data[0] & CP_LOAD_STATE6_0_STATE_BLOCK__MASK) == CP_LOAD_STATE6_0_STATE_BLOCK(block);
                 };
-                const bool hullState = state(SB6_HS_SHADER), domainState = state(SB6_DS_SHADER);
+                const bool hullState = state(SB6_HS_SHADER), domainState = state(SB6_DS_SHADER), vertexState = state(SB6_VS_SHADER);
                 for (size_t r = index + 1; r < records.size() && records[r].meta.seq == records[index].meta.seq; ++r) {
                     if (records[r].payload.parent != index + 1 || records[r].payload.parentOffset != i * 4)
                         continue;
@@ -72,6 +73,9 @@ struct DrawReader {
                     else if (domainState && records[r].meta.kind == uint32_t(DMTraceKind::upload) &&
                              records[r].data.size() > GFX_AMP_LAYER * 4)
                         domain = words(records[r]);
+                    else if (vertexState && records[r].meta.kind == uint32_t(DMTraceKind::upload) &&
+                             records[r].data.size() > GFX_AMP_LAYER * 4)
+                        vertex = words(records[r]);
                 }
             }
             i += 1 + count;
@@ -447,6 +451,78 @@ static void dm195(id<MTLDevice> device, char** argv)
             require(std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0))) == float(port.originX + port.width / 2) &&
                     std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0) + 1)) == float(port.width / 2), "dm195 a view's viewport");
             require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[scissors[i]].x, "dm195 a view's scissor rectangle");
+        }
+    }
+
+    // A count of one takes its mapping too, in every kind of draw, if the pipeline's maximum is above one (M5 Pro,
+    // measured); a pipeline whose maximum is one ignores it. The slice needs a shader that reads the draw's word. A
+    // count of one without offsets is an ordinary draw.
+    {
+        auto* layers = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+        layers.textureType = MTLTextureType2DArray;
+        layers.arrayLength = 2;
+        layers.storageMode = MTLStorageModePrivate;
+        layers.usage = MTLTextureUsageRenderTarget;
+        auto* pass = makePass();
+        pass.colorAttachments[0].texture = [device newTextureWithDescriptor:layers];
+        pass.renderTargetArrayLength = 2;
+        const auto pipelineOf = [&](NSString* name, NSUInteger maximum) {
+            auto* desc = descriptor(name, @"amp_id_fs");
+            desc.maxVertexAmplificationCount = maximum;
+            return create(desc);
+        };
+        auto plainTwo = pipelineOf(@"amp_vs", 2), patchTwo = pipelineOf(@"patch_amplified_vs", 2), plainOne = pipelineOf(@"amp_vs", 1);
+        const std::array<MTLViewport, 2> ports{{{0, 0, 32, 64, 0, 1}, {16, 0, 48, 64, 0, 1}}};
+        const std::array<MTLScissorRect, 2> rects{{{0, 0, 8, 64}, {20, 0, 8, 64}}};
+        const MTLVertexAmplificationViewMapping second{1, 1}, zero{0, 0};
+        const size_t start = dm05Fixture::readTrace().size();
+        @autoreleasepool {
+            auto commands = [queue commandBuffer];
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            [encoder setViewports:ports.data() count:2];
+            [encoder setScissorRects:rects.data() count:2];
+            [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+            const auto plain = [&] { [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; };
+            const auto indexed = [&] {
+                [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16
+                                   indexBuffer:controlIndices indexBufferOffset:0];
+            };
+            bind(encoder, plainTwo);
+            indexed(); // opens a batch
+            [encoder setVertexAmplificationCount:1 viewMappings:&second];
+            plain();
+            indexed();
+            bind(encoder, patchTwo);
+            [encoder drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0
+                   instanceCount:1 baseInstance:0];
+            bind(encoder, plainOne);
+            plain();
+            indexed();
+            bind(encoder, plainTwo);
+            [encoder setVertexAmplificationCount:1 viewMappings:&zero];
+            plain();
+            indexed();
+            [encoder setVertexAmplificationCount:1 viewMappings:&second];
+            [encoder setVertexAmplificationCount:1 viewMappings:nil];
+            plain();
+            [encoder endEncoding];
+            finish(commands);
+        }
+        const auto seen = draws(start);
+        const std::array<bool, 9> mapped{false, true, true, true, false, false, false, false, false};
+        require(seen.size() == mapped.size(), "dm195 one draw for each of count one");
+        for (size_t i = 0; i < seen.size(); ++i) {
+            const auto reg = [&](uint32_t name) { return seen[i].regs.at(name); };
+            const auto& port = ports[mapped[i]];
+            require(std::bit_cast<float>(reg(REG_A8XX_GRAS_CL_VIEWPORT(0))) == float(port.originX + port.width / 2),
+                    "dm195 the viewport of a count of one");
+            require((reg(REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0)) & 0xffff) == rects[mapped[i]].x, "dm195 the scissor of a count of one");
+            const bool patch = patches(seen[i]);
+            const bool writesSlice = reg(patch ? REG_A8XX_PC_DS_CNTL : REG_A8XX_PC_VS_CNTL) & A8XX_PC_VS_CNTL_LAYER;
+            require(writesSlice == mapped[i], "dm195 only a mapped draw's function writes a slice");
+            const auto& block = patch ? seen[i].domain : seen[i].vertex;
+            require(!mapped[i] || (block.size() > GFX_AMP_LAYER && block[GFX_AMP_INDEX] == 0 && block[GFX_AMP_LAYER] == 0x10001),
+                    "dm195 the slice of a count of one");
         }
     }
 
