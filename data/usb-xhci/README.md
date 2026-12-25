@@ -35,7 +35,7 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
 - `tooling/k27/xhci-abi.py header --out DIR` generates `OriginalUsbXhciABI.h` at build time (`build-native-piano-xhcihost.sh`).
 - `xhci-abi.py check-kc KC` refuses a collection whose SHA-256, vtable or instance size is not the recorded one. The build runs it
   against `KC_BASE` **before** compiling, and reads the isochronous work word again from the collection's own
-  `manuallyProcessInterrupts`, so a new macOS seed stops the A2 build instead of producing a collection that links and
+  `manuallyProcessInterrupts` (whose first call has to reach the kernel's `_OSBitOrAtomic`, directly or through its import stub), so a new macOS seed stops the A2 build instead of producing a collection that links and
   then traps (the collection builder's own vtable check compares inherited targets only: not diversities, not the slot count, not
   the instance size).
 - `xhci-abi.py check-object OBJECT.o` refuses a compiled subclass whose vtable is not exactly the original's 427 slots, whose

@@ -231,12 +231,32 @@ def kc_instance_size(kc, cls='AppleUSBXHCI', fileset='com.apple.driver.usb.Apple
 # 8a23d1c11b95ffafcf94838780212e0745eab81f, BSD-2-Clause-Patent.
 # Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 MANUAL_PROCESSING = '__ZN12AppleUSBXHCI25manuallyProcessInterruptsEv'
+OR_ATOMIC = '_OSBitOrAtomic'
 
 
-def isochronous_work_offset(words):
-    """The offset of the word that manuallyProcessInterrupts marks, before its first call, with OSBitOrAtomic(1, this + offset)."""
+def signed(value, bits):
+    return value - (value >> bits - 1 << bits)
+
+
+def stub_target(at, words_at, pointers):
+    """What the import stub at AT jumps to: adrp x, page; add x, x, #low; ldr y, [x]; braa y, x. None: not such a stub."""
+    try:
+        page, low, load, jump = words_at(at, 4)
+    except ValueError:                                    # no bytes in the collection
+        return None
+    x, y = page & 31, load & 31
+    if (page & 0x9f000000 != 0x90000000 or low & 0xffc003ff != 0x91000000 | x << 5 | x or
+            load != 0xf9400000 | x << 5 | y or jump != 0xd71f0800 | y << 5 | x):
+        return None
+    pages = signed((page >> 5 & 0x7ffff) << 2 | page >> 29 & 3, 21)
+    return pointers.get((at & ~0xfff) + (pages << 12) + (low >> 10 & 0xfff))
+
+
+def isochronous_work_offset(at, words, words_at, pointers, or_atomic):
+    """The offset of the word that manuallyProcessInterrupts (at AT, starting with WORDS) marks, before its first call, with
+    OSBitOrAtomic(1, this + offset). That call has to reach OR_ATOMIC, directly or through one import stub."""
     offset = bit = None
-    for word in words:
+    for index, word in enumerate(words):
         if word & 0xffc003ff == 0x91000001:               # add x1, x0, #imm12
             offset = word >> 10 & 0xfff
         elif word & 0xffe0001f == 0x52800000:             # movz w0, #imm16
@@ -247,6 +267,9 @@ def isochronous_work_offset(words):
         raise Refused('manuallyProcessInterrupts makes no call')
     if offset is None or bit != 1:
         raise Refused('manuallyProcessInterrupts does not begin with OSBitOrAtomic(1, this + offset)')
+    callee = at + 4 * index + 4 * signed(word & 0x3ffffff, 26)
+    if callee != or_atomic and stub_target(callee, words_at, pointers) != or_atomic:
+        raise Refused(f'the first call of manuallyProcessInterrupts, to {callee:#x}, does not reach {OR_ATOMIC}')
     return offset
 
 
@@ -255,7 +278,16 @@ def kc_isochronous_work(kc, abi):
     found = [int(target, 16) for target, _diversity, symbol in abi['slots'] if symbol == MANUAL_PROCESSING]
     if len(found) != 1:
         raise Refused(f'{len(found)} slots reach {MANUAL_PROCESSING}')
-    return isochronous_work_offset(struct.unpack_from('<12I', collection.data, collection.file_offset(found[0], 48)))
+    or_atomic = {value for name, kind, _section, _description, value in collection.symbols(collection.macho('com.apple.kernel'))
+                 if name == OR_ATOMIC and kind == 0x0f}
+    if len(or_atomic) != 1:
+        raise Refused(f'the kernel exports {len(or_atomic)} {OR_ATOMIC}')
+
+    def words_at(va, count):
+        return struct.unpack_from(f'<{count}I', collection.data, collection.file_offset(va, 4 * count))
+
+    pointers = {site: target for site, _raw, target, *_ in collection.chained_sites()}
+    return isochronous_work_offset(found[0], words_at(found[0], 12), words_at, pointers, or_atomic.pop())
 
 
 def check_kc(abi, kc, abi_path=DEFAULT_ABI):
@@ -812,14 +844,40 @@ def self_test(abi):
             problems.append(f'accepted {what}')
         except Refused:
             pass
-    # stp x29, x30, [sp, #-16]!; add x1, x0, #0x7c8; mov w0, #1; bl
-    mark = [0xa9bf7bfd, 0x911f2001, 0x52800020, 0x94000400]
-    if isochronous_work_offset(mark) != 0x7c8:
-        problems.append('misread the isochronous drain word')
-    drifted = {'another bit': mark[:2] + [0x52800040] + mark[3:], 'no offset': mark[:1] + mark[2:], 'no call': mark[:3]}
-    for what, words in drifted.items():
+    # stp x29, x30, [sp, #-16]!; add x1, x0, #0x7c8; mov w0, #1; bl CALLEE
+    code, stub, pointer, kernel = 0x100000, 0x200000, 0x351230, 0x400000
+    mark = [0xa9bf7bfd, 0x911f2001, 0x52800020]
+    # adrp x17, 0x351000; add x17, x17, #0x230; ldr x16, [x17]; braa x16, x17
+    import_stub = [0xb0000a91, 0x9108c231, 0xf9400230, 0xd71f0a11]
+
+    def call(callee, index=3):
+        return 0x94000000 | (callee - code - 4 * index) >> 2 & 0x3ffffff
+
+    def drain_word(words, stub_words=import_stub, pointers={pointer: kernel}):
+        def words_at(va, count):
+            if va != stub:
+                raise ValueError('unbacked address')
+            return stub_words[:count]
+        return isochronous_work_offset(code, words, words_at, pointers, kernel)
+
+    for what, callee in (('directly', kernel), ('through a stub', stub)):
         try:
-            isochronous_work_offset(words)
+            if drain_word(mark + [call(callee)]) != 0x7c8:
+                problems.append(f'misread the isochronous drain word called {what}')
+        except Refused as refusal:
+            problems.append(f'refused OSBitOrAtomic called {what}: {refusal}')
+    drifted = {
+        'another bit': (mark[:2] + [0x52800040, call(kernel)],),
+        'no offset': ([mark[0], mark[2], call(kernel, 2)],),
+        'no call': (mark,),
+        'a call of another function': (mark + [call(kernel + 0x10)],),
+        'a call back into the kext': (mark + [call(code - 0x40)],),
+        'a stub of another function': (mark + [call(stub)], import_stub, {pointer: kernel + 0x10}),
+        'a stub whose pointer is no fixup': (mark + [call(stub)], import_stub, {}),
+        'a stub of another shape': (mark + [call(stub)], import_stub[:3] + [0xd61f0200])}
+    for what, arguments in drifted.items():
+        try:
+            drain_word(*arguments)
             problems.append(f'took the isochronous drain word from code with {what}')
         except Refused:
             pass
