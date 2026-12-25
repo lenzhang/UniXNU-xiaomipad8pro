@@ -15,6 +15,7 @@ namespace {
 
 struct HeapCount {
     uint64_t blocks = 0, bytes = 0, large = 0;   // large: above 16 KiB
+    uint64_t largest = 0;
 };
 
 #if defined(PIANO_RENDER_TEST_COUNT_NEW)
@@ -29,6 +30,7 @@ void count_heap(uint32_t type, uintptr_t, uintptr_t second, uintptr_t third, uin
     ++g_heap_count->blocks;
     g_heap_count->bytes += size;
     g_heap_count->large += size > 16u << 10;
+    g_heap_count->largest = std::max(g_heap_count->largest, size);
 }
 
 template<class Work>

@@ -64,7 +64,8 @@ struct CommandStream {
 // aspects). UnsupportedResolve: multisampled-render-to-single-sampled.
 // Empty render areas with an empty draw IB succeed without emitting words.
 // An opaque draw IB can have non-raster side effects in such an area.
-CommandStream build(const tiler::Pass& pass, const Resources& resources);
+// `storage` gives the stream its capacity; its contents are dropped.
+CommandStream build(const tiler::Pass& pass, const Resources& resources, std::vector<uint32_t> storage = {});
 
 // One 2D-engine (A2D) rectangle copy between non-overlapping allocations, without numeric
 // conversion. A surface with UBWC flags needs its own format (tex::ubwc_transfer_format: the
