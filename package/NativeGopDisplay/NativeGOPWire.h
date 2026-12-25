@@ -19,10 +19,11 @@ enum { NGP_METHOD_MODE=0,NGP_METHOD_WAIT_SWAP=2,NGP_METHOD_COMPLETE_SWAP=3,NGP_M
 enum { NGP_METHOD_HOLD=6 };
 static constexpr uint64_t NGP_HOLD_FAILED = 1ull << 63;
 struct NGPHold {uint64_t ticket;};
-// Shown surfaces (UniXNU-piano 2026-12-25, W-220): selector 7 asks whether a swap ever put the IOSurface with this id, as the caller's task
-// knows it, on a display (in: the id; out: shown). A hold keeps swaps back and nothing else, so WindowServer's frontend takes one only for
-// a frame whose surfaces have all been shown; a picture drawn for another reader waits for its submission. PianoA830 answers from its
-// record of the surface, which ends with the last GPU import of it: a caller that holds an import may keep a yes. Render server only.
+// Shown surfaces (UniXNU-piano 2026-12-25, W-220): with selector 7 the caller hands over what it drew into the IOSurface with this id, as its
+// task knows it, and learns whether that is for the display (in: the id; out: shown). A hold keeps swaps back and nothing else, so
+// WindowServer's frontend takes one only when every surface it hands over is; a picture drawn for another reader waits for its submission.
+// PianoA830 answers from the state of the surface at this moment (NativeAdrenoScanout.h): asked at every hand-over, never kept. Render
+// server only.
 enum { NGP_METHOD_SURFACE_SHOWN=7 };
 struct NGPSurface {uint32_t surface_id,shown;};
 struct NGPWait {uint64_t timeout_ms;};

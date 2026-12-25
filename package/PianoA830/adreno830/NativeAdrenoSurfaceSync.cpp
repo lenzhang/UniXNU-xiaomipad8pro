@@ -4,6 +4,7 @@
  * Lock order: connection lock, gLock, the surface's lock (inside IOSurface). The control function never takes gLock: its last call
  * (DeviceCacheFree) arrives with the surface's lock held. gEventLock is taken alone, and no event is signalled under it. */
 #include "NativeAdrenoSurfaceSync.h"
+#include "NativeAdrenoScanout.h"
 #include "A830Sched.h"
 #include <IOKit/IOLib.h>
 
@@ -50,7 +51,7 @@ struct Record {
     IOSurface *surface;     /* the cache holds the reference */
     uint32_t surface_id;
     int writer;             /* proc_selfpid() of the last Submit that writes it */
-    bool shown;             /* a swap put it on a display; gLock */
+    NativeAdrenoScanoutUse scanout;   /* gLock */
 };
 
 /* DeviceCacheSignalEvent's argument. IOSurface returns `status` to the caller and sets an error there first. */
@@ -70,11 +71,12 @@ struct PendingEvent {
     int writer;
 };
 
-IOLock *gLock;              /* gRoot, gAcceleratorId, the control object of a new cache, Record::shown */
+IOLock *gLock;              /* gRoot, gAcceleratorId, the control object of a new cache, gScanout */
 void *gAccelerator;
 IOSurfaceRoot *gRoot;
 IOSurfaceRoot *(*gFindRoot)(void);
 unsigned int gAcceleratorId;
+NativeAdrenoScanout gScanout;
 const NativeAdrenoSurfaceWaiter *gWaiter;
 NativeAdrenoSurfaceSyncStats gStats;
 IOLock *gEventLock;         /* gEvents */
@@ -198,7 +200,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id,0,false};
+    *record={{0,0},surface,surface_id,0,{}};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -239,7 +241,15 @@ void submitted(void *surface,uint32_t fence,bool write)
 {
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
     Record *record=recordOf(cache);
-    if(write)__atomic_store_n(&record->writer,proc_selfpid(),__ATOMIC_RELAXED);
+    if(write) {
+        const int self=proc_selfpid();
+        const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
+        if(record->scanout.used()) {
+            IOLockLock(gLock);
+            gScanout.wrote(record->scanout,!last || last==self);
+            IOLockUnlock(gLock);
+        }
+    }
     record->fences.submitted(fence,write);
     /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
     if(!write || record->surface->getCurrentDeviceCache()==cache)return;
@@ -259,11 +269,13 @@ void detach(void *surface)
 
 const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach};
 
-void NativeAdrenoSurfaceShow(void *surface)
+void NativeAdrenoSurfaceScanout(void *surface,uint32_t lane)
 {
-    if(!surface || !__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return;
+    if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return;
     IOLockLock(gLock);
-    if(gRoot)withRecord(static_cast<IOSurface *>(surface),[](Record &record) {record.shown=true;});
+    if(!surface)gScanout.end(lane);
+    else if(!gRoot || !withRecord(static_cast<IOSurface *>(surface),[lane](Record &record) {gScanout.admit(lane,&record.scanout);}))
+        gScanout.admit(lane,nullptr);
     IOLockUnlock(gLock);
 }
 
@@ -273,7 +285,10 @@ IOReturn NativeAdrenoSurfaceShown(uint32_t surface_id,void *task_,bool *shown)
     if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
     IOLockLock(gLock);
     IOSurface *surface=gRoot?gRoot->lookupSurface(surface_id,static_cast<task *>(task_)):nullptr;
-    const bool known=surface && withRecord(surface,[shown](const Record &record) {*shown=record.shown;});
+    const bool known=surface && withRecord(surface,[shown](Record &record) {
+        const int writer=__atomic_load_n(&record.writer,__ATOMIC_RELAXED);
+        *shown=(!writer || writer==proc_selfpid()) && gScanout.handOver(record.scanout);
+    });
     IOLockUnlock(gLock);
     if(surface)surface->release();
     return known?kIOReturnSuccess:kIOReturnNotFound;
