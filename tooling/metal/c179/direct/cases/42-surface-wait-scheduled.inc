@@ -401,10 +401,16 @@ void testFailingSurfaceBufferWakesScheduled(id<MTLDevice> device, id<MTLCommandQ
             "dm42 failing IOSurface buffer did not wake waitUntilScheduled with Error");
 }
 
-// A swap put the surface on the display once: from then on a frame on it is handed over by a display hold.
-void showSurface(IOSurfaceRef surface)
+// The display driver admitted a swap with the surface: it is on the screen now.
+void swapped(IOSurfaceRef surface, unsigned lane = 0)
 {
-    symbol<decltype(&piano_phase3_host_show_surface)>("piano_phase3_host_show_surface")(IOSurfaceGetID(surface));
+    symbol<decltype(&piano_phase3_host_admit_surface)>("piano_phase3_host_admit_surface")(IOSurfaceGetID(surface), lane);
+}
+// The surface was on the screen and another one is now: a frame drawn into it is handed over by a display hold.
+void turnedOver(IOSurfaceRef surface, unsigned lane = 0)
+{
+    swapped(surface, lane);
+    symbol<decltype(&piano_phase3_host_admit_surface)>("piano_phase3_host_admit_surface")(0, lane);
 }
 
 } // namespace dm42Fixture
@@ -417,7 +423,7 @@ static void testDisplayHoldSubmission(id<MTLDevice> device, id<MTLCommandQueue> 
     enableHolds();
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
-    dm42Fixture::showSurface(surface.surface);
+    dm42Fixture::turnedOver(surface.surface);
     const auto pause = std::make_shared<HostEncodeGate>();
     auto holder = pauseHostEncodeWorker(device, *pause);
     const auto before = readStats();
@@ -455,7 +461,7 @@ static void dm120(id<MTLDevice> device, char** argv)
     auto queue = [device newCommandQueue];
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
-    dm42Fixture::showSurface(surface.surface);
+    dm42Fixture::turnedOver(surface.surface);
     auto scratch = [device newBufferWithLength:64 options:shared];
     auto event = [device newSharedEvent];
     unsigned wronglyAuthorized = 0;
@@ -538,14 +544,16 @@ static void dm120(id<MTLDevice> device, char** argv)
 }
 
 // Three submits while the kernel refuses display holds with `status`: each one waits until its frame is in the
-// ring. Returns how many hold requests they sent.
+// ring. Returns how many hold requests they sent, for NotPrivileged with the shown-surface requests.
 static unsigned submitWithRefusedHolds(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLTexture> target,
                                        id<MTLRenderPipelineState> pipeline, id<MTLBuffer> vertex, IOReturn status)
 {
     auto refuseHolds = symbol<decltype(&piano_phase3_host_refuse_display_holds)>("piano_phase3_host_refuse_display_holds");
     auto holdRequests = symbol<decltype(&piano_phase3_host_display_hold_requests)>("piano_phase3_host_display_hold_requests");
+    auto shownRequests = symbol<decltype(&piano_phase3_host_shown_surface_requests)>("piano_phase3_host_shown_surface_requests");
+    const bool process = status == kIOReturnNotPrivileged;   // either request asks whether this process may
     refuseHolds(status);
-    const unsigned requests = holdRequests();
+    const unsigned requests = holdRequests() + (process ? shownRequests() : 0);
     for (unsigned i = 0; i < 3; ++i) {
         const auto pause = std::make_shared<HostEncodeGate>();
         auto holder = pauseHostEncodeWorker(device, *pause);
@@ -572,7 +580,7 @@ static unsigned submitWithRefusedHolds(id<MTLDevice> device, id<MTLCommandQueue>
         require(frame.status == MTLCommandBufferStatusCompleted && !frame.error, "dm196 frame completes");
     }
     refuseHolds(kIOReturnSuccess);
-    return holdRequests() - requests;
+    return holdRequests() + (process ? shownRequests() : 0) - requests;
 }
 
 static void dm196(id<MTLDevice> device, char** argv)
@@ -584,7 +592,7 @@ static void dm196(id<MTLDevice> device, char** argv)
     const PixelSurface surface(64, 64, false);
     auto target = dm42Fixture::wrapSurface(device, surface.surface, 64, 64);
     require(pipeline && vertex && queue && target, "dm196 setup");
-    dm42Fixture::showSurface(surface.surface);
+    dm42Fixture::turnedOver(surface.surface);
     const auto submit = [&](IOReturn status) {
         return submitWithRefusedHolds(device, queue, target, pipeline, vertex, status);
     };
@@ -706,7 +714,7 @@ static void dm197(id<MTLDevice> device, char** argv)
     if (argv[5] && std::string_view(argv[5]).ends_with("+real")) {
         // A kernel from before W-220 cannot tell a display surface: every frame waits, and it is asked once.
         symbol<decltype(&piano_phase3_host_knows_shown_surfaces)>("piano_phase3_host_knows_shown_surfaces")(false);
-        dm42Fixture::showSurface(screen.surface);
+        dm42Fixture::swapped(screen.surface);
         for (unsigned i = 0; i < 3; ++i) {
             auto frame = [queue commandBuffer];
             draw(frame, screenTarget);
@@ -736,7 +744,7 @@ static void dm197(id<MTLDevice> device, char** argv)
         auto first = [queue commandBuffer];
         draw(first, screenTarget);
         expect("display, not shown yet", submitWithStoppedWorker(device, @[], first, nullptr), false, 1);
-        dm42Fixture::showSurface(screen.surface);
+        dm42Fixture::swapped(screen.surface);
         for (unsigned i = 0; i < 2; ++i) {
             auto frame = [queue commandBuffer];
             draw(frame, screenTarget);
@@ -797,7 +805,7 @@ static void dm197(id<MTLDevice> device, char** argv)
     }
     // Two display surfaces in one frame (the desktop and the cursor's layer).
     {
-        dm42Fixture::showSurface(second.surface);
+        dm42Fixture::swapped(second.surface);
         auto frame = [queue commandBuffer];
         draw(frame, screenTarget);
         draw(frame, secondTarget);
@@ -813,7 +821,7 @@ static void dm197(id<MTLDevice> device, char** argv)
             @autoreleasepool {
                 auto target = dm42Fixture::wrapSurface(device, again.surface, kSize, kSize);
                 if (i == 0)
-                    dm42Fixture::showSurface(again.surface);
+                    dm42Fixture::swapped(again.surface);
                 @autoreleasepool {
                     auto frame = [queue commandBuffer];
                     draw(frame, target);

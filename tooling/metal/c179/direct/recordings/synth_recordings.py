@@ -106,7 +106,7 @@ def vectorkit(frames=60):
 
 def ws_loginwindow(frames=600):
     W, H = 3200, 2136
-    w = Writer("WindowServer", "ws-loginwindow")
+    w = Writer("WindowServer", "ws-loginwindow swaps=named")
     q = w.id(); w("queue", q)
     wallpaper, staging = w.id(), w.id()
     tex(w, wallpaper, BGRA8, W, H, usage=USAGE_READ)
@@ -185,6 +185,7 @@ def ws_loginwindow(frames=600):
         w("blit", enc, cb); w(e, "fill", pixels, (f % 1024) * 4, 4); w(e, "end")
         w("signal", cb, event, f + 1)
         w("commit", cb, 1, t + 400)
+        w("swap", cb, slot)
     return w.text()
 
 

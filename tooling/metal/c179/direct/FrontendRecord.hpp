@@ -8,7 +8,9 @@
 // recorder assigns in order of first sight (never pointers, never IOSurface or registry ids). Numbers are decimal.
 // Enum values are the numeric Metal values (MTLPixelFormat, MTLLoadAction, MTLStoreAction, MTLPrimitiveType, ...).
 //
-//   pfr 1 program=NAME [seconds=N] [source=record|synthetic]       header, first line
+//   pfr 1 program=NAME [seconds=N] [source=record|synthetic] [swaps=named|inferred]
+//                                                                  header, first line; swaps: it has `swap` lines, written
+//                                                                  by a synthetic recording or by annotate_scanout.py
 //   queue Q
 //   buf ID LEN OPTIONS                                             newBuffer*: length and MTLResourceOptions
 //   tex ID TYPE FORMAT W H D MIPS ARRAY SAMPLES USAGE STORAGE IOS  IOS=1: an IOSurface-backed texture
@@ -34,8 +36,10 @@
 //   signal CB EVENT VALUE | wait CB EVENT VALUE                    encodeSignalEvent / encodeWaitForEvent
 //   present CB                                                     presentDrawable / presentDrawable:atTime:
 //   commit CB SYNC T                                               SYNC=1 commitAndWaitUntilSubmitted (a display hold
-//                                                                  and the swap that follows); T = microseconds since
+//                                                                  or a wait); T = microseconds since
 //                                                                  the recording started
+//   swap CB TEX                                                    after CB's commit the display showed TEX. The recorder
+//                                                                  never sees a swap and writes none
 //   waitdone CB | waitsched CB
 //   evset EVENT VALUE                                              CPU setSignaledValue
 //   eof LINES [truncated=1] [error=1]                              last line: truncated at the cap; error: the recorder

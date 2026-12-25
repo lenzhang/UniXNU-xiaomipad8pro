@@ -19,6 +19,11 @@ through TREE's front end and engine with zero-filled payloads of the recorded si
 taken / ended / failed, swaps shown / dropped, merged passes and pass-end reasons, GPU submissions per buffer,
 transient peak, credit waits and tile bytes. It exits non-zero when a buffer failed, an expectation is not met or the
 replay itself could not run (an unknown line or a missing object is a harness problem, not a result).
+The front end never sees a swap, so a tablet's recording names none, and whether a submit takes a display hold depends on
+what the swaps before it showed. The row therefore runs `annotate_scanout.py` first: it adds `swap` lines where the
+recording leaves no doubt (every synchronous buffer writes exactly one surface; several in a row are one frame; a surface
+written in one run only may be a picture and is not swapped) and prints how many it inferred. Otherwise the taken, refused
+and unshown holds are `n/a`.
 `RECORDING` may be `synthetic:NAME` for the recordings `synth_recordings.py` writes.
 
 ## Taking a recording on a tablet (read-only for the system)

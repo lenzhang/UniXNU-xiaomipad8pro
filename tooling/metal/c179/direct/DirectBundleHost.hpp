@@ -128,8 +128,12 @@ extern "C" void piano_phase3_host_kernel_entry(DirectHostKernelEntry);
 extern "C" void piano_phase3_host_refuse_display_holds(int status);
 // The hold requests (take and end) that reached the kernel.
 extern "C" unsigned piano_phase3_host_display_hold_requests();
-// A swap put this IOSurface on the display. As in the kernel the mark ends with the last import of the surface.
-extern "C" void piano_phase3_host_show_surface(uint32_t surfaceID);
+// The display's own surfaces (NativeAdrenoScanout.h, the kernel's code). admit: the display driver admitted a swap with this IOSurface on
+// the lane (0: the desktop, 1: the cursor); one that is not imported is unknown to the GPU driver. end: a mode change, or the display went
+// off or on. foreign_write: a job of another process wrote the surface.
+extern "C" void piano_phase3_host_admit_surface(uint32_t surfaceID, unsigned lane);
+extern "C" void piano_phase3_host_end_scanout(unsigned lane);
+extern "C" void piano_phase3_host_foreign_write(uint32_t surfaceID);
 // Whether the kernel knows shown surfaces (NGP_METHOD_SURFACE_SHOWN). false: a kernel from before W-220, which answers Unsupported.
 extern "C" void piano_phase3_host_knows_shown_surfaces(bool);
 // The shown-surface requests that reached the kernel.

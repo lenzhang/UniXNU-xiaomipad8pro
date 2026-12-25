@@ -70,6 +70,10 @@ case $recording in
 esac
 [ -f "$recording" ] || { echo "REPLAY GATE FAIL: no recording $recording"; exit 1; }
 head -1 "$recording" | grep -q '^pfr 1 ' || { echo "REPLAY GATE FAIL: $recording is not a PFR1 recording"; exit 1; }
+name=$(basename "$recording")
+# The swaps of a tablet's recording, where it leaves no doubt about them; without them the hold counts are n/a.
+if python3 -B "$here/recordings/annotate_scanout.py" "$recording" "$out/annotated.pfr"; then recording=$out/annotated.pfr
+elif [ "$?" != 3 ]; then echo "REPLAY GATE FAIL: annotate_scanout.py"; exit 1; fi
 
 # The interposer and mock of TREE, built as test-ca-desktop-host.sh builds them.
 src=$tree/tooling/metal/c179/direct
@@ -146,5 +150,5 @@ if [ "$rc" != 0 ]; then
     echo "REPLAY GATE FAIL: replay host exited $rc"
     exit 1
 fi
-echo "replay $(basename "$recording") on $(basename "$tree") ($(head -1 "$recording" | cut -c1-120))"
+echo "replay $name on $(basename "$tree") ($(head -1 "$recording" | cut -c1-120))"
 python3 -B "$here/analyze-frontend-replay.py" "$out/replay.log" --json "$out/counters.json" ${expects[@]+"${expects[@]}"}

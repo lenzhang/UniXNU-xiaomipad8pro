@@ -72,11 +72,15 @@ def analyze(text):
         result = {}
     for key in ("command_buffers", "committed", "completed", "failed", "not_completed", "uncommitted", "unknown_lines",
                 "missing_refs", "render_encoders", "blit_encoders", "compute_encoders", "encoder_refused", "draws",
-                "indexed_draws", "fence_updates", "sync_commits", "swaps_shown", "swaps_dropped", "swaps_timed_out",
+                "indexed_draws", "fence_updates", "sync_commits", "swaps_shown", "swaps_dropped", "swaps_timed_out", "swaps_named",
                 "presents", "resources", "resource_bytes", "wall_ms"):
         out[key] = result.get(key, "n/a")
     for key in ("taken", "ended", "refused", "failed", "strays", "errors", "slow", "unshown"):
         out[f"holds_{key}"] = hold.get(key, "n/a") if hold else "n/a"
+    # Whether a submit takes a hold depends on what the swaps before it showed; a recording that names none says nothing about it.
+    if out["sync_commits"] and out["swaps_named"] == 0:
+        for key in ("taken", "refused", "unshown"):
+            out[f"holds_{key}"] = "n/a (the recording names no swaps)"
     out["render_cb_lines"] = len(cb_rows)
     for key in ("merged_passes", "gpu_submissions", "tile_transfer_bytes", "tile_transfer_events", "kernel_submits",
                 "chunks", "ib_retries", "kernel_waits"):

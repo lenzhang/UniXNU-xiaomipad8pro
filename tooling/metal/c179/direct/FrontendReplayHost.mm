@@ -5,8 +5,10 @@
 // formats and storage; buffers hold zeros (no payload is ever recorded). Render pipelines use the harness's
 // mesh_vs / flat_fs with the recorded attachment formats and sample count; the replay binds its own vertex buffer at
 // vertex slot 0 and moves the app's vertex bindings up by one slot, so the recorded buffers are bound (hazards,
-// residency) without being fetched as vertices. A `commit CB 1` is commitAndWaitUntilSubmitted followed by the swap a
-// compositor programs: the replay asks the harness's NativeGopDisplay hold table whether that swap may be programmed.
+// residency) without being fetched as vertices. A `commit CB 1` is commitAndWaitUntilSubmitted. A `swap CB TEX` is the swap
+// the compositor programmed after it: the replay asks the harness's NativeGopDisplay hold table whether it may be
+// programmed, and the display then shows TEX. A recording without `swaps=` in its header names no swaps: the replay asks
+// after every such commit and no surface is ever the display's, so its hold counts say nothing.
 //
 // usage: frontend-replay-host BUNDLE RENDER-METALLIB RECORDING [--fast]
 //   --fast: do not pace commits by their recorded time stamps.
@@ -114,7 +116,7 @@ struct Counters {
     uint64_t lines = 0, unknown = 0, cbs = 0, committed = 0, syncCommits = 0, presents = 0;
     uint64_t render = 0, blit = 0, compute = 0, draws = 0, indexedDraws = 0, dispatches = 0, blitOps = 0;
     uint64_t fenceUpdates = 0, fenceWaits = 0, signals = 0, waits = 0, resources = 0, resourceBytes = 0;
-    uint64_t swapsShown = 0, swapsDropped = 0, swapsTimedOut = 0, encoderRefused = 0, missingRefs = 0;
+    uint64_t swapsShown = 0, swapsDropped = 0, swapsTimedOut = 0, swapsNamed = 0, encoderRefused = 0, missingRefs = 0;
 };
 
 struct Completion {
@@ -130,11 +132,10 @@ public:
         objects_ = [NSMutableDictionary dictionary];
         encoders_ = [NSMutableDictionary dictionary];
         cbs_ = [NSMutableDictionary dictionary];
-        scanout_ = [NSMutableDictionary dictionary];
         committed_ = [NSMutableArray array];
         holdSwap_ = reinterpret_cast<bool (*)(uint64_t*, uint64_t, uint64_t)>(
             dlsym(RTLD_DEFAULT, "piano_phase3_host_swap_fence_at"));
-        showSurface_ = reinterpret_cast<void (*)(uint32_t)>(dlsym(RTLD_DEFAULT, "piano_phase3_host_show_surface"));
+        admitSurface_ = reinterpret_cast<void (*)(uint32_t, unsigned)>(dlsym(RTLD_DEFAULT, "piano_phase3_host_admit_surface"));
         start_ = mach_absolute_time();
         mach_timebase_info(&timebase_);
     }
@@ -191,6 +192,14 @@ public:
         }
         if (op == "present") { ++c_.presents; return; }
         if (op == "commit") { commit(t); return; }
+        if (op == "swap") {
+            id<MTLTexture> shown = get(n(t, 2));
+            if (!cbs_[@(n(t, 1))] || !shown.iosurface) { ++c_.missingRefs; return; }
+            ++c_.swapsNamed;
+            if (swap() && admitSurface_)
+                admitSurface_(IOSurfaceGetID(shown.iosurface), 0);
+            return;
+        }
         if (op == "waitdone" || op == "waitsched") {
             id<MTLCommandBuffer> cb = cbs_[@(n(t, 1))];
             if (!cb) { ++c_.missingRefs; return; }
@@ -241,14 +250,14 @@ public:
                     "render_encoders=%llu blit_encoders=%llu compute_encoders=%llu encoder_refused=%llu draws=%llu "
                     "indexed_draws=%llu dispatches=%llu blit_ops=%llu fence_updates=%llu fence_waits=%llu "
                     "event_signals=%llu event_waits=%llu resources=%llu resource_bytes=%llu sync_commits=%llu "
-                    "swaps_shown=%llu swaps_dropped=%llu swaps_timed_out=%llu presents=%llu wall_ms=%llu\n",
+                    "swaps_shown=%llu swaps_dropped=%llu swaps_timed_out=%llu swaps_named=%llu presents=%llu wall_ms=%llu\n",
                     program_.c_str(), U(c_.lines), U(c_.unknown), U(c_.missingRefs), U(c_.cbs), U(c_.committed),
                     U(done_.completed), U(done_.failed),
                     U(c_.committed - std::min(c_.committed, done_.completed + done_.failed + done_.other)),
                     U(uncommitted), U(c_.render), U(c_.blit), U(c_.compute), U(c_.encoderRefused), U(c_.draws),
                     U(c_.indexedDraws), U(c_.dispatches), U(c_.blitOps), U(c_.fenceUpdates), U(c_.fenceWaits),
                     U(c_.signals), U(c_.waits), U(c_.resources), U(c_.resourceBytes), U(c_.syncCommits),
-                    U(c_.swapsShown), U(c_.swapsDropped), U(c_.swapsTimedOut), U(c_.presents),
+                    U(c_.swapsShown), U(c_.swapsDropped), U(c_.swapsTimedOut), U(c_.swapsNamed), U(c_.presents),
                     U(absToNanos(mach_absolute_time() - start_) / 1000000));
         for (const auto& [detail, count] : done_.details)
             std::printf("replay-failure count=%llu detail=%s\n", U(count), detail.c_str());
@@ -262,6 +271,7 @@ public:
         std::fflush(stdout);
     }
 
+    void setNamedSwaps(bool named) { namedSwaps_ = named; }
     void setProgram(const std::string& program) { program_ = program; }
     uint64_t elapsedNs() const { return absToNanos(mach_absolute_time() - start_); }
 
@@ -427,9 +437,6 @@ private:
                 ++c_.missingRefs;
             attachment.loadAction = MTLLoadAction(a[1]);
             attachment.storeAction = MTLStoreAction(a[2]);
-            // A recording does not name the surface a swap scans out: it is the last IOSurface the synchronous buffer renders into.
-            if (key[0] == 'c' && attachment.texture.iosurface)
-                scanout_[@(n(t, 2))] = attachment.texture;
             if (a[3])
                 attachment.resolveTexture = get(a[3]);
             attachments |= attachment.texture != nil;
@@ -699,23 +706,28 @@ private:
         }
         ++c_.syncCommits;
         ((BOOL (*)(id, SEL))objc_msgSend)(cb, sel_registerName("commitAndWaitUntilSubmitted"));
-        // The compositor programs its swap after commitAndWaitUntilSubmitted returns; NativeGopDisplay defers it until
-        // the hold ends (go) or fails (drop).
+        if (!namedSwaps_)
+            swap();
+    }
+
+    // The compositor programs its swap after commitAndWaitUntilSubmitted returned; NativeGopDisplay defers it until the
+    // hold ends (go) or fails (drop). True: programmed.
+    bool swap()
+    {
         if (!holdSwap_)
-            return;
+            return false;
         const uint64_t submittedAt = mach_absolute_time();
         uint64_t fence = 0;
         const uint64_t before = elapsedNs();
         if (holdSwap_(&fence, 2000, submittedAt)) {
             ++c_.swapsShown;
-            id<MTLTexture> shown = scanout_[@(n(t, 1))];
-            if (shown && showSurface_)
-                showSurface_(IOSurfaceGetID(shown.iosurface));
+            return true;
         }
-        else if (elapsedNs() - before >= 1900ull * 1000000)
+        if (elapsedNs() - before >= 1900ull * 1000000)
             ++c_.swapsTimedOut;
         else
             ++c_.swapsDropped;
+        return false;
     }
 
     id<MTLDevice> device_;
@@ -724,13 +736,13 @@ private:
     NSMutableDictionary<NSNumber*, id>* objects_;
     NSMutableDictionary<NSNumber*, id>* encoders_;
     NSMutableDictionary<NSNumber*, id<MTLCommandBuffer>>* cbs_;
-    NSMutableDictionary<NSNumber*, id<MTLTexture>>* scanout_;
     NSMutableArray<id<MTLCommandBuffer>>* committed_;
     id<MTLBuffer> vertices_ = nil;
     id<MTLTexture> computeTexture_ = nil;
     id<MTLBuffer> computeBuffer_ = nil;
     bool (*holdSwap_)(uint64_t*, uint64_t, uint64_t) = nullptr;
-    void (*showSurface_)(uint32_t) = nullptr;
+    void (*admitSurface_)(uint32_t, unsigned) = nullptr;
+    bool namedSwaps_ = false;
     uint64_t start_ = 0;
     mach_timebase_info_data_t timebase_{};
     Counters c_;
@@ -789,6 +801,7 @@ int main(int argc, char** argv)
             fatal("load the render test metallib");
         Replay replay(device, shaders, pace);
         replay.setProgram(program.empty() ? "?" : program);
+        replay.setNamedSwaps(header.find(" swaps=") != std::string::npos);
         for (std::string text; std::getline(in, text);) {
             @autoreleasepool {
                 replay.line(text);
