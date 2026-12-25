@@ -27,7 +27,8 @@ OURS=(-std=c11 -O2 -Wall -Wextra -Werror -I "$P" -I "$A" -I "$R/include")
 for f in "${RN[@]}"; do $CC "${RFLAGS[@]}" -c "$R/src/$f.c" -o "$T/rn-$f.o"; done
 $CC "${OURS[@]}" "$P/tests/micns_host.c" "$P/MicNsCore.c" "$T"/rn-*.o -lm -o "$T/micns_host"
 "$T/micns_host" || { echo "Error: PianoMicNS host tests failed" >&2; exit 1; }
-$CC -std=c11 -Wall -Wextra -Werror -I "$A" "$A/tests/tap_host.c" -o "$T/tap_host" && "$T/tap_host"
+$CC -std=c11 -Wall -Wextra -Werror -I "$A" "$A/tests/tap_host.c" -o "$T/tap_host"
+"$T/tap_host"
 $CC "${OURS[@]}" -DPIANO_MICNS_TEST_TAP "$P/tests/plugin_io_host.c" "$P/PianoMicNS.c" "$P/MicNsCore.c" "$T"/rn-*.o -framework CoreAudio \
   -framework CoreFoundation -framework IOKit -lm -o "$T/plugin_io_host"
 "$T/plugin_io_host" || { echo "Error: PianoMicNS plugin_io_host failed" >&2; exit 1; }

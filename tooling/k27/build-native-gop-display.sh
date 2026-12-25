@@ -39,7 +39,8 @@ CACHE=$D/out/k27/iomfb-abi/$(shasum -a 256 "$KC_BASE" | cut -c1-16)
 if [ ! -f "$CACHE/IOMobileFramebufferABI.h" ] || [ ! -f "$CACHE/abi" ]; then
   mkdir -p "$CACHE"
   if python3 "$D/tooling/kc/kc_vtable.py" "$KC_BASE" AppleParavirtDisplay > /dev/null 2>&1; then
-    python3 "$D/tooling/kc/gen-iomfb-abi.py" "$KC_BASE" "$CACHE/IOMobileFramebufferABI.h.tmp" && mv "$CACHE/IOMobileFramebufferABI.h.tmp" "$CACHE/IOMobileFramebufferABI.h"
+    python3 "$D/tooling/kc/gen-iomfb-abi.py" "$KC_BASE" "$CACHE/IOMobileFramebufferABI.h.tmp"
+    mv "$CACHE/IOMobileFramebufferABI.h.tmp" "$CACHE/IOMobileFramebufferABI.h"
     echo 1 > "$CACHE/abi"
   else
     REF=${IOMFB_ABI_REFERENCE_KC:-$K27_BASE}
