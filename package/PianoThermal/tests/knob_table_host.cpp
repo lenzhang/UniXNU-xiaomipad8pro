@@ -59,14 +59,6 @@ static void checkStates()
     assert(defaults.effective(launchClamp) == expected[i]);
     assert(defaults.effective(hot) == expectedHot[i]);
   }
-
-  // The boot argument piano-cpufreq-hot fills the row; 0 keeps the compiled one. 0 stays a value where the row has it.
-  static char text[256];
-  defaults.fillRow(hot, 0);
-  assert(defaults.format(text, sizeof text) && strstr(text, "hot=105,95,95,95,95,95"));
-  defaults.fillRow(hot, 90);
-  defaults.fillRow(launchClamp, 0);
-  assert(defaults.format(text, sizeof text) && strstr(text, "hot=90,90,90,90,90,90 launch_clamp=0,0,0,0,0,0"));
 }
 
 // Model the source/capacity poll and the column selection within a CPU tick.

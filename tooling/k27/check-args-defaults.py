@@ -313,7 +313,7 @@ def knob_rows(repo):
         raise SystemExit(f'{KNOB_TABLE}: {len(specs)} knob rows for {order.index("cpuKnobCount")} CpuKnob entries')
     reader = (repo / KNOB_READER).read_text()
     out = {}
-    for arg, knob, expr in re.findall(r'PE_parse_boot_argn\("([^"]+)",[^;]*\)\)\s*gCpuKnobs\.fillRow\(knobs::(\w+),\s*([^;]*)\);',
+    for arg, knob, expr in re.findall(r'PE_parse_boot_argn\("([^"]+)",[^;]*\)\s*gCpuKnobs\.fillRow\(knobs::(\w+),\s*([^;]*)\);',
                                       reader):
         name, values = specs[order.index(knob)]
         vals = [int(v) for v in values.split(',')]

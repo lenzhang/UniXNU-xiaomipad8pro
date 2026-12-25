@@ -25,7 +25,7 @@ JOBS = 4
 
 TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {']
 ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
-GLOBALS = ['ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t',
+GLOBALS = ['void readCpuKnobs()', 'ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t',
            'void gpuWorkNotice(']
 DRIVER = ['kick()', 'cpuSample(', 'cpuPauseScheduler(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
           'cpuThermalLimits(', 'cpuJunctionInputs(', 'publishChange(', 'updatePolicy(', 'refreshTrips(', 'passDark(', 'passRebase(',
@@ -118,6 +118,7 @@ MUTANTS = {
     '105 C is entered on an old power reading (the code before the 12-25 review)': ('Envelope.h', 'holds && (coolState_ || in.powerFresh)',
                                                                                     'holds', 'coolpower'),
     'the missing power reading is not asked for': (D, 'if (junctionEnvelope_.needsPower()) powerAtNs_ = inputAtNs_ = 0;', '', 'coolpower'),
+    'piano-cpufreq-hot=0 fills the row': (D, 'sizeof value) && value)', 'sizeof value))', 'boothot'),
     'no window at the passive trip': (T, '    out.add(Role::limit, passive, passive - passiveHystOf(sn), true);\n', '    (void)passive;\n', 'uplow_host'),
     'no window at the junction': (T, '    out.add(Role::limit, sensorHot(sn, in.junction), sensorRelease(sn, in.junction), true);\n', '', 'uplow_host'),
     'the junction is not polled': (T, 'sensorRelease(sn, in.junction), true);', 'sensorRelease(sn, in.junction), false);', 'junction_host'),

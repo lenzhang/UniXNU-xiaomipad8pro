@@ -16,6 +16,7 @@
 #include "TsensModel.h"
 #include "Cadence.h"
 #include "Cluster.h"
+#include "CpuKnobs.h"
 #include "Envelope.h"
 #include "Governor.h"
 #include "Perf.h"
@@ -214,6 +215,22 @@ uint64_t adreno830_dcvs_load()
 static volatile uint32_t gGpuIdleSeen;       // gpuWorkNotice's (the shipped one, below)
 
 #include "SchedulerCallbacks.inc"
+// readCpuKnobs' boot line: piano-cpufreq-hot alone, or nothing.
+static const uint32_t *gBootHot;
+static bool PE_parse_boot_argn(const char *name, uint32_t *value, size_t)
+{
+  if (!gBootHot || std::strcmp(name, "piano-cpufreq-hot")) return false;
+  *value = *gBootHot;
+  return true;
+}
+namespace pianoknobctl {
+template <class Table> static bool readBootRow(Table &, unsigned, const char *) { return true; }
+}
+using knobs::kPerfTickMinMs;
+using knobs::kPerfTickMaxMs;
+static knobs::Table gCpuKnobs(knobs::kCpuKnobs);
+static uint32_t clampU(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void readCpuKnobs();
 #define THERMAL_EVENTS_GLOBALS
 #include "thermal_events.inc"               // adaptiveGovernor .. domainBusy
 #undef THERMAL_EVENTS_GLOBALS
@@ -1885,6 +1902,23 @@ static void testCoolPower()
               "105 C again after at most %.1f ms\n", old, longest / 1e6);
 }
 
+// The boot argument piano-cpufreq-hot fills the whole row, 40 to 105 C; 0 keeps the compiled one, as no argument does.
+static void testBootHot()
+{
+  struct Case { bool given; uint32_t value, strong, other; };
+  for (const Case &c : {Case{false, 0, 105, 95}, Case{true, 0, 105, 95}, Case{true, 90, 90, 90}, Case{true, 105, 105, 105},
+                        Case{true, 1, 40, 40}, Case{true, 118, 105, 105}, Case{true, 0xffffffffu, 105, 105}}) {
+    CHECK(gCpuKnobs.replace("hot=105,95,95,95,95,95"));
+    gBootHot = c.given ? &c.value : nullptr;
+    readCpuKnobs();
+    for (unsigned s = 0; s < knobs::kStates; ++s) {
+      gCpuKnobs.select(perf::PowerState(s));
+      CHECK(gCpuKnobs.effective(knobs::hot) == (s ? c.other : c.strong));
+    }
+  }
+  gBootHot = nullptr;
+}
+
 // 125 C on a zone that only Policy watches: critical one second after it is reached, from readings 5 ms apart.
 static void testCritical()
 {
@@ -2065,7 +2099,7 @@ int main(int argc, char **argv)
   } scenes[] = {
       {"stream", testStream}, {"desktop", testDesktop}, {"app", testApp}, {"step", testLoadStep}, {"board", testBoard}, {"events", testEvents},
       {"ramp", testLostRamp}, {"rest", testLostAtRest}, {"gpu", testLostUnderGpu}, {"ladder", testLadder}, {"sleep", testSleep}, {"publish", testPublish},
-      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"cool", testCoolState}, {"coolpower", testCoolPower}, {"critical", testCritical},
+      {"off", testNoInterrupts}, {"polled", testPolledGovernor}, {"boost", testBootBoost}, {"limit", testLimitMoves}, {"cool", testCoolState}, {"coolpower", testCoolPower}, {"boothot", testBootHot}, {"critical", testCritical},
       {"readings", testLostReadings}, {"record", testLateRecord}, {"fixed", testFixedRamp}, {"pack", testPack}, {"residual", testResidual}, {"charging", testCharging}, {"gpustart", testGpuStart},
       {"works", [&] { testLimits(World::Path::works, seeds); }}, {"lost", [&] { testLimits(World::Path::lost, seeds); }},
       {"late", [&] { testLimits(World::Path::late, seeds); }}, {"spurious", [&] { testLimits(World::Path::spurious, seeds); }},
