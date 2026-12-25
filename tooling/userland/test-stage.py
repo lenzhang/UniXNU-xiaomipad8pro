@@ -135,59 +135,36 @@ def manifest_tests(tmp):
     editor = 'piano-spotlight-plist.pl'
     check(tree[staged + editor] == ((HERE / 'spotlight-scope' / editor).read_bytes(), 0o644),
           'Spotlight scope: the plist editor is staged beside the transaction script')
-    check(len(scoped['units'][0]['files']) == 3 and
-          '/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-spotlight-scope.plist' in
-          {f['dest'] for f in scoped['units'][0]['files']}, 'Spotlight scope runs as its own launchd job from the App-cryptex view')
+    check(len(scoped['units'][0]['files']) == 2, 'Spotlight scope has no launchd job: it is a task of PianoHelper')
     osk = names['piano-osk']
     setup = '/usr/local/libexec/piano-osk-setup'
-    watcher = '/private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist'
     ofiles = {f['dest']: f for f in osk['files']}
-    wjob = plistlib.loads((D / ofiles[watcher]['sources'][0]).read_bytes())
-    check(osk['on'] and wjob['LimitLoadToSessionType'] == 'LoginWindow' and
-          wjob['ProgramArguments'][4:] == ['/bin/bash', setup, '--watch-session'] and
-          ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
+    check(osk['on'] and setup in ofiles and ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
           'OSK stages the ordered session setup and Simplified Pinyin helper')
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
-    check(loose == set(), 'no loose /Library agent: the session jobs are App-cryptex view plists (docs/startup-jobs.md)')
+    check(loose == set(), 'no loose /Library agent (docs/startup-jobs.md)')
     first = names['piano-osk-first-boot']
     scoped = dict(plan, units=[first])
     tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
     check(first['on'] and tree['files/piano-osk-first-boot/piano-osk-first-boot'][1] == 0o755,
           'OSK stages the root login-window feature helper')
-    rig = Rig(tmp / 'osk-loginwindow', '/bin/sh')
-    rig.files([('piano-osk', True, [(watcher, '0644', plistlib.dumps(wjob))])])
-    rig.root('/dev/console').unlink()
-    write(rig.tmp / 'launchd/loaded', 'gui/0\n')
-    code, log = rig.run()
-    check(code == 0 and rig.root(watcher).is_file() and 'gui/0/com.unixnu.piano-osk-watch-loginwindow' not in rig.loaded(),
-          'first install puts the watcher in the view; launchd\'s LoginWindow domain loads it at the next boot')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
-    check(sorted(wall) == ['/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-still-wallpaper.plist',
-                           '/usr/local/libexec/piano-still-wallpaper',
+    check(sorted(wall) == ['/usr/local/libexec/piano-still-wallpaper',
                            '/usr/local/share/piano/wallpaper/Index.plist', '/usr/local/share/piano/wallpaper/Metadata.plist',
                            '/usr/local/share/piano/wallpaper/still.png'] and
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
-          'piano-still-wallpaper: its view job, the script and its three data files (0644, no CDHash)')
-    idle = names['piano-aerial-idle-still']
-    helper = '/usr/local/libexec/piano-aerial-idle-still'
-    files = {f['dest']: f for f in idle['files']}
-    check(idle['on'] and set(files) == {helper, '/private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-aerial-idle-still.plist'}
-          and files[helper]['mode'] == '0755', 'idle still: an executable helper and its Aqua view job')
+          'piano-still-wallpaper: the script and its three data files (0644, no CDHash)')
     check(names['piano-wifi']['planned'] and {n for n, u in names.items() if u['planned']} == {'piano-wifi'},
           'piano-wifi is the planned unit (the settings app, the pane\'s fallback, is staged since combined13)')
-    check(all(u['on'] for u in plan['units']) and
-          {f['dest'] for f in names['piano-coreimage-compat']['files']} ==
-          {'/usr/local/bin/piano-coreimage-compat', '/private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-coreimage-restore.plist'},
-          'the retired Core Image apply job is absent; the restoration helper and its Aqua view job remain')
+    check(all(u['on'] for u in plan['units']), 'every unit is on')
     dests = [f['dest'] for u in plan['units'] for f in u['files']]
     check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS or stage.dest_kind(d) for d in dests),
           'destinations unique, in the allowed directories')
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         stage.show_plan(plan)
-    check('/private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-osk-watch-loginwindow.plist  root:wheel 0644  file'
-          in out.getvalue() and 'com.unixnu.piano-loginwindow-support' not in out.getvalue(),
-          '--plan lists the login-window keyboard as a view job, and no supervisor')
+    check('/private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-session.plist  root:wheel 0644  file' in out.getvalue(),
+          '--plan lists the session helper as a view job')
 
     src = write(tmp / 'm/tool.c', 'int main(void) { return 0; }\n')
     plist = write(tmp / 'm/com.test.a.plist', job_plist('com.test.a', ['/usr/local/libexec/tool']).decode())
@@ -332,8 +309,7 @@ def manifest_tests(tmp):
     units = {u['name']: u for u in real['units']}
     daemon, pane, app = units['piano-power-settings'], units['piano-tablet-settings-pane'], units['piano-tablet-settings-app']
     check(daemon['on'] and not daemon['planned'] and sorted(f['dest'] for f in daemon['files']) ==
-          ['/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-power-settings.plist', '/usr/local/libexec/piano-power-settings'],
-          'the manifest: piano-power-settings is a default-on daemon, its program and its view job')
+          ['/usr/local/libexec/piano-power-settings'], 'the manifest: piano-power-settings is a default-on program')
     for unit, root, name in ((pane, pp, 'PianoTablet'), (app, settings, 'PianoTabletSettings'),
                              (units['piano-monitor-app'], '/Applications/PianoMonitor.app/Contents', 'PianoMonitor')):
         files = {f['dest']: f for f in unit['files']}
@@ -545,7 +521,7 @@ def bundle_seal_tests(tmp):
 
 
 def historical_monitor_agent(name):
-    """An agent an older Piano Monitor bundle carried (Step 3.6.92k and before; its tasks are view jobs now, docs/startup-jobs.md)."""
+    """An agent an older Piano Monitor bundle carried (Step 3.6.92k and before; docs/startup-jobs.md)."""
     return sh(['git', '-C', str(D), 'show', f'e1176c0aa:tooling/native/piano-monitor-app/LaunchAgents/{name}'], timeout=30,
               check=True, capture_output=True).stdout
 
@@ -567,16 +543,13 @@ def stale_user_app_tests(tmp):
     files['Contents/MacOS/PianoMonitor'] = (source / 'Contents/MacOS/PianoMonitor').read_bytes()
     files[seal] = (source / seal).read_bytes()
     worker = '/usr/local/libexec/piano-first-login'
-    launch_job = (HERE / 'startup-jobs/LaunchDaemons/com.unixnu.piano-first-login.plist').read_bytes()
     for shell in SHELLS:
         tag = Path(shell).name
         rig = Rig(tmp / tag, shell)
         rig.files([
             ('piano-monitor-app', True, [('/Applications/PianoMonitor.app/' + p, '0755' if '/MacOS/' in p else '0644', data)
                                          for p, data in files.items()]),
-            ('piano-first-login', True, [(worker, '0755', (HERE / 'login-items/piano-first-login.sh').read_bytes()),
-                                        ('/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-first-login.plist', '0644',
-                                         launch_job)]),
+            ('piano-first-login', True, [(worker, '0755', (HERE / 'login-items/piano-first-login.sh').read_bytes())]),
         ])
         user = pwd.getpwuid(rig.uid).pw_name
         code, output = rig.run('--live')
@@ -619,340 +592,46 @@ def stale_user_app_tests(tmp):
 
 
 
-def loginwindow_status_tests(tmp):
-    print('2a. LoginWindow domain print status 125')
-    labels = ('com.unixnu.piano-osk-watch-loginwindow', 'com.unixnu.piano-rotated-loginwindow')
-    files = [(f'/Library/LaunchAgents/{label}.plist', '0644',
-              job_plist(label, ['/usr/bin/true'], LimitLoadToSessionType='LoginWindow')) for label in labels]
-    shim = LAUNCHCTL.replace('  print) ', '''  print)
-    if [ "$2" = gui/0 ]; then
-      echo 'Could not print domain: 125: Domain does not support specified action' >&2
-      exit 125
-    fi
-    ''').replace('  bootstrap) ', '''  bootstrap)
-    if [ "$2" = gui/0 ] && [ "$BOOTSTRAP_RC" != 0 ]; then exit "$BOOTSTRAP_RC"; fi
-    ''')
-    for shell in SHELLS:
-        for uid, rc in ((0, 0), (0, 125), (0, 5), (501, 0)):
-            tag = f'{Path(shell).name} uid={uid} bootstrap={rc}'
-            rig = Rig(tmp / Path(shell).name / f'{uid}-{rc}', shell)
-            rig.files([('loginwindow-test', True, files)])
-            write(rig.tmp / 'bin/launchctl', shim, 0o755)
-            write(rig.tmp / 'bin/stat', '''#!/bin/sh
-if [ "$2" = %u ] && [ "$3" = "$PIANO_USERLAND_ROOT/dev/console" ]; then echo "$CONSOLE_UID"; exit 0; fi
-exec /usr/bin/stat "$@"
-''', 0o755)
-            write(rig.tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
-            rig.env.update(CONSOLE_UID=str(uid), BOOTSTRAP_RC=str(rc))
-            code, output = rig.run('--live')
-            attempts = [call for call in rig.calls if call.startswith('bootstrap gui/0 ')]
-            check(len(attempts) == (2 if uid == 0 else 0), f'{tag}: only a pre-login console attempts bootstrap after print 125')
-            if uid == 0 and rc == 0:
-                check(code == 0 and rig.loaded() == {f'gui/0/{label}' for label in labels},
-                      f'{tag}: both LoginWindow jobs load into the current session')
-                changed = [(dest, mode, job_plist(label, ['/usr/bin/false'], LimitLoadToSessionType='LoginWindow'))
-                           for (dest, mode, _), label in zip(files, labels)]
-                rig.files([('loginwindow-test', True, changed)])
-                rig.env['BOOTSTRAP_RC'] = '125'
-                code, output = rig.run('--live')
-                check(code == 0 and output.count('login window unavailable') == 2 and not rig.loaded(),
-                      f'{tag}: session disappearing during reload defers both jobs')
-            elif rc == 125:
-                check(code == 0 and output.count('login window unavailable') == 2 and not rig.loaded(),
-                      f'{tag}: bootstrap 125 defers both jobs and succeeds')
-            elif rc == 5:
-                check(code == 1 and output.count('launchctl bootstrap gui/0 failed') == 2,
-                      f'{tag}: an unexpected bootstrap error fails the install')
-            else:
-                check(code == 0 and not rig.loaded(), f'{tag}: a logged-in user leaves LoginWindow jobs for the next session')
-
-
-def retirement_installer(rig):
-    write(rig.tmp / 'bin/stat', '''#!/bin/sh
-if [ "$2" = %u ] && [ "$3" = "$PIANO_USERLAND_ROOT/dev/console" ]; then echo 501; exit 0; fi
-exec /usr/bin/stat "$@"
-''', 0o755)
-    write(rig.tmp / 'bin/dscl', '''#!/bin/sh
-[ "$*" = '. -list /Users UniqueID' ] || exit 64
-echo dscl >> "$LAUNCHD/calls"
-printf '%s\\n' 'owner 501'
-[ "${DSCL_FAIL:-0}" = 0 ] || { echo 'dscl: directory service unavailable' >&2; exit 1; }
-printf '%s\\n' 'secondary 502' 'secondary-alias 502'
-''', 0o755)
-    write(rig.tmp / 'bin/sleep', '#!/bin/sh\nexit 0\n', 0o755)
-    # Keep all filesystem operations under the scratch root while exercising account discovery via PATH.
-    installer = (HERE / 'install.sh').read_text()
-    guard = '[ -n "$R" ] || dscl'
-    assert installer.count(guard) == 1
-    return write(rig.tmp / 'install-with-dscl.sh', installer.replace(guard, 'dscl'), 0o755)
-
-
-def receipt_bootout_tests(tmp):
-    print('2a. receipt rollback with duplicate GUI domains and asynchronous bootout')
-    label = 'com.unixnu.piano-aerial-idle-still'
-    service = f'gui/501/{label}'
-    secondary = f'gui/502/{label}'
-    dest = f'/Library/LaunchAgents/{label}.plist'
-    shim = LAUNCHCTL.replace('  print) ', f'''  print)
-    if [ "$2" = '{service}' ] && [ -f "$L/draining" ]; then
-      if [ -f "$L/polled" ]; then
-        grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded"
-      else touch "$L/polled"; fi
-    fi
-    ''').replace('  bootout) ', f'''  bootout)
-    if [ "$2" = '{service}' ]; then
-      case "$BOOTOUT_MODE" in
-        normal) if [ ! -f "$L/draining" ]; then touch "$L/draining"; exit 0; fi ;;
-        gone) grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded" ;;
-        stuck) ;; # ESRCH despite launchd continuing to report the service
-      esac
-      echo 'Boot-out failed: 3: No such process' >&2; exit 3
-    fi
-    ''')
-    for shell in SHELLS:
-        for row_kind, mode, install_mode in (
-                ('agent', 'normal', '--live'), ('file', 'gone', '--live'),
-                ('agent', 'stuck', '--live'), ('file', 'normal', '--boot')):
-            tag = f'{Path(shell).name} {install_mode} {row_kind}/{mode}'
-            rig = Rig(tmp / Path(shell).name / install_mode / mode, shell)
-            installer = retirement_installer(rig)
-            write(rig.tmp / 'bin/launchctl', shim, 0o755)
-            rig.env['BOOTOUT_MODE'] = mode
-            job = job_plist(label, ['/usr/bin/true'], LimitLoadToSessionType='Aqua', LaunchOnlyOnce=True)
-            tree = rig.files([('receipt-test', True, [(dest, '0644', job)])])
-            row = tree['manifest.tsv'][0].splitlines(keepends=True)[-1]
-            if row_kind == 'file':
-                row = row.replace(b'\tagent\t', b'\tfile\t').replace(label.encode() + b'\n', b'-\n')
-            receipt = write(rig.root('/private/var/db/piano-userland/receipt.tsv'), row)
-            path = write(rig.root(dest), job)
-            write(rig.tmp / 'launchd/loaded', f'{service}\n{secondary}\n')
-            rig.files([])
-            code, output = rig.run(install_mode, installer=installer)
-            check(rig.calls.count('dscl') == 1 and rig.calls.count(f'bootout {service}') == 1,
-                  f'{tag}: the default, console and dscl domains produce one bootout')
-            if mode == 'stuck':
-                kept = (code == 1 and '--live done: failed' in output and 'still present' in output
-                        and service in rig.loaded() and path.read_bytes() == job and receipt.read_bytes() == row)
-                check(kept, f'{tag}: a stuck job leaves its plist and receipt for retry' + (f'\n{output}' if not kept else ''))
-                rig.env['BOOTOUT_MODE'] = 'gone'
-                code, output = rig.run('--live', installer=installer)
-            check(code == 0 and f'{install_mode} done: ok' in output and not path.exists() and not receipt.read_bytes()
-                  and not rig.loaded() and 'Boot-out failed' not in output,
-                  f'{tag}: confirmed absence permits receipt rollback' + (f'\n{output}' if code else ''))
-            print_count = 3 if mode == 'normal' else 2
-            check(rig.calls.count(f'print {service}') == print_count and rig.calls.count(f'print {secondary}') == 2
-                  and rig.calls.count(f'print gui/0/{label}') == 1 and rig.calls.count(f'bootout {secondary}') == 1,
-                  f'{tag}: each domain is checked once, plus unload verification for the loaded jobs')
-
-
-def receipt_query_tests(tmp):
-    print('2a. receipt rollback when launchd or account discovery cannot be queried')
-    label = 'com.unixnu.piano-receipt-test'
-    dest = f'/Library/LaunchAgents/{label}.plist'
-    first_service = f'gui/0/{label}'
-    loaded = {f'gui/501/{label}', f'gui/502/{label}'}
-    shim = LAUNCHCTL.replace('  print) ', f'''  print)
-    if [ "$2" = '{first_service}' ]; then
-      printf '%s\\n' "$PRINT_DETAIL" >&2; exit "$PRINT_RC"
-    fi
-    ''')
-    cases = (
-        ('esrch', 3, '3: No such process', 0),
-        ('enoent', 113, '113: Could not find service', 0),
-        ('missing-service', 1, f'Could not find service "{label}" in domain', 0),
-        ('missing-domain', 1, 'Could not find domain for system', 0),
-        ('unsupported-domain', 125, 'Could not print domain: 125: Domain does not support specified action', 0),
-        ('unsupported-action', 1, 'Domain does not support specified action', 0),
-        ('eio', 5, '5: Input/output error', 0),
-        ('dscl', 113, '113: Could not find service', 1),
-    )
-    for shell in SHELLS:
-        for name, rc, detail, dscl_fail in cases:
-            tag = f'{Path(shell).name} {name}'
-            rig = Rig(tmp / Path(shell).name / name, shell)
-            installer = retirement_installer(rig)
-            original = job_plist(label, ['/usr/bin/false'])
-            job = job_plist(label, ['/usr/bin/true'])
-            path = write(rig.root(dest), original)
-            rig.files([('receipt-test', True, [(dest, '0644', job)])])
-            code, output = rig.run('--boot', installer=installer)
-            if code:
-                check(False, f'{tag}: earlier install records the job\n{output}')
-                continue
-            receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
-            saved = rig.root('/private/var/db/piano-userland/prev' + dest)
-            row = receipt.read_bytes()
-            services = loaded | {first_service} if rc == 5 else loaded
-            write(rig.tmp / 'launchd/loaded', '\n'.join(sorted(services)) + '\n')
-            write(rig.tmp / 'bin/launchctl', shim, 0o755)
-            rig.env.update(PRINT_RC=str(rc), PRINT_DETAIL=detail, DSCL_FAIL=str(dscl_fail))
-            rig.files([])
-            mode = '--live' if name.startswith('unsupported-') else '--boot'
-            code, output = rig.run(mode, installer=installer)
-            if rc == 5 or dscl_fail:
-                diagnostic = 'could not enumerate local login accounts' if dscl_fail else detail
-                kept = (code == 1 and '--boot done: failed' in output and diagnostic in output
-                        and rig.loaded() == services and not any(c.startswith('bootout ') for c in rig.calls)
-                        and path.is_file() and path.read_bytes() == job and receipt.read_bytes() == row
-                        and saved.read_bytes() == original)
-                check(kept, f'{tag}: query failure leaves jobs, plist, receipt and saved original for retry'
-                      + ('' if kept else f'\n{output}'))
-            else:
-                check(code == 0 and f'{mode} done: ok' in output and not path.exists() and not receipt.read_bytes()
-                      and not rig.loaded() and f'bootout {first_service}' not in rig.calls and detail not in output,
-                      f'{tag}: an absent service or domain permits quiet retirement' + (f'\n{output}' if code else ''))
-
-
-def legacy_aqua_overlay_tests(tmp):
-    print('2a. legacy Aqua overlay retirement')
-    name = 'com.unixnu.piano-aerial-idle-still.plist'
-    dest = '/Library/LaunchAgents/' + name
-    legacy = b'''<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key><string>com.unixnu.piano-aerial-idle-still</string>
-    <key>ProgramArguments</key><array>
-        <string>/bin/sh</string>
-        <string>/usr/local/libexec/piano-aerial-idle-still</string>
-        <string>first-login</string>
-    </array>
-    <key>LimitLoadToSessionType</key><string>Aqua</string>
-    <key>RunAtLoad</key><true/>
-</dict>
-</plist>
-'''
-    app = tmp / 'source/PianoMonitor.app'
-    files = {
-        'Contents/Info.plist': (D / 'tooling/native/piano-monitor-app/Info-app.plist').read_bytes(),
-        'Contents/PkgInfo': b'APPL????',
-        'Contents/MacOS/PianoMonitor': build_c(tmp / 'build', 'monitor', 'int main(void) { return 0; }\n').read_bytes(),
-        'Contents/Library/LaunchAgents/' + name: historical_monitor_agent(name),
-    }
-    for path, data in files.items():
-        write(app / path, data, 0o755 if '/MacOS/' in path else 0o644)
-    sh(['codesign', '--force', '--sign', '-', str(app)], timeout=60, check=True)
-    sh(['codesign', '--verify', '--strict', str(app)], timeout=60, check=True)
-    seal = 'Contents/_CodeSignature/CodeResources'
-    files['Contents/MacOS/PianoMonitor'] = (app / 'Contents/MacOS/PianoMonitor').read_bytes()
-    files[seal] = (app / seal).read_bytes()
-    worker = '/usr/local/libexec/piano-first-login'
-    launch_job = (HERE / 'startup-jobs/LaunchDaemons/com.unixnu.piano-first-login.plist').read_bytes()
-    label = Path(name).stem
-    old_service = 'gui/501/' + label
-    bundled_service = 'gui/0/' + label
-    for shell in SHELLS:
-        tag = Path(shell).name
-        rig = Rig(tmp / tag, shell)
-        installer = retirement_installer(rig)
-        path = rig.root(dest)
-        launchd = tmp / tag / 'launchd'
-        queue = rig.root('/private/var/db/piano-userland/login-items/pending/501')
-        shim = LAUNCHCTL.replace('    service=$2; label=${service##*/}', f'''    case "$2" in
-      {old_service}) printf '\\tpath = %s\\n' '{dest}' ;;
-      {bundled_service}) printf '\\tpath = %s\\n' '{stage.AGENT_DIR + name}' ;;
-    esac
-    service=$2; label=${{service##*/}}''').replace('  bootout) ', '''  bootout)
-    [ ! -f "$L/block" ] || exit 1
-    if [ -f "$L/one-shot" ]; then
-      grep -vxF "$2" "$L/loaded" > "$L/loaded.new"; mv "$L/loaded.new" "$L/loaded"
-      echo 'Boot-out failed: 3: No such process' >&2; exit 3
-    fi
-    ''')
-        write(tmp / tag / 'bin/launchctl', shim, 0o755)
-        rig.files([
-            ('piano-monitor-app', True, [('/Applications/PianoMonitor.app/' + p, '0755' if '/MacOS/' in p else '0644', data)
-                                         for p, data in files.items()]),
-            ('piano-first-login', True, [(worker, '0755', (HERE / 'login-items/piano-first-login.sh').read_bytes()),
-                                        ('/private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-first-login.plist', '0644',
-                                         launch_job)]),
-        ])
-        write(path, legacy)
-        write(launchd / 'loaded', f'{old_service}\n{bundled_service}\nsystem/com.unixnu.piano-first-login\n')
-        (launchd / 'block').touch()
-        code, output = rig.run('--live', installer=installer)
-        retired = rig.root('/private/var/db/piano-userland/startup-retired' + dest)
-        check(code == 0 and not path.exists() and retired.read_bytes() == legacy and old_service in rig.loaded()
-              and bundled_service in rig.loaded() and queue.is_file() and '--live done: ok' in output
-              and not any(c.startswith('bootout ') for c in rig.calls),
-              f'{tag}: view stage retires a loose Aqua job by rename without touching the running service'
-              + (f'\n{output}' if code else ''))
-        check(rig.calls.count(f'bootout {old_service}') == 0 and f'bootout {bundled_service}' not in rig.calls,
-              f'{tag}: rename-only retirement never visits a live bootout domain')
-        for mode in ('--boot', '--check'):
-            code, output = rig.run(mode)
-            check(code == 0 and not any(c.startswith('bootout ') for c in rig.calls)
-                  and bundled_service in rig.loaded(), f'{tag}: {mode} leaves the app-owned service in place'
-                  + (f'\n{output}' if code else ''))
-        custom = legacy + b'\n'
-        write(path, custom)
-        code, output = rig.run('--live')
-        check(code != 0 and 'unrecognized legacy Aqua job kept' in output and path.read_bytes() == custom
-              and not any(c.startswith('bootout ') for c in rig.calls),
-              f'{tag}: an edited loose job is preserved and reported')
-        path.unlink()
-        path.symlink_to('missing.plist')
-        code, output = rig.run('--check')
-        check(code != 0 and ('legacy Aqua job still present' in output or
-                             f'{dest}: legacy startup definition still present' in output) and path.is_symlink(),
-              f'{tag}: --check reports a dangling loose plist link')
-
-
 def boot_quiet_install_tests(tmp):
     print('2a. boot quiet install and rollback')
     unit = 'piano-boot-quiet'
-    label = 'com.unixnu.' + unit
-    helper = '/usr/local/libexec/piano-boot-quiet.sh'
-    daemon = '/private/var/ngpu/app-library/LaunchDaemons/' + label + '.plist'   # a view job (docs/startup-jobs.md)
+    helper = '/usr/local/libexec/piano-boot-quiet.sh'   # a task of PianoHelper (docs/startup-jobs.md)
     helper_body = b'''#!/bin/sh
 state=$PIANO_USERLAND_ROOT/private/var/db/piano-userland/boot-quiet
 [ "$1" = --rollback ] || exit 2
-grep -qxF system/com.unixnu.piano-boot-quiet "$LAUNCHD/loaded" && exit 3
 [ ! -f "$state/fail" ] || exit 4
 rm -f "$state/receipt.tsv" "$state/powernap.orig"
 '''
-    job = plistlib.loads((HERE / 'startup-jobs/LaunchDaemons' / Path(daemon).name).read_bytes())
-    check(job['RunAtLoad'] and job['ProgramArguments'] == ['/bin/sh', helper, '--boot'] and not job.get('KeepAlive'),
-          'boot quiet launches the packaged helper once at boot or install')
     for shell in SHELLS:
         tag = Path(shell).name
         rig = Rig(tmp / tag, shell)
         policy = rig.root('/private/var/db/piano-userland/boot-quiet/receipt.tsv')
-        on_files = [(helper, '0755', helper_body), (daemon, '0644', plistlib.dumps(job))]
-        off_files = [on_files[0], (daemon, '0644', plistlib.dumps({**job, 'Disabled': True}))]
-        rig.files([(unit, True, on_files[:1])])
+        files = [(helper, '0755', helper_body)]
+        rig.files([(unit, True, [*files, ('/usr/local/libexec/other', '0755', b'')])])
         code, _ = rig.run()
-        check(code != 0 and not rig.root(helper).exists(), f'{tag}: incomplete policy manifest is refused before file writes')
-        tree = rig.files([(unit, True, on_files)])
+        check(code != 0 and not rig.root(helper).exists(), f'{tag}: a policy unit with a foreign file is refused before file writes')
+        tree = rig.files([(unit, True, files)])
         staged_helper = next(key for key in tree if key.endswith('/piano-boot-quiet.sh'))
         (rig.tmp / 'stage' / staged_helper).write_text('torn copy')
         code, _ = rig.run()
-        check(code != 0 and f'system/{label}' not in rig.loaded(), f'{tag}: a torn boot quiet helper fails the install')
-        rig.files([(unit, True, on_files)])
+        check(code != 0 and not rig.root(helper).exists(), f'{tag}: a torn boot quiet helper fails the install')
+        rig.files([(unit, True, files)])
         code, _ = rig.run('--live')
-        check(code == 0 and rig.root(daemon).is_file() and f'system/{label}' not in rig.loaded(),
-              f'{tag}: complete boot quiet unit installs; its job starts at the next boot (never loaded live)')
-        write(policy, 'prior override\n')
-        rig.files([(unit, False, off_files)])
-        code, _ = rig.run('--live')
-        check(code == 0 and not policy.exists() and f'system/{label}' not in rig.loaded() and rig.root(helper).is_file(),
-              f'{tag}: off restores the policy (after a bootout of a loaded job) and leaves both unit files')
-        rig.files([(unit, True, on_files)])
-        code, _ = rig.run()
-        check(code == 0 and rig.root(daemon).is_file() and not (policy.parent / 'retiring').exists(),
-              f'{tag}: on after off clears retirement and keeps the job file')
+        check(code == 0 and rig.root(helper).is_file(), f'{tag}: the boot quiet unit installs')
         write(policy, 'prior override\n')
         write(policy.parent / 'fail', '')
         rig.files([])
         code, _ = rig.run('--live')
         file_receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
-        check(code != 0 and policy.exists() and (policy.parent / 'retiring').is_file()
-              and rig.root(helper).is_file() and rig.root(daemon).is_file()
-              and file_receipt.read_text().count(unit + '\t') == 2, f'{tag}: rollback failure keeps policy, both files and file receipts')
-        (policy.parent / 'fail').unlink()
+        check(code != 0 and policy.exists() and (policy.parent / 'retiring').is_file() and rig.root(helper).is_file()
+              and file_receipt.read_text().count(unit + '\t') == 1, f'{tag}: rollback failure keeps policy, helper and file receipt')
+        rig.files([(unit, True, files)])
         code, _ = rig.run('--live')
-        check(code == 0 and not policy.exists() and not rig.root(helper).exists() and not rig.root(daemon).exists(),
-              f'{tag}: successful retry restores policy before removing both files')
+        check(code == 0 and policy.exists() and not (policy.parent / 'retiring').exists(), f'{tag}: the unit back in the kit clears the retirement')
+        (policy.parent / 'fail').unlink()
+        rig.files([])
+        code, _ = rig.run('--live')
+        check(code == 0 and not policy.exists() and not rig.root(helper).exists(), f'{tag}: retirement restores the policy before removing the helper')
 
 
 def installer_tests(tmp):
@@ -2527,13 +2206,9 @@ def main():
         manifest_tests(tmp / 'm1')
         installer_tests(tmp / 'i')
         reload_tests(tmp / 'reload')
-        loginwindow_status_tests(tmp / 'loginwindow-status')
-        receipt_bootout_tests(tmp / 'receipt-bootout')
-        receipt_query_tests(tmp / 'receipt-query')
         charge_default_tests(tmp / 'charge')
         if sys.platform == 'darwin':
             bundle_seal_tests(tmp / 'bundle-seal')
-            legacy_aqua_overlay_tests(tmp / 'legacy-aqua')
             stale_user_app_tests(tmp / 'stale-user-app')
         boot_quiet_install_tests(tmp / 'boot-quiet')
         pmset_tests(tmp / 'p')

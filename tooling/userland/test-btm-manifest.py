@@ -17,25 +17,9 @@ import stage
 ROOT = Path(__file__).resolve().parents[2]
 LAUNCH_DIRS = {'LaunchAgents', 'LaunchDaemons'}
 BTM_WRAPPER = ['/bin/sh', '-c', 'exec "$0" "$@"']
-CORE_IMAGE = '/usr/local/bin/piano-coreimage-compat'
-COMPAT = 'com.unixnu.piano-coreimage-compat'
-RESTORE = 'com.unixnu.piano-coreimage-restore'
-# BTM1 analysis: the default-off apply agent and active restore agent share
-# one helper. This exception is for exactly these two labels and operations.
-CORE_IMAGE_PAIR = {(CORE_IMAGE, COMPAT, ('--apply',)), (CORE_IMAGE, RESTORE, ('--remove',))}
-AQUA_HANDOVER = '/usr/local/libexec/piano-startup-aqua-handover'
-# The two renamed Aqua jobs intentionally share the hand-over arbitrator. Its first argument selects the old BTM plist; the
-# remaining argv is the unchanged task. No other job may share this helper.
-AQUA_HANDOVER_PAIR = {
-    (AQUA_HANDOVER, 'com.unixnu.piano-osk-watch-aqua',
-     ('com.unixnu.piano-osk-watch.plist', '/bin/bash', '/usr/local/libexec/piano-osk-setup', '--watch-session')),
-    (AQUA_HANDOVER, 'com.unixnu.piano-passd-policy-aqua',
-     ('com.unixnu.piano-passd-policy.plist', '/bin/sh', '/usr/local/libexec/piano-passd-policy', '--apply')),
-}
-# Piano Monitor's two embedded agents stay in its seal byte for byte (the app's CDHash is the installed trust cache's) but are
-# never registered: their tasks run as the view jobs -aqua (docs/startup-jobs.md). Inert resources, not jobs.
-SEALED_AGENTS = {Path('tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-osk-watch.plist'),
-                 Path('tooling/native/piano-monitor-app/LaunchAgents/com.unixnu.piano-passd-policy.plist')}
+HELPER = '/usr/local/libexec/PianoHelper'
+# The two launchd jobs of docs/startup-jobs.md run one program. It is in the App-cryptex view, which BTM never sees.
+HELPER_SCOPES = {(HELPER, 'com.unixnu.piano-system', ('system',)), (HELPER, 'com.unixnu.piano-session', ('session',))}
 
 
 def checked_job(path, job):
@@ -64,12 +48,7 @@ def helper(path, job):
     program, argv = checked_job(path, job)
     args = argv[1:]
     if program == '/bin/sh':
-        # A login window job looks for its label in the owner's list first, then execs its command (docs/startup-jobs.md).
-        gate = ("/usr/bin/tr -d '\\r' 2>/dev/null < /Library/Preferences/com.unixnu.piano.startup-disabled | "
-                f'/usr/bin/grep -qxF {job["Label"]} || exec "$@"')
-        if argv[1:4] == ['-c', gate, 'piano-startup-gate']:
-            args = argv[4:]
-        elif argv[:3] == BTM_WRAPPER:
+        if argv[:3] == BTM_WRAPPER:
             args = argv[3:]
         elif argv[:2] == ['/bin/sh', '-c'] and len(argv) == 3:
             match = SH_EXEC.search(argv[2])
@@ -94,7 +73,7 @@ def check_duplicates(jobs):
         if len(paths) > 1:
             raise ValueError(f'duplicate Label {label}: {", ".join(map(str, paths))}')
     for name, attributions in helpers.items():
-        if len(attributions) > 1 and set(attributions) not in (CORE_IMAGE_PAIR, AQUA_HANDOVER_PAIR):
+        if len(attributions) > 1 and set(attributions) != HELPER_SCOPES:
             raise ValueError(f'duplicate helper attribution for {name}: {attributions}')
 
 
@@ -118,13 +97,7 @@ class ManifestAudit(unittest.TestCase):
                     self.assertIsInstance(plist, dict, str(path))
                     jobs[path] = plist
                     plist_bytes[path] = data
-        # The independent rotation development kit can still target a pre-SM install.
-        standalone = Path('package/PianoAuto/daemon/com.unixnu.piano-rotated.plist')
-        kit = {standalone, standalone.with_name('com.unixnu.piano-rotated-loginwindow.plist')}
-        for path in kit:
-            view = Path('tooling/userland/startup-jobs/LaunchAgents') / path.name
-            self.assertEqual(helper(path, jobs[path]), helper(view, jobs[view]))
-        check_duplicates({p: j for p, j in jobs.items() if p not in kit | SEALED_AGENTS})
+        check_duplicates(jobs)
 
         # Bluetooth ships as a pinned, opt-in runtime outside the TOML plans.
         bluetooth = Path('tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist')
@@ -155,12 +128,8 @@ class ManifestAudit(unittest.TestCase):
                 if unit['planned']:
                     continue
                 sources[f['dest']] = source
-                # A /Library job names its script for Login Items (stage.name_script); a view job keeps the Apple interpreter.
-                if (program in ('/bin/sh', '/bin/bash') and len(argv) > 1 and argv[1] in dests
-                        and not stage.view_job(f['dest'])):
+                if f['kind'] != 'file' and program in ('/bin/sh', '/bin/bash') and len(argv) > 1 and argv[1] in dests:
                     job['ProgramArguments'] = argv[1:]
-                if job['Label'] in (COMPAT, RESTORE):
-                    self.assertEqual(unit['default_on'], job['Label'] == RESTORE, str(dest))
                 if not unit['on'] and f['kind'] != 'file':
                     job['Disabled'] = True
                 expected[dest] = job
@@ -184,20 +153,18 @@ class ManifestAudit(unittest.TestCase):
         self.assertEqual(staged.keys(), expected.keys())
         for dest, job in staged.items():
             self.assertEqual(job, expected[dest], str(dest))
-        check_duplicates({d: j for d, j in staged.items() if Path(sources[str(d)]) not in SEALED_AGENTS} if sources else staged)
+        check_duplicates(staged)
 
     def test_duplicate_guard(self):
         def job(label, argv, directory=''):
             return PurePosixPath(directory, label + '.plist'), {'Label': label, 'ProgramArguments': argv}
 
-        pair = dict([job(COMPAT, [CORE_IMAGE, '--apply']), job(RESTORE, BTM_WRAPPER + [CORE_IMAGE, '--remove'])])
+        pair = dict([job('com.unixnu.piano-system', [HELPER, 'system']), job('com.unixnu.piano-session', [HELPER, 'session'])])
         check_duplicates(pair)
         with self.assertRaisesRegex(ValueError, 'duplicate Label'):
-            check_duplicates(dict([*pair.items(), job(COMPAT, [CORE_IMAGE, '--apply'], 'other')]))
+            check_duplicates(dict([*pair.items(), job('com.unixnu.piano-system', [HELPER, 'system'], 'other')]))
         with self.assertRaisesRegex(ValueError, 'duplicate helper attribution'):
-            check_duplicates(dict([*pair.items(), job('com.unixnu.piano-coreimage-third', [CORE_IMAGE])]))
-        with self.assertRaisesRegex(ValueError, 'duplicate helper attribution'):
-            check_duplicates(dict([job(COMPAT, [CORE_IMAGE, '--apply']), job(RESTORE, [CORE_IMAGE, '--apply'])]))
+            check_duplicates(dict([*pair.items(), job('com.unixnu.piano-third', [HELPER, 'third'])]))
         with self.assertRaisesRegex(ValueError, 'duplicate helper attribution'):
             check_duplicates(dict([job('com.unixnu.piano-a', ['/bin/sh', '/usr/local/bin/piano-helper']),
                                    job('com.unixnu.piano-b', ['/usr/local/libexec/piano-helper'])]))
