@@ -55,7 +55,7 @@ compile_kernel(void *context, const uint32_t *words, size_t count, const char *e
    for (size_t i = 0; i < abi->spec_count; ++i) {
       specs[i] = abi->specs[i];
       if (specs[i].kind == PIANO_DIRECT_SPEC_SAMPLER_STATE)
-         specs[i].value = k->bound & specs[i].mask;
+         specs[i].value = piano_direct_sampler_state(k->bound, specs[i].mask);
    }
    specialized.specs = specs;
    struct piano_direct_shader shader;
@@ -149,7 +149,7 @@ pixel_reads(const char *path)
    static struct model m;
    const uint32_t local[3] = {4, 4, 1};
    unsigned wrong = 0;
-   enum { PIXEL = 1, LINEAR = 6, ZERO_S = 4 << 5, ZERO_T = 4 << 8 }; /* sampler_word() */
+   enum { PIXEL = 1, LINEAR = 6, ANISOTROPIC = 1 << 21, ZERO_S = 4 << 5, ZERO_T = 4 << 8 }; /* sampler_word() */
    static const struct {
       const char *name;
       uint32_t bound;
@@ -161,6 +161,11 @@ pixel_reads(const char *path)
       {"pixel_reads_bound", PIXEL | LINEAR},
       {"pixel_reads_integer", PIXEL | LINEAR},
    };
+   /* A normalized sampler, linear or not, is the state 0 the pipeline is compiled for. */
+   CHECK(piano_direct_sampler_state(LINEAR, PIXEL | LINEAR) == 0);
+   CHECK(piano_direct_sampler_state(PIXEL | ZERO_S, PIXEL | LINEAR) == PIXEL);
+   CHECK(piano_direct_sampler_state(PIXEL | LINEAR, PIXEL | LINEAR) == (PIXEL | LINEAR));
+   CHECK(piano_direct_sampler_state(LINEAR, PIXEL | LINEAR | ANISOTROPIC) == LINEAR);
    for (unsigned entry = 0; entry < ARRAY_SIZE(entries); ++entry) {
       const char *const name = entries[entry].name;
       const bool edge = entries[entry].bound && !(entries[entry].bound & ZERO_S);
