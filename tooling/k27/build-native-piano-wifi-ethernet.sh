@@ -70,6 +70,7 @@ done
 # may name only the family's still-reserved IONetworkInterface slots 11..15 (27.3 exports no 5..10; sync-ionetworkinterface-188.py).
 python3 "$D/tooling/k27/check-kext-vtable-slots.py" "$O/PianoWifiEthernet.o" PianoWifiAwdlInterface=346 PianoWifiAwdl=400
 probe_output names "reserved IONetworkInterface slots" nm -m "$O/PianoWifiEthernet.o"
-if grep '(undefined).*_RESERVEDIONetworkInterface' <<< "$names" | grep -v 'RESERVEDIONetworkInterface1[1-5]Ev$'; then
+if probe_match "reserved slots named" grep '(undefined).*_RESERVEDIONetworkInterface' <<< "$names" > "$O/host-tests/reserved.txt" &&
+   probe_match "reserved slots outside 11..15" grep -v 'RESERVEDIONetworkInterface1[1-5]Ev$' "$O/host-tests/reserved.txt"; then
   echo "Error: the object names a reserved IONetworkInterface slot the 27.3 family does not export (header sync)" >&2; exit 1
 fi
