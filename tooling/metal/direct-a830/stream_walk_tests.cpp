@@ -121,8 +121,8 @@ void rules()
     accepts({{first, join({op(CP_COND_REG_EXEC, {0, 1}), idle, idle})}});
     accepts({{first, join({op(CP_COND_REG_EXEC, {0, 1}), idle})}});
     rejects("past the end", {{first, join({op(CP_COND_REG_EXEC, {0, 2}), idle})}});
-    rejects("+5 of 6: a conditional block ends inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR), idle})}});
-    rejects("inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), thread(CP_SET_THREAD_BR)})}});
+    rejects("+5 of 6: a conditional block ends inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), op(CP_SET_MODE, {0}), idle})}});
+    rejects("inside a packet", {{first, join({op(CP_COND_REG_EXEC, {0, 1}), op(CP_SET_MODE, {0})})}});
 
     // Count events and waits. Each pipe advances only its own count, and only its own wait op waits.
     const Words bv = thread(CP_SET_THREAD_BV), br = thread(CP_SET_THREAD_BR), both = thread(CP_SET_THREAD_BOTH);

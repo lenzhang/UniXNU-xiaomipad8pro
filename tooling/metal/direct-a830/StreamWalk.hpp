@@ -17,13 +17,19 @@
 //    nested buffer that BV did not enter, BR waits for ever.
 //  - A nested buffer never selects BV, even if both threads entered it: "It does everything in IB1
 //    because from testing the CB logic hangs in IB2" (tu7_emit_concurrent_binning_sysmem).
-//  - PIPE_BR_WAIT_FOR_BV / PIPE_BV_WAIT_FOR_BR need the other thread's count event before them.
+//  - Only BV advances the BV count (INC_BV_COUNT) and only BR the BR count. BR waits until BV > BR, BV
+//    until BR + offset > BV (CP_EVENT_WRITE7, CP_BV_BR_COUNT_OPS). The events must be earlier in the
+//    stream. The counts start equal and must end equal, because the next submission starts from them.
+//  - Code that may not run where it stands sends no count event, waits for none and selects no thread:
+//    a conditional block (the CP may skip it), a draw state (runs at a draw), an amble (runs at a
+//    context switch), and every buffer reached from one. The rest of it is still checked.
 //  - A buffer ends on a packet boundary, a conditional block ends inside its buffer on a packet
 //    boundary, calls nest one level, no buffer reaches itself, and the walk is bounded.
 //  - Every buffer the CP fetches commands from is mapped memory of this submission holding packets.
 //
 // Fails closed: a packet type the walker does not know, and every wait on memory or a register (the
-// engine emits none), is an error until its rule is added here.
+// engine emits none), is an error until its rule is added here. So are clearing the counts, whose order
+// between the threads no reference gives, and skipping of called buffers (CP_SKIP_IB2_ENABLE_*).
 
 #include "fd6_hw.h"
 #include "freedreno_pm4.h"
@@ -62,10 +68,13 @@ public:
         active_.clear();
         selected_ = both;
         binning_disabled_ = false;
-        words_ = nested_ = counts_[0] = counts_[1] = 0;
+        words_ = nested_ = bv_count_ = br_count_ = br_offset_ = 0;
         for (const auto& buffer : buffers)
-            if (!run(buffer, 1, both, true))
-                break;
+            if (!run(buffer, 1, both, Entry::call))
+                return error_;
+        if (bv_count_ != br_count_)
+            error_ = "the submission leaves the counts of BV and BR different (" + std::to_string(bv_count_) + ", " +
+                     std::to_string(br_count_) + "): a wait of the next one may never end";
         return error_;
     }
 
@@ -73,6 +82,9 @@ public:
     uint64_t nested() const { return nested_; }
 
 private:
+    // How a buffer is entered: by a call that runs, by a call that may be skipped, or for later.
+    enum class Entry { call, skippable, deferred };
+
     static constexpr uint32_t br = CP_SET_THREAD_BR, bv = CP_SET_THREAD_BV, both = CP_SET_THREAD_BOTH;
 
     bool fail(const Buffer& at, unsigned depth, size_t dword, const std::string& why)
@@ -84,13 +96,13 @@ private:
         return false;
     }
 
-    // `present`: the threads that read this buffer. `call`: entered by a call, not a draw state or amble.
-    bool run(Buffer buffer, unsigned depth, uint32_t present, bool call)
+    // `present`: the threads that read this buffer.
+    bool run(Buffer buffer, unsigned depth, uint32_t present, Entry entry)
     {
         const size_t entered = active_.size();
         for (;;) {
             Buffer next{};
-            const bool ok = contents(buffer, depth, present, call, next);
+            const bool ok = contents(buffer, depth, present, entry, next);
             if (!ok)
                 return false;
             if (!next.dwords)
@@ -101,9 +113,9 @@ private:
         return true;
     }
 
-    bool contents(const Buffer& buffer, unsigned depth, uint32_t present, bool call, Buffer& chain)
+    bool contents(const Buffer& buffer, unsigned depth, uint32_t present, Entry entry, Buffer& chain)
     {
-        if (call && depth > max_depth)
+        if (entry != Entry::deferred && depth > max_depth)
             return fail(buffer, depth, 0, "calls nest deeper than IB2");
         if (!buffer.dwords)
             return fail(buffer, depth, 0, "an empty buffer");
@@ -133,8 +145,15 @@ private:
             if (packet.register_write)
                 continue;
             const auto data = packet.payload;
-            const auto nested = [&](uint64_t iova, uint32_t dwords, bool is_call) {
-                return run({iova, dwords}, depth + 1, present & selected_, is_call);
+            const uint32_t running = present & selected_; // the threads that execute this packet
+            // conditional_ends holds only blocks still open here, so an end means the CP may skip this packet.
+            const bool certain = entry == Entry::call && conditional_ends.empty();
+            const auto may_not_run = [&](const char* what) {
+                return fail(buffer, depth, at, std::string(what) +
+                            " in a conditional block, draw state or amble, which may not run here");
+            };
+            const auto nested = [&](uint64_t iova, uint32_t dwords, Entry how) {
+                return run({iova, dwords}, depth + 1, running, how);
             };
             switch (packet.id) {
             case CP_INDIRECT_BUFFER:
@@ -143,10 +162,13 @@ private:
                     return fail(buffer, depth, at, "a call without address and size");
                 const Buffer target{data[0] | uint64_t(data[1]) << 32, data[2] & 0xfffff};
                 if (packet.id == CP_INDIRECT_BUFFER) {
-                    if (!nested(target.iova, target.dwords, true))
+                    // What a deferred buffer calls is deferred too, but its depth counts as a call's.
+                    if (!nested(target.iova, target.dwords, certain ? Entry::call : Entry::skippable))
                         return false;
                     break;
                 }
+                if (!conditional_ends.empty())
+                    return may_not_run("a chain");
                 if (!rest.empty())
                     return fail(buffer, depth, at, "packets after a chain are never read");
                 if (!target.dwords)
@@ -160,7 +182,7 @@ private:
                 for (size_t i = 0; i < data.size(); i += 3) {
                     const uint32_t count = data[i] & CP_SET_DRAW_STATE__0_COUNT__MASK;
                     if (count && !(data[i] & (CP_SET_DRAW_STATE__0_DISABLE | CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS)) &&
-                        !nested(data[i + 1] | uint64_t(data[i + 2]) << 32, count, false))
+                        !nested(data[i + 1] | uint64_t(data[i + 2]) << 32, count, Entry::deferred))
                         return false;
                 }
                 break;
@@ -168,7 +190,7 @@ private:
                 if (data.size() != 3)
                     return fail(buffer, depth, at, "a cut-off amble");
                 if (const uint32_t count = data[2] & 0xfffff;
-                    count && !nested(data[0] | uint64_t(data[1]) << 32, count, false))
+                    count && !nested(data[0] | uint64_t(data[1]) << 32, count, Entry::deferred))
                     return false;
                 break;
             case CP_COND_REG_EXEC:
@@ -179,25 +201,35 @@ private:
                 break;
             }
             case CP_THREAD_CONTROL:
+                if (!certain)
+                    return may_not_run("CP_THREAD_CONTROL");
                 if (!thread_control(buffer, depth, at, present, data))
                     return false;
                 break;
             case CP_EVENT_WRITE7:
                 if (data.empty())
                     return fail(buffer, depth, at, "an event without a type");
-                counts_[0] += bool(data[0] & CP_EVENT_WRITE7_0_INC_BR_COUNT);
-                counts_[1] += bool(data[0] & CP_EVENT_WRITE7_0_INC_BV_COUNT);
+                if (const uint32_t advance = data[0] & (CP_EVENT_WRITE7_0_INC_BR_COUNT | CP_EVENT_WRITE7_0_INC_BV_COUNT)) {
+                    if (!certain)
+                        return may_not_run("a count event");
+                    if ((advance & CP_EVENT_WRITE7_0_INC_BV_COUNT) && running != bv)
+                        return fail(buffer, depth, at, "only BV advances the BV count");
+                    if ((advance & CP_EVENT_WRITE7_0_INC_BR_COUNT) && running != br)
+                        return fail(buffer, depth, at, "only BR advances the BR count");
+                    ++(running == bv ? bv_count_ : br_count_);
+                }
                 break;
-            case CP_BV_BR_COUNT_OPS: {
-                const uint32_t op = data.empty() ? UINT32_MAX : data[0] & 0xf;
-                if (op != PIPE_BR_WAIT_FOR_BV && op != PIPE_BV_WAIT_FOR_BR)
-                    break;
-                auto& signalled = counts_[op == PIPE_BR_WAIT_FOR_BV];
-                if (!signalled)
-                    return fail(buffer, depth, at, "one CP thread waits for a count event the other never sends");
-                --signalled;
+            case CP_BV_BR_COUNT_OPS:
+                if (!certain)
+                    return may_not_run("CP_BV_BR_COUNT_OPS");
+                if (!count_op(buffer, depth, at, running, data))
+                    return false;
                 break;
-            }
+            case CP_SKIP_IB2_ENABLE_GLOBAL:
+            case CP_SKIP_IB2_ENABLE_LOCAL:
+                if (data.size() != 1 || data[0])
+                    return fail(buffer, depth, at, "skipping of called buffers has no rule in StreamWalk.hpp");
+                break;
             case CP_WAIT_REG_MEM:
             case CP_WAIT_REG_EQ:
             case CP_WAIT_TIMESTAMP:
@@ -226,8 +258,6 @@ private:
             case CP_SET_PSEUDO_REG:
             case CP_SET_VISIBILITY_OVERRIDE:
             case CP_SET_BIN_DATA5_OFFSET:
-            case CP_SKIP_IB2_ENABLE_GLOBAL:
-            case CP_SKIP_IB2_ENABLE_LOCAL:
             case CP_BLIT:
             case CP_EXEC_CS:
             case CP_EXEC_CS_INDIRECT:
@@ -263,13 +293,40 @@ private:
         return true;
     }
 
+    bool count_op(const Buffer& buffer, unsigned depth, size_t at, uint32_t running, std::span<const uint32_t> data)
+    {
+        const uint32_t op = data.empty() ? 0 : data[0] & CP_BV_BR_COUNT_OPS_0_OP__MASK;
+        switch (op) {
+        case PIPE_SET_BR_OFFSET:
+            if (data.size() != 2)
+                return fail(buffer, depth, at, "the BR offset is missing");
+            if (running != both)
+                return fail(buffer, depth, at, "the BR offset is not set by both pipes");
+            br_offset_ = data[1] & CP_BV_BR_COUNT_OPS_1_BR_OFFSET__MASK;
+            return true;
+        case PIPE_BR_WAIT_FOR_BV:
+        case PIPE_BV_WAIT_FOR_BR: {
+            // The waiting pipe's own count is exact here; the other pipe's can only be higher.
+            const bool br_waits = op == PIPE_BR_WAIT_FOR_BV;
+            if (running != (br_waits ? br : bv))
+                return fail(buffer, depth, at, "a count wait is run by a pipe that is not the pipe that waits");
+            if (br_waits ? bv_count_ > br_count_ : br_count_ + br_offset_ > bv_count_)
+                return true;
+            return fail(buffer, depth, at, std::string(br_waits ? "BR waits for BV, which" : "BV waits for BR, which") +
+                        " never advances its count that far");
+        }
+        default:
+            return fail(buffer, depth, at, "count operation " + std::to_string(op) + " has no rule in StreamWalk.hpp");
+        }
+    }
+
     Resolve resolve_;
     std::vector<Buffer> active_;
     std::string error_;
     uint32_t selected_ = both;
     bool binning_disabled_ = false;
     uint64_t words_ = 0, nested_ = 0;
-    uint64_t counts_[2]{}; // unconsumed count events of BR, BV
+    uint64_t bv_count_ = 0, br_count_ = 0, br_offset_ = 0; // CP_BV_BR_COUNT_OPS
 };
 
 // The gate: every submission a fake kernel accepts passes here. PIANO_STREAM_WALK_LOG=FILE appends one
