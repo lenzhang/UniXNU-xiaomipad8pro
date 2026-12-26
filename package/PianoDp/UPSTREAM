@@ -64,3 +64,10 @@ GPL-2.0). Register facts for the host engine were checked against b5100d5f2e0bb8
 General knowledge (no source text): DisplayPort's 8b/10b payload (rate x 8 / 10 per lane); the CTA-861 pixel clocks of 3840x2160@30
 (297 MHz) and 1920x1080@60 (148.5 MHz) and the CVT reduced-blanking ones of 3840x2160@60 (533.25 MHz) and 2560x1440@60 (241.5 MHz).
 No Apple binary was read for this package.
+
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/soc/dp/DpStreamMath.h -> package/PianoDp/DpStreamMath.h verbatim (GPL-2.0-only).
+  Linux yzddmr6/linux-sm8750@erhai-v1.0.2 drivers/gpu/drm/msm/dp/dp_ctrl.c, include/drm/drm_fixed.h (MIT)
+  and lib/math/rational.c. Copyrights and attribution preserved in that file.
+  Private DpTransport.h, PianoDp.cpp and DpSm8750.cpp supply Piano bounds, QMP parent, per-mode cache,
+  WideBus half-rate PIXEL0, journaled programming and observations. No shared-header inclusion.

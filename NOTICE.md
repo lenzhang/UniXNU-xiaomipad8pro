@@ -92,6 +92,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoBluetooth/HciH4.h`, `tests/bt_host.cpp` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `6ee14162c52529c7a809acfc7e4b7bab78a07875`, `drivers/soc/bluetooth/HciH4.h` and `drivers/soc/bluetooth/tests/bt_host.cpp` (failure predicate and test vectors, decoder loss adapted to allow large packets, local raw event buffering) |
 | `package/PianoBluetooth/PianoBluetooth.cpp`, `BtBringup.h` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `6ee14162c52529c7a809acfc7e4b7bab78a07875`, `drivers/soc/bluetooth/Sm8750Bluetooth.cpp` (pump design only, locally implemented callback unwind and cold teardown) |
 | `package/PianoCamera/` | GPL-2.0-or-later | our own code |
+| package/PianoDp/DpStreamMath.h | GPL-2.0-only | yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/dp/DpStreamMath.h verbatim, Linux dp_ctrl.c, drm_fixed.h and rational.c credits retained. |
 | `package/PianoDp/` | GPL-2.0-or-later | our own code |
 | `package/PianoDpu/` | GPL-2.0-or-later | our own code |
 | `package/PianoDwc3/` | GPL-2.0-or-later | our own code; re-implemented from Project-SunUEFI `4ef87402e9d58465af871e4c4f4a5de87599d81c` (facts only) |

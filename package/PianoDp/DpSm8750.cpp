@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpSm8750.h"
+#include "DpTransport.h"
 #include "DpuSurvey.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
@@ -442,12 +443,13 @@ bool DpSm8750::linkClocks(Journal &j, uint32_t hz)
          set(j, kDisp + kCcDpLink, 1, 1) && set(j, kDisp + kCcDpLinkIntf, 1, 1);
 }
 
-bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa)
+bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa, const StreamPlan &plan)
 {
+  if (pixelHz > UINT32_MAX / 2 || !plan.matches(link, pixelHz * 2, msa.hActive, msa.hTotal)) return false;
   const auto clock = pixelClock(link, pixelHz);
-  const auto tu = tuWords(msa, link, pixelHz * 2);
+  const auto &tu = plan.tu;
   const uint64_t rcg = kDisp + kCcDpPixel0Rcg, branch = kDisp + kCcDpPixel0;
-  if (!clock.cfg || !tu.size || pixelUpdate_ || !ready(DpResource::LinkClocks) ||
+  if (!clock.cfg || !tu.tu || pixelUpdate_ || !ready(DpResource::LinkClocks) ||
       !clockOff(read(branch)) || !wait(rcg, 1, 0))
     return false;
   pixelUpdate_ = true;
@@ -468,17 +470,17 @@ bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa)
   const uint32_t sync = pair(msa.hSyncWidth | (uint32_t(!msa.hSyncPositive) << 15),
                              msa.vSyncWidth | (uint32_t(!msa.vSyncPositive) << 15));
   return set(stream_, kDpLink + kLinkMainlinkCtrl, 3u << 23, (version >= 0x10020000 ? 3u : 1u) << 23) &&
-         set(stream_, kDpLink + kLinkConfigCtrl, 1, 0) && // asynchronous, software MVID
-         set(stream_, kDpLink + kLinkMvid, UINT32_MAX, msa.mvid) &&
-         set(stream_, kDpLink + kLinkNvid, UINT32_MAX, msa.nvid) &&
+         set(stream_, kDpLink + kLinkConfigCtrl, 1, 1) &&
+         set(stream_, kDpLink + kLinkMvid, UINT32_MAX, plan.mn.m) &&
+         set(stream_, kDpLink + kLinkNvid, UINT32_MAX, plan.mn.n) &&
          set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(msa.hTotal, msa.vTotal)) &&
          set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(msa.hStart, msa.vStart)) &&
          set(stream_, kDpLink + kLinkSyncWidth, UINT32_MAX, sync) &&
          set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(msa.hActive, msa.vActive)) &&
-         set(stream_, kDpLink + kLinkMisc, UINT32_MAX, pair(msa.misc0 | uint32_t(msa.misc1) << 8, 0)) &&
-         set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.boundary) &&
-         set(stream_, kDpLink + kLinkTuModeration, UINT32_MAX, tu.moderation) &&
-         set(stream_, kDpLink + kLinkTu, UINT32_MAX, tu.size);
+         set(stream_, kDpLink + kLinkMisc, 0xffff, pair(msa.misc0 | 1u | uint32_t(msa.misc1) << 8, 0)) &&
+         set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.validBoundary) &&
+         set(stream_, kDpLink + kLinkTuModeration, UINT32_MAX, tu.validBoundary2) &&
+         set(stream_, kDpLink + kLinkTu, UINT32_MAX, tu.tu);
 }
 
 bool DpSm8750::readStreamSource(DpStreamSourceObs &out) const
