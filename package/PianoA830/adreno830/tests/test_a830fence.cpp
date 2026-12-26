@@ -1276,6 +1276,10 @@ void frameTimes()
     f.queueSubmitted(81,t0+90*ms,flags(kRender,ws));
     at(81,t0+95*ms);
     EXPECT(total(NativeAdrenoFrameSkippedJobs)==3 && of(app,NativeAdrenoFrameJobs)==68 && time(ws)==8*ms);
+    /* The place has a later job by now (its stamp's 14 bits of fence are the same, the row's 24 are not): nobody's. */
+    f.queueSubmitted(82+16384,t0+100*ms,flags(kExternal,app));
+    at(82,t0+101*ms);
+    EXPECT(total(NativeAdrenoFrameLostJobs)==7 && of(app,NativeAdrenoFrameJobs)==68 && time(app)==16*ms);
     ++attributionCases;
 }
 

@@ -217,10 +217,13 @@ void rereadAndOwners()
     Desk e;
     Surface s{};
     e.draw(s);e.compose({&s});
-    const uint32_t first=e.next(),second=e.next();
+    const uint32_t first=e.next(),middle=e.next(),second=e.next();
     e.ledger->wrote(s,e.app,second);e.ledger->wrote(s,e.app,first);
-    e.ledger->read(s,first);                            /* its write is the newer one's: this read is before it */
+    e.ledger->read(s,middle);                           /* its write is the newer one's: this read is before it */
     EXPECT(e.counts(2,1,0,0) && e.ledger->totalOf(NativeAdrenoFrameLateReads)==1);
+    e.compose({&s});
+    e.ledger->read(s,middle);                           /* also when the picture was read meanwhile */
+    EXPECT(e.counts(2,2,0,0) && e.ledger->totalOf(NativeAdrenoFrameLateReads)==2);
 }
 
 void surfaceGone()
