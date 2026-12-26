@@ -1912,6 +1912,84 @@ static void testMessageTally()
   CHECK(!tally.read(copy));
 }
 
+// An association begins with the access point's answer, in the middle of a batch of the copy engine's: what came behind the
+// answer in that batch is the new association's, the answer itself and what came before it are not.
+static bool joinHook(void *ctx, uint32_t id, const uint8_t *payload, uint32_t length, uint64_t now)
+{
+  return staOnEvent(*static_cast<Sta *>(ctx), id, payload, length, now);
+}
+
+static void testTallyAssociationInBatch()
+{
+  Host h;
+  CHECK(h.start());
+  MessageTally tally;
+  h.link.tally = &tally;
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  static constexpr uint8_t own[6] = {0x02, 0, 0, 0, 0, 1}, ap[6] = {0x02, 0, 0, 0, 0, 2};
+  static Sta sta;
+  StaEnv env;
+  env.ownMac = own;
+  env.tally = &tally;
+  const auto awaitAnswer = [&] {     // the association request is out
+    staBegin(sta, StaOptions{}, env, h.now);
+    std::memcpy(sta.bssid, ap, sizeof ap);
+    sta.choice.found = true;
+    sta.step = kStaAssoc;
+    sta.frameOut = true;
+    sta.deadline = h.now + 1000;
+  };
+  const auto answer = [&](uint8_t status) {
+    uint8_t bytes[160];
+    WmiWriter w;
+    wmiBegin(w, bytes, sizeof bytes, kWmiEvtMgmtRx);
+    uint8_t *header = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+    const uint8_t body[] = {0x11, 0, status, 0, 1, 0xc0, 1, 1, 0x8c};
+    wmiPut(header, 4, kDot11HeaderBytes + sizeof body);
+    wmiPut(header, 16, 2437);
+    uint8_t *frame = wmiTlv(w, kWmiTagArrayByte, kDot11HeaderBytes + sizeof body);
+    frame[0] = kDot11AssocResponse;
+    std::memcpy(frame + 4, own, sizeof own);
+    std::memcpy(frame + 10, ap, sizeof ap);
+    std::memcpy(frame + 16, ap, sizeof ap);
+    std::memcpy(frame + kDot11HeaderBytes, body, sizeof body);
+    const uint32_t size = wmiEnd(w);
+    h.firmware.event(kWmiEvtMgmtRx, bytes + kWmiCmdHeaderBytes, size - kWmiCmdHeaderBytes);
+  };
+  const uint8_t none[4] = {};
+  h.link.hook = &joinHook;
+  h.link.hookCtx = &sta;
+
+  awaitAnswer();                     // refused: no association begins, the table runs on
+  const uint32_t diag = [&] { for (uint32_t i = 0; i < tally.kinds; ++i) if (tally.event[i].id == kWmiEvtDiag) return tally.event[i].count; return 0u; }();
+  answer(17);
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  CHECK(sta.assocAnswered && !staLinkLive(sta) && tally.associations == 0 && tally.pipe[2] > 1);
+  uint32_t after = 0;
+  for (uint32_t i = 0; i < tally.kinds; ++i) if (tally.event[i].id == kWmiEvtDiag) after = tally.event[i].count;
+  CHECK(after == diag + 1);
+
+  awaitAnswer();
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  answer(0);
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  h.firmware.event(0x1dabc, none, sizeof none);
+  h.firmware.sendScanEvent(kWmiScanEvStarted, 0, 2412);
+  answer(0);                         // once more: the same association
+  const uint32_t events = h.link.events, scans = tally.scans;
+  for (unsigned i = 0; i < 4 && h.link.events == events; ++i) h.turn();
+  CHECK(h.link.events == events + 6);   // one batch
+  CHECK(staLinkLive(sta) && tally.scans == scans + 1);
+  CHECK(tallyText(tally, h.now) == "association=1 for 0 ms scans=" + std::to_string(scans + 1) +
+                                     "; pipes: ce0=0 ce1=0 ce2=4 ce3=0 ce4=0; events: 0x1d011=1 0x1dabc=1 0x3001=1 0x7001=1 more=0");
+}
+
 // The firmware's diagnostics log off: the two commands byte for byte, once for each start of the firmware, and a ladder that
 // goes its way when they are refused, held up or never sent.
 static void testFirmwareLogOff()
@@ -2776,6 +2854,7 @@ int main()
   testOneBand();
   testHandOff();
   testMessageTally();
+  testTallyAssociationInBatch();
   testFirmwareLogOff();
   testMacConfig();
   testFaults();

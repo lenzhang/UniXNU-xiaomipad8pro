@@ -33,6 +33,7 @@
 #include "WifiHtt.h"
 #include "WifiProfile.h"
 #include "WifiSae.h"
+#include "WifiTally.h"
 #include "WifiWmi.h"
 
 namespace pianowifi {
@@ -256,6 +257,7 @@ struct StaEnv {
   const WmiHeCaps *he = nullptr;        // wifi6-he: the chip's own HE words (null or unseen: no HE, whatever the flag says)
   bool regSnap = false;
   const HttRx *htt = nullptr;           // null: the data interface is not connected (no peer map to wait for)
+  MessageTally *tally = nullptr;        // the owner's table of what the chip sent: an association begins it anew
   StaDma frame[kAssocFrameBuffers];
   StaDma reoq;                          // at least 16 x 512 + 128 bytes, 512-byte aligned
 };
@@ -1469,6 +1471,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
       s.assocCapability = a.capability;
       enter(s, kStaPeerAssoc, nowMs, s.options.stepMs);
       if (!postPeerAssoc(s)) fail(s, kStaErrBuild, nowMs);
+      else if (s.env.tally) s.env.tally->associated(nowMs);   // here: what follows in the same batch is the association's
       return true;
     }
     if ((a.kind == kDot11AnsDeauth || a.kind == kDot11AnsDisassoc) && (a.toUs || a.broadcast)) {
