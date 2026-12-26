@@ -203,7 +203,7 @@ int fs19xx_write_step(Fs19xx *a, uint8_t reg, uint16_t value);
 int fs19xx_mute_step(Fs19xx *a, int mute);
 int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted);
 int fs19xx_mute(Fs19xx *a, int mute);
-/* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure, each with the bounded retry of fs19xx_unit.
+/* Mute, power down, 35 ms, all blocks off. Only clear SYSCTRL after a verified power-down.
  * State Ready (Failed when one stayed unanswered). */
 int fs19xx_shutdown(Fs19xx *a);
 /* The shutdown steps, in order: fs19xx_mute_step(a, 1), fs19xx_otp_relock (nothing to send unless a start was cancelled or

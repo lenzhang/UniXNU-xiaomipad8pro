@@ -168,7 +168,7 @@ static void put_unsigned(struct Text *t, uint32_t v, unsigned base, unsigned wid
 #define put_hex(t, v) put_unsigned((t), (v), 16u, 2u)
 
 /* A transfer that got no acknowledge and is taken again: the address, the register, the try (of BUS_RETRIES) and the step. */
-static void note_retry(Fs19xx *a, uint8_t reg, int write, unsigned retry)
+static void note_retry(Fs19xx *a, uint8_t reg, int write, int mismatch, unsigned retry)
 {
     a->retries++;
     if (!a->bus->note || a->quiet || a->notes > RETRY_NOTES) return;
@@ -182,7 +182,7 @@ static void note_retry(Fs19xx *a, uint8_t reg, int write, unsigned retry)
         a->notes++;
         put_text(&t, "retry: "); put_hex(&t, a->address);
         put_text(&t, write ? " write" : " read"); put_text(&t, " of register "); put_hex(&t, reg);
-        put_text(&t, " unanswered: taken again in "); put_decimal(&t, BUS_RETRY_US / 1000u);
+        put_text(&t, mismatch ? " read-back differs: taken again in " : " unanswered: taken again in "); put_decimal(&t, BUS_RETRY_US / 1000u);
         put_text(&t, " ms (try "); put_decimal(&t, retry); put_text(&t, " of "); put_decimal(&t, BUS_RETRIES);
         put_text(&t, ", "); put_text(&t, kStep[a->step]); put_text(&t, ")");
     }
@@ -213,7 +213,7 @@ static int retried_read(Fs19xx *a, uint8_t reg, uint16_t *value)
     for (unsigned retry = 0; ; ++retry) {
         r = fs19xx_read(a, reg, value);
         if (!r || retry == BUS_RETRIES) return r;
-        note_retry(a, reg, 0, retry + 1);
+        note_retry(a, reg, 0, 0, retry + 1);
         sleep_us(a, BUS_RETRY_US);
     }
 }
@@ -223,13 +223,14 @@ static int write_field(Fs19xx *a, uint8_t reg, uint16_t value, uint16_t mask)
     int r;
     for (unsigned retry = 0; ; ++retry) {
         r = fs19xx_write(a, reg, value);
-        if (!r && mask) {
+        const int verify = !r && mask;
+        if (verify) {
             uint16_t got;
             if (retried_read(a, reg, &got)) return Fs19xxErrBus;
             r = compare_write(a, got, value, mask);
         }
         if (!r || retry == BUS_RETRIES) return r;
-        note_retry(a, reg, 1, retry + 1);
+        note_retry(a, reg, 1, verify, retry + 1);
         sleep_us(a, BUS_RETRY_US);
     }
 }
@@ -409,6 +410,7 @@ static int soft_reset(Fs19xx *a)
 {
     for (unsigned i = 0; i < 5; ++i) {
         uint16_t v;
+        if (i) ++a->retries;
         const uint32_t errors = a->bus_errors;
         const int request = send_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_I2CR);
         if (request == FS19XX_BUS_INCOMPLETE) {sleep_us(a, 15000); continue;}
@@ -553,8 +555,8 @@ int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
 
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted)
 {
-    if (a->state != Fs19xxReady) return Fs19xxErrState;
     a->restarted = 0;
+    if (a->state != Fs19xxReady) return Fs19xxErrState;
     if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
     int r;
     unsigned retry = 0;
@@ -649,7 +651,7 @@ static int configure_again(Fs19xx *a)
  * budget (the first try, then at most BUS_RETRIES more, BUS_RETRY_US apart, every try counted), and a budget spent is not the verdict at
  * once: the amplifier comes up again on its reset line, is probed and configured once more (configure_again: the second and last
  * configure attempt), then the six registers are read again the same way. Still not answering, the amplifier is Failed, nothing can
- * start it, and level 5 holds all four in reset as before. Any other status read (the level-6 poll, the live path, a read after a
+ * start it until the group brings that slot up again. Any other status read (the level-6 poll, the live path, a read after a
  * start) is one transfer per register, as it was. The window (unchecked) closes with this read whatever it found: no third attempt. */
 int fs19xx_read_status(Fs19xx *a, Fs19xxStatus *s)
 {

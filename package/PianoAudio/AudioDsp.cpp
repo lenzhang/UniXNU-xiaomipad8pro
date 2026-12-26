@@ -891,9 +891,15 @@ void publishAmps()
     static uint32_t seen = ~0u;
     const AudioAmps &g = gSession.amps;
     const uint32_t word = g.configured | g.fault << 4 | (g.losses + g.recoveries) << 8;
-    static uint32_t starts, failed, retries;
+    static uint32_t starts, failed, retries, published;
     const uint32_t count = audio_amps_retries(&g);
-    if (word == seen && starts == g.starts && failed == g.failed_starts && retries == count) return;
+    // All these counts are cumulative. Include successful retries and failed
+    // probes even when neither the usable mask nor the group totals change.
+    uint32_t changes = 0;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        changes += g.slot_tries[s] + g.slot_recovered[s] + g.slot_failed[s] + g.old_mismatches[s] + g.amp[s].mismatches;
+    if (word == seen && starts == g.starts && failed == g.failed_starts && retries == count && published == changes) return;
+    published = changes;
     starts = g.starts;
     failed = g.failed_starts;
     retries = count;

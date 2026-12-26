@@ -41,6 +41,7 @@ struct Model {
   uint8_t shift, reg;
   uint16_t value;
   unsigned transfers, starts, stops, bad, falseEdges;
+  unsigned releaseAfter, clocks, nackByte;
   uint64_t transferNs, longest;
 } m;
 
@@ -61,6 +62,7 @@ void clockUp()
     keep(m.min.low, m.now - m.sclDownAt);
     keep(m.min.setup, m.now - m.sdaAt);
   }
+  if (!m.active && m.releaseAfter && ++m.clocks == m.releaseAfter) m.releaseAfter = 0;
   if (!m.active) return;
   if (m.bits < 8) m.shift = uint8_t(m.shift << 1 | (level(m.sda) ? 1 : 0));
   else if (m.reading && m.addressed && !m.acking && level(m.sda)) m.active = false;   // the master's last byte
@@ -82,6 +84,7 @@ void clockDown()
       m.reading = m.shift & 1;
       m.bytes = 0;
     } else {
+      if (m.nackByte == unsigned(m.bytes + 1)) {m.active = false; return;}
       if (!m.bytes) m.reg = m.shift;
       else m.value = uint16_t(m.value << 8 | m.shift);
       if (++m.bytes == 3) m.amp[m.slot].reg[m.reg] = m.value;
@@ -147,7 +150,7 @@ void scl(void *, bool release)
   }
   drive(m.scl, m.scl.master, release);
 }
-bool readSda(void *) { m.now += kRead; return level(m.sda); }
+bool readSda(void *) { m.now += kRead; return !m.releaseAfter && level(m.sda); }
 bool readScl(void *)
 {
   m.now += kRead;
@@ -280,11 +283,35 @@ unsigned lateClock(bool old, unsigned halfUs)
   }
   return wrong;
 }
+void stuckAndNack()
+{
+  const uint8_t data[] = {FS19XX_REG_VOLCTRL, 0x80, 0xc0};
+  for (unsigned byte = 1; byte <= 3; ++byte) {
+    setup(false, pianoaudio::kI2cHalfUs, kStrongRise);
+    m.nackByte = byte;
+    CHECK(newMaster.write(m.amp[0].address, data, 3) == pianoaudio::I2c::nackData);
+    CHECK(newMaster.failedByte == byte && !m.amp[0].reg[FS19XX_REG_VOLCTRL]);
+  }
+  setup(false, pianoaudio::kI2cHalfUs, kStrongRise);
+  m.releaseAfter = 20;   // held beyond nine clocks and STOP
+  CHECK(newMaster.write(m.amp[0].address, data, 3) == pianoaudio::I2c::busBusy);
+  CHECK(m.clocks == 9);
+  m.clocks = 0;
+  m.releaseAfter = 7;
+  CHECK(newMaster.write(m.amp[0].address, data, 3) == pianoaudio::I2c::ok);
+  CHECK(m.clocks >= 7 && m.amp[0].reg[FS19XX_REG_VOLCTRL] == 0x80c0);
+  m.scl.device = false;
+  CHECK(newMaster.write(m.amp[0].address, data, 3) == pianoaudio::I2c::busBusy);
+  m.scl.device = true;
+  CHECK(newMaster.write(m.amp[0].address, data, 3) == pianoaudio::I2c::ok);
+}
+
 bool within(double v, double low, double high) { return v >= low && v <= high; }
 }  // namespace
 
 int main()
 {
+  stuckAndNack();
   fsmBytes = sfsm_build(fsm, sizeof fsm, 0);
   // Piano, 2026-12-23: 4976-5233 us for the read and six writes, 2985-3261 us for four writes, 47004-47275 us for a start.
   const Run was = live("as measured", true, 5, kWeakRise);

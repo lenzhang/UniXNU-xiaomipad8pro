@@ -1000,7 +1000,7 @@ static void amp_note(AudioLive *l)
     const unsigned usable = amps_usable(l), was = l->amp_seen;
     if (usable == was) return;
     l->amp_seen = usable;
-    char line[400];
+    char line[768];
     audio_amps_text(l->amps, line, sizeof line);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i)
         if ((usable ^ was) >> i & 1u)

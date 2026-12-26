@@ -385,8 +385,8 @@ static unsigned status_reread(AudioSession *s, unsigned slots)
 /* Every 100 ms: the amplifiers' status. Level 6: they must all stay down; level 7, once unmuted: the group check.
  * A read that is not answered, or one that shows an amplifier up that was told down, proves nothing by itself: the bit-banged bus loses
  * a transfer now and then (pad1 r5u9z 2026-12-10 02:31, 2026-12-26 13:45 and 14:09; pad2 step2 22:26, gap16 21:46), and an amplifier
- * that took a bus edge for a START answers with another register. Those slots are read again, AUDIO_AMPS_RETRIES times at most. One that
- * still does not say it is down is lost at level 6: held in reset, and the level goes on (it proves the DSP's speaker and microphone
+ * that took a bus edge for a START answers with another register. Those slots are read again, AUDIO_AMPS_RETRIES times at most. If a confirmed power mismatch persists through a
+ * verified shutdown attempt the slot is lost at level 6: held in reset, and the level goes on (it proves the DSP's speaker and microphone
  * plans, which need no amplifier). At level 7, where the tone plays, it stops the stream. */
 static void status_sample(AudioSession *s, uint32_t now)
 {
