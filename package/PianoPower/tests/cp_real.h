@@ -10,6 +10,8 @@
 #include "ChargePumpImpl.h"
 #include "ChargePumpSession.h"
 #include "ChargeMipps.h"
+#include "PianoMca.h"
+#include "ChargeContract.h"
 
 namespace cpsim {
 
@@ -54,6 +56,28 @@ struct RealController final : Controller {
   const char *name() const override {return "integrated (A+C+D)";}
   uint32_t period_ms() const override {return 100;}
   bool sleep_ready() override {return sleep_ok;}
+
+  // The GLINK thread remains runnable during a blocked I2C worker. Model
+  // a separate one-way transport delay on both reads and the pause.
+  PianoMcaOfferWatch watch{};
+  uint64_t reply_at = 0;
+  uint8_t reply[PIANO_MCA_RESPONSE_BYTES]{};
+  void transport() {
+    if (reply_at && p.now >= reply_at) {
+      if (piano_contract_u32(reply + 8) == PIANO_MCA_OP_WRITE)
+        p.set(piano_contract_u32(reply + 12), 0);
+      piano_mca_watch_receive(&watch, reply, sizeof reply);
+      reply_at = 0;
+    }
+    uint8_t req[PIANO_MCA_REQUEST_BYTES];
+    if (!piano_mca_watch_next(&watch, p.now, req)) return;
+    std::memcpy(reply, req, 16);
+    piano_contract_put32(reply + 20, piano_contract_u32(req + 16));
+    piano_contract_put32(reply + 24, p.src.apdo_min_mv);
+    piano_contract_put32(reply + 28, p.src.apdo_max_mv);
+    piano_contract_put32(reply + 32, p.apdo_ma());
+    reply_at = p.now + 60;
+  }
 
   void load_keys(const Config &c) {
     keys = {};
@@ -158,7 +182,10 @@ struct RealController final : Controller {
     sys.vbus_mv = fresh.vbus_mv; sys.pps_ack_ms = pps_ack; sys.pps_bus_ms = now > pps_ack ? now : 0;
     sys.verify_idle = fresh.verify_idle; sys.pd_authenticated = fresh.pd_authenticated;
     sys.mca_entry = sys.mca_ready && !st.mca_authority;
+    if (watch.folded) sys.mca_ready = 0;
     piano_cp_decide(&sys, &in, &st, &plan);
+    if (!plan.owns_volt) piano_mca_watch_set(&watch, 0);
+    else if (st.state == PIANO_CPS_CC && plan.out.buck_icl_ma) piano_mca_watch_set(&watch, st.req_word);
     ++decide_calls;
     if (trace && plan.state != last_state) {std::printf("    [%llu] session %s -> %s exit %s target %u\n", (unsigned long long)now, piano_cp_state_name(last_state), piano_cp_state_name(plan.state), piano_cp_exit_name(plan.exit_reason), plan.ibus_target_ma); last_state = plan.state;}
     if (trace && st.gate != last_gate) {std::printf("    [%llu] gate %s\n", (unsigned long long)now, piano_cp_gate_name(st.gate)); last_gate = st.gate;}

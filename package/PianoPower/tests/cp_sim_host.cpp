@@ -75,6 +75,7 @@ struct Run {
     while (p.now < ms) {
       if (events) events(*this, p.now);
       p.step();
+      if (real) real->transport();
       if (p.now >= next_gauge) {p.gauge_worker(); next_gauge = p.now + 1000;}
       if (p.now >= next_policy) {legacy_policy(); next_policy = p.now + 1000;}
       stalled = stall_until && p.now < stall_until;
@@ -316,6 +317,8 @@ static void plant_tests() {
 
 int main(int argc, char **argv) {
   unsigned fuzz_n = argc > 1 ? unsigned(std::atoi(argv[1])) : 10000;
+  PianoMca codec{};
+  piano_mca_init(&codec, 1, 1);  // resolve wire IDs before starting threads
   plant_tests();
   line_bus_tests();
   const auto list = scenarios();
@@ -432,7 +435,9 @@ int main(int argc, char **argv) {
   }
   // The same current oracles run on every physics step, including when the worker cannot run.
   const struct {unsigned n; const char *fault;} regressions[] = {
-    {2959, "worker stall and APDO foldback"}, {7248, "worker stall and overshoot"}, {7305, "pack B gauge loss"}
+    {2959, "worker stall and APDO foldback"}, {3215, "stall"}, {11903, "bus latency"},
+    {20808, "stall"}, {23140, "stall"}, {31461, "stall"}, {34743, "bus latency"},
+    {7248, "worker stall and overshoot"}, {7305, "pack B gauge loss"}
   };
   for (const auto &test : regressions) {
     for (const auto &x : {sens[1], sens[0], sens[2]}) {

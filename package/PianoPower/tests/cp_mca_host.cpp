@@ -904,6 +904,37 @@ struct Charger {
   }
 };
 
+void offerWatch() {
+  PianoMcaOfferWatch w{};
+  uint8_t req[PIANO_MCA_REQUEST_BYTES]{}, resp[PIANO_MCA_RESPONSE_BYTES]{};
+  auto prepare = [&]() {
+    std::memcpy(resp, req, 16);
+    piano_contract_put32(resp + 20, piano_contract_u32(req + 16));
+  };
+  const uint32_t word = (8500u / 20 << 16) | 4100u / 50;
+  piano_mca_watch_set(&w, word);
+  CHECK(piano_mca_watch_next(&w, 1, req) && piano_contract_u32(req + 12) == PIANO_MCA_PDOS);
+  prepare();
+  piano_mca_watch_set(&w, 0);
+  piano_mca_watch_set(&w, word);
+  CHECK(piano_mca_watch_next(&w, 10, req));
+  CHECK(piano_mca_watch_receive(&w, resp, sizeof resp) && !w.folded); // previous session
+  prepare();
+  std::memcpy(resp + 24, kAfter, sizeof kAfter);
+  CHECK(!piano_mca_watch_next(&w, 115, req));
+  CHECK(piano_mca_watch_receive(&w, resp, sizeof resp) && !w.folded);
+  CHECK(piano_mca_watch_next(&w, 120, req));
+  prepare();
+  piano_contract_put32(resp + 32, 1000);
+  piano_contract_put32(resp + 44, 3000);
+  CHECK(piano_mca_watch_receive(&w, resp, sizeof resp) && w.folded);
+  CHECK(piano_mca_watch_next(&w, 121, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_WRITE &&
+        piano_contract_u32(req + 12) == PIANO_MCA_ICL && !piano_contract_u32(req + 20));
+  prepare();
+  CHECK(piano_mca_watch_receive(&w, resp, sizeof resp) && w.paused);
+  CHECK(!piano_mca_watch_next(&w, 500, req));
+}
+
 void unauthenticatedPps() {
   // this charger: a pump session within 5000 mA, from its 5 V, the buck's 9 V never in between
   Charger b(kOpenPps, 3, 0x7301f464, false);
@@ -965,6 +996,7 @@ int main()
   postStartVerified();
   notificationRestartsAtAnswerBoundary();
   notificationStormStillCompletesCycles();
+  offerWatch();
   unauthenticatedPps();
   std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle notification restart and its storm cap, the unauthenticated PPS source passed");
 }

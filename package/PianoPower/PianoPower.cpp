@@ -779,6 +779,25 @@ struct CpSession {
   bool portOk = false;
 };
 CpSession *gCpSess = nullptr;
+
+// The ADSP thread never touches the charger worker's codec or the gauge
+// bus. Serialize the last send check and enqueue with a foldback pause.
+// ADSP callbacks run outside the client queue lock (PianoAdsp.cpp).
+PianoMcaOfferWatch gOffer{};
+IOLock *gOfferLock = nullptr;
+PianoAdspChannel *gOfferChannel = nullptr;
+uint32_t gWatching = 0;
+void watchOffer(PianoAdspChannel *channel, uint32_t word)
+{
+  if (!gOfferLock) return;
+  IOLockLock(gOfferLock);
+  const bool start = word && !gOffer.word;
+  piano_mca_watch_set(&gOffer, word);
+  gOfferChannel = channel;
+  __atomic_store_n(&gWatching, word != 0, __ATOMIC_RELEASE);
+  IOLockUnlock(gOfferLock);
+  if (start) piano_adsp_wake();
+}
 constexpr size_t kPumpText = 512;   // ChargePumpStatus.h's line
 
 GaugeReading readBus(GaugeBus &b, bool readTimes = false)
@@ -800,6 +819,23 @@ GaugeReading readBus(GaugeBus &b, bool readTimes = false)
 }
 
 }  // namespace
+
+extern "C" uint32_t piano_power_offer_poll(void)
+{
+  if (!__atomic_load_n(&gWatching, __ATOMIC_ACQUIRE)) return 0;
+  uint8_t packet[PIANO_MCA_REQUEST_BYTES];
+  IOLockLock(gOfferLock);
+  const uint64_t now = nowMs();
+  const uint32_t n = piano_mca_watch_next(&gOffer, now, packet);
+  if (n && piano_adsp_send(gOfferChannel, packet, n)) {
+    gOffer.pending = 0;
+    gOffer.due_ms = now + 10;
+  }
+  const uint32_t delay = !gOffer.word || gOffer.paused ? 0 :
+                         gOffer.due_ms > now ? uint32_t(gOffer.due_ms - now) : 10;
+  IOLockUnlock(gOfferLock);
+  return delay;
+}
 
 // This kext's one SPMI lock, on the shared words with its tag (PianoSpmi.h declares it: under -fapple-kext the header's `inline`
 // variable was a private copy in every translation unit, so the kext's counts would have been split between them).
@@ -1151,6 +1187,7 @@ bool PianoPower::start(IOService *provider)
   if (gArgs.level >= 2) fRing = IOMallocType(McaRing);
   fRingLock = IOSimpleLockAlloc();
   fConfigLock = IOLockAlloc();
+  gOfferLock = fConfigLock;  // never held across a policy step or a bus transaction
   if (gArgs.dpLive && !piano_usbc_dp_init()) gArgs.dpLive = false;
   if (gArgs.level >= 2) piano_usbc_arbiter_start();   // machdep.piano_usbc.*: the connector plan and the live switches
   setProperty("PianoChargeBuild", "PianoBuckContractV1");
@@ -2535,7 +2572,14 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
              piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - gMippsDoneMs);
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending();
   const uint32_t prevIcl = S.plan.out.buck_icl_ma, prevFcc = S.plan.out.buck_fcc_ma;
+  IOLockLock(gOfferLock);
+  if (gOffer.folded) y.mca_ready = 0;  // normal contract exit, including off proof
+  IOLockUnlock(gOfferLock);
   piano_cp_decide(&y, &S.drv, &S.st, &S.plan);
+  if (!S.plan.owns_volt || S.st.active_service != fMca.links || !fWasUp || y.source_loan)
+    watchOffer(nullptr, 0);
+  else if (gArgs.write && fMca.policy && fMca.external && fMca.pump && S.st.state == PIANO_CPS_CC && S.plan.out.buck_icl_ma)
+    watchOffer(fChannel, S.st.req_word);
   const PianoCpPlan &p = S.plan;
   if (p.events & PIANO_CPS_EV_START) {
     S.powerLogMs = 0;
@@ -3257,6 +3301,7 @@ void PianoPower::channelState(void *context, int up)
 {
   PianoPower *self = static_cast<PianoPower *>(context);
   __atomic_store_n(&self->fLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+  if (!up) watchOffer(nullptr, 0);
   if (!up) piano_usbc_arbiter_revoke();   // the connector plan: transport loss ends every function's epoch
   if (!up) {
     IOSimpleLockLock(self->fRingLock);
@@ -3276,6 +3321,14 @@ void PianoPower::channelState(void *context, int up)
 void PianoPower::channelReceive(void *context, const uint8_t *data, uint32_t length)
 {
   PianoPower *self = static_cast<PianoPower *>(context);
+  IOLockLock(gOfferLock);
+  const bool consumed = piano_mca_watch_receive(&gOffer, data, length);
+  const bool folded = gOffer.folded;
+  IOLockUnlock(gOfferLock);
+  if (consumed) {
+    if (folded) thread_wakeup((event_t)self);
+    return;
+  }
   IOSimpleLockLock(self->fRingLock);
   if (self->fRingCount < kRing && length <= PIANO_ADSP_MAX_MESSAGE) {
     auto &slot = self->fRing->entries[(self->fRingHead + self->fRingCount) % kRing];
@@ -3576,7 +3629,18 @@ void PianoPower::pumpMca(uint64_t now)
       if (gCpSess && gCpSess->ppsPending && fMca.sent_write &&
           fMca.sent_property == PIANO_MCA_PPS && fMca.queue[0].value == gCpSess->ppsWord)
         gCpSess->ppsAck.sequence = fMca.seq;
-      if (piano_adsp_send(fChannel, out, n)) note("mca: send queue full");
+      IOLockLock(gOfferLock);
+      const bool revoked = gOffer.folded && fMca.sent_write &&
+          (fMca.sent_property == PIANO_MCA_PPS ||
+           (fMca.sent_property == PIANO_MCA_ICL && fMca.queue[0].value));
+      const int err = revoked ? 0 : piano_adsp_send(fChannel, out, n);
+      IOLockUnlock(gOfferLock);
+      if (revoked) {
+        piano_mca_timeout(&fMca);
+        fLink.requestDecision();
+        return;
+      }
+      if (err) note("mca: send queue full");
       else if (fPolicyOn) fLink.sent(fMca);
       fRequestDue = now + (fMca.sent_write ? gArgs.writeMs : 1000);   // a write's answer may take the firmware longer than a read's
     }
@@ -3707,6 +3771,7 @@ void PianoPower::serviceMca(uint64_t now)
     fDpLinkLost = false;
     IOSimpleLockUnlock(fRingLock);
   }
+  if (!ready || dpLinkLost || (pdUp && ups != fPdUpsLinked)) watchOffer(nullptr, 0);
   if (dpLinkLost) {
     piano_mca_link(&fMca, 0);
     piano_contract_link(&fContract, 0);

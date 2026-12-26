@@ -322,6 +322,64 @@ int piano_mca_aux_take(PianoMca *m, int32_t *retcode, uint8_t *data, uint32_t *l
     return 1;
 }
 
+/* Reserve the upper half of the sequence space for the transport watch.
+ * Its answers never advance a policy cycle, clear a deadline or acknowledge
+ * an ordinary ICL write. Invalidate outstanding IDs across hand-back. */
+static uint32_t next_seq(PianoMca *m)
+{
+    m->seq = m->seq >= 0x7fffffffu ? 1u : m->seq + 1u;
+    return m->seq;
+}
+
+void piano_mca_watch_set(PianoMcaOfferWatch *w, uint32_t word)
+{
+    if (!word) {
+        w->pending = w->folded = w->paused = 0;
+        w->due_ms = 0;
+    }
+    w->word = word;
+}
+
+uint32_t piano_mca_watch_next(PianoMcaOfferWatch *w, uint64_t now, uint8_t out[PIANO_MCA_REQUEST_BYTES])
+{
+    if (!w->word || w->paused || now < w->due_ms) return 0;
+    // Normal cadence 100 ms. Allow a late reply through the next
+    // interval instead of perpetually discarding a slow transport.
+    if (w->pending && now < w->due_ms + 100) return 0;
+    w->due_ms = now + 100;
+    const uint32_t id = mca_wire(w->folded ? PIANO_MCA_ICL : PIANO_MCA_PDOS);
+    if (!id) return 0;
+    zero(out, PIANO_MCA_REQUEST_BYTES);
+    header(out, PIANO_MCA_OWNER, w->folded ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ);
+    put32(out + 12, id);
+    w->pending = w->seq = (w->seq + 1u) | 0x80000000u;
+    put32(out + 16, w->pending);
+    return PIANO_MCA_REQUEST_BYTES; /* only possible write payload is ICL = 0 */
+}
+
+int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t length)
+{
+    if (length != PIANO_MCA_RESPONSE_BYTES || le32(data) != PIANO_MCA_OWNER ||
+        le32(data + 4) != PIANO_MCA_TYPE_REQUEST || !(le32(data + 20) & 0x80000000u)) return 0;
+    if (le32(data + 20) != w->pending || le32(data + 16)) return 1;
+    w->pending = 0;
+    if (w->folded) {
+        if (le32(data + 8) == PIANO_MCA_OP_WRITE && le32(data + 12) == mca_wire(PIANO_MCA_ICL))
+            w->paused = 1;
+        return 1;
+    }
+    if (le32(data + 8) != PIANO_MCA_OP_READ || le32(data + 12) != mca_wire(PIANO_MCA_PDOS)) return 1;
+    const uint32_t mv = (w->word >> 16) * 20u, ma = (w->word & 0xffffu) * 50u;
+    for (unsigned i = 0; i < 7; ++i) {
+        const uint8_t *p = data + 24 + 12 * i;
+        const uint32_t lo = le32(p), hi = le32(p + 4), offer = le32(p + 8);
+        if (lo >= 3300 && lo < hi && hi <= 21000 && lo <= mv && hi >= mv && offer >= ma && offer <= 6350) return 1;
+    }
+    w->folded = 1;
+    w->due_ms = 0;
+    return 1;
+}
+
 uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
 {
     if (m->in_flight) return 0;
@@ -336,7 +394,7 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
         zero(out, PIANO_MCA_REQUEST_BYTES);
         header(out, PIANO_MCA_OWNER, a->write ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ);
         put32(out + 12, wire);
-        put32(out + 16, ++m->seq);
+        put32(out + 16, next_seq(m));
         if (a->write) for (unsigned i = 0; i < a->len; i++) out[20 + i] = a->data[i];
         m->sent_property = a->property;
         m->sent_opcode = a->write ? PIANO_MCA_OP_WRITE : PIANO_MCA_OP_READ;
@@ -355,7 +413,7 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
             zero(out, PIANO_MCA_REQUEST_BYTES);
             header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_WRITE);
             put32(out + 12, wire);
-            put32(out + 16, ++m->seq);
+            put32(out + 16, next_seq(m));
             if (bytes == 1) out[20] = (uint8_t)value;
             else if (bytes == 16) for (unsigned w = 0; w < 4; ++w) put32(out + 20 + 4 * w, kOtgConfig[w]);
             else put32(out + 20, value);
@@ -374,7 +432,7 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
     zero(out, PIANO_MCA_REQUEST_BYTES);
     header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_READ);
     put32(out + 12, mca_wire(kFields[m->cursor].property));
-    put32(out + 16, ++m->seq);
+    put32(out + 16, next_seq(m));
     m->sent_property = kFields[m->cursor].property;
     m->sent_opcode = PIANO_MCA_OP_READ;
     m->in_flight = 1;

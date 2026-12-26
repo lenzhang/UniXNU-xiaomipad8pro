@@ -210,6 +210,17 @@ typedef struct {
     struct PianoMcaAux *aux;
 } PianoMca;
 
+/* Parallel input protection runs on the transport thread even when gauge I/O
+ * blocks the charger worker. It may only read offers and pause the buck. */
+typedef struct {
+    uint64_t due_ms;
+    uint32_t word, seq, pending;
+    uint8_t folded, paused;
+} PianoMcaOfferWatch;
+void piano_mca_watch_set(PianoMcaOfferWatch *w, uint32_t pps_word);
+uint32_t piano_mca_watch_next(PianoMcaOfferWatch *w, uint64_t now, uint8_t out[PIANO_MCA_REQUEST_BYTES]);
+int piano_mca_watch_receive(PianoMcaOfferWatch *w, const uint8_t *data, uint32_t length);
+
 void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed);
 /* The channel came up (a started firmware is on its own defaults: everything is set again) or went down. */
 void piano_mca_link(PianoMca *m, int up);

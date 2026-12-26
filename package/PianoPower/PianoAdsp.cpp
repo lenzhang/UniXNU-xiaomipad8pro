@@ -1533,7 +1533,8 @@ void adspThread(void *, wait_result_t) {
     for (;;) {
         bool pending = gGlinkStarted && gGlink.retry_pending;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const uint32_t check = piano_power_offer_poll();
+        service(waitEvents(check ? check : pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }
 
