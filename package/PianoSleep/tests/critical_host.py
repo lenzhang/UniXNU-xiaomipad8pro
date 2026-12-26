@@ -28,11 +28,13 @@ def main():
         (work / 'worker.inc').write_text(worker)
         (work / 'request.inc').write_text(request)
         env = dict(os.environ, TMPDIR=tmp)
-        subprocess.run(['clang++', '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                        '-I', tmp, str(here / 'critical_shutdown.cpp'), '-o', str(work / 'shutdown')],
-                       env=env, check=True)
-        subprocess.run([work / 'shutdown'], env=env, check=True)
+        for name in ('critical_shutdown', 'critical_energy'):
+            exe = work / name
+            subprocess.run(['clang++', '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                            '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                            '-I', tmp, str(here / (name + '.cpp')), '-o', str(exe)],
+                           env=env, check=True)
+            subprocess.run([exe], env=env, check=True)
 
 
 if __name__ == '__main__':
