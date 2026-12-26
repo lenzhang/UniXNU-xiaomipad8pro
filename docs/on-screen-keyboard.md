@@ -23,9 +23,9 @@ does not raise it again: the menu bar does.
 over one blurred backdrop, a sign and its shifted one on the same key. A Mac needs more keys: esc, control, option, command, arrows.
 There is one command key, on the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm, in portrait 10 x 10 mm.
 
-- A letter held shows its accented forms above it; slide to one and lift. Only forms the current layout can type are there (ABC: 87
-  with the capitals and caps lock; ABC Extended has the rest), because they go out as its own keystrokes. With an input method such
-  as Pinyin a held letter is the input method's.
+- A letter held shows its accented forms above it; slide to one and lift. Only forms the current layout can type are there (ABC:
+  those of Western Europe; ABC Extended: the rest too), because they go out as its own keystrokes. With an input method such as
+  Pinyin a held letter is the input method's.
 - The space bar held is a trackpad for the text cursor: it sends arrow keys. A space is typed when its finger lifts or the next key
   goes down.
 - The Globe key is a Mac's: what it does is the user's choice in System Settings, Keyboard.
