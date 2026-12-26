@@ -24,9 +24,16 @@ struct Identity {
   bool qualifiesForGrant() const {
     return webKitFamily && kind == Kind::WebKitGpu;
   }
-  bool offersHevc(bool wide) const {
-    return !webKitFamily || (kind == Kind::WebKitGpu && wide);
-  }
+  // A WebKit process other than the entitled GPU helper stays outside.
+  bool authorized() const { return !webKitFamily || qualifiesForGrant(); }
+  // The decoder is the same for every authorized client. The decode envelope
+  // bounds the level and the picture at admission, never the codec's presence.
+  bool offersHevc(bool /* wide */) const { return authorized(); }
+  // WebKit reads VTMaxDecodeLevel as the limit of all HEVC playback, software
+  // included (WebCore HEVCUtilitiesCocoa.mm, validateHEVCParameters). It is told
+  // the core's own level, and a start above the envelope in force still declines
+  // with kVTVideoDecoderNotAvailableNowErr.
+  bool advertisesWideHevc(bool wide) const { return wide || kind == Kind::WebKitGpu; }
 };
 inline Identity identify(bool webKitFamily, bool gpuEntitled, bool platform,
                          const char *signingId, const char *team, const char *executable) {
