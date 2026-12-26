@@ -363,7 +363,6 @@ static unsigned status_reread(AudioSession *s, unsigned slots)
         s->amps.retries++;
         if (fs19xx_read_status(&s->amps.amp[i], &s->amps.status[i])) failed |= 1u << i;
     }
-    if (s->amps.io.done) s->amps.io.done(s->amps.io.owner);
     return failed;
 }
 

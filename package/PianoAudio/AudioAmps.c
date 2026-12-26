@@ -11,7 +11,6 @@ const char *audio_amp_name(unsigned slot) {return slot < AUDIO_AMPS ? kName[slot
 uint8_t audio_amp_address(unsigned slot) {return slot < AUDIO_AMPS ? kAddress[slot] : 0;}
 
 static void sleep_ms(AudioAmps *g, uint32_t ms) {if (g->io.bus->sleep_us) g->io.bus->sleep_us(g->io.bus->context, ms * 1000u);}
-static void done(AudioAmps *g) {if (g->io.done) g->io.done(g->io.owner);}
 static int reset_line(AudioAmps *g, unsigned slot, int release)
 {
     const int r = g->io.reset ? g->io.reset(g->io.owner, slot, release) : -1;
@@ -21,7 +20,10 @@ static int reset_line(AudioAmps *g, unsigned slot, int release)
 
 static void init_slot(AudioAmps *g, unsigned slot)
 {
-    g->retries += g->amp[slot].retries;   /* the core's count goes with its state */
+    /* the core's counts go with its state */
+    g->retries += g->amp[slot].retries;
+    g->old_transfers[slot] += g->amp[slot].reads + g->amp[slot].writes;
+    g->old_errors[slot] += g->amp[slot].bus_errors - g->amp[slot].expected_errors;
     fs19xx_init_amp(&g->amp[slot], g->io.bus, kAddress[slot]);
 }
 
@@ -119,7 +121,6 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
         if (wait > AUDIO_AMPS_AGAIN_MAX_MS) wait = AUDIO_AMPS_AGAIN_MAX_MS;
         g->next_ms[slot] = g->now_ms + wait;
     }
-    done(g);
     return up;
 }
 
@@ -222,7 +223,6 @@ unsigned audio_amps_probe(AudioAmps *g)
         g->probe[s] = fs19xx_probe(&g->amp[s]);
         if (!g->probe[s]) g->present |= 1u << s;
     }
-    done(g);
     return g->present;
 }
 
@@ -255,7 +255,6 @@ int audio_amps_configure(AudioAmps *g, const uint8_t *preset, uint32_t size, int
         (void)audio_amps_lose(g, s, 0);
         if (!first) first = AudioAmpsErrConfigure;
     }
-    done(g);
     return first;
 }
 
@@ -266,7 +265,6 @@ unsigned audio_amps_read(AudioAmps *g)
         if (!(g->present >> s & 1u)) {g->status[s].ok = 0; continue;}
         if (fs19xx_read_status(&g->amp[s], &g->status[s])) failed |= 1u << s;
     }
-    done(g);
     return failed;
 }
 
@@ -279,7 +277,6 @@ int audio_amps_poll(AudioAmps *g, AudioAmpsPoll *p)
         const unsigned slot = p->next / FS19XX_STATUS_FIELDS;
         const unsigned field = p->next % FS19XX_STATUS_FIELDS;
         const int r = fs19xx_read_status_field(&g->amp[slot], &p->status[slot], field);
-        done(g);
         if (r) {
             p->bus_slot = slot;
             p->bus_field = field;
@@ -319,7 +316,6 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
         if (fs19xx_start(&g->amp[s], 48000, 6144000, gain, 1)) r = AudioAmpsErrStart;
         else g->started |= 1u << s;
     }
-    done(g);
     if (r) {audio_amps_off(g); return r;}
     return AudioAmpsOk;
 }
@@ -334,6 +330,7 @@ void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain,
     g->have_first = 0;
     t->gain = fs19xx_gain_clamp(gain > cap ? cap : gain);
     t->phase = AudioAmpsStart;
+    g->starts++;
     while (!(g->configured >> t->slot & 1u)) ++t->slot;
     t->step_us = bclk_ready_us;
 }
@@ -353,13 +350,12 @@ static int slot_has_work(const AudioAmps *g, const AudioAmpsTransition *t)
 
 static void transition_end(AudioAmps *g, AudioAmpsTransition *t, int result)
 {
+    if (result && t->phase <= AudioAmpsStartFinish) g->failed_starts++;
     t->result = result;
     t->phase = AudioAmpsIdle;
-    done(g);
 }
 
-/* On to the next slot with work, through the phases that have none. The bus is given back at the end, not after each transfer: its
- * lines stay on their pull-ups while the transition is under way. */
+/* On to the next slot with work, through the phases that have none. */
 static void transition_next(AudioAmps *g, AudioAmpsTransition *t)
 {
     for (;;) {
@@ -490,7 +486,6 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
     const int r = fs19xx_write(&g->amp[slot], FS19XX_REG_VOLCTRL, (uint16_t)(gain << 8 | 0x00c0u));
-    done(g);
     if (r) return AudioAmpsErrBus;
     g->amp[slot].gain = (uint8_t)gain;
     return AudioAmpsOk;
@@ -503,7 +498,6 @@ int audio_amps_unmute(AudioAmps *g)
     for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s)
         if (fs19xx_mute(&g->amp[s], 0)) r = AudioAmpsErrBus;
     g->have_first = 0;   /* the first reading of the stream: after this */
-    done(g);
     if (r) audio_amps_off(g);
     return r;
 }
@@ -541,7 +535,6 @@ unsigned audio_amps_off(AudioAmps *g)
         if (bad >> s & 1u) (void)audio_amps_lose(g, s, 0);
     g->started = 0;
     g->have_first = 0;
-    done(g);
     return bad;
 }
 
@@ -554,7 +547,6 @@ void audio_amps_hold(AudioAmps *g)
 void audio_amps_reset(AudioAmps *g)
 {
     hold_reset(g);
-    done(g);
 }
 
 /* Text into a fixed line (the core has no libc): always terminated. */
@@ -602,4 +594,13 @@ void audio_amps_text(const AudioAmps *g, char *line, size_t size)
         put_u(&l, " at-ms ", g->lost_ms, 10);
     }
     put_u(&l, " reset-errors ", g->reset_errors, 10);
+    put_u(&l, " starts ", g->starts, 10);
+    put_u(&l, " failed ", g->failed_starts, 10);
+    put(&l, " misses/transfers");
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        static const char *const names[AUDIO_AMPS] = {" tl:", " tr:", " bl:", " br:"};
+        const Fs19xx *a = &g->amp[s];
+        put_u(&l, names[s], g->old_errors[s] + a->bus_errors - a->expected_errors, 10);
+        put_u(&l, "/", g->old_transfers[s] + a->reads + a->writes, 10);
+    }
 }

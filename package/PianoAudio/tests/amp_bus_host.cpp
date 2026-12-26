@@ -215,7 +215,7 @@ Run live(const char *name, bool old, unsigned halfUs, uint64_t rise)
   setup(old, halfUs, rise);
   Run r = {};
   AudioAmps g;
-  const AudioAmpsIo io = {nullptr, &bus, resetLine, nullptr};
+  const AudioAmpsIo io = {nullptr, &bus, resetLine};
   audio_amps_init(&g, &io);
   CHECK(audio_amps_probe(&g) == 0xf && audio_amps_configure(&g, fsm, fsmBytes, 1) == AudioAmpsOk && audio_amps_read(&g) == 0);
   uint16_t v;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-10, the kext side (AudioBoard.h): every store of these levels to the hardware is here, each one a value the
 // host-tested headers compute (AudioPins.h, SmmuStream.h, BitI2c.h, AudioVa.h), and only on the pins and registers listed below:
-//   TLMM   gpio64/65 (the amplifiers' bus, bit-banged, given back as found after each burst), gpio129/108/128/107 (the amplifiers'
+//   TLMM   gpio64/65 (the amplifiers' bus, bit-banged, on its pull-ups from before the amplifiers leave reset), gpio129/108/128/107 (the amplifiers'
 //          reset lines, driven), gpio121-124 (the TDM pins, the i2s1 function while levels 6-10 run, then given back)
 //   SMMU   the stream-match groups, S2CRs and bypass banks of the DSP's PCM streams 0x1001, 0x1081, 0x1041, 0x1061 (SmmuStream.h)
 //   DRAM   the first 128 KiB of PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h), mapped write-combined
@@ -192,9 +192,9 @@ int ampReset(void *, unsigned slot, int release)
 // ---- the bus: BitI2c on gpio64/65, open drain through the output enable (released = input with the pull-up)
 struct Bus {
   unsigned sda = kPinSda, scl = kPinSda + 1;
-  bool usable, muxed, acked, swapped;
+  bool usable, acked, swapped;
   BitI2c i2c;
-  uint32_t transfers, errors, bursts, restoreMismatches, maxUs, recoveries;
+  uint32_t transfers, errors, maxUs, recoveries;
 };
 Bus gBus;
 
@@ -213,6 +213,8 @@ void delayUs(void *, unsigned us)
   while (mach_absolute_time() - start < interval) __asm__ volatile("yield");
 }
 
+// Both lines released to the pads' pull-ups, for good: Linux applies hub_i2c0_data_clk once, before the amplifiers leave reset, and the
+// bus then idles high. The board has no pull-ups, so an unbiased line sinks low, and SDA sinking first is a START to all four amplifiers.
 void muxBus()
 {
   const unsigned pins[2] = {gBus.sda, gBus.scl};
@@ -220,28 +222,12 @@ void muxBus()
     wr32(gPin[i].page.va + 4, 0);
     wr32(gPin[i].page.va, i2cCtl(gPin[i].ctl, false));
   }
-  gBus.muxed = true;
   delayUs(nullptr, 20);   // both lines up from an unbiased pad
-}
-
-void restoreBus()
-{
-  bool same = true;
-  const unsigned pins[2] = {gBus.sda, gBus.scl};
-  for (unsigned i : pins) {
-    wr32(gPin[i].page.va + 4, gPin[i].io & 2);
-    wr32(gPin[i].page.va, gPin[i].ctl);
-    same = same && rd32(gPin[i].page.va) == gPin[i].ctl;
-  }
-  gBus.muxed = false;
-  ++gBus.bursts;
-  if (!same && gBus.restoreMismatches++ < 4) piano_audio_log("bus: a pin's CTL reads back otherwise after the restore");
 }
 
 int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, uint8_t *in, uint32_t inLen)
 {
   if (!gBus.usable) return -1;
-  if (!gBus.muxed) muxBus();
   const uint64_t start = mach_absolute_time();
   if (!readSda(nullptr) || !readScl(nullptr)) ++gBus.recoveries;   // held low: the transfer clocks the bus free first (BitI2c.h recover)
   const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
@@ -266,11 +252,6 @@ void busSleep(void *, uint32_t us)
 {
   if (us >= 1000) IOSleep(us / 1000);
   if (us % 1000) IODelay(us % 1000);
-}
-
-void busDone(void *)
-{
-  if (gBus.muxed) restoreBus();
 }
 
 int busSwap(void *)
@@ -310,11 +291,13 @@ bool busSetup()
   }
   const BoardPin &a = gPin[kPinSda], &b = gPin[kPinSda + 1];
   gBus.usable = !foreign(a.ctl) && !foreign(b.ctl);
+  if (gBus.usable) muxBus();
   gBus.i2c.configure({nullptr, lineSda, lineScl, readSda, readScl, delayUs}, gArgs.i2cHalfUs, 2000);
-  piano_audio_log("bus: gpio64 CTL %08x IO %08x, gpio65 CTL %08x IO %08x as found: %s%s", a.ctl, a.io, b.ctl, b.io,
-                  gBus.usable ? "software I2C, the pins given back after each burst (counter-timed edges)"
-                              : "NOT used: a pin is routed to the other TLMM (eGPIO)",
-                  gBus.usable && !(a.io & b.io & 1) ? " (a line reads low: the first transfer's recovery clocks free a held SDA)" : "");
+  if (gBus.usable)
+    piano_audio_log("bus: gpio64 CTL %08x IO %08x, gpio65 CTL %08x IO %08x as found; now CTL %08x / %08x, software I2C, idle on the pads' "
+                    "pull-ups: SDA %u SCL %u", a.ctl, a.io, b.ctl, b.io, rd32(a.page.va), rd32(b.page.va), readSda(nullptr), readScl(nullptr));
+  else
+    piano_audio_log("bus: gpio64 CTL %08x, gpio65 CTL %08x as found: NOT used: a pin is routed to the other TLMM (eGPIO)", a.ctl, b.ctl);
   return gBus.usable;
 }
 
@@ -1012,7 +995,7 @@ void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
   ops.lpass_read = lpassRead;
   if (args.level >= 5) {
     if (busSetup()) {
-      ops.amps = AudioAmpsIo{nullptr, &kBus, ampReset, busDone};
+      ops.amps = AudioAmpsIo{nullptr, &kBus, ampReset};
       ops.bus_swap = busSwap;
     }
     presetLoad(ops);
@@ -1044,7 +1027,6 @@ void boardTeardown(bool dmaUncertain)
   gVaOn = false;
   vaUnmap();
   gMicPath = AUDIO_MIC_PATH_INIT;   // a capture that never stopped leaves nothing latched behind
-  if (gBus.muxed) restoreBus();
   if (gTdmOn) tdmPins(nullptr, 0);
   if (gDma.va && !dmaUncertain) {
     volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(gDma.va);

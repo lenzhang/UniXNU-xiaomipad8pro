@@ -387,7 +387,7 @@ static const AudioSession *run(const struct Scenario *sc, void (*setup)(AudioSes
     ops.log = log_line;
     ops.send = dsp_send;
     ops.lpass_read = lpass_read;
-    ops.amps = (AudioAmpsIo){0, &bus, reset_line, 0};
+    ops.amps = (AudioAmpsIo){0, &bus, reset_line};
     ops.preset = preset; ops.preset_bytes = preset_bytes;
     ops.tdm_pins = tdm_pins;
     ops.smmu = smmu;

@@ -8,7 +8,7 @@
 //   the reset lines (level 5): GPIO, output enabled, the value written first (no glitch); an eGPIO-capable pin (gpio107/108, the
 //     right-hand pair) is claimed for this TLMM as Linux claims it when it muxes the pin (the eGPIO enable bit set).
 //   the bus (level 5): bit-banged on gpio64/65 as PianoBacklight drives its hub bus: GPIO with the 2.2 kOhm pull-up, a low is the output
-//     enabled with the value 0, a high is released to the pull-up; given back as found after each burst (an amplifier transition is one).
+//     enabled with the value 0, a high is released to the pull-up; the pins stay so, idle high, as the DT's default state leaves them.
 // Why bit-banged and not the hub's GENI engine: the engine needs its GCC clocks (the hub's "se", "core" and the wrapper's "s-ahb")
 // and two interconnect votes ("qup-core", "qup-config": RPMh bandwidth votes) that no native driver sets up; PianoAudio touches
 // neither GCC nor RPMh. Software I2C needs only the two TLMM pins, and moves the 4348-byte preset in well under 2 s.

@@ -185,6 +185,7 @@ int fs19xx_probe(Fs19xx *a)
 {
     uint16_t id = 0, rev = 0;
     if (poll_register(a, FS19XX_REG_DEVID, &id)) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrTimeout;}
+    a->expected_errors = a->bus_errors;
     a->devid = id;
     if (id >> 8 != FS19XX_DEVID_FAMILY) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrId;}
     if (poll_register(a, FS19XX_REG_REVID, &rev)) {a->state = Fs19xxAbsent; return Fs19xxErrBus;}
@@ -341,8 +342,10 @@ static int soft_reset(Fs19xx *a)
 {
     for (unsigned i = 0; i < 5; ++i) {
         uint16_t v;
+        const uint32_t errors = a->bus_errors;
         (void)fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_I2CR);   /* not acknowledged: its result means nothing */
         (void)fs19xx_read(a, FS19XX_REG_PWRCTRL, &v);
+        a->expected_errors += a->bus_errors - errors;
         sleep_us(a, 15000);
         if (fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN) || fs19xx_read(a, FS19XX_REG_CHIPINI, &v)) continue;
         if (v == 0x0003u || v == 0x0300u) return Fs19xxOk;

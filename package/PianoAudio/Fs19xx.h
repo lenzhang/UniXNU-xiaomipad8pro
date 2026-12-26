@@ -117,6 +117,7 @@ typedef struct {
     uint8_t gain;                 /* what fs19xx_start wrote (capped) */
     int muted;
     uint32_t reads, writes, bus_errors;
+    uint32_t expected_errors;     /* of bus_errors: a chip in its soft reset, or not up yet after its reset line */
     uint32_t filtered;            /* preset writes the safety filter changed */
     uint32_t skipped;             /* preset units of an unknown kind */
     uint32_t waits_missed;        /* preset waits whose condition never came */

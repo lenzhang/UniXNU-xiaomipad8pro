@@ -18,7 +18,7 @@ struct Event {char kind; uint8_t slot, reg; uint16_t value; uint64_t at;};   // 
 static struct {
     struct Amp amp[4];
     struct Event ev[8192];
-    unsigned events, dones, notes, long_notes;   // notes: the owner's retry lines; long_notes: 200 bytes or more
+    unsigned events, notes, long_notes;   // notes: the owner's retry lines; long_notes: 200 bytes or more
     uint64_t now_us;
     int fail_after;   // transfers after this many fail (-1 none)
     int fail_once;
@@ -84,8 +84,7 @@ static int line(void *ctx, uint8_t address, int release) {(void)ctx; const int s
 static void note(void *ctx, const char *text) {(void)ctx; m.notes++; m.long_notes += strlen(text) >= 200;}
 static const Fs19xxBus bus = {0, transfer, sleep_us, line, note};
 static uint64_t clock_us(void *ctx) {(void)ctx; return m.now_us;}
-static void done(void *owner) {(void)owner; m.dones++;}
-static const AudioAmpsIo io = {0, &bus, reset, done};
+static const AudioAmpsIo io = {0, &bus, reset};
 
 static void model(void)
 {
@@ -150,10 +149,10 @@ static void live_transition(const uint8_t *fsm, unsigned bytes)
     AudioAmpsTransition t;
     live_group(&g, fsm, bytes);
     const uint64_t bclk = m.now_us;
-    const unsigned first = m.events, dones = m.dones;
+    const unsigned first = m.events;
     audio_amps_begin_start(&g, &t, 243, 243, bclk + AUDIO_AMPS_BCLK_SETTLE_US);
     CHECK(drive_transition(&g, &t) == 48 && t.transfers == 48);
-    CHECK(!t.result && g.started == 0xf && m.dones == dones + 1);   // the bus given back once, at the end
+    CHECK(!t.result && g.started == 0xf);
     CHECK(m.now_us - bclk == 5000 + 40 * 740 + 10001 + 2 * 740);    // the tablet's 47 ms at 740 us a transfer: the bus has to be faster
     CHECK(t.min_settle_us >= FS19XX_START_WAIT_US);
     unsigned at = first;
@@ -407,7 +406,7 @@ int main(void)
     // the reset sequence: all four held low, 10 ms, all four released, 5 ms, then the probes
     model();
     audio_amps_init(&g, &io);
-    CHECK(audio_amps_probe(&g) == 0xf && g.released && m.dones == 1);
+    CHECK(audio_amps_probe(&g) == 0xf && g.released);
     for (int i = 0; i < 4; ++i) CHECK(m.ev[i].kind == 'R' && m.ev[i].slot == i && m.ev[i].value == 0 && m.ev[i].at == 0);
     for (int i = 4; i < 8; ++i) CHECK(m.ev[i].kind == 'R' && m.ev[i].value == 1 && m.ev[i].at == 10000);
     CHECK(g.amp[0].devid == FS19XX_DEVID && g.amp[3].state == Fs19xxIdentified);

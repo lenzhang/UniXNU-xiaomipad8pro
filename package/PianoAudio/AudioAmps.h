@@ -49,8 +49,6 @@ typedef struct {
     /* The reset line of the amplifier in this slot (active low): release 1 drives it high (out of shutdown), 0 low (held in
      * shutdown). 0, or an error. */
     int (*reset)(void *owner, unsigned slot, int release);
-    /* A burst of bus traffic is over (the owner may give the pins back); may be null. */
-    void (*done)(void *owner);
 } AudioAmpsIo;
 
 typedef struct {
@@ -72,6 +70,8 @@ typedef struct {
     unsigned reset_errors, off_errors;
     uint32_t now_ms;                        /* the owner's clock, set before it calls (losses and recovery times) */
     uint32_t retries, losses, attempts, recoveries;   /* this boot; audio_amps_retries adds the core's own */
+    uint32_t starts, failed_starts;         /* the live path's power-ups; those that lost an amplifier */
+    uint32_t old_transfers[AUDIO_AMPS], old_errors[AUDIO_AMPS];   /* the core's counts before each amplifier was last brought up */
     uint32_t lost_ms;                       /* the last loss */
     int lost_slot;                          /* its slot, -1: none this boot */
     uint32_t next_ms[AUDIO_AMPS], tried_ms[AUDIO_AMPS], up_ms[AUDIO_AMPS];
@@ -101,7 +101,7 @@ int audio_amps_configure(AudioAmps *g, const uint8_t *preset, uint32_t size, int
 /* The status of the amplifiers that are present (into g->status). Returns the slots whose reads failed. The first read after audio_amps_configure is the read-back (Fs19xx.h fs19xx_read_status): an amplifier
  * that stays silent is brought up again on its reset line (the bus's reset_line: the owner's GPIO) and read once more. */
 unsigned audio_amps_read(AudioAmps *g);
-/* Private snapshot of the started amplifiers (of `only`, when not 0), one transaction per call (pins returned each time). 0: more,
+/* Private snapshot of the started amplifiers (of `only`, when not 0), one transaction per call. 0: more,
  * 1: complete and published, AUDIO_AMPS_POLL_BUS: a read failed on the bus (transport only: NACK, line held low, stretch
  * timeout); nothing advanced or published, bus_slot/bus_field name it and the next call reads the same field again. Zero before
  * starting/restarting. */
