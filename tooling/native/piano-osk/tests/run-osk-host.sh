@@ -79,13 +79,16 @@ fault 'a stylus taken for a keyboard' OskPolicy.h 'primaryUsagePage == OSK_HID_P
 fault "the tablet's own keyboards taken for external ones" OskPolicy.h 'return !builtIn &&' 'return'
 fault 'the touch keyboard stays beside a physical one' OskPolicy.h 'return OSK_STOP;' 'return OSK_NO_STEP;'
 fault 'started before the old process has ended' OskPolicy.h 'if (*touch == OSK_TOUCH_THERE) *touch = OSK_TOUCH_FAILED;' '*touch = *touch == OSK_TOUCH_STOPPING ? OSK_TOUCH_ABSENT : OSK_TOUCH_FAILED;'
-fault 'closed on the lock screen it does not come back' OskPolicy.h 'return wanted == OSK_ON ? !enabled' 'return wanted == OSK_ON ? !enabled && changed'
+fault 'closed on the lock screen it does not come back' OskPolicy.h 'else if (wanted == OSK_ON || wanted' 'else if (wanted'
 fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q);
     h->kind = holds' 'h->kind = holds'
 fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'
 fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 0}}' '{{kTouchSpace, 0}}'
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'
+fault 'a refused switch taken for done' piano-osk.m 'return applied;' 'return true;'
+fault 'the tries do not end' piano-osk.m '? 0 : gTries - 1' '? 0 : gTries'
+fault 'the tries go on after the switch took' piano-osk.m 'gTries = fitSystemKeyboard("again") ? 0 : gTries - 1;' 'fitSystemKeyboard("again"); --gTries;'
 fault 'touches taken while the lock screen comes' TouchKeyboard.m 'keys.deaf = YES;' ''
 fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'keys.deaf = YES;
     [self takeAway];' 'keys.deaf = YES; [self letGo]; [self settleAfter:0];'

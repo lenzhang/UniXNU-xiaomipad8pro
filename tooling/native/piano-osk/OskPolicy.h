@@ -86,12 +86,19 @@ static inline void osk_touch_exited(enum OskTouch *touch) {
     else if (*touch == OSK_TOUCH_STARTING) *touch = OSK_TOUCH_FAILED;
 }
 
-// Whether the system's keyboard has to be switched. Where it is the only way to type it comes back whenever it is closed;
-// otherwise it is closed once and is then the user's to open. LAST is what was wanted before.
-static inline bool osk_switches(enum OskState *last, enum OskState wanted, bool enabled) {
-    const bool changed = wanted != *last;
-    *last = wanted;
-    return wanted == OSK_ON ? !enabled : wanted == OSK_OFF && enabled && changed;
+// The system's keyboard: what was wanted of it last, and whether that has been seen since.
+typedef struct {
+    enum OskState wanted;
+    bool applied;
+} OskSystem;
+
+// With what is wanted now and the switch as it reads, before a write and after it: false, it has to be written (again). Where it is
+// the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the user's to open.
+static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool enabled) {
+    if (wanted == OSK_LEAVE || enabled == (wanted == OSK_ON)) system->applied = true;
+    else if (wanted == OSK_ON || wanted != system->wanted) system->applied = false;
+    system->wanted = wanted;
+    return system->applied;
 }
 
 #ifdef __cplusplus

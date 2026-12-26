@@ -10,6 +10,7 @@
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
+//   - After a write of the system keyboard's switch that did not take, a few tries 2 s apart (tryAgain); none once it has
 //
 // It writes the system keyboard's own switch and its own input source, and no other setting; it holds no power assertion.
 //
@@ -82,7 +83,11 @@ static os_log_t gLog;
 static bool gStderr = false;
 static bool gRunning = false;
 static UaBackend gUa;
-static enum OskState gSystemWanted = OSK_LEAVE;
+static OskSystem gSystem = {OSK_LEAVE, true};
+// A write of its switch that did not take: tried again so many times, so far apart, and then with the next event.
+enum { kTries = 4, kTryAfter = 2 };
+static int gTries = 0;         // left
+static bool gTryDue = false;   // a try is on its way, never two
 
 static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
@@ -367,10 +372,37 @@ static bool dwellEnabled(void) {
 }
 
 // Universal Access writes the keyboard's switch and, from the second argument, the user's setting for clicking by resting the
-// pointer: it gets the value that is there. The other two start or stop Assistive Control for the two.
+// pointer: it gets the value that is there. The other two start or stop Assistive Control for the two. It returns nothing: the
+// switch is read afterwards, from the preferences' server and not from what this process remembers.
 static void setSystemKeyboard(bool on) {
     CFPreferencesAppSynchronize(UA_DOMAIN);
     gUa.setEnabled(on, dwellEnabled(), true, true);
+    CFPreferencesAppSynchronize(UA_DOMAIN);
+}
+
+// True: the system's keyboard is as the rules want it.
+static bool fitSystemKeyboard(const char *trigger) {
+    const OskFacts now = facts();
+    const enum OskState wanted = osk_target(now).system;
+    const bool before = gUa.isEnabled();
+    if (osk_applied(&gSystem, wanted, before)) return true;
+    setSystemKeyboard(wanted == OSK_ON);
+    const bool after = gUa.isEnabled(), applied = osk_applied(&gSystem, wanted, after);
+    note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d%s", trigger, now.keyboard,
+         now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(wanted), before, after, applied ? "" : ", not applied");
+    return applied;
+}
+
+static void tryAgain(void) {
+    if (!gTries || gTryDue) return;
+    gTryDue = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kTryAfter * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        gTryDue = false;
+        if (!gTries) return;
+        CFPreferencesAppSynchronize(UA_DOMAIN);
+        gTries = fitSystemKeyboard("again") ? 0 : gTries - 1;
+        tryAgain();
+    });
 }
 
 static void reconcile(const char *trigger) {
@@ -383,13 +415,8 @@ static void reconcile(const char *trigger) {
         case OSK_NO_STEP: break;
     }
 
-    const OskFacts now = facts();
-    const OskTarget target = osk_target(now);
-    const bool enabled = gUa.isEnabled();
-    if (!osk_switches(&gSystemWanted, target.system, enabled)) return;
-    setSystemKeyboard(!enabled);
-    note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d", trigger, now.keyboard,
-         now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(target.system), enabled, gUa.isEnabled());
+    gTries = fitSystemKeyboard(trigger) ? 0 : kTries;
+    tryAgain();
 }
 
 // universalaccessd clears the keyboard's switch about 8 s after the login window starts, or WindowServer does again, and does not

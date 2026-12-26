@@ -30,7 +30,7 @@ static struct {
     __unsafe_unretained NSString *name;
     uid_t uid;
     bool locked, switchControl, cover, launches, dies;
-    int opened, ending, panelCalls;
+    int opened, ending, panelCalls, refuses;  // refuses: so many writes of the switch do nothing
 } world;
 static NSMutableDictionary<NSString *, id> *prefs;
 static NSMutableArray<NSString *> *writes;
@@ -60,6 +60,10 @@ static Boolean uaSwitchControl(void) { return world.switchControl; }
 static void uaSetEnabled(Boolean enabled, Boolean dwell, Boolean assistiveControl, Boolean dwellToo) {
     assert(assistiveControl && dwellToo);
     ++world.panelCalls;
+    if (world.refuses) {
+        --world.refuses;
+        return;
+    }
     setValue(CFSTR("virtualKeyboardOnOff"), enabled ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
     const bool change = [prefs[@UA "dwellEnabled"] boolValue] != dwell;
     if (change) setValue(CFSTR("dwellEnabled"), dwell ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
@@ -317,7 +321,8 @@ static void begin(uid_t uid) {
     gTouchDevice = 0;
     if (gExit) dispatch_source_cancel(gExit);
     gExit = nil;
-    gSystemWanted = OSK_LEAVE;
+    gSystem = (OskSystem){OSK_LEAVE, true};
+    gTries = 0, gTryDue = false;
     [iterator addObject:@(kCover)];
     drainCoverIterator(0, false);
     [iterator addObjectsFromArray:devices.allKeys];
@@ -486,6 +491,75 @@ static void testFailures(void) {
     assert(systemKeyboard() && !world.opened);
 }
 
+// The timers that run: each once, and what they start after that. How many there were; more than LIMIT is a fault.
+static int runLater(int limit) {
+    int count = 0;
+    for (; later.count; ++count) {
+        assert(count < limit && later.count == 1);  // never two at a time
+        dispatch_block_t next = later.firstObject;
+        [later removeAllObjects];
+        next();
+    }
+    return count;
+}
+
+// Universal Access does not take the first writes: the keyboard is there, or gone, with one of the next, and then no timer runs.
+static void testRefused(void) {
+    fresh(@"lock screen, the switch refused");
+    begin(501);
+    assert(touchKeyboard() && !later.count);
+    world.refuses = 1;
+    setLocked(true);
+    assert(!systemKeyboard() && later.count == 1);
+    assert(runLater(1) == 1 && systemKeyboard());
+    // The same on the way off.
+    world.refuses = 2;
+    setLocked(false), pump(0.1);
+    assert(systemKeyboard() && touchKeyboard());
+    assert(runLater(2) == 2 && !systemKeyboard());
+    // Then the user's to open.
+    prefs[@UA "virtualKeyboardOnOff"] = @YES;
+    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
+    assert(systemKeyboard() && !later.count);
+    prefs[@UA "virtualKeyboardOnOff"] = @NO;
+
+    // Never taken: the tries end, and the next event brings new ones.
+    world.refuses = 1000;
+    setLocked(true);
+    const int calls = world.panelCalls;
+    assert(runLater(10) >= 2 && !systemKeyboard() && world.panelCalls > calls);
+    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
+    assert(!systemKeyboard() && later.count == 1);
+    world.refuses = 0;
+    assert(runLater(1) == 1 && systemKeyboard());
+    // Unlocked before the next try: the keyboard is not wanted any more, and the try writes nothing.
+    world.refuses = 1;
+    closeSystemKeyboard(true);
+    assert(!systemKeyboard() && later.count == 1);
+    setLocked(false);
+    const int before = world.panelCalls;
+    assert(runLater(1) == 1 && world.panelCalls == before && !systemKeyboard());
+    onlyOurs();
+
+    fresh(@"login window, the switch refused");
+    world.refuses = 1;
+    begin(0);
+    assert(!systemKeyboard() && later.count == 2);  // the look every 2 s, and the next try
+    dispatch_block_t again = later.firstObject;
+    [later removeObjectAtIndex:0];
+    again();
+    assert(systemKeyboard() && later.count == 1);
+    // After the looks have ended.
+    assert(runLater(15) == 15);
+    world.refuses = 1;
+    setCover(true);
+    assert(systemKeyboard() && runLater(1) == 1 && !systemKeyboard());
+    world.refuses = 1;
+    setCover(false);
+    assert(!systemKeyboard() && runLater(1) == 1 && systemKeyboard());
+    onlyOurs();
+}
+
 static void testTwoUsers(void) {
     fresh(@"two users");
     // The other user's session, with its own keyboard, stays while this one logs in.
@@ -538,6 +612,7 @@ int main(void) {
         testLoginWindow(false);
         testLoginWindow(true);
         testFailures();
+        testRefused();
         testTwoUsers();
         testOldMarks();
         puts("osk daemon PASS");

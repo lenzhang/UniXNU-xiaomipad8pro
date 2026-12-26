@@ -71,22 +71,28 @@ static void testTouchLife() {
     assert(osk_touch_step(&touch, OSK_OFF) == OSK_NO_STEP && touch == OSK_TOUCH_ABSENT);
 }
 
-// The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether it has to be switched.
+// The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether that is as it should be.
 static void testSystemKeyboard() {
-    const struct { OskState wanted; bool enabled, switches; } sequence[] = {
-        {OSK_OFF, true, true},      // at startup with a keyboard attached, still on from the last session
-        {OSK_OFF, true, false},     // the user opened it
-        {OSK_OFF, false, false},    // and closed it
-        {OSK_ON, false, true},      // the only way to type
-        {OSK_ON, true, false},
-        {OSK_ON, false, true},      // the user closed it: it comes back
-        {OSK_OFF, true, true},      // the touch keyboard or a real one is there
-        {OSK_LEAVE, false, false},  // Switch Control is on
-        {OSK_LEAVE, true, false},
-        {OSK_ON, false, true},
+    const struct { OskState wanted; bool enabled, applied; } sequence[] = {
+        {OSK_OFF, true, false},    // at startup with a keyboard attached, still on from the last session
+        {OSK_OFF, true, false},    // the write did not take
+        {OSK_OFF, false, true},    // it did
+        {OSK_OFF, true, true},     // the user opened it
+        {OSK_OFF, false, true},    // and closed it
+        {OSK_ON, false, false},    // the only way to type
+        {OSK_ON, false, false},    // the write did not take
+        {OSK_ON, true, true},
+        {OSK_ON, false, false},    // the user closed it: it comes back
+        {OSK_ON, true, true},
+        {OSK_OFF, true, false},    // the touch keyboard or a real one is there
+        {OSK_LEAVE, true, true},   // Switch Control is on
+        {OSK_LEAVE, false, true},
+        {OSK_ON, false, false},
+        {OSK_OFF, false, true},    // no longer wanted before it was there
+        {OSK_ON, false, false},
     };
-    OskState last = OSK_LEAVE;
-    for (const auto &step : sequence) assert(osk_switches(&last, step.wanted, step.enabled) == step.switches);
+    OskSystem system = {OSK_LEAVE, true};
+    for (const auto &step : sequence) assert(osk_applied(&system, step.wanted, step.enabled) == step.applied);
 }
 
 static void testFocus() {
