@@ -6,6 +6,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <fcntl.h>
 #include <math.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -137,20 +138,45 @@ static int sampling_is(CFTypeRef list, const char *key, const char *want)
     return seen == 6;
 }
 
-static int pads_and_steps(CFDictionaryRef p, Unit *x)
+// A present geometry attribute is data. Never silently use a default for an
+// unrepresentable CFNumber, or truncate a wide integer before checking it.
+static int optional_int(CFDictionaryRef d, const char *key, long long *v)
 {
-    long long v;
-    x->sy = x->sx = 1;
-    CFTypeRef step = dget(p, "Step");
-    if (step) {
-        if (CFGetTypeID(step) != CFArrayGetTypeID() || CFArrayGetCount(step) != 2 ||
-            !CFNumberGetValue(CFArrayGetValueAtIndex(step, 0), kCFNumberIntType, &x->sy) ||
-            !CFNumberGetValue(CFArrayGetValueAtIndex(step, 1), kCFNumberIntType, &x->sx)) return -1;
+    return !dget(d, key) || dint(d, key, v);
+}
+
+static int pair(CFDictionaryRef p, const char *key, int *y, int *x)
+{
+    CFArrayRef list = dget(p, key);
+    if (!list) return 0;
+    if (CFGetTypeID(list) != CFArrayGetTypeID() || CFArrayGetCount(list) != 2) return -1;
+    for (int i = 0; i < 2; i++) {
+        CFNumberRef v = CFArrayGetValueAtIndex(list, i);
+        int *dst = i ? x : y;
+        if (CFGetTypeID(v) != CFNumberGetTypeID() || !CFNumberGetValue(v, kCFNumberIntType, dst) || *dst < 1) return -1;
     }
-    x->pt = dint(p, "PadTop", &v) ? (int)v : 0; x->pb = dint(p, "PadBot", &v) ? (int)v : 0;
-    x->pl = dint(p, "PadLeft", &v) ? (int)v : 0; x->pr = dint(p, "PadRight", &v) ? (int)v : 0;
-    if (x->sy < 1 || x->sx < 1 || x->sy > 8 || x->sx > 8 || x->pt < 0 || x->pb < 0 || x->pl < 0 || x->pr < 0 ||
-        x->pt > 15 || x->pb > 15 || x->pl > 15 || x->pr > 15) return -1;
+    return 0;
+}
+
+// Spatial coordinates are [height, width]. Window extent includes the gaps
+// between taps. Keep products wide until all loop indices fit in an int.
+static int window(CFDictionaryRef p, Unit *x, const Unit *a, long long kh, long long kw, int *dy, int *dx)
+{
+    long long pt = 0, pb = 0, pl = 0, pr = 0, kd = 1;
+    x->sy = x->sx = *dy = *dx = 1;
+    if (kh < 1 || kw < 1 || kh > INT_MAX || kw > INT_MAX ||
+        pair(p, "Step", &x->sy, &x->sx) || pair(p, "Dilation", dy, dx) ||
+        !optional_int(p, "KernelDepth", &kd) || kd != 1 ||
+        !optional_int(p, "PadTop", &pt) || !optional_int(p, "PadBot", &pb) ||
+        !optional_int(p, "PadLeft", &pl) || !optional_int(p, "PadRight", &pr) ||
+        pt < 0 || pb < 0 || pl < 0 || pr < 0 || pt > INT_MAX || pb > INT_MAX || pl > INT_MAX || pr > INT_MAX) return -1;
+    const long long h = a->h + pt + pb, w = a->w + pl + pr;
+    const long long eh = (kh - 1) * *dy + 1, ew = (kw - 1) * *dx + 1;
+    if (h > INT_MAX || w > INT_MAX || eh > h || ew > w ||
+        (h - eh) / x->sy >= kMaxDim || (w - ew) / x->sx >= kMaxDim) return -1;
+    x->kh = (int)eh; x->kw = (int)ew;
+    x->h = (int)((h - eh) / x->sy + 1); x->w = (int)((w - ew) / x->sx + 1);
+    x->pt = (int)pt; x->pb = (int)pb; x->pl = (int)pl; x->pr = (int)pr;
     return 0;
 }
 
@@ -177,25 +203,27 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         else if (dget(p, "PaddingMode") && !dstr_is(p, "PaddingMode", "Zero")) rc = fail(err, n, "padding mode");
         else if (!dint(u, "OutputChannels", &cout) || !dint(p, "KernelHeight", &kh) || !dint(p, "KernelWidth", &kw) ||
                  !dint(p, "KernelIndex", &ki) || !dint(p, "KernelOffset", &ko)) rc = fail(err, n, "Conv parameters");
+        int dy, dx;
+        if (!rc && (!optional_int(u, "NumGroups", &groups) || groups < 1 || cout < 1 || cout > kMaxDim ||
+                    a->c % groups || cout % groups || window(p, x, a, kh, kw, &dy, &dx)))
+            rc = fail(err, n, "Conv geometry");
         if (!rc) {
-            dint(u, "NumGroups", &groups);
-            if (pads_and_steps(p, x) || cout < 1 || cout > kMaxDim || kh < 1 || kh > 15 || kw < 1 || kw > 15 || groups < 1 ||
-                a->c % groups || cout % groups || a->h + x->pt + x->pb < kh || a->w + x->pl + x->pr < kw)
-                rc = fail(err, n, "Conv geometry");
-        }
-        if (!rc) {
-            x->kh = (int)kh; x->kw = (int)kw; x->groups = (int)groups; x->cin = a->c;
-            x->c = (int)cout; x->h = (a->h + x->pt + x->pb - x->kh) / x->sy + 1; x->w = (a->w + x->pl + x->pr - x->kw) / x->sx + 1;
-            int cg = a->c / x->groups;
-            long long count = cout * cg * kh * kw;
-            float *k = weights(g, ki, ko, count, dget(p, "KernelType"), err, n);
-            if (!k) rc = -1;
-            else {   // file order [cout][cg][kh][kw] -> [kh][kw][cout][cg]
-                x->kernel = malloc((size_t)count * sizeof(float));
-                if (!x->kernel) rc = fail(err, n, "out of memory");
-                else for (long long o = 0; o < cout; o++) for (int i = 0; i < cg; i++) for (int r = 0; r < kh; r++) for (int s = 0; s < kw; s++)
-                    x->kernel[((r * kw + s) * cout + o) * cg + i] = k[((o * cg + i) * kh + r) * kw + s];
-                free(k);
+            x->groups = (int)groups; x->cin = a->c; x->c = (int)cout;
+            const int cg = a->c / x->groups;
+            const long long channels = cout * cg;
+            // The two executors share dense kernels. Materialize dilation once
+            // while transposing file [out,in,y,x] to [y,x,out,in].
+            if ((long long)x->kh * x->kw > kMaxElems / channels) rc = fail(err, n, "Conv kernel size");
+            else {
+                float *k = weights(g, ki, ko, channels * kh * kw, dget(p, "KernelType"), err, n);
+                if (!k) rc = -1;
+                else {
+                    x->kernel = calloc((size_t)channels * x->kh * x->kw, sizeof(float));
+                    if (!x->kernel) rc = fail(err, n, "out of memory");
+                    else for (long long i = 0; i < channels; i++) for (int r = 0; r < kh; r++) for (int s = 0; s < kw; s++)
+                        x->kernel[((long long)r * dy * x->kw + (long long)s * dx) * channels + i] = k[(i * kh + r) * kw + s];
+                    free(k);
+                }
             }
         }
     } else if (type && !strcmp(type, "GOC") && nb == 1) {
@@ -272,11 +300,12 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         long long kh = 0, kw = 0;
         x->kind = kPool; x->sub = !strcmp(sub, "Avg") ? kAvg : kPoolMax;
         if (dget(p, "PaddingMode") && !dstr_is(p, "PaddingMode", "Zero")) rc = fail(err, n, "padding mode");
-        else if (!dint(p, "KernelHeight", &kh) || !dint(p, "KernelWidth", &kw) || pads_and_steps(p, x) || kh < 1 || kw < 1 || kh > 64 || kw > 64 ||
-                 a->h + x->pt + x->pb < kh || a->w + x->pl + x->pr < kw) rc = fail(err, n, "Pooling geometry");
+        int dy, dx;
+        if (!rc && (!dint(p, "KernelHeight", &kh) || !dint(p, "KernelWidth", &kw) ||
+                    window(p, x, a, kh, kw, &dy, &dx) || (kh > 1 && dy != 1) || (kw > 1 && dx != 1) ||
+                    kh * kw > INT_MAX)) rc = fail(err, n, "Pooling geometry");
         x->exclude_pad = dget(p, "AverageCountExcludePadding") == kCFBooleanTrue;
-        x->kh = (int)kh; x->kw = (int)kw; x->c = a->c;
-        if (!rc) { x->h = (a->h + x->pt + x->pb - x->kh) / x->sy + 1; x->w = (a->w + x->pl + x->pr - x->kw) / x->sx + 1; }
+        x->c = a->c;
     } else if (type && !strcmp(type, "Resize") && nb == 1) {
         CFTypeRef fy = dget(p, "ScaleFactorY"), fx = dget(p, "ScaleFactorX");
         x->kind = kResize;
@@ -358,9 +387,11 @@ static int build_constant(AGGraph *g, Unit *x, CFDictionaryRef d, char *err, siz
     const long long item = t && !strcmp(t, "Float16") ? 2 : t && !strcmp(t, "Float32") ? 4 : 0;
     free(t);
     if (!item) return fail(err, n, "type");
-    if (!dint(d, "ConstantRowStride", &row)) row = w * item;
-    if (!dint(d, "ConstantPlaneStride", &plane)) plane = h * row;
-    if (row < w * item || plane < h * row || row > ((long long)1 << 32) || plane > ((long long)1 << 40) || off < 0) return fail(err, n, "strides");
+    row = w * item;
+    if (!optional_int(d, "ConstantRowStride", &row) || row < w * item || row > (1LL << 32)) return fail(err, n, "strides");
+    plane = h * row;
+    if (!optional_int(d, "ConstantPlaneStride", &plane) || plane < h * row || plane > (1LL << 40) ||
+        off < 0 || off > LLONG_MAX - (c - 1) * plane - (h - 1) * row) return fail(err, n, "strides");
     x->c = (int)c; x->h = (int)h; x->w = (int)w;
     x->data = malloc((size_t)(c * h * w) * sizeof(float));
     if (!x->data) return fail(err, n, "out of memory");

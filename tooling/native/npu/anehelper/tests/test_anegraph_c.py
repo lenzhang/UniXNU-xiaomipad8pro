@@ -114,6 +114,33 @@ class CExecutor(unittest.TestCase):
                 self.close(outs[0], [sum(v * x[y*w + j + i*dx] for i, v in enumerate(k))
                                      for y in range(2) for j in range(w - (width-1)*dx)])
 
+    def test_wide_windows_and_steps(self):
+        net = Net(1, 1, 65)
+        net.add("avg", unit("Pooling", "x", {"KernelWidth": 65, "KernelHeight": 1, "Type": "Avg"}), out=True)
+        p = self.conv_params(net, [1], 1, 1)
+        p.update(Step=[1, 16], PadLeft=16, PadRight=16)
+        net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
+        r, outs = self.run_graph(net, list(range(1, 66)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(outs, [[33.], [0., 1., 17., 33., 49., 65., 0.]])
+
+    def test_geometry_is_data(self):
+        for bad in ({"Step": ["2", 1]}, {"PadLeft": 1 << 32}, {"Dilation": [0, 1]},
+                    {"Dilation": [1, 1 << 40]}, {"Dilation": [2]}, {"KernelDepth": 2},
+                    {"KernelHeight": (1 << 63) - 1}, {"KernelWidth": 1 << 31}):
+            with self.subTest(bad=bad):
+                net = Net(1, 2, 2)
+                p = self.conv_params(net, [1, 1], 1, 2)
+                p.update(bad, Comment="a window")
+                net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
+                self.refused(net, "Conv geometry")
+        for key in ("ConstantByteOffset", "ConstantRowStride", "ConstantPlaneStride"):
+            net = Net(1, 2, 2)
+            net.constant("k", [1.] * 4, 1, 2, 2)
+            net.net["k"][key] = (1 << 63) - 1
+            net.add("s", unit("ScaledElementWise", ["x", "k"], {"Type": "Add"}), out=True)
+            self.refused(net, "constant k")
+
     def test_batch_depth_planes(self):
         for batch, depth in ((2, 1), (1, 3), (2, 3)):
             with self.subTest(batch=batch, depth=depth):
