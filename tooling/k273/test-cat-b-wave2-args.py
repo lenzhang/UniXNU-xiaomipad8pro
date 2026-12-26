@@ -269,7 +269,7 @@ class CatBWave2Args(unittest.TestCase):
 
     def test_sleep_lid_pins(self):
         for need in ('piano-sleep=1', 'piano-sleep-max=0', 'piano-sleep-poll=100', 'piano-sleep-cancel=1',
-                     'piano-sleep-wake=19', 'piano-policy-lid=1', 'piano-policy-lid-arm=1',
+                     'piano-sleep-wake=23', 'piano-policy-lid=1', 'piano-policy-lid-arm=1',
                      'piano-policy-lid-sleep-ac=1', 'piano-keyboard-hall-active-low=1', 'piano-llcc-island=4'):
             key, _, value = need.partition('=')
             self.assertEqual(self.names.get(key), [value],
