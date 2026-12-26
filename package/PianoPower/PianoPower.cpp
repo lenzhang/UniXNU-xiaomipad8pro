@@ -2489,7 +2489,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   S.nextMs = now + (idle && !p.handback ? 1000u : 100u);
 }
 
-// The codec answered a write: the session's own PPS word or QC pulse is taken (or refused).
+// The codec answered a write: the session's own PPS word is taken (or refused).
 bool PianoPower::cpAnswered(uint64_t now)
 {
   if (!gCpSess) return false;

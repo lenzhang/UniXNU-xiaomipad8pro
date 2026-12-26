@@ -93,7 +93,8 @@ struct Bench {
     link.configure(mca, options);
     CHECK(!link.healthRefused && !link.cfg.qc3);
     CHECK(!piano_mca_write_allowed_for(&mca, PIANO_MCA_QC_PULSE, 0x20, 4));
-    CHECK(!piano_mca_write_allowed_for(&mca, PIANO_MCA_PPS, piano_charge_pps_word(9000, 3050), 4));
+    // above the buck's own 3000 mA only the pump's row lets a PPS word pass
+    CHECK(piano_mca_write_allowed_for(&mca, PIANO_MCA_PPS, piano_charge_pps_word(9000, 3050), 4) == pump);
 
     board.version = PIANO_BOARD_TEMPS_VERSION;
     board.valid = 15;
