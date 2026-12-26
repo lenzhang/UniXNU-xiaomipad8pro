@@ -205,6 +205,42 @@ BankRegs readBank(Io &io, uint32_t cb)
   return r;
 }
 
+// From sm8750.dtsi: MDSS has the SID 0x800 match with mask 0x2.
+// Accept separate entries only if both SIDs resolve unambiguously to the
+// same translating bank that primary B1b will use.
+struct MdssRoutes {
+  struct Entry {
+    unsigned group;
+    uint32_t smr, s2cr;
+  } stream[2]{};
+  unsigned groups = 0;
+  bool valid = false;
+};
+inline MdssRoutes mdssRoutes(const SmmuSurvey &survey)
+{
+  MdssRoutes routes;
+  if (survey.error || survey.more) return {};
+  int bank = -1;
+  const uint16_t streams[] = {kStreamDpu, uint16_t(kStreamDpu | 2u)};
+  for (unsigned i = 0; i < 2; ++i) {
+    const SmmuEntry *entry = nullptr;
+    for (unsigned j = 0; j < survey.count; ++j) {
+      const auto &candidate = survey.found[j];
+      if (!smrCovers(candidate.smr, streams[i])) continue;
+      if (entry) return {};
+      entry = &candidate;
+    }
+    if (!entry || !entry->bank.read || ((entry->s2cr >> 16) & 3u)) return {};
+    const int index = entry->s2cr & 0xffu;
+    if (bank >= 0 && bank != index) return {};
+    bank = index;
+    routes.stream[i] = {entry->group, entry->smr, entry->s2cr};
+  }
+  routes.groups = survey.groups;
+  routes.valid = true;
+  return routes;
+}
+
 struct BankPlan {
   bool ok = false;
   const char *why = nullptr;

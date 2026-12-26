@@ -28,10 +28,9 @@
 //   void note(const char *fmt, ...)                 one "PianoDpu: ..." line
 // Every entry point is called with the caller's lock held (one flip at a time).
 //
-// Safety. A memory fault is what it was (any one puts the boot framebuffer back and turns flips off for the boot; the caller copies
-// from then on): an SMMU fault (FSR) seen at a latch or by the watch, a UBWC decode error, a program that does not read back. The
-// revert points the pipes at the boot framebuffer and waits for that latch. The translation and surfaces stay held until it latches,
-// so the DPU can safely finish fetching through the window.
+// A single read translation failure on a newly latched, fenced panel frame
+// can be attributed under the flip lock. Drain both links onto the splash
+// before retiring its window. Uncertain or repeated faults remain fatal.
 // A latch that does not come within piano-dpu-latch ms, or an underrun (TOP INTR 26/28) seen at a latch, costs its frame only
 // (Recovery below): the frame is dropped and counted, the one before it stays on the panel, the next flip is served as any other.
 // missStreak of them in a row give flips up for a while (the boot framebuffer back, copies), a clean flip later takes them back, and
@@ -549,6 +548,8 @@ class Flipper {
   bool smmuOn = false;
   bool sharedContext = false; // the DP leaf tables are permanently linked
   smmu::BankPlan plan;
+  smmu::MdssRoutes routes;
+  bool panelRecoveryUsed = false;
   smmu::BankRegs found;
   smmu::Tables tables;
   smmu::Slots slots;
@@ -648,12 +649,58 @@ class Flipper {
     }
     return bits;
   }
+  bool bankOwned()
+  {
+    if (!smmuOn || !routes.valid) return false;
+    SmmuIo io{hw};
+    for (const auto &route : routes.stream)
+      if ((route.s2cr & 0xffu) != plan.bank || io.rd(smmu::smrOffset(route.group)) != route.smr ||
+          io.rd(smmu::s2crOffset(route.group)) != route.s2cr) return false;
+    return io.rd(smmu::cbarOffset(plan.bank)) == plan.cbar && io.rd(smmu::cba2rOffset(plan.bank)) == plan.cba2r &&
+           smmu::bankMatches(smmu::readBank(io, plan.cb), smmu::wantRegs(plan, found, tables.pa));
+  }
+
+  // Only on fault paths. A new overlapping stream match would make FAR
+  // ambiguous even when the original two SMR words have not changed.
+  bool unambiguousBank()
+  {
+    if (!bankOwned()) return false;
+    for (unsigned group = 0; group < routes.groups; ++group) {
+      const uint32_t smr = hw.smmuRd(smmu::smrOffset(group));
+      if (!(smr & 0x80000000u)) continue;
+      for (unsigned i = 0; i < 2; ++i)
+        if (group != routes.stream[i].group && smrCovers(smr, uint16_t(kStreamDpu | (2 * i)))) return false;
+    }
+    return true;
+  }
+
+  // A stalled request, MULTI, a write, or a syndrome that changes while
+  // sampling cannot be assigned to one scanout read.
+  struct ReadFault {
+    uint32_t address, syndrome;
+  };
+  static constexpr uint32_t translation = 1u << 1;
+  bool singleRead(ReadFault &out)
+  {
+    if (!unambiguousBank() || hw.smmuRd(plan.cb + smmu::kFsr) != translation) return false;
+    out = {hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0)};
+    return !(out.syndrome & (1u << 4)) && !hw.smmuRd(plan.cb + smmu::kFarHi) &&
+           hw.smmuRd(plan.cb + smmu::kFsr) == translation;
+  }
+  bool acknowledge(const ReadFault &fault)
+  {
+    ReadFault now;
+    if (!singleRead(now) || fault.address != now.address || fault.syndrome != now.syndrome) return false;
+    hw.smmuWr(plan.cb + smmu::kFsr, translation);
+    hw.barrier();
+    return !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+  }
   uint32_t fsr()
   {
     if (!smmuOn) return 0;
     const uint32_t status = hw.smmuRd(plan.cb + smmu::kFsr);
-    if (sharedContext && (status & smmu::kFsrFaults) && !(status & (1u << 31)) &&
-        hw.smmuRd(plan.cb + smmu::kFarHi) == 0 && dp::externalIova(hw.smmuRd(plan.cb + smmu::kFarLo)))
+    ReadFault fault;
+    if (sharedContext && status == translation && singleRead(fault) && dp::externalIova(fault.address))
       return 0; // the DP worker sees the raw fault and withdraws its generation
     return status;
   }
@@ -1231,6 +1278,7 @@ class Flipper {
   {
     SmmuIo io{hw};
     const uint32_t idr0 = io.rd(smmu::kIdr0), idr2 = io.rd(smmu::kIdr2);
+    routes = smmu::mdssRoutes(m);
     plan = smmu::planBank(m, idr0, idr2, identityVerified);
     if (!plan.ok) {
       hw.note("smmu: not taken: %s (route %s)", plan.why, routeName(plan.route));
@@ -1368,6 +1416,61 @@ class Flipper {
   {
     return t.video == current.video ? 0 : overlay::makePlan({true, 0}).flush;
   }
+  bool linearProgram(const Target &t)
+  {
+    if (path.count != 2 || cfg.flush || !directCounterVerified || !bondedDirect() ||
+        (hw.rd(path.flushPa()) & path.flushMask)) return false;
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto &p = path.pipe[side];
+      const uint64_t b = kMdp + kPipes[p.pipe].base;
+      if (p.multirect || hw.rd(b + kSrc0Addr) != rectAddress(p.offset[0], t) ||
+          (hw.rd(b + kYStride0) & 0xffffu) != t.stride || hw.rd(b + kUnpack) != p.unpack ||
+          hw.rd(b + kSrcFormat) != (p.format[0] & ~(t.surface && path.alpha ? kFormatAlphaEnable : 0)) ||
+          (hw.rd(b + kOpMode) & kOpBwcEnable)) return false;
+    }
+    return true;
+  }
+
+  // Local to this locked flush. Both the slot and its acquisition have to
+  // match, including across reuse of a descriptor or counter wrap.
+  struct Submission {
+    int slot;
+    void *cookie;
+    uint64_t generation;
+    Target target;
+  };
+  bool ownsSubmission(const Submission &frame) const
+  {
+    const auto &w = slots.slot[frame.slot];
+    return slots.pending == frame.slot && slots.shown != frame.slot && !w.quarantined &&
+           w.cookie && w.cookie == frame.cookie && w.used == frame.generation;
+  }
+  bool recoverPanel(const Submission &frame)
+  {
+    ReadFault fault;
+    if (panelRecoveryUsed || !ownsSubmission(frame) || !sameTarget(frame.target, current) ||
+        !singleRead(fault) || fault.address < current.base || !linearProgram(current)) return false;
+    const uint32_t delta = fault.address - current.base;
+    if (delta / current.stride >= kPanelHeight || delta % current.stride >= kPanelWidth * 4 ||
+        !smmu::lookup(tables, fault.address).ok) return false;
+    panelRecoveryUsed = true;
+    // Nonzero mask requires a further edge on BOTH links after acceptance.
+    // Never follow an uncertain drain with the ordinary one-edge revert.
+    const Latch drain = flushTo(Target{}, path.flushMask);
+    if (!drain.ok || !linearProgram(Target{}) || !ownsSubmission(frame) || !acknowledge(fault) ||
+        !evict(unsigned(frame.slot))) {
+      fail("panel fault retirement uncertain");
+      quarantine();
+      return true;
+    }
+    slots.pending = slots.shown = -1;
+    ++st.toBoot;
+    latchClean();
+    hw.note("panel translation rejected: window %d use %llu FAR %08x drained to splash", frame.slot,
+            (unsigned long long)frame.generation, fault.address);
+    return true;
+  }
+
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false, const overlay::CursorTarget *cursor = nullptr,
                        PianoDpuCursorResult *cursorResult = nullptr, const VideoFrame *video = nullptr,
                        const UbwcFrame *ubwc = nullptr)
@@ -1492,6 +1595,11 @@ class Flipper {
       summary(false);
       return r.result;
     }
+    const bool isolated = producerComplete && !cursor && !video && !ubwc && !rearm && !rec.held &&
+                          !bootPending && slots.pending < 0 && !cursorShown.visible() && !cursorAsyncPending &&
+                          !cursorStaged && !videoStaged && !scalerStaged && !ubwcStaged && !panelRecoveryUsed &&
+                          !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+    const Submission frame{s, slots.slot[s].cookie, slots.slot[s].used, t};
     slots.pending = s;
     uint32_t ringFrame = 0, ringLine = 0;
     if (ring.on()) {
@@ -1523,7 +1631,7 @@ class Flipper {
     if (f & smmu::kFsrFaults) {
       hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
               hw.smmuRd(plan.cb + smmu::kFsynr0));
-      revert("an SMMU fault at a flip");
+      if (!isolated || !recoverPanel(frame)) revert("an SMMU fault at a flip");
       return refuse(r, kPianoDpuFlipFault);
     }
     if (t.ubwc && ubwcError()) {
@@ -2100,7 +2208,9 @@ class Flipper {
       // Drain old fault indications, then require a clean bonded shadow handoff.
       underruns();
       SmmuIo io{hw};
-      smmu::clearFault(io, plan.cb);
+      if (sharedContext) {
+        if (fsr() & smmu::kFsrFaults) return r.result = kPianoDpuFlipIndeterminate;
+      } else smmu::clearFault(io, plan.cb);
       static constexpr overlay::CursorTarget hidden{};
       const bool preserve = keepCursor && !directUncertain && !cursorStaged &&
                             !(cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe));
@@ -2855,10 +2965,17 @@ class Flipper {
     fail(why);
     const bool hasCursor = cursorShown.visible() || cursorStaged || cursorAsyncPending;
     const overlay::CursorTarget hidden;
-    const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
+    const bool fault = smmuOn && (hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+    const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : fault ? path.flushMask : 0;
+    const Latch l = flushTo(Target{}, mask, hasCursor ? &hidden : nullptr);
     if (!l.ok) {
-      if (scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
+      if (fault || scalerStaged || videoStaged || ubwcStaged || hasCursor) quarantine();
       hw.note("revert: the boot framebuffer did NOT latch (flush %08x after %u us): translation and windows left as they are", l.flush, l.us);
+      return;
+    }
+    if (fault && (!unambiguousBank() || (path.count == 2 && !linearProgram(Target{})))) {
+      quarantine();
+      hw.note("revert: uncertain fault ownership or splash readback, keeping all pins");
       return;
     }
     slots.shown = slots.pending = -1;

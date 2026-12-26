@@ -2978,6 +2978,97 @@ static void testModeQuarantineHoldsScanout()
   }
 }
 
+static void testIsolatedPanelSubmission()
+{
+  Rig r;
+  CHECK(r.ready());
+  r.f.sharedContext = r.hw.sharedSmmu = true;
+  const uint64_t sibling = dp::slotIova(0) >> 12;
+  r.smmu.tlb[sibling] = 0x8c1000;
+  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
+  auto first = req(&a), next = req(&b);
+  CHECK(r.f.request(first, true) == kPianoDpuFlipShown);
+  r.f.slots.clock = UINT64_MAX; // wrapped use of a new slot is still a distinct submission
+  r.dpu.frameCount = r.dpu.rightFrameCount = UINT32_MAX - 1;
+  r.smmu.faultAfter = 1;
+  unsigned edges = 0;
+  r.hw.beforeFrame = [&] {
+    ++edges;
+    CHECK(a.refs == 1 && b.refs == 1);
+  };
+  CHECK(r.f.request(next, true) == kPianoDpuFlipFault);
+  r.hw.beforeFrame = {};
+  CHECK(edges >= 3 && r.f.state == State::ready && !r.f.quarantined());
+  CHECK(a.refs == 1 && !b.refs && r.hw.liveCookies == 1 && !r.smmu.rd(r.smmu.cb() + sm::kFsr));
+  CHECK(r.dpu.act(0, kSrc0Addr) == kSplash && r.dpu.act(1, kSrc0Addr) == kSplash);
+  CHECK(r.smmu.tlb.at(sibling) == 0x8c1000);
+  CHECK(r.f.request(first, true) == kPianoDpuFlipShown);
+  CHECK(r.f.request(next, true) == kPianoDpuFlipShown);
+  r.smmu.faultAfter = 1;
+  CHECK(r.f.request(first, true) == kPianoDpuFlipFault && r.f.state == State::failed);
+  CHECK(!a.refs && !b.refs && !r.hw.liveCookies && r.smmu.tlb.at(sibling) == 0x8c1000);
+}
+
+static void testPanelFaultGuards()
+{
+  enum Case { stale, wrongWindow, padding, highAddress, write, stalled, changedBank, duplicate,
+              rightLink, secondDuringDrain, badGeneration, stuckTlb, external };
+  for (auto which : {stale, wrongWindow, padding, highAddress, write, stalled, changedBank, duplicate,
+                     rightLink, secondDuringDrain, badGeneration, stuckTlb, external}) {
+    Rig r;
+    CHECK(r.ready());
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    const uint32_t cb = r.smmu.cb();
+    const uint32_t row = kSplashStride + 256;
+    FakeSurface surface(0x8d3000000ull, row * kPanelHeight);
+    auto q = req(&surface, row);
+    const auto bad = [&](uint32_t address) { r.smmu.fault(address, 3, 2); };
+    if (which == stale) bad(sm::slotIova(0));
+    unsigned edge = 0;
+    r.hw.beforeFrame = [&] {
+      ++edge;
+      if (edge == 1 && which != stale) {
+        const auto address = which == wrongWindow ? sm::slotIova(1) : which == padding ? sm::slotIova(0) + kSplashStride :
+                             which == external ? dp::slotIova(0) : sm::slotIova(0);
+        bad(address);
+        if (which == highAddress) r.smmu.regs[cb + sm::kFarHi] = 1;
+        if (which == write) r.smmu.regs[cb + sm::kFsynr0] |= 1u << 4;
+        if (which == stalled) r.smmu.regs[cb + sm::kFsr] |= sm::kFsrSs;
+        if (which == changedBank) r.smmu.regs[sm::s2crOffset(5)] = 3;
+        if (which == duplicate) r.smmu.regs[sm::smrOffset(6)] = 0x80000802;
+      }
+      if (edge == 2) {
+        if (which == secondDuringDrain) bad(dp::slotIova(0));
+        if (which == rightLink) r.dpu.rightStalled = true;
+        if (which == stuckTlb) r.smmu.syncStuck = true;
+        if (which == badGeneration) ++r.f.slots.slot[0].used;
+      }
+      CHECK(surface.refs == 1);
+    };
+    const auto result = r.f.request(q, true);
+    r.hw.beforeFrame = {};
+    if (which == external) {
+      CHECK(result == kPianoDpuFlipShown && r.f.state == State::ready && surface.refs == 1);
+      CHECK(!r.f.panelRecoveryUsed && r.smmu.rd(cb + sm::kFsr) == 2);
+      r.f.revert("model done");
+    } else {
+      CHECK(result == kPianoDpuFlipFault && r.f.state == State::failed);
+      if (which != stuckTlb) CHECK(r.smmu.rd(cb + sm::kFsr) & sm::kFsrFaults);
+      if (which >= changedBank) {
+        CHECK(r.f.quarantined() && surface.refs == 1 && r.hw.liveCookies == 1);
+        // Model teardown after an explicit simulated stop. Production keeps
+        // these pins indefinitely if the stop cannot be established.
+        r.dpu.rightStalled = r.smmu.syncStuck = false;
+        r.smmu.regs[sm::s2crOffset(5)] = 2;
+        r.smmu.regs[sm::smrOffset(6)] = 0;
+        CHECK(r.f.flushTo(Target{}, r.f.path.flushMask).ok);
+        CHECK(r.f.evict(0));
+      }
+    }
+    CHECK(!surface.refs && !r.hw.liveCookies);
+  }
+}
+
 static void testSharedBankPrimaryRecovery()
 {
   Rig r;
@@ -5259,6 +5350,8 @@ int main(int argc, char **argv)
   testDirectDpLease();
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
+  testIsolatedPanelSubmission();
+  testPanelFaultGuards();
   testSharedBankPrimaryRecovery();
   testDirectCursor();
   testCursorGeometry();

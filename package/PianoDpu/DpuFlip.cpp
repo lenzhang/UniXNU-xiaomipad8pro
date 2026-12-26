@@ -583,12 +583,6 @@ IOService *gOwner;
 constinit dp::DmaArena gDpArena;
 IOBufferMemoryDescriptor *gDpTables;
 IOBufferMemoryDescriptor *gDpFrames[dp::kSlotCount];
-struct DpRoute {
-  unsigned group;
-  uint32_t smr, s2cr;
-};
-DpRoute gDpRoutes[2];
-
 struct DpSmmuIo {
   uint32_t rd(uint32_t off) { return gHw.smmuRd(off); }
   void wr(uint32_t off, uint32_t v) { gHw.smmuWr(off, v); }
@@ -611,50 +605,17 @@ bool reserveDpDma(const smmu::Tables &primary)
   return gDpArena.reserve(primary, static_cast<uint64_t *>(gDpTables->getBytesNoCopy()), pa, cleanRange);
 }
 
-// From sm8750.dtsi: MDSS has the SID 0x800 match with mask 0x2.
-// Accept separate entries only if both SIDs resolve unambiguously to the
-// same translating bank that primary B1b will use.
-bool sharedMdssRoute(const SmmuSurvey &survey)
-{
-  if (survey.error || survey.more) return false;
-  int bank = -1;
-  const uint16_t streams[] = {kStreamDpu, uint16_t(kStreamDpu | 2u)};
-  for (unsigned i = 0; i < 2; ++i) {
-    const SmmuEntry *entry = nullptr;
-    for (unsigned j = 0; j < survey.count; ++j) {
-      const auto &candidate = survey.found[j];
-      if (!smrCovers(candidate.smr, streams[i])) continue;
-      if (entry) return false;
-      entry = &candidate;
-    }
-    if (!entry || !entry->bank.read || ((entry->s2cr >> 16) & 3u)) return false;
-    const int index = entry->s2cr & 0xffu;
-    if (bank >= 0 && bank != index) return false;
-    bank = index;
-    gDpRoutes[i] = {entry->group, entry->smr, entry->s2cr};
-  }
-  return true;
-}
-
 // The external path can only use the exact bank configuration published by
 // the primary owner. Reads and leaf edits share the primary transaction lock.
-bool dpBankOwned(DpSmmuIo &io)
+bool dpBankOwned()
 {
-  if (!gFlipper.sharedContext || !gFlipper.smmuOn) return false;
-  for (const auto &route : gDpRoutes)
-    if (io.rd(smmu::smrOffset(route.group)) != route.smr || io.rd(smmu::s2crOffset(route.group)) != route.s2cr)
-      return false;
-  const auto &plan = gFlipper.plan;
-  if (!dpBankFormatMatches(plan, io)) return false;
-  const auto expected = smmu::wantRegs(plan, gFlipper.found, gFlipper.tables.pa);
-  const auto live = smmu::readBank(io, plan.cb);
-  return smmu::bankMatches(live, expected);
+  return gFlipper.sharedContext && gFlipper.bankOwned();
 }
 
 bool dpBankHealthy(DpSmmuIo &io)
 {
   return gFlipper.state == flip::State::ready && !gFlipper.quarantined() &&
-         dpBankOwned(io) && !(io.rd(gFlipper.plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+         dpBankOwned() && !(io.rd(gFlipper.plan.cb + smmu::kFsr) & smmu::kFsrFaults);
 }
 
 bool completeDpFrame(unsigned slot)
@@ -847,7 +808,7 @@ bool retireDpDma(bool fetchRetired)
   DpSmmuIo io;
   bool mapped = false;
   for (unsigned slot = 0; slot < kSlotCount; ++slot) mapped |= gDpArena.owns(slot);
-  bool ok = !mapped || (dpBankOwned(io) && gDpArena.retire(fetchRetired, gFlipper.plan, io));
+  bool ok = !mapped || (dpBankOwned() && gDpArena.retire(fetchRetired, gFlipper.plan, io));
   if (ok)
     for (unsigned slot = 0; slot < kSlotCount; ++slot)
       ok &= completeDpFrame(slot);
@@ -1460,7 +1421,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     IOLockUnlock(lock);
     return;
   }
-  if (reserveDp && sharedMdssRoute(m)) {
+  if (smmu::mdssRoutes(m).valid) {
     auto *page = mapIo(kSmmu + 0x1000, 0x1000);
     if (page) gHw.smmu1 = uintptr_t(page->getVirtualAddress());
   }
