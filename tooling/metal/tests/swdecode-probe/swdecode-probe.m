@@ -19,7 +19,7 @@
 #include <mach-o/ldsyms.h>
 #include <sys/sysctl.h>
 
-enum { BLOCK = 32, FRAMES = 14 };
+enum { BLOCK = 32, FRAMES = 16 };
 
 // ---- The clip
 
@@ -340,7 +340,7 @@ static NSString *run(id<MTLCommandBuffer> commands)
     return commands.status == MTLCommandBufferStatusCompleted ? nil
         : [NSString stringWithFormat:@"command buffer: %@", commands.error.localizedDescription ?: @"no error text"];
 }
-static void draw(id<MTLCommandBuffer> commands, NSArray<id<MTLTexture>> *from, Mode mode, id<MTLTexture> to, bool arguments)
+static void draw(id<MTLCommandBuffer> commands, NSArray<id<MTLTexture>> *from, Mode mode, id<MTLTexture> to, bool arguments, NSArray<id<MTLTexture>> *declared)
 {
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [gLibrary newFunctionWithName:@"probe_vs"];
@@ -364,8 +364,8 @@ static void draw(id<MTLCommandBuffer> commands, NSArray<id<MTLTexture>> *from, M
             [a setArgumentBuffer:table offset:0];
             [a setTexture:from[0] atIndex:0];
             [a setTexture:from.lastObject atIndex:1];
-            [e useResource:from[0] usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
-            [e useResource:from.lastObject usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+            for (id<MTLTexture> t in declared)
+                [e useResource:t usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
             [e setFragmentBuffer:table offset:0 atIndex:1];
         } else {
             [e setFragmentTexture:from[0] atIndex:0];
@@ -401,10 +401,14 @@ static void judgePlanes(const char *path, const char *format, const uint8_t *p, 
     });
 }
 
-enum Path { BLIT, GETBYTES, READ, SAMPLE, DRAW, DRAWSURFACE, ARGUMENTS, COPYDRAW, METALPATHS };
+// The ARGUMENTS paths put the planes in an argument buffer. A driver has to be told which textures the shader can reach there:
+// by useResource: with the texture itself, with another texture object of the same plane (the same memory, as an app that asks
+// the texture cache twice does), or by a residency set.
+enum Path { BLIT, GETBYTES, READ, SAMPLE, DRAW, DRAWSURFACE, ARGUMENTS, ARGUMENTSTWIN, ARGUMENTSSET, COPYDRAW, METALPATHS };
 static const char *const pathNames[METALPATHS] = {
     "Metal blit plane -> buffer", "Metal getBytes of plane", "Metal kernel read()", "Metal kernel sample()", "Metal draw -> private",
-    "Metal draw -> BGRA surface", "Metal draw, argument buffer", "Metal copy to private, then draw"};
+    "Metal draw -> BGRA surface", "Metal draw, argument buffer", "  same, twin texture declared", "  same, in a residency set",
+    "Metal copy to private, then draw"};
 
 static void metalPath(enum Path path, CVPixelBufferRef b, int f)
 {
@@ -487,7 +491,38 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         missing(row, format, w, h, why ?: @"no target");
         return;
     }
-    draw(commands, from, mode, to, path == ARGUMENTS);
+    NSArray<id<MTLTexture>> *declared = path == ARGUMENTS ? from : nil;
+    if (path == ARGUMENTSTWIN) {
+        NSMutableArray *twins = [NSMutableArray array];
+        for (id<MTLTexture> t in from) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:t.width height:t.height mipmapped:NO];
+            id<MTLTexture> twin = [gDevice newTextureWithDescriptor:d iosurface:CVPixelBufferGetIOSurface(b) plane:twins.count];
+            if (!twin) {
+                missing(row, format, w, h, @"no second texture");
+                return;
+            }
+            [twins addObject:twin];
+        }
+        declared = twins;
+    }
+    if (path == ARGUMENTSSET) {
+        if (@available(macOS 15.0, *)) {
+            NSError *error = nil;
+            id<MTLResidencySet> set = [gDevice newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+            if (!set) {
+                missing(row, format, w, h, error.localizedDescription ?: @"no residency set");
+                return;
+            }
+            for (id<MTLTexture> t in from)
+                [set addAllocation:t];
+            [set commit];
+            [commands useResidencySet:set];
+        } else {
+            missing(row, format, w, h, @"needs macOS 15");
+            return;
+        }
+    }
+    draw(commands, from, mode, to, path >= ARGUMENTS && path <= ARGUMENTSSET, declared);
     id<MTLBuffer> out = target ? nil : copyOut(commands, to, 4, &pitch);
     if ((why = run(commands))) {
         missing(row, format, w, h, why);
