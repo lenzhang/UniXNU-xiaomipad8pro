@@ -22,6 +22,7 @@ mkdir -p "$O/host-tests"
 # The AppleSMC stand-in (AppleSmc.cpp, its answers in Smc.h; docs/policy.md section 12): inert without piano-smc.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/smc_host.cpp" -o "$O/host-tests/smc_host"
 "$O/host-tests/smc_host" || { echo "Error: PianoPolicy AppleSMC stand-in host tests failed" >&2; exit 1; }
+python3 "$P/tests/test_smc_client.py" || { echo "Error: PianoPolicy AppleSMC user client host tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/build-native-kext.py" PianoPolicy "$P/PianoPolicy.cpp" "$P/AppleSmc.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" \
   --obj "${K27_OBJ:-k27-native-obj}"
 # PianoThermal's breadcrumb (piano_thermal_state) comes from PianoThermal, a library of the descriptor, resolved by the KC link.

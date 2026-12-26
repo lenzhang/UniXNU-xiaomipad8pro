@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Host model for tests/test_smc_client.py, which puts the unchanged text of AppleSmc.cpp (without its #includes) at the marker below.
+// Modelled, each after the public XNU source (xnu-12377.121.6):
+//  - references: an object whose last reference goes is marked dead and kept; any later use of it is counted (deadUses);
+//  - IORegistryEntry: getProperty hands out the table's own object (IORegistryEntry.cpp:732), copyProperty a retained one (:481);
+//  - PianoPower's shipLimitSet replacing its three values, run right after a chosen property read (the other thread's worst moment);
+//  - an external method call: is_io_connect_method / is_io_connect_async_method. The wake port arrives with one send right. On success
+//    it belongs to the driver (the request is only freed, ipc_kobject.c:711-720); on an error return the kernel destroys the request
+//    with its rights (:721-727, ipc_kmsg.c:1106), so the driver must not have released it.
+// Not modelled: real threads and locks, MIG, port death, and whether the wake port of a real caller arrives as described.
+#include "../include/PianoDriverDefaults.h"
+#include "Smc.h"
+#include <algorithm>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+static int failures;
+#define CHECK(group, c) do { if (!(c)) { std::printf("FAIL %s %d: %s\n", group, __LINE__, #c); ++failures; } } while (0)
+
+// ---- libkern
+typedef uint32_t UInt32;
+typedef int32_t SInt32;
+typedef int IOReturn;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = int(0xe00002c2), kIOReturnUnsupported = int(0xe00002c7);
+static int deadUses;
+struct OSObject {
+  int refs = 1;
+  void alive() const { if (refs <= 0) ++deadUses; }
+  void retain() { alive(); ++refs; }
+  void release() { alive(); --refs; }   // kept after the last one, so that a late use is seen instead of undefined
+  virtual ~OSObject() = default;
+};
+struct OSNumber : OSObject {
+  uint64_t value = 0;
+  static OSNumber *withNumber(unsigned long long v, unsigned) { auto *n = new OSNumber; n->value = v; return n; }
+  uint32_t unsigned32BitValue() const { alive(); return uint32_t(value); }
+};
+struct OSString : OSObject {};
+struct OSBoolean : OSObject {};
+static OSBoolean *const kOSBooleanTrue = new OSBoolean;
+struct OSDictionary : OSObject {
+  std::map<std::string, OSObject *> table;
+  static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
+  bool setObject(const char *key, OSObject *o)
+  {
+    o->retain();
+    if (OSObject *old = table[key]) old->release();
+    table[key] = o;
+    return true;
+  }
+};
+#define OSDynamicCast(type, object) (dynamic_cast<type *>(object))
+#define OSSafeReleaseNULL(object) do { if (object) (object)->release(); (object) = nullptr; } while (0)
+#define OSDeclareDefaultStructors(name)
+#define OSDefineMetaClassAndStructors(name, super)
+
+// ---- IOKit
+static std::function<void()> afterRead;   // runs once a property read has dropped the registry's lock
+struct IORegistryEntry : OSObject {
+  OSDictionary properties;
+  OSObject *getProperty(const char *key)
+  {
+    auto it = properties.table.find(key);
+    OSObject *o = it == properties.table.end() ? nullptr : it->second;
+    if (afterRead) afterRead();
+    return o;
+  }
+  OSObject *copyProperty(const char *key)
+  {
+    auto it = properties.table.find(key);
+    OSObject *o = it == properties.table.end() ? nullptr : it->second;
+    if (o) o->retain();
+    if (afterRead) afterRead();
+    return o;
+  }
+  bool setProperty(const char *key, unsigned long long v, unsigned bits)
+  {
+    OSNumber *n = OSNumber::withNumber(v, bits);
+    properties.setObject(key, n);
+    n->release();
+    return true;
+  }
+  bool setProperty(const char *, const char *) { return true; }
+  static IORegistryEntry *fromPath(const char *) { return nullptr; }
+};
+struct IOService : IORegistryEntry {
+  static IOService *power;   // the one PianoPower
+  std::string wanted;
+  static OSDictionary *nameMatching(const char *name) { auto *d = new OSDictionary; matching = name; return d; }
+  static std::string matching;
+  static IOService *copyMatchingService(OSDictionary *)
+  {
+    if (matching != "PianoPower" || !power) return nullptr;
+    power->retain();
+    return power;
+  }
+  virtual IOService *probe(IOService *, SInt32 *) { return this; }
+  virtual bool start(IOService *) { return true; }
+  virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
+  void registerService() {}
+  bool terminate() { return true; }
+  bool isInactive() const { return false; }
+};
+IOService *IOService::power;
+std::string IOService::matching;
+
+#undef MACH_PORT_NULL
+#define mach_port_t smc_port_t   // the host's own mach_port_t is a number
+#define MACH_PORT_NULL nullptr
+typedef struct ipc_port { int sendRights; } *mach_port_t;
+typedef uint64_t io_user_reference_t;
+typedef uint64_t OSAsyncReference64[8];
+typedef void *task_t;
+struct IOExternalMethodDispatch;
+struct IOMemoryDescriptor;
+struct IOExternalMethodArguments {
+  uint32_t selector = 0;
+  mach_port_t asyncWakePort = nullptr;
+  io_user_reference_t *asyncReference = nullptr;
+  uint32_t asyncReferenceCount = 0;
+  const void *structureInput = nullptr;
+  uint32_t structureInputSize = 0;
+  IOMemoryDescriptor *structureInputDescriptor = nullptr;
+  void *structureOutput = nullptr;
+  uint32_t structureOutputSize = 0;
+  IOMemoryDescriptor *structureOutputDescriptor = nullptr;
+  uint32_t structureOutputDescriptorSize = 0;
+};
+struct IOUserClient : IOService {
+  virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
+  virtual IOReturn clientClose() { return 0; }
+  virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch *, OSObject *, void *) { return 0; }
+  static OSObject *copyClientEntitlement(task_t, const char *) { return nullptr; }
+  static IOReturn releaseAsyncReference64(uint64_t *reference)
+  {
+    --reinterpret_cast<mach_port_t>(uintptr_t(reference[0] & ~uint64_t(3)))->sendRights;   // IOUserClient.cpp:2237, its flag bits off
+    return kIOReturnSuccess;
+  }
+};
+
+// ---- the rest of the kernel AppleSmc.cpp names
+struct IOLock {};
+static IOLock *IOLockAlloc() { return new IOLock; }
+static void IOLockLock(IOLock *) {}
+static void IOLockUnlock(IOLock *) {}
+static void IOLog(const char *, ...) {}
+static void *IOMallocZeroData(size_t n) { return calloc(1, n); }
+static void IOFreeData(void *p, size_t) { free(p); }
+static bool PE_parse_boot_argn(const char *, void *, int) { return false; }   // no boot argument: the installed defaults
+static void proc_selfname(char *name, int n) { snprintf(name, size_t(n), "host"); }
+static int proc_selfpid() { return 1; }
+struct sysctl_req;
+struct sysctl_oid {
+  void *oid_parent; int oid_number, oid_kind; const char *oid_name; int (*oid_handler)(sysctl_oid *, void *, int, sysctl_req *);
+  const char *oid_fmt, *oid_descr; int oid_version;
+};
+static int sysctl__machdep_children;
+#define SYSCTL_DECL(name)
+#define SYSCTL_OUT(req, p, n) ((void)(req), (void)(p), (void)(n), 0)
+#define OID_AUTO 0
+#define CTLTYPE_STRING 0
+#define CTLFLAG_RD 0
+#define CTLFLAG_LOCKED 0
+#define CTLFLAG_OID2 0
+#define SYSCTL_OID_VERSION 1
+static void sysctl_register_oid(sysctl_oid *) {}
+
+//@APPLE_SMC@
+
+// ---- PianoPower as the stand-in sees it
+struct Power : IOService {
+  int writes = 0;
+  void shipLimitSet(bool enabled, uint32_t stop, bool hold)   // PianoPower.cpp: three separate replacements, in this order
+  {
+    setProperty("PianoShipLimitEnabled", enabled ? 1u : 0u, 32);
+    setProperty("PianoShipLimitStop", stop, 32);
+    setProperty("PianoShipLimitHold", hold ? 1u : 0u, 32);
+  }
+  IOReturn setProperties(OSObject *) override { ++writes; return kIOReturnSuccess; }
+};
+
+struct Reply { IOReturn ret; uint32_t size; std::vector<uint8_t> out; int portRights; };
+// One call as is_io_connect_(async_)method makes it. The output buffer starts as 0xee so that bytes nobody wrote show.
+static Reply call(AppleSMCClient &client, uint32_t selector, const std::vector<uint8_t> &in, size_t outBytes, bool async, bool ool = false)
+{
+  ipc_port port{1};
+  uint64_t reference[8] = {uint64_t(uintptr_t(&port)) | 1};   // kIOUCAsync64Flag
+  Reply r{0, 0, std::vector<uint8_t>(outBytes + 1, 0xee), 0};
+  IOExternalMethodArguments args;
+  args.selector = selector;
+  if (async) { args.asyncWakePort = &port; args.asyncReference = reference; args.asyncReferenceCount = 8; }
+  args.structureInput = in.data();
+  args.structureInputSize = uint32_t(in.size());
+  args.structureOutput = r.out.data();
+  args.structureOutputSize = uint32_t(outBytes);
+  if (ool) { args.structureOutputDescriptor = reinterpret_cast<IOMemoryDescriptor *>(&port); args.structureOutputDescriptorSize = 0x4000; }
+  r.ret = client.externalMethod(selector, &args, nullptr, nullptr, nullptr);
+  r.size = args.structureOutputSize;
+  if (async && r.ret != kIOReturnSuccess) --port.sendRights;   // the kernel destroys the request with its rights
+  r.portRights = async ? port.sendRights : 0;                  // a synchronous-only service keeps none
+  if (ool) CHECK("sizes", args.structureOutputDescriptorSize == 0);
+  return r;
+}
+static std::vector<uint8_t> frame(uint8_t command, uint32_t key, size_t bytes = kSmallBytes, uint8_t data = 0)
+{
+  std::vector<uint8_t> in(bytes, 0);
+  putU32(in.data() + kKeyAt, key);
+  in[kCommandAt] = command;
+  putU32(in.data() + kDataSizeAt, 1);
+  if (bytes > kBytesAt) in[kBytesAt] = data;
+  return in;
+}
+// Each output byte the call claims was written by it.
+static bool written(const Reply &r)
+{
+  return r.size < r.out.size() && std::find(r.out.begin(), r.out.begin() + r.size, 0xee) == r.out.begin() + r.size;
+}
+
+int main()
+{
+  AppleSMC service;
+  SInt32 score = 0;
+  CHECK("works", service.probe(nullptr, &score) == &service && service.start(nullptr));
+  for (uint32_t type : {0u, 1u}) {
+    Power power;
+    IOService::power = &power;
+    power.shipLimitSet(true, 80, true);
+    AppleSMCClient client;
+    CHECK("works", client.initWithTask(nullptr, nullptr, type, nullptr) && client.start(&service));
+
+    // 1. What works today keeps its answer and its size.
+    for (uint32_t selector : {0u, 1u}) {
+      const Reply r = call(client, selector, {}, 0, false);   // libSMC's and IOKit's own form: no structures
+      CHECK("works", r.ret == kIOReturnSuccess && r.size == 0);
+    }
+    for (size_t bytes : {kSmallBytes, kLargeBytes}) {
+      Reply r = call(client, 2, frame(kCmdRead, kKeyMSHP, bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.size == bytes && r.out[kResultAt] == 0 && r.out[kBytesAt] == 1 && written(r));
+      r = call(client, 2, frame(kCmdRead, kKeyBSEC, bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.size == bytes && r.out[kResultAt] == 0 && r.out[kBytesAt] == 7);
+      r = call(client, 2, frame(kCmdRead, kKeyBSCL, bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.out[kResultAt] == 0 && r.out[kBytesAt] == 2);
+      r = call(client, 2, frame(kCmdRead, kKeyBSEI, bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.out[kResultAt] == 0 && r.out[kBytesAt] == 80);
+      r = call(client, 2, frame(kCmdRead, key4('T', 'B', '0', 'T'), bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.size == bytes && r.out[kResultAt] == 0x84);
+      r = call(client, 2, frame(kCmdKeyByIndex, 0, bytes), bytes, false);
+      CHECK("works", r.ret == 0 && r.size == bytes && r.out[kResultAt] == 0xb8);
+      r = call(client, 2, frame(kCmdWrite, kKeyBSCL, bytes, 1), bytes, false);
+      CHECK("works", r.ret == 0 && r.out[kResultAt] == 0);
+    }
+    CHECK("works", power.writes == 2);
+
+    // 2. Nothing written: size 0. A caller with an output buffer still gets its success from selectors 0 and 1.
+    for (uint32_t selector : {0u, 1u}) {
+      const Reply r = call(client, selector, {}, 4096, false);
+      CHECK("sizes", r.ret == kIOReturnSuccess && r.size == 0 && written(r));
+      call(client, selector, {}, 16, false, true);
+    }
+    for (uint32_t selector : {3u, 7u, 0xffffffffu}) {
+      const Reply r = call(client, selector, {}, 64, false);
+      CHECK("sizes", r.ret == kIOReturnUnsupported && r.size == 0);
+    }
+    for (const auto &bad : {std::pair<size_t, size_t>{0, kSmallBytes}, {kBytesAt, kSmallBytes}, {kSmallBytes, kBytesAt}, {kSmallBytes, 4096}}) {
+      const Reply r = call(client, 2, std::vector<uint8_t>(bad.first, 0), bad.second, false);
+      CHECK("sizes", r.ret == kIOReturnBadArgument && r.size == 0);
+    }
+    CHECK("sizes", call(client, 2, frame(kCmdRead, kKeyMSHP), kSmallBytes, false, true).ret == kIOReturnBadArgument);
+
+    // 3. Asynchronous calls: unsupported, nothing done, and the wake port's one right is gone exactly once.
+    const int before = power.writes;
+    for (uint32_t selector : {0u, 1u, 2u, 3u}) {
+      for (size_t bytes : {size_t(0), kSmallBytes}) {
+        const Reply r = call(client, selector, frame(kCmdWrite, kKeyBSCL, bytes ? bytes : kSmallBytes, 1), bytes, true);
+        CHECK("async", r.portRights == 0);
+        CHECK("async", r.ret == kIOReturnUnsupported);
+        CHECK("sizes", r.size == 0);
+      }
+    }
+    CHECK("async", power.writes == before);
+
+    // 4. PianoPower replaces the three values between any two steps of a read: no dead object is used, no reference is lost, and the
+    //    answer is one of the values that key had before or after.
+    for (int at = 1; at <= 3; ++at) {
+      for (uint32_t key : {kKeyBSEC, kKeyBSCL, kKeyBSEI}) {
+        power.shipLimitSet(false, 80, false);
+        int reads = 0;
+        deadUses = 0;
+        afterRead = [&] { if (++reads == at) power.shipLimitSet(true, 95, true); };
+        const Reply r = call(client, 2, frame(kCmdRead, key), kSmallBytes, false);
+        afterRead = nullptr;
+        CHECK("lifetime", deadUses == 0);
+        const uint8_t v = r.out[kBytesAt];
+        const bool absent = r.out[kResultAt] == 0x84;
+        CHECK("lifetime", r.ret == 0 && (key == kKeyBSEI ? absent || v == 80 || v == 95 : !absent));
+        if (key == kKeyBSCL) CHECK("lifetime", v == 1 || v == 2);
+        for (auto &[name, o] : power.properties.table) CHECK("lifetime", o->refs == 1);
+      }
+    }
+    // A missing or wrongly typed value: the trio is absent, and the references still balance.
+    power.properties.setObject("PianoShipLimitEnabled", kOSBooleanTrue);
+    CHECK("lifetime", call(client, 2, frame(kCmdRead, kKeyBSEC), kSmallBytes, false).out[kResultAt] == 0x84);
+    for (auto &[name, o] : power.properties.table) CHECK("lifetime", o->refs == (o == kOSBooleanTrue ? 2 : 1));
+    power.properties.table.erase("PianoShipLimitEnabled");
+    kOSBooleanTrue->release();
+    CHECK("lifetime", call(client, 2, frame(kCmdRead, kKeyBSEC), kSmallBytes, false).out[kResultAt] == 0x84);
+    CHECK("lifetime", power.refs == 1);
+  }
+  std::printf("smc_client: %d failures\n", failures);
+  return failures ? 1 : 0;
+}

@@ -15,6 +15,7 @@ tests, then the objects); it is in configs/k27-native-kexts.txt.
 | `AppleSmc.cpp` | the AppleSMC stand-in (docs/policy.md §12): `AppleSMC` on IOResources (its own personality, inert without `piano-smc`) and its user client `AppleSMCClient`; only `MSHP` = 1 (macOS then offers the Energy Mode picker), every other key not found; `machdep.piano_smc` |
 | `Smc.h` | portable: the parameter structure's fields and the answers |
 | `tests/smc_host.cpp` | host tests: IOKit's and powerd's call sequences (80 and 168 bytes), writes, refused sizes, `MSHP` off, client types |
+| `tests/test_smc_client.py`, `tests/smc_client_fixture.cpp.in` | `AppleSmc.cpp` itself against a small kernel model: output sizes, the wake port's reference, properties replaced while read; five put-back faults must be reported |
 
 The userland half (Low Power Mode, the lock on a cover closed on power): `tooling/native/piano-policy-agent/`.
 

@@ -241,19 +241,25 @@ int shipLimitWrite(void *user, uint8_t byte)
   return err;
 }
 
-bool shipLimitRead(IOService *power, ShipLimit *ship)
+// PianoPower replaces the values while this reads them, so each is copied (retained), never borrowed. It replaces them one by one:
+// a read in that moment can pair an old value with a new one. That is harmless: nothing is stored or decided from it, a 'BSCL' write
+// does not use it, the next call reads the settled values, and a client fetches the three keys in separate calls anyway.
+void shipLimitRead(IOService *power, ShipLimit *ship)
 {
-  const OSNumber *enabled = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitEnabled"));
-  if (!enabled) return false;   // the policy's scalars are not published: the trio stays "not found"
-  const OSNumber *stop = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitStop"));
-  const OSNumber *hold = OSDynamicCast(OSNumber, power->getProperty("PianoShipLimitHold"));
-  ship->present = true;
-  ship->enabled = enabled->unsigned32BitValue() != 0;
-  ship->hold = hold && hold->unsigned32BitValue() != 0;
-  ship->stop = stop ? uint8_t(stop->unsigned32BitValue()) : 80;
-  ship->user = power;
-  ship->write = shipLimitWrite;
-  return true;
+  OSObject *values[] = {power->copyProperty("PianoShipLimitEnabled"), power->copyProperty("PianoShipLimitStop"),
+                        power->copyProperty("PianoShipLimitHold")};
+  const OSNumber *enabled = OSDynamicCast(OSNumber, values[0]);
+  const OSNumber *stop = OSDynamicCast(OSNumber, values[1]);
+  const OSNumber *hold = OSDynamicCast(OSNumber, values[2]);
+  if (enabled) {   // else the policy's scalars are not published: the trio stays "not found"
+    ship->present = true;
+    ship->enabled = enabled->unsigned32BitValue() != 0;
+    ship->hold = hold && hold->unsigned32BitValue() != 0;
+    ship->stop = stop ? uint8_t(stop->unsigned32BitValue()) : 80;
+    ship->user = power;
+    ship->write = shipLimitWrite;
+  }
+  for (OSObject *&o : values) OSSafeReleaseNULL(o);
 }
 }  // namespace
 
@@ -377,8 +383,15 @@ IOReturn AppleSMCClient::clientClose()
 IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                                         void *)
 {
-  if (selector == kSelOpen || selector == kSelClose) return kIOReturnSuccess;
-  if (selector != kSelCall) {
+  // The kernel returns as many output bytes as these sizes say: none, until selector 2 has filled its frame.
+  size_t inBytes = 0, outBytes = args->structureOutputSize;
+  args->structureOutputSize = 0;
+  args->structureOutputDescriptorSize = 0;
+  // No call here is asynchronous. The wake port's reference must NOT be released with an error return: the kernel then destroys the
+  // request message with its rights (xnu ipc_kobject_server). Only a success would hand the reference to this client.
+  const bool async = args->asyncWakePort != MACH_PORT_NULL;
+  if (!async && (selector == kSelOpen || selector == kSelClose)) return kIOReturnSuccess;
+  if (async || selector != kSelCall) {
     IOLockLock(gSmcLock);
     ++gCounters.otherSelectors;
     IOLockUnlock(gSmcLock);
@@ -387,11 +400,10 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   // The structure is inline (a few hundred bytes at most); a descriptor or a missing buffer is refused.
   Call c;
   c.ret = kBadSize;
-  size_t inBytes = 0, outBytes = 0;
   // The trio is answered from PianoPower's applied state: one registry lookup, only for these keys, outside gSmcLock.
   ShipLimit ship;
   IOService *peer = nullptr;
-  if (gSmc.config.shipLimit && args && args->structureInput && args->structureInputSize >= kMinBytes &&
+  if (gSmc.config.shipLimit && args->structureInput && args->structureInputSize >= kMinBytes &&
       !args->structureInputDescriptor) {
     const uint32_t key = getU32(static_cast<const uint8_t *>(args->structureInput) + kKeyAt);
     if (key == kKeyBSEC || key == kKeyBSCL || key == kKeyBSEI) {
@@ -399,9 +411,8 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
       if (peer) shipLimitRead(peer, &ship);
     }
   }
-  if (args && args->structureInput && args->structureOutput && !args->structureInputDescriptor && !args->structureOutputDescriptor) {
+  if (args->structureInput && args->structureOutput && !args->structureInputDescriptor && !args->structureOutputDescriptor) {
     inBytes = args->structureInputSize;
-    outBytes = args->structureOutputSize;
     c = answer(gSmc.config, ship, static_cast<const uint8_t *>(args->structureInput), inBytes,
                static_cast<uint8_t *>(args->structureOutput), outBytes);
   }
