@@ -37,8 +37,11 @@ window server blurs what is behind the keyboard again when that changes.
 ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
 `piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. Beside a physical keyboard
 the application's process ends. At the login window it also looks at the switch every 2 s for the first 30 s, because
-`universalaccessd` clears it there about 8 s after the start. After each write of the switch it reads it back; one that did not take
-is written again up to four times, 2 s apart, and then with the next event. Once it took, no timer runs.
+`universalaccessd` clears it there about 8 s after the start. After each write of the switch it reads it back from the preferences'
+server. One that did not take, or that the server did not confirm, is tried again four times, 2 s apart; after that a keyboard that
+should go waits for the next event, and one that is the only way to type is tried every 5 s until it is there. Once it is, no timer
+runs. On waking, and when a session gets the screen back from another user's, it looks at the lock, the cover and the keyboards again;
+a session behind another one switches nothing.
 
 **Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
 `UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and its own input source. It

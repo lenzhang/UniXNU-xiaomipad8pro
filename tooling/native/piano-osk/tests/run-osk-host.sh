@@ -70,8 +70,8 @@ fault "clicking by resting turned off because of the earlier watcher's marks" pi
 fault "the earlier watcher's marks stay" piano-osk.m 'CFPreferencesSetAppValue(old[i], NULL, OWN_DOMAIN);' ''
 fault 'the marks written again at every login' piano-osk.m 'if (!value) continue;' 'if (!value) value = CFRetain(kCFBooleanTrue);'
 pinyin='for (id s in CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: @"com.apple.inputmethod.SCIM"}, true)))'
-fault 'Pinyin added to every account' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISEnableInputSource((__bridge TISInputSourceRef)s);"
-fault 'Pinyin taken from an account that has it' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISDisableInputSource((__bridge TISInputSourceRef)s);"
+fault 'Pinyin added to every account' piano-osk.m 'if (!gUa.ready || !gActive) return;' "if (!gUa.ready || !gActive) return; $pinyin TISEnableInputSource((__bridge TISInputSourceRef)s);"
+fault 'Pinyin taken from an account that has it' piano-osk.m 'if (!gUa.ready || !gActive) return;' "if (!gUa.ready || !gActive) return; $pinyin TISDisableInputSource((__bridge TISInputSourceRef)s);"
 fault 'nothing looks after the login window' piano-osk.m 'settle(left - 1);' ''
 fault 'the looks do not end' piano-osk.m 'settle(left - 1);' 'settle(left);'
 fault "another user's touch keyboard taken for this session's" piano-osk.m '&& strcmp(info->serial, user) == 0' '&& user[0]'
@@ -87,8 +87,17 @@ fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'
 fault 'a refused switch taken for done' piano-osk.m 'return applied;' 'return true;'
-fault 'the tries do not end' piano-osk.m '? 0 : gTries - 1' '? 0 : gTries'
-fault 'the tries go on after the switch took' piano-osk.m 'gTries = fitSystemKeyboard("again") ? 0 : gTries - 1;' 'fitSystemKeyboard("again"); --gTries;'
+fault 'the tries do not end' piano-osk.m 'if (gTries) --gTries;' ''
+fault 'the tries go on after the switch took' piano-osk.m 'gUnconfirmed = !fitSystemKeyboard("again");' 'fitSystemKeyboard("again");'
+fault 'the tries for the only keyboard end' piano-osk.m '(!gTries && gSystem.wanted != OSK_ON)' '!gTries'
+fault 'the later tries as often as the first' piano-osk.m 'gTries ? kTryAfter : kLaterTryAfter' 'kTryAfter'
+fault 'a failed synchronization taken for an answer' piano-osk.m 'return known;' 'return true;'
+fault 'a session behind another one goes on' piano-osk.m '|| !gActive' ''
+fault 'its tries go on too' piano-osk.m 'else gUnconfirmed = false;' ''
+fault 'the lock not looked at on waking' piano-osk.m 'gLocked |= locked;' 'gLocked = locked;'
+fault 'a lock forgotten on waking' piano-osk.m 'gLocked |= locked;' ''
+fault 'the cover not looked at on waking' piano-osk.m 'refreshCoverAttached();
+    drainHid' 'drainHid'
 fault 'touches taken while the lock screen comes' TouchKeyboard.m 'keys.deaf = YES;' ''
 fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'keys.deaf = YES;
     [self takeAway];' 'keys.deaf = YES; [self letGo]; [self settleAfter:0];'

@@ -92,10 +92,11 @@ typedef struct {
     bool applied;
 } OskSystem;
 
-// With what is wanted now and the switch as it reads, before a write and after it: false, it has to be written (again). Where it is
+// With what is wanted now and the switch as it reads, before a write and after it: false, it is not as it should be. KNOWN: the
+// preferences' server gave the reading; without that nothing is confirmed. Where it is
 // the only way to type it comes back whenever it is closed; otherwise it is closed once and is then the user's to open.
-static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool enabled) {
-    if (wanted == OSK_LEAVE || enabled == (wanted == OSK_ON)) system->applied = true;
+static inline bool osk_applied(OskSystem *system, enum OskState wanted, bool known, bool enabled) {
+    if (wanted == OSK_LEAVE || (known && enabled == (wanted == OSK_ON))) system->applied = true;
     else if (wanted == OSK_ON || wanted != system->wanted) system->applied = false;
     system->wanted = wanted;
     return system->applied;

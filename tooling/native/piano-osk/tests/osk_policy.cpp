@@ -92,7 +92,13 @@ static void testSystemKeyboard() {
         {OSK_ON, false, false},
     };
     OskSystem system = {OSK_LEAVE, true};
-    for (const auto &step : sequence) assert(osk_applied(&system, step.wanted, step.enabled) == step.applied);
+    for (const auto &step : sequence) assert(osk_applied(&system, step.wanted, true, step.enabled) == step.applied);
+
+    // A reading the preferences' server did not give confirms nothing, and does not take back what the user may do.
+    system = {OSK_LEAVE, true};
+    assert(!osk_applied(&system, OSK_ON, false, true) && osk_applied(&system, OSK_ON, true, true));
+    assert(!osk_applied(&system, OSK_OFF, false, false) && osk_applied(&system, OSK_OFF, true, false));
+    assert(osk_applied(&system, OSK_OFF, false, true) && !osk_applied(&system, OSK_ON, false, true));
 }
 
 static void testFocus() {

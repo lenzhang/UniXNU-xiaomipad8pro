@@ -10,7 +10,8 @@
 //   - Universal Access's Assistive Control settings change, also posted when the user closes the keyboard
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
-//   - After a write of the system keyboard's switch that did not take, a few tries 2 s apart (tryAgain); none once it has
+//   - Waking, and the session's turn after another user's
+//   - While the system keyboard's switch is not as it should be, tries 2 s apart, later 5 s (tryAgain); none once it is
 //
 // It writes the system keyboard's own switch and its own input source, and no other setting; it holds no power assertion.
 //
@@ -84,10 +85,13 @@ static bool gStderr = false;
 static bool gRunning = false;
 static UaBackend gUa;
 static OskSystem gSystem = {OSK_LEAVE, true};
-// A write of its switch that did not take: tried again so many times, so far apart, and then with the next event.
-enum { kTries = 4, kTryAfter = 2 };
-static int gTries = 0;         // left
-static bool gTryDue = false;   // a try is on its way, never two
+// A switch that is not as it should be: tried again so many times, so far apart. After that a keyboard too many waits for the next
+// event; the only way to type is tried on, less often, until it is there.
+enum { kTries = 4, kTryAfter = 2, kLaterTryAfter = 5 };
+static int gTries = 0;             // of the first ones, left
+static bool gUnconfirmed = false;  // it is not, or nobody knows
+static bool gTryDue = false;       // a try is on its way, never two
+static bool gActive = true;        // this session has the screen; another one's keyboard is that one's business
 
 static IONotificationPortRef gPort = NULL;
 static io_iterator_t gCoverMatchIter = 0;
@@ -373,40 +377,50 @@ static bool dwellEnabled(void) {
 
 // Universal Access writes the keyboard's switch and, from the second argument, the user's setting for clicking by resting the
 // pointer: it gets the value that is there. The other two start or stop Assistive Control for the two. It returns nothing: the
-// switch is read afterwards, from the preferences' server and not from what this process remembers.
-static void setSystemKeyboard(bool on) {
-    CFPreferencesAppSynchronize(UA_DOMAIN);
-    gUa.setEnabled(on, dwellEnabled(), true, true);
-    CFPreferencesAppSynchronize(UA_DOMAIN);
+// switch is read afterwards.
+static void setSystemKeyboard(bool on) { gUa.setEnabled(on, dwellEnabled(), true, true); }
+
+// The switch as it is, not as this process remembers it. False: the preferences' server did not answer.
+static bool readSystemKeyboard(bool *on) {
+    const bool known = CFPreferencesAppSynchronize(UA_DOMAIN);
+    *on = gUa.isEnabled();
+    return known;
 }
 
 // True: the system's keyboard is as the rules want it.
 static bool fitSystemKeyboard(const char *trigger) {
     const OskFacts now = facts();
     const enum OskState wanted = osk_target(now).system;
-    const bool before = gUa.isEnabled();
-    if (osk_applied(&gSystem, wanted, before)) return true;
-    setSystemKeyboard(wanted == OSK_ON);
-    const bool after = gUa.isEnabled(), applied = osk_applied(&gSystem, wanted, after);
+    bool before, after;
+    bool known = readSystemKeyboard(&before);
+    if (osk_applied(&gSystem, wanted, known, before)) return true;
+    after = before;
+    if (before != (wanted == OSK_ON)) {
+        setSystemKeyboard(wanted == OSK_ON);
+        known = readSystemKeyboard(&after);
+    }
+    const bool applied = osk_applied(&gSystem, wanted, known, after);
     note("trigger=%s keyboard=%d login-or-locked=%d touch-keyboard=%d -> system keyboard %s, enabled=%d->%d%s", trigger, now.keyboard,
-         now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(wanted), before, after, applied ? "" : ", not applied");
+         now.loginOrLocked, now.touchKeyboard == OSK_TOUCH_THERE, stateName(wanted), before, after,
+         applied ? "" : known ? ", not applied" : ", not known");
     return applied;
 }
 
 static void tryAgain(void) {
-    if (!gTries || gTryDue) return;
+    if (gTryDue || !gUnconfirmed || (!gTries && gSystem.wanted != OSK_ON)) return;
     gTryDue = true;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kTryAfter * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+    const int seconds = gTries ? kTryAfter : kLaterTryAfter;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         gTryDue = false;
-        if (!gTries) return;
-        CFPreferencesAppSynchronize(UA_DOMAIN);
-        gTries = fitSystemKeyboard("again") ? 0 : gTries - 1;
+        if (!gUnconfirmed) return;
+        if (gTries) --gTries;
+        gUnconfirmed = !fitSystemKeyboard("again");
         tryAgain();
     });
 }
 
 static void reconcile(const char *trigger) {
-    if (!gUa.ready) return;
+    if (!gUa.ready || !gActive) return;
     const enum OskState touch = osk_target(facts()).touch;
     if (touch != OSK_LEAVE) setTouchKeyboard(touch == OSK_ON);
     switch (osk_touch_step(&gTouchKeyboard, touch)) {
@@ -415,7 +429,8 @@ static void reconcile(const char *trigger) {
         case OSK_NO_STEP: break;
     }
 
-    gTries = fitSystemKeyboard(trigger) ? 0 : kTries;
+    gTries = kTries;
+    gUnconfirmed = !fitSystemKeyboard(trigger);
     tryAgain();
 }
 
@@ -424,7 +439,6 @@ static void reconcile(const char *trigger) {
 static void settle(int left) {
     if (!left) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        CFPreferencesAppSynchronize(UA_DOMAIN);
         reconcile("settle");
         settle(left - 1);
     });
@@ -484,7 +498,6 @@ static void uaChangedCallback(CFNotificationCenterRef center, void *observer, CF
         poster == getpid()) {
         return;
     }
-    CFPreferencesAppSynchronize(UA_DOMAIN);
     if (gRunning) reconcile("ua-changed");
 }
 
@@ -579,6 +592,25 @@ static void hidMatchedCallback(void *ctx, io_iterator_t iterator) {
 static void hidTerminatedCallback(void *ctx, io_iterator_t iterator) {
     (void)ctx;
     drainHidTerminated(iterator, true);
+}
+
+// Awake, or this session's turn again: what was told meanwhile may still be on its way, or was told to nobody. A lock is taken from
+// here, its end only from its own notice: the screen may be about to lock.
+static void lookAgain(const char *trigger) {
+    const bool locked = gLocked;
+    readLocked();
+    gLocked |= locked;
+    refreshCoverAttached();
+    drainHidTerminated(gHidTermIter, false);
+    drainHidMatched(gHidMatchIter, false);
+    note("%s: locked=%d cover=%d ext=%u", trigger, gLocked, gCoverAttached, gExternalCount);
+    reconcile(trigger);
+}
+
+static void sessionActive(bool active) {
+    gActive = active;
+    if (active) lookAgain("session-active");
+    else gUnconfirmed = false;
 }
 
 static void probe(void) {
@@ -677,6 +709,15 @@ int main(int argc, char **argv) {
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, lockCallback, SCREEN_UNLOCKED,
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+        [workspace addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:nil
+                           usingBlock:^(NSNotification *n) { (void)n; lookAgain("wake"); }];
+        if (!atLoginWindow()) {
+            [workspace addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:nil
+                               usingBlock:^(NSNotification *n) { (void)n; sessionActive(false); }];
+            [workspace addObserverForName:NSWorkspaceSessionDidBecomeActiveNotification object:nil queue:nil
+                               usingBlock:^(NSNotification *n) { (void)n; sessionActive(true); }];
+        }
         readLocked();
 
         removeOldMarks();

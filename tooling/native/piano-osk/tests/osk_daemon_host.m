@@ -30,7 +30,8 @@ static struct {
     __unsafe_unretained NSString *name;
     uid_t uid;
     bool locked, switchControl, cover, launches, dies;
-    int opened, ending, panelCalls, refuses;  // refuses: so many writes of the switch do nothing
+    int opened, ending, panelCalls, refuses, badSyncs;  // so many writes of the switch do nothing, so many synchronizations fail
+    bool lost, slow;  // a write the server never got; the last timer is one of the later ones
 } world;
 static NSMutableDictionary<NSString *, id> *prefs;
 static NSMutableArray<NSString *> *writes;
@@ -52,7 +53,18 @@ static void setValue(CFStringRef key, CFPropertyListRef value, CFStringRef domai
     prefs[at(key, domain)] = (__bridge id)value;
     [writes addObject:at(key, domain)];
 }
-static Boolean synchronize(CFStringRef domain) { (void)domain; return true; }
+// While it fails the process reads what it wrote itself; the server never got that.
+static Boolean synchronize(CFStringRef domain) {
+    if (![(__bridge NSString *)domain isEqual:@"com.apple.universalaccess"]) return true;
+    if (world.badSyncs) {
+        --world.badSyncs;
+        world.lost = true;
+        return false;
+    }
+    if (world.lost) prefs[@UA "virtualKeyboardOnOff"] = @NO;
+    world.lost = false;
+    return true;
+}
 
 static Boolean uaIsEnabled(void) { return [prefs[@UA "virtualKeyboardOnOff"] boolValue]; }
 static Boolean uaSwitchControl(void) { return world.switchControl; }
@@ -213,11 +225,13 @@ static HostApplication *launchApplication(uid_t user) {
 
 @interface HostWorkspace : NSObject
 + (instancetype)sharedWorkspace;
+- (NSNotificationCenter *)notificationCenter;
 - (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)how
            completionHandler:(void (^)(HostApplication *app, NSError *error))handler;
 @end
 @implementation HostWorkspace
 + (instancetype)sharedWorkspace { return [self new]; }
+- (NSNotificationCenter *)notificationCenter { return [NSNotificationCenter new]; }
 - (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)how
            completionHandler:(void (^)(HostApplication *app, NSError *error))handler {
     assert([url.path isEqual:@TOUCH_KEYBOARD_APP] && !how.activates);
@@ -230,7 +244,11 @@ static HostApplication *launchApplication(uid_t user) {
 
 static uid_t userID(void) { return world.uid; }
 static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(world.locked)}); }
-static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block) { (void)when, (void)queue; [later addObject:block]; }
+static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block) {
+    (void)queue;
+    world.slow = when > dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+    [later addObject:block];
+}
 
 #define CFPreferencesCopyAppValue copyValue
 #define CFPreferencesGetAppBooleanValue boolValue
@@ -322,7 +340,7 @@ static void begin(uid_t uid) {
     if (gExit) dispatch_source_cancel(gExit);
     gExit = nil;
     gSystem = (OskSystem){OSK_LEAVE, true};
-    gTries = 0, gTryDue = false;
+    gTries = 0, gUnconfirmed = gTryDue = false, gActive = true;
     [iterator addObject:@(kCover)];
     drainCoverIterator(0, false);
     [iterator addObjectsFromArray:devices.allKeys];
@@ -503,6 +521,18 @@ static int runLater(int limit) {
     return count;
 }
 
+// COUNT tries one after the other that all fail. EITHER: the timer may be from before the last event.
+enum Pace { EITHER, QUICK, SLOW };
+static void runTries(int count, enum Pace pace) {
+    for (int i = 0; i < count; ++i) {
+        assert(later.count == 1 && !systemKeyboard());
+        assert(pace == EITHER || world.slow == (pace == SLOW));
+        dispatch_block_t next = later.firstObject;
+        [later removeAllObjects];
+        next();
+    }
+}
+
 // Universal Access does not take the first writes: the keyboard is there, or gone, with one of the next, and then no timer runs.
 static void testRefused(void) {
     fresh(@"lock screen, the switch refused");
@@ -523,14 +553,37 @@ static void testRefused(void) {
     assert(systemKeyboard() && !later.count);
     prefs[@UA "virtualKeyboardOnOff"] = @NO;
 
-    // Never taken: the tries end, and the next event brings new ones.
+    // Refused five times and then taken without a word: nobody tells, and it is there all the same.
+    world.refuses = 5;
+    setLocked(true);
+    runTries(4, QUICK);
+    assert(!world.refuses && !systemKeyboard() && later.count == 1);
+    assert(runLater(1) == 1 && systemKeyboard());
+    // Off is tried four times and then waits for the next event.
+    world.refuses = 1000;
+    setLocked(false), pump(0.1);
+    assert(runLater(4) == 4 && systemKeyboard());
+    world.refuses = 0;
+    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
+    assert(!systemKeyboard() && !later.count);
+    // Refused for long: tried on, less often, one at a time.
     world.refuses = 1000;
     setLocked(true);
-    const int calls = world.panelCalls;
-    assert(runLater(10) >= 2 && !systemKeyboard() && world.panelCalls > calls);
+    runTries(4, QUICK), runTries(30, SLOW);
+    // An event brings the quick ones back. A keyboard that is attached meanwhile, or the unlock, ends them: nothing turns it on.
     uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
-    assert(!systemKeyboard() && later.count == 1);
+    runTries(1, SLOW), runTries(3, QUICK), runTries(1, SLOW);
     world.refuses = 0;
+    setCover(true), pump(0.15);
+    assert(runLater(1) == 1 && !systemKeyboard());
+    world.refuses = 1000;
+    setCover(false);
+    runTries(6, EITHER);
+    world.refuses = 0;
+    setLocked(false), pump(0.1);
+    assert(runLater(1) == 1 && !systemKeyboard() && touchKeyboard());
+    world.refuses = 1;
+    setLocked(true);
     assert(runLater(1) == 1 && systemKeyboard());
     // Unlocked before the next try: the keyboard is not wanted any more, and the try writes nothing.
     world.refuses = 1;
@@ -557,6 +610,65 @@ static void testRefused(void) {
     world.refuses = 1;
     setCover(false);
     assert(!systemKeyboard() && runLater(1) == 1 && systemKeyboard());
+    // The last keyboard goes long after the looks have ended, and nobody tells when the switch works again.
+    setCover(true);
+    world.refuses = 5;
+    setCover(false);
+    runTries(4, QUICK);
+    assert(!systemKeyboard() && runLater(1) == 1 && systemKeyboard());
+    onlyOurs();
+
+    fresh(@"lock screen, the preferences' server does not answer");
+    begin(501);
+    world.badSyncs = 2;
+    setLocked(true);
+    assert(!world.badSyncs && later.count == 1);  // it reads as on, and is not
+    assert(runLater(1) == 1 && systemKeyboard() && !world.lost);
+    onlyOurs();
+}
+
+// Waking and the session's turn look at everything again; a session behind another one's does nothing.
+static void testLookAgain(void) {
+    fresh(@"awake, before the word of the lock");
+    begin(501);
+    world.locked = true;
+    lookAgain("wake");
+    assert(systemKeyboard() && !later.count);
+    // Refused while asleep; nobody tells of the cover either.
+    prefs[@UA "virtualKeyboardOnOff"] = @NO;
+    world.refuses = 1;
+    lookAgain("wake");
+    assert(!systemKeyboard() && later.count == 1);
+    world.cover = true;
+    lookAgain("wake"), pump(0.15);
+    assert(runLater(1) == 1 && !systemKeyboard());
+    world.cover = false;
+    // The lock's end is its own notice's.
+    world.locked = false;
+    lookAgain("wake");
+    assert(systemKeyboard());
+    setLocked(false), pump(0.1);
+    assert(!systemKeyboard() && touchKeyboard() && !later.count);
+    onlyOurs();
+
+    fresh(@"another user's turn while the switch is refused");
+    begin(501);
+    world.refuses = 1000;
+    setLocked(true);
+    runTries(5, EITHER);
+    sessionActive(false);
+    const int calls = world.panelCalls, opened = world.opened;
+    world.refuses = 0;
+    assert(runLater(1) == 1);
+    setCover(true), setCover(false), setLocked(true), uaChangedCallback(NULL, NULL, NULL, NULL, NULL), pump(0.1);
+    assert(world.panelCalls == calls && world.opened == opened && !systemKeyboard() && !later.count);
+    sessionActive(true);
+    assert(systemKeyboard() && !later.count);
+    setLocked(false), pump(0.1);
+    // What the user opened stays open over another's turn.
+    prefs[@UA "virtualKeyboardOnOff"] = @YES;
+    sessionActive(false), sessionActive(true);
+    assert(systemKeyboard() && touchKeyboard());
     onlyOurs();
 }
 
@@ -613,6 +725,7 @@ int main(void) {
         testLoginWindow(true);
         testFailures();
         testRefused();
+        testLookAgain();
         testTwoUsers();
         testOldMarks();
         puts("osk daemon PASS");
