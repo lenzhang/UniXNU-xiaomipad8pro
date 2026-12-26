@@ -26,7 +26,17 @@ class Profile(unittest.TestCase):
         wanted = dict(arg.partition('=')[::2] for arg in before[0].split())
         wanted['piano-sleep-wake'] = '23'
         self.assertEqual(wanted, dict(arg.partition('=')[::2] for arg in after[0].split()))
-        self.assertIn('piano-sleep-wake=23', after[3]['builder']['--arg'])
+        self.assertEqual(after[1], before[1])
+        for a, b in ((before[0], after[0]), (before[2], after[2])):
+            old, new = a.split(), b.split()
+            old.remove('piano-sleep-wake=19')
+            new.remove('piano-sleep-wake=23')
+            self.assertEqual(old, new)
+        old = before[3]['builder']
+        new = dict(after[3]['builder'])
+        new['--arg'] = list(new['--arg'])
+        new['--arg'].remove('piano-sleep-wake=23')
+        self.assertEqual(old, new)
 
 
 if __name__ == '__main__':
