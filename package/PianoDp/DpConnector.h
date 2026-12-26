@@ -9,9 +9,9 @@ namespace pianodp {
 inline PortEvent decodeLivePortEvent(const uint8_t *data, uint32_t length)
 {
   // pmic_glink header type 1 or 2 (PMIC_GLINK_NOTIFY, what the SM8750 firmware sends for PANs; Linux does not gate on it).
-  const uint32_t type = data ? le32At(data + 4) : 0;
-  if (!data || length != kNotifyBytes || (type != 1 && type != 2) ||
-      (le32At(data + 8) & 0xffffu) != kPanNotify) return {};
+  if (!data || length < 12) return {};
+  const uint32_t type = le32At(data + 4);
+  if ((type != 1 && type != 2) || (le32At(data + 8) & 0xffffu) != kPanNotify) return {};
   return decodePortEvent(data, length);
 }
 
@@ -27,6 +27,8 @@ inline bool dpWitness(const PianoUsbcDpObservation &sample, uint64_t now, int gp
 class DpConnector {
  public:
   static constexpr uint64_t kPendingPanMs = 15000;
+
+  bool changesRoute(const PortEvent &pan) const { return pan.valid && activeDpRoute(pan) && activeDpRoute(pan) != route_; }
 
   void ingest(const PortEvent &pan, const PianoUsbcDpObservation &sample, uint64_t now)
   {

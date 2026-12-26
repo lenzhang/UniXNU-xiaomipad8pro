@@ -15,6 +15,10 @@ extern "C" {
 /* PianoPower's thread only: the notification as received (data, length) to every registered client, in slot order. Returns the
  * number of clients called. */
 unsigned piano_port_publish(const uint8_t *data, uint32_t length);
+enum { PianoRouteNone, PianoRouteWaiting, PianoRouteApplied, PianoRouteFailed };
+void piano_port_route_init(void (*wake)(void *), void *context);
+unsigned piano_port_route_state(uint32_t sequence);
+void piano_port_route_cancel(void);
 /* Host tests only (built with PIANO_PORT_EVENTS_TEST): every slot free again, the count back to 0. */
 void piano_port_reset_for_test(void);
 

@@ -698,9 +698,9 @@ bool hostSwitchLogged(SwitchResult &sw)
   sw = hostSwitch(gHal, policy());
   const CoreWords &f = sw.found, &n = sw.now;
   note("host switch: %s GSNPSID %08x GVERSION %08x; found GCTL %08x (PRTCAPDIR %u) DCTL %08x (run/stop %u, halted %u in %u us) GEVNTSIZ "
-       "%08x, GUCTL1 %08x, GHWPARAMS0 %08x 1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
+       "%08x, GUCTL %08x, GUCTL1 %08x, GHWPARAMS0 %08x 1 %08x, override %u of 3, UTMI as PIPE %u; DCTL.CSFTRST %s in %u us, GCTL soft reset %s",
        ipName(sw.gsnpsid), sw.gsnpsid, sw.gversion, f.gctl, prtcap(f.gctl), f.dctl, sw.wasRunning, sw.devHalted, sw.haltUs, f.gevntsiz,
-       f.guctl1, sw.ghwparams0, sw.ghwparams1,
+       f.guctl, f.guctl1, sw.ghwparams0, sw.ghwparams1,
        unsigned((f.qsHs & pianohw::kQsUtmiOtgVbusValid) != 0) + unsigned((f.qsHs & pianohw::kQsSwSessvldSel) != 0) +
            unsigned((f.qsSs & pianohw::kQsLane0PwrPresent) != 0),
        unsigned(utmiAsPipeBits(f.qsGeneral)), sw.csftrst ? "cleared" : "-", sw.csftrstUs, sw.gctlReset ? "pulsed 100 ms" : "not needed");
@@ -2955,6 +2955,9 @@ void portManager(IOService *self)
         a = SwitchAction::none;
       } else if (gArgs.handoff == 6 && !sharedDomain(diagnostic)) {
         rs.defer(nowMs() + 2000);
+      } else if (!diagnostic && RoleSwitch::deviceBusy(dwc3Ask(pianousb::kAskState, 0))) {
+        // No release while the device worker is taking or returning ownership.
+        rs.defer(nowMs() + 2000);
       } else if (needsSource && !source.valid(previous, nowMs()) && !powerSettled) {
         // G3 (P7): PianoPower is quiescing the daily charging stack (the pump exits LOAN, MiPPS drains its cleanup):
         // hold or renew the ticket and wait; the loan begins once the settled flag is fresh, so the admission budget
@@ -3045,7 +3048,11 @@ void portManager(IOService *self)
           }
           note("usb-a2b loan FAILED return %s step=%s", gLoan.phase == LoanPhase::device ? "device" : "HELD for boot guard", gLoanFailure);
         }
-        rs.done(a, ok, nowMs());
+        const bool deviceReturned = !diagnostic && gLoan.phase == LoanPhase::device;
+        rs.admission(ok, free, deviceReturned, nowMs());
+        if (!ok && !free && deviceReturned)
+          note("usb-a2b gen %u epoch %llu release cancelled or repaired, device confirmed, retry after 2 s",
+               route.generation, (unsigned long long)route.epoch);
         if (!ok && !rs.failedThisConnection) gLoan.retryAdmission();   // the RoleSwitch retry may begin a new loan on this cable
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning())

@@ -131,6 +131,10 @@ typedef struct {
 int piano_port_events(const PianoPortClient *client, void *context);
 /* The port notifications PianoPower received this boot so far (0 while the DSP is not up, below level 2, or nothing was plugged). */
 uint32_t piano_port_seen(void);
+/* The DP client can claim a changed HPD-high route during delivery. Its
+ * worker reports the DIO attempt before AUX. Neither call authorizes IO. */
+void piano_port_route_claim(uint32_t sequence);
+void piano_port_route_done(uint32_t sequence, int routed);
 
 #ifdef __cplusplus
 }

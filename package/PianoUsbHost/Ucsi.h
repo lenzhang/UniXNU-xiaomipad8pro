@@ -285,7 +285,7 @@ inline PortNotification decodePort(const uint8_t *d, uint32_t length)
   p.port = d[12];
   p.orientation = d[13];
   p.mux = d[14];
-  if (length >= 32) {
+  if (length >= 21) { // last byte consumed by the route, reserved tail optional
     p.full = true;
     p.vid = get16(d + 16);
     p.dp = d[20];

@@ -102,12 +102,15 @@ void testRouteInvalidation()
   parked(h);
   CHECK(!h.probes && !h.irqReads && h.notices.empty());
 
-  h.signal(true, false, 3, 1);
+  const auto attach = panMessage(true, false, 3, 1);
+  std::array<uint8_t, kNotifyBytes + 1> extended{};
+  std::copy(attach.begin(), attach.end(), extended.begin());
+  extended.back() = 0xa5;
+  h.receive(extended.data(), extended.size());
   h.advance(Handoff::kDebounceMs);
   active(h, kDpHbr2Khz, 4, 1920, 1080, 148500000);
   auto foreign = panMessage(false, true, 3, 1);
-  h.receive(foreign.data(), foreign.size() - 1);
-  h.receive(foreign.data(), foreign.size() + 1);
+  h.receive(foreign.data(), 20); // missing the HPD byte
   foreign[12] = 1;
   h.receive(foreign.data(), foreign.size());
   h.run();
@@ -136,7 +139,7 @@ void testRouteInvalidation()
   CHECK(h.probes == 3 && h.panel.present(panelFlip));
   auto replaced = panMessage(true, true, 3, 1);
   replaced[11] = 0; // header SVID changed, even though payload SVID and HPD stayed set
-  h.receive(replaced.data(), replaced.size());
+  h.receive(replaced.data(), replaced.size() - 1); // optional tail shortened
   h.run();
   parked(h);
 

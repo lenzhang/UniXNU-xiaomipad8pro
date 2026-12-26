@@ -380,7 +380,7 @@ PianoDp: survey done: N MMIO loads, 0 stores; N pages mapped, 0 map failures
 **D2, the port events** (`piano-dp=1` with `piano-power=2`; `DpPort.h`). PianoPower's new fan-out (`PortEvents.c`, one hook after its
 codec took a notification and queued the acknowledgement) hands each notification's bytes to PianoDp on PianoPower's thread; PianoDp
 copies it into a 16-entry ring and wakes its own thread, which sleeps otherwise (no polling; one status line 3 minutes in when nothing
-came). Decoded as Linux does (exactly 32 bytes, port < 3, SVID from the opcode word) and run through a per-port state machine; each
+came). Decoded as Linux does (through the route byte @20 at least, the reserved tail is optional; port < 3, SVID from the opcode word) and run through a per-port state machine; each
 change is one line, plus the raw bytes of the first `piano-dp-raw` (16) notifications. A plug's would-be writes are logged as a plan
 (the DIO4485 words, the QMP mode, the lanes and the standard modes they carry at HBR2), nothing is written. The first HPD high
 re-reads the survey's gates (still read only) to show that nothing lit the path. Expected per event:
