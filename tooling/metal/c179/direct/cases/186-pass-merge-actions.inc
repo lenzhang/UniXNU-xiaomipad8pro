@@ -2,8 +2,7 @@
 // dm-186: render-pass merge keeps every pass's store and resolve actions (Dawn
 // MultisampledRenderingTest.ResolveOneMultisampledTextureTwice).
 //
-// On this device MTLGPUFamilyCommon2 is NO (DirectDevice.inc), so Dawn enables
-// EmulateStoreAndMSAAResolve by default and encodes the test as four render encoders on one 4x MSAA
+// With EmulateStoreAndMSAAResolve enabled, Dawn encodes the test as four render encoders on one 4x MSAA
 // target M: draw with Store, resolve pass into A (LOAD + MultisampleResolve), drawless pass with
 // Load + Store, resolve pass into B (Load + MultisampleResolve). Merging the pass pair into A must
 // both store M and resolve A (StoreAndMultisampleResolve), or the next pass loads an unstored M.
