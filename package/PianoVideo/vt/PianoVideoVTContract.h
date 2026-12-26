@@ -328,6 +328,69 @@ __attribute__((noinline)) inline bool sampleFormat(const vtwire::Atom &fdsc,cons
   codec::Config incoming;
   return sampleFormat(fdsc,cfg,incoming);
 }
+// A grid is assembled on the CPU. The picture limits apply to each HEVC
+// decode, independently of the size of the IOSurface receiving the grid.
+constexpr uint32_t CanvasSide = session::kMaxDecodeWidth;
+constexpr const char *GridKeys[] = {
+  "DecoderCanClipEdges", "MaximumCanvasWidth", "MaximumCanvasHeight", "MaximumCanvasRowBytes",
+  "MinimumDecodableWidth", "MinimumDecodableHeight", "MinimumTileWidth", "MinimumTileHeight",
+  "MaximumTileWidth", "MaximumTileHeight", "TileByteAlignment", "TileWidthPixelAlignment", "TileHeightPixelAlignment"
+};
+constexpr unsigned GridFields = sizeof GridKeys / sizeof *GridKeys;
+// Upper bound including two para headers, two bplist headers/trailers,
+// dictionaries and their references, 2-byte offsets, ASCII length markers
+// and the largest scalar (64-bit integer). Only short keys and small dicts.
+constexpr unsigned gridReplyCapacity() {
+  unsigned bytes = vtwire::HeaderBytes + 2 * (16 + 40 + 3);
+  auto field = [](const char *key) {
+    unsigned n = 0;
+    while (key[n]) ++n;
+    return 2 + 2 + 3 + n + 2 + 9;
+  };
+  for (auto key : GridKeys) bytes += field(key);
+  return bytes + field("PixelFormatType") + field("IOSurfaceProperties") + 4; // one-item array
+}
+inline bool gridReply(vtwire::Writer &out, const uint8_t *sessionId, const codec::Config &config,
+                      bool wide, vtwire::Plist &tree) {
+  tree.reset();
+  const int format = tree.integer(config.pixelFormat());
+  const int canvasKeys[] = {tree.string("IOSurfaceProperties"), tree.string("PixelFormatType")};
+  const int canvasValues[] = {tree.dict(nullptr,nullptr,0), tree.array(&format,1)};
+  out.header(vtwire::cc("TDsr"),0,sessionId,0);
+  out.plist(vtwire::cc(",cba"),tree,tree.dict(canvasKeys,canvasValues,2));
+  // Plist serializes the whole node arena, even nodes outside the selected root.
+  tree.reset();
+  const uint32_t limits[] = {1,CanvasSide,CanvasSide,CanvasSide*2,96,96,96,96,
+    wide ? session::kWideHevcWidth : codec::kHevcMaxWidth,
+    wide ? session::kWideHevcHeight : codec::kHevcMaxHeight,1,2,2};
+  static_assert(GridFields == sizeof limits / sizeof *limits && GridFields < 15);
+  int keys[GridFields], values[GridFields];
+  for (unsigned i=0;i<GridFields;++i) {
+    keys[i]=tree.string(GridKeys[i]);
+    values[i]=i ? tree.integer(limits[i]) : tree.boolean(true);
+  }
+  out.plist(vtwire::cc(",tdr"),tree,tree.dict(keys,values,GridFields));
+  return out.ok();
+}
+
+struct TileRegion {
+  uint32_t left=0, top=0, columns=0, rows=0, destX=0, destY=0;
+  uint8_t uuid[16]={};
+  bool read(const uint8_t *m, uint32_t n) {
+    using namespace vtwire;
+    Param p;
+    if (!param(m,n,cc(",uui"),p) || p.type!=cc("=uui") || p.size!=sizeof uuid) return false;
+    memcpy(uuid,p.value,sizeof uuid);
+    auto pair = [&](uint32_t key,uint32_t type,uint32_t &a,uint32_t &b) {
+      if (!param(m,n,key,p) || p.size!=8 || p.type!=type) return false;
+      a=be32(p.value);
+      b=be32(p.value+4);
+      return (a|b)<=INT32_MAX;
+    };
+    return pair(cc(",opb"),cc("=32p"),destX,destY) && pair(cc(",tco"),cc("=32p"),left,top) &&
+           pair(cc(",tcd"),cc("=32s"),columns,rows);
+  }
+};
 struct InputReport {
   FrameClock clock;
   int64_t token = 0;
@@ -343,19 +406,29 @@ struct InputReport {
   bool sampleTableAbsent = false, overEnvelope = false;
 };
 inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const codec::Config *cfg = nullptr,
-                         codec::Config *scratch = nullptr, uint32_t cap = kMaxAuBytes) {
+                         codec::Config *scratch = nullptr, uint32_t cap = kMaxAuBytes, TileRegion *tile = nullptr) {
   r = InputReport{};
-  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,vtwire::cc(",frm"),r.token))) return false;
+  const auto key = vtwire::cc(tile ? ",til" : ",frm");
+  if (!message(m,n) || !(r.hasToken = vtwire::paramS64(m,n,key,r.token))) return false;
   vtwire::Param p; vtwire::Atom sbuf,sdat;
   if (cfg) {
-    if (!vtwire::param(m,n,vtwire::cc(",frm"),p) || p.type != vtwire::cc("=s64") || p.size != 8) { r.transportReject = true; return false; }
+    if (!vtwire::param(m,n,key,p) || p.size != 8) { r.transportReject = true; return false; }
+    if (tile) {
+      r.decision = "tile-region";
+      if (!tile->read(m,n)) return false;
+    }
     r.decision = "decode-flags";
-    if (!vtwire::param(m,n,vtwire::cc(",dfl"),p) || p.type != vtwire::cc("=u32") || p.size != 4) { r.transportReject = true; return false; }
-    r.flags = vtwire::be32(p.value);
-    // selector3 only enqueues; a separate worker owns synchronous completion.
-    if (r.flags & ~15u) { r.transportReject = true; return false; }
-    r.decision = "unsupported-frame-options";
-    if (vtwire::param(m,n,vtwire::cc(",fop"),p)) { r.transportReject = true; return false; }
+    if (vtwire::param(m,n,vtwire::cc(",dfl"),p)) {
+      if (p.size!=4 || (p.type!=vtwire::cc("=u32") && !(tile && p.type==vtwire::cc("=s32")))) {
+        r.transportReject = true; return false;
+      }
+      r.flags = vtwire::be32(p.value);
+    } else if (!tile) { r.transportReject = true; return false; }
+    if (!tile) {
+      if (r.flags & ~15u) { r.transportReject = true; return false; }
+      r.decision = "unsupported-frame-options";
+      if (vtwire::param(m,n,vtwire::cc(",fop"),p)) { r.transportReject = true; return false; }
+    }
   }
   r.decision = "sample-parameter";
   if (!vtwire::param(m,n,vtwire::cc(",sbf"),p)) return false;
@@ -378,22 +451,36 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     const bool sizesPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes);
     const bool timingPresent = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("stia"),timing);
     r.sampleTableAbsent = !sizesPresent && !timingPresent;
-    if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
-        (sizesPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes)) ||
-        (timingPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72))) return false;
-    auto finiteTime = [&](const uint8_t *q, bool required) {
-      const uint32_t scale = le32(q+8), flags = le32(q+12);
-      if (!required && flags == 0) return true; // explicitly invalid DTS is legal
-      return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
-    };
-    if (timingPresent && (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false))) return false;
-    const bool hasOutputPts = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts);
-    if (hasOutputPts &&
-        (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
-    if (timingPresent && !r.clock.read(timing.body+48,FrameClock::Decode))
-      r.clock.read(timing.body+24,FrameClock::Presentation);
-    if (r.clock.source == FrameClock::None && hasOutputPts)
-      r.clock.read(outputPts.body,FrameClock::OutputPresentation);
+    if (tile) {
+      // A still has no media clock. Reject multiple samples and impossible
+      // data lengths, but allow absent tables and trailing container padding.
+      if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) &&
+          (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size!=4 || le32(number.body)!=1)) return false;
+      if (sizesPresent) {
+        if (!unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes)) return false;
+        if (sizes.size) {
+          if (sizes.size!=4 || !le32(sizes.body) || le32(sizes.body)>r.bytes) return false;
+          r.bytes=le32(sizes.body);
+        }
+      }
+    } else {
+      if (!unique(sbuf.body,sbuf.size,vtwire::cc("nsmp"),number) || number.size != 4 || le32(number.body) != 1 ||
+          (sizesPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("ssiz"),sizes) || sizes.size != 4 || le32(sizes.body) != r.bytes)) ||
+          (timingPresent && (!unique(sbuf.body,sbuf.size,vtwire::cc("stia"),timing) || timing.size != 72))) return false;
+      auto finiteTime = [&](const uint8_t *q, bool required) {
+        const uint32_t scale = le32(q+8), flags = le32(q+12);
+        if (!required && flags == 0) return true; // explicitly invalid DTS is legal
+        return (flags & 1) && !(flags & ~3u) && scale && scale <= 0x7fffffffu;
+      };
+      if (timingPresent && (!finiteTime(timing.body,false) || !finiteTime(timing.body+24,true) || !finiteTime(timing.body+48,false))) return false;
+      const bool hasOutputPts = vtwire::find(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts);
+      if (hasOutputPts &&
+          (!unique(sbuf.body,sbuf.size,vtwire::cc("opts"),outputPts) || outputPts.size != 24 || !finiteTime(outputPts.body,true))) return false;
+      if (timingPresent && !r.clock.read(timing.body+48,FrameClock::Decode))
+        r.clock.read(timing.body+24,FrameClock::Presentation);
+      if (r.clock.source == FrameClock::None && hasOutputPts)
+        r.clock.read(outputPts.body,FrameClock::OutputPresentation);
+    }
     if (vtwire::find(sbuf.body,sbuf.size,vtwire::cc("crpt"),protectedAtom) ||
         vtwire::find(sbuf.body,sbuf.size,vtwire::cc("kdcr"),protectedAtom)) return false;
     r.decision = "sample-format-change";
@@ -690,6 +777,38 @@ struct Surface {
 };
 inline bool mappedSurfaceBounds(const Surface &s) {
   return s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX - s.size;
+}
+// Compute the destination spans once at admission. Coordinates are luma
+// pixels. Odd origins would share a chroma pair with a neighbouring tile.
+// Odd extents consume the final whole pair and the last chroma row.
+struct TileSpan { uint64_t offset=0; uint32_t bytes=0, rows=0; };
+inline bool tileSpans(const Surface &v,const TileRegion &r,uint32_t width,uint32_t height,
+                      uint32_t format,TileSpan (&span)[2]) {
+  const auto &y=v.plane[0], &uv=v.plane[1];
+  if (!mappedSurfaceBounds(v) || v.planes!=2 || v.format!=format ||
+      (format!=enc::k420v && format!=enc::k420f && format!=enc::kX420) ||
+      y.width>CanvasSide || y.height>CanvasSide || r.destX>=y.width || r.destY>=y.height ||
+      !r.columns || !r.rows || r.left>=width || r.top>=height ||
+      r.columns>width-r.left || r.rows>height-r.top ||
+      ((r.left|r.top|r.destX|r.destY)&1)) return false;
+  const uint32_t unit=format==enc::kX420 ? 2 : 1;
+  const uint32_t roomX=uint32_t(y.width)-r.destX, roomY=uint32_t(y.height)-r.destY;
+  const uint32_t w=r.columns<roomX ? r.columns : roomX, h=r.rows<roomY ? r.rows : roomY;
+  if (uv.width<(y.width+1)/2 || uv.height<(y.height+1)/2) return false;
+  uint64_t ends[2];
+  for (unsigned i=0;i<2;++i) {
+    const auto &p=v.plane[i];
+    const uint32_t element=unit<<i;
+    if (p.nonlinear || p.width>v.size/element || p.stride>v.size ||
+        (p.bytesPerElement && p.bytesPerElement!=element) ||
+        ((v.base|p.offset|p.stride)&(unit-1)) ||
+        !extent(p.offset,p.stride,p.height,p.width*element,v.size)) return false;
+    ends[i]=p.offset+(p.height-1)*p.stride+p.width*element;
+    const uint64_t start=p.offset+(r.destY>>i)*p.stride+uint64_t(r.destX)*unit;
+    span[i]={start,((w+i)>>i)*element,(h+i)>>i};
+    if (!extent(start,p.stride,span[i].rows,span[i].bytes,v.size)) return false;
+  }
+  return ends[0]<=uv.offset || ends[1]<=y.offset;
 }
 inline bool surfaceBounds(const Surface &s, uint32_t width, uint32_t height) {
   return width >= 96 && height >= 96 && width <= session::kWideHevcWidth && height <= session::kWideHevcHeight &&
