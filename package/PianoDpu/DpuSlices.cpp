@@ -7,7 +7,7 @@
 //   piano-dpu-refresh=plan|60|120|auto   plan: the verdict and the stores a switch would make, nothing written; 60 / 120: switch
 //                                        once at the start and stay; auto: the idle policy (DpuRefresh.h) fed by NativeGopDisplay's
 //                                        swaps (it calls PianoDpuSwap when it has the same argument)
-//   piano-dpu-modes=1|120|144            M3 fixed 60/120 Hz or the 144 Hz bandwidth qualification profile
+//   piano-dpu-modes=1|60|120|144            M3 fixed 60/120 Hz or the 144 Hz bandwidth qualification profile
 //                         (absent default 120, the installed rate; 0: no mode switching)
 //   piano-dpu-dyn-refresh=1             opt in to the hardware M3 pair when the panel is presented as external
 //   piano-dpu-refresh-db=0|1|2           the DSI timing shadow: 1 SunUEFI's place (default), 2 downstream's, 0 none (TOTAL directly)

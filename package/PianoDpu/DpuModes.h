@@ -40,7 +40,7 @@ constexpr unsigned kBootModeHz = 60, kInheritedModeHz = 120, kHighModeHz = 144;
 
 constexpr unsigned bootModeHz(uint32_t arg)
 {
-  if (arg == 1) return kBootModeHz;
+  if (arg == 1 || arg == kBootModeHz) return kBootModeHz;
   return arg == kInheritedModeHz || arg == kHighModeHz ? arg : 0;
 }
 

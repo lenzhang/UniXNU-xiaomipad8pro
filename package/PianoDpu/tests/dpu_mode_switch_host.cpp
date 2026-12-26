@@ -459,7 +459,7 @@ void qual1Underrun()
 void fixed120Boot()
 {
   static_assert(m::bootModeHz(1) == 60 && m::bootModeHz(120) == 120);
-  static_assert(!m::bootModeHz(0) && !m::bootModeHz(60) && !m::bootModeHz(90));
+  static_assert(!m::bootModeHz(0) && m::bootModeHz(60) == 60 && !m::bootModeHz(90));
   const m::Options options{.fixedHz = m::bootModeHz(120)};
   auto io = model::modeSwitchFixture();
   for (unsigned l = 0; l < 2; ++l) {

@@ -114,7 +114,7 @@ void testStartup()
   for (unsigned hz : {0u, 60u, 90u, 120u, 144u, UINT32_MAX}) {
     boot.numbers["piano-dpu-modes"] = hz;
     args = boot.slices();
-    const bool qualified = hz == 120 || hz == 144;
+    const bool qualified = hz == 60 || hz == 120 || hz == 144;
     CHECK(args.modeHz == (qualified ? hz : 0));
     CHECK(args.modesEnabled() == qualified && args.ahbVote == unsigned(qualified));
   }
