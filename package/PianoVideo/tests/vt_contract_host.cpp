@@ -123,7 +123,9 @@ static void streamTests() {
   for(auto nal:{picture(c,0,1,6,0),picture(c,0,1,6,300),picture(c,0,2,6,120),picture(c,0,1,8,120),picture(c,0,1,6,120,false,false),picture(c,0,1,6,120,false,true,1)}){
     auto bad=samples[1];appendNal(bad,nal);CHECK(!avc::accessUnit(bad.data(),uint32_t(bad.size()),c));
   }
-  auto changed=s;changed.back()^=1;for(auto nal:{changed,makePps(false),std::vector<uint8_t>{0x6c,0x80},std::vector<uint8_t>{0x05,0x80}}){auto bad=std::vector<uint8_t>{};appendNal(bad,nal);appendNal(bad,picture(c,2,0,0,0,true));CHECK(!avc::accessUnit(bad.data(),uint32_t(bad.size()),c));}
+  // One picture may mix slice types; what else a sample may carry is in avc_config_host.cpp.
+  {auto mixed=samples[1];appendNal(mixed,picture(c,2,1,6,120));CHECK(avc::accessUnit(mixed.data(),uint32_t(mixed.size()),c));}
+  for(auto nal:{makeSps(77,2),std::vector<uint8_t>{0x05,0x80}}){auto bad=std::vector<uint8_t>{};appendNal(bad,nal);appendNal(bad,picture(c,2,0,0,0,true));CHECK(!avc::accessUnit(bad.data(),uint32_t(bad.size()),c));}
   auto empty=std::vector<uint8_t>{};appendNal(empty,s);appendNal(empty,p);CHECK(!avc::accessUnit(empty.data(),uint32_t(empty.size()),c));
   auto protectedHeader=samples[1];protectedHeader[4]|=0x80;CHECK(!avc::accessUnit(protectedHeader.data(),uint32_t(protectedHeader.size()),c));
   auto badLength=samples[1];vtwire::put32(badLength.data(),uint32_t(badLength.size()));CHECK(!avc::accessUnit(badLength.data(),uint32_t(badLength.size()),c));

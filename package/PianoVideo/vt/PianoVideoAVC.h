@@ -61,10 +61,18 @@ struct Sps {
   uint32_t maxReorder = 0, maxDpb = 0;
   uint32_t timeScale = 0, fixedTick = 0;
   bool restricted = false; // VUI bitstream_restriction present: maxDpb is the stream's max_dec_frame_buffering, at least refs
+  bool rangeStated = false; // video_signal_type present: the stream itself says full or limited range
+  uint32_t vuiAt = 0;      // the bits before the VUI: all that decodes a sample
   bool deltaZero = false;  // POC type 1: delta_pic_order_always_zero_flag, no delta in the slice headers
   uint32_t codedWidth = 0, codedHeight = 0, width = 0, height = 0;
   uint32_t left = 0, top = 0, right = 0, bottom = 0;
   uint32_t color = 0x14000003; // unspecified video signal, limited-range
+  // A higher fixed clock; a stream without one counts as 30 pictures a second (codec::kDefaultFps).
+  bool faster(const Sps &v) const {
+    const uint64_t num = fixedTick ? timeScale : 60, den = fixedTick ? fixedTick : 1;
+    const uint64_t otherNum = v.fixedTick ? v.timeScale : 60, otherDen = v.fixedTick ? v.fixedTick : 1;
+    return num * otherDen > otherNum * den;
+  }
   uint32_t macroblocks() const { return (codedWidth / 16) * (codedHeight / 16); }
 };
 struct Pps { uint32_t id = 0, spsId = 0; bool bottomPoc = false, entropy = false; };
@@ -134,6 +142,7 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, cons
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
   if (s.width < 96 || s.height < 96 || s.width > limits.width || s.height > limits.height) return no("sps-size-limit");
   s.maxReorder = s.pocType == 2 ? 0 : s.refs; s.maxDpb = s.refs;
+  s.vuiAt = b.byte * 8 + b.bit;
   if (b.read(1)) {
     if (b.read(1) && b.read(8) == 255) b.read(32);   // the aspect ratio is the container's and the client's, whatever its value
     if (b.read(1)) b.read(1);
@@ -142,6 +151,7 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s, const Limits &limits, cons
       const bool description=b.read(1);uint32_t primaries=0,transfer=0,matrix=3;
       if(description){primaries=b.read(8);transfer=b.read(8);matrix=b.read(8);}
       s.color=matrix|(transfer<<8)|(primaries<<16)|(uint32_t(description)<<24)|(fullRange?kFullRange:0)|(format<<26)|kSignalType;
+      s.rangeStated=true;
     }
     if (b.read(1)) { b.ue(); b.ue(); }   // chroma sample location
     if (b.read(1)) {
@@ -195,10 +205,15 @@ inline bool pps(const uint8_t *p, uint32_t n, const Sps &s, Pps &v, const char *
 }
 // Zero bytes after a NAL are Annex-B padding (trailing_zero_8bits), left over by some muxers.
 inline uint32_t trimmed(const uint8_t *p, uint32_t n) { while (n > 1 && !p[n - 1]) --n; return n; }
+// After a slice there may be cabac_zero_words too, 00 00 03 each (7.3.2.8, 7.4.1). No other NAL ends in these bytes.
+inline uint32_t unpadded(const uint8_t *p, uint32_t n) {
+  for (n = trimmed(p, n); n > 3 && p[n - 1] == 3 && !p[n - 2] && !p[n - 3];) n = trimmed(p, n - 3);
+  return n;
+}
 struct Config {
   uint8_t sps[MaxParameter] = {}, pps[MaxParameter] = {};
   uint32_t spsBytes = 0, ppsBytes = 0;
-  Sps s; Pps p;   // the first PPS and the SPS it names; s.refs, maxDpb, maxReorder are the largest of all the SPSs
+  Sps s; Pps p;   // the first PPS and the SPS it names; s.refs, maxDpb, maxReorder and the clock are the largest of all the SPSs
   uint32_t pocType = 0;
   uint32_t lengthSize = 4;   // bytes of a sample's NAL length
   // Every further parameter set: a four-byte length and the NAL, the SPSs before the PPSs.
@@ -258,6 +273,50 @@ struct Config {
     else { uint32_t m = 0; const uint8_t *set = find(7, spsId, m); if (!set || !avc::sps(set, m, active, kEightK)) return false; }
     return avc::pps(nal, n, active, v);
   }
+  // What becomes of a sample's NAL unit. Refuse: the picture would be wrong, or cannot be read.
+  enum class Use : uint8_t { Refuse, Drop, Forward };
+  Use use(const uint8_t *nal, uint32_t n, bool have) const {
+    switch (nal[0] & 31) {
+      case 1: case 5: return Use::Forward;            // read by slice()
+      case 2: case 3: case 4: return Use::Refuse;     // data partitions: Extended profile
+      case 6: return !have && ebsp(nal, n) ? Use::Forward : Use::Drop;
+      case 7: case 8: {
+        if (has(nal, n)) return have ? Use::Drop : Use::Forward;
+        const Use changed = changedSet(nal, n);
+        return have && changed == Use::Forward ? Use::Refuse : changed;
+      }
+      case 9: return !have && n == 2 && ebsp(nal, n) && (nal[1] & 0x10) && !(nal[1] & 15) ? Use::Forward : Use::Drop;
+      // Ends of sequence and stream, filler, SPS extension, prefix and other layers' or views' units, auxiliary pictures, reserved
+      // and unspecified types: a decoder of these profiles ignores them. Not copied, so the firmware does not meet them.
+      default: return Use::Drop;
+    }
+  }
+  // A set that is not one of the record's. One of a new id is not needed: a slice that names it is refused. A PPS with a known id
+  // is the firmware's to apply, as long as slice() reads the headers as before. An SPS with a known id may differ in its VUI only:
+  // the record's stays in force. Any other SPS can change the size or the DPB, for which the session has its buffers already.
+  __attribute__((noinline)) Use changedSet(const uint8_t *nal, uint32_t n) const {
+    const bool isSps = (nal[0] & 31) == 7;
+    Bits b{nal + 1, n - 1};
+    if (isSps) b.read(24);
+    const uint32_t id = b.ue();
+    if (!b.good) return Use::Refuse;
+    uint32_t size = spsBytes;
+    Sps was;
+    if (!isSps) {
+      Pps old = p, now;
+      was = s;
+      if (id != p.id && !find(8, id, size)) return Use::Drop;
+      if (id != p.id && !select(id, was, old)) return Use::Refuse;
+      return avc::pps(nal, n, was, now) && now.bottomPoc == old.bottomPoc ? Use::Forward : Use::Refuse;
+    }
+    const uint8_t *known = id == s.id ? sps : find(7, id, size);
+    if (!known) return Use::Drop;
+    Sps now;
+    if (!avc::sps(nal, n, now, kEightK) || !avc::sps(known, size, was, kEightK) || now.vuiAt != was.vuiAt) return Use::Refuse;
+    const uint32_t whole = 1 + now.vuiAt / 8, rest = now.vuiAt % 8;
+    if (memcmp(nal + 1, known + 1, whole - 1) || (rest && (nal[whole] ^ known[whole]) >> (8 - rest))) return Use::Refuse;
+    return now.restricted && (now.maxDpb > was.maxDpb || now.maxReorder > was.maxReorder) ? Use::Refuse : Use::Drop;
+  }
 };
 // AVCDecoderConfigurationRecord (ISO/IEC 14496-15). The SPS and PPS are the truth: the record's copies of profile, compatibility
 // and level, its reserved bits and what follows the last PPS (High's chroma/depth copies, SPS extensions) are not compared.
@@ -311,6 +370,8 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c, const Limits &limits
     if (other.maxDpb > c.s.maxDpb) c.s.maxDpb = other.maxDpb;
     if (other.maxReorder > c.s.maxReorder) c.s.maxReorder = other.maxReorder;
     c.s.restricted = c.s.restricted && other.restricted;
+    c.s.rangeStated = c.s.rangeStated || other.rangeStated;
+    if (other.faster(c.s)) { c.s.timeScale = other.timeScale; c.s.fixedTick = other.fixedTick; }   // the load is the highest rate's
   }
   at = ppsAt;
   for (unsigned i = 0; i < ppsCount; ++i) {
@@ -336,7 +397,8 @@ struct Picture {
   uint32_t firstMb = 0, type = 0, pps = 0, frame = 0, poc = 0, id = 0;
   int32_t deltaPoc = 0, deltaPoc1 = 0;
   bool idr = false, reference = false;
-  bool same(const Picture &p) const { return type == p.type && pps == p.pps && frame == p.frame && poc == p.poc && id == p.id &&
+  // The slice type is not part of it: one picture may have I, P and B slices.
+  bool same(const Picture &p) const { return pps == p.pps && frame == p.frame && poc == p.poc && id == p.id &&
     deltaPoc == p.deltaPoc && deltaPoc1 == p.deltaPoc1 && idr == p.idr && reference == p.reference; }
 };
 inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v, bool allowCabacPadding = false) {
@@ -358,51 +420,67 @@ inline bool slice(const uint8_t *p, uint32_t n, const Config &c, Picture &v, boo
   if (s->pocType == 1 && !s->deltaZero) { v.deltaPoc = b.se(); if (pps->bottomPoc) v.deltaPoc1 = b.se(); }
   return b.good;
 }
+// The walk over one sample's length-prefixed NAL units: it stops at each one that goes to the decoder (Config::use) and passes the
+// others and zero padding. The sample's check, its Annex-B size and the copy use this one walk, so they agree on every byte.
+struct Walk {
+  const uint8_t *p; uint32_t n; const Config &c;
+  uint32_t at = 0, size = 0; const uint8_t *nal = nullptr;
+  bool have = false, good = true;   // have: a slice was seen; good: false after a refusal
+  bool next() {
+    while (n - at >= c.lengthSize) {
+      const uint32_t len = Config::length(p + at, c.lengthSize); at += c.lengthSize;
+      if (len > n - at) return good = false;
+      nal = p + at; at += len;
+      if (!len) continue;
+      size = unpadded(nal, len);
+      const Config::Use use = c.use(nal, size, have);
+      if (use == Config::Use::Refuse) return good = false;
+      if (use == Config::Use::Forward) { have = have || picture(); return true; }
+    }
+    while (at < n) if (p[at++]) return good = false;
+    return false;
+  }
+  bool picture() const { return (nal[0] & 31) == 1 || (nal[0] & 31) == 5; }
+};
+// The slices of one unit: one picture from macroblock 0 on, in macroblock order.
+struct Slices {
+  Picture first; uint32_t previousMb = 0; bool have = false;
+  bool add(const uint8_t *nal, uint32_t n, const Config &c) {
+    Picture current;
+    if (!slice(nal, n, c, current)) return false;
+    if (!have) { if (current.firstMb) return false; first = current; have = true; }
+    else if (!first.same(current) || current.firstMb <= previousMb) return false;
+    previousMb = current.firstMb;
+    return true;
+  }
+};
 inline bool accessUnit(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) {
-  if (!p || !c.valid() || n < 6 || n > cap - c.parameterBytes()) return false;
-  uint32_t at = 0, nalCount = 0, previousMb = 0; bool have = false;
-  Picture first;
-  const uint32_t prefix = c.lengthSize, room = cap - c.parameterBytes() - n;
-  while (at != n) {
-    // A shorter length grows to a four-byte start code: the grown unit must fit the same bound.
-    if (n - at < prefix || ++nalCount > 64 || nalCount * (4 - prefix) > room) return false;
-    const uint32_t len = Config::length(p + at, prefix); at += prefix;
-    if (!len || len > n - at || !ebsp(p + at, len)) return false;
-    const uint32_t kind = p[at] & 31;
-    if (kind == 1 || kind == 5) {
-      Picture current;
-      if (!slice(p + at, len, c, current)) return false;
-      if (!have) { if (current.firstMb) return false; first = current; have = true; }
-      else if (!first.same(current) || current.firstMb <= previousMb) return false;
-      previousMb = current.firstMb;
-    } else if (kind == 7 || kind == 8) {
-      if (have || !c.has(p + at, len)) return false;
-    } else if (kind == 9) {
-      if (have || len != 2 || !(p[at + 1] & 0x10) || (p[at + 1] & 15)) return false;
-    } else if (kind != 6 || have) return false;
-    at += len;
+  if (!p || !c.valid() || n < 6 || c.parameterBytes() > cap || n > cap - c.parameterBytes()) return false;
+  // A shorter length grows to a four-byte start code: the grown unit must fit the same bound.
+  uint32_t room = cap - c.parameterBytes();
+  Slices slices;
+  Walk w{p, n, c};
+  while (w.next()) {
+    if (room < 4 || w.size > room - 4) return false;
+    room -= w.size + 4;
+    if (w.picture() && !slices.add(w.nal, w.size, c)) return false;
   }
-  if (have && picture) *picture = first;
-  return have;
+  if (!w.good || !slices.have) return false;
+  if (picture) *picture = slices.first;
+  return true;
 }
-// The Annex-B size of a sample, without the parameter sets: each length becomes a four-byte start code. 0 when malformed.
+// The Annex-B size of a sample, without the parameter sets: what writeAnnexB writes. 0 when malformed.
 inline uint32_t annexBBytes(const uint8_t *p, uint32_t n, const Config &c) {
-  if (c.lengthSize == 4) return n;
-  uint32_t grown = n;
-  for (uint32_t in = 0; in < n;) {
-    if (n - in < c.lengthSize) return 0;
-    const uint32_t len = Config::length(p + in, c.lengthSize); in += c.lengthSize;
-    if (!len || len > n - in || grown > UINT32_MAX - 4) return 0;
-    in += len; grown += 4 - c.lengthSize;
-  }
-  return grown;
+  uint32_t bytes = 0;
+  Walk w{p, n, c};
+  while (w.next()) { if (w.size > UINT32_MAX - 4 - bytes) return 0; bytes += w.size + 4; }
+  return w.good ? bytes : 0;
 }
 // For a private AU already checked by accessUnit. Here cap bounds only the
 // destination, so subsequent AUs need no spare space for the parameter sets.
 inline uint32_t writeAnnexB(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
-  if (!p || !out || !c.valid() || n < 6 || n > cap) return 0;
-  const uint32_t prefix = prepend ? c.parameterBytes() : 0;
-  if (prefix > cap - n || (prepend && (c.spsBytes > sizeof c.sps || c.ppsBytes > sizeof c.pps || c.moreBytes > sizeof c.more))) return 0;
+  if (!p || !out || !c.valid() || n < 6) return 0;
+  if ((prepend && c.parameterBytes() > cap) || (prepend && (c.spsBytes > sizeof c.sps || c.ppsBytes > sizeof c.pps || c.moreBytes > sizeof c.more))) return 0;
   uint32_t at = 0;
   const uint8_t start[4] = {0,0,0,1};
   if (prepend) {
@@ -413,14 +491,12 @@ inline uint32_t writeAnnexB(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t
       memcpy(out + at, start, 4); memcpy(out + at + 4, c.more + in + 4, len); in += len + 4; at += len + 4;
     }
   }
-  uint32_t in = 0;
-  while (in < n) {
-    if (n - in <= c.lengthSize) return 0;
-    const uint32_t len = Config::length(p + in, c.lengthSize); in += c.lengthSize;
-    if (!len || len > n - in || cap - at < 4 || len > cap - at - 4) return 0;
-    memcpy(out + at, start, 4); memcpy(out + at + 4, p + in, len); in += len; at += len + 4;
+  Walk w{p, n, c};
+  while (w.next()) {
+    if (cap - at < 4 || w.size > cap - at - 4) return 0;
+    memcpy(out + at, start, 4); memcpy(out + at + 4, w.nal, w.size); at += w.size + 4;
   }
-  return at;
+  return w.good ? at : 0;
 }
 inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t cap, const Config &c, bool prepend) {
   if (!out || !accessUnit(p, n, c, nullptr, cap)) return 0;
@@ -428,28 +504,20 @@ inline uint32_t normalize(const uint8_t *p, uint32_t n, uint8_t *out, uint32_t c
 }
 inline bool normalized(const uint8_t *p, uint32_t n, const Config &c, Picture *picture = nullptr, uint32_t cap = MaxAu) {
   if (!p || !c.valid() || n < 6 || n > cap) return false;
-  uint32_t at = 0, count = 0, previousMb = 0; bool have = false;
-  Picture first;
+  uint32_t at = 0;
+  Slices slices;
   while (at != n) {
-    if (n - at < 6 || p[at] || p[at+1] || p[at+2] || p[at+3] != 1 || ++count > 66 + c.moreSets) return false;
+    if (n - at < 6 || p[at] || p[at+1] || p[at+2] || p[at+3] != 1) return false;
     const uint32_t begin = at + 4; uint32_t end = begin;
     while (end + 4 <= n && (p[end] || p[end+1] || p[end+2] || p[end+3] != 1)) ++end;
     if (end + 4 > n) end = n;
     const uint32_t len = end - begin, kind = p[begin] & 31;
-    if (!ebsp(p + begin, len)) return false;
-    if (kind == 1 || kind == 5) {
-      Picture current; if (!slice(p + begin, len, c, current)) return false;
-      if (!have) { if (current.firstMb) return false; first = current; have = true; }
-      else if (!first.same(current) || current.firstMb <= previousMb) return false;
-      previousMb = current.firstMb;
-    } else if (kind == 7 || kind == 8) {
-      if (have || !c.has(p + begin, len)) return false;
-    } else if (kind == 9) {
-      if (have || len != 2 || !(p[begin+1] & 0x10) || (p[begin+1] & 15)) return false;
-    } else if (kind != 6 || have) return false;
+    // Only what the walk forwards is in the stream.
+    if (!ebsp(p + begin, len) || c.use(p + begin, len, slices.have) != Config::Use::Forward) return false;
+    if ((kind == 1 || kind == 5) && !slices.add(p + begin, len, c)) return false;
     at = end;
   }
-  if (have && picture) *picture = first;
-  return have;
+  if (slices.have && picture) *picture = slices.first;
+  return slices.have;
 }
 } }

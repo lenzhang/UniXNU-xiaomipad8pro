@@ -135,7 +135,11 @@ constexpr uint32_t kDefaultFps = 30;
 inline uint32_t macroblocks(uint32_t width, uint32_t height) {
   return ((width + 15) / 16) * ((height + 15) / 16);
 }
-inline uint32_t frameMacroblocks(const Config &c) { return macroblocks(c.s.width, c.s.height); }
+// The size a session's load counts. AVC: the coded picture, which the core decodes whole; s.width and s.height are the output's, and a
+// container may ask for a small part.
+inline uint32_t loadWidth(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.width : c.s.codedWidth; }
+inline uint32_t loadHeight(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.height : c.s.codedHeight; }
+inline uint32_t frameMacroblocks(const Config &c) { return macroblocks(loadWidth(c), loadHeight(c)); }
 
 // HEVC Annex A picture/DPB limits, indexed by the HFI level menu. Rate is
 // budgeted in hardware macroblocks/s for all codecs.

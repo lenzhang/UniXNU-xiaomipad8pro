@@ -79,8 +79,8 @@ void checkPixelCapacity(const char *name, const Layout *const *source, unsigned 
   ArenaIova iova;
   Layout sessions[8];
   codec::Config config;
-  config.s.width = 3840;
-  config.s.height = 2160;
+  config.s.width = config.s.codedWidth = 3840;
+  config.s.height = config.s.codedHeight = 2160;
   const uint64_t mbpf = codec::sessionMbpf(config), mbps = codec::sessionMbps(config);
   uint64_t reserved = 0, backed = 0, hz = 0;
   for (unsigned i = 0; i < 8; ++i) {

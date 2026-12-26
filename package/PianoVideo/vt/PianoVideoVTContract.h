@@ -399,6 +399,11 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
   } else if (!sample(r.data,r.bytes,cap)) return false;
   r.decision = "accept"; return true;
 }
+// dcan: may a live session go on with this format? The same parameter sets, output size and output pixel format (a colr atom can
+// change the last one alone).
+inline bool continues(const codec::Config &live, const codec::Config &next) {
+  return live.same(next) && live.s.width == next.s.width && live.s.height == next.s.height && live.pixelFormat() == next.pixelFormat();
+}
 struct FormatReport {
   uint32_t parameterType = 0, bytes = 0, declared = 0, codec = 0, width = 0, height = 0;
   uint32_t extensionBytes = 0, atomBytes = 0, avcBytes = 0;
@@ -581,7 +586,7 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     if(vtwire::be32(colr.body)==cc("nclx")) {
       const bool full = colr.size==11 && (colr.body[10]&0x80);
       if(colr.size!=11 || (full && d.codec!=cc("avc1")))return false;
-      if(full && !(parsed.s.color & avc::kSignalType))parsed.s.color |= avc::kFullRange;   // the SPS's own word goes first
+      if(full && !parsed.s.rangeStated)parsed.s.color |= avc::kFullRange;   // the word of any of the SPSs goes first
     }
   }
   parsed.hevcHighLevel = hevc && parsed.s.level > session::kWideHevcLevel;
