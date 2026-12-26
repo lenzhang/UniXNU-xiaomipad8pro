@@ -75,6 +75,7 @@ static struct {
     struct bt_termios64 termios;
     uint32_t speed;
     uint32_t rx_head,rx_len,tx_head,tx_len;
+    bool tx_busy;  /* the worker owns a frame or a command sequence */
     uint8_t rx[BT_TTY_FIFO],tx[BT_TTY_FIFO];
     BtTtySession session;
     bool power_busy,power_pending;
@@ -145,11 +146,21 @@ uint32_t qbt_transport_tx_take(uint8_t *data,uint32_t max)
 {
     lck_mtx_lock(&bt_tty_lock);
     uint32_t n=bt_tty.tx_len<max?bt_tty.tx_len:max;
-    if(!bt_tty.session.attached) n=0;
+    if(!bt_tty.session.attached || bt_tty.session.held) n=0;
+    if(n)bt_tty.tx_busy=true;
     bt_tty_fifo_get(bt_tty.tx,&bt_tty.tx_head,&bt_tty.tx_len,data,n);
     if(n) bt_tty_wake_writers();
     lck_mtx_unlock(&bt_tty_lock);
     return n;
+}
+void qbt_transport_tx_done(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    if(bt_tty.tx_busy) {
+        bt_tty.tx_busy=false;
+        bt_tty_wake_writers();
+    }
+    lck_mtx_unlock(&bt_tty_lock);
 }
 bool qbt_transport_request_on(bool restart)
 {
@@ -226,6 +237,7 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
         return EBUSY;
     }
     bt_tty.session.open=true;
+    bt_tty.tx_busy=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_termios_default();
     /* The worker's first bring-up may still be running: wait for its result before deciding. */
@@ -257,6 +269,7 @@ static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unus
     if(stop)bt_tty_ack_start(ENETDOWN);
     bt_tty_wake_readers();bt_tty_wake_writers();
     BT_LOG("[bluetooth tty] close rx_dropped=%llu",bt_tty.rx_dropped);
+    bt_tty.tx_busy=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     lck_mtx_unlock(&bt_tty_lock);
     int error=0;
@@ -351,6 +364,15 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
     while(uio_resid(uio)>0 && !error) {
         while(!(error=bt_tty_session_status(&bt_tty.session,generation)) && bt_tty.tx_len==BT_TTY_FIFO) {
             if(ioflag&IO_NDELAY){error=EAGAIN;break;}
+            /* A full ACL can exceed the ring. Wake the owner before waiting
+             * for space, without holding its tty lock across the callback. */
+            if(queued) {
+                lck_mtx_unlock(&bt_tty_lock);
+                bt_kick();
+                lck_mtx_lock(&bt_tty_lock);
+                queued=false;
+                continue;
+            }
             error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btwrite",NULL);
             if(error) break;
         }
@@ -418,9 +440,9 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     case BT_TIOCDRAIN: {
         struct timespec timeout={1,0};
         const uint64_t generation=bt_tty.session.generation;
-        while(bt_tty.tx_len && !error && !bt_tty_session_status(&bt_tty.session,generation))
+        while((bt_tty.tx_len || bt_tty.tx_busy) && !error && !(error=bt_tty_session_status(&bt_tty.session,generation)))
             error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btdrain",&timeout);
-        if(error==EWOULDBLOCK) error=0;
+        if(error==EWOULDBLOCK) error=ETIMEDOUT;
         break;
     }
     case BT_TIOCEXCL: case BT_TIOCNXCL: case BT_TIOCMSET: case BT_TIOCMBIS: case BT_TIOCMBIC: case BT_TIOCSDTR: case BT_TIOCCDTR:
@@ -585,24 +607,6 @@ static int bt_scotypes_sysctl SYSCTL_HANDLER_ARGS
     return 0;
 }
 
-/* piano-bt-esco-hci at run time (HciH4.h H4SyncEnhancer): reads the current value; root writes 0 (legacy set-up as the host sent it)
- * or 1 (sent as the enhanced command with HCI data paths) for the next Setup/Accept Synchronous Connection. */
-static int bt_esco_hci_sysctl SYSCTL_HANDLER_ARGS
-{
-#pragma unused(oidp,arg1,arg2)
-    int value = (int)qbt_bt_esco_hci;
-    int error = SYSCTL_OUT(req, &value, sizeof value);
-    if (error || !req->newptr) return error;
-    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
-    int requested = 0;
-    error = SYSCTL_IN(req, &requested, sizeof requested);
-    if (error) return error;
-    if (requested != 0 && requested != 1) return EINVAL;
-    qbt_bt_esco_hci = (uint32_t)requested;
-    BT_LOG("PianoBluetooth: bt-escohci1: machdep.piano_bt_esco_hci=%d", requested);
-    return 0;
-}
-
 /* piano-bt-wbs at run time (HciH4.h H4Wbs): reads the current value; root writes 0 (the detection off) or 1 (mSBC links and
  * H2-framed SCO rx counted for the piano-bt-h4-wbs property) for the next packets. No byte of either direction changes. */
 static int bt_wbs_sysctl SYSCTL_HANDLER_ARGS
@@ -705,7 +709,7 @@ static int bt_nvm_sysctl SYSCTL_HANDLER_ARGS
  * non-permanent, versioned OIDs at run time and unregister them on stop. */
 SYSCTL_DECL(_machdep);
 static struct sysctl_oid bt_boot_oid,bt_firmware_oid,bt_power_on_oid,bt_uptime_oid,bt_baseline_oid,bt_lemask_oid,bt_lerdy_oid;
-static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_esco_hci_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid;
+static struct sysctl_oid bt_nvm_bid_oid,bt_nvm_oid,bt_scotypes_oid,bt_wbs_oid,bt_poll_backoff_oid,bt_poll_state_oid;
 static bool bt_sysctls_registered;
 static void bt_tty_register_oid(struct sysctl_oid *oid,const char *name,unsigned type,
                                sysctl_handler_t handler,const char *format,const char *description)
@@ -731,7 +735,6 @@ void qbt_transport_unregister_sysctls(void)
     /* Unregistration waits for active handlers; do not hold bt_tty_lock. */
     sysctl_unregister_oid(&bt_poll_state_oid);
     sysctl_unregister_oid(&bt_poll_backoff_oid);
-    sysctl_unregister_oid(&bt_esco_hci_oid);
     sysctl_unregister_oid(&bt_wbs_oid);
     sysctl_unregister_oid(&bt_scotypes_oid);
     sysctl_unregister_oid(&bt_nvm_oid);
@@ -775,8 +778,6 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
                         "Board NVM when the controller reports board id 0 (0 the generic .bin); applies at the next climb");
     bt_tty_register_oid(&bt_scotypes_oid, "piano_bt_scotypes", CTLTYPE_INT|CTLFLAG_WR, bt_scotypes_sysctl, "I",
                         "Packet types for the host's legacy Setup/Accept Synchronous Connection (0 = the host's own)");
-    bt_tty_register_oid(&bt_esco_hci_oid, "piano_bt_esco_hci", CTLTYPE_INT|CTLFLAG_WR, bt_esco_hci_sysctl, "I",
-                        "Send the host's legacy synchronous set-up as enhanced with HCI data paths (0 off, 1 on; next call)");
     bt_tty_register_oid(&bt_wbs_oid, "piano_bt_wbs", CTLTYPE_INT|CTLFLAG_WR, bt_wbs_sysctl, "I",
                         "Count the wideband lane's mSBC links and H2-framed SCO rx (0 off, 1 on; no byte changes)");
     bt_tty_register_oid(&bt_nvm_oid, "piano_bt_nvm", CTLTYPE_STRING, bt_nvm_sysctl, "A",
@@ -824,6 +825,7 @@ static bool bt_tty_power_result(bool enabled,BtTtyPower power,int boot,const cha
     }
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(!boot){bt_tty.speed=speed;if(!bt_tty.session.open)bt_tty_termios_default();}
+    if(boot)bt_tty.tx_busy=false;
     if(boot)bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_ack_start(boot);
     BT_LOG("[bluetooth tty] power=%u error=%d firmware=%s speed=%u",enabled,boot,firmware?firmware:"",speed);

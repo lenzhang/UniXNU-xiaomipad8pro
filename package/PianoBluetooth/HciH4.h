@@ -206,7 +206,7 @@ class H4ControllerRx {
 };
 
 // The host's LE event mask, patched in the host-to-controller byte stream (piano-bt-lemask; docs/drivers/bluetooth.md, "LE link
-// ready"). The 27.3 bluetoothd sends a type-zero controller the LE event mask 0x1f (our runtime patch adds 0x1000), which masks LE
+// ready"). The 27.3 bluetoothd sends a type-zero controller the LE event mask 0x1f (StockH4 adds 0x1000 for extended advertising), which masks LE
 // Data Length Change (bit 6) and LE PHY Update Complete (bit 11). Its link-ready state machine still waits for them after the
 // remote features (LE_READY_WAIT_FOR_LENGTH, then _WAIT_FOR_PHY): an LE link connects and never reaches GATT. The patcher ORs both
 // bits into an LE Set Event Mask (0x2001, 8 parameter bytes) that enables LE Connection Complete (bit 0) and leaves every other byte
@@ -986,11 +986,11 @@ class H4ScoTypesPatcher {
   Stats stats_;
 };
 
-// The voice data path of the host's synchronous set-up (piano-bt-esco-hci; docs/drivers/bluetooth.md, "HFP voice path").
+// The voice data path of the host's synchronous set-up (docs/drivers/bluetooth.md, "HFP voice path").
 // bluetoothd sets up every call with the legacy Setup / Accept Synchronous Connection (0x0428 / 0x0429), which names no data path:
 // the controller then routes voice wherever its own default points. The WCN7860 has an HCI path and a vendor (non-HCI, SoC audio)
 // path; Linux never relies on the default on this chip and always sends the enhanced variants with input and output data path
-// 0x00 (HCI). With the switch on, the filter sends a legacy command whose voice setting is CVSD with 16-bit linear samples
+// 0x00 (HCI). The stock endpoint sends a legacy command whose voice setting is CVSD with 16-bit linear samples
 // (0x0060), or a transparent air mode (bits 0-1 = 3), as Enhanced Setup / Accept Synchronous Connection (0x043d / 0x043e) with
 // the same handle or address, bandwidths, maximum latency, packet types and retransmission effort, coding formats from the Core
 // specification (air CVSD 0x02 or transparent 0x03; host side linear PCM 0x04, 16-bit two's complement, or transparent) and both
@@ -1022,9 +1022,10 @@ class H4SyncEnhancer {
     uint8_t lastStatus = 0xff;   // the status of the last mapped answer
   };
 
+  // controllerMsbc selects on-chip wideband coding only for a confirmed PCM link.
   // Host -> controller: in[0..n) to out (cap >= outCap(n)); returns the bytes written. sink(seen) once per legacy command seen
   // while the switch was on (converted or skipped). wbs arms the mSBC counting; the bytes are the same either way.
-  template <class Sink> size_t host(const uint8_t *in, size_t n, uint8_t *out, size_t cap, bool enabled, bool wbs, Sink &&sink)
+  template <class Sink> size_t host(const uint8_t *in, size_t n, uint8_t *out, size_t cap, bool enabled, bool wbs, Sink &&sink, bool controllerMsbc = false)
   {
     size_t w = 0;
     auto put = [&](uint8_t b) {
@@ -1074,7 +1075,7 @@ class H4SyncEnhancer {
       if (--tRemain_ == 0) {
         if (capture_) {
           Seen seen;
-          w += emit(out + w, cap - w, seen, wbs);
+          w += emit(out + w, cap - w, seen, wbs, controllerMsbc);
           ++stats_.commands;
           sink(seen);
           capture_ = holding_ = false;
@@ -1157,7 +1158,7 @@ class H4SyncEnhancer {
   }
   // The held legacy command (hold_[0..holdLen_)) as it goes out; returns the bytes written to out. The wire bytes never
   // depend on wbs (the transparent branch is already the mSBC lane); wbs only names and counts it.
-  size_t emit(uint8_t *out, size_t cap, Seen &seen, bool wbs)
+  size_t emit(uint8_t *out, size_t cap, Seen &seen, bool wbs, bool controllerMsbc)
   {
     const uint16_t op = le16(hold_ + 1);
     const bool setup = op == kSetup;
@@ -1184,11 +1185,12 @@ class H4SyncEnhancer {
     p += 4;
     for (size_t k = 0; k < len; ++k) p[k] = k < head ? q[k] : 0;
     uint8_t *t = p + head;
-    t[0] = cvsd ? 0x02 : 0x03;   // transmit coding format (air): CVSD or transparent; company and vendor codec 0
+    const bool encode = cvsd && controllerMsbc;
+    t[0] = encode ? 0x05 : cvsd ? 0x02 : 0x03;  // controller mSBC, CVSD, transparent
     t[5] = t[0];                 // receive coding format
     put16(t + 10, 60);           // transmit / receive codec frame size
     put16(t + 12, 60);
-    const uint32_t hostRate = cvsd ? 16000 : 8000;   // host side: 8 kHz x 16 bit, or the transparent air rate
+    const uint32_t hostRate = encode ? 32000 : cvsd ? 16000 : 8000;   // PCM at 16 or 8 kHz, or transparent
     put32(t + 14, hostRate);     // input / output bandwidth
     put32(t + 18, hostRate);
     t[22] = cvsd ? 0x04 : 0x03;  // input / output coding format: linear PCM, or transparent
@@ -1210,8 +1212,8 @@ class H4SyncEnhancer {
     else ++pendAccept_;
     ++stats_.converted;
     seen.sent = sent;
-    seen.air = transparent ? H4Wbs::kAirTransparent : H4Wbs::kAirCvsd;
-    if (wbs && transparent) ++stats_.msbc;
+    seen.air = encode ? 0x05 : transparent ? H4Wbs::kAirTransparent : H4Wbs::kAirCvsd;
+    if (wbs && (transparent || encode)) ++stats_.msbc;
     return size_t(4) + len;
   }
   // Event byte k (k >= 3) of the packet being received at buf[i].
@@ -1340,8 +1342,9 @@ class H4ScoSplitter {
       if (w >= cap) break;
       if (type_ == kH4Event) {
         if (plen_ == 17 && code_ == 0x2c) {   // [status][handle 2][address 6][link type][interval][window][rx-len 2][tx-len 2][air]
-          if (remain_ == 5) rxLo_ = b;
-          if (remain_ == 4) rxLen_ = uint16_t(rxLo_ | b << 8);
+          if (remain_ == 17) st2d_ = b;
+          if (st2d_ == 0 && remain_ == 5) rxLo_ = b;
+          if (st2d_ == 0 && remain_ == 4) rxLen_ = uint16_t(rxLo_ | b << 8);
         } else if (plen_ == 9 && code_ == 0x2d) {   // [status][handle 2][interval][window][rx-len 2][tx-len 2], on success only
           if (remain_ == 9) st2d_ = b;
           if (st2d_ == 0 && remain_ == 4) rxLo_ = b;
@@ -1356,7 +1359,7 @@ class H4ScoSplitter {
   }
   bool idle() const { return type_ == 0 && !full_; }
   const Stats &stats() const { return stats_; }
-  void reset() { type_ = 0; have_ = 0; full_ = false; }   // a new stream; the counters and the negotiated length stay
+  void reset() { type_ = 0; have_ = 0; full_ = false; rxLen_ = 0; }   // a cold stream has no negotiated SCO length
 
  private:
   // The completed packet in scoBuf_ (scoBuf_[0..have_)) to out, whole: split when armed and its payload is 2 x rx-len, else as it
@@ -1563,6 +1566,9 @@ class H4LeScanClamp {
   }
 
   // The tty keeps new writes until the replay returns the borrowed credit.
+  bool commandReady() const { return !hostCount_ && credits_ && hostTxReady(); }
+  uint8_t credits() const { return credits_; }
+  bool scanning() const { return scanning_; }
   bool hostTxReady() const { return !suppressPending_ && !awaitCredit_; }
 
   // True when a ch6Active transition needs a synthetic replay (clamped on 0 -> 1, original on 1 -> 0).
@@ -1741,7 +1747,8 @@ class H4LeScanClamp {
     rHold_ = rFlushing_ = rDrop_ = rEndAfterFlush_ = false;
     suppressPending_ = 0;
     suppressOpcode_ = 0;
-    hostCount_ = credits_ = 0;
+    hostCount_ = 0;
+    credits_ = 1;
     awaitCredit_ = false;
   }
 
@@ -1889,7 +1896,7 @@ class H4LeScanClamp {
   uint16_t savedOpcode_ = 0;
   HostCommand hostOps_[255] = {}; // Num_HCI_Command_Packets is one byte
   unsigned hostCount_ = 0;
-  uint8_t credits_ = 0;
+  uint8_t credits_ = 1;   // one initial HCI command before the first controller reply
   bool awaitCredit_ = false, replayClamped_ = false, scanning_ = false, waitForDisable_ = false;
   bool tCap_ = false, tClamp_ = false, controllerClamped_ = false;
   // Controller -> host suppression state

@@ -2,7 +2,7 @@
 
 The Qualcomm WCN7860's Bluetooth side for native macOS 27 on piano: a 4-wire UART on QUP2 SE6 (`serial@898000`, "UART14", SPI 461)
 to the chip, BT_EN on GPIO 3 of the pm8550ve "f" PMIC (SPMI SID 5, PPID 0x58a), the PMU's six rails shared with PianoWifi through
-`package/include/PianoWcnRails.h`. Levels 1–3 passed a tablet boot; level 4 remains host-tested. Level 5 adds the POSIX H4 endpoint for the separately staged macOS 27.3 runtime; its tablet result is pending.
+`package/include/PianoWcnRails.h`. Levels 1–3 passed a tablet boot; level 4 remains host-tested. Level 5 adds the POSIX H4 endpoint for the installed macOS 27.3 system jobs; its tablet result is pending.
 
 With dark-idle bit 3 enabled, an idle level-5 worker with zero links waits for activity.
 The UART's receive watermark and last-byte interrupt wake the worker for peer-initiated
@@ -29,12 +29,11 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   0x2e) picks `gngbtnv20.b2e` instead of the generic `.bin` (`=0` restores it; docs/drivers/bluetooth.md §8.8).
 - `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
-  actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. BlueTool's
-  integer write to `machdep.piano_bt_power_on` queues startup on the worker or acknowledges the already initialized controller.
-  A write waits for the worker's result. A read returns the current boot result immediately.
-  The daemon's POSIX H4 close retires the session and completes after the radio is parked. A later open or BlueTool startup
-  request runs the full bring-up, including the baud change, rampatch and board NVM. Publishes `bluetooth` with OSData transport
-  properties and the same valid address written to HCI,
+  actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. The controller worker registers
+  the radio and releases the stack resource after the initial climb succeeds. It owns firmware and cold restart.
+  The daemon's POSIX H4 close retires the session and completes after the radio is parked. A later open
+  runs the full bring-up, including the baud change, rampatch and board NVM. Publishes `bluetooth` with OSData transport
+  properties (encoding 3) and the same valid address written to HCI,
   and releases the `PianoBluetoothStack` resource for the separately gated Apple consumer. Only level 5 derives a stable locally
   administered address from the chosen chip identifier when no private ADT address was supplied. Addresses are never logged.
 - From level 2 the driver joins the power tree. System sleep and the POSIX H4 close use the same teardown (BT_EN low, UART
@@ -54,6 +53,7 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `QbtTty.c`, `qbt_transport.h` | BSD POSIX H4 frontend from UniXNU QcaBluetooth; see `NOTICE.md` |
 | `Address.h` | private-address validation and the domain-separated stable local fallback for level 5 |
 | `BtFirmware.c`, `BtFirmware.h` | `bluetooth_a`/`_b` through NativeUfs's partition reader and PianoPower's FatVolume.c, read only |
+| `StockH4.h` | The single worker owns a full H4 write, passes standard commands through the existing coexistence and voice filters and returns real scan status. WBS requires a reported codec and a live link. Unsupported vendor requests return Unknown HCI Command. |
 | `HciH4.h` | portable: H4 encoding and the incremental decoder (IBS bytes between packets, resynchronisation, bounded packets), and the check of the raw stream for a failed controller |
 | `QcaCodec.h` | portable: the QCA vendor commands and replies, file names, the NVM tag patcher, the download plan, the controller set-up sequence (steps 400..412) over callbacks |
 | `tests/bt_host.cpp` | host tests: the survey against register models, the plans, the RCG table, H4, the codec, the set-up against a simulated controller with faults |

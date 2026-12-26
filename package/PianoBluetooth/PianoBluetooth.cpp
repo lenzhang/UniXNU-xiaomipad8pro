@@ -42,16 +42,8 @@
 // link, the buffer reply, the host's synchronous set-up and the controller's answer (HciH4.h H4AudioStats; piano-bt-audio-*).
 // Level 5: piano-bt-scotypes=0xNNNN replaces the packet types of the host's legacy Setup/Accept Synchronous Connection (0 = off,
 // the default; e.g. 0x03c4 SCO HV3 only, 0x03c8 eSCO EV3 only); machdep.piano_bt_scotypes changes it for the next call.
-// Level 5: piano-bt-esco-hci=1 sends the host's legacy Setup/Accept Synchronous Connection as the enhanced command with HCI data
-// paths 0x00/0x00 and maps the answer back (HciH4.h H4SyncEnhancer; 0 = off, the default); machdep.piano_bt_esco_hci changes it
-// for the next call. With the switch on, a controller SCO rx packet of exactly 2 x the negotiated rx-len is also delivered as two
-// rx-len packets (HciH4.h H4ScoSplitter; the 2026-11-30 HFP call: the controller coalesced rx-len 60 into 120 B at ~133/s while
-// bluetoothd expects 60 B at ~266/s), and the audio counters' sco line grows split= and odd-len=.
-// Level 5: piano-bt-wbs=1 (0 = off, the default) arms the wideband lane's detection: mSBC synchronous links (HFP 1.8, air coding
-// transparent 0x03, H2-framed 60-byte SCO packets at the 16 kHz sample rate) are counted for the piano-bt-h4-wbs property, and a
-// transparent conversion of the esco-hci switch is counted in the enhancer's stats; machdep.piano_bt_wbs changes it at run time.
-// No byte of either direction depends on it: a CVSD call and the default-off stream are exactly what they were; the daemon's
-// own WBS offer stays Broadcom-gated (docs/drivers/bluetooth.md, "Wideband speech").
+// Stock UART clients use HCI voice and real controller replies. A negotiated
+// double SCO packet is split back into two for the host.
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -79,6 +71,7 @@
 #include "BtRpmh.h"
 #include "GeniUart.h"
 #include "HciH4.h"
+#include "StockH4.h"
 #include "QcaCodec.h"
 #include "SpmiObserver.h"
 
@@ -99,7 +92,6 @@ bool qbt_bt_wait_baseline = false;
 volatile uint32_t qbt_bt_lemask = 0;
 volatile uint32_t qbt_bt_lerdy = 0;
 volatile uint32_t qbt_bt_scotypes = 0;
-volatile uint32_t qbt_bt_esco_hci = 0;
 volatile uint32_t qbt_bt_wbs = 0;
 volatile uint32_t qbt_bt_nvm_bid = kNvmBoardDefault;
 // piano-bt-poll-backoff=N / machdep.piano_bt_poll_backoff (QbtTty.c): 0 the worker polls every 1 ms as before; N > 0 the longest
@@ -1206,10 +1198,6 @@ bool PianoBluetooth::start(IOService *provider)
   qbt_bt_scotypes = bootArg("piano-bt-scotypes", 0) & 0xffffu;
   if (gArgs.level == 5)
     note("bt-scotypes1: piano-bt-scotypes=%#x (0 = the host's own; machdep.piano_bt_scotypes changes it for the next call)", qbt_bt_scotypes);
-  qbt_bt_esco_hci = bootArg("piano-bt-esco-hci", 0) == 1 ? 1 : 0;
-  if (gArgs.level == 5)
-    note("bt-escohci1: piano-bt-esco-hci=%u (1 = legacy synchronous set-up sent as enhanced with HCI data paths; machdep.piano_bt_esco_hci "
-         "changes it for the next call)", qbt_bt_esco_hci);
   qbt_bt_wbs = bootArg("piano-bt-wbs", 1) == 1 ? 1 : 0;
   if (gArgs.level == 5 && qbt_bt_wbs)
     note("bt-wbs1: piano-bt-wbs=1 (the wideband lane's detection: mSBC links and H2-framed SCO counted for piano-bt-h4-wbs; "
@@ -1262,8 +1250,7 @@ bool PianoBluetooth::start(IOService *provider)
     setProperty("piano-bt-h4-hardware-errors", fHardwareErrors, 64);
     setProperty("piano-bt-h4-vendor-crashes", fVendorCrashes, 64);
     setProperty("piano-bt-h4-framing-losses", fFramingLosses, 64);
-    publishResource("PianoBluetoothStack", this);
-    note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
+    note("bt-path1: bluetooth service prepared, address present, POSIX H4 endpoint requested at 3200000");
   }
   if (gArgs.level >= 2) fJoined = pianopower::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
   thread_t t = nullptr;
@@ -1296,7 +1283,7 @@ bool PianoBluetooth::publishRadio()
   if (!readAddress()) return false;
   IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
   IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-  uint32_t encoding = 1, baud = kOperBaud;
+  uint32_t encoding = 3, baud = kOperBaud;
   bool ok = node && chosen && node->setProperty("local-mac-address", gAddress, 6) &&
             chosen->setProperty("mac-address-bluetooth0", gAddress, 6);
   if (node) {
@@ -1316,7 +1303,6 @@ bool PianoBluetooth::publishRadio()
        radio->setProperty("local-mac-address", gAddress, 6);
   if (!ok || !radio->attach(IOService::getPlatform())) { radio->release(); return false; }
   fRadio = radio;
-  radio->registerService();
   return true;
 }
 
@@ -1384,6 +1370,7 @@ int PianoBluetooth::transportPower(void *context, bool enabled)
 namespace {
 // The owner retains bytes the tty cannot take. portPoll refuses to pop a FIFO
 // snapshot unless it fits here, including when portSend polls RX while waiting.
+StockH4 gStock;
 uint8_t gStream[16384], gTransportTx[512];
 H4ControllerRx gControllerRx;   // same worker and lifetime as gStream, off the stack and outside the IOService allocation
 // The RX bytes after the ch6 coex Command Complete suppressor (zero delay when idle).
@@ -1404,6 +1391,7 @@ void PianoBluetooth::resetTransportStream()
   gControllerRx.reset();
   gRxClampHave = 0;
   gSplitHave = fSplitSeen = 0;
+  gStock.reset();
   fTxDecoder.reset();
   fRxDecoder.reset();
   fLeMask.reset();
@@ -1592,7 +1580,7 @@ int PianoBluetooth::flushRx()
     // The SCO splitter may still have a packet to emit even with no new bytes.
     gRxClampHave += cl.out;
     const H4ScoSplitter::Fed fed =
-        fScoSplit.feed(gRxClamp, gRxClampHave, gSplit + gSplitHave, sizeof gSplit - gSplitHave, qbt_bt_esco_hci == 1,
+        fScoSplit.feed(gRxClamp, gRxClampHave, gSplit + gSplitHave, sizeof gSplit - gSplitHave, true,
                        [&](const H4ScoSplitter::Seen &s) {
           if (!fScoSplitLogged) {
             fScoSplitLogged = true;
@@ -1645,7 +1633,9 @@ int PianoBluetooth::flushRx()
            inj.kind == LeReadyAssist::kInjectLength ? "LE data length change 27/328" : "LE PHY update complete 1M/1M", inj.handle,
            inj.step, inj.kind == LeReadyAssist::kInjectLength ? "length change" : "PHY update");
   }
-  const uint32_t taken = gSplitHave ? qbt_transport_receive(gSplit, uint32_t(gSplitHave)) : 0;
+  const size_t taken = gStock.receive(gSplit, gSplitHave, [](const uint8_t *data, size_t size) {
+    return qbt_transport_receive(data, uint32_t(size));
+  });
   if (taken) {
     memmove(gSplit, gSplit + taken, gSplitHave - taken);
     gSplitHave -= taken;
@@ -1723,7 +1713,7 @@ int PianoBluetooth::pump()
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
     if (fEscoHci.txIdle() && !p.rawHave) {
       uint8_t replay[H4LeScanClamp::kMaxSaved];
-      const size_t rlen = fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
+      const size_t rlen = gStock.ownsTx() ? 0 : fLeScanClamp.nextReplay(ch6, replay, sizeof replay);
       if (rlen) {
         if (const int error = send(replay, rlen)) return error;
       }
@@ -1731,7 +1721,8 @@ int PianoBluetooth::pump()
   }
   // A synthetic command owns the wire until its answer. Keep arriving host
   // bytes in the tty FIFO so even a same-opcode write cannot race that answer.
-  const uint32_t n = fLeScanClamp.hostTxReady() ? qbt_transport_tx_take(gTransportTx, sizeof gTransportTx) : 0;
+  const uint32_t n = fLeScanClamp.hostTxReady()
+      ? gStock.next(gTransportTx, sizeof gTransportTx, fLeScanClamp, qbt_transport_tx_take) : 0;
   if (n) {
     const bool lemask = qbt_bt_lemask == 1;
     fLeMask.patch(gTransportTx, n, lemask, [&](const H4LeMaskPatcher::Seen &seen) {
@@ -1745,13 +1736,12 @@ int PianoBluetooth::pump()
         note("bt-scotypes1: %s synchronous packet types %04x -> %04x (piano-bt-scotypes=%#x)",
              seen.opcode == H4ScoTypesPatcher::kSetup ? "setup" : "accept", unsigned(seen.from), unsigned(seen.to), unsigned(scotypes));
     });
-    const bool escoHci = qbt_bt_esco_hci == 1;
-    const size_t m0 = fEscoHci.host(gTransportTx, n, gTransportTxOut, sizeof gTransportTxOut, escoHci, qbt_bt_wbs == 1,
+    const size_t m0 = fEscoHci.host(gTransportTx, n, gTransportTxOut, sizeof gTransportTxOut, true, qbt_bt_wbs == 1,
                                     [&](const H4SyncEnhancer::Seen &seen) {
       if (fEscoHci.stats().commands <= 16)
-        note("bt-escohci1: %s %04x -> %04x voice=%04x air=%02x (piano-bt-esco-hci=%u)", seen.opcode == H4SyncEnhancer::kSetup ? "setup" : "accept",
-             unsigned(seen.opcode), unsigned(seen.sent), unsigned(seen.voice), unsigned(seen.air), escoHci ? 1u : 0u);
-    });
+        note("bt-escohci1: %s %04x -> %04x voice=%04x air=%02x", seen.opcode == H4SyncEnhancer::kSetup ? "setup" : "accept",
+             unsigned(seen.opcode), unsigned(seen.sent), unsigned(seen.voice), unsigned(seen.air));
+    }, gStock.wideVoice());
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
     const size_t m = fLeScanClamp.host(gTransportTxOut, m0, gTransportTxClamp, sizeof gTransportTxClamp, ch6,
                                        [&](const H4LeScanClamp::Seen &seen) {
@@ -1774,6 +1764,7 @@ int PianoBluetooth::pump()
       note("bt-reset-phase: runtime UART first TX bytes=%u", n);
     }
   }
+  if (!gStock.ownsTx()) qbt_transport_tx_done();
   if (nowUs() >= fNextStats) {
     fNextStats = nowUs() + 5000000;
     setProperty("piano-bt-h4-rx-bytes", p.rxBytes, 64);
@@ -1796,7 +1787,6 @@ int PianoBluetooth::pump()
       char esco[160];
       snprintf(esco, sizeof esco, "commands=%llu converted=%llu skipped=%llu mapped=%llu waiting=%u last-status=%02x resyncs=%llu",
                e.commands, e.converted, e.skipped, e.mapped, fEscoHci.waiting(), unsigned(e.lastStatus), e.resyncs);
-      setProperty("piano-bt-esco-hci", (unsigned long long)qbt_bt_esco_hci, 32);
       setProperty("piano-bt-h4-esco-hci", esco);
       char wbs[128];
       snprintf(wbs, sizeof wbs, "msbc-links=%llu cvsd-links=%llu h2-rx=%llu msbc-conversions=%llu", fWbsMsbcLinks, fWbsCvsdLinks,
@@ -2115,6 +2105,7 @@ void PianoBluetooth::run()
   }
   IOLockLock(fLock);
   fWant = !fSuspended;
+  bool published = false;
   fPoll.init(1);
   unsigned firmwareAttempts = 0;
   for (;;) {
@@ -2145,6 +2136,17 @@ void PianoBluetooth::run()
       transportResult();
     }
     fPowerRequest = false;
+    // Without the old launcher there is no user-space wait for firmware.
+    // Match the stock jobs only once setup has succeeded. Matching can
+    // invoke clients, so do it outside the UART owner's lock.
+    if (!published && fTransport && !fBootError && gB.up && !hwCancelled(nullptr)) {
+      published = true;
+      IOLockUnlock(fLock);
+      fRadio->registerService();
+      publishResource("PianoBluetoothStack", this);
+      IOLockLock(fLock);
+      continue;
+    }
     const uint64_t io0 = gB.port.rxBytes + gB.port.txBytes;
     const bool attached = fTransport && qbt_transport_attached();
     if (attached && !fBootError && gB.up && !hwCancelled(nullptr)) {
@@ -2156,6 +2158,7 @@ void PianoBluetooth::run()
     // mouse, a headset, an A2DP stream) or the turn did a bring-up: the worker never backs off then.
     const bool ch6 = __atomic_load_n(&piano_wcn_wifi_ch6_coex, __ATOMIC_ACQUIRE) != 0;
     const bool work = gB.port.rxBytes + gB.port.txBytes != io0 || qbt_transport_tx_pending() != 0 ||
+                      gStock.wireWork() || gStock.outputPending() || gSplitHave || gRxClampHave ||
                       fLeScanClamp.needsReplay(ch6) || fLeScanClamp.suppressPending() != 0;
     const uint64_t nowMs = nowUs() / 1000;
     const uint32_t wasMs = fPoll.cur;

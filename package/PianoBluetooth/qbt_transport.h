@@ -24,10 +24,6 @@ extern volatile uint32_t qbt_bt_lerdy;
 /* piano-bt-scotypes (HciH4.h H4ScoTypesPatcher): the packet types sent in the host's legacy Setup/Accept Synchronous Connection
  * instead of its own (0 = unchanged); the boot argument sets it, root may change it through machdep.piano_bt_scotypes (next call). */
 extern volatile uint32_t qbt_bt_scotypes;
-/* piano-bt-esco-hci (HciH4.h H4SyncEnhancer): 1 sends the host's legacy Setup/Accept Synchronous Connection as the enhanced command
- * with HCI data paths 0x00/0x00 and maps the answer back; 0 off (the default). The boot argument sets it; root may change it through
- * machdep.piano_bt_esco_hci (next call). */
-extern volatile uint32_t qbt_bt_esco_hci;
 /* piano-bt-wbs (HciH4.h H4Wbs): 1 arms the wideband lane's detection — mSBC links (air coding transparent 0x03) and
  * H2-framed 60-byte SCO rx packets counted for the piano-bt-h4-wbs property; 0 off (the default). No byte of either
  * direction depends on it. The boot argument sets it; root may change it through machdep.piano_bt_wbs at run time. */
@@ -56,6 +52,7 @@ bool qbt_transport_resume(bool *enabled);
 bool qbt_transport_request_on(bool restart);
 bool qbt_transport_attached(void);
 uint32_t qbt_transport_receive(const uint8_t *, uint32_t);
+void qbt_transport_tx_done(void);
 uint32_t qbt_transport_tx_pending(void);
 uint32_t qbt_transport_tx_take(uint8_t *, uint32_t);
 #ifdef __cplusplus
