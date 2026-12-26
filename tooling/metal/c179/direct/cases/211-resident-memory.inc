@@ -3,10 +3,49 @@
 // when the texture was declared, and also when another texture of the same surface, the parent of a view or the buffer
 // under it was, or when a residency set of the command buffer or of the queue holds it (all measured on an M5, draws and
 // kernels). It read the neutral zero image in those cases, without an error: a black picture. A texture nobody made
-// resident still reads zero, and declaring one surface does not make another reachable.
+// resident still reads zero, and declaring one surface does not make another reachable. The statistics' group `reach`
+// names the way each one took (W-247), and says nothing about a texture that was declared itself.
 
-static void dm211(id<MTLDevice> device, char**)
+namespace reachFixture {
+using Counts = std::map<std::string, long long>;
+int (*format)(char*, size_t);
+void open(char** argv)
 {
+    NSString* executable = [@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"];
+    void* plugin = dlopen(executable.fileSystemRepresentation, RTLD_NOLOAD | RTLD_NOW | RTLD_LOCAL);
+    format = plugin ? reinterpret_cast<decltype(format)>(dlsym(plugin, "piano_direct_stats_format")) : nullptr;
+    require(format, "the statistics entry point");
+}
+// The counters of the group that are not 0 since `before`.
+Counts counts(const Counts& before = {})
+{
+    std::vector<char> text(65536);
+    const int length = format(text.data(), text.size());
+    require(length > 0 && size_t(length) < text.size(), "the statistics fit");
+    Counts result;
+    const auto block = dm175Parse(text.data(), size_t(length));
+    for (const auto& [key, value] : block.groups.at("reach"))
+        if (!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && key != "v" && key != "pid")
+            result[key] = std::stoll(value);
+    for (const auto& [key, value] : before)
+        result[key] -= value;
+    if (!before.empty())
+        std::erase_if(result, [](const auto& one) { return one.second == 0; });
+    return result;
+}
+void expect(const Counts& found, const Counts& wanted, const std::string& what)
+{
+    if (found == wanted)
+        return;
+    for (const auto& [key, value] : found)
+        std::fprintf(stderr, "  %s=%lld\n", key.c_str(), value);
+    require(false, (what + ": the counters").c_str());
+}
+} // namespace reachFixture
+
+static void dm211(id<MTLDevice> device, char** argv)
+{
+    reachFixture::open(argv);
     using namespace dm188Fixture;
     NSError* error = nil;
     auto library = [device newLibraryWithSource:@R"(#include <metal_stdlib>
@@ -54,6 +93,8 @@ static void dm211(id<MTLDevice> device, char**)
     enum { itself, twin, parent, under, commandSet, queueSet, other, nothing, uses };
     const char* const names[uses] = {"itself", "a twin of the surface", "the view's parent", "the buffer under it",
         "a set of the command buffer", "a set of the queue", "another surface", "nothing"};
+    const reachFixture::Counts counted[uses] = {{}, {{"implied_twin", 1}, {"implied_surface", 1}}, {{"implied_memory", 1}, {"implied_surface", 1}},
+        {{"implied_memory", 1}}, {{"implied_set", 1}, {"implied_surface", 1}}, {{"implied_queue_set", 1}, {"implied_surface", 1}}, {}, {}};
     enum { fragments, vertices, kernels };
     size_t neutral = 0;
     // No address comes back during the test: the mock's list of sampled images can run past the end of a draw's heap into
@@ -84,6 +125,7 @@ static void dm211(id<MTLDevice> device, char**)
             kernelImages = 0;
             if (stage == kernels)
                 callback(+[](const piano::a830::detail::MockDispatch& d) { kernelImages = d.images.size(); });
+            const auto before = reachFixture::counts();
             const auto found = run(queue, ^(id<MTLCommandBuffer> commands) {
                 if (use == commandSet)
                     [commands useResidencySet:set];
@@ -130,6 +172,10 @@ static void dm211(id<MTLDevice> device, char**)
                 reached = std::find(draw.sampled, end, address(named)) != end;
             }
             require(reached == (use < other), name.c_str());
+            auto wanted = counted[use];
+            if (use >= other)
+                wanted = {{stage == kernels ? "unreachable_kernel" : "unreachable_draw", 1}, {"unreachable_surface", 1}};
+            reachFixture::expect(reachFixture::counts(before), wanted, name);
         }
     printf("dm-211: a texture is reachable through whatever holds its memory, in draws and kernels\n");
 }

@@ -32,6 +32,16 @@ void directStageStamp(DirectStageState& stage, dstats::Stage at, uint64_t ticks)
     stage.at[at].store(ticks, std::memory_order_relaxed);
 }
 
+// W-247: what a shader finds behind a texture handle of an argument buffer, and what else answers with zeros without an
+// error. Table and units: docs/drivers/gpu-userspace.md, group `reach`.
+struct DirectReachStats {
+    std::atomic<uint64_t> impliedTwin{0}, impliedMemory{0}, impliedSet{0}, impliedQueueSet{0}, impliedSurface{0};
+    std::atomic<uint64_t> unreachableKernel{0}, unreachableDraw{0}, unreachableSurface{0}, unreachableSibling{0}, empty{0}, unread{0};
+    std::atomic<uint64_t> argumentsDropped{0}, mipmapsSkipped{0};
+};
+DirectReachStats gDirectReach;
+void directCount(std::atomic<uint64_t>& counter) noexcept { counter.fetch_add(1, std::memory_order_relaxed); }
+
 struct DirectStatsQueue {
     std::weak_ptr<dstats::StageRing> ring;
     uint64_t id;
@@ -273,6 +283,18 @@ static unsigned directStatsLines(DirectStatsSink sink, void* context) noexcept
     emit("submit", [&](dstats::StatsLine& line) {
         line.append(" kernel_jobs=%llu command_buffers=%llu", U(estats::submit_jobs()),
                     U(gDirectDeviceState ? gDirectDeviceState->commandBuffers.load(std::memory_order_relaxed) : 0));
+    });
+    emit("reach", [&](dstats::StatsLine& line) {
+        const auto& r = gDirectReach;
+        const auto get = [](const std::atomic<uint64_t>& value) { return U(value.load(std::memory_order_relaxed)); };
+        line.append(" implied_twin=%llu implied_memory=%llu implied_set=%llu implied_queue_set=%llu implied_surface=%llu"
+                    " unreachable_kernel=%llu unreachable_draw=%llu unreachable_surface=%llu unreachable_sibling=%llu empty=%llu unread=%llu"
+                    " unbound_kernel_texture=%llu unbound_draw_texture=%llu unbound_draw_buffer=%llu"
+                    " arguments_dropped=%llu mipmaps_skipped=%llu",
+                    get(r.impliedTwin), get(r.impliedMemory), get(r.impliedSet), get(r.impliedQueueSet), get(r.impliedSurface),
+                    get(r.unreachableKernel), get(r.unreachableDraw), get(r.unreachableSurface), get(r.unreachableSibling), get(r.empty), get(r.unread),
+                    U(estats::zero_reads(estats::ZeroRead::kernel_texture)), U(estats::zero_reads(estats::ZeroRead::draw_texture)),
+                    U(estats::zero_reads(estats::ZeroRead::draw_buffer)), get(r.argumentsDropped), get(r.mipmapsSkipped));
     });
     const unsigned groupLines = lines;
     emit("end", [&](dstats::StatsLine& line) { line.append(" lines=%u truncated=%u", groupLines, unsigned(truncated)); });

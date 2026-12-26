@@ -16,6 +16,7 @@ struct CpuCopyCell {
 std::atomic<uint64_t> g_submit_jobs{0};
 thread_local std::atomic<uint32_t>* t_job_attribution = nullptr;
 std::array<CpuCopyCell, size_t(CpuCopy::count)> g_cpu_copies{};
+std::array<std::atomic<uint64_t>, size_t(ZeroRead::count)> g_zero_reads{};
 std::atomic<int64_t> g_key_material{0};
 std::atomic<uint64_t> g_key_material_peak{0};
 
@@ -50,6 +51,9 @@ const char* cpu_copy_name(CpuCopy cause) noexcept
 {
     return unsigned(cause) < unsigned(CpuCopy::count) ? cpu_copy_names[unsigned(cause)] : "unknown";
 }
+
+void note_zero_read(ZeroRead what) noexcept { g_zero_reads[size_t(what)].fetch_add(1, std::memory_order_relaxed); }
+uint64_t zero_reads(ZeroRead what) noexcept { return g_zero_reads[size_t(what)].load(std::memory_order_relaxed); }
 
 void note_cpu_copy(CpuCopy cause, uint64_t bytes, uint64_t ticks) noexcept
 {

@@ -50,6 +50,16 @@ struct CpuCopyCounters {
 void note_cpu_copy(CpuCopy cause, uint64_t bytes, uint64_t ticks) noexcept;
 CpuCopyCounters cpu_copy(CpuCopy cause) noexcept;
 
+// A shader's slot without a resource: it reads zeros, as Metal's does, and nothing reports it (W-247).
+enum class ZeroRead : unsigned {
+    kernel_texture, // a kernel's texture slot, per dispatch
+    draw_texture,   // a stage's texture slot, per state of the stage's bindings
+    draw_buffer,    // a stage's buffer slot, likewise (a kernel without its buffer is refused)
+    count
+};
+void note_zero_read(ZeroRead what) noexcept;
+uint64_t zero_reads(ZeroRead what) noexcept;
+
 // Graphics pipeline key material (W-109): the bytes a key builder holds before hashing,
 // summed over the builders alive at once, and its peak. Weather's 6 GB (W-021) was this.
 void note_key_material(int64_t delta) noexcept;

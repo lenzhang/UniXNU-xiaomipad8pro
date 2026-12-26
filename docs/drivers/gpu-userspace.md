@@ -263,6 +263,18 @@ log show --last 2m --style compact --info \
 | pipeline | `nam_containers_hashed` `nam_container_bytes_hashed` | NAM shader containers hashed and their bytes |
 | submit | `kernel_jobs` | kernel jobs PianoA830 accepted |
 | submit | `command_buffers` | command buffers created |
+| reach | `implied_twin` | textures an encoder's (or dispatch's) argument-buffer lookup got because another texture of the same IOSurface was declared, not they themselves; per stage that looks textures up |
+| reach | `implied_memory` | likewise, because the parent of the view, the buffer under it or a texture over the same bytes was declared |
+| reach | `implied_set` `implied_queue_set` | likewise, because a residency set of the command buffer or of the queue holds them |
+| reach | `implied_surface` | how many of the four above lie on an IOSurface |
+| reach | `unreachable_kernel` `unreachable_draw` | texture handles in the argument buffers of a dispatch, or of a stage of a draw, that the lookup does not have: the shader reads the neutral zero image. A draw's are counted once per change of pipeline, buffers or declared resources |
+| reach | `unreachable_surface` | how many of those belong to a live texture on an IOSurface |
+| reach | `unreachable_sibling` | how many of those belong to a texture whose heap or buffer has another texture that the lookup does have. Metal reaches these |
+| reach | `empty` | handles of 0 in the same places: nothing was written there |
+| reach | `unread` | places the count could not read: a private buffer, an offset past its end, an argument buffer behind another one, a bindless array past its 64th texture |
+| reach | `unbound_kernel_texture` `unbound_draw_texture` `unbound_draw_buffer` | slots a shader uses that had no texture, or no buffer; they read zeros |
+| reach | `arguments_dropped` | resources given to an argument encoder that had no argument buffer |
+| reach | `mipmaps_skipped` | `generateMipmaps` calls the driver left out |
 | end | `lines` `truncated` | group lines in this dump; 1 when a group was left out (an allocation or lock failed while it was collected), else 0 |
 
 The host bundle case `dm-175` posts the notification in its own process, checks every group, and prints a dump.

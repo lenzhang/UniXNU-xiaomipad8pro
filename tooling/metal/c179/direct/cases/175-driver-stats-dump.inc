@@ -207,7 +207,7 @@ static void dm175(id<MTLDevice> device, char** argv)
     require(notify_post("com.unixnu.piano.direct.stats") == NOTIFY_STATUS_OK, "dm175 notify_post");
     waitForDump(before);
     const auto quiet = snapshot();
-    for (const char* group : {"header", "queue", "schedule", "cpu_copy", "texture_transfer", "pipeline", "submit", "end"})
+    for (const char* group : {"header", "queue", "schedule", "cpu_copy", "texture_transfer", "pipeline", "submit", "reach", "end"})
         require(quiet.groups.count(group), "dm175 every group is present");
     require(dm175Number(quiet, "queue", "recorded") == kFrames && dm175Number(quiet, "queue", "records") == kFrames &&
                 dm175Number(quiet, "queue", "dropped") == 0 && dm175Number(quiet, "queue", "errors") == 0,

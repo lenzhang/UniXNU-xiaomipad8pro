@@ -547,6 +547,54 @@ static NSArray<NAMDirectArgument*>* directFunctionStageReflection(NAMDirectFunct
     return directBuildReflectionArguments(decoded[@"bindings"], function);
 }
 
+// Where a function finds textures in its argument buffers: the statistics read these handles, and only these.
+struct DirectArgumentHandles {
+    static constexpr size_t most = 64;
+    struct Place { uint32_t buffer; uint64_t offset; };
+    std::vector<Place> places;
+    uint32_t pointers = 0;   // to argument buffers with textures behind another one
+    bool longer = false;     // than `most`: the rest of a bindless array
+
+    // One texture, struct or array at `offset`; the arguments are what reflection holds for it, all but one nil.
+    void add(uint32_t buffer, uint64_t offset, NAMDirectTextureReferenceType* texture, NAMDirectStructType* record,
+             NAMDirectArrayType* array, NAMDirectPointerType* pointer)
+    {
+        if (texture) {
+            if (places.size() < most)
+                places.push_back({buffer, offset});
+            else
+                longer = true;
+        } else if (record) {
+            for (NAMDirectStructMember* one in record->_members)
+                add(buffer, offset + one->_offset, one->_textureReferenceType, one->_structType, one->_arrayType, one->_pointerType);
+        } else if (array) {
+            for (NSUInteger i = 0; i < array->_arrayLength && !longer; ++i) {
+                const auto before = places.size() + pointers;
+                add(buffer, offset + i * array->_stride, array->_elementTextureReferenceType, array->_elementStructType,
+                    array->_elementArrayType, array->_elementPointerType);
+                if (places.size() + pointers == before)
+                    break;   // an element holds none
+            }
+        } else if (pointer) {
+            DirectArgumentHandles behind;
+            behind.add(0, 0, nil, pointer->_elementStructType, pointer->_elementArrayType, nil);
+            pointers += !behind.places.empty() || behind.pointers;
+        }
+    }
+};
+static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDirectFunction* function)
+{
+    auto result = std::make_shared<DirectArgumentHandles>();
+    for (NAMDirectArgument* argument in directFunctionStageReflection(function)) {
+        if (argument->binding.type != MTLBindingTypeBuffer || !argument->binding.used)
+            continue;
+        auto* pointer = argument->pointerType;
+        result->add(argument->binding.index, 0, nil, argument->structType ?: pointer ? pointer->_elementStructType : nil,
+                    pointer ? pointer->_elementArrayType : nil, nil);
+    }
+    return result;
+}
+
 static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePipelineDescriptor* descriptor)
 {
     auto* function = (NAMDirectFunction*)descriptor.computeFunction;
