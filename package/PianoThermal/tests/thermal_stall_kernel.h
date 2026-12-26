@@ -332,7 +332,8 @@ inline kauth_listener_t kauth_listen_scope(const char *, int (*)(kauth_cred_t, v
 extern "C" {
 inline int hz = 100;
 inline uint64_t thread_get_runtime_self() { hostTouch("runtime", 100); return hostRuntime(); }
-inline volatile uint32_t armcpu_core_sgi[8];
+inline volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
+uint64_t armcpu_spi_count(uint32_t intid);
 inline void *cpu_datap(int cpu) { return &hostProcessors[cpu]; }
 inline kern_return_t cpu_signal(void *cpu, uint32_t signal, void *, void *)
 {

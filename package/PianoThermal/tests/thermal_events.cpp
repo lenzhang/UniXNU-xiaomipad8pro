@@ -236,7 +236,8 @@ using boolean_t = bool;
 static boolean_t ml_set_interrupts_enabled(boolean_t) { return true; }
 static void *cpu_datap(int) { return nullptr; }
 static int cpu_signal(void *, uint32_t, void *, void *) { CHECK(false); return 0; }
-static volatile uint32_t armcpu_core_sgi[8];
+static volatile uint32_t armcpu_core_sgi[8], armcpu_core_timer[8];
+static uint64_t armcpu_spi_count(uint32_t) { return 0; }
 static void adreno830_dcvs_park() {}
 static int piano_thermal_halt(char *) { CHECK(false); return 0; }
 struct Deci {

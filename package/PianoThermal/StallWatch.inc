@@ -15,6 +15,7 @@ uint32_t gStallActs, gStallEvents, gStallCritical;   // stalls in which it took 
 int32_t gStallDeci = -9999;
 bool gStallCut;             // the last look's reading asks for the slowest levels; the looks' own (stall::Look)
 stall::Record gStallRecord;
+stall::IrqCount gStallIrqs; // by the thread call; the callbacks do not count
 const schedutil::ThreadLoad *gStallLoad;     // the thermal thread as the callbacks see it
 
 // The thread, on its own core: the callbacks' record of the thread that runs here is its own.
@@ -160,6 +161,29 @@ uint32_t stallTake(const stall::Watch::Due &due, bool slowest, uint64_t stamp)
   gStallLooking.end();
 }
 
+// Interrupts since the watch saw late pass `event`, those of the core the thread is on. Plain loads: ArmCpu's counts.
+[[clang::noinline]] stall::Irqs stallIrqs(uint32_t event, uint64_t now, int core)
+{
+  return gStallIrqs.since(event, now, gStall.ticks(1), core, armcpu_spi_count, armcpu_core_timer, armcpu_core_sgi);
+}
+struct IrqText {
+  char s[112] = "";
+  explicit IrqText(const stall::Irqs &n)
+  {
+    if (n.ms) snprintf(s, sizeof s, "; in %u ms device interrupt %u x %u, others %u, timer %u, signals %u", n.ms, n.top, n.count, n.others, n.timer, n.signals);
+  }
+};
+[[clang::noinline]] void stallGoesOn(uint32_t event, uint64_t now, int core)
+{
+  note("[%us] STALL %u goes on%s", upS(), event, IrqText(stallIrqs(event, now, core)).s);
+}
+[[clang::noinline]] void stallLog(const stall::Gap &g, bool seen)
+{
+  note("[%us] pass gap %u ms, %u ms over the limit (%s): stage %s, own CPU %u us, cpu%u -> cpu%u, core %d, signal %s, watch %s%s", upS(),
+       g.ms, g.lateMs, stall::paceName(g.pace), stall::PlaceText(g.stage).s, g.ownUs, g.from, g.to, g.core,
+       stall::answerName(g.answer), g.acted ? "held the clocks" : seen ? "saw it" : "did not look", IrqText(g.irqs).s);
+}
+
 void haltSystem()
 {
   static uint32_t halting;
@@ -193,6 +217,7 @@ void stallCall(thread_call_param_t, thread_call_param_t)
     logged = events;
     nextMs = 1000;
     answered = core < 0;
+    if (due.seen) gStallIrqs.begin(events, now, armcpu_spi_count, armcpu_core_timer, armcpu_core_sgi);
   }
   if (due.seen) {
     if (!answered && answer != stall::Answer::none) {
@@ -212,6 +237,7 @@ void stallCall(thread_call_param_t, thread_call_param_t)
     note("[%us] STALL %u: thermal thread silent %llu ms (%s), at %s for %llu ms, %s; clocks %s, cpu %s C", upS(), events,
          (unsigned long long)ms, stall::paceName(due.pace), stall::PlaceText(gStallStages.now()).s, (unsigned long long)stageMs, where,
          gStall.holding() ? "held" : "free", deci > -9999 ? Deci(deci).s : "-");
+    if (ms >= 1000) stallGoesOn(events, now, core);
   }
   if (!__atomic_load_n(&gStallCritical, __ATOMIC_ACQUIRE)) return;
   static uint32_t parked;

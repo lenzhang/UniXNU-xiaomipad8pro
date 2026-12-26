@@ -112,15 +112,21 @@ class Watch {
   uint64_t ticks(uint32_t ms) const { return ms_ * ms; }
   uint64_t limit(Pace p) const { return ms_ * kLimitMs[unsigned(p)]; }
 
-  void begin() { __atomic_fetch_and(&due_, ~kAsked, __ATOMIC_ACQ_REL); }
-  // The pass has ended (Pace::none: the thread parks). Returns what it was due by.
+  void begin(uint64_t now)
+  {
+    begun_ = now;
+    __atomic_fetch_and(&due_, ~kAsked, __ATOMIC_ACQ_REL);
+  }
+  // The pass has ended (Pace::none: the thread parks). Returns what it was due by. The next one is due a limit after this one began:
+  // its reading of the sensors is that old, and a pass that waits for an answer of the firmware takes a while. After a pass as long as
+  // that the next one follows at once and has a quarter of the limit.
   Due settle(uint64_t now, Pace pace)
   {
     ++pass_;
     uint64_t old = __atomic_load_n(&due_, __ATOMIC_ACQUIRE), next;
     do {
       const unsigned asked = unsigned(old >> 2 & 3), p = asked > unsigned(pace) ? asked : unsigned(pace);
-      next = pace == Pace::none ? 0 : time(now + limit(Pace(p))) | uint64_t(pass_) << 8 | asked << 2 | p;
+      next = pace == Pace::none ? 0 : time(due(now, limit(Pace(p)))) | uint64_t(pass_) << 8 | asked << 2 | p;
     } while (!__atomic_compare_exchange_n(&due_, &old, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
     __atomic_store_n(&look_, 0ull, __ATOMIC_RELEASE);
     Due was = split(old);
@@ -178,6 +184,11 @@ class Watch {
   bool holding() const { return __atomic_load_n(&holding_, __ATOMIC_ACQUIRE) != 0; }
 
  private:
+  uint64_t due(uint64_t now, uint64_t limit) const
+  {
+    const uint64_t least = now + limit / 4, at = (begun_ && begun_ < now ? begun_ : now) + limit;
+    return at > least ? at : least;
+  }
   static constexpr uint64_t kAsked = 3u << 2;
   static uint64_t time(uint64_t at) { return (at + 255) >> 8 << 16; }
   static Due split(uint64_t w)
@@ -186,7 +197,8 @@ class Watch {
   }
   uint64_t due_ = 0, look_ = 0, end_ = 0, ms_ = 0;
   uint32_t holding_ = 0;
-  uint8_t pass_ = 0;   // the thread's
+  uint64_t begun_ = 0; // the thread's, as the next
+  uint8_t pass_ = 0;
 };
 
 // The place a pass spent its longest time at. The thread's; another context only reads now() and since().
@@ -265,6 +277,60 @@ class Probe {
 };
 constexpr uint32_t kAnswerMs = 5;
 
+// The interrupts taken since the watch saw that a pass is late. A device whose interrupt comes again and again holds up whatever runs
+// on the core that takes it, at any place, and the thread is charged for the time.
+struct Irqs {
+  uint32_t ms = 0;        // counted over so long, 0: not counted
+  uint32_t top = 0, count = 0, others = 0;   // the GIC's number of the most frequent device interrupt; how often; all other devices'
+  uint32_t timer = 0, signals = 0;           // the core's own (the thread's core, else the boot core, which takes the devices')
+};
+// The first count is the thread call's, the second that of whoever reports. No lock: a new first count begins with the next late pass
+// only, and a reader that meets one says "not counted".
+class IrqCount {
+ public:
+  static constexpr uint32_t kFirst = 32, kEnd = 1020, kCores = 8;
+  // read(id): devices by number; timer and signals: the counts of the cores.
+  template <class Read> void begin(uint32_t event, uint64_t now, Read read, const volatile uint32_t *timer, const volatile uint32_t *signals)
+  {
+    __atomic_store_n(&event_, 0u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (uint32_t id = kFirst; id < kEnd; ++id) __atomic_store_n(&base_[id - kFirst], uint32_t(read(id)), __ATOMIC_RELAXED);
+    for (uint32_t c = 0; c < kCores; ++c) {
+      __atomic_store_n(&timer_[c], timer[c], __ATOMIC_RELAXED);
+      __atomic_store_n(&signals_[c], signals[c], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&at_, now, __ATOMIC_RELAXED);
+    __atomic_store_n(&event_, event, __ATOMIC_RELEASE);
+  }
+  // msTicks: clock ticks in a ms.
+  template <class Read> Irqs since(uint32_t event, uint64_t now, uint64_t msTicks, int core, Read read, const volatile uint32_t *timer,
+                                   const volatile uint32_t *signals) const
+  {
+    Irqs n;
+    if (!event || !msTicks || __atomic_load_n(&event_, __ATOMIC_ACQUIRE) != event) return n;
+    uint64_t all = 0;
+    for (uint32_t id = kFirst; id < kEnd; ++id) {
+      const uint32_t more = uint32_t(read(id)) - __atomic_load_n(&base_[id - kFirst], __ATOMIC_RELAXED);
+      all += more;
+      if (more > n.count) n.count = more, n.top = id;
+    }
+    const uint32_t c = core < 0 ? 0 : uint32_t(core) % kCores;
+    n.others = uint32_t(all - n.count);
+    n.timer = timer[c] - __atomic_load_n(&timer_[c], __ATOMIC_RELAXED);
+    n.signals = signals[c] - __atomic_load_n(&signals_[c], __ATOMIC_RELAXED);
+    const uint64_t at = __atomic_load_n(&at_, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&event_, __ATOMIC_RELAXED) != event) return {};
+    n.ms = now > at ? uint32_t((now - at) / msTicks) : 0;
+    if (!n.ms) n.ms = 1;
+    return n;
+  }
+
+ private:
+  uint64_t at_ = 0;
+  uint32_t event_ = 0, base_[kEnd - kFirst] = {}, timer_[kCores] = {}, signals_[kCores] = {};
+};
+
 // One pass that ended over its limit.
 struct Gap {
   uint64_t upMs = 0;      // uptime at its end
@@ -275,6 +341,7 @@ struct Gap {
   bool acted = false;     // the watch took the clock
   int8_t core = -2;       // the watch's last look: the core it stood on, -1 none, -2 the watch did not look
   Answer answer = Answer::none;
+  Irqs irqs;
 };
 
 // Written by the thread alone, copied by the sysctl's reader without a lock (a reader never makes the thread wait).

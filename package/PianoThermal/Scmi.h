@@ -549,8 +549,9 @@ struct FastChannel {
   bool wrote = false;
   unsigned last = 0;           // the level last written, once `wrote`
 
-  // A level that is sure to be a new word for the firmware, which may look for a change only: `index`, or the one below it.
-  unsigned anew(unsigned index) const { return wrote && last == index && index ? index - 1 : index; }
+  // A level that is sure to be a new word for the firmware, which may look for a change only: `index`, or the one below it. Below
+  // the slowest there is none: then the one above, and the slowest again with the write after.
+  unsigned anew(unsigned index) const { return !wrote || last != index ? index : index ? index - 1 : 1; }
 
   bool ready() const
   {
