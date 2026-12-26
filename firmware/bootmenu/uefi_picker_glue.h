@@ -12,7 +12,12 @@ struct pogo_sm8750_backend;
 
 /* Run on the active linear BGRX mode at TPL_APPLICATION. The OS and
  * option masks come from the detected boot targets and parsed menu. EFI_ABORTED requests the full menu.
- * Callers dispatch the returned action through their existing boot path. */
+ * Callers dispatch the returned action through their existing boot path.
+ *
+ * An optional EFI absolute pointer must report calibrated GOP-oriented axes,
+ * movement and the release position, with bounded CheckEvent/GetState calls.
+ * It must cancel ambiguous contacts (e.g. signal a read error on multitouch).
+ * The picker borrows the interface and wait event only for this invocation. */
 EFI_STATUS uefi_picker_run(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                            enum picker_item preferred, unsigned available_mask, unsigned option_actions,
                            uint32_t countdown_ms, enum picker_action *action);

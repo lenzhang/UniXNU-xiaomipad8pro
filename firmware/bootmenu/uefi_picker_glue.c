@@ -12,6 +12,9 @@ enum {
     POLL_US = 10000,
     REPAINT_NS = 33000000,
     CONFIRM_QUIET_NS = 600000000, /* UsbKbDxe starts repeating after 500 ms. */
+    TAP_MIN_NS = 50000000,
+    TAP_MAX_NS = 750000000,
+    TAP_QUIET_NS = 100000000,
     NS_PER_MS = 1000000
 };
 
@@ -126,22 +129,23 @@ static bool contact_poll(struct contact *c, EFI_ABSOLUTE_POINTER_STATE *sample)
     EFI_ABSOLUTE_POINTER_PROTOCOL *p = c->source;
     if (!p)
         return false;
-    if (absolute_pointer() == p && p->WaitForInput) {
-        EFI_STATUS status = gBS->CheckEvent(p->WaitForInput);
-        if (status == EFI_NOT_READY) {
-            c->drained = true;
-            return false;
-        }
-        if (status == EFI_SUCCESS && absolute_pointer() == p && p->GetState && p->Mode &&
-            p->Mode->AbsoluteMinX == c->axes.AbsoluteMinX && p->Mode->AbsoluteMaxX == c->axes.AbsoluteMaxX &&
-            p->Mode->AbsoluteMinY == c->axes.AbsoluteMinY && p->Mode->AbsoluteMaxY == c->axes.AbsoluteMaxY) {
-            status = p->GetState(p, sample);
-            if (status == EFI_SUCCESS)
-                return true;
-            if (status == EFI_NOT_READY)
-                return false;
-        }
+    if (absolute_pointer() != p || !p->WaitForInput)
+        goto detached;
+    EFI_STATUS status = gBS->CheckEvent(p->WaitForInput);
+    if (status == EFI_NOT_READY) {
+        /* Discard queued input from before the first paint. A finger
+         * already reported down remains ineligible until it lifts. */
+        c->drained = true;
+        return false;
     }
+    if (status != EFI_SUCCESS || absolute_pointer() != p || !p->GetState || !p->Mode ||
+        p->Mode->AbsoluteMinX != c->axes.AbsoluteMinX || p->Mode->AbsoluteMaxX != c->axes.AbsoluteMaxX ||
+        p->Mode->AbsoluteMinY != c->axes.AbsoluteMinY || p->Mode->AbsoluteMaxY != c->axes.AbsoluteMaxY)
+        goto detached;
+    status = p->GetState(p, sample);
+    if (status == EFI_SUCCESS || status == EFI_NOT_READY)
+        return status == EFI_SUCCESS;
+detached:
     c->source = NULL;
     return false;
 }
@@ -173,9 +177,9 @@ static int contact_update(struct contact *c, const EFI_ABSOLUTE_POINTER_STATE *s
     if (!c->down)
         return -1;
     c->down = false;
-    c->quiet_until = now + 100 * NS_PER_MS;
+    c->quiet_until = now + TAP_QUIET_NS;
     uint64_t held = now - c->pressed;
-    if (held < 50 * NS_PER_MS || held > 750 * NS_PER_MS || hit != c->target)
+    if (held < TAP_MIN_NS || held > TAP_MAX_NS || hit != c->target)
         return -1;
     return hit;
 }
@@ -199,6 +203,7 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     /* Piano uses ArmArchTimerLib with an increasing 64-bit counter. Start the
      * countdown after the initial frame, then charge rendering and polling time. */
     uint64_t start = GetPerformanceCounter();
+    const uint64_t deadline = (uint64_t)state.duration_ms * NS_PER_MS;
     uint64_t last_tick = 0, last_confirm = 0;
     int confirm_guard = 0;
     bool pogo_first = false;
@@ -238,27 +243,23 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
             confirm_guard = 0;
         }
 
-        if (hit >= 0 && (!state.remaining_ms || now < (uint64_t)state.duration_ms * NS_PER_MS)) {
+        if (event != PICKER_IGNORE) {
+            *action = picker_handle(&state, event, 0);
+            if (!before.in_options && state.in_options && !from_pogo)
+                confirm_guard = 1;
+        } else if (state.remaining_ms && now >= deadline) {
+            *action = picker_handle(&state, PICKER_TICK, state.remaining_ms);
+        } else if (hit >= 0) {
             state.remaining_ms = 0;
             if (state.in_options)
                 state.option = (unsigned)hit;
             else
                 state.selected = (enum picker_item)hit;
             *action = picker_handle(&state, PICKER_CONFIRM, 0);
-        } else if (event != PICKER_IGNORE) {
-            *action = picker_handle(&state, event, 0);
-            if (!before.in_options && state.in_options && !from_pogo)
-                confirm_guard = 1;
-        } else if (state.remaining_ms) {
-            uint64_t elapsed = now - last_tick;
-            uint64_t until_boot = (uint64_t)state.remaining_ms * NS_PER_MS;
-            if (elapsed >= until_boot) {
-                *action = picker_handle(&state, PICKER_TICK, state.remaining_ms);
-            } else if (elapsed >= REPAINT_NS) {
-                uint32_t ms = (uint32_t)(elapsed / NS_PER_MS);
-                last_tick += (uint64_t)ms * NS_PER_MS;
-                *action = picker_handle(&state, PICKER_TICK, ms);
-            }
+        } else if (state.remaining_ms && now - last_tick >= REPAINT_NS) {
+            uint32_t ms = (uint32_t)((now - last_tick) / NS_PER_MS);
+            last_tick += (uint64_t)ms * NS_PER_MS;
+            *action = picker_handle(&state, PICKER_TICK, ms);
         }
 
         if (*action != PICKER_NO_ACTION)

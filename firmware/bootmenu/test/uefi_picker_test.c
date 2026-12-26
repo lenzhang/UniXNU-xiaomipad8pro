@@ -219,7 +219,7 @@ static struct {
     EFI_ABSOLUTE_POINTER_MODE mode;
     const struct sample *samples;
     unsigned count, next, lookups, checks;
-    unsigned init_ms, unplug_ms, read_delay_ms;
+    unsigned init_ms, unplug_ms, read_delay_ms, second_finger_ms;
     bool unplug_on_release, axes_change;
     EFI_STATUS check_error, read_error;
 } touch;
@@ -245,6 +245,10 @@ static EFI_STATUS pointer_read(EFI_ABSOLUTE_POINTER_PROTOCOL *self, EFI_ABSOLUTE
     assert(!at_callback && self == &touch.protocol && touch.next < touch.count);
     assert(!touch.unplug_ms || clock_ns < (uint64_t)touch.unplug_ms * MS);
     if (touch.next) {
+        /* AbsolutePointer cannot encode a second contact. This provider
+         * reports an ambiguous read instead of collapsing it to one tap. */
+        if (touch.second_finger_ms && clock_ns >= (uint64_t)touch.second_finger_ms * MS)
+            return EFI_DEVICE_ERROR;
         if (touch.read_error)
             return touch.read_error;
         clock_ns += (uint64_t)touch.read_delay_ms * MS;
@@ -1026,6 +1030,15 @@ static void provider_tests(void)
     touch.read_error = EFI_DEVICE_ERROR;
     expect_pick(300, PICKER_BOOT_ANDROID, 300);
     assert(touch.next == 1 && touch.checks == 11);
+    static const struct sample two_fingers[] = {
+        {20,32,109,1}, {50,96,109,1}, {100,32,109,0}
+    };
+    queue_tap();
+    touch.samples = two_fingers;
+    touch.count = 3;
+    touch.second_finger_ms = 50;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.next == 1 && touch.checks == 6);
     queue_tap();
     touch.init_ms = 120;
     expect_pick(100, PICKER_BOOT_ANDROID, 120);
@@ -1060,6 +1073,12 @@ static void pointer_key_tests(void)
     touch.init_ms = 120; /* A key queued during discovery must survive expiry. */
     expect_pick(100, PICKER_BOOT_UBUNTU, 130);
     assert(key_index == 2);
+    queue_tap();
+    keys = navigation;
+    key_count = 2;
+    touch.unplug_ms = 60;
+    expect_pick(300, PICKER_BOOT_UBUNTU, 130);
+    assert(key_index == 2 && touch.next == 1);
     queue_tap();
     keys = escape;
     key_count = 1;
@@ -1140,6 +1159,28 @@ static void pointer_layout_tests(void)
     assert(picker_hit_test(&surface, &state, 96, 135) == PICKER_ANDROID);
     assert(picker_hit_test(&surface, &state, 96, 136) == -1);
     assert(picker_hit_test(&surface, &state, 75, 89) == -1);
+    /* At every subset size, omitted entries have no independent hot zone. */
+    for (unsigned mask = 0; mask <= PICKER_AVAIL_ALL; ++mask) {
+        picker_init(&state, PICKER_MACOS, mask, 0, 0);
+        unsigned seen = 0;
+        for (int x = 0; x < W; ++x) {
+            int hit = picker_hit_test(&surface, &state, x, 109);
+            if (hit >= 0)
+                seen |= 1u << hit;
+        }
+        assert(seen == (mask | (1u << PICKER_OPTIONS)));
+    }
+    for (unsigned mask = 0; mask <= PICKER_ALL_OPTIONS >> PICKER_FASTBOOT; ++mask) {
+        picker_init(&state, PICKER_OPTIONS, 0, mask << PICKER_FASTBOOT, 0);
+        assert(picker_handle(&state, PICKER_CONFIRM, 0) == PICKER_NO_ACTION && state.in_options);
+        unsigned seen = 0;
+        for (int x = 0; x < W; ++x) {
+            int hit = picker_hit_test(&surface, &state, x, 118);
+            if (hit >= 0)
+                seen |= 1u << hit;
+        }
+        assert(seen == (mask | (1u << 4))); /* Return */
+    }
 
     /* Only macOS and Windows are present. The old Windows coordinate
      * now belongs to Options, so a stale fixed slot table must fail. */

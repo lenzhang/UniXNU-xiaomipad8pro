@@ -83,8 +83,8 @@ typedef struct {
     EFI_STATUS (*LocateProtocol)(EFI_GUID *, void *, void **);
     EFI_STATUS (*AllocatePool)(EFI_MEMORY_TYPE, UINTN, void **);
     EFI_STATUS (*CreateEventEx)(UINT32, EFI_TPL, EFI_EVENT_NOTIFY, const void *, const EFI_GUID *, EFI_EVENT *);
-    EFI_STATUS (*CheckEvent)(EFI_EVENT);
     EFI_STATUS (*CloseEvent)(EFI_EVENT);
+    EFI_STATUS (*CheckEvent)(EFI_EVENT);
 } EFI_BOOT_SERVICES;
 
 static inline EFI_TPL mock_raise_tpl(EFI_TPL tpl)
