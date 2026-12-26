@@ -2195,13 +2195,13 @@ static void testDigitalModes()
     for (unsigned arg : {0u, 1u, 2u, UINT32_MAX})
         for (unsigned abi : {1u, 2u})
             for (bool external : {false, true})
-                for (unsigned hz : {60u, 120u, 144u})
+                for (unsigned hz : {60u, 90u, 120u, 144u})
                     for (bool builtin : {false, true})
                         for (bool direct : {false, true})
                             CHECK(wantsPair(arg, abi, external, hz, builtin, direct) ==
                                   (arg == 1 && abi == 2 && !external && hz == 120 && (builtin || !direct)));
     CHECK(!readyPair(false, true, 120) && !readyPair(true, false, 120) && !readyPair(true, true, 60) && readyPair(true, true, 120));
-    for (unsigned hz : {60u, 120u, 144u}) {
+    for (unsigned hz : {60u, 90u, 120u, 144u}) {
         CHECK(count(false) == 1 && timing(false, hz, 0).id == 1000 && timing(false, hz, 0).hz == hz);
         CHECK(select(false, hz, 100, 1000).action == Action::unchanged);
         CHECK(select(false, hz, 100, 1001).action == Action::badTiming);
@@ -2210,15 +2210,22 @@ static void testDigitalModes()
     CHECK(count(true) == 2 && timing(true, 60, 0).hz == 120 && timing(true, 120, 1).hz == 60);
     CHECK(kTimings[0].id == 1000 && kTimings[1].id == 1001);
 
-    uint64_t properties[2][kWords];
+    uint64_t properties[kMaxTimings][kWords]{};
+    bool saw90 = false;
     const auto toAbs = [](uint64_t ns) { return ns * 24 / 1000; };
-    for (unsigned i = 0; i < count(true); ++i) {
+    for (unsigned i = 0; i < count(true, true); ++i) {
         CHECK(fixedAttributes(kTimings[i].hz, toAbs, properties[i]));
         CHECK(properties[i][kMinFixed] == properties[i][kMaxFixed]);
         CHECK(properties[i][kMinAbs] == properties[i][kMaxAbs]);
         CHECK(!properties[i][kStepFixed] && !properties[i][kStepAbs]);
+        if (kTimings[i].hz == 90) {
+            saw90 = true;
+            CHECK(properties[i][kMinFixed] == 47721858 && properties[i][kMinAbs] == 266666);
+            CHECK(modeDeadline(321000, 100000, properties[i][kMinAbs]) == 366666);
+        }
     }
     CHECK(properties[0][kMinFixed] == 0x02222222 && properties[1][kMinFixed] == 0x04444444);
+    CHECK(saw90);
     CHECK(modeDeadline(321000, 100000, properties[1][kMinAbs]) == 499999);
     CHECK(modeDeadline(321000, 100000, properties[0][kMinAbs]) == 299999);
     CHECK(modeDeadline(0, 100000, properties[1][kMinAbs]) == 0);

@@ -4221,12 +4221,22 @@ static void testCursorAsyncNoVblankStarvation()
     CHECK(!glyph.refs && !r.hw.liveCookies);
   }
 
-  // 7. 6 s drag at 120 Hz cursor with 60 and 120 Hz base. At +700 us the
+  // 7. Six seconds of drag at native cadence or half-rate base. At +700 us the
   //    cursor can arm without blocking; a base arriving at +1100 us can
   //    still add VIG0/VIG1 to pending DMA4 for the very next edge.
-  for (unsigned baseHz : {60u, 120u}) {
+  for (unsigned baseHz : {60u, 90u, 120u, 144u}) {
     Rig r;
     CHECK(readyCursor(r));
+    const unsigned panelHz = baseHz == 60 ? 120 : baseHz;
+    const auto &mode = *modes::modeByHz(panelHz);
+    const unsigned htotal = 459 + mode.hfp / 2; // per-link sync, back porch and DSC payload, then HFP
+    for (unsigned link : {1u, 2u}) {
+      const auto b = kMdp + kIntfBase + kIntfStride * link;
+      r.dpu.regs[b + kIntfHsyncCtl] = htotal << 16 | 16;
+      r.dpu.regs[b + kIntfVsyncPeriod] = modeVtotal(mode) * htotal;
+    }
+    r.hw.frameUs = 1000000 / panelHz;
+    r.hw.nextFrame = r.hw.nowUs() + r.hw.frameUs;
     FakeSurface s0(0x8c3000000ull, kSplashStride * kPanelHeight),
                 s1(0x8d3000000ull, kSplashStride * kPanelHeight),
                 s2(0x8e3000000ull, kSplashStride * kPanelHeight);
@@ -4237,7 +4247,7 @@ static void testCursorAsyncNoVblankStarvation()
     auto show = cursorReq(&glyph, 100, 100);
     CHECK(r.f.requestCursor(show) == R::shown);
 
-    constexpr unsigned kTicks = 720;   // 6.0 s at 120 Hz
+    const unsigned kTicks = 6 * panelHz;
     const uint64_t flipsBefore = r.f.st.flips;
     const uint32_t framesBefore = r.dpu.frameCount;
     unsigned submitted = 0, cursorMatched = 0;
@@ -4253,7 +4263,7 @@ static void testCursorAsyncNoVblankStarvation()
       auto mv = cursorReq(&glyph, cx, cy);
       CHECK(r.f.requestCursor(mv, true) == R::shown && r.dpu.pendingFlush == overlay::kCursorFlush);
       CHECK(r.dpu.frameCount == frame);
-      const bool doBase = baseHz == 120u ? true : (tick % 2u == 0u);
+      const bool doBase = baseHz == panelHz || tick % 2u == 0u;
       if (doBase) {
         ++submitted;
         r.hw.advance(400);
@@ -4268,7 +4278,7 @@ static void testCursorAsyncNoVblankStarvation()
     }
     const uint64_t baseLatched = r.f.st.flips - flipsBefore;
     const uint32_t elapsedFrames = r.dpu.frameCount - framesBefore;
-    CHECK(baseLatched == submitted && elapsedFrames == kTicks);
+    CHECK(baseLatched == submitted && submitted == 6 * baseHz && elapsedFrames == kTicks);
     CHECK(cursorMatched == kTicks);
     r.f.revert("model done");
     CHECK(!s0.refs && !s1.refs && !s2.refs && !glyph.refs && !r.hw.liveCookies);
@@ -4296,7 +4306,7 @@ static void testCursorAsyncNoVblankStarvation()
     r.f.revert("model done");
     CHECK(!glyph.refs && !r.hw.liveCookies);
   }
-  std::puts("PianoDpu DMA4 async cursor: 0-VBlank cursor move, coalescing, 6 s 60/120 Hz drag, cursor-only 120 Hz, stuck fallback");
+  std::puts("PianoDpu DMA4 async cursor: 0-VBlank cursor move, coalescing, 6 s 60/90/120/144 Hz drag, cursor-only 120 Hz, stuck fallback");
 }
 
 // A fullscreen video on the base pair (YUV base plane, increment 1): the route compares against the staged YUV program.

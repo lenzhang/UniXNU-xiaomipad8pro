@@ -215,7 +215,7 @@ void testDynamicStartup()
             CHECK(modes::admitsRate(target, args.modeHz, false) == (target == args.modeHz));
             CHECK(modes::admitsRate(target, args.modeHz, true) == (hz == 120 && (target == 60 || target == 120)));
             CHECK(modes::admitsRate(target, args.modeHz, true, args.nativeRefresh) ==
-                  (hz == 120 && (target == 60 || target == 120 || (args.nativeRefresh && target == 144))));
+                  (hz == 120 && (target == 60 || target == 120 || (args.nativeRefresh && (target == 90 || target == 144)))));
           }
         }
       }
@@ -435,7 +435,9 @@ void testDpClockAndPanelRates()
   check(144, 60);
   CHECK(io.coreHz() == mdpclock::kHighMdpHz && !io.clockSteps.back().writes && io.lease.panelHz == mdpclock::kInheritedMdpHz);
   CHECK(io.mm0.average == io.panelVote.average + io.external.average);
-  check(60, 120);
+  check(60, 90);
+  CHECK(io.coreHz() == mdpclock::kHighMdpHz && io.mm0.average == io.panelVote.average + io.external.average);
+  check(90, 120);
   const auto clockSteps = io.clockSteps.size(), votes = io.bandwidthVotes.size();
   check(120, 30, true);
   check(30, 120, true);
