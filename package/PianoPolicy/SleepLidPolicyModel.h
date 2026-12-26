@@ -97,7 +97,8 @@ class SleepLidPolicyModel {
     const bool closed = clamshellClosed();
     const bool justClosed = closed && previous != Lid::closed;
     if (justClosed) ++lockRequests_;
-    if (phase_ == Phase::asleep && justClosed) armLidWake();  // k27 0184: closed during the sleep, its opening wakes too
+    // k27 0184 measures from the first raw closed sample. Any other reading breaks the interval.
+    if (phase_ == Phase::asleep && candidate_ == Lid::closed && nowMs_ - candidateSinceMs_ >= 1000) armLidWake();
 
     if (phase_ == Phase::freezing && lidInitiated_ && !closed) {
       restore(Outcome::lidChanged);

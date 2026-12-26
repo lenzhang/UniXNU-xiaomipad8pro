@@ -107,14 +107,15 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
 #define PIANO_TLMM_NO_READING   0xffffffffu     /* a register that does not answer; a pin's IO has only bits 0 (in) and 1 (out) */
 
 #define PIANO_COVER_OPEN_READS     2    /* open readings in a row: the cover is open */
-#define PIANO_COVER_CLOSED_READS   10   /* closed readings in a row: it closed during the sleep (1 s at a poll of 100 ms) */
 
 /* What each source read before the suspend. */
 struct piano_pm_wake {
 	uint32_t src;                   /* the sources armed */
 	bool     pon_known, power_down, volume_down, usb_attached;
 	bool     cover_closed;          /* it was closed at entry or has closed since: its opening wakes */
-	uint32_t open_samples, closed_samples;
+	bool     closing;               /* closed_since is valid, including tick zero */
+	uint32_t open_samples;
+	uint64_t closed_since;
 };
 
 /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (the hall line low:
@@ -126,7 +127,9 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bo
     bool kbd_ok, uint32_t kbd_cfg, bool usb_ok, uint8_t typec_misc)
 {
 	b->src = wanted;
-	b->open_samples = b->closed_samples = 0;
+	b->open_samples = 0;
+	b->closing = false;
+	b->closed_since = 0;
 	b->pon_known = pon_ok;
 	b->power_down = pon_ok && (pon & PIANO_PON_KPDPWR) != 0;
 	b->volume_down = pon_ok && (pon & PIANO_PON_RESIN) != 0;
@@ -147,24 +150,35 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bo
 	}
 }
 
-/* k27 0184: one reading of the hall line: did the cover open? Opening takes PIANO_COVER_OPEN_READS in a row and counts only after a closed
- * cover: closed at entry, or PIANO_COVER_CLOSED_READS in a row since (a magnet that passes by, or a cover that wavers while it
- * closes, is no closed cover). No reading ends either row. Any reading but open takes the keyboard out for the rest of this
- * suspend: its latch would keep a key pressed under the closed cover until the next open reading. */
+/* k27 0184: after an open entry require a full second between readable closed samples. IPIs and empty
+ * returns can bring the next poll almost immediately. CNTFRQ_EL0 gives the exact tick count for one second.
+ * Once closed, only two successive open readings wake. A latched key under the cover must never wake later. */
 static inline bool
-piano_pm_wake_cover(struct piano_pm_wake *b, uint32_t hall_io)
+piano_pm_wake_cover(struct piano_pm_wake *b, uint32_t hall_io, uint64_t now, uint64_t frq)
 {
 	const bool read = hall_io != PIANO_TLMM_NO_READING;
 	const bool open = read && (hall_io & 1) != 0;
-	b->open_samples = open ? b->open_samples + 1 : 0;
-	b->closed_samples = read && !open ? b->closed_samples + 1 : 0;
 	if (!open) {
 		b->src &= ~(uint32_t)PIANO_SRC_KEYBOARD;
 	}
-	if (b->closed_samples >= PIANO_COVER_CLOSED_READS) {
-		b->cover_closed = true;
+	if (!read || open || frq == 0 || frq > UINT32_MAX) {
+		b->closing = false;
+	} else if (!b->cover_closed) {
+		if (!b->closing) {
+			b->closed_since = now;
+			b->closing = true;
+		} else {
+			/* Unsigned subtraction spans wrap. A backwards jump cannot be a one-second interval. */
+			const uint64_t elapsed = now - b->closed_since;
+			if (elapsed > INT64_MAX) {
+				b->closing = false;
+			} else if (elapsed >= frq) {
+				b->cover_closed = true;
+			}
+		}
 	}
-	return b->cover_closed && b->open_samples >= PIANO_COVER_OPEN_READS;
+	b->open_samples = b->cover_closed && open ? b->open_samples + 1 : 0;
+	return b->open_samples >= PIANO_COVER_OPEN_READS;
 }
 
 #define PIANO_PM_WAKE_POWER_KEY    2
@@ -178,7 +192,7 @@ piano_pm_wake_cover(struct piano_pm_wake *b, uint32_t hall_io)
  * edge while the cover has read open since the entry. hall_io is read for the keyboard too, and after kbd_status. */
 static inline int
 piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t hall_io, uint32_t kbd_status, bool usb_ok,
-    uint8_t typec_misc)
+    uint8_t typec_misc, uint64_t now, uint64_t frq)
 {
 	if ((b->src & (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN)) && pon_ok) {
 		bool power = (pon & PIANO_PON_KPDPWR) != 0, volume = (pon & PIANO_PON_RESIN) != 0;
@@ -196,7 +210,7 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t 
 		}
 	}
 	/* (the keyboard alone never gets here with a closed cover: that has taken it out) */
-	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io)) {
+	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io, now, frq)) {
 		return PIANO_PM_WAKE_LID;
 	}
 	if ((b->src & PIANO_SRC_KEYBOARD) && (kbd_status & 1)) {

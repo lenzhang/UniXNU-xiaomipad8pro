@@ -357,8 +357,11 @@ void preSleepLevelsAndStaleSamples()
   confirm(model, 51, kOpen);
   assert(model.phase() == Phase::asleep && !model.lidWakeArmed());  // Not a confirmed close.
   confirm(model, 62, kClosed);
+  poll(model, 1061, kClosed);
+  assert(!model.lidWakeArmed());
+  poll(model, 1062, kClosed);
   assert(model.phase() == Phase::asleep && model.lidWakeArmed());  // Put away after it fell asleep (k27 0184).
-  confirm(model, 73, kOpen);
+  confirm(model, 1063, kOpen);
   checkRestored(model, Outcome::lidOpen);
 }
 

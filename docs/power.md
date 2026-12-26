@@ -351,22 +351,23 @@ Read by the kernel between polls, with no driver code, through registers the dri
 | Bit (`piano-sleep-wake`) | Source | Read | Rule |
 |---|---|---|---|
 | 1 (default) | power key | PMK8550 PON (SID 0, PPID 0x013) INT_RT_STS 0x10 bit 7, SPMI observer channel | a press (released → pressed); the key held at entry (the press that asked for sleep) does not wake until it is released and pressed again |
-| 2 | cover opening | TLMM gpio80 IO bit 0 (low = closed) | wakes when a closed cover opens (two open readings in a row); closing never wakes. Closed means: closed at entry, or 10 closed readings in a row since (k27 0184, below) |
+| 2 | cover opening | TLMM gpio80 IO bit 0 (low = closed) | wakes when a closed cover opens (two open readings in a row); closing never wakes. Closed at entry qualifies immediately. Later closures need at least 1 s of consecutive closed readings (k27 0184, below) |
 | 4 | USB-C attach change | the charger PMIC's Type-C block +0x0b bit 0 (located as PianoPower does) | any change of the attach bit |
 | 8 | volume-down | PON INT_RT_STS bit 6 | a press |
 | 16 | keyboard | TLMM gpio95 INTR_STATUS (rising edges latched by PianoKeyboard, §4) | armed only with the cover open and the latch configured and clear at entry; out for the rest of the suspend once the cover reads anything but open (0184); never gpio97 |
 | — | timer | `piano-sleep-max=S`, or once `machdep.piano_sleep_max_next` (k27 0082) | a test's automatic wake |
 | — | a peripheral interrupt | any SPI pending at the boot CPU (drivers with `armcpu_spi_attach` lines) | ends the suspend; its handler runs after the wake |
 
-**A cover closed during the sleep (k27 0184; host-tested, not run on a tablet).** The usual way to put the tablet away is: it sleeps by
-itself, then the cover is closed. Until 0184 only the power key woke it from there, since the cover counted only when closed at entry.
+**Closing the cover during sleep (k27 0184, host tests only).** Before 0184, opening the cover could wake the tablet
+only if the cover was already closed at suspend entry. The keyboard could still wake it after a later close.
 
-- *Closed* takes 10 readings in a row, 1 s at the installed poll of 100 ms. A magnet that passes by, or a cover that wavers while it
-  closes, does not count. A cover closed and opened again within that second does not wake; the power key does.
-- *The keyboard* was still armed under a cover that closed later, so a key pressed in a bag could wake the tablet. The first reading that is
-  not open now takes it out until the next sleep. The price: after a magnet passes an open, sleeping tablet, a key no longer wakes it.
-- *No reading* (all ones, or the pin's page not mapped): at entry neither the cover nor the keyboard is a source, and the power key is.
-  Later it ends both rows and wakes nothing. An unreadable line can therefore not make the tablet wake again and again.
+- After an open entry, the first closed reading starts an interval. A closed reading at least one second later qualifies
+  the cover if every intervening reading was also closed. The loop compares counter ticks directly with `CNTFRQ_EL0`.
+  Extra polls after interrupts cannot shorten the interval. A brief magnet pass does not qualify.
+- One closed or unreadable reading disables the keyboard until the next suspend, even if the cover immediately opens again.
+  Otherwise the keyboard latch could wake the tablet with a key pressed under the cover. The power key still works.
+- An unmapped Hall page or all-ones reading at entry disables both sources. A later unreadable sample breaks a pending
+  close or the pair of open readings. A cover that already qualified stays qualified.
 - After a wake by the cover it is open, so the next sleep starts with an open cover: no repeated wake.
 - The console says `cover-open` for a cover closed at entry and `cover-open(once-closed)` for an open one. The wake is `by lid`.
 

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "piano_pm_policy.h"
+#include "piano_sleep_sched_policy.h"
 
 static int failures;
 
@@ -125,56 +126,56 @@ test_wake(void)
 	/* power key up at entry: a press wakes */
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0x00, true, 1, true, 0, false, 0);
 	CHECK(b.src == PIANO_SRC_POWER, "power key armed, got %#x", b.src);
-	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0) == 0, "nothing pressed");
-	CHECK(piano_pm_wake_check(&b, false, 0x80, 0, 0, false, 0) == 0, "an unreadable sample is no press");
-	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "press");
+	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0, 0, 1000) == 0, "nothing pressed");
+	CHECK(piano_pm_wake_check(&b, false, 0x80, 0, 0, false, 0, 0, 1000) == 0, "an unreadable sample is no press");
+	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_POWER_KEY, "press");
 	/* held at entry (the press that asked for sleep): only a new press wakes */
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0x80, true, 1, true, 0, false, 0);
-	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == 0, "still held");
-	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0) == 0, "released");
-	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "pressed again");
+	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0, 0, 1000) == 0, "still held");
+	CHECK(piano_pm_wake_check(&b, true, 0x00, 0, 0, false, 0, 0, 1000) == 0, "released");
+	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_POWER_KEY, "pressed again");
 	/* no PON APID: power and volume-down disarmed */
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, false, false, 0, true, 1, true, 0, false, 0);
 	CHECK(b.src == 0, "no PON: nothing armed, got %#x", b.src);
 	/* A mapped observer with a transient baseline read failure stays eligible. */
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, false, 0, true, 1, true, 0, false, 0);
 	CHECK(!b.pon_known && b.src == (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN), "PON retries");
-	CHECK(piano_pm_wake_check(&b, false, 0, 0, 0, false, 0) == 0 && !b.pon_known, "failure cannot prime PON");
-	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0) == 0 && b.pon_known, "first good sample is baseline");
-	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0) == 0, "both still held");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "release");
-	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "fresh press wakes");
+	CHECK(piano_pm_wake_check(&b, false, 0, 0, 0, false, 0, 0, 1000) == 0 && !b.pon_known, "failure cannot prime PON");
+	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0, 0, 1000) == 0 && b.pon_known, "first good sample is baseline");
+	CHECK(piano_pm_wake_check(&b, true, 0xc0, 0, 0, false, 0, 0, 1000) == 0, "both still held");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0, 0, 1000) == 0, "release");
+	CHECK(piano_pm_wake_check(&b, true, 0x80, 0, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_POWER_KEY, "fresh press wakes");
 	/* volume-down only when asked for */
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER, true, true, 0, true, 1, true, 0, false, 0);
-	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == 0, "volume-down not armed");
+	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0, 0, 1000) == 0, "volume-down not armed");
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, true, 0, true, 1, true, 0, false, 0);
-	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == PIANO_PM_WAKE_VOLUME_DOWN, "volume-down");
+	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_VOLUME_DOWN, "volume-down");
 	/* the cover closed at entry (hall low): wakes after two open readings (the rest: test_cover) */
 	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, true, 0, true, 0, false, 0);
 	CHECK(b.src & PIANO_SRC_LID, "cover closed at entry: armed");
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "one open reading");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "closed again (a glitch)");
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "open once more");
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == PIANO_PM_WAKE_LID, "open twice in a row: wake");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0, 0, 1000) == 0, "one open reading");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0, 0, 1000) == 0, "closed again (a glitch)");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0, 0, 1000) == 0, "open once more");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_LID, "open twice in a row: wake");
 	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, false, 0, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_LID), "no hall reading: no cover wake");
 	/* the keyboard's status line: cover open, raw status armed by its owner */
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS | 0x8, false, 0);
 	CHECK(b.src & PIANO_SRC_KEYBOARD, "keyboard armed");
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "no edge");
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "a latched rising edge");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0, 0, 1000) == 0, "no edge");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0, 0, 1000) == PIANO_PM_WAKE_KEYBOARD, "a latched rising edge");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 0, true, PIANO_TLMM_RAW_STATUS, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "cover closed: no keyboard wake");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "no raw status configured: no keyboard wake");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
-	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "an edge between arm and freeze wakes");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0, 0, 1000) == PIANO_PM_WAKE_KEYBOARD, "an edge between arm and freeze wakes");
 	/* USB-C: any change of the attach bit */
 	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, true, 0x01);
 	CHECK(b.src & PIANO_SRC_USB, "usb armed");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x03) == 0, "still attached (CC bit changes nothing)");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0x00) == 0, "an unreadable sample is no change");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x00) == PIANO_PM_WAKE_USB, "detached");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x03, 0, 1000) == 0, "still attached (CC bit changes nothing)");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0x00, 0, 1000) == 0, "an unreadable sample is no change");
+	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x00, 0, 1000) == PIANO_PM_WAKE_USB, "detached");
 	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_USB), "no Type-C reading: not armed");
 }
@@ -192,7 +193,7 @@ hall_of(char c)
 
 /* The poll that wakes, from 1 (0: none in the sequence), and its reason. */
 static int
-cover_run(uint32_t wanted, bool hall_ok, char entry, const char *polls, int *reason)
+cover_run(uint32_t wanted, bool hall_ok, char entry, const char *polls, const uint32_t *ms, int *reason)
 {
 	struct piano_pm_wake b;
 	uint32_t latch = 0;
@@ -200,7 +201,7 @@ cover_run(uint32_t wanted, bool hall_ok, char entry, const char *polls, int *rea
 	piano_pm_wake_arm(&b, wanted, true, true, 0, hall_ok, hall_of(entry), true, PIANO_TLMM_RAW_STATUS, false, 0);
 	for (int i = 0; polls[i] != 0; i++) {
 		latch |= polls[i] == 'O' || polls[i] == 'C' || polls[i] == 'X';
-		*reason = piano_pm_wake_check(&b, true, 0, hall_of(polls[i]), latch, false, 0);
+		*reason = piano_pm_wake_check(&b, true, 0, hall_of(polls[i]), latch, false, 0, ms ? ms[i] : i * 100u, 1000);
 		if (*reason != 0) {
 			return i + 1;
 		}
@@ -218,7 +219,7 @@ test_cover(void)
 		int at, reason;
 	} cases[] = {
 		{ "closed after the entry, then opened: wake", 'o', "ooooccccccccccccoo", 18, PIANO_PM_WAKE_LID },
-		{ "closed at the first poll", 'o', "ccccccccccoo", 12, PIANO_PM_WAKE_LID },
+		{ "closed at the first poll", 'o', "cccccccccccoo", 13, PIANO_PM_WAKE_LID },
 		{ "open at entry and never closed: no wake", 'o', "oooooooooooooooooooooooooooooo", 0, 0 },
 		{ "closed at entry, then opened: as before", 'c', "cccoo", 5, PIANO_PM_WAKE_LID },
 		{ "closed at entry, opened at once: as before", 'c', "oo", 2, PIANO_PM_WAKE_LID },
@@ -228,7 +229,7 @@ test_cover(void)
 		{ "a bounce, then a real opening", 'o', "cccccccccccoccoo", 16, PIANO_PM_WAKE_LID },
 		{ "one closed reading is no closed cover", 'o', "oocoooooo", 0, 0 },
 		{ "a magnet that passes by: 9 closed readings", 'o', "occcccccccooooo", 0, 0 },
-		{ "10 closed readings are a closed cover", 'o', "occcccccccccoo", 14, PIANO_PM_WAKE_LID },
+		{ "11 closed readings at 100 ms span one second", 'o', "occcccccccccoo", 14, PIANO_PM_WAKE_LID },
 		{ "a cover that wavers while it closes", 'o', "ocoocccoocoooccccoooccccccoo", 0, 0 },
 		{ "... and has closed in the end", 'o', "ocoocccoocccccccccccccoo", 24, PIANO_PM_WAKE_LID },
 		/* the keyboard under it */
@@ -244,44 +245,145 @@ test_cover(void)
 		{ "no reading is neither open nor closed", 'o', "xxxxxxxxxxxxxxxxoooo", 0, 0 },
 		{ "no reading breaks the row of open ones", 'c', "oxoxox", 0, 0 },
 		{ "no reading breaks the row of closed ones", 'o', "cccccxcccccoooo", 0, 0 },
-		{ "it does not undo a closed cover", 'o', "ccccccccccxxoo", 14, PIANO_PM_WAKE_LID },
+		{ "it does not undo a closed cover", 'o', "cccccccccccxxoo", 15, PIANO_PM_WAKE_LID },
 		{ "closed at entry, the line unreadable since", 'c', "xxxxxxxxxxxxxxxxxxxx", 0, 0 },
 		{ "no reading: no key", 'o', "ooXoooo", 0, 0 },
 	};
 	int reason;
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-		const int at = cover_run(COVER_KEYS, true, cases[i].entry, cases[i].polls, &reason);
+		const int at = cover_run(COVER_KEYS, true, cases[i].entry, cases[i].polls, NULL, &reason);
 		CHECK(at == cases[i].at && reason == cases[i].reason, "%s (%c %s): poll %d reason %d, not %d %d", cases[i].what, cases[i].entry,
 		    cases[i].polls, at, reason, cases[i].at, cases[i].reason);
 	}
 	/* the hall page not mapped: neither source, whatever the readings */
-	CHECK(cover_run(COVER_KEYS, false, 'c', "ccccccccccccooOoo", &reason) == 0, "no hall page: no cover, no key");
+	CHECK(cover_run(COVER_KEYS, false, 'c', "ccccccccccccooOoo", NULL, &reason) == 0, "no hall page: no cover, no key");
 	/* one source without the other in the mask */
-	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "occcccccccccccoooOoo", &reason) == 0, "keyboard alone: the closed cover ends it");
-	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "ooO", &reason) == 3 && reason == PIANO_PM_WAKE_KEYBOARD, "keyboard alone, open");
-	CHECK(cover_run(PIANO_SRC_LID, true, 'o', "oOoccccccccccCoo", &reason) == 16 && reason == PIANO_PM_WAKE_LID, "cover alone");
-	CHECK(cover_run(PIANO_SRC_POWER, true, 'o', "occcccccccccccoooOoo", &reason) == 0, "neither in the mask");
+	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "occcccccccccccoooOoo", NULL, &reason) == 0, "keyboard alone: the closed cover ends it");
+	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "ooO", NULL, &reason) == 3 && reason == PIANO_PM_WAKE_KEYBOARD, "keyboard alone, open");
+	CHECK(cover_run(PIANO_SRC_LID, true, 'o', "oOoccccccccccCoo", NULL, &reason) == 16 && reason == PIANO_PM_WAKE_LID, "cover alone");
+	CHECK(cover_run(PIANO_SRC_POWER, true, 'o', "occcccccccccccoooOoo", NULL, &reason) == 0, "neither in the mask");
 	/* the power key wakes in every state of the cover, before it */
 	struct piano_pm_wake b;
 	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
 	for (int i = 0; i < 12; i++) {
-		CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "closing, poll %d", i);
+		CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0, 0, 1000) == 0, "closing, poll %d", i);
 	}
-	CHECK(piano_pm_wake_check(&b, true, PIANO_PON_KPDPWR, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "the power key under the cover");
+	CHECK(piano_pm_wake_check(&b, true, PIANO_PON_KPDPWR, 0, 0, false, 0, 0, 1000) == PIANO_PM_WAKE_POWER_KEY, "the power key under the cover");
+}
+
+/* One tick per millisecond unless a case specifies a different counter frequency. */
+static void
+test_cover_time(void)
+{
+	static const struct {
+		const char *what;
+		uint64_t start, span, hz;
+		bool qualifies;
+	} cases[] = {
+		{ "999 ms", 10, 999, 1000, false },
+		{ "ten polls at 20 ms", 20, 180, 1000, false },
+		{ "same tick", 0, 0, 1000, false },
+		{ "exactly one second from tick zero", 0, 1000, 1000, true },
+		{ "one tick short", 9000000, 19200000, 19200001, false },
+		{ "odd frequency", 9000000, 19200001, 19200001, true },
+		{ "wrapped, one tick short", UINT64_MAX - 500, 999, 1000, false },
+		{ "wrap to zero", UINT64_MAX - 999, 1000, 1000, true },
+		{ "no frequency", 1000, 2000, 0, false },
+		{ "invalid frequency", 1000, 1ULL << 32, 1ULL << 32, false },
+	};
+	struct piano_pm_wake b;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const uint64_t start = cases[i].start, hz = cases[i].hz;
+		piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+		for (unsigned j = 0; j < 10; j++) {
+			const uint64_t now = start + cases[i].span * j / 9;
+			CHECK(!piano_pm_wake_cover(&b, 0, now, hz), "%s: closing never wakes", cases[i].what);
+		}
+		const uint64_t end = start + cases[i].span;
+		CHECK(b.cover_closed == cases[i].qualifies, "%s: timed close", cases[i].what);
+		CHECK(!piano_pm_wake_cover(&b, 1, end + 1000, hz), "%s: first open", cases[i].what);
+		CHECK(piano_pm_wake_cover(&b, 1, end + 1001, hz) == cases[i].qualifies, "%s: second open", cases[i].what);
+	}
+
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	piano_pm_wake_cover(&b, 0, 5000, 1000);
+	piano_pm_wake_cover(&b, 0, 4999, 1000);
+	piano_pm_wake_cover(&b, 0, 6000, 1000);
+	CHECK(!b.cover_closed, "backwards counter interrupts qualification");
+
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 0, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	CHECK(!piano_pm_wake_check(&b, true, 0, 1, 0, false, 0, 0, 0), "closed entry needs no clock");
+	CHECK(piano_pm_wake_check(&b, true, PIANO_PON_KPDPWR, 1, 0, false, 0, 0, 0) == PIANO_PM_WAKE_POWER_KEY,
+	    "simultaneous power press wins over lid");
+
+	/* Each interruption discards the pending second, even if the next poll is late. */
+	const uint32_t gaps[] = { 0, 1, PIANO_TLMM_NO_READING, 0 };
+	for (unsigned gap = 0; gap < sizeof(gaps) / sizeof(gaps[0]); gap++) {
+		piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+		piano_pm_wake_cover(&b, 0, 50, 1000);
+		if (gap == 0) {
+			piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+		} else {
+			piano_pm_wake_cover(&b, gaps[gap], 900, gap == 3 ? 0 : 1000);
+		}
+		piano_pm_wake_cover(&b, 0, 1100, 1000);
+		piano_pm_wake_cover(&b, 0, 2099, 1000);
+		CHECK(!b.cover_closed, "gap %u: fresh interval", gap);
+		piano_pm_wake_cover(&b, 0, 2100, 1000);
+		CHECK(b.cover_closed, "gap %u: one full second", gap);
+	}
+}
+
+static void
+test_cover_schedule(void)
+{
+	struct piano_pm_wake b;
+	struct piano_sched sched = { 0 };
+	const uint64_t utc = PIANO_SCHED_CAL_MIN, hz = 19200000;
+	uint32_t kind;
+	bool first;
+	piano_sched_set(&sched, true, PIANO_SCHED_MAINTENANCE, utc + 60, utc);
+	const uint32_t delay = piano_sched_pick(&sched, utc, &kind);
+	const uint32_t limit = piano_sched_limit(0, delay, kind, &first);
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	CHECK(!piano_pm_wake_check(&b, true, 0, 0, 1, false, 0, 0, hz), "close before maintenance");
+	int reason = piano_pm_wake_check(&b, true, 0, 0, 1, false, 0, limit * hz, hz);
+	CHECK(limit == 60 && reason == 0 && piano_sched_woke(&sched, reason == 0, first, kind) == PIANO_SCHED_MAINTENANCE,
+	    "closed cover leaves the scheduled maintenance wake alone");
+
+	/* Return to sleep open. Put it away later for eight hours at 100 ms, then open it. */
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	CHECK(!b.cover_closed && (b.src & PIANO_SRC_KEYBOARD), "fresh baseline after maintenance");
+	const uint64_t morning = 8 * 3600 * hz;
+	for (uint64_t t = 0; t < morning; t += hz / 10) {
+		if (piano_pm_wake_check(&b, true, 0, 0, 1, false, 0, t, hz)) {
+			CHECK(false, "woke before morning");
+			break;
+		}
+	}
+	CHECK(!piano_pm_wake_check(&b, true, 0, 1, 1, false, 0, morning, hz), "morning first open");
+	reason = piano_pm_wake_check(&b, true, 0, 1, 1, false, 0, morning + hz / 10, hz);
+	CHECK(reason == PIANO_PM_WAKE_LID && piano_sched_woke(&sched, reason == 0, first, kind) == PIANO_SCHED_NONE &&
+	    sched.last_kind == PIANO_SCHED_NONE, "lid wake clears dark wake kind");
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	CHECK(!piano_pm_wake_cover(&b, 1, morning, hz) && !piano_pm_wake_cover(&b, 1, morning + hz, hz), "no repeated lid wake");
 }
 
 /* The rules said once more, from the whole history and without state: does poll i (from 0) wake, and by what? */
 static int
-cover_reference(char entry, const char *p, int i)
+cover_reference(char entry, const char *p, const uint32_t *ms, int i)
 {
 	if (entry == 'x') {
 		return 0;
 	}
 	bool closed = entry == 'c', open_since_entry = entry == 'o', key = false;
-	int run = 0;
+	int start = 0;
 	for (int k = 0; k <= i; k++) {
-		run = hall_of(p[k]) == 0 ? run + 1 : 0;
-		closed = closed || run == 10;
+		if (hall_of(p[k]) != 0) {
+			start = k + 1;
+		} else if (ms[k] >= ms[start] + 1000) {
+			closed = true;
+		}
 		open_since_entry = open_since_entry && hall_of(p[k]) == 1;
 		key = key || (p[k] < 'a');
 	}
@@ -317,12 +419,18 @@ test_cover_random(void)
 		}
 		p[POLLS] = 0;
 #undef RND
+		/* Keep the original Hall and key traces. Mix timer intervals with immediate IRQ returns. */
+		uint32_t ms[POLLS] = { 0 };
+		static const uint32_t gaps[] = { 0, 1, 20, 100, 100, 100, 200, 250 };
+		for (int i = 1; i < POLLS; i++) {
+			ms[i] = ms[i - 1] + gaps[(n + i) % 8];
+		}
 		int want_at = 0, want = 0, reason;
 		for (int i = 0; i < POLLS && want == 0; i++) {
-			want = cover_reference(entry, p, i);
+			want = cover_reference(entry, p, ms, i);
 			want_at = want != 0 ? i + 1 : 0;
 		}
-		const int at = cover_run(COVER_KEYS, true, entry, p, &reason);
+		const int at = cover_run(COVER_KEYS, true, entry, p, ms, &reason);
 		CHECK(at == want_at && reason == want, "random %d (%c %s): poll %d reason %d, reference %d %d", n, entry, p, at, reason, want_at,
 		    want);
 		lid += want == PIANO_PM_WAKE_LID;
@@ -409,6 +517,7 @@ struct fake_run {
 	const uint8_t *pon;          /* PON INT_RT_STS at each poll (0x80: the power key down) */
 	const uint32_t *hall;        /* gpio80 at each poll (1: the cover open) */
 	int n;
+	bool open_at_entry;
 };
 
 static int
@@ -416,10 +525,10 @@ fake_loop(const struct fake_run *r, uint32_t sources, struct piano_pm_irq_mask *
     struct fake_gic *g, uint32_t *last_irq)
 {
 	struct piano_pm_wake b;
-	piano_pm_wake_arm(&b, sources, true, true, 0, true, 0, true, 0, false, 0);
+	piano_pm_wake_arm(&b, sources, true, true, 0, true, r->open_at_entry, true, 0, false, 0);
 	piano_pm_irq_mask_reset(m);
 	for (int i = 0; i < r->n; i++) {
-		const int wake = piano_pm_wake_check(&b, true, r->pon[i], r->hall ? r->hall[i] : 0, 0, false, 0);
+		const int wake = piano_pm_wake_check(&b, true, r->pon[i], r->hall ? r->hall[i] : 0, 0, false, 0, i, 1000);
 		if (wake != 0) {
 			return wake;
 		}
@@ -466,7 +575,7 @@ test_stray_irq(void)
 	struct fake_gic g = gic_with_every_line_enabled();
 	const uint32_t stray[] = { 112, FAKE_VTIMER, FAKE_VTIMER, FAKE_VTIMER };
 	const uint8_t up[] = { 0, 0, 0, 0, 0, 0 };
-	struct fake_run r = { stray, up, NULL, 4 };
+	struct fake_run r = { stray, up, NULL, 4, false };
 	r.hall = NULL;
 	int reason = fake_loop(&r, PIANO_SRC_POWER, &m, &none, &g, &last_irq);
 	CHECK(reason == FAKE_REASON_TIMER && last_irq == 0, "a stray 112 no longer ends the suspend: the timer wakes (reason %d, irq %u)",
@@ -517,6 +626,19 @@ test_stray_irq(void)
 	CHECK(m.count == 2 && g.clears[112] == 1 && g.clears[261] == 1, "both masked once");
 	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0 && g.sets[112] == 1 && g.sets[261] == 1, "both enabled again once");
 	r.hall = NULL;
+
+	/* Poll immediately, then every millisecond on a mix of masked SPIs, IPIs and empty returns. */
+	uint32_t burst[66], hall[66] = { 0 };
+	const uint8_t released[66] = { 0 };
+	for (unsigned i = 0; i < 66; i++) {
+		burst[i] = i % 3 == 0 ? 32 + i : i % 3 == 1 ? PIANO_INTID_IPI_FIRST : FAKE_NONE;
+	}
+	hall[64] = hall[65] = 1;
+	struct fake_run rapid = { burst, released, hall, 66, true };
+	g = gic_with_every_line_enabled();
+	reason = fake_loop(&rapid, PIANO_SRC_LID, &m, &none, &g, &last_irq);
+	CHECK(reason == FAKE_REASON_TIMER && m.count == 22, "63 ms closed in an IRQ burst must not arm lid");
+	CHECK(piano_pm_irq_restore(&m, fake_enable, &g) == 0, "restore the burst's lines");
 
 	/* what is never touched: the SGIs, the PPIs (the poll clock among them), the SPI-IPIs 1008-1015, the special INTIDs */
 	g = gic_with_every_line_enabled();
@@ -648,6 +770,8 @@ main(void)
 	test_verdicts();
 	test_wake();
 	test_cover();
+	test_cover_time();
+	test_cover_schedule();
 	test_cover_random();
 	test_typec_and_calendar();
 	test_stray_irq();

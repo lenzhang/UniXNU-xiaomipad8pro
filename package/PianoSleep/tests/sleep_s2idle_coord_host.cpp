@@ -250,7 +250,7 @@ struct Coordinator {
   void checkWake(Milliseconds now, WakeSample sample)
   {
     const int source = piano_pm_wake_check(&wake_, sample.ponValid, sample.pon, sample.hall, sample.keyboard,
-                                          true, sample.usb);
+                                          true, sample.usb, now, 1000);
     const Milliseconds elapsed = now - sleepStart_;
     const Milliseconds limit = timerLimit(args);
     if (source != none || (limit != 0 && elapsed >= limit)) {
@@ -440,9 +440,10 @@ void wakeSources(std::mt19937 &random)
   }
   {
     Cycle cycle(sleep, random);
-    cycle.startWfi();  // Put away after it fell asleep (k27 0184): closed for 10 polls, a key pressed under the cover.
-    for (int i = 0; i < PIANO_COVER_CLOSED_READS; ++i) {
-      assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.hall = 0, .keyboard = i > 3}));
+    cycle.startWfi();  // Put away after it fell asleep (k27 0184): closed for a full second, a key pressed under the cover.
+    const auto closedAt = sleep.pollDue.value();
+    for (auto at = closedAt; at - closedAt <= 1000; at += kPollInterval) {
+      assert(sleep.poll(cycle.id, at, {.hall = 0, .keyboard = at - closedAt >= 400}));
     }
     assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.keyboard = 1}));
     assert(sleep.reason == none && sleep.armedSources() == (PIANO_SRC_POWER | PIANO_SRC_LID));
