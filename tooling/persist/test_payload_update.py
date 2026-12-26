@@ -13,6 +13,7 @@ import json
 import plistlib
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -620,6 +621,9 @@ class TestProjectPair(unittest.TestCase):
         plugin = f'NativeAdrenoMetal{abi}'
         fixture = common.by_path('selector_fixture', HERE.parent / 'k27/test-plugin-name.py')
         kc = fixture.kc_fixture(src / 'collection', abi, plugin)
+        fileset = common.by_path('kc_fixture', HERE.parent / 'kc/tests/kc_fixture.py')
+        xml, markers = kc.read_bytes().split(b'\0', 1)
+        kc.write_bytes(fileset.kc_bytes(xml) + markers)
         base_esp(esp, seed_blob(), sector=512)
         image = pu.Fat32Image(esp)
         image.replace_file('EFI/UniXNU/Payloads/kernel.macho', kc.read_bytes() + b'native-adreno-scanout\0')
@@ -641,6 +645,68 @@ class TestProjectPair(unittest.TestCase):
 
     def selected(self):
         return self.pair.selected(self.root)
+
+    def test_clean_ci_to_private_store(self):
+        repo = HERE.parents[1]
+        tree = self.tmp / 'tree'
+        for path in ('scripts/ci/self-tests.py', 'scripts/ci/release_graph.py', 'scripts/ci/release_pair.py',
+                     'scripts/repo_manifest.py', 'tooling/adt/adt-dump.py', 'tooling/kc/check-kc-output.py', 'tooling/persist/payload_update.py', 'tooling/persist/common.py',
+                     'tooling/persist/pair_journal.py', 'tooling/k27/check-gpu-abi-match.py', 'tooling/k27/plugin-name.py'):
+            (tree / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(repo / path, tree / path)
+        (tree / 'board.toml').write_text('[board]\nname="piano"\nsoc="SM8750"\n')
+        (tree / 'unixnu.lock').write_text('fixture')
+        (tree / 'configs').mkdir()
+        (tree / 'configs/k27-native-kexts.txt').write_text('PianoA830\n')
+        for name in ('one', 'two'):
+            (tree / f'scripts/ci/test-{name}.py').write_text('assert True\n')
+        for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                                   'commit', '-qm', 'fixture']):
+            subprocess.run(['git', *args], cwd=tree, check=True)
+
+        def run(script, *args, failure=None):
+            result = subprocess.run([sys.executable, script, *args], cwd=tree, capture_output=True, text=True)
+            if failure:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(failure, result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        coverage = []
+        for i in (1, 2):
+            report = self.tmp / f'part{i}.json'
+            run('scripts/ci/self-tests.py', '--jobs', '1', '--shard', f'{i}/2', '--coverage', report)
+            coverage.extend(['--coverage', report])
+        command = ['scripts/ci/release_pair.py', '--panel', 'boe']
+        for name in ('context', 'toolchain'):
+            receipt = self.tmp / name
+            receipt.write_text(name)
+            command.extend(['--input', name, common.sha(receipt), receipt])
+        key = run(*command, 'key')
+        baseline = self.tmp / 'baseline.json'
+        first = run(*command, 'seal', '--key', key, *coverage, *self.old, baseline)
+        store = ['tooling/persist/pair_journal.py', self.root]
+        self.assertEqual(run(*store, 'publish', baseline, first, *self.old), first)
+        run(*command, 'seal', '--key', key, *coverage[:2], *self.old, self.tmp / 'bad', failure='incomplete')
+        cached = [*command, '--prebuilt', first, baseline]
+        cached_key = run(*cached, 'key')
+        self.assertNotEqual(key, cached_key)
+        run(*cached, 'seal', '--key', cached_key, *coverage, *self.new, self.tmp / 'bad', failure='prebuilt product')
+        run(*cached, 'seal', '--key', cached_key, *coverage, *self.old, self.tmp / 'cached')
+        second = self.tmp / 'candidate.json'
+        ids = [run(*command, 'seal', '--key', key, *coverage, '--parent', first, *self.new, path)
+               for path in (second, self.tmp / 'repeat.json')]
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(second.read_bytes(), (self.tmp / 'repeat.json').read_bytes())
+        self.assertEqual(run(*store, 'publish', second, ids[0], *self.new), ids[0])
+        self.assertEqual(run(*store, 'selected'), ids[0])
+        self.assertEqual(run(*store, 'rollback', ids[0], first), first)
+        (self.tmp / 'toolchain').write_text('changed')
+        run(*command, 'key', failure='stale input')
+        command[-2] = common.sha(self.tmp / 'toolchain')
+        run(*command, 'seal', '--key', key, *coverage, *self.new, self.tmp / 'bad', failure='inputs changed')
+        run(*command, '--prebuilt', first, baseline, 'key', failure='stale prebuilt')
 
     def test_switch_and_rollback(self):
         self.assertEqual(self.describe(self.new, self.key(self.a)), self.b)

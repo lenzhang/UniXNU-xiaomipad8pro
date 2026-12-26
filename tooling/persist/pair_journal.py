@@ -90,6 +90,7 @@ def inspect(esp, bundle):
     need(mode.st_size and mode.st_mode & 0o111, 'missing executable')
     kc = files[KC]
     try:
+        common.check_kc(kc, name=KC)
         with tempfile.TemporaryDirectory(prefix='pair-kc-') as tmp:
             image = Path(tmp) / 'collection'
             image.write_bytes(kc)
