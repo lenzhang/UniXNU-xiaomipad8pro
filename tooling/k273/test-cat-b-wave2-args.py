@@ -63,7 +63,7 @@ READERS = (
     ('piano-audio-duplex-hold', 'package/PianoAudio/PianoAudio.cpp', 'bootArg("piano-audio-duplex-hold", 0)'),
     ('piano-bt-esco-hci', 'package/PianoBluetooth/PianoBluetooth.cpp', 'bootArg("piano-bt-esco-hci", 0) == 1 ? 1 : 0'),
     ('piano-dpu-smmu', 'package/PianoDpu/PianoDpu.cpp', 'bootArg("piano-dpu-smmu", 3)'),
-    ('piano-wifi-cal', 'package/PianoWifi/PianoWifi.cpp', 'bootArg("piano-wifi-cal", 0) == 1'),
+    ('piano-wifi-cal', 'package/PianoWifi/PianoWifi.cpp', 'bootArg("piano-wifi-cal", kCalDefault) == 1'),
     ('piano-thermal-sleep-mask', 'package/PianoThermal/PianoThermal.cpp', 'bootArg("piano-thermal-sleep-mask", 0)'),
     ('piano-cpuidle', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle", &level, sizeof(level))'),
     ('piano-cpuidle-pd', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd))'),
