@@ -24,9 +24,10 @@
 #define kPianoAneControlClass "PianoAneControl"
 
 /* Limits (Hello reports the first three). */
-#define kPianoAneMaxInFlight 64u               /* requests in the table: queued, dequeued, cancelled, async pending */
-#define kPianoAneMaxHeld (kPianoAneMaxInFlight / 2)          /* requests held for their shared events, all clients */
-#define kPianoAneMaxHeldPerClient (kPianoAneMaxInFlight / 4) /* ... one client */
+#define kPianoAneMaxInFlight 64u               /* table slots shared by held, queued, dequeued, cancelled and pending */
+/* A wait can use any free slot. Both names describe the same table capacity for existing source users. */
+#define kPianoAneMaxHeld kPianoAneMaxInFlight
+#define kPianoAneMaxHeldPerClient kPianoAneMaxInFlight
 #define kPianoAneMaxCopyBytes (1u << 20)       /* CopyIn / CopyOut bytes per call */
 #define kPianoAneMaxCallerMapBytes (1ull << 30) /* MapCallerRange length */
 #define kPianoAneMaxAddressCopyBytes (64u << 10) /* CopyIn at a named address (no named range) */

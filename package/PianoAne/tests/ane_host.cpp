@@ -3621,67 +3621,54 @@ static void testEventsExpiry()
     checkEventsBalanced();
 }
 
-// (c) Held requests have two limits from the table's size, checked in the call: one client at most kMaxHeldPerClient,
-// all clients at most kMaxHeld. Over either the call is refused at once with queue_full (counted with its selector
-// and path). A request that will not be held (no wait, or its waits reached already) is not limited; another client's
-// plain call and event request are served; a share that was released can be used again.
-static void testEventsLimits()
+// Waiters share the request table. Exercise the former 17th and 33rd refusals, a producer on another
+// client, real exhaustion, and reuse of the same slots while callbacks for the old occupants are outstanding.
+static void testEventsCapacity()
 {
     resetEvents();
     Harness h;
     h.attach();
-    for (uint64_t client = 1; client <= 4; ++client) h.open(client, kCallback, kRefcon);
+    h.open(1, kCallback, kRefcon);
+    h.open(2, kCallback, kRefcon);
     PianoAneRequestHeader hdr{};
-    FakeEvent *w1 = newEvent(0xa01), *w2 = newEvent(0xa02);
-    newEvent(0xa03);
-    newEvent(0xa04, 9);   // reached already
-    CHECK(kMaxHeldPerClient == 16 && kMaxHeld == 32);
-    for (uint32_t i = 0; i < kMaxHeldPerClient; ++i) CHECK(h.eventCall(eventList({{0xa01, 0, 1}}, {}), 0, 1).answered);
-    const uint64_t full = h.stat(kPianoAneStat_refused_queue_full);
-    auto over = h.eventCall(eventList({{0xa01, 0, 1}}, {}), 0, 1);
-    CHECK(!over.queued && over.refusal.reason == kPianoAneReason_queue_full && over.refusal.status == kReturnUnsupported);
-    CHECK(h.stat(kPianoAneStat_refused_queue_full) == full + 1);
+    FakeEvent *gate = newEvent(0xa01), *other = newEvent(0xa02);
+    std::vector<Harness::Call> held;
+    const auto list = eventList({{0xa01, 0, 1}}, {});
+    for (unsigned i = 0; i < kMaxInFlight - 1; ++i) {
+        held.push_back(h.eventCall(list));
+        CHECK(held.back().answered);
+    }
+    CHECK(h.stat(kPianoAneStat_events_waiting) == held.size());
+    auto producer = h.eventCall(eventList({}, {{0xa02, kSignalAtEnd, 5}}), 0, 2);
+    CHECK(producer.answered && takeCall(h, hdr) && hdr.requestId == producer.id);
+    answer(h, producer.id);
+    CHECK(valueOf(other) == 5 && oneMessage(producer.port, 0));
+    auto plain = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, 2);
+    CHECK(plain.queued && h.takeNext(hdr) && hdr.requestId == plain.id);
+    CHECK(h.complete(plain.id, 0, {}, 0, 0, kPianoAneAsyncFinal) == 0);
+    CHECK(h.callerDone(plain) && h.finish(plain).status == 0);
+
+    held.push_back(h.eventCall(list));
+    CHECK(held.back().answered && h.stat(kPianoAneStat_events_waiting) == kMaxInFlight);
+    CHECK(h.stat(kPianoAneStat_refused_queue_full) == 0);
+    for (uint64_t scalar : {0, 7}) {
+        auto over = h.eventCall(list, scalar);
+        CHECK(!over.queued && over.refusal.reason == kPianoAneReason_queue_full && over.refusal.status == kReturnUnsupported);
+        h.refusedSubmission(over);
+    }
+    CHECK(h.stat(kPianoAneStat_refused_queue_full) == 2);
     CHECK(h.core->lastRefusalSelector() == 2 && h.core->lastRefusalPath() == kPianoAnePathDirect);
-    h.refusedSubmission(over);
-    auto overWaiting = h.eventCall(eventList({{0xa01, 0, 1}}, {}), 7, 1);   // a waiting caller: the same limit
-    CHECK(!overWaiting.queued && overWaiting.refusal.reason == kPianoAneReason_queue_full);
-    h.refusedSubmission(overWaiting);
-    // Not held: served.
-    auto signalsOnly = h.eventCall(eventList({}, {{0xa03, kSignalAtEnd, 1}}), 0, 1);
-    auto reached = h.eventCall(eventList({{0xa04, 0, 9}}, {}), 0, 1);
-    CHECK(signalsOnly.answered && reached.answered);
-    // Another client: its plain call and its event request.
-    auto plain2 = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, 2);
-    auto event2 = h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 2);
-    CHECK(plain2.queued && event2.answered);
-    // All clients: clients 2 (15) and 3 (1) bring it to kMaxHeld; then client 4's held request is refused, its plain
-    // call not.
-    for (uint32_t i = 2; i < kMaxHeldPerClient; ++i) CHECK(h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 2).answered);
-    CHECK(h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 3).answered);
-    CHECK(h.stat(kPianoAneStat_events_waiting) == kMaxHeld);
-    auto over4 = h.eventCall(eventList({{0xa02, 0, 1}}, {}), 0, 4);
-    CHECK(!over4.queued && over4.refusal.reason == kPianoAneReason_queue_full);
-    h.refusedSubmission(over4);
-    auto plain4 = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true, 4);
-    CHECK(plain4.queued);
-    // Client 1's held requests reach their event: its share is free again.
-    setValue(w1, 1);
-    CHECK(h.fire() == kMaxHeldPerClient);
-    auto again = h.eventCall(eventList({{0xa01, 0, 2}}, {}), 0, 1);
-    CHECK(again.answered && h.stat(kPianoAneStat_events_waiting) == kMaxHeld - kMaxHeldPerClient + 1);
-    auto serve = [&] {
-        while (takeCall(h, hdr)) {
-            if (hdr.flags & kPianoAneRequestAnswered) answer(h, hdr.requestId);
-            else CHECK(h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
-        }
-    };
-    serve();
-    setValue(w1, 2);
-    setValue(w2, 1);
-    CHECK(h.fire() == 1 + (kMaxHeldPerClient - 1) + 1);
-    serve();
-    for (auto *c : {&plain2, &plain4}) CHECK(h.callerDone(*c) && h.finish(*c).status == 0);
-    CHECK(h.core->idle() && h.stat(kPianoAneStat_events_lost) == 0);
+    h.clientClosed(1);
+    for (const auto &c : held) CHECK(noMessage(c.port));
+    auto next = h.eventCall(eventList({{0xa02, 0, 6}}, {}), 0, 2);
+    CHECK(next.answered && !takeCall(h, hdr));
+    setValue(gate, 1);
+    CHECK(h.fire() == held.size() && h.stat(kPianoAneStat_events_callbacks_stale) == held.size());
+    CHECK(!takeCall(h, hdr) && h.stat(kPianoAneStat_events_waiting) == 1);
+    setValue(other, 6);
+    CHECK(h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == next.id);
+    answer(h, next.id);
+    CHECK(oneMessage(next.port, 0) && h.core->idle() && h.stat(kPianoAneStat_events_lost) == 0);
     h.detach();
     checkBalanced();
     checkEventsBalanced();
@@ -4022,9 +4009,10 @@ static void testWire()
     CHECK(kPianoAneSelCount == 14 && kPianoAneSelGetStats == 13);
     CHECK(kPianoAneReason_no_helper == 1 && kPianoAneReason_bad_complete == 7);
     // Version 2: the shared events (the Answered and Announce flags, one reason, the events counters after
-    // surface_locks_live, the held limits from the table's size).
+    // surface_locks_live and the shared table capacity).
     CHECK(kPianoAneControlVersion == 2 && kPianoAneRequestAnswered == 2 && kPianoAneRequestAsync == 1);
-    CHECK(kPianoAneRequestAnnounce == 4 && kPianoAneMaxHeld == 32 && kPianoAneMaxHeldPerClient == 16);
+    CHECK(kPianoAneRequestAnnounce == 4);
+    CHECK(kPianoAneMaxHeld == kMaxInFlight && kPianoAneMaxHeldPerClient == kMaxInFlight);
     CHECK(kPianoAneReason_bad_events == 9 && kPianoAneReasonCount == 10);
     CHECK(kPianoAneStat_refused_bad_events == kPianoAneStat_surface_locks_live + 1);
     CHECK(kPianoAneStat_events_waiting == kPianoAneStatCount - 1);
@@ -4111,7 +4099,7 @@ int main(int argc, char **argv)
     testEventsStop();
     testEventsStopRace();
     testEventsExpiry();
-    testEventsLimits();
+    testEventsCapacity();
     testEventsModel();
     testEventsThreads();
     std::printf("PianoAne host: %u checks passed\n", checks.load());

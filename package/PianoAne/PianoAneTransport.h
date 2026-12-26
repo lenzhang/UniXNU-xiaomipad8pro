@@ -62,8 +62,6 @@ constexpr uint64_t kDefaultDeadlineUs = uint64_t{kPianoAneDefaultDeadlineMs} * k
 constexpr uint64_t kMaxDeadlineUs = uint64_t{kPianoAneMaxDeadlineMs} * kUsPerMs;
 constexpr uint64_t kDefaultAsyncUs = uint64_t{kPianoAneDefaultAsyncMs} * kUsPerMs;
 constexpr uint64_t kNoDeadline = UINT64_MAX;    // a request held for its shared events: no time bound (as on the hardware)
-constexpr uint32_t kMaxHeld = kPianoAneMaxHeld;
-constexpr uint32_t kMaxHeldPerClient = kPianoAneMaxHeldPerClient;
 constexpr uint64_t kCallerMapTokenBit = uint64_t{1} << 63;
 constexpr unsigned kMethodRows = 22;            // 11 regular + 11 direct (PianoAneAbi.h)
 
@@ -815,22 +813,14 @@ public:
         else if (!fAttached || fDetaching) reason = kPianoAneReason_helper_died;
         else if (clientClosed) reason = kPianoAneReason_caller_abort;
         else {
-            // A request that will be held (a wait not reached when its list was loaded) has no time bound while held,
-            // so held requests have two limits of their own, from the table's size: all clients kMaxHeld, one client
-            // kMaxHeldPerClient (one stuck client cannot refuse every other client's event requests).
-            const bool holds = r->events && r->events->open;
-            uint32_t held = 0, heldByClient = 0;
+            // A held request occupies one slot, just like a runnable request.
             for (Request *&slot : fSlots) {
                 if (!slot) {
-                    if (!free) free = &slot;
-                } else if (slot->state == State::EventWait && slot->events->open) {
-                    ++held;
-                    heldByClient += slot->clientId == r->clientId;
+                    free = &slot;
+                    break;
                 }
             }
-            if (!free || (holds && (held >= kMaxHeld || heldByClient >= kMaxHeldPerClient))) {
-                reason = kPianoAneReason_queue_full;
-            }
+            if (!free) reason = kPianoAneReason_queue_full;
         }
         if (reason != kPianoAneReason_none) {
             const uint32_t status = reason == kPianoAneReason_caller_abort ? kReturnAborted : kReturnUnsupported;
