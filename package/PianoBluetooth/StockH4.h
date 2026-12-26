@@ -285,13 +285,15 @@ class StockH4 {
         rx_[11] &= ~0x20u; // LE bit 37, subrating
       }
       if ((op == 0x100b || op == 0x100d) && buffered_ >= 8) {
-        // Read Local Supported Codecs v1 or v2 (SCO transport bit).
+        // Read Local Supported Codecs v2 lists ACL, SCO/eSCO, CIS, BIS
+        // in bits 0..3 respectively. A CIS codec cannot establish HFP.
+        constexpr uint8_t scoTransport = 1u << 1;
         const unsigned stride = op == 0x100b ? 1 : 2;
         msbc_ = false;
         if (8u + stride * rx_[7] <= buffered_)
           for (unsigned i = 0; i < rx_[7]; ++i) {
             const auto *entry = rx_ + 8 + stride * i;
-            if (entry[0] == 5 && (stride == 1 || (entry[1] & 4))) msbc_ = true;
+            if (entry[0] == 5 && (stride == 1 || (entry[1] & scoTransport))) msbc_ = true;
           }
         if (!msbc_) for (auto &v : links_) v.wide = false;
       }

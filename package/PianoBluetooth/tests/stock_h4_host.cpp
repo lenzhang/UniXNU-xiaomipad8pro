@@ -234,7 +234,14 @@ static void codec()
   choose(select, 2);
   p.reply(link);
   choose(select, 0x11);
-  p.reply(answer(0x100d, 0, 1, {1,5,2,0}));
+  // Read Local Supported Codecs v2 pairs each id with a transport mask.
+  for (uint8_t transport : {1,4,8}) { // ACL, CIS and BIS do not establish eSCO
+    p.reply(answer(0x100d, 0, 1, {1,5,transport,0}));
+    choose(select, 0x11);
+  }
+  p.reply(answer(0x100d, 0, 1, {2,2,1,5,2,0}));
+  choose(select, 0);
+  p.reply(answer(0x100d, 0, 1, {1,5,4,0}));
   choose(select, 0x11);
   p.reply(answer(0x100b, 0, 1, {2,2,5,0}));
   choose(command(0xfd02,{1,3,0,9,0}), 0x11);
