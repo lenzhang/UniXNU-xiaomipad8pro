@@ -22,11 +22,19 @@ crate="$job/translator/crates/metal2vulkan"
 tests="$crate/src/tests"
 fixtures="$tests/simd_matrix_forms"
 nice -n 19 xcrun -sdk macosx metal -c -o "$fixtures/forms.air" "$here/forms.metal"
+nice -n 19 xcrun -sdk macosx metal -fno-fast-math -ffp-contract=off -c "$here/probes.metal" -o "$fixtures/probes.air"
+nice -n 19 xcrun -sdk macosx metal -ffast-math -c "$here/probes.metal" -o "$fixtures/fast.air"
+nice -n 19 llvm-as "$here/windows.ll" -o "$fixtures/windows.air"
 nice -n 19 xcrun clang++ -std=c++20 -Wall -Wextra -Werror -O1 -ffp-contract=off \
     -fsanitize=address,undefined -fno-sanitize-recover=all "$here/oracle.cpp" -o "$job/oracle"
 nice -n 19 "$job/oracle" < "$fixtures/cases.ref" > "$fixtures/oracle.txt"
 cp "$here/numeric.rs" "$tests/"
 printf '\nmod numeric { include!("numeric.rs"); }\n' >> "$tests/engine_simd_matrix_forms.rs"
 nice -n 19 cargo +nightly-2026-11-15 test --offline --manifest-path "$crate/Cargo.toml" \
-    --lib -p metal2vulkan -p metal2vulkan-air -- --nocapture 2>&1 | tee "$job/tests.log"
+    --lib -p metal2vulkan -p metal2vulkan-air -- --nocapture engine_simd_matrix \
+    engine_simd_past_n engine_gep_index engine_metal_math engine_fast_math_order \
+    engine_sample_coordinates engine_sampler_completion merged_loads_tests \
+    2>&1 | tee "$job/tests.log"
+# A missing name filter or assembler must not turn zero examples into a pass.
+if grep -q 'SKIPPED:' "$job/tests.log"; then exit 1; fi
 grep -q 'numeric::scalar_forms ... ok' "$job/tests.log"

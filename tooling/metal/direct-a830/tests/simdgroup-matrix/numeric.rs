@@ -11,10 +11,15 @@ fn replay(bc: &[u8], c: &Case, expected: &[u8]) {
     for (stem, profile, tier, subgroup) in tiers() {
         let (plan, module) = typed_module(bc, &c.kernel, &profile)
             .unwrap_or_else(|e| panic!("{} {stem}: {e:?}", c.name));
-        if c.kernel.contains("mma") {
+        if c.kernel.contains("mma") || c.kernel == "pairs" {
             assert_eq!(plan.simd.1, tier);
         }
-        let bindings = resources(c, &plan);
+        let mut bindings = resources(c, &plan);
+        if c.kernel == "bias" {
+            let groups = (expected.len() / 16) as u64;
+            bindings.spec.insert(SpecKey::LocalSize(Axis::X), groups);
+            bindings.spec.insert(SpecKey::FlatLocalSize, groups);
+        }
         for order in [Order::Forward, Order::Reverse] {
             let cfg = Config {
                 workgroups: [1, 1, 1],
@@ -39,11 +44,30 @@ fn replay(bc: &[u8], c: &Case, expected: &[u8]) {
             };
             let actual = &out[dest];
             assert_eq!(actual.len(), expected.len(), "{label}: output size");
-            if let Some(i) = actual.iter().zip(expected).position(|(a, b)| a != b) {
-                panic!("{label}: byte {i} got {} expected {}", actual[i], expected[i]);
+            if c.kernel == "rounding" {
+                for (i, (got, want)) in actual
+                    .chunks_exact(4)
+                    .zip(expected.chunks_exact(4))
+                    .enumerate()
+                {
+                    let is_nan = |v: &[u8]| f32::from_le_bytes(v.try_into().unwrap()).is_nan();
+                    assert!(
+                        got == want || (is_nan(got) && is_nan(want)),
+                        "{label}: float {i}: {got:?} != {want:?}"
+                    );
+                }
+            } else if let Some(i) = actual.iter().zip(expected).position(|(a, b)| a != b) {
+                panic!(
+                    "{label}: byte {i} got {} expected {}",
+                    actual[i], expected[i]
+                );
             }
         }
-        eprintln!("{} {stem} both orders, {} bytes exact", c.name, expected.len());
+        eprintln!(
+            "{} {stem} both orders, {} bytes exact",
+            c.name,
+            expected.len()
+        );
     }
 }
 
@@ -71,4 +95,290 @@ fn scalar_forms() {
         replay(&bc, &c, &answer);
     }
     assert!(answers.is_empty());
+}
+
+fn f32s(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+    values.into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+fn buffers(air: &str, kernel: &str, name: &str, input: Vec<u8>, expected: Vec<u8>) {
+    let case = Case {
+        name: name.into(),
+        kernel: kernel.into(),
+        buffers: vec![(0, input, vec![]), (1, vec![0xa5; expected.len()], vec![])],
+        ..Case::default()
+    };
+    replay(&fixture(air), &case, &expected);
+}
+
+#[test]
+fn lane_pairs() {
+    // Enumerate 4x4 quadrants, then rows and neighbours inside each.
+    let mut cells = Vec::new();
+    for top in [0, 4] {
+        for left in [0, 4] {
+            for r in top..top + 4 {
+                for c in left..left + 4 {
+                    cells.push(((1 + r) * 11 + 2 + c) as f32);
+                }
+            }
+        }
+    }
+    buffers(
+        "probes.air",
+        "pairs",
+        "padded pairs",
+        f32s((0..100).map(|i| i as f32)),
+        f32s(cells),
+    );
+}
+
+#[test]
+fn shifted_window() {
+    buffers(
+        "windows.air",
+        "window",
+        "negative intermediate GEP",
+        f32s((1..=36).map(|i| i as f32)),
+        f32s((0..32).map(|i| (1 + i + i % 2) as f32)),
+    );
+}
+
+#[test]
+fn mixed_precision() {
+    // Eight minimum-normal half increments survive in a float accumulator.
+    // Narrowing either the intermediate or final sum to half loses them all.
+    let factors = [0x0400u16; 64]
+        .into_iter()
+        .chain([0x3c00; 64])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let c = Case {
+        kernel: "ab_f16_f32_mma".into(),
+        name: "small increments".into(),
+        members: vec![(factors, vec![]), (f32s([1.; 64]), vec![])],
+        ..Case::default()
+    };
+    replay(&fixture("forms.air"), &c, &f32s([1. + 8. / 16384.; 64]));
+}
+
+#[test]
+fn final_bounds() {
+    // Use the actual argument-buffer block. A final read just beyond the
+    // resident member returns zero. A short output diverts one write.
+    for (src, dst) in [(64, 64), (63, 64), (64, 63)] {
+        let input = f32s((1..=src).map(|i| i as f32));
+        let mut expected = vec![0xa5; 64 * 4];
+        expected.extend(f32s(
+            (1..=dst).map(|i| if i <= src { i as f32 } else { 0.0 }),
+        ));
+        let c = Case {
+            kernel: "ab_f32_load_dyn".into(),
+            name: format!("contained {src} to {dst}"),
+            members: vec![(input, vec![]), (vec![0xa5; expected.len()], vec![])],
+            immediate: Some(vec![0; 12]),
+            ..Case::default()
+        };
+        replay(&fixture("forms.air"), &c, &expected);
+    }
+}
+
+#[test]
+fn padded_convolution() {
+    let plane: Vec<_> = (0..32).map(|i| (i * 7 % 23) as f32 - 9.).collect();
+    let weights = [1., -3., 5., -2., 0.5, 4.];
+    // Scatter each source into its valid destinations, independently of
+    // the kernel's gather from a signed window origin.
+    let mut dst = [0f32; 32];
+    for (i, &v) in plane.iter().enumerate() {
+        for (k, &w) in weights.iter().enumerate() {
+            let y = i / 8 + 1 - k / 3;
+            let x = i % 8 + 2 - k % 3;
+            if y < 4 && x < 8 {
+                dst[8 * y + x] += w * v;
+            }
+        }
+    }
+    buffers(
+        "probes.air",
+        "padded",
+        "asymmetric 2x3",
+        f32s(plane.into_iter().chain(weights)),
+        f32s(dst),
+    );
+}
+
+#[test]
+fn shuffle_argmax() {
+    for winners in [[0, 0], [31, 31], [7, 23]] {
+        let mut input = [-90i32; 32];
+        for pos in winners {
+            input[pos] = -1;
+        }
+        let max = input.iter().max().unwrap();
+        let winner = input.iter().position(|x| x == max).unwrap();
+        let edges = (0u32..32).flat_map(|i| [i.saturating_sub(1), if i == 31 { i } else { i + 1 }]);
+        let want = edges
+            .chain([winner as u32])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        buffers(
+            "probes.air",
+            "maxima",
+            &format!("argmax {winners:?}"),
+            input.into_iter().flat_map(i32::to_le_bytes).collect(),
+            want,
+        );
+    }
+}
+
+#[test]
+fn private_complex() {
+    let x: Vec<_> = (0..39)
+        .map(|i| [(i * 5 % 11 + 1) as f32, (i * 3 % 13 + 1) as f32])
+        .collect();
+    let answer = (0..32).flat_map(|t| {
+        let p = (t + x[t][0] as usize) % 4;
+        let [a, b] = x[t + p];
+        let [c, d] = x[35 + p];
+        [a * c - b * d, a * d + b * c]
+    });
+    buffers(
+        "probes.air",
+        "products",
+        "complex via private uint2",
+        f32s(x.iter().flatten().copied()),
+        f32s(answer),
+    );
+}
+
+#[test]
+fn fused_and_separate() {
+    let eps = f32::EPSILON;
+    let (b, c) = (1. - eps, -1.);
+    let mut x = [1. + eps; 32];
+    x[1] = f32::NAN;
+    x[2] = f32::INFINITY;
+    x[3] = f32::NEG_INFINITY;
+    assert_eq!(x[0].mul_add(b, c), -eps * eps);
+    assert_eq!(x[0] * b + c, 0.);
+    buffers(
+        "probes.air",
+        "rounding",
+        "fused / separate",
+        f32s(x.into_iter().chain([b, c])),
+        f32s(x.into_iter().flat_map(|a| [a.mul_add(b, c), a * b + c])),
+    );
+}
+
+#[test]
+fn w223_bias_windows() {
+    // One half4 per invocation. Use unique exactly representable biases.
+    // Each detector uses the same affected network with a different signal.
+    for (name, n, seed) in [
+        ("face", 128, 0),
+        ("animals", 128, 19),
+        ("human", 128, 41),
+        ("objectness", 8, 73),
+        ("instance mask", 16, 99),
+    ] {
+        let codes = (0..n).map(|i| ((i + seed) % 128) as u16);
+        let input = codes
+            .clone()
+            .flat_map(|v| (0x3c00 + 8 * v).to_le_bytes())
+            .collect();
+        let answer = f32s(codes.map(|v| 1.0 + f32::from(v) / 128.));
+        buffers("windows.air", "bias", name, input, answer);
+    }
+}
+
+// The interpreter has no Sin/Exp/Pow or combined-sampler implementation.
+// Check the real linked instructions, keeping scalar controls separate.
+fn glsl(air: &str, kernel: &str) -> Vec<u32> {
+    use crate::pipeline::testing::{compile, link_and_validate};
+    let bc = fixture(air);
+    let profile = &tiers()[0].1;
+    let artifact = compile(&bc, kernel, profile).expect("compile");
+    let (_, words) = link_and_validate(&artifact, profile).expect("link and validate");
+    let mut ops = Vec::new();
+    // Track the actual centre calculation. Counting Floor alone would
+    // also accept floor(x) / width, which still samples the texel edge.
+    let mut halves = std::collections::BTreeSet::new();
+    let mut floors = std::collections::BTreeSet::new();
+    let mut centred = false;
+    let mut rest = &words[5..];
+    while !rest.is_empty() {
+        let count = (rest[0] >> 16) as usize;
+        assert!(count > 0);
+        use crate::spv::Op;
+        let op = rest[0] & 0xffff;
+        let inst = &rest[..count];
+        if op == Op::ExtInst as u32 {
+            ops.push(inst[4]);
+            if inst[4] == 8 {
+                floors.insert(inst[2]);
+            }
+        }
+        if (op == Op::Constant as u32 && inst[3] == 0.5f32.to_bits())
+            || (op == Op::ConstantComposite as u32
+                && inst[3..].iter().all(|id| halves.contains(id)))
+        {
+            halves.insert(inst[2]);
+        }
+        if op == Op::FAdd as u32 {
+            centred |= (floors.contains(&inst[3]) && halves.contains(&inst[4]))
+                || (floors.contains(&inst[4]) && halves.contains(&inst[3]));
+        }
+        rest = &rest[count..];
+    }
+    if kernel == "matting" {
+        assert!(centred, "floor(coord) + 0.5 missing");
+    }
+    eprintln!("{air} {kernel} GLSL.std.450 {ops:?}");
+    ops
+}
+
+#[test]
+fn w223_person_segmentation() {
+    // Learned matting, 2016-wide view. A texel carries its column index.
+    // Model a low reciprocal, and require the emitted nearest sample to
+    // include Floor (GLSL.std.450 8) as the 0077 texel-centre path does.
+    assert!(glsl("probes.air", "matting").contains(&8));
+    let width = 2016f32;
+    let reciprocal = f32::from_bits(width.recip().to_bits() - 1);
+    let mut shifted = 0;
+    for x in 66..98 {
+        let sample = |v: f32| ((v * reciprocal) * width).floor() as usize;
+        shifted += usize::from(sample(x as f32) != x);
+        assert_eq!(sample(x as f32 + 0.5), x);
+    }
+    assert!(shifted > 0, "whole-pixel mutant must shift a column");
+}
+
+#[test]
+fn precise_and_fast_functions() {
+    for air in ["probes.air", "fast.air"] {
+        let ops = glsl(air, "functions");
+        // This profile uses Sin, Exp and Pow in precise mode. Fast mode
+        // lowers the power through Log2 and Exp2. Check the distinction.
+        assert!(ops.contains(&13));
+        if air == "probes.air" {
+            assert!(ops.contains(&27) && ops.contains(&26));
+        } else {
+            assert!(ops.contains(&29) && ops.contains(&30) && !ops.contains(&26));
+        }
+        // Exactly representable inputs where contraction cannot change
+        // either answer. Only precise mode gets the cancellation test.
+        buffers(
+            air,
+            "rounding",
+            air,
+            f32s((1..=32).map(|i| i as f32).chain([0.5, 1.])),
+            f32s((1..=32).flat_map(|i| [i as f32 / 2. + 1.; 2])),
+        );
+    }
+    for (x, y, want) in [(3f32, 1., 3.), (3., 2., 9.), (2., 3., 8.)] {
+        assert_eq!(x.powf(y), want);
+    }
+    assert_eq!(4. * 3f32.powf(1.), 12.);
 }
