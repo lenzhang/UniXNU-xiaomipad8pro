@@ -13,14 +13,13 @@
 //                   (IOUSBHostFamily's AppleUSBHostResourcesTypeC) and must keep failing; and it is not published at all on a device
 //                   tree whose product node carries usb-c-smc-pwr (the only case in which that IOUSBHostFamily path runs, Smc.h).
 //   AppleSMCClient  selectors 0 (open) and 1 (close) succeed, 2 answers one parameter structure (80 or 168 bytes, up to
-//                   kMaxBytes), anything else kIOReturnUnsupported. The client types it lets open depend on the level: 1 only type
-//                   1 (IOKit.framework's callSMCFunction, powerd), 2 also type 0 (libSMC: CoreBrightness, thermalmonitord, ...).
+//                   kMaxBytes), anything else kIOReturnUnsupported. It lets client types 0 (libSMC: powerlog, CoreBrightness, ...;
+//                   thermalmonitord) and 1 (IOKit.framework's callSMCFunction, powerd) open, like Apple's driver.
 // Every process that opens it is logged once by name (and its first 'MSHP' answer, and its first refusal), every key once with the
 // first process that asked; the counters are in sysctl machdep.piano_smc.
 //
 // Boot arguments:
-//   piano-smc=1        publish the stand-in; client type 1 only (the Energy Mode path)       piano-smc=0 (default): nothing at all
-//   piano-smc=2        also client type 0 (libSMC's users then see "an SMC without keys" instead of "no SMC")
+//   piano-smc=1        publish the stand-in (default; 2 is the same)       piano-smc=0: nothing at all
 //   piano-smc-mshp=0   publish it but answer 'MSHP' "not found" too (the A/B for "an SMC is there" without High Power Mode)
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>

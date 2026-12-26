@@ -173,6 +173,10 @@ Root cause, by kind:
 | PerfPowerServices | pure user spin; every boot; with and without our battery; the first instance exits 0 after the clock is set, the next spins | **the clock jump**: every native boot so far starts at the 1970 calendar (no image had a usable RTC offset) and `settime.sh` moves it to `droidvm-utc` 1-2 min later, after powerlog started and stored 1970 times; powerlog keeps its own time references and buckets (`PLTimeManager`, `PLTimeReferenceDynamic checkForTimeChange...`, `Abort Tasking: monotonic time moved back`, exit reasons `PLExitReasonMonotonicTime` / `kPLExitReasonDescKernelTime`, `aggregateEntriesForKey:withBucketLength:inTimeIntervalRange:`) and would walk 56 years of them. Test: `ram-p9-rtc` |
 | audiomxd | kernel = user; a message loop with configd; with and without PianoAudio's null devices | **no CoreAudio output device** (the VM's evidence); the right fix is audio itself (PianoAudio through the HAL) |
 
+Superseded for PerfPowerServices (2026-12-26): the loop is powerlog's enumeration of the SMC's keys, which ends only when the SMC
+says "past the last key"; without an SMC connection it never does, and libSMC then returns without a system call. The AppleSMC
+stand-in answers it now (`policy.md` §12.2); the clock is not needed to explain the spin.
+
 Fixes and defaults:
 
 - **The right fix for PerfPowerServices, if `ram-p9-rtc` confirms it**: the calendar from the PMIC RTC from the start (k27 0060,

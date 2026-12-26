@@ -7,7 +7,9 @@
 // list (Mac17,11 is not) that is true only if an IOService of class AppleSMC answers the SMC key 'MSHP' with the byte 1 through its
 // user client (IOKit.framework smcSupportsHPM -> _smcReadKey -> callSMCFunction; 27.3, read on the decoded shared cache). piano has no
 // SMC, so this answers that one key and says "not found" for every other key and command: nothing else is emulated, nothing is
-// stored, no write has an effect.
+// stored, no write has an effect. It lists no keys: key by index is "past the last key" (0xb8) for every index, what Apple's driver
+// answers there. powerlog (PerfPowerServices, over libSMC) counts the index up until exactly that byte; any other answer, and a
+// refused open, keeps it counting for ever on a whole core.
 //
 // The call it serves: IOServiceOpen(AppleSMC, type), then IOConnectCallMethod selector 0 (open, no arguments), selector 2 (one
 // parameter structure in, the same structure out), selector 1 (close). The structure (only the fields below are read or written):
@@ -15,7 +17,7 @@
 //   0x1c u32 keyInfo.dataSize    (command 9 answers it; commands 5 and 6 carry the caller's size in)
 //   0x20 u32 keyInfo.dataType    (command 9 answers it: 'ui8 ')
 //   0x24 u8  keyInfo.dataAttributes
-//   0x28 u8  result              (0 success, 0x84 key not found)
+//   0x28 u8  result              (0 success, 0x84 key not found, 0xb8 index past the last key)
 //   0x2a u8  command             (5 read, 6 write, 8 key by index, 9 key info)
 //   0x30 ... data bytes          (32 in the 80-byte form IOKit and powerd send, 120 in the 168-byte form of powerd's and
 //                                 thermalmonitord's larger calls)
@@ -44,7 +46,7 @@ constexpr size_t kLargeBytes = 0xa8;   // powerd's 'zEPD' probe, thermalmonitord
 constexpr size_t kMinBytes = kBytesAt + 1, kMaxBytes = 0x200;   // what selector 2 accepts (the structure is inline)
 
 enum : uint8_t { kCmdRead = 5, kCmdWrite = 6, kCmdKeyByIndex = 8, kCmdKeyInfo = 9 };
-enum : uint8_t { kSuccess = 0x00, kKeyNotFound = 0x84 };
+enum : uint8_t { kSuccess = 0x00, kKeyNotFound = 0x84, kKeyIndexPastEnd = 0xb8 };
 // The user client's selectors.
 enum : uint32_t { kSelOpen = 0, kSelClose = 1, kSelCall = 2 };
 
@@ -97,10 +99,9 @@ struct ShipLimit {
   int (*write)(void *user, uint8_t byte) = nullptr;   // a 'BSCL' write (1 off, else on): 0 queued, nonzero refused
 };
 
-// The client types the service lets open (piano-smc): bit N = type N. IOKit.framework's callSMCFunction and powerd open type 1
-// (all the Energy Mode path needs); libSMC (CoreBrightness, thermalmonitord's sensor exchange and other libSMC users) opens type 0,
-// which level 1 refuses, so those clients stay on their "cannot open the SMC" path exactly as without the stand-in.
-constexpr uint32_t typeMaskForLevel(uint32_t level) { return level >= 2 ? 0x3u : level == 1 ? 0x2u : 0u; }
+// The client types a published service lets open (piano-smc not 0): bit N = type N. IOKit.framework's callSMCFunction and powerd open
+// type 1; libSMC (powerlog, CoreBrightness, systemstats) and thermalmonitord's sensor exchange open type 0. Apple's driver opens both.
+constexpr uint32_t typeMaskForLevel(uint32_t level) { return level ? 0x3u : 0u; }
 constexpr bool typeAllowed(uint32_t mask, uint32_t type) { return type < 32 && (mask >> type & 1u); }
 
 // What one selector-2 call was, for the counters and the log.
@@ -140,7 +141,7 @@ inline Call answer(const Config &config, const ShipLimit &ship, const uint8_t *i
     putU32(out + kDataSizeAt, 0);
     putU32(out + kDataTypeAt, 0);
     out[kDataAttrAt] = 0;
-    out[kResultAt] = c.result = kKeyNotFound;
+    out[kResultAt] = c.result = c.command == kCmdKeyByIndex ? kKeyIndexPastEnd : kKeyNotFound;
     return c;
   }
   if (!shipKey) c.mshp = true;

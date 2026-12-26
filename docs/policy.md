@@ -308,7 +308,7 @@ implement the cover-open-only and keyboard-only-when-open rules.
 | `piano-policy-display-tick=1` | 0 | the 5 s display tick of before 2026-11-12 while a keyboard wake could come, even with NativeGopDisplay's messages (the A/B switch) |
 | `piano-policy-lid-sleep-batt=0` | 1 | a cover close on battery only locks (display off, the AC rule): `machdep.piano_policy_lid_sleep_batt` starts at this; piano-power-settings writes it (§13) |
 | `piano-policy-powerkey-action=1` | 0 | a short press with the display on asks userland for a display sleep instead of sleeping the system: `machdep.piano_policy_powerkey_action` starts at this (§13) |
-| `piano-smc=N` | 0 | the AppleSMC stand-in (§12): 0 none; 1 published, client type 1 only (IOKit.framework, powerd: the Energy Mode path); 2 also type 0 (libSMC's users). Independent of `piano-policy` |
+| `piano-smc=N` | 1 | the AppleSMC stand-in (§12): 0 none; 1 published, for client types 0 (libSMC's users) and 1 (IOKit.framework, powerd); 2 is the same as 1. Independent of `piano-policy` |
 | `piano-smc-mshp=0` | 1 | the stand-in answers `MSHP` "not found" too (an SMC without keys and without High Power Mode: the A/B) |
 
 Read, not owned: `piano-keyboard-lid`, `piano-gpu-dcvs-max`, `piano-gpu-maxlevel`, `piano-thermal`, `piano-thermal-gpu-mhz`; PianoA830's
@@ -489,10 +489,11 @@ macOS. E2 and E3 map them to PianoThermal and PianoA830. The same-day E1 tablet 
 `package/PianoPolicy/AppleSmc.cpp` (in PianoPolicy's kext, its own personality `AppleSMC` on IOResources, inert without
 `piano-smc`): a service of class `AppleSMC` (an IOService, deliberately not an `AppleSMCFamily`) with `IOUserClientClass =
 AppleSMCClient`. The client answers selectors 0 and 1 with success and selector 2 per `Smc.h`: `MSHP` with key info (size 1, `ui8 `)
-and the byte 1; every other key, every write, key-by-index and every other command "not found" (0x84), in the 80-byte and the
-168-byte form of the structure. Nothing is stored. Client types: level 1 lets only type 1 open (IOKit.framework, powerd); libSMC's
-type 0 (CoreBrightness, thermalmonitord's sensor exchange) is refused, so those processes stay on their "no SMC" path exactly as
-without the stand-in; level 2 also opens type 0. Every process is logged once by name (`PianoSmc: open: ...`, its first
+and the byte 1; every other key, every write and every other command "not found" (0x84), in the 80-byte and the 168-byte form of the
+structure; key-by-index "past the last key" (0xb8) for every index, so an enumeration finds no keys and ends. Nothing is stored.
+Client types 0 (libSMC, thermalmonitord's sensor exchange) and 1 (IOKit.framework, powerd) open, as on Apple's driver. Until
+2026-12-26 type 0 was refused at level 1 and key-by-index was "not found": powerlog's enumeration (PerfPowerServices) ends only on
+0xb8, so it counted for ever on a whole core in either case. Every process is logged once by name (`PianoSmc: open: ...`, its first
 `'MSHP' = 1 ... to NAME`, its first refusal), every key once with the first process that asked; `sysctl machdep.piano_smc` has the
 counters.
 
@@ -505,7 +506,8 @@ counters.
 | powerd, sleep and wake | at sleep a 2-byte write of `CLWK` after a key-info probe; at wake a read of `CLKU`/`CLWK` (the SMC wake time); its Silent Running type from `WKTP` and `zEPD` (168 bytes): all "not found", so no write happens and the type is "None", the same outcome as without an SMC | verified (27.3) |
 | powerd, battery statistics | a per-pack key write after key info: "not found", logged | verified (27.3) |
 | IOKit.framework `smcSupportsSilentRunning` | reads `WKTP`: not found -> false (as now) | verified (27.3) |
-| CoreBrightness, thermalmonitord, other libSMC users | open type 0: refused at level 1 (unchanged behaviour). At level 2: CoreBrightness's thermal brightness cap reads fail -> "no cap" (-1); thermalmonitord's sensor exchange writes fail and are logged | verified (27.3) |
+| PerfPowerServices (powerlog) | opens type 0 and asks for key 0, 1, 2, ... until the answer is 0xb8: the first answer, an empty list | verified on the host with Apple's 27.2.1 code; needs-boot |
+| CoreBrightness, thermalmonitord, other libSMC users | open type 0 (since 2026-12-26; refused before). CoreBrightness's thermal brightness cap reads fail -> "no cap" (-1); thermalmonitord's sensor exchange writes fail and are logged | verified (27.3) |
 | other processes | whatever opens it is in the log and in `machdep.piano_smc` | needs-boot |
 
 #### 12.4 Checks on the tablet (energy-e1)

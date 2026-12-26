@@ -3,8 +3,8 @@
 // and in powerd (docs/policy.md section 12): IOKit.framework's _smcReadKey (key info, then a read of that size, the bytes copied in
 // reverse) and smcSupportsHPM (true only for "read succeeded and the byte is 1", cached per process); powerd's own read (with its
 // byte-order flag), its two-step write (key info first: a missing key is never written) and its 168-byte 'zEPD' probe;
-// thermalmonitord's 168-byte sensor exchange writes; key by index; refused sizes; 'MSHP' off (piano-smc-mshp=0); the client types
-// per level (libSMC's type 0 refused at level 1).
+// thermalmonitord's 168-byte sensor exchange writes; key by index (powerlog's enumeration ends at once); refused sizes; 'MSHP' off
+// (piano-smc-mshp=0); the client types (IOKit's type 1 and libSMC's type 0).
 //   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. smc_host.cpp -o /tmp/smc_host && /tmp/smc_host
 #include "Smc.h"
 #include <algorithm>
@@ -88,13 +88,34 @@ static uint32_t powerdWrite(Smc &smc, uint32_t key, const uint8_t *data, uint32_
   return out[kResultAt] ? 0xe00002c9u : ret;
 }
 
+// powerlog's -[PLSMCMetricsAgent getAllKeys] over libSMC, as it behaves in a host run of Apple's own code: open with client type 0,
+// then command 8 (168 bytes, key 0) for index 0, 1, 2, ... until the result is 0xb8. Nothing else ends it: any other result, and a
+// refused open (libSMC without a connection), goes on to the next index. Returns the calls made, or -1 if `limit` steps did not end it.
+static int powerlogEnumerate(uint32_t level, int limit)
+{
+  const bool connected = typeAllowed(typeMaskForLevel(level), 0);
+  for (int index = 0; index < limit; ++index) {
+    if (!connected) continue;
+    uint8_t in[kLargeBytes] = {}, out[kLargeBytes];
+    std::memset(out, 0xee, sizeof out);
+    in[kCommandAt] = 8;
+    putU32(in + 0x2c, uint32_t(index));
+    const Call c = answer(Config(), in, sizeof in, out, sizeof out);
+    CHECK(c.ret == 0 && !c.mshp && !c.ship && c.result == out[kResultAt]);
+    CHECK(getU32(out + kDataSizeAt) == 0 && getU32(out + kDataTypeAt) == 0 && out[kDataAttrAt] == 0);
+    CHECK(std::all_of(out + kBytesAt, out + sizeof out, [](uint8_t byte) { return byte == 0; }));
+    if (out[kResultAt] == 0xb8) return index + 1;
+  }
+  return -1;
+}
+
 static void sizeBoundaries()
 {
   for (size_t inBytes : {kMinBytes, kSmallBytes, kLargeBytes, kMaxBytes}) {
     for (size_t outBytes : {kMinBytes, kSmallBytes, kLargeBytes, kMaxBytes}) {
       for (uint8_t command : {kCmdRead, kCmdWrite, kCmdKeyByIndex, kCmdKeyInfo}) {
         const bool supported = command == kCmdKeyInfo || command == kCmdRead;
-        const uint8_t result = supported ? kSuccess : kKeyNotFound;
+        const uint8_t result = supported ? 0 : command == kCmdKeyByIndex ? 0xb8 : 0x84;
         std::vector<uint8_t> in(inBytes, 0xa5), out(outBytes + 1, 0xee);
         putU32(in.data() + kKeyAt, kKeyMSHP);
         putU32(in.data() + kDataSizeAt, UINT32_MAX);
@@ -263,15 +284,22 @@ int main()
     uint8_t byte = 0, size = 1;
     CHECK(iokitReadKey(smc, kKeyMSHP, &byte, &size) == 0 && byte == 1);
   }
-  // 5. Other commands (key by index, unknown) are "not found"; in-place answers (out == in) behave the same.
+  // 5. Key by index is past the last key for every index (0xb8, what Apple's driver answers there), unknown commands are "not
+  //    found"; in-place answers (out == in) behave the same. powerlog's enumeration ends on its first call.
   {
     for (const uint8_t command : {uint8_t(kCmdKeyByIndex), uint8_t(0), uint8_t(7), uint8_t(0xff)}) {
-      uint8_t buf[kSmallBytes] = {};
-      putU32(buf + kKeyAt, kKeyMSHP);
-      buf[kCommandAt] = command;
-      const Call c = answer(Config(), buf, sizeof buf, buf, sizeof buf);
-      CHECK(c.ret == 0 && c.result == kKeyNotFound && !c.mshp && buf[kResultAt] == kKeyNotFound);
+      const uint8_t want = command == kCmdKeyByIndex ? 0xb8 : 0x84;
+      for (const uint32_t index : {0u, 1u, 2455u, UINT32_MAX}) {
+        uint8_t buf[kSmallBytes] = {};
+        putU32(buf + kKeyAt, kKeyMSHP);
+        putU32(buf + 0x2c, index);
+        buf[kCommandAt] = command;
+        const Call c = answer(Config(), buf, sizeof buf, buf, sizeof buf);
+        CHECK(c.ret == 0 && c.result == want && !c.mshp && buf[kResultAt] == want);
+      }
     }
+    CHECK(powerlogEnumerate(1, 1000) == 1);   // the installed level
+    CHECK(powerlogEnumerate(2, 1000) == 1);
     uint8_t buf[kSmallBytes] = {};
     putU32(buf + kKeyAt, kKeyMSHP);
     buf[kCommandAt] = kCmdRead;
@@ -300,10 +328,11 @@ int main()
       CHECK(getU32(out + kDataSizeAt) == 1 && out[kBytesAt] == 1);
     }
   }
-  // 7. Client types per level: level 1 lets only type 1 open (IOKit.framework, powerd), level 2 also libSMC's type 0.
+  // 7. Client types: a published stand-in (any level but 0) opens type 1 (IOKit.framework, powerd) and libSMC's type 0, no other.
   {
     CHECK(typeMaskForLevel(0) == 0 && !typeAllowed(typeMaskForLevel(0), 1));
-    CHECK(typeAllowed(typeMaskForLevel(1), 1) && !typeAllowed(typeMaskForLevel(1), 0) && !typeAllowed(typeMaskForLevel(1), 2));
+    CHECK(!typeAllowed(typeMaskForLevel(0), 0));
+    CHECK(typeAllowed(typeMaskForLevel(1), 1) && typeAllowed(typeMaskForLevel(1), 0) && !typeAllowed(typeMaskForLevel(1), 2));
     CHECK(typeAllowed(typeMaskForLevel(2), 0) && typeAllowed(typeMaskForLevel(2), 1) && !typeAllowed(typeMaskForLevel(2), 2));
     CHECK(!typeAllowed(0xffffffffu, 32) && !typeAllowed(0xffffffffu, 0xffffffffu));
     char t[5];
@@ -346,7 +375,7 @@ int main()
         std::memset(in + kBytesAt, 0x33, 32);
         const Call c = answer(Config(), on, in, sizeof in, out, sizeof out);
         CHECK(c.ret == 0 && c.mshp == supported && !c.ship);
-        CHECK(out[kResultAt] == (supported ? kSuccess : kKeyNotFound));
+        CHECK(out[kResultAt] == (supported ? 0 : command == kCmdKeyByIndex ? 0xb8 : 0x84));
         CHECK(getU32(out + kDataSizeAt) == (supported ? 1u : 0u));
         CHECK(getU32(out + kDataTypeAt) == (supported ? kTypeUi8 : 0u));
         CHECK(out[kDataAttrAt] == (supported ? kAttrRead : 0));

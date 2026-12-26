@@ -55,7 +55,7 @@ static void checkReply(const Call &call, const Request &req, bool present, const
   const uint8_t successInfo[] = {1, 0, 0, 0, ' ', '8', 'i', 'u', 0x80};
   const uint8_t missingInfo[sizeof successInfo] = {};
   const uint8_t *info = present ? successInfo : missingInfo;
-  const uint8_t result = present ? 0 : 0x84;
+  const uint8_t result = present ? 0 : req.command == kCmdKeyByIndex ? 0xb8 : 0x84;
   if (call.ret != 0 || call.key != req.key || call.command != req.command || call.mshp != present || call.result != result) {
     std::fprintf(stderr, "key %08x command %u length %u index %u output size %zu\n",
                  req.key, unsigned(req.command), req.size, req.index, size);
@@ -99,7 +99,7 @@ static void matrix()
             for (uint32_t key : absentKeys) checkFrame(config, {key, command, length}, inSize, outSize, false);
           }
         }
-        // The directly addressable key has no index, even at 0. Sweep past the table boundary and through extremes.
+        // The directly addressable key has no index, even at 0: every index is past the last key. Sweep through the extremes.
         for (uint32_t index = 0; index <= 64; ++index)
           checkFrame(config, {0, kCmdKeyByIndex, 0, index}, inSize, outSize, false);
         for (uint32_t index : {0u, 1u, 0xffffu, 0x80000000u, UINT32_MAX})
@@ -128,7 +128,7 @@ static void churn()
 {
   using namespace policy;
   const pianosmc::Config smc{};
-  CHECK(typeMaskForLevel(1) == 0x2);
+  CHECK(typeMaskForLevel(1) == 0x3);
   policy::Config config;
   config.act = true;               // piano-policy=2
   config.lid = true;
