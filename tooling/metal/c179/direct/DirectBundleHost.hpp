@@ -37,11 +37,12 @@ struct DirectHostStats {
     // Linear-to-linear 2D copies the GPU was given (a staged surface's store, dm-129).
     unsigned linearCopies = 0;
     // What the compositor cost gate counts (compositor-cost.sh): every IOKit call into the driver, the BOs the kernel made and
-    // freed, the bytes of the ones it holds now and at most, the jobs, their declared temporary bytes (the last field: the
-    // most that unfinished jobs declared at once), the waits that had to sleep for a job and the BOs whose free was refused because one
-    // was unfinished (both only with piano_phase3_host_gpu_timeline).
+    // freed, the bytes of the ones it holds now and at most, the jobs, their declared temporary bytes (peakTransientBytes:
+    // the most that unfinished jobs declared at once), the waits that had to sleep for a job and the BOs whose free was refused because one
+    // was unfinished (both only with piano_phase3_host_gpu_timeline); refusedLeft: those of them still there.
     unsigned kernelCalls = 0, boAllocs = 0, boFrees = 0, submits = 0, sleepingWaits = 0, freesRefused = 0;
     uint64_t liveBytes = 0, peakLiveBytes = 0, transientBytes = 0, peakTransientBytes = 0;
+    unsigned refusedLeft = 0;
 };
 
 struct DirectHostFenceEvent {

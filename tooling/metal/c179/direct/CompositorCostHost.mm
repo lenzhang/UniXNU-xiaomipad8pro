@@ -10,6 +10,11 @@
 //          capture   weather; every fifth frame is also drawn into a new IOSurface and handed to a reader after
 //                    commitAndWaitUntilSubmitted, as WindowServer answers a screenshot. ring_late_ms is how long after
 //                    that the ring has all of its passes: until then the reader's lock finds nothing to wait for (W-220)
+//
+// COMPOSITOR_COST_STEADY=NAME:SECONDS runs a process that never stops drawing instead, as WindowServer does: SECONDS at
+// 60 frames per second (motion), 8 s with one frame per second (slow: a desktop at rest that still draws a blur now and then),
+// 6 s without any (rest), and prints at the end of each what the process holds: its GPU memory (_mib) and its own heap (_heap_mib).
+// The fake kernel's BOs lie on that heap and are taken off. The line's scene is SCENE_NAME.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -18,6 +23,7 @@
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <malloc/malloc.h>
 #include <objc/message.h>
 #include <sys/resource.h>
 #include <algorithm>
@@ -78,6 +84,17 @@ bool quiet()
         last = now;
     }
     return false;
+}
+struct Memory { double gpu, heap, footprint; };   // MiB
+Memory memory()
+{
+    malloc_statistics_t all{};
+    malloc_zone_statistics(nullptr, &all);
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &count);
+    const double gpu = stats().liveBytes / 1048576.0;
+    return {gpu, all.size_in_use / 1048576.0 - gpu, vm.phys_footprint / 1048576.0};
 }
 CGColorRef rgb(double r, double g, double b, double a)
 {
@@ -240,11 +257,55 @@ int main(int argc, char** argv)
             return flush;
         };
         std::deque<id<MTLCommandBuffer>> shown;
+        const CGPoint home = moved.position;
+        const auto animate = [&](int f) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            if (weather)
+                sky.contentsRect = CGRectMake(0, 0, 1, 1 - (f % 20) * 0.01);
+            else
+                moved.position = CGPointMake(home.x + (f % 60) * 6, home.y + (f % 60) * 3);
+            [CATransaction commit];
+            [CATransaction flush];
+        };
+        if (const char* plan = getenv("COMPOSITOR_COST_STEADY")) {
+            const std::string name(plan, strcspn(plan, ":"));
+            const double motion = atof(plan + std::min(name.size() + 1, strlen(plan)));
+            int f = 0;
+            unsigned failed = 0;
+            const auto finish = [&](size_t left) {
+                for (; shown.size() > left; shown.pop_front()) {
+                    [shown.front() waitUntilCompleted];
+                    failed += shown.front().status != MTLCommandBufferStatusCompleted;
+                }
+            };
+            const auto play = [&](double seconds, double period) {
+                const double end = CACurrentMediaTime() + seconds;
+                for (double next = CACurrentMediaTime(); next < end; next = std::max(next + period, CACurrentMediaTime())) {
+                    if (const double wait = next - CACurrentMediaTime(); wait > 0)
+                        usleep(useconds_t(wait * 1e6));
+                    @autoreleasepool {
+                        animate(f);
+                        shown.push_back(draw(chain[f++ % chain.size()]));
+                        finish(size_t(inFlight));
+                    }
+                }
+                return memory();
+            };
+            const Memory moving = play(motion, 1 / 60.0), slow = play(8, 1);
+            finish(0);
+            usleep(6000000);
+            const Memory rest = memory();
+            std::printf("compositor-cost scene=%s_%s frames=%d in_flight=%d size=%dx%d failed=%u motion_mib=%.1f motion_heap_mib=%.1f slow_mib=%.1f "
+                        "slow_heap_mib=%.1f rest_mib=%.1f rest_heap_mib=%.1f motion_footprint=%.1f rest_footprint=%.1f frees_refused=%u refused_left=%u\n",
+                        scene.c_str(), name.c_str(), f, inFlight, W, H, failed, moving.gpu, moving.heap, slow.gpu, slow.heap, rest.gpu, rest.heap,
+                        moving.footprint, rest.footprint, stats().freesRefused, stats().refusedLeft);
+            return failed ? 1 : 0;
+        }
         DirectHostStats before{};
         Instructions began{};
         unsigned early = 0, handed = 0;
         double lateMs = 0, latestMs = 0;   // from the reader's turn to the ring having all of the picture's passes
-        const CGPoint home = moved.position;
         for (int f = 0; f < warm + frames; ++f) {
             @autoreleasepool {
                 if (f && f <= warm && f % 12 == 0 && !quiet()) {
@@ -258,14 +319,7 @@ int main(int argc, char** argv)
                     blocksBefore = blocks ? blocks() : 0;
                     began = instructions();
                 }
-                [CATransaction begin];
-                [CATransaction setDisableActions:YES];
-                if (weather)
-                    sky.contentsRect = CGRectMake(0, 0, 1, 1 - (f % 20) * 0.01);
-                else
-                    moved.position = CGPointMake(home.x + (f % 60) * 6, home.y + (f % 60) * 3);
-                [CATransaction commit];
-                [CATransaction flush];
+                animate(f);
                 shown.push_back(draw(chain[f % chain.size()]));
                 if (capture && f % 5 == 0) {
                     // A frame of its own surface, and the reader the moment the call returns.

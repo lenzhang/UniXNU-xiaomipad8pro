@@ -8,11 +8,13 @@ import sys
 INSTRUCTIONS = ["main_minsn", "worker_minsn"]
 PER_FRAME = ["kernel_calls", "submits", "waits", "allocs", "maps", "transient_mib", "cache_cleans", "peak_transient_mib"]
 SCRATCH_MIB, IDLE_MIB, LATE = 50, 4, 1.20
+STEADY = re.compile(r"_(cold|warm)$")    # the runs of a process that never stops drawing
 
 
 def numbers(line):
     row = {k: float(v) for k, v in re.findall(r"(\w+)=(-?[\d.]+)(?=\s|$)", line)}
-    row["cache_cleans"] = row["passes"] + row["flushes"]
+    if "passes" in row:
+        row["cache_cleans"] = row["passes"] + row["flushes"]
     return row
 
 
@@ -30,6 +32,12 @@ def read(path):
 
 
 def limits(scene, flight, old):
+    if STEADY.search(scene):
+        for name, more in [("motion", SCRATCH_MIB), ("slow", SCRATCH_MIB), ("rest", IDLE_MIB)]:
+            yield f"{name}_mib", old[f"{name}_mib"] + more
+            yield f"{name}_heap_mib", old[f"{name}_heap_mib"] + IDLE_MIB
+        yield "refused_left", 0    # BOs the kernel would not free while a job ran, and nobody asked again
+        return
     if flight != 2:    # those run side by side
         for name in INSTRUCTIONS:
             yield name, old[name] * 1.02
