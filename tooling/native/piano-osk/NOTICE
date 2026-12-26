@@ -17,8 +17,8 @@ keyboard at login"). Each file keeps its licence header.
                                       touch keyboard ends beside a physical keyboard
   piano-osk.m                         from erhai-osk.m: this tablet's cover driver, the
                                       user's own click-by-resting setting passed on,
-                                      the settle check at the login window, Pinyin and
-                                      the earlier watcher's marks
+                                      the settle check at the login window and the
+                                      earlier watcher's marks
 
 TouchFocus.h, TouchHands.h, TouchLayout.h, build.sh and the other tests are this
 project's. The look follows an iPad's keyboard as anyone sees it; no artwork, picture

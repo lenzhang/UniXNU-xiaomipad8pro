@@ -32,7 +32,7 @@ daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
 }
 daemon "$(cd .. && pwd)" "$out/daemon"
 # The stand-ins are all there is: the harness has none of the calls that would change this Mac.
-if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
+if nm -u "$out/daemon" | grep -E '_(TIS(Enable|Disable|Select|Deselect|Register|Create)|CFPreferences(Set|Copy|Get|App)|UAVirtual)|OBJC_CLASS_\$_NS(Workspace|RunningApplication)$'; then
   echo 'FAIL: the harness reaches the real system' >&2; exit 1
 fi
 "$out/daemon"
@@ -66,7 +66,9 @@ fault 'W-243, clicking by resting turned on with each switch' piano-osk.m 'gUa.s
 fault "the sister port's constant, the user's choice turned off" piano-osk.m 'gUa.setEnabled(on, dwellEnabled(), true, true)' 'gUa.setEnabled(on, false, true, true)'
 fault 'what the earlier watcher turned on is kept' piano-osk.m 'if (dwellEnabled()) {' 'if (false) {'
 fault 'taken back again at every login' piano-osk.m 'if (!ran) return;' 'if (!ran) {}'
-fault 'Pinyin added again at every login' piano-osk.m 'CFPreferencesSetAppValue(CFSTR("oskPinyinProvisioned"), kCFBooleanTrue, OWN_DOMAIN);' ''
+pinyin='for (id s in CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: @"com.apple.inputmethod.SCIM"}, true)))'
+fault 'Pinyin added to every account' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISEnableInputSource((__bridge TISInputSourceRef)s);"
+fault 'Pinyin taken from an account that has it' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISDisableInputSource((__bridge TISInputSourceRef)s);"
 fault 'nothing looks after the login window' piano-osk.m 'settle(left - 1);' ''
 fault 'the looks do not end' piano-osk.m 'settle(left - 1);' 'settle(left);'
 fault "another user's touch keyboard taken for this session's" piano-osk.m '&& strcmp(info->serial, user) == 0' '&& user[0]'

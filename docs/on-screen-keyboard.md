@@ -40,8 +40,8 @@ the application's process ends. At the login window it also looks at the switch 
 `universalaccessd` clears it there about 8 s after the start.
 
 **Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
-`UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and the input sources: its own, and
-Simplified Pinyin once for a new account. Apple's call also takes the user's setting for clicking by resting the pointer
+`UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and its own input source. It
+adds none of the system's and removes none: Pinyin is there where the user has added it in System Settings, Keyboard. Apple's call also takes the user's setting for clicking by resting the pointer
 (`dwellEnabled`) and gets the value that is there. The watcher before this one passed 1 each time; where its marks are in
 `com.unixnu.piano`, that is set back to off once and the marks go. The earlier settings `oskAutoToggle`, `oskFloatingButton` and
 `oskLegacyRestart`, the round button and the setup script are gone. To do without the keyboard, switch the task off

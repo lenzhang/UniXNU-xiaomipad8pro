@@ -101,6 +101,7 @@ static OSStatus selectSource(TISInputSourceRef s) {
     assert(sourceProperty(s, kTISPropertyInputSourceIsEnabled) == kCFBooleanTrue);
     return setSource(s, kTISPropertyInputSourceIsSelected, true);
 }
+__unused static OSStatus disableSource(TISInputSourceRef s) { return setSource(s, kTISPropertyInputSourceIsEnabled, false); }
 static OSStatus deselectSource(TISInputSourceRef s) { return setSource(s, kTISPropertyInputSourceIsSelected, false); }
 static void addSource(NSString *identifier) { sources[identifier] = [@{@"id": identifier} mutableCopy]; }
 static OSStatus registerSource(CFURLRef url) {
@@ -237,6 +238,7 @@ static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t
 #define TISGetInputSourceProperty sourceProperty
 #define TISEnableInputSource enableSourceOnly
 #define TISEnableInputSourceWithOptions enableSourceWithOptions
+#define TISDisableInputSource disableSource
 #define TISSelectInputSource selectSource
 #define TISDeselectInputSource deselectSource
 #define TISRegisterInputSource registerSource
@@ -322,17 +324,16 @@ static void begin(uid_t uid) {
     drainHidMatched(0, false);
     readLocked();
     takeBackWatcher();
-    if (!atLoginWindow()) addPinyinOnce();
     gRunning = true;
     reconcile("startup");
     if (atLoginWindow()) settle(15);
     pump(0.1);
 }
 
-// The switch of the system's keyboard, our own marks and the input sources: whatever else is written is somebody else's.
+// The switch of the system's keyboard, our own marks and our own input source: whatever else is written is somebody else's.
 static void onlyOurs(void) {
     for (NSString *write in writes)
-        if (![write isEqual:@UA "virtualKeyboardOnOff"] && ![write hasPrefix:@OWN "osk"] && ![write hasPrefix:@"input source " PINYIN] &&
+        if (![write isEqual:@UA "virtualKeyboardOnOff"] && ![write hasPrefix:@OWN "osk"] &&
             ![write isEqual:@"input source " TOUCH_KEYBOARD_ID]) {
             fprintf(stderr, "%s: an unrelated setting was written: %s\n", world.name.UTF8String, write.UTF8String);
             exit(1);
@@ -359,7 +360,6 @@ static void testDesktop(bool dwell) {
     if (dwell) prefs[@UA "dwellEnabled"] = @YES;
     begin(501);
     assert(touchKeyboard() && !systemKeyboard() && world.opened == 1);
-    assert([sources[@PINYIN ".ITABC"][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue]);
 
     setCover(true), pump(0.15);
     assert(!selected() && !running.count && gTouchKeyboard == OSK_TOUCH_ABSENT && !systemKeyboard());
@@ -399,16 +399,29 @@ static void testDesktop(bool dwell) {
     uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
     assert(systemKeyboard());
 
-    // The next login: Pinyin was removed by the user and stays so; one application, no switch.
+    // The next login: one application, no switch.
     endSession();
     prefs[@UA "virtualKeyboardOnOff"] = @NO;
-    addSource(@PINYIN), addSource(@PINYIN ".ITABC");
     const int calls = world.panelCalls;
     begin(501);
     assert(touchKeyboard() && world.panelCalls == calls);
-    assert(![sources[@PINYIN][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue]);
     assert([prefs[@UA "dwellEnabled"] boolValue] == dwell);
     onlyOurs();
+}
+
+// The input sources are the user's: Pinyin is neither added to an account without it nor taken from one that has it.
+static void testInputSources(void) {
+    for (int has = 0; has <= 1; ++has) {
+        fresh(has ? @"an account with Pinyin" : @"a new account, without Pinyin");
+        NSString *const pinyin[] = {@PINYIN, @PINYIN ".ITABC"};
+        for (int i = 0; i < 2; ++i) sources[pinyin[i]][(__bridge id)kTISPropertyInputSourceIsEnabled] = @(has);
+        begin(501);
+        setCover(true), pump(0.15), setCover(false), pump(0.1);
+        assert(touchKeyboard());
+        for (int i = 0; i < 2; ++i) assert([sources[pinyin[i]][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue] == has);
+        assert(!prefs[@OWN "oskPinyinProvisioned"]);
+        onlyOurs();
+    }
 }
 
 static void testLoginWindow(bool cover) {
@@ -519,6 +532,7 @@ int main(void) {
         assert(loadUaBackend());
         testDesktop(false);
         testDesktop(true);
+        testInputSources();
         testLoginWindow(false);
         testLoginWindow(true);
         testFailures();

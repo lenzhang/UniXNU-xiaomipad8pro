@@ -11,7 +11,7 @@
 //   - The screen locking and unlocking
 //   - At the login window alone, for its first 30 s, a look every 2 s (settle)
 //
-// It writes the system keyboard's own switch and the input sources, and no other setting; it holds no power assertion.
+// It writes the system keyboard's own switch and its own input source, and no other setting; it holds no power assertion.
 //
 // Diagnostics:
 //   piano-osk --probe | --stderr
@@ -426,27 +426,6 @@ static void takeBackWatcher(void) {
     CFPreferencesAppSynchronize(OWN_DOMAIN);
 }
 
-static bool enableSource(CFStringRef identifier) {
-    NSDictionary *which = @{(__bridge id)kTISPropertyInputSourceID: (__bridge id)identifier};
-    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)which, true));
-    TISInputSourceRef source = (__bridge TISInputSourceRef)sources.firstObject;
-    return source && (TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) == kCFBooleanTrue ||
-                      TISEnableInputSource(source) == noErr);
-}
-
-// A new account has Simplified Pinyin beside its keyboard layout, which stays selected; once, so that a user can remove it. Here
-// and not in a task of its own: two processes would write the list of input sources at the same time. The input method comes first,
-// then its mode.
-static void addPinyinOnce(void) {
-    if (CFPreferencesGetAppBooleanValue(CFSTR("oskPinyinProvisioned"), OWN_DOMAIN, NULL)) return;
-    if (!enableSource(CFSTR("com.apple.inputmethod.SCIM")) || !enableSource(CFSTR("com.apple.inputmethod.SCIM.ITABC"))) {
-        note("Simplified Pinyin is not available");
-        return;
-    }
-    CFPreferencesSetAppValue(CFSTR("oskPinyinProvisioned"), kCFBooleanTrue, OWN_DOMAIN);
-    CFPreferencesAppSynchronize(OWN_DOMAIN);
-}
-
 static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
     (void)ctx;
     (void)service;
@@ -680,7 +659,6 @@ int main(int argc, char **argv) {
         readLocked();
 
         takeBackWatcher();
-        if (!atLoginWindow()) addPinyinOnce();
         gRunning = true;
         note("started (session=%s cover=%d ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
              atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
