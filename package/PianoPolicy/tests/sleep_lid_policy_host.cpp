@@ -351,11 +351,15 @@ void preSleepLevelsAndStaleSamples()
   assert(model.requestSleep(37));
   ackCpus(model, 38);
   assert(!model.lidWakeArmed());
-  confirm(model, 39, kClosed);
-  confirm(model, 50, kOpen);
-  assert(model.phase() == Phase::asleep);  // Lid was open at entry and cannot become a wake source mid-cycle.
-  poll(model, 62, kOpen, true, true);
-  checkRestored(model, Outcome::powerButton);
+  confirm(model, 39, kOpen);
+  assert(model.phase() == Phase::asleep && !model.lidWakeArmed());  // Open at entry and never closed: no wake.
+  poll(model, 50, kClosed);
+  confirm(model, 51, kOpen);
+  assert(model.phase() == Phase::asleep && !model.lidWakeArmed());  // Not a confirmed close.
+  confirm(model, 62, kClosed);
+  assert(model.phase() == Phase::asleep && model.lidWakeArmed());  // Put away after it fell asleep (k27 0184).
+  confirm(model, 73, kOpen);
+  checkRestored(model, Outcome::lidOpen);
 }
 
 void timerLimits()

@@ -149,9 +149,7 @@ test_wake(void)
 	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == 0, "volume-down not armed");
 	piano_pm_wake_arm(&b, PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(piano_pm_wake_check(&b, true, 0x40, 0, 0, false, 0) == PIANO_PM_WAKE_VOLUME_DOWN, "volume-down");
-	/* the cover: armed only when closed at entry (hall low), wakes after two open readings */
-	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, true, 1, true, 0, false, 0);
-	CHECK(!(b.src & PIANO_SRC_LID), "cover open at entry: no cover wake");
+	/* the cover closed at entry (hall low): wakes after two open readings (the rest: test_cover) */
 	piano_pm_wake_arm(&b, PIANO_SRC_LID, true, true, 0, true, 0, true, 0, false, 0);
 	CHECK(b.src & PIANO_SRC_LID, "cover closed at entry: armed");
 	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "one open reading");
@@ -163,14 +161,14 @@ test_wake(void)
 	/* the keyboard's status line: cover open, raw status armed by its owner */
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS | 0x8, false, 0);
 	CHECK(b.src & PIANO_SRC_KEYBOARD, "keyboard armed");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "no edge");
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "a latched rising edge");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 0, false, 0) == 0, "no edge");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "a latched rising edge");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 0, true, PIANO_TLMM_RAW_STATUS, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "cover closed: no keyboard wake");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_KEYBOARD), "no raw status configured: no keyboard wake");
 	piano_pm_wake_arm(&b, PIANO_SRC_KEYBOARD, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
-	CHECK(piano_pm_wake_check(&b, true, 0, 0, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "an edge between arm and freeze wakes");
+	CHECK(piano_pm_wake_check(&b, true, 0, 1, 1, false, 0) == PIANO_PM_WAKE_KEYBOARD, "an edge between arm and freeze wakes");
 	/* USB-C: any change of the attach bit */
 	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, true, 0x01);
 	CHECK(b.src & PIANO_SRC_USB, "usb armed");
@@ -179,6 +177,163 @@ test_wake(void)
 	CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, true, 0x00) == PIANO_PM_WAKE_USB, "detached");
 	piano_pm_wake_arm(&b, PIANO_SRC_USB, true, true, 0, true, 1, true, 0, false, 0);
 	CHECK(!(b.src & PIANO_SRC_USB), "no Type-C reading: not armed");
+}
+
+/* k27 0184: the cover as a wake source when it closes after the suspend began, and the keyboard under it. A sequence has one
+ * character per poll: 'o' the hall line reads open, 'c' closed, 'x' no reading, 'O' 'C' 'X' the same with an edge latched on the
+ * keyboard's line in this poll. The latch keeps an edge, as gpio95's INTR_STATUS does: once set it reads set at every later poll. */
+#define COVER_KEYS (PIANO_SRC_POWER | PIANO_SRC_LID | PIANO_SRC_KEYBOARD)   /* the installed mask, 19 */
+
+static uint32_t
+hall_of(char c)
+{
+	return c == 'x' || c == 'X' ? PIANO_TLMM_NO_READING : c == 'o' || c == 'O';
+}
+
+/* The poll that wakes, from 1 (0: none in the sequence), and its reason. */
+static int
+cover_run(uint32_t wanted, bool hall_ok, char entry, const char *polls, int *reason)
+{
+	struct piano_pm_wake b;
+	uint32_t latch = 0;
+	*reason = 0;
+	piano_pm_wake_arm(&b, wanted, true, true, 0, hall_ok, hall_of(entry), true, PIANO_TLMM_RAW_STATUS, false, 0);
+	for (int i = 0; polls[i] != 0; i++) {
+		latch |= polls[i] == 'O' || polls[i] == 'C' || polls[i] == 'X';
+		*reason = piano_pm_wake_check(&b, true, 0, hall_of(polls[i]), latch, false, 0);
+		if (*reason != 0) {
+			return i + 1;
+		}
+	}
+	return 0;
+}
+
+static void
+test_cover(void)
+{
+	static const struct {
+		const char *what;
+		char entry;
+		const char *polls;
+		int at, reason;
+	} cases[] = {
+		{ "closed after the entry, then opened: wake", 'o', "ooooccccccccccccoo", 18, PIANO_PM_WAKE_LID },
+		{ "closed at the first poll", 'o', "ccccccccccoo", 12, PIANO_PM_WAKE_LID },
+		{ "open at entry and never closed: no wake", 'o', "oooooooooooooooooooooooooooooo", 0, 0 },
+		{ "closed at entry, then opened: as before", 'c', "cccoo", 5, PIANO_PM_WAKE_LID },
+		{ "closed at entry, opened at once: as before", 'c', "oo", 2, PIANO_PM_WAKE_LID },
+		{ "closed at entry and it stays closed", 'c', "cccccccccccccccccccc", 0, 0 },
+		{ "closed at entry, a bounce of one open reading", 'c', "ccoccoccoc", 0, 0 },
+		{ "closed in the sleep, a bounce of one open reading", 'o', "occcccccccccoccocc", 0, 0 },
+		{ "a bounce, then a real opening", 'o', "cccccccccccoccoo", 16, PIANO_PM_WAKE_LID },
+		{ "one closed reading is no closed cover", 'o', "oocoooooo", 0, 0 },
+		{ "a magnet that passes by: 9 closed readings", 'o', "occcccccccooooo", 0, 0 },
+		{ "10 closed readings are a closed cover", 'o', "occcccccccccoo", 14, PIANO_PM_WAKE_LID },
+		{ "a cover that wavers while it closes", 'o', "ocoocccoocoooccccoooccccccoo", 0, 0 },
+		{ "... and has closed in the end", 'o', "ocoocccoocccccccccccccoo", 24, PIANO_PM_WAKE_LID },
+		/* the keyboard under it */
+		{ "a key with the cover open", 'o', "ooOoo", 3, PIANO_PM_WAKE_KEYBOARD },
+		{ "a key pressed under the cover closed in the sleep", 'o', "oocCcccccccccccccccc", 0, 0 },
+		{ "the edge in the very poll that finds it closed", 'o', "ooCccccccccccccccccc", 0, 0 },
+		{ "the latched key does not wake through a bounce", 'o', "ooccccccccccCccoccc", 0, 0 },
+		{ "nor through a bounce before the cover has settled", 'o', "oocCoccccc", 0, 0 },
+		{ "the opening does, as the cover", 'o', "ooccccccccccCccoo", 17, PIANO_PM_WAKE_LID },
+		{ "closed at entry: no key wakes", 'c', "cCccccccoc", 0, 0 },
+		/* no reading */
+		{ "no reading at entry: no cover, no key", 'x', "cccccccccccccooOoo", 0, 0 },
+		{ "no reading is neither open nor closed", 'o', "xxxxxxxxxxxxxxxxoooo", 0, 0 },
+		{ "no reading breaks the row of open ones", 'c', "oxoxox", 0, 0 },
+		{ "no reading breaks the row of closed ones", 'o', "cccccxcccccoooo", 0, 0 },
+		{ "it does not undo a closed cover", 'o', "ccccccccccxxoo", 14, PIANO_PM_WAKE_LID },
+		{ "closed at entry, the line unreadable since", 'c', "xxxxxxxxxxxxxxxxxxxx", 0, 0 },
+		{ "no reading: no key", 'o', "ooXoooo", 0, 0 },
+	};
+	int reason;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+		const int at = cover_run(COVER_KEYS, true, cases[i].entry, cases[i].polls, &reason);
+		CHECK(at == cases[i].at && reason == cases[i].reason, "%s (%c %s): poll %d reason %d, not %d %d", cases[i].what, cases[i].entry,
+		    cases[i].polls, at, reason, cases[i].at, cases[i].reason);
+	}
+	/* the hall page not mapped: neither source, whatever the readings */
+	CHECK(cover_run(COVER_KEYS, false, 'c', "ccccccccccccooOoo", &reason) == 0, "no hall page: no cover, no key");
+	/* one source without the other in the mask */
+	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "occcccccccccccoooOoo", &reason) == 0, "keyboard alone: the closed cover ends it");
+	CHECK(cover_run(PIANO_SRC_KEYBOARD, true, 'o', "ooO", &reason) == 3 && reason == PIANO_PM_WAKE_KEYBOARD, "keyboard alone, open");
+	CHECK(cover_run(PIANO_SRC_LID, true, 'o', "oOoccccccccccCoo", &reason) == 16 && reason == PIANO_PM_WAKE_LID, "cover alone");
+	CHECK(cover_run(PIANO_SRC_POWER, true, 'o', "occcccccccccccoooOoo", &reason) == 0, "neither in the mask");
+	/* the power key wakes in every state of the cover, before it */
+	struct piano_pm_wake b;
+	piano_pm_wake_arm(&b, COVER_KEYS, true, true, 0, true, 1, true, PIANO_TLMM_RAW_STATUS, false, 0);
+	for (int i = 0; i < 12; i++) {
+		CHECK(piano_pm_wake_check(&b, true, 0, 0, 0, false, 0) == 0, "closing, poll %d", i);
+	}
+	CHECK(piano_pm_wake_check(&b, true, PIANO_PON_KPDPWR, 0, 0, false, 0) == PIANO_PM_WAKE_POWER_KEY, "the power key under the cover");
+}
+
+/* The rules said once more, from the whole history and without state: does poll i (from 0) wake, and by what? */
+static int
+cover_reference(char entry, const char *p, int i)
+{
+	if (entry == 'x') {
+		return 0;
+	}
+	bool closed = entry == 'c', open_since_entry = entry == 'o', key = false;
+	int run = 0;
+	for (int k = 0; k <= i; k++) {
+		run = hall_of(p[k]) == 0 ? run + 1 : 0;
+		closed = closed || run == 10;
+		open_since_entry = open_since_entry && hall_of(p[k]) == 1;
+		key = key || (p[k] < 'a');
+	}
+	if (closed && i > 0 && hall_of(p[i]) == 1 && hall_of(p[i - 1]) == 1) {
+		return PIANO_PM_WAKE_LID;
+	}
+	return open_since_entry && key ? PIANO_PM_WAKE_KEYBOARD : 0;
+}
+
+static void
+test_cover_random(void)
+{
+	enum { SEQUENCES = 10000, POLLS = 80 };
+	uint32_t seed = 0x1842026;
+	unsigned lid = 0, lid_closed_later = 0, keyboard = 0, asleep = 0;
+	for (int n = 0; n < SEQUENCES; n++) {
+		char p[POLLS + 1];
+#define RND(m) ((seed = seed * 1664525u + 1013904223u) >> 8) % (m)
+		const uint32_t e = RND(20);
+		const char entry = e == 0 ? 'x' : e < 13 ? 'o' : 'c';
+		/* runs of one reading, short and long, so that rows of 1, 2, 9 and 10 all happen */
+		char now = entry == 'c' ? 'c' : 'o';
+		uint32_t left = RND(25);
+		for (int i = 0; i < POLLS; i++) {
+			if (left-- == 0) {
+				const uint32_t kind = RND(12);
+				now = kind == 0 ? 'x' : now == 'c' ? 'o' : 'c';
+				const uint32_t length = RND(4);
+				left = length == 0 ? 0 : length == 1 ? RND(3) : 7 + RND(8);
+			}
+			const uint32_t key = RND(60);
+			p[i] = (char)(key == 0 ? now - ('a' - 'A') : now);
+		}
+		p[POLLS] = 0;
+#undef RND
+		int want_at = 0, want = 0, reason;
+		for (int i = 0; i < POLLS && want == 0; i++) {
+			want = cover_reference(entry, p, i);
+			want_at = want != 0 ? i + 1 : 0;
+		}
+		const int at = cover_run(COVER_KEYS, true, entry, p, &reason);
+		CHECK(at == want_at && reason == want, "random %d (%c %s): poll %d reason %d, reference %d %d", n, entry, p, at, reason, want_at,
+		    want);
+		lid += want == PIANO_PM_WAKE_LID;
+		lid_closed_later += want == PIANO_PM_WAKE_LID && entry == 'o';
+		keyboard += want == PIANO_PM_WAKE_KEYBOARD;
+		asleep += want == 0;
+	}
+	CHECK(lid_closed_later > 500 && lid > lid_closed_later && keyboard > 500 && asleep > 500, "every outcome is in the random sequences: "
+	    "cover %u (closed after the entry %u), keyboard %u, none %u", lid, lid_closed_later, keyboard, asleep);
+	printf("cover: %d random sequences as the reference: cover %u (closed after the entry %u), keyboard %u, none %u\n", SEQUENCES, lid,
+	    lid_closed_later, keyboard, asleep);
 }
 
 static void
@@ -492,6 +647,8 @@ main(void)
 	test_domains();
 	test_verdicts();
 	test_wake();
+	test_cover();
+	test_cover_random();
 	test_typec_and_calendar();
 	test_stray_irq();
 	if (failures) {

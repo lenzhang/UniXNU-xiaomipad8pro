@@ -129,7 +129,7 @@ struct Coordinator {
     } else {
       piano_pm_wake_arm(&wake_, args.wake, true, sample.ponValid, sample.pon, true, sample.hall,
                         true, sample.keyboardCfg, true, sample.usb);
-      if (!(wake_.src & PIANO_SRC_LID)) piano_cancel_lid_opened(&cancelWindow);
+      if (!wake_.cover_closed) piano_cancel_lid_opened(&cancelWindow);
     }
     return true;
   }
@@ -402,7 +402,7 @@ void nominalCycles(std::mt19937 &random)
     for (unsigned i = 0; i < 64; ++i) {
       Cycle cycle(sleep, random);
       cycle.startWfi();
-      assert(sleep.armedSources() == (PIANO_SRC_POWER | PIANO_SRC_KEYBOARD));
+      assert(sleep.armedSources() == (PIANO_SRC_POWER | PIANO_SRC_LID | PIANO_SRC_KEYBOARD));
       assert(!sleep.poll(cycle.id - 1, Cycle::wfiAt + kPollInterval, {.keyboard = 1}));
       assert(!sleep.poll(cycle.id, Cycle::wfiAt + kPollInterval - 1, {.keyboard = 1}));
       cycle.waitForTimer(seconds, {.pon = PIANO_PON_RESIN, .usb = 1});
@@ -440,8 +440,19 @@ void wakeSources(std::mt19937 &random)
   }
   {
     Cycle cycle(sleep, random);
+    cycle.startWfi();  // Put away after it fell asleep (k27 0184): closed for 10 polls, a key pressed under the cover.
+    for (int i = 0; i < PIANO_COVER_CLOSED_READS; ++i) {
+      assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.hall = 0, .keyboard = i > 3}));
+    }
+    assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.keyboard = 1}));
+    assert(sleep.reason == none && sleep.armedSources() == (PIANO_SRC_POWER | PIANO_SRC_LID));
+    assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.keyboard = 1}));
+    cycle.resume(PIANO_PM_WAKE_LID, true);
+  }
+  {
+    Cycle cycle(sleep, random);
     cycle.startWfi({.keyboardCfg = 0, .ponValid = false});
-    assert(sleep.armedSources() == PIANO_SRC_POWER && sleep.reason == none);
+    assert(sleep.armedSources() == (PIANO_SRC_POWER | PIANO_SRC_LID) && sleep.reason == none);
     assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.pon = PIANO_PON_KPDPWR, .keyboard = 1}));
     assert(sleep.reason == none);  // First good PON reading only primes. GPIO95 was disarmed for this attempt.
     assert(sleep.poll(cycle.id, sleep.pollDue.value(), {}));  // Release the key.
@@ -806,7 +817,7 @@ void bootPolicy(std::mt19937 &random)
     assert(sleep.cancel("PianoAudio") == PIANO_CANCEL_OFF);
     cycle.startWfi();
     if (mask == UINT32_MAX) {
-      assert(sleep.armedSources() == (kKnownSources & ~PIANO_SRC_LID));
+      assert(sleep.armedSources() == kKnownSources);
       assert(sleep.poll(cycle.id, sleep.pollDue.value(), {.usb = 1}));
       cycle.resume(PIANO_PM_WAKE_USB, true);
     } else {

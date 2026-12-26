@@ -10,6 +10,7 @@
 # of the gate, the flush on a model of DRV2's registers, ss3 only after a flush, both sets disarmed after the wake) the same way.
 # k27 0088 (piano_sleep_sched_policy.h: macOS's scheduled wakes as the suspend's timer, their kinds, the stale / used-up rules,
 # the battery check, 0062 / 0082's timer unchanged when first or alone) the same way;
+# k27 0184 changes 0061's header: the cover wakes also when it closed after the suspend began, and ends the keyboard as a source.
 # k27 0140 (piano_cpuidle_gate_policy.h: piano-cpuidle's PSCI states only after the secondary CPUs' bring-up: level 0 until two
 # checks 1 s apart found every CPU up, or 30 s; a sysctl-set level stays) the same way, and a check of the patch's kernel code.
 # k27 0087 changes the rpmh header (the wake set's commands ask for a response).
@@ -35,6 +36,7 @@ for pair in 0061,0062:piano_pm_policy.h 0064:piano_s2idle_policy.h 0082:piano_sl
     0088:piano_sleep_sched_policy.h 0140:piano_cpuidle_gate_policy.h 0150,0162:piano_cpuidle_wake_policy.h; do
   patches=()
   for n in $(echo "${pair%%:*}" | tr , ' '); do patches+=("$D"/patches/k27/"$n"-*.patch); done
+  if [ "${pair#*:}" = piano_pm_policy.h ]; then patches+=("$D"/patches/k27/0184-*.patch); fi   # on top of 0061 and 0062
   python3 "$D/tooling/k27/check-policy-header.py" "osfmk/arm64/${pair#*:}" "$S/${pair#*:}" "${patches[@]}"
 done
 # 0140's kernel code: the level in force starts at the gate's initial level (not the boot argument's), the gate is armed from init,

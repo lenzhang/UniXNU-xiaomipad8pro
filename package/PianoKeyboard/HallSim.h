@@ -5,8 +5,8 @@
 // see a cover closing or opening exactly as from gpio80); real samples are ignored (still logged with hall tracing). A system wake
 // gives the cover back to the sensor: the kernel's cover-open wake reads the real gpio80, so a simulated close never wakes, and a
 // close left set would put the system straight back to sleep after a timer or power key wake.
-// What only a physical close adds: the magnet, gpio80's level and edge latch, and the kernel's cover-open wake (k27 0062, armed only
-// when gpio80 reads closed at the suspend's entry).
+// What only a physical close adds: the magnet, gpio80's level and edge latch, and the kernel's cover-open wake (k27 0062,
+// 0184: gpio80 read closed, at the suspend's entry or for 1 s since, then open).
 // Portable (no kernel headers): PianoKeyboard.cpp's pollHall uses step(), tests/keyboard_host.cpp drives it.
 #ifndef PIANO_KEYBOARD_HALL_SIM_H
 #define PIANO_KEYBOARD_HALL_SIM_H

@@ -65,6 +65,8 @@ class PolicyChecks(unittest.TestCase):
             for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088', '0140', '0150', '0162'):
                 patch, = PATCHES.glob(f'{prefix}-*.patch')
                 shutil.copyfile(patch, patches / patch.name)
+            patch, = PATCHES.glob('0184-*.patch')  # changes 0061's header too
+            shutil.copyfile(patch, patches / patch.name)
             compiler = root / 'stub-cc'
             compiler.write_text('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\n'
                                 'printf "#!/bin/sh\\nexit 0\\n" > "$2"\nchmod +x "$2"\n')

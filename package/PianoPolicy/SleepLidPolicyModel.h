@@ -97,6 +97,7 @@ class SleepLidPolicyModel {
     const bool closed = clamshellClosed();
     const bool justClosed = closed && previous != Lid::closed;
     if (justClosed) ++lockRequests_;
+    if (phase_ == Phase::asleep && justClosed) armLidWake();  // k27 0184: closed during the sleep, its opening wakes too
 
     if (phase_ == Phase::freezing && lidInitiated_ && !closed) {
       restore(Outcome::lidChanged);
@@ -204,13 +205,18 @@ class SleepLidPolicyModel {
 
   void enterSleep()
   {
-    lidWakeArmed_ = config_.lidArmed && (config_.wakeMask & kWakeLid) && clamshellClosed();
+    armLidWake();
     // Confirm open with samples from this sleep interval. The current power-button level is its baseline.
     candidate_ = lid_;
     candidateSinceMs_ = nowMs_;
     unstable_ = false;
     sleepStartMs_ = nowMs_;
     phase_ = Phase::asleep;
+  }
+
+  void armLidWake()
+  {
+    lidWakeArmed_ = config_.lidArmed && (config_.wakeMask & kWakeLid) && clamshellClosed();
   }
 
   void restore(Outcome outcome)
