@@ -1088,6 +1088,16 @@ int main() {
   vtwire::ImageDescription d;d.codec=vtwire::cc("avc1");d.width=320;d.height=240;d.extensions=ext;d.extensionsSize=46;
   CHECK(vtcontract::format(d));d.width=321;CHECK(!vtcontract::format(d));d.width=320;ext[9]=100;CHECK(vtcontract::format(d));
   ext[9]=66;
+  {
+    std::vector<uint8_t> metadata(ext,ext+sizeof ext);
+    for (unsigned i=0; i<160; ++i) {
+      const auto start=metadata.size(); metadata.resize(start+8);
+      vtwire::put32(metadata.data()+start,8); vtwire::put32(metadata.data()+start+4,vtwire::cc("free"));
+    }
+    auto extended=d; extended.extensions=metadata.data(); extended.extensionsSize=uint32_t(metadata.size());
+    CHECK(vtcontract::format(extended));
+    --extended.extensionsSize; CHECK(!vtcontract::format(extended));
+  }
   // QuickTime's zero-u32 is legal only at an extension boundary and at EOF.
   std::vector<uint8_t> extensions(ext,ext+sizeof ext);extensions.resize(50);
   d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());
@@ -1127,6 +1137,16 @@ int main() {
   uint8_t wire[256]={},uuid[16]={};vtwire::Writer msg(wire,sizeof wire);msg.header(vtwire::cc("dfrm"),vtwire::FlagRequest,uuid,1);msg.s64(vtwire::cc(",frm"),0);
   CHECK(vtcontract::message(wire,msg.size()));msg.s64(vtwire::cc(",frm"),1);CHECK(!vtcontract::message(wire,msg.size()));
   CHECK(!vtcontract::message(wire,msg.size()-1));
+  {
+    uint8_t many[4096]; vtwire::Writer fields(many,sizeof many);
+    fields.header(vtwire::cc("dfrm"),vtwire::FlagRequest,uuid,1);
+    fields.s64(vtwire::cc(",frm"),1);
+    for (unsigned i=0; i<150; ++i) fields.s64(0x78595000+i, i);
+    CHECK(fields.ok() && vtcontract::message(many,fields.size()));
+    CHECK(!vtcontract::message(many,fields.size()-1));
+    fields.s64(vtwire::cc(",frm"),2);
+    CHECK(fields.ok() && !vtcontract::message(many,fields.size()));
+  }
   // The decoded PV envelope: ,frm=s64, ,dfl=u32, ,sbf=sbf containing
   // sbuf with sibling timing/format metadata and raw sdat. Never an HFI ring.
   std::vector<uint8_t> frame(1024);vtwire::Writer fh(frame.data(),uint32_t(frame.size()));

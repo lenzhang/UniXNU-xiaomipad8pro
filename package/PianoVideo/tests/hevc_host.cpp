@@ -266,7 +266,13 @@ static void unit() {
   Bytes excessive(h::MaxAu + 1); assert(!c::accessUnit(excessive.data(), excessive.size(), cfg));
   Bytes many;
   for (unsigned i = 0; i < 64; ++i) append(many, Bytes{78, 1, 5, 1, 0, 0x80});
-  append(many, f.slice()); assert(!c::accessUnit(many.data(), many.size(), cfg));
+  append(many, f.slice());
+  assert(c::accessUnit(many.data(), many.size(), cfg));
+  Bytes prefixed(many.size() + cfg.parameterBytes());
+  assert(c::normalize(many.data(), many.size(), prefixed.data(), prefixed.size(), cfg, true) == prefixed.size());
+  assert(c::normalized(prefixed.data(), prefixed.size(), cfg));
+  assert(!c::accessUnit(many.data(), many.size() - 1, cfg));
+  assert(!c::normalize(many.data(), many.size(), prefixed.data(), prefixed.size() - 1, cfg, true));
   // Mutations cover every bit of independently constructed parameter/slice
   // syntax. Accepted variants must still satisfy the allocation and complete
   // normalization contract; ASan/UBSan watch every rejected parse as well.

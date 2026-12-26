@@ -93,8 +93,7 @@ inline uint32_t completionInfo(uint32_t flags,bool image,int error) {return (fla
 inline bool atoms(const uint8_t *p, uint32_t n) {
   const uint8_t *at = p, *end = p + n;
   vtwire::Atom a;
-  unsigned count = 0;
-  while (at != end) if (++count > 128 || !vtwire::next(at, end, a)) return false;
+  while (at != end) if (!vtwire::next(at, end, a)) return false;
   return true;
 }
 inline bool unique(const uint8_t *p, uint32_t n, uint32_t type, vtwire::Atom &result) {
@@ -111,13 +110,26 @@ inline bool unique(const uint8_t *p, uint32_t n, uint32_t type, vtwire::Atom &re
 inline bool message(const uint8_t *p, uint32_t n) {
   if (!p || n < vtwire::HeaderBytes || n > kMaxMessageBytes || !atoms(p, n)) return false;
   const uint8_t *at = p + vtwire::HeaderBytes, *end = p + n;
+  // Each atom consumes at least eight bytes. Track the parameters with
+  // transport or session semantics in fixed space, so optional metadata
+  // can grow to the message limit without a quadratic duplicate scan.
+  using vtwire::cc;
+  constexpr uint32_t keys[] = {
+    cc(",can"), cc(",cid"), cc(",cod"), cc(",dca"), cc(",dec"), cc(",dfl"), cc(",dur"),
+    cc(",efl"), cc(",enc"), cc(",err"), cc(",fds"), cc(",fop"), cc(",fpr"), cc(",frm"),
+    cc(",gin"), cc(",hin"), cc(",inf"), cc(",key"), cc(",pat"), cc(",pba"), cc(",pro"),
+    cc(",pts"), cc(",sbf"), cc(",sup"), cc(",uui"), cc(",val"), cc(",vdi"), cc(",ver")
+  };
+  bool seen[sizeof(keys)/sizeof(keys[0])] = {};
   vtwire::Atom a;
   while (vtwire::next(at, end, a)) {
-    if (a.type != vtwire::cc("para") || a.size < 8) return false;
-    const uint8_t *q = p + vtwire::HeaderBytes;
-    vtwire::Atom b;
-    while (q < at - a.size - 8 && vtwire::next(q, end, b))
-      if (vtwire::be32(b.body) == vtwire::be32(a.body)) return false;
+    if (a.type != cc("para") || a.size < 8) return false;
+    const uint32_t key = vtwire::be32(a.body);
+    for (unsigned i = 0; i < sizeof(seen)/sizeof(seen[0]); ++i) if (key == keys[i]) {
+      if (seen[i]) return false;
+      seen[i] = true;
+      break;
+    }
   }
   return true;
 }
@@ -581,10 +593,9 @@ inline bool imageExtensions(const uint8_t *p, uint32_t n, uint32_t &atomBytes, b
   if (!p) return false;
   const uint8_t *at = p, *end = p + n;
   vtwire::Atom a;
-  unsigned count = 0;
   while (at != end) {
     if (end - at == 4 && !vtwire::be32(at)) { terminalZero = true; atomBytes = n - 4; return true; }
-    if (++count > 128 || !vtwire::next(at, end, a)) return false;
+    if (!vtwire::next(at, end, a)) return false;
   }
   atomBytes = n;
   return true;

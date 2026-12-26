@@ -479,9 +479,9 @@ inline bool walk(const uint8_t *p, uint32_t n, const Config &c, bool annexB, Pic
   // Reserve the initial sets against the session AU limit. A small
   // output-only buffer can still hold an unprefixed access unit.
   if (!annexB && cap >= c.parameterBytes() && n > cap - c.parameterBytes()) return false;
-  uint32_t at = 0, count = 0, previous = 0; bool have = false, terminal = false; Picture first;
+  uint32_t at = 0, previous = 0; bool have = false, terminal = false; Picture first;
   while (at != n) {
-    if (n - at < 7 || ++count > (annexB ? 67u : 64u)) return false;
+    if (n - at < 7) return false;
     uint32_t length;
     if (annexB) {
       if (p[at] || p[at + 1] || p[at + 2] || p[at + 3] != 1) return false;
