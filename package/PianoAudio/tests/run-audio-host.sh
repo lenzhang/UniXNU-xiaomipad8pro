@@ -86,6 +86,7 @@ run_test timing_host
 run_test dsplink_host "$P/AudioDspLink.c" "$P/PianoGpr.c"
 run_test session_host "${session[@]}"
 run_test live_host "$P/AudioLive.c" "${live[@]}"
+run_test amp_loss_host "$P/AudioLive.c" "${live[@]}"
 run_test volfloor_host "$P/AudioLive.c" "${live[@]}"
 # These fixtures include AudioLive.c directly.
 run_test prime_host "${live[@]}"
