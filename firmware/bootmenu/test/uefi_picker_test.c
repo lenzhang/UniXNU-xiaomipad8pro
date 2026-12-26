@@ -3,6 +3,7 @@
 #include "uefi_picker_disk_detect.h"
 #include "uefi_picker_record.h"
 #include "pogo_uefi_kb.h"
+#include "piano_gh_wdt.h"
 
 #include <Guid/FileSystemInfo.h>
 #include <Guid/FileInfo.h>
@@ -28,7 +29,22 @@ struct scheduled_key {
 static const struct scheduled_key *keys;
 static size_t key_count, key_index;
 static uint64_t clock_ns;
-static unsigned stalls, stall_delay_ms;
+static unsigned stalls, stall_delay_ms, pings;
+static bool at_callback;
+static unsigned pointer_cases;
+
+static EFI_TPL enter_callback(EFI_TPL tpl)
+{
+    assert(!at_callback && tpl == TPL_CALLBACK);
+    at_callback = true;
+    return 4;
+}
+
+static void leave_callback(EFI_TPL tpl)
+{
+    assert(at_callback && tpl == 4);
+    at_callback = false;
+}
 static EFI_STATUS input_error, stall_error;
 
 EFI_GUID gEfiSimpleFileSystemProtocolGuid;
@@ -183,7 +199,7 @@ static EFI_STATUS read_key(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, EFI_INPUT_KEY 
 
 static EFI_STATUS stall(UINTN us)
 {
-    assert(us == 10000);
+    assert(us == 10000 && !at_callback && pings == stalls + 1);
     assert(++stalls < 1500);
     clock_ns += us * 1000 + (uint64_t)stall_delay_ms * MS;
     return stall_error;
@@ -203,19 +219,36 @@ static struct {
     EFI_ABSOLUTE_POINTER_MODE mode;
     const struct sample *samples;
     unsigned count, next, lookups, checks;
+    unsigned init_ms, unplug_ms, read_delay_ms;
+    bool unplug_on_release, axes_change;
+    EFI_STATUS check_error, read_error;
 } touch;
 
 static EFI_STATUS pointer_check(EFI_EVENT event)
 {
-    assert(event == &touch);
+    assert(!at_callback && event == &touch);
     ++touch.checks;
+    if (touch.check_error)
+        return touch.check_error;
+    if (touch.next && clock_ns == 100 * MS) {
+        if (touch.unplug_on_release)
+            touch.unplug_ms = 100;
+        if (touch.axes_change)
+            ++touch.mode.AbsoluteMaxX;
+    }
     return touch.next < touch.count && clock_ns >= touch.samples[touch.next].ms * (uint64_t)MS
         ? EFI_SUCCESS : EFI_NOT_READY;
 }
 
 static EFI_STATUS pointer_read(EFI_ABSOLUTE_POINTER_PROTOCOL *self, EFI_ABSOLUTE_POINTER_STATE *out)
 {
-    assert(self == &touch.protocol && touch.next < touch.count);
+    assert(!at_callback && self == &touch.protocol && touch.next < touch.count);
+    assert(!touch.unplug_ms || clock_ns < (uint64_t)touch.unplug_ms * MS);
+    if (touch.next) {
+        if (touch.read_error)
+            return touch.read_error;
+        clock_ns += (uint64_t)touch.read_delay_ms * MS;
+    }
     const struct sample *s = &touch.samples[touch.next++];
     assert(clock_ns >= (uint64_t)s->ms * MS);
     *out = (EFI_ABSOLUTE_POINTER_STATE){s->x, s->y, 0, s->buttons};
@@ -226,8 +259,10 @@ static EFI_STATUS pointer_locate(EFI_GUID *guid, void *registration, void **out)
 {
     static const EFI_GUID expected_guid = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
     assert(!registration && !memcmp(guid, &expected_guid, sizeof *guid));
-    ++touch.lookups;
-    if (!touch.samples)
+    assert(!at_callback);
+    if (++touch.lookups == 1)
+        clock_ns += (uint64_t)touch.init_ms * MS;
+    if (!touch.samples || (touch.unplug_ms && clock_ns >= (uint64_t)touch.unplug_ms * MS))
         return EFI_NOT_FOUND;
     *out = &touch.protocol;
     return EFI_SUCCESS;
@@ -236,8 +271,8 @@ static EFI_STATUS pointer_locate(EFI_GUID *guid, void *registration, void **out)
 static EFI_SIMPLE_TEXT_INPUT_PROTOCOL input = {read_key};
 static EFI_SYSTEM_TABLE system_table = {&input};
 static EFI_BOOT_SERVICES boot_services = {
-    .RaiseTPL = mock_raise_tpl,
-    .RestoreTPL = mock_restore_tpl,
+    .RaiseTPL = enter_callback,
+    .RestoreTPL = leave_callback,
     .Stall = stall,
     .LocateProtocol = pointer_locate,
     .CheckEvent = pointer_check,
@@ -266,7 +301,8 @@ static void setup(const struct scheduled_key *sequence, size_t count)
     key_count = count;
     key_index = 0;
     clock_ns = 0;
-    stalls = 0;
+    assert(!at_callback);
+    pings = stalls = 0;
     stall_delay_ms = 0;
     input_error = EFI_SUCCESS;
     stall_error = EFI_SUCCESS;
@@ -877,6 +913,272 @@ static void pointer_selection_test(void)
     assert(action == PICKER_BOOT_MACOS && clock_ns == 100 * MS && touch.next == 2);
 }
 
+static const struct sample mac_tap[] = {{20, 32, 109, 1}, {100, 32, 109, 0}};
+
+static void queue_tap(void)
+{
+    setup(NULL, 0);
+    touch.samples = mac_tap;
+    touch.count = 2;
+}
+
+static void expect_pick(unsigned timeout, enum picker_action expected_action, unsigned at_ms)
+{
+    enum picker_action action;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS,
+                           timeout, &action) == EFI_SUCCESS);
+    assert(action == expected_action && clock_ns == (uint64_t)at_ms * MS);
+    assert(!at_callback && pings == stalls && touch.checks <= stalls + 1);
+    ++pointer_cases;
+}
+
+static void gesture_tests(void)
+{
+    /* A cancelled sequence must leave the original countdown and focus intact. */
+    static const struct {
+        unsigned count;
+        struct sample frames[5];
+    } cancelled[] = {
+        {1, {{80,32,109,0}}},                                      /* stray up */
+        {1, {{20,32,109,1}}},                                      /* lost release */
+        {2, {{0,32,109,1}, {100,32,109,0}}},                       /* already held */
+        {2, {{20,32,109,1}, {60,32,109,0}}},                       /* below dwell */
+        {2, {{20,32,109,1}, {780,32,109,0}}},                      /* stale */
+        {2, {{20,32,109,1}, {100,96,109,0}}},                      /* another card */
+        {2, {{20,32,109,1}, {100,64,109,0}}},                      /* gap */
+        {2, {{20,64,109,1}, {100,32,109,0}}},                      /* drag in */
+        {3, {{20,32,109,1}, {50,63,109,1}, {100,32,109,0}}},       /* out and back */
+        {3, {{20,32,109,1}, {50,UINT64_MAX,109,1}, {100,32,109,0}}},
+        {2, {{20,32,109,1}, {100,32,H,0}}},
+        {3, {{20,32,109,1}, {50,32,109,3}, {100,32,109,0}}},       /* conflict */
+        {3, {{20,32,109,2}, {50,32,109,1}, {100,32,109,0}}},       /* alt */
+        {4, {{20,32,109,1}, {30,32,109,0}, {40,32,109,1}, {120,32,109,0}}},
+        {2, {{20,12,89,1}, {100,12,89,0}}},                       /* rounded corner */
+        {2, {{20,160,152,1}, {100,160,152,0}}}                     /* countdown */
+    };
+    for (unsigned i = 0; i < sizeof cancelled / sizeof cancelled[0]; ++i) {
+        setup(NULL, 0);
+        touch.samples = cancelled[i].frames;
+        touch.count = cancelled[i].count;
+        expect_pick(800, PICKER_BOOT_ANDROID, 800);
+        assert(touch.next == touch.count && stalls == 80);
+    }
+
+    /* Moving inside one enabled card is OK. Return exactly once on lift. */
+    static const struct sample valid[] = {
+        {20,32,109,1}, {40,39,115,1}, {70,43,119,0}, {70,96,109,1}, {150,96,109,0}
+    };
+    queue_tap();
+    touch.samples = valid;
+    touch.count = 5;
+    expect_pick(0, PICKER_BOOT_MACOS, 70);
+    assert(touch.next == 3);
+    queue_tap();
+    expect_pick(100, PICKER_BOOT_ANDROID, 100); /* expiry beats simultaneous lift */
+    queue_tap();
+    expect_pick(101, PICKER_BOOT_MACOS, 100);
+    queue_tap();
+    touch.read_delay_ms = 30;
+    expect_pick(120, PICKER_BOOT_ANDROID, 130);
+    queue_tap();
+    static const struct sample recover[] = {
+        {20,32,109,1}, {30,32,109,0}, {130,32,109,1}, {180,32,109,0}
+    };
+    touch.samples = recover;
+    touch.count = 4;
+    expect_pick(200, PICKER_BOOT_MACOS, 180);
+}
+
+static void provider_tests(void)
+{
+    /* Missing or unusable protocols cost just one discovery. No open,
+     * reset, allocation or event registration is required from the menu. */
+    for (unsigned i = 0; i < 6; ++i) {
+        queue_tap();
+        switch (i) {
+        case 0: touch.samples = NULL; break;
+        case 1: touch.protocol.Mode = NULL; break;
+        case 2: touch.protocol.GetState = NULL; break;
+        case 3: touch.protocol.WaitForInput = NULL; break;
+        case 4: touch.mode.AbsoluteMinX = W; break;
+        case 5: touch.mode.AbsoluteMaxY = 0; break;
+        }
+        expect_pick(300, PICKER_BOOT_ANDROID, 300);
+        assert(touch.lookups == 1 && !touch.checks && !touch.next);
+    }
+    queue_tap();
+    touch.check_error = EFI_DEVICE_ERROR;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.checks == 1);
+    queue_tap();
+    touch.unplug_ms = 60;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.next == 1 && touch.checks == 6);
+    queue_tap();
+    touch.unplug_on_release = true;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.next == 1 && touch.checks == 11);
+    queue_tap();
+    touch.axes_change = true;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.next == 1 && touch.checks == 11);
+    queue_tap();
+    touch.read_error = EFI_DEVICE_ERROR;
+    expect_pick(300, PICKER_BOOT_ANDROID, 300);
+    assert(touch.next == 1 && touch.checks == 11);
+    queue_tap();
+    touch.init_ms = 120;
+    expect_pick(100, PICKER_BOOT_ANDROID, 120);
+    assert(!stalls);
+    queue_tap();
+    touch.init_ms = 65;
+    expect_pick(200, PICKER_BOOT_ANDROID, 205);
+    assert(stalls == 14);
+
+    /* No stale session or retained press on the next entry. */
+    queue_tap();
+    expect_pick(200, PICKER_BOOT_MACOS, 100);
+}
+
+static void pointer_key_tests(void)
+{
+    static const struct scheduled_key navigation[] = {{100, {VOLUME_DOWN, 0}}, {130, {0, '\r'}}};
+    static const struct scheduled_key during[] = {{50, {RIGHT, 0}}, {130, {0, '\r'}}};
+    static const struct scheduled_key escape[] = {{100, {ESC, 0}}};
+    static const struct scheduled_report confirm[] = {{100, {0x28}}};
+    const struct scheduled_key *sequences[] = {navigation, during};
+    for (unsigned i = 0; i < 2; ++i) {
+        queue_tap();
+        keys = sequences[i];
+        key_count = 2;
+        expect_pick(100, PICKER_BOOT_UBUNTU, 130);
+        assert(touch.next == 2 && key_index == 2);
+    }
+    queue_tap();
+    keys = navigation;
+    key_count = 2;
+    touch.init_ms = 120; /* A key queued during discovery must survive expiry. */
+    expect_pick(100, PICKER_BOOT_UBUNTU, 130);
+    assert(key_index == 2);
+    queue_tap();
+    keys = escape;
+    key_count = 1;
+    enum picker_action action;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, 300, &action) == EFI_ABORTED);
+    assert(!action && touch.next == 2 && key_index == 1);
+    ++pointer_cases;
+
+    struct cover cover;
+    for (unsigned i = 0; i < 4; ++i) {
+        queue_tap();
+        start_cover(&cover, i == 0 ? confirm : NULL, i == 0);
+        cover.fail_release = i == 1;
+        if (i == 2)
+            input_error = EFI_DEVICE_ERROR;
+        if (i == 3)
+            stall_error = EFI_DEVICE_ERROR;
+        EFI_STATUS status = uefi_picker_run_with_pogo(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL,
+                                                     0, 300, &action, &cover.kb);
+        assert(status == (i ? EFI_DEVICE_ERROR : EFI_SUCCESS));
+        assert(action == (i ? PICKER_NO_ACTION : PICKER_BOOT_ANDROID));
+        assert(!at_callback && cover.stop_steps == 3 && pings == stalls);
+        if (i < 2)
+            assert(touch.next == 2 && stalls == 10);
+        ++pointer_cases;
+    }
+}
+
+static void pointer_layout_tests(void)
+{
+    /* BOE and CSOT use the same linear GOP. Their axis inversion and unit
+     * calibration belong to the provider. Exercise pixel and scaled reports,
+     * portrait letterboxing, and a full-width EFI coordinate interval. */
+    static const struct {
+        unsigned w, h;
+        uint64_t min_x, min_y, max_x, max_y, x, y;
+    } panels[] = {
+        {3200,2136, 0,0,3199,2135, 320,1000},
+        {3200,2136, 100,500,32100,21860, 3300,10500},
+        {2136,3200, 0,0,2135,3199, 214,1555},
+        {1920,1080, 0,0,1919,1079, 313,506},
+        {713,517, 0,0,UINT64_MAX,UINT64_MAX, UINT64_MAX/10,UINT64_MAX/2}
+    };
+    for (unsigned i = 0; i < sizeof panels / sizeof panels[0]; ++i) {
+        unsigned w = panels[i].w, h = panels[i].h;
+        size_t bytes = (w + 7) * h * 4;
+        uint8_t *frame = malloc(bytes);
+        assert(frame);
+        memset(frame, 0x3c, bytes);
+        EFI_GRAPHICS_OUTPUT_MODE_INFORMATION layout = {w, h, PixelBlueGreenRedReserved8BitPerColor, w + 7};
+        EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE display = {&layout, (uintptr_t)frame, bytes};
+        EFI_GRAPHICS_OUTPUT_PROTOCOL screen = {&display};
+        const struct sample tap[] = {{20,panels[i].x,panels[i].y,1}, {100,panels[i].x,panels[i].y,0}};
+        queue_tap();
+        touch.samples = tap;
+        touch.mode = (EFI_ABSOLUTE_POINTER_MODE){
+            panels[i].min_x, panels[i].min_y, 0, panels[i].max_x, panels[i].max_y, 0, 0
+        };
+        enum picker_action action;
+        assert(uefi_picker_run(&screen, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, 200, &action) == EFI_SUCCESS);
+        assert(action == PICKER_BOOT_MACOS && touch.next == 2 && pings == 10 && stalls == 10);
+        for (unsigned row = 0; row < h; ++row)
+            assert(frame[((w + 7) * row + w) * 4] == 0x3c);
+        free(frame);
+        ++pointer_cases;
+    }
+
+    struct picker_surface surface = {expected, sizeof expected, STRIDE * 4, W, H};
+    struct picker_state state;
+    picker_init(&state, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS, 0);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(picker_hit_test(&surface, &state, (i & 1) ? W - 1 : 0, (i & 2) ? H - 1 : 0) == -1);
+    /* Compare the card's top edge with the rendered highlight. */
+    assert(picker_render(&surface, &state, NULL));
+    assert(expected[4 * (90 * STRIDE + 96)] && !expected[4 * (88 * STRIDE + 96)]);
+    assert(picker_hit_test(&surface, &state, 96, 90) == PICKER_ANDROID);
+    assert(picker_hit_test(&surface, &state, 96, 88) == -1);
+    assert(picker_hit_test(&surface, &state, 96, 135) == PICKER_ANDROID);
+    assert(picker_hit_test(&surface, &state, 96, 136) == -1);
+    assert(picker_hit_test(&surface, &state, 75, 89) == -1);
+
+    /* Only macOS and Windows are present. The old Windows coordinate
+     * now belongs to Options, so a stale fixed slot table must fail. */
+    static const struct sample sparse[] = {{20,160,109,1}, {100,160,109,0}};
+    queue_tap();
+    touch.samples = sparse;
+    enum picker_action action;
+    assert(uefi_picker_run(&gop, PICKER_MACOS, PICKER_AVAIL_MACOS | PICKER_AVAIL_WINDOWS,
+                           0, 300, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_WINDOWS && stalls == 10);
+    ++pointer_cases;
+
+    /* Enter Options, ignore bounce on the new screen, miss the disabled
+     * Tools location, then pick the only enabled action beside Return. */
+    static const struct sample options[] = {
+        {20,288,109,1}, {100,288,109,0}, {110,139,118,1}, {170,139,118,0},
+        {280,118,118,1}, {350,118,118,0}, {460,139,118,1}, {520,139,118,0}
+    };
+    queue_tap();
+    touch.samples = options;
+    touch.count = 8;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 1u << PICKER_RESTART,
+                           200, &action) == EFI_SUCCESS);
+    assert(action == PICKER_RESTART && stalls == 52 && touch.next == 8);
+    ++pointer_cases;
+
+    /* No enabled option actions. Return is centred and does not rearm the timer. */
+    static const struct sample back[] = {
+        {20,288,109,1}, {100,288,109,0}, {220,160,118,1}, {300,160,118,0},
+        {420,32,109,1}, {500,32,109,0}
+    };
+    queue_tap();
+    touch.samples = back;
+    touch.count = 6;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, 200, &action) == EFI_SUCCESS);
+    assert(action == PICKER_BOOT_MACOS && stalls == 50 && touch.next == 6);
+    ++pointer_cases;
+}
+
 int main(void)
 {
     countdown_test();
@@ -892,15 +1194,21 @@ int main(void)
     combined_input_tests();
     record_tests();
     pointer_selection_test();
+    ++pointer_cases;
+    gesture_tests();
+    provider_tests();
+    pointer_key_tests();
+    pointer_layout_tests();
+    printf("PASS: %u absolute pointer loop cases with mock time, input arbitration and watchdog checks\n", pointer_cases);
     puts("PASS: mock ESP files, Windows scan and volume specifiers, OS subsets, GOP guards, ConIn and Pogo, numeric countdown, eight actions, teardown and selector decision records");
     return 0;
 }
 
-/* The picker tick pings the FD's pre-XNU guard (piano_gh_wdt.h); the mock
- * harness stubs the calls so the loop runs without a hypervisor. */
+/* Every non-terminal pass must ping exactly once before the mock stall. */
 int64_t PianoGhWdtHostSmc(uint64_t Fn, uint64_t A1, uint64_t A2)
 {
-    (void)Fn; (void)A1; (void)A2;
+    assert(Fn == GH_WDT_PING && !A1 && !A2 && !at_callback);
+    ++pings;
     return 0;
 }
 uint32_t PianoGhWdtHostRead(uintptr_t Addr)
