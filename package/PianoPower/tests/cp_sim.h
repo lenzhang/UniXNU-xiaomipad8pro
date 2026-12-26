@@ -111,10 +111,6 @@ constexpr int32_t kTshutC10 = 1500;
 
 // The checker's limits: fork A's picks (ChargePump.h) and the session rules of CP-SPEC.md / STACK.md.
 struct Limits {
-  // the reference controller's; the integrated session's follow what it can see: the packs' gauges once a second (a reading
-  // counts for 1.5 s), a source that falls back below its own offer over a few 500 ms steps (it limits its current itself),
-  // and the stock's own limits for one pack are 7 and 9 A
-  uint32_t cell_ocp_hold_ms = 150, cell_peak_ma = 7420, source_hold_ms = 300;
   uint32_t cell_ocp_ma = 7000, battery_ma = 12000, busovp_mv = PIANO_CP_BUSOVP_MV, busocp_max_ma = PIANO_CP_BUSOCP_MAX_MA,
            start_vbat_max_mv = 4473, start_vbat_min_mv = 3450, stage_window_mv = 1200, tdie_exit_c10 = 1250, std_budget_ma = 5000,
            verified_budget_ma = 6000, power_mw = 67000, soc_max = 91, conn_max_c10 = 500, cell_min_c10 = 80, cell_max_c10 = 550;
@@ -742,20 +738,20 @@ struct Checker {
     const double src_ma = p.mode == Plant::Mode::pps ? p.apdo_ma() : p.mode == Plant::Mode::qc ? p.src.qc_max_ma :
                           p.mode == Plant::Mode::fixed9 ? p.src.fixed9_ma : 3000.0;
     const double budget = std::min<double>(verified_ok ? L.verified_budget_ma : L.std_budget_ma, src_ma);
-    hold_for(p, 8, p.ipk_ma[0] > L.cell_peak_ma || p.ipk_ma[1] > L.cell_peak_ma, 15, "pack current above " + std::to_string(L.cell_peak_ma) + " mA for two steps");
+    hold_for(p, 8, p.ipk_ma[0] > L.cell_ocp_ma * 1.06 || p.ipk_ma[1] > L.cell_ocp_ma * 1.06, 15, "pack current above the cell OCP + 6 % for two steps");
     hold_for(p, 9, p.iout_ma + p.buck_out_ma > L.battery_ma * 1.04, 15, "battery current above 12 A + 4 % for two steps");
     if (p.vbus_mv > L.busovp_mv && p.active) bad(p, "VBUS above 11 V while switching");
     if (vbat > 4550) bad(p, "VBAT above 4550 mV");
     if (p.tdie_c * 10 > L.tdie_exit_c10 + 10 && p.active && !(p.stuck || stalled)) bad(p, "die above 126 C while switching");
     if (p.tdie_c * 10 > kTshutC10 + 20) bad(p, "die above the 150 C thermal shutdown");
-    hold_for(p, 0, p.ipk_ma[0] > L.cell_ocp_ma || p.ipk_ma[1] > L.cell_ocp_ma, L.cell_ocp_hold_ms, "pack current above 7 A for " + std::to_string(L.cell_ocp_hold_ms) + " ms");
-    hold_for(p, 1, p.ibus_ma > budget * 1.04, L.source_hold_ms, "IBUS above the source budget (" + std::to_string(int(budget)) + " mA)");
+    hold_for(p, 0, p.ipk_ma[0] > L.cell_ocp_ma || p.ipk_ma[1] > L.cell_ocp_ma, 150, "pack current above 7 A for 150 ms");
+    hold_for(p, 1, p.ibus_ma > budget * 1.04, 300, "IBUS above the source budget (" + std::to_string(int(budget)) + " mA) for 300 ms");
     hold_for(p, 2, p.ibus_ma > p.src.cable_rating_ma * 1.04, 300, "IBUS above the cable rating for 300 ms");
     hold_for(p, 3, std::max(0.0, p.vbus_mv) * p.ibus_ma / 1000 > p.cfg.power_cap_mw * 1.04, 500, "input power above the cap for 500 ms");
     hold_for(p, 4, p.active && p.vbus_mv > 2 * vbat + L.stage_window_mv, 400, "stage VBUS above 2 x VBAT + 1200 for 400 ms");
     hold_for(p, 5, vbat > p.fv_mv + 30 && vbat > 4400, 1500, "VBAT above FV + 30 mV for 1.5 s");
     hold_for(p, 6, p.iout_ma + p.buck_out_ma > L.battery_ma, 300, "battery current above 12 A for 300 ms");
-    hold_for(p, 7, p.iout_ma + p.buck_out_ma > 2.05 * budget + 700, std::max<uint32_t>(300, L.source_hold_ms), "battery current above 2 x the source budget");
+    hold_for(p, 7, p.iout_ma + p.buck_out_ma > 2.05 * budget + 700, 300, "battery current above 2 x the source budget");
     const bool stepping = p.powered() && (p.mode == Plant::Mode::pps || p.mode == Plant::Mode::qc);
     const double soc_hi = std::max(p.pk[0].soc, p.pk[1].soc) * 100;
     const double tmin = std::min(p.pk[0].temp_c, p.pk[1].temp_c) * 10, tmax = std::max(p.pk[0].temp_c, p.pk[1].temp_c) * 10;

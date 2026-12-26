@@ -496,6 +496,42 @@ static void verifiedCurrent() {
   CHECK(b.s.req_ma == 5000 && b.s.state == PIANO_CPS_CC);   // the renewal steps back, the session goes on
 }
 
+// Project each measured pack's share before raising the combined vote. Keep the
+// balanced ladder intact and require another valid sample after losing a gauge.
+static void packShare() {
+  for (bool highA : {false, true}) {
+    Bench b;
+    CHECK(b.toCC());
+    b.fault = [highA](Bench &x) {
+      x.y.ibat_a_ma = highA ? 5400 : 1800;
+      x.y.ibat_b_ma = highA ? 1800 : 5400;
+    };
+    const size_t first = b.words.size();
+    b.ticks(100);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == 9333 && b.s.req_ma == 4650);
+    CHECK(b.words.size() > first);
+    for (size_t i = first; i < b.words.size(); ++i) CHECK((b.words[i] & 0xffff) * 50 <= 4650);
+    b.y.cells_valid = 0;
+    b.tick();
+    CHECK(b.p.out.action == PIANO_CP_ACT_STOP && b.p.exit_reason == PIANO_CPS_EXIT_GAUGE);
+    b.d.stop_proven = 0;
+    b.pumpObeys = false;
+    b.ticks(10);
+    CHECK(!b.handbacks && !b.p.sleep_ready && b.p.owns_volt);
+    b.d.stop_proven = 1;
+    b.tick();
+    CHECK(b.handbacks == 1 && !b.handbackWhileOn && !b.p.sleep_ready);
+    b.ticks(60);
+    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_GAUGES);
+    b.pumpObeys = true;
+    b.y.cells_valid = 1;
+    b.fault = nullptr;
+    CHECK(b.toCC() && b.s.sessions == 2);
+    b.ticks(100);
+    CHECK(b.s.req_ma == 6000 && b.s.buck_step == 4);
+  }
+}
+
 static void stuck() {
   Bench b;
   CHECK(b.toCC());
@@ -703,6 +739,7 @@ int main() {
   taper();
   replug();
   verifiedCurrent();
+  packShare();
   stuck();
   derate();
   allowlist();

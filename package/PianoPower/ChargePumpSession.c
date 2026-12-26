@@ -248,13 +248,37 @@ static int volt_free(const Ctx *x)
            x->sys->mca_ready && !x->sys->mca_blocked;
 }
 
+/* Project the measured current split onto the combined vote. At low
+ * current one pack may still be discharging, so assume the other takes
+ * all the charge. This is feed-forward for the next step, never a
+ * substitute for either measured cell trip in stop_reason(). */
+static uint32_t pack_budget(const PianoCpSys *y)
+{
+    const int32_t a = y->ibat_a_ma, b = y->ibat_b_ma;
+    const int32_t peak = a > b ? a : b;
+    if (peak <= 0) return PIANO_CPS_IBAT_MAX_MA;
+    const uint32_t share = PIANO_CPS_CELL_OCP_MA;
+    if (a <= 0 || b <= 0) return share;
+    /* stop_reason has already checked both magnitudes against 7000. */
+    return share * (uint32_t)(a + b) / (uint32_t)peak;
+}
+
+/* The same two-to-one conversion for a step and a renewal. Round down
+ * to a whole PPS current unit. No split is known before opening. */
+static uint32_t request_budget(const Ctx *x, uint32_t mv)
+{
+    const uint32_t cap = source_ibus_budget(x->sys, x->drv, mv);
+    if (x->s->state != PIANO_CPS_CC && x->s->state != PIANO_CPS_CV) return cap;
+    return umin(cap, pack_budget(x->sys) / 100u * 50u);
+}
+
 /* One PPS word for mv. 1 when a request goes out this call. */
 static int ask_pps(Ctx *x, uint32_t mv, uint32_t renew_ma)
 {
     if (x->s->active_src != PIANO_CPS_SRC_PPS || x->sys->src_kind != PIANO_CPS_SRC_PPS || !volt_free(x)) return 0;
     mv = mv / 20u * 20u;
     if (mv > ceiling_mv(x) || mv < umax(PIANO_CPS_REQ_MIN_MV, x->sys->apdo_min_mv)) return 0;
-    const uint32_t cap = source_ibus_budget(x->sys, x->drv, mv);
+    const uint32_t cap = request_budget(x, mv);
     if (cap < 1000 || renew_ma > cap) return 0;
     const uint32_t ma = renew_ma ? renew_ma : cap, word = make_word(mv, ma);
     if (x->s->req_word && x->s->req_word != word) x->s->prev_req_word = x->s->req_word;
@@ -525,7 +549,7 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
 {
     PianoCpState *s = x->s;
     const PianoCpSys *y = x->sys;
-    const uint32_t source = source_ibus_budget(y, x->drv, s->req_mv);
+    const uint32_t source = request_budget(x, s->req_mv);
     const uint32_t budget = source > SOURCE_HEADROOM_MA ? source - SOURCE_HEADROOM_MA : 0;
     uint32_t applied_fcc = y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0;
     const uint32_t live = y->buck_ibus_valid && y->buck_ibus_ma > 0 ? (uint32_t)y->buck_ibus_ma : 0;
@@ -574,6 +598,7 @@ static int regulate(Ctx *x, int cv)
     const struct piano_cp_in *d = x->drv;
     derate(x);
     uint32_t target = piano_cp_ibat_target(y, d, s, 1, s->req_mv);
+    target = umin(target, pack_budget(y));
     if (cv) {
         /* the taper: the bus target comes down while the higher pack sits at the limit */
         const uint32_t was = s->ibat_target_ma ? s->ibat_target_ma : target;
@@ -862,7 +887,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             /* chgalign B2: a renewal never asks above the budget now in force. With the post-start re-read gone 0/absent
              * the cap is back at 5000 while the word still carries 6000: ask_pps would refuse a renew above the cap and
              * the 6 A word would sit un-renewed. Clamped, the word steps back to the standard current. */
-            const uint32_t cap = source_ibus_budget(x.sys, x.drv, s->req_mv);
+            const uint32_t cap = request_budget(&x, s->req_mv);
             (void)ask_pps(&x, s->req_mv, s->req_ma > cap ? cap : s->req_ma);
         }
     }

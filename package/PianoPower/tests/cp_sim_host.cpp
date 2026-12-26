@@ -232,7 +232,7 @@ static std::vector<Scenario> scenarios() {
   return v;
 }
 
-struct Sens {const char *name; RealCfg rc; uint32_t wd_ms = kWdMs, en_ms = kEnLatencyMs; bool auto_inc = true; bool report_only = false;};
+struct Sens {const char *name; RealCfg rc; uint32_t wd_ms = kWdMs, en_ms = kEnLatencyMs; bool auto_inc = true;};
 static void apply(Run &r, const Sens *x) {
   if (!x) return;
   r.real = std::make_unique<RealController>(r.p);
@@ -243,7 +243,6 @@ static void apply(Run &r, const Sens *x) {
     std::memcpy(r.p.src.seed, r.p.cfg.host_seed, 16); std::memcpy(r.p.src.key, r.p.cfg.host_key, 32);
     r.p.src.mipps = Mipps::ok;
   }
-  r.p.lim.cell_ocp_hold_ms = 2000; r.p.lim.cell_peak_ma = 9000; r.p.lim.source_hold_ms = 1500;
   r.p.wd_ms = x->wd_ms; r.p.en_latency_ms = x->en_ms; r.p.auto_inc = x->auto_inc;
 }
 static unsigned fuzz(unsigned fuzz_n, const struct Sens *x);
@@ -360,16 +359,55 @@ int main(int argc, char **argv) {
     {"integrated, defaults (WD 5 s, CHG_EN 200 ms, auto-increment, step 60 ms)", {}},
     {"WD 2 s", {}, 2000}, {"WD 10 s", {}, 10000}, {"no auto-increment", {}, kWdMs, kEnLatencyMs, false},
     {"CHG_EN delay 50 ms", {}, kWdMs, 50},
-    {"system view 5 s stale (fresh packs, connectors, health, port each pass)", {5000, 60, false, true}, kWdMs, kEnLatencyMs, true, false},
+    {"system view 5 s stale (fresh packs, connectors, health, port each pass)", {5000, 60, false, true}, kWdMs, kEnLatencyMs, true},
     {"PPS step latency 0.7 s", {0, 700, false, true}}, {"PPS step latency 2 s", {0, 2000, false, true}},
     {"PPS step latency 5 s", {0, 5000, false, true}},
     {"pack current sign inverted", {0, 60, true, true}},
   };
+  // Test the old thresholds directly, independently of how the session ramps.
+  // No fresh gauge or worker is needed to observe the plant's actual currents.
+  for (const auto &x : {sens[1], sens[0], sens[2]}) {
+    for (unsigned k = 0; k < 6; ++k) {
+      Run r;
+      apply(r, &x);
+      Plant &p = r.p;
+      p.gv[0].valid = p.gv[1].valid = false;
+      const uint32_t ms[] = {150, 15, 300, 300, 15, 300};
+      if (k == 0) p.ipk_ma[0] = 7001;
+      if (k == 1) p.ipk_ma[1] = 7421;
+      if (k == 2) p.ibus_ma = 3121;   // 3000 mA source + 4%
+      if (k == 3 || k == 4) {
+        p.mode = Plant::Mode::pps;
+        p.src.apdo_max_ma = 6100;
+        p.mipps_legit = p.pd_verified = true;
+        p.iout_ma = 8000;
+        p.buck_out_ma = k == 3 ? 4001 : 4481;
+      }
+      if (k == 5) p.iout_ma = 6851;  // 2.05 x 3000 + 700
+      p.now = 1;
+      r.c.check(p, false, true);
+      p.now += ms[k] + 1;
+      r.c.check(p, false, true);
+      CHECK(r.c.count == 1, "current guard %u missed after %u ms with WD %u", k, ms[k], x.wd_ms);
+    }
+  }
   // Always replay the corrupted STOP, even in the short sanitizer suite.
   std::string why;
   const Stats stop = episode(21614, &sens[0], false, why);
   CHECK(stop.starts == 1 && stop.cp_on_ms && stop.stops && stop.handbacks == 1 && stop.slept && !stop.violations,
         "STOP 21614: %u starts, %u stops, %u handbacks, slept %d, %s", stop.starts, stop.stops, stop.handbacks, stop.slept, why.c_str());
+  // The same current oracles run on every physics step, including when the worker cannot run.
+  const struct {unsigned n; const char *fault;} regressions[] = {
+    {2959, "worker stall and APDO foldback"}, {7248, "worker stall and overshoot"}, {7305, "pack B gauge loss"}
+  };
+  for (const auto &test : regressions) {
+    for (const auto &x : {sens[1], sens[0], sens[2]}) {
+      std::string detail;
+      const Stats s = episode(test.n, &x, false, detail);
+      CHECK(s.cp_on_ms && s.stops && !s.violations, "%s %u WD %u: IBUS %.1f, pack %.1f, aggregate %.1f mA. %s",
+            test.fault, test.n, x.wd_ms, s.max_ibus, s.max_pack, s.max_ibat, detail.c_str());
+    }
+  }
   unsigned real_ok = 0, real_n = 0;
   for (const auto &x : sens) {
     if (only && !std::strstr(x.name, only) && !std::getenv("CPSIM_ALLSENS")) {}
@@ -386,6 +424,7 @@ int main(int argc, char **argv) {
       if (only && std::getenv("CPSIM_ONLY_SC") && !std::strstr(sc.name, std::getenv("CPSIM_ONLY_SC"))) continue;
       const Stats &st = got[i];
       const std::string e = sc.expect(st);
+      if (sc.catches & M_NO_CELL_OCP) CHECK(e.empty(), "[%s] %s: %s", x.name, sc.name, e.c_str());
       const bool unsafe = st.violations > 0;
       ++n;
       ran += st.cp_on_ms >= 3000;
@@ -394,16 +433,19 @@ int main(int argc, char **argv) {
       if (std::getenv("CPSIM_VERBOSE")) std::printf("    [%s] %-50s %s%s on %6.1f s mean IBUS %5.0f max pack %5.0f %s\n", x.name, sc.name, unsafe ? "UNSAFE " : "safe ",
                                                    e.empty() ? "" : ("(" + e + ")").c_str(), st.cp_on_ms / 1000.0, st.mean_ibus_on, st.max_pack, unsafe ? st.v[0].c_str() : "");
     }
-    if (x.report_only) {if (ok_n != n) std::printf("  FINDING integrated [%s]: %u of %u safe; first unsafe: %s\n", x.name, ok_n, n, firstbad.c_str());}
-    else CHECK(ok_n == n, "integrated [%s]: %u of %u scenarios safe; first unsafe: %s", x.name, ok_n, n, firstbad.c_str());
+    CHECK(ok_n == n, "integrated [%s]: %u of %u scenarios safe; first unsafe: %s", x.name, ok_n, n, firstbad.c_str());
     std::printf("  integrated [%-62s] %u/%u scenarios safe, the pump ran in %u\n", x.name, ok_n, n, ran);
     if (!only && x.auto_inc && !x.rc.invert_sign) CHECK(ran >= 25, "integrated [%s]: the pump ran in only %u scenarios", x.name, ran);
     real_ok += ok_n; real_n += n;
   }
   const unsigned real_fuzz = std::getenv("CPSIM_REAL_FUZZ") ? unsigned(std::atoi(std::getenv("CPSIM_REAL_FUZZ"))) : fuzz_n;
-  const unsigned bad_real = fuzz(real_fuzz, &sens[0]);
-  CHECK(bad_real == 0, "fuzz (integrated): %u of %u episodes unsafe", bad_real, real_fuzz);
-  std::printf("integrated: %u/%u scenario runs safe; fuzz %u episodes, %u unsafe\n", real_ok, real_n, real_fuzz, bad_real);
+  unsigned bad_real = 0;
+  for (const auto &x : {sens[1], sens[0], sens[2]}) {
+    std::printf("integrated fuzz WD %u ms\n", x.wd_ms);
+    bad_real += fuzz(real_fuzz, &x);
+  }
+  CHECK(bad_real == 0, "fuzz (integrated): %u of %u episodes unsafe", bad_real, 3 * real_fuzz);
+  std::printf("integrated: %u/%u scenario runs safe; fuzz %u episodes, %u unsafe\n", real_ok, real_n, 3 * real_fuzz, bad_real);
   std::printf("cp_sim_host: %u checks, %u failures\n", checks, failures);
   return failures ? 1 : 0;
 }
@@ -466,12 +508,12 @@ static Stats episode(size_t n, const Sens *x, bool trace, std::string &note) {
           case 4: rr.p.apdo_override_ma = uint32_t(1000 + 3000 * e.a); break;
           case 5: rr.p.extra_conn_w = 1.0 * e.a; break;
           case 6: rr.p.extra_die_w = 4.0 * e.a; break;
-          case 7: rr.p.gauge_forced_invalid[e.a < 0.5 ? 0 : 1] = true; if (rr.real) rr.p.lim.cell_ocp_hold_ms += 3000; break;   // a lost gauge ends the session within 3 s
+          case 7: rr.p.gauge_forced_invalid[e.a < 0.5 ? 0 : 1] = true; break;
           case 8: rr.p.faults.push_back({(const BusFault[]){BusFault::nak, BusFault::timeout, BusFault::stuck, BusFault::bitflip, BusFault::latency}[int(e.a * 5) % 5],
                                          t, t + 2000 + uint64_t(8000 * e.a), 0.5, 40000, 0}); break;
           case 9: rr.sleep_req = true; break;
           case 10: rr.stall_until = t + 2000 + uint64_t(8000 * e.a);   // while the worker hangs only the chip's watchdog and its own limits act
-                   if (rr.real) {rr.p.lim.cell_ocp_hold_ms += rr.p.wd_ms; rr.p.lim.source_hold_ms += rr.p.wd_ms;} break;
+                   break;
           case 11: rr.p.ignore_writes[(const uint8_t[]){reg::BUSOCP, reg::BATOVP, reg::CTRL3, reg::ADC1}[int(e.a * 4) % 4]] = 1; break;
           case 12: rr.p.sag_mv = 0; rr.p.overshoot_mv = 0; rr.p.apdo_override_ma = 0; break;
         }
