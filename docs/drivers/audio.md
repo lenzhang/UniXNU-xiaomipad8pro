@@ -256,8 +256,8 @@ is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 
 | `piano-audio-delay=S` | 0 | wait S seconds before the survey |
 | `piano-audio-repeat=S`, `piano-audio-samples=N` | 0, 3 | resample the pins every S seconds, N times (one summary line each) |
 | `piano-audio-dsp=0` | 1 | level >= 2 without the DSP link (e.g. to look at the macOS devices alone) |
-| `piano-audio-dsp-wait=S` | 300 | give the DSP link up after S seconds without an answer |
-| `piano-audio-settle=S` | 20 | the charger domain up this long (in its current generation) before audio's first packet |
+| `piano-audio-dsp-wait=S` | live transport waits, diagnostics 300 | explicit timeout in seconds. The live transport retries silence or SPF not-ready at five-second intervals after the initial probes. An ADSP guard trip or exhausted explicit errors still stop it. |
+| `piano-audio-settle=S` | 0 | optional delay after the charger domain comes up. Both links must be up and PianoPower must have released quiet. |
 | `piano-audio-device=0` | 1 | level >= 3 without the macOS devices |
 
 The DSP link needs `piano-power=2` in the same boot (PianoPower starts the DSP; PianoAudio never starts or stops it): without it the
@@ -623,7 +623,7 @@ Ubuntu (reboot), or later AirPlay/Bluetooth from macOS.
    | `piano_adsp_channel("adsp_apps", 512, 20, 0, &client, ctx)` | level 2 (`AudioDsp.cpp`), once per boot | answering the DSP's open (it opens `adsp_apps` early; GLINK keeps that open for a late registration); 20 x 512-byte intents as the DT's `qcom,intents` |
    | `piano_adsp_send(ch, packet, n)` | every DSP command | one GPR packet (24-504 bytes, under `PIANO_ADSP_MAX_MESSAGE` 1056); -1 (queue full) is retried at the next tick, never waited out |
    | `PianoAdspClient.state` / `.receive` | PianoPower's DSP thread | `state` stores a flag; `receive` copies the packet into the inbox (64 x 512) and returns: no lock, no sleep |
-   | `piano_adsp_health(&h)` | every 20 ms tick | the guard: wait until `dsp_up`, our channel up and `charger_pd` 0x1fffffff for 20 s in its current generation, hold while `quiet`; off for the boot at `fatal`, a new `fatal_reports`, a `crash` string, another `version`, and once started a new `link_generation` or `charger_generation` |
+   | `piano_adsp_health(&h)` | every 20 ms tick | the guard: wait until `dsp_up`, our channel up and `charger_pd` 0x1fffffff in its current generation, hold while `quiet`; off for the boot at `fatal`, a new `fatal_reports`, a `crash` string, another `version`, and once started a new `link_generation` or `charger_generation` |
 
    Not needed by audio: the QRTR client ports (GPR rides its own GLINK channel), `piano_adsp_quiet()` (read through the health).
    Asked of nobody yet, shared with the sensors (`sensors.md` §10.1 D): one owner and one fixed range of DSP-addressable low memory

@@ -134,6 +134,20 @@ static int next_set(AudioLink *l)
     return 0;
 }
 
+int audio_link_retry_pending(AudioLink *l, uint32_t now_ms)
+{
+    if (l->state != AlGaveUp || l->guard.state == AdgOff ||
+        l->spf.state != SpfGaveUp || l->spf.errors) return 0;
+    // Continue on the selected port, preserving the guard, counters and token.
+    // Slow down after the initial probes and keep only one request in flight.
+    l->spf.state = SpfIdle;
+    l->spf.max_queries = l->spf.queries + 1;
+    l->state = AlWaiting;
+    l->retry_at = now_ms + 5000;
+    l->retry_armed = 1;
+    return 1;
+}
+
 static int finished(const AudioLink *l) {return l->state == AlReady || l->state == AlGaveUp || l->state == AlOff;}
 
 uint32_t audio_link_tick(AudioLink *l, const AdgObservation *o, uint32_t now_ms, uint8_t out[GPR_HEADER_BYTES])

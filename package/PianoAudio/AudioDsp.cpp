@@ -128,13 +128,15 @@ extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int por
     AdgObservation o;
     while (gLink.state != AlReady && gLink.state != AlGaveUp && gLink.state != AlOff) {
         const uint32_t now = nowMs();
-        if (now - start >= wait_s * 1000) break;
+        if (audio_link_expired(wait_s, now - start)) break;
         bzero(&h, sizeof h);
         piano_adsp_health(&h);
         observe(o, h);
         for (uint32_t n; (n = audio_inbox_get(&gInbox, in, sizeof in)) != 0;) audio_link_receive(&gLink, in, n, now);
         const uint32_t n = audio_link_tick(&gLink, &o, now, q);
         if (n && piano_adsp_send(gChannel, q, n)) audio_link_unsent(&gLink);   // the queue is full: asked again at the next tick
+        if (wait_s == UINT32_MAX && gLink.state == AlGaveUp)
+            audio_link_retry_pending(&gLink, now);
         if (o.channel_up != lastChannel) {
             piano_audio_log("dsp: channel adsp_apps %s (PianoPower stage %d, dsp_up %u, charger_pd %#x gen %u, link gen %u, quiet %#x)",
                             o.channel_up ? "up" : "not up", h.stage, h.dsp_up, h.charger_pd, h.charger_generation, h.link_generation, h.quiet);
@@ -159,7 +161,7 @@ extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int por
             lastQueries = gLink.spf.queries;
         }
         piano_audio_dsp_word = uint32_t(gLink.state) | uint32_t(gLink.guard.reason) << 8 | gLink.spf.queries << 16;
-        IOSleep(20);
+        IOSleep(gLink.state == AlWaiting && (gLink.retry_armed || !gLink.guard.up_seen) ? 250 : 20);
     }
     piano_audio_dsp_word = uint32_t(gLink.state) | uint32_t(gLink.guard.reason) << 8 | gLink.spf.queries << 16;
     if (gLink.state == AlReady)

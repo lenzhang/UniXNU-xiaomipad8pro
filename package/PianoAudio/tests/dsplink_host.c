@@ -34,7 +34,7 @@ static uint32_t apm_answer(const uint8_t *query, uint8_t *out, uint32_t state, i
 static void testGuardWaits(void)
 {
     AudioDspGuard g;
-    adg_init(&g, ADG_SETTLE_MS);
+    adg_init(&g, 20000u);
     AdgObservation o = healthy();
     o.dsp_up = 0;
     CHECK(adg_observe(&g, &o, 0) == AdgWait);
@@ -123,11 +123,36 @@ static void testInbox(void)
     }
 }
 
+static void testLateReady(void)
+{
+    AudioLink l;
+    uint8_t q[GPR_HEADER_BYTES], a[GPR_MAX_PACKET];
+    AdgObservation o = healthy();
+    CHECK(!audio_link_expired(audio_link_wait_seconds(10, 1), 301000));
+    CHECK(audio_link_expired(audio_link_wait_seconds(5, 1), 301000));
+    CHECK(audio_link_expired(0, 0));
+    audio_link_init(&l, GPR_PORT_APM, 1, ADG_SETTLE_MS);
+    o.quiet = 1;
+    CHECK(!audio_link_tick(&l, &o, 301000, q));
+    o.quiet = 0;
+    CHECK(audio_link_tick(&l, &o, 301020, q) == 24);
+    CHECK(!audio_link_tick(&l, &o, 302020, q) && audio_link_retry_pending(&l, 302020));
+    CHECK(!audio_link_tick(&l, &o, 307019, q));
+    CHECK(audio_link_tick(&l, &o, 307020, q) == 24);
+    audio_link_receive(&l, a, apm_answer(q, a, 0, 0), 307021);
+    CHECK(audio_link_retry_pending(&l, 307021));
+    CHECK(audio_link_tick(&l, &o, 312021, q) == 24 && l.spf.token == 3);
+    audio_link_receive(&l, a, apm_answer(q, a, 1, 0), 312022);
+    CHECK(l.state == AlReady && !audio_link_retry_pending(&l, 312023));
+    o.charger_generation++;
+    CHECK(!audio_link_tick(&l, &o, 312024, q) && l.state == AlOff && !audio_link_retry_pending(&l, 312025));
+}
+
 static void testLink(void)
 {
     AudioLink l;
     uint8_t q[GPR_HEADER_BYTES], a[GPR_MAX_PACKET];
-    audio_link_init(&l, GPR_PORT_APM, 5, ADG_SETTLE_MS);
+    audio_link_init(&l, GPR_PORT_APM, 5, 20000u);
     AdgObservation o = healthy();
     o.channel_up = 0;
     CHECK(audio_link_tick(&l, &o, 0, q) == 0 && l.state == AlWaiting);
@@ -251,6 +276,7 @@ int main(void)
     testGuardOff();
     testInbox();
     testLink();
+    testLateReady();
     testPorts();
     printf("PASS dsplink: %u checks\n", checks);
     return 0;

@@ -31,8 +31,8 @@
 //   TX0 codec DMA, four-channel ring/tap/HAL input; machdep.piano_audio_mic_quad at run time).
 // Other arguments: piano-audio-delay=S (wait S seconds first, default 0), piano-audio-repeat=S with piano-audio-samples=N (resample
 // the pins every S s, N times, default 3, one summary line each), piano-audio-smmu=0 (skip the SMMU reads; level 6 leaves the SMMU
-// alone), piano-audio-dsp=0 (skip the DSP link), piano-audio-dsp-wait=S (give it up after S seconds, default 300),
-// piano-audio-settle=S (the charger domain up this long before the first packet, default 20), piano-audio-device=0 (no macOS
+// alone), piano-audio-dsp=0 (skip the DSP link), piano-audio-dsp-wait=S (optional timeout, diagnostics default to 300),
+// piano-audio-settle=S (the charger domain up this long before the first packet, default 0), piano-audio-device=0 (no macOS
 // devices), piano-audio-ports=N (the GPR port set: 0 Ubuntu's, 1 sheng's, 2 SunUEFI's; AudioDspLink.h), piano-audio-ports-try=1
 // (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1, piano-audio-i2c-swap=0|1|2 (2),
 // piano-audio-i2c-half=US (2), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
@@ -51,6 +51,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "AudioSurvey.h"
+#include "AudioDspLink.h"
 #include "AudioLog.h"
 #include "AudioLogQueue.h"
 #include "AudioPins.h"
@@ -103,11 +104,11 @@ void readArgs()
   gArgs.samples = bootArg("piano-audio-samples", 3);
   if (gArgs.samples > 100) gArgs.samples = 100;
   gArgs.dsp = bootArg("piano-audio-dsp", 1);
-  gArgs.dspWait = bootArg("piano-audio-dsp-wait", 300);
-  if (gArgs.dspWait > 3600) gArgs.dspWait = 3600;
-  gArgs.settle = bootArg("piano-audio-settle", 20);
-  if (gArgs.settle > 600) gArgs.settle = 600;
   gArgs.device = bootArg("piano-audio-device", 1);
+  gArgs.dspWait = bootArg("piano-audio-dsp-wait", audio_link_wait_seconds(gArgs.level, gArgs.device));
+  if (gArgs.dspWait != UINT32_MAX && gArgs.dspWait > 3600) gArgs.dspWait = 3600;
+  gArgs.settle = bootArg("piano-audio-settle", ADG_SETTLE_MS / 1000);
+  if (gArgs.settle > 600) gArgs.settle = 600;
   gArgs.power = bootArg("piano-power", pianoboot::kDefaultPowerLevel);   // PianoPower's level: the DSP runs only with 2 or more
   gArgs.ports = bootArg("piano-audio-ports", 0);
   if (gArgs.ports > 2) gArgs.ports = 0;
@@ -550,10 +551,10 @@ void PianoAudio::devicesThread(void *self, wait_result_t)
 void PianoAudio::devices()
 {
   OSDictionary *bsd = IOService::resourceMatching("IOBSD");
-  IOService *matched = bsd ? IOService::waitForMatchingService(bsd, 120ull * 1000 * 1000 * 1000) : nullptr;
+  IOService *matched = bsd ? IOService::waitForMatchingService(bsd) : nullptr;
   OSSafeReleaseNULL(bsd);
   if (!matched) {
-    note("devices: IOBSD not up within 120 s; no devices");
+    note("devices: IOBSD matching failed; no devices");
     return;
   }
   matched->release();

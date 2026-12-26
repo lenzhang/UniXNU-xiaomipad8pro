@@ -20,7 +20,16 @@ enum {AdgWait = 0, AdgRun = 1, AdgOff = 2};
 enum {AdgReasonNone = 0, AdgReasonFatal, AdgReasonCrash, AdgReasonCharger, AdgReasonLink, AdgReasonError, AdgReasonContract,
       AdgReasonOwner};
 #define ADG_CHARGER_UP 0x1fffffffu
-#define ADG_SETTLE_MS 20000u
+#define ADG_SETTLE_MS 0u
+/* Keep probing for the live transport. Diagnostic levels can run without the DSP. */
+static inline uint32_t audio_link_wait_seconds(uint32_t level, uint32_t device)
+{
+    return level >= 8 && device ? UINT32_MAX : 300u;
+}
+static inline int audio_link_expired(uint32_t wait_s, uint32_t elapsed_ms)
+{
+    return wait_s != UINT32_MAX && elapsed_ms >= wait_s * 1000u;
+}
 
 /* One read-only observation: PianoPower's piano_adsp_health() and our adsp_apps channel's state. */
 typedef struct {
@@ -102,6 +111,8 @@ void audio_link_init(AudioLink *l, uint32_t port, uint32_t max_queries, uint32_t
  * refusal: nobody listens on that port), the next set of try_mask after the current one (each once) takes over. An answer of any
  * kind (ready, not ready, refused) keeps the set. */
 void audio_link_init_ports(AudioLink *l, int set, uint32_t try_mask, uint32_t max_queries, uint32_t settle_ms);
+/* Re-arm an exhausted readiness probe after silence or an SPF not-ready response. */
+int audio_link_retry_pending(AudioLink *l, uint32_t now_ms);
 /* One tick: returns the packet to queue now (out holds it), or 0. */
 uint32_t audio_link_tick(AudioLink *l, const AdgObservation *o, uint32_t now_ms, uint8_t out[GPR_HEADER_BYTES]);
 /* The packet the tick returned was refused by the queue: it is asked again at a later tick. */
