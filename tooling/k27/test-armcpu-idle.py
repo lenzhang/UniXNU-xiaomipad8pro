@@ -33,6 +33,8 @@ class ArmCpuHostTests(unittest.TestCase):
         driver.materialize_pin(cls.checkout, 'ArmCpu', pins, mirror)
         for entry in driver.source.patch_plan(None, 'k273', 'native-options', 66):
             if entry['path'].startswith('armcpu/'):
+                if entry['path'] == 'armcpu/0011-spi-storm-guard.patch':
+                    cls.unguarded = (cls.checkout / 'ArmCpu.cpp').read_text()
                 patch = driver.source.verified_patch(entry, None, None)
                 subprocess.run([*driver.source.GIT, '-C', cls.checkout, 'apply', '--index', '-'],
                                input=patch, env=driver.source.GIT_ENV, check=True)
@@ -293,6 +295,226 @@ int main() {
         subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', fixture, '-o', binary], check=True)
         subprocess.run([binary], check=True)
 
+
+    # ------------------------------------------------------------------------------------------------- the storm guard (0011)
+    def interrupt_body(self, text):
+        """ArmCpu::interrupt with its system register instructions replaced by the model's."""
+        body = re.search(r'^void ArmCpu::interrupt \(void\)\n.*?^}', text, re.DOTALL | re.MULTILINE).group()
+        for instruction, double in (('__asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));', 'id = acknowledge ();'),
+                                    ('__asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory");',
+                                     'endOfInterrupt (static_cast<uint32_t> (id));')):
+            self.assertEqual(body.count(instruction), 1)
+            body = body.replace(instruction, double)
+        return body
+
+    def run_storm(self, name, text, main):
+        spi = re.search(r'^#define ARMCPU_SPI_SLOTS 24\n.*?^static bool spiDispatch .*?^}', text, re.DOTALL | re.MULTILINE).group()
+        owners = re.search(r'^// Readback after configuration.*?^extern "C" uint64_t armcpu_spi_count .*?^}', text,
+                           re.DOTALL | re.MULTILINE).group()
+        code = (spi + '\n' + owners).replace('__asm__ volatile ("dsb sy" ::: "memory");',
+                                            'std::atomic_thread_fence (std::memory_order_seq_cst);')
+        code = code.replace('*reinterpret_cast<volatile uint8_t *> (gDist + 0x400 + intid)', 'gPriority[intid]')
+        code = code.replace('reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid)', '&gRoute[intid]')
+        fixture = self.root / f'{name}.cpp'
+        guard = '#define ARMCPU_STORM_GUARD 1\n' if 'struct ArmCpuSpiGuard' in text else ''
+        fixture.write_text(guard + '#include "armcpu-storm-model.h"\n' + code + '\n' + self.interrupt_body(text) + '\n#include "armcpu-storm-world.h"\n' + main)
+        binary = self.root / name
+        subprocess.run(['c++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
+                        '-pthread', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-I', REPO / 'tooling/k27', fixture, '-o', binary], check=True)
+        subprocess.run([binary], check=True, timeout=60)
+
+    def test_storm_without_the_guard_holds_the_core(self):
+        """The series up to 0010: the measured storm (every interrupt its own entry) never ends and leaves the thread nothing."""
+        self.run_storm('unguarded', self.unguarded, """
+int main() {
+  World w;
+  attach(336, stuck);
+  w.run(now + ms(5));
+  assert(w.entries == 0 && w.progress > 0);
+  level[336] = true;
+  const uint64_t progress = w.progress, from = now;
+  w.run(from + ms(2000));
+  assert(enabled(336) && w.progress == progress);         // two seconds, no step of the thread
+  assert(w.entries > 400000 && w.longestDrain == 1);      // one interrupt per entry: a limit inside one drain sees nothing
+}
+""")
+
+    def test_storm_guard_ends_a_storm_and_lets_the_line_back_in(self):
+        self.run_storm('guarded', self.text, """
+int main() {
+  for (unsigned perSecond : {175000, 200000, 229000, 340000}) {   // the storm of 2026-12-26: median 229,000 a second
+    World w;
+    reset();
+    attach(336, stuck);
+    entryTicks = kHz / perSecond;
+    w.run(now + ms(5));
+    level[336] = true;
+    const uint64_t from = now;
+    while (enabled(336)) w.step();
+    assert(now - from < ms(10));                          // the longest the core is held
+    assert(w.longestDrain == 1 && armcpu_spi_storm_count == 1 && armcpu_spi_storm_id == 336);
+    uint64_t begin = now, pause[12];
+    for (unsigned n = 0; n < 12; ++n) {                   // 10 ms, then twice as long each time, at most 1.28 s
+      const uint64_t progress = w.progress;
+      while (!enabled(336)) w.step();
+      pause[n] = now - begin;
+      const uint64_t want = ms(10u << (n < 7 ? n : 7));
+      assert(pause[n] >= want && pause[n] < want + ms(1));
+      assert(w.progress - progress > pause[n] / 2);       // the thread runs in the pause
+      while (enabled(336)) w.step();
+      begin = now;
+    }
+    assert(armcpu_spi_storm_count == 13 && logged == 1);   // one line in the console, all storms counted
+    // In the long run the line costs the core under one per cent.
+    const uint64_t held = w.held, start = now;
+    w.run(start + ms(20000));
+    assert((w.held - held) * 100 < now - start);
+    // The device drops its line: the driver has its interrupt back, and after 10 s of quiet the next pause is 10 ms again.
+    level[336] = false;
+    w.run(now + ms(1300));
+    assert(enabled(336));
+    w.run(now + ms(10000));
+    level[336] = true;
+    while (enabled(336)) w.step();
+    begin = now;
+    while (!enabled(336)) w.step();
+    assert(now - begin < ms(11) && logged == 1);
+  }
+}
+""")
+
+    def test_storm_guard_leaves_normal_interrupts_alone(self):
+        """The largest rates of this board: UFS 4K random reads at depth 32 (104,345 a second measured, one interrupt each; 148,000
+        if a third of them found nothing, as at depth 8), in bursts of a full queue; USB at one interrupt per microframe; Wi-Fi."""
+        self.run_storm('normal', self.text, """
+int main() {
+  for (unsigned rate : {104345, 148000}) {
+    for (unsigned burst : {1, 32}) {
+      World w;
+      reset();
+      attach(265, served);
+      attach(165, served);
+      attach(400, served);
+      entryTicks = kHz / 340000;                           // the entry itself as fast as in the storm
+      w.source(265, rate / burst, burst);
+      w.source(165, 8000, 1);
+      w.source(400, 1250, 16);
+      w.run(now + ms(3000));
+      assert(armcpu_spi_storm_count == 0 && logged == 0);
+      assert(armcpu_spi_count(265) > 2ull * rate);
+      assert(enabled(265) && enabled(165) && enabled(400));
+    }
+  }
+  // One line at the storm's speed for a full queue and more, then quiet: a burst, not a storm.
+  World w;
+  reset();
+  attach(265, stuck);
+  entryTicks = kHz / 340000;
+  for (unsigned n = 0; n < 200; ++n) {
+    level[265] = true;
+    for (unsigned i = 0; i < 1000; ++i) w.step();
+    level[265] = false;
+    w.run(now + ms(7));
+  }
+  assert(armcpu_spi_storm_count == 0 && enabled(265));
+}
+""")
+
+    def test_storm_guard_and_driver_own_the_enable_bit_apart(self):
+        self.run_storm('owners', self.text, """
+int main() {
+  World w;
+  attach(332, stuck);
+  level[332] = true;
+  while (enabled(332)) w.step();
+  // The driver masks its line during the pause (GPU sleep): the end of the pause does not switch it on.
+  assert(armcpu_spi_mask(332, true) == kIOReturnSuccess);
+  w.run(now + ms(3000));
+  assert(!enabled(332) && armcpu_spi_storm_count == 1);
+  // The driver's unmask switches it on at once, for the pause is over.
+  assert(armcpu_spi_mask(332, false) == kIOReturnSuccess && enabled(332));
+  // The driver unmasks during a pause: the line stays off for the rest of it.
+  while (enabled(332)) w.step();
+  const uint64_t from = now;
+  armcpu_spi_mask(332, true);
+  armcpu_spi_mask(332, false);
+  assert(!enabled(332));
+  level[332] = false;
+  while (!enabled(332)) w.step();
+  assert(now - from >= ms(19) && now - from < ms(21));
+  // Attached masked: off until the driver says so, whatever another line's storm does.
+  assert(armcpu_spi_attach_masked(336, false, stuck, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  level[336] = level[332] = true;
+  w.run(now + ms(500));
+  assert(!enabled(336) && gSpi[1].count == 0 && armcpu_spi_storm_count > 2);
+  // Two storms at once: each has its own pause.
+  level[332] = false;
+  w.run(now + ms(12000));
+  level[332] = true;
+  armcpu_spi_mask(336, false);
+  w.run(now + ms(300));
+  assert(gSpiGuard[0].storms > 2 && gSpiGuard[1].storms > 2 && logged == 2);
+  level[332] = level[336] = false;
+  w.run(now + ms(1300));
+  assert(enabled(332) && enabled(336));
+  // A handler that masks its own line.
+  attach(210, [](void *) { armcpu_spi_mask(210, true); });
+  level[210] = true;
+  w.run(now + ms(2000));
+  assert(!enabled(210) && armcpu_spi_count(210) == 1);
+  assert(armcpu_spi_mask(999, true) == kIOReturnNotFound);
+}
+""")
+
+    def test_storm_guard_owners_race(self):
+        """Driver and guard change the same and neighbouring lines from different cores."""
+        self.run_storm('race', self.text, """
+int main() {
+  attach(336, stuck);
+  attach(337, stuck);
+  std::atomic<bool> stop{false};
+  std::thread guard([&] {
+    while (!stop) {
+      for (unsigned slot : {0u, 1u}) {
+        { SpiOwnerHeld held; spiOwnerChange(slot, kSpiOffGuard, 0); }
+        assert(!enabled(336 + slot));                     // nobody but the guard ends the guard's pause
+        { SpiOwnerHeld held; spiOwnerChange(slot, 0, kSpiOffGuard); }
+      }
+    }
+  });
+  std::thread other([&] { for (unsigned n = 0; n < 200000; ++n) armcpu_spi_mask(337, n & 1); });
+  for (unsigned n = 0; n < 200000; ++n) {
+    armcpu_spi_mask(336, true);
+    assert(!enabled(336));                                // once masked by its driver, off until its driver says so
+    armcpu_spi_mask(336, false);
+  }
+  other.join();
+  stop = true;
+  guard.join();
+  armcpu_spi_mask(337, false);
+  assert(enabled(336) && enabled(337) && gSpiGuard[0].off == 0);
+}
+""")
+
+    def test_storm_the_mask_cannot_end_is_counted(self):
+        """No panic: a controller that ignores the mask, and a timer interrupt that never stops."""
+        self.run_storm('deaf', self.text, """
+int main() {
+  World w;
+  attach(336, stuck);
+  level[336] = true;
+  deafController = true;
+  w.run(now + ms(200));
+  assert(armcpu_spi_storm_count >= 1 && armcpu_spi_storm_count <= 5 && gSpiGuard[0].deaf > 20 && logged == 1);
+  deafController = false;
+  level[336] = false;
+  level[27] = true;
+  const uint64_t storms = armcpu_spi_storm_count;
+  w.run(now + ms(200));                                   // the timer's own interrupt is not the guard's
+  assert(armcpu_spi_storm_count == storms && armcpu_timer_interrupts > 1000);
+}
+""")
 
 if __name__ == '__main__':
     unittest.main()

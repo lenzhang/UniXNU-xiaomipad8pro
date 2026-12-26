@@ -5,3 +5,4 @@
 - `0008-self-ipi-default-on.patch` restores the boot self-IPI default of ArmCpu `b83b1ac2` (the installed June source: on, `armcpu-self-ipi=0` disables), which `16040839` ships off.
 - `0009-timer-stats-mach-timebase.patch` is a local correction to 0006. The 50, 200 and 1000 µs boundaries and maximum lateness use Mach ticks because both the deadline and the sample are in that domain. The raw counter can run at a different frequency.
 - `0010-irq-drain-record.patch` adds the last INTID of the longest interrupt drain beside `armcpu_irq_long_drains` and `armcpu_irq_drain_most`, and prints the three as the last line of `machdep.armcpu_timer_stats`.
+- `0011-spi-storm-guard.patch` follows [UniXNU/ArmCpu](https://github.com/UniXNU/ArmCpu) `3c8744f` (BSD-2-Clause-Patent); what it takes and what is local is in [NOTICE-idle.md](NOTICE-idle.md).
