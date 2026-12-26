@@ -381,7 +381,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
         {__atomic_store_n(&size_count_[i],uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&size_bytes_[i],uint64_t(0),__ATOMIC_RELAXED);}
 #endif
     vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
-    next_handle_=1;open_=true;retry_fence_=0;scanout_={};source_=NativeAdrenoRingSourceExternal;
+    next_handle_=1;open_=true;retry_fence_=0;scanout_={};setSource(NativeAdrenoRingSourceExternal);
     queues_[0]={0,true};
     /* Each client is a new GPU context for the CP (the ring's context entry when the submitting client changes). */
     static uint32_t contexts;
@@ -424,7 +424,7 @@ IOReturn NativeAdrenoUserClient::close()
     free_oldest_=free_newest_=0;fresh_=0;
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
-    source_=NativeAdrenoRingSourceExternal;
+    setSource(NativeAdrenoRingSourceExternal);
     priority_={1,3};
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     surface_ops_=nullptr;
@@ -1102,10 +1102,11 @@ void NativeAdrenoUserClient::noteSurfaces(const Entry *pinned,uint32_t fence)
 {
     const bool complete=surface_manifest_ && surface_complete_;
     /* What an incomplete manifest leaves is what the job may write: right for a locker, no evidence of a picture. */
-    if(!complete && pinned)native_adreno_frame_ledger.unlisted((source_&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift);
+    if(!complete && pinned)native_adreno_frame_ledger.unlisted(source_>>NativeAdrenoRingRowShift);
+    const uint32_t reader=complete?reader_:0;
     if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true,source_);
     for(;pinned;pinned=pinned->next_surface)
-        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u),complete?source_:0u);
+        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u),reader);
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {

@@ -204,7 +204,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id,0,{},{0,0,surface_id,uint32_t(bytes>>12)}};
+    *record={{0,0},surface,surface_id,0,{},{0,nullptr,surface_id,uint32_t(bytes>>12)}};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -241,33 +241,37 @@ template<class Use> bool withRecord(IOSurface *surface,Use use)
     return record!=nullptr;
 }
 
-void submitted(void *surface,uint32_t fence,bool write,uint32_t source)
+__attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *record,uint32_t fence,uint32_t source)
 {
-    auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
-    Record *record=recordOf(cache);
-    if(write) {
-        const int self=proc_selfpid();
-        const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
-        if(record->scanout.used()) {
-            IOLockLock(gLock);
-            gScanout.wrote(record->scanout,!last || last==self);
-            IOLockUnlock(gLock);
-        }
+    const int self=proc_selfpid();
+    const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
+    if(record->scanout.used()) {
+        IOLockLock(gLock);
+        gScanout.wrote(record->scanout,!last || last==self);
+        IOLockUnlock(gLock);
     }
     if(source) {
         /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
-        const bool render=(source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender;
-        if(write)native_adreno_frame_ledger.wrote(record->frames,(source&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift,render,fence);
-        else if(render)native_adreno_frame_ledger.read(record->frames,fence);
+        if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native_adreno_frame_ledger.covered(record->frames,fence);
+        else native_adreno_frame_ledger.wrote(record->frames,source>>NativeAdrenoRingRowShift,fence);
     }
-    record->fences.submitted(fence,write);
+    record->fences.submitted(fence,true);
     /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
-    if(!write || record->surface->getCurrentDeviceCache()==cache)return;
+    if(record->surface->getCurrentDeviceCache()==cache)return;
     cache->setCurrent();
     /* The pixels are in the surface's own memory. Without this a current cache means they are not, and IOSurface would empty that
      * memory when the surface becomes volatile. */
     cache->processorDataUpdated(false);
     count(gStats.made_current);
+}
+/* A job holds many surfaces and writes one or two: holding one stays without a stack frame. */
+void submitted(void *surface,uint32_t fence,bool write,uint32_t source)
+{
+    auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
+    Record *record=recordOf(cache);
+    if(write) {written(cache,record,fence,source);return;}
+    record->fences.submitted(fence,false);
+    if(source)native_adreno_frame_ledger.read(record->frames,fence);
 }
 
 void detach(void *surface)

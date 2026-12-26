@@ -44,7 +44,9 @@ Text print(const L &ledger,uint32_t issued=0)
 {
     Text t;
     char line[NativeAdrenoFrameLineBytes];
-    const int error=ledger.print(line,1234,issued,issued,[](uint64_t ticks) {return ticks/1000;},
+    const std::unique_ptr<L> copy(new L{});
+    while(!ledger.snapshot(*copy))std::this_thread::yield();
+    const int error=copy->print(line,1234,issued,issued,[](uint64_t ticks) {return ticks/1000;},
         [&t](const char *text,size_t length) {t.all.append(text,length);return 0;});
     EXPECT(!error);
     std::istringstream lines(t.all);
@@ -69,7 +71,7 @@ struct Desk {
     uint32_t write(uint32_t row,std::initializer_list<Surface *> surfaces)
     {
         next();
-        for(auto *s:surfaces)ledger->wrote(*s,row,row==ws,fence);
+        for(auto *s:surfaces)ledger->wrote(*s,row,fence);
         return fence;
     }
     void draw(Surface &s) {write(app,{&s});}
@@ -77,11 +79,11 @@ struct Desk {
     void compose(std::initializer_list<Surface *> surfaces,Surface *target=nullptr)
     {
         next();
-        if(target)ledger->wrote(*target,ws,true,fence);
+        if(target)ledger->covered(*target,fence);
         for(auto *s:surfaces)ledger->read(*s,fence);
         if(target)ledger->read(*target,fence);   /* a writer's own job reports its surface as used too */
     }
-    uint64_t of(uint32_t row,NativeAdrenoFrameCount what) const {return ledger->rowCount(row,what);}
+    uint64_t of(uint32_t row,NativeAdrenoFrameCount what) const {return ledger->rowCount(NativeAdrenoFrameRowOf(row),what);}
     uint64_t of(NativeAdrenoFrameCount what) const {return of(app,what);}
     bool counts(uint64_t pictures,uint64_t read,uint64_t replaced,uint64_t reread) const
     {return of(Pictures)==pictures && of(Read)==read && of(Replaced)==replaced && of(Reread)==reread;}
@@ -195,10 +197,10 @@ void rereadAndOwners()
     EXPECT(d.counts(1,1,0,2));
     /* The render server's own drawing is nobody's picture, neither its target nor what it reads back. */
     d.compose({},&own);d.compose({&own});d.compose({&own});
-    EXPECT(!d.of(d.ws,Pictures) && !d.of(d.ws,Read) && !d.of(d.ws,Reread) && d.of(d.ws,Private)==1);
+    EXPECT(!d.of(d.ws,Pictures) && !d.of(d.ws,Read) && !d.of(d.ws,Reread));
     /* It draws over an unread picture of the app. */
     d.draw(a);d.compose({},&a);d.compose({&a});
-    EXPECT(d.counts(2,1,1,2) && d.of(d.ws,Writes)==1);
+    EXPECT(d.counts(2,1,1,2));
     d.draw(a);d.compose({&a});
     EXPECT(d.counts(3,2,1,2));
     /* A second process draws into the surface: its picture, and the one before was replaced. */
@@ -216,7 +218,7 @@ void rereadAndOwners()
     Surface s{};
     e.draw(s);e.compose({&s});
     const uint32_t first=e.next(),second=e.next();
-    e.ledger->wrote(s,e.app,false,second);e.ledger->wrote(s,e.app,false,first);
+    e.ledger->wrote(s,e.app,second);e.ledger->wrote(s,e.app,first);
     e.ledger->read(s,first);                            /* its write is the newer one's: this read is before it */
     EXPECT(e.counts(2,1,0,0) && e.ledger->totalOf(NativeAdrenoFrameLateReads)==1);
 }
@@ -245,11 +247,11 @@ void processes()
     Desk d;
     L &l=*d.ledger;
     /* One row for all connections of a process. */
-    EXPECT(l.open(20,"Maps",false,0)==d.app && d.app>=NativeAdrenoFrameFirst);
+    EXPECT(l.open(20,"Maps",false,0)==d.app && NativeAdrenoFrameRowOf(d.app)>=NativeAdrenoFrameFirst);
     l.close(d.app,5);
     Surface a{};
     d.draw(a);d.compose({&a});d.draw(a);
-    l.tally(d.app,Ticks,7000000);l.tally(d.app,Jobs,3);
+    l.tally(NativeAdrenoFrameRowOf(d.app),Ticks,7000000);l.tally(NativeAdrenoFrameRowOf(d.app),Jobs,3);
     l.close(d.app,d.fence);
     /* The process ended: its row can still be read. The same pid again is a new row, not the old counts. */
     const uint32_t again=l.open(20,"Maps",false,d.fence);
@@ -280,23 +282,26 @@ void processes()
     m.close(NativeAdrenoFrameOther,e.fence);                       /* a connection without a row */
     const uint32_t second=rows[3],first=rows[7];
     e.write(first,{&s});e.compose({&s});e.write(first,{&s});
-    m.tally(first,Ticks,5000000);
+    m.tally(NativeAdrenoFrameRowOf(first),Ticks,5000000);
     const uint32_t last=e.fence;
     m.close(first,last);m.close(second,last);
     EXPECT(m.open(500,"new",false,last-1)==NativeAdrenoFrameOther);
-    EXPECT(m.open(500,"new",false,last)==first && m.open(501,"new too",false,last)==second);
+    const uint32_t taken=m.open(500,"new",false,last),taken2=m.open(501,"new too",false,last);
+    EXPECT(taken!=first && NativeAdrenoFrameRowOf(taken)==NativeAdrenoFrameRowOf(first) && NativeAdrenoFrameRowOf(taken2)==NativeAdrenoFrameRowOf(second));
     EXPECT(!e.of(first,Pictures) && !e.of(first,Ticks));
     EXPECT(e.of(NativeAdrenoFrameGone,Pictures)==2 && e.of(NativeAdrenoFrameGone,Read)==1 && e.of(NativeAdrenoFrameGone,Ticks)==5000000);
     /* The dead process' picture is overwritten after its row went on: not the new process' loss. */
-    e.write(second,{&s});
-    EXPECT(!e.of(first,Replaced) && e.of(NativeAdrenoFrameGone,Replaced)==1 && e.of(second,Pictures)==1);
+    e.write(taken2,{&s});
+    EXPECT(!e.of(taken,Replaced) && e.of(NativeAdrenoFrameGone,Replaced)==1 && e.of(taken2,Pictures)==1);
+    m.close(first,last);                                /* the old connection's word closes nothing of the new process */
+    EXPECT(m.open(500,"new",false,last)==taken);
 }
 
 void text()
 {
     /* The longest lines fit; a name cannot break one. */
     Desk d;
-    for(unsigned what=0;what<NativeAdrenoFrameCounts;++what)d.ledger->tally(d.app,NativeAdrenoFrameCount(what),UINT64_MAX);
+    for(unsigned what=0;what<NativeAdrenoFrameCounts;++what)d.ledger->tally(NativeAdrenoFrameRowOf(d.app),NativeAdrenoFrameCount(what),UINT64_MAX);
     for(unsigned what=0;what<NativeAdrenoFrameTotals;++what)d.ledger->total(what,UINT64_MAX);
     d.ledger->open(INT32_MIN,"a b=c\nend rows=0 and more",false,0);
     Surface s{0,0,UINT32_MAX,UINT32_MAX};
@@ -320,9 +325,9 @@ void passes()
     L &l=*d.ledger;
     const auto pass=[&l](std::vector<std::pair<uint32_t,uint64_t>> jobs,uint32_t lost) {
         L::Pass p(l);
-        for(const auto &j:jobs)p.job(j.first,j.second);
+        for(const auto &j:jobs)p.job(NativeAdrenoFrameRowOf(j.first),j.second);
         p.lost(lost);
-        p.end([&jobs](auto untimed) {for(const auto &j:jobs)untimed(j.first);});
+        p.end([&jobs](auto untimed) {for(const auto &j:jobs)untimed(NativeAdrenoFrameRowOf(j.first));});
     };
     pass({{d.app,5}},0);pass({{d.app,7},{d.app,0}},0);
     EXPECT(d.of(Ticks)==12 && d.of(Jobs)==3 && !d.of(Untimed));
@@ -348,7 +353,7 @@ void threads(unsigned rounds)
     std::vector<std::thread> work;
     std::vector<uint64_t> writes(Apps);
     for(unsigned a=0;a<Apps;++a)work.emplace_back([&,a] {
-        for(unsigned i=0;i<rounds;++i)for(unsigned job=0;job<1+a%2;++job) {ledger.wrote(chains[a][i%3],rows[a],false,++fence);++writes[a];}
+        for(unsigned i=0;i<rounds;++i)for(unsigned job=0;job<1+a%2;++job) {ledger.wrote(chains[a][i%3],rows[a],++fence);++writes[a];}
     });
     std::thread compositor([&] {
         while(!stop) {
@@ -360,7 +365,7 @@ void threads(unsigned rounds)
     std::thread openers([&] {
         while(!stop) {
             const uint32_t row=ledger.open(99,"short lived",false,fence);
-            ledger.tally(row,Jobs);
+            ledger.tally(NativeAdrenoFrameRowOf(row),Jobs);
             ledger.close(row,fence);
         }
     });
@@ -381,7 +386,7 @@ void threads(unsigned rounds)
     const uint32_t f=++fence;
     uint64_t unread=0,lines=0;
     for(unsigned a=0;a<Apps;++a) {
-        const auto of=[&](NativeAdrenoFrameCount what) {return ledger.rowCount(rows[a],what);};
+        const auto of=[&](NativeAdrenoFrameCount what) {return ledger.rowCount(NativeAdrenoFrameRowOf(rows[a]),what);};
         unread=of(Pictures)-of(Read)-of(Replaced);
         EXPECT(unread<=3 && of(Writes)+of(Private)==writes[a]);
         for(auto &s:chains[a])ledger.read(s,f);
@@ -389,7 +394,7 @@ void threads(unsigned rounds)
         lines+=of(Pictures);
     }
     for(const auto &s:print(ledger).surfaces)lines-=std::stoull(s.at("pictures"));
-    EXPECT(!lines && composed && !ledger.rowCount(ws,Pictures));
+    EXPECT(!lines && composed && !ledger.rowCount(NativeAdrenoFrameRowOf(ws),Pictures));
 }
 }
 

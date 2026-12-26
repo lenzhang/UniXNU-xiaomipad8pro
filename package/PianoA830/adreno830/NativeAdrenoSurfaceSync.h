@@ -33,7 +33,8 @@ struct NativeAdrenoSurfaceOps {
     /* The surface with this IOSurfaceID as `task` sees it. bytes: the import's, for the frame ledger's line. */
     IOReturn (*attach)(uint32_t surface_id,uint64_t bytes,void *task,void **surface);
     /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. source: the
-     * connection's (NativeAdrenoRing.h), 0 for a job without a complete manifest: the frame ledger does not see it. */
+     * connection's (NativeAdrenoUserClient::source()), 0: nothing for the frame ledger (a job without a complete manifest, or a surface
+     * another process than the render server only holds). */
     void (*submitted)(void *surface,uint32_t fence,bool write,uint32_t source);
     void (*detach)(void *surface);
 };

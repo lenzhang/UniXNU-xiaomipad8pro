@@ -1001,7 +1001,7 @@ void frameLedger()
     b.client.setRenderServer(true);b.client.setFrameRow(ws);
     EXPECT(b.client.source()==(NativeAdrenoRingSourceRender|ws<<NativeAdrenoRingRowShift));
     const uint64_t draw[2]={a.surface(90),a.surface(91)},read[2]={b.surface(90),b.surface(91)},own=b.surface(92),atlas=a.surface(92);
-    const auto of=[&](uint32_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(row,what);};
+    const auto of=[&](uint32_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(NativeAdrenoFrameRowOf(row),what);};
     const auto late=ledger.totalOf(NativeAdrenoFrameLateReads);
     for(unsigned i=0;i<10;++i) {
         gpu->complete(a.submit({{draw[i%2],true},{atlas,false}}));
@@ -1010,7 +1010,7 @@ void frameLedger()
     }
     EXPECT(of(app,NativeAdrenoFramePictures)==10 && of(app,NativeAdrenoFrameRead)==10 && !of(app,NativeAdrenoFrameReplaced));
     EXPECT(of(app,NativeAdrenoFrameWrites)==16 && of(app,NativeAdrenoFramePrivateWrites)==4 && !of(app,NativeAdrenoFrameUnlisted));
-    EXPECT(!of(ws,NativeAdrenoFramePictures) && of(ws,NativeAdrenoFramePrivateWrites)==10);
+    EXPECT(!of(ws,NativeAdrenoFramePictures) && !of(ws,NativeAdrenoFrameWrites));
     EXPECT(of(app,NativeAdrenoFrameJobs)==20 && of(ws,NativeAdrenoFrameJobs)==10 && of(app,NativeAdrenoFrameTicks) && of(ws,NativeAdrenoFrameTicks));
     /* The app reads its own surface back; without a complete manifest nothing says what was written: neither is a picture or a read. */
     gpu->complete(a.submit({{draw[0],false}}));

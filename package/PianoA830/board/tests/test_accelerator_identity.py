@@ -68,7 +68,7 @@ static IOSurfaceRoot *surfaceRoot() {return hostSurfaces.asRoot();}
 static void *import()
 {
     void *cache=nullptr;
-    const IOReturn status=native_adreno_surface_ops.attach(7,&hostSurfaces,&cache);
+    const IOReturn status=native_adreno_surface_ops.attach(7,4096,&hostSurfaces,&cache);
     EXPECT(status==(cache?kIOReturnSuccess:kIOReturnNotReady));
     return cache;
 }
@@ -83,7 +83,7 @@ int main()
     EXPECT(!import());                                /* nothing names the GPU yet: refused, not keyed to something else */
     EXPECT(accelerator.start(&published) && accelerator.registered && accelerator.retained==1);
     EXPECT(imported);                                 /* ready for the first client that finds the service */
-    native_adreno_surface_ops.submitted(imported,1,true);
+    native_adreno_surface_ops.submitted(imported,1,true,0);
     EXPECT(surface->registry_id==accelerator.id);
     EXPECT(NativeAdrenoSurfaceSyncStart(&published,surfaceRoot,&surfaceWaiter)==kIOReturnBusy);
     native_adreno_surface_ops.detach(imported);
@@ -115,6 +115,7 @@ def main():
         (temp / 'identity.cpp').write_text(fixture)
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
                         '-fno-sanitize-recover=all', '-DADRENO830_HOST_TEST', '-I', temp, '-I', CORE, '-I', CORE / 'tests',
+                        '-I', CORE.parent / 'kits/AdrenoPM4', CORE / 'Adreno830Status.cpp',
                         temp / 'identity.cpp', CORE / 'tests/A830HostSched.cpp', '-o', temp / 'identity'], check=True)
         return subprocess.run([temp / 'identity']).returncode
 
