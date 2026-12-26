@@ -40,7 +40,7 @@ index b11d990..ddcd0b2 100644
  	uint8_t pon = 0, misc = 0;
  	bool pon_ok = (b->src & (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN)) &&
  	    piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
- 	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
+ 	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_supply_read(b, &misc);
 -	return piano_pm_wake_check(b, pon_ok, pon, (b->src & PIANO_SRC_LID) ? piano_hall[1] : 0,
 -	    (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0, usb_ok, misc);
 +	/* k27 0186: the keyboard's latch first, so that the hall reading that judges its edge is the later one */
