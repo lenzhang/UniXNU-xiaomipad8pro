@@ -5,10 +5,13 @@
 
 namespace {
 unsigned expectations, failures;
-void expect(bool ok)
+void expect(bool ok, unsigned line = __builtin_LINE())
 {
   ++expectations;
-  if (!ok) std::fprintf(stderr, "failed expectation %u\n", expectations), ++failures;
+  if (!ok) {
+    std::fprintf(stderr, "failed expectation at line %u\n", line);
+    ++failures;
+  }
 }
 
 constexpr uint32_t high = kUtilOne, low = high / 4;
@@ -32,11 +35,12 @@ void replay(const char *name, unsigned cpu, uint64_t gap, uint64_t wait, bool sl
   const uint32_t raw = uint32_t(std::lround(low * std::exp2(-double(gap) / halfLife)));
   expect(out == high);
   expect(t.stamp == at && t.util == t.fiUtil && std::abs(int(t.util) - int(raw)) <= 4);
-  expect(t.fiEst == (slept ? high - (high - low) / 4 : high));
+  const auto expected = slept ? high - (high - low) / 4 : high;
+  expect(t.fiEst == expected);
   std::printf("%-15s cpu=0->%u gap=%llu wait=%llu util=%u fi=%u out=%u est=%u\n", name, cpu,
               (unsigned long long)gap, (unsigned long long)wait, t.util, t.fiUtil, out, t.fiEst);
   quantum(cpu, at + 100, user);
-  expect(t.stamp == at && t.fiUtil == t.util && t.fiEst == (slept ? high - (high - low) / 4 : high));
+  expect(t.stamp == at && t.fiUtil == t.util && t.fiEst == expected);
   switchAt(cpu, at + 200, user, idle);
   at += 40 * halfLife;  // independent core histories
 }
@@ -74,6 +78,41 @@ void interrupted()
   expect(t.fiUtil == high && t.util == high && t.fiEst == high);
   std::printf("sustained       util=%u fi=%u est=%u\n", t.util, t.fiUtil, t.fiEst);
 }
+
+void clockAndRounding()
+{
+  // Cross 32 bits between dispatches. Delay callback delivery independently
+  // of the event stamps, like a busy interrupt path. Neither delay is work.
+  at = (uint64_t(1) << 32) - halfLife;
+  ThreadLoad t{};
+  t.stamp = at;
+  t.util = high / 2;
+  t.fiUtil = low;
+  perfcontrol_thread_data user{7, &t};
+  switchAt(0, at, idle, user);
+  at += halfLife;
+  nowUs = at + 700;
+  installed->csw(CONTEXT_SWITCH, 0, at, 0, &user, nullptr, nullptr, nullptr);
+  expect(t.stamp == at && t.util == 3 * high / 4 && t.fiUtil == 5 * high / 8);
+  expect(t.fiEst == t.fiUtil);  // immediate rise
+  at += halfLife;
+  user.scheduling_latency_at_same_basepri = halfLife;
+  nowUs = at + 1300;
+  installed->csw(CONTEXT_SWITCH, 6, at, 0, nullptr, &user, nullptr, nullptr);
+  expect(t.stamp == at && t.util == 3 * high / 8 && t.fiUtil == 5 * high / 16);
+  expect(t.fiEst == 5 * high / 8);
+  switchAt(6, at, user, idle);
+
+  for (unsigned lead : {high / 100 - 1, high / 100}) {
+    t.fiEst = t.fiUtil + lead;
+    const auto before = t.fiEst;
+    // One tick outside the reported wait. Take the step before raw decay.
+    user.scheduling_latency_at_same_basepri = halfLife - 1;
+    switchAt(6, at += halfLife, idle, user);
+    expect(t.fiEst == before - (lead < high / 100 ? 0 : lead / 4));
+    switchAt(6, at, user, idle);
+  }
+}
 }  // namespace
 
 int main()
@@ -88,6 +127,7 @@ int main()
   replay("long wait", 0, 40 * halfLife, 40 * halfLife, false);
   replay("long sleep", 0, 40 * halfLife, 0, true);
   interrupted();
+  clockAndRounding();
   std::printf("decay_host: %u failed of %u expectations, %u harness checks passed\n", failures, expectations, checks);
   return failures != 0;
 }
