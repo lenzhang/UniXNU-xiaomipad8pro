@@ -1,0 +1,10 @@
+SPDX-License-Identifier: APSL-2.0
+Copyright (c) 2026 yzddmr6 and contributors
+
+Origin: yzddmr6/onepluspad-2pro-macos bb625f3ca7d6757addf1d1fbf52e2f51b949ccaf
+kernel/patches/xnu-12377.121.6/local/config-take-the-rest-of-the-options-a-Mac-s-kernel-has.patch
+Checked through 8ba1bacd308cd8c9f370867ffa0f331450a854c4, including the
+adjacent .patch.license and the following assertions patch in the series.
+
+0156-k27-shared-auth-and-desktop.patch adds only config_appledouble from
+this change to Piano's FILESYS_BASE. The other board options stay local.
