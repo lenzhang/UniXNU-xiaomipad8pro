@@ -347,6 +347,80 @@ uint64_t nowMs()
   return ns / 1000000;
 }
 
+// Only history uses sleep-inclusive time. No policy deadlines use this clock.
+uint64_t sessionTimeMs()
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
+  return ns / 1000000;
+}
+
+// Owned by the policy worker. Protocol names are static ChargePathName strings.
+// One session per physical source, independent of pump handback and codec generations.
+struct ChargeHistory {
+  struct Summary {
+    const char *protocol = "unknown";
+    uint64_t durationMs = 0, samples = 0;
+    uint32_t peakMW = 0;   // charging only, net into both packs, after conversion
+  } live, last;
+  uint64_t count = 0, published = 0, started = 0, after = 0;
+  bool active = false, committed = false, disconnected = false, replug = false;
+  unsigned orientation = 0;
+
+  void resume(uint64_t now)
+  {
+    after = now;
+    committed = disconnected = replug = false;
+  }
+
+  // An initial UCSI confirmation can lag the PMIC. It must not close the
+  // session just opened from CC. A later connect change can span both edges.
+  void connector(bool sink, bool change)
+  {
+    if (active && committed && sink && (change || disconnected)) replug = true;
+    disconnected = !sink;
+    if (sink) committed = true;
+  }
+
+  void observe(uint64_t now, bool sink, bool gone, unsigned cc)
+  {
+    edge(now, sink, gone, replug || (sink && orientation && cc && cc != orientation));
+    if (gone) {
+      orientation = 0;
+      committed = false;
+    } else if (sink && cc) orientation = cc;
+    replug = false;
+  }
+
+  void edge(uint64_t now, bool supply, bool gone, bool replaced)
+  {
+    if (active && (gone || replaced)) {
+      last = live;
+      last.durationMs = now >= started ? now - started : 0;
+      ++count;
+      active = false;
+    }
+    if (!active && supply && !gone) {
+      live = {};
+      started = after = now;
+      active = true;
+    }
+  }
+
+  void measure(uint64_t now, uint64_t sampled, int32_t netMW, const char *protocol)
+  {
+    // Same maximum age as LinkView. Do not relabel cached gauge data after a path change.
+    if (!active || sampled <= after || sampled > now || now - sampled > 45000) return;
+    after = sampled;
+    const uint32_t charge = netMW > 0 ? uint32_t(netMW) : 0;
+    if (!live.samples || charge > live.peakMW) {
+      live.peakMW = charge;
+      live.protocol = protocol;
+    }
+    ++live.samples;
+  }
+};
+
 // Explicit ldr/str, as PianoDwc3 does: every store from a general register.
 inline uint32_t rd32(uintptr_t a)
 {
@@ -798,6 +872,9 @@ class PianoPower : public IOService {
   bool fHandoverFault = false;   // latched diagnostic for sleep or shutdown handover timeouts
   void applyChargeRequest(uint64_t now);
   void sampleSafety(uint64_t now, I2cBus *cpBus = nullptr);
+  ChargeHistory fHistory{};
+  uint64_t fPackContinuousMs = 0;
+  void publishLastCharge();
   void publishCharge(uint64_t now, const piano_board_temps *board);
 
   PianoAdspChannel *fChannel = nullptr;
@@ -1244,6 +1321,30 @@ void PianoPower::sampleSafety(uint64_t now, I2cBus *cpBus)
   fSafetyMs = now;
 }
 
+// A single property replacement on completion. A failed allocation leaves the
+// previous dictionary intact and the worker retries on the next decision.
+void PianoPower::publishLastCharge()
+{
+  if (fHistory.published == fHistory.count) return;
+  OSDictionary *record = OSDictionary::withCapacity(5);
+  if (!record) return;
+  auto add = [&](const char *key, uint64_t value) {
+    OSNumber *number = OSNumber::withNumber(value, 64);
+    if (!number) return false;
+    bool ok = record->setObject(key, number);
+    number->release();
+    return ok;
+  };
+  const auto &last = fHistory.last;
+  OSString *protocol = OSString::withCString(last.protocol);
+  if (protocol && record->setObject("Protocol", protocol) && add("Completion", fHistory.count) &&
+      add("DurationMS", last.durationMs) && add("Samples", last.samples) &&
+      (!last.samples || add("PeakNetBatteryMW", last.peakMW)) && setProperty("PianoLastCharge", record))
+    fHistory.published = fHistory.count;
+  if (protocol) protocol->release();
+  record->release();
+}
+
 void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
 {
   const PianoChargeState &s = fLink.st;
@@ -1443,6 +1544,9 @@ void PianoPower::publishCharge(uint64_t now, const piano_board_temps *board)
     // named as the top bar names it
     const char *name = piano_charge_path_name(path);
     if (gCpSess && gCpSess->st.state >= PIANO_CPS_OPENING && gCpSess->st.state <= PIANO_CPS_CV) name = "MiPPS pump";
+    if (!fHandover.active() && s.attached && !p.own_bus && (x.valid & PIANO_CHG_IN_GAUGES) &&
+        (x.valid & PIANO_CHG_IN_TYPEC) && x.typec_source)
+      fHistory.measure(sessionTimeMs(), fPackContinuousMs, batMw, name);
     OSString *osname = OSString::withCString(name);
     if (osname) {d->setObject("ChargePathName", osname); osname->release();}
     n("ChargePathPump", gCpSess && gCpSess->st.state >= PIANO_CPS_OPENING && gCpSess->st.state <= PIANO_CPS_CV ? 1u : 0u);
@@ -2656,6 +2760,7 @@ void PianoPower::sampleGauges(bool readTimes)
   for (unsigned i = 0; i < 2; ++i)
     fPack[i] = gBuses[i].sda.page.va && gBuses[i].scl.page.va ? readBus(gBuses[i], readTimes) : GaugeReading();
   fPackMs = nowMs();
+  fPackContinuousMs = sessionTimeMs();
   fBattery = combinePacks(fPack, 2);
   piano_mca_battery_temperature(&fMca, fBattery.ok, fBattery.tempDeciC / 10);
 }
@@ -3675,6 +3780,8 @@ void PianoPower::serviceMca(uint64_t now)
     if (fPolicyOn && length >= 12 && data[0] == 0x0b && data[1] == 0x80 && !data[2] && !data[3]) {
       const uint32_t seq = fContract.seq;
       const int cr = fLink.receiveContract(fMca, fContract, now, data, length);
+      if (fContract.seq != seq && fContract.status_valid && !fHandover.active())
+        fHistory.connector(fContract.connected && fContract.sink, fContract.stage_connect_event);
       if (gArgs.dpLive) {
         if (fContract.seq != seq) fDpStatusCommitted = fDpStatusRequest;
         publishDpUsbc();
@@ -4497,7 +4604,10 @@ void PianoPower::stepPolicy(uint64_t now)
       fWopAttachedBeforeSleep = fLink.st.attached != 0 || fWopPlanConsumer;
       note("policy: system sleep: handing the charger over (the class's 5 V limits%s), at most 2 s",
            fLink.cfg.limit ? ", charging stopped for the sleep below the limit" : "");
-    } else note("policy: awake again (wake %u)", sleepRequest >> 1);
+    } else {
+      fHistory.resume(sessionTimeMs());
+      note("policy: awake again (wake %u)", sleepRequest >> 1);
+    }
   }
   if (downAsk && !fShutdownSeen) {
     fShutdownSeen = true;
@@ -4593,6 +4703,18 @@ void PianoPower::stepPolicy(uint64_t now)
   LinkOutcome o;
   if (reachable) fLink.step(fMca, v, o);
   else o.handoverReady = !fLink.st.disabled && !fLink.st.pending && !(fLink.cfg.writes && fLink.cfg.limit);
+  // Prefer the fresh CC observation. A voltage dip, policy generation reset or
+  // wake resync alone is not a disconnect. Keep a committed
+  // replug that completed between two samples, even on the same CC pin.
+  if (!fHandover.active() && !fShutdownSeen && (v.port || o.decided || fHistory.replug)) {
+    const bool known = v.port && v.port->ok;
+    const bool gone = known ? !v.port->attached || v.port->sinkSeen :
+                      o.decided && (fLink.in.physical_detach || fLink.plan.own_bus);
+    const bool sink = known ? v.port->sourceSeen :
+                      o.decided && (fLink.in.valid & PIANO_CHG_IN_TYPEC) && fLink.in.typec_source;
+    fHistory.observe(sessionTimeMs(), sink && !fLink.plan.own_bus, gone, known ? v.port->cc : 0);
+    publishLastCharge();
+  }
   if (fLink.in.physical_detach || (o.events & PIANO_CHG_EV_DETACH)) fWopAttachedBeforeSleep = false;
   if (o.events & PIANO_CHG_EV_ATTACH) wakeOnPlug(now, pianopower::kWopEdgeSource);   // owner UX 12-01: the source attach edge (WakeOnPlug.h)
   // chg-events (2026-12-01): the pump session evaluates on the attach/detach edge, not on its next idle tick. serviceCp's
