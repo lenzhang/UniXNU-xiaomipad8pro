@@ -51,4 +51,6 @@ bool flipPanelBegin(bool requireShadow = false);
 void flipPanelEnd(bool paused);
 bool flipPanelPaused();  // Caller holds the flip transaction lock.
 
+uint64_t flipIrqGated();  // display interrupts taken with the display clocks off: nothing read or acknowledged
+
 }  // namespace pianodpu

@@ -230,7 +230,9 @@ void service() {
     hw.fire(bits);
     std::vector<Access> expected{{'R',status,bits}};
     if (bits&4) expected.push_back({'W',clear,1});
+    expected.push_back({'W',pianoirq::kGicd+0x198,1u<<14});   // nothing clears the watchdog bit: the line goes off
     CHECK(hw.accesses==expected && gHw.waiter.now()==1 && gHw.videoIrqWatchdog()==1);
+    CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()));
     hw.statusValue=0;
     PumpPeer p;
     Layout l;

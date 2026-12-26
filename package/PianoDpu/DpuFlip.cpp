@@ -229,6 +229,7 @@ class KernelHw {
   volatile uint32_t sticky = 0;
   uint32_t seen = 0;
   bool attached = false;
+  volatile uint64_t gated = 0;   // SPI entries that found the display clocks off (machdep.piano_dpu_panel_state irq115_gated)
 
   bool clocksReady() const
   {
@@ -287,7 +288,15 @@ class KernelHw {
   static void handler(void *context)
   {
     KernelHw *h = static_cast<KernelHw *>(context);
-    if (!h->clocksReady()) return;
+    if (!h->clocksReady()) {
+      // Nothing of MDSS may be read, so nothing can drop the line: returning alone, a line that stays up is taken again for ever
+      // (gpu-sleep-irq, 2026-12-26). Nothing here switches these clocks off (DpuMdpClock.h moves PLL0 under a running branch), so
+      // there is no off and on to tie the line to: such an entry is a stray, and the storm guard takes the line off at the
+      // distributor after 2000 in 100 ms, the waits poll.
+      pianoirq::bump(h->gated);
+      if (h->line.stray()) h->waiter.kick();
+      return;
+    }
     const uint32_t bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
                                            [h](uint64_t pa, uint32_t v) {
                                              if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
@@ -936,6 +945,7 @@ bool flipPanelBegin(bool requireShadow)
 }
 
 bool flipPanelPaused() { return gPanelPaused; }
+uint64_t flipIrqGated() { return __atomic_load_n(&gHw.gated, __ATOMIC_RELAXED); }
 
 void flipPanelEnd(bool paused)
 {

@@ -9,8 +9,8 @@
 //   IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *router)
 //   uint64_t armcpu_spi_count(uint32_t intid)
 // attach: INTID 32..1019 (SPI + 32), Group 1, priority 0xa0, edge or level, routed to the boot CPU (GICD_IROUTER), enabled; one
-// handler per INTID (a second attach: kIOReturnExclusiveAccess), 16 slots, no detach and no mask (this kernel has no
-// armcpu_spi_disable/enable/mask). The handler runs in primary interrupt context before the EOI and must deassert a level source.
+// handler per INTID (a second attach: kIOReturnExclusiveAccess), 16 slots, no detach. Since then also armcpu_spi_mask(intid, masked):
+// GICD_ICENABLER / ISENABLER of an attached INTID. The handler runs in primary interrupt context before the EOI and must deassert a level source.
 // The platform registers no IOInterruptController for SPIs (only ArmCpu's per-CPU one), so IOService::registerInterrupt with
 // IOInterruptSpecifiers/IOInterruptControllers on a nub reaches nothing; the stock IOKit workloop shape is kept by a provider-less
 // IOInterruptEventSource that the SPI handler triggers (workLoopSource below).

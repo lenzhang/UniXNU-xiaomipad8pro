@@ -1821,13 +1821,13 @@ int panelModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
 int panelStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   if (req->newptr) return EPERM;
-  char text[640];
+  char text[704];
   const char *decline = panelSleepDecline();
   const PanelTraceReport &r = gPanelReport;
   const int n = snprintf(text, sizeof text,
                          "mode=%u sleep=%s why=\"%s\" state=%s sleeps=%u wakes=%u wake_fails=%u declines=%u last_decline=\"%s\" "
                          "dark_idle_mask=%u hz=%u serial=%u last=%s ok=%u latch=%08x dsc_flush=%x latched_us=%d pm_before=%02x/%s "
-                         "pm_after=%02x/%s oncmd=%u/%u pps=%02x/%s",
+                         "pm_after=%02x/%s oncmd=%u/%u pps=%02x/%s irq115_gated=%llu",
                          __atomic_load_n(&gPanelMode, __ATOMIC_RELAXED), decline || gPanelBroken ? "no" : "yes",
                          gPanelBroken ? "panel sleep is off for this boot after a failure" : decline ? decline : "ok",
                          gPanelUnsafe ? "fault" : gAsleep ? "asleep" : "awake", gSleeps, gPanelWakes, gPanelWakeFails, gPanelDeclines,
@@ -1835,7 +1835,7 @@ int panelStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
                          r.latch.dscFlush, r.pixelUs, unsigned(r.power[0].mode), r.power[0].attempted ? r.power[0].why : "-",
                          unsigned(r.power[1].mode), r.power[1].attempted ? r.power[1].why : "-", r.replay.sent,
                          r.replay.attempted ? r.replay.wanted : 0, unsigned(r.pps.command),
-                         r.pps.command ? r.pps.why : "-");
+                         r.pps.command ? r.pps.why : "-", static_cast<unsigned long long>(flipIrqGated()));
   const size_t len = n < 0 ? 0 : size_t(n) >= sizeof text ? sizeof text - 1 : size_t(n);
   text[len] = 0;
   return SYSCTL_OUT(req, text, len + 1);

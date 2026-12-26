@@ -1395,7 +1395,8 @@ The root-only live switch `machdep.piano_dpu_panel` (boot value `piano-dpu-panel
 | 2 | Read DCS `0x0a` (power mode) on DSI0 before `0x11` and after `0x29`. This is an observation only. |
 | 3 | Send `0x29` once more in video mode after the restart. |
 
-`machdep.piano_dpu_panel_state` reads the gate, the counts and the last latch and reads. `piano-dpu-panel-video-only` now
+`machdep.piano_dpu_panel_state` reads the gate, the counts, the last latch and reads, and `irq115_gated` (display
+interrupts taken with the display clocks off). `piano-dpu-panel-video-only` now
 defaults to 1. With the panel slice and `piano-dark-idle`, the dpu slot's dark branch is the panel sleep: 0 Hz scan-out. The GPU's
 DDR vote is raised for the scan-out rate before the restart. Host tests reproduce the dark wake with bit 1 and light it with the
 change, also when the latch waits for a frame.
