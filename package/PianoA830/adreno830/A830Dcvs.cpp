@@ -458,7 +458,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         syncVoted(now);
         const uint32_t epoch=power_->gmuEpoch();
         if(frameEpoch_!=epoch) {
-            frameEpoch_=epoch;
+            frameEpoch_=epoch;lastBusyPermille_=0;
             frameBase_=0;lastFrameDue_=0;
             for(auto &entry:deadlines_)entry={};
         }
@@ -854,7 +854,10 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         const uint32_t fence=slot.fence,epoch=slot.epoch;
         const uint64_t deadline=slot.deadlineNs,submittedGeneration=slot.generation;
         __atomic_store_n(&slot.state,0u,__ATOMIC_RELEASE);
-        if(epoch!=frameEpoch_ || !(generation&1u) || submittedGeneration!=generation || deadline<=now || fencePassed(retired,fence))continue;
+        // A display notification cannot create GPU work. Read the issued
+        // watermark after acquiring the notification, including at wrap.
+        if(epoch!=frameEpoch_ || !(generation&1u) || submittedGeneration!=generation || deadline<=now ||
+           fencePassed(retired,fence) || !fencePassed(power_->submittedSeqno(),fence))continue;
         DeadlineEntry *match=nullptr,*freeSlot=nullptr,*latest=nullptr;
         for(auto &entry:deadlines_) {
             if(entry.fence==fence) {match=&entry;break;}
