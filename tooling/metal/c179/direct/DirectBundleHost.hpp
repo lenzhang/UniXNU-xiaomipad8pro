@@ -131,6 +131,9 @@ extern "C" int thread_selfcounts(int type, void* buffer, size_t bytes);
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();
+// `hook` runs on the calling thread after each fence wait that may block, with none of the host's locks held; it may block
+// itself. nullptr: none.
+extern "C" void piano_phase3_host_after_fence_wait(void (*hook)());
 extern "C" void piano_phase3_host_release_fence();
 extern "C" bool piano_phase3_host_release_waiting_fence();
 extern "C" bool piano_phase3_host_interrupt_fence_wait(int status);
