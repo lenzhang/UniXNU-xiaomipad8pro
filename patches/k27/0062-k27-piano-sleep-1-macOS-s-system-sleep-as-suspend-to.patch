@@ -227,7 +227,7 @@ diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index c0abfe0..66b34c3 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
-@@ -650,6 +650,933 @@ piano_cpuidle_init(void)
+@@ -650,6 +650,969 @@ piano_cpuidle_init(void)
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_cpuidle_init);
  
@@ -247,7 +247,7 @@ index c0abfe0..66b34c3 100644
 + *   3. loops on the boot CPU in the same state (the last CPU of all: the deepest domain state allowed), its virtual timer the
 + *      poll clock (piano-sleep-poll ms), and reads the wake sources between polls (no driver code runs): the power key and
 + *      volume-down (PMK8550 PON INT_RT_STS through the SPMI observer channel), the cover opening (TLMM gpio80 level), the
-+ *      keyboard's status line (TLMM gpio95, latched by its owner), a USB-C attach change (the charger PMIC's Type-C block),
++ *      keyboard's status line (TLMM gpio95, latched by its owner), an external power change (USBIN and Type-C),
 + *      piano-sleep-max seconds, or a peripheral interrupt;
 + *   4. on wake: the power key's release, mach_absolute_time() moved back by the time asleep (it does not count sleep, as on a
 + *      Mac; the calendar is advanced by clock_wakeup_calendar through piano_s2idle_take_wake_utc), the others released and
@@ -300,7 +300,7 @@ index c0abfe0..66b34c3 100644
 +
 +static volatile uint32_t *piano_spmi_core, *piano_spmi_cnfg, *piano_spmi_obsv;
 +static uint32_t piano_spmi_count;
-+static int piano_pon_apid = -1, piano_typec_apid = -1;
++static int piano_pon_apid = -1, piano_typec_apid = -1, piano_usbin_apid = -1;
 +static volatile uint32_t *piano_hall, *piano_kbd_status;   /* TLMM pin pages: +0 CTL, +4 IO, +8 INTR_CFG, +0xc INTR_STATUS */
 +static bool piano_sleep_hw_ready;
 +static volatile uint32_t *piano_gicd;
@@ -443,6 +443,8 @@ index c0abfe0..66b34c3 100644
 +		return -1;
 +	}
 +	uint16_t typec = piano_pm_typec_address(best, subtype);
++	/* PianoPower/ChargerFix.h: USBIN is two blocks below Type-C on Piano (0x2900 / 0x2b00). */
++	piano_usbin_apid = piano_spmi_apid((7u << 8) | ((typec >> 8) - 2u));
 +	return piano_spmi_apid((7u << 8) | (typec >> 8));
 +}
 +
@@ -476,13 +478,47 @@ index c0abfe0..66b34c3 100644
 +	    piano_typec_apid);
 +}
 +
++/* Feed the generic bit-zero comparator a qualified external supply level, never raw CC.
++ * USBIN INT_RT_STS bit 4 is the measured plug indication (ChargerFix.h). On gain
++ * require the partner's Rp as in ChargerPmic.h. Do not turn an unsettled role
++ * or an observer failure into a loss. Confirm transitions on this same pass:
++ * even a single 100 ms poll can be the only one inside a short connection.
++ * No latch ownership, writes, new timers or delay in the frozen loop. */
++static bool
++piano_supply_read(const struct piano_pm_wake *base, uint8_t *level)
++{
++	uint8_t rt, again, port[6];
++	if (piano_usbin_apid < 0 || piano_spmi_read(piano_usbin_apid, 0x10, &rt, 1) != 0 || rt == 0xff) {
++		return false;
++	}
++	const bool powered = (rt & 0x10) != 0;
++	if (base == NULL || powered != base->usb_attached) {
++		if (powered) {
++			if (piano_spmi_read(piano_typec_apid, 0x06, port, sizeof(port)) != 0 ||
++			    port[0] == 0xff || port[5] == 0xff) {
++				return false;
++			}
++			if (!(port[5] & 1) || !(port[0] & 0x0e)) {
++				*level = 0;
++				return true;
++			}
++		}
++		if (piano_spmi_read(piano_usbin_apid, 0x10, &again, 1) != 0 ||
++		    again == 0xff || ((rt ^ again) & 0x10)) {
++			return false;
++		}
++	}
++	*level = powered;
++	return true;
++}
++
 +/* What the sources read before the suspend (thread context, interrupts on): an edge from there wakes. */
 +static void
 +piano_wake_baseline(struct piano_pm_wake *b)
 +{
 +	uint8_t pon = 0, misc = 0;
 +	bool pon_ok = piano_pon_apid >= 0 && piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
-+	bool usb_ok = piano_typec_apid >= 0 && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
++	bool usb_ok = piano_typec_apid >= 0 && piano_supply_read(NULL, &misc);
 +	piano_pm_wake_arm(b, piano_sleep_wake, piano_pon_apid >= 0, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
 +	    piano_kbd_status != NULL, piano_kbd_status ? piano_kbd_status[2] : 0,
 +	    usb_ok, misc);
@@ -495,7 +531,7 @@ index c0abfe0..66b34c3 100644
 +	uint8_t pon = 0, misc = 0;
 +	bool pon_ok = (b->src & (PIANO_SRC_POWER | PIANO_SRC_VOLUME_DOWN)) &&
 +	    piano_spmi_read(piano_pon_apid, PIANO_PON_RT_STS, &pon, 1) == 0;
-+	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
++	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_supply_read(b, &misc);
 +	return piano_pm_wake_check(b, pon_ok, pon, (b->src & PIANO_SRC_LID) ? piano_hall[1] : 0,
 +	    (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0, usb_ok, misc);
 +}
@@ -1246,7 +1282,7 @@ index 0e7f830..dd64d13 100644
 +#define PIANO_WAKE_ABORTED      1   /* a CPU did not park within 1 s: nothing was suspended */
 +#define PIANO_WAKE_POWER_KEY    2
 +#define PIANO_WAKE_LID          3   /* the cover opened (hall gpio80 high) */
-+#define PIANO_WAKE_USB          4   /* a USB-C attach or detach */
++#define PIANO_WAKE_USB          4   /* external power gained or lost */
 +#define PIANO_WAKE_VOLUME_DOWN  5
 +#define PIANO_WAKE_TIMER        6   /* piano-sleep-max */
 +#define PIANO_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */

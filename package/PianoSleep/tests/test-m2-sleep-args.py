@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Check actual M2 builder and isolate the sole intentional token delta."""
+from pathlib import Path
+import subprocess
+import unittest
+
+root = Path(__file__).resolve().parents[3]
+builder = 'tooling/k273/m2-sleep-args.py'
+
+
+def build(text):
+    env = {'__file__': str(root / builder), '__name__': 'profile'}
+    exec(compile(text, builder, 'exec'), env)
+    return env['build']()
+
+
+class Profile(unittest.TestCase):
+    def test_mask(self):
+        before = build(subprocess.check_output(['git', 'show', '70e96a37481e80142f6baa26d2529f3dd6167c09:' + builder],
+                                               cwd=root, text=True))
+        after = build((root / builder).read_text())
+        for a in (before, after):
+            self.assertIn('piano-sleep-poll=100', a[0].split())
+            self.assertIn('piano-sleep-sched=1', a[0].split())
+        self.assertIn('piano-sleep-wake=23', after[0].split())
+        wanted = dict(arg.partition('=')[::2] for arg in before[0].split())
+        wanted['piano-sleep-wake'] = '23'
+        self.assertEqual(wanted, dict(arg.partition('=')[::2] for arg in after[0].split()))
+        self.assertIn('piano-sleep-wake=23', after[3]['builder']['--arg'])
+
+
+if __name__ == '__main__':
+    unittest.main()
