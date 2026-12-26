@@ -1209,6 +1209,37 @@ void appProperties()
 // AverageBitRate), Quality 0..1 -> CQ, AverageBitRate -> VBR. The 10-bit gate
 // (machdep.piano_video_enc_10bit) moves live HEVC sessions to P010/Main10 and admits the PQ/HLG
 // transfer strings; everything HDR is refused while the gate is closed.
+// AIR1 control. Compare the published PixelFormatType graph with the
+// admission function used for both client lookup and locked input.
+void senderFormats() {
+  unsigned accepts=0,refusals=0;
+  for (bool ten : {false,true}) {
+    Plist tree;
+    const auto data=plistBytes(tree,vtencode::attributes(tree,320,240,ten));
+    e2host::PlistView view(data);
+    const auto fmt=view.key(view.top,"PixelFormatType").value();
+    std::vector<uint32_t> offered;
+    if (ten) offered.push_back(uint32_t(view.integer(fmt).value()));
+    else {
+      const auto list=view.references(fmt,false);
+      assert(list);
+      for (auto id:*list) offered.push_back(uint32_t(view.integer(id).value()));
+    }
+    for (auto pixel:{enc::k420v,enc::k420f,enc::kf420,enc::kBgra,enc::kX420,cc("v308"),cc("x444")}) {
+      const bool advertised=std::find(offered.begin(),offered.end(),pixel)!=offered.end();
+      const bool supported=ten ? pixel==enc::kX420 :
+          pixel==enc::k420v || pixel==enc::k420f || pixel==enc::kf420 || pixel==enc::kBgra;
+      const EncoderSurfaceFixture fixture(320,240,supported?pixel:enc::k420v,64);
+      auto bytes=fixture.record(SurfaceID);
+      EncoderSurfaceFixture::put(bytes,0x48,pixel,4);
+      vtcontract::Surface surface;
+      const bool admitted=vtcontract::encoderSurfaceResult(bytes.data(),bytes.size(),SurfaceID,surface,320,240,ten);
+      assert(admitted==advertised && advertised==supported);
+      admitted ? ++accepts : ++refusals;
+    }
+  }
+  std::printf("AIR1 local format matrix %u admits %u refusals\n",accepts,refusals);
+}
 void rateControlAndTenBit()
 {
   const auto closes = iris.closes.load();
@@ -1273,6 +1304,8 @@ void rateControlAndTenBit()
     assert(profiles && profiles->size() == 3 && *p.string((*profiles)[2]) == "HEVC_Main10_AutoLevel");
     assert(!h.send(h.createRequest(cc("hvc1"), vtencode::HevcHostID)));
     h.expect(cc("+enc"), 0);
+    assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("HEVC_Main444_AutoLevel"); })));
+    h.expect(cc("eset"), vtencode::Parameter);
     assert(!h.send(setValue(h, "ProfileLevel", [](Plist &q) { return q.string("HEVC_Main10_AutoLevel"); })));
     h.expect(cc("eset"), 0);
     h.configure(geometry.width, geometry.height, true);
@@ -2772,6 +2805,7 @@ int main(int argc, char **argv)
       fullRangeSource[UVOffset + row * UVPitch + x + 1] = 255;
     }
   }
+  senderFormats();
   defaultOff();
   encodeAndFlush();
   appProperties();
