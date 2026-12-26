@@ -1422,7 +1422,7 @@ class H4ScoSplitter {
     default: return 0;
     }
   }
-  uint8_t hdr_[4] = {}, scoBuf_[4 + 255] = {};
+  uint8_t hdr_[5] = {}, scoBuf_[4 + 255] = {};   // hdr_: the indicator and the longest header (ACL, ISO)
   uint8_t type_ = 0, code_ = 0, plen_ = 0, st2d_ = 0, rxLo_ = 0;
   uint16_t rxLen_ = 0;
   size_t have_ = 0, header_ = 0, remain_ = 0;
