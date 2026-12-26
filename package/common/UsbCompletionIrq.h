@@ -291,9 +291,7 @@ class UsbCompletionLine {
 
   void setEnabled(bool enable)
   {
-    const uint32_t reg = enable ? 0x100 + 4 * (kIntid / 32) : pianoirq::gicdIcenabler(kIntid);
-    pianoirq::wr32(gicd_ + reg, pianoirq::gicdBit(kIntid));
-    pianoirq::dsb();
+    armcpu_spi_mask(kIntid, !enable);
   }
 
   static constexpr uint32_t kIntid = pianoirq::intid(pianoirq::kSpiDwc3);

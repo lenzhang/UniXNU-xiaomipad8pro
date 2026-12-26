@@ -51,6 +51,12 @@ static uint64_t nowNs() { return gMs * NSEC_PER_MSEC; }
   va_end(ap);
   gLog.push_back(line);
 }
+static IOReturn armcpu_spi_mask(uint32_t intid, bool masked)
+{
+  CHECK(intid == 165);
+  gGicEnabled = !masked;
+  return kIOReturnSuccess;
+}
 static IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback, uint64_t *)
 {
   CHECK(intid == 165 && !edge && !gSpiHandler);
@@ -79,14 +85,6 @@ static bool levelHigh() { return (gHal.rd(dwc3::GEVNTCOUNT) & 0xffff) && !(gHal.
 namespace pianoirq {
 static uintptr_t mapDevice(uint64_t pa, uint32_t) { return uintptr_t(pa); }
 static uint32_t rd32(uintptr_t a) { CHECK(a == kGicd + 0x214); return levelHigh() ? gicdBit(165) : 0; }
-static void wr32(uintptr_t a, uint32_t v)
-{
-  CHECK(v == gicdBit(165));
-  if (a == kGicd + 0x114) gGicEnabled = true;
-  else if (a == kGicd + 0x194) gGicEnabled = false;
-  else CHECK(!"another distributor register");
-}
-static void dsb() {}
 template <class T> static void bump(T &n) { ++n; }
 
 static void interrupts()

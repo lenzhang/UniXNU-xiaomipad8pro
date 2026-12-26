@@ -13,7 +13,7 @@
 //                                  reading (1..200), for piano-thermal-irq-test-s (120; 10..600), then the window back
 // Writes (TM ranges only): TM_Sn_UPPER_LOWER_THRESHOLD of the armed sensors, TM_UPPER_LOWER_INT_MASK and _CLEAR, TM_INT_EN (to 7,
 // only when found otherwise); when the path ends all of them back as found except the mask (every up/low interrupt masked); and
-// GICD_ICENABLER (SpiLine: a storm, or the end). Never: the critical thresholds and interrupts, SROT.
+// armcpu_spi_mask (SpiLine: a storm, or the end). Never: the critical thresholds and interrupts, SROT.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>

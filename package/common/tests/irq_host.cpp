@@ -59,7 +59,7 @@ static void testFacts()
 {
   CHECK(intid(kSpiDwc3) == 165);
   CHECK(intid(kSpiTlmmSummary) == 240);
-  CHECK(gicdIcenabler(165) == 0x180 + 4 * 5 && gicdBit(165) == (1u << 5));
+  CHECK(gicdBit(165) == (1u << 5));
   CHECK(pdcSpi(kPdcSpmiArbiter) == 746);   // the PMIC arbiter's summary
   CHECK(pdcSpi(0) == 745 && pdcSpi(50) == 795 && pdcSpi(51) == 527 && pdcSpi(97) == 573);
   CHECK(pdcSpi(14) == 759 && pdcSpi(15) == 760 && pdcSpi(17) == 762);   // USB dp/dm/ss PHY wake lines

@@ -18,7 +18,7 @@ namespace {
 
 constexpr uint32_t kIntid = pianoirq::intid(5);
 constexpr uint32_t kWord = 4 * (kIntid / 32), kBit = pianoirq::gicdBit(kIntid);
-constexpr uint32_t kSetEnable = 0x100 + kWord, kClearEnable = 0x180 + kWord;
+constexpr uint32_t kEnabled = 0x100 + kWord;   // GICD_ISENABLER, read only: armcpu_spi_mask writes
 constexpr uint32_t kPending = 0x200 + kWord, kClearPending = 0x280 + kWord, kActive = 0x300 + kWord;
 constexpr uint32_t kRwp = 1u << 31;
 constexpr uint8_t kPriority = 0xa0;
@@ -30,11 +30,10 @@ struct sysctl_oid gDiagOid;
 
 struct Line {
   uintptr_t rsc, gic;
-  uint32_t enabledMask() const { return pianoirq::rd32(gic + kSetEnable) & kBit; }
+  uint32_t enabledMask() const { return pianoirq::rd32(gic + kEnabled) & kBit; }
   bool mask() const
   {
-    pianoirq::wr32(gic + kClearEnable, kBit);
-    pianoirq::dsb();
+    armcpu_spi_mask(kIntid, true);
     for (unsigned i = 0; i < 64; ++i)
       if (!(pianoirq::rd32(gic) & kRwp) && !enabledMask()) return true;
     return false;
@@ -59,8 +58,7 @@ struct Line {
   }
   bool unmask() const
   {
-    pianoirq::wr32(gic + kSetEnable, kBit);
-    pianoirq::dsb();
+    armcpu_spi_mask(kIntid, false);
     return enabledMask();
   }
   bool tryTake() const

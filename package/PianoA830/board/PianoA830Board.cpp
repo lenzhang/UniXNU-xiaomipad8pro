@@ -42,20 +42,10 @@ extern "C" const uint64_t native_adreno_firmware_image_size, native_adreno_sqe_f
 namespace {
 Adreno830Board board;
 unsigned runLevel;
-uintptr_t smmuGicd;
-
-bool prepareSmmuIrqs()
-{
-  if (!smmuGicd) smmuGicd = pianoirq::mapDevice(pianoirq::kGicd, pianoirq::kGicdBytes);
-  return smmuGicd != 0;
-}
 
 IOReturn setSmmuIrq(uint32_t intid, bool enable)
 {
-  const uint32_t reg = enable ? 0x100 + 4 * (intid / 32) : pianoirq::gicdIcenabler(intid);
-  pianoirq::wr32(smmuGicd + reg, pianoirq::gicdBit(intid));
-  pianoirq::dsb();
-  return kIOReturnSuccess;
+  return armcpu_spi_mask(intid, !enable);
 }
 
 static_assert(PIANO_GPU_IRQ_SMMU_CB_COUNT == 4 && PIANO_GPU_DDR_KBPS_COUNT <= 255 && PIANO_GPU_CNOC_LEVELS_COUNT == 2 &&
@@ -129,7 +119,6 @@ void fillBoard(Adreno830Board *b)
   b->irq_smmu_global = PIANO_GPU_IRQ_SMMU_GLOBAL;
   const uint32_t banks[] = PIANO_GPU_IRQ_SMMU_CB;
   for (unsigned i = 0; i < 4; ++i) b->irq_smmu_cb[i] = banks[i];
-  b->prepare_smmu_irqs = prepareSmmuIrqs;
   b->set_smmu_irq = setSmmuIrq;
   b->irq_scm_waitq = PIANO_GPU_IRQ_SCM_WAITQ;
   b->sid_gpu = PIANO_GPU_SID_GPU;

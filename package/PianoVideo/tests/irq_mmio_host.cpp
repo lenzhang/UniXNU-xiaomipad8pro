@@ -27,7 +27,7 @@ struct Map {
   unsigned size;
 };
 struct Platform {
-  std::array<Map,3> maps{{{cpu,0x1000000,4096},{wrapper,0x2000000,4096},{pianoirq::kGicd,0x3000000,65536}}};
+  std::array<Map,2> maps{{{cpu,0x1000000,4096},{wrapper,0x2000000,4096}}};
   uint64_t missing = 0, clock = 0;
   uint32_t maskValue = 0x7f, statusValue = 0;
   bool enabled = true, refuse = false, distributorEnabled = false;
@@ -65,7 +65,6 @@ struct Platform {
 } hw;
 
 uintptr_t pageVa(uint64_t pa) { return hw.map(pa & ~0xfffull, 4096); }
-uintptr_t mapDevice(uint64_t pa, uint32_t bytes) { return hw.map(pa, bytes); }
 uint32_t rd32(uintptr_t va) {
   const auto pa = hw.physical(va);
   const uint32_t value = pa==mask ? hw.maskValue : pa==status ? hw.statusValue : 0;
@@ -79,16 +78,20 @@ void wr32(uintptr_t va, uint32_t value) {
   hw.events += 'W';
   if (pa==mask && !hw.refuse) hw.maskValue=value;
   if (pa==clear && value==1) hw.statusValue &= ~4u;
-  if (pa==pianoirq::kGicd+pianoirq::gicdIcenabler(intid) && value==pianoirq::gicdBit(intid))
-    hw.distributorEnabled=false;
 }
 void dsb() { hw.events += 'B'; }
 using IOReturn = int;
-constexpr IOReturn kIOReturnSuccess=0, kIOReturnNoMemory=-1;
+constexpr IOReturn kIOReturnSuccess=0;
 int armcpu_spi_attach(uint32_t id, bool edge, void (*handler)(void *), void *context, uint32_t *rb, uint64_t *router) {
   CHECK(id==intid && !edge);
   hw.handler=handler; hw.context=context; hw.distributorEnabled=true;
   *rb=0xa003; *router=0;
+  return 0;
+}
+int armcpu_spi_mask(uint32_t id, bool masked) {
+  hw.accesses.push_back({'M',id,masked});
+  hw.events += 'M';
+  hw.distributorEnabled=!masked;
   return 0;
 }
 uint64_t armcpu_spi_count(uint32_t id) { CHECK(id==intid); return hw.entries; }
@@ -230,7 +233,7 @@ void service() {
     hw.fire(bits);
     std::vector<Access> expected{{'R',status,bits}};
     if (bits&4) expected.push_back({'W',clear,1});
-    expected.push_back({'W',pianoirq::kGicd+0x198,1u<<14});   // nothing clears the watchdog bit: the line goes off
+    expected.push_back({'M',intid,1});   // nothing clears the watchdog bit: the line goes off
     CHECK(hw.accesses==expected && gHw.waiter.now()==1 && gHw.videoIrqWatchdog()==1);
     CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()));
     hw.statusValue=0;
@@ -245,7 +248,7 @@ void service() {
   CHECK(gHw.irqLive(gHw.missSlot()) && hw.distributorEnabled && gHw.waiter.now()==0);
   hw.accesses.clear();
   hw.fire(0);
-  CHECK(hw.accesses==std::vector<Access>({{'R',status,0},{'W',pianoirq::kGicd+0x198,1u<<14}}));
+  CHECK(hw.accesses==std::vector<Access>({{'R',status,0},{'M',intid,1}}));
   CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()) && gHw.line.strays==2001 && gHw.waiter.now()==1);
   pollSteps();
 }
