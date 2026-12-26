@@ -129,7 +129,7 @@ static int sampling_is(CFTypeRef list, const char *key, const char *want)
     if (!list || CFGetTypeID(list) != CFArrayGetTypeID() || CFArrayGetCount(list) != 2) return 0;
     for (CFIndex i = 0; i < 2; i++) {
         CFDictionaryRef d = CFArrayGetValueAtIndex(list, i);
-        if (CFGetTypeID(d) != CFDictionaryGetTypeID() || CFDictionaryGetCount(d) != 2 || !dstr_is(d, key, want)) return 0;
+        if (CFGetTypeID(d) != CFDictionaryGetTypeID() || !dstr_is(d, key, want)) return 0;
         const int a = axis_of(dget(d, "Coordinate"));
         if (a != 1 && a != 2) return 0;
         seen |= 1 << a;
@@ -154,43 +154,16 @@ static int pads_and_steps(CFDictionaryRef p, Unit *x)
     return 0;
 }
 
-static int only_keys(CFDictionaryRef d, const char *const *allowed, char *err, size_t n, const char *what)
-{
-    CFIndex count = d ? CFDictionaryGetCount(d) : 0;
-    if (!count) return 0;
-    const void **keys = malloc(sizeof(void *) * (size_t)count);
-    CFDictionaryGetKeysAndValues(d, keys, NULL);
-    int rc = 0;
-    for (CFIndex i = 0; i < count && !rc; i++) {
-        char *k = cfstr(keys[i]); int ok = 0;
-        for (const char *const *a = allowed; k && *a; a++) if (!strcmp(*a, k)) ok = 1;
-        if (!ok) rc = fail(err, n, "%s key %s", what, k ? k : "?");
-        free(k);
-    }
-    free(keys);
-    return rc;
-}
-
+// Compiler annotations can occur on the unit, its parameters and axis records.
+// Read the fields used by each operation, independently of dictionary size.
 static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t n)
 {
-    static const char *const unit_keys[] = {"Bottom", "Params", "EspressoLayerName", "OutputType", "UnescapedName", "Type",
-                                            "Name", "UnescapedBottom", "OutputChannels", "NumGroups", NULL};
-    static const char *const conv_keys[] = {"KernelGroupReuse", "KernelHeight", "KernelIndex", "KernelMode", "KernelOffset",
-                                            "KernelType", "KernelWidth", "Step", "Type", "PadBot", "PadLeft", "PadRight",
-                                            "PadTop", "PaddingMode", NULL};
-    static const char *const goc_keys[] = {"BiasScaleGroupData", "BiasScalar", "ScaleScalar", NULL};
-    static const char *const goc_data_keys[] = {"BiasOffset", "BiasIndex", "BiasCount", "BiasType", "ScaleOffset", "ScaleIndex",
-                                                "ScaleCount", "ScaleType", NULL};
-    static const char *const pool_keys[] = {"AverageCountExcludePadding", "KernelHeight", "KernelWidth", "Step", "Type",
-                                            "PadBot", "PadLeft", "PadRight", "PadTop", "PaddingMode", NULL};
     Unit *x = &g->v[idx];
-    if (only_keys(u, unit_keys, err, n, "unit")) return -1;
     if (!dstr_is(u, "OutputType", "Float16")) return fail(err, n, "output type");
     CFDictionaryRef p = dget(u, "Params");
     if (p && CFGetTypeID(p) != CFDictionaryGetTypeID()) return fail(err, n, "Params");
     if (bottoms(g, idx, u, x, err, n)) return -1;
     const int nb = x->n_in;
-    const CFIndex np = p ? CFDictionaryGetCount(p) : 0;
     const Unit *a = &g->v[x->in[0]], *b = nb == 2 ? &g->v[x->in[1]] : NULL;
     char *type = cfstr(dget(u, "Type"));
     char *sub = p ? cfstr(dget(p, "Type")) : NULL;
@@ -199,8 +172,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
     if (type && !strcmp(type, "Conv") && nb == 1) {
         long long cout = 0, kh = 0, kw = 0, ki = 0, ko = 0, groups = 1;
         x->kind = kConv;
-        if (only_keys(p, conv_keys, err, n, "Conv")) rc = -1;
-        else if (!sub || (strcmp(sub, "Conv") && strcmp(sub, "ChannelWiseConv"))) rc = fail(err, n, "Conv type %s", sub ? sub : "?");
+        if (!sub || (strcmp(sub, "Conv") && strcmp(sub, "ChannelWiseConv"))) rc = fail(err, n, "Conv type %s", sub ? sub : "?");
         else if (!dstr_is(p, "KernelMode", "Dense") || dget(p, "KernelGroupReuse") == kCFBooleanTrue) rc = fail(err, n, "kernel mode");
         else if (dget(p, "PaddingMode") && !dstr_is(p, "PaddingMode", "Zero")) rc = fail(err, n, "padding mode");
         else if (!dint(u, "OutputChannels", &cout) || !dint(p, "KernelHeight", &kh) || !dint(p, "KernelWidth", &kw) ||
@@ -230,8 +202,8 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         x->kind = kGoc; x->c = a->c; x->h = a->h; x->w = a->w;
         CFDictionaryRef d = p ? dget(p, "BiasScaleGroupData") : NULL;
         long long cnt, off, ind;
-        if (!np || only_keys(p, goc_keys, err, n, "GOC")) rc = rc ? rc : fail(err, n, "GOC params");
-        else if (d && (CFGetTypeID(d) != CFDictionaryGetTypeID() || only_keys(d, goc_data_keys, err, n, "GOC data"))) rc = -1;
+        if (!d && !dget(p, "BiasScalar") && !dget(p, "ScaleScalar")) rc = fail(err, n, "GOC params");
+        else if (d && CFGetTypeID(d) != CFDictionaryGetTypeID()) rc = fail(err, n, "GOC data");
         else if ((dget(p, "BiasScalar") && d && dget(d, "BiasCount")) || (dget(p, "ScaleScalar") && d && dget(d, "ScaleCount")))
             rc = fail(err, n, "GOC scalar and table for the same term");
         else {
@@ -248,10 +220,10 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
                 else if (cnt == 1 && a->c != 1) { x->bias_s = x->bias[0]; free(x->bias); x->bias = NULL; }
             }
         }
-    } else if (type && !strcmp(type, "ScaledElementWise") && nb == 2 && sub && (np == 1 || (np == 2 && dget(p, "Scale"))) &&
+    } else if (type && !strcmp(type, "ScaledElementWise") && nb == 2 && sub &&
                (!strcmp(sub, "Add") || !strcmp(sub, "Mult") || !strcmp(sub, "Max") || !strcmp(sub, "Min"))) {
         x->kind = kElt; x->sub = !strcmp(sub, "Add") ? kAdd : !strcmp(sub, "Mult") ? kMul : !strcmp(sub, "Max") ? kMax : kMin;
-        if (np == 2 && half_bits(p, "Scale", &x->scale_s)) rc = fail(err, n, "scalar");      // y = (a op b) * scale
+        if (dget(p, "Scale") && half_bits(p, "Scale", &x->scale_s)) rc = fail(err, n, "scalar");      // y = (a op b) * scale
         // every dimension equal, or 1 on one side
         if ((a->c != b->c && a->c != 1 && b->c != 1) || (a->h != b->h && a->h != 1 && b->h != 1) || (a->w != b->w && a->w != 1 && b->w != 1))
             rc = fail(err, n, "elementwise shapes");
@@ -260,14 +232,13 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         x->kind = kNeuron; x->c = a->c; x->h = a->h; x->w = a->w;
         if (!strcmp(sub, "ClampedReLU")) {
             x->sub = kClamp;
-            if (np != 3 || half_bits(p, "ReluMin", &x->lo) || half_bits(p, "ReluMax", &x->hi) || !(x->lo <= x->hi)) rc = fail(err, n, "Neuron params");
-        } else if (np != 1) rc = fail(err, n, "Neuron params");
-        else if (!strcmp(sub, "ReLU")) x->sub = kRelu;
+            if (half_bits(p, "ReluMin", &x->lo) || half_bits(p, "ReluMax", &x->hi) || !(x->lo <= x->hi)) rc = fail(err, n, "Neuron params");
+        } else if (!strcmp(sub, "ReLU")) x->sub = kRelu;
         else if (!strcmp(sub, "SigmoidHighPrecision") || !strcmp(sub, "Sigmoid")) x->sub = kSigmoid;
         else if (!strcmp(sub, "Rsqrt")) x->sub = kRsqrt;
         else if (!strcmp(sub, "Tanh")) x->sub = kTanh;
         else rc = fail(err, n, "Neuron params");
-    } else if (type && !strcmp(type, "Reduction") && nb == 1 && sub && np == 2 && (!strcmp(sub, "Avg") || !strcmp(sub, "Sum"))) {
+    } else if (type && !strcmp(type, "Reduction") && nb == 1 && sub && (!strcmp(sub, "Avg") || !strcmp(sub, "Sum"))) {
         CFTypeRef dims = dget(p, "Dimension");
         x->kind = kReduce; x->sub = !strcmp(sub, "Avg") ? kAvg : kSum;
         if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1 || CFArrayGetCount(dims) > 3) rc = fail(err, n, "Reduction params");
@@ -277,7 +248,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
             else x->axes |= 1 << ax;
         }
         x->c = (x->axes & 1) ? 1 : a->c; x->h = (x->axes & 2) ? 1 : a->h; x->w = (x->axes & 4) ? 1 : a->w;
-    } else if (type && !strcmp(type, "InputView") && nb == 1 && np == 3) {
+    } else if (type && !strcmp(type, "InputView") && nb == 1) {
         long long off = -1, size = 0;
         x->kind = kView; x->axis = axis_of(dget(p, "Dimension"));
         const int dim = x->axis == 0 ? a->c : x->axis == 1 ? a->h : a->w;
@@ -285,7 +256,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         else if (off < 0 || size < 1 || off > dim || size > dim - off) rc = fail(err, n, "view [%lld, +%lld) of %d", off, size, dim);
         x->off = (int)off; x->c = a->c; x->h = a->h; x->w = a->w;
         if (!rc) { if (x->axis == 0) x->c = (int)size; else if (x->axis == 1) x->h = (int)size; else x->w = (int)size; }
-    } else if (type && !strcmp(type, "Concat") && nb >= 2 && np == 1) {
+    } else if (type && !strcmp(type, "Concat") && nb >= 2) {
         long long total = 0;
         x->kind = kConcat; x->axis = axis_of(dget(p, "Dimension"));
         if (x->axis < 0) rc = fail(err, n, "Concat params");
@@ -300,14 +271,13 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
     } else if (type && !strcmp(type, "Pooling") && nb == 1 && sub && (!strcmp(sub, "Avg") || !strcmp(sub, "Max"))) {
         long long kh = 0, kw = 0;
         x->kind = kPool; x->sub = !strcmp(sub, "Avg") ? kAvg : kPoolMax;
-        if (only_keys(p, pool_keys, err, n, "Pooling")) rc = -1;
-        else if (dget(p, "PaddingMode") && !dstr_is(p, "PaddingMode", "Zero")) rc = fail(err, n, "padding mode");
+        if (dget(p, "PaddingMode") && !dstr_is(p, "PaddingMode", "Zero")) rc = fail(err, n, "padding mode");
         else if (!dint(p, "KernelHeight", &kh) || !dint(p, "KernelWidth", &kw) || pads_and_steps(p, x) || kh < 1 || kw < 1 || kh > 64 || kw > 64 ||
                  a->h + x->pt + x->pb < kh || a->w + x->pl + x->pr < kw) rc = fail(err, n, "Pooling geometry");
         x->exclude_pad = dget(p, "AverageCountExcludePadding") == kCFBooleanTrue;
         x->kh = (int)kh; x->kw = (int)kw; x->c = a->c;
         if (!rc) { x->h = (a->h + x->pt + x->pb - x->kh) / x->sy + 1; x->w = (a->w + x->pl + x->pr - x->kw) / x->sx + 1; }
-    } else if (type && !strcmp(type, "Resize") && nb == 1 && np == 4) {
+    } else if (type && !strcmp(type, "Resize") && nb == 1) {
         CFTypeRef fy = dget(p, "ScaleFactorY"), fx = dget(p, "ScaleFactorX");
         x->kind = kResize;
         x->sub = sampling_is(dget(p, "SamplingMethodInfo"), "SamplingMethod", "NearestNeighbor") ? kNearest : kLinear;
@@ -317,26 +287,23 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
                  !CFNumberGetValue(fy, kCFNumberDoubleType, &x->fy) || !CFNumberGetValue(fx, kCFNumberDoubleType, &x->fx) ||
                  !(x->fy >= 0.01 && x->fy <= 64) || !(x->fx >= 0.01 && x->fx <= 64)) rc = fail(err, n, "Resize factors");
         else { x->c = a->c; x->h = (int)floor(a->h * x->fy + 1e-3); x->w = (int)floor(a->w * x->fx + 1e-3); }
-    } else if (type && !strcmp(type, "MatrixMultiplication") && nb == 2 && np == 0) {
+    } else if (type && !strcmp(type, "MatrixMultiplication") && nb == 2) {
         // Matrices are [channel x width], one per row (height): out[c, h, w] = sum over k of a[c, h, k] * b[k, h, w].
         long long oc = a->c;
         x->kind = kMatMul;
         dint(u, "OutputChannels", &oc);
         if (a->w != b->c || a->h != b->h || oc != a->c) rc = fail(err, n, "MatrixMultiplication shapes");
         x->c = a->c; x->h = a->h; x->w = b->w;
-    } else if (type && !strcmp(type, "Softmax") && nb == 1 && np >= 1 && np <= 2 && (np == 1 || dget(p, "SubtractMax"))) {
+    } else if (type && !strcmp(type, "Softmax") && nb == 1) {
         x->kind = kSoftmax; x->axis = axis_of(dget(p, "Dimension"));
         if (x->axis < 0) rc = fail(err, n, "Softmax params");
         x->c = a->c; x->h = a->h; x->w = a->w;
     } else if (type && !strcmp(type, "Padding") && nb == 1) {
-        static const char *const keys[] = {"BackgroundValue", "PaddingInfo", "PadBatchFront", "PadBatchBack", "PadFront", "PadBack", "PadChannelFront",
-                                           "PadChannelBack", "PadTop", "PadBot", "PadLeft", "PadRight", NULL};
         static const char *const amount[] = {"PadChannelFront", "PadChannelBack", "PadTop", "PadBot", "PadLeft", "PadRight", "PadBatchFront", "PadBatchBack", "PadFront", "PadBack"};
         long long v[10] = {0};
         CFTypeRef info = dget(p, "PaddingInfo"), bg = dget(p, "BackgroundValue");
         double fill = 0;
         x->kind = kPad;
-        if (only_keys(p, keys, err, n, "Padding")) rc = -1;
         for (int i = 0; !rc && i < 10; i++) { dint(p, amount[i], &v[i]); if (v[i] < 0 || v[i] > 4096 || (i >= 6 && v[i])) rc = fail(err, n, "Padding amount"); }
         if (!rc && bg && (CFGetTypeID(bg) != CFNumberGetTypeID() || !CFNumberGetValue(bg, kCFNumberDoubleType, &fill))) rc = fail(err, n, "Padding fill");
         // Only filling with the background value is implemented: every padded axis must ask for it (or say nothing).
@@ -347,14 +314,14 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         }
         x->cf = (int)v[0]; x->cb = (int)v[1]; x->pt = (int)v[2]; x->pb = (int)v[3]; x->pl = (int)v[4]; x->pr = (int)v[5]; x->lo = (float)fill;
         x->c = a->c + x->cf + x->cb; x->h = a->h + x->pt + x->pb; x->w = a->w + x->pl + x->pr;
-    } else if (type && !strcmp(type, "Reshape") && nb == 1 && np == 5) {
+    } else if (type && !strcmp(type, "Reshape") && nb == 1) {
         long long c = 0, h = 0, w = 0, bt = 0, dp = 0;
         x->kind = kReshape;
         if (!dint(p, "ReshapedChannel", &c) || !dint(p, "ReshapedHeight", &h) || !dint(p, "ReshapedWidth", &w) || !dint(p, "ReshapedBatch", &bt) ||
             !dint(p, "ReshapedDepth", &dp) || bt != 1 || dp != 1 || c < 1 || h < 1 || w < 1 || c > kMaxDim || h > kMaxDim || w > kMaxDim ||
             c * h * w != (long long)a->c * a->h * a->w) rc = fail(err, n, "Reshape params");
         x->c = (int)c; x->h = (int)h; x->w = (int)w;
-    } else if (type && !strcmp(type, "Transpose") && nb == 1 && np == 1) {
+    } else if (type && !strcmp(type, "Transpose") && nb == 1) {
         CFTypeRef dims = dget(p, "TransposeDimensions");
         const int shape[3] = {a->c, a->h, a->w};
         x->kind = kTranspose;
@@ -362,7 +329,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         if (!dims || CFGetTypeID(dims) != CFArrayGetTypeID() || CFArrayGetCount(dims) < 1 || CFArrayGetCount(dims) > 3) rc = fail(err, n, "Transpose params");
         for (CFIndex i = 0; !rc && i < CFArrayGetCount(dims); i++) {
             CFDictionaryRef e = CFArrayGetValueAtIndex(dims, i);
-            const int ok = e && CFGetTypeID(e) == CFDictionaryGetTypeID() && CFDictionaryGetCount(e) == 2;
+            const int ok = e && CFGetTypeID(e) == CFDictionaryGetTypeID();
             const int dst = ok ? axis_of(dget(e, "TransposeDestinationDimension")) : -1, src = ok ? axis_of(dget(e, "TransposeSourceDimension")) : -1;
             if (dst < 0 || src < 0) rc = fail(err, n, "Transpose params");
             else x->perm[dst] = src;

@@ -144,6 +144,16 @@ class GraphTests(unittest.TestCase):
         with self.assertRaises(Unsupported):
             b.graph(self.tmp.name).run({"x": np.zeros((1, 2, 2), np.float32)})
 
+    def test_extra_compiler_annotations(self):
+        net = Builder(1, 2, 2)
+        net.add("r", unit("Neuron", "x", {"Type": "ReLU", "DebugName": "hidden"}, SourceLine=7))
+        net.add("s", unit("ScaledElementWise", ["r", "x"], {"Type": "Add", "Scale": 14336, "Annotation": 1}))
+        net.add("v", unit("InputView", "s", {"Dimension": "Width", "Offset": 1, "Size": 1, "Comment": "right"}))
+        net.out("v")
+        x = np.array([[[1., -2.], [3., 4.]]], dtype=np.float32)
+        y = net.graph(self.tmp.name).run({"x": x})["v@output"]
+        np.testing.assert_array_equal(y, [[[-1.], [4.]]])
+
     def test_unknown_param_refused(self):
         b = Builder(1, 2, 2)
         p = self.conv_params(b, np.ones((1, 1, 1, 1)))
@@ -313,7 +323,7 @@ class GraphTests(unittest.TestCase):
     def test_new_refusals(self):
         for u, text in ((unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": 0}), "Neuron params"),
                         (unit("GOC", "x", {"BiasScalar": 70000}), "scalar"),
-                        (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9}), "view"),
+                        (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9, "Comment": "outside"}), "view"),
                         (unit("Reduction", "x", {"Type": "Max", "Dimension": ["Channel"]}), "Reduction params"),
                         (unit("Resize", "x", {"SamplingGridInfo": [], "SamplingMethodInfo": [], "ScaleFactorX": 2.0,
                                               "ScaleFactorY": 2.0}), "Resize sampling"),

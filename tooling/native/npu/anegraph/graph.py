@@ -7,8 +7,7 @@ The graph is a property list (`net.plist`) next to a weights file. Every unit na
 reference the NPU executor is checked against: plain numpy, float32 arithmetic with an optional
 round-to-float16 after every unit (the hardware's tensor format).
 
-Unknown unit kinds, parameter keys or values raise Unsupported: a caller must refuse the model rather
-than guess.
+Validate the operation, operands and layout by name. Extra compiler annotations are optional.
 """
 from __future__ import annotations
 
@@ -23,15 +22,8 @@ class Unsupported(ValueError):
     """The graph uses something this reference does not implement."""
 
 
-_UNIT_KEYS = {"Bottom", "Params", "EspressoLayerName", "OutputType", "UnescapedName", "Type", "Name",
-              "UnescapedBottom", "OutputChannels", "NumGroups"}
-_CONV_KEYS = {"KernelGroupReuse", "KernelHeight", "KernelIndex", "KernelMode", "KernelOffset", "KernelType",
-              "KernelWidth", "Step", "Type", "PadBot", "PadLeft", "PadRight", "PadTop", "PaddingMode"}
 _DTYPES = {"Float16": np.dtype("<f2"), "Float32": np.dtype("<f4"), "Int8": np.dtype("i1"), "UInt8": np.dtype("u1")}
-_GOC_DATA_KEYS = {"BiasOffset", "BiasIndex", "BiasCount", "BiasType", "ScaleOffset", "ScaleIndex", "ScaleCount", "ScaleType"}
 _AXES = {"Channel": 0, "Height": 1, "Width": 2}
-_PAD_KEYS = {"BackgroundValue", "PaddingInfo", "PadBatchFront", "PadBatchBack", "PadFront", "PadBack", "PadChannelFront",
-             "PadChannelBack", "PadTop", "PadBot", "PadLeft", "PadRight"}
 _NEURONS = {"SigmoidHighPrecision", "Sigmoid", "ReLU", "ClampedReLU", "Rsqrt", "Tanh"}
 _MAX_ELEMS = 1 << 28
 
@@ -120,17 +112,13 @@ class Graph:
 
     # ---- units -------------------------------------------------------------------------------
     def _check_unit(self, name: str, u: dict[str, Any]) -> None:
-        extra = set(u) - _UNIT_KEYS
-        if extra:
-            raise Unsupported(f"unit keys {sorted(extra)}")
         if u.get("OutputType") != "Float16":
             raise Unsupported(f"output type {u.get('OutputType')}")
-        p = u.get("Params") or {}
+        p = u.get("Params", {})
+        if not isinstance(p, dict):
+            raise Unsupported("Params")
         t = u["Type"]
         if t == "Conv":
-            extra = set(p) - _CONV_KEYS
-            if extra:
-                raise Unsupported(f"Conv params {sorted(extra)}")
             if p.get("Type") not in ("Conv", "ChannelWiseConv"):
                 raise Unsupported(f"Conv type {p.get('Type')}")
             if p.get("KernelMode") != "Dense" or p.get("KernelGroupReuse"):
@@ -138,41 +126,38 @@ class Graph:
             if p.get("PaddingMode", "Zero") != "Zero":
                 raise Unsupported(f"padding mode {p.get('PaddingMode')}")
         elif t == "GOC":
-            extra = set(p) - {"BiasScaleGroupData", "BiasScalar", "ScaleScalar"}
-            if extra or not p:
+            if not {"BiasScaleGroupData", "BiasScalar", "ScaleScalar"}.intersection(p):
                 raise Unsupported(f"GOC params {sorted(p)}")
             g = p.get("BiasScaleGroupData", {})
-            if not isinstance(g, dict) or set(g) - _GOC_DATA_KEYS:
+            if not isinstance(g, dict):
                 raise Unsupported(f"GOC data {sorted(g) if isinstance(g, dict) else g!r}")
             if ("BiasScalar" in p and "BiasCount" in g) or ("ScaleScalar" in p and "ScaleCount" in g):
                 raise Unsupported("GOC scalar and table for the same term")
         elif t == "ScaledElementWise":
-            if set(p) - {"Type", "Scale"} or p.get("Type") not in ("Add", "Mult", "Max", "Min"):
+            if p.get("Type") not in ("Add", "Mult", "Max", "Min"):
                 raise Unsupported(f"ScaledElementWise params {p}")
         elif t == "Neuron":
             if p.get("Type") not in _NEURONS:
                 raise Unsupported(f"Neuron params {p}")
             want = {"Type", "ReluMin", "ReluMax"} if p["Type"] == "ClampedReLU" else {"Type"}
-            if set(p) != want:
+            if not want.issubset(p):
                 raise Unsupported(f"Neuron params {p}")
         elif t == "Reduction":
             dims = p.get("Dimension")
-            if set(p) != {"Type", "Dimension"} or p["Type"] not in ("Avg", "Sum") or not isinstance(dims, list) \
+            if p.get("Type") not in ("Avg", "Sum") or not isinstance(dims, list) \
                     or not dims or len(set(dims)) != len(dims) or any(d not in _AXES for d in dims):
                 raise Unsupported(f"Reduction params {p}")
         elif t == "InputView":
-            if set(p) != {"Dimension", "Offset", "Size"} or p["Dimension"] not in _AXES:
+            if not {"Offset", "Size"}.issubset(p) or p.get("Dimension") not in _AXES:
                 raise Unsupported(f"InputView params {p}")
         elif t == "Concat":
-            if set(p) != {"Dimension"} or p["Dimension"] not in _AXES:
+            if p.get("Dimension") not in _AXES:
                 raise Unsupported(f"Concat params {p}")
         elif t == "Pooling":
-            extra = set(p) - {"AverageCountExcludePadding", "KernelHeight", "KernelWidth", "Step", "Type", "PadBot",
-                              "PadLeft", "PadRight", "PadTop", "PaddingMode"}
-            if extra or p.get("Type") not in ("Avg", "Max") or p.get("PaddingMode", "Zero") != "Zero":
+            if p.get("Type") not in ("Avg", "Max") or p.get("PaddingMode", "Zero") != "Zero":
                 raise Unsupported(f"Pooling params {p}")
         elif t == "Resize":
-            if set(p) != {"SamplingGridInfo", "SamplingMethodInfo", "ScaleFactorX", "ScaleFactorY"}:
+            if not {"SamplingGridInfo", "SamplingMethodInfo", "ScaleFactorX", "ScaleFactorY"}.issubset(p):
                 raise Unsupported(f"Resize params {sorted(p)}")
             grid = sorted((d.get("Coordinate"), d.get("SamplingGridMode")) for d in p["SamplingGridInfo"])
             meth = sorted((d.get("Coordinate"), d.get("SamplingMethod")) for d in p["SamplingMethodInfo"])
@@ -181,14 +166,11 @@ class Graph:
                                  [("Height", "NearestNeighbor"), ("Width", "NearestNeighbor")]):
                 raise Unsupported(f"Resize sampling {grid} {meth}")
         elif t == "MatrixMultiplication":
-            if p:
-                raise Unsupported(f"MatrixMultiplication params {p}")
+            pass  # Both matrix shapes are checked at execution.
         elif t == "Softmax":
-            if set(p) - {"Dimension", "SubtractMax"} or p.get("Dimension") not in _AXES:
+            if p.get("Dimension") not in _AXES:
                 raise Unsupported(f"Softmax params {p}")
         elif t == "Padding":
-            if set(p) - _PAD_KEYS:
-                raise Unsupported(f"Padding params {sorted(set(p) - _PAD_KEYS)}")
             if any(int(p.get(k, 0)) for k in ("PadBatchFront", "PadBatchBack", "PadFront", "PadBack")):
                 raise Unsupported("Padding of batch or depth")
             modes = {d.get("Coordinate"): d.get("PaddingMode") for d in p.get("PaddingInfo", [])}
@@ -199,13 +181,13 @@ class Graph:
                 if any(int(p.get(k, 0)) for k in keys) and modes.get(axis, "Background") != "Background":
                     raise Unsupported(f"Padding mode {modes.get(axis)} on {axis}")
         elif t == "Reshape":
-            if set(p) != {"ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"} \
+            if not {"ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"}.issubset(p) \
                     or int(p["ReshapedBatch"]) != 1 or int(p["ReshapedDepth"]) != 1:
                 raise Unsupported(f"Reshape params {p}")
         elif t == "Transpose":
             dims = p.get("TransposeDimensions")
-            if set(p) != {"TransposeDimensions"} or not isinstance(dims, list) or not dims or any(
-                    set(d) != {"TransposeDestinationDimension", "TransposeSourceDimension"}
+            if not isinstance(dims, list) or not dims or any(
+                    not isinstance(d, dict) or not {"TransposeDestinationDimension", "TransposeSourceDimension"}.issubset(d)
                     or d["TransposeDestinationDimension"] not in _AXES or d["TransposeSourceDimension"] not in _AXES
                     for d in dims):
                 raise Unsupported(f"Transpose params {p}")

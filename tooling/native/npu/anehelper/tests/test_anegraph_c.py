@@ -173,7 +173,7 @@ class CExecutor(unittest.TestCase):
 
     def test_unknown_kind_refused(self):
         net = Net(1, 2, 2)
-        net.add("u", unit("Resize", "x", {"Type": "Bilinear"}), out=True)
+        net.add("u", unit("UnknownUnit", "x", {"Type": "Bilinear"}), out=True)
         self.refused(net, "unit kind")
 
     def test_weights_outside_file_refused(self):
@@ -187,6 +187,15 @@ class CExecutor(unittest.TestCase):
         net = Net(1, 2, 2)
         net.add("c", unit("Conv", "x", self.conv_params(net, [1.0], 1, 1), OutputChannels=1 << 20), out=True)
         self.refused(net, "Conv geometry")
+
+    def test_extra_compiler_annotations(self):
+        net = Net(1, 2, 2)
+        net.add("r", unit("Neuron", "x", {"Type": "ReLU", "DebugName": "hidden"}, SourceLine=7))
+        net.add("s", unit("ScaledElementWise", ["r", "x"], {"Type": "Add", "Scale": 14336, "Annotation": 1}))
+        net.add("v", unit("InputView", "s", {"Dimension": "Width", "Offset": 1, "Size": 1, "Comment": "right"}), out=True)
+        r, outs = self.run_graph(net, [1.0, -2.0, 3.0, 4.0])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.close(outs[0], [-1., 4.])
 
     def test_unknown_param_and_bad_bottom_refused(self):
         net = Net(1, 2, 2)
@@ -387,7 +396,7 @@ class CExecutor(unittest.TestCase):
     def test_new_refusals(self):
         cases = ((unit("Neuron", "x", {"Type": "ClampedReLU", "ReluMin": 0}), "Neuron params"),
                  (unit("GOC", "x", {"BiasScalar": 70000}), "scalar"),
-                 (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9}), "view"),
+                 (unit("InputView", "x", {"Dimension": "Channel", "Offset": 1, "Size": 9, "Comment": "outside"}), "view"),
                  (unit("Reduction", "x", {"Type": "Max", "Dimension": ["Channel"]}), "unit kind"),
                  (unit("Resize", "x", {"SamplingGridInfo": [], "SamplingMethodInfo": [], "ScaleFactorX": 2.0,
                                        "ScaleFactorY": 2.0}), "Resize sampling"),
