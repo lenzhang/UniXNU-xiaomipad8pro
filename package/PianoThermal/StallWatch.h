@@ -173,7 +173,12 @@ class Watch {
     if (!__atomic_compare_exchange_n(&look_, &look, stamp + ms_ * kClaimMs, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return false;
     return late(stamp);   // the pass may have ended meanwhile
   }
-  void lookAgain(uint64_t stamp, uint32_t ms) { __atomic_store_n(&look_, stamp + ms_ * ms, __ATOMIC_RELEASE); }
+  // The next look at the pass `seen`. A look that ends after that pass must not put off the first one at the next (settle clears it).
+  void lookAgain(const Due &seen, uint64_t stamp, uint32_t ms)
+  {
+    __atomic_exchange_n(&look_, stamp + ms_ * ms, __ATOMIC_ACQ_REL);
+    if (uint8_t(__atomic_load_n(&due_, __ATOMIC_ACQUIRE) >> 8) != seen.pass) __atomic_store_n(&look_, 0ull, __ATOMIC_RELEASE);
+  }
 
   // The watch holds cluster d. Changed only under that cluster's lock, together with its hold.
   void hold(unsigned d, bool on)

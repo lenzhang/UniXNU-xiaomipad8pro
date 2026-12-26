@@ -105,7 +105,7 @@ void looks()
   const uint64_t at = T + 151 * kMs;
   w.settle(T, Pace::load);
   CHECK(w.claim(at) && !w.claim(at) && !w.claim(at + 4 * kMs) && w.claim(at + 5 * kMs));
-  w.lookAgain(at, kAgainMs);
+  w.lookAgain(w.due(), at, kAgainMs);
   CHECK(!w.claim(at + 74 * kMs) && w.claim(at + 75 * kMs));
   const auto due = w.due();
   CHECK(w.mark(due, Watch::kHeld) == Watch::Marked::first && w.mark(due, Watch::kHeld) == Watch::Marked::again);
@@ -117,6 +117,7 @@ void looks()
   CHECK(was.held && was.seen && !w.due().held && !w.due().seen);
   CHECK(w.mark(due, Watch::kHeld) == Watch::Marked::gone);   // the callback of the stall before
   CHECK(!w.due().held);
+  w.lookAgain(due, at + 200 * kMs, kAgainMs);          // it does not put off the look at the next pass
   CHECK(!w.claim(at + 200 * kMs) && w.claim(at + 251 * kMs));   // the next stall is a new one
   CHECK(w.mark(w.due(), Watch::kHeld) == Watch::Marked::first);
   CHECK(!w.holding());

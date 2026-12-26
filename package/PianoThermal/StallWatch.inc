@@ -157,7 +157,7 @@ uint32_t stallTake(const stall::Watch::Due &due, bool slowest, uint64_t stamp)
       if (soon < again) again = soon;
     }
   }
-  gStall.lookAgain(stamp, again);
+  gStall.lookAgain(due, stamp, again);
   gStallLooking.end();
 }
 

@@ -37,7 +37,7 @@ MUTANTS = {
     'no wake-up': (W, '  if (gStallCall) thread_call_enter(gStallCall);\n', '', 'eight loops at the trip, back'),
     'the watch follows the thread into the sensors': (W, 'stall::sensorsFree(stall::stageOf(gStallStages.now())) && ', '', '2'),
     # what is true at the firmware
-    'a request in flight is not looked at': (W, 'known = flight ? ds.wanted : ds.current;', 'known = ds.current;', 'a mailbox request is'),
+    'a request in flight is not looked at': (W, 'known = flight ? ds.wanted : ds.current;', 'known = ds.current;', 'a hot board'),
     'a held level is written once, whatever is in flight': (W, 'if (!held.on || flight || to != ds.current) {', 'if (!held.on || to != ds.current) {', 'a mailbox request is'),
     'the same word again': (W, '    if (flight || to != ds.current) to = fc.anew(to);\n', '', 'a mailbox request is'),
     'a request without an answer is forgotten': (D, 'if (!scmi::transportFailure(r)) ds.wanted', 'ds.wanted', 'a pass in which no'),
@@ -52,14 +52,15 @@ MUTANTS = {
     # the due word
     'the load event does not bring the limit forward': (C, '      gStall.pull(stamp, stall::Pace::load);\n', '', 'eight loops, 0 ms'),
     'the limit counts from the end of the pass': (H, 'at = (begun_ && begun_ < now ? begun_ : now) + limit;', 'at = now + limit;', 'a pass in which no'),
-    'the slowest level is written as the same word': ('Scmi.h', 'index ? index - 1 : 1; }', 'index ? index - 1 : 0; }', 'a pass in which no'),
+    'the slowest level is written as the same word': ('Scmi.h', 'index ? index - 1 : 1; }', 'index ? index - 1 : 0; }', 'over 115 C, a mailbox'),
     'the time after the settling is nobody\'s': (D, '  gStallStages.restart();   // from', '  // from', 'eight loops, the thread stands on a core that takes signals'),
     'an event after the limit is lost': (H, '      next = (at < was ? at : was)', '      if (at >= was) return;\n      next = (at < was ? at : was)', 'at rest, eight loops start 2.5'),
     'the end of a pass erases an event': (H, 'const unsigned asked = unsigned(old >> 2 & 3), p =', 'const unsigned asked = 0, p =', 'at rest, a threshold interrupt 1'),
     'an event is never answered': (D, '    gStall.begin(mach_absolute_time());', '    ', '6'),
     'the GPU does not bring the limit forward': (D, '  gStall.pull(mach_absolute_time(), stall::Pace::load);\n  irq', '  irq', 'at rest, the GPU starts and asks'),
     'the watch at rest does not look at the GPU': (W, '    if (PianoGpuLoad::recent(', '    if (false && PianoGpuLoad::recent(', 'at rest, the GPU starts and says'),
-    'a look counts for the next pass': (H, 'if (!old || uint8_t(old >> 8) != seen.pass) return', 'if (!old) return', 'a callback ends'),
+    'a look counts for the next pass': (H, 'if (!old || uint8_t(old >> 8) != seen.pass) return', 'if (!old) return', 'a callback ends its look after the pass, over'),
+    'a look puts off the one at the next pass': (H, '!= seen.pass) __atomic_store_n(&look_', '!= seen.pass) if (false) __atomic_store_n(&look_', 'a callback ends its look after the pass, and the next pass stops'),
     # the record and the console
     'stalled time is booked as work': (D, 'uint64_t thread_get_runtime_self(void);', 'uint64_t thread_get_runtime_self(void);\n#define thread_get_runtime_self() mach_absolute_time()', '0'),
     'the length counts from the event': (D, 'const uint32_t len = ms(was.since, end);', 'const uint32_t len = ms(was.at - gStall.limit(was.pace), end);', 'at rest, eight loops start 100'),
