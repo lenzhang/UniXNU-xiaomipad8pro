@@ -325,3 +325,6 @@ Association and message contract adapted to Piano's join deadlines, ownership,
 key completion and expiry. Original implementations and tests, no source excerpts.
 History: 1357ec36b10027d8ee80407a07151fa9f623489e,
 de0b4eb9e5a383a2db6af4c72ad60f50510155fa, a4ce01cef3280b26b2b7d50e6168fa2d343d2eb0.
+Donor root LICENSE: Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+The donor driver LICENSE and package/PianoWifi/LICENSE share the same terms.
+Original controls in package/PianoWifi/tests/{apple80211,net,sta,sae}_host.cpp.
