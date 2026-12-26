@@ -105,7 +105,7 @@ private:
     {
         for (id object in objects) {
             NAMDirectBuffer* buffer = [object isKindOfClass:NAMDirectBuffer.class] ? object
-                : [object conformsToProtocol:@protocol(MTLHeap)] ? directHeapBuffer(object) : nil;
+                : directIsHeap(object) ? directHeapBuffer(object) : nil;
             if (buffer && buffer.gpuAddress)
                 storage_.push_back({buffer.gpuAddress, buffer.length, buffer});
         }

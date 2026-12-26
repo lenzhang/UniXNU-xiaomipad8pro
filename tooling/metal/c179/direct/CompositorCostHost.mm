@@ -13,6 +13,9 @@
 //          editor    no Core Animation: a video editor's or a game's frame of 56 render and 4 compute encoders that take their
 //                    textures from argument buffers, eight declared per encoder, with 2,000 such textures alive
 //          editor500 the same frame with 500 alive: what the frame costs must not follow the textures it does not use
+//          editorset that frame with nothing declared and all 500 in a residency set of the queue. Every encoder reaches
+//                    them all, so this one does follow the set, and most of the worker's number is the mock's check of
+//                    each descriptor: to compare two drivers, not in compositor-cost.sh
 //
 // COMPOSITOR_COST_STEADY=NAME:SECONDS runs a process that never stops drawing instead, as WindowServer does: SECONDS at
 // 60 frames per second (motion), 8 s with one frame per second (slow: a desktop at rest that still draws a blur now and then),
@@ -160,8 +163,9 @@ struct Editor {
     id<MTLRenderPipelineState> pipeline;
     id<MTLComputePipelineState> kernel;
     id<MTLBuffer> result;
+    const bool declares;   // each encoder its textures; else a residency set of the queue holds all
 
-    Editor(id<MTLDevice> device, size_t alive)
+    Editor(id<MTLDevice> device, size_t alive, id<MTLCommandQueue> resident) : declares(!resident)
     {
         NSError* error = nil;
         id<MTLLibrary> library = [device newLibraryWithSource:@R"(#include <metal_stdlib>
@@ -189,10 +193,17 @@ struct Editor {
         for (size_t e = 0; e < encoders; ++e)
             arguments.push_back([device newBufferWithBytes:&handles[e * each] length:each * sizeof(MTLResourceID) options:MTLResourceStorageModeShared]);
         result = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+        if (declares)
+            return;
+        id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+        for (id<MTLTexture> texture : textures)
+            [set addAllocation:texture];
+        [set commit];
+        [resident addResidencySet:set];
     }
     void eachOf(size_t encoder, auto use) const
     {
-        for (size_t i = encoder * each; i < (encoder + 1) * each; ++i)
+        for (size_t i = encoder * each; declares && i < (encoder + 1) * each; ++i)
             use(textures[i]);
     }
     void encode(id<MTLCommandBuffer> commands, id<MTLTexture> target) const
@@ -318,7 +329,7 @@ int main(int argc, char** argv)
         renderer.bounds = root.bounds;
         std::optional<Editor> editor;
         if (editing)
-            editor.emplace(device, scene == "editor500" ? 500 : 2000);
+            editor.emplace(device, scene == "editor" ? 2000 : 500, scene == "editorset" ? queue : nil);
         const auto draw = [&](id<MTLTexture> target) {
             if (editor) {
                 id<MTLCommandBuffer> commands = [queue commandBuffer];
