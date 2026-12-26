@@ -81,20 +81,24 @@ static void configSeiUnit() {
   for (uint8_t count : {0, 2, 3, 5, 255}) {
     Bytes bad = hvcc; bad[22] = count; reject(bad);
   }
-  reject(withArray(hvcc, 0x27, sei));
+  reject(withArray(hvcc, 0x27, sei)); // exceeds the record bound
   for (unsigned index = 0; index < 3; ++index) {
-    reject(withArray(f.hvcc, headers[index], nals[index]));
+    accept(withArray(f.hvcc, headers[index], nals[index]));
+    Bytes conflict = nals[index]; conflict.back() ^= 1;
+    reject(withArray(f.hvcc, headers[index], conflict));
     Bytes missing(hvcc.begin(), hvcc.begin() + 23);
     for (unsigned j = 0; j < 4; ++j) if (j != index) appendConfigArray(missing, headers[j], nals[j]);
     reject(withArray(missing, 0x27, sei)); // Two SEI arrays in a four-array record.
     missing[22] = 3;
     reject(missing);
   }
-  reject(withArray(f.hvcc, 35, {70, 1, 0x10}));
+  accept(withArray(f.hvcc, 35, {70, 1, 0x10}));
+  accept(withArray(f.hvcc, 62, {124, 1, 0x80})); // unknown non-VCL extension
+  reject(withArray(f.hvcc, 1, f.slice(1, 0)));
   Bytes suffix = sei; suffix[0] = 80;
-  reject(withArray(f.hvcc, 40, suffix));
+  accept(withArray(f.hvcc, 40, suffix));
   rejectSei(suffix); // Array/NAL type mismatch.
-  reject(withArray(f.hvcc, 0x67, sei));
+  accept(withArray(f.hvcc, 0x67, sei));
   Bytes twoNals = hvcc;
   twoNals[f.hvcc.size() + 2] = 2;
   twoNals.insert(twoNals.end(), {uint8_t(sei.size() >> 8), uint8_t(sei.size())});
@@ -102,25 +106,31 @@ static void configSeiUnit() {
   reject(twoNals);
   rejectSei({});
   rejectSei({78, 1});
-  for (const auto &header : {Bytes{0xcf, 1}, Bytes{79, 1}, Bytes{78, 9}, Bytes{78, 0}, Bytes{78, 2}}) {
+  for (const auto &header : {Bytes{0xcf, 1}, Bytes{78, 0}, Bytes{78, 8}}) {
     Bytes bad = sei; std::copy(header.begin(), header.end(), bad.begin()); rejectSei(bad);
   }
 
   const Bytes uuidOnly = encoderInfoSei(16);
   accept(withArray(f.hvcc, 0x27, uuidOnly));
+  auto multiple = withArray(f.hvcc, 39, uuidOnly);
+  multiple[f.hvcc.size() + 2] = 2;
+  multiple.insert(multiple.end(), {0, uint8_t(uuidOnly.size())});
+  multiple.insert(multiple.end(), uuidOnly.begin(), uuidOnly.end());
+  accept(withArray(multiple, 39, uuidOnly));
+  multiple.pop_back(); reject(multiple);
   for (uint8_t type : {4, 6, 137, 144}) {
-    Bytes bad = uuidOnly; bad[2] = type; rejectSei(bad);
+    Bytes other = uuidOnly; other[2] = type; accept(withArray(f.hvcc, 39, other));
   }
   for (uint8_t size : {15, 17, 255}) {
     Bytes bad = uuidOnly; bad[3] = size; rejectSei(bad);
   }
   rejectSei({78, 1, 255});
   rejectSei({78, 1, 5, 255, 255});
-  Bytes bad = uuidOnly; bad[4] ^= 1; rejectSei(bad);
+  Bytes bad = uuidOnly; bad[4] ^= 1; accept(withArray(f.hvcc, 39, bad));
   bad = uuidOnly; bad.pop_back(); rejectSei(bad);
   bad = uuidOnly; bad.back() = 0x81; rejectSei(bad);
   bad = uuidOnly; bad.push_back(0x80); rejectSei(bad);
-  bad = uuidOnly; bad.insert(bad.end() - 1, {144, 4, 0x01, 0xf4, 0, 0x64}); rejectSei(bad);
+  bad = uuidOnly; bad.insert(bad.end() - 1, {144, 4, 0x01, 0xf4, 0, 0x64}); accept(withArray(f.hvcc, 39, bad));
   bad = hvcc; bad.push_back(0); reject(bad);
 
   Bytes escaped = uuidOnly;
@@ -152,8 +162,55 @@ static void configSeiUnit() {
   }
   std::cout << "HEVC_CONFIG_SEI_PASS permutations=24 record_cap=3110 sei_cap=2560 byte_identical=1\n";
 }
+static void baseLayerUnit() {
+  for (unsigned depth : {8u, 10u}) {
+    const Fixture f(depth);
+    c::Config cfg, control;
+    assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), control));
+    for (unsigned extension : {1u, 15u, 16u, 128u}) {
+      const Vui vui{.scale=60, .ticks=1, .aspect=17, .displayBottom=4, .extension=extension};
+      const Fixture metadata(depth, true, 1920, 1088, 120, 8, 2, &vui);
+      assert(c::parseHevc(metadata.hvcc.data(), metadata.hvcc.size(), cfg) == (extension < 16));
+      if (cfg.valid()) {
+        assert(cfg.s.height == 1080 && cfg.s.bottom == 8 && cfg.s.codedHeight == 1088);
+        assert(c::admittedRate(cfg).num == 60 && cfg.s.maxDpb == 6 && cfg.depth == depth);
+      }
+    }
+    const Vui outside{.displayBottom=540};
+    const Fixture empty(depth, true, 1920, 1080, 120, 0, 2, &outside);
+    assert(!c::parseHevc(empty.hvcc.data(), empty.hvcc.size(), cfg));
+    auto extra = f.sps; extra[1] |= 8;
+    auto record = withArray(f.hvcc, 33, extra);
+    assert(c::parseHevc(record.data(), record.size(), cfg));
+    sameConfig(cfg, control);
+    for (unsigned kind : {1u, 8u, 9u, 19u, 21u}) {
+      Bytes base, mixed, layer;
+      append(base, f.slice(kind, kind == 1 ? 0 : 2));
+      auto other = f.slice(20); other[1] |= 8;
+      append(layer, other);
+      assert(!c::accessUnit(layer.data(), layer.size(), cfg));
+      mixed = layer;
+      mixed.insert(mixed.end(), base.begin(), base.end());
+      other[0] |= 1; other[1] = 1;
+      append(mixed, other);
+      c::Picture pic;
+      assert(c::accessUnit(mixed.data(), mixed.size(), cfg, &pic) && pic.nalType == kind);
+      for (bool prepend : {false, true}) {
+        Bytes out(mixed.size() + cfg.parameterBytes(), 0xa5), plain(out.size());
+        const auto size = c::normalize(base.data(), base.size(), plain.data(), plain.size(), control, prepend);
+        assert(size && c::normalize(mixed.data(), mixed.size(), out.data(), out.size(), cfg, prepend) == size);
+        assert(std::equal(out.begin(), out.begin() + size, plain.begin()) && out[size] == 0xa5);
+        assert(c::normalized(out.data(), size, cfg, &pic) && pic.nalType == kind);
+      }
+      mixed.pop_back();
+      assert(!c::accessUnit(mixed.data(), mixed.size(), cfg));
+    }
+  }
+  std::cout << "HEVC_BASE_LAYER_PASS 10 mixed AUs with and without prefix, no enhancement-only picture\n";
+}
 static void unit() {
   configSeiUnit();
+  baseLayerUnit();
   for (unsigned depth : {8u, 10u}) for (bool wave : {false, true}) {
     Fixture f(depth, wave); c::Config cfg; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), cfg));
     assert(cfg.valid() && cfg.isHevc() && cfg.depth == depth && cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.s.maxDpb == 6 && cfg.s.maxReorder == 2);
@@ -167,8 +224,13 @@ static void unit() {
     assert(!h::sps(temporalSps.data(), temporalSps.size(), cfg.hevc.v, s));
     assert(!h::pps(temporalPps.data(), temporalPps.size(), cfg.hevc.s, p));
     for (unsigned size = 0; size < f.hvcc.size(); ++size) { c::Config bad; assert(!c::parseHevc(f.hvcc.data(), size, bad) && !bad.valid()); }
-    for (unsigned at : {0u, 13u, 15u, 16u, 17u, 18u, 21u, 22u, 23u}) {
-      Bytes bad = f.hvcc; bad[at] ^= at == 23 ? 0x40 : at == 21 ? 1 : 0x80; c::Config out; assert(!c::parseHevc(bad.data(), bad.size(), out));
+    // The SPS determines the pool even when redundant record fields differ.
+    for (unsigned at : {1u, 2u, 6u, 12u, 13u, 15u, 16u, 17u, 18u, 21u, 23u}) {
+      Bytes extra = f.hvcc; extra[at] ^= at == 23 ? 0x40 : at == 21 ? 8 : 1;
+      assert(c::parseHevc(extra.data(), extra.size(), same)); sameConfig(same, cfg);
+    }
+    for (unsigned at : {0u, 21u, 22u, 23u}) {
+      Bytes bad = f.hvcc; bad[at] ^= at == 23 || at == 21 ? 1 : 0x80; c::Config out; assert(!c::parseHevc(bad.data(), bad.size(), out));
     }
     for (unsigned kind : {0u, 1u, 2u}) {
       Bytes au; append(au, f.slice(kind == 2 ? 19 : 1, kind)); c::Picture picture;
@@ -236,14 +298,13 @@ static void corpus(const char *configPath, const char *samplesPath) {
   assert(c::parseHevc(hvcc.data(), hvcc.size(), cfg));
   c::Config control;
   Bytes controlOut;
-  if (hvcc[22] == 4) {
+  if (hvcc[22] > 3) {
     Bytes threeArrays(hvcc.begin(), hvcc.begin() + 23);
     threeArrays[22] = 3;
-    for (size_t at = 23; at < hvcc.size();) {
-      const size_t end = at + 5 + (uint32_t(hvcc[at + 3]) << 8) + hvcc[at + 4];
-      if ((hvcc[at] & 63) != 39) threeArrays.insert(threeArrays.end(), hvcc.begin() + at, hvcc.begin() + end);
-      at = end;
-    }
+    const auto &h = cfg.hevc;
+    appendConfigArray(threeArrays, 32, {h.vps, h.vps + h.vpsBytes});
+    appendConfigArray(threeArrays, 33, {h.sps, h.sps + h.spsBytes});
+    appendConfigArray(threeArrays, 34, {h.pps, h.pps + h.ppsBytes});
     assert(c::parseHevc(threeArrays.data(), threeArrays.size(), control));
     sameConfig(cfg, control);
     controlOut.resize(h::MaxAu);

@@ -12,6 +12,22 @@ and all VM device code are intentionally excluded. The former capability-only
 stub is removed in V5a. The native kernel boundary is PianoVideoNative.h;
 its retained descriptor and WC view replace physical-address MMAP assumptions.
 
+Shared NAL reader and HEVC base-layer selection
+  yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  (parser series e91190e28d1a74db33fcb0b68c9901d8b1f8146c)
+  BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang. See LICENSE.
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+  drivers/soc/video/vt/Sm8750VideoNal.h -> PianoVideoNal.h
+    Retain read, skip, signal and length helpers. Rename the namespace,
+    add Piano's field limits and alignment checks, omit storage and AU policy.
+    PianoVideoAVC.h, PianoVideoHEVC.h and PianoVideoVTContract.h use this
+    reader in place of their separate bit readers.
+  drivers/soc/video/vt/Sm8750VideoHEVC.h -> PianoVideoHEVC.h
+    Retain type and base, adapt VUI field selection and the array walk.
+    Keep one immutable base configuration, original SPS timing and DPB,
+    bounded SEI framing, picture validation and IDR-first policy. Filter
+    enhancement layers before Annex B output. No board inputs.
+
 Changes for native PianoVideo V0b:
   * renamed files and include paths; retained upstream droidvm_* symbols as
     internal ABI names only;

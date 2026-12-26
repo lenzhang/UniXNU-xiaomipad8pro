@@ -29,6 +29,7 @@ static void ordering(Writer &w, unsigned reorder, unsigned maxDpb) { w.put(0, 1)
 struct Vui {
   bool fullRange = false, describe = false;
   uint32_t color = 0x020202, units = 1, scale = 30, ticks = 0;
+  unsigned aspect = 0, displayBottom = 0, extension = 0;
 };
 inline void timing(Writer &w, const Vui &vui) {
   w.put(vui.units, 32); w.put(vui.scale, 32);
@@ -72,13 +73,18 @@ struct Fixture {
     s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.ue(1); s.ue(1); s.ue(0); s.ue(0); s.put(1, 1);
     s.put(0, 1); s.put(0, 1); s.put(1, 1); s.put(vui != nullptr, 1);
     if (vui) {
-      s.put(0, 1); s.put(0, 1); s.put(1, 1); s.put(5, 3);
+      s.put(vui->aspect != 0, 1); if (vui->aspect) s.put(vui->aspect, 8);
+      s.put(0, 1); s.put(1, 1); s.put(5, 3);
       s.put(vui->fullRange, 1); s.put(vui->describe, 1);
       if (vui->describe) s.put(vui->color, 24);
-      s.put(0, 5); // chroma location, field flags and display window
+      s.put(0, 4); // chroma location and field flags
+      s.put(vui->displayBottom != 0, 1);
+      if (vui->displayBottom) { s.ue(0); s.ue(0); s.ue(0); s.ue(vui->displayBottom); }
       s.put(1, 1); timing(s, *vui); s.put(0, 1); s.put(0, 1); // HRD and bitstream restriction
     }
-    s.put(0, 1); s.end(); sps = s.nal(33);
+    s.put(vui && vui->extension, 1);
+    if (vui && vui->extension) { s.put(vui->extension, 8); s.put(0x512, 13); }
+    s.end(); sps = s.nal(33);
     Writer p; p.ue(0); p.ue(0); p.put(0, 1); p.put(0, 1); p.put(0, 3); p.put(0, 1); p.put(0, 1); p.ue(0); p.ue(0); p.se(0);
     p.put(0, 1); p.put(0, 1); p.put(0, 1); p.se(0); p.se(0); p.put(0, 1); p.put(0, 1); p.put(0, 1); p.put(0, 1);
     p.put(0, 1); p.put(wpp, 1); p.put(0, 1); p.put(0, 1); p.put(ppsScaling, 1);

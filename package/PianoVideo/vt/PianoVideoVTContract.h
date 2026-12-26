@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // V5a qualification contract, deliberately narrower than general AVC decoding.
 #pragma once
+#include "PianoVideoNal.h"
 #include "PianoVideoCadence.h"
 #include "PianoVideoVTWire.h"
 #include "PianoVideoNative.h"
@@ -122,24 +123,7 @@ inline bool message(const uint8_t *p, uint32_t n) {
 }
 // Read only the bounded slice-header prefix needed for the supported progressive
 // Baseline SPS (POC type2). Emulation prevention is skipped without an extra copy.
-struct Bits {
-  const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
-  uint32_t read(unsigned count) {
-    uint32_t v = 0;
-    for (unsigned i = 0; i < count; ++i) {
-      if (!bit && byte < n && zeros >= 2 && p[byte] == 3) { ++byte; zeros = 0; }
-      if (byte >= n) { good = false; return 0; }
-      v = (v << 1) | ((p[byte] >> (7-bit)) & 1);
-      if (++bit == 8) { zeros = p[byte] ? 0 : zeros + 1; ++byte; bit = 0; }
-    }
-    return v;
-  }
-  uint32_t ue() {
-    unsigned leading = 0;
-    while (good && !read(1)) if (++leading > 20) { good = false; return 0; }
-    return good ? ((1u << leading) - 1 + read(leading)) : 0;
-  }
-};
+using nal::Bits;
 inline bool idr(const uint8_t *p, uint32_t n, uint32_t cap = kMaxAuBytes) {
   if (!p || n < 4 || n > cap - kParameterBytes - 4 || p[0] != 0x65) return false;
   Bits b{p + 1, n - 1};

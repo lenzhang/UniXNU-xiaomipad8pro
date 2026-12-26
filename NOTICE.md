@@ -108,6 +108,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoUsbHost/` | GPL-2.0-or-later | our own code |
 | `package/PianoUsbHostStandIn/` | GPL-2.0-or-later | our own code |
 | `package/PianoVideo/` | BSD-2-Clause-Patent | our own code (QcomIris / Sm8550VideoCc used as read-only comparisons only, not vendored; mixed provenance — see the exceptions above) |
+| `package/PianoVideo/vt/PianoVideoNal.h` and `PianoVideoHEVC.h` | BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang | `yzddmr6/onepluspad-2pro-macos` `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, `drivers/soc/video/vt/Sm8750VideoNal.h` and `drivers/soc/video/vt/Sm8750VideoHEVC.h`. Shared reader with Piano bounds, HEVC base-layer and VUI selection with local timing and picture checks. See `package/PianoVideo/vt/UPSTREAM`. |
 | `package/PianoVideo/vt/` | BSD-2-Clause-Patent | UniXNU-droidvm-piano `706338e309b410a1f04d87eb3ae009612577aedf` (3-file VT frontend, the DEC1745 carve-out) |
 | `package/PianoWifi/` | BSD-2-Clause-Patent | UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` (SM8550 + WCN7850 path) + our own |
 | `package/PianoWifi/awdl/` (`nw_awdl_proto.{h,c}`, `nw_p2p_awdl.{h,c}`) | BSD-2-Clause-Patent | zus12873/Ath12kWifi `9f32a5e` (verbatim copies, SPDX headers retained) |

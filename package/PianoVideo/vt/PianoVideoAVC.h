@@ -6,37 +6,14 @@
 // codec::nativeAdmitted's; this parser validates geometry, parameter sets and picture identity before any caller bytes can reach
 // the Iris DMA buffers.
 #pragma once
+#include "PianoVideoNal.h"
 #include "../VideoGeometry.h"
 #include <stdint.h>
 #include <string.h>
 namespace pianovideo { namespace avc {
 constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // Native VT callers use kAuWide.
 constexpr uint32_t MaxAu = kAuNarrow, MaxParameter = 256;
-struct Bits {
-  const uint8_t *p; uint32_t n, byte = 0, bit = 0, zeros = 0; bool good = true;
-  uint32_t read(unsigned count) {
-    if (count > 32) { good = false; return 0; }
-    uint32_t v = 0;
-    for (unsigned i = 0; i < count; ++i) {
-      if (!bit && byte < n && zeros >= 2 && p[byte] == 3) { ++byte; zeros = 0; }
-      if (byte >= n) { good = false; return 0; }
-      v = (v << 1) | ((p[byte] >> (7 - bit)) & 1);
-      if (++bit == 8) { zeros = p[byte] ? 0 : zeros + 1; ++byte; bit = 0; }
-    }
-    return v;
-  }
-  uint32_t ue() {
-    unsigned k = 0;
-    while (good && !read(1)) if (++k > 31) { good = false; return 0; }   // every ue(v) of the specification: to 2^32 - 2
-    return good ? (1u << k) - 1 + read(k) : 0;
-  }
-  int32_t se() { uint32_t v = ue(); return (v & 1) ? int32_t((v + 1) / 2) : -int32_t(v / 2); }
-  bool end() {
-    if (!good || read(1) != 1) return false;
-    while (bit) if (read(1)) return false;
-    return good && byte == n;
-  }
-};
+using nal::Bits;
 // Validate EBSP separately: forbidden start codes and invalid emulation bytes
 // cannot be hidden from the length-delimited AU walker.
 inline bool ebsp(const uint8_t *p, uint32_t n, bool allowTerminalEscape = false) {

@@ -413,7 +413,7 @@ static void hevcConfigSeiTests() {
     ++fourArrays[22];
     appendConfigArray(fourArrays, 0x27, sei);
     Bytes invalid = fourArrays;
-    invalid[f.hvcc.size() + 7] = 144; // Config HDR content light level instead of encoder info.
+    invalid.pop_back(); // Truncated configuration NAL, regardless of SEI payload type.
     const auto extensions = [](const Bytes &config) {
       Bytes out;
       appendAtom(out, cc("hvcC"), config.data(), config.size());
