@@ -108,11 +108,12 @@ class NativeAdrenoFrameLedger {
     using State=NativeAdrenoFrameState;
     using Surface=NativeAdrenoFrameSurface;
     using Line=NativeAdrenoFrameLine;
-    enum : uint64_t {Written=UINT64_C(1)<<56,Shared=UINT64_C(1)<<57,Read=UINT64_C(1)<<58,
-        Listed=UINT64_C(1)<<59,     /* it has a line, and the line is for who wrote last */
-        Unlined=UINT64_C(1)<<60,    /* the table was full */
+    /* In this order the masks a Submit tests (Written|Read, Read|Listed, Kept) are runs of bits, one instruction each. */
+    enum : uint64_t {Written=UINT64_C(1)<<56,Read=UINT64_C(1)<<57,
+        Listed=UINT64_C(1)<<58,     /* it has a line, and the line is for who wrote last */
+        Unlined=UINT64_C(1)<<59,    /* the table was full */
+        Shared=UINT64_C(1)<<60,
         Kept=Shared|Listed|Unlined,One=UINT64_C(1)<<32};
-    static constexpr State Who=State(UINT64_MAX)<<64;
     struct Row {
         uint64_t identity;      /* low word: serial (zero if unused), high: surface credits in flight */
         uint32_t serial() const {return uint32_t(get(identity));}
@@ -144,7 +145,7 @@ class NativeAdrenoFrameLedger {
         return at<NativeAdrenoFrameRows && rows_[at].serial()==who>>8?at:uint32_t(NativeAdrenoFrameGone);
     }
     /* A surface without a line counts in the row at once. */
-    void unlined(uint64_t who,uint64_t made,uint64_t seen,uint64_t replaced,uint64_t freed=0)
+    __attribute__((noinline)) void unlined(uint64_t who,uint64_t made,uint64_t seen,uint64_t replaced,uint64_t freed=0)
     {
         /* Its writer may have exited. Pin before checking the serial, through the last credit.
          * A concurrent open can change only an unpinned identity. Neither side waits. */
@@ -221,9 +222,13 @@ class NativeAdrenoFrameLedger {
         if(Line *line=__atomic_load_n(&surface.line,__ATOMIC_ACQUIRE))add(line->seen);
         else unlined(whoOf(old),0,1,0);
     }
-    /* Another process wrote last, or the surface has no line. Two processes that write it at once can get each other's picture. */
-    __attribute__((noinline)) void wroteSlow(Surface &surface,State old,uint64_t who,uint64_t made,bool lost)
+    /* The render server or another process wrote last, or the surface has no line. Two processes that write it at once can get each
+     * other's picture. */
+    __attribute__((noinline)) void wroteSlow(Surface &surface,State old,uint64_t who,uint32_t between)
     {
+        const bool begins=whoOf(old)!=who || (old&(Written|Read))!=Written || later(between,uint32_t(old));
+        const bool lost=begins && (old&(Written|Read))==Written;
+        const uint64_t made=(begins?uint64_t(One):0)+1;
         Line *const line=__atomic_load_n(&surface.line,__ATOMIC_ACQUIRE);
         if(!line) {if(lost)unlined(whoOf(old),0,0,1);unlined(who,made,0,0);return;}
         if(lost)add(line->replaced);
@@ -308,19 +313,20 @@ public:
         uint32_t between=uint32_t(writes>>32);
         if(between==fence)between=uint32_t(writes);
         else __atomic_store_n(&row.writes,uint64_t(fence)<<32|between,__ATOMIC_RELAXED);
-        bool begins;
+        uint32_t newest;
         do {
-            begins=((old^self)&(Read|Written|Who)) || later(between,uint32_t(old));
             /* Two connections can issue in one order and get here in the other: the newer fence stays. */
-            const uint32_t newest=(old&Written) && later(uint32_t(old),fence)?uint32_t(old):fence;
-            const State next=(self&~State(UINT32_MAX))|newest|(old&Kept);
-            if(__atomic_compare_exchange_n(&surface.state,&old,next,true,__ATOMIC_RELAXED,__ATOMIC_ACQUIRE))break;
-        } while(true);
-        const bool lost=begins && (old&(Written|Read))==Written;
-        const uint64_t made=(begins?uint64_t(One):0)+1;
-        if(__builtin_expect(((old^self)&(Written|Who)) || !(old&Listed),0)) {wroteSlow(surface,old,who,made,lost);return;}
+            newest=fence;
+            if(__builtin_expect(later(uint32_t(old),fence),0) && (old&Written))newest=uint32_t(old);
+        } while(!__atomic_compare_exchange_n(&surface.state,&old,State(who)<<64|Written|newest|(uint64_t(old)&Kept),true,
+            __ATOMIC_RELAXED,__ATOMIC_ACQUIRE));
+        if(__builtin_expect(whoOf(old)!=who || !(old&Written) || !(old&Listed),0)) {wroteSlow(surface,old,who,between);return;}
         Line &line=*__atomic_load_n(&surface.line,__ATOMIC_RELAXED);
-        if(lost)__atomic_fetch_add(&line.replaced,UINT64_C(1),__ATOMIC_RELAXED);
+        uint64_t made=1;
+        if((old&Read) || later(between,uint32_t(old))) {
+            made+=One;
+            if(!(old&Read))__atomic_fetch_add(&line.replaced,UINT64_C(1),__ATOMIC_RELAXED);
+        }
         __atomic_fetch_add(&line.made,made,__ATOMIC_RELAXED);
     }
     /* A job of the render server with this fence writes the surface. Its own drawing is nobody's picture. */

@@ -22,17 +22,22 @@ LEDGER, SYNC, FENCE = 'test_frameledger', 'test_surfacesync', 'test_a830fence'
 HEADER = 'NativeAdrenoFrameLedger.h'
 MUTANTS = {
     # what is a picture
-    'a read does not end the picture': (LEDGER, HEADER, 'begins=((old^self)&(Read|Written|Who))', 'begins=((old^self)&(Written|Who))'),
-    'another writer does not begin one': (LEDGER, HEADER, 'begins=((old^self)&(Read|Written|Who))', 'begins=((old^self)&(Read|Written))'),
-    'another surface in between does not begin one': (LEDGER, HEADER, ' || later(between,uint32_t(old));', ';'),
-    'every write begins one': (LEDGER, HEADER, ' || later(between,uint32_t(old));', ' || true;'),
+    'a read does not end the picture': (LEDGER, HEADER, 'if((old&Read) || later(between,uint32_t(old))) {', 'if(later(between,uint32_t(old))) {'),
+    'another writer does not begin one': (LEDGER, HEADER, 'begins=whoOf(old)!=who || ', 'begins='),
+    'another writer takes the usual path': (LEDGER, HEADER, 'if(__builtin_expect(whoOf(old)!=who || !(old&Written)', 'if(__builtin_expect(!(old&Written)'),
+    'a surface without a line takes the usual path': (LEDGER, HEADER, ' || !(old&Listed),0)', ',0)'),
+    'another surface in between does not begin one': (LEDGER, HEADER, 'if((old&Read) || later(between,uint32_t(old))) {', 'if(old&Read) {'),
+    'nor on a surface without a line': (LEDGER, HEADER, ' || later(between,uint32_t(old));', ';'),
+    'every write begins one': (LEDGER, HEADER, 'if((old&Read) || later(between,uint32_t(old))) {', 'if(true) {'),
+    'every write begins one without a line': (LEDGER, HEADER, ' || later(between,uint32_t(old));', ' || true;'),
     'two surfaces of one job are two in between': (LEDGER, HEADER, 'if(between==fence)between=uint32_t(writes);\n        else ', ''),
-    'the older fence wins': (LEDGER, HEADER, '(old&Written) && later(uint32_t(old),fence)?uint32_t(old):fence', 'fence'),
+    'the older fence wins': (LEDGER, HEADER, 'if(__builtin_expect(later(uint32_t(old),fence),0) && (old&Written))newest=uint32_t(old);', ''),
     'an unread surface counts pictures': (LEDGER, HEADER, 'while(!(old&Shared))\n', 'while(!(old&(Shared|Written)))\n'),
     'private writes not counted': (LEDGER, HEADER, 'add(row.counts[NativeAdrenoFramePrivateWrites]);', ''),
     'the first picture found is not counted': (LEDGER, HEADER, 'old&Shared?0:uint64_t(One);', '0;'),
     # read, replaced, freed
-    'replaced never counted': (LEDGER, HEADER, 'if(lost)__atomic_fetch_add(&line.replaced', 'if(0)__atomic_fetch_add(&line.replaced'),
+    'replaced never counted': (LEDGER, HEADER, 'if(!(old&Read))__atomic_fetch_add(&line.replaced', 'if(0)__atomic_fetch_add(&line.replaced'),
+    'a read picture counts as replaced on the usual path': (LEDGER, HEADER, 'if(!(old&Read))__atomic_fetch_add(&line.replaced', '__atomic_fetch_add(&line.replaced'),
     'a read picture counts as replaced': (LEDGER, HEADER, 'const bool lost=begins && (old&(Written|Read))==Written;', 'const bool lost=begins;'),
     'replaced by another process not counted': (LEDGER, HEADER, 'if(lost)add(line->replaced);', ''),
     'a late cover erases a newer picture': (LEDGER, HEADER, 'if(!(old&Written) || !later(fence,uint32_t(old)))return;', 'if(!(old&Written))return;'),
@@ -72,7 +77,7 @@ MUTANTS = {
     'an app that holds a surface reads it': (SYNC, 'NativeAdrenoUserClient.h', '(source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender?source:0;', 'source;'),
     'a job without a complete manifest is counted': (SYNC, 'NativeAdrenoUserClient.cpp', 'const uint32_t reader=complete?reader_:0;', 'const uint32_t reader=reader_;'),
     'jobs without a manifest not counted': (SYNC, 'NativeAdrenoUserClient.cpp', 'if(!complete && pinned)native_adreno_frame_ledger', 'if(0)native_adreno_frame_ledger'),
-    'the render server\'s drawing is a picture': (SYNC, 'NativeAdrenoSurfaceSync.cpp', '        if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native', '        if(0)native'),
+    "the render server's drawing is a picture": (SYNC, 'NativeAdrenoSurfaceSync.cpp', '    if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native', '    if(0)native'),
     'the record\'s end is not noted': (SYNC, 'NativeAdrenoSurfaceSync.cpp', '        native_adreno_frame_ledger.freed(record->frames);\n', ''),
     'the row does not reach the stamp': (SYNC, 'NativeAdrenoRing.cpp', 'source&(NativeAdrenoRingSourceMask|NativeAdrenoRingRowMask)', 'source&NativeAdrenoRingSourceMask'),
 }

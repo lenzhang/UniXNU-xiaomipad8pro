@@ -241,28 +241,33 @@ template<class Use> bool withRecord(IOSurface *surface,Use use)
     return record!=nullptr;
 }
 
-__attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *record,uint32_t fence,uint32_t source)
+/* The two rare steps of a write have their own frames: the usual Submit does not save registers for them. */
+__attribute__((noinline)) void writtenScanout(NativeAdrenoScanoutUse &use,bool same_writer)
 {
-    const int self=proc_selfpid();
-    const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
-    if(record->scanout.used()) {
-        IOLockLock(gLock);
-        gScanout.wrote(record->scanout,!last || last==self);
-        IOLockUnlock(gLock);
-    }
-    if(source) {
-        /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
-        if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native_adreno_frame_ledger.covered(record->frames,fence);
-        else native_adreno_frame_ledger.wrote(record->frames,source>>NativeAdrenoRingRowShift,fence);
-    }
-    record->fences.submitted(fence,true);
-    /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
-    if(record->surface->getCurrentDeviceCache()==cache)return;
+    IOLockLock(gLock);
+    gScanout.wrote(use,same_writer);
+    IOLockUnlock(gLock);
+}
+__attribute__((noinline)) void makeCurrent(IOSurfaceDeviceCache *cache)
+{
     cache->setCurrent();
     /* The pixels are in the surface's own memory. Without this a current cache means they are not, and IOSurface would empty that
      * memory when the surface becomes volatile. */
     cache->processorDataUpdated(false);
     count(gStats.made_current);
+}
+__attribute__((noinline)) void written(IOSurfaceDeviceCache *cache,Record *record,uint32_t fence,uint32_t source)
+{
+    const int self=proc_selfpid();
+    const int last=__atomic_exchange_n(&record->writer,self,__ATOMIC_RELAXED);
+    if(record->scanout.used())writtenScanout(record->scanout,!last || last==self);
+    record->fences.submitted(fence,true);
+    /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
+    if(record->surface->getCurrentDeviceCache()!=cache)makeCurrent(cache);
+    if(!source)return;
+    /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
+    if((source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender)native_adreno_frame_ledger.covered(record->frames,fence);
+    else native_adreno_frame_ledger.wrote(record->frames,source>>NativeAdrenoRingRowShift,fence);
 }
 /* A job holds many surfaces and writes one or two: holding one stays without a stack frame. */
 void submitted(void *surface,uint32_t fence,bool write,uint32_t source)

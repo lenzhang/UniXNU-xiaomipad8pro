@@ -399,7 +399,8 @@ picture is a run of writes to one surface; a new one begins with the first write
 wrote another shared surface in between. Read is not shown: the display's own latches are in its flip ring, `admitted` counts the swaps
 per lane. Not seen: a surface the display scans out without the render server, what a CPU drew, and the surfaces of a job without a
 complete manifest (`unlisted`). A held surface costs about a dozen instructions of a Submit and no lock. Host tests: `test_frameledger`,
-`test_surfacesync`, `test_a830fence`; `tests/mutate_frameledger.py`. Not yet read on the tablet.
+`test_surfacesync`, `test_a830fence`; `tests/mutate_frameledger.py`, and `tests/check_frameledger_cost.py` for the instructions of a
+Submit. Not yet read on the tablet.
 
 **Presenting on finish (2026-12-22).** Core Animation presents a `CAMetalDrawable` by a shared event of the same mechanism. Where the
 display presents on finish (WindowServer's `IOMFBDisplay::presents_metal_layer_on_finish`, handed to the process in its image queue),
