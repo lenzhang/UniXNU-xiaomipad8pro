@@ -7,6 +7,7 @@ identities, synthetic 8-hex serials (deadbeef), no device, no real Apple payload
   python3 -m unittest tooling/persist/test_payload_update.py
 """
 import contextlib
+import errno
 import copy
 import io
 import json
@@ -635,6 +636,10 @@ class TestProjectPair(unittest.TestCase):
         for part in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'):
             (directory / part).write_bytes(f'piano-a830-uc-abi={abi}\0piano-a830-needs-scanout=1\0'.encode())
             (directory / part).chmod(0o755)
+        for part in ('Resources/gpu_bvh.metallib', '_CodeSignature/CodeResources'):
+            path = directory.parent / part
+            path.parent.mkdir()
+            path.write_bytes(b'synthetic project fixture')
         return esp, bundle
 
     def describe(self, artifacts, parent):
@@ -742,6 +747,43 @@ class TestProjectPair(unittest.TestCase):
             self.pair.transfer(Lengthless(b'abc'), dest, expected)
         self.assertEqual(dest.read_bytes(), b'abc')
 
+    def test_mid_transfer_disk_error_preserves_old_and_resumes(self):
+        self.publish(self.a, self.old)
+        active = self.key(self.a)
+        original = self.pair.transfer
+
+        def partial(source, dest, expected):
+            class Cut:
+                def seekable(self):
+                    return False
+
+                def read(self, size):
+                    if source.tell():
+                        raise OSError(errno.ENOSPC, 'full disk')
+                    return source.read(min(size, 313))
+
+            original(Cut(), dest, expected)
+
+        with patch.object(self.pair, 'transfer', partial), self.assertRaises(OSError) as caught:
+            self.publish(self.b, self.new)
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.selected(), active)
+        pending = self.root / ('.' + self.key(self.b) + '.pending')
+        self.assertEqual((pending / 'esp.img').stat().st_size, 313)
+        self.publish(self.b, self.new)
+        self.assertEqual(self.selected(), self.key(self.b))
+        self.assertFalse(pending.exists())
+
+    def test_partial_bundle_is_not_a_pair(self):
+        for part in ('Resources/gpu_bvh.metallib', '_CodeSignature/CodeResources'):
+            with self.subTest(part=part):
+                path = self.new[1] / 'Contents' / part
+                data = path.read_bytes()
+                path.unlink()
+                with self.assertRaises((FileNotFoundError, pu.Refused)):
+                    self.describe(self.new, self.key(self.a))
+                path.write_bytes(data)
+
     def test_disk_lock_metadata_wrong_parent_and_corruption(self):
         self.publish(self.a, self.old)
         with self.pair.locked(self.root), self.assertRaises(BlockingIOError):
@@ -845,7 +887,9 @@ class TestProjectPair(unittest.TestCase):
         self.assertEqual(publish.count('replace'), 2)
         self.assertEqual(publish.count('rename'), 1)
         self.assertGreater(publish.count('fsync'), len(self.b['files']))
-        self.assertLess(publish.index('compatible'), len(publish) - 2)
+        self.assertLess(publish.index('compatible'), publish.index('transfer'))
+        self.assertEqual(publish[-4:], ['compatible', 'fsync', 'replace', 'fsync'])
+        self.assertEqual(publish[publish.index('rename') - 1:][:3], ['verify', 'rename', 'fsync'])
         for action, events, target in ((forward, publish, new), (backward, rollback, old)):
             if target == old:
                 forward()

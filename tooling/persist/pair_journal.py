@@ -16,6 +16,7 @@ from pathlib import Path
 import plistlib
 import re
 import stat
+import struct
 import sys
 import tempfile
 
@@ -77,15 +78,24 @@ def inspect(esp, bundle):
     layout = pu.target_layout(files, None)
     menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode())
     active = [row for row in menu['entry'] if row['id'] == menu['boot']['default']]
-    need(len(active) == 1 and active[0].get('path') == 'Payloads/kernel.macho', 'wrong default KC')
+    need(len(active) == 1 and active[0].get('type') == 'xnu'
+         and active[0].get('path') == 'Payloads/kernel.macho', 'wrong default KC')
     for name in (KC, pu.ADT_PATH, KC + '.trustcache', pu.SEED_PATH):
         need(files.get(name), f'missing {name}')
+    try:
+        common.seed_info(files[pu.SEED_PATH])
+    except (SystemExit, struct.error) as error:
+        raise Refused(f'invalid seed: {error}') from error
     window = common.adt_ram_window(files[pu.ADT_PATH]) or pu.DEFAULT_WINDOW_MIB * pu.MIB
     contents = bundle / 'Contents'
     exe = contents / 'MacOS/NativeAdrenoMetal'
     direct = contents / 'MacOS/libpiano_a830_direct.dylib'
     need(plistlib.loads((contents / 'Info.plist').read_bytes()).get('CFBundleExecutable') == exe.name,
          'wrong plugin executable')
+    # The same app-library resources required by verify-abi-plugin-pre-esp.
+    # Preserve and hash the seal as supplied. Trust qualification stays with Int.
+    for part in ('Resources/gpu_bvh.metallib', '_CodeSignature/CodeResources'):
+        need(regular(contents / part).st_size, f'empty {part}')
     mode = regular(exe)
     need(mode.st_size and mode.st_mode & 0o111, 'missing executable')
     kc = files[KC]
@@ -97,6 +107,7 @@ def inspect(esp, bundle):
             version, plugin, _, _ = ABI.PLUGIN_NAME.kc_definition(image)
             ABI.check_bundle_name(version, bundle)
             ABI.check_direct(image, direct, exe)
+            need(ABI.markers(exe.read_bytes()) == [version], 'plugin ABI marker missing')
     except (ABI.Refused, ABI.Unreadable, ValueError) as error:
         raise Refused(str(error)) from error
     if any(b'piano-a830-needs-scanout=1' in p.read_bytes() for p in (exe, direct)):
@@ -192,7 +203,7 @@ def transfer(source, dest, expected):
         need(info.st_nlink == 1, 'linked staging file')
         if source.seekable() and info.st_size <= expected['bytes']:
             start = info.st_size
-    for offset in ([start, 0] if start else [0]):
+    for offset in ((start, 0) if start else (0,)):
         if start:
             source.seek(offset)
         with dest.open('r+b' if dest.exists() else 'x+b') as out:
@@ -251,6 +262,8 @@ def publish(root, doc, esp, bundle):
         active = current(root)
         need(active in (parent, key), 'wrong rollback parent')
         final = root / key
+        if parent is not None:
+            compatible(verify(root / parent, parent), doc)
         if not final.exists():
             need(active != key, 'selected pair is missing')
             sources = products(esp, bundle)
@@ -266,7 +279,8 @@ def publish(root, doc, esp, bundle):
                 replace(journal, encode(doc))
             disk = os.statvfs(stage)
             block = disk.f_frsize
-            needed = 2
+            # Reserve a block per new directory and the pointer temporary file.
+            needed = 2 + len({parent for name in sources for parent in Path(name).parents})
             for name, source in sources.items():
                 size = regular(source).st_size
                 need(size == doc['files'][name]['bytes'], 'source size mismatch')
