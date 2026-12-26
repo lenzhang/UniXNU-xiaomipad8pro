@@ -464,11 +464,34 @@ public:
 
     // ---- shared events, outside the lock ----
 
+    // Before submit, outside the lock. Read the list address from the same inline snapshot the helper sees.
+    // Both the copy and the port lookups use the retained user client. The caller can free the list as soon
+    // as we answer, so keep only the resolved entries. The list itself is never helper access evidence.
+    template <class Read>
+    static uint32_t loadEvents(Request *r, Read &&read)
+    {
+        const auto &h = r->header;
+        if (h.path != kPianoAnePathDirect || h.selector != kProgramSendRequestSelector ||
+            h.structIn < kRequestEvents + sizeof(uint64_t)) return kReturnSuccess;
+        const uint64_t list = load64(r->inlineBytes() + kRequestEvents);
+        if (!list) return kReturnSuccess;
+        auto *block = static_cast<uint8_t *>(Env::alloc(kEventsBytes));
+        if (!block) return kReturnNoMemory;
+        uint32_t status = read(r->client, list, kEventsBytes, block);
+        if (status == kReturnSuccess) status = resolveEvents(r->client, block, &r->events);
+        Env::release(block, kEventsBytes);
+        // The no-wait call returns as soon as registration succeeds. Waiting on the helper here could
+        // deadlock the caller that will supply the producer of the missing signal.
+        r->answer = r->events && r->async && h.scalarInCount && h.scalarIn[0] == 0;
+        return status;
+    }
+
+private:
     // The request's list, as the kext copied it from the caller during the call (block: kEventsBytes): each count at
     // most kMaxEvents, else kReturnBadArgument (the reference driver's status); every port resolved in the user
     // client's task (Env::resolveEvent), else kReturnNotFound and nothing is kept. A wait already reached is reached
     // now and needs no notification. Two empty lists give no set (*out null).
-    static uint32_t loadEvents(void *client, const uint8_t *block, EventSet **out)
+    static uint32_t resolveEvents(void *client, const uint8_t *block, EventSet **out)
     {
         *out = nullptr;
         const uint32_t waits = load32(block + kEventsWaitCount), signals = load32(block + kEventsSignalCount);
@@ -514,14 +537,7 @@ public:
         return kReturnSuccess;
     }
 
-    // Before submit(): the request owns the set. A no-wait async call (scalar 0 is 0) with events is answered by the
-    // kext (the reference driver returns such a call at once; the helper's reply would come only after the work).
-    static void attachEvents(Request *r, EventSet *s)
-    {
-        r->events = s;
-        r->answer = s && r->async && r->header.scalarInCount >= 1 && r->header.scalarIn[0] == 0;
-    }
-
+public:
     // The registration step, outside the lock while registering(r) after submit(): listen(id, event, value) for each
     // armed wait (armed, event and value are fixed after loadEvents; the caller's reference keeps the set). Returns the
     // first failure, for settleEvents.
@@ -860,7 +876,7 @@ public:
 
     // After the registration (status: the first failure, or success): a failure refuses the call with that status
     // (nothing ran; notifications already registered stay with their events and find nothing later). Else the request
-    // is queued once every wait is reached, and a call to answer (attachEvents) is answered now: true, the caller
+    // is queued once every wait is reached, and a call to answer (loadEvents) is answered now: true, the caller
     // returns success with no outputs at once (the kext then owns the async reference, kPianoAneRequestAnswered), and
     // the helper is shown its announcement before anything else of it, so that it can set the failure message before
     // the call can be lost.

@@ -260,6 +260,18 @@ static std::vector<uint8_t> eventList(const std::vector<EventItem> &waits, const
     return b;
 }
 
+// Different tasks may use the very same virtual address and port names.
+constexpr uint64_t kListAddress = 0x1234567000ull;
+static uint32_t loadTestEvents(Request *r, void *task, const std::vector<uint8_t> &list)
+{
+    return TestCore::loadEvents(r, [&](void *owner, uint64_t address, uint64_t length, uint8_t *block) {
+        CHECK(owner == task && address == kListAddress && length == kEventsBytes);
+        if (list.size() < length) return kReturnNotFound;
+        std::memcpy(block, list.data(), length);
+        return kReturnSuccess;
+    });
+}
+
 // A shared event of a task under a port name.
 static FakeEvent *newEvent(uint32_t port, uint64_t value = 0, const void *task = &fakeClient)
 {
@@ -425,7 +437,11 @@ struct Harness {
         }
         Submission s{};
         s.clientId = clientId;
-        s.client = &fakeClient;
+        s.client = task;
+        if (events) {
+            CHECK(input.size() >= kRequestEvents + sizeof(uint64_t));
+            put64(input.data() + kRequestEvents, kListAddress);
+        }
         s.pid = 77;
         s.openType = path == Path::Direct ? 1 : 2;
         s.process = "unit-test-caller";
@@ -445,15 +461,13 @@ struct Harness {
         Request *r = TestCore::prepare(s);
         CHECK(r);
         if (events) {
-            EventSet *set = nullptr;
-            const uint32_t rc = TestCore::loadEvents(task, events->data(), &set);
+            const uint32_t rc = loadTestEvents(r, task, *events);
             if (rc != kReturnSuccess) {
                 TestCore::discard(r);
                 core->countRefusal(kPianoAneReason_bad_events, selector, path);
                 c.refusal = Outcome{rc, kPianoAneReason_bad_events, 0, 0, false};
                 return c;
             }
-            TestCore::attachEvents(r, set);
         }
         Garbage g;
         c.queued = core->submit(r, now, closed, g, &c.refusal, &c.first);
@@ -2958,6 +2972,92 @@ static void testEventsLoad()
     checkEventsBalanced();
 }
 
+// Exercise the production pointer lookup separately from IOKit shape matching. An unrelated method,
+// absent field or null pointer causes no read. A copy error never attempts port resolution.
+static void testEventPointer()
+{
+    resetEvents();
+    auto in = blob(0xc50);
+    auto check = [&](Path path, uint32_t selector, uint32_t size, uint64_t address, bool copied) {
+        put64(in.data() + kRequestEvents, address);
+        Submission s{};
+        s.path = path;
+        s.selector = selector;
+        s.structIn = in.data();
+        s.structInSize = size;
+        s.client = &otherClient;
+        Request *r = TestCore::prepare(s);
+        CHECK(r);
+        put64(in.data() + kRequestEvents, 0);    // use the snapshot even if the original changes
+        unsigned reads = 0;
+        const uint32_t rc = TestCore::loadEvents(r, [&](void *task, uint64_t at, uint64_t bytes, uint8_t *) {
+            ++reads;
+            CHECK(task == &otherClient && at == kListAddress && bytes == 0x1808);
+            return kReturnNotFound;
+        });
+        CHECK(reads == unsigned(copied) && rc == (copied ? kReturnNotFound : kReturnSuccess));
+        CHECK(!r->events && !r->answer && world.resolves == 0);
+        TestCore::discard(r);
+    };
+    check(Path::Regular, 2, 0xc50, kListAddress, false);
+    check(Path::Direct, 4, 0xc50, kListAddress, false);
+    check(Path::Direct, 2, 0xc37, kListAddress, false);
+    check(Path::Direct, 2, 0xc50, 0, false);
+    check(Path::Direct, 2, 0xc50, kListAddress, true);
+    checkBalanced();
+}
+
+// Same virtual address and same port names in two tasks. Each call snapshots its own list, resolves only
+// in its opener, and can only complete to that client's target. A stale notification from the first task
+// must not release the second task even when it reports a higher value.
+static void testEventOwners()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.core->setReady(true, 0xd0);
+    h.open(1, kCallback, kRefcon);
+    h.open(2, kCallback + 8, kRefcon + 8);
+    FakeEvent *a = newEvent(0x211), *aDone = newEvent(0x212);
+    FakeEvent *b = newEvent(0x211, 0, &otherClient), *bDone = newEvent(0x212, 0, &otherClient);
+    newEvent(0x213, 12, &otherClient);    // already above its requested value
+    auto first = h.eventCall(eventList({{0x211, 0, 10}}, {{0x212, kSignalAtEnd, 11}}));
+    auto list = eventList({{0x211, 0, 3}, {0x213, 0, 9}}, {{0x212, kSignalAtEnd, 7}});
+    put64(list.data() + kEventsSignals + 0x20, UINT64_MAX);  // optional signal metadata
+    auto second = h.eventCall(list, 0, 2, false, &otherClient);
+    std::fill(list.begin(), list.end(), 0);   // the caller may reuse the list immediately
+    CHECK(first.answered && second.answered && world.registrations == 2);
+    PianoAneRequestHeader hdr{};
+    takeAnnouncements(h, 1);
+    CHECK(h.takeNext(hdr) && hdr.requestId == second.id && (hdr.flags & kPianoAneRequestAnnounce));
+    CHECK(setFailure(h, second.id) == kReturnNotPermitted);
+    CHECK(h.core->setAbortCompletion(h.generation, second.id, kFailure, true, kCallback + 8, kRefcon + 8,
+                                     nullptr, 0) == 0);
+    CHECK(!h.takeNext(hdr));
+    h.clientClosed(1);
+    CHECK(noMessage(first.port));
+    setValue(a, 10);
+    CHECK(h.fire() == 1 && h.stat(kPianoAneStat_events_callbacks_stale) == 1);
+    Garbage g;
+    h.core->eventReached(second.id, a, 10, h.now, g);  // right id, wrong object
+    h.drain(g);
+    CHECK(!takeCall(h, hdr) && h.stat(kPianoAneStat_events_waiting) == 1);
+    setValue(b, 3);
+    CHECK(h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == second.id && hdr.clientId == 2);
+    uint64_t token = 0;
+    CHECK(h.mapSurface(second.id, 0x212, &token) == kReturnNotPermitted); // list entries grant no access
+    CHECK(h.complete(second.id, 0) == 0);
+    CHECK(h.notify(second.id, 0, true, {}, kCallback, kRefcon) == kReturnNotPermitted);
+    CHECK(signalsOf(bDone).empty() && ledger.sends[second.port].empty());
+    CHECK(h.notify(second.id, 0, true, {}, kCallback + 8, kRefcon + 8) == 0);
+    CHECK(signalsOf(aDone).empty() && signalsOf(bDone) == std::vector<uint64_t>{7});
+    CHECK(oneMessage(second.port, 0) && ledger.sends[second.port][0].ref[1] == kCallback + 8);
+    CHECK(h.core->idle() && h.stat(kPianoAneStat_events_lost) == 0);
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
 // Signals only: the no-wait call is answered at once; types 2 and 3 go when the helper takes it, type 0 once before
 // the final message (after progress messages), types 1, 4, 5 and others never. After the answer every outcome goes
 // by one message: an error Complete ends it with the failure message (the last one the helper set), outputs or a
@@ -3059,6 +3159,7 @@ static void testEventsAnnounce()
     std::vector<uint8_t> in;
     auto plain = h.call(Path::Direct, 2, blob(0xc50, 0x33), 0x40, 0, true, 1, false, nullptr, 0);
     auto input = blob(0xc50, 0x44);
+    put64(input.data() + kRequestEvents, kListAddress);
     auto list = eventList({}, {{0x502, kSignalAtEnd, 1}, {0x502, kSignalAtSend, 101}});
     auto a = h.call(Path::Direct, 2, input, 0x40, 0, true, 1, false, &list, 0);
     CHECK(plain.queued && a.answered && a.id > plain.id);
@@ -3686,6 +3787,7 @@ static void testEventsThreads()
             uint64_t ref[8] = {wakePort | 1};
             const uint64_t scalar = i % 4 == 0 ? 7 : 0;
             std::vector<uint8_t> in = blob(0xc50);
+            put64(in.data() + kRequestEvents, kListAddress);
             Submission s{};
             s.clientId = clientId;
             s.client = &fakeClient;
@@ -3707,9 +3809,7 @@ static void testEventsThreads()
             const uint32_t mark = index << 16 | i;
             auto list = eventList({{0xa00 + index, 0, i / 2}},
                                   {{0xb00 + index, kSignalAtEnd, mark}, {0xb00 + index, kSignalAtSend, kStartMark + mark}});
-            EventSet *set = nullptr;
-            CHECK(TestCore::loadEvents(&fakeClient, list.data(), &set) == 0);
-            TestCore::attachEvents(r, set);
+            CHECK(loadTestEvents(r, &fakeClient, list) == 0);
             Garbage g;
             Outcome out{};
             bool first = false;
@@ -4001,6 +4101,8 @@ int main(int argc, char **argv)
     testWrap();
     testConcurrentTrace();
     testEventsLoad();
+    testEventPointer();
+    testEventOwners();
     testEventsSignals();
     testEventsAnnounce();
     testEventsWaits();

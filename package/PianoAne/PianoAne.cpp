@@ -6,7 +6,7 @@
 // Without a ready helper every call keeps the proof kext's reply (PianoAneAbi.h recordAndReply) and nothing is published
 // in the device tree, so MobileGestalt answers "no neural engine". While a helper is ready every call that matches a
 // method row is forwarded to it; the helper's access to a caller is bounded by PianoAneTransport.h (the kext's own
-// snapshots decide what a caller named). The kext knows method shapes only, never a structure's content.
+// snapshots decide what a caller named). The shared-event list in ProgramSendRequest is served in the caller's task.
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -145,6 +145,7 @@ struct KextEnv {
         IOFree(m, sizeof(*m));
     }
     // The shared events, outside the lock: resolved in the user client's own task (the reference driver's task too).
+    static uint32_t readEventList(void *client, uint64_t address, uint64_t length, uint8_t *block);
     static void *resolveEvent(void *client, uint32_t port);
     static uint64_t eventValue(void *event) { return ioSharedEventValue(static_cast<IOSurfaceSharedEvent *>(event)); }
     static void signalEvent(void *event, uint64_t value) { ioSharedEventSignal(static_cast<IOSurfaceSharedEvent *>(event), value); }
@@ -438,7 +439,6 @@ public:
     task_t task() const { return fTask; }
 private:
     bool forward(uint32_t selector, IOExternalMethodArguments *args, Path path, TraceRecord *trace, IOReturn *status);
-    uint32_t loadEvents(Request *r, const IOExternalMethodArguments *args, Path path, uint32_t selector);
     task_t fTask;
     uint64_t fClientId;
     ClientEvidence *fEvidence;
@@ -767,7 +767,7 @@ bool H11ANEInUserClient::forward(uint32_t selector, IOExternalMethodArguments *a
         return true;
     }
     // A list the kext cannot serve fails the call at once (the reference driver's statuses), never later.
-    const uint32_t events = loadEvents(r, args, path, selector);
+    const uint32_t events = KextCore::loadEvents(r, KextEnv::readEventList);
     if (events != kReturnSuccess) {
         KextCore::discard(r);
         release();
@@ -1129,25 +1129,9 @@ void *KextEnv::resolveEvent(void *client, uint32_t port)
     return ioSharedEventRetainFromTask(callerTask(client), port);
 }
 
-// The request's shared-events list (the u64 at +0xc30 of the 0xc50 request; 0 = none), copied from this client's task
-// during the call (the client frees the block when the call returns), checked and resolved in that task (KextCore::
-// loadEvents) and attached to r. The reference driver reads and resolves it in the user client's task as well.
-uint32_t H11ANEInUserClient::loadEvents(Request *r, const IOExternalMethodArguments *args, Path path, uint32_t selector)
+uint32_t KextEnv::readEventList(void *client, uint64_t address, uint64_t length, uint8_t *block)
 {
-    if (path != Path::Direct || selector != kProgramSendRequestSelector || !args->structureInput ||
-        args->structureInputSize < kRequestEvents + sizeof(uint64_t)) {
-        return kReturnSuccess;
-    }
-    const uint64_t list = load64(static_cast<const uint8_t *>(args->structureInput) + kRequestEvents);
-    if (!list) return kReturnSuccess;
-    auto *block = static_cast<uint8_t *>(IOMallocZero(kEventsBytes));
-    if (!block) return kReturnNoMemory;
-    uint32_t result = static_cast<uint32_t>(callerBytes(fTask, list, kEventsBytes, block, false));
-    EventSet *set = nullptr;
-    if (result == kReturnSuccess) result = KextCore::loadEvents(this, block, &set);
-    IOFree(block, kEventsBytes);
-    if (result == kReturnSuccess) KextCore::attachEvents(r, set);
-    return result;
+    return static_cast<uint32_t>(callerBytes(callerTask(client), address, length, block, false));
 }
 
 namespace {
