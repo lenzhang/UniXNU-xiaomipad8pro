@@ -975,6 +975,144 @@ static void dm197(id<MTLDevice> device, char** argv)
     puts("dm-197: a picture for another reader waits for its submission, display frames keep their hold");
 }
 
+// dm-204: the ways the Apple1 / Apple2 rows add to write a surface, each as the only writer of a command buffer whose
+// submit a reader waits behind. The hold is refused, and the surface asked for, only if the recording knows the write.
+static void dm204(id<MTLDevice> device, char** argv)
+{
+    symbol<decltype(&piano_phase3_host_enable_display_holds)>("piano_phase3_host_enable_display_holds")();
+    constexpr unsigned kSize = 64;
+    NSError* error = nil;
+    auto kernels = [device newLibraryWithSource:@R"(#include <metal_stdlib>
+        using namespace metal;
+        kernel void direct(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(1, p); }
+        struct Table { texture2d<float, access::write> t [[id(0)]]; };
+        kernel void table(device const Table& a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { a.t.write(1, p); }
+        kernel void buffer(device uint* v [[buffer(0)]], uint i [[thread_position_in_grid]]) { v[i] = ~0u; }
+    )" options:nil error:&error];
+    require(kernels, error.localizedDescription.UTF8String ?: "dm204 kernels");
+    const auto kernel = [&](NSString* name) {
+        auto* desc = [MTLComputePipelineDescriptor new];
+        desc.computeFunction = [kernels newFunctionWithName:name];
+        desc.supportIndirectCommandBuffers = YES;
+        auto state = [device newComputePipelineStateWithDescriptor:desc options:0 reflection:nil error:&error];
+        require(state, error.localizedDescription.UTF8String ?: "dm204 kernel");
+        return state;
+    };
+    auto direct = kernel(@"direct"), table = kernel(@"table"), words = kernel(@"buffer");
+    auto graphics = library(device, argv[2]);
+    auto vertex = [device newBufferWithBytes:vertices.data() length:sizeof(vertices) options:shared];
+    auto queue = [device newCommandQueue];
+
+    const auto wrap = [&](const PixelSurface& surface, MTLPixelFormat format) {
+        auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:kSize height:kSize mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        auto texture = [device newTextureWithDescriptor:desc iosurface:surface.surface plane:0];
+        require(texture, "dm204 surface texture");
+        return texture;
+    };
+    const auto dispatches = [&](bool inheritBuffers, id<MTLComputePipelineState> state, id<MTLBuffer> argument) {
+        auto* desc = [MTLIndirectCommandBufferDescriptor new];
+        desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+        desc.inheritPipelineState = NO;
+        desc.inheritBuffers = inheritBuffers;
+        desc.maxKernelBufferBindCount = inheritBuffers ? 0 : 1;
+        auto icb = [device newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1 options:shared];
+        auto command = [icb indirectComputeCommandAtIndex:0];
+        [command setComputePipelineState:state];
+        if (argument)
+            [command setKernelBuffer:argument offset:0 atIndex:0];
+        [command concurrentDispatchThreadgroups:MTLSizeMake(kSize, kSize, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        return icb;
+    };
+
+    unsigned failures = 0;
+    const auto waits = [&](const char* what, void (^encode)(id<MTLCommandBuffer>)) {
+        auto frame = [queue commandBuffer];
+        encode(frame);
+        const auto got = submitWithStoppedWorker(device, @[], frame, nullptr);
+        const bool ok = !got.early && !got.holds && got.shownRequests == 1;
+        std::printf("dm204 %s: returned_early=%d holds=%llu shown_requests=%u%s\n", what, got.early,
+                    (unsigned long long)got.holds, got.shownRequests, ok ? "" : " WRONG");
+        failures += !ok;
+    };
+
+    // BGRA8, and an extended-range format, whose surface only the encode of its companion image writes.
+    for (const auto format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGR10_XR}) {
+        const bool extended = format != MTLPixelFormatBGRA8Unorm;
+        const PixelSurface surface(kSize, kSize, extended ? 'w30r' : present::kFourccBgra8, 4);
+        auto target = wrap(surface, format);
+        waits(extended ? "kernel, extended range" : "kernel", ^(id<MTLCommandBuffer> frame) {
+            auto encoder = [frame computeCommandEncoder];
+            [encoder setComputePipelineState:direct];
+            [encoder setTexture:target atIndex:0];
+            [encoder dispatchThreadgroups:MTLSizeMake(kSize, kSize, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [encoder endEncoding];
+        });
+        waits(extended ? "indirect dispatch, bound texture, extended range" : "indirect dispatch, bound texture", ^(id<MTLCommandBuffer> frame) {
+            auto encoder = [frame computeCommandEncoder];
+            [encoder setTexture:target atIndex:0];
+            [encoder executeCommandsInBuffer:dispatches(false, direct, nil) withRange:NSMakeRange(0, 1)];
+            [encoder endEncoding];
+        });
+        waits(extended ? "indirect dispatch, declared texture, extended range" : "indirect dispatch, declared texture", ^(id<MTLCommandBuffer> frame) {
+            auto arguments = [[kernels newFunctionWithName:@"table"] newArgumentEncoderWithBufferIndex:0];
+            auto data = [device newBufferWithLength:arguments.encodedLength options:shared];
+            [arguments setArgumentBuffer:data offset:0];
+            [arguments setTexture:target atIndex:0];
+            auto encoder = [frame computeCommandEncoder];
+            [encoder useResource:target usage:MTLResourceUsageWrite];
+            [encoder useResource:data usage:MTLResourceUsageRead];
+            [encoder executeCommandsInBuffer:dispatches(false, table, data) withRange:NSMakeRange(0, 1)];
+            [encoder endEncoding];
+        });
+        auto pipeline = [&] {
+            auto* desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = [graphics newFunctionWithName:@"dual_source_vs"];
+            desc.fragmentFunction = [graphics newFunctionWithName:@"dual_source_first_fs"];
+            desc.colorAttachments[0].pixelFormat = format;
+            desc.supportIndirectCommandBuffers = YES;
+            auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
+            require(state, error.localizedDescription.UTF8String ?: "dm204 render pipeline");
+            return state;
+        }();
+        waits(extended ? "indirect draw, extended range" : "indirect draw", ^(id<MTLCommandBuffer> frame) {
+            auto* desc = [MTLIndirectCommandBufferDescriptor new];
+            desc.commandTypes = MTLIndirectCommandTypeDraw;
+            desc.inheritPipelineState = YES;
+            desc.inheritBuffers = YES;
+            auto icb = [device newIndirectCommandBufferWithDescriptor:desc maxCommandCount:1 options:shared];
+            [[icb indirectRenderCommandAtIndex:0] drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3
+                                                   instanceCount:1 baseInstance:0];
+            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto encoder = [frame renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setVertexBuffer:vertex offset:0 atIndex:0];
+            [encoder setFragmentBuffer:vertex offset:0 atIndex:0];
+            [encoder executeCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [encoder endEncoding];
+        });
+    }
+    // A buffer over a surface that the commands inherit from the encoder.
+    {
+        const PixelSurface surface(kSize, kSize, false);
+        id<MTLBuffer> target = ((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(device, sel_registerName("newBufferWithIOSurface:"),
+                                                                            surface.surface);
+        require(target, "dm204 surface buffer");
+        waits("indirect dispatch, inherited buffer", ^(id<MTLCommandBuffer> frame) {
+            auto encoder = [frame computeCommandEncoder];
+            [encoder setBuffer:target offset:0 atIndex:0];
+            [encoder executeCommandsInBuffer:dispatches(true, words, nil) withRange:NSMakeRange(0, 1)];
+            [encoder endEncoding];
+        });
+    }
+    require(failures == 0, "dm204 every write is known when the buffer commits");
+    puts("dm-204: a submit waits for surfaces that indirect commands and companion images write");
+}
+
 static void dm42(id<MTLDevice> device, char** argv)
 {
     auto graphics = library(device, argv[2]);

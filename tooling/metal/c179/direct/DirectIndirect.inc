@@ -577,6 +577,8 @@ static void directICBPut(uint32_t* words, Values... values)
 }
 @end
 
+static void directConvertDeclared(NAMDirectEncoder* encoder, NSSet* residency);
+
 @implementation NAMDirectComputeEncoder (IndirectCommands)
 - (void)drainIndirectDispatches
 {
@@ -641,6 +643,23 @@ static void directICBPut(uint32_t* words, Values... values)
     if (!previousReplay)
         _inReplay = false;
 }
+// The commands are read after the commit, too late to convert a coded texture for them or to add to what the command
+// buffer writes. So both are settled here, for every texture their kernels can reach and every buffer they inherit.
+- (void)settleIndirectWrites:(bool)inheritsBuffers
+{
+    for (NAMDirectTexture* texture : _textures) {
+        if (!texture)
+            continue;
+        directKernelTexture(self, texture, true);
+        [self.commandBuffer holdReference:texture];
+        [self.commandBuffer trackRange:[texture directRange] write:[texture shaderStorageWritable]];
+    }
+    for (const auto& slot : _buffers)
+        if (inheritsBuffers && slot.buffer)
+            [self.commandBuffer trackRange:[slot.buffer directRange] write:true];
+    if (_indirectResources.count)
+        directConvertDeclared(self, _indirectResources);
+}
 - (void)executeIndirect:(id<MTLIndirectCommandBuffer>)buffer range:(NSRange)range
                indirect:(id<MTLBuffer>)indirect offset:(NSUInteger)offset
 {
@@ -657,6 +676,8 @@ static void directICBPut(uint32_t* words, Values... values)
         replay.device = self.device;
         replay.dispatchType = self.dispatchType;
         gDirectDeviceState->replayRanges.fetch_add(1, std::memory_order_relaxed);
+        [self settleIndirectWrites:icb.descriptor.inheritBuffers];
+        replay->_conversions = _conversions;
         replay->_indirectResources = _indirectResources;
         replay->_textures = _textures;
         replay->_samplers = _samplers;
