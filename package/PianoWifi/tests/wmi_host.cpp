@@ -200,7 +200,11 @@ struct Firmware {
   uint32_t paramsSeen = 0, chanListCount = 0, chanListFlags = 0, chanListPdev = 0;
   std::vector<std::pair<uint32_t, uint32_t>> params;     // (parameter, value) in the order they arrived
   std::vector<std::pair<uint32_t, uint32_t>> chanEntries;   // (frequency, information word)
-  std::vector<uint32_t> commandOrder;                    // every command identifier, in order
+  std::vector<uint32_t> commandOrder;                    // every command identifier, in order, but the log's below
+  // The diagnostics log's commands, whole, and how many others had come before each. They are not the ladder's: it neither waits
+  // for them nor keeps a place for them.
+  std::vector<std::vector<uint8_t>> logCommands;
+  std::vector<size_t> logAfter;
   std::vector<std::pair<uint32_t, uint32_t>> vdevParams;  // level 7's device parameters (the hand-off test)
   std::vector<std::pair<uint32_t, uint32_t>> psParams;
   std::vector<uint32_t> psModes;
@@ -588,6 +592,12 @@ struct Firmware {
     const uint32_t id = get32(payload) & kWmiCmdIdMask;
     const uint8_t *tlvs = payload + kWmiCmdHeaderBytes;
     const uint32_t left = length - kWmiCmdHeaderBytes;
+    if (id == kWmiCmdDbglogConfig) {   // no answer, whatever this firmware makes of it
+      CHECK(initSeen);
+      logCommands.emplace_back(payload, payload + length);
+      logAfter.push_back(commandOrder.size());
+      return;
+    }
     commandOrder.push_back(id);
     switch (id) {
     case 0x3a001: {  // WMI_SET_CURRENT_COUNTRY_CMDID, with two words after TLV header.
@@ -1902,6 +1912,84 @@ static void testMessageTally()
   CHECK(!tally.read(copy));
 }
 
+// The firmware's diagnostics log off: the two commands byte for byte, once for each start of the firmware, and a ladder that
+// goes its way when they are refused, held up or never sent.
+static void testFirmwareLogOff()
+{
+  std::vector<uint8_t> level = {
+    0x03, 0xd0, 0x01, 0x00,   // WMI_DBGLOG_CFG_CMDID 0x1d003
+    0x08, 0x00, 0xbe, 0x00,   // TLV: length 8, tag 0xbe (WMI_TAG_DEBUG_LOG_CONFIG_CMD)
+    0x01, 0x00, 0x00, 0x00,   // dbg_log_param: WMI_DEBUG_LOG_PARAM_LOG_LEVEL
+    0x05, 0x00, 0xff, 0xff,   // value: log_level ERR, module_id all
+    0x40, 0x00, 0x10, 0x00,   // TLV: length 64, tag 0x10 (WMI_TAG_ARRAY_UINT32)
+  };
+  level.resize(level.size() + 64, 0);   // the module bitmap, sixteen words, empty
+  std::vector<uint8_t> modules = level;
+  modules[8] = 0x05;                    // WMI_DEBUG_LOG_PARAM_MOD_ENABLE_BITMAP
+  modules[14] = modules[15] = 0;        // value: log_level ERR
+  const std::vector<std::vector<uint8_t>> both = {level, modules};
+  {
+    uint8_t buffer[84] = {};
+    WmiWriter w;
+    CHECK(wmiBuildDbglogConfig(w, buffer, sizeof buffer, kWmiDbglogOff[0]) == sizeof buffer);
+    CHECK(std::memcmp(buffer, level.data(), sizeof buffer) == 0);
+    CHECK(wmiBuildDbglogConfig(w, buffer, sizeof buffer - 1, kWmiDbglogOff[0]) == 0);   // does not fit: nothing
+  }
+  for (unsigned start = 0; start < 2; ++start) {   // each start of the firmware, and long after it
+    Host h;
+    CHECK(h.start());
+    LinkOptions options;
+    options.handOff = true;
+    h.begin(options);
+    h.firmware.sendReady();
+    CHECK(h.run() == kLinkHandOff);
+    for (unsigned i = 0; i < 200; ++i) h.turn();
+    CHECK(h.firmware.logCommands == both && h.link.logOffSent == 2 && !h.link.logOffRefused);
+    // after the ready event's own first command, before the radio's parameters
+    CHECK(h.firmware.logAfter == std::vector<size_t>({2, 2}));
+    CHECK(h.link.unexpected == 0 && h.link.scan.count == 3);
+    linkBegin(h.link, h.ce, h.device.io(), options, h.now);   // the next pass owes them again
+    CHECK(h.link.logOffSent == 0 && !h.link.logOffRefused);
+  }
+  for (const uint32_t allow : {0u, 1u}) {   // the copy engine refuses the first or the second
+    Host h;
+    CHECK(h.start());
+    h.begin(LinkOptions{});
+    h.firmware.sendReady();
+    unsigned turns = 0;
+    while ((!h.link.hwModeSent || h.link.logOffSent < allow) && ++turns < 200) h.turn();
+    CHECK(h.link.step == kLinkHwMode && h.link.logOffSent == allow);
+    CePipe &out = h.ce.pipes[ceIndexOf(3)];
+    while (!h.link.logOffRefused && ++turns < 200) {
+      h.device.run();
+      h.firmware.drain();
+      h.device.run();
+      h.now += 5;
+      const int32_t credits = h.link.htc.ep[h.firmware.wmiEndpoint].credits;
+      const uint32_t reports = h.link.htc.creditsGiven;
+      out.hasSrc = false;
+      linkRun(h.link, h.now);
+      out.hasSrc = true;
+      CHECK(h.link.htc.ep[h.firmware.wmiEndpoint].credits == credits + int32_t(h.link.htc.creditsGiven - reports));
+    }
+    CHECK(h.link.logOffRefused && h.link.error == kLinkErrNone && h.link.step == kLinkHwMode);
+    CHECK(h.run(800) == kLinkDone && h.link.error == kLinkErrNone);
+    CHECK(h.firmware.logCommands.size() == allow && h.link.logOffSent == allow);
+    CHECK(h.firmware.paramsSeen == kPdevParamCount && h.link.scan.count == 3 && h.firmware.deleteSeen);
+    unsigned busy = 0;
+    for (const CeBuffer &b : h.ce.tx) busy += b.busy;
+    CHECK(busy == 0);
+  }
+  {   // one credit in all: they wait their turn like everything else
+    Host h;
+    CHECK(h.start());
+    h.firmware.credits = 1;
+    h.begin(LinkOptions{});
+    h.firmware.sendReady();
+    CHECK(h.run(800) == kLinkDone && h.firmware.logCommands == both && h.link.scan.count == 3);
+  }
+}
+
 // piano-wifi-sbs (2026-11-29): the MAC configuration's bytes, the defaults read from the service-ready-ext event, the command
 // only with the boot argument, right behind the hardware mode, and the MACs' events read whoever takes them.
 static unsigned gMacNotes[8];
@@ -2688,6 +2776,7 @@ int main()
   testOneBand();
   testHandOff();
   testMessageTally();
+  testFirmwareLogOff();
   testMacConfig();
   testFaults();
   testExpire();

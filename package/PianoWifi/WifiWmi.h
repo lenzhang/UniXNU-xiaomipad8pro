@@ -289,6 +289,24 @@ inline uint32_t wmiBuildPdevSetMacConfig(WmiWriter &w, uint8_t *buffer, uint32_t
   return wmiEnd(w);
 }
 
+// The firmware's diagnostics log set to errors of every module, then to no module at all: the two commands of WifiLink.h's
+// turnFirmwareLog, in this order. The bitmap goes out empty with both.
+struct WmiDbglogConfig { uint32_t param, value; };
+constexpr WmiDbglogConfig kWmiDbglogOff[] = {
+  {kWmiDbglogParamLevel, kWmiDbglogAllModules | kWmiDbglogLevelError}, {kWmiDbglogParamModules, kWmiDbglogLevelError}};
+constexpr uint32_t kWmiDbglogOffCount = sizeof kWmiDbglogOff / sizeof kWmiDbglogOff[0];
+inline uint32_t wmiBuildDbglogConfig(WmiWriter &w, uint8_t *buffer, uint32_t capacity, const WmiDbglogConfig &config)
+{
+  wmiBegin(w, buffer, capacity, kWmiCmdDbglogConfig);
+  uint8_t *cmd = wmiStruct(w, kWmiTagDebugLogConfigCmd, 2);
+  if (cmd) {
+    wmiPut(cmd, 0, config.param);
+    wmiPut(cmd, 1, config.value);
+  }
+  wmiTlv(w, kWmiTagArrayUint32, kWmiDbglogBitmapWords * 4);
+  return wmiEnd(w);
+}
+
 // wifi6-he (opt-in piano-wifi-he): the chip's own HE capability, read from every boot's service-ready-ext event — its own
 // structure's HE words (12 the capability, 18 the extension, the ten-word PPE block between them; WifiHw.h) — and from the
 // event's MAC/PHY capabilities array (tag 0x210), whose per-band HE words the join needs (the 5 GHz ones for a 5 GHz network,

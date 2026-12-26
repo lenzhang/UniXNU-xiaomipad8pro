@@ -130,6 +130,9 @@ the step machine on top of them (WifiCe.h, WifiHtc.h, WifiWmi.h, WifiLink.h) are
     resource configuration's 72 words with the two flag words its host always sends; the start-scan structure's 39 words, the
     scan flags and the dwell times its host uses, the five TLVs that follow it and that the address array carries the broadcast
     address; the stop-scan and virtual-device commands; the scan event types and reasons.
+  ath11k/wmi.c, wmi.h and debugfs.h, ath10k/wmi-tlv.h (2026-12-26, facts only): the diagnostics log's configuration command, its
+    structure of two words and its sixteen-word module bitmap, the two parameters used, the level "error" and the word for all
+    modules. ath12k/wmi.h has the same command and tag numbers (counted out of its enumerations) and sends neither.
   ath12k/wifi7/wmi.c and hw.h: the resource-configuration values of this chip's own entry (four virtual devices, sixteen peers,
     thirty-two traffic identifiers, the receive timeouts, native-Wi-Fi decapsulation, the message-descriptor count, peer-map
     version 1, "use a radio identifier") and the target constants behind them.

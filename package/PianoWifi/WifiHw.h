@@ -817,6 +817,16 @@ constexpr uint32_t kRxBufAddrHiMask = 0xffu, kRxBufRbmShift = 8, kRxBufCookieShi
 // How many of each this host makes (the chip's own host uses 2048/4096/1024; the firmware takes the sizes from the messages).
 constexpr uint32_t kRxRefillEntries = 2048, kRxMacBufEntries = 2048, kRxErrDstEntries = 128, kRxMonStatusEntries = 64;
 constexpr uint32_t kRxBufferBytes = 2048, kRxRadios = 2;
+// The firmware's diagnostics log, which arrives as kWmiEvtDiag events: WMI_DBGLOG_CFG_CMDID, one structure of two words (the
+// parameter, its value) and an array of sixteen words, the modules' bitmap. Parameter 1 sets a level for a module (the module in
+// the high half, all of them 0xffff), parameter 5 the modules that may log at all, its value the level (ath11k wmi.c
+// ath11k_wmi_fw_dbglog_cfg, debugfs.h; the word for all modules ath10k wmi-tlv.h). ath12k numbers the command and the tag the
+// same and never sends it.
+constexpr uint32_t kWmiCmdDbglogConfig = 0x1d003, kWmiTagDebugLogConfigCmd = 0x0be;
+constexpr uint32_t kWmiDbglogBitmapWords = 16;
+constexpr uint32_t kWmiDbglogParamLevel = 1, kWmiDbglogParamModules = 5;
+constexpr uint32_t kWmiDbglogAllModules = 0xffffu << 16, kWmiDbglogLevelError = 5;
+
 // The scan's diagnostics: the firmware's channel-information event (one at the start and one at the end of every channel visit:
 // its counters of busy and receiving cycles and its noise floor say whether the radio hears anything at all), and its radio
 // statistics (WMI_REQUEST_STATS for the radio, answered by WMI_UPDATE_STATS: the receive counters say whether frames reached

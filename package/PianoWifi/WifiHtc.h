@@ -315,6 +315,12 @@ inline bool htcTakeCredits(Htc &htc, uint8_t endpoint, uint32_t bytes)
   return true;
 }
 
+// The credits of a message that did not go out after all.
+inline void htcReturnCredits(Htc &htc, uint8_t endpoint, uint32_t bytes)
+{
+  if (endpoint < kHtcEndpoints && htc.ep[endpoint].creditFlow) htc.ep[endpoint].credits += int32_t(htcCreditsFor(htc, bytes));
+}
+
 // The header of the next message on an endpoint (and its sequence number, which the firmware only logs).
 inline uint32_t htcPrepare(Htc &htc, uint8_t endpoint, uint8_t *buffer, uint32_t payload)
 {
