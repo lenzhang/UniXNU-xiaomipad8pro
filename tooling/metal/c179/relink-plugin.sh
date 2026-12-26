@@ -187,6 +187,7 @@ for p in "${FRONTEND_PATCHES[@]}"; do apply_patch_file "$p" "$O/plugin/frontend.
 # to the native compute bundle, which uses the c179 bridge overlays.
 if [ "$INSTALLED" = 0 ] && { [ "${#DIRECT_LINK[@]}" -gt 0 ] || [ "$RELEASE" != c178 ]; }; then
   apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0025-frontend-device-execution-width.patch" "$O/plugin/frontend.mm.new"
+  apply_patch_file "$REPO/tooling/metal/turnip-a830/frontend/0028-frontend-device-families.patch" "$O/plugin/frontend.mm.new"
 fi
 if [ ${#DIRECT_LINK[@]} -gt 0 ]; then
     if [ "$INSTALLED" = 1 ]; then

@@ -678,17 +678,6 @@
   if(!gNoAnswerCache) {std::lock_guard<std::mutex> hold(lock);
    auto answers=kept.find(cmd);
    if(answers!=kept.end()){auto answer=answers->second.find(arg);if(answer!=answers->second.end())return answer->second;}}
-@@ -6534,8 +6730,8 @@
- // QuartzCore's pixel-format queries ask supportsFamily: for every surface it makes (a masked corner, a backdrop, a blur's mips) and every
- // IOSurface it checks -- the render server's display thread spent 15% of its running time in that search during page swipes.
- static FamilyCaller familyCaller(void *address) {
-- static std::mutex lock;
-- static std::unordered_map<void *,FamilyCaller> known;
-+ [[clang::no_destroy]] static std::mutex lock;
-+ [[clang::no_destroy]] static std::unordered_map<void *,FamilyCaller> known;
-  {std::lock_guard<std::mutex> hold(lock);auto found=known.find(address);if(found!=known.end())return found->second;}
-  Dl_info caller;
-  FamilyCaller kind=FamilyCallerOther;
 @@ -6653,11 +6849,22 @@
  
  extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {

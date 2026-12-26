@@ -1,0 +1,148 @@
+Report A830 families and runtime selectors independently of caller image (MIT)
+
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -29,5 +29,4 @@
+ #include <functional>
+ #include <string>
+-#include "FamilyCallerPolicy.h"
+ #include "NAMRuntimeOptions.h"
+ extern "C" __attribute__((visibility("hidden"))) bool namFetchOnlyEnabled() { return namRuntimeOptions().fetchOnly; }
+@@ -10196,113 +10195,15 @@
+ }
+ static BOOL (*gFamilyAnswer)(id,SEL,NSInteger);
+-// UniXNU-piano (0148): a return address is looked up once. dladdr's search for the nearest symbol was a fifth of the main thread of
+-// an idle WindowServer with a browser and an editor open (QuartzCore asks supportsFamily: for every surface it makes). The maps are
+-// kept for the process's life: dyld's callback may run once C++ statics are gone.
+-struct CallerImages {
+- std::mutex lock;
+- std::unordered_map<void *,FamilyImage> addresses;   // a return address and the image it was found in
+- std::unordered_map<std::string,FamilyImage> images;  // an image path and its class
+-};
+-static CallerImages &callerImages() {static CallerImages *kept=new CallerImages;return *kept;}
+-// An unloaded dylib's return address can be reused by another caller: an image that leaves takes the addresses with it.
+-static void forgetCallerAddresses(const mach_header *,intptr_t) {
+- CallerImages &kept=callerImages();
+- std::lock_guard<std::mutex> hold(kept.lock);
+- kept.addresses.clear();
+-}
+-static FamilyImage callerImage(void *address) {
+- static std::once_flag registered;
+- std::call_once(registered,[]{_dyld_register_func_for_remove_image(forgetCallerAddresses);});
+- CallerImages &kept=callerImages();
+- {
+-  std::lock_guard<std::mutex> hold(kept.lock);
+-  auto found=kept.addresses.find(address);
+-  if(found!=kept.addresses.end())return found->second;
+- }
+- Dl_info info={};
+- // An address no image holds is not kept: one may be loaded there.
+- if(!dladdr(address,&info) || !info.dli_fname)return FamilyImage::Other;
+- {
+-  std::lock_guard<std::mutex> hold(kept.lock);
+-  auto found=kept.images.find(info.dli_fname);
+-  if(found!=kept.images.end()) {
+-   const FamilyImage image=found->second;
+-   if(kept.addresses.size()<4096)kept.addresses.emplace(address,image);
+-   return image;
+-  }
+- }
+- auto image=familyImage(info.dli_fname,true);
+- std::lock_guard<std::mutex> hold(kept.lock);
+- if(kept.images.size()<4096)kept.images.emplace(info.dli_fname,image);
+- if(kept.addresses.size()<4096)kept.addresses.emplace(address,image);
+- return image;
+-}
+-
+-// Unclassified callers, including OpenCL, use the legacy capability view.
+-static BOOL familyCapabilityForCaller(id,SEL cmd) {
+- return gAnswers.at(cmd)!=0 && callerImage(__builtin_return_address(0))!=FamilyImage::Other;
+-}
+-
+-// macOS 27.3 WebGPU::hardwareCapabilities calls from the private WebGPU
+-// image. WebKit and WebCore only relay the request and its result.
+-static bool webGPUHardwareCapabilitiesCaller(void *address) {
+- Dl_info info={};
+- if(!dladdr(address,&info) || !info.dli_fname)return false;
+- const std::string_view path(info.dli_fname);
+- return path=="/System/Library/PrivateFrameworks/WebGPU.framework/Versions/A/WebGPU" ||
+-        path=="/System/Cryptexes/OS/System/Library/PrivateFrameworks/WebGPU.framework/Versions/A/WebGPU";
+-}
+-
+-// Electron's older macOS deployment target makes ANGLE query Mac1 where Chrome
+-// queries Mac2. Track the framework itself so renamed apps and helper executables
+-// take the same path, including when the framework is loaded after device creation.
+-static std::atomic<bool> gLoadsElectronFramework{false};
+-
+-static void noteElectronFramework(const mach_header *image,intptr_t) {
+- if(gLoadsElectronFramework.load(std::memory_order_relaxed))return;
+- Dl_info info={};
+- if(dladdr(image,&info) && info.dli_fname &&
+-    frameworkFile(info.dli_fname,"/Electron Framework.framework/","Electron Framework"))
+-  gLoadsElectronFramework.store(true,std::memory_order_relaxed);
+-}
+-
+-static bool loadsElectronFramework() {
+- static std::once_flag registered;
+- std::call_once(registered,[]{_dyld_register_func_for_add_image(noteElectronFramework);});
+- return gLoadsElectronFramework.load(std::memory_order_relaxed);
+-}
+-
+-static BOOL familyForCaller(id self,SEL cmd,NSInteger family) {
+- // UniXNU-piano (0150): the compatibility target is a property of the device, not of the calling image. Keep the higher
+- // families refused, and leave every individual capability selector and operation-level refusal exactly as it was.
+- if(family==MTLGPUFamilyApple4 || family==MTLGPUFamilyApple5)return YES;
+- if(family==MTLGPUFamilyApple6 || family==MTLGPUFamilyApple7 || family==5001) {
+-  static std::once_flag told;
+-  std::call_once(told,[](){NBLOG(@"metal: family Apple6/Apple7/Metal3 answered for every caller (%s)",getprogname());});
+-  return YES;
+- }
+- if((family>=1006 && family<2000) || family==5001 || family==5002)return NO;
+- if(gFamilyAnswer(self,cmd,family))return YES;
+- if(family==MTLGPUFamilyMac1)return loadsElectronFramework();
+- if(family==MTLGPUFamilyApple4 &&
+-    webGPUHardwareCapabilitiesCaller(__builtin_return_address(0)))return YES;
+- if(family!=MTLGPUFamilyMac2 && family!=MTLGPUFamilyApple4 && family!=MTLGPUFamilyApple5)return NO;
+- const auto image=callerImage(__builtin_return_address(0));
+- if(family==MTLGPUFamilyMac2)
+-  return image==FamilyImage::Browser || image==FamilyImage::App || image==FamilyImage::WebKit;
+- if(image==FamilyImage::GLD && family==MTLGPUFamilyApple5) {
+-  static std::once_flag told;
+-  std::call_once(told,[](){NBLOG(@"metal: family Apple5 answered for AppleMetalOpenGLRenderer");});
+- }
+- return image==FamilyImage::GLD || image==FamilyImage::Metal || (image==FamilyImage::WebKit && family==MTLGPUFamilyApple4);
+-}
+-// UniXNU-piano (0017): the processes extended-range 10-bit formats are withheld from: the render server (WindowServer here,
+-// backboardd on the line this file comes from), whose framebuffer choice is the reason for withholding them, and PosterBoard as
+-// before. A/B: NMB_CLIENT_XR10=0 in a process's environment, or the file /private/var/ngpu/debug/no-client-xr10 (which a sandboxed app
+-// may not see), withholds them from clients too, as before 0017 (processes named *Poster* excepted, as before).
++// Use the installed A830 compatibility families for all clients. Feature-specific
++// selectors and pipeline creation still check the runtime's implementation.
++static BOOL deviceFamily(id self,SEL cmd,NSInteger family) {
++ if((family>=1001 && family<=1007) || (family>=2001 && family<=2002) ||
++    (family>=3001 && family<=3003) || family==5001)return YES;
++ return gFamilyAnswer(self,cmd,family);
++}
++// The display controller scans out eight-bit composites. Other clients can
++// render XR layers when the runtime supports them.
+ static bool xr10Withheld() {
+- const char *name=getprogname();
+- if(!strcmp(name,"WindowServer") || !strcmp(name,"backboardd") || !strcmp(name,"PosterBoard"))return true;
+- if(strstr(name,"Poster"))return false;
++ if(!strcmp(getprogname(),"WindowServer"))return true;
+  if(const char *e=getenv("NMB_CLIENT_XR10"))return atoi(e)==0;
+  return access("/private/var/ngpu/debug/no-client-xr10",F_OK)==0;
+@@ -10373,5 +10274,5 @@
+   if(!nmb_device_answer(gDevice,name,0,&value))NBLOG(@"native-metal: %s: %@",name,lastError());
+   gAnswers[sel]=value;
+-  class_addMethod(cls,sel,(IMP)familyCapabilityForCaller,"B16@0:8");
++  class_addMethod(cls,sel,(IMP)flagAnswer,"B16@0:8");
+  }
+  // SPDX-License-Identifier: MIT
+@@ -10389,5 +10290,5 @@
+  if(family && family!=class_getInstanceMethod(class_getSuperclass(cls),familySelector)) {
+   gFamilyAnswer=(BOOL (*)(id,SEL,NSInteger))method_getImplementation(family);
+-  method_setImplementation(family,(IMP)familyForCaller);
++  method_setImplementation(family,(IMP)deviceFamily);
+  }
+ }

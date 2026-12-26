@@ -231,7 +231,10 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78; community PR #20) has a standalone ASan/UBSan test in
   test-metal-host.py. It is not included by the frontend yet: the upstream render-state deduplication and surface-import
   orphan-grace frontend hunks fail strict -F 0 application on the available c179 frontend snapshot after 0023. The staged
-  frontend series ends at 0027.
+  frontend series continues with the family answers below.
+  0028-frontend-device-families.patch (MIT as the file, installed counterpart 0165) replaces the caller-specific
+  overrides with the same Apple1–7, Common1–3, Mac1–2 and Metal3 answers for all clients. Runtime flags still
+  control individual operations. WindowServer retains the eight-bit scanout constraint.
   frontend/runtime/0001-piano-native-bo-purgeability.patch (GPL-2.0-or-later OR LGPL-3.0-or-later): applies to the c179
   metal2vulkan runtime at 624bab3918de plus the recorded c179 patches. Existing Metal resource eligibility precedes an
   optional Turnip callback for exclusive private storage; the normal upstream state path serves shared and imported storage.
