@@ -4,6 +4,7 @@
 #include "pogo_uefi_kb.h"
 #include "piano_gh_wdt.h"
 
+#include <Protocol/AbsolutePointer.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
@@ -68,6 +69,117 @@ static EFI_STATUS read_picker_event(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *input, struc
     return EFI_SUCCESS;
 }
 
+/* Only borrow an existing screen-aligned provider. No device reset, event
+ * ownership or controller state to unwind. Revalidate before using an interface
+ * across a stall or a wait-notify callback. Never switch sources mid-gesture. */
+static EFI_ABSOLUTE_POINTER_PROTOCOL *absolute_pointer(void)
+{
+    static EFI_GUID guid = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
+    void *interface = NULL;
+    if (!gBS->LocateProtocol || gBS->LocateProtocol(&guid, NULL, &interface) != EFI_SUCCESS)
+        return NULL;
+    return interface;
+}
+
+struct contact {
+    EFI_ABSOLUTE_POINTER_PROTOCOL *source;
+    EFI_ABSOLUTE_POINTER_MODE axes;
+    uint64_t pressed, quiet_until;
+    bool down, drained;
+    int target;
+};
+
+/* Inclusive endpoints. Find floor((value-low)*last/span) without ever
+ * multiplying a potentially full-width EFI coordinate by a pixel count. */
+static int pixel_index(uint64_t value, uint64_t low, uint64_t high, int size)
+{
+    if (value < low || value > high)
+        return -1;
+    uint64_t span = high - low;
+    unsigned last = (unsigned)size - 1;
+    unsigned left = 0, right = last;
+    while (left < right) {
+        unsigned mid = (left + right + 1) / 2;
+        uint64_t threshold = mid * (span / last) + (mid * (span % last) + last - 1) / last;
+        if (value - low >= threshold)
+            left = mid;
+        else
+            right = mid - 1;
+    }
+    return (int)left;
+}
+
+static void contact_start(struct contact *c)
+{
+    EFI_ABSOLUTE_POINTER_PROTOCOL *p = absolute_pointer();
+    if (!p || !p->Mode || !p->GetState || !p->WaitForInput || !gBS->CheckEvent ||
+        p->Mode->AbsoluteMaxX <= p->Mode->AbsoluteMinX || p->Mode->AbsoluteMaxY <= p->Mode->AbsoluteMinY)
+        return;
+    c->source = p;
+    c->axes = *p->Mode;
+}
+
+/* CheckEvent also drives providers which poll only in their wait notifier.
+ * Consume at most one report each pass, at application TPL. */
+static bool contact_poll(struct contact *c, EFI_ABSOLUTE_POINTER_STATE *sample)
+{
+    EFI_ABSOLUTE_POINTER_PROTOCOL *p = c->source;
+    if (!p)
+        return false;
+    if (absolute_pointer() == p && p->WaitForInput) {
+        EFI_STATUS status = gBS->CheckEvent(p->WaitForInput);
+        if (status == EFI_NOT_READY) {
+            c->drained = true;
+            return false;
+        }
+        if (status == EFI_SUCCESS && absolute_pointer() == p && p->GetState && p->Mode &&
+            p->Mode->AbsoluteMinX == c->axes.AbsoluteMinX && p->Mode->AbsoluteMaxX == c->axes.AbsoluteMaxX &&
+            p->Mode->AbsoluteMinY == c->axes.AbsoluteMinY && p->Mode->AbsoluteMaxY == c->axes.AbsoluteMaxY) {
+            status = p->GetState(p, sample);
+            if (status == EFI_SUCCESS)
+                return true;
+            if (status == EFI_NOT_READY)
+                return false;
+        }
+    }
+    c->source = NULL;
+    return false;
+}
+
+static int contact_update(struct contact *c, const EFI_ABSOLUTE_POINTER_STATE *sample,
+                          const struct picker_surface *surface, const struct picker_state *state,
+                          uint64_t now, bool key)
+{
+    if (key)
+        c->target = -1;
+    if (!sample)
+        return -1;
+
+    int x = pixel_index(sample->CurrentX, c->axes.AbsoluteMinX, c->axes.AbsoluteMaxX, surface->width);
+    int y = pixel_index(sample->CurrentY, c->axes.AbsoluteMinY, c->axes.AbsoluteMaxY, surface->height);
+    int hit = picker_hit_test(surface, state, x, y);
+    if (sample->ActiveButtons) {
+        if (!c->down) {
+            c->down = true;
+            c->pressed = now;
+            c->target = c->drained && !key && now >= c->quiet_until ? hit : -1;
+        }
+        /* AbsolutePointer has no contact count. A provider must suppress
+         * ambiguous gestures or report a conflict through lift. */
+        if (sample->ActiveButtons != EFI_ABSP_TouchActive || hit != c->target)
+            c->target = -1;
+        return -1;
+    }
+    if (!c->down)
+        return -1;
+    c->down = false;
+    c->quiet_until = now + 100 * NS_PER_MS;
+    uint64_t held = now - c->pressed;
+    if (held < 50 * NS_PER_MS || held > 750 * NS_PER_MS || hit != c->target)
+        return -1;
+    return hit;
+}
+
 static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
                              enum picker_item preferred, unsigned available_mask, unsigned option_actions,
                              uint32_t countdown_ms, enum picker_action *action,
@@ -90,9 +202,13 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
     uint64_t last_tick = 0, last_confirm = 0;
     int confirm_guard = 0;
     bool pogo_first = false;
+    struct contact contact = {0};
+    contact_start(&contact);
     for (;;) {
         enum picker_event event = PICKER_IGNORE;
         bool from_pogo = false;
+        EFI_ABSOLUTE_POINTER_STATE sample;
+        bool received = contact_poll(&contact, &sample);
         EFI_TPL tpl = gBS->RaiseTPL(TPL_CALLBACK);
         if (pogo && pogo->state != POGO_UEFI_RUNNING) {
             gBS->RestoreTPL(tpl);
@@ -110,6 +226,10 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
         if (event == PICKER_BACK && !state.in_options)
             return EFI_ABORTED;
 
+        /* Mapped keys retain priority even at expiry. An unfinished tap
+         * never changes focus or extends the deadline. Expiry beats lift. */
+        int hit = contact_update(&contact, received ? &sample : NULL, &surface, &state,
+                                 now, event != PICKER_IGNORE);
         if (event == PICKER_CONFIRM && !from_pogo) {
             if (confirm_guard && now - last_confirm < CONFIRM_QUIET_NS)
                 event = PICKER_IGNORE;
@@ -118,7 +238,14 @@ static EFI_STATUS run_picker(const EFI_GRAPHICS_OUTPUT_PROTOCOL *gop,
             confirm_guard = 0;
         }
 
-        if (event != PICKER_IGNORE) {
+        if (hit >= 0 && (!state.remaining_ms || now < (uint64_t)state.duration_ms * NS_PER_MS)) {
+            state.remaining_ms = 0;
+            if (state.in_options)
+                state.option = (unsigned)hit;
+            else
+                state.selected = (enum picker_item)hit;
+            *action = picker_handle(&state, PICKER_CONFIRM, 0);
+        } else if (event != PICKER_IGNORE) {
             *action = picker_handle(&state, event, 0);
             if (!before.in_options && state.in_options && !from_pogo)
                 confirm_guard = 1;

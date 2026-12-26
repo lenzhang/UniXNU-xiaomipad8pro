@@ -68,6 +68,10 @@ enum picker_event picker_event_from_button(enum picker_button button);
 enum picker_action picker_handle(struct picker_state *state, enum picker_event event,
                                  uint32_t elapsed_ms);
 
+/* Enabled card under a GOP pixel centre, or -1. The index belongs to the
+ * current scene (selected on the main screen, option in Options). */
+int picker_hit_test(const struct picker_surface *surface, const struct picker_state *state, int x, int y);
+
 /* Full surface on initial paint (before == NULL) or on entering/leaving Options. */
 struct picker_rect picker_dirty(const struct picker_surface *surface,
                                 const struct picker_state *before,

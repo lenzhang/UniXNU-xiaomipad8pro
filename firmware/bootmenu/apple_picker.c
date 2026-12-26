@@ -11,7 +11,7 @@ enum {
     DESIGN_W = 1600, DESIGN_H = 1068, ITEM_PITCH = 320, ICON_Y = 500, ICON_SIZE = 144,
     NAME_BASELINE = 604, ITEM_CARD_HALF_WIDTH = 104, ITEM_CARD_TOP = 400,
     ITEM_CARD_BOTTOM = 634, ITEM_CARD_RADIUS = 28,
-    OPTION_Y = 545, OPTION_CARD_HALF_HEIGHT = 24, OPTION_CARD_PADDING = 22, OPTION_CARD_RADIUS = 18,
+    OPTION_Y = 545, OPTION_PITCH = 212, OPTION_CARD_HALF_HEIGHT = 24, OPTION_CARD_PADDING = 22, OPTION_CARD_RADIUS = 18,
     COUNTDOWN_BASELINE = 714, COUNTDOWN_LINE_Y = 733, COUNTDOWN_HALF_WIDTH = 84,
     COLOR_SELECTED = 0xf5f5f7, COLOR_UNSELECTED = 0x8e8e93, COLOR_HINT = 0x636366
 };
@@ -289,8 +289,8 @@ struct picker_rect picker_dirty(const struct picker_surface *s, const struct pic
     if (after->in_options) {
         unsigned mask = option_mask(after->option_actions);
         if (before->option != after->option)
-            dirty = surround(physical_box(&p, option_card(before->option, center_x(before->option, mask, 212))),
-                             physical_box(&p, option_card(after->option, center_x(after->option, mask, 212))));
+            dirty = surround(physical_box(&p, option_card(before->option, center_x(before->option, mask, OPTION_PITCH))),
+                             physical_box(&p, option_card(after->option, center_x(after->option, mask, OPTION_PITCH))));
         return dirty;
     }
     if (before->selected != after->selected) {
@@ -350,6 +350,28 @@ static int in_rounded(struct box b, fixed r, fixed x, fixed y)
 static fixed unproject(const struct painter *p, int pixel, int64_t offset)
 {
     return (2 * pixel * p->scale_den - offset) * ONE / (2 * p->scale_num);
+}
+
+int picker_hit_test(const struct picker_surface *surface, const struct picker_state *s, int x, int y)
+{
+    if (!surface_valid(surface) || !state_valid(s) || x < 0 || x >= surface->width ||
+        y < 0 || y >= surface->height)
+        return -1;
+
+    struct painter p = painter_for(surface);
+    fixed half = p.scale_den * ONE / (2 * p.scale_num);
+    fixed dx = unproject(&p, x, p.offset_x) + half;
+    fixed dy = unproject(&p, y, p.offset_y) + half;
+    unsigned mask = s->in_options ? option_mask(s->option_actions) : item_mask(s->available_mask);
+    for (unsigned i = 0; mask >> i; ++i) {
+        if (!(mask & (1u << i)))
+            continue;
+        int cx = center_x(i, mask, s->in_options ? OPTION_PITCH : ITEM_PITCH);
+        struct box card = s->in_options ? option_card(i, cx) : item_card(cx);
+        if (in_rounded(card, PX(s->in_options ? OPTION_CARD_RADIUS : ITEM_CARD_RADIUS), dx, dy))
+            return (int)i;
+    }
+    return -1;
 }
 
 /* Evaluate coverage at four subpixel positions. */
@@ -605,7 +627,7 @@ static void options_scene(const struct painter *p, const struct picker_state *s)
     for (unsigned i = 0; i < OPTION_COUNT; ++i) {
         if (!(mask & (1u << i)))
             continue;
-        int x = center_x(i, mask, 212);
+        int x = center_x(i, mask, OPTION_PITCH);
         const struct picker_mask *name = option_names[i];
         int focused = i == s->option;
         if (focused)
