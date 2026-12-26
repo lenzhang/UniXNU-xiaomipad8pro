@@ -348,7 +348,7 @@ void encoderPostEndEncodingRetention(id<MTLDevice> device, ObservedHolders& obse
             t2 = nil;
         }
 
-        // 4. Render encoder setVertexBuffer: without inner @autoreleasepool.
+        // 4. Render encoder setVertexBuffer: without inner @autoreleasepool. The ended encoder names the buffer no more.
         {
             id<MTLBuffer> b1 = [renderBufHeap newBufferWithLength:kExpectedTexSize
                                                           options:MTLResourceStorageModePrivate];
@@ -377,6 +377,8 @@ void encoderPostEndEncodingRetention(id<MTLDevice> device, ObservedHolders& obse
     // Plain render attachment + fragment texture path must never pin past waitUntilCompleted.
     require(renderTexBeforePool && renderTexHeap.usedSize == 0,
             "dm31 plain render attachment/fragment texture must release before pool drain");
+    require(renderBufBeforePool && renderBufUsedBeforePool == 0,
+            "dm31 a render encoder's vertex buffer must release before pool drain");
 
     // After outer pool drain, every heap must be completely empty and reusable.
     require(computeTexHeap.usedSize == 0 && renderUseResHeap.usedSize == 0 && renderBufHeap.usedSize == 0,
@@ -449,9 +451,8 @@ void verifyArmedHeapTrace(const char* outputPath, const ObservedHolders& observe
     require(hasLine("heap-refusal-range ", ptrToken(observed.renderUseResT1),
                     "ended_encoder=1(render:directStageResources[fs](res))", "holder=ended_encoder"),
             "dm31 refusal block names render useResource T1 with ended_encoder=1(render:directStageResources[fs](res))");
-    require(hasLine("heap-refusal-range ", ptrToken(observed.renderB1),
-                    "ended_encoder=1(render:_buffers[vs:0])", "holder=ended_encoder"),
-            "dm31 refusal block names render vertex buffer B1 with ended_encoder=1(render:_buffers[vs:0])");
+    require(!hasLine("heap-refusal-range ", ptrToken(observed.renderB1)),
+            "dm31 render vertex buffer B1 is in no refusal block");
 
     for (const auto& line : lines) {
         if (line.starts_with("heap-refusal-"))

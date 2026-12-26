@@ -523,6 +523,9 @@ static void directICBPut(uint32_t* words, Values... values)
             [storage unionSet:_residency];
         if (_heldReferences)
             [storage addObjectsFromArray:_heldReferences];
+        if (_commandArena)   // what its render encoders bound
+            for (CFTypeRef object : _commandArena->held())
+                [storage addObject:(__bridge id)object];
         for (NSSet* sets in @[_declaredResidencySets ?: NSSet.set, _queueResidencySets ?: NSSet.set])
             for (id<MTLResidencySet> set in sets)
                 [storage addObjectsFromArray:set.allAllocations];

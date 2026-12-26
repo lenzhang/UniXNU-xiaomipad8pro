@@ -152,7 +152,6 @@ void test_hold_balance()
         std::mt19937 random(3);
         for (int i = 0; i < 20000; ++i)
             arena.hold(objects[random() % objects.size()]);
-        arena.hold(nullptr);
         bool alive = true;
         for (size_t i = 0; i < objects.size(); ++i)
             alive = alive && CFGetRetainCount(objects[i]) >= before[i];

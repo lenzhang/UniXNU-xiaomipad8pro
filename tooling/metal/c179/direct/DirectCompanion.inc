@@ -404,6 +404,14 @@ static bool directSampledInPlace(NAMDirectTexture* texture)
            !texture->layout->needs_linear_repack() && texture->layout->swizzle() == tex::identity_swizzle;
 }
 
+// Whether a draw samples the texture through another object (directDrawTexture).
+static bool directConvertedInDraw(__unsafe_unretained NAMDirectTexture* texture)
+{
+    return texture->_convertedInDraw.get([&] {
+        return directTightPlane(texture) || (directCodec(texture) && !directSampledInPlace(texture));
+    });
+}
+
 static NAMDirectTexture* directDrawTexture(NAMDirectEncoder* encoder, NAMDirectTexture* texture)
 {
     if (directTightPlane(texture))

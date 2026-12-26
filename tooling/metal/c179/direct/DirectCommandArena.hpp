@@ -12,6 +12,8 @@
 #include "render/BumpArena.hpp"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <array>
+#include <span>
 #include <vector>
 
 namespace piano::direct {
@@ -33,20 +35,19 @@ public:
             CFRelease(object);
     }
 
-    // Keeps `object` alive until the arena is destroyed. Each object is retained once while it
-    // stays in the recent-object cache; a repeat after eviction retains it again (and releases
-    // it again), never fewer times.
+    // Keeps `object` (not null) alive until the arena is destroyed. Each object is retained once
+    // while it stays in the recent-object cache; a repeat after eviction retains it again (and
+    // releases it again), never fewer times.
     void hold(CFTypeRef object)
     {
-        if (!object)
-            return;
         auto& slot = recent_[(reinterpret_cast<uintptr_t>(object) >> 4) & (recent_.size() - 1)];
         if (slot == object)
             return;
-        CFRetain(object);
         held_.push_back(object);
+        CFRetain(object);
         slot = object;
     }
+    std::span<const CFTypeRef> held() const { return held_; }
 
     Stats stats() const { return {BumpArena::stats(), held_.size()}; }
 
