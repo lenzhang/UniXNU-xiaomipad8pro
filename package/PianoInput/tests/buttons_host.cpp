@@ -694,6 +694,7 @@ static void testInputIrq()
 {
   // Only our bits may be acknowledged.
   uint32_t clear = 0;
+  CHECK(accEntry(0xc8, kAccKeys[0], &clear) && clear == 0xc0);
   CHECK(!accEntry(0, kAccKeys[0], &clear) && clear == 0);
   CHECK(accEntry(kPonPower, kAccKeys[0], &clear) && clear == kPonPower);              // KPDPWR: kicked
   CHECK(accEntry(0x10, kAccKeys[0], &clear) == false && clear == 0);
@@ -725,15 +726,18 @@ static void testInputIrq()
     uint8_t raw = 0;             // INT_RT_STS now
     bool reported = false, released = false;
     uint64_t reportedAfter = 0;
-    unsigned wakes = 0;
+    unsigned wakes = 0, samples = 0;
+    uint64_t lastSample = 0;
     void wake(uint64_t now, uint64_t pressAt, uint64_t length) {
-      if (delivering && pressAt && now == pressAt) ++entries;   // the handler: the accumulator asserted, the thread kicked
       const uint8_t prev = raw;
       raw = pressAt && now >= pressAt && now < pressAt + length ? kKeyPower : 0;
       if (raw != prev) {   // the edge latched (EDGE_BOTH: down and up), the handler's entry clearing the accumulator and kicking
         latch |= kKeyPower;
         if (delivering) ++entries;
       }
+      if (irqLive && samples && !d.busy() && !guardDue(now - lastSample, latch ? kPonPower : 0, 0)) return;
+      lastSample = now;
+      ++samples;
       const uint8_t down = d.update(true, raw, now);
       if ((down & kKeyPower) && !reported) {
         reported = true;
@@ -779,6 +783,7 @@ static void testInputIrq()
     Loop l;
     run(l, 60000, 0, 0);
     CHECK(l.wakes >= 1330 && l.wakes <= 1340);
+    CHECK(l.samples >= 60 && l.samples <= 65);
     CHECK(!l.reported);
     CHECK(l.irqLive);   // no key latched: no miss counted
   }

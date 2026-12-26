@@ -7,8 +7,10 @@ SPI 746 is a level summary. The handler masks it before returning and clears onl
 the PON and GPIO6 key accumulator bits. The worker acknowledges the PMIC latches,
 samples levels, then unmasks. Both key edges are enabled on start and resume.
 A stuck summary, failed setup or repeated missed delivery stops IRQ use. The
-worker checks for lost edges every 100 ms at rest, 40 ms with the line stopped
-and 10 ms during debounce or a press. A silent line can miss a short tap.
+worker checks the two accumulator words every 45 ms at rest and reads the
+peripherals about once per second even with no accumulator activity. It checks
+levels every 40 ms with the line stopped and at most 10 ms apart during a press
+or debounce. A silent accumulator and interrupt together can miss a short tap.
 W-034 requires attended checks including actual routing, read counts and churn.
 The measurements above predate this change.
 
