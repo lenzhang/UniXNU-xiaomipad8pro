@@ -47,7 +47,7 @@ enum class End { late, woken };                       // the stall lasts its tim
 
 struct Result {                                       // shared with the parent, one per place
   double peak, blind, high;
-  uint32_t places, acted;
+  uint32_t places, faster;                             // of one pass: its places, its own FastChannel writes over the safe level
   char where[96], failed[200];
 };
 
@@ -201,6 +201,10 @@ struct World {
   {
     for (unsigned d = 0; d < 2; ++d)
       if (uintptr_t(word) == hostPage(kFcPage + 0x100 + 16 * d)) {
+#ifdef STALL_WATCH
+        // The watch has the clusters: until the thread has read the sensors again nobody writes a faster level.
+        if (backAt && readAt <= backAt && gStallActs && kMhz[d][*word] > (d ? 1689600u : 1785600u)) fail("a FastChannel write over the held level");
+#endif
         fcNext[d] = *word;
         if (!fcAt[d]) fcAt[d] = now + 8 * kMs;
       }
@@ -243,6 +247,14 @@ struct World {
         if (stalled) calledAt = now;
       }
     }
+#ifdef STALL_WATCH
+    // While the callbacks own a cluster they know the level it was last told.
+    if (gThermal && !hostSpin)
+      for (unsigned d = 0; d < 2; ++d) {
+        const auto &ds = gThermal->sched_.domains[d];
+        if (ds.policy.enabled && ds.current != (fcAt[d] ? fcNext[d] : level[d])) fail("the callbacks do not know the level of their cluster");
+      }
+#endif
     // back, and fast again before anyone has read the sensors
     if (backAt && !stalled && readAt <= backAt && (kMhz[0][level[0]] > 1785600 || kMhz[1][level[1]] > 1689600)) staleNs += now - stepAt;
     stepAt = now;
@@ -258,6 +270,8 @@ struct World {
   uint64_t callAt = 0;
   bool threadOn = false, charging = true;
   uint64_t staleNs = 0, stepAt = 0;
+  unsigned levelBack[2] = {};                          // when the thread came back
+  bool haltedBack = false, parkedBack = false;
   void run(uint64_t to)
   {
     while (now < to) {
@@ -300,6 +314,9 @@ struct World {
     while (now < to && !(end == End::woken && calledAt)) run(now + 50 * kUs);
     stalled = false;
     backAt = now;
+    levelBack[0] = level[0], levelBack[1] = level[1];
+    haltedBack = halted, parkedBack = parked;
+    if (end == End::woken && !calledAt) fail("no new wake-up");
     switchThread(true);
   }
   void fail(const std::string &why);
@@ -359,7 +376,11 @@ bool hostSensor(uintptr_t va)
     if (va - hostPage(kMap[c].tm) < kTmBytes) return true;
   return false;
 }
-void hostFcWrite(const volatile uint32_t *word) { w.fastWrite(word); }
+void hostFcWrite(const volatile uint32_t *word)
+{
+  if (w.counting && w.ctx == Ctx::thread && kMhz[uintptr_t(word) == hostPage(kFcPage + 0x100) ? 0 : 1].at(*word) > 1785600) ++w.counting->faster;
+  w.fastWrite(word);
+}
 
 // ---- the other objects of the kext
 namespace pianothermal::adc {
@@ -492,6 +513,7 @@ struct Scene {
   double limitMs = 150;
   bool high = false;                                   // High Power: the 105 C trip
   unsigned stride = 1;                                 // every how many places
+  bool faster = false;                                 // the first pass in which the thread itself asks for a level over the safe one
 };
 
 void child(const Scene &s, int place, Result *r)
@@ -572,10 +594,15 @@ bool everyPlace(const Scene &s)
     int status = 0;
     ::wait(&status);
     const unsigned n = shared->places;
+    if (s.faster && !shared->faster) {
+      munmap(shared, 4096 * sizeof(Result));
+      done = false;
+      return;
+    }
     unsigned failed = 0, running = 0;
     for (unsigned k = 0; k < n; ++k) {
       if ((gOnly >= 0 && k != unsigned(gOnly)) || (n - 1 - k) % s.stride) continue;
-      if (running == 8) { ::wait(&status); --running; }
+      if (running == 2) { ::wait(&status); --running; }
       if (!fork()) {
         w.log = gVerbose;
         try { child(s, int(k), &shared[k]); } catch (const Over &) {}
@@ -649,6 +676,11 @@ void recordCheck()
 #ifdef STALL_WATCH
   const std::string text = sysctlText("piano_thermal_gap");
   if (text.find("acted=0 ") != std::string::npos) w.fail("the record has no action: " + text);
+  // The newest late pass: as long as the thread was away, ended on its core, with the CPU time it used and not the time it stood.
+  const auto &g = gStallRecord.all_.gaps[0];
+  const double away = double(w.backAt - w.stoppedAt) / 1e6;
+  if (!g.acted || double(g.ms) < away - 1 || double(g.ms) > away + 160 || g.to != World::kThreadCpu) w.fail("the record is wrong: " + text);
+  if (g.ownUs > 60000 || gSelfNsTotal > w.threadNs) w.fail("time without the core is booked as the thread's own: " + text);
 #else
   w.fail("no record");
 #endif
@@ -671,14 +703,14 @@ const std::vector<Scene> &scenes()
        .atStop = [] { w.board = 126; },
        .check = [] {
          if (!w.sensorsFree) return;                   // the safe level is what is left there
-         if (w.level[0] || w.level[1]) w.fail("over 115 C the clusters are not at their slowest level");
-         if (!w.halted) w.fail("no halt over 125 C");
-         if (!w.parked) w.fail("the GPU was not parked");
+         if (w.levelBack[0] || w.levelBack[1]) w.fail("over 115 C the clusters are not at their slowest level");
+         if (!w.haltedBack) w.fail("no halt over 125 C");
+         if (!w.parkedBack) w.fail("the GPU was not parked");
        },
        .mayPass = true, .limitMs = 75},
       {.name = "no sensor gives a reading while the thread is away", .load = Load::eight, .when = atTrip,
        .atStop = [] { w.unreadable = true; },
-       .check = [] { if (w.sensorsFree && (w.level[0] || w.level[1])) w.fail("without a reading the clusters are not at their slowest level"); w.unreadable = false; },
+       .check = [] { if (w.sensorsFree && (w.levelBack[0] || w.levelBack[1])) w.fail("without a reading the clusters are not at their slowest level"); w.unreadable = false; },
        .limitMs = 75},
     };
     // the onset in steps of 20 ms: from the cold die through the trip
@@ -694,6 +726,7 @@ const std::vector<Scene> &scenes()
       list.push_back({.name = names.back().c_str(), .load = Load::eight, .when = [] { return true; }, .end = ms % 20 ? End::late : End::woken,
                       .warmNs = ms * kMs, .limitMs = 150, .high = true, .stride = 9});
     }
+    list.push_back({.name = "a pass that raises the clock itself", .load = Load::eight, .when = [] { return true; }, .warmNs = 2 * kSec, .limitMs = 75, .faster = true});
     list.push_back({.name = "105 C trip, eight loops at the trip", .load = Load::eight, .when = atTrip, .check = recordCheck, .limitMs = 75, .high = true});
     list.push_back({.name = "105 C trip, one prime core at the trip", .load = Load::prime, .when = atTrip, .check = recordCheck, .limitMs = 75, .high = true});
     return list;
@@ -706,6 +739,11 @@ int main(int argc, char **argv)
 {
   std::setvbuf(stdout, nullptr, _IOLBF, 1 << 16);
   int only = -1;
+  if (argc == 2 && !std::strcmp(argv[1], "--names")) {
+    for (const Scene &s : scenes()) std::printf("%s\n", s.name);
+    std::printf("no stall, eight loops\nno stall, one prime core\nno stall, eight loops, 105 C trip\nno stall, at rest\n");
+    return 0;
+  }
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "-v")) gVerbose = true;
     else if (only < 0) only = std::atoi(argv[i]);

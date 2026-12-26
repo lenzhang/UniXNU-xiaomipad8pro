@@ -68,9 +68,9 @@ class Look {
 };
 constexpr uint32_t kLookMs = 10;
 
-// The time from which a callback looks (the limit; in the hot pace kPeekMs), with the pace in its two low bits; 0: nothing to watch. The thread puts it at
-// the end of a pass; a load event or a threshold interrupt may bring it forward; a callback that finds it past looks. The clock's
-// units are the caller's (configure).
+// The time from which a callback looks (the limit; in the hot pace kPeekMs), with the pace in its two low bits; 0: nothing to watch.
+// The thread puts it at the end of a pass; a load event or a threshold interrupt may bring it forward; a callback that finds it past
+// looks. The clock's units are the caller's (configure).
 class Watch {
  public:
   struct Due {
