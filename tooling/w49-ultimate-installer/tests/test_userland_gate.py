@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from pad_userland import safe_path
 from pad_userland_gate import Expected, expected_userland, signatures, verify_live
 from packaged_desktop import AGENT_DIR, DESKTOP_BUNDLES, MONITOR, MONITOR_APP, SEAL, verify_bundles
 
@@ -34,6 +35,15 @@ ADRENO = (
      "75d637379be337901f476ae95b3f1022490b5292f4665389f5e459fca6448005",
      "b411cc6b2fa2fbde2b15d620ce0631f7072188b2b4c19a8e0fcd9b7045f5037b"),
 )
+
+
+class PathTests(unittest.TestCase):
+    def test_the_only_path_with_a_space_is_the_keyboards(self):
+        app = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/"
+        for path in (app + "Info.plist", "files/pad-install" + app + "MacOS/PianoTouchKeyboard", "/usr/local/libexec/piano-osk"):
+            self.assertTrue(safe_path(path), path)
+        for path in ("/Library/Input Methods/Other.app/Contents/Info.plist", "/usr/local/a b", app + "../x", app + "a b", app, "/x" + app + "y"):
+            self.assertFalse(safe_path(path), path)
 
 
 class DesktopBundleTests(unittest.TestCase):

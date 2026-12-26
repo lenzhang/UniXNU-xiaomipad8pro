@@ -301,17 +301,19 @@ static const char *stateName(enum OskState state) {
 
 static void reconcile(const char *trigger);
 
+static dispatch_source_t gExit;  // of the touch keyboard's process, while there is one
+static pid_t gExitPid;
+
 static void watchExit(pid_t pid) {
-    static dispatch_source_t exits;
-    static pid_t watched;
-    if (exits && watched == pid) return;
-    if (exits) dispatch_source_cancel(exits);
-    watched = pid;
-    dispatch_source_t source = exits =
+    if (gExit && gExitPid == pid) return;
+    if (gExit) dispatch_source_cancel(gExit);
+    gExitPid = pid;
+    dispatch_source_t source = gExit =
         dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
     dispatch_source_set_event_handler(source, ^{
         dispatch_source_cancel(source);
-        if (exits == source) exits = nil;
+        if (gExit != source) return;
+        gExit = nil;
         osk_touch_exited(&gTouchKeyboard);
         reconcile("touch-exited");
     });
@@ -334,7 +336,8 @@ static void startTouchKeyboard(void) {
 
 static void stopTouchKeyboard(void) {
     NSArray<NSRunningApplication *> *apps = [NSRunningApplication runningApplicationsWithBundleIdentifier:@TOUCH_KEYBOARD_ID];
-    if (!apps.count) gTouchKeyboard = OSK_TOUCH_ABSENT;
+    // One that ends is no longer among them before its process is gone.
+    if (!apps.count && !gExit) gTouchKeyboard = OSK_TOUCH_ABSENT;
     for (NSRunningApplication *app in apps) {
         watchExit(app.processIdentifier);
         [app terminate];

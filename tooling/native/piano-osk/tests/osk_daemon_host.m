@@ -30,7 +30,7 @@ static struct {
     __unsafe_unretained NSString *name;
     uid_t uid;
     bool locked, switchControl, cover, launches, dies;
-    int opened, terminated, panelCalls;
+    int opened, ending, panelCalls;
 } world;
 static NSMutableDictionary<NSString *, id> *prefs;
 static NSMutableArray<NSString *> *writes;
@@ -159,13 +159,16 @@ static NSMutableArray<HostApplication *> *running;
     return [running filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"user == %u", world.uid]];
 }
 - (BOOL)terminate {
-    ++world.terminated;
     if (![running containsObject:self]) return NO;
     [running removeObject:self];
+    ++world.ending;
     // The device goes first, the process after it.
     dispatch_async(dispatch_get_main_queue(), ^{
         deviceGoes(self.device);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC * 30), dispatch_get_main_queue(), ^{ kill(self.processIdentifier, SIGKILL); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC * 30), dispatch_get_main_queue(), ^{
+            --world.ending;
+            kill(self.processIdentifier, SIGKILL);
+        });
     });
     return YES;
 }
@@ -213,6 +216,7 @@ static HostApplication *launchApplication(uid_t user) {
 - (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)how
            completionHandler:(void (^)(HostApplication *app, NSError *error))handler {
     assert([url.path isEqual:@TOUCH_KEYBOARD_APP] && !how.activates);
+    assert(!world.ending);  // the system would hand out the one that ends
     ++world.opened;
     if (world.launches) handler(launchApplication(world.uid), nil);
     else handler(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil]);
@@ -309,6 +313,8 @@ static void begin(uid_t uid) {
     gExternalCount = 0;
     gTouchKeyboard = OSK_TOUCH_ABSENT;
     gTouchDevice = 0;
+    if (gExit) dispatch_source_cancel(gExit);
+    gExit = nil;
     gSystemWanted = OSK_LEAVE;
     [iterator addObject:@(kCover)];
     drainCoverIterator(0, false);

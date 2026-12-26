@@ -1,0 +1,40 @@
+# The on-screen keyboard
+
+Without the keyboard cover and without an external keyboard, a tap into a text field raises a keyboard across the bottom of the
+screen; a tap elsewhere, or a keyboard, sends it away. The code is `tooling/native/piano-osk`, taken from the sister tablet port
+(`NOTICE` there: repository, commit, what was changed).
+
+| Where | Keyboard |
+| --- | --- |
+| the cover attached, or a USB or Bluetooth keyboard | none |
+| desktop | `PianoTouchKeyboard`, in `/Library/Input Methods` |
+| login window, lock screen | the system's Accessibility Keyboard: no input method runs there |
+| desktop, when `PianoTouchKeyboard` does not start or dies | the system's Accessibility Keyboard, until ours is back |
+| Switch Control on | left alone: it draws its own |
+
+**`PianoTouchKeyboard.app`** is an input method of the palette kind: it works beside the user's own input method (Pinyin composes as
+with a real keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
+`IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, and a tapped
+shift holds for the next key. The legends are those of the current layout. When the text would be under it, it stands at the top.
+Its key at the lower right sends it away until the focus changes; the keyboard symbol in the menu bar raises it or sends it away.
+A tap into the field that already has the focus does not raise it again: the menu bar does.
+
+**`piano-osk`** decides which keyboard there is. It is a task of PianoHelper in the desktop session and at the login window
+([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
+`piano-keyboard-attached`, keyboards that come and go, the screen's lock, Universal Access's change notice. Beside a physical keyboard
+the application's process ends. At the login window it also looks at the switch every 2 s for the first 30 s, because
+`universalaccessd` clears it there about 8 s after the start.
+
+**Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
+`UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and the input sources: its own, and
+Simplified Pinyin once for a new account. Apple's call also takes the user's setting for clicking by resting the pointer
+(`dwellEnabled`) and gets the value that is there. The watcher before this one passed 1 each time; where its marks are in
+`com.unixnu.piano`, that is set back to off once and the marks go. The earlier settings `oskAutoToggle`, `oskFloatingButton` and
+`oskLegacyRestart`, the round button and the setup script are gone. To do without the keyboard, switch the task off
+([startup-jobs.md](startup-jobs.md), "Switching a task off").
+
+**Sleep.** Neither program holds a power assertion. Keys that are down are released before sleep, a lock and a change of session.
+
+**Look and test.** `piano-osk --probe` prints what it sees and would do; `PianoTouchKeyboard --layout` prints where the keys of the
+running keyboard are; `log show --predicate 'subsystem == "com.unixnu.piano" AND category == "osk"'` has every switch with its cause.
+Host tests: `tooling/native/piano-osk/tests/run-osk-host.sh`.

@@ -43,7 +43,7 @@ OLD_PLISTS = {'system': '/Library/LaunchDaemons/com.unixnu.piano-system-support.
               'loginwindow': '/Library/LaunchAgents/com.unixnu.piano-loginwindow-support.plist'}
 # The eight tasks the owner switched off for uid 501.
 OFF = ['aerial-idle-still', 'camera-default', 'coreimage-restore', 'login-front', 'osk-watch', 'passd-policy', 'rotated', 'slim-session']
-DELETED = {f'com.unixnu.piano-{name}' for name in ('aerial-idle-still', 'coreimage-restore', 'login-front')}
+DELETED = {f'com.unixnu.piano-{name}' for name in ('aerial-idle-still', 'coreimage-restore', 'login-front', 'osk-first-boot')}
 FLAGS = {'AT_LOAD': 1, 'ONLY_ONCE': 2, 'ALWAYS': 4, 'ON_FAILURE': 8, 'QUEUE': 16, 'BOOT_ONLY': 32, 'RELAY': 64, 'SUPERVISED': 128}
 
 spec = importlib.util.spec_from_file_location('stage_fixtures', HERE / 'test-stage.py')
@@ -209,6 +209,8 @@ int main(int argc, char **argv) {{
                 argv = job['ProgramArguments']
                 if argv[:2] == ['PianoMonitor', '--run-agent']:
                     argv = argv[2:]
+                if argv == ['/usr/local/libexec/piano-osk-setup', '--watch-session']:
+                    argv = ['/usr/local/libexec/piano-osk']   # the script did nothing the program does not do
                 if job.get('ProcessType') == 'Background':
                     argv = ['/usr/sbin/taskpolicy', '-b', *argv]
                 keep = job.get('KeepAlive')
@@ -472,6 +474,7 @@ int main(int argc, char **argv) {{
         read = lambda f: (helper or self.helper.read_bytes()) if f['dest'] == HELPER else (ROOT / f['sources'][0]).read_bytes()
         units = [(u['name'], True, [(f['dest'], f['mode'], read(f)) for f in u['files'] if f['dest'] != '/usr/local/libexec/pianousb-shell'])
                  for u in self.plan['units'] if u['name'] in ('piano-helper', 'pianousb-shell', 'piano-first-login')]
+        units.append(('piano-osk', True, [('/usr/local/libexec/piano-osk', '0755', b'#!/bin/sh\nexit 0\n')]))
         return [*self.monitor_units(agents=False), *units, ('piano-lw-quiet', True, [('/usr/local/libexec/piano-lw-quiet', '0755', b'#!/bin/sh\nexit 0\n')])]
 
     def rig(self, name, *, view=True, status='main status=1\n'):

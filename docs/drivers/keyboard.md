@@ -185,9 +185,8 @@ backlight (§6b).
 Properties of the PianoKeyboard service, set on each change, with a `kIOMessageServicePropertyChange` to its interested clients
 and the counter `piano-keyboard-changes`: `piano-keyboard-attached` (0/1, the MCU's attach bit), `piano-keyboard-hall` (0 closed,
 1 open; PianoBacklight's `piano-backlight-lid=1` reads it), `piano-keyboard-status` (gpio95's level: the MCU's status / wake
-request line). Awake polling reads gpio95 and logs its transitions (`status gpio95 now 1 (change N, attached)`). The OSK
-watcher `piano-osk-watch` (attended-desktop.md "Login and the cover-aware on-screen keyboard") consumes `piano-keyboard-attached`
-the same way: it shows/hides the Accessibility Keyboard on the attach bit's property-change edges only, no polling.
+request line). Awake polling reads gpio95 and logs its transitions (`status gpio95 now 1 (change N, attached)`). The
+on-screen keyboard's `piano-osk` ([on-screen-keyboard.md](../on-screen-keyboard.md)) reads `piano-keyboard-attached` on that message, no polling.
 
 Native s2idle polls GPIO80 for lid wake and GPIO95 for a latched keyboard wake. GPIO97 serves frame reads. The separate Ubuntu
 PDC reference routes GPIO80 via PDC 122 → SPI 633 and GPIO95 via PDC 128 → SPI 639. [Ubuntu kernel history](../ubuntu-history/kernel.md)

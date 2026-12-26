@@ -89,7 +89,6 @@ with the seconds between two starts. Labels have the prefix `com.unixnu.piano-`.
 | keepawake | S failure 10 | the maintenance keep-awake switch |
 | keyboard-type | S once | ANSI keyboard type, so no setup window |
 | lw-quiet | S always, stop limit 5 | stops audiomxd's spin at the login window |
-| osk-first-boot | S failure 60 | on-screen keyboard defaults of a new store |
 | pmset-defaults | S once | sleep defaults |
 | policy-agent | S always 10 | background resource policy |
 | power-settings | S always 10 | the service behind Piano Tablet Settings |
@@ -103,7 +102,7 @@ with the seconds between two starts. Labels have the prefix `com.unixnu.piano-`.
 | osk-watch-loginwindow | L failure 10 | the on-screen keyboard at the login window |
 | rotated-loginwindow | L failure 10 | rotation at the login window |
 | camera-default | D load | front camera as default |
-| osk-watch | D failure 10 | shows the on-screen keyboard when the cover keyboard is away |
+| osk-watch | D failure 10 | the on-screen keyboard of the desktop ([on-screen-keyboard.md](on-screen-keyboard.md)) |
 | rotated | D failure 10 | rotation in the desktop |
 | slim-session | D load | tells policy-agent that a session began |
 
@@ -114,6 +113,8 @@ Deleted, not moved (2026-12-26):
 - **coreimage-restore** (and `piano-coreimage-compat`): removed an old Core Image preference; the policy that set it was retired on
   2026-12-19 ([camera.md](drivers/camera.md)).
 - **passd-policy agent**: a step of `first-login` now; the root part always ran from the installer.
+- **osk-first-boot**: put the system keyboard into the login window's feature store, which macOS 27.3 refuses; `osk-watch-loginwindow`
+  turns that keyboard on there.
 - **wifi-join job**: see airportd-kick. **org.droidvm.run.0**, the seed's boot job: its three useful steps are the `boot-` rows, its
   other two repeated still-wallpaper and keyboard-type.
 

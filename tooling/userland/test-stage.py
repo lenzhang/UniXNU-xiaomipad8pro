@@ -120,6 +120,11 @@ def unit_toml(name, files, default_on=True, extra=''):
     return out + '\n'
 
 
+def write_tree(root, tree):
+    stage.sync_tree(root, tree)
+    return root
+
+
 def manifest_tests(tmp):
     print('1. manifest')
     plan = stage.load_manifest(D / 'configs/userland.toml')
@@ -137,17 +142,27 @@ def manifest_tests(tmp):
           'Spotlight scope: the plist editor is staged beside the transaction script')
     check(len(scoped['units'][0]['files']) == 2, 'Spotlight scope has no launchd job: it is a task of PianoHelper')
     osk = names['piano-osk']
-    setup = '/usr/local/libexec/piano-osk-setup'
-    ofiles = {f['dest']: f for f in osk['files']}
-    check(osk['on'] and setup in ofiles and ofiles['/usr/local/libexec/piano-osk-pinyin']['frameworks'] == ['Carbon'],
-          'OSK stages the ordered session setup and Simplified Pinyin helper')
+    app = '/Library/Input Methods/PianoTouchKeyboard.app'
+    inside = [f'{app}/Contents/{name}' for name in ('Info.plist', 'MacOS/PianoTouchKeyboard', 'Resources/en.lproj/InfoPlist.strings',
+                                                    'Resources/zh-Hans.lproj/InfoPlist.strings', '_CodeSignature/CodeResources')]
+    check(osk['on'] and sorted(f['dest'] for f in osk['files']) == sorted([*inside, '/usr/local/libexec/piano-osk']) and
+          'piano-osk-first-boot' not in names, 'the on-screen keyboard: its task and its input method, nothing of the earlier watcher')
+    check(all(stage.dest_kind(d) == 'file' for d in inside) and not any(map(stage.dest_kind, (
+        '/Library/Input Methods/Other.app/Contents/Info.plist', '/Library/Input Methods/x', f'{app}/Contents/MacOS/x',
+        f'{app}/Contents/Resources/../Info.plist', f'{app}/x', '/Library/Application Support/x'))),
+          'the only destination with a space is the touch keyboard\'s')
+    scoped = dict(plan, units=[osk])
+    tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
+    root = tmp / 'osk-root'
+    done = sh(['sh', '-c', 'cp -R "$1/." "$2" && sh "$2/install.sh" --live && sh "$2/install.sh" --check', 'sh',
+               str(write_tree(tmp / 'osk-tree', tree)), str(tmp / 'osk-stage')], timeout=120, capture_output=True, text=True,
+              env={**os.environ, 'PIANO_USERLAND_ROOT': str(root), 'PIANO_USERLAND_NOCHOWN': '1'})
+    placed = root / app[1:]
+    check(done.returncode == 0 and sh(['codesign', '--verify', '--strict', str(placed)], timeout=30).returncode == 0 and
+          all((root / d[1:]).is_file() for d in inside), 'install.sh puts the input method in place and its seal holds: ' + done.stdout[-300:])
+    check({p.stat().st_mode & 0o777 for p in [placed, *placed.rglob('*')] if p.is_dir()} == {0o755}, 'its directories are 0755')
     loose = {f['dest'] for u in plan['units'] for f in u['files'] if f['kind'] == 'agent'}
     check(loose == set(), 'no loose /Library agent (docs/startup-jobs.md)')
-    first = names['piano-osk-first-boot']
-    scoped = dict(plan, units=[first])
-    tree = stage.staging_tree(scoped, stage.build_all(scoped, tmp))
-    check(first['on'] and tree['files/piano-osk-first-boot/piano-osk-first-boot'][1] == 0o755,
-          'OSK stages the root login-window feature helper')
     wall = {f['dest']: f for f in names['piano-still-wallpaper']['files']}
     check(sorted(wall) == ['/usr/local/libexec/piano-still-wallpaper',
                            '/usr/local/share/piano/wallpaper/Index.plist', '/usr/local/share/piano/wallpaper/Metadata.plist',
@@ -1813,7 +1828,8 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
                               '/usr/local/libexec/piano-mic-probe', '/usr/local/libexec/piano-keepawake',
                               '/usr/local/libexec/piano-power-settings',
-                              '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk-watch', '/usr/local/libexec/piano-osk-pinyin',
+                              '/usr/local/bin/piano-top', '/usr/local/libexec/piano-osk',
+                              '/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard',
                               '/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor',
                               '/Applications/PianoRemote.app/Contents/MacOS/PianoRemote',
                               '/Applications/PianoTabletSettings.app/Contents/MacOS/PianoTabletSettings'},   # the fat pane: per-slice CDHashes (slice_cdhashes)

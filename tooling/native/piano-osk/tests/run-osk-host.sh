@@ -12,8 +12,8 @@ for test in osk_policy touch_keys; do
   "$out/$test"
 done
 
-daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT
-  xcrun clang "${flags[@]}" -fobjc-arc -fblocks -I "$1" -DPROGRAM="\"$1/piano-osk.m\"" osk_daemon_host.m \
+daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
+  xcrun clang "${flags[@]}" -fobjc-arc -fblocks -I "$1" -DPROGRAM="\"$1/piano-osk.m\"" "${@:3}" osk_daemon_host.m \
     -framework Carbon -framework AppKit -framework CoreGraphics -framework Foundation -framework IOKit -o "$2"
 }
 daemon "$(cd .. && pwd)" "$out/daemon"
@@ -29,12 +29,17 @@ find_fault() {
   mkdir "$dir"
   cp ../piano-osk.m ../OskPolicy.h "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
-  daemon "$dir" "$dir/faulty"
+  daemon "$dir" "$dir/faulty" -w
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
   echo "  found: $1 ($(tail -1 "$dir/found" | cut -c1-110))"
 }
 jobs=() count=0
-finish() { local pid; for pid in ${jobs[@]+"${jobs[@]}"}; do wait "$pid"; done; jobs=(); }
+finish() {
+  local pid failed=0
+  for pid in ${jobs[@]+"${jobs[@]}"}; do wait "$pid" || failed=1; done
+  jobs=()
+  return "$failed"
+}
 fault() {
   count=$((count + 1))
   find_fault "$@" "$count" &
