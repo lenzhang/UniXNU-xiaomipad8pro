@@ -83,3 +83,4 @@ POSSIBILITY OF SUCH DAMAGE.
 - 0165 Map normal memory Inner Shareable. sqlsec/Snapdragon-Hackintosh [`7ad4c76`](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/7ad4c767de76f00c24f1a2bb7c5a42847626f017), `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`.
 - 0172 Fast EL0 Mach time traps. Adapted from snwct's [yzddmr6/onepluspad-2pro-macos `397ba248`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/397ba248a5d08c67629e6df9cad98dafbc975bf2), `kernel/patches/xnu-12377.121.6/local/arm64-el0-timebase-fasttrap.patch` (APSL-2.0).
   The corresponding host model in `tooling/k27/timebase-fasttrap-host.c` is from the same commit (BSD-2-Clause-Patent).
+- 0179 One second for a core to stop for a stackshot. The case is yzddmr6/onepluspad-2pro-macos `a494f515` (boot argument `ml-timeout-debug-ack=0`); the changed default is our own.

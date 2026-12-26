@@ -570,6 +570,10 @@ int main() {
         self.assertIn('const size_t size = 4096;', patch)
         self.assertIn('SYSCTL_PROC(_machdep, OID_AUTO, armcpu_irq_lines,', patch)
 
+    def test_stackshot_wait_is_bounded_both_ways(self):
+        """k27 0179: 1 s by default. 0 would leave the resume without a limit (XNU's DebuggerXCallReturn)."""
+        patch = (REPO / 'patches/k27/0179-k27-piano-debug-ack-one-second.patch').read_text()
+        self.assertIn('+MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 24000000, MACHINE_TIMEOUT_UNIT_TIMEBASE);', patch)
 
 if __name__ == '__main__':
     unittest.main()

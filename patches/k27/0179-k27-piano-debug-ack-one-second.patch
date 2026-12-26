@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 12:30:00 +0800
+Subject: [PATCH] k27: give a core 1 s to stop for a stackshot, not 10 ms
+
+DebuggerXCallEnter gives the other cores 10 ms to stop. A core inside a hypervisor call or a long interrupt answers later, and a
+stackshot, which macOS also takes by itself for hang and spin reports, then panics: "Debugger synch pending on cpu N". Make the
+default 1 s. The wait ends with the last core's answer, so nothing changes while all cores answer in time.
+
+The time is the one that 0 selects in DebuggerXCallEnter ("more than enough time for virtual machines"). Not 0 itself, as onepluspad-
+2pro-macos a494f515 boots with (ml-timeout-debug-ack=0): DebuggerXCallReturn then waits for ever for a core that does not resume.
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index 01c7f11..19e5181 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -181,8 +181,12 @@ extern uint64_t roots_installed;
+ #define FP_LR_OFFSET64         ((uint32_t)8)
+ #define FP_MAX_NUM_TO_EVALUATE (50)
+ 
+-/* Timeout for all processors responding to debug crosscall */
+-MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 240000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
++/*
++ * Timeout for all processors responding to debug crosscall. piano: 1 s in ticks of the 24 MHz timebase, not 10 ms. A core
++ * in a hypervisor call or a long interrupt answers late, and a stackshot that gives up on it panics ("Debugger synch pending").
++ * Not 0: DebuggerXCallEnter() then waits 1 s but DebuggerXCallReturn() for ever.
++ */
++MACHINE_TIMEOUT_ALWAYS_ENABLED(debug_ack_timeout, "debug-ack", 24000000, MACHINE_TIMEOUT_UNIT_TIMEBASE);
+ 
+ /* Forward functions definitions */
+ void panic_display_times(void);
