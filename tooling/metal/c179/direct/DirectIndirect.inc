@@ -660,8 +660,7 @@ static void directConvertDeclared(NAMDirectEncoder* encoder, NSSet* residency);
     for (const auto& slot : _buffers)
         if (inheritsBuffers && slot.buffer)
             [self.commandBuffer trackRange:[slot.buffer directRange] write:true];
-    if (_indirectResources.count)
-        directConvertDeclared(self, _indirectResources);
+    directConvertDeclared(self, _indirectResources);
 }
 - (void)executeIndirect:(id<MTLIndirectCommandBuffer>)buffer range:(NSRange)range
                indirect:(id<MTLBuffer>)indirect offset:(NSUInteger)offset
