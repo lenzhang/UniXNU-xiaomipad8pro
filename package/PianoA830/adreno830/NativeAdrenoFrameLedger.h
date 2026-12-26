@@ -306,8 +306,10 @@ public:
     void covered(Surface &surface,uint32_t fence)
     {
         uint64_t old=get(surface.state);
-        if(!(old&Written))return;
-        while(!__atomic_compare_exchange_n(&surface.state,&old,(old&Kept)|fence,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED)) {}
+        do {
+            /* The app can report a newer write before this notification, including on a retry. */
+            if(!(old&Written) || !later(fence,uint32_t(old)))return;
+        } while(!__atomic_compare_exchange_n(&surface.state,&old,(old&Kept)|fence,true,__ATOMIC_RELAXED,__ATOMIC_RELAXED));
         if((old&(Written|Shared|Read))!=(Written|Shared))return;
         if(Line *line=__atomic_load_n(&surface.line,__ATOMIC_ACQUIRE))add(line->replaced);
         else unlined(whoOf(old),0,0,1);

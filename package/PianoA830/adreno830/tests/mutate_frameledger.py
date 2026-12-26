@@ -35,6 +35,7 @@ MUTANTS = {
     'replaced never counted': (LEDGER, HEADER, 'if(lost)__atomic_fetch_add(&line.replaced', 'if(0)__atomic_fetch_add(&line.replaced'),
     'a read picture counts as replaced': (LEDGER, HEADER, 'const bool lost=begins && (old&(Written|Read))==Written;', 'const bool lost=begins;'),
     'replaced by another process not counted': (LEDGER, HEADER, 'if(lost)add(line->replaced);', ''),
+    'a late cover erases a newer picture': (LEDGER, HEADER, 'if(!(old&Written) || !later(fence,uint32_t(old)))return;', 'if(!(old&Written))return;'),
     'covered by the render server not counted': (LEDGER, HEADER, 'if((old&(Written|Shared|Read))!=(Written|Shared))return;\n', 'return;\n'),
     'the render server\'s drawing keeps the writer': (LEDGER, HEADER, '(old&Kept)|fence,true', '(old&~uint64_t(UINT32_MAX))|fence,true'),
     'a read before the write counts': (LEDGER, HEADER, '            if(!later(fence,uint32_t(old))) {add(totals_[NativeAdrenoFrameLateReads]);return;}\n', ''),

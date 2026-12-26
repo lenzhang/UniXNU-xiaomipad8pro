@@ -231,6 +231,28 @@ void rereadAndOwners()
     EXPECT(e.counts(2,2,0,0) && e.ledger->totalOf(NativeAdrenoFrameLateReads)==2);
 }
 
+/* A cover was issued between app jobs but the other connection reported its newer write first. */
+void lateCover()
+{
+    for(uint32_t first:{8u,UINT32_MAX-3}) {
+        Desk d(first);
+        Surface s{};
+        d.draw(s);d.compose({&s});
+        d.draw(s);
+        const auto cover=d.next();
+        d.draw(s);
+        d.ledger->covered(s,cover);
+        d.compose({&s});
+        EXPECT(d.counts(2,2,0,0) && d.of(Writes)==2);
+        d.draw(s);
+        d.ledger->covered(s,d.fence);     /* equal is not later either */
+        d.compose({&s});
+        EXPECT(d.counts(3,3,0,0));
+        d.draw(s);d.compose({},&s);d.compose({&s});
+        EXPECT(d.counts(4,3,1,0));
+    }
+}
+
 void surfaceGone()
 {
     Desk d;
@@ -420,6 +442,7 @@ int main(int argc,char **argv)
     twoLayers();
     atlas();
     rereadAndOwners();
+    lateCover();
     surfaceGone();
     processes();
     text();

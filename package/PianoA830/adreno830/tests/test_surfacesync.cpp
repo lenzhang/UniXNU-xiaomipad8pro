@@ -1030,6 +1030,22 @@ void frameLedger()
     const uint32_t after=b.submit({{read[0],false}});
     gpu->complete(after);
     EXPECT(of(app,NativeAdrenoFramePictures)==11 && of(app,NativeAdrenoFrameRead)==11);
+    /* Delay both notifications of a WS write across a newer Submit on the other connection. */
+    struct Note {void *surface;uint32_t fence;bool write;uint32_t source;};
+    static std::vector<Note> delayed;
+    auto ops=native_adreno_surface_ops;
+    ops.submitted=[](void *surface,uint32_t fence,bool write,uint32_t source) {delayed.push_back({surface,fence,write,source});};
+    gpu->complete(a.submit({{draw[0],true}}));
+    b.client.setSurfaceOps(&ops);
+    const auto cover=b.submit({{read[0],true}});
+    b.client.setSurfaceOps(&native_adreno_surface_ops);
+    const auto newer=a.submit({{draw[0],true}});
+    EXPECT(delayed.size()==2 && delayed.front().write && delayed.front().fence==cover && newer==cover+1);
+    for(auto n:delayed)native_adreno_surface_ops.submitted(n.surface,n.fence,n.write,n.source);
+    delayed.clear();
+    gpu->complete(newer);
+    gpu->complete(b.submit({{read[0],false}}));
+    EXPECT(of(app,NativeAdrenoFramePictures)==12 && of(app,NativeAdrenoFrameRead)==12 && !of(app,NativeAdrenoFrameReplaced));
     /* Swaps the display admitted; an ended chain is none. */
     const auto admitted=ledger.totalOf(NativeAdrenoFrameAdmitted);
     NativeAdrenoSurfaceScanout(s[2]->asSurface(),0);NativeAdrenoSurfaceScanout(nullptr,0);
