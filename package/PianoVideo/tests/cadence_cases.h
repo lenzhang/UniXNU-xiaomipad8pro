@@ -96,4 +96,102 @@ static void reopen() {
   testClockMs=0;wideHeld=false;native.reset();
   std::puts("Cadence flush PASS: 4 genuine changes, 3 immediate WebKit reopens");
 }
+
+static void capacity() {
+  native.reset();native.loadAdmission=true;native.copyNoShow=true;native.routeTokens=true;
+  native.submitLimit=100;nativeSessionLimit=2;wideHeld=true;lastMediaMbps=0;
+  Harness portrait(false),player(false,webKit);
+  portrait.allowEmpty=player.allowEmpty=true;
+  // Padded descriptor, portrait aperture and an extra coded row of MBs.
+  const avcfixture::Stream clip(1080,1920,51,4,4,100,1936,60,1,false);
+  const auto au=avcfixture::lengthPrefixed({clip.idr()});
+  assert(!portrait.createDecoder(cc("avc1"))&&!replyStatus(portrait));
+  assert(!portrait.startAvc(1088,1936,clip.avcc.data(),unsigned(clip.avcc.size()))&&!replyStatus(portrait));
+  portrait.messages.clear();
+  auto *s=portrait.session();
+  assert(s->config.s.width==1080&&s->config.s.height==1920);
+  assert(s->config.s.codedWidth==1088&&s->config.s.codedHeight==1936);
+  assert(pianovideo::codec::sessionMbps(s->config)==68*121*30);
+  const auto feed=[&](unsigned i){
+    assert(!portrait.submitLargeFrame(s->uuid,portrait.token(i),i,au,11,i*1000,1200000));
+    while(portrait.pending)portrait.pump();
+  };
+  for(unsigned i=1;i<=48;++i)feed(i);
+  finish(portrait);
+  assert(lastMediaMbps>68*120*1200&&lastMediaMbps<=68*121*1200);
+  const hevcfixture::Vui rate{.scale=240,.ticks=1};
+  const hevcfixture::Fixture full(8,true,3840,2160,153,0,2,&rate);
+  const auto start=[&](){
+    assert(!player.startAvc(3840,2160,full.hvcc.data(),unsigned(full.hvcc.size()),true));
+    return replyStatus(player);
+  };
+  assert(!player.createDecoder(cc("hvc1"))&&!replyStatus(player));
+  assert(start()==kDecoderUnavailable&&native.refusedLoad==1&&!player.session()->native);
+  assert(nativeLive()==1&&nativeHolder()==s&&!s->retireWanted);
+  feed(49);finish(portrait);
+  portrait.removeUuid(s->uuid);portrait.workerThread.join();
+  assert(!nativeLive()&&portrait.empties==49);
+  assert(!start()&&nativeLive()==1&&native.refusedLoad==1);
+  player.messages.clear();
+  assert(!player.submitLargeFrame(player.session()->uuid,player.token(1),1,avcfixture::lengthPrefixed({full.slice()}),11));
+  finish(player);
+  player.removeUuid(player.session()->uuid);player.workerThread.join();
+  assert(player.empties==1&&native.opens==3&&native.closes==3&&native.releases==50&&!native.loans);
+  nativeSessionLimit=1;wideHeld=false;native.reset();
+  std::puts("Cadence capacity PASS: packed portrait, busy prepare, sibling progress and immediate retry");
+}
+
+static void siblings() {
+  native.reset();native.direct=true;native.plan=0;native.submitLimit=4;
+  nativeSessionLimit=2;wideHeld=true;testClockMs=1000;
+  const auto allow=IOMemoryDescriptor::allowInOut;
+  IOMemoryDescriptor::allowInOut=true;
+  {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;}
+  Harness h(false,webKit);h.twoLive=true;
+  const hevcfixture::Fixture clip(8,true,320,240);
+  const auto au=avcfixture::lengthPrefixed({clip.slice()});
+  const auto start=[&](unsigned slot){
+    assert(!h.createDecoder(cc("hvc1"))&&!replyStatus(h));
+    auto *s=h.client->live[slot];assert(s);
+    assert(!h.startAvc(320,240,clip.hvcc.data(),unsigned(clip.hvcc.size()),true,cc("dsta"),s->uuid)&&!replyStatus(h));
+    h.messages.clear();
+    IOLockLock(s->lock);s->surfaces=new TestSurface;s->surfaceOpens=1;IOLockUnlock(s->lock);
+    return s;
+  };
+  auto *first=start(0);
+  ++h.epoch;h.joinTarget=&h.secondWorker;
+  auto *second=start(1);
+  testClockMs=2000; // sibling qualifies for idle parking
+  h.holdAck=true;
+  assert(!h.submitLargeFrame(second->uuid,h.token(1),1,au,1));
+  while(!h.images)h.pump();
+  const auto ack=h.lastImageAck;
+  const auto format=vtfixture::sampleFormatBody(clip.hvcc,false,false,cc("hvc1"),8194,240);
+  const auto wire=vtfixture::frameRequest(au,1,1,0,72,&format,3,false,second->uuid);
+  assert(h.ingress(wire.data(),unsigned(wire.size()))==kBadState);
+  ++h.epoch;
+  assert(!h.createDecoder(cc("hvc1"))&&replyStatus(h)==kDecoderUnavailable);
+  assert(nativeLive()==2&&h.session()==first&&!first->parked&&!native.closes);
+  h.drain();h.holdAck=false;assert(!h.acknowledge(ack));
+  h.secondWorker.join();
+  --h.epoch; // reuse the withdrawn UUID while the unrelated decoder is idle
+  auto *fresh=start(1);
+  assert(h.session()==first&&nativeLive()==2&&native.closes==1&&!h.client->parked[0]);
+  assert(h.acknowledge(ack)==-1);
+  assert(!h.submitLargeFrame(fresh->uuid,h.token(2),2,au,1));
+  while(h.images<2)h.pump();
+  h.removeUuid(fresh->uuid);h.secondWorker.join();
+  --h.epoch;
+  assert(!h.submitLargeFrame(first->uuid,h.token(3),3,au,1));
+  finish(h);
+  h.removeUuid(first->uuid);h.workerThread.join();
+  assert(h.images==3&&native.opens==3&&native.closes==3&&!nativeLive()&&!native.loans);
+  IOMemoryDescriptor::allowInOut=allow;
+  nativeSessionLimit=1;testClockMs=0;wideHeld=false;native.reset();
+  std::puts("Cadence siblings PASS: held ACK, busy create, UUID reuse, stale ACK and sibling images");
+}
+
+static void run() {
+  seek();reopen();capacity();siblings();
+}
 } // namespace cadence_test
