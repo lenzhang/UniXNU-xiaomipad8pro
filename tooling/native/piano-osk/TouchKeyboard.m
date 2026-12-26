@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The desktop's on-screen keyboard. The system runs it as an input method of the palette kind, which works beside the user's own
 // input method and hears whenever the focus enters or leaves a client: it rises where text can go, and types as a HID keyboard.
-// Whether there is a real keyboard, and the login window and lock screen, are erhai-osk's business.
+// Whether there is a real keyboard, and the login window and lock screen, are piano-osk's business. From onepluspad-2pro-macos
+// 99d7077f, userland/osk/TouchKeyboard.m (NOTICE).
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <InputMethodKit/InputMethodKit.h>
@@ -9,6 +10,7 @@
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <QuartzCore/QuartzCore.h>
 #include <mach/mach_time.h>
+#include "TouchFocus.h"
 #include "TouchKeys.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
@@ -16,7 +18,7 @@ static const NSTimeInterval kNextField = 0.3;
 // The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
 static const NSTimeInterval kCapsLockHold = 0.1;
 
-@interface NSEvent (ErhaiTouchKeyboard)
+@interface NSEvent (PianoTouchKeyboard)
 // Tells when a finger comes down in another process.
 + (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
 @end
@@ -201,11 +203,8 @@ static Keyboard *keyboard;
     KeyView *keys;
     BOOL shown, atTop;
 
-    __weak id focus;  // the controller of the client that has it
-    BOOL takesText;   // that client does
-    NSRect caret;     // where, empty when the client does not tell
-    BOOL locked;
-    enum { kNoChoice, kRaise, kLower } choice;  // the user's, until the focus changes
+    TouchFocus focus;  // its client is the controller
+    NSRect caret;      // where the client's text is, empty when it does not tell
 }
 
 - (instancetype)init {
@@ -233,6 +232,8 @@ static Keyboard *keyboard;
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
+    // piano-osk ends this process beside a physical keyboard: no key stays down in the applications.
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(letGo) name:NSApplicationWillTerminateNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
@@ -298,7 +299,7 @@ static Keyboard *keyboard;
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
     const NSTimeInterval held = time - since[key];
     if (kTouchKeys[key].usage == kTouchHide) {
-        choice = kLower;
+        focus.choice = TOUCH_LOWER;
         [self settleAfter:0];
         return;
     }
@@ -366,42 +367,38 @@ static Keyboard *keyboard;
 }
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
-    focus = controller;
+    touch_enter(&focus, (__bridge const void *)controller);
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->focus != controller) return;
-        // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
-        self->takesText = client.length != INT_MAX &&
-                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
+        if (self->focus.client != (__bridge const void *)controller) return;
+        const bool text = touch_takes_text(client.length == INT_MAX,
+                                           [client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
+        if (!touch_learn(&self->focus, (__bridge const void *)controller, text)) return;
         self->caret = NSZeroRect;
         [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
-        self->choice = kNoChoice;
         [self settleAfter:0];
     });
 }
 
 - (void)leave:(id)controller {
-    // The next client may enter before this one leaves.
-    if (focus != controller) return;
-    focus = nil;
-    takesText = NO;
+    if (!touch_leave(&focus, (__bridge const void *)controller)) return;
     caret = NSZeroRect;
     [self settleAfter:kNextField];
 }
 
 - (void)toggle {
-    choice = shown ? kLower : kRaise;
+    focus.choice = shown ? TOUCH_LOWER : TOUCH_RAISE;
     [self settleAfter:0];
 }
 
 - (void)lock {
-    locked = YES;
+    focus.locked = true;
     [self letGo];
     [self settleAfter:0];
 }
 
 - (void)unlock {
-    locked = NO;
+    focus.locked = false;
     [self settleAfter:0];
 }
 
@@ -411,10 +408,10 @@ static Keyboard *keyboard;
 }
 
 - (void)settleAfter:(NSTimeInterval)delay {
-    NSScreen *screen = nil;
+    NSScreen *screen = NSScreen.screens.firstObject;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-    const BOOL raise = screen && !locked && (choice == kNoChoice ? takesText : choice == kRaise);
+    const BOOL raise = screen && touch_is_up(&focus);
     if (raise) {
         NSRect place = screen.frame;
         place.size.height = touch_height((float)place.size.width, (float)place.size.height);

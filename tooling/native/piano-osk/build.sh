@@ -1,27 +1,42 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026 Leo Zhang. All rights reserved.
-# Build piano-osk-watch (configs/userland.toml unit piano-osk): thin arm64, macOS 14+, signed ad hoc as
-# com.unixnu.piano.osk.watch with piano-osk-watch.entitlements (com.apple.private.SkyLight.accessibility.ui, so the
-# floating ⌨ button survives the login window's secure-input obscuring — the piano-mic-probe pattern). AMFI runs the
-# entitled file only once its CDHash is in the trust cache (the tablet's ESP); --plain signs the same code without
-# entitlements for host runs. Prints the output path; the CDHash goes to stderr.
-#   usage: build.sh OUTDIR [--plain]
+# The on-screen keyboard (configs/userland.toml unit piano-osk): piano-osk, the task that decides which keyboard there is, and
+# PianoTouchKeyboard.app, the input method it starts. Thin arm64, macOS 14+, signed ad hoc; AMFI runs a file with one of these
+# entitlements only when its CDHash, which goes to stderr, is in the trust cache:
+#   piano-osk             com.apple.private.accessibility.visuals: Universal Access starts and stops Assistive Control for it
+#   PianoTouchKeyboard    com.apple.developer.hid.virtual.device: IOHIDUserDevice makes it a keyboard
+#   usage: build.sh OUTDIR
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
-O=${1:?usage: build.sh OUTDIR [--plain]}
-mkdir -p "$O"
-B=$O/piano-osk-watch
-xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
-  "$H/piano-osk-watch.m" -framework Foundation -framework IOKit -framework AppKit -framework ApplicationServices -o "$B.tmp"
-SIGN=(codesign --force --sign - --identifier com.unixnu.piano.osk.watch --pagesize 4096)
-if [ "${2:-}" = --plain ]; then
-  "${SIGN[@]}" "$B.tmp" 2>/dev/null
-else
-  "${SIGN[@]}" --entitlements "$H/piano-osk-watch.entitlements" "$B.tmp" 2>/dev/null
-fi
-codesign --verify --strict "$B.tmp"
-chmod 755 "$B.tmp"
-mv -f "$B.tmp" "$B"
-codesign -dvvv "$B" 2>&1 | grep -E '^(Identifier|CDHash)=' >&2 || true
-echo "$B"
+O=${1:?usage: build.sh OUTDIR}
+app=$O/PianoTouchKeyboard.app
+id=com.unixnu.inputmethod.touchkeyboard
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+link() {   # link SOURCE OUTPUT FRAMEWORK...
+  local source=$1 output=$2 framework args=()
+  shift 2
+  for framework in Carbon CoreFoundation CoreGraphics Foundation IOKit AppKit "$@"; do args+=(-framework "$framework"); done
+  xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
+    -DTOUCH_KEYBOARD_ID="\"$id\"" -DTOUCH_KEYBOARD_PRODUCT='"PianoTouchKeyboard"' \
+    -DTOUCH_KEYBOARD_APP='"/Library/Input Methods/PianoTouchKeyboard.app"' "$H/$source" "${args[@]}" -o "$output"
+}
+sign() {   # sign ENTITLEMENT IDENTIFIER TARGET
+  printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>%s</key><true/></dict></plist>\n' "$1" > "$work/rights"
+  codesign --force --sign - --identifier "$2" --pagesize 4096 --entitlements "$work/rights" "$3" 2>/dev/null
+  codesign --verify --strict "$3"
+  codesign -dvvv "$3" 2>&1 | grep -E '^(Identifier|CDHash)=' >&2
+}
+link piano-osk.m "$work/piano-osk"
+sign com.apple.private.accessibility.visuals com.unixnu.piano.osk "$work/piano-osk"
+mv -f "$work/piano-osk" "$O/piano-osk"
+link TouchKeyboard.m "$app/Contents/MacOS/PianoTouchKeyboard" InputMethodKit QuartzCore
+install -m 0644 "$H/Info.plist" "$app/Contents/Info.plist"
+for language in en zh-Hans; do
+  mkdir -p "$app/Contents/Resources/$language.lproj"
+  install -m 0644 "$H/$language.lproj/InfoPlist.strings" "$app/Contents/Resources/$language.lproj/InfoPlist.strings"
+done
+sign com.apple.developer.hid.virtual.device "$id" "$app"

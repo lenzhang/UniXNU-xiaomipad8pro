@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// When the touch keyboard is up, by what the text system tells it: plain C, so the host tests cover it. The rules are those of
+// onepluspad-2pro-macos 99d7077f, userland/osk/TouchKeyboard.m (NOTICE).
+#pragma once
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum TouchChoice { TOUCH_NO_CHOICE, TOUCH_RAISE, TOUCH_LOWER };
+
+typedef struct {
+    const void *client;       // the text client in the focus, NULL without one
+    bool takesText;           // it does
+    bool locked;              // the screen is: no input method runs there
+    enum TouchChoice choice;  // the user's, by the menu bar or the hide key, until the focus changes
+} TouchFocus;
+
+// Whether the client has a text to edit. Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to
+// select a file by its name; they ask for a window of the input method's own.
+static inline bool touch_takes_text(bool noField, bool floatingInputWindow) { return !noField && !floatingInputWindow; }
+
+static inline void touch_enter(TouchFocus *f, const void *client) { f->client = client; }
+
+// What the client that entered last has said of itself. False: another one entered meanwhile.
+static inline bool touch_learn(TouchFocus *f, const void *client, bool takesText) {
+    if (f->client != client) return false;
+    f->takesText = takesText;
+    f->choice = TOUCH_NO_CHOICE;
+    return true;
+}
+
+// False: the next client entered before this one left.
+static inline bool touch_leave(TouchFocus *f, const void *client) {
+    if (f->client != client) return false;
+    f->client = 0;
+    f->takesText = false;
+    return true;
+}
+
+static inline bool touch_is_up(const TouchFocus *f) {
+    return !f->locked && (f->choice == TOUCH_NO_CHOICE ? f->takesText : f->choice == TOUCH_RAISE);
+}
+
+#ifdef __cplusplus
+}
+#endif
