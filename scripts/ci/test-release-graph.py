@@ -72,6 +72,25 @@ class GraphTests(unittest.TestCase):
         self.assertIn('tooling/kc/test-link.py', after['selected'])
         self.assertIn('tooling/persist/test-pair.py', after['selected'])
 
+    def test_direct_include_is_a_real_build_input(self):
+        header = 'userspace/direct-metal/DirectCoalesce.inc'
+        self.write(header, '#define LEVEL 1\n')
+        self.commit()
+        old = self.plan()
+        self.write(header, '#define LEVEL 2\n')
+        self.commit()
+        new = self.plan()
+        self.assertNotEqual(old['keys']['desktop'], new['keys']['desktop'])
+        self.assertIn(header, new['changed'])
+
+    def test_newly_skipped_test_is_not_proof(self):
+        path = 'tooling/metal/test-new.py'
+        self.write(path, 'assert True\n')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests + [path], {path: 'INPUT: no local kit'}, [])
+        with self.assertRaisesRegex(ValueError, path):
+            graph.certify(plan, [{'plan': plan, 'results': dict.fromkeys(self.tests, 'pass')}])
+
     def test_dirty_stale_pins_board_and_prebuilt(self):
         old = self.plan()
         self.write('unixnu.lock', 'pin-b')
@@ -109,6 +128,16 @@ class GraphTests(unittest.TestCase):
         plan = graph.plan(self.root, self.base, self.tests, {}, [member])
         with self.assertRaisesRegex(ValueError, member):
             graph.certify(plan, [{'plan': plan, 'results': dict.fromkeys(self.tests, 'pass')}])
+
+    def test_skip_only_edit_and_untracked_header(self):
+        path = 'tooling/metal/test-client.py'
+        self.write('scripts/ci/self-tests.skip', path + ' # INPUT: needs a kit\n')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests, {path: 'INPUT: needs a kit'}, [])
+        self.assertIn(path, plan['newly_skipped'])
+        self.write('package/include/extra.h', '#define EXTRA 1\n')
+        with self.assertRaisesRegex(ValueError, 'dirty'):
+            self.plan()
 
     def test_coverage(self):
         plan = graph.plan(self.root, None, self.tests, {}, [])

@@ -28,13 +28,14 @@ GROUPS = {
     'pair': ('collection', 'desktop'),
 }
 ROOTS = ('board.toml', 'unixnu.lock', 'feeds.toml', 'configs', 'data', 'dts', 'patches',
-         'scripts', 'tooling', 'package', 'firmware', '.github/workflows', 'Makefile')
+         'scripts', 'tooling', 'package', 'firmware', '.github/workflows', 'Makefile',
+         'VERSION', 'userland', 'userspace', 'packaging', 'pins', 'third_party')
 
 
 def group(path):
     if path.endswith(('.h', '.hh', '.hpp', '.inc', '.def')):
         return 'inputs'
-    if path.startswith(('tooling/metal/', 'tooling/userland/', 'tooling/native/')):
+    if path.startswith(('tooling/metal/', 'tooling/userland/', 'tooling/native/', 'userspace/', 'userland/')):
         return 'desktop'
     if path.startswith(('tooling/persist/', 'tooling/release/', 'tooling/pool/')):
         return 'pair'
@@ -77,8 +78,9 @@ def changed_paths(root, base, head, tracked):
 def plan(root, base, tests, skips, unregistered):
     head = revision(root, 'HEAD')
     base = revision(root, base) if base else None
-    if git(root, 'diff', '--name-only', '-z', head, '--', *ROOTS):
-        raise ValueError('dirty tracked inputs, build from a clean revision')
+    if (git(root, 'diff', '--name-only', '-z', head, '--', *ROOTS)
+            or git(root, 'ls-files', '--others', '--exclude-standard', '-z', '--', *ROOTS)):
+        raise ValueError('dirty build inputs, build from a clean revision')
     board = load_manifest(root / 'board.toml')['board']
     modules = (root / 'configs/k27-native-kexts.txt').read_text().splitlines()
     files = {name: [] for name in GROUPS}
@@ -119,6 +121,18 @@ def plan(root, base, tests, skips, unregistered):
             elif path in ('package/PianoPower/tests/test_sm8750_scm.c',
                           'package/PianoA830/adreno830/tests/adreno_display_lease_host.cpp') and Path(path).name in recipe:
                 suites[path] = gpu
+    # Detect turning a previously runnable test into an exclusion, even when
+    # the only edited file was the skip list.
+    newly_skipped = set(skips).intersection(changed) - suites.keys()
+    skip_file = 'scripts/ci/self-tests.skip'
+    if base and skip_file in changed:
+        old = set()
+        if git(root, 'ls-tree', base, '--', skip_file):
+            for line in git(root, 'show', base + ':' + skip_file).decode().splitlines():
+                path, _, reason = line.partition('#')
+                if path.strip() and not reason.strip().startswith('SUITE:'):
+                    old.add(path.strip())
+        newly_skipped.update(set(skips) - suites.keys() - old)
     selected = {p for p in runnable if group(p) in affected or p.startswith('scripts/ci/')}
     # KC and recipe tests cover composed outputs as well as their own sources.
     selected.update(p for p in runnable if p.startswith(('tooling/kc/', 'tooling/k27/', 'tooling/k273/'))
@@ -129,6 +143,7 @@ def plan(root, base, tests, skips, unregistered):
             'line': 'k273', 'pins': digest((root / 'unixnu.lock').read_bytes()),
             'keys': keys, 'changed': changed, 'removed': removed, 'affected': sorted(affected),
             'selected': sorted(selected), 'excluded': skips, 'suites': suites,
+            'newly_skipped': sorted(newly_skipped),
             'unregistered': sorted(set(unregistered) - suites.keys()), 'stale': sorted(stale),
             'tiers': {'T1': 'public', 'T2': 'authorized local only', 'T3': 'unavailable'}}
 
@@ -142,7 +157,7 @@ def certify(plan, reports):
             if path in results:
                 raise ValueError(f'duplicate result for {path}')
             results[path] = status
-    problems = list(plan['stale'])
+    problems = list(plan['stale']) + plan['newly_skipped']
     problems.extend(p for p in plan['unregistered'] if p in plan['changed'])
     problems.extend(p for p in plan['selected'] if results.get(p) != 'pass')
     problems.extend(p for p in plan['removed'] if re.search(r'/(?:tests?/|test[-_]|run-.*host)', p))

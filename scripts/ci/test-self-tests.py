@@ -34,6 +34,18 @@ class ReleaseTests(unittest.TestCase):
                 self_tests.main()
         self.assertEqual(output.getvalue().count(orphan), 1)
 
+    def test_nonstandard_main_and_shell_are_audited_without_running_them(self):
+        sources = ['firmware/board/test/probe.c', 'tooling/demo/test_case.sh', 'userspace/demo/tests/example.mm']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in sources:
+                (root / name).parent.mkdir(parents=True)
+                (root / name).write_text('int main() {}')
+            with patch.object(self_tests, 'ROOT', root), patch.object(self_tests, 'tracked', return_value=sources):
+                tests, missing = self_tests.collect(None, {sources[0]: 'ARGS: needs OBJ'})
+                self.assertEqual(tests, [('member', sources[0], None)])
+                self.assertEqual(missing, sources[1:])
+
     def test_runtime_skips_do_not_count_as_pass(self):
         for line in ('SKIP test_abc firmware missing', 'OK (skipped=1)', '  SKIP: header missing', 'SKIP:'):
             with self.subTest(line=line):

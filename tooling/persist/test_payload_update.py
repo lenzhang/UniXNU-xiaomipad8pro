@@ -665,7 +665,7 @@ class TestProjectPair(unittest.TestCase):
             subprocess.run(['git', *args], cwd=tree, check=True)
 
         def run(script, *args, failure=None):
-            result = subprocess.run([sys.executable, script, *args], cwd=tree, capture_output=True, text=True)
+            result = subprocess.run([sys.executable, '-B', script, *args], cwd=tree, capture_output=True, text=True)
             if failure:
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(failure, result.stderr)
