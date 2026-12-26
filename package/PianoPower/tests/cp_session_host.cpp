@@ -155,6 +155,16 @@ static void unverifiedLadder() {
   CHECK(b.words.size() > 5 && b.s.req_ma == 4100);
   for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 4100);
   CHECK(b.s.ibat_target_ma == 8000);
+  Bench relative;
+  unverified(relative);
+  CHECK(relative.toCC());
+  CHECK(relative.s.initial_ibus_ma == 3400);
+  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 3900;};
+  relative.tick();
+  CHECK(relative.s.state == PIANO_CPS_CC);
+  relative.fault = [](Bench &r) {r.d.adc.ibus_ma = 3901;};
+  relative.tick();
+  CHECK(relative.p.exit_reason == PIANO_CPS_EXIT_BUS_HIGH);
   Bench skipped;
   unverified(skipped);
   skipped.y.pd_auth_failed = 0;
@@ -289,6 +299,8 @@ static const Exit kExit[] = {
   {"pump stopped by itself, no flag", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.switching = 0;}},
   {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
   {"cell 7 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_b_ma = 7000;}},
+  {"relative input", PIANO_CPS_EXIT_BUS_HIGH, Retry, [](Bench &b) {b.d.adc.ibus_ma = 4301;}},
+  {"absolute input", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.ibus_ma = 7000;}},
   {"bus 11 V", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 11000;}},
   {"bus above the stage", PIANO_CPS_EXIT_BUS_HIGH, Retry, [](Bench &b) {b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
   {"authentication gone", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.pd_authenticated = 0;}},
@@ -744,7 +756,45 @@ static void glue() {
   CHECK(!y.contract_valid);
 }
 
+static void contactTrip() {
+  PianoChargeConfig c{};
+  PianoChargeState s{};
+  PianoChargeInput in{};
+  PianoChargePlan p{};
+  piano_charge_init(&s);
+  in.bus_mv = 5000;
+  auto sample = [&](int a, int b, unsigned round) {
+    in.valid = PIANO_CHG_IN_BUS | PIANO_CHG_IN_CONN1 | (b ? PIANO_CHG_IN_CONN2 : 0);
+    in.t_conn1_dc = a / 100; in.t_conn2_dc = b / 100;
+    in.contact_mc[0] = a; in.contact_mc[1] = b;
+    in.contact_round = round;
+    in.contact_ms[0] = in.contact_ms[1] = in.now_ms = round * 1000;
+    piano_charge_decide(&c, &in, &s, &p);
+    if (s.contact_trip) CHECK(!p.charge && p.why_off == PIANO_CHG_OFF_FAULT);
+    return s.contact_trip;
+  };
+  CHECK(!sample(33000, 28000, 1));
+  CHECK(!sample(35000, 34000, 2)); // only the cooler contact rose fast
+  CHECK(sample(35000, 38000, 3));
+  CHECK(sample(35000, 38000, 3));
+  CHECK(sample(35000, 0, 4));
+  CHECK(sample(35000, 35000, 5));
+  CHECK(!sample(35000, 35000, 6));
+  in.board_valid = 1; in.board_mc = 51000;
+  CHECK(!sample(60000, 35000, 16));
+  in.board_mc = 50999;
+  CHECK(sample(60000, 35000, 17));
+  CHECK(sample(55000, 35000, 18));
+  CHECK(!sample(54999, 35000, 19));
+  in.board_valid = 0;
+  CHECK(sample(60000, 35000, 22));
+  CHECK(!sample(40000, 40000, 23));
+  in.board_valid = 1; in.board_mc = 53000;
+  CHECK(sample(65000, 40000, 33));
+}
+
 int main() {
+  contactTrip();
   ladder();
   unverifiedLadder();
   gates();

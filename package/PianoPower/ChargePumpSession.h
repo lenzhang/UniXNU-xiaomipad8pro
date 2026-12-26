@@ -132,7 +132,7 @@ typedef struct {
     uint64_t state_ms, next_ms, retry_ms, awake_since_ms, request_ms, stop_ms;
     uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
     uint8_t start_fails;             /* starts that never carried current (start-fail, buck, stall) this attach; 2 latch the pump */
-    uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma;
+    uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma, initial_ibus_ma;
     uint8_t buck_step;
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;
     PianoChargeCpState curve;

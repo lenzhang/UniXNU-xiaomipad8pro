@@ -441,6 +441,23 @@ class ChargeLink {
         if (kMap[i].index == PIANO_BOARD_TEMP_CHARGER && !chargerReadingCounts(v)) continue;
         x.valid |= kMap[i].bit;
         *dst[i] = milliToDeci(v.board->milli_c[kMap[i].index]);
+        if (i >= 2) {
+          const unsigned channel = kMap[i].index;
+          x.contact_round = v.board->rounds;
+          x.contact_mc[i - 2] = v.board->milli_c[channel];
+          if (v.nowMs > v.board->age_ms[channel]) x.contact_ms[i - 2] = v.nowMs - v.board->age_ms[channel];
+        }
+      }
+      // xiaomi_mca_connector_board uses the gauge pair and four raw NTCs.
+      const unsigned mask = (1u << PIANO_SKIN_QUIET) | (1u << PIANO_SKIN_CHARGER) |
+                            (1u << PIANO_SKIN_WIFI) | (1u << PIANO_SKIN_MSM);
+      if ((x.valid & PIANO_CHG_IN_GAUGES) && v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION &&
+          (v.skin->valid & mask) == mask && chargerReadingCounts(v)) {
+        const auto *mc = v.skin->milli_c;
+        const int cell = x.t_cool_dc <= 150 || x.t_cool_dc > 1000 ? x.t_cool_dc : x.t_warm_dc;
+        x.board_mc = int32_t((50000LL * cell + 131LL * mc[PIANO_SKIN_QUIET] - 9LL * mc[PIANO_SKIN_CHARGER] +
+                             89LL * mc[PIANO_SKIN_WIFI] + 232LL * mc[PIANO_SKIN_MSM]) / 1000 + 1600);
+        x.board_valid = 1;
       }
     }
     if (v.skin && v.skin->version == PIANO_SKIN_TEMPS_VERSION && v.skin->virtual_valid) {

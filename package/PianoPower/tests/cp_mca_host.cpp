@@ -272,7 +272,7 @@ struct Replay {
     driver.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE);
     driver.adc.vbus_mv = 7680;
     driver.adc.tdie_dc = 400;
-    driver.adc.ibus_ma = 5000;
+    driver.adc.ibus_ma = 3800;
     step();
     CHECK(state.state == PIANO_CPS_OPENING);
     now += 300;
@@ -466,7 +466,7 @@ void consecutiveStepDownRenewsLease() {
   Replay b;
   b.running();
   const uint64_t startAck = b.ack.atMs;
-  b.driver.adc.ibus_ma = 4600;
+  b.driver.adc.ibus_ma = 4250;
   b.temp = 150;  // 15.0 C: the stock 13-18 C row, 7232 mA (3616 mA bus) -> consecutive 700 ms step-downs
   for (unsigned i = 0; i < 14; ++i) {
     b.now += 750;

@@ -248,6 +248,10 @@ typedef struct {
     uint8_t fixed9_object;  /* position of the fixed 9 V PDO in the validated source list */
     uint32_t rp_ma;
     /* the board thermistors, 0.1 degC: the battery's (joins the pack temperatures), the charger's, the two connectors' */
+    uint32_t contact_round;
+    uint64_t contact_ms[2];
+    int32_t contact_mc[2], board_mc;
+    uint8_t board_valid;
     int32_t t_ntc_dc, t_chgr_dc, t_conn1_dc, t_conn2_dc;
     /* Validated UCSI session, distinct from source advertisements and measured draw. */
     uint32_t contract_generation, contract_link_generation, contract_mv, contract_ma;
@@ -344,6 +348,10 @@ typedef struct {
     uint32_t ramp_aicl_ma;
     uint64_t ramp_aicl_ms;
     /* Board thermistor holds require a fresh release from the sensor that tripped them. */
+    uint32_t contact_round;
+    uint64_t contact_ms[2];
+    int32_t contact_mc[2];
+    uint8_t contact_trip;
     uint8_t conn_hot, chgr_hot, ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
     int32_t ntc_last_c;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when

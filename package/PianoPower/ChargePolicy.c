@@ -97,6 +97,36 @@ static const uint32_t kRampSteps[] = {1500u, 2000u, 2500u, 3000u};
 #define KICK_MAX 3               /* per attach, wake or generation */
 #define KICK_STAGE_MS 60000u     /* the restart's write not through within this: abandoned (the enable's rules still end at 1) */
 #define KICK_OFF_MS 5000u        /* the 0 held this long before the enable's rule lifts it (one charger cycle) */
+/* X3570-3591. Replaying the same ADC round cannot establish continuity
+ * or release a trip. Each contact has its own timestamp and derivative. */
+static void contacts(const PianoChargeInput *in, PianoChargeState *s, int v1, int v2)
+{
+    const int valid[] = {v1, v2};
+    const int hot = !v1 || (v2 && in->contact_mc[1] > in->contact_mc[0]);
+    int continuous = 1, rising = 0;
+    const int fresh = in->contact_round != s->contact_round;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint64_t prev = s->contact_ms[i], now = in->contact_ms[i];
+        if (!valid[i]) s->contact_ms[i] = 0;
+        if (!valid[i] || !fresh || !prev || now <= prev) continuous = 0;
+        else if ((int)i == hot)
+            rising = (int64_t)in->contact_mc[i] - s->contact_mc[i] >= 4 * (int64_t)(now - prev);
+        if (fresh && valid[i]) {
+            s->contact_ms[i] = now;
+            s->contact_mc[i] = in->contact_mc[i];
+        }
+    }
+    s->contact_round = in->contact_round;
+    const int32_t mc = in->contact_mc[hot];
+    if (s->contact_trip) {
+        if (continuous && mc < 55000 && !rising) s->contact_trip = 0;
+    } else if (valid[hot] && (s->attached || in->typec_source || (in->valid & PIANO_CHG_IN_OWN_BUS) ||
+                             ((in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= 4000))) {
+        s->contact_trip = mc >= 65000 || (mc >= 60000 && (!in->board_valid || in->board_mc / 1000 <= 50)) ||
+                          (mc >= 35000 && rising);
+    }
+}
+
 /* The board thermistors (docs/drivers/thermal.md 12.7): only ever more conservative. */
 #define CONN_HOT_C 60            /* a connector at or above: the input at 100 mA (the detach value) */
 #define CONN_COOL_C 50           /* until both read below; also the most an Rp limit is allowed with */
@@ -693,6 +723,7 @@ static void board_check(const PianoChargeInput *in, PianoChargeState *s, PianoCh
     }
     int32_t c1 = 0, c2 = 0, ch = 0;
     const int v1 = board_c(in, PIANO_CHG_IN_CONN1, in->t_conn1_dc, &c1), v2 = board_c(in, PIANO_CHG_IN_CONN2, in->t_conn2_dc, &c2);
+    contacts(in, s, v1, v2);
     if ((v1 && c1 >= CONN_HOT_C) || (v2 && c2 >= CONN_HOT_C)) {
         if (!s->conn_hot) p->events |= PIANO_CHG_EV_CONN_HOT;
         s->conn_hot = 1;
@@ -2036,7 +2067,7 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
     const int warm_fv_unproved = c->hv_caps && s->term_hot &&
                                  (!(in->valid & PIANO_CHG_IN_FV) ||
                                   in->fv_raw != piano_charge_fv_raw(PIANO_CHG_FV_HOT));
-    p->why_off = c->pause ? PIANO_CHG_OFF_PAUSE : s->hold ? PIANO_CHG_OFF_LIMIT : s->hot ? PIANO_CHG_OFF_HOT : s->cold ? PIANO_CHG_OFF_COLD :
+    p->why_off = s->contact_trip ? PIANO_CHG_OFF_FAULT : c->pause ? PIANO_CHG_OFF_PAUSE : s->hold ? PIANO_CHG_OFF_LIMIT : s->hot ? PIANO_CHG_OFF_HOT : s->cold ? PIANO_CHG_OFF_COLD :
                  (s->fv_hold || warm_fv_unproved) ? PIANO_CHG_OFF_WARM_FV :
                  c->admin_stop ? PIANO_CHG_OFF_ADMIN : in->faults ? PIANO_CHG_OFF_FAULT :
                  stale_soc_stop(c, in, s) ? PIANO_CHG_OFF_STALE :
@@ -2994,7 +3025,7 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->health_hold = (uint8_t)(s->hold || (limit_on(c) && soc_valid(in) && in->soc_max_pct >= (int32_t)c->stop_pct));
     const uint32_t cp_safety = PIANO_CHG_SAFE_LPD_DRY | PIANO_CHG_SAFE_DTPT;
     y->safety_stop = (uint8_t)(in->faults || c->admin_stop || c->pause || !c->writes || s->fw_block || s->hot || s->cold ||
-                             s->chgr_hot || s->conn_hot || s->fv_hold || stale_soc_stop(c, in, s) ||
+                             s->contact_trip || s->chgr_hot || s->conn_hot || s->fv_hold || stale_soc_stop(c, in, s) ||
                              (in->safety & cp_safety) != cp_safety || !(in->valid & PIANO_CHG_IN_ENABLE) || in->enable != 1);
     if (limit_on(c)) y->soc_entry_max = (uint8_t)(c->stop_pct > 3 ? c->stop_pct - 3 : 0);
     if (limit_on(c) && !y->soc_entry_max) y->health_hold = 1;

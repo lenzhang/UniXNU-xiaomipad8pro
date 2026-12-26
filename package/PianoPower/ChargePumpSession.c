@@ -410,6 +410,15 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (s->active_attach != y->attach_seq || s->active_service != y->service_generation)
         return PIANO_CPS_EXIT_DETACH;
     if (y->sleep_pending || !y->awake) return PIANO_CPS_EXIT_SLEEP;
+    /* X4361-4370. Independent of the live target and of the programmable trip. */
+    if (d->switching && adc_has(d, PIANO_CP_ADC_IBUS)) {
+        if (d->adc.ibus_ma >= (int32_t)PIANO_CP_BUSOCP_MAX_MA) {
+            *faults = PIANO_CP_FAULT_HW;
+            return PIANO_CPS_EXIT_BUS_HIGH;
+        }
+        if (s->initial_ibus_ma && d->adc.ibus_ma > (int32_t)s->initial_ibus_ma + 500 &&
+            !d->lost && !d->faults) return PIANO_CPS_EXIT_BUS_HIGH;
+    }
     /* G3: a reverse-VBUS source loan stands the pump down cleanly (a loan is not a fault; it must never strike
      * towards the latch or delay the charging restore). A genuine hardware fault in the same decision is still
      * evaluated first (weekly review 2026-12-02 #1): the driver faults are consumed through takeFaults() either
@@ -752,7 +761,8 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             const uint32_t budget = source_ibus_budget(sys, drv, piano_cp_start_mv(sys->vbat_max_mv));
             const uint32_t reserve = 500u + SOURCE_HEADROOM_MA;
             s->busocp_set = 0;
-            busocp(&x, umin(PIANO_CPS_STAGE_IBUS_MA, budget > reserve ? budget - reserve : 0));
+            s->initial_ibus_ma = umin(PIANO_CPS_STAGE_IBUS_MA, budget > reserve ? budget - reserve : 0);
+            busocp(&x, s->initial_ibus_ma);
             s->sessions++;
             p->events |= PIANO_CPS_EV_START;
         }
