@@ -50,6 +50,7 @@ inline void merge_packed_actions(RenderPass& pass)
     if ((!pass.depth || pass.depth->format != packed) && (!pass.stencil || pass.stencil->format != packed))
         return;
     if (pass.stencil && pass.stencil->format != packed) return;
+    const uint8_t aspects = (pass.depth ? 1 : 0) | (pass.stencil ? 2 : 0);
     const auto z = pass.depth ? unsigned(pass.depth->store) : 0u;
     const auto s = pass.stencil ? unsigned(pass.stencil->store) : 0u;
     if (!pass.depth) {
@@ -71,6 +72,7 @@ inline void merge_packed_actions(RenderPass& pass)
         }
     }
     auto& depth = *pass.depth;
+    depth.packed_aspects = aspects;
     depth.store = S(z | s);
     depth.store_mask = (z & 1) | ((s & 1) << 1);
     depth.resolve_mask = ((z & 2) >> 1) | (s & 2);
@@ -79,14 +81,27 @@ inline void merge_packed_actions(RenderPass& pass)
         const auto& other = pass.stencil->resolve;
         const auto& first = depth.resolve;
         if (!other.storage.buffer) throw std::invalid_argument("missing packed stencil resolve destination");
-        if (first.storage.buffer.gpu_address() != other.storage.buffer.gpu_address() ||
-            first.storage.offset != other.storage.offset || first.layer_stride != other.layer_stride ||
-            first.row_pitch != other.row_pitch) {
+        // Only collapse identical destination views. Equal addresses alone
+        // don't establish the same extent or retain both owners. Otherwise
+        // stage_packed publishes each aspect through its own bounded view.
+        if (first != other) {
             depth.resolve_mask = 1;
             depth.stencil_resolve = other;
         }
     }
     pass.stencil.reset();
+}
+
+// Packing the two slots into one RB target must not enable a test for the
+// missing slot. Apply this to the draw snapshot so LRZ and the ROP agree.
+inline void mask_packed_tests(rop::DepthStencilState& state, uint8_t aspects)
+{
+    if (!(aspects & 1)) {
+        state.depth_write_enabled = false;
+        state.depth_compare_function = rop::CompareFunction::Always;
+    }
+    if (!(aspects & 2))
+        state.has_front_face_stencil = state.has_back_face_stencil = false;
 }
 
 } // namespace piano::a830::render
