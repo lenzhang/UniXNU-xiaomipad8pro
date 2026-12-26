@@ -1698,6 +1698,15 @@ int main()
     CHECK(r.ask(true, kPowerSave, 8).error == 0);
   }
 
+  // Native managed profiles carry no Personal credential. Never translate these to open.
+  for (uint32_t upper : {0x04u, 0x800u}) {
+    Rig r;
+    r.wpaFlags = upper;
+    const Answer a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(!a.error && a.associationProfile && !a.associationProfileData.psk_len &&
+          a.associationProfileData.security == (upper == 4 ? 3 : 4));
+  }
+
   // ---- SET 20: both wire layouts become a level-7 profile; malformed requests are refused with a reason
   {
     Rig r;
