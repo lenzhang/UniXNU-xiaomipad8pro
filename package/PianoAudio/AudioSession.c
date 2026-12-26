@@ -771,11 +771,63 @@ static void go_off(AudioSession *s, uint32_t now)
     begin(s, PhEnd, now);
 }
 
+/* The boot levels are over before the first request. Keep the same stock,
+ * known-set and explicit alternate-preset policy as level 5. */
+int audio_calibration_preset(AudioCalibration *c, const uint8_t *data, uint32_t bytes)
+{
+    const int r = audio_preset_check(data, bytes, c->preset_any, 0, &c->stock);
+    if (r == AudioPresetOk) {
+        c->files.preset = data;
+        c->files.preset_bytes = bytes;
+    }
+    return r;
+}
+
+void audio_calibration_attach(AudioCalibration *c, AudioAmps *amps)
+{
+    if (!(c->pending & AudioPresetFile) || amps->started || amps->configured || amps->preset_data || !amps->io.bus) return;
+    amps->preset_data = c->files.preset;
+    amps->preset_bytes = c->files.preset_bytes;
+    amps->preset = AudioPresetOk;
+    amps->preset_fsm = FsmOk;
+    amps->stock = c->stock;
+    /* No reset or bus access here. The live owner's ordinary one-slot
+     * recovery verifies each chip and excludes all latched electrical faults. */
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) amps->next_ms[s] = amps->now_ms;
+    c->pending &= ~AudioPresetFile;
+}
+
+void audio_calibration_tick(AudioCalibration *c, uint32_t now, uint32_t epoch, int input, int paused)
+{
+    const unsigned was_paused = __atomic_load_n(&c->paused, __ATOMIC_RELAXED);
+    if (was_paused != (unsigned)paused) __atomic_store_n(&c->paused, (unsigned)paused, __ATOMIC_RELEASE);
+    if (paused) return;
+    const unsigned state = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+    if (state == AudioReading) return;
+    const int fresh = was_paused || epoch != c->epoch || (input && !c->input);
+    c->epoch = epoch;
+    c->input = input;
+    if (state == AudioDelivered) {
+        c->pending |= c->delivered;
+        c->missing &= ~c->delivered;
+        if (c->delivered) c->delay_ms = AUDIO_AMPS_AGAIN_MS;
+        __atomic_store_n(&c->state, AudioWaiting, __ATOMIC_RELEASE);
+    }
+    if (!c->missing || (!fresh && now - c->tried_at < c->delay_ms)) return;
+    c->tried_at = now;
+    c->delay_ms = c->delay_ms ? c->delay_ms * 2 : AUDIO_AMPS_AGAIN_MS;
+    if (c->delay_ms > AUDIO_AMPS_AGAIN_MAX_MS) c->delay_ms = AUDIO_AMPS_AGAIN_MAX_MS;
+    c->delivered = 0;
+    __atomic_store_n(&c->state, AudioReading, __ATOMIC_RELEASE);
+    c->wake();
+}
+
 void audio_session_init(AudioSession *s, const AudioSessionConfig *c, const AudioSessionOps *ops, AudioDspGuard *guard)
 {
     zero(s, sizeof *s);
     s->cfg = *c;
     s->ops = *ops;
+    if (ops->late) ops->late->preset_any = c->preset_any;
     s->guard = guard;
     if (s->cfg.level < 4) s->cfg.level = 4;
     if (s->cfg.level > 7) s->cfg.level = 7;
