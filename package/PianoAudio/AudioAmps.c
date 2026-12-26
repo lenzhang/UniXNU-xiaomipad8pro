@@ -32,7 +32,12 @@ int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
     g->losses++;
     g->lost_ms = g->now_ms;
     g->lost_slot = (int)slot;
-    if (fault) g->fault |= bit;
+    if (fault) {
+        g->fault |= bit;
+        const uint16_t bits = g->differs[slot];
+        g->fault_value = (uint16_t)((g->fault_value & ~bits) | (g->status[slot].status & bits));
+        g->fault_bits |= bits;
+    }
     if (g->tries[slot] && (g->configured & bit) && g->now_ms - g->up_ms[slot] >= AUDIO_AMPS_STEADY_MS) g->tries[slot] = 0;
     uint32_t wait = 0;
     if (g->tries[slot]) {
@@ -106,6 +111,7 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
         g->configured |= 1u << slot;
         g->up_ms[slot] = g->now_ms;
         g->recoveries++;
+        for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->next_ms[s] = g->now_ms;   /* the bus is alive: the other lost ones at once */
     } else {
         (void)reset_line(g, slot, 0);
         g->status[slot].ok = 0;
@@ -506,7 +512,14 @@ unsigned audio_amps_check(AudioAmps *g, unsigned *electrical)
 {
     if (electrical) *electrical = 0;
     if (!g->started) return 0;
-    const unsigned bad = fs19xx_group_check(g->status, g->have_first ? g->first : 0, g->started, electrical);
+    unsigned bad = fs19xx_group_check(g->status, g->have_first ? g->first : 0, g->started, g->differs), fault = 0;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (!(g->started >> s & 1u)) continue;
+        if (g->fault_bits && !((g->status[s].status ^ g->fault_value) & g->fault_bits)) g->differs[s] |= g->fault_bits;
+        if (g->differs[s]) fault |= 1u << s;
+    }
+    bad |= fault;
+    if (electrical) *electrical = fault;
     if (!bad && !g->have_first) {
         for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->first[s] = g->status[s];
         g->have_first = 1;

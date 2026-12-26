@@ -59,6 +59,9 @@ typedef struct {
     int probe[AUDIO_AMPS], find[AUDIO_AMPS], config[AUDIO_AMPS];   /* each amplifier's last result (Fs19xx*, Fsm*) */
     unsigned present, configured, started;  /* bit per slot; includes partially started slots until a stepped transition settles */
     unsigned fault;                         /* held in reset for the boot: an electrical fault */
+    uint16_t differs[AUDIO_AMPS];           /* the last check: STATUS bits in which each differed (not the clock's) */
+    uint16_t fault_bits, fault_value;       /* the STATUS bits of the boot's electrical faults and what they showed: another amplifier
+                                             * that shows the same from its start has the same fault, whatever the group agrees on */
     unsigned boot;                          /* the slots level 5 configured and read back powered down */
     int released;                                                    /* the reset lines were driven high */
     int preset, preset_fsm, stock;                                   /* the preset's verdict (AudioPreset*), fsm_check's, stock 1/0 */

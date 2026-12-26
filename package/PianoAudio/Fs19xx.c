@@ -582,7 +582,7 @@ int fs19xx_status_running(const Fs19xxStatus *s)
 
 int fs19xx_status_down(const Fs19xxStatus *s) {return s->ok && (s->pwrctrl & FS19XX_PWRCTRL_PWDN);}
 
-unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, unsigned *electrical)
+unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, uint16_t *electrical)
 {
     /* The reference: what more than half of them show. One amplifier that differs is flagged, whichever slot it sits in, and not the
      * others against it. */
@@ -601,7 +601,6 @@ unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, 
         if (2u * same > answered) ref = &now[i];
     }
     if (!ref && !first) ref = lowest;
-    unsigned fault = 0;
     for (unsigned i = 0; i < 32; ++i) {
         if (!(slots >> i & 1u)) continue;
         const Fs19xxStatus *s = &now[i];
@@ -610,9 +609,8 @@ unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, 
         if (s->ok && first && first[i].ok) differs |= s->status ^ first[i].status;
         differs &= FS19XX_STATUS_BITS;
         if (!fs19xx_status_running(s) || (s->volctrl >> 8) > FS19XX_GAIN_HARD_LIMIT || differs) bad |= 1u << i;
-        if (differs & ~FS19XX_STATUS_CLOCKS) fault |= 1u << i;
+        if (electrical) electrical[i] = (uint16_t)(differs & ~FS19XX_STATUS_CLOCKS);
     }
-    if (electrical) *electrical = fault;
     return bad;
 }
 

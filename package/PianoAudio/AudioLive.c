@@ -1024,6 +1024,7 @@ static int amp_recover_tick(AudioLive *l, int starting)
     if (slot < 0) return 0;
     (void)audio_amps_recover(l->amps, (unsigned)slot);
     amp_note(l);
+    l->amp_tried = 1;
     return 1;
 }
 
@@ -2017,9 +2018,13 @@ static void spk_tick(AudioLive *l, uint32_t now)
             active = spk_active(l, now, &silent);
         }
         if (!active && !probe) return;
-        /* The lost amplifiers first, so that the path starts on all that answer. With none there is nothing to play on: the sound flag
-         * stays, and amp_recover_tick goes on trying. */
-        if ((active || l->probe_amps) && (amp_recover_tick(l, 1) || !amps_usable(l))) return;
+        /* The lost amplifiers first (once per start of the device before the slow timer says so), so that the path starts on all that
+         * answer. With none there is nothing to play on: the sound flag stays, and amp_recover_tick goes on trying. */
+        if (active || l->probe_amps) {
+            if (amp_recover_tick(l, l->amp_epoch_tried != l->ledger_epoch)) return;
+            l->amp_epoch_tried = l->ledger_epoch;
+            if (!amps_usable(l)) return;
+        }
         if (!hold_gate(l, "speaker")) return;   /* duplex-hold1: the held clocks first (the sound flag stays for the next tick) */
         if (playback) store(&l->sh->sound, 0);
         if (probe && active) probe_end(l, "ended: real sound took over");
@@ -2768,6 +2773,7 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
     l->ports = s->ports;
     l->amps = (AudioAmps *)&s->amps;
     l->amp_seen = l->amps->configured;
+    l->amp_epoch_tried = UINT32_MAX;
     l->sh = sh;
     __atomic_store_n(&sh->amp_gain_requested, l->cfg.gain, __ATOMIC_RELEASE);
     store(&sh->input_fault, !l->cfg.mic);
@@ -2966,7 +2972,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
             l->cfg.idle_ms, l->ports->name);
     }
     l->now = l->amps->now_ms = now_ms;
-    l->amp_bus_used = 0;
+    l->amp_bus_used = l->amp_tried = 0;
     const int old_spk_state = l->spk_state, old_mic_state = l->mic_state;
     const uint32_t epoch = __atomic_load_n(&l->sh->epoch,__ATOMIC_ACQUIRE);
     const uint32_t out = (uint32_t)load(&l->sh->want_out);
@@ -3017,7 +3023,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
         hold_retry = hold_tick(l, now_ms);
     }
     if (!l->sleep_failed) amp_tick(l);
-    (void)amp_recover_tick(l, 0);
+    if (!l->amp_tried) (void)amp_recover_tick(l, 0);
     if (!l->probing && !l->probe_only) {
         uint32_t reserved = PROBE_RESERVED;
         __atomic_compare_exchange_n(&l->sh->spk_probe, &reserved, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -3035,7 +3041,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
      * it once as soon as that teardown stops owning the graph. */
     if (!l->sleeping && !l->aborting &&
         ((old_spk_state != LiveDown && l->spk_state == LiveDown) ||
-         (old_mic_state != LiveDown && l->mic_state == LiveDown && mic_wanted(l->sh)) || hold_retry))
+         (old_mic_state != LiveDown && l->mic_state == LiveDown && mic_wanted(l->sh)) || hold_retry || l->amp_tried))
         return 1;
     return live_delay(l);
 }

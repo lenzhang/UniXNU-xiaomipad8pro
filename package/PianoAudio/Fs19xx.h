@@ -223,9 +223,9 @@ int fs19xx_status_running(const Fs19xxStatus *s);
 int fs19xx_status_down(const Fs19xxStatus *s);
 /* The amplifiers of `slots` that look wrong while playing (bit per amplifier): a read failed, one is not running, its STATUS differs from
  * the value most of them show, or from its own first reading of this stream (first: null on that first reading, which without a
- * majority is compared with the lowest slot's). *electrical (may be null): those of them whose STATUS differs in a bit other than the
- * clock's. */
-unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, unsigned *electrical);
+ * majority is compared with the lowest slot's). electrical (may be null, else an entry per slot up to the highest asked for): the
+ * bits in which each one's STATUS differs, without the clock's. */
+unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, uint16_t *electrical);
 /* STATUS as names ("PLLS CLKS ..."), at most size bytes with the terminator. */
 void fs19xx_status_names(uint16_t status, char *out, unsigned size);
 

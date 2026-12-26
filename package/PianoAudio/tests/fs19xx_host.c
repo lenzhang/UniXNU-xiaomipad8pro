@@ -417,13 +417,13 @@ static void testStartStop(void)
     for (int i = 0; i < 4; ++i) fs19xx_read_status(&amps[i], &st[i]);
     CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0);
     st[2].status ^= 0x0004;   // OTPDS changed on bottom left
-    unsigned electrical = 0;
-    CHECK(fs19xx_group_check(st, first, 0xf, &electrical) == 0x4 && electrical == 0x4);
-    CHECK(fs19xx_group_check(st, first, 0xb, &electrical) == 0 && !electrical);   // only the slots asked for
+    uint16_t electrical[4];
+    CHECK(fs19xx_group_check(st, first, 0xf, electrical) == 0x4 && electrical[2] == 0x4 && !electrical[0]);
+    CHECK(fs19xx_group_check(st, first, 0xb, electrical) == 0);   // only the slots asked for
     st[2].status ^= 0x0004;
     st[0].status ^= 0x0002;   // the PLL's flag on the first slot: that one alone is flagged, and it is no electrical fault
-    CHECK(fs19xx_group_check(st, 0, 0xf, &electrical) == 0x1 && !electrical);
-    CHECK(fs19xx_group_check(st, first, 0xf, &electrical) == 0x1 && !electrical);
+    CHECK(fs19xx_group_check(st, 0, 0xf, electrical) == 0x1 && !electrical[0]);
+    CHECK(fs19xx_group_check(st, first, 0xf, electrical) == 0x1 && !electrical[0]);
     st[0].status ^= 0x0002;
     st[3].digstat = 0;        // bottom right's DAC stopped
     CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0x8);
