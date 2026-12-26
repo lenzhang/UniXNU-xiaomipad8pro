@@ -969,7 +969,6 @@ void defaultOff()
   const auto before = decoders();
   for (const char *args : {"", "piano-video-enc=0 piano-video-vt-enc=1",
                            "piano-video-enc=1 piano-video-vt-enc=0", "piano-video-enc=1",
-                           "piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=1",
                            "piano-video-enc=1 piano-video-enc=0 piano-video-vt-enc=1",
                            "piano-video-enc=1 piano-video-enc-vt=1",
                            "piano-video-enc-hevc=1",
@@ -996,8 +995,7 @@ void defaultOff()
   for (const char *args : {Enabled, "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=0",
                           "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc",
                           "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=01",
-                          "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1 piano-video-enc-hevc=0",
-                          "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1 piano-video-enc-hevc=1"}) {
+                          "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1 piano-video-enc-hevc=0"}) {
     iris.args = args;
     Harness h;
     assert(inventory(h, 1) == avcInventory);
@@ -1005,6 +1003,13 @@ void defaultOff()
     assert(!h.send(h.createRequest(cc("hvc1"), vtencode::HevcHostID)));
     h.expect(cc("+enc"), vtencode::Unsupported);
     assert(!iris.reserves && !iris.prepares && !iris.polls);
+  }
+  {
+    iris.args = "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1 "
+                "piano-video-enc=1 piano-video-vt-enc=1 piano-video-enc-hevc=1";
+    Harness merged;
+    inventory(merged, 2);
+    assert(!iris.reserves && !iris.prepares);
   }
   iris.args = Enabled;
   Harness h;

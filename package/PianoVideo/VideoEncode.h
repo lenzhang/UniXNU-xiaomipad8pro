@@ -78,7 +78,7 @@ constexpr bool planarInputFits(const InputPlane (&planes)[3], uint32_t width, ui
   return true;
 }
 
-// Require one explicit enable token on the merged boot line. Bare or conflicting keys leave E1 off.
+// The installed profile and an override can both enable a lane. Conflicting or malformed settings leave it off.
 template <unsigned N> inline bool bootEnabled(const char *args, const char (&key)[N])
 {
   constexpr int keyLength = N - 1;
@@ -90,7 +90,7 @@ template <unsigned N> inline bool bootEnabled(const char *args, const char (&key
     const auto length = end - args;
     if (length >= keyLength && __builtin_memcmp(args, key, keyLength) == 0 &&
         (length == keyLength || args[keyLength] == '=')) {
-      if (enabled || length != keyLength + 2 || args[keyLength + 1] != '1') return false;
+      if (length != keyLength + 2 || args[keyLength + 1] != '1') return false;
       enabled = true;
     }
     args = end;

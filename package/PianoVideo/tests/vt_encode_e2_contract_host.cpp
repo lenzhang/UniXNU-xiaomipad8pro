@@ -1323,7 +1323,6 @@ void publicationAndProperties() {
                           "piano-video-enc=1", "piano-video-enc=1 piano-video-vt-enc",
                           "piano-video-enc=1 piano-video-vt-enc=10", "piano-video-enc=1 xpiano-video-vt-enc=1",
                           "piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=0",
-                          "piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=1",
                           "piano-video-enc=1 piano-video-enc=0 piano-video-vt-enc=1"}) {
     Resident core(args);
     Encoder e(core);
@@ -1333,6 +1332,9 @@ void publicationAndProperties() {
            !core.gNativeState.serial && !core.layout.used && core.arena.empty());
   }
   assert(enc::bootEnabled("piano-video-enc=1") && !enc::bootEnabled(kVtOptIn.data()));
+  Resident merged("piano-video-enc=1 piano-video-vt-enc=1 piano-video-vt-enc=1");
+  Encoder mergedEncoder(merged);
+  checkInventory(mergedEncoder, true);
   Resident unavailable(kOptIn, false);
   Encoder unavailableEncoder(unavailable);
   checkInventory(unavailableEncoder, false);

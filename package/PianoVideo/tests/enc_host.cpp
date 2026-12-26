@@ -86,7 +86,7 @@ static void bootGateTests()
   CHECK(!bootEnabled("xpiano-video-enc=1 piano-video-enc-delay=1"));
   CHECK(!bootEnabled("piano-video-enc=0 piano-video-enc=1"));
   CHECK(!bootEnabled("piano-video-enc=1 piano-video-enc=0"));
-  CHECK(!bootEnabled("piano-video-enc=1 piano-video-enc=1"));
+  CHECK(bootEnabled("piano-video-enc=1 piano-video-enc=1"));
 }
 
 static void geometryTests()

@@ -25,9 +25,9 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
                                     safe back to polled fences)
   piano-usb-irq=1                   historical pin for kernels with an opt-in gadget SPI 133 route.
                                     The current route attaches automatically and has watchdog recovery.
-  piano-video-enc=1                 the VT encoder opt-in chain - strict tokens, =1 only, duplicates
-  piano-video-vt-enc=1                refused, order enforced (VideoEncode.h:22-47, PianoVideo.cpp:187-
-  piano-video-enc-hevc=1              190). machdep.piano_video_enc_10bit defaults to 1 and advertises
+  piano-video-enc=1                 the VT encoder opt-in chain accepts repeated =1 tokens.
+  piano-video-vt-enc=1                Conflicting values disable the lane (VideoEncode.h:81-107,
+  piano-video-enc-hevc=1              PianoVideo.cpp:149-152). machdep.piano_video_enc_10bit defaults to 1 and advertises
                                     explicit Main10. Unspecified profiles use 8-bit Main. Main10
                                     firmware qualification is pending. E1 is suppressed with vt-enc=1.
   piano-policy-powerkey-action=1    short power-key press = display sleep, not system sleep
