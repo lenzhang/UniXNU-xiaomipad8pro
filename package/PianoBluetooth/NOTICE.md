@@ -35,3 +35,16 @@ Copyright (c) 2026, Leo Zhang. All rights reserved. The original
   `PianoBluetooth.cpp` and `BtBringup.h` use Piano's worker, interrupt,
   cold power-off and tty session. Both sends return before teardown.
   No retained-power behavior or board data is imported.
+
+### Stock jobs and H4
+
+Protocol reference for PianoBluetooth/StockH4.h, HciH4.h, PianoBluetooth.cpp
+and tests/stock_h4_host.cpp, independently implemented for Piano
+
+* yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+  drivers/soc/bluetooth/ErhaiBtHciShim.h and Sm8750Bluetooth.cpp
+  (BSD-2-Clause-Patent). ErhaiBtHciShim.h credits Copyright (c) 2026
+  breezeczz and yzddmr6. Origin: breezeczz/UniXNU-caihong
+  53670d214535f8a69907c4aef3f140197b7024f6, package/PadBluetoothHciShim.inc.
+  Piano uses its own tty, cold shutdown, scan credit tracking, codec evidence
+  and host tests. No donor source or test body is included.
