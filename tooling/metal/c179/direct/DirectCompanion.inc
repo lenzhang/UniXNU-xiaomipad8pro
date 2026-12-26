@@ -431,6 +431,8 @@ static NAMDirectTexture* directKernelTexture(NAMDirectEncoder* encoder, NAMDirec
 // Publishes what the ended encoder wrote into companions.
 static void directFinishConversions(NAMDirectEncoder* encoder)
 {
+    if (encoder->_conversions.empty())
+        return;
     auto conversions = std::exchange(encoder->_conversions, {});
     try {
         for (const auto& item : conversions)
