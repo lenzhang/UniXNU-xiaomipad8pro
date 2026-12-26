@@ -78,7 +78,10 @@ static inline constexpr NativeAdrenoRanges NativeAdrenoRangeBit(uint32_t range)
 /* Monotonic fault and suspend counters of ONE connection, for Turnip's device_check_status and device_get_suspend_count (GetStatus).
  * Turnip compares the fault count with the value it saw last: a change means its context is lost (vk_device_set_lost). Counts are
  * per connection. A page fault charges its address window. Hang replay pauses the connection owning the stalled job.
- * Device loss blocks all connections until recovery succeeds. A new connection starts with zero counts and an open status. */
+ * Device loss blocks all connections until recovery succeeds. A new connection starts with zero counts and an open status.
+ * A connection whose jobs hang the GPU twice within NativeAdrenoHangWindowUs takes no more work, whatever recovers later: the recovery
+ * after its next hang would be the third in that time, which is final for every process (A830RecoveryConfig). */
+static constexpr uint64_t NativeAdrenoHangWindowUs=60000000;
 struct NativeAdrenoStatusCounts {
     uint64_t faults;
     uint64_t suspends;
@@ -87,6 +90,8 @@ class NativeAdrenoStatus final {
     enum State : uint8_t {Open, RecoveryPending, Lost};
     uint64_t faults_=0,suspends_=0;
     State state_=Open;
+    uint64_t hang_us_=0;    /* the recovery owner's alone */
+    bool barred_=false;
 public:
     void noteFault() {__atomic_fetch_add(&faults_,1,__ATOMIC_RELAXED);}
     void pauseForRecovery() {
@@ -96,7 +101,17 @@ public:
     /* The recovery owner calls this for a live connection after resolving the old jobs. */
     void revive() {__atomic_store_n(&state_,Open,__ATOMIC_RELEASE);}
     void loseContext() {__atomic_store_n(&state_,Lost,__ATOMIC_RELEASE);noteFault();}
-    bool contextLost() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Lost;}
+    /* One of its jobs hung the GPU. True: it takes no more work, and its jobs in flight are to be cancelled. */
+    bool noteHang(uint64_t now_us)
+    {
+        if(hang_us_ && now_us-hang_us_<NativeAdrenoHangWindowUs)__atomic_store_n(&barred_,true,__ATOMIC_RELEASE);
+        hang_us_=now_us;
+        return __atomic_load_n(&barred_,__ATOMIC_RELAXED);
+    }
+    bool contextLost() const
+    {
+        return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==Lost || __atomic_load_n(&barred_,__ATOMIC_ACQUIRE);
+    }
     bool recoveryPending() const {return __atomic_load_n(&state_,__ATOMIC_ACQUIRE)==RecoveryPending;}
     void noteSuspend() {__atomic_fetch_add(&suspends_,1,__ATOMIC_RELAXED);}
     uint64_t faults() const {return __atomic_load_n(&faults_,__ATOMIC_RELAXED);}

@@ -231,6 +231,8 @@ static uint32_t opPlanW(void *,uint8_t cause,uint32_t *restart)
     *restart=p.restart;
     gShell.plan=p;++gShell.plans;
     gShell.charge(blame,p.culprit_fence?p.culprit_range:UINT32_MAX);
+    if(p.culprit_fence && p.culprit_context!=KernelContext && p.culprit_range!=WS &&
+       gShell.status[p.culprit_range].noteHang(gEnv.now/1000))W->submit.cancelContext(p.culprit_context);
     if(p.mode==NativeAdrenoSubmitPlanFailAll && !gShell.lost)return A830RecoveryPlanUnavailable;
     if(!gShell.lost && p.culprit_fence) {
         if(p.culprit_context==KernelContext)gShell.kernel.pauseForRecovery();
@@ -349,12 +351,12 @@ static void boot(bool replay=true,uint32_t watchdogMs=A830InstalledWatchdogMs,Re
     adreno830_recovery_set_replay(1);
 }
 /* One job of range r: n IBs of 256 bytes at BufferIova + 256 * k. */
-static uint32_t submitJob(uint32_t range,uint32_t n=1,IOReturn want=kIOReturnSuccess)
+static uint32_t submitJob(uint32_t range,uint32_t n=1,IOReturn want=kIOReturnSuccess,uint32_t queue=0)
 {
     NativeAdrenoSubmitBuffer buffers[NativeAdrenoSubmitMaxBuffers];
     for(uint32_t i=0;i<n;++i)buffers[i]={W->handle,BufferIova+256u*(i%32),256};
     uint32_t fence=0;
-    CHECK(W->submit.submit(buffers,n,queueOf(range),&fence,nullptr,contextOf(range),
+    CHECK(W->submit.submit(buffers,n,queueOf(range)+queue,&fence,nullptr,contextOf(range),
                            range==WS?NativeAdrenoRingSourceRender:NativeAdrenoRingSourceExternal,
 #ifdef ADRENO830_MACOS
                            nullptr,
@@ -776,15 +778,17 @@ static void testRepeatedCulprit()
     CHECK(gShell.open("PianoGpuHog")==NativeAdrenoReturnNotPermitted && gShell.open("PianoGpuBench")==kIOReturnSuccess &&
           gShell.open(kRenderServer)==kIOReturnSuccess);
     CHECK(gRecovery.stats().replayRecoveries==2 && gRecovery.stats().jobsReplayed==4);
-    /* Three within 60 s: the third is final, nothing restarts, every connection is faulted (the device is lost). */
+    /* Three within 60 s, each of another connection: the third is final, nothing restarts, every connection is faulted (the device is
+     * lost). */
     boot();
     for(unsigned round=1;round<=3;++round) {
-        const uint32_t hog=submitJob(HOG),ws=submitJob(WS);
+        const uint32_t culprit=round==1?HOG:round==2?BENCH:HOG+1;
+        const uint32_t hog=submitJob(culprit),ws=submitJob(WS);
         complete(hog-1,0);
         gOps.calls.clear();
         const IOReturn r=gRecovery.recover(A830FaultWatchdog,round);
         if(round<3) {
-            CHECK(r==kIOReturnSuccess && gShell.faults(WS)==0 && gShell.faults(HOG)==round);
+            CHECK(r==kIOReturnSuccess && gShell.faults(WS)==0 && gShell.faults(culprit)==1);
             complete(ws,0);CHECK(W->submit.waitAll(&ringclock,1000)==kIOReturnSuccess);
             gEnv.now+=10ull*1000000000;
         } else {
@@ -794,6 +798,48 @@ static void testRepeatedCulprit()
             CHECK(gShell.lost && gShell.faults(WS)==1 && gShell.open("PianoGpuBench")==NativeAdrenoReturnNotResponding);
         }
     }
+}
+
+/* The third recovery within 60 s is final for every process. A connection whose jobs hang twice within that time takes no more work, so
+ * its third hang never comes: the others keep the GPU. Hangs further apart, and the render server's, do not count. */
+static void testRepeatedCulpritRefused()
+{
+    adreno830_ext_inflight=6;
+    boot();
+    for(unsigned round=1;round<=2;++round) {
+        const uint32_t hog=submitJob(HOG),behind=submitJob(HOG,1,kIOReturnSuccess,round-1),frame=submitJob(WS),job=submitJob(BENCH);
+        complete(hog-1,0);
+        CHECK(gRecovery.recover(A830FaultWatchdog,round)==kIOReturnSuccess);
+        CHECK(gShell.status[HOG].contextLost()==(round==2) && !gShell.status[HOG].recoveryPending());
+        complete(job,wptr());
+        CHECK(W->submit.waitAll(&ringclock,1000)==kIOReturnSuccess && W->object.deviceReferences()==1);
+        auto *hogStatus=&gShell.status[HOG];
+        CHECK(W->submit.wait(behind,&ringclock,0,hogStatus)==(round==2?NativeAdrenoReturnNotResponding:NativeAdrenoAbiFenceDiscarded));
+        CHECK(W->submit.wait(behind,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);   /* round 2: on another queue, gone too */
+        CHECK(W->submit.wait(frame,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+        CHECK(W->submit.wait(job,&ringclock,0,&gShell.status[BENCH])==kIOReturnSuccess);
+        gEnv.now+=10ull*1000000000;
+    }
+    CHECK(submitJob(HOG,1,NativeAdrenoReturnNotResponding)==0 && !gRecovery.lost());
+    const uint32_t frame=submitJob(WS),job=submitJob(BENCH);
+    complete(job,wptr());
+    CHECK(W->submit.wait(frame,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess && !gShell.faults(WS) && !gShell.faults(BENCH));
+    /* A driver-cause recovery reopens every other connection, never this one. */
+    later();later();
+    CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnSuccess);
+    CHECK(submitJob(HOG,1,NativeAdrenoReturnNotResponding)==0 && submitJob(BENCH));
+
+    for(const uint32_t range:{uint32_t(HOG),uint32_t(WS)}) {   /* the controls: far apart, and the render server */
+        boot();
+        for(unsigned round=1;round<=2;++round) {
+            const uint32_t hung=submitJob(range);
+            complete(hung-1,0);
+            CHECK(gRecovery.recover(A830FaultWatchdog,round)==kIOReturnSuccess);
+            if(range==HOG) {later();later();}
+        }
+        CHECK(!gShell.status[range].contextLost() && submitJob(range));
+    }
+    adreno830_ext_inflight=0;
 }
 
 /* A hang inside a replayed job: the next recovery names that job (it is now at the completed fence + 1), faults its connection, and
@@ -1511,6 +1557,7 @@ int main()
     testSharedRangeContextLoss();
     testDriverCauseAndIdle();
     testRepeatedCulprit();
+    testRepeatedCulpritRefused();
     testHangDuringReplay();
     testFallbacks();
     testReplayFailure();
@@ -1529,7 +1576,7 @@ int main()
                 "fences and context entries, S6 at the restart fence, the hold packet, culprit on the final fence, driver causes "
                 "replay all, repeated culprit refused after %u hangs, third in 60 s final, hang during replay, poisoned/gap/room "
                 "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, no reset while an exited process's job waits behind another's, "
-                "R3b daily vs strict, "
+                "a connection barred after 2 hangs in 60 s, R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
                 "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job, "
                 "SMMU IRQ and slow watchdog, fault capture across CX collapse and restore, 3 no-progress hangs and timed reopen (%u checks)\n",
