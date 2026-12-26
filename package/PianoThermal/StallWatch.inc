@@ -189,7 +189,7 @@ void stallCall(thread_call_param_t, thread_call_param_t)
   stageMs /= 1000000ull;
   bool show = false;
   if (events != logged) {
-    show = stall::Record::shown(events);
+    show = due.seen && stall::Record::shown(events);   // else the pass is over, and its own line names the place
     logged = events;
     nextMs = 1000;
     answered = core < 0;

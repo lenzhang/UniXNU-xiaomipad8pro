@@ -30,6 +30,7 @@ void hostPark();
 bool hostSensor(uintptr_t va);                    // a TSENS register
 void hostFcWrite(const volatile uint32_t *word);
 void hostHold(bool on);                           // the watch's mark that it holds a cluster is about to change
+void hostTry();                                   // before a lock is tried
 void hostUnpause();                               // the lock wanted belongs to a callback that stands still: it goes on now
 bool hostIsThread();                              // the thermal thread runs, not a callback or a thread call
 uint64_t hostGpuLoad();
@@ -108,6 +109,7 @@ inline IOSimpleLock *IOSimpleLockAlloc() { return new IOSimpleLock; }
 inline void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 inline bool IOSimpleLockTryLock(IOSimpleLock *l)
 {
+  hostTry();
   if (l->held) return false;
   ++hostSpin;
   return l->held = true;
