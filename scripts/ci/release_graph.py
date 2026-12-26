@@ -91,6 +91,37 @@ def registrations(root, tests, skips):
     return runnable, suites, stale
 
 
+def suite_references(root, runnable, candidates):
+    """Record literal source references in adjacent runnable wrappers separately
+    from declarations. This is static registration evidence, never a test result.
+    """
+    by_folder = {}
+    for path in candidates:
+        by_folder.setdefault(Path(path).parent, set()).add(Path(path).name)
+    references = {}
+    for name in sorted(runnable):
+        path = Path(name)
+        members = by_folder.get(path.parent)
+        if not members or path.suffix not in ('.py', '.sh'):
+            continue
+        text = (root / path).read_text(errors='replace')
+        lines = [line.split('#', 1)[0] for line in text.splitlines()]
+        recipe = '\n'.join(lines).replace('\\\n', ' ')
+        tokens = set(re.findall(r'[\w.-]+', recipe))
+        mentioned = members & tokens
+        if path.suffix == '.sh':
+            # Wrappers such as NativeUfs compile "$T/$t.cpp" for a list of
+            # test stems. Require the source expansion as well as the loop.
+            for var, names in re.findall(r'\bfor\s+(\w+)\s+in\s+([^;\n]+);\s*do\b', recipe):
+                for suffix in re.findall(r'\$' + re.escape(var) + r'(\.\w+)\b', recipe):
+                    mentioned.update(members.intersection(stem + suffix for stem in names.split()))
+            for stem in re.findall(r'^\s*run_test\s+([\w.-]+)', recipe, re.M):
+                mentioned.update(p for p in members if Path(p).stem == stem)
+        for member in mentioned:
+            references.setdefault((path.parent / member).as_posix(), []).append(name)
+    return references
+
+
 def plan(root, base, tests, skips, unregistered):
     head = revision(root, 'HEAD')
     base = revision(root, base) if base else None
@@ -126,9 +157,10 @@ def plan(root, base, tests, skips, unregistered):
             elif path in ('package/PianoPower/tests/test_sm8750_scm.c',
                           'package/PianoA830/adreno830/tests/adreno_display_lease_host.cpp') and Path(path).name in recipe:
                 suites[path] = gpu
+    references = suite_references(root, runnable, set(unregistered) - suites.keys())
     # Detect turning a previously runnable test into an exclusion, even when
     # the only edited file was the skip list.
-    newly_skipped = set(skips).intersection(changed) - suites.keys()
+    newly_skipped = set(skips).intersection(changed) - suites.keys() if base else set()
     skip_file = 'scripts/ci/self-tests.skip'
     if base and skip_file in changed:
         old = set()
@@ -143,13 +175,15 @@ def plan(root, base, tests, skips, unregistered):
     selected.update(p for p in runnable if p.startswith(('tooling/kc/', 'tooling/k27/', 'tooling/k273/'))
                     and 'collection' in affected)
     selected.update(suites[p] for p in suites if group(p) in affected)
+    selected.update(owner for path, owners in references.items() if group(path) in affected for owner in owners)
     return {'revision': head, 'base': base, 'board': board['name'], 'soc': board['soc'],
             'modules': [line.split('#')[0].strip() for line in modules if line.split('#')[0].strip()],
             'line': 'k273', 'pins': digest((root / 'unixnu.lock').read_bytes()),
             'keys': keys, 'changed': changed, 'removed': removed, 'affected': sorted(affected),
             'selected': sorted(selected), 'excluded': skips, 'suites': suites,
             'newly_skipped': sorted(newly_skipped),
-            'unregistered': sorted(set(unregistered) - suites.keys()), 'stale': sorted(stale),
+            'references': references, 'stale': sorted(stale),
+            'unregistered': sorted(set(unregistered) - suites.keys() - references.keys()),
             'tiers': {'T1': 'public', 'T2': 'authorized local only', 'T3': 'unavailable'}}
 
 

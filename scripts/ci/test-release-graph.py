@@ -129,6 +129,19 @@ class GraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, member):
             graph.certify(plan, [{'plan': plan, 'results': dict.fromkeys(self.tests, 'pass')}])
 
+    def test_native_suite_references_are_not_independent_passes(self):
+        runner = 'package/Example/tests/run-tests.sh'
+        members = ['package/Example/tests/' + name + '.cpp' for name in ('Plain', 'Loop', 'Absent')]
+        self.write(runner, '# Absent.cpp\ncc Plain.cpp\nfor t in Loop; do cc "$t.cpp"; done\n')
+        for path in members:
+            self.write(path, 'int main() {}')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests + [runner], {}, members)
+        self.assertEqual(plan['unregistered'], members[-1:])
+        self.assertEqual(plan['references'], {p: [runner] for p in members[:-1]})
+        self.assertIn(runner, plan['selected'])
+        self.assertFalse(set(members).intersection(plan['selected']))
+
     def test_skip_only_edit_and_untracked_header(self):
         path = 'tooling/metal/test-client.py'
         self.write('scripts/ci/self-tests.skip', path + ' # INPUT: needs a kit\n')
