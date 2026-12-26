@@ -1307,8 +1307,10 @@ static void famCapFamilyRows(void) {
       if (!t || !rt) return @"no heap texture";
       id<MTLCommandBuffer> cb = [Q commandBuffer];
       id<MTLRenderCommandEncoder> re;
+      id<MTLFence> cleared = [D newFence];   // a heap's resources are untracked unless its descriptor says otherwise
       if (hi == 2) {
         re = [cb renderCommandEncoderWithDescriptor:passColor(t, MTLLoadActionClear, MTLClearColorMake(0.25, 0.5, 0.75, 1))];
+        [re updateFence:cleared afterStages:MTLRenderStageFragment];
         [re endEncoding];
       } else {
         uint8_t blocks[512];
@@ -1322,6 +1324,7 @@ static void famCapFamilyRows(void) {
       [ae setArgumentBuffer:bag offset:0];
       [ae setTexture:t atIndex:0];
       re = [cb renderCommandEncoderWithDescriptor:passColor(rt, MTLLoadActionClear, MTLClearColorMake(0, 0, 0, 0))];
+      if (hi == 2) [re waitForFence:cleared beforeStages:MTLRenderStageFragment];
       [re setRenderPipelineState:ps];
       [re useHeap:heap stages:MTLRenderStageFragment];
       [re setFragmentBuffer:bag offset:0 atIndex:0];
