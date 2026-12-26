@@ -83,11 +83,13 @@ def export_directory(data):
     count, = struct.unpack_from(">I", data, 4)
     if count > (len(data) - 8) // record.size:
         return None
+    slices = []
     for i in range(count):
-        cpu, _, offset, size, *_ = record.unpack_from(data, 8 + i * record.size)
+        cpu, version, offset, size, *_ = record.unpack_from(data, 8 + i * record.size)
         if cpu == 0x01000017 and offset + size <= len(data):
-            return mtlb_directory(data, offset, size)
-    return None
+            slices.append((version & 0xffffff, offset, size))
+    # One slice per AIR version (CoreImage.metallib has two): a current system loads the newest.
+    return mtlb_directory(data, *max(slices)[1:]) if slices else None
 
 
 def embedded(cache, destination):
