@@ -77,13 +77,6 @@ static void sample_cell_zone(const PianoCpSys *y, PianoCpState *s)
     s->cell_zone_valid = 1;
 }
 
-/* Factory illuminated high-load virtual-skin trips and 2:1 wired_thermal rows.
- * A missing sample retains the last restriction. */
-static const struct {int16_t trip_dc, clear_dc; uint8_t level;} kSkinSteps[] = {
-    {350, 320, 1}, {370, 350, 2}, {390, 370, 8},
-    {400, 390, 9}, {440, 420, 12}, {450, 440, 15}
-};
-
 uint32_t piano_cp_wired_limit(unsigned level)
 {
     /* Level zero removes the thermal vote. Nonzero levels index the captured
@@ -95,15 +88,13 @@ uint32_t piano_cp_wired_limit(unsigned level)
 
 static void sample_skin(const PianoCpSys *y, PianoCpState *s)
 {
-    if (!y->skin_valid) return;
-    while (s->skin_stage < sizeof kSkinSteps / sizeof kSkinSteps[0] &&
-           y->t_skin_dc >= kSkinSteps[s->skin_stage].trip_dc) ++s->skin_stage;
-    while (s->skin_stage && y->t_skin_dc <= kSkinSteps[s->skin_stage - 1].clear_dc) --s->skin_stage;
+    piano_skin_level(&s->skin_stage, y->skin_valid, y->t_skin_dc);
 }
 
 static uint32_t thermal_limit(const PianoCpSys *y, const PianoCpState *s)
 {
-    unsigned level = s->skin_stage ? kSkinSteps[s->skin_stage - 1].level : 0;
+    uint8_t stage = s->skin_stage;
+    unsigned level = piano_skin_level(&stage, 0, 0);
     /* Independent local contact guard: use wired levels 1 and 5 before the 50 C stop. */
     if (y->conn_valid && y->t_conn_dc >= 480) level = umax(level, 5);
     else if (y->conn_valid && y->t_conn_dc >= 450) level = umax(level, 1);

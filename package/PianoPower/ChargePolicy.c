@@ -717,6 +717,7 @@ static int gauge_fresh(const PianoChargeInput *in, uint64_t now);
  * keeps the hold (unknown, never cool). */
 static void board_check(const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p)
 {
+    piano_skin_level(&s->skin_stage, skin_valid(in), in->t_skin_dc);
     if (skin_valid(in)) {
         if (in->t_skin_dc >= PPS_SKIN_STOP_DC) s->pps_skin_hot = 1;
         else if (in->t_skin_dc < PPS_SKIN_REDUCE_DC) s->pps_skin_hot = 0;
@@ -2157,6 +2158,7 @@ static void typec_5v_limits(const PianoChargeConfig *c, const PianoChargeInput *
     const uint32_t ceiling = c->strict_contract ? umin(fcc_cap(c), PIANO_CHG_FCC_CAP) : fcc_cap(c);
     const uint32_t full = umin(piano_charge_fcc_full(cls, 0), ceiling);
     p->fcc_ma = fcc_target(c, s, full, t, 0, in->now_ms);
+    piano_wired_buck(piano_skin_level(&s->skin_stage, 0, 0), 0, &p->icl_ma, &p->fcc_ma);
     const uint32_t safety = PIANO_CHG_SAFE_LPD_DRY | PIANO_CHG_SAFE_DTPT;
     if ((c->strict_contract && ((in->safety & safety) != safety || !gauge_fresh(in, in->now_ms))) || !p->fcc_ma)
         p->fcc_ma = PIANO_CHG_FCC_DEFAULT;
@@ -2806,7 +2808,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     }
     if (pd_buck && p->icl_why == PIANO_CHG_ICL_CONTRACT_5V && icl > RAMP_BC12_MA && !cp_buck_owns(in))
         s->pd_5v_high = 1;
-    const uint32_t fcc = fcc_target(c, s, full, &t, is_pd(cls), now);
+    uint32_t fcc = fcc_target(c, s, full, &t, is_pd(cls), now);
+    if (!in->cp_buck_owned)
+        piano_wired_buck(piano_skin_level(&s->skin_stage, 0, 0), s->hv == PIANO_CHG_HV_ON, &icl, &fcc);
     p->icl_ma = icl;
     p->fcc_ma = fcc;
     p->bus_mv = s->hv == PIANO_CHG_HV_ASKED || s->hv == PIANO_CHG_HV_ON ? HV_MV : 5000;

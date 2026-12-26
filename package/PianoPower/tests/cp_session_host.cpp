@@ -795,6 +795,24 @@ static void contactTrip() {
 
 int main() {
   contactTrip();
+  uint8_t stage = 0;
+  CHECK(piano_skin_level(&stage, 1, 390) == 8);
+  CHECK(piano_skin_level(&stage, 0, 300) == 8);
+  CHECK(piano_skin_level(&stage, 1, 371) == 8);
+  CHECK(piano_skin_level(&stage, 1, 370) == 2);
+  CHECK(piano_skin_level(&stage, 1, 320) == 0);
+  for (unsigned level = 0; level <= 15; ++level) {
+    const unsigned input[] = {3000,1800,1800,1800,1800,1800,1800,1800,1800,1700,1600,1400,1200,1100,1100,1000};
+    uint32_t a = 3000, b = 4000, c = 3000, d = 4000;
+    piano_wired_buck(level, 0, &a, &b);
+    piano_wired_buck(level, 1, &c, &d);
+    CHECK(a == input[level] && c == a);
+    CHECK(b == (!level ? 4000u : level <= 10 ? 3000u : level == 11 ? 1250u : level == 12 ? 1000u : 750u));
+    CHECK(d == (!level ? 4000u : level <= 9 ? 3500u : level == 15 ? 700u : 8000u - 500u * level));
+    a = b = 500;
+    piano_wired_buck(level, 1, &a, &b);
+    CHECK(a == 500 && b == 500);
+  }
   ladder();
   unverifiedLadder();
   gates();

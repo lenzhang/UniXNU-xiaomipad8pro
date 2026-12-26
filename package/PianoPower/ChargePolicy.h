@@ -351,7 +351,7 @@ typedef struct {
     uint32_t contact_round;
     uint64_t contact_ms[2];
     int32_t contact_mc[2];
-    uint8_t contact_trip;
+    uint8_t contact_trip, skin_stage;
     uint8_t conn_hot, chgr_hot, ntc_apart, ntc_hot, ntc_cold, ntc_term_hot;
     int32_t ntc_last_c;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
@@ -495,6 +495,37 @@ typedef struct {
     uint8_t own_bus;       /* cfg.own_bus and PIANO_CHG_IN_OWN_BUS: this decision took the bus as our own (nothing attached) */
     uint8_t notify_held;   /* T-14b: this decision only held the limits in force through a UCSI notification (no new judgment) */
 } PianoChargePlan;
+
+/* Existing cgame/wgame scene (thermal-cgame.conf:21-26). Retain its
+ * hysteresis on a missing sample. Other scenes need a measured selector. */
+static inline unsigned piano_skin_level(uint8_t *stage, int valid, int dc)
+{
+    static const struct {int16_t trip_dc, clear_dc; uint8_t level;} steps[] = {
+        {350, 320, 1}, {370, 350, 2}, {390, 370, 8},
+        {400, 390, 9}, {440, 420, 12}, {450, 440, 15}
+    };
+    if (valid) {
+        while (*stage < sizeof steps / sizeof steps[0] && dc >= steps[*stage].trip_dc) ++*stage;
+        while (*stage && dc <= steps[*stage - 1].clear_dc) --*stage;
+    }
+    return *stage ? steps[*stage - 1].level : 0;
+}
+
+/* D3828. Level zero withdraws the vote. Divider operation has its own
+ * total current column, not the stand-alone buck input vote (G32302). */
+static inline void piano_wired_buck(unsigned level, int hv, uint32_t *icl, uint32_t *fcc)
+{
+    static const uint16_t rows[][3] = {
+        {1800,3000,3500}, {1800,3000,3500}, {1800,3000,3500}, {1800,3000,3500},
+        {1800,3000,3500}, {1800,3000,3500}, {1800,3000,3500}, {1800,3000,3500},
+        {1700,3000,3500}, {1600,3000,3000}, {1400,1250,2500}, {1200,1000,2000},
+        {1100,750,1500}, {1100,750,1000}, {1000,750,700}
+    };
+    if (!level || level > sizeof rows / sizeof rows[0]) return;
+    const uint16_t *row = rows[level - 1];
+    if (*icl > row[0]) *icl = row[0];
+    if (*fcc > row[1 + !!hv]) *fcc = row[1 + !!hv];
+}
 
 void piano_charge_init(PianoChargeState *s);
 int piano_charge_write_slot(uint32_t property);
