@@ -87,6 +87,8 @@ ESTIMATED_SECONDS = {
     'tooling/pool/test-pool-recovery-invariants.py': 190,
     'package/NativeRamBlock/Test/run-tests.sh': 172,
     'tooling/k27/test-cs-native4k.sh': 168,
+    # Whole-collection kext import check: builds every native kext's object (cold ~70 s on the development Mac).
+    'tooling/k27/test-kext-imports-collection.py': 90,
     'package/NativeUfs/tests/run-tests.sh': 120,
     'package/PianoAudio/tests/run-audio-host.sh': 102,
     'tooling/w49-ultimate-installer/tests/test_aqua_deploy.py': 102,

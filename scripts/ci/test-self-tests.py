@@ -22,6 +22,24 @@ self_tests = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(self_tests)
 
 
+class ReleaseTests(unittest.TestCase):
+    def test_orphan_visible_once_across_shards(self):
+        orphan = 'package/Example/tests/new_host.cpp'
+        output = io.StringIO()
+        for i in (1, 2):
+            with patch.object(self_tests, 'tracked', return_value=[orphan]), \
+                 patch.object(self_tests, 'build_line', return_value=None), \
+                 patch.object(self_tests, 'load_skips', return_value={}), \
+                 patch.object(sys, 'argv', ['self-tests.py', '--list', '--shard', f'{i}/2']), redirect_stdout(output):
+                self_tests.main()
+        self.assertEqual(output.getvalue().count(orphan), 1)
+
+    def test_runtime_skips_do_not_count_as_pass(self):
+        for line in ('SKIP test_abc firmware missing', 'OK (skipped=1)', '  SKIP: header missing', 'SKIP:'):
+            with self.subTest(line=line):
+                self.assertTrue(self_tests.runtime_skip(line))
+
+
 class SuiteTests(unittest.TestCase):
     def test_python_host_runner_is_discovered(self):
         runner = 'package/Example/tests/run-example-host.py'
