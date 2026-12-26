@@ -176,7 +176,6 @@ tooling/w49-ultimate-r5u9d/test_osk_setup.py            # ARGS: takes the old an
 tooling/w49-ultimate-r5u9d/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
 tooling/w49-ultimate-r5u9d/test_stage_transition_r5u9d.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
 tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.py # ARGS: takes the built nam-gl-compiler worker path (run by the NAM kit build; README of nam-ssbo-range)
-tooling/metal/nam-ssbo-range/host/reflection/test-reflection-rate-map-host.sh # ARGS: takes the installed-lineage translator tree; runs its real derive test before and after the patch
 tooling/metal/translator-rebase/p8-partfold/run-p8partfold-host.sh       # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
 tooling/metal/translator-rebase/p8-pushreader/run-p8pushreader-host.sh   # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
 tooling/metal/direct-a830/tools/test-brsp-byte-identical.py              # ARGS: needs baseline/candidate dylibs, a Mesa build and compiled DirectRenderTests fixtures

@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from repo_manifest import parse_manifest
+import release_graph
 
 ROOT = Path(__file__).resolve().parents[2]
 KEXT_LIST = 'configs/k27-native-kexts.txt'
@@ -338,7 +339,7 @@ def skip_entries(root):
     return paths
 
 
-def shell_tests():
+def self_test_inventory():
     # Use the runner's discovery rules, with skips still present in collect().
     spec = importlib.util.spec_from_file_location('self_tests', ROOT / 'scripts/ci/self-tests.py')
     runner = importlib.util.module_from_spec(spec)
@@ -348,8 +349,9 @@ def shell_tests():
         spec.loader.exec_module(runner)
     finally:
         sys.dont_write_bytecode = saved
-    tests, _ = runner.collect(None, runner.load_skips())
-    return {Path(path) for kind, path, _ in tests if kind == 'sh'}
+    skips = runner.load_skips()
+    tests, _ = runner.collect(None, skips)
+    return tests, skips
 
 
 def check_shell_syntax(root, path):
@@ -372,9 +374,18 @@ class RepositoryManifests(unittest.TestCase):
     def test_patches(self):
         validate_patches(ROOT)
 
+    def test_registered_suites(self):
+        tests, skips = self_test_inventory()
+        self.assertEqual(set(skips), {str(path) for path in skip_entries(ROOT)})
+        names = {path for _, path, _ in tests}
+        _, _, stale = release_graph.registrations(ROOT, names, skips)
+        self.assertFalse(stale)
+
     def test_ci_shell_scripts(self):
         skipped = {path for path in skip_entries(ROOT) if path.suffix == '.sh'}
-        for path in sorted(shell_tests() | skipped):
+        tests, _ = self_test_inventory()
+        shell = {Path(path) for kind, path, _ in tests if kind == 'sh'}
+        for path in sorted(shell | skipped):
             with self.subTest(path=path):
                 check_shell_syntax(ROOT, path)
 

@@ -75,6 +75,22 @@ def changed_paths(root, base, head, tracked):
     return sorted(paths), sorted(paths - tracked)
 
 
+def registrations(root, tests, skips):
+    runnable = set(tests) - skips.keys()
+    stale = set(skips) - set(tests)
+    suites = {}
+    for path, reason in skips.items():
+        if reason.startswith('SUITE:'):
+            owner = reason.split()[1] if len(reason.split()) > 1 else ''
+            if owner == 'scripts/ci/adreno830-host.py' and (root / owner).is_file():
+                owner = 'package/PianoA830/adreno830/tests/run-host-tests.py'
+            if owner not in runnable:
+                stale.add(path)
+            else:
+                suites[path] = owner
+    return runnable, suites, stale
+
+
 def plan(root, base, tests, skips, unregistered):
     head = revision(root, 'HEAD')
     base = revision(root, base) if base else None
@@ -97,18 +113,7 @@ def plan(root, base, tests, skips, unregistered):
         if affected.intersection(dependencies):
             affected.add(name)
         keys[name] = digest(canonical([name, files[name], [keys[d] for d in dependencies]]))
-    runnable = set(tests) - skips.keys()
-    stale = set(skips) - set(tests)
-    suites = {}
-    for path, reason in skips.items():
-        if reason.startswith('SUITE:'):
-            owner = reason.split()[1] if len(reason.split()) > 1 else ''
-            if owner == 'scripts/ci/adreno830-host.py':
-                owner = 'package/PianoA830/adreno830/tests/run-host-tests.py'
-            if owner not in runnable:
-                stale.add(path)
-            else:
-                suites[path] = owner
+    runnable, suites, stale = registrations(root, tests, skips)
     # This runner discovers these names itself. Keep the declaration tied to
     # the actual glob so that removal of the loop exposes the sources again.
     gpu = 'package/PianoA830/adreno830/tests/run-host-tests.py'
