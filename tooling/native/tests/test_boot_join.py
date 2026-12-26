@@ -21,6 +21,11 @@ class BootJoinTests(unittest.TestCase):
             calls = path / 'calls'
             marker = path / 'marker'
             scripts = {
+                'sleep': f"""if [ "$1" = 5 ] && test -e '{path / 'fail-adoption'}'; then
+  test ! -e '{marker}' || exit 1
+  echo deferred > '{path / 'deferred'}'
+  echo 43 > '{path / 'adopted'}'
+fi""",
                 'sysctl': f"""case "$2" in
   kern.bootargs) echo 'piano-wifi-native-boot=1 fixture' ;;
   machdep.piano_wifi_native_boot) test -e '{path / 'diagnostic'}' && echo 0 || echo 1 ;;
@@ -60,7 +65,7 @@ esac""",
                 '/private/var/log/piano-wifi-join.log': path / 'join.log',
                 '/dev/console': path / 'console',
                 '/usr/bin/logger': '/usr/bin/true',
-                'sleep ': '/usr/bin/true ',
+                'sleep ': str(path / 'sleep') + ' ',
             }.items():
                 self.assertIn(original, source)
                 source = source.replace(original, str(replacement))
@@ -80,13 +85,9 @@ esac""",
             (path / 'fail-kick').unlink()
             calls.unlink()
             (path / 'fail-adoption').touch()
-            result = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1)
-            self.assertIn('adoption-timeout mode=restarted', result.stdout)
-            self.assertFalse(marker.exists())
+            result = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, timeout=60, check=True)
+            self.assertTrue((path / 'deferred').exists())
             (path / 'fail-adoption').unlink()
-            calls.unlink()
-            result = subprocess.run(['/bin/sh', str(script)], check=True, capture_output=True, text=True)
             self.assertIn('PianoWifiAirportdKickV1 helper=started', result.stdout)
             self.assertIn('complete mode=restarted pid=43', result.stdout)
             self.assertEqual(marker.read_text(), 'fixture-boot\n')
