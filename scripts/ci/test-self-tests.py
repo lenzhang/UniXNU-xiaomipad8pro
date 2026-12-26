@@ -77,6 +77,48 @@ class ReleaseTests(unittest.TestCase):
 
 
 class SuiteTests(unittest.TestCase):
+    def test_extra_recipes_are_specific_to_their_project_paths(self):
+        names = ['userspace/direct-metal/test-policy.py', 'tooling/metal/direct-a830/cache/test_cache.sh',
+                 'tooling/example/test_cache.sh', 'firmware/bootmenu/test/piano_tools_test.c',
+                 'tooling/example/test-new.py']
+        with patch.object(self_tests, 'tracked', return_value=names):
+            tests, missing = self_tests.collect(None, {})
+        self.assertEqual(missing, [names[2]])
+        self.assertEqual(tests, [('py', names[0], None), ('sh', names[1], 'DIRECT_CACHE_TEST_OUT'),
+                                 ('native', names[3], None), ('py', names[4], None)])
+
+    def test_generated_header_replaces_only_matching_exclusion(self):
+        source = 'package/PianoDpu/tests/dpu_panel_host.cpp'
+        skips = {source: 'HEADER: needs PanelTables.h', 'other': 'HEADER: needs PanelTables.h'}
+        with patch.object(self_tests, 'load_skips', return_value=skips):
+            self.assertEqual(set(self_tests.active_skips()), {'other'})
+            skips[source] = 'INPUT: needs local kit'
+            self.assertEqual(self_tests.active_skips(), skips)
+
+    def test_panel_fixture_uses_current_generated_header_and_no_build_tree(self):
+        path = 'package/PianoDpu/tests/dpu_panel_host.cpp'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner = root / 'scripts/ci/host_inventory.py'
+            runner.parent.mkdir(parents=True)
+            shutil.copyfile(self_tests.inventory.__file__, runner)
+            source = root / path
+            source.parent.mkdir(parents=True)
+            source.write_text('#include "PanelTables.h"\nint main() {return VALUE != 12;}\n')
+            generator = root / 'tooling/panel/panel-tables.py'
+            generator.parent.mkdir(parents=True)
+            generator.write_text('import pathlib, sys\n'
+                                 'pathlib.Path(sys.argv[3]).write_text("#define VALUE " + pathlib.Path(sys.argv[2]).read_text())')
+            data = root / 'data/panel'
+            data.parent.mkdir()
+            with patch.object(self_tests, 'ROOT', root):
+                for value, expected in [('12', True), ('13', False)]:
+                    data.write_text(value)
+                    _, ok, _, log = self_tests.run_one('native', path, None)
+                    self.assertEqual(ok, expected, log)
+            self.assertFalse((root / 'out').exists())
+            self.assertFalse((source.parent / 'PanelTables.h').exists())
+
     def test_python_host_runner_is_discovered(self):
         runner = 'package/Example/tests/run-example-host.py'
         with patch.object(self_tests, 'tracked', return_value=[runner]):
