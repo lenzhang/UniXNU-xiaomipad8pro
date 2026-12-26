@@ -475,6 +475,33 @@ void testStallRecovery(Sensor sensor)
   camera.expectOff();
 }
 
+// Extreme changes in the last RAW group across a lens switch must not
+// overwrite a retained sample or make a previous lease current again.
+void testAlternatingCorners()
+{
+  Camera camera;
+  std::shared_ptr<const Sample> retained;
+  uint32_t previous = 0;
+  for (uint8_t code : {0, 255, 16, 15}) {
+    assert(camera.start(Client::quickTime, code % 2 ? kRear : kFront));
+    camera.streamOn();
+    camera.advance(kIntervalNs);
+    const auto first = camera.queue(1);
+    if (retained) assert(!camera.complete(retained->ticket, camera.payload(), code));
+    assert(camera.complete(first, camera.payload(), code) && camera.beginRead(first));
+    if (retained) assert(!camera.finishRead(retained->ticket, code));
+    assert(camera.finishRead(first, code));
+    const auto next = camera.tick().sample;
+    assert(next && next->pixel == 4u * code);
+    camera.leave(Client::quickTime);
+    assert(camera.finishStop());
+    camera.expectOff();
+    if (retained) assert(retained->pixel == previous);
+    previous = next->pixel;
+    retained = next;
+  }
+}
+
 void testGeometry()
 {
   std::array<uint64_t, 1024> tables{};
@@ -546,6 +573,7 @@ int main()
   stressSwitchAndClose();
   testStallRecovery(kFront);
   testStallRecovery(kRear);
+  testAlternatingCorners();
   testGeometry();
   std::printf("camera_stream_lifecycle_stress_host: ring, %u alternating sessions, stall recovery and geometry passed\n", kCycles);
 }

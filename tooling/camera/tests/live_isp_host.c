@@ -64,6 +64,8 @@ static void render(Fixture *f, int rotate)
                          rotate, f->cal, &f->color, f->analog, f->rows, pianoLiveScratchCount(f->w / 2), f->bgra, f->pitch));
 }
 
+#include "flat_field_fixture.h"
+
 static uint8_t *legacy(const Fixture *f)
 {
   PianoIspLayout layout;
@@ -670,6 +672,7 @@ int main(int argc, char **argv)
     detail(bayer == kPianoCameraGRBG, bayer, 1);
     bounds(bayer);
   }
+  flatFields();
   transfer();
   extremeGain();
   monotonicSharpen();

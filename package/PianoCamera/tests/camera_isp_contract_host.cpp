@@ -78,6 +78,36 @@ void awbResetAndLimits()
   }
 }
 
+// Four RAW10 corners, each with just one phase above black. The other
+// sites include values below the pedestal. The pre-AWB means must count
+// the two greens separately at half weight and exclude row padding.
+void blackClippedCorners()
+{
+  constexpr uint32_t w = 8, h = 6, stride = 16;
+  for (unsigned bayer = 0; bayer < 4; ++bayer) {
+    auto raw = rawFrame(w, h, stride, bayer, {3, 3, 3}, 0);
+    for (unsigned i = 0; i < 4; ++i) {
+      const unsigned x = i % 2 ? w - 1 : 0, y = i / 2 ? h - 1 : 0;
+      auto *group = raw.data() + y * stride + x / 4 * 5;
+      group[x % 4] = 16 + 30 * (i + 1);  // Low bits remain 3.
+    }
+    std::array<float, 36> work{};
+    std::array<uint8_t, 36> rgb{};
+    PianoIspStats stats{};
+    assert(!pianoIsp(raw.data(), raw.size(), w, h, stride, bayer, 64, 1,
+                     work.data(), work.size(), rgb.data(), rgb.size(), &stats));
+    const unsigned corners[] = {0, 3, 8, 11};
+    std::array<float, 3> sum{};
+    for (unsigned i = 0; i < 4; ++i) {
+      const unsigned channel = i == bayer ? 0 : i == (bayer ^ 3) ? 2 : 1;
+      const float expected = (120 * (i + 1) + 3) * (channel == 1 ? .5f : 1.f);
+      assert(work[3 * corners[i] + channel] == expected);
+      sum[channel] += expected;
+    }
+    for (unsigned c = 0; c < 3; ++c) assert(stats.mean[c] == sum[c] / 12);
+  }
+}
+
 void percentileBoundary()
 {
   // Exactly 100 output pixels: one clipped pixel lies above nearest-rank p99;
@@ -195,6 +225,7 @@ void videoRangeContract()
 int main()
 {
   awbResetAndLimits();
+  blackClippedCorners();
   percentileBoundary();
   invalidRawIsAtomic();
   videoRangeContract();
