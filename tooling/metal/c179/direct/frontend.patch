@@ -544,10 +544,10 @@
 + }
 + return [self newAccelerationStructureWithSize:size];
 +}
-+// Cycles 5.3 admits Apple-named unified-memory devices. M4 avoids its M1/M2/M3 MetalRT defaults.
++// Cycles 5.3 admits Apple-named unified-memory devices.
 +- (NSString *)name {
-+ const char *process=getprogname();
-+ return process && strcmp(process,"Blender")==0 ? @"Apple M4 (Adreno (TM) 830)" : gName;
++ // Preserve the hardware identity for every caller.
++ return [gName stringByAppendingString:@" (Apple Metal)"];
 +}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
  // shader processors count as eight cores, which only sizes MPS's kernel choices.

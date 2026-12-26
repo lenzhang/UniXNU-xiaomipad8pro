@@ -510,7 +510,7 @@
   NmbCommandBuffer *handle=_handle;
   return [self encoder:[NBComputeEncoder new] make:^{return nmb_compute_encoder_new(handle);} what:@"computeCommandEncoder"];
 @@ -8752,6 +8861,63 @@
-  return process && strcmp(process,"Blender")==0 ? @"Apple M4 (Adreno (TM) 830)" : gName;
+  return [gName stringByAppendingString:@" (Apple Metal)"];
  }
  - (BOOL)hasUnifiedMemory {return YES;}
 +- (BOOL)supportsRaytracing {return directRayTracing();}

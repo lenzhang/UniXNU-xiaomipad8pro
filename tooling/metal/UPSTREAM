@@ -214,8 +214,8 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   Host check: tooling/metal/nam-ssbo-range/host/surfaceflush/test-surface-flush-host.py.
   0025-frontend-device-execution-width.patch (MIT as the file): both device execution-width selectors return Turnip's
   Adreno 830 subgroup size before pipeline creation. Host check: tooling/metal/turnip-a830/test-turnip-abi-contracts.py.
-  0026-frontend-cycles-name-admission.patch (MIT as the file): report Apple M4 (Adreno (TM) 830) to the Blender process
-  for Cycles 5.3, and retain the runtime name for every other process. Require the explicit unified-memory answer.
+  0026-frontend-cycles-name-admission.patch (MIT as the file): include the Apple Metal API name with the Adreno name
+  for Cycles 5.3 in any process. Require the explicit unified-memory answer.
   The installed frontend counterpart, 0159, restores that answer.
   RenderStateCache.h (MIT, UniXNU/AdrenoMetal PR #78; community PR #20) is wired into NBRenderEncoder by installed
   frontend 0163 (rebased by hand onto the installed c179 frontend series; always on, per-encoder cache with no
