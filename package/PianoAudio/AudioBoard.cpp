@@ -32,6 +32,7 @@
 #include "AudioBoard.h"
 #include "AudioLog.h"
 #include "AudioMicPath.h"
+#include "MicTopology.h"
 #include "AudioPins.h"
 #include "AudioPreset.h"
 #include "AudioSha256.h"
@@ -60,6 +61,7 @@ namespace {
 PianoAudioPd gPd;
 PianoAudioPdStart gPdStart;
 unsigned gPdInputs;
+const char *gMicPathName = "idle";   // committed hardware route, independent of pending HAL layout requests
 // Keep the last failure across a successful fclose or a direct-graph retry.
 // Only the listener and the state sysctl use this lock, never the GLINK callback.
 IOLock *gRpcLock;
@@ -97,7 +99,8 @@ void boardRequestFluence()
 
 void boardFluenceState(char *line, size_t size)
 {
-  snprintf(line, size, "pd-stage %d pd-error %d opens %u reads %u bytes %llu",
+  snprintf(line, size, "path %s pd-stage %d pd-error %d opens %u reads %u bytes %llu",
+           __atomic_load_n(&gMicPathName, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gPd.stage, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.error, __ATOMIC_ACQUIRE),
            __atomic_load_n(&gPd.opens, __ATOMIC_ACQUIRE), __atomic_load_n(&gPd.reads, __ATOMIC_ACQUIRE),
            (unsigned long long)__atomic_load_n(&gPd.served, __ATOMIC_ACQUIRE));
@@ -633,6 +636,7 @@ int vaMicVa(int on, uint64_t *ready)
 int vaMic(void *, int action, int quad, uint64_t *ready)
 {
   *ready = 0;
+  if (action != AudioMicStart) __atomic_store_n(&gMicPathName, "idle", __ATOMIC_RELEASE);
   if (action == AudioMicAbandon) {
     (void)audio_mic_path_stop(&gMicPath);
     gVaOn = false;
@@ -649,7 +653,10 @@ int vaMic(void *, int action, int quad, uint64_t *ready)
   const int mode = gVaTransition.phase ? 0 : audio_mic_path_begin(&gMicPath, quad);
   if (mode < 0) return 0;   // already running: never map over live pages
   const int result = mode ? vaQuadMic(1) : vaMicVa(1, ready);
-  if (!result) audio_mic_path_commit(&gMicPath, mode);
+  if (!result) {
+    audio_mic_path_commit(&gMicPath, mode);
+    __atomic_store_n(&gMicPathName, audio_mic_path_name(mode, gArgs.micRoute), __ATOMIC_RELEASE);
+  }
   return result;
 }
 
@@ -1032,6 +1039,7 @@ void boardTeardown(bool dmaUncertain, bool retainTdm)
   // with the DSP gone (its votes, which clock both blocks, with it), an access could stall the bus.
   gVaOn = false;
   vaUnmap();
+  __atomic_store_n(&gMicPathName, "idle", __ATOMIC_RELEASE);
   gMicPath = AUDIO_MIC_PATH_INIT;   // a capture that never stopped leaves nothing latched behind
   if (gTdmOn && !retainTdm) tdmPins(nullptr, 0);
   if (gDma.va && !dmaUncertain) {
