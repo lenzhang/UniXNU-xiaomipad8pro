@@ -13,6 +13,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <tuple>
 
@@ -690,6 +691,48 @@ void packets()
             }
         }
         check(blits == 1 && stores == 1, "2D resolve and original multisample store");
+    }
+
+    // The CCU event averages the stored bytes: right for a UNORM byte channel, wrong for sRGB codes and for channels that
+    // end inside a byte (cap.family.fmt.* on the tablet, 2026-12-27). Those take the 2D unit: {Metal format, bytes,
+    // source format, destination format, intermediate, output format, sRGB}.
+    struct Convert { uint32_t metal, bytes, source, target; a6xx_2d_ifmt between; uint32_t output; bool srgb; };
+    for (const auto& c : {Convert{11, 1, 0x03, 0x03, R2D_UNORM8_SRGB, 0x03, true}, {31, 2, 0x0f, 0x0f, R2D_UNORM8_SRGB, 0x0f, true},
+                          {71, 4, 0x30, 0x30, R2D_UNORM8_SRGB, 0x30, true}, {81, 4, 0x30, 0x30, R2D_UNORM8_SRGB, 0x30, true},
+                          {40, 2, 0x0e, 0x0e, R2D_UNORM8, 0x0e, false}, {41, 2, 0x0a, 0x0a, R2D_UNORM8, 0x0a, false},
+                          {42, 2, 0x08, 0x08, R2D_UNORM8, 0x08, false}, {43, 2, 0x0a, 0x0a, R2D_UNORM8, 0x0a, false},
+                          {90, 4, 0x36, 0x37, R2D_FLOAT16, FMT6_16_16_16_16_FLOAT, false},
+                          {94, 4, 0x36, 0x37, R2D_FLOAT16, FMT6_16_16_16_16_FLOAT, false}}) {
+        const auto name = "resolve of MTL " + std::to_string(c.metal);
+        Pass p{.width = 64, .height = 32, .samples = 4};
+        p.colors[0] = Attachment{.format = color_format(c.metal), .load = LoadAction::Clear,
+            .store = StoreAction::MultisampleResolve, .resolve = surface(1, 64 * c.bytes, 32, base)};
+        const auto stream = build(p, {});
+        check(!stream.words.empty(), name + " has a GMEM path");
+        std::span<const uint32_t> words(stream.words);
+        std::map<uint32_t, uint32_t> regs;
+        unsigned blits = 0, events = 0;
+        Packet packet;
+        while (!words.empty()) {
+            check(read_packet(words, packet), name + " decodes");
+            if (packet.register_write) {
+                for (unsigned i = 0; i < packet.payload.size(); ++i) regs[packet.id + i] = packet.payload[i];
+            } else if (packet.id == CP_BLIT) {
+                ++blits;
+                const auto src = regs.at(0xb2c0), dst = regs.at(REG_A6XX_RB_A2D_DEST_BUFFER_INFO);
+                const auto control = regs.at(REG_A6XX_RB_A2D_BLT_CNTL), output = regs.at(REG_A8XX_SP_A2D_OUTPUT_INFO);
+                check((src & 0xff) == c.source && (dst & 0xff) == c.target, name + ": formats");
+                check(bool(src & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SRGB) == c.srgb && bool(dst & A6XX_RB_A2D_DEST_BUFFER_INFO_SRGB) == c.srgb &&
+                      bool(output & A8XX_SP_A2D_OUTPUT_INFO_SRGB) == c.srgb, name + ": averages linear light");
+                check(bool(src & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES_AVERAGE), name + ": averages the samples");
+                check((control & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) == A6XX_RB_A2D_BLT_CNTL_IFMT(c.between), name + ": intermediate");
+                check((output & A8XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT__MASK) ==
+                      A8XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT(a6xx_format(c.output)), name + ": output");
+            } else if (packet.id == CP_EVENT_WRITE7 && packet.payload[0] == CCU_RESOLVE && (regs.at(0x88e3) & 3) == 0) {
+                ++events;
+            }
+        }
+        check(blits == 1 && !events, name + " runs on the 2D unit");
     }
 
     // 8x MSAA resolve fields: MSAA_EIGHT (3) in the GMEM info, the backing

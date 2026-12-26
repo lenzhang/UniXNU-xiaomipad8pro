@@ -5,6 +5,9 @@
 #include "../gfx/DirectVideoConversion.h"
 #include "../kernels/video_codec.h"
 
+#include <algorithm>
+#include <iterator>
+
 namespace piano::a830::tex {
 
 // A format whose memory the render backend or the texture unit cannot use directly: video, extended range and
@@ -143,10 +146,11 @@ inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix
     out.width = width;
     out.height = height;
     float rows[3][4]{};
+    bool converts = true;
     if (codec.rgb) {
         rows[0][2] = rows[1][0] = rows[2][1] = 1; // R from the pair's second sample, G from plane 0, B from its first
     } else {
-        gfx_video_rows(matrix, codec.ten_bit, rows);
+        converts = gfx_video_rows(matrix, codec.ten_bit, rows);
     }
     double m[3][3]{}, inverse[3][3]{};
     for (unsigned i = 0; i < 3; ++i)
@@ -167,6 +171,12 @@ inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix
             out.encode[4 * i + j] = float(inverse[i][j]);
         }
         out.encode[4 * i + 3] = float(offset);
+    }
+    if (!converts) {
+        // A texture without a matrix (a one-plane format in a heap or alone) reads as (Y, Cb, Cr), but a render pass stores
+        // Y from green, Cb from blue and Cr from red, blended or not, as measured on an M5 Pro.
+        std::fill(std::begin(out.encode), std::end(out.encode), 0.0f);
+        out.encode[1] = out.encode[6] = out.encode[8] = 1;
     }
     return out;
 }

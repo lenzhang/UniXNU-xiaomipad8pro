@@ -3,11 +3,6 @@
 
 #include <stdint.h>
 
-// How a sampled two-plane 8-bit 4:2:0 texture becomes RGB: one byte per texture slot. The low four bits are
-// Metal's colorSpaceConversionMatrix value of the texture (1 and 5 to 10; 0 returns the components as they
-// are); the sRGB twins decode their transfer function after the matrix.
-enum gfx_video_class { GFX_VIDEO = 0x80, GFX_VIDEO_SRGB = 0x40, GFX_VIDEO_MATRIX = 0x0f };
-
 // The affine map from (Y, Cb, Cr) texture unit values to RGB: rgb[i] = rows[i][0..2] . (Y, Cb, Cr) + rows[i][3].
 // Values of matrix: 1 BT.601 full range with the luma code over 256; 5 / 6 BT.601, 7 / 8 BT.709, 9 / 10
 // BT.2020, video / full range. The coefficients and scales are the ones Apple's device applies (affine fit of

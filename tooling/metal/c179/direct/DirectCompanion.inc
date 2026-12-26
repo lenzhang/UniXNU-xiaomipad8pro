@@ -6,7 +6,9 @@
 // (8 for PVRTC, which is only sampled). A draw, a pass or a kernel that needs the
 // texture uses the companion; ordinary render passes (video_codec.metal) in the same command buffer decode the
 // memory into it before that encoder and encode it back after an encoder that wrote it. Nothing waits on the CPU.
-// Sampling an 8-bit two-plane 4:2:0 surface, or an XR texture, in a draw needs no companion.
+// Sampling an XR texture in a draw needs no companion. A YCbCr one always takes it, 8-bit 4:2:0 too: Apple's texture unit
+// converts every texel to RGB, chroma interpolated at its centre, and then filters; the two-plane fetch of the A830 filters
+// luma and chroma first, and its texel fetch does not interpolate chroma at all.
 // A shader-writable A8 plane in a buffer that ends at its last texel has one too (directTightPlane); copies of its
 // rows, in the same places, keep the two equal.
 
@@ -30,7 +32,7 @@ static std::optional<tex::VideoCodec> directCodec(NAMDirectTexture* texture)
     return texture && texture->layout ? tex::video_codec(texture->layout->spec().format) : std::nullopt;
 }
 
-// A coded texture whose texels no shader reads in place, except a two-plane surface in a draw (directSampledInPlace).
+// A coded texture whose texels no shader reads in place.
 static bool directTightPlane(NAMDirectTexture* texture);
 static bool directReadsCompanion(NAMDirectTexture* texture)
 {
@@ -398,16 +400,10 @@ static NAMDirectTexture* directShaderTexture(NAMDirectEncoder* encoder, NAMDirec
     return companion->sampled;
 }
 
-// A draw samples XR texels and 8-bit two-plane 4:2:0 surfaces in place (gfx_texture_classes).
+// A draw samples XR texels in place (gfx_texture_classes).
 static bool directSampledInPlace(NAMDirectTexture* texture)
 {
-    const auto& spec = texture->layout->spec();
-    if (tex::format_info(spec.format).numeric == tex::Numeric::XR)
-        return !directShaderWritesCoded(texture);
-    const auto& import = spec.linear_import;
-    return tex::format_info(spec.format).two_plane() && import && import->chroma_pitch && !(import->chroma_pitch % 64) &&
-           import->chroma_pitch < 65536 && !(import->chroma_offset % 64) && !(import->offset % 64) &&
-           !texture->layout->needs_linear_repack() && texture->layout->swizzle() == tex::identity_swizzle;
+    return tex::format_info(texture->layout->spec().format).numeric == tex::Numeric::XR && !directShaderWritesCoded(texture);
 }
 
 // Whether a draw samples the texture through another object (directDrawTexture).

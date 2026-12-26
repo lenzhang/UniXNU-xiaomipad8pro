@@ -257,6 +257,105 @@ void run(const Case& test)
     require(moved == 0, "a load and a store of " + name + " keep the picture");
 }
 
+// The filter a shader samples with: Apple's texture unit against ordinary sampling of the decoded companion, at another
+// scale than the picture's. The picture is the one of the tablet's rows (cap.ycbcr.*.linear of tooling/conformance), and
+// the bound is the rows' own: 0.012 for eight bits, 0.006 for ten.
+void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t down)
+{
+    const auto codec = *tex::video_codec(*tex::metalKey(test.format));
+    const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix) + " " + fragment.UTF8String;
+    Image image;
+    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix);
+    IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
+    IOSurfaceLock(surface, 0, nullptr);
+    for (unsigned p = 0; p < codec.planes; ++p) {
+        const bool planar = IOSurfaceGetPlaneCount(surface) != 0;
+        auto* base = static_cast<uint8_t*>(planar ? IOSurfaceGetBaseAddressOfPlane(surface, p) : IOSurfaceGetBaseAddress(surface));
+        const auto pitch = planar ? IOSurfaceGetBytesPerRowOfPlane(surface, p) : IOSurfaceGetBytesPerRow(surface);
+        const bool wide = codec.flags & PIANO_VIDEO_TEN_IN_16;
+        const auto samples = codec.elements(p, W) * tex::format_info(codec.raw[p]).bytes / (wide ? 2 : 1);
+        for (uint32_t y = 0; y < codec.rows(p, H); ++y)
+            for (uint32_t i = 0; i < samples; ++i) {
+                const unsigned code = ((i / (p ? 2 : 1)) * 11 + y * 7 + (p ? 1 + (i & 1) : 0) * 61) % 128 + 64;
+                if (wide) {
+                    const uint16_t v = uint16_t((code * 4 + (i & 3)) << 6);
+                    std::memcpy(base + y * pitch + 2 * i, &v, 2);
+                } else {
+                    base[y * pitch + i] = uint8_t(code);
+                }
+            }
+    }
+    IOSurfaceUnlock(surface, 0, nullptr);
+    planes(image, codec, false);
+    const auto matrix = test.matrix ? test.matrix : tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc));
+    const auto uniforms = tex::video_uniforms(codec, matrix, W, H);
+    const auto companion = image2d(codec.image, W, H);
+    draw(codecs, @"video_codec_vs", @"video_decode_fs", companion, image.planes[0], image.planes[1], &uniforms, sizeof uniforms);
+    const float size[4]{float(across), float(down), 0, 0};
+    std::vector<float> values[2];
+    for (unsigned side = 0; side < 2; ++side) {
+        auto target = image2d(tex::Format::rgba32_float, across, down);
+        draw(probes, @"fill_vs", fragment, target, side ? companion : image.native, nil, size, sizeof size);
+        values[side].resize(size_t(across) * down * 4);
+        [target getBytes:values[side].data() bytesPerRow:across * 16 fromRegion:MTLRegionMake2D(0, 0, across, down) mipmapLevel:0];
+    }
+    float worst = 0;
+    for (size_t i = 0; i < values[0].size(); ++i) worst = std::max(worst, std::abs(values[0][i] - values[1][i]));
+    printf("filter %-34s %ux%u worst %.5f\n", name.c_str(), across, down, worst);
+    require(worst <= (codec.ten_bit ? .006f : .012f), "filtering of " + name + " differs from Apple's device");
+}
+
+// A one-plane format without an IOSurface has no matrix: a heap's or an ordinary texture. Apple's GPU and the codec
+// read the same bytes, and leave the same bytes under the same clear, draw and blend.
+void run_plain(unsigned format)
+{
+    const auto codec = *tex::video_codec(*tex::metalKey(format));
+    const auto uniforms = tex::video_uniforms(codec, 0, W, H);
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(format) width:W height:H mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModeShared;
+    auto heapDesc = [MTLHeapDescriptor new];
+    heapDesc.storageMode = MTLStorageModeShared;
+    const auto place = [device heapTextureSizeAndAlignWithDescriptor:desc];
+    heapDesc.size = 2 * (place.size + place.align);
+    auto heap = [device newHeapWithDescriptor:heapDesc];
+    const auto pitch = codec.elements(0, W) * 4;
+    const auto region = MTLRegionMake2D(0, 0, codec.elements(0, W), H);
+    for (id<MTLTexture> native in @[[device newTextureWithDescriptor:desc], [heap newTextureWithDescriptor:desc]]) {
+        const std::string name = std::to_string(format) + (native.heap ? " in a heap" : " alone");
+        require(((NSUInteger (*)(id, SEL))objc_msgSend)(native, sel_registerName("colorSpaceConversionMatrix")) == 0, name + ": no matrix");
+        auto raw = image2d(codec.raw[0], codec.elements(0, W), H);
+        std::mt19937 random(format);
+        std::vector<uint32_t> words(size_t(codec.elements(0, W)) * H);
+        for (auto& word : words) word = uint32_t(random()) & (codec.kind == PIANO_VIDEO_WORD ? 0x3fffffffu : ~0u);
+        [native replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:words.data() bytesPerRow:pitch];
+        [raw replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:pitch];
+        auto companion = image2d(tex::Format::rgba32_float, W, H);
+        draw(codecs, @"video_codec_vs", @"video_decode_fs", companion, raw, nil, &uniforms, sizeof uniforms);
+        const auto want = texels(native), got = texels(companion);
+        float worst = 0;
+        for (size_t i = 0; i < want.size(); ++i) worst = std::max(worst, std::abs(want[i] - got[i]));
+        // As run(): half a code of interpolated chroma, here with a coefficient of one.
+        require(worst < (codec.shift_x ? .0025f : .0006f), name + ": the texels differ from Apple's device");
+
+        const float seed[4]{3, 0, 0, 0};
+        auto drawn = image2d(codec.image, W, H);
+        draw(probes, @"fill_vs", @"fill_fs", drawn, companion, nil, seed, sizeof seed);
+        draw(probes, @"fill_vs", @"fill_fs", native, companion, nil, seed, sizeof seed);
+        draw(codecs, @"video_codec_vs", @"video_encode_fs", raw, drawn, nil, &uniforms, sizeof uniforms);
+        std::vector<uint32_t> apple(words.size()), ours(words.size());
+        [native getBytes:apple.data() bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        [raw getBytes:ours.data() bytesPerRow:pitch fromRegion:region mipmapLevel:0];
+        const unsigned bits = codec.kind == PIANO_VIDEO_WORD ? 10 : 8;
+        int difference = 0;
+        for (size_t i = 0; i < ours.size(); ++i)
+            for (unsigned shift = 0; shift + bits <= 32; shift += bits)
+                difference = std::max(difference, std::abs(int(apple[i] >> shift & ((1u << bits) - 1)) - int(ours[i] >> shift & ((1u << bits) - 1))));
+        printf("plain  %-14s texels %.5f, drawn codes %d\n", name.c_str(), worst, difference);
+        require(difference <= 1, name + ": a draw leaves other codes than on Apple's device");
+    }
+}
+
 // PVRTC: Apple's GPU and pvrtc_decode_fs read the same random blocks at every mip level, texel for texel.
 void run_pvrtc(unsigned format)
 {
@@ -400,6 +499,10 @@ int main(int argc, char** argv)
             vertex float4 slope_vs(uint i [[vertex_id]])
             { const float2 p(i == 1 ? 3 : -1, i == 2 ? 3 : -1); return float4(p, .5 + .19 * p.x + .13 * p.y, 1); }
             vertex float4 fill_vs(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }
+            fragment float4 linear_fs(float4 p [[position]], texture2d<float> t [[texture(0)]], constant float4& size [[buffer(0)]])
+            { constexpr sampler s(filter::linear); return t.sample(s, p.xy / size.xy); }
+            fragment float4 nearest_fs(float4 p [[position]], texture2d<float> t [[texture(0)]], constant float4& size [[buffer(0)]])
+            { constexpr sampler s(filter::nearest); return t.sample(s, p.xy / size.xy); }
             // In-gamut colours, smooth enough that neighbours differ on both axes.
             fragment float4 fill_fs(float4 p [[position]], constant float4& seed [[buffer(0)]])
             { float2 t = p.xy / float2(48, 16); return float4(t.x * .9, t.y * .8 + .1, fract(t.x * 3 + seed.x * .1) * .5 + .25, .25 + .5 * t.y); })"
@@ -421,6 +524,26 @@ int main(int argc, char** argv)
             for (const auto& test : cases) {
                 if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(test.format)) continue;
                 try { run(test); }
+                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+            }
+            // Every plane layout with every range and matrix it can have, magnified, near its size and minified.
+            struct Family { unsigned format; uint32_t video, full; };
+            for (const auto& family : {Family{500, '420v', '420f'}, {502, '422v', '422f'}, {503, '444v', '444f'},
+                                       {501, 'yuvs', 'yuvf'}, {562, '2vuy', '2vuy'}, {505, 'x420', 'xf20'},
+                                       {506, 'x422', 'xf22'}, {507, 'x444', 'xf44'}})
+                for (unsigned matrix = 0; matrix <= 10; ++matrix) {
+                    if (matrix && matrix < 5) continue;
+                    if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(family.format)) continue;
+                    for (const auto fourcc : {family.video, family.full})
+                        for (NSString* fragment in @[@"linear_fs", @"nearest_fs"])
+                            for (const auto [across, down] : {std::array{2 * W, 2 * H}, {W + 12, H + 8}, {W - 14, H - 4}}) {
+                                try { run_filter({family.format, fourcc, matrix}, fragment, across, down); }
+                                catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
+                            }
+                }
+            for (const unsigned format : {501u, 562u, 504u}) {
+                if (getenv("FORMAT") && unsigned(atoi(getenv("FORMAT"))) != format) continue;
+                try { run_plain(format); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
             for (unsigned format = 160; format < 168; ++format) {

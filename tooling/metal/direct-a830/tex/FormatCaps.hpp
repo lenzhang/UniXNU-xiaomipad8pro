@@ -344,9 +344,6 @@ constexpr ComponentMapping formatComponents(const FormatInfo& row)
         return {zero, zero, zero, alpha};
     if (row.numeric == Numeric::XR && row.bytes == 8)
         return {blue, green, red, alpha};
-    // (Cr, Y, Cb, one), the order the shader conversion takes (gfx_convert_video_texture).
-    if (row.numeric == Numeric::Video && row.two_plane())
-        return {blue, red, green, one};
     if (row.block_width == 2)
         return {blue, red, green, alpha};
     if (row.format == Format::x24_stencil8)

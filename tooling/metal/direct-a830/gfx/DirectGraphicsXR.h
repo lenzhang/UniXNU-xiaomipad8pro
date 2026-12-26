@@ -7,7 +7,7 @@
 enum gfx_xr_class { GFX_XR_NONE, GFX_XR_BGR, GFX_XR_BGRA, GFX_XR_SRGB = 4,
                     GFX_XR_BGR_SRGB = 5, GFX_XR_BGRA_SRGB = 6 };
 
-// What a stage's texture slots hold: a gfx_xr_class, a gfx_video_class byte (DirectVideoConversion.h) or 0
+// What a stage's texture slots hold: a gfx_xr_class, or 0
 // for texels the texture unit returns finished. A pipeline has one native variant per set of classes.
 struct gfx_texture_classes {
     unsigned char slot[32];
