@@ -5,8 +5,9 @@
 #define PIANO_HALT_RECORD_H
 #include <stdint.h>
 #include "piano_halt_trace.h"
-enum { PH_FIRST = 0xA4, PH_BYTES = 28, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 25, PH_WDT = 26,
-       PH_SITE = 27, PH_MAGIC = 0xd7, PH_VERSION = 0x31, PH_CLEARING = 0xd6 };
+enum { PH_FIRST = 0xA4, PH_BYTES = 28, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 24, PH_CAUSE = 25,
+       PH_WDT = 26,
+       PH_SITE = 27, PH_MAGIC = 0xd7, PH_LEGACY = 0x31, PH_VERSION = 0x32, PH_CLEARING = 0xd6 };
 static inline const char *piano_event_name(unsigned e)
 {
     static const char *const names[] = {"idle","reboot","pass1-start","pass1-end","pass2-start","pass2-end",
@@ -36,10 +37,15 @@ static inline const char *piano_site_name(unsigned s)
 // 0 virgin, 1 previous boot, 2 interrupted clearing, -1 foreign.
 static inline int piano_record_kind(const uint8_t *r)
 {
-    if (r[0] == PH_MAGIC && r[1] == PH_VERSION) return 1;
-    if (r[0] == PH_CLEARING && (!r[1] || r[1] == PH_VERSION)) return 2;
+    bool known = r[1] == PH_VERSION || r[1] == PH_LEGACY;
+    if (r[0] == PH_MAGIC && known) return 1;
+    if (r[0] == PH_CLEARING && (!r[1] || known)) return 2;
     for (unsigned i=0; i<PH_BYTES; ++i) if (r[i]) return -1;
     return 0;
+}
+static inline unsigned piano_record_end(const uint8_t *r)
+{
+    return r[1] == PH_LEGACY ? PH_CAUSE : PH_LAST_EVENT;
 }
 static inline unsigned piano_event_slot(unsigned *next)
 {
@@ -49,14 +55,14 @@ static inline unsigned piano_event_slot(unsigned *next)
 static inline void piano_record_decode(const uint8_t *r, char *buf, unsigned size)
 {
     unsigned last=0, used=0;
-    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i)
+    for (unsigned i=PH_FIRST_EVENT; i<=piano_record_end(r) && r[i]; ++i)
         if (r[i] < PH_GPU_VETO) last=r[i];
     static const char *const watchdog[] = {"off","timer","guard","timer+guard","sleep","timer+sleep","guard+sleep","timer+guard+sleep"};
     int n=snprintf(buf,size,"last=%s resetter=%s watchdog=%s trail=",piano_event_name(last),
                    piano_site_name(r[PH_SITE]),r[PH_WDT]<8?watchdog[r[PH_WDT]]:"invalid");
     if (n<0 || (unsigned)n>=size) return;
     used=(unsigned)n;
-    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i) {
+    for (unsigned i=PH_FIRST_EVENT; i<=piano_record_end(r) && r[i]; ++i) {
         n=snprintf(buf+used,size-used,"%s%s",i==PH_FIRST_EVENT?"":">",piano_event_name(r[i]));
         if (n<0 || (unsigned)n>=size-used) return;
         used+=(unsigned)n;

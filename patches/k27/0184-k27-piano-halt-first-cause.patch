@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 16:00:00 +0800
+Subject: [PATCH] k27 0184: retain the first reset cause through short boots
+
+Give the last event slot to the first guard or fatal debugger verdict.
+One try on the shared bus covers read, conditional write and verification.
+A successor promotes older emergency or unclean evidence before rearming
+and retires the carried byte only at guard health. Keep the terminal site,
+trail and watchdog holders separate from the possibly older cause.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/arm/model_dep.c                 |  19 ++++-
+ osfmk/arm64/machine_routines.c        | 137 ++++++++++++++++++++++++++--------
+ osfmk/arm64/piano_halt_cause_policy.h |  76 +++++++++++++++++++
+ osfmk/arm64/piano_halt_record.h       |  18 +++--
+ 4 files changed, 211 insertions(+), 39 deletions(-)
+
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index 19e5181..2737d51 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -1081,6 +1081,17 @@ DebuggerPatchupThreadState(
+ }
+ #endif
+
++/* Report failure in the existing panic. No separate console lock with peers stopped. */
++static const char *
++piano_debug_timeout(bool stackshot, bool resume, int cpu)
++{
++#if defined(__arm64__) && defined(XNU_VM_GUEST)
++	extern bool piano_halt_debug_timeout(bool, bool, int);
++	if (!piano_halt_debug_timeout(stackshot, resume, cpu)) return " (first-cause unavailable)";
++#endif
++	return "";
++}
++
+ /*
+  * @function DebuggerXCallEnter
+  *
+@@ -1251,8 +1262,8 @@ DebuggerXCallEnter(
+ 		if (sync_pending == 0) {
+ 			return KERN_SUCCESS;
+ 		} else if (!proceed_on_sync_failure) {
+-			panic("%s>Debugger synch pending on cpu %d\n",
+-			    __FUNCTION__, timeout_cpu);
++			const char *status = piano_debug_timeout(is_stackshot, false, timeout_cpu);
++			panic("%s>Debugger synch pending on cpu %d%s\n", __FUNCTION__, timeout_cpu, status);
+ 		}
+ 	}
+ 	if (immediate_halt || (current_mabs_time >= max_mabs_time)) {
+@@ -1351,7 +1362,9 @@ DebuggerXCallReturn(
+
+ 	// checking debug_ack_timeout != 0 is a workaround for rdar://124242354
+ 	if (current_mabs_time >= max_mabs_time && os_atomic_load(&debug_ack_timeout, relaxed) != 0) {
+-		panic("Resuming from debugger synchronization failed: waited %llu nanoseconds\n", os_atomic_load(&debug_ack_timeout, relaxed));
++		const char *status = piano_debug_timeout(trap_is_stackshot, true, -1);
++		panic("Resuming from debugger synchronization failed: waited %llu nanoseconds%s\n",
++		    os_atomic_load(&debug_ack_timeout, relaxed), status);
+ 	}
+ }
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 96a7f67..f34d5ec 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1007,7 +1007,7 @@ ml_read_psci_conduit(void)
+ #include "piano_guard_policy.h"
+ #include "piano_halt_policy.h"
+ #include "piano_orderly_policy.h"
+-#include "piano_halt_record.h"
++#include "piano_halt_cause_policy.h"
+ #include "piano_guard_dump.h"
+ static unsigned halt_owner;
+ static void piano_record_watchdog(unsigned holders);
+@@ -1252,17 +1252,25 @@ piano_map_sdam(void)
+ 	return 0;
+ }
+
++/* A lost or debugger-stopped peer can own the bus. Try once for the first cause. */
++static bool
++halt_bus_try(boolean_t *irq)
++{
++	*irq = ml_set_interrupts_enabled(FALSE);
++	uint32_t empty = 0;
++	if (__atomic_compare_exchange_n(&piano_spmi_words.owner, &empty,
++	    0x48414c54, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
++	ml_set_interrupts_enabled(*irq);
++	return false;
++}
++
+ static bool
+ halt_bus_take(boolean_t *irq)
+ {
+ 	/* Existing clients can hold the arbiter for a full 6 ms timeout. */
+ 	unsigned limit = panic_active() ? 2000 : 20000;
+ 	for (unsigned i = 0; i < limit; ++i) {
+-		*irq = ml_set_interrupts_enabled(FALSE);
+-		uint32_t empty = 0;
+-		if (__atomic_compare_exchange_n(&piano_spmi_words.owner, &empty,
+-		    0x48414c54, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+-		ml_set_interrupts_enabled(*irq);
++		if (halt_bus_try(irq)) return true;
+ 		delay(1);
+ 	}
+ 	return false;
+@@ -1352,6 +1360,82 @@ piano_halt_reset_site(unsigned site)
+ 	piano_record(site, true);
+ }
+
++/* k27 0184. Keep the check and verified write under one ownership. A nonzero
++ * byte belongs to the first incident, even across an intervening reboot. */
++static uint8_t halt_previous;
++
++static bool
++piano_halt_capture(uint8_t cause)
++{
++	boolean_t irq;
++	if (!halt_ready || !halt_bus_try(&irq)) return false;
++	uint8_t old;
++	bool ok = halt_read(PH_FIRST + PH_CAUSE, &old) && (old || halt_write(PH_FIRST + PH_CAUSE, cause));
++	halt_bus_give(irq);
++	return ok;
++}
++
++bool piano_halt_debug_timeout(bool stackshot, bool resume, int cpu);
++bool
++piano_halt_debug_timeout(bool stackshot, bool resume, int cpu)
++{
++	return piano_halt_capture(piano_debug_cause(stackshot, resume, cpu));
++}
++
++/* Only retire a cause carried into this boot. Never clear a new verdict. */
++static void
++piano_halt_healthy(void)
++{
++	if (!halt_ready || !halt_previous) return;
++	boolean_t irq;
++	bool ok = false;
++	if (halt_bus_try(&irq)) {
++		uint8_t old;
++		ok = halt_read(PH_FIRST + PH_CAUSE, &old) && old == halt_previous && halt_write(PH_FIRST + PH_CAUSE, 0);
++		halt_bus_give(irq);
++	}
++	if (!ok) printf("piano-last-halt: first-cause clear unavailable\n");
++}
++
++/* EARLY_BOOT, bus held. Promote before invalidating the trail. Switch versions
++ * only after replacing even the last legacy event. A reset on either side of
++ * PH_CLEARING leaves a v2 cause readable, without joining two boots' trails. */
++static bool
++piano_halt_rearm(const uint8_t *r)
++{
++	halt_previous = piano_previous_cause(r);
++	/* For a clean legacy record invalidate first. Its last event may be the
++	 * only PH_FINAL suppressing a false unclean verdict on the next boot. */
++	if (!halt_previous && r[0] != PH_CLEARING && !halt_write(PH_FIRST, PH_CLEARING)) return false;
++	if (r[PH_CAUSE] != halt_previous && !halt_write(PH_FIRST + PH_CAUSE, halt_previous)) return false;
++	if (r[1] != PH_VERSION && !halt_write(PH_FIRST + 1, PH_VERSION)) return false;
++	if (halt_previous && r[0] == PH_MAGIC && !halt_write(PH_FIRST, PH_CLEARING)) return false;
++	for (unsigned i = PH_FIRST_EVENT; i < PH_BYTES; ++i)
++		if (i != PH_CAUSE && r[i] && !halt_write(PH_FIRST + i, 0)) return false;
++	return halt_write(PH_FIRST, PH_MAGIC);
++}
++
++static const char *
++piano_halt_open(char *name, unsigned size)
++{
++	uint8_t record[PH_BYTES];
++	boolean_t irq;
++	if (!halt_bus_try(&irq)) return "unavailable";
++	for (unsigned i = 0; i < PH_BYTES; ++i) {
++		if (!halt_read(PH_FIRST + i, &record[i])) {
++			halt_bus_give(irq);
++			return "unavailable";
++		}
++	}
++	int kind = piano_record_kind(record);
++	halt_ready = kind >= 0 && piano_halt_rearm(record);
++	halt_bus_give(irq);
++	if (kind < 0) strlcpy(piano_last_halt, "foreign SDAM contents", sizeof(piano_last_halt));
++	else if (kind == 1) piano_record_decode(record, piano_last_halt, sizeof(piano_last_halt));
++	else strlcpy(piano_last_halt, kind ? "interrupted boot initialization" : "no previous record", sizeof(piano_last_halt));
++	return kind >= 0 ? piano_cause_name(halt_previous, name, size) : "unavailable";
++}
++
+ static void
+ piano_last_halt_init(void)
+ {
+@@ -1362,26 +1446,13 @@ piano_last_halt_init(void)
+ 	if (SecureDTLookupEntry(NULL, "/arm-io/piano-bt", &board) != kSuccess &&
+ 	    (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	     SecureDTGetProperty(chosen, "piano-extra-ram", &prop, &size) != kSuccess)) return;
+-	uint8_t record[PH_BYTES], firmware = 0;
+-	if (piano_map_sdam()) goto done;
+-	(void)halt_read(PIANO_FW_SITE_OFFSET, &firmware);
+-	for (unsigned i = 0; i < PH_BYTES; ++i)
+-		if (!halt_read(PH_FIRST + i, &record[i])) goto done;
+-	int kind = piano_record_kind(record);
+-	if (kind < 0) {
+-		strlcpy(piano_last_halt, "foreign SDAM contents", sizeof(piano_last_halt));
+-		goto done;
++	uint8_t firmware = 0;
++	char name[48];
++	const char *cause = "unavailable";
++	if (!piano_map_sdam()) {
++		(void)halt_read(PIANO_FW_SITE_OFFSET, &firmware);
++		cause = piano_halt_open(name, sizeof(name));
+ 	}
+-	if (kind == 1) piano_record_decode(record, piano_last_halt, sizeof(piano_last_halt));
+-	else strlcpy(piano_last_halt, kind ? "interrupted boot initialization" : "no previous record", sizeof(piano_last_halt));
+-	// Invalidate before clearing so a reset during early boot cannot publish
+-	// two boots as one trail. An interrupted initialization is retryable.
+-	if (!halt_write(PH_FIRST, PH_CLEARING)) goto done;
+-	for (unsigned i = PH_FIRST_EVENT; i < PH_BYTES; ++i)
+-		if (record[i] && !halt_write(PH_FIRST + i, 0)) goto done;
+-	if (!halt_write(PH_FIRST + 1, PH_VERSION) || !halt_write(PH_FIRST, PH_MAGIC)) goto done;
+-	halt_ready = true;
+-done:
+ 	if (piano_fw_ours(firmware)) {
+ 		static const char *const names[] = {"selector-fastboot","picker-flag","bootguard-fastboot",
+ 		    "bootguard-off","tools-fastboot","UniXNU-restart","UniXNU-off","menu-restart","menu-off","fastboot-reboot"};
+@@ -1390,7 +1461,10 @@ done:
+ 		if (!halt_write(PIANO_FW_SITE_OFFSET, 0))
+ 			strlcat(piano_last_halt, " (firmware byte uncleared)", sizeof(piano_last_halt));
+ 	}
+-	printf("piano-last-halt: %s%s\n", piano_last_halt, halt_ready ? "" : " (recorder unavailable)");
++	/* Put cause and recorder status ahead of a possibly console-truncated trail. The sysctl keeps the full trail. */
++	printf("piano-last-halt: first-cause=%s | %s%s\n", cause, halt_ready ? "" : "(recorder unavailable) ", piano_last_halt);
++	strlcat(piano_last_halt, " first-cause=", sizeof(piano_last_halt));
++	strlcat(piano_last_halt, cause, sizeof(piano_last_halt));
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, piano_last_halt_init);
+
+@@ -2134,6 +2208,7 @@ piano_guard_healthy(uint64_t now)
+ 		}
+ 	}
+ 	piano_guard_retry_clear();   /* k27 0145: a healthy installed boot hands the next failure the full budget again */
++	piano_halt_healthy();
+ 	piano_guard_log();
+ }
+
+@@ -2150,10 +2225,11 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		if (stuck >= 0 && piano_halt_claim(PH_EMERGENCY)) {
+ 			piano_guard_stuck = stuck;
+ 			piano_guard_silent = true;
++			const char *status = piano_halt_capture(piano_guard_cause(stuck)) ? "" : " (first-cause unavailable)";
+ 			piano_guard_retry_reset();   /* k27 0145: the reason for this reset is decided before the verdict names where it lands */
+ 			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
+-			    "into %s\n", stuck, PIANO_GUARD_QUIET_TICKS,
+-			    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
++			    "into %s%s\n", stuck, PIANO_GUARD_QUIET_TICKS,
++			    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system", status);
+ 			piano_guard_dump(stuck, now / NSEC_PER_MSEC);   /* k27 0141: what every CPU was doing, before the reset */
+ 			delay(200000);
+ 			piano_psci_reset(PR_GUARD_CPU);
+@@ -2172,9 +2248,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		piano_guard_decided_ns = now;
+ 		piano_guard_state = PIANO_GUARD_FAILED;
+ 		piano_guard_silent = true;
++		const char *status = piano_halt_capture(PHC_NO_EXEC) ? "" : " (first-cause unavailable)";
+ 		piano_guard_retry_reset();   /* k27 0145: the reason for this reset is decided before the verdict names where it lands */
+-		printf("piano-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s\n", piano_guard_secs,
+-		    piano_guard_exec_name, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
++		printf("piano-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s%s\n", piano_guard_secs,
++		    piano_guard_exec_name, piano_guard_reason == 2 ? "ABL fastboot" : "the installed system", status);
+ 		piano_guard_log();
+ 		delay(200000);
+ 		piano_psci_reset(PR_GUARD_EXEC);
+diff --git a/osfmk/arm64/piano_halt_cause_policy.h b/osfmk/arm64/piano_halt_cause_policy.h
+new file mode 100644
+index 0000000..2648190
+--- /dev/null
++++ b/osfmk/arm64/piano_halt_cause_policy.h
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++/* k27 0184. A first cause may be older than the trail and terminal site. */
++#ifndef PIANO_HALT_CAUSE_POLICY_H
++#define PIANO_HALT_CAUSE_POLICY_H
++
++#include "piano_halt_record.h"
++
++enum {
++	PHC_NONE = 0,
++	/* A reset between replacing the last legacy event and publishing v2 must
++	 * still see a panic there as a panic. All other causes are outside the
++	 * event alphabet and can be inferred again from the site or holders. */
++	PHC_PANIC = PH_PANIC,
++	PHC_GUARD = 0x40, PHC_NO_EXEC = 0x48, PHC_UNCLEAN = 0x49,
++	PHC_DEBUG = 0x50, PHC_STACKSHOT = 0x60, PHC_UNKNOWN = 8, PHC_RESUME = 9,
++	PHC_SITE = 0x80
++};
++
++static inline uint8_t
++piano_guard_cause(int cpu)
++{
++	return (unsigned)cpu < 8 ? (uint8_t)(PHC_GUARD + cpu) : PHC_SITE + PR_GUARD_CPU;
++}
++
++static inline uint8_t
++piano_debug_cause(bool stackshot, bool resume, int cpu)
++{
++	return (uint8_t)((stackshot ? PHC_STACKSHOT : PHC_DEBUG) +
++	       (resume ? PHC_RESUME : (unsigned)cpu < 8 ? cpu : PHC_UNKNOWN));
++}
++
++static inline bool
++piano_emergency_site(unsigned s)
++{
++	return s == PR_GUARD_CPU || s == PR_GUARD_EXEC || s == PR_GUARD_TEST ||
++	       (s >= PR_PANIC_PE_RESET && s <= PR_PANIC_FALLBACK_OFF) ||
++	       (s > PR_GPU_OFF && s <= PR_GPU_OFF + 6) ||
++	       (s > PR_GPU_RESET && s <= PR_GPU_RESET + 6);
++}
++
++/* Called only on an owned record. Never infer from a partially erased trail. */
++static inline uint8_t
++piano_previous_cause(const uint8_t *r)
++{
++	if (r[1] == PH_VERSION && r[PH_CAUSE]) return r[PH_CAUSE];
++	if (r[0] != PH_MAGIC) return PHC_NONE;
++	if (piano_emergency_site(r[PH_SITE])) return PHC_SITE + r[PH_SITE];
++	bool final = false;
++	for (unsigned i = PH_FIRST_EVENT; i <= piano_record_end(r) && r[i]; ++i) {
++		if (r[i] == PH_PANIC || r[i] == PH_USB_PANIC || r[i] == PH_TIMEOUT) return PHC_PANIC;
++		if (r[i] == PH_FINAL) final = true;
++	}
++	return !final && r[PH_SITE] == PR_NONE && r[PH_WDT] && r[PH_WDT] < 8 ? PHC_UNCLEAN : PHC_NONE;
++}
++
++static inline const char *
++piano_cause_name(unsigned c, char *buf, unsigned size)
++{
++	if (c == PHC_NONE) return "none";
++	if (c == PHC_UNCLEAN) return "unclean, no recorded resetter";
++	if (c == PHC_PANIC) return "panic";
++	if (c == PHC_NO_EXEC) return "guard-no-exec";
++	if (c >= PHC_SITE && piano_emergency_site(c - PHC_SITE)) return piano_site_name(c - PHC_SITE);
++	if (c >= PHC_GUARD && c < PHC_GUARD + 8) {
++		snprintf(buf, size, "guard-stuck-CPU%u", c - PHC_GUARD);
++		return buf;
++	}
++	unsigned base = c >= PHC_STACKSHOT ? PHC_STACKSHOT : PHC_DEBUG;
++	if (c < base || c > base + PHC_RESUME) return "unavailable";
++	const char *who = base == PHC_STACKSHOT ? "stackshot" : "debugger";
++	if (c == base + PHC_RESUME) snprintf(buf, size, "%s-resume-timeout", who);
++	else if (c == base + PHC_UNKNOWN) snprintf(buf, size, "%s-stop-timeout-unknown", who);
++	else snprintf(buf, size, "%s-stop-timeout-CPU%u", who, c - base);
++	return buf;
++}
++#endif
+diff --git a/osfmk/arm64/piano_halt_record.h b/osfmk/arm64/piano_halt_record.h
+index 46f8469..bd11f9b 100644
+--- a/osfmk/arm64/piano_halt_record.h
++++ b/osfmk/arm64/piano_halt_record.h
+@@ -5,8 +5,9 @@
+ #define PIANO_HALT_RECORD_H
+ #include <stdint.h>
+ #include "piano_halt_trace.h"
+-enum { PH_FIRST = 0xA4, PH_BYTES = 28, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 25, PH_WDT = 26,
+-       PH_SITE = 27, PH_MAGIC = 0xd7, PH_VERSION = 0x31, PH_CLEARING = 0xd6 };
++enum { PH_FIRST = 0xA4, PH_BYTES = 28, PH_FIRST_EVENT = 2, PH_LAST_EVENT = 24, PH_CAUSE = 25,
++       PH_WDT = 26,
++       PH_SITE = 27, PH_MAGIC = 0xd7, PH_LEGACY = 0x31, PH_VERSION = 0x32, PH_CLEARING = 0xd6 };
+ static inline const char *piano_event_name(unsigned e)
+ {
+     static const char *const names[] = {"idle","reboot","pass1-start","pass1-end","pass2-start","pass2-end",
+@@ -36,11 +37,16 @@ static inline const char *piano_site_name(unsigned s)
+ // 0 virgin, 1 previous boot, 2 interrupted clearing, -1 foreign.
+ static inline int piano_record_kind(const uint8_t *r)
+ {
+-    if (r[0] == PH_MAGIC && r[1] == PH_VERSION) return 1;
+-    if (r[0] == PH_CLEARING && (!r[1] || r[1] == PH_VERSION)) return 2;
++    bool known = r[1] == PH_VERSION || r[1] == PH_LEGACY;
++    if (r[0] == PH_MAGIC && known) return 1;
++    if (r[0] == PH_CLEARING && (!r[1] || known)) return 2;
+     for (unsigned i=0; i<PH_BYTES; ++i) if (r[i]) return -1;
+     return 0;
+ }
++static inline unsigned piano_record_end(const uint8_t *r)
++{
++    return r[1] == PH_LEGACY ? PH_CAUSE : PH_LAST_EVENT;
++}
+ static inline unsigned piano_event_slot(unsigned *next)
+ {
+     // Preserve the prefix and the latest event in an exceptionally long walk.
+@@ -49,14 +55,14 @@ static inline unsigned piano_event_slot(unsigned *next)
+ static inline void piano_record_decode(const uint8_t *r, char *buf, unsigned size)
+ {
+     unsigned last=0, used=0;
+-    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i)
++    for (unsigned i=PH_FIRST_EVENT; i<=piano_record_end(r) && r[i]; ++i)
+         if (r[i] < PH_GPU_VETO) last=r[i];
+     static const char *const watchdog[] = {"off","timer","guard","timer+guard","sleep","timer+sleep","guard+sleep","timer+guard+sleep"};
+     int n=snprintf(buf,size,"last=%s resetter=%s watchdog=%s trail=",piano_event_name(last),
+                    piano_site_name(r[PH_SITE]),r[PH_WDT]<8?watchdog[r[PH_WDT]]:"invalid");
+     if (n<0 || (unsigned)n>=size) return;
+     used=(unsigned)n;
+-    for (unsigned i=PH_FIRST_EVENT; i<=PH_LAST_EVENT && r[i]; ++i) {
++    for (unsigned i=PH_FIRST_EVENT; i<=piano_record_end(r) && r[i]; ++i) {
+         n=snprintf(buf+used,size-used,"%s%s",i==PH_FIRST_EVENT?"":">",piano_event_name(r[i]));
+         if (n<0 || (unsigned)n>=size-used) return;
+         used+=(unsigned)n;
