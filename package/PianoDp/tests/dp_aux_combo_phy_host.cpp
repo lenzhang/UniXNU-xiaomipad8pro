@@ -2090,13 +2090,13 @@ void chargerSwaps()
   charge.hwAicl = 0;
   setCable(charge, true, wall);
   CHECK(charge.untilOn() && charge.bus == 9000 && charge.contract.mv == 9000);
-  CHECK(charge.wrote(PIANO_CHG_FCC, 3200) && charge.icl < 1600);
+  CHECK(charge.wrote(PIANO_CHG_FCC, 3000) && charge.icl < 1600);
   charge.hwAicl = 1;
   charge.ticks(4);
-  CHECK(charge.icl == 1600 && charge.fcc == 3200);
+  CHECK(charge.icl == 1600 && charge.fcc == 3000);
   for (auto &gauge : charge.packs) gauge.tempDeciC = 460;
   charge.ticks(6);
-  CHECK(charge.bus == 5000 && charge.icl <= 1600 && charge.fcc < 3200);
+  CHECK(charge.bus == 5000 && charge.icl <= 1600 && charge.fcc < 3000);
   for (auto &gauge : charge.packs) gauge.tempDeciC = 300;
   CHECK(charge.untilOn(30));
   for (auto &gauge : charge.packs) gauge.socPct = 80;
@@ -2300,7 +2300,7 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
   port.connect(297000000);
   const size_t ssStores = port.usbPhy.stores.size();
   CHECK(port.loan.phase == LoanPhase::host && port.charging.bus == 9000);
-  CHECK(port.charging.icl == 1600 && port.charging.fcc == 3200);
+  CHECK(port.charging.icl == 1600 && port.charging.fcc == 3000);
 
   if (unplugMonitorFirst) {
     CHECK(port.pan(event(pin, flip, false)) == DpDiscoveryStatus::Disconnected);
