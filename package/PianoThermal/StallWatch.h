@@ -14,7 +14,7 @@ namespace pianothermal::stall {
 enum class Pace : uint8_t { none, rest, load, hot };
 constexpr unsigned kPaces = 4;
 
-// The limits, from the end of a pass (or from the event that brought the load or the trip) to the end of the next one.
+// The limits, from the top of a pass (or from the event that brought the load or the trip) to the end of the next one.
 //   load  the die rises 299 C/s at most (eight loops, cold: thload/samples.txt lines 11-12); the thread's own cadence is the 100 ms
 //         guard, 112.5 ms with the timer's leeway. 150 ms and the 20 ms a cut needs are 51 C: a die at 47 C reaches 98 C.
 //   hot   over 85 C (the threshold interrupt starts it): 30 C to the cut at 299 C/s are 100 ms; less the 20 ms. From the 95 C trip,
