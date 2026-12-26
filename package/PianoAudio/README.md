@@ -44,7 +44,7 @@ See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-
 | `AudioLive.{h,c}` | levels 8-10: the devices' rings and flags, the speaker and mic paths over two sequencers, one command at a time, the drift controller, the master volume |
 | `AudioVa.{h,c}` | level 10: the VA macro's DMIC path and the LPI DMIC pins as register values |
 | `Fs19xx.{h,c}` | the amplifiers: registers, probe, the `fs19xx.fsm` container (read at run time, never committed), the safety filter, the power sequences, status |
-| `AudioAmps.{h,c}` | the four amplifiers as a group: reset, all or none, the preset's verdict, the test gain, the way down |
+| `AudioAmps.{h,c}` | the four amplifiers, each on its own: reset, the preset's verdict, the test gain, the way down, loss and recovery, the `machdep.piano_audio_amps` line |
 | `AudioPreset.{h,c}`, `FatVolume.{h,c}` | the preset read from the ESP (FatVolume: PianoPower's, copied) |
 | `AudioSha256.{h,c}` | the stock preset's published size and digest |
 | `AudioSafety.{h,c}` | the output chain (slots, DC blocker, gain <= 0 dB, fades, ceiling <= -1 dBFS), the test tone, the walk, the stream guard, the PCM ring |
