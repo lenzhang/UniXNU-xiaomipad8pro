@@ -5,6 +5,7 @@ extern "C" {
 #include "GeniSpi.h"
 }
 #include "TouchNative.h"
+#include "PenFixture.h"
 #include "TouchPower.h"
 #include "TouchPace.h"
 #include <algorithm>
@@ -560,6 +561,76 @@ void testSleep()
   }
 }
 
+void testPenInterleave()
+{
+  using namespace pianotouch::stylus;
+  enum class End { disconnect, detach, sleep, userChange, silence, watchdog };
+  for (auto reason : {End::disconnect, End::detach, End::sleep, End::userChange, End::silence, End::watchdog}) {
+    NativeRig r;
+    r.learn();
+    const auto two = fingers();
+    CHECK(r.poll(scene(1, std::span(two).first(2))) == ReadResult::decoded);
+    const auto ids = slotIds(r.native);
+    const auto last = r.stall.lastDecodedMs;
+    const PenBinding owner{7, {3, kPressureReportId, kInputReport}, {4, kButtonsReportId, kInputReport}};
+    PenFusion pen(owner, 100);
+    const uint8_t pressure[kAttHeaderBytes + kPressureReportBytes] = {kAttNotification, 3, 0, kPressureReportId, 1, 2};
+    CHECK(!pen.pressure(r.now, {7, r.now}, pressure, sizeof pressure).count);
+    const auto burst = penfixture::stylusFrame(2);
+    CHECK(r.poll(burst) == ReadResult::otherType && !r.out.count);
+    const PenSolution position{2, {987, 765}, -40, 31, Tool::nib, true};
+    auto readPen = [&] {
+      return pen.panelFrame(r.now, {7, r.now}, r.frame.data(), r.frame.size(), &position);
+    };
+    const auto start = readPen();
+    CHECK(start.count == 2 && start.changes[0].phase == Phase::arrive && start.changes[1].phase == Phase::down);
+    CHECK(r.poll(burst) == ReadResult::duplicate && !readPen().count);
+    CHECK(r.stall.lastDecodedMs == last && slotIds(r.native) == ids && nativeOpen(r.native) == 2);
+    CHECK(r.poll(scene(3, std::span(two).first(2))) == ReadResult::decoded && slotIds(r.native) == ids);
+
+    PenUpdate end;
+    if (reason == End::watchdog) {
+      auto reset = burst;
+      std::fill_n(reset.data() + 1, 6, 0xfe);
+      CHECK(r.poll(reset) == ReadResult::watchdog);
+      end = readPen();
+    } else if (reason == End::silence) {
+      // Finger traffic does not keep the last solved point alive.
+      for (uint16_t n = 4; n <= 15; ++n) CHECK(r.poll(scene(n, std::span(two).first(2))) == ReadResult::decoded);
+      end = pen.poll(r.now);
+    } else {
+      if (reason == End::sleep) CHECK(r.powerPass(true, 1) == PowerStep::suspend);
+      // All ownership losses close the same session. There is no live
+      // callback or sleep observer for the pen on this board yet.
+      end = pen.disconnect();
+    }
+    CHECK(end.count == 2 && end.changes[0].phase == Phase::up && end.changes[1].phase == Phase::depart);
+    PenSample up{}, leave{};
+    CHECK(decodePenReport(end.changes[0].report, kPenReportBytes, up) && up.axes.flags == kInRange && !up.axes.pressure);
+    CHECK(decodePenReport(end.changes[1].report, kPenReportBytes, leave) && !leave.axes.flags && !leave.axes.buttons);
+    CHECK(!pen.disconnect().count && !readPen().count);
+    // A replacement owner may receive callbacks from the last session
+    // with the same handles and even the same frame numbers.
+    if (reason == End::userChange || reason == End::detach) {
+      PenFusion next({8, owner.force, owner.usage}, 100);
+      CHECK(!next.pressure(r.now, {7, r.now}, pressure, sizeof pressure).count);
+      CHECK(!next.panelFrame(r.now, {7, r.now}, burst.data(), burst.size(), &position).count);
+      const auto again = next.panelFrame(r.now, {8, r.now}, burst.data(), burst.size(), &position);
+      CHECK(again.count == 2 && again.changes[1].phase == Phase::hover);
+      CHECK(next.disconnect().count == 1);
+    }
+    if (reason == End::sleep) CHECK(r.powerPass(false, 1) == PowerStep::resume);
+    if (reason == End::sleep || reason == End::watchdog) CHECK(r.native.cancels == 2);
+    else CHECK(slotIds(r.native) == ids && r.native.cancels == 0);
+    for (uint16_t n = 16; n <= 21; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
+    CHECK(nativeIdle(r.native) && nativeBalanced(r.native) && !r.rearm.waiting);
+    CHECK(r.poll(scene(22, std::span(two).first(1))) == ReadResult::decoded && nativeOpen(r.native) == 1);
+    CHECK(r.native.downs == 3 && nativeBalanced(r.native) && !r.panel.penScanning);
+    for (uint16_t n = 23; n <= 28; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
+    CHECK(nativeIdle(r.native) && nativeBalanced(r.native));
+  }
+}
+
 void testDuplicateFramesDuringGesture()
 {
   NativeRig r;
@@ -729,6 +800,7 @@ void testCorruptedBursts()
 
 int main()
 {
+  testPenInterleave();
   testContactChurn();
   testContendedSlotReuse();
   testBounds();

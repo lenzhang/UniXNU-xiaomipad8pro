@@ -24,6 +24,7 @@
 //     the HID stream (the model's per-transducer touch and range state) and on the counters (downs = ups + cancels + down now).
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. touch_native_host.cpp -o /tmp/touch_native_host && /tmp/touch_native_host
 #include "TouchNative.h"
+#include "PenFixture.h"
 #include "TouchScreenHid.h"
 #include "TouchInject.h"
 #include "TouchTrack.h"
@@ -485,6 +486,42 @@ static void testSlotOverflow()
   for (unsigned s = 0; s < kScreenSlots; ++s) CHECK((o.report[0][1 + kScreenSlotBytes * s] & kSlotTip) == 0);
   nativeUpdate(r, nullptr, 0, kPanelW, kPanelH, kPanelW, kPanelH, o);
   CHECK(o.count == 0 && nativeIdle(r));
+}
+
+static void testPenBesideFingers()
+{
+  using namespace pianotouch::stylus;
+  Rig rig(true);
+  rig.degrees = 90;
+  const auto fingersAndPalm = [&](int delta) {
+    rig.frame({{400 + delta, 1800, kFingerNodes}, {1200, 650, kFingerNodes}, {2500, 900, 90}});
+  };
+  for (int i = 0; i < 4; ++i) fingersAndPalm(0);
+  CHECK(nativeOpen(rig.r) == 2 && rig.tr.palmPoints >= 4);
+  const auto first = rig.transitions();
+  const PenBinding binding{9, {17, kPressureReportId, kInputReport}, {18, kButtonsReportId, kInputReport}};
+  PenFusion pen(binding, 100, rig.degrees);
+  const auto f = penfixture::stylusFrame(1);
+  const PenSolution solved{1, {400, 1800}, -21, 15, Tool::nib, true};
+  const auto entry = pen.panelFrame(rig.now, {9, rig.now}, f.data(), f.size(), &solved);
+  CHECK(entry.count == 2 && entry.changes[0].phase == Phase::arrive && entry.changes[1].phase == Phase::hover);
+  PenSample hover{};
+  CHECK(decodePenReport(entry.changes[1].report, kPenReportBytes, hover));
+  // Model the display mapping once, independently of the tilt transform.
+  CHECK(hover.point.x == 400 && hover.point.y == 1800 && hover.axes.tiltX == -15 && hover.axes.tiltY == -21);
+  const auto display = pat_rotate(rig.degrees, hover.point.x, hover.point.y, kPanelW, kPanelH);
+  CHECK(display.x == 335 && display.y == 400 && display.width == 2136 && display.height == 3200);
+  for (int i = 1; i <= 5; ++i) fingersAndPalm(i * 10);
+  CHECK(rig.transitions() == first && nativeOpen(rig.r) == 2 && nativeBalanced(rig.r));
+  const auto end = pen.disconnect();
+  CHECK(end.count == 1 && end.changes[0].phase == Phase::depart);
+  fingersAndPalm(70);
+  CHECK(rig.transitions() == first && rig.r.cancels == 0);
+  rig.lift();
+  CHECK(rig.r.downs == 2 && rig.r.ups == 2 && nativeIdle(rig.r) && nativeBalanced(rig.r));
+  for (int i = 0; i < 4; ++i) rig.frame({{500, 500, kFingerNodes}});
+  rig.lift();
+  CHECK(rig.r.downs == 3 && rig.r.ups == 3 && !rig.r.cancels && rig.transitions().size() == 6);
 }
 
 static void testPalms()
@@ -1151,6 +1188,7 @@ static void testUuid()
 
 int main()
 {
+  testPenBesideFingers();
   testUuid();
   testDescriptor();
   testDriverModel();
