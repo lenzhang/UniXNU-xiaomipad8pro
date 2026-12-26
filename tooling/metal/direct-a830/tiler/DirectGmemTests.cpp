@@ -720,14 +720,14 @@ void packets()
             } else if (packet.id == CP_BLIT) {
                 ++blits;
                 const auto src = regs.at(0xb2c0), dst = regs.at(REG_A6XX_RB_A2D_DEST_BUFFER_INFO);
-                const auto control = regs.at(REG_A6XX_RB_A2D_BLT_CNTL), output = regs.at(REG_A8XX_SP_A2D_OUTPUT_INFO);
+                const auto control = regs.at(REG_A6XX_RB_A2D_BLT_CNTL), output = regs.at(0xa9bf /* SP_A2D_OUTPUT_INFO */);
                 check((src & 0xff) == c.source && (dst & 0xff) == c.target, name + ": formats");
                 check(bool(src & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SRGB) == c.srgb && bool(dst & A6XX_RB_A2D_DEST_BUFFER_INFO_SRGB) == c.srgb &&
-                      bool(output & A8XX_SP_A2D_OUTPUT_INFO_SRGB) == c.srgb, name + ": averages linear light");
+                      bool(output & A6XX_SP_A2D_OUTPUT_INFO_SRGB) == c.srgb, name + ": averages linear light");
                 check(bool(src & A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES_AVERAGE), name + ": averages the samples");
                 check((control & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK) == A6XX_RB_A2D_BLT_CNTL_IFMT(c.between), name + ": intermediate");
-                check((output & A8XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT__MASK) ==
-                      A8XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT(a6xx_format(c.output)), name + ": output");
+                check((output & A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT__MASK) ==
+                      A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT(a6xx_format(c.output)), name + ": output");
             } else if (packet.id == CP_EVENT_WRITE7 && packet.payload[0] == CCU_RESOLVE && (regs.at(0x88e3) & 3) == 0) {
                 ++events;
             }
