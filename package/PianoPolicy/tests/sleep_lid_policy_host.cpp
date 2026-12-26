@@ -360,7 +360,7 @@ void preSleepLevelsAndStaleSamples()
   poll(model, 1061, kClosed);
   assert(!model.lidWakeArmed());
   poll(model, 1062, kClosed);
-  assert(model.phase() == Phase::asleep && model.lidWakeArmed());  // Put away after it fell asleep (k27 0184).
+  assert(model.phase() == Phase::asleep && model.lidWakeArmed());  // Put away after it fell asleep (k27 0186).
   confirm(model, 1063, kOpen);
   checkRestored(model, Outcome::lidOpen);
 }

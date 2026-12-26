@@ -119,7 +119,7 @@ struct piano_pm_wake {
 };
 
 /* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (the hall line low:
- * closed) wakes by opening only, also when it closed after the suspend began (k27 0184); the keyboard's status line only with the
+ * closed) wakes by opening only, also when it closed after the suspend began (k27 0186); the keyboard's status line only with the
  * cover open and its owner latching rising edges (raw status), after clearing the previous epoch's latch; USB on any attach
  * change. Without a hall reading at entry neither the cover nor the keyboard is a source of this suspend. */
 static inline void
@@ -150,7 +150,7 @@ piano_pm_wake_arm(struct piano_pm_wake *b, uint32_t wanted, bool pon_present, bo
 	}
 }
 
-/* k27 0184: after an open entry require a full second between readable closed samples. IPIs and empty
+/* k27 0186: after an open entry require a full second between readable closed samples. IPIs and empty
  * returns can bring the next poll almost immediately. CNTFRQ_EL0 gives the exact tick count for one second.
  * Once closed, only two successive open readings wake. A latched key under the cover must never wake later. */
 static inline bool

@@ -440,7 +440,7 @@ void wakeSources(std::mt19937 &random)
   }
   {
     Cycle cycle(sleep, random);
-    cycle.startWfi();  // Put away after it fell asleep (k27 0184): closed for a full second, a key pressed under the cover.
+    cycle.startWfi();  // Put away after it fell asleep (k27 0186): closed for a full second, a key pressed under the cover.
     const auto closedAt = sleep.pollDue.value();
     for (auto at = closedAt; at - closedAt <= 1000; at += kPollInterval) {
       assert(sleep.poll(cycle.id, at, {.hall = 0, .keyboard = at - closedAt >= 400}));

@@ -180,7 +180,7 @@ test_wake(void)
 	CHECK(!(b.src & PIANO_SRC_USB), "no Type-C reading: not armed");
 }
 
-/* k27 0184: the cover as a wake source when it closes after the suspend began, and the keyboard under it. A sequence has one
+/* k27 0186: the cover as a wake source when it closes after the suspend began, and the keyboard under it. A sequence has one
  * character per poll: 'o' the hall line reads open, 'c' closed, 'x' no reading, 'O' 'C' 'X' the same with an edge latched on the
  * keyboard's line in this poll. The latch keeps an edge, as gpio95's INTR_STATUS does: once set it reads set at every later poll. */
 #define COVER_KEYS (PIANO_SRC_POWER | PIANO_SRC_LID | PIANO_SRC_KEYBOARD)   /* the installed mask, 19 */

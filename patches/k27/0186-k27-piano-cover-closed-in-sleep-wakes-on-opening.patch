@@ -28,7 +28,7 @@ The policy is host-tested: UniXNU-piano tooling/k27/test-piano-pm.sh.
  2 files changed, 64 insertions(+), 23 deletions(-)
 
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
-index b11d990..1c1e664 100644
+index b11d990..ddcd0b2 100644
 --- a/osfmk/arm64/piano_pm.c
 +++ b/osfmk/arm64/piano_pm.c
 @@ -1363,13 +1363,16 @@ piano_wake_baseline(struct piano_pm_wake *b)
@@ -43,7 +43,7 @@ index b11d990..1c1e664 100644
  	bool usb_ok = (b->src & PIANO_SRC_USB) && piano_spmi_read(piano_typec_apid, 0x0b, &misc, 1) == 0;
 -	return piano_pm_wake_check(b, pon_ok, pon, (b->src & PIANO_SRC_LID) ? piano_hall[1] : 0,
 -	    (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0, usb_ok, misc);
-+	/* k27 0184: the keyboard's latch first, so that the hall reading that judges its edge is the later one */
++	/* k27 0186: the keyboard's latch first, so that the hall reading that judges its edge is the later one */
 +	const uint32_t kbd = (b->src & PIANO_SRC_KEYBOARD) ? piano_kbd_status[3] : 0;
 +	const uint32_t hall = (b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) ? piano_hall[1] : 0;
 +	*now = piano_counter();   /* this poll's timestamp also drives the limit and watchdog */
@@ -82,7 +82,7 @@ index b11d990..1c1e664 100644
  	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
  	    piano_wdt_on ? "armed (32 s bite)" : "off");
 diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
-index 056516f..306c2b5 100644
+index 056516f..6d75d9a 100644
 --- a/osfmk/arm64/piano_pm_policy.h
 +++ b/osfmk/arm64/piano_pm_policy.h
 @@ -104,23 +104,32 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
@@ -107,7 +107,7 @@ index 056516f..306c2b5 100644
 - * (armed when it reads closed: the hall line low); the keyboard's status line only with the cover open and its owner latching
 - * rising edges (raw status), after clearing the previous epoch's latch; USB on any attach change. */
 +/* Arm the wanted sources from their first readings (an *_ok false: that source did not read). The cover (the hall line low:
-+ * closed) wakes by opening only, also when it closed after the suspend began (k27 0184); the keyboard's status line only with the
++ * closed) wakes by opening only, also when it closed after the suspend began (k27 0186); the keyboard's status line only with the
 + * cover open and its owner latching rising edges (raw status), after clearing the previous epoch's latch; USB on any attach
 + * change. Without a hall reading at entry neither the cover nor the keyboard is a source of this suspend. */
  static inline void
@@ -141,7 +141,7 @@ index 056516f..306c2b5 100644
  	}
  }
  
-+/* k27 0184: after an open entry require a full second between readable closed samples. IPIs and empty
++/* k27 0186: after an open entry require a full second between readable closed samples. IPIs and empty
 + * returns can bring the next poll almost immediately. CNTFRQ_EL0 gives the exact tick count for one second.
 + * Once closed, only two successive open readings wake. A latched key under the cover must never wake later. */
 +static inline bool

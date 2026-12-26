@@ -10,7 +10,7 @@ Patches 0130-0134 import the discontiguous-physical-memory set that [yzddmr6/one
 
 Patches 0164 and 0165 adapt [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) `7ad4c76`, `patches/xnu-x1e/0032-x1e-user-ssbs-default.patch` and `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`. That project is MIT licensed (Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors); its XNU patches are APSL-2.0, as this series.
 
-Patch 0184 adapts [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) `fde0d6e4c4d823eb2d64a14861ae45dbe18c915d`, `kernel/patches/xnu-12377.121.6/local/arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch` (APSL-2.0, as this series): the arm step keeps whether the cover reads closed, and a cover that closes later counts too. Its interrupt part is not taken.
+Patch 0186 adapts [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) `fde0d6e4c4d823eb2d64a14861ae45dbe18c915d`, `kernel/patches/xnu-12377.121.6/local/arm64-wake-when-a-cover-that-closed-during-sleep-opens.patch` (APSL-2.0, as this series): the arm step keeps whether the cover reads closed, and a cover that closes later counts too. Its interrupt part is not taken.
 
 Copyright (c) 2026, UniXNU contributors. All rights reserved.
 

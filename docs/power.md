@@ -351,14 +351,14 @@ Read by the kernel between polls, with no driver code, through registers the dri
 | Bit (`piano-sleep-wake`) | Source | Read | Rule |
 |---|---|---|---|
 | 1 (default) | power key | PMK8550 PON (SID 0, PPID 0x013) INT_RT_STS 0x10 bit 7, SPMI observer channel | a press (released → pressed); the key held at entry (the press that asked for sleep) does not wake until it is released and pressed again |
-| 2 | cover opening | TLMM gpio80 IO bit 0 (low = closed) | wakes when a closed cover opens (two open readings in a row); closing never wakes. Closed at entry qualifies immediately. Later closures need at least 1 s of consecutive closed readings (k27 0184, below) |
+| 2 | cover opening | TLMM gpio80 IO bit 0 (low = closed) | wakes when a closed cover opens (two open readings in a row); closing never wakes. Closed at entry qualifies immediately. Later closures need at least 1 s of consecutive closed readings (k27 0186, below) |
 | 4 | USB-C attach change | the charger PMIC's Type-C block +0x0b bit 0 (located as PianoPower does) | any change of the attach bit |
 | 8 | volume-down | PON INT_RT_STS bit 6 | a press |
-| 16 | keyboard | TLMM gpio95 INTR_STATUS (rising edges latched by PianoKeyboard, §4) | armed only with the cover open and the latch configured and clear at entry; out for the rest of the suspend once the cover reads anything but open (0184); never gpio97 |
+| 16 | keyboard | TLMM gpio95 INTR_STATUS (rising edges latched by PianoKeyboard, §4) | armed only with the cover open and the latch configured and clear at entry; out for the rest of the suspend once the cover reads anything but open (0186); never gpio97 |
 | — | timer | `piano-sleep-max=S`, or once `machdep.piano_sleep_max_next` (k27 0082) | a test's automatic wake |
 | — | a peripheral interrupt | any SPI pending at the boot CPU (drivers with `armcpu_spi_attach` lines) | ends the suspend; its handler runs after the wake |
 
-**Closing the cover during sleep (k27 0184, host tests only).** Before 0184, opening the cover could wake the tablet
+**Closing the cover during sleep (k27 0186, host tests only).** Before 0186, opening the cover could wake the tablet
 only if the cover was already closed at suspend entry. The keyboard could still wake it after a later close.
 
 - After an open entry, the first closed reading starts an interval. A closed reading at least one second later qualifies
