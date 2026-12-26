@@ -14,7 +14,7 @@
 //
 // Behaviour and numbers: the stock Android / Ubuntu v1.4.0 pump session read as a specification (STACK.md §2.2, CP-SPEC.md);
 // where the two differ, docs/drivers/charging-android-parity.md says which is used and why. One policy, no switch: it runs whenever
-// may_start() holds, which needs an adapter MiPPS authenticated on this attach; every other source stays on the buck.
+// piano_cp_start_gate() is open, which needs an adapter MiPPS authenticated on this attach; every other source stays on the buck.
 #ifndef PIANO_CHARGE_PUMP_SESSION_H
 #define PIANO_CHARGE_PUMP_SESSION_H
 #include <stdint.h>

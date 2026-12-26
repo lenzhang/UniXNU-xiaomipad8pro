@@ -159,7 +159,7 @@ sha256 `ec5267bc9e40a74e…` (`com.unixnu.driver.PianoPower: linked, header at 0
 
 Fails safe: RAM boot; `piano-reset-after` resets; without `piano-power` nothing is mapped.
 
-MiPPS packaging: `piano-power-mipps=1` does nothing unless the kext was built with the private key file (`PIANO_POWER_MIPPS_KEYS`, or `PIANO_POWER_MIPPS=require` to make a missing file an error; a git worktree has no `private/` of its own) and the ESP carries `EFI/UniXNU/firmware/PianoPower/mipps-keys.bin` (`build-k273-esp.py --firmware-dir out/firmware`). `tooling/k27/check-mipps-packaging.sh KC ESP 'ARGS'` checks both against the boot arguments.
+MiPPS packaging: no adapter is authenticated, and the charge pump never runs, unless the kext was built with the private key file (`PIANO_POWER_MIPPS_KEYS`, or `PIANO_POWER_MIPPS=require` to make a missing file an error; a git worktree has no `private/` of its own) and the ESP carries `EFI/UniXNU/firmware/PianoPower/mipps-keys.bin` (`build-k273-esp.py --firmware-dir out/firmware`). `tooling/k27/check-mipps-packaging.sh KC ESP_IMG` checks both.
 
 ## 5a. Level 2 hang (2026-11-11 06:22) and the bisecting build
 
@@ -813,10 +813,9 @@ Live `PianoPower` / `PianoCharge` telemetry on the Mac mini 5 V USB-C host port 
 
 ## Ubuntu charging policy port (OWNER-0452 and OWNER-0453)
 
-The P1–P5 port is host-verified. With `piano-power-cp-mca=1` and
-`piano-power-health=0`, the strict policy tries an eligible PPS pump session
-from 5 V after MiPPS. The buck fallback prefers a fixed 9 V PDO over a
-9 V PPS APDO. With `piano-power-cp-full=1`, normal full charging uses a
+The P1–P5 port is host-verified. The strict policy tries the pump from
+5 V after MiPPS ([policy §32](charging-policy.md#32-the-charge-pump-runs-by-default-2026-12-27)). The buck fallback prefers a fixed 9 V PDO over a
+9 V PPS APDO. Without the 80/75% limit, normal full charging uses a
 4.48 V float target and buck CV supervision. The 80/75% health profile
 uses the 4.40 V normal float, with the existing warm-cell policy.
 

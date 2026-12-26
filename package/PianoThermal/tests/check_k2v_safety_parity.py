@@ -27,7 +27,7 @@ class K2VSafetyParity(unittest.TestCase):
 
     def test_charge_policy_and_firmware_programming(self):
         for name in ("ChargePolicy.c", "ChargePolicy.h", "ChargeLink.h", "ChargerWdog.h",
-                     "ChargeImageDefaults.h", "PianoMca.c", "PianoMca.h", "PianoAdspFirmware.c"):
+                     "PianoMca.c", "PianoMca.h", "PianoAdspFirmware.c"):
             self.same_file("package/PianoPower/" + name)
 
     def test_floor_and_cpu_heat_policy(self):

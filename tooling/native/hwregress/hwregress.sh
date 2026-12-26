@@ -219,10 +219,21 @@ elif name == "charging":
         m = match(r"\"" + key + r"\"\s*=\s*(\d+|Yes|No)\b")
         return (int(m[1]) if m[1].isdigit() else m[1]) if m else None
     ac, pct, mw = (field(k) for k in ("ExternalConnected", "CurrentCapacity", "InputMW"))
-    valid, ctrl, pump, armed = (field(k) for k in ("SafetyValid", "CPControl", "ChargePathPump", "CPArmed"))
+    valid, ctrl, pump, faults, lost = (field(k) for k in ("SafetyValid", "CPControl", "ChargePathPump", "CPFaults", "CPLost"))
     policy, stop, hold = (field(k) for k in ("PianoShipLimitEnabled", "PianoShipLimitStop", "PianoShipLimitHold"))
-    safe = valid is not None and valid & 1 and ctrl is not None and not ctrl & 0x10 and pump == 0 and armed in (0, None)
-    evidence = f"adapter={ac} charging={field('IsCharging')} input_mW={mw} battery_pct={pct} CPControl={ctrl} safety_valid={valid} pump_path={pump} armed={armed} charge_limit={policy}/{stop} hold={hold}"
+    # Fast charge alive (docs/drivers/charging-policy.md, the charge pump): an adapter MiPPS authenticated must have carried a
+    # session, or name a gate that holds it off (a full, cold or hot battery, the connector). Without authentication the buck is
+    # the right rung. Outside a session the SC8541's switch bit (0x10) must be clear; no fault, no lost chip.
+    m = match(r"\"Pump\"\s*=\s*\"pump state=(\S+) gate=(\S+) .*?auth=(yes|no) .*?sessions=(\d+) carried=(\d+) errors=(\d+) last=(\S+)")
+    fast = "unreadable"
+    if m:
+        state, gate, auth, sessions, carried, errors, last = m.groups()
+        held = gate in ("soc", "cell-volts", "battery-temp", "connector", "die-temp", "target", "health", "loan")
+        fast = "not-authenticated" if auth == "no" else "alive" if int(carried) else f"held:{gate}" if held else f"DEAD:{gate}"
+        fast += f" sessions={sessions} carried={carried} errors={errors} last={last}"
+    safe = (valid is not None and valid & 1 and ctrl is not None and pump in (0, 1) and (pump or not ctrl & 0x10)
+            and faults == 0 and lost == 0 and m is not None and not fast.startswith("DEAD"))
+    evidence = f"adapter={ac} charging={field('IsCharging')} input_mW={mw} battery_pct={pct} CPControl={ctrl} safety_valid={valid} pump_path={pump} pump_faults={faults} fast_charge={fast} charge_limit={policy}/{stop} hold={hold}"
     if not rc and safe and ac == "No" and pct is not None and 0 <= pct <= 100 and mw == 0:
         print("NOT-TESTABLE-UNATTENDED\t" + evidence + "; attach the wall adapter for a charging check")
     else:

@@ -16,8 +16,8 @@
   the separate missing durable NVRAM backend; the raw failed operation is still unknown and the fix-image gate stays HOLD.
   Both reporting opt-ins remain default 0. [November 26 battery results](../results-2026-11-26.md#efi-memory-battery-and-video) · [November 27 RAM results](../results-2026-11-27.md#ram-qualification)
 - **PPS and direct charging.** The **9 V PPS buck** path up to 2.5 A remains **host-only / built, not run** on the tablet.
-  **Charge Pump / MiPPS stays off by default.** The November 24 attended attempt stayed at a 100 mA input limit because of an
-  unmapped vendor power object. The fix is built and awaits an owner-present test.
+  **The charge pump and MiPPS run by default since 2026-12-27** ([§32](#32-the-charge-pump-runs-by-default-2026-12-27)); the last tablet
+  sessions are those of November 28.
   [Audit and RAM qualification checklist](#25-b4-9-v-pps-buck-host-audit-and-ram-qualification) · [Hardware backlog, B4](../BACKLOG-hardware.md#2-backlog-b1b15)
 
 ## Historical charging-policy bring-up
@@ -1217,7 +1217,7 @@ buck's only path to in_pps 2500.
 
 - **Changed:** a PPS 9 V contract above 1600 mA now takes the same connector rule as the fixed one (a connector that reads below
   50 °C, no hot hold), else 1600. Before, PPS got 2500 with no connector reading. `ChargePolicy.c` (the 9 V input limit).
-- **Unchanged:** the charge pump (off: `piano-power-cp=1` and the per-boot root arm), MiPPS (off), every ceiling and allowlist, the
+- **Unchanged:** the charge pump and MiPPS (both off at the time; since 2026-12-27 see §32), every ceiling and allowlist, the
   80/75 policy, the barrier, the 8.0-9.6 V window, 15-45 °C for 9 V, the board holds. No new boot argument.
 - **Tests:** `tests/policy_host.cpp` testT14NineVolt (PPS cases: 2500 with a cool connector; 1600 without a reading or at 51 °C;
   100 mA at 60 °C; a 2 A APDO; 80/75 from PPS).
@@ -1235,9 +1235,9 @@ The ladder (logged as `ladder: <stage>`, published as `Ladder`, `LadderObject`, 
 1. 5 V: the class row, the Type-C current through the steps.
 2. 5 V on a validated contract whose object the latest 0x21011 list holds (a fixed vSafe5V contract, or a PPS contract at 5 V on a listed
    APDO: the firmware's own move to a verified MiPPS adapter's object).
-3. MiPPS at 5 V (`piano-power-mipps=1`): while it is pending or running no voltage is asked (Ubuntu authenticates only with the bus at
+3. MiPPS at 5 V: while it is pending or running no voltage is asked (Ubuntu authenticates only with the bus at
    5 V and nothing asked yet).
-4. 5 V ready: the pump (`piano-power-cp=1`, armed) starts from here when its gates hold, and the buck then asks nothing; otherwise the buck
+4. 5 V ready: the pump starts from here when its gates hold (§32), and the buck then asks nothing; otherwise the buck
    asks 9 V: the fixed 9 V object first, the APDO in mode 2, each only when the latest list advertises it, after the reduced-current barrier.
 5. 9 V asked, then 9 V confirmed: the contract on the object asked for and the bus 8.0-9.6 V. Another object, or no confirmation within
    15 s: vSafe5V again, and no 9 V until the next attach. The pump may also start from a confirmed 9 V.
@@ -1272,7 +1272,7 @@ Test: `tests/pdo_firmware_host.cpp` cpFirst2Replay (fails on a8ff8e74 with ICL 1
 ### 25. B4 9 V PPS buck host audit and RAM qualification
 
 **Mode 2 remains host-only / built, not run on the tablet.** The daily profile keeps `piano-power-hv=1` with
-`piano-power-hv-order=1`, 80/75% health hold, and `piano-power-cp=0 piano-power-mipps=0`. Mode 1 prefers fixed
+`piano-power-hv-order=1`, and 80/75% health hold; the pump and MiPPS were off then. Mode 1 prefers fixed
 9 V and can use PPS when no fixed 9 V PDO is available. Mode 2 prefers PPS and can use fixed 9 V when ordering
 is enabled and no eligible APDO is available. A USB source stays on its 5 V row.
 
@@ -1307,13 +1307,13 @@ logging packets, VBUS and IBUS. Use a known PPS source, a fixed-9 V-only source 
 piano-power=2 piano-power-policy=1 piano-power-write=1 piano-power-board=1 piano-power-gauge=1 piano-power-period=5
 piano-power-ucsi=1 piano-power-pdo-mca=1 piano-power-hv=2 piano-power-hv-order=1 piano-power-hv-caps=1
 piano-power-health=1 piano-power-health-stop=80 piano-power-health-resume=75
-piano-power-b4pd=0 piano-power-qc=0 piano-power-cp=0 piano-power-mipps=0
+piano-power-b4pd=0 piano-power-qc=0
 piano-thermal=1 piano-thermal-adc=1 piano-thermal-adc-s=5
 ```
 
 | Check | Required evidence and pass condition |
 |---|---|
-| Preflight and isolation | In `PianoCharge`, confirm `Mode=2`, `HealthEnabled=1`, `HealthStop=80`, `HealthResume=75`, `Safety=15`, `LPDValid=1`, `LPD=0`, `DTPT=0`, valid packs and thermals, readable `CPControl` with bit 0x10 clear, `MiPPSActive=0` and `MiPPSRuns=0`. Record `BoardValid`, `Board*AgeMs` and `VirtualSkinValid` throughout. |
+| Preflight and isolation | In `PianoCharge`, confirm `Mode=2`, `HealthEnabled=1`, `HealthStop=80`, `HealthResume=75`, `Safety=15`, `LPDValid=1`, `LPD=0`, `DTPT=0`, valid packs and thermals, readable `CPControl` with bit 0x10 clear, `MiPPSActive=0` and `MiPPSRuns=0`. Record `BoardValid`, `Board*AgeMs` and `VirtualSkinValid` throughout. Use a source without MiPPS, so the pump stays out (§32). |
 | Entry and wire cadence | Record `SourcePDO*`, `LadderObject`, `RDO`, `ContractMV`, `ContractMA`, `SourceMA`, `VBUS`, `IBUS`, `ICLReadback`, `AppliedFCC` and `PPSAckPlanMs`. Require fixed 5 V and ICL/FCC at or below 500 mA before the first 9 V Request. Run 10 min at moderate load. Each wire Request must use the advertised APDO at 9000 mV, within its current and thermal budgets and at most 2500 mA. Require successive Requests no more than 10 s apart, VBUS 8.0–9.6 V and draw within the active limit. A source Hard Reset, rejection or repeated renegotiation fails this segment. |
 | Hold and replug | At the first higher-pack sample of 80%, require `HealthHold=1`, a disable request preceding withdrawal, fixed 5 V and cessation of PPS traffic. Within two settled samples require `EnableReadback=0` and near-zero or negative net pack current. More than +100 mA after 60 s fails. Replug in the 76–79% band and verify the inhibit at the first settled readback. At 75% verify resume. Require fresh 5 V evidence and the current barrier before renewed PPS. |
 | Revocation, controls and sleep | With a controllable source, record `ContractNotifyPending`, `ContractValid`, `ContractAgeMs`, `UCSIQuarantined`, `RequestedVoltageProperty` and `RequestedVoltageValue` around connector change or a rejected renewal. Require cancellation of unsent PPS and fixed-5 V withdrawal (`0x21018 = 5000`) once the current barrier is met. On replug, require fresh evidence before PPS. Confirm fixed 9 V on the fixed-only source and 5 V on USB. On cool hardware, require 5 V and charge disable before PM acknowledgement, zero PPS traffic during sleep, and fresh contract/barrier after wake. Any `PianoChargeHandoverFault` fails. |
@@ -1324,17 +1324,16 @@ Charge Pump / MiPPS remains a separate owner-present B4 qualification.
 
 ### 26. Ubuntu charging policy port
 
-OWNER-0452 and OWNER-0453 bring the following behavior to the strict
-`piano-power-cp-mca=1`, `piano-power-health=0` profile. Voltage requests
-still require the corresponding HV or QC option. The SC8541 still uses
-the pump arm and hardware proofs.
+OWNER-0452 and OWNER-0453 brought the following behavior to the strict
+session. The pump's gates, stops and retries are in §32. Voltage requests
+of the buck still require the corresponding HV or QC option.
 
 | Area | Host-verified behavior |
 |---|---|
 | PPS source and cable | MCA preserves up to 6000 mA in a programmable capability. Standard RDO decoding and unverified CP requests are capped at 5000 mA, and the pump uses the highest-current APDO covering the requested voltage. A request above 5000 mA requires the current attachment's successful MiPPS result and live `0x21010 = 1`. Authentication loss stops a high-current session and latches the pump for that attachment. Requests are bounded by the APDO, 11 V and the 67 W policy limit. |
 | Parallel SC8541 and PMIH010x | Opening uses a 500 mA FCC vote with buck ICL paused. With the pump in CC, the buck steps through 1, 2, 3 and 4 A FCC as the source and battery targets permit. The controller reserves 200 mA of source headroom and accounts for live buck input and acknowledged battery-current votes. It caps the SC8541 stage target at 3800 mA. Before taper the buck returns to 500 mA FCC and zero ICL. A hard exit stops the pump immediately and issues the reduced buck votes. Voltage handback waits for the stop proof and safe buck limits. The buck can restart AICL with `0x2014` after restoring its limits. |
-| Selection and recovery | MiPPS runs first, then eligible PPS CP can start from 5 V at below 42 °C with an APDO of at least 1500 mA covering `2 × VBAT + 300 mV`. The PD buck fallback prefers fixed 9 V, then PPS at 9 V, then 5 V. QC3B and QC3.5 pump entry uses the established 9 V QC session. Transient I²C errors stop the session through the guard and allow a 5 s retry. Eleven total errors or five consecutive pump errors latch the attachment. A completed taper also hands the source back for buck charging until detach. |
-| Normal full charging | With `piano-power-cp-full=1`, valid dual-gauge evidence allows up to 4480 mV FV and selects 246 mA ITERM. Software CV trims FV in 5 mV steps and FCC in 50 mA increments near the endpoint. Status 5 can reassert charging at capacity-weighted raw SOC of 97% or less. Status 6 and 7 use a bounded restart after returning to 5 V. Sleep, detach and gauge loss restore the 4400 mV/100 mA profile, subject to the warm-cell float policy. |
+| Selection and recovery | MiPPS runs first, then the pump starts from 5 V (§32). The PD buck fallback prefers fixed 9 V, then PPS at 9 V, then 5 V. QC3B and QC3.5 stay on the 9 V buck. Transient I²C errors stop the session through the guard and allow a 5 s retry. Eleven total errors or five consecutive pump errors latch the attachment. A completed taper also hands the source back for buck charging until detach. |
+| Normal full charging | Without the 80/75% limit, valid dual-gauge evidence allows up to 4480 mV FV and selects 246 mA ITERM. Software CV trims FV in 5 mV steps and FCC in 50 mA increments near the endpoint. Status 5 can reassert charging at capacity-weighted raw SOC of 97% or less. Status 6 and 7 use a bounded restart after returning to 5 V. Sleep, detach and gauge loss restore the 4400 mV/100 mA profile, subject to the warm-cell float policy. |
 | Buck input | On qualified 5 V sources, FCC can follow ICL up to 3000 mA. DCP, FLOAT and UNKNOWN can run hardware AICL through `0x2012` and `0x2013`. A collapse within 10 s of a raised vote holds the source at its 1500 mA DCP or 1000 mA FLOAT/UNKNOWN floor for the attachment. A validated fixed 9 V PD contract can use up to 4000 mA FCC with `piano-power-hv-caps=1`, within twice the RDO-bounded input limit. |
 | QC3B and QC3.5 | Entry and regulation use measured VBUS for both pulse directions. Requests stay within 9500 mV for QC3B and 10000 mV for QC3.5. |
 
@@ -1559,3 +1558,50 @@ barrier on the way back to 9 V changes no class and cancels nothing (before: 14 
 real detach and a real change to 5 V end the snapshot 5 ms after the event; a notification that is never resolved is held
 for the grace only. With the grace and the keep switched off the same scenarios fail 1101 of 2410 checks.
 `tests/contract_host.cpp` and `tests/power_host.cpp` hold the two helpers' own cases.
+
+### 32. The charge pump runs by default (2026-12-27)
+
+Owner decision of 2026-12-27. The SC8541 session and MiPPS have no boot argument, no sysctl and no arm. `piano-power-cp`, `-cp-auto`,
+`-cp-mca`, `-cp-full`, `-cp-parity` and `piano-power-mipps` have no reader; the image builder drops them from a line that still has
+them. `machdep.piano_power_pause=1` ends a running session and holds charging, as before.
+
+The ladder of one attach: 5 V, MiPPS at 5 V, the pump when `piano_cp_start_gate()` is open, else the buck (fixed 9 V, PPS 9 V, 5 V). The
+buck leaves the 5 V to the pump for at most 15 s after the authentication while only an observation is missing.
+
+| Start gate | Value | Stock / Ubuntu port |
+|---|---|---|
+| Adapter | authenticated on this attach, PD_VERIFIED = 1, VERIFY_PROCESS = 0 | also unauthenticated PPS, at up to 5 A |
+| Source | an APDO of at least 1.5 A that covers 2 x cell + 300 mV | the same |
+| State of charge | below 91 % (with the 80/75 limit: below 77 %) | below 91 % |
+| Cells | lowest at least 3450 mV, highest at most 4550 mV and at most the profile's float | the same |
+| Battery | 8 °C or more, below 45 °C (after a temperature stop: 10 °C and below 43 °C) | 8 °C to 55 °C, 4520 mA from 48 °C |
+| Connector, die | below 50 °C, below the SC8541 start limit | no connector rule |
+| Cell current | below 7 A on each pack | the same |
+
+Battery current: the stock voltage and temperature tables, the skin and connector rows, 12.4 A in total, 3.8 A of bus current through the
+SC8541, 67 W, and the source's own current less 200 mA.
+
+How a session ends:
+
+| Reason | Next |
+|---|---|
+| Taper (below 3 A for three polls), detach, sleep, a USB host loan, the 80/75 hold | the buck; taper: no pump until the next attach |
+| Battery temperature, connector, total current, safety | the buck; again when back inside with a margin; the third stop is final for the attach |
+| I²C error, enable or opening failure, a missed loop deadline, a stage that switched itself off | again after 5 s; five in a row or eleven in total are final for the attach |
+| A bus above 2 x cell + 1.2 V, a lost gauge or contract, the die limit | again after 5 s; eleven in total are final |
+| No current at the start voltage, the buck not at its reduced current, no bus current while switching | again after 5 s; the second time is final |
+| A protection flag of the SC8541, 11 V on the bus, 7 A in a pack, a lost authentication, a pump that does not stop | final for the attach |
+
+"Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
+and the buck continues from there. Each state change is one log line.
+
+Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string of `PianoCharge` carry one line:
+`pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
+Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason.
+
+Packaging: without the MiPPS key file no adapter is authenticated and the pump never runs. Build with `PIANO_POWER_MIPPS=require`, stage the
+file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
+
+Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a
+tablet with this policy. Host tests: `cp_session_host`, `cp_sim_host`, `cp_mca_host`, `cp_safety_invariants_host`, `cp_driver_host`,
+`charge_parity_host`, `policy_host`, `loan_settle_host`.

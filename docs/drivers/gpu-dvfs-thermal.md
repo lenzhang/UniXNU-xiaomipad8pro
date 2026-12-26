@@ -460,7 +460,7 @@ raw per-pack and battery-NTC telemetry and retain the warmer reading when they d
 
 The **80/75% charge hold** remains invariant (`piano_charge_soc_hold`, `protection`): higher pack SOC at 80% stops
 charging, 76–79% retains hold, at/below 75% can resume through the other gates, missing SOC cannot authorize resume.
-**CP/MiPPS remains off**: `PianoPower.cpp::readArgs` defaults `piano-power-cp=0`; do not arm a pump for GPU qualification.
+**The charge pump runs by default** for an authenticated adapter (2026-12-27): use another PD source for GPU qualification, or hold charging with `machdep.piano_power_pause=1`.
 The existing fixed-PD buck path is the AC comparator. PPS buck and direct-pump paths have separate pending qualifications
 in [charging policy](charging-policy.md#daily-status-2026-11-27).
 

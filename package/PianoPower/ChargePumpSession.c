@@ -330,7 +330,8 @@ static void finish(Ctx *x)
     const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->consecutive_i2c >= PIANO_CPS_I2C_ERRORS_MAX ||
         s->start_fails >= START_FAILS_MAX || why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
         why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_CELL_OCP ||
-        ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults) ||   /* a protection flag, or 11 V */ why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK);
+        why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK ||
+        ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults));   /* a protection flag, or 11 V */
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->taper_polls = 0; s->stall_polls = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->buck_step = 0;

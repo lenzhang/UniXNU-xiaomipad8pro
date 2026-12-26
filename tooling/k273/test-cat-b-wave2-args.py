@@ -259,7 +259,7 @@ class CatBWave2Args(unittest.TestCase):
         self.assertGreaterEqual(int(hv[0]), 1, f'piano-power-hv >= 1 (found {hv})')
         for name in ('piano-power-cp', 'piano-power-mipps'):
             nonzero = [v for v in self.names.get(name, []) if v not in ('', '0')]
-            self.assertEqual(nonzero, [], f'the daily gate forbids a {name} enable on the line')
+            self.assertEqual(nonzero, [], f'{name} has no reader: it must not be on the line')
 
     def test_debug_access(self):
         for need in ('piano-usb=2', 'piano-usb-net=1', 'piano-usb-shell=1', 'piano-usb-hid=1',

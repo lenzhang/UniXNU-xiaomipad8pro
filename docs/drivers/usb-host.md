@@ -1136,7 +1136,7 @@ to report `mode=volatile`, `persist=0` and no store writes.
 data-persist=0 piano-reset-after=600 piano-reset-to=bootloader
 piano-power=2 piano-power-write=1 piano-power-policy=1 piano-power-ucsi=1 piano-power-board=1
 piano-power-own-bus=1 piano-power-health=1 piano-power-health-stop=80 piano-power-health-resume=75
-piano-power-otg=0 piano-power-cp=0 piano-power-mipps=0
+piano-power-otg=0
 ```
 
 1. **Empty-port role and VBUS guard.** Add these arguments and leave the loan sysctl unused.

@@ -1,9 +1,6 @@
 // The effective charge surface (ChargeState.h): machdep.piano_power_charge is the c17.3 verify's charge
-// evidence (OWNER-1720) — the boot-line grep of piano-power-cp-full died on the first governed boot
-// (the 2026-12-01 17:22 post-install verify) because the qualified token is a
-// compiled default now (ARGS-INVENTORY class A). Host-tested: the governed boot reads full charge on with
-// source=default, every explicit override keeps source=arg, and the health limit or a missing pump gates the
-// full CV off.
+// evidence (OWNER-1720): the state, not the boot line. Without the 80 % health limit the battery fills at the
+// stock float; source= says whether the health value came from the boot line or is the compiled default.
 #include "ChargeState.h"
 
 #include <cstdio>

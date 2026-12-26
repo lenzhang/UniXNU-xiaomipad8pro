@@ -165,7 +165,7 @@ uint8_t gMippsExhausted = 0;      // the budget is spent: no more attempts until
 uint64_t gMippsAttachMs = 0;
 uint64_t gMippsWakeMs = 0;
 uint32_t gPdosLineHash = 0, gPdosLines = 0;
-bool gCpFirst = false;            // charge/mipps2: the armed pump would start from this 5 V (the buck holds its 9 V request)
+bool gCpFirst = false;            // charge/mipps2: the pump starts from this 5 V (the buck holds its 9 V request)
 // charge/mipps2 (cp-first2: the dmesg ring wrapped and the MiPPS lines were lost; McaPDO1-7 read 0 after the swap back): what the
 // registry keeps for a later read. The last non-empty 0x21011 list seen and the one before it (replaced only by another non-empty
 // list, so a detach or a non-PD source does not wipe them), the last PD RDO that did not decode, and the MiPPS result with its time.
@@ -1523,7 +1523,7 @@ void PianoPower::mippsLoadKeys()
   const int rc = piano_fw_load(&piano_fw_pianopower_mipps_keys_pin, piano_fw_pianopower_mipps_keys, piano_fw_pianopower_mipps_keys_size,
                                5, &fw);
   if (rc != PIANO_FW_OK) {
-    snprintf(gMippsText, sizeof gMippsText, "key file PianoPower/mipps-keys.bin: %s (%s): MiPPS off, 5 A pump budget", piano_fw_error(rc),
+    snprintf(gMippsText, sizeof gMippsText, "key file PianoPower/mipps-keys.bin: %s (%s): no adapter can be authenticated, no charge pump", piano_fw_error(rc),
              fw.trail[0] ? fw.trail : "no source tried");
   } else {
     const int parsed = piano_mipps_keys_parse(fw.data, fw.size, &gMippsKeys);
@@ -1532,12 +1532,12 @@ void PianoPower::mippsLoadKeys()
       snprintf(gMippsText, sizeof gMippsText, "%u keys from %s (private pin matched): MiPPS ready", gMippsKeys.count,
                piano_fw_source(fw.source));
     else
-      snprintf(gMippsText, sizeof gMippsText, "key file PianoPower/mipps-keys.bin: %s: MiPPS off, 5 A pump budget",
+      snprintf(gMippsText, sizeof gMippsText, "key file PianoPower/mipps-keys.bin: %s: no adapter can be authenticated, no charge pump",
                piano_mipps_error_name(parsed));
   }
   piano_fw_release(&fw);
 #else
-  strlcpy(gMippsText, "built without a key file (private/charging/mipps-keys.bin): MiPPS off, 5 A pump budget", sizeof gMippsText);
+  strlcpy(gMippsText, "built without a key file (private/charging/mipps-keys.bin): no adapter can be authenticated, no charge pump", sizeof gMippsText);
 #endif
   note("MiPPS: %s", gMippsText);
   setProperty("PianoMipps", gMippsText);
@@ -2209,7 +2209,7 @@ void PianoPower::serviceMipps(uint64_t now)
     read_random(&pick, sizeof pick);
     gMippsTriedSeq = gMippsAttachSeq;
     const int r = piano_mipps_start(&gMipps, &gMippsKeys, pick % gMippsKeys.count, challenge, now);
-    if (r) {note("MiPPS: not started (%s): the 5 A pump budget", piano_mipps_error_name(r)); return;}
+    if (r) {note("MiPPS: not started (%s): the buck keeps this charger", piano_mipps_error_name(r)); return;}
     gMippsUps = ups;
     gMippsLink = fMca.links;
     gMippsAttachMs = fLink.st.attach_ms;
@@ -4405,11 +4405,11 @@ void PianoPower::stepPolicy(uint64_t now)
   v.mippsBusy = gMippsActive || piano_mipps_cleanup_pending(&gMipps);
   v.mippsCurrent = mippsExchangeCurrent();
   v.mippsFailed = mippsFailedCurrent();
-  // An armed pump can take the 5 V session first.
+  // The pump can take the 5 V session first.
   v.cpFirst = gCpFirst && gCpSess && gCpHook;
   if (piano_charge_pump(&fLink.cfg) && gCpSess && gCpHook &&
       gCpSess->st.state == PIANO_CPS_IDLE && gCpSess->st.retry_ms <= now) {
-    // Give an armed pump its first admission pass at 5 V, including the short wake safety settle.
+    // Give the pump its first admission pass at 5 V, including the short wake safety settle.
     const bool settling = gCpSess->st.was_awake && now < gCpSess->st.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS;
     const bool firstProof = !(fLink.in.valid & PIANO_CHG_IN_PD_AUTH) && ChargeLink::pdAuthenticated(fMca, v.mippsCurrent);
     if (firstProof) gCpSess->nextMs = now;

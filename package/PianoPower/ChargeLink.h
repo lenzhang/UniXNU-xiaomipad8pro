@@ -74,12 +74,12 @@ struct LinkView {
   uint32_t wakes = 0;                         // system wakes so far
   bool willSleep = false, shutdown = false;   // a handover is asked for
   bool mippsBusy = false;                     // MiPPS runs or owes its 0x21002 = 0: no voltage step (an authentication)
-  bool cpFirst = false;                       // charge/mipps2: the armed pump would start from this 5 V (no 9 V request now)
+  bool cpFirst = false;                       // charge/mipps2: the pump starts from this 5 V (no 9 V request now)
   bool mippsFailed = false;                   // this attachment finished a failed exchange and cleared VERIFY_PROCESS
   bool mippsPending = false;                  // MiPPS may run or has not finished (diagnostic status)
   bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
   bool cpBuckOwned = false;
-  uint16_t cpBuckIclMa = 0, cpBuckFccMa = 0;    // PIANO_CP_REQ_BUCK, while the opt-in pump session owns voltage
+  uint16_t cpBuckIclMa = 0, cpBuckFccMa = 0;    // PIANO_CP_REQ_BUCK, while the pump session owns voltage
 };
 
 struct LinkReadback {

@@ -1478,7 +1478,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         return 0;
     }
     if ((!pd_buck && now < s->attach_ms + HV_WAIT_MS) || now < s->hv_retry_ms) return 0;
-    /* An armed pump may take the 5 V session first. Pending MiPPS alone does not reserve it. */
+    /* The pump may take the 5 V session first. Pending MiPPS alone does not reserve it. */
     if (in->cp_first) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
     unsigned object = pps ? in->pps9_object : in->fixed9_object;
     if (!object) object = piano_charge_listed_object(in, pps, HV_MV, pps ? budget : HV_FIXED_MIN_MA);

@@ -401,10 +401,9 @@ class Case(unittest.TestCase):
         executable(fixture.tools / 'mdir', '#!/bin/sh\nexit ${MDIR_STATUS:-0}\n')
         without = f'built without a key file ({"priv" + "ate"}/charging/mipps-keys.bin)'
         pinned = '(private pin matched): MiPPS ready'
-        run = lambda *text, args='piano-power-mipps=1', **env: fixture.run(
-            script, fixture.write('in/kc', '\0'.join(('kc', *text))), 'esp', args, **env)
+        run = lambda *text, **env: fixture.run(
+            script, fixture.write('in/kc', '\0'.join(('kc', *text))), 'esp', **env)
         self.passed(run(pinned))
-        self.passed(run(without, args=''))
         for result in (run(), run(without), run(pinned, without), run(pinned, MDIR_STATUS='1')):
             self.assertEqual(result[0], 1)
             self.assertIn('MiPPS is not packaged', result[1])

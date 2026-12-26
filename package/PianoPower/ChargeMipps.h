@@ -4,7 +4,7 @@
  * charger shows them (read for behaviour only; no code of it here): the ADSP charger firmware carries the VDMs, the host only asks and
  * computes the digest.
  *
- *   - Eligible: a PD source (real type PD, PD verified or PD PPS) with an object above 5 V, MiPPS on (piano-power-mipps), the key file
+ *   - Eligible: a PD source (real type PD, PD verified or PD PPS) with an object above 5 V, the key file
  *     loaded, no voltage step and no pump yet, not tried on this attachment.
  *   - 0x21002 (VERIFY_PROCESS) = 1, then VDM command n through property 0x21003 + n - 1; after each write the engine waits 10 ms and
  *     polls VBUS (0x20002, 4 V up to 6 V exclusive) and the UVDM state (0x21012) every 10 ms until it reads n, within the

@@ -43,6 +43,8 @@ press the tablet power button to sleep and wake and confirm the lit desktop,
 listen for the speaker tone and speak near the on-board microphone if a quiet
 run is inconclusive. Grant microphone access at the tablet if it prompts.
 Pair a Bluetooth keyboard and mouse and try them.
-Connect the approved wall adapter for a charging retest when needed. Open
+Connect the approved wall adapter for a charging retest when needed, at least
+one minute before the run: with the Xiaomi adapter the charging row must read
+fast_charge=alive (a pump session carried current) or held:<gate>. Open
 the front and rear cameras and confirm live frames. Retain those results
 alongside the unattended rows before updating the hardware status table.

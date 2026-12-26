@@ -99,7 +99,7 @@ struct Rig {
     o.hv = 1; o.rp = o.ramp = true; o.rpMax = 3000; o.health = false; o.kick = true;
     o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.awake = true;
 
-    o.mippsRequired = true;        // piano-power-mipps=1
+    o.mippsRequired = true;        // always, in the kext
     link.configure(m, o);
     piano_mca_link(&m, 1);
     m.board_allowed = 1; m.board_done = 7;   // the board configuration is through (not part of this capture's question)

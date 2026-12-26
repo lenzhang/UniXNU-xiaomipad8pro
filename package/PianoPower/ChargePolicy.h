@@ -216,7 +216,7 @@ typedef struct {
     uint8_t sleep;          /* PIANO_CHG_WILL_SLEEP while the system goes to sleep (repeat until plan.sleep_ready) */
     /* MiPPS status for diagnostics, and the validated contract's object position (0: none). */
     uint8_t mipps_pending, contract_object;
-    uint8_t cp_first;       /* charge/mipps2: the armed pump would start from this 5 V now: the buck asks no 9 V (Ubuntu: cp first) */
+    uint8_t cp_first;       /* charge/mipps2: the pump starts from this 5 V now: the buck asks no 9 V (Ubuntu: cp first) */
     uint8_t cp_buck_owned;
     uint16_t cp_buck_icl_ma, cp_buck_fcc_ma; /* charge pump's reduced-current request while it owns the source */
     /* the charger firmware (PianoMca's last cycle) */
@@ -433,7 +433,7 @@ enum {PIANO_CHG_FV_WHY_NONE = 0,
       PIANO_CHG_FV_WHY_COUNT};
 const char *piano_charge_fv_why_name(int why);
 
-/* Charging ladder: a standard 5 V contract can advance directly to the buck's 9 V path. An armed pump may use 5 V for MiPPS. */
+/* Charging ladder: a standard 5 V contract can advance directly to the buck's 9 V path. MiPPS and the pump start at 5 V. */
 enum {
     PIANO_CHG_LAD_NONE = 0,       /* no source */
     PIANO_CHG_LAD_5V = 1,         /* 5 V, no validated contract (class/Rp rows; an unmapped vendor object stays here) */

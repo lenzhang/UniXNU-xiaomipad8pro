@@ -106,14 +106,13 @@ PianoPower sets `source_blocks_writes` (the pump session exits with the clean `P
 latch — and MiPPS attempts are held) and publishes `PIANO_USBC_HOST_POWER_SETTLED` in the shared observation only once the same
 settled-and-not-forward condition the reverse gate requires is true; PianoUsbHost begins the loan only on that fresh flag
 (`sourcePowerSettled`, tests `loan_settle_host.cpp`/`b7_loan_host.cpp` `testSourceSettleAndDfp`). Charging is never refused: the
-daily `piano-power-cp=1 piano-power-mipps=1` defaults and the 80/75 hold stand down for the loan and re-arm on their own at the
+charge pump, MiPPS and the 80/75 hold stand down for the loan and re-arm on their own at the
 replug, with no reboot. This is still not an atomic power/data handoff; any unexplained charging write or missing guard telemetry
 ends the trial.
 
-With G3 the attended trial may keep the daily `piano-power-cp=1` + `piano-power-mipps=1` defaults (the loan quiesces them), but the
-native forward pump still needs both its boot opt-in and root arm, and boot arguments alone do not prove hardware OFF:
+The loan quiesces the charge pump and MiPPS, which always run otherwise; that alone does not prove the hardware off:
 `PianoPower::sampleSafety` reads SC8541 CTRL2 even with the driver disabled. Require fresh `PianoCharge.SafetyValid & 1` and
-`CPControl & 0x10 == 0` for the pump path before and throughout a loan. Do not write the CP arm sysctl.
+`CPControl & 0x10 == 0` for the pump path before and throughout a loan.
 
 ### Controller, DMA, xHCI and device mode return
 
@@ -262,7 +261,6 @@ piano-usbhost-sinkhost=0 piano-usbhost-test-loan=0 piano-usbhost-uor=0
 piano-power=2 piano-power-policy=1 piano-power-ucsi=1 piano-power-board=1
 piano-power-own-bus=1 piano-power-health=1
 piano-power-health-stop=80 piano-power-health-resume=75
-piano-power-cp=0 piano-power-mipps=0
 ```
 
 `piano-usb=2` is sufficient for the gadget path; retain a higher qualified daily value if required by that image. Do not carry
