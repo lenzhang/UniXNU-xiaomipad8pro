@@ -132,6 +132,13 @@ enum {
  * what it was. */
 enum {McaIgnored = 0, McaAnswer = 1, McaCycleDone = 2, McaNotified = 3, McaWritten = 4, McaPanNotified = 5, McaPanDone = 6,
       McaUcsiDone = 7, McaUcsiNotified = 8, McaLateWritten = 9, McaAuxDone = 10};
+/* The results that end the request in flight: the owner clears its request timer and may send the next one at once. The auxiliary
+ * (MiPPS) answer is one of them. Before 2026-12-27 the owner left it out, so each step of the exchange waited out the 1 s timer:
+ * 28.0 s for the 29 requests of a verified run (2026-11-28, twice) and one state poll per command, not one per 10 ms. */
+static inline int piano_mca_request_over(int result)
+{
+    return result == McaAnswer || result == McaCycleDone || result == McaWritten || result == McaAuxDone;
+}
 /* events for the owner's log (piano_mca_take_events) */
 enum {
     McaEvAttach = 1u << 0, McaEvDetach = 1u << 1, McaEvWrite = 1u << 2, McaEvHvOn = 1u << 3, McaEvHvBlocked = 1u << 4,

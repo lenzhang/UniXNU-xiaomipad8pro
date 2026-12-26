@@ -3748,7 +3748,7 @@ void PianoPower::serviceMca(uint64_t now)
       gCpSess->revokedAuthMs = gMippsDoneMs;
       gCpSess->nextMs = now;
     }
-    if (r == McaAnswer || r == McaCycleDone || r == McaWritten) fRequestDue = 0;
+    if (piano_mca_request_over(r)) fRequestDue = 0;
     if (r == McaWritten && fPolicyOn) {
       // each answer logged as it comes (several can arrive in one pass) and handed to the policy
       note("mca: write %s (%#x) = %u: %s (%d)", piano_mca_property_name(fMca.last_property), fMca.last_property, fMca.last_value,

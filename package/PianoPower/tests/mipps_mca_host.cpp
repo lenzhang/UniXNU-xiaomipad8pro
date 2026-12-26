@@ -125,23 +125,27 @@ static void test_end_to_end(uint32_t bus_uv)
     PianoMca mca; piano_mca_init(&mca, 1, 1); PianoMcaAux aux; piano_mca_allow_mipps(&mca, &aux);
     PianoMipps e{}; uint8_t ch[16]; for (int i = 0; i < 16; i++) ch[i] = (uint8_t)(0x40 + i);
     piano_mipps_start(&e, &keys, 0, ch, 0);
-    uint64_t now = 0; int guard = 0;
+    uint64_t now = 0, requestDue = 0; int guard = 0;   // requestDue: the owner's request timer (PianoPower fRequestDue)
     while (e.state != PIANO_MIPPS_DONE && now < 60000 && guard++ < 200000) {
         PianoMippsRequest q; piano_mipps_next(&e, now, 1, 1, &q);
         if (q.kind == PIANO_MIPPS_REQ_NONE) { now = q.wait_until_ms > now ? q.wait_until_ms : now + 1; continue; }
         if (piano_mca_aux_request(&mca, q.kind == PIANO_MIPPS_REQ_WRITE, q.prop, q.data, q.len) != 0) {
             piano_mipps_reply(&e, now, -1, nullptr, 0); continue;   // refused by the allowlist: a transport failure for the engine
         }
+        if (requestDue > now) now = requestDue;   // nothing is sent while the owner's timer runs
         uint8_t out[PIANO_MCA_REQUEST_BYTES];
         CHECK(piano_mca_next(&mca, out) == PIANO_MCA_REQUEST_BYTES, "sent");
+        requestDue = now + 1000;
         auto a = fw.handle(out, now);
         now += 2;
-        piano_mca_receive(&mca, a.data(), (uint32_t)a.size());
+        if (piano_mca_request_over(piano_mca_receive(&mca, a.data(), (uint32_t)a.size()))) requestDue = 0;
         int32_t rc; uint8_t data[16]; uint32_t len;
         CHECK(piano_mca_aux_take(&mca, &rc, data, &len) == 1, "answer taken");
         piano_mipps_reply(&e, now, rc, data, len);
     }
     const bool verified = bus_uv < 6000000;
+    // the reference's exchange polls every 10 ms and ends in about a second; 28 s was our own request timer (2026-12-27)
+    CHECK(now < 3000, "the exchange took %llu ms: an auxiliary answer must end its request", (unsigned long long)now);
     CHECK(e.state == PIANO_MIPPS_DONE && bool(e.verified) == verified && e.adapter_id == (verified ? 0x2468u : 0u) && e.cleared,
           "VBUS %u: verified %u id %x err %d", bus_uv, e.verified, e.adapter_id, e.error);
     CHECK(fw.verify == 0 && fw.pdv == unsigned(verified), "firmware state: verify %u pdv %u", fw.verify, fw.pdv);
