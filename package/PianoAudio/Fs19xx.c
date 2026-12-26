@@ -53,12 +53,60 @@ int fs19xx_read(Fs19xx *a, uint8_t reg, uint16_t *value)
     return Fs19xxOk;
 }
 
-int fs19xx_write(Fs19xx *a, uint8_t reg, uint16_t value)
+static int send_write(Fs19xx *a, uint8_t reg, uint16_t value)
 {
     const uint8_t out[3] = {reg, (uint8_t)(value >> 8), (uint8_t)value};
     a->writes++;
-    if (a->bus->transfer(a->bus->context, a->address, out, 3, 0, 0)) {a->bus_errors++; a->last_error = Fs19xxErrBus; return Fs19xxErrBus;}
-    return Fs19xxOk;
+    const int r = a->bus->transfer(a->bus->context, a->address, out, 3, 0, 0);
+    if (r) {a->bus_errors++; a->last_error = Fs19xxErrBus;}
+    return r;
+}
+
+int fs19xx_write(Fs19xx *a, uint8_t reg, uint16_t value)
+{
+    return send_write(a, reg, value) ? Fs19xxErrBus : Fs19xxOk;
+}
+
+/* Check the programmed fields. OTPACC is a key port, I2CR self-clears,
+ * and unknown preset commands have no documented read-back contract. */
+static uint16_t verify_mask(uint8_t reg)
+{
+    switch (reg) {
+    case FS19XX_REG_PWRCTRL: return FS19XX_PWRCTRL_PWDN;
+    case FS19XX_REG_TSCTRL: return FS19XX_TSCTRL_TSEN;
+    case FS19XX_REG_SYSCTRL:
+    case FS19XX_REG_DACCTRL:
+    case FS19XX_REG_VOLCTRL:
+    case FS19XX_REG_I2SCTRL:
+    case FS19XX_REG_SPKCOEF:
+    case FS19XX_REG_PLLCTRL1:
+    case FS19XX_REG_PLLCTRL2:
+    case FS19XX_REG_PLLCTRL3:
+    case 0x19: case 0x1a: case 0x1c: case 0xbd: case 0xbe: /* preset and TDM routing */
+        return 0xffffu;
+    default: return 0;
+    }
+}
+
+static int compare_write(Fs19xx *a, uint16_t got, uint16_t value, uint16_t mask)
+{
+    if (!((got ^ value) & mask)) return Fs19xxOk;
+    ++a->mismatches;
+    return a->last_error = Fs19xxErrBus;
+}
+
+int fs19xx_write_step(Fs19xx *a, uint8_t reg, uint16_t value)
+{
+    if (!a->verifying) {
+        const int r = fs19xx_write(a, reg, value);
+        if (r || !verify_mask(reg)) return r;
+        a->verifying = reg;
+        return Fs19xxVerify;
+    }
+    uint16_t got;
+    if (fs19xx_read(a, reg, &got)) return Fs19xxErrBus;   /* retry only the read */
+    a->verifying = 0;
+    return compare_write(a, got, value, verify_mask(reg));   /* mismatch retries the write */
 }
 
 /* The boot path's bounded retry. An amplifier's I2C interface flaps while it comes out of reset and while its preset moves it: a
@@ -170,22 +218,33 @@ static int retried_read(Fs19xx *a, uint8_t reg, uint16_t *value)
     }
 }
 
-static int retried_write(Fs19xx *a, uint8_t reg, uint16_t value)
+static int write_field(Fs19xx *a, uint8_t reg, uint16_t value, uint16_t mask)
 {
     int r;
     for (unsigned retry = 0; ; ++retry) {
         r = fs19xx_write(a, reg, value);
+        if (!r && mask) {
+            uint16_t got;
+            if (retried_read(a, reg, &got)) return Fs19xxErrBus;
+            r = compare_write(a, got, value, mask);
+        }
         if (!r || retry == BUS_RETRIES) return r;
         note_retry(a, reg, 1, retry + 1);
         sleep_us(a, BUS_RETRY_US);
     }
 }
 
+static int retried_write(Fs19xx *a, uint8_t reg, uint16_t value)
+{
+    return write_field(a, reg, value, verify_mask(reg));
+}
+
 int fs19xx_probe(Fs19xx *a)
 {
+    const uint32_t before = a->bus_errors;
     uint16_t id = 0, rev = 0;
     if (poll_register(a, FS19XX_REG_DEVID, &id)) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrTimeout;}
-    a->expected_errors = a->bus_errors;
+    a->expected_errors += a->bus_errors - before;
     a->devid = id;
     if (id >> 8 != FS19XX_DEVID_FAMILY) {a->state = Fs19xxAbsent; return a->last_error = Fs19xxErrId;}
     if (poll_register(a, FS19XX_REG_REVID, &rev)) {a->state = Fs19xxAbsent; return Fs19xxErrBus;}
@@ -323,9 +382,10 @@ int fs19xx_unit(Fs19xx *a, uint16_t unit, uint16_t value)
         a->skipped++;
         return Fs19xxOk;
     }
-    uint16_t v = value;
+    uint16_t v = value, check = verify_mask(reg);
     if (!(first == 0 && width == 15)) {
         const uint16_t mask = field_mask(first, width);
+        check &= mask;
         uint16_t old;
         if (retried_read(a, reg, &old)) return Fs19xxErrBus;
         v = (uint16_t)((old & ~mask) | ((uint32_t)value << first & mask));
@@ -334,7 +394,14 @@ int fs19xx_unit(Fs19xx *a, uint16_t unit, uint16_t value)
     v = fs19xx_filter(reg, v, &changed);
     if (changed) a->filtered++;
     if (reg == FS19XX_REG_OTPACC && v == FS19XX_OTPACC_KEY) a->otp_unlocks++;
-    return retried_write(a, reg, v);
+    /* Also verify any bits forced by the safety filter. */
+    if (reg == FS19XX_REG_PWRCTRL) check |= FS19XX_PWRCTRL_PWDN;
+    if (reg == FS19XX_REG_DACCTRL) check |= FS19XX_DACCTRL_MUTE_BIT;
+    if (reg == FS19XX_REG_VOLCTRL) check |= 0xff00u;
+    if (reg == FS19XX_REG_OTPACC && v == FS19XX_OTPACC_KEY) a->otp_open = 1;
+    const int r = write_field(a, reg, v, check);
+    if (!r && reg == FS19XX_REG_OTPACC && !v) a->otp_open = 0;
+    return r;
 }
 
 /* ------------------------------------------------------------------------------------------------------- the sequences */
@@ -343,11 +410,14 @@ static int soft_reset(Fs19xx *a)
     for (unsigned i = 0; i < 5; ++i) {
         uint16_t v;
         const uint32_t errors = a->bus_errors;
-        (void)fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_I2CR);   /* not acknowledged: its result means nothing */
+        const int request = send_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_I2CR);
+        if (request == FS19XX_BUS_INCOMPLETE) {sleep_us(a, 15000); continue;}
         (void)fs19xx_read(a, FS19XX_REG_PWRCTRL, &v);
         a->expected_errors += a->bus_errors - errors;
         sleep_us(a, 15000);
-        if (fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN) || fs19xx_read(a, FS19XX_REG_CHIPINI, &v)) continue;
+        if (fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN) ||
+            fs19xx_read(a, FS19XX_REG_PWRCTRL, &v) || compare_write(a, v, FS19XX_PWRCTRL_PWDN, FS19XX_PWRCTRL_PWDN) ||
+            fs19xx_read(a, FS19XX_REG_CHIPINI, &v)) continue;
         if (v == 0x0003u || v == 0x0300u) return Fs19xxOk;
     }
     return Fs19xxErrTimeout;
@@ -364,7 +434,7 @@ int fs19xx_otp_relock(Fs19xx *a)
 int fs19xx_power_down(Fs19xx *a)
 {
     a->start_op = 0;   /* a start cancelled half way begins again from its first register */
-    return fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
+    return fs19xx_write_step(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
 }
 
 static int down_state(Fs19xx *a, int r)
@@ -377,13 +447,14 @@ static int down_state(Fs19xx *a, int r)
 /* On an error the state stays as it was: the caller sends it again, or resets the amplifier. */
 int fs19xx_shutdown_finish(Fs19xx *a)
 {
-    const int r = fs19xx_write(a, FS19XX_REG_SYSCTRL, 0);
+    const int r = fs19xx_write_step(a, FS19XX_REG_SYSCTRL, 0);
     return r ? r : down_state(a, 0);
 }
 
 int fs19xx_shutdown(Fs19xx *a)
 {
     const uint8_t step = a->step, notes = a->notes;
+    a->verifying = 0;
     note_step(a, StepDown);
     int r = retried_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_MUTE);
     if (a->otp_open) {
@@ -392,9 +463,9 @@ int fs19xx_shutdown(Fs19xx *a)
         r |= lock;
     }
     a->start_op = 0;   /* a start cancelled half way begins again from its first register */
-    r |= retried_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
+    const int down = retried_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
     sleep_us(a, FS19XX_STOP_WAIT_US);
-    r |= retried_write(a, FS19XX_REG_SYSCTRL, 0);
+    r |= down ? down : retried_write(a, FS19XX_REG_SYSCTRL, 0);
     a->step = step;
     a->notes = notes;
     return down_state(a, r);
@@ -444,30 +515,30 @@ int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
     switch (a->start_op) {
     case StartI2sRead: r = fs19xx_read(a, FS19XX_REG_I2SCTRL, &a->start_value); break;
     case StartI2sWrite:
-        r = fs19xx_write(a, FS19XX_REG_I2SCTRL, (uint16_t)((a->start_value & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
+        r = fs19xx_write_step(a, FS19XX_REG_I2SCTRL, (uint16_t)((a->start_value & ~(FS19XX_I2SCTRL_SR_MASK | FS19XX_I2SCTRL_DOE)) |
                                                           FS19XX_SR_48K << FS19XX_I2SCTRL_SR_SHIFT | FS19XX_I2SCTRL_DOE));
         break;
     case StartOtpOpen:
         a->otp_open = 1;   /* an unlock that was not acknowledged may still have landed */
-        r = fs19xx_write(a, FS19XX_REG_OTPACC, FS19XX_OTPACC_KEY);
+        r = fs19xx_write_step(a, FS19XX_REG_OTPACC, FS19XX_OTPACC_KEY);
         break;
-    case StartPll1: r = fs19xx_write(a, FS19XX_REG_PLLCTRL1, FS19XX_PLL1_6M144); break;
-    case StartPll2: r = fs19xx_write(a, FS19XX_REG_PLLCTRL2, FS19XX_PLL2_6M144); break;
-    case StartPll3: r = fs19xx_write(a, FS19XX_REG_PLLCTRL3, FS19XX_PLL3_6M144); break;
+    case StartPll1: r = fs19xx_write_step(a, FS19XX_REG_PLLCTRL1, FS19XX_PLL1_6M144); break;
+    case StartPll2: r = fs19xx_write_step(a, FS19XX_REG_PLLCTRL2, FS19XX_PLL2_6M144); break;
+    case StartPll3: r = fs19xx_write_step(a, FS19XX_REG_PLLCTRL3, FS19XX_PLL3_6M144); break;
     case StartOtpClose: r = fs19xx_otp_relock(a); break;
-    case StartSysctrl: r = fs19xx_write(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON); break;
-    case StartPower: r = fs19xx_write(a, FS19XX_REG_PWRCTRL, 0); break;
+    case StartSysctrl: r = fs19xx_write_step(a, FS19XX_REG_SYSCTRL, FS19XX_SYSCTRL_ON); break;
+    case StartPower: r = fs19xx_write_step(a, FS19XX_REG_PWRCTRL, 0); break;
     case StartVolume:
-        r = fs19xx_write(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
+        r = fs19xx_write_step(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
         if (muted) {if (!r) a->start_op = StartUnmute; next = Fs19xxSettle;}
         break;
     case StartUnmute:
-        r = fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
+        r = fs19xx_write_step(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
         next = Fs19xxSettle;
         break;
     case StartTsRead: r = fs19xx_read(a, FS19XX_REG_TSCTRL, &a->start_value); break;
     default:
-        r = fs19xx_write(a, FS19XX_REG_TSCTRL, (uint16_t)(a->start_value | FS19XX_TSCTRL_TSEN));
+        r = fs19xx_write_step(a, FS19XX_REG_TSCTRL, (uint16_t)(a->start_value | FS19XX_TSCTRL_TSEN));
         next = Fs19xxOk;
         break;
     }
@@ -485,8 +556,19 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
     if (a->state != Fs19xxReady) return Fs19xxErrState;
     if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
     int r;
-    while ((r = fs19xx_start_step(a, gain, muted)) > 0)
+    unsigned retry = 0;
+    for (;;) {
+        r = fs19xx_start_step(a, gain, muted);
+        if (r == Fs19xxErrBus && retry < BUS_RETRIES) {
+            ++retry;
+            ++a->retries;
+            sleep_us(a, BUS_RETRY_US);
+            continue;
+        }
+        if (r <= 0) break;
+        if (r != Fs19xxVerify) retry = 0;
         if (r == Fs19xxSettle) sleep_us(a, FS19XX_START_WAIT_US);
+    }
     if (r) {
         a->state = Fs19xxPlaying;
         fs19xx_shutdown(a);
@@ -496,10 +578,18 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
     return Fs19xxOk;
 }
 
+int fs19xx_mute_step(Fs19xx *a, int mute)
+{
+    if (!mute && a->state != Fs19xxPlaying) return Fs19xxErrState;
+    const int r = fs19xx_write_step(a, FS19XX_REG_DACCTRL, mute ? FS19XX_DACCTRL_MUTE : FS19XX_DACCTRL_UNMUTE);
+    if (!r) a->muted = mute ? 1 : 0;
+    return r;
+}
+
 int fs19xx_mute(Fs19xx *a, int mute)
 {
     if (!mute && a->state != Fs19xxPlaying) return Fs19xxErrState;
-    const int r = fs19xx_write(a, FS19XX_REG_DACCTRL, mute ? FS19XX_DACCTRL_MUTE : FS19XX_DACCTRL_UNMUTE);
+    const int r = retried_write(a, FS19XX_REG_DACCTRL, mute ? FS19XX_DACCTRL_MUTE : FS19XX_DACCTRL_UNMUTE);
     if (!r) a->muted = mute ? 1 : 0;
     return r;
 }
@@ -534,6 +624,7 @@ int fs19xx_read_status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field) {return
 static int configure_again(Fs19xx *a)
 {
     note_step(a, StepAgain);
+    a->reconfigures++;
     if (!a->bus->reset_line) return a->last_error = Fs19xxErrState;
     const int held = a->bus->reset_line(a->bus->context, a->address, 0);
     sleep_us(a, FS19XX_RESET_HOLD_US);

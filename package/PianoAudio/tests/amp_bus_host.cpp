@@ -289,12 +289,19 @@ int main()
   // Piano, 2026-12-23: 4976-5233 us for the read and six writes, 2985-3261 us for four writes, 47004-47275 us for a start.
   const Run was = live("as measured", true, 5, kWeakRise);
   CHECK(within(was.blockStart, 4976 * 0.95, 5233 * 1.05) && within(was.blockMute, 2985 * 0.95, 3261 * 1.05));
-  CHECK(within(was.start, 47004 * 0.95, 47275 * 1.05));
+  // Old start before read-back: 4 x (one read and nine writes), then the last chip's settle and TS read/write.
+  CHECK(within(5000 + 4 * (was.read + 9 * was.write) + 10001 + was.read + was.write, 47004 * 0.95, 47275 * 1.05));
   CHECK(was.blockStart > 2000 && was.blockMute > 2000 && was.start > 35000);   // the bars the old step missed
   // The bus as it is set up now, and the same should the strong pull not take effect.
   const Run now = live("strong pull", false, pianoaudio::kI2cHalfUs, kStrongRise);
   const Run weak = live("strong pull without effect", false, pianoaudio::kI2cHalfUs, kWeakRise);
-  for (const Run &r : {now, weak}) CHECK(r.step < 2000 && r.step < 1.1 * r.read && r.start <= 35000 && r.stop <= 50000);
+  for (const Run &r : {now, weak}) {
+    CHECK(r.step < 2000 && r.step < 1.1 * r.read && r.stop <= 50000);
+    // Keep the former 35 ms budget for the original work. Seven read-backs per
+    // chip precede the final dwell, and the last TSCTRL check follows it.
+    CHECK(r.start - 29 * r.read <= 35000);
+    CHECK(r.start <= 15002 + 37 * r.write + 34 * r.read);
+  }
   CHECK(now.write < 0.6 * was.write);
   // SDA that moves with the clock's falling edge is a START or a STOP to such a device; SDA that waits is not. (The model says what can
   // happen, not how often it does on piano.)

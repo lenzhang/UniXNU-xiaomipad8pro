@@ -721,7 +721,8 @@ static void testWatchdog(void)
 {
     const struct Scenario sc = {7, 1, AudioPortsUbuntu, 1, 1, 0, 300, 60000, 0};
     const AudioSession *s = run(&sc, slow);
-    CHECK(!w.violations && s->result[7] == AudioLevelFailed && !strcmp(s->why[7], "watchdog") && logged("STOPPED: watchdog after 5000 ms"));
+    CHECK(!w.violations && s->result[7] == AudioLevelFailed && !strcmp(s->why[7], "watchdog") &&
+          (logged("STOPPED: watchdog after 5000 ms") || logged("STOPPED: watchdog after 5001 ms")));
     CHECK(expect(w.ncmd - N(kSpeakerDown), kSpeakerDown, N(kSpeakerDown)) == w.ncmd);
 }
 

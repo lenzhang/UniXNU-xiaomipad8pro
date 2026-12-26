@@ -58,7 +58,7 @@ typedef struct {
     int write;
 } AmpTransfer;
 typedef struct {
-    AmpTransfer bus[48];
+    AmpTransfer bus[80];
     unsigned count, returns, max_poll_us;
     uint64_t first_us, last_us, missing_base, missing;
 } AmpTrace;
@@ -150,7 +150,7 @@ static void ab_config(AudioLiveConfig *c)
 static void ab_poll(void)
 {
     AmpTrace *trace = &ab.trace[ab.direction];
-    const unsigned complete = ab.direction == TraceOn ? 48u : 12u;
+    const unsigned complete = ab.direction == TraceOn ? 80u : 24u;
     if (ab.scenario == ColdDuplex && trace->count == complete && trace->last_us > ab.previous_poll)
         trace->missing = sh.input_hal.missing - trace->missing_base;
     if (ab.scenario == ColdDuplex && live.splan.seq.local_pending) {
@@ -291,13 +291,16 @@ static void ab_run(int scenario, unsigned period, unsigned reserve, int hold)
 
 static void check_amp_traces(void)
 {
+    // Every programming write except the two OTP key commands has a matching read-back.
     static const uint8_t start_regs[] = {
-        FS19XX_REG_I2SCTRL, FS19XX_REG_I2SCTRL, FS19XX_REG_OTPACC,
-        FS19XX_REG_PLLCTRL1, FS19XX_REG_PLLCTRL2, FS19XX_REG_PLLCTRL3,
-        FS19XX_REG_OTPACC, FS19XX_REG_SYSCTRL, FS19XX_REG_PWRCTRL,
-        FS19XX_REG_VOLCTRL, FS19XX_REG_TSCTRL, FS19XX_REG_TSCTRL
+        FS19XX_REG_I2SCTRL, FS19XX_REG_I2SCTRL, FS19XX_REG_I2SCTRL, FS19XX_REG_OTPACC,
+        FS19XX_REG_PLLCTRL1, FS19XX_REG_PLLCTRL1, FS19XX_REG_PLLCTRL2, FS19XX_REG_PLLCTRL2,
+        FS19XX_REG_PLLCTRL3, FS19XX_REG_PLLCTRL3, FS19XX_REG_OTPACC,
+        FS19XX_REG_SYSCTRL, FS19XX_REG_SYSCTRL, FS19XX_REG_PWRCTRL, FS19XX_REG_PWRCTRL,
+        FS19XX_REG_VOLCTRL, FS19XX_REG_VOLCTRL, FS19XX_REG_TSCTRL, FS19XX_REG_TSCTRL, FS19XX_REG_TSCTRL
     };
-    static const uint8_t stop_regs[] = {FS19XX_REG_DACCTRL, FS19XX_REG_PWRCTRL, FS19XX_REG_SYSCTRL};
+    static const uint8_t stop_regs[] = {FS19XX_REG_DACCTRL, FS19XX_REG_DACCTRL, FS19XX_REG_PWRCTRL,
+                                        FS19XX_REG_PWRCTRL, FS19XX_REG_SYSCTRL, FS19XX_REG_SYSCTRL};
     for (unsigned direction = TraceOn; direction <= TraceOff; ++direction) {
         const AmpTrace *trace = &ab.trace[direction];
         const uint8_t *regs = direction == TraceOn ? start_regs : stop_regs;
@@ -310,10 +313,11 @@ static void check_amp_traces(void)
                 const AmpTransfer *op = &trace->bus[i];
                 if (op->address != audio_amp_address(slot)) continue;
                 CHECK(next < count && op->reg == regs[next]);
-                if (op->reg == FS19XX_REG_PWRCTRL)
-                    CHECK(op->write && op->value == (direction == TraceOn ? 0 : FS19XX_PWRCTRL_PWDN));
-                if (next == count - 3u + (direction == TraceOff)) settled_from = op->at + BUS_WRITE_US;
-                if (next == count - (direction == TraceOn ? 2u : 1u))
+                CHECK(op->write == (direction == TraceOn ? "RWRWWRWRWRWWRWRWRRWR"[next] == 'W' : !(next & 1)));
+                if (op->reg == FS19XX_REG_PWRCTRL && op->write)
+                    CHECK(op->value == (direction == TraceOn ? 0 : FS19XX_PWRCTRL_PWDN));
+                if (op->write && op->reg == (direction == TraceOn ? FS19XX_REG_VOLCTRL : FS19XX_REG_PWRCTRL)) settled_from = op->at + BUS_WRITE_US;
+                if (next == count - (direction == TraceOn ? 3u : 2u))
                     CHECK(op->at - settled_from >= (direction == TraceOn ? FS19XX_START_WAIT_US : FS19XX_STOP_WAIT_US));
                 ++next;
             }

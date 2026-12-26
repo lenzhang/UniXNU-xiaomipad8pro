@@ -1926,7 +1926,9 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         if (l->gain_changing) {
             l->amp_bus_used = 1;
             if (l->amp_tries && (int32_t)(now - l->amp_retry_at) < 0) return;
-            if (audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l))) {
+            const int r = audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l));
+            if (r == AudioAmpsVerify) return;
+            if (r) {
                 if (!amp_try_again(l, l->gain_slot, "a gain write")) stream_fault(l, AudioGuardAmplifier, now);
                 return;
             }

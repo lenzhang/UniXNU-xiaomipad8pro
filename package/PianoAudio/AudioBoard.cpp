@@ -186,7 +186,9 @@ int ampReset(void *, unsigned slot, int release)
                     resetName(resetState(decodePin(p.ctl, p.io))), foreign(p.ctl) ? ", eGPIO on the island side: claimed as Linux claims it" : "",
                     rd32(p.page.va));
   }
-  return 0;
+  // Check the output latch and mux, not the instantaneous voltage on a settling pad.
+  const uint32_t mask = kCtlOe | kCtlFunction | ((ctl & kCtlEgpioPresent) ? kCtlEgpioEnable : 0);
+  return ((rd32(p.page.va) ^ ctl) & mask) || ((rd32(p.page.va + 4) ^ resetIo(release != 0)) & kIoOut) ? -1 : 0;
 }
 
 // ---- the bus: BitI2c on gpio64/65, open drain through the output enable (released = input with the pull-up)
@@ -227,9 +229,12 @@ void muxBus()
 
 int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, uint8_t *in, uint32_t inLen)
 {
-  if (!gBus.usable) return -1;
+  if (!gBus.usable) return FS19XX_BUS_INCOMPLETE;
   const uint64_t start = mach_absolute_time();
-  if (!readSda(nullptr) || !readScl(nullptr)) ++gBus.recoveries;   // held low: the transfer clocks the bus free first (BitI2c.h recover)
+  if (!readSda(nullptr) || !readScl(nullptr)) {
+    ++gBus.recoveries;
+    muxBus();   // re-establish open drain and pull-ups; BitI2c::run clocks out a still held SDA before START
+  }
   const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
   uint64_t ns;
   absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
@@ -245,7 +250,8 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
   }
   if (++gBus.errors <= 8 && gBus.acked)   // before the first acknowledge every probe poll fails: not logged one by one
     piano_audio_log("bus: %#x %s %u bytes: %s", address, inLen ? "read" : "write", inLen ? inLen : outLen, i2cName(r));
-  return -1;
+  // Only a NACK on the last byte can be the chip resetting as it accepts I2CR.
+  return r == I2c::nackData && gBus.i2c.failedByte == outLen ? -1 : FS19XX_BUS_INCOMPLETE;
 }
 
 void busSleep(void *, uint32_t us)

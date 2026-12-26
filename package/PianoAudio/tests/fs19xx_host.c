@@ -456,19 +456,19 @@ static void testStartStop(void)
 
 static void testFailures(void)
 {
-    // a bus failure in the middle of a start: the amplifier is shut down again and marked failed
+    // four bus failures in the middle of a start: the amplifier is shut down again and marked failed
     CHECK(configure_all(0) == 0);
     read_back_all();
     m.allow_power = 1;
-    m.fail_at = (int)m.transfers + 8;   // the PWRCTRL power-up write of the start
+    m.nack_reg = FS19XX_REG_PWRCTRL; m.nack_writes = 4;   // the PWRCTRL power-up write of the start
     CHECK(fs19xx_start(&amps[0], 48000, 6144000, 160, 0) == Fs19xxErrBus && amps[0].state == Fs19xxFailed);
     m.allow_power = 0;
     CHECK(m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
     CHECK(m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE && m.amp[0].reg[FS19XX_REG_SYSCTRL] == 0);
-    // a bus failure while the OTP is unlocked: the shutdown locks it again before the power-down
+    // four bus failures while the OTP is unlocked: the shutdown locks it again before the power-down
     CHECK(configure_all(0) == 0);
     read_back_all();
-    m.fail_at = (int)m.transfers + 4;   // PLLCTRL2
+    m.nack_reg = FS19XX_REG_PLLCTRL2; m.nack_writes = 4;   // PLLCTRL2
     unsigned w = m.writes;
     CHECK(fs19xx_start(&amps[0], 48000, 6144000, 160, 0) == Fs19xxErrBus && amps[0].state == Fs19xxFailed && !amps[0].otp_open);
     CHECK(m.amp[0].reg[FS19XX_REG_OTPACC] == 0 && (m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) && m.violations == 0);
@@ -569,21 +569,21 @@ static void testBootRetry(void)
     // ---- the budget spent. Each operation that gets no acknowledge again and again: the first try and three retries, 10 ms apart,
     // then the verdict one failed transfer has today (Fs19xxErrBus, configured FAILED), the amplifier shut down (powered down, muted,
     // the blocks off), no unit after it written, and nothing left to start. reads_before: the reads before the operation (the probe's
-    // two and the soft reset's two, then the units' own); slept_before: the sleeps of the configure before it; written: the first
+    // two and the soft reset's three, then the units' own); slept_before: the sleeps of the configure before it; written: the first
     // unit's register 0x1a (the synthetic table's units in order: 0x1a written whole, 0xbd read and written, a 2 ms delay, the wait
     // on 0xc0)
     const struct {int write, read; uint32_t reads_before; uint64_t slept_before; uint16_t written;} spent[] = {
-        {FS19XX_REG_SPKCOEF, -1, 4, 0, 0},     // the speaker coefficient: the preset's first write
-        {0x1a, -1, 4, 0, 0},                   // the first unit's whole-register write
-        {-1, 0xbd, 4, 0, 1},                   // the second unit's read-modify-write read
-        {-1, 0xc0, 5, 3000, 1},                // the wait's read (after the delay and the wait's own 1 ms)
+        {FS19XX_REG_SPKCOEF, -1, 5, 0, 0},     // the speaker coefficient: the preset's first write
+        {0x1a, -1, 6, 0, 0},                   // the first unit's whole-register write
+        {-1, 0xbd, 7, 0, 1},                   // the second unit's read-modify-write read
+        {-1, 0xc0, 9, 3000, 1},                // the wait's read (after the delay and the wait's own 1 ms)
     };
     for (unsigned i = 0; i < 4; ++i) {
         one_amp();
         m.fail_reg = spent[i].write; m.fail_read_reg = spent[i].read;
         CHECK(fs19xx_configure(a, &preset) == Fs19xxErrBus && a->state == Fs19xxFailed && a->last_error == Fs19xxErrBus);
         CHECK(fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && fs19xx_mute(a, 0) == Fs19xxErrState);
-        CHECK(a->reads == spent[i].reads_before + (spent[i].read < 0 ? 0 : 4));   // its four tries, and no read past it
+        CHECK(a->reads == spent[i].reads_before + 3 + (spent[i].read < 0 ? 0 : 4));   // its four tries and three shutdown checks
         CHECK(count_writes((uint8_t)spent[i].write) == (spent[i].write < 0 ? 0u : 4u));   // its four tries, and no write past it
         CHECK(m.slept_us == 15000 + spent[i].slept_before + 30000 + FS19XX_STOP_WAIT_US);
         CHECK(m.amp[0].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN && m.amp[0].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE &&
@@ -789,7 +789,7 @@ static void testReadBack(void)
     m.fail_list_n = 4;
     m.fail_reg = 0x1a;
     CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && a->last_error == Fs19xxErrBus);
-    CHECK(moved(a, b, 13, 10, 9, 30000 + LINE_US + 15000 + 30000 + FS19XX_STOP_WAIT_US));
+    CHECK(moved(a, b, 18, 10, 9, 30000 + LINE_US + 15000 + 30000 + FS19XX_STOP_WAIT_US));
     CHECK(left_down() && m.amp[0].reg[0x1a] == 0 && m.amp[0].reg[0x1c] == 0 && count_resets() == resets + 1 && m.violations == 0 && nothing_to_start(a));
     retry_line(a, b, "configure-again", 2, "the second configure's write stays unanswered: FAILED closed");
     m.fail_reg = -1; m.fail_list_n = 0;
@@ -903,7 +903,7 @@ static void testRecovery(void)
     b = counters(a);
     m.amp[0].wedged = 1; m.fail_reg = FS19XX_REG_PWRCTRL;
     CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && a->last_error == Fs19xxErrTimeout);
-    CHECK(moved(a, b, 31, 16, 38, 210000 + LINE_US + 75000 + FS19XX_STOP_WAIT_US) && line_toggled());
+    CHECK(moved(a, b, 32, 15, 38, 210000 + LINE_US + 75000 + FS19XX_STOP_WAIT_US) && line_toggled());
     CHECK(left_down() && nothing_to_start(a));
     m.fail_reg = -1;
     CHECK(m.violations == 0);
@@ -923,7 +923,7 @@ static void testUncheckedStart(void)
     CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
     struct Counters b = counters(a);
     CHECK(fs19xx_start(a, 48000, 6144000, 160, 0) == Fs19xxErrState && a->state == Fs19xxFailed && a->last_error == Fs19xxErrState);
-    CHECK(moved(a, b, 0, 3, 0, FS19XX_STOP_WAIT_US));
+    CHECK(moved(a, b, 3, 3, 0, FS19XX_STOP_WAIT_US));
     CHECK(left_down() && m.amp[0].reg[FS19XX_REG_I2SCTRL] == 0x0003 && !m.amp[0].reg[FS19XX_REG_PLLCTRL1] && !m.amp[0].reg[FS19XX_REG_TSCTRL]);
     CHECK(m.amp[0].reg[FS19XX_REG_VOLCTRL] == 0xffc0 && m.violations == 0 && nothing_to_start(a));
     // the window is over: a later read is an ordinary one and finds it down

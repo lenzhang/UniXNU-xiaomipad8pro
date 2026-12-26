@@ -418,6 +418,8 @@ static void begin_group(AudioAmps *g, AudioAmpsTransition *t, unsigned phase)
     *t = (AudioAmpsTransition){0};
     if (!g->started) return;
     g->have_first = 0;   /* the first reading of the stream: after an unmute */
+    /* A stop or mute may cancel a start, gain or unmute between write and read. */
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->amp[s].verifying = 0;
     t->phase = phase;
     transition_next(g, t);
 }
@@ -494,8 +496,8 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         break;
     }
     case AudioAmpsUnmute:
-    case AudioAmpsMute: r = fs19xx_mute(a, t->phase == AudioAmpsMute); break;
-    case AudioAmpsStopMute: r = fs19xx_mute(a, 1); break;
+    case AudioAmpsMute: r = fs19xx_mute_step(a, t->phase == AudioAmpsMute); break;
+    case AudioAmpsStopMute: r = fs19xx_mute_step(a, 1); break;
     case AudioAmpsStopRelock: r = fs19xx_otp_relock(a); break;
     case AudioAmpsStopBegin: r = fs19xx_power_down(a); break;
     case AudioAmpsStopFinish:
@@ -503,6 +505,10 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         note_settle(t, now, FS19XX_STOP_WAIT_US);
         r = fs19xx_shutdown_finish(a);
         break;
+    }
+    if (r == Fs19xxVerify) {
+        t->step_us = 0;   /* keep tries until the value, too, is confirmed */
+        return;
     }
     if (r < 0) {
         const int again = step_failed(g, t, r, clock_us(ctx));
@@ -538,7 +544,8 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
     if (!(g->started >> slot & 1u)) return AudioAmpsOk;
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
-    const int r = fs19xx_write(&g->amp[slot], FS19XX_REG_VOLCTRL, (uint16_t)(gain << 8 | 0x00c0u));
+    const int r = fs19xx_write_step(&g->amp[slot], FS19XX_REG_VOLCTRL, (uint16_t)(gain << 8 | 0x00c0u));
+    if (r == Fs19xxVerify) return AudioAmpsVerify;
     if (r) return AudioAmpsErrBus;
     g->amp[slot].gain = (uint8_t)gain;
     return AudioAmpsOk;

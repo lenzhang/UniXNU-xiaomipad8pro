@@ -40,7 +40,7 @@ enum {AudioPresetOk = 0, AudioPresetMissing = 1, AudioPresetTooBig = 2, AudioPre
 #define AUDIO_AMPS_AGAIN_MS 2000u
 #define AUDIO_AMPS_AGAIN_MAX_MS 64000u
 #define AUDIO_AMPS_STEADY_MS 120000u
-enum {AudioAmpsOk = 0, AudioAmpsErrMissing = -1, AudioAmpsErrPreset = -2, AudioAmpsErrBlock = -3, AudioAmpsErrConfigure = -4,
+enum {AudioAmpsVerify = 1, AudioAmpsOk = 0, AudioAmpsErrMissing = -1, AudioAmpsErrPreset = -2, AudioAmpsErrBlock = -3, AudioAmpsErrConfigure = -4,
       AudioAmpsErrState = -5, AudioAmpsErrStart = -6, AudioAmpsErrBus = -7};
 
 typedef struct {
@@ -149,7 +149,7 @@ void audio_amps_begin_unmute(AudioAmps *g, AudioAmpsTransition *t);
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx);
 /* Terminal fail-safe. Assert reset without waiting for register I/O or a deadline. */
 void audio_amps_reset(AudioAmps *g);
-/* One amplifier's playing gain: one transfer; a slot that is not started is Ok. The owner tries a failed one again, then drops it. */
+/* One amplifier's playing gain: one transfer, repeat on AudioAmpsVerify for read-back; a slot that is not started is Ok. The owner tries a failed one again, then drops it. */
 int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap);
 /* The boot test's unmute of the started amplifiers; on a bus error all are muted and powered down again. */
 int audio_amps_unmute(AudioAmps *g);

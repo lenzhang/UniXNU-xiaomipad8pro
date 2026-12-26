@@ -81,6 +81,10 @@ const char *fs19xx_status_bit(unsigned bit);   /* "BOVDS", "PLLS", ... or null *
 #define FS19XX_RESET_HOLD_US 10000u
 #define FS19XX_RESET_SETTLE_US 5000u
 
+/* The reset command can lose the last ACK as it takes effect. The board
+ * distinguishes failures before that byte, which cannot be a reset. */
+#define FS19XX_BUS_INCOMPLETE (-2)
+
 typedef struct {
     void *context;
     /* Writes out_len bytes to the 7-bit address, then, when in_len > 0, a repeated start and a read of in_len bytes. 0 or an error. */
@@ -129,6 +133,8 @@ typedef struct {
      * preset data). */
     Fs19xxPreset preset;
     int unchecked;
+    uint32_t mismatches, reconfigures;
+    uint8_t verifying;             /* next transfer reads back this register (zero when idle) */
     uint8_t start_op;              /* fs19xx_start_step's next register */
     uint8_t otp_open;              /* OTPACC unlocked by a start and not locked again yet */
     uint16_t start_value;          /* the register a start step read, for the write that follows */
@@ -189,13 +195,17 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
  * after an error, or to cancel between two calls, the caller shuts the amplifier down or resets it. An unchecked amplifier is refused as above and nothing is written. fs19xx_start runs
  * these same steps in a row. */
 #define FS19XX_START_WAIT_US 10000u
-enum {Fs19xxMore = 1, Fs19xxSettle = 2};
+enum {Fs19xxMore = 1, Fs19xxSettle = 2, Fs19xxVerify = 3};
+/* Fs19xxVerify means repeat the call for read-back, retaining the retry count.
+ * Clear verifying on cancellation. Each step does at most one transfer. */
+int fs19xx_write_step(Fs19xx *a, uint8_t reg, uint16_t value);
+int fs19xx_mute_step(Fs19xx *a, int mute);
 int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted);
 int fs19xx_mute(Fs19xx *a, int mute);
 /* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure, each with the bounded retry of fs19xx_unit.
  * State Ready (Failed when one stayed unanswered). */
 int fs19xx_shutdown(Fs19xx *a);
-/* The shutdown's single transfers, in order: fs19xx_mute(a, 1), fs19xx_otp_relock (nothing to send unless a start was cancelled or
+/* The shutdown steps, in order: fs19xx_mute_step(a, 1), fs19xx_otp_relock (nothing to send unless a start was cancelled or
  * failed between its OTP unlock and lock), fs19xx_power_down, then at least FS19XX_STOP_WAIT_US later fs19xx_shutdown_finish. */
 #define FS19XX_STOP_WAIT_US 35000u
 int fs19xx_otp_relock(Fs19xx *a);
