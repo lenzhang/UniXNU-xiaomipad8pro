@@ -41,6 +41,22 @@ void expect(const Counts& found, const Counts& wanted, const std::string& what)
         std::fprintf(stderr, "  %s=%lld\n", key.c_str(), value);
     require(false, (what + ": the counters").c_str());
 }
+// The image a handle finds in the table of a dispatch, null: the neutral one.
+const detail::MockDispatch::Image* find(const detail::MockDispatch& d, uint64_t id)
+{
+    const auto rows = d.lookups[0];
+    const size_t count = rows.size() / 4;
+    size_t elements = 1;
+    for (size_t i = 0; i < count; ++i)
+        elements += rows[4 * i + 2] != 0;
+    const auto row = rows.subspan(4 * (uint32_t(id) & (count - 1)), 4);
+    if ((row[0] | uint64_t(row[1]) << 32) != id || !row[2])
+        return nullptr;
+    // An element has one descriptor per image class the shader names. The mock lists those that are not neutral.
+    const size_t stride = std::max<size_t>(1, d.images.size() / elements);
+    const auto image = std::ranges::find_if(d.images, [&](const auto& one) { return one.slot / stride == row[2] && one.width > 1; });
+    return image == d.images.end() ? nullptr : &*image;
+}
 } // namespace reachFixture
 
 static void dm211(id<MTLDevice> device, char** argv)
@@ -86,8 +102,14 @@ static void dm211(id<MTLDevice> device, char** argv)
     const auto address = [](id<MTLTexture> texture) {
         return uint64_t(((void* (*)(id, SEL))objc_msgSend)(texture, sel_registerName("virtualAddress")));
     };
-    // How many image descriptors a kernel's argument table holds: the neutral image's, and those of what it can reach.
-    static size_t kernelImages;
+    // What a kernel's lookup gives for a handle: the image and its texel (1, 1).
+    struct Read {
+        uint64_t handle, strange;   // the texture's, and that of one nobody made resident
+        unsigned dispatches;
+        uint32_t texel;
+        bool found, foundStrange;
+    };
+    static Read read;
     auto callback = symbol<decltype(&piano_phase3_host_completion)>("piano_phase3_host_completion");
 
     enum { itself, twin, parent, under, commandSet, queueSet, other, nothing, uses };
@@ -96,15 +118,14 @@ static void dm211(id<MTLDevice> device, char** argv)
     const reachFixture::Counts counted[uses] = {{}, {{"implied_twin", 1}, {"implied_surface", 1}}, {{"implied_memory", 1}, {"implied_surface", 1}},
         {{"implied_memory", 1}}, {{"implied_set", 1}, {"implied_surface", 1}}, {{"implied_queue_set", 1}, {"implied_surface", 1}}, {}, {}};
     enum { fragments, vertices, kernels };
-    size_t neutral = 0;
     // No address comes back during the test: the mock's list of sampled images can run past the end of a draw's heap into
     // the descriptors of an earlier one.
     auto* kept = [NSMutableArray array];
     for (const int stage : {fragments, vertices, kernels})
         for (int use = uses - 1; use >= 0; --use) @autoreleasepool {
-            IOSurfaceRef surface = newSurface(), second = newSurface();
-            require(surface && second, "dm211 surfaces");
-            [kept addObjectsFromArray:@[CFBridgingRelease(surface), CFBridgingRelease(second)]];
+            IOSurfaceRef surface = newSurface(), second = newSurface(), third = newSurface();
+            require(surface && second && third, "dm211 surfaces");
+            [kept addObjectsFromArray:@[CFBridgingRelease(surface), CFBridgingRelease(second), CFBridgingRelease(third)]];
             auto queue = [device newCommandQueue];
             auto buffer = [device newBufferWithLength:4096 options:shared];
             id<MTLTexture> texture = use == under ? [buffer newTextureWithDescriptor:desc offset:0 bytesPerRow:128] : surfaceTexture(surface);
@@ -116,15 +137,33 @@ static void dm211(id<MTLDevice> device, char** argv)
             auto arguments = [device newBufferWithLength:8 options:shared], result = [device newBufferWithLength:16 options:shared];
             const auto handle = named.gpuResourceID;
             std::memcpy(arguments.contents, &handle, sizeof(handle));
+            const uint32_t distinct = 0xff000000 | (0x31 + use) << 8 | (0x51 + stage), strangers = 0xffabcdef;
+            const auto paint = [](id<MTLTexture> one, uint32_t value) {
+                [one replaceRegion:MTLRegionMake2D(1, 1, 1, 1) mipmapLevel:0 withBytes:&value bytesPerRow:4];
+            };
+            paint(texture, distinct);
+            auto stranger = surfaceTexture(third);
+            paint(stranger, strangers);
+            [kept addObject:stranger];
             auto set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
             require(set, "dm211 residency set");
             [set addAllocation:texture];
             [set commit];
             if (use == queueSet)
                 [queue addResidencySet:set];
-            kernelImages = 0;
+            const auto strange = stranger.gpuResourceID;
+            read = {};
+            std::memcpy(&read.handle, &handle, sizeof(handle));
+            std::memcpy(&read.strange, &strange, sizeof(strange));
             if (stage == kernels)
-                callback(+[](const piano::a830::detail::MockDispatch& d) { kernelImages = d.images.size(); });
+                callback(+[](const piano::a830::detail::MockDispatch& d) {
+                    ++read.dispatches;
+                    if (const auto* image = reachFixture::find(d, read.handle)) {
+                        read.found = true;
+                        std::memcpy(&read.texel, image->bytes.data() + 128 + 4, sizeof(read.texel));
+                    }
+                    read.foundStrange = reachFixture::find(d, read.strange);
+                });
             const auto before = reachFixture::counts();
             const auto found = run(queue, ^(id<MTLCommandBuffer> commands) {
                 if (use == commandSet)
@@ -161,10 +200,10 @@ static void dm211(id<MTLDevice> device, char** argv)
             bool reached;
             if (stage == kernels) {
                 callback(nullptr);
-                if (use == nothing)
-                    neutral = kernelImages;
-                // `other` puts one more image into the table; whose it is, dm-201 shows by its texels.
-                reached = kernelImages > neutral && use != other;
+                require(read.dispatches == 1, (name + ": a dispatch").c_str());
+                require(!read.foundStrange, (name + ": a surface nobody made resident").c_str());
+                reached = read.found;
+                require(!reached || read.texel == distinct, (name + ": the texel").c_str());
             } else {
                 require(!found.empty(), (name + ": a draw").c_str());
                 const auto& draw = found.back();

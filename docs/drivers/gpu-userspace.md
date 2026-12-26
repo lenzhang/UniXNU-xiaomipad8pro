@@ -263,11 +263,11 @@ log show --last 2m --style compact --info \
 | pipeline | `nam_containers_hashed` `nam_container_bytes_hashed` | NAM shader containers hashed and their bytes |
 | submit | `kernel_jobs` | kernel jobs PianoA830 accepted |
 | submit | `command_buffers` | command buffers created |
-| reach | `implied_twin` | textures an encoder's (or dispatch's) argument-buffer lookup got because another texture of the same IOSurface was declared, not they themselves; per stage that looks textures up |
+| reach | `implied_twin` | textures the commit added to argument-buffer lookups because another texture of the same IOSurface was declared, not they themselves. Counted once per compute encoder, or per stage of a render encoder, that looks textures up, and again when a kernel follows further `useResource` calls or an indirect command buffer runs. Reachable, not read: no counter sees what a shader reads |
 | reach | `implied_memory` | likewise, because the parent of the view, the buffer under it or a texture over the same bytes was declared |
 | reach | `implied_set` `implied_queue_set` | likewise, because a residency set of the command buffer or of the queue holds them |
 | reach | `implied_surface` | how many of the four above lie on an IOSurface |
-| reach | `unreachable_kernel` `unreachable_draw` | texture handles in the argument buffers of a dispatch, or of a stage of a draw, that the lookup does not have: the shader reads the neutral zero image. A draw's are counted once per change of pipeline, buffers or declared resources |
+| reach | `unreachable_kernel` `unreachable_draw` | texture handles in the argument buffers of a dispatch, or of a stage of a draw, that the lookup does not have: a read through this handle returns zeros. Whether the shader reads it is not known. A draw's are counted once per change of pipeline, buffers or declared resources |
 | reach | `unreachable_surface` | how many of those belong to a live texture on an IOSurface |
 | reach | `unreachable_sibling` | how many of those belong to a texture whose heap or buffer has another texture that the lookup does have. Metal reaches these |
 | reach | `empty` | handles of 0 in the same places: nothing was written there |

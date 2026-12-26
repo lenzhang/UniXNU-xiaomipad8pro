@@ -13,22 +13,7 @@ constexpr uint32_t stored = 0x5707ed;
 std::atomic<unsigned> ran;       // kernels that this case ran
 dispatch_block_t during;         // called by the next kernel that writes, before it does
 
-// The image a handle finds in the table of a dispatch, null: the neutral one.
-const detail::MockDispatch::Image* find(const detail::MockDispatch& d, uint64_t id)
-{
-    const auto rows = d.lookups[0];
-    const size_t count = rows.size() / 4;
-    size_t elements = 1;
-    for (size_t i = 0; i < count; ++i)
-        elements += rows[4 * i + 2] != 0;
-    const auto row = rows.subspan(4 * (uint32_t(id) & (count - 1)), 4);
-    if ((row[0] | uint64_t(row[1]) << 32) != id || !row[2])
-        return nullptr;
-    // An element has one descriptor per image class the shader names. The mock lists those that are not neutral.
-    const size_t stride = std::max<size_t>(1, d.images.size() / elements);
-    const auto image = std::ranges::find_if(d.images, [&](const auto& one) { return one.slot / stride == row[2] && one.width > 1; });
-    return image == d.images.end() ? nullptr : &*image;
-}
+using reachFixture::find;
 void kernel(const detail::MockDispatch& d)
 {
     if (d.lookups[0].empty() || d.arguments[0].bytes.empty())
