@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "Control.h"
+#include "BrightnessAPI.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
@@ -13,6 +14,22 @@ static bool parse(std::initializer_list<const char *> args, Command &command)
 
 int main()
 {
+  // Exercise a compatible runtime independently of its OS build label.
+  AppleBrightness27_3 api{};
+  int ds, fb;
+  const char *missing = "";
+  auto lookup = [&](void *library, const char *name) -> void * {
+    assert(library == (std::strncmp(name, "DisplayServices", 15) ? &fb : &ds));
+    return std::strcmp(name, missing) ? library : nullptr;
+  };
+  assert(resolveBrightness(api, true, &ds, &fb, lookup));
+  assert(!resolveBrightness(api, true, &ds, nullptr, lookup));
+  missing = "IOMobileFramebufferGetBrightnessControlInfo";
+  assert(!resolveBrightness(api, true, &ds, &fb, lookup));
+  assert(resolveBrightness(api, false, &ds, nullptr, lookup));
+  missing = "DisplayServicesSetBrightness";
+  assert(!resolveBrightness(api, false, &ds, nullptr, lookup));
+  assert(resolveBrightness(api, true, &ds, &fb, lookup));
   Command c{};
   assert(parse({"tool", "--probe"}, c) && c.action == Action::probe);
   assert(parse({"tool", "--level", ".125"}, c) && c.action == Action::level && c.level == 0.125f);

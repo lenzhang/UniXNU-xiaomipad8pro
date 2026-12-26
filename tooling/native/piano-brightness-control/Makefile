@@ -5,7 +5,7 @@ OUT = ../../../out/piano-brightness-control
 .PHONY: all test
 all: $(OUT)/piano-brightness-control
 
-$(OUT)/piano-brightness-control: main.cpp Control.h
+$(OUT)/piano-brightness-control: main.cpp Control.h BrightnessAPI.h
 	mkdir -p "$(OUT)"
 	$(CXX) $(CXXFLAGS) main.cpp -framework IOKit -framework CoreFoundation -framework CoreGraphics -o "$@"
 

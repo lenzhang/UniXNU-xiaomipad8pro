@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "Control.h"
+#include "BrightnessAPI.h"
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -7,63 +8,28 @@
 #include <cstdio>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
-#include <sys/sysctl.h>
 #include <unistd.h>
 
 namespace {
 using namespace pianobrightness;
-constexpr char kBuild[] = "26C5035r";
-
-// Signatures and layout verified against the arm64e macOS 27.3 cache for kBuild.
-struct FramebufferBrightnessInfo {
-  uint32_t type, flags;
-  double maxNits, minNits;
-};
-static_assert(sizeof(FramebufferBrightnessInfo) == 24);
-using FramebufferCallback = void (*)(CFTypeRef, uint32_t, void *);
-
-struct AppleBrightness27_3 {
-  bool (*canChange)(CGDirectDisplayID);
-  int32_t (*get)(CGDirectDisplayID, float *);
-  int32_t (*set)(CGDirectDisplayID, float);
-  IOReturn (*mainDisplay)(CFTypeRef *);
-  IOReturn (*setCallback)(CFTypeRef, FramebufferCallback, void *);
-  IOReturn (*info)(CFTypeRef, FramebufferBrightnessInfo *);
-  CFDictionaryRef (*capabilities)(CFTypeRef);
-};
-
-template <typename T> bool symbol(void *library, const char *name, T &entry)
-{
-  entry = reinterpret_cast<T>(dlsym(library, name));
-  if (!entry) std::fprintf(stderr, "27.3 export unavailable: %s\n", name);
-  return entry != nullptr;
-}
 
 bool loadAppleBrightness(AppleBrightness27_3 &api, bool probe)
 {
-  char build[64] = {};
-  size_t size = sizeof build;
-  if (sysctlbyname("kern.osversion", build, &size, nullptr, 0) || std::strcmp(build, kBuild)) {
-    std::fprintf(stderr, "native API requires macOS 27.3 build %s\n", kBuild);
-    return false;
-  }
   auto *ds = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/Versions/A/DisplayServices", RTLD_LOCAL | RTLD_NOW);
   if (!ds) {
     std::fprintf(stderr, "DisplayServices: %s\n", dlerror());
     return false;
   }
-  if (!symbol(ds, "DisplayServicesCanChangeBrightness", api.canChange)) return false;
-  if (!probe) return symbol(ds, "DisplayServicesSetBrightness", api.set);
-  auto *fb = dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/Versions/A/IOMobileFramebuffer", RTLD_LOCAL | RTLD_NOW);
-  if (!fb) {
+  auto *fb = probe ? dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/Versions/A/IOMobileFramebuffer", RTLD_LOCAL | RTLD_NOW) : nullptr;
+  if (probe && !fb) {
     std::fprintf(stderr, "IOMobileFramebuffer: %s\n", dlerror());
     return false;
   }
-  return symbol(ds, "DisplayServicesGetBrightness", api.get)
-      && symbol(fb, "IOMobileFramebufferGetMainDisplay", api.mainDisplay)
-      && symbol(fb, "IOMobileFramebufferSetBrightnessControlCallback", api.setCallback)
-      && symbol(fb, "IOMobileFramebufferGetBrightnessControlInfo", api.info)
-      && symbol(fb, "IOMobileFramebufferGetBrightnessControlCapabilities", api.capabilities);
+  return resolveBrightness(api, probe, ds, fb, [](void *library, const char *name) {
+    auto *entry = dlsym(library, name);
+    if (!entry) std::fprintf(stderr, "Brightness export unavailable: %s\n", name);
+    return entry;
+  });
 }
 
 bool panelDisplay(CGDirectDisplayID &display)
