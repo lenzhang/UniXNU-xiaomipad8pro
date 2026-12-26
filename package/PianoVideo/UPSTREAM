@@ -149,3 +149,10 @@ BSD-2-Clause-Patent notice and provenance comments are retained. Source
 digests before the local provenance lines are inserted:
   FatVolume.c 8d12366e7fd3988a1c3c6ff08643e1bea8fc9197af4f1ec9cd4842da0e244d8f
   FatVolume.h a9f3dd267cd020c2473b1b81ad0dad9f3c872d892f75034aad40199067c57dfe
+
+Display dimensions (see vt/UPSTREAM). Design reference for tests/vt_contract_host.cpp:
+  yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/soc/video/tests/vt_contract_host.cpp (BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang).
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+Local tests cross start and sample sizes, AVC, both HEVC tags, crop and plane
+extents. PianoVideo.cpp keeps the HEVC firmware window separate from VT output.

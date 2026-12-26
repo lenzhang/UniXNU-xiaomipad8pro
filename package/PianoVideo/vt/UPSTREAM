@@ -30,3 +30,14 @@ Changes for native PianoVideo V5a (copyright Leo Zhang):
   * dcan format query, terminal drain and joined invalidation;
   * bounded shared-input snapshot and per-client UUID ownership.
 No Apple payload, firmware, VM transport or third-party Linux source is included.
+
+AVC/HEVC display dimensions (BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang).
+Design adapted from yzddmr6/onepluspad-2pro-macos at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4 (sample fix ae6610131377ea7d7201af7ab36d15968813e029):
+  drivers/soc/video/vt/Sm8750VideoVTContract.h -> PianoVideoVTContract.h
+  drivers/soc/video/vt/Sm8750VideoCodec.h -> PianoVideoCodec.h
+Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+Piano keeps hev1 and the session scratch. Start clips the display to the
+SPS picture. Samples reuse this aperture, and dcan compares the allocation
+and range too. HEVC reserves the SPS load. PianoVideoVTHost.cpp logs the
+effective output. No donor transport or board data.

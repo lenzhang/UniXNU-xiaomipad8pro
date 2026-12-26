@@ -169,6 +169,79 @@ static void formatScratchTests() {
     exercise(hevc,sample,fixture.hvcc,changed.hvcc);
   }
 }
+// dsta fixes the display aperture. A sample description can repeat the coded
+// size, the displayed size, or another display hint without resizing the pool.
+static void displayGeometryTests() {
+  using namespace vtwire;
+  using Bytes = std::vector<uint8_t>;
+  unsigned rows = 0;
+  auto exercise = [&](uint32_t tag, const Bytes &record, const Bytes &changed, const Bytes &sample,
+                      unsigned width, unsigned visible, unsigned coded, unsigned padded) {
+    Bytes ext;
+    appendAtom(ext, tag == cc("avc1") ? cc("avcC") : cc("hvcC"), record.data(), record.size());
+    ImageDescription d;
+    d.codec = tag; d.width = width; d.height = visible;
+    d.extensions = ext.data(); d.extensionsSize = ext.size();
+    codec::Config control, active, scratch;
+    CHECK(vtcontract::format(d, nullptr, &control));
+    const auto outside = sampleFormatBody(record, false, false, tag, session::kMaxDecodeWidth + 2, visible);
+    Atom oversized{cc("fdsc"), outside.data(), uint32_t(outside.size())};
+    bool overEnvelope = false;
+    CHECK(!vtcontract::sampleFormat(oversized, control, scratch, &overEnvelope));
+    CHECK(overEnvelope == control.isHevc() && !vtcontract::sampleFormat(oversized, control));
+    for (auto start : {visible, padded, visible - 8}) {
+      d.height = start;
+      CHECK(vtcontract::format(d, nullptr, &active));
+      const auto expected = start < visible ? start : visible;
+      CHECK(active.s.height == expected && active.s.codedHeight == coded && active.s.bottom == coded - expected);
+      CHECK(vtcontract::continues(control, active) == (expected == visible));
+      CHECK(active.pscWidth() == width && active.pscHeight() == (active.isHevc() ? visible : expected));
+      CHECK(codec::sessionMbpf(active) == codec::sessionMbpf(control));
+      CHECK(codec::shownMacroblocks(active) == codec::macroblocks(width, expected));
+      for (bool stringKey : {false, true}) for (auto height : {visible, padded, visible - 8}) {
+        auto submit = [&](const Bytes &parameters, bool accept) {
+          const auto body = sampleFormatBody(parameters, false, false, tag, width, height, stringKey);
+          Atom fdsc{cc("fdsc"), body.data(), uint32_t(body.size())};
+          CHECK(vtcontract::sampleFormat(fdsc, active) == accept);
+          const auto request = frameRequest(sample, 1, 1, 0, 72, &body);
+          vtcontract::InputReport report;
+          CHECK(vtcontract::inputRequest(request.data(), request.size(), report, &active, &scratch) == accept);
+          CHECK(!strcmp(report.decision, accept ? "accept" : "sample-format-change"));
+          if (accept) CHECK(vtcontract::continues(active, scratch) && scratch.s.bottom == coded - expected);
+        };
+        submit(changed, false);
+        submit(record, true);
+        ++rows;
+      }
+    }
+  };
+  const auto record = avcc(makeSps(), makePps());
+  avc::Config avc;
+  CHECK(avc::config(record.data(), record.size(), avc));
+  Bytes idr;
+  appendNal(idr, picture(avc, 2, 0, 0, 0, true));
+  exercise(cc("avc1"), record, avcc(makeSps(77, 2), makePps()), idr, 320, 240, 240, 256);
+  for (unsigned depth : {8u, 10u}) {
+    for (unsigned crop : {0u, 8u}) {
+      const hevcfixture::Fixture fixture(depth, true, 1920, 1080 + crop, 120, crop);
+      const hevcfixture::Fixture changed(depth, false, 1920, 1080 + crop, 120, crop);
+      Bytes sample;
+      hevcfixture::append(sample, fixture.slice());
+      for (auto tag : {cc("hvc1"), cc("hev1")})
+        exercise(tag, fixture.hvcc, changed.hvcc, sample, 1920, 1080, 1080 + crop, 1088);
+    }
+    // Only 1080 visible rows fit the mapped UV plane, even with a padded Y plane.
+    native::Layout l;
+    l.codec = cc("hvc1"); l.format = depth == 10 ? cc("x420") : cc("420v"); l.bitdepth = depth;
+    l.width = l.codedWidth = 1920; l.height = 1080; l.codedHeight = l.scanlines = 1088;
+    l.stride = l.width * (depth == 10 ? 2 : 1);
+    l.uvOffset = l.stride * l.scanlines; l.bytes = l.uvOffset + l.stride * (l.height / 2);
+    CHECK(vtcontract::layout(l, l.bytes));
+    l.height = 1088;
+    CHECK(!vtcontract::layout(l, l.bytes));
+  }
+  if (!failures) std::printf("VT_DISPLAY_GEOMETRY_PASS %u changed/clean pairs\n", rows);
+}
 static void hevcContractTests() {
   using namespace vtwire;
   for(unsigned depth:{8u,10u}){
@@ -185,7 +258,6 @@ static void hevcContractTests() {
     }
     for(auto body:{sampleFormatBody(fixture.hvcc,true,false,cc("hvc1"),1920,1080),
                    sampleFormatBody(fixture.hvcc,false,true,cc("hvc1"),1920,1080),
-                   sampleFormatBody(fixture.hvcc,false,false,cc("hvc1"),1920,1072),
                    sampleFormatBody(fixture.hvcc,false,false,cc("avc1"),1920,1080)}){
       Atom fdsc{cc("fdsc"),body.data(),uint32_t(body.size())};CHECK(!vtcontract::sampleFormat(fdsc,cfg));
       auto request=frameRequest(sample,0,1,0,72,&body);vtcontract::InputReport report;
@@ -906,7 +978,7 @@ static void grantListTests() {
 int main() {
   grantListTests();
   refusedNoteTests();
-  streamTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
+  streamTests();displayGeometryTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
   hevcLevel61Tests();capabilitiesTests(false,true);capabilitiesTests(true,true);
   uint8_t sample[252], au[287];
   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);

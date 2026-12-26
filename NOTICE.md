@@ -170,6 +170,14 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
   informed ours. For these, facts were read as reference only and no source
   text was copied; code taken from that repository is listed per path (the
   table above and the next entry).
+- `package/PianoVideo/` AVC/HEVC geometry and tests adapt the design from
+  `yzddmr6/onepluspad-2pro-macos` `8ba1bacd308cd8c9f370867ffa0f331450a854c4`,
+  `drivers/soc/video/vt/Sm8750VideoVTContract.h`,
+  `drivers/soc/video/vt/Sm8750VideoCodec.h` and
+  `drivers/soc/video/tests/vt_contract_host.cpp` (BSD-2-Clause-Patent,
+  Copyright (c) 2026 Leo Zhang). Piano retains hev1, crops the VT output
+  within the SPS picture and checks samples against the active pool.
+  See `package/PianoVideo/UPSTREAM` and `package/PianoVideo/vt/UPSTREAM`.
 - `package/PianoVideo/VideoDirectAttributes.h`, `pixelBufferAttributes` in
   `package/PianoVideo/vt/PianoVideoVTContract.h` and the size cases of
   `package/PianoVideo/tests/direct_host.cpp`: adapted from

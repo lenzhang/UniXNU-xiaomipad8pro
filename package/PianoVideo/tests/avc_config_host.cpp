@@ -4,6 +4,7 @@
 // format request, then an IDR and a P picture through the sample path, compared with an Annex-B stream built here. The refused
 // ones carry their word. Truncated and damaged records are read inside exact-size heap blocks under the sanitizers.
 // c++ -std=c++20 -O1 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include avc_config_host.cpp -o /tmp/avc_config_host && /tmp/avc_config_host
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -224,7 +225,7 @@ static void run(const Case &c) {
   std::printf("AVC_CONFIG %-26s bytes %3zu %s%s%s\n", c.name, r.size(), accepted ? "accept" : report.decision, word ? " " : "", word ? word : "");
   CHECK(accepted == c.now);
   if (accepted && c.now) {
-    CHECK(!word && cfg.s.width == width && cfg.s.height == height && cfg.pixelFormat() == c.format && codec::nativeAdmitted(cfg, true) && buffersHold(cfg));
+    CHECK(!word && cfg.s.width == width && cfg.s.height == std::min(height, cfg.avc.s.height) && cfg.pixelFormat() == c.format && codec::nativeAdmitted(cfg, true) && buffersHold(cfg));
     pictures(c, cfg);
   } else if (!accepted && !c.now) {
     CHECK(!strcmp(report.decision, c.decision ? c.decision : "avcC-configuration"));
@@ -494,8 +495,8 @@ int main() {
     {.name = "second-chroma-range", .now = false, .word = "pps-qp", .pps = {P(p.second = 13)}},
     {.name = "redundant-slices", .now = false, .word = "pps-redundant-slices", .pps = {P(p.redundant = 1)}},
     {.name = "pps-cut", .now = false, .word = "pps-truncated", .pps = {P(p.cut = 2)}},
-    // Refused: the container's size and the envelope.
-    {.name = "container-larger", .now = false, .word = "container-size", .height = 1088},
+    {.name = "container-larger", .now = true, .height = 1088},
+    {.name = "container-too-small", .now = false, .word = "container-size", .height = 94},
     {.name = "refs-9-480p-no-vui", .now = false, .sps = {S(s.mbw = 40, s.mbh = 30, s.crop = false, s.refs = 9, s.vui = false, s.level = 41)}, .width = 640, .height = 480, .decision = "avc-native-envelope"},
     {.name = "portrait-dpb-9", .now = false, .sps = {S(s.mbw = 68, s.mbh = 120, s.right = 4, s.bottom = 0, s.dpb = 9, s.level = 51)}, .width = 1080, .height = 1920, .decision = "avc-native-envelope"},
   };

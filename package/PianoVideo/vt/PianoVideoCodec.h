@@ -28,6 +28,10 @@ struct Config {
   bool hevcHighLevel = false; // Set by VT start-format admission and carried through native prepare and submit.
   uint32_t depth = 8;
   bool isHevc() const { return hevcMode; }
+  // HEVC PSC reports the conformance window, including any rows that
+  // the container crops from VT output. AVC already allows a smaller view.
+  uint32_t pscWidth() const { return isHevc() ? hevc.s.width : s.width; }
+  uint32_t pscHeight() const { return isHevc() ? hevc.s.height : s.height; }
   bool isVp9() const { return vp9Mode; }
   bool isAv1() const { return av1Mode; }
   bool valid() const { return av1Mode ? av1.valid() : vp9Mode ? vp9.valid() : hevcMode ? hevc.valid() : avc.valid(); }
@@ -137,8 +141,8 @@ inline uint32_t macroblocks(uint32_t width, uint32_t height) {
 }
 // The size a session's load counts. AVC: the coded picture, which the core decodes whole; s.width and s.height are the output's, and a
 // container may ask for a small part.
-inline uint32_t loadWidth(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.width : c.s.codedWidth; }
-inline uint32_t loadHeight(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.height : c.s.codedHeight; }
+inline uint32_t loadWidth(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.pscWidth() : c.s.codedWidth; }
+inline uint32_t loadHeight(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.pscHeight() : c.s.codedHeight; }
 inline uint32_t frameMacroblocks(const Config &c) { return macroblocks(loadWidth(c), loadHeight(c)); }
 // What the measured-rate cut-off of a running session counts: the shown size, so that coded rows outside it never end a session.
 inline uint32_t shownMacroblocks(const Config &c) { return macroblocks(c.s.width, c.s.height); }

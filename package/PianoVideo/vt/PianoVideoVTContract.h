@@ -267,6 +267,25 @@ inline bool exceedsWideHevcSize(uint32_t width, uint32_t height) {
   return width && height && !((width | height) & 1) &&
          (width > session::kWideHevcWidth || height > session::kWideHevcHeight);
 }
+// The SPS parser already applied the conformance window. Only dsta/dcan can
+// narrow that picture further. Padding in either dimension adds no samples.
+// Keep the source SPS intact for firmware geometry and the decode budget.
+inline bool displayGeometry(avc::Sps &s, uint32_t width, uint32_t height) {
+  if (width < 96 || height < 96 || ((width | height) & 1)) return false;
+  if (width < s.width) s.width = width;
+  if (height < s.height) s.height = height;
+  s.right = s.codedWidth - s.left - s.width;
+  s.bottom = s.codedHeight - s.top - s.height;
+  return true;
+}
+// A live pool has one coded allocation, aperture and pixel format. An AVC
+// colr atom can change the last of these without changing the parameter sets.
+inline bool continues(const codec::Config &live, const codec::Config &next) {
+  const auto &a = live.s, &b = next.s;
+  return live.same(next) && a.codedWidth == b.codedWidth && a.codedHeight == b.codedHeight &&
+         a.left == b.left && a.top == b.top && a.width == b.width && a.height == b.height &&
+         live.pixelFormat() == next.pixelFormat();
+}
 inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec::Config &incoming, bool *overEnvelope = nullptr) {
   using namespace vtwire; Atom media,codec,dimensions,extensions,dictionary,description,configuration;
   auto le32=[](const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;};
@@ -303,19 +322,23 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
     dictionaryEntry(description.body,description.size,cfg.isHevc()?105:112,cfg.isHevc()?"avcC":"hvcC",protection,&protectedData);
     if(protectedData)return false;
     if (!plistData(configuration.body,configuration.size,p,n)) return false;
-    if (overEnvelope && cfg.isHevc() && exceedsWideHevcSize(le32(dimensions.body),le32(dimensions.body+4))) {
-      *overEnvelope = true;
+    const uint32_t width = le32(dimensions.body), height = le32(dimensions.body+4);
+    if (width > session::kMaxDecodeWidth || height > session::kMaxDecodeHeight) {
+      if (overEnvelope && cfg.isHevc()) *overEnvelope = exceedsWideHevcSize(width, height);
       return false;
     }
     if (!(cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming,true))) return false;
+    // fdsc repeats display metadata, not a request to resize the output.
+    // Inherit the live aperture and any range supplied only at session start.
+    if (!cfg.isHevc() && !incoming.s.rangeStated) incoming.s.color |= cfg.s.color & avc::kFullRange;
+    if (displayGeometry(incoming.s, cfg.s.width, cfg.s.height) && continues(cfg, incoming)) return true;
+    if (overEnvelope && cfg.isHevc()) {
+      codec::Rate rate{};
+      *overEnvelope = !codec::allowed(codec::avcHevcAdmission(incoming, true, rate, cfg.hevcHighLevel));
+    }
+    return false;
   }
-  const auto width = le32(dimensions.body), height = le32(dimensions.body+4);
-  if (width == cfg.s.width && height == cfg.s.height && cfg.same(incoming)) return true;
-  if (overEnvelope && cfg.isHevc() && width == incoming.s.width && height == incoming.s.height) {
-    codec::Rate rate{};
-    *overEnvelope = !codec::allowed(codec::avcHevcAdmission(incoming, true, rate, cfg.hevcHighLevel));
-  }
-  return false;
+  return le32(dimensions.body) == cfg.s.width && le32(dimensions.body+4) == cfg.s.height && cfg.same(incoming);
 }
 __attribute__((noinline)) inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
   codec::Config incoming;
@@ -398,11 +421,6 @@ inline bool inputRequest(const uint8_t *m, uint32_t n, InputReport &r, const cod
     if (!codec::accessUnit(r.data,r.bytes,*cfg,&r.picture,cap)) return false;
   } else if (!sample(r.data,r.bytes,cap)) return false;
   r.decision = "accept"; return true;
-}
-// dcan: may a live session go on with this format? The same parameter sets, output size and output pixel format (a colr atom can
-// change the last one alone).
-inline bool continues(const codec::Config &live, const codec::Config &next) {
-  return live.same(next) && live.s.width == next.s.width && live.s.height == next.s.height && live.pixelFormat() == next.pixelFormat();
 }
 struct FormatReport {
   uint32_t parameterType = 0, bytes = 0, declared = 0, codec = 0, width = 0, height = 0;
@@ -545,17 +563,14 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     parsed.depth = parsed.vp9.bitDepth;
     parsed.s.level = parsed.vp9.hfiLevel();
   } else if (hevc) {
-    if (!codec::parseHevc(parameter.body,parameter.size,parsed) || d.width != parsed.s.width || d.height != parsed.s.height) return false;
+    if (!codec::parseHevc(parameter.body,parameter.size,parsed)) return false;
   } else {
     r.avcConfig = parameter.body;
     if (!codec::parseAvc(parameter.body,parameter.size,parsed,true,&r.avcReason)) return false;
-    // The output has the container's size, as Apple's decoder's has: a writer that left the 1088 rows uncropped in its SPS is
-    // cropped here. Only inwards: the picture has no samples for a larger one.
-    if (d.width < 96 || d.height < 96 || d.width > parsed.s.width || d.height > parsed.s.height) {
-      r.avcReason = "container-size"; return false;
-    }
-    parsed.s.right += parsed.s.width - d.width; parsed.s.bottom += parsed.s.height - d.height;
-    parsed.s.width = d.width; parsed.s.height = d.height;
+  }
+  if (!vp9 && !av1 && !displayGeometry(parsed.s, d.width, d.height)) {
+    if (!hevc) r.avcReason = "container-size";
+    return false;
   }
   // AVC is parsed to its widest syntax so that a stream outside the envelope in force is reported as such, not as bad syntax.
   r.decision = av1?"av1-native-envelope":vp9?"vp9-native-envelope":hevc?"hevc-native-envelope":"avc-native-envelope";
