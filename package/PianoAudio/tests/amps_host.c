@@ -306,7 +306,7 @@ static void live_losses(const uint8_t *fsm, unsigned bytes)
         m.amp[slot].present = 0;
         const unsigned lost = m.events;
         drive_transition(&g, &t);
-        CHECK(t.result == (kind ? AudioAmpsErrBus : AudioAmpsErrStart) && t.bad == bit && g.losses == 1 && audio_amps_retries(&g) == 3);
+        CHECK(t.result == (kind ? AudioAmpsErrBus : AudioAmpsErrStart) && t.bad == bit && g.losses == 1 && audio_amps_retries(&g) == (kind ? 3u : 6u));
         CHECK(g.configured == (0xfu & ~bit) && !(g.started & bit) && !m.amp[slot].released && g.lost_slot == (int)slot);
         audio_amps_begin_stop(&g, &t);
         drive_transition(&g, &t);
@@ -356,11 +356,11 @@ static void recovery_schedule(const uint8_t *fsm, unsigned bytes)
         if (tries) {CHECK(g.now_ms - last >= gap); gap = g.now_ms - last;}
         last = g.now_ms;
         ++tries;
-        CHECK(audio_amps_recover_due(&g, 1) == -1);   // a speaker start right after a try does not wait for another
+        CHECK(audio_amps_recover_due(&g, 0) == -1 && audio_amps_recover_due(&g, 2) == 1);   // a fresh epoch bypasses backoff
     }
     CHECK(tries >= 55 && tries <= 65 && gap == 64000 && m.notes == 0 && g.attempts == tries && !g.recoveries);
     g.now_ms = last + 2000;
-    CHECK(audio_amps_recover_due(&g, 0) == -1 && audio_amps_recover_due(&g, 1) == 1);   // a start does not wait for the slow timer
+    CHECK(audio_amps_recover_due(&g, 0) == -1 && audio_amps_recover_due(&g, 2) == 1);   // a start does not wait for the slow timer
     m.amp[1].present = 1;
     CHECK(audio_amps_recover(&g, 1) == 1);
     g.now_ms += 1000;

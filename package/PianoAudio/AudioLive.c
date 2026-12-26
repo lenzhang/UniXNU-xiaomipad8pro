@@ -1020,8 +1020,9 @@ static int amp_recover_allowed(const AudioLive *l)
 static int amp_recover_tick(AudioLive *l, int starting)
 {
     if (!amp_recover_allowed(l)) return 0;
-    const int slot = audio_amps_recover_due(l->amps, starting);
+    const int slot = audio_amps_recover_due(l->amps, starting ? l->amp_epoch_pending : 0);
     if (slot < 0) return 0;
+    l->amp_epoch_pending &= ~(1u << slot);
     (void)audio_amps_recover(l->amps, (unsigned)slot);
     amp_note(l);
     l->amp_tried = 1;
@@ -2027,8 +2028,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
         /* The lost amplifiers first (once per start of the device before the slow timer says so), so that the path starts on all that
          * answer. With none there is nothing to play on: the sound flag stays, and amp_recover_tick goes on trying. */
         if (active || l->probe_amps) {
-            if (amp_recover_tick(l, l->amp_epoch_tried != l->ledger_epoch)) return;
-            l->amp_epoch_tried = l->ledger_epoch;
+            if (amp_recover_tick(l, 1)) return;
             if (!active && amps_usable(l) != AUDIO_AMPS_ALL) probe_end(l, "ended: an amplifier is not usable");   /* it needs the pair */
             if (!l->probing && !active) return;
             if (!amps_usable(l)) return;
@@ -2781,7 +2781,6 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
     l->ports = s->ports;
     l->amps = (AudioAmps *)&s->amps;
     l->amp_seen = l->amps->configured;
-    l->amp_epoch_tried = UINT32_MAX;
     l->sh = sh;
     __atomic_store_n(&sh->amp_gain_requested, l->cfg.gain, __ATOMIC_RELEASE);
     store(&sh->input_fault, !l->cfg.mic);
@@ -2986,6 +2985,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     const uint32_t out = (uint32_t)load(&l->sh->want_out);
     if (epoch != l->ledger_epoch || out != l->ledger_out) {
         if (epoch != l->ledger_epoch) {
+            l->amp_epoch_pending = AUDIO_AMPS_ALL & ~(l->amps->configured | l->amps->fault);
             AudioRing *r = &l->sh->out;
             const uint32_t old = __atomic_load_n(&l->sh->output_head, __ATOMIC_ACQUIRE) - r->tail;
             if (old <= audio_ring_fill(r)) audio_ring_skip(r, old);

@@ -870,7 +870,7 @@ void ampsText(char *line, size_t size)
 
 int ampsStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
-    char line[480];
+    char line[768];
     ampsText(line, sizeof line);
     return SYSCTL_OUT(req, line, strlen(line) + 1u);
 }
@@ -891,9 +891,14 @@ void publishAmps()
     static uint32_t seen = ~0u;
     const AudioAmps &g = gSession.amps;
     const uint32_t word = g.configured | g.fault << 4 | (g.losses + g.recoveries) << 8;
-    if (word == seen) return;
+    static uint32_t starts, failed, retries;
+    const uint32_t count = audio_amps_retries(&g);
+    if (word == seen && starts == g.starts && failed == g.failed_starts && retries == count) return;
+    starts = g.starts;
+    failed = g.failed_starts;
+    retries = count;
     seen = word;
-    char line[480];
+    char line[768];
     ampsText(line, sizeof line);
     piano_audio_set_property("piano-audio-amps", line);
 }

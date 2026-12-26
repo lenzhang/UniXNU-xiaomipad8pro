@@ -35,7 +35,7 @@ enum {AudioPresetOk = 0, AudioPresetMissing = 1, AudioPresetTooBig = 2, AudioPre
 /* The bounded retry of the single transfers (status, gain, transitions): the first try, then this many more, this far apart. */
 #define AUDIO_AMPS_RETRIES 3u
 #define AUDIO_AMPS_RETRY_MS 5u
-/* A lost amplifier is tried again at once, then after 2, 4, ... 64 s; before a speaker start at least 2 s after the last try. One that
+/* A lost amplifier is tried again at once, then after 2, 4, ... 64 s; once extra on each new speaker epoch. One that
  * then stayed up this long begins again at once when it is lost once more. */
 #define AUDIO_AMPS_AGAIN_MS 2000u
 #define AUDIO_AMPS_AGAIN_MAX_MS 64000u
@@ -71,10 +71,13 @@ typedef struct {
     uint32_t now_ms;                        /* the owner's clock, set before it calls (losses and recovery times) */
     uint32_t retries, losses, attempts, recoveries;   /* this boot; audio_amps_retries adds the core's own */
     uint32_t starts, failed_starts;         /* the live path's power-ups; those that lost an amplifier */
+    /* Cumulative per-slot configuration and power-up attempts, rescues, exhausted losses. */
+    uint32_t slot_tries[AUDIO_AMPS], slot_recovered[AUDIO_AMPS], slot_failed[AUDIO_AMPS];
+    uint32_t old_mismatches[AUDIO_AMPS];
     uint32_t old_transfers[AUDIO_AMPS], old_errors[AUDIO_AMPS];   /* the core's counts before each amplifier was last brought up */
     uint32_t lost_ms;                       /* the last loss */
     int lost_slot;                          /* its slot, -1: none this boot */
-    uint32_t next_ms[AUDIO_AMPS], tried_ms[AUDIO_AMPS], up_ms[AUDIO_AMPS];
+    uint32_t next_ms[AUDIO_AMPS], up_ms[AUDIO_AMPS];
     uint8_t tries[AUDIO_AMPS];              /* recovery attempts since it last stayed up */
 } AudioAmps;
 
@@ -132,13 +135,15 @@ typedef struct {
     uint64_t ready_us[AUDIO_AMPS];
     unsigned phase, slot, gain, bad, transfers;
     unsigned tries;               /* failed tries of the transfer that is next */
+    unsigned retried, restarted;  /* slots with a transport retry, slots with a full power-up replay */
+    unsigned restart_phase;       /* single-chip shutdown in progress, resume this start phase */
     int confirming;               /* repeat a known electrical signature before unmuting */
     int settled;                  /* this slot's settle time was noted already */
     uint32_t min_settle_us;
     int result;
 } AudioAmpsTransition;
 /* The transitions run on the configured amplifiers (start) or the started ones. A transfer that fails is sent again AUDIO_AMPS_RETRIES
- * times, AUDIO_AMPS_RETRY_MS apart; then that amplifier is lost (in reset at once). A start, a mute or an unmute ends there with the
+ * times, AUDIO_AMPS_RETRY_MS apart. A start also gets one local shutdown and power-up replay before loss. A start, a mute or an unmute ends there with the
  * error; a stop goes on with the others and ends with AudioAmpsErrBus. */
 void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us);
 /* Mute all, then power each down. An amplifier whose reset line fails too ends the stop with the whole group told to reset. */
@@ -161,8 +166,8 @@ unsigned audio_amps_check(AudioAmps *g, unsigned *electrical);
  * known about it dropped. 0, or -1 when the reset line failed (then it still counts as started if it was: its registers are the only way
  * left to silence it). */
 int audio_amps_lose(AudioAmps *g, unsigned slot, int fault);
-/* The lost amplifier whose turn it is to be tried again now, or -1. starting: a speaker start waits for the answer. */
-int audio_amps_recover_due(const AudioAmps *g, int starting);
+/* The lost amplifier whose turn it is to be tried again now, or -1. fresh: slots still owed a try on this device start. */
+int audio_amps_recover_due(const AudioAmps *g, unsigned fresh);
 /* The milliseconds until the slow timer's next turn; UINT32_MAX when no lost amplifier can be tried. */
 uint32_t audio_amps_recover_wait(const AudioAmps *g);
 /* A lost amplifier once more, as level 5 brings it up: its reset line (10 ms, 5 ms), the probe, the preset, the read-back powered down.

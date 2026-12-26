@@ -248,10 +248,10 @@ static void ab_hook(uint32_t t)
         CHECK(w.sends_after_off == 0 && w.va_on);  /* fatal DSP owns the VA clock state */
         ab.phase = 6;
     }
-    /* The first try and three more, then that amplifier alone is in reset: the plan undone, the path down, never off. */
+    /* Four tries per write, with one full replay on start, then that amplifier alone is in reset: the plan undone, the path down, never off. */
     if ((ab.scenario == StartNack || ab.scenario == StopNack) && ab.nacked && live.spk_state == LiveDown && ab.phase != 6) {
-        CHECK(ab.nacked == 4 && live.amps->losses == 1 && live.amps->configured == 0xb && live.mic_state == LiveRunning && !sh.input_hal.missing);
-        if (ab.scenario == StartNack) CHECK(w.power_ups == 3 && !w.unmutes && live.splan.seq.error == ArSeqErrLocal);
+        CHECK(ab.nacked == (ab.scenario == StartNack ? 8 : 4) && live.amps->losses == 1 && live.amps->configured == 0xb && live.mic_state == LiveRunning && !sh.input_hal.missing);
+        if (ab.scenario == StartNack) CHECK(w.power_ups == 4 && !w.unmutes && live.splan.seq.error == ArSeqErrLocal);
         check_down_amps_but(1, 1u << 2);
         ab.phase = 6;
     }

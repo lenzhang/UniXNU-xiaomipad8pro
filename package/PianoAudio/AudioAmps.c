@@ -25,6 +25,8 @@ static void init_slot(AudioAmps *g, unsigned slot)
 {
     /* the core's counts go with its state */
     g->retries += g->amp[slot].retries;
+    g->slot_tries[slot]++;
+    g->old_mismatches[slot] += g->amp[slot].mismatches;
     g->old_transfers[slot] += g->amp[slot].reads + g->amp[slot].writes;
     g->old_errors[slot] += g->amp[slot].bus_errors - g->amp[slot].expected_errors;
     fs19xx_init_amp(&g->amp[slot], g->io.bus, kAddress[slot]);
@@ -41,6 +43,7 @@ int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
         if (r && g->status[slot].ok && !fs19xx_status_down(&g->status[slot])) g->started |= bit;
     }
     g->losses++;
+    g->slot_failed[slot]++;
     g->lost_ms = g->now_ms;
     g->lost_slot = (int)slot;
     if (fault) {
@@ -80,13 +83,13 @@ static unsigned recoverable(const AudioAmps *g)
     return AUDIO_AMPS_ALL & ~(g->configured | g->fault);
 }
 
-int audio_amps_recover_due(const AudioAmps *g, int starting)
+int audio_amps_recover_due(const AudioAmps *g, unsigned fresh)
 {
     const unsigned slots = recoverable(g);
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         if (!(slots >> s & 1u)) continue;
         if ((int32_t)(g->now_ms - g->next_ms[s]) >= 0) return (int)s;
-        if (starting && g->now_ms - g->tried_ms[s] >= AUDIO_AMPS_AGAIN_MS) return (int)s;
+        if (fresh >> s & 1u) return (int)s;
     }
     return -1;
 }
@@ -111,7 +114,6 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
     Fs19xxPreset block;
     g->attempts++;
     if (g->tries[slot] < 7u) g->tries[slot]++;   /* 64 s is the seventh wait's cap */
-    g->tried_ms[slot] = g->now_ms;
     const int held = !reset_line(g, slot, 0);
     if (held) sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
     const int released = held && !reset_line(g, slot, 1);
@@ -127,16 +129,19 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
              !fs19xx_read_status(a, &g->status[slot]) && fs19xx_status_down(&g->status[slot]);
     }
     a->quiet = 0;
+    g->slot_tries[slot] += a->reconfigures;
     if (up) {
         g->reset_pending &= ~(1u << slot);
         g->present |= 1u << slot;
         g->configured |= 1u << slot;
         g->up_ms[slot] = g->now_ms;
         g->recoveries++;
+        g->slot_recovered[slot]++;
         /* A bus answer says nothing about another slot's reset line. Preserve that line's backoff. */
         for (unsigned s = 0; s < AUDIO_AMPS; ++s)
             if (!(g->reset_pending >> s & 1u)) g->next_ms[s] = g->now_ms;
     } else {
+        g->slot_failed[slot]++;
         (void)reset_line(g, slot, 0);
         g->status[slot].ok = 0;
         uint32_t wait = AUDIO_AMPS_AGAIN_MS << (g->tries[slot] - 1u);
@@ -291,8 +296,14 @@ unsigned audio_amps_read(AudioAmps *g)
     unsigned failed = 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         if (!(g->present >> s & 1u)) {g->status[s].ok = 0; continue;}
-        if (fs19xx_read_status(&g->amp[s], &g->status[s])) failed |= 1u << s;
-        else if ((g->configured >> s & 1u) && fs19xx_status_down(&g->status[s])) g->reset_pending &= ~(1u << s);
+        Fs19xx *a = &g->amp[s];
+        const int initial = a->unchecked;
+        if (fs19xx_read_status(a, &g->status[s])) failed |= 1u << s;
+        else if ((g->configured >> s & 1u) && fs19xx_status_down(&g->status[s])) {
+            g->reset_pending &= ~(1u << s);
+            if (initial && (a->retries || a->reconfigures)) g->slot_recovered[s]++;
+        }
+        if (initial) g->slot_tries[s] += a->reconfigures;
     }
     return failed;
 }
@@ -343,7 +354,13 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
     int r = AudioAmpsOk;
     for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s) {
         g->started |= 1u << s;   /* even an unacknowledged power-up may have landed */
-        if (fs19xx_start(&g->amp[s], 48000, 6144000, gain, 1)) r = AudioAmpsErrStart;
+        Fs19xx *a = &g->amp[s];
+        const uint32_t retries = a->retries;
+        g->slot_tries[s]++;
+        if (fs19xx_start(a, 48000, 6144000, gain, 1)) {
+            g->slot_failed[s]++;
+            r = AudioAmpsErrStart;
+        } else if (a->retries != retries) g->slot_recovered[s]++;
     }
     if (r) {audio_amps_off(g); return r;}
     return AudioAmpsOk;
@@ -379,7 +396,7 @@ static int slot_has_work(const AudioAmps *g, const AudioAmpsTransition *t)
 
 static void transition_end(AudioAmps *g, AudioAmpsTransition *t, int result)
 {
-    if (result && t->phase <= AudioAmpsStartFinish) g->failed_starts++;
+    if (result && (t->phase <= AudioAmpsStartFinish || t->restart_phase)) g->failed_starts++;
     t->result = result;
     t->phase = AudioAmpsIdle;
 }
@@ -445,11 +462,24 @@ static int step_failed(AudioAmps *g, AudioAmpsTransition *t, int r, uint64_t now
 {
     if (r == Fs19xxErrBus && t->tries < AUDIO_AMPS_RETRIES) {
         t->tries++;
+        t->retried |= 1u << t->slot;
         g->retries++;
         t->step_us = now + 1000u * AUDIO_AMPS_RETRY_MS;
         return 1;
     }
     t->tries = 0;
+    if (r == Fs19xxErrBus && t->phase <= AudioAmpsStartFinish && !(t->restarted >> t->slot & 1u)) {
+        /* The other chips are still muted. Keep their programming and deadlines,
+         * shut down just this chip (including an uncertain OTP unlock), then
+         * repeat from I2SCTRL. Never sleep on the live owner or cycle a reset
+         * line under the group. A real stop replaces this transition as usual. */
+        t->restarted |= 1u << t->slot;
+        t->restart_phase = t->phase;
+        t->phase = AudioAmpsStopMute;
+        g->amp[t->slot].verifying = 0;
+        t->step_us = now + 1000u * AUDIO_AMPS_RETRY_MS;
+        return 1;
+    }
     t->bad |= 1u << t->slot;
     t->ready_us[t->slot] = 0;
     if (!audio_amps_lose(g, t->slot, 0)) return 0;
@@ -471,6 +501,7 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
     case AudioAmpsStart:
     case AudioAmpsStartFinish:
         /* Include the possibly touched amp in rollback even on a NACK. */
+        if (!(g->started >> t->slot & 1u)) g->slot_tries[t->slot]++;
         g->started |= 1u << t->slot;
         if (t->phase == AudioAmpsStartFinish && !t->settled) note_settle(t, now, FS19XX_START_WAIT_US);
         r = fs19xx_start_step(a, t->gain, 1);
@@ -502,7 +533,7 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
     case AudioAmpsStopBegin: r = fs19xx_power_down(a); break;
     case AudioAmpsStopFinish:
         /* BCLK still runs during the entire local undo. */
-        note_settle(t, now, FS19XX_STOP_WAIT_US);
+        if (!t->restart_phase) note_settle(t, now, FS19XX_STOP_WAIT_US);
         r = fs19xx_shutdown_finish(a);
         break;
     }
@@ -515,21 +546,54 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         if (again) return;
         /* A start, a mute or an unmute ends here: the owner undoes the plan and comes back with the amplifiers that answer. An
          * unacknowledged stop is safe already (that chip is in hardware reset): the others are still taken down in order. */
+        if (t->restart_phase) {
+            transition_end(g, t, AudioAmpsErrStart);
+            return;
+        }
         if (t->phase < AudioAmpsStopMute) {
             transition_end(g, t, t->phase <= AudioAmpsStartFinish ? AudioAmpsErrStart : AudioAmpsErrBus);
             return;
         }
     } else {
         t->tries = 0;
+        if (t->restart_phase && t->phase >= AudioAmpsStopMute) {
+            t->step_us = 0;
+            switch (t->phase) {
+            case AudioAmpsStopMute: t->phase = a->otp_open ? AudioAmpsStopRelock : AudioAmpsStopBegin; break;
+            case AudioAmpsStopRelock: t->phase = AudioAmpsStopBegin; break;
+            case AudioAmpsStopBegin:
+                t->phase = AudioAmpsStopFinish;
+                t->step_us = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
+                break;
+            default:
+                t->phase = AudioAmpsStart;
+                g->slot_tries[t->slot]++;
+                break;
+            }
+            return;
+        }
         if (t->phase == AudioAmpsStart) {
             t->step_us = 0;
             if (r != Fs19xxSettle) return;
             /* Each chip settles while the next chip uses the bus. The extra
              * microsecond rounds the sampled clock up for a minimum dwell. */
             t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_START_WAIT_US;
+            if (t->restart_phase) {
+                const unsigned resume = t->restart_phase;
+                t->restart_phase = 0;
+                if (resume == AudioAmpsStartFinish) {
+                    t->settled = 0;
+                    t->phase = resume;
+                    t->step_us = t->ready_us[t->slot];
+                    return;
+                }
+            }
         } else if (t->phase == AudioAmpsStartFinish) {
             t->settled = r != Fs19xxOk;
             if (r != Fs19xxOk) {t->step_us = 0; return;}
+            if (t->retried >> t->slot & 1u) g->slot_recovered[t->slot]++;
+        } else if (t->phase == AudioAmpsUnmute && (t->retried >> t->slot & 1u)) {
+            g->slot_recovered[t->slot]++;
         } else if (t->phase == AudioAmpsStopBegin) {
             t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
         }
@@ -657,6 +721,14 @@ void audio_amps_text(const AudioAmps *g, char *line, size_t size)
     put_u(&l, " reset-errors ", g->reset_errors, 10);
     put_u(&l, " starts ", g->starts, 10);
     put_u(&l, " failed ", g->failed_starts, 10);
+    put(&l, " tries/recoveries/final-failures/mismatches");
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        static const char *const names[AUDIO_AMPS] = {" tl:", " tr:", " bl:", " br:"};
+        put_u(&l, names[s], g->slot_tries[s], 10);
+        put_u(&l, "/", g->slot_recovered[s], 10);
+        put_u(&l, "/", g->slot_failed[s], 10);
+        put_u(&l, "/", g->old_mismatches[s] + g->amp[s].mismatches, 10);
+    }
     put(&l, " misses/transfers");
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         static const char *const names[AUDIO_AMPS] = {" tl:", " tr:", " bl:", " br:"};

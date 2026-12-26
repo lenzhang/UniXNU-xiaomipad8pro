@@ -340,7 +340,7 @@ typedef struct {
     unsigned amp_confirm;
     uint32_t amp_retries, amp_retries_ok;   /* this boot, never capped */
     int amp_tried;                        /* a lost amplifier was tried in this tick: the owner comes back at once */
-    uint32_t amp_epoch_tried;             /* the device start (epoch) whose extra tries are over: only the slow timer after them */
+    unsigned amp_epoch_pending;           /* lost slots owed one extra try for this device start */
     int amp_start_failed;                 /* the plan's local step was refused by an amplifier */
     unsigned amp_seen;                    /* the usable slots as last logged */
     unsigned gain_target, gain_slot;

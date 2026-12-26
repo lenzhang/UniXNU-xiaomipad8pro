@@ -269,7 +269,7 @@ static void level5(AudioSession *s)
             audio_amp_name(i), s->amps.config[i] ? "configuring FAILED" : "configured", a->writes, a->reads, a->filtered, a->skipped,
             a->waits_missed, a->otp_unlocks);
     }
-    if (!s->amps.configured) {
+    if (!s->amps.preset_data) {
         LOG(s, "level 5 FAILED: %s; all four held in reset", audio_amps_error(r));
         result(s, 5, AudioLevelFailed, audio_amps_error(r));
         return;
@@ -287,6 +287,13 @@ static void level5(AudioSession *s)
     const unsigned up = answered_up(&s->amps);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i)
         if ((failed | up) >> i & 1u) (void)audio_amps_lose(&s->amps, i, 0);
+    /* Give a failed reset, probe, preset write or down check the same
+     * full second chance. A successful peer is never reset or reprogrammed. */
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+        if ((s->amps.configured | s->amps.fault) >> i & 1u) continue;
+        if (audio_amps_recover(&s->amps, i))
+            LOG(s, "amp %s: recovered on its own reset line", audio_amp_name(i));
+    }
     s->amps.boot = s->amps.configured;
     if (s->amps.configured != AUDIO_AMPS_ALL) {
         const char *const why = r ? audio_amps_error(r) : failed ? "a status read failed" : "an amplifier is not powered down after configuring";
@@ -412,6 +419,13 @@ static void status_sample(AudioSession *s, uint32_t now)
     if (!s->tone_stream) {
         for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
             if (!(doubtful >> i & 1u)) continue;
+            /* A confirmed PWDN mismatch with the silent graph up: reassert
+             * shutdown on that chip before falling back to its reset line. */
+            if (!(failed >> i & 1u) && !fs19xx_shutdown(&s->amps.amp[i])) {
+                s->amps.slot_recovered[i]++;
+                LOG(s, "amp %s: shutdown rewritten and verified", audio_amp_name(i));
+                continue;
+            }
             const int held = !audio_amps_lose(&s->amps, i, 0);
             LOG(s, "amp %s: %s after %u tries: %s", audio_amp_name(i), failed >> i & 1u ? "no answer" : "NOT powered down", tries + 1u,
                 held ? "held in reset, level 6 goes on without it; it is tried again before the speaker starts" : "and its reset line failed");

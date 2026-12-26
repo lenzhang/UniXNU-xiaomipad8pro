@@ -59,7 +59,7 @@ struct World {
     // ---- the amplifiers, the pins, the SMMU, the LPASS reads
     struct Amp amp[4];
     unsigned power_ups, unmutes, transfers;
-    int fail_shutdown, fail_reset, reset_once;
+    int fail_shutdown, fail_reset, reset_once, ignore_pwdn;
     unsigned miss[4];                  // per slot: the next so many of its transfers get no acknowledge
     unsigned wrong[4];                 // per slot: the next so many PWRCTRL reads are answered with DIGSTAT's idle value (PWDN clear)
     unsigned nack_count;               // the next so many transfers get no acknowledge ...
@@ -199,6 +199,7 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
             if (a->reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN) violate("an amplifier unmuted while powered down");
         }
         if (reg == FS19XX_REG_PWRCTRL && (v & FS19XX_PWRCTRL_I2CR)) {amp_defaults(a); return -1;}   // soft reset: no acknowledge
+        if (reg == FS19XX_REG_PWRCTRL && v == FS19XX_PWRCTRL_PWDN && w.ignore_pwdn) return 0;
         a->reg[reg] = v;
         amp_derive(a);
         return 0;
@@ -878,7 +879,7 @@ static void trouble_reset(void)
 static void up_and_reset_miss(AudioSession *s, uint32_t now)
 {
     amp_trouble(s, now);
-    if (g_armed && !s->amps.reset_errors) w.reset_once = 1;
+    if (g_armed && !s->amps.reset_errors) w.reset_once = w.ignore_pwdn = 1;
 }
 static void testStatusReadRetry(void)
 {
@@ -932,12 +933,12 @@ static void testStatusReadRetry(void)
     CHECK(logged("amp Bottom Left: no answer after 4 tries: held in reset, level 6 goes on without it"));
     CHECK(count_logged("reading those again") == 1 && count_logged("Bottom Left: no answer") == 1);   // reported once, not at each poll
     for (int i = 0; i < 4; ++i) CHECK(w.amp[i].released == (i != 2));
-    // An amplifier that is up although it was told down (PWDN clear in every reading): held in reset, the others stay
+    // An amplifier that is up although it was told down (PWDN clear in every reading): rewritten and verified, the others stay
     trouble_reset();
     g_up_slot = 1; g_into = 300;
     s = run(&silence, keep);
-    CHECK(!w.violations && w.nacks == 0 && s->result[6] == AudioLevelPassed && s->kept && s->amps.configured == 0xd && !w.amp[1].released);
-    CHECK(logged("amp Top Right: NOT powered down after 4 tries: held in reset"));
+    CHECK(!w.violations && w.nacks == 0 && s->result[6] == AudioLevelPassed && s->kept && s->amps.configured == 0xf && w.amp[1].released);
+    CHECK(logged("amp Top Right: shutdown rewritten and verified"));
     // The first reset assertion fails and the second works. Preserve the loss and hand off the other three.
     trouble_reset();
     g_up_slot = 1; g_into = 300;
@@ -948,7 +949,7 @@ static void testStatusReadRetry(void)
     trouble_reset();
     g_up_slot = 1; g_nack_slot = 2; g_nack_count = 100000; g_into = 300;
     s = run(&silence, keep);
-    CHECK(!w.violations && s->result[6] == AudioLevelPassed && s->kept && s->amps.configured == 0x9 && s->amps.losses == 2);
+    CHECK(!w.violations && s->result[6] == AudioLevelPassed && s->kept && s->amps.configured == 0xb && s->amps.losses == 1 && s->amps.slot_recovered[1] == 1);
     // The plan's undo powers the amplifiers down once more: a write that is missed there is sent again, too
     sc.hook = miss_in_undo;
     trouble_reset();
