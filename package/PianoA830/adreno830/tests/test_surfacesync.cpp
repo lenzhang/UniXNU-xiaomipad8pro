@@ -995,13 +995,13 @@ void frameLedger()
     gpu->ring.setWaiter(&meter);
     HostSurface *s[3];
     for(unsigned i=0;i<3;++i)s[i]=hostSurfaces.create(90+i,{TaskA,TaskB});
-    const uint32_t app=ledger.open(100,"Maps",false,gpu->fence.queueSeen()),ws=ledger.open(200,"WindowServer",true,gpu->fence.queueSeen());
+    const uint64_t app=ledger.open(100,"Maps",false,gpu->fence.queueSeen()),ws=ledger.open(200,"WindowServer",true,gpu->fence.queueSeen());
     Process a(TaskA,0),b(TaskB,1);
     a.client.setFrameRow(app);
     b.client.setRenderServer(true);b.client.setFrameRow(ws);
-    EXPECT(b.client.source()==(NativeAdrenoRingSourceRender|ws<<NativeAdrenoRingRowShift));
+    EXPECT(b.client.source()==(NativeAdrenoRingSourceRender|NativeAdrenoFrameRowOf(ws)<<NativeAdrenoRingRowShift));
     const uint64_t draw[2]={a.surface(90),a.surface(91)},read[2]={b.surface(90),b.surface(91)},own=b.surface(92),atlas=a.surface(92);
-    const auto of=[&](uint32_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(NativeAdrenoFrameRowOf(row),what);};
+    const auto of=[&](uint64_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(NativeAdrenoFrameRowOf(row),what);};
     const auto late=ledger.totalOf(NativeAdrenoFrameLateReads);
     for(unsigned i=0;i<10;++i) {
         gpu->complete(a.submit({{draw[i%2],true},{atlas,false}}));

@@ -81,12 +81,15 @@ enum : uint32_t {
     NativeAdrenoFrameLineBytes=512
 };
 static_assert(NativeAdrenoFrameRows<=256,"a row fits the ring's stamp flags and the surface state");
-/* Who writes: a row (8 bits) and the low 16 bits of its serial above it. A connection keeps it (NativeAdrenoUserClient::setFrameRow). */
-constexpr uint32_t NativeAdrenoFrameRowOf(uint32_t who) {return who&0xff;}
+/* The connection and ring need the slot only while the row is pinned by open or outstanding jobs.
+ * Surfaces outlive both. Keep the full serial and slot together with the fence in one atomic transition. */
+using NativeAdrenoFrameState=unsigned __int128;
+static_assert(__atomic_always_lock_free(sizeof(NativeAdrenoFrameState),nullptr),"surface updates must be lock free");
+constexpr uint32_t NativeAdrenoFrameRowOf(uint64_t who) {return who&0xff;}
 
 /* A surface's part, in its record; all zero is a surface nobody wrote. */
 struct NativeAdrenoFrameSurface {
-    uint64_t state;     /* the last write's fence, who wrote (24 bits) and the flags below */
+    NativeAdrenoFrameState state;   /* fence and flags below, full writer in the high word */
     struct NativeAdrenoFrameLine *line;   /* in the ledger's table, from the first read on; null: none */
     uint32_t id,pages;
 };
@@ -94,19 +97,22 @@ struct NativeAdrenoFrameSurface {
 /* A shared surface's counts, two to a word so that a Submit adds once. They are the last writer's. */
 struct NativeAdrenoFrameLine {
     uint32_t serial;            /* 0: free, all ones: being filled in */
-    uint32_t id,pages,owner;    /* owner: who wrote last */
+    uint32_t id,pages;
+    uint64_t owner;    /* owner: who wrote last */
     uint64_t made;              /* pictures << 32 | writes: 49 days at 1000 a second */
     uint64_t seen;              /* read << 32 | read again */
     uint64_t replaced;
 };
 
 class NativeAdrenoFrameLedger {
+    using State=NativeAdrenoFrameState;
     using Surface=NativeAdrenoFrameSurface;
     using Line=NativeAdrenoFrameLine;
     enum : uint64_t {Written=UINT64_C(1)<<56,Shared=UINT64_C(1)<<57,Read=UINT64_C(1)<<58,
         Listed=UINT64_C(1)<<59,     /* it has a line, and the line is for who wrote last */
         Unlined=UINT64_C(1)<<60,    /* the table was full */
-        Kept=Shared|Listed|Unlined,Who=UINT64_C(0xffffff)<<32,One=UINT64_C(1)<<32};
+        Kept=Shared|Listed|Unlined,One=UINT64_C(1)<<32};
+    static constexpr State Who=State(UINT64_MAX)<<64;
     struct Row {
         uint32_t serial;        /* of the process that has the row; 0: free (the first rows: always) */
         int32_t pid;
@@ -124,19 +130,20 @@ class NativeAdrenoFrameLedger {
     uint64_t closes_,folds_begun_,folds_ended_;
     uint32_t serials_,line_serials_;
 
+    static State get(const State &from) {return __atomic_load_n(&from,__ATOMIC_RELAXED);}
     static uint64_t get(const uint64_t &from) {return __atomic_load_n(&from,__ATOMIC_RELAXED);}
     static uint32_t get(const uint32_t &from) {return __atomic_load_n(&from,__ATOMIC_RELAXED);}
     static void add(uint64_t &to,uint64_t by=1) {if(by)__atomic_fetch_add(&to,by,__ATOMIC_RELAXED);}
     static bool later(uint32_t fence,uint32_t than) {return int32_t(fence-than)>0;}
-    static uint32_t whoOf(uint64_t state) {return uint32_t(state>>32)&0xffffff;}
+    static uint64_t whoOf(State state) {return uint64_t(state>>64);}
     /* The row of who wrote; when another process has it by now, the one that took over its counts. */
-    uint32_t rowOf(uint32_t who) const
+    uint32_t rowOf(uint64_t who) const
     {
         const uint32_t at=NativeAdrenoFrameRowOf(who);
-        return at<NativeAdrenoFrameRows && (get(rows_[at].serial)&0xffff)==who>>8?at:uint32_t(NativeAdrenoFrameGone);
+        return at<NativeAdrenoFrameRows && get(rows_[at].serial)==who>>8?at:uint32_t(NativeAdrenoFrameGone);
     }
     /* A surface without a line counts in the row at once. */
-    void unlined(uint32_t who,uint64_t made,uint64_t seen,uint64_t replaced)
+    void unlined(uint64_t who,uint64_t made,uint64_t seen,uint64_t replaced)
     {
         uint64_t (&to)[NativeAdrenoFrameCounts]=rows_[rowOf(who)].counts;
         add(to[NativeAdrenoFramePictures],made>>32);add(to[NativeAdrenoFrameWrites],uint32_t(made));
@@ -152,7 +159,7 @@ class NativeAdrenoFrameLedger {
         return serial;
     }
     /* The line's counts go to its writer's row. It starts again at zero, so it is another line for who reads the text (serial; 0: free). */
-    void fold(Line &line,uint32_t owner,uint32_t serial)
+    void fold(Line &line,uint64_t owner,uint32_t serial)
     {
         foldBegin();
         const auto take=[](uint64_t &word) {return __atomic_exchange_n(&word,UINT64_C(0),__ATOMIC_RELAXED);};
@@ -162,7 +169,7 @@ class NativeAdrenoFrameLedger {
         foldEnd();
     }
     /* The render server reads the surface for the first time. */
-    __attribute__((noinline)) void takeLine(Surface &surface,uint32_t who)
+    __attribute__((noinline)) void takeLine(Surface &surface,uint64_t who)
     {
         for(Line &line:lines_) {
             uint32_t free=0;
@@ -182,7 +189,7 @@ class NativeAdrenoFrameLedger {
         if(!(__atomic_fetch_or(&surface.state,uint64_t(Unlined),__ATOMIC_RELAXED)&Unlined))add(totals_[NativeAdrenoFrameSurfacesFull]);
     }
     /* What is not a picture read again. old: the state found, written by a process. */
-    __attribute__((noinline)) void readSlow(Surface &surface,uint64_t old,uint32_t fence)
+    __attribute__((noinline)) void readSlow(Surface &surface,State old,uint32_t fence)
     {
         while(!(old&Read)) {
             if(!(old&Written))return;
@@ -209,7 +216,7 @@ class NativeAdrenoFrameLedger {
         else unlined(whoOf(old),0,1,0);
     }
     /* Another process wrote last, or the surface has no line. Two processes that write it at once can get each other's picture. */
-    __attribute__((noinline)) void wroteSlow(Surface &surface,uint64_t old,uint32_t who,uint64_t made,bool lost)
+    __attribute__((noinline)) void wroteSlow(Surface &surface,State old,uint64_t who,uint64_t made,bool lost)
     {
         Line *const line=__atomic_load_n(&surface.line,__ATOMIC_ACQUIRE);
         if(!line) {if(lost)unlined(whoOf(old),0,0,1);unlined(who,made,0,0);return;}
@@ -217,12 +224,12 @@ class NativeAdrenoFrameLedger {
         if(get(line->owner)!=who)setOwner(*line,who);
         add(line->made,made);
     }
-    void setOwner(Line &line,uint32_t who) {fold(line,who,lineSerial());}
+    void setOwner(Line &line,uint64_t who) {fold(line,who,lineSerial());}
 
 public:
     /* A process opened a connection: who it is. seen: the newest fence the queue meter accounted. A process has one row from its first
      * open to its last close; a pid that comes back may be another process, so that is a new row. */
-    uint32_t open(int pid,const char *name,bool render,uint32_t seen)
+    uint64_t open(int pid,const char *name,bool render,uint32_t seen)
     {
         char kept[sizeof Row::name]={};
         for(size_t i=0;name[i] && i+1<sizeof kept;++i)kept[i]=uint8_t(name[i])<' ' || name[i]==127?'?':name[i];
@@ -233,7 +240,7 @@ public:
             if(row.connections) {
                 if(row.pid==pid && row.render==render && !memcmp(row.name,kept,sizeof kept)) {
                     __atomic_store_n(&row.connections,row.connections+1,__ATOMIC_RELAXED);
-                    return i|(row.serial&0xffff)<<8;
+                    return i|uint64_t(row.serial)<<8;
                 }
                 continue;
             }
@@ -241,10 +248,11 @@ public:
             if(row.settled && (!oldest || row.order<rows_[oldest].order))oldest=i;
         }
         const uint32_t at=unused?unused:oldest;
-        if(!at) {add(totals_[NativeAdrenoFrameRowsFull]);return NativeAdrenoFrameOther;}
+        if(!at || serials_==UINT32_MAX) {add(totals_[NativeAdrenoFrameRowsFull]);return NativeAdrenoFrameOther;}
         Row &row=rows_[at];
         foldBegin();
-        do __atomic_store_n(&serials_,serials_+1,__ATOMIC_RELAXED); while(!(serials_&0xffff));
+        /* Never reissue a serial, including at exhaustion. Excess connections use other. */
+        __atomic_store_n(&serials_,serials_+1,__ATOMIC_RELAXED);
         __atomic_store_n(&row.serial,serials_,__ATOMIC_RELAXED);   /* the lines of the last process count for "gone" from here on */
         for(unsigned i=0;i<NativeAdrenoFrameCounts;++i)
             add(rows_[NativeAdrenoFrameGone].counts[i],__atomic_exchange_n(&row.counts[i],uint64_t(0),__ATOMIC_RELAXED));
@@ -255,10 +263,10 @@ public:
         __atomic_store_n(&row.connections,1u,__ATOMIC_RELAXED);
         foldEnd();
         __atomic_store_n(&row.settled,false,__ATOMIC_RELAXED);__atomic_store_n(&row.order,uint64_t(0),__ATOMIC_RELAXED);
-        return at|(serials_&0xffff)<<8;
+        return at|uint64_t(serials_)<<8;
     }
     /* issued: the newest fence of the ring. */
-    void close(uint32_t who,uint32_t issued)
+    void close(uint64_t who,uint32_t issued)
     {
         const uint32_t at=NativeAdrenoFrameRowOf(who);
         if(at<NativeAdrenoFrameFirst || at>=NativeAdrenoFrameRows || rowOf(who)!=at)return;
@@ -271,11 +279,13 @@ public:
     }
 
     /* A job of this process with this fence writes the surface. */
-    void wrote(Surface &surface,uint32_t who,uint32_t fence)
+    void wrote(Surface &surface,uint64_t writer,uint32_t fence)
     {
-        Row &row=rows_[NativeAdrenoFrameRowOf(who)];
-        const uint64_t self=uint64_t(who)<<32|Written|fence;
-        uint64_t old=__atomic_load_n(&surface.state,__ATOMIC_ACQUIRE);
+        const uint32_t at=NativeAdrenoFrameRowOf(writer);
+        Row &row=rows_[at];
+        const uint64_t who=uint64_t(get(row.serial))<<8|at;   /* pinned until the submitting connection closes */
+        const State self=State(who)<<64|Written|fence;
+        State old=__atomic_load_n(&surface.state,__ATOMIC_ACQUIRE);
         while(!(old&Shared))
             if(__atomic_compare_exchange_n(&surface.state,&old,self|(old&Unlined),true,__ATOMIC_RELAXED,__ATOMIC_ACQUIRE)) {
                 add(row.counts[NativeAdrenoFramePrivateWrites]);
@@ -292,7 +302,7 @@ public:
             begins=((old^self)&(Read|Written|Who)) || later(between,uint32_t(old));
             /* Two connections can issue in one order and get here in the other: the newer fence stays. */
             const uint32_t newest=(old&Written) && later(uint32_t(old),fence)?uint32_t(old):fence;
-            const uint64_t next=(self&~uint64_t(UINT32_MAX))|newest|(old&Kept);
+            const State next=(self&~State(UINT32_MAX))|newest|(old&Kept);
             if(__atomic_compare_exchange_n(&surface.state,&old,next,true,__ATOMIC_RELAXED,__ATOMIC_ACQUIRE))break;
         } while(true);
         const bool lost=begins && (old&(Written|Read))==Written;
@@ -305,7 +315,7 @@ public:
     /* A job of the render server with this fence writes the surface. Its own drawing is nobody's picture. */
     void covered(Surface &surface,uint32_t fence)
     {
-        uint64_t old=get(surface.state);
+        State old=get(surface.state);
         do {
             /* The app can report a newer write before this notification, including on a retry. */
             if(!(old&Written) || !later(fence,uint32_t(old)))return;
@@ -317,7 +327,7 @@ public:
     /* A job of the render server with this fence holds the surface. */
     void read(Surface &surface,uint32_t fence)
     {
-        const uint64_t old=__atomic_load_n(&surface.state,__ATOMIC_ACQUIRE);
+        const State old=__atomic_load_n(&surface.state,__ATOMIC_ACQUIRE);
         if((old&Read) && (old&Listed) && later(fence,uint32_t(old)))
             __atomic_fetch_add(&__atomic_load_n(&surface.line,__ATOMIC_RELAXED)->seen,UINT64_C(1),__ATOMIC_RELAXED);
         else if(old&Written)readSlow(surface,old,fence);
@@ -325,11 +335,11 @@ public:
     /* The surface's record goes away; no job is noted any more. */
     void freed(Surface &surface)
     {
-        const uint64_t old=get(surface.state);
+        const State old=get(surface.state);
         if((old&(Written|Shared|Read))==(Written|Shared))add(rows_[rowOf(whoOf(old))].counts[NativeAdrenoFrameFreed]);
         if(Line *line=surface.line)fold(*line,0,0);
     }
-    void unlisted(uint32_t who) {add(rows_[NativeAdrenoFrameRowOf(who)].counts[NativeAdrenoFrameUnlisted]);}
+    void unlisted(uint64_t who) {add(rows_[NativeAdrenoFrameRowOf(who)].counts[NativeAdrenoFrameUnlisted]);}
     void total(unsigned which,uint64_t by=1) {add(totals_[which],by);}
     void admitted(uint32_t lane) {if(lane<4)add(totals_[NativeAdrenoFrameAdmitted+lane]);}
 

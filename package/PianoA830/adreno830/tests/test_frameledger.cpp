@@ -65,10 +65,10 @@ Text print(const L &ledger,uint32_t issued=0)
 struct Desk {
     std::unique_ptr<L> ledger{new L{}};
     uint32_t fence;
-    uint32_t ws,app;
+    uint64_t ws,app;
     explicit Desk(uint32_t first=1) : fence(first-1),ws(ledger->open(10,"WindowServer",true,0)),app(ledger->open(20,"Maps",false,0)) {}
     uint32_t next() {if(!++fence)++fence;return fence;}
-    uint32_t write(uint32_t row,std::initializer_list<Surface *> surfaces)
+    uint32_t write(uint64_t row,std::initializer_list<Surface *> surfaces)
     {
         next();
         for(auto *s:surfaces)ledger->wrote(*s,row,fence);
@@ -83,7 +83,7 @@ struct Desk {
         for(auto *s:surfaces)ledger->read(*s,fence);
         if(target)ledger->read(*target,fence);   /* a writer's own job reports its surface as used too */
     }
-    uint64_t of(uint32_t row,NativeAdrenoFrameCount what) const {return ledger->rowCount(NativeAdrenoFrameRowOf(row),what);}
+    uint64_t of(uint64_t row,NativeAdrenoFrameCount what) const {return ledger->rowCount(NativeAdrenoFrameRowOf(row),what);}
     uint64_t of(NativeAdrenoFrameCount what) const {return of(app,what);}
     bool counts(uint64_t pictures,uint64_t read,uint64_t replaced,uint64_t reread) const
     {return of(Pictures)==pictures && of(Read)==read && of(Replaced)==replaced && of(Reread)==reread;}
@@ -327,6 +327,42 @@ void processes()
     EXPECT(m.open(500,"new",false,last)==taken);
 }
 
+/* One recyclable row, with three outstanding pictures both with and without a line. */
+void generationWrap()
+{
+    Desk d;
+    auto &l=*d.ledger;
+    for(unsigned i=NativeAdrenoFrameFirst+2;i<NativeAdrenoFrameRows;++i)
+        EXPECT(l.open(100+int(i),"held",false,0)!=NativeAdrenoFrameOther);
+    l.close(d.app,d.fence);
+    d.app=l.open(20,"Maps",false,d.fence);   /* make the retained writer the last allocation */
+    std::vector<Surface> s(NativeAdrenoFrameSurfaces+3);
+    for(auto &one:s) {d.draw(one);d.compose({&one});}
+    for(unsigned i:{0u,unsigned(NativeAdrenoFrameSurfaces)})
+        for(unsigned j=0;j<3;++j)d.draw(s[i+j]);
+    EXPECT(l.totalOf(NativeAdrenoFrameSurfacesFull)==3);
+    auto current=d.app;
+    for(unsigned n=0;n<65535;++n) {
+        l.close(current,d.fence);
+        current=l.open(20,"Maps",false,d.fence);
+        EXPECT(NativeAdrenoFrameRowOf(current)==NativeAdrenoFrameRowOf(d.app));
+    }
+    EXPECT(!d.of(current,Pictures));
+    l.close(current,d.fence);
+    current=l.open(20,"Maps",false,d.fence);   /* now the low 16 bits match even without skipping zero */
+    EXPECT(!d.of(current,Pictures));
+    l.close(d.app,d.fence);
+    EXPECT(l.open(20,"Maps",false,d.fence)==current);
+    for(unsigned i:{0u,unsigned(NativeAdrenoFrameSurfaces)}) {
+        d.compose({&s[i]});
+        d.write(current,{&s[i+1]});
+        l.freed(s[i+2]);
+    }
+    EXPECT(d.of(current,Pictures)==2 && !d.of(current,Read) && !d.of(current,Replaced) && !d.of(current,Freed));
+    EXPECT(d.of(NativeAdrenoFrameGone,Pictures)==s.size()+6 && d.of(NativeAdrenoFrameGone,Read)==s.size()+2);
+    EXPECT(d.of(NativeAdrenoFrameGone,Replaced)==2 && d.of(NativeAdrenoFrameGone,Freed)==2);
+}
+
 void text()
 {
     /* The longest lines fit; a name cannot break one. */
@@ -394,7 +430,7 @@ void threads(unsigned rounds)
     });
     std::thread openers([&] {
         while(!stop) {
-            const uint32_t row=ledger.open(99,"short lived",false,fence);
+            const uint64_t row=ledger.open(99,"short lived",false,fence);
             ledger.tally(NativeAdrenoFrameRowOf(row),Jobs);
             ledger.close(row,fence);
         }
@@ -445,6 +481,7 @@ int main(int argc,char **argv)
     lateCover();
     surfaceGone();
     processes();
+    generationWrap();
     text();
     passes();
     threads(5000);

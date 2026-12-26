@@ -53,7 +53,8 @@ MUTANTS = {
     'the newest closed row goes first': (LEDGER, HEADER, 'row.order<rows_[oldest].order', 'row.order>rows_[oldest].order'),
     'a pid used again keeps its row': (LEDGER, HEADER, '            if(row.connections) {\n', '            if(row.connections || row.pid==pid) {\n'),
     'the last process\' counts are lost': (LEDGER, HEADER, 'add(rows_[NativeAdrenoFrameGone].counts[i],', '(void)('),
-    'the last process\' lines go to the new one': (LEDGER, HEADER, ' && (get(rows_[at].serial)&0xffff)==who>>8?at', '?at'),
+    'the last process\' lines go to the new one': (LEDGER, HEADER, ' && get(rows_[at].serial)==who>>8?at', '?at'),
+    'a generation aliases after 16 bits': (LEDGER, HEADER, 'get(rows_[at].serial)==who>>8', 'uint16_t(get(rows_[at].serial))==uint16_t(who>>8)'),
     'an old connection closes the new process\' row': (LEDGER, HEADER, ' || rowOf(who)!=at)return;', ')return;'),
     # the copy
     'the copy ignores moves': (LEDGER, HEADER, 'if(__atomic_load_n(&folds_begun_,__ATOMIC_RELAXED)==ended)return true;', 'return true;'),
