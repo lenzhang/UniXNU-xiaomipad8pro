@@ -61,3 +61,21 @@ if "charge" in sys.argv[2:]:
                         "-I", str(path), str(here / "charge_session_host.cpp"),
                         "-o", str(path / "charge")], check=True)
         subprocess.run([path / "charge"], check=True)
+
+if "display" in sys.argv[2:]:
+    import re
+    power = (tree / "package/PianoPower/PianoPower.cpp").read_text()
+    body = power.split("void PianoPower::wakeOnPlug(", 1)[1].split("\n}", 1)[0]
+    clock = re.search(r'in.nowMs = (.*?);', body)[1]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp)
+        helper = ""
+        if "sessionTimeMs()" in clock:
+            start = power.index("uint64_t sessionTimeMs()")
+            helper = power[start:power.index("\n}", start) + 2]
+        (path / "clock.inc").write_text(helper + "\nuint64_t policyClock(uint64_t now) { (void)now; return " + clock + "; }")
+        subprocess.run(["clang++", "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I", str(path), "-I", str(here.parents[1] / "PianoPower"),
+                        str(here / "wake_on_plug_host.cpp"), "-o", str(path / "display")], check=True)
+        subprocess.run([path / "display"], check=True)

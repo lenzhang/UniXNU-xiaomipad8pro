@@ -347,7 +347,7 @@ uint64_t nowMs()
   return ns / 1000000;
 }
 
-// Only history uses sleep-inclusive time. No policy deadlines use this clock.
+// Elapsed event history includes suspend. Charging policy deadlines stay on uptime.
 uint64_t sessionTimeMs()
 {
   uint64_t ns = 0;
@@ -1010,7 +1010,7 @@ class PianoPower : public IOService {
   bool fWopPlanConsumer = false;    // the last pass's connector plan: connected as a power consumer
   bool fWopAttachedBeforeSleep = false;  // external power at the sleep handover; a real detach clears it
   bool fWopDisplayLogged = false;   // the no-dark-word log, once
-  void wakeOnPlug(uint64_t now, int edge);
+  void wakeOnPlug(int edge);
   void logPolicy(const LinkOutcome &o, uint64_t now);
   void policyLine(char *line, size_t size);
   void inputLine(char *line, size_t size);
@@ -4559,7 +4559,7 @@ static int coverHall()
   return lid;
 }
 
-void PianoPower::wakeOnPlug(uint64_t now, int edge)
+void PianoPower::wakeOnPlug(int edge)
 {
   pianopower::WopInput in;
   in.gate = __atomic_load_n(&gWakeOnPlug, __ATOMIC_ACQUIRE) != 0;
@@ -4570,7 +4570,7 @@ void PianoPower::wakeOnPlug(uint64_t now, int edge)
   pianodark::Block *blk = fDark.block();
   in.display = blk && pianodark::valid(blk) ? (pianodark::load(blk->dark) ? 1 : 0) : -1;
   in.lid = coverHall();
-  in.nowMs = now;
+  in.nowMs = sessionTimeMs();  // The 10 s display request limit spans suspend.
   const char *why = pianopower::wopDecide(in, &fWop);
   if (!why) {
     if (in.gate && edge != pianopower::kWopEdgeNone && in.awake && in.display == 1 && in.lid != 0 &&
@@ -4716,7 +4716,7 @@ void PianoPower::stepPolicy(uint64_t now)
     publishLastCharge();
   }
   if (fLink.in.physical_detach || (o.events & PIANO_CHG_EV_DETACH)) fWopAttachedBeforeSleep = false;
-  if (o.events & PIANO_CHG_EV_ATTACH) wakeOnPlug(now, pianopower::kWopEdgeSource);   // owner UX 12-01: the source attach edge (WakeOnPlug.h)
+  if (o.events & PIANO_CHG_EV_ATTACH) wakeOnPlug(pianopower::kWopEdgeSource);   // owner UX 12-01: the source attach edge (WakeOnPlug.h)
   // chg-events (2026-12-01): the pump session evaluates on the attach/detach edge, not on its next idle tick. serviceCp's
   // sessionDue samples runCpSession every 1000 ms while idle (its own nextMs re-arm), so the pump start, and the prompt stop
   // on an unplug, waited up to 1 s behind the decision; the deliberate safety gates stay (PIANO_CPS_WAKE_SETTLE_MS 3 s,
@@ -4868,7 +4868,7 @@ void PianoPower::run()
     const bool wopConsumer = pianopower::wopPlanConsumer(wopPlan.valid, wopPlan.connected, wopPlan.power);
     // An invalid/resyncing plan is not a detach. A fresh committed disconnected plan is, and arms the next real attach.
     if (wopPlan.valid && !wopPlan.connected) fWopAttachedBeforeSleep = false;
-    if (wopConsumer && !fWopPlanConsumer) wakeOnPlug(now, pianopower::kWopEdgePlan);
+    if (wopConsumer && !fWopPlanConsumer) wakeOnPlug(pianopower::kWopEdgePlan);
     fWopPlanConsumer = wopConsumer;
     // Between the sleep handover's acknowledgement and the wake: no report (the gauges' I2C idle, docs/power.md 4); after the wake
     // the one that fell due runs at once.
