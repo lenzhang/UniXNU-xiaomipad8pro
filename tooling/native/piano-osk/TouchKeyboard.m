@@ -10,52 +10,26 @@
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <QuartzCore/QuartzCore.h>
 #include <mach/mach_time.h>
+#import "TouchBoard.h"
 #include "TouchFocus.h"
-#include "TouchKeys.h"
+#import "TouchLayout.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
 static const NSTimeInterval kNextField = 0.3;
 // The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
 static const NSTimeInterval kCapsLockHold = 0.1;
+static const NSTimeInterval kSlide = 0.25;
+// A finger that stays this long holds the key. A letter's own repeat, which would open the system's list of accents, has to be later.
+static NSTimeInterval holdDelay(void) { return MAX(0.15, MIN(0.4, 0.8 * NSEvent.keyRepeatDelay)); }
 
 @interface NSEvent (PianoTouchKeyboard)
 // Tells when a finger comes down in another process.
 + (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
 @end
 
-// What each key says on the current keyboard layout, with these modifiers of HIToolbox down.
-static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
-    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
-    CFDataRef layout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
-    NSMutableArray *legends = [NSMutableArray new];
-    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-        UniChar text[4];
-        UniCharCount length = 0;
-        UInt32 dead = 0;
-        if (layout && kTouchKeys[key].mac != kTouchNoCode)
-            UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(layout), kTouchKeys[key].mac, kUCKeyActionDown, modifiers >> 8,
-                           LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &length, text);
-        [legends addObject:kTouchKeys[key].name ? @(kTouchKeys[key].name) : [NSString stringWithCharacters:text length:length]];
-    }
-    CFRelease(source);
-    return legends;
-}
-
-@interface KeyView : NSView
-- (void)touches:(NSEvent *)event;
-- (void)forgetFingers;
-@end
-
-@interface KeyTouches : NSGestureRecognizer
-@end
-
-@interface Keyboard : NSObject <CAAnimationDelegate>
-- (void)press:(unsigned)key at:(NSTimeInterval)time;
-- (void)lift:(unsigned)key at:(NSTimeInterval)time;
+@interface Keyboard : NSObject <CAAnimationDelegate, TouchBoardKeys>
 - (void)enter:(id)controller client:(id<IMKTextInput>)client;
 - (void)leave:(id)controller;
-- (BOOL)isOn:(unsigned)key;
-- (NSString *)legend:(unsigned)key;
 @end
 
 static Keyboard *keyboard;
@@ -74,133 +48,21 @@ static Keyboard *keyboard;
 }
 @end
 
-// AppKit gives a finger to gesture recognizers only, and to a view without one the clicks it makes of it.
-@implementation KeyTouches
-- (void)touchesBeganWithEvent:(NSEvent *)event {
-    [(KeyView *)self.view touches:event];
-    if (self.state == NSGestureRecognizerStatePossible) self.state = NSGestureRecognizerStateBegan;
-}
-
-- (void)touchesEndedWithEvent:(NSEvent *)event {
-    [(KeyView *)self.view touches:event];
-    if (![event touchesMatchingPhase:NSTouchPhaseTouching inView:self.view].count) self.state = NSGestureRecognizerStateEnded;
-}
-
-- (void)touchesCancelledWithEvent:(NSEvent *)event {
-    [self touchesEndedWithEvent:event];
-}
-@end
-
-@implementation KeyView {
-    NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
-    NSEvent *seen;
-}
-
-- (instancetype)initWithFrame:(NSRect)frame {
-    self = [super initWithFrame:frame];
-    fingers = [NSMutableDictionary new];
-    self.wantsLayer = YES;
-    KeyTouches *touches = [[KeyTouches alloc] initWithTarget:nil action:nil];
-    touches.allowedTouchTypes = NSTouchTypeMaskDirect;
-    [self addGestureRecognizer:touches];
-    self.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    return self;
-}
-
-- (BOOL)isFlipped {
-    return YES;
-}
-
-- (void)forgetFingers {
-    [fingers removeAllObjects];
-}
-
-- (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time {
-    NSNumber *key = fingers[finger];
-    if (!key) return;
-    [fingers removeObjectForKey:finger];
-    [keyboard lift:key.unsignedIntValue at:time];
-}
-
-- (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
-    const NSSize size = self.bounds.size;
-    const unsigned key = touch_hit((float)p.x, (float)p.y, (float)size.width, (float)size.height);
-    [self lift:finger at:time];
-    if (key == kTouchKeyCount) return;
-    fingers[finger] = @(key);
-    [keyboard press:key at:time];
-}
-
-// One event can carry a finger that lifts and one that lands, and then comes twice.
-- (void)touches:(NSEvent *)event {
-    if (event == seen) return;
-    seen = event;
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self])
-        [self lift:(id<NSCopying>)t.identity at:event.timestamp];
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
-        [self press:(id<NSCopying>)t.identity point:[t locationInView:self] at:event.timestamp];
-}
-
-- (BOOL)acceptsFirstMouse:(NSEvent *)event {
-    (void)event;
-    return YES;
-}
-
-// A pen comes as a mouse, and a mouse may type as well.
-- (void)mouseDown:(NSEvent *)event {
-    [self press:@"mouse" point:[self convertPoint:event.locationInWindow fromView:nil] at:event.timestamp];
-}
-
-- (void)mouseUp:(NSEvent *)event {
-    [self lift:@"mouse" at:event.timestamp];
-}
-
-- (void)drawRect:(NSRect)dirty {
-    const float width = (float)self.bounds.size.width, height = (float)self.bounds.size.height;
-    const CGFloat unit = height / kTouchRows;
-    [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
-    NSRectFill(dirty);
-    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-        const TouchRect r = touch_rect(key, width, height);
-        const NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
-        if (!NSIntersectsRect(cap, dirty)) continue;
-        const BOOL on = [keyboard isOn:key];
-        [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
-        [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
-        if (kTouchKeys[key].usage == kTouchSpace) continue;
-
-        NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
-        const CGFloat size = unit * (kTouchKeys[key].name ? 0.24 : 0.4);
-        if (touch_is_symbol(key)) {
-            NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
-                configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
-            NSImage *image = [[NSImage imageWithSystemSymbolName:[keyboard legend:key] accessibilityDescription:nil]
-                imageWithSymbolConfiguration:look];
-            const NSSize extent = image.size;
-            [image drawInRect:NSMakeRect(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2, extent.width, extent.height)
-                     fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
-        } else {
-            NSDictionary *look = @{NSFontAttributeName: [NSFont systemFontOfSize:size], NSForegroundColorAttributeName: ink};
-            const NSSize extent = [[keyboard legend:key] sizeWithAttributes:look];
-            [[keyboard legend:key] drawAtPoint:NSMakePoint(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2)
-                                withAttributes:look];
-        }
-    }
-}
-@end
-
 @implementation Keyboard {
     IMKServer *server;
     IOHIDUserDeviceRef device;
     id elsewhere;
-    TouchState state;
+    TouchHands hands;
     NSTimeInterval since[kTouchKeyCount];
-    BOOL capsLock;
-    NSArray<NSString *> *legends;
+    unsigned holds;  // counts the presses, so that a later one ends the wait of the one before
+    BOOL capsLock, composes;
+    NSData *layout;
+    NSArray<NSString *> *legends, *forms;
+    NSDictionary<NSString *, NSData *> *strokes;  // made when a letter is first held
 
     NSStatusItem *item;
     NSPanel *panel;
-    KeyView *keys;
+    TouchBoard *keys;
     BOOL shown, atTop;
 
     TouchFocus focus;  // its client is the controller
@@ -210,18 +72,9 @@ static Keyboard *keyboard;
 - (instancetype)init {
     self = [super init];
     [self publish];
-    panel = [[NSPanel alloc] initWithContentRect:NSZeroRect styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                         backing:NSBackingStoreBuffered defer:NO];
-    panel.level = kCGAssistiveTechHighWindowLevel;
-    panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
-                               NSWindowCollectionBehaviorStationary | NSWindowCollectionBehaviorIgnoresCycle;
-    panel.hidesOnDeactivate = NO;
-    panel.animationBehavior = NSWindowAnimationBehaviorNone;
-    panel.opaque = NO;
-    panel.backgroundColor = NSColor.clearColor;
-    panel.contentView.wantsLayer = YES;
-    keys = [[KeyView alloc] initWithFrame:panel.contentView.bounds];
-    [panel.contentView addSubview:keys];
+    keys = [[TouchBoard alloc] initWithFrame:NSZeroRect];
+    keys.hands = self;
+    panel = touchPanel(keys);
 
     NSString *name = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
@@ -237,10 +90,10 @@ static Keyboard *keyboard;
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
     [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
-    [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(relabel)];
+    [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(sourceChanged)];
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
-    [self relabel];
+    [self sourceChanged];
     elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
     server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
     return self;
@@ -274,6 +127,7 @@ static Keyboard *keyboard;
         const BOOL lit = length > 0 && report[0] & 1;
         dispatch_async(dispatch_get_main_queue(), ^{
             self->capsLock = lit;
+            self->strokes = nil;
             [self relabel];
         });
         return kIOReturnSuccess;
@@ -283,17 +137,42 @@ static Keyboard *keyboard;
     IOHIDUserDeviceActivate(device);
 }
 
-- (void)send:(TouchReports)out {
+- (void)send:(TouchQueue)out {
     for (unsigned i = 0; i < out.count; ++i)
         IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&out.report[i], sizeof(TouchReport));
 }
 
-- (void)press:(unsigned)key at:(NSTimeInterval)time {
+- (void)press:(unsigned)key point:(NSPoint)p at:(NSTimeInterval)time {
     since[key] = time;
     if (kTouchKeys[key].usage == kTouchHide) return;
-    const uint8_t before = state.now.modifiers;
-    [self send:touch_down(&state, key)];
-    [self redraw:key from:before];
+    const uint8_t before = hands.state.now.modifiers;
+    // An input method has a use of its own for a letter that is held, and no accents.
+    const BOOL holdable = kTouchKeys[key].usage == kTouchSpace || (!composes && kTouchKeys[key].mac != kTouchNoCode && !(before & 0xdd));
+    [self send:touch_press(&hands, key, (float)p.x, (float)p.y, holdable)];
+    [self showFrom:before];
+    NSString *letter = legends[key];  // now: the press may have ended the shift of the key before
+    const unsigned turn = ++holds;
+    if (hands.kind == TOUCH_WAITS)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdDelay() * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self->holds == turn && self->hands.kind == TOUCH_WAITS) [self hold:letter];
+        });
+}
+
+- (void)hold:(NSString *)letter {
+    const uint8_t before = hands.state.now.modifiers;
+    if (!strokes) strokes = touchStrokes(layout, capsLock);
+    NSArray *all = touchForms(letter, strokes);
+    const unsigned room = touch_form_room(hands.key);
+    if (all.count > room) all = [all subarrayWithRange:NSMakeRange(0, room)];
+    [self send:touch_held(&hands, (unsigned)all.count)];
+    forms = hands.kind == TOUCH_ALTERNATES ? all : nil;
+    [self showFrom:before];
+}
+
+- (void)move:(unsigned)key point:(NSPoint)p {
+    const unsigned before = hands.chosen;
+    [self send:touch_move(&hands, key, (float)p.x, (float)p.y, (float)keys.bounds.size.width, (float)keys.bounds.size.height)];
+    if (hands.kind == TOUCH_ALTERNATES && hands.chosen != before) [keys showHands:&hands capsLock:capsLock];
 }
 
 - (void)lift:(unsigned)key at:(NSTimeInterval)time {
@@ -313,39 +192,42 @@ static Keyboard *keyboard;
 }
 
 - (void)up:(unsigned)key tapped:(BOOL)tapped {
-    const uint8_t before = state.now.modifiers;
-    [self send:touch_up(&state, key, tapped)];
-    [self redraw:key from:before];
+    const uint8_t before = hands.state.now.modifiers;
+    NSData *form = hands.kind == TOUCH_ALTERNATES && hands.chosen < forms.count ? strokes[forms[hands.chosen]] : nil;
+    [self send:touch_lift(&hands, key, tapped, form.bytes, (unsigned)(form.length / sizeof(TouchStroke)))];
+    [self showFrom:before];
 }
 
 - (void)letGo {
+    const uint8_t before = hands.state.now.modifiers;
     [keys forgetFingers];
-    [self send:touch_release(&state)];
+    [self send:touch_let_go(&hands)];
+    [self showFrom:before];
+}
+
+- (void)showFrom:(uint8_t)modifiers {
+    if (modifiers != hands.state.now.modifiers) [self relabel];
+    [keys showHands:&hands capsLock:capsLock];
+    if (hands.kind != TOUCH_ALTERNATES && forms) forms = nil, [keys showForms:nil];
+    else if (hands.kind == TOUCH_ALTERNATES) [keys showForms:forms];
+}
+
+- (void)sourceChanged {
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    composes = !CFEqual(TISGetInputSourceProperty(source, kTISPropertyInputSourceType), kTISTypeKeyboardLayout);
+    CFRelease(source);
+    layout = touchCurrentLayout();
+    strokes = nil;
     [self relabel];
 }
 
-- (void)redraw:(unsigned)key from:(uint8_t)modifiers {
-    if (modifiers != state.now.modifiers) {
-        [self relabel];
-        return;
-    }
-    const TouchRect r = touch_rect(key, (float)keys.bounds.size.width, (float)keys.bounds.size.height);
-    [keys setNeedsDisplayInRect:NSMakeRect(r.x, r.y, r.w, r.h)];
-}
-
 - (void)relabel {
-    const uint8_t down = state.now.modifiers;
+    const uint8_t down = hands.state.now.modifiers;
     // Bits 1 and 5, 2 and 6: the left and right shift and option.
-    legends = legendsWith((down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0) | (capsLock ? alphaLock : 0));
-    keys.needsDisplay = YES;
-}
-
-- (BOOL)isOn:(unsigned)key {
-    return state.fingers[key] || state.now.modifiers & touch_modifier(key) || (capsLock && kTouchKeys[key].usage == kTouchCapsLock);
-}
-
-- (NSString *)legend:(unsigned)key {
-    return legends[key];
+    const UInt32 with = (down & 0x22 ? shiftKey : 0) | (down & 0x44 ? optionKey : 0);
+    legends = touchLegends(layout, with | (capsLock ? alphaLock : 0));
+    [keys showLegends:legends upper:touchUpperLegends(layout, with)];
+    [keys showHands:&hands capsLock:capsLock];
 }
 
 #pragma mark Coming and going
@@ -423,14 +305,14 @@ static Keyboard *keyboard;
     if (raise == shown) return;
     shown = raise;
 
-    CALayer *layer = keys.layer;
+    CALayer *layer = keys.superview.layer;  // the backdrop with its keys
     const CGFloat below = layer.superlayer.contentsAreFlipped ? panel.frame.size.height : -panel.frame.size.height;
     const CGFloat away = atTop ? -below : below;
     CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
     slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
     slide.toValue = @(shown ? 0 : away);
-    slide.duration = NSAnimationContext.currentContext.duration;
-    slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    slide.duration = kSlide;
+    slide.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.8 :0.3 :1];
     slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
     slide.fillMode = kCAFillModeBoth;
     slide.removedOnCompletion = shown;
@@ -445,7 +327,7 @@ static Keyboard *keyboard;
     // Only the slide down stays when it is over.
     if (slide.removedOnCompletion || shown) return;
     [panel orderOut:nil];
-    [keys.layer removeAnimationForKey:@"slide"];
+    [keys.superview.layer removeAnimationForKey:@"slide"];
     [self letGo];
 }
 @end
@@ -461,7 +343,8 @@ static int printLayout(void) {
         printf("display %g %g %g %g rotation %g\n", r.origin.x, r.origin.y, r.size.width, r.size.height,
                CGDisplayRotation(displays[i]));
     }
-    NSArray *plain = legendsWith(0), *shifted = legendsWith(shiftKey);
+    NSData *layout = touchCurrentLayout();
+    NSArray *plain = touchLegends(layout, 0), *shifted = touchLegends(layout, shiftKey);
     for (NSDictionary *window in CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID))) {
         const pid_t owner = [window[(__bridge id)kCGWindowOwnerPID] intValue];
         if ([window[(__bridge id)kCGWindowLayer] intValue] != kCGAssistiveTechHighWindowLevel ||

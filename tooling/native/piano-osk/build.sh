@@ -16,13 +16,14 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-link() {   # link SOURCE OUTPUT FRAMEWORK...
-  local source=$1 output=$2 framework args=()
+link() {   # link "SOURCE..." OUTPUT FRAMEWORK...
+  local source sources=() output=$2 framework args=()
+  for source in $1; do sources+=("$H/$source"); done
   shift 2
   for framework in Carbon CoreFoundation CoreGraphics Foundation IOKit AppKit "$@"; do args+=(-framework "$framework"); done
   xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -O2 -Wall -Wextra -Werror \
     -DTOUCH_KEYBOARD_ID="\"$id\"" -DTOUCH_KEYBOARD_PRODUCT='"PianoTouchKeyboard"' \
-    -DTOUCH_KEYBOARD_APP='"/Library/Input Methods/PianoTouchKeyboard.app"' "$H/$source" "${args[@]}" -o "$output"
+    -DTOUCH_KEYBOARD_APP='"/Library/Input Methods/PianoTouchKeyboard.app"' "${sources[@]}" "${args[@]}" -o "$output"
 }
 sign() {   # sign ENTITLEMENT IDENTIFIER TARGET
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>%s</key><true/></dict></plist>\n' "$1" > "$work/rights"
@@ -33,7 +34,7 @@ sign() {   # sign ENTITLEMENT IDENTIFIER TARGET
 link piano-osk.m "$work/piano-osk"
 sign com.apple.private.accessibility.visuals com.unixnu.piano.osk "$work/piano-osk"
 mv -f "$work/piano-osk" "$O/piano-osk"
-link TouchKeyboard.m "$app/Contents/MacOS/PianoTouchKeyboard" InputMethodKit QuartzCore
+link 'TouchKeyboard.m TouchBoard.m' "$app/Contents/MacOS/PianoTouchKeyboard" InputMethodKit QuartzCore
 install -m 0644 "$H/Info.plist" "$app/Contents/Info.plist"
 for language in en zh-Hans; do
   mkdir -p "$app/Contents/Resources/$language.lproj"

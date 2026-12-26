@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The on-screen keyboard's host tests: the rules and the keys (plain C), the daemon against stand-ins, the same with one fault put in
-# at a time, and the built programs. Nothing here reads or changes this Mac's settings, input sources or keyboards.
+# at a time, the keyboard's layout and look, and the built programs. PICTURES=FOLDER keeps the pictures of the look. Nothing here reads or changes this Mac's settings, input sources or keyboards.
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
@@ -11,6 +11,20 @@ for test in osk_policy touch_keys; do
   xcrun clang++ -std=c++17 "${flags[@]}" "$test.cpp" -o "$out/$test"
   "$out/$test"
 done
+xcrun clang "${flags[@]}" -fobjc-arc touch_layout.m -framework Carbon -framework Foundation -o "$out/touch_layout"
+"$out/touch_layout"
+xcrun clang "${flags[@]}" -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' touch_keyboard.m ../TouchBoard.m \
+  -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$out/touch_keyboard"
+if nm -u "$out/touch_keyboard" | grep -E '_IOHIDUserDevice|OBJC_CLASS_\$_(NSStatusBar|IMKServer)$'; then
+  echo 'FAIL: the keyboard test reaches the real system' >&2; exit 1
+fi
+"$out/touch_keyboard" &
+keyboard=$!
+xcrun clang -O2 -Wall -Wextra -Werror -fobjc-arc touch_look.m ../TouchBoard.m -framework AppKit -framework Carbon -framework CoreImage \
+  -framework Metal -framework QuartzCore -o "$out/touch_look"
+looks=()
+for part in 0 1 2 3; do "$out/touch_look" "$part" ${PICTURES:+"$PICTURES"} & looks+=($!); done
+for part in "$keyboard" "${looks[@]}"; do wait "$part"; done
 
 daemon() {   # daemon DIRECTORY-OF-SOURCES OUTPUT [FLAG...]
   xcrun clang "${flags[@]}" -fobjc-arc -fblocks -I "$1" -DPROGRAM="\"$1/piano-osk.m\"" "${@:3}" osk_daemon_host.m \
@@ -27,9 +41,10 @@ fi
 find_fault() {
   local dir=$out/fault.$5
   mkdir "$dir"
-  cp ../piano-osk.m ../OskPolicy.h "$dir"
+  cp ../piano-osk.m ../OskPolicy.h ../TouchHands.h ../TouchKeys.h "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
-  daemon "$dir" "$dir/faulty" -w
+  if [ "$2" = TouchHands.h ] || [ "$2" = TouchKeys.h ]; then xcrun clang++ -std=c++17 -w -O1 -I "$dir" -DHANDS="\"$dir/TouchHands.h\"" touch_keys.cpp -o "$dir/faulty"
+  else daemon "$dir" "$dir/faulty" -w; fi
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
   echo "  found: $1 ($(tail -1 "$dir/found" | cut -c1-110))"
 }
@@ -60,9 +75,16 @@ fault "the tablet's own keyboards taken for external ones" OskPolicy.h 'return !
 fault 'the touch keyboard stays beside a physical one' OskPolicy.h 'return OSK_STOP;' 'return OSK_NO_STEP;'
 fault 'started before the old process has ended' OskPolicy.h 'if (*touch == OSK_TOUCH_THERE) *touch = OSK_TOUCH_FAILED;' '*touch = *touch == OSK_TOUCH_STOPPING ? OSK_TOUCH_ABSENT : OSK_TOUCH_FAILED;'
 fault 'closed on the lock screen it does not come back' OskPolicy.h 'return wanted == OSK_ON ? !enabled' 'return wanted == OSK_ON ? !enabled && changed'
+fault 'a space that comes after the next letter' TouchHands.h 'touch_flush(h, &q);
+    h->kind = holds' 'h->kind = holds'
+fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));' 'touch_add(&q, touch_down(&h->state, key));'
+fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 0}}' '{{kTouchSpace, 0}}'
+fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
+fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'
 finish
 echo "$count of $count found"
 
+# At rest nothing of the keyboard runs: no timer that repeats, no display link, no layer that draws itself.
 # An idle tablet may sleep: neither program can hold a power assertion.
 bash ../build.sh "$out/built" 2> /dev/null
 app=$out/built/PianoTouchKeyboard.app
@@ -71,6 +93,10 @@ for program in "$out/built/piano-osk" "$app/Contents/MacOS/PianoTouchKeyboard"; 
     echo "FAIL: ${program##*/} can keep the tablet awake" >&2; exit 1
   fi
 done
+if { nm -u "$app/Contents/MacOS/PianoTouchKeyboard"; strings -a "$app/Contents/MacOS/PianoTouchKeyboard"; } |
+  grep -E 'NSTimer|scheduledTimer|CVDisplayLink|CADisplayLink|displayLinkWith|dispatch_source_set_timer|NSSound|AudioServices|sharingType'; then
+  echo 'FAIL: PianoTouchKeyboard has a timer, a sound or a window that hides from recordings' >&2; exit 1
+fi
 codesign --verify --strict "$app"
 codesign -d --entitlements - --xml "$app" 2> /dev/null | grep -q com.apple.developer.hid.virtual.device
 codesign -d --entitlements - --xml "$out/built/piano-osk" 2> /dev/null | grep -q com.apple.private.accessibility.visuals

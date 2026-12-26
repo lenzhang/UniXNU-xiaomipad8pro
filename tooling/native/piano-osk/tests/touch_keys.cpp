@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for where the touch keyboard's keys are and what fingers on them send.
-#include "../TouchKeys.h"
+#ifndef HANDS
+#define HANDS "../TouchHands.h"
+#endif
+#include HANDS
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -14,6 +18,28 @@ static unsigned keyOf(unsigned usage) {
         if (kTouchKeys[key].usage == usage) return key;
     assert(!"no such key");
     return 0;
+}
+
+// The panel: 236.8 x 158.1 mm by its touch descriptor (docs/drivers/touch.md), 1600 x 1068 points at its default scaling.
+static void testFingers() {
+    const double mm = 236.8 / 1600;
+    const float screens[][2] = {{1600, 1068}, {1068, 1600}};
+    for (const auto &screen : screens) {
+        const float w = screen[0], h = touch_height(w, screen[1]);
+        for (unsigned key = 0; key < kTouchKeyCount; ++key) {
+            const TouchRect r = touch_rect(key, w, h);
+            assert(r.w * mm >= 9 && r.h * mm >= 9);
+            // The forms of a letter, as many as have room: on the keyboard, over the letter's row, side by side.
+            if (kTouchKeys[key].mac == kTouchNoCode || kTouchKeys[key].row == 0) continue;
+            assert(touch_form_room(key) >= 8);
+            for (unsigned count = 2; count <= touch_form_room(key); ++count)
+                for (unsigned form = 0; form < count; ++form) {
+                    const TouchRect f = touch_form_rect(key, form, count, w, h), first = touch_form_rect(key, 0, count, w, h);
+                    assert(f.x >= -0.01f && f.x + f.w <= w + 0.01f && f.y >= -0.01f && std::fabs(f.y + f.h - r.y) < 0.01f);
+                    assert(f.w * mm >= 9 && f.h * mm >= 9 && std::fabs(std::fabs(f.x - first.x) - form * f.w) < 0.01f && first.x == r.x);
+                }
+        }
+    }
 }
 
 static void testLayout() {
@@ -192,13 +218,143 @@ static void testRelease() {
     assert(touch_up(&h.state, keyOf(kA), true).count == 0 && touch_up(&h.state, keyOf(kShift), true).count == 0 && h.idle());
 }
 
+// What the system types from the reports: the keys that go down, each with the modifiers of that moment.
+struct Typist {
+    TouchHands hands = {};
+    TouchReport last = {};
+    std::vector<unsigned> typed;  // usage | modifiers << 8
+
+    void take(const TouchQueue &q) {
+        assert(q.count <= sizeof(q.report) / sizeof(*q.report));
+        for (unsigned i = 0; i < q.count; ++i) {
+            const TouchReport &r = q.report[i];
+            const bool keys = memcmp(last.keys, r.keys, sizeof(r.keys)) || last.fn != r.fn;
+            assert(keys != (last.modifiers != r.modifiers));
+            for (unsigned usage = 0; usage < 88; ++usage)
+                if (r.keys[usage / 8] >> usage % 8 & 1 && !(last.keys[usage / 8] >> usage % 8 & 1)) typed.push_back(usage | r.modifiers << 8);
+            last = r;
+        }
+        assert(!memcmp(&last, &hands.state.now, sizeof(last)));
+    }
+    void down(unsigned usage, bool holds = false) { take(touch_press(&hands, keyOf(usage), 800, 400, holds || usage == kTouchSpace)); }
+    void up(unsigned usage, bool tapped = true, const TouchStroke *s = nullptr, unsigned n = 0) { take(touch_lift(&hands, keyOf(usage), tapped, s, n)); }
+    void move(unsigned usage, float x, float y) { take(touch_move(&hands, keyOf(usage), x, y, 1600, 427)); }
+    std::vector<unsigned> all() { std::vector<unsigned> t; t.swap(typed); return t; }
+    bool idle() const { const TouchReport none = {}; return !memcmp(&last, &none, sizeof(none)); }
+};
+using Text = std::vector<unsigned>;
+static const unsigned kUp = 2 << 8;  // left shift
+
+static void testSpace() {
+    Typist t;
+    t.down(kTouchSpace);
+    assert(t.typed.empty() && touch_is_on(&t.hands, keyOf(kTouchSpace)));
+    t.up(kTouchSpace);
+    assert(t.all() == Text({kTouchSpace}) && t.idle() && !touch_is_on(&t.hands, keyOf(kTouchSpace)));
+    // The next letter comes before the space's finger lifts, and the last one's lifts after it came.
+    t.down(kA), t.down(kTouchSpace), t.down(kB), t.up(kA), t.up(kTouchSpace), t.up(kB);
+    assert(t.all() == Text({kA, kTouchSpace, kB}) && t.idle());
+    // Command is still down when the space comes, and lifts first.
+    t.down(kCommand), t.down(kTouchSpace), t.up(kCommand), t.up(kTouchSpace);
+    assert(t.all() == Text({kTouchSpace | 8 << 8}) && t.idle());
+    // Tapped before it, and two fingers in turn on the bar.
+    t.down(kShift), t.up(kShift), t.down(kTouchSpace), t.up(kTouchSpace), t.down(kTouchSpace), t.down(kTouchSpace), t.up(kTouchSpace), t.up(kTouchSpace);
+    assert(t.all() == Text({kTouchSpace | kUp, kTouchSpace, kTouchSpace}) && t.idle());
+}
+
+static void testCursor() {
+    Typist t;
+    t.down(kTouchSpace), t.move(kTouchSpace, 803, 400);
+    t.take(touch_held(&t.hands, 0));
+    assert(t.hands.kind == TOUCH_CURSOR && t.typed.empty());
+    const float row = 427.0f / kTouchRows;
+    t.move(kTouchSpace, 803 + row / 7 * 3.5f, 400);
+    assert(t.all() == Text({kTouchRight, kTouchRight, kTouchRight}));
+    t.move(kTouchSpace, 803 + row / 7 * 1.5f, 400);  // back by two from where it is: one is still owed
+    assert(t.all() == Text({kTouchLeft}));
+    t.move(kTouchSpace, 803 + row / 7 * 2, 400 + row / 3 * 1.1f);
+    assert(t.all() == Text({kTouchDown}));
+    // A long way comes in parts and is not lost.
+    t.move(kTouchSpace, 803 + row / 7 * 12.5f, 400 + row / 3);
+    assert(t.typed.size() == kTouchCursorSteps);
+    t.move(kTouchSpace, 803 + row / 7 * 12.5f, 400 + row / 3);
+    assert(t.all().size() == 10);
+    // The rest of the hand comes to lie on the keys.
+    t.down(kA), t.up(kA), t.up(kTouchSpace);
+    assert(t.all().empty() && t.idle() && t.hands.kind == TOUCH_NO_HOLD);
+    // With shift tapped before it the arrows select, and the shift is over with the finger.
+    t.down(kShift), t.up(kShift), t.down(kTouchSpace), t.take(touch_held(&t.hands, 0)), t.move(kTouchSpace, 800 + row / 7 * 1.5f, 400), t.up(kTouchSpace);
+    assert(t.all() == Text({kTouchRight | kUp}) && t.idle());
+}
+
+static void testForms() {
+    const unsigned e = 0x08;
+    const TouchStroke acute[2] = {{e, 4}, {e, 0}};
+    Typist t;
+    // Held and lifted where it is: the letter, once.
+    t.down(e, true), t.take(touch_held(&t.hands, 5));
+    assert(t.hands.kind == TOUCH_ALTERNATES && t.idle());
+    t.up(e, false, acute, 2);
+    assert(t.all() == Text({e}) && t.hands.kind == TOUCH_NO_HOLD);
+    // The finger goes to the third form; the letter goes and the form comes, though shift was tapped for the letter.
+    t.down(kShift), t.up(kShift), t.down(e, true), t.take(touch_held(&t.hands, 5));
+    const TouchRect third = touch_form_rect(keyOf(e), 2, 5, 1600, 427);
+    t.move(e, third.x + 1, third.y + 1);
+    assert(t.hands.chosen == 2);
+    t.move(e, 1599, 0);
+    assert(t.hands.chosen == 4);
+    t.move(e, 0, 0);
+    assert(t.hands.chosen == 0);
+    t.move(e, third.x + 1, 400);
+    t.up(e, false, acute, 2);
+    assert(t.all() == Text({e | kUp, kTouchDelete, e | 4 << 8, e}) && t.idle());
+    // Nothing to choose from: the key stays down and repeats.
+    t.down(kB, true), t.take(touch_held(&t.hands, 1));
+    assert(!t.idle() && t.hands.kind == TOUCH_NO_HOLD);
+    t.up(kB, false);
+    assert(t.all() == Text({kB}) && t.idle());
+    // Another letter while the forms are up: they close and it is typed.
+    t.down(e, true), t.take(touch_held(&t.hands, 5)), t.move(e, third.x + 1, 0), t.down(kA), t.up(e, false, acute, 2), t.up(kA);
+    assert(t.all() == Text({e, kA}) && t.idle());
+}
+
+// Ten fingers, each key down until some later one, in every overlap: what is typed is what was pressed, in that order.
+static void testTenFingers() {
+    std::mt19937 dice(1226);
+    std::vector<unsigned> letters;
+    for (const TouchKey &key : kTouchKeys)
+        if (key.mac != kTouchNoCode || key.usage == kTouchSpace) letters.push_back(key.usage);
+    for (int round = 0; round < 500; ++round) {
+        Typist t;
+        Text pressed;
+        std::vector<unsigned> fingers;
+        for (int n = 0; n < 200; ++n) {
+            while (fingers.size() == 10 || (!fingers.empty() && dice() % 2)) {
+                const size_t which = dice() % fingers.size();
+                t.up(fingers[which], dice() % 2);
+                fingers.erase(fingers.begin() + (long)which);
+            }
+            const unsigned usage = dice() % 6 ? letters[dice() % letters.size()] : unsigned(kTouchSpace);
+            t.down(usage, true);
+            pressed.push_back(usage), fingers.push_back(usage);
+        }
+        while (!fingers.empty()) t.up(fingers.back()), fingers.pop_back();
+        assert(t.typed == pressed && t.idle());
+    }
+}
+
 int main() {
     testLayout();
+    testFingers();
     testDescriptor();
     testKeys();
     testTappedModifiers();
     testHeldModifiers();
     testRelease();
+    testSpace();
+    testCursor();
+    testForms();
+    testTenFingers();
     std::puts("touch keys PASS");
     return 0;
 }

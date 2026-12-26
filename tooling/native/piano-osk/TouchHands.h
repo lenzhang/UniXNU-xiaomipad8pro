@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// What a finger that stays does, on top of TouchKeys.h: a letter shows its accented forms, the space bar becomes a trackpad that
+// moves the text cursor. Plain C, so the host tests cover it.
+#pragma once
+#include "TouchKeys.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum TouchHoldKind {
+    TOUCH_NO_HOLD,
+    TOUCH_WAITS,       // on a key that does something when held
+    TOUCH_ALTERNATES,  // the letter's other forms are up; the letter itself is typed and lifted
+    TOUCH_CURSOR,      // the space bar moves the cursor; no space is typed
+};
+
+typedef struct {
+    TouchState state;
+    enum TouchHoldKind kind;
+    unsigned key;
+    float x, y;       // of its finger; in TOUCH_CURSOR where the last arrow key was sent
+    unsigned count;   // of the forms, the letter itself among them, which is the first
+    unsigned chosen;
+} TouchHands;
+
+enum { kTouchCursorSteps = 6 };  // in one event; the rest comes with the next
+
+typedef struct {
+    TouchReport report[2 * kTouchCursorSteps + 8];
+    unsigned count;
+} TouchQueue;
+
+static inline void touch_add(TouchQueue *q, TouchReports more) {
+    for (unsigned i = 0; i < more.count; ++i) q->report[q->count++] = more.report[i];
+}
+
+static inline bool touch_space_waits(const TouchHands *h) {
+    return h->kind == TOUCH_WAITS && kTouchKeys[h->key].usage == kTouchSpace;
+}
+
+// The space goes out when its finger lifts or anything else happens: in fast typing it stays before the next letter.
+static inline void touch_flush(TouchHands *h, TouchQueue *q) {
+    if (!touch_space_waits(h)) return;
+    h->kind = TOUCH_NO_HOLD;
+    touch_add(q, touch_down(&h->state, h->key));
+    touch_add(q, touch_up(&h->state, h->key, true));
+}
+
+// HOLDS: the key does something when held.
+static inline TouchQueue touch_press(TouchHands *h, unsigned key, float x, float y, bool holds) {
+    TouchQueue q = {{{0, 0, {0}}}, 0};
+    if (h->kind == TOUCH_CURSOR) return q;  // a hand that rests on the keys meanwhile types nothing
+    touch_flush(h, &q);
+    h->kind = holds ? TOUCH_WAITS : TOUCH_NO_HOLD;
+    h->key = key, h->x = x, h->y = y;
+    if (!touch_space_waits(h)) touch_add(&q, touch_down(&h->state, key));
+    return q;
+}
+
+// The finger has stayed. COUNT: how many forms the letter has with itself; one is none to choose from, and the key goes on repeating.
+static inline TouchQueue touch_held(TouchHands *h, unsigned count) {
+    TouchQueue q = {{{0, 0, {0}}}, 0};
+    if (h->kind != TOUCH_WAITS) return q;
+    if (touch_space_waits(h)) {
+        h->kind = TOUCH_CURSOR;
+        return q;
+    }
+    h->kind = count > 1 ? TOUCH_ALTERNATES : TOUCH_NO_HOLD;
+    h->count = count, h->chosen = 0;
+    if (count > 1) touch_add(&q, touch_up(&h->state, h->key, false));
+    return q;
+}
+
+static inline unsigned touch_before(unsigned key) {
+    unsigned before = 0;
+    while (key-- > 0 && kTouchKeys[key].row == kTouchKeys[key + 1].row) before += kTouchKeys[key].quarters;
+    return before;
+}
+
+// How many forms have room to one side of the letter, itself among them: eight at least.
+static inline unsigned touch_form_room(unsigned key) {
+    const unsigned right = (kTouchRowQuarters - touch_before(key)) / 4, left = (touch_before(key) + 4) / 4;
+    return right > left ? right : left;
+}
+
+// The forms stand in the row above the letter, each as wide as a letter key, the letter over itself and the others to the side where
+// there is room.
+static inline TouchRect touch_form_rect(unsigned key, unsigned form, unsigned count, float width, float height) {
+    TouchRect r = touch_rect(key, width, height);
+    const float cell = width * 4 / kTouchRowQuarters;
+    const bool right = touch_before(key) + 4 * count <= kTouchRowQuarters;
+    r.x += right ? cell * form : -cell * form;
+    r.y -= r.h;
+    r.w = cell;
+    return r;
+}
+
+static inline TouchQueue touch_move(TouchHands *h, unsigned key, float x, float y, float width, float height) {
+    TouchQueue q = {{{0, 0, {0}}}, 0};
+    if (h->kind == TOUCH_NO_HOLD || key != h->key) return q;
+    if (h->kind == TOUCH_WAITS) {
+        h->x = x, h->y = y;
+    } else if (h->kind == TOUCH_ALTERNATES) {
+        const TouchRect first = touch_form_rect(key, 0, h->count, width, height), next = touch_form_rect(key, 1, h->count, width, height);
+        const float along = next.x > first.x ? x - first.x : first.x + first.w - x;
+        const int form = along < 0 ? 0 : (int)(along / first.w);
+        h->chosen = form < (int)h->count ? (unsigned)form : h->count - 1;
+    } else {
+        // About a letter's width sideways; a line needs more, so that a finger that goes along one stays in it.
+        const float row = height / kTouchRows, across = row / 7, down = row / 3;
+        for (unsigned i = 0; i < kTouchCursorSteps; ++i) {
+            const float dx = x - h->x, dy = y - h->y;
+            TouchStroke arrow = {0, h->state.now.modifiers};
+            if (dx >= across) arrow.usage = kTouchRight, h->x += across;
+            else if (-dx >= across) arrow.usage = kTouchLeft, h->x -= across;
+            else if (dy >= down) arrow.usage = kTouchDown, h->y += down;
+            else if (-dy >= down) arrow.usage = kTouchUp, h->y -= down;
+            else break;
+            q.count += touch_type(&h->state, &arrow, 1, q.report + q.count);
+        }
+    }
+    return q;
+}
+
+// STROKES type the chosen form, COUNT of them, at most two.
+static inline TouchQueue touch_lift(TouchHands *h, unsigned key, bool tapped, const TouchStroke *strokes, unsigned count) {
+    TouchQueue q = {{{0, 0, {0}}}, 0};
+    const enum TouchHoldKind kind = h->kind;
+    if (kind == TOUCH_CURSOR) {
+        // A modifier's finger may lift: it is down since before the cursor moved.
+        if (key != h->key) touch_add(&q, touch_up(&h->state, key, false));
+        else {
+            TouchReports out = {{{0, 0, {0}}}, 0};
+            h->kind = TOUCH_NO_HOLD;
+            touch_unlatch(&h->state, &out);
+            touch_add(&q, out);
+        }
+        return q;
+    }
+    if (kind != TOUCH_NO_HOLD && key == h->key && !touch_space_waits(h)) h->kind = TOUCH_NO_HOLD;
+    if (kind == TOUCH_ALTERNATES && key == h->key) {
+        if (!h->chosen || !count) return q;
+        TouchStroke all[3] = {{kTouchDelete, 0}};
+        for (unsigned i = 0; i < count; ++i) all[1 + i] = strokes[i];
+        q.count = touch_type(&h->state, all, 1 + count, q.report);
+        return q;
+    }
+    touch_flush(h, &q);
+    touch_add(&q, touch_up(&h->state, key, tapped));
+    return q;
+}
+
+static inline TouchQueue touch_let_go(TouchHands *h) {
+    TouchQueue q = {{{0, 0, {0}}}, 0};
+    h->kind = TOUCH_NO_HOLD;
+    touch_add(&q, touch_release(&h->state));
+    return q;
+}
+
+static inline bool touch_is_on(const TouchHands *h, unsigned key) {
+    return h->state.fingers[key] || h->state.now.modifiers & touch_modifier(key) || (h->kind != TOUCH_NO_HOLD && key == h->key);
+}
+
+#ifdef __cplusplus
+}
+#endif

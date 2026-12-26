@@ -15,9 +15,23 @@ screen; a tap elsewhere, or a keyboard, sends it away. The code is `tooling/nati
 **`PianoTouchKeyboard.app`** is an input method of the palette kind: it works beside the user's own input method (Pinyin composes as
 with a real keyboard), and the text system tells it when the focus enters or leaves a text. It types as a HID keyboard made with
 `IOHIDUserDevice`, one bit for each key, so several fingers count at once, a held key repeats as the system does it, and a tapped
-shift holds for the next key. The legends are those of the current layout. When the text would be under it, it stands at the top.
-Its key at the lower right sends it away until the focus changes; the keyboard symbol in the menu bar raises it or sends it away.
-A tap into the field that already has the focus does not raise it again: the menu bar does.
+shift holds for the next key. When the text would be under it, it stands at the top. Its key at the lower right sends it away until
+the focus changes; the keyboard symbol in the menu bar raises it or sends it away. A tap into the field that already has the focus
+does not raise it again: the menu bar does.
+
+**The look** is that of a large iPad's keyboard (`TouchBoard.m`): the full width of the screen, light or dark with the system, caps
+over one blurred backdrop, a sign and its shifted one on the same key. A Mac needs more keys: esc, control, option, command, arrows.
+There is one command key, on the left. At 1600 x 1068 points a letter key is 15 x 12.6 mm, in portrait 10 x 10 mm.
+
+- A letter held shows its accented forms above it; slide to one and lift. Only forms the current layout can type are there (ABC: 87
+  with the capitals and caps lock; ABC Extended has the rest), because they go out as its own keystrokes. With an input method such
+  as Pinyin a held letter is the input method's.
+- The space bar held is a trackpad for the text cursor: it sends arrow keys. A space is typed when its finger lifts or the next key
+  goes down.
+- The Globe key is a Mac's: what it does is the user's choice in System Settings, Keyboard.
+
+Every cap and legend is a picture that is drawn once for a size and an appearance; a key press swaps one. At rest nothing runs. The
+window server blurs what is behind the keyboard again when that changes.
 
 **`piano-osk`** decides which keyboard there is. It is a task of PianoHelper in the desktop session and at the login window
 ([startup-jobs.md](startup-jobs.md)); its rules are `OskPolicy.h`. It waits for events: the cover driver's
@@ -37,4 +51,4 @@ Simplified Pinyin once for a new account. Apple's call also takes the user's set
 
 **Look and test.** `piano-osk --probe` prints what it sees and would do; `PianoTouchKeyboard --layout` prints where the keys of the
 running keyboard are; `log show --predicate 'subsystem == "com.unixnu.piano" AND category == "osk"'` has every switch with its cause.
-Host tests: `tooling/native/piano-osk/tests/run-osk-host.sh`.
+Host tests: `tooling/native/piano-osk/tests/run-osk-host.sh`; with `PICTURES=FOLDER` it leaves pictures of the keyboard there.

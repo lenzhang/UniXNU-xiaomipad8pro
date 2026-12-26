@@ -12,9 +12,12 @@ extern "C" {
 // Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last two are not
 // on that page.
 enum {
+    kTouchDelete = 0x2a,
     kTouchSpace = 0x2c,
     kTouchCapsLock = 0x39,
     kTouchRight = 0x4f,
+    kTouchLeft = 0x50,
+    kTouchDown = 0x51,
     kTouchUp = 0x52,
     kTouchModifiers = 0xe0,
     kTouchGlobe = 0xf0,
@@ -26,35 +29,36 @@ typedef struct {
     uint8_t mac;       // kVK_ code (HIToolbox Events.h) of a key whose legend the keyboard layout decides, or kTouchNoCode
     uint8_t row;
     uint8_t quarters;  // width in quarters of a letter key
-    const char *name;  // legend of the others; for the arrows and the last two the name of a system symbol
+    const char *name;  // legend of the others, a word or the name of a system symbol: touch_is_symbol
 } TouchKey;
-enum { kTouchNoCode = 0xff, kTouchRows = 5, kTouchRowQuarters = 64 };
+enum { kTouchNoCode = 0xff, kTouchRows = 5, kTouchRowQuarters = 62 };
 
-// An ANSI Mac keyboard without its function row: the letters are offset from the digits as on a real one.
+// The rows of a large iPad's keyboard: letters offset from the digits, words on the outer keys. A Mac needs more than an iPad: esc
+// before the digits, and control, option, command and the arrows where the iPad has its keys for digits and dictation.
 static const TouchKey kTouchKeys[] = {
     {0x29, kTouchNoCode, 0, 4, "esc"}, {0x35, 0x32, 0, 4, NULL}, {0x1e, 0x12, 0, 4, NULL}, {0x1f, 0x13, 0, 4, NULL},
     {0x20, 0x14, 0, 4, NULL}, {0x21, 0x15, 0, 4, NULL}, {0x22, 0x17, 0, 4, NULL}, {0x23, 0x16, 0, 4, NULL}, {0x24, 0x1a, 0, 4, NULL},
     {0x25, 0x1c, 0, 4, NULL}, {0x26, 0x19, 0, 4, NULL}, {0x27, 0x1d, 0, 4, NULL}, {0x2d, 0x1b, 0, 4, NULL}, {0x2e, 0x18, 0, 4, NULL},
-    {0x2a, kTouchNoCode, 0, 8, "delete"},
+    {0x2a, kTouchNoCode, 0, 6, "delete"},
     {0x2b, kTouchNoCode, 1, 10, "tab"}, {0x14, 0x0c, 1, 4, NULL}, {0x1a, 0x0d, 1, 4, NULL}, {0x08, 0x0e, 1, 4, NULL},
     {0x15, 0x0f, 1, 4, NULL}, {0x17, 0x11, 1, 4, NULL}, {0x1c, 0x10, 1, 4, NULL}, {0x18, 0x20, 1, 4, NULL}, {0x0c, 0x22, 1, 4, NULL},
-    {0x12, 0x1f, 1, 4, NULL}, {0x13, 0x23, 1, 4, NULL}, {0x2f, 0x21, 1, 4, NULL}, {0x30, 0x1e, 1, 4, NULL}, {0x31, 0x2a, 1, 6, NULL},
+    {0x12, 0x1f, 1, 4, NULL}, {0x13, 0x23, 1, 4, NULL}, {0x2f, 0x21, 1, 4, NULL}, {0x30, 0x1e, 1, 4, NULL}, {0x31, 0x2a, 1, 4, NULL},
     {kTouchCapsLock, kTouchNoCode, 2, 11, "caps lock"}, {0x04, 0x00, 2, 4, NULL}, {0x16, 0x01, 2, 4, NULL}, {0x07, 0x02, 2, 4, NULL},
     {0x09, 0x03, 2, 4, NULL}, {0x0a, 0x05, 2, 4, NULL}, {0x0b, 0x04, 2, 4, NULL}, {0x0d, 0x26, 2, 4, NULL}, {0x0e, 0x28, 2, 4, NULL},
-    {0x0f, 0x25, 2, 4, NULL}, {0x33, 0x29, 2, 4, NULL}, {0x34, 0x27, 2, 4, NULL}, {0x28, kTouchNoCode, 2, 9, "return"},
+    {0x0f, 0x25, 2, 4, NULL}, {0x33, 0x29, 2, 4, NULL}, {0x34, 0x27, 2, 4, NULL}, {0x28, kTouchNoCode, 2, 7, "return"},
     {0xe1, kTouchNoCode, 3, 13, "shift"}, {0x1d, 0x06, 3, 4, NULL}, {0x1b, 0x07, 3, 4, NULL}, {0x06, 0x08, 3, 4, NULL},
     {0x19, 0x09, 3, 4, NULL}, {0x05, 0x0b, 3, 4, NULL}, {0x11, 0x2d, 3, 4, NULL}, {0x10, 0x2e, 3, 4, NULL}, {0x36, 0x2b, 3, 4, NULL},
-    {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 11, "shift"},
+    {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 9, "shift"},
     {kTouchGlobe, kTouchNoCode, 4, 4, "globe"}, {0xe0, kTouchNoCode, 4, 5, "control"}, {0xe2, kTouchNoCode, 4, 5, "option"},
-    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchSpace, kTouchNoCode, 4, 19, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
+    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchSpace, kTouchNoCode, 4, 21, "space"},
     {0x50, kTouchNoCode, 4, 4, "arrow.left"}, {kTouchUp, kTouchNoCode, 4, 4, "arrow.up"}, {0x51, kTouchNoCode, 4, 4, "arrow.down"},
-    {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
+    {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5, "keyboard.chevron.compact.down"},
 };
 enum { kTouchKeyCount = sizeof(kTouchKeys) / sizeof(kTouchKeys[0]) };
 
 static inline bool touch_is_symbol(unsigned key) {
     const uint8_t usage = kTouchKeys[key].usage;
-    return usage >= kTouchGlobe || (usage >= kTouchRight && usage <= kTouchUp);
+    return usage >= kTouchGlobe || (usage >= kTouchRight && usage <= kTouchUp) || usage == 0xe0 || usage == 0xe2 || usage == 0xe3;
 }
 
 // Letter keys are square, on a screen so wide that the keyboard would take more than two fifths of its height lower.
@@ -197,6 +201,28 @@ static inline TouchReports touch_release(TouchState *s) {
     out.count = memcmp(&s->now, &none, sizeof(none)) != 0;
     memset(s, 0, sizeof(*s));
     return out;
+}
+
+// A key typed for the user, with exactly these modifiers.
+typedef struct {
+    uint8_t usage, modifiers;
+} TouchStroke;
+enum { kTouchStrokeReports = 4 };  // at most, and one more after the last
+
+// Writes the strokes' reports to OUT; the fingers' modifiers are back after the last one.
+static inline unsigned touch_type(TouchState *s, const TouchStroke *strokes, unsigned count, TouchReport *out) {
+    unsigned n = 0;
+    const uint8_t held = s->now.modifiers;
+    for (unsigned i = 0; i < count; ++i) {
+        uint8_t *byte = &s->now.keys[strokes[i].usage / 8];
+        const uint8_t bit = (uint8_t)(1u << strokes[i].usage % 8);
+        if (*byte & bit) *byte &= ~bit, out[n++] = s->now;  // under a finger: that finger's key is over
+        if (s->now.modifiers != strokes[i].modifiers) s->now.modifiers = strokes[i].modifiers, out[n++] = s->now;
+        *byte |= bit, out[n++] = s->now;
+        *byte &= ~bit, out[n++] = s->now;
+    }
+    if (s->now.modifiers != held) s->now.modifiers = held, out[n++] = s->now;
+    return n;
 }
 
 #ifdef __cplusplus
