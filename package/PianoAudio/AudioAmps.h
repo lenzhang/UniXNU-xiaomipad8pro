@@ -58,8 +58,7 @@ typedef struct {
     unsigned present, configured, started;  /* bit per slot; includes partially started slots until a stepped transition settles */
     unsigned fault;                         /* held in reset for the boot: an electrical fault */
     uint16_t differs[AUDIO_AMPS];           /* the last check: STATUS bits in which each differed (not the clock's) */
-    uint16_t fault_bits, fault_value;       /* the STATUS bits of the boot's electrical faults and what they showed: another amplifier
-                                             * that shows the same from its start has the same fault, whatever the group agrees on */
+    uint16_t fault_bits[AUDIO_AMPS], fault_value[AUDIO_AMPS];  /* independent electrical signatures, one per latched slot */
     unsigned boot;                          /* the slots level 5 configured and read back powered down */
     int released;                                                    /* the reset lines were driven high */
     int preset, preset_fsm, stock;                                   /* the preset's verdict (AudioPreset*), fsm_check's, stock 1/0 */
@@ -125,13 +124,14 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
  * the three waits are fs19xx_start's and fs19xx_shutdown's. phase is AudioAmpsIdle when the transition is over; result says how.
  * The clock is monotonic microseconds and is sampled again after each transfer that a wait follows. */
 #define AUDIO_AMPS_BCLK_SETTLE_US 5000u
-enum {AudioAmpsIdle, AudioAmpsStart, AudioAmpsStartFinish, AudioAmpsUnmute, AudioAmpsMute, AudioAmpsStopMute, AudioAmpsStopRelock,
+enum {AudioAmpsIdle, AudioAmpsStart, AudioAmpsStartFinish, AudioAmpsCheckMuted, AudioAmpsUnmute, AudioAmpsMute, AudioAmpsStopMute, AudioAmpsStopRelock,
       AudioAmpsStopBegin, AudioAmpsStopFinish};
 typedef struct {
     uint64_t step_us;
     uint64_t ready_us[AUDIO_AMPS];
     unsigned phase, slot, gain, bad, transfers;
     unsigned tries;               /* failed tries of the transfer that is next */
+    int confirming;               /* repeat a known electrical signature before unmuting */
     int settled;                  /* this slot's settle time was noted already */
     uint32_t min_settle_us;
     int result;

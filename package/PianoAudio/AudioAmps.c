@@ -37,8 +37,8 @@ int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
     if (fault) {
         g->fault |= bit;
         const uint16_t bits = g->differs[slot];
-        g->fault_value = (uint16_t)((g->fault_value & ~bits) | (g->status[slot].status & bits));
-        g->fault_bits |= bits;
+        g->fault_value[slot] = g->status[slot].status & bits;
+        g->fault_bits[slot] = bits;
     }
     if (g->tries[slot] && (g->configured & bit) && g->now_ms - g->up_ms[slot] >= AUDIO_AMPS_STEADY_MS) g->tries[slot] = 0;
     uint32_t wait = 0;
@@ -52,6 +52,16 @@ int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
     g->configured &= ~bit;
     if (!r) g->started &= ~bit;
     return r;
+}
+
+/* No healthy majority is needed to recognize a fault already seen on another slot. */
+static uint16_t known_fault(const AudioAmps *g, uint16_t status)
+{
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+        const uint16_t bits = g->fault_bits[i];
+        if (bits && (status & bits) == g->fault_value[i]) return bits;
+    }
+    return 0;
 }
 
 static unsigned recoverable(const AudioAmps *g)
@@ -364,6 +374,10 @@ static void transition_next(AudioAmps *g, AudioAmpsTransition *t)
         t->slot = 0;
         switch (t->phase) {
         case AudioAmpsStart: t->phase = AudioAmpsStartFinish; break;
+        case AudioAmpsCheckMuted:
+            if (t->bad) {transition_end(g, t, AudioAmpsErrState); return;}
+            t->phase = AudioAmpsUnmute;
+            break;
         case AudioAmpsStopMute: t->phase = AudioAmpsStopRelock; break;
         case AudioAmpsStopRelock: t->phase = AudioAmpsStopBegin; break;
         case AudioAmpsStopBegin: t->phase = AudioAmpsStopFinish; break;
@@ -393,7 +407,7 @@ void audio_amps_begin_stop(AudioAmps *g, AudioAmpsTransition *t) {begin_group(g,
 void audio_amps_begin_mute(AudioAmps *g, AudioAmpsTransition *t) {begin_group(g, t, AudioAmpsMute);}
 void audio_amps_begin_unmute(AudioAmps *g, AudioAmpsTransition *t)
 {
-    begin_group(g, t, AudioAmpsUnmute);
+    begin_group(g, t, g->fault ? AudioAmpsCheckMuted : AudioAmpsUnmute);
     if (!g->started) t->result = AudioAmpsErrState;
 }
 
@@ -440,6 +454,26 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
         if (t->phase == AudioAmpsStartFinish && !t->settled) note_settle(t, now, FS19XX_START_WAIT_US);
         r = fs19xx_start_step(a, t->gain, 1);
         break;
+    case AudioAmpsCheckMuted: {
+        /* DACRUN is only meaningful after unmute. Check known STATUS signatures first, while still sending silence. */
+        uint16_t status;
+        r = fs19xx_read(a, FS19XX_REG_STATUS, &status);
+        if (r) break;
+        const uint16_t bits = known_fault(g, status);
+        if (bits && !t->confirming) {
+            t->confirming = 1;
+            t->tries = 0;
+            return;
+        }
+        t->confirming = 0;
+        if (bits) {
+            g->status[t->slot].status = status;
+            g->differs[t->slot] = bits;
+            t->bad |= 1u << t->slot;
+            (void)audio_amps_lose(g, t->slot, 1);
+        }
+        break;
+    }
     case AudioAmpsUnmute:
     case AudioAmpsMute: r = fs19xx_mute(a, t->phase == AudioAmpsMute); break;
     case AudioAmpsStopMute: r = fs19xx_mute(a, 1); break;
@@ -509,7 +543,7 @@ unsigned audio_amps_check(AudioAmps *g, unsigned *electrical)
     unsigned bad = fs19xx_group_check(g->status, g->have_first ? g->first : 0, g->started, g->differs), fault = 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         if (!(g->started >> s & 1u)) continue;
-        if (g->fault_bits && !((g->status[s].status ^ g->fault_value) & g->fault_bits)) g->differs[s] |= g->fault_bits;
+        if (g->status[s].ok) g->differs[s] |= known_fault(g, g->status[s].status);
         if (g->differs[s]) fault |= 1u << s;
     }
     bad |= fault;
