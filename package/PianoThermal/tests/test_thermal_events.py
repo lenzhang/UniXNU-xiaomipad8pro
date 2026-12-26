@@ -60,7 +60,7 @@ MUTANTS = {
     'a guard at 50 ms': (C, 'running ? last_ + period : now', 'false ? last_ + period : now', 'app'),
     'a reached trip is not polled': (C, 'if (need_.trip && last_ + tripNs_ < at)', 'if (false && last_ + tripNs_ < at)', 'lost works'),
     'no guard for a core at work': (D, '!loadEvents_ || atWork_.on() || ', '!loadEvents_ || ', 'lost'),
-    'no guard for the GPU at work': (D, 'atWork_.on() || gpuAtWork_.on() ||', 'atWork_.on() ||', 'gpu'),
+    'no guard for the GPU at work': (D, '|| !loadEvents_ || atWork_.on() || gpuAtWork_.on() ||', '|| !loadEvents_ || atWork_.on() ||', 'gpu'),
     'the fixed level has no guard': (D, '!loadEvents_ || atWork_.on() || gpuAtWork_.on() ||',
                                      '(governing_ && (!loadEvents_ || atWork_.on() || gpuAtWork_.on())) ||', 'fixed'),
     'no guard while charging (the code before review P1-4)': (D, 'gpuAtWork_.on() || charging_.on() ||', 'gpuAtWork_.on() ||', 'charging'),
@@ -77,7 +77,7 @@ MUTANTS = {
     'the thread sleeps past the next sweep': (D, 'wake.at(sweeps_.next());', 'wake.at(sweeps_.next() + 40000000ull);', 'lost off'),
     # what a pass owes
     'Policy is not run': (D, '  updatePolicy(now);\n  if (gArgs', '  if (gArgs', 'critical rest'),
-    'the limits move without the windows': (D, '    refreshTrips();\n    if (pass.darkEntered', '    if (pass.darkEntered', 'limit boost'),
+    'the limits move without the windows': (D, 'mach_absolute_time());   // it may write the thresholds\n    refreshTrips();\n', 'mach_absolute_time());\n', 'limit boost'),
     'no sweep after a wake': (D, 'const bool anew = passRebase(woke, before) || pass.first;',
                               'const bool anew = (passRebase(woke, before), pass.first);', 'sleep'),
     'no heartbeats after a wake': (D, '  irq::hookWoke();\n', '', 'sleep'),
