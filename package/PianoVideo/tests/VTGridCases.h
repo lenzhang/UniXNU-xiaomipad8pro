@@ -332,6 +332,105 @@ static void waitSubmitted(unsigned count){
   for(unsigned i=0;i<3000&&native.accepted<count;++i)IOSleep(1);
   assert(native.accepted==count);
 }
+static void reversedReturns(){
+  native.reset();native.copyImages=true;native.submitLimit=2;native.copyFbdBudget=0;
+  Peer p;
+  native.fillRaw=[&](Frame &f){p.raw(f);};
+  Bytes expected=p.target.pixels.bytes;
+  const Crop last{.dx=308,.dy=230};
+  assert(!p.submit(1)&&!p.submit(2,last));
+  p.receive(cc("dtil"),0,1);p.receive(cc("dtil"),0,2);
+  waitSubmitted(2);
+  // Both submissions have pushed their token. Poll cannot read until
+  // copyFbdBudget is nonzero. Simulate HFI returning the second tile first.
+  std::swap(native.copyTokens.front(),native.copyTokens.back());
+  native.copyFbdBudget=2;
+  p.terminal(2);p.terminal(1);
+  p.expect(expected,2,last);p.expect(expected,1,{});
+  assert(p.target.pixels.bytes==expected);
+  p.stop();
+}
+static void lookupRace(){
+  native.reset();
+  Peer p;
+  p.target.pauseAt=4;
+  int rc=0;
+  std::thread selector([&]{rc=p.submit(1);});
+  p.target.gate.wait();
+  native.failPoll=1;
+  p.h.workerThread.join();
+  assert(p.target.held==1);
+  p.target.gate.resume();selector.join();
+  assert(rc&&!native.submits&&p.counts.empty());
+  p.drained();
+}
+static void transportErrors(){
+  native.reset();
+  {
+    Harness h(false);
+    const hevcfixture::Fixture tile(8,true,320,240);
+    assert(!h.createDecoder(cc("hvc1"))&&!replyStatus(h));h.messages.clear();
+    h.dropMessageType=cc("TDsr");
+    assert(!h.startAvc(320,240,tile.hvcc.data(),unsigned(tile.hvcc.size()),true,cc("dsts")));
+    h.workerThread.join();
+    assert(h.messages.size()==1&&replyStatus(h)==kDecodeError&&native.closes==1&&!native.submits);
+  }
+  native.reset();
+  {
+    Peer p;
+    p.h.dropMessageType=cc("dtil");
+    assert(p.submit(8)==kDecodeError);
+    p.h.workerThread.join();
+    assert(!native.submits&&p.counts.empty());p.drained();
+  }
+  for(bool timeout:{true,false}){
+    native.reset();native.submitLimit=1;native.copyImages=true;
+    testClockMs=10000;
+    Peer p;
+    native.fillRaw=[&](Frame &f){p.raw(f);};
+    p.h.failNextTile=!timeout;
+    assert(!p.submit(5));p.receive(cc("dtil"),0,5);
+    if(timeout){
+      auto old=p.receive(cc("TDem"),0,5,1);
+      testClockMs=12001;
+      p.h.workerThread.join();
+      assert(p.h.acknowledge(old)!=0);
+    }else{
+      p.terminal(5,kDecodeError,3);
+      p.h.workerThread.join();
+    }
+    assert(p.h.session()->firstError&&native.releases==1);
+    p.drained();testClockMs=0;
+  }
+}
+static void ordinarySibling(){
+  native.reset();nativeSessionLimit=2;native.routeTokens=true;
+  native.submitLimit=2;native.copyImages=true;native.copyFbdBudget=0;
+  Peer p;
+  Harness h(false);
+  assert(!h.createDecoder(cc("avc1"))&&!replyStatus(h));
+  assert(!h.startDecoder()&&!replyStatus(h));
+  h.messages.clear();
+  auto *s=h.session();
+  auto *surface=new TestSurface;
+  surface->pooled=true;
+  {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;assert(!lookup.held);}
+  IOLockLock(s->lock);s->surfaces=surface;s->surfaceOpens=1;IOLockUnlock(s->lock);
+  const auto token=h.token(1);
+  assert(!p.submit(token)&&!h.submitFrame(s->uuid,token,1));
+  waitSubmitted(2);p.receive(cc("dtil"),0,token);
+  p.h.requestType(cc("dinv"),33);
+  p.terminal(token,kDecodeError,3);
+  p.receive(cc("dinv"));p.h.workerThread.join();p.drained();
+  native.copyFbdBudget=1;
+  while(!h.images)h.pump();
+  assert(h.dbufs==1&&!h.pending&&h.images==1&&native.releases==1);
+  h.invalidating=true;h.requestType(cc("dinv"),34);
+  while(!h.dinvReplies)h.pump();
+  h.workerThread.join();
+  assert(!h.dinvStatus&&!s->maps&&!native.loans&&native.closes==2);
+  nativeSessionLimit=1;
+}
 static void pending(bool fault,bool deadline){
   native.reset();native.submitLimit=8;native.copyImages=true;native.copyFbdBudget=0;
   testClockMs=10000;
@@ -447,6 +546,7 @@ static void suite(){
   Pool pool;
   for(unsigned depth:{8,10})for(bool direct:{false,true})patterns(depth,direct);
   for(unsigned depth:{8,10})badCanvases(depth);
+  reversedReturns();lookupRace();transportErrors();ordinarySibling();
   pending(false,false);pending(true,false);pending(false,true);
   for(unsigned op:{0,2,3,56,1})cancelAt(op);
   loss(false);loss(true);
