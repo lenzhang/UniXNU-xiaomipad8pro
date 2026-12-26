@@ -14,7 +14,10 @@ static void sleep_ms(AudioAmps *g, uint32_t ms) {if (g->io.bus->sleep_us) g->io.
 static int reset_line(AudioAmps *g, unsigned slot, int release)
 {
     const int r = g->io.reset ? g->io.reset(g->io.owner, slot, release) : -1;
-    if (r) g->reset_errors++;
+    if (r) {
+        g->reset_errors++;
+        g->reset_pending |= 1u << slot;
+    }
     return r;
 }
 
@@ -30,7 +33,13 @@ static void init_slot(AudioAmps *g, unsigned slot)
 int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
 {
     const unsigned bit = 1u << slot;
-    const int r = reset_line(g, slot, 0);
+    int r = reset_line(g, slot, 0);
+    if (r && !(g->started & bit)) {
+        /* Boot loss has no live rollback. Retry the assertion once. A chip reporting power despite PWDN
+         * must keep the same clock guard as a chip we started if neither assertion worked. */
+        r = reset_line(g, slot, 0);
+        if (r && g->status[slot].ok && !fs19xx_status_down(&g->status[slot])) g->started |= bit;
+    }
     g->losses++;
     g->lost_ms = g->now_ms;
     g->lost_slot = (int)slot;
@@ -66,9 +75,9 @@ static uint16_t known_fault(const AudioAmps *g, uint16_t status)
 
 static unsigned recoverable(const AudioAmps *g)
 {
-    /* A reset line that did not move leaves nothing to bring an amplifier up with, or to silence it with. */
-    if (!g->preset_data || g->reset_errors) return 0;
-    return AUDIO_AMPS_ALL & ~(g->configured | g->fault | g->started);
+    /* Never cycle lines under a possibly powered group. With the group down a failed reset can itself be retried. */
+    if (!g->preset_data || g->started) return 0;
+    return AUDIO_AMPS_ALL & ~(g->configured | g->fault);
 }
 
 int audio_amps_recover_due(const AudioAmps *g, int starting)
@@ -103,14 +112,14 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
     g->attempts++;
     if (g->tries[slot] < 7u) g->tries[slot]++;   /* 64 s is the seventh wait's cap */
     g->tried_ms[slot] = g->now_ms;
-    const int held = reset_line(g, slot, 0);
-    sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
-    const int released = reset_line(g, slot, 1);
-    sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
+    const int held = !reset_line(g, slot, 0);
+    if (held) sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
+    const int released = held && !reset_line(g, slot, 1);
+    if (released) sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
     init_slot(g, slot);
     a->quiet = 1;   /* reported when it was lost; the next line is the one that says it is back */
     int up = 0;
-    if (!held && !released) {
+    if (released) {
         g->released = 1;
         up = !(g->probe[slot] = fs19xx_probe(a)) &&
              !(g->find[slot] = fsm_find(g->preset_data, g->preset_bytes, kAddress[slot], a->devid, &block)) &&
@@ -119,11 +128,14 @@ int audio_amps_recover(AudioAmps *g, unsigned slot)
     }
     a->quiet = 0;
     if (up) {
+        g->reset_pending &= ~(1u << slot);
         g->present |= 1u << slot;
         g->configured |= 1u << slot;
         g->up_ms[slot] = g->now_ms;
         g->recoveries++;
-        for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->next_ms[s] = g->now_ms;   /* the bus is alive: the other lost ones at once */
+        /* A bus answer says nothing about another slot's reset line. Preserve that line's backoff. */
+        for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+            if (!(g->reset_pending >> s & 1u)) g->next_ms[s] = g->now_ms;
     } else {
         (void)reset_line(g, slot, 0);
         g->status[slot].ok = 0;
@@ -141,10 +153,12 @@ uint32_t audio_amps_retries(const AudioAmps *g)
     return n;
 }
 
-static void hold_reset(AudioAmps *g)
+static void hold_reset(AudioAmps *g, int retry)
 {
-    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
-        if (!reset_line(g, s, 0)) g->started &= ~(1u << s);
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (retry && (g->configured >> s & 1u)) (void)audio_amps_lose(g, s, 0);
+        else if (!reset_line(g, s, 0)) g->started &= ~(1u << s);
+    }
     g->released = 0;
     g->present = g->configured = 0;
 }
@@ -223,15 +237,18 @@ const char *audio_amps_error(int error)
 
 unsigned audio_amps_probe(AudioAmps *g)
 {
-    for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 0);
+    unsigned failed = 0;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        if (reset_line(g, s, 0)) failed |= 1u << s;
     sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
-    for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 1);
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        if (!(failed >> s & 1u) && reset_line(g, s, 1)) failed |= 1u << s;
     g->released = 1;
     sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
     g->present = g->configured = g->started = 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         init_slot(g, s);
-        g->probe[s] = fs19xx_probe(&g->amp[s]);
+        g->probe[s] = failed >> s & 1u ? Fs19xxErrBus : fs19xx_probe(&g->amp[s]);
         if (!g->probe[s]) g->present |= 1u << s;
     }
     return g->present;
@@ -275,6 +292,7 @@ unsigned audio_amps_read(AudioAmps *g)
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         if (!(g->present >> s & 1u)) {g->status[s].ok = 0; continue;}
         if (fs19xx_read_status(&g->amp[s], &g->status[s])) failed |= 1u << s;
+        else if ((g->configured >> s & 1u) && fs19xx_status_down(&g->status[s])) g->reset_pending &= ~(1u << s);
     }
     return failed;
 }
@@ -434,7 +452,7 @@ static int step_failed(AudioAmps *g, AudioAmpsTransition *t, int r, uint64_t now
     t->ready_us[t->slot] = 0;
     if (!audio_amps_lose(g, t->slot, 0)) return 0;
     g->off_errors++;
-    hold_reset(g);
+    hold_reset(g, 1);
     transition_end(g, t, AudioAmpsErrBus);
     return -1;
 }
@@ -582,7 +600,7 @@ void audio_amps_hold(AudioAmps *g)
 
 void audio_amps_reset(AudioAmps *g)
 {
-    hold_reset(g);
+    hold_reset(g, 0);
 }
 
 /* Text into a fixed line (the core has no libc): always terminated. */

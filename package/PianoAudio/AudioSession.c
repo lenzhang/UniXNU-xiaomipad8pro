@@ -215,7 +215,7 @@ static int amps_off_step(void *owner)
         /* An ordinary undo error would continue into graph STOP and PRM release. Park the local undo instead. */
         s->amp_reset_unconfirmed = 1;
         s->seq.mapping_uncertain = 1;
-        result(s, 7, AudioLevelFailed, "amplifier shutdown and reset unconfirmed");
+        result(s, s->plan_level, AudioLevelFailed, "amplifier shutdown and reset unconfirmed");
         LOG(s, "plan: slots %#x may still be powered: retaining speaker graphs, bit clock, TDM pins and DMA", s->amps.started);
         return ArLocalPending;
     }
@@ -549,7 +549,7 @@ static void finish(AudioSession *s, uint32_t now)
     /* Levels 8-10 take over what levels 5 and 6 set up, when the DSP's levels passed and nothing went off. Not level 5: an amplifier that
      * is lost is tried again there, and the microphone needs none. */
     s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->speaker_ok && s->result[4] == AudioLevelPassed &&
-              s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed && !s->amps.started && !s->amps.reset_errors;
+              s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed && !s->amps.started && !s->amp_reset_unconfirmed;
     if (s->kept) {
         LOG(s, "the amplifiers in slots %#x stay configured, muted and powered down, the TDM pins muxed: levels 8 and up take them over",
             s->amps.configured);

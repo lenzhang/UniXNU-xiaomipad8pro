@@ -66,7 +66,8 @@ typedef struct {
     const uint8_t *preset_data;             /* the checked preset (null: refused or none; nothing can be brought up again) */
     Fs19xxStatus status[AUDIO_AMPS], first[AUDIO_AMPS];
     int have_first;
-    unsigned reset_errors, off_errors;
+    unsigned reset_errors, off_errors;      /* cumulative diagnostics */
+    unsigned reset_pending;                 /* failed reset, awaiting a complete bring-up and powered-down read-back */
     uint32_t now_ms;                        /* the owner's clock, set before it calls (losses and recovery times) */
     uint32_t retries, losses, attempts, recoveries;   /* this boot; audio_amps_retries adds the core's own */
     uint32_t starts, failed_starts;         /* the live path's power-ups; those that lost an amplifier */

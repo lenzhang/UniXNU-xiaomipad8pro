@@ -1086,6 +1086,10 @@ static void amp_tick(AudioLive *l)
 static void live_amps_hold(AudioLive *l)
 {
     if (l->amps->released) audio_amps_reset(l->amps);
+    if (l->amps->started) {
+        l->amp_reset_unconfirmed = 1;
+        l->splan.seq.mapping_uncertain = 1;
+    }
     l->amp_seen = 0;
     amp_trace_end(l, l->amp_action == AmpPowerOn ? "on" : "off", "reset");
     l->amp_transition = (AudioAmpsTransition){0};
@@ -1140,7 +1144,7 @@ static int live_amps_off(void *owner)
     if (result != AudioAmpsErrBus) return result;
     l->spk_reason = AudioGuardAmplifier;
     l->prot_fallback = 0;
-    if (!l->amps->reset_errors) return 0;   /* reset established safe hardware ownership */
+    if (!l->amps->started) return 0;   /* every touched slot acknowledged shutdown or was reset */
     /* Without either shutdown or reset, removing BCLK can stress an amp.
      * Keep the muted DMA backing and clock and retire only local service. */
     l->amp_reset_unconfirmed = 1;
@@ -3188,7 +3192,7 @@ int audio_live_parked(AudioLive *l)
         l->hold_mask || plan_busy(&l->hplan) || l->amp_transition.phase) return 0;
     /* Graph stops, UNMAPs, and plan-owned TDM/VA releases have all ACKed.
      * Preserve configured amps in powered-down mute, not terminal reset. */
-    if (l->amps->started || l->amps->reset_errors) return -1;   /* one whose stop was not acknowledged is in reset */
+    if (l->amps->started || l->amp_reset_unconfirmed) return -1;   /* one whose stop was not acknowledged is in reset */
     dma_zero(l, 0, l->cfg.lpi_playback ? AUDIO_DMA_LPI_BYTES : AUDIO_DMA_BYTES);
     if (l->ops.tdm_pins && l->ops.tdm_pins(l->ops.ctx,0)) return -1;
     audio_ring_reset(&l->sh->out); audio_ring_reset(&l->sh->in);

@@ -59,7 +59,7 @@ struct World {
     // ---- the amplifiers, the pins, the SMMU, the LPASS reads
     struct Amp amp[4];
     unsigned power_ups, unmutes, transfers;
-    int fail_shutdown, fail_reset;
+    int fail_shutdown, fail_reset, reset_once;
     unsigned miss[4];                  // per slot: the next so many of its transfers get no acknowledge
     unsigned wrong[4];                 // per slot: the next so many PWRCTRL reads are answered with DIGSTAT's idle value (PWDN clear)
     unsigned nack_count;               // the next so many transfers get no acknowledge ...
@@ -215,6 +215,7 @@ static int reset_line(void *owner, unsigned slot, int release)
 {
     (void)owner;
     if (slot >= 4) return -1;
+    if (!release && slot == 1 && w.reset_once) {w.reset_once = 0; return -1;}
     if (!release && slot == 1 && w.fail_reset && w.nacks) return -1;
     struct Amp *a = &w.amp[slot];
     if (release && !a->released) amp_defaults(a);
@@ -873,6 +874,11 @@ static void trouble_reset(void)
     g_into = g_again = 0;
     g_armed = 0;
 }
+static void up_and_reset_miss(AudioSession *s, uint32_t now)
+{
+    amp_trouble(s, now);
+    if (g_armed && !s->amps.reset_errors) w.reset_once = 1;
+}
 static void testStatusReadRetry(void)
 {
     const struct Scenario silence = {6, 1, AudioPortsUbuntu, 0, 1, 1, 1000, 60000, amp_trouble};
@@ -931,6 +937,12 @@ static void testStatusReadRetry(void)
     s = run(&silence, keep);
     CHECK(!w.violations && w.nacks == 0 && s->result[6] == AudioLevelPassed && s->kept && s->amps.configured == 0xd && !w.amp[1].released);
     CHECK(logged("amp Top Right: NOT powered down after 4 tries: held in reset"));
+    // The first reset assertion fails and the second works. Preserve the loss and hand off the other three.
+    trouble_reset();
+    g_up_slot = 1; g_into = 300;
+    sc.hook = up_and_reset_miss;
+    s = run(&sc, keep);
+    CHECK(!w.violations && s->amps.reset_errors == 1 && s->kept && s->amps.configured == 0xd && !w.amp[1].released);
     // Both at once
     trouble_reset();
     g_up_slot = 1; g_nack_slot = 2; g_nack_count = 100000; g_into = 300;

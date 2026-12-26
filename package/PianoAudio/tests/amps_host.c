@@ -24,6 +24,7 @@ static struct {
     int fail_once;
     unsigned transfers;
     unsigned transfer_us;
+    unsigned reset_once;
     unsigned reset_dead;   // slots whose reset line does not move
 } m;
 
@@ -72,6 +73,7 @@ static void sleep_us(void *ctx, uint32_t us) {(void)ctx; m.now_us += us;}
 static int reset(void *owner, unsigned slot, int release)
 {
     (void)owner;
+    if (m.reset_once >> slot & 1u) {m.reset_once &= ~(1u << slot); return -1;}
     if (m.reset_dead >> slot & 1u) return -1;
     event('R', (int)slot, 0, (uint16_t)release);
     if (!release || !m.amp[slot].released) {defaults(&m.amp[slot]); m.amp[slot].wedged = 0;}
@@ -395,6 +397,30 @@ static void recovery_schedule(const uint8_t *fsm, unsigned bytes)
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].released == (i == 2));
 }
 
+static void transient_reset(const uint8_t *fsm, unsigned bytes)
+{
+    AudioAmps g;
+    AudioAmpsTransition t;
+    live_group(&g, fsm, bytes);
+    audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+    drive_transition(&g, &t);
+    m.reset_once = 1;
+    m.amp[0].present = 0;
+    audio_amps_begin_stop(&g, &t);
+    drive_transition(&g, &t);
+    CHECK(g.reset_errors == 1 && !g.configured && !g.started);
+    check_down(&g);
+    CHECK(audio_amps_recover_wait(&g) == 0 && audio_amps_recover_due(&g, 0) == 0);
+    CHECK(!audio_amps_recover(&g, 0) && !m.amp[0].released && g.reset_pending == 1);
+    for (unsigned i = 1; i < 4; ++i) CHECK(audio_amps_recover(&g, i));
+    CHECK(audio_amps_recover_wait(&g) == AUDIO_AMPS_AGAIN_MS && g.reset_pending == 1);
+    CHECK(g.configured == 0xe && !audio_amps_lose(&g, 1, 0));
+    g.now_ms += AUDIO_AMPS_AGAIN_MS;
+    CHECK(audio_amps_recover(&g, 1) && g.configured == 0xe && g.reset_errors == 1);
+    m.amp[0].present = 1;
+    CHECK(audio_amps_recover(&g, 0) && g.configured == 0xf && fs19xx_status_down(&g.status[0]) && !g.reset_pending);
+}
+
 int main(void)
 {
     static uint8_t fsm[4096];
@@ -594,6 +620,7 @@ int main(void)
     for (unsigned times = 1; times <= AUDIO_AMPS_RETRIES; ++times) live_misses(fsm, fsm_bytes, times);
     live_losses(fsm, fsm_bytes);
     recovery_schedule(fsm, fsm_bytes);
+    transient_reset(fsm, fsm_bytes);
     printf("PASS amps: %u checks\n", checks);
     return 0;
 }
