@@ -93,6 +93,7 @@ def main(c179, work, installed_patches):
     pure.mkdir()
     # Pure only uses the c179 plugin and the same Direct device and AIR compiler.
     (pure / 'work').symlink_to(c179 / 'work')
+    (pure / 'release').write_text((c179 / 'release').read_text())
     print(f'Unified c179 bridge inputs: {len(data["patches"])} lineage patches')
 
 
