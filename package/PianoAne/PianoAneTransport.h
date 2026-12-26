@@ -623,10 +623,10 @@ public:
     }
     uint32_t helperOps() const { return fHelperOps; }
 
-    // Returns the new helper's generation, 0 when a helper is attached or still being swept.
+    // A new connection needs a live transport (listener and deadline timer) and the previous sweep finished.
     uint64_t attachHelper(int32_t pid)
     {
-        if (fAttached || fDetaching) return 0;
+        if (fAttached || fDetaching || fEventsStopped) return 0;
         fAttached = true;
         fReady = false;
         fHelperPid = pid;
@@ -795,9 +795,9 @@ public:
         ++fStats[kPianoAneStat_calls_total];
         uint32_t reason = kPianoAneReason_none;
         Request **free = nullptr;
-        if (!fAttached || fDetaching) reason = kPianoAneReason_helper_died;
+        if (fEventsStopped) reason = kPianoAneReason_no_helper;
+        else if (!fAttached || fDetaching) reason = kPianoAneReason_helper_died;
         else if (clientClosed) reason = kPianoAneReason_caller_abort;
-        else if (r->events && fEventsStopped) reason = kPianoAneReason_no_helper;   // no notification can come
         else {
             // A request that will be held (a wait not reached when its list was loaded) has no time bound while held,
             // so held requests have two limits of their own, from the table's size: all clients kMaxHeld, one client
@@ -914,8 +914,10 @@ public:
 
     // The kext stops: every request still held for its events ends (no notification can release it any more): a
     // waiting caller with kReturnNotAttached, an answered call with its failure message (after its type 0; the kext's
-    // drain at stop still sends); later notifications find nothing.
-    void stopEvents(Garbage &g)
+    // drain at stop still sends); later notifications find nothing. A callback may already have queued its request.
+    // Stop forwarding in this same locked step. True means the stop owns the normal detach sweep for all remaining
+    // requests, including those still waiting for a final notification when the timer goes away.
+    bool beginStop(Garbage &g)
     {
         fEventsStopped = true;
         for (Request *&slot : fSlots) {
@@ -926,6 +928,7 @@ public:
             end(r, g);
         }
         g.wakeCallers = true;
+        return beginDetach(fGeneration);
     }
     bool eventsStopped() const { return fEventsStopped; }
 
@@ -1277,6 +1280,7 @@ public:
     // (the last arm always reflects the table it saw, and every later change re-arms).
     void armDeadlines(uint64_t nowUs, Garbage &g)
     {
+        if (fEventsStopped) return;   // settle() may resume after stop took the timer for cancellation
         const uint64_t next = expireAsync(nowUs, g);
         if (next) Env::armTimer(next);
     }

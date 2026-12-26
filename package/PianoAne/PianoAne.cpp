@@ -902,6 +902,7 @@ IOReturn PianoAneControl::newUserClient(task_t task, void *security, UInt32 type
             settle(g);
             IOLockLock(gAne.lock);
             gAne.core->helperGone();
+            IOLockWakeup(gAne.lock, &gAne.opsEvent, false);
             noteForwarding();
             IOLockUnlock(gAne.lock);
         }
@@ -932,16 +933,9 @@ void PianoAneControlUserClient::free()
 // The helper's exit (2.3), in the contract's order: ready cleared and the rows removed; every waiting caller woken with
 // its refusal; async completions aborted and their references released; surface locks undone; mappings released; then
 // the next helper may attach.
-void PianoAneControlUserClient::helperExit(const char *reason)
+static void finishDetach(const char *reason, Garbage &g)
 {
-    IOLockLock(gAne.lock);
-    const bool mine = !fExited && gAne.core->beginDetach(fGeneration);
-    fExited = true;
-    noteForwarding();
-    IOLockUnlock(gAne.lock);
-    if (!mine) return;
     syncPublish(reason);
-    Garbage g;
     IOLockLock(gAne.lock);
     gAne.core->sweepDetached(g);
     wake(g);
@@ -951,7 +945,20 @@ void PianoAneControlUserClient::helperExit(const char *reason)
     // included; only then may the next helper attach. They are bounded (VM and IOSurface calls, a woken WaitRequest).
     IOLockLock(gAne.lock);
     while (!gAne.core->helperGone()) IOLockSleep(gAne.lock, &gAne.opsEvent, THREAD_UNINT);
+    IOLockWakeup(gAne.lock, &gAne.opsEvent, false);
     IOLockUnlock(gAne.lock);
+}
+
+void PianoAneControlUserClient::helperExit(const char *reason)
+{
+    IOLockLock(gAne.lock);
+    const bool mine = !fExited && gAne.core->beginDetach(fGeneration);
+    fExited = true;
+    noteForwarding();
+    IOLockUnlock(gAne.lock);
+    if (!mine) return;
+    Garbage g;
+    finishDetach(reason, g);
     printf("PianoAne: helper detached pid=%d reason=%s\n", fPid, reason);
 }
 
@@ -1772,21 +1779,33 @@ extern "C" kern_return_t native_kext_start(kmod_info_t *, void *)
 extern "C" kern_return_t native_kext_stop(kmod_info_t *, void *)
 {
     if (!gAne.core) return KERN_SUCCESS;
-    // No notification can release a held request any more: they end now, an answered one with its failure message
-    // after its type 0 (the drain below still sends: sendAsyncResult64 needs only the wake port's send right, which the
-    // kext owns); later callbacks look at nothing (the notifications keep their own reference on the listener).
+    // Retire the timer under the same lock as armDeadlines. A callback may already be between eventReached
+    // and settle. IOSurface retains its listener for outstanding notifications, which now find a stopped core.
     Garbage g;
     IOLockLock(gAne.lock);
-    gAne.core->stopEvents(g);
+    const bool mine = gAne.core->beginStop(g);
+    noteForwarding();
     IOSurfaceSharedEventListener *listener = gAne.listener;
     gAne.listener = nullptr;
+    thread_call_t timer = gAne.timer;
+    gAne.timer = nullptr;
     wake(g);
     IOLockUnlock(gAne.lock);
-    KextCore::drain(g);
+    if (mine) {
+        finishDetach("kext stop", g);
+    } else {
+        KextCore::drain(g);
+        // A racing helper close may already own the sweep.
+        IOLockLock(gAne.lock);
+        while (gAne.core->helperDetaching()) IOLockSleep(gAne.lock, &gAne.opsEvent, THREAD_UNINT);
+        IOLockUnlock(gAne.lock);
+    }
     if (listener) asObject(listener)->release();
     sysctl_unregister_oid(&gAne.traceOid);
     sysctl_unregister_oid(&gAne.stateOid);
-    thread_call_cancel_wait(gAne.timer);
-    thread_call_free(gAne.timer);
+    if (timer) {
+        thread_call_cancel_wait(timer);
+        thread_call_free(timer);
+    }
     return KERN_SUCCESS;
 }

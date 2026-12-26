@@ -3352,8 +3352,7 @@ static void testEventsHelperDeath()
 }
 
 // The kext stops with waits registered: every held request ends (an answered one with its failure message after its
-// type 0; a waiting caller and one still registering with kReturnNotAttached); a call with events is refused after;
-// one without is not; callbacks find nothing.
+// type 0; a waiting caller and one still registering with kReturnNotAttached). No forwarding after terminal stop.
 static void testEventsStop()
 {
     resetEvents();
@@ -3369,7 +3368,9 @@ static void testEventsStop()
     startOrder();
     {
         Garbage g;
-        h.core->stopEvents(g);
+        CHECK(h.core->beginStop(g));
+        h.core->sweepDetached(g);
+        CHECK(h.core->helperGone());
         h.drain(g);
     }
     CHECK((stopOrder() == std::vector<std::string>{"signal", "send", "release"}));
@@ -3382,12 +3383,53 @@ static void testEventsStop()
     auto late = h.eventCall(eventList({}, {{0x802, kSignalAtEnd, 2}}));
     CHECK(!late.queued && late.refusal.reason == kPianoAneReason_no_helper);
     h.refusedSubmission(late);
-    auto plain = h.call(Path::Direct, 2, blob(0xc50), 0x40, 0, true);
-    CHECK(plain.queued && takeCall(h, hdr) && h.complete(hdr.requestId, 0, blob(0x40), 0, 0, kPianoAneAsyncFinal) == 0);
-    CHECK(h.callerDone(plain) && h.finish(plain).status == 0);
+    CHECK(!h.core->forwarding() && !h.core->attachHelper(4243));
+    CHECK(!clientCall(h, 2, true).forwarded);
     setValue(w, 1);
     CHECK(h.fire() == 3 && signalsOf(s).size() == 1 && !takeCall(h, hdr));   // the registering caller's too
     h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
+// The last IOSurface callback queues a request and drops the lock. Stop wins before settle() can arm
+// the deadline. A second request has already had Complete, but no final notification. Neither can rely
+// on a future timer tick. Only the helper's registered failure targets may receive an abort.
+static void testEventsStopRace()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.core->setReady(true, 0xd0);
+    h.open(1, kCallback, kRefcon);
+    FakeEvent *wait = newEvent(0x811), *done = newEvent(0x812);
+    PianoAneRequestHeader hdr{};
+    auto pending = h.eventCall(eventList({}, {{0x812, kSignalAtEnd, 1}}));
+    CHECK(takeCall(h, hdr) && hdr.requestId == pending.id && h.complete(pending.id, 0) == 0);
+    auto queued = h.eventCall(eventList({{0x811, 0, 4}}, {{0x812, kSignalAtEnd, 2}}));
+    takeAnnouncements(h, 1);
+    auto silent = h.eventCall(eventList({}, {{0x812, kSignalAtEnd, 3}})); // before SetAbortCompletion
+    setValue(wait, 4);
+    const auto due = dueNotifications();
+    CHECK(due.size() == 1);
+    const auto [id, event, value] = due.front();
+    Garbage callback;
+    h.core->eventReached(id, event, value, h.now, callback);
+    CHECK(callback.rearmTimer && h.stat(kPianoAneStat_events_waiting) == 0);
+    const long arms = ledger.arms;
+    Garbage stop;
+    CHECK(h.core->beginStop(stop));
+    h.core->armDeadlines(h.now, callback);
+    h.drain(callback);
+    CHECK(ledger.arms == arms);
+    h.core->sweepDetached(stop);
+    h.drain(stop);
+    CHECK(h.core->helperGone());
+    CHECK(!h.core->forwarding() && !takeCall(h, hdr));
+    CHECK(oneMessage(pending.port, kFailure) && oneMessage(queued.port, kFailure));
+    CHECK(noMessage(silent.port) && h.stat(kPianoAneStat_events_lost) == 1);
+    CHECK((sorted(signalsOf(done)) == std::vector<uint64_t>{1, 2}));
+    CHECK(h.core->idle());
     checkBalanced();
     checkEventsBalanced();
 }
@@ -3830,7 +3872,7 @@ static void testEventsThreads()
             std::lock_guard<std::mutex> hold(t.lock);
             t.core->detachHelper(t.generation, g);
             CHECK(t.core->helperGone());
-            t.core->stopEvents(g);
+            CHECK(!t.core->beginStop(g));
             lost = t.core->stat(kPianoAneStat_events_lost);
         }
         TestCore::drain(g);
@@ -3965,6 +4007,7 @@ int main(int argc, char **argv)
     testEventsClientClose();
     testEventsHelperDeath();
     testEventsStop();
+    testEventsStopRace();
     testEventsExpiry();
     testEventsLimits();
     testEventsModel();
