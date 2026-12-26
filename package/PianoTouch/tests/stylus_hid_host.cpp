@@ -420,7 +420,7 @@ static void testExpiry()
   const PenSolution answer{1, {0, 0}, 0, 0, Tool::nib, true};
   phases(delayed.panelFrame(4, {42, 2}, f.data(), f.size(), &answer), {Phase::arrive, Phase::hover});
   phases(panel(delayed, 5, 2), {Phase::down});
-  phases(panel(delayed, 21, 3, Tool::rubber), {Phase::drag, Phase::up, Phase::depart, Phase::arrive, Phase::hover});
+  phases(panel(delayed, 21, 3, Tool::rubber), {Phase::up, Phase::depart, Phase::arrive, Phase::hover});
   const auto late = pressurePacket(99);
   phases(delayed.pressure(22, {42, 20}, late.data(), late.size()), {});
   phases(panel(delayed, 23, 4, Tool::rubber), {Phase::hover});
@@ -433,6 +433,23 @@ static void testExpiry()
   phases(force(queue, 14, 8192), {});
   CHECK(sample(panel(queue, 15, 2)).axes.pressure == 3);
   CHECK(sample(panel(queue, 16, 3)).axes.pressure == 4);
+}
+
+static void testContinuousForce()
+{
+  // A replacement arrived before the old sample expired. At the frame
+  // boundary the tip must stay down, even at the exact age limit.
+  PenFusion m(owner, 20);
+  phases(force(m, 1, 111), {});
+  phases(panel(m, 2, 1), {Phase::arrive, Phase::down});
+  phases(panel(m, 12, 2), {Phase::drag});
+  phases(force(m, 20, 222), {});
+  auto continued = panel(m, 21, 3);
+  phases(continued, {Phase::drag});
+  CHECK(sample(continued).axes.pressure == 222);
+  phases(force(m, 39, 0), {});
+  phases(panel(m, 40, 4), {Phase::up});
+  phases(m.disconnect(), {Phase::depart});
 }
 
 static void testTools()
@@ -558,6 +575,7 @@ int main()
   testStylusFrame();
   testLostOutput();
   testOrigin();
+  testContinuousForce();
   testTools();
   testExpiry();
   std::printf("stylus_hid_host: %u passed, %u failed\n", checks - failures, failures);

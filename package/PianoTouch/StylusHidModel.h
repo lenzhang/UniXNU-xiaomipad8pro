@@ -482,8 +482,8 @@ struct PenChange {
   uint8_t report[kPenReportBytes];
 };
 struct PenUpdate {
-  // At most one expiry point, old up/depart, new arrive/point.
-  PenChange changes[5]{};
+  // At most old up/depart and new arrive/point.
+  PenChange changes[4]{};
   unsigned count = 0;
 };
 
@@ -497,15 +497,18 @@ public:
   PenUpdate panelFrame(uint64_t now, PenStamp stamp, const uint8_t *frame, size_t len, const PenSolution *solution)
   {
     PenUpdate out;
-    if (!acceptTime(now, stamp, out)) return out;
+    if (stamp.epoch != binding_.epoch || closed_) return out;
+    if (!fresh(now, stamp)) return poll(now);
     StylusFrameInfo info;
     if (!readStylusFrame(frame, len, info)) {
-      if (len <= kMaxFrame && frameKind(frame, uint32_t(len)) == FrameKind::watchdog) finish(out);
+      if (len > kMaxFrame || frameKind(frame, uint32_t(len)) != FrameKind::watchdog) return poll(now);
+      if (advance(now, out, true)) finish(out);
       return out;
     }
     const uint16_t counter = le16(frame + kTransportBytes + 2);
     if (!transport_.forward(counter) || !planes_.forward(info.frameNo) ||
-        (near() && earlier(stamp.received, pointTime_))) return out;
+        (near() && earlier(stamp.received, pointTime_))) return poll(now);
+    if (!advance(now, out, true) || !fresh(now, stamp)) return out;
     transport_ = {counter, true};
     planes_ = {info.frameNo, true};
     if (!solution || solution->frameNo != info.frameNo || !solution->inRange ||
@@ -598,11 +601,15 @@ private:
 
   bool acceptTime(uint64_t now, PenStamp stamp, PenUpdate &out)
   {
-    return stamp.epoch == binding_.epoch && advance(now, out) && now - stamp.received < age_ &&
-           (!ended_ || !earlier(stamp.received, endTime_));
+    return stamp.epoch == binding_.epoch && advance(now, out) && fresh(now, stamp);
   }
 
-  bool advance(uint64_t now, PenUpdate &out)
+  bool fresh(uint64_t now, PenStamp stamp) const
+  {
+    return now - stamp.received < age_ && (!ended_ || !earlier(stamp.received, endTime_));
+  }
+
+  bool advance(uint64_t now, PenUpdate &out, bool replacingPoint = false)
   {
     if (closed_ || (started_ && earlier(now, now_))) return false;
     started_ = true;
@@ -615,7 +622,10 @@ private:
     const bool expireForce = force_.value && now - force_.time >= age_;
     if (expireUsage) barrels_ = 0;
     if (expireForce) force_ = {};
-    if (near() && (expireUsage || expireForce)) point(out);
+    // A new matrix commits all axes together. Keep the previous tip
+    // state until point() sees the replacement force or finish() lifts it.
+    // Otherwise expiry followed by fresh force would split one stroke.
+    if (!replacingPoint && near() && (expireUsage || expireForce)) point(out);
     return true;
   }
 
