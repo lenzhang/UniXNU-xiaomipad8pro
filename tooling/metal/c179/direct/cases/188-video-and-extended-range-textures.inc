@@ -185,7 +185,7 @@ static void dm188(id<MTLDevice> device, char** argv)
     draws = run(queue, ^(id<MTLCommandBuffer> commands) { draw(commands, videoPipeline, video, plain, MTLLoadActionClear); });
     expect(draws.size() == 3 && draws[1].target == luma, "dm188 a cleared 420v target needs no decode", draws);
 
-    // The unsupported in-place shapes decode once per encoder, however many draws use them.
+    // One decode for each encoder, however many draws use the texture.
     Surface wide('x420', 32, 32, {{32, 32, 2}, {16, 16, 4}});
     auto ten = [device newTextureWithDescriptor:describe(505, 32, 32) iosurface:wide.ref plane:0];
     draws = sampling(ten, 3);
