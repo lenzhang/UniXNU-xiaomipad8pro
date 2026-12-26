@@ -6,8 +6,10 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -22,6 +24,12 @@ namespace piano::a830::model {
 struct ModelMemory {
     uint64_t iova;
     std::vector<uint8_t> bytes;
+};
+
+// The textures of a stage, by the entries of its descriptor heap that the shader names.
+struct ModelSampling {
+    std::function<std::array<float, 4>(uint32_t texture, std::optional<uint32_t> sampler)> sample; // No sampler: a fetch.
+    std::function<std::array<uint32_t, 2>(uint32_t texture)> size;
 };
 
 // Values by varying slot and component, as bits.
@@ -50,7 +58,7 @@ public:
                      std::span<const ModelMemory> memory) const;
     // One point of the patch.
     ModelRun domain(const PatchLevels& patch, std::array<float, 3> at, std::span<const uint32_t> block,
-                    std::span<const ModelMemory> memory) const;
+                    std::span<const ModelMemory> memory, const ModelSampling& sampling = {}) const;
 
 private:
     struct Native;

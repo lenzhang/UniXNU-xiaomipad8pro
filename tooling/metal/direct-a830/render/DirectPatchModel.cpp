@@ -25,6 +25,7 @@ struct Invocation {
     std::span<const ModelMemory> memory;
     const ModelValues& inputs;
     std::array<float, 3> coordinate{};
+    const ModelSampling* sampling = nullptr;
     ModelRun run{};
 
     std::vector<Value> values{};
@@ -110,6 +111,7 @@ struct Invocation {
                 std::copy_n(load->value, load->def.num_components, values.at(load->def.index).begin());
                 break;
             }
+            case nir_instr_type_tex: texture(nir_instr_as_tex(instr)); break;
             case nir_instr_type_intrinsic: intrinsic(nir_instr_as_intrinsic(instr)); break;
             case nir_instr_type_jump:
                 switch (nir_instr_as_jump(instr)->type) {
@@ -140,6 +142,27 @@ struct Invocation {
         }
         nir_eval_const_opcode(instr->op, values.at(instr->def.index).data(), nullptr, instr->def.num_components,
                               size ? size : 32, pointers.data(), nir->info.float_controls_execution_mode);
+    }
+
+    void texture(const nir_tex_instr* instr)
+    {
+        const int image = nir_tex_instr_src_index(instr, nir_tex_src_texture_handle);
+        const int sampler = nir_tex_instr_src_index(instr, nir_tex_src_sampler_handle);
+        if (!sampling || !sampling->sample || !sampling->size || image < 0 || instr->def.bit_size != 32)
+            fail("a texture the test does not have");
+        if (instr->op == nir_texop_txs && instr->def.num_components == 2) {
+            const auto size = sampling->size(uint32_t(scalar(instr->src[image].src)));
+            for (unsigned c = 0; c < 2; ++c)
+                values.at(instr->def.index)[c] = value(size[c], 32);
+            return;
+        }
+        const bool fetch = instr->op == nir_texop_txf;
+        if (!fetch && ((instr->op != nir_texop_tex && instr->op != nir_texop_txl) || sampler < 0))
+            fail("no model of texture operation " + std::to_string(instr->op));
+        const auto sampled = sampling->sample(uint32_t(scalar(instr->src[image].src)),
+            fetch ? std::nullopt : std::optional(uint32_t(scalar(instr->src[sampler].src))));
+        for (unsigned c = 0; c < instr->def.num_components; ++c)
+            values.at(instr->def.index)[c] = value(std::bit_cast<uint32_t>(sampled.at(c)), 32);
     }
 
     // The bytes of the bound memory at `address`; every load of the shader goes through here.
@@ -215,6 +238,12 @@ struct Invocation {
                     run.outputs[{slot, component + c}] = uint32_t(scalar(from, c));
             break;
         }
+        case nir_intrinsic_bindless_resource_ir3:
+            if (nir_intrinsic_desc_set(instr))
+                fail("a heap that is not the vertex function's");
+            (*result)[0] = value(scalar(instr->src[0]), size);
+            break;
+        case nir_intrinsic_load_view_index: (*result)[0] = value(0, size); break; // No pass here has views.
         case nir_intrinsic_barrier: break;
         // The subgroup of one invocation, lane 0.
         case nir_intrinsic_load_subgroup_invocation: (*result)[0] = value(0, size); break;
@@ -320,10 +349,10 @@ PatchLevels PatchModel::hull(uint32_t position, uint32_t instance, std::span<con
 }
 
 ModelRun PatchModel::domain(const PatchLevels& patch, std::array<float, 3> at, std::span<const uint32_t> block,
-                            std::span<const ModelMemory> memory) const
+                            std::span<const ModelMemory> memory, const ModelSampling& sampling) const
 {
     Invocation domain{.nir = gfx_vertex(native_->pipeline, 0)->shader->nir, .block = block, .memory = memory,
-                      .inputs = patch.patch, .coordinate = at};
+                      .inputs = patch.patch, .coordinate = at, .sampling = &sampling};
     domain.execute();
     return std::move(domain.run);
 }
