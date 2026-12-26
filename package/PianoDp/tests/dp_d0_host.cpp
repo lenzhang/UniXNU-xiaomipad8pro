@@ -186,6 +186,9 @@ static void testMalformedEdid()
   for (size_t length = 0; length < good.size(); ++length) {
     const std::vector<uint8_t> shortEdid(good.begin(), good.begin() + length);
     CHECK(parseEdid(shortEdid.data(), shortEdid.size(), info) == Edid::InvalidSize);
+    const auto prefix = parseEdidPrefix(shortEdid.data(), shortEdid.size(), info);
+    CHECK(length < 128 ? prefix == Edid::InvalidSize : prefix == Edid::Ok);
+    if (length >= 128) CHECK(size_t(1 + info.extensionCount) <= length / 128);
   }
   auto oversized = good;
   oversized.resize(5 * kEdidBlockBytes);
@@ -202,7 +205,8 @@ static void testMalformedEdid()
       std::printf("EDID byte %zu = %#x returned %u, expected %u\n", offset, unsigned(value), unsigned(status), unsigned(expected));
       ++failures;
     }
-    CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
+    if (expected == Edid::Ok) CHECK(info.modeCount);
+    else CHECK(!info.modeCount && !info.manufacturer[0] && !info.extensionCount);
   };
   mutate(1, 0x00, Edid::BadHeader);
   mutate(19, 2, Edid::UnsupportedVersion);
@@ -237,10 +241,10 @@ static void testMalformedEdid()
     mutate(cta + 2, offset, Edid::BadExtension);
   mutate(cta + 2, 13, Edid::BadTiming); // offset inside the first DTD
   mutate(cta + 4, 0x3f, Edid::BadExtension); // DBC length crosses DTD boundary
-  mutate(cta + 8, 0, Edid::BadExtension); // nonzero bytes after padding
-  mutate(cta + 9, 0x80, Edid::BadExtension); // reserved SVD
+  mutate(cta + 8, 0, Edid::Ok); // nonzero bytes after padding
+  for (uint8_t reserved : {0, 128, 254, 255}) mutate(cta + 9, reserved, Edid::Ok);
   mutate(cta + 12 + 9, 0, Edid::BadTiming);
-  mutate(cta + 126, 1, Edid::BadExtension); // nonzero tail within a partial DTD
+  mutate(cta + 126, 1, Edid::Ok); // nonzero padding
 
   // Exercise checksum-valid corruptions as well as arbitrary bytes and lengths.
   uint32_t random = 0x6bbf29a1;
@@ -305,7 +309,7 @@ static void testHdmiVsdb()
     CHECK(parse(bad) == Edid::BadExtension && !info.hdmiVicBits && !info.modeCount);
     bad = cta;
     bad[5 + video + 2] = 5;
-    CHECK(parse(bad) == Edid::BadExtension);
+    CHECK(parse(bad) == Edid::Ok && info.hdmiVicBits == 14);
     bad = cta;
     bad[12] = 0x60; // interlaced latency without progressive latency
     CHECK(parse(bad) == Edid::BadExtension);
@@ -1169,7 +1173,7 @@ static void testCtaModesOnTrainedLink()
   cta[10] = 128;
   seal(cta.data());
   wire = wireEdid({base, cta, displayId});
-  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::BadExtension && !edid.modeCount);
+  CHECK(parseEdid(wire.data(), wire.size(), edid) == Edid::Ok && edid.modeCount && !edid.hasVic(128));
 }
 
 struct HotplugSink : Sink {
@@ -1322,7 +1326,7 @@ static void testHotplugErrors()
     HotplugSink sink({});
     sink.edid = wireEdid({baseBlock(k1080p60)});
     sink.edidReplies.assign(kDpEdidAuxAttempts, reply);
-    const unsigned attempts = reply == Aux::Defer || reply == Aux::Timeout ? kDpEdidAuxAttempts : 1;
+    const unsigned attempts = reply == Aux::IoError ? 1 : kDpEdidAuxAttempts;
     CHECK(port.hpd(sink, true, false, 4) == Hotplug::EdidAuxError);
     CHECK(sink.edidReads == attempts && sink.delays.size() == attempts - 1 && sink.reads == 1 &&
           !sink.starts && sink.teardowns == 1);
@@ -1333,6 +1337,8 @@ static void testHotplugErrors()
 
   HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
   sink.edid = wireEdid({baseBlock(k1080p60, kEdidMaxBlocks)});
+  sink.edid[0] = 1;
+  seal(sink.edid.data());
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::BadEdid);
   CHECK(sink.edidReads == 8 && sink.reads == 1);
   checkParked(port, sink);
@@ -1398,45 +1404,42 @@ static void testBranchHotplug()
   checkParked(port, sink);
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::NoSink && sink.countReads == 1);
 
-  sink.sinkCount = 0x81; // 65, not 1
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::UnsupportedTopology);
-  CHECK(sink.countReads == 2 && !sink.edidReads && !sink.starts && sink.teardowns == 2);
-  checkParked(port, sink);
-  sink.sinkCount = 1;
+  sink.sinkCount = 0x81; // 65 reported, still one SST stream
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.countReads == 3 && sink.starts == 1 && sink.edidReads == 8);
+  CHECK(sink.countReads == 2 && sink.starts == 1 && sink.edidReads == 8);
+  sink.sinkCount = 1;
 
   sink.irqVector = 0x22; // service requests do not change the host SST policy
   sink.irqStatus[2] = 0x81; // LINK_STATUS_UPDATED while the link is healthy
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
   CHECK(port.lastIrq().serviceVector == 0x22 && port.lastIrq().linkStatusUpdated);
-  CHECK(sink.starts == 1 && sink.teardowns == 2);
+  CHECK(sink.starts == 1 && sink.teardowns == 1);
   sink.irqStatus[2] = 0; // both lanes still equalized but alignment lost
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.starts == 2 && sink.teardowns == 3 && sink.countReads == 4);
+  CHECK(sink.starts == 2 && sink.teardowns == 2 && sink.countReads == 3);
 
   sink.irqStatus[2] = 0x41; // downstream changed even though count and link are stable
   sink.edid = wireEdid({baseBlock(k1440p60)});
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
   CHECK(port.lastIrq().downstreamChanged && port.lastIrq().linkHealthy);
-  CHECK(sink.starts == 3 && sink.teardowns == 4 && sink.countReads == 5);
+  CHECK(sink.starts == 3 && sink.teardowns == 3 && sink.countReads == 4);
   CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == 241500000);
 
   sink.sinkCount = 0;
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoSink);
-  CHECK(sink.starts == 3 && sink.teardowns == 5 && sink.countReads == 5 && sink.edidReads == 24);
+  CHECK(sink.starts == 3 && sink.teardowns == 4 && sink.countReads == 4 && sink.edidReads == 24);
   checkParked(port, sink);
-  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 5);
+  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 4);
 
   sink.countReply = Aux::ShortTransfer;
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::TrainFailed);
-  CHECK(sink.edidReads == 24 && sink.teardowns == 6);
+  CHECK(sink.edidReads == 24 && sink.teardowns == 5);
   checkParked(port, sink);
   sink.countReply = Aux::Ack;
   sink.sinkCount = 1;
   CHECK(port.hpd(sink, true, true, 2) == Hotplug::Active);
-  CHECK(sink.starts == 4 && sink.irqReads == 4 && sink.countReads == 7);
-  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == 7);
+  CHECK(sink.starts == 4 && sink.irqReads == 4 && sink.countReads == 6);
+  CHECK(port.hpd(sink, false, true, 0) == Hotplug::Disconnected && sink.teardowns == 6);
   checkParked(port, sink);
 }
 

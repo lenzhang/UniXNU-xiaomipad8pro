@@ -1074,7 +1074,7 @@ bool PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
     if (pinInfo(e.pin).usb3) ticket.usb3 = &piano_usbc_combo_lease;
   }
   const bool usb3WasChanging = ticket.usb3 && ticket.usb3->usb3Changing();
-  const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery);
+  const auto status = aux.trainingEvent(gArgs.train, e, ticket, fDiscovery, nowMs());
   fRouteRetryDue = 0;
   // PAN can precede the USB driver's publication of a usable 2+2 route.
   // Retry only route acquisition and only while the connector still agrees.

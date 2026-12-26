@@ -1,6 +1,16 @@
 PianoDp is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): USB-C DisplayPort Alt Mode (backlog B8), including D1/D2,
 the D3 register engine exercised on the host, and D6's shared part (DpFake.h, used by NativeGopDisplay).
 
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/dp/
+  DpOutput.h and DpHotplug.h -> DpAuxEngine.cpp (BSD-2-Clause-Patent portions). Use the existing
+  receiver retry window, bounded DDC block replay and positive SST count. DpHotplug.h and DpLinkTrain.h
+  here share those policies. DpEdid.h -> DpEdid.h (BSD-2-Clause-Patent portions), skip reserved VICs and
+  padding while retaining bounds on framed descriptors. Piano validates a private copy of complete blocks.
+  DpHotplug.h and DpEdid.h Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+  DpSource.h (GPL-2.0-only) is a behavior reference only. Local DpAuxEngine.{h,cpp} and PianoDp.cpp
+  use Piano's existing worker timer and generation witnesses for cancellable IRQ samples. No source copied
+  from DpSource.h. Keep local Linux drm_edid.c and msm DP references below. Host fixtures are local.
+
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoDpu/PianoDpu.cpp (sha256 af3789dff806aa010f68c38067f60fc6d27f7d930445bfd7434e4f204f76e7b3): the kext's shape (probe
     gate on the boot argument, a survey thread, the post-mortem stage word, MMIO pages mapped on demand and loaded with an explicit

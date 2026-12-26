@@ -105,12 +105,14 @@ constexpr unsigned kCrDone = 1, kEqDone = 7, kAlignDone = 1;
 constexpr unsigned kCrTriesPerSwing = 5, kEqTries = 5;
 
 template <typename Io>
-bool readReceiverCaps(Io &io, DpReceiverCaps &caps, DpAuxStatus &aux)
+bool readReceiverCaps(Io &io, DpReceiverCaps &caps, DpAuxStatus &aux, bool *zeroRevision = nullptr)
 {
   caps = {};
+  if (zeroRevision) *zeroRevision = false;
   uint8_t base[kDpReceiverCapBytes]{};
   aux = io.auxRead(kReceiverCaps, base, sizeof base);
   if (aux != DpAuxStatus::Ack) return false;
+  if (zeroRevision) *zeroRevision = !base[0];
   // The base revision can be older than the actual receiver revision.
   if (base[14] & 0x80) {
     uint8_t extended[kDpReceiverCapBytes]{};

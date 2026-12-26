@@ -75,6 +75,7 @@ Every directory with an `UPSTREAM` provenance file:
 |---|---|---|
 | `package/ARMPlatformStandIn/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`ARMPlatformStandIn.cpp` unchanged; the stand-in keys files are our own) |
 | `package/AppleKeyStoreState/` | BSD-2-Clause-Patent | UniXNU/AppleKeyStoreState `58e5461ed3b751e4c91426b72d8686419abe9550` |
+| package/PianoDp/DpAuxEngine.cpp and DpEdid.h | BSD-2-Clause-Patent portions | yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/dp/{DpHotplug,DpEdid,DpOutput}.h adapted. |
 | `package/NativeGopDisplay/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`DroidVMDisplay.cpp`) |
 | `package/NativeRamBlock/` | BSD-2-Clause-Patent | Droid-VM/UniXNU `2e61915` (`drivers/NativeRamBlock`) |
 | `package/NativeSoftGpu/` | GPL-2.0-or-later | Droid-VM/macOS-DroidVM `11ac316b789d81fc9f734e15645456f536c05141` (`DroidVMGpuKext.cpp`) |

@@ -320,7 +320,8 @@ struct StressSink {
 
   bool setPhy(uint32_t rate, unsigned lanes, unsigned swing, unsigned preemphasis)
   {
-    CHECK(probeReads == 1 && edidOffset == edid.size());
+    CHECK(probeReads == 1 && (edidOffset == edid.size() ||
+          (burstOffset && edidOffset == *burstOffset && edidOffset >= 128 && chunkReplies == 4)));
     if (pattern == Pattern::Disabled) {
       CHECK(attempts.size() < kFallback.size() && !swing && !preemphasis);
       CHECK(attempts.empty() || attempts.back().stops == 1);
@@ -411,12 +412,14 @@ void testEdidRetries()
         sink.burstOffset = chunk * 16;
         sink.burst = script;
         DpHotplug port;
-        const bool success = terminal == Aux::Ack;
+        const bool complete = terminal == Aux::Ack || prefix < 3;
+        const unsigned retries = terminal == Aux::Ack ? prefix : 3;
+        const bool success = complete || chunk >= 8;
         const auto expected = success ? Hotplug::Active : Hotplug::EdidAuxError;
         CHECK(port.hpd(sink, true, false, 4) == expected);
-        CHECK(sink.burstReplies == prefix + 1 && sink.retryDelays == prefix);
-        CHECK(sink.edidReads == (success ? chunks + prefix : chunk + prefix + 1));
-        CHECK(sink.edidOffset == (success ? edid.size() : *sink.burstOffset));
+        CHECK(sink.burstReplies == retries + 1 && sink.retryDelays == retries);
+        CHECK(sink.edidReads == (complete ? chunks + retries : chunk + retries + 1));
+        CHECK(sink.edidOffset == (complete ? edid.size() : *sink.burstOffset));
         CHECK(sink.streaming == success && sink.starts == unsigned(success));
         CHECK(sink.attempts.size() == unsigned(success) && sink.teardowns == unsigned(!success));
         CHECK((port.modes().count > 0) == success);

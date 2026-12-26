@@ -83,7 +83,7 @@ class DpAuxEngine {
   DpTrainResult train();
   // Service entry point. The gate precedes route acquisition and teardown.
   DpDiscoveryStatus trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
-                                   DpDiscovery &result);
+                                   DpDiscovery &result, uint64_t nowMs = 0);
   bool sendVideo(); // The caller has already configured stream timing and pixel clocks.
   bool pushIdle(const DpTrainingTicket *ticket = nullptr);
   bool quiesceVideo(); // DPU has acknowledged the external fetch halt.
@@ -112,7 +112,7 @@ class DpAuxEngine {
     uint8_t testRequest = 0;
     uint8_t response = 0;
     bool responseWritten = false, checksumWritten = false;
-    bool reprobe = false, retrain = false, retry = false;
+    bool reprobe = false, retrain = false, retry = false, trainForTest = false;
     const char *reason = "";
   };
   const unsigned level_;
@@ -137,6 +137,12 @@ class DpAuxEngine {
   bool edidLogged_ = false;
   uint32_t edidLoggedGeneration_ = 0;
   uint8_t edidChecksum_ = 0;
+  uint8_t display_[kEdidMaxBytes]{};
+  size_t displayLength_ = 0;
+  bool readDisplay(DpDiscovery &result);
+  bool settling_ = false, downstreamPending_ = false;
+  uint64_t settleStart_ = 0, nextSample_ = 0;
+  bool settleIrq(LinkIrqService &svc, DpDiscovery &result, uint64_t nowMs);
   DpVideoStateObs videoObs_{};
 
   const DpMmioOps &io() const { return combo_->ops_.mmio; }
@@ -154,7 +160,7 @@ class DpAuxEngine {
   DpAuxStatus native(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length);
   DpAuxStatus transfer(uint32_t address, const uint8_t *tx, uint8_t *rx, size_t length, uint32_t flags,
                        bool checkConnected = true);
-  DpAuxStatus readEdidBlock(unsigned block, uint8_t *bytes);
+  DpAuxStatus readEdidBlock(unsigned block, uint8_t *bytes, size_t &received);
   bool configureLink(DpLink link, DpDrive drive, const DpReceiverCaps &caps);
   bool setPattern(DpTrainingPattern pattern);
   bool stopMainlink();

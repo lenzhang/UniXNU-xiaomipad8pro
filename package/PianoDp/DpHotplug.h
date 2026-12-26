@@ -82,7 +82,7 @@ class DpHotplug {
     if (status_ != DpHotplugStatus::Disconnected && pinLanes_ == pinLanes) {
       if (!irq) return status_;
       if (status_ == DpHotplugStatus::Active && readIrq(io)) {
-        if (caps_.hasSinkCount() && lastIrq_.sinkCount != 1) {
+        if (caps_.hasSinkCount() && !lastIrq_.sinkCount) {
           disconnect(io);
           pinLanes_ = pinLanes;
           return status_ = branchStatus(lastIrq_.sinkCount);
@@ -111,7 +111,7 @@ class DpHotplug {
   static constexpr DpHotplugStatus branchStatus(unsigned sinks)
   {
     if (!sinks) return DpHotplugStatus::NoSink;
-    return sinks == 1 ? DpHotplugStatus::Active : DpHotplugStatus::UnsupportedTopology;
+    return DpHotplugStatus::Active;
   }
 
   template <typename Io>
@@ -154,19 +154,25 @@ class DpHotplug {
       for (unsigned attempt = 1;; ++attempt) {
         const DpAuxStatus reply = io.readEdid(offset, bytes + offset, kDpEdidAuxChunk);
         if (reply == DpAuxStatus::Ack) break;
-        if (attempt == kDpEdidAuxAttempts || (reply != DpAuxStatus::Defer && reply != DpAuxStatus::Timeout))
+        if (reply == DpAuxStatus::HpdLost || reply == DpAuxStatus::IoError)
           return DpHotplugStatus::EdidAuxError;
+        if (attempt == kDpEdidAuxAttempts) {
+          if (offset < kEdidBlockBytes) return DpHotplugStatus::EdidAuxError;
+          length = offset;
+          break;
+        }
         io.delayUs(kDpEdidAuxRetryDelayUs);
       }
       if (offset + kDpEdidAuxChunk == kEdidBlockBytes) {
-        if (!edid_detail::edidHeaderOk(bytes) || !edid_detail::edidChecksumOk(bytes) || bytes[126] >= kEdidMaxBlocks)
+        if (!edid_detail::edidHeaderOk(bytes) || !edid_detail::edidChecksumOk(bytes))
           return DpHotplugStatus::BadEdid;
         length = (size_t(bytes[126]) + 1) * kEdidBlockBytes;
+        if (length > sizeof bytes) length = sizeof bytes;
       }
     }
 
     EdidInfo edid;
-    if (parseEdid(bytes, length, edid) != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
+    if (parseEdidPrefix(bytes, length, edid) != EdidStatus::Ok) return DpHotplugStatus::BadEdid;
     const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 

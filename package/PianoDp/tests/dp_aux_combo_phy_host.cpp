@@ -95,6 +95,7 @@ struct Fake {
   uint32_t failRegisterValue = 0;
   unsigned claimAttempts = 0, claimCount = 0, unclaimCount = 0;
   unsigned reads = 0, resets = 0, dioAttempts = 0, failDioAt = 0;
+  bool zeroCaps = false;
   unsigned statusReads = 0, dropHpdAt = 0, capsDelays = 0, dropCapsAt = 0;
   size_t storesAtDrop = 0, requestsAtDrop = 0;
   DpTrainingHpd *trainingHpd = nullptr;
@@ -167,6 +168,7 @@ struct Fake {
   {
     us += interval;
     // The receiver-caps window: HPD (the route) is lost during the Nth wait between two caps reads.
+    if (interval == kSinkCapsRetryUs && zeroCaps) dpcd[0] = 0x14;
     if (interval == kSinkCapsRetryUs && ++capsDelays == dropCapsAt) {
       trainingHpd->observe(unplug);
       dropCapsAt = 0;
@@ -689,15 +691,16 @@ void testEdid()
 
   f.faults = {Fault::None, Fault::None, Fault::I2cDefer};
   CHECK(engine.readEdid(output.data(), output.size(), length) == DpEdidRead::Ok && output == f.edid && !f.ddcOpen);
-  for (Fault fault : {Fault::I2cNack, Fault::I2cDeferDone}) {
+  for (Fault fault : {Fault::I2cNack, Fault::I2cDeferDone, Fault::Short, Fault::Timeout}) {
     f.faults = {Fault::None, fault};
     const size_t start = f.requests.size();
-    CHECK(engine.readEdid(output.data(), output.size(), length) == DpEdidRead::AuxError && !length && !f.ddcOpen);
-    CHECK(f.requests.size() == start + 3 && !f.requests.back().mot()); // STOP recovery only.
+    CHECK(engine.readEdid(output.data(), output.size(), length) == DpEdidRead::Ok && output == f.edid && !f.ddcOpen);
+    CHECK(f.requests.size() == start + 3 + 38 && !f.requests[start + 2].mot());
   }
-  CHECK(engine.readEdid(output.data(), 128, length) == DpEdidRead::InvalidBuffer && !length);
+  CHECK(engine.readEdid(output.data(), 127, length) == DpEdidRead::InvalidBuffer && !length);
+  CHECK(engine.readEdid(output.data(), 128, length) == DpEdidRead::Ok && length == 128);
   f.edid[511] ^= 3;
-  CHECK(engine.readEdid(output.data(), output.size(), length) == DpEdidRead::InvalidEdid && !length);
+  CHECK(engine.readEdid(output.data(), output.size(), length) == DpEdidRead::Ok && length == 512 && output == f.edid);
   CHECK(engine.close());
 }
 
@@ -992,9 +995,15 @@ void testTrainingFailures()
     DpTrainingHpd hpd;
     const auto plug = event(4, false);
     DpDiscovery result;
-    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::EdidError);
-    CHECK(!result.edid.modeCount && f.links.empty() && f.statusReads == 0);
-    CHECK(bad == 3 ? result.edidParse == EdidStatus::BadExtension : result.edidRead == DpEdidRead::InvalidEdid);
+    const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
+    if (bad == 1 || bad == 3) {
+      CHECK(status == DpDiscoveryStatus::Trained && result.edid.modeCount == 1 && !result.edid.extensionCount);
+      CHECK(result.edidLength == 256 && std::equal(f.edid.begin(), f.edid.begin() + 256, result.edidRaw));
+      CHECK(engine.close());
+    } else {
+      CHECK(status == DpDiscoveryStatus::EdidError && result.edidRead == DpEdidRead::InvalidEdid);
+      CHECK(!result.edid.modeCount && f.links.empty() && f.statusReads == 0);
+    }
     checkUsbRestored(f, combo);
   }
   for (const auto fault : {Fault::Nack, Fault::Defer, Fault::None}) {
@@ -1096,6 +1105,20 @@ void testSinkCapsRetry()
     checkUsbRestored(f, combo);
   }
   {
+    Fake f;
+    prepareEdid(f, 1);
+    f.dpcd[0] = 0;
+    f.zeroCaps = true;
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    const auto plug = event(4, true);
+    DpDiscovery result;
+    CHECK(engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result) == DpDiscoveryStatus::Trained);
+    CHECK(result.capsRetries == 1 && f.capsDelays == 1 && result.caps.revision == 0x14);
+    CHECK(engine.close());
+  }
+  {
     // Caps the sink answered but that do not parse are not a wire failure: no retry, no wait.
     Fake f;
     prepareEdid(f, 1);
@@ -1181,9 +1204,9 @@ void testTrainingMailbox()
   DpDiscovery result;
   PortEvent work;
   uint32_t generation = 0;
-  const auto run = [&] {
+  const auto run = [&](uint64_t ms = 0) {
     CHECK(events.pending() && events.take(work, generation) && !events.pending());
-    return engine.trainingEvent(1, work, events.ticket(generation), result);
+    return engine.trainingEvent(1, work, events.ticket(generation), result, ms);
   };
 
   const auto four = event(3, false);
@@ -1217,7 +1240,11 @@ void testTrainingMailbox()
 
   f.dpcd[0x204] = 0; // Loss of alignment, with HPD still high.
   events.submit(irq);
-  CHECK(run() == DpDiscoveryStatus::Trained && f.claimCount == 3 && f.unclaimCount == 2);
+  CHECK(run() == DpDiscoveryStatus::Ignored && engine.irqRetryPending());
+  events.submit(irq);
+  CHECK(run(100) == DpDiscoveryStatus::Ignored && engine.irqRetryPending());
+  events.submit(irq);
+  CHECK(run(200) == DpDiscoveryStatus::Trained && f.claimCount == 3 && f.unclaimCount == 2);
   auto unplug = event(4, true, false);
   unplug.irq = true;
   events.submit(unplug);
@@ -1248,6 +1275,84 @@ void testTrainingPllDrop()
   checkUsbRestored(f, combo);
 }
 
+void testDockPrefix()
+{
+  Fake f;
+  prepareEdid(f, 4);
+  f.edid[126] = 255;
+  sealEdid(f.edid.data());
+  DpComboPhy combo(f.ops());
+  DpAuxEngine engine(2, combo);
+  CHECK(engine.hpd(event(3, true)));
+  std::array<uint8_t, 512> raw{};
+  size_t length;
+  EdidInfo info;
+  CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 512);
+  CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 3);
+  CHECK(raw == f.edid && edid_detail::edidChecksumOk(raw.data()));
+  f.edid[256] = 0x70; // bad DisplayID inner checksum after good CTA
+  sealEdid(f.edid.data() + 256);
+  CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 512);
+  CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 1);
+  CHECK(raw == f.edid && info.hasAudio());
+  // Four short reads after an ACKed first chunk in segment 1. Each attempt
+  // must send the segment and offset again and terminate the open transaction.
+  f.faults.assign(18, Fault::None);
+  for (unsigned i = 0; i < 4; ++i)
+    f.faults.insert(f.faults.end(), {Fault::None, Fault::None, Fault::None, Fault::Short, Fault::None});
+  const size_t first = f.requests.size();
+  CHECK(engine.readEdid(raw.data(), raw.size(), length) == DpEdidRead::Ok && length == 272);
+  CHECK(f.requests.size() == first + 38 && f.faults.empty() && !f.ddcOpen);
+  CHECK(parseEdidPrefix(raw.data(), length, info) == EdidStatus::Ok && info.extensionCount == 1);
+  CHECK(engine.close());
+}
+
+void testDockCancellation()
+{
+  for (unsigned cause : {0u, 1u, 2u, 3u}) {
+    Fake f;
+    prepareEdid(f, 2);
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    DpDiscovery result;
+    SleepGate sleep;
+    CHECK(sleep.beginWork());
+    auto plug = event(3, true);
+    DpTrainingTicket ticket{hpd, hpd.observe(plug)};
+    ticket.armSleep(sleep);
+    CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.sendVideo());
+    plug.irq = true;
+    f.dpcd[0x204] = 0;
+    CHECK(engine.trainingEvent(1, plug, ticket, result, 1) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.irqRetryPending());
+    if (cause == 3) {
+      f.dpcd[0x204] = 1;
+      CHECK(engine.trainingEvent(1, plug, ticket, result, 101) == DpDiscoveryStatus::Ignored);
+      CHECK(!engine.irqRetryPending() && f.claimCount == 1 && f.regs[kState] == 0x80);
+      f.dpcd[0x204] = 0x41;
+      f.edid[255] ^= 1; // temporarily unverifiable extension with identical base
+      for (unsigned ms = 200; ms <= 1700; ms += 100) {
+        CHECK(engine.trainingEvent(1, plug, ticket, result, ms) == DpDiscoveryStatus::Ignored);
+        CHECK(engine.trained() && f.claimCount == 1 && engine.irqRetryPending() == (ms < 1700));
+        f.dpcd[0x204] = 1;
+      }
+    } else {
+      const auto requests = f.requests.size();
+      if (!cause) CHECK(sleep.suspend());
+      else hpd.observe(event(3, cause == 1, cause == 2));
+      uint32_t generation;
+      CHECK(!engine.irqRetryPending() && engine.routeLost(generation));
+      CHECK(engine.trainingEvent(1, plug, ticket, result, 101) == DpDiscoveryStatus::Ignored);
+      CHECK(f.requests.size() == requests);
+    }
+    CHECK(engine.close() && !engine.irqRetryPending());
+    sleep.releaseWork();
+    checkUsbRestored(f, combo);
+  }
+}
+
 void testTrainingBranch()
 {
   Fake f;
@@ -1266,13 +1371,22 @@ void testTrainingBranch()
   checkUsbRestored(f, combo);
 
   plug.irq = true;
-  f.dpcd[0x200] = 1;
+  f.dpcd[0x200] = 0x81;
   CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Trained);
   f.dpcd[0x200] = 2;
   f.dpcd[0x202] = 0x77;
   f.dpcd[0x203] = 0x77;
   f.dpcd[0x204] = 1;
-  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::TopologyError);
+  CHECK(engine.trainingEvent(1, plug, ticket, result) == DpDiscoveryStatus::Ignored);
+  f.dpcd[0x200] = 0;
+  for (unsigned ms = 0; ms < 1500; ms += 100) {
+    CHECK(engine.trainingEvent(1, plug, ticket, result, ms) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.irqRetryPending() && engine.trained());
+    const size_t reads = f.requests.size();
+    CHECK(engine.trainingEvent(1, plug, ticket, result, ms + 99) == DpDiscoveryStatus::Ignored);
+    CHECK(f.requests.size() == reads);
+  }
+  CHECK(engine.trainingEvent(1, plug, ticket, result, 1500) == DpDiscoveryStatus::TopologyError);
   checkUsbRestored(f, combo);
 }
 
@@ -2090,7 +2204,7 @@ struct PortBench {
       ticket.armSleep(sleep);
       ticket.usb3 = pinInfo(event.pin).usb3 ? &lease : nullptr;
     }
-    const auto status = aux.trainingEvent(1, event, ticket, discovery);
+    const auto status = aux.trainingEvent(1, event, ticket, discovery, charging.now);
     if (!aux.active() && !display.session.generation()) sleep.releaseWork();
     return status;
   }
@@ -2143,6 +2257,8 @@ void directDp(unsigned pin, bool flip, unsigned panelHz)
   port.wire.dpcd[0x202] = port.wire.dpcd[0x203] = port.wire.dpcd[0x204] = 0;
   port.wire.trainingStatus.assign(5, {}); // Fail HBR2 clock recovery, then accept HBR at four lanes.
   port.wire.holdIdle = true;
+  CHECK(port.pan(irq) == DpDiscoveryStatus::Ignored && port.display.scanout.ownsLease());
+  port.charging.now += 200;
   CHECK(port.pan(irq) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
   CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.ownsLease());
   port.connect(297000000);
@@ -2955,7 +3071,7 @@ void testIrqService()
     Fake f;
     prepareEdid(f, 1);
     f.clearTestOnResponse = true;
-    f.testResponseNacks = 21;
+    f.testResponseNacks = 23;
     DpComboPhy combo(f.ops());
     DpAuxEngine engine(2, combo);
     DpTrainingHpd hpd;
@@ -2984,7 +3100,9 @@ void testIrqService()
     // A genuinely unhealthy sample still retrains while the test response is pending.
     healthy();
     f.dpcd[0x204] = 0;
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 0) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 100) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 200) == DpDiscoveryStatus::Trained);
     CHECK(f.claimCount == claims + 2);
     healthy();
     CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
@@ -3019,7 +3137,9 @@ void testIrqService()
     f.dpcd[0x203] = 0x77;
     f.dpcd[0x204] = 0x00; // both lanes equalized, interlane alignment lost
     const unsigned claims = f.claimCount;
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 0) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 100) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 200) == DpDiscoveryStatus::Trained);
     CHECK(f.claimCount == claims + 1 && f.unclaimCount == 1);
     CHECK(obs.containing("close+retrain (interlane alignment lost)") == 1);
     f.dpcd[0x202] = 0x77;
@@ -3031,10 +3151,10 @@ void testIrqService()
     checkUsbRestored(f, combo);
   }
   {
-    // Downstream change and sink count change: close + re-probe re-reads the EDID and re-plans/retrains.
+    // A verified identity change re-probes. A positive SST count alone does not.
     Fake f;
     prepareEdid(f, 1);
-    f.dpcd[5] = 1; // downstream DisplayPort port present; single-sink topology expected
+    f.dpcd[5] = 1; // downstream DisplayPort port present
     f.dpcd[7] = 0;
     f.dpcd[0x200] = 1;
     ObsCapture obs;
@@ -3062,15 +3182,24 @@ void testIrqService()
     const unsigned claims = f.claimCount;
     const size_t chunksBefore = edidChunks();
     f.dpcd[0x204] = 0x41; // DOWNSTREAM_PORT_STATUS_CHANGED with the link healthy
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
-    CHECK(f.claimCount == claims + 1 && edidChunks() == chunksBefore + 8);
+    f.edid[127] ^= 1;
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 0) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.irqRetryPending() && f.regs[kState] == 0x80 && f.claimCount == claims);
+    f.dpcd[0x204] = 1; // The dock cleared the change bit on read.
+    f.edid[127] ^= 1;
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 100) == DpDiscoveryStatus::Ignored);
+    CHECK(!engine.irqRetryPending() && f.claimCount == claims);
+    ++f.edid[12];
+    sealEdid(f.edid.data());
+    f.dpcd[0x204] = 0x41;
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 200) == DpDiscoveryStatus::Trained);
+    CHECK(f.claimCount == claims + 1 && edidChunks() == chunksBefore + 32);
     CHECK(obs.containing("close+reprobe (downstream changed)") == 1);
     f.dpcd[0x204] = 0x01;
-    f.dpcd[0x200] = 2; // sink count changed; the single-sink branch reports topology
+    f.dpcd[0x200] = 2; // Still SST.
     const unsigned claims2 = f.claimCount;
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::TopologyError);
-    CHECK(f.claimCount == claims2 + 1);
-    CHECK(obs.containing("close+reprobe (sink count changed)") == 1);
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(f.claimCount == claims2 && !engine.irqRetryPending());
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -3165,7 +3294,8 @@ void testObservationIrq()
     CHECK(linkStores() == linkStoresBefore && f.claimCount == claims);
     // Loss of interlane alignment takes today's existing retrain path; the line names it.
     f.dpcd[0x204] = 0x00;
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Trained);
+    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 200) == DpDiscoveryStatus::Trained);
     CHECK(f.claimCount == claims + 1);
     CHECK(obs.containing("action: close+retrain (interlane alignment lost)") == 1);
 
@@ -3194,7 +3324,7 @@ void testObservationIrq()
     CHECK(obs.containing("irq_hpd:") == 4);
     obs.ms = 1000;
     CHECK(engine.trainingEvent(1, irq, next, result) == DpDiscoveryStatus::Ignored);
-    CHECK(obs.containing("irq_hpd:") == 6 && obs.containing("1001 observation(s) suppressed") == 1);
+    CHECK(obs.containing("irq_hpd:") == 6 && obs.containing("1002 observation(s) suppressed") == 1);
     CHECK(engine.close());
     checkUsbRestored(f, combo);
   }
@@ -3227,7 +3357,7 @@ void testObservationIrq()
     CHECK(engine.trained() && f.regs[kState] == 0x80 && f.requests.size() == before + 1);
     const auto *failed = obs.find("irq_hpd: DPCD 0x200-0x207 read failed (aux Nack)");
     CHECK(failed && failed->find("action: retry") != std::string::npos);
-    CHECK(engine.trainingEvent(1, irq, ticket, result) == DpDiscoveryStatus::Ignored);
+    CHECK(engine.trainingEvent(1, irq, ticket, result, 100) == DpDiscoveryStatus::Ignored);
     CHECK(f.requests.size() == before + 2 && f.claimCount == claims && f.regs[kState] == 0x80);
     CHECK(!engine.irqRetryPending());
     CHECK(engine.close());
@@ -3253,6 +3383,8 @@ int main()
   testTrainingHpdDrop();
   testTrainingMailbox();
   testTrainingPllDrop();
+  testDockPrefix();
+  testDockCancellation();
   testTrainingBranch();
   testTrainingGate();
   testSinkPowerWake();

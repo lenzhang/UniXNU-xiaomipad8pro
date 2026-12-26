@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Adapted portions (DpEdid.h, see UPSTREAM)
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // EDID 1.4, CTA-861 and DisplayID timing model. No allocation or I/O.
 #pragma once
 #include <stddef.h>
@@ -224,7 +227,7 @@ constexpr uint8_t ctaVic(uint8_t svd)
 inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
 {
   const uint8_t vic = ctaVic(svd);
-  if (!vic) return EdidStatus::BadExtension;
+  if (!vic) return EdidStatus::Ok; // reserved SVD
   if (ctaSvdIsNative(svd)) info.nativeVicBits |= uint64_t{1} << (vic - 1);
   if (info.hasVic(vic)) return EdidStatus::Ok;
   info.vicBits[vic / 32] |= uint32_t{1} << (vic % 32);
@@ -254,7 +257,7 @@ inline EdidStatus parseHdmiVsdb(EdidInfo &info, const uint8_t *payload, size_t l
   constexpr uint8_t ctaVics[] = {95, 94, 93, 98};
   for (unsigned i = 0; i < vicLength; ++i) {
     const unsigned vic = payload[video + 2 + i];
-    if (vic < 1 || vic > sizeof ctaVics) return EdidStatus::BadExtension;
+    if (vic < 1 || vic > sizeof ctaVics) continue;
     info.hdmiVicBits |= uint8_t(1u << (vic - 1));
     const EdidStatus status = appendSvd(info, ctaVics[vic - 1]);
     if (status != EdidStatus::Ok) return status;
@@ -284,13 +287,16 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
     }
     offset += kDescriptorBytes;
   }
-  if (!allZero(block + offset, end - offset)) return EdidStatus::BadExtension;
+  // Ignore residue after complete DTDs or a zero descriptor. A nonzero
+  // first descriptor that runs into the checksum is actually truncated.
+  if (offset == start && end - offset < kDescriptorBytes && !allZero(block + offset, end - offset))
+    return EdidStatus::BadExtension;
 
   // Revisions 1 and 2 reserve the area before the DTDs. Revision 3 frames it as data blocks.
   if (revision < 3) return allZero(block + 4, start - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
   for (offset = 4; offset < start;) {
     const uint8_t header = block[offset++];
-    if (!header) return allZero(block + offset, start - offset) ? EdidStatus::Ok : EdidStatus::BadExtension;
+    if (!header) break; // end of data blocks, ignore padding
     const size_t length = header & 31;
     const unsigned tag = header >> 5;
     if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
@@ -305,10 +311,6 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
     } else if (tag == 3) {
       const EdidStatus status = parseHdmiVsdb(info, block + offset, length);
       if (status != EdidStatus::Ok) return status;
-    } else if (tag == 7 && block[offset] == 0x0e) {
-      // YCbCr 4:2:0-only SVDs are ineligible for the RGB8 mode list.
-      for (size_t i = 1; i < length; ++i)
-        if (!ctaVic(block[offset + i])) return EdidStatus::BadExtension;
     }
     offset += length;
   }
@@ -468,6 +470,29 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   if (!parsed.modeCount) return EdidStatus::BadTiming;
   info = parsed;
   return EdidStatus::Ok;
+}
+
+// The wire image stays intact for D3 and automated test replies. Never repair a
+// bad base checksum. A malformed extension (including a broken multi-section
+// DisplayID) can only discard itself and the suffix that depends on it.
+inline EdidStatus parseEdidPrefix(const uint8_t *raw, size_t received, EdidInfo &info)
+{
+  info = {};
+  if (!raw || received < kEdidBlockBytes) return EdidStatus::InvalidSize;
+  if (!edid_detail::edidHeaderOk(raw)) return EdidStatus::BadHeader;
+  if (!edid_detail::edidChecksumOk(raw)) return EdidStatus::BadChecksum;
+  size_t blocks = received / kEdidBlockBytes;
+  if (blocks > kEdidMaxBlocks) blocks = kEdidMaxBlocks;
+  if (blocks > size_t(raw[126]) + 1) blocks = size_t(raw[126]) + 1;
+  uint8_t copy[kEdidMaxBytes];
+  for (size_t i = 0; i < blocks * kEdidBlockBytes; ++i) copy[i] = raw[i];
+  for (;;) {
+    copy[126] = uint8_t(blocks - 1);
+    copy[127] = uint8_t(raw[127] + raw[126] - copy[126]);
+    const auto status = parseEdid(copy, blocks * kEdidBlockBytes, info);
+    if (status == EdidStatus::Ok || blocks == 1) return status;
+    --blocks;
+  }
 }
 
 // Preferred detailed timing first; then the other fitting timings by descending pixel clock (the largest video timing

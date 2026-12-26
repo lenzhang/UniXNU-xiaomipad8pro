@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Adapted portions (DpOutput.h, DpHotplug.h, see UPSTREAM)
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 #include "DpAuxEngine.h"
 #include "DpHotplug.h"
 
@@ -72,6 +75,7 @@ bool DpAuxEngine::hpd(const PortEvent &event)
 bool DpAuxEngine::close()
 {
   irqRetry_ = testTrainingIssued_ = false;
+  settling_ = downstreamPending_ = false;
   if (!owns_) return true;
   closing_ = true;
   if (drain_ && !drain_(drainContext_)) return false;
@@ -224,24 +228,28 @@ DpAuxStatus DpAuxEngine::auxWrite(uint32_t address, const uint8_t *bytes, size_t
   return native(address, bytes, nullptr, length);
 }
 
-DpAuxStatus DpAuxEngine::readEdidBlock(unsigned block, uint8_t *bytes)
+DpAuxStatus DpAuxEngine::readEdidBlock(unsigned block, uint8_t *bytes, size_t &received)
 {
   const uint8_t segment = uint8_t(block / 2), start = uint8_t((block % 2) * kEdidBlockBytes);
   constexpr uint32_t mot = kAuxI2c | kAuxNoSendStop;
   DpAuxStatus reply = DpAuxStatus::Ack;
   for (unsigned attempt = 1; attempt <= kAuxAttempts; ++attempt) {
+    received = 0;
     if (segment) reply = transfer(kDdcSegment, &segment, nullptr, 1, mot);
     if (reply == DpAuxStatus::Ack) reply = transfer(kDdcEdid, &start, nullptr, 1, mot);
     for (size_t off = 0; off < kEdidBlockBytes && reply == DpAuxStatus::Ack; off += kAuxMaxBytes) {
       const bool last = off + kAuxMaxBytes == kEdidBlockBytes;
       const uint32_t flags = kAuxI2c | (off ? kAuxNoSendAddr : 0) | (last ? 0 : kAuxNoSendStop);
       reply = transfer(kDdcEdid, nullptr, bytes + off, kAuxMaxBytes, flags);
+      if (reply == DpAuxStatus::Ack) received += kAuxMaxBytes;
     }
     if (reply == DpAuxStatus::Ack) return reply;
     // End a possibly held DDC transaction. Replay its segment and offset on
     // retry, since a timed-out read may have advanced the sink's pointer.
     if (reply != DpAuxStatus::HpdLost) transfer(kDdcEdid, &start, nullptr, 1, kAuxI2c);
-    if (attempt == kAuxAttempts || !retryAux(reply)) return reply;
+    if (!connected()) return DpAuxStatus::HpdLost;
+    if (attempt == kAuxAttempts ||
+        (!retryAux(reply) && reply != DpAuxStatus::Nack && reply != DpAuxStatus::ShortTransfer)) return reply;
     io().delay(kAuxRetryUs);
     reply = DpAuxStatus::Ack;
   }
@@ -256,16 +264,28 @@ DpEdidRead DpAuxEngine::readEdid(uint8_t *bytes, size_t capacity, size_t &length
   unsigned blocks = 1;
   for (unsigned block = 0; block < blocks; ++block) {
     uint8_t *data = bytes + block * kEdidBlockBytes;
-    if (readEdidBlock(block, data) != DpAuxStatus::Ack) return DpEdidRead::AuxError;
-    if (!edid_detail::edidChecksumOk(data)) return DpEdidRead::InvalidEdid;
+    size_t received;
+    const auto reply = readEdidBlock(block, data, received);
+    length += received;
+    if (reply != DpAuxStatus::Ack)
+      return block && connected() && reply != DpAuxStatus::HpdLost ? DpEdidRead::Ok : DpEdidRead::AuxError;
+    if (!edid_detail::edidChecksumOk(data)) return block ? DpEdidRead::Ok : DpEdidRead::InvalidEdid;
     if (!block) {
-      if (!edid_detail::edidHeaderOk(data) || data[126] >= kEdidMaxBlocks) return DpEdidRead::InvalidEdid;
+      if (!edid_detail::edidHeaderOk(data)) return DpEdidRead::InvalidEdid;
       blocks = unsigned(data[126]) + 1;
-      if (blocks * kEdidBlockBytes > capacity) return DpEdidRead::InvalidBuffer;
+      if (blocks > kEdidMaxBlocks) blocks = kEdidMaxBlocks;
+      if (blocks > capacity / kEdidBlockBytes) blocks = unsigned(capacity / kEdidBlockBytes);
     }
   }
-  length = blocks * kEdidBlockBytes;
   return DpEdidRead::Ok;
+}
+
+bool DpAuxEngine::readDisplay(DpDiscovery &result)
+{
+  result.edidRead = readEdid(result.edidRaw, sizeof result.edidRaw, result.edidLength);
+  if (result.edidRead != DpEdidRead::Ok) return false;
+  result.edidParse = parseEdidPrefix(result.edidRaw, result.edidLength, result.edid);
+  return result.edidParse == EdidStatus::Ok;
 }
 
 bool DpAuxEngine::configureLink(DpLink link, DpDrive drive, const DpReceiverCaps &caps)
@@ -491,9 +511,10 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
       result.training.auxStatus = DpAuxStatus::HpdLost;
       return DpDiscoveryStatus::HpdLost;
     }
-    if (dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus)) break;
+    bool zeroRevision;
+    if (dp_train_detail::readReceiverCaps(*this, result.caps, result.training.auxStatus, &zeroRevision)) break;
     const DpAuxStatus status = result.training.auxStatus;
-    const bool wire = status != DpAuxStatus::Ack && status != DpAuxStatus::HpdLost;
+    const bool wire = (status != DpAuxStatus::Ack || zeroRevision) && status != DpAuxStatus::HpdLost;
     if (result.capsRetries == kSinkCapsRetries || !wire || !connected()) {
       if (status != DpAuxStatus::Ack) result.training.status = DpTrainStatus::AuxError;
       if (!connected()) return DpDiscoveryStatus::HpdLost;
@@ -508,18 +529,23 @@ DpDiscoveryStatus DpAuxEngine::discover(const PortEvent &event, DpDiscovery &res
     uint8_t count = 0;
     result.training.auxStatus = auxRead(kDpSinkCount, &count, 1);
     if (result.training.auxStatus != DpAuxStatus::Ack ||
-        dpSinkCount(count, result.caps.revision) != 1) return DpDiscoveryStatus::TopologyError;
+        !dpSinkCount(count, result.caps.revision)) return DpDiscoveryStatus::TopologyError;
   }
 
-  uint8_t bytes[kEdidMaxBytes];
-  size_t length;
-  result.edidRead = readEdid(bytes, sizeof bytes, length);
-  if (result.edidRead != DpEdidRead::Ok) return DpDiscoveryStatus::EdidError;
-  result.edidParse = parseEdid(bytes, length, result.edid);
-  if (result.edidParse != EdidStatus::Ok) return DpDiscoveryStatus::EdidError;
-  for (size_t i = 0; i < length && i < sizeof result.edidRaw; ++i) result.edidRaw[i] = bytes[i];
-  result.edidLength = length;
-  edidChecksum_ = length ? bytes[length - 1] : 0; // last block's checksum byte, as msm_dp_panel_get_edid_checksum returns
+  const bool verified = readDisplay(result);
+  if (obs_.line) {
+    DpObsLine line;
+    addObsPrefix(line, DpObsContext{result.generation, sessionGeneration_}, "D3");
+    line.addf(" EDID received %u bytes, advertised %u blocks, verified %u", unsigned(result.edidLength),
+              result.edidLength >= kEdidBlockBytes ? 1u + result.edidRaw[126] : 0,
+              verified ? 1u + result.edid.extensionCount : 0);
+    obs_.emit(line.text);
+  }
+  if (!connected()) return DpDiscoveryStatus::HpdLost;
+  if (!verified) return DpDiscoveryStatus::EdidError;
+  displayLength_ = (1u + result.edid.extensionCount) * kEdidBlockBytes;
+  for (size_t i = 0; i < displayLength_; ++i) display_[i] = result.edidRaw[i];
+  edidChecksum_ = display_[displayLength_ - 1];
 
   // Lane 2 observation only (active only with an observer installed): every read is bounded and a failure is
   // logged and ignored, leaving the discovery outcome unchanged. The pre-training sample is the value read by the power-up
@@ -581,7 +607,7 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   o.parsed = o.readOk && parseDpHpdIrq(o.bytes, o.length, caps_.revision, link_.lanes, o.irq);
   out.retry = !o.parsed;
   if (!o.parsed) return;
-  bool trainForTest = false;
+  bool &trainForTest = out.trainForTest;
   if (o.irq.serviceVector & kDpAutomatedTestRequest) {
     out.retry = true;
     uint8_t request = 0;
@@ -608,10 +634,7 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   } else {
     testTrainingIssued_ = false;
   }
-  if (o.irq.downstreamChanged) {
-    out.reprobe = true;
-    out.reason = "downstream changed";
-  } else if (caps_.hasSinkCount() && o.irq.sinkCount != 1) {
+  if (caps_.hasSinkCount() && !o.irq.sinkCount) {
     out.reprobe = true;
     out.reason = "sink count changed";
   } else if (trainForTest) {
@@ -629,8 +652,53 @@ void DpAuxEngine::serviceLinkIrq(LinkIrqService &out)
   }
 }
 
+// One sample on the existing worker timer. Additional HPD pulses cannot
+// postpone the deadline. A physical route change always bypasses this path.
+bool DpAuxEngine::settleIrq(LinkIrqService &svc, DpDiscovery &result, uint64_t nowMs)
+{
+  const auto &sample = svc.sample;
+  const bool present = sample.parsed && (!caps_.hasSinkCount() || sample.irq.sinkCount);
+  downstreamPending_ |= sample.parsed && (!present || sample.irq.downstreamChanged);
+  if (svc.trainForTest) return false;
+  const uint64_t elapsed = settling_ ? nowMs - settleStart_ : 0;
+  if (present && sample.irq.linkHealthy) {
+    if (!downstreamPending_) {
+      settling_ = false;
+      return false;
+    }
+    // A dock can clear DOWNSTREAM_PORT_STATUS_CHANGED on read while
+    // DDC is still unavailable. Do not retire a locked stream on that evidence.
+    if (readDisplay(result)) {
+      const size_t used = (1u + result.edid.extensionCount) * kEdidBlockBytes;
+      const size_t common = used < displayLength_ ? used : displayLength_;
+      bool changed = used > displayLength_;
+      for (size_t i = 0; i < common; ++i) changed |= result.edidRaw[i] != display_[i];
+      if (changed || used == displayLength_) {
+        svc.reprobe = changed;
+        downstreamPending_ = settling_ = false;
+        if (changed) edidLogged_ = false;
+        return false;
+      }
+    }
+    if (elapsed >= 1500) {
+      downstreamPending_ = settling_ = false;
+      return false;
+    }
+  } else if (elapsed >= (present ? 200u : 1500u)) {
+    if (!sample.parsed) {
+      svc.reprobe = true;
+      svc.retry = false;
+    }
+    return false;
+  }
+  if (!settling_) settleStart_ = nowMs;
+  settling_ = true;
+  nextSample_ = nowMs + 100;
+  return true;
+}
+
 DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &event, const DpTrainingTicket &ticket,
-                                             DpDiscovery &result)
+                                             DpDiscovery &result, uint64_t nowMs)
 {
   if (!dpTrainingEnabled(level_, flag) || !combo_ || !event.valid || event.port != 0) return DpDiscoveryStatus::Ignored;
   static constexpr DpDiscovery empty{};
@@ -655,16 +723,24 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
   bool retryAfterTraining = false, testIssuedAfterTraining = false;
   // The worker thread is sleepable: the IRQ status/service AUX transactions run here, never in an interrupt callback.
   if (repeat && trained_ && !closing_) {
+    if (settling_ && nowMs < nextSample_ && connected()) {
+      ticket_ = nullptr;
+      return DpDiscoveryStatus::Ignored;
+    }
     LinkIrqService svc;
     serviceLinkIrq(svc);
     DpIrqObs &sample = svc.sample;
+    const bool waiting = connected() && settleIrq(svc, result, nowMs);
     const bool conn = connected();
-    irqRetry_ = conn && svc.retry;
-    if (conn && (!sample.parsed || (!svc.reprobe && !svc.retrain))) {
+    irqRetry_ = conn && (waiting || svc.retry);
+    if (conn && (waiting || (!svc.reprobe && !svc.retrain))) {
       if (irqEvent && obs_.line) {
         DpObsLine action;
         if (!sample.parsed)
           action.add("retry (link status unavailable)");
+        else if (waiting)
+          action.add(sample.irq.linkHealthy && downstreamPending_ ? "retry (downstream EDID unavailable)" :
+                                                                 "retry (settling link)");
         else if (svc.retry)
           action.add("retry (automated test response pending)");
         else if (svc.responseWritten)
@@ -682,9 +758,10 @@ DpDiscoveryStatus DpAuxEngine::trainingEvent(unsigned flag, const PortEvent &eve
     if (irqEvent && obs_.line) {
       DpObsLine action;
       if (!conn) action.add("close (route lost during IRQ service)");
-      else if (svc.reprobe && sample.irq.downstreamChanged) action.add("close+reprobe (downstream changed)");
-      else if (svc.reprobe && caps_.hasSinkCount() && sample.irq.sinkCount != 1)
+      else if (svc.reprobe && !sample.parsed) action.add("close+reprobe (status unavailable)");
+      else if (svc.reprobe && caps_.hasSinkCount() && !sample.irq.sinkCount)
         action.add("close+reprobe (sink count changed)");
+      else if (svc.reprobe) action.add("close+reprobe (downstream changed)");
       else if (svc.retrain) action.addf("close+retrain (%s)", svc.reason);
       if (svc.responseWritten)
         action.addf("; request 0x218 0x%02x answered 0x260 0x%02x", svc.testRequest, svc.response);
