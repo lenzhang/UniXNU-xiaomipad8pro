@@ -141,6 +141,9 @@ class Channel {
   uint64_t totalUs = 0;
   int32_t lastError = 0;
   uint8_t lastErrorMessage = 0;
+  uint32_t unanswered = 0;      // of the failures: no valid answer (kErr*), the rest are answers with an error status
+  int32_t failedStatus = 0;     // the last failure, and its message
+  uint8_t failedMessage = 0;
   uint64_t levelSetSpinUs = 0, levelSetSleeps = 0;
 
   bool ready() const { return io.read && io.write && io.ring && io.nowUs && io.pause; }
@@ -188,7 +191,12 @@ class Channel {
     ++messages;
     totalUs += us;
     if (us > maxUs) maxUs = uint32_t(us);
-    if (result != 0) ++failures;
+    if (result != 0) {
+      ++failures;
+      unanswered += transportFailure(result);
+      failedStatus = result;
+      failedMessage = message;
+    }
     lastError = transportFailure(result) ? result : 0;
     lastErrorMessage = lastError ? message : 0;
     return result;

@@ -206,6 +206,13 @@ class ScmiRetry {
 
   void observed() { uncertain_ = false; possibleLevel_ = 0; }
   bool uncertain() const { return uncertain_; }
+  unsigned fastest(unsigned current) const { return current > possibleLevel_ ? current : possibleLevel_; }   // it may have now
+  // A slower level went out where nobody answers.
+  void unconfirmed(unsigned before)
+  {
+    uncertain_ = true;
+    possibleLevel_ = fastest(before);
+  }
   void accepted() { consecutive_ = 0; observed(); }
   void rebase(uint64_t nowNs) { lastRefusalNs_ = nowNs; }
 
