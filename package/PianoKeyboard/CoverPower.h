@@ -97,7 +97,15 @@ class HallDebounce {
       if (level == accepted) reset(level);
       if (!pending_ || waitMs(now, 1)) return false;
     }
-    const bool changed = level != accepted && candidate_ == level;
+    // A changed level without a latch still needs a second observation.
+    // Confirm at a short deadline instead of another full guard interval.
+    if (level != accepted && candidate_ != level) {
+      pending_ = settled_ = true;
+      edgeMs_ = now;
+      candidate_ = level;
+      return false;
+    }
+    const bool changed = level != accepted;
     reset(level);
     return changed;
   }

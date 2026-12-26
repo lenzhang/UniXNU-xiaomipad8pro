@@ -1064,7 +1064,6 @@ void PianoKeyboard::hallRelay(void *self, wait_result_t)
       k->kickServe();
     }
   }
-  thread_terminate(current_thread());
 }
 
 void PianoKeyboard::armHallEdge()
@@ -1173,7 +1172,7 @@ void PianoKeyboard::lidNotify(bool closed)
   note("hall: %s sent to IOPMrootDomain", closed ? "kIOPMClamshellClosed" : "kIOPMClamshellOpened");
 }
 
-// The bring-up stopped (a failed step, piano-keyboard-stop): the hall sensor is still polled and logged.
+// Park only after the awake TLMM pins have been masked.
 void PianoKeyboard::waitForResume()
 {
   IOLockLock(fSleepLock);
@@ -1378,7 +1377,7 @@ void PianoKeyboard::armIrq()
   if (fIrqLive)
     note("serving: gpio97 interrupt on the TLMM summary (SPI %u, INTID %u): slot %u, INTR_CFG armed %08x masked %08x; waits end on the "
          "edge, else after at most %u ms", pianoirq::kSpiTlmmSummary, pianoirq::intid(pianoirq::kSpiTlmmSummary), fPin.slot, fPin.armed,
-         fPin.masked, fPoll.config().hallMs);
+         fPin.masked, PollPlan::kLostEdgeMs);
   else
     note("serving: gpio97 interrupt NOT used (%s): polled", why);
 }
@@ -1812,21 +1811,21 @@ bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
     ms = pianodark::backoffMs(ms, true, hallMs < pianodark::kKeyboardDetachedMs ? hallMs : pianodark::kKeyboardDetachedMs);
   }
   ms = fHallDebounce.waitMs(nowMs(), ms);
-  bool woke = false;
+  bool delivered = false, timedOut = false;
   if (ms && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {
-    const bool data = fIrqLive && fPin.live();
+    const bool data = fIrqLive && fPin.live() && fConsecutiveErrors < 50;
     const uint32_t seen = fPin.gen();
     if (hall) fHallPin.arm();
     if (data) fPin.arm();
-    if (data && (fPin.latched() || (fIrqWasLow && level(kIrq)))) woke = true;
-    if (!woke && !(hall && fHallPin.latched()) && !__atomic_load_n(&fKickPending, __ATOMIC_ACQUIRE)) {
+    const bool ready = data && (fPin.latched() || (fIrqWasLow && level(kIrq)));
+    if (!ready && !(hall && fHallPin.latched()) && !__atomic_load_n(&fKickPending, __ATOMIC_ACQUIRE)) {
       if (data) {
-        pianoirq::waitFor(&fPin.s->gen[fPin.slot], seen, ms, true, false, &fPollWake.gen, control);
+        timedOut = !pianoirq::waitFor(&fPin.s->gen[fPin.slot], seen, ms, true, false, &fPollWake.gen, control);
       } else fPollWake.wait(control, ms, false);
     }
     if (data) {
       fPin.mask();
-      woke |= fPin.gen() != seen;
+      delivered = fPin.gen() != seen;
     }
     if (hall) fHallPin.mask();
   }
@@ -1834,7 +1833,9 @@ bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
   const bool edge = rd32(pinVa(kIrq) + kIntrStatus) & 1;
   if (edge) fPin.clear();
   if (fIrqLive && ms) {
-    switch (waitEnd(woke || kicked, edge, kicked)) {
+    // An edge found before the wait is serviced, but proves neither
+    // delivery nor a miss. Only a hardware generation proves an IRQ.
+    switch (waitEnd(delivered || (!timedOut && kicked), edge && (delivered || timedOut), kicked)) {
     case WaitEnd::irq:
       ++fIrqWakes;
       fMiss.delivered();
@@ -1860,6 +1861,7 @@ void PianoKeyboard::serve()
 {
   fStartMs = nowMs();
   fLastReadMs = fStartMs;
+  fReadAgain = level(kIrq);  // a frame can predate our first arm
   uint64_t nextDescribe = 15000;
   if (fHallPin.live()) {
     fHallSeen = fHallPin.gen();
@@ -1904,7 +1906,9 @@ void PianoKeyboard::serve()
     const bool levelDue = !edge && !fReadAgain && high && fIrqWasLow;
     fIrqWasLow = !high;
     if (levelDue) ++fLevelReads;
-    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= (fEdgeSeen || fIrqLive ? fPoll.readEveryMs(before) : 100u);
+    const bool recovering = fConsecutiveErrors >= 50;
+    const bool due = recovering ? now - fLastReadMs >= 1000 :
+        edge || levelDue || fReadAgain || now - fLastReadMs >= (fEdgeSeen || fIrqLive ? fPoll.readEveryMs(before) : 100u);
     unsigned burst = 0;
     if (due && !fCover.running()) {   // blanked: the MCU sleeps, nothing is read (an edge is dropped)
       fReadAgain = false;
@@ -2198,7 +2202,7 @@ void PianoKeyboard::describe(uint64_t seconds)
   // Two lines: the console cuts a line near 255 characters (attend4's alive line lost its reports-to-macOS field).
   note("alive at %llu s: %s, %u reads (%u frames, %u empty, %u errors, %u bad, %u checksum mismatches), %u edges%s, %u level reads, "
        "irq high in %u of %u polls; irq %u status %u; hall %s; poll %s", seconds, fAttached ? "attached" : "no cover", fReads, fFrames,
-       fEmpty, fReadErrors, fBadFrames, fSumBad, fEdges, fEdgeSeen ? "" : " (none yet: polled every 100 ms)", fLevelReads, fIrqHigh,
+       fEmpty, fReadErrors, fBadFrames, fSumBad, fEdges, fEdgeSeen ? "" : " (none yet)", fLevelReads, fIrqHigh,
        fPolls, level(kIrq), level(kStatus), fHall < 0 ? "not read" : fHall ? "open" : "closed",
        pollModeName(fPoll.mode(nowMs(), fAttached, fHall == 0 || !fCover.running())));
   note("alive at %llu s: keys %u (%u rollovers), consumer %u, touch %u (gestures %u, taps %u, vetoed %u, swipes %u/%u), mouse %u, "
