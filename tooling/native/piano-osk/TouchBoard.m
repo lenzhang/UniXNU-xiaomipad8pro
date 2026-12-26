@@ -335,6 +335,7 @@ static Paint ink(Cap look, BOOL dark) {
 }
 
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
+    if (self.deaf) return;
     const NSSize size = self.bounds.size;
     const unsigned key = touch_hit((float)p.x, (float)p.y, (float)size.width, (float)size.height);
     [self lift:finger at:time];

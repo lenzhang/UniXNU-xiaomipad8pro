@@ -48,7 +48,9 @@ Control, Alternate Control Methods). That watcher's marks and settings (`osk...`
 start; its round button and the setup script are gone. To do without the keyboard, switch the task off
 ([startup-jobs.md](startup-jobs.md), "Switching a task off").
 
-**Sleep.** Neither program holds a power assertion. Keys that are down are released before sleep, a lock and a change of session.
+**Sleep.** Neither program holds a power assertion. The keyboard's window stands above the lock screen, so before a
+lock, sleep and a change of session it goes at once, without its slide: keys that are down are released and no further touch counts.
+After the unlock it is there again where it was.
 
 **Look and test.** `piano-osk --probe` prints what it sees and would do; `PianoTouchKeyboard --layout` prints where the keys of the
 running keyboard are; `log show --predicate 'subsystem == "com.unixnu.piano" AND category == "osk"'` has every switch with its cause.

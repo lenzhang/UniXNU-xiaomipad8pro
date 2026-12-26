@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The on-screen keyboard's host tests: the rules and the keys (plain C), the daemon against stand-ins, the same with one fault put in
-# at a time, the keyboard's layout and look, and the built programs. PICTURES=FOLDER keeps the pictures of the look. Nothing here reads or changes this Mac's settings, input sources or keyboards.
+# at a time, the keyboard's layout, look and window, and the built programs. PICTURES=FOLDER keeps the pictures of the look. Nothing here reads or changes this Mac's settings, input sources or keyboards.
 set -euo pipefail
 cd "$(dirname "$0")"
 out=$(mktemp -d)
@@ -41,9 +41,11 @@ fi
 find_fault() {
   local dir=$out/fault.$5
   mkdir "$dir"
-  cp ../piano-osk.m ../OskPolicy.h ../TouchHands.h ../TouchKeys.h "$dir"
+  cp ../*.[hm] "$dir"
   FROM=$3 TO=$4 perl -0pi -e 'BEGIN { ($f, $t) = @ENV{"FROM", "TO"} } $n = s/\Q$f\E/$t/; END { exit !$n }' "$dir/$2" || { echo "FAIL: $1: nothing to change" >&2; exit 1; }
   if [ "$2" = TouchHands.h ] || [ "$2" = TouchKeys.h ]; then xcrun clang++ -std=c++17 -w -O1 -I "$dir" -DHANDS="\"$dir/TouchHands.h\"" touch_keys.cpp -o "$dir/faulty"
+  elif [[ $2 = Touch*.m ]]; then xcrun clang -O1 -w -fobjc-arc -DTOUCH_KEYBOARD_ID='"none"' -DTOUCH_KEYBOARD_PRODUCT='"none"' -DPROGRAM="\"$dir/TouchKeyboard.m\"" \
+    touch_keyboard.m "$dir/TouchBoard.m" -framework AppKit -framework Carbon -framework InputMethodKit -framework IOKit -framework QuartzCore -o "$dir/faulty"
   else daemon "$dir" "$dir/faulty" -w; fi
   if "$dir/faulty" > /dev/null 2> "$dir/found"; then echo "FAIL: not found: $1" >&2; exit 1; fi
   echo "  found: $1 ($(tail -1 "$dir/found" | cut -c1-110))"
@@ -84,6 +86,10 @@ fault 'the space before the trackpad stays in the text' TouchHands.h 'if (!touch
 fault 'the letter stays beside its accented form' TouchHands.h '{{kTouchDelete, 0}}' '{{kTouchSpace, 0}}'
 fault 'the shift of the letter falls on the dead key' TouchKeys.h 's->now.modifiers = strokes[i].modifiers, out' 's->now.modifiers |= strokes[i].modifiers, out'
 fault 'a key smaller than a finger' TouchKeys.h '4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 5,' '4, 6, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 3,'
+fault 'touches taken while the lock screen comes' TouchKeyboard.m 'keys.deaf = YES;' ''
+fault 'the keyboard slides away over the lock screen' TouchKeyboard.m 'keys.deaf = YES;
+    [self takeAway];' 'keys.deaf = YES; [self letGo]; [self settleAfter:0];'
+fault 'up on waking, before the word of the lock' TouchKeyboard.m 'why != TOUCH_LOCKED && screenIsLocked()' 'false'
 finish
 echo "$count of $count found"
 

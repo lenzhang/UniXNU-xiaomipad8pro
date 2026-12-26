@@ -8,12 +8,15 @@
 extern "C" {
 #endif
 
+// Why the screen is not this desktop's: no input method runs there, and the keyboard's window would stand above it.
+enum TouchAway { TOUCH_LOCKED = 1, TOUCH_ASLEEP = 2, TOUCH_OTHER_SESSION = 4 };
+
 enum TouchChoice { TOUCH_NO_CHOICE, TOUCH_RAISE, TOUCH_LOWER };
 
 typedef struct {
     const void *client;       // the text client in the focus, NULL without one
     bool takesText;           // it does
-    bool locked;              // the screen is: no input method runs there
+    unsigned away;            // of enum TouchAway, more than one at a time
     enum TouchChoice choice;  // the user's, by the menu bar or the hide key, until the focus changes
 } TouchFocus;
 
@@ -40,7 +43,7 @@ static inline bool touch_leave(TouchFocus *f, const void *client) {
 }
 
 static inline bool touch_is_up(const TouchFocus *f) {
-    return !f->locked && (f->choice == TOUCH_NO_CHOICE ? f->takesText : f->choice == TOUCH_RAISE);
+    return !f->away && (f->choice == TOUCH_NO_CHOICE ? f->takesText : f->choice == TOUCH_RAISE);
 }
 
 #ifdef __cplusplus

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // TouchKeyboard.m with fingers on it. Stand-ins take the place of the HID device, the menu bar, the input method server and the
-// watch on other applications' touches; its window is made and never shown. So nothing here types, shows or listens on this Mac.
+// watch on other applications' touches; its window is made and never shown, the test only notes that it would be. So nothing here types, shows or listens on this Mac.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <InputMethodKit/InputMethodKit.h>
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
+#import <objc/runtime.h>
 #undef assert
 #define assert(e) ((e) ? (void)0 : (fprintf(stderr, "touch_keyboard.m:%d: %s\n", __LINE__, #e), exit(1)))
 
@@ -36,13 +37,19 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 @implementation NoServer
 - (instancetype)initWithName:(NSString *)name bundleIdentifier:(NSString *)identifier { (void)name, (void)identifier; return [self init]; }
 @end
+static BOOL hostLocked;
+static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(hostLocked)}); }
+#define CGSessionCopyCurrentDictionary copySession
 #define NSStatusBar NoBar
 #define IMKServer NoServer
 #define addBackgroundTouchMonitorWithHandler noMonitorWithHandler
 #define main keyboardMain
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type"  // its main is one no more
-#import "../TouchKeyboard.m"
+#ifndef PROGRAM
+#define PROGRAM "../TouchKeyboard.m"
+#endif
+#import PROGRAM
 #pragma clang diagnostic pop
 #undef main
 
@@ -50,17 +57,33 @@ static IOReturn takeReport(const uint8_t *report, CFIndex length) {
 + (id)noMonitorWithHandler:(void (^)(void))handler { (void)handler; return nil; }
 @end
 
+static BOOL onScreen;
+@interface NotedPanel : NSPanel
+@end
+@implementation NotedPanel
+- (void)orderFrontRegardless { onScreen = YES; }
+- (void)orderOut:(id)sender { (void)sender; onScreen = NO; }
+- (void)setFrame:(NSRect)frame display:(BOOL)display { (void)display; [super setFrame:frame display:NO]; }
+@end
+
+@interface TouchBoard (Test)
+- (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time;
+- (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time;
+@end
+
 @interface Keyboard (Test)
 - (void)useLayout:(NSData *)now composes:(BOOL)does;
 - (TouchHands *)handsNow;
 - (NSArray<NSString *> *)formsNow;
 - (NSPanel *)window;
+- (TouchBoard *)board;
 @end
 @implementation Keyboard (Test)
 - (void)useLayout:(NSData *)now composes:(BOOL)does { layout = now, composes = does, strokes = nil; [self relabel]; }
 - (TouchHands *)handsNow { return &hands; }
 - (NSArray<NSString *> *)formsNow { return forms; }
 - (NSPanel *)window { return panel; }
+- (TouchBoard *)board { return keys; }
 @end
 
 static unsigned keyOf(unsigned usage) {
@@ -89,6 +112,64 @@ static NSString *typed(NSData *layout) {
     }
     [sent removeAllObjects];
     return text;
+}
+
+// A finger on the window, where the key is.
+static void touch(Keyboard *k, NSString *finger, unsigned key) {
+    const NSSize size = k.board.bounds.size;
+    const TouchRect r = touch_rect(key, (float)size.width, (float)size.height);
+    [k.board press:finger point:NSMakePoint(r.x + r.w / 2, r.y + r.h / 2) at:20];
+}
+static BOOL idle(Keyboard *k) { return !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)); }
+static BOOL slides(Keyboard *k) { return [k.board.superview.layer animationForKey:@"slide"] != nil; }
+
+// A lock, sleep and another session, each while the window slides and a finger is on a key.
+static void testAway(Keyboard *k, NSData *abc) {
+    const unsigned a = keyOf(0x04), b = keyOf(0x05);
+    NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
+    void (^const tell)(NSNotificationName) = ^(NSNotificationName name) { [workspace postNotificationName:name object:NSWorkspace.sharedWorkspace]; };
+    void (^const go[])(void) = {^{ [k lock]; }, ^{ tell(NSWorkspaceWillSleepNotification); }, ^{ tell(NSWorkspaceSessionDidResignActiveNotification); }};
+    void (^const back[])(void) = {^{ [k unlock]; }, ^{ tell(NSWorkspaceDidWakeNotification); }, ^{ tell(NSWorkspaceSessionDidBecomeActiveNotification); }};
+    object_setClass(k.window, NotedPanel.class);
+    [k toggle];
+    for (int way = 0; way < 3; ++way) {
+        for (int down = 0; down < 2; ++down) {
+            assert(onScreen && slides(k));
+            pass(0.05);
+            touch(k, @"one", a);
+            assert([typed(abc) isEqual:@"a"]);
+            if (down) [k toggle], assert(onScreen);  // on its way down it is still there
+            go[way]();
+            assert(idle(k) && ![typed(abc) length]);  // the key is up
+            touch(k, @"two", b), [k.board lift:@"two" at:20.05], [k.board lift:@"one" at:20.1];
+            assert(!sent.count);
+            assert(!onScreen && !slides(k));
+            pass(kSlide + 0.1);
+            assert(!sent.count && !onScreen);
+            touch(k, @"three", b);
+            back[way]();
+            [k.board lift:@"three" at:20.2];
+            assert(!sent.count && onScreen == !down);  // the user's own choice stays
+            if (down) [k toggle];
+        }
+    }
+    // Asleep, locked and awake again, the word of the lock before the waking or after it: up with the unlock.
+    for (int late = 0; late < 2; ++late) {
+        assert(onScreen);
+        go[1]();
+        if (!late) go[0]();
+        hostLocked = late;
+        back[1]();
+        assert(!onScreen);
+        touch(k, @"one", a), [k.board lift:@"one" at:21];
+        assert(!sent.count);
+        if (late) go[0]();
+        hostLocked = NO;
+        back[0]();
+        assert(onScreen);
+    }
+    touch(k, @"one", a), [k.board lift:@"one" at:22];
+    assert([typed(abc) isEqual:@"a"]);
 }
 
 int main(void) {
@@ -143,6 +224,7 @@ int main(void) {
         assert([typed(abc) isEqual:@"e"] && !k.formsNow && !memcmp(&k.handsNow->state.now, &(TouchReport){0}, sizeof(TouchReport)));
         [k lift:e at:11];
         assert(!sent.count && !k.window.visible);
+        testAway(k, abc);
         puts("touch keyboard PASS");
     }
     return 0;

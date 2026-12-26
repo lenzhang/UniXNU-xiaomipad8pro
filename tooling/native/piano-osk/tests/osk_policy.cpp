@@ -120,9 +120,13 @@ static void testFocus() {
     assert(touch_is_up(&f));
 
     // Never on the lock screen; after it as before.
-    f.locked = true;
+    f.away = TOUCH_LOCKED;
     assert(!touch_is_up(&f));
-    f.locked = false;
+    // Asleep too, and awake again: still locked.
+    f.away |= TOUCH_ASLEEP;
+    f.away &= ~unsigned(TOUCH_ASLEEP);
+    assert(!touch_is_up(&f));
+    f.away = 0;
     assert(touch_is_up(&f));
 }
 

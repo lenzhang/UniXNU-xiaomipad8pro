@@ -22,6 +22,11 @@ static const NSTimeInterval kSlide = 0.25;
 // A finger that stays this long holds the key. A letter's own repeat, which would open the system's list of accents, has to be later.
 static NSTimeInterval holdDelay(void) { return MAX(0.15, MIN(0.4, 0.8 * NSEvent.keyRepeatDelay)); }
 
+static BOOL screenIsLocked(void) {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [session[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
 @interface NSEvent (PianoTouchKeyboard)
 // Tells when a finger comes down in another process.
 + (id)addBackgroundTouchMonitorWithHandler:(void (^)(void))handler;
@@ -88,11 +93,14 @@ static Keyboard *keyboard;
     // piano-osk ends this process beside a physical keyboard: no key stays down in the applications.
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(letGo) name:NSApplicationWillTerminateNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
-    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
-    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(sleep) name:NSWorkspaceWillSleepNotification object:nil];
+    [workspace addObserver:self selector:@selector(wake) name:NSWorkspaceDidWakeNotification object:nil];
+    [workspace addObserver:self selector:@selector(resign) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    [workspace addObserver:self selector:@selector(resume) name:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
     [self listen:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged with:@selector(sourceChanged)];
     [self listen:@"com.apple.screenIsLocked" with:@selector(lock)];
     [self listen:@"com.apple.screenIsUnlocked" with:@selector(unlock)];
+    if (screenIsLocked()) [self lock];
     [self sourceChanged];
     elsewhere = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
     server = [[IMKServer alloc] initWithName:@TOUCH_KEYBOARD_ID "_Connection" bundleIdentifier:@TOUCH_KEYBOARD_ID];
@@ -273,15 +281,33 @@ static Keyboard *keyboard;
     [self settleAfter:0];
 }
 
-- (void)lock {
-    focus.locked = true;
-    [self letGo];
+// The window stands above the lock screen: it goes at once and not with a slide, and takes no touch from here on.
+- (void)leaveDesktop:(enum TouchAway)why {
+    focus.away |= why;
+    keys.deaf = YES;
+    [self takeAway];
+}
+
+- (void)returnToDesktop:(enum TouchAway)why {
+    focus.away &= ~(unsigned)why;
+    // The screen may have locked meanwhile, and the word of that come after this one.
+    if (why != TOUCH_LOCKED && screenIsLocked()) focus.away |= TOUCH_LOCKED;
+    keys.deaf = focus.away != 0;
     [self settleAfter:0];
 }
 
-- (void)unlock {
-    focus.locked = false;
-    [self settleAfter:0];
+- (void)lock { [self leaveDesktop:TOUCH_LOCKED]; }
+- (void)unlock { [self returnToDesktop:TOUCH_LOCKED]; }
+- (void)sleep { [self leaveDesktop:TOUCH_ASLEEP]; }
+- (void)wake { [self returnToDesktop:TOUCH_ASLEEP]; }
+- (void)resign { [self leaveDesktop:TOUCH_OTHER_SESSION]; }
+- (void)resume { [self returnToDesktop:TOUCH_OTHER_SESSION]; }
+
+- (void)takeAway {
+    shown = NO;
+    [panel orderOut:nil];
+    [keys.superview.layer removeAnimationForKey:@"slide"];
+    [self letGo];
 }
 
 - (void)screenChanged {
@@ -326,9 +352,7 @@ static Keyboard *keyboard;
     (void)finished;
     // Only the slide down stays when it is over.
     if (slide.removedOnCompletion || shown) return;
-    [panel orderOut:nil];
-    [keys.superview.layer removeAnimationForKey:@"slide"];
-    [self letGo];
+    [self takeAway];
 }
 @end
 

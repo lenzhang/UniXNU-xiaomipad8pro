@@ -12,6 +12,7 @@
 
 @interface TouchBoard : NSView
 @property (weak) id<TouchBoardKeys> hands;
+@property BOOL deaf;  // no finger that comes down is taken
 // UPPER: a second legend above the first, empty for none.
 - (void)showLegends:(NSArray<NSString *> *)legends upper:(NSArray<NSString *> *)upper;
 - (void)showHands:(const TouchHands *)hands capsLock:(BOOL)capsLock;
