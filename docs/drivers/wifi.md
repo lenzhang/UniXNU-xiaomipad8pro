@@ -2815,15 +2815,40 @@ polled mode and no switch; `piano-wifi-msi`, `piano-wifi-msix` and `piano-wifi-p
   for room). A port message, a queued frame, a sysctl write, a country change, an AWDL request
   (`PianoWifiAwdlControl.h`), dark mode and system sleep and wake kick the thread. While
   AWDL is up its own schedule caps the sleep at 4 ms.
-- **The safety net.** A sleep of 5 ms or more that ends with entries in a ring although no interrupt came counts as `lost`. The
-  sleeps then last 10 ms until an interrupt arrives again, and three in a row are logged (`PianoWifiMsixV1 lost`). The sleeps are
-  also 10 ms while the line is not live (attach refused, or the storm guard: more than 2000
-  interrupts in 100 ms that were empty or carried a vector nobody owns). The next level 4 turns the line on again.
+- **The safety net.** The clock can end a sleep in the moment between an entry and its interrupt (up to 1 ms). So when a sleep of
+  5 ms or more ends that way with entries in a ring, the thread waits up to 5 ms more. An interrupt in that time counts as `late`,
+  which is normal; none counts as `lost`, and the receiver's status and mask and the join's step are kept (`last lost:`). Status
+  bits with mask 0 then mean a message that arrived and was not delivered, status 0 one that never arrived. After a lost one a
+  sleep and its second look together last 10 ms until an interrupt arrives again, and three in a row are logged
+  (`PianoWifiMsixV1 lost`). The sleeps are also 10 ms while the line is not live (attach refused, or the storm guard: more than
+  2000 interrupts in 100 ms that were empty or carried a vector nobody owns). The next level 4 turns the line on again.
+- **What `lost=0` does not say.** In the host model one interrupt in 1000 was dropped for 1000 minutes: 1805 losses, 5 of them
+  counted. The next interrupt comes about 33 ms later at rest and hides the rest. `lost=0` means that no loss held an entry until
+  the clock ended a sleep, not that none happened.
 - **Power.** `irqClose` turns the line off at the distributor and masks and closes the receiver before the radio's pins or the
   controller's power go; `irqOpen` opens both again at the next level 4. The handler reads no register of a closed receiver.
-- **The counters.** `machdep.piano_wifi_msix_state`: `turns` (the loops' passes), `wakes`, `irqs`, `lost`, then the interrupts by
-  user, the line, the receiver and the capability. The `PianoWifiMsixV1 idle:` line gives the wake-ups per 60 s window
-  (`piano-wake-log`).
+- **The counters.** `machdep.piano_wifi_msix_state`: `turns` (the loops' passes), `wakes`, `clock` (the wakes only the clock
+  brought), `scans`, `irqs`, `lost`, `late`, then the interrupts by user, the line, the receiver, the capability and the last lost
+  interrupt. `turns` is not a measure of rest: nearly every copy-engine message costs a second turn without a sleep between. The
+  `PianoWifiMsixV1 idle:` line gives the wake-ups per 60 s window (`piano-wake-log`).
+- **What the chip sent.** `machdep.piano_wifi_events` (`WifiTally.h`): the copy engine's messages by pipe (1 the data interface in,
+  2 the firmware's events in, 0, 3 and 4 ours out) and the firmware's events by identifier, since the last association. 32 kinds
+  fit; `more` counts the events of any further kind. Two reads and their difference say what woke the thread between them.
+- **The firmware's diagnostics log.** In the scans of a cold boot 330 of 479 firmware events were its diagnostics log (`0x1d011`),
+  which this driver drops. Once for each start of the firmware, after its ready event, level 6 asks it off: `WMI_DBGLOG_CFG`
+  (`0x1d003`) with the level of every module at error, then with an empty module bitmap (ath11k's form). **Whether this firmware
+  obeys is not proven**: the command has no answer and ath12k never sends it. The event table shows it. A refusal by the transport
+  or no effect changes nothing else.
+- **Measured (one tablet, one night, the same access point, 2026-12-25, before the two items above).** At rest the thread woke
+  1893 times a minute (25 minutes, 1353 to 2492), the installed driver's 2697 times (11 minutes, 2358 to 3177): 30 % less. The
+  chip interrupted as often under both, 1753 and 1752 times a minute; what is gone is the 50 ms slice (774 clock wakes a minute,
+  now 6). A quiet chip is not to be had while associated there: the data path alone interrupts 571 to 672 times a minute, about
+  once for each beacon's batch of group frames, and a scan every 120 s adds some 430 to 550. The three `lost` of that night were
+  counted by the old judge, which took a late interrupt for a lost one: in the model 20 times in 1000 minutes without any loss.
+  The ages of those three entries were not recorded, so a real loss that night is not excluded.
+- **The proof rows.** `lost` +0 over 60 minutes, `late` reported and not judged; over 10 settled minutes at rest `wakes` at most
+  75 % of the installed driver's in the same session and `clock` at most 10 a minute; the event table over those 10 minutes and
+  over one scan, saved and not judged.
 - **The association wait.** The front end's `waitAssociationOutcome` stepped the snapshot every 20 ms; it now sleeps on
   the radio kext's publish (the snapshot record's change counter wakes it, `piano_wifi_assoc_snapshot_wait`) with the
   same 8 s cap, and keeps the 20 ms step as the deadline of each sleep for a radio kext without the wake.
