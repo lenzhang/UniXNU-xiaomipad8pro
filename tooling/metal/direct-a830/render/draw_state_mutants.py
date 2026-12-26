@@ -6,43 +6,60 @@
     draw_state_mutants.py list           prints "index<TAB>source file<TAB>name" per mutant
     draw_state_mutants.py apply SRC NAME prints the mutated SRC on stdout
 
-Each mutant drops one dirty bit of DrawStream's draw-state groups (the pipeline's static
-registers, the ROP state) or the static/per-draw split of DirectGraphicsPipeline::emit. The
-test script builds the render test against every mutant and fails if one still passes the
-draw-state-groups and brsp-fbf-sp-invalidation scenarios (the second pins the per-draw
-bindless bases, which the first leaves out as transient addresses). A mutant whose text is not found exactly once is an error, so a
-refactor cannot silently empty the list. The ROP state comparison itself (rop::same_state)
-is pinned field by field by rop/test_rop.sh.
+Each mutant drops one input of DrawStream's draw-state groups (the pipeline's fixed registers, the
+ROP state, the vertex fetch layout), one part of the key under which a finished block is found, or
+one rule of the containers behind them (RegisterTable, FinishedStates, StateBlockWriter). The test
+script builds the render test and the container test against every mutant and fails if one passes
+register-table, draw-state-groups, state-blocks and private-scratch-ring. A mutant whose text is not
+found exactly once is an error, so a refactor cannot silently empty the list. The comparisons
+rop::same_fixed_state and same_draw_state are pinned field by field by rop/test_rop.sh.
 
-Not listed, because no input reaches them today: the clobber rule (RegisterShadow::set marks a
-group whose register another source changes) and the claim of deduplicated writes. owns()
-keeps every register that two sources emit to one of them, so no other source writes a
-pipeline-static or ROP register; the rules keep a skip exact if that ever changes. The stream
-start rule (emitted_groups_) is equivalent for real draws: no draw has the all-default key.
-Dropping the pipeline from StaticKey is equivalent inside one child IB: its pipelines all render
-the same pass (sample count, attachments), and the vertex and fragment binary addresses already
-tell their programs and linkage apart; the pipeline stays in the key so that no such argument is
-needed. Forgetting the last key or ROP state only re-emits (the shadow then deduplicates): not a
-dirty bit dropped, so not a mutant here.
+Not listed, because the streams are equivalent: a race whose loser keeps its own block as well (it only
+costs memory, up to the limit); a full pipeline list (it holds every key there is); forgetting the last
+block or ROP state (the table then finds every register written already).
 """
 import sys
 
 E = "render/DirectRenderEngine.cpp"
-G = "gfx/DirectGraphicsPipeline.cpp"
+T = "RegisterTable.hpp"
+B = "StateBlock.hpp"
 # name, source file, old, new
 MUTANTS = [
-    ("a new pipeline key keeps the static registers", E,
-     "const bool statics = group_dirty(kPipelineStatics) || key != pipeline_key_;",
-     "const bool statics = group_dirty(kPipelineStatics);"),
-    ("a changed ROP state keeps the ROP registers", E,
-     "if (!group_dirty(kRopState) && rop::same_state(state, rop_state_))",
-     "if (!group_dirty(kRopState))"),
-    ("the bindless bases are static", G,
-     "    heap(0, uses_heap(vs), vertex.descriptors);\n"
-     "    heap(1, fs && uses_heap(*fs), fragment.descriptors);\n",
-     "    if (emit_statics) {\n"
-     "    heap(0, uses_heap(vs), vertex.descriptors);\n"
-     "    heap(1, fs && uses_heap(*fs), fragment.descriptors);\n    }\n"),
+    ("another pipeline state keeps the fixed registers", E,
+     "const bool changed = group_dirty(kPipelineState) || &state != pipeline_state_ ||",
+     "const bool changed = group_dirty(kPipelineState) ||"),
+    ("moved shader memory keeps the old addresses", E,
+     "            addresses != pipeline_addresses_;", "            false;"),
+    ("a block's addresses are not filled in", E,
+     "resolved_[word] = uint32_t(addresses[source]);", ""),
+    ("a changed ROP state keeps the fixed registers", E,
+     "const bool fixed = dirty || !rop::same_fixed_state(state, rop_state_);", "const bool fixed = dirty;"),
+    ("a changed ROP state keeps the draw's registers", E,
+     "const bool draw = dirty || !rop::same_draw_state(state, rop_state_);", "const bool draw = dirty;"),
+    ("another vertex layout keeps the fetch registers", E,
+     "if (group_dirty(kFetchState) || fetch.fixed != fetch_state_)", "if (group_dirty(kFetchState))"),
+    ("a layout that is gone is remembered", E,
+     "fetch_state_ = fetch.spare ? nullptr : fetch.fixed;", "fetch_state_ = fetch.fixed;"),
+    ("the binning pass takes the rendering block", E, "return s.pass == pass && ", "return "),
+    ("GMEM takes the sysmem block", E, "s.sysmem == sysmem_ && ", ""),
+    ("another primitive restart takes the block", E, " && s.draw == draw;", ";"),
+    ("the binning pass takes the rendering ROP state", E, "return s.binning == binning_ && ", "return "),
+    ("any ROP state is found", E, "s.binning == binning_ && rop::same_fixed_state(s.state, state)",
+     "s.binning == binning_"),
+    ("another vertex layout is found", E,
+     "return attribute == input.attribute && pipeline.layouts[attribute.buffer_index] == input.layout;",
+     "return attribute.buffer_index == input.attribute.buffer_index;"),
+    ("another step function is found", E,
+     "return attribute == input.attribute && pipeline.layouts[attribute.buffer_index] == input.layout;",
+     "return attribute == input.attribute;"),
+    ("a write over another group's register is not noted", T,
+     "clobbered_ |= Groups(old >> 32) & Groups(~(mark >> 32));", ""),
+    ("a register of an earlier stream counts as noted", T, "            if (old >> 40 == stream_)\n", ""),
+    ("a stream knows the registers of the one before", T, "if (++stream_ >> 24)", "if (stream_ >> 24)"),
+    ("the stream number wraps onto old entries", T, "            entries_.fill(0);\n", ""),
+    ("a command among finished packets is dropped", T, "if (!registers || write(", "if (registers && write("),
+    ("a list without a limit", B, "if (head && head->position + 1 >= Capacity)", "if (false)"),
+    ("a registers' producer filter keeps every register", B, "return !keep_ || keep_(", "return true || keep_("),
 ]
 
 

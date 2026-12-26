@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """compositor-cost.sh's limits: compositor-cost.py INSTALLED-LINES NEW-LINES"""
+import math
 import re
 import sys
 
@@ -39,6 +40,7 @@ def limits(scene, flight, old):
     yield "peak_mib", old["peak_mib"] + SCRATCH_MIB
     if flight == 2:
         yield "idle_mib", old["idle_mib"] + IDLE_MIB
+    yield "state_blocks", 0    # register blocks built although every pipeline and state has drawn before
     if scene == "capture":
         yield "early_captures", old["early_captures"]
         yield "ring_late_ms", old["ring_late_ms"] * LATE + 0.5
@@ -51,7 +53,8 @@ def compare(old, new):
             yield f"{key[0]}/{key[1]}", 0, 0, 0, False
             continue
         for name, limit in limits(*key, old[key]):
-            yield f"{key[0]}/{key[1]} {name}", old[key][name], new[key][name], limit, new[key][name] <= limit
+            was, now = old[key].get(name, math.nan), new[key].get(name, math.nan)    # nan: this engine does not count it
+            yield f"{key[0]}/{key[1]} {name}", was, now, limit, now <= limit
 
 
 def main(argv):

@@ -32,7 +32,8 @@ INDIRECT_BUFFER = {0x3F, 0x57}
 
 
 def read_jobs(path):
-    data = open(path, "rb").read()
+    with open(path, "rb") as file:
+        data = file.read()
     jobs, at = [], 0
     while at < len(data):
         tag = data[at:at + 1]
