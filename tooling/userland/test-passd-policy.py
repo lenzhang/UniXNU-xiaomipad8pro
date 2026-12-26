@@ -32,6 +32,7 @@ if a[0] == 'print':
         print('5: Input/output error', file=sys.stderr)
         sys.exit(5)
     rc = 0 if (a[1] == 'gui/501' and s['gui']) or a[1] in s['loaded'] else 113
+    if rc == 0: print(a[1] + ' = {\\n}')
 elif a[0] == 'print-disabled':
     if a[1] == 'gui/501' and not s['gui']: sys.exit(113)
     print('disabled services = {')

@@ -374,6 +374,7 @@ touch "$L/loaded" "$L/disabled" "$L/enabled"
 echo "$*" >> "$L/calls"
 case "$1" in
   print) grep -qxF "$2" "$L/loaded" || exit 113
+    echo "$2 = {"
     service=$2; label=${service##*/}
     case "$label" in
       com.unixnu.piano*)
@@ -383,7 +384,8 @@ case "$1" in
                gui/*) printf '\tpath = /System/Cryptexes/App/System/Library/LaunchAgents/%s.plist\n' "$label" ;;
              esac ;;
         esac ;;
-    esac ;;
+    esac
+    echo '}' ;;
   # The LoginWindow domain has no override list; user/<uid> and gui/<uid> share one. launchd answers before its file
   # (disabled.plist, disabled.<uid>.plist) is written; $LAUNCHD/override-delay is that delay ("never": it is not written).
   # $LAUNCHD/no-user-domain: no process of uid 501 yet, so its domain exists only once an override makes it.
@@ -391,8 +393,10 @@ case "$1" in
     case "$2" in gui/0|gui/0/*) echo 'Domain does not support specified action' >&2; exit 125 ;; gui/*) t=user/${2#gui/} ;; *) t=$2 ;; esac
     if [ "$1" = print-disabled ]; then
       case "$t" in user/*) if [ -e "$L/no-user-domain" ]; then echo "Could not find domain for user: ${t#user/}" >&2; exit 113; fi ;; esac
+      echo 'disabled services = {'
       while read -r x; do case $x in "$t"/*) printf '\t"%s" => disabled\n' "${x#"$t"/}" ;; esac; done < "$L/disabled"
       while read -r x; do case $x in "$t"/*) printf '\t"%s" => enabled\n' "${x#"$t"/}" ;; esac; done < "$L/enabled"
+      echo '}'
       exit 0
     fi
     label=${t##*/}; d=${t%/*}
