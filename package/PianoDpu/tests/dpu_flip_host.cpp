@@ -3069,6 +3069,19 @@ static void testPanelFaultGuards()
   }
 }
 
+static void testStaleReshow()
+{
+  Rig r;
+  CHECK(r.ready());
+  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight);
+  auto q = req(&a);
+  CHECK(r.f.request(q, true) == kPianoDpuFlipShown);
+  r.smmu.fault(r.f.current.base, 3, 2);
+  CHECK(r.f.request(q, true) == kPianoDpuFlipFault);
+  CHECK(r.f.state == State::failed && !a.refs && !r.f.st.reshows);
+  if (a.refs) r.f.revert("model done");
+}
+
 static void testSharedBankPrimaryRecovery()
 {
   Rig r;
@@ -5350,6 +5363,7 @@ int main(int argc, char **argv)
   testDirectDpLease();
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
+  testStaleReshow();
   testIsolatedPanelSubmission();
   testPanelFaultGuards();
   testSharedBankPrimaryRecovery();

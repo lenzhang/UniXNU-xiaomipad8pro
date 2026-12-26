@@ -1583,6 +1583,12 @@ class Flipper {
         if (cursor->visible()) rec.cursorHeld = cursor->slot;
         return refuse(r, dropped("a DMA4 cursor update did not latch", c, false));
       }
+      // This path bypasses the post-latch fault check below. A stale
+      // syndrome cannot be charged to a fresh submission.
+      if ((fsr() & smmu::kFsrFaults) || (t.ubwc && ubwcError())) {
+        revert("unsettled memory fault at reshow");
+        return refuse(r, kPianoDpuFlipFault);
+      }
       ++st.reshows;
       st.recordCleanShown(action);
       if (cfg.cadenceS) ++cad.reshows;
@@ -1612,6 +1618,10 @@ class Flipper {
     r.flushMask = l.mask;
     r.latchFrame = l.frame;
     if (!l.ok) {
+      if (fsr() & smmu::kFsrFaults) {
+        revert("SMMU fault without a confirmed latch");
+        return refuse(r, kPianoDpuFlipFault);
+      }
       // Latched and not what was written (the decoder did not confirm off, a word did not read back): the memory safety's.
       if (l.readback) {
         revert("the flip's program did not read back");
