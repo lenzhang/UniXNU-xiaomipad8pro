@@ -2,8 +2,8 @@
 
 // W-136 B22: Metal 26's Unspecialized colour write mask (0x10). Until a pipeline is specialized it behaves as
 // All (MTLRenderPipeline.h), and the Mac's GPU writes every channel for 0x10 and for 0x10 | Red (measured: the
-// mtlfrag rows mask-unspec, mask-unspec-blend and mask-unspec-red). This device offers no MTL4 specialization,
-// so such a pipeline keeps the unspecialized behaviour. Each row draws once and reads colour attachment 0's
+// mtlfrag rows mask-unspec, mask-unspec-blend and mask-unspec-red). A pipeline of the device's own methods
+// is not one the Metal 4 compiler can specialize (dm-224), so it keeps the unspecialized behaviour. Each row draws once and reads colour attachment 0's
 // COMPONENT_ENABLE as the mock decodes it (Gen8 order: R, G, B, A in ascending bits).
 
 namespace dm136Fixture {
