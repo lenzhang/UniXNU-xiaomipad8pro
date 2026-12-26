@@ -272,9 +272,10 @@ inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
   return true;
 }
 
-// HOGP 1.0 §4.8.1: the Report Reference supplies the ID and type separately
-// from the ATT notification. The Focus Pen (M80p, product 0x4d80) Report Map
-// (pinned reference pen.cpp): report 5 carries the tip pressure — 15 bytes
+// Model envelope only: opcode + handle + ID-inclusive report as described by
+// the reference reader. A real HOGP callback can supply the ID separately.
+// Confirm framing and ownership against the M80p Report Map before use.
+// In the reference reader report 5 carries the tip pressure — 15 bytes
 // including the ID, LE16 at +1, accepted range 0..kPressureMax; the remaining
 // 12 bytes are reserved and not decoded (no invented tilt/position fields).
 // Report 2 carries the barrel usage byte — 2 bytes including the ID: 0x4e is
@@ -283,7 +284,7 @@ inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
 constexpr uint8_t kInputReport = 1, kAttNotification = 0x1b;
 constexpr uint8_t kPressureReportId = 5, kButtonsReportId = 2;
 constexpr size_t kPressureReportBytes = 15, kButtonsReportBytes = 2;
-constexpr size_t kAttHeaderBytes = 3;   // opcode, value handle LE16, report ID
+constexpr size_t kAttHeaderBytes = 3;   // opcode, value handle LE16
 constexpr uint8_t kBarrelLowerUsage = 0x4e, kBarrelUpperUsage = 0x4b;
 constexpr uint8_t kBarrelLower = 1u << 0, kBarrelUpper = 1u << 1;
 
@@ -292,16 +293,16 @@ struct HogpReport {
   uint8_t id = 0, type = 0;
 };
 
-inline bool hogpHeader(const HogpReport &report, const uint8_t *data, size_t len, size_t reportBytes)
+inline bool hogpHeader(const HogpReport &report, const uint8_t *data, size_t len, uint8_t expectedId, size_t reportBytes)
 {
-  return data && len == kAttHeaderBytes + reportBytes && report.type == kInputReport && report.handle &&
+  return data && report.id == expectedId && len >= kAttHeaderBytes + reportBytes && report.type == kInputReport && report.handle &&
          data[0] == kAttNotification && le16(data + 1) == report.handle && data[3] == report.id;
 }
 
 // BLE report 5 -> the tip pressure (0..kPressureMax; larger is rejected).
 inline bool decodePressureNotification(const HogpReport &report, const uint8_t *data, size_t len, int32_t &pressure)
 {
-  if (!hogpHeader(report, data, len, kPressureReportBytes)) return false;
+  if (!hogpHeader(report, data, len, kPressureReportId, kPressureReportBytes)) return false;
   const int32_t value = le16(data + 4);
   if (value > kPressureMax) return false;
   pressure = value;
@@ -311,7 +312,7 @@ inline bool decodePressureNotification(const HogpReport &report, const uint8_t *
 // BLE report 2 -> the raw barrel bits (kBarrelLower / kBarrelUpper).
 inline bool decodeButtonsNotification(const HogpReport &report, const uint8_t *data, size_t len, uint8_t &barrels)
 {
-  if (!hogpHeader(report, data, len, kButtonsReportBytes)) return false;
+  if (!hogpHeader(report, data, len, kButtonsReportId, kButtonsReportBytes)) return false;
   switch (data[4]) {
   case 0: barrels = 0; return true;
   case kBarrelLowerUsage: barrels = kBarrelLower; return true;
@@ -328,7 +329,7 @@ inline bool decodeButtonsNotification(const HogpReport &report, const uint8_t *d
 // planes, 12 x 40 and 60 x 8 pen planes, four 480-element signed LE16 arrays,
 // then a 20-byte pen checksum trailer and one 600-node quarter of the
 // 2400-node hand matrix. The LE16 at +68 (raw_pressure) is a diagnostic only —
-// BLE report 5 carries the authoritative force.
+// only the report-5 fixture can supply force in this model.
 
 constexpr uint8_t kStylusMarker = 0xa5;
 constexpr uint8_t kStylusFrameType = 29;   // 0x1d; type 17 is not converted

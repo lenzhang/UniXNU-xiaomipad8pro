@@ -239,8 +239,10 @@ static void testBle()
   }
   std::vector<uint8_t> extra(down);
   extra.push_back(0);
-  CHECK(!decodePressureNotification(pressureReport, extra.data(), extra.size(), pressure));
-  CHECK(pressure == 10);
+  CHECK(decodePressureNotification(pressureReport, extra.data(), extra.size(), pressure) && pressure == 564);
+  auto extended = buttonsPacket(kBarrelUpperUsage);
+  extended.push_back(0x6e);
+  CHECK(decodeButtonsNotification(buttonsReport, extended.data(), extended.size(), barrels) && barrels == kBarrelUpper);
   const HogpReport wrongReports[] = {{0x1234, kPressureReportId, kInputReport}, {0, kPressureReportId, kInputReport},
                                      {kHandle, kInputReport, kInputReport}, {kHandle, kPressureReportId, 2}};
   for (const HogpReport &wrong : wrongReports)
@@ -528,12 +530,26 @@ static void testStylusFrame()
   }
 }
 
+static void testReportOwnership()
+{
+  // The reference and packet agree with each other, but identify the wrong field.
+  auto force = pressurePacket(564);
+  force[3] = kButtonsReportId;
+  int32_t value = -1;
+  CHECK(!decodePressureNotification(buttonsReport, force.data(), force.size(), value) && value == -1);
+  auto button = buttonsPacket(kBarrelUpperUsage);
+  button[3] = kPressureReportId;
+  uint8_t bits = 0xff;
+  CHECK(!decodeButtonsNotification(pressureReport, button.data(), button.size(), bits) && bits == 0xff);
+}
+
 int main()
 {
   testDescriptor();
   testPenReports();
   testRotation();
   testBle();
+  testReportOwnership();
   testStylusFrame();
   testHandoff();
   testExpiry();
