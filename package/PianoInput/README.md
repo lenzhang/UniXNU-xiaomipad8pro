@@ -3,23 +3,14 @@ Measured 2026-11-11 06:50 (owner pressing, live over the USB console): vol+ (PM8
 reports accepted (handleReport 0); vol- (PON bit 6, PON [10] 0x50) down/up; power (PON bit 7, 0x90) down/up (masked in that run
 with piano-input-mask=6, so not reported to macOS). 0 read errors.
 
-Battery (2026-11-11, not run yet): the poll adapts, 10 ms while a key is down or changing and for 1 s after, every
-piano-input-idle ms otherwise (default 40; 0: the old 10 ms); presses of 82 ms or more are still caught (Buttons.h PollPlan,
-host-tested). Stage 3 also logs the PON and GPIO6 interrupt registers once, read only. Every minute: `PianoInput: idle: N
-wakeups in 60 s, irq 0 (...)`. The PMIC-arbiter interrupt path (SPI 746 through the PDC) is described in docs/power-irq.md 2.4.
-The default is `piano-input-irq=0` following the SPI 746 storm recorded by commit `05e5c423b`. In the diagnostic
-`piano-input-irq=1` path, the arbiter's summary line (PDC pin 1 -> SPI 746, level high) is attached and the PON/GPIO6 key
-interrupts enabled and the per-APID accumulators turned on over the owner channels (each write read back; the chnls window
-0x0c500000, the PianoPower write shape), the handler clears the asserted accumulator word and kicks the poll thread, which
-samples, clears the PMIC latch (LATCHED_CLR 0x14, as in Linux's `qpnpint_irq_ack()`) and runs the same debounce, power key and reports as
-polled. While the interrupt is live the 10/40 ms idle polling is retired: at rest the thread waits on it, at most 100 ms
-(Buttons.h kIrqGuardMs -- the guard is the poll that stands in if the line never delivers, and three latched key edges it never
-answered put the old loop back; a storm on the line does the same). `piano-input-irq=0` is the read-only polled form exactly as
-before. The live wake-up line reads `idle: N wakeups in 60 s, irq M (the PMIC periph summary: ...)`. The polled line
-always prints `irq 0`.
-2026-11-12 (opt-in, host-tested, not run): `piano-input-dark=MS` (at most 200) stretches the idle period while the display is off
-(NativeGopDisplay's `piano-display-power`, followed through its messages); a press of MS + 42 ms is always caught then, a shorter
-tap can fall between two samples (buttons_host `testDarkPolling`), hence 0 by default until short presses in the dark are tested.
+SPI 746 is a level summary. The handler masks it before returning and clears only
+the PON and GPIO6 key accumulator bits. The worker acknowledges the PMIC latches,
+samples levels, then unmasks. Both key edges are enabled on start and resume.
+A stuck summary, failed setup or repeated missed delivery stops IRQ use. The
+worker checks for lost edges every 100 ms at rest, 40 ms with the line stopped
+and 10 ms during debounce or a press. A silent line can miss a short tap.
+W-034 requires attended checks including actual routing, read counts and churn.
+The measurements above predate this change.
 
 Power key and system sleep (2026-11-11, host-tested, not run; docs/policy.md 5.1, docs/power.md 4). With a PianoPolicy service
 there (`piano-policy=N`), the power key is held back (`PowerKey.h`): a press still down after 1.5 s is a long press, the HID Power

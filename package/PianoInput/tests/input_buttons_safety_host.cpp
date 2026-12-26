@@ -395,6 +395,22 @@ void testSimulationIsolation()
 
 int main()
 {
+  uint32_t acknowledged = 0;
+  CHECK(accEntry(0xc8, kAccKeys[0], &acknowledged) && acknowledged == 0xc0);
+  CHECK(!accEntry(0x08, kAccKeys[0], &acknowledged) && !acknowledged);
+  for (const auto key : {kKeyPower, kKeyVolumeDown, kKeyVolumeUp}) {
+    Debounce filter;
+    uint8_t down = 0;
+    unsigned edges = 0;
+    for (uint64_t t = 0; t < 300; t += 10) {
+      for (unsigned duplicate = 0; duplicate < 4; ++duplicate) {
+        const uint8_t next = filter.update(true, t >= 100 && t < 190 ? key : 0, t);
+        if (next != down) ++edges;
+        down = next;
+      }
+    }
+    CHECK(!down && edges == 2);
+  }
   testPhysicalMappingAndBounce();
   testHeldVolumeAndOpposingChord();
   testPowerAndVolumeDownChord();

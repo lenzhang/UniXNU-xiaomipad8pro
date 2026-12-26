@@ -200,6 +200,57 @@ static void testVolumeReadRecovery()
   }
 }
 
+// Historical timing control for comparison only.
+constexpr uint32_t kActiveHoldMs = 1000, kIdlePollMaxMs = 200;
+// The poll loop's period: kPollMs while the keys are busy and kActiveHoldMs after, then idleMs (piano-input-idle; 0, or anything
+// not above kPollMs: kPollMs always, the old behaviour; capped at kIdlePollMaxMs).
+struct PollPlan {
+  pianoirq::Backoff backoff;
+  explicit PollPlan(uint32_t idleMs)
+    : backoff(pianoirq::backoff(kPollMs, clampIdle(idleMs), clampIdle(idleMs), kActiveHoldMs, 0)) {}
+  static uint32_t clampIdle(uint32_t ms) { return ms <= kPollMs ? kPollMs : ms > kIdlePollMaxMs ? kIdlePollMaxMs : ms; }
+  bool adaptive() const { return backoff.idleMs > kPollMs; }
+  // After a sample at nowMs: the sleep before the next one.
+  uint32_t next(const Debounce &f, uint64_t nowMs)
+  {
+    if (f.busy()) backoff.activity(nowMs);
+    return backoff.periodMs(nowMs);
+  }
+  bool fast(uint64_t nowMs) const { return backoff.tier(nowMs) == 0; }
+};
+
+// The idle period while the display is off (piano-input-dark=MS, 2026-11-12; 0, the default: as lit; docs/power.md "Idle wakeups
+// by driver"): only the idle period stretches (a busy key keeps kPollMs), at most kIdlePollMaxMs (setPowerState's park waits 500 ms
+// for the thread). A press must then be seen by one sample and held kDebounceMs: one shorter than about the period plus the debounce
+// can be missed in the dark (the shortest always reported is checked on the host: buttons_host testDarkPolling), so opt-in until a
+// test of short presses on the tablet.
+inline uint32_t clampDark(uint32_t ms) { return ms > kIdlePollMaxMs ? kIdlePollMaxMs : ms; }
+inline uint32_t darkPeriod(uint32_t period, bool dark, uint32_t darkMs)
+{
+  if (!dark || period <= kPollMs) return period;
+  const uint32_t d = clampDark(darkMs);
+  return d > period ? d : period;
+}
+// piano-dark-idle bit 3 (2026-11-29, include/PianoDarkIdle.h kPowerKeyMs): the idle period while the display-off mode holds, unless
+// piano-input-dark asked its own (userDark: that argument is in force and the display is dark). A key being busy keeps 10 ms either way.
+// A press is then seen when it lasts kDarkIdlePollMs + kDebounceMs + one 10 ms sample at worst (142 ms; 82 ms lit).
+constexpr uint32_t kDarkIdlePollMs = 100;
+inline uint32_t darkIdlePeriod(uint32_t period, bool userDark, uint32_t userDarkMs, bool darkIdle)
+{
+  if (userDark) return darkPeriod(period, true, userDarkMs);
+  return darkPeriod(period, darkIdle, kDarkIdlePollMs);
+}
+
+// The misses' check, thread side: the peripherals' LATCHED_STS still shows a key edge the handler never answered
+// (`entries` unchanged since the last latched check). `limit` silent edges in a row declare the line dead (polled from then on).
+inline bool irqSilentEdge(bool keyLatched, uint64_t entries, uint64_t *entriesAtCheck)
+{
+  if (!keyLatched) return false;
+  const bool silent = entries == *entriesAtCheck;
+  *entriesAtCheck = entries;
+  return silent;
+}
+
 // The adaptive poll loop (PollPlan + Debounce) over a press of `length` ms starting at `start`: whether it was reported, when
 // (ms after the press began), the samples in total, and the samples in the idle second before it.
 struct PressRun {
@@ -614,18 +665,38 @@ static void testKeySim()
   }
 }
 
-// The opt-in PMIC periph interrupt path (PianoInput.cpp attachIrq/irqAudit): the handler's
-// entry over the accumulators, the idle wait's guard, and the whole loop against an injected press -- the accumulator asserts
-// at the press, the entry wakes the thread the same millisecond, the 10/40 ms idle polls are gone (a quiet minute is the 100 ms
-// guard's 600 wakes, not the 1500 of the 40 ms polls); a line that never delivers sees the press at the guard, and three latched
-// key edges it never answered put the old loop back.
+// Both edges, repeated levels and a new latch set during acknowledge.
+static void testKeyArm()
+{
+  uint8_t regs[32] = {};
+  regs[kRegIntSetType] = regs[kRegIntPolarityLow] = 8;
+  auto read = [&](uint8_t r, uint8_t *v) { *v = regs[r]; return true; };
+  auto write = [&](uint8_t r, uint8_t v) { regs[r] = v; return true; };
+  CHECK(armKeys(0xc0, read, write));
+  CHECK(regs[17] == 0xc8 && regs[18] == 0xc0 && regs[19] == 0xc8);
+  CHECK(!armKeys(1, read, [](uint8_t, uint8_t) { return false; }));
+  regs[kRegIntLatched] = 0x88;
+  bool latched;
+  CHECK(ackKeys(0xc0, read, [&](uint8_t r, uint8_t v) {
+    CHECK(r == kRegIntClear && v == 0x80);
+    regs[kRegIntLatched] = uint8_t((regs[kRegIntLatched] & ~v) | 0x40);
+    return true;
+  }, &latched));
+  CHECK(latched && regs[kRegIntLatched] == 0x48);
+  CHECK(ackKeys(0xc0, read, write, &latched) && latched && regs[kRegIntClear] == 0x40);
+  SummaryWindow guard;
+  for (int i = 0; i < 8; ++i) CHECK(guard.admit(0));
+  CHECK(!guard.admit(9)); // stuck despite apparent key bits
+  CHECK(guard.admit(10));
+}
+
 static void testInputIrq()
 {
-  // accEntry: the asserted word is cleared whatever it holds, only a key bit kicks, a zero word is a stray for the storm guard.
+  // Only our bits may be acknowledged.
   uint32_t clear = 0;
   CHECK(!accEntry(0, kAccKeys[0], &clear) && clear == 0);
   CHECK(accEntry(kPonPower, kAccKeys[0], &clear) && clear == kPonPower);              // KPDPWR: kicked
-  CHECK(accEntry(0x10, kAccKeys[0], &clear) == false && clear == 0x10);               // a non-key bit: cleared, not kicked
+  CHECK(accEntry(0x10, kAccKeys[0], &clear) == false && clear == 0);
   CHECK(accEntry(kGpioLevel, kAccKeys[1], &clear) && clear == kGpioLevel);            // GPIO6, vol+ (active low)
   CHECK(accEntry(kPonPower | kPonVolumeDown, kAccKeys[0], &clear) && clear == (kPonPower | kPonVolumeDown));
 
@@ -760,6 +831,7 @@ static void testInputIrq()
 int main()
 {
   testDarkPolling();
+  testKeyArm();
   testInputIrq();
   testSpmi();
   testDecode();
