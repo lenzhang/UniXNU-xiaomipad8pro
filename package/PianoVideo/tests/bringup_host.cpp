@@ -1895,7 +1895,7 @@ static void testRestart()
 // Each thing a stop has to prove, made to fail alone. Everything the core could still reach stays held for the boot.
 static void testStopNotProven()
 {
-  enum { Interrupt, PixelRoute, PrimaryRoute, PixelSync, PrimarySync, Gdsc, Votes, Unpowered, Kinds };
+  enum { Interrupt, PixelRoute, PrimaryRoute, PixelSync, PrimarySync, Gdsc, Votes, Unpowered, UnprovenOff, Kinds };
   for (unsigned kind = 0; kind < Kinds; ++kind) {
     Run x;
     x.m->pixelTableAvailable = true;
@@ -1909,12 +1909,13 @@ static void testStopNotProven()
     if (kind == Gdsc) f.gdscStaysOn = true;
     if (kind == Votes) f.rpmhNoComplete = true;
     if (kind == Unpowered) b.pst.on = false;   // off, but not by a power-off that this driver proved
+    if (kind == UnprovenOff) b.pst.on = b.pst.railsUp = b.pst.busOn = false;   // every word says off, only the read is missing
     CHECK(!b.pst.offVerified);
     const unsigned stateReads = x.m->reads;
     const int rc = b.controlledStop(kErrWatchdog, [&](int) { return kind != Interrupt; });
     CHECK(rc != kOk);
     const auto &l = b.life;
-    if (kind == Interrupt || kind == Unpowered) {
+    if (kind == Interrupt || kind >= Unpowered) {
       CHECK(l.pasRc == 1 && x.m->reads == stateReads && !x.m->count("scm shutdown") && reaches(x, x.mem));
       heldFor(x, x.mem, kind == Interrupt ? CoreStep::Interrupt : CoreStep::Resume, "stop: before the core is touched");
     } else if (kind <= PrimarySync) {

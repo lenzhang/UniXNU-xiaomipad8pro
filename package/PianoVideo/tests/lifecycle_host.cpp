@@ -59,8 +59,9 @@ void walk(CoreLifecycle life, Rules rules, int depth)
   check(life, rules);
   if (!depth) { ++sequences; return; }
   for (int op = 0; op < kOps; ++op) {
-    // As the kext reaches them: Hold belongs to a stop, ColdFail to a start.
-    if ((op == Hold && life.state != CoreState::Draining) || (op == ColdFail && life.state != CoreState::SafelyOff)) continue;
+    // As the kext reaches them: Hold belongs to a stop, ColdFail to a start, and a held core may be told either again.
+    const bool held = life.state == CoreState::Quarantined;
+    if ((op == Hold && !held && life.state != CoreState::Draining) || (op == ColdFail && !held && !life.mayStart())) continue;
     CoreLifecycle next = life;
     Rules want = rules;
     const int cause = -10 - depth;
