@@ -4,7 +4,8 @@
 import re
 import sys
 
-PER_FRAME = ["cpu_ms", "kernel_calls", "submits", "waits", "allocs", "maps", "transient_mib", "cache_cleans", "peak_transient_mib"]
+INSTRUCTIONS = ["main_minsn", "worker_minsn"]
+PER_FRAME = ["kernel_calls", "submits", "waits", "allocs", "maps", "transient_mib", "cache_cleans", "peak_transient_mib"]
 SCRATCH_MIB, IDLE_MIB, LATE = 50, 4, 1.20
 
 
@@ -28,9 +29,10 @@ def read(path):
 
 
 def limits(scene, flight, old):
+    if flight != 2:    # those run side by side
+        for name in INSTRUCTIONS:
+            yield name, old[name] * 1.02
     for name in PER_FRAME:
-        if name == "cpu_ms" and flight == 2:
-            continue    # run side by side
         # A twentieth of an event per frame, or of a MiB, is one event of the whole run.
         yield name, old[name] * 1.05 + 0.05
     yield "end_mib", old["end_mib"] + SCRATCH_MIB

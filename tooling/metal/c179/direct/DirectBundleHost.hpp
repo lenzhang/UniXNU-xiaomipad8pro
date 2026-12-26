@@ -123,6 +123,10 @@ extern "C" void piano_phase3_host_gpu_timeline(uint32_t nsPerJob, uint32_t nsPer
 extern "C" void piano_phase3_host_large_bo_cost(uint32_t allocNsPerMiB, uint32_t freeNsPerMiB);
 // peakLiveBytes and peakTransientBytes start again from the present state.
 extern "C" void piano_phase3_host_reset_peaks();
+// Instructions the fake kernel itself has run so far: [0] on the main thread, [1] on every other one.
+extern "C" void piano_phase3_host_kernel_instructions(uint64_t output[2]);
+// The calling thread's instructions and cycles since it started (libsystem_kernel).
+extern "C" int thread_selfcounts(int type, void* buffer, size_t bytes);
 extern "C" void piano_phase3_host_offer(const void*, uint64_t, uint64_t, uint32_t);
 extern "C" bool piano_phase3_host_second_open_refused();
 extern "C" bool piano_phase3_host_wait_for_fence();

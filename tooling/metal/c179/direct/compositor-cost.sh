@@ -9,7 +9,9 @@
 #              fake kernel in its library: it gets the tree's libpiano_a830_direct_mock.a.
 #
 # Limits, NEW against INSTALLED (compositor-cost.py):
-#   + 5 %      CPU ms, kernel calls, submits, waits, allocations, maps, temporary bytes, passes + colour flushes (each cleans the
+#   + 2 %      instructions per frame of the main thread, and of all other threads, once Core Animation has compiled the scene's
+#              shaders; the fake kernel's own are taken off
+#   + 5 %      kernel calls, submits, waits, allocations, maps, temporary bytes, passes + colour flushes (each cleans the
 #              caches once) per frame, and the most temporary bytes in flight
 #   + 50 MiB   GPU memory while frames run, and its peak: one full-screen surface of 8 bytes per pixel, the scratch every pass shares
 #   +  4 MiB   GPU memory six seconds after the last frame
@@ -62,8 +64,8 @@ run() { # NAME BUNDLE SCENE FRAMES IN-FLIGHT [VAR=VALUE]
     grep '^compositor-cost ' "$tmp/run.log" >>"$dir/lines" && [ "$rc" = 0 ] ||
         { tail -5 "$tmp/run.log"; echo "COMPOSITOR COST FAIL: $dir $scene rc=$rc"; return 1; }
 }
-# The counts repeat exactly; of the CPU time the least of five runs counts, the two bundles taking turns.
-for round in 1 2 3 4 5; do
+# The counts repeat exactly; of the instructions the least of three runs counts, the two bundles taking turns.
+for round in 1 2 3; do
     for row in "desktop 40 3" "weather 20 3" "capture 40 3"; do
         read -r scene frames flight <<<"$row"
         run installed "$installed" "$scene" "$frames" "$flight" COMPOSITOR_COST_NO_IDLE=1 || exit 1

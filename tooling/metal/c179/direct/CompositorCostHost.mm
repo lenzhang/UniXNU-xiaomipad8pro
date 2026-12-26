@@ -15,6 +15,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <dlfcn.h>
+#include <libproc.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <objc/message.h>
@@ -49,6 +50,34 @@ double cpuMs()
     rusage u{};
     getrusage(RUSAGE_SELF, &u);
     return (u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1e3 + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e3;
+}
+// Instructions so far in millions, the fake kernel's taken off: [0] on the main thread, [1] on all others. They repeat within
+// 1 %, where CPU time moves by a tenth with what else the host runs.
+struct Instructions { double main, workers; };
+Instructions instructions()
+{
+    uint64_t self[2]{}, kernel[2]{};
+    thread_selfcounts(1, self, sizeof(self));
+    host<decltype(piano_phase3_host_kernel_instructions)>("piano_phase3_host_kernel_instructions")(kernel);
+    rusage_info_v4 all{};
+    proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&all));
+    return {(double(self[0]) - double(kernel[0])) / 1e6,
+            (double(all.ri_instructions) - double(self[0]) - double(kernel[1])) / 1e6};
+}
+// Core Animation compiles the scene's shaders in the background for seconds after the first frames, which a session does
+// once. Wait until the process uses no CPU: three times 50 ms with less than half a millisecond, at most half a minute.
+bool quiet()
+{
+    double last = cpuMs();
+    for (int tries = 0, still = 0; tries < 600; ++tries) {
+        usleep(50000);
+        const double now = cpuMs();
+        still = now - last < 0.5 ? still + 1 : 0;
+        if (still == 3)
+            return true;
+        last = now;
+    }
+    return false;
 }
 CGColorRef rgb(double r, double g, double b, double a)
 {
@@ -114,7 +143,7 @@ int main(int argc, char** argv)
     @autoreleasepool {
         if (argc < 5) { std::puts("usage: compositor-cost-host BUNDLE SCENE FRAMES IN-FLIGHT [WIDTH HEIGHT]"); return 2; }
         const std::string scene = argv[2];
-        const int frames = atoi(argv[3]), inFlight = atoi(argv[4]), warm = 12;
+        const int frames = atoi(argv[3]), inFlight = atoi(argv[4]), warm = 48;
         const int W = argc > 6 ? atoi(argv[5]) : 3048, H = argc > 6 ? atoi(argv[6]) : 2032;
         const bool capture = scene == "capture", weather = capture || scene == "weather";
         host<void(unsigned)>("piano_phase3_host_setup")(0);
@@ -209,17 +238,21 @@ int main(int argc, char** argv)
         };
         std::deque<id<MTLCommandBuffer>> shown;
         DirectHostStats before{};
-        double cpu = 0;
+        Instructions began{};
         unsigned early = 0, handed = 0;
         double lateMs = 0, latestMs = 0;   // from the reader's turn to the ring having all of the picture's passes
         const CGPoint home = moved.position;
         for (int f = 0; f < warm + frames; ++f) {
             @autoreleasepool {
+                if (f && f <= warm && f % 12 == 0 && !quiet()) {
+                    std::puts("FAIL: the process never came to rest between the warm frames");
+                    return 1;
+                }
                 if (f == warm) {
                     host<void()>("piano_phase3_host_reset_peaks")();
                     before = stats();
                     fetches(&fetchedBefore);
-                    cpu = cpuMs();
+                    began = instructions();
                 }
                 [CATransaction begin];
                 [CATransaction setDisableActions:YES];
@@ -257,7 +290,7 @@ int main(int argc, char** argv)
             }
         }
         [shown.back() waitUntilCompleted];
-        const double spent = cpuMs() - cpu;
+        const auto ended = instructions();
         const auto after = stats();
         fetches(&fetched);
         unsigned failed = 0;
@@ -268,10 +301,10 @@ int main(int argc, char** argv)
             usleep(6000000);   // longer than the idle pool (250 ms) and the pass scratch (two periods of 2 s, each up to 0.5 s late)
         const auto idle = stats();
         const auto per = [&](double v) { return v / frames; };
-        std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u cpu_ms=%.2f kernel_calls=%.1f submits=%.2f "
+        std::printf("compositor-cost scene=%s frames=%d in_flight=%d size=%dx%d failed=%u main_minsn=%.3f worker_minsn=%.3f kernel_calls=%.1f submits=%.2f "
                     "waits=%.2f sleeping_waits=%.2f allocs=%.2f frees=%.2f frees_refused=%.2f maps=%.2f passes=%.1f draws=%.1f tiles=%.1f flushes=%.1f transient_mib=%.2f "
                     "peak_transient_mib=%.1f peak_mib=%.1f end_mib=%.1f idle_mib=%.1f captures=%u early_captures=%u ring_late_ms=%.2f ring_latest_ms=%.2f\n",
-                    scene.c_str(), frames, inFlight, W, H, failed, per(spent), per(after.kernelCalls - before.kernelCalls),
+                    scene.c_str(), frames, inFlight, W, H, failed, per(ended.main - began.main), per(ended.workers - began.workers), per(after.kernelCalls - before.kernelCalls),
                     per(after.submits - before.submits), per(after.waits - before.waits), per(after.sleepingWaits - before.sleepingWaits),
                     per(after.boAllocs - before.boAllocs), per(after.boFrees - before.boFrees), per(after.freesRefused - before.freesRefused), per(after.boMaps - before.boMaps),
                     per(after.renders - before.renders), per(after.draws - before.draws), per(after.tiles - before.tiles), per(fetched.sysmem_flushes - fetchedBefore.sysmem_flushes),
