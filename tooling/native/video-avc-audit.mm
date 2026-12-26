@@ -60,7 +60,7 @@ static bool audit(NSString *path, bool allSamples, bool wide, bool measure) {
       static_assert(sizeof(CMTime)==24);
       if (!clock.read(reinterpret_cast<const uint8_t *>(&dts),pianovideo::FrameClock::Decode)) return false;
       uint32_t fps;
-      if(cadence.observe(clock,fps,0,pianovideo::codec::frameMacroblocks(config),pianovideo::codec::kCoreMbps)){
+      if(cadence.observe(clock,fps,0,pianovideo::codec::shownMacroblocks(config),pianovideo::codec::kCoreMbps)){
         printf("V8_AUDIT_REJECT stage=declined-rate-measured frame=%u millifps=%u\n",count+1,fps);
         CFRelease(sample);return false;
       }

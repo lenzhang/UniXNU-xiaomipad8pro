@@ -140,6 +140,8 @@ inline uint32_t macroblocks(uint32_t width, uint32_t height) {
 inline uint32_t loadWidth(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.width : c.s.codedWidth; }
 inline uint32_t loadHeight(const Config &c) { return c.isHevc() || c.isVp9() || c.isAv1() ? c.s.height : c.s.codedHeight; }
 inline uint32_t frameMacroblocks(const Config &c) { return macroblocks(loadWidth(c), loadHeight(c)); }
+// What the measured-rate cut-off of a running session counts: the shown size, so that coded rows outside it never end a session.
+inline uint32_t shownMacroblocks(const Config &c) { return macroblocks(c.s.width, c.s.height); }
 
 // HEVC Annex A picture/DPB limits, indexed by the HFI level menu. Rate is
 // budgeted in hardware macroblocks/s for all codecs.
