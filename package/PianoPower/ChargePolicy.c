@@ -2981,11 +2981,27 @@ static const struct CpStep kCpFfc[] = {{4144, 12400, 10650}, {4300, 10650, 9040}
 
 void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s)
 {
-    uint8_t profile = in->soc_valid && in->soc_max_pct < CP_FFC_SOC ? PIANO_CHG_CP_FFC : PIANO_CHG_CP_NORMAL;
+    if (in->t_warm_c >= 35) s->warm = 1;
+    else if (in->t_warm_c <= 33) s->warm = 0;
+    if (in->done) {s->done = 1; s->ffc = 0;}
+    if (!s->done && in->ffc_eligible && in->soc_valid && in->soc_max_pct >= 0 && in->soc_max_pct < CP_FFC_SOC &&
+        in->t_cool_c >= CP_TBAT_FULL && in->t_warm_c < 48 && in->ibat_ma > (s->warm ? 3164 : 2350)) s->ffc = 1;
+    uint8_t profile = s->ffc ? PIANO_CHG_CP_FFC : PIANO_CHG_CP_NORMAL;
     if (in->t_warm_c >= 48 || (s->profile == PIANO_CHG_CP_WARM && in->t_warm_c >= 46)) profile = PIANO_CHG_CP_WARM;
     else if (in->t_cool_c < 13) profile = PIANO_CHG_CP_COLD;
     else if (in->t_cool_c < CP_TBAT_FULL) profile = PIANO_CHG_CP_COOL;
     if (profile != s->profile) {s->profile = profile; s->stage = 0;}
+}
+
+int32_t piano_charge_cp_cv(const PianoChargeCpState *s, int *last)
+{
+    *last = 1;
+    if (s->profile == PIANO_CHG_CP_WARM) return 4053;
+    if (s->profile == PIANO_CHG_CP_COLD || s->profile == PIANO_CHG_CP_COOL) return 4493;
+    const int ffc = s->profile == PIANO_CHG_CP_FFC;
+    const unsigned end = ffc ? 3 : 1, stage = umin(s->stage, end);
+    *last = stage == end;
+    return (int32_t)(ffc ? kCpFfc : kCpNormal)[stage].mv;
 }
 
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s)
@@ -3001,12 +3017,12 @@ uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpStat
     /* the step table: the stage only moves on while the voltage passes each step */
     const int ffc = profile == PIANO_CHG_CP_FFC;
     const struct CpStep *table = ffc ? kCpFfc : kCpNormal;
-    const unsigned steps = ffc ? 4 : 2;
+    const unsigned steps = ffc ? 4 : profile == PIANO_CHG_CP_NORMAL ? 2 : 1;
     while (s->stage + 1u < steps && in->vbat_max_mv >= (int32_t)table[s->stage].mv &&
            ((ffc && s->stage == 0) || in->ibat_ma <= (int32_t)table[s->stage].taper_ma))
         s->stage++;
-    const uint32_t ma = profile == PIANO_CHG_CP_WARM || profile == PIANO_CHG_CP_COLD ? 4520u :
-                  profile == PIANO_CHG_CP_COOL ? 7232u : table[s->stage].ma;
+    const uint32_t ma = profile == PIANO_CHG_CP_WARM || profile == PIANO_CHG_CP_COLD ? 4320u :
+                  profile == PIANO_CHG_CP_COOL ? 7100u : table[s->stage].ma;
     /* the source: twice its APDO current on the battery side, within 67 W at the voltage asked */
     uint32_t source = umin(in->apdo_ma, CP_SOURCE_MAX_MA);
     source = umin(source, CP_POWER_MW * 1000u / umax(in->vbus_mv, 6000));
@@ -3044,7 +3060,10 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->buck_pending = (s->pending & ((1u << PIANO_CHG_S_ICL) | (1u << PIANO_CHG_S_FCC))) != 0;
     y->volt_pending = (s->pending & (1u << PIANO_CHG_S_VOLT)) != 0;   /* the buck's own voltage write in flight */
     y->gauges_valid = (uint8_t)(packs_valid(in) && soc_valid(in) && gauge_fresh(in, now));
-    y->soc_pct = in->soc_max_pct;
+    y->soc_high_pct = y->soc_pct = in->soc_max_pct;
+    y->ffc_eligible = c->full_charge && in->usb_online && (in->valid & PIANO_CHG_IN_TYPE) &&
+                      in->type != PIANO_CHG_T_SDP && in->type != PIANO_CHG_T_CDP;
+    y->done = in->both_full || ((in->valid & PIANO_CHG_IN_STATUS) && in->chgr_status == 5 && !in->cp_buck_owned);
     y->vbat_max_mv = in->vbat_max_mv;
     y->t_cool_dc = in->t_cool_dc;
     y->t_warm_dc = in->t_warm_dc;

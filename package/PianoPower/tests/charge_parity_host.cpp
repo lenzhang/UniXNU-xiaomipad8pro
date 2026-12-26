@@ -95,9 +95,9 @@ static PianoCpSys cpSys(uint32_t apdo_ma = 3000)
     y.attach_seq = 1;
     y.attached = y.physical_sink = y.awake = 1;
     y.gauges_valid = y.cells_valid = 1;
-    y.soc_pct = 50;
+    y.soc_pct = 50; y.ffc_eligible = 1;
     y.vbat_max_mv = 4100; y.vbat_min_mv = 4050;
-    y.ibat_a_ma = y.ibat_b_ma = 500;
+    y.ibat_a_ma = y.ibat_b_ma = 1450;
     y.t_cool_dc = y.t_warm_dc = 300;
     y.conn_valid = 1; y.t_conn_dc = 300;
     y.bus_valid = 1; y.vbus_mv = 9000; y.ibus_ma = 1000;
@@ -477,7 +477,7 @@ static void usbFiveVoltFloat()
 }
 
 static void pumpParity()
-{   // the session gates: 8 to below 45 degC, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 3 polls
+{   // the session gates: 8 to below 45 degC, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 4 polls
     const auto gate = [](auto alter, uint32_t ma = 6000) {
         PianoCpState s{};
         piano_cp_init(&s);
@@ -493,7 +493,7 @@ static void pumpParity()
         CHECK(gate([dc](auto &y) {y.t_warm_dc = dc; y.vbat_max_mv = 4060; y.vbat_min_mv = 4050;}) == PIANO_CPS_GATE_BATTERY_TEMP, "%d does not", dc);
     CHECK(gate([](auto &) {}, 1900) == PIANO_CPS_GATE_OPEN, "a 1900 mA APDO is enough");
     CHECK(gate([](auto &) {}, 1850) == PIANO_CPS_GATE_SOURCE, "1850 mA is not");
-    {   // the taper end: at the FFC profile's CV limit with 2900 mA measured, the third poll ends the session
+    {   // the taper end: at the FFC profile's CV limit with 2900 mA measured, the fourth poll ends the session
         PianoCpState s{};
         piano_cp_init(&s);
         s.state = PIANO_CPS_CC;
@@ -518,7 +518,7 @@ static void pumpParity()
             piano_cp_decide(&y, &d, &s, &plan);
             if (s.exit_reason == PIANO_CPS_EXIT_TAPER) exit_poll = int(i);
         }
-        CHECK(exit_poll == 3, "the taper end at the third CV poll (exit %d)", exit_poll);
+        CHECK(exit_poll == 4, "the taper end at the fourth CV poll (exit %d)", exit_poll);
     }
 }
 
@@ -572,13 +572,13 @@ struct AndroidTrace {
                 std::cin >> lo >> hi >> cap;
                 const int temp = std::clamp(lo, -1, 55);
                 PianoChargeCpInput in{};
-                in.soc_valid = in.t_valid = in.running = 1;
-                in.soc_max_pct = 22;
+                in.soc_valid = in.t_valid = in.running = in.ffc_eligible = 1;
+                in.soc_max_pct = 22; in.ibat_ma = 4000;
                 in.vbat_min_mv = in.vbat_max_mv = 4100;
                 in.vbus_mv = 9000; in.apdo_ma = 6000;
                 in.t_warm_c = in.t_cool_c = temp;
                 PianoChargeCpState st{};
-                CHECK(temp < hi && int(piano_charge_cp_ibat_ma(&in, &st)) == std::min(cap, 12000),
+                CHECK(temp < hi && int(piano_charge_cp_ibat_ma(&in, &st)) == std::min(cap, temp < 8 ? 0 : temp < 13 || temp >= 48 ? 4320 : temp < 18 ? 7100 : 12000),
                       "Android JEITA [%d, %d) cap %d", lo, hi, cap);
                 ++jeitaRows;
             } else if (tag == "verified") {CHECK(!type && !enables); std::cin >> verified;}
@@ -614,7 +614,7 @@ struct AndroidTrace {
                     ++perf;
                 } else {std::cin >> ma; ++counters; CHECK(ma == 6024);}
                 PianoChargeCpInput in{};
-                in.soc_valid = in.t_valid = in.running = 1;
+                in.soc_valid = in.t_valid = in.running = in.ffc_eligible = 1;
                 in.soc_max_pct = soc;
                 in.t_warm_c = in.t_cool_c = dc / 10;
                 in.ibat_ma = ma;
@@ -689,7 +689,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
 
     y.ibat_a_ma = 6400; y.ibat_b_ma = 6001;
     CHECK(!start(), "combined overcurrent at entry");
-    y.ibat_a_ma = y.ibat_b_ma = 500;
+    y.ibat_a_ma = y.ibat_b_ma = 1450;
     y.src_kind = PIANO_CPS_SRC_NONE;
     CHECK(!start(), "only a PPS object starts the pump");
     y.src_kind = PIANO_CPS_SRC_PPS;
@@ -876,7 +876,10 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_max_mv = 4551;});
     for (int dc : {450, 480, 550}) stop(PIANO_CPS_EXIT_TBAT, [dc](auto &x, auto &, auto &) {x.t_warm_dc = dc; x.vbat_max_mv = 4100;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
-    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.soc_pct = 95; x.vbat_max_mv = 4481;});
+    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &s) {
+        s.curve = {};  // no previous FFC admission
+        x.soc_pct = 95; x.vbat_max_mv = 4481;
+    });
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {
         x.t_cool_dc = 120; x.t_warm_dc = 180; x.vbat_max_mv = 4481;
     });
@@ -1017,7 +1020,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
 static void pumpThermalReplay()
 {
     PianoChargeCpInput in{};
-    in.soc_valid = in.t_valid = in.running = 1;
+    in.soc_valid = in.t_valid = in.running = in.ffc_eligible = 1;
     in.soc_max_pct = 22;
     in.vbat_min_mv = 4117;
     in.vbat_max_mv = 4120;
@@ -1039,16 +1042,16 @@ static void pumpThermalReplay()
     in.t_warm_c = 47;
     CHECK(piano_charge_cp_ibat_ma(&in, &st) == 12000, "47 C remains in FFC");
     in.t_warm_c = 48;
-    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "48 C warm JEITA tier");
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4320, "48 C warm JEITA tier");
     in.t_warm_c = 46;
-    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "the warm tier holds through 46 C");
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4320, "the warm tier holds through 46 C");
     in.t_warm_c = 55;
     CHECK(piano_charge_cp_ibat_ma(&in, &st) == 0, "55 C is a battery-temperature stop");
     in.t_warm_c = 30;
     in.t_cool_c = 8;
-    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4520, "8 C cold JEITA tier");
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 4320, "8 C cold JEITA tier");
     in.t_cool_c = 13;
-    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 7232, "13 C cool JEITA tier");
+    CHECK(piano_charge_cp_ibat_ma(&in, &st) == 7100, "13 C cool JEITA tier");
     in.t_cool_c = 18;
     in.vbat_max_mv = 4144;
     CHECK(piano_charge_cp_ibat_ma(&in, &st) == 10650, "FFC first stage skips directly at 4144 mV");

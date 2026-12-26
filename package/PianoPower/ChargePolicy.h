@@ -222,6 +222,7 @@ typedef struct {
     /* the charger firmware (PianoMca's last cycle) */
     int32_t bus_mv;         /* 0x20002 / 1000 */
     int32_t ibus_ma;        /* 0x20004 / 1000 (PIANO_CHG_IN_IBUS; it reads 0 once the firmware considers charging done) */
+    uint8_t usb_online, both_full;
     uint16_t raw_soc_bp;    /* capacity-weighted dual-pack SOC (0..10000) */
     int32_t chgr_status, hw_aicl;
     int32_t type;           /* 0x2000c */
@@ -623,7 +624,7 @@ const char *piano_charge_balance_name(int verdict);
  * the direct path is unavailable. See docs/drivers/charging-android-parity.md for the stock profile. */
 typedef struct {
     uint64_t now_ms;
-    uint8_t t_valid, soc_valid, running;
+    uint8_t t_valid, soc_valid, running, ffc_eligible, done;
     int32_t vbat_max_mv, vbat_min_mv;   /* the higher and the lower pack */
     int32_t t_cool_c, t_warm_c;
     int32_t soc_max_pct;
@@ -631,7 +632,8 @@ typedef struct {
     int32_t ibat_ma;                    /* combined gauge current, for taper steps */
     uint32_t apdo_ma, vbus_mv;          /* the APDO's current; the PPS voltage asked */
 } PianoChargeCpInput;
-typedef struct {uint8_t profile, stage;} PianoChargeCpState;
+typedef struct {uint8_t profile, stage, ffc, warm, done;} PianoChargeCpState;
+int32_t piano_charge_cp_cv(const PianoChargeCpState *s, int *last);
 enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC, PIANO_CHG_CP_COLD, PIANO_CHG_CP_COOL, PIANO_CHG_CP_WARM};
 void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s);
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s);

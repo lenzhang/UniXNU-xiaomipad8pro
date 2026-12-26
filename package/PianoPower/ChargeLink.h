@@ -231,6 +231,7 @@ class ChargeLink {
     cfg.hv_parity = o.hvParity ? 1 : 0;
     cfg.awake = o.awake ? 1 : 0;
     cfg.pump = o.strictContract && o.pump;
+    cfg.full_charge = cfg.pump;  // allow the FFC session, subject to the independent health hold
     cfg.mipps_required = o.strictContract && o.mippsRequired;
     healthRefused = o.health && piano_charge_config_limit(&cfg, 1, o.stopPct, o.resumePct) != 0;
     piano_charge_init(&st);
@@ -284,6 +285,7 @@ class ChargeLink {
     x.cp_first = v.cpFirst ? 1 : 0;
     x.cp_buck_owned = v.cpBuckOwned;
     x.cp_buck_icl_ma = v.cpBuckIclMa;
+    x.usb_online = piano_mca_usb_online(&m);
     if (has(McaStatus)) {x.valid |= PIANO_CHG_IN_STATUS; x.chgr_status = m.value[McaStatus];}
     if (has(McaAiclEnable)) {x.valid |= PIANO_CHG_IN_HW_AICL; x.hw_aicl = m.value[McaAiclEnable];}
     x.cp_buck_fcc_ma = v.cpBuckFccMa;
@@ -397,6 +399,8 @@ class ChargeLink {
     if (v.packs && v.packsFresh && v.packs[0].ok && v.packs[1].ok) {
       const GaugeReading &a = v.packs[0], &b = v.packs[1];
       x.valid |= PIANO_CHG_IN_GAUGES;
+      x.both_full = gaugeWordCredible(kGaugeStatus, a.status) && gaugeWordCredible(kGaugeStatus, b.status) &&
+                    (a.status & b.status & kGaugeFc);
       x.soc_max_pct = a.socPct > b.socPct ? a.socPct : b.socPct;
       x.soc_min_pct = a.socPct > b.socPct ? b.socPct : a.socPct;
       x.vbat_max_mv = a.voltageMv > b.voltageMv ? a.voltageMv : b.voltageMv;

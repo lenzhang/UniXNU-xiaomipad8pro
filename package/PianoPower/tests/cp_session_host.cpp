@@ -37,8 +37,8 @@ struct Bench {
     std::memset(&y, 0, sizeof y);
     y.attach_seq = 1; y.service_generation = 1; y.attached = y.physical_sink = 1; y.awake = 1;
     source();
-    y.gauges_valid = y.cells_valid = 1; y.soc_pct = 40;
-    y.vbat_max_mv = 3900; y.vbat_min_mv = 3890; y.ibat_a_ma = y.ibat_b_ma = 600;
+    y.gauges_valid = y.cells_valid = 1; y.soc_pct = 40; y.ffc_eligible = 1;
+    y.vbat_max_mv = 3900; y.vbat_min_mv = 3890; y.ibat_a_ma = y.ibat_b_ma = 1500;
     y.t_cool_dc = 250; y.t_warm_dc = 260; y.conn_valid = 1; y.t_conn_dc = 300; y.skin_valid = 1; y.t_skin_dc = 300;
     std::memset(&d, 0, sizeof d);
     d.present = d.ctrl2_valid = d.stat_valid = 1;
@@ -436,9 +436,9 @@ static void batterySteps() {
   for (int dc : {450, 449, 440, 430}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
   CHECK(b.s.gate == PIANO_CPS_GATE_RETRY);
   b.y.t_warm_dc = 429; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
-  // the stock rows below: 18 C 12 A, 13 C 7232 mA, 8 C 4520 mA
+  // the stock rows below: 18 C 12 A, 13 C 7100 mA, 8 C 4320 mA
   struct Cold {int dc; uint32_t most;};
-  for (const Cold &c : {Cold{170, 7232}, Cold{120, 4520}, Cold{85, 4520}}) {
+  for (const Cold &c : {Cold{170, 7100}, Cold{120, 4320}, Cold{85, 4320}}) {
     Bench k;
     k.y.t_cool_dc = c.dc; k.y.t_warm_dc = c.dc + 5;
     CHECK(k.toCC());
@@ -803,6 +803,51 @@ static void contactTrip() {
 
 int main() {
   contactTrip();
+  {
+    Bench b;
+    b.y.soc_high_pct = 95;
+    CHECK(b.toCC() && !b.s.curve.ffc);
+    b.y.soc_high_pct = 94;
+    b.ticks(100);
+    CHECK(b.s.curve.ffc);
+    b.y.sleep_pending = 1;
+    b.tick();
+    CHECK(!b.s.curve.ffc);
+    Bench mixed;
+    mixed.y.pack_temps_valid = 1;
+    mixed.y.t_cool_dc = mixed.y.pack_dc[0] = 120;
+    mixed.y.pack_dc[1] = 260;
+    mixed.y.ibat_a_ma = 3000; mixed.y.ibat_b_ma = 1000;
+    CHECK(piano_cp_ibat_target(&mixed.y, &mixed.d, &mixed.s, 1, 9000) == 3013);
+    mixed.y.ibat_a_ma = 1000; mixed.y.ibat_b_ma = 3000;
+    CHECK(piano_cp_ibat_target(&mixed.y, &mixed.d, &mixed.s, 1, 9000) == 4320);
+  }
+  {
+    Bench row;
+    CHECK(row.toCC());
+    row.ticks(80);
+    row.y.vbat_max_mv = 4300;
+    row.fault = [](Bench &b) {b.y.ibat_a_ma = b.y.ibat_b_ma = 4700;};
+    const auto old = row.s.req_mv;
+    row.tick(700);
+    CHECK(row.s.curve.stage == 1 && row.s.req_mv < old && !row.s.taper_polls);
+  }
+  for (int warm : {340, 350}) {
+    Bench b;
+    CHECK(b.toCC());
+    b.y.t_warm_dc = warm;
+    b.y.vbat_max_mv = 4527;
+    b.fault = [](Bench &r) {
+      r.d.adc.valid |= 1u << PIANO_CP_ADC_IBAT;
+      r.d.adc.ibat_ma = 600;
+      r.y.ibat_a_ma = r.y.ibat_b_ma = 1600;
+    };
+    b.tick(700);
+    for (int i = 0; i < 3; ++i) b.tick(500);
+    CHECK(b.s.state == PIANO_CPS_CV && b.s.taper_polls == (warm == 350 ? 3 : 0));
+    b.tick(500);
+    CHECK(warm == 350 ? b.p.exit_reason == PIANO_CPS_EXIT_TAPER : b.s.state == PIANO_CPS_CV);
+  }
   {
     Bench b;
     CHECK(b.toCC());

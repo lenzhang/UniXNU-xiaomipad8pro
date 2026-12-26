@@ -1130,7 +1130,7 @@ static void testSleep()
 static PianoChargeCpInput cpIn(int vbat, int tcool, int twarm, int soc)
 {
   PianoChargeCpInput c{};
-  c.t_valid = c.soc_valid = 1;
+  c.t_valid = c.soc_valid = c.ffc_eligible = 1; c.ibat_ma = 4000;
   c.vbat_max_mv = vbat; c.vbat_min_mv = vbat - 10;
   c.t_cool_c = tcool; c.t_warm_c = twarm;
   c.soc_max_pct = soc;
@@ -1141,6 +1141,25 @@ static PianoChargeCpInput cpIn(int vbat, int tcool, int twarm, int soc)
 
 static void testCp()
 {
+  for (int warm : {30, 35}) {
+    PianoChargeCpInput y = cpIn(3800, 25, warm, 50);
+    PianoChargeCpState s{};
+    y.ibat_ma = warm == 35 ? 3164 : 2350;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 8000 && !s.ffc);
+    ++y.ibat_ma;
+    y.ffc_eligible = 0;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 8000 && !s.ffc);
+    y.ffc_eligible = 1;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 12000 && s.ffc);
+    y.t_cool_c = 12; y.ibat_ma = 10; y.soc_max_pct = 96;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 4320 && s.ffc);
+    y.t_cool_c = 25;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 12000 && s.ffc);
+    y.done = 1;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 8000 && !s.ffc);
+    y.done = 0; y.soc_max_pct = 90; y.ibat_ma = 4000;
+    CHECK(piano_charge_cp_ibat_ma(&y, &s) == 8000 && !s.ffc);
+  }
   // below 95 %: the stock's fast table; the voltage alone passes the first step, the others wait for their taper current
   PianoChargeCpState f{};
   PianoChargeCpInput d = cpIn(3800, 25, 26, 50);
@@ -1153,14 +1172,14 @@ static void testCp()
   d.ibat_ma = 9040; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 9040);
   d.vbat_max_mv = 4480; d.ibat_ma = 7230; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230);
   d.vbat_max_mv = 4200; d.soc_max_pct = 95;
-  CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230 && f.profile == PIANO_CHG_CP_NORMAL);   // 95 %: the normal table, past 4150
+  CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230 && f.profile == PIANO_CHG_CP_FFC);   // 95 % does not end an active session
   PianoChargeCpState n{};
   PianoChargeCpInput e = cpIn(3800, 25, 26, 96);
   CHECK(piano_charge_cp_ibat_ma(&e, &n) == 8000 && n.profile == PIANO_CHG_CP_NORMAL);
   // the temperature rows, and nothing outside 8 to 55
   struct T {int cool, warm; uint32_t ma;};
-  for (const T &t : {T{7, 20, 0}, T{8, 20, 4520}, T{12, 20, 4520}, T{13, 20, 7232}, T{17, 20, 7232}, T{18, 20, 12000}, T{30, 47, 12000},
-                     T{30, 48, 4520}, T{30, 54, 4520}, T{30, 55, 0}}) {
+  for (const T &t : {T{7, 20, 0}, T{8, 20, 4320}, T{12, 20, 4320}, T{13, 20, 7100}, T{17, 20, 7100}, T{18, 20, 12000}, T{30, 47, 12000},
+                     T{30, 48, 4320}, T{30, 54, 4320}, T{30, 55, 0}}) {
     PianoChargeCpState w{};
     const PianoChargeCpInput c = cpIn(3800, t.cool, t.warm, 50);
     CHECK(piano_charge_cp_ibat_ma(&c, &w) == t.ma);

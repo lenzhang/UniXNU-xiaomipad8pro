@@ -57,7 +57,7 @@ struct Pump {
     in.mca_ready = in.mca_entry = in.contract_valid = in.verify_idle = in.pd_authenticated = 1;
     in.bus_valid = in.gauges_valid = in.cells_valid = in.conn_valid = 1;
     in.vbus_mv = 5000;
-    in.soc_pct = 40;
+    in.soc_pct = 40; in.ffc_eligible = 1; in.ibat_a_ma = in.ibat_b_ma = 1500;
     in.vbat_min_mv = 3880;
     in.vbat_max_mv = 3900;
     in.t_cool_dc = in.t_warm_dc = in.t_conn_dc = 300;

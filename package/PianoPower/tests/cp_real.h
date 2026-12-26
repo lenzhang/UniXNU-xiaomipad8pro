@@ -166,6 +166,7 @@ struct RealController final : Controller {
     if (!have_snap || !rc.sys_stale_ms || now >= snap_at + rc.sys_stale_ms) {snap = fresh; snap_at = now; have_snap = true;}
     PianoCpSys sys = snap;   // stale: the policy's view (health hold, attach, contract, source, temperatures)
     // fresh: the worker's own pack reads (fork C: serviceCp reads the packs each pass)
+    sys.ffc_eligible = 1;
     sys.gauges_valid = fresh.gauges_valid; sys.cells_valid = fresh.cells_valid; sys.soc_pct = fresh.soc_pct;
     sys.vbat_max_mv = fresh.vbat_max_mv; sys.vbat_min_mv = fresh.vbat_min_mv; sys.ibat_a_ma = fresh.ibat_a_ma; sys.ibat_b_ma = fresh.ibat_b_ma;
     // fresh as in the worker (fork C, cp-int): the connector thermistors and the pack temperatures, the health hold (the packs'

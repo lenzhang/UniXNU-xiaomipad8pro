@@ -108,7 +108,8 @@ typedef struct {
     uint64_t pps_ack_ms, pps_bus_ms; /* exact ACK and the subsequent measured VBUS, on this attachment/service */
     uint8_t volt_pending;
     /* the gauges (both packs) */
-    uint8_t gauges_valid;
+    uint8_t gauges_valid, ffc_eligible, done, pack_temps_valid;
+    int32_t soc_high_pct, pack_dc[2];
     int32_t soc_pct;         /* the two packs' charge weighted by capacity */
     int32_t vbat_max_mv, vbat_min_mv;
     int32_t ibat_a_ma, ibat_b_ma;   /* + = charging */
@@ -182,7 +183,7 @@ typedef struct {
 #define PIANO_CPS_IBAT_MAX_MA 12400u      /* stock ibat_max */
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */
 #define PIANO_CPS_TAPER_IBAT_MA 3000      /* the taper end: measured battery current under this ... */
-#define PIANO_CPS_TAPER_POLLS 3           /* ... for three consecutive CV polls (stock: > 3 samples, same window) */
+#define PIANO_CPS_TAPER_POLLS 4           /* consecutive observations on the final row */
 #define PIANO_CPS_REQ_MIN_MV 6000u
 #define PIANO_CPS_REQ_MAX_MV 11000u       /* = BUSOVP (CP-SPEC 11000): the request never reaches the trip */
 #define PIANO_CPS_APDO_MIN_MA 1500u

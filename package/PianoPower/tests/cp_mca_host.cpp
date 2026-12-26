@@ -107,6 +107,7 @@ struct Replay {
             piano_contract_put32(resp + 24 + 12 * i + 4 * j, after ? kAfter[i][j] : kBefore[i][j]);
         break;
       case PIANO_MCA_BUS_VOLTAGE: value = busMv * 1000; busReadMs = now; break;
+      case PIANO_MCA_USB_TYPE: value = 1; break;
       case PIANO_MCA_PD_STATE: value = pdState; break;
       case PIANO_MCA_REAL_TYPE: value = after ? PIANO_MCA_TYPE_PD_PPS : PIANO_MCA_TYPE_PD; break;
       case PIANO_MCA_PD_VERIFIED: value = auth.verified; break;
@@ -449,18 +450,18 @@ void busOcpTracksLiveCurrent() {
   Replay b;
   b.running();
   b.driver.adc.ibus_ma = 4200;
-  b.temp = 100;  // 10.0 C: the stock 8-13 C row, 4520 mA with the buck paused (2260 mA bus), while live ibus is still 4200 mA
+  b.temp = 100;  // 10.0 C: the stock 8-13 C row, 4320 mA with the buck paused (2160 mA bus), while live ibus is still 4200 mA
   b.now += 800;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CC);
-  CHECK(b.plan.ibus_target_ma == 2260);
+  CHECK(b.plan.ibus_target_ma == 2160);
   // BUSOCP must stay above live 4200 mA + 1000 mA margin (= 5000 mA), never slashed to the new target's
   CHECK(b.state.busocp_ma >= 5000);
   // Once PPS steps down and live ibus follows to 1700 mA, BUSOCP follows the target
   b.driver.adc.ibus_ma = 1700;
   b.now += 800;
   b.step();
-  CHECK(b.state.busocp_ma >= 3250 && b.state.busocp_ma <= 3500);
+  CHECK(b.state.busocp_ma >= 3000 && b.state.busocp_ma <= 3250);
 }
 void consecutiveStepDownRenewsLease() {
   Replay b;
