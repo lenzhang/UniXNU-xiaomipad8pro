@@ -767,7 +767,16 @@ class ChargeLink {
         if (prop == PIANO_MCA_FCC && m.queue[i].value > st.fcc_set) st.fcc_full = 0;
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.
-        if (prop == PIANO_CHG_ENABLE && !m.queue[i].value && !disableObligation_) st.disabled = 0;
+        if (prop == PIANO_CHG_ENABLE && !m.queue[i].value && !disableObligation_) {
+          st.disabled = 0;
+          // A connector notification can cancel the restart before its
+          // first byte. Re-evaluate 6/7 on the next pass instead of
+          // waiting for an enable acknowledgement that cannot arrive.
+          if (st.recover_5v && st.kick_stage == PIANO_CHG_KICK_STOPPING) {
+            st.kick_stage = PIANO_CHG_KICK_IDLE;
+            if (st.kick_count) --st.kick_count;
+          }
+        }
         force_ = true;
       }
     }

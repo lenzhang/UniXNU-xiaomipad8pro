@@ -231,8 +231,9 @@ static void loanNeverMasksFaults()
     piano_cp_decide(&b.y, &b.d, &b.s, &b.p);
     CHECK(b.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP, "the loan does not mask the cell overcurrent");
     if (b.p.out.action == PIANO_CP_ACT_STOP) { b.d.switching = 0; b.d.stop_proven = 1; }
-    b.tick(600);   // the stop proof + the guard: the strike is recorded
-    CHECK(b.s.total_errors == 1 && b.s.state == PIANO_CPS_LATCHED, "the strike and the latch");
+    b.tick(600);   // the stop proof and guard precede the latch
+    CHECK(!b.s.total_errors && b.s.exits[PIANO_CPS_EXIT_CELL_OCP] == 1 && b.s.state == PIANO_CPS_LATCHED,
+          "cell OCP latches independently of adapter retries");
   }
   // bus high: the pump's own VBUS above 2 x VBAT + 1200 with the loan live -> BUS_HIGH, not LOAN
   {
@@ -246,7 +247,8 @@ static void loanNeverMasksFaults()
     CHECK(b.s.exit_reason == PIANO_CPS_EXIT_BUS_HIGH, "the loan does not mask the bus overvoltage");
     if (b.p.out.action == PIANO_CP_ACT_STOP) { b.d.switching = 0; b.d.stop_proven = 1; }
     b.tick(600);
-    CHECK(b.s.total_errors == 1 && b.s.retry_ms > b.now, "the strike and the fault retry delay");
+    CHECK(!b.s.total_errors && b.s.exits[PIANO_CPS_EXIT_BUS_HIGH] == 1 && b.s.retry_ms > b.now,
+          "stage overvoltage delays retry independently of adapter retries");
   }
   // and the clean loan is still the exit when only prohibitions stand beside it (no fault anywhere)
   {

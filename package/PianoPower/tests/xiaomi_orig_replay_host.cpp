@@ -114,7 +114,7 @@ struct Rig {
       g.fullMah = 4400; g.remainingMah = 1940;
     }
     props[PIANO_MCA_ICL] = 100; props[PIANO_MCA_CHARGE_ENABLE] = 1; props[PIANO_MCA_TERM_VOLT] = 4400;
-    props[PIANO_MCA_TBAT] = uint32_t(cap::kTbatC); props[PIANO_MCA_PD_STATE] = 1; props[PIANO_MCA_STATUS] = 7;
+    props[PIANO_MCA_TBAT] = uint32_t(cap::kTbatC); props[PIANO_MCA_PD_STATE] = 1; props[PIANO_MCA_STATUS] = 3;  // model the 3.3 A charging gauge pair
   }
 
   // ---- the source and the firmware's readings
@@ -257,6 +257,9 @@ struct Rig {
       mcaNotify(now + 30, 0);
     }
     if (!retcode) props[prop] = value;
+    // Model the charging response to a successful restart. The fixture
+    // supplies the gauge load, but no sequence of charger-status reads.
+    if (!retcode && prop == PIANO_MCA_CHARGE_ENABLE && value) props[PIANO_MCA_STATUS] = 3;
     put32(r + 16, retcode);
     writes.push_back({now - plug, prop, value, busMv});
     push(now + answerMs(), false, r, sizeof r);
@@ -536,9 +539,8 @@ static void nineVolts(Nine answer, const char *name)
   case NineObject2:
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && r.contract.valid && r.contract.mv == 9000 && r.contract.object == 2);
     CHECK(r.count(PIANO_MCA_PD_FIXED) == 1);
-    // the stock 9 V input: the fixed object's and the request's 3000 mA within the 2500 mA ceiling, less the cell derate of a
-    // 44.6 C pack (2 x 250 mA)
-    CHECK(r.props[PIANO_MCA_ICL] >= 2000 && r.props[PIANO_MCA_ICL] <= PIANO_CHG_ICL_ABS_MAX);
+    // The fixed 9 V vote applies even with a decoded 3 A request.
+    CHECK(r.props[PIANO_MCA_ICL] == 1600);
     break;
   case NineUnmapped:
     CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.busMv >= 8000 && !r.contract.valid);
@@ -547,7 +549,7 @@ static void nineVolts(Nine answer, const char *name)
     break;
   case NineIgnored: case NineRefused:
     // never above 5 V: back on the 5 V row for the rest of the attach, one request (and one withdrawal at most), no loop
-    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
+    CHECK(r.link.st.hv != PIANO_CHG_HV_ON && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 1800);
     std::printf("  voltage requests: %u\n", r.count(PIANO_MCA_PD_FIXED));
     CHECK(r.count(PIANO_MCA_PD_FIXED) <= 4);   // the request's bounded tries, then vSafe5V
     CHECK(r.flips(cap::kListVerifiedMs + 20000, cap::kListVerifiedMs + 30000) == 0);
@@ -587,17 +589,30 @@ static void safety()
     CHECK(r.busMv < 6000 && r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0 && r.link.st.hv != PIANO_CHG_HV_ON);
     r.limits();
   }
-  {   // a cool pack (35 C): the same request, and the 9 V input at the stock row's 2500 mA
+  {   // a cool pack (35 C): the same request, and the 9 V input at the stock fixed row
     Rig r(NineObject2);
     for (auto &g : r.packs) g.tempDeciC = 350;
     r.board.milli_c[PIANO_BOARD_TEMP_BATTERY] = 35000;
     r.props[PIANO_MCA_TBAT] = 35;
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
-    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == PIANO_CHG_ICL_ABS_MAX);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == 1600);
     r.runTo(cap::kListVerifiedMs + 90000);   // the charge current's own 30 s raise steps, as on every 9 V session
     summary("pack at 35 C", r);
-    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == PIANO_CHG_ICL_ABS_MAX && r.props[PIANO_MCA_FCC] >= 3000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON && r.props[PIANO_MCA_ICL] == 1600 && r.props[PIANO_MCA_FCC] >= 3000);
+    r.limits();
+  }
+  {   // A disabled PMIC after negotiation recovers at 5 V and requalifies.
+    Rig r(NineObject2);
+    captured(r);
+    r.runTo(cap::kListVerifiedMs + 30000);
+    CHECK(r.link.st.hv == PIANO_CHG_HV_ON);
+    r.props[PIANO_MCA_STATUS] = 7;
+    r.runTo(cap::kListVerifiedMs + 90000);
+    CHECK(r.firstWrite(PIANO_MCA_PD_FIXED, 5000) > 0);
+    CHECK(r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 0) > r.firstWrite(PIANO_MCA_PD_FIXED, 5000));
+    CHECK(r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 1) > r.firstWrite(PIANO_MCA_CHARGE_ENABLE, 0));
+    CHECK(!r.link.st.recover_5v && r.link.st.hv == PIANO_CHG_HV_ON);
     r.limits();
   }
   {   // the connector at 60 C or more: the input at 100 mA and back to 5 V, as before
@@ -624,7 +639,7 @@ static void safety()
     captured(r);
     r.runTo(cap::kListVerifiedMs + 30000);
     summary("0x21010 not 1", r);
-    CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 3000);
+    CHECK(r.count(PIANO_MCA_PD_FIXED) == 0 && r.busMv < 6000 && r.props[PIANO_MCA_ICL] == 1800);
   }
   {   // the firmware answers at its usual speed through the exchange (the slow answers are an inference): the same result
     Rig r(NineObject2);

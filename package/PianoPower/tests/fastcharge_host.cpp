@@ -285,7 +285,7 @@ static void ppsLifecycle() {
   CHECK(!noHealth.untilOn() && !noHealth.count(PIANO_CHG_PPS));
   CHECK(!piano_mca_write_allowed_for(&noHealth.m, PIANO_MCA_PPS, word, 4));
   noHealth.link.cfg.limit = 1; noHealth.link.cfg.resume_pct = 76; noHealth.link.syncPpsOption(noHealth.m);
-  CHECK(!noHealth.untilOn() && !noHealth.count(PIANO_CHG_PPS));
+  CHECK(noHealth.untilOn() && noHealth.count(PIANO_CHG_PPS));
 
   const auto generation = sleep.contract.generation;
   piano_contract_timeout(&sleep.contract, sleep.now);
@@ -300,21 +300,21 @@ static void ppsThermals() {
   CHECK(b.untilOn() && b.icl == 2500);
   auto start = b.writes.size();
   b.skin.virtual_milli_c = 42400; b.ticks(4);
-  CHECK(b.icl == 2500);
+  CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 0);
   b.skin.virtual_milli_c = 42500; b.tick();
-  CHECK(b.icl == 2500);  // first warm sample
-  b.tick(); CHECK(b.icl == 2500);
-  b.tick(); CHECK(b.icl == 2250);
-  b.skin.virtual_milli_c = 43000; b.tick(); CHECK(b.icl == 2000);
-  b.skin.virtual_milli_c = 43500; b.tick(); CHECK(b.icl == 1750);
+  CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 0);  // first warm sample
+  b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 0);
+  b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 1);
+  b.skin.virtual_milli_c = 43000; b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 2);
+  b.skin.virtual_milli_c = 43500; b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 3);
   CHECK(b.link.st.hv_ma == 3000 && b.contract.ma == 3000 && b.fcc == 3500);
   for (int temp : {43400, 43500, 43300, 43500}) {
-    b.skin.virtual_milli_c = temp; b.tick(); CHECK(b.icl == 1750);
+    b.skin.virtual_milli_c = temp; b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 3);
   }
   b.skin.virtual_milli_c = 43200;
-  b.tick(); CHECK(b.icl == 1750);
-  b.tick(); CHECK(b.icl == 1750);
-  b.tick(); CHECK(b.icl == 2000);
+  b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 3);
+  b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 3);
+  b.tick(); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 2);
   CHECK(!b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
   b.skin.virtual_milli_c = 44000; start = b.writes.size(); b.ticks(8);
   CHECK(b.bus == 5000 && b.link.st.pps_skin_hot && b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
@@ -322,7 +322,9 @@ static void ppsThermals() {
   CHECK(b.bus == 5000 && b.link.st.pps_skin_hot);
   b.skin.virtual_valid = 1; b.skin.virtual_milli_c = 41999;
   CHECK(b.untilOn());
-  b.ticks(10); CHECK(b.icl == 2500);
+  b.ticks(10); CHECK(b.icl == 1700 && b.link.st.hv_derate_steps == 0);
+  b.skin.virtual_milli_c = 39000; b.ticks(2); CHECK(b.icl == 1800);
+  b.skin.virtual_milli_c = 32000; b.ticks(2); CHECK(b.icl == 2500);
   b.board.milli_c[PIANO_BOARD_TEMP_CHARGER] = 75000; start = b.writes.size(); b.ticks(12);
   CHECK(b.wrote(PIANO_CHG_PD_FIXED, 5000, start));
   CHECK(b.wrote(PIANO_CHG_PPS, piano_charge_pps_word(9000, 1600), start) && b.icl == 1600);

@@ -441,7 +441,7 @@ static void electricalFaults() {
     b.packs[1].currentMa = 300;
     b.checkFallback();
     b.ticks(700);
-    CHECK(b.plan.latched && b.cp.total_errors == 1 && !b.fetEnabled() && b.starts == 1);
+    CHECK(b.plan.latched && !b.cp.total_errors && b.cp.exits[reason] == 1 && !b.fetEnabled() && b.starts == 1);
     b.plant.detach();
     b.ticks(10);
     CHECK(b.plan.latched && !b.fetEnabled());
@@ -471,11 +471,16 @@ static void electricalFaults() {
   CHECK(b.starts == 2 && b.fetEnabled());
 }
 
-static void busFaultBudget() {
-  scenario = "five I2C failures in a row";
+static void busFaultBudget(bool running) {
+  scenario = running ? "running I2C failures" : "opening I2C failures";
+  const unsigned limit = running ? PIANO_CPS_I2C_ERRORS_MAX : PIANO_CPS_ERRORS_MAX;
   Bench b;
-  for (unsigned fault = 1; fault <= 5; ++fault) {
+  for (unsigned fault = 1; fault <= limit; ++fault) {
     b.openPump(650);
+    if (running) {
+      for (unsigned i = 0; i < 100 && b.cp.state != PIANO_CPS_CC; ++i) b.ticks(1);
+      CHECK(b.cp.state == PIANO_CPS_CC);
+    }
     // A transient address NACK on the real bit-banged ADC read. The bus
     // is usable for the emergency STOP on the same session pass.
     b.plant.faults.push_back({cpsim::BusFault::nak, b.plant.now, b.plant.now + 1});
@@ -486,10 +491,10 @@ static void busFaultBudget() {
     b.checkStop(PIANO_CPS_EXIT_I2C);
     CHECK(b.plan.exit_faults & PIANO_CP_FAULT_BUS);
     b.checkFallback();
-    CHECK(b.cp.total_errors == fault && bool(b.plan.latched) == (fault == 5));
+    CHECK(b.cp.total_errors == fault && b.cp.chip_errors == (running ? fault : 0u) && bool(b.plan.latched) == (fault == limit));
   }
   b.ticks(700);
-  CHECK(b.plan.latched && b.starts == 5 && !b.fetEnabled());
+  CHECK(b.plan.latched && b.starts == limit && !b.fetEnabled());
 }
 
 static void sustainedNack() {
@@ -577,7 +582,8 @@ int main() {
   healthHold();
   thermalAndSensorStops();
   electricalFaults();
-  busFaultBudget();
+  busFaultBudget(false);
+  busFaultBudget(true);
   sustainedNack();
   ppsRefreshTimeout();
   mippsTimeout();
