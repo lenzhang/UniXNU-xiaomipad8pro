@@ -168,6 +168,8 @@ static uint64_t gTimerStatsHz = 0;
 static uint64_t armcpu_ipi_sent = 40, armcpu_ipi_interrupts = 39;
 static volatile uint64_t armcpu_irq_long_drains = 2;
 static volatile uint32_t armcpu_irq_drain_most = 4294967295u, armcpu_irq_drain_id = 336;
+static volatile uint64_t armcpu_spi_storm_count = 3;
+static volatile uint32_t armcpu_spi_storm_id = 332;
 static constexpr uint64_t NSEC_PER_SEC = 1000000000;
 static uint64_t rate, current;
 static uint64_t deadline() { return 70000; }
@@ -226,7 +228,7 @@ int main() {
   assert(strstr(buffer, "hz=19200000 ipi_sent=40 ipi_taken=39\\n"));
   assert(strstr(buffer, "cpu0 awake 0/0/0/0 max_us=0\\n"));
   assert(strstr(buffer, "cpu7 idle 0/0/0/5 max_us=2000\\n"));
-  assert(!strcmp(strstr(buffer, "drains "), "drains long=2 most=4294967295 id=336\\n"));   // last, so older readers keep theirs
+  assert(!strcmp(strstr(buffer, "drains "), "drains long=2 most=4294967295 id=336 storms=3 line=332\\n"));   // last, so older readers keep theirs
   assert(armcpu_timer_stats_format(buffer, 1) == 0 && buffer[0] == '\\0');
   assert(armcpu_timer_stats_format(buffer, 4) == 3 && strcmp(buffer, "hz=") == 0);
 }
@@ -261,7 +263,7 @@ int main() {
 #define ARMCPU_SMP_SLOTS 8
 #define panic(...) abort()
 """ + '\n'.join(record) + """
-static uint64_t gTimerStatsHz, armcpu_timer_interrupts, armcpu_ipi_interrupts, armcpu_spi_unhandled;
+static uint64_t gTimerStatsHz, armcpu_timer_interrupts, armcpu_ipi_interrupts, armcpu_spi_unhandled, armcpu_core_spi[8], armcpu_core_empty[8];
 static uint32_t armcpu_irq_phase, armcpu_irq_id, armcpu_core_timer[8], armcpu_core_sgi[8], armcpu_spi_unhandled_id, gDist = 1;
 static bool diagnosePower, gSpiIpi;
 static constexpr uint32_t kIpiSpiBase = 1008;
@@ -308,6 +310,7 @@ int main() {
         return body
 
     def run_storm(self, name, text, main):
+        lines = re.search(r'^extern "C" size_t armcpu_irq_lines_format .*?^}', text, re.DOTALL | re.MULTILINE)
         spi = re.search(r'^#define ARMCPU_SPI_SLOTS 24\n.*?^static bool spiDispatch .*?^}', text, re.DOTALL | re.MULTILINE).group()
         owners = re.search(r'^// Readback after configuration.*?^extern "C" uint64_t armcpu_spi_count .*?^}', text,
                            re.DOTALL | re.MULTILINE).group()
@@ -317,7 +320,7 @@ int main() {
         code = code.replace('reinterpret_cast<volatile uint64_t *> (gDist + 0x6000 + 8 * intid)', '&gRoute[intid]')
         fixture = self.root / f'{name}.cpp'
         guard = '#define ARMCPU_STORM_GUARD 1\n' if 'struct ArmCpuSpiGuard' in text else ''
-        fixture.write_text(guard + '#include "armcpu-storm-model.h"\n' + code + '\n' + self.interrupt_body(text) + '\n#include "armcpu-storm-world.h"\n' + main)
+        fixture.write_text(guard + '#include "armcpu-storm-model.h"\n' + code + '\n' + self.interrupt_body(text) + '\n' + (lines.group() if lines else '') + '\n#include "armcpu-storm-world.h"\n' + main)
         binary = self.root / name
         subprocess.run(['c++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-variable',
                         '-pthread', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
@@ -515,6 +518,58 @@ int main() {
   assert(armcpu_spi_storm_count == storms && armcpu_timer_interrupts > 1000);
 }
 """)
+
+    def test_irq_lines_name_the_storm(self):
+        """machdep.armcpu_irq_lines (0012): one read names the line; the text fits the sysctl's 4096 bytes at every counter's end."""
+        self.run_storm('lines', self.text, """
+static bool has(const char *text, const char *line) { return strstr(text, line) != nullptr; }
+int main() {
+  static char text[4096];
+  World w;
+  attach(265, served);
+  attach(336, stuck);
+  assert(armcpu_spi_attach_masked(332, false, stuck, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+  assert(armcpu_spi_share(265, stuck, nullptr) == kIOReturnSuccess);   // a second handler has no line of its own
+  w.source(265, 1000, 1);
+  w.run(now + ms(100));
+  level[336] = true;
+  while (enabled(336)) w.step();
+  gInterrupts = false;
+  ArmCpu().interrupt();                                   // nothing pending: an entry that takes nothing
+  gInterrupts = true;
+  size_t used = armcpu_irq_lines_format(text, sizeof text);
+  assert(used == strlen(text));
+  assert(has(text, "irq 336 n=1750 storms=1 deaf=0 next_ms=20 off=guard\\n"));
+  assert(has(text, "irq 332 n=0 storms=0 deaf=0 next_ms=10 off=driver\\n"));
+  assert(has(text, "irq 265 n=1") && strstr(strstr(text, "irq 265") + 1, "irq 265") == nullptr);
+  assert(has(text, " none=1\\n") && has(text, "cpu7 spi=0 timer=0 ipi=0 none=0\\n") && !has(text, "unhandled"));
+  // Every counter at its end and every slot used.
+  for (unsigned n = 0; n < 8; ++n) {
+    armcpu_core_spi[n] = armcpu_core_empty[n] = UINT64_MAX;
+    armcpu_core_timer[n] = armcpu_core_sgi[n] = UINT32_MAX;
+  }
+  while (armcpu_spi_attach(1000 - gSpiUsed, false, stuck, nullptr, nullptr, nullptr) == kIOReturnSuccess) {}
+  for (unsigned slot = 0; slot < ARMCPU_SPI_SLOTS; ++slot) {
+    gSpi[slot].count = UINT64_MAX;
+    gSpiGuard[slot].storms = UINT64_MAX;
+    gSpiGuard[slot].deaf = UINT64_MAX;
+    gSpiGuard[slot].level = kStormDoublings;
+    gSpiGuard[slot].off = 3;
+  }
+  armcpu_spi_unhandled = UINT64_MAX;
+  used = armcpu_irq_lines_format(text, sizeof text);
+  assert(used == strlen(text) && used < sizeof text - 1 && has(text, "unhandled n=18446744073709551615 id=0\\n"));
+  for (size_t size : {0, 1, 7, 100}) {                    // a short buffer is cut, never overrun
+    text[size] = 'x';
+    used = armcpu_irq_lines_format(text, size);
+    assert(used < (size ? size : 1) && text[size] == 'x');
+  }
+}
+""")
+        patch = (REPO / 'patches/k27/0178-k27-armcpu-irq-lines.patch').read_text()
+        self.assertIn('const size_t size = 4096;', patch)
+        self.assertIn('SYSCTL_PROC(_machdep, OID_AUTO, armcpu_irq_lines,', patch)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 12:30:00 +0800
+Subject: [PATCH] k27: machdep.armcpu_irq_lines, the interrupts of every line and core
+
+machdep.armcpu_irq_lines (root) names every interrupt source of ArmCpu: per core the SPIs, timer interrupts and IPIs taken and the
+entries that found none, per line its interrupts, its storms and who has it off. Two reads a second apart name a line that holds a
+core. The text is armcpu_irq_lines_format (ArmCpu patch 0012).
+
+SPDX-License-Identifier: APSL-2.0
+
+---
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index d50a9f4..313281d 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -116,6 +116,28 @@ SYSCTL_PROC(_machdep, OID_AUTO, armcpu_timer_stats,
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+     0, 0, sysctl_armcpu_timer_stats, "A",
+     "Virtual timer interrupt lateness and IPI totals");
++
++extern size_t armcpu_irq_lines_format(char *buffer, size_t size);
++
++static int
++sysctl_armcpu_irq_lines SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	const size_t size = 4096;
++	char *buffer = kalloc_data(size, Z_WAITOK);
++	if (buffer == NULL) {
++		return ENOMEM;
++	}
++	const size_t used = armcpu_irq_lines_format(buffer, size);
++	const int error = SYSCTL_OUT(req, buffer, used + 1);
++	kfree_data(buffer, size);
++	return error;
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, armcpu_irq_lines,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
++    0, 0, sysctl_armcpu_irq_lines, "A",
++    "Interrupts taken per core and per line, storms and the lines held off");
+ #endif
+ 
+ #if DEVELOPMENT || DEBUG

@@ -31,10 +31,10 @@ again last; `PIANO_K27_HELD_PATCHES=1` keeps it in the kernel.
 | 0075 | User VA 47-bit (`piano-uva47`, default **1**; `piano-uva47=0` = the course before, for an A/B on one image): with `ARM_PARAMETERIZED_PMAP` (BCM2837.h) every user pmap (task, shared region, commpage) takes `pmap_pt_attr_4k_u47` (4 KiB, root level 0, 4 levels, valid mask from `T0SZ_HW` 17: 2^47, commpage nested at L1) and TTBR0 is its root (0010's one-entry L0 shim only for a level-1 root); the kernel pmap keeps the native 39-bit level-1 attribute; `pmap_user_va_bits` from the attribute; `MACH_VM_MAX_ADDRESS` 0x7FFFFE000000, `VM_USER_STRIP_MASK` and `machdep.virtual_address_size` from `T0SZ_HW` (47). `=0`: the native attribute, the shim and `arm64_pmap_max_offset_default` 0x7FFE000000 (y12k's 512 GiB). One console line `piano-uva47: user VA 47 bits (T0SZ 17, L0 root)` / `... 39 bits (piano-uva47=0)`. Why: Chrome's V8 sandbox (1 TiB + guards) and its WebGPU shared pages (LT-B8). Adds `osfmk/arm/pmap/pmap_uva47_policy.h` = `tooling/k27/piano-uva47/pmap_uva47_policy.h` (host-tested: `tooling/k27/test-uva47.sh`, an independent ARMv8 4 KiB walker; the built kernel: `tooling/k27/check-uva47-kc.py`; on the tablet: `tooling/native/vaprobe.c`). Applies on 0070 + 0074 (and 0071). Kernel `kernel-k273-0075-native.macho` |
 | 0076 | Read-only `kern.piano_bootargs` on arm64 exports the full `PE_boot_args()`, including the 0066 ADT tail. The USB shell, USB network address, rotation and brightness sync helpers use it with a legacy fallback. Host tests run through [test-piano-bootargs.sh](../../tooling/k27/test-piano-bootargs.sh); the built kernel (or, with `--kc`, its collection): [check-piano-bootargs-kc.py](../../tooling/k27/check-piano-bootargs-kc.py) (`--baseline` on a 0075 kernel is the known negative). Applies on 0070 + 0074 + 0075. Kernel `kernel-k273-0076-native.macho` |
 | 0077 | Selects Normal write-combining only for explicit WC mappings of validated R1 GPU reservations with `piano-gpu-tier=1` or `=2`. The reservations stay outside XNU-managed DRAM. The boot default is 0. The 27.3 preparer requires `PIANO_K27_GPU_TIER_WC=1` and uses its own clone by default. Building the CI kernel through `K27_TREE_TOP=0077` also selects the patch explicitly. [Host policy test](../../tooling/k27/test-piano-gpu-wc.py). **Retired on the unified memory line (0130-0137):** a run counts only below the window, and the probed window starts at the DDR base 0x880000000, so no run is selected with or without `piano-gpu-tier` ([host test](../../tooling/k27/test-k27-memory-kernel.py)); the patch stays in the series until the `-wc` variant and the tier readers go with the driver pools |
-| 0120 | `piano-vm-stats-quiet=1` limits oversized host VM statistics count warnings to five per boot and retains the Mach reply and DTrace event. |
+| [0120](0120-k27-host-vm-stats-newer-revision.patch) | HOST_VM_INFO64 returns the largest supported revision that fits. A 104-word macOS 27.3 request gets 62 words. Larger capacities still work and trigger the byte-count diagnostic on fresh samples. [Source](NOTICE-full-vmstats-1227.md) |
 | 0121 | `piano-pmap-remove-batch=1` caps a remove batch at 128 leaf entries without crossing an L2 twig or the requested end. |
-| 0122 | `piano-vm-pageout-balance=1` uses the macOS 27/36 divisors and skips the jetsam file-cache override. The compressor space and free-memory safeguards still apply. |
-| 0123 | `piano-vm-4k-free-limits=1` scales the base reserve, minimum and target caps to 6800, 14000 and 16000 pages on runtime 4 KiB macOS. |
+| 0122 | `piano-vm-pageout-balance=1` uses the macOS 27/36 divisors and skips the jetsam file-cache override. The compressor space and free-memory safeguards still apply. **Retired by 0197:** without `CONFIG_JETSAM` XNU has that balance itself, and the argument is gone. |
+| 0123 | `piano-vm-4k-free-limits=1` scales the base reserve, minimum and target caps to 6800, 14000 and 16000 pages on runtime 4 KiB macOS. The argument is gone since 0199: the caps follow the page size. |
 | 0124 | `piano-vm-idle-compress=1` starts a throttled 4 KiB worker on systems above 4 GiB with the compressor active and swap inactive. It checks pressure, hibernation and compressor headroom and exposes read-only counters. |
 | 0125 | `piano-icache-pipt=1` selects regional invalidation only when every logical CPU advertises PIPT with a compatible line size. The required and eligible masks are read-only. |
 | 0126 | `piano-cache-ccidx=1` reads the 64-bit CCSIDR layout only on CPUs advertising FEAT_CCIDX. The boot CPU reports activation through `vm.piano_ccidx_used`. |
@@ -55,8 +55,8 @@ again last; `PIANO_K27_HELD_PATCHES=1` keeps it in the kernel.
 | [0144](0144-k27-print-why-the-inherited-DMA-reads-answered-piano-inherited-dma-why.patch) | Why the loader's inherited-DMA reads answered as they did, on the console (read only, no boot argument): right after 0143's lines `ml_adopt_outside_memory` decodes `/chosen/piano-inherited-dma-why` (8 u32 DarwinBoot 0006 writes after its Final read when the ADT carries the zeroed 32-byte placeholder; firmware `InheritedDma.h` `ExtraRamWhyEncode`): `piano-inherited-dma-why: before <count|unknown> N <reason> <controller>; final ... a 0x.. b 0x..` (the first gate that answered -1 and the two register words that decided it, e.g. `device-running dwc3` with DCTL/DSTS and a `RUN_STOP/CSFTRST/DEVCTRLHLT` line), `stop <stopped|not stopped>, ufs <verdict> (N pauses), usb <verdict> (N pauses)`, `pil gate 0x.. (mpss, adsp, dma, adopted), finalize N; adsp before .., hand-off ..` and the raw `words`; or one line `absent` / `malformed N bytes` / `not written (0x..)` / `no /chosen`. The names are the firmware's. Host test: `tooling/kernel/test-outside-kept-print.py` (pins every line, checks the name tables against DarwinBoot 0006 number by number and decodes the records the firmware test encodes; `--kernel` checks a built kernel). Not run on a tablet yet |
 | [0145](0145-k27-piano-boot-guard-retry-an-installed-boot-retries-a-guard-reset.patch) | An installed boot retries a guard reset before it parks: `piano-boot-guard-retry=N` (default 2, clamped to the pre-XNU 0x4A guard's MAX_FAILS; 0: off, today's course) and `data-persist=2` (every installed ESP macos entry; every RAM image is 0) gate it, the count of consecutive guard resets lives in PMIC SDAM `0x7100[0x4B]` (0x00 clean, `0x50 \| count` ours, anything else foreign and never written, read and written under 0097's SPMI bus word). A stuck CPU, a no-milestone verdict and the `hang-at` test (before the CPUs stop: no XNU code runs at the bite) print `piano-boot-guard: reset 1 of 2, reason normal, next boot: macOS` and write count + reason normal while the count is below N; from the (N+1)-th reset on, a foreign cell, a write that fails and a restart that began (0069's word) park with their own lines, so the park stays USB-recoverable. The healthy decision clears the cell (`retry count cleared`); `machdep.piano_boot_guard` gains `retry N/prev, resets prev`; a whole-system hang, a bite with the reason still bootloader and a panic never come through the retry. Design and the tablet gate: `docs/boot-guard.md` "The installed boot's retry". Host test: `tooling/k27/test-piano-guard.sh` (the retry policy under `-Werror` and the sanitizers, and 0063 + this patch give the host header byte for byte). Not run on a tablet yet |
 | [0141](0141-k27-piano-boot-guard-dumps-what-every-CPU-was-doing-before-the-hung-CPU-reset.patch) | The boot guard's hung-CPU dump (diagnostic only, no boot argument, on with the CPU check): every CPU keeps a 64-byte heartbeat record (`osfmk/arm64/piano_guard_dump.h`), written by that CPU alone from `cpu_signal_handler_internal` (the IPI it took: time, interrupted PC and PSTATE, thread, idle thread or not, ICC_PMR/RPR/IGRPEN1) and around the idle entry (`cpu_idle`, `piano_idle_do`: level, PSCI power_state, inside or not). When the guard declares a CPU hung it prints, after the existing line and before the PSCI reset, a block of `piano-boot-guard: dump:` lines: a head, three lines per CPU, each under 200 characters (the hung one marked HUNG), the 0140 gate (level, in force y/n), ipi_sent/ipi_taken, and the SPMI word of the kexts (owner tag, holder thread and CPU, same hold as the tick before; read only). Nothing calls into another CPU. The lines go through `printf`, so `console_write` mirrors them at once into the pstore RAM mailbox (0055) that `read-xnu-mailbox` reads. Host test: `tooling/kernel/test-boot-guard-hung-dump.py`; format and mailbox in `docs/boot-guard.md` "The hung-CPU dump". Not run on a tablet yet |
-| [0140](0140-k27-piano-cpuidle-psci-states-only-after-smp-bring-up.patch) | `piano-cpuidle`'s PSCI states only after the SMP bring-up (no boot argument, ships on): `piano_cpuidle_init` leaves the level in force at 0 (WFI) and arms a one-shot thread call that raises it to the argument's level once every CPU of the topology is up (processor state >= idle, Init and Started flags, SIGPdisabled clear) on two checks 1 s apart, or at 30 s from the arming at the latest; one console line (`piano-cpuidle: level N in force after SMP bring-up (... ms)`). Linux's cpuidle-psci registers after `smp_init`; ours turned PSCI idle on at EARLY_BOOT, and a secondary that took CPU_SUSPEND while its siblings were in CPU_ON was never resumed ("CPU N took no interrupt across 2 ticks"). `machdep.piano_cpuidle_level` as before (a level set before the gate decides stays); 0062's s2idle park path untouched. Plain-C decisions in `osfmk/arm64/piano_cpuidle_gate_policy.h` (= `tooling/k27/piano-pm/piano_cpuidle_gate_policy.h`; `tooling/k27/test-piano-pm.sh`, `check-cpuidle-gate-patch.py`). Not run on a tablet yet |
-| [0146](0146-k27-vm-compressor-pool-stock-ladder.patch) | The compressor pool's in-kernel default is the memory managed itself: the one pool rule of `osfmk/vm/piano_vm_budget.h`, `piano_vm_compressor_pool_default(max_mem)` returns `max_mem` (plain C), at k27 0137's call site in `vm_compressor_set_size()`, whatever `piano-vm-budget` (the call is no longer under the switch). It is the pool XNU gives a kernel that is not for OSX. A segment is 69,632 bytes of kernel map for the copies of 16 pages of 4 KiB, so the pool holds every page of the unit but one in seventeen as ratio-1 copies and cannot run short before memory itself does: pad1 (14,872,989,696 B managed) 213,594 segments, pad2 (24,741,318,656 B) 355,315, both inside the 22-bit `s_cseg` (the E3 climb of 2026-12-10 took 242,435 and met k27 0137's 164,040). The pool is one kmem claim at init: 13.85 GiB on pad1 (18.85 with the stock freezer reserve of 5 GiB of configured swap) and 23.04 GiB on pad2, inside the kernel map's window of at most 47.99 GiB after 0142 with the zones (12 GiB) and kmem_io (1 GiB) beside it, which leaves 16.14 and 11.94 GiB (k27 0137's pool left 23.59 and 24.35); on the 8/12/16/24 GB table 29.99 GiB are left at the 5116 MiB row and 11.89 GiB at the 23648 MiB row. XNU's own OSX ladder (4x of `max_mem` on both pads: 854,376 and 1,421,261 segments) claims 60.4 and 92.2 GiB and would stop the kernel at `kmem_range_init` on every unit of the table, so the ladder is gone from `vm_compressor_set_size()` and `piano-vm-budget=0` cannot select it. `vm_compression_limit=N` (pages) still pins the pool to `N * 4096` bytes, whatever `piano-vm-budget`: the A/B control on one image; `piano-vm-budget=0` keeps only the idle compressor's fixed budgets, and the pool stays `max_mem`. [Host test at 8/12/16/24 GB](../../tooling/k27/test-piano-vm-budget.py): 11 tests pass, and `test_the_pool_reservation_fits_the_kernel_map` is the acceptance row (the table's twelve rows and both pads). Not run on a tablet yet |
+| [0140](0140-k27-piano-cpuidle-psci-states-only-after-smp-bring-up.patch) | Historical CPU readiness check. 0189 removes the timer and the all-CPU precondition. Keep 0140 in sequence for the intervening patches. |
+| [0146](0146-k27-vm-compressor-pool-stock-ladder.patch) | **Now the least the pool may be: 0198 has XNU's own ladder back and fits it to the kernel VA.** The compressor pool's in-kernel default is the memory managed itself: the one pool rule of `osfmk/vm/piano_vm_budget.h`, `piano_vm_compressor_pool_default(max_mem)` returns `max_mem` (plain C), at k27 0137's call site in `vm_compressor_set_size()`, whatever `piano-vm-budget` (the call is no longer under the switch). It is the pool XNU gives a kernel that is not for OSX. A segment is 69,632 bytes of kernel map for the copies of 16 pages of 4 KiB, so the pool holds every page of the unit but one in seventeen as ratio-1 copies and cannot run short before memory itself does: pad1 (14,872,989,696 B managed) 213,594 segments, pad2 (24,741,318,656 B) 355,315, both inside the 22-bit `s_cseg` (the E3 climb of 2026-12-10 took 242,435 and met k27 0137's 164,040). The pool is one kmem claim at init: 13.85 GiB on pad1 (18.85 with the stock freezer reserve of 5 GiB of configured swap) and 23.04 GiB on pad2, inside the kernel map's window of at most 47.99 GiB after 0142 with the zones (12 GiB) and kmem_io (1 GiB) beside it, which leaves 16.14 and 11.94 GiB (k27 0137's pool left 23.59 and 24.35); on the 8/12/16/24 GB table 29.99 GiB are left at the 5116 MiB row and 11.89 GiB at the 23648 MiB row. XNU's own OSX ladder (4x of `max_mem` on both pads: 854,376 and 1,421,261 segments) claims 60.4 and 92.2 GiB and would stop the kernel at `kmem_range_init` on every unit of the table, so the ladder is gone from `vm_compressor_set_size()` and `piano-vm-budget=0` cannot select it. `vm_compression_limit=N` (pages) still pins the pool to `N * 4096` bytes, whatever `piano-vm-budget`: the A/B control on one image; `piano-vm-budget=0` keeps only the idle compressor's fixed budgets, and the pool stays `max_mem`. Host test: `CompressorClaimTests` of [test-piano-swap.py](../../tooling/k27/test-piano-swap.py). Not run on a tablet yet |
 | [0078](0078-k27-arm64-nojop-dwarf-unwind.patch) | Disables all four address PAC keys at EL0 for NOJOP threads to fix DWARF exception unwinding on FPAC CPUs. The four AArch64 EL0 vectors restore the enables before authenticating kernel pointers. The fix uses patch 0045's compile-time guard and is active once included in the kernel. [Host test](../../tooling/k27/test-arm64-nojop-unwind.py) |
 | [0079](0079-k27-data-systemdata-root-data-volume-flag.patch) | `k27-data-systemdata` (default **1**; `=0` the course before): after the owner Data mount passes stage 4, `native_owner_data_prepare` calls `vfs_setmntsystemdata()`, so `/System/Volumes/Data` reports `MNT_EXT_ROOT_DATA_VOL` (`f_flags_ext` 0x1) as a Mac's Data volume does. Without it LaunchServices records the Data volume's bundles by `/System/Volumes/Data/...` and launches them by that path. Nothing on disk changes; `native_owner_data_systemdata` and one console line `k27: data systemdata N, f_flags_ext 0xX` record it. [Host test](../../tooling/k27/test-k27-data-systemdata.py) |
 | [0080](0080-k27-boot-guard-orderly-reboot-restart-reason-normal.patch) | `piano-boot-guard-orderly` (default **1**; `=0` the course before): `reboot_kernel()`, the reboot(2) path of every orderly restart or power-off from macOS, sets the restart reason normal while the 0063 guard is still armed, once the milestone's exec was seen, unless `RB_PANIC`, `piano-reset-to=bootloader` or a restart has begun (0069's word: PianoDwc3's `reset fastboot` keeps bootloader). The restart is then marked begun. Before, a macOS restart in the guard's first SECS seconds landed in ABL fastboot (`docs/boot-guard.md` §8). Adds `osfmk/arm64/piano_orderly_policy.h` = `tooling/k27/piano-halt/piano_orderly_policy.h` (host-tested: `tooling/k27/test-piano-halt.sh`) |
@@ -69,7 +69,7 @@ again last; `PIANO_K27_HELD_PATCHES=1` keeps it in the kernel.
 | [0088](0088-k27-piano-sleep-sched-scheduled-wakes-dark-wake-and-the-battery-shutdown.patch) | `piano-sleep-sched` (default **0**: nothing changes): macOS's scheduled wakes as the suspend's timer, the dark wake they ask for, and the battery's orderly shutdown. A table of scheduled wakes, one slot per kind (AutoWake / Maintenance / SleepService calendar in UTC seconds, WakeRelativeToSleep in seconds after the next suspend's entry, the platform's battery check every N s while asleep), filled through IOPMrootDomain's `callPlatformFunction("piano-sleep-sched", false, kind, value)` by PianoPolicy's PM settings controller and PianoPower; at each suspend's entry the earliest armed wake becomes 0062's loop timer when it comes strictly before 0062 / 0082's (absolute time, no 600 s cap; stale calendar times dropped, fired ones used up, the relative one used up by the next suspend). That wake is reason `rtc`: IOPMrootDomain's wake branch sets the wake reason `rtc`, claims it and publishes the WakeType of the setting that armed it through `kPowerEventPublishWakeType` without `requestUserActive`, so Maintenance and SleepService stay dark wakes (CPU + Network) and the stock dark wake sleeps again; WakeRelativeToSleep is an Alarm (full unless `darkwake` has 0x100, as stock). `machdep.piano_sleep_sched` (table, counters), `machdep.piano_sleep_sched_test` (root: a Maintenance wake S s from now, -S SleepService, through `setMaintenanceWakeCalendar`); `machdep.piano_sleep` counts `rtc`. `callPlatformFunction("piano-critical-shutdown", false, who, why, grace)`: `kIOPMMessageRequestSystemShutdown` (powerd), then after the grace (60 s) and only if no shutdown has begun `reboot_kernel(RB_HALT)` (0069's power off); (NULL, NULL) cancels in the grace. Adds `osfmk/arm64/piano_sleep_sched_policy.h` = `tooling/k27/piano-pm/piano_sleep_sched_policy.h` (host-tested: `tooling/k27/test-piano-pm.sh`; the wake branch, the stock dark-wake / re-sleep mechanisms and the shutdown path on a read-only source through 0086: `tooling/k27/test-piano-sleep-sched.py <xnu>`). Written against the 27.3 line's tree through 0086; applies unchanged on either 0087 of 2026-11-29 (rpmh wake-set response, gpu-tier region0). Not run on a tablet yet. Kernel `kernel-k273-0088-s0003-opt-native.macho` (0079-0083, 0085, 0086, 0088) |
 | [0089](0089-k27-gpu-tier-region0-normal-write-combining.patch) | On top of 0077 (same switch: `piano-gpu-tier=1` or `=2`, default 0): the region0 GPU records of an S3 FD (bank 0, use 1, inside PianoExtraRam.h's stage-3 GPU spans `fd-kernel` 0xa7000000..0xb8000000, `dxe-gpu` 0xc7400000..0xd4e00000, `dxe-tail` 0xd5200000..0xd7e00000) get the same Normal WC for explicit WC mappings as region1, up to 16 runs. A region0 GPU record that does not fit drops the region0 runs only (PianoA830 closes its pool 2 the same way); a bad region1 record still turns everything off. With the 0002 FD (no region0 GPU records) the kernel behaves as 0077. Boot line `piano-gpu-tier-wc: region0 GPU runs N (k27 0089)` after 0077's. [Host policy test](../../tooling/k27/test-piano-gpu-wc.py) (applies 0089 to 0077's header and checks it against PianoA830's pool 2 at stage 3); `package/include/tests/region0_allow_check.py` keeps its table equal to the header's GPU rows. Kernel `kernel-k273-c13-0089-s0003-opt-native.macho` (0079-0083, 0085-0088, 0077, 0089). Not run on a tablet yet. Retired with 0077 on the unified memory line (0130-0137): its region0 runs lie inside the probed window too, so it selects nothing there |
 | [0090](0090-k27-native-sandbox-grant-list.patch) | `NativeSandboxGrantProcess` becomes a comma list of process names (the UniXNU-sheng form): `native_sandbox_grant` passes when the caller's `proc_selfname` equals one member exactly (no prefix match; a property without a comma behaves as the single name did). One hook, all three of its verdict sites (`is_io_service_open_extended`'s MACF check and the entitlement/sandbox stand-ins). Why: wifip2pd's `Apple80211BindToInterfaceWithService` must `IOServiceOpen` the `PianoWifi80211Uc` that only airportd was granted, so its bind failed and its `kIOMessageSystemWillSleep` callback never acknowledged (`Delays to Sleep notifications: [wifip2pd timed out(30000 ms)]` on every sleep); PianoWifi's `applyInterfaceBinding` sets the property to `airportd,wifip2pd` on the controller and the interface (the private evidence notes). Kernel `kernel-k273-c15-0090-opt-native.macho` (0079-0083, 0085-0088, 0077, 0089, 0090). Not run on a tablet yet |
-| [0091](0091-k27-user-placements-16k-aligned.patch) | `piano-user-align16` (default **1**; `=0` the course before): every placement the kernel is free to choose in a 64-bit arm64 user map starts on a 16 KiB boundary, as on a Mac — the completion of 0047, which covers only `mmap`. The mask (0x3fff) is ORed in `vm_map_locate_space_anywhere`, the one place every non-fixed placement goes through: `vm_map_enter`'s ANYWHERE branch (so `mach_vm_allocate`, `mach_vm_map`/`mach_vm_allocate_kernel`'s mask 0, `vm_map_enter_mem_object`, and mmap again) plus the anywhere callers outside `vm_map_enter` (`mach_vm_remap` ANYWHERE, Mach OOL copyout). `vm_map_store_find_space_random` (JIT random-address policy) passes the mask through now — it dropped it. The loader's ASLR slides round to 16 KiB steps in `load_machfile` (a PIE's segments map FIXED at vmaddr + slide, so the slide decides the image base; arm64 macOS binaries are 16 KiB-linked). Fixed requests keep their address, the kernel map, shared-region submaps (FOURK by design, FIXED base, dyld's own slide) and the commpage are untouched; `hw.pagesize` stays 4096. The hole scans consume the ≤16 KiB alignment slack from the surrounding hole without enlarging the entry; the guard-object path sizes slots/chunks from the mask already (`vmgo_size_to_granule(MAX(mask + 1, size))` — the one place the allocation size effectively rounds up to 16 KiB). Why: V8's `FlagList::FreezeFlags` CHECKs `&v8_flags % 16384 == 0` → the dyld-mapped framework base must be 16 KiB-aligned; Edge/VS Code/Spotify helpers die on 3 of 4 slides (the private evidence notes, option (a)). Boot line `vm: user placements 16 KiB-aligned (piano-user-align16=1)` after "VM bootstrap done". Kernel `kernel-k273-c15b-0091-opt-native.macho` (…, 0090, 0091). Not run on a tablet yet |
+| [0091](0091-k27-user-placements-16k-aligned.patch) | Replaced by 0216, which takes its code out again. `piano-user-align16` (default **1**; `=0` the course before): every placement the kernel is free to choose in a 64-bit arm64 user map starts on a 16 KiB boundary, as on a Mac — the completion of 0047, which covers only `mmap`. The mask (0x3fff) is ORed in `vm_map_locate_space_anywhere`, the one place every non-fixed placement goes through: `vm_map_enter`'s ANYWHERE branch (so `mach_vm_allocate`, `mach_vm_map`/`mach_vm_allocate_kernel`'s mask 0, `vm_map_enter_mem_object`, and mmap again) plus the anywhere callers outside `vm_map_enter` (`mach_vm_remap` ANYWHERE, Mach OOL copyout). `vm_map_store_find_space_random` (JIT random-address policy) passes the mask through now — it dropped it. The loader's ASLR slides round to 16 KiB steps in `load_machfile` (a PIE's segments map FIXED at vmaddr + slide, so the slide decides the image base; arm64 macOS binaries are 16 KiB-linked). Fixed requests keep their address, the kernel map, shared-region submaps (FOURK by design, FIXED base, dyld's own slide) and the commpage are untouched; `hw.pagesize` stays 4096. The hole scans consume the ≤16 KiB alignment slack from the surrounding hole without enlarging the entry; the guard-object path sizes slots/chunks from the mask already (`vmgo_size_to_granule(MAX(mask + 1, size))` — the one place the allocation size effectively rounds up to 16 KiB). Why: V8's `FlagList::FreezeFlags` CHECKs `&v8_flags % 16384 == 0` → the dyld-mapped framework base must be 16 KiB-aligned; Edge/VS Code/Spotify helpers die on 3 of 4 slides (the private evidence notes, option (a)). Boot line `vm: user placements 16 KiB-aligned (piano-user-align16=1)` after "VM bootstrap done". Kernel `kernel-k273-c15b-0091-opt-native.macho` (…, 0090, 0091). Not run on a tablet yet |
 | [0093](0093-k27-exec-let-plugin-hosts-run-keys-off-with-native-PAC.patch) | Adopted from `onepluspad-2pro-macos` `local/0100` (yzddmr6's own patch, 2026-12-01, APSL-2.0; Droid-VM PR #2 lineage): arm64e plugin hosts (the `disable-library-validation` and automator-plugin entitlements, and the shells and script interpreters in `HardeningExceptions.plist`) run with their user keys off on BCM2837 too. Baseline 0009 wrapped the `IMGPF_3P_PLUGINS` override in `#if !defined(BCM2837)` and made `ml_non_arm64e_user_jop_pid()` return 1 because a keys-off thread could not run without per-process key switching; patch 0078 made keys-off run with all four address keys off at EL0 (their `droidvm/pr2-nojop-all-pac-keys-off` is the same change and does not apply on top of ours). The guard is dropped, `ml_non_arm64e_user_jop_pid()` returns 0 again — nothing is signed for a keys-off process ("the user keys are not in use") — and `ml_default_jop_pid()` stays 1 for arm64e processes. Why: an arm64 plugin in such a host (a zsh module, a Python extension, an Audio Unit) passes unsigned function pointers and frames to the arm64e host, which authenticates them; SM8750's FPAC faults on the unsigned pointer — the same PAC failure that killed the plain arm64 apps' unwinding before 0078 (the private evidence notes). No boot argument; rollback is the previous kernel. Host-verified: `git am` and byte-identical reverse on a scratch copy of the read-only c15d tree through 0092. Not run on a tablet yet |
 | [0094](0094-k27-native-sandbox-grant-all.patch) | `native_sandbox_grant` honours the service's `NativeSandboxGrantAll` boolean: a service that set it (the Adreno830 accelerator, from its `NativeAdrenoSandboxGrantAll` setting — `Adreno830Start.cpp:435` `accelerator->setProperty("NativeSandboxGrantAll", kOSBooleanTrue)`, so the kernel property is `NativeSandboxGrantAll`, the C++ constant is `NativeAdrenoSandboxGrantAll`) grants every process's open of that one service in place of the sandbox's verdict, with no name in any list; the comma list (`NativeSandboxGrantProcess`, "airportd,wifip2pd" and the macOS grant list) and every service without the boolean keep the caller's own verdict. One hook, all three of its verdict sites (`is_io_service_open_extended`'s MACF check and the entitlement/sandbox stand-ins). Why: a sandboxed client whose name is not in the list (talagentd's `IOServiceOpen(AGXAccelerator, 0x4147)` for its Vulkan probe) is refused `kIOReturnNotPrivileged` (0xe00002bd) and fails `VK_ERROR_INITIALIZATION_FAILED`; the grant-all covers every sandboxed Metal client with one mechanism, zero per-app entries (the private evidence notes). The driver's own open rules are untouched: only `NativeAdrenoPluginOpenType` (0x4147) and the handoff type are served, the hang/slot guards still refuse, and which processes run the plugin stays the plugin's `NativeAdrenoMetal.clients`. Host-verified: `git apply --check`, `git am` and byte-identical reverse on a scratch copy of the tree through 0090 (0091-0093 touch no line of IOUserClient.cpp). Not run on a tablet yet |
 | [0095](0095-k27-no-global-library-validation.patch) | No global library validation, as in stock macOS: the native kernel builds the iOS-derived `MASTER.arm64.bcm2837`, whose `MACH_BASE` carried `config_library_validation` (`CONFIG_ENFORCE_LIBRARY_VALIDATION`, absent from `MASTER.arm64.MacOSX`), so `cs_library_val_enable` was statically 1, `cs_require_lv()` was 1 for every process and AMFI's `F_CHECK_LV` refused an ad-hoc app's own ad-hoc dylib ("mapping process and mapped file (non-platform) have different Team IDs", AMFI comparing its ad-hoc sentinels; GravityMark, 2026-12-04). The tag is dropped there; the global starts at 0, the `vm.cs_library_validation` sysctl (RD) and the `cs_library_val_enable` boot-arg exist again (both were compiled out, so no boot-arg could fix the old kernel). Per-process `CS_REQUIRE_LV` (hardened runtime, platform binaries) still enforces; no CSR/AMFI change. [Host test](../../tooling/k27/test-k27-no-global-lv.py) |
@@ -176,7 +176,7 @@ sampled independently and grouped by the CPU executing each hook.
 |---|---|
 | negative | A remote negative Prime hint verified under lock with pull enabled |
 | recovered | A verified negative probe found an eligible idle Prime under lock |
-| base / prime | An eligible default or foreground worker (since 0179 also a fixed-priority user thread) went on core on d0 / d1 |
+| base / prime | An eligible default or foreground worker (since 0181 also a fixed-priority user thread) went on core on d0 / d1 |
 | idle | At a base dispatch an unlocked d1 hint indicated an available Prime |
 | ipi | A Prime issued a remote reconsideration request after dropping the lock |
 | local | A base CPU requested a local AST on dispatch |
@@ -188,7 +188,7 @@ reflect a change while acquiring the lock. Sample outside score runs.
 
 Run `python3 tooling/k27/test-piano-prime-pull.py /path/to/staged/xnu`
 against a local tree with 0150 or later. The test stages temporary copies,
-replays 0150, 0151, 0153, 0178 and 0179 with optimizations and ASan/UBSan, then checks mutants.
+replays 0150, 0151, 0153, 0180 and 0181 with optimizations and ASan/UBSan, then checks mutants.
 The simulated 55 µs join orders events. Injected stale reads are adversarial
 inputs. Neither establishes a device timing or the cause of a particular run.
 
@@ -367,7 +367,7 @@ it checks the count before subtracting the larger watermark. Waiters take
 priority only below `vm_page_free_target`. Either refusal increments
 `pressure` once and leaves the run queued for a later attempt.
 
-With a minimum of 14,000 pages, a reserve of 6,928 and a target of
+With a minimum of 14,000 pages, a reserve of 7,312 (0199; 6,928 before it) and a target of
 16,000, a count of 14,016 permits a run without waiters. At 16,000
 the run can proceed even with waiters. The thresholds follow XNU on
 all memory sizes. Patch 0123's scaling and the default mode stay unchanged.
@@ -495,15 +495,241 @@ then a summary.
   lines, the caps, Ctrl-C past the cap, the special reply owner, names of tasks without a process) against a model, plain and with ASan and UBSan (20000 fuzzed stacks: no read outside the stack), checks the
   patch's copies of both headers byte for byte, and that the reference table names the lines of its functions.
 
-### Prime cores for fixed-priority user threads (0178, 0179)
+### Interrupts by line (0178)
 
-[0179](0179-k27-piano-prime-pull-fixed-priority.patch) lets the pull of 0151 fetch user threads with a fixed priority
+[0178](0178-k27-armcpu-irq-lines.patch) adds `machdep.armcpu_irq_lines` (root), the text of ArmCpu's `armcpu_irq_lines_format`
+([ArmCpu patch 0012](../armcpu/0012-irq-line-counters.patch)). It counts always. Two reads one second apart name the line that holds a
+core.
+
+    cpu0 spi=356123456 timer=512345 ipi=90210 none=12
+    irq 336 n=355900000 storms=31 deaf=0 next_ms=1280 off=guard
+
+- `cpuN`: SPIs, timer interrupts and IPIs taken, and `none`, entries that found no interrupt.
+- `irq N`: `n` interrupts of the INTID, `storms` of it, `deaf` windows at storm speed while the guard had it off, `next_ms` the next
+  pause, `off` who has the line off (`driver`, `guard`, both, or `-`). The guard is in
+  [docs/power-irq.md](../../docs/power-irq.md#25-the-storm-guard).
+- `unhandled`: SPIs without a handler, with the last INTID.
+
+### The time a core gets to stop (0179)
+
+[0179](0179-k27-piano-debug-ack-one-second.patch) raises the default of XNU's `debug-ack` timeout from 10 ms to 1 s. A stackshot stops
+every core and panics (`Debugger synch pending on cpu N`) when one does not answer in that time; a core inside a hypervisor call or a
+long interrupt may need longer. macOS takes stackshots by itself for hang and spin reports. The wait ends with the last answer, so
+only a late core makes it longer than before.
+
+- 1 s is far from the boot guard's 32 s bite. While a core is late the others stand still: sound can drop out, a USB or Wi-Fi peer
+  sees a pause, a frame is late.
+- A core that keeps interrupts off for more than 1 s still panics. In a panic the wait delays the record by up to 1 s.
+- `ml-timeout-debug-ack=0` is not the same: the resume then waits without a limit.
+- Tablet test, not run yet: a RAM boot, 200 stackshots at rest and 200 under load. Until it has passed, no stackshot, `spindump` or
+  `sample` on a tablet.
+
+### Idle from launchd (0189)
+
+[0189](0189-k27-full-idle-1227.patch) replaces the 0140 readiness poll and 0182 prime exception.
+After `vm_init_before_launchd()`, 0183's shared mode request precedes ordinary idle and system sleep.
+The daily level is 1 on both clusters with power-down off. CPU affinity selects the Piano DT timings.
+Only PSCI INVALID_PARAMETERS disables the requested level on that CPU. See [power.md](../../docs/power.md) §2.
+
+### The first cluster stays in WFI (0196)
+
+[0196](0196-k27-piano-first-cluster-stays-in-wfi.patch) keeps cpu0-5 out of every PSCI state, awake and in system sleep. All
+CPUs lost in `ret` so far were in that cluster; the last one panicked the first system sleep of 2026-12-27 (`did not come back
+from the park`). cpu6-7 keep 0189's daily level 1. Contained, cause not proven. Host-tested by `tooling/k27/test-piano-suspend.py`
+(the series to 0208: 23 scenarios, CX up). Tablet tests are pending.
+
+### The GIC sleeps around a CPU_SUSPEND (0209): candidate, RAM boot first
+
+[0209](0209-k27-piano-gic-sleeps-around-cpu-suspend.patch) does Linux's steps around every CPU_SUSPEND (the CPU interface's
+group off, `GICR_WAKER.ProcessorSleep` set, both undone after it, only with `GICD_CTLR.DS` set) and gives cpu0-5 `ret` back.
+Not proven to be why cpu3 and cpu5 were lost. Host-tested with `tooling/k27/piano-pm/test-piano-gic-suspend.py`; the suspend
+model (`tooling/k27/test-piano-suspend.py`) passes 23 of 23 with 0196 and 0209 and has CX off for 119997 of 120198 ms. If it
+passes on the tablet, `docs/power.md` §2.2 and the regress row `cpuidle-8-cpus-idle` change with it; until then they describe 0196.
+
+### A cover closed during the sleep (0186)
+
+[0186](0186-k27-piano-cover-closed-in-sleep-wakes-on-opening.patch) changes 0062's wake sources. A cover closed at entry
+qualifies immediately. If the tablet falls asleep with the cover open, the Hall line must read closed for at least one
+second by the architected counter, even during a burst of interrupts. Two open readings then wake the tablet. A closed or
+unreadable sample disables keyboard wake for that suspend. No new boot argument or switch. See [power.md](../../docs/power.md)
+§3.3 and [NOTICE](NOTICE.md) for attribution. Host-tested with `tooling/k27/test-piano-pm.sh`. Tablet tests are pending.
+
+### Encrypted swap, its budget and the compressor's sizing (0197 to 0200)
+
+From yzddmr6/onepluspad-2pro-macos ([full-swap-1227.UPSTREAM](full-swap-1227.UPSTREAM)); [docs/swap.md](../../docs/swap.md)
+has the whole path. No new boot argument.
+
+- [0197](0197-k27-macos-vm-options-encrypted-swap.patch): `VM_BASE` of `MASTER.arm64.bcm2837` is the one of `arm64.MacOSX`.
+  `ENCRYPTED_SWAP` comes in: the segments went to the swap files in plaintext. `CONFIG_JETSAM`, `CONFIG_FREEZE`,
+  `CONFIG_VPS_DYNAMIC_PRIO`, `CONFIG_PHANTOM_CACHE`, `CONFIG_SECLUDED_MEMORY`, `CHECK_CS_VALIDATION_BITMAP` and
+  `CONFIG_MAP_RANGES` go. **The options change kernel structures: build the kext SDK and every native kext again from
+  this kernel.**
+- [0198](0198-k27-macos-swap-budget-kva-compressor.patch): 100 swap files of 1 GiB, not 5. The compressor's claim is half of the
+  kernel VA the other claims leave, never less than the memory managed: 16.78 GiB (258,665 segments) on the 16 GB unit,
+  23.04 GiB (355,315) on the 24 GB unit.
+- [0199](0199-k27-free-reserve-4k-parity.patch): `COMPRESSOR_FREE_RESERVED_LIMIT` is 512 pages of 4 KiB, 2 MiB as on a Mac.
+- [0200](0200-k27-footprint-suspend-debug-only.patch): `vm.footprint_suspend` and `vm.footprint_suspend_allowed` only in DEBUG
+  kernels.
+
+[Host test](../../tooling/k27/test-piano-swap.py): 20 tests on the kernel's own code. Not run on a tablet yet.
+
+### A system sleep that can reach CX off, and wakes that survive it (0205 to 0208)
+
+These need each other in this order, and the drivers of the same date: with these patches alone a USB, UFS or PCIe clock left on in a
+sleep stalls the SoC until its watchdog. No boot argument and no switch. See [power.md](../../docs/power.md) §3.8 and
+[NOTICE-full-suspend-1227](NOTICE-full-suspend-1227.md) for attribution. Host-tested with `tooling/k27/test-piano-suspend.py` and
+`tooling/k27/test-piano-rtc-set.py`. Tablet tests are pending. With 0196 alone in the series cpu0 waits in WFI in a system sleep too, so `ss3` is
+not asked for and CX stays up: the wakes, the cancel and the clock are what these patches give; 0209 gives cpu0-5 `ret` back (host model: CX off).
+
+- [0205](0205-k27-piano-rpmh-one-owner-sleep-and-wake-sets.patch): the kernel owns every vote the CPUs' side sends to RPMh and writes
+  the sleep and wake sets at each suspend. It removes the table and the argument of 0086 and 0087.
+- [0206](0206-k27-piano-sleep-wake-sources-through-the-pdc.patch): the power key, volume-down, the charger, the cover, the keyboard and the
+  RTC alarm are interrupts that outlive CX; the alarm also feeds the watchdog. The suspend's record is kept in the PMIC.
+- [0207](0207-k27-piano-sleep-cancel-without-an-argument.patch): a driver's cancel of the sleep needs no argument.
+- [0208](0208-k27-piano-rtc-keeps-a-time-that-was-set.patch): a time that is set is written to the RTC's offset cell and is there at the
+  next boot.
+
+### Prime cores for fixed-priority user threads (0180, 0181)
+
+[0181](0181-k27-piano-prime-pull-fixed-priority.patch) lets the pull of 0151 fetch user threads with a fixed priority
 of 31 or more, and fetch the highest priority first. WindowServer's main thread (79) is one: it woke with both Prime CPUs
 busy, started on a base CPU and stayed there, because a freed Prime CPU fetched time-share threads only. A pull still needs
 an idle Prime CPU and displaces nobody. Real-time, bound, affinity and kernel_task threads stay out. It has no switch of its
-own and is active wherever 0151 is (`piano-oryon-prime-pull=1`). It is the last patch of the series: delete the file to drop it.
+own and is active wherever 0151 is (`piano-oryon-prime-pull=1`). Later patches do not depend on it: delete the file to drop it.
 
-[0178](0178-k27-piano-ws-main-cpu-time.patch) adds the read-only `machdep.piano_ws_main_us`: eight numbers, the microseconds
+[0180](0180-k27-piano-ws-main-cpu-time.patch) adds the read-only `machdep.piano_ws_main_us`: eight numbers, the microseconds
 WindowServer's main thread ran on cpu0 to cpu7 since boot. The Prime share is (cpu6 + cpu7) / all of them, between two reads.
 Time in interrupts counts, so a busy interrupt line on cpu0 shows up in the first number. The counter needs the same boot
 argument. `tooling/k27/test-piano-prime-pull.py` covers both patches.
+
+### Application startup and shared-cache reads (0190, 0191)
+
+[0190](0190-k27-full-launch-1227-development.patch) keeps the DEVELOPMENT
+driver interfaces and extended panic log while dropping Mach and IOKit
+assertions and XNU power-on tests. DEBUG retains its checks.
+
+[0191](0191-k27-full-launch-1227-shared-cache.patch) lets the pager cluster
+missing 4 KiB neighbours within the same 16 KiB slide page. It returns
+interruption and busy results after releasing the slide buffer.
+Run `nice -n 19 python3 -B tooling/k27/tests/full_launch_1227.py --baseline "$K27_BASELINE_DIR"`
+with the pinned DroidVM patch directory.
+
+### Real-time work intervals and personas (0201, 0202)
+
+macOS's libsystem calls kernel operations that Apple's published source leaves out. 0201 and 0202 add two of them; the work-interval
+privilege (0193) and the compositor groups (0194) are already in the series. They have no boot argument and are on by default.
+[NOTICE-full-work-1227.md](NOTICE-full-work-1227.md) has the attribution.
+
+- [0201](0201-k27-work-interval-instance-start-update-finish.patch): `work_interval_ctl` operations 6, 7 and 8 start, update and
+  finish one instance of a work interval, which is how an audio workgroup marks each buffer. They used to fail with `ENOTSUP`. The
+  caller must be the process that created the interval. The performance controller gets the times if it registered for them
+  (callbacks version 7); otherwise the instance number stays 0 and libsystem skips the update and the finish.
+- [0202](0202-k27-persona-pidinfo-by-audit-token.patch): persona operation 10 returns the persona of the process that an audit token
+  names. It used to fail with `ENOSYS`. A token of a process that has exited, or of an earlier program in the same process, gives
+  `ESRCH`. Only root can ask about another process, as with the lookup by process ID.
+
+Host tests: `tooling/k27/test-k27-work-interval.py`, `test-k27-persona-token.py` and `test-k27-clutch-ageout.py` (the 0194 arithmetic)
+take an XNU tree (`--parent` shows the failures without the patches, `--mutants` tries broken variants); `test-work-interval-upstream.sh`
+needs none. Tablet tests are pending.
+### Restart into Fastboot once (0203)
+
+[0203](0203-k27-piano-orderly-fastboot.patch) adds `machdep.piano_next_fastboot` (root, default 0). `piano-power-settings`
+sets it for Piano Monitor's "Restart to Fastboot"; the next orderly restart writes ABL's restart reason (0057) and claims the
+restart (0069), as the console's `reset fastboot` does. The boot menu's default system does not change. A power-off, a thermal
+shutdown or a panic drops the request. `tooling/k27/test-piano-orderly-fastboot.py` runs the patch's own lines on the host.
+
+
+### The system cache's slices from early boot (0204)
+
+[0204](0204-k27-piano-system-cache-slices.patch) programs the LLCC once, at the end of `STARTUP_SUB_EARLY_BOOT` and so before any kext: ISLAND1 (12) gets
+its reserved ways and stays inactive; CPUSS (1), GPU (9), GPUHTW (11), MMUHWT (18) and WRCACHE (31) are configured and activated. It
+writes through the broadcast-OR window only; the broadcast-AND window aborts on Piano and is never touched. CPUSS has no write SCID,
+measured on this board. No boot argument or switch. The table and its order are `tooling/k27/piano-pm/piano_llcc_slices.h`, which the
+patch adds byte for byte. Host-tested with `tooling/k27/test-piano-pm.sh`. See [gpu.md](../../docs/drivers/gpu.md) "The system cache"
+and [NOTICE](NOTICE.md). Tablet tests are pending.
+
+### Natural alignment for large anonymous reservations (0210)
+
+[0210](0210-k27-naturally-align-large-prot-none-anon-mmap.patch) naturally aligns non-fixed 64-bit anonymous `PROT_NONE` mappings of at least
+256 MiB on 4 KiB `!ARM_LARGE_MEMORY` arm64 kernels. The alignment is the largest power-of-two divisor of the mapping size, capped at 128 GiB;
+on `KERN_NO_SPACE` it halves in bounded steps back to the existing `anywhere_mask`, preserving the stock fallback rather than introducing a false
+`ENOMEM`. `MAP_FIXED`, 32-bit mappings, other protections and file-backed mappings are unchanged. This lets Chromium/Electron/V8/Oilpan reserve
+aligned cages directly instead of over-reserving and trimming within the 448 GiB 39-bit user VA. The alignment is always on;
+`debug.piano_mmap_large_align_hits` counts aligned placements. The MIT source and attribution are in [NOTICE](NOTICE.md).
+`tooling/k27/test-k27-mmap-align.sh` runs seven host-model groups under ASan/UBSan and requires the unpatched control to fail its alignment check.
+The patch is host-tested only; no kernel build or tablet run has been done.
+
+### Virtual member function pointers on upstream clang (0211)
+
+[0211](0211-k27-osmemberfunctioncast-resolve-virtual-thunks.patch) repairs `OSMemberFunctionCast` of a virtual function when the kernel is
+built by upstream clang, which lacks `__builtin_load_member_function_pointer`. `OSMetaClassBase::_ptmf2ptf` now recognises the compiler's
+shared arm64e vfpthunk (with or without BTI and its xpacd check, and at any vtable slot offset), loads the authenticated vtable entry of
+`self` and resigns it as a function pointer, so `IOServicePM`'s `powerChangeDone` override check and `IOWorkLoop`'s `checkForWork`
+comparison see the per-object function as on an Apple-clang kernel. Apple clang still uses the builtin and its code is unchanged. 0211
+drops droidvm 0015's `IOWorkLoop` workaround (all non-passive event sources active). `tooling/k27/test-k27-osmemberfunctioncast.py`
+compiles `tooling/k27/osmemberfunctioncast/test_osmfc_host.cpp` with Apple clang and upstream clang for arm64e (with and without BTI) and
+runs the override, deep-vtable and non-virtual cases; the upstream unpatched control reports the shared thunk. Host-tested only; no
+kernel build or tablet run has been done. The attribution is in [NOTICE](NOTICE.md).
+
+### The boot progress meter's handoff (0212)
+
+[0212](0212-k27-boot-progress-meter-latches-at-the-read-value.patch) makes the kernel progress meter (`vc_progressmeter`) stop at
+the value a userland reader took from `kern.progressmeter`. Installer Progress and loginwindow read the sysctl once as their
+starting percentage (`LoginProgress -[startingPercentage]`: `value * 100 / 1024`) and scale their stages over the remainder;
+the time-driven kernel meter used to keep advancing to WindowServer's first frame, so pad1 Boot 1 (W-257) stepped back from
+27 % to 7 % at kernel +5 s. The first read while the kernel meter runs latches the value (`vc_progressmeter_handoff`), the task
+stops rescheduling there, and a later user-meter write is clamped to `max(handed_off, value)`. The policy is
+`osfmk/console/piano_progress_handoff.h` = `tooling/k27/piano-pm/piano_progress_handoff.h`, host-tested with
+`tooling/k27/test-piano-pm.sh`. Host-only; no tablet run.
+
+### Platform error panics name the fault (0213)
+
+[0213](0213-k27-platform-error-panic-names-pc-esr-far.patch) names `pc`, `lr`, `esr` and `far` in
+`arm64_implementation_specific_error`'s panic string (osfmk/arm64/sleh.c), the fallback `arm64_platform_error` takes for
+an unhandled platform error. A synchronous external abort on a kernel load/store (2026-12-28, 11,924 ms boot) used to
+panic with only "Unhandled implementation specific error", so the 0175 record lost the faulting instruction and address.
+The next one shows them in the console and `machdep.piano_last_console_tail`. Kernel build only; no tablet run.
+
+### The first cluster stays in WFI again (0214)
+
+[0214](0214-k27-piano-first-cluster-stays-in-wfi-again.patch) takes cpu0-5 out of `ret` again, which 0209 had given back. On pad1
+(2026-12-28, 0209 in the kernel, `GICD_CTLR 0xd0`: DS set) cpu3 did not come back from the park after a 12 s sleep, so 0209 is not
+the cure for 0196's fault. cpu6-7 keep `ret` with 0209's steps. Contained, cause not proven; more power in a sleep than with `ret`.
+Host-tested with `tooling/k27/piano-pm/test-piano-first-cluster-wfi.py` (fails without 0214).
+
+### 16 KiB pages for 64-bit processes (0215 to 0223)
+
+Apple's source gives every 64-bit process a map of 16 KiB pages on a 4 KiB kernel too; the baseline had changed that to 4 KiB, and 0091
+aligned the placements. A program with 16 KiB built in at one place and the page size read at another still failed (Bun 1.5). The
+kernel's own pages, its page tables and the pmap stay at 4 KiB. No argument turns this off: `piano-user-align16` went with 0091's code.
+
+| Patch | What |
+| --- | --- |
+| [0215](0215-k27-a-fault-locks-one-kernel-page.patch) | A fault locks the kernel page it maps, not 16 KiB from there, which could reach into the next guarded slot and kill the process |
+| [0216](0216-k27-64-bit-processes-have-16-KiB-pages.patch) | Apple's code again for the map, the shared region and the page size in the commpage. Takes 0091 out, but for the alignment mask of a random address |
+| [0217](0217-k27-madvise-and-mincore-in-the-callers-pages.patch) | `madvise` rounds to the kernel's pages (malloc gives back 4 KiB pieces), `mincore` answers a byte per page of the process |
+| [0218](0218-k27-user-space-sees-one-page-size.patch) | `vm_kernel_page_size`, `vm.pagesize` and every count of pages that leaves the kernel are in 16 KiB pages: `vm_stat`, `vm.page*`, the memory status snapshot, region calls |
+| [0219](0219-k27-user-mappings-end-on-a-user-page.patch) | An object grows with zeros to the end of the last page a program maps of it; before, a touch there was a panic. IOKit's pageable buffers of any size can be mapped |
+| [0220](0220-k27-zeros-after-a-files-end-in-the-last-user-page.patch) | The kernel pages behind a file's end in the last page of a mapping read as zeros, not SIGBUS |
+| [0221](0221-k27-copies-between-maps-keep-to-each-maps-pages.patch) | Out-of-line memory is trimmed to the pages of the map that takes it; before, each copy into the kernel leaked address space |
+| [0222](0222-k27-contiguous-device-memory-is-mapped-to-its-own-end.patch) | A contiguous physical range is mapped to its own end, not to the end of the program's page: up to 12 KiB of someone else's memory lay between. A touch behind the range is a memory error |
+| [0223](0223-k27-16-KiB-page-signatures-hashed-on-six-threads.patch) | `cs-native4k-threads` is 6 by default (0067). `cs-native4k-skip=1`, which the installed line has, still skips the hashing |
+
+Beside the others in the series: 0210 only widens the alignment and takes its page size from the map; 0158 to 0169 (64 KiB zero fill) keep
+their 4 KiB faults, as 0215 leaves the locked range of a fault what it was; 0204 and 0214 share no code with these.
+
+What a process keeps in units of the kernel's page: `kern.memorystatus_*pages`, `kern.vm_page_free_*`, `vm.pages_grabbed*`,
+`vm.vm_page_background_*` and all of `machdep.piano_*`.
+
+A kext that maps memory into a process must give it pieces that start on 16 KiB; a smaller last piece is fine. PianoAne's private edge
+pages were 4 KiB and are 16 KiB now.
+
+`tooling/k27/test-k27-user-pages.py` runs the patched functions on the host, each against a control without the patch, and
+`tests/full_vmstats.py` the host statistics. The full kernel builds. No tablet run: the first one is a `fastboot boot`, since this changes
+every process from launchd on. Sources: [NOTICE-16k-pages-1228.md](NOTICE-16k-pages-1228.md).
+
+### RPMh proxy votes (0224)
+
+[0224](0224-k27-rpmh-proxy-votes.patch) keeps the SoCCP rail floors in effect across kernel and direct GPU writes.
+Use it with the matching PianoA830 driver. Both writers retain the underlying vote across late completions so a release
+restores the latest level. `tooling/k27/test-piano-suspend.py` exercises both writers under each idle policy.

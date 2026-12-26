@@ -1,0 +1,77 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -36,6 +36,7 @@
+ // Boot core's own GIC registers read back once after enabling (own frame, the same one just written): 0 IGROUPR0, 1 ISENABLER0, 2 GICD_CTLR,
+ // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
+ volatile uint32_t armcpu_gic_boot[8];
++volatile uint64_t armcpu_core_spi[8], armcpu_core_empty[8];   // per logical core: SPIs taken; entries that found no interrupt to take
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+ static uint64_t gTimerStatsHz = 0;         // Mach ticks per second when armcpu-timer-stats=1
+ static bool gRaiseTimerPriority = false;    // armcpu-timer-priority=1
+@@ -881,6 +882,7 @@
+     armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
+     if ((id & 0xffffff) >= 1020) {
+       armcpu_irq_phase=0;
++      if (drained == 0) { armcpu_core_empty[logicalId & 7] = armcpu_core_empty[logicalId & 7] + 1; }
+       if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
+       if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; armcpu_irq_drain_id = last; }
+       break;
+@@ -913,6 +915,7 @@
+     } else {
+       const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+       armcpu_irq_phase = 7;
++      armcpu_core_spi[logicalId & 7] = armcpu_core_spi[logicalId & 7] + 1;
+       if (spiDispatch (intid)) {
+       } else if (intid >= 32 && gDist != 0) {
+         armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+@@ -951,13 +954,47 @@
+     }
+   }
+   if (used < size - 1) {
+-    snprintf (buffer + used, size - used, "drains long=%llu most=%u id=%u\n",
+-              static_cast<unsigned long long> (armcpu_irq_long_drains), armcpu_irq_drain_most, armcpu_irq_drain_id);
++    snprintf (buffer + used, size - used, "drains long=%llu most=%u id=%u storms=%llu line=%u\n",
++              static_cast<unsigned long long> (armcpu_irq_long_drains), armcpu_irq_drain_most, armcpu_irq_drain_id,
++              static_cast<unsigned long long> (__atomic_load_n (&armcpu_spi_storm_count, __ATOMIC_ACQUIRE)), armcpu_spi_storm_id);
+     used += strnlen (buffer + used, size - used);
+   }
+   return used;
+ }
+ 
++// machdep.armcpu_irq_lines: every interrupt source by name, so that two reads show which one holds a core. One line per core
++// (`none` are entries that found nothing to take), then one per INTID: handler calls, storms, windows the mask did not stop, the
++// next pause and who has the line off. Counted always, unlike armcpu_timer_stats.
++extern "C" size_t armcpu_irq_lines_format (char *buffer, size_t size)
++{
++  if (size == 0) { return 0; }
++  buffer[0] = '\0';
++  size_t used = 0;
++  for (unsigned cpu = 0; cpu < 8 && used < size - 1; ++cpu) {
++    snprintf (buffer + used, size - used, "cpu%u spi=%llu timer=%u ipi=%u none=%llu\n", cpu,
++              static_cast<unsigned long long> (armcpu_core_spi[cpu]), armcpu_core_timer[cpu], armcpu_core_sgi[cpu],
++              static_cast<unsigned long long> (armcpu_core_empty[cpu]));
++    used += strnlen (buffer + used, size - used);
++  }
++  const uint32_t slots = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  for (uint32_t slot = 0; slot < slots && used < size - 1; ++slot) {
++    const uint32_t intid = gSpi[slot].id, routes = __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE);
++    if (routes == 0 || static_cast<uint32_t> (__builtin_ctz (routes)) != slot) { continue; }   // a further handler of a line above
++    const ArmCpuSpiGuard &line = gSpiGuard[slot];
++    static const char *const owners[] = {"-", "driver", "guard", "driver+guard"};
++    snprintf (buffer + used, size - used, "irq %u n=%llu storms=%llu deaf=%llu next_ms=%u off=%s\n", intid,
++              static_cast<unsigned long long> (gSpi[slot].count), static_cast<unsigned long long> (line.storms),
++              static_cast<unsigned long long> (line.deaf), kStormPauseMs << line.level, owners[line.off & 3]);
++    used += strnlen (buffer + used, size - used);
++  }
++  if (armcpu_spi_unhandled != 0 && used < size - 1) {
++    snprintf (buffer + used, size - used, "unhandled n=%llu id=%u\n", static_cast<unsigned long long> (armcpu_spi_unhandled),
++              armcpu_spi_unhandled_id);
++    used += strnlen (buffer + used, size - used);
++  }
++  return used;
++}
++
+ void ArmCpu::signalCPU (IOCPU *target)
+ {
+   ArmCpu *peer = OSDynamicCast (ArmCpu, target);
