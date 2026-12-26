@@ -29,7 +29,12 @@ void hostHalt(const char *why);
 void hostPark();
 bool hostSensor(uintptr_t va);                    // a TSENS register
 void hostFcWrite(const volatile uint32_t *word);
-extern int hostSpin;                             // spin locks held
+void hostHold(bool on);                           // the watch's mark that it holds a cluster is about to change
+void hostUnpause();                               // the lock wanted belongs to a callback that stands still: it goes on now
+bool hostIsThread();                              // the thermal thread runs, not a callback or a thread call
+uint64_t hostGpuLoad();
+void hostSignal(unsigned cpu);
+extern int hostSpin;                             // spin locks held by whoever runs
 
 // ---- types
 using SInt32 = int32_t;
@@ -111,6 +116,7 @@ inline void IOSimpleLockUnlock(IOSimpleLock *l) { l->held = false; --hostSpin; }
 inline IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *l)
 {
   hostTouch("spin lock", 50);
+  if (l->held) hostUnpause();
   if (!IOSimpleLockTryLock(l)) { std::printf("a spin lock taken twice\n"); std::abort(); }
   return 0;
 }
@@ -235,7 +241,7 @@ using processor_info_t = int *;
 using processor_flavor_t = int;
 uint64_t hostActive(unsigned cpu);
 inline boolean_t ml_set_interrupts_enabled(boolean_t) { return TRUE; }
-inline thread_t current_thread() { return &hostSpin; }
+inline thread_t current_thread() { return hostIsThread() ? static_cast<void *>(&hostSpin) : &hostProcessors[0]; }
 inline int thread_block(void *) { return 0; }
 inline void thread_deallocate(thread_t) {}
 inline void thread_set_thread_name(thread_t, const char *) {}
@@ -323,10 +329,18 @@ inline kauth_listener_t kauth_listen_scope(const char *, int (*)(kauth_cred_t, v
 // ---- the other kexts
 extern "C" {
 inline int hz = 100;
-inline uint64_t thread_get_runtime_self() { return hostRuntime(); }
+inline uint64_t thread_get_runtime_self() { hostTouch("runtime", 100); return hostRuntime(); }
+inline volatile uint32_t armcpu_core_sgi[8];
+inline void *cpu_datap(int cpu) { return &hostProcessors[cpu]; }
+inline kern_return_t cpu_signal(void *cpu, uint32_t signal, void *, void *)
+{
+  if (signal) { std::printf("a signal that is not a nop\n"); std::abort(); }
+  hostSignal(unsigned(static_cast<unsigned *>(cpu) - hostProcessors));
+  return KERN_SUCCESS;
+}
 inline int32_t adreno830_thermal_state(uint32_t *flags) { *flags = 0; return 0; }
 inline void adreno830_dcvs_park() { hostPark(); }
-inline uint64_t adreno830_dcvs_load() { return 0; }
+inline uint64_t adreno830_dcvs_load() { return hostGpuLoad(); }
 inline int piano_thermal_halt(char *why) { hostHalt(why); return 0; }
 inline bool piano_log_verbose() { return false; }
 inline processor_t cpu_to_processor(int cpu) { return &hostProcessors[cpu]; }

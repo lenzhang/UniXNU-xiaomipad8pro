@@ -547,6 +547,10 @@ struct FastChannel {
   uint32_t rateLimitUs = 0;
   uint64_t lastWriteUs = 0;
   bool wrote = false;
+  unsigned last = 0;           // the level last written, once `wrote`
+
+  // A level that is sure to be a new word for the firmware, which may look for a change only: `index`, or the one below it.
+  unsigned anew(unsigned index) const { return wrote && last == index && index ? index - 1 : index; }
 
   bool ready() const
   {
@@ -638,6 +642,7 @@ inline bool fastLevelSet(FastChannel &fc, const Domain &d, unsigned index, uint6
   if (fc.db) ioBarrier();
   fc.lastWriteUs = nowUs;
   fc.wrote = true;
+  fc.last = index;
   return true;
 }
 

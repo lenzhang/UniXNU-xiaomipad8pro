@@ -1,31 +1,59 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Included in PianoThermal.cpp's anonymous namespace after SchedulerCallbacks.inc: what a callback does when the thermal thread's pass
-// is late (StallWatch.h). It may run at any point of the pass, on any core, in a context switch or at a quantum's end: it waits for
-// nothing, takes the domain locks one at a time and only when they are free (the thread never stops with one: they mask interrupts),
-// and leaves the log line and the halt to a thread call.
+// is late (StallWatch.h). A look may run at any point of the pass, on any core, in a context
+// switch or at a quantum's end: it waits for nothing, takes the domain locks one at a time and only when they are free (the thread
+// never stops with one: they mask interrupts), and leaves the log lines, the GPU's park and the halt to a thread call. It has nothing
+// to do with the boot guard's watchdog: it neither pings it nor keeps a stuck core from being found.
+constexpr uint32_t kSignalNop = 0;   // XNU's SIGPnop
+
 thread_call_t gStallCall;
 Monitor gStallMonitor;      // the watch's own readings and critical hold: the thread's are in use while it stands
 Policy gStallPolicy;
 stall::Look gStallLooking;
-uint32_t gStallActs, gStallLogged, gStallCritical, gStallPace;
-int32_t gStallDeci;
-stall::Stages gStallStages;
+stall::Probe gStallProbe;
+uint32_t gStallActs, gStallEvents, gStallCritical;   // stalls in which it took the clocks; all stalls it saw
+int32_t gStallDeci = -9999;
+bool gStallCut;             // the last look's reading asks for the slowest levels; the looks' own (stall::Look)
 stall::Record gStallRecord;
+const schedutil::ThreadLoad *gStallLoad;     // the thermal thread as the callbacks see it
+
+// The thread, on its own core: the callbacks' record of the thread that runs here is its own.
+void stallKnowThread()
+{
+  if (gStallLoad || !gScheduler) return;
+  const boolean_t was = ml_set_interrupts_enabled(FALSE);
+  const unsigned cpu = unsigned(cpu_number());
+  if (cpu < kMaxCpus) __atomic_store_n(&gStallLoad, __atomic_load_n(&gScheduler->cores[cpu].thread, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+  ml_set_interrupts_enabled(was);
+}
+// The core the thread is on, -1 none.
+int stallCore()
+{
+  const auto *load = __atomic_load_n(&gStallLoad, __ATOMIC_ACQUIRE);
+  for (unsigned cpu = 0; load && cpu < kMaxCpus; ++cpu)
+    if (__atomic_load_n(&gScheduler->cores[cpu].thread, __ATOMIC_RELAXED) == load) return int(cpu);
+  return -1;
+}
 
 // One cluster at `cap` at the most: never faster than it is, nor than the thread is asking for. The callbacks go on under the cap;
 // while the thread has them paused nothing but its own request can follow, and that one looks at `held` again (cpuFastSet, cpuMailboxSet).
-bool stallHold(SchedDomain &ds, unsigned cap, uint64_t stamp)
+// A request in flight is taken by the firmware whenever it likes, also after this write: then nobody knows the cluster's level
+// (ds.current is what was last asked for), and every look writes again.
+enum class Held { no, yes, flight };
+Held stallHold(SchedDomain &ds, unsigned cap, uint64_t stamp)
 {
-  if (!ds.table || !ds.table->canSet) return true;
-  if (!ds.lock.tryLock()) return false;
+  if (!ds.table || !ds.table->canSet) return Held::yes;
+  if (!ds.lock.tryLock()) return Held::no;
   auto &held = ds.held;
+  const bool flight = ds.wanted != SchedDomain::kNone;
   if (ds.policy.enabled && ds.policy.ceiling < cap) cap = ds.policy.ceiling;
   if (held.on && held.level < cap) cap = held.level;
-  unsigned to = cap < ds.current ? cap : ds.current;
-  if (ds.wanted < to) to = ds.wanted;
+  const unsigned known = flight ? ds.wanted : ds.current;
+  unsigned to = cap < known ? cap : known;
   bool done = true;
-  if (!held.on || to != ds.current) {
+  if (!held.on || flight || to != ds.current) {
     auto &fc = *ds.set;
+    if (flight || to != ds.current) to = fc.anew(to);
     done = scmi::fastLevelSet(fc, *ds.table, to, scmiNowUs(nullptr));
     if (done) {
       fc.lastWriteUs = scmiNowUs(nullptr);
@@ -44,19 +72,18 @@ bool stallHold(SchedDomain &ds, unsigned cap, uint64_t stamp)
   }
   if (done) {
     if (ds.policy.enabled) ds.policy.ceiling = cap;
-    held = {true, cap, stamp};
-    gStall.hold(true);
+    held = {true, cap, mach_absolute_time()};   // when it was written, which may be long after `stamp`: only later readings end it
+    gStall.hold(ds.index, true);
   }
   ds.lock.unlock();
-  return done;
+  return !done ? Held::no : flight ? Held::flight : Held::yes;
 }
 
-// The protections, on the watch's own reading. The sensors' status words are plain loads that need no lock and no answer from
-// anyone; the threshold interrupt's handler reads the same registers in interrupt context. Not while the thread stands in them itself
-// (stall::sensorsFree). As in the thread's own pass a cpu zone
-// at the cut, or without a reading, takes the slowest levels; the halt needs its second over 125 C.
-enum class Heat { none, near, cut };
-Heat stallProtect(uint64_t stamp)
+// The protections, on the watch's own reading: true when the clusters belong at their slowest levels. The sensors' status words are
+// plain loads that need no lock and no answer from anyone; the threshold interrupt's handler reads the same registers in interrupt
+// context. Not while the thread stands in them itself (stall::sensorsFree). As in the thread's own pass a cpu zone at the cut, or
+// without a reading, takes the slowest levels; the halt needs its second over 125 C.
+bool stallProtect(uint64_t stamp)
 {
   uint64_t ns = 0;
   absolutetime_to_nanoseconds(stamp, &ns);
@@ -71,40 +98,66 @@ Heat stallProtect(uint64_t stamp)
     const ThermalInput in = clusterThermal(gStallMonitor, d, gTrips, critical);
     cut |= in.cut || !in.valid;
   }
-  if (critical) __atomic_store_n(&gStallCritical, 1u, __ATOMIC_RELEASE);
-  return cut ? Heat::cut : deci >= (gTrips.cutDeci ? gTrips.cutDeci : 1250 - gTrips.marginDeci) - stall::kNearCutDeci ? Heat::near : Heat::none;
+  __atomic_store_n(&gStallCritical, critical ? 1u : 0u, __ATOMIC_RELEASE);
+  return cut;
 }
 
-[[clang::noinline]] void stallLook(uint64_t stamp)
+// Both clusters, at their safe or their slowest level. When to look again.
+uint32_t stallTake(const stall::Watch::Due &due, bool slowest, uint64_t stamp)
+{
+  const auto mark = gStall.mark(due, stall::Watch::kHeld);
+  if (mark == stall::Watch::Marked::gone) return stall::kAgainMs;
+  if (mark == stall::Watch::Marked::first) __atomic_fetch_add(&gStallActs, 1u, __ATOMIC_RELEASE);
+  uint32_t again = stall::kAgainMs;
+  for (auto &ds : gScheduler->domains) {
+    const Held held = stallHold(ds, slowest ? 0 : ds.safe, stamp);
+    const uint32_t ms = held == Held::no ? stall::kSoonMs : held == Held::flight ? stall::kFlightMs : stall::kAgainMs;
+    if (ms < again) again = ms;
+  }
+  return again;
+}
+
+[[clang::noinline]] void stallLook(uint64_t stamp, uint32_t cpu)
 {
   if (!gStall.claim(stamp) || !gStallLooking.begin(stamp, gStall.ticks(stall::kLookMs))) return;
-  const auto due = gStall.due();
-  bool act = true;
-  if (due.pace == stall::Pace::load || due.pace == stall::Pace::hot) {
-    bool done = true;
-    const bool over = stamp > due.at;
-    const uint64_t since = gStallStages.since();
-    const bool inSensors = !stall::sensorsFree(gStallStages.now()), blind = inSensors || gStallLooking.blind();
-    // Over the limit the clock comes first, whatever the sensors say. Before it they decide; a thread that has stood in them for
-    // kPeekMs decides as well (a reading of them all takes well under one).
-    const bool stuck = inSensors && stamp > since && stamp - since > gStall.ticks(stall::kPeekMs);
-    if (over) for (auto &ds : gScheduler->domains) done &= stallHold(ds, ds.safe, stamp);
-    const Heat heat = !blind ? stallProtect(stamp) : stuck && !over ? Heat::near : Heat::none;
-    act = over || heat != Heat::none;
-    if (act) {
-      if (!over || heat == Heat::cut)
-        for (auto &ds : gScheduler->domains) done &= stallHold(ds, heat == Heat::cut ? 0 : ds.safe, stamp);
-      __atomic_store_n(&gStallPace, uint32_t(due.pace), __ATOMIC_RELAXED);
-      if (gStall.firstAct()) __atomic_fetch_add(&gStallActs, 1u, __ATOMIC_RELEASE);
-    }
-    if (over || !done) gStall.lookAgain(stamp, done ? stall::kAgainMs : stall::kSoonMs);
-  } else {
-    gStall.lookAgain(stamp, stall::kAgainMs);   // at rest: a wake-up
+  auto due = gStall.due();
+  const auto seen = due.at && stamp > due.at ? gStall.mark(due, stall::Watch::kSeen) : stall::Watch::Marked::gone;
+  if (seen == stall::Watch::Marked::gone) {   // the thread was faster
+    gStallLooking.end();
+    return;
   }
-  gStallLooking.end();
-  if (!act) return;
+  if (seen == stall::Watch::Marked::first) {
+    gStallCut = false;
+    gStallProbe.restart();
+    __atomic_store_n(&gStallDeci, -9999, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&gStallEvents, 1u, __ATOMIC_RELEASE);
+  }
+  if (due.pace < stall::Pace::load) {   // the GPU may have started without a notice (gpuWorkNotice)
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(stamp, &ns);
+    if (PianoGpuLoad::recent(adreno830_dcvs_load(), ns / 1000000ull).loadPermille >= AtWork::kOnPermille) {
+      gStall.pull(stamp, stall::Pace::load);
+      due.pace = stall::Pace::load;
+    }
+  }
+  // Under load the clocks come first, by what the look before has read, then what names the stall, and the sensors last: a look that
+  // does not come back from them has done the rest.
+  const bool cut = gStallCut;
+  uint32_t again = cut || due.pace >= stall::Pace::load ? stallTake(due, cut, stamp) : stall::kAgainMs;
+  const int core = stallCore();
+  if (gStallProbe.look(stamp, core, core < 0 ? 0 : armcpu_core_sgi[core], core == int(cpu), gStall.ticks(stall::kAnswerMs)))
+    cpu_signal(cpu_datap(core), kSignalNop, nullptr, nullptr);
   irq::hookKick();
   if (gStallCall) thread_call_enter(gStallCall);
+  if (stall::sensorsFree(stall::stageOf(gStallStages.now())) && !gStallLooking.blind()) {
+    gStallCut = stallProtect(stamp);
+    if (gStallCut && !cut) {   // so soon after the first write the channel may refuse: then the next look, 1 ms on, begins with it
+      const uint32_t soon = stallTake(due, true, stamp);
+      if (soon < again) again = soon;
+    }
+  }
+  gStall.lookAgain(stamp, again);
+  gStallLooking.end();
 }
 
 void haltSystem()
@@ -116,23 +169,55 @@ void haltSystem()
   note("[%us] reboot_kernel(RB_HALT) returned: the system did not halt", upS());
 }
 
-// The thread call: one more wake-up, from a thread this time, then what no callback may do. It shares no lock with the pass.
+// The thread call: one more wake-up, from a thread this time, then what no callback may do. It shares no lock with the pass, and is
+// not in the boot guard's group of thread calls (kernel high). A stall may end in a reset without a panic, so all that is known goes
+// to the console while it lasts: when it is seen, when the core has answered or not, and after 1, 2, 4, 8, 12 ... s.
 void stallCall(thread_call_param_t, thread_call_param_t)
 {
+  static uint32_t logged, nextMs = 1000;
+  static bool answered;
   irq::hookKick();
-  const uint32_t acts = __atomic_load_n(&gStallActs, __ATOMIC_ACQUIRE);
-  const bool anew = acts != gStallLogged;
-  gStallLogged = acts;
-  if (anew && stall::Record::shown(acts)) {
+  const uint32_t events = __atomic_load_n(&gStallEvents, __ATOMIC_ACQUIRE);
+  const auto due = gStall.due();
+  const uint64_t now = mach_absolute_time(), since = gStallStages.since(), from = gStall.passEnd();
+  const int core = gStallProbe.core();
+  const stall::Answer answer = gStallProbe.answer();
+  uint64_t ms = 0, stageMs = 0;
+  absolutetime_to_nanoseconds(now > from ? now - from : 0, &ms);
+  absolutetime_to_nanoseconds(now > since ? now - since : 0, &stageMs);
+  ms /= 1000000ull;
+  stageMs /= 1000000ull;
+  bool show = false;
+  if (events != logged) {
+    show = stall::Record::shown(events);
+    logged = events;
+    nextMs = 1000;
+    answered = core < 0;
+  }
+  if (due.seen) {
+    if (!answered && answer != stall::Answer::none) {
+      answered = true;
+      show |= stall::Record::shown(events);
+    }
+    if (ms >= nextMs) {
+      show = true;
+      while (nextMs <= ms) nextMs = nextMs < 4000 ? 2 * nextMs : nextMs + 4000;
+    }
+  }
+  if (show) {
+    char where[40];
+    if (core < 0) snprintf(where, sizeof where, "on no core");
+    else snprintf(where, sizeof where, "on cpu%d (takes a signal: %s)", core, answer == stall::Answer::none ? "asked" : stall::answerName(answer));
     const int32_t deci = __atomic_load_n(&gStallDeci, __ATOMIC_RELAXED);
-    const auto pace = stall::Pace(__atomic_load_n(&gStallPace, __ATOMIC_RELAXED));
-    note("[%us] STALL %u: no pass of the thermal thread (limit %u ms, %s; stage %s): clusters at %u / %u MHz at the most, hottest cpu "
-         "zone %s C, woken again", upS(), acts, stall::kLimitMs[unsigned(pace)], stall::paceName(pace),
-         stall::stageName(gStallStages.now()), stall::kSafeKhz[0] / 1000, stall::kSafeKhz[1] / 1000, Deci(deci).s);
+    note("[%us] STALL %u: thermal thread silent %llu ms (%s), at %s for %llu ms, %s; clocks %s, cpu %s C", upS(), events,
+         (unsigned long long)ms, stall::paceName(due.pace), stall::PlaceText(gStallStages.now()).s, (unsigned long long)stageMs, where,
+         gStall.holding() ? "held" : "free", deci > -9999 ? Deci(deci).s : "-");
   }
-  if (__atomic_load_n(&gStallCritical, __ATOMIC_ACQUIRE) && gArgs.shutdown) {
+  if (!__atomic_load_n(&gStallCritical, __ATOMIC_ACQUIRE)) return;
+  static uint32_t parked;
+  if (!__atomic_exchange_n(&parked, 1u, __ATOMIC_ACQ_REL)) {   // for the rest of the boot, as the thread does (protect)
     adreno830_dcvs_park();
-    note("[%us] CRITICAL while the thermal thread stands: HALTING the system", upS());
-    haltSystem();
+    note("[%us] CRITICAL while the thermal thread stands: GPU parked at its lowest level%s", upS(), gArgs.shutdown ? ", HALTING the system" : "");
   }
+  if (gArgs.shutdown) haltSystem();
 }

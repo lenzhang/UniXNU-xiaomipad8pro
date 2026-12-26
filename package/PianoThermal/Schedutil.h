@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Input-boost floors (OPP 13) and asymmetric up/down rate limits adapted from Snapdragon8Elite-Hackintosh
+// (https://github.com/mccding/Snapdragon8Elite-Hackintosh) drivers/PianoThermal/Schedutil.h at 7e83fa0 (commit cc1ef8e;
+// repository LICENSE MIT, file BSD-2-Clause-Patent). See package/PianoThermal/NOTICE.
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
-// Adapted from onepluspad-2pro-macos e96b233 and f49481a2, drivers/soc/thermal/Governor.h.
+// Adapted from onepluspad-2pro-macos e96b233, drivers/soc/thermal/Governor.h.
+// Origin: yzddmr6/onepluspad-2pro-macos@6b110080, same file (UTIL_EST on return).
+// Origin: yzddmr6/onepluspad-2pro-macos@8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/thermal/Governor.h.
 // CPU demand of an SCMI performance domain.
 //
 // The cores of a domain share one clock, so the domain must run fast enough
@@ -21,6 +26,7 @@
 #pragma once
 #include <stdint.h>
 #include "Scmi.h"
+#include "StorageVote.h"
 
 namespace pianothermal::schedutil {
 
@@ -35,6 +41,11 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
+
+// Input-boost floors (SM8750 OPP 13): Perf 3072 MHz, Prime 3801.6 MHz. The fastchannel ramp uses them for the
+// input boost's window only (200 ms default), under the thermal and policy ceilings.
+constexpr uint32_t kInputBoostFloorPerfKhz = 3072000;
+constexpr uint32_t kInputBoostFloorPrimeKhz = 3801600;
 
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
 {
@@ -102,6 +113,22 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
   return delayUs ? delayUs : kDefaultLatencyUs;
 }
 
+// Asymmetric schedutil rate limits (Linux cpufreq_schedutil up/down_rate_limit_us): the 500 us ramp-up keeps bursts and
+// input immediate while cutting 45 us SCMI doorbell churn between frames; the 5 ms ramp-down avoids inter-frame dips
+// inside an 8.33 ms 120 Hz frame.
+constexpr uint32_t kMinUpRateLimitUs = 500;
+constexpr uint32_t kDownRateLimitUs = 5000;
+inline uint32_t upRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
+{
+  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
+  return hw > kMinUpRateLimitUs ? hw : kMinUpRateLimitUs;
+}
+inline uint32_t downRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
+{
+  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
+  return hw > kDownRateLimitUs ? hw : kDownRateLimitUs;
+}
+
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
 struct ThreadLoad {
   uint64_t stamp;    // last update; 0 before the first switch seen
@@ -111,28 +138,9 @@ struct ThreadLoad {
 };
 
 static_assert(sizeof(ThreadLoad) <= 64 && alignof(ThreadLoad) <= 8, "XNU arm perfcontrol_state");
-// The saturation curve (2026-12-20, owner: AC keeps the performance-test ceilings, but load-following, no brute force; replaces the
-// 12-13 snap that took a domain to its ceiling as soon as a core read >= 85 % wall busy, at any clock). A core that has run without
-// a break (no idle gap of kSatGapDiv-th of a half-life, 1 ms) is capacity-bound at its present clock; the longer the run, the
-// higher the floor under its demand, in rungs on the firmware cost table (ANALYSIS-cpufreq-heat-1220.md section 8):
-//   run <  1/4 half-life (8 ms)    no floor: the frequency-invariant demand alone (a burst or a handoff);
-//   run >= 1/4 half-life (8 ms)    kSatLowPermille of the top (Prime 2841.6, Perf 2400 MHz: the young-thread level);
-//   run >= 1/2 half-life (16 ms)   kSatKneePermille of the top (Prime 3513.6, Perf 2918.4 MHz: the last levels before the cost
-//                                  per MHz steps up 15 %);
-//   run >= 1 half-life (32 ms)     the top (the domain's ceiling caps it: thermal, power, skin).
-// A saturated benchmark-class core reaches the ceiling 32 ms into its run (the 12-13 poll snap: ~26-30 ms through the poll's 30 ms
-// burst window); a load that idles >= 1 ms between frames or handoff bursts stays on its demand.
-// ordinaryPermille (Policy, 0 none): the cap of the demand part on battery High Power (the knee); the floor is not capped by it.
-constexpr unsigned kTargetPermille = 800;
-constexpr uint32_t kSatLowPermille = 650, kSatKneePermille = 800, kSatGapDiv = 32;
-
-constexpr uint32_t saturationFloorKhz(uint64_t runFor, uint64_t halfLife, uint32_t maxKhz)
-{
-  return !halfLife || runFor < halfLife / 4 ? 0
-         : runFor < halfLife / 2           ? uint32_t(uint64_t(maxKhz) * kSatLowPermille / 1000)
-         : runFor < halfLife               ? uint32_t(uint64_t(maxKhz) * kSatKneePermille / 1000)
-                                           : maxKhz;
-}
+// Linux schedutil headroom and the SM8750 saturation point (Governor.h).
+constexpr unsigned kTargetPermille = 800, kBoostPermille = 900;
+constexpr unsigned kSatGapDiv = 32;  // one ms at a 32 ms half-life, for busyPermille
 
 // The domain lock protects all core snapshots in the shared clock domain.
 // Only the switching CPU accesses the thread's private perfcontrol state.
@@ -141,11 +149,13 @@ struct CoreLoad {
   uint64_t runStart = 0;   // the start of the present run without an idle gap of halfLife / kSatGapDiv
   uint32_t rqUtil = 0, rqFiUtil = 0;
   uint32_t wall = 0, fi = 0, burst = 0;
-  bool running = false;
-  bool floorEligible = false;
+  bool running = false, floorEligible = false;
+  const ThreadLoad *thread = nullptr;   // on the core now; read by the stall watch from any core
 
+  // XNU reports the incoming thread's wait at its current base priority in
+  // callback ticks. Without a wait sample, leave the estimate intact.
   void contextSwitch(uint64_t now, uint64_t halfLife, ThreadLoad *off, ThreadLoad *on, uint32_t scale,
-                     bool incomingFloorEligible = true)
+                     uint64_t runnable = UINT64_MAX, bool eligible = true)
   {
     const uint64_t elapsed = stamp && now > stamp ? now - stamp : 0;
     const uint64_t f = remains(elapsed, halfLife);
@@ -160,39 +170,52 @@ struct CoreLoad {
         off->fiUtil = moveToward(off->fiUtil, scale, run);
       }
       off->stamp = now;
-      if (off->fiUtil >= off->fiEst) off->fiEst = off->fiUtil;
-      else if (off->fiEst - off->fiUtil >= kUtilOne / 100) off->fiEst -= (off->fiEst - off->fiUtil) >> 2;
+      if (off->fiUtil > off->fiEst) off->fiEst = off->fiUtil;
     }
 
-    burst = fade(burst, remains(elapsed, halfLife / 4));
-    floorEligible = on && incomingFloorEligible;
-    if (floorEligible && off) burst += kHandoffBoost;
-    else if (floorEligible && stamp) {
-      if (elapsed >= halfLife / 16) burst = 0;  // >= 2 ms idle
-      else if (elapsed < halfLife / 32) burst += kRapidWakeBoost;
+    // Preserve the outgoing load for this decision, including the first
+    // preemption after migration. Only raw work survives the handoff.
+    wall = off && off->util > rqUtil ? off->util : rqUtil;
+    fi = off && off->fiUtil > rqFiUtil ? off->fiUtil : rqFiUtil;
+
+    floorEligible = on && eligible;
+    if (!off && on && stamp && elapsed >= halfLife / 16) burst = 0;
+    else burst = fade(burst, remains(elapsed, halfLife / 4));
+    if (floorEligible) {
+      if (off) burst += kHandoffBoost;
+      else if (stamp && elapsed < halfLife / 32) burst += kRapidWakeBoost;
     }
     if (burst > kInteractiveMax) burst = kInteractiveMax;
     if (on && !running && (!stamp || !runStart || elapsed >= halfLife / kSatGapDiv)) runStart = now;
     stamp = now;
     running = on != nullptr;
+    __atomic_store_n(&thread, on, __ATOMIC_RELAXED);
     if (!on) return;
     if (!on->stamp) {
       on->util = on->fiUtil = kUtilOne / 2;
       on->fiEst = 0;
     } else if (now > on->stamp) {
-      const uint64_t sleep = remains(now - on->stamp, halfLife);
-      on->util = fade(on->util, sleep);
-      on->fiUtil = fade(on->fiUtil, sleep);
+      // A wait covering the whole gap preserves UTIL_EST even across CPUs.
+      // A shorter same-priority wait is the wake signal (a priority change
+      // can also shorten it). Take one EWMA step against the completed run.
+      const uint64_t gap = now - on->stamp;
+      if (gap > runnable && on->fiEst > on->fiUtil) {
+        const uint32_t lead = on->fiEst - on->fiUtil;
+        if (lead >= kUtilOne / 100) on->fiEst -= lead >> 2;
+      }
+      const uint64_t inactive = remains(gap, halfLife);
+      on->util = fade(on->util, inactive);
+      on->fiUtil = fade(on->fiUtil, inactive);
     }
     on->stamp = now;
     const uint32_t estimate = on->fiEst > on->fiUtil ? on->fiEst : on->fiUtil;
-    wall = on->util > rqUtil ? on->util : rqUtil;
-    fi = estimate > rqFiUtil ? estimate : rqFiUtil;
+    if (on->util > wall) wall = on->util;
+    if (estimate > fi) fi = estimate;
   }
 
   uint32_t interactiveFloor(uint64_t now, uint64_t halfLife) const
   {
-    if (!floorEligible || burst < kInteractiveThreshold) return 0;
+    if (!running || !floorEligible || burst < kInteractiveThreshold) return 0;
     const uint64_t elapsed = now > stamp ? now - stamp : 0;
     return fade(burst, remains(elapsed, halfLife / 4)) >= kInteractiveThreshold ? kInteractiveFloorKhz : 0;
   }
@@ -212,30 +235,25 @@ struct CoreLoad {
     return share > util ? share : util;
   }
 
-  // The present run's saturation floor (saturationFloorKhz; 0 while idle).
-  uint32_t saturationKhz(uint64_t now, uint64_t halfLife, uint32_t maxKhz) const
+  // Project the snapshot without consuming it on a quantum or on a peer CPU.
+  // Idle retains the decaying measured work, never UTIL_EST or a burst floor.
+  uint32_t demandKhz(uint64_t now, uint64_t halfLife, uint32_t curKhz, uint32_t maxKhz,
+                     bool *saturated = nullptr) const
   {
-    return running && runStart && now > runStart ? saturationFloorKhz(now - runStart, halfLife, maxKhz) : 0;
-  }
-
-  // Quantum expiration projects the current run without accounting it twice. The demand (capped at ordinaryPermille of the top
-  // when given), raised to the present run's saturation floor.
-  uint32_t demandKhz(uint64_t now, uint64_t halfLife, uint32_t curKhz, uint32_t maxKhz, uint32_t ordinaryPermille = 0) const
-  {
-    if (!running || !maxKhz) return 0;
+    if (!maxKhz || (!running && !wall && !fi)) return 0;
     const uint64_t f = remains(now > stamp ? now - stamp : 0, halfLife);
-    const uint32_t busy = grow(wall, kUtilOne, f);
-    const uint32_t projected = moveToward(fi, uint32_t(uint64_t(curKhz) * kUtilOne / maxKhz), f);
-    const uint64_t invariant = uint64_t(projected > fi ? projected : fi) * maxKhz;
-    const uint64_t current = uint64_t(busy) * curKhz;
-    const uint32_t load = uint32_t((invariant > current ? invariant : current) * 1000 / (kTargetPermille * kUtilOne));
-    uint32_t demand = effectiveTargetKhz(maxKhz, load, interactiveFloor(now, halfLife));
-    if (ordinaryPermille) {
-      const uint32_t ordinary = uint32_t(uint64_t(maxKhz) * ordinaryPermille / 1000);
-      if (demand > ordinary) demand = ordinary;
+    const uint32_t busy = running ? grow(wall, kUtilOne, f) : fade(wall, f);
+    if (busy * 1000u >= kBoostPermille * kUtilOne) {
+      if (saturated) *saturated = true;
+      return maxKhz;
     }
-    const uint32_t floor = saturationKhz(now, halfLife, maxKhz);
-    return demand > floor ? demand : floor;
+    const uint32_t current = curKhz ? curKhz : maxKhz;
+    const uint32_t scale = current >= maxKhz ? kUtilOne : uint32_t(uint64_t(current) * kUtilOne / maxKhz);
+    const uint32_t projected = running ? moveToward(fi, scale, f) : fade(fi, f);
+    const uint64_t invariant = uint64_t(running && fi > projected ? fi : projected) * maxKhz;
+    const uint64_t clocked = uint64_t(busy) * current;
+    const uint32_t load = uint32_t((invariant > clocked ? invariant : clocked) * 1000 / (kTargetPermille * kUtilOne));
+    return effectiveTargetKhz(maxKhz, load, interactiveFloor(now, halfLife));
   }
 };
 
@@ -244,11 +262,9 @@ enum class FastRequest { Demand, RiseOnly };
 struct Policy {
   unsigned floor = 0, ceiling = 0;
   bool enabled = false;
-  uint32_t ordinaryPermille = 0;   // battery High Power: the demand's cap below the ceiling (the floor and boosts are not capped)
 
-  unsigned target(unsigned demand, unsigned current, bool hold) const
+  unsigned target(unsigned demand) const
   {
-    if (hold && demand < current) demand = current;
     if (demand < floor) demand = floor;
     return demand > ceiling ? ceiling : demand;
   }
@@ -263,8 +279,8 @@ struct Policy {
 };
 
 // Load as an event for the thread that sets the limits: it arms the next level above the busiest core it has just seen; the first
-// scheduler callback that finds a core at or over it wakes the thread, once. The levels are the thread's own decision points: the
-// DDR vote's two tiers (../PianoPower/CpuIcc.h) and the governor's hispeed point.
+// scheduler callback that finds a core at or over it wakes the thread, once. The levels are the thread's own decision points,
+// up to the governor's hispeed point.
 class LoadArm {
   uint32_t armed_ = 0;   // per mille; 0: none
   uint32_t set(uint32_t level)

@@ -25,25 +25,43 @@ JOBS = 4   # each scene has two children of its own at a time
 # One fault each: the file, its text, the faulty text, and a scene that must notice (its number, or its name's beginning).
 D, W, C, H = 'PianoThermal.cpp', 'StallWatch.inc', 'SchedulerCallbacks.inc', 'StallWatch.h'
 MUTANTS = {
-    'nobody looks': (C, 'if (gStall.late(stamp)) stallLook(stamp);', '', '0'),
+    'nobody looks': (C, 'if (gStall.late(stamp)) stallLook(stamp, cpu);', '', '0'),
     'a limit of 300 ms under load': (H, 'kLimitMs[kPaces] = {0, 2000, 150, 75}', 'kLimitMs[kPaces] = {0, 2000, 300, 75}', '0'),
     'a limit of 50 ms under load': (H, 'kLimitMs[kPaces] = {0, 2000, 150, 75}', 'kLimitMs[kPaces] = {0, 2000, 50, 75}', '-3'),
-    'no look before the limit once hot': (H, 'Pace(i) == Pace::hot ? ms * kPeekMs : limit_[i]', 'limit_[i]', '43 44'),
-    'the load event does not bring the limit forward': (C, '      gStall.pull(stamp, stall::Pace::load);\n', '', 'eight loops, 0 ms'),
-    'one cluster only': (W, 'if (over) for (auto &ds : gScheduler->domains) done &= stallHold(ds, ds.safe, stamp);',
-                         'if (over) done &= stallHold(gScheduler->domains[0], gScheduler->domains[0].safe, stamp);', '0'),
+    'one cluster only': (W, '    const Held held = stallHold(ds, slowest ? 0 : ds.safe, stamp);',
+                         '    if (ds.index) break;\n    const Held held = stallHold(ds, slowest ? 0 : ds.safe, stamp);', '0'),
     'the callbacks go on above the held level': (W, 'if (ds.policy.enabled) ds.policy.ceiling = cap;', '', '3'),
-    'no cut at 115 C': (W, 'heat == Heat::cut ? 0 : ds.safe', 'ds.safe', 'the 115 C'),
-    'no halt at 125 C': (W, '    haltSystem();\n', '', 'the 115 C'),
+    'no cut at 115 C': (W, 'slowest ? 0 : ds.safe', 'ds.safe', 'the 115 C'),
+    'no halt at 125 C': (W, '  if (gArgs.shutdown) haltSystem();\n', '', 'the 115 C'),
+    'the GPU is parked only with the halt': (W, 'if (!__atomic_exchange_n(&parked', 'if (gArgs.shutdown && !__atomic_exchange_n(&parked', 'over 125 C with'),
     'no wake-up': (W, '  if (gStallCall) thread_call_enter(gStallCall);\n', '', 'eight loops at the trip, back'),
-    'the watch follows the thread into the sensors': (W, 'inSensors || gStallLooking.blind()', 'gStallLooking.blind()', '2'),
-    'a request in flight is not looked at': (W, '  if (ds.wanted < to) to = ds.wanted;\n', '', '24 50 51'),
+    'the watch follows the thread into the sensors': (W, 'stall::sensorsFree(stall::stageOf(gStallStages.now())) && ', '', '2'),
+    # what is true at the firmware
+    'a request in flight is not looked at': (W, 'known = flight ? ds.wanted : ds.current;', 'known = ds.current;', 'a pass that raises'),
+    'a held level is written once, whatever is in flight': (W, 'if (!held.on || flight || to != ds.current) {', 'if (!held.on || to != ds.current) {', 'a mailbox request is'),
+    'the same word again': (W, '    if (flight || to != ds.current) to = fc.anew(to);\n', '', 'a mailbox request is'),
+    'a request without an answer is forgotten': (D, 'if (!scmi::transportFailure(r)) ds.wanted', 'ds.wanted', 'a pass in which no'),
     'a mailbox request is not looked at again': (D, 'if (ds.held.on && want > ds.held.level) {   // taken', 'if (false) {   // taken', '2'),
     'a FastChannel write over a held level': (D, '    if (ds.held.on && want > ds.held.level) want = ds.held.level;\n    sent =', '    sent =', 'a pass that raises'),
-    'the clusters come back without a reading': (D, 'if (ds.held.on && cool && sweepAt_ > ds.held.at) ds.held = {};', 'ds.held = {};', '2'),
-    'the clusters never come back': (D, 'if (ds.held.on && cool && sweepAt_ > ds.held.at) ds.held = {};', '', '0'),
+    'a hold is stamped before its write': (W, 'held = {true, cap, mach_absolute_time()};', 'held = {true, cap, stamp};', 'the thread is back while'),
+    'the clusters come back without a reading': (D, 'if (ds.held.on && cool && sweepAt_ > ds.held.at) {', 'if (ds.held.on) {', '2'),
+    'the clusters never come back': (D, 'if (ds.held.on && cool && sweepAt_ > ds.held.at) {', 'if (false) {', '0'),
+    'one cluster back is both back': (H, '__atomic_fetch_and(&holding_, ~(1u << d), __ATOMIC_ACQ_REL)', '__atomic_store_n(&holding_, 0u, __ATOMIC_RELEASE)', 'another callback'),
     'a held level is not adopted': (D, '  readback_[d].accepted(ds.current, now);\n  governor_[d].setLevel(ds.current);\n  if (set_[d]', '  if (set_[d]', '2 3'),
+    # the due word
+    'the load event does not bring the limit forward': (C, '      gStall.pull(stamp, stall::Pace::load);\n', '', 'eight loops, 0 ms'),
+    'an event after the limit is lost': (H, '      next = (at < was ? at : was)', '      if (at >= was) return;\n      next = (at < was ? at : was)', 'at rest, eight loops start 2.5'),
+    'the end of a pass erases an event': (H, 'const unsigned asked = unsigned(old >> 2 & 3), p =', 'const unsigned asked = 0, p =', 'at rest, a threshold interrupt 1'),
+    'an event is never answered': (D, '    gStall.begin();', '    ', '-1'),
+    'the GPU does not bring the limit forward': (D, '  gStall.pull(mach_absolute_time(), stall::Pace::load);\n  irq', '  irq', 'at rest, the GPU starts and asks'),
+    'the watch at rest does not look at the GPU': (W, '    if (PianoGpuLoad::recent(', '    if (false && PianoGpuLoad::recent(', 'at rest, the GPU starts and says'),
+    'a look counts for the next pass': (H, 'if (!old || uint8_t(old >> 8) != seen.pass) return', 'if (!old) return', 'a callback ends'),
+    # the record and the console
     'stalled time is booked as work': (D, 'uint64_t thread_get_runtime_self(void);', 'uint64_t thread_get_runtime_self(void);\n#define thread_get_runtime_self() mach_absolute_time()', '0'),
+    'the length counts from the event': (D, 'const uint32_t len = ms(was.since, end);', 'const uint32_t len = ms(was.at - gStall.limit(was.pace), end);', 'at rest, eight loops start 100'),
+    'nobody asks the core': (W, '    cpu_signal(cpu_datap(core), kSignalNop, nullptr, nullptr);', '    ;', 'eight loops, the thread stands on a core that takes signals'),
+    'the console says it once': (W, '    if (ms >= nextMs) {', '    if (false) {', 'at rest, the thread stands on a core that takes none'),
+    'a foreign call without a stage': (D, '    const Step at(stall::Stage::skin);\n', '', '0'),
 }
 
 # The two register accesses and the FastChannel store report to the model; nothing else of the driver's text is touched.
@@ -96,6 +114,14 @@ def build(source, out, flags):
                 sys.exit(f'{name}: {text.count(old)} places of {old!r}')
             text = text.replace(old, new)
         (thermal / name).write_text(text)
+    # the mark that the watch holds a cluster: a place for another core's look
+    watch = thermal / 'StallWatch.h'
+    if watch.exists():
+        text = watch.read_text()
+        text, places = re.subn(r'(void hold\([^)]*bool on\)\s*\{)', r'\1 hostHold(on);', text)
+        if places != 1:
+            sys.exit(f'StallWatch.h: {places} places of hold()')
+        watch.write_text(text)
     # an empty file for every kernel header; thermal_stall_kernel.h has the names
     names = set()
     for path in [*thermal.glob('*.h'), thermal / 'PianoThermal.cpp', *(tree / 'include').glob('*.h')]:
@@ -105,7 +131,7 @@ def build(source, out, flags):
         (out / 'shim' / name).write_text('')
     command = shlex.split(os.environ.get('CXX', 'c++')) + ['-std=c++20', '-O1', '-g', '-w', '-Dprivate=public', *flags]
     if (thermal / 'StallWatch.h').exists():
-        command.append('-DSTALL_WATCH')
+        command.append('-DSTALL_WATCH=2' if 'enum class Answer' in (thermal / 'StallWatch.h').read_text() else '-DSTALL_WATCH=1')
     command += ['-iquote', thermal, '-I', out / 'shim', '-I', tree / 'include', '-I', TESTS, TESTS / 'thermal_stall.cpp', '-o', out / 'thermal_stall']
     return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
@@ -148,6 +174,11 @@ def main():
     parser.add_argument('--source', type=Path, default=THERMAL)
     parser.add_argument('--mutants', action='store_true')
     options = parser.parse_args()
+    # The boot guard's watchdog and its thread-call group are none of this kext's business (docs section 18.5).
+    for path in [*THERMAL.glob('*.cpp'), *THERMAL.glob('*.h'), *THERMAL.glob('*.inc')]:
+        for word in ('piano_watchdog', 'gunyah', 'THREAD_CALL_PRIORITY_KERNEL_HIGH'):
+            if word in path.read_text():
+                sys.exit(f'{path.name} uses {word}')
     flags = ['-fsanitize=address,undefined', '-fno-sanitize-recover=all'] if os.environ.get('PIANO_THERMAL_HOST_SANITIZE') == '1' else []
     with tempfile.TemporaryDirectory(prefix='thermal-stall-') as temp:
         built = build(options.source, Path(temp), flags)

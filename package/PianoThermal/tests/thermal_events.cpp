@@ -124,8 +124,17 @@ struct Shown {   // the registry
 };
 
 // ------------------------------------------------------------------------------------------------------------- the driver's globals
+using thread_t = const void *;
+static thread_t current_thread()
+{
+  thread_local const char self = 0;
+  return &self;
+}
+static uint64_t mach_absolute_time();
+static stall::Stages gStallStages;
+static thread_t gStallThread;
 #define THERMAL_EVENTS_TYPES
-#include "thermal_events.inc"               // struct Args, struct Cpu, struct PerfDomain
+#include "thermal_events.inc"               // struct Args, struct Cpu, struct PerfDomain, class Step
 #undef THERMAL_EVENTS_TYPES
 static Args gArgs;
 static Cpu gCpus[kMaxCpus];
@@ -171,7 +180,7 @@ static std::atomic<uint32_t> gEpoch;
 static std::mutex gWaitLock;
 static std::condition_variable gWaiters;
 static Machine *gMachine;
-static const TsensIo &kTsensIo = kIo;
+static const TsensIo &kTsensIo = kIo, &kTsensPass = kIo;
 static bool gIrqOn = true;
 static std::function<void()> gBeforeStep;     // a scene's moment inside hookPolled, just before the machine's step
 namespace irq {
@@ -223,6 +232,11 @@ static void thread_call_enter(thread_call_t call) { call(nullptr, nullptr); }
 static uint64_t thread_get_runtime_self() { return nowNs(); }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 static unsigned cpu_number() { return 0; }
+using boolean_t = bool;
+static boolean_t ml_set_interrupts_enabled(boolean_t) { return true; }
+static void *cpu_datap(int) { return nullptr; }
+static int cpu_signal(void *, uint32_t, void *, void *) { CHECK(false); return 0; }
+static volatile uint32_t armcpu_core_sgi[8];
 static void adreno830_dcvs_park() {}
 static int piano_thermal_halt(char *) { CHECK(false); return 0; }
 struct Deci {
@@ -348,7 +362,7 @@ class PianoThermal {
 
   PollLoop poll_;
   uint64_t sweepAt_ = 0, passEndOwn_ = 0;
-  uint32_t passActs_ = 0;
+  stall::Pace passPace_ = stall::Pace::none;
   uint8_t passCpu_ = 0;
   SweepClock sweeps_;
   AtWork atWork_, gpuAtWork_;
@@ -499,10 +513,10 @@ struct World {
     unregisterPerfcontrol(thermal->sched_);
     CHECK(!model.runaway && !model.badWrite);
     stall::Record::Copy late;
-    CHECK(gStallRecord.copy(late) && !late.over && !gStallActs);   // no pass over its limit, nothing for the watch to do
+    CHECK(gStallRecord.copy(late) && !late.over && !gStallActs && !gStallEvents);   // no pass over its limit, nothing for the watch to do
     for (unsigned i = 0; i < late.kept; ++i)
-      std::printf("  a late pass: %u ms of %u ms, %s, stage %s, watch %u\n", late.gaps[i].ms, late.gaps[i].limitMs, stall::paceName(late.gaps[i].pace),
-                  stall::stageName(late.gaps[i].stage), late.gaps[i].acted);
+      std::printf("  a late pass: %u ms, %u ms over, %s, stage %s, watch %u\n", late.gaps[i].ms, late.gaps[i].lateMs, stall::paceName(late.gaps[i].pace),
+                  stall::PlaceText(late.gaps[i].stage).s, late.gaps[i].acted);
   }
 
   uint32_t around(uint32_t mean) { return mean / 4 + uint32_t(rng() % (mean * 3 / 2 + 1)); }
@@ -718,7 +732,8 @@ void PianoThermal::start()
   gStall = {};
   gStall.configure(gThreads ? kSec : kMs);   // real threads under TSan have no such times
   gStallRecord = {};
-  gStallActs = 0;
+  gStallActs = gStallEvents = 0;
+  gStallLoad = nullptr;
   refreshTrips();
   poll_.lastLog = poll_.lastCpuLog = powerAtNs_ = nowNs();
 }

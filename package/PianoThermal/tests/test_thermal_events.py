@@ -23,7 +23,7 @@ THERMAL = TESTS.parent
 PACKAGE = THERMAL.parent
 JOBS = 4
 
-TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {']
+TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {', 'class Step {']
 ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
 GLOBALS = ['void readCpuKnobs()', 'ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t', 'uint64_t napEnd(',
            'void gpuWorkNotice(']
@@ -64,8 +64,8 @@ MUTANTS = {
     'the fixed level has no guard': (D, '!loadEvents_ || atWork_.on() || gpuAtWork_.on() ||',
                                      '(governing_ && (!loadEvents_ || atWork_.on() || gpuAtWork_.on())) ||', 'fixed'),
     'no guard while charging (the code before review P1-4)': (D, 'gpuAtWork_.on() || charging_.on() ||', 'gpuAtWork_.on() ||', 'charging'),
-    'the GPU notice wakes nobody (the code before review P1-4)': (D, 'if (__atomic_exchange_n(&gGpuIdleSeen, 0u, __ATOMIC_ACQ_REL)) irq::hookKick();',
-                                                                 '(void)__atomic_exchange_n(&gGpuIdleSeen, 0u, __ATOMIC_ACQ_REL);', 'gpustart'),
+    'the GPU notice wakes nobody (the code before review P1-4)': (D, '  if (!__atomic_exchange_n(&gGpuIdleSeen, 0u, __ATOMIC_ACQ_REL)) return;\n',
+                                                                 '  if (true) return;\n', 'gpustart'),
     'the thread never says the GPU is idle': (D, 'loadEvents_ && !gpuAtWork_.on() ? 1u : 0u', '0u', 'gpustart'),
     'the GPU notice kicks under the work line': (D, '.loadPermille < AtWork::kOnPermille) return;', '.loadPermille < 1) return;', 'gpustart'),
     'no guard for an unproven path': (D, 'return !irq::hookView().trusted || ', 'return ', 'off rest'),
@@ -77,7 +77,7 @@ MUTANTS = {
     'the thread sleeps past the next sweep': (D, 'wake.at(sweeps_.next());', 'wake.at(sweeps_.next() + 40000000ull);', 'lost off'),
     # what a pass owes
     'Policy is not run': (D, '  updatePolicy(now);\n  if (gArgs', '  if (gArgs', 'critical rest'),
-    'the limits move without the windows': (D, 'mach_absolute_time());   // it may write the thresholds\n    refreshTrips();\n', 'mach_absolute_time());\n', 'limit boost'),
+    'the limits move without the windows': (D, 'mach_absolute_time());\n    refreshTrips();\n', 'mach_absolute_time());\n', 'limit boost'),
     'no sweep after a wake': (D, 'const bool anew = passRebase(woke, before) || pass.first;',
                               'const bool anew = (passRebase(woke, before), pass.first);', 'sleep'),
     'no heartbeats after a wake': (D, '  irq::hookWoke();\n', '', 'sleep'),
