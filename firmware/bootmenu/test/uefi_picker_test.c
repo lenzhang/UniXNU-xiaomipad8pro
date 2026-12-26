@@ -8,6 +8,7 @@
 #include <Guid/FileInfo.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Protocol/AbsolutePointer.h>
 #include <Protocol/PartitionInfo.h>
 #include <Protocol/SimpleFileSystem.h>
 
@@ -191,12 +192,55 @@ static EFI_STATUS stall(UINTN us)
 UINT64 GetPerformanceCounter(void) { return clock_ns; }
 UINT64 GetTimeInNanoSecond(UINT64 ticks) { return ticks; }
 
+struct sample {
+    unsigned ms;
+    uint64_t x, y;
+    unsigned buttons;
+};
+
+static struct {
+    EFI_ABSOLUTE_POINTER_PROTOCOL protocol;
+    EFI_ABSOLUTE_POINTER_MODE mode;
+    const struct sample *samples;
+    unsigned count, next, lookups, checks;
+} touch;
+
+static EFI_STATUS pointer_check(EFI_EVENT event)
+{
+    assert(event == &touch);
+    ++touch.checks;
+    return touch.next < touch.count && clock_ns >= touch.samples[touch.next].ms * (uint64_t)MS
+        ? EFI_SUCCESS : EFI_NOT_READY;
+}
+
+static EFI_STATUS pointer_read(EFI_ABSOLUTE_POINTER_PROTOCOL *self, EFI_ABSOLUTE_POINTER_STATE *out)
+{
+    assert(self == &touch.protocol && touch.next < touch.count);
+    const struct sample *s = &touch.samples[touch.next++];
+    assert(clock_ns >= (uint64_t)s->ms * MS);
+    *out = (EFI_ABSOLUTE_POINTER_STATE){s->x, s->y, 0, s->buttons};
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS pointer_locate(EFI_GUID *guid, void *registration, void **out)
+{
+    static const EFI_GUID expected_guid = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
+    assert(!registration && !memcmp(guid, &expected_guid, sizeof *guid));
+    ++touch.lookups;
+    if (!touch.samples)
+        return EFI_NOT_FOUND;
+    *out = &touch.protocol;
+    return EFI_SUCCESS;
+}
+
 static EFI_SIMPLE_TEXT_INPUT_PROTOCOL input = {read_key};
 static EFI_SYSTEM_TABLE system_table = {&input};
 static EFI_BOOT_SERVICES boot_services = {
     .RaiseTPL = mock_raise_tpl,
     .RestoreTPL = mock_restore_tpl,
     .Stall = stall,
+    .LocateProtocol = pointer_locate,
+    .CheckEvent = pointer_check,
     .HandleProtocol = handle_protocol,
     .LocateHandleBuffer = locate_handles,
     .FreePool = free_pool
@@ -212,6 +256,12 @@ static EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {&mode};
 
 static void setup(const struct scheduled_key *sequence, size_t count)
 {
+    memset(&touch, 0, sizeof touch);
+    touch.mode.AbsoluteMaxX = W - 1;
+    touch.mode.AbsoluteMaxY = H - 1;
+    touch.protocol = (EFI_ABSOLUTE_POINTER_PROTOCOL){
+        .GetState = pointer_read, .Mode = &touch.mode, .WaitForInput = &touch
+    };
     keys = sequence;
     key_count = count;
     key_index = 0;
@@ -812,6 +862,21 @@ static void record_tests(void)
     assert(uefi_picker_preferred_from_record(window + 1, UEFI_PICKER_RECORD_BYTES, 0xE8, 1, PICKER_MACOS) == PICKER_UBUNTU);
 }
 
+static void pointer_selection_test(void)
+{
+    /* All four OS tiles plus Options, first card centred at (32,109). */
+    static const struct sample tap[] = {{20, 32, 109, EFI_ABSP_TouchActive}, {100, 32, 109, 0}};
+    setup(NULL, 0);
+    touch.samples = tap;
+    touch.count = 2;
+    enum picker_action action;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, PICKER_ALL_OPTIONS,
+                           300, &action) == EFI_SUCCESS);
+    fprintf(stderr, "pointer-only action=%d at %llu ms, samples=%u, stalls=%u\n",
+            action, (unsigned long long)(clock_ns / MS), touch.next, stalls);
+    assert(action == PICKER_BOOT_MACOS && clock_ns == 100 * MS && touch.next == 2);
+}
+
 int main(void)
 {
     countdown_test();
@@ -826,6 +891,7 @@ int main(void)
     error_tests();
     combined_input_tests();
     record_tests();
+    pointer_selection_test();
     puts("PASS: mock ESP files, Windows scan and volume specifiers, OS subsets, GOP guards, ConIn and Pogo, numeric countdown, eight actions, teardown and selector decision records");
     return 0;
 }
