@@ -169,8 +169,8 @@ struct Owner {
   }
   bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;__atomic_store_n(&phase,Running,__ATOMIC_RELEASE);return true;}
   int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;__atomic_store_n(&phase,Closing,__ATOMIC_RELEASE);return 0;}
-  // DMA release proves memory safety, not a healthy device. A failed session
-  // must never bootstrap a new physical core in this boot.
+  // DMA release proves memory safety, not a healthy device. An error here means the core is held for this boot. A session
+  // whose core was stopped with proof closes without one (VideoLifecycle.h), and its slot serves the next generation.
   void closed(bool held,int error=0) {if(phase!=Closing)return;id=0;__atomic_store_n(&phase,(held||error)?Poisoned:Idle,__ATOMIC_RELEASE);}
 };
 // The firmware shares 16 instances between decode and encode. One serial issues fresh ids for both.

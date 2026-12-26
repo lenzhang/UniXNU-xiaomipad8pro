@@ -39,6 +39,17 @@ public:
   // The pages of the core's table (VideoBringup.h). LOW is searched only when they cover all of it: the high-only fallback
   // after a refused table allocation (PianoVideo.cpp dmaAlloc) never places a session there.
   void tables(unsigned pages) { tablePages = pages; }
+  // Every run at once, for a core whose routes are proven gone (VideoBringup.h controlledStop). In place: the maps are
+  // several KiB, too much for a kernel stack temporary.
+  void clear()
+  {
+    for (auto &run : highRuns) run = 0;
+    for (auto &run : lowRuns) run = 0;
+    for (auto &run : pixelRuns) run = 0;
+    __atomic_store_n(&usedHigh, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&usedLow, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&usedPixel, 0u, __ATOMIC_RELAXED);
+  }
   uint32_t take(uint32_t bytes)
   {
     if (!arenaRange(kArenaBase, bytes)) return 0;   // whole blocks, and no larger than the larger range

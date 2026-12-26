@@ -54,5 +54,31 @@ template <class Hw> void miss(Hw &hw, Tag<true>) { hw.videoIrqMiss(); }
 template <class Hw> void miss(Hw &, Tag<false>) {}
 template <class Hw> void miss(Hw &hw) { miss(hw, Tag<Capable<Hw>::value>()); }
 
+// Between the interrupt handler and a stop that takes the core's registers away. The handler enters before its first
+// register access; once the gate is shut and empty, no entry touches the core until it is opened again.
+struct Gate {
+  volatile uint32_t shut = 0, inside = 0;
+  bool enter()
+  {
+    __atomic_add_fetch(&inside, 1u, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&shut, __ATOMIC_SEQ_CST)) return true;
+    leave();
+    return false;
+  }
+  void leave() { __atomic_sub_fetch(&inside, 1u, __ATOMIC_SEQ_CST); }
+  void close() { __atomic_store_n(&shut, 1u, __ATOMIC_SEQ_CST); }
+  void open() { __atomic_store_n(&shut, 0u, __ATOMIC_SEQ_CST); }
+  bool empty() const { return !__atomic_load_n(&inside, __ATOMIC_SEQ_CST); }
+  // Bounded: false when an entry is still inside after about ms milliseconds.
+  template <class Hw> bool drain(Hw &hw, unsigned ms)
+  {
+    for (; !empty(); --ms) {
+      if (!ms) return false;
+      hw.sleepMs(1);
+    }
+    return true;
+  }
+};
+
 }  // namespace vidirq
 }  // namespace pianovideo

@@ -110,6 +110,12 @@ public:
   }
   int restoreDirectInputs()
   {
+    // The routes went with the generation: no leaf of today's tables is this session's, and nothing reads its sources.
+    if (coreProvenOff(o, generation)) {
+      for (auto &input : directRaw)
+        if (input.source) input.restored = true;
+      return 0;
+    }
     bool changed = false, ok = true;
     for (unsigned i = 0; i < kRaws; ++i) {
       if (!directRaw[i].source || directRaw[i].restored) continue;
@@ -136,7 +142,10 @@ public:
     return base ? base + b.off : nullptr;
   }
   bool sessionMixedArena() const { return backing ? backing->mixed : peerMixed(o); }
-  EncodeSelfTest(Owner &owner, session::Layout &l) : o(owner), layout(l) {}
+  EncodeSelfTest(Owner &owner, session::Layout &l) : o(owner), layout(l), generation(coreGeneration(owner)) {}
+  uint32_t generation;   // as the decoder's (VideoSession.h SelfTest): asked before every access and after every wait
+  bool coreGone() const { return !coreServes(o, generation); }
+  int coreStopped(int cause = kErrHfi) { return deviceError = fail(r.error ? r.error : cause); }
 
   void stage(Stage s)
   {
@@ -156,6 +165,7 @@ public:
   int tx(uint32_t type, uint32_t flags, uint32_t port, uint32_t payload, const uint32_t *data = nullptr, unsigned words = 0,
          bool systemOpen = false)
   {
+    if (coreGone()) return coreStopped();
     if (words > hfi::kBufferWords - 16) return fail(kErrHfi);
     hfi::begin(o.tx, systemOpen ? 0 : sessionId, o.ids);
     hfi::add(o.tx, type, flags, payload, data, words, o.ids, port);
@@ -365,6 +375,7 @@ public:
   int receiveRouted(const uint32_t *b, uint32_t bytes) { return receive(b, bytes); }
   int pump()
   {
+    if (coreGone()) return coreStopped();
     if (deviceError) return deviceError;
     const uint32_t irq = o.ops.rd(kIris + kWrapperIntrStatus);
     ++o.watchdogSamples;

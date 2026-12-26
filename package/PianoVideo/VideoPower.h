@@ -44,6 +44,7 @@ struct PowerState {
   bool ctrlGdsc = false, axi1 = false, pll = false, rcg = false, ctrlFreerun = false, ctrlClk = false;
   bool codecGdsc = false, axi0 = false, codecFreerun = false, codecClk = false, hwMode = false;
   bool on = false;               // everything of 10-18 done
+  bool offVerified = false;      // the last power-off read both GDSCs collapsed and dropped every vote
   int failedStep = 0, error = kOk;
   uint32_t failedValue = 0;      // the register value the failed wait last read
   // Off-side events (Linux goes on past them; they are reported).
@@ -102,6 +103,7 @@ class Power {
   // ----------------------------------------------------------------------------------------------------------------- on
   int on()
   {
+    st.offVerified = false;
     int rc = onSteps();
     if (rc) {
       failureRaw(st.failedStep, rc);
@@ -119,7 +121,7 @@ class Power {
   // Everything that is on goes off, in Linux's order. Returns kErrOffCheck if a GDSC still reads on, kErrRpmh if a vote failed.
   int off()
   {
-    st.on = false;
+    st.on = st.offVerified = false;
     // A core that ran above the lowest operating point goes back to it first, while everything is still clocked (the lower's
     // order: the clock, then the rails, which go off with everything else below): the next power-on finds the proven 720 MHz.
     if (st.opp > 0 && st.pll && ccReadable()) {
@@ -140,6 +142,7 @@ class Power {
     step(kStepCtrlOff, "controller power-off (Linux iris_vpu35_vpu4x_power_off_controller)");
     controllerOff();
     int rc = kOk;
+    bool collapsed = false;
     if (st.ccConfigured && st.railsUp && branchOn(ops.rd(kGcc + kGccVideoAhb))) {
       step(kStepOffCheck, "both GDSCs collapsed");
       const uint32_t c = ops.rd(kVideoCc + kCcMvs0cGdsc), d = ops.rd(kVideoCc + kCcMvs0Gdsc);
@@ -148,6 +151,7 @@ class Power {
         ops.hw.note("power: a GDSC is still on after the power-off: mvs0c %08x mvs0 %08x", c, d);
         rc = kErrOffCheck;
       }
+      collapsed = !rc;
     }
     step(kStepVotesOff, "MM1 off, then the rails");
     if (st.busOn && rpmh::bus(ops, res, votes, false) == kOk) st.busOn = false;
@@ -156,6 +160,7 @@ class Power {
       else rc = rc ? rc : kErrRpmh;
     }
     if (st.busOn) rc = rc ? rc : kErrRpmh;
+    st.offVerified = collapsed && !rc;
     return rc;
   }
 

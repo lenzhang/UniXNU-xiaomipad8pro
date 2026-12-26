@@ -79,9 +79,10 @@ int piano_video_native_drain(uint32_t session);
 // 1=ACK+LAST and inputs returned, 0=pending, negative=error. Explicit no-output
 // tokens are returned individually only after the ACK/LAST fence.
 int piano_video_native_drain_status(uint32_t session, uint64_t *noOutputToken);
-// Always attempts STOP/CLOSE and PAS/routes/TLB teardown. On unconfirmed quiesce
-// all DMA and dependencies remain retained and subsequent opens are refused.
-// If requested, dmaStopped is true only after a confirmed CLOSE (or no native owner).
+// Always attempts STOP/CLOSE. Without a confirmed CLOSE the core is stopped (PAS, both routes, power): with that proven every
+// session's memory goes back at its own close and the next open starts the core again; otherwise all DMA and dependencies
+// remain retained and subsequent opens are refused.
+// If requested, dmaStopped is true only after a confirmed CLOSE or a proven stop of the core (or no native owner).
 // It is independent of whether restoring the SMMU mappings also succeeded.
 int piano_video_native_close(uint32_t session, bool *dmaStopped = nullptr);
 bool piano_video_native_encoder_enabled(void);
