@@ -584,23 +584,15 @@ int fs19xx_status_down(const Fs19xxStatus *s) {return s->ok && (s->pwrctrl & FS1
 
 unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, uint16_t *electrical)
 {
-    /* The reference: what more than half of them show. One amplifier that differs is flagged, whichever slot it sits in, and not the
-     * others against it. */
-    const Fs19xxStatus *ref = 0, *lowest = 0;
-    unsigned answered = 0, bad = 0;
-    for (unsigned i = 0; i < 32; ++i) {
-        if (!(slots >> i & 1u) || !now[i].ok) continue;
-        if (!lowest) lowest = &now[i];
-        ++answered;
-    }
-    for (unsigned i = 0; i < 32 && !ref; ++i) {
+    const Fs19xxStatus *ref = 0;
+    unsigned bad = 0, most = 0;
+    for (unsigned i = 0; i < 32 && !first; ++i) {   /* what most of them show; the lowest slot's of two equally common ones */
         if (!(slots >> i & 1u) || !now[i].ok) continue;
         unsigned same = 0;
         for (unsigned k = 0; k < 32; ++k)
             if ((slots >> k & 1u) && now[k].ok && !((now[k].status ^ now[i].status) & FS19XX_STATUS_BITS)) ++same;
-        if (2u * same > answered) ref = &now[i];
+        if (same > most) {most = same; ref = &now[i];}
     }
-    if (!ref && !first) ref = lowest;
     for (unsigned i = 0; i < 32; ++i) {
         if (!(slots >> i & 1u)) continue;
         const Fs19xxStatus *s = &now[i];

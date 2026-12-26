@@ -540,10 +540,10 @@ void thermal_fault(uint32_t t)
         duplex.phase = 2;
     }
     if (duplex.phase == 2 && t >= 1600) {
-        CHECK(live.spk_state == LiveOff && live.spk_reason == AudioGuardAmplifier && !live.unmuted);
-        CHECK(!any_powered() && !w.map_spk && !speaker_clock());
-        for (const auto &amp : w.amp) CHECK(!amp.released);
-        CHECK(!live.prot_fallbacks && !live.mip_fallbacks && !count_cmd("OPEN 0x4005", duplex.command_start));
+        // That amplifier is in reset for the boot; the pair, whose V/I feedback is of all four, is undone; the other three play on.
+        CHECK(live.spk_reason == 0 && live.amps->fault == 1u << 1 && live.amps->configured == 0xd && !w.amp[1].released);
+        CHECK(!live.prot_active && !live.prot_fallbacks && !live.mip_fallbacks && count_cmd("OPEN 0x4005", duplex.command_start) == 1);
+        CHECK(live.unmuted && all_unmuted() && w.amp[0].reg[FS19XX_REG_VOLCTRL] >> 8 == FS19XX_GAIN_CAP);
         check_protection_down(duplex.command_start);
         check_no_cpu_tdm_vote(live_from());
         CHECK(live.mic_state == LiveRunning && sh.input_hal.pcm.nonzero > 0);

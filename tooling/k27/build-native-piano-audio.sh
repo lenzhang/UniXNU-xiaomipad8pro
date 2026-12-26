@@ -45,7 +45,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 # The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change. BitI2c.h has
-# one more difference, the clock's 1 us poll (UPSTREAM), undone here for the comparison.
+# two more differences, the clock's 1 us poll and SDA's hold after the clock's falling edge (UPSTREAM), undone here for the comparison.
 for f in FatVolume.c FatVolume.h; do
   probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
     || { echo "Error: package/PianoAudio/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
@@ -54,6 +54,7 @@ probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3
   || { echo "Error: package/PianoAudio/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
 probe_copy "BitI2c.h is PianoKeyboard's" "$P/BitI2c.h" "$D/package/PianoKeyboard/BitI2c.h" \
   's/namespace pianoaudio/namespace pianokeyboard/; s/PIANO_AUDIO_BIT_I2C_H/PIANO_KEYBOARD_BIT_I2C_H/
+  /^  \/\/ Linux.s bit-banged master splits/,/^  void setup() /d; /^    hold();$/d; s/^    setup();$/    wait();/
   s/; ++waited) {/; waited += 5) {/; s/delayUs(io_.ctx, 1);/delayUs(io_.ctx, 5);/' \
   || { echo "Error: package/PianoAudio/BitI2c.h has drifted from package/PianoKeyboard/BitI2c.h" >&2; exit 1; }
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared run-time firmware loader (docs/kc-space.md 6)

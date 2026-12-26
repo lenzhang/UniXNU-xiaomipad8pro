@@ -194,7 +194,7 @@ struct Bus {
   unsigned sda = kPinSda, scl = kPinSda + 1;
   bool usable, muxed, acked, swapped;
   BitI2c i2c;
-  uint32_t transfers, errors, bursts, restoreMismatches, maxUs;
+  uint32_t transfers, errors, bursts, restoreMismatches, maxUs, recoveries;
 };
 Bus gBus;
 
@@ -243,6 +243,7 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
   if (!gBus.usable) return -1;
   if (!gBus.muxed) muxBus();
   const uint64_t start = mach_absolute_time();
+  if (!readSda(nullptr) || !readScl(nullptr)) ++gBus.recoveries;   // held low: the transfer clocks the bus free first (BitI2c.h recover)
   const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
   uint64_t ns;
   absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
@@ -1002,7 +1003,7 @@ void boardMicGainState(char *line, size_t size)
 
 void boardBusMeasure() { __atomic_store_n(&gBus.maxUs, 0, __ATOMIC_RELAXED); }
 uint32_t boardBusMaxUs() { return __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED); }
-BoardBusCounts boardBusCounts() { return {gBus.transfers, gBus.errors, gBus.i2c.recoveries}; }
+BoardBusCounts boardBusCounts() { return {gBus.transfers, gBus.errors, gBus.recoveries}; }
 
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {

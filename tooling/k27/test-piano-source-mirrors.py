@@ -17,9 +17,14 @@ RENAMED_MIRRORS = {
     ('PianoAudio', 'BitI2c.h'): ('PianoKeyboard', ((b'namespace pianoaudio', b'namespace pianokeyboard'),
                                                   (b'PIANO_AUDIO_BIT_I2C_H', b'PIANO_KEYBOARD_BIT_I2C_H'),
                                                   # The amplifier bus looks at SCL every 1 us, the keyboard's every 5
-                                                  # (build-native-piano-audio.sh allows the same two lines).
+                                                  # (build-native-piano-audio.sh allows the same lines), and holds SDA after
+                                                  # SCL's falling edge: the lines with None are its own.
                                                   (b'readScl(io_.ctx); ++waited)', b'readScl(io_.ctx); waited += 5)'),
-                                                  (b'io_.delayUs(io_.ctx, 1);', b'io_.delayUs(io_.ctx, 5);'))),
+                                                  (b'io_.delayUs(io_.ctx, 1);', b'io_.delayUs(io_.ctx, 5);'),
+                                                  (b"  // Linux's bit-banged master splits SCL's low phase", None),
+                                                  (b'  // second. When it moves with SCL', None),
+                                                  (b'  void hold() ', None), (b'  void setup() ', None),
+                                                  (b'    hold();', None), (b'    setup();', b'    wait();'))),
 }
 
 
@@ -35,6 +40,11 @@ class MirrorTests(unittest.TestCase):
             self.assertTrue(len(copy) == 4 and copy[-1], f'{mirror}: missing source after three-line header')
             body = copy[-1]
             for old, new in substitutions:
+                if new is None:
+                    kept = [line for line in body.split(b'\n') if not line.startswith(old)]
+                    self.assertEqual(len(kept) + 1, len(body.split(b'\n')), f'{mirror}: {old} once')
+                    body = b'\n'.join(kept)
+                    continue
                 body = b'\n'.join(line.replace(old, new, 1) for line in body.split(b'\n'))
             self.assertTrue(body == source, f'{mirror} differs from {owner} after its header')
 

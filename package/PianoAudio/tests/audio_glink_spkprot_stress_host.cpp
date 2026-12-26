@@ -517,25 +517,26 @@ void fault_during_playback(uint32_t t)
             if (live.live_data.temp[amp] >= kThermalQ12) w.amp[amp].inject = kOtwdStatus;
         }
         phase = 2;
-    } else if (phase == 2 && live.spk_state == LiveOff) {
+    } else if (phase == 2 && live.amps->losses && live.spk_state == LiveDown) {
+        // Each amplifier that is gone or hot is in reset, the others are down and ready; the plan is undone.
         check_unmapped();
+        const unsigned usable = 0xfu & ~(amp_fault_mask | temperature_mask);
         CHECK(live.spk_reason == AudioGuardAmplifier && !live.unmuted && !sh.accepting);
-        for (const auto &amp : w.amp) CHECK(!amp.released);
-        // The first absent amplifier's unacknowledged mute puts the group in reset: the ones after it need no transfer,
-        // so they may show no error. An amplifier that is there never shows one.
-        const unsigned first_absent = amp_fault_mask & (0u - amp_fault_mask);
+        CHECK(live.amps->configured == usable && live.amps->fault == temperature_mask && !live.amps->reset_errors);
         for (unsigned amp = 0; amp < 4; ++amp) {
-            const bool failed = live.amps->amp[amp].bus_errors > bus_errors_before[amp];
-            if (first_absent >> amp & 1u) CHECK(failed);
-            if (!(amp_fault_mask >> amp & 1u)) CHECK(!failed);
+            CHECK(w.amp[amp].released == static_cast<int>(usable >> amp & 1u));
+            // An amplifier that is there never shows a bus error; one that is not shows the first try and the three after it.
+            const unsigned errors = live.amps->amp[amp].bus_errors - bus_errors_before[amp];
+            CHECK(errors == (amp_fault_mask >> amp & 1u ? 4u : 0u));
         }
-        CHECK(live.amps->off_errors == (amp_fault_mask ? 1u : 0u));
-        if (temperature_mask) CHECK((live.amp_bad & temperature_mask) == temperature_mask);
         CHECK(!count_cmd("OPEN 0x4005", live_from()) && !live.prot_fallbacks && !live.mip_fallbacks);
-        CHECK(audio_live_spk_probe(&sh, 1) == 0);  // Consumed and refused by the worker.
         phase = 3;
-    } else if (phase == 3 && live.probe_refused) {
-        CHECK(live.probe_refused == 1 && !live.probe_runs);
+    } else if (phase == 3 && t >= 1650) {
+        // The rest plays on, on the passthrough graph and under its cap; with none left the path waits, down.
+        const unsigned usable = live.amps->configured;
+        CHECK(live.spk_state == (usable ? LiveRunning : LiveDown) && live.amps->started == usable && !live.prot_active);
+        CHECK(!usable || (live.unmuted && all_unmuted() && live.cfg.gain == FS19XX_GAIN_CAP));
+        CHECK(!live.amps->attempts);   // the Mic runs: a lost amplifier waits for it
         CHECK(!w.violations && !live.chain.clamped && !live.timeouts);
         CHECK(w.mic_ok > mic_frames_before_fault && live.mic_starts == 1);
         check_mic();
@@ -559,9 +560,9 @@ void nack_during_probe_start(uint32_t t)
         for (unsigned amp = 0; amp < 4; ++amp)
             if (amp_fault_mask & (1u << amp)) w.amp[amp].present = 0;
         phase = 3;
-    } else if (phase == 3 && live.spk_state == LiveOff && !live.probing) {
-        CHECK(live.probe_runs == 1 && live.amps->off_errors == 1 && !live.splan.seq.undo_errors);
-        CHECK(logged("ended: protection unavailable") && !count_cmd("OPEN 0x4005", live_from()));
+    } else if (phase == 3 && live.spk_state == LiveDown && !live.probing) {
+        CHECK(live.probe_runs == 1 && live.amps->configured == (0xfu & ~amp_fault_mask) && !live.splan.seq.undo_errors);
+        CHECK(logged("ended: an amplifier is not usable") && !count_cmd("OPEN 0x4005", live_from()));
         CHECK(w.mic_ok > mic_frames_before_fault && live.mic_starts == 1);
         check_mic();
         check_unmapped();

@@ -23,7 +23,8 @@ static void init(void)
 {
     memset(&live,0,sizeof live); memset(&events,0,sizeof events);
     audio_live_shared_init(&shared,out,in,AUDIO_Q15_ONE);
-    live.sh=&shared; live.ledger=&events; live.cfg.level=9;
+    static AudioAmps amps;
+    live.amps=&amps; live.sh=&shared; live.ledger=&events; live.cfg.level=9;
     live.ops.clock_us=clock_us; live.ops.dma=dma; live.ops.dma_bytes=sizeof dma;
     live.spk_mode=SpkQuiet;
     CHECK(!audio_chain_init(&live.chain,4));

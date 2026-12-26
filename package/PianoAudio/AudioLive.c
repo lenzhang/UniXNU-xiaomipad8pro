@@ -2023,6 +2023,8 @@ static void spk_tick(AudioLive *l, uint32_t now)
         if (active || l->probe_amps) {
             if (amp_recover_tick(l, l->amp_epoch_tried != l->ledger_epoch)) return;
             l->amp_epoch_tried = l->ledger_epoch;
+            if (!active && amps_usable(l) != AUDIO_AMPS_ALL) probe_end(l, "ended: an amplifier is not usable");   /* it needs the pair */
+            if (!l->probing && !active) return;
             if (!amps_usable(l)) return;
         }
         if (!hold_gate(l, "speaker")) return;   /* duplex-hold1: the held clocks first (the sound flag stays for the next tick) */

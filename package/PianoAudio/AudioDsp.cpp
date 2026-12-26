@@ -856,6 +856,48 @@ void registerLedger()
     sysctl_register_oid(&gLedgerOid);
 }
 
+// machdep.piano_audio_amps (read only) and ioreg piano-audio-amps: which amplifiers are usable, what level 5 found, what was lost and brought
+// back since (AudioAmps.h audio_amps_text), then the bus's own counts. Registered before level 5 runs, whatever comes of the levels.
+struct sysctl_oid gAmpsOid;
+
+void ampsText(char *line, size_t size)
+{
+    audio_amps_text(&gSession.amps, line, size);
+    const pianoaudio::BoardBusCounts b = pianoaudio::boardBusCounts();
+    const size_t n = strlen(line);
+    if (n < size) snprintf(line + n, size - n, " bus transfers %u errors %u line-recoveries %u", b.transfers, b.errors, b.recoveries);
+}
+
+int ampsStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+    char line[480];
+    ampsText(line, sizeof line);
+    return SYSCTL_OUT(req, line, strlen(line) + 1u);
+}
+
+void registerAmps()
+{
+    gAmpsOid.oid_parent = &sysctl__machdep_children; gAmpsOid.oid_number = OID_AUTO;
+    gAmpsOid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    gAmpsOid.oid_name = "piano_audio_amps"; gAmpsOid.oid_handler = ampsStats;
+    gAmpsOid.oid_fmt = "A"; gAmpsOid.oid_descr = "Speaker amplifiers: usable, lost and faulty slots, retries, losses, recoveries";
+    gAmpsOid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&gAmpsOid);
+}
+
+// The property follows the amplifiers' state, not every bus transfer.
+void publishAmps()
+{
+    static uint32_t seen = ~0u;
+    const AudioAmps &g = gSession.amps;
+    const uint32_t word = g.configured | g.fault << 4 | (g.losses + g.recoveries) << 8;
+    if (word == seen) return;
+    seen = word;
+    char line[480];
+    ampsText(line, sizeof line);
+    piano_audio_set_property("piano-audio-amps", line);
+}
+
 struct sysctl_oid gOwnerOid;
 
 int ownerStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1012,6 +1054,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
             }
         }
         if (lc.spk_probe) publishSpkLive();
+        publishAmps();
         const uint32_t word = liveWord(*gLive);
         piano_audio_live_word = word;
         if (word != lastWord || (lc.mic && now - registryAt >= 1000)) {
@@ -1139,6 +1182,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
                                    a->lpiPlayback && gShared};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
+    if (a->level >= 5) registerAmps();
     // A budget well beyond what the levels need (level 6's silence and level 7's walk are seconds; every command is answered or
     // times out in 2 s): past it the session is stopped, with its undo commands first, then without.
     const uint32_t start = nowMs(), budget = 180000u + (c.silence_ms < AUDIO_SILENCE_MAX_MS ? c.silence_ms : AUDIO_SILENCE_MAX_MS);
@@ -1175,6 +1219,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
         failed |= gSession.result[l] == AudioLevelFailed;
     }
     piano_audio_log("levels: %s; %s", summary, board);
+    if (a->level >= 5) publishAmps();
     if (a->level >= 8) {
         if (gSession.kept) {
             piano_audio_set_property("piano-audio-levels", summary);

@@ -165,16 +165,18 @@ static void ab_poll(void)
     ab.previous_dones = w.read_dones;
 }
 
-static void check_down_amps(int released)
+static void check_down_amps_but(int released, unsigned held)
 {
     CHECK(!any_powered() && live.amp_transition.phase == AudioAmpsIdle && !live.amps->started);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
-        CHECK(w.amp[i].released == released);
+        CHECK(w.amp[i].released == (released && !(held >> i & 1u)));
         CHECK(w.amp[i].reg[FS19XX_REG_PWRCTRL] & FS19XX_PWRCTRL_PWDN);
         CHECK(w.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE);
         CHECK(!w.amp[i].reg[FS19XX_REG_SYSCTRL]);
     }
 }
+
+static void check_down_amps(int released) {check_down_amps_but(released, 0);}
 
 static void ab_hook(uint32_t t)
 {
@@ -246,17 +248,17 @@ static void ab_hook(uint32_t t)
         CHECK(w.sends_after_off == 0 && w.va_on);  /* fatal DSP owns the VA clock state */
         ab.phase = 6;
     }
-    if ((ab.scenario == StartNack || ab.scenario == StopNack) && live.spk_state == LiveOff && ab.phase != 6) {
-        CHECK(ab.nacked == 1 && live.mic_state == LiveRunning && !sh.input_hal.missing);
-        CHECK(live.amps->off_errors == (unsigned)(ab.scenario == StopNack));
+    /* The first try and three more, then that amplifier alone is in reset: the plan undone, the path down, never off. */
+    if ((ab.scenario == StartNack || ab.scenario == StopNack) && ab.nacked && live.spk_state == LiveDown && ab.phase != 6) {
+        CHECK(ab.nacked == 4 && live.amps->losses == 1 && live.amps->configured == 0xb && live.mic_state == LiveRunning && !sh.input_hal.missing);
         if (ab.scenario == StartNack) CHECK(w.power_ups == 3 && !w.unmutes && live.splan.seq.error == ArSeqErrLocal);
-        check_down_amps(0);
+        check_down_amps_but(1, 1u << 2);
         ab.phase = 6;
     }
     if (ab.scenario == StopResetNack && live.spk_state == LiveOff && ab.phase != 6) {
-        CHECK(ab.nacked == 1 && live.mic_state == LiveRunning && !sh.input_hal.missing);
+        CHECK(ab.nacked == 4 && live.mic_state == LiveRunning && !sh.input_hal.missing);
         CHECK(live.amp_reset_unconfirmed && live.splan.seq.mapping_uncertain && w.map_spk && speaker_clock());
-        CHECK(live.amps->off_errors == 1 && live.amps->reset_errors == 1);
+        CHECK(live.amps->off_errors == 1 && live.amps->reset_errors == 2);   /* its own line, then all four told again */
         ab.phase = 6;
     }
     if (ab.phase == 5 && live.spk_state == LiveDown) {

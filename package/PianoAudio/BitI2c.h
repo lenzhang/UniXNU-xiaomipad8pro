@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // package/PianoKeyboard/BitI2c.h of this repository (UPSTREAM has its sha256), with the namespace and the include guard changed and
-// this line added, SCL looked at every 1 us (theirs: 5) after its release, and SDA held for half of each clock low before it moves (theirs: it moves with the falling edge): PianoKeyboard is not modified, so level 5 carries its own copy for the amplifiers' bus (as PianoBacklight does).
+// this line added, SCL looked at every 1 us (theirs: 5) after its release, and SDA held after SCL's falling edge (hold(), setup(); theirs moves at once): PianoKeyboard is not modified, so level 5 carries its own copy for the amplifiers' bus (as PianoBacklight does).
 // I2C master in software on two TLMM pins, open drain: a line is driven low or released to its pull-up, never driven high. The WN8030
 // needs writes of up to 513 bytes and register reads (write the register, repeated START, read N bytes), with clock stretching
 // honoured. Generalised from package/PianoPower/Gauge.h's I2cBus (same repository, BSD-2-Clause-Patent; measured on piano at
@@ -42,7 +42,6 @@ class BitI2c {
     stretch_ = stretchUs;
   }
   unsigned failedByte = 0;   // the byte index of the last NACK
-  uint32_t recoveries = 0;   // transactions that found a line held low and clocked the bus free first
 
   // Frees a bus a device holds (SDA low): up to nine clocks until SDA is released, then a STOP.
   bool recover()
@@ -65,10 +64,7 @@ class BitI2c {
  private:
   I2c run(uint8_t address, const uint8_t *w, unsigned wn, uint8_t *r, unsigned rn)
   {
-    if (!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) {
-      ++recoveries;
-      if (!recover()) return I2c::busBusy;
-    }
+    if ((!io_.readSda(io_.ctx) || !io_.readScl(io_.ctx)) && !recover()) return I2c::busBusy;
     const I2c result = transfer(address, w, wn, r, rn);
     stop();
     io_.delayUs(io_.ctx, 2 * half_ + 4);   // bus free time
@@ -95,6 +91,10 @@ class BitI2c {
     return I2c::ok;
   }
   void wait() { io_.delayUs(io_.ctx, half_); }
+  // Linux's bit-banged master splits SCL's low phase (i2c-algo-bit.c scllo, then setsda): SDA rests for the first half and moves for the
+  // second. When it moves with SCL's falling edge, a device that still sees the clock high takes it for a START or a STOP.
+  void hold() { io_.delayUs(io_.ctx, half_ > 1 ? half_ / 2 : 1); }
+  void setup() { io_.delayUs(io_.ctx, half_ > 1 ? half_ - half_ / 2 : 1); }
   bool sclHigh()
   {
     io_.scl(io_.ctx, true);
@@ -127,13 +127,11 @@ class BitI2c {
     io_.sda(io_.ctx, true);
     wait();
   }
-  // One bit, SCL low on entry and exit; returns SDA as sampled while SCL was high. The low phase is split as Linux's bit-banged
-  // master splits it (i2c-algo-bit.c scllo, then setsda): SDA stays put for the first half and moves for the second. Moved together
-  // with the falling edge of SCL, a device that still sees the clock high takes the edge for a START or a STOP.
+  // One bit, SCL low on entry and exit; returns SDA as sampled while SCL was high.
   bool bit(bool release, I2c *e)
   {
     io_.sda(io_.ctx, release);
-    io_.delayUs(io_.ctx, half_ > 1 ? half_ - half_ / 2 : 1);
+    setup();
     if (!sclHigh()) {
       *e = I2c::stretchTimeout;
       return false;
@@ -141,7 +139,7 @@ class BitI2c {
     wait();
     const bool level = io_.readSda(io_.ctx);
     io_.scl(io_.ctx, false);
-    io_.delayUs(io_.ctx, half_ > 1 ? half_ / 2 : 1);
+    hold();
     return level;
   }
   bool writeByte(uint8_t byte, I2c *e)

@@ -26,10 +26,11 @@ struct Wire {
   bool master = true, device = true;   // released
   uint64_t since = 0;
 };
-struct Times {uint64_t low = ~0ull, high = ~0ull, setup = ~0ull, start = ~0ull, idle = ~0ull;};
+struct Times {uint64_t low = ~0ull, high = ~0ull, setup = ~0ull, start = ~0ull, idle = ~0ull, hold = ~0ull;};
 struct Amp {uint8_t address; uint16_t reg[256];};
 struct Model {
   uint64_t now, rise;
+  uint64_t fall;                       // a device still takes the clock for high this long after the master pulled it low
   Wire sda, scl;
   bool sclUp;                          // the devices' view of the clock
   uint64_t sclUpAt, sclDownAt, sdaAt, startAt, stopAt;
@@ -39,7 +40,7 @@ struct Model {
   bool active, addressed, reading, acking;
   uint8_t shift, reg;
   uint16_t value;
-  unsigned transfers, starts, stops, bad;
+  unsigned transfers, starts, stops, bad, falseEdges;
   uint64_t transferNs, longest;
 } m;
 
@@ -119,6 +120,16 @@ void sda(void *, bool release)
       ++m.stops;
       m.stopAt = m.now;
       m.active = false;
+      drive(m.sda, m.sda.device, true);
+    }
+  }
+  if (!m.sclUp && release != m.sda.master && m.active) {
+    keep(m.min.hold, m.now - m.sclDownAt);
+    if (m.now < m.sclDownAt + m.fall && level(m.sda) != release) {   // the clock's falling edge has not arrived: a START or a STOP
+      ++m.falseEdges;
+      m.active = !release;
+      m.addressed = m.reading = m.acking = false;
+      m.bits = 0;
       drive(m.sda, m.sda.device, true);
     }
   }
@@ -245,9 +256,29 @@ Run live(const char *name, bool old, unsigned halfUs, uint64_t rise)
   CHECK(!m.bad);
   // Fast mode's minima at the wires (I2C specification, table 10), in nanoseconds.
   CHECK(m.min.low >= 1300 && m.min.high >= 600 && m.min.setup >= 100 && m.min.start >= 600 && m.min.idle >= 1300);
+  if (!old) CHECK(m.min.hold >= 900);   // SDA rests for half of the clock's low phase, as with i2c-algo-bit
   std::printf("%s: write %.0f us, read %.0f us, longest pass %.0f us, start %.1f ms, stop %.1f ms (seven in one step: %.1f ms)\n", name,
               r.write, r.read, r.step, r.start / 1000, r.stop / 1000, r.blockStart / 1000);
   return r;
+}
+// A device that sees the clock fall 300 ns late (Fast mode's longest fall time): 200 status reads of one amplifier. Returns the ones that
+// were not acknowledged or brought another value.
+unsigned lateClock(bool old, unsigned halfUs)
+{
+  setup(old, halfUs, kStrongRise);
+  Fs19xx a;
+  fs19xx_init_amp(&a, &bus, m.amp[1].address);
+  m.amp[1].reg[FS19XX_REG_STATUS] = 0x0042;
+  m.amp[1].reg[FS19XX_REG_DIGSTAT] = 0x0080;
+  m.fall = 300;
+  unsigned wrong = 0;
+  for (unsigned i = 0; i < 200; ++i) {
+    uint16_t v = 0;
+    const uint8_t reg = i & 1 ? FS19XX_REG_PWRCTRL : FS19XX_REG_STATUS;
+    wrong += fs19xx_read(&a, reg, &v) || v != m.amp[1].reg[reg];
+    m.now += 100000;
+  }
+  return wrong;
 }
 bool within(double v, double low, double high) { return v >= low && v <= high; }
 }  // namespace
@@ -265,6 +296,13 @@ int main()
   const Run weak = live("strong pull without effect", false, pianoaudio::kI2cHalfUs, kWeakRise);
   for (const Run &r : {now, weak}) CHECK(r.step < 2000 && r.step < 1.1 * r.read && r.start <= 35000 && r.stop <= 50000);
   CHECK(now.write < 0.6 * was.write);
+  // SDA that moves with the clock's falling edge is a START or a STOP to such a device; SDA that waits is not. (The model says what can
+  // happen, not how often it does on piano.)
+  const unsigned oldWrong = lateClock(true, pianoaudio::kI2cHalfUs), oldEdges = m.falseEdges;
+  const unsigned newWrong = lateClock(false, pianoaudio::kI2cHalfUs);
+  std::printf("clock seen 300 ns late: SDA with the edge: %u of 200 reads wrong (%u false edges); SDA held: %u (%u)\n", oldWrong, oldEdges,
+              newWrong, m.falseEdges);
+  CHECK(oldWrong > 100 && !newWrong && !m.falseEdges);
   std::printf("PASS amp bus: %u checks\n", checks);
   return 0;
 }
