@@ -77,7 +77,8 @@ int piano_bt_firmware_open(const char **partition)
     for (i = 0; i < sizeof kPartitions / sizeof kPartitions[0] && rc; ++i) {
         uint64_t blocks = 0;
         if (!native_ufs_part_find(kPartitions[i], &p->lun, &p->first, &blocks)) {
-            rc = PianoBtFwNotReady;   /* the UFS driver may simply not be up yet */
+            /* An unpublished fallback must not hide a corrupt primary. */
+            if (rc == PianoBtFwNoPartition) rc = PianoBtFwNotReady;
             continue;
         }
         p->cached = UINT64_MAX;

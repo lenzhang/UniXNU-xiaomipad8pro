@@ -22,6 +22,13 @@ enum {
     PianoBtFwRange = -7,
 };
 
+/* The level 4 diagnostic can fall back to a UART survey. The live transport
+ * needs the controller, even if storage publishes after the survey deadline. */
+static inline int piano_bt_firmware_retry(int rc, int transport, unsigned attempts)
+{
+    return rc == PianoBtFwNotReady && (transport || attempts < 30);
+}
+
 static inline const char *piano_bt_firmware_error(int rc)
 {
     switch (rc) {

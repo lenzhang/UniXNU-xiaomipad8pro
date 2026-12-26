@@ -22,7 +22,7 @@ void *bt_fw_alloc(size_t size) {
 }
 void bt_fw_free(void *p) { if (p) { assert(live_allocs); --live_allocs; free(p); } }
 int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) {
-    if (!ready) return 0;
+    if (!ready || (ready == 2 && !strcmp(name, "bluetooth_b"))) return 0;
     assert(!strcmp(name, "bluetooth_a") || !strcmp(name, "bluetooth_b"));
     *lun = 4; *first = !strcmp(name, "bluetooth_a") ? 56710 : 239036; *blocks = disk_size / 4096;
     return 1;
@@ -85,6 +85,18 @@ int main(void) {
     assert(!escaped && reads); piano_bt_firmware_close(); assert(!live_allocs);
     assert(piano_bt_firmware_stat("test.bin", &size) == PianoBtFwNoPartition);
     fixture(); ready = 0; assert(piano_bt_firmware_open(NULL) == PianoBtFwNotReady); assert(!live_allocs);
+    for (unsigned attempt = 1; attempt <= 125; ++attempt) {
+        int status = piano_bt_firmware_open(NULL);
+        assert(piano_bt_firmware_retry(status, 1, attempt));
+        assert(piano_bt_firmware_retry(status, 0, attempt) == (attempt < 30));
+        assert(!live_allocs && !reads);
+    }
+    ready = 1;
+    assert(!piano_bt_firmware_open(&part) && !strcmp(part, "bluetooth_a"));
+    assert(!piano_bt_firmware_retry(PianoBtFwOk, 1, 126));
+    fixture(); ready = 2; bad_a = 1;
+    int corrupt = piano_bt_firmware_open(NULL);
+    assert(corrupt == PianoBtFwNotFat && !piano_bt_firmware_retry(corrupt, 1, 1) && !live_allocs);
     for (size_t i=1;i<=2;++i) { fixture(); fail_alloc=i; assert(piano_bt_firmware_open(NULL) == PianoBtFwNoMemory); assert(!live_allocs); }
     fixture(); fail_read=1; assert(piano_bt_firmware_open(NULL) == PianoBtFwReadError); assert(!live_allocs && !escaped);
     fixture(); disk[510]=0; assert(piano_bt_firmware_open(NULL) == PianoBtFwNotFat); assert(!live_allocs);

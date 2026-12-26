@@ -1092,7 +1092,7 @@ class PianoBluetooth : public IOService {
   OSDeclareDefaultStructors(PianoBluetooth)
   void run();
   void survey();
-  void levels();
+  void levels(int firmwareStatus);
   bool publishRadio();
   void transportResult();
   void replayHost(unsigned commandMs);
@@ -1906,24 +1906,20 @@ void PianoBluetooth::survey()
 }
 
 // One climb of the ladder under fLock. A pending power-off request cancels the climb.
-void PianoBluetooth::levels()
+void PianoBluetooth::levels(int firmwareStatus)
 {
   unsigned level = gArgs.level > 4 ? 4 : gArgs.level;
   fBootError = EIO;
   ++fRuns;
   note("levels 2..%u: climb %u", level, fRuns);
   if (!mapWindows()) {
+    piano_bt_firmware_close();
     stage(-200, "levels 2+: the windows could not be mapped; nothing was written");
     if (fTransport) transportResult();
     return;
   }
   if (level >= 4) {
-    const char *partition = nullptr;
-    int rc = PianoBtFwNotReady;
-    for (unsigned i = 0; i < 30 && rc == PianoBtFwNotReady && !hwCancelled(nullptr); ++i) {
-      rc = piano_bt_firmware_open(&partition);
-      if (rc == PianoBtFwNotReady) IOSleep(1000);
-    }
+    const int rc = firmwareStatus;
     if (rc) {
       note("level 4 not run: no firmware partition (%d: %s); %s", rc, piano_bt_firmware_error(rc),
            fTransport ? "level 5 refused before power/UART" : "continuing only to level 3");
@@ -2120,6 +2116,7 @@ void PianoBluetooth::run()
   IOLockLock(fLock);
   fWant = !fSuspended;
   fPoll.init(1);
+  unsigned firmwareAttempts = 0;
   for (;;) {
     const uint32_t seen = fWake.now();
     if (hwCancelled(nullptr) || fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError))) {
@@ -2128,10 +2125,20 @@ void PianoBluetooth::run()
     }
     bool hold = false;   // this turn did a bring-up or a power step: the next poll stays fast
     if (fWant) {
+      // No mapped windows or rail votes during a deferred probe. waitForWork
+      // drops fLock so user-off and suspend can clear fWant before the retry.
+      const int firmwareStatus = gArgs.level >= 4 ? piano_bt_firmware_open(nullptr) : PianoBtFwOk;
+      if (firmwareAttempts < 30) ++firmwareAttempts;
+      if (piano_bt_firmware_retry(firmwareStatus, fTransport, firmwareAttempts)) {
+        // A missing GPT entry is indistinguishable from an unpublished LUN.
+        waitForWork(seen, firmwareAttempts < 30 ? 1000 : 10000);
+        continue;
+      }
+      firmwareAttempts = 0;
       fWant = false;
       hold = true;
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up begin");
-      levels();
+      levels(firmwareStatus);
       if (qbt_bt_trace_enabled) note("bt-reset-phase: hardware bring-up end error=%d", fBootError);
     } else if (fPowerRequest) {
       hold = true;
