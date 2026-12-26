@@ -186,6 +186,14 @@ decision of 2026-11-12); they keep their GPL-2.0-only terms
   `drivers/soc/video/VideoZeroCopy.h`, `vt/Sm8750VideoVTContract.h`,
   `tests/direct_host.cpp`), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6
   and contributors; the changes are in `package/PianoVideo/UPSTREAM`.
+- The controlled stop and restart of the video core in
+  `package/PianoVideo/VideoBringup.h` and `PianoVideo.cpp`, and the restart
+  cases of `package/PianoVideo/tests/bringup_host.cpp`: adapted from
+  `yzddmr6/onepluspad-2pro-macos`
+  `0d74c15ef5d8285bb44c1b482db830c3f487cbe4`
+  (`drivers/soc/video/Sm8750Video.cpp`, `VideoBringup.h`,
+  `tests/bringup_host.cpp`), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6
+  and contributors; the changes are in `package/PianoVideo/UPSTREAM`.
 - `scripts/fetch-pins.py` was first written by SorasakiHinaHusband (pull request #2); it carries this repository's licence (GPL-2.0-or-later).
 - `tooling/camera/extension/` is our code based on UniXNU-piano `87bc68f2` (BSD-2-Clause-Patent); it carries this repository's GPL-2.0-or-later.
 - Boot-picker sprites and icons are generated from neutral self-drawn art committed in this repository; the picker's font masks are derived from rasterizations of the Apple system font.

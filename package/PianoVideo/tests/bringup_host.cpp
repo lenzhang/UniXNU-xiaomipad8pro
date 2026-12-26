@@ -176,7 +176,7 @@ struct Faults {
        releaseSmrStuck = false, faultIgnored = false, rungTableRefused = false;
   bool gdscStaysOn = false;                           // a collapsed controller GDSC goes on reading powered
   unsigned tlbStuckBank = ~0u, smrStuckGroup = ~0u;   // one bank's TLB sync, one group's release: a single route that does not detach
-  bool sessionAnswers = false;                        // the firmware acknowledges START, STOP and CLOSE of every session it opened
+  bool sessionAnswers = false;                        // the firmware acknowledges OPEN, START, STOP and CLOSE of every session
   std::string scmFail;   // the secure call to refuse ("init", "memsetup", "auth", "mpvideovar", "shutdown", "remote0", "remote1")
 };
 
@@ -911,8 +911,8 @@ struct Model {
           fw.session = p[8];
           sessions.insert(p[8]);
         }
-        if (f.sessionAnswers && msg[1] && (type == session::Start || type == session::Stop || type == session::Close))
-          sessionReply(msg[1], type, p[4]);
+        if (f.sessionAnswers && (type == session::Open || type == session::Start || type == session::Stop || type == session::Close))
+          sessionReply(type == session::Open ? p[8] : msg[1], type, p[4]);
         if (type == session::Close) sessions.erase(msg[1]);
         else if (type == kHfiCmdInit) {
           ++fw.inits;

@@ -252,10 +252,52 @@ void service() {
   CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()) && gHw.line.strays==2001 && gHw.waiter.now()==1);
   pollSteps();
 }
+// The interrupt's part of a controlled stop, and the line's return for the next core generation.
+void restart() {
+  reset(); gHw.attachIrq(1);
+  hw.fire(8);   // the failed generation's watchdog
+  CHECK(gHw.videoIrqWatchdog()==1);
+  hw.accesses.clear();
+  CHECK(gHw.irqStop());
+  CHECK(hw.accesses==std::vector<Access>({{'M',intid,1}}) && !hw.distributorEnabled && !hw.clock);   // no core register
+  const auto wakes=gHw.waiter.now();
+  hw.handler(hw.context);   // an entry already taken from the distributor when the line was masked
+  CHECK(hw.accesses.size()==1 && gHw.waiter.now()==wakes && gHw.irqGate.empty());
+  pollSteps();
+  gHw.attachIrq(1);   // the stopped generation cannot put it back, and its watchdog word stays until the next one is up
+  CHECK(hw.accesses.size()==1 && gHw.videoIrqWatchdog()==1);
+  hw.maskValue=0x7f;    // the new core's reset value
+  hw.statusValue=0;
+  gHw.attachIrq(2);
+  CHECK(hw.accesses==std::vector<Access>({{'M',intid,1},{'R',mask,0x7f},{'W',mask,0x73},{'R',mask,0x73},{'M',intid,0}}));
+  CHECK(!gHw.videoIrqWatchdog() && gHw.irqLive(gHw.missSlot()) && hw.distributorEnabled);
+  gHw.attachIrq(2);
+  CHECK(hw.accesses.size()==5);
+  hw.fire(4);
+  CHECK(gHw.waiter.now()==wakes+1 && !hw.statusValue);
+  // A handler that does not leave: the stop hears of it after 100 ms, with the line masked.
+  CHECK(gHw.irqGate.enter());
+  const auto start=hw.clock;
+  CHECK(!gHw.irqStop() && hw.clock-start==100000000 && !hw.distributorEnabled);
+  gHw.irqGate.leave();
+  // A line that was never attached (polled waits) has nothing to mask, before and after a restart.
+  reset(); hw.enabled=false; gHw.attachIrq(1);
+  CHECK(gHw.irqStop() && hw.accesses.empty());
+  gHw.attachIrq(2);
+  CHECK(hw.accesses.empty() && !gHw.irqLive(gHw.missSlot()));
+  // The new core refuses the unmasking: the line stays off and the waits poll.
+  reset(); gHw.attachIrq(1);
+  CHECK(gHw.irqStop());
+  hw.maskValue=0x7f; hw.refuse=true;
+  gHw.attachIrq(2);
+  CHECK(!hw.distributorEnabled && !gHw.irqLive(gHw.missSlot()));
+  pollSteps();
+}
 }
 int main() {
   for (auto [name,test] : {std::pair{"mapped register addresses", &addresses}, {"map, switch and mask fallback", &fallback},
-                           {"dead-line worker waits", &deadLine}, {"ISR, watchdog, wake ordering and storm", &service}}) {
+                           {"dead-line worker waits", &deadLine}, {"ISR, watchdog, wake ordering and storm", &service},
+                           {"controlled stop and the next generation", &restart}}) {
     const auto before=failures;
     test();
     std::printf("%s: %s\n",name,before==failures?"PASS":"FAIL");

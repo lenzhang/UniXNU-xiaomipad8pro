@@ -144,6 +144,22 @@ Here: VideoDirectAttributes.h, vt/PianoVideoVTContract.h
 theirs is the RAW buffer alone, and it is only sent when the picture does not fill its last page. Not taken: their
 VideoGeometry.h (GPL-2.0-only), their admission checks and their wider surface() bounds.
 
+A failed core starts again (2026-12-27): adapted from yzddmr6/onepluspad-2pro-macos at
+0d74c15ef5d8285bb44c1b482db830c3f487cbe4 ("video: the core starts again after a failure"), BSD-2-Clause-Patent, Copyright (c)
+2026 yzddmr6 and contributors. Their files carry "Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit
+3365412ecd7bfe63fd7a7c83e309a25c8bec6119".
+  drivers/soc/video/VideoBringup.h (the restart beside teardown: the observed fault kept apart from a failed shutdown, the DMA
+    kept for the next start) -> VideoBringup.h (controlledStop, heldStop, releaseStopped).
+  drivers/soc/video/Sm8750Video.cpp (the restart: interrupt off, every decoder and encoder failed, teardown, old owners marked
+    gone, waiters woken) -> PianoVideo.cpp (stopFailedCore, irqStop and the two close functions).
+  drivers/soc/video/tests/bringup_host.cpp (testRestart, six failures) -> tests/bringup_host.cpp (testRestart).
+Changed: the lifecycle is explicit (VideoLifecycle.h, ours) with a core generation in every session, its memory and the response
+dispatcher, where theirs marks owners gone; the two context routes of this driver are both detached and each result is recorded;
+the power-off must read both GDSCs collapsed; the interrupt handler must have left before the firmware goes; a stop that is not
+proven is final for the boot, where theirs tries again at the next open; a restart that gives no output is the last one; a
+session of a stopped core gives back its arena and its client's pages at its own close without touching the new core.
+Not taken: their later format agreement (ae6610131377ea7d7201af7ab36d15968813e029) and their board data.
+
 Phase 4 resynchronizes the local FatVolume copies with package/PianoPower.
 BSD-2-Clause-Patent notice and provenance comments are retained. Source
 digests before the local provenance lines are inserted:
