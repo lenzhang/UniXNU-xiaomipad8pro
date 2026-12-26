@@ -91,6 +91,8 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
         Kind{"provoking last", Mode::Sysmem, false, true, 0}, Kind{"gmem provoking last", Mode::Gmem, false, true, 0},
         Kind{"other format", Mode::Sysmem, false, false, 1}, Kind{"gmem other format", Mode::Gmem, false, false, 1},
         Kind{"other step", Mode::Sysmem, false, false, 2}, Kind{"gmem other step", Mode::Gmem, false, false, 2},
+        // Without a fragment function both streams of a GMEM pass draw with equal ROP states.
+        Kind{"no fragment", Mode::Sysmem, false, false, 3}, Kind{"gmem no fragment", Mode::Gmem, false, false, 3},
     };
     struct Engine : StateBlockFixture {
         explicit Engine(std::span<const uint8_t> library) : StateBlockFixture(library)
@@ -102,6 +104,8 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
             descriptor.layouts[0].step = vfd::StepFunction::PerVertex;
             descriptor.attributes[0].format = vfd::VertexFormat::Float3;
             programs[1] = engine.create_render_pipeline(descriptor);
+            descriptor.fragment = {};
+            programs[3] = engine.create_render_pipeline(descriptor);
         }
         RenderCommands encode(const Kind& kind)
         {
@@ -113,7 +117,7 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
             encoder.draw({.vertex_count = 3, .instance_count = 1}, {}, {}, kind.primitive_restart, kind.provoking_vertex_last);
             return engine.encode(encoder);
         }
-        std::array<RenderPipeline, 3> programs;
+        std::array<RenderPipeline, 4> programs;
     };
     const uint32_t first_fetch = REG_A6XX_VFD_FETCH_INSTR_INSTR(0);
     Engine used(library);
