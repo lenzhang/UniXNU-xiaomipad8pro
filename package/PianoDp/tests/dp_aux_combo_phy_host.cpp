@@ -2051,6 +2051,7 @@ void chargerSwaps()
   wall.fw[1][2] = wall.fixed9RdoMa = 3000;
   Bench charge(qc(PIANO_CHG_T_CDP), stockBuck());
   charge.link.cfg.source_max = 1;
+  charge.m.source_aicl = piano_charge_source_aicl(&charge.link.cfg) != 0;
   charge.port.rpBits = 0;
   CHECK(!piano_charge_config_limit(&charge.link.cfg, 1, 80, 75));
   charge.ticks(5);
