@@ -3,28 +3,32 @@
 # Source mutants of the render encoder. Each one must fail a scenario of its list: render pass
 # merging (pass_merge_mutants.py: pass-merging, maps-pass-trace) or binding snapshots
 # (binding_snapshot_mutants.py: binding-snapshots), or of retirement (retirement_mutants.py:
-# retired-owners). A mutant that still passes is a rule those
-# scenarios do not pin. The mutants go into the staged copy the build compiles (build.sh rsyncs the
+# retired-owners), or of the command stream (command_stream_mutants.py: command-stream and the graphics
+# tests). A mutant that still passes is a rule those scenarios do not pin.
+# The mutants go into the staged copy the build compiles (build.sh rsyncs the
 # sources there), never into the tree; the copy is restored, rebuilt and the scenarios run green
 # before this ends.
-# Usage: test_pass_merge_mutants.sh BUILD [snapshots|retirement]
+# Usage: test_pass_merge_mutants.sh BUILD [snapshots|retirement|streams]
 #   BUILD      the meson build directory of `build.sh --render-test` (out/direct-a830/<arch>)
 #   snapshots  the binding-snapshots list instead of the pass-merging one; retirement: the retired-owners one
+#   streams    the command-stream one
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-build=$(cd "${1:?usage: test_pass_merge_mutants.sh BUILD [snapshots|retirement]}" && pwd) || exit 1
+build=$(cd "${1:?usage: test_pass_merge_mutants.sh BUILD [snapshots|retirement|streams]}" && pwd) || exit 1
 stage=$(cd "$build/../mesa/src/piano-direct-a830" && pwd) || exit 1
 case "${2:-}" in
   "") mutants=pass_merge_mutants.py; cases=(pass-merging maps-pass-trace) ;;
   snapshots) mutants=binding_snapshot_mutants.py; cases=(binding-snapshots) ;;
   retirement) mutants=retirement_mutants.py; cases=(retired-owners) ;;
-  *) echo "usage: $0 BUILD [snapshots|retirement]" >&2; exit 2 ;;
+  streams) mutants=command_stream_mutants.py; cases=(command-stream graphics) ;;
+  *) echo "usage: $0 BUILD [snapshots|retirement|streams]" >&2; exit 2 ;;
 esac
 export PYTHONDONTWRITEBYTECODE=1
 out="$build/${mutants%.py}"
 mkdir -p "$out"
 tests=src/piano-direct-a830/render/direct-render-tests
+graphics=src/piano-direct-a830/piano-direct-graphics-tests
 dylib=src/piano-direct-a830/libpiano_a830_direct.dylib
 list() { python3 "$here/render/$mutants" "$@"; }
 files=()
@@ -35,11 +39,15 @@ restore() { local f; for f in "${files[@]}"; do cp "$here/$f" "$stage/$f"; done;
 trap restore EXIT
 # ninja's restat of git_sha1.h can end a build after its first edge: the second run finishes it.
 rebuild() {
-  ninja -C "$build" "$tests" "$dylib" && ninja -C "$build" "$tests" "$dylib" &&
-    codesign --force --sign - --timestamp=none "$build/$tests" "$build/$dylib"
+  ninja -C "$build" "$tests" "$graphics" "$dylib" && ninja -C "$build" "$tests" "$graphics" "$dylib" &&
+    codesign --force --sign - --timestamp=none "$build/$tests" "$build/$graphics" "$build/$dylib"
 }
 scenario() {
   local r="$build/src/piano-direct-a830"
+  if [ "$1" = graphics ]; then
+    "$build/$graphics" "$r/GraphicsFixtures.metallib" "$r/GraphicsFixtures.air" "$r/GraphicsGlobalLoop.air"
+    return
+  fi
   "$r/render/direct-render-tests" "$1" "$r/render/DirectRenderTests.metallib" \
     "$r/render/DirectRenderTests.air" "$r/render/DirectScanoutKernels.air"
 }
