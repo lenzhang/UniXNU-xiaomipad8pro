@@ -20,7 +20,10 @@ case "${0##*/}" in
 sysctl)
   case "$*" in
     '-N machdep.piano_bt_boot') exit "$BT_PRESENT";;
-    '-n machdep.piano_bt_boot') printf '%s\\n' "$BT_BOOT"; exit 0;;
+    '-n machdep.piano_bt_boot')
+      if [ "$(grep -c 'sysctl -n machdep.piano_bt_boot' "$BT_CALLS")" -le "$BT_PENDING" ]; then exit 1; fi
+      printf '%s\\n' "$BT_BOOT"; exit 0;;
+    '-n machdep.piano_bt_power_on') echo -1;;
     *) exit 99;;
   esac;;
 launchctl)
@@ -44,15 +47,15 @@ esac
     calls = tmp / 'calls'
     state = tmp / 'launchd-state'
 
-    def run(present=0, boot='0', mount=0):
+    def run(present=0, boot='0', mount=0, pending=0):
         shutil.rmtree(state, ignore_errors=True)
         state.mkdir()
         for job in ('com.apple.bluetoothd', 'com.apple.BlueTool'):
             (state / job).write_text('')
         calls.write_text('')
         env = dict(os.environ, BT_CALLS=str(calls), BT_PRESENT=str(present),
-                   BT_BOOT=boot, BT_MOUNT=str(mount), BT_STATE=str(state))
-        result = subprocess.run(['/bin/sh', str(runner)], env=env, text=True, capture_output=True)
+                   BT_BOOT=boot, BT_PENDING=str(pending), BT_MOUNT=str(mount), BT_STATE=str(state))
+        result = subprocess.run(['/bin/sh', str(runner)], env=env, text=True, capture_output=True, timeout=10)
         return result, calls.read_text().splitlines()
 
     # No level5 OID: stay inert even when the runtime is staged.
@@ -71,11 +74,16 @@ esac
     assert log.count('launchctl kickstart -k system/com.apple.bluetoothd') == 1
     # Success leaves both jobs back: two bootstraps, no restore line.
     assert sum('launchctl bootstrap' in s for s in log) == 2 and 'restored' not in r.stdout
-    # A registered but failed/pending controller never unloads or restarts a service.
-    for value in ('5', '-1'):
+    # Five kernel waits expire, then the controller completes.
+    r, log = run(pending=5)
+    assert r.returncode == 0 and log.count('mount ') == 1
+    assert log.count('sysctl -n machdep.piano_bt_power_on') == 5
+    assert log[:log.index('launchctl bootout system/com.apple.bluetoothd')].count('sysctl -n machdep.piano_bt_boot') == 6
+    # A terminal failure or unreadable result never unloads a service.
+    for value in ('5', 'unavailable'):
         r, log = run(boot=value)
         assert r.returncode == 1 and 'transport_not_ready=1' in r.stdout
-        assert log.count('sysctl -n machdep.piano_bt_boot') == 4
+        assert log.count('sysctl -n machdep.piano_bt_boot') == 1
         assert not any('bootout' in s or 'bootstrap' in s or 'kickstart' in s for s in log)
     # Mount refusal after the bootout: the trap re-bootstraps stock bluetoothd once.
     r, log = run(mount=1)

@@ -18,15 +18,17 @@ runtime_note 'piano-bt-path3 runtime: kernel level5 endpoint present'
 # serial-open timeout before the transport can answer. This read has no power
 # side effect. Each kernel wait is bounded at 30 seconds. Gating on it before
 # the bootout keeps a not-ready boot from unloading bluetoothd at all.
-i=0
-ready=0
-while [ "$i" -lt 4 ]; do
-    boot=$(/usr/sbin/sysctl -n machdep.piano_bt_boot 2>/dev/null || printf unavailable)
-    if [ "$boot" = 0 ]; then ready=1; break; fi
-    i=$((i + 1))
-    /bin/sleep 1
+# A wait timeout says nothing about the result. Read the nonblocking
+# snapshot (no write or power request) and wait again only while pending.
+while :; do
+    boot=$(/usr/sbin/sysctl -n machdep.piano_bt_boot 2>/dev/null ||
+           /usr/sbin/sysctl -n machdep.piano_bt_power_on 2>/dev/null || printf unavailable)
+    case "$boot" in
+        0) break ;;
+        -1) /bin/sleep 1 ;;
+        *) runtime_note 'piano-bt-path1 runtime: transport_not_ready=1'; exit 1 ;;
+    esac
 done
-[ "$ready" = 1 ] || { runtime_note 'piano-bt-path1 runtime: transport_not_ready=1'; exit 1; }
 # Past this point every exit path must leave system/com.apple.bluetoothd loaded:
 # it is the only publisher of com.apple.BTAudioHALPlugin.xpc, and coreaudiod's
 # BTAudioHALPlugin retries that name with zero backoff while no publisher lives.
