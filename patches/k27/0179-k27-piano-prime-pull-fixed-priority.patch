@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 11:20:00 +0800
+Subject: [PATCH] k27 0179: Prime pull takes fixed-priority user threads, highest priority first
+
+WindowServer's main thread (79) woke while both Prime CPUs were busy, started on
+the base pset and stayed there: the pull of 0151 fetched time-share threads
+only. In nine recorded runs it spent 43 % (Finder drag) of its time on the base
+pset while a Prime CPU was free; our priority-31 driver worker 1 %.
+
+0151 left TH_BUCKET_FIXPRI out because it held every kernel thread. 0168 tells
+kernel_task apart since, so user threads of 31 and above join. The CPU to
+fetch from is the one with the highest priority, not the lowest number.
+
+Nothing else moves: a pull still needs an idle Prime CPU, displaces nobody,
+takes the rest of the quantum along, and ends by the same rules as for a
+time-share thread. RT, bound, affinity, idle and kernel_task threads stay out.
+No boot argument and no sysctl of its own.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ osfmk/kern/sched_amp.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 9f06f44..bed3be5 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -319,12 +319,20 @@ piano_oryon_ws_main_format(char *buf, size_t size)
+ 	return n;
+ }
+ 
++/*
++ * piano (k27 0179): fixed-priority user threads (WindowServer's main thread is one, at 79) are pulled like
++ * time-share workers. Before, one that woke with both Prime CPUs busy stayed on the base pset until it blocked,
++ * while a freed Prime CPU fetched priority-31 workers. kernel_task never joins, whatever
++ * machdep.piano_oryon_kernel_base says. RT, bound and idle threads have no preferred pset.
++ */
+ static bool
+ piano_oryon_worker(thread_t thread)
+ {
+-	return (thread->th_sched_bucket == TH_BUCKET_SHARE_DF ||
+-	       thread->th_sched_bucket == TH_BUCKET_SHARE_FG) &&
+-	       piano_oryon_preferred_pset(thread) == piano_prime_pset;
++	bool eligible = thread->th_sched_bucket == TH_BUCKET_SHARE_DF ||
++	    thread->th_sched_bucket == TH_BUCKET_SHARE_FG ||
++	    (thread->th_sched_bucket == TH_BUCKET_FIXPRI && thread->sched_pri >= BASEPRI_DEFAULT &&
++	    get_threadtask(thread) != kernel_task);
++	return eligible && piano_oryon_preferred_pset(thread) == piano_prime_pset;
+ }
+ 
+ /*
+@@ -407,7 +415,13 @@ piano_oryon_became_idle(processor_t processor)
+ 		    base->recommended_bitmask & ~base->rt_pending_spill_cpu_mask &
+ 		    piano_pullable & ~piano_pull_pending & ~base->pending_AST_URGENT_cpu_mask &
+ 		    ~os_atomic_load(&base->pending_AST_PREEMPT_cpu_mask, relaxed);
++		/* The highest priority first, the lowest CPU among equals. A stale current_pri only picks another worker. */
+ 		int id = lsb_first(candidates);
++		for (int next = id; next >= 0; next = lsb_next(candidates, next)) {
++			if (processor_array[next]->current_pri > processor_array[id]->current_pri) {
++				id = next;
++			}
++		}
+ 		if (id >= 0) {
+ 			processor_t dst = processor_array[id];
+ 			sched_ipi_type_t ipi = sched_ipi_action(dst, NULL, SCHED_IPI_EVENT_REBALANCE);
+@@ -427,7 +441,7 @@ piano_oryon_became_idle(processor_t processor)
+ 
+ /*
+  * A stale negative remote hint must not veto Prime admission for
+- * pull-enabled foreground and default workers. Preserve other fast paths.
++ * pull-enabled workers. Preserve other fast paths.
+  */
+ static __attribute__((noinline)) processor_t
+ piano_oryon_choose_idle(processor_set_t *locked, processor_set_t preferred, thread_t thread)
+-- 
+2.50.0
