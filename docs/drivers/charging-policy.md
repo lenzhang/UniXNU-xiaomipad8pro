@@ -1570,7 +1570,7 @@ buck leaves the 5 V to the pump for at most 15 s after the authentication while 
 
 | Start gate | Value | Stock / Ubuntu port |
 |---|---|---|
-| Adapter | authenticated on this attach, PD_VERIFIED = 1, VERIFY_PROCESS = 0 | also unauthenticated PPS, at up to 5 A |
+| Adapter | the authentication of this attach has finished and VERIFY_PROCESS = 0. Passed, with PD_VERIFIED = 1: up to 6 A. Failed: up to 5 A, nothing else is lower | the same |
 | Source | an APDO of at least 1.5 A that covers 2 x cell + 300 mV | the same |
 | State of charge | below 91 % (with the 80/75 limit: below 77 %) | below 91 % |
 | Cells | lowest at least 3450 mV, highest at most 4550 mV and at most the profile's float | the same |
@@ -1590,7 +1590,7 @@ How a session ends:
 | I²C error, enable or opening failure, a missed loop deadline, a stage that switched itself off | again after 5 s; five in a row or eleven in total are final for the attach |
 | A bus above 2 x cell + 1.2 V, a lost gauge or contract, the die limit | again after 5 s; eleven in total are final |
 | No current at the start voltage, the buck not at its reduced current, no bus current while switching | again after 5 s; the second time is final |
-| A protection flag of the SC8541, 11 V on the bus, 7 A in a pack, a lost authentication, a pump that does not stop | final for the attach |
+| A protection flag of the SC8541, 11 V on the bus, 7 A in a pack, a verified adapter that is no longer verified, a pump that does not stop | final for the attach |
 
 "Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
 and the buck continues from there. Each state change is one log line.
@@ -1599,7 +1599,7 @@ Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string o
 `pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
 Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason.
 
-Packaging: without the MiPPS key file no adapter is authenticated and the pump never runs. Build with `PIANO_POWER_MIPPS=require`, stage the
+Packaging: without the MiPPS key file no authentication ever runs, so none finishes and the pump never runs. Build with `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
 
 Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a

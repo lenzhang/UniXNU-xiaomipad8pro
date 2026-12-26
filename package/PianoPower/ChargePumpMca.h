@@ -54,6 +54,13 @@ struct CpMcaObservation {
            sys.now_ms >= sampledMs && sys.now_ms - sampledMs <= kFreshMs;
   }
 
+  static bool offersPps(const PianoMca &m)
+  {
+    for (unsigned i = 0; piano_mca_has(&m, McaPdos) && i < m.pdos && i < 7; ++i)
+      if (m.pdo[i][0] < m.pdo[i][1] && m.pdo[i][2] >= PIANO_CPS_APDO_MIN_MA) return true;
+    return false;
+  }
+
   bool covers(uint32_t mv, uint32_t ma) const
   {
     for (unsigned i = 0; i < count; ++i)
@@ -61,8 +68,9 @@ struct CpMcaObservation {
     return false;
   }
 
+  // authFinished: this attachment's authentication, passed or failed (the session's budget holds the second at 5000 mA)
   void fill(PianoCpSys &sys, const PianoChargeContract &contract, const PianoCpState &state,
-            bool authCurrent, bool observationCurrent, bool from9 = false) const
+            bool authFinished, bool observationCurrent, bool from9 = false) const
   {
     if (!observationCurrent || !ready) return;
     const bool blocked = contract.notify_pending || contract.connector_event ||
@@ -72,7 +80,7 @@ struct CpMcaObservation {
     const bool freshBus = busMs && sys.now_ms >= busMs && sys.now_ms - busMs <= kFreshMs;
     const bool entering = !state.mca_authority;
     const bool mapped = sys.contract_valid;
-    if (entering && (blocked || !sink || (!mapped && !(authCurrent && unmapped)) || !freshBus ||
+    if (entering && (blocked || !sink || (!mapped && !(authFinished && unmapped)) || !freshBus ||
         (from9 ? (!mapped || busMv < 8000 || busMv > 9600) : (busMv < 4500 || busMv >= 6000)))) return;
     if (!entering && !blocked && !sink) return;
 
@@ -84,7 +92,7 @@ struct CpMcaObservation {
     if (!low || high > PIANO_CPS_REQ_MAX_MV) return;
     for (unsigned i = 0; i < count; ++i) {
       const uint32_t lo = pdo[i][0], hi = pdo[i][1];
-      const uint32_t cap = authCurrent && verified ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_BUDGET_STANDARD_MA;
+      const uint32_t cap = authFinished && verified ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_BUDGET_STANDARD_MA;
       const uint32_t ma = pdo[i][2] < cap ? pdo[i][2] : cap;
       const uint32_t capped = hi < PIANO_CPS_REQ_MAX_MV ? hi : PIANO_CPS_REQ_MAX_MV;
       if (lo < 3300 || lo >= hi || hi > 21000 || lo > low || capped < high || ma < minMa ||

@@ -789,6 +789,7 @@ class PianoPower : public IOService {
   bool cpAnswered(uint64_t now);
   void filterCpWrites(uint64_t now);
   bool cpMcaAuthCurrent() const;
+  bool cpMcaAuthFailed() const;
   bool cpMcaAuthPending(uint64_t now) const;
   void probeCp();
   GaugeAlerts fAlerts;
@@ -2357,7 +2358,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool from9 = fLink.st.ladder == PIANO_CHG_LAD_9V;
   if (was != PIANO_CPS_IDLE || ((fLink.st.hv == PIANO_CHG_HV_OFF || from9) && !fLink.st.contract_transition &&
                                 !fLink.st.contract_mode_change))
-    S.mca.fill(y, fContract, S.st, cpMcaAuthCurrent(), current, from9);
+    S.mca.fill(y, fContract, S.st, cpMcaAuthCurrent() || cpMcaAuthFailed(), current, from9);
   if (current && S.mca.cycle != S.buckCycle && S.mca.buckMa >= 0) {
     y.buck_ibus_valid = 1;
     y.buck_ibus_ma = S.mca.buckMa;
@@ -2398,6 +2399,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   const bool mippsOn = gArgs.mipps && gMippsKeys.count;
   y.verify_idle = piano_mca_has(&fMca, McaVerify) && fMca.value[McaVerify] == 0;
   y.pd_authenticated = ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent());
+  y.pd_auth_failed = cpMcaAuthFailed();
   const bool tried = gMippsTriedSeq == gMippsAttachSeq && gMippsAttachSeq;
   const bool willRun = mippsOn && (gMippsActive || (tried && gMipps.state == PIANO_MIPPS_DONE) || (!tried && mippsEligibleNow(now)));
   piano_mipps_fill_cp_in(&gMipps, willRun ? 1 : 0, &S.drv);
@@ -2418,7 +2420,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   y.mipps_cleanup_pending = gMippsActive || piano_mipps_cleanup_pending(&gMipps) || cpMcaAuthPending(now);
   // The pump goes before the buck's 9 V (the Ubuntu port's order), from a mapped 5 V contract or the undecodable 5 V object the
   // firmware sits on after MiPPS.
-  gCpFirst = S.drv.mipps_verified && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
+  gCpFirst = (S.drv.mipps_verified || (y.pd_auth_failed && CpMcaObservation::offersPps(fMca))) && fLink.st.hv == PIANO_CHG_HV_OFF && now >= gMippsDoneMs &&
              piano_cp_goes_first(piano_cp_start_gate(&y, &S.drv, &S.st), now - gMippsDoneMs);
   const bool held = S.plan.owns_volt || S.plan.handback || cp.stopPending();
   const uint32_t prevIcl = S.plan.out.buck_icl_ma, prevFcc = S.plan.out.buck_fcc_ma;
@@ -2438,7 +2440,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
   switch (p.out.action) {
   case PIANO_CP_ACT_START:
     if (fMca.source_blocks_writes) break;
-    if (!ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent())) break;
+    if (!ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent()) && !cpMcaAuthFailed()) break;
     if (!cp.start(bus, p.out.busocp_ma)) note("cp session: the driver refused the start (faults %#x)", gCpFaults);
     break;
   case PIANO_CP_ACT_STOP: cp.stop(bus, 0x53455353u /* 'SESS' */ ^ p.out.stop_reason); break;
@@ -2509,7 +2511,8 @@ bool PianoPower::cpAnswered(uint64_t now)
 
 bool PianoPower::cpMcaAuthPending(uint64_t now) const
 {
-  return gCpSess && gMipps.verified && gMipps.cleared && gMippsDoneMs > gCpSess->revokedAuthMs &&
+  return gCpSess && (gMipps.verified || (mippsFailedCurrent() && CpMcaObservation::offersPps(fMca))) &&
+         gMipps.cleared && gMippsDoneMs > gCpSess->revokedAuthMs &&
          gMippsLink == fMca.links && gMippsAttachMs == fLink.st.attach_ms && now >= gMippsDoneMs &&
          now - gMippsDoneMs <= CpMcaObservation::kFreshMs && gCpSess->mca.sampledMs <= gMippsDoneMs;
 }
@@ -2526,6 +2529,13 @@ bool PianoPower::cpMcaAuthCurrent() const
   return gCpSess && mippsExchangeCurrent() &&
          gMippsDoneMs > gCpSess->revokedAuthMs && gCpSess->mca.sampledMs > gMippsDoneMs &&
          gCpSess->mca.verified && (!piano_mca_has(&fMca, McaPdVerified) || fMca.value[McaPdVerified] == 1);
+}
+
+// This attachment's authentication finished without a verified adapter, and the source was read again since: the pump may start
+// within 5000 mA (xiaomi_mca.c:4141-4150, 3137-3140).
+bool PianoPower::cpMcaAuthFailed() const
+{
+  return gCpSess && mippsFailedCurrent() && gMippsDoneMs > gCpSess->revokedAuthMs && gCpSess->mca.sampledMs > gMippsDoneMs;
 }
 
 void PianoPower::filterCpWrites(uint64_t now)
@@ -2546,7 +2556,8 @@ void PianoPower::filterCpWrites(uint64_t now)
   const bool verified = cpMcaAuthCurrent() && S.mca.current(S.sys, fMca.links, fLink.st.attach_ms) &&
                         now >= S.mca.sampledMs && now - S.mca.sampledMs <= CpMcaObservation::kFreshMs;
   fMca.cp_high_current = verified;
-  const bool auth = verified && ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent());
+  const bool auth = (verified && ChargeLink::pdAuthenticated(fMca, mippsExchangeCurrent())) ||
+                    (cpMcaAuthFailed() && S.sys.verify_idle && S.st.req_ma <= PIANO_CP_BUDGET_STANDARD_MA);
   const bool mcaSafe = auth && S.st.mca_authority && S.mca.ready && S.mca.covers(S.st.req_mv, S.st.req_ma) &&
                       !fContract.notify_pending && !fContract.connector_event &&
                       piano_contract_status_fresh(&fContract, now) && fContract.connected && fContract.sink && fContract.pd &&
@@ -3749,8 +3760,11 @@ void PianoPower::serviceMca(uint64_t now)
   }
   serviceSource(now);
   stepPolicy(now);
-  if (gCpSess && gCpSess->mca.cycle != fMca.cycles)
+  if (gCpSess && gCpSess->mca.cycle != fMca.cycles) {
     gCpSess->mca.capture(fMca, now, fLink.st.attach_ms, gCpSess->busReadMs);
+    // the first look after a failed authentication, before the next decision asks for the buck's 9 V
+    if (cpMcaAuthFailed() && gCpSess->st.state == PIANO_CPS_IDLE && fLink.st.hv == PIANO_CHG_HV_OFF) gCpSess->nextMs = now;
+  }
   pumpMca(now);
   logMcaEvents();
   stepQuiet(now);

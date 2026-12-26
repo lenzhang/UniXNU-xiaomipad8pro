@@ -663,6 +663,294 @@ void notificationStormStillCompletesCycles() {
   // the storm's last notify is consumed by finish()'s own restart (the fallback path), so the bus is re-read once more
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_READ && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
 }
+// The charger of 2026-12-27: PPS 5-11 V 5 A offered from the start, the firmware already on object 7 at 5 V, the first MiPPS
+// command never answered. The real engine, codec, contract, buck policy and planner; the pump's hardware and the source are modeled.
+constexpr uint32_t kOpenPps[3][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+constexpr uint32_t kOpenPps6A[3][3] = {{5000, 11000, 6000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+
+struct Charger {
+  PianoMca m{};
+  PianoChargeContract contract{};
+  ChargeLink buck;
+  PianoCpState state{};
+  PianoCpPlan plan{};
+  PianoCpSys sys{};
+  piano_cp_in driver{};
+  PianoMipps auth{};
+  CpMcaObservation observation;
+  CpMcaPpsAck ack;
+  GaugeReading packs[2]{};
+  piano_board_temps board{};
+  const uint32_t (*list)[3];
+  unsigned listed;
+  uint32_t rdo;
+  bool answers, first = false, asked9 = false, started = false;
+  uint64_t now = 20000, busReadMs = 0, doneMs = 0, startMs = 0;
+  uint32_t busMv = 5000, icl = 3000, fcc = 2000, maxMa = 0, maxMv = 0, floatRaw = 5360;
+  int temp = 310, vbat = 3800, conn = 31000;
+  uint32_t buckCycle = 0;
+
+  Charger(const uint32_t (*pdos)[3], unsigned n, uint32_t request, bool verified) : list(pdos), listed(n), rdo(request), answers(verified) {
+    piano_mca_init(&m, 1, 1);
+    LinkOptions o;   // PianoPower::start with the installed boot's defaults and the pump
+    o.strictContract = o.sourceMax = o.writes = o.rp = o.ramp = o.pump = o.mippsRequired = true;
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.awake = true;
+    o.health = o.kick = false;
+    o.hv = 1;
+    o.rpMax = 3000;
+    buck.configure(m, o);
+    piano_mca_link(&m, 1);
+    m.board_allowed = 1;
+    m.board_done = 7;
+    piano_contract_init(&contract);
+    piano_contract_link(&contract, 1);
+    piano_contract_allow_firmware_pdos(&contract, 1);
+    piano_contract_allow_canon(&contract, 1);
+    piano_cp_init(&state);
+    CHECK(piano_charge_pump(&buck.cfg));
+    state.was_awake = 1;
+    driver.present = driver.ctrl2_valid = 1;
+    board.version = PIANO_BOARD_TEMPS_VERSION;
+    board.valid = 1u << PIANO_BOARD_TEMP_CONNECTOR;
+    cycle();
+    publish();
+    authenticate();
+  }
+
+  void publish() {
+    contract.stage_connected = contract.stage_sink = contract.stage_pd = 1;
+    contract.stage_rdo = rdo;
+    contract.stage_pdos = 0;
+    piano_contract_publish(&contract, now);
+  }
+
+  // The engine against an adapter that acknowledges nothing (the firmware takes every write, the UVDM state stays 0).
+  void authenticate() {
+    auth.state = PIANO_MIPPS_RUNNING;
+    policy();
+    step();
+    CHECK(state.state == PIANO_CPS_IDLE && !asked9);   // neither the pump nor the 9 V step before the exchange has ended
+    if (answers) {
+      auth.state = PIANO_MIPPS_DONE;
+      auth.verified = auth.cleared = 1;
+    } else {
+      PianoMippsKeys keys{};
+      keys.count = 1;
+      uint8_t challenge[16]{};
+      auth = {};
+      const uint64_t began = now;
+      CHECK(!piano_mipps_start(&auth, &keys, 0, challenge, now));
+      while (auth.state != PIANO_MIPPS_DONE) {
+        PianoMippsRequest q{};
+        piano_mipps_next(&auth, now, 1, 1, &q);
+        if (q.kind == PIANO_MIPPS_REQ_NONE) {now = q.wait_until_ms > now ? q.wait_until_ms : now + 1; continue;}
+        uint8_t zero[16]{};
+        if (q.prop == PIANO_MCA_BUS_VOLTAGE) piano_contract_put32(zero, 5000000);
+        piano_mipps_reply(&auth, now, 0, zero, q.kind == PIANO_MIPPS_REQ_WRITE ? 0 : q.len);
+        CHECK(now < began + 10000);
+      }
+      CHECK(!auth.verified && auth.cleared && auth.error == PIANO_MIPPS_E_TIMEOUT && now - began >= 1000 && now - began < 1500);
+    }
+    doneMs = now;
+  }
+
+  bool failed() const {return !auth.verified && auth.cleared && auth.error != PIANO_MIPPS_OK && observation.sampledMs > doneMs;}
+  bool passed() const {return auth.verified && auth.cleared && observation.verified && observation.sampledMs > doneMs;}
+
+  void cycle() {
+    ++now;
+    uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
+    piano_mca_refresh(&m);
+    for (bool done = false; !done;) {
+      CHECK(piano_mca_next(&m, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_READ);
+      uint8_t resp[PIANO_MCA_RESPONSE_BYTES]{};
+      std::memcpy(resp, req, 16);
+      std::memcpy(resp + 20, req + 16, 4);
+      uint32_t value = 0;
+      switch (piano_contract_u32(req + 12)) {
+      case PIANO_MCA_PDOS: std::memcpy(resp + 24, list, listed * sizeof list[0]); value = list[0][0]; break;
+      case PIANO_MCA_BUS_VOLTAGE: value = busMv * 1000; busReadMs = now; break;
+      case PIANO_MCA_PD_STATE: value = 2; break;
+      case PIANO_MCA_REAL_TYPE: value = listed == 3 ? PIANO_MCA_TYPE_PD_PPS : PIANO_MCA_TYPE_PD; break;
+      case PIANO_MCA_CHARGE_ENABLE: value = 1; break;
+      case PIANO_MCA_PD_VERIFIED: value = auth.verified; break;
+      case PIANO_MCA_ICL: value = icl; break;
+      case PIANO_MCA_TBAT: value = 31; break;
+      case PIANO_MCA_TERM_VOLT: value = floatRaw; break;
+      default: break;
+      }
+      piano_contract_put32(resp + 24, value);
+      const int r = piano_mca_receive(&m, resp, sizeof resp);
+      CHECK(r == McaAnswer || r == McaCycleDone);
+      done = r == McaCycleDone;
+    }
+    observation.capture(m, now, buck.st.attach_ms, busReadMs);
+    piano_contract_offer_pdos(&contract, m.pdo, m.pdos, true);
+  }
+
+  void input() {
+    for (auto &pack : packs) {
+      pack.ok = true;
+      pack.socPct = 30;
+      pack.tempDeciC = temp;
+      pack.voltageMv = vbat;
+      pack.currentMa = 2000;
+    }
+    board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = conn;
+    LinkView v;
+    v.nowMs = now;
+    v.contract = &contract;
+    v.safetyFresh = v.dtptValid = v.packsFresh = true;
+    v.cpOff = !plan.owns_volt;
+    v.packs = packs;
+    v.packsMs = now;
+    v.board = &board;
+    v.mippsBusy = auth.state != PIANO_MIPPS_DONE;
+    v.mippsCurrent = auth.verified;
+    v.mippsFailed = !auth.verified && auth.error != PIANO_MIPPS_OK;
+    v.cpFirst = first;
+    if (plan.owns_volt) {
+      v.cpBuckOwned = true;
+      v.cpBuckIclMa = uint16_t(plan.out.buck_icl_ma);
+      v.cpBuckFccMa = uint16_t(plan.out.buck_fcc_ma);
+    }
+    ChargeLink::fill(buck.in, m, v);
+  }
+
+  void policy() {
+    input();
+    piano_charge_decide(&buck.cfg, &buck.in, &buck.st, &buck.plan);
+    for (unsigned i = 0; i < buck.plan.writes; ++i) {
+      const auto &w = buck.plan.write[i];
+      if (w.property == PIANO_MCA_ICL) icl = w.value;
+      if (w.property == PIANO_MCA_FCC) fcc = w.value;
+      if (w.property == PIANO_MCA_TERM_VOLT) floatRaw = piano_charge_fv_raw(w.value);
+      if (w.property == PIANO_MCA_PD_FIXED && w.value == 9000) {
+        CHECK(!plan.owns_volt);
+        asked9 = true;
+        busMv = 8918;
+        rdo = listed == 3 ? 0x230280a0 : 0x2304b12c;
+      }
+      piano_charge_ack(&buck.st, w.property, w.value, 0);
+    }
+  }
+
+  // PianoPower::runCpSession's order: the system side, the proof, the source, the decision, the word through the codec.
+  void step() {
+    input();
+    piano_charge_cp_sys(&buck.cfg, &buck.in, &buck.st, &sys);
+    sys.attach_seq = 1;
+    sys.service_generation = m.links;
+    sys.cells_valid = 1;
+    sys.vbat_min_mv = vbat - 20;
+    sys.ibat_a_ma = sys.ibat_b_ma = 2000;
+    sys.verify_idle = auth.state == PIANO_MIPPS_DONE;
+    sys.pd_authenticated = ChargeLink::pdAuthenticated(m, auth.verified && auth.cleared);
+    sys.pd_auth_failed = failed();
+    sys.mipps_cleanup_pending = auth.state != PIANO_MIPPS_DONE || !(failed() || passed());
+    piano_mipps_fill_cp_in(&auth, 1, &driver);
+    const bool current = observation.current(sys, m.links, buck.st.attach_ms);
+    driver.mipps_verified = passed() && current;
+    driver.post_start_verified = cp_post_start_verified(startMs, observation, sys, m.links, buck.st.attach_ms);
+    const bool from9 = buck.st.ladder == PIANO_CHG_LAD_9V;
+    if (state.state != PIANO_CPS_IDLE || ((buck.st.hv == PIANO_CHG_HV_OFF || from9) && !buck.st.contract_transition))
+      observation.fill(sys, contract, state, passed() || failed(), current, from9);
+    sys.buck_readback = current && observation.cycle != buckCycle && observation.iclMa >= 0 && observation.iclMa <= 500;
+    if (current) ack.fill(sys, observation, 1);
+    driver.now_ms = now;
+    first = (driver.mipps_verified || (sys.pd_auth_failed && CpMcaObservation::offersPps(m))) && buck.st.hv == PIANO_CHG_HV_OFF &&
+            piano_cp_goes_first(piano_cp_start_gate(&sys, &driver, &state), now - doneMs);
+    piano_cp_decide(&sys, &driver, &state, &plan);
+    if (plan.events & PIANO_CPS_EV_START) {startMs = now; buckCycle = m.cycles;}
+    if (plan.out.action == PIANO_CP_ACT_START) {
+      started = true;
+      driver.switching = driver.stat_valid = 1;
+      driver.adc.valid = ~0u;
+      driver.adc.tdie_dc = 400;
+    }
+    if (plan.out.action == PIANO_CP_ACT_STOP) driver.switching = 0;
+    if (plan.out.req_valid & PIANO_CP_REQ_PPS) {
+      maxMa = plan.out.pps_ma > maxMa ? plan.out.pps_ma : maxMa;
+      maxMv = plan.out.pps_mv > maxMv ? plan.out.pps_mv : maxMv;
+      m.cp_high_current = driver.mipps_verified;
+      const auto gate = cp_word_gate(plan.pps_word, state.req_ma, true, true, false, false, false, false, false, false,
+                                     false, true, true, true, true, true, driver.mipps_verified);
+      CHECK(gate.send && !gate.clamped);
+      uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
+      CHECK(piano_mca_queue(&m, PIANO_MCA_PPS, plan.pps_word, 4) == 0);   // the codec's own allowlist: above 5 A only when verified
+      ack.queued(m.links, 1, plan.pps_word);
+      CHECK(piano_mca_next(&m, req));
+      ack.sequence = m.seq;
+      uint8_t resp[PIANO_MCA_RESPONSE_BYTES]{};
+      std::memcpy(resp, req, 16);
+      std::memcpy(resp + 20, req + 16, 4);
+      CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaWritten);
+      ack.acknowledge(m, now);
+      busMv = plan.out.pps_mv;
+    }
+    driver.adc.vbus_mv = int32_t(busMv);
+    if (driver.switching) driver.adc.ibus_ma = state.state <= PIANO_CPS_OPENING ? 700 : int32_t(plan.ibus_target_ma);
+  }
+
+  // `seconds` of the owner's worker: the observer's status, a codec cycle, the first look, the policy
+  void run(unsigned seconds) {
+    for (unsigned i = 0; i < seconds * 5; ++i) {
+      now += 199;
+      cycle();
+      publish();
+      step();
+      policy();
+    }
+  }
+};
+
+void unauthenticatedPps() {
+  // this charger: a pump session within 5000 mA, from its 5 V, the buck's 9 V never in between
+  Charger b(kOpenPps, 3, 0x7301f464, false);
+  CHECK(!b.contract.valid && piano_contract_unmapped_object(&b.contract) == 7);
+  b.run(30);
+  CHECK(b.started && !b.asked9 && b.state.state == PIANO_CPS_CC && b.plan.owns_volt && !b.plan.exit_reason);
+  CHECK(b.maxMa == 5000 && b.maxMv >= 7900 && b.maxMv <= 11000);
+  CHECK(b.plan.ibat_target_ma == 10000 && b.plan.ibus_target_ma <= 5000);
+
+  // the buck was quicker: the pump starts from its fixed 9 V
+  Charger late(kOpenPps, 3, 0x7301f464, false);
+  for (unsigned i = 0; i < 25; ++i) {late.now += 199; late.cycle(); late.publish(); late.policy();}
+  CHECK(late.asked9 && late.contract.valid && late.contract.mv == 9000);
+  late.run(30);
+  CHECK(late.started && late.state.state == PIANO_CPS_CC && late.maxMa == 5000);
+
+  // a 6 A object: the unauthenticated adapter stays within 5 A, the authenticated one goes above as before
+  Charger six(kOpenPps6A, 3, 0x7301f464, false), verified(kOpenPps6A, 3, 0x7301f464, true);
+  six.run(30);
+  verified.run(30);
+  CHECK(six.state.state == PIANO_CPS_CC && six.maxMa == 5000);
+  CHECK(verified.state.state == PIANO_CPS_CC && verified.maxMa > 5000);
+
+  // every stop holds without the authentication
+  const auto stops = [&](unsigned reason, const auto &alter) {
+    Charger c(kOpenPps, 3, 0x7301f464, false);
+    c.run(20);
+    CHECK(c.state.state == PIANO_CPS_CC);
+    alter(c);
+    c.now += 199;
+    c.cycle();
+    c.publish();
+    c.step();
+    CHECK(c.plan.exit_reason == reason && c.plan.out.action == PIANO_CP_ACT_STOP && !c.driver.switching);
+  };
+  stops(PIANO_CPS_EXIT_TAPER, [](Charger &c) {c.vbat = 4560;});
+  stops(PIANO_CPS_EXIT_TBAT, [](Charger &c) {c.temp = 550;});
+  stops(PIANO_CPS_EXIT_PUMP_FAULT, [](Charger &c) {c.driver.faults = PIANO_CP_FAULT_HW;});
+  stops(PIANO_CPS_EXIT_CONN, [](Charger &c) {c.conn = 80000;});
+  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.doneMs = ~0ull;});       // another attachment's result proves nothing
+  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.req_ma = 5050;});  // above the unauthenticated cap
+
+  // a PD charger without a PPS object: the buck's fixed 9 V, never the pump
+  Charger plain(kBefore, 2, 0x1304b12c, false);
+  plain.run(30);
+  CHECK(!plain.started && plain.asked9 && plain.state.state == PIANO_CPS_IDLE && !plain.maxMa);
+}
 }  // namespace
 
 int main()
@@ -677,5 +965,6 @@ int main()
   postStartVerified();
   notificationRestartsAtAnswerBoundary();
   notificationStormStillCompletesCycles();
-  std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle notification restart and its storm cap passed");
+  unauthenticatedPps();
+  std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle notification restart and its storm cap, the unauthenticated PPS source passed");
 }

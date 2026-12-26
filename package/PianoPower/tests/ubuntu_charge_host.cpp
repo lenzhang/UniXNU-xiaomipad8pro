@@ -159,7 +159,7 @@ void sourceCapability()
   CHECK(standard.in.mca_entry && standard.in.apdo_ma == 5000 && !observation.verified);
   CHECK(piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 5000), 4));
   CHECK(!piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 6000), 4));
-  standard.tick();   // not authenticated: the buck keeps this charger, whatever its PPS offers
+  standard.tick();   // its authentication has not finished: the buck keeps this charger, whatever its PPS offers
   CHECK(standard.st.state == PIANO_CPS_IDLE && standard.st.gate == PIANO_CPS_GATE_AUTH && !standard.plan.owns_volt);
 
   readCycle(m, 1500, 0);

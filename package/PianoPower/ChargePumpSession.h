@@ -14,7 +14,8 @@
 //
 // Behaviour and numbers: the stock Android / Ubuntu v1.4.0 pump session read as a specification (STACK.md §2.2, CP-SPEC.md);
 // where the two differ, docs/drivers/charging-android-parity.md says which is used and why. One policy, no switch: it runs whenever
-// piano_cp_start_gate() is open, which needs an adapter MiPPS authenticated on this attach; every other source stays on the buck.
+// piano_cp_start_gate() is open: a source with a PPS object, once MiPPS has finished on this attach. An adapter it verified gives up
+// to 6000 mA, any other 5000 mA (xiaomi_mca.c:4141-4150, 3137-3140); a source without a PPS object stays on the buck.
 #ifndef PIANO_CHARGE_PUMP_SESSION_H
 #define PIANO_CHARGE_PUMP_SESSION_H
 #include <stdint.h>
@@ -89,6 +90,7 @@ typedef struct {
     uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
     uint8_t verify_idle, pd_authenticated;
+    uint8_t pd_auth_failed;  /* this attach's authentication finished without a verified adapter: 5000 mA at most */
     /* the firmware's bus reading */
     uint8_t bus_valid;
     int32_t vbus_mv, ibus_ma;

@@ -292,7 +292,7 @@ static void defaults() {
   Bench b;
   b.mca.pdos = 4;
   CHECK(b.cfg.hv == 0 && b.cfg.stop_pct == 80 && b.cfg.resume_pct == 75);
-  // a PPS charger that is not authenticated: the pump is never written to, the buck keeps the source
+  // a PPS charger whose authentication never finished: the pump is never written to, the buck keeps the source
   b.ticks(480);
   CHECK(b.contract.valid && b.buck.ladder == PIANO_CHG_LAD_5V_READY && b.cp.gate == PIANO_CPS_GATE_AUTH);
   CHECK(!b.fetEnabled() && !b.starts && !b.ppsWrites && !b.plant.cp_writes);

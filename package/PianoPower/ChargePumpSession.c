@@ -154,6 +154,13 @@ static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <
 static uint32_t make_word(uint32_t mv, uint32_t ma) {return (mv / 20u) << 16 | (ma / 50u);}
 
 static int adc_has(const struct piano_cp_in *d, int ch) {return (int)((d->adc.valid >> ch) & 1u);}
+/* The reference starts the pump once the authentication of this attach has finished, passed or failed (xiaomi_mca.c:4141-4150);
+ * without a verified adapter only the request's cap is lower (3137-3140: 5000 mA, source_budget). */
+static int auth_finished(const PianoCpSys *y, const struct piano_cp_in *d)
+{
+    return y->verify_idle && ((y->pd_authenticated && d->mipps_verified) || y->pd_auth_failed);
+}
+
 static uint32_t source_budget(const struct piano_cp_in *d)
 {
     /* chgalign B2: the verified budget needs a PD_VERIFIED re-read from the firmware taken after the session's start
@@ -431,7 +438,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         if (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV) *faults = PIANO_CP_FAULT_HW;
         return PIANO_CPS_EXIT_BUS_HIGH;
     }
-    if (!y->pd_authenticated || !y->verify_idle || !d->mipps_verified) return PIANO_CPS_EXIT_AUTH_LOST;
+    if (!auth_finished(y, d) || (!d->mipps_verified && s->req_ma > PIANO_CP_BUDGET_STANDARD_MA)) return PIANO_CPS_EXIT_AUTH_LOST;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
     if (!y->mca_ready || (s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv || s->req_ma > y->apdo_ma)))
         return PIANO_CPS_EXIT_CONTRACT;
@@ -452,8 +459,8 @@ static uint8_t start_gate(Ctx *x)
     if (!y->attached) return PIANO_CPS_GATE_DETACHED;
     if (!y->awake || y->sleep_pending || x->now < s->awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS) return PIANO_CPS_GATE_SETTLE;
     if (y->source_loan) return PIANO_CPS_GATE_LOAN;   /* G3: no pump start while a source loan is admitted or live */
-    /* the adapter: authenticated by MiPPS at 5 V and still read verified, and its PPS object read back in this attachment */
-    if (!d->mipps_done || !d->mipps_verified || !y->pd_authenticated || !y->verify_idle) return PIANO_CPS_GATE_AUTH;
+    /* the adapter: MiPPS finished at 5 V, and its PPS object read back in this attachment */
+    if (!d->mipps_done || !auth_finished(y, d)) return PIANO_CPS_GATE_AUTH;
     if (y->health_hold) return PIANO_CPS_GATE_HEALTH;
     if (y->safety_stop) return PIANO_CPS_GATE_SAFETY;
     if (y->mipps_cleanup_pending || y->volt_pending) return PIANO_CPS_GATE_PENDING;

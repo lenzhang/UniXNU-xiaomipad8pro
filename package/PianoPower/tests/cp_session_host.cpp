@@ -144,6 +144,21 @@ static void ladder() {
   std::printf("  ladder: battery peak %u mW in the model\n", b.peakBattMw);
 }
 
+// The authentication finished without a verified adapter: the same ladder and buck beside it, no request above 5 A.
+static void unverified(Bench &b) {b.y.pd_authenticated = b.d.mipps_verified = b.d.post_start_verified = 0; b.y.pd_auth_failed = 1;}
+static void unverifiedLadder() {
+  Bench b;
+  unverified(b);
+  CHECK(b.toCC());
+  b.ticks(300);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 3 && b.s.sessions == 1 && !b.s.total_errors);   // the buck's 2 A of the 5 A
+  for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 5000);
+  CHECK(b.s.ibat_target_ma == 10000);           // twice the source's 5 A; the battery's own table allows more here
+  b.s.req_ma = 5050;                            // above the unverified cap: over at once
+  b.tick();
+  CHECK(b.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST && b.p.out.action == PIANO_CP_ACT_STOP);
+}
+
 struct Gate {const char *what; int gate; void (*f)(Bench &);};
 static const Gate kGate[] = {
   {"pump absent", PIANO_CPS_GATE_PUMP, [](Bench &b) {b.d.present = 0;}},
@@ -153,7 +168,9 @@ static const Gate kGate[] = {
   {"sleep pending", PIANO_CPS_GATE_SETTLE, [](Bench &b) {b.y.sleep_pending = 1;}},
   {"source loan", PIANO_CPS_GATE_LOAN, [](Bench &b) {b.y.source_loan = 1;}},
   {"MiPPS running", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.d.mipps_done = 0;}},
-  {"MiPPS failed (a PPS charger that is not Xiaomi's)", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.d.mipps_verified = 0;}},
+  {"the exchange passed, not read verified since", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.d.mipps_verified = 0;}},
+  {"MiPPS failed, VERIFY_PROCESS still set", PIANO_CPS_GATE_AUTH, [](Bench &b) {unverified(b); b.y.verify_idle = 0;}},
+  {"MiPPS failed, no PPS object", PIANO_CPS_GATE_SOURCE, [](Bench &b) {unverified(b); b.y.src_kind = PIANO_CPS_SRC_NONE;}},
   {"the firmware does not read verified", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.y.pd_authenticated = 0;}},
   {"VERIFY_PROCESS set", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.y.verify_idle = 0;}},
   {"80/75 hold", PIANO_CPS_GATE_HEALTH, [](Bench &b) {b.y.health_hold = 1;}},
@@ -676,6 +693,7 @@ static void glue() {
 
 int main() {
   ladder();
+  unverifiedLadder();
   gates();
   goesFirst();
   exits();
