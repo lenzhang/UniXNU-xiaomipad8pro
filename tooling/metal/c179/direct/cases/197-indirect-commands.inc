@@ -36,6 +36,9 @@ vertex Point encodeInVertex(uint i [[vertex_id]], device Commands& icb [[buffer(
     return {float4(-2, -2, 0, 1), 1};
 }
 fragment void nothing() {}
+fragment void storeRange(texture2d<uint, access::write> range [[texture(0)]]) {
+    range.write(0, uint2(0)); range.write(2, uint2(1, 0));
+}
 )";
 
 // What the encoding shaders of this case write, for the mock's callback.
@@ -318,6 +321,34 @@ static void dm197(id<MTLDevice> device, char**)
             require(after.renders == before.renders + (encodes ? 2 : 1), "only a pass that writes the commands is split");
             require(vertices == (encodes ? std::vector<uint32_t>{2, 3, 6} : std::vector<uint32_t>{3, 6}),
                     "every draw of the split pass runs once");
+        }
+
+        // A draw of the pass stores the range of commands through a texture over its buffer.
+        encodeSpec.fragmentFunction = [library newFunctionWithName:@"storeRange"];
+        auto storeState = [device newRenderPipelineStateWithDescriptor:encodeSpec error:&error];
+        require(storeState, error.localizedDescription.UTF8String ?: "dm203 range pipeline");
+        const MTLIndirectCommandBufferExecutionRange both{0, 2};
+        auto ranges = [device newBufferWithLength:256 options:shared];
+        std::memcpy(ranges.contents, &both, sizeof(both));
+        auto* texels = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:2 height:1 mipmapped:NO];
+        texels.storageMode = MTLStorageModeShared;
+        texels.usage = MTLTextureUsageShaderWrite;
+        auto rangeTexture = [ranges newTextureWithDescriptor:texels offset:0 bytesPerRow:256];
+        require(rangeTexture, "dm203 texture over the range");
+        for (const bool stores : {true, false}) {
+            const auto before = readStats();
+            auto commands = [queue commandBuffer];
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass(MTLStorageModeMemoryless)];
+            [encoder setRenderPipelineState:stores ? storeState : inherited];
+            [encoder setVertexBuffer:data offset:0 atIndex:0];
+            [encoder setFragmentBuffer:data offset:0 atIndex:0];
+            [encoder setFragmentTexture:rangeTexture atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [encoder setRenderPipelineState:inherited];
+            [encoder executeCommandsInBuffer:icb indirectBuffer:ranges indirectBufferOffset:0];
+            [encoder endEncoding];
+            finish(commands);
+            require(readStats().renders == before.renders + (stores ? 2 : 1), "only a pass that writes the range is split");
         }
     }
     callback(nullptr);
