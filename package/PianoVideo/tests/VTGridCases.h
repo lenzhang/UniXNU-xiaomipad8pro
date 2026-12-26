@@ -161,11 +161,12 @@ struct Peer {
     assert(!replyStatus(h)&&h.messages.size()==2);
     h.messages.clear();
   }
-  int submit(uint64_t token,Crop c={},int flags=1,bool extra=false,uint32_t id=ID){
+  int submit(uint64_t token,Crop c={},int flags=1,bool extra=false,uint32_t id=ID,uint32_t secondID=0){
     auto wire=request(h.session()->uuid,token,tile,c,flags,extra);
     std::lock_guard<std::mutex> lock(h.selector);
     stubAdmissionHash=true;
-    int rc=droidvm_vthost_message(h.client,wire.data(),unsigned(wire.size()),&id,id?1:0);
+    const uint32_t ids[]={id,secondID};
+    int rc=droidvm_vthost_message(h.client,wire.data(),unsigned(wire.size()),ids,secondID?2:id?1:0);
     stubAdmissionHash=false;
     if(!rc){assert(counts.emplace(token,0).second);++accepted;}
     else ++refused;
@@ -295,6 +296,7 @@ static void badCanvases(unsigned depth){
     t.drained();t.record=original;
   };
   reject({},0);reject({},ID+1);
+  assert(p.submit(1,{},1,false,ID,ID+1)!=0); // conflicting canvas IDs for a single UUID
   t.deny=true;reject();t.deny=false;
   for(Crop c:{Crop{.x=1},Crop{.y=1},Crop{.dx=1},Crop{.dy=1},Crop{.w=0},Crop{.h=0},
               Crop{.w=UINT32_MAX},Crop{.h=INT32_MAX},Crop{.dx=UINT32_MAX},Crop{.dy=252},
@@ -338,7 +340,7 @@ static void reversedReturns(){
   native.fillRaw=[&](Frame &f){p.raw(f);};
   Bytes expected=p.target.pixels.bytes;
   const Crop last{.dx=308,.dy=230};
-  assert(!p.submit(1)&&!p.submit(2,last));
+  assert(!p.submit(1,{},1,false,ID,ID)&&!p.submit(2,last)); // repeated same ID is unambiguous
   p.receive(cc("dtil"),0,1);p.receive(cc("dtil"),0,2);
   waitSubmitted(2);
   // Both submissions have pushed their token. Poll cannot read until
