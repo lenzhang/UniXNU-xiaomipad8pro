@@ -296,7 +296,7 @@ int main(void) {
             (path / 'test.m').write_text(source)
             subprocess.run(['xcrun', 'clang', *HOST_FLAGS, '-fobjc-arc', '-I', str(W),
                             str(path / 'test.m'), '-framework', 'Foundation', '-framework', 'CoreWLAN',
-                            '-framework', 'Security', '-framework', 'CoreLocation', '-o', str(path / 'test')],
+                            '-framework', 'Security', '-framework', 'CoreLocation', '-framework', 'IOKit', '-o', str(path / 'test')],
                            check=True, capture_output=True)
             subprocess.run([str(path / 'test')], check=True, capture_output=True)
 
@@ -382,7 +382,7 @@ int main(int argc,char **argv) {
             (path/'link').symlink_to(profile);(path/'test.m').write_text(source)
             os.mkfifo(path / 'fifo', 0o600)
             subprocess.run(['xcrun','clang',*HOST_FLAGS,'-fobjc-arc','-I',str(W),str(path/'test.m'),'-framework','Foundation',
-                            '-framework','CoreWLAN','-framework','Security','-framework','CoreLocation',
+                            '-framework','CoreWLAN','-framework','Security','-framework','CoreLocation','-framework','IOKit',
                             '-o',str(path/'test')],check=True,capture_output=True)
             subprocess.run([str(path/'test'),str(profile),str(path/'missing'),str(path/'link'),str(path/'fifo')],check=True,timeout=15,capture_output=True)
 
@@ -502,7 +502,7 @@ static const uint8_t fixtureName[7];
 @implementation FixtureClient
 + (instancetype)sharedWiFiClient { return [self new]; }
 - (CWInterface *)interfaceWithName:(NSString *)name {
-  assert([name isEqualToString:@"en0"]);
+  assert([name isEqualToString:@"en2"]);
   ++accesses;
   return (CWInterface *)self;
 }
@@ -547,6 +547,11 @@ static int fixture_sysctl(const char *name, void *old, size_t *len, void *new, s
   *len = rawSize ? rawSize : (size_t)written + 1;
   return 0;
 }
+#import <IOKit/IOKitLib.h>
+static id answering;
+#define IOServiceGetMatchingService(port, match) ((io_service_t)7)
+#define IORegistryEntryCreateCFProperty(service, key, allocator, options) CFBridgingRetain(answering)
+#define IOObjectRelease(service) ((void)0)
 #define CWWiFiClient FixtureClient
 #define clock_gettime_nsec_np fixture_clock
 #define sysctlbyname fixture_sysctl
@@ -558,6 +563,12 @@ static void fixture_pause(void *context) { (void)context; ++pauses; }
 
 int main(void) {
   @autoreleasepool {
+    assert(!pianoInterface());
+    answering = @1;
+    assert(!pianoInterface());
+    answering = @"en2 extra";
+    assert(!pianoInterface() && !accesses);
+    answering = @"en2";
     struct piano_wifi_profile profile = { .ssid_len = sizeof fixtureName };
     struct apple_join a = { .profile = &profile, .kick_time = 100, .location_passed = 1 };
     struct piano_boot_join_transport transport = { &a, ready, receipt, associate, fixture_pause };
@@ -684,7 +695,7 @@ int main(void) {
             (path / 'test.m').write_text(source)
             subprocess.run(['xcrun', 'clang', *HOST_FLAGS, '-fobjc-arc', '-I', str(W),
                             str(path / 'test.m'), str(path / 'driver.o'), '-framework', 'Foundation', '-framework', 'CoreWLAN',
-                            '-framework', 'Security', '-framework', 'CoreLocation', '-o', str(path / 'test')],
+                            '-framework', 'Security', '-framework', 'CoreLocation', '-framework', 'IOKit', '-o', str(path / 'test')],
                            check=True, capture_output=True)
             subprocess.run([str(path / 'test')], check=True, capture_output=True)
 

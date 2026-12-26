@@ -15,6 +15,7 @@
 // CoreWLAN owns any fallback association, which must publish a new SET20.
 #import <Foundation/Foundation.h>
 #import <CoreWLAN/CoreWLAN.h>
+#import <IOKit/IOKitLib.h>
 #import <Security/Security.h>
 #import <CoreLocation/CoreLocation.h>
 #include "BootJoin.h"
@@ -415,6 +416,25 @@ struct apple_join {
   CWNetwork *network;
   unsigned readiness_attempt;
 };
+// USB networking can own en0. Resolve only the interface whose filter
+// PianoWifi80211 registered, including after a controller restart.
+static CWInterface *pianoInterface(void)
+{
+  io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoWifi80211"));
+  if (!service) return nil;
+  id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+      service, CFSTR("piano-wifi-apple80211-answering"), kCFAllocatorDefault, 0));
+  IOObjectRelease(service);
+  if (![value isKindOfClass:[NSString class]]) return nil;
+  NSString *name = value;
+  if (![name hasPrefix:@"en"] || name.length < 3) return nil;
+  for (NSUInteger i = 2; i < name.length; ++i) {
+    unichar c = [name characterAtIndex:i];
+    if (c < '0' || c > '9') return nil;
+  }
+  return [[CWWiFiClient sharedWiFiClient] interfaceWithName:name];
+}
+
 // Raw SET20 acceptance, also used before and after the CoreWLAN call.
 static uint32_t receipt(void *unused)
 {
@@ -477,7 +497,7 @@ static int ready(void *context)
     a->location_passed = 1;
   }
   timeline("interface attempt=%u begin", attempt);
-  a->interface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:@"en0"];
+  a->interface = pianoInterface();
   timeline("interface attempt=%u present=%d", attempt, a->interface != nil);
   if (!a->interface) return 0;
   timeline("power attempt=%u begin", attempt);
@@ -605,7 +625,7 @@ int main(int argc, char **argv)
   int rc;
   @autoreleasepool {
     enum saved_profile saved = SavedPreserved;
-    CWInterface *interface = [[CWWiFiClient sharedWiFiClient] interfaceWithName:@"en0"];
+    CWInterface *interface = pianoInterface();
     if (interface && !interface.powerOn) {
       timeline("fallback skipped=powered-off");
     } else {
