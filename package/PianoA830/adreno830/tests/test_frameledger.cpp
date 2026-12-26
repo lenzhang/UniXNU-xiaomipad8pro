@@ -363,6 +363,61 @@ void generationWrap()
     EXPECT(d.of(NativeAdrenoFrameGone,Replaced)==2 && d.of(NativeAdrenoFrameGone,Freed)==2);
 }
 
+/* Processes start while surfaces of ended ones are read. Eight rows can be given away and at most one is busy with a count: every process
+ * gets a row of its own, and each count goes to "gone". */
+void openDuringCounts(unsigned opens)
+{
+    Desk d;
+    auto &l=*d.ledger;
+    for(unsigned i=NativeAdrenoFrameFirst+8;i<NativeAdrenoFrameRows;++i)
+        EXPECT(l.open(100+int(i),"held",false,0)!=NativeAdrenoFrameOther);
+    l.close(d.app,d.fence);
+    std::vector<Surface> filler(NativeAdrenoFrameSurfaces),left(6);
+    const uint64_t writer=l.open(20,"Maps",false,d.fence);
+    for(auto &s:filler) {d.write(writer,{&s});d.compose({&s});}
+    std::vector<uint64_t> ended;
+    for(auto &s:left) {
+        ended.push_back(l.open(300+int(ended.size()),"ended",false,d.fence));
+        d.write(ended.back(),{&s});d.compose({&s});
+    }
+    for(const auto who:ended)l.close(who,d.fence);
+    l.close(writer,d.fence);
+    std::atomic<bool> stop{false};
+    const uint32_t fence=d.next();
+    uint64_t reads=0;
+    std::thread reader([&] {
+        while(!stop)for(auto &s:left) {l.read(s,fence);++reads;}
+    });
+    unsigned without=0;
+    for(unsigned i=0;i<opens;++i) {
+        const uint64_t who=l.open(1000+int(i),"new",false,fence);
+        without+=who==NativeAdrenoFrameOther;
+        l.close(who,fence);
+    }
+    stop=true;reader.join();
+    for(unsigned i=0;i<8;++i)l.close(l.open(5000000+int(i),"last",false,fence),fence);
+    EXPECT(!without && !l.totalOf(NativeAdrenoFrameRowsFull));
+    EXPECT(d.of(NativeAdrenoFrameGone,Reread)==reads);
+    /* The same around the moment the row itself changes hands: a count for the ended process never lands in the new one's row. */
+    Surface &s=left[0];
+    stop=false;
+    std::thread again([&] {
+        while(!stop)l.read(s,fence+(1u<<30));
+    });
+    unsigned wrong=0;
+    for(unsigned i=0;i<opens/8;++i) {
+        const uint64_t last=l.open(3000,"ended",false,d.fence);
+        d.write(last,{&s});l.close(last,d.fence);
+        for(unsigned n=0;n<8;++n) {
+            const uint64_t who=l.open(4000,"new",false,d.fence);
+            for(unsigned look=0;look<4;++look)wrong+=d.of(who,Read)+d.of(who,Reread)!=0;
+            l.close(who,d.fence);
+        }
+    }
+    stop=true;again.join();
+    EXPECT(!wrong && !l.totalOf(NativeAdrenoFrameRowsFull));
+}
+
 void text()
 {
     /* The longest lines fit; a name cannot break one. */
@@ -468,6 +523,7 @@ int main(int argc,char **argv)
 {
     if(argc>1 && !std::strcmp(argv[1],"--threads")) {
         threads(20000);
+        openDuringCounts(20000);
         std::printf("PASS: frame ledger threads: four writers, the render server, opens and closes against a reader: every picture accounted\n");
         return 0;
     }
@@ -482,6 +538,7 @@ int main(int argc,char **argv)
     surfaceGone();
     processes();
     generationWrap();
+    openDuringCounts(200000);
     text();
     passes();
     threads(5000);

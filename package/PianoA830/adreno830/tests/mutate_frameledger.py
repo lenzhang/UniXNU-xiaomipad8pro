@@ -55,6 +55,8 @@ MUTANTS = {
     'the last process\' counts are lost': (LEDGER, HEADER, 'add(rows_[NativeAdrenoFrameGone].counts[i],', '(void)('),
     'the last process\' lines go to the new one': (LEDGER, HEADER, ' && rows_[at].serial()==who>>8?at', '?at'),
     'a generation aliases after 16 bits': (LEDGER, HEADER, 'rows_[at].serial()==who>>8', 'uint16_t(rows_[at].serial())==uint16_t(who>>8)'),
+    'a row busy with a count sends a new process to other': (LEDGER, HEADER, '            foldEnd();   /* a surface', '            foldEnd();add(totals_[NativeAdrenoFrameRowsFull]);return NativeAdrenoFrameOther;   /* a surface'),
+    'a row is given away during a count': (LEDGER, HEADER, 'if(__atomic_compare_exchange_n(&rows_[at].identity,&idle,uint64_t(serials_+1),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))break;', '__atomic_store_n(&rows_[at].identity,uint64_t(serials_+1),__ATOMIC_RELEASE);if(idle+1)break;'),
     'an old connection closes the new process\' row': (LEDGER, HEADER, ' || rowOf(who)!=at)return;', ')return;'),
     # the copy
     'the copy ignores moves': (LEDGER, HEADER, 'if(__atomic_load_n(&folds_begun_,__ATOMIC_RELAXED)==ended)return true;', 'return true;'),

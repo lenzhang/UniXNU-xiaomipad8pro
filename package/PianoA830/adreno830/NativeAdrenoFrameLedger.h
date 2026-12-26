@@ -239,31 +239,31 @@ public:
     {
         char kept[sizeof Row::name]={};
         for(size_t i=0;name[i] && i+1<sizeof kept;++i)kept[i]=uint8_t(name[i])<' ' || name[i]==127?'?':name[i];
-        uint32_t unused=0,oldest=0;
-        for(uint32_t i=NativeAdrenoFrameFirst;i<NativeAdrenoFrameRows;++i) {
-            Row &row=rows_[i];
-            if(!row.serial()) {if(!unused)unused=i;continue;}
-            if(row.connections) {
-                if(row.pid==pid && row.render==render && !memcmp(row.name,kept,sizeof kept)) {
-                    __atomic_store_n(&row.connections,row.connections+1,__ATOMIC_RELAXED);
-                    return i|uint64_t(row.serial())<<8;
+        uint32_t at;
+        for(;;) {
+            uint32_t unused=0,oldest=0;
+            for(uint32_t i=NativeAdrenoFrameFirst;i<NativeAdrenoFrameRows;++i) {
+                Row &row=rows_[i];
+                if(!row.serial()) {if(!unused)unused=i;continue;}
+                if(row.connections) {
+                    if(row.pid==pid && row.render==render && !memcmp(row.name,kept,sizeof kept)) {
+                        __atomic_store_n(&row.connections,row.connections+1,__ATOMIC_RELAXED);
+                        return i|uint64_t(row.serial())<<8;
+                    }
+                    continue;
                 }
-                continue;
+                if(!row.settled && !later(row.closed,seen))__atomic_store_n(&row.settled,true,__ATOMIC_RELAXED);   /* its last jobs are counted */
+                if(row.settled && !(get(row.identity)>>32) && (!oldest || row.order<rows_[oldest].order))oldest=i;
             }
-            if(!row.settled && !later(row.closed,seen))__atomic_store_n(&row.settled,true,__ATOMIC_RELAXED);   /* its last jobs are counted */
-            if(row.settled && !(get(row.identity)>>32) && (!oldest || row.order<rows_[oldest].order))oldest=i;
+            at=unused?unused:oldest;
+            /* Never reissue a serial, including at exhaustion. Excess connections use other. */
+            if(!at || serials_==UINT32_MAX) {add(totals_[NativeAdrenoFrameRowsFull]);return NativeAdrenoFrameOther;}
+            foldBegin();
+            uint64_t idle=rows_[at].serial();
+            if(__atomic_compare_exchange_n(&rows_[at].identity,&idle,uint64_t(serials_+1),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED))break;
+            foldEnd();   /* a surface of its last process is being counted there just now: look for another row */
         }
-        const uint32_t at=unused?unused:oldest;
-        if(!at || serials_==UINT32_MAX) {add(totals_[NativeAdrenoFrameRowsFull]);return NativeAdrenoFrameOther;}
         Row &row=rows_[at];
-        foldBegin();
-        /* Never reissue a serial, including at exhaustion. Excess connections use other. */
-        uint64_t idle=row.serial();
-        if(!__atomic_compare_exchange_n(&row.identity,&idle,uint64_t(serials_+1),false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {
-            foldEnd();
-            add(totals_[NativeAdrenoFrameRowsFull]);
-            return NativeAdrenoFrameOther;
-        }
         __atomic_store_n(&serials_,serials_+1,__ATOMIC_RELAXED);
         for(unsigned i=0;i<NativeAdrenoFrameCounts;++i)
             add(rows_[NativeAdrenoFrameGone].counts[i],__atomic_exchange_n(&row.counts[i],uint64_t(0),__ATOMIC_RELAXED));
