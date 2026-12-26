@@ -399,7 +399,7 @@ class Case(unittest.TestCase):
         fixture = self.fixture()
         script = 'tooling/k27/check-mipps-packaging.sh'
         executable(fixture.tools / 'mdir', '#!/bin/sh\nexit ${MDIR_STATUS:-0}\n')
-        without = f'built without a key file ({"priv" + "ate"}/charging/mipps-keys.bin)'
+        without = 'built without a key file (mipps-keys.bin)'
         pinned = '(private pin matched): MiPPS ready'
         run = lambda *text, **env: fixture.run(
             script, fixture.write('in/kc', '\0'.join(('kc', *text))), 'esp', **env)

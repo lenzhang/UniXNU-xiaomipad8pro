@@ -1537,7 +1537,7 @@ void PianoPower::mippsLoadKeys()
   }
   piano_fw_release(&fw);
 #else
-  strlcpy(gMippsText, "built without a key file (private/charging/mipps-keys.bin): no adapter can be authenticated, no charge pump", sizeof gMippsText);
+  strlcpy(gMippsText, "built without a key file (mipps-keys.bin): no adapter can be authenticated, no charge pump", sizeof gMippsText);
 #endif
   note("MiPPS: %s", gMippsText);
   setProperty("PianoMipps", gMippsText);

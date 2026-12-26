@@ -9,8 +9,7 @@ set -euo pipefail
 [ $# -eq 2 ] || { echo "usage: $0 KC ESP_IMG" >&2; exit 2; }
 . "$(cd "$(dirname "$0")" && pwd)/probe.sh"
 KC=$1 ESP=$2
-PRIV=priv; PRIV=${PRIV}ate   # the kext's log text names its key file's folder; spelled in two parts so the repository scan does not take the path for a private note
-nokey=0; if LC_ALL=C probe_match "kext without a key" grep -aq "built without a key file (${PRIV}/charging/mipps-keys.bin)" "$KC"; then nokey=1; fi
+nokey=0; if LC_ALL=C probe_match "kext without a key" grep -aq "built without a key file (mipps-keys.bin)" "$KC"; then nokey=1; fi
 pinned=0; if LC_ALL=C probe_match "kext with the pin" grep -aq 'private pin matched): MiPPS ready' "$KC"; then pinned=1; fi
 espfile=0; mdir -b -i "$ESP" ::/EFI/UniXNU/firmware/PianoPower/mipps-keys.bin >/dev/null 2>&1 && espfile=1
 echo "mipps: kc_pinned=$pinned kc_without_key=$nokey esp_file=$espfile"
