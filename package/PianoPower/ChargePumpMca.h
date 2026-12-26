@@ -54,6 +54,18 @@ struct CpMcaObservation {
            sys.now_ms >= sampledMs && sys.now_ms - sampledMs <= kFreshMs;
   }
 
+  // Bus voltage is the first read of a cycle. Require a whole cycle
+  // newer than the attach/cleanup, including the idle and offer reads.
+  bool standardCurrent(const PianoMca &m, const PianoChargeContract &c, uint64_t now,
+                       uint64_t attach, uint64_t after, bool attached, bool busy) const
+  {
+    return attached && !busy && ready && link == m.links && attachMs == attach &&
+           busMs > attach && busMs > after && sampledMs >= busMs && now >= sampledMs && now - busMs <= kFreshMs &&
+           piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
+           piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
+           !c.notify_pending && !c.connector_event && piano_contract_status_fresh(&c, now) && c.connected && c.sink && c.pd;
+  }
+
   static bool offersPps(const PianoMca &m)
   {
     for (unsigned i = 0; piano_mca_has(&m, McaPdos) && i < m.pdos && i < 7; ++i)
@@ -68,7 +80,7 @@ struct CpMcaObservation {
     return false;
   }
 
-  // authFinished: this attachment's authentication, passed or failed (the session's budget holds the second at 5000 mA)
+  // authFinished: this attachment's authentication, passed or failed (CN Q64-68 limits third-party PPS)
   void fill(PianoCpSys &sys, const PianoChargeContract &contract, const PianoCpState &state,
             bool authFinished, bool observationCurrent, bool from9 = false) const
   {
@@ -92,7 +104,8 @@ struct CpMcaObservation {
     if (!low || high > PIANO_CPS_REQ_MAX_MV) return;
     for (unsigned i = 0; i < count; ++i) {
       const uint32_t lo = pdo[i][0], hi = pdo[i][1];
-      const uint32_t cap = authFinished && verified ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_BUDGET_STANDARD_MA;
+      const uint32_t cap = authFinished && verified && !sys.pd_auth_failed && !sys.pd_auth_unavailable ?
+                           PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_THIRD_IBUS_MA;
       const uint32_t ma = pdo[i][2] < cap ? pdo[i][2] : cap;
       const uint32_t capped = hi < PIANO_CPS_REQ_MAX_MV ? hi : PIANO_CPS_REQ_MAX_MV;
       if (lo < 3300 || lo >= hi || hi > 21000 || lo > low || capped < high || ma < minMa ||
@@ -173,19 +186,15 @@ struct CpMcaPpsAck {
   }
 };
 
-// The send-time verdict for one of the session's own words (PianoPower's filterCpWrites). 2026-12-01 (chgfast round 2, live-0040):
-// the silent drop at the >5000 mA clause left the pump start-failing every ~13 s with the buck input at 0 and no note at all.
-// Every refusal now names its false term; a PPS word above the 5000 mA standard budget whose ONLY failing term is the send-time
-// auth is sent CLAMPED to 5000 mA (the 11-28 Run 5 word this adapter and cable took: 7960 mV / 5000 mA, set-start -> enabling
-// in 0.75 s), never dropped in silence. A genuine held/safe/mcaSafe refusal still drops.
+// A delayed write must still fit the source class at transmission.
 struct CpWordVerdict {
-  uint32_t word = 0;        // the word to queue: the input, or the 5000 mA clamp
+  uint32_t word = 0;        // the word to queue: the input or the third-party clamp
   bool send = false;
   bool clamped = false;
   char why[80] = {};        // a drop's false term: "held", "safe(...)" (the false sub-terms), "mcaSafe"; empty when sent
 };
 
-inline CpWordVerdict cp_word_gate(uint32_t value, uint32_t reqMa, bool held, bool running,
+inline CpWordVerdict cp_word_gate(uint32_t value, uint32_t /*reqMa*/, bool held, bool running,
                                   bool adminStop, bool pause, bool safetyStop, bool healthHold, bool alerts, bool handover,
                                   bool shutdown, bool busOk, bool chgEn, bool lpdOk, bool mippsQuiet, bool mcaSafe,
                                   bool verified)
@@ -224,8 +233,8 @@ inline CpWordVerdict cp_word_gate(uint32_t value, uint32_t reqMa, bool held, boo
     put("mcaSafe");
     return v;
   }
-  if (reqMa > PIANO_CP_BUDGET_STANDARD_MA && !verified && (value & 0xffffu) * 50u > PIANO_CP_BUDGET_STANDARD_MA) {
-    v.word = (value & 0xffff0000u) | (PIANO_CP_BUDGET_STANDARD_MA / 50u);
+  if (!verified && (value & 0xffffu) * 50u > PIANO_CP_THIRD_IBUS_MA) {
+    v.word = (value & 0xffff0000u) | (PIANO_CP_THIRD_IBUS_MA / 50u);
     v.send = true;
     v.clamped = true;
     return v;

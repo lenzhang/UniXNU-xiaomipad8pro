@@ -16,7 +16,7 @@
  *   - Then command 7 and command 6, both with flag 1 (command 8 stalls this firmware: never sent), VBUS still at 5 V, 0x21010 = 1.
  *   - Any failure after the version: 0x21010 = 0 and command 7 with flag 0. In EVERY case 0x21002 = 0 last; until that write is
  *     acknowledged no voltage may be asked (piano_mipps_cleanup_pending).
- *   - Verified: the pump's source budget is 6000 mA; else (no key, not eligible, failed) 5000 mA, standard PD/PPS.
+ *   - Verified: the pump's source budget is 6000 mA; else (no key, not eligible, failed) 4100 mA, standard PD/PPS.
  *
  * The key material (seeds and keys) is NEVER in this repository: the private file EFI/UniXNU/firmware/PianoPower/mipps-keys.bin
  * (format below) is pinned at build time from private/charging/ (tooling/k27/build-native-piano-power.sh), read at boot through
@@ -48,7 +48,7 @@ extern "C" {
 #define PIANO_MIPPS_ID_SEARCH 65536u
 #define PIANO_MIPPS_ID_CHUNK 256u                 /* IDs tried per piano_mipps_next call (the caller's thread yields between) */
 #define PIANO_MIPPS_BUDGET_VERIFIED_MA 6000u
-#define PIANO_MIPPS_BUDGET_STANDARD_MA 5000u
+#define PIANO_MIPPS_BUDGET_STANDARD_MA 4100u
 /* The attach-scoped attempt budget (2026-12-02 pad1 RCA A6): at most this many authentications per physical attach; a
  * non-Xiaomi (or non-PD) adapter then stays exhausted for the attach and the standard ladder (PPS -> PD 9 V / QC 9 V ->
  * 5 V) takes over instead of looping. Reset on the next detach/re-attach. */
@@ -146,7 +146,7 @@ int piano_mipps_cleanup_pending(const PianoMipps *m);
 uint32_t piano_mipps_budget_ma(const PianoMipps *m);
 const char *piano_mipps_error_name(int error);
 /* The session's MiPPS fields of struct piano_cp_in (ChargePump.h): will_run 0 (not eligible: no key, MiPPS off, no PD source with an
- * object above 5 V) gives done 1, not verified, 5000 mA; else done once the engine is DONE, verified, and its budget. */
+ * object above 5 V) gives done 1, not verified, 4100 mA; else done once the engine is DONE, verified, and its budget. */
 void piano_mipps_fill_cp_in(const PianoMipps *m, int will_run, struct piano_cp_in *in);
 
 /* HMAC-SHA256 (RFC 2104 / FIPS 180-4), exposed for the host tests (RFC 4231 vectors). */

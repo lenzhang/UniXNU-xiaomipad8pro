@@ -565,7 +565,7 @@ static void mippsTimeout() {
   CHECK(!b.cp.sessions && !b.plant.cp_writes);
   piano_cp_in drv{};
   piano_mipps_fill_cp_in(&b.mipps, 1, &drv);
-  CHECK(drv.mipps_done && !drv.mipps_verified && drv.source_budget_ma == 5000);
+  CHECK(drv.mipps_done && !drv.mipps_verified && drv.source_budget_ma == 4100);
 }
 
 int main() {

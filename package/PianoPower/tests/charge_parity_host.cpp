@@ -491,8 +491,8 @@ static void pumpParity()
     CHECK(gate([](auto &y) {y.t_warm_dc = 449;}) == PIANO_CPS_GATE_OPEN, "44.9 degC enters");
     for (int dc : {450, 480, 500, 549, 550})   // stock: 48 to 55 at 4520 mA below 4060 mV; ours ends with the buck's 9 V at 45
         CHECK(gate([dc](auto &y) {y.t_warm_dc = dc; y.vbat_max_mv = 4060; y.vbat_min_mv = 4050;}) == PIANO_CPS_GATE_BATTERY_TEMP, "%d does not", dc);
-    CHECK(gate([](auto &) {}, 1600) == PIANO_CPS_GATE_OPEN, "a 1600 mA APDO is enough");
-    CHECK(gate([](auto &) {}, 1450) == PIANO_CPS_GATE_SOURCE, "1450 mA is not");
+    CHECK(gate([](auto &) {}, 1900) == PIANO_CPS_GATE_OPEN, "a 1900 mA APDO is enough");
+    CHECK(gate([](auto &) {}, 1850) == PIANO_CPS_GATE_SOURCE, "1850 mA is not");
     {   // the taper end: at the FFC profile's CV limit with 2900 mA measured, the third poll ends the session
         PianoCpState s{};
         piano_cp_init(&s);
@@ -683,8 +683,8 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     y.soc_pct = 1;
     y.apdo_ma = 1499;
     CHECK(!start(), "APDO below 1500 mA");
-    y.apdo_ma = 1500;
-    CHECK(start(), "APDO at the reference floor");
+    y.apdo_ma = 1900;
+    CHECK(start(), "APDO at the opening floor");
     y.apdo_ma = 6000;
 
     y.ibat_a_ma = 6400; y.ibat_b_ma = 6001;

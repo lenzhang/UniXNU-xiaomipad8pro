@@ -156,8 +156,9 @@ void sourceCapability()
   standard.in.apdo_ma = 0;
   standard.in.mca_ready = 0;
   observation.fill(standard.in, contract, standard.st, true, true);
-  CHECK(standard.in.mca_entry && standard.in.apdo_ma == 5000 && !observation.verified);
-  CHECK(piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 5000), 4));
+  CHECK(standard.in.mca_entry && standard.in.apdo_ma == 4100 && !observation.verified);
+  CHECK(piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 4100), 4));
+  CHECK(!piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 4150), 4));
   CHECK(!piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 6000), 4));
   standard.tick();   // its authentication has not finished: the buck keeps this charger, whatever its PPS offers
   CHECK(standard.st.state == PIANO_CPS_IDLE && standard.st.gate == PIANO_CPS_GATE_AUTH && !standard.plan.owns_volt);
@@ -175,7 +176,7 @@ void sourceCapability()
   observation.capture(m, direct.in.now_ms, 1, direct.in.now_ms);
   direct.in.mca_ready = 0;
   observation.fill(direct.in, contract, direct.st, false, true);
-  CHECK(observation.verified && direct.in.apdo_ma == 5000);
+  CHECK(observation.verified && direct.in.apdo_ma == 4100);
   direct.in.mca_ready = 0;
   observation.fill(direct.in, contract, direct.st, true, true);
   CHECK(direct.in.apdo_ma == 6000);
@@ -197,11 +198,11 @@ void sourceCapability()
     pre.start(5000);
   }
 
-  Pump small(1500);
+  Pump small(1900);
   small.in.t_warm_dc = 419;
   small.in.apdo_max_mv = piano_cp_start_mv(small.in.vbat_max_mv);
-  small.start(1500);
-  Pump closed(1499);
+  small.start(1900);
+  Pump closed(1899);
   closed.tick();
   CHECK(closed.st.state == PIANO_CPS_IDLE);
   closed.in.apdo_ma = 3000;

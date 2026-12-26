@@ -179,7 +179,7 @@ static void common_invariants(const Model &mo, const Run &r, const char *what)
     for (auto c : mo.cmds) CHECK(c >= 1 && c <= 7, "%s: command %u", what, c);
     CHECK(r.m.state == PIANO_MIPPS_DONE, "%s: not done (state %u step %u)", what, r.m.state, r.m.step);
     if (r.m.cleared) CHECK(last_verify_is_zero(mo) && mo.verify_process == 0, "%s: 0x21002 not cleared last", what);
-    CHECK(piano_mipps_budget_ma(&r.m) == (r.m.verified ? 6000u : 5000u), "%s: budget", what);
+    CHECK(piano_mipps_budget_ma(&r.m) == (r.m.verified ? 6000u : 4100u), "%s: budget", what);
     if (r.m.verified) CHECK(mo.pd_verified == 1 && r.m.error == PIANO_MIPPS_OK, "%s: verified without PD_VERIFIED 1", what);
 }
 
@@ -217,7 +217,7 @@ static void test_wrong()
     CHECK(mo.pd_verified == 0, "wrong: PD_VERIFIED 0");
     CHECK(!mo.flag_writes.empty() && mo.flag_writes.back() == std::make_pair(7u, 0u), "wrong: command 7 flag 0 at the end");
     struct piano_cp_in in{}; piano_mipps_fill_cp_in(&r.m, 1, &in);
-    CHECK(in.mipps_done == 1 && in.mipps_verified == 0 && in.source_budget_ma == 5000, "cp_in rejected");
+    CHECK(in.mipps_done == 1 && in.mipps_verified == 0 && in.source_budget_ma == 4100, "cp_in rejected");
 }
 static void test_timeouts()
 {
@@ -256,9 +256,9 @@ static void test_keys_file()
     PianoMippsKeys none{}; const uint32_t pdo[2] = {5000, 9000};
     CHECK(!piano_mipps_eligible(1, &none, 10, pdo, 2, 1, 1, 0, 1), "not eligible without a key");
     PianoMipps m{}; uint8_t ch[16] = {};
-    CHECK(piano_mipps_start(&m, &none, 0, ch, 0) == PIANO_MIPPS_E_NOKEY && m.state == PIANO_MIPPS_DONE && piano_mipps_budget_ma(&m) == 5000, "start without key");
+    CHECK(piano_mipps_start(&m, &none, 0, ch, 0) == PIANO_MIPPS_E_NOKEY && m.state == PIANO_MIPPS_DONE && piano_mipps_budget_ma(&m) == 4100, "start without key");
     struct piano_cp_in in{}; piano_mipps_fill_cp_in(nullptr, 0, &in);
-    CHECK(in.mipps_done == 1 && in.mipps_verified == 0 && in.source_budget_ma == 5000, "cp_in not eligible");
+    CHECK(in.mipps_done == 1 && in.mipps_verified == 0 && in.source_budget_ma == 4100, "cp_in not eligible");
     auto kk = parsed(test_keys(0));
     CHECK(piano_mipps_eligible(1, &kk, 10, pdo, 2, 1, 1, 0, 1), "eligible PD 9V");
     const uint32_t pdo5[1] = {5000};

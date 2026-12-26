@@ -109,6 +109,7 @@ struct Replay {
       case PIANO_MCA_BUS_VOLTAGE: value = busMv * 1000; busReadMs = now; break;
       case PIANO_MCA_PD_STATE: value = pdState; break;
       case PIANO_MCA_REAL_TYPE: value = after ? PIANO_MCA_TYPE_PD_PPS : PIANO_MCA_TYPE_PD; break;
+      case PIANO_MCA_PD_VERIFIED: value = auth.verified; break;
       case PIANO_MCA_CHARGE_ENABLE: value = enable; break;
       case PIANO_MCA_ICL: value = icl; break;
       case PIANO_MCA_LPD_STATUS: value = wet; break;
@@ -196,6 +197,7 @@ struct Replay {
     piano_mipps_fill_cp_in(&auth, 1, &driver);
     sys.verify_idle = 1;
     sys.pd_authenticated = authCurrent && auth.verified && auth.cleared;
+    m.cp_high_current = sys.pd_authenticated;
     const bool current = observation.current(sys, m.links, buck.st.attach_ms);
     observation.fill(sys, contract, state, authCurrent && auth.verified && auth.cleared && !sys.mipps_cleanup_pending, current);
     sys.buck_readback = current && observation.cycle != buckCycle && observation.iclMa >= 0 && observation.iclMa <= 500;
@@ -488,18 +490,18 @@ void consecutiveStepDownRenewsLease() {
   CHECK(b.now >= startAck + PIANO_CPS_PPS_EXPIRE_MS + 1000);
   CHECK(b.state.pps_confirmed_ms > startAck);
 }
-// chgfast ONE change (2026-12-01): the send-time verdict of the session's own word. A PPS word above the 5000 mA budget whose
-// only failing term is the auth is sent clamped to 5000 mA (the Run 5 word), never dropped in silence; a genuine held/safe/
+// chgfast ONE change (2026-12-01): the send-time verdict of the session's own word. A PPS word above the 4100 mA budget whose
+// only failing term is the auth is sent clamped to 4100 mA (the Run 5 word), never dropped in silence; a genuine held/safe/
 // mcaSafe refusal still drops and names its term.
 void wordGate()
 {
   const uint32_t run5ish = (7960u / 20) << 16 | 6000u / 50;   // 7960 mV / 6000 mA: tonight's ask, at the verified budget
-  // (i) the auth alone not current: sent, clamped to 5000 mA, same voltage
+  // (i) the auth alone not current: sent, clamped to 4100 mA, same voltage
   {
     const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, false);
     CHECK(v.send && v.clamped);
-    CHECK(v.word == ((7960u / 20) << 16 | 5000u / 50));
+    CHECK(v.word == ((7960u / 20) << 16 | 4100u / 50));
     CHECK(!v.why[0]);
   }
   // the auth current: the 6000 mA word goes out as asked, unclamped
@@ -508,9 +510,9 @@ void wordGate()
                                          false, true, true, true, true, true, true);
     CHECK(v.send && !v.clamped && v.word == run5ish);
   }
-  // a word at or below 5000 mA with the auth not current: sent unclamped (the original clause could not have dropped it either)
+  // a word at or below 4100 mA with the auth not current: sent unclamped (the original clause could not have dropped it either)
   {
-    const uint32_t word = (8100u / 20) << 16 | 5000u / 50;
+    const uint32_t word = (8100u / 20) << 16 | 4100u / 50;
     const CpWordVerdict v = cp_word_gate(word, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, false);
     CHECK(v.send && !v.clamped && v.word == word);
@@ -936,26 +938,40 @@ void offerWatch() {
 }
 
 void unauthenticatedPps() {
-  // this charger: a pump session within 5000 mA, from its 5 V, the buck's 9 V never in between
+  // this charger: a pump session within 4100 mA, from its 5 V, the buck's 9 V never in between
   Charger b(kOpenPps, 3, 0x7301f464, false);
   CHECK(!b.contract.valid && piano_contract_unmapped_object(&b.contract) == 7);
   b.run(30);
   CHECK(b.started && !b.asked9 && b.state.state == PIANO_CPS_CC && b.plan.owns_volt && !b.plan.exit_reason);
-  CHECK(b.maxMa == 5000 && b.maxMv >= 7900 && b.maxMv <= 11000);
-  CHECK(b.plan.ibat_target_ma == 10000 && b.plan.ibus_target_ma <= 5000);
+  CHECK(b.maxMa == 4100 && b.maxMv >= 7900 && b.maxMv <= 11000);
+  CHECK(b.plan.ibat_target_ma == 8000 && b.plan.ibus_target_ma <= 3400);
+
+  const auto proof = [&](bool attached, bool busy, uint64_t after) {
+    return b.observation.standardCurrent(b.m, b.contract, b.now, b.buck.st.attach_ms, after, attached, busy);
+  };
+  CHECK(proof(true, false, b.doneMs));
+  CHECK(!proof(false, false, 0) && !proof(true, true, 0) && !proof(true, false, b.observation.busMs));
+  ++b.m.links;
+  CHECK(!proof(true, false, 0));
+  --b.m.links;
+  b.m.value[McaVerify] = 1;
+  CHECK(!proof(true, false, 0));
+  b.m.value[McaVerify] = 0;
+  b.now += 8001;
+  CHECK(!proof(true, false, 0));
 
   // the buck was quicker: the pump starts from its fixed 9 V
   Charger late(kOpenPps, 3, 0x7301f464, false);
   for (unsigned i = 0; i < 25; ++i) {late.now += 199; late.cycle(); late.publish(); late.policy();}
   CHECK(late.asked9 && late.contract.valid && late.contract.mv == 9000);
   late.run(30);
-  CHECK(late.started && late.state.state == PIANO_CPS_CC && late.maxMa == 5000);
+  CHECK(late.started && late.state.state == PIANO_CPS_CC && late.maxMa == 4100);
 
-  // a 6 A object: the unauthenticated adapter stays within 5 A, the authenticated one goes above as before
+  // a 6 A object: the unauthenticated adapter stays within 4.1 A, the authenticated one goes above as before
   Charger six(kOpenPps6A, 3, 0x7301f464, false), verified(kOpenPps6A, 3, 0x7301f464, true);
   six.run(30);
   verified.run(30);
-  CHECK(six.state.state == PIANO_CPS_CC && six.maxMa == 5000);
+  CHECK(six.state.state == PIANO_CPS_CC && six.maxMa == 4100);
   CHECK(verified.state.state == PIANO_CPS_CC && verified.maxMa > 5000);
 
   // every stop holds without the authentication
@@ -975,7 +991,7 @@ void unauthenticatedPps() {
   stops(PIANO_CPS_EXIT_PUMP_FAULT, [](Charger &c) {c.driver.faults = PIANO_CP_FAULT_HW;});
   stops(PIANO_CPS_EXIT_CONN, [](Charger &c) {c.conn = 80000;});
   stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.doneMs = ~0ull;});       // another attachment's result proves nothing
-  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.req_ma = 5050;});  // above the unauthenticated cap
+  stops(PIANO_CPS_EXIT_AUTH_LOST, [](Charger &c) {c.state.req_ma = 4150;});  // above the unauthenticated cap
 
   // a PD charger without a PPS object: the buck's fixed 9 V, never the pump
   Charger plain(kBefore, 2, 0x1304b12c, false);

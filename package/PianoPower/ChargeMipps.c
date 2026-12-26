@@ -448,9 +448,9 @@ const char *piano_mipps_error_name(int error)
 void piano_mipps_fill_cp_in(const PianoMipps *m, int will_run, struct piano_cp_in *in)
 {
     _Static_assert(PIANO_MIPPS_BUDGET_VERIFIED_MA == PIANO_CP_BUDGET_VERIFIED_MA, "MiPPS budgets: ChargePump.h");
-    _Static_assert(PIANO_MIPPS_BUDGET_STANDARD_MA == PIANO_CP_BUDGET_STANDARD_MA, "MiPPS budgets: ChargePump.h");
+    _Static_assert(PIANO_MIPPS_BUDGET_STANDARD_MA == PIANO_CP_THIRD_IBUS_MA, "MiPPS budgets: ChargePump.h");
     if (!in) return;
-    if (!will_run || !m) { in->mipps_done = 1; in->mipps_verified = 0; in->source_budget_ma = PIANO_CP_BUDGET_STANDARD_MA; return; }
+    if (!will_run || !m) { in->mipps_done = 1; in->mipps_verified = 0; in->source_budget_ma = PIANO_CP_THIRD_IBUS_MA; return; }
     in->mipps_done = m->state == PIANO_MIPPS_DONE;
     in->mipps_verified = (uint8_t)(m->state == PIANO_MIPPS_DONE && m->verified && m->error == PIANO_MIPPS_OK);
     in->source_budget_ma = piano_mipps_budget_ma(m);

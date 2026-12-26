@@ -144,17 +144,34 @@ static void ladder() {
   std::printf("  ladder: battery peak %u mW in the model\n", b.peakBattMw);
 }
 
-// The authentication finished without a verified adapter: the same ladder and buck beside it, no request above 5 A.
+// The authentication finished without a verified adapter: the same ladder and buck beside it, CN third-party PPS, including renewals.
 static void unverified(Bench &b) {b.y.pd_authenticated = b.d.mipps_verified = b.d.post_start_verified = 0; b.y.pd_auth_failed = 1;}
 static void unverifiedLadder() {
   Bench b;
   unverified(b);
   CHECK(b.toCC());
   b.ticks(300);
-  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 3 && b.s.sessions == 1 && !b.s.total_errors);   // the buck's 2 A of the 5 A
-  for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 5000);
-  CHECK(b.s.ibat_target_ma == 10000);           // twice the source's 5 A; the battery's own table allows more here
-  b.s.req_ma = 5050;                            // above the unverified cap: over at once
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 2 && b.s.sessions == 1 && !b.s.total_errors);
+  CHECK(b.words.size() > 5 && b.s.req_ma == 4100);
+  for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 4100);
+  CHECK(b.s.ibat_target_ma == 8000);
+  Bench skipped;
+  unverified(skipped);
+  skipped.y.pd_auth_failed = 0;
+  skipped.y.pd_auth_unavailable = 1;
+  CHECK(skipped.toCC());
+  skipped.ticks(200);
+  CHECK(skipped.s.req_ma == 4100 && skipped.s.ibat_target_ma == 8000);
+  skipped.y.verify_idle = 0;
+  skipped.tick();
+  CHECK(skipped.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST);
+  Bench cable;
+  unverified(cable);
+  cable.y.apdo_ma = 3000;
+  CHECK(cable.toCC());
+  cable.ticks(100);
+  CHECK(cable.s.req_ma == 3000 && cable.s.ibat_target_ma == 6000);
+  b.s.req_ma = 4150;                            // above the unverified cap: over at once
   b.tick();
   CHECK(b.p.exit_reason == PIANO_CPS_EXIT_AUTH_LOST && b.p.out.action == PIANO_CP_ACT_STOP);
 }

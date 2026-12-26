@@ -152,7 +152,7 @@ static void test_end_to_end(uint32_t bus_uv)
     const std::vector<uint32_t> expected = verified ? std::vector<uint32_t>{1, 2, 3, 4, 5, 7, 6} :
                                                      std::vector<uint32_t>{1};
     CHECK(fw.commands == expected, "stock VDM command order and failure cleanup");
-    CHECK(piano_mipps_budget_ma(&e) == (verified ? 6000u : 5000u), "budget follows 5 V verification");
+    CHECK(piano_mipps_budget_ma(&e) == (verified ? 6000u : 4100u), "budget follows 5 V verification");
     std::printf("end to end: %llu ms of firmware time, %u aux requests\n", (unsigned long long)now, aux.sent);
 }
 

@@ -142,7 +142,7 @@ done
 # MiPPS's key file (ChargeMipps.h; the seeds and keys: third-party protocol material, NEVER in this repository): private/charging/
 # mipps-keys.bin (PIANO_POWER_MIPPS_KEYS; PIANO_POWER_MIPPS=0 builds without it) is pinned as a PRIVATE file (firmware.py stage with a
 # bare FILE: size and SHA-256 taken here, never printed) and staged in out/firmware/PianoPower/ for the ESP builders; the kext reads it
-# at run time through <PianoFirmware.h>. Without the file the kext has no pin and MiPPS stays off (5 A pump budget), logged.
+# at run time through <PianoFirmware.h>. Without the file the kext has no pin and MiPPS stays off (CN 4.1 A pump budget), logged.
 O=$D/out/native-kexts/PianoPower
 mkdir -p "$O/gen"
 # The tables the KEXT embeds (PianoMca.c, PianoPower.cpp): firmware/known-sets alone (os3.0.303 and os4.0.5), generated into the
@@ -178,7 +178,7 @@ if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
 else
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 0\n' > "$O/gen/PianoPowerMippsFile.h"
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
-  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: the charge pump never runs, every charger stays on the buck)" >&2
+  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: eligible third-party PPS can still use the pump)" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \

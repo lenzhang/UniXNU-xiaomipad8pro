@@ -14,8 +14,8 @@
 //
 // Behaviour and numbers: the stock Android / Ubuntu v1.4.0 pump session read as a specification (STACK.md §2.2, CP-SPEC.md);
 // where the two differ, docs/drivers/charging-android-parity.md says which is used and why. One policy, no switch: it runs whenever
-// piano_cp_start_gate() is open: a source with a PPS object, once MiPPS has finished on this attach. An adapter it verified gives up
-// to 6000 mA, any other 5000 mA (xiaomi_mca.c:4141-4150, 3137-3140); a source without a PPS object stays on the buck.
+// piano_cp_start_gate() is open: a source with a PPS object, after idle verification and fresh source proof. A verified adapter gives up
+// to 6000 mA, third-party PPS 4100 mA (CN Q64-68); a source without a PPS object stays on the buck.
 #ifndef PIANO_CHARGE_PUMP_SESSION_H
 #define PIANO_CHARGE_PUMP_SESSION_H
 #include <stdint.h>
@@ -90,7 +90,7 @@ typedef struct {
     uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
     uint8_t verify_idle, pd_authenticated;
-    uint8_t pd_auth_failed;  /* this attach's authentication finished without a verified adapter: 5000 mA at most */
+    uint8_t pd_auth_failed, pd_auth_unavailable;  /* clean failure or no exchange, with fresh proof */
     /* the firmware's bus reading */
     uint8_t bus_valid;
     int32_t vbus_mv, ibus_ma;
@@ -210,7 +210,7 @@ int piano_cp_goes_first(int gate, uint64_t since_auth_ms);
 /* The firmware writes the session may ever make: a PPS word 5000-11000 mV (20 mV steps) at 1000-6000 mA (50 mA steps). */
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);
 /* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool), the skin and
- * connector rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 standard) within 67 W. */
+ * connector rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 awaiting re-read / 4100 third-party) within 67 W. */
 uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s, int running, uint32_t vbus_mv);
 const char *piano_cp_state_name(int state);
 const char *piano_cp_exit_name(int reason);

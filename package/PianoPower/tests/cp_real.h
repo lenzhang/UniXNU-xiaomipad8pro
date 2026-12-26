@@ -159,7 +159,7 @@ struct RealController final : Controller {
     piano_mipps_fill_cp_in(&m, mipps_will_run ? 1 : 0, &in);
     // chgalign B2: the worker's post-start verified re-read, modeled at this boundary as current whenever the auth is
     // (the MCA observation's cycle timing is PianoPower's; cp_session_host tests the gate itself)
-    in.post_start_verified = in.mipps_verified;
+    in.post_start_verified = in.mipps_verified && st.start_sent;
     // the system view (fresh, or one codec cycle stale)
     PianoCpSys fresh{};
     fill_sys(s, fresh);
@@ -181,6 +181,11 @@ struct RealController final : Controller {
     // the worker re-reads the bus after every answered word: a reading older than the ACK confirms nothing
     sys.vbus_mv = fresh.vbus_mv; sys.pps_ack_ms = pps_ack; sys.pps_bus_ms = now > pps_ack ? now : 0;
     sys.verify_idle = fresh.verify_idle; sys.pd_authenticated = fresh.pd_authenticated;
+    const bool scoped = s.attached && mipps_attach == s.attach_seq && !mipps_running && !sys.mipps_cleanup_pending && sys.verify_idle;
+    sys.pd_auth_failed = scoped && mipps_will_run && m.state == PIANO_MIPPS_DONE && m.cleared && !m.verified &&
+                         m.error != PIANO_MIPPS_OK && m.error != PIANO_MIPPS_E_GONE;
+    sys.pd_auth_unavailable = scoped && !mipps_will_run;
+    in.mipps_verified &= sys.pd_authenticated;
     sys.mca_entry = sys.mca_ready && !st.mca_authority;
     if (watch.folded) sys.mca_ready = 0;
     piano_cp_decide(&sys, &in, &st, &plan);

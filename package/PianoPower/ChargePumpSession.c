@@ -154,11 +154,12 @@ static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <
 static uint32_t make_word(uint32_t mv, uint32_t ma) {return (mv / 20u) << 16 | (ma / 50u);}
 
 static int adc_has(const struct piano_cp_in *d, int ch) {return (int)((d->adc.valid >> ch) & 1u);}
-/* The reference starts the pump once the authentication of this attach has finished, passed or failed (xiaomi_mca.c:4141-4150);
- * without a verified adapter only the request's cap is lower (3137-3140: 5000 mA, source_budget). */
+/* A skipped exchange is explicit. A missing or stale result alone cannot
+ * authorize anything, even when the firmware retains PD_VERIFIED. */
 static int auth_finished(const PianoCpSys *y, const struct piano_cp_in *d)
 {
-    return y->verify_idle && ((y->pd_authenticated && d->mipps_verified) || y->pd_auth_failed);
+    return y->verify_idle && d->mipps_done && (d->mipps_verified ? y->pd_authenticated :
+                                              y->pd_auth_failed || y->pd_auth_unavailable);
 }
 
 static uint32_t source_budget(const struct piano_cp_in *d)
@@ -166,7 +167,8 @@ static uint32_t source_budget(const struct piano_cp_in *d)
     /* chgalign B2: the verified budget needs a PD_VERIFIED re-read from the firmware taken after the session's start
      * (post_start_verified, PianoPower's cp_post_start_verified), not the cache the start invalidated. Until then, and
      * whenever it is gone again, every word goes at the standard 5000 mA (Ubuntu: no budget above 5 A unless verified). */
-    if (!d->mipps_verified || !d->post_start_verified) return PIANO_CP_BUDGET_STANDARD_MA;
+    if (!d->mipps_verified) return PIANO_CP_THIRD_IBUS_MA;
+    if (!d->post_start_verified) return PIANO_CP_BUDGET_STANDARD_MA;
     return umin(d->source_budget_ma ? d->source_budget_ma : PIANO_CP_BUDGET_VERIFIED_MA, PIANO_CP_BUDGET_VERIFIED_MA);
 }
 
@@ -209,7 +211,8 @@ uint32_t piano_cp_ibat_target(const PianoCpSys *sys, const struct piano_cp_in *d
     ci.ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
     ci.apdo_ma = source_ibus_budget(sys, drv, vbus_mv);
     ci.vbus_mv = vbus_mv;
-    return umin(piano_charge_cp_ibat_ma(&ci, &s->curve), thermal_limit(sys, s));
+    const uint32_t target = umin(piano_charge_cp_ibat_ma(&ci, &s->curve), thermal_limit(sys, s));
+    return drv->mipps_verified ? target : umin(target, PIANO_CP_THIRD_IBAT_MA);
 }
 
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes)
@@ -462,7 +465,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         if (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV) *faults = PIANO_CP_FAULT_HW;
         return PIANO_CPS_EXIT_BUS_HIGH;
     }
-    if (!auth_finished(y, d) || (!d->mipps_verified && s->req_ma > PIANO_CP_BUDGET_STANDARD_MA)) return PIANO_CPS_EXIT_AUTH_LOST;
+    if (!auth_finished(y, d) || (!d->mipps_verified && s->req_ma > PIANO_CP_THIRD_IBUS_MA)) return PIANO_CPS_EXIT_AUTH_LOST;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
     if (!y->mca_ready || (s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv || s->req_ma > y->apdo_ma)))
         return PIANO_CPS_EXIT_CONTRACT;
@@ -484,7 +487,7 @@ static uint8_t start_gate(Ctx *x)
     if (!y->awake || y->sleep_pending || x->now < s->awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS) return PIANO_CPS_GATE_SETTLE;
     if (y->source_loan) return PIANO_CPS_GATE_LOAN;   /* G3: no pump start while a source loan is admitted or live */
     /* the adapter: MiPPS finished at 5 V, and its PPS object read back in this attachment */
-    if (!d->mipps_done || !auth_finished(y, d)) return PIANO_CPS_GATE_AUTH;
+    if (!auth_finished(y, d)) return PIANO_CPS_GATE_AUTH;
     if (y->health_hold) return PIANO_CPS_GATE_HEALTH;
     if (y->safety_stop) return PIANO_CPS_GATE_SAFETY;
     if (y->mipps_cleanup_pending || y->volt_pending) return PIANO_CPS_GATE_PENDING;
@@ -501,7 +504,7 @@ static uint8_t start_gate(Ctx *x)
         y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA) return PIANO_CPS_GATE_CELL_CURRENT;
     if (!restart_margin(y, s)) return PIANO_CPS_GATE_RETRY;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
-    if (!start || y->apdo_ma < PIANO_CPS_APDO_MIN_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
+    if (!start || source_ibus_budget(y, d, start) < 500u + SOURCE_HEADROOM_MA + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
     const uint32_t target = piano_cp_ibat_target(y, d, s, 0, start);   /* selects the profile, and with it the cells' float */
     if (y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
     return target > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;

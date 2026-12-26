@@ -124,10 +124,12 @@ struct piano_cp_in {
      * invalidates does not count). The budget above the 5000 mA standard exists only while this and mipps_verified hold;
      * a re-read that answers 0 (or goes absent) ends it (Ubuntu: no budget above 5 A unless the firmware says verified). */
     uint8_t  post_start_verified;
-    uint32_t source_budget_ma;   /* 6000 when verified (and re-read after the start), 5000 otherwise (PIANO_CP_BUDGET_*); min'd with the APDO by the session */
+    uint32_t source_budget_ma;   /* 6000 verified after re-read, 5000 verified before it, 4100 third-party; min'd with the APDO by the session */
 };
 #define PIANO_CP_BUDGET_VERIFIED_MA 6000u
-#define PIANO_CP_BUDGET_STANDARD_MA 5000u
+#define PIANO_CP_BUDGET_STANDARD_MA 5000u  /* verified, awaiting a post-start read */
+#define PIANO_CP_THIRD_IBUS_MA 4100u       /* CN third_pps_ibus_max, Q67 */
+#define PIANO_CP_THIRD_IBAT_MA 8000u       /* CN third_pps_ibat_limit, Q68 */
 
 /* ---- one cycle, session -> driver and the buck/PPS requests (the session's own; ChargePolicy applies the buck/PPS parts) ---- */
 enum piano_cp_action {

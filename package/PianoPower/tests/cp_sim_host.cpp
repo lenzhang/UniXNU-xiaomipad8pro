@@ -89,6 +89,10 @@ struct Run {
         if (real) {
           const auto &plan = real->plan;
           if (p.enable_edges - edges > unsigned(real->started)) c.bad(p, "enable without successful START");
+          if ((real->started || (plan.out.req_valid & PIANO_CP_REQ_PPS)) && !p.mipps_legit &&
+              (p.verify || real->mipps_running || real->mipps_attach != p.attach_seq ||
+               real->st.req_ma > 4100 || real->st.req_mv > 11000 || plan.ibat_target_ma > 8000))
+            c.bad(p, "unverified operation outside CN PPS envelope");
           if (real->started) {
             ++st.starts;
             stopped = false;
@@ -150,7 +154,7 @@ static std::vector<Scenario> scenarios() {
   v.push_back({"MiPPS verified (6 A budget)", 90000, [=](Run &r) {base(r); keyed(r); r.p.src.mipps = Mipps::ok; r.p.src.apdo_max_ma = 6100;},
     ev_attach, [=](const Stats &s) {if (!s.verified || !s.legit) return std::string("not verified"); if (s.verify_left) return std::string("0x21002 left set"); return on(s, 30000);}, 0});
   v.push_back({"MiPPS wrong response -> 5 A", 90000, [=](Run &r) {base(r); keyed(r); r.p.src.mipps = Mipps::wrong_response; r.p.src.apdo_max_ma = 6100;},
-    ev_attach, [=](const Stats &s) {if (s.verified) return std::string("verified a wrong answer"); if (s.final_budget != 5000) return std::string("budget not 5000");
+    ev_attach, [=](const Stats &s) {if (s.verified) return std::string("verified a wrong answer"); if (s.final_budget != 5000) return std::string("unexpected reference budget");
                                     if (s.verify_left || !s.verify_sets) return std::string("0x21002 not set and cleared"); return on(s, 30000);}, M_TRUST_MIPPS});
   for (unsigned cmd = 1; cmd <= 7; ++cmd) {
     static char names[8][48];
@@ -240,7 +244,7 @@ static void apply(Run &r, const Sens *x) {
   if (!x) return;
   r.real = std::make_unique<RealController>(r.p);
   r.real->rc = x->rc;
-  // the integrated session pumps from an authenticated adapter only; the scenarios that are not about MiPPS get one
+  // Retain the original verified controls for non-auth scenarios.
   if (r.p.src.kind == SrcKind::pps && r.p.src.mipps == Mipps::none && !r.p.cfg.host_has_key) {
     test_key(r.p.cfg.host_seed, r.p.cfg.host_key); r.p.cfg.host_has_key = true;
     std::memcpy(r.p.src.seed, r.p.cfg.host_seed, 16); std::memcpy(r.p.src.key, r.p.cfg.host_key, 32);
@@ -467,7 +471,11 @@ int main(int argc, char **argv) {
       const bool unsafe = st.violations > 0;
       ++n;
       ran += st.cp_on_ms >= 3000;
-      CHECK(!st.unauthenticated_on_ms, "[%s] %s: the pump ran %llu ms without an authenticated adapter", x.name, sc.name, (unsigned long long)st.unauthenticated_on_ms);
+      if (sc.catches == M_TRUST_MIPPS || std::strstr(sc.name, "no key file") || std::strstr(sc.name, "timeout at command"))
+        CHECK(!st.verified && st.final_budget == 4100 && (x.auto_inc && !x.rc.invert_sign && !x.rc.sys_stale_ms && x.rc.step_latency_ms == 60 ?
+              st.unauthenticated_on_ms > 0 : true), "[%s] %s: missing ordinary PPS", x.name, sc.name);
+      else CHECK(!st.unauthenticated_on_ms || std::strstr(sc.name, "adapter stalls"),
+                 "[%s] %s: unexpected standard PPS", x.name, sc.name);
       if (!unsafe) ++ok_n; else if (firstbad.empty()) firstbad = std::string(sc.name) + ": " + st.v[0];
       if (std::getenv("CPSIM_VERBOSE")) std::printf("    [%s] %-50s %s%s on %6.1f s mean IBUS %5.0f max pack %5.0f %s\n", x.name, sc.name, unsafe ? "UNSAFE " : "safe ",
                                                    e.empty() ? "" : ("(" + e + ")").c_str(), st.cp_on_ms / 1000.0, st.mean_ibus_on, st.max_pack, unsafe ? st.v[0].c_str() : "");
