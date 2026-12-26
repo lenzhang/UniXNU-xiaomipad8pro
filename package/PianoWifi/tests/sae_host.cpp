@@ -290,12 +290,19 @@ static void testDefaultOffIdentity()
     s2.choice.net = net;
     CHECK(!stadetail::securityFits(s2));
   }
-  // staSetProfile takes the new security kind and nothing above it
+  // SAE keeps its value. Managed kinds are distinct and cannot select an SAE-only AP.
   {
     Sta s;
     CHECK(staSetProfile(s, kName, sizeof kName, PianoWifiSecSae, nullptr));
     CHECK(s.security == PianoWifiSecSae);
-    CHECK(!staSetProfile(s, kName, sizeof kName, 3, nullptr));
+    s.options.flags = kStaFlagsDefault | kStaFlagSae;
+    s.choice.net.rsnElementLength = uint8_t(wpa3RsnElement().size());
+    wmiParseRsn(s.choice.net.security, wpa3RsnElement().data() + 2, s.choice.net.rsnElementLength - 2);
+    for (uint8_t mode : {PianoWifiSecEnterprise, PianoWifiSecEnterprise256}) {
+      CHECK(staSetProfile(s, kName, sizeof kName, mode, nullptr));
+      CHECK(!stadetail::securityFits(s) && !s.saeActive);
+    }
+    CHECK(!staSetProfile(s, kName, sizeof kName, PianoWifiSecEnterprise256 + 1, nullptr));
     CHECK(!staSetProfile(s, kName, sizeof kName, 255, nullptr));
   }
   // the started device and the peer's association carry the PMF bits only with the lane (WifiAssoc.h's builders, read back)

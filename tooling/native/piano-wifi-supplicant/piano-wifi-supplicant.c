@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // piano-wifi-supplicant: the user-space side of PianoWifi's 802.1X port (docs/drivers/wifi.md section 13.7): the WPA2-Personal
-// key handshake of a station joining the owner's own network, as IEEE 802.11-2020 section 12.7 describes it, over the kernel
+// and managed key handshake described by IEEE 802.11-2020 section 12.7 over the kernel
 // control socket com.unixnu.driver.PianoWifi.8021x (package/PianoWifi/PianoWifiNet.h is the whole contract).
 //
 //   piano-wifi-supplicant [--profile FILE] [--once]   run as root (a LaunchDaemon); FILE defaults to the root-only join profile
 //   piano-wifi-supplicant --self-test                 the crypto against published vectors and a full exchange against a model
+//
+// Managed joins receive no Personal profile. The OS performs EAP and decides
+// trust. The current association's system result feeds the same four-way
+// machine, including the existing protected-management path for AKM 5.
 //
 // What it does: reads the join profile (ssid=, security=wpa2-psk|wpa3-sae, psk= : a passphrase of 8-63 characters or 64
 // hex digits) from a root:wheel mode-600 file in a mode-700 root directory, derives the PMK, connects to the port and waits.
@@ -787,7 +791,6 @@ static void process_key(struct handshake *h, const uint8_t *pmk, const uint8_t *
 static int run(const char *profile_path, bool once)
 {
   struct pmk_state ps = {0};
-  load_pmk(profile_path, &ps);   // a profile already there is ready before the first association; none is no reason to exit
   for (int tries = 0; (gSock = open_port()) < 0; tries++) {
     if (tries % 30 == 0) say("the 802.1X port is not there yet (%s): waiting", strerror(-gSock));
     sleep(2);
@@ -799,7 +802,11 @@ static int run(const char *profile_path, bool once)
   bool menu_profile_valid = false;
   uint32_t menu_profile_generation = 0;
   struct timeval tv = { .tv_sec = 1 };
-  setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  if (setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv)) {
+    say("cannot arm handshake timeout: %d", errno);
+    close(gSock);
+    return 1;
+  }
   time_t associated_at = 0;
   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
   for (;;) {
@@ -822,7 +829,10 @@ static int run(const char *profile_path, bool once)
       continue;
     }
     if (n <= 0) { say("the port closed (%s)", n < 0 ? strerror(errno) : "end"); break; }
-    if ((size_t)n < sizeof(struct piano_wifi_8021x_hdr)) continue;
+    if ((size_t)n < sizeof(struct piano_wifi_8021x_hdr)) {
+      wipe(msg, sizeof msg);
+      continue;
+    }
     struct piano_wifi_8021x_hdr hd;
     memcpy(&hd, msg, sizeof hd);
     const uint8_t *body = msg + sizeof hd;
@@ -905,7 +915,7 @@ static int run(const char *profile_path, bool once)
         if (h.managed.ready && l.generation == h.generation) h.managed.deadline_ms = 0;
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == PIANO_WIFI_8021X_STATE_IDLE) {
-        if (h.generation && h.generation != l.generation) continue;
+        if (h.generation && h.generation != l.generation) { wipe(msg, sizeof msg); continue; }
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
         const bool done = once && h.generation;
         wipe(&h, sizeof h);
@@ -913,24 +923,27 @@ static int run(const char *profile_path, bool once)
         if (done) break;
       }
     } else if (hd.type == PIANO_WIFI_8021X_SYSTEM && body_len >= sizeof(struct piano_wifi_8021x_system)) {
-      const struct piano_wifi_8021x_system *result = (const void *)body;
-      if (managed_success(&h.managed, result->generation, now)) {
-        memcpy(h.system_pmk, result->prefix, sizeof h.system_pmk);
+      struct piano_wifi_8021x_system result;
+      memcpy(&result, body, sizeof result);
+      if (managed_success(&h.managed, result.generation, now)) {
+        memcpy(h.system_pmk, result.prefix, sizeof h.system_pmk);
         if (h.managed.held) {
           process_key(&h, h.system_pmk, h.managed.first, h.managed.held, &associated_at);
           managed_forget_frame(&h.managed);
         }
       }
+      wipe(&result, sizeof result);
     } else if (hd.type == PIANO_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct piano_wifi_8021x_eapol)) {
       struct piano_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
-      if (!h.generation || e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
+      if (!h.generation || e.generation != h.generation || sizeof e + e.pdu_len > body_len) {
+        wipe(msg, sizeof msg);
+        continue;
+      }
       const uint8_t *pdu = body + sizeof e;
       if (managed_akm(h.akm)) {
-        if (!memcmp(e.peer, h.aa, sizeof h.aa) && e.pdu_len >= K_DATA && pdu[1] == 3) {
-          if (!h.managed.ready) managed_hold(&h.managed, e.generation, h.akm, pdu, e.pdu_len, now);
-          else process_key(&h, h.system_pmk, pdu, e.pdu_len, &associated_at);
-        }
+        if (managed_receive(&h.managed, e.generation, h.akm, e.peer, h.aa, pdu, e.pdu_len, now) == ManagedProcess)
+          process_key(&h, h.system_pmk, pdu, 4u + be16(pdu + 2), &associated_at);
       } else {
         if (h.akm != 8 && !ps.have) {   // a PSK profile may have come after the association
           if (menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
@@ -942,7 +955,7 @@ static int run(const char *profile_path, bool once)
         }
         process_key(&h, ps.have ? ps.pmk : NULL, pdu, e.pdu_len, &associated_at);
       }
-    } else if (hd.type == PIANO_WIFI_8021X_AUTH_RX && body_len == sizeof(struct piano_wifi_8021x_auth)) {
+    } else if (hd.type == PIANO_WIFI_8021X_AUTH_RX && h.akm == 8 && body_len == sizeof(struct piano_wifi_8021x_auth)) {
       struct piano_wifi_8021x_auth a;
       memcpy(&a, body, sizeof a);
       int rc = on_auth_rx(&h, &a, sock_send, NULL);
@@ -954,6 +967,12 @@ static int run(const char *profile_path, bool once)
     } else if (hd.type == PIANO_WIFI_8021X_RESULT && body_len >= sizeof(struct piano_wifi_8021x_result)) {
       struct piano_wifi_8021x_result r;
       memcpy(&r, body, sizeof r);
+      if (r.status && h.managed.generation && r.generation == h.generation &&
+          (r.request == PIANO_WIFI_8021X_AUTHORIZE || r.request == PIANO_WIFI_8021X_KEY ||
+           r.request == PIANO_WIFI_8021X_EAPOL_TX)) {
+        send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
+        wipe(&h, sizeof h);
+      }
       if (r.status) say("request %u (seq %u): status %d, detail %u", r.request, hd.seq, r.status, r.detail);
     }
     wipe(msg, sizeof msg);

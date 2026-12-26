@@ -792,7 +792,7 @@ inline bool postAssoc(Sta &s)
   if (staPmfActive(s)) {
     r.rsnCaps = uint16_t(kRsnCapMfpCapable | kRsnCapMfpRequired);
     r.saeH2e = s.saeH2e;
-    if (s.sae.pmkidSet) r.pmkid = s.sae.pmkid;
+    if (s.saeActive && s.sae.pmkidSet) r.pmkid = s.sae.pmkid;
   }
   r.maxPowerDbm = int8_t(s.choice.powerDbm);
   // the supported channels of the spectrum-management pair: the 5 GHz sub-band the network is in, four channels of 20 MHz
@@ -1098,7 +1098,8 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
   stadetail::enter(s, kStaProfileWait, nowMs, options.profileWaitMs);
 }
 
-// The profile: the network's name (1-32 bytes), its security (0 open, 1 WPA2-PSK, 2 WPA3-SAE: the wifi-sae lane, which the
+// The profile: the network's name (1-32 bytes), its security (3/4 system EAP,
+// 0 open, 1 WPA2-PSK, 2 WPA3-SAE: the wifi-sae lane, which the
 // owner only hands in with the switch on) and, when given, the access point to prefer. The passphrase is not the kernel's
 // business at this level (the four-way handshake is user space's, piece 3, and an SAE exchange's passphrase never crosses
 // the port at all).

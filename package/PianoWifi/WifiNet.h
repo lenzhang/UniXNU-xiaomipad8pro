@@ -39,6 +39,7 @@ inline void wipe(volatile uint8_t *at, uint32_t n)
 
 constexpr uint32_t kNetHdrBytes = sizeof(piano_wifi_8021x_hdr);
 static_assert(sizeof(piano_wifi_8021x_hdr) == 8, "the header's size is part of the boundary");
+static_assert(sizeof(piano_wifi_8021x_system) == 36);
 static_assert(sizeof(piano_wifi_8021x_link) == 164, "the link message's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_eapol) == 12, "the EAPOL part's size is part of the boundary");
 static_assert(sizeof(piano_wifi_8021x_key) == 48, "the key message's size is part of the boundary");
@@ -621,6 +622,9 @@ struct ManagedPort {
     return true;
   }
   bool permitsKeys(uint32_t link) const { return active(link) && handed; }
+  bool permitsData(uint32_t link, bool authorized, bool txReady) const {
+    return permitsKeys(link) && listening && authorized && txReady;
+  }
   bool canAuthorize(uint32_t link, const NetKeys &keys, bool pmf) const {
     return permitsKeys(link) && netKeysReady(keys) && keys.gtkDone && (!pmf || keys.igtkDone);
   }
@@ -637,22 +641,29 @@ inline bool eapAddress(const uint8_t *dest, const uint8_t *expected)
   return match || pae;
 }
 
-// The caller supplies at least the Ethernet and 802.1X headers. The rest may
+// The caller supplies through the EAP header (up to 22 bytes). The rest may
 // be in other mbufs. Never let the native socket bypass the private Key lane.
 inline bool nativeEap(const uint8_t *frame, uint32_t length, const uint8_t *dest)
 {
   if (length < 18 || frame[12] != 0x88 || frame[13] != 0x8e || frame[15] > 2 ||
       !eapAddress(frame, dest)) return false;
   const unsigned body = frame[16] * 256u + frame[17];
-  return body <= length - 18 && (frame[15] != 0 || body >= 4);
+  if (body > length - 18) return false;
+  if (frame[15]) return !body;
+  if (body < 4) return false;
+  const unsigned eap = frame[20] * 256u + frame[21];
+  return eap >= 4 && eap <= body && (frame[18] != 1 || eap >= 5);
 }
 
 inline bool interfaceFrame(bool managed, bool eapReady, bool data, const uint8_t *frame,
-                           uint32_t length, const uint8_t *ap)
+                           uint32_t length, const uint8_t *ap, const uint8_t *own)
 {
   if (length < 14) return false;
-  if (managed && frame[12] == 0x88 && frame[13] == 0x8e)
-    return eapReady && nativeEap(frame, length, ap);
+  if (managed && frame[12] == 0x88 && frame[13] == 0x8e) {
+    for (unsigned i = 0; i < 6; ++i)
+      if (frame[6 + i] != own[i]) return false;
+    return eapReady && nativeEap(frame, length, ap) && (frame[15] || frame[18] == 2);
+  }
   return data;
 }
 

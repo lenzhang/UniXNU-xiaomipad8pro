@@ -10,7 +10,7 @@
  *      down on it, and the keys the handshake derives are installed and the port opened (authorized) through it.
  *
  * Native managed EAP uses en0. Only the privileged control socket carries the system PMK or Personal menu profile.
- * the kext logs lengths and states only, never an address, a frame's bytes or a key.
+ * The kext logs lengths and states only, never an address, a frame's bytes or a key.
  *
  * All multi-byte fields are little-endian (the tablet's own order). Every structure is packed and has a fixed size; a message
  * is the header and then exactly the structure its type names (EAPOL messages: the header, a small fixed part, the PDU).
@@ -29,11 +29,10 @@ extern "C" {
  * FCS. The station's frames must carry the station's own address as their source (the firmware drops others): en0 takes the
  * address PianoWifi publishes as the registry property piano-wifi-mac, and the link callback passes it again.
  *
- * Received frames: every frame of the associated access point except EAPOL (type 0x888e, which goes to the 802.1X port) is
+ * Received frames: ordinary data after authorization and native EAP during a managed association are
  * given to `packet_input` on PianoWifi's thread. It consumes a supplied mbuf even on drop. With no mbuf, the frame is
  * borrowed for a synchronous copy. A nonzero return means accepted. `finish` flushes queued input and publishes link quality.
- * Sent frames: piano_wifi_net_send_packet queues the mbuf for PianoWifi's thread. Only while the link is up (after
- * authorization): ENETDOWN otherwise.
+ * Sent frames: piano_wifi_net_send_packet queues ordinary output only after authorization.
  * Managed stations also have PianoLinkEap for native EAP alone, without carrier.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
@@ -81,7 +80,7 @@ int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int defer_kick);
  * with piano-wifi=8 (or higher); while level 8 has not reached the join the socket connects and simply hears nothing yet.
  * Each send() is one message and each recv() returns one message (datagrams; give recv a buffer of PIANO_WIFI_8021X_MSG_MAX).
  *
- * The exchange for WPA2-PSK (the four-way handshake and the group key, IEEE 802.11 section 12.7):
+ * The four-way handshake and the group key, IEEE 802.11 section 12.7:
  *   kext -> client  LINK          on connect, and again at every change: state ASSOCIATED, the generation, both addresses,
  *                                 both RSN elements (what the handshake's MIC and its checks need)
  *   kext -> client  EAPOL_RX      message 1 (and 3) of the handshake from the access point
@@ -90,6 +89,9 @@ int piano_wifi_net_send_packet(void *packet, uint64_t ticket, int defer_kick);
  *   kext -> client  RESULT        for each KEY: the firmware's completion (status 0 is success)
  *   client -> kext  AUTHORIZE     the port opens: data frames flow and en0's link comes up
  *   kext -> client  LINK          state AUTHORIZED
+ * Managed LINK uses AKM 1 or 5. Native EAP is exchanged over en0. The
+ * generation-bound SYSTEM result may arrive on either side of M1 and
+ * precedes any key install. An EAP restart always takes a new generation.
  * Open networks need none of it: the kext authorizes by itself and the client only sees LINK messages.
  * Every request names the generation of the LINK message it answers; a request of an older association is refused (ESTALE),
  * so a slow client can never install a key into the next association.
@@ -199,15 +201,16 @@ static inline int piano_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64_
   return authorized_ms != 0 && now_ms < authorized_ms + PIANO_WIFI_POST_JOIN_DISCONNECT_GRACE_MS;
 }
 
-/* What the client needs of the association. ap_rsn / own_rsn are whole elements (identifier 48, length, body) as the access
- * point's beacon or probe response carried its own and as the association request carried ours. For SAE H2E the
- * RSNE is followed by the complete RSNXE within each array. Open networks use zero bytes.
- * Ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK, AKM 8 SAE). */
+/* Primary system result for this LINK only. Never sent on en0. */
 struct piano_wifi_8021x_system {
   uint32_t generation;
   uint8_t prefix[32];
 } __attribute__((packed));
 
+/* What the client needs of the association. ap_rsn / own_rsn are whole elements (identifier 48, length, body) as the access
+ * point's beacon or probe response carried its own and as the association request carried ours. For SAE H2E the
+ * RSNE is followed by the complete RSNXE within each array. Open networks use zero bytes.
+ * Ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 1/5 EAP, 2/6 PSK, 8 SAE). */
 struct piano_wifi_8021x_link {
   uint32_t version;        /* PIANO_WIFI_8021X_VERSION */
   uint32_t state;          /* PIANO_WIFI_8021X_STATE_* */
@@ -216,7 +219,7 @@ struct piano_wifi_8021x_link {
   uint8_t bssid[6];        /* the access point's (the authenticator's AA) */
   uint16_t aid;
   uint16_t freq;           /* MHz */
-  uint8_t security;        /* 0 open, 1 WPA2-PSK, 2 WPA3-SAE (the join profile's) */
+  uint8_t security;        /* PianoWifiSec* requested by the join profile */
   uint8_t pairwise;        /* the pairwise cipher's suite type */
   uint8_t group;           /* the group cipher's suite type */
   uint8_t akm;             /* the key management suite type */

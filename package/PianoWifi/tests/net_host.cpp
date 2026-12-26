@@ -77,6 +77,8 @@ static void managedReceipts()
   CHECK(port.canAuthorize(71, keys, false) && !port.canAuthorize(71, keys, true));
   complete(true, 4, true);
   CHECK(port.canAuthorize(71, keys, true) && !port.canAuthorize(72, keys, true));
+  CHECK(!port.permitsData(71, false, true) && !port.permitsData(71, true, false));
+  CHECK(port.permitsData(71, true, true) && !port.permitsData(72, true, true));
   // A roam or reauthentication can retain the SET20 serial. It loses the receipt.
   port.begin(72, 12);
   port.listening = true;
@@ -93,11 +95,12 @@ static void managedReceipts()
   CHECK(port.accept(73, owner) && port.deliver(73));
   port.cancel(6); // loss of interface or sleep
   CHECK(!port.canAuthorize(73, keys, false) && !port.permitsKeys(73));
+  CHECK(!port.permitsData(73, true, true));
 
-  uint8_t request[22] = {};
+  uint8_t request[23] = {};
   std::memcpy(request, kOwn, 6);
   request[12] = 0x88; request[13] = 0x8e;
-  request[14] = 2; request[17] = 4; request[18] = 1; request[21] = 4;
+  request[14] = 2; request[17] = 5; request[18] = 1; request[21] = 5; request[22] = 1;
   CHECK(nativeEap(request, sizeof request, kOwn) && !nativeEap(request, sizeof request, kAp));
   CHECK(!nativeEap(request, 21, kOwn));
   EarlyRequest early;
@@ -111,17 +114,22 @@ static void managedReceipts()
   CHECK(!early.ready(72, true) && !early.size && !early.bytes[19]);
 
   std::memcpy(request, kAp, 6);
-  CHECK(!interfaceFrame(true, false, false, request, sizeof request, kAp));
-  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp));
+  request[18] = 2;
+  CHECK(!interfaceFrame(true, true, false, request, sizeof request, kAp, kOwn));
+  std::memcpy(request + 6, kOwn, 6);
+  CHECK(!interfaceFrame(true, false, false, request, sizeof request, kAp, kOwn));
+  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp, kOwn));
   request[15] = 1;
-  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp));
+  CHECK(!interfaceFrame(true, true, false, request, sizeof request, kAp, kOwn));
+  request[17] = 0;
+  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp, kOwn));
   request[15] = 3;
-  CHECK(!interfaceFrame(true, true, true, request, sizeof request, kAp));
+  CHECK(!interfaceFrame(true, true, true, request, sizeof request, kAp, kOwn));
   request[12] = 8; request[13] = 0;
-  CHECK(!interfaceFrame(true, true, false, request, sizeof request, kAp));
-  CHECK(interfaceFrame(true, true, true, request, sizeof request, kAp));
-  CHECK(!interfaceFrame(false, false, false, request, sizeof request, kAp));
-  CHECK(interfaceFrame(false, false, true, request, sizeof request, kAp));
+  CHECK(!interfaceFrame(true, true, false, request, sizeof request, kAp, kOwn));
+  CHECK(interfaceFrame(true, true, true, request, sizeof request, kAp, kOwn));
+  CHECK(!interfaceFrame(false, false, false, request, sizeof request, kAp, kOwn));
+  CHECK(interfaceFrame(false, false, true, request, sizeof request, kAp, kOwn));
 }
 
 int main()

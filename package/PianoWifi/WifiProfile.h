@@ -33,7 +33,7 @@ struct piano_wifi_profile {
   uint32_t magic, version, flags;
   uint8_t security;       // PianoWifiSec*
   uint8_t ssid_len;       // 1..32
-  uint8_t psk_len;        // 0 for an open network; 8..63 for a passphrase, 64 for a key in hex
+  uint8_t psk_len;        // 0 for open or managed networks; 8..63 for a passphrase, 64 for a key in hex
   uint8_t reserved;
   uint8_t ssid[32];
   uint8_t bssid[6];       // with PianoWifiProfileBssid: the access point to prefer

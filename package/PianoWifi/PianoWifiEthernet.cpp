@@ -398,8 +398,8 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
   // A link's up after the ring was cleared (netLinkSnapshot, which frees the slots without a completions turn) must
   // restart a pull the family may still hold stopped; an idle family only runs an outputStart that finds nothing.
   if (up != PianoLinkDown && gTxPull.active() && self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
-  note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
-  self->counters(now ? "at the link's up" : "at the link's down");
+  note("the link is %s", now ? "authorized" : up == PianoLinkEap ? "EAP only" : "down");
+  self->counters(now ? "at the link's up" : up == PianoLinkEap ? "at EAP start" : "at the link's down");
 }
 
 // Family enable can set RUNNING while the station is still waiting for its

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Origin: Piano managed join. Native handoff reference and licence in UPSTREAM.
 #pragma once
 #include <stdbool.h>
@@ -46,17 +46,23 @@ static inline bool managed_success(struct managed_join *j, uint32_t generation, 
   return true;
 }
 
-static inline bool managed_hold(struct managed_join *j, uint32_t generation, uint8_t suite,
-                                const uint8_t *pdu, size_t size, uint64_t now)
+enum managed_action { ManagedDrop, ManagedHeld, ManagedProcess };
+
+// The private port also tags every PDU with the sender. Do not let
+// retransmissions, a stale peer or an unrelated Personal LINK consume a slot.
+static inline enum managed_action managed_receive(struct managed_join *j, uint32_t generation, uint8_t suite,
+                                                   const uint8_t peer[6], const uint8_t expected[6],
+                                                   const uint8_t *pdu, size_t size, uint64_t now)
 {
-  if (!managed_akm(suite) || !generation || j->generation != generation || j->ready ||
-      j->held || managed_expired(j, now) || size < 99 || size > sizeof j->first) return false;
-  // Only an RSN pairwise M1 with the agreed descriptor. Exclude Ethernet padding.
+  if (!managed_akm(suite) || !generation || j->generation != generation || managed_expired(j, now) ||
+      memcmp(peer, expected, 6) || size < 99 || size > sizeof j->first || pdu[1] != 3) return ManagedDrop;
   const unsigned bytes = 4 + ((unsigned)pdu[2] << 8) + pdu[3];
-  if (bytes < 99 || bytes > size || pdu[1] != 3 || pdu[4] != 2 ||
-      ((pdu[5] << 8 | pdu[6]) & 0x1fff) != (suite == 5 ? 0x8b : 0x8a) ||
-      99u + (pdu[97] << 8 | pdu[98]) > bytes) return false;
+  if (bytes < 99 || bytes > size || 99u + (pdu[97] << 8 | pdu[98]) > bytes) return ManagedDrop;
+  if (j->ready) return ManagedProcess;
+  // Only an RSN pairwise M1 with the negotiated descriptor can wait.
+  if (j->held || pdu[4] != 2 ||
+      ((pdu[5] << 8 | pdu[6]) & 0x1fff) != (suite == 5 ? 0x8b : 0x8a)) return ManagedDrop;
   memcpy(j->first, pdu, bytes);
   j->held = (uint16_t)bytes;
-  return true;
+  return ManagedHeld;
 }

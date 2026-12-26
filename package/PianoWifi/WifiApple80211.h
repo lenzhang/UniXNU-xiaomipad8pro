@@ -354,7 +354,8 @@ inline const char *authUpperName(uint32_t upper)
 //   (WifiSta.h securityFits) — the rule FT_PSK has always had on the WPA2-PSK profile;
 // - the WPA2-PSK profile for WPA_PSK, WPA2_PSK, FT_PSK and SHA256_PSK (with the lane on, a SHA256_PSK network is joined by the
 //   PSK-SHA256 key management it asks for);
-// - a refusal for every other value: 8021X and its SHA-256, SHA-384 and fast-transition forms are enterprise (handled separately for keyless SET20), WPA and WPA2 alone are their enterprise selectors, and LEAP, WPS and WAPI are not spoken here.
+// - a refusal for every other keyed request. Keyless WPA2 and SHA256_8021X
+//   select the managed profile in parseAssociate.
 enum : uint32_t { kAuthPathRefused = 0, kAuthPathWpa2Psk = 1, kAuthPathSae = 2 };
 constexpr uint32_t authPath27(uint32_t upper)
 {
@@ -1773,9 +1774,10 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType:
-    w[0] = 1; w[1] = 1; w[2] = s.association.authType == PianoWifiSecEnterprise ? uint32_t(kAuthUpperWpa2)
+    w[0] = 1; w[1] = 1; w[3] = 0;
+    w[2] = s.association.authType == PianoWifiSecEnterprise ? uint32_t(kAuthUpperWpa2)
         : s.association.authType == PianoWifiSecEnterprise256 ? uint32_t(kAuthUpperSha2568021x)
-        : s.association.authType == 2 ? 0x10u : 0u; w[3] = 0;
+        : s.association.authType == 2 ? 0x10u : 0u;
     a.error = copyOut(rq, io, w, 16, a);
     return a;
   case kRsnIe:
