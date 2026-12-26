@@ -707,7 +707,7 @@ void packets()
         Pass p{.width = 64, .height = 32, .samples = 4};
         p.colors[0] = Attachment{.format = color_format(c.metal), .load = LoadAction::Clear,
             .store = StoreAction::MultisampleResolve, .resolve = surface(1, 64 * c.bytes, 32, base)};
-        const auto stream = build(p, {});
+        const auto stream = built(p, {});
         check(!stream.words.empty(), name + " has a GMEM path");
         std::span<const uint32_t> words(stream.words);
         std::map<uint32_t, uint32_t> regs;
