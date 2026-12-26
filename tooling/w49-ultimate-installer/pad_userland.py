@@ -72,6 +72,8 @@ def sum_file(path):
 
 
 def safe_path(value):
+    # The one directory with a space: the system looks for input methods there (stage.py INPUT_METHOD).
+    value = re.sub(r"^(files/pad-install)?/Library/Input Methods/PianoTouchKeyboard\.app/", "/PianoTouchKeyboard.app/", value)
     return re.fullmatch(r"[A-Za-z0-9._+@/-]+", value) and not (
         {".", ".."}.intersection(value.split("/")) or "//" in value or value.endswith("/")
     )

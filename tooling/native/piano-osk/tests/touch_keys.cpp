@@ -28,7 +28,7 @@ static void testLayout() {
     }
     for (unsigned sum : quarters) assert(sum == kTouchRowQuarters);
 
-    const float screens[][2] = {{1696, 1200}, {1200, 1696}, {3392, 2400}, {2400, 3392}, {1132, 800}, {800, 1132}};
+    const float screens[][2] = {{1600, 1068}, {1068, 1600}, {3200, 2136}, {2136, 3200}, {1066, 712}, {712, 1066}};
     for (const auto &screen : screens) {
         const float w = screen[0], h = touch_height(w, screen[1]);
         assert(h > 0 && h <= screen[1] * 0.4f);

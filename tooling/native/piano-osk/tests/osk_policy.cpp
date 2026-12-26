@@ -1,107 +1,137 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for the choice of the on-screen keyboard and HID keyboard classification.
+// Host tests for which on-screen keyboard there is, and for when the touch keyboard is up. From onepluspad-2pro-macos 99d7077f,
+// userland/osk/tests/osk_policy.cpp (../NOTICE).
 #include "../OskPolicy.h"
+#include "../TouchFocus.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
 
 static void testDeviceClassification() {
-    // Non-keyboard HID devices and boundary usages are ignored.
-    assert(!erhai_osk_is_external_keyboard(false, 0x046d, 0xc52b, "USB", 1u, 2u));
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 0u, 0u));
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 0u, 6u));
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 1u, 0u));
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 1u, 7u));   // Keypad (not Keyboard)
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 2u, 6u));   // Non-Generic-Desktop page
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 6u, 1u));   // Swapped page/usage
-
-    // The tablet's own HID services (cover, buttons, USB debug HID, touch screen, stylus) publish Built-In.
-    assert(!erhai_osk_is_external_keyboard(true, 0x22d9, 0x3869, "Serial", 1u, 6u));
-    assert(!erhai_osk_is_external_keyboard(true, 0x1af4, 0x5055, "USB", 1u, 6u));
-    assert(!erhai_osk_is_external_keyboard(true, 0x1234, 0x5678, "SPI", 1u, 6u));
-    // Pogo cover over Serial is excluded even without Built-In.
-    assert(!erhai_osk_is_external_keyboard(false, 0x22d9, 0x3869, "Serial", 1u, 6u));
-    // Built-In wins over transport and vendor.
-    assert(!erhai_osk_is_external_keyboard(true, 0x05ac, 0x029c, "Bluetooth", 1u, 6u));
-    // Software/virtual keyboards never suppress OSK.
-    assert(!erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "Virtual", 1u, 6u));
-
-    // Non-keyboard PrimaryUsage values (e.g. BLE styluses, mice, pointers, gamepads,
-    // consumer remotes, and digitizers) are rejected by the primary-usage gate.
-    assert(!erhai_osk_is_external_keyboard(false, 0x22d9, 0x386a, "Bluetooth Low Energy", 1u, 2u));  // OnePlus Pencil Pro
-    assert(!erhai_osk_is_external_keyboard(false, 0x046d, 0xb034, "Bluetooth Low Energy", 1u, 2u));  // BLE Mouse
-    assert(!erhai_osk_is_external_keyboard(false, 0x046d, 0xb034, "Bluetooth Low Energy", 1u, 1u));  // Pointer
-    assert(!erhai_osk_is_external_keyboard(false, 0x054c, 0x0ce6, "Bluetooth", 1u, 5u));             // Gamepad
-    assert(!erhai_osk_is_external_keyboard(false, 0x0000, 0x0000, "Bluetooth Low Energy", 12u, 1u)); // Consumer Control
-    assert(!erhai_osk_is_external_keyboard(false, 0x056a, 0x037a, "USB", 13u, 2u));                  // Digitizer / Pen
-
-    // Real external USB and Bluetooth keyboards with primary usage (1, 6) count, whatever their vendor.
-    assert(erhai_osk_is_external_keyboard(false, 0x05ac, 0x024f, "USB", 1u, 6u));
-    assert(erhai_osk_is_external_keyboard(false, 0x3434, 0x0404, "Bluetooth Low Energy", 1u, 6u));   // BLE keyboard
-    assert(erhai_osk_is_external_keyboard(false, 0x046d, 0xb35b, "BluetoothLowEnergy", 1u, 6u));
-    assert(erhai_osk_is_external_keyboard(false, 0x1af4, 0x0001, "USB", 1u, 6u));
-    assert(erhai_osk_is_external_keyboard(false, 0x05ac, 0x029c, "Bluetooth", 1u, 6u));
-    // Detached cover over Bluetooth counts when PrimaryUsage is (1, 6).
-    assert(erhai_osk_is_external_keyboard(false, 0x22d9, 0x3869, "Bluetooth", 1u, 6u));
-    assert(erhai_osk_is_external_keyboard(false, 0x22d9, 0x3869, "BluetoothLowEnergy", 1u, 6u));
+    // The tablet's own services: the cover's keyboard, the buttons, the USB debug keyboard, the touch keyboard.
+    for (const char *transport : {"I2C", "SPMI", "USB", "Virtual", ""}) assert(!osk_is_external_keyboard(true, transport, 1, 6));
+    assert(!osk_is_external_keyboard(false, "Virtual", 1, 6));
+    // Composite devices with a keyboard collection beside their own usage.
+    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", 13, 2));  // stylus
+    assert(!osk_is_external_keyboard(false, "USB", 1, 2));                    // mouse
+    assert(!osk_is_external_keyboard(false, "Bluetooth", 1, 5));              // gamepad
+    assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", 12, 1));  // remote
+    for (const char *transport : {"USB", "Bluetooth", "BluetoothLowEnergy", ""}) assert(osk_is_external_keyboard(false, transport, 1, 6));
+    assert(osk_is_external_keyboard(false, nullptr, 1, 6));
 }
+
+constexpr OskTouch kStates[] = {OSK_TOUCH_ABSENT, OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_STOPPING, OSK_TOUCH_FAILED};
 
 static void testRules() {
     // Every row of the rules, with each of the facts a row does not look at both ways.
     for (unsigned bits = 0; bits < 8; ++bits) {
-        for (const auto touchKeyboard : {ERHAI_TOUCH_ABSENT, ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
+        for (const OskTouch touch : kStates) {
             const bool switchControl = bits & 1, keyboard = bits & 2, loginOrLocked = bits & 4;
-            ErhaiOskTarget want;
-            if (switchControl) want = {ERHAI_OSK_LEAVE, ERHAI_OSK_LEAVE};
-            else if (keyboard) want = {ERHAI_OSK_OFF, ERHAI_OSK_OFF};
-            else if (loginOrLocked) want = {ERHAI_OSK_LEAVE, ERHAI_OSK_ON};
-            else if (touchKeyboard == ERHAI_TOUCH_FAILED) want = {ERHAI_OSK_ON, ERHAI_OSK_ON};
-            else want = {ERHAI_OSK_ON, ERHAI_OSK_OFF};
-            const ErhaiOskTarget target = erhai_osk_target({switchControl, keyboard, loginOrLocked, touchKeyboard});
+            OskTarget want;
+            if (switchControl) want = {OSK_LEAVE, OSK_LEAVE};
+            else if (keyboard) want = {OSK_OFF, OSK_OFF};
+            else if (loginOrLocked) want = {OSK_LEAVE, OSK_ON};
+            else if (touch == OSK_TOUCH_FAILED) want = {OSK_ON, OSK_ON};
+            else want = {OSK_ON, OSK_OFF};
+            const OskTarget target = osk_target({switchControl, keyboard, loginOrLocked, touch});
             assert(target.touch == want.touch && target.system == want.system);
         }
     }
 }
 
-// The daemon starts the touch keyboard once, and only where it is wanted: after a failure the system does.
-static void testStart() {
-    ErhaiTouchKeyboard touch = ERHAI_TOUCH_ABSENT;
-    assert(!erhai_osk_starts_touch(&touch, false) && touch == ERHAI_TOUCH_ABSENT);
-    assert(erhai_osk_starts_touch(&touch, true) && touch == ERHAI_TOUCH_STARTING);
-    for (const auto state : {ERHAI_TOUCH_STARTING, ERHAI_TOUCH_THERE, ERHAI_TOUCH_FAILED}) {
-        touch = state;
-        assert(!erhai_osk_starts_touch(&touch, true) && touch == state);
+static void testTouchLife() {
+    // At the login window and on the lock screen it is left as it is.
+    for (const OskTouch state : kStates) {
+        OskTouch touch = state;
+        assert(osk_touch_step(&touch, OSK_LEAVE) == OSK_NO_STEP && touch == state);
     }
+    // It is started once; after a failure the system's keyboard is there.
+    OskTouch touch = OSK_TOUCH_ABSENT;
+    assert(osk_touch_step(&touch, OSK_ON) == OSK_START && touch == OSK_TOUCH_STARTING);
+    for (const OskTouch state : {OSK_TOUCH_STARTING, OSK_TOUCH_THERE, OSK_TOUCH_STOPPING, OSK_TOUCH_FAILED}) {
+        touch = state;
+        assert(osk_touch_step(&touch, OSK_ON) == OSK_NO_STEP && touch == state);
+    }
+    // Beside a physical keyboard it ends, and is over with its process, not with its device.
+    touch = OSK_TOUCH_THERE;
+    assert(osk_touch_step(&touch, OSK_OFF) == OSK_STOP && touch == OSK_TOUCH_STOPPING);
+    osk_touch_gone(&touch);
+    assert(touch == OSK_TOUCH_STOPPING && osk_touch_step(&touch, OSK_ON) == OSK_NO_STEP);
+    osk_touch_exited(&touch);
+    assert(touch == OSK_TOUCH_ABSENT && osk_touch_step(&touch, OSK_ON) == OSK_START);
+    // A keyboard that comes while it starts waits for its device.
+    assert(osk_touch_step(&touch, OSK_OFF) == OSK_NO_STEP && touch == OSK_TOUCH_STARTING);
+    // One that ends before its device, or dies.
+    osk_touch_exited(&touch);
+    assert(touch == OSK_TOUCH_FAILED);
+    touch = OSK_TOUCH_THERE;
+    osk_touch_gone(&touch);
+    assert(touch == OSK_TOUCH_FAILED);
+    // A physical keyboard's visit gives it another chance.
+    assert(osk_touch_step(&touch, OSK_OFF) == OSK_NO_STEP && touch == OSK_TOUCH_ABSENT);
 }
 
 // The system's keyboard through SEQUENCE: what is wanted, whether the keyboard is on, whether it has to be switched.
-struct Step {
-    ErhaiOskState wanted;
-    bool enabled, switches;
-};
-
 static void testSystemKeyboard() {
-    const Step sequence[] = {
-        {ERHAI_OSK_OFF, true, true},      // at startup with a keyboard attached, still on from the last session
-        {ERHAI_OSK_OFF, true, false},     // the user opened it
-        {ERHAI_OSK_OFF, false, false},    // and closed it
-        {ERHAI_OSK_ON, false, true},      // the only way to type
-        {ERHAI_OSK_ON, true, false},
-        {ERHAI_OSK_ON, false, true},      // the user closed it: it comes back
-        {ERHAI_OSK_OFF, true, true},      // the touch keyboard or a real one is there
-        {ERHAI_OSK_LEAVE, false, false},  // Switch Control is on
-        {ERHAI_OSK_LEAVE, true, false},
-        {ERHAI_OSK_ON, false, true},
+    const struct { OskState wanted; bool enabled, switches; } sequence[] = {
+        {OSK_OFF, true, true},      // at startup with a keyboard attached, still on from the last session
+        {OSK_OFF, true, false},     // the user opened it
+        {OSK_OFF, false, false},    // and closed it
+        {OSK_ON, false, true},      // the only way to type
+        {OSK_ON, true, false},
+        {OSK_ON, false, true},      // the user closed it: it comes back
+        {OSK_OFF, true, true},      // the touch keyboard or a real one is there
+        {OSK_LEAVE, false, false},  // Switch Control is on
+        {OSK_LEAVE, true, false},
+        {OSK_ON, false, true},
     };
-    ErhaiOskState last = ERHAI_OSK_LEAVE;
-    for (const Step &step : sequence) assert(erhai_osk_switches(&last, step.wanted, step.enabled) == step.switches);
+    OskState last = OSK_LEAVE;
+    for (const auto &step : sequence) assert(osk_switches(&last, step.wanted, step.enabled) == step.switches);
+}
+
+static void testFocus() {
+    int note = 0, search = 0, finder = 0;
+    TouchFocus f = {};
+    assert(!touch_is_up(&f));
+    const auto enter = [&](int *client, bool noField, bool floating) {
+        touch_enter(&f, client);
+        assert(touch_learn(&f, client, touch_takes_text(noField, floating)));
+    };
+    enter(&note, false, false);
+    assert(touch_is_up(&f));  // a text field
+    assert(touch_leave(&f, &note) && !touch_is_up(&f));
+    enter(&note, true, false);
+    assert(!touch_is_up(&f));  // a window without a field
+    enter(&finder, false, true);
+    assert(!touch_is_up(&f));  // the Finder's icons
+
+    // From one field to the next: the second enters before the first leaves, and what the first says of itself comes too late.
+    enter(&note, false, false);
+    touch_enter(&f, &search);
+    assert(!touch_learn(&f, &note, false) && !touch_leave(&f, &note) && touch_learn(&f, &search, true) && touch_is_up(&f));
+
+    // Sent away by its key, it stays away until the focus changes; so does one raised by the menu bar stay up.
+    f.choice = TOUCH_LOWER;
+    assert(!touch_is_up(&f));
+    enter(&note, false, false);
+    assert(touch_is_up(&f));
+    enter(&finder, false, true);
+    f.choice = TOUCH_RAISE;
+    assert(touch_is_up(&f));
+
+    // Never on the lock screen; after it as before.
+    f.locked = true;
+    assert(!touch_is_up(&f));
+    f.locked = false;
+    assert(touch_is_up(&f));
 }
 
 int main() {
     testDeviceClassification();
     testRules();
-    testStart();
+    testTouchLife();
     testSystemKeyboard();
+    testFocus();
     std::puts("osk policy PASS");
     return 0;
 }

@@ -559,42 +559,59 @@ mode = "0755"
 
 [[unit]]
 name = "piano-osk"
-about = "touch-only login and the cover-aware on-screen keyboard (docs/attended-desktop.md \"Login and the cover-aware on-screen keyboard\"; owner 2026-12-03: no physical keyboard -> the soft keyboard opens by itself, or a touch button): piano-osk-setup provisions stock macOS's Accessibility Keyboard for the user (com.apple.universalaccess virtualKeyboardOnOff=1, dwell off — the login-window session copies these prefs, so PianoTouch types at the Login Window and Lock Screen) and attempts the login-window feature store through piano-osk-watch --loginwindow (UANVRAM in UniversalAccessCore, degrading to a status line), the bundled Aqua agent provisions on its first keyboard observation and shows/hides the panel on physical-keyboard edges (the separate LoginWindow instance, root, runs the same watcher at the cold-boot login window: the only working OSK path there, FIXLIST 63) — PianoKeyboard's piano-keyboard-attached property changes and IOHIDDevice (GenericDesktop/Keyboard primary usage) first-match/terminated notifications, no polling (detach -> show, attach -> hide, boot detached -> show; our own stand-in HID devices excluded by product name) — and carries the floating keyboard button (com.unixnu.piano oskFloatingButton, default on: an assistive-tech-high, never-key translucent pill at the screen's bottom-right; a tap opens the OSK (also with a keyboard attached), a tap on an open panel does nothing; with no physical keyboard a closed panel is re-asserted within ~1 s and the dot cannot be closed; a keyboard edge collapses the panel to the dot, where a long press offers a 132x44 pt close target; the last keyboard leaving brings the panel back expanded when a text field is focused (Accessibility API; unknown = expanded), else the dot; our own virtual HID devices (vendor 0x1AF4, products 0x5042/0x5054/0x504b/0x5055) never count; signed ad hoc with com.apple.private.SkyLight.accessibility.ui so it stays visible over the login window's secure input, the piano-mic-probe trust-cache pattern); the owner's defaults write com.unixnu.piano oskAutoToggle -bool false silences the auto show/hide (the button still works)"
+about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard, an input method of the palette kind, rises when a text field takes the focus and types as a HID keyboard; at the login window and on the lock screen it is the system's Accessibility Keyboard. piano-osk, a task of PianoHelper in both sessions, decides which"
 default_on = true
 
 [[unit.file]]
 build = "script"
 command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
-output = "out/piano-osk/piano-osk-watch"
-inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/piano-osk-watch.m",
-          "tooling/native/piano-osk/OskPolicy.h", "tooling/native/piano-osk/piano-osk-watch.entitlements"]
-dest = "/usr/local/libexec/piano-osk-watch"
+output = "out/piano-osk/piano-osk"
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+          "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
+dest = "/usr/local/libexec/piano-osk"
 mode = "0755"
 
 [[unit.file]]
-source = "tooling/native/piano-osk/piano-osk-pinyin.c"
-build = "cc"
-arch = "arm64"
-frameworks = ["Carbon"]
-dest = "/usr/local/libexec/piano-osk-pinyin"
+build = "script"
+command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
+output = "out/piano-osk/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard"
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+          "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
+dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard"
 mode = "0755"
+staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard"
 
 [[unit.file]]
-source = "tooling/native/piano-osk/piano-osk-setup.sh"
+build = "script"
+command = ["bash", "tooling/native/piano-osk/build.sh", "out/piano-osk"]
+output = "out/piano-osk/PianoTouchKeyboard.app/Contents/_CodeSignature/CodeResources"
+inputs = ["tooling/native/piano-osk/build.sh", "tooling/native/piano-osk/*.m", "tooling/native/piano-osk/*.h",
+          "tooling/native/piano-osk/Info.plist", "tooling/native/piano-osk/*.lproj/InfoPlist.strings"]
+dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/_CodeSignature/CodeResources"
+mode = "0644"
+staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/_CodeSignature/CodeResources"
+trust = false
+
+[[unit.file]]
+source = "tooling/native/piano-osk/Info.plist"
 build = "copy"
-dest = "/usr/local/libexec/piano-osk-setup"
-mode = "0755"
-
-[[unit]]
-name = "piano-osk-first-boot"
-about = "Attempt the login-window Accessibility Keyboard feature once as root. Record verified success or an unavailable feature. The Aqua watcher uses the first cover decision to provision user preferences."
-default_on = true
+dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Info.plist"
+staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/Info.plist"
+mode = "0644"
 
 [[unit.file]]
-source = "tooling/native/piano-osk/piano-osk-first-boot.sh"
+source = "tooling/native/piano-osk/en.lproj/InfoPlist.strings"
 build = "copy"
-dest = "/usr/local/libexec/piano-osk-first-boot"
-mode = "0755"
+dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Resources/en.lproj/InfoPlist.strings"
+staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/Resources/en.lproj/InfoPlist.strings"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/native/piano-osk/zh-Hans.lproj/InfoPlist.strings"
+build = "copy"
+dest = "/Library/Input Methods/PianoTouchKeyboard.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
+staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"
+mode = "0644"
 
 [[unit]]
 name = "piano-wifi-supplicant"

@@ -1,0 +1,523 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// piano-osk.m against stand-ins for everything it can change or ask: the preferences, Universal Access, the input sources, the
+// applications, the I/O Registry, the login session. The names are replaced before the program is compiled, so nothing here can
+// reach this Mac's own. Only the stand-in application's process is real (/bin/sleep): its exit is what the program waits for.
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <Foundation/Foundation.h>
+#include <IOKit/IOKitLib.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/hid/IOHIDKeys.h>
+#include <IOKit/hid/IOHIDUsageTables.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <os/log.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+
+#define TOUCH_KEYBOARD_ID "com.unixnu.inputmethod.touchkeyboard"
+#define TOUCH_KEYBOARD_PRODUCT "PianoTouchKeyboard"
+#define TOUCH_KEYBOARD_APP "/Library/Input Methods/PianoTouchKeyboard.app"
+#define UA "com.apple.universalaccess|"
+#define OWN "com.unixnu.piano|"
+#define PINYIN "com.apple.inputmethod.SCIM"
+#undef assert
+#define assert(e) ((e) ? (void)0 : (fprintf(stderr, "osk_daemon_host.m:%d: %s\n", __LINE__, #e), exit(1)))
+
+static struct {
+    __unsafe_unretained NSString *name;
+    uid_t uid;
+    bool locked, switchControl, cover, launches, dies;
+    int opened, terminated, panelCalls;
+} world;
+static NSMutableDictionary<NSString *, id> *prefs;
+static NSMutableArray<NSString *> *writes;
+static NSMutableDictionary<NSNumber *, NSDictionary *> *devices;  // the HID devices in the registry
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *sources;
+static NSMutableArray<dispatch_block_t> *later;
+static NSMutableArray<NSNumber *> *iterator;
+static const io_service_t kCover = 1;
+
+#pragma mark Preferences and Universal Access
+
+static NSString *at(CFStringRef key, CFStringRef domain) { return [NSString stringWithFormat:@"%@|%@", domain, key]; }
+static CFPropertyListRef copyValue(CFStringRef key, CFStringRef domain) { return CFBridgingRetain(prefs[at(key, domain)]); }
+static Boolean boolValue(CFStringRef key, CFStringRef domain, Boolean *valid) {
+    if (valid) *valid = prefs[at(key, domain)] != nil;
+    return [prefs[at(key, domain)] boolValue];
+}
+static void setValue(CFStringRef key, CFPropertyListRef value, CFStringRef domain) {
+    prefs[at(key, domain)] = (__bridge id)value;
+    [writes addObject:at(key, domain)];
+}
+static Boolean synchronize(CFStringRef domain) { (void)domain; return true; }
+
+static Boolean uaIsEnabled(void) { return [prefs[@UA "virtualKeyboardOnOff"] boolValue]; }
+static Boolean uaSwitchControl(void) { return world.switchControl; }
+// What Apple's function does with its arguments (W-243; the sister port's 486cc9b0).
+static void uaSetEnabled(Boolean enabled, Boolean dwell, Boolean assistiveControl, Boolean dwellToo) {
+    assert(assistiveControl && dwellToo);
+    ++world.panelCalls;
+    setValue(CFSTR("virtualKeyboardOnOff"), enabled ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
+    const bool change = [prefs[@UA "dwellEnabled"] boolValue] != dwell;
+    if (change) setValue(CFSTR("dwellEnabled"), dwell ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.universalaccess"));
+}
+static void *openLibrary(const char *path, int mode) { (void)path, (void)mode; return &world; }
+static void *symbol(void *library, const char *name) {
+    assert(library == &world);
+    if (!strcmp(name, "UAVirtualKeyboardIsEnabled")) return (void *)uaIsEnabled;
+    if (!strcmp(name, "UAVirtualKeyboardSetEnabled")) return (void *)uaSetEnabled;
+    assert(!strcmp(name, "UASwitchControlIsEnabled"));
+    return (void *)uaSwitchControl;
+}
+
+#pragma mark Input sources
+
+static CFArrayRef sourceList(CFDictionaryRef filter, Boolean all) {
+    assert(all);
+    NSDictionary *want = (__bridge NSDictionary *)filter;
+    NSString *identifier = want[(__bridge id)kTISPropertyBundleID] ?: want[(__bridge id)kTISPropertyInputSourceID];
+    return CFBridgingRetain(sources[identifier] ? @[sources[identifier]] : @[]);
+}
+static void *sourceProperty(TISInputSourceRef source, CFStringRef key) {
+    NSDictionary *s = (__bridge NSDictionary *)(void *)source;
+    return (void *)([s[(__bridge id)key] boolValue] ? kCFBooleanTrue : kCFBooleanFalse);
+}
+static OSStatus setSource(TISInputSourceRef source, CFStringRef key, bool on) {
+    NSMutableDictionary *s = (__bridge NSMutableDictionary *)(void *)source;
+    s[(__bridge id)key] = @(on);
+    [writes addObject:[NSString stringWithFormat:@"input source %@", s[@"id"]]];
+    return noErr;
+}
+static OSStatus enableSourceOnly(TISInputSourceRef s) { return setSource(s, kTISPropertyInputSourceIsEnabled, true); }
+OSStatus enableSourceWithOptions(TISInputSourceRef s, uint32_t options);
+OSStatus enableSourceWithOptions(TISInputSourceRef s, uint32_t options) {
+    assert(options == 2);
+    return enableSourceOnly(s);
+}
+static OSStatus selectSource(TISInputSourceRef s) {
+    assert(sourceProperty(s, kTISPropertyInputSourceIsEnabled) == kCFBooleanTrue);
+    return setSource(s, kTISPropertyInputSourceIsSelected, true);
+}
+static OSStatus deselectSource(TISInputSourceRef s) { return setSource(s, kTISPropertyInputSourceIsSelected, false); }
+static void addSource(NSString *identifier) { sources[identifier] = [@{@"id": identifier} mutableCopy]; }
+static OSStatus registerSource(CFURLRef url) {
+    assert([((__bridge NSURL *)url).path isEqual:@TOUCH_KEYBOARD_APP]);
+    addSource(@TOUCH_KEYBOARD_ID);
+    return noErr;
+}
+static bool selected(void) { return [sources[@TOUCH_KEYBOARD_ID][(__bridge id)kTISPropertyInputSourceIsSelected] boolValue]; }
+
+#pragma mark The registry
+
+static id property(io_registry_entry_t entry, CFStringRef key) {
+    if (entry != kCover) return devices[@(entry)][(__bridge id)key];
+    return [(__bridge NSString *)key isEqual:@"piano-keyboard-attached"] ? @(world.cover) : nil;
+}
+static CFTypeRef createProperty(io_registry_entry_t entry, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
+    (void)a, (void)o;
+    return CFBridgingRetain(property(entry, key));
+}
+static CFTypeRef searchProperty(io_registry_entry_t entry, const io_name_t plane, CFStringRef key, CFAllocatorRef a, IOOptionBits o) {
+    (void)plane;
+    return createProperty(entry, key, a, o);
+}
+static kern_return_t entryID(io_registry_entry_t entry, uint64_t *identifier) { *identifier = entry; return KERN_SUCCESS; }
+static kern_return_t className(io_object_t entry, io_name_t name) { (void)entry; strlcpy(name, "IOHIDDevice", sizeof(io_name_t)); return KERN_SUCCESS; }
+static kern_return_t releaseObject(io_object_t entry) { (void)entry; return KERN_SUCCESS; }
+static io_object_t nextObject(io_iterator_t it) {
+    (void)it;
+    if (!iterator.count) return 0;
+    const io_object_t next = iterator.firstObject.unsignedIntValue;
+    [iterator removeObjectAtIndex:0];
+    return next;
+}
+static kern_return_t addInterest(IONotificationPortRef port, io_service_t service, const io_name_t type, IOServiceInterestCallback callback,
+                                 void *context, io_object_t *notification) {
+    (void)port, (void)type, (void)callback, (void)context;
+    assert(service == kCover);
+    *notification = 2;
+    return KERN_SUCCESS;
+}
+
+#pragma mark Applications and the session
+
+static void deviceComes(io_service_t entry, NSDictionary *what);
+static void deviceGoes(io_service_t entry);
+
+@interface HostApplication : NSObject
+@property pid_t processIdentifier;
+@property io_service_t device;
+@property uid_t user;
+@end
+static NSMutableArray<HostApplication *> *running;
+@implementation HostApplication
++ (NSArray<HostApplication *> *)runningApplicationsWithBundleIdentifier:(NSString *)identifier {
+    assert([identifier isEqual:@TOUCH_KEYBOARD_ID]);
+    return [running filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"user == %u", world.uid]];
+}
+- (BOOL)terminate {
+    ++world.terminated;
+    if (![running containsObject:self]) return NO;
+    [running removeObject:self];
+    // The device goes first, the process after it.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        deviceGoes(self.device);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC * 30), dispatch_get_main_queue(), ^{ kill(self.processIdentifier, SIGKILL); });
+    });
+    return YES;
+}
+@end
+
+static pid_t children[64];
+static unsigned childCount;
+static void endChildren(void) {
+    // Not reaped before this: none of these numbers can be another process's.
+    for (unsigned i = 0; i < childCount; ++i) kill(children[i], SIGKILL);
+    for (unsigned i = 0; i < childCount; ++i) waitpid(children[i], NULL, 0);
+}
+
+static HostApplication *launchApplication(uid_t user) {
+    static io_service_t next = 1000;
+    HostApplication *app = [HostApplication new];
+    pid_t pid;
+    char *arguments[] = {"sleep", world.dies ? "0" : "60", NULL}, *nothing[] = {NULL};
+    // Without our files, so that nobody waits for its end of a pipe.
+    posix_spawnattr_t alone;
+    assert(posix_spawnattr_init(&alone) == 0 && posix_spawnattr_setflags(&alone, POSIX_SPAWN_CLOEXEC_DEFAULT) == 0);
+    assert(posix_spawn(&pid, "/bin/sleep", NULL, &alone, arguments, nothing) == 0);
+    posix_spawnattr_destroy(&alone);
+    assert(childCount < sizeof(children) / sizeof(*children));
+    children[childCount++] = pid;
+    app.processIdentifier = pid;
+    app.user = user;
+    app.device = ++next;
+    [running addObject:app];
+    if (!world.dies)
+        dispatch_async(dispatch_get_main_queue(), ^{
+            deviceComes(app.device, @{@kIOHIDProductKey: @TOUCH_KEYBOARD_PRODUCT, @kIOHIDSerialNumberKey: @(user).stringValue, @kIOHIDBuiltInKey: @YES,
+                                      @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6});
+        });
+    return app;
+}
+
+@interface HostWorkspace : NSObject
++ (instancetype)sharedWorkspace;
+- (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)how
+           completionHandler:(void (^)(HostApplication *app, NSError *error))handler;
+@end
+@implementation HostWorkspace
++ (instancetype)sharedWorkspace { return [self new]; }
+- (void)openApplicationAtURL:(NSURL *)url configuration:(NSWorkspaceOpenConfiguration *)how
+           completionHandler:(void (^)(HostApplication *app, NSError *error))handler {
+    assert([url.path isEqual:@TOUCH_KEYBOARD_APP] && !how.activates);
+    ++world.opened;
+    if (world.launches) handler(launchApplication(world.uid), nil);
+    else handler(nil, [NSError errorWithDomain:NSCocoaErrorDomain code:4 userInfo:nil]);
+}
+@end
+
+static uid_t userID(void) { return world.uid; }
+static CFDictionaryRef copySession(void) { return CFBridgingRetain(@{@"CGSSessionScreenIsLocked": @(world.locked)}); }
+static void after(dispatch_time_t when, dispatch_queue_t queue, dispatch_block_t block) { (void)when, (void)queue; [later addObject:block]; }
+
+#define CFPreferencesCopyAppValue copyValue
+#define CFPreferencesGetAppBooleanValue boolValue
+#define CFPreferencesSetAppValue setValue
+#define CFPreferencesAppSynchronize synchronize
+#define dlopen openLibrary
+#define dlsym symbol
+#define TISCreateInputSourceList sourceList
+#define TISGetInputSourceProperty sourceProperty
+#define TISEnableInputSource enableSourceOnly
+#define TISEnableInputSourceWithOptions enableSourceWithOptions
+#define TISSelectInputSource selectSource
+#define TISDeselectInputSource deselectSource
+#define TISRegisterInputSource registerSource
+#define IORegistryEntryCreateCFProperty createProperty
+#define IORegistryEntrySearchCFProperty searchProperty
+#define IORegistryEntryGetRegistryEntryID entryID
+#define IOObjectGetClass className
+#define IOObjectRelease releaseObject
+#define IOIteratorNext nextObject
+#define IOServiceAddInterestNotification addInterest
+#define NSRunningApplication HostApplication
+#define NSWorkspace HostWorkspace
+#define getuid userID
+#define geteuid userID
+#define CGSessionCopyCurrentDictionary copySession
+#define dispatch_after(when, queue, ...) after(when, queue, __VA_ARGS__)
+#define main programMain
+#ifndef PROGRAM
+#define PROGRAM "../piano-osk.m"
+#endif
+#include PROGRAM
+#undef main
+#undef dispatch_after
+
+#pragma mark What happens
+
+static void deviceComes(io_service_t entry, NSDictionary *what) {
+    devices[@(entry)] = what;
+    [iterator addObject:@(entry)];
+    hidMatchedCallback(NULL, 0);
+}
+static void deviceGoes(io_service_t entry) {
+    [devices removeObjectForKey:@(entry)];
+    [iterator addObject:@(entry)];
+    hidTerminatedCallback(NULL, 0);
+}
+static void setCover(bool on) {
+    world.cover = on;
+    coverInterestCallback(NULL, kCover, kIOMessageServicePropertyChange, NULL);
+}
+static void setLocked(bool on) {
+    world.locked = on;
+    lockCallback(NULL, NULL, on ? SCREEN_LOCKED : SCREEN_UNLOCKED, NULL, NULL);
+}
+static void pump(double seconds) {
+    const CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + seconds;
+    while (CFAbsoluteTimeGetCurrent() < end) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+}
+static bool systemKeyboard(void) { return uaIsEnabled(); }
+// The user closes the system's keyboard, or universalaccessd clears its switch and tells nobody.
+static void closeSystemKeyboard(bool tells) {
+    prefs[@UA "virtualKeyboardOnOff"] = @NO;
+    if (!tells) return;
+    uaChangedCallback(NULL, NULL, NULL, NULL, (__bridge CFDictionaryRef)@{@"pid": @1});
+}
+static bool touchKeyboard(void) { return selected() && gTouchKeyboard == OSK_TOUCH_THERE; }
+
+static void endSession(void) {
+    for (HostApplication *app in running.copy)
+        if (app.user == world.uid) {
+            [devices removeObjectForKey:@(app.device)];
+            kill(app.processIdentifier, SIGKILL);
+            [running removeObject:app];
+        }
+    [later removeAllObjects];
+    pump(0.05);
+}
+
+// The program starts in a session of this user, as its main does after it has set up its notifications.
+static void begin(uid_t uid) {
+    world.uid = uid;
+    gRunning = gLocked = gCoverAttached = false;
+    gCoverService = 0;
+    gExternalCount = 0;
+    gTouchKeyboard = OSK_TOUCH_ABSENT;
+    gTouchDevice = 0;
+    gSystemWanted = OSK_LEAVE;
+    [iterator addObject:@(kCover)];
+    drainCoverIterator(0, false);
+    [iterator addObjectsFromArray:devices.allKeys];
+    drainHidMatched(0, false);
+    readLocked();
+    takeBackWatcher();
+    if (!atLoginWindow()) addPinyinOnce();
+    gRunning = true;
+    reconcile("startup");
+    if (atLoginWindow()) settle(15);
+    pump(0.1);
+}
+
+// The switch of the system's keyboard, our own marks and the input sources: whatever else is written is somebody else's.
+static void onlyOurs(void) {
+    for (NSString *write in writes)
+        if (![write isEqual:@UA "virtualKeyboardOnOff"] && ![write hasPrefix:@OWN "osk"] && ![write hasPrefix:@"input source " PINYIN] &&
+            ![write isEqual:@"input source " TOUCH_KEYBOARD_ID]) {
+            fprintf(stderr, "%s: an unrelated setting was written: %s\n", world.name.UTF8String, write.UTF8String);
+            exit(1);
+        }
+}
+
+static void fresh(NSString *name) {
+    if (running) endSession();
+    world = (typeof(world)){.name = name, .launches = true};
+    prefs = [NSMutableDictionary new], writes = [NSMutableArray new], devices = [NSMutableDictionary new], sources = [NSMutableDictionary new];
+    later = [NSMutableArray new], iterator = [NSMutableArray new], running = [NSMutableArray new];
+    addSource(@PINYIN), addSource(@PINYIN ".ITABC");
+    printf("  %s\n", name.UTF8String);
+}
+
+#pragma mark The tests
+
+static NSDictionary *bluetoothKeyboard(void) {
+    return @{@kIOHIDProductKey: @"Keyboard", @kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6};
+}
+
+static void testDesktop(bool dwell) {
+    fresh(dwell ? @"desktop, the user clicks by resting the pointer" : @"desktop");
+    if (dwell) prefs[@UA "dwellEnabled"] = @YES;
+    begin(501);
+    assert(touchKeyboard() && !systemKeyboard() && world.opened == 1);
+    assert([sources[@PINYIN ".ITABC"][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue]);
+
+    setCover(true), pump(0.15);
+    assert(!selected() && !running.count && gTouchKeyboard == OSK_TOUCH_ABSENT && !systemKeyboard());
+    setCover(false), pump(0.1);
+    assert(touchKeyboard() && !systemKeyboard() && world.opened == 2);
+
+    // On and off again before the old process has ended.
+    setCover(true), pump(0.01), setCover(false), pump(0.2);
+    assert(touchKeyboard() && !systemKeyboard() && world.opened == 3);
+
+    // An external keyboard; a stylus is none, the other keyboards of this tablet neither.
+    deviceComes(200, bluetoothKeyboard()), pump(0.15);
+    assert(!selected() && !running.count);
+    deviceGoes(200), pump(0.1);
+    assert(touchKeyboard());
+    deviceComes(201, @{@kIOHIDTransportKey: @"Bluetooth Low Energy", @kIOHIDPrimaryUsagePageKey: @13, @kIOHIDPrimaryUsageKey: @2,
+                       @kIOHIDDeviceUsagePairsKey: @[@{@kIOHIDDeviceUsagePageKey: @1, @kIOHIDDeviceUsageKey: @6}]});
+    deviceComes(202, @{@kIOHIDTransportKey: @"USB", @kIOHIDBuiltInKey: @YES, @kIOHIDPrimaryUsagePageKey: @1, @kIOHIDPrimaryUsageKey: @6});
+    assert(touchKeyboard() && gExternalCount == 0);
+    // On the desktop nothing of this has touched Universal Access.
+    assert(world.panelCalls == 0);
+
+    // The lock screen, and a cover that comes and goes there, as it can while the tablet sleeps.
+    setLocked(true);
+    assert(systemKeyboard());
+    closeSystemKeyboard(true);
+    assert(systemKeyboard());
+    setCover(true), pump(0.15);
+    assert(!systemKeyboard() && !running.count);
+    setCover(false);
+    assert(systemKeyboard() && world.opened == 4);
+    setLocked(false), pump(0.1);
+    assert(!systemKeyboard() && touchKeyboard() && world.opened == 5);
+
+    // The user opens the system's keyboard beside ours: theirs to close.
+    prefs[@UA "virtualKeyboardOnOff"] = @YES;
+    uaChangedCallback(NULL, NULL, NULL, NULL, NULL);
+    assert(systemKeyboard());
+
+    // The next login: Pinyin was removed by the user and stays so; one application, no switch.
+    endSession();
+    prefs[@UA "virtualKeyboardOnOff"] = @NO;
+    addSource(@PINYIN), addSource(@PINYIN ".ITABC");
+    const int calls = world.panelCalls;
+    begin(501);
+    assert(touchKeyboard() && world.panelCalls == calls);
+    assert(![sources[@PINYIN][(__bridge id)kTISPropertyInputSourceIsEnabled] boolValue]);
+    assert([prefs[@UA "dwellEnabled"] boolValue] == dwell);
+    onlyOurs();
+}
+
+static void testLoginWindow(bool cover) {
+    fresh(cover ? @"login window, cover on" : @"login window");
+    world.cover = cover;
+    prefs[@UA "dwellEnabled"] = @YES;
+    begin(0);
+    assert(systemKeyboard() == !cover && !world.opened && !sources[@TOUCH_KEYBOARD_ID]);
+    closeSystemKeyboard(true);
+    assert(systemKeyboard() == !cover);
+    // Cleared without a word: back with the next look, for 30 s, and then the looks end.
+    int looks = 0;
+    for (; later.count; ++looks) {
+        assert(looks < 15 && later.count == 1);
+        dispatch_block_t look = later.firstObject;
+        [later removeAllObjects];
+        closeSystemKeyboard(false);
+        look();
+        assert(systemKeyboard() == !cover);
+    }
+    assert(looks == 15);
+    setCover(!cover);
+    assert(systemKeyboard() == cover);
+    assert([prefs[@UA "dwellEnabled"] boolValue]);
+    onlyOurs();
+}
+
+static void testFailures(void) {
+    fresh(@"the touch keyboard is not there");
+    world.launches = false;
+    begin(501);
+    assert(systemKeyboard() && gTouchKeyboard == OSK_TOUCH_FAILED);
+    world.launches = true;
+    setCover(true);
+    assert(!systemKeyboard());
+    setCover(false), pump(0.1);
+    assert(!systemKeyboard() && touchKeyboard());
+    onlyOurs();
+
+    fresh(@"the touch keyboard ends before its device");
+    world.dies = true;
+    begin(501), pump(0.3);
+    assert(systemKeyboard());
+    onlyOurs();
+
+    fresh(@"the touch keyboard dies, and the system starts it again");
+    begin(501);
+    deviceGoes(running.firstObject.device);
+    kill(running.firstObject.processIdentifier, SIGKILL);
+    [running removeAllObjects];
+    pump(0.05);
+    assert(systemKeyboard() && world.opened == 1);
+    launchApplication(501), pump(0.05);
+    assert(!systemKeyboard() && touchKeyboard());
+    onlyOurs();
+
+    fresh(@"Switch Control");
+    world.switchControl = true;
+    prefs[@UA "virtualKeyboardOnOff"] = @YES;
+    begin(501);
+    setCover(true), setCover(false);
+    assert(systemKeyboard() && !world.opened);
+}
+
+static void testTwoUsers(void) {
+    fresh(@"two users");
+    // The other user's session, with its own keyboard, stays while this one logs in.
+    HostApplication *other;
+    begin(501);
+    other = running.firstObject;
+    world.uid = 502;
+    begin(502);
+    assert(running.count == 2 && gExternalCount == 0 && touchKeyboard() && gTouchDevice != other.device);
+    // The first user's dies: not this session's matter. The cover ends this session's only.
+    setCover(true), pump(0.15);
+    assert(running.count == 1 && running.firstObject == other);
+    setCover(false), pump(0.1);
+    deviceGoes(other.device);
+    assert(touchKeyboard() && !systemKeyboard());
+    onlyOurs();
+}
+
+static void testTakeBack(void) {
+    for (uid_t uid = 0; uid <= 501; uid += 501) {
+        fresh(uid ? @"after the earlier watcher, desktop" : @"after the earlier watcher, login window");
+        prefs[uid ? @OWN "oskSessionProvisioned" : @OWN "oskLoginWindowUnavailable"] = @YES;
+        prefs[@OWN "oskPinyinProvisioned"] = @YES;
+        prefs[@OWN "oskAutoToggle"] = @NO;
+        prefs[@UA "dwellEnabled"] = @YES;
+        begin(uid);
+        assert(![prefs[@UA "dwellEnabled"] boolValue] && systemKeyboard() == !uid);
+        assert(!prefs[@OWN "oskSessionProvisioned"] && !prefs[@OWN "oskLoginWindowUnavailable"] && !prefs[@OWN "oskAutoToggle"]);
+        assert(prefs[@OWN "oskPinyinProvisioned"]);
+        // Turned on after that it is the user's.
+        endSession();
+        [writes removeAllObjects];
+        prefs[@UA "dwellEnabled"] = @YES;
+        begin(uid);
+        setCover(true), setCover(false), pump(0.1);
+        assert([prefs[@UA "dwellEnabled"] boolValue]);
+        onlyOurs();
+    }
+}
+
+int main(void) {
+    @autoreleasepool {
+        atexit(endChildren);
+        assert(loadUaBackend());
+        testDesktop(false);
+        testDesktop(true);
+        testLoginWindow(false);
+        testLoginWindow(true);
+        testFailures();
+        testTwoUsers();
+        testTakeBack();
+        puts("osk daemon PASS");
+    }
+}
