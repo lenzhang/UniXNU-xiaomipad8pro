@@ -179,9 +179,10 @@ scans synchronously and reads the results right after SCAN_REQ returns, which an
 
 Inferred from the job file (§5.2): the registration fires launchd's `IOMatchLaunchStream` match, and a CoreWLAN client (the menu
 extra, Settings) starts airportd on demand through its Mach services anyway. For the case that neither happens, the unit
-`piano-airportd-kick` (`configs/userland.toml`; a script and a job, no Mach-O, so no trust-cache change) waits up to 300 s for
-`piano-wifi-apple80211-answering`, gives launchd 10 s, and `launchctl kickstart`s airportd once if it is not running; without the
-switch it does nothing. **It is not in the wm1 probe's seed** (the v2 seed predates it): the checklist does its one command by
+`piano-airportd-kick` (`configs/userland.toml`; a script and a job, no Mach-O, so no trust-cache change) checks the driver’s parsed native and Apple80211
+settings even when kern.bootargs omits the native flag. It waits for the answering interface and gives launchd 10 seconds
+to adopt it. After one start or restart it waits for the current PID to adopt the device before publishing the boot
+receipt and starting the join helper. An explicit disable still wins. **It is not in the wm1 probe's seed** (the v2 seed predates it): the checklist does its one command by
 hand when needed, and that measurement decides whether the unit stays.
 
 ### 5.7 Open after the build (what the probe answers, in order of risk)
