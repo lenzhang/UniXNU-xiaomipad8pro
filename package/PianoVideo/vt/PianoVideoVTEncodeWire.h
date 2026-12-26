@@ -42,16 +42,13 @@ struct Message {
   Header h;
   const uint8_t *bytes;
   uint32_t size;
-  unsigned fields = 0;
-
-  bool valid() {
+  // The transport bounds and deduplicates parameters. Operations read their
+  // required keys by type and size, so extra metadata needs no field count.
+  bool valid() const {
     if (!vtcontract::message(bytes, size) || be64(bytes + 40) || zeroUuid(h.uuid)) return false;
     if (h.type == cc("-enc")) {
       if (h.flags) return false;
     } else if (!h.request || h.flags != (h.type == cc("Eemt") ? FlagGuestReply : FlagRequest)) return false;
-    const uint8_t *at = bytes + HeaderBytes;
-    Atom field;
-    while (next(at, bytes + size, field)) ++fields;
     return true;
   }
   bool has(uint32_t key) const {
@@ -147,6 +144,13 @@ public:
     count = unsigned(objects);
     top = unsigned(root);
   }
+  // Compare in place so unrelated option names need no scratch buffer.
+  bool keyMatches(unsigned id, const char *name, bool &matches) const {
+    const auto key = body(id, 5, 1);
+    if (!key.value) return false;
+    matches = key.size == strlen(name) && !memcmp(key.value, name, key.size);
+    return true;
+  }
   bool string(unsigned id, char *out, uint32_t cap) const {
     const auto p = body(id, 5, 1);
     if (!p.value || p.size >= cap) return false;
@@ -231,11 +235,15 @@ inline int frameOptions(Param param, bool &forceKeyFrame)
   const PropertyList options(param);
   const int count = options.dictionary(options.top);
   if (count < 0) return Parameter;
-  if (!count) return 0;
-  char key[80];
-  if (!options.string(options.reference(options.top, 0), key, sizeof key)) return Parameter;
-  if (count != 1 || strcmp(key, "ForceKeyFrame")) return Unsupported;
-  return options.boolean(options.reference(options.top, 1), forceKeyFrame) ? 0 : Parameter;
+  bool seen = false;
+  for (int i = 0; i < count; ++i) {
+    bool force;
+    if (!options.keyMatches(options.reference(options.top, i), "ForceKeyFrame", force)) return Parameter;
+    if (!force) continue;
+    if (seen || !options.boolean(options.reference(options.top, count + i), forceKeyFrame)) return Parameter;
+    seen = true;
+  }
+  return 0;
 }
 
 // ------------------------------------------------------------------ the per-format surface (ANALYSIS.md 4.2)

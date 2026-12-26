@@ -781,7 +781,7 @@ int propertyRequest(EncoderSession &s, const Message &m)
     const bool set = type == cc("eset");
     const PropertyList name(m.get(cc(",key"), cc("=pls")));
     char text[80];
-    if (m.fields != (set ? 2u : 1u) || !name.string(name.top, text, sizeof text)) error = Parameter;
+    if (!name.string(name.top, text, sizeof text)) error = Parameter;
     else {
       const auto index = property(text);
       if (index == PropertyCount || !available(Properties[index], s.settings)) error = Unsupported;
@@ -799,7 +799,7 @@ int propertyRequest(EncoderSession &s, const Message &m)
     const int count = list.dictionary(list.top);
     // Applications send their whole dictionary, unknown keys included; the
     // property list reader already bounds the object count.
-    if (m.fields != 1 || count < 0 || count > int(Plist::MaxNodes / 2)) error = Parameter;
+    if (count < 0 || count > int(Plist::MaxNodes / 2)) error = Parameter;
     unsigned seen = 0;
     for (int i = 0; !error && i < count; ++i) {
       char text[80];
@@ -816,8 +816,7 @@ int propertyRequest(EncoderSession &s, const Message &m)
         seen |= bit;
       }
     }
-  } else if (m.fields) error = Parameter;
-  else {
+  } else {
     p = new Plist();
     if (p) root = propertyDictionary(*p, s.settings, s.hints, type == cc("esup"));
     key = type == cc("esup") ? cc(",sup") : cc(",pro");
@@ -868,7 +867,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   if (type == cc("Eemt")) {
     const auto *error = m.fixed(cc(",err"), cc("=s32"), 4);
     auto &e = s.emission;
-    if (!error || m.fields != 1 || surfaces || !e.frame || !e.final || e.request != request ||
+    if (!error || surfaces || !e.frame || !e.final || e.request != request ||
         nowMs() >= e.deadline) return Parameter;
     *e.frame = {};
     e = {};
@@ -883,7 +882,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   case cc("esta"): {
     const auto *dimensions = m.fixed(cc(",vdi"), cc("=wxh"), 8);
     if (s.configured) return answer(InvalidSession);
-    if (!dimensions || m.fields != 1) return answer(Parameter);
+    if (!dimensions) return answer(Parameter);
     enc::Geometry g;
     const int rc = admitDimensions(s.settings.codec, be32(dimensions), be32(dimensions + 4),
                                    s.isHevc() ? piano_video_native_wide_hevc() : piano_video_native_wide_avc(), g);
@@ -896,7 +895,6 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     return answered;
   }
   case cc("epfr"):
-    if (m.fields) return answer(Parameter);
     if (!s.configured) return answer(InvalidSession);
     if (s.fault) return answer(s.fault);
     if (s.prepared) return answer(0);
@@ -937,7 +935,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
   }
   case cc("ecfr"): {
     Time cutoff;
-    if (m.fields != 1 || !cutoff.read(m, cc(",pts"))) return answer(Parameter);
+    if (!cutoff.read(m, cc(",pts"))) return answer(Parameter);
     if (!s.configured) return answer(InvalidSession);
     if (s.flushRequest || (s.reply.request && s.reply.type == cc("ecfr"))) return answer(Busy);
     if (!s.running) return answer(0);
@@ -947,7 +945,6 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     break;
   }
   case cc("einv"):
-    if (m.fields) return answer(Parameter);
     s.invalid = true;
     if (!s.running) return answer(0);
     s.invalidateRequest = request;
@@ -992,7 +989,6 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
     if (surfaces || !version || be32(version) != Version) return answer(Parameter);
   }
   if (h.type == cc("encs")) {
-    if (m.fields != 1) return answer(Parameter);
     Plist *p = new Plist();
     if (!p) return answer(Allocation);
     const bool enabled = piano_video_native_encoder_enabled();
@@ -1020,7 +1016,7 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
     if (!piano_video_native_encoder_enabled()) return answer(Unsupported);
     const auto *codec = m.fixed(cc(",cod"), cc("=s32"), 4);
     const bool hostID = m.has(cc(",cid")), guestInfo = m.has(cc(",gin"));
-    if (!codec || m.fields != 2u + unsigned(hostID) + unsigned(guestInfo)) return answer(Parameter);
+    if (!codec) return answer(Parameter);
     const bool hevc = be32(codec) == cc("hvc1");
     if (hevc ? !piano_video_native_encoder_hevc_enabled() : be32(codec) != cc("avc1")) return answer(Unsupported);
     if (hostID) {
@@ -1059,7 +1055,7 @@ int dispatch(Client *c, const Header &h, const uint8_t *bytes, uint32_t size, co
   auto *s = c->encoderSession;
   if (!s || memcmp(s->uuid, m.h.uuid, 16)) return h.flags == FlagRequest ? answer(InvalidSession) : InvalidSession;
   if (h.type == cc("-enc")) {
-    if (m.fields || surfaces) return Parameter;
+    if (surfaces) return Parameter;
     abandonSession(c);
     return 0;
   }

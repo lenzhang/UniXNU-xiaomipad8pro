@@ -715,6 +715,7 @@ void attachments(Bytes &b, unsigned atoms) {
 }
 
 struct Harness {
+  bool extraMetadata = false;
   std::mutex mutex;
   std::condition_variable cv;
   std::deque<Bytes> replies;
@@ -774,7 +775,13 @@ struct Harness {
     if (!vtcontract::sidebandSurfaces(input + 1, count - 1, strict, ids, used)) return kIOReturnNotPermitted;
     return droidvm_vthost_message(client, b.data(), uint32_t(b.size()), ids, used);
   }
-  int send(const Bytes &b, uint32_t surface = 0) {
+  int send(const Bytes &original, uint32_t surface = 0) {
+    Bytes extended;
+    if (extraMetadata) {
+      extended = original;
+      word(extended, cc(",ext"), cc("=u32"), 77);
+    }
+    const auto &b = extraMetadata ? extended : original;
     const uint64_t input[6] = {b.size(), surface, 0, 0, 0, 0};
     return sendWithSlots(b, input, 6);
   }
@@ -1104,6 +1111,7 @@ void appProperties()
   // Later checks count native closes along the shared sequence.
   const auto closes = iris.closes.load();
   Harness h;
+  h.extraMetadata = true;
   h.create();
   auto set = [&](const char *name, const std::function<int(Plist &)> &make, int status) {
     assert(!h.send(setValue(h, name, make)));
@@ -2064,6 +2072,11 @@ void frameAttachmentAtoms()
     // Per round: the refusals below must leave the encoder, the surface and the lease untouched.
     const auto submits = iris.submits.load(), mapsBefore = maps.load(), reserves = iris.reserves.load(), prepares = iris.prepares.load();
     Harness h;
+    h.extraMetadata = true;
+    auto missing = h.request(cc("+enc"));
+    word(missing, cc(",ver"), cc("=u32"), 6);
+    assert(!h.send(missing));
+    h.expect(cc("+enc"), vtencode::Parameter);
     h.create(hevc);
     auto refused = [&](const Bytes &bad) {
       assert(!h.send(bad, SurfaceID));
@@ -2090,11 +2103,11 @@ void frameAttachmentAtoms()
     bad = h.frame(Pts, SessionID, Token, kGuest);
     {
       Plist p;
-      const int key = p.string("NotAFrameOption"), value = p.boolean(true);
-      parameter(bad, cc(",fpr"), cc("=pls"), plistBytes(p, p.dict(&key, &value, 1)));
+      const int keys[] = {p.string("ForceKeyFrame"), p.string("ForceKeyFrame")};
+      const int values[] = {p.boolean(true), p.boolean(false)};
+      parameter(bad, cc(",fpr"), cc("=pls"), plistBytes(p, p.dict(keys, values, 2)));
     }
-    assert(!h.send(bad, SurfaceID));
-    h.expect(cc("efrm"), vtencode::Unsupported);
+    refused(bad);
     // Two ,pat never reach the session: the transport's duplicate-key rule refuses the message without an answer.
     bad = h.frame(Pts, SessionID, Token, kProbe);
     attachments(bad, kPat);
@@ -2108,8 +2121,11 @@ void frameAttachmentAtoms()
     for (const auto &[atoms, force] : shapes) {
       auto b = h.frame(Pts, SessionID, Token, atoms);
       if (!atoms) extra(b, cc(",pat"), cc("=dat"), 132);
+      Plist options;
+      const int keys[] = {options.string("NewFrameHint"), options.string("ForceKeyFrame")};
+      const int values[] = {options.integer(42), options.boolean(true)};
+      parameter(b, cc(",fpr"), cc("=pls"), plistBytes(options, options.dict(keys, values, force ? 2 : 1)));
       if (force) {
-        appendKeyFrameOption(b, true);
         extra(b, cc(",dp5"), cc("=dat"), 64);
         extra(b, cc(",zzz"), cc("=dat"), 8);
       }
