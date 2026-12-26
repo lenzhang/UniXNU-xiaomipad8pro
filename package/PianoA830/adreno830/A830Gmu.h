@@ -342,8 +342,8 @@ public:
     /* Review R2 (lead follow-up 1). Call it once both masks are written, before the GMU clocks or CX can go off: slumber S9
      * (A830PowerState, through the irq hook; A830Gmu::slumber), forceOff and forceOffStrict; before a CX collapse with the GMU
      * unreachable too, where no mask can be written. Both lines go off at the interrupt controller first (gpu-sleep-irq,
-     * 2026-12-26: a level line that stays up behind a closed gate is taken again and again, and ArmCpu's drain loop then holds
-     * the boot CPU until the GPU wakes); from then on a 336/337 top half reads no register. The call waits for a top half already
+     * 2026-12-26: a level line that stays up behind a closed gate is taken again right after every end of interrupt, each time as
+     * a new exception, and the thread on the boot CPU gets no step until the GPU wakes); from then on a 336/337 top half reads no register. The call waits for a top half already
      * inside on another CPU, at most A830GmuQuiesceUs, as Linux's a6xx_gmu_irq_disable does (disable_irq: the line off, then the
      * wait for running handlers). coldBoot turns the lines on again once it cleared what the sleep left and before its run
      * masks open (annibale) or right after them (design), so before the first HFI answer is waited for. */

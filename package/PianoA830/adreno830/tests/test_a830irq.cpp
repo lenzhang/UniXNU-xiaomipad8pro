@@ -471,7 +471,7 @@ void quiesceAndRestore()
 
 /* A level line held up over every way down (gpu-sleep-irq, 2026-12-26). `held` keeps it asserted whatever RBBM_INT_0_MASK or
  * CX_MISC_INT_0_MASK say, until the GPU is up and its clear register is written: the state in which the boot CPU was found.
- * FakeGic::deliver is ArmCpu's drain loop. With s94b's platform (disable answers Unsupported) the loop ends only with its bound;
+ * FakeGic::deliver takes the line as often as it comes, one exception or many. With s94b's platform (disable answers Unsupported) the loop ends only with its bound;
  * now the line is off at the controller and only an entry already on its way arrives, reads nothing and is counted. */
 constexpr unsigned HeldForGood=10000;
 unsigned sleepCases;

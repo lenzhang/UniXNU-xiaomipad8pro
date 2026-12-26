@@ -217,8 +217,8 @@ static const A830GmuIrqOps ops{opAttach,opDisable,opEnable,opAllocate,opKick};
 
 /* --- a level line held up (gpu-sleep-irq, 2026-12-26) ------------------------------------------------------------------ */
 /* 336 and 337 at the interrupt controller. A line `held` stays asserted whatever the masks say, from a sleep on until the GMU's
- * clear register is written with the clocks on again: the state in which the boot CPU was found. drain() is ArmCpu::interrupt:
- * it takes a line for as long as the line is up and enabled. s94b's disable answered Unsupported. */
+ * clear register is written with the clocks on again: the state in which the boot CPU was found. drain() is the boot CPU: it takes
+ * a line for as long as the line is up and enabled, on the tablet as one exception each time. s94b's disable answered Unsupported. */
 constexpr unsigned HeldForGood=10000;
 static struct {bool on[2]={},held[2]={},s94b=false;int refuse=0;unsigned entries=0;size_t since=0;} gic;
 static unsigned gicLine(uint32_t intid) {CHECK(intid==336 || intid==337);return intid-336;}
@@ -1256,7 +1256,7 @@ int main()
         if(fault&&fault!=9)CHECK(gmu.failure().step!=0 && countOf('w',GBIF_HALT,0)==(fault==2?0:1));
         ++checks;
     }
-    /* A level line held up over every way down (gpu-sleep-irq): s94b's driver holds the boot CPU in the drain loop until the GMU is
+    /* A level line held up over every way down (gpu-sleep-irq): s94b's driver holds the boot CPU in interrupts until the GMU is
      * cleared again; this one is off at the controller, takes at most the entry already on its way (counted), and has both lines
      * on again before the run masks open and the first HFI answer is waited for. */
     enum Way {S9,OwnSlumber,ForceOff,StrictOff,CxUnreachable,FailedBoot,Ways};
