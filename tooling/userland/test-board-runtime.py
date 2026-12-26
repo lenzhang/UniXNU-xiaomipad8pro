@@ -32,6 +32,16 @@ class BoardRuntime(unittest.TestCase):
         self.assertIn('piano-wifi-supplicant [on]', result.stdout)
         self.assertIn('piano-mic-probe [on]', result.stdout)
 
+    def test_bluetooth_layout_is_independent_of_os_build(self):
+        report = dict(format=1, build='26C60', source_commit='current',
+                      native_input_sha256='82e244d5dcafbc150e820416ac7037debc9def106eae043ee51ed4e2c84e7721',
+                      native_uuid='01204E5C-F295-35D8-9ED6-62ECF79D62DF', native_entitlements_preserved=True)
+        stage.check_bluetooth_provenance(report, 'current')
+        for field, value in (('native_input_sha256', '0' * 64), ('native_uuid', 'other'),
+                             ('native_entitlements_preserved', False), ('source_commit', 'old')):
+            with self.subTest(field=field), self.assertRaises(SystemExit):
+                stage.check_bluetooth_provenance({**report, field: value}, 'current')
+
     def test_default_uses_the_existing_manifest(self):
         plain = self.cli()
         explicit = self.cli('--manifest', str(MANIFEST))
