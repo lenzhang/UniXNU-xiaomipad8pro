@@ -105,7 +105,8 @@ struct SleepWatch {
   uint32_t lost = 0, inARow = 0;   // interrupts lost since the boot, and since the last one that came
   uint32_t late = 0;               // interrupts that came after the clock had ended the sleep: normal, counted only
   uint64_t taken = 0;              // the receiver's count when this thread last looked
-  LostLook last;                   // of the last lost one
+  uint32_t change = 0;             // odd while `last` is being written
+  LostLook last;                   // of the last lost one: another thread reads it with lastLost()
 
   // After a lost one, the sleep and the second look together stay at kSleepLostMs.
   uint32_t longest() const { return inARow ? kSleepLostMs - kSleepLookMs : kSleepMaxMs; }
@@ -116,6 +117,34 @@ struct SleepWatch {
     taken = now;
     inARow = 0;
     return true;
+  }
+  // One more lost interrupt: its record first, then the number, so a reader who sees the number finds the record.
+  void lose(const LostLook &look)
+  {
+    __atomic_store_n(&change, change + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&last.status, look.status, __ATOMIC_RELAXED);
+    __atomic_store_n(&last.mask, look.mask, __ATOMIC_RELAXED);
+    __atomic_store_n(&last.step, look.step, __ATOMIC_RELAXED);
+    __atomic_store_n(&last.atMs, look.atMs, __ATOMIC_RELAXED);
+    __atomic_store_n(&change, change + 1, __ATOMIC_RELEASE);
+    ++inARow;
+    __atomic_store_n(&lost, lost + 1, __ATOMIC_RELEASE);
+  }
+  // From another thread. The number, then the record: of that loss or a later one.
+  uint32_t losses() const { return __atomic_load_n(&lost, __ATOMIC_ACQUIRE); }
+  // False when the record was being written every time it was tried: ask again.
+  bool lastLost(LostLook &out) const
+  {
+    for (unsigned tries = 0; tries < 4; ++tries) {
+      const uint32_t before = __atomic_load_n(&change, __ATOMIC_ACQUIRE);
+      if (before & 1) continue;
+      out = {__atomic_load_n(&last.status, __ATOMIC_RELAXED), __atomic_load_n(&last.mask, __ATOMIC_RELAXED),
+             __atomic_load_n(&last.step, __ATOMIC_RELAXED), __atomic_load_n(&last.atMs, __ATOMIC_RELAXED)};
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&change, __ATOMIC_RELAXED) == before) return true;
+    }
+    return false;
   }
 };
 
@@ -154,9 +183,7 @@ inline Slept sleepForWork(SleepWatch &watch, const Port &port, uint32_t ms)
     }
     if (more) return Slept::kick;   // another thread wants a turn: nothing said about the interrupt
   }
-  ++watch.lost;
-  ++watch.inARow;
-  watch.last = port.look();
+  watch.lose(port.look());
   return Slept::lost;
 }
 

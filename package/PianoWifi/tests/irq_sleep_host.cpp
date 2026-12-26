@@ -299,6 +299,63 @@ static void judge()
   }
 }
 
+// The record of a lost interrupt, read by another thread while this one writes the next: whole, and there once its number is.
+static void lostRecord()
+{
+  struct Losing {          // every sleep ends with an entry and no interrupt; the n-th look holds n in every field
+    SleepWatch &watch;
+    uint32_t &n;
+    unsigned &ahead;       // the number seen before its record was even made
+    mutable bool armed = false;
+    bool kicked() const { return false; }
+    bool entries() const { return armed && watched; }
+    void arm() const { armed = true; }
+    bool wait(uint32_t) const { return watched = true, false; }
+    bool live() const { return true; }
+    uint64_t interrupts() const { return 0; }
+    LostLook look() const
+    {
+      ahead += watch.losses() != n;
+      ++n;
+      return {n, n, int(n), n};
+    }
+    mutable bool watched = false;
+  };
+  SleepWatch w;
+  LostLook l;
+  uint32_t n = 0;
+  unsigned ahead = 0;
+  CHECK(!w.losses() && w.lastLost(l) && !l.status && !l.atMs);
+  CHECK(sleepForWork(w, Losing{w, n, ahead}, 1000) == Slept::lost && w.losses() == 1);
+  CHECK(w.lastLost(l) && l.status == 1 && l.mask == 1 && l.step == 1 && l.atMs == 1);
+  ++w.change;                       // the writer stopped in the middle: said, not guessed
+  CHECK(!w.lastLost(l));
+  ++w.change;
+
+  constexpr uint32_t kLosses = 2'000'000;
+  std::atomic<bool> begun{false}, done{false};
+  std::atomic<unsigned> reads{0};
+  unsigned mixed = 0, behind = 0;
+  std::thread reader([&] {
+    begun = true;
+    while (!done) {
+      const uint32_t lost = w.losses();
+      LostLook got;
+      if (!w.lastLost(got)) continue;
+      ++reads;
+      mixed += got.status != got.mask || got.status != uint32_t(got.step) || got.status != got.atMs;
+      behind += got.atMs < lost;
+    }
+  });
+  while (!begun) std::this_thread::yield();
+  while (n < kLosses || reads < 1000) (void)sleepForWork(w, Losing{w, n, ahead}, 1000);
+  done = true;
+  reader.join();
+  CHECK(w.losses() == n && w.lastLost(l) && l.atMs == n);
+  CHECK(!ahead && !mixed && !behind);
+  std::printf("  lost records: %u reads against %u losses, %u mixed, %u behind their number\n", reads.load(), n, mixed, behind);
+}
+
 // The analysis' model of a settled association: copy-engine messages at 19.6 a second with their interrupt 10 us behind, receive
 // batches at 9 a second and 200 us, transmit completions at 2 a second and 1 ms, and a due time every 10 s. `dropOneIn`: so many
 // interrupts one is really lost (0: none).
@@ -526,6 +583,7 @@ int main()
   receiver();
   sleep();
   judge();
+  lostRecord();
   settledMinutes();
   ladder();
   idleMinute();
