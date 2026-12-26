@@ -183,7 +183,7 @@ typedef struct {
     /* external, charge/pd1: fcc_fast admits the charge current up to PIANO_MCA_FCC_FAST (piano-power-hv-caps: the stock rows;
      * 20261130 parity: the stock write whitelist MCA:1245 is 100..4000 mA), fv_hot the float voltage 0x2007 = 4400 or 4060 mV
      * (piano-power-fv-hot: the warm row); both 0 by default */
-    uint8_t fcc_fast, fv_hot, pd_buck, pd_mipps;
+    uint8_t fcc_fast, fv_hot, fv_cold, pd_buck, pd_mipps;
     uint32_t icl_want, fcc_want;     /* what the last cycle wanted (tries restart when it changes) */
     uint32_t icl_set, fcc_set;       /* what the firmware took since its start (0: nothing yet) */
     int32_t ext_tbat_c;              /* the gauges' temperature, from the owner */

@@ -587,6 +587,53 @@ int main()
       CHECK(!b.link.st.recover_5v);
     }
   }
+  {
+    Buck cold;
+    cold.in.t_warm_dc = cold.in.t_cool_dc = 160;
+    cold.tick();
+    CHECK(cold.writes(PIANO_CHG_FV, 4500) && cold.in.fv_raw == 5400);
+    CHECK(!piano_mca_write_allowed_for(&cold.m, PIANO_CHG_FV, 4550, 4));
+    cold.tick();
+    CHECK(!cold.writes(PIANO_CHG_FV, 4500));
+    cold.in.vbat_max_mv = 4500; cold.tick();
+    CHECK(!cold.link.st.cell_hold);
+    cold.in.vbat_max_mv = 4501; cold.tick();
+    CHECK(cold.link.st.cell_hold && !cold.in.enable);
+    cold.in.vbat_max_mv = 4481; cold.tick();
+    CHECK(!cold.in.enable);
+    cold.in.vbat_max_mv = 4480; cold.tick();
+    CHECK(cold.in.enable);
+    cold.in.t_warm_dc = 180; cold.tick();
+    CHECK(!cold.link.st.cold_float && cold.in.fv_raw != 5400);
+    cold.in.vbat_max_mv = 4481; cold.tick();
+    CHECK(!cold.in.enable);
+    cold.in.vbat_max_mv = 4461; cold.tick();
+    CHECK(!cold.in.enable);
+    cold.in.vbat_max_mv = 4460; cold.tick();
+    CHECK(cold.in.enable);
+  }
+  CHECK(piano_charge_weighted_soc(10000, 9500, 4000, 6000) == 9700);
+  for (bool gauge : {false, true}) {
+    Buck b;
+    b.tick();
+    b.in.raw_soc_bp = 9950;
+    b.in.chgr_status = gauge ? 3 : 5;
+    b.in.both_full = gauge;
+    b.tick();
+    CHECK(b.link.st.charging_done && !b.in.enable);
+    b.in.raw_soc_bp = 9701; b.tick();
+    CHECK(!b.in.enable);
+    b.in.valid &= ~PIANO_CHG_IN_RAW_SOC;
+    b.in.raw_soc_bp = 9700; b.tick();
+    CHECK(!b.in.enable);
+    b.in.valid |= PIANO_CHG_IN_RAW_SOC;
+    b.in.vbat_max_mv = 4481; b.tick();
+    CHECK(!b.in.enable && b.link.st.cell_hold);
+    b.in.vbat_max_mv = 4460; b.tick();
+    CHECK(b.in.enable && !b.link.st.charging_done);
+    b.tick();
+    CHECK(b.in.enable && !b.writes(PIANO_CHG_ENABLE, 0));
+  }
   parallelBuck();
   retryAndGuards();
   buckModes();

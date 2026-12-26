@@ -2065,11 +2065,30 @@ static int protection(const PianoChargeConfig *c, const PianoChargeInput *in, Pi
     } else {
         s->fv_hold = 0;
     }
+    /* X3009-3022,3842-3911. The pump owns its own profile voltage.
+     * Only real endpoint evidence starts the buck hold. A missing raw
+     * sample or one full gauge alone cannot authorize a recharge. */
+    if (in->physical_detach) s->charging_done = s->recharged = s->cell_hold = 0;
+    if (c->stock_table && !cp_buck_owns(in) && !s->term_hot && !in->physical_detach &&
+        gauge_fresh(in, now) && in->vbat_max_mv > 0) {
+        const int32_t fv = s->cold_float ? PIANO_CHG_FV_COLD : PIANO_CHG_FV_FULL;
+        if (in->vbat_max_mv > fv) s->cell_hold = 1;
+        else if (in->vbat_max_mv <= fv - 20) s->cell_hold = 0;
+        const int full = in->both_full || ((in->valid & PIANO_CHG_IN_STATUS) && in->chgr_status == 5);
+        if (!full && (in->valid & PIANO_CHG_IN_STATUS)) s->recharged = 0;
+        if (full && !s->recharged && (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV)
+            s->charging_done = 1;
+        if (s->charging_done && (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= 9700) {
+            s->charging_done = 0;
+            s->recharged = 1;
+        }
+    }
     const int warm_fv_unproved = c->hv_caps && s->term_hot &&
                                  (!(in->valid & PIANO_CHG_IN_FV) ||
                                   in->fv_raw != piano_charge_fv_raw(PIANO_CHG_FV_HOT));
     p->why_off = s->contact_trip ? PIANO_CHG_OFF_FAULT : c->pause ? PIANO_CHG_OFF_PAUSE : s->hold ? PIANO_CHG_OFF_LIMIT : s->hot ? PIANO_CHG_OFF_HOT : s->cold ? PIANO_CHG_OFF_COLD :
                  (s->fv_hold || warm_fv_unproved) ? PIANO_CHG_OFF_WARM_FV :
+                 s->cell_hold ? PIANO_CHG_OFF_CELL_FV : s->charging_done ? PIANO_CHG_OFF_FULL :
                  c->admin_stop ? PIANO_CHG_OFF_ADMIN : in->faults ? PIANO_CHG_OFF_FAULT :
                  stale_soc_stop(c, in, s) ? PIANO_CHG_OFF_STALE :
                  c->strict_contract && s->fw_block ? PIANO_CHG_OFF_FIRMWARE : PIANO_CHG_OFF_NONE;
@@ -2198,6 +2217,7 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     ramp_restart(s);
     kick_reset(s, 1);   /* a stop of a restart in force is lifted below with any stop of ours */
     s->attached = s->stale_withdraw = 0;
+    s->charging_done = s->recharged = s->cell_hold = 0;
     s->aicl_collapsed = s->aicl_enabled = s->restart_aicl = 0;
     s->aicl_floor = s->aicl_ran_ma = 0;
     s->hv_aicl_deadline_ms = s->aicl_watch_ms = 0;
@@ -3068,7 +3088,7 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->health_hold = (uint8_t)(s->hold || (limit_on(c) && soc_valid(in) && in->soc_max_pct >= (int32_t)c->stop_pct));
     const uint32_t cp_safety = PIANO_CHG_SAFE_LPD_DRY | PIANO_CHG_SAFE_DTPT;
     y->safety_stop = (uint8_t)(in->faults || c->admin_stop || c->pause || !c->writes || s->fw_block || s->hot || s->cold ||
-                             s->contact_trip || s->chgr_hot || s->conn_hot || s->fv_hold || stale_soc_stop(c, in, s) ||
+                             s->contact_trip || s->chgr_hot || s->conn_hot || s->fv_hold || s->cell_hold || stale_soc_stop(c, in, s) ||
                              (in->safety & cp_safety) != cp_safety || !(in->valid & PIANO_CHG_IN_ENABLE) || in->enable != 1);
     if (limit_on(c)) y->soc_entry_max = (uint8_t)(c->stop_pct > 3 ? c->stop_pct - 3 : 0);
     if (limit_on(c) && !y->soc_entry_max) y->health_hold = 1;
@@ -3086,7 +3106,7 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->soc_high_pct = y->soc_pct = in->soc_max_pct;
     y->ffc_eligible = c->full_charge && in->usb_online && (in->valid & PIANO_CHG_IN_TYPE) &&
                       in->type != PIANO_CHG_T_SDP && in->type != PIANO_CHG_T_CDP;
-    y->done = in->both_full || ((in->valid & PIANO_CHG_IN_STATUS) && in->chgr_status == 5 && !in->cp_buck_owned);
+    y->done = s->charging_done || in->both_full || ((in->valid & PIANO_CHG_IN_STATUS) && in->chgr_status == 5 && !in->cp_buck_owned);
     y->vbat_max_mv = in->vbat_max_mv;
     y->t_cool_dc = in->t_cool_dc;
     y->t_warm_dc = in->t_warm_dc;

@@ -241,6 +241,7 @@ class ChargeLink {
     piano_mca_allow_icl(&m, piano_charge_icl_max(&cfg));   // the codec's bound follows the policy's (1600 unless stepped higher)
     // charge/pd1: the charge current up to the stock 9 V rows (3500) and the warm float (0x2007 = 4400 / 4060) only with their options
     piano_mca_allow_fast(&m, cfg.hv_caps, cfg.fv_hot || cfg.hv_caps || cfg.stock_table);
+    m.fv_cold = m.policy && m.external && cfg.stock_table;
     m.pump = cfg.pump;
     m.pd_mipps = cfg.mipps_required;
     syncPpsOption(m);
@@ -412,7 +413,8 @@ class ChargeLink {
       if (a.fullMah > 0 && a.fullMah < 0xffff && b.fullMah > 0 && b.fullMah < 0xffff &&
           a.remainingMah >= 0 && a.remainingMah <= a.fullMah && b.remainingMah >= 0 && b.remainingMah <= b.fullMah) {
         x.valid |= PIANO_CHG_IN_RAW_SOC;
-        x.raw_soc_bp = uint16_t((a.remainingMah + b.remainingMah) * 10000 / (a.fullMah + b.fullMah));
+        x.raw_soc_bp = uint16_t(piano_charge_weighted_soc(a.remainingMah * 10000 / a.fullMah,
+            b.remainingMah * 10000 / b.fullMah, a.fullMah, b.fullMah));
       }
     }
     if (v.port && v.port->ok && (!v.port->attached || v.port->sourceSeen || v.port->sinkSeen)) {

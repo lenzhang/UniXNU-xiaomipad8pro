@@ -324,7 +324,7 @@ typedef struct {
     uint32_t transition_ma;
     uint8_t handover_fault;       /* refusal/timeout is not successful hardware handover */
     /* the float voltage; fv_hold: cfg.fv_hot's hold at the warm float (the higher pack within 5 mV of 4060) */
-    uint8_t term_hot, fv_hold;
+    uint8_t term_hot, fv_hold, cell_hold, charging_done, recharged;
     uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
     uint8_t aicl_collapsed, aicl_enabled, restart_aicl;
     uint32_t aicl_floor, aicl_ran_ma;
@@ -420,7 +420,7 @@ enum {
 enum {PIANO_CHG_OFF_NONE = 0, PIANO_CHG_OFF_LIMIT, PIANO_CHG_OFF_HOT, PIANO_CHG_OFF_COLD, PIANO_CHG_OFF_SLEEP,
       PIANO_CHG_OFF_ADMIN, PIANO_CHG_OFF_STALE, PIANO_CHG_OFF_FAULT, PIANO_CHG_OFF_FIRMWARE,
       PIANO_CHG_OFF_WARM_FV,   /* cfg.fv_hot: 48 degC or more and the higher pack at the 4060 mV warm float */
-      PIANO_CHG_OFF_PAUSE};    /* cfg.pause: the charge pause, the charger powering the system at its contract */
+      PIANO_CHG_OFF_PAUSE, PIANO_CHG_OFF_CELL_FV, PIANO_CHG_OFF_FULL};    /* cfg.pause: the charge pause, the charger powering the system at its contract */
 /* where the input limit came from (plan.icl_why) */
 enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_CONN, PIANO_CHG_ICL_CHGR,
       PIANO_CHG_ICL_CONTRACT_5V};
@@ -590,6 +590,13 @@ uint32_t piano_charge_pps_word(uint32_t mv, uint32_t ma);
 int piano_charge_is_qc3(int32_t type);
 /* The float voltage target; *term_hot is the hysteresis (no temperature counts as hot). */
 uint32_t piano_charge_fv_target(uint8_t *term_hot, int t_valid, int32_t t_warm_c);
+/* X3703-3709,4202-4203. The same integer percentage weights apply
+ * to raw basis points for recharge and gauge percentages at entry. */
+static inline unsigned piano_charge_weighted_soc(unsigned a, unsigned b, unsigned full_a, unsigned full_b)
+{
+    const unsigned weight = full_a + full_b ? full_a * 100 / (full_a + full_b) : 0;
+    return (a * weight + b * (100 - weight) + 50) / 100;
+}
 static inline int32_t piano_charge_fv_raw(uint32_t mv) {return 2 * (int32_t)mv - 3600;}
 /* The battery-health hysteresis: 1 = stopped. */
 int piano_charge_soc_hold(int hold, int32_t soc_pct, unsigned stop_pct, unsigned resume_pct);
