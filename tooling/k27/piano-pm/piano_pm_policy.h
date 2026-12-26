@@ -195,7 +195,8 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t 
 			return r;
 		}
 	}
-	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io) && (b->src & PIANO_SRC_LID)) {
+	/* (the keyboard alone never gets here with a closed cover: that has taken it out) */
+	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io)) {
 		return PIANO_PM_WAKE_LID;
 	}
 	if ((b->src & PIANO_SRC_KEYBOARD) && (kbd_status & 1)) {

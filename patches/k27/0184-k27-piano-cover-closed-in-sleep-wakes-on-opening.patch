@@ -25,9 +25,9 @@ closed reading is enough and an interrupt line carries it; the row of closed rea
 The policy is host-tested: UniXNU-piano tooling/k27/test-piano-pm.sh.
 
 ---
- osfmk/arm64/piano_pm.c        | 11 +++++----
- osfmk/arm64/piano_pm_policy.h | 56 ++++++++++++++++++++++++++++++-------------
- 2 files changed, 46 insertions(+), 21 deletions(-)
+ osfmk/arm64/piano_pm.c        | 11 ++++++---
+ osfmk/arm64/piano_pm_policy.h | 57 ++++++++++++++++++++++++++++++-------------
+ 2 files changed, 47 insertions(+), 21 deletions(-)
 
 diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
 index b11d990..a505ccc 100644
@@ -63,7 +63,7 @@ index b11d990..a505ccc 100644
  	    base.src & PIANO_SRC_VOLUME_DOWN ? " volume-down" : "", piano_sleep_cur_max_s ? " timer" : "", piano_sleep_poll_ms,
  	    piano_wdt_on ? "armed (32 s bite)" : "off");
 diff --git a/osfmk/arm64/piano_pm_policy.h b/osfmk/arm64/piano_pm_policy.h
-index 056516f..a51c868 100644
+index 056516f..ec9e165 100644
 --- a/osfmk/arm64/piano_pm_policy.h
 +++ b/osfmk/arm64/piano_pm_policy.h
 @@ -104,23 +104,29 @@ piano_pm_llcc_island_ok(uint32_t reserved_ways, uint32_t bonus_ways)
@@ -154,7 +154,7 @@ index 056516f..a51c868 100644
  static inline int
  piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t hall_io, uint32_t kbd_status, bool usb_ok,
      uint8_t typec_misc)
-@@ -167,14 +195,8 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t
+@@ -167,14 +195,9 @@ piano_pm_wake_check(struct piano_pm_wake *b, bool pon_ok, uint8_t pon, uint32_t
  			return r;
  		}
  	}
@@ -166,7 +166,8 @@ index 056516f..a51c868 100644
 -		} else {
 -			b->open_samples = 0;
 -		}
-+	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io) && (b->src & PIANO_SRC_LID)) {
++	/* (the keyboard alone never gets here with a closed cover: that has taken it out) */
++	if ((b->src & (PIANO_SRC_LID | PIANO_SRC_KEYBOARD)) && piano_pm_wake_cover(b, hall_io)) {
 +		return PIANO_PM_WAKE_LID;
  	}
  	if ((b->src & PIANO_SRC_KEYBOARD) && (kbd_status & 1)) {
