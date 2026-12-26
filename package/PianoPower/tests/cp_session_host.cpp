@@ -1,582 +1,598 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// charge/cp-sess: the SC8541 pump session (ChargePumpSession.c) against a model of the worker, the pump and the source. Every gate,
-// every transition, every exit (the pump off first, the source handed back only once CHG_EN reads clear), the latch, the derate,
-// the QC3 path, the allowlist, the sleep handover, and the buck side's hand-back through the strict session's barrier.
+// The SC8541 pump session (ChargePumpSession.c) against a model of the worker, the pump, the buck and the source: the ladder of an
+// authenticated adapter, every gate, every exit (the pump off first, the source handed back only once CHG_EN reads clear), what is
+// tried again and what waits for a replug, the temperature and voltage stops, the taper, a replug in every state, the sleep
+// handover, the hand-back through the strict buck session's barrier, and the status line.
 #include "ChargePumpSession.h"
-#include <cstdio>
+#include "ChargePumpStatus.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
 
 static unsigned checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL line %u: %s\n", __LINE__, #x); } } while (0)
+#define CHECKN(x, name) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL line %u [%s]: %s\n", __LINE__, name, #x); } } while (0)
 
-// The worker + pump + source model. The pump carries ~7 mA per mV above 2 x VBAT + 280 mV on the bus (about 140 mA per 20 mV).
+// The pump carries ~7 mA per mV above 2 x VBAT + 280 mV on the bus (about 140 mA per 20 mV); the buck takes what the session asks.
 struct Bench {
-  PianoCpConfig c{};
   PianoCpSys y{};
   piano_cp_in d{};
   PianoCpState s{};
   PianoCpPlan p{};
   uint64_t now = 1000000;
-  bool autoAck = true, autoBuck = true, pumpObeys = true, contractLive = true;
-  bool busLag = false;   // charge/mipps2: the firmware takes the word but the bus does not follow (the step stays unconfirmed)
-  int32_t pumpOffsetMv = 280;
-  std::vector<uint32_t> ppsWords;   // every PPS word asked
-  std::vector<int> actions;         // every non-NONE action
-  unsigned startsWhileUnarmed = 0, writesWhilePending = 0, raisesAboveCeiling = 0;
-  uint32_t lastReqMv = 0;
+  bool ack = true, buckObeys = true, pumpObeys = true, busFollows = true, freeze = false;
+  int32_t pumpOffsetMv = 280, capMa = 100000;   // capMa: what the source gives, whatever is asked
+  uint32_t onBusMv = 0;                         // the word in force at the source (0: its 5 V)
+  std::vector<uint32_t> words;
+  std::vector<int> actions;
+  std::vector<uint8_t> states;
+  unsigned pendingWrites = 0, aboveCeiling = 0, handbacks = 0, handbackWhileOn = 0, peakBattMw = 0;
+  std::function<void(Bench &)> fault;           // applied to the inputs of every call
 
-  Bench() {piano_cp_config_default(&c); piano_cp_init(&s); healthy();}
+  Bench() {piano_cp_init(&s); healthy();}
   void healthy() {
     std::memset(&y, 0, sizeof y);
-    y.attach_seq = 1; y.attached = 1; y.awake = 1;
-    y.src_kind = PIANO_CPS_SRC_PPS; y.apdo_min_mv = 3300; y.apdo_max_mv = 11000; y.apdo_ma = 5000;
-    y.contract_valid = 1; y.contract_pps = 0; y.contract_mv = 9000; y.contract_ma = 1600;
-    y.bus_valid = 1; y.vbus_mv = 9000; y.ibus_ma = 1500;
-    y.buck_icl_set_ma = 1600; y.buck_fcc_set_ma = 3000;
-    y.gauges_valid = 1; y.cells_valid = 1; y.soc_pct = 40;
-    y.vbat_max_mv = 3900; y.vbat_min_mv = 3890; y.ibat_a_ma = 600; y.ibat_b_ma = 600;
-    y.t_cool_dc = 250; y.t_warm_dc = 260; y.conn_valid = 1; y.t_conn_dc = 300;
+    y.attach_seq = 1; y.service_generation = 1; y.attached = y.physical_sink = 1; y.awake = 1;
+    source();
+    y.gauges_valid = y.cells_valid = 1; y.soc_pct = 40;
+    y.vbat_max_mv = 3900; y.vbat_min_mv = 3890; y.ibat_a_ma = y.ibat_b_ma = 600;
+    y.t_cool_dc = 250; y.t_warm_dc = 260; y.conn_valid = 1; y.t_conn_dc = 300; y.skin_valid = 1; y.t_skin_dc = 300;
     std::memset(&d, 0, sizeof d);
-    d.armed = 1; d.present = 1; d.mipps_done = 1; d.source_budget_ma = 5000;
+    d.present = d.ctrl2_valid = d.stat_valid = 1;
+    d.mipps_done = d.mipps_verified = 1; d.source_budget_ma = 6000;
+  }
+  void source() {   // the authenticated Xiaomi adapter at 5 V, the buck at its 5 V row
+    y.src_kind = PIANO_CPS_SRC_PPS; y.apdo_min_mv = 3300; y.apdo_max_mv = 11000; y.apdo_ma = 6000;
+    y.mca_ready = y.mca_entry = y.verify_idle = y.pd_authenticated = 1;
+    y.bus_valid = 1; y.vbus_mv = 5000; y.ibus_ma = 1500;
+    y.buck_icl_set_ma = 3000; y.buck_fcc_set_ma = 1500; y.buck_readback = 1;
+    y.volt_pending = 0; y.pps_taken_word = 0; y.pps_ack_ms = y.pps_bus_ms = 0;
+    onBusMv = 0;
   }
   void model() {
-    if (d.switching && pumpObeys) {
-      const int32_t bus = lastReqMv ? (int32_t)lastReqMv - 60 : y.vbus_mv;
-      int32_t ibus = 7 * (bus - (2 * y.vbat_max_mv + pumpOffsetMv));
-      if (ibus < 0) ibus = 0;
-      d.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE) | (1u << PIANO_CP_ADC_VBAT);
-      d.adc.ibus_ma = ibus; d.adc.vbus_mv = bus; d.adc.vbat_mv = y.vbat_max_mv;
-      if (!d.adc.tdie_dc) d.adc.tdie_dc = 600;
-      y.ibat_a_ma = y.ibat_b_ma = ibus * 95 / 100;   // 2:1, two packs
-    }
+    if (freeze) return;
+    const int32_t vbus = onBusMv ? int32_t(onBusMv) - 60 : 5000;
+    if (y.attached) y.vbus_mv = vbus;
+    y.pps_bus_ms = now;
+    d.adc.valid = 0;
+    if (!d.switching) return;
+    int32_t ibus = std::clamp(7 * (vbus - (2 * y.vbat_max_mv + pumpOffsetMv)), 0, std::min(capMa, std::max<int32_t>(int32_t(s.req_ma) - y.buck_ibus_ma, 0)));   // the source limits its current
+    d.adc.valid = 1u << PIANO_CP_ADC_IBUS | 1u << PIANO_CP_ADC_VBUS | 1u << PIANO_CP_ADC_TDIE | 1u << PIANO_CP_ADC_VBAT;
+    d.adc.ibus_ma = ibus; d.adc.vbus_mv = vbus; d.adc.vbat_mv = y.vbat_max_mv;
+    if (!d.adc.tdie_dc) d.adc.tdie_dc = 600;
+    const int32_t buck = y.buck_icl_set_ma ? int32_t(y.buck_fcc_set_ma) * 9 / 10 : 0;
+    y.buck_ibus_valid = 1; y.buck_ibus_ma = int32_t(y.buck_icl_set_ma) * 9 / 10;
+    y.ibat_a_ma = y.ibat_b_ma = (ibus * 2 * 97 / 100 + buck) / 2;
+    peakBattMw = std::max<unsigned>(peakBattMw, unsigned(y.ibat_a_ma + y.ibat_b_ma) * unsigned(y.vbat_max_mv) / 1000);
   }
   void run() {
-    y.now_ms = now;
+    y.now_ms = d.now_ms = now;
+    y.mca_entry = y.mca_ready && !s.mca_authority;
+    d.post_start_verified = s.start_sent && d.mipps_verified;
     model();
-    piano_cp_decide(&c, &y, &d, &s, &p);
+    if (fault) fault(*this);
+    piano_cp_decide(&y, &d, &s, &p);
     d.faults = 0;
     exec();
   }
   void exec() {
-    if (p.out.action != PIANO_CP_ACT_NONE) actions.push_back(p.out.action);
-    if (p.out.action == PIANO_CP_ACT_START) {
-      if (!d.armed) ++startsWhileUnarmed;
-      d.switching = 1; d.busocp_ma = p.out.busocp_ma;
-    }
-    if (p.out.action == PIANO_CP_ACT_SET_BUSOCP) d.busocp_ma = p.out.busocp_ma;
-    if (p.out.action == PIANO_CP_ACT_STOP && pumpObeys) {d.switching = 0; d.stop_proven = 1;}   // the mca path's stop proof
-    if (p.out.req_valid & PIANO_CP_REQ_PPS) {
-      if (y.volt_pending || y.mipps_cleanup_pending) ++writesWhilePending;
-      const uint32_t ceiling = std::min<uint32_t>({y.apdo_max_mv, 2u * (uint32_t)y.vbat_max_mv + 2000u, 11000u});
-      if (p.out.pps_mv > ceiling) ++raisesAboveCeiling;
-      ppsWords.push_back(p.pps_word);
-      CHECK(piano_cp_write_allowed(&c, PIANO_CHG_PPS, p.pps_word, 4));
-      if (autoAck) {
-        y.pps_taken_word = p.pps_word; lastReqMv = p.out.pps_mv;
-        if (contractLive) {y.contract_valid = 1; y.contract_pps = 1; y.contract_mv = p.out.pps_mv; y.contract_ma = p.out.pps_ma;}
-        y.vbus_mv = (int32_t)p.out.pps_mv - (busLag ? 1500 : 60);
-        if (c.mca) {y.pps_ack_ms = now; y.pps_bus_ms = now;}   // the codec answered, and the bus read after the answer
+    if (states.empty() || states.back() != s.state) states.push_back(s.state);
+    const auto &o = p.out;
+    if (o.action != PIANO_CP_ACT_NONE) actions.push_back(o.action);
+    if (o.action == PIANO_CP_ACT_START) {d.stop_proven = 0; if (pumpObeys) d.switching = 1;}
+    if (o.action == PIANO_CP_ACT_STOP && pumpObeys) {d.switching = 0; d.stop_proven = 1;}
+    if (p.handback) {++handbacks; handbackWhileOn += d.switching; onBusMv = 0; y.pps_taken_word = 0; y.pps_ack_ms = 0;}
+    if (o.req_valid & PIANO_CP_REQ_PPS) {
+      pendingWrites += y.volt_pending || y.mipps_cleanup_pending;
+      aboveCeiling += o.pps_mv > std::min<uint32_t>({y.apdo_max_mv, 2u * uint32_t(y.vbat_max_mv) + 2000u, 11000u});
+      words.push_back(p.pps_word);
+      CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, p.pps_word, 4));
+      CHECK(p.pps_word == ((o.pps_mv / 20) << 16 | o.pps_ma / 50));
+      if (ack) {
+        y.pps_taken_word = p.pps_word; y.pps_ack_ms = now;
+        if (busFollows) onBusMv = o.pps_mv;
       } else {
         y.volt_pending = 1;
       }
     }
-    if (p.out.req_valid & PIANO_CPS_REQ_QC_PULSE) {
-      CHECK(piano_cp_write_allowed(&c, PIANO_CHG_QC_PULSE, p.qc_pulse, 1));
-      const int32_t step = y.src_kind == PIANO_CPS_SRC_QC3B ? 200 : 20;
-      y.qc_pulses_taken += p.qc_pulse == PIANO_CHG_QC_UP ? 1 : -1;
-      y.vbus_mv += p.qc_pulse == PIANO_CHG_QC_UP ? step : -step;
-      lastReqMv = (uint32_t)y.vbus_mv + 60;
-    }
-    if (autoBuck && (p.out.req_valid & PIANO_CP_REQ_BUCK)) {
-      y.buck_icl_set_ma = std::min<uint32_t>(y.buck_icl_set_ma, p.out.buck_icl_ma);
-      y.buck_fcc_set_ma = std::min<uint32_t>(y.buck_fcc_set_ma, p.out.buck_fcc_ma);
-    }
+    if (buckObeys && (o.req_valid & PIANO_CP_REQ_BUCK)) {y.buck_icl_set_ma = o.buck_icl_ma; y.buck_fcc_set_ma = o.buck_fcc_ma;}
+    if (!p.owns_volt) {y.buck_icl_set_ma = 3000; y.buck_fcc_set_ma = 1500;}   // the buck policy has its rows back
   }
-  void tick(uint64_t ms) {now += ms; run();}
-  void ticks(unsigned n, uint64_t ms = 100) {for (unsigned i = 0; i < n; i++) tick(ms);}
-  // drive to a state (100 ms calls), at most ms of time
-  bool until(uint8_t state, uint64_t ms = 30000) {
-    for (uint64_t t = 0; t < ms; t += 100) {tick(100); if (s.state == state) return true;}
+  void tick(uint64_t ms = 100) {now += ms; run();}
+  void ticks(unsigned n) {while (n--) tick();}
+  bool until(int state, uint64_t ms = 30000) {
+    for (uint64_t t = 0; t <= ms; t += 100) {if (s.state == state) return true; tick();}
     return false;
   }
-  bool toCC() {
-    run();
-    return until(PIANO_CPS_CC, 40000);
-  }
+  bool toCC() {return until(PIANO_CPS_CC);}
+  unsigned count(int action) const {return unsigned(std::count(actions.begin(), actions.end(), action));}
+};
+
+// The ladder of the authenticated adapter: 5 V, the buck paused, 2 x cell + 300 mV, CHG_EN, the opening, CC with the buck beside it.
+static void ladder() {
+  Bench b;
+  b.tick();
+  CHECK(b.s.state == PIANO_CPS_IDLE && b.s.gate == PIANO_CPS_GATE_SETTLE && b.words.empty());
+  CHECK(b.until(PIANO_CPS_BUCK_HOLD, 3500));
+  CHECK((b.p.events & PIANO_CPS_EV_START) && b.p.owns_volt && !b.p.sleep_ready && b.s.gate == PIANO_CPS_GATE_RUNNING);
+  CHECK(b.p.out.action == PIANO_CP_ACT_SET_BUSOCP && b.p.out.buck_icl_ma == 0 && b.p.out.buck_fcc_ma == 500);
+  CHECK(b.words.empty());                       // nothing asked before the buck is paused
+  CHECK(b.until(PIANO_CPS_SET_START, 1000));
+  b.tick();
+  CHECK(b.words.size() == 1 && b.words[0] == ((8100u / 20) << 16 | 5000u / 50));   // the first word at the standard 5 A
+  CHECK(b.until(PIANO_CPS_ENABLING, 1000));
+  CHECK(!b.count(PIANO_CP_ACT_START));          // CHG_EN only after the word is confirmed on the bus
+  b.tick();
+  CHECK(b.count(PIANO_CP_ACT_START) == 1);
+  CHECK(b.until(PIANO_CPS_OPENING, 1000));
+  CHECK(b.until(PIANO_CPS_CC, 3000));
+  CHECK(b.s.sessions == 1 && b.s.carried == 1);
+  b.ticks(300);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 4);
+  CHECK(b.y.buck_icl_set_ma == 2500 && b.y.buck_fcc_set_ma == 4000);
+  CHECK((b.words.back() & 0xffff) * 50 == 6000);   // 6 A only after the firmware was read verified again
+  CHECK(b.peakBattMw > 35000);                  // the model's battery power; the buck's 9 V rung gives under 9 W
+  CHECK(b.s.ibat_target_ma >= 11000 && b.s.ibat_target_ma <= 12400);
+  CHECK(int(b.s.ibus_target_ma) <= 3800 && b.d.adc.ibus_ma <= 3800 + 140);
+  CHECK(!b.pendingWrites && !b.aboveCeiling && b.s.total_errors == 0);
+  const std::vector<uint8_t> want = {PIANO_CPS_IDLE, PIANO_CPS_BUCK_HOLD, PIANO_CPS_SET_START, PIANO_CPS_ENABLING, PIANO_CPS_OPENING,
+                                     PIANO_CPS_CC};
+  CHECK(b.states == want);
+  std::printf("  ladder: battery peak %u mW in the model\n", b.peakBattMw);
+}
+
+struct Gate {const char *what; int gate; void (*f)(Bench &);};
+static const Gate kGate[] = {
+  {"pump absent", PIANO_CPS_GATE_PUMP, [](Bench &b) {b.d.present = 0;}},
+  {"pump registers unread", PIANO_CPS_GATE_PUMP, [](Bench &b) {b.d.ctrl2_valid = 0;}},
+  {"detached", PIANO_CPS_GATE_DETACHED, [](Bench &b) {b.y.attached = b.y.physical_sink = 0;}},
+  {"asleep", PIANO_CPS_GATE_SETTLE, [](Bench &b) {b.y.awake = 0;}},
+  {"sleep pending", PIANO_CPS_GATE_SETTLE, [](Bench &b) {b.y.sleep_pending = 1;}},
+  {"source loan", PIANO_CPS_GATE_LOAN, [](Bench &b) {b.y.source_loan = 1;}},
+  {"MiPPS running", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.d.mipps_done = 0;}},
+  {"MiPPS failed (a PPS charger that is not Xiaomi's)", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.d.mipps_verified = 0;}},
+  {"the firmware does not read verified", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.y.pd_authenticated = 0;}},
+  {"VERIFY_PROCESS set", PIANO_CPS_GATE_AUTH, [](Bench &b) {b.y.verify_idle = 0;}},
+  {"80/75 hold", PIANO_CPS_GATE_HEALTH, [](Bench &b) {b.y.health_hold = 1;}},
+  {"charging prohibited", PIANO_CPS_GATE_SAFETY, [](Bench &b) {b.y.safety_stop = 1;}},
+  {"MiPPS cleanup", PIANO_CPS_GATE_PENDING, [](Bench &b) {b.y.mipps_cleanup_pending = 1;}},
+  {"a voltage write in flight", PIANO_CPS_GATE_PENDING, [](Bench &b) {b.y.volt_pending = 1;}},
+  {"no PPS object", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.src_kind = PIANO_CPS_SRC_NONE;}},
+  {"list not read back", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.mca_entry = b.y.mca_ready = 0;}},
+  {"connector event", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.mca_blocked = 1;}},
+  {"PPS stops at 8 V", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.apdo_max_mv = 8000;}},
+  {"PPS below 1.5 A", PIANO_CPS_GATE_SOURCE, [](Bench &b) {b.y.apdo_ma = 1450;}},
+  {"gauges", PIANO_CPS_GATE_GAUGES, [](Bench &b) {b.y.gauges_valid = 0;}},
+  {"one pack unread", PIANO_CPS_GATE_GAUGES, [](Bench &b) {b.y.cells_valid = 0;}},
+  {"91 %", PIANO_CPS_GATE_SOC, [](Bench &b) {b.y.soc_pct = 91;}},
+  {"health limit entry", PIANO_CPS_GATE_SOC, [](Bench &b) {b.y.soc_entry_max = 77; b.y.soc_pct = 77;}},
+  {"cell 3449 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
+  {"cell 4551 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
+  {"battery 7.9 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_cool_dc = 79;}},
+  {"battery 45.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 450;}},
+  {"battery 48.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 480;}},
+  {"battery 55.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 550;}},
+  {"connector unread", PIANO_CPS_GATE_CONNECTOR, [](Bench &b) {b.y.conn_valid = 0;}},
+  {"connector 49.1 C", PIANO_CPS_GATE_CONNECTOR, [](Bench &b) {b.y.t_conn_dc = 491;}},
+  {"die at its start limit", PIANO_CPS_GATE_DIE_TEMP,
+   [](Bench &b) {b.d.adc.valid = 1u << PIANO_CP_ADC_TDIE; b.d.adc.tdie_dc = 10 * PIANO_CPS_TDIE_START_MAX;}},
+  {"cell 7 A", PIANO_CPS_GATE_CELL_CURRENT, [](Bench &b) {b.y.ibat_a_ma = 7000;}},
+  {"skin 45 C", PIANO_CPS_GATE_TARGET, [](Bench &b) {b.y.t_skin_dc = 450;}},
 };
 
 static void gates() {
-  // the healthy bench starts (after the 10 s wake settle)
-  {Bench b; b.run(); b.ticks(5); CHECK(b.s.state == PIANO_CPS_IDLE); CHECK(b.until(PIANO_CPS_BUCK_HOLD, 12000));
-   CHECK(b.p.events & PIANO_CPS_EV_START);}
-  // each gate alone keeps it idle for 30 s
-  struct G {const char *what; void (*f)(Bench &);};
-  const G g[] = {
-    {"unarmed", [](Bench &b) {b.d.armed = 0;}},
-    {"absent", [](Bench &b) {b.d.present = 0;}},
-    {"lost", [](Bench &b) {b.d.lost = 1;}},
-    {"detached", [](Bench &b) {b.y.attached = 0;}},
-    {"asleep", [](Bench &b) {b.y.awake = 0;}},
-    {"sleep pending", [](Bench &b) {b.y.sleep_pending = 1;}},
-    {"health hold", [](Bench &b) {b.y.health_hold = 1;}},
-    {"soc 91", [](Bench &b) {b.y.soc_pct = 91;}},
-    {"soc at the entry limit", [](Bench &b) {b.y.soc_entry_max = 77; b.y.soc_pct = 77;}},
-    {"gauges", [](Bench &b) {b.y.gauges_valid = 0;}},
-    {"cells", [](Bench &b) {b.y.cells_valid = 0;}},
-    {"vbat min 3449", [](Bench &b) {b.y.vbat_min_mv = 3449;}},
-    {"vbat max near CV", [](Bench &b) {b.y.vbat_max_mv = 4350;}},
-    {"cool 14.9", [](Bench &b) {b.y.t_cool_dc = 149;}},
-    {"warm 37.1", [](Bench &b) {b.y.t_warm_dc = 371;}},
-    {"connector unknown", [](Bench &b) {b.y.conn_valid = 0;}},
-    {"connector 50", [](Bench &b) {b.y.t_conn_dc = 495;}},
-    {"tdie 115", [](Bench &b) {b.d.adc.valid = 1u << PIANO_CP_ADC_TDIE; b.d.adc.tdie_dc = 1145;}},
-    {"no contract", [](Bench &b) {b.y.contract_valid = 0;}},
-    {"no source", [](Bench &b) {b.y.src_kind = PIANO_CPS_SRC_NONE;}},
-    {"APDO too low", [](Bench &b) {b.y.apdo_max_mv = 8500;}},
-    {"APDO below 2 A", [](Bench &b) {b.y.apdo_ma = 1950;}},
-    {"APDO starts above the start", [](Bench &b) {b.y.apdo_min_mv = 8500;}},
-    {"QC without cfg.qc3", [](Bench &b) {b.y.src_kind = PIANO_CPS_SRC_QC3B;}},
-    {"MiPPS not done", [](Bench &b) {b.c.mipps = 1; b.d.mipps_done = 0;}},
-    {"MiPPS cleanup", [](Bench &b) {b.y.mipps_cleanup_pending = 1;}},
-    {"voltage pending", [](Bench &b) {b.y.volt_pending = 1;}},
-    {"pump already on", [](Bench &b) {b.d.switching = 1; b.pumpObeys = false;}},
-    {"cell current", [](Bench &b) {b.y.ibat_a_ma = 7000;}},
-  };
-  for (const G &one : g) {
-    Bench b; one.f(b); b.run();
-    bool started = false;
-    for (int i = 0; i < 300; i++) {b.tick(100); if (b.s.state != PIANO_CPS_IDLE && b.s.state != PIANO_CPS_LATCHED) started = true;}
-    if (started) std::printf("  gate not held: %s\n", one.what);
-    CHECK(!started);
-    CHECK(b.ppsWords.empty());
+  for (const Gate &g : kGate) {
+    Bench b;
+    b.fault = g.f;
+    b.ticks(300);
+    CHECKN(b.s.state == PIANO_CPS_IDLE && !b.s.sessions && b.words.empty() && b.actions.empty(), g.what);
+    CHECKN(b.s.gate == g.gate && piano_cp_start_gate(&b.y, &b.d, &b.s) == g.gate, g.what);
+    CHECKN(!b.p.owns_volt && b.p.sleep_ready, g.what);
+    // the gate opens again: the pump starts without a replug
+    b.fault = nullptr; b.healthy();
+    CHECKN(b.toCC(), g.what);
   }
-  // the wake settle: awake again 9 s ago is not enough, 10 s is
-  {Bench b; b.y.awake = 0; b.run(); b.tick(100); b.y.awake = 1; b.tick(100); b.ticks(89); CHECK(b.s.state == PIANO_CPS_IDLE);
-   b.ticks(15); CHECK(b.s.state != PIANO_CPS_IDLE);}
+  // the reference's inclusive ends still start
+  for (void (*f)(Bench &) : {+[](Bench &b) {b.y.soc_pct = 90;}, +[](Bench &b) {b.y.vbat_min_mv = 3450; b.y.vbat_max_mv = 3460;},
+                             +[](Bench &b) {b.y.t_cool_dc = 80;}, +[](Bench &b) {b.y.t_warm_dc = 449;},
+                             +[](Bench &b) {b.y.apdo_ma = 5000;}, +[](Bench &b) {b.y.t_conn_dc = 489;}}) {
+    Bench b; f(b); CHECK(b.until(PIANO_CPS_ENABLING, 10000));
+  }
+  // awake for 3 s first
+  {Bench b; b.toCC(); Bench w; w.y.awake = 0; w.ticks(10); w.y.awake = 1; w.tick(); w.ticks(29); CHECK(w.s.state == PIANO_CPS_IDLE);
+   w.ticks(2); CHECK(w.s.state != PIANO_CPS_IDLE);}
+  // a pump that reads on while nothing of ours runs is stopped, and holds the sleep until it reads clear
+  {Bench b; b.pumpObeys = false; b.d.switching = 1; b.ticks(5); CHECK(b.p.out.action == PIANO_CP_ACT_STOP && !b.p.sleep_ready && !b.s.sessions);}
 }
 
-static void happyPath() {
+// Whether the buck leaves the 5 V to the pump after an authentication (PianoPower's gCpFirst).
+static void goesFirst() {
   Bench b;
-  b.run();
-  CHECK(b.until(PIANO_CPS_BUCK_HOLD, 12000));
-  CHECK(b.p.owns_volt);
-  CHECK(b.p.out.req_valid & PIANO_CP_REQ_BUCK);
-  CHECK(b.p.out.buck_icl_ma == 500 && b.p.out.buck_fcc_ma == 500);
-  CHECK(!b.p.sleep_ready);
-  CHECK(b.ppsWords.empty());   // nothing asked before the buck's barrier is taken
-  b.tick(100);                 // the buck took 500 / 500 (autoBuck)
-  CHECK(b.s.state == PIANO_CPS_SET_START);
-  b.tick(100);
-  CHECK(b.ppsWords.size() == 1);
-  // 2 x 3900 + 300 = 8100 mV at min(APDO 5000, the standard budget 5000)
-  CHECK(b.ppsWords[0] == ((8100u / 20) << 16 | 5000u / 50));
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_ENABLING);
-  b.tick(100);
-  CHECK(b.actions.size() && b.actions.back() == PIANO_CP_ACT_START);
-  CHECK(b.d.busocp_ma == PIANO_CP_BUSOCP_START_MA);
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_OPENING);
-  CHECK(b.p.events & PIANO_CPS_EV_ENABLED);
-  // opening: 140 mA at the start, +280 mA per 40 mV step: two steps, 200 ms apart, the first 300 ms after the enable
-  const size_t before = b.ppsWords.size();
-  CHECK(b.until(PIANO_CPS_CC, 3000));
-  CHECK(b.ppsWords.size() - before >= 1 && b.ppsWords.size() - before <= 10);
-  CHECK(b.p.events & PIANO_CPS_EV_OPENED);
-  // CC: regulate towards the target (normal table 8000 mA, the stage limit 3800 on the bus)
-  b.ticks(200);
-  CHECK(b.s.state == PIANO_CPS_CC);
-  CHECK(b.s.ibus_target_ma == PIANO_CPS_STAGE_IBUS_MA);
-  CHECK(b.d.adc.ibus_ma >= 3800 - 200 - 140 && b.d.adc.ibus_ma <= 3800 + 100 + 140);
-  CHECK(b.d.busocp_ma == 4750);   // 3800 + 1000, on the 250 mA register step
-  CHECK(b.raisesAboveCeiling == 0);
-  // CV and the taper: the higher pack rises to the limit
-  b.y.vbat_max_mv = 4350; b.y.vbat_min_mv = 4340;
-  CHECK(b.until(PIANO_CPS_CV, 2000));
-  b.y.vbat_max_mv = 4380;
-  bool stopped = false;
-  for (int i = 0; i < 600 && !stopped; i++) {b.tick(100); if (b.s.state == PIANO_CPS_STOPPING || b.s.state == PIANO_CPS_IDLE) stopped = true;}
-  CHECK(stopped);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_TAPER);
-  // the pump is off before the source is handed back; the hand-back carries the last word taken
-  bool handback = b.p.handback;
-  for (int i = 0; i < 10 && !handback; i++) {b.tick(100); handback = b.p.handback;}
-  CHECK(handback);
-  CHECK(b.p.handback_prop == PIANO_CHG_PPS && b.p.handback_value == b.y.pps_taken_word);
-  CHECK(!b.d.switching);
-  CHECK(b.s.state == PIANO_CPS_IDLE);
-  b.tick(100);
-  CHECK(!b.p.owns_volt && b.p.sleep_ready);
-  // no new session for 300 s after a taper
-  for (int i = 0; i < 200; i++) b.tick(1000);
-  CHECK(b.s.state == PIANO_CPS_IDLE);
-  CHECK(b.writesWhilePending == 0 && b.startsWhileUnarmed == 0);
+  b.ticks(40);
+  Bench c;
+  c.s.awake_since_ms = 0;
+  c.y.now_ms = c.now;
+  CHECK(piano_cp_start_gate(&c.y, &c.d, &c.s) == PIANO_CPS_GATE_OPEN && piano_cp_goes_first(PIANO_CPS_GATE_OPEN, 10u * PIANO_CPS_FIRST_HOLD_MS));
+  CHECK(piano_cp_start_gate(&b.y, &b.d, &b.s) == PIANO_CPS_GATE_RUNNING);
+  for (int g = 1; g < PIANO_CPS_GATES; ++g) {
+    const bool observation = g == PIANO_CPS_GATE_SETTLE || g == PIANO_CPS_GATE_PENDING || g == PIANO_CPS_GATE_SOURCE || g == PIANO_CPS_GATE_GAUGES;
+    CHECKN(piano_cp_goes_first(g, 0) == observation, piano_cp_gate_name(g));
+    CHECKN(piano_cp_goes_first(g, PIANO_CPS_FIRST_HOLD_MS - 1) == observation, piano_cp_gate_name(g));
+    CHECKN(!piano_cp_goes_first(g, PIANO_CPS_FIRST_HOLD_MS), piano_cp_gate_name(g));
+    CHECK(std::strcmp(piano_cp_gate_name(g), "?"));
+  }
 }
 
-// a session in CC, then one condition: the reason, STOP first, the hand-back only once the pump reads off
-static void oneExit(const char *what, uint8_t want, bool fault, void (*f)(Bench &)) {
-  Bench b;
-  CHECK(b.toCC());
-  f(b);
-  b.contractLive = false;
-  b.tick(100);
-  b.pumpObeys = true;   // the frozen readings did their job; the pump obeys the STOP from here
-  const bool stoppedFirst = b.s.state == PIANO_CPS_STOPPING || (b.s.state != PIANO_CPS_CC && !b.d.switching);
-  if (b.s.exit_reason != want) std::printf("  %s: exit %s, want %s\n", what, piano_cp_exit_name(b.s.exit_reason), piano_cp_exit_name(want));
-  CHECK(b.s.exit_reason == want);
-  CHECK(stoppedFirst);
-  CHECK(std::find(b.actions.begin(), b.actions.end(), PIANO_CP_ACT_STOP) != b.actions.end());
-  bool handback = false;
-  for (int i = 0; i < 30 && !handback; i++) {if (b.p.handback) handback = true; else b.tick(100);}
-  if (!handback) std::printf("  %s: no hand-back (state %s)\n", what, piano_cp_state_name(b.s.state));
-  CHECK(handback);
-  CHECK(!b.d.switching);
-  CHECK(fault ? b.s.faults_this_attach == 1 : b.s.faults_this_attach == 0);
-}
+enum After {Retry, Replug, Clean};   // what follows an exit: a new session after 5 s, the latch until a replug, or at once
+struct Exit {const char *what; int why; After after; void (*f)(Bench &);};
+static const Exit kExit[] = {
+  {"sleep", PIANO_CPS_EXIT_SLEEP, Clean, [](Bench &b) {b.y.sleep_pending = 1;}},
+  {"80/75 hold", PIANO_CPS_EXIT_HEALTH, Clean, [](Bench &b) {b.y.health_hold = 1;}},
+  {"source loan", PIANO_CPS_EXIT_LOAN, Clean, [](Bench &b) {b.y.source_loan = 1;}},
+  {"gauges lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.y.gauges_valid = 0;}},
+  {"one pack lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.y.cells_valid = 0;}},
+  {"pump readings lost", PIANO_CPS_EXIT_GAUGE, Retry, [](Bench &b) {b.d.adc.valid = 0;}},
+  {"battery 45.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 450;}},
+  {"battery 48.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 480;}},
+  {"battery 55.0 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_warm_dc = 550;}},
+  {"battery 7.9 C", PIANO_CPS_EXIT_TBAT, Retry, [](Bench &b) {b.y.t_cool_dc = 79;}},
+  {"connector 49.1 C", PIANO_CPS_EXIT_CONN, Retry, [](Bench &b) {b.y.t_conn_dc = 491;}},
+  {"connector unread", PIANO_CPS_EXIT_CONN, Retry, [](Bench &b) {b.y.conn_valid = 0;}},
+  {"charging prohibited", PIANO_CPS_EXIT_SAFETY, Retry, [](Bench &b) {b.y.safety_stop = 1;}},
+  {"skin 45 C", PIANO_CPS_EXIT_SAFETY, Retry, [](Bench &b) {b.y.t_skin_dc = 450;}},
+  {"12401 mA", PIANO_CPS_EXIT_IBAT_HIGH, Retry, [](Bench &b) {b.y.ibat_a_ma = 6200; b.y.ibat_b_ma = 6201;}},
+  {"PPS object gone", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.mca_ready = 0;}},
+  {"PPS object smaller", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.apdo_ma = 3000;}},
+  {"MiPPS cleanup", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.mipps_cleanup_pending = 1;}},
+  {"I2C", PIANO_CPS_EXIT_I2C, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_BUS;}},
+  {"die 125 C", PIANO_CPS_EXIT_TDIE, Retry, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
+  {"input gone on the pump's ADC", PIANO_CPS_EXIT_DETACH, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
+  {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
+  {"pump stopped by itself", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.switching = 0;}},
+  {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
+  {"cell 7 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_b_ma = 7000;}},
+  {"bus 11 V", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 11000;}},
+  {"bus above the stage", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
+  {"authentication gone", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.pd_authenticated = 0;}},
+  {"verified reads 0", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.d.mipps_verified = 0;}},
+  {"VERIFY_PROCESS set", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.verify_idle = 0;}},
+  {"11 errors", PIANO_CPS_EXIT_ERRORS, Replug, [](Bench &b) {b.s.total_errors = PIANO_CPS_ERRORS_MAX;}},
+  {"cell 4551 mV", PIANO_CPS_EXIT_TAPER, Replug, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
+  {"cell 3449 mV", PIANO_CPS_EXIT_TAPER, Replug, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
+};
 
 static void exits() {
-  oneExit("detach", PIANO_CPS_EXIT_DETACH, false, [](Bench &b) {b.y.attached = 0;});
-  oneExit("sleep", PIANO_CPS_EXIT_SLEEP, false, [](Bench &b) {b.y.sleep_pending = 1;});
-  oneExit("disarm", PIANO_CPS_EXIT_DISARM, false, [](Bench &b) {b.d.armed = 0;});
-  oneExit("health", PIANO_CPS_EXIT_HEALTH, false, [](Bench &b) {b.y.health_hold = 1;});
-  oneExit("gauge", PIANO_CPS_EXIT_GAUGE, false, [](Bench &b) {b.y.gauges_valid = 0;});
-  oneExit("cells", PIANO_CPS_EXIT_GAUGE, false, [](Bench &b) {b.y.cells_valid = 0;});
-  oneExit("warm 45", PIANO_CPS_EXIT_TBAT, false, [](Bench &b) {b.y.t_warm_dc = 445;});
-  oneExit("cool 14", PIANO_CPS_EXIT_TBAT, false, [](Bench &b) {b.y.t_cool_dc = 149;});
-  oneExit("connector 50", PIANO_CPS_EXIT_CONN, false, [](Bench &b) {b.y.t_conn_dc = 495;});
-  oneExit("connector lost", PIANO_CPS_EXIT_CONN, false, [](Bench &b) {b.y.conn_valid = 0;});
-  oneExit("MiPPS cleanup", PIANO_CPS_EXIT_CONTRACT, false, [](Bench &b) {b.y.mipps_cleanup_pending = 1;});
-  oneExit("not PPS", PIANO_CPS_EXIT_CONTRACT, false, [](Bench &b) {b.y.contract_pps = 0;});
-  oneExit("pump fault", PIANO_CPS_EXIT_PUMP_FAULT, true, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;});
-  oneExit("bus fault", PIANO_CPS_EXIT_PUMP_FAULT, true, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_BUS;});
-  oneExit("late kick", PIANO_CPS_EXIT_WATCHDOG, true, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;});
-  oneExit("tdie 125", PIANO_CPS_EXIT_TDIE, true, [](Bench &b) {b.d.adc.tdie_dc = 1245; b.pumpObeys = true;});
-  oneExit("cell 7 A", PIANO_CPS_EXIT_CELL_OCP, true, [](Bench &b) {b.pumpObeys = false; b.y.ibat_b_ma = 7000;});
-  oneExit("bus high", PIANO_CPS_EXIT_BUS_HIGH, true, [](Bench &b) {b.pumpObeys = false; b.d.adc.vbus_mv = 2 * 3900 + 2001;});
-  oneExit("pump stopped itself", PIANO_CPS_EXIT_PUMP_FAULT, true, [](Bench &b) {b.d.switching = 0;});
-  oneExit("pump readings lost", PIANO_CPS_EXIT_GAUGE, false, [](Bench &b) {b.pumpObeys = false; b.d.adc.valid = 0;});
-  // the input lost, seen only on the pump's own VBUS (the stale system view still attached): a detach, STOP at once
-  oneExit("input lost on the pump ADC", PIANO_CPS_EXIT_DETACH, false, [](Bench &b) {b.pumpObeys = false; b.d.adc.vbus_mv = 300;});
-  // the contract lost for 3 s
-  {Bench b; CHECK(b.toCC()); b.contractLive = false; b.y.contract_valid = 0; b.ticks(20); CHECK(b.s.state == PIANO_CPS_CC); b.ticks(15);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_CONTRACT);}
-  // soft cell OCP: one pack 2 A above its share, two polls
-  {Bench b; CHECK(b.toCC()); b.pumpObeys = false; b.y.ibat_a_ma = 3800 + 2001; b.y.ibat_b_ma = 1000;
-   b.ticks(8); CHECK(b.s.state == PIANO_CPS_CC || b.s.state == PIANO_CPS_STOPPING || b.s.state == PIANO_CPS_IDLE);
-   b.ticks(10); CHECK(b.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP);}
-  // the pump lost by the driver: latched at once, not unlatched by a new attach while it stays lost
-  {Bench b; CHECK(b.toCC()); b.d.lost = 1; b.ticks(10); CHECK(b.s.state == PIANO_CPS_LATCHED); CHECK(b.s.exit_reason == PIANO_CPS_EXIT_LOST);
-   b.y.attach_seq = 2; b.ticks(3); CHECK(b.s.state == PIANO_CPS_LATCHED);}
-  // errors: a request never answered, 11 times
-  {Bench b; CHECK(b.toCC()); b.autoAck = false; b.ticks(400);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_ERRORS || b.s.exit_reason == PIANO_CPS_EXIT_CONTRACT);
-   CHECK(b.s.state != PIANO_CPS_CC);}
+  bool seen[PIANO_CPS_EXIT_REASONS] = {};
+  for (const Exit &e : kExit) {
+    Bench b;
+    CHECKN(b.toCC(), e.what);
+    b.ticks(30);
+    const size_t words = b.words.size();
+    b.fault = e.f;
+    b.tick();
+    b.fault = nullptr; b.d.faults = 0;
+    seen[e.why] = true;
+    CHECKN(b.s.state == PIANO_CPS_STOPPING && b.p.out.action == PIANO_CP_ACT_STOP, e.what);
+    if (b.s.exit_reason != e.why) std::printf("  %s: exit %s, want %s\n", e.what, piano_cp_exit_name(b.s.exit_reason), piano_cp_exit_name(e.why));
+    CHECKN(b.p.exit_reason == e.why && b.words.size() == words && !b.p.handback && !b.p.sleep_ready, e.what);
+    b.y.sleep_pending = b.y.health_hold = b.y.source_loan = b.y.safety_stop = b.y.mipps_cleanup_pending = 0;
+    b.y.t_warm_dc = 260; b.y.t_cool_dc = 250; b.y.t_conn_dc = b.y.t_skin_dc = 300; b.y.conn_valid = 1;
+    b.y.gauges_valid = b.y.cells_valid = b.y.pd_authenticated = b.y.verify_idle = b.d.mipps_verified = b.y.mca_ready = 1;
+    b.y.apdo_ma = 6000; b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890; b.d.adc.tdie_dc = 600; b.y.ibat_a_ma = b.y.ibat_b_ma = 600;
+    for (int i = 0; i < 20 && b.s.state == PIANO_CPS_STOPPING; ++i) b.tick();
+    // proven off, the driver's 500 ms guard, then the request handed back once
+    CHECKN(b.handbacks == 1 && !b.handbackWhileOn && !b.d.switching, e.what);
+    CHECKN(b.s.exits[e.why] == 1, e.what);
+    CHECKN((b.s.state == PIANO_CPS_LATCHED) == (e.after == Replug), e.what);
+    const uint64_t ended = b.now;
+    if (e.after == Replug) {
+      b.ticks(3000);
+      CHECKN(b.s.state == PIANO_CPS_LATCHED && b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_LATCHED && b.p.sleep_ready, e.what);
+      ++b.y.attach_seq; b.source();
+      b.tick();
+      CHECKN(b.p.events & PIANO_CPS_EV_UNLATCHED, e.what);
+    }
+    CHECKN(b.until(PIANO_CPS_BUCK_HOLD, 15000), e.what);
+    CHECKN(e.after != Retry || b.now >= ended + 5000, e.what);
+    CHECKN(e.after != Clean || b.now <= ended + 4000, e.what);
+    CHECKN(b.toCC() && b.s.sessions == 2 && b.s.carried == 2, e.what);
+  }
+  // the reasons with a scenario of their own below
+  for (int r : {PIANO_CPS_EXIT_DETACH, PIANO_CPS_EXIT_BUCK, PIANO_CPS_EXIT_OPEN_FAIL, PIANO_CPS_EXIT_ENABLE_FAIL, PIANO_CPS_EXIT_START_FAIL,
+                PIANO_CPS_EXIT_STUCK, PIANO_CPS_EXIT_LOST, PIANO_CPS_EXIT_STALL}) seen[r] = true;
+  for (int r = 1; r < PIANO_CPS_EXIT_REASONS; ++r) {CHECKN(seen[r], piano_cp_exit_name(r)); CHECK(std::strcmp(piano_cp_exit_name(r), "?"));}
+  // the pump lost by the driver: latched, and a replug does not help while it stays lost
+  {Bench b; CHECK(b.toCC()); b.fault = [](Bench &x) {x.d.lost = 1;}; b.ticks(10); CHECK(b.s.state == PIANO_CPS_LATCHED && b.s.exits[PIANO_CPS_EXIT_LOST] == 1);
+   ++b.y.attach_seq; b.ticks(5); CHECK(b.s.state == PIANO_CPS_LATCHED);
+   b.fault = nullptr; b.d.lost = 0; ++b.y.attach_seq; b.source(); CHECK(b.toCC());}
 }
 
-static void startFailures() {
-  // the start word never taken: two tries, then START_FAIL (a fault), the source handed back (the word was asked)
-  {Bench b; b.autoAck = false; b.run(); CHECK(b.until(PIANO_CPS_SET_START, 12000)); b.ticks(80);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_START_FAIL); CHECK(b.s.faults_this_attach == 1);
-   CHECK(b.actions.empty());}   // never a START
-  // CHG_EN never reads set: ENABLE_FAIL, STOP asked
-  {Bench b; b.pumpObeys = false; b.run(); CHECK(b.until(PIANO_CPS_ENABLING, 15000)); b.tick(100); b.d.switching = 0; b.ticks(15);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_ENABLE_FAIL);}
-  // the opening never reaches 600 mA: 10 tries
-  {Bench b; b.pumpOffsetMv = 2000; b.run(); CHECK(b.until(PIANO_CPS_OPENING, 15000)); b.ticks(40);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_OPEN_FAIL);}
-  // the buck never takes its barrier: BUCK (no fault), nothing asked
-  {Bench b; b.autoBuck = false; b.run(); CHECK(b.until(PIANO_CPS_BUCK_HOLD, 12000)); b.ticks(210);
-   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_BUCK); CHECK(b.ppsWords.empty()); CHECK(b.s.faults_this_attach == 0);}
+// A cause that stays: how many sessions one attach may cost, in an hour. Never a storm, never more than the budget; a replug renews it.
+static void bounded() {
+  struct Row {const char *what; int why; unsigned most; void (*setup)(Bench &); void (*f)(Bench &);};
+  const Row rows[] = {
+    {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 5, [](Bench &b) {b.capMa = 100;}, nullptr},
+    {"opens, then falls to 100 mA", PIANO_CPS_EXIT_STALL, 2, nullptr, [](Bench &b) {b.capMa = b.s.state == PIANO_CPS_CC ? 100 : 100000;}},
+    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 2, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
+    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 2, [](Bench &b) {b.busFollows = false;}, nullptr},
+    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 2, [](Bench &b) {b.buckObeys = false;}, nullptr},
+    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 5, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
+    {"the bus collapses at every start", PIANO_CPS_EXIT_DETACH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
+    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
+    {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 11, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
+    {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 3, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
+    {"connector 50 C in every session", PIANO_CPS_EXIT_CONN, 3, nullptr, [](Bench &b) {b.y.t_conn_dc = b.s.state == PIANO_CPS_CC ? 500 : 300;}},
+  };
+  for (const Row &r : rows) {
+    Bench b;
+    if (r.setup) r.setup(b);
+    b.fault = r.f;
+    uint64_t last = 0;
+    unsigned starts = 0;
+    for (unsigned i = 0; i < 36000; ++i) {
+      b.tick();
+      if (!(b.p.events & PIANO_CPS_EV_START)) continue;
+      CHECKN(!last || b.now - last >= 5000, r.what);
+      last = b.now; ++starts;
+    }
+    CHECKN(starts == r.most && b.s.sessions == starts && b.s.exits[r.why] == starts, r.what);
+    CHECKN(b.s.state == PIANO_CPS_LATCHED && !b.d.switching && b.p.sleep_ready && !b.handbackWhileOn, r.what);
+    std::printf("  %-48s %-11s %2u session(s) in an hour\n", r.what, piano_cp_exit_name(r.why), starts);
+    b.fault = nullptr; b.ack = b.busFollows = b.buckObeys = true; b.capMa = 100000;
+    b.y.t_warm_dc = 260; b.y.t_conn_dc = 300; b.y.cells_valid = 1;
+    ++b.y.attach_seq; b.source();
+    CHECKN(b.toCC(), r.what);
+  }
 }
 
-// chgfast floor a (2026-12-01): the parallel-managed buck keeps its input row (the fixed 9 V row here) while the PPS start word
-// waits in SET_START instead of the 0 mA barrier, and two START_FAILs latch the pump for the attach (a new attach clears it).
-static void chgfastStartFail() {
+// 2026-11-24: a source that stays at about 100 mA. In the opening it never reaches 600 mA; in CC 5 s without it end the session.
+static void stall() {
   Bench b;
-  b.c.mca = 1; b.c.fast = 1;
-  b.d.ctrl2_valid = 1;   // the mca path's live-safety read
-  b.y.mca_entry = b.y.mca_ready = 1;
-  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000;   // HV_PD_ROW_MA's row, as the policy holds it at 9 V
-  b.y.buck_readback = 1;
-  b.autoAck = false;   // the word is queued but never taken: tonight's live signature
-  b.run();
-  CHECK(b.until(PIANO_CPS_SET_START, 15000));
-  b.tick(100);   // the first SET_START call asks the word
-  CHECK(b.ppsWords.size() == 1);
-  bool held = false;
-  for (int i = 0; i < 20 && !held; i++) {
-    held = (b.p.out.req_valid & PIANO_CP_REQ_BUCK) && b.p.out.buck_icl_ma == 1600 && b.p.out.buck_fcc_ma == 3000;
-    if (!held) b.tick(100);
-  }
-  CHECK(held);   // the row, not 0/500: the input stays up while the word waits
-  b.ticks(80);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_START_FAIL);
-  CHECK(b.s.start_fails == 1);
-  CHECK(b.s.state == PIANO_CPS_IDLE);   // one failure: retryable, not latched
-  // the policy re-applies its row while the session is idle, then the session starts again
-  b.y.volt_pending = 0;   // the filter's drop cleared the queued word (the real worker's behavior)
-  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000; b.y.buck_readback = 1;
-  b.now += 61000;   // past the retry
-  b.run();
-  CHECK(b.until(PIANO_CPS_SET_START, 15000));
-  bool latchSeen = false;
-  for (int i = 0; i < 80 && !latchSeen; i++) {
-    b.tick(100);
-    latchSeen = b.s.state == PIANO_CPS_LATCHED && (b.p.events & PIANO_CPS_EV_LATCHED) != 0;
-  }
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_START_FAIL);
-  CHECK(b.s.start_fails == 2);
-  CHECK(b.s.state == PIANO_CPS_LATCHED);   // two: the pump is off for this attach
-  CHECK(latchSeen);
-  b.ticks(400);
-  CHECK(b.s.state == PIANO_CPS_LATCHED);   // it stays latched
-  ++b.y.service_generation;   // timed re-link with the same cable: preserve the fault budget
-  b.y.mca_entry = b.y.mca_ready = b.y.contract_valid = 0;
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_LATCHED && b.s.start_fails == 2);
-  ++b.y.attach_seq;   // the worker saw a physical replug while UCSI was quarantined
-  const size_t previous = b.ppsWords.size();
-  b.tick(100);
-  CHECK(b.s.start_fails == 0 && b.s.state == PIANO_CPS_IDLE);
-  b.ticks(40);
-  CHECK(b.ppsWords.size() == previous);
-  b.healthy(); b.y.attach_seq = 2; b.y.service_generation = 1;
-  b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
-  b.d.ctrl2_valid = 1; b.autoAck = true;
-  CHECK(b.until(PIANO_CPS_SET_START, 15000));
-  b.tick(100);
-  CHECK(b.ppsWords.size() == previous + 1);
+  CHECK(b.toCC());
+  b.ticks(50);
+  b.capMa = 100;
+  const uint64_t from = b.now;
+  while (b.s.state == PIANO_CPS_CC && b.now < from + 20000) b.tick();
+  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_STALL && b.now - from >= 4500 && b.now - from <= 6000);
+  CHECK(b.until(PIANO_CPS_IDLE, 3000) && b.handbacks == 1);
+  // a dip shorter than that does not
+  Bench c;
+  CHECK(c.toCC());
+  for (int n = 0; n < 5; ++n) {c.capMa = 100; c.ticks(40); c.capMa = 100000; c.ticks(40);}
+  if (c.s.state != PIANO_CPS_CC || c.s.total_errors) std::printf("  dips: %s last %s errors %u\n", piano_cp_state_name(c.s.state), piano_cp_exit_name(c.s.exit_reason), c.s.total_errors);
+  CHECK(c.s.state == PIANO_CPS_CC && !c.s.total_errors);
 }
 
-// chgalign round 3 item 2 (2026-12-01): the 6 A words go only after a post-start PD verified re-read from the firmware.
-// The session opens at the standard 5000 mA even fully verified; the first word above 5 A is a later step once the re-read
-// (post_start_verified) lands; a re-read gone 0/absent steps the word back to 5000 mA (the renewal clamps to the cap); a
-// genuine 0 above 5 A ends the session auth-lost (Ubuntu: stop above 5 A when verified != 1). Every word's current stays
-// within min(APDO, 6000, 67 W / mV).
-static void authStep() {
+// The battery's temperature and voltage inside a session: what each step does to the target, and where the pump leaves.
+static void batterySteps() {
   Bench b;
-  b.c.mca = 1; b.c.fast = 1;
-  b.d.ctrl2_valid = 1; b.d.stat_valid = 1;   // the mca path's live-safety reads
-  b.y.mca_entry = b.y.mca_ready = 1;
-  b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000;
-  b.y.buck_readback = 1;
-  b.y.apdo_ma = 6000;
-  b.d.mipps_verified = 1; b.d.source_budget_ma = 6000;
-  b.d.post_start_verified = 0;   // no re-read after the start yet: tonight's clamped start
-  b.run();
-  CHECK(b.until(PIANO_CPS_CC, 40000));
-  for (uint32_t w : b.ppsWords) CHECK((w & 0xffffu) * 50u <= 5000u);   // nothing above the standard budget before the re-read
-  b.d.post_start_verified = 1;   // the fresh re-read answered verified = 1
-  bool six = false;
-  for (int i = 0; i < 600 && !six; i++) {
-    b.tick(100);
-    for (uint32_t w : b.ppsWords) if ((w & 0xffffu) * 50u == 6000u) six = true;
+  CHECK(b.toCC());
+  b.ticks(100);
+  for (int dc = 300; dc < 450; dc += 10) {b.y.t_warm_dc = dc; b.ticks(10); CHECK(b.s.state == PIANO_CPS_CC);}
+  b.y.t_warm_dc = 449; b.ticks(10);
+  CHECK(b.s.state == PIANO_CPS_CC);
+  b.y.t_warm_dc = 450; b.tick();
+  CHECK(b.s.state == PIANO_CPS_STOPPING && b.s.exit_reason == PIANO_CPS_EXIT_TBAT);
+  // no restart from 45 down to 43, one below it
+  for (int dc : {450, 449, 440, 430}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
+  CHECK(b.s.gate == PIANO_CPS_GATE_RETRY);
+  b.y.t_warm_dc = 429; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
+  // the stock rows below: 18 C 12 A, 13 C 7232 mA, 8 C 4520 mA
+  struct Cold {int dc; uint32_t most;};
+  for (const Cold &c : {Cold{170, 7232}, Cold{120, 4520}, Cold{85, 4520}}) {
+    Bench k;
+    k.y.t_cool_dc = c.dc; k.y.t_warm_dc = c.dc + 5;
+    CHECK(k.toCC());
+    k.ticks(200);
+    CHECK(k.s.state == PIANO_CPS_CC && k.s.ibat_target_ma <= c.most && k.s.ibat_target_ma > 1500);
   }
-  CHECK(six);   // the first step above 5 A came after the re-read
-  CHECK(b.s.req_ma == PIANO_CP_BUDGET_VERIFIED_MA);
-  for (uint32_t w : b.ppsWords) CHECK((w & 0xffffu) * 50u <= 6000u);   // never above min(APDO, 6000, 67 W / mV)
-  b.d.post_start_verified = 0;   // the re-read gone absent (a hiccuped read): the budget is back at the standard
-  bool back = false;
-  for (int i = 0; i < 900 && !back; i++) {
-    b.tick(100);
-    if (!b.ppsWords.empty() && (b.ppsWords.back() & 0xffffu) * 50u == 5000u && b.s.req_ma == PIANO_CP_BUDGET_STANDARD_MA) back = true;
+  // the cell-voltage stop: above the float of the profile in force the pump leaves at once
+  for (int mv : {4481, 4500, 4551}) {
+    Bench v;
+    v.y.soc_pct = 95 - 6;
+    CHECK(v.toCC());
+    v.y.t_cool_dc = 120; v.y.t_warm_dc = 200;   // the cold profile: 4480 mV
+    v.y.vbat_max_mv = mv;
+    v.tick();
+    CHECK(v.s.exit_reason == PIANO_CPS_EXIT_TAPER && v.p.out.action == PIANO_CP_ACT_STOP);
   }
-  CHECK(back);   // the renewal stepped the word back to 5000 mA instead of letting the 6 A word sit
-  b.d.post_start_verified = 1;
-  bool six2 = false;
-  for (int i = 0; i < 600 && !six2; i++) {
-    b.tick(100);
-    if (!b.ppsWords.empty() && (b.ppsWords.back() & 0xffffu) * 50u == 6000u) six2 = true;
-  }
-  CHECK(six2);
-  b.d.mipps_verified = 0;   // a genuine PD_VERIFIED = 0 above 5 A
-  bool lost = false;
-  for (int i = 0; i < 100 && !lost; i++) {b.tick(100); lost = b.s.exit_reason == PIANO_CPS_EXIT_AUTH_LOST;}
-  CHECK(lost);
-  CHECK(b.s.state != PIANO_CPS_CC);
-  CHECK(b.s.faults_this_attach == 0);   // auth-lost is not a fault exit
 }
 
-static void latch() {
+// CV, the taper and the hand-back: the buck finishes the charge; no second pump session before a replug.
+static void taper() {
   Bench b;
-  for (int n = 0; n < 3; n++) {
-    CHECK(b.toCC() || b.s.state == PIANO_CPS_LATCHED);
-    b.d.faults = PIANO_CP_FAULT_HW;
-    b.ticks(10);
-    if (n < 2) {CHECK(b.s.state == PIANO_CPS_IDLE); b.now += 61000;}
+  CHECK(b.toCC());
+  for (int mv = 3900; mv <= 4540 && b.s.state != PIANO_CPS_STOPPING && b.s.state != PIANO_CPS_LATCHED; mv += 5) {
+    b.y.vbat_max_mv = mv; b.y.vbat_min_mv = mv - 8;
+    b.ticks(20);
+    CHECK(b.s.state == PIANO_CPS_CC || b.s.state == PIANO_CPS_CV || b.s.state == PIANO_CPS_STOPPING || b.s.state == PIANO_CPS_LATCHED);
   }
-  CHECK(b.s.state == PIANO_CPS_LATCHED);
-  CHECK(b.p.latched);
-  b.ticks(400);
-  CHECK(b.s.state == PIANO_CPS_LATCHED);
-  b.y.attach_seq = 2;   // a new attach
-  b.tick(100);
-  CHECK(b.s.state != PIANO_CPS_LATCHED);
-  CHECK(b.p.events & PIANO_CPS_EV_UNLATCHED);
+  for (int i = 0; i < 2000 && b.s.state == PIANO_CPS_CV; ++i) b.tick();
+  CHECK(std::find(b.states.begin(), b.states.end(), uint8_t(PIANO_CPS_CV)) != b.states.end());
+  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_TAPER);
+  CHECK(b.until(PIANO_CPS_LATCHED, 3000));
+  CHECK(b.handbacks == 1 && !b.handbackWhileOn && b.s.exits[PIANO_CPS_EXIT_TAPER] == 1 && !b.aboveCeiling);
+  b.tick();
+  CHECK(!b.p.owns_volt && b.p.sleep_ready && !b.s.total_errors);
+  b.y.vbat_max_mv = 4300; b.ticks(3000);
+  CHECK(b.s.sessions == 1);
+  ++b.y.attach_seq; b.source(); b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890;
+  CHECK(b.toCC());
+}
+
+// The cable pulled and put back in every state, slowly and faster than a poll.
+static void replug() {
+  for (int state = PIANO_CPS_BUCK_HOLD; state <= PIANO_CPS_LATCHED; ++state)
+    for (bool seen : {true, false}) {
+      Bench b;
+      const char *name = piano_cp_state_name(state);
+      if (state == PIANO_CPS_STOPPING || state == PIANO_CPS_LATCHED) {
+        CHECKN(b.toCC(), name);
+        b.d.faults = PIANO_CP_FAULT_HW; b.run();
+        if (state == PIANO_CPS_LATCHED) CHECKN(b.until(state), name);
+      } else if (state == PIANO_CPS_CV) {
+        CHECKN(b.toCC(), name);
+        b.y.vbat_max_mv = 4505; CHECKN(b.until(state, 5000), name);
+      } else {
+        CHECKN(b.until(state), name);
+      }
+      const size_t words = b.words.size();
+      const unsigned started = b.s.sessions;
+      if (seen) {b.y.attached = b.y.physical_sink = 0; b.y.mca_ready = b.y.pd_authenticated = b.d.mipps_done = b.d.mipps_verified = 0; b.ticks(20);}
+      ++b.y.attach_seq;
+      b.y.attached = b.y.physical_sink = 1; b.source();
+      b.y.pd_authenticated = b.d.mipps_done = b.d.mipps_verified = 0;   // the new adapter is not authenticated yet
+      b.ticks(100);
+      CHECKN(b.s.state == PIANO_CPS_IDLE && !b.d.switching && b.words.size() == words && b.s.gate == PIANO_CPS_GATE_AUTH, name);
+      CHECKN(b.s.sessions == started && !b.s.total_errors && !b.handbackWhileOn, name);
+      b.y.pd_authenticated = b.d.mipps_done = b.d.mipps_verified = 1; b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890;
+      CHECKN(b.toCC() && b.s.sessions == started + 1, name);
+    }
+  // a timed re-link on the same cable keeps the budget; a sleep in CC resumes
+  Bench b;
+  CHECK(b.toCC());
+  b.s.total_errors = 4;
+  ++b.y.service_generation; b.ticks(20);
+  CHECK(b.s.total_errors == 4 && b.s.exits[PIANO_CPS_EXIT_DETACH] == 1);
+}
+
+// The word above 5 A follows the firmware's verified read, each way.
+static void verifiedCurrent() {
+  Bench b;
+  b.fault = [](Bench &x) {x.d.post_start_verified = 0;};
+  CHECK(b.toCC());
+  b.ticks(300);
+  for (uint32_t w : b.words) CHECK((w & 0xffff) * 50 <= 5000);
+  b.fault = nullptr;
+  b.ticks(300);
+  CHECK(b.s.req_ma == 6000);
+  b.fault = [](Bench &x) {x.d.post_start_verified = 0;};
+  b.ticks(100);
+  CHECK(b.s.req_ma == 5000 && b.s.state == PIANO_CPS_CC);   // the renewal steps back, the session goes on
 }
 
 static void stuck() {
   Bench b;
   CHECK(b.toCC());
   b.pumpObeys = false;   // CHG_EN keeps reading set
-  b.y.attached = 1; b.y.health_hold = 1;
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_STOPPING);
-  CHECK(!b.p.handback);
-  CHECK(!b.p.sleep_ready);
-  b.ticks(10);
-  CHECK(b.s.state == PIANO_CPS_STOPPING);
-  CHECK(!b.p.handback);   // the source is held while the pump may still switch
-  b.ticks(12);
-  CHECK(b.s.state == PIANO_CPS_LATCHED);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_STUCK);
-  unsigned stops = 0;
-  for (int a : b.actions) stops += a == PIANO_CP_ACT_STOP;
-  CHECK(stops >= 3);   // asked again every 500 ms
-}
-
-static void guardStuck() {
-  Bench b;
-  CHECK(b.toCC());
   b.y.health_hold = 1;
-  b.tick(100);
+  b.tick();
   CHECK(b.s.state == PIANO_CPS_STOPPING);
-  b.ticks(3);
-  b.d.faults = PIANO_CP_FAULT_STOP_STUCK;   // the guard found CHG_EN still set (and stopped it again)
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_LATCHED);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_STUCK);
+  b.ticks(100);
+  CHECK(b.s.state == PIANO_CPS_STOPPING && b.s.exit_reason == PIANO_CPS_EXIT_STUCK && !b.handbacks && !b.p.sleep_ready);
+  CHECK(b.count(PIANO_CP_ACT_STOP) >= 15);   // asked again every 500 ms; the source is held while the pump may still switch
+  b.pumpObeys = true;
+  b.ticks(20);
+  CHECK(b.s.state == PIANO_CPS_LATCHED && b.handbacks == 1 && !b.handbackWhileOn);
+  Bench g;
+  CHECK(g.toCC());
+  g.y.health_hold = 1; g.ticks(2);
+  g.d.faults = PIANO_CP_FAULT_STOP_STUCK; g.ticks(10);   // the driver's guard found it still set
+  CHECK(g.s.state == PIANO_CPS_LATCHED && g.s.exits[PIANO_CPS_EXIT_STUCK] == 1);
 }
 
-static void derateTdie() {
+static void derate() {
   Bench b;
   CHECK(b.toCC());
-  b.ticks(100);
-  const uint32_t full = b.s.ibat_target_ma;
-  b.d.adc.tdie_dc = 1205;
-  b.ticks(7);    // one CC step (700 ms)
-  CHECK(b.s.ibat_target_ma <= full - 200);
-  CHECK(b.p.events & PIANO_CPS_EV_DERATE || b.s.derate_ma < PIANO_CPS_IBAT_MAX_MA);
-  // held hot, the target keeps coming down 200 mA a poll; below the 2500 mA exit current the buck takes over (no fault)
-  uint32_t last = b.s.ibat_target_ma;
-  bool monotone = true;
-  for (int i = 0; i < 700 && b.s.state == PIANO_CPS_CC; i++) {b.tick(100); if (b.s.ibat_target_ma > last) monotone = false; last = b.s.ibat_target_ma;}
-  CHECK(monotone);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_TAPER);
-  CHECK(b.s.faults_this_attach == 0);
-  Bench r;
-  CHECK(r.toCC());
-  r.d.adc.tdie_dc = 1205; r.ticks(14);
-  const uint32_t low = r.s.derate_ma;
-  r.d.adc.tdie_dc = 1140; r.ticks(7);
-  CHECK(r.s.derate_ma == low + 50);   // a quarter of the 200 mA step
-}
-
-static void budget() {
-  Bench b;
-  b.y.apdo_ma = 3000;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == 3000);
-  b.y.apdo_ma = 6100;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == PIANO_CPS_STAGE_IBUS_MA);   // the stage limit binds below both budgets
-  b.d.mipps_verified = 0; b.d.source_budget_ma = 6000;   // not verified: 5000 whatever the field says
-  b.y.apdo_ma = 6000;
-  piano_cp_in d2 = b.d; d2.mipps_verified = 1;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == piano_cp_ibus_budget(&b.y, &d2, 9000));   // both above the stage limit
-  b.y.src_kind = PIANO_CPS_SRC_QC35;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == 2100);   // 4200 / 2
-  b.y.src_kind = PIANO_CPS_SRC_QC3B;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == 2500);
-  b.y.src_kind = PIANO_CPS_SRC_NONE;
-  CHECK(piano_cp_ibus_budget(&b.y, &b.d, 9000) == 0);
-  // the request's current: the standard budget without MiPPS, the APDO's when below it
-  Bench v; v.y.apdo_ma = 6000; v.run(); CHECK(v.until(PIANO_CPS_ENABLING, 15000));
-  CHECK(!v.ppsWords.empty() && (v.ppsWords[0] & 0xffffu) * 50u == 5000u);
-  // chgalign B2: the verified budget needs the post-start re-read too; the start word always goes at 5000 mA without it
-  Bench w; w.y.apdo_ma = 6000; w.d.mipps_verified = 1; w.d.source_budget_ma = 6000; w.run(); CHECK(w.until(PIANO_CPS_ENABLING, 15000));
-  CHECK(!w.ppsWords.empty() && (w.ppsWords[0] & 0xffffu) * 50u == 5000u);
-  Bench r; r.y.apdo_ma = 6000; r.d.mipps_verified = 1; r.d.source_budget_ma = 6000; r.d.post_start_verified = 1;
-  r.run(); CHECK(r.until(PIANO_CPS_ENABLING, 15000));
-  CHECK(!r.ppsWords.empty() && (r.ppsWords[0] & 0xffffu) * 50u == 6000u);
-}
-
-static void qc3() {
-  Bench b;
-  b.c.qc3 = 1;
-  b.y.src_kind = PIANO_CPS_SRC_QC3B;
-  b.y.contract_pps = 0; b.y.vbus_mv = 5000; b.y.apdo_ma = 0; b.y.apdo_min_mv = b.y.apdo_max_mv = 0;
-  b.run();
-  CHECK(b.until(PIANO_CPS_SET_START, 12000));
-  CHECK(b.until(PIANO_CPS_ENABLING, 8000));
-  // 8100 mV from 5000 in 200 mV pulses: 16
-  CHECK(b.y.qc_pulses_taken == 16);
-  CHECK(b.ppsWords.empty());
-  CHECK(b.until(PIANO_CPS_CC, 5000));
-  b.ticks(100);
-  CHECK(b.s.ibat_target_ma <= PIANO_CPS_QC3B_IBAT_MA);
-  b.y.attached = 0;
-  b.ticks(3);
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_DETACH);
-  bool hb = false;
-  for (int i = 0; i < 12; i++) {if (b.p.handback) {hb = true; CHECK(b.p.handback_prop == PIANO_CHG_QC_VOLT);} b.tick(100);}
-  CHECK(hb || b.s.state == PIANO_CPS_IDLE);
+  b.ticks(200);
+  const uint32_t full = b.s.ibus_target_ma;
+  b.d.adc.tdie_dc = 1199; b.ticks(20);
+  CHECK(b.s.ibus_target_ma >= full);
+  b.d.adc.tdie_dc = 1200; b.ticks(5);
+  CHECK(b.s.ibus_target_ma == full - 200 || b.s.ibus_target_ma == full - 400);
+  b.ticks(300);
+  CHECK(b.s.state == PIANO_CPS_CC && b.s.derate_ma == 1000 && !b.s.total_errors);
+  b.d.adc.tdie_dc = 1140; b.ticks(5);
+  CHECK(b.s.derate_ma == 1050);              // back a quarter as fast
+  // one pack 2 A above its share for two polls
+  Bench o;
+  CHECK(o.toCC());
+  o.ticks(50);
+  o.fault = [](Bench &x) {x.y.ibat_a_ma = 6900; x.y.ibat_b_ma = 100; x.y.t_skin_dc = 390;};
+  o.ticks(12);
+  CHECK(o.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP);
 }
 
 static void allowlist() {
-  PianoCpConfig c; piano_cp_config_default(&c);
-  CHECK(piano_cp_write_allowed(&c, PIANO_CHG_PPS, (8100u / 20) << 16 | 5000u / 50, 4));
-  CHECK(piano_cp_write_allowed(&c, PIANO_CHG_PPS, (11000u / 20) << 16 | 6000u / 50, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PPS, (11020u / 20) << 16 | 5000u / 50, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PPS, (4980u / 20) << 16 | 5000u / 50, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PPS, (9000u / 20) << 16 | 6050u / 50, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PPS, (9000u / 20) << 16 | 950u / 50, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PPS, (9000u / 20) << 16 | 5000u / 50, 2));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_QC_PULSE, PIANO_CHG_QC_UP, 1));   // QC only with cfg.qc3
-  c.qc3 = 1;
-  CHECK(piano_cp_write_allowed(&c, PIANO_CHG_QC_PULSE, PIANO_CHG_QC_UP, 1));
-  CHECK(piano_cp_write_allowed(&c, PIANO_CHG_QC_PULSE, PIANO_CHG_QC_DOWN, 1));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_QC_PULSE, 0x30, 1));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_ICL, 3000, 4));
-  CHECK(!piano_cp_write_allowed(&c, PIANO_CHG_PD_FIXED, 9000, 4));
+  const auto word = [](uint32_t mv, uint32_t ma) {return (mv / 20) << 16 | ma / 50;};
+  CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, word(8100, 5000), 4) && piano_cp_write_allowed(PIANO_CHG_PPS, word(11000, 6000), 4));
+  CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(11020, 5000), 4) && !piano_cp_write_allowed(PIANO_CHG_PPS, word(4980, 5000), 4));
+  CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(9000, 6050), 4) && !piano_cp_write_allowed(PIANO_CHG_PPS, word(9000, 950), 4));
+  CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(9000, 5000), 2));
+  CHECK(!piano_cp_write_allowed(PIANO_CHG_ICL, 3000, 4) && !piano_cp_write_allowed(PIANO_CHG_PD_FIXED, 9000, 4));
 }
 
 static void sleepHandover() {
   Bench b;
   CHECK(b.toCC());
   b.pumpObeys = false;
-  b.y.sleep_pending = 1; b.y.awake = 0;
-  b.tick(100);
-  CHECK(b.s.state == PIANO_CPS_STOPPING);
-  CHECK(!b.p.sleep_ready);
-  CHECK(b.p.out.action == PIANO_CP_ACT_STOP);
-  b.d.switching = 0;   // CHG_EN reads clear
-  b.tick(100);
-  CHECK(!b.p.handback);   // the driver's guard (500 ms) re-reads CHG_EN first
-  CHECK(!b.p.sleep_ready);
-  bool hb = false;
-  for (int i = 0; i < 10 && !hb; i++) {b.tick(100); hb = b.p.handback; if (hb) CHECK(!b.p.sleep_ready);}
-  CHECK(hb);
-  b.tick(100);
+  b.y.sleep_pending = 1; b.tick();
+  CHECK(b.s.state == PIANO_CPS_STOPPING && !b.p.sleep_ready);
+  b.d.switching = 0; b.d.stop_proven = 1; b.tick();
+  CHECK(!b.handbacks && !b.p.sleep_ready);     // the 500 ms guard
+  b.ticks(6);
+  CHECK(b.handbacks == 1);
+  b.tick();
   CHECK(b.p.sleep_ready);
-  // awake again: no session before the settle
-  b.y.sleep_pending = 0; b.y.awake = 1; b.pumpObeys = true;
-  b.ticks(50);
-  CHECK(b.s.state == PIANO_CPS_IDLE);
-  CHECK(b.until(PIANO_CPS_BUCK_HOLD, 8000));
+  b.y.awake = 0; b.ticks(20);
+  b.y.awake = 1; b.y.sleep_pending = 0; b.pumpObeys = true; b.source();
+  b.ticks(20); CHECK(b.s.state == PIANO_CPS_IDLE);
+  CHECK(b.toCC() && !b.s.total_errors);
 }
 
 static void requestsBounded() {
-  // a long session with the pack voltage creeping up: every request within the APDO, 2 x VBAT + 2000 and 11 V
-  Bench b;
-  b.y.apdo_max_mv = 9500;
-  CHECK(b.toCC());
-  for (int i = 0; i < 3000 && b.s.state == PIANO_CPS_CC; i++) {
-    if (i % 50 == 0 && b.y.vbat_max_mv < 4300) {b.y.vbat_max_mv += 10; b.y.vbat_min_mv += 10;}
-    b.tick(100);
+  for (uint32_t top : {8600u, 9500u, 11000u}) {
+    Bench b;
+    b.y.apdo_max_mv = top;
+    CHECK(b.toCC());
+    for (int i = 0; i < 6000 && b.s.state != PIANO_CPS_LATCHED; ++i) {
+      if (i % 50 == 0 && b.y.vbat_max_mv < 4500) {b.y.vbat_max_mv += 5; b.y.vbat_min_mv += 5;}
+      b.tick();
+    }
+    CHECK(!b.aboveCeiling && !b.pendingWrites);
+    for (uint32_t w : b.words) CHECK((w >> 16) * 20 <= top);
   }
-  CHECK(b.raisesAboveCeiling == 0);
-  for (uint32_t w : b.ppsWords) CHECK((w >> 16) * 20u <= 9500u);
+  // a step up waits for the bus to follow the last one
+  Bench b;
+  CHECK(b.toCC());
+  b.busFollows = false; b.onBusMv = b.s.req_mv - 1500;
+  const uint32_t at = b.s.req_mv;
+  bool held = false;
+  for (int i = 0; i < 40; ++i) {b.tick(); held |= (b.p.events & PIANO_CPS_EV_UNCONFIRMED) != 0; CHECK(b.s.req_mv <= at);}
+  CHECK(held || b.s.state != PIANO_CPS_CC);
+}
+
+static void statusLine() {
+  Bench b;
+  pianopower::PumpStatus v{"PPS", true, "9 V", 600, 3900, 3890, 260, 300, 310, 0};
+  char text[640];
+  b.tick();
+  pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
+  CHECK(std::string(text) == "pump state=idle gate=settle adapter=PPS auth=yes rung=9 V ask=0mV/0mA bus=5000mV/0mA buck=0mA batt=600mA "
+                             "cell=3890-3900mV tbat=260 tconn=300 tskin=310 tdie=0 sessions=0 carried=0 errors=0 last=none exits=none");
+  CHECK(b.toCC());
+  b.ticks(100);
+  pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
+  CHECK(std::strstr(text, "state=cc gate=running") && std::strstr(text, "rung=pump") && std::strstr(text, "sessions=1 carried=1"));
+  char ask[48];
+  std::snprintf(ask, sizeof ask, " ask=%umV/%umA bus=%dmV/%dmA", b.s.req_mv, b.s.req_ma, b.d.adc.vbus_mv, b.d.adc.ibus_ma);
+  CHECK(std::strstr(text, ask));
+  b.y.t_warm_dc = 450; b.ticks(10); b.s.exits[PIANO_CPS_EXIT_STALL] = 2;
+  pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
+  CHECK(std::strstr(text, "last=tbat exits=tbat:1,stall:2"));
+  // every reason at its widest fits what PianoPower gives it, and a short buffer is cut, not overrun
+  for (auto &n : b.s.exits) n = 65535;
+  pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
+  const std::string full = text;
+  CHECK(full.size() < sizeof text - 1 && full.find("stall:65535") != std::string::npos);
+  for (size_t cap = 1; cap < full.size(); cap += 7) {
+    std::vector<char> small(cap);
+    pianopower::pumpStatusText(small.data(), cap, v, b.s, b.p, b.y, b.d);
+    CHECK(std::string(small.data()) == full.substr(0, cap - 1));
+  }
 }
 
 // the buck side: piano_charge_cp_handback puts the strict session on its barrier, then vSafe5V, never a raise first
@@ -589,20 +605,13 @@ static void buckHandback() {
   s.started = 1; s.attached = 1; s.type = PIANO_CHG_T_PPS; s.icl_set = 500; s.fcc_set = 500;
   s.enable_set = 1; s.fv_set = 4400;
   const uint32_t word = (8600u / 20) << 16 | 5000u / 50;
-  piano_charge_cp_handback(&s, PIANO_CHG_PPS, word, 50000);
+  piano_charge_cp_handback(&s, word, 50000);
   CHECK(s.volt_set_prop == PIANO_CHG_PPS && s.volt_set_value == word);
   CHECK(s.volt_want_prop == PIANO_CHG_PD_FIXED && s.volt_want_value == 5000);
   CHECK(s.contract_transition && s.transition_ma == 500);
   CHECK(s.contract_mode_change);
   CHECK(s.hv == PIANO_CHG_HV_OFF);
   CHECK(s.hv_retry_ms == 50000 + 15000);
-  PianoChargeState q;
-  piano_charge_init(&q);
-  q.hv = PIANO_CHG_HV_BLOCKED;
-  piano_charge_cp_handback(&q, PIANO_CHG_QC_VOLT, 8100, 1000);
-  CHECK(q.volt_want_prop == PIANO_CHG_QC_VOLT && q.volt_want_value == 5000);
-  CHECK(q.hv == PIANO_CHG_HV_BLOCKED && q.hv_qc);
-  CHECK(!q.contract_mode_change);
 }
 
 // the glue: the system side from the buck's input and state
@@ -628,10 +637,8 @@ static void glue() {
   s.attached = 1; s.icl_set = 1600; s.fcc_set = 3000;
   PianoCpSys y;
   piano_charge_cp_sys(&c, &in, &s, &y);
-  CHECK(y.contract_valid && !y.contract_pps && y.contract_mv == 9000);
-  CHECK(y.src_kind == PIANO_CPS_SRC_PPS);
-  CHECK(y.apdo_max_mv == 16000 || y.apdo_max_mv == 11000);   // the one reaching furthest (2 A or more)
-  CHECK(y.apdo_ma >= 2000);
+  CHECK(y.contract_valid);
+  CHECK(y.src_kind == PIANO_CPS_SRC_NONE && !y.apdo_ma);   // the PPS object comes from the codec's observation (CpMcaObservation)
   CHECK(y.soc_entry_max == 77 && !y.health_hold);
   CHECK(y.conn_valid && y.t_conn_dc == 330);
   in.valid |= PIANO_CHG_IN_NTC | PIANO_CHG_IN_ENABLE;
@@ -659,46 +666,26 @@ static void glue() {
   CHECK(y.health_hold);
   in.contract_notify_pending = 1;   // a notification in flight hides the contract
   piano_charge_cp_sys(&c, &in, &s, &y);
-  CHECK(!y.contract_valid && y.src_kind == PIANO_CPS_SRC_NONE);
-}
-
-// charge/mipps2 ladder (UBUNTU-COMPARE.md): the pump never starts while the buck's ladder holds it (not at a confirmed 5 V after
-// MiPPS or a confirmed 9 V), and a PPS step up goes out only after the previous word is taken with the bus following it.
-static void ladder() {
-  {Bench b; b.y.ladder_hold = 1; b.ticks(300);
-   CHECK(b.s.state == PIANO_CPS_IDLE && b.ppsWords.empty());
-   CHECK(!piano_cp_may_start(&b.c, &b.y, &b.d, &b.s));
-   b.y.ladder_hold = 0; CHECK(piano_cp_may_start(&b.c, &b.y, &b.d, &b.s));
-   CHECK(b.until(PIANO_CPS_CC, 40000));}
-  {Bench b; CHECK(b.toCC());
-   uint32_t top = 0;
-   for (uint32_t w : b.ppsWords) top = std::max(top, (w >> 16) * 20);
-   b.busLag = true; b.y.vbus_mv = (int32_t)b.s.req_mv - 1500;   // the last step's bus never arrives
-   const size_t n = b.ppsWords.size();
-   bool held = false;
-   for (unsigned i = 0; i < 60; ++i) {b.tick(100); if (b.p.events & PIANO_CPS_EV_UNCONFIRMED) held = true;}
-   for (size_t i = n; i < b.ppsWords.size(); ++i) CHECK((b.ppsWords[i] >> 16) * 20 <= top);   // never higher than before
-   CHECK(held);
-   CHECK(!piano_cp_may_start(&b.c, &b.y, &b.d, &b.s));}   // not idle: no second start
+  CHECK(!y.contract_valid);
 }
 
 int main() {
   ladder();
   gates();
-  happyPath();
+  goesFirst();
   exits();
-  startFailures();
-  chgfastStartFail();
-  authStep();
-  latch();
+  bounded();
+  stall();
+  batterySteps();
+  taper();
+  replug();
+  verifiedCurrent();
   stuck();
-  guardStuck();
-  derateTdie();
-  budget();
-  qc3();
+  derate();
   allowlist();
   sleepHandover();
   requestsBounded();
+  statusLine();
   buckHandback();
   glue();
   std::printf("cp_session_host: %u checks, %u failures\n", checks, failures);

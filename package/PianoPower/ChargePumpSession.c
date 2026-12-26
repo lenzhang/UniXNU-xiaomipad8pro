@@ -311,22 +311,24 @@ static void finish(Ctx *x)
     if (s->exits[why] < 0xffff) s->exits[why]++;
     /* The reference's budgets (xiaomi_mca.c: 11 errors, or 5 of the chip in a row, leave the pump off until the next attach).
      * Every exit counts but the clean ones and the four protections with their own three strikes. A bus that collapses under the
-     * pump with the source still on the port (detach, same source) counts: it would repeat at once. */
+     * pump with the source still on the port (detach, same source) counts: it would repeat at once. A session that ends after the
+     * replug leaves nothing to the new attach: its budgets start empty. */
+    const int replugged = s->active_attach != x->sys->attach_seq;
     const int clean = why == PIANO_CPS_EXIT_SLEEP || why == PIANO_CPS_EXIT_HEALTH || why == PIANO_CPS_EXIT_LOAN ||
-                      why == PIANO_CPS_EXIT_TAPER || (why == PIANO_CPS_EXIT_DETACH && !same_source);
+                      why == PIANO_CPS_EXIT_TAPER || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
     uint8_t *strikes = guard_strikes(s, why);
     if (!clean && !strikes && !(why == PIANO_CPS_EXIT_START_FAIL && s->errors)) s->total_errors++;
-    if (why == PIANO_CPS_EXIT_I2C || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_ENABLE_FAIL) s->consecutive_i2c++;
-    if (why == PIANO_CPS_EXIT_START_FAIL || why == PIANO_CPS_EXIT_BUCK || why == PIANO_CPS_EXIT_STALL) s->start_fails++;
+    if (!clean && (why == PIANO_CPS_EXIT_I2C || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_ENABLE_FAIL)) s->consecutive_i2c++;
+    if (!clean && (why == PIANO_CPS_EXIT_START_FAIL || why == PIANO_CPS_EXIT_BUCK || why == PIANO_CPS_EXIT_STALL)) s->start_fails++;
     int guard_latched = 0;
     if (same_source && strikes) {
         if (*strikes < GUARD_STOP_LIMIT) ++*strikes;
         guard_latched = *strikes >= GUARD_STOP_LIMIT;
     }
-    const int terminal = guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->consecutive_i2c >= PIANO_CPS_I2C_ERRORS_MAX ||
+    const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->consecutive_i2c >= PIANO_CPS_I2C_ERRORS_MAX ||
         s->start_fails >= START_FAILS_MAX || why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
         why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_WATCHDOG ||
-        why == PIANO_CPS_EXIT_CELL_OCP || why == PIANO_CPS_EXIT_BUS_HIGH || why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK;
+        why == PIANO_CPS_EXIT_CELL_OCP || why == PIANO_CPS_EXIT_BUS_HIGH || why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK);
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->taper_polls = 0; s->stall_polls = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->buck_step = 0;
