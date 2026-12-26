@@ -27,7 +27,7 @@ public:
     };
 
     // Match the memory allowance of the shader artifact cache. Charge live
-    // compiler storage (estimated for NIR) and the page-rounded program BO.
+    // compiler storage and the page-rounded program BO.
     explicit PipelineCache(uint64_t budget = 64u << 20) : budget_(budget) {}
     Entry get(DirectShaderKey key, bool require_hit, const std::function<Entry()>& compile);
     PipelineCacheStats stats(bool try_only = false) const;
