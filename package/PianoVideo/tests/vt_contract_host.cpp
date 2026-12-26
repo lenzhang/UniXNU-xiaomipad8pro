@@ -436,11 +436,29 @@ static void hevcConfigSeiTests() {
       CHECK(parsed == (config != invalid));
       CHECK((parsed && active.same(candidate)) == (config == f.hvcc || config == fourArrays));
     }
+    for (unsigned depth : {8u, 10u}) {
+      const Vui full{.fullRange=true, .ticks=1};
+      const Fixture coded(depth, true, width, height, level, 0, 2, &full);
+      const auto request = hevcFormatRequest(cc("dsta"), extensions(coded.hvcc), width, height);
+      CHECK(vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide));
+      CHECK(candidate.pixelFormat() == cc(depth == 10 ? "xf20" : "420f"));
+    }
     for (auto kind : {cc("sinf"), cc("avcC"), cc("colr")}) {
       auto ext = extensions(fourArrays);
       const uint8_t fullRange[] = {'n', 'c', 'l', 'x', 0, 1, 0, 1, 0, 1, 0x80};
       appendAtom(ext, kind, fullRange, kind == cc("colr") ? sizeof(fullRange) : 0);
       const auto request = hevcFormatRequest(cc("dsta"), ext, width, height);
+      if (kind == cc("colr")) {
+        CHECK(vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide));
+        CHECK(candidate.pixelFormat() == cc("420v")); // explicit limited-range SPS
+        const Fixture noVui(8, true, width, height, level);
+        ext = extensions(noVui.hvcc);
+        appendAtom(ext, kind, fullRange, sizeof fullRange);
+        const auto container = hevcFormatRequest(cc("dsta"), ext, width, height);
+        CHECK(vtcontract::formatRequest(container.data(), container.size(), format, &candidate, wide));
+        CHECK(candidate.pixelFormat() == cc("420f"));
+        continue;
+      }
       CHECK(!vtcontract::formatRequest(request.data(), request.size(), format, &candidate, wide));
       CHECK(!strcmp(format.decision, "protected-or-codec-mismatch"));
     }
@@ -1041,6 +1059,15 @@ int main() {
   CHECK(!vtcontract::extent(0,UINT64_MAX,240,320,92160));
   vtcontract::Surface s; s.base=0x1000;s.size=115200;s.id=1;s.format=vtwire::cc("420v");s.planes=2;
   s.plane[0]={320,240,0,320,0};s.plane[1]={160,120,76800,320,0}; CHECK(vtcontract::surface(s));
+  auto full = s;
+  full.format = vtwire::cc("420f");
+  CHECK(vtcontract::surface(full,320,240,full.format));
+  full.format = vtwire::cc("xf20");
+  CHECK(!vtcontract::surface(full,320,240,full.format)); // short rows
+  full.size *= 2; full.plane[0].stride *= 2; full.plane[1].stride *= 2; full.plane[1].offset *= 2;
+  CHECK(vtcontract::surface(full,320,240,full.format));
+  --full.size;
+  CHECK(!vtcontract::surface(full,320,240,full.format));
   const auto allocation=s.size;s.size=uint64_t(vtcontract::kMaxSurfaceBytes)+1;CHECK(!vtcontract::surface(s));s.size=allocation;
   s.plane[1].nonlinear=1;CHECK(!vtcontract::surface(s));s.plane[1].nonlinear=0;
   s.plane[1].offset=76801;CHECK(!vtcontract::surface(s));

@@ -10,6 +10,7 @@
 // third-party VA-API backend choked on) and a trailing partial OBU.
 #pragma once
 #include <stdint.h>
+#include "PianoVideoRange.h"
 #include <string.h>
 namespace pianovideo { namespace av1 {
 constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // the AU caps in force, like AVC/HEVC/VP9
@@ -21,12 +22,13 @@ struct Config {
   uint32_t profile = 0, level = 0, bitDepth = 8, tier = 0, chromaSamplePosition = 0;
   uint32_t width = 0, height = 0;   // the active dimensions from the ImageDescription
   bool reducedHeader = false;       // reduced_still_picture_header implies show_frame
+  bool fullRange = false, rangeStated = false;
   bool valid() const { return width && height && profile == 0 && (bitDepth == 8 || bitDepth == 10) && !tier; }
   bool same(const Config &c) const { return profile == c.profile && level == c.level && bitDepth == c.bitDepth &&
     tier == c.tier && chromaSamplePosition == c.chromaSamplePosition && width == c.width && height == c.height; }
   uint32_t parameterBytes() const { return 0; }   // a TU goes to the bitstream slot unchanged
   uint32_t format() const { return 0x61763031u; } // av01
-  uint32_t pixelFormat() const { return bitDepth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+  uint32_t pixelFormat() const { return decodePixelFormat(bitDepth, fullRange); }
   uint32_t hfiProfile() const { return profile; }      // V4L2 av1_profile MAIN = 0
   uint32_t hfiLevel() const { return level; }          // the V4L2 av1_level menu index
   uint32_t hfiTier() const { return tier; }            // the TIER_AV1 cap: main tier 0
@@ -76,7 +78,7 @@ inline bool obuHeader(const uint8_t *p, uint32_t n, uint32_t at, ObuHead &h, con
 // depth before the tail is read). The timing info and the decoder model (5.5.3, 5.5.4) are read and skipped,
 // kept for nothing; so are the operating points beyond the first. A header that ends early or whose padding is
 // not one '1' bit is refused.
-inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c, const char **reason = nullptr) {
+inline bool sequenceHeader(const uint8_t *p, uint32_t n, Config &c, const char **reason = nullptr) {
   const auto refuse = [&](const char *why) { if (reason) *reason = why; return false; };
   if (!n) return refuse("seq-empty");
   uint32_t byte = 0, bit = 0;
@@ -150,7 +152,7 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c, const 
     // sRGB identity carries no color_range or chroma position bits and is 4:4:4 RGB, not a Main 4:2:0 stream.
     if (primaries == 1 && transfer == 13 && matrix == 0) return refuse("seq-srgb");
   }
-  read(1);                                   // color_range
+  c.fullRange = read(1); c.rangeStated = true; // color_range
   read(2);                                   // chroma_sample_position (Main is 4:2:0: no subsampling bits)
   read(1);                                   // separate_uv_delta_q
   read(1);                                   // film_grain_params_present
@@ -163,7 +165,7 @@ inline bool sequenceHeader(const uint8_t *p, uint32_t n, const Config &c, const 
 // metadata, padding and sized reserved OBUs beside them or alone (AV1-ISOBMFF 2.3.3: "zero or more OBUs,
 // zero or one sequence header") - no frame or tile data. An OBU without its size field must be the last one;
 // obuHeader bounds it to the rest of the tail and the sequence header's padding bits catch what follows it.
-inline bool configObus(const uint8_t *p, uint32_t n, const Config &c, const char **reason = nullptr, bool *reduced = nullptr) {
+inline bool configObus(const uint8_t *p, uint32_t n, Config &c, const char **reason = nullptr, bool *reduced = nullptr) {
   uint32_t at = 0;
   ObuHead h;
   while (at < n) {

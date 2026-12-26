@@ -33,7 +33,7 @@ int main() {
   }
   { uint8_t bad[20] = {2, 0, 21, 8, 0, 0, 0, 0, 0, 0}; CHECK(!codec::parseVp9(bad, sizeof bad, c)); }   // wrong version
   { uint8_t bad[12] = {1, 0, 21, 8, 0, 0, 0, 0}; CHECK(!codec::parseVp9(bad, sizeof bad, c)); }         // v1 shape in 12 bytes
-  // The admission table: profile 0 8-bit then profile 2 10-bit, limited-range 4:2:0 only.
+  // The admission table: profile 0 8-bit then profile 2 10-bit, unpacked records.
   struct V { uint32_t profile, level, depth, sub; bool ok; };
   const V table[] = {
     {0, 21, 8, 0x00, true}, {0, 0, 8, 0x00, true},    // level 0 (unspecified) admitted
@@ -41,13 +41,20 @@ int main() {
     {0, 10, 8, 0x00, true}, {0, 50, 8, 0x00, true},
     {1, 21, 8, 0x00, false}, {3, 21, 8, 0x00, false}, // profiles 1/3 refused
     {0, 21, 12, 0x00, false}, {0, 21, 10, 0x00, false}, {2, 41, 8, 0x00, false},   // wrong depths
-    {0, 21, 8, 0x01, false},                          // full range
+    {0, 21, 8, 0x01, false},                          // reserved byte in unpacked record
     {0, 21, 8, 0x02, false}, {0, 21, 8, 0x04, false}, {0, 21, 8, 0x06, false},     // 4:2:2/4:4:4
     {0, 51, 8, 0x00, true}, {0, 52, 8, 0x00, true}, {0, 62, 8, 0x00, true}, {0, 99, 8, 0x00, true},  // syntax includes levels declined at admission; an undefined byte is unspecified
   };
   for (const V &v : table) {
     const uint8_t rec[20] = {1, uint8_t(v.profile), uint8_t(v.level), uint8_t(v.depth), uint8_t(v.sub), 0, 0, 0, 0, 0};
     CHECK(codec::parseVp9(rec, sizeof rec, c) == v.ok);
+  }
+  for (bool ten : {false, true}) {
+    uint8_t packed[12] = {1, 0, 0, 0, uint8_t(ten ? 2 : 0), 51, uint8_t(ten ? 0xa3 : 0x83), 1, 1, 1, 0, 0};
+    CHECK(codec::parseVp9(packed, sizeof packed, c) && c.pixelFormat() == cc(ten ? "xf20" : "420f"));
+    CHECK(c.vp9.pixelFormat() == c.pixelFormat());
+    packed[6] += 2; // 4:2:2 cannot occupy this 4:2:0 layout
+    CHECK(!codec::parseVp9(packed, sizeof packed, c));
   }
   // FFmpeg/IINA write AV_LEVEL_UNKNOWN (-99 = 157) into the vpcC level byte, some writers 0xFF: an unspecified level, not a bad record.
   for (uint32_t unknown : {157u, 0xFFu, 9u, 63u, 22u, 53u}) {

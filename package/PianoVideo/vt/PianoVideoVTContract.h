@@ -199,7 +199,7 @@ inline bool plistData(const uint8_t *p,uint32_t n,const uint8_t *&bytes,uint32_t
 // dictionary is not pinned (hvcC is idxk 112, avcC 105; vpcC has no pinned index),
 // so the vp09 walk accepts the one datv entry whose bplist payload parses as an
 // admitted vpcC. The vpcC shape check is tight (12/20 bytes, version, profile
-// 0/2 with its tied depth, limited-range 4:2:0 and a defined level), and a second
+// 0/2 with its tied depth, 4:2:0 and an advisory level), and a second
 // parseable entry is refused, so no other configuration atom can be misread.
 inline bool vp9Configuration(const uint8_t *p,uint32_t n,codec::Config &incoming,
                              const uint8_t *&bytes,uint32_t &count) {
@@ -314,7 +314,7 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
     if (!(cfg.isHevc()?codec::parseHevc(p,n,incoming):codec::parseAvc(p,n,incoming,true))) return false;
     // fdsc repeats display metadata, not a request to resize the output.
     // Inherit the live aperture and any range supplied only at session start.
-    if (!cfg.isHevc() && !incoming.s.rangeStated) incoming.s.color |= cfg.s.color & avc::kFullRange;
+    if (!incoming.s.rangeStated) incoming.s.color |= cfg.s.color & avc::kFullRange;
     if (displayGeometry(incoming.s, cfg.s.width, cfg.s.height) && continues(cfg, incoming)) return true;
     if (overEnvelope && cfg.isHevc()) {
       codec::Rate rate{};
@@ -322,6 +322,8 @@ inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg,codec
     }
     return false;
   }
+  // A description may omit the range or add it. Only two stated ranges that differ are a change.
+  if (cfg.s.rangeStated && incoming.s.rangeStated && cfg.pixelFormat() != incoming.pixelFormat()) return false;
   return le32(dimensions.body) == cfg.s.width && le32(dimensions.body+4) == cfg.s.height && cfg.same(incoming);
 }
 __attribute__((noinline)) inline bool sampleFormat(const vtwire::Atom &fdsc,const codec::Config &cfg) {
@@ -670,9 +672,10 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
     if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
     if(vtwire::be32(colr.body)==cc("nclx")) {
-      const bool full = colr.size==11 && (colr.body[10]&0x80);
-      if(colr.size!=11 || (full && d.codec!=cc("avc1")))return false;
-      if(full && !parsed.s.rangeStated)parsed.s.color |= avc::kFullRange;   // the word of any of the SPSs goes first
+      if(colr.size < 11)return false;
+      // An explicit bitstream range wins over the container.
+      if ((colr.body[10] & 0x80) && !parsed.s.rangeStated)
+        parsed.s.color |= avc::kFullRange;
     }
   }
   parsed.hevcHighLevel = hevc && parsed.s.level > session::kWideHevcLevel;
@@ -765,7 +768,8 @@ inline bool layout(const native::Layout &l, uint64_t length) {
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
     uint64_t(l.yOffset) == uint64_t(l.cropTop)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
     uint64_t(l.uvOffset) == uint64_t(l.stride)*l.scanlines+uint64_t(l.cropTop/2)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
-    l.bytes <= length && l.bytes <= kMaxSurfaceBytes && (l.format == vtwire::cc(ten?"x420":"420v") || (l.format == enc::k420f && l.codec == vtwire::cc("avc1"))) &&
+    l.bytes <= length && l.bytes <= kMaxSurfaceBytes &&
+    (l.format == decodePixelFormat(l.bitdepth, false) || l.format == decodePixelFormat(l.bitdepth, true)) &&
     !(l.yOffset & (sampleBytes-1)) && !(l.uvOffset & (sampleBytes-1)) &&
     extent(l.yOffset,l.stride,l.height,uint64_t(l.width)*sampleBytes,l.bytes) &&
     extent(l.uvOffset,l.stride,l.height/2,uint64_t(l.width)*sampleBytes,l.bytes) &&
@@ -825,8 +829,9 @@ inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, b
     s.plane[1].offset >= s.plane[0].offset + uint64_t(height-1)*s.plane[0].stride + rowBytes;
 }
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
-  return s.format == format && (format == enc::k420v || format == enc::k420f || format == enc::kX420) &&
-    biPlanarSurface(s,width,height,format == enc::kX420);
+  const bool ten = format == enc::kX420 || format == vtwire::cc("xf20");
+  return s.format == format && (format == enc::k420v || format == enc::k420f || ten) &&
+    biPlanarSurface(s,width,height,ten);
 }
 // Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
 // IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does

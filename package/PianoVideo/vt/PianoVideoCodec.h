@@ -43,8 +43,7 @@ struct Config {
   uint32_t hfiLevel() const { return av1Mode ? av1.hfiLevel() : vp9Mode ? vp9.hfiLevel() : hevcMode ? hevc.hfiLevel() : avc.hfiLevel(); }
   uint32_t hfiTier() const { return hevcMode ? hevc.hfiTier() : av1Mode ? av1.hfiTier() : 0; }
   uint32_t format() const { return av1Mode ? 0x61763031u : vp9Mode ? 0x76703039u : hevcMode ? 0x68766331u : 0x61766331u; } // av01 / vp09 / hvc1 / avc1
-  // x420 / 420f / 420v. Only AVC admits full range: the samples go out as coded, under the label they need.
-  uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : s.color & avc::kFullRange ? 0x34323066u : 0x34323076u; }
+  uint32_t pixelFormat() const { return decodePixelFormat(depth, s.color & avc::kFullRange); }
 };
 inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
   if (!wide) return kHevcMaxLevel;
@@ -273,6 +272,8 @@ inline bool parseVp9(const uint8_t *p, uint32_t n, Config &c) {
   memset(&c, 0, sizeof(c)); c.vp9Mode = true; c.depth = 8;
   if (!vp9::parseVpcC(p, n, c.vp9)) return false;
   c.depth = c.vp9.bitDepth;
+  c.s.rangeStated = c.vp9.rangeStated;
+  if (c.vp9.fullRange) c.s.color = 0x14000003u | avc::kSignalType | avc::kFullRange;
   c.s.width = c.vp9.width; c.s.height = c.vp9.height;
   c.s.codedWidth = c.vp9.width; c.s.codedHeight = c.vp9.height;
   c.s.profile = c.vp9.profile; c.s.level = c.vp9.hfiLevel(); return true;
@@ -281,6 +282,8 @@ inline bool parseAv1(const uint8_t *p, uint32_t n, Config &c) {
   memset(&c, 0, sizeof(c)); c.av1Mode = true; c.depth = 8;
   if (!av1::parseAv1C(p, n, c.av1)) return false;
   c.depth = c.av1.bitDepth;
+  c.s.rangeStated = c.av1.rangeStated;
+  if (c.av1.fullRange) c.s.color = 0x14000003u | avc::kSignalType | avc::kFullRange;
   c.s.width = c.av1.width; c.s.height = c.av1.height;
   c.s.codedWidth = c.av1.width; c.s.codedHeight = c.av1.height;
   c.s.profile = c.av1.profile; c.s.level = c.av1.hfiLevel(); return true;
@@ -291,7 +294,7 @@ inline bool parseHevc(const uint8_t *p, uint32_t n, Config &c) {
   const hevc::Sps &s = c.hevc.s; c.depth = s.depth;
   c.s.id = s.id; c.s.width = s.width; c.s.height = s.height; c.s.codedWidth = s.codedWidth; c.s.codedHeight = s.codedHeight;
   c.s.left = s.left; c.s.top = s.top; c.s.right = s.right; c.s.bottom = s.bottom;
-  c.s.profile = s.pt.profile; c.s.level = s.pt.level; c.s.color = s.color; c.s.maxReorder = s.maxReorder;
+  c.s.profile = s.pt.profile; c.s.level = s.pt.level; c.s.color = s.color; c.s.rangeStated = s.color & avc::kSignalType; c.s.maxReorder = s.maxReorder;
   c.s.maxDpb = s.maxDpb; c.s.refs = s.maxDpb - 1; c.s.pocType = 0; c.s.pocBits = s.pocBits; return true;
 }
 struct Picture {

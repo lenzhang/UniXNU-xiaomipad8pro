@@ -381,7 +381,7 @@ inline bool config(const uint8_t *p, uint32_t n, Config &c) {
     }
   }
   if (at != n || !sets[0] || !sets[1] || !sets[2] || !vps(sets[0], lengths[0], c.v) ||
-      !sps(sets[1], lengths[1], c.v, c.s) || !pps(sets[2], lengths[2], c.s, c.p)) return false;
+      !sps(sets[1], lengths[1], c.v, c.s, true) || !pps(sets[2], lengths[2], c.s, c.p)) return false;
   memcpy(c.vps, sets[0], lengths[0]); memcpy(c.sps, sets[1], lengths[1]); memcpy(c.pps, sets[2], lengths[2]);
   c.vpsBytes = lengths[0]; c.spsBytes = lengths[1]; c.ppsBytes = lengths[2]; return true;
 }

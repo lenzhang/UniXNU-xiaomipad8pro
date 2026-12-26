@@ -8,6 +8,7 @@
 // frame type) and never parses coding syntax — the firmware validates that.
 #pragma once
 #include <stdint.h>
+#include "PianoVideoRange.h"
 #include <string.h>
 namespace pianovideo { namespace vp9 {
 constexpr uint32_t kAuNarrow = 1u << 20, kAuWide = 4u << 20;   // the AU caps in force, like AVC/HEVC
@@ -18,12 +19,13 @@ struct Config {
   uint32_t profile = 0, levelByte = 0, bitDepth = 8, chromaSubsampling = 0;
   uint32_t primaries = 0, transfer = 0, matrix = 0;   // carried, never gating
   uint32_t width = 0, height = 0;                     // the active dimensions from the ImageDescription
+  bool fullRange = false, rangeStated = false;
   bool valid() const { return width && height && (profile == 0 ? bitDepth == 8 : profile == 2 && bitDepth == 10); }
   bool same(const Config &c) const { return profile == c.profile && levelByte == c.levelByte &&
     bitDepth == c.bitDepth && chromaSubsampling == c.chromaSubsampling && width == c.width && height == c.height; }
   uint32_t parameterBytes() const { return 0; }   // a VP9 sample is a complete frame: nothing is prepended
   uint32_t format() const { return 0x76703039u; } // vp09
-  uint32_t pixelFormat() const { return bitDepth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+  uint32_t pixelFormat() const { return decodePixelFormat(bitDepth, fullRange); }
   uint32_t hfiProfile() const { return profile; }
   uint32_t hfiLevel() const {
     // WebKit's WebM parser supplies L1.0 even for UHD. For this wide
@@ -45,7 +47,8 @@ inline bool parseVpcC(const uint8_t *p, uint32_t n, Config &c) {
     // VP Codec ISO Media File Format Binding: FullBox v1/flags 0, followed
     // by the packed 8-byte VPCodecConfigurationRecord. Both 420 sitings work.
     if (p[1] || p[2] || p[3] || p[10] || p[11] ||
-        (p[6] & 1) || ((p[6] >> 1) & 7) > 1) return false;
+        ((p[6] >> 1) & 7) > 1) return false;
+    c.rangeStated = true; c.fullRange = p[6] & 1;
     c.profile = p[4]; c.levelByte = p[5]; c.bitDepth = p[6] >> 4;
     c.chromaSubsampling = p[6] & 0x0e;
     c.primaries = p[7]; c.transfer = p[8]; c.matrix = p[9];

@@ -418,7 +418,7 @@ int main() {
   { Seq q; CHECK(!std::strcmp(reasonOf(av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c)), "seq-bitdepth")); } // lying 8-bit header vs 10-bit record
   { Seq q; q.high = true; const auto r = av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c); codec::Config c10;
     CHECK(!*reasonOf(r) && parses(r, c10) && c10.av1.bitDepth == 10 && c10.depth == 10 &&
-          c10.av1.pixelFormat() == cc("x420") && c10.pixelFormat() == cc("x420")); }
+          c10.av1.pixelFormat() == cc("xf20") && c10.pixelFormat() == cc("xf20")); }
   { Seq q; q.mono = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-mono")); }
   { Seq q; q.level = 4; CHECK(!std::strcmp(reasonOf(av1Record(5, obuEx(1, sequenceHeader(q)))), "seq-level")); }
   { Seq q; q.transfer = 13; q.matrix = 0; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-srgb")); }   // sRGB identity
