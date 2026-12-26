@@ -748,9 +748,9 @@ inline bool extent(uint64_t offset, uint64_t stride, uint64_t rows, uint64_t wid
 inline bool layout(const native::Layout &l, uint64_t length) {
   const bool hevc=l.codec==vtwire::cc("hvc1"), vp9=l.codec==vtwire::cc("vp09"), av1=l.codec==vtwire::cc("av01"), ten=l.bitdepth==10;
   // The native side only reports admitted geometries; AVC's bounds here are its widest (codec::nativeAdmitted gates them).
-  const uint32_t vp9Width=ten?codec::kVp9MaxWidth:codec::kVp9WideWidth;
-  const uint32_t vp9Height=ten?codec::kVp9MaxHeight:codec::kVp9WideHeight;
-  const uint32_t vp9CodedHeight=ten?codec::kVp9MaxCodedHeight:codec::kVp9WideCodedHeight;
+  const uint32_t vp9Width=codec::kVp9WideWidth;
+  const uint32_t vp9Height=codec::kVp9WideHeight;
+  const uint32_t vp9CodedHeight=codec::kVp9WideCodedHeight;
   const uint32_t sampleBytes=ten?2:1,
     maxWidth=av1?codec::kAv1WideWidth:vp9?vp9Width:session::kWideHevcWidth,
     maxHeight=av1?codec::kAv1WideHeight:vp9?vp9Height:session::kWideHevcHeight;

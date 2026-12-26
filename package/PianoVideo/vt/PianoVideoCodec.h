@@ -11,7 +11,7 @@
 namespace pianovideo { namespace codec {
 // Wider codec envelopes are enabled by the native endpoint and its codec policy.
 constexpr uint32_t kHevcMaxLevel = 120, kHevcMaxWidth = 1920, kHevcMaxHeight = 1080, kHevcMaxCodedHeight = 1088;
-// The 1080p envelope retains profile 2. The wider envelope is profile 0 only.
+// Both VP9 depths use the same picture limits. The arena is sized for the actual depth.
 constexpr uint32_t kVp9MinSize = 96, kVp9MaxWidth = 1920, kVp9MaxHeight = 1080, kVp9MaxCodedHeight = 1088;
 constexpr uint32_t kVp9WideWidth = session::kMaxDecodeWidth, kVp9WideHeight = session::kMaxDecodeHeight,
                    kVp9WideCodedHeight = session::kMaxDecodeHeight;
@@ -199,7 +199,7 @@ inline Admission vp9Admission(const vp9::Config &v, bool wide, Rate &rate) {
       ((v.width | v.height) & 1) || v.width > kVp9WideWidth || v.height > kVp9WideHeight)
     return Admission::Envelope;
   const bool narrow = v.width <= kVp9MaxWidth && v.height <= kVp9MaxHeight;
-  if (!narrow && (!wide || v.profile != 0)) return Admission::Envelope;
+  if (!narrow && !wide) return Admission::Envelope;
   if (!rate.fitsWorkload(macroblocks(v.width, v.height), kCoreMbps)) return Admission::Workload;
   if (narrow) return Admission::Narrow;
   if (uint64_t(v.width) * v.height > vp9MaxSamples(v)) return Admission::Workload;

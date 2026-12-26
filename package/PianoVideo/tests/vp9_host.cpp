@@ -105,9 +105,9 @@ int main() {
         codec::Rate rate;
         rate.add(num,den,"matrix");
         // Above 4096 wide the envelope holds the picture, but level 5.1 (the row this stream declares) cannot: Workload.
-        const A want = w==1920 ? A::Narrow : !wide || profile ? A::Envelope : w>4096 ? A::Workload : A::Wide;
+        const A want = w==1920 ? A::Narrow : !wide ? A::Envelope : w>4096 ? A::Workload : A::Wide;
         CHECK(codec::vp9Admission(stream.vp9,wide,rate)==want);
-        CHECK(codec::nativeAdmitted(stream,wide)==(w==1920 || (wide && !profile && w<=4096)));
+        CHECK(codec::nativeAdmitted(stream,wide)==(w==1920 || (wide && w<=4096)));
         ++matrix;
       }
   codec::Rate sixty;
@@ -138,7 +138,12 @@ int main() {
     CHECK(vtcontract::layout(out,g.raw));
     CHECK(!vtcontract::layout(out,g.raw-1));
     out.bitdepth=10; out.format=cc("x420");
-    CHECK(!vtcontract::layout(out,g.raw));
+    CHECK(!vtcontract::layout(out,g.raw)); // reusing an 8-bit allocation is unsafe
+    session::Layout ten;
+    CHECK(ten.initVp9(w,2176,10));
+    const auto &t = ten.vp9Geometry;
+    out.bytes=t.raw; out.stride=t.stride; out.scanlines=t.scanlines; out.uvOffset=t.uvOffset;
+    CHECK(vtcontract::layout(out,t.raw) && !vtcontract::layout(out,t.raw-1));
   }
   CHECK(!session::Vp9Geometry::arenaBytes(8194,4352,11) && !session::Vp9Geometry::arenaBytes(7680,4352,12));
   std::printf("VP9 admission matrix: %u rows, 2 wide layouts passed through VT output checks\n",matrix);
