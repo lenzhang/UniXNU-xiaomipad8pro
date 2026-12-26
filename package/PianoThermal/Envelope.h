@@ -3,8 +3,8 @@
 // released beyond Android's comfort limits as long as the hardware temperatures stay safe). Portable; host-tested by
 // tests/envelope_host.cpp. Three limits, each one only ever lowering a ceiling:
 //
-//   1. the SoC junction: step down at the configured passive trip: 95 C, and 105 C only on strong external power in High Power with
-//      a battery under 45 C (JunctionEnvelope below). High Power with cool skin and battery also recovers sooner at 95 C.
+//   1. the SoC junction: step down at the configured passive trip (95 C by default, Cluster.h). High Power may recover sooner
+//      with cool skin and battery.
 //   2. the skin's touch safety (machdep.piano_cpufreq_skin_policy, root 0/1; boot default piano-cpufreq-skin-policy, 1): 1 = the curve
 //      below as the limiting skin curve in every Energy Mode, instead of the stock comfort scenes (Perf.h SceneCaps: normal steps
 //      from 37 C, nolimits at 51 C); 0 = those scenes exactly as before;
@@ -102,13 +102,11 @@ inline bool allowTopRetry(PerfMaxOptions options, bool lease, PowerSource measur
       thermal.valid && !thermal.cut && thermal.hotExcessDeci < 0;
 }
 
-// The CPU die trip. kOrdinaryJunctionC is stock's: the stock DT binds each cluster's cpufreq cooling device to its cpu-*-* zones at
-// 95 C with 8 C hysteresis (step_wise, 4 ms passive polling; android-ref root/rootcap/05-live.dtb). kMaxJunctionC, the highest value a
-// row, boot argument or sysctl can ask for, is the passive trip of the mainline board table (Tsens.h). Owner 2026-12-25: up to 105 C
-// while the battery is under 45 C, whatever the skin reads (limit 2 above keeps the touch safety). JunctionEnvelope grants anything
-// above 95 C in that state only, whatever asked for it.
-constexpr int kMinJunctionC = 85, kMaxJunctionC = 105, kOrdinaryJunctionC = 95;
-constexpr uint64_t kCoolTripSourceNs = 1000000000ull;  // the power source is measured this often while the 105 C state holds
+// kMaxJunctionC is the stock CPU die trip: the stock DT binds each cluster's cpufreq cooling device to its cpu-*-* zones at 95 C with
+// 8 C hysteresis (step_wise, 4 ms passive polling; android-ref root/rootcap/05-live.dtb, smooth-1220 round 7). Die limits are stock
+// and never relaxed (owner): no power state, boot argument or sysctl may set the CPU ceiling above it. The 105 C of the mainline board
+// table (Tsens.h) is the stock thermal-HAL node, which has no kernel cooling binding.
+constexpr int kMinJunctionC = 85, kMaxJunctionC = 95;
 
 inline int cpuHotWriteError(bool root, int hotC)
 {
@@ -120,14 +118,6 @@ inline ClusterTrips junctionEnvelope(ClusterTrips trips, bool highPowerEnvelope,
 {
   trips.coolRecovery = coolJunctionRecovery(highPowerEnvelope, skin, battery);
   return trips;
-}
-
-// The ceiling in force for a configured one: never above 95 C outside the 105 C state, nor above 105 C in it. 0 (no value) is the
-// ceiling itself, never a zone's own 105 / 118 C passive trip.
-inline uint32_t junctionCeilingC(uint32_t hotC, bool coolState)
-{
-  const uint32_t most = uint32_t(coolState ? kMaxJunctionC : kOrdinaryJunctionC);
-  return hotC && hotC < most ? hotC : most;
 }
 
 inline const char *batteryHeatName(BatteryHeat h)
@@ -177,41 +167,6 @@ inline PowerState batteryDemoted(PowerState s, BatteryHeat h)
   return s;
 }
 inline bool batteryHoldsBoosts(BatteryHeat h) { return h >= BatteryHeat::hot; }
-
-// What the 105 C state depends on. The battery comes as the guard itself: its level follows the reading whatever
-// machdep.piano_cpufreq_battery_guard says (that switch only decides who else acts on it), and no reading is never normal.
-struct JunctionInputs {
-  PowerSource measured;       // the power source as read, not the profile's
-  PowerState state;
-  bool powerFresh;            // what `measured` and `state` stand on was read on this pass or under kCoolTripSourceNs ago
-  bool highPower;             // High Power under the safety envelope with the full table
-  const Skin &skin;           // the virtual blend, invalid once stale: for cool recovery only, the trip does not look at it
-  const BatteryGuard &battery;
-};
-
-// The CPU junction trips in force, one decision per pass. The 105 C state needs measured external power in ac-strong (the first
-// column of the hot row), High Power, and a battery reading under 45 C (43 C once it was reached). Whatever is missing means 95 C on
-// this pass. Entering also needs a fresh power reading: outside the state the source is read every 10 s, and an unplug in between must
-// not be missed. Without one the pass stays at 95 C and needsPower() asks for the read. The skin has no part in it (owner 2026-12-25);
-// it decides cool recovery, which moves the release of a trip up to 95 C only.
-class JunctionEnvelope {
- public:
-  ClusterTrips update(const ClusterTrips &configured, uint32_t hotC, bool fullOpp, int32_t fullReleaseDeci, const JunctionInputs &in)
-  {
-    const bool holds = in.measured == PowerSource::external && in.state == PowerState::acStrong && in.highPower &&
-        in.battery.level() == BatteryHeat::normal;
-    coolState_ = holds && (coolState_ || in.powerFresh);
-    needsPower_ = holds && !coolState_;
-    return junctionEnvelope(cpuJunctionTrips(configured, junctionCeilingC(hotC, coolState_), fullOpp, fullReleaseDeci), in.highPower,
-                            in.skin, in.battery.level());
-  }
-  bool coolState() const { return coolState_; }
-  bool needsPower() const { return needsPower_; }   // only a fresh power reading is missing
-
- private:
-  bool coolState_ = false, needsPower_ = false;
-};
-
 // At warm and above both performance floors go away. The pack GPU ladder has a separate ceiling.
 inline GpuPowerState gpuPowerStateGuarded(PowerState s, BatteryHeat h, bool highPower = false)
 {

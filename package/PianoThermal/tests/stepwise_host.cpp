@@ -3,12 +3,9 @@
 // hysteresis release, +5 C backstop, UI burst, monotonic ramp, MC heat soak (normal and adversarial noise), band hold,
 // pad1 single-thread plateau (with and without overshoot), invalid/cut recovery, stable hold, and ladder telemetry counters.
 #include "Cluster.h"
-#include "Envelope.h"
-#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <memory>
-#include <vector>
 #include "pad1_weather_s83.inc"
 #include "pad2_heavy_s84.inc"
 
@@ -639,11 +636,6 @@ struct HeavyReplay {
   uint32_t rng = 0x5eed2084u;
   double fast = 0, gain = 2.0, white = 0.1, tauS = 0.01;
   unsigned pollMs = 10;
-  int32_t trip = kTrip;      // the trip the counts are taken against
-  uint32_t leaveMs = 0;      // 0: never; else the 105 C state ends here (runLeave)
-  // The heat the package stores from this cluster's clock (0: B is open loop, as in 3i): first order toward slowGain x 27.5 C x 0.9 x
-  // (f / 4320)^2.5, B less its value at the trace's mean clock, so that the trace is met at that clock.
-  double slowGain = 0, slowTauS = 1, slow = 0;
   uint32_t hist[400] = {};   // poll counts by the hottest zone, 70.0 .. 109.9 C
   static constexpr unsigned kLoadStartMs = 10200, kLoadEndMs = 310000, kSettledMs = 12200, kN = sizeof kHeavyS84 / sizeof kHeavyS84[0];
 
@@ -674,21 +666,6 @@ struct HeavyReplay {
     }
     return u - 6.0;
   }
-  // The limit of every poll in the window from watchMs, and the fastest level whose steady reading at that moment is under 95 C.
-  static constexpr unsigned kWatchMs = 12000;
-  static constexpr double kTraceMeanKhz = 2550000;
-  uint32_t watchMs = 0;
-  std::vector<uint8_t> limits, fits;
-  double slowRef() const { return slowGain * fastTarget(0.9, uint32_t(kTraceMeanKhz)); }
-  [[gnu::noinline]] void dip(uint32_t ms, uint32_t khz, bool load, double base)
-  {
-    if (slowGain > 0) slow += (1.0 - std::exp(-double(pollMs) / 1000.0 / slowTauS)) * (slowGain * fastTarget(load ? 0.9 : 0.1, khz) - slow);
-    if (ms < watchMs || ms >= watchMs + kWatchMs) return;
-    unsigned fit = 0;
-    while (fit < kTop && base + gain * fastTarget(0.9, kPrime[fit + 1]) < double(kTrip) / 10.0) ++fit;
-    limits.push_back(uint8_t(g.limit()));   // after the poll before this one
-    fits.push_back(uint8_t(fit));
-  }
   [[gnu::noinline]] HeavyStats run()
   {
     HeavyStats st;
@@ -704,8 +681,7 @@ struct HeavyReplay {
       const bool load = loaded(w.ms) || loaded(nx.ms);
       const double b1 = baseAt(i + 1);
       for (unsigned j = 0; j < polls; ++j, ms += pollMs) {
-        const double base = b0 + (b1 - b0) * double(j) / double(polls) + (slowGain > 0 ? slow - slowRef() : 0.0);
-        if (leaveMs && ms == leaveMs) trips = cpuJunctionTrips({}, 95, true, 0);   // this pass's trips
+        const double base = b0 + (b1 - b0) * double(j) / double(polls);
         const uint32_t khz = kPrime[load ? g.limit() : (g.limit() < 8u ? g.limit() : 8u)];
         fast += alpha * (gain * fastTarget(load ? 0.9 : 0.1, khz) - fast);
         for (unsigned z = 0; z < 4; ++z) {
@@ -716,7 +692,6 @@ struct HeavyReplay {
         const ThermalInput in = clusterThermal(model.monitor, 1, trips, false, &zones);
         const unsigned dn0 = g.ladderDown(), up0 = g.ladderUp();
         g.thermal(in, ms);
-        if (watchMs) dip(uint32_t(ms), khz, load, base);
         if (!loaded(uint32_t(ms))) continue;
         ++st.polls;
         st.dn += g.ladderDown() - dn0;
@@ -725,8 +700,8 @@ struct HeavyReplay {
         const int32_t h = in.hottestDeci;
         if (h > st.peak) st.peak = h;
         if (ms >= kSettledMs && h > st.peakSettled) st.peakSettled = h;
-        if (h >= trip) ++st.overTrip;
-        if (h >= trip + 20) ++st.overTrip2;
+        if (h >= kTrip) ++st.overTrip;
+        if (h >= kTrip + 20) ++st.overTrip2;
         ++hist[h < 700 ? 0 : h > 1099 ? 399 : h - 700];
       }
       b0 = b1;
@@ -789,106 +764,6 @@ struct HeavyReplay {
   CHECK(cal.peakSettled <= kTrip + 30);
 }
 
-// 3j. The same load at the 105 C trip (Envelope.h JunctionEnvelope), then the 105 -> 95 C transition: a condition
-// leaves with the die at 105 C. The backstop (trip + 5 C on any trend) takes one level per 5 ms poll until the die is under 100 C,
-// and the ladder holds until it is under 95 C. Against the same replay with the 95 C trip throughout, from the transition:
-//   dip         until the 100 ms mean clock is back within 3 % of that replay's at the same moment, and the lowest such ratio;
-//   undershoot  the time in the first 3 s with the limit under the fastest level that would hold 95 C at that moment, less the
-//               same time in the 95 C replay: what the ladder itself loses, not the stored heat.
-// The stored heat (HeavyReplay slowGain) from the trace: B rises 6 to 12 C in the first 4 s of the load and falls 10 C in the 3 s
-// after it, all eight cores together, a gain of at most about 1.5 at 1 to 2 s.
-struct Dip {
-  unsigned ms = 0, undershootMs = 0;
-  uint8_t lowest = 15;
-  double depth = 1;
-};
-struct SlowHeat { double gain, tauS; };
-struct Point { double tau, gain, white; };
-constexpr Point kPoints[] = {{0.01, 2.0, 0.1}, {0.005, 1.0, 0.1}, {0.01, 1.0, 0.3}, {0.005, 2.0, 0.3}};
-
-[[gnu::noinline]] static std::unique_ptr<HeavyReplay> runWatched(const Point &pt, const SlowHeat &sh, uint32_t atMs, bool leave)
-{
-  auto r = std::make_unique<HeavyReplay>();
-  r->tauS = pt.tau, r->gain = pt.gain, r->white = pt.white, r->slowGain = sh.gain, r->slowTauS = sh.tauS;
-  r->pollMs = kPollMs, r->watchMs = atMs;
-  if (leave) r->trips = cpuJunctionTrips({}, perf::kMaxJunctionC, true, 0), r->leaveMs = atMs;
-  r->run();
-  return r;
-}
-
-[[gnu::noinline]] static Dip runLeave(const Point &pt, const SlowHeat &sh, uint32_t atMs)
-{
-  const auto cool = runWatched(pt, sh, atMs, true), ref = runWatched(pt, sh, atMs, false);
-  Dip d;
-  constexpr unsigned kMean = 100 / kPollMs, second = 1000 / kPollMs;
-  double a = 0, b = 0;
-  for (unsigned i = 1; i < cool->limits.size() && !d.ms; ++i) {   // [0] is the decision before the transition
-    a += kPrime[cool->limits[i]], b += kPrime[ref->limits[i]];
-    if (i > kMean) a -= kPrime[cool->limits[i - kMean]], b -= kPrime[ref->limits[i - kMean]];
-    d.lowest = std::min(d.lowest, cool->limits[i]);
-    if (i < kMean) continue;
-    d.depth = std::min(d.depth, a / b);
-    if (d.depth < 0.97 && a >= 0.97 * b) d.ms = i * unsigned(kPollMs);
-    if (i == second && d.depth >= 0.97) break;                     // it never was under it
-    if (i + 1 == cool->limits.size()) d.ms = HeavyReplay::kWatchMs;
-  }
-  int lost = 0;
-  for (unsigned i = 1; i <= 3 * second; ++i) lost += int(cool->limits[i] < cool->fits[i]) - int(ref->limits[i] < ref->fits[i]);
-  d.undershootMs = lost > 0 ? unsigned(lost) * unsigned(kPollMs) : 0;
-  return d;
-}
-
-[[gnu::noinline]] static void testCoolTripHeavy()
-{
-  for (const Point &pt : kPoints) {
-    auto r = std::make_unique<HeavyReplay>();
-    r->tauS = pt.tau, r->gain = pt.gain, r->white = pt.white, r->pollMs = kPollMs;
-    r->trips = cpuJunctionTrips({}, perf::kMaxJunctionC, true, 0);
-    r->trip = 1050;
-    const HeavyStats s = r->run();
-    const double share2 = double(s.overTrip2) / double(s.polls);
-    std::printf("stepwise 3j 105 C (tau %.0f ms, gain x%.0f, noise sd %.1f C): median %d.%d C, >= 107 C %.1f %%, peak %d.%d C (after "
-                "the first 2 s %d.%d C), mean %.0f MHz\n", pt.tau * 1000.0, pt.gain, pt.white, s.median / 10, s.median % 10,
-                100.0 * share2, s.peak / 10, s.peak % 10, s.peakSettled / 10, s.peakSettled % 10, s.meanMhz);
-    CHECK(s.median <= 1050 && s.peak < 1100 && share2 <= 0.05);   // the trip holds, the backstop (110 C) and the cut stay unreached
-  }
-}
-
-struct DipSum {
-  unsigned worst = 0, sum = 0, over = 0, under = 0, worstUnder = 0, n = 0;
-  uint8_t lowest = 15;
-  double depth = 0, deepest = 1;
-
-  [[gnu::noinline]] void add(const Dip &d)
-  {
-    worst = std::max(worst, d.ms), sum += d.ms, over += d.ms > 500, ++n;
-    under += d.undershootMs, worstUnder = std::max(worstUnder, d.undershootMs);
-    lowest = std::min(lowest, d.lowest), depth += d.depth, deepest = std::min(deepest, d.depth);
-  }
-  [[gnu::noinline]] void print(const SlowHeat &sh) const
-  {
-    std::printf("stepwise 3j leave 105 -> 95 C (stored heat x%.1f, %.0f s; %u transitions): dip mean %u max %u ms, %u over 500 ms; 100 ms "
-                "mean clock down to %.0f %% (mean), %.0f %% (worst) of the 95 C replay, lowest level %u MHz; undershoot mean %u max %u "
-                "ms\n", sh.gain, sh.tauS, n, sum / n, worst, over, 100.0 * depth / n, 100.0 * deepest, kPrime[lowest] / 1000, under / n,
-                worstUnder);
-  }
-};
-
-[[gnu::noinline]] static void testCoolTripLeave()
-{
-  static constexpr SlowHeat kStored[] = {{0, 1}, {0.5, 1}, {0.5, 2}, {1, 1}, {1, 2}, {1.5, 1}, {1.5, 2}};
-  for (const SlowHeat &sh : kStored) {
-    DipSum sum;
-    for (const Point &pt : kPoints)
-      for (uint32_t at = 60000; at < 290000; at += 45000) sum.add(runLeave(pt, sh, at));
-    sum.print(sh);
-    // The ladder's own loss stays short whatever the stored heat; without stored heat the whole dip does. The rest of the dip is the
-    // die shedding what it stored at 105 C, which any controller that holds 95 C pays (docs/drivers/thermal.md section 16).
-    CHECK(sum.worstUnder <= 500 && sum.under / sum.n <= 150);
-    CHECK(sh.gain > 0 || !sum.over);
-  }
-}
-
 int main()
 {
   testUiBurst();
@@ -901,8 +776,6 @@ int main()
   testPerfClusterTable();
   testWeatherReplay();
   testHeavyReplay();
-  testCoolTripHeavy();
-  testCoolTripLeave();
   std::printf("stepwise_host: %u of %u checks passed\n", checks - failures, checks);
   return failures ? 1 : 0;
 }

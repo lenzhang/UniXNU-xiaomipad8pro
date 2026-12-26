@@ -114,12 +114,6 @@ MUTANTS = {
     'the furthest trip bounds the window': (T, '} else if (l.trip[i].deci < w.high) {', '} else if (l.trip[i].deci > w.high || w.high == kMaxDeci) {',
                                             'uplow_host'),
     'a trip without hysteresis': (T, '(was & trip.bit() ? trip.release : trip.deci)', '(was && false ? trip.release : trip.deci)', 'uplow_host'),
-    # the 105 C state (Envelope.h JunctionEnvelope)
-    '105 C is entered on an old power reading (the code before the 12-25 review)': ('Envelope.h', 'holds && (coolState_ || in.powerFresh)',
-                                                                                    'holds', 'coolpower'),
-    'the skin ends the 105 C state (the rule before 12-25 22:55)': ('Envelope.h', 'acStrong && in.highPower &&',
-                                                                  'acStrong && in.highPower && in.skin.valid && in.skin.milliC < 40500 &&', 'cool'),
-    'the missing power reading is not asked for': (D, 'if (junctionEnvelope_.needsPower()) powerAtNs_ = inputAtNs_ = 0;', '', 'coolpower'),
     'piano-cpufreq-hot=0 fills the row': (D, 'sizeof value) && value)', 'sizeof value))', 'boothot'),
     'no window at the passive trip': (T, '    out.add(Role::limit, passive, passive - passiveHystOf(sn), true);\n', '    (void)passive;\n', 'uplow_host'),
     'no window at the junction': (T, '    out.add(Role::limit, sensorHot(sn, in.junction), sensorRelease(sn, in.junction), true);\n', '', 'uplow_host'),

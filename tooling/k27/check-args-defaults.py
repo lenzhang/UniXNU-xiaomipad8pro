@@ -293,8 +293,8 @@ def self_test():
 
 # -- knob-row flattening (2026-12-15) -----------------------------------------------------------------------------------
 # PianoThermal's readCpuKnobs: an explicit boot argument such as piano-cpufreq-hot fills its WHOLE per-power-state knob row
-# (gCpuKnobs.fillRow), so one value replaces CpuKnobs.h's row in every state - hot=95 on a line takes the 105 C of ac-strong away
-# without anyone choosing it. hot=0 keeps the compiled row. Such an argument on a line FAILs unless the line
+# (gCpuKnobs.fillRow), so one value replaces CpuKnobs.h's row in every state, also in those nobody chose it for. hot=0 keeps the
+# compiled row. Such an argument on a line FAILs unless the line
 # marks it intended with a comment naming every power state whose row value it changes:
 #     # intended piano-cpufreq-hot: battery-auto low-power battery-low (why)
 # (a line file's comment line; a profile module's INTENDED_KNOB_ARGS {name: comment}; build-k273-esp.py --intended-knob-arg).
