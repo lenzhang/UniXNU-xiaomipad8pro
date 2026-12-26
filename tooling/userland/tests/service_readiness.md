@@ -34,6 +34,8 @@ change, compare noise between arms or establish hardware protection.
   negative controls. Never infer ownership from a password sheet or a successful software wrap.
 - NET2 records zero-peer idle wakes over idle_seconds and a consenting one-peer trial. Supply the
   expected and receiver-read SHA-256 of each disposable fixture in order, five each way. All supplied
-  pairs must agree. en0_stable is int's matched station verdict from loss, throughput and reconnect
+  pairs must agree. Set airlink_data_observed only with independent evidence of peer channel and
+  bidirectional awdl0 payload delivery during those trials. A transfer over an unknown route can
+  establish app behavior but cannot qualify the peer path. en0_stable is int's matched station verdict from loss, throughput and reconnect
   against the station control. No new throughput threshold is imposed. Restore voluntary settings.
   Keep initial A, separate BT3 control and post-BT3 A distinct. Only compare peer changes on proven BLE.

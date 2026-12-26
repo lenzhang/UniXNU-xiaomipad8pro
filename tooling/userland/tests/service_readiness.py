@@ -86,10 +86,14 @@ def peer(record):
             yield "VOID", name
     if record.get("mbps") == 0:
         yield "FAIL", "mbps"
-    for name in ("sent", "received"):
-        result = transfers(record.get(name))
+    directions = {name: transfers(record.get(name)) for name in ("sent", "received")}
+    for name, result in directions.items():
         if result != "PASS":
             yield result, name
+    # Exact files can also arrive over infrastructure. Require attribution
+    # for a successful transfer, without masking a measured content failure.
+    if all(result == "PASS" for result in directions.values()):
+        yield from flags(record, ("airlink_data_observed",), "VOID")
 
 
 def unique(items):

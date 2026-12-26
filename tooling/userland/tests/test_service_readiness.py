@@ -29,6 +29,7 @@ def example(row):
         record.update(ble_reliable=True, consenting_peer=True, choices_matched=True,
                       settings_restored=True, unintended_visibility=False, en0_stable=True,
                       reconnected=True, sleep_wake=True, discovered=True, discovery_ms=450,
+                      airlink_data_observed=True,
                       idle_wakes=0, idle_seconds=60, ping_sent=50, ping_lost=0, mbps=12.5)
         for direction in ("sent", "received"):
             record[direction] = []
@@ -113,6 +114,14 @@ class ServiceTests(unittest.TestCase):
         self.check(dict(example("NET2"), settings_restored=False), "STOP", "settings_restored")
         self.check(dict(example("NET2"), ping_lost=50), "FAIL", "ping_lost")
         self.check(dict(example("NET2"), mbps=0), "FAIL", "mbps")
+
+    def test_transfer_without_airlink_evidence(self):
+        # Successful transfers over an unknown route cannot qualify the peer path.
+        record = example("NET2")
+        record["airlink_data_observed"] = False
+        self.check(record, "VOID", "airlink_data_observed")
+        del record["airlink_data_observed"]
+        self.check(record, "VOID", "airlink_data_observed")
 
     def test_both_directions(self):
         for name in ("sent", "received"):
