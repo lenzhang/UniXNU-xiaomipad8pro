@@ -1,0 +1,19 @@
+The on-screen keyboard is the one of yzddmr6/onepluspad-2pro-macos 99d7077f
+(userland/osk, BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors;
+its last changes there: 2d9a5e20 "osk: type on a touch keyboard of our own on the
+desktop", which follows their #373 by dudu-cyan, and fcbe8eb6 "osk: start the touch
+keyboard at login"). Each file keeps its licence header.
+
+  TouchKeys.h, tests/touch_keys.cpp   unchanged but for this tablet's screen sizes
+                                      in the test
+  TouchKeyboard.m                     names; when it rises and lowers is TouchFocus.h;
+                                      the main screen where none is built in; the keys
+                                      are let go before it ends
+  OskPolicy.h, tests/osk_policy.cpp   from OskPolicy.h and tests/osk_policy.cpp: the
+                                      touch keyboard ends beside a physical keyboard
+  piano-osk.m                         from erhai-osk.m: this tablet's cover driver, the
+                                      user's own click-by-resting setting passed on,
+                                      the settle check at the login window, Pinyin and
+                                      the earlier watcher's marks
+
+TouchFocus.h, build.sh and the other tests are this project's.
