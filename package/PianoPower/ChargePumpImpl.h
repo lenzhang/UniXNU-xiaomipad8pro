@@ -119,6 +119,9 @@ inline void Sc8541::pollSwitching(I2cBus &bus)
       fault |= ((stat_[i] | stat_[i + sizeof kCpProtectionMask]) & kCpProtectionMask[i]) != 0;
   }
   if (fault) faults_ |= PIANO_CP_FAULT_HW;
+  // Once enable has surfaced (or the chip has reported a trip), a
+  // clear bit is no longer explained by START readback latency.
+  if (chgEn_ || (fault && ctrl2Valid_)) cancelEnable_ = false;
   enabledSeen_ |= chgEn_;
 }
 
@@ -249,6 +252,11 @@ inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
 
 inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
 {
+  stopWithEvidence(bus, reason, false);
+}
+
+inline void Sc8541::stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardConfirmed)
+{
   if (guardAtMs_) return;  // preserve the pending guard's deadline
   stopReason_ = reason;
   const bool wasOn = switching_;
@@ -271,7 +279,10 @@ inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
   // BYPASS alone is not an enable. It is cleared and verified before every
   // start. Do not repair it on an idle chip by writing the enable register.
   const bool confirmed = b && (ctrl2 & again & PIANO_CP_CHG_EN);
-  if (wasOn || cancelEnable_ || confirmed) {
+  // A positive guard pair survives one bad retry read. Two subsequent
+  // clear reads mean the chip has since switched off on its own.
+  const bool cleared = b && !((ctrl2 | again) & PIANO_CP_CHG_EN);
+  if (cancelEnable_ || confirmed || (guardConfirmed && !cleared)) {
     if (!wdOwned_) (void)armWatchdog(bus);  // unexpected ON after disarm: still attempt STOP on failure
     if (read && bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) == I2cResult::ok) {
       cancelEnable_ = false;
@@ -300,10 +311,9 @@ inline bool Sc8541::guard(I2cBus &bus)
     guardAtMs_ = clock_.nowMs(clock_.ctx) + PIANO_CP_GUARD_MS;
     return false;
   }
-  ctrl2 |= confirm;
-  if (ctrl2 & PIANO_CP_CHG_EN) {
+  if ((ctrl2 | confirm) & PIANO_CP_CHG_EN) {
     faults_ |= PIANO_CP_FAULT_STOP_STUCK;
-    stop(bus, stopReason_);           // again, as long as it takes
+    stopWithEvidence(bus, stopReason_, (ctrl2 & confirm & PIANO_CP_CHG_EN) != 0);
     return false;
   }
   ctrl2Valid_ = stopProven_ = true;

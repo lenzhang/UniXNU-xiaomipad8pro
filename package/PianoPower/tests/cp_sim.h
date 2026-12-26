@@ -243,7 +243,7 @@ struct Plant final : Bus, Firmware {
   bool read_twice_wrong(uint8_t a) const {return flipped_read[a][1] && now - flipped_read[a][1] <= 200;}
   std::array<uint8_t, 0x42> ignore_writes{};
   std::vector<std::string> write_violations;
-  unsigned cp_writes = 0;
+  unsigned cp_writes = 0, enable_edges = 0;
   // bus
   std::vector<BusFaultWindow> faults;
   bool stuck = false;
@@ -423,7 +423,7 @@ struct Plant final : Bus, Firmware {
     r[a] = v;
     if (a == reg::CTRL3) wd_kick = now;
     if (a == reg::CTRL2) {
-      if (v & PIANO_CP_CHG_EN) {if (!en_req && !active) {en_req = true; en_at = now + en_latency_ms; en_written_at = now;}}
+      if (v & PIANO_CP_CHG_EN) {if (!en_req && !active) {++enable_edges; en_req = true; en_at = now + en_latency_ms; en_written_at = now;}}
       else {en_req = false; active = false; keep_en = false;}
     }
   }

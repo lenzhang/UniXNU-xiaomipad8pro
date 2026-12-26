@@ -41,6 +41,7 @@ struct RealController final : Controller {
   bool have_snap = false;
   unsigned refused_writes = 0, decide_calls = 0;
   std::mt19937 rnd{99};
+  bool started = false;
   bool trace = std::getenv("CPSIM_TRACE") != nullptr;
   uint8_t last_state = 0, last_gate = 0;
 
@@ -161,9 +162,10 @@ struct RealController final : Controller {
     ++decide_calls;
     if (trace && plan.state != last_state) {std::printf("    [%llu] session %s -> %s exit %s target %u\n", (unsigned long long)now, piano_cp_state_name(last_state), piano_cp_state_name(plan.state), piano_cp_exit_name(plan.exit_reason), plan.ibus_target_ma); last_state = plan.state;}
     if (trace && st.gate != last_gate) {std::printf("    [%llu] gate %s\n", (unsigned long long)now, piano_cp_gate_name(st.gate)); last_gate = st.gate;}
+    started = false;
     // execute
     switch (plan.out.action) {
-      case PIANO_CP_ACT_START: drv.start(bus, plan.out.busocp_ma); break;
+      case PIANO_CP_ACT_START: started = drv.start(bus, plan.out.busocp_ma); break;
       case PIANO_CP_ACT_STOP: drv.stop(bus, plan.out.stop_reason); break;
       case PIANO_CP_ACT_SET_BUSOCP: drv.setBusOcp(bus, plan.out.busocp_ma); break;
       default: break;

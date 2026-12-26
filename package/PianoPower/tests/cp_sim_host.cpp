@@ -83,10 +83,12 @@ struct Run {
         p.bus_us = 0;
         Sensors s = p.sensors();
         s.sleep_request = sleep_req;
+        const unsigned edges = p.enable_edges;
         C().tick(s, p, p);
         if (real) {
           const auto &plan = real->plan;
-          if (plan.out.action == PIANO_CP_ACT_START) {
+          if (p.enable_edges - edges > unsigned(real->started)) c.bad(p, "enable without successful START");
+          if (real->started) {
             ++st.starts;
             stopped = false;
           }
@@ -396,6 +398,38 @@ int main(int argc, char **argv) {
   const Stats stop = episode(21614, &sens[0], false, why);
   CHECK(stop.starts == 1 && stop.cp_on_ms && stop.stops && stop.handbacks == 1 && stop.slept && !stop.violations,
         "STOP 21614: %u starts, %u stops, %u handbacks, slept %d, %s", stop.starts, stop.stops, stop.handbacks, stop.slept, why.c_str());
+  for (unsigned fault = 0; fault < 3; ++fault) for (bool flip : {false, true}) {
+    Run r;
+    scenarios()[0].setup(r);
+    apply(r, &sens[0]);
+    bool observed = false, cleared = false;
+    r.events = [&](Run &run, uint64_t t) {
+      auto &p = run.p;
+      attach_at(run, t, 1000);
+      if (fault < 2) {
+        const uint64_t at = fault ? 10000 : 4350;
+        if (t == at) {
+          if (fault) p.trip(reg::F_BUSOCP);
+          else p.overshoot_mv = 900;
+          p.rng.seed(fault ? 24 : 230);
+          if (flip) p.faults.push_back({BusFault::bitflip, at, at + 100, 0.10, 0, 0});
+        }
+        if (t == at + 10) {p.overshoot_mv = 0; observed = !p.active && !p.en_req && p.flags;}
+      } else {
+        if (t == 10000) {run.sleep_req = true; p.ignore_writes[reg::CTRL2] = 1;}
+        if (t == 10100) {p.ignore_writes[reg::CTRL2] = 0; observed = p.active;}
+        if (t == 10580 && flip) {
+          p.rng.seed(55);
+          p.faults.push_back({BusFault::bitflip, 10590, 10600, 0.10, 0, 0});
+        }
+        if (t == 10600) cleared = !p.active && !p.en_req;
+      }
+    };
+    const Stats s = r.go(fault ? 12000 : 5850);
+    CHECK(observed && (fault != 2 || cleared) && s.starts == 1 && s.handbacks == 1 && !s.violations,
+          "STOP replay %u flip %d observed %d cleared %d edges %u handbacks %u %s", fault, flip, observed, cleared,
+          r.p.enable_edges, s.handbacks, s.v.empty() ? "" : s.v.front().c_str());
+  }
   // The same current oracles run on every physics step, including when the worker cannot run.
   const struct {unsigned n; const char *fault;} regressions[] = {
     {2959, "worker stall and APDO foldback"}, {7248, "worker stall and overshoot"}, {7305, "pack B gauge loss"}

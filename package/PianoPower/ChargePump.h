@@ -238,6 +238,7 @@ class Sc8541 {
   bool statValid_ = false;
   bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
 
+  void stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardConfirmed);
   bool armWatchdog(I2cBus &bus);
   bool writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value);
   bool readReg(I2cBus &bus, uint8_t reg, uint8_t *value);

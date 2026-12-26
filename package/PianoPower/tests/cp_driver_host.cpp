@@ -47,6 +47,7 @@ struct Sc8541Sim : Dev {
   uint64_t chgEnSetAtMs = 0;
   bool chgEn = false;              // the stage's real state
   uint8_t ctrl2ReadFlip = 0, ctrl2WriteFlip = 0;   // disturbances on the next read/write
+  unsigned flipAt = 1;
   unsigned stopIgnoredCount = 0;   // the next n CHG_EN clears do not take
   unsigned wdPeriodMs = 5000;      // the hardware watchdog (the model's choice; the real period is open, CP-SPEC.md 3)
   uint64_t lastWdWriteMs = 0;
@@ -75,8 +76,8 @@ struct Sc8541Sim : Dev {
     reads++;
     if (r == PIANO_CP_REG_CTRL2) {
       const bool shown = chgEn && clk->ms() >= chgEnSetAtMs + chgEnLatencyMs;
-      const uint8_t flip = ctrl2ReadFlip;
-      ctrl2ReadFlip = 0;
+      const uint8_t flip = ctrl2ReadFlip && --flipAt == 0 ? ctrl2ReadFlip : 0;
+      if (flip) {ctrl2ReadFlip = 0; flipAt = 1;}
       return uint8_t(((regs[r] & ~PIANO_CP_CHG_EN) | (shown ? PIANO_CP_CHG_EN : 0)) ^ flip);
     }
     return regs[r];
@@ -391,6 +392,36 @@ static void testStuckBus()
 
 static void testStopStuck()
 {
+  for (unsigned n = 1; n <= 4; ++n) {
+    Rig t;
+    t.hook();
+    CHECK(t.drv.probe(t.i2c) && t.drv.start(t.i2c, 3750), "start");
+    t.advanceMs(100);
+    t.drv.pollSwitching(t.i2c);
+    t.cp.stopIgnoredCount = 1;
+    t.drv.stop(t.i2c, 9);
+    t.cp.flipAt = n;
+    t.cp.ctrl2ReadFlip = PIANO_CP_CHG_EN;
+    t.advanceMs(501);
+    t.drv.beforeBusTransaction(t.i2c);
+    CHECK(!t.cp.chgEn && t.drv.stopPending(), "first guard clears stuck stage despite false clear %u", n);
+    t.advanceMs(501);
+    t.drv.beforeBusTransaction(t.i2c);
+    CHECK(!t.drv.stopPending(), "second guard proves off %u", n);
+  }
+  {
+    Rig t;
+    CHECK(t.drv.probe(t.i2c) && t.drv.start(t.i2c, 3750), "start");
+    t.advanceMs(100);
+    t.drv.pollSwitching(t.i2c);
+    t.cp.chgEn = false;
+    t.drv.pollSwitching(t.i2c);
+    t.cp.ctrl2WriteFlip = PIANO_CP_CHG_EN;
+    t.drv.stop(t.i2c, 9);
+    CHECK(!t.cp.chgEn && t.cp.ctrl2WriteFlip, "trip must leave disturbed STOP write unused");
+    t.advanceMs(501);
+    CHECK(t.drv.guard(t.i2c), "trip off proof");
+  }
   Rig r;
   r.drv.probe(r.i2c);
   r.drv.start(r.i2c, 3500);
