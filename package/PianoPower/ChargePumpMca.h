@@ -57,13 +57,14 @@ struct CpMcaObservation {
   // Bus voltage is the first read of a cycle. Require a whole cycle
   // newer than the attach/cleanup, including the idle and offer reads.
   bool standardCurrent(const PianoMca &m, const PianoChargeContract &c, uint64_t now,
-                       uint64_t attach, uint64_t after, bool attached, bool busy) const
+                       uint64_t attach, uint64_t after, bool attached, bool busy, bool holding = false) const
   {
     return attached && !busy && ready && link == m.links && attachMs == attach &&
            busMs > attach && busMs > after && sampledMs >= busMs && now >= sampledMs && now - busMs <= kFreshMs &&
            piano_mca_has(&m, McaVerify) && !m.value[McaVerify] &&
            piano_mca_has(&m, McaPdState) && m.value[McaPdState] == 2 &&
-           !c.notify_pending && !c.connector_event && piano_contract_status_fresh(&c, now) && c.connected && c.sink && c.pd;
+           !c.connector_event && c.connected && c.sink && c.pd &&
+           (holding ? piano_contract_status_held(&c, now) : piano_contract_status_fresh(&c, now));
   }
 
   static bool offersPps(const PianoMca &m)

@@ -740,7 +740,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         CHECK(fresh && y.mca_entry && y.mca_ready && y.apdo_ma == 6000);
         CHECK(start() && y.vbus_mv == 5000);
     }
-    const unsigned startMv = trace ? 7240 : 7760;
+    const unsigned startMv = trace ? 7220 : 7740;
     PianoCpPlan plan{};
     st.was_awake = 1;
     const auto poll = [&](unsigned delay = 100) {
@@ -798,15 +798,23 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     CHECK(st.state == PIANO_CPS_CC, "opening ends above 600 mA");
 
     d.post_start_verified = 1;
+    // The November log records the votes and gauge samples, but not
+    // paired input ADCs. Drive both replays with the same explicit
+    // split model indexed by the last acknowledged buck setting.
+    const auto sampleInputs = [&] {
+        constexpr int pump[] = {800, 2300, 3000, 3300};
+        constexpr int buck[] = {0, 450, 1300, 1950, 2100};
+        CHECK(st.buck_step <= 4);
+        if (st.buck_step > 4) return;
+        d.adc.ibus_ma = st.buck_step == 4 ? int(st.ibus_target_ma) : pump[st.buck_step];
+        y.buck_ibus_valid = y.buck_readback = 1;
+        y.buck_ibus_ma = buck[st.buck_step];
+    };
     if (!trace) {
         const unsigned fcc[] = {1000, 2000, 3000, 4000};
         const unsigned icl[] = {500, 1500, 2000, 2500};
         for (unsigned i = 0; i < 4; ++i) {
-            constexpr int pump[] = {800, 2300, 3000, 3300};
-            constexpr int buck[] = {0, 450, 1300, 1950};
-            d.adc.ibus_ma = pump[i];
-            y.buck_ibus_valid = y.buck_readback = 1;
-            y.buck_ibus_ma = buck[i];
+            sampleInputs();
             poll(700);
             CHECK(plan.out.buck_icl_ma == icl[i] && plan.out.buck_fcc_ma == fcc[i],
                   "parallel votes %u/%u, expected %u/%u", plan.out.buck_fcc_ma, plan.out.buck_icl_ma, fcc[i], icl[i]);
@@ -819,6 +827,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         int last = trace->enableMs, plateau = 0, peak = 0;
         std::vector<std::pair<unsigned, unsigned>> decisions;
         const auto advance = [&](unsigned elapsed) {
+            sampleInputs();
             poll(elapsed);
             if (plan.pps_word) acknowledgePps();
             if (plan.out.buck_icl_ma && (decisions.empty() || decisions.back().second != plan.out.buck_icl_ma)) {
@@ -837,7 +846,6 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
                 elapsed -= 500;
             }
             g.apply(y);
-            d.adc.ibus_ma = int(st.ibus_target_ma);
             advance(unsigned(std::max(elapsed, 1)));
             CHECK(st.state == PIANO_CPS_CC && !plan.exit_reason, "logcat-all:%d, exit %s", g.line, piano_cp_exit_name(plan.exit_reason));
             const int mw = (g.a.mv * y.ibat_a_ma + g.b.mv * y.ibat_b_ma) / 1000;
@@ -978,13 +986,21 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         auto driver = d;
         auto state = st;
         PianoCpPlan vote{};
+        // Probe direction with room on both sides. The last trace point
+        // can already be at the 2 x cell floor after repeated trims.
+        const uint32_t base = piano_cp_start_mv(input.vbat_max_mv);
+        state.req_mv = base;
+        input.vbus_mv = driver.adc.vbus_mv = int32_t(base);
+        state.req_word = input.pps_taken_word = (base / 20u << 16) | (state.req_ma / 50u);
+        input.pps_bus_ms = input.pps_ack_ms = input.now_ms;
+        state.decrease_ms = state.boost_ms = 0;
         state.next_ms = input.now_ms;
         input.ibat_a_ma = 6000;
         input.ibat_b_ma = 6000 + delta;
         driver.adc.ibus_ma = 700;
         piano_cp_decide(&input, &driver, &state, &vote);
         CHECK(vote.ibat_target_ma == 12000 && !vote.exit_reason);
-        const int direction = (state.req_mv > st.req_mv) - (state.req_mv < st.req_mv);
+        const int direction = (state.req_mv > base) - (state.req_mv < base);
         CHECK(direction == (delta <= -400 ? 1 : delta > 0 ? -1 : 0),
               "IBAT offset %d mA: PPS direction %d", delta, direction);
     }

@@ -194,11 +194,11 @@ typedef struct {
 
 uint32_t piano_cp_wired_limit(unsigned level);
 void piano_cp_init(PianoCpState *s);
-/* Round 2 × VBAT + 300 mV up to the PPS voltage step. */
+/* Round 2 × VBAT + 300 mV down to the PPS voltage step. */
 static inline uint32_t piano_cp_start_mv(int32_t vbat_mv)
 {
     if (vbat_mv <= 0 || vbat_mv > (int32_t)(PIANO_CPS_REQ_MAX_MV / 2)) return 0;
-    return (2u * (uint32_t)vbat_mv + 300u + 19u) / 20u * 20u;
+    return (2u * (uint32_t)vbat_mv + 300u) / 20u * 20u;
 }
 /* One call (see above). Repeat while plan.sleep_ready is 0 during a sleep. */
 void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s, PianoCpPlan *p);
@@ -208,7 +208,7 @@ int piano_cp_start_gate(const PianoCpSys *sys, const struct piano_cp_in *drv, co
  * on its way is missing. The buck's 9 V would end the chance: the pump starts from 5 V (or a 9 V contract it can read). */
 #define PIANO_CPS_FIRST_HOLD_MS 15000u
 int piano_cp_goes_first(int gate, uint64_t since_auth_ms);
-/* The firmware writes the session may ever make: a PPS word 5000-11000 mV (20 mV steps) at 1000-6000 mA (50 mA steps). */
+/* The firmware writes the session may ever make: a PPS word 6000-11000 mV (20 mV steps) at 1000-6000 mA (50 mA steps). */
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);
 /* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool), the skin and
  * connector rows, and the source: twice min(APDO, the budget 6000 verified-and-re-read-after-the-start / 5000 awaiting re-read / 4100 third-party) within 67 W. */

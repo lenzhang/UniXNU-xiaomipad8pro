@@ -225,7 +225,7 @@ struct Replay {
     CHECK(state.state == PIANO_CPS_SET_START && !(plan.out.req_valid & PIANO_CP_REQ_PPS));
     ++now;
     step();
-    CHECK((plan.out.req_valid & PIANO_CP_REQ_PPS) && plan.out.pps_mv == 7680 && plan.out.pps_ma == 5000);
+    CHECK((plan.out.req_valid & PIANO_CP_REQ_PPS) && plan.out.pps_mv == 7660 && plan.out.pps_ma == 5000);
   }
 
   void send(uint32_t result = 0) {
@@ -247,15 +247,15 @@ struct Replay {
     send();
     step();
     CHECK(!sys.pps_taken_word && state.state == PIANO_CPS_SET_START);
-    busMv = 7680 - 501;
+    busMv = 7660 - 501;
     cycle();
     step();
     CHECK(state.state == PIANO_CPS_SET_START);
-    busMv = 7680 + 301;
+    busMv = 7660 + 301;
     cycle();
     step();
     CHECK(state.state == PIANO_CPS_SET_START);
-    busMv = 7680;
+    busMv = 7660;
     cycle();
     contract.notify_pending = 1;
     step();
@@ -271,7 +271,7 @@ struct Replay {
     CHECK(state.state == PIANO_CPS_ENABLING);
     driver.ctrl2_valid = driver.stat_valid = 1;
     driver.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE);
-    driver.adc.vbus_mv = 7680;
+    driver.adc.vbus_mv = 7660;
     driver.adc.tdie_dc = 400;
     driver.adc.ibus_ma = 3800;
     step();
@@ -318,7 +318,7 @@ void lifecycle() {
   b.vbat = 4505;  // the fast profile's 4540 mV CV, with its 40 mV entry margin
   PianoCpSys cv = b.sys;
   cv.vbat_max_mv = b.vbat;
-  b.driver.adc.ibus_ma = int32_t(piano_cp_ibat_target(&cv, &b.driver, &b.state, 1, 7680) / 2);
+  b.driver.adc.ibus_ma = int32_t(piano_cp_ibat_target(&cv, &b.driver, &b.state, 1, 7660) / 2);
   b.now += 800;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CV);
@@ -951,6 +951,17 @@ void unauthenticatedPps() {
     return b.observation.standardCurrent(b.m, b.contract, b.now, b.buck.st.attach_ms, after, attached, busy);
   };
   CHECK(proof(true, false, b.doneMs));
+  const auto held = [&]() {
+    return b.observation.standardCurrent(b.m, b.contract, b.now, b.buck.st.attach_ms, b.doneMs, true, false, true);
+  };
+  b.contract.notify_pending = 1; b.contract.notify_ms = b.now;
+  CHECK(!proof(true, false, b.doneMs) && held());
+  b.contract.connector_event = 1;
+  CHECK(!held());
+  b.contract.connector_event = 0;
+  b.contract.notify_ms -= PIANO_CONTRACT_NOTIFY_GRACE_MS + 1;
+  CHECK(!held());
+  b.contract.notify_pending = 0;
   CHECK(!proof(false, false, 0) && !proof(true, true, 0) && !proof(true, false, b.observation.busMs));
   ++b.m.links;
   CHECK(!proof(true, false, 0));

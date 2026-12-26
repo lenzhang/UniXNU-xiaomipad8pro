@@ -594,7 +594,7 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
         if (want > old) {
             buck = umax(buck, kBuckIcl[want]);
             stage = umin(stage, budget > buck ? budget - buck : 0);
-            if (pump <= stage) {
+            if (!y->mca_blocked && pump <= stage) {
                 s->buck_step = (uint8_t)want;
                 fcc = kBuckFcc[want];
             }

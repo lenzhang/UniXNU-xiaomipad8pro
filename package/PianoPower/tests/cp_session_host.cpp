@@ -810,6 +810,7 @@ static void contactTrip() {
 
 int main() {
   contactTrip();
+  CHECK(piano_cp_start_mv(4114) == 8520 && piano_cp_start_mv(4119) == 8520 && piano_cp_start_mv(4120) == 8540);
   {
     Bench b;
     b.y.soc_high_pct = 95;
@@ -864,7 +865,10 @@ int main() {
     b.fault = [](Bench &r) {r.d.adc.ibus_ma = 2700; r.y.buck_ibus_ma = 1;};
     b.y.buck_readback = 0; b.tick(700);
     CHECK(b.s.buck_step == 1);
-    b.y.buck_readback = 1; b.tick(700);
+    b.y.buck_readback = 1;
+    b.y.mca_blocked = 1; b.tick(700);
+    CHECK(b.s.buck_step == 1 && b.p.out.buck_icl_ma == 500 && !(b.p.out.req_valid & PIANO_CP_REQ_PPS));
+    b.y.mca_blocked = 0; b.tick(700);
     CHECK(b.s.buck_step == 2);
     b.y.vbat_max_mv = 4480; b.tick();
     CHECK(b.s.parallel_done && b.s.buck_step == 0);
