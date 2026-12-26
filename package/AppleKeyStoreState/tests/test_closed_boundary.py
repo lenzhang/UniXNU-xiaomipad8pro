@@ -1,6 +1,6 @@
 """Compile the actual service against a narrow host lifecycle test double.
 
-Checks the open/answer boundaries, not real IOKit registration. Without the switch (piano-aks=1) the service does not start and
+Checks the open/answer boundaries, not real IOKit registration. With the synthetic provider disabled the service does not start and
 every open is refused (closed boundary); with it the user client also wraps and unwraps keys (10, 11) in a form checked against
 hashlib here, and answers the handshake/assertion selectors, get_system (14), lock state (7) and device state (17, 35; decoded below
 the way libaks decodes it), the fv multiplexer's SIDP status read (84 when scalarIn[0] is op 0x1a; every other fv op of 84 stays
@@ -391,7 +391,110 @@ static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &o
     }
     return true;
 }
-int main() {
+// Exercise the published user client through two independent connections. The
+// task handles are opaque test labels. Piano reports global state, so none of
+// these denials establishes per-user security or password verification.
+static void lifecycle() {
+    auto connect = [](IOService *service, unsigned *task) {
+        IOUserClient *client = nullptr;
+        assert(service->newUserClient(task, nullptr, 0, &client) == kIOReturnSuccess);
+        assert(client && client->started && !client->terminated);
+        IOExternalMethodArguments hello{};
+        assert(client->externalMethod(0, &hello) == kIOReturnSuccess);
+        return client;
+    };
+    auto close = [](IOUserClient *client) {
+        assert(client->clientClose() == kIOReturnSuccess && client->terminated);
+        client->release();
+    };
+    auto readState = [](IOUserClient *client, uint64_t user, uint32_t expected) {
+        for (uint32_t sel : {17u, 35u}) {
+            uint8_t bytes[256];
+            IOExternalMethodArguments out{&user, 1, nullptr, 0, bytes, sizeof bytes};
+            assert(client->externalMethod(sel, &out) == kIOReturnSuccess);
+            std::map<std::string, int64_t> state;
+            assert(decode(bytes, out.structureOutputSize, state));
+            assert(state.at("sls") == expected && state.at("ss") == 4);
+        }
+    };
+    auto refused = [](IOUserClient *client, uint32_t selector, uint64_t operation) {
+        IOMemoryDescriptor out;
+        memset(out.bytes, 0xa5, sizeof out.bytes);
+        IOExternalMethodArguments args{&operation, 1, nullptr, 0, nullptr, 0, &out, 0};
+        assert(client->externalMethod(selector, &args) == (IOReturn)0xe00002bc);
+        assert(!out.prepares && !out.completes && !out.wired && !args.structureOutputDescriptorSize);
+        for (auto byte : out.bytes) assert(byte == 0xa5);
+    };
+
+    unsigned first = 501, second = 502;
+    auto *service = native_keyevents_allocate();
+    assert(service->start(nullptr));
+    auto *a = connect(service, &first);
+    auto *b = connect(service, &second);
+    assert(a != b);
+    lockState = 0;
+    readState(a, first, 0);
+    lockState = 1;  // simulate a board state change while both clients remain open
+    readState(a, first, 1);
+    readState(b, second, 1);
+    for (auto *client : {a, b}) {
+        for (uint64_t user : {first, second}) {
+            // Unsupported lifecycle, policy changes, reference keys and token operations.
+            for (uint32_t sel : {4u, 5u, 9u, 12u, 13u, 30u, 43u, 55u, 74u, 75u, 76u, 77u, 78u, 85u, 102u})
+                refused(client, sel, user);
+            readState(client, user, 1);
+        }
+        for (uint64_t op : {3u, 16u, 17u}) refused(client, 84, op);
+    }
+    close(a);
+    readState(b, second, 1);
+    a = connect(service, &first);
+    readState(a, first, 1);
+    lockState = 0;
+    readState(b, second, 0);
+    readState(a, first, 0);
+    close(a);
+    close(b);
+    delete service;
+
+    // Recreate the service with the existing synthetic provider and fixture.
+    // Missing provider and invalid input must leave the destination untouched.
+    service = native_keyevents_allocate();
+    assert(service->start(nullptr));
+    a = connect(service, &first);
+    readState(a, first, 0);
+    auto blob = unhex(EXPECTED_BLOB);
+    uint64_t params[] = {0, 7};
+    uint8_t bytes[64];
+    auto reopen = [&]() {
+        memset(bytes, 0xa5, sizeof bytes);
+        IOExternalMethodArguments args{params, 2, nullptr, 0, bytes, sizeof bytes, nullptr, 0,
+                                       blob.data(), static_cast<uint32_t>(blob.size())};
+        auto rc = a->externalMethod(11, &args);
+        if (rc == kIOReturnSuccess) {
+            assert(args.structureOutputSize == 40);
+            for (unsigned i = 0; i < 40; ++i) assert(bytes[i] == i);
+        } else {
+            for (auto byte : bytes) assert(byte == 0xa5);
+        }
+        return rc;
+    };
+    haveIdentity = false;
+    assert(reopen() == (IOReturn)0xe00002bc);
+    haveIdentity = true;
+    blob.back() ^= 1;
+    assert(reopen() == (IOReturn)0xe00002bc);
+    blob.back() ^= 1;
+    assert(reopen() == kIOReturnSuccess);
+    close(a);
+    delete service;
+}
+int main(int argc, char **) {
+    if (argc > 1) {
+        enabled = true;
+        lifecycle();
+        return 0;
+    }
     // UniXNU-piano: without the switch there is no service at all.
     {
         AppleKeyStore off;
@@ -730,12 +833,16 @@ int main() {
         built = build(work, flags)
         assert built.returncode == 0, built.stdout + built.stderr
         subprocess.run([str(work / "test")], check=True)
+        # deviceKey caches its first successful derivation for the process lifetime.
+        subprocess.run([str(work / "test"), "lifecycle"], check=True)
     if "--mutants" in sys.argv[1:]:
         # Each mutant: (name, [(text in NativeKeyStoreEvents.cpp, replacement, which occurrence)]). Each must build and fail.
         source = (root / "NativeKeyStoreEvents.cpp").read_text()
         shape = "if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }"
         room = ("uint8_t der[16];", "uint8_t der[64];", 0)
         mutants = [
+            ("lost locked state", [("sizeof der, native_aks_lock_state()",
+                                    "sizeof der, native_aks_lock_state() == 1 ? 0 : native_aks_lock_state()", 0)]),
             ("key gq", [('{"gp", kGracePeriodImmediate}', '{"gq", kGracePeriodImmediate}', 0)]),
             ("grace period 300 s", [("kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 300;", 0)]),
             ("screen lock off", [("kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 0x7fffffff;", 0)]),
@@ -769,10 +876,12 @@ int main() {
             built = build(directory, ["-O0", "-Wno-unused-variable", "-Wno-unused-but-set-variable"])
             assert built.returncode == 0, f"mutant {name} does not build: {built.stderr}"
             ran = subprocess.run([str(directory / "test")], capture_output=True)
+            if ran.returncode == 0:
+                ran = subprocess.run([str(directory / "test"), "lifecycle"], capture_output=True)
             print(f"mutant {name}: {'SURVIVED' if ran.returncode == 0 else 'killed'}")
             if ran.returncode == 0:
                 survivors.append(name)
         assert not survivors, f"mutants survived: {survivors}"
         print(f"PASS: {len(mutants)} of {len(mutants)} mutants killed")
-print("PASS: no service by default; state mode answers state and assertions, the configuration (31: grace period 0), wraps and "
-      "unwraps keys, and gives every other selector the no-connection code (plain and ASan/UBSan builds)")
+print("PASS: disabled publication, software state, two clients, refusal boundaries and synthetic reopen "
+      "(plain and ASan/UBSan builds)")
