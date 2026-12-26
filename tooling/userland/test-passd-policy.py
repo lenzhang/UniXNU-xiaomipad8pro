@@ -20,17 +20,26 @@ AGENT = subprocess.check_output(['git', 'show', 'a0c924bea:tooling/native/piano-
                                 cwd=HERE, timeout=15)
 
 LAUNCHCTL = '''#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, signal, sys, time
 p = pathlib.Path(os.environ['LAUNCHD'])
 s = json.loads((p / 'model.json').read_text())
 a = sys.argv[1:]
 with (p / 'calls').open('a') as f: f.write(' '.join(a) + '\\n')
 if s.get('fail') == a[0]: sys.exit(5)
+reply = s.get('reads', {}).get(' '.join(a))
+if reply:
+    rc, text = reply
+    print(text, file=sys.stderr if rc else sys.stdout, flush=True)
+    if rc == 'interrupt': os.kill(os.getpid(), signal.SIGTERM)
+    if rc == 'hang': time.sleep(30)
+    sys.exit(rc)
 rc = 0
 if a[0] == 'print':
     if a[1] == s.get('print_error'):
         print('5: Input/output error', file=sys.stderr)
         sys.exit(5)
+    if s.get('logout_on') == a[1]:
+        s.update(gui=False, loaded=[])
     rc = 0 if (a[1] == 'gui/501' and s['gui']) or a[1] in s['loaded'] else 113
     if rc == 0: print(a[1] + ' = {\\n}')
 elif a[0] == 'print-disabled':
@@ -46,6 +55,7 @@ elif a[0] in ('enable', 'disable'):
     s['overrides'][a[1].rsplit('/', 1)[1]] = a[0] == 'disable'
 elif a[0] == 'bootout':
     s['loaded'] = [x for x in s['loaded'] if x != a[1]]
+    if s.get('error_after_bootout'): s['print_error'] = a[1]
     if a[1] in s.get('bootout_races', []):
         print('Boot-out failed: 3: No such process', file=sys.stderr)
         rc = 3
@@ -295,6 +305,127 @@ class PolicyTests(unittest.TestCase):
                 self.assertTrue(stamp.read_text().startswith('PASS '))  # --check is read-only
                 self.model(rig, print_error=None)
                 self.assertEqual(rig.run('--check')[0], 0)
+
+    def assert_read_failed(self, result):
+        log = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, log)
+        self.assertIn('FAIL', log)
+        for word in ('PENDING', 'PASS', 'loaded=false'):
+            self.assertNotIn(word, log)
+
+    def test_indeterminate_reads_cannot_certify_a_login(self):
+        domain, target = 'gui/501', 'gui/501/com.apple.passd'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh')
+            self.assertEqual(rig.run()[0], 0)
+            stamp = self.state(rig, 'status')
+            before = stamp.read_bytes()
+            for name in (domain, target):
+                for failure in ((5, '5: Input/output error'), (13, 'Permission denied'), (1, 'Operation not permitted'),
+                                (113, 'Permission denied'), (124, 'Timed out'), ('interrupt', name + ' = {'),
+                                (0, ''), (0, name + ' = {\n'), (0, 'gui/502 = {\n}')):
+                    with self.subTest(name=name, failure=failure):
+                        self.model(rig, reads={'print ' + name: failure})
+                        self.assert_read_failed(self.policy(rig, '--check'))
+                        self.assertEqual(stamp.read_bytes(), before)
+            for body in ('', 'not a listing', 'disabled services = {\n"com.apple.passd" => true',
+                         'disabled services = {\n"com.apple.passd" => maybe\n}',
+                         'disabled services = {\n"com.apple.passd" => true\n"com.apple.passd" => false\n}'):
+                with self.subTest(body=body):
+                    self.model(rig, reads={'print-disabled gui/501': [0, body]})
+                    self.assert_read_failed(self.policy(rig, '--check'))
+                    self.assertEqual(stamp.read_bytes(), before)
+            self.model(rig, reads={'print gui/501': [5, '5: Input/output error']})
+            for mode in ('--check', '--boot'):
+                rc, log = rig.run(mode)
+                self.assertEqual(rc, 1, log)
+                self.assertNotIn('PENDING', log)
+                self.assertNotIn('PASS', log)
+            self.assertTrue(stamp.read_text().startswith('FAIL '))
+            self.assertFalse(self.state(rig, 'lock').exists())
+
+    def test_missing_targets_and_logout_during_read(self):
+        domain, target = 'gui/501', 'gui/501/com.apple.passd'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh', gui=False)
+            missing = [113, 'Bad request.\nCould not find domain for user gui: 501']
+            self.model(rig, reads={'print ' + domain: missing})
+            for mode in ('--boot', '--check'):
+                rc, log = rig.run(mode)
+                self.assertEqual(rc, 0, log)
+                self.assertIn('PENDING gui/501 absent', log)
+                self.assertNotIn('PASS', log)
+            self.model(rig, gui=True, reads={'print ' + target: [113, 'Could not find service "com.apple.passd" in domain for user gui: 501']})
+            self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+            self.model(rig, reads={'print ' + target: [3, ''],
+                                   'print-disabled gui/501': [0, 'disabled services = {\n"com.apple.passd" => disabled; extra\n}']})
+            self.assertEqual(rig.run('--check')[0], 0)
+            for reply in (missing, [5, 'Could not find service "com.apple.passd"'],
+                          [113, 'Could not find service "com.apple.other"']):
+                self.model(rig, reads={'print ' + target: reply})
+                self.assert_read_failed(self.policy(rig, '--check'))
+            for mode in ('--check', '--apply'):
+                self.model(rig, gui=True, reads={}, logout_on=target)
+                self.assert_read_failed(self.policy(rig, mode))
+                self.assertFalse(self.model(rig)['gui'])
+                self.assertEqual(self.launchctl_calls(rig)[-2:], ['print ' + target, 'print ' + domain])
+            self.assertTrue(self.state(rig, 'status').read_text().startswith('FAIL '))
+
+    def test_owner_unloaded_and_unreadable_are_different(self):
+        target = 'gui/501/com.apple.passd'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh')
+            self.assertEqual(rig.run()[0], 0)
+            self.model(rig, overrides={'com.apple.passd': False})
+            rc, log = rig.run('--check')
+            self.assertEqual(rc, 0, log)
+            self.assertIn('PASS disabled=false loaded=false uid=501 policy=owner', log)
+            self.model(rig, print_error=target)
+            for mode in ('--check', '--apply'):
+                self.assert_read_failed(self.policy(rig, mode))
+            self.assertTrue(self.state(rig, 'status').read_text().startswith('FAIL '))
+            self.assertFalse(any(c.startswith(('disable ', 'bootout ')) for c in self.launchctl_calls(rig)))
+            self.model(rig, print_error=None, loaded=[target], overrides={'com.apple.passd': True})
+            rc, log = rig.run('--check')
+            self.assertEqual(rc, 1, log)
+            self.assertIn('FAIL passd remains loaded', log)
+
+    def test_hung_read_is_bounded_and_releases_lock(self):
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh')
+            self.assertEqual(rig.run()[0], 0)
+            self.model(rig, reads={'print gui/501/com.apple.passd': ['hang', '']})
+            self.assert_read_failed(self.policy(rig, '--apply'))  # outer timeout is 10 s
+            self.assertFalse(self.state(rig, 'lock').exists())
+            self.model(rig, reads={})
+            self.assertEqual(self.policy(rig, '--apply').returncode, 0)
+
+    def test_failed_read_after_bootout_and_during_restore_keeps_receipts(self):
+        target = 'gui/501/com.apple.passd'
+        with tempfile.TemporaryDirectory() as d:
+            rig = self.rig(Path(d), '/bin/sh', prior=False)
+            self.model(rig, error_after_bootout=True)
+            rc, log = rig.run()
+            self.assertEqual(rc, 1, log)
+            self.assertNotIn('PASS', log)
+            self.assertFalse(self.state(rig, 'applied').exists())
+            self.assertEqual(self.state(rig, 'original').read_text(), 'false\n')
+            self.model(rig, print_error=None, error_after_bootout=False)
+            self.assertEqual(rig.run()[0], 0)
+            receipt = rig.root('/private/var/db/piano-userland/receipt.tsv')
+            rows = receipt.read_bytes()
+            rig.files([])
+            self.model(rig, print_error=target)
+            rc, log = rig.run('--live')
+            self.assertEqual(rc, 1, log)
+            self.assertFalse(any(c.startswith('bootstrap ') for c in rig.calls))
+            self.assertEqual(receipt.read_bytes(), rows)
+            self.assertTrue(self.state(rig, 'applied').exists())
+            self.assertEqual(self.state(rig, 'original').read_text(), 'false\n')
+            self.model(rig, print_error=None)
+            self.assertEqual(rig.run('--live')[0], 0)
+            self.assertIn(target, self.model(rig)['loaded'])
+            self.assertEqual(receipt.read_bytes(), b'')
 
     def test_initial_print_errors_keep_policy_state(self):
         target = 'gui/501/com.apple.passd'
