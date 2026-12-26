@@ -12,6 +12,7 @@
 #include "A830HostSched.h"
 #include "A830Irq.h"
 #include "Adreno830Status.h"
+#include "NativeAdrenoFrameLedger.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoStatus.h"
 #include "../../../include/PianoDisplayProducer.h"
@@ -1231,6 +1232,53 @@ void pauseBounded()
 }
 }
 
+/* The service times as totals per process (machdep.piano_gpu_frames): the row goes with the stamp; a completion that nothing separates
+ * from another process' gives nobody its time; a lost stamp and a recovery's skip count as such. */
+void frameTimes()
+{
+    Rig *rig=fresh();
+    A830Fence &f=rig->fence;
+    auto &ledger=native_adreno_frame_ledger;
+    const uint64_t t0=uint64_t(1)<<41,ms=1000000;
+    const uint32_t app=5,ws=6;
+    const auto flags=[](uint32_t source,uint32_t row) {return source|row<<NativeAdrenoRingRowShift;};
+    const auto of=[&](uint32_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(row,what);};
+    const auto time=[&](uint32_t row) {return of(row,NativeAdrenoFrameTicks);};
+    const auto at=[&](uint32_t done,uint64_t when) {rig->publish(done);f.queueCompleted(when,false);};
+    uint64_t base[NativeAdrenoFrameTotals];
+    for(unsigned i=0;i<NativeAdrenoFrameTotals;++i)base[i]=ledger.totalOf(i);
+    const auto total=[&](unsigned which) {return ledger.totalOf(which)-base[which];};
+    const uint64_t driver=time(NativeAdrenoFrameDriver),driverJobs=of(NativeAdrenoFrameDriver,NativeAdrenoFrameJobs);
+    EXPECT(!time(app) && !time(ws));
+    /* The app's job runs 0 to 10 ms, the render server's, handed over at 2, from 10 to 13. */
+    f.queueSubmitted(1,t0,flags(kExternal,app));f.queueSubmitted(2,t0+2*ms,flags(kRender,ws));
+    at(1,t0+10*ms);at(2,t0+13*ms);
+    EXPECT(time(app)==10*ms && time(ws)==3*ms && of(app,NativeAdrenoFrameJobs)==1 && of(ws,NativeAdrenoFrameJobs)==1);
+    /* Two of one process at once: its time. The driver's own work has its row whatever the flags. */
+    f.queueSubmitted(3,t0+20*ms,flags(kExternal,app));f.queueSubmitted(4,t0+21*ms,flags(kExternal,app));
+    at(4,t0+26*ms);
+    f.queueSubmitted(5,t0+30*ms,flags(kKernel,app));
+    at(5,t0+31*ms);
+    EXPECT(time(app)==16*ms && of(app,NativeAdrenoFrameJobs)==3 && !of(app,NativeAdrenoFrameUntimed));
+    EXPECT(time(NativeAdrenoFrameDriver)==driver+ms && of(NativeAdrenoFrameDriver,NativeAdrenoFrameJobs)==driverJobs+1);
+    /* Two processes at once: 8 ms that belong to both. */
+    f.queueSubmitted(6,t0+40*ms,flags(kExternal,app));f.queueSubmitted(7,t0+41*ms,flags(kRender,ws));
+    at(7,t0+48*ms);
+    EXPECT(time(app)==16*ms && time(ws)==3*ms && total(NativeAdrenoFrameMixedTicks)==8*ms);
+    EXPECT(of(app,NativeAdrenoFrameUntimed)==1 && of(ws,NativeAdrenoFrameUntimed)==1 && of(ws,NativeAdrenoFrameJobs)==2);
+    /* 70 jobs in one pass: the stamps of the first six are gone. */
+    for(uint32_t seq=8;seq<=77;++seq)f.queueSubmitted(seq,t0+50*ms,flags(kExternal,app));
+    at(77,t0+60*ms);
+    EXPECT(total(NativeAdrenoFrameLostJobs)==6 && of(app,NativeAdrenoFrameJobs)==4+64 && of(app,NativeAdrenoFrameUntimed)==1+64 && time(app)==16*ms);
+    /* A recovery forces three fences; the job after it is measured from its own stamp. */
+    for(uint32_t seq=78;seq<=80;++seq)f.queueSubmitted(seq,t0+70*ms,flags(kExternal,app));
+    f.queueSkip(80);
+    f.queueSubmitted(81,t0+90*ms,flags(kRender,ws));
+    at(81,t0+95*ms);
+    EXPECT(total(NativeAdrenoFrameSkippedJobs)==3 && of(app,NativeAdrenoFrameJobs)==68 && time(ws)==8*ms);
+    ++attributionCases;
+}
+
 int main()
 {
     basics();
@@ -1261,6 +1309,7 @@ int main()
     queueAttribution();
     queueAttributionRacing();
     queueAttributionEdges();
+    frameTimes();
     cpTiming();
     a830HostRunCalls(true);
     a830HostShutdown();
@@ -1272,7 +1321,7 @@ int main()
                 "each render-server job without what the oldest had run by its stamp, n4 above 4 ms, external jobs and busy time, "
                 "several completions under one interrupt (fw high with the external job first, low behind the render server's), kernel "
                 "work ahead, more than 63 ahead, 128 or more ahead and a stampless job ahead unknown, a skip, context entries, polled "
-                "periods, a caller's clock older than the last pass, 20000 completions by kind raced by three accountants)\n",
+                "periods, a caller's clock older than the last pass, the frame ledger's totals per process, 20000 completions by kind raced by three accountants)\n",
                 attributionCases);
     std::printf("PASS: queue meter: %u cases (stamps and ring depth, completions accounted once from the top half, a waiter "
                 "or the polled take, average/maximum/16 ms counts per period, 40-bit stamp clock, 64 stamps with missed "

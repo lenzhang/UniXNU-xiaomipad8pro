@@ -51,7 +51,8 @@ namespace pianodisplay { enum class FenceWake : uint32_t; }
  * stamp's depth saturates at 127). takeQueue hands the period
  * (submitted, completed, missed, average and longest latency, completions above 16 ms, deepest ring; render-server service and
  * fw average and maximum, fw above 4 ms, external jobs and their service time, context entries) to the status rows once a second
- * and starts the next one. A recovery's forced fence (forceComplete, the orchestrator's CP restart) skips its seqnos (queueSkip)
+ * and starts the next one. The service times also go to the processes' rows of the frame ledger (NativeAdrenoFrameLedger.h), as
+ * totals since boot. A recovery's forced fence (forceComplete, the orchestrator's CP restart) skips its seqnos (queueSkip)
  * instead of measuring the jobs it failed.
  *
  * The CP-side timing (UniXNU-piano, 2026-12-13, A830CpTiming.h): with the timing slots bound (A830FenceConfig::timing) the
@@ -116,9 +117,10 @@ class A830Fence final {
     /* queue meter (4.13.5) */
     uint64_t q_stamps_[A830FenceQueueStamps]={};   /* mach time (low 40 bits) | source << 40 | depth (7 bits) << 42 | seqno (14 bits)
                                                       << 49 | 1 << 63; 0: none */
+    uint32_t q_rows_[A830FenceQueueStamps]={};     /* the process' row in the frame ledger << 24 | seqno (24 bits), stored before the stamp */
     /* The accountant's own (one at a time: q_busy_): each accounted job's start (the later of its stamp and the previous completion),
      * service time, the external service and the stampless completions accounted before it, by seqno % A830FenceQueueStamps. */
-    struct QueueJob {uint64_t start,service,ext_before;uint32_t seq,missed_before,source;};
+    struct QueueJob {uint64_t start,service,ext_before;uint32_t seq,missed_before,source,row;};
     QueueJob q_jobs_[A830FenceQueueStamps]={};
     uint32_t q_seen_=0;          /* newest seqno accounted (or skipped); written by the accountant, read lock-free */
     uint64_t q_done_at_=0;       /* when q_seen_ was seen completed (absolute time; 0: not known, after start() or a skip) */
@@ -152,6 +154,7 @@ class A830Fence final {
     void queuePass(uint64_t now);
     /* The CP-side timing of one accounted seqno (the pass's stamp for it; newest: the pass's completed fence itself). */
     void cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bool newest);
+    uint32_t rowFor(uint32_t seq,uint32_t source) const;
     /* The external service time ahead of a render-server job (stamped at stamped with depth), from the jobs accounted before it;
      * false when it cannot be known. */
     bool externalAhead(uint32_t seq,uint32_t depth,uint64_t stamped,uint64_t *ahead) const;

@@ -30,10 +30,11 @@
 
 /* What the user client core calls, under its connection's lock. A surface is an opaque reference from attach() to detach(). */
 struct NativeAdrenoSurfaceOps {
-    /* The surface with this IOSurfaceID as `task` sees it. */
-    IOReturn (*attach)(uint32_t surface_id,void *task,void **surface);
-    /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. */
-    void (*submitted)(void *surface,uint32_t fence,bool write);
+    /* The surface with this IOSurfaceID as `task` sees it. bytes: the import's, for the frame ledger's line. */
+    IOReturn (*attach)(uint32_t surface_id,uint64_t bytes,void *task,void **surface);
+    /* A job with this fence was issued and uses (write: writes) the surface. Before the Submit that issued it returns. source: the
+     * connection's (NativeAdrenoRing.h), 0 for a job without a complete manifest: the frame ledger does not see it. */
+    void (*submitted)(void *surface,uint32_t fence,bool write,uint32_t source);
     void (*detach)(void *surface);
 };
 

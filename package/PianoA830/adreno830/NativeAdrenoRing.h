@@ -57,13 +57,15 @@ struct NativeAdrenoRingClock {
  * submission, after its words are written and published and right before the barrier and the WPTR write that hand fence to
  * the CP, so the stamp is in memory before the CP can complete the work. flags: whose work it is (NativeAdrenoRingSource*: the
  * kernel's for submit(), the source submitFramed() was given) and NativeAdrenoRingStampContext when it starts with the context
- * entry. It must not block. */
+ * entry; for a framed submission also its process' row (NativeAdrenoRingRow*). It must not block. */
 enum : uint32_t {
     NativeAdrenoRingSourceKernel=0,      /* submit(): the driver's own work */
     NativeAdrenoRingSourceRender=1,      /* submitFramed() for the render server (backboardd) */
     NativeAdrenoRingSourceExternal=2,    /* submitFramed() for any other process */
     NativeAdrenoRingSourceMask=3,
-    NativeAdrenoRingStampContext=1u<<2   /* the submission carries the context entry (a client switch, ARCHITECTURE 4.10) */
+    NativeAdrenoRingStampContext=1u<<2,  /* the submission carries the context entry (a client switch, ARCHITECTURE 4.10) */
+    NativeAdrenoRingRowShift=8,          /* the process in NativeAdrenoFrameLedger.h, part of submitFramed()'s source */
+    NativeAdrenoRingRowMask=0xff00
 };
 struct NativeAdrenoRingWaiter {
     void *cookie;
@@ -210,7 +212,7 @@ public:
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
-     * (NativeAdrenoRingSourceRender or External) changes no word: it only goes to the stamp, for the queue meter's attribution. */
+     * (NativeAdrenoRingSourceRender or External, and the process' row) changes no word: it only goes to the stamp, for the queue meter's attribution. */
     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,
         bool barrier=false,const NativeAdrenoSurfaceWrites *writes=nullptr);
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr

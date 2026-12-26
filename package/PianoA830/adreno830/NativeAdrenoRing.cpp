@@ -405,7 +405,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
         /* The queue meter's stamp (4.13.5) before the barrier: it is in memory before the CP can complete the work. It names whose
          * work this is and whether it enters a new context (a client switch). A replay stamps its fence again (it waits anew). */
         if(kind!=RingFenceNone && waiter_.stamp)
-            waiter_.stamp(waiter_.cookie,seq,(source&NativeAdrenoRingSourceMask)|(reset?NativeAdrenoRingStampContext:0u));
+            waiter_.stamp(waiter_.cookie,seq,(source&(NativeAdrenoRingSourceMask|NativeAdrenoRingRowMask))|(reset?NativeAdrenoRingStampContext:0u));
         if(io_.barrier(io_.cookie)) {status=poison();break;}   /* dsb: every ring word lands before the CP sees WPTR */
         if((status=writeWptr(end)))break;
         next_=end;++submissions_;

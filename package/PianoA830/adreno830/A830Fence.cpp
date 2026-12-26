@@ -3,6 +3,7 @@
 #include "A830Irq.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
+#include "NativeAdrenoFrameLedger.h"
 #include "NativeAdrenoRing.h"
 #include "NativeAdrenoFenceSeq.h"
 #include "../../include/PianoDisplayProducer.h"
@@ -433,12 +434,21 @@ void A830Fence::ringStamp(void *cookie,uint32_t seq,uint32_t flags)
     if(A830Fence *fence=static_cast<A830Fence *>(cookie))fence->queueSubmitted(seq,a830Now(),flags);
 }
 
+/* The frame ledger's row of an accounted job; NativeAdrenoFrameRows: a later job already has its place. */
+uint32_t A830Fence::rowFor(uint32_t seq,uint32_t source) const
+{
+    if(source==NativeAdrenoRingSourceKernel)return NativeAdrenoFrameDriver;
+    const uint32_t row=__atomic_load_n(&q_rows_[seq&(A830FenceQueueStamps-1)],__ATOMIC_RELAXED);
+    return (row&0xffffff)==(seq&0xffffff)?row>>24:uint32_t(NativeAdrenoFrameRows);
+}
 void A830Fence::queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags)
 {
     /* The jobs this one waits behind, itself included (seq is not visible to the CP yet: at least 1). The stamp keeps the depth: the
      * jobs from seq - depth + 1 on were still in the ring when this one was handed over. */
     const uint32_t done=completed();
     const uint32_t depth=int32_t(seq-done)>0?NativeAdrenoFenceDistance(done,seq):1u;
+    __atomic_store_n(&q_rows_[seq&(A830FenceQueueStamps-1)],(flags&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift<<24|(seq&0xffffff),
+        __ATOMIC_RELAXED);
     __atomic_store_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],stampOf(seq,now,flags,depth),__ATOMIC_RELEASE);
     atomicMax(&q_depth_,depth);
     __atomic_fetch_add(&q_submitted_,1u,__ATOMIC_RELAXED);
@@ -475,7 +485,10 @@ void A830Fence::queuePass(uint64_t now)
     uint32_t seen=__atomic_load_n(&q_seen_,__ATOMIC_RELAXED);   /* the accountant's own: written by the passes only */
     if(__atomic_exchange_n(&q_skip_set_,0u,__ATOMIC_ACQUIRE)) {
         const uint32_t skip=__atomic_load_n(&q_skip_,__ATOMIC_RELAXED);
-        if(static_cast<int32_t>(skip-seen)>0) {seen=skip;q_done_at_=0;}   /* never backwards; the failed jobs end unknown */
+        if(static_cast<int32_t>(skip-seen)>0) {
+            native_adreno_frame_ledger.total(NativeAdrenoFrameSkippedJobs,NativeAdrenoFenceDistance(seen,skip));
+            seen=skip;q_done_at_=0;
+        }   /* never backwards; the failed jobs end unknown */
     }
     /* (seen, done] is this pass's; a fence behind the accounted one (recovery's cleared memptrs) is nothing. */
     if(static_cast<int32_t>(done-seen)<=0) {__atomic_store_n(&q_seen_,seen,__ATOMIC_RELEASE);return;}
@@ -492,6 +505,7 @@ void A830Fence::queuePass(uint64_t now)
         if(done<A830FenceQueueStamps) --first;   /* the window crosses the reserved zero */
     }
     q_missed_total_+=missed;
+    NativeAdrenoFrameLedger::Pass frames(native_adreno_frame_ledger);
     /* This pass's completion time, never before the previous pass's (a caller's clock may have been read before it). */
     const uint64_t at=now<q_done_at_?q_done_at_:now;
     uint64_t measured=0,sum=0,longest=0,rs=0,rsSum=0,rsLongest=0,fw=0,fwSum=0,fwLongest=0,ext=0,extSum=0,extLongest=0;
@@ -499,7 +513,7 @@ void A830Fence::queuePass(uint64_t now)
     for(uint32_t seq=first;;seq=NativeAdrenoNextFence(seq)) {
         const uint64_t stamp=__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_ACQUIRE);
         QueueJob &job=q_jobs_[seq&(A830FenceQueueStamps-1)];
-        job.seq=seq;job.ext_before=q_ext_total_;job.missed_before=q_missed_total_;job.start=job.service=0;job.source=kJobUnknown;
+        job.seq=seq;job.ext_before=q_ext_total_;job.missed_before=q_missed_total_;job.start=job.service=0;job.source=kJobUnknown;job.row=NativeAdrenoFrameRows;
         if(!stampFor(stamp,seq)) {++missed;++q_missed_total_;}
         else {
             uint64_t latency=(now-stamp)&kStampTimeMask;
@@ -515,6 +529,9 @@ void A830Fence::queuePass(uint64_t now)
             job.start=q_done_at_>stamped?q_done_at_:stamped;
             job.service=at-job.start;
             job.source=sourceOf(stamp);
+            job.row=rowFor(seq,job.source);
+            if(job.row<NativeAdrenoFrameRows)frames.job(job.row,job.service);
+            else frames.lost(1);
             const uint64_t service=job.service<kLatencyMax?job.service:kLatencyMax;
             if(job.source==NativeAdrenoRingSourceExternal) {
                 ++ext;extSum+=service;q_ext_total_+=job.service;
@@ -537,6 +554,14 @@ void A830Fence::queuePass(uint64_t now)
         if(config_.timing)cpSample(seq,now,polled,stamp,seq==done);
         if(seq==done)break;
     }
+    frames.lost(missed);
+    frames.end([this,first,done](auto untimed) {
+        for(uint32_t seq=first;;seq=NativeAdrenoNextFence(seq)) {
+            const QueueJob &job=q_jobs_[seq&(A830FenceQueueStamps-1)];
+            if(job.row<NativeAdrenoFrameRows)untimed(job.row);
+            if(seq==done)break;
+        }
+    });
     __atomic_store_n(&q_seen_,done,__ATOMIC_RELEASE);
     if(polled)__atomic_store_n(&q_polled_,1u,__ATOMIC_RELAXED);   /* seen without the fence interrupt: batched passes (4.13.5) */
     if(measured)__atomic_fetch_add(&q_sum_,measured<<kSumBits|sum,__ATOMIC_RELAXED);

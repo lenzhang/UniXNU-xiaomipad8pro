@@ -4,6 +4,8 @@
  * Lock order: connection lock, gLock, the surface's lock (inside IOSurface). The control function never takes gLock: its last call
  * (DeviceCacheFree) arrives with the surface's lock held. gEventLock is taken alone, and no event is signalled under it. */
 #include "NativeAdrenoSurfaceSync.h"
+#include "NativeAdrenoFrameLedger.h"
+#include "NativeAdrenoRing.h"
 #include "NativeAdrenoScanout.h"
 #include "A830Sched.h"
 #include <IOKit/IOLib.h>
@@ -52,6 +54,7 @@ struct Record {
     uint32_t surface_id;
     int writer;             /* proc_selfpid() of the last Submit that writes it */
     NativeAdrenoScanoutUse scanout;   /* gLock */
+    NativeAdrenoFrameSurface frames;  /* atomic */
 };
 
 /* DeviceCacheSignalEvent's argument. IOSurface returns `status` to the caller and sets an error there first. */
@@ -188,6 +191,7 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned 
         cache->release();
         return;
     case DeviceCacheFree:
+        native_adreno_frame_ledger.freed(record->frames);
         IODelete(record,Record,1);
         return;
     default:return;
@@ -195,12 +199,12 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned int operation,unsigned 
 }
 
 /* gLock held. The one control object of a new cache. */
-IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface_id)
+IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface_id,uint64_t bytes)
 {
     if(recordOf(cache))return kIOReturnSuccess;
     Record *record=IONew(Record,1);
     if(!record)return kIOReturnNoMemory;
-    *record={{0,0},surface,surface_id,0,{}};
+    *record={{0,0},surface,surface_id,0,{},{0,0,surface_id,uint32_t(bytes>>12)}};
     cache->setControlFunc(record,control);
     if(recordOf(cache)==record)return kIOReturnSuccess;
     cache->setControlFunc(nullptr,nullptr);
@@ -209,7 +213,7 @@ IOReturn install(IOSurfaceDeviceCache *cache,IOSurface *surface,uint32_t surface
     return kIOReturnUnsupported;
 }
 
-IOReturn attach(uint32_t surface_id,void *task_,void **out)
+IOReturn attach(uint32_t surface_id,uint64_t bytes,void *task_,void **out)
 {
     *out=nullptr;
     if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
@@ -217,7 +221,7 @@ IOReturn attach(uint32_t surface_id,void *task_,void **out)
     if(!gRoot && (gRoot=gFindRoot()))gAcceleratorId=gRoot->generateUniqueAcceleratorID(gAccelerator);
     IOSurface *surface=gRoot?gRoot->lookupSurface(surface_id,static_cast<task *>(task_)):nullptr;
     IOSurfaceDeviceCache *cache=surface?surface->deviceCacheForAccelerator(gAccelerator,gAcceleratorId,0):nullptr;
-    IOReturn status=cache?install(cache,surface,surface_id):surface?kIOReturnNoMemory:gRoot?kIOReturnNotFound:kIOReturnNotReady;
+    IOReturn status=cache?install(cache,surface,surface_id,bytes):surface?kIOReturnNoMemory:gRoot?kIOReturnNotFound:kIOReturnNotReady;
     IOLockUnlock(gLock);
     if(status && cache) {cache->release();cache=nullptr;}
     if(surface)surface->release();   /* the cache keeps it */
@@ -237,7 +241,7 @@ template<class Use> bool withRecord(IOSurface *surface,Use use)
     return record!=nullptr;
 }
 
-void submitted(void *surface,uint32_t fence,bool write)
+void submitted(void *surface,uint32_t fence,bool write,uint32_t source)
 {
     auto *cache=static_cast<IOSurfaceDeviceCache *>(surface);
     Record *record=recordOf(cache);
@@ -249,6 +253,12 @@ void submitted(void *surface,uint32_t fence,bool write)
             gScanout.wrote(record->scanout,!last || last==self);
             IOLockUnlock(gLock);
         }
+    }
+    if(source) {
+        /* The connection mount() marked is the reader (NativeAdrenoUserClient::setRenderServer): an app that reads its own surface is not. */
+        const bool render=(source&NativeAdrenoRingSourceMask)==NativeAdrenoRingSourceRender;
+        if(write)native_adreno_frame_ledger.wrote(record->frames,(source&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift,render,fence);
+        else if(render)native_adreno_frame_ledger.read(record->frames,fence);
     }
     record->fences.submitted(fence,write);
     /* Only on a change: becoming current moves the surface's seeds, which the display compares before it scans a surface out. */
@@ -272,6 +282,7 @@ const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach}
 void NativeAdrenoSurfaceScanout(void *surface,uint32_t lane)
 {
     if(!__atomic_load_n(&gLock,__ATOMIC_ACQUIRE))return;
+    if(surface)native_adreno_frame_ledger.admitted(lane);
     IOLockLock(gLock);
     if(!surface)gScanout.end(lane);
     else if(!gRoot || !withRecord(static_cast<IOSurface *>(surface),[lane](Record &record) {gScanout.admit(lane,&record.scanout);}))

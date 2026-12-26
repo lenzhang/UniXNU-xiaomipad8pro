@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "NativeAdrenoUserClient.h"
+#include "NativeAdrenoFrameLedger.h"
 #include "NativeAdrenoMeter.h"
 #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
 #include <IOKit/IOLib.h>
@@ -650,7 +651,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
         return status;
     }
     void *surface=nullptr;
-    if(request->surface_id && (status=surface_ops_->attach(uint32_t(request->surface_id),task,&surface))) {
+    if(request->surface_id && (status=surface_ops_->attach(uint32_t(request->surface_id),request->bytes,task,&surface))) {
         {
             NativeAdrenoSubmitGuard memory(submit_,NativeAdrenoSubmitLockMemory);
             releaseEntry(*entry);
@@ -1100,9 +1101,11 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoSubmitCommands *reques
 void NativeAdrenoUserClient::noteSurfaces(const Entry *pinned,uint32_t fence)
 {
     const bool complete=surface_manifest_ && surface_complete_;
-    if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true);
+    /* What an incomplete manifest leaves is what the job may write: right for a locker, no evidence of a picture. */
+    if(!complete && pinned)native_adreno_frame_ledger.unlisted((source_&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift);
+    if(complete)for(uint32_t i=0;i<surface_write_count_;++i)surface_ops_->submitted(surface_writes_[i],fence,true,source_);
     for(;pinned;pinned=pinned->next_surface)
-        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u));
+        surface_ops_->submitted(pinned->surface,fence,!complete && (pinned->permissions&2u),complete?source_:0u);
 }
 IOReturn NativeAdrenoUserClient::attachTimer(const NativeAdrenoTimer *timer)
 {

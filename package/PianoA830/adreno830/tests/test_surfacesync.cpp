@@ -510,7 +510,7 @@ void imports()
     EXPECT(stats().refused==before.refused+2);
     EXPECT(!plain.import(0,&handle) && handle && !plain.free(handle));
     fixture.metadata_fail=true;
-    EXPECT(attach(60,const_cast<void *>(TaskA),reinterpret_cast<void **>(&handle))==kIOReturnNoMemory);
+    EXPECT(attach(60,2*page,const_cast<void *>(TaskA),reinterpret_cast<void **>(&handle))==kIOReturnNoMemory);
     fixture.metadata_fail=false;
     EXPECT(!hostSurfaces.live_caches && surface->references==1);
     /* Two imports of one surface; the free of one keeps the other's. */
@@ -986,6 +986,63 @@ void load()
         t.surface->asSurface()->release();
     }
 }
+
+/* machdep.piano_gpu_frames through real Submits: whose surface, whose read, whose GPU time (the rules: test_frameledger.cpp). */
+void frameLedger()
+{
+    auto &ledger=native_adreno_frame_ledger;
+    const NativeAdrenoRingWaiter meter{&gpu->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
+    gpu->ring.setWaiter(&meter);
+    HostSurface *s[3];
+    for(unsigned i=0;i<3;++i)s[i]=hostSurfaces.create(90+i,{TaskA,TaskB});
+    const uint32_t app=ledger.open(100,"Maps",false,gpu->fence.queueSeen()),ws=ledger.open(200,"WindowServer",true,gpu->fence.queueSeen());
+    Process a(TaskA,0),b(TaskB,1);
+    a.client.setFrameRow(app);
+    b.client.setRenderServer(true);b.client.setFrameRow(ws);
+    EXPECT(b.client.source()==(NativeAdrenoRingSourceRender|ws<<NativeAdrenoRingRowShift));
+    const uint64_t draw[2]={a.surface(90),a.surface(91)},read[2]={b.surface(90),b.surface(91)},own=b.surface(92),atlas=a.surface(92);
+    const auto of=[&](uint32_t row,NativeAdrenoFrameCount what) {return ledger.rowCount(row,what);};
+    const auto late=ledger.totalOf(NativeAdrenoFrameLateReads);
+    for(unsigned i=0;i<10;++i) {
+        gpu->complete(a.submit({{draw[i%2],true},{atlas,false}}));
+        gpu->complete(a.submit({{draw[i%2],true}}));
+        gpu->complete(b.submit({{own,true},{read[i%2],false}}));
+    }
+    EXPECT(of(app,NativeAdrenoFramePictures)==10 && of(app,NativeAdrenoFrameRead)==10 && !of(app,NativeAdrenoFrameReplaced));
+    EXPECT(of(app,NativeAdrenoFrameWrites)==16 && of(app,NativeAdrenoFramePrivateWrites)==4 && !of(app,NativeAdrenoFrameUnlisted));
+    EXPECT(!of(ws,NativeAdrenoFramePictures) && of(ws,NativeAdrenoFramePrivateWrites)==10);
+    EXPECT(of(app,NativeAdrenoFrameJobs)==20 && of(ws,NativeAdrenoFrameJobs)==10 && of(app,NativeAdrenoFrameTicks) && of(ws,NativeAdrenoFrameTicks));
+    /* The app reads its own surface back; without a complete manifest nothing says what was written: neither is a picture or a read. */
+    gpu->complete(a.submit({{draw[0],false}}));
+    gpu->complete(a.submit({{draw[0],true}},Process::Incomplete));
+    gpu->complete(b.submit({{read[0],false}},Process::Absent));
+    EXPECT(of(app,NativeAdrenoFramePictures)==10 && of(app,NativeAdrenoFrameRead)==10 && !of(app,NativeAdrenoFrameReread));
+    EXPECT(of(app,NativeAdrenoFrameUnlisted)==1 && of(ws,NativeAdrenoFrameUnlisted)==1);
+    gpu->complete(b.submit({{read[0],false},{read[1],false}}));
+    EXPECT(of(app,NativeAdrenoFrameReread)==2 && ledger.totalOf(NativeAdrenoFrameLateReads)==late);
+    /* A reset: the forced fence is nobody's work, and the pictures go on. */
+    const auto jobs=of(app,NativeAdrenoFrameJobs),ticks=of(app,NativeAdrenoFrameTicks),skipped=ledger.totalOf(NativeAdrenoFrameSkippedJobs);
+    const uint32_t before=gpu->completed(),lost=a.submit({{draw[0],true}});
+    gpu->epoch.beginReset();gpu->fence.forceComplete(lost);gpu->fence.forceComplete(before);gpu->epoch.endReset(lost);
+    gpu->complete(lost);
+    EXPECT(of(app,NativeAdrenoFrameJobs)==jobs && of(app,NativeAdrenoFrameTicks)==ticks &&
+           ledger.totalOf(NativeAdrenoFrameSkippedJobs)==skipped+1);
+    const uint32_t after=b.submit({{read[0],false}});
+    gpu->complete(after);
+    EXPECT(of(app,NativeAdrenoFramePictures)==11 && of(app,NativeAdrenoFrameRead)==11);
+    /* Swaps the display admitted; an ended chain is none. */
+    const auto admitted=ledger.totalOf(NativeAdrenoFrameAdmitted);
+    NativeAdrenoSurfaceScanout(s[2]->asSurface(),0);NativeAdrenoSurfaceScanout(nullptr,0);
+    EXPECT(ledger.totalOf(NativeAdrenoFrameAdmitted)==admitted+1);
+    /* The surfaces go away with an unread picture in one. */
+    a.reap(a.submit({{draw[1],true}})-1);
+    gpu->complete(gpu->ring.lastSubmitted());
+    a.exit();b.exit();
+    EXPECT(of(app,NativeAdrenoFrameFreed)==1);
+    ledger.close(app,gpu->ring.lastSubmitted());ledger.close(ws,gpu->ring.lastSubmitted());
+    for(auto *surface:s)surface->asSurface()->release();
+    gpu->ring.setWaiter(nullptr);
+}
 }
 
 int main()
@@ -1009,6 +1066,7 @@ int main()
     slowProgress();
     events();
     load();
+    frameLedger();
     EXPECT(!hostSurfaces.live_surfaces && !hostSurfaces.live_caches);
     const auto s=stats();
     EXPECT(s.attached==s.detached && s.waits && s.locks>=s.waits);
@@ -1016,5 +1074,5 @@ int main()
     a830HostShutdown();
     std::printf("PASS: CPU locks of imported IOSurfaces: %u checks: held until the last writer retired, by signal neither, several "
         "surfaces per job, undeclared jobs, consecutive writers of two processes, replay, discard and loss, a dead writer, the last import freed under lockers, refused "
-        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
+        "imports, a stall reported and released, slow work never, events signalled on finish, reference balance, the frame ledger, and %u jobs against three readers with resets\n",checks>4000?4000:checks,1500u);
 }

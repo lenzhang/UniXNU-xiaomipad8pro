@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "Adreno830Status.h"
 #include "A830Profile.h"
+#include "NativeAdrenoFrameLedger.h"
 #include <string.h>
 
 extern "C" {
@@ -12,6 +13,8 @@ volatile uint64_t adreno830_gap_event_wakes,adreno830_gap_slice_wakes,adreno830_
 volatile uint32_t adreno830_gap_jobs_peak;
 /* fix-waitfence-timer-1215: the WaitFence split's counters, since boot and never reset (Adreno830Status.h). */
 volatile uint64_t native_adreno_wait_split[6],native_adreno_fence_notice_us;
+/* machdep.piano_gpu_frames, here because everything that counts in it links this file. */
+NativeAdrenoFrameLedger native_adreno_frame_ledger;
 /* Weak empty defaults for boards without the boot overlay or before the publish shell provides the registry property and
  * the user-space report page; PD/drivers/BootProgress and NativeAdrenoPublish.cpp supply the strong definitions. A
  * statically linked kernel refuses undefined weak references, so the defaults are definitions, not weak imports. */
