@@ -345,7 +345,7 @@ void testFullDuplexHid()
     std::array<uint8_t, BT_TTY_FIFO> ring{};
     uint32_t head = BT_TTY_FIFO - 3, queued = 0;
     unsigned blocked = 0;
-    static void flush(void *context)
+    static int flush(void *context)
     {
       auto &s = *static_cast<RxService *>(context);
       const uint32_t n = std::min(BT_TTY_FIFO - s.queued, uint32_t(s.port.rawHave));
@@ -355,6 +355,7 @@ void testFullDuplexHid()
       if (!n) ++s.blocked;
       // Pause userspace until backpressure reaches the FIFO, then read small, unaligned fragments.
       if (s.blocked >= 2) s.read(31);
+      return kBtOk;
     }
     void read(uint32_t limit)
     {
@@ -471,7 +472,7 @@ void testRawRxOverrun()
   board.rtsStuck = true;
   const Bytes command = {kH4Command, 3, 0x0c, 0};
   unsigned delivered = 0;
-  const auto receive = [](void *context) { ++*static_cast<unsigned *>(context); };
+  const auto receive = [](void *context) -> int { ++*static_cast<unsigned *>(context); return kBtOk; };
   CHECK(portSend(port, command.data(), command.size(), 1000, receive, &delivered) == kBtRxOverrun);
   CHECK(!port.rawHave && port.rxOverrun && !board.mActive && !port.txTimeouts && !delivered);
   board.sIrq = 0;

@@ -121,3 +121,6 @@ Runtime H4 recovery from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent),
     Local H4ControllerRx checks raw bytes once and holds partial events before transforms.
   drivers/soc/bluetooth/tests/bt_host.cpp -> tests/bt_host.cpp: predicate cases and vectors verbatim,
     retain Piano's large ACL behavior and add split, tail and partial-consumer tests.
+  drivers/soc/bluetooth/Sm8750Bluetooth.cpp -> PianoBluetooth.cpp and BtBringup.h: pump design only.
+    Local callback error propagation, fault counters and existing cold teardown after the send returns.
+    The tty, interrupt, power sequence, simulator integration and board data remain Piano's.

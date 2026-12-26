@@ -31,3 +31,7 @@ Copyright (c) 2026, Leo Zhang. All rights reserved. The original
 - `drivers/soc/bluetooth/tests/bt_host.cpp` to `tests/bt_host.cpp` preserves
   predicate checks and vectors, adapts the oversized ACL expectation and
   adds fragmented, backpressured and dump-tail cases.
+- `drivers/soc/bluetooth/Sm8750Bluetooth.cpp` informs the pump design only.
+  `PianoBluetooth.cpp` and `BtBringup.h` use Piano's worker, interrupt,
+  cold power-off and tty session. Both sends return before teardown.
+  No retained-power behavior or board data is imported.

@@ -173,6 +173,7 @@ class H4ControllerRx {
  public:
   enum class Fault { none, hardware, vendor, framing };
   Fault fault() const { return fault_; }
+  size_t ready() const { return fault_ == Fault::none ? seen_ - decoder_.pendingEventBytes() : 0; }
 
   // Return the safe prefix of raw[0..have). On failure discard the whole batch
   // and refuse every later byte of this stream, including plausible H4 in a dump.
@@ -186,7 +187,7 @@ class H4ControllerRx {
       ++seen_;
       if (decoder_.lost()) fault_ = Fault::framing;
     }
-    return fault_ == Fault::none ? seen_ - decoder_.pendingEventBytes() : 0;
+    return ready();
   }
 
   // The caller compacts only the part of the safe prefix actually consumed.

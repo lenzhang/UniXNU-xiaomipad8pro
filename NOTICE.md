@@ -90,6 +90,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoBacklight/` | GPL-2.0-or-later | our own code; design follows UniXNU-sheng `00ba90984e831e4c6ce30ec3d8a56e6434e9f1af` |
 | `package/PianoBluetooth/` | BSD-2-Clause-Patent | UniXNU/QcaBluetooth `effe4ec5c57cd400a5f818b21c9903fef237edbc` (`QbtTty.c`, `qbt_transport.h`) + UniXNU-sheng `0eea3a200aa426ab282b61a956c8013deb74b68a` |
 | `package/PianoBluetooth/HciH4.h`, `tests/bt_host.cpp` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `6ee14162c52529c7a809acfc7e4b7bab78a07875`, `drivers/soc/bluetooth/HciH4.h` and `drivers/soc/bluetooth/tests/bt_host.cpp` (failure predicate and test vectors, decoder loss adapted to allow large packets, local raw event buffering) |
+| `package/PianoBluetooth/PianoBluetooth.cpp`, `BtBringup.h` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `6ee14162c52529c7a809acfc7e4b7bab78a07875`, `drivers/soc/bluetooth/Sm8750Bluetooth.cpp` (pump design only, locally implemented callback unwind and cold teardown) |
 | `package/PianoCamera/` | GPL-2.0-or-later | our own code |
 | `package/PianoDp/` | GPL-2.0-or-later | our own code |
 | `package/PianoDpu/` | GPL-2.0-or-later | our own code |

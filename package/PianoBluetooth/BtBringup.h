@@ -49,7 +49,7 @@ enum BringupStep : int {
 enum BringupError : int {
   kBtOk = 0, kBtStopped = -1, kBtArgument = -2, kBtRails = -3, kBtNoBtEn = -4, kBtBtEnOwner = -5, kBtBtEnKind = -6,
   kBtBtEnWrite = -7, kBtBranch = -8, kBtProtocol = -9, kBtFifo = -10, kBtRcg = -11, kBtClock = -12, kBtLoopback = -13,
-  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17, kBtVoteLock = -18, kBtRxOverrun = -19,
+  kBtCancelled = -14, kBtTx = -15, kBtSetup = -16, kBtPmuLock = -17, kBtVoteLock = -18, kBtRxOverrun = -19, kBtRxFault = -20,
 };
 inline const char *bringupErrorName(int e)
 {
@@ -70,6 +70,7 @@ inline const char *bringupErrorName(int e)
   case kBtLoopback: return "the loopback self test did not echo";
   case kBtCancelled: return "a system sleep or stop is pending";
   case kBtTx: return "the UART did not send (CTS never asserted?)";
+  case kBtRxFault: return "controller failure or lost H4 framing";
   case kBtRxOverrun: return "UART RX FIFO overrun";
   case kBtSetup: return "the controller set-up failed";
   case kBtPmuLock: return "the PMU lock stayed held by the other radio";
@@ -335,9 +336,10 @@ inline void portStopTx(Port &p)
 }
 
 // Sends n bytes as one TX command. The command stops if the deadline passes,
-// cancellation is requested, or the raw RX stream overruns during the send.
+// cancellation is requested, or RX fails. The callback may report a fault,
+// but must leave the UART clocked until portSend has stopped the command.
 inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
-                    void (*receive)(void *) = nullptr, void *context = nullptr)
+                    int (*receive)(void *) = nullptr, void *context = nullptr)
 {
   using namespace detail;
   if (!n) return kBtOk;
@@ -351,23 +353,20 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
   seWr(p, kMCmd0, kUartStartTx << kOpcodeShift, "main sequencer: START_TX");
   const uint64_t deadline = hw.nowUs(hw.ctx) + uint64_t(timeoutMs) * 1000;
   uint64_t serviceAt = 0;
-  const auto waitForTx = [&]() {
+  const auto waitForTx = [&]() -> int {
     if (p.rxOn) (void)portPoll(p);
-    if (p.raw && p.rxOverrun) {
-      portStopTx(p);
-      return false;
-    }
+    if (p.raw && p.rxOverrun) return kBtRxOverrun;
     // Deliver RX during a TX stall as well as after TX completes. Draining only
     // GENI into staging can keep RFR deasserted while the controller holds CTS.
     if (receive && p.rawHave) {
       const uint64_t now = hw.nowUs(hw.ctx);
       if (now >= serviceAt) {
-        receive(context);
+        if (const int error = receive(context)) return error;
         serviceAt = now + 100;
       }
     }
     hw.udelay(hw.ctx, 5);
-    return true;
+    return kBtOk;
   };
   size_t i = 0;
   while (i < n) {
@@ -386,7 +385,10 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
       portStopTx(p);
       return kBtTx;
     }
-    if (!waitForTx()) return kBtRxOverrun;
+    if (const int error = waitForTx()) {
+      portStopTx(p);
+      return error;
+    }
   }
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
     if (cancelled(hw)) {
@@ -398,7 +400,10 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs,
       portStopTx(p);
       return kBtTx;
     }
-    if (!waitForTx()) return kBtRxOverrun;
+    if (const int error = waitForTx()) {
+      portStopTx(p);
+      return error;
+    }
   }
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
   p.txBytes += n;
