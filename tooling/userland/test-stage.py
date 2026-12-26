@@ -1858,8 +1858,10 @@ def live_tests(tmp):
             return prog
         bad = [d for d, j in jobs.items() if job_identity(j) in ('/bin/sh', '/bin/bash', '/usr/bin/open')]
         check(jobs and not bad, f'no installed launch job has a shell or open identity: {bad}')
-        archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging/files' / f['unit'] / Path(d).name)], timeout=60,
-                       capture_output=True, text=True).stdout.strip() for d in machos for f in real['files'] if f['dest'] == d}
+        staged_at = {row[8]: row[7] for row in (line.split('\t') for line in
+                                                (tmp / 'real/live/staging/manifest.tsv').read_text().splitlines()[1:])}
+        archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging' / staged_at[d])], timeout=60,
+                       capture_output=True, text=True).stdout.strip() for d in machos}
         check(set(archs.values()) == {'arm64'}, 'each one thin arm64')
         code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed, '--no-carry')
         again = json.loads((tmp / 'real/live/live.json').read_text())
