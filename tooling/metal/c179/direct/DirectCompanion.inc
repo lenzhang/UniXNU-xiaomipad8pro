@@ -493,20 +493,26 @@ static bool directSplitDepth16(__unsafe_unretained id<MTLTexture> depth, __unsaf
     return directDepth16BesideStencil(facts.format, facts.samples);
 }
 
-// The 32-bit image such a pass draws its depth into. Without memory where nothing goes in or comes out of it.
+// A texture like `texture` to draw depth into, of another format or with memory.
+static NAMDirectTexture* directNewDepthImage(NAMDirectTexture* texture, MTLPixelFormat format, bool memoryless)
+{
+    MTLTextureDescriptor* desc = [texture.descriptor copy];
+    desc.pixelFormat = format;
+    desc.storageMode = memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+    desc.usage = MTLTextureUsageRenderTarget | (memoryless ? 0 : MTLTextureUsageShaderRead);
+    auto* image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
+    if (!image)
+        throw std::runtime_error("Direct depth image allocation failed");
+    return image;
+}
+
+// The 32-bit image a texture's split passes draw into. Without memory where nothing goes in or comes out of it.
 static NAMDirectTexture* directSplitDepthImage(NAMDirectTexture* texture, bool memoryless)
 {
     @synchronized(texture) {
         if (auto* known = texture->_splitDepth[memoryless])
             return known;
-        MTLTextureDescriptor* desc = [texture.descriptor copy];
-        desc.pixelFormat = MTLPixelFormatDepth32Float;
-        desc.storageMode = memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
-        desc.usage = MTLTextureUsageRenderTarget | (memoryless ? 0 : MTLTextureUsageShaderRead);
-        auto* image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
-        if (!image)
-            throw std::runtime_error("Direct 32-bit depth allocation failed");
-        return texture->_splitDepth[memoryless] = image;
+        return texture->_splitDepth[memoryless] = directNewDepthImage(texture, MTLPixelFormatDepth32Float, memoryless);
     }
 }
 
@@ -566,7 +572,9 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
     if (split) {
         const bool loads = memory && input.loadAction == MTLLoadActionLoad;
         const bool stores = memory && (open || (action & MTLStoreActionStore));
-        samples = directSplitDepthImage(texture, !loads && !stores && !resolves);
+        // The samples of a memoryless texture belong to one pass: another queue may be drawing into it too.
+        samples = !memory && resolves ? directNewDepthImage(texture, MTLPixelFormatDepth32Float, false)
+                                      : directSplitDepthImage(texture, !loads && !stores && !resolves);
         if (loads)
             directDepthCopy(commands, {texture, 0, 1, input.slice, layers, true, samples, 0, input.slice, area.width, area.height});
         if (stores)
@@ -574,12 +582,7 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
                              MTLMultisampleDepthResolveFilterSample0, MTLStoreActionStore});
     } else if (!memory) {
         // The samples have to outlive the pass.
-        MTLTextureDescriptor* desc = [texture.descriptor copy];
-        desc.storageMode = MTLStorageModePrivate;
-        desc.usage |= MTLTextureUsageShaderRead;
-        samples = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
-        if (!samples)
-            throw std::runtime_error("Direct depth resolve allocation failed");
+        samples = directNewDepthImage(texture, texture.pixelFormat, false);
         if (pass.stencilAttachment.texture == texture)
             pass.stencilAttachment.texture = samples;
     }
