@@ -24,6 +24,7 @@
 #include "PianoThermalIrq.h"
 #include "TsensIrq.h"
 #include "Cadence.h"
+#include "StallWatch.h"
 #include "ThermalLog.h"
 
 using namespace pianothermal;
@@ -108,6 +109,7 @@ void uplowHandler(void *context)
   if (sv.bits) {
     __atomic_or_fetch(&k.events, sv.bits, __ATOMIC_RELEASE);
     pianoirq::bump(gHandled);
+    if (sv.bits >> 16) gStall.pull(mach_absolute_time(), stall::Pace::hot);   // an upper threshold: the die heats
     gWake.kick();
     return;
   }

@@ -118,7 +118,7 @@ struct World {
       pending = true;
       ++epoch;
 #ifdef STALL_WATCH
-      gStallWatch.pull(now, stall::Pace::hot);         // as uplowHandler
+      gStall.pull(now, stall::Pace::hot);         // as uplowHandler
 #endif
     }
     band = b;
@@ -243,6 +243,9 @@ struct World {
         if (stalled) calledAt = now;
       }
     }
+    // back, and fast again before anyone has read the sensors
+    if (backAt && !stalled && readAt <= backAt && (kMhz[0][level[0]] > 1785600 || kMhz[1][level[1]] > 1689600)) staleNs += now - stepAt;
+    stepAt = now;
     // how long nobody has read the sensors, and how long the clock has stood above the level that holds the die
     if (load != Load::none) {
       if (stalled) blindNs = std::max(blindNs, now - std::max(readAt, stoppedAt));
@@ -253,7 +256,8 @@ struct World {
     }
   }
   uint64_t callAt = 0;
-  bool threadOn = false;
+  bool threadOn = false, charging = true;
+  uint64_t staleNs = 0, stepAt = 0;
   void run(uint64_t to)
   {
     while (now < to) {
@@ -424,7 +428,8 @@ struct Power : IOService {
     if (std::strcmp(k, "PianoCharge")) return nullptr;
     auto *d = new OSDictionary;
     const std::pair<const char *, uint64_t> v[] = {{"UptimeMs", w.now / kMs}, {"BatteryTempValid", 1}, {"BatteryTempDeciC", 340}, {"Pack0Valid", 1},
-                                                  {"Pack0MA", 200}, {"PackAgeMs", 100}, {"InputCapabilityMw", 40000}, {"AdapterMw", 40000}};
+                                                  {"Pack0MA", w.charging ? 200u : 0u}, {"PackAgeMs", 100}, {"ContractValid", 1}, {"ContractMV", 9000}, {"SourceMA", 3000},
+                                                  {"VBUS", 9000}, {"AppliedICL", 3000}};
     for (const auto &[key, n] : v) d->items[key] = new OSNumber(n);
     return d;
   }
@@ -481,6 +486,8 @@ struct Scene {
   std::function<void()> atStop, check;
   bool mayPass = false;                                // the die may go over the cut here
   double limitMs = 150;
+  bool high = false;                                   // High Power: the 105 C trip
+  unsigned stride = 1;                                 // every how many places
 };
 
 void child(const Scene &s, int place, Result *r)
@@ -504,6 +511,7 @@ void child(const Scene &s, int place, Result *r)
   if (w.peak >= kCut && !s.mayPass) std::snprintf(text, sizeof text, "the die reached %.1f C", w.peak), w.fail(text);
   if (r->high > act) std::snprintf(text, sizeof text, "the clock stood above the safe level for %.0f ms", r->high), w.fail(text);
   if (r->blind > act) std::snprintf(text, sizeof text, "nobody read the sensors for %.0f ms", r->blind), w.fail(text);
+  if (w.staleNs > 10 * kMs) std::snprintf(text, sizeof text, "back, and fast for %.0f ms before a reading", double(w.staleNs) / 1e6), w.fail(text);
   if (s.check) s.check();
   // The thread has the clock again: one level, known to all, and the way up is open.
   if (w.halted) return;
@@ -537,6 +545,7 @@ bool everyPlace(const Scene &s)
 {
   boot();
   w.board = s.board;
+  if (s.high) gT->profile_ = uint32_t(Profile::performance);
   loop(w.now + 1500 * kMs);
   w.setLoad(s.load);
   const uint64_t from = w.now + s.warmNs;
@@ -557,7 +566,7 @@ bool everyPlace(const Scene &s)
     const unsigned n = shared->places;
     unsigned failed = 0, running = 0;
     for (unsigned k = 0; k < n; ++k) {
-      if (gOnly >= 0 && k != unsigned(gOnly)) continue;
+      if ((gOnly >= 0 && k != unsigned(gOnly)) || (n - 1 - k) % s.stride) continue;
       if (running == 8) { ::wait(&status); --running; }
       if (!fork()) {
         w.log = gVerbose;
@@ -575,7 +584,7 @@ bool everyPlace(const Scene &s)
     std::map<std::string, std::pair<unsigned, unsigned>> why;
     for (unsigned k = 0; k < n; ++k) {
       const Result &r = shared[k];
-      if (gOnly >= 0 && k != unsigned(gOnly)) continue;
+      if ((gOnly >= 0 && k != unsigned(gOnly)) || (n - 1 - k) % s.stride) continue;
       peak = std::max(peak, r.peak), blind = std::max(blind, r.blind), high = std::max(high, r.high);
       if (!r.where[0]) std::snprintf(shared[k].failed, sizeof r.failed, "no result");
       if (r.failed[0]) {
@@ -584,6 +593,7 @@ bool everyPlace(const Scene &s)
         if (!e.first++) e.second = k;
       }
     }
+    if (s.high != (gT->junctionTrips_.hotDeci == 1050)) std::printf("%s: the trip is %d\n", s.name, gT->junctionTrips_.hotDeci), ok = false;
     std::printf("%s: %u places; die at the stop %.1f C; the highest die %.1f C, sensors unread %.0f ms, above the safe level %.0f ms: %s\n", s.name, n,
                 std::max(w.die[0], w.die[1]), peak, blind, high, failed ? "FAILED" : "ok");
     for (const auto &[text, e] : why)
@@ -599,9 +609,11 @@ bool everyPlace(const Scene &s)
 
 
 // A long run without a stall: the watch must have nothing to do.
-bool quiet(const char *name, Load load, uint64_t ns)
+bool quiet(const char *name, Load load, uint64_t ns, bool high = false)
 {
   boot();
+  if (high) gT->profile_ = uint32_t(Profile::performance);
+  w.charging = load != Load::none;
   loop(w.now + 1500 * kMs);
   w.setLoad(load);
   w.log = gVerbose;
@@ -636,7 +648,9 @@ void recordCheck()
 
 const std::vector<Scene> &scenes()
 {
-  static const std::vector<Scene> all = {
+  static std::vector<std::string> names;
+  static const std::vector<Scene> all = [] {
+    std::vector<Scene> list = {
       {.name = "eight loops, the die cold, the thread away for 3 s", .load = Load::eight, .when = [] { return true; }, .warmNs = 30 * kMs, .check = recordCheck},
       {.name = "eight loops, the die at 80 C and rising", .load = Load::eight, .when = warmed, .check = recordCheck},
       {.name = "eight loops at the trip (the ladder steps, LEVEL_SET by mailbox)", .load = Load::eight, .when = atTrip, .check = recordCheck, .limitMs = 75},
@@ -657,7 +671,24 @@ const std::vector<Scene> &scenes()
        .atStop = [] { w.unreadable = true; },
        .check = [] { if (w.level[0] || w.level[1]) w.fail("without a reading the clusters are not at their slowest level"); w.unreadable = false; },
        .limitMs = 75},
-  };
+    };
+    // the onset in steps of 20 ms: from the cold die through the trip
+    names.reserve(64);
+    for (unsigned ms = 0; ms <= 300; ms += 20) {
+      names.push_back("eight loops, " + std::to_string(ms) + " ms after they started");
+      list.push_back({.name = names.back().c_str(), .load = Load::eight, .when = [] { return true; }, .end = ms % 40 ? End::late : End::woken,
+                      .warmNs = ms * kMs, .limitMs = 150, .stride = 9});
+    }
+    // the same with High Power: between 85 C and the 105 C trip only the 50 ms guard and the interrupt look
+    for (unsigned ms = 100; ms <= 340; ms += 10) {
+      names.push_back("105 C trip, eight loops, " + std::to_string(ms) + " ms after they started");
+      list.push_back({.name = names.back().c_str(), .load = Load::eight, .when = [] { return true; }, .end = ms % 20 ? End::late : End::woken,
+                      .warmNs = ms * kMs, .limitMs = 150, .high = true, .stride = 9});
+    }
+    list.push_back({.name = "105 C trip, eight loops at the trip", .load = Load::eight, .when = atTrip, .check = recordCheck, .limitMs = 75, .high = true});
+    list.push_back({.name = "105 C trip, one prime core at the trip", .load = Load::prime, .when = atTrip, .check = recordCheck, .limitMs = 75, .high = true});
+    return list;
+  }();
   return all;
 }
 }  // namespace
@@ -672,7 +703,7 @@ int main(int argc, char **argv)
     else gOnly = std::atoi(argv[i]);
   }
   const auto &all = scenes();
-  const int extra = 3, n = int(all.size()) + extra;
+  const int extra = 4, n = int(all.size()) + extra;
   int failed = 0;
   for (int i = 0; i < n; ++i) {
     if (only >= 0 && i != only) continue;
@@ -688,6 +719,7 @@ int main(int argc, char **argv)
     if (i < int(all.size())) ok = everyPlace(all[unsigned(i)]);
     else if (i == int(all.size())) ok = quiet("no stall, eight loops", Load::eight, 600 * kSec);
     else if (i == int(all.size()) + 1) ok = quiet("no stall, one prime core", Load::prime, 600 * kSec);
+    else if (i == int(all.size()) + 2) ok = quiet("no stall, eight loops, 105 C trip", Load::eight, 600 * kSec, true);
     else ok = quiet("no stall, at rest", Load::none, 1800 * kSec);
     std::fflush(stdout);
     _exit(ok ? 0 : 1);

@@ -240,7 +240,6 @@ inline int thread_block(void *) { return 0; }
 inline void thread_deallocate(thread_t) {}
 inline void thread_set_thread_name(thread_t, const char *) {}
 inline int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *) { return KERN_SUCCESS; }
-inline uint64_t thread_get_runtime_self() { return hostRuntime(); }
 
 // ---- thread calls: queued here, run by the world in a thread of their own
 struct thread_call { void (*func)(void *, void *); void *arg; bool pending = false; };
@@ -324,6 +323,7 @@ inline kauth_listener_t kauth_listen_scope(const char *, int (*)(kauth_cred_t, v
 // ---- the other kexts
 extern "C" {
 inline int hz = 100;
+inline uint64_t thread_get_runtime_self() { return hostRuntime(); }
 inline int32_t adreno830_thermal_state(uint32_t *flags) { *flags = 0; return 0; }
 inline void adreno830_dcvs_park() { hostPark(); }
 inline uint64_t adreno830_dcvs_load() { return 0; }
