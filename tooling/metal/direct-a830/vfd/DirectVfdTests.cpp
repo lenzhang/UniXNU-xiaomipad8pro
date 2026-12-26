@@ -1423,8 +1423,17 @@ void patch_draw_test()
     REQUIRE(refusal([&] { encode_vfd_stream(plain); }).find("draws no patches") != std::string::npos);
     // The hull and domain system values reach VFD_CNTL_2..4; without them the registers are clear.
     const auto cntl = [](const ShaderRegisters& registers) {
+        // The layout with the shader's registers, in front of the standalone stream's draw.
         std::vector<uint32_t> words;
-        encode_vfd_stream(piano::a830::detail::PacketWriter(words), triangle_state(), registers);
+        const auto state = triangle_state();
+        const piano::a830::detail::PacketWriter out(words);
+        out.packet(kOpcodeWaitForIdle);
+        const auto layout = encode_fetch_layout(out, state, &registers);
+        std::array<BufferRange, kMaxBindings> buffers{};
+        for (size_t i = 0; i < buffers.size(); ++i)
+            buffers[i] = {state.buffers[i].iova, state.buffers[i].byte_size, state.buffers[i].stride};
+        encode_fetch_buffers(out, layout, buffers);
+        encode_draw(out, {}, state.system_values, state.draws.at(0));
         return decoded(words).draws.at(0).regs;
     };
     ShaderRegisters registers{};

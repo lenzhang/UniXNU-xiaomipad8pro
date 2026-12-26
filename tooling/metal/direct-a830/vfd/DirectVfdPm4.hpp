@@ -267,11 +267,6 @@ struct VfdStream {
     std::vector<VfdDraw> draws;
 };
 
-// Encodes the state and its draws. Throws std::invalid_argument for anything
-// unproved: an IOVA, a stride or offset that cannot be encoded, an attribute
-// outside its binding, a fetch a draw could make outside a binding, two
-// inputs on one register, a count outside the index buffer, an indirect
-// range, or a base value input on an indirect draw.
 // The composed graphics shader uses component register IDs. The source
 // layout is still validated under the standalone VFD register convention.
 struct ShaderRegisters {
@@ -281,7 +276,47 @@ struct ShaderRegisters {
     std::array<uint32_t, 3> patch_values{0x0000f8f8u, 0xf8f8f8f8u, 0x000000f8u};
 };
 
-void encode_vfd_stream(detail::PacketWriter out, const VertexState& state, const ShaderRegisters& registers);
+// The three parts of a stream, in this order. Each throws std::invalid_argument for anything unproved
+// before it writes a packet of its part.
+//
+// 1. The layout: VFD_CNTL, the decodes and destinations, VFD_MODE_CNTL. It depends on the attributes, the
+//    system values and which buffers are bound with what step function; not on their ranges or strides, nor on
+//    a draw. What the other two parts need of it is returned: a pipeline encodes its layout once.
+struct FetchLayout {
+    struct Use {
+        uint8_t attribute, buffer;
+        uint32_t end; // Bytes of the buffer the attribute's first fetch needs.
+    };
+    uint32_t buffers = 0;       // Bit n: vertex buffer n is bound.
+    uint32_t constant_step = 0; // Bit n: with StepFunction::Constant.
+    std::vector<Use> uses;
+};
+FetchLayout encode_fetch_layout(detail::PacketWriter out, const VertexState& state,
+                                const ShaderRegisters* registers = nullptr);
+
+// 2. The bound buffers (VFD_VERTEX_BUFFER); `buffers` is read at the layout's bits only.
+struct BufferRange {
+    uint64_t iova, byte_size;
+    uint32_t stride;
+};
+void encode_fetch_buffers(detail::PacketWriter out, const FetchLayout& layout,
+                          std::span<const BufferRange, kMaxBindings> buffers);
+
+// 3. One draw. `at` names it in a refusal.
+struct DrawInputs {
+    bool primitive_restart = true;
+    bool provoking_vertex_last = true;
+    GpuRange index_buffer{};
+    GpuRange indirect_args{};
+};
+void encode_draw(detail::PacketWriter out, const DrawInputs& inputs, const SystemValues& system_values,
+                 const Draw& draw, size_t at = 0);
+
+// Encodes the state and its draws: a wait for idle and the three parts. Throws std::invalid_argument for
+// anything unproved: an IOVA, a stride or offset that cannot be encoded, an attribute
+// outside its binding, a fetch a draw could make outside a binding, two
+// inputs on one register, a count outside the index buffer, an indirect
+// range, or a base value input on an indirect draw.
 std::vector<uint32_t> encode_vfd_stream(const VertexState& state);
 
 // Structural decode: the AdrenoPM4 kit's parity plan, the packet whitelist,

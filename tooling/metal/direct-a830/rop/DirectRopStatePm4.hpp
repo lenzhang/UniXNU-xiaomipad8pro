@@ -306,18 +306,22 @@ enum RopGroup : uint32_t {
     kRopStencilReference = 1u << 4,   // RB_STENCIL_REF_CNTL
     kRopBlend = 1u << 5,          // RB_BLEND_CNTL with the sample mask, RB_MRT, SP mirrors
     kRopBlendColor = 1u << 6,     // RB_BLEND_CONSTANT_*_FP32
-    kRopAllGroups = 0x7fu
+    kRopAllGroups = 0x7fu,
+    // The groups a stream copies finished (render::DrawStream); the others change from draw to draw.
+    kRopFixedGroups = kRopRasterizer | kRopDepthStencil | kRopBlend
 };
 
 // Checks the whole state; throws std::invalid_argument naming the first rule
 // it breaks.
 void validate_rop_state(const RopState& state);
 
-// Encodes the requested groups in RopGroup order as PKT4 register writes.
+// Encodes the requested groups in RopGroup order as PKT4 register writes. Checks what those groups read:
+// throws as validate_rop_state does, before it writes anything.
 void emit_rop_state(detail::PacketWriter out, const RopState& state, uint32_t groups);
-// Every field equal, floating-point ones bit for bit (-0.0 is not 0.0): two such states
-// encode the same words for every group.
-bool same_state(const RopState& a, const RopState& b);
+// Every field equal, floating-point ones bit for bit (-0.0 is not 0.0), that kRopFixedGroups or the other
+// groups read: two such states encode the same words for those groups. Every field is in one of the two.
+bool same_fixed_state(const RopState& a, const RopState& b);
+bool same_draw_state(const RopState& a, const RopState& b);
 std::vector<uint32_t> emit_rop_state(const RopState& state, uint32_t groups = kRopAllGroups);
 
 // Hardware enumerations: adreno_common.xml and a6xx_enums.xml values. The
