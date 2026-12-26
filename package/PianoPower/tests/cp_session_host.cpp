@@ -362,18 +362,18 @@ static void bounded() {
   struct Row {const char *what; int why; unsigned most; void (*setup)(Bench &); void (*f)(Bench &);};
   const Row rows[] = {
     {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 5, [](Bench &b) {b.capMa = 100;}, nullptr},
-    {"opens, then falls to 100 mA", PIANO_CPS_EXIT_STALL, 2, nullptr, [](Bench &b) {b.capMa = b.s.state == PIANO_CPS_CC ? 100 : 100000;}},
-    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 2, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
-    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 2, [](Bench &b) {b.busFollows = false;}, nullptr},
-    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 2, [](Bench &b) {b.buckObeys = false;}, nullptr},
-    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 5, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
+    {"opens, then falls to 100 mA", PIANO_CPS_EXIT_STALL, 5, nullptr, [](Bench &b) {b.capMa = b.s.state == PIANO_CPS_CC ? 100 : 100000;}},
+    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 6, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
+    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 6, [](Bench &b) {b.busFollows = false;}, nullptr},
+    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 11, [](Bench &b) {b.buckObeys = false;}, nullptr},
+    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 11, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
     {"the bus collapses at every start", PIANO_CPS_EXIT_DETACH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
-    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
+    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
     {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
     {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
     {"a flagged SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_HW;}},
-    {"the bus rises above the stage every time", PIANO_CPS_EXIT_BUS_HIGH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
-    {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 11, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
+    {"the bus rises above the stage every time", PIANO_CPS_EXIT_BUS_HIGH, 0, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
+    {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 0, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
     {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 3, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
     {"connector 50 C in every session", PIANO_CPS_EXIT_CONN, 3, nullptr, [](Bench &b) {b.y.t_conn_dc = b.s.state == PIANO_CPS_CC ? 500 : 300;}},
   };
@@ -388,8 +388,15 @@ static void bounded() {
       if (!(b.p.events & PIANO_CPS_EV_START)) continue;
       CHECKN(!last || b.now - last >= 5000, r.what);
       last = b.now; ++starts;
+      if (!r.most && starts == 12) break;
     }
-    CHECKN(starts == r.most && b.s.sessions == starts && b.s.exits[r.why] == starts, r.what);
+    if (!r.most) {
+      CHECKN(starts == 12 && b.s.exits[r.why] == 11 && !b.s.total_errors && !b.s.chip_errors && !b.handbackWhileOn, r.what);
+      continue;
+    }
+    const unsigned exhausted = r.why == PIANO_CPS_EXIT_START_FAIL ? 1u : 0u; // the eleventh source refusal
+    CHECKN(starts == r.most && b.s.sessions == starts && b.s.exits[r.why] == starts - exhausted &&
+           b.s.exits[PIANO_CPS_EXIT_ERRORS] == exhausted, r.what);
     CHECKN(b.s.state == PIANO_CPS_LATCHED && !b.d.switching && b.p.sleep_ready && !b.handbackWhileOn, r.what);
     std::printf("  %-48s %-11s %2u session(s) in an hour\n", r.what, piano_cp_exit_name(r.why), starts);
     b.fault = nullptr; b.ack = b.busFollows = b.buckObeys = true; b.capMa = 100000;

@@ -222,7 +222,7 @@ typedef struct {
     /* the charger firmware (PianoMca's last cycle) */
     int32_t bus_mv;         /* 0x20002 / 1000 */
     int32_t ibus_ma;        /* 0x20004 / 1000 (PIANO_CHG_IN_IBUS; it reads 0 once the firmware considers charging done) */
-    uint8_t usb_online, both_full;
+    uint8_t usb_online, both_full, input_suspended;
     uint16_t raw_soc_bp;    /* capacity-weighted dual-pack SOC (0..10000) */
     int32_t chgr_status, hw_aicl;
     int32_t type;           /* 0x2000c */
@@ -357,7 +357,7 @@ typedef struct {
     int32_t ntc_last_c;
     /* the charging restart (cfg.kick): the stage (PIANO_CHG_KICK_*), restarts since the attach, when the last began, since when
      * (the gauge reading's time) the packs read 0 mA with everything else in place, when the resume was taken, what judged it */
-    uint8_t kick_stage, kick_count, kick_result;
+    uint8_t kick_stage, kick_count, kick_result, recover_5v;
     uint64_t kick_ms, kick_idle_ms, kick_resumed_ms;
     int32_t kick_ibat_ma;
 } PianoChargeState;

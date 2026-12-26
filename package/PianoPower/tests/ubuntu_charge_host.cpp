@@ -369,11 +369,13 @@ void retryAndGuards()
   Pump consecutive;
   for (unsigned i = 1; i <= 5; ++i) {
     consecutive.running();
+    consecutive.tick(700);  // successful regulation must not reset the attachment counter
+    if (consecutive.plan.pps_word) consecutive.ackPps();
     consecutive.drv.faults = PIANO_CP_FAULT_BUS;
     consecutive.tick(100);
     CHECK(consecutive.plan.exit_reason == PIANO_CPS_EXIT_I2C);
     consecutive.guardedStop(i == 5);
-    CHECK(consecutive.st.total_errors == i && consecutive.st.consecutive_i2c == i);
+    CHECK(consecutive.st.total_errors == i && consecutive.st.chip_errors == i);
     if (i < 5) {
       CHECK(consecutive.st.retry_ms == consecutive.in.now_ms + 5000);
       consecutive.tick(4999);
@@ -389,13 +391,13 @@ void retryAndGuards()
   Pump total;
   for (unsigned i = 1; i <= 11; ++i) {
     total.running();
-    total.tick(700);
+    total.st.state = PIANO_CPS_OPENING;   // an opening read counts only towards the total
     if (total.plan.out.req_valid & PIANO_CP_REQ_PPS) total.ackPps();
-    CHECK(total.st.consecutive_i2c == 0);
+    CHECK(total.st.chip_errors == 0);
     total.drv.faults = PIANO_CP_FAULT_BUS;
     total.tick(100);
     total.guardedStop(i == 11);
-    CHECK(total.st.total_errors == i && total.st.consecutive_i2c == 1);
+    CHECK(total.st.total_errors == i && total.st.chip_errors == 0);
     total.in.now_ms += 5000;
     total.in.vbus_mv = 5000;
   }
@@ -453,6 +455,21 @@ void buckModes()
   pps.in.contract_mv = pps.in.bus_mv = 9000;
   pps.tick();
   CHECK(pps.link.st.hv == PIANO_CHG_HV_ON);
+  pps.in.chgr_status = 7;
+  bool withdrew = false;
+  for (unsigned i = 0; i < 6; ++i) {
+    pps.tick();
+    withdrew |= pps.writes(PIANO_CHG_PD_FIXED, 5000);
+    CHECK(!pps.writes(PIANO_CHG_ENABLE, 0));
+  }
+  CHECK(withdrew);
+  pps.in.contract_mv = pps.in.bus_mv = 5000;
+  pps.in.contract_protocol = 1;
+  pps.in.contract_object = 1;
+  for (unsigned i = 0; i < 6 && pps.in.enable; ++i) pps.tick();
+  CHECK(!pps.in.enable);
+  pps.tick(5000);
+  CHECK(pps.in.enable);
 
   Buck fixed;
   fixed.pd(true);
@@ -521,6 +538,23 @@ void plainChargersUnchanged()
 int main()
 {
   sourceCapability();
+  for (int status : {5, 6, 7}) {
+    Buck b;
+    b.tick();
+    b.in.chgr_status = status;
+    b.in.input_suspended = 1; b.tick();
+    CHECK(!b.writes(PIANO_CHG_ENABLE, 0));
+    b.in.input_suspended = 0; b.in.both_full = 1; b.tick();
+    CHECK(!b.writes(PIANO_CHG_ENABLE, 0));
+    b.in.both_full = 0; b.tick();
+    CHECK(b.writes(PIANO_CHG_ENABLE, 0) == (status != 5));
+    if (status != 5) {
+      b.tick(5000);
+      CHECK(b.writes(PIANO_CHG_ENABLE, 1));
+      b.in.chgr_status = 8; b.tick();
+      CHECK(!b.link.st.recover_5v);
+    }
+  }
   parallelBuck();
   retryAndGuards();
   buckModes();

@@ -490,7 +490,7 @@ static void kick_reset(PianoChargeState *s, int count)
 {
     s->kick_stage = PIANO_CHG_KICK_IDLE;
     s->kick_idle_ms = 0;
-    if (count) {s->kick_count = 0; s->kick_ms = 0; s->kick_result = 0;}
+    if (count) {s->recover_5v = 0; s->kick_count = 0; s->kick_ms = 0; s->kick_result = 0;}
 }
 
 /* The restart's 0 is held KICK_OFF_MS before the enable's rule lifts it (only there: a detach, a sleep or a shutdown lifts it at once). */
@@ -2320,12 +2320,18 @@ static int32_t fv_in_force(const PianoChargeInput *in)
  * 1 (a 0 of its own is never overridden), both packs read at most 95 % and 30 mV below the float voltage in force, 15-45 degC, the
  * packs within 30 mA of 0 on two gauge readings 20 s apart or more, and at the decision the bus at 4.65 V or more and its current
  * 150 mA or more below the limit it is held to (limit_ma). */
+static int status_idle(const PianoChargeInput *in)
+{
+    return (in->valid & PIANO_CHG_IN_STATUS) && (in->chgr_status == 6 || in->chgr_status == 7) &&
+           !in->both_full && !in->input_suspended && !cp_buck_owns(in);
+}
+
 static void kick(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p, uint64_t now,
                  const Temps *t, int charge_ok, uint32_t limit_ma)
 {
     const uint64_t g = in->gauge_ms ? in->gauge_ms : now;
     const uint8_t enable_bit = (uint8_t)(1u << PIANO_CHG_S_ENABLE);
-    if ((!c->kick && s->kick_stage == PIANO_CHG_KICK_IDLE) || !c->writes) {kick_reset(s, 0); goto out;}
+    if ((!c->kick && !s->recover_5v && s->kick_stage == PIANO_CHG_KICK_IDLE) || !c->writes) {kick_reset(s, 0); goto out;}
     /* the 0 held its time: the enable's rule plans the 1 (this decision already, or the next), whatever the 0's answer was */
     if (s->kick_stage == PIANO_CHG_KICK_STOPPING && !kick_holding(s, now)) s->kick_stage = PIANO_CHG_KICK_RESUMING;
     if (s->kick_stage == PIANO_CHG_KICK_RESUMING) {
@@ -2356,25 +2362,31 @@ static void kick(const PianoChargeConfig *c, const PianoChargeInput *in, PianoCh
         kick_reset(s, 0);
         goto out;
     }
-    if (s->kick_stage != PIANO_CHG_KICK_IDLE) goto out;
+    if (s->kick_stage != PIANO_CHG_KICK_IDLE || in->input_suspended || in->both_full ||
+        ((in->valid & PIANO_CHG_IN_STATUS) && in->chgr_status == 5) || !gauge_fresh(in, now)) goto out;
     {
         const int32_t spare = (int32_t)limit_ma - in->ibus_ma;
-        const int ready = charge_ok && !s->disabled && !(s->pending & (enable_bit | (1u << PIANO_CHG_S_FCC) | (1u << PIANO_CHG_S_ICL))) &&
+        const int recover = s->recover_5v && status_idle(in) && charge_ok && !s->disabled &&
+                            !(s->pending & (enable_bit | (1u << PIANO_CHG_S_VOLT))) &&
+                            (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 &&
+                            (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV &&
+                            !s->contract_transition && s->hv == PIANO_CHG_HV_OFF;
+        const int ready = c->kick && !status_idle(in) && charge_ok && !s->disabled && !(s->pending & (enable_bit | (1u << PIANO_CHG_S_FCC) | (1u << PIANO_CHG_S_ICL))) &&
                           s->icl_set && s->fcc_set && s->kick_count < KICK_MAX && (!s->kick_count || now >= s->kick_ms + KICK_GAP_MS) &&
                           (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 && s->hv != PIANO_CHG_HV_ASKED &&
                           soc_valid(in) && in->soc_max_pct <= KICK_SOC_MAX && in->vbat_max_mv > 0 &&
                           in->vbat_max_mv + KICK_FV_MARGIN_MV <= fv_in_force(in) &&
                           t->valid && t->cool >= KICK_T_MIN_C && t->warm <= KICK_T_MAX_C;
         const int idle = in->ibat_ma >= -KICK_IDLE_MA && in->ibat_ma <= KICK_IDLE_MA;
-        if (!ready || !idle) {s->kick_idle_ms = 0; goto out;}
-        if (!s->kick_idle_ms) {s->kick_idle_ms = g ? g : 1; goto out;}
+        if (!recover && (!ready || !idle)) {s->kick_idle_ms = 0; goto out;}
+        if (!recover && !s->kick_idle_ms) {s->kick_idle_ms = g ? g : 1; goto out;}
         const int spare_ok = (in->valid & PIANO_CHG_IN_BUS) && in->bus_mv >= RAMP_UP_MV && (in->valid & PIANO_CHG_IN_IBUS) &&
                              limit_ma && spare >= KICK_SPARE_MA;
-        if (g < s->kick_idle_ms + KICK_IDLE_MS || !spare_ok) goto out;
+        if (!recover && (g < s->kick_idle_ms + KICK_IDLE_MS || !spare_ok)) goto out;
         plan_write(c, s, p, now, PIANO_CHG_S_ENABLE, PIANO_CHG_ENABLE, 0, 1);
         if (!(s->pending & enable_bit)) goto out;   /* not planned (the plan is full): the next decision */
         s->kick_stage = PIANO_CHG_KICK_STOPPING;
-        s->kick_count++;
+        if (s->kick_count < 255) s->kick_count++;
         s->kick_ms = now ? now : 1;
         s->kick_idle_ms = 0;
         s->kick_ibat_ma = in->ibat_ma;
@@ -2649,10 +2661,18 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         return;
     }
     p->charge = (uint8_t)charge_ok;
+    /* X3912-3938. A deliberate pause or pump HIZ is not a stalled PMIC.
+     * Let the normal return barrier prove 5 V before toggling enable. */
+    if ((in->valid & PIANO_CHG_IN_STATUS) && ((in->chgr_status >= 1 && in->chgr_status <= 5) ||
+        in->chgr_status == 8)) s->recover_5v = 0;
+    if (c->strict_contract && charge_ok && status_idle(in) && gauge_fresh(in, now) &&
+        (in->valid & PIANO_CHG_IN_ENABLE) && in->enable == 1 && (in->safety & PIANO_CHG_SAFE_CP_OFF))
+        s->recover_5v = 1;
+    const int allow_hv = charge_ok && !s->recover_5v;
     const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, charge_ok) :
-                           qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, charge_ok) :
-                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, charge_ok) :
-                                              strict_hv(c, in, s, p, &t, now, charge_ok);
+                           qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, allow_hv) :
+                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, allow_hv) :
+                                              strict_hv(c, in, s, p, &t, now, allow_hv);
     const int hv_on = s->hv == PIANO_CHG_HV_ON && hv_ma;
     const int pd_hv = hv_on && pd_buck && !s->hv_qc;
     const int source_5v = !hv_on && source_aicl_5v(c, in, cls);

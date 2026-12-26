@@ -222,8 +222,8 @@ static void testAllowlist()
         CHECK(inTable, "write reg %#x mask %#x value %#x allowed but not in the table", reg, masks[m], v);
       }
     }
-  // exactly: 9 fixed rows + BUSOCP 25 values + CHG_EN 2 values = 36
-  CHECK(allowed == 36, "allowed writes %u, expected 36", allowed);
+  // exactly: 10 fixed rows (including ADC off) + BUSOCP 25 values + CHG_EN 2 values = 37
+  CHECK(allowed == 37, "allowed writes %u, expected 37", allowed);
   CHECK(!cpWriteAllowed(PIANO_CP_REG_REVERSE, 0xff, 0, -1), "REVERSE refused");
   CHECK(!cpWriteAllowed(PIANO_CP_REG_USBOVP, 0xe0, 0x60, -1), "USBOVP refused");
   CHECK(!cpWriteAllowed(PIANO_CP_REG_PROT_CTRL, 0x80, 0x80, -1), "PROT_CTRL refused");
@@ -290,9 +290,11 @@ static void testStart()
   // stop, guard, final disarm to the saved field
   r.drv.stop(r.i2c, 7);
   CHECK(!r.cp.chgEn && !r.drv.switching(), "stopped");
+  CHECK(!r.drv.idleAdc(r.i2c) && (g[PIANO_CP_REG_ADC_CTRL1] & PIANO_CP_ADC_EN), "no cleanup before guard");
   r.advanceMs(PIANO_CP_GUARD_MS + 1);
   CHECK(r.drv.guard(r.i2c), "guard: clear");
   CHECK((r.cp.regs[PIANO_CP_REG_CTRL3] & 0x1c) == PIANO_CP_WD_ACTIVE, "watchdog retained through hand-back");
+  CHECK(r.drv.idleAdc(r.i2c) && !(g[PIANO_CP_REG_ADC_CTRL1] & PIANO_CP_ADC_EN), "ADC off after proof");
   r.drv.disarm(r.i2c);
   CHECK((r.cp.regs[PIANO_CP_REG_CTRL3] & 0x1c) == 0x04, "watchdog field back to the saved 0x04");
 }

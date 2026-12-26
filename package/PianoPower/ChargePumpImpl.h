@@ -321,6 +321,12 @@ inline bool Sc8541::guard(I2cBus &bus)
   return true;
 }
 
+inline bool Sc8541::idleAdc(I2cBus &bus)
+{
+  if (!wdOwned_ || lost_ || switching_ || guardAtMs_ || !stopProven_ || !ctrl2Valid_ || chgEn_) return false;
+  return writeChecked(bus, PIANO_CP_REG_ADC_CTRL1, PIANO_CP_ADC_EN, 0);
+}
+
 inline void Sc8541::disarm(I2cBus &bus)
 {
   // STOP retries, the buck barrier and hand-back all run with the watchdog retained.

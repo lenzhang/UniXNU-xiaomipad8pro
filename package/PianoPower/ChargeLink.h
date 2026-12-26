@@ -286,6 +286,7 @@ class ChargeLink {
     x.cp_buck_owned = v.cpBuckOwned;
     x.cp_buck_icl_ma = v.cpBuckIclMa;
     x.usb_online = piano_mca_usb_online(&m);
+    x.input_suspended = has(McaInputSuspend) && m.value[McaInputSuspend] != 0;
     if (has(McaStatus)) {x.valid |= PIANO_CHG_IN_STATUS; x.chgr_status = m.value[McaStatus];}
     if (has(McaAiclEnable)) {x.valid |= PIANO_CHG_IN_HW_AICL; x.hw_aicl = m.value[McaAiclEnable];}
     x.cp_buck_fcc_ma = v.cpBuckFccMa;

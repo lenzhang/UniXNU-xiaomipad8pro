@@ -209,6 +209,7 @@ struct RealController final : Controller {
       else q.push_back({now + rc.step_latency_ms, prop::PPS_WORD, plan.pps_word});
     }
     if (plan.out.req_valid & PIANO_CP_REQ_BUCK) {fw.set(prop::ICL, plan.out.buck_icl_ma); fw.set(prop::FCC, plan.out.buck_fcc_ma);}
+    if (plan.handback && in.stop_proven) drv.idleAdc(bus);
     if (plan.handback) {   // the buck session takes the source back to vSafe5V through its barrier
       fw.set(prop::ICL, 500); fw.set(prop::FCC, 500);
       q.push_back({now + rc.step_latency_ms, prop::FIXED_MV, 5000});

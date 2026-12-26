@@ -39,7 +39,6 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define STOP_RESEND_MS 500u
 #define PIANO_CPS_INPUT_LOST_MV 4000   /* the pump's VBUS below this: no source (a detach seen on the pump's own ADC) */
 #define RETRY_MS 5000u             /* OWNER-0450: the next start after an exit that does not end the pump for the attach */
-#define START_FAILS_MAX 2u         /* starts that never carried current, per attach: each cost the buck its input for seconds */
 #define CV_ENTER_MV 40             /* CV from this far below the session's voltage limit */
 #define CV_HOLD_MV 13
 #define CELL_SOFT_MARGIN_MA 2000   /* one pack above half the target plus this, two polls in a row: cell OCP */
@@ -348,26 +347,25 @@ static void finish(Ctx *x)
         p->events |= PIANO_CPS_EV_HANDBACK;
     }
     if (s->exits[why] < 0xffff) s->exits[why]++;
-    /* The reference's budgets (xiaomi_mca.c: 11 errors, or 5 of the chip in a row, leave the pump off until the next attach).
-     * Every exit counts but the clean ones and the four protections with their own three strikes. A bus that collapses under the
-     * pump with the source still on the port (detach, same source) counts: it would repeat at once. A session that ends after the
-     * replug leaves nothing to the new attach: its budgets start empty. */
+    /* X3238-3268. Both counters span this physical attachment. Distinguish
+     * opening reads from running reads and from missing pack telemetry. */
     const int replugged = s->active_attach != x->sys->attach_seq;
     const int clean = why == PIANO_CPS_EXIT_SLEEP || why == PIANO_CPS_EXIT_HEALTH || why == PIANO_CPS_EXIT_LOAN ||
                       why == PIANO_CPS_EXIT_TAPER || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
     uint8_t *strikes = guard_strikes(s, why);
-    if (!clean && !strikes && !(why == PIANO_CPS_EXIT_START_FAIL && s->errors)) s->total_errors++;
-    /* the chip's own failures: a bus error, a missed deadline, no current, or the stage off without a protection flag */
-    if (!clean && (why == PIANO_CPS_EXIT_I2C || why == PIANO_CPS_EXIT_WATCHDOG || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_ENABLE_FAIL ||
-                   (why == PIANO_CPS_EXIT_PUMP_FAULT && !s->exit_faults))) s->consecutive_i2c++;
-    if (!clean && (why == PIANO_CPS_EXIT_START_FAIL || why == PIANO_CPS_EXIT_BUCK || why == PIANO_CPS_EXIT_STALL)) s->start_fails++;
+    const int chip = s->read_failure == 2 || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_STALL ||
+                     why == PIANO_CPS_EXIT_WATCHDOG || (why == PIANO_CPS_EXIT_PUMP_FAULT && !s->exit_faults);
+    const int total = chip || s->read_failure || why == PIANO_CPS_EXIT_ENABLE_FAIL || why == PIANO_CPS_EXIT_BUCK ||
+                      (why == PIANO_CPS_EXIT_START_FAIL && !s->errors) || (why == PIANO_CPS_EXIT_DETACH && same_source);
+    if (!clean && total && s->total_errors < PIANO_CPS_ERRORS_MAX) ++s->total_errors;
+    if (!clean && chip && s->chip_errors < PIANO_CPS_I2C_ERRORS_MAX) ++s->chip_errors;
     int guard_latched = 0;
     if (same_source && strikes) {
         if (*strikes < GUARD_STOP_LIMIT) ++*strikes;
         guard_latched = *strikes >= GUARD_STOP_LIMIT;
     }
-    const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->consecutive_i2c >= PIANO_CPS_I2C_ERRORS_MAX ||
-        s->start_fails >= START_FAILS_MAX || why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
+    const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->chip_errors >= PIANO_CPS_I2C_ERRORS_MAX ||
+        why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
         why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_CELL_OCP ||
         why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK ||
         ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults));   /* a protection flag, or 11 V */
@@ -390,6 +388,11 @@ static void finish(Ctx *x)
 static void begin_exit(Ctx *x, uint8_t reason, uint32_t faults)
 {
     PianoCpState *s = x->s;
+    const int read_failed = reason == PIANO_CPS_EXIT_I2C ||
+        (reason == PIANO_CPS_EXIT_GAUGE && x->sys->gauges_valid && x->sys->cells_valid &&
+         s->state >= PIANO_CPS_OPENING && (!adc_has(x->drv, PIANO_CP_ADC_TDIE) ||
+         !adc_has(x->drv, PIANO_CP_ADC_IBUS) || !adc_has(x->drv, PIANO_CP_ADC_VBUS)));
+    s->read_failure = !read_failed ? 0 : s->state >= PIANO_CPS_CC ? 2 : 1;
     s->exit_reason = reason;
     s->exit_faults = faults;
     x->p->events |= PIANO_CPS_EV_EXIT;
@@ -657,7 +660,6 @@ static int regulate(Ctx *x, int cv)
     }
     const int32_t ibus = d->adc.ibus_ma, vbus = d->adc.vbus_mv;
     const int32_t t = (int32_t)ibus_target;
-    s->consecutive_i2c = 0;
     const int32_t gap = (int32_t)target - ibat;
     const int down = ibus > t || gap < 0;
     const int up = ibus + REG_BAND_BELOW_MA <= t && gap >= IBAT_HEADROOM_MA;
@@ -733,8 +735,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         const int was_latched = s->state == PIANO_CPS_LATCHED;
         s->attach_known = 1;
         s->attach_seq = sys->attach_seq;
-        s->total_errors = s->consecutive_i2c = 0;
-        s->start_fails = 0;
+        s->total_errors = s->chip_errors = 0;
         s->connector_stops = s->battery_temp_stops = s->battery_current_stops = s->safety_stops = 0;
         s->retry_ms = 0;
         if (was_latched && !drv->lost) {set_state(&x, PIANO_CPS_IDLE); p->events |= PIANO_CPS_EV_UNLATCHED;}

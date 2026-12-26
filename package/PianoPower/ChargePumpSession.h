@@ -127,12 +127,11 @@ typedef struct {
     uint8_t state;
     uint32_t attach_seq;
     uint8_t attach_known;
-    uint8_t errors, total_errors, consecutive_i2c;
+    uint8_t errors, total_errors, chip_errors, read_failure;
     uint8_t exit_reason;
     uint32_t exit_faults;
     uint64_t state_ms, next_ms, retry_ms, awake_since_ms, request_ms, stop_ms;
     uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
-    uint8_t start_fails;             /* starts that never carried current (start-fail, buck, stall) this attach; 2 latch the pump */
     uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma, initial_ibus_ma;
     uint8_t buck_step;
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;

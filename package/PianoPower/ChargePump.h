@@ -174,6 +174,7 @@ constexpr CpAllowedWrite kCpAllowed[] = {
   {PIANO_CP_REG_CTRL2,      PIANO_CP_CHG_EN, 0, PIANO_CP_CHG_EN},
   {PIANO_CP_REG_CTRL3,      PIANO_CP_WD_MASK, PIANO_CP_WD_ACTIVE, PIANO_CP_WD_ACTIVE},   // the release to the saved value: see Sc8541
   {PIANO_CP_REG_ADC_CTRL2,  0xff, 0, 0},
+  {PIANO_CP_REG_ADC_CTRL1,  PIANO_CP_ADC_EN, 0, 0},
   {PIANO_CP_REG_ADC_CTRL1,  0xc3, PIANO_CP_ADC_EN, PIANO_CP_ADC_EN},
 };
 static_assert(PIANO_CP_ENC_BATOVP(4800) == 0x60 && PIANO_CP_ENC_BATOVP(4600) == 0x4c, "BATOVP encoding (stock table 0x60/0x4c)");
@@ -209,6 +210,7 @@ class Sc8541 {
   void stop(I2cBus &bus, uint32_t reason);       // cancel a pending enable even if it still reads clear
   bool guard(I2cBus &bus);                       // after PIANO_CP_GUARD_MS: still set -> stop again; clear -> prove off
 
+  bool idleAdc(I2cBus &bus);
   void disarm(I2cBus &bus);                     // detached and retired, after the guard and source hand-back
 
   // Scheduling (the worker's deadlines): the kick runs before any other transaction on the shared bus when due.
