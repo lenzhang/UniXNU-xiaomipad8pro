@@ -8,6 +8,7 @@ import sys
 INSTRUCTIONS = ["main_minsn", "worker_minsn"]
 PER_FRAME = ["kernel_calls", "submits", "waits", "allocs", "maps", "transient_mib", "cache_cleans", "peak_transient_mib"]
 SCRATCH_MIB, IDLE_MIB, LATE = 50, 4, 1.20
+COMPILED_MIB = 16    # what a process may keep for having compiled its shaders itself; with their NIR kept it is about 58
 STEADY = re.compile(r"_(cold|warm)$")    # the runs of a process that never stops drawing
 
 
@@ -63,6 +64,13 @@ def compare(old, new):
         for name, limit in limits(*key, old[key]):
             was, now = old[key].get(name, math.nan), new[key].get(name, math.nan)    # nan: this engine does not count it
             yield f"{key[0]}/{key[1]} {name}", was, now, limit, now <= limit
+    # Against the installed bundle alone a defect that both have passes. The new one's cold run against its own warm run does not.
+    for scene, flight in sorted(old):
+        if scene.endswith("_cold"):
+            cold, warm = (scene, flight), (scene.removesuffix("_cold") + "_warm", flight)
+            was, now = (side[cold]["rest_heap_mib"] - side[warm]["rest_heap_mib"] if cold in side and warm in side else math.nan
+                        for side in (old, new))
+            yield f"{scene}/{flight} heap over warm", was, now, COMPILED_MIB, now <= COMPILED_MIB
 
 
 def main(argv):

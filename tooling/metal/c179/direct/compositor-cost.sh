@@ -19,6 +19,7 @@
 #   of COMPOSITOR_COST_MOTION seconds (default 120) at 60 frames per second, of 8 s with one frame per second, and of 6 s without:
 #   + 50 MiB   its GPU memory while it draws, + 4 MiB once it stopped
 #   +  4 MiB   its own heap, at each of the three
+#   16 MiB     its own heap once it stopped, cold over warm (the new bundle alone): what it keeps for having compiled its shaders
 #   0          BOs left whose free the kernel refused once, because a job was unfinished
 #   0          register blocks built (piano_render_state_blocks_built): every pipeline and state has drawn before
 #   captures   not more of them early, and their passes in the ring at most 20 % later
