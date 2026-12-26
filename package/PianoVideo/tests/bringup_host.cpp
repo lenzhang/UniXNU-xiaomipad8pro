@@ -174,6 +174,9 @@ struct Faults {
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
        smmuNoBank = false, tlbStuck = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
        releaseSmrStuck = false, faultIgnored = false, rungTableRefused = false;
+  bool gdscStaysOn = false;                           // a collapsed controller GDSC goes on reading powered
+  unsigned tlbStuckBank = ~0u, smrStuckGroup = ~0u;   // one bank's TLB sync, one group's release: a single route that does not detach
+  bool sessionAnswers = false;                        // the firmware acknowledges START, STOP and CLOSE of every session it opened
   std::string scmFail;   // the secure call to refuse ("init", "memsetup", "auth", "mpvideovar", "shutdown", "remote0", "remote1")
 };
 
@@ -446,7 +449,7 @@ struct Model {
       if (!(R(kVideoCc + kCcMvs0Rcg) & kRcgRootEn) && !child) v |= kRcgRootOff;
       return v;
     }
-    case kCcMvs0cGdsc: return (v & ~kGdscPwrOn) | (mvs0cOn() ? kGdscPwrOn : 0);
+    case kCcMvs0cGdsc: return (v & ~kGdscPwrOn) | (mvs0cOn() || f.gdscStaysOn ? kGdscPwrOn : 0);
     case kCcMvs0Gdsc: return (v & ~kGdscPwrOn) | (mvs0On() ? kGdscPwrOn : 0);
     case kCcMvs0cGdsc + kGdscCfg: return mvs0cOn() ? kGdscPowerUpComplete : kGdscPowerDownComplete;
     case kCcMvs0Gdsc + kGdscCfg: return mvs0On() ? kGdscPowerUpComplete : kGdscPowerDownComplete;
@@ -498,6 +501,7 @@ struct Model {
   bool codecOn() { return ctrlOn() && mvs0On() && gccEn(kGccVideoAxi0) && branchOn(kCcMvs0Clk) && branchOn(kCcMvs0Freerun); }
   void coreReset()
   {
+    sessions.clear();
     for (auto it = r.lower_bound(kIris); it != r.end() && it->first < kIris + kIrisBytes;) it = r.erase(it);
     fw.hfiUp = false;
     fw.pcReady = false;
@@ -570,7 +574,7 @@ struct Model {
   }
   uint32_t smmuRd(uint32_t o)
   {
-    if ((o & 0xfff) == vsmmu::kTlbStatus && o >= 128 * 4096) return f.tlbStuck ? 1 : 0;
+    if ((o & 0xfff) == vsmmu::kTlbStatus && o >= 128 * 4096) return f.tlbStuck || o / 4096 - 128 == f.tlbStuckBank ? 1 : 0;
     if (o == vsmmu::kTlbGstatus) return 0;
     return R(kSmmu + o);
   }
@@ -584,7 +588,7 @@ struct Model {
     }
     if (o >= 0x800 && o < 0x800 + 4 * 100 && !(v & 0x80000000u)) {
       event("smmu route-off");
-      if (f.releaseSmrStuck) return;
+      if (f.releaseSmrStuck || (o - 0x800) / 4 == f.smrStuckGroup) return;
     }
     if (o == vsmmu::kTlbGsync) event("smmu global-sync");
     if (o >= 128 * 4096 && (o & 0xfff) == vsmmu::kSctlr) {
@@ -658,6 +662,7 @@ struct Model {
   struct Backing {
     std::vector<uint8_t> bytes;
     std::vector<uint64_t> pages;
+    unsigned place = 0;   // its stretch of physical memory, no other live arena's
   };
   std::map<SessionArena *, Backing> arenas;
   bool pixelTableAvailable = false;
@@ -719,7 +724,12 @@ struct Model {
     if (arenaFailures) { --arenaFailures; return false; }
     // Give each simultaneously live arena its own storage and page list.
     auto [it, inserted] = arenas.try_emplace(&a);
-    CHECK(inserted && arenas.size() <= 2);
+    CHECK(inserted && arenas.size() <= 6);
+    std::set<unsigned> used;
+    for (const auto &[owner, backing] : arenas)
+      if (owner != &a) used.insert(backing.place);
+    while (used.count(it->second.place)) ++it->second.place;
+    const unsigned place = it->second.place;
     auto &sessionPa = it->second.pages;
     auto &sessionArena = it->second.bytes;
     sessionPa.assign(bytes / 4096, 0);
@@ -728,7 +738,7 @@ struct Model {
     a.arena = sessionArena.data();
     a.arenaBytes = bytes;
     for (unsigned i = 0; i < sessionPa.size(); ++i) {
-      a.arenaPages[i] = arenas.size() > 1 ? 0xb00000000ull + i * 8192ull :
+      a.arenaPages[i] = place ? 0xb00000000ull + (place - 1) * 0x60000000ull + i * 8192ull :
                         i < 2 ? testram::kRegion0Page + i * 4096 : 0x900000000ull + i * 8192ull;
       if (!sparseArena) phys[a.arenaPages[i]] = sessionArena.data() + 4096 * i;
     }
@@ -870,6 +880,11 @@ struct Model {
     m.insert(m.end(), payload.begin(), payload.end());
     qWrite(hfi::kMsgq, m);
   }
+  std::set<uint32_t> sessions;   // opened and not closed
+  void sessionReply(uint32_t sid, uint32_t type, uint32_t port)
+  {
+    qWrite(hfi::kMsgq, {64, sid, fw.replyId++, 0, 0, 0, 0, 1, 32, type, kHfiFwSuccess, 0, port, 0, 0, 0});
+  }
   void debugLine(const char *text)
   {
     std::vector<uint8_t> b(16 + 1 + std::strlen(text) + 1, 0);
@@ -886,13 +901,19 @@ struct Model {
     ++fw.services;
     std::vector<uint32_t> msg;
     while (qRead(hfi::kCmdq, msg)) {
-      if (msg[1] && msg[1] != fw.session) violation("a host message with a session before any session");
+      if (msg[1] && msg[1] != fw.session && !sessions.count(msg[1])) violation("a host message with a session before any session");
       fw.headerIds.push_back(msg[2]);
       uint32_t at = 8;
       for (uint32_t i = 0; i < msg[7] && at < msg.size(); ++i) {
         const uint32_t *p = msg.data() + at, size = p[0], type = p[1], flags = p[2];
         fw.packetIds.push_back(p[5]);
-        if (type == session::Open) fw.session = p[8];
+        if (type == session::Open) {
+          fw.session = p[8];
+          sessions.insert(p[8]);
+        }
+        if (f.sessionAnswers && msg[1] && (type == session::Start || type == session::Stop || type == session::Close))
+          sessionReply(msg[1], type, p[4]);
+        if (type == session::Close) sessions.erase(msg[1]);
         else if (type == kHfiCmdInit) {
           ++fw.inits;
           if (p[8] != kHfiArchLx || flags != (kHfiHostResponse | kHfiHostIntr | kHfiHostNonDiscardable) || size != 36)
@@ -1777,6 +1798,211 @@ static void testNativeQuarantine()
   watchdog.m->R(kIris+kWrapperIntrStatus)=8;
   CHECK(watchdog.go()==kErrWatchdog && watchdog.b->dmaHeld);
   CHECK(!watchdog.b->routed.bank && !watchdog.m->fw.authed && watchdog.m->dmaFrees==0);
+}
+
+// ------------------------------------------------------------------------------------- the controlled stop and the restart
+static bool quiesced(int) { return true; }
+// One session's arena on a resident core, and its own first page as each stream sees it.
+static bool reaches(Run &x, const SessionMemory &s, uint16_t sid = kStreamFirst)
+{
+  uint64_t pa = 0;
+  return x.m->translate(sid, s.layout.base, &pa) && pa == s.arena.arenaPages[0];
+}
+static void heldFor(Run &x, SessionMemory &s, CoreStep step, const char *what)
+{
+  auto &b = *x.b;
+  CHECK(b.life.state == CoreState::Quarantined && b.life.generation == 1 && b.life.holdStep == step && b.life.holds == 1);
+  CHECK(b.quarantineReason && b.coreFault && b.dmaHeld && s.arena && !x.m->dmaFrees && !x.m->arenaFrees);
+  CHECK(b.retireArena(s) == kErrSmmu && b.releaseStopped(s) == kErrSmmu && s.arena);   // no way round the hold
+  CHECK(x.m->logged("no-cleanup-MMIO 1 reboot-required 1"));
+  // Nothing clears it, whatever answers later: neither a second stop nor a start touches the hardware again.
+  x.m->f = Faults{};
+  const unsigned reads = x.m->reads, writes = x.m->writes;
+  const auto calls = x.m->calls;
+  SessionMemory next;
+  CHECK(b.controlledStop(kErrHfiTimeout, quiesced) != kOk && b.run(kMmcxDisplayFloor, next) != kOk && b.sessionRefused && !next.arena);
+  CHECK(b.teardown(&s) != kOk);
+  CHECK(x.m->reads == reads && x.m->writes == writes && x.m->calls == calls && x.m->fw.boots == 1);
+  CHECK(b.life.state == CoreState::Quarantined && b.quarantineReason);
+  quiet(*x.m, what);
+}
+
+// Whatever made the core fail, the controlled stop turns it off, and the next run() starts it from cold with a session of before
+// still holding its arena. The six kinds are testRestart's of yzddmr6/onepluspad-2pro-macos 0d74c15e (BSD-2-Clause-Patent,
+// Copyright (c) 2026 yzddmr6 and contributors; ../UPSTREAM). Here a refused PAS shutdown is not retried: that core stays held.
+static void testRestart()
+{
+  for (unsigned kind = 0; kind < 6; ++kind) {
+    Run x;
+    x.m->pixelTableAvailable = kind & 1;   // both routes in one bank, and in two
+    CHECK(x.go() == kOk && x.b->life.state == CoreState::Active && x.b->life.starts == 1);
+    auto &b = *x.b;
+    SessionMemory &before = x.mem, second, after;
+    CHECK(b.prepareResidentSession(second) == kOk && reaches(x, before) && reaches(x, second));
+    if (kind == 0) b.quarantine(kErrHfiTimeout);
+    if (kind == 1) b.watchdogSeen = 8;
+    if (kind == 2) b.rep.fsr = 2;
+    if (kind == 3) x.m->R(kIris + kWrapperIntrStatus) = 8;
+    if (kind == 4) x.m->f.scmFail = "shutdown";
+    if (kind == 5) {   // a collapsed core: its firmware suspended, its power read off by this driver
+      x.m->fw.pcReady = true;
+      CHECK(!x.m->scmRemoteState(0) && b.off() == kOk && b.pst.offVerified && x.m->fw.authed);
+    }
+    const int cause = kind == 0 ? kErrHfiTimeout : kind == 2 ? kErrFault : kind == 5 ? kErrSmmu : kErrWatchdog;
+    const auto plan = b.plan;
+    bool asked = false;
+    const int rc = b.controlledStop(cause, [&](int why) {
+      asked = why == cause && b.life.state == CoreState::Draining && b.quarantineReason && b.coreFault && x.m->fw.authed;
+      return true;
+    });
+    CHECK(asked && b.life.firstCause == cause && b.life.lastCause == cause && b.life.failures == 1);
+    if (kind == 4) {   // it may still write to its memory
+      CHECK(rc == kErrScm && b.life.pasRc == kErrScm && b.life.pixelRc == 1 && x.m->fw.authed && b.routed.bank && b.pst.on);
+      CHECK(reaches(x, before) && reaches(x, second));
+      heldFor(x, before, CoreStep::Pas, "restart: PAS shutdown refused");
+      CHECK(second.arena && b.arenasLive() == 2);
+      continue;
+    }
+    CHECK(rc == kOk && x.m->allOff() && !x.m->fw.authed && x.m->count("scm shutdown") == 1);
+    if (kind == 5) CHECK(x.m->count("scm remote1") == 1 && x.m->last("scm remote1") < x.m->first("scm shutdown"));
+    CHECK(!b.life.pasRc && !b.life.pixelRc && !b.life.primaryRc && !b.life.offRc);
+    CHECK(x.m->last("scm shutdown") < x.m->first("smmu route-off") && x.m->last("smmu global-sync") < x.m->last("mm1 off"));
+    if (!x.m->pixelTableAvailable) released(*x.m, plan);
+    CHECK(b.life.state == CoreState::SafelyOff && b.life.generation == 2 && b.life.stops == 1);
+    CHECK(!b.quarantineReason && !b.coreFault && !b.watchdogSeen && !b.rep.fsr && !b.firstHfi && !b.arenasLive());
+    CHECK(!b.arenaIova.usedMib(false) && !b.arenaIova.usedMib(true) && !b.arenaIova.pixelUsedMib());
+    // The old sessions' pages are still theirs and nothing reaches them.
+    CHECK(before.arena && second.arena && !x.m->arenaFrees && !reaches(x, before) && !reaches(x, second));
+    CHECK(b.retireArena(before) == kErrSmmu && before.arena);   // not the way out for an old session
+    CHECK(b.releaseStopped(second) == kOk && !second.arena && x.m->arenaFrees == 1);
+    CHECK(b.releaseStopped(second) == kOk && x.m->arenaFrees == 1);   // once
+
+    CHECK(b.run(kMmcxDisplayFloor, after) == kOk && b.life.state == CoreState::Active && b.life.restarts == 1);
+    CHECK(x.m->fw.boots == 2 && x.m->fw.authed && b.life.serves(after.generation) && !b.life.serves(before.generation));
+    // The new session took the old one's IOVA. The late close of the old one frees its own pages and leaves the new mapping.
+    CHECK(after.layout.base == before.layout.base && reaches(x, after) && !reaches(x, before));
+    const auto table = std::vector<uint64_t>(b.tables.cpu, b.tables.cpu + b.tables.pageCount * 512);
+    CHECK(b.retireArena(before) == kErrSmmu && b.releaseStopped(before) == kOk && !before.arena && x.m->arenaFrees == 2);
+    CHECK(table == std::vector<uint64_t>(b.tables.cpu, b.tables.cpu + b.tables.pageCount * 512) && reaches(x, after));
+    CHECK(b.arenasLive() == 1 && b.checkFault() == kOk);
+    b.life.output();
+    b.life.output();
+    CHECK(b.life.restartOutputs == 1 && b.retireArena(after) == kOk && !b.arenasLive());
+    quiet(*x.m, "restart after a failure");
+  }
+}
+
+// Each thing a stop has to prove, made to fail alone. Everything the core could still reach stays held for the boot.
+static void testStopNotProven()
+{
+  enum { Interrupt, PixelRoute, PrimaryRoute, PixelSync, PrimarySync, Gdsc, Votes, Unpowered, Kinds };
+  for (unsigned kind = 0; kind < Kinds; ++kind) {
+    Run x;
+    x.m->pixelTableAvailable = true;
+    CHECK(x.go() == kOk && x.b->pixelRouted.bank);
+    auto &b = *x.b;
+    auto &f = x.m->f;
+    if (kind == PixelRoute) f.smrStuckGroup = b.pixelPlan.group[1];
+    if (kind == PrimaryRoute) f.smrStuckGroup = b.plan.group[0];
+    if (kind == PixelSync) f.tlbStuckBank = b.pixelPlan.bank;
+    if (kind == PrimarySync) f.tlbStuckBank = b.plan.bank;
+    if (kind == Gdsc) f.gdscStaysOn = true;
+    if (kind == Votes) f.rpmhNoComplete = true;
+    if (kind == Unpowered) b.pst.on = false;   // off, but not by a power-off that this driver proved
+    CHECK(!b.pst.offVerified);
+    const unsigned stateReads = x.m->reads;
+    const int rc = b.controlledStop(kErrWatchdog, [&](int) { return kind != Interrupt; });
+    CHECK(rc != kOk);
+    const auto &l = b.life;
+    if (kind == Interrupt || kind == Unpowered) {
+      CHECK(l.pasRc == 1 && x.m->reads == stateReads && !x.m->count("scm shutdown") && reaches(x, x.mem));
+      heldFor(x, x.mem, kind == Interrupt ? CoreStep::Interrupt : CoreStep::Resume, "stop: before the core is touched");
+    } else if (kind <= PrimarySync) {
+      const bool pixel = kind == PixelRoute || kind == PixelSync;
+      // The other route was tried and is gone; this one is named, and the power and the bus it needs stay on.
+      CHECK(!l.pasRc && l.pixelRc == (pixel ? kErrSmmu : kOk) && l.primaryRc == (pixel ? kOk : kErrSmmu) && l.offRc == 1);
+      CHECK((pixel ? !b.routed.bank && b.pixelRouted.bank : b.routed.bank && !b.pixelRouted.bank));
+      CHECK(b.pst.on && b.domainPowerReady() && x.m->mm1 == kBcmMm1On && !x.m->count("mm1 off"));
+      heldFor(x, x.mem, CoreStep::Detach, "stop: one route not detached");
+    } else {
+      CHECK(!l.pasRc && !l.pixelRc && !l.primaryRc && l.offRc && !b.pst.offVerified);
+      heldFor(x, x.mem, CoreStep::PowerOff, "stop: power not verified off");
+    }
+  }
+  // A dead firmware leaves the CPU NoC handshake unanswered. That is reported; the collapsed GDSCs decide.
+  Run x;
+  CHECK(x.go() == kOk);
+  x.m->f.cpuLpiStuck = true;
+  CHECK(x.b->controlledStop(kErrHfiTimeout, quiesced) == kOk && x.b->life.offWarnings == 1 && x.m->allOff());
+  quiet(*x.m, "stop: NoC handshake unanswered");
+}
+
+// One start per demand, and no loop: a start that fails is final, and so is a restart that failed before it gave anything.
+static void testRestartLimits()
+{
+  {   // the cold start after a stop fails
+    Run x;
+    CHECK(x.go() == kOk && x.b->controlledStop(kErrHfiTimeout, quiesced) == kOk);
+    x.m->f.fwNoReply = true;
+    SessionMemory next;
+    CHECK(x.b->run(kMmcxDisplayFloor, next) == kErrHfiTimeout && x.b->life.state == CoreState::Quarantined);
+    CHECK(x.b->life.holdStep == CoreStep::ColdStart && x.b->life.failures == 2 && x.b->life.starts == 1 && x.b->life.restarts == 0);
+    CHECK(x.b->quarantineReason && x.b->dmaHeld && next.arena && x.b->releaseStopped(x.mem) == kOk && !x.mem.arena);
+    x.m->f = Faults{};
+    const unsigned boots = x.m->fw.boots, writes = x.m->writes;
+    SessionMemory third;
+    CHECK(x.b->run(kMmcxDisplayFloor, third) != kOk && x.b->controlledStop(kErrHfiTimeout, quiesced) != kOk);
+    CHECK(x.m->fw.boots == boots && x.m->writes == writes && next.arena && x.b->releaseStopped(next) == kErrSmmu);
+    quiet(*x.m, "restart: the cold start fails");
+  }
+  {   // restarted, no output, failed again: stopped with proof, its memory given back, and not started a third time
+    Run x;
+    CHECK(x.go() == kOk && x.b->controlledStop(kErrWatchdog, quiesced) == kOk);
+    SessionMemory next, third;
+    CHECK(x.b->run(kMmcxDisplayFloor, next) == kOk && x.b->controlledStop(kErrHfiTimeout, quiesced) == kOk);
+    CHECK(x.b->life.state == CoreState::Quarantined && x.b->life.holdStep == CoreStep::RestartLimit && x.b->life.stops == 2);
+    CHECK(x.b->quarantineReason && !x.b->dmaHeld && x.m->dmaFrees == 1 && x.m->allOff() && !x.m->fw.authed);
+    CHECK(x.b->life.firstCause == kErrWatchdog && x.b->life.lastCause == kErrHfiTimeout);
+    CHECK(x.b->releaseStopped(x.mem) == kOk && x.b->releaseStopped(next) == kOk && x.m->arenaFrees == 2);
+    CHECK(x.b->run(kMmcxDisplayFloor, third) != kOk && !third.arena && x.m->fw.boots == 2);
+    quiet(*x.m, "restart: failed again without an output");
+  }
+  {   // ten failures, an output between each two: ten clean restarts, and nothing accumulates
+    Run x;
+    CHECK(x.go() == kOk);
+    SessionMemory *live = &x.mem, spare;
+    for (unsigned i = 1; i <= 10; ++i) {
+      x.b->life.output();
+      CHECK(x.b->controlledStop(i & 1 ? kErrWatchdog : kErrHfiTimeout, quiesced) == kOk && x.m->allOff());
+      SessionMemory *next = live == &x.mem ? &spare : &x.mem;
+      CHECK(x.b->run(kMmcxDisplayFloor, *next) == kOk && x.b->releaseStopped(*live) == kOk);
+      CHECK(x.b->arenasLive() == 1 && x.m->arenas.size() == 1 && reaches(x, *next) && x.b->life.restarts == i);
+      live = next;
+    }
+    CHECK(x.b->life.generation == 11 && x.m->fw.boots == 11 && x.m->dmaAllocs == 1 && !x.m->dmaFrees);
+    CHECK(x.b->teardown(live) == kOk && x.m->allOff() && x.m->dmaFrees == 1 && x.m->arenas.empty());
+    quiet(*x.m, "restart: ten cycles");
+  }
+  {   // a refused start is no start: the next demand has it still
+    Run x;
+    CHECK(x.go() == kOk && x.b->controlledStop(kErrWatchdog, quiesced) == kOk);
+    SessionMemory next;
+    x.m->arenaFailures = 2;
+    CHECK(x.b->run(kMmcxDisplayFloor, next) == kErrNoMemory && x.b->sessionRefused && !next.arena && x.m->allOff());
+    CHECK(x.b->life.state == CoreState::SafelyOff && !x.b->quarantineReason && !x.b->life.holds);
+    CHECK(x.b->run(kMmcxDisplayFloor, next) == kOk && x.b->life.restarts == 1 && reaches(x, next));
+    quiet(*x.m, "restart: memory refused first");
+  }
+  {   // the second bank is taken by another driver while the core is off: the tables follow the new plan
+    Run x;
+    x.m->pixelTableAvailable = true;
+    CHECK(x.go() == kOk && x.b->pixelRouted.bank && x.b->controlledStop(kErrWatchdog, quiesced) == kOk);
+    for (unsigned b = 0; b < 80; ++b) x.m->R(kSmmu + (128 + b) * 4096 + vsmmu::kSctlr) = 1;
+    SessionMemory next;
+    CHECK(x.b->run(kMmcxDisplayFloor, next) == kOk && !x.b->pixelRouted.bank && !x.b->dma.pixel.cpu && !next.layout.pixelBank);
+    CHECK(x.m->dmaFrees == 1 && x.m->dmaAllocs == 2 && reaches(x, next) && reaches(x, next, kStreamSecond));
+    quiet(*x.m, "restart: one bank fewer");
+  }
 }
 
 static void testSessionArenaPressure()
@@ -2895,6 +3121,9 @@ int main()
   testTwoRunSession();
   testArenaMapRefusalNotes();
   testNativeQuarantine();
+  testRestart();
+  testStopNotProven();
+  testRestartLimits();
   testQueues();
   testPackets();
   testRpmhPieces();
