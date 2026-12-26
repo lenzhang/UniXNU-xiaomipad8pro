@@ -74,7 +74,7 @@ static_assert(familyVtotal(10) == 27720 && familyVtotal(30) == 9240 && !vfpRate(
 
 constexpr bool selectableRate(uintptr_t hz, bool nativeModes)
 {
-  return dynamicRate(hz) || (nativeModes && hz == kHighModeHz);
+  return dynamicRate(hz) || (nativeModes && (hz == 90 || hz == kHighModeHz));
 }
 
 constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime, bool nativeModes = false)
@@ -87,7 +87,7 @@ constexpr bool admitsRate(uintptr_t hz, unsigned fixedHz, bool runtime, bool nat
 struct ModeCall {
   bool runtime = false;
   bool dynamicReady = false;
-  bool nativeReady = false; // 60/120/144 are live hardware modes
+  bool nativeReady = false; // 60/90/120/144 are live hardware modes
   unsigned previousHz = 0;  // runtime caller's last published rate
 };
 static_assert(sizeof(ModeCall) == 8 && __builtin_offsetof(ModeCall, previousHz) == 4, "PianoDpuMode call layout");

@@ -2600,7 +2600,7 @@ bool NativeGopDisplay::start_hardware()
                    frameInfo == gopframeinfo::kAbsolute ? "absolute" : "continuous", phaseUs, send);
     }
     if (fNativeModes)
-        GOPLOG("M3: display attributes published (60, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
+        GOPLOG("M3: display attributes published (60, 90, 120 and 144 Hz native timings, 8-bit SDR sRGB)\n");
     else if (fDynamicRefresh)
         GOPLOG("M3: display attributes published (120 and 60 Hz, 8-bit SDR sRGB, %s)\n",
                hardwarePair() ? "hardware timing pair" : "software pacing over 120 Hz scanout");
@@ -8990,7 +8990,7 @@ IOReturn NativeGopDisplay::setDynamicMode(unsigned index)
 }
 
 // The powered selector and the wake completion share the hardware transaction.
-// In particular, deferred 60/144 Hz requests keep the same verification,
+// In particular, deferred 60/90/144 Hz requests keep the same verification,
 // rollback, property publication and error semantics as an online request.
 IOReturn NativeGopDisplay::applyDynamicMode(unsigned index)
 {
@@ -9090,7 +9090,9 @@ void NativeGopDisplay::commitDynamicMode(unsigned index)
             vblankArm(false);
     }
     fVBL->cancelTimeout();
-    fVBLDue = gopmodes::modeDeadline(fVBLDue, mach_absolute_time(), refreshAbsoluteTime(goprefresh::periodNs(hz)));
+    // A parked VBL client can still use this period for its next idle deadline.
+    fTimedPeriod = refreshAbsoluteTime(goprefresh::periodNs(hz));
+    fVBLDue = gopmodes::modeDeadline(fVBLDue, mach_absolute_time(), fTimedPeriod);
     if (fVBLDue)
         fVBL->wakeAtTime(fVBLDue);
 }

@@ -1015,7 +1015,7 @@ void testInternalDisplayOpen()
       assert(selector == 0x17);
       return d.set_digital_out_mode(unsigned(color), unsigned(timing));
     };
-    assert(d.connected && d.timingCount == 3 && d.gplite && d.fDirectEnabled);
+    assert(d.connected && d.timingCount == 4 && d.gplite && d.fDirectEnabled);
     assert(uint32_t(iomfb(0x41, 0, 0)) == 0xe00002c7u);
     assert(d.timing == 1000 && elements.front().id == 1000 && elements.front().hz == 120);
     const IOReturn opened = iomfb(0x17, 100, saved.id);
@@ -1032,7 +1032,7 @@ void testInternalDisplayOpen()
     // Bad requests do not overwrite a valid deferred selection. A newer
     // selection wins, and selecting the active 120 Hz cancels the deferral.
     assert(iomfb(0x17, 101, saved.id) == kIOReturnBadArgument);
-    assert(uint32_t(iomfb(0x17, 100, 1003)) == 0xe00002c7u);
+    assert(uint32_t(iomfb(0x17, 100, 1004)) == 0xe00002c7u);
     assert(d.fPendingDynamicMode == (saved.hz == 120 ? gopmodes::kMaxTimings : savedIndex));
     if (saved.hz != 120) {
       const unsigned other = saved.id == 1002 ? 1001 : 1002;
@@ -1051,6 +1051,15 @@ void testInternalDisplayOpen()
     assert(d.fPanelPower.request(true));
     bool on = false;
     assert(d.fPanelPower.begin(on) && on);
+    if (saved.hz == 90) {
+      assert(d.fPanelPower.request(false));
+      d.fPanelPower.finish(on);
+      assert(!d.fPanelPower.wakeComplete && !d.fPanelPower.canPresent());
+      assert(d.fPendingDynamicMode == savedIndex && d.fRefreshHz == 120);
+      assert(d.fPanelPower.begin(on) && !on);
+      d.fPanelPower.finish(on);
+      assert(d.fPanelPower.request(true) && d.fPanelPower.begin(on) && on);
+    }
     d.fPanelPower.finish(on);
     assert(d.fPanelPower.canPresent());
     const IOReturn restored = d.getWorkLoop()->runAction([](OSObject *owner, void *, void *, void *, void *) {
@@ -1066,7 +1075,7 @@ void testInternalDisplayOpen()
 
     // Once API power is on, unchanged selections stay cheap and each real
     // change still executes and verifies the ordinary hardware transaction.
-    for (const auto mode : {gopmodes::kTimings[2], gopmodes::kTimings[1], gopmodes::kTimings[0]}) {
+    for (const auto mode : gopmodes::kTimings) {
       const bool change = mode.hz != d.fRefreshHz;
       d.reportedHz = mode.hz;
       assert(iomfb(0x17, 100, mode.id) == kIOReturnSuccess);
@@ -1096,7 +1105,7 @@ void testInternalDisplayOpen()
   d.fPairRequested = d.fDirectEnabled = d.nativeReady = true;
   d.fDynamicRefresh = d.fNativeModes = true;
   d.fPowerPublished = d.fPowerPublishedOn = true;
-  assert((d.fModeIDs = OSArray::withCapacity(3)) != nullptr);
+  assert((d.fModeIDs = OSArray::withCapacity(gopmodes::kMaxTimings)) != nullptr);
   for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i)
     assert(d.fModeIDs->setObject(nullptr));
   d.fModeGate = Event::commandGate(&d);
@@ -1212,10 +1221,11 @@ int main()
     d.status = kIOReturnSuccess;
     d.reportedHz = 120;
     assert(d.start(&nub) && d.registered && d.connected);
-    assert(d.fNativeModes && d.timingCount == 3 && elements.size() == 3 && d.fRefreshHz == 120);
+    assert(d.fNativeModes && d.timingCount == 4 && elements.size() == 4 && d.fRefreshHz == 120);
     assert(elements[0].hz == 120 && elements[0].id == 1000 && elements[0].hfp == 234);
     assert(elements[1].hz == 60 && elements[1].id == 1001 && elements[1].hfp == 234);
     assert(elements[2].hz == 144 && elements[2].id == 1002 && elements[2].hfp == 42);
+    assert(elements[3].hz == 90 && elements[3].id == 1003 && elements[3].hfp == 618);
     for (const auto &element : elements)
       assert(element.width == 3200 && element.height == 2136);
   }
@@ -1237,6 +1247,6 @@ int main()
   testDpModePublication();
   testInternalDisplayOpen();
   std::puts("NativeGopDisplay: 22 startup paths, release-buffer/selector 74 retirement, four display closes and cursor layer policy passed");
-  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000/1001/1002] before API power-on, deferred wake commits, real mode changes, error propagation and offline guards passed");
+  std::puts("NativeGopDisplay: internal open 0x41 then 0x17 [100 1000/1001/1002/1003] before API power-on, deferred wake commits, real mode changes, error propagation and offline guards passed");
 }
 #endif

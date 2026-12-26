@@ -64,7 +64,7 @@ struct Options {
   bool allowUnqualified = false;  // host model exercise of all hardware timings
   unsigned fixedHz = kBootModeHz;
   bool runtime = false;           // verified 120 Hz boot profile
-  bool nativeModes = false;       // 144 Hz is admitted through the runtime handshake
+  bool nativeModes = false;       // 90 and 144 Hz are admitted through the runtime handshake
   unsigned previousHz = 0;
   // The idle refresh's internal caller (DpuIdle.h, runtime only): any rate of the 120 Hz VFP family (vfpRate) as source and target,
   // the same verified transaction (no rate-group command: the family shares B2/B3).

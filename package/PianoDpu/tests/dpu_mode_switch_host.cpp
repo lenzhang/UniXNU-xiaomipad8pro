@@ -804,7 +804,7 @@ void runtimeNativeModes()
     io.votedMinFetchLineNs = 2900;
     options.previousHz = 120;
     unsigned invalidations = 0, replays = 0;
-    for (unsigned hz : {144u, 60u, 144u, 120u, 60u, 120u}) {
+    for (unsigned hz : {90u, 60u, 90u, 144u, 90u, 120u, 144u, 60u, 144u, 120u, 60u, 120u}) {
       const size_t start = io.stores.size();
       const auto r = m::switchRuntime(io, hz, options, [&] { ++invalidations; }, [&] {
         ++replays;
@@ -813,6 +813,7 @@ void runtimeNativeModes()
       if (r.why)
         std::printf("native %u -> %u: %s (restore: %s)\n", r.from, hz, r.why, r.restoreWhy ? r.restoreWhy : "ok");
       CHECK(m::outcome(r) == m::ModeOutcome::committed && r.timingTouched && !r.clockWhy);
+      if (r.why) break;  // no vote or clock record is guaranteed on refusal
       CHECK(r.from == options.previousHz && r.rate.lockstep && !r.underruns && !io.modeUnderruns());
       CHECK(r.rate.milliHz > hz * 980 && r.rate.milliHz < hz * 1020);
       checkMode(io, hz);
@@ -826,8 +827,17 @@ void runtimeNativeModes()
       }
       options.previousHz = hz;
     }
-    CHECK(invalidations == 6 && replays == 6 && io.bandwidthVotes.size() == 4 && io.clockSteps.size() == 4);
+    CHECK(invalidations == 12 && replays == 12 && io.bandwidthVotes.size() == 6 && io.clockSteps.size() == 6);
     CHECK(io.glitches == 0 && io.refused.empty());
+
+    // One host misses the new TOTAL while the timing engines advance.
+    // A verified rollback must permit another request with the old identity.
+    io.dsiTimingDelay[1] = 1;
+    auto change = [&] { return m::switchRuntime(io, 90, options, [] {}, m::noColorReplay); };
+    CHECK(m::outcome(change()) == m::ModeOutcome::rolledBack);
+    checkMode(io, 120);
+    CHECK(m::outcome(change()) == m::ModeOutcome::committed);
+    checkMode(io, 90);
   }
 
   options.boe = true;
