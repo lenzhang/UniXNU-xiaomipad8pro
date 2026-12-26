@@ -97,8 +97,8 @@ struct Rig {
     LinkOptions o;                 // PianoPower::start with the installed boot's defaults (args-governed-defaults.txt)
     o.strictContract = o.sourceMax = o.writes = true;
     o.hv = 1; o.rp = o.ramp = true; o.rpMax = 3000; o.health = false; o.kick = true;
-    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.cpParity = o.awake = true;
-    o.cpMca = o.cpFull = false;    // piano-power-cp=0: no pump
+    o.hvOrder = o.hvCaps = o.qc = o.fvHot = o.warmFcc = o.stockTable = o.hvParity = o.awake = true;
+
     o.mippsRequired = true;        // piano-power-mipps=1
     link.configure(m, o);
     piano_mca_link(&m, 1);

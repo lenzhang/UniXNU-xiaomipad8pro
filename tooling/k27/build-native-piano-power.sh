@@ -154,9 +154,9 @@ python3 "$D/tooling/firmware/make-fwset-header.py" --out-dir "$O/gen"
 python3 "$D/tooling/firmware/check-kext-fwsets.py" "$O/gen"
 MIPPS_KEYS=${PIANO_POWER_MIPPS_KEYS:-$D/private/charging/mipps-keys.bin}
 MIPPS_SRC=()
-# PIANO_POWER_MIPPS=require (a daily build whose profile carries piano-power-mipps=1): no key file is an error, not a silent MiPPS-off
+# PIANO_POWER_MIPPS=require (every build for a tablet: the charge pump needs MiPPS): no key file is an error, not a silent MiPPS-off
 # kext. A git worktree has no private/ of its own: point PIANO_POWER_MIPPS_KEYS at the main checkout's (11-30: the
-# installed combined11/12 kexts were built this way without it, so piano-power-mipps=1 did nothing on the installed system).
+# installed combined11/12 kexts were built this way without it, and MiPPS did nothing on the installed system).
 if [ ! -f "$MIPPS_KEYS" ] && [ "${PIANO_POWER_MIPPS:-1}" != 0 ]; then
   MAIN_KEYS=$(cd "$D" && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null | sed 's#/\.git$##')/private/charging/mipps-keys.bin
   [ -f "$MAIN_KEYS" ] && [ "$MAIN_KEYS" != "$MIPPS_KEYS" ] &&
@@ -178,20 +178,13 @@ if [ "${PIANO_POWER_MIPPS:-1}" != 0 ] && [ -f "$MIPPS_KEYS" ]; then
 else
   printf '#pragma once\n#define PIANO_POWER_MIPPS_FILE 0\n' > "$O/gen/PianoPowerMippsFile.h"
   rm -f "$D/out/firmware/PianoPower/mipps-keys.bin"
-  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (MiPPS off, 5 A pump budget)" >&2
+  echo "PianoPower: no MiPPS key file ($(basename "$MIPPS_KEYS")): built without it (no adapter can be authenticated: the charge pump never runs, every charger stays on the buck)" >&2
 fi
-image_flags=()
-case ${PIANO_CHARGE_IMAGE:-} in
-  buck) image_flags=(-D PIANO_CHARGE_IMAGE_BUCK) ;;
-  pump) image_flags=(-D PIANO_CHARGE_IMAGE_PUMP) ;;
-  '') ;;
-  *) echo 'Expected PIANO_CHARGE_IMAGE=buck or pump' >&2; exit 2 ;;
-esac
 python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P/PianoAdsp.cpp" "$P/PianoBattery.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/PianoMca.c" "$P/ChargePolicy.c" "$P/ChargePumpSession.c" "$P/PianoQrtr.c" "$P/PianoAdspFirmware.c" "$P/QcomSmem.c" "$P/QcomSmp2p.c" "$P/QcomGlink.c" "$P/QcomQmp.c" \
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
   "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$P/AcDebounce.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
-  ${image_flags[@]+"${image_flags[@]}"} -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
+  -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
 # The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
 # lock words (package/include/PianoScmLock.h, docs/scm-lock.md) and its optional LLCC audit gate.
 # The kernel must define the remaining imports.

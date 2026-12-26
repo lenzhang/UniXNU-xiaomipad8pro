@@ -45,7 +45,6 @@ extern "C" {
 /* The properties the policy writes (the same ids as PianoMca.h; repeated so that this header stands alone). */
 #define PIANO_CHG_ENABLE 0x2003u     /* 1 byte: charging enabled (0 only from the battery-health stop, the sleep stop and the restart) */
 #define PIANO_CHG_FCC 0x2005u        /* charge current, mA (reads back 0: the acknowledgement is the only confirmation) */
-#define PIANO_CHG_ITERM 0x2006u
 #define PIANO_CHG_AICL_ENABLE 0x2012u
 #define PIANO_CHG_RERUN_AICL 0x2013u
 #define PIANO_CHG_RESTART_AICL 0x2014u
@@ -54,9 +53,6 @@ extern "C" {
 #define PIANO_CHG_PPS 0x21017u       /* PPS APDO request: (mV / 20) << 16 | mA / 50 */
 #define PIANO_CHG_PD_FIXED 0x21018u  /* fixed PDO request, mV */
 #define PIANO_CHG_QC_VOLT 0x2011u    /* HVDCP/QC voltage request, mV */
-#define PIANO_CHG_QC_PULSE 0x201du  /* QC3 pulse: 0x20 up, 0x10 down (pump regulation only) */
-#define PIANO_CHG_QC_UP 0x20u
-#define PIANO_CHG_QC_DOWN 0x10u
 
 /* Charger types as the firmware reports them (0x2000c; xiaomi_mca's enum, kernel.md §2.5). */
 enum {
@@ -134,7 +130,9 @@ typedef struct {
                             * is within 5 mV of that float (released 150 mV below) */
     uint8_t own_bus;       /* piano-power-own-bus (usb-host.md §6.4, Q17; default 0): while PIANO_CHG_IN_OWN_BUS says the bus is our
                             * own boost's (we source VBUS for a USB device), it is no source: decided as nothing attached */
-    uint8_t cp_mca, cp_full;
+    uint8_t pump;          /* the SC8541 session may own the source (ChargePumpSession.h): the zero input vote, the buck's share
+                            * beside the pump, and AICL started again after the hand-back. A plain charger is decided the same
+                            * with or without it. */
     uint8_t warm_fcc;      /* piano-power-warm-fcc (2026-11-29 thermal envelope, default 1): the battery's warm band, the charge
                             * current at most 1000 mA from 42 degC and the 500 mA floor from 45 degC (JEITA's end of the standard
                             * range), before PianoThermal's battery guard takes performance away (45 / 48 / 55 degC); 0: as before */
@@ -147,8 +145,6 @@ typedef struct {
                             * 15 s attach wait (xiaomi_mca.c: "re-asks the target on its next observation. There is no separate
                             * 10/60 s cooldown"); the never-mid-authentication check, the settle window, the fallback and the
                             * flip guards are unchanged */
-    uint8_t cp_parity;     /* piano-power-cp-parity: the pump session (ChargePumpSession.c) runs the stock gates; this config
-                            * only follows with the ladder's APDO floor (1500 mA in both modes instead of 2000 standard) */
     uint8_t pause;         /* the charge pause (machdep.piano_power_pause, v1.6.5's charge_behaviour inhibit-charge): charging
                             * off through the guarded 0x2003 = 0, the contract and the limits in force stay (the charger
                             * powers the system), the pause survives replug and sleep; release resumes through the policy */
@@ -156,7 +152,7 @@ typedef struct {
                             * except an SDP/CDP computer port holds the system awake, charging or pause irrelevant */
 } PianoChargeConfig;
 
-static inline int piano_charge_fast_buck(const PianoChargeConfig *c) {return c->strict_contract && c->cp_mca && !c->limit;}
+static inline int piano_charge_pump(const PianoChargeConfig *c) {return c->strict_contract && c->pump;}
 static inline int piano_charge_pd_buck(const PianoChargeConfig *c) {return c->strict_contract && c->hv_caps && c->hv;}
 static inline int piano_charge_source_aicl(const PianoChargeConfig *c) {return c->strict_contract && c->source_max && c->rp && c->ramp;}
 
@@ -267,7 +263,7 @@ typedef struct {
 } PianoChargeInput;
 
 /* the write slots */
-enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_ITERM, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
+enum {PIANO_CHG_S_ENABLE = 0, PIANO_CHG_S_FCC, PIANO_CHG_S_ICL, PIANO_CHG_S_VOLT, PIANO_CHG_S_FV, PIANO_CHG_S_AICL, PIANO_CHG_S_AICL_RUN, PIANO_CHG_SLOTS};
 enum {PIANO_CHG_HV_OFF = 0, PIANO_CHG_HV_ASKED, PIANO_CHG_HV_ON, PIANO_CHG_HV_BLOCKED};
 
 typedef struct {
@@ -325,9 +321,9 @@ typedef struct {
     /* the float voltage; fv_hold: cfg.fv_hot's hold at the warm float (the higher pack within 5 mV of 4060) */
     uint8_t term_hot, fv_hold;
     uint8_t cold_float;   /* cfg.stock_table: the cold float 4500 mV is in force (every sensor <= 16 degC, left at 18) */
-    uint8_t aicl_polls, aicl_collapsed, aicl_enabled, restart_aicl, recharge_done, cv_steps;
-    uint32_t iterm_set, aicl_floor, aicl_ran_ma, cv_fcc;
-    uint64_t aicl_watch_ms, hv_aicl_deadline_ms, cv_gauge_ms;
+    uint8_t aicl_collapsed, aicl_enabled, restart_aicl;
+    uint32_t aicl_floor, aicl_ran_ma;
+    uint64_t aicl_watch_ms, hv_aicl_deadline_ms;
     /* the firmware losing a source the PMIC still sees (#18) */
     uint8_t wedge_checks, wedge_resyncs, wedge_reported, stale_withdraw;
     uint64_t wedge_since_ms;
@@ -424,7 +420,6 @@ enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_C
  * the firmware's 4400 while every readable term held); or the branch that set the float. NONE: no decision reached the float. */
 enum {PIANO_CHG_FV_WHY_NONE = 0,
       PIANO_CHG_FV_WHY_FULL,               /* the stock float is the plan's target */
-      PIANO_CHG_FV_WHY_NORMAL_FULL,        /* the software CV/termination profile owns the float (cfg.cp_full in the fast buck) */
       PIANO_CHG_FV_WHY_NO_PD_BUCK,         /* not the PD buck profile (cfg.strict_contract, hv_caps, hv) */
       PIANO_CHG_FV_WHY_NO_CHARGE,          /* the plan does not want charging now */
       PIANO_CHG_FV_WHY_NOT_5V_OR_9V,       /* neither a 9 V PD session nor a plain USB 5 V one (PD without a contract, QC, ...) */
@@ -589,16 +584,15 @@ const char *piano_charge_balance_name(int verdict);
  * the direct path is unavailable. See docs/drivers/charging-android-parity.md for the stock profile. */
 typedef struct {
     uint64_t now_ms;
-    uint8_t t_valid, soc_valid, verified, full_charge, running;
+    uint8_t t_valid, soc_valid, running;
     int32_t vbat_max_mv, vbat_min_mv;   /* the higher and the lower pack */
     int32_t t_cool_c, t_warm_c;
     int32_t soc_max_pct;
     int32_t cell_ma_max;                /* the larger pack current, absolute */
     int32_t ibat_ma;                    /* combined gauge current, for taper steps */
     uint32_t apdo_ma, vbus_mv;          /* the APDO's current; the PPS voltage asked */
-    uint8_t parity;                     /* cfg.cp_parity: the stock windows (start/leave 8..55 degC instead of 15..45) */
 } PianoChargeCpInput;
-typedef struct {uint8_t profile, stage, warm_valid; uint32_t warm_ma; uint64_t warm_ms;} PianoChargeCpState;
+typedef struct {uint8_t profile, stage;} PianoChargeCpState;
 enum {PIANO_CHG_CP_NORMAL = 0, PIANO_CHG_CP_FFC, PIANO_CHG_CP_COLD, PIANO_CHG_CP_COOL, PIANO_CHG_CP_WARM};
 void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s);
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s);

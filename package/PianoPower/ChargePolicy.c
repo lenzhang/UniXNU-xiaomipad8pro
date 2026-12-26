@@ -11,11 +11,6 @@
 #define HV_5V_MAX_MV 6000        /* below: the bus is at 5 V */
 #define HV_WAIT_MS 15000u        /* after an attach, a wake or a new generation (stock waits 15 s for the authentication) */
 #define AICL_WATCH_MS 10000u
-#define AICL_STEP_MA 500u
-#define FULL_FV_STEP_MV 5u
-#define FULL_FV_STEPS 5u
-#define FULL_ITERM_MA 246u
-#define DEFAULT_ITERM_MA 100u
 #define HV_SETTLE_MS 15000u      /* the bus has this long (and three decisions) to reach 9 V */
 #define HV_SETTLE_DECISIONS 3
 #define HV_RENEG_MS 10000u       /* a source back at 5 V by itself is asked again after this, */
@@ -130,13 +125,11 @@ static uint32_t rp_cap(const PianoChargeConfig *c)
 /* cfg.hv_caps (charge/pd1): the stock 9 V rows at a validated 9 V contract, only in the strict session */
 static int hv_caps(const PianoChargeConfig *c) {return c->strict_contract && c->hv_caps;}
 static int stock_pd(const PianoChargeConfig *c) {return hv_caps(c) && c->stock_table;}
-static int normal_full(const PianoChargeConfig *c) {return piano_charge_fast_buck(c) && c->cp_full;}
-static int warm_float(const PianoChargeConfig *c) {return c->strict_contract && (c->fv_hot || c->hv_caps || normal_full(c));}
-static uint32_t attach_wait_ms(const PianoChargeConfig *c) {return piano_charge_fast_buck(c) ? 0 : HV_WAIT_MS;}
+static int warm_float(const PianoChargeConfig *c) {return c->strict_contract && (c->fv_hot || c->hv_caps);}
 static int cp_buck_owns(const PianoChargeInput *in) {return in->cp_buck_owned || in->cp_buck_icl_ma;}
 uint32_t piano_charge_icl_max(const PianoChargeConfig *c)
 {
-    if (piano_charge_fast_buck(c) || piano_charge_pd_buck(c)) return PIANO_CHG_RP_ABS_MAX;
+    if (piano_charge_pd_buck(c)) return PIANO_CHG_RP_ABS_MAX;
     return umax(umax(icl_cap(c), ramped(c) ? rp_cap(c) : 0), hv_caps(c) ? PIANO_CHG_ICL_ABS_MAX : 0);
 }
 
@@ -181,8 +174,8 @@ int piano_charge_config_transaction(PianoChargeConfig *c, unsigned on, unsigned 
 int piano_charge_pps_enabled(const PianoChargeConfig *c)
 {
     return c->writes && c->strict_contract &&
-           ((stock_pd(c) && !c->limit) || piano_charge_fast_buck(c) || (c->limit && c->stop_pct == 80 && c->resume_pct == 75)) &&
-           (c->hv == 2 || (c->hv == 1 && (c->hv_order || piano_charge_fast_buck(c))));
+           ((stock_pd(c) && !c->limit) || (c->limit && c->stop_pct == 80 && c->resume_pct == 75)) &&
+           (c->hv == 2 || (c->hv == 1 && c->hv_order));
 }
 
 /* ----------------------------------------------------------------------------------------------------------------- the tables */
@@ -402,23 +395,18 @@ int piano_charge_write_allowed(const PianoChargeConfig *c, uint32_t property, ui
     case PIANO_CHG_ENABLE: return bytes == 1 && value <= 1;
     case PIANO_CHG_FCC:
         return bytes == 4 && value >= 100 &&
-               value <= ((piano_charge_fast_buck(c) || hv_caps(c)) ? 4000u : c->strict_contract ? umin(fcc_cap(c),1500) : fcc_cap(c));
-    case PIANO_CHG_ICL: return bytes == 4 && (value >= PIANO_CHG_ICL_DEFAULT || (!value && c->strict_contract && c->cp_mca)) &&
+               value <= (hv_caps(c) ? 4000u : c->strict_contract ? umin(fcc_cap(c),1500) : fcc_cap(c));
+    case PIANO_CHG_ICL: return bytes == 4 && (value >= PIANO_CHG_ICL_DEFAULT || (!value && piano_charge_pump(c))) &&
                value <= piano_charge_icl_max(c);
-    case PIANO_CHG_ITERM:
-        return bytes == 4 && c->cp_full && c->strict_contract && c->cp_mca &&
-               (value == DEFAULT_ITERM_MA || (normal_full(c) && value == FULL_ITERM_MA));
     case PIANO_CHG_AICL_ENABLE: case PIANO_CHG_RERUN_AICL:
-        return bytes == 1 && value == 1 && (piano_charge_source_aicl(c) || piano_charge_fast_buck(c));
-    case PIANO_CHG_RESTART_AICL: return bytes == 1 && value == 1 && piano_charge_fast_buck(c);
+        return bytes == 1 && value == 1 && piano_charge_source_aicl(c);
+    case PIANO_CHG_RESTART_AICL: return bytes == 1 && value == 1 && piano_charge_pump(c);
     case PIANO_CHG_FV:
         return bytes == 4 && (value == PIANO_CHG_FV_DEFAULT ||
                               (c->full_charge && !c->strict_contract && (value == PIANO_CHG_FV_FULL || value == PIANO_CHG_FV_HOT)) ||
                               (warm_float(c) && value == PIANO_CHG_FV_HOT) ||
                               (c->stock_table && value == PIANO_CHG_FV_COLD) ||
-                              (piano_charge_pd_buck(c) && value == PIANO_CHG_FV_FULL) ||
-                              (normal_full(c) && value >= PIANO_CHG_FV_FULL - FULL_FV_STEPS * FULL_FV_STEP_MV &&
-                               value <= PIANO_CHG_FV_FULL && value % FULL_FV_STEP_MV == 0));
+                              (piano_charge_pd_buck(c) && value == PIANO_CHG_FV_FULL));
     case PIANO_CHG_PD_FIXED: return bytes == 4 && (value == 5000 || (c->hv && value == HV_MV));
     case PIANO_CHG_QC_VOLT: return bytes == 4 && (c->qc3 || (c->qc && c->strict_contract)) && (value == 5000 || value == HV_MV);
     case PIANO_CHG_PPS: {
@@ -439,7 +427,6 @@ int piano_charge_write_slot(uint32_t property)
     case PIANO_CHG_ICL: return PIANO_CHG_S_ICL;
     case PIANO_CHG_PD_FIXED: case PIANO_CHG_PPS: case PIANO_CHG_QC_VOLT: return PIANO_CHG_S_VOLT;   /* QC: charge/pd1 */
     case PIANO_CHG_FV: return PIANO_CHG_S_FV;
-    case PIANO_CHG_ITERM: return PIANO_CHG_S_ITERM;
     case PIANO_CHG_AICL_ENABLE: return PIANO_CHG_S_AICL;
     case PIANO_CHG_RERUN_AICL: case PIANO_CHG_RESTART_AICL: return PIANO_CHG_S_AICL_RUN;
     default: return -1;
@@ -486,10 +473,9 @@ static int kick_holding(const PianoChargeState *s, uint64_t now)
  * about the battery (the battery-health hysteresis, a stop of ours that may still be in force) is kept. */
 static void forget(const PianoChargeConfig *c, PianoChargeState *s, uint64_t now)
 {
-    s->icl_set = s->fcc_set = s->fv_set = s->iterm_set = 0;
-    s->aicl_enabled = s->aicl_polls = s->restart_aicl = s->recharge_done = s->cv_steps = 0;
-    s->aicl_ran_ma = s->cv_fcc = 0;
-    s->cv_gauge_ms = 0;
+    s->icl_set = s->fcc_set = s->fv_set = 0;
+    s->aicl_enabled = s->restart_aicl = 0;
+    s->aicl_ran_ma = 0;
     s->enable_set = UNKNOWN_ENABLE;
     s->volt_set_prop = s->volt_set_value = s->volt_want_prop = s->volt_want_value = 0;
     s->touched = s->pending = 0;
@@ -503,7 +489,7 @@ static void forget(const PianoChargeConfig *c, PianoChargeState *s, uint64_t now
     /* Keep the retained thermal steps through charger relink. Cooling needs a new dwell. */
     s->hv_cool_since_ms = 0;
     s->hv_renegs = s->hv_checks = 0;
-    const uint32_t wait = piano_charge_pd_buck(c) ? 0 : attach_wait_ms(c);
+    const uint32_t wait = piano_charge_pd_buck(c) ? 0 : HV_WAIT_MS;
     if (s->hv_retry_ms < now + wait) s->hv_retry_ms = now + wait;
     s->attached = 0;
     s->type = -1;
@@ -554,7 +540,6 @@ void piano_charge_ack(PianoChargeState *s, uint32_t property, uint32_t value, in
         if (s->aicl_floor && value > s->aicl_floor)
             s->aicl_watch_ms = s->pending_ms[slot];
         break;
-    case PIANO_CHG_S_ITERM: s->iterm_set = value; break;
     case PIANO_CHG_S_AICL: s->aicl_enabled = 1; break;
     case PIANO_CHG_S_AICL_RUN:
         if (property == PIANO_CHG_RESTART_AICL) s->restart_aicl = 0;
@@ -867,7 +852,7 @@ const char *piano_charge_ladder_name(int stage)
 static uint32_t contract_5v_budget(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s,
                                    uint8_t fallback)
 {
-    if (!c->strict_contract || !hv_settled_5v(c, s, fallback) || (!ramped(c) && !piano_charge_fast_buck(c)) || !strict_contract(in) ||
+    if (!c->strict_contract || !hv_settled_5v(c, s, fallback) || !ramped(c) || !strict_contract(in) ||
         !(in->valid & PIANO_CHG_IN_SOURCE) || !(in->contract_protocol == 1 || in->contract_protocol == 2) ||
         in->contract_mv < 4500 || in->contract_mv >= HV_5V_MAX_MV ||
         !(in->valid & PIANO_CHG_IN_BUS) || in->bus_mv < ONLINE_MV || in->bus_mv >= HV_5V_MAX_MV ||
@@ -877,7 +862,7 @@ static uint32_t contract_5v_budget(const PianoChargeConfig *c, const PianoCharge
     if (in->contract_protocol == 1 && in->contract_mv != 5000) return 0;
     if (in->contract_protocol == 2 && !piano_charge_listed_object(in, 1, in->contract_mv, in->contract_ma)) return 0;
     const uint32_t v5 = vsafe5v_ma(in);
-    return umin(umin(in->contract_ma, v5 ? v5 : in->contract_ma), piano_charge_fast_buck(c) ? PIANO_CHG_RP_ABS_MAX : rp_cap(c));
+    return umin(umin(in->contract_ma, v5 ? v5 : in->contract_ma), rp_cap(c));
 }
 
 static uint32_t icl_row_5v(const PianoChargeConfig *c, const PianoChargeInput *in, int cls)
@@ -920,8 +905,7 @@ static uint32_t icl_at_5v(const PianoChargeConfig *c, const PianoChargeInput *in
         if (target > row) {p->icl_why = PIANO_CHG_ICL_CONTRACT_5V; return target;}
     }
     if (!with_rp || !c->rp || s->rp_distrust || !(in->valid & PIANO_CHG_IN_TYPEC) || !in->typec_source) return row;
-    const uint32_t cap = piano_charge_fast_buck(c) && !piano_charge_source_aicl(c) ? PIANO_CHG_RP_ABS_MAX : rp_cap(c);
-    uint32_t rp = piano_charge_icl_rp(cls, row, in->rp_ma, cap);
+    uint32_t rp = piano_charge_icl_rp(cls, row, in->rp_ma, rp_cap(c));
     if (rp <= row) return row;
     if (!conn_allows_rp(in, s)) {
         if (!s->rp_noted) {s->rp_noted = 1; p->events |= PIANO_CHG_EV_RP_WITHHELD;}
@@ -1268,21 +1252,12 @@ static void buck_request_failed(const PianoChargeConfig *c, const PianoChargeInp
     strict_fallback(in, s, p, reason);
 }
 
-static uint32_t full_fv(const PianoChargeState *s)
-{
-    return PIANO_CHG_FV_FULL - s->cv_steps * FULL_FV_STEP_MV;
-}
-
 static int hv_float_matches(const PianoChargeConfig *c, const PianoChargeState *s, const PianoChargeInput *in)
 {
     if (!(in->valid & PIANO_CHG_IN_FV)) return 0;
-    if (!normal_full(c))
-        return in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_DEFAULT) ||
-               (piano_charge_pd_buck(c) && !s->hv_qc && s->hv == PIANO_CHG_HV_ON &&
-                in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL));
-    return in->fv_raw == piano_charge_fv_raw(full_fv(s)) ||
-           (s->fv_set >= PIANO_CHG_FV_FULL - FULL_FV_STEPS * FULL_FV_STEP_MV &&
-            s->fv_set <= PIANO_CHG_FV_FULL && in->fv_raw == piano_charge_fv_raw(s->fv_set));
+    return in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_DEFAULT) ||
+           (piano_charge_pd_buck(c) && !s->hv_qc && s->hv == PIANO_CHG_HV_ON &&
+            in->fv_raw == piano_charge_fv_raw(PIANO_CHG_FV_FULL));
 }
 
 /* Bounded buck session. A voltage transition is only planned after the reduced currents are ACKed and ICL is read back;
@@ -1333,7 +1308,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     if (s->contract_mode != c->hv) {
         if (volt_raised(s) || at9 || s->contract_mode_change) s->contract_mode_change = 1;
         s->contract_mode = c->hv;
-        s->hv_retry_ms = now + (pd_buck ? 0 : attach_wait_ms(c));
+        s->hv_retry_ms = now + (pd_buck ? 0 : HV_WAIT_MS);
         if (s->hv == PIANO_CHG_HV_BLOCKED) s->hv = PIANO_CHG_HV_OFF;
     }
     if (s->contract_mode_change) {
@@ -1346,7 +1321,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
             !(s->pending & (1u << PIANO_CHG_S_VOLT)) && strict_barrier(in, s)) {
             s->contract_mode_change = s->contract_transition = 0;
             s->hv = PIANO_CHG_HV_OFF;
-            s->hv_retry_ms = now + (pd_buck ? 0 : attach_wait_ms(c));
+            s->hv_retry_ms = now + (pd_buck ? 0 : HV_WAIT_MS);
         }
         return 0;
     }
@@ -1441,11 +1416,11 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     const uint32_t max_pps = stock_pd(c) ? umin(pps_cap, PIANO_CHG_ICL_ABS_MAX) : pps_cap;
     const uint32_t apdo9 = source && !s->pps_buck_refused && piano_charge_pps_enabled(c) ?
                            umin(in->pps9_ma, max_pps) / 50 * 50 : 0;
-    if (c->hv_order || piano_charge_fast_buck(c)) {
+    if (c->hv_order) {
         /* the Ubuntu port's order: the mode's own object, else the other one this source offers at 9 V; an object once asked
          * for stays the one judged (a change of offer ends it below, as the budget goes to 0) */
         if (s->hv == PIANO_CHG_HV_ASKED || s->hv == PIANO_CHG_HV_ON) pps = s->hv_pps;
-        else if (pps && (apdo9 < HV_PPS_MIN_MA || (piano_charge_fast_buck(c) && !stock_pd(c))) && fixed9 >= HV_FIXED_MIN_MA) pps = 0;
+        else if (pps && apdo9 < HV_PPS_MIN_MA && fixed9 >= HV_FIXED_MIN_MA) pps = 0;
         else if (!pps && fixed9 < HV_FIXED_MIN_MA && apdo9 >= HV_PPS_MIN_MA) pps = 1;
     }
     const uint32_t budget = pps ? apdo9 : fixed9;
@@ -1502,7 +1477,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         strict_fallback(in, s, p, PIANO_CHG_FALLBACK_TIMEOUT);
         return 0;
     }
-    if ((!pd_buck && now < s->attach_ms + attach_wait_ms(c)) || now < s->hv_retry_ms) return 0;
+    if ((!pd_buck && now < s->attach_ms + HV_WAIT_MS) || now < s->hv_retry_ms) return 0;
     /* An armed pump may take the 5 V session first. Pending MiPPS alone does not reserve it. */
     if (in->cp_first) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
     unsigned object = pps ? in->pps9_object : in->fixed9_object;
@@ -1693,7 +1668,7 @@ static uint32_t strict_qc(const PianoChargeConfig *c, const PianoChargeInput *in
     const int wanted = charge_ok && c->hv && c->writes;
     const uint8_t why = !charge_ok ? PIANO_CHG_FALLBACK_HEALTH : !c->hv || !c->writes ? PIANO_CHG_FALLBACK_MODE :
                         !qc || !nonpd ? PIANO_CHG_FALLBACK_SOURCE : PIANO_CHG_FALLBACK_SAFETY;
-    if (s->contract_mode != c->hv) {s->contract_mode = c->hv; if (s->hv == PIANO_CHG_HV_OFF) s->hv_retry_ms = now + attach_wait_ms(c);}
+    if (s->contract_mode != c->hv) {s->contract_mode = c->hv; if (s->hv == PIANO_CHG_HV_OFF) s->hv_retry_ms = now + HV_WAIT_MS;}
     if (s->hv == PIANO_CHG_HV_ON || s->hv == PIANO_CHG_HV_ASKED) {
         if (wanted && healthy && qc && nonpd) {
             if (at9 && !(s->pending & (1u << PIANO_CHG_S_VOLT)) && s->volt_set_prop == PIANO_CHG_QC_VOLT &&
@@ -1737,7 +1712,7 @@ static uint32_t strict_qc(const PianoChargeConfig *c, const PianoChargeInput *in
         if (s->hv == PIANO_CHG_HV_BLOCKED) s->hv = PIANO_CHG_HV_OFF;
     }
     if (!(wanted && healthy && qc && nonpd)) {p->fallback = why; return 0;}
-    if (s->hv == PIANO_CHG_HV_BLOCKED || !at5 || now < s->attach_ms + attach_wait_ms(c) || now < s->hv_retry_ms) return 0;
+    if (s->hv == PIANO_CHG_HV_BLOCKED || !at5 || now < s->attach_ms + HV_WAIT_MS || now < s->hv_retry_ms) return 0;
     s->contract_transition = 1;
     s->transition_ma = 500;
     if (!strict_barrier(in, s)) {p->fallback = PIANO_CHG_FALLBACK_READBACK; return 0;}
@@ -1902,19 +1877,7 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
                     uint64_t now, const Temps *t)
 {
     uint32_t target = 0;
-    const int full = normal_full(c) && s->attached && !s->sleeping && in->sleep == PIANO_CHG_AWAKE &&
-                     gauge_fresh(in, now) && t->valid && !s->term_hot;
-    if (c->cp_full && c->cp_mca) {
-        const uint32_t iterm = full ? FULL_ITERM_MA : DEFAULT_ITERM_MA;
-        if ((normal_full(c) || s->iterm_set) && s->iterm_set != iterm)
-            plan_write(c, s, p, now, PIANO_CHG_S_ITERM, PIANO_CHG_ITERM, iterm, 4);
-        if (full) target = full_fv(s);
-        else if (s->fv_set > PIANO_CHG_FV_DEFAULT ||
-                 ((in->valid & PIANO_CHG_IN_FV) && in->fv_raw > piano_charge_fv_raw(PIANO_CHG_FV_DEFAULT)))
-            target = PIANO_CHG_FV_DEFAULT;
-    }
     /* In the PD buck profile the PMIC regulates CV at the safe normal float.
-     * Keep the existing optional software CV/termination profile when enabled.
      * 2026-12-07 (pad2 stopped at 94 % on a 15 W USB source): the same stock float on a USB 5 V session, the one on its
      * class row or the Type-C current (path "USB 5 V", fallback NO_CONTRACT). xiaomi_mca.c's target is 4480 mV on every 5 V
      * source class; with the firmware's 4400 the gauges stay short of Full (4371 mV rest) and the restart's 30 mV margin is
@@ -1936,8 +1899,7 @@ static void plan_fv(const PianoChargeConfig *c, const PianoChargeInput *in, Pian
     /* The rule read term by term in its own order: the first false one is plan.fv_why (the buck-fast line's fv_why), so the
      * next read names the term without a per-term field. The last else is the rule holding: every term above it is true. */
     uint8_t fv_why = PIANO_CHG_FV_WHY_NONE;
-    if (normal_full(c)) fv_why = PIANO_CHG_FV_WHY_NORMAL_FULL;
-    else if (!piano_charge_pd_buck(c)) fv_why = PIANO_CHG_FV_WHY_NO_PD_BUCK;
+    if (!piano_charge_pd_buck(c)) fv_why = PIANO_CHG_FV_WHY_NO_PD_BUCK;
     else if (!p->charge) fv_why = PIANO_CHG_FV_WHY_NO_CHARGE;
     else if (!pd_9v && !usb_5v)
         fv_why = usb_5v_source && p->icl_why != PIANO_CHG_ICL_9V ? PIANO_CHG_FV_WHY_ICL_WHY : PIANO_CHG_FV_WHY_NOT_5V_OR_9V;
@@ -2203,15 +2165,12 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     ramp_restart(s);
     kick_reset(s, 1);   /* a stop of a restart in force is lifted below with any stop of ours */
     s->attached = s->stale_withdraw = 0;
-    s->aicl_polls = s->aicl_collapsed = s->aicl_enabled = s->restart_aicl = s->recharge_done = 0;
+    s->aicl_collapsed = s->aicl_enabled = s->restart_aicl = 0;
     s->aicl_floor = s->aicl_ran_ma = 0;
     s->hv_aicl_deadline_ms = s->aicl_watch_ms = 0;
-    s->cv_steps = 0;
-    s->cv_fcc = 0;
-    s->cv_gauge_ms = 0;
     s->hv_ma = 0;
     s->pd_5v_high = 0;
-    if ((c->cp_full && c->cp_mca) || warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
+    if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
         const Temps invalid = {0, 0, 0};
         plan_fv(c, in, s, p, now, &invalid);
     }
@@ -2295,7 +2254,7 @@ static void handover(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
         p->fcc_ma = fcc;
         p->bus_mv = 5000;
     }
-    if ((c->cp_full && c->cp_mca) || warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
+    if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
         const Temps invalid = {0, 0, 0};
         plan_fv(c, in, s, p, now, &invalid);
     }
@@ -2393,80 +2352,6 @@ static void kick(const PianoChargeConfig *c, const PianoChargeInput *in, PianoCh
 out:
     p->kick_stage = s->kick_stage;
     p->kick_count = s->kick_count;
-}
-
-/* Only fresh, independently qualified 5 V sources may climb above their BC1.2 row. */
-static uint32_t aicl_probe(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s,
-                           PianoChargePlan *p, const Temps *t, uint64_t now, int charge_ok, uint32_t icl)
-{
-    const int dcp = in->type == PIANO_CHG_T_DCP || in->type == PIANO_CHG_T_OCP;
-    const int unknown = in->type == PIANO_CHG_T_UNKNOWN;
-    if (!piano_charge_fast_buck(c) || !(in->valid & PIANO_CHG_IN_TYPE) ||
-        !(dcp || unknown || in->type == PIANO_CHG_T_FLOAT) ||
-        p->icl_why != PIANO_CHG_ICL_ROW || !charge_ok || cp_buck_owns(in) || s->contract_transition ||
-        in->contract_notify_pending || (in->valid & (PIANO_CHG_IN_CONTRACT | PIANO_CHG_IN_PD_UNMAPPED)) ||
-        (in->safety & PIANO_CHG_SAFE_ALL) != PIANO_CHG_SAFE_ALL || !conn_allows_rp(in, s) ||
-        s->chgr_hot || !gauge_fresh(in, now) || !t->valid || t->cool < 15 || t->warm >= FCC_DERATE_FROM ||
-        in->bus_mv < 4500 || in->bus_mv >= HV_5V_MAX_MV ||
-        !((in->valid & PIANO_CHG_IN_NONPD) || ((in->valid & PIANO_CHG_IN_TYPEC) && in->typec_source)))
-        return icl;
-    const uint32_t floor = dcp ? 1500u : 1000u;
-    s->aicl_floor = floor;
-    if (s->aicl_collapsed) return floor;
-    if (s->aicl_polls < 4) s->aicl_polls++;
-    if (!(in->valid & PIANO_CHG_IN_HW_AICL) || in->hw_aicl != 1) {
-        if (!s->aicl_enabled) plan_write(c, s, p, now, PIANO_CHG_S_AICL, PIANO_CHG_AICL_ENABLE, 1, 1);
-        return floor;
-    }
-    s->aicl_enabled = 1;
-    if (s->icl_set < floor) return floor;
-    if (s->icl_set > PIANO_CHG_RP_ABS_MAX) return floor;
-    const uint32_t step = s->icl_set;
-    if ((s->pending & (1u << PIANO_CHG_S_ICL)) || !(in->valid & PIANO_CHG_IN_ICL) ||
-        in->icl_ma < (int32_t)step - ICL_SLACK_MA || in->icl_ma > (int32_t)step + ICL_SLACK_MA) return step;
-    if (s->aicl_ran_ma != step) {
-        plan_write(c, s, p, now, PIANO_CHG_S_AICL_RUN, PIANO_CHG_RERUN_AICL, 1, 1);
-        return step;
-    }
-    if (unknown && s->aicl_polls <= 3) return floor;
-    return in->bus_mv >= RAMP_UP_MV ? umin(step + AICL_STEP_MA, PIANO_CHG_RP_ABS_MAX) : step;
-}
-
-static void buck_cv(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, const Temps *t,
-                    uint64_t now, int charge_ok)
-{
-    if (!normal_full(c) || !charge_ok || cp_buck_owns(in) || s->term_hot ||
-        !(in->safety & PIANO_CHG_SAFE_CP_OFF) || !gauge_fresh(in, now) || !t->valid ||
-        in->vbat_max_mv < (int32_t)PIANO_CHG_FV_FULL - 20) {
-        s->cv_steps = 0;
-        s->cv_fcc = 0;
-        s->cv_gauge_ms = 0;
-        return;
-    }
-    const uint64_t sample = in->gauge_ms ? in->gauge_ms : now;
-    if ((s->cv_gauge_ms && sample < s->cv_gauge_ms + 2000) ||
-        (s->pending & ((1u << PIANO_CHG_S_FV) | (1u << PIANO_CHG_S_FCC)))) return;
-    s->cv_gauge_ms = sample;
-    if (in->vbat_max_mv >= (int32_t)PIANO_CHG_FV_FULL - 3 && s->cv_steps < FULL_FV_STEPS) s->cv_steps++;
-    if (in->vbat_max_mv >= (int32_t)PIANO_CHG_FV_FULL - 7 && in->ibat_ma > (int32_t)FULL_ITERM_MA + 50 &&
-        s->fcc_set > PIANO_CHG_FCC_DEFAULT) {
-        const uint32_t measured = (uint32_t)in->ibat_ma / 50 * 50;
-        s->cv_fcc = umax(PIANO_CHG_FCC_DEFAULT, umin(measured, s->fcc_set - 50));
-    }
-}
-
-static int recharge_status(const PianoChargeConfig *c, const PianoChargeInput *in, const PianoChargeState *s,
-                           const Temps *t, uint64_t now, int charge_ok)
-{
-    if (!normal_full(c) || !charge_ok || cp_buck_owns(in) || s->term_hot || s->conn_hot || s->chgr_hot ||
-        !gauge_fresh(in, now) || !t->valid || t->cool < 15 || t->warm >= PIANO_CPS_TBAT_EXIT_MAX ||
-        (in->safety & PIANO_CHG_SAFE_ALL) != PIANO_CHG_SAFE_ALL ||
-        !(in->valid & PIANO_CHG_IN_ENABLE) || in->enable != 1 ||
-        !(in->valid & PIANO_CHG_IN_STATUS)) return 0;
-    if (in->chgr_status == 5)
-        return (in->valid & PIANO_CHG_IN_RAW_SOC) && in->raw_soc_bp <= 9700 &&
-               in->vbat_max_mv < (int32_t)PIANO_CHG_FV_FULL ? 5 : 0;
-    return in->chgr_status == 6 || in->chgr_status == 7 ? in->chgr_status : 0;
 }
 
 static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p)
@@ -2617,7 +2502,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
             if (strict_voltage_ready(c, in, s)) plan_volt(c, s, p, now);
             p->fallback = PIANO_CHG_FALLBACK_READBACK; p->transition = 1;
         }
-        if ((c->cp_full && c->cp_mca) || warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
+        if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV))) {
             const Temps invalid = {0, 0, 0};
             plan_fv(c, in, s, p, now, &invalid);
         }
@@ -2625,9 +2510,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     }
     if (in->bus_mv < ONLINE_MV && c->strict_contract &&
         (rp_present || strict_contract(in) || (s->attached && !(in->valid & PIANO_CHG_IN_TYPEC)) ||
-         ((piano_charge_fast_buck(c) || piano_charge_source_aicl(c)) && (in->valid & PIANO_CHG_IN_NONPD)))) {
+         (piano_charge_source_aicl(c) && (in->valid & PIANO_CHG_IN_NONPD)))) {
         if (s->pd_hv_sag) s->hv = PIANO_CHG_HV_BLOCKED;
-        if ((piano_charge_fast_buck(c) || piano_charge_source_aicl(c)) &&
+        if (piano_charge_source_aicl(c) &&
             s->aicl_watch_ms && now - s->aicl_watch_ms <= AICL_WATCH_MS)
             s->aicl_collapsed = 1;
         if (piano_charge_source_aicl(c) && !strict_contract(in) && !volt_raised(s) && (s->aicl_floor || s->ramp_fine)) {
@@ -2675,7 +2560,6 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
                 if (s->hv_retry_ms < now + HV_RENEG_MS) s->hv_retry_ms = now + HV_RENEG_MS;
             }
             s->type = in->type;
-            s->aicl_polls = 0;
             s->aicl_ran_ma = s->aicl_floor = 0;
             reset_tries(s);
             s->fcc_full = 0;
@@ -2732,14 +2616,10 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         return;
     }
     p->charge = (uint8_t)charge_ok;
-    if ((in->valid & PIANO_CHG_IN_STATUS) && (in->chgr_status < 5 || in->chgr_status > 7)) s->recharge_done = 0;
-    const int recharge = s->recharge_done ? 0 : recharge_status(c, in, s, &t, now, charge_ok);
-    const int hv_allowed = charge_ok && recharge < 6 &&
-                           (!normal_full(c) || s->kick_stage != PIANO_CHG_KICK_STOPPING);
     const uint32_t hv_ma = !c->strict_contract ? hv_step(c, in, s, p, now, cls, charge_ok) :
-                           qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, hv_allowed) :
-                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, hv_allowed) :
-                                              strict_hv(c, in, s, p, &t, now, hv_allowed);
+                           qc_session(c, s) ? strict_qc(c, in, s, p, &t, now, charge_ok) :
+                           list_session(c, in, s) ? strict_list(c, in, s, p, &t, now, charge_ok) :
+                                              strict_hv(c, in, s, p, &t, now, charge_ok);
     const int hv_on = s->hv == PIANO_CHG_HV_ON && hv_ma;
     const int pd_hv = hv_on && pd_buck && !s->hv_qc;
     const int source_5v = !hv_on && source_aicl_5v(c, in, cls);
@@ -2759,11 +2639,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         p->rp_ma = 0;
     } else {
         icl = icl_at_5v(c, in, s, p, cls, 1);
-        if (source_5v) {
-            icl = source_icl(c, in, s, p, &t, now, icl);
-        } else if (!piano_charge_source_aicl(c)) {
-            icl = aicl_probe(c, in, s, p, &t, now, charge_ok, icl);
-        }
+        if (source_5v) icl = source_icl(c, in, s, p, &t, now, icl);
         if (!source_5v && pd_buck && p->icl_why == PIANO_CHG_ICL_CONTRACT_5V) {
             /* A validated PD contract already qualifies the source current. Keep the low-bus fallback,
              * and use the row for the rest of the attach if a live 5 V source sags. */
@@ -2857,37 +2733,27 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     uint32_t full = piano_charge_fcc_full(cls, hv_on);
     if (!hv_on && ramped(c) && p->icl_why == PIANO_CHG_ICL_RP) full = umax(full, piano_charge_fcc_full(PIANO_CHG_C_DCP, 0));
     /* ICL/AICL limits source draw. The PMIC allocates the remaining power after system load to battery CC/CV. */
-    const int high_speed = piano_charge_fast_buck(c);
     const int fast = hv_on && hv_caps(c);
     const uint32_t pd_fcc = stock_pd(c) ? umin(PIANO_CHG_FCC_HV_MAX, 2 * umax(icl, row_icl)) :
-                            (c->source_max || high_speed) ? 4000u : umin(4000u, 2 * icl);
+                            c->source_max ? 4000u : umin(4000u, 2 * icl);
     if (fast && s->hv_qc) full = piano_charge_qc_fcc_9v(s->type);
     if (pd_hv) full = pd_fcc;
-    const int fast5 = high_speed && !hv_on && !s->contract_transition && charge_ok &&
-                      in->bus_mv >= 4500 && in->bus_mv < HV_5V_MAX_MV && conn_allows_rp(in, s) &&
-                      t.valid && t.cool >= 15 && t.warm < FCC_DERATE_FROM &&
-                      (in->safety & PIANO_CHG_SAFE_ALL) == PIANO_CHG_SAFE_ALL;
     const int battery_5v = c->source_max && !hv_on &&
         ((cls >= PIANO_CHG_C_SDP && cls <= PIANO_CHG_C_TYPEC && in->bus_mv < HV_5V_MAX_MV) ||
          (is_pd(cls) && strict_contract(in)));
-    const int native_5v_fcc = high_speed || (stock_pd(c) && (!c->limit || is_pd(cls)));
+    const int native_5v_fcc = stock_pd(c) && (!c->limit || is_pd(cls));
     if (stock_pd(c) && !hv_on && is_pd(cls) && strict_contract(in)) {
         full = icl;
     } else if (battery_5v) {
         full = native_5v_fcc ? PIANO_CHG_RP_ABS_MAX : fcc_cap(c);
         if (t.valid && t.cool < FCC_TBAT_MIN) full = fcc_rows(c, full, 1, t.cool);
-    } else if (fast5 && (p->icl_why == PIANO_CHG_ICL_RP || (!pd_buck && p->icl_why == PIANO_CHG_ICL_CONTRACT_5V) ||
-                        (s->aicl_floor && (in->type == PIANO_CHG_T_DCP || in->type == PIANO_CHG_T_FLOAT ||
-                                          in->type == PIANO_CHG_T_OCP || in->type == PIANO_CHG_T_UNKNOWN)))) {
-        full = umin(icl, PIANO_CHG_RP_ABS_MAX);
     }
     const uint32_t ceiling = pd_hv ? pd_fcc :
                              fast && s->hv_qc ? PIANO_CHG_FCC_HV_MAX :
-                             (battery_5v && native_5v_fcc) || fast5 ?
-                                PIANO_CHG_RP_ABS_MAX : fcc_cap(c);
+                             battery_5v && native_5v_fcc ? PIANO_CHG_RP_ABS_MAX : fcc_cap(c);
     full = umin(full, ceiling);
     if (c->strict_contract) {
-        full = umin(full ? full : PIANO_CHG_FCC_DEFAULT, fast || fast5 || battery_5v ? ceiling : PIANO_CHG_FCC_CAP);
+        full = umin(full ? full : PIANO_CHG_FCC_DEFAULT, fast || battery_5v ? ceiling : PIANO_CHG_FCC_CAP);
         if (s->contract_transition || !gauge_fresh(in, now) || !t.valid ||
             (in->safety & LIVE_INPUT_SAFETY) != LIVE_INPUT_SAFETY ||
             (source_5v && (s->conn_hot || s->chgr_hot)) ||
@@ -2897,10 +2763,9 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     }
     if (in->cp_buck_owned) {
         const uint32_t safe = PIANO_CHG_SAFE_BOARD | PIANO_CHG_SAFE_LPD_DRY | PIANO_CHG_SAFE_DTPT;
-        const int share = high_speed && charge_ok && (in->safety & safe) == safe &&
+        const int share = piano_charge_pump(c) && charge_ok && (in->safety & safe) == safe &&
                           gauge_fresh(in, now) && t.valid &&
-                          t.cool >= (c->cp_parity ? PIANO_CPS_PARITY_TBAT_START_MIN : 15) &&
-                          t.warm < (c->cp_parity ? 55 : PIANO_CPS_TBAT_EXIT_MAX) &&
+                          t.cool >= PIANO_CPS_TBAT_MIN && t.warm < PIANO_CPS_TBAT_MAX &&
                           conn_allows_rp(in, s) && !s->chgr_hot;
         icl = share ? in->cp_buck_icl_ma : 0;
         full = share ? in->cp_buck_fcc_ma : PIANO_CHG_FCC_DEFAULT;
@@ -2910,8 +2775,6 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     }
     if (pd_buck && p->icl_why == PIANO_CHG_ICL_CONTRACT_5V && icl > RAMP_BC12_MA && !cp_buck_owns(in))
         s->pd_5v_high = 1;
-    buck_cv(c, in, s, &t, now, charge_ok);
-    if (s->cv_fcc) full = umin(full, s->cv_fcc);
     const uint32_t fcc = fcc_target(c, s, full, &t, is_pd(cls), now);
     p->icl_ma = icl;
     p->fcc_ma = fcc;
@@ -2944,28 +2807,11 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     } else if ((in->valid & PIANO_CHG_IN_AICL) && in->aicl_ma >= (int32_t)PIANO_CHG_ICL_DEFAULT && (uint32_t)in->aicl_ma < held) {
         held = (uint32_t)in->aicl_ma;
     }
-    if (high_speed && s->restart_aicl && !cp_buck_owns(in) && !s->contract_transition && charge_ok &&
+    if (piano_charge_pump(c) && s->restart_aicl && !cp_buck_owns(in) && !s->contract_transition && charge_ok &&
         icl >= PIANO_CHG_ICL_DEFAULT && s->icl_set == icl && s->fcc_set == fcc &&
         !(s->pending & ((1u << PIANO_CHG_S_ICL) | (1u << PIANO_CHG_S_FCC))))
         plan_write(c, s, p, now, PIANO_CHG_S_AICL_RUN, PIANO_CHG_RESTART_AICL, 1, 1);
-    if (!cp_buck_owns(in)) {
-        if (recharge == 5 && !s->disabled && s->iterm_set == FULL_ITERM_MA && hv_float_matches(c, s, in) &&
-            !(s->pending & (1u << PIANO_CHG_S_ENABLE))) {
-            const uint8_t before = p->writes;
-            plan_write(c, s, p, now, PIANO_CHG_S_ENABLE, PIANO_CHG_ENABLE, 1, 1);
-            if (p->writes != before) s->recharge_done = 1;
-        } else if (recharge >= 6 && in->bus_mv < HV_5V_MAX_MV && !s->contract_transition && !s->disabled &&
-                   s->kick_stage == PIANO_CHG_KICK_IDLE && !(s->pending & (1u << PIANO_CHG_S_ENABLE))) {
-            const uint8_t before = p->writes;
-            plan_write(c, s, p, now, PIANO_CHG_S_ENABLE, PIANO_CHG_ENABLE, 0, 1);
-            if (p->writes != before) {
-                s->recharge_done = 1;
-                s->kick_stage = PIANO_CHG_KICK_STOPPING;
-                s->kick_ms = now;
-            }
-        }
-        if (!recharge || s->kick_stage != PIANO_CHG_KICK_IDLE) kick(c, in, s, p, now, &t, charge_ok, held);
-    }
+    if (!cp_buck_owns(in)) kick(c, in, s, p, now, &t, charge_ok, held);
     plan_fv(c, in, s, p, now, &t);
     /* the stop's read-back: 0x2003 reads 0 and yet the packs take current a minute later */
     if (!charge_ok && !s->stop_noted && s->enable_set == 0 && (in->valid & PIANO_CHG_IN_ENABLE) && !in->enable &&
@@ -2995,7 +2841,7 @@ static uint8_t ladder_stage(const PianoChargeConfig *c, const PianoChargeInput *
     if (!contract5) return PIANO_CHG_LAD_5V;
     if ((in->valid & PIANO_CHG_IN_VERIFY) && in->verify) return PIANO_CHG_LAD_MIPPS;
     if ((c->mipps_required && !(in->valid & (PIANO_CHG_IN_PD_AUTH | PIANO_CHG_IN_PD_STANDARD))) ||
-        in->now_ms < s->attach_ms + attach_wait_ms(c)) return PIANO_CHG_LAD_5V_CONTRACT;
+        in->now_ms < s->attach_ms + HV_WAIT_MS) return PIANO_CHG_LAD_5V_CONTRACT;
     return PIANO_CHG_LAD_5V_READY;
 }
 
@@ -3026,7 +2872,7 @@ const char *piano_charge_path_name(int path)
 
 const char *piano_charge_fv_why_name(int why)
 {
-    static const char *const names[] = {"NONE", "FULL", "NORMAL_FULL", "NO_PD_BUCK", "NO_CHARGE", "NOT_5V_OR_9V", "ICL_WHY",
+    static const char *const names[] = {"NONE", "FULL", "NO_PD_BUCK", "NO_CHARGE", "NOT_5V_OR_9V", "ICL_WHY",
                                         "CONTRACT_TRANSITION", "HV_QC", "CP_OWNS", "SLEEPING", "GAUGE_STALE", "TEMP_INVALID",
                                         "TERM_HOT", "SKIN_HOT", "FULL_PATH", "WARM_FLOAT", "COLD_FLOAT"};
     _Static_assert(sizeof names / sizeof *names == PIANO_CHG_FV_WHY_COUNT, "one buck-fast fv_why name per PIANO_CHG_FV_WHY_*");
@@ -3077,7 +2923,7 @@ void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *i
         if (s->icl_set > p->icl_ma || ((in->valid & PIANO_CHG_IN_ICL) && in->icl_ma > (int32_t)p->icl_ma))
             plan_icl(c, in, s, p, now, p->icl_ma);
     }
-    if ((c->cp_full && c->cp_mca) || warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV)))
+    if (warm_float(c) || (s->touched & (1u << PIANO_CHG_S_FV)))
         plan_fv(c, in, s, p, now, &t);
     p->sleep_ready = p->writes == 0 && s->pending == 0 && !s->handover_fault;
     if (c->strict_contract && p->sleep_ready && s->attached)
@@ -3088,22 +2934,8 @@ void piano_charge_shutdown(const PianoChargeConfig *c, const PianoChargeInput *i
 }
 
 /* --------------------------------------------------------------------------------------------------- the direct-charging curve */
-#define CP_VBAT_MIN_MV 3450
-#define CP_VBAT_NORMAL_MV 4473     /* the normal table's last step (with the float option on) */
-#define CP_VBAT_DEFAULT_MV 4387    /* the firmware's 4400 mV float less 13 mV of hysteresis (float option off) */
-#define CP_VBAT_FFC_MV 4540
-#define CP_VBAT_HYS_MV 13
 #define CP_CELL_OCP_MA 7000
-#define CP_TBAT_MIN 15
 #define CP_TBAT_FULL 18
-#define CP_TBAT_WARM 40
-#define CP_TBAT_EXIT 45
-#define CP_TBAT_HYS 2
-#define CP_HOLD_MS 30000u
-#define CP_RAMP_MS 15000u
-#define CP_RAMP_MA 500u
-#define CP_REDUCED_MA 4500u
-#define CP_IBAT_MAX_MA 12000u      /* the 2:1 stage's battery side */
 #define CP_SOURCE_MAX_MA 6000u
 #define CP_POWER_MW 67000u
 #define CP_FFC_SOC 95
@@ -3114,66 +2946,36 @@ static const struct CpStep kCpFfc[] = {{4144, 12400, 10650}, {4300, 10650, 9040}
 
 void piano_charge_cp_select_profile(const PianoChargeCpInput *in, PianoChargeCpState *s)
 {
-    uint8_t profile = in->full_charge && in->soc_valid && in->soc_max_pct < CP_FFC_SOC && in->t_cool_c >= CP_TBAT_FULL &&
-                      in->t_warm_c < 48 ? PIANO_CHG_CP_FFC : PIANO_CHG_CP_NORMAL;
-    if (in->parity) {
-        if (in->t_warm_c >= 48 || (s->profile == PIANO_CHG_CP_WARM && in->t_warm_c >= 46))
-            profile = PIANO_CHG_CP_WARM;
-        else if (in->t_cool_c < 13) profile = PIANO_CHG_CP_COLD;
-        else if (in->t_cool_c < 18) profile = PIANO_CHG_CP_COOL;
-    }
+    uint8_t profile = in->soc_valid && in->soc_max_pct < CP_FFC_SOC ? PIANO_CHG_CP_FFC : PIANO_CHG_CP_NORMAL;
+    if (in->t_warm_c >= 48 || (s->profile == PIANO_CHG_CP_WARM && in->t_warm_c >= 46)) profile = PIANO_CHG_CP_WARM;
+    else if (in->t_cool_c < 13) profile = PIANO_CHG_CP_COLD;
+    else if (in->t_cool_c < CP_TBAT_FULL) profile = PIANO_CHG_CP_COOL;
     if (profile != s->profile) {s->profile = profile; s->stage = 0;}
 }
 
 uint32_t piano_charge_cp_ibat_ma(const PianoChargeCpInput *in, PianoChargeCpState *s)
 {
-    if (!in->verified || !in->t_valid) return 0;
+    if (!in->t_valid) return 0;
     piano_charge_cp_select_profile(in, s);
     const uint8_t profile = s->profile;
-    const int32_t vbat_max = profile == PIANO_CHG_CP_FFC ? CP_VBAT_FFC_MV : in->full_charge ? CP_VBAT_NORMAL_MV : CP_VBAT_DEFAULT_MV;
     const int32_t cell = in->cell_ma_max < 0 ? -in->cell_ma_max : in->cell_ma_max;
-    /* cfg.cp_parity: the stock windows (xiaomi_mca.c: enter at a cell zone >= 8 degC, leave at 55) widen the conservative ones */
-    const int tbat_min = in->parity ? 8 : CP_TBAT_MIN;
-    const int tbat_warm = in->parity ? 55 : CP_TBAT_WARM - CP_TBAT_HYS;
-    const int tbat_exit = in->parity ? 55 : CP_TBAT_EXIT;
-    if (in->parity) {
-        if (in->t_cool_c < tbat_min || in->t_warm_c >= tbat_exit || cell >= CP_CELL_OCP_MA ||
-            (!in->running && (in->vbat_min_mv < CP_VBAT_MIN_MV || in->vbat_max_mv > (int32_t)PIANO_CPS_PARITY_VBAT_START_MAX_MV)))
-            return 0;
-    } else if (in->running) {
-        if (in->t_cool_c < tbat_min || in->t_warm_c >= tbat_exit || in->vbat_max_mv >= vbat_max || cell >= CP_CELL_OCP_MA) return 0;
-    } else if (in->vbat_min_mv < CP_VBAT_MIN_MV || in->vbat_max_mv >= vbat_max - CP_VBAT_HYS_MV || cell >= CP_CELL_OCP_MA ||
-               in->t_cool_c < tbat_min || in->t_warm_c >= tbat_warm) {
+    /* the stock table's own window (xiaomi_mca.c: enter at a cell zone >= 8 degC, leave at 55); the session leaves at 45 */
+    if (in->t_cool_c < PIANO_CPS_TBAT_MIN || in->t_warm_c >= 55 || cell >= CP_CELL_OCP_MA ||
+        (!in->running && (in->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || in->vbat_max_mv > PIANO_CPS_VBAT_START_MAX_MV)))
         return 0;
-    }
     /* the step table: the stage only moves on while the voltage passes each step */
     const int ffc = profile == PIANO_CHG_CP_FFC;
     const struct CpStep *table = ffc ? kCpFfc : kCpNormal;
     const unsigned steps = ffc ? 4 : 2;
     while (s->stage + 1u < steps && in->vbat_max_mv >= (int32_t)table[s->stage].mv &&
-           (!in->parity || (ffc && s->stage == 0) || in->ibat_ma <= (int32_t)table[s->stage].taper_ma))
+           ((ffc && s->stage == 0) || in->ibat_ma <= (int32_t)table[s->stage].taper_ma))
         s->stage++;
-    const uint32_t cap = in->parity ? PIANO_CPS_PARITY_IBAT_MAX_MA : CP_IBAT_MAX_MA;
-    uint32_t ma = profile == PIANO_CHG_CP_WARM || profile == PIANO_CHG_CP_COLD ? 4520u :
+    const uint32_t ma = profile == PIANO_CHG_CP_WARM || profile == PIANO_CHG_CP_COLD ? 4520u :
                   profile == PIANO_CHG_CP_COOL ? 7232u : table[s->stage].ma;
     /* the source: twice its APDO current on the battery side, within 67 W at the voltage asked */
     uint32_t source = umin(in->apdo_ma, CP_SOURCE_MAX_MA);
     source = umin(source, CP_POWER_MW * 1000u / umax(in->vbus_mv, 6000));
-    ma = umin(umin(ma, cap), source * 2);
-    if (in->parity) return ma;
-    /* warm: 4.5 A from 40 degC, held 30 s, then back 0.5 A per 15 s once 2 degC cooler */
-    if (!s->warm_valid) {s->warm_valid = 1; s->warm_ma = CP_IBAT_MAX_MA; s->warm_ms = in->now_ms;}
-    if (in->t_warm_c >= CP_TBAT_WARM) {
-        s->warm_ma = CP_REDUCED_MA;
-        s->warm_ms = in->now_ms;
-    } else if (s->warm_ma < CP_IBAT_MAX_MA && in->t_warm_c <= CP_TBAT_WARM - CP_TBAT_HYS &&
-               in->now_ms >= s->warm_ms + (s->warm_ma == CP_REDUCED_MA ? CP_HOLD_MS : CP_RAMP_MS)) {
-        s->warm_ma = umin(s->warm_ma + CP_RAMP_MA, CP_IBAT_MAX_MA);
-        s->warm_ms = in->now_ms;
-    }
-    ma = umin(ma, s->warm_ma);
-    if (in->t_cool_c < CP_TBAT_FULL) ma = umin(ma, CP_REDUCED_MA);
-    return ma;
+    return umin(umin(ma, PIANO_CPS_IBAT_MAX_MA), source * 2);
 }
 
 /* ---------------------------------------------------------------------------------- the charge-pump session's buck side ---- */
@@ -3196,37 +2998,9 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
                              (in->safety & cp_safety) != cp_safety || !(in->valid & PIANO_CHG_IN_ENABLE) || in->enable != 1);
     if (limit_on(c)) y->soc_entry_max = (uint8_t)(c->stop_pct > 3 ? c->stop_pct - 3 : 0);
     if (limit_on(c) && !y->soc_entry_max) y->health_hold = 1;
-    /* the source: a validated contract, and the APDO (min != max) reaching furthest above 9 V with 2 A or more */
-    const int contract = c->strict_contract && strict_contract(in);
-    /* charge/mipps2 ladder: the pump starts only from a confirmed 5 V after MiPPS (the Ubuntu port's cp_after_auth, v1.4.0 L3959-3972)
-     * or from a confirmed 9 V session (its cp_try_start, L4035-4037); never on an unmapped object or mid-request */
-    y->ladder_hold = (uint8_t)!(s->ladder == PIANO_CHG_LAD_5V_READY || s->ladder == PIANO_CHG_LAD_9V);
-    y->contract_valid = (uint8_t)contract;
-    y->contract_pps = (uint8_t)(contract && in->contract_protocol == 2);
-    y->contract_mv = contract ? in->contract_mv : 0;
-    y->contract_ma = contract ? in->contract_ma : 0;
-    if (contract && (in->valid & PIANO_CHG_IN_PDOS)) {
-        const unsigned n = in->pdos < 7 ? in->pdos : 7;
-        const int fast = piano_charge_fast_buck(c);
-        const uint32_t start = fast ? piano_cp_start_mv(in->vbat_max_mv) : HV_MV;
-        const uint32_t apdo_floor = fast || c->cp_parity ? PIANO_CPS_MCA_APDO_MIN_MA : PIANO_CPS_APDO_MIN_MA;
-        for (unsigned i = 0; i < n; i++) {
-            const uint32_t lo = in->pdo[i][0], hi = in->pdo[i][1], ma = umin(in->pdo[i][2], PIANO_CP_BUDGET_STANDARD_MA);
-            if (lo >= hi || hi < start || (fast && lo > start) || ma < apdo_floor) continue;
-            if (y->src_kind == PIANO_CPS_SRC_PPS &&
-                (fast ? ma < y->apdo_ma || (ma == y->apdo_ma && hi <= y->apdo_max_mv) :
-                        hi < y->apdo_max_mv || (hi == y->apdo_max_mv && ma <= y->apdo_ma))) continue;
-            y->src_kind = PIANO_CPS_SRC_PPS;
-            y->apdo_min_mv = lo; y->apdo_max_mv = hi; y->apdo_ma = ma;
-        }
-    }
-    /* QC3-B / QC3.5: the buck's QC session's evidence (the firmware type and a fresh non-PD UCSI status) stands in for a contract;
-     * only with that session on (its 0x2011 = 5000 is what takes the source back) */
-    if (!y->src_kind && c->qc && c->strict_contract && (in->valid & PIANO_CHG_IN_TYPE) && (in->valid & PIANO_CHG_IN_NONPD)) {
-        if (in->type == PIANO_CHG_T_HVDCP3_B) y->src_kind = PIANO_CPS_SRC_QC3B;
-        else if (in->type == PIANO_CHG_T_HVDCP3P5) y->src_kind = PIANO_CPS_SRC_QC35;
-        if (y->src_kind) y->contract_valid = 1;
-    }
+    /* the source's PPS object is the codec's own observation (CpMcaObservation::fill): after MiPPS the firmware sits on an object no
+     * contract describes. A validated contract only says the object list is the one the policy uses too. */
+    y->contract_valid = (uint8_t)(c->strict_contract && strict_contract(in));
     y->bus_valid = (in->valid & PIANO_CHG_IN_BUS) != 0;
     y->vbus_mv = in->bus_mv;
     y->ibus_ma = (in->valid & PIANO_CHG_IN_IBUS) ? in->ibus_ma : 0;
@@ -3248,15 +3022,15 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     y->skin_valid = (uint8_t)skin_valid(in);
     y->t_skin_dc = in->t_skin_dc;
     y->t_conn_dc = c1 && c2 ? (in->t_conn1_dc > in->t_conn2_dc ? in->t_conn1_dc : in->t_conn2_dc) : c1 ? in->t_conn1_dc : in->t_conn2_dc;
-    /* the worker's: vbat_min_mv, ibat_a_ma, ibat_b_ma (cells_valid), pps_taken_word, qc_pulses_taken, attach_seq,
+    /* the worker's: vbat_min_mv, ibat_a_ma, ibat_b_ma (cells_valid), pps_taken_word, attach_seq,
      * mipps_cleanup_pending */
 }
 
-void piano_charge_cp_handback(PianoChargeState *s, uint32_t property, uint32_t value, uint64_t now)
+void piano_charge_cp_handback(PianoChargeState *s, uint32_t word, uint64_t now)
 {
     const int slot = PIANO_CHG_S_VOLT;
-    s->volt_set_prop = property;
-    s->volt_set_value = value;
+    s->volt_set_prop = PIANO_CHG_PPS;
+    s->volt_set_value = word;
     s->touched |= (uint8_t)(1u << slot);
     s->pending &= (uint8_t)~(1u << slot);
     s->tries[slot] = s->mismatch[slot] = s->rewrites[slot] = 0;
@@ -3264,13 +3038,8 @@ void piano_charge_cp_handback(PianoChargeState *s, uint32_t property, uint32_t v
     s->transition_ma = 500;
     s->hv_retry_ms = now + HV_WAIT_MS;
     if (s->hv != PIANO_CHG_HV_BLOCKED) s->hv = PIANO_CHG_HV_OFF;
-    if (property == PIANO_CHG_QC_VOLT) {
-        s->hv_qc = 1; s->hv_pps = 0;
-        want_volt(s, PIANO_CHG_QC_VOLT, 5000);
-    } else {
-        /* the mode-change path: the barrier, vSafe5V, the bus back below 6 V, and only then (after HV_WAIT_MS) a new 9 V */
-        s->hv_qc = 0; s->hv_pps = (uint8_t)(property == PIANO_CHG_PPS);
-        s->contract_mode_change = 1;
-        want_volt(s, PIANO_CHG_PD_FIXED, 5000);
-    }
+    /* the mode-change path: the barrier, vSafe5V, the bus back below 6 V, and only then (after HV_WAIT_MS) a new 9 V */
+    s->hv_qc = 0; s->hv_pps = 1;
+    s->contract_mode_change = 1;
+    want_volt(s, PIANO_CHG_PD_FIXED, 5000);
 }

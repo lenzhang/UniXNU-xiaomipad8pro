@@ -15,11 +15,11 @@ struct CpMcaObservation {
   static constexpr uint64_t kFreshMs = 8000;
   uint64_t busMs = 0, sampledMs = 0, attachMs = 0;
 
-  static bool boardFresh(const piano_board_temps &board, bool ok, uint32_t boardAge, unsigned i, bool mca)
+  static bool boardFresh(const piano_board_temps &board, bool ok, uint32_t boardAge, unsigned i)
   {
     if (!ok || i >= PIANO_BOARD_TEMP_COUNT || !(board.valid & (1u << i))) return false;
-    if (mca && board.state != PIANO_BOARD_TEMPS_RUNNING) return false;
-    const uint32_t maxAge = mca && board.period_ms >= 1000u && board.period_ms <= 10000u ?
+    if (board.state != PIANO_BOARD_TEMPS_RUNNING) return false;
+    const uint32_t maxAge = board.period_ms >= 1000u && board.period_ms <= 10000u ?
                             board.period_ms + 2500u : 1500u;
     return uint64_t(board.age_ms[i]) + boardAge <= maxAge;
   }
@@ -62,24 +62,24 @@ struct CpMcaObservation {
   }
 
   void fill(PianoCpSys &sys, const PianoChargeContract &contract, const PianoCpState &state,
-            bool authCurrent, bool observationCurrent, bool fast = false, bool from9 = false) const
+            bool authCurrent, bool observationCurrent, bool from9 = false) const
   {
-    if (!observationCurrent || !ready || (!authCurrent && !fast)) return;
+    if (!observationCurrent || !ready) return;
     const bool blocked = contract.notify_pending || contract.connector_event ||
                          !piano_contract_status_fresh(&contract, sys.now_ms);
     const bool sink = contract.status_valid && contract.connected && contract.sink && contract.pd;
     const bool unmapped = piano_contract_unmapped_object(&contract) != 0;
     const bool freshBus = busMs && sys.now_ms >= busMs && sys.now_ms - busMs <= kFreshMs;
     const bool entering = !state.mca_authority;
-    const bool mapped = fast && sys.contract_valid;
+    const bool mapped = sys.contract_valid;
     if (entering && (blocked || !sink || (!mapped && !(authCurrent && unmapped)) || !freshBus ||
         (from9 ? (!mapped || busMv < 8000 || busMv > 9600) : (busMv < 4500 || busMv >= 6000)))) return;
-    if (!entering && !blocked && (!sink || (!authCurrent && !mapped && !state.mca_authority))) return;
+    if (!entering && !blocked && !sink) return;
 
     const uint32_t start = piano_cp_start_mv(sys.vbat_max_mv);
     const uint32_t low = state.req_word && !entering ? state.req_mv : start;
-    const uint32_t floor = fast ? PIANO_CPS_MCA_APDO_MIN_MA : PIANO_CPS_APDO_MIN_MA;
-    const uint32_t high = state.req_word && !entering ? state.req_mv : start + (fast ? 0 : PIANO_CPS_APDO_HEADROOM_MV);
+    const uint32_t floor = PIANO_CPS_APDO_MIN_MA;
+    const uint32_t high = low;
     const uint32_t minMa = state.req_word && !entering && state.req_ma > floor ? state.req_ma : floor;
     if (!low || high > PIANO_CPS_REQ_MAX_MV) return;
     for (unsigned i = 0; i < count; ++i) {
@@ -89,8 +89,7 @@ struct CpMcaObservation {
       const uint32_t capped = hi < PIANO_CPS_REQ_MAX_MV ? hi : PIANO_CPS_REQ_MAX_MV;
       if (lo < 3300 || lo >= hi || hi > 21000 || lo > low || capped < high || ma < minMa ||
           ma > PIANO_CP_BUDGET_VERIFIED_MA) continue;
-      if (sys.mca_ready && (fast ? (ma < sys.apdo_ma || (ma == sys.apdo_ma && capped <= sys.apdo_max_mv)) :
-                                           (capped < sys.apdo_max_mv || (capped == sys.apdo_max_mv && ma <= sys.apdo_ma)))) continue;
+      if (sys.mca_ready && (ma < sys.apdo_ma || (ma == sys.apdo_ma && capped <= sys.apdo_max_mv))) continue;
       sys.mca_ready = 1;
       sys.src_kind = PIANO_CPS_SRC_PPS;
       sys.apdo_min_mv = lo;
@@ -178,7 +177,7 @@ struct CpWordVerdict {
   char why[80] = {};        // a drop's false term: "held", "safe(...)" (the false sub-terms), "mcaSafe"; empty when sent
 };
 
-inline CpWordVerdict cp_word_gate(bool pps, uint32_t value, uint32_t reqMa, bool held, bool running, bool arm,
+inline CpWordVerdict cp_word_gate(uint32_t value, uint32_t reqMa, bool held, bool running,
                                   bool adminStop, bool pause, bool safetyStop, bool healthHold, bool alerts, bool handover,
                                   bool shutdown, bool busOk, bool chgEn, bool lpdOk, bool mippsQuiet, bool mcaSafe,
                                   bool verified)
@@ -197,7 +196,7 @@ inline CpWordVerdict cp_word_gate(bool pps, uint32_t value, uint32_t reqMa, bool
     return v;
   }
   const struct { bool ok; const char *name; } safeTerms[] = {
-    {running, "running"}, {arm, "cp-arm"}, {!adminStop, "admin-stop"}, {!pause, "pause"}, {!safetyStop, "safety-stop"},
+    {running, "running"}, {!adminStop, "admin-stop"}, {!pause, "pause"}, {!safetyStop, "safety-stop"},
     {!healthHold, "health-hold"}, {!alerts, "alerts"}, {!handover, "handover"}, {!shutdown, "shutdown"},
     {busOk, "bus>=4v"}, {chgEn, "charge-enable"}, {lpdOk, "lpd"}, {mippsQuiet, "mipps-quiet"},
   };
@@ -217,7 +216,7 @@ inline CpWordVerdict cp_word_gate(bool pps, uint32_t value, uint32_t reqMa, bool
     put("mcaSafe");
     return v;
   }
-  if (pps && reqMa > PIANO_CP_BUDGET_STANDARD_MA && !verified && (value & 0xffffu) * 50u > PIANO_CP_BUDGET_STANDARD_MA) {
+  if (reqMa > PIANO_CP_BUDGET_STANDARD_MA && !verified && (value & 0xffffu) * 50u > PIANO_CP_BUDGET_STANDARD_MA) {
     v.word = (value & 0xffff0000u) | (PIANO_CP_BUDGET_STANDARD_MA / 50u);
     v.send = true;
     v.clamped = true;

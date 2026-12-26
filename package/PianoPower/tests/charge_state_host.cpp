@@ -22,35 +22,19 @@ static void expect(const char *what, const char *got, const char *want)
 int main()
 {
   char buf[128];
-  // The governed boot (the installed c17.3 line): both tokens absent, the pump admitted, the health limit off.
-  piano_charge_state_text(buf, sizeof buf, 0, 0, 1, 1, 0);
-  expect("governed boot", buf,
-         "health=0 health_source=default full_charge=1 full_charge_source=default float_mv=4480\n");
-  // The old c17.2 line: the token explicit on the boot line — same effective state, source=arg.
-  piano_charge_state_text(buf, sizeof buf, 0, 0, 1, 1, 1);
-  expect("explicit token", buf,
-         "health=0 health_source=default full_charge=1 full_charge_source=arg float_mv=4480\n");
-  // piano-power-cp-full=0 on the line: full charge off by argument, the float back at the buck contract's.
-  piano_charge_state_text(buf, sizeof buf, 0, 0, 1, 0, 1);
-  expect("cp-full=0", buf,
-         "health=0 health_source=default full_charge=0 full_charge_source=arg float_mv=4400\n");
-  // The owner's no-80%-limit rule violated: piano-power-health=1 on the line gates the full CV off.
-  piano_charge_state_text(buf, sizeof buf, 1, 1, 1, 1, 0);
-  expect("health=1", buf,
-         "health=1 health_source=arg full_charge=0 full_charge_source=default float_mv=4400\n");
-  // The pump not admitted (piano-power-cp-mca=0): no full CV even with the cp-full default on.
-  piano_charge_state_text(buf, sizeof buf, 0, 0, 0, 0, 0);
-  expect("no pump", buf,
-         "health=0 health_source=default full_charge=0 full_charge_source=default float_mv=4400\n");
-  // A health value from the line (any non-zero acts as on, as gArgs.health always did).
-  piano_charge_state_text(buf, sizeof buf, 1, 2, 1, 1, 0);
-  expect("health=2", buf,
-         "health=1 health_source=arg full_charge=0 full_charge_source=default float_mv=4400\n");
+  piano_charge_state_text(buf, sizeof buf, 0, 0);
+  expect("no health limit", buf, "health=0 health_source=default full_charge=1\n");
+  // The owner's no-80%-limit rule violated from the boot line
+  piano_charge_state_text(buf, sizeof buf, 1, 1);
+  expect("health=1", buf, "health=1 health_source=arg full_charge=0\n");
+  // any non-zero acts as on, as gArgs.health always did
+  piano_charge_state_text(buf, sizeof buf, 1, 2);
+  expect("health=2", buf, "health=1 health_source=arg full_charge=0\n");
 
   if (fails) {
     std::printf("charge_state_host: %u FAIL\n", fails);
     return 1;
   }
-  std::printf("charge_state_host: OK 6 states\n");
+  std::printf("charge_state_host: OK 3 states\n");
   return 0;
 }

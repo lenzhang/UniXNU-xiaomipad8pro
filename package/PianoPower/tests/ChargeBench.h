@@ -18,7 +18,7 @@ inline uint32_t ppsRdo(unsigned object, unsigned mv, unsigned ma) {return object
 inline uint64_t key(uint32_t property, uint32_t value) {return uint64_t(property) << 32 | value;}
 
 struct Options {unsigned hv = 1; bool order = false, caps = false, qc = false, fvHot = false, warmFcc = true;
-                // the installed daily profile: no 80/75 limit (OWNER-1720), the MCA pump options on (fast buck rows)
+                // the installed daily profile: no 80/75 limit (OWNER-1720), the pump session present
                 bool installed = false;
                 bool canon = false;         // piano-power-pdo-canon
                 bool stockTable = false;};   // piano-power-stock-table
@@ -103,7 +103,7 @@ struct Bench {
     piano_contract_link(&contract, 1);
     piano_mca_init(&m, 1, o.hv != 0); m.links = 1; m.board_allowed = 1; m.board_done = 7;
     LinkOptions lo; lo.strictContract = true; lo.health = !o.installed; lo.hv = o.hv; lo.kick = false;
-    lo.cpMca = lo.cpFull = o.installed;
+    lo.pump = o.installed;
     if (o.installed) {lo.rp = lo.ramp = true; lo.rpMax = 3000;}   // piano-power-rp=1 -ramp=1 -rp-max=3000
     port.ok = port.attached = port.sourceSeen = true; port.cc = 1; port.rpBits = 0x2;   // a 3.0 A Rp (every PD charger)
     lo.hvOrder = o.order; lo.hvCaps = o.caps; lo.qc = o.qc; lo.fvHot = o.fvHot; lo.warmFcc = o.warmFcc;
@@ -175,13 +175,13 @@ struct Bench {
                                         overridePpsMa ? overridePpsMa : (w.value & 0xffff) * 50);}
         break;
       case PIANO_CHG_QC_VOLT: if (!ch.pd) bus = w.value == 9000 ? ch.nineVoltBus : 5000; break;
-      case PIANO_CHG_ITERM: case PIANO_CHG_AICL_ENABLE: case PIANO_CHG_RERUN_AICL: case PIANO_CHG_RESTART_AICL:
-        CHECK(opt.installed); break;   // the fast-buck profile's termination and AICL votes (taken, no model)
+      case PIANO_CHG_AICL_ENABLE: case PIANO_CHG_RERUN_AICL: case PIANO_CHG_RESTART_AICL:
+        CHECK(opt.installed); break;   // the source-AICL votes (taken, no model)
       default: CHECK(false);
       }
       piano_charge_ack(&link.st, w.property, w.value, 0);
     }
-    if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the fast-buck bounds
+    if (opt.installed) {CHECK(icl <= 3000 && fcc <= 4000 && (bus < 6000 || opt.caps)); return;}   // the 9 V rows' bounds
     if (bus < 6000) CHECK(icl <= 1600 && fcc <= 1500);
     else if (!opt.caps) CHECK(icl <= 1600 && fcc <= 1500);
     else if (!ch.pd) CHECK(icl <= 1600 && fcc <= (link.st.hv_qc ? 3600u : std::max(2 * icl, 500u)));

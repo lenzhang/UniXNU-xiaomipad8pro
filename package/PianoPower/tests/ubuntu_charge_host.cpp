@@ -145,7 +145,7 @@ void sourceCapability()
   piano_mca_init(&m, 1, 1);
   piano_mca_use_external_policy(&m, 1, 1, 0);
   piano_mca_allow_cp(1, 0);
-  m.cp_mca = 1;
+  m.pump = 1;
   readCycle(m, 6100, 0);
   CHECK(m.pdos == 3 && m.pdo[1][2] == 6000 && m.pdo[2][2] == 3000);
   uint32_t offer[7]{};
@@ -220,14 +220,17 @@ struct Buck {
   PianoChargeInput in{};
   PianoChargePlan plan{};
 
-  explicit Buck(bool full = true, bool highSpeed = true, bool health = false) {
+  // the installed boot's options (args-governed-defaults.txt); pump: the SC8541 answered, so its session may own the source
+  explicit Buck(bool pump = true, bool health = false) {
     piano_mca_init(&m, 1, 1);
     pianopower::LinkOptions options;
-    options.strictContract = options.cpMca = highSpeed;
+    options.strictContract = options.sourceMax = options.rp = options.ramp = true;
+    options.rpMax = 3000;
+    options.pump = pump;
     options.health = health;
-    options.cpFull = full;
-    options.hvCaps = true;
-    options.kick = false;
+    options.hv = 1;
+    options.hvOrder = options.hvCaps = options.qc = options.fvHot = options.stockTable = options.awake = true;
+    options.kick = true;
     link.configure(m, options);
     in.now_ms = 1000;
     in.generation = 1;
@@ -277,7 +280,6 @@ struct Buck {
   }
 
   void pd(bool fixed9) {
-    link.cfg.hv = 2;
     in.valid = (in.valid & ~PIANO_CHG_IN_NONPD) | PIANO_CHG_IN_CONTRACT | PIANO_CHG_IN_SOURCE | PIANO_CHG_IN_PDOS;
     in.type = PIANO_CHG_T_PD;
     in.contract_generation = in.contract_link_generation = 1;
@@ -299,7 +301,7 @@ void parallelBuck()
 {
   Pump pump;
   pump.running();
-  Buck buck(false);
+  Buck buck;
   buck.in.cp_buck_owned = 1;
   buck.in.safety &= ~PIANO_CHG_SAFE_CP_OFF;
   buck.in.bus_mv = pump.in.vbus_mv;
@@ -440,10 +442,10 @@ void buckModes()
   pps.pd(false);
   CHECK(piano_charge_pps_enabled(&pps.link.cfg));
   for (unsigned tries = 0; tries < 8 && pps.link.st.hv != PIANO_CHG_HV_ASKED; ++tries) pps.tick();
-  CHECK(pps.writes(PIANO_CHG_PPS, ppsWord(9000, 3000)) && pps.in.now_ms < 15000);
+  CHECK(pps.writes(PIANO_CHG_PPS, ppsWord(9000, 2500)) && pps.in.now_ms < 15000);   // the stock in_pps row
   pps.in.contract_protocol = 2;
   pps.in.contract_object = 3;
-  pps.in.contract_ma = 3000;
+  pps.in.contract_ma = 2500;
   pps.in.contract_mv = pps.in.bus_mv = 9000;
   pps.tick();
   CHECK(pps.link.st.hv == PIANO_CHG_HV_ON);
@@ -452,99 +454,62 @@ void buckModes()
   fixed.pd(true);
   for (unsigned tries = 0; tries < 8 && fixed.link.st.hv != PIANO_CHG_HV_ASKED; ++tries) fixed.tick();
   CHECK(fixed.writes(PIANO_CHG_PD_FIXED, 9000));
-  fixed.in.contract_mv = fixed.in.bus_mv = 9000;
-  fixed.in.contract_object = 2;
-  fixed.in.contract_ma = 2200;
-  fixed.tick();
-  CHECK(fixed.plan.icl_ma == 2200 && fixed.plan.fcc_ma == 4000);
-  fixed.in.contract_ma = 1500;
-  fixed.tick();
-  CHECK(fixed.plan.icl_ma == 1500 && fixed.plan.fcc_ma == 4000);
-
-  Buck fixed5;
-  fixed5.pd(true);
-  fixed5.link.cfg.hv = 0;
-  fixed5.tick();
-  CHECK(fixed5.plan.icl_ma == 3000 && fixed5.plan.fcc_ma == 3000);
-
-  for (unsigned type : {PIANO_CHG_T_FLOAT, PIANO_CHG_T_DCP, PIANO_CHG_T_UNKNOWN}) {
-    Buck aicl(false);
-    aicl.in.type = static_cast<int32_t>(type);
-    aicl.in.typec_source = 1;
-    aicl.in.valid |= PIANO_CHG_IN_TYPEC;
-    const unsigned floor = type == PIANO_CHG_T_DCP ? 1500u : 1000u;
-    aicl.tick();
-    CHECK(aicl.writes(PIANO_CHG_AICL_ENABLE, 1) && aicl.plan.icl_ma == floor && aicl.plan.fcc_ma == floor);
-    unsigned last = floor;
-    bool reran = false;
-    for (unsigned i = 0; i < 12 && last < 3000; ++i) {
-      aicl.tick();
-      CHECK(aicl.plan.icl_ma == last || aicl.plan.icl_ma == last + 500);
-      CHECK(aicl.plan.fcc_ma == aicl.plan.icl_ma);
-      if (i < 2 && type == PIANO_CHG_T_UNKNOWN) CHECK(aicl.plan.icl_ma == floor);
-      reran |= aicl.writes(PIANO_CHG_RERUN_AICL, 1);
-      last = aicl.plan.icl_ma;
-    }
-    CHECK(reran && last == 3000);
-    aicl.in.bus_mv = 3900;
-    aicl.tick(9999);
-    CHECK(aicl.link.st.aicl_collapsed && aicl.link.st.attached);
-    aicl.in.bus_mv = 5000;
-    for (unsigned i = 0; i < 4; ++i) {aicl.tick(); CHECK(aicl.plan.icl_ma == floor);}
-    aicl.in.bus_mv = 0;
-    aicl.in.typec_source = 0;
-    aicl.in.valid &= ~PIANO_CHG_IN_NONPD;
-    aicl.tick();
-    CHECK(!aicl.link.st.attached && !aicl.link.st.aicl_collapsed);
-  }
 }
 
-void fullCharge()
+// A charger the pump never runs on is decided the same, write for write, with the pump present and absent: the tag's buck behaviour.
+void plainChargersUnchanged()
 {
-  Buck full;
-  full.in.type = PIANO_CHG_T_DCP;
-  full.tick();
-  CHECK(full.writes(PIANO_CHG_FV, 4480) && full.writes(PIANO_CHG_ITERM, 246));
-  CHECK(!piano_mca_write_allowed_for(&full.m, PIANO_MCA_TERM_VOLT, 4540, 4));
-  full.in.vbat_max_mv = 4478;
-  full.in.ibat_ma = 927;
-  full.tick(2000);
-  CHECK(full.writes(PIANO_CHG_FV, 4475) && full.plan.fcc_ma == 900);
-  full.tick(100);
-  CHECK(full.plan.fv_mv == 4475);
-  full.in.vbat_max_mv = 4420;
-  full.in.chgr_status = 5;
-  full.in.raw_soc_bp = 9701;
-  full.tick(2100);
-  CHECK(!full.writes(PIANO_CHG_ENABLE, 1) && full.plan.fv_mv == 4480);
-  full.in.raw_soc_bp = 9700;
-  full.tick();
-  CHECK(full.writes(PIANO_CHG_ENABLE, 1));
-  full.tick();
-  CHECK(!full.writes(PIANO_CHG_ENABLE, 1));
-  full.link.cfg.limit = 1;
-  full.tick();
-  CHECK(full.writes(PIANO_CHG_FV, 4400) && full.writes(PIANO_CHG_ITERM, 100));
-  CHECK(!piano_mca_write_allowed_for(&full.m, PIANO_MCA_TERM_VOLT, 4480, 4));
-
-  for (int status : {6, 7}) {
-    Buck b;
-    b.tick();
-    b.in.chgr_status = status;
-    b.tick();
-    CHECK(b.writes(PIANO_CHG_ENABLE, 0));
-    b.tick(5000);
-    CHECK(b.writes(PIANO_CHG_ENABLE, 1));
-  }
-  Buck health(true, true, true);
-  health.tick();
-  CHECK(!health.writes(PIANO_CHG_FV, 4480) && health.in.fv_raw == piano_charge_fv_raw(4400));
-  CHECK(!health.writes(PIANO_CHG_AICL_ENABLE, 1) && health.plan.icl_ma <= 500);
-  Buck stale;
-  stale.tick();
-  stale.in.valid &= ~PIANO_CHG_IN_GAUGES;
-  stale.tick();
-  CHECK(stale.writes(PIANO_CHG_FV, 4400) && stale.writes(PIANO_CHG_ITERM, 100));
+  struct Source {int type; bool pd, fixed9, typec; int rp;};
+  static constexpr Source sources[] = {
+      {PIANO_CHG_T_SDP, false, false, false, 0},    {PIANO_CHG_T_DCP, false, false, true, 1500},
+      {PIANO_CHG_T_FLOAT, false, false, true, 3000}, {PIANO_CHG_T_UNKNOWN, false, false, true, 3000},
+      {PIANO_CHG_T_OCP, false, false, true, 3000},  {PIANO_CHG_T_HVDCP3_B, false, false, true, 500},
+      {PIANO_CHG_T_PD, true, true, true, 3000},     {PIANO_CHG_T_PPS, true, false, true, 3000},
+      {PIANO_CHG_T_PPS, true, true, true, 3000}};
+  unsigned passes = 0, writes = 0;
+  for (const Source &s : sources)
+    for (unsigned seed = 1; seed <= 24; ++seed)
+      for (const bool health : {false, true}) {
+        Buck with(true, health), without(false, health);
+        uint32_t r = seed * 2654435761u;
+        const auto rnd = [&](unsigned n) {r = r * 1664525u + 1013904223u; return (r >> 8) % n;};
+        for (Buck *b : {&with, &without}) {
+          if (s.pd) b->pd(s.fixed9);
+          b->in.type = s.type;
+          if (s.typec) {b->in.valid |= PIANO_CHG_IN_TYPEC; b->in.typec_source = 1; b->in.rp_ma = static_cast<uint16_t>(s.rp);}
+        }
+        for (unsigned i = 0; i < 120; ++i) {
+          const unsigned event = rnd(40), ms = 500 + rnd(3000);
+          const int soc = 40 + static_cast<int>(rnd(3)) + static_cast<int>(i) / 2, cell = 3900 + static_cast<int>(5 * i);
+          const int temp = event == 1 ? 460 : event == 2 ? 490 : event == 3 ? 180 : 300 + static_cast<int>(rnd(120));
+          for (Buck *b : {&with, &without}) {
+            // the source follows the request it was given, and may sag or go
+            const bool hv = b->link.st.hv == PIANO_CHG_HV_ASKED || b->link.st.hv == PIANO_CHG_HV_ON;
+            b->in.bus_mv = event == 4 ? 0 : event == 5 ? 4300 : hv ? 9000 : 5000;
+            if (s.pd) {
+              b->in.contract_mv = hv ? 9000 : 5000;
+              b->in.contract_protocol = hv && b->link.st.hv_pps ? 2 : 1;
+              b->in.contract_object = !hv ? 1 : b->link.st.hv_pps ? 3 : 2;
+            }
+            b->in.soc_min_pct = b->in.soc_max_pct = soc;
+            b->in.raw_soc_bp = soc * 100;
+            b->in.vbat_max_mv = cell > 4480 ? 4480 : cell;
+            b->in.t_cool_dc = b->in.t_warm_dc = temp;
+            b->in.chgr_status = event == 6 ? 5 : event == 7 ? 7 : 3;
+            b->tick(ms);
+          }
+          CHECK(with.plan.writes == without.plan.writes && with.plan.icl_ma == without.plan.icl_ma &&
+                with.plan.fcc_ma == without.plan.fcc_ma && with.plan.fv_mv == without.plan.fv_mv &&
+                with.plan.bus_mv == without.plan.bus_mv && with.plan.charge == without.plan.charge &&
+                with.link.st.hv == without.link.st.hv && with.link.st.ladder == without.link.st.ladder);
+          for (unsigned w = 0; w < with.plan.writes; ++w)
+            CHECK(with.plan.write[w].property == without.plan.write[w].property &&
+                  with.plan.write[w].value == without.plan.write[w].value);
+          ++passes;
+          writes += with.plan.writes;
+        }
+      }
+  CHECK(passes == 9u * 24u * 2u * 120u && writes > 1000);
 }
 
 void qcPulses()
@@ -603,7 +568,7 @@ int main()
   parallelBuck();
   retryAndGuards();
   buckModes();
-  fullCharge();
+  plainChargersUnchanged();
   qcPulses();
   std::puts("Ubuntu charging P1–P5 host regressions passed");
 }

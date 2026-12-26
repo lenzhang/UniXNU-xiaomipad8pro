@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The pump session in one line of key=value pairs, for a reader without a meter on the cable: the adapter, the rung, what is asked
+// and measured, the battery, and how sessions ended. The IORegistry (PianoCharge "Pump"), sysctl machdep.piano_power_charge and the
+// log's state changes all carry this text.
+#ifndef PIANO_CHARGE_PUMP_STATUS_H
+#define PIANO_CHARGE_PUMP_STATUS_H
+
+#include "ChargePumpSession.h"
+#ifdef KERNEL
+#include <libkern/libkern.h>   // snprintf
+#else
+#include <stdio.h>
+#endif
+
+namespace pianopower {
+
+struct PumpStatus {
+  const char *adapter;             // the firmware's class of the source (piano_mca_type_name)
+  bool authenticated;              // MiPPS succeeded on this attach and the firmware still reads verified
+  const char *rung;                // the buck's path name while the pump does not hold the source
+  int battMa, cellMaxMv, cellMinMv, battWarmDc, connDc, skinDc;
+  int buckMa;                      // the buck's own share of the bus while the pump runs
+};
+
+// buf is always terminated; the text never exceeds cap - 1 characters.
+inline void pumpStatusText(char *buf, size_t cap, const PumpStatus &v, const PianoCpState &s, const PianoCpPlan &p,
+                           const PianoCpSys &y, const piano_cp_in &d)
+{
+  const bool owns = p.owns_volt != 0, adc = owns && d.adc.valid;
+  size_t n = 0;
+  const auto put = [&](const char *fmt, auto... a) {
+    if (n + 1 >= cap) return;
+    const int w = snprintf(buf + n, cap - n, fmt, a...);
+    if (w > 0) n += size_t(w) < cap - n ? size_t(w) : cap - n - 1;
+  };
+  if (cap) buf[0] = 0;
+  put("pump state=%s gate=%s adapter=%s auth=%s rung=%s", piano_cp_state_name(s.state), piano_cp_gate_name(s.gate), v.adapter,
+      v.authenticated ? "yes" : "no", owns ? "pump" : v.rung);
+  put(" ask=%umV/%umA bus=%dmV/%dmA buck=%dmA", s.req_mv, s.req_ma, adc ? d.adc.vbus_mv : y.vbus_mv, adc ? d.adc.ibus_ma : 0,
+      v.buckMa);
+  put(" batt=%dmA cell=%d-%dmV tbat=%d tconn=%d tskin=%d tdie=%d", v.battMa, v.cellMinMv, v.cellMaxMv, v.battWarmDc, v.connDc,
+      v.skinDc, adc ? d.adc.tdie_dc : 0);
+  put(" sessions=%u carried=%u errors=%u last=%s exits=", s.sessions, s.carried, s.total_errors, piano_cp_exit_name(s.exit_reason));
+  bool any = false;
+  for (int i = 1; i < PIANO_CPS_EXIT_REASONS; ++i)
+    if (s.exits[i]) {
+      put("%s%s:%u", any ? "," : "", piano_cp_exit_name(i), unsigned(s.exits[i]));
+      any = true;
+    }
+  if (!any) put("%s", "none");
+}
+
+}  // namespace pianopower
+#endif

@@ -47,7 +47,7 @@ struct LinkOptions {
   bool hvCaps = false;             // piano-power-hv-caps: the stock 9 V rows at a validated 9 V contract (cfg.hv_caps)
   bool qc = false;                 // piano-power-qc: QC2/QC3 9 V through 0x2011 (cfg.qc)
   bool fvHot = false;              // piano-power-fv-hot: 4060 mV from 48 degC and the warm hold (cfg.fv_hot)
-  bool cpMca = false, cpFull = false;
+  bool pump = false;               // the SC8541 answered: the pump session may own the source (cfg.pump)
   bool mippsRequired = false;      // native MiPPS policy requires adapter proof before elevated PD
   bool ownBus = false;             // piano-power-own-bus: our own VBUS (a USB device on the port) is no source (cfg.own_bus)
   bool warmFcc = true;             // piano-power-warm-fcc: the battery's warm band, 1000 mA from 42 C, 500 mA from 45 C (cfg.warm_fcc)
@@ -55,7 +55,6 @@ struct LinkOptions {
                                    // the JEITA FCC rows, the hot/cold stops without the health mode, the cold float 4500 mV
   bool hvParity = false;           // piano-power-hv-parity: the non-strict fixed 9 V asks on the first qualifying pass
                                    // (cfg.hv_parity), without the 15 s attach wait
-  bool cpParity = false;           // piano-power-cp-parity: the pump session's stock gates (cfg.cp_parity)
   bool awake = false;              // piano-power-awake: the charging hold is attach-based (cfg.awake), any charger but SDP/CDP
 };
 
@@ -230,10 +229,8 @@ class ChargeLink {
     cfg.warm_fcc = o.warmFcc ? 1 : 0;
     cfg.stock_table = o.stockTable ? 1 : 0;
     cfg.hv_parity = o.hvParity ? 1 : 0;
-    cfg.cp_parity = o.cpParity ? 1 : 0;
     cfg.awake = o.awake ? 1 : 0;
-    cfg.cp_mca = o.strictContract && o.cpMca;
-    cfg.cp_full = cfg.cp_mca && o.cpFull;
+    cfg.pump = o.strictContract && o.pump;
     cfg.mipps_required = o.strictContract && o.mippsRequired;
     healthRefused = o.health && piano_charge_config_limit(&cfg, 1, o.stopPct, o.resumePct) != 0;
     piano_charge_init(&st);
@@ -243,8 +240,7 @@ class ChargeLink {
     piano_mca_allow_icl(&m, piano_charge_icl_max(&cfg));   // the codec's bound follows the policy's (1600 unless stepped higher)
     // charge/pd1: the charge current up to the stock 9 V rows (3500) and the warm float (0x2007 = 4400 / 4060) only with their options
     piano_mca_allow_fast(&m, cfg.hv_caps, cfg.fv_hot || cfg.hv_caps || cfg.stock_table);
-    m.cp_mca = cfg.cp_mca;
-    m.full_buck = cfg.cp_full;
+    m.pump = cfg.pump;
     m.pd_mipps = cfg.mipps_required;
     syncPpsOption(m);
   }
@@ -252,7 +248,6 @@ class ChargeLink {
   void syncPpsOption(PianoMca &m) const
   {
     m.pps_allowed = m.policy && ppsEnabled();
-    m.fast_buck = piano_charge_fast_buck(&cfg) != 0;
     m.pd_buck = piano_charge_pd_buck(&cfg) != 0;
     m.source_aicl = piano_charge_source_aicl(&cfg) != 0;
     piano_mca_allow_icl(&m, piano_charge_icl_max(&cfg));

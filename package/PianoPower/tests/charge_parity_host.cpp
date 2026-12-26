@@ -349,7 +349,7 @@ static void usbFiveVoltFloat()
         CHECK(r.p.fv_mv == 4480 && r.p.charge && r.p.fallback == PIANO_CHG_FALLBACK_NO_CONTRACT,
               "type %d: fv_mv %u charge %d fallback %u", type, r.p.fv_mv, int(r.p.charge), r.p.fallback);
         CHECK(piano_charge_path(&r.st, &r.p, &r.in) == PIANO_CHG_PATH_USB_5V, "type %d", type);
-        CHECK(r.written_enable != 0 && r.st.iterm_set == 0, "type %d: charging, no ITERM", type);
+        CHECK(r.written_enable != 0, "type %d: charging", type);
     }
     {   // the warm row from 48 C: 4060, and 4480 again below 46 (not the firmware's 4400); the cold row 4500 at 16 C, 4480 from 18
         Rig r;
@@ -389,7 +389,7 @@ static void usbFiveVoltFloat()
         r.in.t_conn1_dc = 300;
         r.settle(6);
         CHECK(r.written_fv == 4480, "the hold released: the full float, got %u", r.written_fv);
-        CHECK(r.st.iterm_set == 0, "no ITERM written");
+        CHECK(!piano_charge_write_allowed(&r.cfg, 0x2006u, 246, 4), "no termination write");
     }
     {   // 2026-12-08 (pad2 at 89 % "not charging" on the firmware's 4400, packs 43 C, the virtual skin latched in its 42-44 C band after a
         // GPU run): the skin latch no longer gates the plain USB 5 V float (xiaomi_mca.c reads the cells' own temperatures only); the
@@ -595,7 +595,7 @@ struct AndroidTrace {
                 Rig buck;
                 buck.cfg.hv = 2;
                 buck.cfg.strict_contract = buck.cfg.stock_table = buck.cfg.hv_caps = 1;
-                buck.cfg.cp_mca = buck.cfg.mipps_required = 1;
+                buck.cfg.pump = buck.cfg.mipps_required = 1;
                 buck.in.type = pd;
                 buck.in.bus_mv = uv / 1000;
                 buck.in.ibus_ma = ua / 1000;

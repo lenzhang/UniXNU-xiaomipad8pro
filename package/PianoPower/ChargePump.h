@@ -8,16 +8,16 @@
 // PianoPower's one worker through the software I2C of Gauge.h (open drain, ~80 kHz); nothing else touches the pins.
 //
 // Safety model (every rule below is enforced in the driver, not left to the session):
-//   - Forward arming: no forward charging register is written unless the boot argument piano-power-cp=1 AND the per-boot root arm
-//     (sysctl machdep.piano_power_cp_arm=1) are both set. Unarmed, the driver only reads (device id, status, CTRL2, ADC if on).
+//   - No forward charging register is written before the probe has read the device id, and none outside a session the start gates
+//     of ChargePumpSession.c admitted (an authenticated adapter, charge, cell voltage, temperatures, connector).
 //   - Allowlist: a write must match one row of kCpAllowed (register, mask, value range); anything else is refused before the bus.
-//   - Read-back: every write is followed by a read of the same register; a masked mismatch is a fault: CHG_EN off, CP lost for this
-//     boot. The one exception is the stop itself (CHG_EN = 0 is written whatever the register reads), followed by a guard read
+//   - Read-back: every write is followed by a read of the same register; a masked mismatch is a fault: CHG_EN off, CP lost until
+//     the next attach (renew). The one exception is the stop itself (CHG_EN = 0 is written whatever the register reads), followed by a guard read
 //     kCpGuardMs later that stops it again while it still reads set (the CHG_EN read-back latency).
 //   - Watchdog: the SC8541's own watchdog (CTRL3 WD field) is enabled before CHG_EN and kicked every kCpKickMs from the worker; the
 //     kick runs ahead of any gauge transaction on the shared bus when it is due. A host stall stops switching in hardware.
 //   - Bus: a stuck bus (SDA held low) gets the 9-clock recovery of Gauge.h; if the bus does not come back, or kCpMaxBusErrors
-//     transactions fail in a row, the CP is lost for this boot (no more writes; the session falls back to the buck).
+//     transactions fail in a row, the CP is lost for this attach (no more writes; the session falls back to the buck).
 #ifndef PIANO_POWER_CHARGE_PUMP_H
 #define PIANO_POWER_CHARGE_PUMP_H
 #include <stdint.h>
@@ -101,15 +101,13 @@ enum piano_cp_fault {
     PIANO_CP_FAULT_STOP_STUCK  = 1u << 5,   /* CHG_EN still reads set after stop + guard (stopped again; reported) */
     PIANO_CP_FAULT_HW          = 1u << 6,   /* the SC8541's own status/flags latched a protection (decoded in stat[]) */
     PIANO_CP_FAULT_VACOVP      = 1u << 7,   /* VAC OVP field not the stock value: never enabled */
-    PIANO_CP_FAULT_UNARMED     = 1u << 8,   /* an enable without both arms (refused; not a hardware fault) */
 };
 
 /* ---- one cycle, driver/system -> session ---- */
 struct piano_cp_in {
     uint64_t now_ms;
-    uint8_t  armed;              /* piano-power-cp=1 and machdep.piano_power_cp_arm=1 */
     uint8_t  present;            /* probe read the device id 0x41 */
-    uint8_t  lost;               /* the driver gave up on the CP for this boot (no more writes) */
+    uint8_t  lost;               /* the driver gave up on the CP for this attach (no more writes) */
     uint8_t  switching;          /* CHG_EN reads set */
     uint8_t  ctrl2_valid;        /* this poll observed CHG_EN */
     uint8_t  stop_proven;        /* clear CHG_EN confirmed after the stop guard */
@@ -134,7 +132,7 @@ struct piano_cp_in {
 /* ---- one cycle, session -> driver and the buck/PPS requests (the session's own; ChargePolicy applies the buck/PPS parts) ---- */
 enum piano_cp_action {
     PIANO_CP_ACT_NONE = 0,       /* leave the CP as it is (keep kicking while switching) */
-    PIANO_CP_ACT_START,          /* arm the protections and set CHG_EN (driver refuses unless armed, present, not lost) */
+    PIANO_CP_ACT_START,          /* arm the protections and set CHG_EN (driver refuses unless present, not lost) */
     PIANO_CP_ACT_STOP,           /* CHG_EN off (and the guard), the session's exit */
     PIANO_CP_ACT_SET_BUSOCP,     /* reprogram BUSOCP to busocp_ma (clamped by the driver) */
 };
@@ -184,21 +182,11 @@ static_assert(PIANO_CP_ENC_BUSOCP(7000) == 0x18 && PIANO_CP_ENC_BATOCP(8000) == 
 // the only other CTRL3 value it may write back, after CHG_EN reads clear).
 bool cpWriteAllowed(uint8_t reg, uint8_t mask, uint8_t value, int savedWd /* -1: none */);
 
-// The arming state (both needed for any write).
-struct CpArm {
-  bool bootArg = false;    // piano-power-cp=1
-  bool sysctl = false;     // machdep.piano_power_cp_arm=1 (root, this boot)
-  bool armed() const { return bootArg && sysctl; }
-};
-
 // The driver. Not thread safe by itself: PianoPower's worker is its only caller and owns the bus (Gauge.h I2cBus) while it runs.
 class Sc8541 {
  public:
   struct Clock { void *ctx; uint64_t (*nowMs)(void *ctx); };
   explicit Sc8541(Clock clock) : clock_(clock) {}
-
-  CpArm arm;                                     // set by PianoPower from the boot argument and the sysctl
-  bool verifyHardware = false;                  // the MCA-backed lifecycle requires physical enable and stop evidence
 
   // Read only: the device id (0x22 == 0x41) and the VAC OVP field (must be the stock value before any enable).
   bool probe(I2cBus &bus);
@@ -208,7 +196,11 @@ class Sc8541 {
   bool readAdc(I2cBus &bus, piano_cp_adc *adc);
   void pollSwitching(I2cBus &bus);
 
-  // Writes (armed, present, not lost; every one allowlisted and read back):
+  // A new attach: a pump given up on an earlier one is tried again when it answers with its id and CHG_EN reads clear twice.
+  // One try per attach (the caller's); false while it stays lost.
+  bool renew(I2cBus &bus);
+
+  // Writes (present, not lost; every one allowlisted and read back):
   bool start(I2cBus &bus, uint32_t busocpMa);    // the watchdog, the protections, the ADC, then CHG_EN
   bool setBusOcp(I2cBus &bus, uint32_t ma);      // clamped to [1000, 7000]
   bool kick(I2cBus &bus);                        // the CTRL3 watchdog write (forced even if unchanged), read back

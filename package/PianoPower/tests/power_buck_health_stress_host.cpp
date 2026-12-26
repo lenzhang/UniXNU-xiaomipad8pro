@@ -83,7 +83,7 @@ struct Bench {
     options.health = !daily;
     options.stockTable = daily;
     options.mippsRequired = mipps;
-    options.cpMca = options.cpFull = pump;
+    options.pump = pump;
     options.hvOrder = daily;
     options.hv = adapter.hv;
     options.qc = piano_charge_is_qc(adapter.type);
@@ -211,7 +211,7 @@ struct Bench {
         case PIANO_MCA_TERM_VOLT: value = piano_charge_fv_raw(fv); break;
         case PIANO_MCA_PD_STATE: value = connected && pd() ? 2 : 0; break;
         case PIANO_MCA_PD_VERIFIED:
-          CHECK((mca.cp_mca || mca.pd_mipps) && pd());
+          CHECK((mca.pump || mca.pd_mipps) && pd());
           value = pdVerified;
           break;
         case PIANO_MCA_PDOS:
@@ -265,7 +265,6 @@ struct Bench {
         aiclResult = aiclReportsCurrent ? std::min(sourceLimit, icl) : 0;
         ++aiclReruns;
         break;
-      case PIANO_CHG_ITERM: CHECK(link.cfg.cp_full); break;
       case PIANO_MCA_FCC: fcc = value; break;
       case PIANO_MCA_TERM_VOLT: fv = value; break;
       case PIANO_MCA_CHARGE_ENABLE:
@@ -280,7 +279,7 @@ struct Bench {
           return pdo[0] < 9000 && pdo[1] >= 9000 && ma <= pdo[2];
         });
         CHECK(adapter.hv == 2 && value >> 16 == 450 && ma >= 500 && ma <= 3000 && offer != std::end(pdos));
-        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 && !link.cfg.cp_full ? 4400u : 4480u));
+        CHECK(link.plan.charge && !expectHeld && fv == (bus == 5000 ? 4400u : 4480u));
         if (bus == 5000) {checkBarrier(); ++raises;}
         CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
         ++ppsWrites;
@@ -297,7 +296,7 @@ struct Bench {
         checkBarrier();
         if (value == 9000) {
           CHECK(!link.cfg.mipps_required || ChargeLink::pdAuthenticated(mca, exchangeCurrent) || (failedExchange && !verifyBusy));
-          CHECK(link.plan.charge && !expectHeld && fv == (link.cfg.cp_full ? 4480u : 4400u));
+          CHECK(link.plan.charge && !expectHeld && fv == 4400u);
           ++fixedAttempts;
           if (refuseFixed) {
             piano_contract_put32(reply.data() + 16, 1);
@@ -621,7 +620,7 @@ static void androidPdCapture() {
   b.pdos[2][0] = 3300;
   b.pdos[2][1] = 11000;
   b.pdos[2][2] = 3000;
-  CHECK(b.icl == 100 && !b.mca.cp_mca && b.mca.pd_mipps);
+  CHECK(b.icl == 100 && !b.mca.pump && b.mca.pd_mipps);
   b.tick();
   CHECK(b.aiclEnabled && b.icl <= 500 && b.raises == 0);
   b.verifyBusy = true;

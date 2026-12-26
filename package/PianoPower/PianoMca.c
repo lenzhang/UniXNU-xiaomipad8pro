@@ -190,7 +190,7 @@ static int wanted(const PianoMca *m, unsigned field)
     if (!mca_wire(kFields[field].property)) return 0;   /* the set does not know this property: no read */
     if (field == McaPenBoost) return m->source_reads;
     if (field == McaPdVerified)
-        return (m->cp_mca || m->pd_mipps) && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2;
+        return (m->pump || m->pd_mipps) && piano_mca_has(m, McaPdState) && m->value[McaPdState] == 2;
     if (!kFields[field].pd || m->external) return 1;
     return piano_mca_has(m, McaType) && is_pd(m->value[McaType]);
 }
@@ -232,8 +232,6 @@ int piano_mca_write_allowed(uint32_t property, uint32_t value, uint8_t bytes)
     }
 }
 
-static uint8_t gCpPps, gCpQc;   /* charge/cp-sess: piano_mca_allow_cp */
-void piano_mca_allow_cp(int pps, int qc) {gCpPps = (uint8_t)(pps != 0); gCpQc = (uint8_t)(qc != 0);}
 
 int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes)
 {
@@ -250,24 +248,20 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
         const int high = m->cp_high_current && piano_mca_has(m, McaPdVerified) && m->value[McaPdVerified] == 1;
         return bytes == 4 && ((m->pps_allowed && mv == 9000 && ma >= 500 &&
                                ma <= (m->pd_buck ? PIANO_CHG_PD_REQUEST_MAX_MA : 2500u)) ||
-                              (gCpPps && mv >= 5000 && mv <= 11000 && ma >= 1000 &&
-                               ma <= (!m->cp_mca || high ? 6000u : 5000u)));
+                              (m->pump && mv >= 5000 && mv <= 11000 && ma >= 1000 &&
+                               ma <= (high ? 6000u : 5000u)));
     }
-    case PIANO_MCA_QC_PULSE: return bytes == 4 && gCpQc && (value == 0x20u || value == 0x10u);
     case PIANO_MCA_INPUT_SUSPEND: return 0;   /* the built-in policy's opt-in only */
     case PIANO_MCA_FCC:
-        if (m->fast_buck || m->cp_buck_owned) return bytes == 4 && value >= 100 && value <= 4000;
+        if (m->cp_buck_owned) return bytes == 4 && value >= 100 && value <= 4000;
         if (m->fcc_fast) return bytes == 4 && value >= 100 && value <= PIANO_MCA_FCC_FAST;
         return piano_mca_write_allowed(property, value, bytes);
     case PIANO_MCA_TERM_VOLT:
         return bytes == 4 && ((m->fv_hot && (value == PIANO_MCA_FV_DEFAULT || value == PIANO_MCA_FV_HOT)) ||
-               (m->pd_buck && value == PIANO_CHG_FV_FULL) || (m->fcc_fast && value == PIANO_MCA_FV_DEFAULT) ||
-               (m->full_buck && (value == PIANO_MCA_FV_DEFAULT ||
-                (m->fast_buck && (value == PIANO_MCA_FV_HOT || (value >= 4455 && value <= 4480 && value % 5 == 0))))));
-    case PIANO_MCA_TERM_CURRENT: return m->full_buck && bytes == 4 && (value == 100 || (m->fast_buck && value == 246));
+               (m->pd_buck && value == PIANO_CHG_FV_FULL) || (m->fcc_fast && value == PIANO_MCA_FV_DEFAULT));
     case PIANO_MCA_AICL_ENABLE:
-    case PIANO_MCA_RERUN_AICL: return (m->source_aicl || m->fast_buck) && bytes == 1 && value == 1;
-    case PIANO_MCA_RESTART_AICL: return m->fast_buck && bytes == 1 && value == 1;
+    case PIANO_MCA_RERUN_AICL: return m->source_aicl && bytes == 1 && value == 1;
+    case PIANO_MCA_RESTART_AICL: return m->pump && bytes == 1 && value == 1;
     default: return piano_mca_write_allowed(property, value, bytes);
     }
 }
@@ -851,8 +845,8 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
             uint32_t ma = le32(payload + 12 * i + 8);
             if (!lo && !hi && !ma) {if (!i) break; continue;}
             /* Keep the vendor APDO's cable capability for CP. Standard RDO decoding still caps it at 5 A. */
-            const uint32_t cap = m->cp_mca && lo != hi ? 6000u : 5000u;
-            if ((m->pdo_clamp || (m->cp_mca && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
+            const uint32_t cap = m->pump && lo != hi ? 6000u : 5000u;
+            if ((m->pdo_clamp || (m->pump && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
             if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > cap) {
                 if (!i) {good = 0; break;}
                 odd |= 1u << i;
