@@ -12,6 +12,7 @@
 #import <objc/message.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -311,7 +312,11 @@ void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat f
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:W height:H mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     desc.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> resolved[2] = {[device newTextureWithDescriptor:desc], [device newTextureWithDescriptor:desc]};
+    id<MTLTexture> resolved[3] = {[device newTextureWithDescriptor:desc], [device newTextureWithDescriptor:desc],
+                                  [device newTextureWithDescriptor:desc]};
+    desc.pixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLTexture> single = [device newTextureWithDescriptor:desc];
+    desc.pixelFormat = format;
     desc.textureType = MTLTextureType2DMultisample;
     desc.sampleCount = 4;
     id<MTLTexture> samples = [device newTextureWithDescriptor:desc];
@@ -321,14 +326,15 @@ void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat f
     state.depthWriteEnabled = YES;
     id<MTLDepthStencilState> write = [device newDepthStencilStateWithDescriptor:state];
     auto commands = [queue commandBuffer];
-    // The plane with Apple's resolve, the copy of its samples, our resolve.
-    for (unsigned pass = 0; pass < 3; ++pass) {
+    // The plane with Apple's resolve, the copy of its samples, our resolve, its copy into 32 bits and back.
+    for (unsigned pass = 0; pass < 5; ++pass) {
         if (pass == 1 && !copied)
             continue;
         auto* p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [pass ? codecs : probes newFunctionWithName:pass ? @"video_codec_vs" : @"slope_vs"];
-        p.fragmentFunction = pass ? [codecs newFunctionWithName:pass == 1 ? @"depth_samples_fs" : @"depth_resolve_fs"] : nil;
-        id<MTLTexture> output = pass == 0 ? samples : pass == 1 ? moved : resolved[1];
+        p.fragmentFunction = pass ? [codecs newFunctionWithName:pass == 1 ? @"depth_samples_fs" : pass == 2 ? @"depth_resolve_fs"
+                                                                                                     : @"depth_texel_fs"] : nil;
+        id<MTLTexture> output = std::array{samples, moved, resolved[1], single, resolved[2]}[pass];
         p.depthAttachmentPixelFormat = output.pixelFormat;
         p.rasterSampleCount = output.sampleCount;
         NSError* error = nil;
@@ -347,15 +353,15 @@ void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat f
         auto encoder = [commands renderCommandEncoderWithDescriptor:target];
         [encoder setRenderPipelineState:pipeline];
         [encoder setDepthStencilState:write];
-        [encoder setFragmentTexture:pass == 0 ? nil : pass == 1 ? samples : moved atIndex:0];
+        [encoder setFragmentTexture:std::array<id<MTLTexture>, 5>{nil, samples, moved, resolved[1], single}[pass] atIndex:0];
         [encoder setFragmentBytes:&uniforms length:sizeof uniforms atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
     }
     const NSUInteger size = format == MTLPixelFormatDepth16Unorm ? 2 : 4;
-    id<MTLBuffer> bytes[2];
+    id<MTLBuffer> bytes[3];
     auto blit = [commands blitCommandEncoder];
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         bytes[i] = [device newBufferWithLength:W * H * size options:MTLResourceStorageModeShared];
         [blit copyFromTexture:resolved[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
                      toBuffer:bytes[i] destinationOffset:0 destinationBytesPerRow:W * size destinationBytesPerImage:W * H * size];
@@ -367,6 +373,7 @@ void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat f
     static constexpr const char* names[] = {"sample 0", "min", "max"};
     printf("depth  %-8s %2zu bits%s %s\n", names[filter], size_t(size * 8), copied ? ", copied" : "", memcmp(apple, bytes[1].contents, W * H * size) ? "differs" : "equal");
     require(!memcmp(apple, bytes[1].contents, W * H * size), "depth resolve differs from Apple's filter");
+    require(!memcmp(apple, bytes[2].contents, W * H * size), "single-sample depth comes back changed from its 32-bit copy");
 }
 
 } // namespace

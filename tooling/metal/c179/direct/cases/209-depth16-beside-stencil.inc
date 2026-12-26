@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 // dm-209: depth beside a stencil, every depth format x 1, 2, 4 and 8 samples x load x store x resolve action. An A830 never
-// finishes a multisample pass with a 16-bit depth buffer and a separate stencil plane (tablet row cap.family.zs.d16.s8.4x,
+// finishes a pass with a 16-bit depth buffer and a separate stencil plane (tablet rows cap.family.zs.d16.s8.4x and .1x,
 // 2026-12-27): no draw may ask for that pair. Such a pass draws into 32-bit depth, and the draws around it move the samples
 // the pass loads and stores, and resolve them. Every other combination keeps its one draw and its own format.
 
@@ -73,7 +73,7 @@ static void dm209(id<MTLDevice> device, char** argv)
                         [encoder setStencilStoreAction:store];
                     [encoder endEncoding];
                 });
-                const bool split = pair.depth == D16 && pair.stencil == S8 && samples > 1;
+                const bool split = pair.depth == D16 && pair.stencil == S8;
                 const size_t before = split && load == MTLLoadActionLoad ? layers : 0;
                 const size_t kept = split && stores ? layers : 0, resolved = split && resolves ? layers : 0;
                 char name[160];
@@ -81,7 +81,7 @@ static void dm209(id<MTLDevice> device, char** argv)
                               (unsigned long)pair.depth, (unsigned long)pair.stencil, (unsigned long)samples, (unsigned long)layers,
                               memoryless, (unsigned long)load, (unsigned long)store, deferred);
                 for (const auto& draw : draws)
-                    if (draw.depthFormat == 1 && draw.separateStencil && draw.samples > 1)
+                    if (draw.depthFormat == 1 && draw.separateStencil)
                         expect(false, (std::string(name) + ": 16-bit depth beside a stencil plane").c_str(), draws);
                 expect(draws.size() == before + 1 + kept + resolved, name, draws);
                 // DEPTH6_16 is 1, DEPTH6_32 is 4 (also a stencil's alone).
@@ -100,5 +100,44 @@ static void dm209(id<MTLDevice> device, char** argv)
                 replaced += split;
             }
         }
-    printf("dm-209: %u depth and stencil passes, %u of them with 16-bit multisample depth beside a stencil\n", combinations, replaced);
+    // One level and face of a cube: the copies read and write that one.
+    auto* state = [MTLRenderPipelineDescriptor new];
+    state.vertexFunction = [shaders newFunctionWithName:@"xr_vs"];
+    state.depthAttachmentPixelFormat = D16;
+    state.stencilAttachmentPixelFormat = S8;
+    id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:state error:nil];
+    auto* desc = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:D16 size:64 mipmapped:YES];
+    desc.usage = MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> cube = [device newTextureWithDescriptor:desc];
+    std::set<uint64_t> sources;
+    for (NSUInteger level : {0, 1})
+        for (NSUInteger face : {0, 3}) {
+            auto* plane = describe(S8, 64 >> level, 64 >> level, 1);
+            plane.usage = MTLTextureUsageRenderTarget;
+            plane.storageMode = MTLStorageModePrivate;
+            id<MTLTexture> stencil = [device newTextureWithDescriptor:plane];
+            const auto draws = run(queue, ^(id<MTLCommandBuffer> commands) {
+                auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                pass.depthAttachment.texture = cube;
+                pass.depthAttachment.level = level;
+                pass.depthAttachment.slice = face;
+                pass.depthAttachment.loadAction = MTLLoadActionLoad;
+                pass.depthAttachment.storeAction = MTLStoreActionStore;
+                pass.stencilAttachment.texture = stencil;
+                auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+                require(encoder, commands.error.localizedDescription.UTF8String ?: "dm209 cube encoder");
+                [encoder setRenderPipelineState:pipeline];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                [encoder endEncoding];
+            });
+            expect(draws.size() == 3 && draws[1].depthFormat == 4 && draws[1].separateStencil && draws[2].depthFormat == 1,
+                   "dm209 cube", draws);
+            for (size_t i : {0, 2}) {
+                expect(draws[i].scissor[2] == 64 >> level && draws[i].scissor[3] == 64 >> level && draws[i].sampledCount, "dm209 cube copy", draws);
+                sources.insert(draws[i].sampled[0]);
+            }
+        }
+    require(sources.size() == 8, "dm209: every level and face is read from its own memory");
+    printf("dm-209: %u depth and stencil passes, %u of them with 16-bit depth beside a stencil\n", combinations, replaced);
 }

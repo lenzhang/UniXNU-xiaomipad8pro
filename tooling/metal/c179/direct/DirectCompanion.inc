@@ -204,16 +204,18 @@ static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment
     [encoder endEncoding];
 }
 
-// A draw per slice: a pixel's first, nearest or farthest sample (MTLMultisampleDepthResolveFilter), or every sample into
-// a texture that has as many.
+// A draw per slice: every sample into a texture that has as many, or a pixel's first, nearest or farthest one into a
+// texture with one (MTLMultisampleDepthResolveFilter).
 static void directDepthCopy(NAMDirectCommandBuffer* commands, const DirectConversion& item)
 {
     static id<MTLDepthStencilState> always;
     [commands recordConversions:^{
         auto* device = commands.device;
         const NSUInteger samples = item.resolve.sampleCount;
-        auto pipeline = directCodecPipeline(device, samples > 1 ? @"depth_samples_fs" : @"depth_resolve_fs",
+        const bool single = item.texture.sampleCount == 1;
+        auto pipeline = directCodecPipeline(device, single ? @"depth_texel_fs" : samples > 1 ? @"depth_samples_fs" : @"depth_resolve_fs",
                                             item.resolve.pixelFormat, true, samples);
+        const auto type = single ? MTLTextureType2D : MTLTextureType2DMultisample;
         id<MTLDepthStencilState> state;
         @synchronized(NAMDirectCompanion.class) {
             if (always.device != device) {
@@ -228,9 +230,9 @@ static void directDepthCopy(NAMDirectCommandBuffer* commands, const DirectConver
         const NSUInteger width = std::max<NSUInteger>(1, item.resolve.width >> item.resolveLevel);
         const NSUInteger height = std::max<NSUInteger>(1, item.resolve.height >> item.resolveLevel);
         for (NSUInteger slice = 0; slice < item.slices; ++slice) {
-            auto* source = item.texture.textureType == MTLTextureType2DMultisample ? item.texture :
+            auto* source = item.texture.textureType == type && item.texture.mipmapLevelCount == 1 ? item.texture :
                 (NAMDirectTexture*)[item.texture newTextureViewWithPixelFormat:item.texture.pixelFormat
-                    textureType:MTLTextureType2DMultisample levels:NSMakeRange(0, 1) slices:NSMakeRange(item.slice + slice, 1)];
+                    textureType:type levels:NSMakeRange(item.level, 1) slices:NSMakeRange(item.slice + slice, 1)];
             auto* pass = [MTLRenderPassDescriptor new];
             pass.renderTargetWidth = item.width;
             pass.renderTargetHeight = item.height;
@@ -484,13 +486,11 @@ static bool directConvertedAttachment(__unsafe_unretained id<MTLTexture> texture
            directAttachmentFacts((NAMDirectTexture*)texture).converted;
 }
 
-// Whether a pass has a 16-bit multisample depth beside a stencil. The textures may still be foreign ones, or nil.
+// Whether a pass has a 16-bit depth beside a stencil. The textures may still be foreign ones, or nil.
 static bool directSplitDepth16(__unsafe_unretained id<MTLTexture> depth, __unsafe_unretained id<MTLTexture> stencil)
 {
-    if (!depth || !stencil || ![depth isKindOfClass:NAMDirectTexture.class])
-        return false;
-    const auto facts = directAttachmentFacts((NAMDirectTexture*)depth);
-    return directDepth16BesideStencil(facts.format, facts.samples);
+    return stencil && [depth isKindOfClass:NAMDirectTexture.class] &&
+           directDepth16BesideStencil(u32(directAttachmentFacts((NAMDirectTexture*)depth).format), true);
 }
 
 // A texture like `texture` to draw depth into, of another format or with memory.
@@ -534,8 +534,8 @@ static MTLSize directPassArea(MTLRenderPassDescriptor* descriptor)
 }
 
 // Draws the depth of a pass elsewhere, or stores its samples, where the hardware cannot do what it asks for: 16-bit
-// multisample depth beside a stencil, and a resolve with a min or max filter. directDepthCopy does the rest, before the
-// pass (what it loads) and after it.
+// depth beside a stencil, and a resolve with a min or max filter. directDepthCopy does the rest, before the pass (what it
+// loads) and after it.
 static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassDescriptor* __strong& pass,
                                 MTLRenderPassDescriptor* descriptor, std::vector<DirectConversion>& after)
 {
@@ -555,10 +555,11 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
     const NSUInteger layers = std::max<NSUInteger>(1, descriptor.renderTargetArrayLength);
     const auto area = directPassArea(descriptor);
     // Bounds, before the pass runs: the draws address this level and these slices.
-    if (texture.sampleCount < 2 || input.level || input.slice >= texture.arrayLength || layers > texture.arrayLength - input.slice)
+    const NSUInteger slices = texture.numFaces * texture.arrayLength;
+    if (input.level >= texture.mipmapLevelCount || input.slice >= slices || layers > slices - input.slice)
         throw std::invalid_argument("invalid Direct depth attachment");
     auto* resolve = resolves ? (NAMDirectTexture*)input.resolveTexture : nil;
-    if (resolve && (resolve.sampleCount != 1 || resolve.pixelFormat != texture.pixelFormat ||
+    if (resolve && (texture.sampleCount < 2 || resolve.sampleCount != 1 || resolve.pixelFormat != texture.pixelFormat ||
         resolve.storageMode == MTLStorageModeMemoryless || input.resolveLevel >= resolve.mipmapLevelCount ||
         resolve.textureType == MTLTextureType3D || input.resolveSlice >= resolve.numFaces * resolve.arrayLength ||
         layers > resolve.numFaces * resolve.arrayLength - input.resolveSlice ||
@@ -576,9 +577,9 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
         samples = !memory && resolves ? directNewDepthImage(texture, MTLPixelFormatDepth32Float, false)
                                       : directSplitDepthImage(texture, !loads && !stores && !resolves);
         if (loads)
-            directDepthCopy(commands, {texture, 0, 1, input.slice, layers, true, samples, 0, input.slice, area.width, area.height});
+            directDepthCopy(commands, {texture, input.level, 1, input.slice, layers, true, samples, input.level, input.slice, area.width, area.height});
         if (stores)
-            after.push_back({samples, 0, 1, input.slice, layers, !open, texture, 0, input.slice, area.width, area.height,
+            after.push_back({samples, input.level, 1, input.slice, layers, !open, texture, input.level, input.slice, area.width, area.height,
                              MTLMultisampleDepthResolveFilterSample0, MTLStoreActionStore});
     } else if (!memory) {
         // The samples have to outlive the pass.

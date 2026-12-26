@@ -255,6 +255,11 @@ fragment ResolvedDepth depth_samples_fs(float4 position [[position]], uint sampl
     return {samples.read(uint2(position.xy), sample)};
 }
 
+fragment ResolvedDepth depth_texel_fs(float4 position [[position]], depth2d<float> image [[texture(0)]])
+{
+    return {image.read(uint2(position.xy))};
+}
+
 static int4 pvrtc_colour(uint bits, bool second)
 {
     // The first colour gives its lowest bit to the block's modulation mode: one blue bit less.
