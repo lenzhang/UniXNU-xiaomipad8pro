@@ -2832,8 +2832,9 @@ polled mode and no switch; `piano-wifi-msi`, `piano-wifi-msix` and `piano-wifi-p
   interrupt. `turns` is not a measure of rest: nearly every copy-engine message costs a second turn without a sleep between. The
   `PianoWifiMsixV1 idle:` line gives the wake-ups per 60 s window (`piano-wake-log`).
 - **What the chip sent.** `machdep.piano_wifi_events` (`WifiTally.h`): the copy engine's messages by pipe (1 the data interface in,
-  2 the firmware's events in, 0, 3 and 4 ours out) and the firmware's events by identifier, since the last association. 32 kinds
-  fit; `more` counts the events of any further kind. Two reads and their difference say what woke the thread between them.
+  2 the firmware's events in, 0, 3 and 4 ours out) and the firmware's events by identifier, since the last association: from the
+  message behind the access point's answer on, also within one batch. 32 kinds fit; `more` counts the events of any further kind.
+  Two reads and their difference say what woke the thread between them.
 - **The firmware's diagnostics log.** In the scans of a cold boot 330 of 479 firmware events were its diagnostics log (`0x1d011`),
   which this driver drops. Once for each start of the firmware, after its ready event, level 6 asks it off: `WMI_DBGLOG_CFG`
   (`0x1d003`) with the level of every module at error, then with an empty module bitmap (ath11k's form). **Whether this firmware
