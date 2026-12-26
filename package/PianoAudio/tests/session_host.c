@@ -59,6 +59,7 @@ struct World {
     // ---- the amplifiers, the pins, the SMMU, the LPASS reads
     struct Amp amp[4];
     unsigned power_ups, unmutes, transfers;
+    int fail_shutdown, fail_reset;
     unsigned miss[4];                  // per slot: the next so many of its transfers get no acknowledge
     unsigned wrong[4];                 // per slot: the next so many PWRCTRL reads are answered with DIGSTAT's idle value (PWDN clear)
     unsigned nack_count;               // the next so many transfers get no acknowledge ...
@@ -162,6 +163,10 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
         return -1;
     }
     struct Amp *a = amp_at(address);
+    if (a == &w.amp[1] && w.fail_shutdown && out_len == 3 && w.unmutes == 4) {
+        w.nacks++;
+        return -1;
+    }
     if (a && w.miss[a - w.amp]) {
         w.miss[a - w.amp]--;
         w.nacks++;
@@ -210,6 +215,7 @@ static int reset_line(void *owner, unsigned slot, int release)
 {
     (void)owner;
     if (slot >= 4) return -1;
+    if (!release && slot == 1 && w.fail_reset && w.nacks) return -1;
     struct Amp *a = &w.amp[slot];
     if (release && !a->released) amp_defaults(a);
     if (!release) amp_defaults(a);   // held in shutdown: the registers are lost
@@ -417,6 +423,12 @@ static const AudioSession *run(const struct Scenario *sc, void (*setup)(AudioSes
         w.now_us += 1000;
     }
     CHECK(session.finished);
+    if (w.fail_shutdown && w.fail_reset) {
+        CHECK(!w.violations && w.clock_on && w.dev_started && w.str_started && w.pins_on);
+        CHECK(!session.kept && session.seq.mapping_uncertain && session.seq.mapping_live && w.mapped);
+        CHECK(w.dma[sizeof w.dma - 1] == 0x5a && any_unmuted());
+        return &session;
+    }
     if (session.kept) {
         // handed over to levels 8-10: every usable amplifier out of reset, configured, powered down and muted, the others held in
         // reset; the pins still muxed
@@ -617,6 +629,31 @@ static void testLevel7Failures(void)
     s = run(&sc, 0);
     CHECK(!w.violations && s->result[7] == AudioLevelFailed && w.power_ups == 0 && !strcmp(w.cmd[w.ncmd - 6], "START 0x4001"));
     g_l7_fail = 0;
+}
+
+static int fail_reset, abort_tone;
+static void fail_tone_shutdown(AudioSession *s, uint32_t now)
+{
+    if (!s->tone_stream || !s->unmuted || w.fail_shutdown) return;
+    w.fail_shutdown = 1;
+    w.fail_reset = fail_reset;
+    w.dma[sizeof w.dma - 1] = 0x5a;
+    if (abort_tone) audio_session_abort(s, abort_tone == 2, now);
+}
+
+static void testToneShutdown(void)
+{
+    const struct Scenario sc = {7, 1, AudioPortsUbuntu, 1, 1, 0, 300, 60000, fail_tone_shutdown};
+    fail_reset = 1;
+    for (abort_tone = 0; abort_tone <= 2; ++abort_tone) {
+        const AudioSession *s = run(&sc, 0);
+        CHECK(w.nacks && s->amps.reset_errors && s->result[7] == AudioLevelFailed);
+        CHECK(!strcmp(w.cmd[w.ncmd - 1], "START 0x4001") && s->amps.started == 2);
+    }
+    fail_reset = abort_tone = 0;
+    const AudioSession *s = run(&sc, 0);
+    CHECK(w.nacks && !w.violations && !s->amps.reset_errors && !any_powered());
+    CHECK(!w.clock_on && !w.mapped && expect(w.ncmd - N(kSpeakerDown), kSpeakerDown, N(kSpeakerDown)) == w.ncmd);
 }
 
 // ---- trouble while the tone plays: injected at a time into the walk
@@ -1072,6 +1109,7 @@ int main(void)
     
     testRefusedAndUnanswered();
     testLevel7Failures();
+    testToneShutdown();
     testTrouble();
     testWatchdog();
     testRefusedWalk();

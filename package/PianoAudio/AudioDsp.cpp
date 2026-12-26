@@ -1234,7 +1234,8 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     const bool dmaUncertain = gSession.seq.mapping_uncertain || gSession.seq.mapping_live ||
         (gLive && (gLive->sleep_failed || gLive->splan.seq.mapping_uncertain || gLive->mplan.seq.mapping_uncertain ||
                    gLive->splan.seq.mapping_live || gLive->mplan.seq.mapping_live));
-    pianoaudio::boardTeardown(dmaUncertain);
+    const bool retainTdm = gSession.amp_reset_unconfirmed || (gLive && gLive->amp_reset_unconfirmed);
+    pianoaudio::boardTeardown(dmaUncertain, retainTdm);
     if (dmaUncertain) {
         piano_audio_log("sleep-contract1: owner exited with uncertain DMA ownership; backing retained");
     } else if (a->level >= 8) {

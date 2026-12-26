@@ -143,9 +143,10 @@ uint32_t audio_amps_retries(const AudioAmps *g)
 
 static void hold_reset(AudioAmps *g)
 {
-    for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 0);
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        if (!reset_line(g, s, 0)) g->started &= ~(1u << s);
     g->released = 0;
-    g->present = g->configured = g->started = 0;
+    g->present = g->configured = 0;
 }
 
 void audio_amps_init(AudioAmps *g, const AudioAmpsIo *io)
@@ -323,8 +324,8 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
     g->have_first = 0;
     int r = AudioAmpsOk;
     for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s) {
+        g->started |= 1u << s;   /* even an unacknowledged power-up may have landed */
         if (fs19xx_start(&g->amp[s], 48000, 6144000, gain, 1)) r = AudioAmpsErrStart;
-        else g->started |= 1u << s;
     }
     if (r) {audio_amps_off(g); return r;}
     return AudioAmpsOk;
@@ -565,9 +566,10 @@ unsigned audio_amps_off(AudioAmps *g)
     /* A NACK can leave an amp powered. Assert its hardware reset before
      * callers tear down the DSP graph and its clock. */
     if (bad) g->off_errors++;
+    /* Keep possibly powered slots until shutdown or reset succeeds, even across a second call after loss. */
+    g->started &= ~(g->present & ~bad);
     for (unsigned s = 0; s < AUDIO_AMPS; ++s)
         if (bad >> s & 1u) (void)audio_amps_lose(g, s, 0);
-    g->started = 0;
     g->have_first = 0;
     return bad;
 }

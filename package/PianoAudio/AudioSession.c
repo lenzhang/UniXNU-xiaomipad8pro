@@ -200,7 +200,7 @@ static int l7_amps_on(void *owner)
     AudioSession *s = owner;
     const int r = audio_amps_start(&s->amps, s->cfg.tone_gain);
     const int db10 = fs19xx_gain_db10(s->amps.amp[0].gain);
-    if (r) LOG(s, "plan: amplifiers on FAILED (%s): all four muted and powered down again", audio_amps_error(r));
+    if (r) LOG(s, "plan: amplifiers on FAILED (%s): checking shutdown in undo", audio_amps_error(r));
     else LOG(s, "plan: amplifiers on: all four powered up MUTED, gain %u (-%d.%d dB), 48 kHz from the 6.144 MHz bit clock", s->amps.amp[0].gain,
              -db10 / 10, -db10 % 10);
     return r;
@@ -209,11 +209,19 @@ static int l7_amps_on(void *owner)
 static int amps_off_step(void *owner)
 {
     AudioSession *s = owner;
-    if (!s->amps.present) return 0;
     const unsigned bad = audio_amps_off(&s->amps);
-    if (bad) LOG(s, "plan: amplifiers off: muted and powered down; slots %#x did not acknowledge it: held in reset", bad);
+    if (s->amps.started) audio_amps_reset(&s->amps);   /* one final assertion before giving up the clock */
+    if (s->amps.started) {
+        /* An ordinary undo error would continue into graph STOP and PRM release. Park the local undo instead. */
+        s->amp_reset_unconfirmed = 1;
+        s->seq.mapping_uncertain = 1;
+        result(s, 7, AudioLevelFailed, "amplifier shutdown and reset unconfirmed");
+        LOG(s, "plan: slots %#x may still be powered: retaining speaker graphs, bit clock, TDM pins and DMA", s->amps.started);
+        return ArLocalPending;
+    }
+    if (bad) LOG(s, "plan: amplifier shutdown not acknowledged by slots %#x: reset asserted", bad);
     else LOG(s, "plan: amplifiers off: muted and powered down");
-    return s->amps.reset_errors ? -1 : 0;   /* in reset is off; only a reset line that failed as well leaves one that may be up */
+    return 0;
 }
 
 static unsigned answered_up(const AudioAmps *g);
@@ -550,7 +558,7 @@ static void finish(AudioSession *s, uint32_t now)
         LOG(s, "the amplifiers muted, powered down and held in reset");
     }
     if (s->smmu_done && !s->seq.mapping_uncertain) dma_zero(s, 0, AUDIO_DMA_BYTES);
-    if (s->pins_on && s->ops.tdm_pins && !s->kept) {
+    if (s->pins_on && s->ops.tdm_pins && !s->kept && !s->amp_reset_unconfirmed) {
         (void)s->ops.tdm_pins(s->ops.ctx, 0);
         s->pins_on = 0;
     }
@@ -798,6 +806,7 @@ uint32_t audio_session_tick(AudioSession *s, const AdgObservation *o, uint32_t n
         plan_phase(s, now_ms);
         break;
     }
+    if (s->amp_reset_unconfirmed && !s->finished) finish(s, now_ms);
     if (s->finished) return 0;
     return s->streaming && !s->stopping ? 2u : 10u;
 }
@@ -832,7 +841,7 @@ void audio_session_abort(AudioSession *s, int hard, uint32_t now_ms)
     if (s->amps.io.bus && s->amps.present) (void)audio_amps_off(&s->amps);
     if (hard && s->seq_active && (s->seq.mapping_live || (s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP)))
         s->seq.mapping_uncertain = 1;
-    if (s->smmu_done && !s->seq.mapping_uncertain && !(s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP))
+    if (s->smmu_done && !s->amps.started && !s->seq.mapping_uncertain && !(s->in_flight && s->seq.pending_opcode == AR_OP_MEM_MAP))
         dma_zero(s, 0, AUDIO_DMA_BYTES);
     const unsigned level = level_of(s->phase);
     if (level) result(s, level, AudioLevelFailed, "stopped by the owner");
