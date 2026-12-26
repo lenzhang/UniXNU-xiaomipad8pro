@@ -82,35 +82,40 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
     struct Kind {
         const char* name;
         Mode mode;
-        bool primitive_restart, provoking_vertex_last, second_layout;
+        bool primitive_restart, provoking_vertex_last;
+        unsigned layout;
     };
     constexpr std::array kinds{
-        Kind{"sysmem", Mode::Sysmem, false, false, false}, Kind{"gmem", Mode::Gmem, false, false, false},
-        Kind{"sysmem restart", Mode::Sysmem, true, false, false}, Kind{"gmem restart", Mode::Gmem, true, false, false},
-        Kind{"provoking last", Mode::Sysmem, false, true, false}, Kind{"gmem provoking last", Mode::Gmem, false, true, false},
-        Kind{"layout", Mode::Sysmem, false, false, true}, Kind{"gmem layout", Mode::Gmem, false, false, true},
+        Kind{"sysmem", Mode::Sysmem, false, false, 0}, Kind{"gmem", Mode::Gmem, false, false, 0},
+        Kind{"sysmem restart", Mode::Sysmem, true, false, 0}, Kind{"gmem restart", Mode::Gmem, true, false, 0},
+        Kind{"provoking last", Mode::Sysmem, false, true, 0}, Kind{"gmem provoking last", Mode::Gmem, false, true, 0},
+        Kind{"other format", Mode::Sysmem, false, false, 1}, Kind{"gmem other format", Mode::Gmem, false, false, 1},
+        Kind{"other step", Mode::Sysmem, false, false, 2}, Kind{"gmem other step", Mode::Gmem, false, false, 2},
     };
     struct Engine : StateBlockFixture {
         explicit Engine(std::span<const uint8_t> library) : StateBlockFixture(library)
         {
             auto descriptor = solid();
             programs[0] = engine.create_render_pipeline(descriptor);
-            descriptor.attributes[0].format = vfd::VertexFormat::Float3;
             descriptor.layouts[0].step = vfd::StepFunction::PerInstance;
+            programs[2] = engine.create_render_pipeline(descriptor);
+            descriptor.layouts[0].step = vfd::StepFunction::PerVertex;
+            descriptor.attributes[0].format = vfd::VertexFormat::Float3;
             programs[1] = engine.create_render_pipeline(descriptor);
         }
         RenderCommands encode(const Kind& kind)
         {
             RenderEncoder encoder(pass(kind.mode));
-            encoder.set_pipeline(programs[kind.second_layout]);
+            encoder.set_pipeline(programs[kind.layout]);
             encoder.vertex().buffers[0] = {vertices};
             encoder.vertex().buffers[1] = {uniforms};
             encoder.fragment().buffers[4] = {uniforms};
             encoder.draw({.vertex_count = 3, .instance_count = 1}, {}, {}, kind.primitive_restart, kind.provoking_vertex_last);
             return engine.encode(encoder);
         }
-        std::array<RenderPipeline, 2> programs;
+        std::array<RenderPipeline, 3> programs;
     };
+    const uint32_t first_fetch = REG_A6XX_VFD_FETCH_INSTR_INSTR(0);
     Engine used(library);
     for (const auto& kind : kinds)
         used.submit(used.encode(kind));
@@ -121,6 +126,11 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
         require(blocks_built([&] { made = fresh.encode(kind); }) != 0, "state blocks: a new engine has none");
         const auto &a = kept.streams().front(), &b = made.streams().front();
         require(a.binning.empty() == (kind.mode == Mode::Sysmem), "state blocks: the children");
+        const auto blends = [](std::span<const uint32_t> words) {
+            return registers_at_draws(words).at(0).contains(SP_BLEND_CNTL(A8XX).reg);
+        };
+        require(blends(a.rendering) && (a.binning.empty() || !blends(a.binning)),
+                "state blocks: blending is state of the rendering stream only");
         for (const auto& [x, y] : {std::pair(&a.rendering, &b.rendering), std::pair(&a.binning, &b.binning)}) {
             const auto got = registers_at_draws(*x), want = registers_at_draws(*y);
             require(got.size() == want.size(), "state blocks: the same draws");
@@ -128,7 +138,8 @@ void state_blocks_are_told_apart(std::span<const uint8_t> library)
                 require(got[i].size() == want[i].size(), std::string("state blocks: other registers, ") + kind.name);
                 for (const auto& [reg, value] : want[i]) {
                     const auto high = want[i].find(reg + 1);
-                    if (high != want[i].end() && high->second == uint32_t(render_aperture.base >> 32))
+                    const bool fetch = reg >= first_fetch && reg < first_fetch + 2 * vfd::kFetchSlots;   // no address
+                    if (!fetch && high != want[i].end() && high->second == uint32_t(render_aperture.base >> 32))
                         continue;   // the low half of an address: the two engines differ in their history
                     require(got[i].contains(reg) && got[i].at(reg) == value,
                             std::string("state blocks: another value, ") + kind.name);

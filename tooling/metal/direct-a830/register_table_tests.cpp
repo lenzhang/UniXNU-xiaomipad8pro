@@ -38,6 +38,7 @@ void table()
     table->clear_clobbered(1);
     require(!table->clobbered(1), "until it has written again");
     require(table->write(reg, b, 0) && table->clobbered(3), "a write of no group marks both");
+    table->write(reg, a, 1);
     table->begin();
     require(!table->clobbered(3) && !table->find(reg) && table->write(reg, b, 2) && !table->clobbered(3),
             "the next stream starts without the registers and marks of the last");

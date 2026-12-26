@@ -15,8 +15,9 @@ found exactly once is an error, so a refactor cannot silently empty the list. Th
 rop::same_fixed_state and same_draw_state are pinned field by field by rop/test_rop.sh.
 
 Not listed, because the streams are equivalent: a race whose loser keeps its own block as well (it only
-costs memory, up to the limit); a full pipeline list (it holds every key there is); forgetting the last
-block or ROP state (the table then finds every register written already).
+costs memory, up to the limit); comparing the addresses but not the block of a pipeline (another block means
+other programs, so other addresses); forgetting the last block or ROP state (the table then finds every
+register written already).
 """
 import sys
 
@@ -25,9 +26,6 @@ T = "RegisterTable.hpp"
 B = "StateBlock.hpp"
 # name, source file, old, new
 MUTANTS = [
-    ("another pipeline state keeps the fixed registers", E,
-     "const bool changed = group_dirty(kPipelineState) || &state != pipeline_state_ ||",
-     "const bool changed = group_dirty(kPipelineState) ||"),
     ("moved shader memory keeps the old addresses", E,
      "            addresses != pipeline_addresses_;", "            false;"),
     ("a block's addresses are not filled in", E,
@@ -41,8 +39,7 @@ MUTANTS = [
     ("a layout that is gone is remembered", E,
      "fetch_state_ = fetch.spare ? nullptr : fetch.fixed;", "fetch_state_ = fetch.fixed;"),
     ("the binning pass takes the rendering block", E, "return s.pass == pass && ", "return "),
-    ("GMEM takes the sysmem block", E, "s.sysmem == sysmem_ && ", ""),
-    ("another primitive restart takes the block", E, " && s.draw == draw;", ";"),
+    ("GMEM takes the sysmem block", E, "s.pass == pass && s.sysmem == sysmem_;", "s.pass == pass;"),
     ("the binning pass takes the rendering ROP state", E, "return s.binning == binning_ && ", "return "),
     ("any ROP state is found", E, "s.binning == binning_ && rop::same_fixed_state(s.state, state)",
      "s.binning == binning_"),
