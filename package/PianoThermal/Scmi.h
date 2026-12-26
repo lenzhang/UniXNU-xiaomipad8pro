@@ -24,8 +24,8 @@
 //     returns attributes, rate_limit (a 32-bit minimum spacing in microseconds), the channel address/size, and for a doorbell
 //     channel the doorbell address, set and preserve masks; the channel is written, a barrier, the doorbell, a barrier. A fast
 //     channel lives in memory the platform designates; on this SoC that is the SCMI shared SRAM and the CPUCP tx mailbox range the
-//     DT names (kSramBase/kMboxTx) and the CPUCP DCVS page the firmware itself named (kCpucpDcvsPage), so a descriptor naming
-//     anything else is refused.
+//     DT names (kSramBase/kMboxTx) and the CPUCP DCVS page the firmware itself named (kCpucpDcvsPage), for LEVEL_GET also the
+//     receive half (kMboxRx), so a descriptor naming anything else is refused.
 // Every mailbox wait is bounded (Channel::freeWaitUs, replyWaitUs).
 #ifndef PIANO_THERMAL_SCMI_H
 #define PIANO_THERMAL_SCMI_H
@@ -49,6 +49,14 @@ constexpr uint64_t kSramBase = 0x17b4e000, kSramBytes = 0x400, kMboxBytes = 0x80
 // Linux maps whatever the firmware describes (arm_scmi driver.c scmi_common_fastchannel_init checks the size and ioremap's the
 // address). The page is taken as the firmware's own and nothing wider: the rest of the 0x17840000 block stays refused.
 constexpr uint64_t kCpucpDcvsPage = 0x17842000, kCpucpDcvsBytes = 0x1000;
+// The receive half of the mailbox (mailbox@16430000's first reg): only its first page, only for reading, and only for LEVEL_GET.
+// Receive slot i is the 64-bit word at 0x100 + 8 * i (Linux qcom-cpucp-mbox.c APSS_CPUCP_RX_MBOX_CMD). DESCRIBE_FASTCHANNEL names
+// slots 3 and 4 for the level of domains 0 and 1 (pad2, 2026-12-25: 0x16430118, 0x16430120); stock takes the firmware's own limit
+// from slots 5 and 6. The status, clear and enable registers (0x4400, 0x4800, 0x4c00) are outside the page.
+constexpr uint64_t kMboxRx = 0x16430000;
+constexpr uint32_t kMboxRxBytes = 0x1000;
+constexpr uint32_t rxSlot(unsigned i) { return 0x100 + 8 * i; }
+constexpr unsigned kRxLevel = 3, kRxLimit = 5;   // of domain 0; the next one is domain 1's
 
 constexpr uint32_t kChanStatus = 0x04, kChanFlags = 0x10, kLength = 0x14, kHeader = 0x18, kPayload = 0x1c;
 constexpr uint32_t kStatusFree = 1u << 0, kStatusError = 1u << 1;
@@ -587,16 +595,17 @@ inline bool fastChannelRangeOk(uint64_t pa, uint32_t bytes)
 }
 
 // Map a descriptor the firmware described: the channel, then its doorbell. map(pa, bytes) is the kext's MMIO mapping (0 when it
-// fails), unmap(pa) releases a mapping map() made. Both addresses are checked against the SoC's windows first and nothing is mapped
-// for an address outside them; when the doorbell is refused or fails after the channel mapped, that map is released again. The
-// result is ready() when both are mapped; refused receives the address that was refused (0 when the map itself failed).
+// fails), unmap(pa) releases a mapping map() made. `reads`: a LEVEL_GET channel, which may lie in the receive page too. Both
+// addresses are checked against the SoC's windows first and nothing is mapped for an address outside them; when the doorbell is
+// refused or fails after the channel mapped, that map is released again. The result is ready() when both are mapped; refused
+// receives the address that was refused (0 when the map itself failed).
 template <typename Map, typename Unmap>
-inline FastChannel mapFastChannel(const FastChannelDesc &desc, Map map, Unmap unmap, uint64_t &refused)
+inline FastChannel mapFastChannel(const FastChannelDesc &desc, Map map, Unmap unmap, uint64_t &refused, bool reads = false)
 {
   refused = 0;
   FastChannel fc{};
   if (!desc.valid) return fc;
-  if (!fastChannelRangeOk(desc.chanAddr, desc.chanSize)) {
+  if (!fastChannelRangeOk(desc.chanAddr, desc.chanSize) && !(reads && inRange(desc.chanAddr, desc.chanSize, kMboxRx, kMboxRxBytes))) {
     refused = desc.chanAddr;
     return fc;
   }

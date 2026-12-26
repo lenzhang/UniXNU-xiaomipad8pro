@@ -854,6 +854,41 @@ struct Cpucp {
     CHECK(fake.unmaps == fake.maps && fake.live.empty());
   };
   checkDcvsPage();
+  // The receive half of the mailbox: its first page, for a LEVEL_GET channel only (pad2, 2026-12-25: 0x16430118 and 0x16430120); never
+  // a channel to write, never a doorbell, and not the status, clear and enable registers behind the page.
+  const auto checkReceivePage = [&]() __attribute__((noinline)) {
+    const auto reads = [&fake](const scmi::FastChannelDesc &candidate) __attribute__((noinline)) {
+      fake.mapped = scmi::mapFastChannel(candidate, [&](uint64_t pa, uint32_t bytes) { return fake.map(pa, bytes); },
+                                        [&](uint64_t pa) { fake.unmap(pa); }, fake.refused, true);
+    };
+    scmi::FastChannelDesc level{};
+    level.valid = true;
+    level.chanSize = 4;
+    CHECK(scmi::kMboxRx + scmi::rxSlot(scmi::kRxLevel) == 0x16430118 && scmi::kMboxRx + scmi::rxSlot(scmi::kRxLevel + 1) == 0x16430120);
+    CHECK(scmi::kMboxRx + scmi::rxSlot(scmi::kRxLimit) == 0x16430128 && scmi::kMboxRx + scmi::rxSlot(scmi::kRxLimit + 1) == 0x16430130);
+    for (const uint64_t good : {uint64_t(0x16430118), uint64_t(0x16430120)}) {
+      level.chanAddr = good;
+      reads(level);
+      CHECK(mapped.ready() && !refused && fake.live.size() == 1 && fake.live.count(good));
+      fake.release();
+      const unsigned maps = fake.maps;
+      map(level);   // the same address for LEVEL_SET
+      CHECK(!mapped.ready() && refused == good && fake.maps == maps && fake.live.empty());
+    }
+    for (const uint64_t bad : {uint64_t(0x1642fffc), uint64_t(0x16430ffe), uint64_t(0x16431000), uint64_t(0x16434400), uint64_t(0x16434800), uint64_t(0x16434c00)}) {
+      const unsigned maps = fake.maps;
+      level.chanAddr = bad;
+      reads(level);
+      CHECK(!mapped.ready() && refused == bad && fake.maps == maps && fake.live.empty());
+    }
+    level.chanAddr = 0x16430118;
+    level.hasDoorbell = true;
+    level.dbWidth = 4;
+    level.dbAddr = 0x16430120;
+    reads(level);
+    CHECK(!mapped.ready() && refused == level.dbAddr && fake.live.empty());
+  };
+  checkReceivePage();
 }
 
 [[gnu::noinline]] static void testScmiWrite64(const scmi::Domain &domain)

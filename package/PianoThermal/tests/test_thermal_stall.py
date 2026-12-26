@@ -46,6 +46,7 @@ MUTANTS = {
     'a lost request to go slower waits for the mailbox': (D, '      cpuLower(d, want);\n', '', 'no answer from the mailbox, eight loops start'),
     'a rise without an answer goes by FastChannel': (D, 'unsigned level = want < current ? want : current;', 'unsigned level = want;', 'no answer from the mailbox, eight loops start'),
     'each pass waits for the dead mailbox': (D, '      channel_.freeWaitUs = 0;\n', '', 'no answer from the mailbox, eight loops start'),
+    'after a lost request the mailbox comes first': (D, 'requests[d].ceiling)) cpuLower(d, requests[d].target);', 'requests[d].ceiling)) {}', 'each answer from the mailbox 55'),
     'a held level is written above the slower one': (D, '      if (want > ds.wanted) want = ds.wanted; ', '      ', 'no answer from the mailbox for 20 s'),
     'the slower level is taken for confirmed': (D, '  retry_[d].unconfirmed(before);\n', '', 'no answer from the mailbox since 3 s'),
     'the slower level is written as the same word': (D, 'unsigned word = fc.anew(level);', 'unsigned word = level;', 'each answer from the mailbox 400'),
@@ -54,7 +55,15 @@ MUTANTS = {
     'the word above the slowest is gone at once': (D, 'fc.last <= (level ? level : 1u)', 'fc.last <= level', 'each answer from the mailbox 75'),
     'a lost request is tried again as a rise': (D, '  if (want > current && retry.exceedsCeiling(current, ceiling)) want = current;\n', '', 'each answer from the mailbox 55'),
     'a slower level waits long for its answer': (D, 'channel_.replyWaitUs = 5000;', 'channel_.replyWaitUs = replyPatience;', 'each answer from the mailbox 55'),
+    'a core that answers late has answered': (H, 'taken != count_ && answer() != Answer::no ?', 'taken != count_ ?', 'eight loops, the thread stands on a core that takes none'),
+    # the firmware's level word
     'a lost check ends the checks': (D, 'channel_.unanswered != unanswered', 'channel_.lastError', 'one level check'),
+    'the limit words are read from the level slots': (D, 'rxSlot(scmi::kRxLimit + d)', 'rxSlot(scmi::kRxLevel + d)', 'the firmware\'s limit words'),
+    'the word is believed under a lowered ceiling': (D, ' && g.ceiling(power) == g.count() - 1u && !cpuPolicy_.perfMax', ' && !cpuPolicy_.perfMax', 'the level word hides'),
+    'the word is never compared': (D, '++fc.fcChecks % 16', '++fc.fcChecks', 'the firmware'),
+    'a word that differs is believed': (D, 'have && unsigned(word) == sample.requested() &&', 'have &&', 'the level word is never believed'),
+    'the word ends a lost request': (D, '        !retry_[d].uncertain() && ++fc', '        ++fc', 'the level word says nothing of a lost'),
+    'the receive half is mapped for writing': (D, 'scmi::kMboxRxBytes, kIOMapReadOnly)', 'scmi::kMboxRxBytes)', '0'),
     'a FastChannel write over a held level': (D, '    if (ds.held.on && want > ds.held.level) want = ds.held.level;\n    sent =', '    sent =', 'a pass that raises'),
     'a hold is stamped before its write': (W, 'held = {true, cap, mach_absolute_time()};', 'held = {true, cap, stamp};', 'a callback takes the clusters after'),
     'the clusters come back without a reading': (D, 'if (ds.held.on && cool && sweepAt_ > ds.held.at) {', 'if (ds.held.on) {', '2'),
@@ -178,8 +187,8 @@ def mutant(name, names):
             return 'DOES NOT BUILD ' + built.stdout[:600]
         numbers = by.split() if re.fullmatch(r'[\d\- ]+', by) else [str(next(i for i, n in enumerate(names) if n.startswith(by)))]
         numbers = [str(int(n) + len(names) if int(n) < 0 else n) for n in numbers]
-        for n in numbers:
-            r = subprocess.run([Path(temp) / 'out/thermal_stall', n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for n, *mode in [[n, *mode] for n in numbers for mode in ([], ['-m'])]:
+            r = subprocess.run([Path(temp) / 'out/thermal_stall', n, *mode], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if r.returncode:
                 return None
         return 'NOT NOTICED by ' + ' '.join(numbers)
@@ -213,7 +222,7 @@ def main():
             bad = sum(why is not None for why in missed)
             print(f'thermal_stall: {len(MUTANTS)} faults, ' + (f'{bad} NOT NOTICED' if bad else 'all noticed'))
             return 1 if bad else 0
-        scenes = [options.scene] if options.scene else [[str(i)] for i in range(len(names))]
+        scenes = [options.scene] if options.scene else [[str(i), *mode] for mode in ([], ['-m']) for i in range(len(names))]   # -m: the level by message only
         text, failed = run(binary, scenes, ['-v'] if options.v else [])
         print(text)
         print(f'thermal_stall: {len(scenes)} scenes, ' + (f'{len(failed)} FAILED: {" ".join(failed)}' if failed else 'all passed'))
