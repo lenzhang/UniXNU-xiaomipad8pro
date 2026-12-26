@@ -211,6 +211,7 @@ struct DirectHostKernelDraw {
     uint64_t sampled[16];          // fragment texture addresses of bindless set 1
     uint8_t samplerCount;
     uint32_t samplers[16][4];      // the TEX_SAMP_0..3 words of the sampler slots in the bindless heaps
+    uint8_t depthFormat, separateStencil, samples; // DEPTH6_* (1: 16 bits, 4: 32), a stencil plane of its own, the pass's samples
 };
 struct DirectHostKernelDispatch {
     uint64_t ordinal;

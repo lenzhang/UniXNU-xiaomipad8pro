@@ -233,7 +233,7 @@ struct PvrtcImage {
     }
 };
 
-// The nearest or (plane 1) farthest depth of a pixel's samples.
+// Depth of a pixel's samples: plane is MTLMultisampleDepthResolveFilter, 0 the first, 1 the nearest, 2 the farthest.
 struct ResolvedDepth { float value [[depth(any)]]; };
 
 fragment ResolvedDepth depth_resolve_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
@@ -243,9 +243,16 @@ fragment ResolvedDepth depth_resolve_fs(float4 position [[position]], constant p
     float value = samples.read(pixel, 0);
     for (uint i = 1; i < samples.get_num_samples(); ++i) {
         const float next = samples.read(pixel, i);
-        value = codec.plane ? max(value, next) : min(value, next);
+        value = codec.plane == 0 ? value : codec.plane == 1 ? min(value, next) : max(value, next);
     }
     return {value};
+}
+
+// Every sample as it is, into depth that has as many.
+fragment ResolvedDepth depth_samples_fs(float4 position [[position]], uint sample [[sample_id]],
+                                        depth2d_ms<float> samples [[texture(0)]])
+{
+    return {samples.read(uint2(position.xy), sample)};
 }
 
 static int4 pvrtc_colour(uint bits, bool second)

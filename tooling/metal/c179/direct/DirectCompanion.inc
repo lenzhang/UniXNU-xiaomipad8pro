@@ -149,12 +149,12 @@ static NAMDirectCompanion* directCompanion(NAMDirectTexture* texture, const tex:
 
 // A pipeline with one colour attachment of `format`, or one depth attachment.
 static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSString* fragment, MTLPixelFormat format,
-                                                      bool depth = false)
+                                                      bool depth = false, NSUInteger samples = 1)
 {
     static std::mutex* mutex = new std::mutex;
     static NSMutableDictionary* pipelines = [NSMutableDictionary dictionary];
     static id<MTLLibrary> library;
-    NSArray* key = @[[NSValue valueWithNonretainedObject:device], fragment, @(format)];
+    NSArray* key = @[[NSValue valueWithNonretainedObject:device], fragment, @(format), @(samples)];
     std::lock_guard lock(*mutex);
     if (id<MTLRenderPipelineState> known = pipelines[key])
         return known;
@@ -168,6 +168,7 @@ static id<MTLRenderPipelineState> directCodecPipeline(id<MTLDevice> device, NSSt
     desc.label = @"video-codec";
     desc.vertexFunction = [library newFunctionWithName:@"video_codec_vs"];
     desc.fragmentFunction = [library newFunctionWithName:fragment];
+    desc.rasterSampleCount = samples;
     if (depth)
         desc.depthAttachmentPixelFormat = format;
     else
@@ -203,13 +204,16 @@ static void directCodecPass(NAMDirectCommandBuffer* commands, NSString* fragment
     [encoder endEncoding];
 }
 
-// MTLMultisampleDepthResolveFilterMin and Max: a draw per slice that writes the nearest or farthest of a pixel's samples.
-static void directDepthResolve(NAMDirectCommandBuffer* commands, const DirectConversion& item)
+// A draw per slice: a pixel's first, nearest or farthest sample (MTLMultisampleDepthResolveFilter), or every sample into
+// a texture that has as many.
+static void directDepthCopy(NAMDirectCommandBuffer* commands, const DirectConversion& item)
 {
     static id<MTLDepthStencilState> always;
     [commands recordConversions:^{
         auto* device = commands.device;
-        auto pipeline = directCodecPipeline(device, @"depth_resolve_fs", item.resolve.pixelFormat, true);
+        const NSUInteger samples = item.resolve.sampleCount;
+        auto pipeline = directCodecPipeline(device, samples > 1 ? @"depth_samples_fs" : @"depth_resolve_fs",
+                                            item.resolve.pixelFormat, true, samples);
         id<MTLDepthStencilState> state;
         @synchronized(NAMDirectCompanion.class) {
             if (always.device != device) {
@@ -220,7 +224,7 @@ static void directDepthResolve(NAMDirectCommandBuffer* commands, const DirectCon
             state = always;
         }
         piano_video_codec uniforms{};
-        uniforms.plane = item.maximum;
+        uniforms.plane = u32(item.filter);
         const NSUInteger width = std::max<NSUInteger>(1, item.resolve.width >> item.resolveLevel);
         const NSUInteger height = std::max<NSUInteger>(1, item.resolve.height >> item.resolveLevel);
         for (NSUInteger slice = 0; slice < item.slices; ++slice) {
@@ -437,7 +441,7 @@ static void directFinishConversions(NAMDirectEncoder* encoder)
     try {
         for (const auto& item : conversions)
             if (item.resolve && item.write)
-                directDepthResolve(encoder.commandBuffer, item);
+                directDepthCopy(encoder.commandBuffer, item);
         for (const auto& item : conversions)
             if (item.write && !item.resolve && !directCodec(item.texture))
                 directCopyTightPlane(encoder.commandBuffer, item.texture, true);
@@ -480,48 +484,112 @@ static bool directConvertedAttachment(__unsafe_unretained id<MTLTexture> texture
            directAttachmentFacts((NAMDirectTexture*)texture).converted;
 }
 
-// Replaces a depth resolve whose filter the hardware lacks by a store of the samples, for directDepthResolve.
-static void directFilteredDepth(MTLRenderPassDescriptor* __strong& pass, MTLRenderPassDescriptor* descriptor,
-                                std::vector<DirectConversion>& after)
+// Whether a pass has a 16-bit multisample depth beside a stencil. The textures may still be foreign ones, or nil.
+static bool directSplitDepth16(__unsafe_unretained id<MTLTexture> depth, __unsafe_unretained id<MTLTexture> stencil)
+{
+    if (!depth || !stencil || ![depth isKindOfClass:NAMDirectTexture.class])
+        return false;
+    const auto facts = directAttachmentFacts((NAMDirectTexture*)depth);
+    return directDepth16BesideStencil(facts.format, facts.samples);
+}
+
+// The 32-bit image such a pass draws its depth into. Without memory where nothing goes in or comes out of it.
+static NAMDirectTexture* directSplitDepthImage(NAMDirectTexture* texture, bool memoryless)
+{
+    @synchronized(texture) {
+        if (auto* known = texture->_splitDepth[memoryless])
+            return known;
+        MTLTextureDescriptor* desc = [texture.descriptor copy];
+        desc.pixelFormat = MTLPixelFormatDepth32Float;
+        desc.storageMode = memoryless ? MTLStorageModeMemoryless : MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageRenderTarget | (memoryless ? 0 : MTLTextureUsageShaderRead);
+        auto* image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
+        if (!image)
+            throw std::runtime_error("Direct 32-bit depth allocation failed");
+        return texture->_splitDepth[memoryless] = image;
+    }
+}
+
+// The area a pass draws: the least of its attachments' levels and the size it asks for.
+static MTLSize directPassArea(MTLRenderPassDescriptor* descriptor)
+{
+    MTLSize area = MTLSizeMake(descriptor.renderTargetWidth ?: NSUIntegerMax, descriptor.renderTargetHeight ?: NSUIntegerMax, 1);
+    const auto fit = [&](MTLRenderPassAttachmentDescriptor* input) {
+        if (id<MTLTexture> texture = input.texture) {
+            area.width = std::min(area.width, std::max<NSUInteger>(1, texture.width >> input.level));
+            area.height = std::min(area.height, std::max<NSUInteger>(1, texture.height >> input.level));
+        }
+    };
+    for (NSUInteger i = 0; i < 8; ++i)
+        fit(descriptor.colorAttachments[i]);
+    fit(descriptor.depthAttachment);
+    fit(descriptor.stencilAttachment);
+    return area;
+}
+
+// Draws the depth of a pass elsewhere, or stores its samples, where the hardware cannot do what it asks for: 16-bit
+// multisample depth beside a stencil, and a resolve with a min or max filter. directDepthCopy does the rest, before the
+// pass (what it loads) and after it.
+static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassDescriptor* __strong& pass,
+                                MTLRenderPassDescriptor* descriptor, std::vector<DirectConversion>& after)
 {
     auto* input = descriptor.depthAttachment;
     const auto action = input.storeAction;
     const auto filter = input.depthResolveFilter;
-    if (!input.resolveTexture || (filter != MTLMultisampleDepthResolveFilterMin && filter != MTLMultisampleDepthResolveFilterMax) ||
-        action == MTLStoreActionStore || action == MTLStoreActionDontCare || ![input.texture isKindOfClass:NAMDirectTexture.class] ||
-        ![input.resolveTexture isKindOfClass:NAMDirectTexture.class])
+    if (![input.texture isKindOfClass:NAMDirectTexture.class] || action > MTLStoreActionUnknown)
         return;
     auto* texture = (NAMDirectTexture*)input.texture;
-    auto* resolve = (NAMDirectTexture*)input.resolveTexture;
+    const bool open = action == MTLStoreActionUnknown;
+    const bool split = directSplitDepth16(texture, descriptor.stencilAttachment.texture);
+    const bool resolves = [input.resolveTexture isKindOfClass:NAMDirectTexture.class] &&
+                          (open || (action & MTLStoreActionMultisampleResolve));
+    const bool filtered = resolves && (filter == MTLMultisampleDepthResolveFilterMin || filter == MTLMultisampleDepthResolveFilterMax);
+    if (!split && !filtered)
+        return;
     const NSUInteger layers = std::max<NSUInteger>(1, descriptor.renderTargetArrayLength);
-    const NSUInteger width = descriptor.renderTargetWidth ?: texture.width, height = descriptor.renderTargetHeight ?: texture.height;
-    // Bounds, before the pass runs: the resolve draws address this level and these slices.
-    if (texture.sampleCount < 2 || resolve.sampleCount != 1 || resolve.pixelFormat != texture.pixelFormat ||
+    const auto area = directPassArea(descriptor);
+    // Bounds, before the pass runs: the draws address this level and these slices.
+    if (texture.sampleCount < 2 || input.level || input.slice >= texture.arrayLength || layers > texture.arrayLength - input.slice)
+        throw std::invalid_argument("invalid Direct depth attachment");
+    auto* resolve = resolves ? (NAMDirectTexture*)input.resolveTexture : nil;
+    if (resolve && (resolve.sampleCount != 1 || resolve.pixelFormat != texture.pixelFormat ||
         resolve.storageMode == MTLStorageModeMemoryless || input.resolveLevel >= resolve.mipmapLevelCount ||
-        resolve.textureType == MTLTextureType3D || input.resolveSlice + layers > resolve.numFaces * resolve.arrayLength ||
-        input.slice + layers > texture.arrayLength || std::max<NSUInteger>(1, resolve.width >> input.resolveLevel) < width ||
-        std::max<NSUInteger>(1, resolve.height >> input.resolveLevel) < height)
+        resolve.textureType == MTLTextureType3D || input.resolveSlice >= resolve.numFaces * resolve.arrayLength ||
+        layers > resolve.numFaces * resolve.arrayLength - input.resolveSlice ||
+        std::max<NSUInteger>(1, resolve.width >> input.resolveLevel) < area.width ||
+        std::max<NSUInteger>(1, resolve.height >> input.resolveLevel) < area.height))
         throw std::invalid_argument("invalid Direct resolve attachment");
     if (!pass)
         pass = [descriptor copy];
-    if (texture.storageMode == MTLStorageModeMemoryless) {
+    const bool memory = texture.storageMode != MTLStorageModeMemoryless;
+    auto* samples = texture;
+    if (split) {
+        const bool loads = memory && input.loadAction == MTLLoadActionLoad;
+        const bool stores = memory && (open || (action & MTLStoreActionStore));
+        samples = directSplitDepthImage(texture, !loads && !stores && !resolves);
+        if (loads)
+            directDepthCopy(commands, {texture, 0, 1, input.slice, layers, true, samples, 0, input.slice, area.width, area.height});
+        if (stores)
+            after.push_back({samples, 0, 1, input.slice, layers, !open, texture, 0, input.slice, area.width, area.height,
+                             MTLMultisampleDepthResolveFilterSample0, MTLStoreActionStore});
+    } else if (!memory) {
         // The samples have to outlive the pass.
         MTLTextureDescriptor* desc = [texture.descriptor copy];
         desc.storageMode = MTLStorageModePrivate;
         desc.usage |= MTLTextureUsageShaderRead;
-        auto* backed = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
-        if (!backed)
+        samples = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
+        if (!samples)
             throw std::runtime_error("Direct depth resolve allocation failed");
         if (pass.stencilAttachment.texture == texture)
-            pass.stencilAttachment.texture = backed;
-        texture = backed;
+            pass.stencilAttachment.texture = samples;
     }
-    pass.depthAttachment.texture = texture;
+    pass.depthAttachment.texture = samples;
     pass.depthAttachment.resolveTexture = nil;
-    if (action != MTLStoreActionUnknown)
+    if (!open && action != MTLStoreActionDontCare)
         pass.depthAttachment.storeAction = MTLStoreActionStore;
-    after.push_back({texture, 0, 1, input.slice, layers, action != MTLStoreActionUnknown, resolve, input.resolveLevel,
-                     input.resolveSlice, width, height, filter == MTLMultisampleDepthResolveFilterMax});
+    if (resolve)
+        after.push_back({samples, 0, 1, input.slice, layers, !open, resolve, input.resolveLevel, input.resolveSlice,
+                         area.width, area.height, filter, MTLStoreActionMultisampleResolve});
 }
 
 // The pass with every coded colour attachment replaced by its companion. Records the decodes the pass needs
@@ -530,7 +598,7 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                                                     std::vector<DirectConversion>& after)
 {
     MTLRenderPassDescriptor* pass = nil;
-    directFilteredDepth(pass, descriptor, after);
+    directReplacedDepth(commands, pass, descriptor, after);
     const auto replace = [&](NAMDirectTexture* texture, NSUInteger level, NSUInteger slice, bool load, bool store) -> NAMDirectTexture* {
         if (directStoresCompanion(texture)) {
             const auto format = MTLPixelFormat(tex::format_info(texture->layout->spec().format).metal);

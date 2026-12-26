@@ -304,60 +304,69 @@ void run_pvrtc(unsigned format)
     require(!wrong, "PVRTC " + std::to_string(format) + " differs from Apple's device");
 }
 
-// The depth resolve filters: Apple's own resolve and depth_resolve_fs reduce the same samples of a slanted plane.
-void run_depth_resolve(bool maximum)
+// The depth resolve filters: Apple's own resolve and depth_resolve_fs reduce the same samples of a slanted plane. With
+// `copied` depth_samples_fs first moves the samples to a texture of `format`, as 16-bit depth beside a stencil does.
+void run_depth_resolve(MTLMultisampleDepthResolveFilter filter, MTLPixelFormat format, bool copied)
 {
-    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:W height:H mipmapped:NO];
+    auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:W height:H mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     desc.storageMode = MTLStorageModePrivate;
     id<MTLTexture> resolved[2] = {[device newTextureWithDescriptor:desc], [device newTextureWithDescriptor:desc]};
     desc.textureType = MTLTextureType2DMultisample;
     desc.sampleCount = 4;
     id<MTLTexture> samples = [device newTextureWithDescriptor:desc];
+    desc.pixelFormat = MTLPixelFormatDepth32Float;
+    id<MTLTexture> moved = copied ? [device newTextureWithDescriptor:desc] : samples;
     auto* state = [MTLDepthStencilDescriptor new];
     state.depthWriteEnabled = YES;
     id<MTLDepthStencilState> write = [device newDepthStencilStateWithDescriptor:state];
     auto commands = [queue commandBuffer];
-    for (unsigned pass = 0; pass < 2; ++pass) {
+    // The plane with Apple's resolve, the copy of its samples, our resolve.
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass == 1 && !copied)
+            continue;
         auto* p = [MTLRenderPipelineDescriptor new];
         p.vertexFunction = [pass ? codecs : probes newFunctionWithName:pass ? @"video_codec_vs" : @"slope_vs"];
-        p.fragmentFunction = pass ? [codecs newFunctionWithName:@"depth_resolve_fs"] : nil;
-        p.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        p.rasterSampleCount = pass ? 1 : 4;
+        p.fragmentFunction = pass ? [codecs newFunctionWithName:pass == 1 ? @"depth_samples_fs" : @"depth_resolve_fs"] : nil;
+        id<MTLTexture> output = pass == 0 ? samples : pass == 1 ? moved : resolved[1];
+        p.depthAttachmentPixelFormat = output.pixelFormat;
+        p.rasterSampleCount = output.sampleCount;
         NSError* error = nil;
         id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:&error];
         require(pipeline != nil, error.localizedDescription.UTF8String ?: "depth pipeline");
         auto* target = [MTLRenderPassDescriptor renderPassDescriptor];
-        target.depthAttachment.texture = pass ? resolved[1] : samples;
+        target.depthAttachment.texture = output;
         target.depthAttachment.loadAction = MTLLoadActionClear;
         target.depthAttachment.storeAction = pass ? MTLStoreActionStore : MTLStoreActionStoreAndMultisampleResolve;
         if (!pass) {
             target.depthAttachment.resolveTexture = resolved[0];
-            target.depthAttachment.depthResolveFilter = maximum ? MTLMultisampleDepthResolveFilterMax : MTLMultisampleDepthResolveFilterMin;
+            target.depthAttachment.depthResolveFilter = filter;
         }
         piano_video_codec uniforms{};
-        uniforms.plane = maximum;
+        uniforms.plane = uint32_t(filter);
         auto encoder = [commands renderCommandEncoderWithDescriptor:target];
         [encoder setRenderPipelineState:pipeline];
         [encoder setDepthStencilState:write];
-        [encoder setFragmentTexture:pass ? samples : nil atIndex:0];
+        [encoder setFragmentTexture:pass == 0 ? nil : pass == 1 ? samples : moved atIndex:0];
         [encoder setFragmentBytes:&uniforms length:sizeof uniforms atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         [encoder endEncoding];
     }
+    const NSUInteger size = format == MTLPixelFormatDepth16Unorm ? 2 : 4;
     id<MTLBuffer> bytes[2];
     auto blit = [commands blitCommandEncoder];
     for (unsigned i = 0; i < 2; ++i) {
-        bytes[i] = [device newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+        bytes[i] = [device newBufferWithLength:W * H * size options:MTLResourceStorageModeShared];
         [blit copyFromTexture:resolved[i] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
-                     toBuffer:bytes[i] destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+                     toBuffer:bytes[i] destinationOffset:0 destinationBytesPerRow:W * size destinationBytesPerImage:W * H * size];
     }
     [blit endEncoding];
     finish(commands);
-    const auto* apple = static_cast<const float*>(bytes[0].contents);
-    require(apple[0] != apple[1] && apple[0] != apple[W], "the plane is slanted");
-    printf("depth  %-14s %s\n", maximum ? "max" : "min", memcmp(apple, bytes[1].contents, W * H * 4) ? "differs" : "equal");
-    require(!memcmp(apple, bytes[1].contents, W * H * 4), "depth resolve differs from Apple's filter");
+    const auto* apple = static_cast<const uint8_t*>(bytes[0].contents);
+    require(memcmp(apple, apple + size, size) && memcmp(apple, apple + W * size, size), "the plane is slanted");
+    static constexpr const char* names[] = {"sample 0", "min", "max"};
+    printf("depth  %-8s %2zu bits%s %s\n", names[filter], size_t(size * 8), copied ? ", copied" : "", memcmp(apple, bytes[1].contents, W * H * size) ? "differs" : "equal");
+    require(!memcmp(apple, bytes[1].contents, W * H * size), "depth resolve differs from Apple's filter");
 }
 
 } // namespace
@@ -412,9 +421,9 @@ int main(int argc, char** argv)
                 try { run_pvrtc(format); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
-            for (const bool maximum : {false, true}) {
-                if (getenv("FORMAT")) continue;
-                try { run_depth_resolve(maximum); }
+            for (unsigned test = 0; test < 12 && !getenv("FORMAT"); ++test) {
+                try { run_depth_resolve(MTLMultisampleDepthResolveFilter(test % 3),
+                                        test < 6 ? MTLPixelFormatDepth32Float : MTLPixelFormatDepth16Unorm, test / 3 % 2); }
                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
             }
             if (failed) return 1;
