@@ -802,7 +802,12 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         const unsigned fcc[] = {1000, 2000, 3000, 4000};
         const unsigned icl[] = {500, 1500, 2000, 2500};
         for (unsigned i = 0; i < 4; ++i) {
-            poll(500);
+            constexpr int pump[] = {800, 2300, 3000, 3300};
+            constexpr int buck[] = {0, 450, 1300, 1950};
+            d.adc.ibus_ma = pump[i];
+            y.buck_ibus_valid = y.buck_readback = 1;
+            y.buck_ibus_ma = buck[i];
+            poll(700);
             CHECK(plan.out.buck_icl_ma == icl[i] && plan.out.buck_fcc_ma == fcc[i],
                   "parallel votes %u/%u, expected %u/%u", plan.out.buck_fcc_ma, plan.out.buck_icl_ma, fcc[i], icl[i]);
             y.buck_icl_set_ma = plan.out.buck_icl_ma;
@@ -999,7 +1004,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     poll(500);
     CHECK(plan.ibus_target_ma == prev_bus - 200, "120 C reduces the bus limit by 200 mA");
     st.derate_ma = 1050;
-    poll(500);
+    poll(700);
     CHECK(plan.ibus_target_ma == 1000, "die derate floors at 1000 mA");
     d.adc.tdie_dc = 1249;
     poll(500);

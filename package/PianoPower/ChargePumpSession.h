@@ -99,7 +99,7 @@ typedef struct {
     uint8_t buck_pending;    /* an input or charge current write of the buck not answered yet */
     uint8_t buck_ibus_valid;
     int32_t buck_ibus_ma;
-    uint8_t buck_readback;   /* measured ICL at or below 500 mA after the buck writes */
+    uint8_t buck_readback;   /* confirmed input pause or resumed vote after the buck writes */
     uint8_t safety_stop;     /* a charging prohibition, or missing live safety evidence */
     uint8_t source_loan;     /* G3: a reverse-VBUS source loan is admitted or live: the pump stands down cleanly
                               * (a clean stop, never a fault strike or latch; restart only once the loan is gone) */
@@ -145,7 +145,8 @@ typedef struct {
     uint8_t taper_polls;     /* consecutive CV polls with the measured battery current under the taper end */
     uint8_t stall_polls;     /* consecutive CC polls with next to nothing on the bus */
     uint8_t cell_zone, cell_zone_valid, cold_fv;
-    uint8_t skin_stage;
+    uint8_t skin_stage, parallel_done;
+    uint64_t boost_ms, decrease_ms;
     uint8_t connector_stops, battery_temp_stops, battery_current_stops, safety_stops;
 } PianoCpState;
 
@@ -182,7 +183,7 @@ typedef struct {
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */
 #define PIANO_CPS_TAPER_IBAT_MA 3000      /* the taper end: measured battery current under this ... */
 #define PIANO_CPS_TAPER_POLLS 3           /* ... for three consecutive CV polls (stock: > 3 samples, same window) */
-#define PIANO_CPS_REQ_MIN_MV 5000u
+#define PIANO_CPS_REQ_MIN_MV 6000u
 #define PIANO_CPS_REQ_MAX_MV 11000u       /* = BUSOVP (CP-SPEC 11000): the request never reaches the trip */
 #define PIANO_CPS_APDO_MIN_MA 1500u
 #define PIANO_CPS_WAKE_SETTLE_MS 3000u    /* awake this long before a session may start (and after every wake) */

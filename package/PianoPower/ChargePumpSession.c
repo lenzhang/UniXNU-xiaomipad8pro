@@ -20,7 +20,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define OPEN_STEP_MV 40u           /* +40 mV each, */
 #define OPEN_TRIES 10u             /* at most 10, */
 #define OPEN_IBUS_MA 600           /* until the pump carries this on the bus */
-#define CC_MS 500u                 /* OWNER-0450 */
+#define CC_MS 700u                 /* PPS constant current, X5706-5712 */
 #define STALL_POLLS 10u            /* CC with less than OPEN_IBUS_MA on the bus this many polls in a row: the current does not rise */
 #define STALL_TARGET_MA 1000u      /* ... while at least this is wanted there */
 #define CV_MS 500u
@@ -29,8 +29,6 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define REG_BAND_BELOW_MA 200      /* the bus held within 200 mA below the target */
 #define GUARD_STOP_LIMIT 3u
 #define IBAT_HEADROOM_MA 400
-#define REG_ABOVE_MA 100
-#define REG_WELL_ABOVE_MA 500
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
 #define VBUS_STAGE_MARGIN_MV 1200  /* the pump's bus at most 2 x VBAT + 1200 at the stage */
 #define VBUS_REQ_MARGIN_MV 2000    /* the request at most 2 x VBAT + 2000; the pump's bus above that: a fault */
@@ -315,7 +313,13 @@ static void step(Ctx *x, int dir, unsigned n)
     const uint32_t top = ceiling_mv(x);
     const uint32_t mv = dir > 0 ? umin(x->s->req_mv + d, top) :
                                   (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d : PIANO_CPS_REQ_MIN_MV);
-    (void)ask_pps(x, mv, 0);
+    const uint32_t previous = x->s->req_mv;
+    const uint32_t floor = umax(x->sys->apdo_min_mv, (uint32_t)x->sys->vbat_max_mv * 2u);
+    const uint32_t next = umax(mv, (floor + 19u) / 20u * 20u);
+    if (next != previous && ask_pps(x, next, 0)) {
+        if (next > previous) x->s->boost_ms = x->now;
+        else x->s->decrease_ms = x->now;
+    }
 }
 
 /* ---- the end of a session ---- */
@@ -554,31 +558,36 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     const PianoCpSys *y = x->sys;
     const uint32_t source = request_budget(x, s->req_mv);
     const uint32_t budget = source > SOURCE_HEADROOM_MA ? source - SOURCE_HEADROOM_MA : 0;
-    uint32_t applied_fcc = y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0;
+    if (y->vbat_max_mv >= 4480) s->parallel_done = 1;
+    const int parallel = !cv && !s->parallel_done && (s->curve.profile == PIANO_CHG_CP_FFC || target >= 9000);
     const uint32_t live = y->buck_ibus_valid && y->buck_ibus_ma > 0 ? (uint32_t)y->buck_ibus_ma : 0;
-    /* Reserve the pending vote until there is a current observation taken after its ACK. */
-    uint32_t buck = y->buck_ibus_valid ? live : y->buck_icl_set_ma;
-    if (y->buck_pending || y->buck_icl_set_ma != kBuckIcl[s->buck_step] || y->buck_fcc_set_ma != kBuckFcc[s->buck_step]) {
-        buck = umax(buck, kBuckIcl[s->buck_step]);
-        if (s->buck_step) applied_fcc = umax(applied_fcc, kBuckFcc[s->buck_step]);
+    const uint32_t pump = x->drv->adc.ibus_ma > 0 ? (uint32_t)x->drv->adc.ibus_ma : 0;
+    const uint32_t combined = pump + live;
+    const unsigned old = s->buck_step;
+    const int confirmed = !y->buck_pending && y->buck_readback && y->buck_ibus_valid &&
+                          y->buck_icl_set_ma == kBuckIcl[old] && y->buck_fcc_set_ma == kBuckFcc[old];
+    uint32_t buck = confirmed ? live : umax(live, umax(y->buck_icl_set_ma, kBuckIcl[old]));
+    uint32_t fcc = y->buck_icl_set_ma ? y->buck_fcc_set_ma : 0;
+    if (!confirmed && old) fcc = umax(fcc, kBuckFcc[old]);
+    uint32_t stage = umin(s->initial_ibus_ma, s->derate_ma);
+    if (!parallel) s->buck_step = 0;
+    else if (confirmed) {
+        /* X4330-4342,4665-4711. Test actual combined draw. Reserve
+         * the new ICL before a raise and keep the prior load on a cut. */
+        const unsigned want = target > 10000 && combined > 5200 ? 4 :
+                              target > 8000 && combined > 4200 ? 3 :
+                              target > 5000 && combined > 2700 ? 2 : 1;
+        if (want > old) {
+            buck = umax(buck, kBuckIcl[want]);
+            stage = umin(stage, budget > buck ? budget - buck : 0);
+            if (pump <= stage) {
+                s->buck_step = (uint8_t)want;
+                fcc = kBuckFcc[want];
+            }
+        } else s->buck_step = (uint8_t)want;
     }
-    unsigned want = !cv && y->vbat_max_mv < 4480 ?
-        (target > 10000 && source > 5200 ? 4 : target > 8000 && source > 4200 ? 3 :
-         target > 5000 && source > 2700 ? 2 : target >= 3500 && source >= 2000 ? 1 : 0) : 0;
-    /* Wired rows with a parallel vote allow at most 3500 mA PMIC FCC. */
-    if (s->skin_stage) want = umin(want, 3);
-    uint32_t stage = umin(target > applied_fcc ? (target - applied_fcc) / 2 : 0,
-                          budget > buck ? budget - buck : 0);
-    if (s->buck_step > want) s->buck_step = (uint8_t)want;
-    if (s->buck_step < want && !y->buck_pending && y->buck_icl_set_ma == kBuckIcl[s->buck_step] &&
-        y->buck_fcc_set_ma == kBuckFcc[s->buck_step]) {
-        const unsigned next = s->buck_step + 1;
-        const uint32_t share = umax(kBuckIcl[next], live);
-        const uint32_t next_stage = umin((target - kBuckFcc[next]) / 2, budget > share ? budget - share : 0);
-        stage = umin(stage, next_stage);
-        if (x->drv->adc.ibus_ma <= (int32_t)umin(next_stage, PIANO_CPS_STAGE_IBUS_MA)) s->buck_step++;
-    }
-    return stage;
+    stage = umin(stage, budget > buck ? budget - buck : 0);
+    return umin(stage, target > fcc ? (target - fcc) / 2 : 0);
 }
 
 static void request_error(Ctx *x)
@@ -639,27 +648,36 @@ static int regulate(Ctx *x, int cv)
     const int32_t ibat = y->ibat_a_ma + y->ibat_b_ma;
     const int32_t t = (int32_t)ibus_target;
     s->consecutive_i2c = 0;
-    /* sim (fork B): above the stage window step down by the excess (at least one step); never step up within 100 mV of it */
-    const int32_t window = 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV;
-    if (vbus > window) {
-        unsigned n = (unsigned)((vbus - window) / (int32_t)REG_STEP_MV) + 1u;
-        n = n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
-        step(x, -1, n);
-    } else if (ibus > t + REG_WELL_ABOVE_MA || ibus > (int32_t)PIANO_CPS_STAGE_IBUS_MA) {
-        unsigned n = (unsigned)((ibus - t) / REG_IBUS_PER_STEP_MA);
-        n = n < 1u ? 1u : n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
-        step(x, -1, n);
-    } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target) step(x, -1, 1);
-    else if (ibus < t - REG_BAND_BELOW_MA && ibat <= (int32_t)target - IBAT_HEADROOM_MA &&
-             vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(s) - CV_HOLD_MV)) {
-        unsigned n = 1u;
-        if (!cv && t - ibus > 400) {
-            n = (unsigned)(t - ibus) / (REG_IBUS_PER_STEP_MA * 2u);
-            if (n < 1u) n = 1u;
-            if (n > 5u) n = 5u;
-            while (n > 1u && vbus + (int32_t)(n * REG_STEP_MV) >= window - 100) n--;
+    const int32_t gap = (int32_t)target - ibat;
+    const int down = ibus > t || gap < 0;
+    const int up = ibus + REG_BAND_BELOW_MA <= t && gap >= IBAT_HEADROOM_MA;
+    const int32_t room = cv_mv(s) - y->vbat_max_mv;
+    if (cv) {
+        if (down) {
+            unsigned n = ibus > t ? (unsigned)(ibus - t) / REG_IBUS_PER_STEP_MA : 1u;
+            step(x, -1, umin(umax(n, 1u), REG_DOWN_MAX_MV / REG_STEP_MV));
+        } else if (up && room >= 19) step(x, 1, 1);
+    } else if (down || up) {
+        /* X4423-4477. The signed total gauge gap selects the step, the
+         * pump ADC and total envelope independently select direction. */
+        const int32_t g = iabs(gap);
+        unsigned mv = g >= 4000 ? 200 : g >= 3000 ? 160 : g >= 2000 ? 140 :
+                      g >= 1000 ? 80 : g >= 600 ? 40 : 20;
+        if (s->cell_zone == 8) mv = umin(mv, 80);
+        if (up) {
+            /* Spend at most the remaining stage budget at the regulator's
+             * 140 mA per unit, including any pending PMIC load. A large
+             * battery gap alone can command a step past the input trip. */
+            mv = umin(mv, (unsigned)(t - ibus) / REG_IBUS_PER_STEP_MA * REG_STEP_MV);
+            if (room < 19) return 1;
+            if ((int32_t)mv > 2 * (room - 9)) mv = 20;
+            const int32_t window = 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV;
+            while (mv && vbus + (int32_t)mv > window) mv -= REG_STEP_MV;
+            if (!mv) return 1;
         }
-        step(x, +1, n);
+        if (s->decrease_ms && mv == REG_STEP_MV &&
+            (x->now < s->decrease_ms + 1000 || (up && x->now < s->boost_ms + 2000))) return 1;
+        step(x, down ? -1 : 1, mv / REG_STEP_MV);
     }
     return 1;
 }
@@ -746,6 +764,8 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->active_attach = sys->attach_seq;
             s->active_service = sys->service_generation;
             s->mca_authority = 1;
+            s->parallel_done = 0;
+            s->boost_ms = s->decrease_ms = 0;
             s->buck_step = s->taper_polls = s->stall_polls = 0;
             s->pps_confirmed_ms = s->pps_sent_ms = 0;
             s->derate_ma = PIANO_CPS_STAGE_IBUS_MA;
@@ -837,6 +857,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         s->next_ms = now + OPEN_STEP_MS;
         break;
     case PIANO_CPS_CC:
+        if (sys->vbat_max_mv >= 4480) {s->parallel_done = 1; s->buck_step = 0;}
         if (now < s->next_ms) break;
         s->next_ms = now + CC_MS;
         if (sys->vbat_max_mv >= cv_mv(s) - CV_ENTER_MV) {

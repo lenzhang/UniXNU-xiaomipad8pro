@@ -449,18 +449,18 @@ void busOcpTracksLiveCurrent() {
   Replay b;
   b.running();
   b.driver.adc.ibus_ma = 4200;
-  b.temp = 100;  // 10.0 C: the stock 8-13 C row, 4520 mA less the buck's 1000 (1760 mA bus), while live ibus is still 4200 mA
+  b.temp = 100;  // 10.0 C: the stock 8-13 C row, 4520 mA with the buck paused (2260 mA bus), while live ibus is still 4200 mA
   b.now += 800;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CC);
-  CHECK(b.plan.ibus_target_ma == 1760);
+  CHECK(b.plan.ibus_target_ma == 2260);
   // BUSOCP must stay above live 4200 mA + 1000 mA margin (= 5000 mA), never slashed to the new target's
   CHECK(b.state.busocp_ma >= 5000);
   // Once PPS steps down and live ibus follows to 1700 mA, BUSOCP follows the target
   b.driver.adc.ibus_ma = 1700;
   b.now += 800;
   b.step();
-  CHECK(b.state.busocp_ma >= 2750 && b.state.busocp_ma <= 3000);
+  CHECK(b.state.busocp_ma >= 3250 && b.state.busocp_ma <= 3500);
 }
 void consecutiveStepDownRenewsLease() {
   Replay b;

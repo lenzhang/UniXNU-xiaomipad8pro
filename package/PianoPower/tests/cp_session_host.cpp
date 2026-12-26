@@ -64,7 +64,7 @@ struct Bench {
     d.adc.ibus_ma = ibus; d.adc.vbus_mv = vbus; d.adc.vbat_mv = y.vbat_max_mv;
     if (!d.adc.tdie_dc) d.adc.tdie_dc = 600;
     const int32_t buck = y.buck_icl_set_ma ? int32_t(y.buck_fcc_set_ma) * 9 / 10 : 0;
-    y.buck_ibus_valid = 1; y.buck_ibus_ma = int32_t(y.buck_icl_set_ma) * 9 / 10;
+    y.buck_ibus_valid = 1; y.buck_ibus_ma = y.buck_icl_set_ma == 2000 ? 2000 : int32_t(y.buck_icl_set_ma) * 9 / 10;
     y.ibat_a_ma = y.ibat_b_ma = (ibus * 2 * 97 / 100 + buck) / 2;
     peakBattMw = std::max<unsigned>(peakBattMw, unsigned(y.ibat_a_ma + y.ibat_b_ma) * unsigned(y.vbat_max_mv) / 1000);
   }
@@ -407,12 +407,17 @@ static void stall() {
   b.capMa = 100;
   const uint64_t from = b.now;
   while (b.s.state == PIANO_CPS_CC && b.now < from + 20000) b.tick();
-  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_STALL && b.now - from >= 4500 && b.now - from <= 6000);
+  CHECK(b.s.exit_reason == PIANO_CPS_EXIT_STALL && b.now - from >= 6300 && b.now - from <= 7000);
   CHECK(b.until(PIANO_CPS_IDLE, 3000) && b.handbacks == 1);
-  // a dip shorter than that does not
+  // A short current dip with a controlled return stays below the
+  // independent trip. An abrupt return above it must stop immediately.
+  Bench surge;
+  CHECK(surge.toCC());
+  surge.capMa = 100; surge.ticks(40); surge.capMa = 100000; surge.tick();
+  CHECK(surge.p.exit_reason == PIANO_CPS_EXIT_BUS_HIGH);
   Bench c;
   CHECK(c.toCC());
-  for (int n = 0; n < 5; ++n) {c.capMa = 100; c.ticks(40); c.capMa = 100000; c.ticks(40);}
+  for (int n = 0; n < 5; ++n) {c.capMa = 100; c.ticks(40); c.capMa = 3800; c.ticks(40);}
   if (c.s.state != PIANO_CPS_CC || c.s.total_errors) std::printf("  dips: %s last %s errors %u\n", piano_cp_state_name(c.s.state), piano_cp_exit_name(c.s.exit_reason), c.s.total_errors);
   CHECK(c.s.state == PIANO_CPS_CC && !c.s.total_errors);
 }
@@ -585,26 +590,29 @@ static void derate() {
   Bench b;
   CHECK(b.toCC());
   b.ticks(200);
-  const uint32_t full = b.s.ibus_target_ma;
+  const uint32_t full = b.s.derate_ma;
   b.d.adc.tdie_dc = 1199; b.ticks(20);
-  CHECK(b.s.ibus_target_ma >= full);
-  b.d.adc.tdie_dc = 1200; b.ticks(5);
-  CHECK(b.s.ibus_target_ma == full - 200 || b.s.ibus_target_ma == full - 400);
+  CHECK(b.s.derate_ma == full);
+  const uint32_t before = b.s.ibus_target_ma;
+  b.d.adc.tdie_dc = 1200; b.ticks(7);
+  CHECK(b.s.derate_ma == before - 200);
   b.ticks(300);
   CHECK(b.s.state == PIANO_CPS_CC && b.s.derate_ma == 1000 && !b.s.total_errors);
-  b.d.adc.tdie_dc = 1140; b.ticks(5);
+  b.d.adc.tdie_dc = 1140; b.ticks(7);
   CHECK(b.s.derate_ma == 1050);              // back a quarter as fast
   // one pack 2 A above its share for two polls
   Bench o;
   CHECK(o.toCC());
   o.ticks(50);
   o.fault = [](Bench &x) {x.y.ibat_a_ma = 6900; x.y.ibat_b_ma = 100; x.y.t_skin_dc = 390;};
-  o.ticks(12);
+  o.ticks(14);
   CHECK(o.s.exit_reason == PIANO_CPS_EXIT_CELL_OCP);
 }
 
 static void allowlist() {
   const auto word = [](uint32_t mv, uint32_t ma) {return (mv / 20) << 16 | ma / 50;};
+  CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(5980, 3000), 4));
+  CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, word(6000, 3000), 4));
   CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, word(8100, 5000), 4) && piano_cp_write_allowed(PIANO_CHG_PPS, word(11000, 6000), 4));
   CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(11020, 5000), 4) && !piano_cp_write_allowed(PIANO_CHG_PPS, word(4980, 5000), 4));
   CHECK(!piano_cp_write_allowed(PIANO_CHG_PPS, word(9000, 6050), 4) && !piano_cp_write_allowed(PIANO_CHG_PPS, word(9000, 950), 4));
@@ -795,6 +803,22 @@ static void contactTrip() {
 
 int main() {
   contactTrip();
+  {
+    Bench b;
+    CHECK(b.toCC());
+    b.fault = [](Bench &r) {r.d.adc.ibus_ma = 2700; r.y.buck_ibus_ma = 0;};
+    b.tick(700);
+    CHECK(b.s.buck_step == 1);
+    b.fault = [](Bench &r) {r.d.adc.ibus_ma = 2700; r.y.buck_ibus_ma = 1;};
+    b.y.buck_readback = 0; b.tick(700);
+    CHECK(b.s.buck_step == 1);
+    b.y.buck_readback = 1; b.tick(700);
+    CHECK(b.s.buck_step == 2);
+    b.y.vbat_max_mv = 4480; b.tick();
+    CHECK(b.s.parallel_done && b.s.buck_step == 0);
+    b.y.vbat_max_mv = 4100; b.tick(700);
+    CHECK(b.s.state == PIANO_CPS_CC && !b.s.buck_step);
+  }
   uint8_t stage = 0;
   CHECK(piano_skin_level(&stage, 1, 390) == 8);
   CHECK(piano_skin_level(&stage, 0, 300) == 8);

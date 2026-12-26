@@ -304,12 +304,19 @@ void parallelBuck()
   buck.in.bus_mv = pump.in.vbus_mv;
   constexpr unsigned icl[] = {500, 1500, 2000, 2500};
   for (unsigned i = 0; i < 4; ++i) {
-    pump.tick(500);
+    constexpr int stage[] = {800, 2300, 3000, 3300};
+    constexpr int draw[] = {0, 450, 1300, 1950};
+    pump.drv.adc.ibus_ma = stage[i];
+    pump.in.buck_ibus_valid = 1;
+    pump.in.buck_ibus_ma = draw[i];
+    pump.tick(700);
     CHECK(pump.plan.out.buck_fcc_ma == 1000 * (i + 1) && pump.plan.out.buck_icl_ma == icl[i]);
     pump.in.buck_ibus_valid = 1;
     pump.in.buck_ibus_ma = 0;
-    pump.tick(500);  // The vote has not yet reached the codec.
+    if (pump.plan.pps_word) pump.ackPps();
+    pump.tick(700);  // The vote has not yet reached the codec.
     CHECK(pump.plan.out.buck_icl_ma == icl[i] && pump.plan.ibus_target_ma <= 5800 - icl[i]);
+    if (pump.plan.pps_word) pump.ackPps();
     pump.in.buck_ibus_valid = 0;
     buck.in.cp_buck_icl_ma = static_cast<uint16_t>(pump.plan.out.buck_icl_ma);
     buck.in.cp_buck_fcc_ma = static_cast<uint16_t>(pump.plan.out.buck_fcc_ma);
@@ -320,13 +327,13 @@ void parallelBuck()
   }
   pump.in.buck_ibus_valid = 1;
   pump.in.buck_ibus_ma = 2300;
-  pump.tick(500);
+  pump.tick(700);
   CHECK(pump.plan.ibus_target_ma == 3500);
   pump.in.buck_ibus_ma = 1600;
-  pump.tick(500);
+  pump.tick(700);
   CHECK(pump.plan.ibus_target_ma == 3800);
   pump.in.vbat_max_mv = 4500;   // 40 mV below the fast profile's 4540
-  pump.tick(500);
+  pump.tick(700);
   CHECK(pump.st.state == PIANO_CPS_CV && pump.plan.out.buck_icl_ma == 0 && pump.plan.out.buck_fcc_ma == 500);
   buck.in.cp_buck_icl_ma = 0;
   buck.in.cp_buck_fcc_ma = 500;
@@ -382,7 +389,7 @@ void retryAndGuards()
   Pump total;
   for (unsigned i = 1; i <= 11; ++i) {
     total.running();
-    total.tick(500);
+    total.tick(700);
     if (total.plan.out.req_valid & PIANO_CP_REQ_PPS) total.ackPps();
     CHECK(total.st.consecutive_i2c == 0);
     total.drv.faults = PIANO_CP_FAULT_BUS;

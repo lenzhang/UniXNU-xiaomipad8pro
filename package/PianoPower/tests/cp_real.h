@@ -177,6 +177,7 @@ struct RealController final : Controller {
     sys.now_ms = now;
     sys.mipps_cleanup_pending = uint8_t(piano_mipps_cleanup_pending(&m));
     sys.buck_icl_set_ma = p.icl_ma; sys.buck_fcc_set_ma = p.fcc_ma; sys.buck_pending = 0; sys.buck_readback = 1;
+    sys.buck_ibus_valid = 1; sys.buck_ibus_ma = int32_t(p.buck_in_ma);
     sys.pps_taken_word = pps_taken; sys.volt_pending = volt_pending;
     // the worker re-reads the bus after every answered word: a reading older than the ACK confirms nothing
     sys.vbus_mv = fresh.vbus_mv; sys.pps_ack_ms = pps_ack; sys.pps_bus_ms = now > pps_ack ? now : 0;

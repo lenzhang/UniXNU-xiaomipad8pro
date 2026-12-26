@@ -249,7 +249,7 @@ int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t v
         const int high = m->cp_high_current && piano_mca_has(m, McaPdVerified) && m->value[McaPdVerified] == 1;
         return bytes == 4 && ((m->pps_allowed && mv == 9000 && ma >= 500 &&
                                ma <= (m->pd_buck ? PIANO_CHG_PD_REQUEST_MAX_MA : 2500u)) ||
-                              (m->pump && mv >= 5000 && mv <= 11000 && ma >= 1000 &&
+                              (m->pump && mv >= 6000 && mv <= 11000 && ma >= 1000 &&
                                ma <= (high ? PIANO_CP_BUDGET_VERIFIED_MA : PIANO_CP_THIRD_IBUS_MA)));
     }
     case PIANO_MCA_INPUT_SUSPEND: return 0;   /* the built-in policy's opt-in only */
