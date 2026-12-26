@@ -277,6 +277,24 @@ class PolicyTests(unittest.TestCase):
             self.assertIn('PASS disabled=true loaded=false', out)
             self.assertNotIn(target, self.model(rig)['loaded'])
 
+    def test_check_rejects_service_io_error_despite_pass_stamp(self):
+        for shell in base.SHELLS:
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as d:
+                rig = self.rig(Path(d), shell)
+                self.assertEqual(rig.run()[0], 0)
+                stamp = self.state(rig, 'status')
+                self.assertEqual(stamp.read_text(), 'PASS disabled=true loaded=false uid=501 policy=passd1\n')
+                self.model(rig, print_error='gui/501/com.apple.passd')
+                check = self.policy(rig, '--check')
+                rc, log = rig.run('--check')
+                self.assertEqual((check.returncode, rc), (1, 1), check.stdout + log)
+                self.assertNotIn('PASS', check.stdout + log)
+                self.assertNotIn('loaded=false', check.stdout + log)
+                self.assertIn('--check done: failed', log)
+                self.assertTrue(stamp.read_text().startswith('PASS '))  # --check is read-only
+                self.model(rig, print_error=None)
+                self.assertEqual(rig.run('--check')[0], 0)
+
     def test_initial_print_errors_keep_policy_state(self):
         target = 'gui/501/com.apple.passd'
         agent = 'gui/501/com.unixnu.piano-passd-policy'
