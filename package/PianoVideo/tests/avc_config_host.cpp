@@ -506,7 +506,7 @@ int main() {
   load(); canAccept();
   for (unsigned size : {1u, 2u, 4u}) units(size);
   current = "surface";
-  // Full-range pictures leave under 420f, AVC only; the layout and the surface are otherwise the 420v ones.
+  // Full-range pictures leave under 420f; the layout and the surface are otherwise the 420v ones.
   native::Layout l; l.width = 1920; l.height = 1080; l.codedWidth = l.stride = 1920; l.codedHeight = l.scanlines = 1088;
   l.uvOffset = 1920 * 1088; l.bytes = 1920 * 1088 * 3 / 2; l.codec = vtwire::cc("avc1");
   vtcontract::Surface surface; surface.base = 0x1000; surface.id = 1; surface.planes = 2; surface.size = 1920 * 1080 * 3 / 2;
@@ -516,7 +516,7 @@ int main() {
     CHECK(vtcontract::layout(l, l.bytes) && !vtcontract::layout(l, l.bytes - 1) && vtcontract::surface(surface, 1920, 1080, format));
     CHECK(!vtcontract::surface(surface, 1920, 1080, format ^ ('v' ^ 'f')));
   }
-  l.codec = vtwire::cc("hvc1"); CHECK(!vtcontract::layout(l, l.bytes));
+  l.codec = vtwire::cc("hvc1"); CHECK(vtcontract::layout(l, l.bytes) && !vtcontract::layout(l, l.bytes - 1));
   current = "refusal";
 #if !defined(AVC_CONFIG_BEFORE) || AVC_CONFIG_BEFORE > 1   // 1: to build against f3e70c571, which has no word and no bytes to check; 2: 5237200a8
   {

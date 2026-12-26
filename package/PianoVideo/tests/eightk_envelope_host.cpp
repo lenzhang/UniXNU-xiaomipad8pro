@@ -585,12 +585,12 @@ void av1Record() {
       CHECK(parses(av1RecordOf(8, sequenceHeader(m, 8).out)));
     CHECK(!parses(av1RecordOf(9, sequenceHeader(Model{.reduced = true}, 8).out)));
     CHECK(parses(av1RecordOf(5, sequenceHeader(Model{}, 5).out)) && parses(av1RecordOf(17, sequenceHeader(Model{}, 17).out)));
-    // Main 10-bit 4:2:0 decoder-model record enters the P010 (x420) lane; a depth lie in either direction stays refused.
+    // Full-range Main 10-bit 4:2:0 decoder-model record enters the P010 (xf20) lane; a depth lie in either direction stays refused.
     const Bits header10 = sequenceHeader(Model{.high = true}, 8);
     const Record full10 = av1RecordOf(8, header10.out, 0x4c);
     codec::Config cfg10;
     CHECK(codec::parseAv1(full10.data(), uint32_t(full10.size()), cfg10) && cfg10.av1.level == 8 &&
-          cfg10.av1.bitDepth == 10 && cfg10.depth == 10 && cfg10.pixelFormat() == cc("x420"));
+          cfg10.av1.bitDepth == 10 && cfg10.depth == 10 && cfg10.pixelFormat() == cc("xf20"));
     CHECK(decision(formatMessage(cc("av01"), 1920, 1080, full10.data(), uint32_t(full10.size())), "accept", false, false, false));
     CHECK(!parses(av1RecordOf(8, header10.out, 0x0c)) && !parses(av1RecordOf(8, header.out, 0x4c)));
     // The config admits 1080p, walks a key frame temporal unit, and starts a session through dsta.
