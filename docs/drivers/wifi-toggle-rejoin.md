@@ -144,7 +144,7 @@ installed boot. This sysctl therefore lets a natural loss be read after the fact
 | mac80211 `mlme.c:4919–4972` and ath12k roam and kickout events | Matching beacon misses and kickouts are liveness hints at level 8. Peer deauthentication, disassociation and unsolicited firmware vdev stop retain immediate teardown. |
 | ath12k vdev stop event | The station skips a redundant firmware stop when the vdev has already stopped. It still deletes the peer. |
 
-Boot with `piano-wifi-conn-monitor=1` to enable the host monitor. The compiled default is `0`.
+The host monitor runs by default. Boot with `piano-wifi-conn-monitor=0` to disable it.
 Set `sudo sysctl -w machdep.piano_wifi_conn_monitor_enabled=1` to enable it on a running system, or write `0` to disable it.
 A toggle or sleep starts a fresh idle window. Local transport failures defer the cycle. A background scan already in progress
 defers probe submission. The worker drains RX and TX completions before it decides on loss.

@@ -477,10 +477,13 @@ void testLocalDeferrals()
 void testToggleAndSleep()
 {
   Probes probes;
-  static_assert(kConnMonitorDefault == 0);
   probes.monitor.sync(kConnMonitorDefault, true, 0);
-  CHECK(!probes.monitor.due(100 * kConnIdleMs));
-  uint32_t control = connMonitorControl(kConnMonitorDefault, true);
+  CHECK(!probes.monitor.due(kConnIdleMs - 1));
+  CHECK(probes.send(kConnIdleMs).outcome == WifiConnMonitor::kArpSent);
+  const auto off = connMonitorControl(kConnMonitorDefault, false);
+  probes.monitor.sync(off, true, kConnIdleMs);
+  CHECK(!probes.monitor.probing() && !probes.monitor.due(100 * kConnIdleMs));
+  uint32_t control = connMonitorControl(off, true);
   const uint64_t on = 100 * kConnIdleMs;
   probes.monitor.sync(control, true, on);
   CHECK(!probes.monitor.due(on + kConnIdleMs - 1));

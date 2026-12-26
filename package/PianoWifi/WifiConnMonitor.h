@@ -7,7 +7,7 @@ namespace pianowifi {
 // mac80211's WMI probe-response fallback uses five probes with 500 ms per reply.
 constexpr uint32_t kConnIdleMs = 60000, kConnProbeWaitMs = 500, kConnProbeTries = 5;
 constexpr uint32_t kConnArpBytes = 42, kConnApProbeBytes = 96;
-constexpr uint32_t kConnMonitorDefault = 0;
+constexpr uint32_t kConnMonitorDefault = 1;
 
 // The low bit is the requested state. Preserve toggles even if the worker
 // sleeps through an entire off/on cycle, so it always starts a fresh window.
