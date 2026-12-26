@@ -1746,10 +1746,13 @@ static unsigned countUnexpected(const Host &h)
 
 static void testCalibration()
 {
-  {   // piano-wifi-cal=1, the first pass: mode 7 straight after the ready indication, the done indication, mode OFF, the pass end
+  {   // No override on Piano: mode 7 at ready, the done indication, mode OFF, one restart.
+    WifiCalState st;
+    wifiCalInit(st, kCalDefault);
+    CHECK(wifiCalPassMode(st) == kCalPassCalibrate);
     Host h;
     h.bring();
-    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
+    CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, wifiCalPassMode(st)));
     CHECK(h.run(128) == kWlfwStepCalDone);
     CHECK(wlfwCalEnded(h.client) && !wlfwFinished(h.client) && h.client.error == kWlfwErrNone);
     CHECK(h.firmware.hostCapCalDone == 0);
@@ -1767,9 +1770,6 @@ static void testCalibration()
       if (h.client.regions[i].type == kMemCaldb) found = h.client.regions[i].address == h.calDb.bus;
     CHECK(found);
     // the pass's outcome: a restart with cal_done 1 follows, every later pass is a calibrated one
-    WifiCalState st;
-    wifiCalInit(st, 1);
-    CHECK(wifiCalPassMode(st) == kCalPassCalibrate);
     CHECK(wifiCalAfterExchange(st, h.client, true) && st.outcome == kCalDone && st.restarts == 1);
     CHECK(wifiCalPassMode(st) == kCalPassCalibrated);
     CHECK(!wifiCalAfterExchange(st, h.client, false) && st.outcome == kCalDone);
@@ -1847,7 +1847,7 @@ static void testCalibration()
     CHECK(wlfwStart(h.client, ioWithRegion(h), 1, 0, kCalPassCalibrate));
     CHECK(h.run(128) == kWlfwStepCalDone && h.client.calOffAnswered && h.client.calOffRefused && h.client.calIndicated);
   }
-  {   // default (piano-wifi-cal absent): today's exchange byte for byte: cal_done 0, mode 0 only, the give-up is not taken, and a
+  {   // explicit piano-wifi-cal=0: cal_done 0, mode 0 only, the give-up is not taken, and a
       // stray done indication is counted and never acted on
     Host h;
     h.bring();

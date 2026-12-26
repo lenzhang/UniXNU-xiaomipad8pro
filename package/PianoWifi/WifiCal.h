@@ -9,8 +9,8 @@
 // every start. The region is carved from the DMA window's tail. After a confirmed power-down the owner saves completed calibration
 // in pageable CPU memory and restores it into the next window's region.
 //
-// Defaults: piano-wifi-cal absent or 0 is today's exchange exactly (cal_done 0, mode 0, the region from the window's start like
-// every other); piano-wifi-softoff absent or 0 is today's radio off exactly (WLAN_EN low, PERST# asserted).
+// The WCN7860 on xiaomi,piano calibrates on the first mission-mode start (ath12k/qmi.c).
+// piano-wifi-cal=0 skips calibration. The default radio off still lowers WLAN_EN and asserts PERST#.
 #pragma once
 #include <stdint.h>
 #include "WifiMhi.h"
@@ -95,9 +95,10 @@ inline uint64_t wifiCalDbRegion(WifiCalDb &db, Arena &a, uint32_t bytes, bool ke
 }
 
 // ---------------------------------------------------------------------------------------------- the calibration across passes
+constexpr unsigned kCalDefault = 1;
 enum WifiCalPass : unsigned { kCalPassNone = 0, kCalPassCalibrate = 1, kCalPassCalibrated = 2 };
 enum WifiCalOutcome : unsigned {
-  kCalNotAsked = 0,      // piano-wifi-cal absent or 0
+  kCalNotAsked = 0,      // piano-wifi-cal=0 or mission mode disabled
   kCalPending,           // asked for, the first pass has not reached the ready indication yet
   kCalDone,              // mode 7 accepted, the done indication came: every later pass says cal_done 1
   kCalRefused,           // mode 7 refused: today's exchange went on in the same pass
@@ -129,7 +130,7 @@ inline void wifiCalInit(WifiCalState &s, unsigned arg)
 }
 
 // What the next pass's exchange does: calibrate once (the first pass that reaches the ready indication), then cal_done 1 on every
-// pass after a calibration that came; nothing at all without the argument, or after a refusal or a timeout.
+// pass after a calibration that came; no calibration after an explicit opt-out, refusal or timeout.
 inline unsigned wifiCalPassMode(const WifiCalState &s)
 {
   if (!s.arg) return kCalPassNone;
