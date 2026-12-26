@@ -64,6 +64,14 @@ struct MsiReceiver {
     io.write(kMsiRxIntrMask(0), 0);
   }
   uint64_t count() const { return __atomic_load_n(&taken, __ATOMIC_ACQUIRE); }
+  // What the receiver holds, for a lost interrupt's record: reads only, and none of a closed receiver. A status bit with its
+  // mask off is a vector that latched and never reached the processor; no bit at all, a message that never arrived.
+  template <class Io>
+  void look(const Io &io, uint32_t &status, uint32_t &mask) const
+  {
+    status = open ? io.read(kMsiRxIntrStatus(0)) : 0;
+    mask = open ? io.read(kMsiRxIntrMask(0)) : 0;
+  }
 };
 
 // The longest sleep: the clock of everything counted in seconds (scan periods, join timeouts), and the most a lost interrupt
@@ -73,18 +81,42 @@ constexpr uint32_t kSleepMaxMs = 1000;
 constexpr uint32_t kSleepLostMs = 10;
 // A ring's interrupt waits at most 4 ms (msixRingFor's status timer): a shorter sleep says nothing about a lost one.
 constexpr uint32_t kSleepJudgedMs = 5;
+// The clock can end a sleep between an entry and its interrupt (up to 1 ms on the transmit completions' ring, WifiMsix.h). So
+// the judge looks a second time, after this long: an interrupt that came by then was late, not lost.
+constexpr uint32_t kSleepLookMs = 5;
+static_assert(kSleepLostMs - kSleepLookMs >= kSleepJudgedMs);   // the short sleeps are judged too
 // Between two turns of a state machine that moves a step a turn.
 constexpr uint32_t kSleepStepMs = 2;
-// So many lost in a row are reported: one alone may be an entry that came as the sleep ran out.
+// So many lost in a row are reported in the log.
 constexpr uint32_t kSleepLostReport = 3;
 
-enum class Slept : uint8_t { no, interrupt, kick, clock, lost };   // what ended the sleep; lost: the clock, with entries nobody announced
+// What ended the sleep. The last two: the clock, with entries nobody had announced, whose interrupt then came within
+// kSleepLookMs (late) or did not (lost).
+enum class Slept : uint8_t { no, interrupt, kick, clock, late, lost };
+
+// The receiver and the join machine at the second look of a lost interrupt.
+struct LostLook {
+  uint32_t status = 0, mask = 0;
+  int step = 0;
+  uint64_t atMs = 0;
+};
 
 struct SleepWatch {
   uint32_t lost = 0, inARow = 0;   // interrupts lost since the boot, and since the last one that came
-  uint64_t taken = 0;              // the receiver's count as the last sleep ended
+  uint32_t late = 0;               // interrupts that came after the clock had ended the sleep: normal, counted only
+  uint64_t taken = 0;              // the receiver's count when this thread last looked
+  LostLook last;                   // of the last lost one
 
-  uint32_t longest() const { return inARow ? kSleepLostMs : kSleepMaxMs; }
+  // After a lost one, the sleep and the second look together stay at kSleepLostMs.
+  uint32_t longest() const { return inARow ? kSleepLostMs - kSleepLookMs : kSleepMaxMs; }
+  // True when an interrupt came since the last call.
+  bool came(uint64_t now)
+  {
+    if (now == taken) return false;
+    taken = now;
+    inARow = 0;
+    return true;
+  }
 };
 
 // The ladder's thread's sleep after a turn, `ms` at most, unless there is something for another turn. `port`:
@@ -94,24 +126,37 @@ struct SleepWatch {
 //   wait(ms)      sleeps until kicked() or the time is up; true when kicked
 //   live()        the interrupt's line is attached and on
 //   interrupts()  the receiver's count
+//   look()        the receiver and the join machine now, for the record of a lost interrupt
 template <class Port>
 inline Slept sleepForWork(SleepWatch &watch, const Port &port, uint32_t ms)
 {
-  if (port.kicked() || port.entries()) return Slept::no;
-  port.arm();
-  if (port.entries()) return Slept::no;   // written while the receiver was masked
-  const uint32_t longest = port.live() ? watch.longest() : kSleepLostMs;
+  bool stay = !port.kicked() && !port.entries();
+  if (stay) {
+    port.arm();
+    stay = !port.entries();   // written while the receiver was masked
+  }
+  if (!stay) {
+    (void)watch.came(port.interrupts());   // it announced this turn's work: the next sleep did not end by it
+    return Slept::no;
+  }
+  const bool live = port.live();
+  const uint32_t longest = live ? watch.longest() : kSleepLostMs;
   if (ms > longest) ms = longest;
   const bool kicked = port.wait(ms);
-  const uint64_t taken = port.interrupts();
-  const bool interrupted = taken != watch.taken;
-  watch.taken = taken;
-  if (interrupted) watch.inARow = 0;
-  if (interrupted) return Slept::interrupt;
+  if (watch.came(port.interrupts())) return Slept::interrupt;
   if (kicked) return Slept::kick;
   if (ms < kSleepJudgedMs || !port.entries()) return Slept::clock;
+  if (live) {   // a line that is off announces nothing: no second look, and no time lost to one
+    const bool more = port.wait(kSleepLookMs);
+    if (watch.came(port.interrupts())) {
+      ++watch.late;
+      return Slept::late;
+    }
+    if (more) return Slept::kick;   // another thread wants a turn: nothing said about the interrupt
+  }
   ++watch.lost;
   ++watch.inARow;
+  watch.last = port.look();
   return Slept::lost;
 }
 

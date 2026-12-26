@@ -196,6 +196,7 @@ void unassignedStorm()
     }
     bool live() const { return l.on && l.receiver.open; }
     uint64_t interrupts() const { return l.receiver.count(); }
+    LostLook look() const { return {}; }
   };
   SleepWatch watch;
   uint32_t waited = 0;
