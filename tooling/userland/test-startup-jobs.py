@@ -760,12 +760,20 @@ int main(int argc, char **argv) {{
         switched = [f'user/501/com.unixnu.piano-{name}{suffix.get(name, "")}' for name in OFF if name != 'camera-default']
         (rig.tmp / 'launchd/disabled').write_text('\n'.join(switched) + '\n')
         fixtures.write(rig.root(STATE + '/startup-choices.tsv'), 'x\n')
+        # Two of that installer's names are folders (pad2, 2026-12-26: `rm -f` failed on them in the last step).
+        for name in ('startup-choices.before', 'startup-choices.after', 'startup-retired', 'startup-handover'):
+            fixtures.write(rig.root(f'{STATE}/{name}/kept'), name)
         rig.files(self.new_units())
         code, log = rig.run('--live', rig.new)
         self.assertEqual(code, 0, log)
         self.assertEqual({path.name for path in rig.root(VIEW).glob('Launch*/*')}, {Path(p).name for p in (SYSTEM_JOB, SESSION_JOB, SHELL_JOB)})
         self.assertEqual(self.library(rig.root('/')), set())
-        self.assertFalse(rig.root(STATE + '/startup-choices.tsv').exists())
+        self.assertEqual([path.name for path in rig.root(STATE).glob('startup-*') if path.name not in ('startup-previous', 'startup-reboot-pending')], [])
+        aside, = rig.root(STATE).glob('aside-*')   # nothing is deleted: one dated folder of this run, named in the log
+        self.assertEqual({path.name for path in aside.iterdir()},
+                         {'startup-choices.tsv', 'startup-choices.before', 'startup-choices.after', 'startup-retired', 'startup-handover'})
+        self.assertEqual((aside / 'startup-choices.before/kept').read_text(), 'startup-choices.before')
+        self.assertIn(f'{STATE}/startup-choices.before: stale, moved aside to {STATE}/{aside.name}/startup-choices.before', log)
         states = self.boot(rig.root('/'))[1]
         self.assertEqual({label for label, state in states.items() if state == 'off'},
                          {f'com.unixnu.piano-{name}' for name in ('osk-watch', 'rotated', 'slim-session')})
