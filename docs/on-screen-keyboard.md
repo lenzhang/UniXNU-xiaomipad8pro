@@ -42,9 +42,10 @@ the application's process ends. At the login window it also looks at the switch 
 **Settings.** It writes the system keyboard's switch (`com.apple.universalaccess` `virtualKeyboardOnOff`, through Apple's
 `UAVirtualKeyboardSetEnabled`), only where the table says that keyboard is needed or was, and its own input source. It
 adds none of the system's and removes none: Pinyin is there where the user has added it in System Settings, Keyboard. Apple's call also takes the user's setting for clicking by resting the pointer
-(`dwellEnabled`) and gets the value that is there. The watcher before this one passed 1 each time; where its marks are in
-`com.unixnu.piano`, that is set back to off once and the marks go. The earlier settings `oskAutoToggle`, `oskFloatingButton` and
-`oskLegacyRestart`, the round button and the setup script are gone. To do without the keyboard, switch the task off
+(`dwellEnabled`) and gets the value that is there. It never changes that setting. The watcher before this one passed 1 each time and
+left no record of whose choice it was: where it is on and nobody wants it, System Settings turns it off (Accessibility, Pointer
+Control, Alternate Control Methods). That watcher's marks and settings (`osk...` in `com.unixnu.piano`) are removed at the first
+start; its round button and the setup script are gone. To do without the keyboard, switch the task off
 ([startup-jobs.md](startup-jobs.md), "Switching a task off").
 
 **Sleep.** Neither program holds a power assertion. Keys that are down are released before sleep, a lock and a change of session.

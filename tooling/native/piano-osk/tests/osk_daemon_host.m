@@ -323,7 +323,7 @@ static void begin(uid_t uid) {
     [iterator addObjectsFromArray:devices.allKeys];
     drainHidMatched(0, false);
     readLocked();
-    takeBackWatcher();
+    removeOldMarks();
     gRunning = true;
     reconcile("startup");
     if (atLoginWindow()) settle(15);
@@ -504,25 +504,27 @@ static void testTwoUsers(void) {
     onlyOurs();
 }
 
-static void testTakeBack(void) {
-    for (uid_t uid = 0; uid <= 501; uid += 501) {
-        fresh(uid ? @"after the earlier watcher, desktop" : @"after the earlier watcher, login window");
-        prefs[uid ? @OWN "oskSessionProvisioned" : @OWN "oskLoginWindowUnavailable"] = @YES;
-        prefs[@OWN "oskPinyinProvisioned"] = @YES;
-        prefs[@OWN "oskAutoToggle"] = @NO;
-        prefs[@UA "dwellEnabled"] = @YES;
+// The earlier watcher's marks go. They do not tell who turned on clicking by resting the pointer: that stays as it is.
+static void testOldMarks(void) {
+    static NSString *const old[] = {@"oskSessionProvisioned", @"oskLoginWindowProvisioned", @"oskLoginWindowUnavailable", @"oskPinyinProvisioned",
+                                    @"oskAutoToggle", @"oskFloatingButton", @"oskLegacyRestart"};
+    for (int run = 0; run < 4; ++run) {
+        const uid_t uid = run & 1 ? 501 : 0;
+        const bool dwell = !(run & 2);
+        fresh([NSString stringWithFormat:@"after the earlier watcher, %s, clicking by resting %s", uid ? "desktop" : "login window", dwell ? "on" : "off"]);
+        for (size_t i = 0; i < sizeof(old) / sizeof(*old); ++i) prefs[[@OWN stringByAppendingString:old[i]]] = @YES;
+        prefs[@UA "dwellEnabled"] = @(dwell);
         begin(uid);
-        assert(![prefs[@UA "dwellEnabled"] boolValue] && systemKeyboard() == !uid);
-        assert(!prefs[@OWN "oskSessionProvisioned"] && !prefs[@OWN "oskLoginWindowUnavailable"] && !prefs[@OWN "oskAutoToggle"]);
-        assert(prefs[@OWN "oskPinyinProvisioned"]);
-        // Turned on after that it is the user's.
+        assert([prefs[@UA "dwellEnabled"] boolValue] == dwell && systemKeyboard() == !uid);
+        for (size_t i = 0; i < sizeof(old) / sizeof(*old); ++i) assert(!prefs[[@OWN stringByAppendingString:old[i]]]);
+        setCover(true), setCover(false), pump(0.1);
+        assert([prefs[@UA "dwellEnabled"] boolValue] == dwell);
+        onlyOurs();
+        // The next start finds nothing to write.
         endSession();
         [writes removeAllObjects];
-        prefs[@UA "dwellEnabled"] = @YES;
         begin(uid);
-        setCover(true), setCover(false), pump(0.1);
-        assert([prefs[@UA "dwellEnabled"] boolValue]);
-        onlyOurs();
+        for (NSString *write in writes) assert(![write hasPrefix:@OWN]);
     }
 }
 
@@ -537,7 +539,7 @@ int main(void) {
         testLoginWindow(true);
         testFailures();
         testTwoUsers();
-        testTakeBack();
+        testOldMarks();
         puts("osk daemon PASS");
     }
 }

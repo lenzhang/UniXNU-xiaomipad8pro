@@ -64,8 +64,9 @@ fault() {
 echo 'faults put in:'
 fault 'W-243, clicking by resting turned on with each switch' piano-osk.m 'gUa.setEnabled(on, dwellEnabled(), true, true)' 'gUa.setEnabled(on, true, true, true)'
 fault "the sister port's constant, the user's choice turned off" piano-osk.m 'gUa.setEnabled(on, dwellEnabled(), true, true)' 'gUa.setEnabled(on, false, true, true)'
-fault 'what the earlier watcher turned on is kept' piano-osk.m 'if (dwellEnabled()) {' 'if (false) {'
-fault 'taken back again at every login' piano-osk.m 'if (!ran) return;' 'if (!ran) {}'
+fault "clicking by resting turned off because of the earlier watcher's marks" piano-osk.m 'if (any) CFPref' 'if (any) gUa.setEnabled(gUa.isEnabled(), false, true, true); if (any) CFPref'
+fault "the earlier watcher's marks stay" piano-osk.m 'CFPreferencesSetAppValue(old[i], NULL, OWN_DOMAIN);' ''
+fault 'the marks written again at every login' piano-osk.m 'if (!value) continue;' 'if (!value) value = CFRetain(kCFBooleanTrue);'
 pinyin='for (id s in CFBridgingRelease(TISCreateInputSourceList((__bridge CFDictionaryRef)@{(__bridge id)kTISPropertyInputSourceID: @"com.apple.inputmethod.SCIM"}, true)))'
 fault 'Pinyin added to every account' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISEnableInputSource((__bridge TISInputSourceRef)s);"
 fault 'Pinyin taken from an account that has it' piano-osk.m 'if (!gUa.ready) return;' "if (!gUa.ready) return; $pinyin TISDisableInputSource((__bridge TISInputSourceRef)s);"

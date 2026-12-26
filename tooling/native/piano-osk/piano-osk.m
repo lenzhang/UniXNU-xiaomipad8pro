@@ -403,27 +403,21 @@ static void settle(int left) {
     });
 }
 
-// piano-osk-watch, the program before this one, passed 1 for the user's clicking by resting the pointer each time it showed or hid
-// the keyboard. Its marks tell that it ran for this account: the setting goes back to off, once, and the marks and its other
-// settings go. Without a mark the setting is the user's.
-static void takeBackWatcher(void) {
-    CFStringRef const marks[] = {CFSTR("oskSessionProvisioned"), CFSTR("oskLoginWindowProvisioned"), CFSTR("oskLoginWindowUnavailable")};
-    CFStringRef const others[] = {CFSTR("oskAutoToggle"), CFSTR("oskFloatingButton"), CFSTR("oskLegacyRestart")};
-    bool ran = false;
-    for (size_t i = 0; i < sizeof(marks) / sizeof(*marks); ++i) {
-        CFPropertyListRef mark = CFPreferencesCopyAppValue(marks[i], OWN_DOMAIN);
-        if (!mark) continue;
-        CFRelease(mark);
-        ran = true;
+// The marks and settings of piano-osk-watch, the program before this one, and of its setup script: nothing reads them any more.
+static void removeOldMarks(void) {
+    CFStringRef const old[] = {
+        CFSTR("oskSessionProvisioned"), CFSTR("oskLoginWindowProvisioned"), CFSTR("oskLoginWindowUnavailable"), CFSTR("oskPinyinProvisioned"),
+        CFSTR("oskAutoToggle"), CFSTR("oskFloatingButton"), CFSTR("oskLegacyRestart"),
+    };
+    bool any = false;
+    for (size_t i = 0; i < sizeof(old) / sizeof(*old); ++i) {
+        CFPropertyListRef value = CFPreferencesCopyAppValue(old[i], OWN_DOMAIN);
+        if (!value) continue;
+        CFRelease(value);
+        CFPreferencesSetAppValue(old[i], NULL, OWN_DOMAIN);
+        any = true;
     }
-    if (!ran) return;
-    if (dwellEnabled()) {
-        gUa.setEnabled(gUa.isEnabled(), false, true, true);
-        note("clicking by resting the pointer, turned on by piano-osk-watch, is off again");
-    }
-    for (size_t i = 0; i < sizeof(marks) / sizeof(*marks); ++i) CFPreferencesSetAppValue(marks[i], NULL, OWN_DOMAIN);
-    for (size_t i = 0; i < sizeof(others) / sizeof(*others); ++i) CFPreferencesSetAppValue(others[i], NULL, OWN_DOMAIN);
-    CFPreferencesAppSynchronize(OWN_DOMAIN);
+    if (any) CFPreferencesAppSynchronize(OWN_DOMAIN);
 }
 
 static void coverInterestCallback(void *ctx, io_service_t service, natural_t messageType, void *argument) {
@@ -658,7 +652,7 @@ int main(int argc, char **argv) {
                                         NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         readLocked();
 
-        takeBackWatcher();
+        removeOldMarks();
         gRunning = true;
         note("started (session=%s cover=%d ext=%u touch-keyboard=%d locked=%d system-keyboard=%d)",
              atLoginWindow() ? "loginwindow" : "aqua", gCoverAttached, gExternalCount, gTouchKeyboard == OSK_TOUCH_THERE, gLocked, gUa.isEnabled());
