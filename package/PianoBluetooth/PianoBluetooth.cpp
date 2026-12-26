@@ -1423,6 +1423,7 @@ void PianoBluetooth::transportResult()
   // Let quiesce publish the off state if a second sleep interrupted bring-up.
   if (hwCancelled(nullptr)) return;
   if (!fBootError && !gB.port.raw) {
+    portFinishPacket(gB.port);
     gB.port.raw = gStream;
     gB.port.rawCap = sizeof gStream;
     gB.port.rawHave = 0;

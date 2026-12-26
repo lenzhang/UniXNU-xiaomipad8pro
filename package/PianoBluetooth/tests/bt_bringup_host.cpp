@@ -370,6 +370,50 @@ static void testRawBackpressure()
   safeOff(gB, hw, options(3));
 }
 
+// An event cut by the end of the set-up is finished there: its rest never starts the raw stream, and what follows does.
+static void testRawHandOver()
+{
+  const std::vector<uint8_t> event = {4, 0xff, 6, 0, 8, 0x77, 0x77, 0x77, 0x77}, next = {4, 0x0e, 4, 1, 3, 12, 0};
+  for (size_t cut = 0; cut <= event.size(); ++cut) {
+    gB = {};
+    Board b;
+    const Hw hw = hwFor(b);
+    CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+    Port &p = gB.port;
+    b.chipTx.assign(event.begin(), event.begin() + long(cut));
+    hw.udelay(hw.ctx, 5);
+    (void)portPoll(p);
+    CHECK(p.dec.idle() == (!cut || cut == event.size()));
+    if (!p.dec.idle()) b.chipTx.insert(b.chipTx.end(), event.begin() + long(cut), event.end());
+    portFinishPacket(p);
+    CHECK(p.dec.idle());
+    uint8_t raw[64];
+    p.raw = raw;
+    p.rawCap = sizeof raw;
+    p.rawHave = 0;
+    b.chipTx.insert(b.chipTx.end(), next.begin(), next.end());
+    hw.udelay(hw.ctx, 5);
+    CHECK(portPoll(p) == next.size());
+    H4ControllerRx rx;
+    CHECK(rx.inspect(raw, p.rawHave) == next.size() && rx.fault() == H4ControllerRx::Fault::none);
+    CHECK(std::vector<uint8_t>(raw, raw + p.rawHave) == next);
+    safeOff(gB, hw, options(3));
+  }
+  // The rest never comes: bounded.
+  gB = {};
+  Board b;
+  const Hw hw = hwFor(b);
+  CHECK(bringUp(gB, hw, options(3), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  b.chipTx.assign(event.begin(), event.begin() + 4);
+  hw.udelay(hw.ctx, 5);
+  (void)portPoll(gB.port);
+  const uint64_t start = b.us;
+  portFinishPacket(gB.port);
+  CHECK(!gB.port.dec.idle() && b.us - start <= 2500);
+  safeOff(gB, hw, options(3));
+  checkSafe(b);
+}
+
 // Hold CTS low during a short scan replay (waiting for DONE) and a normal
 // ACL write larger than the FIFO (waiting for space). No callback owns power.
 static void testRuntimeRecovery()
@@ -666,6 +710,7 @@ int main()
   testFaults();
   testRsc();
   testRawBackpressure();
+  testRawHandOver();
   testRuntimeRecovery();
   testAddress();
   if (failures) {

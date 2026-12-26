@@ -279,6 +279,15 @@ inline size_t portPoll(Port &p)
   return total;
 }
 
+// Before the raw owner takes the stream: the set-up's decoder may hold the head of an unsolicited event. Its rest must not start
+// the raw stream, where it would read as lost framing. Bounded at 2 ms; the longest event takes 0.8 ms at the operating rate.
+inline void portFinishPacket(Port &p)
+{
+  for (unsigned i = 0; i < 400 && !p.dec.idle(); ++i) {
+    if (!portPoll(p)) p.hw->udelay(p.hw->ctx, 5);
+  }
+}
+
 inline void portStartRx(Port &p)
 {
   using namespace detail;
