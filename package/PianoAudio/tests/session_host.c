@@ -58,7 +58,7 @@ struct World {
     int off;                          // the health went bad: nothing may be sent any more
     // ---- the amplifiers, the pins, the SMMU, the LPASS reads
     struct Amp amp[4];
-    unsigned power_ups, unmutes, transfers;
+    unsigned power_ups, unmutes, transfers, lost_power, lost_unmute;
     int fail_shutdown, fail_reset, reset_once, ignore_pwdn;
     unsigned miss[4];                  // per slot: the next so many of its transfers get no acknowledge
     unsigned wrong[4];                 // per slot: the next so many PWRCTRL reads are answered with DIGSTAT's idle value (PWDN clear)
@@ -183,6 +183,8 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
     if (out_len == 3 && !in_len) {
         const uint8_t reg = out[0];
         const uint16_t v = (uint16_t)(out[1] << 8 | out[2]);
+        if (a == &w.amp[1] && reg == FS19XX_REG_PWRCTRL && !v && w.lost_power) {--w.lost_power; return 0;}
+        if (a == &w.amp[1] && reg == FS19XX_REG_DACCTRL && v == FS19XX_DACCTRL_UNMUTE && w.lost_unmute) {--w.lost_unmute; return 0;}
         // the gain: never above the core's cap (192), and at most 160 whenever the DAC is unmuted (the test gain)
         const int unmuted = !(a->reg[FS19XX_REG_DACCTRL] & FS19XX_DACCTRL_MUTE_BIT);
         if (reg == FS19XX_REG_VOLCTRL && (v >> 8) > FS19XX_GAIN_CAP) violate("an amplifier gain above the cap");
@@ -767,11 +769,14 @@ static void testLinkInSilence(void)
     CHECK(s->result[6] == AudioLevelFailed && s->result[7] == AudioLevelSkipped && logged("guard OFF"));
 }
 
-// keep (levels 8-10 follow): the hardware is left for them only when levels 4, 5 and 6 passed (and 7 did not fail).
+// Keep for levels 8-10 after a clean DSP undo, including a recoverable amplifier loss.
 static void keep(AudioSessionConfig *c, AudioSessionOps *o) {(void)o; c->keep = 1;}
 static void keep_missing(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); w.amp[1].present = 0;}
 static void keep_no_amps(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); for (int i = 0; i < 4; ++i) w.amp[i].present = 0;}
 static void keep_at_failure(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); arm_failure(c, o);}
+static void retry_power(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); w.lost_power = 4;}
+static void lose_power(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); w.lost_power = 8;}
+static void lose_unmute(AudioSessionConfig *c, AudioSessionOps *o) {keep(c, o); w.lost_unmute = 4;}
 static void testKeep(void)
 {
     struct Scenario sc = {6, 1, AudioPortsUbuntu, 0, 1, 1, 300, 60000, 0};
@@ -780,6 +785,14 @@ static void testKeep(void)
     sc.level = 7; sc.tone = 1;   // after the walk too
     s = run(&sc, keep);
     CHECK(!w.violations && s->kept && s->result[7] == AudioLevelPassed && w.power_ups == 4);
+    s = run(&sc, retry_power);
+    CHECK(!w.violations && !w.lost_power && s->kept && s->result[7] == AudioLevelPassed && w.power_ups == 4);
+    CHECK(s->amps.slot_recovered[1] && s->amps.slot_tries[1] == 3 && s->amps.amp[1].mismatches == 4);
+    for (int unmute = 0; unmute <= 1; ++unmute) {
+        s = run(&sc, unmute ? lose_unmute : lose_power);
+        CHECK(!w.violations && !w.lost_power && !w.lost_unmute && !w.tone_frames && s->result[7] == AudioLevelFailed);
+        CHECK(s->kept && s->amps.configured == 0xd && s->amps.slot_failed[1] == 1 && audio_amps_recover_due(&s->amps, 0) == 1);
+    }
     sc.level = 6; sc.tone = 0;   // without keep: held in reset as always
     s = run(&sc, 0);
     CHECK(!s->kept);

@@ -554,6 +554,7 @@ int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted)
 {
     if (a->state != Fs19xxReady) return Fs19xxErrState;
+    a->restarted = 0;
     if (rate != 48000 || bit_clock != 6144000) return Fs19xxErrArg;
     int r;
     unsigned retry = 0;
@@ -565,17 +566,22 @@ int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, in
             sleep_us(a, BUS_RETRY_US);
             continue;
         }
-        if (r <= 0) break;
+        if (r < 0) {
+            /* The optional level 7 walk also starts muted. Only replay with
+             * the clock still running and a confirmed shutdown of this slot. */
+            const int down = !fs19xx_shutdown(a);
+            if (muted && down && r == Fs19xxErrBus && !a->restarted) {
+                a->restarted = 1;
+                retry = 0;
+                continue;
+            }
+            a->state = Fs19xxFailed;
+            return a->last_error = r;
+        }
+        if (!r) return Fs19xxOk;
         if (r != Fs19xxVerify) retry = 0;
         if (r == Fs19xxSettle) sleep_us(a, FS19XX_START_WAIT_US);
     }
-    if (r) {
-        a->state = Fs19xxPlaying;
-        fs19xx_shutdown(a);
-        a->state = Fs19xxFailed;
-        return a->last_error = r;
-    }
-    return Fs19xxOk;
 }
 
 int fs19xx_mute_step(Fs19xx *a, int mute)

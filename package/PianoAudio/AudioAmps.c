@@ -351,18 +351,19 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
     g->have_first = 0;
-    int r = AudioAmpsOk;
-    for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s) {
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         g->started |= 1u << s;   /* even an unacknowledged power-up may have landed */
         Fs19xx *a = &g->amp[s];
         const uint32_t retries = a->retries;
-        g->slot_tries[s]++;
-        if (fs19xx_start(a, 48000, 6144000, gain, 1)) {
-            g->slot_failed[s]++;
-            r = AudioAmpsErrStart;
-        } else if (a->retries != retries) g->slot_recovered[s]++;
+        const int r = fs19xx_start(a, 48000, 6144000, gain, 1);
+        g->slot_tries[s] += 1u + a->restarted;
+        if (r) {
+            audio_amps_off(g);
+            if (g->configured >> s & 1u) (void)audio_amps_lose(g, s, 0);
+            return AudioAmpsErrStart;
+        }
+        if (a->retries != retries) g->slot_recovered[s]++;
     }
-    if (r) {audio_amps_off(g); return r;}
     return AudioAmpsOk;
 }
 
@@ -618,12 +619,17 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
 int audio_amps_unmute(AudioAmps *g)
 {
     if (g->started != AUDIO_AMPS_ALL) return AudioAmpsErrState;
-    int r = AudioAmpsOk;
-    for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s)
-        if (fs19xx_mute(&g->amp[s], 0)) r = AudioAmpsErrBus;
     g->have_first = 0;   /* the first reading of the stream: after this */
-    if (r) audio_amps_off(g);
-    return r;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        const uint32_t retries = g->amp[s].retries;
+        if (fs19xx_mute(&g->amp[s], 0)) {
+            audio_amps_off(g);
+            if (g->configured >> s & 1u) (void)audio_amps_lose(g, s, 0);
+            return AudioAmpsErrBus;
+        }
+        if (g->amp[s].retries != retries) g->slot_recovered[s]++;
+    }
+    return AudioAmpsOk;
 }
 
 unsigned audio_amps_check(AudioAmps *g, unsigned *electrical)

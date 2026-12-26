@@ -199,6 +199,7 @@ static int l7_amps_on(void *owner)
 {
     AudioSession *s = owner;
     const int r = audio_amps_start(&s->amps, s->cfg.tone_gain);
+    s->tone_bus_failed = r == AudioAmpsErrStart;
     const int db10 = fs19xx_gain_db10(s->amps.amp[0].gain);
     if (r) LOG(s, "plan: amplifiers on FAILED (%s): checking shutdown in undo", audio_amps_error(r));
     else LOG(s, "plan: amplifiers on: all four powered up MUTED, gain %u (-%d.%d dB), 48 kHz from the 6.144 MHz bit clock", s->amps.amp[0].gain,
@@ -490,7 +491,9 @@ static void stream_tick(AudioSession *s, uint32_t now)
         if (s->amp_bad) {stream_stop(s, AudioGuardAmplifier, now); return;}
     }
     if (s->tone_stream && !s->unmuted && s->pump.returned >= AUDIO_UNMUTE_PERIODS) {
-        if (audio_amps_unmute(&s->amps)) {
+        const int unmute = audio_amps_unmute(&s->amps);
+        if (unmute) {
+            s->tone_bus_failed = unmute == AudioAmpsErrBus;
             LOG(s, "stream: unmuting failed: the amplifiers muted and powered down again");
             stream_stop(s, AudioGuardAmplifier, now);
             return;
@@ -562,8 +565,13 @@ static void finish(AudioSession *s, uint32_t now)
 {
     /* Levels 8-10 take over what levels 5 and 6 set up, when the DSP's levels passed and nothing went off. Not level 5: an amplifier that
      * is lost is tried again there, and the microphone needs none. */
+    /* A failed tone power-up or unmute loses its slot, not the next
+     * stream. Keep a failed test result, and require a clean DSP undo. */
+    const int tone_undone = s->tone_bus_failed && !s->seq.undo_errors && !s->seq.mapping_live &&
+                            (s->seq.error == ArSeqErrLocal || s->seq.error == ArSeqErrAbort);
     s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->speaker_ok && s->result[4] == AudioLevelPassed &&
-              s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed && !s->amps.started && !s->amp_reset_unconfirmed;
+              s->result[6] == AudioLevelPassed && (s->result[7] != AudioLevelFailed || tone_undone) &&
+              !s->amps.started && !s->amp_reset_unconfirmed;
     if (s->kept) {
         LOG(s, "the amplifiers in slots %#x stay configured, muted and powered down, the TDM pins muxed: levels 8 and up take them over",
             s->amps.configured);

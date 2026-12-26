@@ -134,6 +134,7 @@ typedef struct {
     Fs19xxPreset preset;
     int unchecked;
     uint32_t mismatches, reconfigures;
+    uint8_t restarted;             /* last synchronous muted power-up used its local replay */
     uint8_t verifying;             /* next transfer reads back this register (zero when idle) */
     uint8_t start_op;              /* fs19xx_start_step's next register */
     uint8_t otp_open;              /* OTPACC unlocked by a start and not locked again yet */
