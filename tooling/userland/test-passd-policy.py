@@ -361,9 +361,14 @@ class PolicyTests(unittest.TestCase):
                                    'print-disabled gui/501': [0, 'disabled services = {\n"com.apple.passd" => disabled; extra\n}']})
             self.assertEqual(rig.run('--check')[0], 0)
             for reply in (missing, [5, 'Could not find service "com.apple.passd"'],
+                          [113, 'Could not find service "com.apple.passd" in domain for user gui: 502'],
+                          [113, 'Could not find service "com.apple.passd"\n5: Input/output error'],
                           [113, 'Could not find service "com.apple.other"']):
-                self.model(rig, reads={'print ' + target: reply})
-                self.assert_read_failed(self.policy(rig, '--check'))
+                with self.subTest(reply=reply):
+                    self.model(rig, reads={'print ' + target: reply})
+                    self.assert_read_failed(self.policy(rig, '--check'))
+            self.model(rig, reads={'print ' + domain: [113, 'Could not find domain for user gui: 502']})
+            self.assert_read_failed(self.policy(rig, '--check'))
             for mode in ('--check', '--apply'):
                 self.model(rig, gui=True, reads={}, logout_on=target)
                 self.assert_read_failed(self.policy(rig, mode))

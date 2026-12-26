@@ -33,9 +33,9 @@ fail() {
 }
 # Only a successful query returns a boolean. A timeout, interrupted read or
 # unrecognised reply is an error, even when a previous login recorded PASS.
-read_launchctl() { LC_ALL=C /usr/bin/timeout -k 1 5 launchctl "$@"; }
+read_launchctl() { LC_ALL=C /usr/bin/timeout --foreground -k 1 5 launchctl "$@"; }
 present() {
-  local out rc label
+  local out rc label newline user
   rc=0
   out=$(read_launchctl print "$1" 2>&1) || rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -49,9 +49,17 @@ present() {
     echo "invalid launchctl print reply for $1" >&2
     return 1
   fi
-  # launchctl can prefix a missing target diagnostic with "Bad request.".
-  out=${out#"Bad request.
-"}
+  # A missing target can have a "Bad request." prefix. A second diagnostic
+  # or a reply identifying a different login cannot establish absence.
+  newline='
+'
+  out=${out#"Bad request.$newline"}
+  case "$out" in
+    *"$newline"*) return 1 ;;
+    *"domain for user gui: "*)
+      user=${out##*domain for user gui: }
+      [ "${user%% *}" = "${DOMAIN#gui/}" ] || return 1 ;;
+  esac
   label=${1##*/}
   case "$rc:$out" in
     3:|113:|"3:3: No such process") ;;
@@ -61,13 +69,8 @@ present() {
       # The retired agent cannot be loaded outside its domain.
       [ "$1" != "$TARGET" ] || return 1 ;;
     *)
-      # Never copy a partial domain dump (which may contain environment data).
-      case "$out" in
-        *'
-'*) out= ;;
-        "$rc: "*) ;;
-        *) out= ;;
-      esac
+      # Keep single-line errno diagnostics, never a partial domain dump.
+      case "$out" in "$rc: "*) ;; *) out= ;; esac
       echo "launchctl print $1 failed (exit $rc${out:+, $out})" >&2
       return 1 ;;
   esac
@@ -196,7 +199,7 @@ if [ "$MODE" = --check ]; then
   [ "$current" = true ] || [ "$current" = disabled ] || fail 'passd is not disabled'
   loaded=$(present "$TARGET") || fail 'cannot read passd state'
   [ "$loaded" = false ] || fail 'passd remains loaded'
-  stamp=$(cat "$STATE/status") && [ "$stamp" = "$pass" ] || fail 'missing passd policy status'
+  printf '%s\n' "$pass" | cmp -s - "$STATE/status" || fail 'missing or invalid passd policy status'
   say "$pass"; exit 0
 fi
 if [ ! -f "$STATE/original" ]; then
