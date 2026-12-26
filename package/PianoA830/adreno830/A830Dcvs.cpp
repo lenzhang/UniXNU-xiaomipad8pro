@@ -174,7 +174,7 @@ IOReturn A830Dcvs::start()
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7), under the ceilings. */
     if(!config_.governor || __atomic_load_n(&parked_,__ATOMIC_ACQUIRE)) {
         const uint8_t level=fixedLevel();
-        vote(now,level,busOf(level),0);
+        vote(now,level,level,0);
     }
     started_=true;
     if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
@@ -944,8 +944,7 @@ void A830Dcvs::steer(uint64_t now,bool resumed)
         __atomic_store_n(&stats_.lastResumeLevel,level,__ATOMIC_RELAXED);
         __atomic_fetch_add(&stats_.resumes,1u,__ATOMIC_RELAXED);
     }
-    const uint8_t bus=busOf(level);
-    vote(now,level,bus,lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
+    vote(now,level,base,lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
     if(level_==level)frameBase_=level>base?base:0;
 }
 
@@ -1036,8 +1035,9 @@ IOReturn A830Dcvs::restoreActiveIdle()
 }
 #endif
 
-void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille,bool idleMin)
+void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t base,uint32_t busyPermille,bool idleMin)
 {
+    uint8_t bus=busOf(level);
     power_->limitQualification(level,bus,A830ExitContext::Dcvs);
     if(!level || level>table_.count)return;
     if(stopped_) {
@@ -1054,7 +1054,10 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
 #else
     (void)idleMin;
 #endif
-    power_->setTarget(level,bus);
+    // A frame belongs only to the active GMU. A restart can precede
+    // our next tick, so never publish that transient floor as the M9 target.
+    if(base<level)power_->setTarget(base,busOf(base));
+    else power_->setTarget(level,bus);
     const bool force=config_.qualification607 && __atomic_exchange_n(&forceVote_,false,__ATOMIC_ACQ_REL);
 #ifdef ADRENO830_MACOS
     if(!activeIdleFloor_ && level==level_ && bus==bus_ && !force)return;
