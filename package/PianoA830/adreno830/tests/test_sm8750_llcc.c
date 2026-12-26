@@ -522,6 +522,54 @@ static void test_cpuss(void)
     CHECK(g.count == 1 && !g.log[0].write && state.result == Sm8750LlccCpussMismatch && cpuss_lines == 1, "v6 gate");
 }
 
+/* Pre-ADSP contract only. There is no Piano early SMMU port. An explicit
+ * fake acknowledgement stands in for it, with no speculative bus access.
+ * Use the real CPU and GPU transactions on the existing memory backend. */
+static int before_adsp(int adsp_started, int translation_ready)
+{
+    if (adsp_started)
+        return 0;
+    Sm8750LlccCpuss state;
+    cpuss_test = 1;
+    Sm8750LlccEnableCpuss(&io, &state, record_cpuss_log);
+    cpuss_test = 0;
+    if (state.result != Sm8750LlccCpussOk && state.result != Sm8750LlccCpussFirmwareActive)
+        return 0;
+    CHECK(!(state.wrs & 2), "CPU allocation policy preserved");
+    if (!translation_ready)
+        return 0;
+    return Sm8750LlccEnableGpu(&io, &llcc) == Sm8750LlccOk && Sm8750LlccGpuScid(&llcc) == 9;
+}
+
+static void test_early_order(void)
+{
+    reset_model();
+    CHECK(!before_adsp(1, 1) && !g.count, "too late for slice configuration");
+    reset_model();
+    g.timeout_slice = 1;
+    CHECK(!before_adsp(0, 1) && !writes_to(0x9000), "CPU timeout stops GPU activation");
+    check_no_and_window();
+    reset_model();
+    CHECK(!before_adsp(0, 0) && writes_to(0x1000) && !writes_to(0x9000) && !llcc.ready,
+          "no translation confirmation, no GPU route");
+    check_no_and_window();
+    reset_model();
+    g.timeout_slice = 11;
+    CHECK(!before_adsp(0, 1) && !llcc.owned && Sm8750LlccGpuScid(&llcc) == -1,
+          "GPU HTW timeout rolls back the pair");
+    check_no_and_window();
+    reset_model();
+    CHECK(before_adsp(0, 1), "model complete before ADSP");
+    const int cpu = first_index(Sm8750LlccBroadcastOr, 0x1008, 1);
+    const int gpu = first_index(Sm8750LlccBroadcastOr, 0x9000, 1);
+    const int htw = first_index(Sm8750LlccBroadcastOr, 0xb000, 1);
+    CHECK(cpu >= 0 && cpu < gpu && gpu < htw, "CPU confirmation precedes GPU and HTW");
+    for (unsigned b = 0; b < Banks; ++b)
+        CHECK(!(g.wrs[b][0] & 2), "no CPU write-allocate after GPU setup");
+    check_no_and_window();
+    puts("PASS: pre-ADSP model only, CPU, synthetic translation acknowledgement, GPU pair and rollback");
+}
+
 int main(void)
 {
     const uint32_t ctrl9 = 0x9000, ctrl11 = 0xb000;
@@ -969,6 +1017,7 @@ int main(void)
     CHECK(Sm8750LlccEnableGpu(NULL, &llcc) == Sm8750LlccArgument && Sm8750LlccEnableGpu(&io, NULL) == Sm8750LlccArgument,
           "invalid API arguments");
     test_cpuss();
+    test_early_order();
     puts("PASS Sm8750Llcc: exact identity, SCT and ALGO/WRS policy, OR-only activation/polls/readback (zero AND accesses), "
          "GPU rollback and ownership, CPUSS PRE/POST, firmware path, bounded timeout, mismatch and WRS-only A/B");
     return 0;
