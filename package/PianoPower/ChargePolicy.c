@@ -2169,12 +2169,22 @@ static void typec_5v_limits(const PianoChargeConfig *c, const PianoChargeInput *
         p->fcc_ma = PIANO_CHG_FCC_DEFAULT;
 }
 
+/* A PMIC-confirmed CC detach explains VBUS decay. UCSI alone can also go offline during a source fault: not this. */
+static int cc_detached(const PianoChargeInput *in)
+{
+    return in->physical_detach && (in->valid & PIANO_CHG_IN_TYPEC) && !in->typec_source;
+}
+
 static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s, PianoChargePlan *p, uint64_t now)
 {
-    /* A supply can look unplugged during OCP recovery. Require a sustained absence before admitting the high votes again. */
+    /* A sag is a drop while the source stays attached; an unplug is not one. The PMIC's Type-C block without a source on
+     * either CC line is the unplug, and it clears the sag at once, as the reference's offline pass goes back to "may ask for
+     * 9 V" (xiaomi_mca.c: !online, hv = OFF). Without that reading (UCSI alone, or a bus gone under a live connector) the
+     * supply may be recovering from its own over-current cut: only a sustained absence admits the high votes again.
+     * Captured 2026-12-26: replugged after 9.5 s, 9 V and MiPPS stayed blocked for the whole connection. */
     if (!p->own_bus) {
         if (!s->pd_detach_since_ms) s->pd_detach_since_ms = now ? now : 1;
-        if (now >= s->pd_detach_since_ms + HV_WAIT_MS) s->pd_hv_sag = s->pd_5v_sag = 0;
+        if (cc_detached(in) || now >= s->pd_detach_since_ms + HV_WAIT_MS) s->pd_hv_sag = s->pd_5v_sag = 0;
     }
     if (s->attached) {
         p->events |= PIANO_CHG_EV_DETACH;
@@ -2535,10 +2545,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         s->stale_withdraw = 0;
         const int live = rp_present || strict_contract(in);
         if (!in->physical_detach && (in->bus_mv >= ONLINE_MV || live)) s->pd_detach_since_ms = 0;
-        /* A PMIC-confirmed CC detach explains VBUS decay. UCSI alone can
-         * also go offline during a source fault, so keep the sag guard then. */
-        const int cc_detached = in->physical_detach && (in->valid & PIANO_CHG_IN_TYPEC) && !in->typec_source;
-        if (pd_buck && !cc_detached && !cp_buck_owns(in)) {
+        if (pd_buck && !cc_detached(in) && !cp_buck_owns(in)) {
             /* A list session whose source is back inside the 5 V window by itself is the reference's "source back at 5 V"
              * (xiaomi_mca_hv_step: OFF, re-evaluate): strict_list withdraws and asks again, HV_RENEG_MAX times per attach.
              * Anywhere else outside the 9 V window it is a sag, as for every other session. */

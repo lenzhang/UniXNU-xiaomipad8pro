@@ -47,6 +47,7 @@ struct Sim {
   // the source
   bool source = true, follows9v = true, typecSource = true, pdosOk = true;
   bool nonpd = false;   // PIANO_CHG_IN_NONPD: a fresh UCSI status of a connected sink in a non-PD mode
+  bool ccDetach = false; // the PMIC's Type-C block sees nothing on either CC line: an unplug
   bool ownBus = false;   // PIANO_CHG_IN_OWN_BUS: the bus is our own boost's (a USB device on the port)
   int type = PIANO_CHG_T_DCP;
   std::vector<std::vector<uint32_t>> pdos;
@@ -117,6 +118,7 @@ struct Sim {
     in.verify = verify;
     in.tbat_c = tbatC;
     in.typec_source = source && typecSource;
+    in.physical_detach = ccDetach;
     in.rp_ma = source && typecSource ? rpMa : 0;
     if (nonpd && source) in.valid |= PIANO_CHG_IN_NONPD;
     in.valid |= boardValid;
@@ -2900,6 +2902,33 @@ static void testT14FiveVoltMax()
     s.source = false; s.contractValid = s.sourceValid = false; s.run(6);
     s.source = true; s.contractValid = s.sourceValid = true; s.contractGen++;
     s.run(18); CHECK(s.icl == 3000 && !s.st.ramp_ma);
+  }
+  // An unplug is not a sag (tablet 1, 2026-12-26 22:42): pulled at 9 V, back 9.5 s later. The first pass sees only VBUS gone and
+  // marks a sag; the next one has the PMIC's empty CC lines, which clears it: 9 V is asked again, the ladder may authenticate.
+  {
+    StrictSim s; daily(s, 1); s.run(18); CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
+    s.source = false; s.contractValid = s.sourceValid = false; s.step(10);
+    CHECK(s.st.pd_hv_sag);
+    s.ccDetach = true; s.step(20);
+    CHECK(!s.st.attached && !s.st.pd_hv_sag && !s.st.pd_5v_sag && s.st.hv == PIANO_CHG_HV_OFF);
+    s.step(9500);
+    s.busMv = 5000; s.contractMv = 5000; s.contractMa = 3000; s.protocol = 1;
+    s.source = true; s.ccDetach = false; s.contractValid = s.sourceValid = true; s.contractGen++; s.generation++;
+    s.contractLink = s.generation;
+    s.step(1000); CHECK(s.st.hv != PIANO_CHG_HV_BLOCKED);
+    s.run(12); CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON);
+  }
+  // The same drop with the CC lines unread, or read as still holding a source, is a sag: 9 V stays blocked until 15 s without one.
+  for (const bool rpStays : {false, true}) {
+    StrictSim s; daily(s, 1); s.run(18); CHECK(s.busMv == 9000);
+    s.busMv = 0; s.contractValid = s.sourceValid = false;
+    if (!rpStays) s.source = false;
+    s.step(10); s.step(20);
+    CHECK(s.st.pd_hv_sag);
+    s.step(3000);
+    s.busMv = 5000; s.contractMv = 5000; s.contractMa = 3000; s.protocol = 1;
+    s.source = true; s.contractValid = s.sourceValid = true; s.contractGen++;
+    s.run(12); CHECK(s.busMv == 5000 && s.st.hv == PIANO_CHG_HV_BLOCKED);
   }
   // A confirmed cable sag drops the 5 V vote to its row for the attach.
   {
