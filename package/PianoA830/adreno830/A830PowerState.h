@@ -104,7 +104,7 @@ struct A830PowerOps {
     IOReturn (*cpStart)(void *context,uint32_t fence,uint16_t *step);
     /* S7 without PAS: CP_SET_SECURE_MODE 0, RB_GC_GMEM_PROTECT and HWCG under the startup OOB_GPU. */
     IOReturn (*secureResume)(void *context,uint16_t *step);
-    /* GIC lines (A830PowerIrq* bits): armcpu_spi_disable/enable of the wired lines (A830Irq). enable=true turns back
+    /* GIC lines (A830PowerIrq* bits): ArmCpu's armcpu_spi_mask on the wired lines (A830Irq, A830Gmu). enable=true turns back
      * on only what an enable=false of this table turned off, never a line the storm guard switched off. May be null. */
     void (*irqEnable)(void *context,uint32_t lines,bool enable);
     uint32_t (*lastSubmitted)(void *context);                         /* NativeAdrenoRing: last seqno written */

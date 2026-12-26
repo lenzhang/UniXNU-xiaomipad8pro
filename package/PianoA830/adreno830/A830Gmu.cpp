@@ -383,7 +383,6 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
     failure_={};
     ++report_.boot_attempts;
     booted_=false;
-    __atomic_store_n(&irq_gate_,1u,__ATOMIC_SEQ_CST);   /* the clocks are on from here: the top halves may read */
     oob_refs_[0]=oob_refs_[1]=0;
     __atomic_store_n(&fatal_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&info_pending_,0u,__ATOMIC_RELEASE);
@@ -416,6 +415,7 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
         if(!wr(A830GmuWindowGmu,offset,value))return access(A830GmuStepB2,A830GmuWindowGmu,offset,value);
     }
     hfi_idle_=ao_idle_=0;
+    if(!annibale)openInterrupts();
 
     /* B3: RSCC wake after this driver's RSCC sleep. annibale also wakes an RSC it finds asleep at the cold boot,
      * RSC_STATUS0_DRV0 (0x3D50010) bit16 (kernel-sequences section 14 row 19; read in its stage 4, K/adreno8_cx.c:594,
@@ -580,6 +580,7 @@ IOReturn A830Gmu::coldBoot(uint32_t *init_result)
      * 336 wakes the HFI answer waits, 336/337 report the fatal bits; Linux a6xx_gmu_irq / a6xx_hfi_irq). */
     if(annibale) {
         const uint32_t mask=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_MASK),ao_mask=gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK);
+        openInterrupts();
         if(!wr(A830GmuWindowGmu,mask,A830_GMU2HOST_MASK_RUN))return access(A830GmuStepB8,A830GmuWindowGmu,mask,A830_GMU2HOST_MASK_RUN);
         if(!wr(A830GmuWindowGmu,ao_mask,A830_GMU_AO_MASK_RUN))
             return access(A830GmuStepB8,A830GmuWindowGmu,ao_mask,A830_GMU_AO_MASK_RUN);
@@ -1175,8 +1176,33 @@ bool A830Gmu::hfiSeq(uint32_t *seq) const
     return true;
 }
 
+void A830Gmu::openInterrupts()
+{
+    __atomic_store_n(&irq_gate_,1u,__ATOMIC_SEQ_CST);   /* first: an entry the enable lets through must find it open */
+    const uint32_t asleep=irq_asleep_;
+    irq_asleep_=0;
+    const struct {uint32_t intid,bit,status_bit;} lines[]={
+        {config_.hfi_irq,A830GmuIrqHfi,A830StatusIrqOffHfi},{config_.gmu_irq,A830GmuIrqAo,A830StatusIrqOffGmu}};
+    for(const auto &line:lines) {
+        /* A line the storm guard turned off stays off here: reenableInterrupts brings it back after the bring-up. */
+        if(!(asleep&line.bit) || (__atomic_load_n(&storm_off_,__ATOMIC_RELAXED)&line.bit))continue;
+        if(irq_->enable && irq_->enable(line.intid)==kIOReturnSuccess)continue;
+        /* Refused: the owner polls (hfiSeq false, pollFatal), irq_off shows it, and reenableInterrupts tries again. */
+        __atomic_fetch_add(&report_.line_errors,1u,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&storm_off_,line.bit,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&irq_off_,line.bit,__ATOMIC_RELAXED);
+        __atomic_fetch_or(&adreno830_status.irq_off,line.status_bit,__ATOMIC_RELAXED);
+    }
+}
+
 void A830Gmu::quiesceInterrupts()
 {
+    const struct {uint32_t intid,bit;} lines[]={{config_.hfi_irq,A830GmuIrqHfi},{config_.gmu_irq,A830GmuIrqAo}};
+    for(const auto &line:lines) {
+        if(!(__atomic_load_n(&irq_wired_,__ATOMIC_ACQUIRE)&line.bit) || (irq_asleep_&line.bit))continue;
+        if(irq_->disable && irq_->disable(line.intid)==kIOReturnSuccess)irq_asleep_|=line.bit;
+        else __atomic_fetch_add(&report_.line_errors,1u,__ATOMIC_RELAXED);
+    }
     __atomic_store_n(&irq_gate_,0u,__ATOMIC_SEQ_CST);
     for(uint32_t us=0;__atomic_load_n(&irq_users_,__ATOMIC_SEQ_CST);++us) {
         if(us>=A830GmuQuiesceUs) {__atomic_fetch_add(&report_.quiesce_late,1u,__ATOMIC_RELAXED);return;}
@@ -1216,7 +1242,7 @@ void A830Gmu::hfiIrq(void *context)
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
     const TopHalf use(*gmu);
-    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated,1u,__ATOMIC_RELAXED);return;}   /* masked: nothing can be pending */
+    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated[0],1u,__ATOMIC_RELAXED);return;}   /* off at the controller: on its way */
     const uint32_t info_reg=gmuReg(A8XX_GMUCX_GMU2HOST_INTR_INFO);
     uint32_t info=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,info_reg,&info))info=0;
@@ -1250,7 +1276,7 @@ void A830Gmu::aoIrq(void *context)
     A830Gmu *gmu=static_cast<A830Gmu *>(context);
     if(!gmu || !gmu->bound_)return;
     const TopHalf use(*gmu);
-    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated,1u,__ATOMIC_RELAXED);return;}
+    if(!use.open()) {__atomic_fetch_add(&gmu->report_.gated[1],1u,__ATOMIC_RELAXED);return;}
     const uint32_t status_reg=gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_STATUS);
     uint32_t status=0;
     if(gmu->io_.read32(gmu->io_.cookie,A830GmuWindowGmu,status_reg,&status))status=0;
@@ -1343,17 +1369,9 @@ IOReturn A830Gmu::pollFatal()
 /* --- kernel services -------------------------------------------------------------------------------------------------- */
 
 #ifndef ADRENO830_HOST_TEST
+#include "A830Irq.h"   /* ArmCpu's exports (ARCHITECTURE 4.12.1) */
 #include "NativeAdrenoKernelTime.h"
 #include <kern/thread_call.h>
-
-extern "C" {
-/* PaganiArmCpu (PD drivers/PaganiArmCpu/ArmCpu.cpp) exports armcpu_spi_attach/disable/enable (ARCHITECTURE 4.12.1). The
- * weak defaults the statically linked kernel needs (it refuses undefined weak references) are A830Irq.cpp's, one set for the
- * whole archive; with them the GMU interrupts stay off and their fatal bits are polled. */
-IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
-IOReturn armcpu_spi_disable(uint32_t);
-IOReturn armcpu_spi_enable(uint32_t);
-}
 
 namespace {
 uint64_t kernelNow(void *) {return NativeAdrenoKernelTime::monotonic_us();}
@@ -1378,7 +1396,7 @@ const A830GmuOs *A830GmuKernelOs()
 
 const A830GmuIrqOps *A830GmuKernelIrqOps()
 {
-    static const A830GmuIrqOps ops={armcpu_spi_attach,armcpu_spi_disable,armcpu_spi_enable,kernelWorkAllocate,kernelWorkKick};
+    static const A830GmuIrqOps ops={armcpu_spi_attach,a830SpiDisable,a830SpiEnable,kernelWorkAllocate,kernelWorkKick};
     return &ops;
 }
 #endif

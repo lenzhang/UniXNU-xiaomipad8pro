@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* Authored host doubles for the A830Irq / A830Fence / A830SelfTest tests: a GIC with the PaganiArmCpu SPI exports (strong
- * definitions of armcpu_spi_*, replacing A830Irq.cpp's weak defaults), a GPU register file with the RBBM interrupt semantics
+/* Authored host doubles for the A830Irq / A830Fence / A830SelfTest tests: a GIC with the ArmCpu SPI exports (strong
+ * definitions of armcpu_spi_*), a GPU register file with the RBBM interrupt semantics
  * (masked status, write-1-to-clear, stuck bits that re-assert), pipe-banked CP registers behind CP_APERTURE_CNTL_HOST, and
  * small GMU / CX_MISC windows. Include it in exactly one translation unit per test program. */
 #ifndef A830_FAKE_GPU_H
@@ -105,9 +105,10 @@ struct FakeGic {
     uint32_t forced_readback=0;     /* nonzero: report this readback instead of the configured one */
     uint64_t router=0x0000000081000100ull;
     unsigned attaches=0,disables=0,enables=0;
+    int refuse_mask=0;              /* 1: armcpu_spi_mask refuses to turn a line off, 2: to turn it on */
     std::function<bool(uint32_t)> level;   /* is a level line asserted */
     Line *find(uint32_t intid) {for(Line &l:lines)if(l.intid==intid)return &l;return nullptr;}
-    void reset() {std::lock_guard<std::mutex> g(m);lines.clear();attach_result=kIOReturnSuccess;forced_readback=0;attaches=disables=enables=0;level=nullptr;}
+    void reset() {std::lock_guard<std::mutex> g(m);lines.clear();attach_result=kIOReturnSuccess;forced_readback=0;attaches=disables=enables=0;refuse_mask=0;level=nullptr;}
     bool enabled(uint32_t intid) {std::lock_guard<std::mutex> g(m);Line *l=find(intid);return l && l->enabled;}
     /* Level delivery: the handler runs while the line is asserted and enabled (bounded); returns the entries taken. */
     unsigned deliver(uint32_t intid,unsigned limit=200000)
@@ -163,20 +164,13 @@ extern "C" uint64_t armcpu_spi_count(uint32_t intid)
     FakeGic::Line *l=gGic.find(intid);
     return l?l->count:0;
 }
-extern "C" IOReturn armcpu_spi_disable(uint32_t intid)
+extern "C" IOReturn armcpu_spi_mask(uint32_t intid,bool masked)
 {
     std::lock_guard<std::mutex> g(gGic.m);
+    if(gGic.refuse_mask==(masked?1:2))return kIOReturnNotReady;
     FakeGic::Line *l=gGic.find(intid);
-    if(!l)return kIOReturnBadArgument;
-    ++gGic.disables;l->enabled=false;
-    return kIOReturnSuccess;
-}
-extern "C" IOReturn armcpu_spi_enable(uint32_t intid)
-{
-    std::lock_guard<std::mutex> g(gGic.m);
-    FakeGic::Line *l=gGic.find(intid);
-    if(!l)return kIOReturnBadArgument;
-    ++gGic.enables;l->enabled=true;
+    if(!l)return kIOReturnBadArgument;   /* ArmCpu: kIOReturnNotFound */
+    ++(masked?gGic.disables:gGic.enables);l->enabled=!masked;
     return kIOReturnSuccess;
 }
 #endif

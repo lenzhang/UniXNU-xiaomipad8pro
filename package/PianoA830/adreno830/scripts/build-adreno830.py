@@ -88,7 +88,7 @@ WEAK = ['_native_gop_handoff_call', '_native_gop_handoff_memory', '_native_gop_h
         '_native_adreno_aqe_firmware_image', '_native_adreno_aqe_firmware_image_size',
         '_native_adreno_zap_image', '_native_adreno_zap_image_size',
         # PaganiArmCpu exports (ARCHITECTURE 4.12.1), PaganiInput's touch counter (M11) and the DRV-2 owner word (M1)
-        '_armcpu_spi_attach', '_armcpu_spi_count', '_armcpu_spi_disable', '_armcpu_spi_enable',
+        '_armcpu_spi_attach', '_armcpu_spi_count',
         '_pagani_input_touch_events', '_sm8750_rpmh_drv2_owner',
         # PaganiPanel's display power word, read by the screen rule (pagani-screenoff bit 1, A830PowerState), 2026-10-30
         '_pagani_screen_state']

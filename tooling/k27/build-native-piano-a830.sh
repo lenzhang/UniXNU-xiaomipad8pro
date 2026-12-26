@@ -61,8 +61,8 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "
 rm -f "$O"/*.o
 # The k27 kernel exports armcpu_spi_attach/armcpu_spi_count (docs/power-irq.md §2.1), but with one definition per symbol the
 # coalescer keeps A830Irq.cpp's weak defaults and the KC's native linker binds kArmCpu to them (the fence line INTID 332 then
-# never attaches): externalize the two so kc-build.py resolve_native() takes the kernel's symbols. disable/enable have no k27
-# export and keep the weak refusing defaults; check-kext-imports.py below gates the two new imports against the kernel.
+# never attaches): externalize the two so kc-build.py resolve_native() takes the kernel's symbols. armcpu_spi_mask (the lines off
+# for the GPU's sleep) has no default in the driver at all; check-kext-imports.py below fails the build when the kernel lacks one of them.
 # The same rule applies to the display hand-off, which NativeGopDisplay exports.
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed

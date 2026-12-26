@@ -132,7 +132,8 @@ struct A830GmuReport {
     uint32_t hfi_wakes;                  /* HFI waiters woken by 336 (MSGQ or another opened bit; W-025) */
     uint32_t irq_readback[2];            /* attach read back of 336, 337 */
     uint32_t fenced_retries;             /* fencedWrite rewrites since boot */
-    uint32_t gated;                      /* 336/337 entries after quiesceInterrupts closed the registers: nothing read */
+    uint32_t gated[2];                   /* 336 / 337 entries after quiesceInterrupts closed the registers: nothing read */
+    uint32_t line_errors;                /* the controller refused to turn 336 or 337 off or on (it never should) */
     uint32_t quiesce_late;               /* quiesceInterrupts gave up waiting for a top half (A830GmuQuiesceUs) */
 };
 
@@ -225,8 +226,9 @@ class A830Gmu final {
     uint32_t info_pending_=0,ao_pending_=0,events_=0,fatal_=0;   /* atomics shared with the top halves */
     uint32_t hfi_idle_=0,ao_idle_=0;                    /* consecutive top-half entries without progress */
     uint32_t irq_wired_=0,irq_off_=0,storm_off_=0;      /* bit0 336, bit1 337 */
+    uint32_t irq_asleep_=0;                             /* the lines quiesceInterrupts turned off at the controller */
     uint32_t hfi_msgs_=0;                               /* 336 entries with an opened bit (the HFI waiters' sequence) */
-    uint32_t irq_gate_=0;                               /* 1 from coldBoot to quiesceInterrupts: the top halves may read */
+    uint32_t irq_gate_=0;                               /* 1 from openInterrupts to quiesceInterrupts: the top halves may read */
     uint32_t irq_users_=0;                              /* top halves inside (counted before they look at irq_gate_) */
     char hfi_event_=0;                                  /* the HFI waiters' wait channel (a830Wakeup from the top half) */
     uint32_t log_wptr_=0;                               /* GENERAL_9 kept across an RSCC sleep */
@@ -241,6 +243,7 @@ class A830Gmu final {
     bool checkFatal(uint32_t *info,uint32_t *ao,uint16_t *reason);
     void recordInterrupts(uint32_t info,uint32_t ao);
     void stormOff(unsigned which);
+    void openInterrupts();   /* coldBoot: the gate open, then the lines quiesceInterrupts turned off on again */
     void kick();
     /* A top half's entry: counted first, then the gate is read (both seq_cst, against quiesceInterrupts' store then read):
      * either the top half sees the gate closed and reads nothing, or quiesceInterrupts sees it and waits for its exit. */
@@ -337,9 +340,13 @@ public:
     /* After recovery re-initialized the device side (B2): re-enable what the storm guard turned off. */
     IOReturn reenableInterrupts();
     /* Review R2 (lead follow-up 1). Call it once both masks are written, before the GMU clocks or CX can go off: slumber S9
-     * (A830PowerState, through the irq hook; A830Gmu::slumber), forceOff and forceOffStrict. From then on a 336/337 top half
-     * reads no register. The call waits for a top half already inside on another CPU, at most A830GmuQuiesceUs, as Linux's
-     * a6xx_gmu_irq_disable does (disable_irq waits for running handlers). coldBoot opens the registers again. */
+     * (A830PowerState, through the irq hook; A830Gmu::slumber), forceOff and forceOffStrict; before a CX collapse with the GMU
+     * unreachable too, where no mask can be written. Both lines go off at the interrupt controller first (gpu-sleep-irq,
+     * 2026-12-26: a level line that stays up behind a closed gate is taken again and again, and ArmCpu's drain loop then holds
+     * the boot CPU until the GPU wakes); from then on a 336/337 top half reads no register. The call waits for a top half already
+     * inside on another CPU, at most A830GmuQuiesceUs, as Linux's a6xx_gmu_irq_disable does (disable_irq: the line off, then the
+     * wait for running handlers). coldBoot turns the lines on again once it cleared what the sleep left and before its run
+     * masks open (annibale) or right after them (design), so before the first HFI answer is waited for. */
     void quiesceInterrupts();
     /* Top halves (primary interrupt context, no lock, interrupt registers only). hfiIrq: read GMU2HOST_INTR_INFO, write CLR
      * = 0x00808007 unconditionally, wake the HFI waiters on any opened bit (MSGQ: an answer is in the queue), hand every

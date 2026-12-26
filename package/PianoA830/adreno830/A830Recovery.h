@@ -84,7 +84,7 @@ struct A830RecoveryOps {
      * or loss the gate belongs to (the shell charges a hang only for A830FaultBlamesClient causes). */
     void (*gate)(void *context,uint8_t gate,uint8_t cause);
     void (*fenceSignal)(void *context);                               /* A830Fence::signal: wake every waiter */
-    void (*irqRestore)(void *context);                                /* A830Irq: armcpu_spi_enable the storm-guarded lines */
+    void (*irqRestore)(void *context);                                /* A830Irq, A830Gmu: the storm-guarded lines on again */
     /* A830Cp: read a _PIPE register through CP_APERTURE_CNTL_HOST under the MMIO lock (aperture written back to 0). */
     IOReturn (*readPipe)(void *context,uint8_t pipe,uint32_t reg,uint32_t *value);
     /* A830Cp/A830Smmu: per-pipe CP fault registers, CB0/CB2 FSR/FAR into the snapshot (may be null). */

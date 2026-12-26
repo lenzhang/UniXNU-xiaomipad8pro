@@ -2,7 +2,7 @@
 /* host-test: A830Irq.cpp A830Fence.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 /* A830Irq over a fake GIC and a fake RBBM register file (ARCHITECTURE 4.12, PLAN M6/M10/M13): the 332 wiring, the top half's
  * register discipline (only 0x6A/0x61/0x62; no aperture), errors handed to faultWork, fatal masking, global losses through the
- * sink, the storm guard of 332 and of the other lines with and without armcpu_spi_disable, optional lines that only record,
+ * sink, the storm guard of 332 and of the other lines with and without the controller's off, optional lines that only record,
  * cx_host_irq and its gate for the polled default, quiesce/restore, the recovery quiesce masking both lines before
  * recoveryQuiesced_ when the disable export is missing, IFPC keepalive and the AHB fence fault. Thread calls run manually for
  * determinism. */
@@ -107,10 +107,9 @@ bool touched(const std::vector<FakeAccess> &log,uint32_t dword,bool write)
 IOReturn refuseAttach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *) {return kIOReturnNoResources;}
 IOReturn failDisable(uint32_t) {return kIOReturnUnsupported;}
 const A830IrqPlatform kNoDisable={armcpu_spi_attach,nullptr,nullptr,armcpu_spi_count};
-/* The k27 shape (6c407039): the kernel exports attach/count only, so disable/enable stay with the weak stubs, which answer
- * Unsupported. */
-const A830IrqPlatform kNoDisableExport={armcpu_spi_attach,failDisable,armcpu_spi_enable,armcpu_spi_count};
-const A830IrqPlatform kRefuse={refuseAttach,armcpu_spi_disable,armcpu_spi_enable,armcpu_spi_count};
+/* A controller that refuses to turn a line off (the shape s94b still had, 6c407039: weak stubs answered Unsupported). */
+const A830IrqPlatform kNoDisableExport={armcpu_spi_attach,failDisable,a830SpiEnable,armcpu_spi_count};
+const A830IrqPlatform kRefuse={refuseAttach,a830SpiDisable,a830SpiEnable,armcpu_spi_count};
 const A830IrqPlatform kNoAttach={nullptr,nullptr,nullptr,nullptr};
 
 void attachClearsAndWires()
@@ -337,7 +336,7 @@ void genericGuard()
     /* a source that clears is progress */
     hfi.window.set(0,0x6);
     EXPECT(gGic.deliver(336)==1 && hfi.guard.stalls()==0 && !hfi.guard.off());
-    /* a bit that survives its clear: 64 entries, then the device-side mask and armcpu_spi_disable */
+    /* a bit that survives its clear: 64 entries, then the device-side mask and the line off */
     hfi.window.set(0,0x8000);hfi.window.set(8,0x8000);
     EXPECT(gGic.deliver(336)==A830_IRQ_STORM_OTHER);
     EXPECT(hfi.guard.off() && hfi.masked==1 && gGic.disables==1 && (adreno830_status.irq_off&A830IrqOffHfi));
@@ -395,8 +394,7 @@ void cxHost()
 
 /* The polled daily default (pagani-gpu-irq=0, A830IrqConfig::cx_host_irq 0): attachCxHost refuses with the window valid, no
  * line is routed at the GIC (112 neither; 332 was never requested, the S8 self-test attaches it only with the knob), only
- * irq_off bit 5, and no CX_MISC programming happened. The 6c407039 externalization made the attach succeed unconditionally,
- * leaving a live line the weak armcpu_spi_disable stub could never take down (Codex C175R4B P1 #3). */
+ * irq_off bit 5, and no CX_MISC programming happened (Codex C175R4B P1 #3). */
 void cxHostGateDefaultPolled()
 {
     Rig *rig=fresh(true,nullptr,true);
@@ -407,7 +405,7 @@ void cxHostGateDefaultPolled()
     EXPECT(rig->cx.get(mask)==0);   /* not even the event mask was programmed */
 }
 
-/* quiesceForRecovery with the k27 disable shape (weak armcpu_spi_disable stub answers Unsupported) on two attached level
+/* quiesceForRecovery with a controller that refuses to turn a line off, on two attached level
  * lines (332 own-mask, 112): the device-side masks come first (RBBM_INT_0_MASK = 0, CX_MISC_INT_0_MASK = 0, both lines
  * deassert), and only then recoveryQuiesced_ closes the top halves — every later entry returns without one register access,
  * so nothing is left unacknowledged on a live line. restore() brings both back: the CX event mask reprogrammed, the guards
@@ -428,7 +426,8 @@ void quiesceForRecoveryQuiet()
     const A830IrqStats before=rig->irq.stats();
     EXPECT(gGic.pulse(kGpuIntid) && gGic.pulse(kCxIntid));         /* entries while quiesced */
     EXPECT(rig->gpu.accessCount()==accesses && rig->irq.stats().entries==before.entries &&
-           rig->irq.stats().cx_events==before.cx_events);          /* returned without acknowledging anything */
+           rig->irq.stats().cx_events==before.cx_events && rig->irq.stats().gated==before.gated+1 &&
+           rig->irq.stats().cx_gated==before.cx_gated+1);          /* returned without acknowledging anything, counted */
     /* the recovery re-initialized the device side (annibale's hw_init left the mask 0): both lines back */
     rig->gpu.mask=0;
     EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->gpu.maskNow()==A830_INT_MASK_FENCE_ONLY &&
@@ -468,6 +467,76 @@ void quiesceAndRestore()
     rig->gpu.raise(A8XX_RBBM_INT_0_CP_RB_DONE_TS);
     EXPECT(rig->irq.quiesce(true)==kIOReturnSuccess);
     EXPECT(rig->irq.restore()==kIOReturnSuccess);
+}
+
+/* A level line held up over every way down (gpu-sleep-irq, 2026-12-26). `held` keeps it asserted whatever RBBM_INT_0_MASK or
+ * CX_MISC_INT_0_MASK say, until the GPU is up and its clear register is written: the state in which the boot CPU was found.
+ * FakeGic::deliver is ArmCpu's drain loop. With s94b's platform (disable answers Unsupported) the loop ends only with its bound;
+ * now the line is off at the controller and only an entry already on its way arrives, reads nothing and is counted. */
+constexpr unsigned HeldForGood=10000;
+unsigned sleepCases;
+void heldLineOverASleep()
+{
+    /* Slumber: S2 and S9 of the light and the full sleep, the display off and the system suspend (one state machine). Recovery:
+     * its own quiesce, with CX reachable or not; and a failed sleep or wake whose recovery quiesces a second time. */
+    enum Way {Slumber,Recovery,RecoveryNoCx,FailedSleep,Ways};
+    for(unsigned c=0;c<Ways*2*2*2;++c) {
+        const unsigned way=c%Ways;
+        const uint32_t held=c/Ways%2?kCxIntid:kGpuIntid;
+        const bool annibale=c/Ways/2%2,s94b=c/Ways/4;
+        if(s94b && way==RecoveryNoCx)continue;   /* s94b refused that one: nothing could mask the line */
+        Rig *rig=fresh(true,s94b?&kNoDisableExport:nullptr,true,false,annibale?A830_INT_MASK_FENCE_ONLY:0,true);
+        EXPECT(rig->irq.attach(kGpuIntid)==kIOReturnSuccess && rig->irq.attachCxHost(kCxIntid)==kIOReturnSuccess);
+        bool up=true;
+        const auto device=gGic.level;
+        gGic.level=[&up,held,device](uint32_t intid) {return (up && intid==held) || device(intid);};
+        if(way==RecoveryNoCx || way==Recovery)EXPECT(rig->irq.quiesceForRecovery(way==Recovery)==kIOReturnSuccess);
+        else {
+            EXPECT(rig->irq.quiesce(true)==kIOReturnSuccess && rig->gpu.maskNow()==0);
+            if(way==FailedSleep)EXPECT(rig->irq.quiesceForRecovery(true)==kIOReturnSuccess);
+        }
+        EXPECT(rig->irq.recoveryUsersDrained());
+        const uint64_t accesses=rig->gpu.accessCount();
+        const A830IrqStats before=rig->irq.stats();
+        const auto gated=[&] {const A830IrqStats s=rig->irq.stats();return held==kGpuIntid?s.gated-before.gated:s.cx_gated-before.cx_gated;};
+        if(s94b) {
+            EXPECT(gGic.enabled(held) && gGic.deliver(held,HeldForGood)==HeldForGood && gated()==HeldForGood);
+        } else {
+            EXPECT(!gGic.enabled(kGpuIntid) && !gGic.enabled(kCxIntid) && gGic.deliver(held,HeldForGood)==0);
+            const FakeGic::Line line=*gGic.find(held);
+            line.handler(line.context);              /* the one the controller had already handed to the CPU */
+            EXPECT(gated()==1);
+        }
+        EXPECT(rig->gpu.accessCount()==accesses && rig->irq.stats().entries==before.entries &&
+               !(adreno830_status.irq_off&(A830IrqOffGpu|A830IrqOffCxHost)));
+        /* Up: the bring-up cleared the device side and left the mask of its profile. */
+        up=false;
+        rig->gpu.mask=annibale?0:A8XX_INT_MASK;
+        rig->gpu.raise(A8XX_RBBM_INT_0_PM4CPINTERRUPT);   /* what the sleep left: cleared before the line is on */
+        const unsigned enables=gGic.enables;
+        rig->gpu.startLog();
+        EXPECT(rig->irq.restore()==kIOReturnSuccess);
+        EXPECT(annibale || touched(rig->gpu.stopLog(),A8XX_RBBM_INT_CLEAR_CMD,true));   /* annibale's bring-up left it masked */
+        EXPECT(gGic.enabled(kGpuIntid) && gGic.enabled(kCxIntid) && gGic.deliver(kGpuIntid,HeldForGood)==0);
+        EXPECT(s94b || gGic.enables==enables+2);
+        rig->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+        EXPECT(gGic.deliver(kGpuIntid,HeldForGood)==1 && rig->irq.fenceIrqs()==1);
+        ++sleepCases;
+    }
+    /* A sleep given up at S2 leaves the line on and the gate open: the interrupt that stopped it is taken. */
+    Rig *busy=fresh();
+    EXPECT(busy->irq.attach(kGpuIntid)==kIOReturnSuccess);
+    busy->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+    EXPECT(busy->irq.quiesce(false)==kIOReturnBusy && gGic.enabled(kGpuIntid) && gGic.disables==0);
+    EXPECT(gGic.deliver(kGpuIntid,HeldForGood)==1 && busy->irq.fenceIrqs()==1 && busy->irq.stats().gated==0);
+    /* The controller refuses to turn the line on again: the owner polls at once, irq_off shows it; the next restore gets it back. */
+    EXPECT(busy->irq.quiesce(true)==kIOReturnSuccess);
+    gGic.refuse_mask=2;busy->gpu.mask=A8XX_INT_MASK;
+    EXPECT(busy->irq.restore()!=kIOReturnSuccess && busy->irq.gpuGuard().off() && (adreno830_status.irq_off&A830IrqOffGpu));
+    EXPECT(busy->irq.restore()!=kIOReturnSuccess && busy->irq.gpuGuard().off() && (adreno830_status.irq_off&A830IrqOffGpu));
+    gGic.refuse_mask=0;
+    EXPECT(busy->irq.restore()==kIOReturnSuccess && !busy->irq.gpuGuard().off() && gGic.enabled(kGpuIntid) &&
+           !(adreno830_status.irq_off&A830IrqOffGpu));
 }
 
 void ifpcKeepalive()
@@ -629,16 +698,17 @@ int main()
     cxHostGateDefaultPolled();
     quiesceAndRestore();
     quiesceForRecoveryQuiet();
+    heldLineOverASleep();
     ifpcKeepalive();
     escalateFromElsewhere();
     ownMaskAndFallBack();
     a830HostRunCalls(true);
     a830HostShutdown();
     std::printf("PASS: A830Irq %u checks: 332 wiring and top half (0x6A/0x61/0x62 only), errors to faultWork, fatal masking "
-                "and global loss, storm guards with and without armcpu_spi_disable, optional lines, cx_host gate for the "
+                "and global loss, storm guards with and without the controller's off, optional lines, cx_host gate for the "
                 "polled default (no line routed), quiesce/restore, the recovery quiesce masking before recoveryQuiesced_ "
-                "without a disable export, IFPC; pagani-gpu-irq (annibale): %u own-mask cases (fence-only mask after attach "
+                "without a disable export, %u sleeps with a line held up, IFPC; pagani-gpu-irq (annibale): %u own-mask cases (fence-only mask after attach "
                 "and restore, fallBack for the boot, refused attach, stuck fence bit storm, design untouched)\n",
-                checks,ownMaskCases);
+                checks,sleepCases,ownMaskCases);
     return 0;
 }

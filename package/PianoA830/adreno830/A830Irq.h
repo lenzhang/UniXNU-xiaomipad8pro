@@ -10,7 +10,7 @@
  *   - the platform SPI layer: PD/drivers/PaganiArmCpu's C exports, reached through A830IrqPlatform;
  *   - A830IrqGuard: the generic storm guard every level handler of the driver uses (332 here; 710/712 in A830Smmu, 336/337 in
  *     A830Gmu, 112 here): N consecutive entries without progress mask the source on the device side, then
- *     armcpu_spi_disable(), set the irq_off bit (reason 23) and the owner falls back to polling;
+ *     the SPI off at the GIC, set the irq_off bit (reason 23) and the owner falls back to polling;
  *   - A830Irq: the GPU interrupt 332 (kgsl_3d0_irq, the only hard dependency) with its top half A830Irq::primary (touches
  *     only RBBM_INT_0_STATUS 0x6A, RBBM_INT_CLEAR_CMD 0x61 and RBBM_INT_0_MASK 0x62 while IFPC is off), the bottom halves
  *     faultWork and retireWork on thread calls, the optional cx_host_irq 112, and the global-loss path (snapshot, then the
@@ -20,21 +20,25 @@ class A830Fence;
 struct A830BvProgress;
 
 /* ---- Platform SPI layer (ARCHITECTURE 4.12.1) ----
- * PaganiArmCpu exports these. The static kernel link refuses undefined weak references, so A830Irq.cpp carries weak
- * defaults that answer kIOReturnUnsupported (count: 0): a board without an export behaves as "missing". */
+ * ArmCpu exports these. A830Irq.cpp carries weak defaults of attach and count that answer kIOReturnUnsupported (count: 0): a
+ * board without them polls. armcpu_spi_mask has no default: a line that was attached must be able to go off for the GPU's
+ * sleep, so a kernel without the export fails the link (check-kext-imports.py). It writes GICD_ICENABLER / GICD_ISENABLER of an
+ * attached INTID, in any context; the slot stays. It does not wait for the controller (RWP): an entry already on its way to the
+ * CPU still arrives once, which the closed gate counts (`gated`). */
 extern "C" {
 IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router);
 uint64_t armcpu_spi_count(uint32_t intid);
-IOReturn armcpu_spi_disable(uint32_t intid);   /* GICD_ICENABLER + RWP; only an attached INTID; the slot stays */
-IOReturn armcpu_spi_enable(uint32_t intid);    /* GICD_ISENABLER; only an attached INTID */
+IOReturn armcpu_spi_mask(uint32_t intid,bool masked);
 }
+static inline IOReturn a830SpiDisable(uint32_t intid) {return armcpu_spi_mask(intid,true);}
+static inline IOReturn a830SpiEnable(uint32_t intid) {return armcpu_spi_mask(intid,false);}
 struct A830IrqPlatform {
     IOReturn (*attach)(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router);
-    IOReturn (*disable)(uint32_t intid);   /* null or kIOReturnUnsupported: missing, the device-side mask stands alone */
+    IOReturn (*disable)(uint32_t intid);   /* null or an error: the device-side mask stands alone */
     IOReturn (*enable)(uint32_t intid);
     uint64_t (*count)(uint32_t intid);
 };
-/* The PaganiArmCpu exports (through the weak defaults above). */
+/* The ArmCpu exports. */
 const A830IrqPlatform *a830IrqArmCpu(void);
 /* GIC readback of armcpu_spi_attach: bit0 Group1, bit1 enabled, bit2 edge, bits[15:8] priority 0xA0. */
 enum : uint32_t {A830IrqReadbackMask=0xFF07u,A830IrqReadbackLevel=0xA003u,A830IrqReadbackEdge=0xA007u};
@@ -60,8 +64,8 @@ enum A830IrqLine : uint8_t {
  * entry with status 0, or a re-read that still holds every bit just cleared (332: the error bits only, every bit while
  * A830IrqConfig::own_mask is set). threshold consecutive entries without progress
  * (A830_IRQ_STORM_GPU 1000 for 332, A830_IRQ_STORM_OTHER 64 for the others) trip the guard: the device-side mask callback,
- * then armcpu_spi_disable (when the export exists), then the irq_off bit (shown with reason 23); the owner polls from then
- * on (off() is true). rearm() after a recovery re-initialized the device side: armcpu_spi_enable and the irq_off bit clear.
+ * then the SPI off at the GIC, then the irq_off bit (shown with reason 23); the owner polls from then
+ * on (off() is true). rearm() after a recovery re-initialized the device side: the SPI on again and the irq_off bit clear.
  * note() and trip() run in the primary interrupt context: no lock, no sleep. Edge lines are attached here too (994) but
  * never trip. */
 class A830IrqGuard final {
@@ -91,7 +95,8 @@ public:
     void trip();
     /* After the device side was re-initialized (recovery, slumber exit): enable the SPI again, clear irq_off. */
     IOReturn rearm();
-    /* Slumber: disable the SPI without counting a storm (no irq_off bit); resume() undoes it. */
+    /* Slumber: disable the SPI without counting a storm (no irq_off bit); resume() undoes it. A refused resume turns the guard
+     * off (the owner polls); the next restore's rearm() tries again. */
     IOReturn suspend();
     IOReturn resume();
     bool attached() const {return attached_;}
@@ -207,6 +212,7 @@ struct A830IrqStats {
     uint32_t last_status;
     uint64_t cx_events,cx_freq_limits;   /* 112: entries, GPU_CC frequency-limit events */
     uint64_t keepalive_timeouts;         /* IFPC: AHB fence not in ALLOW within 100 us */
+    uint64_t gated,cx_gated;             /* 332 / 112 entries while quiesced (sleep, recovery): nothing read or acknowledged */
 };
 
 class A830Irq final {

@@ -215,6 +215,50 @@ static void *opAllocate(A830Gmu *gmu) {CHECK(gmu);return irq.null_work?nullptr:&
 static void opKick(void *work) {CHECK(work==&work_token);++irq.kicks;}
 static const A830GmuIrqOps ops{opAttach,opDisable,opEnable,opAllocate,opKick};
 
+/* --- a level line held up (gpu-sleep-irq, 2026-12-26) ------------------------------------------------------------------ */
+/* 336 and 337 at the interrupt controller. A line `held` stays asserted whatever the masks say, from a sleep on until the GMU's
+ * clear register is written with the clocks on again: the state in which the boot CPU was found. drain() is ArmCpu::interrupt:
+ * it takes a line for as long as the line is up and enabled. s94b's disable answered Unsupported. */
+constexpr unsigned HeldForGood=10000;
+static struct {bool on[2]={},held[2]={},s94b=false;int refuse=0;unsigned entries=0;size_t since=0;} gic;
+static unsigned gicLine(uint32_t intid) {CHECK(intid==336 || intid==337);return intid-336;}
+static IOReturn gicAttach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router)
+{
+    gic.on[gicLine(intid)]=true;
+    return opAttach(intid,edge,handler,context,readback,router);
+}
+static IOReturn gicDisable(uint32_t intid)
+{
+    if(gic.s94b || gic.refuse==1)return kIOReturnUnsupported;
+    gic.on[gicLine(intid)]=false;m.log.push_back({'D',intid,0,m.now});
+    return kIOReturnSuccess;
+}
+static IOReturn gicEnable(uint32_t intid)
+{
+    if(gic.s94b || gic.refuse==2)return kIOReturnUnsupported;
+    gic.on[gicLine(intid)]=true;m.log.push_back({'E',intid,0,m.now});
+    return kIOReturnSuccess;
+}
+static const A830GmuIrqOps gicOps{gicAttach,gicDisable,gicEnable,opAllocate,opKick};
+static bool gicLevel(unsigned line)
+{
+    if(gic.held[line]) {
+        for(size_t i=gic.since;i<m.log.size();++i)
+            if(m.log[i].op=='w' && m.log[i].phys==(line?AO_CLR:CLR))gic.held[line]=false;
+        if(gic.held[line])return true;
+    }
+    return line?(R(AO_STATUS)&~R(AO_MASK))!=0:(R(INFO)&~R(MASK))!=0;
+}
+static unsigned drain()
+{
+    unsigned taken=0;
+    for(unsigned line=0;line<2;++line)
+        while(taken<HeldForGood && gic.on[line] && gicLevel(line)) {irq.handler[line](irq.context);++taken;}
+    gic.entries+=taken;
+    return taken;
+}
+static void sleepAndDrain(void *cookie,uint32_t us) {sleep_us(cookie,us);(void)drain();}   /* the boot CPU during a bring-up */
+
 /* --- helpers ------------------------------------------------------------------------------------------------------- */
 static long indexOf(char op,uint64_t phys,long from=0,int64_t value=-1)
 {
@@ -792,7 +836,7 @@ int main()
         const size_t from=m.log.size();
         R(INFO)=A830_GMU2HOST_MSGQ;
         A830Gmu::hfiIrq(&gmu);A830Gmu::aoIrq(&gmu);
-        CHECK(m.log.size()==from && gmu.report().gated==2 && R(INFO)==A830_GMU2HOST_MSGQ);
+        CHECK(m.log.size()==from && gmu.report().gated[0]==1 && gmu.report().gated[1]==1 && R(INFO)==A830_GMU2HOST_MSGQ);
         const unsigned idle=m.delays;
         gmu.quiesceInterrupts();   /* nobody inside: at once */
         CHECK(m.delays==idle && gmu.report().quiesce_late==1);
@@ -801,12 +845,12 @@ int main()
         CHECK(gmu.hfiSeq(&seq0));
         R(INFO)=A830_GMU2HOST_MSGQ;
         A830Gmu::hfiIrq(&gmu);
-        CHECK(R(INFO)==0 && gmu.hfiSeq(&seq) && seq==seq0+1 && gmu.report().gated==2);
+        CHECK(R(INFO)==0 && gmu.hfiSeq(&seq) && seq==seq0+1 && gmu.report().gated[0]==1);
         /* forceOff quiesces after its masks: a later entry reads nothing */
         (void)gmu.forceOff();   /* its result is the force-off tests' (below) */
         const size_t off=m.log.size();
         A830Gmu::hfiIrq(&gmu);
-        CHECK(m.log.size()==off && gmu.report().gated==3);
+        CHECK(m.log.size()==off && gmu.report().gated[0]==2 && gmu.report().line_errors==0);
     }
 
     /* 336 top half, bottom half and the storm guard (4.12.1, 4.12.3). */
@@ -1211,6 +1255,112 @@ int main()
         if(fault==9)CHECK(m.votes.empty() && gmu.rsccAsleep());
         if(fault&&fault!=9)CHECK(gmu.failure().step!=0 && countOf('w',GBIF_HALT,0)==(fault==2?0:1));
         ++checks;
+    }
+    /* A level line held up over every way down (gpu-sleep-irq): s94b's driver holds the boot CPU in the drain loop until the GMU is
+     * cleared again; this one is off at the controller, takes at most the entry already on its way (counted), and has both lines
+     * on again before the run masks open and the first HFI answer is waited for. */
+    enum Way {S9,OwnSlumber,ForceOff,StrictOff,CxUnreachable,FailedBoot,Ways};
+    for(unsigned c=0;c<Ways*2*2*2;++c) {
+        const unsigned way=c%Ways,line=c/Ways%2;
+        const bool annibale=c/Ways/2%2,s94b=c/Ways/4;
+        adreno830_profile_value=annibale?A830ProfileAnnibale:A830ProfileDesign;
+        initial();irq=decltype(irq){};gic={};gic.s94b=s94b;adreno830_status=Adreno830Status{};
+        A830GmuOs os=gos;os.sleep_us=sleepAndDrain;
+        A830GmuConfig config;A830GmuDefaultConfig(&config);
+        A830Gmu gmu;
+        CHECK(gmu.bind(gio,os,config,&blocks,&memory,&hooks)==kIOReturnSuccess);
+        boot(gmu);
+        CHECK(gmu.attachInterrupts(gicOps)==kIOReturnSuccess && gmu.interruptsOff()==0 && gic.on[0] && gic.on[1]);
+        CHECK(gmu.oobSet(nullptr)==0 && gmu.waitGxOn()==0);
+        gmu.oobClear();
+        R(INFO)=0;R(AO_STATUS)=0;
+        CHECK(drain()==0);
+        const auto maskAll=[] {R(MASK)=R(AO_MASK)=0xffffffff;R(INFO)=R(AO_STATUS)=0;};   /* the power state machine's S9 */
+        gic.since=m.log.size();
+        gic.held[line]=true;
+        const size_t down=m.log.size();
+        const A830GmuSlumberOps sops{nullptr,[](void *) {return false;},[](void *) {},[](void *) {return 0;}};
+        switch(way) {
+        case S9: maskAll();gmu.quiesceInterrupts();break;
+        case OwnSlumber: CHECK(gmu.slumber(sops)==kIOReturnSuccess);break;
+        case ForceOff: (void)gmu.forceOff();break;
+        case StrictOff: (void)gmu.forceOffStrict(hooks.gx_vote,hooks.gx_cookie);break;
+        case CxUnreachable: gmu.quiesceInterrupts();break;
+        case FailedBoot:
+            maskAll();gmu.quiesceInterrupts();
+            {
+                uint32_t result=0;
+                m.boot=BootNever;
+                CHECK(gmu.coldBoot(&result)!=kIOReturnSuccess);
+                m.boot=BootOk;
+            }
+            (void)gmu.forceOff();
+            break;
+        }
+        gic.since=m.log.size();
+        gic.held[line]=true;   /* from here nothing clears it before the next bring-up */
+        const size_t asleep=m.log.size();
+        const uint32_t gated=gmu.report().gated[line];
+        if(s94b) {
+            CHECK(drain()==HeldForGood && gmu.report().gated[line]>=gated+HeldForGood && gic.on[0] && gic.on[1]);
+        } else {
+            CHECK(!gic.on[0] && !gic.on[1] && drain()==0 && gmu.interruptsOff()==0 && gmu.report().line_errors==0);
+            if(way!=FailedBoot) {
+                const long mask=indexOf('w',MASK,down,0xffffffff),ao=indexOf('w',AO_MASK,down,0xffffffff);
+                const long hfiOff=indexOf('D',336,down),gmuOff=indexOf('D',337,down);
+                CHECK(hfiOff>=0 && gmuOff==hfiOff+1);
+                if(way==OwnSlumber || way==ForceOff || way==StrictOff)CHECK(mask>=0 && ao>=0 && mask<hfiOff && ao<hfiOff);
+            }
+            irq.handler[line](irq.context);   /* the one the controller had already handed to the CPU */
+            CHECK(gmu.report().gated[line]==gated+1);
+            gmu.quiesceInterrupts();          /* a second way down over the first (recovery of a sleep): nothing more to turn off */
+            CHECK(!gic.on[0] && !gic.on[1]);
+        }
+        CHECK(m.log.size()==asleep);          /* no register of a GMU without clocks */
+        /* Up again. */
+        gic.entries=0;R(GXSTAT)=3;R(INFO)=0;R(AO_STATUS)=0;
+        boot(gmu);
+        uint32_t seq0=0,seq=0;
+        CHECK(gic.on[0] && gic.on[1] && gmu.interruptsOff()==0 && drain()==0 && gmu.hfiSeq(&seq0) && !gic.held[line]);
+        if(!s94b) {
+            const long clear=indexOf('w',CLR,asleep,0xffffffff),aoClear=indexOf('w',AO_CLR,asleep,0xffffffff);
+            const long on=indexOf('E',336,asleep),aoOn=indexOf('E',337,asleep),init=indexOf('w',HFI_INIT,asleep,1);
+            const long run=indexOf('w',MASK,asleep,0xFF7F7FF8);
+            CHECK(clear>=0 && aoClear>=0 && on>clear && on>aoClear && aoOn>clear && aoOn>aoClear && run>=0 && init>=0);
+            CHECK(annibale?on<run && aoOn<run && on>init:on<init && aoOn<init);
+            CHECK(gic.entries<=2);
+        }
+        R(INFO)=A830_GMU2HOST_MSGQ;
+        CHECK(drain()==1 && R(INFO)==0 && gmu.hfiSeq(&seq) && seq==seq0+1 && drain()==0);
+        ++checks;
+    }
+    /* A controller that refuses: off, the gate and the masks stand alone and it is counted; on, 336's waiters are told to poll at
+     * once, irq_off shows both lines, and the bring-up's reenableInterrupts gets them back. */
+    {
+        initial();irq=decltype(irq){};gic={};adreno830_status=Adreno830Status{};
+        A830Gmu gmu;bindGmu(gmu);boot(gmu);
+        CHECK(gmu.attachInterrupts(gicOps)==kIOReturnSuccess);
+        gic.refuse=1;gmu.quiesceInterrupts();
+        CHECK(gmu.report().line_errors==2 && gic.on[0] && gic.on[1]);
+        boot(gmu);
+        uint32_t seq=0;
+        CHECK(gmu.hfiSeq(&seq) && gmu.interruptsOff()==0);
+        gic.refuse=0;gmu.quiesceInterrupts();
+        gic.refuse=2;boot(gmu);
+        CHECK(gmu.report().line_errors==4 && !gmu.hfiSeq(&seq) && gmu.interruptsOff()==3 && (adreno830_status.irq_off&6)==6);
+        CHECK(gmu.reenableInterrupts()==kIOReturnUnsupported && gmu.interruptsOff()==3);
+        gic.refuse=0;
+        CHECK(gmu.reenableInterrupts()==kIOReturnSuccess && gmu.interruptsOff()==0 && gic.on[0] && gic.on[1] &&
+              gmu.hfiSeq(&seq) && !(adreno830_status.irq_off&6));
+        /* A line the storm guard turned off stays off through a sleep and its bring-up, until reenableInterrupts. */
+        m.sticky_info=1u<<2;R(INFO)=1u<<2;
+        for(unsigned i=0;i<64;++i)A830Gmu::hfiIrq(&gmu);
+        CHECK(!gic.on[0] && gmu.interruptsOff()==1);
+        m.sticky_info=0;R(INFO)=0;
+        gmu.quiesceInterrupts();boot(gmu);
+        CHECK(!gic.on[0] && gic.on[1] && gmu.interruptsOff()==1 && !gmu.hfiSeq(&seq));
+        CHECK(gmu.reenableInterrupts()==kIOReturnSuccess && gic.on[0] && gmu.hfiSeq(&seq));
+        checks+=2;
     }
     CHECK(memory.release()==kIOReturnSuccess && fixture.live.empty());
     std::printf("PASS: A830 GMU over a register model with %s gen80000_gmu.bin: B1-B8 and its fatal/recorded conditions, OOB and "

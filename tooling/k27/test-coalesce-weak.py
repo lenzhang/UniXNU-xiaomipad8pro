@@ -2,17 +2,18 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Gate the k27 kext input's armcpu_spi_attach/armcpu_spi_count binding (docs/power-irq.md 2.1).
 
-A830Irq.cpp defines the four PaganiArmCpu exports as weak defaults (ARCHITECTURE 4.12.1: a board whose kernel lacks an
-export must still link, and Unsupported reads as "missing"). The k27 kernel exports armcpu_spi_attach/armcpu_spi_count,
+A830Irq.cpp defines two of ArmCpu's exports, attach and count, as weak defaults (ARCHITECTURE 4.12.1: a board whose
+kernel lacks them must still link, and Unsupported reads as "missing"). The third, armcpu_spi_mask, has no default: a line
+the driver cannot turn off holds the boot CPU for as long as the GPU sleeps, so a kernel without it must fail the link. The k27 kernel exports armcpu_spi_attach/armcpu_spi_count,
 but the KC's native linker resolves same-kext references to same-kext definitions and coalesce-weak.py coalesces only
 duplicates: with exactly one definition per symbol the driver's kArmCpu stayed bound to its own refusing stubs, so the
 GPU fence line (INTID 332) never attached and every fence retire slept in 1 ms poll slices even with pagani-gpu-irq=1.
 build-native-piano-a830.sh therefore passes --externalize for the two symbols, which rewrites the weak definitions into
 undefined externals (the same nlist rewrite a dropped duplicate gets) for kc-build.py resolve_native() to bind against
 the kernel. This test compiles the driver's A830Irq.cpp as an arm64 object and gates the symbol table over both runs:
-without --externalize the four stay defined (the portability shape other boards' KCs rely on); with it the two are
-undefined externals (n_type N_EXT, no section, no value, no N_WEAK_DEF - what nm prints U) while disable/enable keep
-their weak definitions, and nm's own text agrees. On synthetic objects it also gates the tool's rules: the strong
+without --externalize the two stay defined (the portability shape other boards' KCs rely on); with it the two are
+undefined externals (n_type N_EXT, no section, no value, no N_WEAK_DEF - what nm prints U), armcpu_spi_mask is one in both
+runs, no armcpu_spi_disable/enable is left, and nm's own text agrees. On synthetic objects it also gates the tool's rules: the strong
 definition wins a duplicate, the duplicate becomes an undefined external, two strong definitions are refused, an
 --externalize request for a strong definition is refused, a symbol no object defines is a no-op, and externalizing a
 symbol defined twice turns both copies external so no object keeps its own.
@@ -30,7 +31,8 @@ TESTS = DRIVER / 'tests'
 TOOL = ROOT / 'tooling/k27/coalesce-weak.py'
 N_STAB, N_TYPE, N_EXT, N_SECT, N_WEAK_DEF = 0xe0, 0x0e, 0x01, 0x0e, 0x0080
 EXTERNALIZED = ('armcpu_spi_attach', 'armcpu_spi_count')
-KEPT_WEAK = ('armcpu_spi_disable', 'armcpu_spi_enable')
+IMPORTED = ('armcpu_spi_mask',)
+GONE = ('armcpu_spi_disable', 'armcpu_spi_enable')
 
 PROBE_WEAK = """
 __attribute__((weak)) int armcpu_spi_attach(unsigned long a, char b, void (*h)(void *), void *c, unsigned int *r,
@@ -145,14 +147,13 @@ def nm_lines(obj):
 
 
 def nm_gate(obj):
-    """nm's own reading of the two symbols: undefined (U) and nothing defined (T/t/W/w) as the kext's local stubs."""
+    """nm's own reading of the three symbols: undefined (U) and nothing defined (T/t/W/w) as the kext's local stubs."""
     lines = nm_lines(obj)
-    for name in ('_' + symbol for symbol in EXTERNALIZED):
+    for name in ('_' + symbol for symbol in EXTERNALIZED + IMPORTED):
         about = [l for l in lines if l.endswith(f' {name}')]
         assert len(about) == 1 and about[0].strip().startswith('U '), f'nm {obj.name}: {about}'
-    for name in ('_' + symbol for symbol in KEPT_WEAK):
-        about = [l for l in lines if l.endswith(f' {name}')]
-        assert len(about) == 1 and not about[0].strip().startswith('U '), f'nm {obj.name}: {about}'
+    for name in ('_' + symbol for symbol in GONE):
+        assert not [l for l in lines if l.endswith(f' {name}')], f'nm {obj.name}: {name} is back'
 
 
 def main():
@@ -160,22 +161,22 @@ def main():
         out = Path(tmp)
         driver = compile_driver(out)
 
-        # Without --externalize (the shape every other board's KC links): the four stay the driver's weak defaults.
+        # Without --externalize (the shape every other board's KC links): the two stay the driver's weak defaults, the mask an import.
         result, objects, report = run_tool(out / 'baseline', [driver])
         assert result.returncode == 0, result.stderr
         assert not report, f'nothing to coalesce in one object: {report}'
-        for symbol in EXTERNALIZED + KEPT_WEAK:
+        for symbol in EXTERNALIZED:
             assert_weak_definition(objects[0], '_' + symbol)
+        for symbol in IMPORTED:
+            assert_undefined_external(objects[0], '_' + symbol)
 
-        # With it: attach/count are undefined externals for kc-build.py resolve_native(); disable/enable stay weak
-        # (the kernel exports neither). nm agrees, and no T/t/W/w definition of the two remains.
+        # With it: attach/count are undefined externals for kc-build.py resolve_native(), as the mask is. nm
+        # agrees, and no T/t/W/w definition of the three remains.
         externalize = ('--externalize', 'armcpu_spi_attach', '--externalize', 'armcpu_spi_count')
         result, objects, report = run_tool(out / 'externalized', [driver], *externalize)
         assert result.returncode == 0, result.stderr
-        for symbol in EXTERNALIZED:
+        for symbol in EXTERNALIZED + IMPORTED:
             assert_undefined_external(objects[0], '_' + symbol)
-        for symbol in KEPT_WEAK:
-            assert_weak_definition(objects[0], '_' + symbol)
         assert report == {'_armcpu_spi_attach': {'kept': None, 'kind': 'externalized', 'dropped': ['A830Irq.o']},
                           '_armcpu_spi_count': {'kept': None, 'kind': 'externalized', 'dropped': ['A830Irq.o']}}, report
         assert '2 externalized' in result.stdout and '0 symbols coalesced' in result.stdout, result.stdout
@@ -214,7 +215,7 @@ def main():
         assert_undefined_external(objects[0], '_dup_sym')
         assert_undefined_external(objects[1], '_dup_sym')
         print('PASS: coalesce-weak externalizes armcpu_spi_attach/armcpu_spi_count in the k27 kext input '
-              '(nm: U _armcpu_spi_attach, U _armcpu_spi_count; disable/enable stay weak), keeps its coalescing rules '
+              '(nm: U _armcpu_spi_attach, U _armcpu_spi_count, U _armcpu_spi_mask; no disable/enable stub), keeps its coalescing rules '
               '(strong over weak, duplicates to undefined externals, duplicate-strong and externalize-strong refusals, '
               'absent no-op, both copies external)')
         return 0
