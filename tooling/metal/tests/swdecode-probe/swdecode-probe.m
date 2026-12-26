@@ -7,7 +7,10 @@
 //
 // The clip is I_PCM macroblocks: every sample is ours and the decoded value is exact, so nothing here compares by eye.
 // Each path takes a frame of its own that no CPU has read (a CPU read first could hide a cache fault), and every frame
-// has another pattern, so a stale frame is WRONG and not PASS. Public API only; no window, no file.
+// has another pattern, so a stale frame is WRONG and not PASS. Public API only (one row names a pixel format by its number);
+// no window, no file. After the decoder's frames come surfaces made here, whose rows and planes do not lie at multiples of
+// 64 bytes, and surfaces that a second process of this probe writes while this one reads them.
+#import <AVFoundation/AVFoundation.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -15,11 +18,15 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <mach/mach.h>
+#include <spawn.h>
 #include <sys/sysctl.h>
 
-enum { BLOCK = 32, FRAMES = 16 };
+enum { BLOCK = 32, FRAMES = 19 };
 
 // ---- The clip
 
@@ -132,8 +139,11 @@ static void toRGB(const int c[3], double out[3])
 
 typedef enum { RGB, YUV, YUVFULL } Kind;
 
+static bool gOnlyBad;       // of the rows that repeat one path, those that pass are not printed
 static void line(const char *path, const char *format, int w, int h, const char *means, const char *verdict)
 {
+    if (gOnlyBad && !strncmp(verdict, "PASS", 4))
+        return;
     printf("%-34s %-10s %4dx%-4d %s %s\n", path, format, w, h, means, verdict);
     if (strncmp(verdict, "PASS", 4) && strncmp(verdict, "SKIP", 4))
         gBad = 1;
@@ -209,6 +219,37 @@ static void judgeBuffer(const char *path, CVPixelBufferRef b, int f, int scale, 
         missing(path, name(t), w, h, @"unexpected pixel format");
     }
     CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+}
+
+// The CPU writes picture `f`.
+static void fill(CVPixelBufferRef b, int f)
+{
+    const int w = (int)CVPixelBufferGetWidth(b), h = (int)CVPixelBufferGetHeight(b);
+    const OSType t = CVPixelBufferGetPixelFormatType(b);
+    CVPixelBufferLockBaseAddress(b, 0);
+    for (size_t p = 0; p < (CVPixelBufferIsPlanar(b) ? 2 : 1); ++p) {
+        uint8_t *to = CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBaseAddressOfPlane(b, p) : CVPixelBufferGetBaseAddress(b);
+        const size_t row = CVPixelBufferIsPlanar(b) ? CVPixelBufferGetBytesPerRowOfPlane(b, p) : CVPixelBufferGetBytesPerRow(b);
+        for (int y = 0; y < h >> p; ++y)
+            for (int x = 0; x < w >> p; ++x) {
+                int v[3];
+                double c[3];
+                pattern(f, x << p, y << p, v);
+                uint8_t *q = to + (size_t)y * row;
+                if (t == kCVPixelFormatType_32BGRA) {
+                    toRGB(v, c);
+                    q[4 * x] = (uint8_t)lround(c[2]), q[4 * x + 1] = (uint8_t)lround(c[1]), q[4 * x + 2] = (uint8_t)lround(c[0]), q[4 * x + 3] = 255;
+                    continue;
+                }
+                const bool full = t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+                if (p)
+                    for (int i = 0; i < 2; ++i)
+                        q[2 * x + i] = (uint8_t)(full ? lround((v[1 + i] - 128) * 255 / 224.0 + 128) : v[1 + i]);
+                else
+                    q[x] = (uint8_t)(full ? lround((v[0] - 16) * 255 / 219.0) : v[0]);
+            }
+    }
+    CVPixelBufferUnlockBaseAddress(b, 0);
 }
 
 // ---- Decoding
@@ -401,14 +442,25 @@ static void judgePlanes(const char *path, const char *format, const uint8_t *p, 
     });
 }
 
+// `red`: the byte of a pixel that holds red.
+static void judgeVideo(const char *path, const char *format, const uint8_t *p, NSUInteger row, int w, int h, Kind kind, int f, int red)
+{
+    judge(path, format, w, h, kind, f, 1, false, 6, ^(int x, int y, double v[3]) {
+        const uint8_t *q = p + (NSUInteger)y * row + 4 * x;
+        v[0] = q[1], v[1] = q[2 - red], v[2] = q[red];
+    });
+}
+
 // The ARGUMENTS paths put the planes in an argument buffer. A driver has to be told which textures the shader can reach there:
 // by useResource: with the texture itself, with another texture object of the same plane (the same memory, as an app that asks
 // the texture cache twice does), or by a residency set.
-enum Path { BLIT, GETBYTES, READ, SAMPLE, DRAW, DRAWSURFACE, ARGUMENTS, ARGUMENTSTWIN, ARGUMENTSSET, COPYDRAW, METALPATHS };
+// The VIDEO paths give both planes to the shader as one texture (format 540: Cr, Y and Cb as red, green and blue): a driver
+// without such a texture unit converts the frame.
+enum Path { BLIT, GETBYTES, READ, SAMPLE, DRAW, DRAWSURFACE, ARGUMENTS, ARGUMENTSTWIN, ARGUMENTSSET, COPYDRAW, VIDEOREAD, VIDEODRAW, METALPATHS };
 static const char *const pathNames[METALPATHS] = {
     "Metal blit plane -> buffer", "Metal getBytes of plane", "Metal kernel read()", "Metal kernel sample()", "Metal draw -> private",
     "Metal draw -> BGRA surface", "Metal draw, argument buffer", "  same, twin texture declared", "  same, in a residency set",
-    "Metal copy to private, then draw"};
+    "Metal copy to private, then draw", "Metal kernel, two-plane format", "Metal draw, two-plane format"};
 
 static void metalPath(enum Path path, CVPixelBufferRef b, int f)
 {
@@ -422,8 +474,17 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         missing(row, format, w, h, why);
         return;
     }
+    const Kind video = t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ? YUVFULL : YUV;
+    if (path >= VIDEOREAD) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)540 width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO];
+        id<MTLTexture> both = [gDevice newTextureWithDescriptor:d iosurface:CVPixelBufferGetIOSurface(b) plane:0];
+        if (!both) {
+            missing(row, format, w, h, @"no texture of format 540");
+            return;
+        }
+        from = @[both];
+    }
     const Mode mode = {(uint32_t)from.count, t == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
-    const Kind kind = mode.full ? YUVFULL : YUV;
     id<MTLCommandBuffer> commands = [gQueue commandBuffer];
     NSUInteger pitch = 0, chroma = 0;
     if (path == BLIT) {
@@ -432,7 +493,7 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         if ((why = run(commands)))
             missing(row, format, w, h, why);
         else if (c)
-            judgePlanes(row, format, y.contents, pitch, c.contents, chroma, w, h, kind, f);
+            judgePlanes(row, format, y.contents, pitch, c.contents, chroma, w, h, video, f);
         else
             judgeRGBA(row, format, y.contents, pitch, w, h, f, true, 6);
         return;
@@ -443,16 +504,16 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         [from[0] getBytes:y.mutableBytes bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)w, (NSUInteger)h) mipmapLevel:0];
         if (from.count == 2) {
             [from[1] getBytes:c.mutableBytes bytesPerRow:(NSUInteger)w fromRegion:MTLRegionMake2D(0, 0, from[1].width, from[1].height) mipmapLevel:0];
-            judgePlanes(row, format, y.bytes, pitch, c.bytes, (NSUInteger)w, w, h, kind, f);
+            judgePlanes(row, format, y.bytes, pitch, c.bytes, (NSUInteger)w, w, h, video, f);
         } else {
             judgeRGBA(row, format, y.bytes, pitch, w, h, f, true, 6);
         }
         return;
     }
-    if (path == READ || path == SAMPLE) {
+    if (path == READ || path == SAMPLE || path == VIDEOREAD) {
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = [gDevice newComputePipelineStateWithFunction:
-            [gLibrary newFunctionWithName:path == READ ? @"probe_read" : @"probe_sample"] error:&error];
+            [gLibrary newFunctionWithName:path == SAMPLE ? @"probe_sample" : @"probe_read"] error:&error];
         id<MTLTexture> to = image(MTLPixelFormatRGBA8Unorm, w, h, MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead);
         if (!pipeline || !to) {
             missing(row, format, w, h, error.localizedDescription ?: @"no target");
@@ -469,6 +530,8 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         id<MTLBuffer> out = copyOut(commands, to, 4, &pitch);
         if ((why = run(commands)))
             missing(row, format, w, h, why);
+        else if (path == VIDEOREAD)
+            judgeVideo(row, format, out.contents, pitch, w, h, video, f, 0);
         else
             judgeRGBA(row, format, out.contents, pitch, w, h, f, false, 6);
         return;
@@ -530,6 +593,8 @@ static void metalPath(enum Path path, CVPixelBufferRef b, int f)
         CVPixelBufferLockBaseAddress(target, kCVPixelBufferLock_ReadOnly);
         judgeRGBA(row, format, CVPixelBufferGetBaseAddress(target), CVPixelBufferGetBytesPerRow(target), w, h, f, true, 6);
         CVPixelBufferUnlockBaseAddress(target, kCVPixelBufferLock_ReadOnly);
+    } else if (path == VIDEODRAW) {
+        judgeVideo(row, format, out.contents, pitch, w, h, video, f, 2);
     } else {
         judgeRGBA(row, format, out.contents, pitch, w, h, f, true, 6);
     }
@@ -599,37 +664,240 @@ static void coreImagePath(CVPixelBufferRef from, int f)
     CVPixelBufferRelease(to);
 }
 // The frame as a layer's contents, drawn by Core Animation's own renderer into a texture: what a layer-backed preview does,
-// without a window. Colours are matched to the target's space, so only a gross difference counts.
-static void coreAnimationPath(CVPixelBufferRef from, int f)
+// without a window. Colours are matched to the target's space, so only a gross difference counts. `queued`: through an
+// AVSampleBufferDisplayLayer, which shows the frame a moment after it got it.
+static void coreAnimationPath(CVPixelBufferRef from, int f, bool queued)
 {
-    const char *row = "CALayer contents (CARenderer)", *format = name(CVPixelBufferGetPixelFormatType(from));
+    const char *row = queued ? "AVSampleBufferDisplayLayer" : "CALayer contents (CARenderer)", *format = name(CVPixelBufferGetPixelFormatType(from));
     const int w = (int)CVPixelBufferGetWidth(from), h = (int)CVPixelBufferGetHeight(from);
     id<MTLTexture> to = image(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceITUR_709);
     CARenderer *renderer = [CARenderer rendererWithMTLTexture:to options:@{kCARendererColorSpace: (__bridge id)space, kCARendererMetalCommandQueue: gQueue}];
     CGColorSpaceRelease(space);
-    CALayer *layer = [CALayer layer];
+    AVSampleBufferDisplayLayer *video = queued ? [AVSampleBufferDisplayLayer layer] : nil;
+    CALayer *layer = video ?: [CALayer layer];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     layer.frame = CGRectMake(0, 0, w, h);
-    layer.contents = (__bridge id)CVPixelBufferGetIOSurface(from);
+    if (!queued)
+        layer.contents = (__bridge id)CVPixelBufferGetIOSurface(from);
     renderer.layer = layer;
     renderer.bounds = layer.frame;
     [CATransaction commit];
     [CATransaction flush];
-    [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
-    [renderer addUpdateRect:layer.frame];
-    [renderer render];
-    [renderer endFrame];
-    id<MTLCommandBuffer> commands = [gQueue commandBuffer];
-    NSUInteger pitch;
-    id<MTLBuffer> out = copyOut(commands, to, 4, &pitch);
-    NSString *why = run(commands);
+    if (queued) {
+        CMVideoFormatDescriptionRef description = NULL;
+        CMSampleBufferRef sample = NULL;
+        const CMSampleTimingInfo timing = {kCMTimeInvalid, kCMTimeZero, kCMTimeInvalid};
+        CMVideoFormatDescriptionCreateForImageBuffer(NULL, from, &description);
+        CMSampleBufferCreateReadyWithImageBuffer(NULL, from, description, &timing, &sample);
+        CFMutableDictionaryRef now = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(CMSampleBufferGetSampleAttachmentsArray(sample, true), 0);
+        CFDictionarySetValue(now, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        [video enqueueSampleBuffer:sample];
+        CFRelease(sample);
+        CFRelease(description);
+    }
+    NSUInteger pitch = 0;
+    id<MTLBuffer> out = nil;
+    NSString *why = nil;
+    for (int i = 0; i < (queued ? 40 : 1); ++i) {
+        if (queued) {
+            [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            [CATransaction flush];
+        }
+        [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:NULL];
+        [renderer addUpdateRect:layer.frame];
+        [renderer render];
+        [renderer endFrame];
+        id<MTLCommandBuffer> commands = [gQueue commandBuffer];
+        out = copyOut(commands, to, 4, &pitch);
+        why = run(commands);
+        const uint8_t *middle = (const uint8_t *)out.contents + (NSUInteger)(h / 2) * pitch + (NSUInteger)w * 2;
+        if (why || middle[0] + middle[1] + middle[2] > 24)
+            break;
+    }
+    if (!why && video.error)
+        why = video.error.localizedDescription;
     if (why)
         missing(row, format, w, h, why);
     else
         // CARenderer's y axis points up: the last row is the picture's first.
         judgeRGBA(row, format, (const uint8_t *)out.contents + (h - 1) * pitch, -(NSInteger)pitch, w, h, f, true, 45);
+}
+
+// ---- Surfaces made here
+
+// A surface whose rows are `slack` bytes longer than a multiple of 64 and whose planes start `lead` bytes after one, filled
+// by the CPU with the pattern. Both are multiples of 16: with less a Mac's own GPU reads another picture.
+static CVPixelBufferRef newSurface(OSType format, int w, int h, int slack, int lead, int f)
+{
+    const int count = format == kCVPixelFormatType_32BGRA ? 1 : 2;
+    const int row = (w * (count == 1 ? 4 : 1) + 63) / 64 * 64 + slack, second = lead + (row * h + 63) / 64 * 64 + lead;
+    NSMutableDictionary *d = [@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @(format),
+                                (id)kIOSurfaceAllocSize: @(second + (count == 1 ? 0 : row * (h / 2)))} mutableCopy];
+    if (count == 1) {
+        d[(id)kIOSurfaceBytesPerElement] = @4, d[(id)kIOSurfaceBytesPerRow] = @(row), d[(id)kIOSurfaceOffset] = @(lead);
+    } else {
+        NSMutableArray *info = [NSMutableArray array];
+        for (int p = 0; p < 2; ++p)
+            [info addObject:@{(id)kIOSurfacePlaneWidth: @(w >> p), (id)kIOSurfacePlaneHeight: @(h >> p), (id)kIOSurfacePlaneBytesPerElement: @(1 + p),
+                              (id)kIOSurfacePlaneBytesPerRow: @(row), (id)kIOSurfacePlaneOffset: @(p ? second : lead), (id)kIOSurfacePlaneSize: @(row * (h >> p))}];
+        d[(id)kIOSurfacePlaneInfo] = info;
+    }
+    IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)d);
+    if (!surface)
+        return NULL;
+    IOSurfaceSetValue(surface, CFSTR("IOSurfaceYCbCrMatrix"), kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    CVPixelBufferRef b = NULL;
+    CVPixelBufferCreateWithIOSurface(NULL, surface, NULL, &b);      // "Metal compatible" refuses such rows; Metal does not
+    CFRelease(surface);
+    if (b) {
+        CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+        fill(b, f);
+    }
+    return b;
+}
+static size_t placeOf(IOSurfaceRef s, size_t plane)
+{
+    return (size_t)((char *)IOSurfaceGetBaseAddressOfPlane(s, plane) - (char *)IOSurfaceGetBaseAddress(s));
+}
+static void surfacePaths(int w, int h)
+{
+    static const struct { OSType format; int slack, lead; } layouts[] = {
+        {kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 16, 16},
+        {kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, 32, 48}, {kCVPixelFormatType_32BGRA, 16, 0}};
+    static const enum Path paths[] = {BLIT, GETBYTES, READ, SAMPLE, DRAW, DRAWSURFACE, ARGUMENTS, ARGUMENTSTWIN, COPYDRAW, VIDEOREAD, VIDEODRAW};
+    for (size_t l = 0; l < sizeof(layouts) / sizeof(*layouts); ++l) {
+        const OSType format = layouts[l].format;
+        const bool planar = format != kCVPixelFormatType_32BGRA;
+        for (int p = 0; p < (int)(sizeof(paths) / sizeof(*paths)) - (planar ? 0 : 2); ++p) @autoreleasepool {
+            CVPixelBufferRef b = newSurface(format, w, h, layouts[l].slack, layouts[l].lead, p);
+            if (!b) {
+                missing("surface made here", name(format), w, h, @"no surface");
+                break;
+            }
+            IOSurfaceRef s = CVPixelBufferGetIOSurface(b);
+            if (!p)
+                printf("surface made here: %s, rows of %zu bytes, planes at +%zu and +%zu\n", name(format), IOSurfaceGetBytesPerRowOfPlane(s, 0),
+                       placeOf(s, 0), planar ? placeOf(s, 1) : 0);
+            metalPath(paths[p], b, p);
+            CVPixelBufferRelease(b);
+        }
+    }
+}
+
+// ---- Two processes
+
+// The second process: writes the surface it was given each time it is told to, with its CPU or its GPU, and answers when it is
+// done ('G': when the GPU's work is scheduled, which is when an app may show the surface).
+enum { ROUNDS = 6 };
+static int peer(int input, int output)
+{
+    mach_port_array_t ports = NULL;
+    mach_msg_type_number_t count = 0;
+    CVPixelBufferRef b[2] = {NULL, NULL};
+    if (mach_ports_lookup(mach_task_self(), &ports, &count) || count < 2)
+        return 3;
+    for (int i = 0; i < 2; ++i) {
+        IOSurfaceRef s = IOSurfaceLookupFromMachPort(ports[i]);
+        if (!s || CVPixelBufferCreateWithIOSurface(NULL, s, (__bridge CFDictionaryRef)@{(id)kCVPixelBufferMetalCompatibilityKey: @YES}, &b[i]))
+            return 3;
+    }
+    NSMutableArray *keep = [NSMutableArray array];
+    NSString *why = nil;
+    NSArray<id<MTLTexture>> *from = planes(b[0], keep, &why), *to = planes(b[1], keep, &why);
+    if (!from || !to)
+        return 3;
+    char order[2];      // how, and the picture's number
+    while (read(input, order, 2) == 2) @autoreleasepool {
+        char answer = 'k';
+        if (order[0] == 'c') {
+            fill(b[1], order[1]);
+        } else {
+            id<MTLCommandBuffer> commands = [gQueue commandBuffer];
+            draw(commands, from, (Mode){2, 0}, to[0], false, nil);
+            [commands commit];
+            if (order[0] == 'G')
+                [commands waitUntilScheduled];
+            else
+                [commands waitUntilCompleted];
+            if (commands.status == MTLCommandBufferStatusError)
+                answer = 'e';
+        }
+        if (write(output, &answer, 1) != 1)
+            break;
+    }
+    return 0;
+}
+static void processPaths(int w, int h)
+{
+    static const struct { char order; const char *row; } ways[] = {
+        {'c', "other process, CPU write"}, {'g', "other process, Metal draw"}, {'G', "  same, read once it is scheduled"}};
+    CVPixelBufferRef source = newSurface(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, w, h, 0, 0, 0);
+    CVPixelBufferRef target = newBuffer(kCVPixelFormatType_32BGRA, w, h);
+    mach_port_t ports[2] = {IOSurfaceCreateMachPort(CVPixelBufferGetIOSurface(source)), IOSurfaceCreateMachPort(CVPixelBufferGetIOSurface(target))};
+    mach_port_array_t own = NULL;
+    mach_msg_type_number_t count = 0;
+    int down[2] = {-1, -1}, up[2] = {-1, -1};
+    char path[PATH_MAX];
+    uint32_t length = sizeof(path);
+    pid_t child = 0;
+    bool ready = !pipe(down) && !pipe(up) && !_NSGetExecutablePath(path, &length) && !mach_ports_lookup(mach_task_self(), &own, &count) &&
+                 !mach_ports_register(mach_task_self(), ports, 2);      // a child inherits these
+    if (ready) {
+        char *arguments[] = {path, "--peer", NULL};
+        posix_spawn_file_actions_t files;
+        posix_spawn_file_actions_init(&files);
+        posix_spawn_file_actions_adddup2(&files, down[0], 3);
+        posix_spawn_file_actions_adddup2(&files, up[1], 4);
+        posix_spawnattr_t attributes;
+        posix_spawnattr_init(&attributes);
+        posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT);
+        posix_spawn_file_actions_addinherit_np(&files, 1);
+        posix_spawn_file_actions_addinherit_np(&files, 2);
+        ready = !posix_spawn(&child, path, &files, &attributes, arguments, *_NSGetEnviron());
+        posix_spawnattr_destroy(&attributes);
+        posix_spawn_file_actions_destroy(&files);
+        mach_ports_register(mach_task_self(), own, count);
+    }
+    close(down[0]), close(up[1]);
+    NSMutableArray *keep = [NSMutableArray array];
+    NSString *why = nil;
+    NSArray<id<MTLTexture>> *from = planes(target, keep, &why);
+    id<MTLTexture> to = image(MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+    for (size_t i = 0; i < sizeof(ways) / sizeof(*ways); ++i)
+        for (int round = 0; round < ROUNDS; ++round) @autoreleasepool {
+            // The picture before is in every cache of this process: it has read it. A stale read shows it again.
+            const int f = (int)i * ROUNDS + round + 1;
+            const char order[2] = {ways[i].order, (char)f};
+            char answer = 0;
+            fill(source, f);
+            why = !ready || !from || !to ? why ?: @"no second process"
+                : write(down[1], order, 2) != 2 || read(up[0], &answer, 1) != 1 || answer != 'k' ? @"the second process could not write" : nil;
+            NSUInteger pitch = 0;
+            id<MTLBuffer> out = nil;
+            if (!why) {
+                id<MTLCommandBuffer> commands = [gQueue commandBuffer];
+                draw(commands, from, (Mode){1, 0}, to, false, nil);
+                out = copyOut(commands, to, 4, &pitch);
+                why = run(commands);
+            }
+            gOnlyBad = round < ROUNDS - 1;
+            if (why)
+                missing(ways[i].row, "BGRA", w, h, why);
+            else
+                judgeRGBA(ways[i].row, "BGRA", out.contents, (NSInteger)pitch, w, h, f, true, 6);
+            gOnlyBad = false;
+            if (why)
+                break;
+        }
+    close(down[1]), close(up[0]);
+    if (child > 0)
+        waitpid(child, NULL, 0);
+    for (int i = 0; i < 2; ++i)
+        mach_port_deallocate(mach_task_self(), ports[i]);
+    CVPixelBufferRelease(source);
+    CVPixelBufferRelease(target);
 }
 
 // ---- Our kernel's counters: the lines that changed (none on a Mac)
@@ -666,6 +934,8 @@ int main(int argc, char **argv)
             printf("swdecode-probe: no device, library or texture cache: %s\n", error.localizedDescription.UTF8String ?: "-");
             return 2;
         }
+        if (argc == 2 && !strcmp(argv[1], "--peer"))
+            return peer(3, 4);
         printf("swdecode-probe on \"%s\", pid %d, %s\n", gDevice.name.UTF8String, getpid(),
                NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String);
         int sizes[3][2] = {{640, 360}, {1920, 1080}, {1080, 1920}}, count = 3;
@@ -693,11 +963,12 @@ int main(int argc, char **argv)
                     judgeBuffer("decoded frame, CPU read", NEXT, f, 1, false, 1);
                     continue;
                 }
-                for (int p = 0; p < METALPATHS; ++p, ++f) @autoreleasepool {
+                for (int p = 0; p < (formats[k] == kCVPixelFormatType_32BGRA ? VIDEOREAD : METALPATHS); ++p, ++f) @autoreleasepool {
                     metalPath((enum Path)p, NEXT, f);
                 }
                 @autoreleasepool { coreImagePath(NEXT, f), ++f; }
-                @autoreleasepool { coreAnimationPath(NEXT, f), ++f; }
+                @autoreleasepool { coreAnimationPath(NEXT, f, false), ++f; }
+                @autoreleasepool { coreAnimationPath(NEXT, f, true), ++f; }
                 if (formats[k] == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
                     transferPath("VTPixelTransfer 420v -> BGRA", NEXT, kCVPixelFormatType_32BGRA, 1, f), ++f;
                     transferPath("VTPixelTransfer 420v -> BGRA half", NEXT, kCVPixelFormatType_32BGRA, 2, f), ++f;
@@ -715,6 +986,8 @@ int main(int argc, char **argv)
                 f = FRAMES - 1;         // last: a frame nothing above has touched
                 judgeBuffer("decoded frame, CPU read", NEXT, f, 1, false, formats[k] == kCVPixelFormatType_32BGRA ? 6 : 2);
             }
+            surfacePaths(w, h);
+            @autoreleasepool { processPaths(w, h); }
         }
         for (unsigned i = 0; i < sizeof(kernelKeys) / sizeof(*kernelKeys); ++i) {
             NSArray<NSString *> *old = before[@(kernelKeys[i])], *now = counters(kernelKeys[i]);

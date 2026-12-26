@@ -13,7 +13,7 @@ xcrun --sdk macosx metal -std=metal3.0 -mmacosx-version-min=14.0 -o "$work/probe
 xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror -arch "$arch" -mmacosx-version-min=14.0 -fobjc-arc \
     -isysroot "$(xcrun --sdk macosx --show-sdk-path)" "$here/swdecode-probe.m" \
     -sectcreate __DATA __metallib "$work/probe.metallib" \
-    -framework Foundation -framework Metal -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
+    -framework AVFoundation -framework Foundation -framework Metal -framework VideoToolbox -framework CoreVideo -framework CoreMedia \
     -framework CoreImage -framework QuartzCore -framework IOSurface -framework CoreGraphics -o "$out"
 codesign --force -s - "$out"
 codesign --verify --strict "$out"
