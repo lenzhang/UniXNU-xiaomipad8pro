@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "../WordStream.hpp"
 #include "../tiler/DirectGmemTiler.hpp"
 
 #include <span>
@@ -40,13 +41,17 @@ enum class BuildError : uint8_t {
     CommandTooLarge,
 };
 
+// Where the parts of a pass are in the stream it was written to.
+struct PassStream {
+    BuildError error = BuildError::None;
+    size_t head_sync_begin = 0, head_sync_end = 0;
+    std::vector<lrz::Patch> lrz_patches;
+};
+
+// The words of 2D copies.
 struct CommandStream {
     BuildError error = BuildError::None;
     std::vector<uint32_t> words;
-    size_t thread_select_words = 0;
-    size_t head_sync_begin = 0, head_sync_end = 0;
-    size_t attachments_begin = 0, attachments_end = 0;
-    std::vector<lrz::Patch> lrz_patches;
 };
 
 // Emits the BR-only IB1 body for an initialized A830 graphics context. Route
@@ -64,8 +69,10 @@ struct CommandStream {
 // aspects). UnsupportedResolve: multisampled-render-to-single-sampled.
 // Empty render areas with an empty draw IB succeed without emitting words.
 // An opaque draw IB can have non-raster side effects in such an area.
-// `storage` gives the stream its capacity; its contents are dropped.
-CommandStream build(const tiler::Pass& pass, const Resources& resources, std::vector<uint32_t> storage = {});
+// The words are appended to `out`, offsets count from its start; after an error it is of no use. The attachment registers
+// go to `attachments` too, when it is given.
+PassStream build(const tiler::Pass& pass, const Resources& resources, a830::detail::WordStream& out,
+                 a830::detail::StreamHooks hooks = {}, a830::detail::WordStream* attachments = nullptr);
 
 // One 2D-engine (A2D) rectangle copy between non-overlapping allocations, without numeric
 // conversion. A surface with UBWC flags needs its own format (tex::ubwc_transfer_format: the

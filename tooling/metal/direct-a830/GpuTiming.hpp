@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "WordStream.hpp"
 #include "pm4.hpp"
 #include <IOKit/IOReturn.h>
 #include <atomic>
@@ -45,14 +46,18 @@ double correlated_seconds(ClockSample, uint64_t gpu_tick);
 // Always-on Metal endpoints are independent of the opt-in profiler below.
 // The profiler's packets and sample layout stay unchanged; endpoint
 // instrumentation adds its own begin/end samples and completion ordering.
-// A stage split (render pass stage-boundary sampling, W-157) adds one stamp at a word offset of
-// the primary after a completion barrier, into the third sample (samples + 16); the begin and end
-// samples keep their offsets 0 and 8. Without a split the stream is unchanged.
 constexpr size_t start_sample_words = 4, endpoint_words = 12, boundary_words = 11, stage_split_words = 7;
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output, std::span<const size_t> boundaries = {},
-                          size_t primary_thread_words = 0, std::optional<size_t> stage_split = {});
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries = {});
+// The same stamps for a render primary, which is written in place: the begin sample (samples + 0) after its
+// thread selection and the end sample (samples + 8) as its last words. A stage split (render pass
+// stage-boundary sampling, W-157) is a third sample (samples + 16) after a completion barrier.
+void append_start_sample(WordStream& words);
+void append_stage_split(WordStream& words);
+void append_end_sample(WordStream& words);
+// Gives the finished stream its sample addresses; `start` and `stage_split` are where those were appended.
+void bind_samples(WordStream& words, size_t start, std::optional<size_t> stage_split, uint64_t samples);
 
 struct SubmitTiming {
     struct Ticks { uint64_t begin, end; };

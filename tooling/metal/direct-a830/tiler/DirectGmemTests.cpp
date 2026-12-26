@@ -32,6 +32,20 @@ void check(bool condition, std::string_view message)
         throw std::runtime_error(std::string(message));
 }
 
+struct BuiltPass : CommandStream {
+    std::vector<uint32_t> words;
+};
+
+// The stream of a pass, empty when the builder refused it.
+BuiltPass built(const Pass& pass, const Resources& resources)
+{
+    piano::a830::detail::HeapWords words;
+    BuiltPass result{build(pass, resources, words), {}};
+    if (result.error == decltype(result.error)::None)
+        result.words = words.take();
+    return result;
+}
+
 Resources resources()
 {
     return {.binning_ib = {base + 0x1000, 64}, .draw_ib = {base + 0x2000, 128},
@@ -134,7 +148,7 @@ void planner()
     check_plan(exact, *maximum);
     ++exact.width;
     check(plan(exact)->fallback == Fallback::Visibility, "over 1024 tiles");
-    check(build(exact, resources()).words.empty(), "fallback emits no partial commands");
+    check(built(exact, resources()).words.empty(), "fallback emits no partial commands");
 
     // 8x MSAA (W-158): tile pixels come from the GMEM budget with the doubled
     // bytes per pixel. 6144x4096 is the largest hardware-binned target at the
@@ -202,7 +216,7 @@ void planner()
     for (const auto& plane : unbinned->planes)
         check(uint64_t(unbinned->tile_width) * unbinned->tile_height * plane.bytes_per_pixel <= plane.bytes,
               "unbinned 8x tile fits each budgeted plane");
-    const auto panel_stream = build(panel, resources());
+    const auto panel_stream = built(panel, resources());
     check(panel_stream.error == BuildError::None && !panel_stream.words.empty() &&
           !panel_stream.layout.hw_binning, "unbinned 8x panel pass builds");
     Pass largest{.width = 16384, .height = 16384, .samples = 8};
@@ -617,7 +631,7 @@ void packets()
     Pass integers{.width = 64, .height = 32};
     integers.colors[0] = Attachment{.format = color_format(13)};
     integers.colors[1] = Attachment{.format = color_format(14)};
-    const auto exports = build(integers, {});
+    const auto exports = built(integers, {});
     std::span<const uint32_t> mrt_words(exports.words);
     Packet mrt;
     unsigned seen = 0;
@@ -636,7 +650,7 @@ void packets()
         Pass resolve{.width = 64, .height = 32, .samples = 4};
         resolve.colors[0] = Attachment{.format = color_format(format), .load = LoadAction::Clear,
             .store = StoreAction::MultisampleResolve, .resolve = surface(1, 64, 32, base)};
-        const auto stream = build(resolve, {});
+        const auto stream = built(resolve, {});
         check(stream.error == BuildError::None && !stream.words.empty(), "R8 resolve encoded");
         const auto events = decode(stream.words, stream.layout, {});
         const auto& store = events.tiles.at(0).after_draw.at(0);
@@ -652,7 +666,7 @@ void packets()
             .store = StoreAction::StoreAndMultisampleResolve,
             .backing = surface(1, 256 * bytes, 32, base + 0x100000),
             .resolve = surface(1, 64 * bytes, 32, base)};
-        const auto stream = build(p, {});
+        const auto stream = built(p, {});
         check(!stream.words.empty(), "mandatory resolve has a GMEM path");
         std::span<const uint32_t> words(stream.words);
         std::map<uint32_t, uint32_t> regs;
@@ -686,7 +700,7 @@ void packets()
             .store = StoreAction::StoreAndMultisampleResolve,
             .backing = surface(1, 2048, 16, base + 0x100000, true),
             .resolve = surface(1, 64, 16, base)};
-        const auto stream = build(p, {});
+        const auto stream = built(p, {});
         check(stream.error == BuildError::None && !stream.words.empty(), "8x event resolve builds");
         std::span<const uint32_t> words(stream.words);
         std::map<uint32_t, uint32_t> regs;
@@ -716,7 +730,7 @@ void packets()
             .store = StoreAction::StoreAndMultisampleResolve,
             .backing = surface(1, 4096, 16, base + 0x200000, true),
             .resolve = surface(1, 128, 16, base)};
-        const auto stream = build(p, {});
+        const auto stream = built(p, {});
         check(stream.error == BuildError::None && !stream.words.empty(), "8x 2D resolve builds");
         std::span<const uint32_t> words(stream.words);
         std::map<uint32_t, uint32_t> regs;
@@ -744,7 +758,7 @@ void packets()
         packed.depth = Attachment{.format = Format::Depth24Stencil8, .load = LoadAction::Clear,
             .store = StoreAction::Store, .backing = {{base, 8192}, 256, 8192, true},
             .clear = {0x6a800000}, .clear_mask = mask};
-        const auto encoded = build(packed, {});
+        const auto encoded = built(packed, {});
         check(encoded.error == BuildError::None, "build combined depth/stencil clear");
         std::span<const uint32_t> words(encoded.words);
         Packet packet;
@@ -767,19 +781,19 @@ void packets()
     }
     const auto pass = fixture();
     const auto bindings = resources();
-    const auto stream = build(pass, bindings);
+    const auto stream = built(pass, bindings);
     check(stream.error == BuildError::None && !stream.words.empty(), "build a binned 4x MSAA pass");
     for (bool visible : {true, false})
         verify_transfers(pass, stream.layout, decode(stream.words, stream.layout, bindings, visible), visible);
 
     Pass short_pass{.width = 12, .height = 7};
     short_pass.colors[0] = Attachment{.load = LoadAction::Clear, .clear = {0xa1b2c3d4}};
-    const auto clear_only = build(short_pass, {});
+    const auto clear_only = built(short_pass, {});
     check(!clear_only.words.empty() && !clear_only.layout.hw_binning, "unbinned clear without draw IBs or VSC scratch");
     Pass wide_clear = short_pass;
     wide_clear.width = 4800;
     wide_clear.height = 400;
-    check(plan(wide_clear)->hw_binning && !build(wide_clear, {}).layout.hw_binning,
+    check(plan(wide_clear)->hw_binning && !built(wide_clear, {}).layout.hw_binning,
           "automatic clear-only passes need no visibility scratch");
     const auto execution = decode(clear_only.words, clear_only.layout, {});
     check(execution.tiles.size() == 1 && execution.tiles[0].before_draw.size() == 1 &&
@@ -788,7 +802,7 @@ void packets()
     for (const auto grid : {std::array{32u, 32u}, std::array{31u, 17u}}) {
         Pass large{.width = 96 * grid[0], .height = 32 * grid[1], .binning = Binning::Enabled,
                    .max_tile_width = 96, .max_tile_height = 32};
-        const auto binned = build(large, bindings);
+        const auto binned = built(large, bindings);
         check(binned.error == BuildError::None && binned.layout.hw_binning, "large VSC grid can be emitted");
         const auto decoded = decode(binned.words, binned.layout, bindings);
         check(decoded.bin_selects == grid[0] * grid[1], "select every tile including edge pipes");
@@ -810,7 +824,7 @@ void simulation()
 {
     const auto pass = fixture();
     const auto bindings = resources();
-    const auto stream = build(pass, bindings);
+    const auto stream = built(pass, bindings);
     const auto execution = decode(stream.words, stream.layout, bindings);
     const auto fallback = decode(stream.words, stream.layout, bindings, false, 3);
     check(fallback.tiles == execution.tiles && fallback.events == execution.events &&
@@ -876,14 +890,14 @@ void partial()
     const auto layout = plan(pass);
     check(layout && !layout->use_sysmem && !layout->hw_binning, "16000x16000 8x plans unbinned GMEM");
     const uint32_t total = layout->tiles_x * layout->tiles_y;
-    const auto whole = build(pass, {});
+    const auto whole = built(pass, {});
     check(whole.error == BuildError::CommandTooLarge && whole.words.empty(), "one IB1 cannot hold every 8x tile");
 
     const auto cover = [&](const Pass& p, const Plan& l, Resources r, uint32_t limit) {
         std::vector<unsigned> seen(l.tiles_x * l.tiles_y);
         uint32_t streams = 0;
         do {
-            const auto stream = build(p, r);
+            const auto stream = built(p, r);
             check(stream.error == BuildError::None && !stream.words.empty() && stream.words.size() <= limit,
                   "each partial stream is a whole pass within the IB budget");
             check(!stream.next_tile || stream.next_tile > r.first_tile, "a partial stream emits at least one tile");
@@ -917,12 +931,12 @@ void partial()
     Resources binned = resources();
     binned.partial_tiles = true;
     binned.first_tile = 1;
-    check(build(fixture(), binned).error == BuildError::InvalidPass, "a binned stream cannot start mid-pass");
+    check(built(fixture(), binned).error == BuildError::InvalidPass, "a binned stream cannot start mid-pass");
     binned.first_tile = 0;
-    const auto one = build(fixture(), binned);
+    const auto one = built(fixture(), binned);
     check(one.error == BuildError::None && one.next_tile == 0, "a binned stream covers every tile");
     Resources beyond{.partial_tiles = true, .first_tile = total};
-    check(build(pass, beyond).error == BuildError::InvalidPass, "a first tile past the last is refused");
+    check(built(pass, beyond).error == BuildError::InvalidPass, "a first tile past the last is refused");
     std::cout << "partial: " << total << " tiles in " << streams << " streams\n";
 }
 
@@ -932,54 +946,54 @@ void invalid()
     const auto bindings = resources();
     auto pass = initial;
     pass.samples = 3;
-    check(build(pass, bindings).error == BuildError::InvalidPass, "unsupported A830 sample count");
+    check(built(pass, bindings).error == BuildError::InvalidPass, "unsupported A830 sample count");
     pass = initial;
     pass.force_sysmem = true;
-    check(build(pass, {}).layout.fallback == Fallback::Requested, "explicit sysmem");
+    check(built(pass, {}).layout.fallback == Fallback::Requested, "explicit sysmem");
     pass = initial;
     pass.texture_feedback = true;
-    check(build(pass, {}).layout.fallback == Fallback::Feedback, "texture feedback fallback");
+    check(built(pass, {}).layout.fallback == Fallback::Feedback, "texture feedback fallback");
     pass = initial;
     pass.tessellation = true;
-    check(build(pass, {}).layout.fallback == Fallback::Tessellation, "tessellation fallback");
+    check(built(pass, {}).layout.fallback == Fallback::Tessellation, "tessellation fallback");
     pass = initial;
     pass.render_area = Rect{1, 1, 100, 92};
-    check(build(pass, {}).layout.fallback == Fallback::Transfer, "unsafe unaligned store uses fallback");
+    check(built(pass, {}).layout.fallback == Fallback::Transfer, "unsafe unaligned store uses fallback");
     pass = initial;
     pass.colors[1]->format = Format::RGBA16Float;
-    check(build(pass, {}).layout.fallback == Fallback::Transfer, "unsupported float resolve uses fallback");
+    check(built(pass, {}).layout.fallback == Fallback::Transfer, "unsupported float resolve uses fallback");
     pass = initial;
     --pass.colors[1]->backing.range.bytes;
-    check(build(pass, bindings).error == BuildError::InvalidSurface, "truncated layer backing");
+    check(built(pass, bindings).error == BuildError::InvalidSurface, "truncated layer backing");
     pass = initial;
     pass.depth->resolve.tiled = false;
-    check(build(pass, bindings).error == BuildError::InvalidSurface, "depth needs tiled backing");
+    check(built(pass, bindings).error == BuildError::InvalidSurface, "depth needs tiled backing");
     pass = initial;
     pass.colors[1]->resolve.range.iova = pass.colors[1]->backing.range.iova;
-    check(build(pass, bindings).error == BuildError::Aliasing, "resolve cannot overwrite multisample source");
+    check(built(pass, bindings).error == BuildError::Aliasing, "resolve cannot overwrite multisample source");
     pass = initial;
     pass.colors[1]->backing.layer_stride = UINT64_MAX - 63;
-    check(build(pass, bindings).error == BuildError::InvalidSurface, "layer address cannot wrap");
+    check(built(pass, bindings).error == BuildError::InvalidSurface, "layer address cannot wrap");
     auto invalid_bindings = bindings;
     invalid_bindings.vsc.bytes = 659711;
-    check(build(initial, invalid_bindings).error == BuildError::InvalidVsc, "short VSC scratch");
+    check(built(initial, invalid_bindings).error == BuildError::InvalidVsc, "short VSC scratch");
     invalid_bindings = bindings;
     invalid_bindings.vsc_overflow.bytes = vsc_overflow_bytes - 4;
-    check(build(initial, invalid_bindings).error == BuildError::InvalidVsc, "short overflow mask backing");
+    check(built(initial, invalid_bindings).error == BuildError::InvalidVsc, "short overflow mask backing");
     invalid_bindings = bindings;
     invalid_bindings.vsc_overflow.iova = bindings.vsc.iova;
-    check(build(initial, invalid_bindings).error == BuildError::Aliasing, "overflow words cannot alias VSC data");
+    check(built(initial, invalid_bindings).error == BuildError::Aliasing, "overflow words cannot alias VSC data");
     invalid_bindings = bindings;
     invalid_bindings.binning_ib = {0x10fffffffc, 8};
-    check(build(initial, invalid_bindings).error == BuildError::InvalidIb, "IB fetch cannot cross a 4 GiB boundary");
+    check(built(initial, invalid_bindings).error == BuildError::InvalidIb, "IB fetch cannot cross a 4 GiB boundary");
     invalid_bindings = bindings;
     invalid_bindings.binning_ib = {};
-    check(build(initial, invalid_bindings).error == BuildError::InvalidIb, "matched binning and render IBs");
+    check(built(initial, invalid_bindings).error == BuildError::InvalidIb, "matched binning and render IBs");
 
     Pass too_many_words{.width = 192 * 32, .height = 64 * 32, .layers = 68,
                         .binning = Binning::Disabled, .max_tile_width = 192, .max_tile_height = 64};
     too_many_words.stencil = Attachment{.format = Format::Stencil8, .load = LoadAction::Clear};
-    const auto oversized = build(too_many_words, {});
+    const auto oversized = built(too_many_words, {});
     check(oversized.error == BuildError::CommandTooLarge && oversized.words.empty(),
           "an oversized IB cannot return a partial command stream");
 }
@@ -988,7 +1002,7 @@ void mutations()
 {
     const auto pass = fixture();
     const auto bindings = resources();
-    const auto stream = build(pass, bindings);
+    const auto stream = built(pass, bindings);
     verify_transfers(pass, stream.layout, decode(stream.words, stream.layout, bindings), true);
     const auto mutate = [&](bool reg, uint32_t id, size_t index, uint32_t delta, auto matches) {
         std::span<const uint32_t> words(stream.words);

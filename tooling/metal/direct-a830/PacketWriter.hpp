@@ -2,6 +2,7 @@
 #pragma once
 
 #include "AdrenoPM4.h"
+#include "WordStream.hpp"
 #include "pm4.hpp"
 
 #include <cstdint>
@@ -12,7 +13,7 @@
 
 namespace piano::a830::detail {
 
-inline void append_pm4(std::vector<uint32_t>& words, Packet packet)
+inline uint32_t pm4_header(Packet packet)
 {
     uint32_t header;
     const auto count = uint32_t(packet.payload.size());
@@ -20,8 +21,18 @@ inline void append_pm4(std::vector<uint32_t>& words, Packet packet)
                                                 AdrenoPM4Type7(packet.id, count, &header);
     if (status != AdrenoPM4Success)
         throw std::logic_error("unrepresentable PM4 packet");
-    words.push_back(header);
+    return header;
+}
+
+inline void append_pm4(std::vector<uint32_t>& words, Packet packet)
+{
+    words.push_back(pm4_header(packet));
     words.insert(words.end(), packet.payload.begin(), packet.payload.end());
+}
+
+inline void append_pm4(WordStream& words, Packet packet)
+{
+    words.packet(pm4_header(packet), packet.payload.data(), packet.payload.size());
 }
 
 // A packet producer can target the wire image or a consumer that already knows

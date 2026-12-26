@@ -110,11 +110,34 @@ static void endpoints()
     CHECK(!timing::instrument_endpoints({memory.address, 15}, primary, preamble, 4096, encoded));
     CHECK(!timing::instrument_endpoints({memory.address + 4, 16}, primary, preamble, 4096, encoded));
 
-    // A stage split (render stage-boundary sampling) stamps the third sample after a completion
-    // barrier at the given primary word; begin and end keep their samples and sequence.
-    CHECK(timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, {}, 0, 9));
-    CHECK(encoded.size() == total + timing::stage_split_words);
-    stream = encoded;
+    // A render primary is written in place with the same stamps, the begin sample after its thread selection.
+    // A stage split (render stage-boundary sampling) stamps the third sample after a completion barrier; begin
+    // and end keep their samples and sequence. The addresses are bound when the stream is finished.
+    const auto in_place = [&](std::optional<size_t> split) {
+        HeapWords words;
+        words.append(std::span(encoded).first(2));
+        const auto start = words.size();
+        timing::append_start_sample(words);
+        const auto body = std::span(encoded).subspan(2 + timing::start_sample_words,
+                                                     encoded.size() - timing::endpoint_words - 2);
+        const auto before = split.value_or(body.size());
+        words.append(body.first(before));
+        std::optional<size_t> at;
+        if (split) {
+            at = words.size();
+            timing::append_stage_split(words);
+            words.append(body.subspan(before));
+        }
+        timing::append_end_sample(words);
+        timing::bind_samples(words, start, at, memory.address);
+        return words.take();
+    };
+    CHECK(timing::instrument_endpoints(memory, primary, preamble, 4096, encoded));
+    CHECK(in_place({}) == encoded);
+    const size_t split_at = 9; // after the launch
+    const auto split_words = in_place(split_at);
+    CHECK(split_words.size() == total + timing::stage_split_words);
+    stream = split_words;
     decoded.clear();
     while (!stream.empty())
         CHECK(read_packet(stream, decoded.emplace_back()));
@@ -130,12 +153,6 @@ static void endpoints()
     CHECK(decoded[exec + 4].id == CP_EVENT_WRITE7);
     const auto& last = decoded[decoded.size() - 2];
     CHECK((last.payload[1] | (uint64_t(last.payload[2]) << 32)) == memory.address + 8);
-    CHECK(!timing::instrument_endpoints({memory.address, 23}, primary, preamble, 4096, encoded, {}, 0, 9));
-    CHECK(!timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, {}, 0, primary.size() + 1));
-    const std::array<size_t, 1> boundary{9};
-    CHECK(!timing::instrument_endpoints(memory, primary, preamble, 4096, encoded, boundary, 0, 9));
-    CHECK(!timing::instrument_endpoints(memory, primary, preamble, total + timing::stage_split_words - 1, encoded,
-                                        {}, 0, 9));
 
     // Endpoint wrapping preserves every profiler packet and sample, adding
     // its two independent destinations and their ordering packets.

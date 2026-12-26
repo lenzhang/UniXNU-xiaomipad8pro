@@ -226,7 +226,7 @@ void state_blocks_outlived_by_jobs(std::span<const uint8_t> library)
             return engine.encode(*encoder);
         };
         commands = encode();
-        words = commands.streams().front().rendering;
+        words = copied(commands.streams().front().rendering);
         io->lose_on_submit = true;
         try {
             engine.submit(commands);
@@ -239,7 +239,7 @@ void state_blocks_outlived_by_jobs(std::span<const uint8_t> library)
         const auto submitted = io->mock.stats().submitted;
         require(engine.submit(commands) != 0 && io->mock.stats().submitted == submitted + 1,
                 "state blocks: the job goes out after the recovery");
-        require(commands.streams().front().rendering == words, "state blocks: with the same words");
+        require(std::ranges::equal(commands.streams().front().rendering, words), "state blocks: with the same words");
         const auto next = blocks_built([&] { require(engine.submit(encode()) != 0, "state blocks: the next frame"); });
         require(next == 0, "state blocks: a recovery loses none");
     }

@@ -128,7 +128,7 @@ std::vector<uint32_t> computeProgram(Mapping& buffer, uint32_t tag = computeTag)
         pm4_pkt7_hdr(CP_EVENT_WRITE7, 1), CACHE_INVALIDATE7, pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0)};
     // The stream-start block the engine's compute preamble carries (pm4.cpp build_preamble), on the
     // thread already selected, then the cs_state update.
-    piano::a830::render::append_stream_registers(preamble);
+    std::ranges::copy(piano::a830::render::stream_registers(), std::back_inserter(preamble));
     const auto update = SP_UPDATE_CNTL(A8XX, .cs_state = true);
     appendRegister(preamble, update.reg, {static_cast<uint32_t>(update.value)});
     preamble.insert(preamble.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0),

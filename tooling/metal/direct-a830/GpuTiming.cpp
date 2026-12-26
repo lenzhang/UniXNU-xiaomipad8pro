@@ -134,35 +134,69 @@ void record(const TimedSubmission& submission) noexcept
 namespace {
 constexpr uint32_t counter_control = CP_REG_TO_MEM_0_REG(__CP_ALWAYS_ON_COUNTER<A8XX>({}).reg) |
                                      CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B;
+std::array<uint32_t, 3> completion_barrier()
+{
+    return {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u};
+}
+std::array<uint32_t, start_sample_words> counter(uint64_t destination)
+{
+    return {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter_control, uint32_t(destination), uint32_t(destination >> 32)};
+}
 void append_completion_barrier(std::vector<uint32_t>& output)
 {
-    output.insert(output.end(), {pm4_pkt7_hdr(CP_WAIT_FOR_IDLE, 0), pm4_pkt7_hdr(CP_BARRIER, 1), 1u});
+    const auto words = completion_barrier();
+    output.insert(output.end(), words.begin(), words.end());
 }
 void append_counter(std::vector<uint32_t>& output, uint64_t destination)
 {
-    output.insert(output.end(), {pm4_pkt7_hdr(CP_REG_TO_MEM, 3), counter_control,
-                                uint32_t(destination), uint32_t(destination >> 32)});
+    const auto words = counter(destination);
+    output.insert(output.end(), words.begin(), words.end());
 }
+}
+
+void append_start_sample(WordStream& words)
+{
+    words.append(counter(0));
+}
+
+void append_stage_split(WordStream& words)
+{
+    words.append(completion_barrier());
+    words.append(counter(0));
+}
+
+void append_end_sample(WordStream& words)
+{
+    // REG_TO_MEM orders the microengine. Drain SP and cache work first.
+    words.append(completion_barrier());
+    words.append(counter(0));
+    words.push(pm4_pkt7_hdr(CP_WAIT_MEM_WRITES, 0));
+}
+
+void bind_samples(WordStream& words, size_t start, std::optional<size_t> stage_split, uint64_t samples)
+{
+    // The address is the last two words of a counter's packet.
+    const auto bind = [&](size_t end, uint64_t address) {
+        words.set(end - 2, uint32_t(address));
+        words.set(end - 1, uint32_t(address >> 32));
+    };
+    bind(start + start_sample_words, samples);
+    bind(words.size() - 1, samples + sizeof(uint64_t));
+    if (stage_split)
+        bind(*stage_split + stage_split_words, samples + 2 * sizeof(uint64_t));
 }
 
 bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
                           std::span<const uint32_t> preamble, size_t max_words,
-                          std::vector<uint32_t>& output, std::span<const size_t> boundaries,
-                          size_t primary_thread_words, std::optional<size_t> stage_split)
+                          std::vector<uint32_t>& output, std::span<const size_t> boundaries)
 {
-    const size_t sample_bytes = 2 * sizeof(uint64_t) * (boundaries.size() + 1) + (stage_split ? sizeof(uint64_t) : 0);
-    if (!samples.contains(samples.address, sample_bytes, 8) || primary.empty() ||
-        (stage_split && (!boundaries.empty() || *stage_split > primary.size())))
+    const size_t sample_bytes = 2 * sizeof(uint64_t) * (boundaries.size() + 1);
+    if (!samples.contains(samples.address, sample_bytes, 8) || primary.empty())
         return false;
     output.clear();
     auto rest = primary;
     Packet packet{};
-    if (primary_thread_words > primary.size())
-        return false;
-    const bool inlined = primary_thread_words ||
-        (read_packet(rest, packet) && !packet.register_write && packet.id == CP_THREAD_CONTROL);
-    if (primary_thread_words)
-        rest = primary.subspan(primary_thread_words);
+    const bool inlined = read_packet(rest, packet) && !packet.register_write && packet.id == CP_THREAD_CONTROL;
     if (inlined) {
         output.insert(output.end(), primary.begin(), rest.begin());
     } else {
@@ -176,17 +210,6 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
     // already inlined its preamble; an ordinary primary keeps its nested call.
     uint64_t destination = samples.address;
     append_counter(output, destination);
-    if (stage_split) {
-        // The split lies after the thread selection, in the executed body.
-        if (*stage_split < size_t(rest.data() - primary.data())) {
-            output.clear();
-            return false;
-        }
-        output.insert(output.end(), rest.data(), primary.data() + *stage_split);
-        rest = primary.subspan(*stage_split);
-        append_completion_barrier(output);
-        append_counter(output, samples.address + 2 * sizeof(uint64_t));
-    }
     for (const auto offset : boundaries) {
         const auto* boundary = primary.data() + offset;
         output.insert(output.end(), rest.data(), boundary);

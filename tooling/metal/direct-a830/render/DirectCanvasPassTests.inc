@@ -76,31 +76,9 @@ struct CanvasPage {
     }
 };
 
-// The device's stream vectors: storage given back is handed out again, up to the pool's bounds.
-void word_pool()
-{
-    using render::detail::WordPool;
-    WordPool pool;
-    std::vector<uint32_t> words(3000);
-    const auto* storage = words.data();
-    const auto capacity = words.capacity();
-    pool.give(std::move(words));
-    require(pool.bytes() == capacity * sizeof(uint32_t), "the pool counts what it holds");
-    auto again = pool.take();
-    require(again.data() == storage && again.empty() && again.capacity() == capacity && !pool.bytes(),
-            "a stream vector is used again, empty");
-    require(!pool.take().capacity(), "an empty pool hands out an empty vector");
-    pool.give(std::vector<uint32_t>(WordPool::max_vector_bytes / sizeof(uint32_t) + 1));
-    require(!pool.bytes(), "one oversized stream is not kept");
-    for (size_t i = 0; i < 2 * WordPool::max_bytes / WordPool::max_vector_bytes; ++i)
-        pool.give(std::vector<uint32_t>(WordPool::max_vector_bytes / sizeof(uint32_t)));
-    require(pool.bytes() == WordPool::max_bytes, "the pool stops at its byte bound");
-}
-
 // A warm pass allocates no block of a page or more: those go back to the kernel when freed, and the next pass faults them in again.
 void canvas_passes(std::span<const uint8_t> library)
 {
-    word_pool();
     CanvasPage page(library);
     const auto frame = [&] {
         for (unsigned buffer = 0; buffer < 4; ++buffer) {

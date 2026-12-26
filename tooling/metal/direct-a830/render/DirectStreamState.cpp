@@ -150,27 +150,32 @@ std::span<const StreamStateRegister> stream_state()
     return table;
 }
 
-void append_stream_registers(std::vector<uint32_t>& words)
+std::span<const uint32_t> stream_registers()
 {
-    const auto table = stream_state();
-    std::vector<uint32_t> run;
-    for (size_t i = 0; i < table.size();) {
-        size_t end = i + 1;
-        while (end < table.size() && table[end].reg == table[end - 1].reg + 1)
-            ++end;
-        run.clear();
-        for (size_t j = i; j < end; ++j)
-            run.push_back(table[j].value);
-        detail::append_registers(words, table[i].reg, run);
-        i = end;
-    }
+    [[clang::no_destroy]] static const std::vector<uint32_t> packets = [] {
+        a830::detail::HeapWords words;
+        const auto table = stream_state();
+        std::vector<uint32_t> run;
+        for (size_t i = 0; i < table.size();) {
+            size_t end = i + 1;
+            while (end < table.size() && table[end].reg == table[end - 1].reg + 1)
+                ++end;
+            run.clear();
+            for (size_t j = i; j < end; ++j)
+                run.push_back(table[j].value);
+            detail::append_registers(words, table[i].reg, run);
+            i = end;
+        }
+        return words.take();
+    }();
+    return packets;
 }
 
-void emit_stream_state(std::vector<uint32_t>& words, std::span<const uint32_t> restore)
+void emit_stream_state(a830::detail::WordStream& words, std::span<const uint32_t> restore)
 {
     detail::append_packet(words, CP_THREAD_CONTROL, {CP_SET_THREAD_BOTH});
-    append_stream_registers(words);
-    words.insert(words.end(), restore.begin(), restore.end());
+    words.append(stream_registers());
+    words.append(restore);
 }
 
 } // namespace piano::a830::render

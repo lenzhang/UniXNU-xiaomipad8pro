@@ -48,6 +48,34 @@ void check(bool condition, std::string_view message)
     ++checks;
 }
 
+struct BuiltPass : CommandStream {
+    std::vector<uint32_t> words;
+};
+
+// The stream of a pass, empty when the builder refused it.
+BuiltPass built(const Pass& pass, const Resources& resources)
+{
+    piano::a830::detail::HeapWords words;
+    BuiltPass result{build(pass, resources, words), {}};
+    if (result.error == decltype(result.error)::None)
+        result.words = words.take();
+    return result;
+}
+
+struct BuiltSysmem : sysmem::PassStream {
+    std::vector<uint32_t> words;
+};
+
+// The stream of a pass, empty when the builder refused it.
+BuiltSysmem built_sysmem(const Pass& pass, const sysmem::Resources& resources)
+{
+    piano::a830::detail::HeapWords words;
+    BuiltSysmem result{sysmem::build(pass, resources, words), {}};
+    if (result.error == decltype(result.error)::None)
+        result.words = words.take();
+    return result;
+}
+
 std::vector<AdrenoPM4Packet> decode(std::span<const uint32_t> words, bool count_words = false)
 {
     std::vector<AdrenoPM4Packet> packets(words.size());
@@ -752,7 +780,7 @@ std::vector<uint32_t> simulate(const Fixture& fixture)
     const auto& [pass, resources] = fixture;
     const auto draw = draw_fixture();
     const auto draw_words = resources.draw_ib.bytes ? std::span<const uint32_t>(draw) : std::span<const uint32_t>{};
-    auto stream = sysmem::build(pass, resources);
+    auto stream = built_sysmem(pass, resources);
     check(stream.error == sysmem::BuildError::None && !stream.words.empty(), "SYSMEM build failed");
     Simulator(pass, resources, draw_words).run(stream.words, true);
     ++checks;
@@ -761,14 +789,14 @@ std::vector<uint32_t> simulate(const Fixture& fixture)
 
 void accepted(const Fixture& fixture, std::string_view name)
 {
-    const auto stream = sysmem::build(fixture.pass, fixture.resources);
+    const auto stream = built_sysmem(fixture.pass, fixture.resources);
     check(stream.error == sysmem::BuildError::None, name);
     (void)decode(stream.words, true);
 }
 
 void rejected(const Fixture& fixture, sysmem::BuildError error, std::string_view name)
 {
-    const auto stream = sysmem::build(fixture.pass, fixture.resources);
+    const auto stream = built_sysmem(fixture.pass, fixture.resources);
     check(stream.error == error && stream.words.empty(), name);
 }
 
@@ -781,7 +809,7 @@ void routes()
         if (layout->use_sysmem) {
             simulate(fixture);
         } else {
-            const auto stream = build(pass, Resources{.draw_ib = resources.draw_ib});
+            const auto stream = built(pass, Resources{.draw_ib = resources.draw_ib});
             check(stream.error == BuildError::None && !stream.layout.use_sysmem && !stream.words.empty(),
                   "dispatch to tiled builder");
             (void)decode(stream.words, true);
@@ -895,7 +923,7 @@ void resolves()
         meta.range = {data_base + 0x1400000, 0x400000}; // between colour 1's backing and its resolve view
         meta.layer_stride = 0x100000;
         if (units == 0xff)
-            check(sysmem::build(wide_flags.pass, wide_flags.resources).error == sysmem::BuildError::None,
+            check(built_sysmem(wide_flags.pass, wide_flags.resources).error == sysmem::BuildError::None,
                   "widest 2D-readable flag pitch");
         else
             rejected(wide_flags, sysmem::BuildError::InvalidSurface, "resolved backing flag pitch over 8 bits");
@@ -1017,7 +1045,7 @@ void bounds()
 
     input = scanout();
     input.pass.render_area = Rect{input.pass.width, 0, 0, input.pass.height};
-    const auto empty = sysmem::build(input.pass, input.resources);
+    const auto empty = built_sysmem(input.pass, input.resources);
     check(empty.error == E::None && empty.words.empty(), "empty clear is a no-op");
     (void)decode(empty.words, true);
     input = scanout();
@@ -1063,7 +1091,7 @@ void scanout_draw()
     auto fixture = scanout();
     const auto draw = draw_fixture();
     fixture.resources.draw_ib = {draw_base, sizeof(draw)};
-    auto stream = sysmem::build(fixture.pass, fixture.resources);
+    auto stream = built_sysmem(fixture.pass, fixture.resources);
     check(stream.error == sysmem::BuildError::None, "draw into linear scanout");
     Simulator model(fixture.pass, fixture.resources, draw);
     model.run(stream.words, true);
@@ -1079,7 +1107,7 @@ void all_mrts()
     for (uint32_t i = 0; i < 2; ++i)
         integers.colors[i] = Attachment{.format = color_format(13 + i), .store = StoreAction::Store,
             .backing = {{data_base + 4096 * i, 2048}, 64}};
-    const auto stream = sysmem::build(integers, {});
+    const auto stream = built_sysmem(integers, {});
     check(stream.error == sysmem::BuildError::None, "integer SYSMEM stream");
     const auto packets = decode(stream.words);
     for (uint32_t i = 0; i < 2; ++i)
