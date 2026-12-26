@@ -41,7 +41,6 @@
 #include "DpSm8750.h"
 #include "DpSm8750Kernel.h"
 #include "DpSession.h"
-#include "DpTransport.h"
 #include "../PianoDpu/DpuDpKernel.h"
 #include "../PianoDpu/PianoDpuFlipClient.h"
 
@@ -444,8 +443,6 @@ class PianoDp : public IOService {
   DpLink fLink{};
   pianodpd::Sink fSink;
   DpExternalModes fModes;
-  StreamPlan fPlans[DpExternalModes::kMaxModes]{};
-  StreamPlan fSelected{};
   pianodpd::HeadMode fPublishedModes[pianodp::kMaxExternalTimingModes]{};
   pianodpd::HeadModes fHeadModes;
   uint32_t fCurrentTimingId = 0;
@@ -710,20 +707,6 @@ void PianoDp::connectStream()
     fResourceSleepEpoch = sleepEpoch;
     fResourceFailures = 0;
   }
-  // Only this worker changes fModes/fLink. While offline, submissions
-  // cannot enter the backend. Drop the stream lock for the bounded search
-  // and check cancellation between modes and before publishing anything.
-  if (fStreamOnline || fSession.generation()) return;
-  IOLockUnlock(fStreamLock);
-  for (size_t i = 0; i < fModes.count && fTicket.current(); ++i) {
-    const auto &t = fModes.modes[i];
-    const auto &h = t.horizontal;
-    if (!fPlans[i].matches(fLink, t.pixelHz, h.active, h.total) &&
-        !pianodpu::dp::timingRefusal({fSink, t, fLink}))
-      fPlans[i] = planStream(fLink, t.pixelHz, h.active, h.total);
-  }
-  IOLockLock(fStreamLock);
-  if (!fTicket.current() || fSleep.blockLive()) return;
   if (!fDpu) {
     auto *dict = IOService::serviceMatching(kPianoDpuServiceClass);
     if (dict) {
@@ -745,7 +728,7 @@ void PianoDp::connectStream()
       const auto &timing = fModes.modes[m];
       if (fStream == Stream::pattern && timing != kTest1080p60) continue;
       const Connection probe{fSink, timing, fLink};
-      if (pianodpu::dp::timingRefusal(probe) != nullptr || !fPlans[m].fullHz) continue;
+      if (pianodpu::dp::timingRefusal(probe) != nullptr) continue;
       fPublishedModes[fHeadModes.count++] = {timing, fModes.timingId(m)};
     }
     if (fHeadModes.nativeWidth && fHeadModes.nativeHeight) {
@@ -853,26 +836,17 @@ pianodpd::Result PianoDp::connectMode(const pianodpu::dp::Connection &connection
 {
   using namespace pianodpd;
   using namespace pianodpu::dp;
-  fSelected = {};
-  for (size_t i = 0; i < fModes.count; ++i)
-    if (connection.mode == fModes.modes[i]) { fSelected = fPlans[i]; break; }
-  if (!fSelected.fullHz && !timingRefusal(connection)) return Result::mode;
   const Source source{
     this,
     [](void *p, uint64_t gen) { return static_cast<PianoDp *>(p)->fSession.current(gen); },
     [](void *p, uint32_t hz, const DpMsaTu &msa) {
-      auto *dp = static_cast<PianoDp *>(p);
-      return dp->fTicket.current() && dpBoard().startStream(dp->fLink, hz, msa, dp->fSelected);
+      return dpBoard().startStream(static_cast<PianoDp *>(p)->fLink, hz, msa);
     },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->sendVideo(); },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->quiesceVideo(); },
     [](void *) { return dpBoard().stopStream(); },
   };
   fSession.begin(fTicket);
-  if (fSelected.fullHz)
-    note("D5 obs route %u gen %llu requested sync 1 misc 21 pixel0 %u full %u Hz M/N %u/%u TU %x/%08x/%08x",
-         fTicket.generation, (unsigned long long)fSession.generation(), fSelected.fullHz / 2, fSelected.fullHz,
-         fSelected.mn.m, fSelected.mn.n, fSelected.tu.tu, fSelected.tu.validBoundary, fSelected.tu.validBoundary2);
   request = {.action = pianodpd::Action::connect, .generation = fSession.generation()};
   const IOReturn status = scanout(request, &connection, &source);
   const Result result = status == kIOReturnBusy ? Result::busy :

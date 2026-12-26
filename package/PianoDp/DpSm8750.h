@@ -18,12 +18,11 @@ struct DpBoardIo {
 
 // All callbacks run on the DP port worker. The register journal records only
 // this client's changes and stops unwinding at the first unverified restore.
-struct StreamPlan;
 class DpSm8750 {
  public:
   DpSm8750(DpBoardIo io, PianoUsbComboLease &lease) : io_(io), lease_(lease) {}
   DpComboOps ops();
-  bool startStream(DpLink, uint32_t pixelHz, const DpMsaTu &, const StreamPlan &);
+  bool startStream(DpLink, uint32_t pixelHz, const DpMsaTu &);
   bool stopStream();
   // Reads back the source stream configuration actually written (observation only; each word is UINT32_MAX
   // when its block is not clocked/readable).

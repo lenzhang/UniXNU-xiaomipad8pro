@@ -68,4 +68,30 @@ constexpr PixelClock pixelClock(DpLink link, uint32_t hz)
   return {m, ~(n - m) & 0xffff, ~n & 0xffff, 0x2201};
 }
 
+struct TuWords {
+  uint32_t size, boundary, moderation;
+};
+
+// The controller repeats upper/lower runs of 1–15 TUs. Round the run's
+// payload up by the smallest representable excess, keeping stuffing margin.
+constexpr TuWords tuWords(const DpMsaTu &s, DpLink link, uint32_t pixelHz)
+{
+  if (!s.tuSize || !pixelHz) return {};
+  uint32_t period = 1, upper = 1;
+  if (s.validSymbolsNumerator) {
+    for (uint32_t length = 2; length <= 30; ++length) {
+      const uint32_t count = uint32_t((uint64_t(s.validSymbolsNumerator) * length +
+                                       s.validSymbolsDenominator - 1) / s.validSymbolsDenominator);
+      if (count > 15 || length - count > 15 || count * period >= upper * length) continue;
+      upper = count;
+      period = length;
+    }
+  }
+  const uint32_t lower = period - upper;
+  const uint32_t margin = uint32_t((uint64_t(link.rateKhz) * 4000 + pixelHz - 1) / pixelHz);
+  const uint32_t delay = s.tuSize - s.validSymbols + (lower ? upper : 0) + margin;
+  return {uint32_t(s.tuSize - 1), uint32_t(s.validSymbols) | delay << 16,
+          lower ? 1u | uint32_t(s.validSymbolsFloor) << 1 | upper << 16 | lower << 20 : 0};
+}
+
 } // namespace pianodp
