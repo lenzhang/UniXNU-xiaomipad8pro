@@ -869,6 +869,33 @@ void prepareEdid(Fake &f, unsigned blocks)
   }
 }
 
+void testPanRoute()
+{
+  static Fake *active;
+  static unsigned completions;
+  for (bool fail : {true, false}) {
+    Fake f;
+    active = &f;
+    prepareEdid(f, 1);
+    f.failDioAt = fail ? 1 : 0;
+    auto plug = event(3, true);
+    plug.panSequence = 91;
+    plug.routeDone = [](uint32_t sequence, int routed) {
+      CHECK(sequence == 91 && active->dioAttempts && active->requests.empty());
+      CHECK(bool(routed) == !active->failDioAt);
+      ++completions;
+    };
+    DpComboPhy combo(f.ops());
+    DpAuxEngine engine(2, combo);
+    DpTrainingHpd hpd;
+    DpDiscovery result;
+    const auto status = engine.trainingEvent(1, plug, {hpd, hpd.observe(plug)}, result);
+    CHECK((status == DpDiscoveryStatus::RouteError) == fail);
+    CHECK(engine.close());
+  }
+  CHECK(completions == 2);
+}
+
 void testTrainingDiscovery()
 {
   for (unsigned blocks : {1u, 2u, 3u}) {
@@ -1561,7 +1588,8 @@ void testLiveConnector()
   CHECK(gate.receive(pan, sizeof pan, changed) == newest && !changed);
   gate.delivered(newest);
   CHECK(!gate.pending());
-  CHECK(!decodeLivePortEvent(pan, 31).valid);
+  CHECK(gate.receive(pan, 21, changed) == newest && !changed);
+  CHECK(decodeLivePortEvent(pan, 31).valid && !decodeLivePortEvent(pan, 20).valid);
   pan[4] = 0xff;
   CHECK(!decodeLivePortEvent(pan, sizeof pan).valid);
   pan[4] = 1;
@@ -2524,6 +2552,47 @@ void resumeAttached(bool hub)
   if (hub) port.finishUsb3();
 }
 
+// A sleep while port 0's acknowledgement is in flight. The codec's port state is the observation's `ready`; without it the connector
+// drops an admitted route, and only a replug would bring the display back.
+void sleepKeepsPort()
+{
+  for (const bool forgotten : {false, true}) {
+    PianoMca m;
+    uint8_t out[PIANO_MCA_PAN_REQUEST_BYTES];
+    uint8_t pan[32] = {0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff, 0, 0, 2};
+    pan[20] = 0x43;
+    piano_mca_init(&m, 0, 0);
+    piano_mca_link(&m, 1);
+    CHECK(piano_mca_receive(&m, pan, sizeof pan) == McaPanNotified && m.pan_seen);
+    CHECK(piano_mca_pan_next(&m, out) && out[12] == PIANO_MCA_PAN_ACK);
+
+    LiveConnector c;
+    witness = &c;
+    c.publish(false);
+    c.pan(event(3, true));
+    c.publish();
+    c.poll();
+    PortEvent work;
+    DpTrainingTicket route;
+    CHECK(c.connector.take(work, route, currentWitness) && route.current());
+    const auto epoch = c.owner.get().epoch;
+
+    if (forgotten) piano_mca_pan_cancel(&m);
+    else piano_mca_pan_requeue(&m);
+    auto asleep = c.owner.get().ucsi;
+    asleep.ready = m.pan_seen;
+    asleep.valid = 0;
+    asleep.host_flags |= PIANO_USBC_DP_RESAMPLE;
+    c.owner.publish(asleep, c.request, c.committed);
+    c.poll();
+    c.publish();
+    c.poll();
+    CHECK(c.connector.needsSample() == !forgotten && route.current() == !forgotten);
+    CHECK((c.owner.get().epoch == epoch) == !forgotten);
+    CHECK((piano_mca_pan_next(&m, out) != 0) == !forgotten);
+  }
+}
+
 } // namespace
 
 // S36p28b (pad1, 2026-12-13): the VIA dock (pin D, USB 3 + DP 2 lanes) on a QMP window that returns each byte in all four lanes.
@@ -3305,6 +3374,8 @@ int main()
   testFallback();
   testRollback();
   testDefaultOff();
+  testPanRoute();
+  sleepKeepsPort();
   testTrainingDiscovery();
   testTrainingFailures();
   testSinkCapsRetry();

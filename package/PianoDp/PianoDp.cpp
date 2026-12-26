@@ -598,7 +598,13 @@ void PianoDp::portEvent(void *context, const PianoPortEvent *event)
   if (self->fTrainingAvailable && (event->length < 13 || event->data[12] == 0)) {
     PianoUsbcDpObservation sample{};
     piano_usbc_dp_observation(&sample);
-    self->fConnector.ingest(decodeLivePortEvent(event->data, event->length), sample, nowMs());
+    auto pan = decodeLivePortEvent(event->data, event->length);
+    if (!pan.irq && self->fConnector.changesRoute(pan) && !self->fSleep.blockLive()) {
+      pan.panSequence = event->sequence;
+      pan.routeDone = piano_port_route_done;
+      piano_port_route_claim(event->sequence);
+    }
+    self->fConnector.ingest(pan, sample, nowMs());
   }
   if (self->fCount < kRing) {
     const unsigned slot = (self->fHead + self->fCount) % kRing;

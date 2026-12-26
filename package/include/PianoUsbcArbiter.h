@@ -260,11 +260,11 @@ class Arbiter {
         commit(n);
     }
 
-    // A port notification (owner 0x800c, opcode 0x16, 32 bytes), as the worker receives it. The pmic_glink header type is 1 or 2:
+    // A port notification (owner 0x800c, opcode 0x16, through the route byte at offset 20), as the worker receives it. The pmic_glink header type is 1 or 2:
     // the SM8750 firmware sends PMIC_GLINK_NOTIFY (2) for PANs (pad1 dock capture 2026-12-13); Linux dispatches by owner only.
     bool pan(const uint8_t *d, uint32_t length, uint64_t now)
     {
-        if (!d || length != 32 || le32(d) != 0x800cu || (le32(d + 4) != 1 && le32(d + 4) != 2) || (le32(d + 8) & 0xffu) != 0x16u || d[12] != 0) return false;
+        if (!d || length < 21 || le32(d) != 0x800cu || (le32(d + 4) != 1 && le32(d + 4) != 2) || (le32(d + 8) & 0xffu) != 0x16u || d[12] != 0) return false;
         PianoUsbcPlan n = plan_;
         ++n.pans;
         if (d[14] == 0) {

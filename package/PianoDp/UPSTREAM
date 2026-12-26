@@ -27,6 +27,11 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoPower/PianoMca.c (sha256 bfd610da27b34536b29601aec35b21c55d620186c1d4869e373cb26b3444ae64): the port owner's
     enable/acknowledge exchange stays there; PortEvents.c (new, in PianoPower) hands the notifications on.
 
+USB recovery integration: PianoDp.cpp, DpConnector.h, DpPort.h and DpAuxEngine.cpp are local glue
+for the per-notification DIO completion. See package/PianoPower/UPSTREAM for the adaptation of
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/power/UsbcPan.h.
+The Xiaomi gate consumes through PAN byte 20 and requires the current UCSI and GPIO witnesses.
+
 The piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840):
 displayport-controller@af54000 (its five register blocks, clocks and names, power domain, link-frequencies, data-lanes),
 clock-controller@af00000, phy@88e8000, pmic-glink (connector@0, orientation-gpios).

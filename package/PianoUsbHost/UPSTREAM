@@ -91,3 +91,11 @@ read; 2026-12-12): drivers/soc/usb/host/PianoUsbHost/{PortRole.h,ControllerLoan.
 host_session.cpp. PortSession, RoleSwitch::detached and loanEndBars adapted into PortRole.h and ControllerLoan.h; this repository
 keeps LoanEnd::relay, bounds the held view (PortSession::kHoldMs), keeps the source permit and the arbiter's epoch checked every pass
 (loanView), and publishes the presence word itself (package/PianoDwc3/UsbcPresence.h) from its committed UCSI status.
+
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+  drivers/soc/usb/host/Sm8750UsbHost/PortRole.h -> package/PianoUsbHost/PortRole.h
+  BSD-2-Clause-Patent portions, Copyright (c) 2026 Leo Zhang. Adapted the deferred start for a busy
+  worker or a cancelled release after confirmed device return. Sm8750UsbHost.cpp hostStart and portSwitch
+  in that directory were behavior references only. PianoUsbHost.cpp retains the Piano admission checks,
+  media and DMA fences, resumable return, GUCTL policy and board ownership. PortRole.h and Ucsi.h
+  validate the PAN fields through offset 20 before use and ignore the optional tail.
