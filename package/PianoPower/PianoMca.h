@@ -190,9 +190,6 @@ typedef struct {
     uint8_t ext_tbat_valid;
     /* USB-C port notifications; pan_cmd: the command in flight; pan_enabled: 0 not answered yet, 1 answered, 2 no answer */
     uint8_t pan_enable, pan_pending, pan_in_flight, pan_cmd, pan_enabled;
-    /* pan_replay: the owed ones nobody answered; pan_tries: requests unanswered in a row; pan_defer: the replays pause;
-     * pan_seen: port 0 was notified on this link; pan_hold: port 0's acknowledgement waits for the switch */
-    uint8_t pan_port, pan_replay, pan_tries, pan_defer, pan_seen, pan_hold;
     /* the UCSI probe: ucsi 0 off, 1 due, 2 in flight, 3 answered, 4 no answer; what the buffer read showed */
     uint8_t ucsi_allowed, ucsi;
     uint16_t ucsi_version;
@@ -263,11 +260,6 @@ static inline int piano_mca_notify_fields(const uint8_t *data, uint32_t length, 
 /* The owner's timer gave up on the request (or the port request) in flight. */
 void piano_mca_timeout(PianoMca *m);
 void piano_mca_pan_timeout(PianoMca *m);
-void piano_mca_pan_cancel(PianoMca *m);
-/* Sleep and a lost message: what was sent is owed again, the port and the acknowledgements due stay. */
-void piano_mca_pan_requeue(PianoMca *m);
-/* After a timeout: how long (ms) the replays pause; the owner's timer clears pan_defer then. */
-uint32_t piano_mca_pan_pause(const PianoMca *m);
 /* Allows the one write of the input-suspend flag: 0x2019 = 0 when it reads non-zero, at most three times per attach, never 1
  * (piano-power-unsuspend=1; off by default, and it needs the policy on). */
 void piano_mca_allow_unsuspend(PianoMca *m, int allow);

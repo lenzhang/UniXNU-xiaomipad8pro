@@ -18,7 +18,6 @@
 #pragma once
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
-#include "../PianoDwc3/UsbHandoff.h"
 #include "UsbcPresence.h"   // package/PianoDwc3: the USB-C presence word (this kext writes it, PianoDwc3 reads it)
 #include "../include/PianoUsbcContract.h"
 #include "../include/PianoUsbcArbiter.h"
@@ -137,9 +136,8 @@ inline PanWitness receivePan(const uint8_t *data, uint32_t length, uint32_t gene
   using namespace pianoucsi;
   // The pmic_glink header type is 1 or 2: the SM8750 firmware sends PMIC_GLINK_NOTIFY (2) for PANs (dock capture 2026-12-13);
   // Linux dispatches by owner only (pmic_glink_altmode_callback). The arbiter and PianoDp take both as well.
-  if (!data || length < 21) return {}; // through the route byte, before any load
-  const uint32_t type = get32(data + 4);
-  if (type != kTypeRequest && type != kTypeNotify) return {};
+  const uint32_t type = data ? get32(data + 4) : 0;
+  if (!data || length != 32 || (type != kTypeRequest && type != kTypeNotify)) return {};
   const auto port = decodePort(data, length);
   if (!port.full || port.port != 0) return {};
   return {port, generation, now};
@@ -382,22 +380,6 @@ struct RoleSwitch {
       } else failures++;
     }
   }
-  // Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-  // drivers/soc/usb/host/Sm8750UsbHost/PortRole.h (BSD-2-Clause-Patent)
-  // Copyright (c) 2026 Leo Zhang
-  // No loan took place. Only a proven device return qualifies. A real
-  // start failure still spends the existing per-connection budget.
-  static bool deviceBusy(uint32_t state)
-  {
-    return state == pianousb::kHoStarting || state == pianousb::kHoReclaiming || state == pianousb::kHoReleasing;
-  }
-
-  void admission(bool started, bool lent, bool deviceReturned, uint64_t now)
-  {
-    if (!started && !lent && deviceReturned) defer(now + 2000);
-    else done(SwitchAction::toHost, started, now);
-  }
-
   // The device side is not ready to hand over yet: ask again later.
   void defer(uint64_t until)
   {

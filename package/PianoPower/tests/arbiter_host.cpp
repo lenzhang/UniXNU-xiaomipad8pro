@@ -178,8 +178,7 @@ static void testEpochsAndPan()
   CHECK(!a.plan().valid && !a.plan().admitted);
   // Malformed PANs are refused.
   auto bad = pan(1);
-  CHECK(!a.pan(bad.data(), 20, now) && !a.pan(nullptr, 32, now));
-  CHECK(a.pan(bad.data(), 21, now) && a.pan(bad.data(), 31, now));
+  CHECK(!a.pan(bad.data(), 31, now) && !a.pan(nullptr, 32, now));
   bad[12] = 1;
   CHECK(!a.pan(bad.data(), 32, now));
   bad = pan(1);

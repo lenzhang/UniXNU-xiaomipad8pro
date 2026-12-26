@@ -917,20 +917,13 @@ class PianoPower : public IOService {
   IOSimpleLock *fRingLock = nullptr;
   static constexpr unsigned kRing = 8;
   // Keep the full receive ring outside the IOService's 16 KiB typed-allocation limit.
-  struct McaRing {struct {uint32_t length; uint8_t data[PIANO_ADSP_MAX_MESSAGE]; uint64_t dpPan, receivedMs; uint32_t panEpoch;} entries[kRing];};
+  struct McaRing {struct {uint32_t length; uint8_t data[PIANO_ADSP_MAX_MESSAGE]; uint64_t dpPan;} entries[kRing];};
   McaRing *fRing = nullptr;
   unsigned fRingHead = 0, fRingCount = 0;
   uint32_t fDropped = 0;
   volatile uint32_t fLinkUp = 0, fLinkChanged = 0;
   bool fDpLinkLost = false, fDpOverflow = false; // under fRingLock
   UsbcDpPanGate fDpPan;
-  uint32_t fPanEpoch = 0, fPanDrained = 0, fPanSleep = 0; // epoch: the link the owner was heard on
-  bool fPanLost = false; // under fRingLock
-  uint32_t fPanSeq[PIANO_MCA_PAN_PORTS]{}, fPanSentSeq = 0;
-  uint64_t fPanAt[PIANO_MCA_PAN_PORTS]{}, fPanSentAt = 0, fRouteDue = 0, fPanRetry = 0;
-  void cancelPan();
-  void requeuePan(bool enable);
-  void panUnanswered(uint64_t now);
   uint64_t fDpStatusRequest = 0, fDpStatusCommitted = 0; // charger worker only
   DpResumeFence fDpResume;
   bool fWasUp = false;
@@ -3303,15 +3296,12 @@ void PianoPower::channelState(void *context, int up)
   __atomic_store_n(&self->fLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
   if (!up) watchOffer(nullptr, 0);
   if (!up) piano_usbc_arbiter_revoke();   // the connector plan: transport loss ends every function's epoch
-  if (!up) {
+  if (!up && gArgs.dpLive) {
     IOSimpleLockLock(self->fRingLock);
-    ++self->fPanEpoch;
-    if (gArgs.dpLive) {
-      self->fDpLinkLost = true;
-      self->fRingCount = 0;
-      self->fDpPan.reset();
-      piano_usbc_dp_revoke();
-    }
+    self->fDpLinkLost = true;
+    self->fRingCount = 0;
+    self->fDpPan.reset();
+    piano_usbc_dp_revoke();
     IOSimpleLockUnlock(self->fRingLock);
   }
   __atomic_store_n(&self->fLinkChanged, 1u, __ATOMIC_RELEASE);
@@ -3337,14 +3327,11 @@ void PianoPower::channelReceive(void *context, const uint8_t *data, uint32_t len
       slot.dpPan = self->fDpPan.receive(data, length, changed);
       if (changed) piano_usbc_dp_revoke();
     }
-    slot.receivedMs = nowMs();
-    slot.panEpoch = self->fPanEpoch;
     memcpy(slot.data, data, length);
     slot.length = length;
     self->fRingCount++;
   } else {
     self->fDropped++;
-    self->fPanLost = true;
     if (gArgs.dpLive) {
       self->fDpOverflow = true;
       self->fDpPan.reset();
@@ -3357,7 +3344,6 @@ void PianoPower::channelReceive(void *context, const uint8_t *data, uint32_t len
 
 void PianoPower::startCharger()
 {
-  piano_port_route_init([](void *context) { thread_wakeup((event_t)context); }, this);
   piano_mca_init(&fMca, gArgs.write ? 1 : 0, gArgs.hv != 0);
   piano_mca_allow_unsuspend(&fMca, gArgs.unsuspend != 0);
   piano_mca_allow_board(&fMca, gArgs.board != 0);
@@ -3514,8 +3500,8 @@ void PianoPower::logMcaEvents()
   if (e & McaEvHvOn) note("mca: the bus is at %d mV: 9 V on", m.value[McaBusVoltage] / 1000);
   if (e & McaEvHvBlocked) note("mca: 9 V not reached or lost: 5 V until the source is detached");
   if (e & McaEvRefused) note("mca: a write outside the allowed set was refused (%u so far)", m.refused);
-  if (e & McaEvPanEnabled) note("mca: unsequenced 0x800c answer during enable");
-  if (e & McaEvPanSilent) note("mca: no answer from owner 0x800c to the port enable in 1 s: asking again, at longer and longer intervals");
+  if (e & McaEvPanEnabled) note("mca: USB-C port notifications enabled: owner 0x800c answered the enable (opcode 0x15, cmd 0x10)");
+  if (e & McaEvPanSilent) note("mca: no answer from owner 0x800c to the port enable in 5 s: the port owner is not served now");
   if (e & McaEvUcsiSilent) note("ucsi: no answer from owner 0x800b in 5 s");
   if (e & McaEvBoardDone) note("mca: board configuration taken (CP state, OTG configuration, CID): the policy follows");
   if (e & McaEvBoardGaveUp) note("mca: board configuration not taken after 5 cycles (sent %#x): the policy goes on without it", m.board_done);
@@ -3645,38 +3631,12 @@ void PianoPower::pumpMca(uint64_t now)
       fRequestDue = now + (fMca.sent_write ? gArgs.writeMs : 1000);   // a write's answer may take the firmware longer than a read's
     }
   }
-  // Only DP port zero can wait for the switch. UCSI, charger and
-  // notifications on other ports run independently throughout the wait.
-  const uint64_t panNow = nowMs();
-  if (fRouteDue) {
-    const unsigned route = piano_port_route_state(fPanSeq[0]);
-    if (route != PianoRouteWaiting || panNow >= fRouteDue) {
-      note("PAN link %u seq %u route %s after %llu ms", fMca.links, fPanSeq[0],
-           route == PianoRouteApplied ? "applied" : route == PianoRouteFailed ? "failed" : "expired",
-           (unsigned long long)(panNow - fPanAt[0]));
-      piano_port_route_cancel();
-      fMca.pan_hold = 0;
-      fRouteDue = 0;
-    }
-  }
-  IOSimpleLockLock(fRingLock);
-  const bool current = fPanEpoch == fPanDrained && !fPanLost && !fRingCount;
-  IOSimpleLockUnlock(fRingLock);
-  if (fMca.pan_defer && panNow >= fPanRetry) fMca.pan_defer = 0;
-  if (!fPanDue && current && !(fPanSleep & 1u) && fHandover.snapshot() == fPanSleep && !fShutdownSeen) {
+  // The port owner's writes get 5 s each, as Linux gives them (kernel.md §2.5): no answer to the enable means the owner is not served.
+  if (!fPanDue) {
     const uint32_t n = piano_mca_pan_next(&fMca, out);
     if (n) {
-      const bool ack = fMca.pan_cmd == PIANO_MCA_PAN_ACK;
-      const auto port = fMca.pan_port;
-      fPanSentSeq = ack ? fPanSeq[port] : 0;
-      fPanSentAt = panNow;
-      const bool rejected = piano_adsp_send(fChannel, out, n) != 0;
-      const unsigned attempt = fMca.pan_tries + 1u;
-      if (rejected) panUnanswered(panNow);   // no answer to consume; the queue gets the same second
-      fPanDue = panNow + 1000;
-      note("PAN link %u seq %u port %u %s attempt %u %s after %llu ms", fMca.links, fPanSentSeq, port,
-           ack ? "ACK" : "enable", attempt, rejected ? "rejected" : "sent",
-           (unsigned long long)(ack ? panNow - fPanAt[port] : 0));
+      piano_adsp_send(fChannel, out, n);
+      fPanDue = now + 5000;
     }
   }
   if (!fPolicyOn && !fUcsiDue) {
@@ -3695,7 +3655,7 @@ void PianoPower::publishDpUsbc(uint64_t deliveredPan)
   if (fDpResume.transition(power, fDpStatusRequest) && !(power & 1u)) piano_contract_refresh(&fContract);
   const bool waitForWakeStatus = fDpResume.blocks(fDpStatusCommitted);
   auto observed = piano_usbc_observe(&fContract, fPolicyOn,
-                                    gArgs.ucsi && fWasUp && !fQuiet.raised && fMca.pan_seen, nowMs()); // unsequenced answers never grant a route
+                                    gArgs.ucsi && fWasUp && !fQuiet.raised && fMca.pan_enabled == 1, nowMs());
   IOSimpleLockLock(fRingLock);
   fDpPan.delivered(deliveredPan);
   if (!__atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE) || fDpLinkLost || fDpOverflow || fDpPan.pending() ||
@@ -3715,28 +3675,6 @@ void PianoPower::revokeDpUsbc()
   IOSimpleLockLock(fRingLock);
   piano_usbc_dp_revoke();
   IOSimpleLockUnlock(fRingLock);
-}
-
-void PianoPower::cancelPan()
-{
-  piano_port_route_cancel();
-  piano_mca_pan_cancel(&fMca);
-  fRouteDue = fPanDue = fPanRetry = 0;
-}
-
-// A sleep or a full ring: the connection stands (PianoDp keeps its route across a sleep), so what the firmware is owed stays due.
-void PianoPower::requeuePan(bool enable)
-{
-  piano_port_route_cancel();
-  piano_mca_pan_requeue(&fMca);
-  fRouteDue = fPanDue = fPanRetry = 0;
-  if (enable) fMca.pan_enable = 1;
-}
-
-void PianoPower::panUnanswered(uint64_t now)
-{
-  piano_mca_pan_timeout(&fMca);
-  fPanRetry = now + piano_mca_pan_pause(&fMca);
 }
 
 void PianoPower::serviceMca(uint64_t now)
@@ -3779,10 +3717,6 @@ void PianoPower::serviceMca(uint64_t now)
     fRequestDue = fPanDue = fUcsiDue = 0;
   }
   if (ready && fWasUp && pdUp && ups != fPdUpsLinked) {
-    IOSimpleLockLock(fRingLock);
-    ++fPanEpoch;
-    fDpPan.reset();
-    IOSimpleLockUnlock(fRingLock);
     note("mca: msm/adsp/charger_pd up again (generation %u): sending everything again", ups);
     piano_mca_link(&fMca, 0);
     if (gArgs.dpLive) {
@@ -3794,7 +3728,6 @@ void PianoPower::serviceMca(uint64_t now)
   if (ready != fWasUp) {
     note("mca: %s", ready ? (pdUp ? "msm/adsp/charger_pd is up: reading the charger properties" : "reading the charger properties")
                           : "the charger is not reachable now: requests stop");
-    cancelPan();
     piano_mca_link(&fMca, ready);
     piano_contract_link(&fContract, ready);
     fContractRefresh = now;
@@ -3810,18 +3743,10 @@ void PianoPower::serviceMca(uint64_t now)
   static uint8_t data[PIANO_ADSP_MAX_MESSAGE];
   for (;;) {
     uint32_t length = 0;
-    uint64_t dpPan = 0, receivedMs = 0;
-    const uint32_t sleep = fHandover.snapshot();
+    uint64_t dpPan = 0;
     IOSimpleLockLock(fRingLock);
-    const uint32_t panEpoch = fPanEpoch;
-    bool stalePan = false;
-    const bool panLost = fPanLost;
-    fPanLost = false;
     if (fRingCount) {
-      const auto &slot = fRing->entries[fRingHead];
-      receivedMs = slot.receivedMs;
-      stalePan = slot.panEpoch != panEpoch;
-      length = slot.length;
+      length = fRing->entries[fRingHead].length;
       memcpy(data, fRing->entries[fRingHead].data, length);
       if (gArgs.dpLive) dpPan = fRing->entries[fRingHead].dpPan;
       fRingHead = (fRingHead + 1) % kRing;
@@ -3831,17 +3756,7 @@ void PianoPower::serviceMca(uint64_t now)
       piano_contract_refresh(&fContract);
     }
     IOSimpleLockUnlock(fRingLock);
-    if (panEpoch != fPanDrained) {
-      fPanDrained = panEpoch;
-      cancelPan();
-      fMca.pan_enable = fWasUp;   // sent when awake
-    }
-    // The lost message may have been a notification: the enable asks for the port again.
-    if (fPanSleep != sleep || panLost) requeuePan(panLost && fWasUp);
-    fPanSleep = sleep;
     if (!length) break;
-    if (length >= 4 && piano_contract_u32(data) == PIANO_MCA_OWNER_PAN &&
-        (stalePan || !fWasUp)) continue;
     if (fPolicyOn && length >= 12 && data[0] == 0x0b && data[1] == 0x80 && !data[2] && !data[3]) {
       const uint32_t seq = fContract.seq;
       const int cr = fLink.receiveContract(fMca, fContract, now, data, length);
@@ -3955,11 +3870,7 @@ void PianoPower::serviceMca(uint64_t now)
              int32_t(fMca.ignored_retcode), fMca.ignored_in_flight, fMca.ignored_in_flight ? "" : " = none", fMca.ignored_answers);
       }
     }
-    if (r == McaPanDone) {
-      note("PAN link %u seq %u answer during %s port %u after %llu ms (unsequenced)", fMca.links, fPanSentSeq,
-           fMca.pan_cmd == PIANO_MCA_PAN_ACK ? "ACK" : "enable", fMca.pan_port, (unsigned long long)(nowMs() - fPanSentAt));
-      fPanDue = 0;
-    }
+    if (r == McaPanDone) fPanDue = 0;
     if (r == McaUcsiDone) {
       fUcsiDue = 0;
       note("ucsi: owner 0x800b answers: version %x.%x, CCI %#x, %u-byte buffer (UCSI %s), return code %u", fMca.ucsi_version >> 8,
@@ -3978,16 +3889,7 @@ void PianoPower::serviceMca(uint64_t now)
       const uint64_t t0 = nowMs();
       if (piano_port_publish(data, length) && nowMs() - t0 > 20)
         note("port events: the clients took %llu ms (the charger waited)", (unsigned long long)(nowMs() - t0));
-      const auto port = data[12];
-      fPanAt[port] = receivedMs;
-      fPanSeq[port] = piano_port_seen();
-      if (!port) {
-        fMca.pan_hold = piano_port_route_state(fPanSeq[0]) != PianoRouteNone;
-        fRouteDue = fMca.pan_hold ? receivedMs + 200 : 0;
-        if (!fMca.pan_hold) piano_port_route_cancel();
-      }
-      note("PAN link %u seq %u port %u received %llu ms, ACK queued", fMca.links, fPanSeq[port], port,
-           (unsigned long long)receivedMs);
+      note("mca: USB-C port notification (port %u): acknowledged", data[12]);
     }
     if (fContract.pdo_fallback &&
         (r == McaCycleDone || (r == McaAnswer && fMca.sent_property == PIANO_MCA_PDOS)))
@@ -4019,11 +3921,7 @@ void PianoPower::serviceMca(uint64_t now)
     else piano_mca_timeout(&fMca);
     fRequestDue = 0;
   }
-  if (fPanDue && now >= fPanDue) {
-    if (fMca.pan_in_flight) note("PAN link %u seq %u timeout attempt %u", fMca.links, fPanSentSeq, fMca.pan_tries + 1u);
-    if (fMca.pan_in_flight) panUnanswered(now);
-    fPanDue = 0;
-  }
+  if (fPanDue && now >= fPanDue) {piano_mca_pan_timeout(&fMca); fPanDue = 0;}
   if (fUcsiDue && now >= fUcsiDue) {piano_mca_ucsi_timeout(&fMca); fUcsiDue = 0;}
   const bool cpActive = gCpSess &&
                         gCpSess->st.state >= PIANO_CPS_BUCK_HOLD && gCpSess->st.state <= PIANO_CPS_CV;
@@ -4316,7 +4214,6 @@ void PianoPower::relinkMca(uint64_t now, const char *why)
   const bool sourceUncertain = gArgs.reverseVbus &&
       (fMca.source_uncertain || fMca.sent_write || fMca.late_pending ||
        (fMca.aux && fMca.aux->in_flight && fMca.aux->write));
-  cancelPan();
   piano_mca_link(&fMca, 0);
   piano_mca_link(&fMca, 1);
   fMca.source_uncertain = sourceUncertain;
@@ -4975,8 +4872,6 @@ void PianoPower::run()
       if (fCycleDue && fCycleDue < next) next = fCycleDue;
       if (fRequestDue && fRequestDue < next) next = fRequestDue;
       if (fPanDue && fPanDue < next) next = fPanDue;
-      if (fRouteDue && fRouteDue < next) next = fRouteDue;
-      if (fMca.pan_defer && fPanRetry < next) next = fPanRetry;
       if (const uint64_t wedge = fLink.wedgeDeadline(); wedge > now && wedge < next) next = wedge;
       // the policy's floor: 200 ms; piano-dark-idle bit 3: 1 s while the display is dark
       const uint32_t floorMs = pianodark::chargerFloorMs(200, __atomic_load_n(&fDarkOn, __ATOMIC_ACQUIRE) != 0);
@@ -5002,7 +4897,7 @@ void PianoPower::run()
     assert_wait_timeout((event_t)this, THREAD_UNINT, wait, kMillisecondScale);
     bool pending = __atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE) || __atomic_load_n(&fLinkChanged, __ATOMIC_ACQUIRE) != 0 || policyAsked() || (!fPolicyOn && piano_usbc_relay_pending());
     IOSimpleLockLock(fRingLock);
-    pending |= fRingCount != 0 || (fRouteDue && piano_port_route_state(fPanSeq[0]) != PianoRouteWaiting);
+    pending |= fRingCount != 0;
     IOSimpleLockUnlock(fRingLock);
     if (pending) clear_wait(current_thread(), THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);

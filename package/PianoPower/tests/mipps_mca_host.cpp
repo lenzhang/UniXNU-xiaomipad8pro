@@ -48,13 +48,6 @@ static void test_channel()
     CHECK(piano_mca_next(&m, out) == PIANO_MCA_REQUEST_BYTES, "sent");
     CHECK(rd(out) == PIANO_MCA_OWNER && rd(out + 8) == PIANO_MCA_OP_WRITE && rd(out + 12) == 0x21006 && !std::memcmp(out + 20, seed, 16), "encoding");
     CHECK(piano_mca_next(&m, out) == 0, "nothing while in flight");
-    // Port traffic has its own owner and must leave the outstanding MiPPS operation intact.
-    uint8_t pan[16] = {0x0c, 0x80, 0, 0, 2, 0, 0, 0, 0x16, 0, 1, 0xff, 0, 0, 3};
-    uint8_t ack[PIANO_MCA_PAN_REQUEST_BYTES];
-    CHECK(piano_mca_receive(&m, pan, sizeof pan) == McaPanNotified, "PAN during exchange");
-    CHECK(piano_mca_pan_next(&m, ack) && ack[12] == PIANO_MCA_PAN_ACK, "PAN independently serviceable");
-    piano_mca_pan_timeout(&m);
-    CHECK(piano_mca_pan_next(&m, ack) && m.pan_tries == 1, "PAN replay during exchange");
     auto a = answer(out, 0, nullptr, 0);
     CHECK(piano_mca_receive(&m, a.data(), (uint32_t)a.size()) == McaAuxDone, "aux answer");
     int32_t rc = 99; uint8_t data[16]; uint32_t len = 99;

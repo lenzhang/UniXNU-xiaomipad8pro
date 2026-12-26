@@ -109,7 +109,6 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoThermal/` | GPL-2.0-or-later, BSD-2-Clause-Patent for the schedutil files | our own code over Adreno830 `1a1321056ffc5428ae925f4680093718b46ca7c2` TSENS facts/files. Interactive floor eligibility adapts snwct's [yzddmr6/onepluspad-2pro-macos `f49481a2`](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/f49481a21cc63120550788cf693087de665a4d1b) in `drivers/soc/thermal/Governor.h` and `SchedulerCallbacks.inc` |
 | `package/PianoTorch/` | GPL-2.0-or-later | our own code |
 | `package/PianoTouch/` | BSD-2-Clause-Patent | Droid-VM/UniXNU `b5399b5646c4d7415deec6d887fd51715a97a024` (NativeGeniSpi copied) + macOS-DroidVM DroidVMInput + Project-SunUEFI; `TouchMatrix.h` follows piano-thp `nvt_touch_core.cpp` (Apache-2.0, facts only) |
-| package/PianoPower/PianoMca.c and package/PianoUsbHost/PortRole.h | BSD-2-Clause-Patent portions | yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/power/UsbcPan.h and drivers/soc/usb/host/Sm8750UsbHost/PortRole.h adapted for Piano. |
 | `package/PianoUsbHost/` | GPL-2.0-or-later | our own code |
 | `package/PianoUsbHostStandIn/` | GPL-2.0-or-later | our own code |
 | `package/PianoVideo/` | BSD-2-Clause-Patent | our own code (QcomIris / Sm8550VideoCc used as read-only comparisons only, not vendored; mixed provenance — see the exceptions above) |

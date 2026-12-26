@@ -22,8 +22,6 @@ struct PortEvent {
   bool dp = false;             // SVID DisplayPort
   bool hpd = false, irq = false;
   uint8_t ext = 0;             // the extended data byte @20 as sent
-  uint32_t panSequence = 0;
-  void (*routeDone)(uint32_t, int) = nullptr;
 };
 inline uint32_t le32At(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 inline PortEvent decodePortEvent(const uint8_t *d, uint32_t length)
@@ -38,8 +36,8 @@ inline PortEvent decodePortEvent(const uint8_t *d, uint32_t length)
     e.why = "not a port notification (owner 0x800c, opcode 0x16)";
     return e;
   }
-  if (length < 21) {
-    e.why = "missing route byte";
+  if (length != kNotifyBytes) {   // pmic_glink_altmode_sc8280xp_notify takes exactly sizeof(struct usbc_notify)
+    e.why = "not 32 bytes (Linux drops it)";
     return e;
   }
   e.port = d[12];

@@ -312,11 +312,11 @@ static void testDecoder()
   // a non-DP SVID: the extended byte is not a DP word
   e = dec(notify(0, 0, kMuxTunnel, kSvidTbt, 0xc5));
   CHECK(e.valid && !e.dp && e.pin == 0 && !e.hpd && !e.irq && e.ext == 0xc5);
-  // The route byte is required. Ignore trailing metadata.
+  // Linux's checks: exactly 32 bytes, a port below 3, the owner and opcode
   auto m = notify(0, 0, kMuxUsb3, 0, 0);
-  CHECK(decodePortEvent(m.data(), 21).valid && !decodePortEvent(m.data(), 20).valid);
+  CHECK(!decodePortEvent(m.data(), 31).valid && !decodePortEvent(m.data(), 13).valid);
   m.push_back(0);
-  CHECK(decodePortEvent(m.data(), uint32_t(m.size())).valid);
+  CHECK(!decodePortEvent(m.data(), uint32_t(m.size())).valid);
   CHECK(!dec(notify(3, 0, kMuxUsb3, 0, 0)).valid);
   m = notify(0, 0, kMuxUsb3, 0, 0);
   m[0] = 0x0a;   // owner 0x800a (the charger's)

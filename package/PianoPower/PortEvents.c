@@ -12,40 +12,6 @@ typedef struct {
 static PortSlot gSlots[PIANO_PORT_CLIENTS];
 static uint32_t gClaimed, gReady, gSeen;
 
-/* One board switch, one current notification. Power serializes claim
- * (inside publication) and cancel. A late DP callback cannot complete a
- * newer notification. The wake target lives for the boot. */
-static uint64_t gRoute;
-static void (*gRouteWake)(void *);
-static void *gRouteContext;
-
-void piano_port_route_init(void (*wake)(void *), void *context)
-{
-    gRouteContext = context;
-    gRouteWake = wake;
-}
-
-void piano_port_route_cancel(void) { __atomic_store_n(&gRoute, 0, __ATOMIC_RELEASE); }
-
-void piano_port_route_claim(uint32_t sequence)
-{
-    __atomic_store_n(&gRoute, ((uint64_t)sequence << 32) | PianoRouteWaiting, __ATOMIC_RELEASE);
-}
-
-void piano_port_route_done(uint32_t sequence, int routed)
-{
-    uint64_t expected = ((uint64_t)sequence << 32) | PianoRouteWaiting;
-    const uint64_t done = ((uint64_t)sequence << 32) | (routed ? PianoRouteApplied : PianoRouteFailed);
-    if (__atomic_compare_exchange_n(&gRoute, &expected, done, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && gRouteWake)
-        gRouteWake(gRouteContext);
-}
-
-unsigned piano_port_route_state(uint32_t sequence)
-{
-    const uint64_t current = __atomic_load_n(&gRoute, __ATOMIC_ACQUIRE);
-    return current >> 32 == sequence ? (unsigned)current : PianoRouteNone;
-}
-
 int piano_port_events(const PianoPortClient *client, void *context)
 {
     if (!client || !client->event) return -2;

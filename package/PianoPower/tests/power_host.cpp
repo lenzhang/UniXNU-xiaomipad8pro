@@ -2035,10 +2035,7 @@ static void testPortOwners()
   CHECK(piano_mca_pan_next(&m, out) == PIANO_MCA_PAN_REQUEST_BYTES && le32(out + 12) == PIANO_MCA_PAN_ENABLE && le32(out + 16) == 0);
   CHECK(le32(out + 20) == 0 && m.pan_enabled == 0);
   piano_mca_pan_timeout(&m);
-  CHECK(m.pan_enabled == 2 && (piano_mca_take_events(&m) & McaEvPanSilent) && piano_mca_pan_next(&m, out));
-  CHECK(out[12] == PIANO_MCA_PAN_ENABLE && m.pan_tries == 1);
-  piano_mca_pan_timeout(&m);
-  CHECK(!piano_mca_pan_next(&m, out) && piano_mca_pan_pause(&m) == 1000);
+  CHECK(m.pan_enabled == 2 && (piano_mca_take_events(&m) & McaEvPanSilent) && !piano_mca_pan_next(&m, out));
   piano_mca_link(&m, 0);
   piano_mca_link(&m, 1);
   CHECK(m.pan_enabled == 0 && piano_mca_pan_next(&m, out));
