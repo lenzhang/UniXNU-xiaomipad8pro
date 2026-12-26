@@ -8,7 +8,6 @@
 
 #include "Nt36532.h"
 #include "TouchMatrix.h"
-#include "../PianoAuto/TouchRotation.h"
 #include <stddef.h>
 
 namespace pianotouch::stylus {
@@ -216,15 +215,12 @@ inline void put16(uint8_t *out, int32_t value)
 }
 }  // namespace detail
 
-// Clamp in panel space, then rotate clockwise as PianoTouch does. Scale the
-// rotated desktop onto the descriptor's fixed logical bounds, rounding to the
-// nearest integer. The signed tilt components follow the same clockwise transform.
+// Device-scaled position stays in panel axes for display mapping. Only
+// signed tilt follows the desktop rotation here.
 inline PenSample mapPen(PenSample sample, uint32_t degrees)
 {
-  const PatPoint p = pat_rotate(degrees, sample.point.x, sample.point.y, kPanelW, kPanelH);
-  const int32_t xmax = p.width - 1, ymax = p.height - 1;
-  sample.point = {int32_t((int64_t(p.x) * kXMax + xmax / 2) / xmax),
-                  int32_t((int64_t(p.y) * kYMax + ymax / 2) / ymax)};
+  sample.point.x = clampRange(sample.point.x, 0, kXMax);
+  sample.point.y = clampRange(sample.point.y, 0, kYMax);
   PenAxes &a = sample.axes;
   a.flags &= kFlags;
   a.buttons &= 1;
@@ -264,7 +260,7 @@ inline bool packPenReport(PenSample sample, uint32_t degrees, uint8_t *out, size
 
 inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
 {
-  // The decoded position is in descriptor coordinates after rotation.
+  // The decoded position is in descriptor coordinates before display rotation.
   if (!data || len != kPenReportBytes || data[0] != kPenReportId) return false;
   const PenSample p{{le16(data + 2), le16(data + 4)}, detail::decodeAxes(data[1], data[10] & 1, data + 6)};
   if (p.point.x > kXMax || p.point.y > kYMax || (data[10] & ~uint8_t{1}) || !detail::validAxes(p.axes)) return false;
@@ -458,70 +454,113 @@ inline bool decodeStylusMatrices(const uint8_t *frame, size_t len, StylusMatrice
   return true;
 }
 
-struct PenUpdate {
-  bool hasReport = false;
-  bool cancelTouches = false;  // cancel and release forwarded contacts before the pen report
-  uint8_t report[kPenReportBytes] = {};
+// Offline only. Each binding describes one connection and console session.
+// The owner assigns a new epoch on reconnect, wake or user change. Times
+// are source receipt and dispatch on the same wrapping millisecond clock.
+struct PenBinding {
+  uint64_t epoch;
+  HogpReport force, usage;
+};
+struct PenStamp {
+  uint64_t epoch, received;
+};
+enum class Tool : uint8_t { unknown, nib, rubber };
+struct PenSolution {
+  uint16_t frameNo;
+  PanelPoint point;
+  int32_t tiltX, tiltY;
+  Tool tool;
+  bool inRange;
 };
 
-// Feed host receipt timestamps from a single monotonic clock, in milliseconds.
-// Fusion follows the reference policy: proximity is coordinate-valid from the
-// SPI side (a valid type-29 frame with a solver point) and never waits for
-// BLE; contact is proximity plus a fresh report-5 pressure > 0; report-2
-// buttons publish immediately, without the next matrix frame. BLE samples
-// older than the last are ignored, pressure queues are bounded, and every
-// stale or disconnected path releases the tip, both barrels and the pressure.
-// poll() handles silence; disconnect() releases the pen and clears all caches.
+// Proximity changes surround the tablet points. Tool identity survives a
+// neutral release. No mouse, keyboard or OS event is generated here.
+enum class Phase : uint8_t { arrive, hover, down, drag, up, depart };
+struct PenChange {
+  Phase phase;
+  Tool tool;
+  uint8_t report[kPenReportBytes];
+};
+struct PenUpdate {
+  // At most one expiry point, old up/depart, new arrive/point.
+  PenChange changes[5]{};
+  unsigned count = 0;
+};
+
 class PenFusion {
 public:
-  explicit PenFusion(uint64_t maxAgeMs, uint32_t rotation = 0)
-    : maxAgeMs_(maxAgeMs ? maxAgeMs : 1), rotation_(rotation) {}
+  PenFusion(PenBinding binding, uint32_t maxAgeMs, uint32_t rotation = 0)
+    : binding_(binding), age_(maxAgeMs ? maxAgeMs : 1), rotation_(rotation) {}
 
-  // The point is the type-29 solver's output for this frame (stage 3 owns the
-  // solver; stage 1 feeds the validated raw frame and its point here).
-  PenUpdate panelFrame(uint64_t now, const uint8_t *frame, size_t len, uint32_t payloadBytes, PanelPoint point)
+  // No coordinates are inferred from the packet. A missing solution or
+  // explicit lift on a new frame removes any previous point immediately.
+  PenUpdate panelFrame(uint64_t now, PenStamp stamp, const uint8_t *frame, size_t len, const PenSolution *solution)
   {
     PenUpdate out;
-    if (!advance(now, out) || len != kTransportBytes + payloadBytes || !parseStylusFrame(frame + kTransportBytes, payloadBytes, scratch_))
+    if (!acceptTime(now, stamp, out)) return out;
+    StylusFrameInfo info;
+    if (!readStylusFrame(frame, len, info)) {
+      if (len <= kMaxFrame && frameKind(frame, uint32_t(len)) == FrameKind::watchdog) finish(out);
       return out;
-    point_ = point;
-    havePoint_ = true;
-    pointTime_ = now;
-    emitFrame(out);
+    }
+    const uint16_t counter = le16(frame + kTransportBytes + 2);
+    if (!transport_.forward(counter) || !planes_.forward(info.frameNo) ||
+        (near() && earlier(stamp.received, pointTime_))) return out;
+    transport_ = {counter, true};
+    planes_ = {info.frameNo, true};
+    if (!solution || solution->frameNo != info.frameNo || !solution->inRange ||
+        (solution->tool != Tool::nib && solution->tool != Tool::rubber) ||
+        solution->point.x < 0 || solution->point.x > kXMax || solution->point.y < 0 || solution->point.y > kYMax ||
+        solution->tiltX < -kTiltMax || solution->tiltX > kTiltMax ||
+        solution->tiltY < -kTiltMax || solution->tiltY > kTiltMax) {
+      finish(out);
+      return out;
+    }
+    if (near() && tool_ != solution->tool) finish(out);
+    const bool entering = !near();
+    pointTime_ = stamp.received;
+    tool_ = solution->tool;
+    sample_ = {solution->point, {kInRange, 0, 0, solution->tiltX, solution->tiltY}};
+    if (entering) append(out, Phase::arrive);
+    // One report per distinct matrix. Drop expired samples without ever
+    // refreshing their age from a later SPI timestamp.
+    while (count_) {
+      const Force f = queue_[head_];
+      if (earlier(pointTime_, f.time)) break;  // wait for a contemporaneous or later point
+      head_ = (head_ + 1) % kQueue;
+      --count_;
+      if (now - f.time >= age_) continue;
+      force_ = f;
+      break;
+    }
+    point(out);
     return out;
   }
 
-  // BLE report 5: the pressure joins the bounded timestamped queue (one report
-  // consumed per matrix frame; monotonic ordering).
-  PenUpdate pressure(uint64_t now, const HogpReport &report, const uint8_t *data, size_t len)
+  PenUpdate pressure(uint64_t now, PenStamp stamp, const uint8_t *data, size_t len)
   {
     PenUpdate out;
     int32_t value = 0;
-    if (!advance(now, out) || !decodePressureNotification(report, data, len, value)) return out;
-    if (haveLastPressure_ && now < lastPressureMs_) return out;
-    haveLastPressure_ = true;
-    lastPressureMs_ = now;
-    if (pressureCount_ == kPressureQueue) {   // full: drop the oldest
-      pressureHead_ = (pressureHead_ + 1) % kPressureQueue;
-      --pressureCount_;
+    if (!acceptTime(now, stamp, out) || !decodePressureNotification(binding_.force, data, len, value) ||
+        !lastForce_.accept(stamp.received, value)) return out;
+    if (count_ == kQueue) {
+      head_ = (head_ + 1) % kQueue;
+      --count_;
     }
-    const size_t at = (pressureHead_ + pressureCount_) % kPressureQueue;
-    pressureQueue_[at] = value;
-    pressureTimes_[at] = now;
-    ++pressureCount_;
+    queue_[(head_ + count_) % kQueue] = {stamp.received, value};
+    ++count_;
     return out;
   }
 
-  // BLE report 2: barrels publish immediately (while the pen is in range).
-  PenUpdate buttons(uint64_t now, const HogpReport &report, const uint8_t *data, size_t len)
+  PenUpdate buttons(uint64_t now, PenStamp stamp, const uint8_t *data, size_t len)
   {
     PenUpdate out;
-    uint8_t barrels = 0;
-    if (!advance(now, out) || !decodeButtonsNotification(report, data, len, barrels)) return out;
-    barrels_ = barrels;
-    haveButtons_ = true;
-    buttonsTime_ = now;
-    if (inRange_) emit({point_, current()}, out);
+    uint8_t bits = 0;
+    if (!acceptTime(now, stamp, out) || !decodeButtonsNotification(binding_.usage, data, len, bits) ||
+        !lastUsage_.accept(stamp.received, bits)) return out;
+    const bool changed = bits != barrels_;
+    barrels_ = bits;
+    if (near() && changed) point(out);
     return out;
   }
 
@@ -532,111 +571,103 @@ public:
     return out;
   }
 
-  PenUpdate disconnect(uint64_t now)
+  // Disconnect, sleep, detach and user change terminate the binding even
+  // when an older notification arrives after a newer panel sample.
+  PenUpdate disconnect()
   {
     PenUpdate out;
-    if (!advance(now, out)) return out;
-    pressureHead_ = pressureCount_ = 0;
-    haveLastPressure_ = false;
-    barrels_ = 0;
-    haveButtons_ = false;
-    endRange(out);
+    closed_ = true;
+    finish(out);
     return out;
   }
 
-  // Call for each validated touch snapshot, including palms and the empty
-  // snapshot. After range exit, require a fresh all-up frame before forwarding
-  // further contacts so a resting finger or palm cannot become a new touch.
-  bool forwardTouches(unsigned contacts)
-  {
-    if (!touchBlocked_) return true;
-    if (!inRange_ && contacts == 0) touchBlocked_ = false;
-    return false;
-  }
-
 private:
-  static constexpr size_t kPressureQueue = 10;   // the reference's bounded queue
+  static bool earlier(uint64_t a, uint64_t b) { return (a - b) >> 63; }
+  struct History {
+    uint64_t time = 0;
+    int32_t value = 0;
+    bool seen = false;
+    bool accept(uint64_t t, int32_t v)
+    {
+      if (seen && (earlier(t, time) || (time == t && value == v))) return false;
+      *this = {t, v, true};
+      return true;
+    }
+  };
+  bool near() const { return tool_ != Tool::unknown; }
+
+  bool acceptTime(uint64_t now, PenStamp stamp, PenUpdate &out)
+  {
+    return stamp.epoch == binding_.epoch && advance(now, out) && now - stamp.received < age_ &&
+           (!ended_ || !earlier(stamp.received, endTime_));
+  }
 
   bool advance(uint64_t now, PenUpdate &out)
   {
-    if (now < now_) return false;
+    if (closed_ || (started_ && earlier(now, now_))) return false;
+    started_ = true;
     now_ = now;
-    if (havePoint_ && now - pointTime_ >= maxAgeMs_) havePoint_ = false;
-    if (haveButtons_ && now - buttonsTime_ >= maxAgeMs_) haveButtons_ = false;
-    // The tip releases as soon as its force goes stale; the coordinates'
-    // staleness ends the whole range.
-    if (inRange_ && pressure_ && now - pressureTime_ >= maxAgeMs_) {
-      pressure_ = 0;
-      emit({point_, current()}, out);
+    if (near() && now - pointTime_ >= age_) {
+      finish(out);
+      return true;
     }
-    if (inRange_ && !havePoint_) endRange(out);
+    const bool expireUsage = barrels_ && now - lastUsage_.time >= age_;
+    const bool expireForce = force_.value && now - force_.time >= age_;
+    if (expireUsage) barrels_ = 0;
+    if (expireForce) force_ = {};
+    if (near() && (expireUsage || expireForce)) point(out);
     return true;
   }
 
-  // One queued report consumed per matrix frame; stale entries are dropped.
-  int32_t consumePressure()
+  void append(PenUpdate &out, Phase phase) const
   {
-    while (pressureCount_) {
-      const size_t at = pressureHead_;
-      pressureHead_ = (pressureHead_ + 1) % kPressureQueue;
-      --pressureCount_;
-      if (now_ - pressureTimes_[at] < maxAgeMs_) {
-        pressure_ = pressureQueue_[at];
-        pressureTime_ = pressureTimes_[at];
-        break;
-      }
-    }
-    return pressure_;
+    if (out.count >= sizeof out.changes / sizeof out.changes[0]) return;
+    PenChange &change = out.changes[out.count++];
+    change.phase = phase;
+    change.tool = tool_;
+    packPenReport(sample_, rotation_, change.report, sizeof change.report);
   }
 
-  PenAxes current()
+  void point(PenUpdate &out)
   {
-    PenAxes a;
+    PenAxes &a = sample_.axes;
     a.flags = kInRange;
-    if (!haveButtons_) barrels_ = 0;
-    if (barrels_ & kBarrelLower) a.flags |= kBarrel;      // first (lower) barrel
-    a.buttons = (barrels_ & kBarrelUpper) ? 1 : 0;        // second (upper): Button usage 2
-    if (pressure_ && now_ - pressureTime_ >= maxAgeMs_) pressure_ = 0;   // the freshness cap
-    a.pressure = pressure_;
-    if (a.pressure > 0) a.flags |= kTip;
-    return a;
+    if (tool_ == Tool::rubber) a.flags |= kInvert;
+    if (barrels_ & kBarrelLower) a.flags |= kBarrel;
+    a.buttons = (barrels_ & kBarrelUpper) != 0;
+    a.pressure = force_.value;
+    if (a.pressure) a.flags |= tool_ == Tool::rubber ? kEraser : kTip;
+    append(out, a.pressure ? (down_ ? Phase::drag : Phase::down) : (down_ ? Phase::up : Phase::hover));
+    down_ = a.pressure != 0;
   }
 
-  void emit(PenSample sample, PenUpdate &out) const
+  void finish(PenUpdate &out)
   {
-    out.hasReport = packPenReport(sample, rotation_, out.report, sizeof out.report);
+    head_ = count_ = 0;
+    force_ = {};
+    barrels_ = 0;
+    ended_ = true;
+    endTime_ = now_;
+    if (!near()) return;
+    if (down_) point(out);
+    sample_.axes = {};
+    append(out, Phase::depart);
+    tool_ = Tool::unknown;
   }
 
-  void emitFrame(PenUpdate &out)
-  {
-    if (!inRange_) {
-      inRange_ = true;
-      touchBlocked_ = true;
-      out.cancelTouches = true;
-    }
-    consumePressure();
-    emit({point_, current()}, out);
-  }
-
-  void endRange(PenUpdate &out)
-  {
-    if (inRange_) emit({point_, {}}, out);
-    inRange_ = havePoint_ = false;
-    pressure_ = 0;
-  }
-
-  const uint64_t maxAgeMs_;
-  const uint32_t rotation_;
-  uint64_t now_ = 0, pointTime_ = 0, buttonsTime_ = 0, lastPressureMs_ = 0;
-  int32_t pressureQueue_[kPressureQueue] = {};
-  uint64_t pressureTimes_[kPressureQueue] = {};
-  size_t pressureHead_ = 0, pressureCount_ = 0;
-  PanelPoint point_;
-  StylusFrameInfo scratch_;
-  int32_t pressure_ = 0;
-  uint64_t pressureTime_ = 0;
+  const PenBinding binding_;
+  const uint32_t age_, rotation_;
+  static constexpr unsigned kQueue = 10;
+  struct Force { uint64_t time; int32_t value; };
+  Force queue_[kQueue]{}, force_{};
+  unsigned head_ = 0, count_ = 0;
+  History lastForce_, lastUsage_;
+  FrameSequence transport_, planes_;
+  PenSample sample_;
+  Tool tool_ = Tool::unknown;
+  uint64_t now_ = 0, pointTime_ = 0, endTime_ = 0;
   uint8_t barrels_ = 0;
-  bool havePoint_ = false, haveButtons_ = false, haveLastPressure_ = false, inRange_ = false, touchBlocked_ = false;
+  bool started_ = false, closed_ = false, down_ = false, ended_ = false;
 };
 
 }  // namespace pianotouch::stylus

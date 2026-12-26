@@ -3,7 +3,7 @@
 // and touch handoff.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. stylus_hid_host.cpp -o /tmp/stylus_hid_host && /tmp/stylus_hid_host
 #include "PenFixture.h"
-#include "TouchNative.h"
+#include <initializer_list>
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -170,12 +170,7 @@ static void testRotation()
 {
   constexpr int32_t low = std::numeric_limits<int32_t>::min(), high = std::numeric_limits<int32_t>::max();
   constexpr PanelPoint inputs[]{{low, low}, {high, low}, {high, high}, {low, high}, {800, 500}};
-  constexpr PanelPoint expected[][5] = {
-    {{0, 0}, {3199, 0}, {3199, 2135}, {0, 2135}, {800, 500}},
-    {{3199, 0}, {3199, 2135}, {0, 2135}, {0, 0}, {2450, 534}},
-    {{3199, 2135}, {0, 2135}, {0, 0}, {3199, 0}, {2399, 1635}},
-    {{0, 2135}, {0, 0}, {3199, 0}, {3199, 2135}, {749, 1601}},
-  };
+  constexpr PanelPoint expected[]{{0, 0}, {3199, 0}, {3199, 2135}, {0, 2135}, {800, 500}};
   constexpr int32_t tilt[][2]{{-33, 60}, {-60, -33}, {33, -60}, {60, 33}};
   for (unsigned r = 0; r < 4; ++r) {
     for (unsigned i = 0; i < 5; ++i) {
@@ -183,7 +178,7 @@ static void testRotation()
       CHECK(packPenReport({inputs[i], {0x11, 0, high, -33, high}}, r * 90, packet.data(), packet.size()));
       PenSample out;
       CHECK(decodePenReport(packet.data(), packet.size(), out));
-      CHECK(samePoint(out.point, expected[r][i]));
+      CHECK(samePoint(out.point, expected[i]));
       CHECK(sameAxes(out.axes, {0x11, 0, 8191, tilt[r][0], tilt[r][1]}));
     }
   }
@@ -192,9 +187,9 @@ static void testRotation()
   CHECK(sameAxes(fallback.axes, {0x11, 0, 0, -60, 60}));
 }
 
-constexpr uint16_t kHandle = 0x3412;
+constexpr uint16_t kHandle = 0x3412, kUsageHandle = 0x7856;
 constexpr HogpReport pressureReport{kHandle, kPressureReportId, kInputReport},
-    buttonsReport{kHandle, kButtonsReportId, kInputReport};
+    buttonsReport{kUsageHandle, kButtonsReportId, kInputReport};
 constexpr size_t kPressureBytes = kAttHeaderBytes + kPressureReportBytes;
 constexpr size_t kButtonsBytes = kAttHeaderBytes + kButtonsReportBytes;
 
@@ -210,12 +205,12 @@ static std::vector<uint8_t> pressurePacket(int32_t force, uint8_t fill = 0)
 
 static std::vector<uint8_t> buttonsPacket(uint8_t usage)
 {
-  return {kAttNotification, uint8_t(kHandle), uint8_t(kHandle >> 8), kButtonsReportId, usage};
+  return {kAttNotification, uint8_t(kUsageHandle), uint8_t(kUsageHandle >> 8), kButtonsReportId, usage};
 }
 
 static void testBle()
 {
-  // The Focus Pen Report Map: report 5 is the pressure (LE16, 0..8191; the
+  // The reference reader model: report 5 is the pressure (LE16, 0..8191; the
   // other 12 bytes are reserved), report 2 the barrel usage byte.
   int32_t pressure = -1;
   uint8_t barrels = 0xff;
@@ -267,150 +262,214 @@ static void testBle()
 
 // --- NT36532E type-29 packets --------------------------------------------------------------
 
-static void expectPen(const PenUpdate &update, PanelPoint point, const PenAxes &axes, bool cancel = false)
+// Synthetic solver answers only. The model must never extract these from
+// raw distance, diagnostic pressure, a hand quarter or reserved BLE bytes.
+constexpr PenBinding owner{42, pressureReport, buttonsReport};
+
+static PenUpdate panel(PenFusion &m, uint64_t t, uint16_t number, Tool tool = Tool::nib,
+                       PanelPoint xy = {10, 12}, int tx = 0, int ty = 0)
 {
-  PenSample out;
-  CHECK(update.hasReport && update.cancelTouches == cancel);
-  CHECK(decodePenReport(update.report, sizeof update.report, out));
-  CHECK(samePoint(out.point, point) && sameAxes(out.axes, axes));
+  const auto f = stylusFrame(number);
+  const PenSolution solution{number, xy, tx, ty, tool, true};
+  return m.panelFrame(t, {owner.epoch, t}, f.data(), f.size(), &solution);
 }
 
-static void expectQuiet(const PenUpdate &update) { CHECK(!update.hasReport && !update.cancelTouches); }
-
-static void testHandoff()
+static PenUpdate force(PenFusion &m, uint64_t t, int v)
 {
-  const auto frame = stylusFrame();
-  const NativeContact fingers[]{{9, false, 20, 30, 20, 30}, {43, false, 35, 60, 35, 60}};
-  PenFusion model(40);
-  NativeRouter touch;
-  auto touchFrame = [&](unsigned n) {
-    NativeOut out{};
-    if (model.forwardTouches(n))
-      nativeUpdate(touch, fingers, n, 3200, 2136, 3200, 2136, out);
-    return out;
-  };
-  CHECK(touchFrame(2).count == 1 && touch.downs == 2);
-  // Proximity is the SPI half of the contract: the first valid type-29 frame
-  // starts the range (hover: tip up, pressure 0) and cancels the touches.
-  const auto entry = model.panelFrame(10, frame.data(), frame.size(), payloadBytes, {14, 95});
-  expectPen(entry, {14, 95}, {kInRange, 0, 0, 0, 0}, true);
-  NativeOut cancelled{};
-  if (entry.cancelTouches) nativeCancel(touch, cancelled);
-  CHECK(touch.cancels == 2 && nativeIdle(touch) && cancelled.count == 2 && nativeBalanced(touch));
-  for (const unsigned offset : {1, 7}) {
-    CHECK(cancelled.report[0][offset] == (kSlotValid | kSlotTip | kSlotInRange | kSlotUntouch));
-    CHECK(cancelled.report[1][offset] == kSlotValid);
+  const auto bytes = pressurePacket(v, 0xff);
+  return m.pressure(t, {owner.epoch, t}, bytes.data(), bytes.size());
+}
+
+static PenUpdate usage(PenFusion &m, uint64_t t, uint8_t v)
+{
+  const auto bytes = buttonsPacket(v);
+  return m.buttons(t, {owner.epoch, t}, bytes.data(), bytes.size());
+}
+
+static void phases(const PenUpdate &u, std::initializer_list<Phase> expected)
+{
+  CHECK(u.count == expected.size());
+  unsigned i = 0;
+  for (Phase phase : expected) {
+    CHECK(i < u.count && u.changes[i].phase == phase);
+    ++i;
   }
-  CHECK(touchFrame(2).count == 0);
-  // Report 5 joins the queue; the next matrix frame consumes it (tip down).
-  const auto force = pressurePacket(564);
-  expectQuiet(model.pressure(11, pressureReport, force.data(), force.size()));
-  expectPen(model.panelFrame(12, frame.data(), frame.size(), payloadBytes, {15, 96}), {15, 96},
-            {kTip | kInRange, 0, 564, 0, 0});
-  // Report 2 publishes immediately with the still-fresh pressure. The lower
-  // usage is the first barrel (the digitizer BarrelSwitch), the upper one rides
-  // the Button-page bit.
-  const auto barrelDown = buttonsPacket(kBarrelLowerUsage), barrelUp = buttonsPacket(kBarrelUpperUsage);
-  expectPen(model.buttons(13, buttonsReport, barrelDown.data(), barrelDown.size()), {15, 96},
-            {kTip | kBarrel | kInRange, 0, 564, 0, 0});
-  expectPen(model.buttons(14, buttonsReport, barrelUp.data(), barrelUp.size()), {15, 96},
-            {kTip | kInRange, 1, 564, 0, 0});
-  // Touches stay blocked while the pen is in range; the range ends when the
-  // coordinates go stale, and the release zeroes tip, barrels and pressure.
-  CHECK(touchFrame(2).count == 0 && touchFrame(0).count == 0 && touchFrame(2).count == 0);
-  expectPen(model.poll(55), {15, 96}, {});
-  CHECK(touchFrame(2).count == 0 && touchFrame(1).count == 0);
-  CHECK(touchFrame(0).count == 0 && touchFrame(1).count == 1 && touch.downs == 3);
-  CHECK(touchFrame(0).count == 1 && touch.ups == 1 && nativeIdle(touch));
-  // A second session re-cancels whatever touched in between.
-  expectPen(model.panelFrame(56, frame.data(), frame.size(), payloadBytes, {16, 97}), {16, 97},
-            {kInRange, 0, 0, 0, 0}, true);
-  // Barrels arriving out of range ride the next matrix frame instead.
-  PenFusion other(40);
-  const auto held = buttonsPacket(kBarrelLowerUsage);
-  expectQuiet(other.buttons(1, buttonsReport, held.data(), held.size()));
-  expectPen(other.panelFrame(2, frame.data(), frame.size(), payloadBytes, {5, 5}), {5, 5},
-            {kBarrel | kInRange, 0, 0, 0, 0}, true);
-  // The pressure queue is bounded: the oldest report is dropped, one consumed per frame.
-  PenFusion queue(100);
-  for (int32_t v = 1; v <= 11; ++v) {
-    const auto packet = pressurePacket(v);
-    expectQuiet(queue.pressure(uint64_t(v), pressureReport, packet.data(), packet.size()));
-  }
-  expectPen(queue.panelFrame(12, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 2, 0, 0}, true);
-  expectPen(queue.panelFrame(13, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 3, 0, 0});
-  const auto tooBig = pressurePacket(kPressureMax + 1);
-  expectQuiet(queue.pressure(14, pressureReport, tooBig.data(), tooBig.size()));
-  expectPen(queue.panelFrame(15, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 4, 0, 0});
+}
+
+static PenSample sample(const PenUpdate &u, unsigned i = 0)
+{
+  PenSample result{};
+  CHECK(i < u.count && decodePenReport(u.changes[i].report, kPenReportBytes, result));
+  return result;
+}
+
+static void testLostOutput()
+{
+  PenFusion m(owner, 20);
+  phases(force(m, 1, 564), {});
+  const auto first = panel(m, 2, 7);
+  phases(first, {Phase::arrive, Phase::down});
+  CHECK(sameAxes(sample(first, 1).axes, {kInRange | kTip, 0, 564, 0, 0}));
+  phases(panel(m, 3, 7), {});
+  // Teardown cannot be rejected by timestamp order.
+  const auto end = m.disconnect();
+  phases(end, {Phase::up, Phase::depart});
+  CHECK(samePoint(sample(end).point, {10, 12}) && sameAxes(sample(end).axes, {kInRange}));
+  CHECK(sameAxes(sample(end, 1).axes, {}));
+  phases(m.disconnect(), {});
+  phases(force(m, 4, 322), {});
+  phases(panel(m, 5, 8), {});
+
+  PenFusion fresh(owner, 20);
+  auto f = stylusFrame();
+  std::fill_n(f.data() + 1, 6, 0xfd);
+  PenSolution answer{7, {10, 12}, 0, 0, Tool::nib, true};
+  phases(fresh.panelFrame(4, {42, 4}, f.data(), f.size(), &answer), {});
+  phases(panel(fresh, 5, 7), {Phase::arrive, Phase::hover});
+  phases(fresh.panelFrame(6, {42, 6}, f.data(), f.size(), &answer), {Phase::depart});
+}
+
+static void testOrigin()
+{
+  PenFusion m(owner, 20);
+  auto f = stylusFrame(10);
+  PenSolution answer{10, {0, 0}, -20, 22, Tool::nib, true};
+  phases(m.panelFrame(1, {41, 1}, f.data(), f.size(), &answer), {});
+  phases(m.panelFrame(2, {42, 2}, nullptr, f.size(), &answer), {});
+  phases(m.panelFrame(3, {42, 3}, f.data(), f.size() - 1, &answer), {});
+  phases(m.panelFrame(4, {42, 4}, f.data(), f.size(), nullptr), {});
+  answer.frameNo = 10;
+  f = stylusFrame(11);
+  phases(m.panelFrame(5, {42, 5}, f.data(), f.size(), &answer), {});
+  phases(panel(m, 6, 12, Tool::unknown), {});
+  phases(panel(m, 7, 13, Tool::nib, {-1, 0}), {});
+  phases(panel(m, 8, 14, Tool::nib, {3199, 2136}), {});
+  phases(panel(m, 9, 15, Tool::nib, {10, 12}, 61), {});
+
+  auto bytes = pressurePacket(700);
+  phases(m.pressure(10, {41, 10}, bytes.data(), bytes.size()), {});
+  phases(m.pressure(11, {42, 12}, bytes.data(), bytes.size()), {});
+  phases(m.pressure(12, {42, 12}, bytes.data(), bytes.size() - 1), {});
+  bytes[1] ^= 1;
+  phases(m.pressure(13, {42, 13}, bytes.data(), bytes.size()), {});
+  bytes[1] ^= 1;
+  phases(m.pressure(30, {42, 10}, bytes.data(), bytes.size()), {});
+  const auto start = panel(m, 31, 16);
+  phases(start, {Phase::arrive, Phase::hover});
+  CHECK(sameAxes(sample(start, 1).axes, {kInRange}));
+  phases(m.pressure(32, {42, 30}, bytes.data(), bytes.size()), {});
+  phases(m.pressure(33, {42, 30}, bytes.data(), bytes.size()), {});
+  bytes[4] = 0;
+  phases(m.pressure(34, {42, 29}, bytes.data(), bytes.size()), {});
+  phases(panel(m, 35, 15), {});
+  auto down = panel(m, 36, 17);
+  phases(down, {Phase::down});
+  CHECK(sample(down).axes.pressure == 700);
+  phases(force(m, 37, 0), {});
+  phases(panel(m, 38, 18), {Phase::up});
+  phases(force(m, 39, 8191), {});
+  phases(panel(m, 40, 19), {Phase::down});
+  f = stylusFrame(20);
+  answer.frameNo = 20;
+  answer.inRange = false;
+  phases(m.panelFrame(41, {42, 41}, f.data(), f.size(), &answer), {Phase::up, Phase::depart});
+  phases(panel(m, 42, 21), {Phase::arrive, Phase::hover});
 }
 
 static void testExpiry()
 {
-  const auto frame = stylusFrame();
-  const auto panel = [&](PenFusion &m, uint64_t now) {
-    return m.panelFrame(now, frame.data(), frame.size(), payloadBytes, {0, 0});
-  };
-  const auto force = [&](PenFusion &m, uint64_t now, int32_t v) {
-    const auto packet = pressurePacket(v);
-    return m.pressure(now, pressureReport, packet.data(), packet.size());
-  };
-  constexpr PanelPoint rotated{3199, 0};
-  constexpr PenAxes tipDown{kTip | kInRange, 0, 564, 0, 0};
-  constexpr PenAxes hover{kInRange, 0, 0, 0, 0};
-  // The BLE sample arrives first and starts nothing until a matrix frame consumes it.
-  PenFusion model(20, 90);
-  expectQuiet(force(model, 7, 564));
-  expectPen(panel(model, 8), rotated, tipDown, true);
-  expectPen(panel(model, 26), rotated, tipDown);   // the pressure's own receipt time keeps it fresh
-  expectQuiet(force(model, 25, 564));   // older than the last call: ignored
-  {
-    const auto malformed = pressurePacket(564);
-    expectQuiet(model.pressure(26, pressureReport, malformed.data(), malformed.size() - 1));
-  }
-  expectPen(model.poll(27), rotated, hover);   // the force's freshness cap releases the tip
-  expectPen(panel(model, 28), rotated, hover);
-  // Still in range: every touch snapshot stays blocked.
-  CHECK(!model.forwardTouches(1) && !model.forwardTouches(0) && !model.forwardTouches(1));
-  // Point staleness ends the range even while BLE keeps arriving.
-  expectQuiet(force(model, 29, 564));
-  expectPen(panel(model, 30), rotated, tipDown);
-  expectPen(model.poll(50), rotated, {});   // 30 + 20: the coordinates expire
-  CHECK(!model.forwardTouches(1) && !model.forwardTouches(0) && model.forwardTouches(1));
-  expectPen(panel(model, 51), rotated, hover, true);   // re-entry on the next valid frame
-  // A late packet pairs with the next frame only, and a truncated frame is skipped.
-  {
-    const auto late = pressurePacket(564);
-    expectQuiet(model.pressure(52, pressureReport, late.data(), late.size()));
-  }
-  {
-    const std::vector<uint8_t> truncated(frame.data(), frame.data() + ptrdiff_t(frame.size() - 1));
-    expectQuiet(model.panelFrame(53, truncated.data(), truncated.size(), payloadBytes - 1, {9, 9}));
-  }
-  expectPen(panel(model, 54), rotated, tipDown);
-  // Disconnect releases and clears everything; a later valid frame re-enters.
-  expectPen(model.disconnect(60), rotated, {});
-  expectQuiet(model.disconnect(61));
-  expectQuiet(model.poll(70));
-  expectPen(panel(model, 90), rotated, hover, true);
-  {
-    const auto stale = pressurePacket(564);
-    expectQuiet(model.pressure(91, pressureReport, stale.data(), stale.size()));
-  }
-  expectPen(panel(model, 92), rotated, tipDown);
+  PenFusion m(owner, 20);
+  phases(usage(m, 6, kBarrelUpperUsage), {});
+  phases(force(m, 7, 564), {});
+  auto start = panel(m, 8, 1);
+  phases(start, {Phase::arrive, Phase::down});
+  CHECK(sameAxes(sample(start, 1).axes, {kTip | kInRange, 1, 564}));
+  phases(panel(m, 25, 2), {Phase::drag});
+  auto clear = m.poll(26);
+  phases(clear, {Phase::drag});
+  CHECK(sameAxes(sample(clear).axes, {kTip | kInRange, 0, 564}));
+  phases(m.poll(27), {Phase::up});
+  phases(usage(m, 28, kBarrelLowerUsage), {Phase::hover});
+  phases(force(m, 29, 800), {});
+  phases(panel(m, 30, 3), {Phase::down});
+  phases(force(m, 48, 999), {Phase::drag});  // button timed out
+  const auto restart = panel(m, 50, 4);
+  phases(restart, {Phase::up, Phase::depart, Phase::arrive, Phase::hover});
+  CHECK(!sample(restart, 3).axes.pressure);
+  phases(m.poll(70), {Phase::depart});
+  phases(m.poll(71), {});
 
-  // Elapsed arithmetic must work through the largest monotonic timestamp.
-  PenFusion edge(1);
+  PenFusion edge(owner, 10);
   constexpr uint64_t last = std::numeric_limits<uint64_t>::max();
-  expectPen(panel(edge, last - 1), {}, hover, true);
-  {
-    const auto packet = pressurePacket(564);
-    expectQuiet(edge.pressure(last - 1, pressureReport, packet.data(), packet.size()));
+  phases(force(edge, last - 4, 123), {});
+  phases(panel(edge, last - 2, 65535), {Phase::arrive, Phase::down});
+  phases(panel(edge, 0, 0), {Phase::drag});
+  phases(panel(edge, 1, 65535), {});
+  phases(edge.poll(last), {});
+  phases(edge.poll(4), {});
+  phases(edge.poll(5), {Phase::up});
+  phases(edge.poll(10), {Phase::depart});
+  phases(edge.disconnect(), {});
+
+  // A delayed matrix cannot consume a later force. Expiring a barrel
+  // during a tool switch exercises the largest possible output batch.
+  PenFusion delayed(owner, 20);
+  phases(usage(delayed, 1, kBarrelLowerUsage), {});
+  phases(force(delayed, 3, 111), {});
+  auto f = stylusFrame(1);
+  const PenSolution answer{1, {0, 0}, 0, 0, Tool::nib, true};
+  phases(delayed.panelFrame(4, {42, 2}, f.data(), f.size(), &answer), {Phase::arrive, Phase::hover});
+  phases(panel(delayed, 5, 2), {Phase::down});
+  phases(panel(delayed, 21, 3, Tool::rubber), {Phase::drag, Phase::up, Phase::depart, Phase::arrive, Phase::hover});
+  const auto late = pressurePacket(99);
+  phases(delayed.pressure(22, {42, 20}, late.data(), late.size()), {});
+  phases(panel(delayed, 23, 4, Tool::rubber), {Phase::hover});
+  phases(delayed.poll(43), {Phase::depart});
+
+  PenFusion queue(owner, 100);
+  for (int i = 1; i <= 11; ++i) phases(force(queue, i, i), {});
+  CHECK(sample(panel(queue, 12, 1), 1).axes.pressure == 2);
+  phases(panel(queue, 13, 1), {});
+  phases(force(queue, 14, 8192), {});
+  CHECK(sample(panel(queue, 15, 2)).axes.pressure == 3);
+  CHECK(sample(panel(queue, 16, 3)).axes.pressure == 4);
+}
+
+static void testTools()
+{
+  PenFusion m(owner, 100, 90);
+  phases(panel(m, 1, 1), {Phase::arrive, Phase::hover});
+  Tool current = Tool::nib;
+  for (unsigned i = 0; i < 20; ++i) {
+    const uint64_t t = 2 + 6 * i;
+    const uint16_t n = uint16_t(2 + 2 * i);
+    const Tool next = current == Tool::nib ? Tool::rubber : Tool::nib;
+    phases(force(m, t, 345), {});
+    const auto down = panel(m, t + 1, n, current, {400, 1800}, -25, 47);
+    phases(down, {Phase::down});
+    const auto contact = sample(down);
+    CHECK(samePoint(contact.point, {400, 1800}));
+    CHECK(contact.axes.tiltX == -47 && contact.axes.tiltY == -25 && contact.axes.pressure == 345);
+    CHECK(contact.axes.flags == (kInRange | (current == Tool::nib ? kTip : kEraser | kInvert)));
+    const auto lower = usage(m, t + 2, kBarrelLowerUsage);
+    phases(lower, {Phase::drag});
+    CHECK((sample(lower).axes.flags & kBarrel) && !sample(lower).axes.buttons);
+    const auto upper = usage(m, t + 3, kBarrelUpperUsage);
+    phases(upper, {Phase::drag});
+    CHECK(!(sample(upper).axes.flags & kBarrel) && sample(upper).axes.buttons);
+    phases(usage(m, t + 3, kBarrelUpperUsage), {});
+    phases(force(m, t + 4, 777), {});
+    const auto change = panel(m, t + 5, n + 1, next, {900, 800}, 25, -47);
+    phases(change, {Phase::up, Phase::depart, Phase::arrive, Phase::hover});
+    CHECK(change.changes[0].tool == current && change.changes[1].tool == current);
+    CHECK(change.changes[2].tool == next && change.changes[3].tool == next);
+    CHECK(!sample(change).axes.pressure && !sample(change).axes.buttons && samePoint(sample(change).point, {400, 1800}));
+    CHECK(sameAxes(sample(change, 1).axes, {}));
+    const auto hover = sample(change, 3);
+    CHECK(!hover.axes.pressure && !hover.axes.buttons && hover.axes.tiltX == 47 && hover.axes.tiltY == 25);
+    current = next;
   }
-  expectPen(edge.poll(last), {}, {});
-  expectQuiet(edge.poll(0));
+  phases(m.disconnect(), {Phase::depart});
 }
 
 static void testStylusFrame()
@@ -478,10 +537,12 @@ static void testReportOwnership()
 {
   // The reference and packet agree with each other, but identify the wrong field.
   auto force = pressurePacket(564);
+  writeLe(force.data() + 1, kUsageHandle, 2);
   force[3] = kButtonsReportId;
   int32_t value = -1;
   CHECK(!decodePressureNotification(buttonsReport, force.data(), force.size(), value) && value == -1);
   auto button = buttonsPacket(kBarrelUpperUsage);
+  writeLe(button.data() + 1, kHandle, 2);
   button[3] = kPressureReportId;
   uint8_t bits = 0xff;
   CHECK(!decodeButtonsNotification(pressureReport, button.data(), button.size(), bits) && bits == 0xff);
@@ -495,7 +556,9 @@ int main()
   testBle();
   testReportOwnership();
   testStylusFrame();
-  testHandoff();
+  testLostOutput();
+  testOrigin();
+  testTools();
   testExpiry();
   std::printf("stylus_hid_host: %u passed, %u failed\n", checks - failures, failures);
   return failures ? 1 : 0;
