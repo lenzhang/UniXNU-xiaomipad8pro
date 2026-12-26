@@ -188,6 +188,38 @@ class CExecutor(unittest.TestCase):
                 self.close(outs[1], [2*a[i] - a[i + depth*2]
                                      for b in range(batch) for i in range(b*4*depth, b*4*depth + depth*2)])
 
+    def test_reshape_depth_and_batch(self):
+        net = Net(2, 3, 4)
+        net.add("s", unit("Reshape", "x", {"ReshapedBatch": 2, "ReshapedDepth": 3, "ReshapedChannel": 2,
+                                           "ReshapedHeight": 2, "ReshapedWidth": 1}), out=True)
+        net.add("r", unit("Reduction", "s", {"Type": "Sum", "Dimension": ["Channel"]}), out=True)
+        net.add("b", unit("ScaledElementWise", ["s", "r"], {"Type": "Add"}), out=True)
+        net.add("v", unit("InputView", "b", {"Dimension": "Channel", "Offset": 1, "Size": 1}), out=True)
+        net.add("t", unit("Transpose", "s", {"TransposeDimensions": [
+            {"TransposeDestinationDimension": "Height", "TransposeSourceDimension": "Channel", "DebugName": "h"},
+            {"TransposeDestinationDimension": "Channel", "TransposeSourceDimension": "Height", "Comment": "c"}]}), out=True)
+        x = list(range(24))
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        sums = [x[i] + x[i+6] for i in range(24) if i % 12 < 6]
+        added = [v + sums[i//12 * 6 + i%6] for i, v in enumerate(x)]
+        self.assertEqual(outs, [x, sums, added, added[6:12] + added[18:],
+                                [x[b*12 + c*6 + d*2 + h] for b in range(2) for h in range(2)
+                                 for d in range(3) for c in range(2)]])
+
+    def test_wide_shape_overflow(self):
+        for attrs in (dict(BatchSize=1 << 48), dict(InputDepth=-1), dict(InputDepth=0),
+                      dict(BatchSize=16384, InputDepth=16384),
+                      dict.fromkeys(("BatchSize", "InputChannels", "InputDepth", "InputHeight", "InputWidth"), 16384)):
+            net = Net(1, 2, 2)
+            net.net["x"].update(attrs)
+            net.add("r", unit("Neuron", "x", {"Type": "ReLU"}), out=True)
+            self.refused(net, "input 0 description")
+        net = Net(1, 2, 2)
+        net.add("r", unit("Reshape", "x", dict.fromkeys(
+            ("ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"), 16384)), out=True)
+        self.refused(net, "Reshape params")
+
     def test_conv_stride_pad_bias(self):
         cin, h, w, cout = 2, 5, 6, 3
         x = [f16(((i * 37) % 23 - 11) / 8) for i in range(cin * h * w)]

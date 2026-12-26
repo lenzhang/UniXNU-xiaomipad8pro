@@ -18,7 +18,8 @@ typedef struct {
     int kind, sub;           // kind -1: graph input, -2: graph constant
     char *name;
     int in[kMaxInputs], n_in; // value indices (inputs, then constants, then units)
-    int c, h, w;             // output shape
+    int c, h, w;             // physical output shape after lowering
+    int batch, depth;        // logical B,C,D,H,W before lowering
     int last_use;            // last unit index reading this value (-1: never)
     int is_output;
     float *data;             // constants: the values (owned)
@@ -38,6 +39,8 @@ typedef struct {
 
 struct AGGraph {
     int n_in, n_const, n_units, n_out;
+    Unit *source;            // owns names, kernels and weights borrowed by the lowered units
+    int n_source;
     Unit *v;                 // n_in inputs, n_const constants, n_units units
     int *out_value;          // value index per output
     char **out_name;

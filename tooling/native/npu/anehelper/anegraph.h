@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // CPU execution of a neural-engine compiler input graph (net.plist + weights) for the tablet-side helper.
 // Semantics follow tooling/native/npu/anegraph/graph.py, which is checked against the system runtime on a Mac
-// (subject-lifting encoder and scene classifier graphs; unit kinds outside those two are refused at load).
+// and synthetic layer fixtures (see anegraph/tests).
 #ifndef PIANO_ANEGRAPH_H
 #define PIANO_ANEGRAPH_H
 #include <stddef.h>
@@ -11,10 +11,11 @@ typedef struct AGGraph AGGraph;
 
 typedef struct {
     const char *name;   // input name, or the output's name ("x@output"); owned by the graph
-    int c, h, w;
+    int c, h, w;        // physical planes, height, width. c = batch * logical channels * depth
     long long row_stride, plane_stride;   // bytes, as the graph states them for the surface layout; 0 = not stated
     int elem_bytes;     // 2: float16 elements; 1: 8-bit unsigned (an input fed from a pixel buffer)
     int interleave;     // channels stored side by side in a row (1: one plane per channel)
+    int batch, depth;   // packed float buffers in [batch, channel, depth, height, width] order
 } AGPort;
 
 // Load DIR/net.plist and map the weight files it names: the file of that base name in DIR, else the absolute path

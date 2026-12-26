@@ -180,6 +180,18 @@ static int window(CFDictionaryRef p, Unit *x, const Unit *a, long long kh, long 
     return 0;
 }
 
+static int shape_ok(long long b, long long c, long long d, long long h, long long w)
+{
+    // Four dimensions fit in int64, five need a division before multiplication.
+    return b > 0 && b <= kMaxDim && c > 0 && c <= kMaxDim && d > 0 && d <= kMaxDim &&
+           h > 0 && h <= kMaxDim && w > 0 && w <= kMaxDim && b * c * d * h <= kMaxElems / w;
+}
+
+static int elements(const Unit *x)
+{
+    return x->batch * x->c * x->depth * x->h * x->w;
+}
+
 // Compiler annotations can occur on the unit, its parameters and axis records.
 // Read the fields used by each operation, independently of dictionary size.
 static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t n)
@@ -194,6 +206,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
     char *type = cfstr(dget(u, "Type"));
     char *sub = p ? cfstr(dget(p, "Type")) : NULL;
     int rc = 0;
+    x->batch = a->batch; x->depth = a->depth;
     x->scale_s = 1.f; x->bias_s = 0.f;
     if (type && !strcmp(type, "Conv") && nb == 1) {
         long long cout = 0, kh = 0, kw = 0, ki = 0, ko = 0, groups = 1;
@@ -220,8 +233,14 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
                 else {
                     x->kernel = calloc((size_t)channels * x->kh * x->kw, sizeof(float));
                     if (!x->kernel) rc = fail(err, n, "out of memory");
-                    else for (long long i = 0; i < channels; i++) for (int r = 0; r < kh; r++) for (int s = 0; s < kw; s++)
-                        x->kernel[((long long)r * dy * x->kw + (long long)s * dx) * channels + i] = k[(i * kh + r) * kw + s];
+                    else {
+                        const int split = groups > 1 && (a->c != groups || cout != groups);
+                        const long long block = split ? channels / groups : channels;
+                        for (long long i = 0; i < channels; i++) for (int r = 0; r < kh; r++) for (int s = 0; s < kw; s++) {
+                            const long long tap = (i / block * x->kh + r * dy) * x->kw + s * dx;
+                            x->kernel[tap * block + i % block] = k[(i * kh + r) * kw + s];
+                        }
+                    }
                     free(k);
                 }
             }
@@ -253,6 +272,10 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         x->kind = kElt; x->sub = !strcmp(sub, "Add") ? kAdd : !strcmp(sub, "Mult") ? kMul : !strcmp(sub, "Max") ? kMax : kMin;
         if (dget(p, "Scale") && half_bits(p, "Scale", &x->scale_s)) rc = fail(err, n, "scalar");      // y = (a op b) * scale
         // every dimension equal, or 1 on one side
+        if ((a->batch != b->batch && a->batch != 1 && b->batch != 1) ||
+            (a->depth != b->depth && a->depth != 1 && b->depth != 1)) rc = fail(err, n, "elementwise shapes");
+        x->batch = a->batch > b->batch ? a->batch : b->batch;
+        x->depth = a->depth > b->depth ? a->depth : b->depth;
         if ((a->c != b->c && a->c != 1 && b->c != 1) || (a->h != b->h && a->h != 1 && b->h != 1) || (a->w != b->w && a->w != 1 && b->w != 1))
             rc = fail(err, n, "elementwise shapes");
         x->c = a->c > b->c ? a->c : b->c; x->h = a->h > b->h ? a->h : b->h; x->w = a->w > b->w ? a->w : b->w;
@@ -290,7 +313,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         if (x->axis < 0) rc = fail(err, n, "Concat params");
         for (int i = 0; !rc && i < nb; i++) {
             const Unit *t = &g->v[x->in[i]];
-            if ((x->axis != 0 && t->c != a->c) || (x->axis != 1 && t->h != a->h) || (x->axis != 2 && t->w != a->w)) rc = fail(err, n, "Concat shapes");
+            if (a->batch != t->batch || a->depth != t->depth || (x->axis != 0 && t->c != a->c) || (x->axis != 1 && t->h != a->h) || (x->axis != 2 && t->w != a->w)) rc = fail(err, n, "Concat shapes");
             total += x->axis == 0 ? t->c : x->axis == 1 ? t->h : t->w;
         }
         x->c = a->c; x->h = a->h; x->w = a->w;
@@ -321,7 +344,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         long long oc = a->c;
         x->kind = kMatMul;
         dint(u, "OutputChannels", &oc);
-        if (a->w != b->c || a->h != b->h || oc != a->c) rc = fail(err, n, "MatrixMultiplication shapes");
+        if (a->batch != b->batch || a->depth != b->depth || a->w != b->c || a->h != b->h || oc != a->c) rc = fail(err, n, "MatrixMultiplication shapes");
         x->c = a->c; x->h = a->h; x->w = b->w;
     } else if (type && !strcmp(type, "Softmax") && nb == 1) {
         x->kind = kSoftmax; x->axis = axis_of(dget(p, "Dimension"));
@@ -347,9 +370,9 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         long long c = 0, h = 0, w = 0, bt = 0, dp = 0;
         x->kind = kReshape;
         if (!dint(p, "ReshapedChannel", &c) || !dint(p, "ReshapedHeight", &h) || !dint(p, "ReshapedWidth", &w) || !dint(p, "ReshapedBatch", &bt) ||
-            !dint(p, "ReshapedDepth", &dp) || bt != 1 || dp != 1 || c < 1 || h < 1 || w < 1 || c > kMaxDim || h > kMaxDim || w > kMaxDim ||
-            c * h * w != (long long)a->c * a->h * a->w) rc = fail(err, n, "Reshape params");
-        x->c = (int)c; x->h = (int)h; x->w = (int)w;
+            !dint(p, "ReshapedDepth", &dp) || !shape_ok(bt, c, dp, h, w) ||
+            bt * c * dp * h * w != elements(a)) rc = fail(err, n, "Reshape params");
+        x->batch = (int)bt; x->depth = (int)dp; x->c = (int)c; x->h = (int)h; x->w = (int)w;
     } else if (type && !strcmp(type, "Transpose") && nb == 1) {
         CFTypeRef dims = dget(p, "TransposeDimensions");
         const int shape[3] = {a->c, a->h, a->w};
@@ -370,7 +393,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
         rc = fail(err, n, "unit kind %s/%s", type ? type : "?", sub ? sub : "-");
     }
     free(type); free(sub);
-    if (!rc && (x->c < 1 || x->h < 1 || x->w < 1 || x->c > kMaxDim || x->h > kMaxDim || x->w > kMaxDim || (long long)x->c * x->h * x->w > kMaxElems))
+    if (!rc && !shape_ok(x->batch, x->c, x->depth, x->h, x->w))
         rc = fail(err, n, "tensor size");
     return rc;
 }
@@ -378,7 +401,7 @@ static int build_unit(AGGraph *g, int idx, CFDictionaryRef u, char *err, size_t 
 static int build_constant(AGGraph *g, Unit *x, CFDictionaryRef d, char *err, size_t n)
 {
     long long c = 0, h = 0, w = 0, il = 1, off = -1, index = -1, row = 0, plane = 0;
-    x->kind = -2; x->last_use = -1;
+    x->kind = -2; x->last_use = -1; x->batch = x->depth = 1;
     if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID() || !dint(d, "ConstantChannels", &c) || !dint(d, "ConstantHeight", &h) ||
         !dint(d, "ConstantWidth", &w) || !dint(d, "ConstantByteOffset", &off) || !dint(d, "ConstantIndex", &index) ||
         (dint(d, "ConstantInterleave", &il) && il != 1) || c < 1 || h < 1 || w < 1 || c > kMaxDim || h > kMaxDim || w > kMaxDim ||
@@ -407,13 +430,14 @@ static int build_constant(AGGraph *g, Unit *x, CFDictionaryRef d, char *err, siz
 void ag_free(AGGraph *g)
 {
     if (!g) return;
-    const int total = g->n_in + g->n_const + g->n_units;
-    for (int i = 0; g->v && i < total; i++) {
-        free(g->v[i].name); free(g->v[i].kernel); free(g->v[i].scale); free(g->v[i].bias); free(g->v[i].data);
+    Unit *source = g->source ? g->source : g->v;
+    const int total = g->source ? g->n_source : g->n_in + g->n_const + g->n_units;
+    for (int i = 0; source && i < total; i++) {
+        free(source[i].name); free(source[i].kernel); free(source[i].scale); free(source[i].bias); free(source[i].data);
     }
     for (int i = 0; g->out_name && i < g->n_out; i++) free(g->out_name[i]);
     for (int i = 0; i < g->n_wf; i++) if (g->wf[i].base) munmap(g->wf[i].base, g->wf[i].size);
-    free(g->v); free(g->out_value); free(g->out_name); free(g->out_row); free(g->out_plane); free(g->in_row); free(g->in_plane); free(g->in_bytes); free(g->in_interleave); free(g);
+    free(g->source); free(g->v); free(g->out_value); free(g->out_name); free(g->out_row); free(g->out_plane); free(g->in_row); free(g->in_plane); free(g->in_bytes); free(g->in_interleave); free(g);
 }
 
 // The file of that base name next to the graph; else the absolute path the graph names (a model's own weight file,
@@ -429,6 +453,25 @@ static int default_open_weights(const char *dir, const char *named)
     fd = open(named, O_RDONLY);
     if (fd >= 0 && (fstat(fd, &st) || !(st.st_mode & S_IROTH))) { close(fd); fd = -1; }
     return fd;
+}
+
+#include "anegraph_lower.h"
+
+// The transport addresses consecutive planes using one pitch. A raw tensor
+// can still be executed offline if the declared surface has gaps between
+// batches or a different depth layout. Do not export a misleading pitch.
+static void surface_layout(CFDictionaryRef d, const Unit *x, int input, int il, long long *row, long long *plane)
+{
+    long long r = 0, p = 0, bs = 0, ds = 0;
+    const int planes = x->batch * x->c * x->depth / il;
+    if (!dint(d, input ? "InputRowStride" : "OutputRowStride", &r) ||
+        !dint(d, input ? "InputPlaneStride" : "OutputPlaneStride", &p) ||
+        r < 1 || r > LLONG_MAX / x->h || p < r * x->h || p > LLONG_MAX / planes) return;
+    if (x->depth > 1 && (il > 1 || !optional_int(d, input ? "InputDepthStride" : "OutputDepthStride", &ds) ||
+                         (ds && ds != p))) return;
+    if (x->batch > 1 && (!optional_int(d, input ? "InputBatchStride" : "OutputBatchStride", &bs) ||
+                         (bs && bs != p * (planes / x->batch)))) return;
+    *row = r; *plane = p;
 }
 
 AGGraph *ag_load(const char *dir, char *err, size_t n) { return ag_load_with(dir, NULL, NULL, err, n); }
@@ -494,18 +537,19 @@ AGGraph *ag_load_with(const char *dir, AGOpenWeights open_weights, void *ctx, ch
         x->kind = -1; x->last_use = -1;
         x->name = cfstr(CFArrayGetValueAtIndex(ins, i));
         CFDictionaryRef d = x->name ? dget(net, x->name) : NULL;
-        long long c = 0, h = 0, w = 0, b = 1, il = 1;
+        long long c = 0, h = 0, w = 0, b = 1, dp = 1, il = 1;
         if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID() || !dint(d, "InputChannels", &c) || !dint(d, "InputHeight", &h) || !dint(d, "InputWidth", &w) ||
-            c < 1 || h < 1 || w < 1 || c > kMaxDim || h > kMaxDim || w > kMaxDim || c * h * w > kMaxElems) rc = fail(err, n, "input %d description", i);
+            !optional_int(d, "BatchSize", &b) || !optional_int(d, "InputDepth", &dp) ||
+            !shape_ok(b, c, dp, h, w)) rc = fail(err, n, "input %d description", i);
         else {
             // Float16 planes, or 8-bit pixels with the channels side by side (a pixel buffer); [C, H, W] either way.
             const int f16 = dstr_is(d, "InputType", "Float16"), u8 = dstr_is(d, "InputType", "UInt8");
-            dint(d, "BatchSize", &b); dint(d, "InputInterleave", &il);
-            if (b != 1 || !((f16 && il == 1) || (u8 && (il == 1 || il == c)))) rc = fail(err, n, "input %d batch/interleave/type", i);
+            x->batch = (int)b; x->depth = (int)dp;
+            if (!optional_int(d, "InputInterleave", &il) || !((f16 && il == 1) || (u8 && (il == 1 || il == c)))) rc = fail(err, n, "input %d batch/interleave/type", i);
             g->in_bytes[i] = u8 ? 1 : 2; g->in_interleave[i] = (int)il;
         }
         x->c = (int)c; x->h = (int)h; x->w = (int)w;
-        if (!rc) { dint(d, "InputRowStride", &g->in_row[i]); dint(d, "InputPlaneStride", &g->in_plane[i]); }
+        if (!rc) surface_layout(d, x, 1, (int)il, &g->in_row[i], &g->in_plane[i]);
     }
     for (int i = 0; !rc && i < g->n_const; i++) {
         Unit *x = &g->v[g->n_in + i];
@@ -524,7 +568,6 @@ AGGraph *ag_load_with(const char *dir, AGOpenWeights open_weights, void *ctx, ch
         char sub[200] = "";
         if (!u || CFGetTypeID(u) != CFDictionaryGetTypeID()) rc = fail(err, n, "unit %d has no description", i);
         else if (build_unit(g, idx, u, sub, sizeof sub)) rc = fail(err, n, "unit %s: %s", x->name, sub);
-        else for (int k = 0; k < x->n_in; k++) g->v[x->in[k]].last_use = idx;
     }
     for (int i = 0; !rc && i < g->n_out; i++) {
         g->out_name[i] = cfstr(CFArrayGetValueAtIndex(outs, i));
@@ -532,11 +575,13 @@ AGGraph *ag_load_with(const char *dir, AGOpenWeights open_weights, void *ctx, ch
         char *b = d && CFGetTypeID(d) == CFDictionaryGetTypeID() ? cfstr(dget(d, "Bottom")) : NULL;
         g->out_value[i] = b ? find_value(g, first + g->n_units, b) : -1;
         free(b);
+        long long il = 1;
         if (g->out_value[i] < 0) rc = fail(err, n, "output %d source", i);
-        else if ((dget(d, "OutputType") && !dstr_is(d, "OutputType", "Float16")) || (dint(d, "OutputInterleave", &g->out_row[i]) && g->out_row[i] != 1))
+        else if ((dget(d, "OutputType") && !dstr_is(d, "OutputType", "Float16")) || !optional_int(d, "OutputInterleave", &il) || il != 1)
             rc = fail(err, n, "output %d type/interleave", i);
-        else { g->v[g->out_value[i]].is_output = 1; g->out_row[i] = 0; dint(d, "OutputRowStride", &g->out_row[i]); dint(d, "OutputPlaneStride", &g->out_plane[i]); }
+        else surface_layout(d, &g->v[g->out_value[i]], 0, 1, &g->out_row[i], &g->out_plane[i]);
     }
+    if (!rc) rc = lower_graph(g, err, n);
     if (top) CFRelease(top);
     if (rc) { ag_free(g); return NULL; }
     return g;
@@ -544,17 +589,17 @@ AGGraph *ag_load_with(const char *dir, AGOpenWeights open_weights, void *ctx, ch
 
 int ag_input_count(const AGGraph *g) { return g->n_in; }
 int ag_output_count(const AGGraph *g) { return g->n_out; }
-int ag_unit_count(const AGGraph *g) { return g->n_units; }
+int ag_unit_count(const AGGraph *g) { return g->n_source - g->n_in - g->n_const; }
 const char *ag_network_name(const AGGraph *g) { return g->net_name; }
 AGPort ag_input(const AGGraph *g, int i)
 {
     const Unit *x = &g->v[i];
-    return (AGPort){x->name, x->c, x->h, x->w, g->in_row[i], g->in_plane[i], g->in_bytes[i], g->in_interleave[i]};
+    return (AGPort){x->name, x->c, x->h, x->w, g->in_row[i], g->in_plane[i], g->in_bytes[i], g->in_interleave[i], x->batch, x->depth};
 }
 AGPort ag_output(const AGGraph *g, int i)
 {
     const Unit *x = &g->v[g->out_value[i]];
-    return (AGPort){g->out_name[i], x->c, x->h, x->w, g->out_row[i], g->out_plane[i], 2, 1};
+    return (AGPort){g->out_name[i], x->c, x->h, x->w, g->out_row[i], g->out_plane[i], 2, 1, x->batch, x->depth};
 }
 
 static void round16(float *v, size_t n) { for (size_t i = 0; i < n; i++) v[i] = (float)(_Float16)v[i]; }
