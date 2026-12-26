@@ -153,7 +153,7 @@ static void testAttribution()
   ChipIo io{&chip, chipRead, chipWrite};
   constexpr uint32_t agingBits = kDpReoGenAgingList | kDpReoGenAgingFlush;
   chip.regs[kDpReoGenEnable] = 0x501;
-  dpProgram(dp, io, true);
+  dpProgram(dp, io);
   const auto on = chip.regs;
   CHECK(dp.reoAging == 1 && chip.regs[kDpReoGenEnable] == (0x501 | agingBits));
   chip.writes.clear();
@@ -168,8 +168,7 @@ static void testAttribution()
   CHECK(chip.regs == on);
 
   Msix msix;
-  msix.begin(true, 0);
-  auto interrupt = [&](uint32_t status) { msixDispatch(msix, status, [](uint32_t) {}, [] {}, [] {}); };
+  auto interrupt = [&](uint32_t status) { msix.delivered(status); };
   auto poll = [&] {
     return dpPoll(dp, io, [](uint32_t, const uint8_t *, uint32_t) { CHECK(false); }, DpIgnoreRx{}, &msix);
   };
@@ -202,7 +201,7 @@ static void testAttribution()
   reap(dp.reo, dp.activity(DpMsiRing::reo));
   reap(dp.reoExc, dp.activity(DpMsiRing::reoExc));
   reap(dp.rel3, dp.activity(DpMsiRing::rel3));
-  CHECK(msix.dpIrqCount() == 7 && msix.irqCount() == 8);
+  CHECK(msix.dpIrqCount() == 7 && msix.ceIrqs == 2);
   CHECK(tcl.entries == 3 && tcl.workTurns == 1);
   for (unsigned i = 0; i < kDpMsiRingCount; ++i) {
     CHECK(msix.dpRingIrqCount(DpMsiRing(i)) == 0 && dp.ringActivity[i].emptyIrqTurns == 0);
@@ -221,7 +220,7 @@ static void testSplitRingMsi()
   const CeRing *const rings[] = {&dp.tcl, &dp.txComp, &dp.reo, &dp.reoExc, &dp.rel3};
   const uint32_t setups[] = {0, 0x007d0800, 0x00190400, 0x00200008, 0x00190400};
   Chip shared;
-  dpProgram(dp, ChipIo{&shared, chipRead, chipWrite}, true, false);
+  dpProgram(dp, ChipIo{&shared, chipRead, chipWrite});
   auto expectedWrites = shared.writes;
   // TCL, the host's transmit source ring, has no consumer interrupt and no MSI words (ath12k: HAL_TCL_DATA is in no
   // interrupt group). pad2 Step 82: with them, an empty TCL raised ~120 MSIs a second while Wi-Fi was powered and not
@@ -243,18 +242,14 @@ static void testSplitRingMsi()
     }
     CHECK(writes == 1);
   }
-  Chip polled;
-  dpProgram(dp, ChipIo{&polled, chipRead, chipWrite}, false, true);
-  for (const CeRing *r : rings) CHECK(!written(polled, r->r0 + kRingMsiData));
-
   Chip split;
   ChipIo io{&split, chipRead, chipWrite};
   Msix msix;
   msix.setSplitDp(true);
-  auto interrupt = [&](uint32_t status) { msixDispatch(msix, status, [](uint32_t) {}, [] {}, [] {}); };
+  auto interrupt = [&](uint32_t status) { msix.delivered(status); };
   interrupt(1u << 9);    // carried over from an earlier plan
   dpStartIrqSample(dp, msix);
-  dpProgram(dp, io, true, true);
+  dpProgram(dp, io, true);
   CHECK(split.writes == expectedWrites);
   CHECK(dp.ringActivity[0].msiData == -1 && dp.ringActivity[0].intSetup == 0);
   for (unsigned i = 1; i < kDpMsiRingCount; ++i) {
@@ -276,6 +271,47 @@ static void testSplitRingMsi()
   CHECK(poll() == 1 && dp.emptyInterruptTurns == 1);
   CHECK(dp.activity(DpMsiRing::reo).entries == 1 && dp.activity(DpMsiRing::reo).emptyIrqTurns == 0);
   CHECK(dp.activity(DpMsiRing::rel3).emptyIrqTurns == 2);
+  free(window);
+}
+
+// The sleep's look at the rings: what the next dpPoll takes and an interrupt announced, and what waits for the chip without one.
+static void testSleepPredicates()
+{
+  const uint32_t bytes = 4u << 20;
+  auto *window = static_cast<uint8_t *>(std::aligned_alloc(1u << 20, bytes));
+  Arena arena;
+  arenaInit(arena, window, 0x2000'0000ull, bytes);
+  Dp dp;
+  CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));   // nothing planned: nothing read
+  CHECK(dpPlan(dp, arena, nullptr));
+  CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  Chip chip;
+  ChipIo io{&chip, chipRead, chipWrite};
+  dpProgram(dp, io);
+  CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  auto poll = [&] { return dpPoll(dp, io, [](uint32_t, const uint8_t *, uint32_t) {}); };
+  for (CeRing *r : {&dp.txComp, &dp.reo, &dp.reoExc, &dp.rel3}) {
+    *r->theirs = (*r->theirs + r->words) % (r->entries * r->words);
+    CHECK(dpTrafficPending(dp));
+    CHECK(poll() == 1 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  }
+  // rings without an interrupt: an entry in them is no lost one, and nobody waits for it
+  *dp.reoStatus.theirs = dp.reoStatus.words;
+  *dp.tcl.theirs = 0;
+  dp.tcl.ours = 1;
+  CHECK(!dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  CHECK(poll() == 1);
+  // an exception that has to wait for room in the link return ring is looked at in steps, not taken for a missing interrupt
+  CeRing &back = dp.linkReturn;
+  *back.theirs = 0;
+  back.ours = back.entries - 1;
+  *dp.reoExc.theirs = (*dp.reoExc.theirs + dp.reoExc.words) % (dp.reoExc.entries * dp.reoExc.words);
+  CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
+  *back.theirs = back.words;   // the chip took one
+  CHECK(dpTrafficPending(dp));
+  CHECK(poll() == 1 && !dpTrafficPending(dp) && !dpWaitsForRoom(dp));
+  dp.txRetired = 3;            // a sent packet whose translation is not invalidated yet
+  CHECK(!dpTrafficPending(dp) && dpWaitsForRoom(dp));
   free(window);
 }
 
@@ -303,6 +339,7 @@ int main()
   testTxOutcomes();
   testAttribution();
   testSplitRingMsi();
+  testSleepPredicates();
   testRxReportCadence();
   // ---- the window: one arena, as the kext's (bus addresses above 4 GiB, to see the high bits carried)
   const uint32_t bytes = 16u << 20;   // the receive buffers and the data path's pools at the HE160 depths (WifiHw.h, WifiDp.h)

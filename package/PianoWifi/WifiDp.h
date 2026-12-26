@@ -406,23 +406,23 @@ inline const char *dpBlockName(uint32_t block)
 struct DpBlockRange {
   uint32_t first = 0, last = 0, r2 = 0;
 };
-inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block, bool msix = false)
+inline DpBlockRange dpBlockRange(const Dp &dp, uint32_t block)
 {
-  auto ring = [&](const CeRing &r, bool hostProduces) {
+  auto ring = [&](const CeRing &r, bool msi) {
     DpBlockRange g;
     g.first = r.r0;
-    g.last = r.r0 + (msix ? kRingMsiData : (hostProduces ? kSrcRingConsumerInt1 : kDstRingProducerInt));
+    g.last = r.r0 + (msi ? kRingMsiData : kSrcRingConsumerInt1);
     g.r2 = r.r2;
     return g;
   };
   switch (block) {
   case kDpBlockProbe: return DpBlockRange{kDpReoGenEnable, kDpIdleLinkR0 + kRingMisc, 0};
-  case kDpBlockTcl: return ring(dp.tcl, true);
-  case kDpBlockTxComp: return ring(dp.txComp, false);
-  case kDpBlockReo: return ring(dp.reo, false);
-  case kDpBlockReoExc: return ring(dp.reoExc, false);
-  case kDpBlockRel: return ring(dp.rel3, false);
-  case kDpBlockIdle: return ring(dp.idle, true);
+  case kDpBlockTcl: return ring(dp.tcl, false);
+  case kDpBlockTxComp: return ring(dp.txComp, true);
+  case kDpBlockReo: return ring(dp.reo, true);
+  case kDpBlockReoExc: return ring(dp.reoExc, true);
+  case kDpBlockRel: return ring(dp.rel3, true);
+  case kDpBlockIdle: return ring(dp.idle, false);
   case kDpBlockReoSetup: return DpBlockRange{kDpReoGenEnable, kDpReoStatusR2 + 4, 0};
   default: return DpBlockRange{};
   }
@@ -440,23 +440,22 @@ inline void dpSetReoAging(Dp &dp, const ChipIo &io, bool enabled)
   dp.reoAging = enabled ? 1 : 0;
 }
 
-// With the MSI wake (WifiMsix.h), the four rings the chip produces into use the shared DP vector or one vector each: TX
+// Interrupts (WifiMsix.h): the four rings the chip produces into use the shared DP vector or one vector each: TX
 // completion 1000 us / 256 entries, REO2SW1 and WBM2SW3 200 us / 128, the exception ring 256 us / 1. TCL (the host's transmit
 // source ring) and the idle link ring have no MSI, as in ath12k (dp.c ath12k_dp_srng_calculate_msi_group: HAL_TCL_DATA is in
 // no interrupt group, msi_addr 0): a transmitted frame's end arrives on TX completion, and the TCL tail is read on that turn.
 // pad2 Step 82 (RCA-frame-pacing-1220 round 4): with TCL's consumer interrupt on, the empty TCL ring raised ~120 MSIs a second
 // with Wi-Fi powered and not associated (tcl0 irqs 483790, of them 483491 empty turns), each one a ladder wake-up.
 template <class Trace>
-inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace, bool msix = false, bool splitDp = false)
+inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace trace, bool splitDp = false)
 {
   using namespace dpdetail;
   if (!dp.planned) return;
-  auto programMsiRing = [&](DpMsiRing ring, CeRing &r, bool src, uint32_t timerUs, uint32_t batchEntries) {
-    const MsixRingWords w = msix ? msixRingWords(src, kMsixTargetAddr, msixDpVector(ring, splitDp), timerUs,
-                                                 r.words * batchEntries) : MsixRingWords{};
-    program(dp, io, r, src, false, msix ? &w : nullptr);
+  auto programMsiRing = [&](DpMsiRing ring, CeRing &r, uint32_t timerUs, uint32_t batchEntries) {
+    const MsixRingWords w = msixRingWords(false, kMsixTargetAddr, msixDpVector(ring, splitDp), timerUs, r.words * batchEntries);
+    program(dp, io, r, false, false, &w);
     DpRingActivity &activity = dp.activity(ring);
-    activity.msiData = msix ? int(w.data) : -1;
+    activity.msiData = int(w.data);
     activity.intSetup = w.intSetup;
   };
   for (uint32_t block = 0; block < kDpBlocks; ++block) {
@@ -475,16 +474,16 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
       break;
     }
     case kDpBlockTxComp:
-      programMsiRing(DpMsiRing::txComp, dp.txComp, false, kMsixTmrTxUs, kMsixBatchTxEntries);
+      programMsiRing(DpMsiRing::txComp, dp.txComp, kMsixTmrTxUs, kMsixBatchTxEntries);
       break;
     case kDpBlockReo:
-      programMsiRing(DpMsiRing::reo, dp.reo, false, kMsixTmrRxUs, kMsixBatchRxEntries);
+      programMsiRing(DpMsiRing::reo, dp.reo, kMsixTmrRxUs, kMsixBatchRxEntries);
       break;
     case kDpBlockReoExc:
-      programMsiRing(DpMsiRing::reoExc, dp.reoExc, false, kMsixTmrOtherUs, kMsixBatchOtherEntries);
+      programMsiRing(DpMsiRing::reoExc, dp.reoExc, kMsixTmrOtherUs, kMsixBatchOtherEntries);
       break;
     case kDpBlockRel:
-      programMsiRing(DpMsiRing::rel3, dp.rel3, false, kMsixTmrRxUs, kMsixBatchRxEntries);
+      programMsiRing(DpMsiRing::rel3, dp.rel3, kMsixTmrRxUs, kMsixBatchRxEntries);
       break;
     case kDpBlockIdle: {
       program(dp, io, dp.linkReturn, true);
@@ -525,9 +524,9 @@ inline void dpProgramBlocks(Dp &dp, const ChipIo &io, uint32_t lastBlock, Trace 
   dp.programmed = true;
 }
 
-inline void dpProgram(Dp &dp, const ChipIo &io, bool msix = false, bool splitDp = false)
+inline void dpProgram(Dp &dp, const ChipIo &io, bool splitDp = false)
 {
-  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) { return true; }, msix, splitDp);
+  dpProgramBlocks(dp, io, kDpBlocks - 1, [](uint32_t) { return true; }, splitDp);
 }
 
 // Return the command number on publication, 0 if the ring is full, or -1 if the ring or queue cannot be used.
@@ -1300,6 +1299,33 @@ inline uint32_t dpPoll(Dp &dp, const ChipIo &io, Deliver deliver, Observe observ
   if (irqs != dp.lastDpIrqs && !seen && !tclReaped) dp.emptyInterruptTurns = dp.emptyInterruptTurns + 1;
   dp.lastDpIrqs = irqs;
   return seen;
+}
+
+namespace dpdetail {
+inline bool pending(const CeRing &r) { return r.va && r.ours != slotOf(r, load(r.theirs)); }
+// An exception that dpPoll leaves at the tail because SW2WBM0 has no room for its link descriptor.
+inline bool linkReturnFull(const Dp &dp)
+{
+  const CeRing &r = dp.linkReturn;
+  return r.va && (r.ours + 1) % r.entries == slotOf(r, load(r.theirs));
+}
+}  // namespace dpdetail
+
+// Whether a ring that raises an interrupt has something the next dpPoll takes: the sleep's look before and after it
+// (WifiIrq.h), after ath12k's ath12k_pci_ext_grp_napi_poll. The reorder unit's status ring is not here: it has no MSI
+// (kDpBlockReoSetup), nobody waits for its entries, and an entry in it is no lost interrupt.
+inline bool dpTrafficPending(const Dp &dp)
+{
+  using namespace dpdetail;
+  return dp.programmed && (pending(dp.reo) || pending(dp.txComp) || pending(dp.rel3) ||
+                           (pending(dp.reoExc) && !linkReturnFull(dp)));
+}
+
+// Whether something waits for room the chip makes, or for the SMMU, without an interrupt: an exception for the link return ring,
+// a receive buffer for the refill ring, a transmitted packet for the translation's invalidation.
+inline bool dpWaitsForRoom(const Dp &dp)
+{
+  return dp.programmed && (dpdetail::pending(dp.reoExc) || (dp.rx && dp.rx->refillWaitCount) || dp.txRetired != kDpTxBuffers);
 }
 
 constexpr unsigned kDpPollPasses = 8;

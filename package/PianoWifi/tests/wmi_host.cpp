@@ -967,7 +967,9 @@ static void testRings()
       CHECK(ring.base == pipe.src.bus && ring.entries == want.srcEntries && ring.words == kCeSrcDescWords);
       CHECK(ring.enabled && ring.pointer == pipe.src.theirsBus);
       CHECK((h.device.regs[unit + kRingMisc] & kRingMiscLoopCountDisable) != 0);
-      CHECK(h.device.regs[unit + kSrcRingConsumerInt0] == 0 && h.device.regs[unit + kSrcRingConsumerInt1] == 0);
+      // a completion of ours interrupts at once: batch one descriptor, no timer
+      CHECK(h.device.regs[unit + kSrcRingConsumerInt0] == kCeSrcDescWords && h.device.regs[unit + kSrcRingConsumerInt1] == 0);
+      CHECK(h.device.regs[unit + kRingMsiData] == kMsixVecCe);
     }
     if (!pipe.hasDst) continue;
     const uint32_t unit = kUnitCe0Dst + want.pipe * kCeUnitStride;

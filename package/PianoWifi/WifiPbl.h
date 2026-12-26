@@ -11,8 +11,8 @@
 //   chipPowerOnReset  the whole power-on recipe (WifiHw.h has the registers): the chip's PARF LTSSM word, its GCC hot-reset bit,
 //                     the PCIe interrupts, the QFPROM's fuse-blow supply (VDD4BLOW) off, the BHIe vector words, the Q6 cookie, the
 //                     warm-boot entry, the reset cause, the SoC global reset, MHICTRL's reset. Every value before and after is kept.
-//   msiEnable         the endpoint's MSI on, one vector, its address a sink page in the DMA window: the MHI host runs the boot with
-//                     MSI enabled, and the sink says afterwards whether the chip's writes reach the window at all.
+//   msiEnable         the endpoint's MSI on, its address the controller's MSI receiver (WifiMsix.h): the MHI host runs the boot with MSI
+//                     enabled.
 //   rasDes*           the DesignWare TLP counters of either end of the link: how many reads the chip sent and the root port
 //                     received, how many completions with and without data came back, and the error counts.
 //   imageHash         the image as the chip would read it (through the window's write-combined mapping, i.e. from DRAM) against the

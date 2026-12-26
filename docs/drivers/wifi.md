@@ -538,8 +538,6 @@ PianoNullEthernet, after checking that the TimeSync clock ID stays stable. The M
 | `piano-wifi-shadow=1` | 0 | put the shadow register list in that configuration (40 addresses computed from the chip's register map for the rings level 8's data path will create; level 6 writes the real registers through the window instead, §10.18, and §10.19 is what to try if that turns out to be the wrong path) |
 | `piano-wifi-noc=0` | 1 | no vote for the PCIe NoC's bus clock manager `SN4` before level 3's clocks. By default level 3 votes it at the link's peak (Gen × 2 lanes, as pcie-qcom does), and every level that gives the chip up withdraws it (§10.21). `=0` is only the A/B test of that vote |
 | `piano-wifi-socreset=0` | 1 (from the fourth round; 0 before) | skip the chip's power-on reset before BHI. By default level 4 runs all of ath12k's power-up recipe: the chip's PARF LTSSM word (`0x1e081b0` := `0x111`), its GCC hot-reset bit (`0x1e65304` bit 4), the PCIe interrupts cleared, the QFPROM power control's VDD4BLOW bit (`0x1f8031c` bit 2) cleared, the BHIe vector doorbell/status words, the Q6 cookie read, the warm-boot entry cleared, the reset cause read, the SoC global reset (BAR0 + `0x3008` bit 0, 10 ms each way), MHICTRL's reset; then the MHI host's clear of the BHIe receive block. Two lines with every value (§10.23) |
-| `piano-wifi-msi=0` | 1 | leave the endpoint's MSI off. By default one vector, its address a sink page of the DMA window, its data `0x4d53`, INTx off, as the host boots the chip with MSI on; the sink is reported after the boot (§10.23). With the MSI wake on (`piano-wifi-msix`, below) the same capability is instead pointed at the controller's MSI receiver, whose messages never reach memory, and the sink page is skipped |
-| `piano-wifi-msix=0` | 1 (k11 #3, 2026-12-01) | the MSI wake off: the associated ladder keeps its 2 ms poll exactly as before. By default the chip's completions arrive as interrupts on the controller's msi0 line (SPI 141) and the ladder sleeps on them (§13.8); every miss, a refused capability or line, or `piano-wifi-msi=0` ends in the polled fallback, and `machdep.piano_wifi_msix_state` reads how the boot decided |
 | `piano-wifi-ctxearly=1` | 0 | also write the MHI context and host-range registers before the doorbell (what every boot before the fourth round did). By default they are written once the device reports READY, as the MHI host does |
 | `piano-wifi-ras=0` | 1 | no TLP counters. By default level 4 switches on the DesignWare RAS DES counters of both ends of the link before the doorbell (TLPs by kind, UR, CA, completion timeouts) and logs their deltas (§8.4) |
 | `piano-wifi-rddm=0` | 1 (from the fifth round) | no crash dump. By default level 4 gives the chip the crash dump's vector table before the boot loader's doorbell (nine 512 KiB segments of the DMA window, 0x420000 bytes as this chip's host reserves, right after the receive block's clear, as the MHI host does), and when the firmware reports its crash dump environment or a system error at any level the dump is waited for (at most 4 s) and decoded into a few lines: the header's files, the firmware's failure reason, nothing else (`package/PianoWifi/WifiRddm.h`, §10.24) |
@@ -2788,42 +2786,44 @@ message and prints every message by type, state, generation, length and handshak
 `SECONDS` (default 300). It answers nothing; it was the boundary's first check on 10c and a skeleton for the real client,
 `piano-wifi-supplicant`, which has superseded it for the four-way handshake since 10e/10f.
 
-#### 13.8 The MSI wake: the completions as interrupts (k11 #3, 2026-12-01, `piano-wifi-msix`)
+#### 13.8 The MSI wake: the completions as interrupts (k11 #3, 2026-12-01; the sleep without a slice, 2026-12-25)
 
-The associated ladder polled the chip every 2 ms — about 500 wake-ups a second with the link idle, the single largest
-idle wakeup source in the event audit. Since this change the chip's completions arrive as interrupts and the ladder
-sleeps on them (`package/PianoWifi/WifiMsix.h`):
+The associated ladder polled the chip every 2 ms, about 500 wake-ups a second with the link idle. Since 2026-12-01 the chip's
+completions arrive as interrupts, but the thread still woke at least every 50 ms to look for missed ones. Since 2026-12-25 it
+sleeps until an interrupt, a kick or the next time something falls due, at most 1 s (`WifiIrq.h`, `WifiMsix.h`). There is no
+polled mode and no switch; `piano-wifi-msi`, `piano-wifi-msix` and `piano-wifi-poll-backoff` are gone.
 
-- **The route.** The endpoint's MSI capability is pointed at the PCIe0 controller's integrated MSI receiver (the
-  DesignWare "iMSI-RX"), with a data base of 0 and 32 vectors enabled, so each of the firmware's vector numbers arrives
-  as its own message data: BHI vector 0, the MHI event rings 1 and 2 (as `WifiMhi.h` always programmed them), the copy
-  engine's rings 3 and the data path's rings 4 (each ring's own MSI1 address/data and its interrupt mitigation words —
-  the copy engine at ath12k's "other" 256 µs / 1 entry, the transmit rings 1000 µs / 256, the receive ones 200 µs / 128).
-  The receiver's address is `0x40100000` (the controller's config-window base): a message TLP addressed there is consumed
-  by the receiver and never reaches memory — which is why the sink page diagnostic does not apply to it. The receiver's
-  group-0 status word (DBI `+0x830`) is read and cleared write-one-to-clear by the handler, and the handler wakes the
-  ladder on `PianoIrq.h`'s wake word; the line is the controller's `msi0` (GIC SPI 141).
-- **The mission-mode MSI-X route** (2026-12-02: after the firmware's PCIe init at the EE switch the completions stopped
-  arriving as interrupts — 8 misses, the polled fallback, ~400 wake-ups/s; Linux's host delivers them through the
-  endpoint's MSI-X table, which level 4 never wrote). At level 6's start, before the first CE traffic, `msixMissionRoute`
-  re-reads both capabilities through the config window and logs the post-mission state (the `PianoWifiMsixRouteV1` line).
-  With an MSI-X capability whose table sits inside the mapped BAR0, its first 16 entries at most are written (the
-  receiver's address, data = the entry's index, unmasked), MSI-X is enabled with the function mask clear and legacy MSI is
-  disabled (the two enables are mutually exclusive per PCIe); without one, the MSI capability is re-armed on the
-  receiver's address, in case the firmware's PCIe init clobbered it. Every word is read back, and anything that does not
-  match puts level 4's route back (MSI-X off, MSI re-armed) — the probe, the miss machine and the polled fallback keep
-  their judge exactly as below, and `piano-wifi-msix=0` skips the whole leg (`piano-wifi-msi=0` only observes).
-- **The hardware gate, honestly.** Linux on piano delivers these messages through the GIC ITS, which XNU does not drive;
-  this path uses the controller's own receiver and its msi0 line instead, the route sheng (SM8550) takes. Whether the
-  SM8750's receiver is wired to its line cannot be verified from the host, so level 4 **probes**: everything is
-  programmed and the bring-up's own traffic (BHI, the MHI event rings, level 6's scan) has 4 s to produce one interrupt.
-- **The demotion and the guards.** Until the first interrupt the ladder keeps its old poll. Once it is live, the ladder
-  sleeps on the wake word for at most 50 ms a slice (a queued frame or the dark-idle kick ends the sleep at once, so
-  `pollKickTx` latency stays under a millisecond); a slice that runs out while the rings moved anyway is a miss, and
-  8 misses in a row fall back to the polled ladder for the rest of the boot. Interrupts with an empty status word are
-  strays, and the line's storm guard (more than 2000 in 100 ms) disables it at the distributor. The `piano-wifi-msix=0`
-  boot argument keeps the polled path exactly as before; `machdep.piano_wifi_msix_state` reads the phase, the counters
-  and the fallback's reason, and the `PianoWifiMsixV1 idle:` line (60 s window, `piano-wake-log`) counts the wake-ups.
+- **The route.** Level 4 points the endpoint's MSI capability at the PCIe0 controller's integrated MSI receiver (the
+  DesignWare "iMSI-RX"), with a data base of 0 and 32 vectors enabled, so each of the firmware's vector numbers arrives as its
+  own message data: BHI vector 0, the MHI event rings 1 and 2, the copy engine's rings 3 and the data path's rings 4, or 5 to 9
+  with `piano-wifi-msi-rings=1` (each ring's own MSI1 address/data and its mitigation words: the copy engine 256 µs / 1 entry,
+  the transmit rings 1000 µs / 256, the receive ones 200 µs / 128). The receiver's address is `0x40100000`: a message addressed
+  there is consumed by the receiver and never reaches memory. PARF's interrupt gate lets the receiver's eight group lines
+  through (`+0x22c` bits 23 to 30); the line is the controller's `msi0` (GIC SPI 141).
+- **The mission-mode MSI-X route** (2026-12-02: after the firmware's PCIe init at the EE switch the completions stopped arriving
+  as interrupts; Linux's host delivers them through the endpoint's MSI-X table, which level 4 never wrote). At level 6's start,
+  before the first CE traffic, `msixMissionRoute` re-reads both capabilities and logs the state (`PianoWifiMsixRouteV1`). With
+  an MSI-X capability whose table sits inside the mapped BAR0, its first 16 entries at most are written (the receiver's address,
+  data = the entry's index, unmasked), MSI-X is enabled and legacy MSI disabled; without one, the MSI capability is armed again
+  on the receiver's address. Every word is read back, and anything that does not match puts level 4's route back.
+- **One interrupt per sleep.** The first message masks the receiver (DBI `+0x82c`), clears its status (`+0x830`, write one to
+  clear) and wakes the thread. The thread works through every ring and takes the mask off only when it is about to sleep. A
+  message that arrives in between stays latched in the status word and raises the line at the unmask, so a burst costs one
+  interrupt and nothing is slept over.
+- **How long it sleeps.** Up to 1 s; until the next due time of the connection monitor, the scan refresh and the other timed work;
+  2 ms steps only while something moves without an interrupt of its own (`turnMoves`: a scan or join in progress, frames waiting
+  for room). A port message, a queued frame, a sysctl write, a country change, an AWDL request
+  (`PianoWifiAwdlControl.h`), dark mode and system sleep and wake kick the thread. While
+  AWDL is up its own schedule caps the sleep at 4 ms.
+- **The safety net.** A sleep of 5 ms or more that ends with entries in a ring although no interrupt came counts as `lost`. The
+  sleeps then last 10 ms until an interrupt arrives again, and three in a row are logged (`PianoWifiMsixV1 lost`). The sleeps are
+  also 10 ms while the line is not live (attach refused, or the storm guard: more than 2000
+  interrupts in 100 ms that were empty or carried a vector nobody owns). The next level 4 turns the line on again.
+- **Power.** `irqClose` turns the line off at the distributor and masks and closes the receiver before the radio's pins or the
+  controller's power go; `irqOpen` opens both again at the next level 4. The handler reads no register of a closed receiver.
+- **The counters.** `machdep.piano_wifi_msix_state`: `turns` (the loops' passes), `wakes`, `irqs`, `lost`, then the interrupts by
+  user, the line, the receiver and the capability. The `PianoWifiMsixV1 idle:` line gives the wake-ups per 60 s window
+  (`piano-wake-log`).
 - **The association wait.** The front end's `waitAssociationOutcome` stepped the snapshot every 20 ms; it now sleeps on
   the radio kext's publish (the snapshot record's change counter wakes it, `piano_wifi_assoc_snapshot_wait`) with the
   same 8 s cap, and keeps the 20 ms step as the deadline of each sleep for a radio kext without the wake.

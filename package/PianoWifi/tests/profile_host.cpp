@@ -44,7 +44,6 @@ static void installedAttach(uint32_t level, uint32_t translated, uint32_t l8)
   dma.phyBytes = 290816;
   dma.auxBytes = 61440;
   dma.crashDump = true;
-  dma.msiSink = true;
   dma.mode = level >= 6;
   dma.rx = kPreDefault & kPreRxRings;
   dma.dp = l8 & kL8Rings;

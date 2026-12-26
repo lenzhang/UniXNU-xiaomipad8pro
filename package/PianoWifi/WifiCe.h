@@ -239,25 +239,25 @@ inline bool cePlan(Ce &ce, Arena &arena, uint32_t pipeMask = kCePipeMaskLevel6)
 }
 
 // The rings' registers, through the window. The destination ring also carries the largest buffer the chip may fill.
-// `msix`: the rings carry the MSI wake's words (WifiMsix.h) and raise vector kMsixVecCe when they complete work.
-inline void ceProgram(Ce &ce, const ChipIo &io, bool msix = false)
+// The rings carry the interrupt's words (WifiMsix.h) and raise vector kMsixVecCe when they complete work.
+inline void ceProgram(Ce &ce, const ChipIo &io)
 {
   using namespace cedetail;
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) {
     CePipe &pipe = ce.pipes[i];
     if (pipe.hasSrc) {
-      const MsixRingWords src = msix ? msixRingFor(MsixCeRing::src, pipe.src.words, pipe.src.entries) : MsixRingWords{};
-      programRing(ce, io, pipe.src, true, msix ? &src : nullptr);
+      const MsixRingWords src = msixRingFor(MsixCeRing::src, pipe.src.words, pipe.src.entries);
+      programRing(ce, io, pipe.src, true, &src);
     }
     if (!pipe.hasDst) continue;
-    const MsixRingWords dst = msix ? msixRingFor(MsixCeRing::dst, pipe.dst.words, pipe.dst.entries) : MsixRingWords{};
-    const MsixRingWords status = msix ? msixRingFor(MsixCeRing::status, pipe.status.words, pipe.status.entries) : MsixRingWords{};
-    programRing(ce, io, pipe.dst, true, msix ? &dst : nullptr);
+    const MsixRingWords dst = msixRingFor(MsixCeRing::dst, pipe.dst.words, pipe.dst.entries);
+    const MsixRingWords status = msixRingFor(MsixCeRing::status, pipe.status.words, pipe.status.entries);
+    programRing(ce, io, pipe.dst, true, &dst);
     const uint32_t dstUnit = kUnitCe0Dst + pipe.pipe * kCeUnitStride;
     const uint32_t ctrl = (io.read(io.ctx, dstUnit + kCeDstRingCtrl) & ~kCeDstRingCtrlMaxLen) |
                           (kCeHostPipes[i].bufferBytes & kCeDstRingCtrlMaxLen);
     chipWrite(ce, io, dstUnit + kCeDstRingCtrl, ctrl);
-    programRing(ce, io, pipe.status, false, msix ? &status : nullptr);
+    programRing(ce, io, pipe.status, false, &status);
   }
 }
 
@@ -395,6 +395,17 @@ inline unsigned cePoll(Ce &ce, const ChipIo &io, Deliver deliver)
     if (moved) chipWrite(ce, io, pipe.status.r2 + 4, pointerOf(pipe.status, pipe.status.ours));
   }
   return seen;
+}
+
+// Whether a ring has something for the next cePoll (the sleep's look before and after it: WifiIrq.h).
+inline bool cePending(const Ce &ce)
+{
+  using namespace cedetail;
+  for (const CePipe &pipe : ce.pipes) {
+    if (pipe.hasSrc && pipe.src.taken != pipe.src.ours && pipe.src.taken != slotOf(pipe.src, load(pipe.src.theirs))) return true;
+    if (pipe.hasDst && pipe.status.ours != slotOf(pipe.status, load(pipe.status.theirs))) return true;
+  }
+  return false;
 }
 
 // The teardown: every ring disabled, so the chip walks none of them any more. The window itself is never freed (wifi.md section
