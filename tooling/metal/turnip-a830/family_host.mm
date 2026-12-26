@@ -11,12 +11,10 @@
 // `gate NAME = PASS|FAIL (why)`. With METALLIB (a .metallib file, e.g. the one a browser embeds, carved on the machine that runs this:
 // nothing of a browser is in this repository), the library is made with newLibraryWithData: as ANGLE makes its internal shaders, every
 // function is made, and every kernel gets a compute pipeline: `metallib: N functions, F failed; K kernels, P pipelines failed`.
-// --as LIB: the families and the gates are asked through LIB's family_asker_supports (family_asker.m built under an image name: the
-// plugin answers by the calling image since frontend 0011), next to this program's own answers (`self family NAME = 0|1`).
+// --as LIB: ask through LIB's family_asker_supports next to this program's answers (`self family NAME = 0|1`).
 // --expect-mac2 / --expect-no-mac2: LIB (without --as: this program) must (must not) be told Mac2. --self-mac2 / --self-no-mac2: with
-// --as, this program's own calls must (must not) be told Mac2. Since frontend 0016 an app's own image is told Mac2 (this program, run
-// from a build directory, is one), the system's images keep the device's answer (NMB_SYSTEM_IMAGE_ROOT makes a stand-in for one), and
-// NMB_APP_MAC2=0 restores the device's answer for apps. Exit 1 on a mismatch.
+// --as, this program's own calls must (must not) be told Mac2. Frontend 0028 reports the same families for every image,
+// including with the old NMB_SYSTEM_IMAGE_ROOT and NMB_APP_MAC2 settings. Exit 1 on a mismatch.
 // `gate blender-metal-supported` is Blender's MTLBackend::metal_is_supported (source/blender/gpu/metal/mtl_backend.mm, 5.3): argument
 // buffers tier 2, barycentric coordinates (or an AMD/Apple/Intel device name) and Mac2; refused, Blender runs its no-GPU backend and
 // dies at its first storage buffer.
