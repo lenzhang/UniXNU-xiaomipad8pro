@@ -240,7 +240,8 @@ class Stages {
 };
 
 // Whether the core the pass stands on still takes a signal. A look sends one and the next look compares that core's count of signals
-// taken: nobody waits. One looker at a time; any context reads.
+// taken: nobody waits. Once it took none, that stays the answer for this late pass on this core: the thread may be back before the
+// pass ends, and its core with it. One looker at a time; any context reads.
 enum class Answer : uint8_t { none, yes, no };
 constexpr const char *answerName(Answer a) { return a == Answer::yes ? "yes" : a == Answer::no ? "NO" : "-"; }
 class Probe {
@@ -260,12 +261,12 @@ class Probe {
     }
     if (core < 0) return false;
     if (here) {
-      set(core, Answer::yes);
+      if (answer() != Answer::no) set(core, Answer::yes);
       return asked_ = false;
     }
     if (asked_) {
       if (taken == count_ && stamp < sentAt_ + patience) return false;
-      set(core, taken != count_ ? Answer::yes : Answer::no);
+      set(core, taken != count_ && answer() != Answer::no ? Answer::yes : Answer::no);
     }
     count_ = taken;
     sentAt_ = stamp;

@@ -56,7 +56,7 @@ constexpr int KERN_SUCCESS = 0;
 constexpr IOReturn kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnBadArgument = 2, kIOReturnNoMemory = 3, kIOReturnNotReady = 4,
                    kIOReturnBusy = 5;
 constexpr uint32_t kIOMessageServicePropertyChange = 1, kIOMessageSystemWillPowerOff = 2, kIOMessageSystemWillRestart = 3;
-constexpr unsigned kIOMapAnywhere = 1, kIOMapInhibitCache = 2, kIODirectionInOut = 3, kMillisecondScale = 1000000;
+constexpr unsigned kIOMapAnywhere = 1, kIOMapInhibitCache = 2, kIOMapReadOnly = 4, kIODirectionInOut = 3, kMillisecondScale = 1000000;
 constexpr int THREAD_UNINT = 0, THREAD_TIMED_OUT = 1;
 constexpr thread_t THREAD_NULL = nullptr;
 #define PROCESSOR_NULL nullptr
@@ -219,7 +219,13 @@ struct IOMemoryMap : OSObject {
 struct IOMemoryDescriptor : OSObject {
   uint64_t pa = 0;
   static IOMemoryDescriptor *withPhysicalAddress(uint64_t at, uint64_t, int) { auto *d = new IOMemoryDescriptor; d->pa = at; return d; }
-  IOMemoryMap *map(unsigned) { auto *m = new IOMemoryMap; m->pa = pa; return m; }
+  IOMemoryMap *map(unsigned options)
+  {
+    if (pa >> 16 == 0x1643 && (pa != 0x16430000 || !(options & kIOMapReadOnly))) { std::printf("the receive half is mapped for writing, or past its first page\n"); std::abort(); }
+    auto *m = new IOMemoryMap;
+    m->pa = pa;
+    return m;
+  }
 };
 struct IODeviceMemory : IOMemoryDescriptor {
   static IODeviceMemory *withRange(uint64_t at, uint64_t) { auto *d = new IODeviceMemory; d->pa = at; return d; }

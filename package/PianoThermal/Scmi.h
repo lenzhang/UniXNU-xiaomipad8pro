@@ -546,6 +546,7 @@ inline void writeDoorbell(volatile void *db, uint64_t set, uint64_t preserve)
   *reg = T(set) | kept;
 }
 
+constexpr uint32_t kWordUs = 12000;   // the firmware has taken a word within 10 ms (docs section 18.4)
 struct FastChannel {
   volatile uint32_t *chan = nullptr;
   volatile void *db = nullptr;

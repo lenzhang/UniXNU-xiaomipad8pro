@@ -203,7 +203,8 @@ void answers()
   CHECK(!p.look(T + 1 * kMs, 6, 100, false, patience) && p.answer() == Answer::none);              // too soon to say
   CHECK(p.look(T + 2 * kMs, 6, 101, false, patience) && p.answer() == Answer::yes);                // and asked again
   CHECK(p.look(T + 77 * kMs, 6, 101, false, patience) && p.answer() == Answer::no);                // it has stopped to answer
-  CHECK(p.look(T + 152 * kMs, 6, 102, false, patience) && p.answer() == Answer::yes);
+  CHECK(p.look(T + 152 * kMs, 6, 102, false, patience) && p.answer() == Answer::no);                // it takes them again: it had stopped
+  CHECK(!p.look(T + 153 * kMs, 6, 102, true, patience) && p.answer() == Answer::no);
   CHECK(p.look(T + 160 * kMs, 7, 500, false, patience) && p.core() == 7 && p.answer() == Answer::none);   // on another core
   CHECK(!p.look(T + 161 * kMs, 7, 500, true, patience) && p.answer() == Answer::yes);              // the look runs on it
   CHECK(p.look(T + 170 * kMs, 7, 500, false, patience) && p.answer() == Answer::yes);
