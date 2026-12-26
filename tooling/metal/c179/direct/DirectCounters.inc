@@ -320,11 +320,11 @@ static std::shared_ptr<DirectPassSampling> directRenderPassSampling(MTLRenderPas
 }
 
 // Few passes carry a sample buffer: the two readers of the attachments below run only for one that does.
-static bool directRenderPassHasSamples(MTLRenderPassDescriptor* descriptor)
+static bool directRenderPassHasSamples(__unsafe_unretained MTLRenderPassDescriptor* descriptor)
 {
-    auto* attachments = descriptor.sampleBufferAttachments;
+    void* attachments = directPeek(descriptor, @selector(sampleBufferAttachments));
     for (NSUInteger i = 0; i < 4; ++i)
-        if (attachments[i].sampleBuffer)
+        if (directPeek((__bridge id)directPeekAt(attachments, i), @selector(sampleBuffer)))
             return true;
     return false;
 }

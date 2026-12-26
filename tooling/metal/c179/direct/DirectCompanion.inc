@@ -455,6 +455,21 @@ static bool directStoresCompanion(NAMDirectTexture* texture)
     return known && texture->layout && tex::video_codec(known->texture) && !directCodec(texture);
 }
 
+static DirectAttachmentFacts directAttachmentFacts(__unsafe_unretained NAMDirectTexture* texture)
+{
+    return texture->_attachment.get([&] {
+        return DirectAttachmentFacts{u32(texture.pixelFormat), u32(texture.sampleCount),
+                                     directCodec(texture) || directStoresCompanion(texture)};
+    });
+}
+
+// What directConvertedPass replaces. The texture may still be a foreign one, or nil.
+static bool directConvertedAttachment(__unsafe_unretained id<MTLTexture> texture)
+{
+    return texture && [texture isKindOfClass:NAMDirectTexture.class] &&
+           directAttachmentFacts((NAMDirectTexture*)texture).converted;
+}
+
 // Replaces a depth resolve whose filter the hardware lacks by a store of the samples, for directDepthResolve.
 static void directFilteredDepth(MTLRenderPassDescriptor* __strong& pass, MTLRenderPassDescriptor* descriptor,
                                 std::vector<DirectConversion>& after)
@@ -504,10 +519,6 @@ static void directFilteredDepth(MTLRenderPassDescriptor* __strong& pass, MTLRend
 static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* commands, MTLRenderPassDescriptor* descriptor,
                                                     std::vector<DirectConversion>& after)
 {
-    const auto coded = [](id<MTLTexture> texture) {
-        return [texture isKindOfClass:NAMDirectTexture.class] &&
-               (directCodec((NAMDirectTexture*)texture) || directStoresCompanion((NAMDirectTexture*)texture));
-    };
     MTLRenderPassDescriptor* pass = nil;
     directFilteredDepth(pass, descriptor, after);
     const auto replace = [&](NAMDirectTexture* texture, NSUInteger level, NSUInteger slice, bool load, bool store) -> NAMDirectTexture* {
@@ -532,13 +543,13 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
     };
     for (NSUInteger i = 0; i < 8; ++i) {
         auto* input = descriptor.colorAttachments[i];
-        if (!coded(input.texture) && !coded(input.resolveTexture))
+        if (!directConvertedAttachment(input.texture) && !directConvertedAttachment(input.resolveTexture))
             continue;
         if (!pass)
             pass = [descriptor copy];
         auto* output = pass.colorAttachments[i];
         const auto action = input.storeAction;
-        if (coded(input.texture)) {
+        if (directConvertedAttachment(input.texture)) {
             auto* texture = (NAMDirectTexture*)input.texture;
             const auto codec = tex::video_codec(directFormat(texture.pixelFormat)->texture);
             output.texture = replace(texture, input.level, texture.textureType == MTLTextureType3D ? input.depthPlane : input.slice,
@@ -556,7 +567,7 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                 clear.alpha = 1;
             output.clearColor = clear;
         }
-        if (coded(input.resolveTexture))
+        if (directConvertedAttachment(input.resolveTexture))
             output.resolveTexture = replace((NAMDirectTexture*)input.resolveTexture, input.resolveLevel,
                 input.resolveTexture.textureType == MTLTextureType3D ? input.resolveDepthPlane : input.resolveSlice, false,
                 action != MTLStoreActionDontCare && action != MTLStoreActionStore);
