@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Offline, tiny Git histories. Only the local fixture compiler is invoked."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import release_graph as graph
+
+
+class GraphTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.git('init', '-q')
+        for name, data in {
+            'board.toml': '[board]\nname="piano"\nsoc="SM8750"\n',
+            'unixnu.lock': 'pin-a',
+            'configs/k27-native-kexts.txt': 'PianoA830\n',
+            'package/include/version.h': '#define LEVEL 7\n',
+            'package/PianoA830/shared.h': '#include "../include/version.h"\n',
+            'tooling/metal/client.c': '#include "shared.h"\nint main(void) { return LEVEL != 7; }\n',
+            'tooling/metal/test-client.py': '',
+            'tooling/kc/test-link.py': '',
+            'tooling/persist/test-pair.py': '',
+            'tooling/kernel/test-source.py': '',
+            'scripts/ci/test-graph.py': '',
+        }.items():
+            self.write(name, data)
+        self.base = self.commit()
+        self.tests = [ospath for ospath in self.git('ls-files').splitlines() if '/test-' in ospath]
+
+    def write(self, path, data):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(data)
+
+    def git(self, *args):
+        return subprocess.check_output(['git', *args], cwd=self.root, text=True).strip()
+
+    def commit(self):
+        self.git('add', '.')
+        self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
+        return self.git('rev-parse', 'HEAD')
+
+    def plan(self):
+        return graph.plan(self.root, self.base, self.tests, {}, [])
+
+    def compile(self, name):
+        # Same logical source and flags in independent, empty product directories.
+        out = self.root / '.git' / name
+        out.mkdir()
+        binary = out / 'client'
+        subprocess.run(['cc', '-Ipackage/PianoA830', '-c', 'tooling/metal/client.c', '-o', binary],
+                       check=True, cwd=self.root)
+        return graph.digest(binary.read_bytes()), graph.canonical(self.plan())
+
+    def test_two_clean_builds_and_transitive_header(self):
+        a = self.compile('first')
+        self.assertEqual(a, self.compile('second'))
+        self.write('package/include/version.h', '#define LEVEL 8\n')
+        self.commit()
+        b = self.compile('third')
+        self.assertNotEqual(a[0], b[0])
+        before, after = json.loads(a[1]), json.loads(b[1])
+        for name in ('drivers', 'desktop', 'collection', 'pair'):
+            self.assertNotEqual(before['keys'][name], after['keys'][name], name)
+        self.assertIn('tooling/metal/test-client.py', after['selected'])
+        self.assertIn('tooling/kc/test-link.py', after['selected'])
+        self.assertIn('tooling/persist/test-pair.py', after['selected'])
+
+    def test_dirty_stale_pins_board_and_prebuilt(self):
+        old = self.plan()
+        self.write('unixnu.lock', 'pin-b')
+        with self.assertRaisesRegex(ValueError, 'dirty'):
+            self.plan()
+        self.commit()
+        fresh = self.plan()
+        self.assertNotEqual(old['keys']['pair'], fresh['keys']['pair'])
+        with self.assertRaisesRegex(ValueError, 'stale'):
+            graph.certify(fresh, [{'plan': old, 'results': {}}])
+        self.write('board.toml', '[board]\nname="piano"\nsoc="SM8750"\npanel="new"\n')
+        self.commit()
+        self.assertNotEqual(fresh['keys']['pair'], self.plan()['keys']['pair'])
+
+    def test_history_rename_delete_and_revert(self):
+        self.git('mv', 'tooling/metal/client.c', 'tooling/kernel/renamed.c')
+        self.commit()
+        self.git('rm', 'tooling/kernel/renamed.c')
+        self.commit()
+        plan = self.plan()
+        self.assertIn('tooling/metal/test-client.py', plan['selected'])
+        self.assertIn('tooling/kernel/test-source.py', plan['selected'])
+        self.assertIn('tooling/kernel/renamed.c', plan['changed'])
+        self.assertIn('tooling/metal/client.c', plan['removed'])
+
+    def test_orphan_stale_and_suite_owner(self):
+        member = 'package/PianoA830/tests/host.cpp'
+        runner = 'tooling/kc/test-link.py'
+        def inventory(owner):
+            return graph.plan(self.root, None, self.tests + [member], {member: 'SUITE: ' + owner}, [])
+        self.assertEqual(inventory(runner)['suites'][member], runner)
+        self.assertIn(member, inventory('scripts/deleted.py')['stale'])
+        self.write(member, 'int main() {}')
+        self.commit()
+        plan = graph.plan(self.root, self.base, self.tests, {}, [member])
+        with self.assertRaisesRegex(ValueError, member):
+            graph.certify(plan, [{'plan': plan, 'results': dict.fromkeys(self.tests, 'pass')}])
+
+    def test_coverage(self):
+        plan = graph.plan(self.root, None, self.tests, {}, [])
+        rows = dict.fromkeys(self.tests, 'pass')
+        reports = [{'plan': plan, 'results': rows}]
+        self.assertTrue(graph.certify(plan, reports))
+        for status in ('skip', 'fail', None):
+            broken = rows.copy()
+            path = self.tests[-1]
+            if status:
+                broken[path] = status
+            else:
+                del broken[path]
+            with self.assertRaisesRegex(ValueError, path):
+                graph.certify(plan, [{'plan': plan, 'results': broken}])
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            graph.certify(plan, reports * 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

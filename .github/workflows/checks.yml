@@ -60,6 +60,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         id: python39
         with:
@@ -87,7 +88,13 @@ jobs:
         env:
           DARWINBOOT: ${{ runner.temp }}/self-test-sources/DarwinBoot
           SELFTEST_TIMEOUT: "2400"
-        run: python3 scripts/ci/self-tests.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} --junit "$RUNNER_TEMP/self-tests.xml"
+          BASE_PR: ${{ github.event.pull_request.base.sha }}
+          BASE_PUSH: ${{ github.event.before }}
+        run: |
+          base=${BASE_PR:-$BASE_PUSH}
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=; fi
+          python3 scripts/ci/self-tests.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} \
+            --junit "$RUNNER_TEMP/self-tests.xml" --coverage "$RUNNER_TEMP/coverage.json" ${base:+--since "$base"}
       - name: Verify pool capture with real APFS image attachments
         if: matrix.shard == 1
         run: bash tooling/pool/test-pool-capture-check.sh --real-apfs
@@ -95,5 +102,7 @@ jobs:
         if: always()
         with:
           name: self-tests-report-${{ matrix.shard }}
-          path: ${{ runner.temp }}/self-tests.xml
+          path: |
+            ${{ runner.temp }}/self-tests.xml
+            ${{ runner.temp }}/coverage.json
           retention-days: 14
