@@ -25,12 +25,12 @@ constexpr uint32_t FloorIdleMs=410;
 A830Dcvs *gDcvs;
 // Low bit is enabled; the remaining bits invalidate queued work across toggles.
 uint64_t gDeadlineBoostGeneration=1;
+// Sheng's A740 floor is GPU level 6 (550 MHz, about 10.7 GB/s). Find the first A830 OPP meeting both with its nominal bus vote.
+constexpr uint32_t DisplayFloorKhz=550000,DisplayFloorDdrKbps=10687500;
 bool gParkRequested;  // The critical park may arrive before S5 or before the DCVS starts.
 #ifdef ADRENO830_MACOS
 uint32_t gExternalCeilingKhz;   /* UniXNU-piano: adreno830_dcvs_set_ceiling's kHz (any thread), read by init and the service tick */
 constexpr uint32_t DisplayBoundBusyPermille=30;
-// Sheng's A740 floor is GPU level 6 (550 MHz, about 10.7 GB/s). Find the first A830 OPP meeting both with its nominal bus vote.
-constexpr uint32_t DisplayFloorKhz=550000,DisplayFloorDdrKbps=10687500;
 /* gDisplayBoundEnabledAtNs: the light floor's switch (machdep.piano_gpu_dcvs_display_bound, 0 off). gDisplayActivityNs: PianoDpu's last
  * input report or lit-burst swap, still recorded for that feed (adreno830_dcvs_display_activity) and read by no rule since
  * 2026-12-20, when the jump to the top it gated was removed (A830Dcvs::decide). */
@@ -101,11 +101,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     underrunStreak_=0;underrunAt_=0;busMax_=floorRaised_=false;
     for(auto &slot:deadlineInbox_)slot={};
     for(auto &entry:deadlines_)entry={};
+    lastFrameDue_=0;frameEpoch_=power_->gmuEpoch();frameBase_=0;
     deadlineGeneration_=0;deadlineBoostUntil_=0;deadlineBoostLevel_=0;
-#ifdef ADRENO830_MACOS
-    windowsPaused_=false;quietDownAt_=0;
-    gpuLoadHistory_.reset();
-    __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
     displayFloor_=0;
     for(uint8_t level=1;level<=table_.count;++level) {
         const Adreno830Level &opp=table_.levels[level-1];
@@ -114,6 +111,10 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
             break;
         }
     }
+#ifdef ADRENO830_MACOS
+    windowsPaused_=false;quietDownAt_=0;
+    gpuLoadHistory_.reset();
+    __atomic_store_n(&gpuLoad_,0ull,__ATOMIC_RELAXED);
     lastLightNs_=0;
     activeIdleFloor_=config.activeIdleMin && config.governor && config.qualification607 && config.qualificationR3b &&
                      config.kgsl && floor_==2 && khz(1)==160000 && khz(2)==222000?floor_:0;
@@ -313,12 +314,13 @@ void A830Dcvs::noteLateFrame(uint32_t) {__atomic_fetch_add(&late_,1u,__ATOMIC_RE
 void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
 {
     const uint64_t generation=__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
+    const uint32_t epoch=power_->gmuEpoch();
     if(!fence || !(generation&1u) || deadlineNs<=env_.nowNs(env_.context))return;
     // Slot states: free, producer-owned, published. Only the service thread consumes published slots.
     for(auto &slot:deadlineInbox_) {
         uint32_t expected=0;
         if(__atomic_compare_exchange_n(&slot.state,&expected,1u,false,__ATOMIC_ACQUIRE,__ATOMIC_RELAXED)) {
-            slot.fence=fence;
+            slot.fence=fence;slot.epoch=epoch;
             slot.generation=generation;
             slot.deadlineNs=deadlineNs;
             __atomic_store_n(&slot.state,2u,__ATOMIC_RELEASE);
@@ -454,6 +456,12 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         }
         /* After a wake, recovery, or submit-side restore, use the last acknowledged vote. */
         syncVoted(now);
+        const uint32_t epoch=power_->gmuEpoch();
+        if(frameEpoch_!=epoch) {
+            frameEpoch_=epoch;
+            frameBase_=0;lastFrameDue_=0;
+            for(auto &entry:deadlines_)entry={};
+        }
         /* 4. Window: two TEs when the display reports them, else the timer. */
         const bool teMode=!config_.kgsl && __atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE) &&
                           now-__atomic_load_n(&lastVsyncNs_,__ATOMIC_ACQUIRE)<ms(config_.teTimeoutMs);
@@ -520,6 +528,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         /* Asleep (or being recovered): no register, no vote. The GPU is idle, so the governor sits at the floor and
          * the next GMU start (HFI M9) gets the floor or a boost still running (A830PowerState adds its wake boosts). */
         haveSample_=false;
+        frameBase_=0;lastFrameDue_=0;
         deadlineBoostLevel_=0;deadlineBoostUntil_=0;
         for(auto &entry:deadlines_)entry={};
         account(now);
@@ -634,6 +643,7 @@ bool A830Dcvs::window(uint64_t now)
     const uint32_t vsyncs=__atomic_load_n(&vsyncs_,__ATOMIC_ACQUIRE);
     // XOCLK0 survives IFPC. A GMU restart can go unnoticed between polls, even if the new counter has overtaken the old one.
     if(!haveSample_ || epoch!=lastGmuEpoch_ || now<=lastSample_ || ticks<lastTicks_) {
+        lastBusyPermille_=0;
         lastGmuEpoch_=epoch;
         lastTicks_=ticks;lastSample_=lastWindow_=now;windowVsyncs_=vsyncs;haveSample_=true;
 #ifdef ADRENO830_MACOS
@@ -700,13 +710,16 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
 {
     if(!config_.governor)return fixedLevel();
     /* Demand: the frequency that would have kept this window at the target busy (75 %). */
-    const uint64_t current=khz(level_);
+    // Exclude the transient frame floor from policy even when retirement
+    // and window close share a tick. Residency still uses the actual ACK.
+    const uint8_t workLevel=frameBase_?min8(frameBase_,level_):level_;
+    const uint64_t current=khz(workLevel);
     const uint64_t demand=current*busyPermille/config_.targetBusyPermille;
     uint8_t policy=policy_;
     bool raised=false;
     /* Under thermal pressure (design: the filtered temperature within 5 C of the target or above it) the up rules step one
      * level per window at most: fewer bursts to levels the thermal loop then has to take back. */
-    const uint8_t oneUp=min8(uint8_t(level_+1),table_.count);
+    const uint8_t oneUp=min8(uint8_t(workLevel+1),table_.count);
     const bool pressure=thermalPressure();
     uint8_t activeFloor=floor_;
 #ifdef ADRENO830_MACOS
@@ -731,7 +744,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     if(lightActive && policy==table_.count)downMargin=1000;
 #endif
     if(busyPermille>=config_.upBusyPermille) {
-        const uint8_t jump=min8(uint8_t(level_+config_.upJump),table_.count);
+        const uint8_t jump=min8(uint8_t(workLevel+config_.upJump),table_.count);
         const uint8_t needed=levelAtLeast(uint32_t(demand*config_.upBoostPermille/1000));
         uint8_t up=max8(jump,needed);
         if(pressure && up>oneUp) {up=oneUp;++stats_.pressureSteps;}
@@ -742,7 +755,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
         uint8_t needed=levelAtLeast(uint32_t(demand*config_.upMarginPermille/1000));
         if(pressure && needed>oneUp) {needed=oneUp;++stats_.pressureSteps;}
         if(needed>policy) {policy=needed;raised=true;}
-    } else if(policy<level_ && demand>khz(policy)) {
+    } else if(policy<workLevel && demand>khz(policy)) {
         /* Under a boost: the governor level follows demand, so that the boost ends at the level the load needs, not at the floor. */
         policy=levelAtLeast(uint32_t(demand));down_=0;
     } else if(policy>activeFloor && demand*1000<=uint64_t(khz(uint8_t(policy-1)))*(policy>sustainLevel_?1000u:downMargin)) {
@@ -771,7 +784,7 @@ uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
     if(raised) {raisedLast_=true;down_=0;}
     /* Sustain: a burst stops at sustainLevel_; beyond it, or beyond the level reached so far, one level per sustainWindows windows
      * saturated in a row. What is already reached stays for the down rule to take back. */
-    if(busyPermille>=config_.upBusyPermille && level_>=sustainLevel_)++saturated_;
+    if(busyPermille>=config_.upBusyPermille && workLevel>=sustainLevel_)++saturated_;
     else saturated_=0;
     uint8_t limit=max8(sustainLevel_,policy_);
     if(saturated_>=config_.sustainWindows) {limit=min8(uint8_t(limit+1),table_.count);saturated_=0;}
@@ -829,6 +842,7 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
     const uint64_t generation=__atomic_load_n(&gDeadlineBoostGeneration,__ATOMIC_ACQUIRE);
     if(generation!=deadlineGeneration_) {
         for(auto &entry:deadlines_)entry={};
+        lastFrameDue_=0;
         deadlineGeneration_=generation;
     }
     deadlineBoostUntil_=0;deadlineBoostLevel_=0;
@@ -837,10 +851,10 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         if(entry.fence && (now>=entry.deadlineNs || fencePassed(retired,entry.fence)))entry={};
     for(auto &slot:deadlineInbox_) {
         if(__atomic_load_n(&slot.state,__ATOMIC_ACQUIRE)!=2u)continue;
-        const uint32_t fence=slot.fence;
+        const uint32_t fence=slot.fence,epoch=slot.epoch;
         const uint64_t deadline=slot.deadlineNs,submittedGeneration=slot.generation;
         __atomic_store_n(&slot.state,0u,__ATOMIC_RELEASE);
-        if(!(generation&1u) || submittedGeneration!=generation || deadline<=now || fencePassed(retired,fence))continue;
+        if(epoch!=frameEpoch_ || !(generation&1u) || submittedGeneration!=generation || deadline<=now || fencePassed(retired,fence))continue;
         DeadlineEntry *match=nullptr,*freeSlot=nullptr,*latest=nullptr;
         for(auto &entry:deadlines_) {
             if(entry.fence==fence) {match=&entry;break;}
@@ -852,25 +866,43 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
                 match->deadlineNs=deadline;
                 if(match->boostUntil>deadline)match->boostUntil=deadline;
             }
-        } else if(freeSlot) {
-            *freeSlot={fence,deadline,0,0};
-        } else if(latest && deadline<latest->deadlineNs) {
-            *latest={fence,deadline,0,0};
+        } else if(freeSlot || (latest && deadline<latest->deadlineNs)) {
+            // Only distinct forward deadlines advance cadence. A duplicate or
+            // out-of-order producer cannot restart the first-frame allowance.
+            const uint64_t spacing=!lastFrameDue_?UINT64_MAX:deadline>lastFrameDue_?deadline-lastFrameDue_:0;
+            if(spacing)lastFrameDue_=deadline;
+            *(freeSlot?freeSlot:latest)={fence,deadline,0,spacing,0};
         }
     }
     const uint64_t lead=ms(config_.deadlineLeadMs),hold=ms(config_.deadlineBoostHoldMs);
     for(auto &entry:deadlines_) {
         if(!entry.fence)continue;
-        const uint64_t trigger=entry.deadlineNs>lead?entry.deadlineNs-lead:0;
+        const bool first=entry.spacing>=ms(config_.burstGapMs);
+        const uint64_t trigger=!first && entry.deadlineNs>lead?entry.deadlineNs-lead:0;
         uint64_t next=trigger;
         if(now>=trigger) {
             if(!entry.boostUntil && config_.governor && hold) {
-                const uint64_t doubled=uint64_t(khz(max8(level_,wanted(now,false))))*2u;
-                entry.level=min8(levelAtLeast(doubled>UINT32_MAX?UINT32_MAX:uint32_t(doubled)),ceiling());
+                // The panel gives us deadlines, not render durations. At onset
+                // use the existing display OPP. Then reserve the lead time
+                // only if the last busy window would consume that headroom.
+                uint8_t ask=0;
+                if(first) {
+                    ask=displayFloor_;
+                } else if(entry.spacing>lead && haveSample_ && now>=lastSample_ &&
+                          now-lastSample_<=ms(config_.windowMs) && lastBusyPermille_>config_.lateBusyPermille) {
+                    // At most half the interval goes to headroom when
+                    // adjacent callbacks land unusually close together.
+                    const uint64_t reserve=lead<entry.spacing/2?lead:entry.spacing/2;
+                    const uint64_t work=uint64_t(khz(policy_))*lastBusyPermille_/1000;
+                    const uint64_t need=work*entry.spacing/(entry.spacing-reserve);
+                    ask=levelAtLeast(uint32_t(need>khz(table_.count)?khz(table_.count):need));
+                }
+                entry.level=min8(ask,min8(ceiling(),sustainLevel_));
+                if(entry.level<=wanted(now))entry.level=0;
                 entry.boostUntil=entry.deadlineNs-now>hold?now+hold:entry.deadlineNs;
-                ++stats_.deadlineBoosts;
+                if(entry.level)++stats_.deadlineBoosts;
             }
-            if(entry.boostUntil>now) {
+            if(entry.level && entry.boostUntil>now) {
                 deadlineBoostLevel_=max8(deadlineBoostLevel_,entry.level);
                 if(!deadlineBoostUntil_ || entry.boostUntil<deadlineBoostUntil_)deadlineBoostUntil_=entry.boostUntil;
             }
@@ -903,13 +935,15 @@ void A830Dcvs::steer(uint64_t now,bool resumed)
 #ifdef ADRENO830_MACOS
     idleMin=activeIdleFloor_ && __atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && activeIdleDue(now);
 #endif
-    const uint8_t level=wanted(now,idleMin);
+    const uint8_t base=wanted(now,idleMin);
+    const uint8_t level=deadlineBoostActive(now)?min8(max8(base,deadlineBoostLevel_),ceiling()):base;
     if(resumed && lastActiveLevel_) {
         __atomic_store_n(&stats_.lastResumeLevel,level,__ATOMIC_RELAXED);
         __atomic_fetch_add(&stats_.resumes,1u,__ATOMIC_RELAXED);
     }
-    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
+    const uint8_t bus=busOf(level);
     vote(now,level,bus,lastBusyPermille_,idleMin && level<floor_ && !power_->guardLimit());
+    if(level_==level)frameBase_=level>base?base:0;
 }
 
 uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
@@ -918,7 +952,6 @@ uint8_t A830Dcvs::wanted(uint64_t now,bool idleMin) const
     uint8_t level=idleMin?1:policy_;
     if(now<touchUntil_)level=max8(level,levelAtLeast(config_.touchBoostKhz));
     if(now<lateUntil_)level=max8(level,lateLevel_);
-    if(deadlineBoostActive(now))level=max8(level,deadlineBoostLevel_);
     if(now<__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE))level=max8(level,levelAtLeast(__atomic_load_n(&boostKhz_,__ATOMIC_ACQUIRE)));
     if(!idleMin)level=max8(level,floor_);
     if(!idleMin && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) && __atomic_load_n(&lastSubmitNs_,__ATOMIC_ACQUIRE)) {
