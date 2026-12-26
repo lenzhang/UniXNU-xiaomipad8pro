@@ -493,6 +493,51 @@ struct PlistView {
   uint64_t key(uint64_t dict,const char *name)const{uint64_t size;const uint8_t *b=body(dict,13,size);for(uint64_t i=0;i<size;++i)if(string(b[i],name))return b[size+i];CHECK(false);return 0;}
   int64_t integer(uint64_t id)const{uint64_t at=offset(id);CHECK(p[at]==0x13);return int64_t(vtwire::be64(p+at+1));}
 };
+static void gridWriterTests() {
+  using namespace vtwire;
+  constexpr unsigned cap=vtcontract::gridReplyCapacity();
+  uint8_t uuid[16]={0xf1,0x23};
+  unsigned cases=0;
+  for(bool wide:{false,true}) for(unsigned depth:{8,10}) {
+    const hevcfixture::Fixture fixture(depth);
+    codec::Config cfg;
+    CHECK(codec::parseHevc(fixture.hvcc.data(),unsigned(fixture.hvcc.size()),cfg));
+    Plist scratch;
+    uint8_t wire[cap];
+    Writer out(wire,cap);
+    CHECK(vtcontract::gridReply(out,uuid,cfg,wide,scratch));
+    if(!out.ok())return;
+    const unsigned needed=out.size();
+    Header h;
+    CHECK(header(wire,needed,h)&&h.type==cc("TDsr")&&!h.flags&&!h.request&&!memcmp(h.uuid,uuid,16));
+    Param canvas,requirements;
+    CHECK(param(wire,needed,cc(",cba"),canvas)&&canvas.type==cc("=pls"));
+    CHECK(param(wire,needed,cc(",tdr"),requirements)&&requirements.type==cc("=pls"));
+    CHECK(needed==HeaderBytes+32+canvas.size+requirements.size);
+    PlistView c(canvas.value,canvas.size),r(requirements.value,requirements.size);
+    uint64_t count;
+    const auto *formats=c.body(c.key(c.top,"PixelFormatType"),10,count);
+    CHECK(count&&c.integer(formats[0])==cc(depth==8?"420v":"x420"));
+    c.body(c.key(c.top,"IOSurfaceProperties"),13,count);
+    CHECK(r.p[r.offset(r.key(r.top,"DecoderCanClipEdges"))]==9);
+    auto limit=[&](const char *key){return r.integer(r.key(r.top,key));};
+    CHECK(limit("MaximumTileWidth")== (wide?8192:1920) && limit("MaximumTileHeight")== (wide?4352:1080));
+    CHECK(limit("MaximumCanvasWidth")==8192 && limit("MaximumCanvasHeight")==8192);
+    CHECK(limit("MaximumCanvasRowBytes")==16384);
+    CHECK(limit("TileWidthPixelAlignment")==2 && limit("TileHeightPixelAlignment")==2 && limit("TileByteAlignment")==1);
+    for(auto key:{"MinimumTileWidth","MinimumTileHeight","MinimumDecodableWidth","MinimumDecodableHeight"})CHECK(limit(key)==96);
+    for(unsigned n=0;n<=needed;++n){
+      uint8_t guard[cap+2];memset(guard,0x5b,sizeof guard);
+      Writer trial(guard+1,n);
+      const bool fits=vtcontract::gridReply(trial,uuid,cfg,wide,scratch);
+      CHECK(fits==(n==needed)&&trial.ok()==fits);
+      CHECK(guard[0]==0x5b&&guard[n+1]==0x5b);
+      if(fits)CHECK(trial.size()==needed&&!memcmp(guard+1,wire,needed));
+      ++cases;
+    }
+  }
+  std::printf("TDsr checked capacities %u writer bound %u\n",cases,cap);
+}
 static void capabilitiesTests(bool wide,bool hevcL61=false){
   using namespace vtwire;uint8_t bytes[4096];Plist p;
   const int items[]={vtcontract::inventoryEntry(p,false,wide,hevcL61),vtcontract::inventoryEntry(p,true,wide,hevcL61)};
@@ -976,6 +1021,7 @@ static void grantListTests() {
 }
 
 int main() {
+  gridWriterTests();
   grantListTests();
   refusedNoteTests();
   streamTests();displayGeometryTests();hevcContractTests();hevcConfigSeiTests();capabilitiesTests(false);capabilitiesTests(true);
