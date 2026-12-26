@@ -2488,6 +2488,7 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
          p.events & PIANO_CPS_EV_EXIT ? piano_cp_exit_name(p.exit_reason) : "", p.exit_faults, int(packUw / 1000), text);
   }
   const bool idle = S.st.state == PIANO_CPS_IDLE || S.st.state == PIANO_CPS_LATCHED;
+  if (idle && physicalGone && !p.handback && p.out.action == PIANO_CP_ACT_NONE) cp.disarm(bus);
   S.nextMs = now + (idle && !p.handback ? 1000u : 100u);
 }
 

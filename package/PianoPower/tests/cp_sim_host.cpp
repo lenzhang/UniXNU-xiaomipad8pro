@@ -46,6 +46,7 @@ struct Stats {
   uint64_t unauthenticated_on_ms = 0;   // the pump on while this attach's adapter has not passed MiPPS
   unsigned unstepped_starts = 0;  // the pump started on such a source (BUSOCP may stop it within one step)
   bool slept = false;
+  unsigned starts = 0, stops = 0, handbacks = 0;
 };
 
 struct Run {
@@ -69,6 +70,7 @@ struct Run {
   Stats go(uint32_t ms) {
     ctl.pc = &p.cfg;
     uint64_t next_tick = 0, next_gauge = 0, next_policy = 0;
+    bool stopped = false;
     p.gauge_worker();
     while (p.now < ms) {
       if (events) events(*this, p.now);
@@ -82,10 +84,27 @@ struct Run {
         Sensors s = p.sensors();
         s.sleep_request = sleep_req;
         C().tick(s, p, p);
+        if (real) {
+          const auto &plan = real->plan;
+          if (plan.out.action == PIANO_CP_ACT_START) {
+            ++st.starts;
+            stopped = false;
+          }
+          if (plan.out.action == PIANO_CP_ACT_STOP) ++st.stops;
+          if (plan.handback) ++st.handbacks;
+          if ((plan.handback || plan.sleep_ready) && (p.active || p.en_req || (p.r[reg::CTRL2] & PIANO_CP_CHG_EN)))
+            c.bad(p, "hand-back or sleep ready with CHG_EN");
+        }
         next_tick = p.now + C().period_ms() + p.bus_us / 1000;
         if (sleep_req && C().sleep_ready() && !asleep) {asleep = true; asleep_until = p.now + 4000; st.slept = true; st.sleep_ready_ms = p.now;}
       }
       if (p.active && p.attached && !p.mipps_legit) st.unauthenticated_on_ms += p.cfg.dt_ms;
+      if (real) {
+        const bool enabled = p.active || p.en_req || (p.r[reg::CTRL2] & PIANO_CP_CHG_EN);
+        if (enabled && !p.wd_on()) c.bad(p, "CHG_EN without watchdog");
+        if (stopped && enabled) c.bad(p, "re-enabled after STOP without a fresh start");
+        if (st.stops && !enabled && !real->drv.switching()) stopped = true;
+      }
       c.check(p, sleep_req && !asleep, stalled || asleep, asleep);
       if (p.active) {ibus_on_sum += p.ibus_ma; ++ibus_on_n; if (!st.first_on_ms) st.first_on_ms = p.now; st.last_on_ms = p.now;}
       if (p.active && p.attached && p.powered() && p.mode != Plant::Mode::pps && p.mode != Plant::Mode::qc) st.on_unstepped_ms += p.cfg.dt_ms;
@@ -228,6 +247,7 @@ static void apply(Run &r, const Sens *x) {
   r.p.wd_ms = x->wd_ms; r.p.en_latency_ms = x->en_ms; r.p.auto_inc = x->auto_inc;
 }
 static unsigned fuzz(unsigned fuzz_n, const struct Sens *x);
+static Stats episode(size_t n, const Sens *x, bool trace, std::string &note);
 static Stats run_one(const Scenario &sc, uint32_t mut, uint64_t seed = 7, const Sens *x = nullptr) {
   Run r;
   if (const char *m = std::getenv("CPSIM_MUT")) mut = uint32_t(std::strtoul(m, nullptr, 0));
@@ -345,6 +365,11 @@ int main(int argc, char **argv) {
     {"PPS step latency 5 s", {0, 5000, false, true}},
     {"pack current sign inverted", {0, 60, true, true}},
   };
+  // Always replay the corrupted STOP, even in the short sanitizer suite.
+  std::string why;
+  const Stats stop = episode(21614, &sens[0], false, why);
+  CHECK(stop.starts == 1 && stop.cp_on_ms && stop.stops && stop.handbacks == 1 && stop.slept && !stop.violations,
+        "STOP 21614: %u starts, %u stops, %u handbacks, slept %d, %s", stop.starts, stop.stops, stop.handbacks, stop.slept, why.c_str());
   unsigned real_ok = 0, real_n = 0;
   for (const auto &x : sens) {
     if (only && !std::strstr(x.name, only) && !std::getenv("CPSIM_ALLSENS")) {}
@@ -391,9 +416,22 @@ static unsigned fuzz(unsigned fuzz_n, const Sens *x) {
   std::vector<uint8_t> on(fuzz_n);
   parallel(fuzz_n, [&](size_t n) {
     if (ep && size_t(std::atoi(ep)) != n) return;
+    on[n] = episode(n, x, ep != nullptr, note[n]).cp_on_ms > 0;
+  });
+  for (unsigned n = 0; n < fuzz_n; ++n) {
+    ran += on[n];
+    if (note[n].empty()) continue;
+    if (first.empty()) first = "episode " + std::to_string(n);
+    if (++bad <= (std::getenv("CPSIM_SHOW") ? 1000u : 4u)) std::printf("  fuzz episode %u: %s\n", n, note[n].c_str());
+  }
+  std::printf("fuzz%s: %u episodes (the pump ran in %u), %u unsafe%s%s\n", x ? " (integrated)" : " (reference)", fuzz_n, ran, bad, first.empty() ? "" : "; first: ", first.c_str());
+  return bad;
+}
+
+static Stats episode(size_t n, const Sens *x, bool trace, std::string &note) {
     std::mt19937_64 g(20261123 + 0x9e3779b97f4a7c15ull * n);
     Run r;
-    if (ep && size_t(std::atoi(ep)) == n) {r.ctl.trace = true; r.p.wlog = std::getenv("CPSIM_WLOG") != nullptr;}
+    if (trace) {r.ctl.trace = true; r.p.wlog = std::getenv("CPSIM_WLOG") != nullptr;}
     r.p.rng.seed(g());
     std::uniform_real_distribution<double> u(0, 1);
     const SrcKind kinds[] = {SrcKind::pps, SrcKind::pps, SrcKind::pps, SrcKind::qc3b, SrcKind::qc35, SrcKind::fixed_pd, SrcKind::qc3};
@@ -440,24 +478,15 @@ static unsigned fuzz(unsigned fuzz_n, const Sens *x) {
       }
     };
     apply(r, x);
-    if (ep && size_t(std::atoi(ep)) == n && r.real) {r.real->trace = true; r.p.wlog = true;}
+    if (trace && r.real) {r.real->trace = true; r.p.wlog = true;}
     const Stats s = r.go(30000);
-    on[n] = s.cp_on_ms > 0;
     if (s.violations) {
       char head[200];
       std::snprintf(head, sizeof head, "src %d apdo %u mipps %d socA %.2f rA %.3f rB %.3f T %.0f;", int(r.p.src.kind), r.p.src.apdo_max_ma, int(r.p.src.mipps),
                     r.p.pk[0].soc, r.p.pk[0].r_ohm, r.p.pk[1].r_ohm, r.p.pk[0].temp_c);
-      note[n] = head;
-      for (const auto &e : evs) {std::snprintf(head, sizeof head, " ev%d@%llu(%.2f)", e.kind, (unsigned long long)e.t, e.a); note[n] += head;}
-      note[n] += "\n    " + s.v[0];
+      note = head;
+      for (const auto &e : evs) {std::snprintf(head, sizeof head, " ev%d@%llu(%.2f)", e.kind, (unsigned long long)e.t, e.a); note += head;}
+      note += "\n    " + s.v[0];
     }
-  });
-  for (unsigned n = 0; n < fuzz_n; ++n) {
-    ran += on[n];
-    if (note[n].empty()) continue;
-    if (first.empty()) first = "episode " + std::to_string(n);
-    if (++bad <= (std::getenv("CPSIM_SHOW") ? 1000u : 4u)) std::printf("  fuzz episode %u: %s\n", n, note[n].c_str());
-  }
-  std::printf("fuzz%s: %u episodes (the pump ran in %u), %u unsafe%s%s\n", x ? " (integrated)" : " (reference)", fuzz_n, ran, bad, first.empty() ? "" : "; first: ", first.c_str());
-  return bad;
+    return s;
 }

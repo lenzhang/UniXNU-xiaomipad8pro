@@ -178,13 +178,8 @@ inline bool Sc8541::setBusOcp(I2cBus &bus, uint32_t ma)
   return true;
 }
 
-inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
+inline bool Sc8541::armWatchdog(I2cBus &bus)
 {
-  if (lost_ || !present_ || switching_ || guardAtMs_) return false;   // a stop's guard must finish first
-  // VAC OVP: never written; it must read the stock field
-  uint8_t usbovp = 0;
-  if (!readReg(bus, PIANO_CP_REG_USBOVP, &usbovp)) return false;
-  if ((usbovp & PIANO_CP_USBOVP_MASK) != PIANO_CP_USBOVP_STOCK) {faults_ |= PIANO_CP_FAULT_VACOVP; return false;}
   // the watchdog first (its saved field kept for the release)
   if (!wdOwned_) {
     uint8_t ctrl3 = 0;
@@ -192,7 +187,17 @@ inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
     wdSaved_ = ctrl3 & PIANO_CP_WD_MASK;
     wdOwned_ = true;
   }
-  if (!writeChecked(bus, PIANO_CP_REG_CTRL3, PIANO_CP_WD_MASK, PIANO_CP_WD_ACTIVE)) return false;
+  return writeChecked(bus, PIANO_CP_REG_CTRL3, PIANO_CP_WD_MASK, PIANO_CP_WD_ACTIVE);
+}
+
+inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
+{
+  if (lost_ || !present_ || switching_ || guardAtMs_) return false;   // a stop's guard must finish first
+  // VAC OVP: never written; it must read the stock field
+  uint8_t usbovp = 0;
+  if (!readReg(bus, PIANO_CP_REG_USBOVP, &usbovp)) return false;
+  if ((usbovp & PIANO_CP_USBOVP_MASK) != PIANO_CP_USBOVP_STOCK) {faults_ |= PIANO_CP_FAULT_VACOVP; return false;}
+  if (!armWatchdog(bus)) return false;
   lastKickMs_ = clock_.nowMs(clock_.ctx);
   // the protections and the ADC, every one read back
   uint32_t ocp = busocpMa ? busocpMa : PIANO_CP_BUSOCP_START_MA;
@@ -211,8 +216,11 @@ inline bool Sc8541::start(I2cBus &bus, uint32_t busocpMa)
     {PIANO_CP_REG_ADC_CTRL2, 0xff, 0},
     {PIANO_CP_REG_ADC_CTRL1, 0xc3, PIANO_CP_ADC_EN},
   };
-  for (const auto &w : seq)
+  for (const auto &w : seq) {
+    // Even the bypass write could be disturbed into a delayed enable.
+    if (w.reg == PIANO_CP_REG_CTRL2) cancelEnable_ = true;
     if (!writeChecked(bus, w.reg, w.mask, w.value)) {stop(bus, 0x41524d00u /* 'ARM' */); return false;}
+  }
   busocpMa_ = ocp;
   // CHG_EN: read-modify-write; it reads back set only some time later, so the session checks it at its next poll
   ctrl2ShadowValid_ = false;
@@ -248,7 +256,6 @@ inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
   if (!present_) return;
   stopProven_ = false;
   enabledSeen_ = false;
-  // CHG_EN = 0 whatever the register reads (the bits beside it as read; if the read fails, try once more, then the watchdog)
   // sim (fork B): the bits beside CHG_EN from two agreeing reads, else from the value verified at the start (a read corrupted on
   // the wire must not reach another CTRL2 field); EN_BYPASS is always cleared by a stop
   uint8_t ctrl2 = 0, again = 0;
@@ -258,11 +265,21 @@ inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
   const uint8_t base = agree ? ctrl2 : ctrl2Shadow_;
   const bool read = agree || ctrl2ShadowValid_;
   const uint8_t stopBits = PIANO_CP_CHG_EN | PIANO_CP_EN_BYPASS;
-  // Even two clear reads can precede a pending enable's readback latency.
-  const bool clear = !wasOn && !wdOwned_ && agree && !((ctrl2 | again) & stopBits);
-  if (clear || (read && bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) == I2cResult::ok)) {
-    busErrors_ = 0;
-  } else {
+  // Only a start can owe cancellation before CHG_EN becomes visible. After that,
+  // never turn a noisy observation of an off stage into another CTRL2 write.
+  // A failed or conflicting observation still needs the full delayed guard.
+  // BYPASS alone is not an enable. It is cleared and verified before every
+  // start. Do not repair it on an idle chip by writing the enable register.
+  const bool confirmed = b && (ctrl2 & again & PIANO_CP_CHG_EN);
+  if (wasOn || cancelEnable_ || confirmed) {
+    if (!wdOwned_) (void)armWatchdog(bus);  // unexpected ON after disarm: still attempt STOP on failure
+    if (read && bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) == I2cResult::ok) {
+      cancelEnable_ = false;
+      busErrors_ = 0;
+    } else {
+      busError();
+    }
+  } else if (!b) {
     busError();
   }
   // the latched status once per falling CHG_EN (the evidence)
@@ -274,6 +291,7 @@ inline bool Sc8541::guard(I2cBus &bus)
 {
   if (!guardAtMs_) return true;
   if (!guardDue(clock_.nowMs(clock_.ctx))) return false;
+  guardAtMs_ = 0;  // a shared-bus hook on the reads must not run this guard recursively
   uint8_t ctrl2 = 0;
   uint8_t confirm = 0;
   if (!readCtrl2(bus, &ctrl2) || !readCtrl2(bus, &confirm)) {
@@ -285,18 +303,19 @@ inline bool Sc8541::guard(I2cBus &bus)
   ctrl2 |= confirm;
   if (ctrl2 & PIANO_CP_CHG_EN) {
     faults_ |= PIANO_CP_FAULT_STOP_STUCK;
-    guardAtMs_ = 0;
     stop(bus, stopReason_);           // again, as long as it takes
     return false;
   }
-  guardAtMs_ = 0;
   ctrl2Valid_ = stopProven_ = true;
-  chgEn_ = false;
-  // CHG_EN reads clear: the watchdog back to its own field (only when the driver still may write)
-  if (wdOwned_ && wdSaved_ >= 0 && !lost_ &&
-      writeChecked(bus, PIANO_CP_REG_CTRL3, PIANO_CP_WD_MASK, uint8_t(wdSaved_)))
-    wdOwned_ = false;
+  chgEn_ = cancelEnable_ = false;
   return true;
+}
+
+inline void Sc8541::disarm(I2cBus &bus)
+{
+  // STOP retries, the buck barrier and hand-back all run with the watchdog retained.
+  if (!wdOwned_ || lost_ || switching_ || guardAtMs_ || !stopProven_ || !ctrl2Valid_ || chgEn_) return;
+  if (writeChecked(bus, PIANO_CP_REG_CTRL3, PIANO_CP_WD_MASK, uint8_t(wdSaved_))) wdOwned_ = false;
 }
 
 inline uint64_t Sc8541::nextDeadline() const

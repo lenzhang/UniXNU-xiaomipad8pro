@@ -178,6 +178,7 @@ struct RealController final : Controller {
       q.push_back({now + rc.step_latency_ms, prop::FIXED_MV, 5000});
       pps_taken = 0; pps_ack = 0;
     }
+    if (!s.attached && !plan.owns_volt && !plan.handback && plan.out.action == PIANO_CP_ACT_NONE) drv.disarm(bus);
     sleep_ok = plan.sleep_ready && !mipps_running && !piano_mipps_cleanup_pending(&m);   // no sleep in an authentication
   }
 };

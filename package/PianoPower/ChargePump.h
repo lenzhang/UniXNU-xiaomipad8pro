@@ -12,10 +12,10 @@
 //     of ChargePumpSession.c admitted (an authenticated adapter, charge, cell voltage, temperatures, connector).
 //   - Allowlist: a write must match one row of kCpAllowed (register, mask, value range); anything else is refused before the bus.
 //   - Read-back: every write is followed by a read of the same register; a masked mismatch is a fault: CHG_EN off, CP lost until
-//     the next attach (renew). The one exception is the stop itself (CHG_EN = 0 is written whatever the register reads), followed by a guard read
+//     the next attach (renew). The one exception is the stop itself (the first clear cancels even a latent enable), followed by a guard read
 //     kCpGuardMs later that stops it again while it still reads set (the CHG_EN read-back latency).
 //   - Watchdog: the SC8541's own watchdog (CTRL3 WD field) is enabled before CHG_EN and kicked every kCpKickMs from the worker; the
-//     kick runs ahead of any gauge transaction on the shared bus when it is due. A host stall stops switching in hardware.
+//     kick runs ahead of any gauge transaction on the shared bus when it is due. The independent timeout on a host stall is unverified.
 //   - Bus: a stuck bus (SDA held low) gets the 9-clock recovery of Gauge.h; if the bus does not come back, or kCpMaxBusErrors
 //     transactions fail in a row, the CP is lost for this attach (no more writes; the session falls back to the buck).
 #ifndef PIANO_POWER_CHARGE_PUMP_H
@@ -204,8 +204,10 @@ class Sc8541 {
   bool start(I2cBus &bus, uint32_t busocpMa);    // the watchdog, the protections, the ADC, then CHG_EN
   bool setBusOcp(I2cBus &bus, uint32_t ma);      // clamped to [1000, 7000]
   bool kick(I2cBus &bus);                        // the CTRL3 watchdog write (forced even if unchanged), read back
-  void stop(I2cBus &bus, uint32_t reason);       // CHG_EN = 0 whatever it reads; the guard follows
-  bool guard(I2cBus &bus);                       // after PIANO_CP_GUARD_MS: still set -> stop again; clear -> release the watchdog
+  void stop(I2cBus &bus, uint32_t reason);       // cancel a pending enable even if it still reads clear
+  bool guard(I2cBus &bus);                       // after PIANO_CP_GUARD_MS: still set -> stop again; clear -> prove off
+
+  void disarm(I2cBus &bus);                     // detached and retired, after the guard and source hand-back
 
   // Scheduling (the worker's deadlines): the kick runs before any other transaction on the shared bus when due.
   bool kickDue(uint64_t now) const { return switching_ && now >= lastKickMs_ + PIANO_CP_KICK_MS; }
@@ -231,11 +233,12 @@ class Sc8541 {
   uint32_t faults_ = 0, busErrors_ = 0, busocpMa_ = 0, stopReason_ = 0;
   uint64_t lastKickMs_ = 0, guardAtMs_ = 0;
   uint8_t ctrl2Shadow_ = 0;          // sim (fork B): CTRL2 verified at the start, without CHG_EN / EN_BYPASS
-  bool ctrl2ShadowValid_ = false;
+  bool ctrl2ShadowValid_ = false, cancelEnable_ = false;
   uint8_t stat_[PIANO_CP_STAT_BYTES] = {};   // 0x13..0x1c as read at the last falling CHG_EN
   bool statValid_ = false;
   bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
 
+  bool armWatchdog(I2cBus &bus);
   bool writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value);
   bool readReg(I2cBus &bus, uint8_t reg, uint8_t *value);
   void busError();

@@ -46,6 +46,7 @@ struct Sc8541Sim : Dev {
   unsigned chgEnLatencyMs = 50;    // CHG_EN reads set this long after it is written
   uint64_t chgEnSetAtMs = 0;
   bool chgEn = false;              // the stage's real state
+  uint8_t ctrl2ReadFlip = 0, ctrl2WriteFlip = 0;   // disturbances on the next read/write
   unsigned stopIgnoredCount = 0;   // the next n CHG_EN clears do not take
   unsigned wdPeriodMs = 5000;      // the hardware watchdog (the model's choice; the real period is open, CP-SPEC.md 3)
   uint64_t lastWdWriteMs = 0;
@@ -74,7 +75,9 @@ struct Sc8541Sim : Dev {
     reads++;
     if (r == PIANO_CP_REG_CTRL2) {
       const bool shown = chgEn && clk->ms() >= chgEnSetAtMs + chgEnLatencyMs;
-      return uint8_t((regs[r] & ~PIANO_CP_CHG_EN) | (shown ? PIANO_CP_CHG_EN : 0));
+      const uint8_t flip = ctrl2ReadFlip;
+      ctrl2ReadFlip = 0;
+      return uint8_t(((regs[r] & ~PIANO_CP_CHG_EN) | (shown ? PIANO_CP_CHG_EN : 0)) ^ flip);
     }
     return regs[r];
   }
@@ -86,6 +89,8 @@ struct Sc8541Sim : Dev {
     if (int(r) == stuckReg || writes == ignoreWrite) return;
     if (r == PIANO_CP_REG_CTRL3) lastWdWriteMs = clk->ms();
     if (r == PIANO_CP_REG_CTRL2) {
+      v ^= ctrl2WriteFlip;
+      ctrl2WriteFlip = 0;
       const bool on = v & PIANO_CP_CHG_EN;
       if (on && !chgEn) {chgEn = true; chgEnSetAtMs = clk->ms(); lastWdWriteMs = clk->ms() > lastWdWriteMs ? lastWdWriteMs : clk->ms();}
       if (!on && chgEn) {
@@ -281,12 +286,49 @@ static void testStart()
   r.drv.readCtrl2(r.i2c, &c2);
   CHECK(c2 & PIANO_CP_CHG_EN, "CHG_EN reads set after its latency");
   CHECK(r.drv.takeFaults() == 0, "no faults on a clean start");
-  // stop, guard, watchdog released to the saved field
+  // stop, guard, final disarm to the saved field
   r.drv.stop(r.i2c, 7);
   CHECK(!r.cp.chgEn && !r.drv.switching(), "stopped");
   r.advanceMs(PIANO_CP_GUARD_MS + 1);
   CHECK(r.drv.guard(r.i2c), "guard: clear");
+  CHECK((r.cp.regs[PIANO_CP_REG_CTRL3] & 0x1c) == PIANO_CP_WD_ACTIVE, "watchdog retained through hand-back");
+  r.drv.disarm(r.i2c);
   CHECK((r.cp.regs[PIANO_CP_REG_CTRL3] & 0x1c) == 0x04, "watchdog field back to the saved 0x04");
+}
+
+// Pin the corruptions to transactions even if the simulator's random stream shifts.
+static void testStopReplay()
+{
+  Rig r;
+  r.hook();
+  CHECK(r.drv.probe(r.i2c) && r.drv.start(r.i2c, 3750), "start");
+  r.advanceMs(100);
+  r.cp.ctrl2WriteFlip = 0x40;
+  r.drv.stop(r.i2c, 7);
+  CHECK(!r.cp.chgEn && r.drv.stopPending(), "first STOP cleared CHG_EN");
+  r.advanceMs(550);
+  CHECK(r.drv.guard(r.i2c), "first clear guard");
+  const unsigned writes = r.cp.writes;
+  r.advanceMs(550);
+  r.cp.ctrl2ReadFlip = PIANO_CP_CHG_EN;
+  r.cp.ctrl2WriteFlip = PIANO_CP_CHG_EN;
+  r.drv.stop(r.i2c, 7);
+  r.drv.disarm(r.i2c);
+  piano_cp_in in{};
+  r.drv.fill(&in);
+  CHECK(r.drv.stopPending() && !in.stop_proven && !r.drv.start(r.i2c, 3750), "retry needs new proof");
+  CHECK(r.cp.writes == writes && !r.cp.chgEn && r.cp.ctrl2WriteFlip, "no repeat write on disagreement");
+  CHECK((r.cp.regs[PIANO_CP_REG_CTRL3] & PIANO_CP_WD_MASK) == PIANO_CP_WD_ACTIVE, "no premature disarm");
+  r.advanceMs(550);
+  CHECK(!r.cp.chgEn && r.drv.guard(r.i2c), "no delayed re-enable");
+  r.drv.fill(&in);
+  CHECK(in.stop_proven && in.ctrl2_valid && !in.switching, "fresh off proof");
+  r.drv.disarm(r.i2c);
+  r.cp.ctrl2WriteFlip = 0;
+  r.cp.chgEn = true;
+  r.drv.stop(r.i2c, 7);
+  CHECK(!r.cp.chgEn && (r.cp.regs[PIANO_CP_REG_CTRL3] & PIANO_CP_WD_MASK) == PIANO_CP_WD_ACTIVE,
+        "confirmed unexpected enable after release gets watchdog and STOP");
 }
 
 static void testVacOvp()
@@ -749,6 +791,7 @@ int main()
   testGaugeNeverWritten();
   testProbe();
   testStart();
+  testStopReplay();
   testVacOvp();
   testReadback();
   testNak();
