@@ -20,7 +20,13 @@
 #define PIANO_WIFI_CURRENT_JOIN_SYSCTL "machdep." PIANO_WIFI_CURRENT_JOIN_OID
 #define PIANO_WIFI_PROFILE_PATH "/private/var/db/piano-wifi/profile"
 
-enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1, PianoWifiSecSae = 2 };
+enum { PianoWifiSecOpen = 0, PianoWifiSecWpa2Psk = 1, PianoWifiSecSae = 2,
+       PianoWifiSecEnterprise = 3, PianoWifiSecEnterprise256 = 4 };
+
+static inline int piano_wifi_managed(uint8_t mode)
+{
+  return mode == PianoWifiSecEnterprise || mode == PianoWifiSecEnterprise256;
+}
 enum { PianoWifiProfileBssid = 1u << 0, PianoWifiProfileMac = 1u << 1 };
 
 struct piano_wifi_profile {
@@ -89,6 +95,8 @@ static inline const char *piano_wifi_profile_problem(const struct piano_wifi_pro
   if (p->ssid_len < 1 || p->ssid_len > 32) return "a network name that is not 1 to 32 bytes";
   if (p->security == PianoWifiSecOpen) {
     if (p->psk_len) return "a passphrase for an open network";
+  } else if (piano_wifi_managed(p->security)) {
+    if (p->psk_len) return "Personal credential on a managed profile";
   } else if (p->security == PianoWifiSecSae) {
     const char *problem = piano_wifi_sae_password_problem(p->psk, p->psk_len);
     if (problem) return problem;
@@ -121,6 +129,8 @@ static inline const char *piano_wifi_security_name(uint8_t security)
   return security == PianoWifiSecOpen ? "open"
          : security == PianoWifiSecWpa2Psk ? "WPA2-PSK"
          : security == PianoWifiSecSae ? "WPA3-SAE"
+         : security == PianoWifiSecEnterprise ? "WPA2-Enterprise"
+         : security == PianoWifiSecEnterprise256 ? "802.1X-SHA256"
                                        : "unknown";
 }
 

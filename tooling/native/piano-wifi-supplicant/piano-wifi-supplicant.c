@@ -49,6 +49,8 @@
 #include "../../../package/PianoWifi/PianoWifiNet.h"
 #include "../../../package/PianoWifi/WifiProfile.h"
 #include "SaeCrypto.h"
+#include "ManagedJoin.h"
+#include <time.h>
 
 #define DEFAULT_PROFILE PIANO_WIFI_PROFILE_PATH
 
@@ -277,6 +279,8 @@ static int parse_key_data(const uint8_t *d, size_t n, const uint8_t *ap_rsn, siz
 
 // ------------------------------------------------------------------------------------------------------- the exchange
 struct handshake {
+  struct managed_join managed;
+  uint8_t system_pmk[32];
   uint32_t generation;
   int state;                        // 0 waiting for message 1, 1 message 2 sent, 2 done (keys handed over)
   uint8_t aa[6], spa[6], anonce[32], snonce[32], replay[8];
@@ -324,13 +328,13 @@ static int send_request(send_fn send, void *ctx, uint16_t type, uint32_t generat
 
 static bool uses_pmf_akm(uint8_t akm)
 {
-  return akm == 6 || akm == 8;
+  return akm == 5 || akm == 6 || akm == 8;
 }
 
 static uint8_t descriptor_version(uint8_t akm)
 {
   if (akm == 8) return 0;   // AKM-defined AES-CMAC
-  return akm == 6 ? 3 : 2;
+  return uses_pmf_akm(akm) ? 3 : 2;
 }
 
 static void derive_ptk(const uint8_t pmk[32], struct handshake *h)
@@ -482,7 +486,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     int rc = send_eapol(send, ctx, h, out, n);
     say("four-way message 1 (%zu bytes) answered with message 2 (%zu bytes): %d", len, n, rc);
     h->state = 1;
-    return 0;
+    return rc && managed_akm(h->akm) ? -1 : 0;
   }
   if ((info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC) && (info & KI_INSTALL)) {  // message 3
     if (h->state < 1) { say("four-way message 3 before message 1: ignored"); return 0; }
@@ -523,7 +527,7 @@ static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f
     say("keys handed over: pairwise %d, group (index %u, %zu bytes) %d%s%d", r1, gtk_index, gtk_len, r2,
         igtk_len ? ", integrity group key (cipher 7) " : "", r3);
     h->state = 2;
-    return (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;   // a failed IGTK install must not open the link
+    return ((!managed_akm(h->akm) || !rc) && r1 == 0 && r2 == 0 && r3 == 0) ? 1 : -1;   // a failed IGTK install must not open the link
   }
   if (!(info & KI_PAIRWISE) && (info & KI_ACK) && (info & KI_MIC)) {                      // group message 1 (a rekey)
     uint8_t mic[16];
@@ -764,6 +768,22 @@ static int open_port(void)
   return s;
 }
 
+static void process_key(struct handshake *h, const uint8_t *pmk, const uint8_t *pdu, size_t size, time_t *started)
+{
+  int rc = on_eapol(pmk, h, pdu, size, sock_send, NULL);
+  if (rc == 1) {
+    rc = send_request(sock_send, NULL, PIANO_WIFI_8021X_AUTHORIZE, h->generation, 0);
+    say("authorize sent: %d", rc);
+    *started = 0;
+  }
+  if (rc < 0) {
+    send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h->generation, 15);
+    say("left the association (generation %u)", h->generation);
+    if (managed_akm(h->akm)) wipe(h, sizeof *h);
+    *started = 0;
+  }
+}
+
 static int run(const char *profile_path, bool once)
 {
   struct pmk_state ps = {0};
@@ -785,6 +805,13 @@ static int run(const char *profile_path, bool once)
   for (;;) {
     uint8_t msg[PIANO_WIFI_8021X_MSG_MAX];
     ssize_t n = recv(gSock, msg, sizeof msg, 0);
+    const int receive_error = errno;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000;
+    if (managed_expired(&h.managed, now)) {
+      send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
+      wipe(&h, sizeof h);
+    }
+    errno = receive_error;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
@@ -806,7 +833,7 @@ static int run(const char *profile_path, bool once)
       if (profile_from_wire(&wire, &menu_profile)) {
         menu_profile_valid = true;
         menu_profile_generation = wire.generation;
-        if (menu_profile_generation == h.generation && (menu_profile.wpa2 || menu_profile.sae) && !set_pmk_profile(&menu_profile, &ps)) {
+        if (!managed_akm(h.akm) && menu_profile_generation == h.generation && (menu_profile.wpa2 || menu_profile.sae) && !set_pmk_profile(&menu_profile, &ps)) {
           menu_profile_valid = false;
           say("the menu join profile's key could not be derived (generation %u)", wire.generation);
         }
@@ -830,6 +857,12 @@ static int run(const char *profile_path, bool once)
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group;
         associated_at = time(NULL);
+        if (managed_akm(h.akm)) {
+          associated_at = 0;
+          managed_begin(&h.managed, h.generation, now);
+          wipe(msg, sizeof msg);
+          continue;
+        }
         say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): the four-way handshake's turn",
             l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
         if (menu_profile_valid && menu_profile_generation == l.generation && (menu_profile.wpa2 || menu_profile.sae)) {
@@ -869,36 +902,45 @@ static int run(const char *profile_path, bool once)
           say("the association's RSN elements refreshed (%zu and %zu bytes)", ap, own);
         }
       } else if (l.state == PIANO_WIFI_8021X_STATE_AUTHORIZED) {
+        if (h.managed.ready && l.generation == h.generation) h.managed.deadline_ms = 0;
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == PIANO_WIFI_8021X_STATE_IDLE) {
+        if (h.generation && h.generation != l.generation) continue;
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
-        wipe(h.ptk, sizeof h.ptk);
-        sae_clear(&h.sae);
-        h.sae_commit = h.sae_verified = false;
-        h.state = 0; associated_at = 0;
-        if (once && h.generation) break;
+        const bool done = once && h.generation;
+        wipe(&h, sizeof h);
+        associated_at = 0;
+        if (done) break;
+      }
+    } else if (hd.type == PIANO_WIFI_8021X_SYSTEM && body_len >= sizeof(struct piano_wifi_8021x_system)) {
+      const struct piano_wifi_8021x_system *result = (const void *)body;
+      if (managed_success(&h.managed, result->generation, now)) {
+        memcpy(h.system_pmk, result->prefix, sizeof h.system_pmk);
+        if (h.managed.held) {
+          process_key(&h, h.system_pmk, h.managed.first, h.managed.held, &associated_at);
+          managed_forget_frame(&h.managed);
+        }
       }
     } else if (hd.type == PIANO_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct piano_wifi_8021x_eapol)) {
       struct piano_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
-      if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
-      if (h.akm != 8 && !ps.have) {   // a PSK profile may have come after the association
-        if (menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
-        else load_pmk(profile_path, &ps);
-        if (!ps.have && nopmk_generation != h.generation) {
-          say("an EAPOL frame came, but there is no usable join profile: dropped (generation %u)", h.generation);
-          nopmk_generation = h.generation;
+      if (!h.generation || e.generation != h.generation || sizeof e + e.pdu_len > body_len) continue;
+      const uint8_t *pdu = body + sizeof e;
+      if (managed_akm(h.akm)) {
+        if (!memcmp(e.peer, h.aa, sizeof h.aa) && e.pdu_len >= K_DATA && pdu[1] == 3) {
+          if (!h.managed.ready) managed_hold(&h.managed, e.generation, h.akm, pdu, e.pdu_len, now);
+          else process_key(&h, h.system_pmk, pdu, e.pdu_len, &associated_at);
         }
-      }
-      int rc = on_eapol(ps.have ? ps.pmk : NULL, &h, body + sizeof e, e.pdu_len, sock_send, NULL);
-      if (rc == 1) {
-        int ra = send_request(sock_send, NULL, PIANO_WIFI_8021X_AUTHORIZE, h.generation, 0);
-        say("authorize sent: %d", ra);
-        associated_at = 0;
-      } else if (rc < 0) {
-        send_request(sock_send, NULL, PIANO_WIFI_8021X_LEAVE, h.generation, 15);
-        say("left the association (generation %u)", h.generation);
-        associated_at = 0;
+      } else {
+        if (h.akm != 8 && !ps.have) {   // a PSK profile may have come after the association
+          if (menu_profile_valid && menu_profile_generation == h.generation) set_pmk_profile(&menu_profile, &ps);
+          else load_pmk(profile_path, &ps);
+          if (!ps.have && nopmk_generation != h.generation) {
+            say("an EAPOL frame came, but there is no usable join profile: dropped (generation %u)", h.generation);
+            nopmk_generation = h.generation;
+          }
+        }
+        process_key(&h, ps.have ? ps.pmk : NULL, pdu, e.pdu_len, &associated_at);
       }
     } else if (hd.type == PIANO_WIFI_8021X_AUTH_RX && body_len == sizeof(struct piano_wifi_8021x_auth)) {
       struct piano_wifi_8021x_auth a;

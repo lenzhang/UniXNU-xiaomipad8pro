@@ -45,8 +45,88 @@ static std::vector<uint8_t> keyPdu(uint16_t info, uint16_t data = 0)
   return p;
 }
 
+static void managedReceipts()
+{
+  ManagedPort port;
+  NetKeys keys;
+  const uint64_t owner = 42, other = 43;  // opaque process lifetime handles
+  port.begin(71, 12);
+  CHECK(!port.observe(71, owner));
+  port.listening = true;
+  CHECK(!port.accept(71, owner) && !port.observe(71, 0));
+  CHECK(port.observe(71, owner) && port.observe(71, owner));
+  CHECK(!port.observe(71, other) && !port.accept(71, other));
+  CHECK(!port.accept(70, owner) && !port.deliver(71));
+  CHECK(port.accept(71, owner) && !port.accept(71, owner));
+  CHECK(!port.permitsKeys(71) && !port.deliver(72));
+  CHECK(port.deliver(71) && !port.deliver(71) && !port.accept(71, owner));
+  CHECK(!port.canAuthorize(71, keys, false));
+  // Only completion metadata, never key bytes.
+  auto complete = [&](bool group, unsigned index, bool success) {
+    keys.inFlight = true;
+    keys.inFlightGroup = group;
+    keys.inFlightIndex = index;
+    CHECK(!port.canAuthorize(71, keys, false));
+    netKeysDone(keys, success);
+  };
+  complete(false, 0, true);
+  CHECK(!port.canAuthorize(71, keys, false));
+  complete(true, 1, false);
+  CHECK(!port.canAuthorize(71, keys, false));
+  complete(true, 1, true);
+  CHECK(port.canAuthorize(71, keys, false) && !port.canAuthorize(71, keys, true));
+  complete(true, 4, true);
+  CHECK(port.canAuthorize(71, keys, true) && !port.canAuthorize(72, keys, true));
+  // A roam or reauthentication can retain the SET20 serial. It loses the receipt.
+  port.begin(72, 12);
+  port.listening = true;
+  CHECK(!port.accept(71, owner) && !port.accept(72, owner));
+  CHECK(!port.canAuthorize(72, keys, false));
+  CHECK(port.observe(72, other) && port.accept(72, other));
+  port.cancel(13); // refused trust
+  port.cancel(60);
+  CHECK(port.failure == 13 && !port.owner && !port.pending && !port.handed && !port.listening);
+  CHECK(!port.deliver(72) && !port.canAuthorize(72, keys, true));
+  port.begin(73, 13);
+  port.listening = true;
+  CHECK(port.observe(73, owner) && !port.accept(72, other) && !port.accept(72, owner));
+  CHECK(port.accept(73, owner) && port.deliver(73));
+  port.cancel(6); // loss of interface or sleep
+  CHECK(!port.canAuthorize(73, keys, false) && !port.permitsKeys(73));
+
+  uint8_t request[22] = {};
+  std::memcpy(request, kOwn, 6);
+  request[12] = 0x88; request[13] = 0x8e;
+  request[14] = 2; request[17] = 4; request[18] = 1; request[21] = 4;
+  CHECK(nativeEap(request, sizeof request, kOwn) && !nativeEap(request, sizeof request, kAp));
+  CHECK(!nativeEap(request, 21, kOwn));
+  EarlyRequest early;
+  early.hold(71, request, sizeof request);
+  request[19] = 7;
+  early.hold(71, request, sizeof request);
+  CHECK(!early.ready(71, false) && early.ready(71, true) && !early.bytes[19]);
+  CHECK(!early.ready(72, true) && !early.size && !early.bytes[12]);
+  early.hold(72, request, sizeof request);
+  early.clear();
+  CHECK(!early.ready(72, true) && !early.size && !early.bytes[19]);
+
+  std::memcpy(request, kAp, 6);
+  CHECK(!interfaceFrame(true, false, false, request, sizeof request, kAp));
+  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp));
+  request[15] = 1;
+  CHECK(interfaceFrame(true, true, false, request, sizeof request, kAp));
+  request[15] = 3;
+  CHECK(!interfaceFrame(true, true, true, request, sizeof request, kAp));
+  request[12] = 8; request[13] = 0;
+  CHECK(!interfaceFrame(true, true, false, request, sizeof request, kAp));
+  CHECK(interfaceFrame(true, true, true, request, sizeof request, kAp));
+  CHECK(!interfaceFrame(false, false, false, request, sizeof request, kAp));
+  CHECK(interfaceFrame(false, false, true, request, sizeof request, kAp));
+}
+
 int main()
 {
+  managedReceipts();
   CHECK(!piano_wifi_net_link_is_up(PIANO_WIFI_8021X_STATE_IDLE));
   CHECK(!piano_wifi_net_link_is_up(PIANO_WIFI_8021X_STATE_ASSOCIATED));
   CHECK(piano_wifi_net_link_is_up(PIANO_WIFI_8021X_STATE_AUTHORIZED));

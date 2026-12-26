@@ -354,8 +354,7 @@ inline const char *authUpperName(uint32_t upper)
 //   (WifiSta.h securityFits) — the rule FT_PSK has always had on the WPA2-PSK profile;
 // - the WPA2-PSK profile for WPA_PSK, WPA2_PSK, FT_PSK and SHA256_PSK (with the lane on, a SHA256_PSK network is joined by the
 //   PSK-SHA256 key management it asks for);
-// - a refusal for every other value: 8021X and its SHA-256, SHA-384 and fast-transition forms are enterprise (no supplicant of
-//   ours stands behind them), WPA and WPA2 alone are their enterprise selectors, and LEAP, WPS and WAPI are not spoken here.
+// - a refusal for every other value: 8021X and its SHA-256, SHA-384 and fast-transition forms are enterprise (handled separately for keyless SET20), WPA and WPA2 alone are their enterprise selectors, and LEAP, WPS and WAPI are not spoken here.
 enum : uint32_t { kAuthPathRefused = 0, kAuthPathWpa2Psk = 1, kAuthPathSae = 2 };
 constexpr uint32_t authPath27(uint32_t upper)
 {
@@ -961,6 +960,7 @@ struct Association {
   uint8_t opMode = kOpModeStation;
   uint32_t result = 0;
   uint32_t generation = 0;
+  uint32_t linkGeneration = 0;
   uint32_t state = kStateInit;
 };
 
@@ -991,6 +991,7 @@ inline Association associationFromSnapshot(const struct piano_wifi_assoc_snapsho
   next.opMode = raw.op_mode ? raw.op_mode : kOpModeStation;
   next.result = raw.associate_result;
   next.generation = raw.join_generation;
+  next.linkGeneration = raw.link_generation;
   next.state = raw.state;
   return next;
 }
@@ -1040,6 +1041,7 @@ inline const char *associateWaitOutcome(const struct piano_wifi_assoc_snapshot &
   if (raw.authorized) return "authorized";
   if (raw.associate_result == 2) return "failed";
   if (raw.associate_result == 9) return "timed out";
+  if (raw.associated && raw.link_generation && piano_wifi_managed(raw.auth_type)) return "associated for system EAP";
   if (elapsedNs >= uint64_t(kAssociateWaitMs) * 1000000ull) return raw.associated ? "associated, not yet authorized" : "timeout";
   return nullptr;
 }
@@ -1193,6 +1195,7 @@ struct Identity {
 
 // What the kext does after the answer, outside its lock.
 enum : uint32_t {
+  kDoSystemKey = 0x10, kDoSystemClear = 0x20,
   kDoPowerChanged = 0x1,   // post kEvPowerChanged
   kDoScanStarted = 0x2,    // request a radio refresh and arm the scan's completion
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
@@ -1366,7 +1369,9 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
   const bool modern = layout == sizeof(AssociateRequest27);
   const uint32_t path = modern ? authPath27(flags) : authPathLegacy(flags);
-  if (selector != 1 || (network->key_length ? path == kAuthPathRefused : flags != 0)) {
+  const bool managed = modern && !network->key_length &&
+      (flags == kAuthUpperWpa2 || flags == kAuthUpperSha2568021x);
+  if (selector != 1 || (network->key_length ? path == kAuthPathRefused : flags != 0 && !managed)) {
     associateProblem(a, kAssociateProblemAuth, layout);
     zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
     return false;
@@ -1393,7 +1398,8 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // The menu's WPA3 request (WPA3_SAE, FT_SAE) becomes the WPA3-SAE profile, the lane piano-wifi-sae gates at the level-7
   // boundary; the profile rule below refuses a derived PMK in it (a raw PSK is the WPA2 credential). Every other keyed request
   // stays WPA2-PSK.
-  p.security = !network->key_length ? PianoWifiSecOpen : path == kAuthPathSae ? PianoWifiSecSae : PianoWifiSecWpa2Psk;
+  p.security = managed ? (flags == kAuthUpperWpa2 ? PianoWifiSecEnterprise : PianoWifiSecEnterprise256)
+               : !network->key_length ? PianoWifiSecOpen : path == kAuthPathSae ? PianoWifiSecSae : PianoWifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -1586,6 +1592,20 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.effects |= kDoDisassociate;
       return a;
     case kCipherKey:
+      if (s.association.associated && piano_wifi_managed(s.association.authType)) {
+        // Read only the fixed native header here. The verified caller supplies
+        // the PMK prefix outside the state lock. Preauthentication is not a join.
+        uint32_t fields[4] = {};
+        if (rq.length < sizeof fields) { a.error = kErrInval; return a; }
+        if ((a.error = copyIn(rq, io, fields, sizeof fields))) return a;
+        if (fields[2] != 9) a.error = kErrUnsupported;
+        else if (fields[3] || !s.association.linkGeneration) a.error = kErrInval;
+        else if (!fields[1]) a.effects |= kDoSystemClear;
+        else if (fields[1] == 64 && rq.length >= sizeof fields + fields[1]) a.effects |= kDoSystemKey;
+        else a.error = kErrInval;
+        return a;
+      }
+      [[fallthrough]];
     case kAuthType:
     case kRsnIe:
       // The native supplicant owns the join.  airportd may still issue these
@@ -1737,7 +1757,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         b.rsnLength = s.associationRsnLength;
         for (unsigned i = 0; i < b.rsnLength; ++i) b.rsn[i] = s.associationRsn[i];
       }
-      if (s.association.authType == 2) b.capability |= kDot11CapEss | kDot11CapPrivacy;
+      if (s.association.authType != 1) b.capability |= kDot11CapEss | kDot11CapPrivacy;
       if (s.association.authType == 1) {
         b.capability = uint16_t((b.capability | 0x1) & ~0x10u);
         b.rsnLength = 0;
@@ -1753,7 +1773,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType:
-    w[0] = 1; w[1] = 1; w[2] = s.association.authType == 2 ? 0x10 : 0; w[3] = 0;
+    w[0] = 1; w[1] = 1; w[2] = s.association.authType == PianoWifiSecEnterprise ? uint32_t(kAuthUpperWpa2)
+        : s.association.authType == PianoWifiSecEnterprise256 ? uint32_t(kAuthUpperSha2568021x)
+        : s.association.authType == 2 ? 0x10u : 0u; w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;
   case kRsnIe:

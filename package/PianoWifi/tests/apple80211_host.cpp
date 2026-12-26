@@ -1707,6 +1707,29 @@ int main()
           a.associationProfileData.security == (upper == 4 ? 3 : 4));
   }
 
+  // Observe the link generation, distinct from SET20. SET3 reads metadata only.
+  for (uint8_t mode : {PianoWifiSecEnterprise, PianoWifiSecEnterprise256}) {
+    Rig r;
+    struct piano_wifi_assoc_snapshot raw = {};
+    raw.power = raw.associated = 1;
+    raw.join_generation = 10;
+    raw.link_generation = 75;
+    raw.auth_type = mode;
+    r.st.association = associationFromSnapshot(raw);
+    CHECK(r.st.association.linkGeneration == 75 && !r.st.association.authorized);
+    CHECK(associateWaitOutcome(raw, 10, 0) != nullptr);
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == (mode == PianoWifiSecEnterprise ? 4u : 0x800u));
+    r.put32(0, 1); r.put32(4, 64); r.put32(8, 9); r.put32(12, 0);
+    CHECK(r.ask(true, kCipherKey, 79).error == kErrInval);
+    CHECK(r.ask(true, kCipherKey, 148).effects == kDoSystemKey);
+    CHECK(r.ask(true, kCipherKey, 160).effects == kDoSystemKey);
+    r.put32(8, 7);
+    CHECK(r.ask(true, kCipherKey, 148).error == kErrUnsupported);
+    r.put32(8, 9); r.put32(4, 0);
+    CHECK(r.ask(true, kCipherKey, 148).effects == kDoSystemClear);
+    CHECK(!r.st.association.authorized);
+  }
+
   // ---- SET 20: both wire layouts become a level-7 profile; malformed requests are refused with a reason
   {
     Rig r;

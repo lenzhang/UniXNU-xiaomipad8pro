@@ -61,6 +61,14 @@ struct WifiJoinRequest {
       deadline = now + kTimeoutMs;   // the attempt phase begins when the worker takes the profile
     }
   }
+  // Start a bounded interactive EAP interval, then restore the normal
+  // four-way budget on the system result. Neither can revive an expired join.
+  bool managedPhase(uint32_t gen, uint64_t now, bool fourWay) {
+    if (!nativeOwner || !matchesStation(gen, now)) return false;
+    terminal = 0;
+    deadline = now + (fourWay ? kTimeoutMs : 60000);
+    return true;
+  }
   bool finish(uint32_t gen, uint32_t status, uint64_t now, uint32_t restart) {
     if (!gen || gen != generation || terminal) return false;
     // An authorization always wins, even past the deadline: a slow but

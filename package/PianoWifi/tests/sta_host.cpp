@@ -2057,6 +2057,41 @@ static void testNamedRefresh()
 
 int main()
 {
+  {
+    Sta station;
+    const uint8_t ssid[] = {1};
+    CHECK(staSetProfile(station, ssid, 1, PianoWifiSecEnterprise, nullptr));
+    auto &net = station.choice.net;
+    net.rsnElementLength = 22;
+    auto &sec = net.security;
+    sec.rsn = true;
+    sec.pairwise = 1u << kRsnCipherCcmp;
+    sec.groupCipher = kRsnCipherCcmp;
+    sec.akm = 1u << kRsnAkmPsk;
+    CHECK(!stadetail::securityFits(station));
+    sec.akm |= 1u << 1;
+    CHECK(stadetail::securityFits(station) && station.akm == 1 && !stadetail::staPmfActive(station));
+    station.security = PianoWifiSecEnterprise256;
+    CHECK(!stadetail::securityFits(station));
+    sec.akm |= 1u << 5;
+    CHECK(!stadetail::securityFits(station));
+    sec.rsnCaps = kRsnCapMfpCapable;
+    sec.mgmtCipher = kRsnMgmtCipherBipCmac128;
+    CHECK(stadetail::securityFits(station) && station.akm == 5 && stadetail::staPmfActive(station));
+    net.rsnElementLength = 0;
+    CHECK(!stadetail::securityFits(station));
+    WifiJoinRequest join;
+    join.accept(8, 1, 0);
+    join.consume(2);
+    CHECK(join.managedPhase(8, 3, false) && !join.result(11000));
+    CHECK(!join.managedPhase(7, 11000, true) && join.managedPhase(8, 11000, true));
+    CHECK(join.result(20500) == 9 && !join.managedPhase(8, 20500, false));
+    join.accept(9, 20600, 0);
+    join.consume(20601);
+    CHECK(!join.managedPhase(8, 20602, false));
+    join.cancel();
+    CHECK(!join.managedPhase(9, 20603, true));
+  }
   testNameScan();
   testNamedRefresh();
   testDescNamespaces();

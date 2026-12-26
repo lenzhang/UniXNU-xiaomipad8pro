@@ -6,10 +6,10 @@
  *   1. In the kernel, PianoWifi <-> PianoWifiEthernet (en0): 802.3 frames both ways and the link's state. PianoWifiEthernet
  *      links against PianoWifi (a library dependency).
  *   2. Kernel <-> user space, the 802.1X port: a kernel control socket (PF_SYSTEM / SYSPROTO_CONTROL, root only, one client at
- *      a time) over which the four-way handshake runs in user space. EAPOL frames come up on it (never on en0), EAPOL frames go
+ *      a time) over which the four-way handshake runs in user space. EAPOL-Key frames come up on it, EAPOL-Key frames go
  *      down on it, and the keys the handshake derives are installed and the port opened (authorized) through it.
  *
- * What never crosses either: the network's name, the passphrase and the PMK (user space has them: it wrote the join profile);
+ * Native managed EAP uses en0. Only the privileged control socket carries the system PMK or Personal menu profile.
  * the kext logs lengths and states only, never an address, a frame's bytes or a key.
  *
  * All multi-byte fields are little-endian (the tablet's own order). Every structure is packed and has a fixed size; a message
@@ -34,17 +34,23 @@ extern "C" {
  * borrowed for a synchronous copy. A nonzero return means accepted. `finish` flushes queued input and publishes link quality.
  * Sent frames: piano_wifi_net_send_packet queues the mbuf for PianoWifi's thread. Only while the link is up (after
  * authorization): ENETDOWN otherwise.
+ * Managed stations also have PianoLinkEap for native EAP alone, without carrier.
  * The link: `link(ctx, 1, mac)` when the port is authorized (open networks: right after the association; WPA2: when the
  * 802.1X client sends PIANO_WIFI_8021X_AUTHORIZE), `link(ctx, 0, mac)` when the association ends.
  * The completions: `sent(ctx, 1)` on PianoWifi's thread at most once per transmit turn that freed at least one slot of the
  * TX ring (never once per frame), so PianoWifiEthernet can resume pulling from the classq.
  * `sent` may be null. `ifindex` returns the BSD interface's index for a scoped route lookup, or zero before registration. */
-#define PIANO_WIFI_NET_VERSION 4u
+#define PIANO_WIFI_NET_VERSION 5u
+enum { PianoLinkDown, PianoLinkData, PianoLinkEap };
+int piano_wifi_net_system_eap(uint32_t generation, uint64_t owner, int operation, const uint8_t *prefix);
+enum { PianoEapObserve, PianoEapSuccess, PianoEapClear };
+void piano_wifi_net_interface_lost(void *ctx);
 #define PIANO_WIFI_NET_FRAME_MAX 1600u
 
 struct piano_wifi_net_client {
   uint32_t version;                                                   /* PIANO_WIFI_NET_VERSION */
   void *ctx;                                                          /* given back to every callback */
+  int (*eap_listener)(void *ctx);
   int (*packet_input)(void *ctx, const uint8_t *frame, uint32_t length, void *packet);
   void (*finish)(void *ctx, int publish_quality, int rssi_dbm);
   void (*link)(void *ctx, int up, const uint8_t *mac);               /* the link's state and the station's address (6 bytes) */
@@ -115,6 +121,7 @@ enum {
   PIANO_WIFI_8021X_PROFILE = 4,     /* struct piano_wifi_8021x_profile; ephemeral menu credential */
   PIANO_WIFI_8021X_AUTH_RX = 5,     /* struct piano_wifi_8021x_auth: an 802.11 authentication frame of the access point
                                        (WPA3-SAE, auth_alg 3), its body beyond the fixed fields in payload */
+  PIANO_WIFI_8021X_SYSTEM = 6,     /* piano_wifi_8021x_system, privileged socket only */
   /* client -> kext */
   PIANO_WIFI_8021X_EAPOL_TX = 16,   /* struct piano_wifi_8021x_eapol (src ignored), then the PDU */
   PIANO_WIFI_8021X_KEY = 17,        /* struct piano_wifi_8021x_key */
@@ -196,6 +203,11 @@ static inline int piano_wifi_post_join_disconnect_grace(uint64_t now_ms, uint64_
  * point's beacon or probe response carried its own and as the association request carried ours. For SAE H2E the
  * RSNE is followed by the complete RSNXE within each array. Open networks use zero bytes.
  * Ciphers and AKM are the 00-0F-AC suite types (4 CCMP-128, 2 TKIP; AKM 2 PSK, AKM 8 SAE). */
+struct piano_wifi_8021x_system {
+  uint32_t generation;
+  uint8_t prefix[32];
+} __attribute__((packed));
+
 struct piano_wifi_8021x_link {
   uint32_t version;        /* PIANO_WIFI_8021X_VERSION */
   uint32_t state;          /* PIANO_WIFI_8021X_STATE_* */

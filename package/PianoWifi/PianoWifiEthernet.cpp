@@ -4,8 +4,8 @@
 // PianoNullEthernet takes en0), built in, carrying the networks PianoWifi's level 6 scan found as the registry property
 // `piano-wifi-scan`. With PianoWifi's level 8 it carries the station's frames (802.3 both ways) through PianoWifi's network
 // boundary (PianoWifiNet.h): it attaches with piano_wifi_net_attach, its output goes to piano_wifi_net_send, PianoWifi's thread
-// hands it the received frames and the link's state (up once the port is authorized, down when the association ends). EAPOL
-// frames never come here: they are the 802.1X port's (docs §13.7).
+// hands it the received frames and the link's state (up once the port is authorized, down when the association ends). Managed EAP
+// uses en0 before carrier, with EAPOL-Key on the privileged port throughout.
 //
 // Why a separate kext: the controller needs IONetworkingFamily, and PianoWifi — which owns the chip, the rails and the DMA
 // window — needs nothing of it. This one has no hardware of its own: it matches the resource `PianoWifiLink`, which PianoWifi
@@ -181,8 +181,11 @@ class PianoWifiEthernet : public IOEthernetController {
   // runs, and which of the two is the selected medium is a run-time switch (machdep.piano_wifi_sheng re-selects).
   IONetworkMedium *fMedium = nullptr;
   IONetworkMedium *fMedium11 = nullptr;
-  bool fMedium11On = false, fLinkUp = false;
-  bool linkUp() const { return __atomic_load_n(&fLinkUp, __ATOMIC_ACQUIRE); }
+  bool fMedium11On = false;
+  int fLinkState = PianoLinkDown;
+  uint32_t fEapListeners = 0;
+  int linkState() const { return __atomic_load_n(&fLinkState, __ATOMIC_ACQUIRE); }
+  bool linkUp() const { return linkState() == PianoLinkData; }
 
  protected:   // PianoWifi80211's free() reaches the chain (the medium members above too: applyMedium re-selects them)
   bool createWorkLoop() override
@@ -214,6 +217,7 @@ class PianoWifiEthernet : public IOEthernetController {
   IOReturn disable(IONetworkInterface *) override
   {
     ++fDisables;
+    piano_wifi_net_interface_lost(this);
     note("the interface is taken down (disable %llu)", fDisables);
     return kIOReturnSuccess;
   }
@@ -376,15 +380,15 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
 {
   auto *self = static_cast<PianoWifiEthernet *>(ctx);
   if (!self) return;
-  const bool now = up != 0;
+  const bool now = up == PianoLinkData;
   if (mac && now) {
     bool same = true;
     for (unsigned i = 0; i < 6; ++i) same = same && mac[i] == self->fAddress.bytes[i];
     if (!same) note("the station's address is not the interface's: its frames would carry the wrong source (the interface "
                     "keeps its own; docs §13.7)");
   }
-  if (now == self->linkUp()) { self->syncRunning(now); return; }
-  __atomic_store_n(&self->fLinkUp, now, __ATOMIC_RELEASE);
+  if (up == self->linkState()) { self->syncRunning(now); return; }
+  __atomic_store_n(&self->fLinkState, up, __ATOMIC_RELEASE);
   ++self->fLinkChanges;
   IONetworkMedium *medium = (self->fMedium11On && self->fMedium11) ? self->fMedium11 : self->fMedium;
   self->setLinkStatus(now ? (kIONetworkLinkValid | kIONetworkLinkActive) : kIONetworkLinkValid, medium,
@@ -393,7 +397,7 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
   self->linkChanged(now);
   // A link's up after the ring was cleared (netLinkSnapshot, which frees the slots without a completions turn) must
   // restart a pull the family may still hold stopped; an idle family only runs an outputStart that finds nothing.
-  if (now && gTxPull.active() && self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
+  if (up != PianoLinkDown && gTxPull.active() && self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
   note("the link is %s (PianoWifi's port %s)", now ? "up" : "down", now ? "is authorized" : "closed: the association ended");
   self->counters(now ? "at the link's up" : "at the link's down");
 }
@@ -416,7 +420,7 @@ void PianoWifiEthernet::syncRunning(bool authorized, bool force)
 int PianoWifiEthernet::sendOutput(mbuf_t packet, uint64_t ticket, bool deferKick)
 {
   const size_t length = mbuf_pkthdr_len(packet);
-  const bool up = linkUp();
+  const bool up = linkState() != PianoLinkDown;
   uint8_t header[14];
   const bool log = up && fTxLogged < 6 && length >= sizeof header && length <= PIANO_WIFI_NET_FRAME_MAX &&
                    mbuf_copydata(packet, 0, sizeof header, header) == 0;
@@ -744,6 +748,10 @@ bool PianoWifiEthernet::start(IOService *provider)
   bzero(&client, sizeof client);
   client.version = PIANO_WIFI_NET_VERSION;
   client.ctx = this;
+  client.eap_listener = [](void *ctx) -> int {
+    auto *self = static_cast<PianoWifiEthernet *>(ctx);
+    return __atomic_load_n(&self->fEapListeners, __ATOMIC_ACQUIRE) != 0;
+  };
   client.packet_input = &PianoWifiEthernet::netPacketInput;
   client.finish = &PianoWifiEthernet::netBatchFinish;
   client.link = &PianoWifiEthernet::netLink;

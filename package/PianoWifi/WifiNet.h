@@ -443,7 +443,7 @@ struct NetKeys {
   bool inFlight = false, inFlightGroup = false, inFlightOrphaned = false;
   uint32_t inFlightSeq = 0, inFlightIndex = 0;
   uint64_t inFlightAt = 0;
-  bool pairwiseDone = false, groupDone = false;
+  bool pairwiseDone = false, groupDone = false, gtkDone = false, igtkDone = false;
   uint32_t installed = 0, refused = 0;
 };
 
@@ -537,6 +537,7 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
   } else {
     // A new pairwise exchange needs a group install of its own.
     k.pairwiseDone = k.groupDone = false;
+    k.gtkDone = k.igtkDone = false;
     k.inFlightSeq = k.pairwiseSeq;
     k.inFlightIndex = k.pairwise.index;
     k.pairwiseWaiting = false;
@@ -566,12 +567,114 @@ inline uint32_t netKeysDone(NetKeys &k, bool ok, bool *reply = nullptr)
   k.inFlightOrphaned = false;
   if (ok) {
     ++k.installed;
-    if (k.inFlightGroup) k.groupDone = true;
-    else k.pairwiseDone = true;
+    if (k.inFlightGroup) {
+      k.groupDone = true;
+      if (k.inFlightIndex >= 4) k.igtkDone = true;
+      else k.gtkDone = true;
+    } else k.pairwiseDone = true;
   } else {
     ++k.refused;
   }
   return k.inFlightSeq;
 }
+
+
+// The worker owns association changes. Callbacks and the worker serialize
+// this receipt with the link under gNetLock. A GET can bind once, never
+// replace the owner of a live exchange. Only the primary system result can
+// release the private key lane, never an on-air Success or NDRV attach.
+struct ManagedPort {
+  uint32_t generation = 0, profile = 0;
+  uint64_t owner = 0;
+  bool listening = false, pending = false, handed = false;
+  uint16_t failure = 0;
+
+  void begin(uint32_t link, uint32_t join) {
+    *this = {};
+    generation = link;
+    profile = join;
+  }
+  void cancel(uint16_t reason) {
+    if (!generation || failure) return;
+    failure = reason;
+    listening = pending = handed = false;
+    owner = 0;
+  }
+  bool active(uint32_t link) const { return generation && generation == link && !failure; }
+  bool observe(uint32_t link, uint64_t process) {
+    if (!process || !active(link) || !listening || (owner && owner != process)) return false;
+    owner = process;
+    return true;
+  }
+  bool owns(uint32_t link, uint64_t process) const {
+    return process && active(link) && owner == process;
+  }
+  bool accept(uint32_t link, uint64_t process) {
+    if (!owns(link, process) || pending || handed) return false;
+    pending = true;
+    return true;
+  }
+  bool deliver(uint32_t link) {
+    if (!active(link) || !pending) return false;
+    pending = false;
+    handed = true;
+    return true;
+  }
+  bool permitsKeys(uint32_t link) const { return active(link) && handed; }
+  bool canAuthorize(uint32_t link, const NetKeys &keys, bool pmf) const {
+    return permitsKeys(link) && netKeysReady(keys) && keys.gtkDone && (!pmf || keys.igtkDone);
+  }
+};
+
+inline bool eapAddress(const uint8_t *dest, const uint8_t *expected)
+{
+  constexpr uint8_t group[] = {1, 0x80, 0xc2, 0, 0, 3};
+  bool match = true, pae = true;
+  for (unsigned i = 0; i < 6; ++i) {
+    match &= dest[i] == expected[i];
+    pae &= dest[i] == group[i];
+  }
+  return match || pae;
+}
+
+// The caller supplies at least the Ethernet and 802.1X headers. The rest may
+// be in other mbufs. Never let the native socket bypass the private Key lane.
+inline bool nativeEap(const uint8_t *frame, uint32_t length, const uint8_t *dest)
+{
+  if (length < 18 || frame[12] != 0x88 || frame[13] != 0x8e || frame[15] > 2 ||
+      !eapAddress(frame, dest)) return false;
+  const unsigned body = frame[16] * 256u + frame[17];
+  return body <= length - 18 && (frame[15] != 0 || body >= 4);
+}
+
+inline bool interfaceFrame(bool managed, bool eapReady, bool data, const uint8_t *frame,
+                           uint32_t length, const uint8_t *ap)
+{
+  if (length < 14) return false;
+  if (managed && frame[12] == 0x88 && frame[13] == 0x8e)
+    return eapReady && nativeEap(frame, length, ap);
+  return data;
+}
+
+// Worker-owned. A single borrowed Request can precede vdev-up or NDRV.
+// Copy before the DMA buffer is returned and retire it with the generation.
+struct EarlyRequest {
+  uint32_t link = 0, size = 0;
+  uint8_t bytes[PIANO_WIFI_NET_FRAME_MAX] = {};
+  void clear() {
+    netdetail::wipe(bytes, size);
+    link = size = 0;
+  }
+  void hold(uint32_t generation, const uint8_t *frame, uint32_t length) {
+    if (!generation || size || length > sizeof bytes || length < 22 || frame[15] || frame[18] != 1) return;
+    link = generation;
+    size = length;
+    netdetail::copy(bytes, frame, length);
+  }
+  bool ready(uint32_t generation, bool listener) {
+    if (link != generation) clear();
+    return size && listener;
+  }
+};
 
 }  // namespace pianowifi

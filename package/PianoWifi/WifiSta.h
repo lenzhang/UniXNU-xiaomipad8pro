@@ -581,9 +581,11 @@ inline StaChoice choose(const Sta &s)
   return n ? list[0] : none;
 }
 
+constexpr uint8_t kAkmEap = 1, kAkmEap256 = 5;
+
 inline bool staPmfActive(const Sta &s)
 {
-  return s.rsn && (s.saeActive || s.akm == kRsnAkmPskSha256);
+  return s.rsn && (s.saeActive || s.akm == kRsnAkmPskSha256 || s.akm == kAkmEap256);
 }
 
 // The security the profile wants against the network's: an open profile needs an open network; WPA2-PSK needs an RSN element
@@ -618,6 +620,20 @@ inline bool securityFits(Sta &s)
     return true;
   }
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
+  if (piano_wifi_managed(s.security)) {
+    // The four-way exchange checks the AP's complete RSNE. Never substitute a PSK suite.
+    if (!n.rsnElementLength || n.rsnElementLength > sizeof(piano_wifi_8021x_link::ap_rsn)) return false;
+    const bool ccmp = sec.groupCipher == kRsnCipherCcmp;
+    const bool protectedEap = ccmp && (sec.akm & (1u << kAkmEap256)) &&
+        (sec.rsnCaps & kRsnCapMfpCapable) && sec.mgmtCipher == kRsnMgmtCipherBipCmac128;
+    if (!protectedEap && (s.security == PianoWifiSecEnterprise256 || !(sec.akm & (1u << kAkmEap)) ||
+        (sec.rsnCaps & kRsnCapMfpRequired) || (!ccmp && sec.groupCipher != kRsnCipherTkip))) return false;
+    s.akm = protectedEap ? kAkmEap256 : kAkmEap;
+    s.groupCipher = sec.groupCipher;
+    s.pairwise = kRsnCipherCcmp;
+    s.rsn = true;
+    return true;
+  }
   const bool psk = (sec.akm & (1u << kRsnAkmPsk)) && !(sec.rsnCaps & kRsnCapMfpRequired) &&
                    (sec.groupCipher == kRsnCipherCcmp || sec.groupCipher == kRsnCipherTkip);
   const bool pskSha256 = (s.options.flags & kStaFlagSae) && (sec.akm & (1u << kRsnAkmPskSha256)) &&
@@ -1088,7 +1104,7 @@ inline void staBegin(Sta &s, const StaOptions &options, const StaEnv &env, uint6
 // the port at all).
 inline bool staSetProfile(Sta &s, const uint8_t *ssid, uint32_t ssidLength, uint8_t security, const uint8_t *bssid)
 {
-  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > 2) return false;
+  if (!ssid || !ssidLength || ssidLength > kSsidMax || security > PianoWifiSecEnterprise256) return false;
   s.ssidLength = uint8_t(ssidLength);
   for (uint32_t i = 0; i < kSsidMax; ++i) s.ssid[i] = i < ssidLength ? ssid[i] : 0;
   s.security = security;

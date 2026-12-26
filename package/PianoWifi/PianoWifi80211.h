@@ -34,6 +34,9 @@
 #include <net/if_media.h>     // IFM_IEEE80211 / IFM_AUTO: the SIOCGIFMEDIA answer of sheng bit 0x20
 #include <net/kpi_interfacefilter.h>
 #include <IOKit/IOUserClient.h>
+#include <net/net_kev.h>
+#include <sys/codesign.h>
+#include <sys/ubc.h>
 #include <sys/kern_event.h>
 #include <sys/proc.h>     // proc_selfname, proc_selfpid: who asked for a scan
 #include <sys/sockio.h>   // SIOCGIFMEDIA
@@ -41,6 +44,8 @@
 #include "WifiApple80211.h"
 #include "WifiAvailRetry.h"
 #include "PianoWifiUcTransport.h"
+
+extern "C" uint64_t proc_uniqueid(proc_t);
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
 extern "C" int piano_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
@@ -127,6 +132,7 @@ class PianoWifi80211 : public IO80211Controller {
   unsigned fMediaPidCount = 0;
 
   static errno_t filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg);
+  static void eapEvent(void *, ifnet_t, protocol_family_t, const struct kev_msg *);
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
   static void scanDoneTick(thread_call_param_t self, thread_call_param_t);
@@ -522,6 +528,7 @@ void PianoWifi80211::attachStep()
   filter.iff_name = "com.unixnu.driver.PianoWifi80211";
   filter.iff_protocol = 0;   // every protocol's ioctls
   filter.iff_ioctl = &PianoWifi80211::filterIoctl;
+  filter.iff_event = &PianoWifi80211::eapEvent;
   filter.iff_detached = &PianoWifi80211::filterDetached;
   retain();   // the filter's reference, given back in filterDetached
   const errno_t e = iflt_attach(ifp, &filter, &fFilter);
@@ -584,10 +591,30 @@ errno_t PianoWifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, un
   return EOPNOTSUPP;   // not ours: the protocol and the interface handle it as before
 }
 
+// A controller may bind NDRV before passing the socket to eapolclient.
+// Protocol presence is a delivery hint only. It cannot establish ownership.
+void PianoWifi80211::eapEvent(void *ctx, ifnet_t, protocol_family_t, const struct kev_msg *event)
+{
+  if (!event || event->vendor_code != KEV_VENDOR_APPLE || event->kev_class != KEV_NETWORK_CLASS ||
+      event->kev_subclass != KEV_DL_SUBCLASS || !event->dv[0].data_ptr ||
+      event->dv[0].data_length < sizeof(kev_dl_proto_data)) return;
+  const auto *info = static_cast<const kev_dl_proto_data *>(event->dv[0].data_ptr);
+  if (info->proto_family != 0x8021ec) return;
+  auto &listeners = static_cast<PianoWifi80211 *>(ctx)->fEapListeners;
+  if (event->event_code == KEV_DL_PROTO_ATTACHED) {
+    __atomic_fetch_add(&listeners, 1u, __ATOMIC_RELEASE);
+  } else if (event->event_code == KEV_DL_PROTO_DETACHED) {
+    auto n = __atomic_load_n(&listeners, __ATOMIC_RELAXED);
+    while (n && !__atomic_compare_exchange_n(&listeners, &n, n - 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+  }
+}
+
 // The stack has freed the filter (our detach, or the interface's own teardown): nothing may be detached after this.
 void PianoWifi80211::filterDetached(void *cookie, ifnet_t)
 {
   auto *self = static_cast<PianoWifi80211 *>(cookie);
+  __atomic_store_n(&self->fEapListeners, 0u, __ATOMIC_RELEASE);
+  piano_wifi_net_interface_lost(self);
   self->fFilter = nullptr;
   self->fFilterGone = true;
   self->release();
@@ -656,6 +683,38 @@ int PianoWifi80211::ucOut(void *ctx, const void *from, uint64_t to, uint32_t len
     return 0;
   }
   return e;
+}
+
+// Authenticate the system result producer independently of ordinary ioctl
+// admission. A privileged menu client can read the same GETs but cannot
+// claim the system exchange. Use the process lifetime ID, never a reused PID.
+static uint64_t systemEapOwner()
+{
+  proc_t sender = current_proc();
+  if (!sender || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(sender)) return 0;
+  const char *signer = cs_identity_get(sender);
+  if (!signer || strcmp(signer, "com.apple.eapolclient")) return 0;
+  auto *right = IOUserClient::copyClientEntitlement(current_task(), pianowifi::a80211::kWlanEntitlement);
+  const uint64_t result = right == kOSBooleanTrue ? proc_uniqueid(sender) : 0;
+  OSSafeReleaseNULL(right);
+  return result;
+}
+
+static __attribute__((noinline)) int submitSystemResult(const pianowifi::a80211::UserIo &io,
+                                                       uint64_t address, uint32_t link, bool clear)
+{
+  const uint64_t owner = systemEapOwner();
+  if (!owner) return EACCES;
+  if (clear) return piano_wifi_net_system_eap(link, owner, PianoEapClear, nullptr);
+  // Primary MSK starts after four words. No trailing material leaves the caller.
+  uint8_t prefix[32] = {};
+  int rc = EFAULT;
+  if (address && address <= UINT64_MAX - 16 - sizeof prefix &&
+      !io.copyIn(io.ctx, address + 16, prefix, sizeof prefix))
+    rc = piano_wifi_net_system_eap(link, owner, PianoEapSuccess, prefix);
+  volatile uint8_t *p = prefix;
+  for (unsigned i = 0; i < sizeof prefix; ++i) p[i] = 0;
+  return rc;
 }
 
 // One request, in the requesting thread (airportd's ioctl, or the user client's selector 0 through ucRequest): the answer under
@@ -735,6 +794,7 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
     a.error = kErrEndOfResults;
   }
   const uint32_t generation = fState->association.generation, result = fState->association.result;
+  const uint32_t managedLink = fState->association.linkGeneration;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
                          (generation != fPolledGeneration || result != fPolledResult);
   if (traceJoin) {
@@ -762,6 +822,11 @@ errno_t PianoWifi80211::apple80211(bool set, pianowifi::a80211::Req &rq, const p
   }
   const uint32_t networks = fState->scan.count, cursor = fState->cursor;
   IOLockUnlock(fLock);
+  if (managedLink && !a.error && !set && (type == kSsid || type == kBssid || type == kAuthType)) {
+    if (const auto owner = systemEapOwner()) piano_wifi_net_system_eap(managedLink, owner, PianoEapObserve, nullptr);
+  }
+  if (!a.error && (a.effects & (kDoSystemKey | kDoSystemClear)))
+    a.error = submitSystemResult(io, rq.data, managedLink, (a.effects & kDoSystemClear) != 0);
   if (saeFlipped) {
     char lane[64] = {};
     capabilityLine(lane, sizeof lane, sae, true);
@@ -1051,7 +1116,7 @@ void PianoWifi80211::waitAssociationOutcome(uint32_t generation)
   while (!outcome) {
     const bool moved = piano_wifi_assoc_snapshot_wait(serial, kAssociateWaitStepMs);
     bzero(&raw, sizeof raw);
-    if (piano_wifi_assoc_snapshot_v7(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
+    if (piano_wifi_assoc_snapshot_v8(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) { outcome = "no snapshot"; break; }
     serial = piano_wifi_assoc_snapshot_serial();
     clock_get_uptime(&now);
     absolutetime_to_nanoseconds(now - start, &elapsedNs);
@@ -1276,7 +1341,7 @@ void PianoWifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   if (!fState || !fSyncLock) return;
   IOLockLock(fSyncLock);
   struct piano_wifi_assoc_snapshot raw = {};
-  if (piano_wifi_assoc_snapshot_v7(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
+  if (piano_wifi_assoc_snapshot_v8(&raw) != 0 || raw.version != PIANO_WIFI_ASSOC_SNAPSHOT_VERSION) {
     IOLockUnlock(fSyncLock);
     return;
   }
