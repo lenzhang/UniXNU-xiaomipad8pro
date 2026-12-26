@@ -313,6 +313,19 @@ static void testControllerRx()
     }
   }
 
+  // Even the longest event stays private until the last parameter. A
+  // crash signature at a different offset is ordinary vendor data.
+  for (bool crash : {false, true}) {
+    Bytes event = {4, 0xff, 255, 1, uint8_t(crash ? 9 : 8), 1, 9};
+    event.resize(258, 0xfc);
+    for (size_t cut = 0; cut < event.size(); ++cut) {
+      H4ControllerRx rx;
+      CHECK(!rx.inspect(event.data(), cut) && rx.fault() == Fault::none);
+      CHECK(rx.inspect(event.data(), event.size()) == (crash ? 0 : event.size()));
+      CHECK(rx.fault() == (crash ? Fault::vendor : Fault::none));
+    }
+  }
+
   // Coalesced traffic, one byte per read, a blocked consumer and then partial takes.
   Bytes stream = {0xfc, 0xfd, 0xfe, 4, 0xff, 0, 4, 0xff, 1, 1, 4, 0xff, 2, 1, 8,
                   3, 1, 0, 4, 4, 0x10, 1, 0, 2, 1, 0x20, 0xff, 0xff};

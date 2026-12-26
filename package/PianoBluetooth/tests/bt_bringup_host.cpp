@@ -17,6 +17,7 @@
 //     five registers written, only this driver's vote bits withdrawn, the rails put on every failure.
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoKeyboard -I../../include bt_bringup_host.cpp -o /tmp/bt_bringup_host && /tmp/bt_bringup_host
 #include "BtBoardSim.h"
+#include "BtTtySession.h"
 #include "Address.h"
 #include "BtRpmh.h"
 #include <cstdio>
@@ -369,6 +370,168 @@ static void testRawBackpressure()
   safeOff(gB, hw, options(3));
 }
 
+// Hold CTS low during a short scan replay (waiting for DONE) and a normal
+// ACL write larger than the FIFO (waiting for space). No callback owns power.
+static void testRuntimeRecovery()
+{
+  using Fault = H4ControllerRx::Fault;
+  enum class Race { none, suspendFirst, suspendDuringPark };
+  struct Service {
+    H4ControllerRx rx;
+    H4LeScanClamp scan;
+    std::vector<uint8_t> delivered;
+    unsigned callbacks = 0;
+    static int flush(void *context)
+    {
+      auto &s = *static_cast<Service *>(context);
+      ++s.callbacks;
+      Port &p = gB.port;
+      const size_t ready = s.rx.inspect(p.raw, p.rawHave);
+      if (s.rx.fault() != Fault::none) return kBtRxFault;
+      uint8_t out[32];
+      const auto fed = s.scan.filterController(p.raw, ready, out, sizeof out);
+      s.delivered.insert(s.delivered.end(), out, out + fed.out);
+      s.rx.consume(fed.in);
+      p.rawHave -= fed.in;
+      std::memmove(p.raw, p.raw + fed.in, p.rawHave);
+      return kBtOk;
+    }
+  };
+
+  // Flow control can block either direction without a controller fault.
+  // A real timeout, overrun or mid-frame sleep still has its own result.
+  for (int expected : {kBtOk, kBtTx, kBtRxOverrun, kBtCancelled}) {
+    gB = {};
+    Board b;
+    const Hw hw = hwFor(b);
+    const Options o = options(3);
+    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+    Port &p = gB.port;
+    uint8_t raw[512], tx[128] = {kH4Acl, 1, 0x20, 123, 0};
+    p.raw = raw;
+    p.rawCap = sizeof raw;
+    Service service;
+    std::vector<uint8_t> wire;
+    b.runtimeTx = &wire;
+    b.holdCtsUntilRxDrained = true;
+    b.rtsStuck = expected == kBtTx;
+    if (expected == kBtRxOverrun) b.sIrq |= kSRxFifoWriteError;
+    if (expected == kBtCancelled) b.cancelAtToChip = b.toChip + 4;
+    const std::vector<uint8_t> benign = {4, 0xff, 4, 0, 8, 1, 9};
+    b.chipTx.assign(benign.begin(), benign.end());
+    CHECK(portSend(p, tx, sizeof tx, 2, Service::flush, &service) == expected);
+    CHECK(!b.mActive && b.txFifo.empty() && service.rx.fault() == Fault::none);
+    CHECK(p.txTimeouts == unsigned(expected == kBtTx) && p.rxOverrun == (expected == kBtRxOverrun));
+    if (expected == kBtRxOverrun) CHECK(!service.callbacks && service.delivered.empty());
+    else CHECK(service.delivered == benign);
+    if (expected == kBtOk) CHECK(wire == std::vector<uint8_t>(tx, tx + sizeof tx));
+    // Releasing CTS drains the queued FIFO in one board tick. Sleep stops
+    // the second fill, even though this H4 packet is already on the wire.
+    if (expected == kBtCancelled) {
+      CHECK(wire.size() == 4 * p.txDepth && wire.size() < sizeof tx);
+      CHECK(wire == std::vector<uint8_t>(tx, tx + 4 * p.txDepth));
+    }
+    safeOff(gB, hw, o, expected == kBtCancelled ? PowerOff::sleep : PowerOff::runtime);
+    checkSafe(b);
+    CHECK(b.bt.puts == 1 && !b.bt.put_unbalanced && !b.unclocked);
+  }
+
+  for (bool replay : {false, true}) {
+    for (Race race : {Race::none, Race::suspendFirst, Race::suspendDuringPark}) {
+      gB = {};
+      Board b;
+      // Two short simulated patch segments keep the repeated cold starts cheap.
+      b.chip.files["gngbtfw20.mbn"].resize(244);
+      b.chip.expect[Sim::kPatch] = 244;
+      const Hw hw = hwFor(b);
+      Options o = options(4);
+      o.sampleBtEn = true;
+      BtTtySession tty{};
+      Service service;
+      uint8_t raw[512];
+      Port &p = gB.port;
+      auto climb = [&] {
+        CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+        CHECK(gB.up && gB.setup.addressSet && gB.setup.addressKept && gB.step == kStepLocalVersion);
+        for (unsigned i = 0; i < 6; ++i) CHECK(b.chip.address[i] == kMadeUpAddress[5 - i]);
+        p.raw = raw;
+        p.rawCap = sizeof raw;
+        CHECK(!p.rawHave && !p.rxOverrun && b.rxFifo.empty() && b.chipTx.empty());
+      };
+      climb();
+      tty.open = true;
+      CHECK(!bt_tty_session_attach(&tty, 0));
+      const auto old = tty.generation;
+      uint8_t tx[128] = {kH4Acl, 1, 0x20, 123, 0};
+      size_t bytes = sizeof tx;
+      if (replay) {
+        const uint8_t params[] = {1, 0x0b, 0x20, 7, 1, 48, 0, 48, 0, 1, 0};
+        const uint8_t ack[] = {4, 0x0e, 4, 1, 0x0b, 0x20, 0};
+        CHECK(service.scan.host(params, sizeof params, tx, sizeof tx, false, [](auto) {}) == sizeof params);
+        CHECK(service.scan.filterController(ack, sizeof ack, tx, sizeof tx).out == sizeof ack);
+        bytes = service.scan.nextReplay(true, tx, sizeof tx);
+        CHECK(bytes == sizeof params && !service.scan.hostTxReady());
+      }
+
+      // The first FIFO snapshot ends inside the fault. A plausible scan
+      // answer and LE event in the dump must never consume a credit or escape.
+      b.rtsStuck = true;
+      b.chipTx.assign(Board::kRxBytes - 9, kIbsWakeAck);
+      if (replay) b.chipTx.insert(b.chipTx.end(), {4, 0xff, 4, 1, 9, 0, 0});
+      else b.chipTx.insert(b.chipTx.end(), {4, 0x10, 1, 0x42});
+      b.chipTx.insert(b.chipTx.end(), {4, 0x0e, 4, 1, 0x0b, 0x20, 0, 4, 0x3e, 4, 1, 0, 1, 0});
+      b.chipTx.insert(b.chipTx.end(), 512, 0x77);
+      const auto sent = p.txBytes, start = b.us;
+      CHECK(portSend(p, tx, bytes, 1000, Service::flush, &service) == kBtRxFault);
+      CHECK(b.us - start < 1000 && !p.txTimeouts && p.txBytes == sent && !b.mActive && b.txFifo.empty());
+      CHECK(service.callbacks == 2 && service.rx.fault() == (replay ? Fault::vendor : Fault::hardware));
+      CHECK(service.delivered == std::vector<uint8_t>(32, kIbsWakeAck) && service.scan.suppressPending() == unsigned(replay));
+      CHECK(b.powered && b.clocked() && b.sActive && !b.bt.puts);
+
+      if (race == Race::suspendFirst) {
+        b.sleepPending = true;
+        CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended) && tty.held);
+        CHECK(!bt_tty_session_fault(&tty, EIO, 1));
+      } else {
+        CHECK(bt_tty_session_fault(&tty, EIO, 1));
+        CHECK(bt_tty_session_status(&tty, old) == EIO && bt_tty_session_read_status(&tty, old, true) == EAGAIN);
+        b.sleepOnBtPadRead = race == Race::suspendDuringPark;
+        safeOff(gB, hw, o);
+        if (b.sleepPending) CHECK(bt_tty_session_off(&tty, ENETDOWN, kBtTtySuspended));
+      }
+      if (race != Race::none) {
+        CHECK(b.sleepPending && !b.bt.puts && !bt_tty_session_fault_finished(&tty));
+        safeOff(gB, hw, o, PowerOff::sleep);
+        CHECK(b.sleepRailPuts == 1);
+      }
+      service.rx.reset();
+      service.scan.reset();
+      checkSafe(b);
+      CHECK(!p.raw && !p.rawHave && b.bt.puts == 1 && !b.bt.put_unbalanced && !b.unclocked);
+      if (race != Race::none) continue;
+
+      CHECK(bt_tty_session_fault_finished(&tty) && !bt_tty_session_fault_finished(&tty));
+      CHECK(bt_tty_session_read_status(&tty, old, true) == ESTALE && !bt_tty_session_close(&tty));
+      tty.open = true;
+      CHECK(tty.boot > 0 && bt_tty_session_request_on(&tty, true) && tty.boot < 0);
+      b.rtsStuck = false;
+      climb();
+      CHECK(bt_tty_session_result(&tty, 0) && !bt_tty_session_attach(&tty, 100));
+      CHECK(bt_tty_session_status(&tty, old) == EIO && !bt_tty_session_status(&tty, tty.generation));
+      CHECK(service.scan.hostTxReady() && !service.scan.hasSaved() && !service.scan.needsReplay(true));
+      service.delivered.clear();
+      const uint8_t reset[] = {1, 3, 12, 0};
+      CHECK(portSend(p, reset, sizeof reset, 1000, Service::flush, &service) == kBtOk);
+      CHECK(portPoll(p) == 7 && Service::flush(&service) == kBtOk);
+      CHECK(service.delivered == std::vector<uint8_t>({4, 0x0e, 4, 1, 3, 12, 0}));
+      CHECK(bt_tty_session_close(&tty));
+      safeOff(gB, hw, o);
+      checkSafe(b);
+      CHECK(b.bt.puts == 2 && !b.bt.put_unbalanced && !b.unclocked);
+    }
+  }
+}
+
 static void testAddress()
 {
   const uint8_t seed[8] = {1, 2, 3, 4, 5, 6, 7, 8}, zeros[8] = {};
@@ -503,6 +666,7 @@ int main()
   testFaults();
   testRsc();
   testRawBackpressure();
+  testRuntimeRecovery();
   testAddress();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);
