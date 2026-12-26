@@ -44,6 +44,7 @@ inline void stencil_surfaces(piano_render_attachment& attachment, StencilSlice s
 
 inline void merge_packed_actions(RenderPass& pass)
 {
+    using L = tiler::LoadAction;
     using S = tiler::StoreAction;
     constexpr auto packed = rop::PixelFormat::Depth24Unorm_Stencil8;
     if ((!pass.depth || pass.depth->format != packed) && (!pass.stencil || pass.stencil->format != packed))
@@ -51,7 +52,24 @@ inline void merge_packed_actions(RenderPass& pass)
     if (pass.stencil && pass.stencil->format != packed) return;
     const auto z = pass.depth ? unsigned(pass.depth->store) : 0u;
     const auto s = pass.stencil ? unsigned(pass.stencil->store) : 0u;
-    if (!pass.depth) pass.depth = pass.stencil;
+    if (!pass.depth) {
+        pass.depth = pass.stencil;
+        pass.depth->clear_mask = 2;
+    } else {
+        auto& d = *pass.depth;
+        // A masked clear first loads the untouched aspect. The Metal frontend
+        // can already have packed both actions into an explicit mask and word.
+        const bool combined = d.load == L::Clear && (d.clear_mask == 2 || d.clear_mask == 3);
+        if (!combined && pass.stencil && pass.stencil->load == L::Clear) {
+            d.clear_mask = d.load == L::Clear ? 3 : 2;
+            d.clear[0] = (d.clear[0] & 0x00ffffffu) | (pass.stencil->clear[0] & 0xff000000u);
+            d.load = L::Clear;
+        } else if (!combined && d.load == L::Clear) {
+            d.clear_mask = 1;
+        } else if (d.load == L::DontCare && pass.stencil && pass.stencil->load == L::Load) {
+            d.load = L::Load;
+        }
+    }
     auto& depth = *pass.depth;
     depth.store = S(z | s);
     depth.store_mask = (z & 1) | ((s & 1) << 1);
