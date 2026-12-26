@@ -216,6 +216,16 @@ static int runWindow(void)
   panel = [[Panel alloc] init];
   app.delegate = panel;
   [app setActivationPolicy:NSApplicationActivationPolicyRegular];   // the bundle is LSUIElement for its commands' sake
+
+  // This programmatic window has no nib to supply the application menu.
+  NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+  NSMenuItem *application = [bar addItemWithTitle:@"Piano Camera" action:NULL keyEquivalent:@""];
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Piano Camera"];
+  NSMenuItem *quit = [menu addItemWithTitle:@"Quit Piano Camera" action:@selector(terminate:) keyEquivalent:@"q"];
+  quit.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+  quit.target = app;
+  application.submenu = menu;
+  app.mainMenu = bar;
   [app run];
   return 0;
 }
