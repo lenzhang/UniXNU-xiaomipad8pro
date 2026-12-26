@@ -42,9 +42,10 @@ MUTANTS = {
     'read again counts as read': (LEDGER, HEADER, '->seen,UINT64_C(1),', '->seen,uint64_t(One),'),
     'freed not counted': (LEDGER, HEADER, 'if((old&(Written|Shared|Read))==(Written|Shared))add(rows_', 'if(0)add(rows_'),
     # lines and rows
-    'a freed surface keeps its counts': (LEDGER, HEADER, '{fold(*line);__atomic_store_n(&line->serial', '{__atomic_store_n(&line->serial'),
-    'a freed surface keeps its line': (LEDGER, HEADER, 'fold(*line);__atomic_store_n(&line->serial,0u,__ATOMIC_RELEASE);', 'fold(*line);'),
-    'a new writer takes the counts over': (LEDGER, HEADER, '        fold(line);\n        __atomic_store_n(&line.owner', '        __atomic_store_n(&line.owner'),
+    'a freed surface keeps its counts': (LEDGER, HEADER, 'if(Line *line=surface.line)fold(*line,0,0);', 'if(Line *line=surface.line)line->serial=0;'),
+    'a freed surface keeps its line': (LEDGER, HEADER, 'fold(*line,0,0);', 'fold(*line,0,lineSerial());'),
+    'a new writer takes the counts over': (LEDGER, HEADER, '{fold(line,who,lineSerial());}', '{line.owner=who;line.serial=lineSerial();}'),
+    'a line that starts again keeps its number': (LEDGER, HEADER, '{fold(line,who,lineSerial());}', '{fold(line,who,line.serial);}'),
     'a new writer is not the line\'s': (LEDGER, HEADER, 'if(get(line->owner)!=who)setOwner(*line,who);', ''),
     'a full surface table loses the counts': (LEDGER, HEADER, 'if(!line) {if(lost)unlined(whoOf(old),0,0,1);unlined(who,made,0,0);return;}', 'if(!line)return;'),
     'a row used again before its last job': (LEDGER, HEADER, 'if(!row.settled && !later(row.closed,seen))', 'if(!row.settled)'),

@@ -95,7 +95,7 @@ struct NativeAdrenoFrameSurface {
 struct NativeAdrenoFrameLine {
     uint32_t serial;            /* 0: free, all ones: being filled in */
     uint32_t id,pages,owner;    /* owner: who wrote last */
-    uint64_t made;              /* pictures << 32 | writes */
+    uint64_t made;              /* pictures << 32 | writes: 49 days at 1000 a second */
     uint64_t seen;              /* read << 32 | read again */
     uint64_t replaced;
 };
@@ -145,11 +145,20 @@ class NativeAdrenoFrameLedger {
     }
     void foldBegin() {__atomic_fetch_add(&folds_begun_,UINT64_C(1),__ATOMIC_RELAXED);__atomic_thread_fence(__ATOMIC_SEQ_CST);}
     void foldEnd() {__atomic_fetch_add(&folds_ended_,UINT64_C(1),__ATOMIC_RELEASE);}
-    void fold(Line &line)
+    uint32_t lineSerial()
+    {
+        uint32_t serial;
+        do serial=__atomic_add_fetch(&line_serials_,1u,__ATOMIC_RELAXED); while(!(serial+1) || !serial);
+        return serial;
+    }
+    /* The line's counts go to its writer's row. It starts again at zero, so it is another line for who reads the text (serial; 0: free). */
+    void fold(Line &line,uint32_t owner,uint32_t serial)
     {
         foldBegin();
         const auto take=[](uint64_t &word) {return __atomic_exchange_n(&word,UINT64_C(0),__ATOMIC_RELAXED);};
         unlined(get(line.owner),take(line.made),take(line.seen),take(line.replaced));
+        __atomic_store_n(&line.owner,owner,__ATOMIC_RELAXED);
+        __atomic_store_n(&line.serial,serial,__ATOMIC_RELEASE);
         foldEnd();
     }
     /* The render server reads the surface for the first time. */
@@ -164,9 +173,7 @@ class NativeAdrenoFrameLedger {
             __atomic_store_n(&line.id,surface.id,__ATOMIC_RELAXED);
             __atomic_store_n(&line.pages,surface.pages,__ATOMIC_RELAXED);
             __atomic_store_n(&line.owner,who,__ATOMIC_RELAXED);
-            uint32_t serial;
-            do serial=__atomic_add_fetch(&line_serials_,1u,__ATOMIC_RELAXED); while(!(serial+1) || !serial);
-            __atomic_store_n(&line.serial,serial,__ATOMIC_RELEASE);
+            __atomic_store_n(&line.serial,lineSerial(),__ATOMIC_RELEASE);
             Line *none=nullptr;
             if(!__atomic_compare_exchange_n(&surface.line,&none,&line,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
                 __atomic_store_n(&line.serial,0u,__ATOMIC_RELEASE);
@@ -210,11 +217,7 @@ class NativeAdrenoFrameLedger {
         if(get(line->owner)!=who)setOwner(*line,who);
         add(line->made,made);
     }
-    void setOwner(Line &line,uint32_t who)
-    {
-        fold(line);
-        __atomic_store_n(&line.owner,who,__ATOMIC_RELAXED);
-    }
+    void setOwner(Line &line,uint32_t who) {fold(line,who,lineSerial());}
 
 public:
     /* A process opened a connection: who it is. seen: the newest fence the queue meter accounted. A process has one row from its first
@@ -322,7 +325,7 @@ public:
     {
         const uint64_t old=get(surface.state);
         if((old&(Written|Shared|Read))==(Written|Shared))add(rows_[rowOf(whoOf(old))].counts[NativeAdrenoFrameFreed]);
-        if(Line *line=surface.line) {fold(*line);__atomic_store_n(&line->serial,0u,__ATOMIC_RELEASE);}
+        if(Line *line=surface.line)fold(*line,0,0);
     }
     void unlisted(uint32_t who) {add(rows_[NativeAdrenoFrameRowOf(who)].counts[NativeAdrenoFrameUnlisted]);}
     void total(unsigned which,uint64_t by=1) {add(totals_[which],by);}

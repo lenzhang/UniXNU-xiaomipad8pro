@@ -205,8 +205,13 @@ void rereadAndOwners()
     EXPECT(d.counts(3,2,1,2));
     /* A second process draws into the surface: its picture, and the one before was replaced. */
     const uint32_t other=d.ledger->open(30,"Finder",false,0);
+    const auto app=print(*d.ledger).surfaces;
     d.draw(a);d.write(other,{&a});d.compose({&a});
     EXPECT(d.counts(4,2,2,2) && d.of(other,Pictures)==1 && d.of(other,Read)==1 && !d.of(other,Replaced));
+    /* Its line starts again at zero, under another number. */
+    const auto finder=print(*d.ledger).surfaces;
+    EXPECT(app.size()==1 && finder.size()==1 && finder[0].at("pictures")=="1" && finder[0].at("line")!=app[0].at("line") &&
+        finder[0].at("row")!=app[0].at("row"));
     /* Two Submits noted in the other order: the older read says nothing about the newer picture, the older write is part of it. */
     const uint32_t early=d.next();
     d.draw(a);
