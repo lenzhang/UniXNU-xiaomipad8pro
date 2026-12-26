@@ -59,6 +59,28 @@ inline void copyPlanarInput(const InputView &src, uint8_t *raw, const Geometry &
   }
 }
 
+// P010 stores the sample in the high ten bits of each little-endian word.
+// Chroma uses neutral 512. Work bytewise since the staging pointer need not be aligned.
+inline void scaleP010Range(uint8_t *raw, const Geometry &g, bool toFull)
+{
+  for (unsigned plane = 0; plane < 2; ++plane) {
+    const unsigned rows = plane ? g.height / 2 : g.height;
+    const int low = plane ? 1 : 0, span = 1023 - low;
+    const int limitedSpan = plane ? 896 : 876;
+    for (unsigned row = 0; row < rows; ++row) {
+      auto *out = raw + (plane ? g.uvOffset : 0) + row * g.stride;
+      for (unsigned x = 0; x < g.width; ++x, out += 2) {
+        const int sample = (int(out[1]) << 2) | (out[0] >> 6);
+        const int clipped = sample < 64 ? 0 : sample > 64 + limitedSpan ? limitedSpan : sample - 64;
+        const int value = toFull ? low + (clipped * span + limitedSpan / 2) / limitedSpan
+                                 : 64 + ((sample > low ? sample - low : 0) * limitedSpan + span / 2) / span;
+        out[0] = uint8_t(value << 6);
+        out[1] = uint8_t(value >> 2);
+      }
+    }
+  }
+}
+
 inline void scale420Range(uint8_t *raw, const Geometry &g, bool toFull)
 {
   for (unsigned row = 0; row < g.height; ++row) {
@@ -145,7 +167,7 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
     const InputPlane planes[] = {src.planes[0], src.planes[1], src.planes[2]};
     return planarInputFits(planes, src.width, src.height, src.bytes);
   }
-  if (tenBit ? src.format != kX420 || !valid420Dimensions(src.width, src.height)
+  if (tenBit ? !isP010(src.format) || !valid420Dimensions(src.width, src.height)
              : src.format != k420v && src.format != k420f) return false;
   return src.planeCount == 2 &&
          biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, tenBit ? 2 : 1, src.bytes);
@@ -185,7 +207,10 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
   if (src.format == kBgra) convertBgra420(input, raw, g);
   else if (src.format == kf420) copyPlanarInput(input, raw, g);
   else copyBiPlanarInput(input, raw, g);
-  if (!g.tenBit && fullRange != isFullRange(src.format)) scale420Range(raw, g, fullRange);
+  if (fullRange != isFullRange(src.format)) {
+    if (g.tenBit) scaleP010Range(raw, g, fullRange);
+    else scale420Range(raw, g, fullRange);
+  }
   return true;
 }
 

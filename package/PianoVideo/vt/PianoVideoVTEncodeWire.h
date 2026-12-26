@@ -660,8 +660,10 @@ inline int admitDimensions(uint32_t codec, uint32_t w, uint32_t h, bool wide, en
 inline int attributes(Plist &p, uint32_t width, uint32_t height, bool tenBit = false, bool direct = true)
 {
   int formats;
-  if (tenBit) formats = p.integer(kX420);
-  else {
+  if (tenBit) {
+    const int supported[] = {p.integer(kX420), p.integer(kXF20)};
+    formats = p.array(supported, sizeof supported / sizeof *supported);
+  } else {
     // CoreVideo accepts a format list and prefers 420v when unconstrained.
     const int supported[] = {p.integer(k420v), p.integer(k420f), p.integer(kf420), p.integer(kBgra)};
     formats = p.array(supported, sizeof supported / sizeof *supported);

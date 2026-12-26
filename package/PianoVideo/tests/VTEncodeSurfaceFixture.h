@@ -19,7 +19,7 @@ struct EncoderSurfaceFixture {
 
   size_t rows(unsigned p) const { return p ? (size_t(height) + 1) / 2 : height; }
   size_t rowBytes(unsigned p) const {
-    const size_t sampleBytes = format == pianovideo::enc::kX420 ? 2 : 1;
+    const size_t sampleBytes = pianovideo::enc::isP010(format) ? 2 : 1;
     if (p) return (size_t(width) + 1) / 2 * (planeCount == 3 ? 1 : 2 * sampleBytes);
     return planeCount == 1 ? size_t(width) * 4 : width * sampleBytes;
   }
@@ -126,7 +126,7 @@ struct EncoderSurfaceFixture {
   }
 
   uint16_t bytesPerElement(unsigned p) const {
-    return (format == pianovideo::enc::kX420 ? 2 : 1) * (p && planeCount == 2 ? 2 : 1);
+    return (pianovideo::enc::isP010(format) ? 2 : 1) * (p && planeCount == 2 ? 2 : 1);
   }
 
   void checkRaw(const uint8_t *raw, const pianovideo::enc::Geometry &g, bool fullRange = false) const {

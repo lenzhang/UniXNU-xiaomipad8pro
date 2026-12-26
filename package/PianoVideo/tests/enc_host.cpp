@@ -1030,6 +1030,8 @@ static void directEncoderTests()
     for (uint32_t other : {kBgra, k420f, kf420}) CHECK(planRawInput(other, view, g).refused);
     CHECK(bool(planRawInput(k420f, view, g, true).refused) == tenBit);
     CHECK(planRawInput(format, view, g, true).refused);
+    CHECK(bool(planRawInput(kXF20, view, g, true).refused) == !tenBit);
+    CHECK(planRawInput(kXF20, view, g, false).refused);
     ++view.stride[1];
     CHECK(planRawInput(format, view, g).refused);
     --view.stride[1];

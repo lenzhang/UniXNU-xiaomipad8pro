@@ -180,6 +180,26 @@ void copyBiPlanar(uint32_t width, uint32_t height, bool uvFirst, bool tenBit = f
   assert(out.front() == 0xa5 && out.back() == 0xa5);
   assert(std::equal(expected.begin(), expected.end(), out.begin() + 1));
 
+  if (tenBit) {
+    auto full = input;
+    full.format = kXF20;
+    assert(copyEncoderInput(full, out.data() + 1, g.rawBytes, g));
+    assert(std::equal(expected.begin(), expected.end(), out.begin() + 1));
+    assert(!copyEncoderInput(full, out.data() + 1, g.rawBytes - 1, g));
+    auto word = [](const uint8_t *v) { return (v[0] >> 6) | (int(v[1]) << 2); };
+    for (unsigned plane = 0; plane < 2; ++plane) {
+      uint8_t *p = src.data() + planes[plane].offset;
+      p[0] = p[1] = 0; p[2] = 0; p[3] = 128; p[4] = 192; p[5] = 255;
+    }
+    assert(copyEncoderInput(full, out.data() + 1, g.rawBytes, g, false));
+    auto *y = out.data() + 1, *uv = y + g.uvOffset;
+    assert(word(y) == 64 && word(y + 4) == 940);
+    assert(word(uv) == 64 && word(uv + 2) == 512 && word(uv + 4) == 960);
+    scaleP010Range(y, g, true);
+    assert(word(y) == 0 && word(y + 4) == 1023);
+    assert(word(uv) == 1 && word(uv + 2) == 512 && word(uv + 4) == 1023);
+    assert(out.front() == 0xa5 && out.back() == 0xa5);
+  }
   const auto unchanged = out;
   auto invalid = [&](auto corrupt) {
     auto view = input;

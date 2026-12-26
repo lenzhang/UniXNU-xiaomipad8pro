@@ -840,7 +840,7 @@ inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, b
     s.plane[1].offset >= s.plane[0].offset + uint64_t(height-1)*s.plane[0].stride + rowBytes;
 }
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
-  const bool ten = format == enc::kX420 || format == vtwire::cc("xf20");
+  const bool ten = enc::isP010(format);
   return s.format == format && (format == enc::k420v || format == enc::k420f || ten) &&
     biPlanarSurface(s,width,height,ten);
 }
@@ -886,7 +886,7 @@ inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32
     }
     return enc::planarInputFits(planes, width, height, v.size);
   }
-  if (tenBit ? v.format != enc::kX420 || !enc::valid420Dimensions(width, height)
+  if (tenBit ? !enc::isP010(v.format) || !enc::valid420Dimensions(width, height)
              : v.format != enc::k420v && v.format != enc::k420f) return false;
   const auto &uv = v.plane[1];
   return v.planes == 2 && !uv.nonlinear &&

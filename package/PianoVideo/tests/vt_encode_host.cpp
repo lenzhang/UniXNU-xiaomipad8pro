@@ -833,8 +833,11 @@ struct Harness {
     assert(pb);
     const e2host::PlistView p(*pb);
     const auto format = p.key(p.top, "PixelFormatType").value();
-    if (tenBit) assert(p.integer(format) == enc::kX420);
-    else {
+    if (tenBit) {
+      const auto formats = p.references(format, false);
+      assert(formats && formats->size() == 2);
+      assert(p.integer((*formats)[0]) == enc::kX420 && p.integer((*formats)[1]) == enc::kXF20);
+    } else {
       const auto formats = p.references(format, false);
       assert(formats && formats->size() == 4);
       assert(p.integer((*formats)[0]) == enc::k420v);
@@ -1291,7 +1294,7 @@ void rateControlAndTenBit()
     h.control(cc("einv"), 0);
     h.waitWorker();
   }
-  // The HEVC inventory names Main10 and an explicit Main10 profile negotiates x420.
+  // The HEVC inventory names Main10 and an explicit Main10 profile negotiates both P010 ranges.
   piano_video_enc_10bit = 1;
   {
     iris.args = HevcEnabled;
@@ -1806,8 +1809,8 @@ void stagingThroughput() {
 }
 
 void directIOSurfaceSize(unsigned width, unsigned height) {
-  for (const auto format : {enc::k420v, enc::k420f, enc::kX420}) {
-    const bool tenBit = format == enc::kX420;
+  for (const auto format : {enc::k420v, enc::k420f, enc::kX420, enc::kXF20}) {
+    const bool tenBit = enc::isP010(format);
     if (tenBit && width != geometry.width) continue; // Main10 fixture uses the 1080p stream
     iris.args = HevcEnabled;
     piano_video_enc_10bit = tenBit;
@@ -1838,7 +1841,7 @@ void directIOSurfaceSize(unsigned width, unsigned height) {
     assert(!h.send(h.frame(), SurfaceID));
     h.expect(cc("efrm"), 0);
     assert(iris.directSubmits == beforeDirect + 1 && iris.copySubmits == beforeCopy);
-    assert(iris.preparedSettings.fullRange == (format == enc::k420f));
+    assert(iris.preparedSettings.fullRange == enc::isFullRange(format));
     assert(IOMemoryDescriptor::prepares == prepares + 1 && IOMemoryDescriptor::completes == completes);
     assert(unlocks == beforeUnlock && sourceLocked == !tenBit);
     assert(std::all_of(session->raw, session->raw + g.rawBytes, [](uint8_t b) { return b == 0xb5; }));
@@ -1866,7 +1869,7 @@ void directIOSurfaceSize(unsigned width, unsigned height) {
         h.expect(cc("efrm"), 0);
         const auto [request, bytes] = h.emission(0);
         assert(!bytes.empty() && !h.ack(request));
-        assert(iris.preparedSettings.fullRange == (format == enc::k420f));
+        assert(iris.preparedSettings.fullRange == enc::isFullRange(format));
         assert(iris.directSubmits == beforeDirect + 2 && iris.copySubmits == beforeCopy + (next == &changed));
       }
       h.control(cc("einv"), 0);
@@ -1919,7 +1922,7 @@ void directIOSurfaceInput() {
   paddedSource = nullptr;
   paddedRecord = nullptr;
   iris.directEnabled = true;
-  puts("VT direct IOSurface input PASS: 420v/420f 720p/1080p/UHD through EBD, x420 through CLOSE, eight staging fallbacks");
+  puts("VT direct IOSurface input PASS: 420v/420f 720p/1080p/UHD through EBD, x420/xf20 through CLOSE, eight staging fallbacks");
 }
 
 void planarFullRangeInput() {

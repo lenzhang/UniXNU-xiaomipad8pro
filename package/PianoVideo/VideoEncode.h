@@ -20,8 +20,10 @@ namespace enc
 {
 constexpr uint32_t k420v = 0x34323076, k420f = 0x34323066, kBgra = 0x42475241;
 constexpr uint32_t kX420 = 0x78343230;   // kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+constexpr uint32_t kXF20 = 0x78663230;   // kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+constexpr bool isP010(uint32_t format) { return format == kX420 || format == kXF20; }
 constexpr uint32_t kf420 = 0x66343230;   // kCVPixelFormatType_420YpCbCr8PlanarFullRange (Y, Cb, Cr)
-constexpr bool isFullRange(uint32_t format) { return format == k420f || format == kf420; }
+constexpr bool isFullRange(uint32_t format) { return format == k420f || format == kf420 || format == kXF20; }
 
 constexpr bool valid420Dimensions(uint32_t width, uint32_t height)
 {
