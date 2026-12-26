@@ -235,13 +235,14 @@ class Sc8541 {
   bool present_ = false, lost_ = false, switching_ = false, wdOwned_ = false, inHook_ = false;
   int wdSaved_ = -1;
   uint32_t faults_ = 0, busErrors_ = 0, busocpMa_ = 0, stopReason_ = 0;
-  uint64_t lastKickMs_ = 0, guardAtMs_ = 0;
+  uint64_t lastKickMs_ = 0, guardAtMs_ = 0, proofAtMs_ = 0;
   uint8_t ctrl2Shadow_ = 0;          // sim (fork B): CTRL2 verified at the start, without CHG_EN / EN_BYPASS
   bool ctrl2ShadowValid_ = false, cancelEnable_ = false;
   uint8_t stat_[PIANO_CP_STAT_BYTES] = {};   // 0x13..0x1c as read at the last falling CHG_EN
   bool statValid_ = false;
   bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
 
+  bool stopRead(I2cBus &bus, uint8_t &value, bool *retried = nullptr);
   void stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardConfirmed);
   bool armWatchdog(I2cBus &bus);
   bool writeChecked(I2cBus &bus, uint8_t reg, uint8_t mask, uint8_t value);

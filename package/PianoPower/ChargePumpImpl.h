@@ -255,6 +255,17 @@ inline void Sc8541::stop(I2cBus &bus, uint32_t reason)
   stopWithEvidence(bus, reason, false);
 }
 
+// Transport failure is not evidence of an off stage. Retry a missing
+// byte locally, without voting away a successful but disagreeing read.
+inline bool Sc8541::stopRead(I2cBus &bus, uint8_t &value, bool *retried)
+{
+  for (unsigned i = 0; i < PIANO_CP_MAX_BUS_ERRORS; ++i) {
+    if (readCtrl2(bus, &value)) return true;
+    if (retried) *retried = true;
+  }
+  return false;
+}
+
 inline void Sc8541::stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardConfirmed)
 {
   if (guardAtMs_) return;  // preserve the pending guard's deadline
@@ -267,8 +278,8 @@ inline void Sc8541::stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardCon
   // sim (fork B): the bits beside CHG_EN from two agreeing reads, else from the value verified at the start (a read corrupted on
   // the wire must not reach another CTRL2 field); EN_BYPASS is always cleared by a stop
   uint8_t ctrl2 = 0, again = 0;
-  const bool a = bus.readRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, &ctrl2) == I2cResult::ok;
-  const bool b = a && bus.readRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, &again) == I2cResult::ok;
+  const bool a = stopRead(bus, ctrl2);
+  const bool b = a && stopRead(bus, again);
   const bool agree = a && b && ((ctrl2 ^ again) & uint8_t(~PIANO_CP_CHG_EN)) == 0;
   const uint8_t base = agree ? ctrl2 : ctrl2Shadow_;
   const bool read = agree || ctrl2ShadowValid_;
@@ -282,20 +293,25 @@ inline void Sc8541::stopWithEvidence(I2cBus &bus, uint32_t reason, bool guardCon
   // A positive guard pair survives one bad retry read. Two subsequent
   // clear reads mean the chip has since switched off on its own.
   const bool cleared = b && !((ctrl2 | again) & PIANO_CP_CHG_EN);
+  bool retry = !b;
   if (cancelEnable_ || confirmed || (guardConfirmed && !cleared)) {
     if (!wdOwned_) (void)armWatchdog(bus);  // unexpected ON after disarm: still attempt STOP on failure
     if (read && bus.writeRegisterByte(PIANO_CP_ADDRESS, PIANO_CP_REG_CTRL2, uint8_t(base & ~stopBits)) == I2cResult::ok) {
       cancelEnable_ = false;
+      retry = false;
       busErrors_ = 0;
     } else {
+      retry = true;
       busError();
     }
-  } else if (!b) {
-    busError();
   }
   // the latched status once per falling CHG_EN (the evidence)
   if (wasOn && !statValid_) statValid_ = readStatus(bus, stat_);
-  guardAtMs_ = clock_.nowMs(clock_.ctx) + PIANO_CP_GUARD_MS;
+  // An incomplete I2C transfer has no clear command to settle. Retry
+  // the observation on the next worker pass, keeping the full proof delay.
+  const uint64_t now = clock_.nowMs(clock_.ctx);
+  proofAtMs_ = now + PIANO_CP_GUARD_MS;
+  guardAtMs_ = retry ? now + 100 : proofAtMs_;
 }
 
 inline bool Sc8541::guard(I2cBus &bus)
@@ -305,15 +321,24 @@ inline bool Sc8541::guard(I2cBus &bus)
   guardAtMs_ = 0;  // a shared-bus hook on the reads must not run this guard recursively
   uint8_t ctrl2 = 0;
   uint8_t confirm = 0;
-  if (!readCtrl2(bus, &ctrl2) || !readCtrl2(bus, &confirm)) {
+  const bool early = clock_.nowMs(clock_.ctx) < proofAtMs_;
+  bool retried = false;
+  if (!stopRead(bus, ctrl2, &retried) || !stopRead(bus, confirm, &retried) ||
+      (retried && !((ctrl2 | confirm) & PIANO_CP_CHG_EN))) {
+    // Recovered ON evidence permits another clear. Only an uninterrupted
+    // pair after the settling interval can prove OFF.
     ctrl2Valid_ = stopProven_ = false;
     faults_ |= PIANO_CP_FAULT_STOP_STUCK;
-    guardAtMs_ = clock_.nowMs(clock_.ctx) + PIANO_CP_GUARD_MS;
+    guardAtMs_ = clock_.nowMs(clock_.ctx) + 100;
     return false;
   }
   if ((ctrl2 | confirm) & PIANO_CP_CHG_EN) {
     faults_ |= PIANO_CP_FAULT_STOP_STUCK;
     stopWithEvidence(bus, stopReason_, (ctrl2 & confirm & PIANO_CP_CHG_EN) != 0);
+    return false;
+  }
+  if (early) {
+    guardAtMs_ = proofAtMs_;
     return false;
   }
   ctrl2Valid_ = stopProven_ = true;

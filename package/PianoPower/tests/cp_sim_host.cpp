@@ -441,6 +441,7 @@ int main(int argc, char **argv) {
   const struct {unsigned n; const char *fault;} regressions[] = {
     {2959, "worker stall and APDO foldback"}, {3215, "stall"}, {11903, "bus latency"},
     {20808, "stall"}, {23140, "stall"}, {31461, "stall"}, {34743, "bus latency"},
+    {33331, "die heat and I2C timeouts"}, {36019, "die heat and I2C NAKs"},
     {7248, "worker stall and overshoot"}, {7305, "pack B gauge loss"}
   };
   for (const auto &test : regressions) {
