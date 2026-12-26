@@ -74,6 +74,7 @@ int fs19xx_gain_db10(unsigned gain);
 
 /* STATUS bit names (their polarity is not documented: compared, never judged alone). */
 #define FS19XX_STATUS_BITS 0x4f7fu
+#define FS19XX_STATUS_CLOCKS 0x0042u      /* PLLS, CLKS: the bit clock and the PLL on it; the others are electrical (voltage, current, temperature) */
 const char *fs19xx_status_bit(unsigned bit);   /* "BOVDS", "PLLS", ... or null */
 
 /* The reset line of an amplifier before its probe (the reference's timings, audio_amps_probe and the read-back's second attempt). */
@@ -132,6 +133,8 @@ typedef struct {
     uint16_t start_value;          /* the register a start step read, for the write that follows */
     uint8_t step;                  /* Fs19xx.c's: what a retried transfer belongs to, for the note line (0: a preset unit) */
     uint8_t notes;                 /* note lines this step has passed to the owner: the first RETRY_NOTES, then one closing line */
+    uint8_t quiet;                 /* no note lines: a recovery attempt of an amplifier already reported */
+    uint32_t retries;              /* transfers taken again */
 } Fs19xx;
 
 void fs19xx_init_amp(Fs19xx *a, const Fs19xxBus *bus, uint8_t address);
@@ -181,21 +184,22 @@ int fs19xx_configure(Fs19xx *a, const Fs19xxPreset *p);
  * is still unchecked (configured, not read back) is never powered up: Fs19xxErrState, and Failed, as a failed start leaves it. */
 int fs19xx_start(Fs19xx *a, uint32_t rate, uint32_t bit_clock, unsigned gain, int muted);
 /* The same start, one register transfer per call: Fs19xxMore, call again; Fs19xxSettle, powered up, the next call at least
- * FS19XX_START_WAIT_US later; Fs19xxOk, playing; negative, the transfer failed. After an error, or to cancel between two calls, the
- * caller shuts the amplifier down or resets it. An unchecked amplifier is refused as above and nothing is written. fs19xx_start runs
+ * FS19XX_START_WAIT_US later; Fs19xxOk, playing; negative, the transfer failed and the next call sends the same one again. To give up
+ * after an error, or to cancel between two calls, the caller shuts the amplifier down or resets it. An unchecked amplifier is refused as above and nothing is written. fs19xx_start runs
  * these same steps in a row. */
 #define FS19XX_START_WAIT_US 10000u
 enum {Fs19xxMore = 1, Fs19xxSettle = 2};
 int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted);
 int fs19xx_mute(Fs19xx *a, int mute);
-/* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure. State Ready (Failed on a bus error). */
+/* Mute, power down, 35 ms, all blocks off: every write is tried even after a failure, each with the bounded retry of fs19xx_unit.
+ * State Ready (Failed when one stayed unanswered). */
 int fs19xx_shutdown(Fs19xx *a);
 /* The shutdown's single transfers, in order: fs19xx_mute(a, 1), fs19xx_otp_relock (nothing to send unless a start was cancelled or
  * failed between its OTP unlock and lock), fs19xx_power_down, then at least FS19XX_STOP_WAIT_US later fs19xx_shutdown_finish. */
 #define FS19XX_STOP_WAIT_US 35000u
 int fs19xx_otp_relock(Fs19xx *a);
 int fs19xx_power_down(Fs19xx *a);
-int fs19xx_shutdown_finish(Fs19xx *a, int error);
+int fs19xx_shutdown_finish(Fs19xx *a);
 
 typedef struct {
     int ok;                       /* every read answered */
@@ -217,9 +221,11 @@ int fs19xx_read_status_field(Fs19xx *a, Fs19xxStatus *s, unsigned field);
 /* Playing as Ubuntu's check judges it: PWDN clear, SYSCTRL 0x00ef, DACRUN set; down: PWDN set. */
 int fs19xx_status_running(const Fs19xxStatus *s);
 int fs19xx_status_down(const Fs19xxStatus *s);
-/* The amplifiers that look wrong while playing (bit per amplifier): a read failed, one is not running, its STATUS differs from the first
- * amplifier's, or from its own first reading of this stream (first: null on that first reading). The owner stops on any bit. */
-unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned count);
+/* The amplifiers of `slots` that look wrong while playing (bit per amplifier): a read failed, one is not running, its STATUS differs from
+ * the value most of them show, or from its own first reading of this stream (first: null on that first reading, which without a
+ * majority is compared with the lowest slot's). *electrical (may be null): those of them whose STATUS differs in a bit other than the
+ * clock's. */
+unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, unsigned *electrical);
 /* STATUS as names ("PLLS CLKS ..."), at most size bytes with the terminator. */
 void fs19xx_status_names(uint16_t status, char *out, unsigned size);
 

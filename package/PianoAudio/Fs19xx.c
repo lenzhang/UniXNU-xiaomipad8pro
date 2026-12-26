@@ -87,8 +87,9 @@ static int poll_register(Fs19xx *a, uint8_t reg, uint16_t *value)
 #define RETRY_NOTES 32u
 
 /* What a retried transfer belongs to, in the note line. */
-enum {StepPreset = 0, StepReadBack, StepAgain, StepReadBackAgain};
-static const char *const kStep[] = {"the preset", "the status read-back", "the configure again", "the second status read-back"};
+enum {StepPreset = 0, StepReadBack, StepAgain, StepReadBackAgain, StepDown};
+static const char *const kStep[] = {"the preset", "the status read-back", "the configure again", "the second status read-back",
+                                    "the power down"};
 
 static void note_step(Fs19xx *a, uint8_t step) {a->step = step; a->notes = 0;}
 
@@ -121,7 +122,8 @@ static void put_unsigned(struct Text *t, uint32_t v, unsigned base, unsigned wid
 /* A transfer that got no acknowledge and is taken again: the address, the register, the try (of BUS_RETRIES) and the step. */
 static void note_retry(Fs19xx *a, uint8_t reg, int write, unsigned retry)
 {
-    if (!a->bus->note || a->notes > RETRY_NOTES) return;
+    a->retries++;
+    if (!a->bus->note || a->quiet || a->notes > RETRY_NOTES) return;
     char line[NOTE_LINE];
     struct Text t = {line, NOTE_LINE, 0};
     if (a->notes == RETRY_NOTES) {
@@ -142,7 +144,7 @@ static void note_retry(Fs19xx *a, uint8_t reg, int write, unsigned retry)
 /* The read-back's budget spent: the second attempt that follows. */
 static void note_spent(Fs19xx *a)
 {
-    if (!a->bus->note) return;
+    if (!a->bus->note || a->quiet) return;
     char line[NOTE_LINE];
     struct Text t = {line, NOTE_LINE, 0};
     put_text(&t, "retry: "); put_hex(&t, a->address);
@@ -151,7 +153,7 @@ static void note_spent(Fs19xx *a)
     a->bus->note(a->bus->context, line);
 }
 
-/* A read or a write of the preset (the boot path only: the live path keeps its own handling): its first try, then while it fails at
+/* A read or a write of the preset, or of a power down (the live path's single transfers are retried by AudioAmps.c): its first try, then while it fails at
  * most BUS_RETRIES more, BUS_RETRY_US apart. Every try is one transfer of the owner's bus (which checks the lines and frees a held
  * one before each) and is counted like any other: reads or writes, and bus_errors for a failed one. The one exit with a result is the
  * transfer's own: 0 when it was answered, or its error once the budget is spent, which the caller takes exactly as it took a single
@@ -362,21 +364,37 @@ int fs19xx_power_down(Fs19xx *a)
     return fs19xx_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
 }
 
-int fs19xx_shutdown_finish(Fs19xx *a, int r)
+static int down_state(Fs19xx *a, int r)
 {
-    r |= fs19xx_write(a, FS19XX_REG_SYSCTRL, 0);
     a->muted = 1;
     if (a->state == Fs19xxPlaying || a->state == Fs19xxReady) a->state = r ? Fs19xxFailed : Fs19xxReady;
     return r ? Fs19xxErrBus : Fs19xxOk;
 }
 
+/* On an error the state stays as it was: the caller sends it again, or resets the amplifier. */
+int fs19xx_shutdown_finish(Fs19xx *a)
+{
+    const int r = fs19xx_write(a, FS19XX_REG_SYSCTRL, 0);
+    return r ? r : down_state(a, 0);
+}
+
 int fs19xx_shutdown(Fs19xx *a)
 {
-    int r = fs19xx_mute(a, 1);
-    r |= fs19xx_otp_relock(a);
-    r |= fs19xx_power_down(a);
+    const uint8_t step = a->step, notes = a->notes;
+    note_step(a, StepDown);
+    int r = retried_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_MUTE);
+    if (a->otp_open) {
+        const int lock = retried_write(a, FS19XX_REG_OTPACC, 0);
+        if (!lock) a->otp_open = 0;
+        r |= lock;
+    }
+    a->start_op = 0;   /* a start cancelled half way begins again from its first register */
+    r |= retried_write(a, FS19XX_REG_PWRCTRL, FS19XX_PWRCTRL_PWDN);
     sleep_us(a, FS19XX_STOP_WAIT_US);
-    return fs19xx_shutdown_finish(a, r);
+    r |= retried_write(a, FS19XX_REG_SYSCTRL, 0);
+    a->step = step;
+    a->notes = notes;
+    return down_state(a, r);
 }
 
 /* The preset once the reset is over: the speaker coefficient, the common table, the music scene, then shut down. error: the reset's own
@@ -438,7 +456,7 @@ int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
     case StartPower: r = fs19xx_write(a, FS19XX_REG_PWRCTRL, 0); break;
     case StartVolume:
         r = fs19xx_write(a, FS19XX_REG_VOLCTRL, (uint16_t)(g << 8 | 0x00c0u));
-        if (muted) {a->start_op = StartUnmute; next = Fs19xxSettle;}
+        if (muted) {if (!r) a->start_op = StartUnmute; next = Fs19xxSettle;}
         break;
     case StartUnmute:
         r = fs19xx_write(a, FS19XX_REG_DACCTRL, FS19XX_DACCTRL_UNMUTE);
@@ -450,9 +468,9 @@ int fs19xx_start_step(Fs19xx *a, unsigned gain, int muted)
         next = Fs19xxOk;
         break;
     }
-    if (r || next == Fs19xxOk) a->start_op = 0;
-    else ++a->start_op;
-    if (r || next != Fs19xxOk) return r ? r : next;
+    if (r) return r;   /* the same register again */
+    if (next != Fs19xxOk) {++a->start_op; return next;}
+    a->start_op = 0;
     a->state = Fs19xxPlaying;
     a->gain = (uint8_t)g;
     a->muted = muted ? 1 : 0;
@@ -564,16 +582,37 @@ int fs19xx_status_running(const Fs19xxStatus *s)
 
 int fs19xx_status_down(const Fs19xxStatus *s) {return s->ok && (s->pwrctrl & FS19XX_PWRCTRL_PWDN);}
 
-unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned count)
+unsigned fs19xx_group_check(const Fs19xxStatus *now, const Fs19xxStatus *first, unsigned slots, unsigned *electrical)
 {
-    unsigned bad = 0;
-    for (unsigned i = 0; i < count && i < 32; ++i) {
-        const Fs19xxStatus *s = &now[i];
-        if (!fs19xx_status_running(s) || (s->volctrl >> 8) > FS19XX_GAIN_HARD_LIMIT ||
-            (now[0].ok && (s->status & FS19XX_STATUS_BITS) != (now[0].status & FS19XX_STATUS_BITS)) ||
-            (first && first[i].ok && (s->status & FS19XX_STATUS_BITS) != (first[i].status & FS19XX_STATUS_BITS)))
-            bad |= 1u << i;
+    /* The reference: what more than half of them show. One amplifier that differs is flagged, whichever slot it sits in, and not the
+     * others against it. */
+    const Fs19xxStatus *ref = 0, *lowest = 0;
+    unsigned answered = 0, bad = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        if (!(slots >> i & 1u) || !now[i].ok) continue;
+        if (!lowest) lowest = &now[i];
+        ++answered;
     }
+    for (unsigned i = 0; i < 32 && !ref; ++i) {
+        if (!(slots >> i & 1u) || !now[i].ok) continue;
+        unsigned same = 0;
+        for (unsigned k = 0; k < 32; ++k)
+            if ((slots >> k & 1u) && now[k].ok && !((now[k].status ^ now[i].status) & FS19XX_STATUS_BITS)) ++same;
+        if (2u * same > answered) ref = &now[i];
+    }
+    if (!ref && !first) ref = lowest;
+    unsigned fault = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        if (!(slots >> i & 1u)) continue;
+        const Fs19xxStatus *s = &now[i];
+        unsigned differs = 0;
+        if (s->ok && ref) differs |= s->status ^ ref->status;
+        if (s->ok && first && first[i].ok) differs |= s->status ^ first[i].status;
+        differs &= FS19XX_STATUS_BITS;
+        if (!fs19xx_status_running(s) || (s->volctrl >> 8) > FS19XX_GAIN_HARD_LIMIT || differs) bad |= 1u << i;
+        if (differs & ~FS19XX_STATUS_CLOCKS) fault |= 1u << i;
+    }
+    if (electrical) *electrical = fault;
     return bad;
 }
 

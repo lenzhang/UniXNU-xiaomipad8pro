@@ -6,7 +6,7 @@
 #include "PianoFwSets.h"
 
 #define LOG(s, ...) do {if ((s)->ops.log) (s)->ops.log((s)->ops.ctx, __VA_ARGS__);} while (0)
-#define AUDIO_STATUS_RETRY_MS 5u     /* a status read that failed on the bus is read again this long after (AudioSession.c's poll) */
+#define AUDIO_AMP_NOTES 8u           /* lines about status reads taken again, per boot */
 
 enum {PhBegin = 0, PhClock, PhVa, PhAmps, PhSpeaker, PhSpeakerStream, PhSpeakerDown, PhMic, PhTone, PhToneStream, PhToneDown, PhAbort,
       PhEnd, PhDone};
@@ -191,7 +191,7 @@ static int plan_receive(AudioSession *s, const uint8_t *in, uint32_t n, uint32_t
 static int l6_amps_on(void *owner)
 {
     AudioSession *s = owner;
-    LOG(s, "plan: amplifiers on: not at level 6 (they stay %s)", s->amps_ready ? "configured, muted and powered down" : "held in reset");
+    LOG(s, "plan: amplifiers on: not at level 6 (they stay %s)", s->amps.configured ? "configured, muted and powered down" : "held in reset");
     return 0;
 }
 
@@ -211,9 +211,12 @@ static int amps_off_step(void *owner)
     AudioSession *s = owner;
     if (!s->amps.present) return 0;
     const unsigned bad = audio_amps_off(&s->amps);
-    LOG(s, "plan: amplifiers off: all four muted and powered down%s", bad ? " (a bus error on some: every write was tried)" : "");
-    return bad ? -1 : 0;
+    if (bad) LOG(s, "plan: amplifiers off: muted and powered down; slots %#x did not acknowledge it: held in reset", bad);
+    else LOG(s, "plan: amplifiers off: muted and powered down");
+    return s->amps.reset_errors ? -1 : 0;   /* in reset is off; only a reset line that failed as well leaves one that may be up */
 }
+
+static unsigned answered_up(const AudioAmps *g);
 
 /* Level 5, in one go (the bus only: no DSP traffic). */
 static void level5(AudioSession *s)
@@ -224,6 +227,7 @@ static void level5(AudioSession *s)
         return;
     }
     audio_amps_init(&s->amps, &s->ops.amps);
+    s->amps.now_ms = s->ops.clock_ms ? s->ops.clock_ms(s->ops.ctx) : 0;
     unsigned present = audio_amps_probe(&s->amps);
     if (!present && s->ops.bus_swap && s->ops.bus_swap(s->ops.ctx)) {
         LOG(s, "level 5: no amplifier answered: SDA and SCL swapped, the resets cycled and the four probed again");
@@ -257,13 +261,14 @@ static void level5(AudioSession *s)
             audio_amp_name(i), s->amps.config[i] ? "configuring FAILED" : "configured", a->writes, a->reads, a->filtered, a->skipped,
             a->waits_missed, a->otp_unlocks);
     }
-    if (r) {
+    if (!s->amps.configured) {
         LOG(s, "level 5 FAILED: %s; all four held in reset", audio_amps_error(r));
         result(s, 5, AudioLevelFailed, audio_amps_error(r));
         return;
     }
     const unsigned failed = audio_amps_read(&s->amps);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+        if (!(s->amps.configured >> i & 1u)) continue;
         const Fs19xxStatus *st = &s->amps.status[i];
         char names[80];
         fs19xx_status_names(st->status, names, sizeof names);
@@ -271,13 +276,17 @@ static void level5(AudioSession *s)
             names[0] ? names : "none", st->pwrctrl, st->sysctrl, st->volctrl, st->dacctrl,
             !st->ok ? "NO ANSWER" : fs19xx_status_down(st) ? "powered down" : "NOT powered down");
     }
-    if (failed || !audio_amps_all_down(&s->amps)) {
-        audio_amps_hold(&s->amps);
-        LOG(s, "level 5 FAILED: %s; all four held in reset", failed ? "a status read failed" : "an amplifier is not powered down");
-        result(s, 5, AudioLevelFailed, failed ? "a status read failed" : "an amplifier is not powered down after configuring");
+    const unsigned up = answered_up(&s->amps);
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i)
+        if ((failed | up) >> i & 1u) (void)audio_amps_lose(&s->amps, i, 0);
+    s->amps.boot = s->amps.configured;
+    if (s->amps.configured != AUDIO_AMPS_ALL) {
+        const char *const why = r ? audio_amps_error(r) : failed ? "a status read failed" : "an amplifier is not powered down after configuring";
+        LOG(s, "level 5 FAILED: %s; slots %#x usable, slots %#x held in reset (tried again before the speaker starts)", why, s->amps.configured,
+            AUDIO_AMPS_ALL & ~s->amps.configured);
+        result(s, 5, AudioLevelFailed, why);
         return;
     }
-    s->amps_ready = 1;
     result(s, 5, AudioLevelPassed, "four FS19xx answered, configured from the preset, powered down and muted");
     if (s->cfg.level == 5) LOG(s, "level 5: done; the amplifiers are held in reset again at the end");
 }
@@ -334,8 +343,7 @@ static void stream_begin(AudioSession *s, int tone, uint32_t now)
         (unsigned long long)base, s->seq.handle, limit);
 }
 
-/* The slots whose amplifier answered powered up in the last status read (PWDN clear): while level 6 runs, that ends the
- * stream whatever else the poll saw. */
+/* The slots whose amplifier answered powered up in the last status read (PWDN clear). */
 static unsigned answered_up(const AudioAmps *g)
 {
     unsigned up = 0;
@@ -344,42 +352,44 @@ static unsigned answered_up(const AudioAmps *g)
     return up;
 }
 
-/* The amplifiers in `slots` (the ones audio_amps_read could not read) once more, AUDIO_STATUS_RETRY_MS later. The first reading
- * after an unmute is taken here as audio_amps_read takes it, and the burst ends for the owner as every one does. Returns the
- * slots that failed again. */
+/* The amplifiers in `slots` once more, AUDIO_AMPS_RETRY_MS later. Returns the slots that did not answer. */
 static unsigned status_reread(AudioSession *s, unsigned slots)
 {
     const Fs19xxBus *bus = s->amps.io.bus;
-    if (bus->sleep_us) bus->sleep_us(bus->context, AUDIO_STATUS_RETRY_MS * 1000u);
+    if (bus->sleep_us) bus->sleep_us(bus->context, AUDIO_AMPS_RETRY_MS * 1000u);
     unsigned failed = 0;
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
         if (!(slots >> i & 1u)) continue;
+        s->amps.retries++;
         if (fs19xx_read_status(&s->amps.amp[i], &s->amps.status[i])) failed |= 1u << i;
-    }
-    if (s->amps.started && !s->amps.have_first && !failed) {
-        for (unsigned i = 0; i < AUDIO_AMPS; ++i) s->amps.first[i] = s->amps.status[i];
-        s->amps.have_first = 1;
     }
     if (s->amps.io.done) s->amps.io.done(s->amps.io.owner);
     return failed;
 }
 
 /* Every 100 ms: the amplifiers' status. Level 6: they must all stay down; level 7, once unmuted: the group check.
- * A read that fails on the bus is read again once, a few milliseconds later, before it counts: the bit-banged bus gets no
- * acknowledge now and then while the amplifier is in no other state (the live path reads a failed field again once too), and
- * one such read in a level-6 poll failed the level (pad1 r5u9z 2026-12-10 02:31; pad2 step2 22:26 and gap16 21:46). A second
- * failure stops the stream as the first one did. An amplifier that answered powered up while level 6 runs is not waited for. */
+ * A read that is not answered, or one that shows an amplifier up that was told down, proves nothing by itself: the bit-banged bus loses
+ * a transfer now and then (pad1 r5u9z 2026-12-10 02:31, 2026-12-26 13:45 and 14:09; pad2 step2 22:26, gap16 21:46), and an amplifier
+ * that took a bus edge for a START answers with another register. Those slots are read again, AUDIO_AMPS_RETRIES times at most. One that
+ * still does not say it is down is lost at level 6: held in reset, and the level goes on (it proves the DSP's speaker and microphone
+ * plans, which need no amplifier). At level 7, where the tone plays, it stops the stream. */
 static void status_sample(AudioSession *s, uint32_t now)
 {
     if (!s->amps.present) return;
     unsigned failed = audio_amps_read(&s->amps);
-    if (failed && (s->tone_stream || !answered_up(&s->amps))) {
-        LOG(s, "amp: a status read failed (slots %#x): reading those again", failed);
-        failed = status_reread(s, failed);
-        if (failed) LOG(s, "amp: a status read failed again (slots %#x): no more retries", failed);
-        else LOG(s, "amp: the status read answered on the retry (a transient bus error): the stream goes on");
+    unsigned doubtful = s->tone_stream ? failed : failed | answered_up(&s->amps);
+    const int note = doubtful && s->amp_notes < AUDIO_AMP_NOTES;
+    if (note) {
+        s->amp_notes++;
+        LOG(s, "amp: status: slots %#x did not answer, slots %#x answered powered up: reading those again%s", failed, doubtful & ~failed,
+            s->amp_notes == AUDIO_AMP_NOTES ? " (the last such line of this boot)" : "");
     }
-    if (failed) s->amp_bad |= failed;
+    unsigned tries = 0;
+    for (; doubtful && tries < AUDIO_AMPS_RETRIES; ++tries) {
+        failed = status_reread(s, doubtful);
+        doubtful = s->tone_stream ? failed : failed | (answered_up(&s->amps) & doubtful);
+    }
+    if (note && !doubtful) LOG(s, "amp: status: answered on try %u: the stream goes on", tries + 1u);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
         if (!(s->amps.present >> i & 1u)) continue;
         const Fs19xxStatus *st = &s->amps.status[i];
@@ -393,12 +403,18 @@ static void status_sample(AudioSession *s, uint32_t now)
     }
     s->have_last = 1;
     if (!s->tone_stream) {
-        if (!audio_amps_all_down(&s->amps)) {
-            s->amp_bad |= 0xfu;
-            LOG(s, "amp: an amplifier is NOT powered down while level 6 runs");
+        for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+            if (!(doubtful >> i & 1u)) continue;
+            const int held = !audio_amps_lose(&s->amps, i, 0);
+            LOG(s, "amp %s: %s after %u tries: %s", audio_amp_name(i), failed >> i & 1u ? "no answer" : "NOT powered down", tries + 1u,
+                held ? "held in reset, level 6 goes on without it; it is tried again before the speaker starts" : "and its reset line failed");
+            if (!held) s->amp_bad |= 1u << i;
         }
-    } else if (s->unmuted) {
-        const unsigned bad = audio_amps_check(&s->amps);
+        return;
+    }
+    s->amp_bad |= failed;
+    if (s->unmuted) {
+        const unsigned bad = audio_amps_check(&s->amps, 0);
         if (bad) {
             s->amp_bad |= bad;
             LOG(s, "amp: the group check flags slots %#x (not running, a STATUS that differs from the others or from its first reading, "
@@ -523,12 +539,13 @@ static int speaker_prepare(AudioSession *s)
 
 static void finish(AudioSession *s, uint32_t now)
 {
-    /* levels 8-10 take over what levels 5 and 6 set up, when everything below them passed and nothing went off */
-    s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->amps_ready && s->speaker_ok && s->result[4] == AudioLevelPassed &&
-              s->result[5] == AudioLevelPassed && s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed &&
-              s->amps.configured == (1u << AUDIO_AMPS) - 1u && !s->amps.started;
+    /* Levels 8-10 take over what levels 5 and 6 set up, when the DSP's levels passed and nothing went off. Not level 5: an amplifier that
+     * is lost is tried again there, and the microphone needs none. */
+    s->kept = s->cfg.keep && !s->off && !s->seq.mapping_uncertain && s->cfg.dsp && s->speaker_ok && s->result[4] == AudioLevelPassed &&
+              s->result[6] == AudioLevelPassed && s->result[7] != AudioLevelFailed && !s->amps.started && !s->amps.reset_errors;
     if (s->kept) {
-        LOG(s, "the amplifiers stay configured, muted and powered down, the TDM pins muxed: levels 8 and up take them over");
+        LOG(s, "the amplifiers in slots %#x stay configured, muted and powered down, the TDM pins muxed: levels 8 and up take them over",
+            s->amps.configured);
     } else if (s->amps.io.bus && (s->amps.present || s->amps.released)) {
         audio_amps_hold(&s->amps);
         LOG(s, "the amplifiers muted, powered down and held in reset");
@@ -607,7 +624,7 @@ static void begin(AudioSession *s, int phase, uint32_t now)
             if (s->cfg.level < 7) {phase = PhEnd; continue;}
             if (!s->cfg.tone) {result(s, 7, AudioLevelSkipped, "piano-audio-tone=1 not given: no sound"); phase = PhEnd; continue;}
             if (!s->speaker_ok) {result(s, 7, AudioLevelSkipped, "level 6's speaker plan did not pass"); phase = PhEnd; continue;}
-            if (!s->amps_ready) {result(s, 7, AudioLevelSkipped, "the amplifiers are not configured (level 5 did not pass)"); phase = PhEnd; continue;}
+            if (s->amps.configured != AUDIO_AMPS_ALL) {result(s, 7, AudioLevelSkipped, "not all four amplifiers are usable"); phase = PhEnd; continue;}
             LOG(s, "level 7: the tone walk: the speaker plan with the amplifiers started muted at gain %u, unmuted after %u silent periods",
                 s->cfg.tone_gain, AUDIO_UNMUTE_PERIODS);
             s->speaker.amps_on = l7_amps_on;
@@ -747,6 +764,7 @@ void audio_session_init(AudioSession *s, const AudioSessionConfig *c, const Audi
 uint32_t audio_session_tick(AudioSession *s, const AdgObservation *o, uint32_t now_ms)
 {
     if (s->finished) return 0;
+    s->amps.now_ms = now_ms;
     if (s->phase == PhBegin) {
         s->started_at = now_ms;
         LOG(s, "levels 4-%u: ports %s (APM %#x, PRM %#x, data %#x); %s; preset %s; tone %s", s->cfg.level, s->ports->name, s->ports->apm,

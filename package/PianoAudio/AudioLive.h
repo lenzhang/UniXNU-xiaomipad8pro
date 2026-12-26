@@ -332,11 +332,15 @@ typedef struct {
     AudioLiveDrift spk_drift;
     AudioAmpsPoll status_poll;
     int status_poll_active;
-    /* A status read that failed on the bus is read again once on the next tick; only a second consecutive failed read latches
-     * amp_bad. amp_retry: a retry is pending (survives a restarted sweep: a failure after it still latches). */
-    int amp_retry;
-    unsigned amp_retry_slot, amp_retry_field;
+    /* A status read or gain write that failed on the bus is sent again up to AUDIO_AMPS_RETRIES times, AUDIO_AMPS_RETRY_MS apart; then
+     * its amplifier is lost, the stream stops and the speaker comes back on the ones that answer. A STATUS that looks wrong is read once
+     * more first (amp_confirm: those slots). */
+    unsigned amp_tries;                   /* failed tries of the transfer that is next */
+    uint32_t amp_retry_at;
+    unsigned amp_confirm;
     uint32_t amp_retries, amp_retries_ok;   /* this boot, never capped */
+    int amp_start_failed;                 /* the plan's local step was refused by an amplifier */
+    unsigned amp_seen;                    /* the usable slots as last logged */
     unsigned gain_target, gain_slot;
     int gain_changing, gain_witness;
     AudioAmpsTransition amp_transition;

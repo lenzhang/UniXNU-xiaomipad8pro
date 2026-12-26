@@ -118,7 +118,8 @@ inline uint32_t rd32(uintptr_t a)
   __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
   return v;
 }
-inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
+// A barrier after each store, as PianoKeyboard and PianoBacklight have it: a bus line has moved before the half-bit wait starts.
+inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]\n dsb sy" ::"r"(v), "r"(a) : "memory"); }
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
 uint64_t nowMs()
@@ -1001,6 +1002,7 @@ void boardMicGainState(char *line, size_t size)
 
 void boardBusMeasure() { __atomic_store_n(&gBus.maxUs, 0, __ATOMIC_RELAXED); }
 uint32_t boardBusMaxUs() { return __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED); }
+BoardBusCounts boardBusCounts() { return {gBus.transfers, gBus.errors, gBus.i2c.recoveries}; }
 
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {

@@ -19,6 +19,111 @@ static int reset_line(AudioAmps *g, unsigned slot, int release)
     return r;
 }
 
+static void init_slot(AudioAmps *g, unsigned slot)
+{
+    g->retries += g->amp[slot].retries;   /* the core's count goes with its state */
+    fs19xx_init_amp(&g->amp[slot], g->io.bus, kAddress[slot]);
+}
+
+int audio_amps_lose(AudioAmps *g, unsigned slot, int fault)
+{
+    const unsigned bit = 1u << slot;
+    const int r = reset_line(g, slot, 0);
+    g->losses++;
+    g->lost_ms = g->now_ms;
+    g->lost_slot = (int)slot;
+    if (fault) g->fault |= bit;
+    if (g->tries[slot] && (g->configured & bit) && g->now_ms - g->up_ms[slot] >= AUDIO_AMPS_STEADY_MS) g->tries[slot] = 0;
+    uint32_t wait = 0;
+    if (g->tries[slot]) {
+        wait = AUDIO_AMPS_AGAIN_MS << (g->tries[slot] - 1u);
+        if (wait > AUDIO_AMPS_AGAIN_MAX_MS) wait = AUDIO_AMPS_AGAIN_MAX_MS;
+    }
+    g->next_ms[slot] = g->now_ms + wait;
+    g->status[slot].ok = 0;
+    g->present &= ~bit;
+    g->configured &= ~bit;
+    if (!r) g->started &= ~bit;
+    return r;
+}
+
+static unsigned recoverable(const AudioAmps *g)
+{
+    /* A reset line that did not move leaves nothing to bring an amplifier up with, or to silence it with. */
+    if (!g->preset_data || g->reset_errors) return 0;
+    return AUDIO_AMPS_ALL & ~(g->configured | g->fault | g->started);
+}
+
+int audio_amps_recover_due(const AudioAmps *g, int starting)
+{
+    const unsigned slots = recoverable(g);
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (!(slots >> s & 1u)) continue;
+        if ((int32_t)(g->now_ms - g->next_ms[s]) >= 0) return (int)s;
+        if (starting && g->now_ms - g->tried_ms[s] >= AUDIO_AMPS_AGAIN_MS) return (int)s;
+    }
+    return -1;
+}
+
+uint32_t audio_amps_recover_wait(const AudioAmps *g)
+{
+    const unsigned slots = recoverable(g);
+    uint32_t wait = UINT32_MAX;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (!(slots >> s & 1u)) continue;
+        const int32_t left = (int32_t)(g->next_ms[s] - g->now_ms);
+        const uint32_t ms = left > 0 ? (uint32_t)left : 0;
+        if (ms < wait) wait = ms;
+    }
+    return wait;
+}
+
+int audio_amps_recover(AudioAmps *g, unsigned slot)
+{
+    if (slot >= AUDIO_AMPS || !(recoverable(g) >> slot & 1u)) return 0;
+    Fs19xx *a = &g->amp[slot];
+    Fs19xxPreset block;
+    g->attempts++;
+    if (g->tries[slot] < 7u) g->tries[slot]++;   /* 64 s is the seventh wait's cap */
+    g->tried_ms[slot] = g->now_ms;
+    const int held = reset_line(g, slot, 0);
+    sleep_ms(g, FS19XX_RESET_HOLD_US / 1000u);
+    const int released = reset_line(g, slot, 1);
+    sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
+    init_slot(g, slot);
+    a->quiet = 1;   /* reported when it was lost; the next line is the one that says it is back */
+    int up = 0;
+    if (!held && !released) {
+        g->released = 1;
+        up = !(g->probe[slot] = fs19xx_probe(a)) &&
+             !(g->find[slot] = fsm_find(g->preset_data, g->preset_bytes, kAddress[slot], a->devid, &block)) &&
+             !(g->config[slot] = fs19xx_configure(a, &block)) &&
+             !fs19xx_read_status(a, &g->status[slot]) && fs19xx_status_down(&g->status[slot]);
+    }
+    a->quiet = 0;
+    if (up) {
+        g->present |= 1u << slot;
+        g->configured |= 1u << slot;
+        g->up_ms[slot] = g->now_ms;
+        g->recoveries++;
+    } else {
+        (void)reset_line(g, slot, 0);
+        g->status[slot].ok = 0;
+        uint32_t wait = AUDIO_AMPS_AGAIN_MS << (g->tries[slot] - 1u);
+        if (wait > AUDIO_AMPS_AGAIN_MAX_MS) wait = AUDIO_AMPS_AGAIN_MAX_MS;
+        g->next_ms[slot] = g->now_ms + wait;
+    }
+    done(g);
+    return up;
+}
+
+uint32_t audio_amps_retries(const AudioAmps *g)
+{
+    uint32_t n = g->retries;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) n += g->amp[s].retries;
+    return n;
+}
+
 static void hold_reset(AudioAmps *g)
 {
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) reset_line(g, s, 0);
@@ -30,6 +135,7 @@ void audio_amps_init(AudioAmps *g, const AudioAmpsIo *io)
 {
     for (unsigned i = 0; i < sizeof *g; ++i) ((uint8_t *)g)[i] = 0;
     g->io = *io;
+    g->lost_slot = -1;
     g->preset = AudioPresetMissing;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
         fs19xx_init_amp(&g->amp[s], g->io.bus, kAddress[s]);
@@ -86,7 +192,7 @@ const char *audio_amps_error(int error)
 {
     switch (error) {
     case AudioAmpsOk: return "ok";
-    case AudioAmpsErrMissing: return "not all four amplifiers answered";
+    case AudioAmpsErrMissing: return "an amplifier did not answer";
     case AudioAmpsErrPreset: return "the preset was refused";
     case AudioAmpsErrBlock: return "the preset has no usable block for an amplifier";
     case AudioAmpsErrConfigure: return "configuring an amplifier failed";
@@ -106,7 +212,7 @@ unsigned audio_amps_probe(AudioAmps *g)
     sleep_ms(g, FS19XX_RESET_SETTLE_US / 1000u);
     g->present = g->configured = g->started = 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
-        fs19xx_init_amp(&g->amp[s], g->io.bus, kAddress[s]);
+        init_slot(g, s);
         g->probe[s] = fs19xx_probe(&g->amp[s]);
         if (!g->probe[s]) g->present |= 1u << s;
     }
@@ -118,22 +224,33 @@ int audio_amps_configure(AudioAmps *g, const uint8_t *preset, uint32_t size, int
 {
     g->preset_bytes = size;
     g->preset = audio_preset_check(preset, size, any, &g->preset_fsm, &g->stock);
-    int r = AudioAmpsOk;
-    if (g->present != (1u << AUDIO_AMPS) - 1u) r = AudioAmpsErrMissing;
-    else if (g->preset != AudioPresetOk) r = AudioAmpsErrPreset;
-    Fs19xxPreset blocks[AUDIO_AMPS];
-    for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s) {
-        g->find[s] = fsm_find(preset, size, kAddress[s], g->amp[s].devid, &blocks[s]);
-        if (g->find[s] != FsmOk) r = AudioAmpsErrBlock;
+    if (g->preset != AudioPresetOk) {
+        audio_amps_hold(g);
+        return AudioAmpsErrPreset;
     }
-    for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s) {
+    g->preset_data = preset;
+    int first = AudioAmpsOk;
+    Fs19xxPreset blocks[AUDIO_AMPS];
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        int r = AudioAmpsOk;
+        if (!(g->present >> s & 1u)) r = AudioAmpsErrMissing;
+        else if ((g->find[s] = fsm_find(preset, size, kAddress[s], g->amp[s].devid, &blocks[s])) != FsmOk) r = AudioAmpsErrBlock;
+        if (r) (void)audio_amps_lose(g, s, 0);
+        if (!first) first = r;
+    }
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (!(g->present >> s & 1u)) continue;
         g->config[s] = fs19xx_configure(&g->amp[s], &blocks[s]);
-        if (g->config[s]) r = AudioAmpsErrConfigure;
-        else g->configured |= 1u << s;
+        if (!g->config[s]) {
+            g->configured |= 1u << s;
+            g->up_ms[s] = g->now_ms;
+            continue;
+        }
+        (void)audio_amps_lose(g, s, 0);
+        if (!first) first = AudioAmpsErrConfigure;
     }
     done(g);
-    if (r) audio_amps_hold(g);
-    return r;
+    return first;
 }
 
 unsigned audio_amps_read(AudioAmps *g)
@@ -143,38 +260,35 @@ unsigned audio_amps_read(AudioAmps *g)
         if (!(g->present >> s & 1u)) {g->status[s].ok = 0; continue;}
         if (fs19xx_read_status(&g->amp[s], &g->status[s])) failed |= 1u << s;
     }
-    if (g->started && !g->have_first && !failed) {
-        for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->first[s] = g->status[s];
-        g->have_first = 1;
-    }
     done(g);
     return failed;
 }
 
 int audio_amps_poll(AudioAmps *g, AudioAmpsPoll *p)
 {
-    if (p->failed || p->next >= AUDIO_AMPS * FS19XX_STATUS_FIELDS) return -1;
-    const unsigned slot = p->next / FS19XX_STATUS_FIELDS;
-    const unsigned field = p->next % FS19XX_STATUS_FIELDS;
-    if (!(g->present >> slot & 1u)) {
-        p->failed |= 1u << slot;
+    const unsigned slots = p->only ? g->started & p->only : g->started;
+    while (p->next < AUDIO_AMPS * FS19XX_STATUS_FIELDS && !(slots >> p->next / FS19XX_STATUS_FIELDS & 1u))
+        p->next += FS19XX_STATUS_FIELDS;
+    if (p->next < AUDIO_AMPS * FS19XX_STATUS_FIELDS) {
+        const unsigned slot = p->next / FS19XX_STATUS_FIELDS;
+        const unsigned field = p->next % FS19XX_STATUS_FIELDS;
+        const int r = fs19xx_read_status_field(&g->amp[slot], &p->status[slot], field);
         done(g);
-        return -1;
+        if (r) {
+            p->bus_slot = slot;
+            p->bus_field = field;
+            return AUDIO_AMPS_POLL_BUS;
+        }
+        ++p->next;
+        while (p->next < AUDIO_AMPS * FS19XX_STATUS_FIELDS && !(slots >> p->next / FS19XX_STATUS_FIELDS & 1u))
+            p->next += FS19XX_STATUS_FIELDS;
+        if (p->next < AUDIO_AMPS * FS19XX_STATUS_FIELDS) return 0;
     }
-    if (fs19xx_read_status_field(&g->amp[slot], &p->status[slot], field)) {
-        p->bus_slot = slot;
-        p->bus_field = field;
-        done(g);
-        return AUDIO_AMPS_POLL_BUS;
-    }
-    done(g);
-    if (++p->next != AUDIO_AMPS * FS19XX_STATUS_FIELDS) return 0;
     for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        if (!(slots >> s & 1u)) continue;
         p->status[s].ok = 1;
         g->status[s] = p->status[s];
-        if (g->started && !g->have_first) g->first[s] = p->status[s];
     }
-    if (g->started) g->have_first = 1;
     return 1;
 }
 
@@ -190,7 +304,7 @@ int audio_amps_start(AudioAmps *g, unsigned gain) {return audio_amps_start_cappe
 
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
 {
-    if (g->configured != (1u << AUDIO_AMPS) - 1u || g->started) return AudioAmpsErrState;
+    if (g->configured != AUDIO_AMPS_ALL || g->started) return AudioAmpsErrState;
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
     g->have_first = 0;
@@ -207,14 +321,15 @@ int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap)
 void audio_amps_begin_start(AudioAmps *g, AudioAmpsTransition *t, unsigned gain, unsigned cap, uint64_t bclk_ready_us)
 {
     *t = (AudioAmpsTransition){0};
-    if (g->configured != (1u << AUDIO_AMPS) - 1u || g->started) {
+    if (!g->configured || g->started) {
         t->result = AudioAmpsErrState;
         return;
     }
     g->have_first = 0;
     t->gain = fs19xx_gain_clamp(gain > cap ? cap : gain);
-    t->step_us = bclk_ready_us;
     t->phase = AudioAmpsStart;
+    while (!(g->configured >> t->slot & 1u)) ++t->slot;
+    t->step_us = bclk_ready_us;
 }
 
 /* Whether the transition's phase has a register to write on its slot. */
@@ -222,7 +337,7 @@ static int slot_has_work(const AudioAmps *g, const AudioAmpsTransition *t)
 {
     switch (t->phase) {
     case AudioAmpsStart:
-    case AudioAmpsStartFinish: return 1;
+    case AudioAmpsStartFinish: return g->configured >> t->slot & 1u;
     case AudioAmpsStopRelock: return (g->started >> t->slot & 1u) && g->amp[t->slot].otp_open;
     /* SYSCTRL may only clear after that chip acknowledged PWDN and discharged. */
     case AudioAmpsStopFinish: return t->ready_us[t->slot] != 0;
@@ -251,10 +366,6 @@ static void transition_next(AudioAmps *g, AudioAmpsTransition *t)
         case AudioAmpsStopRelock: t->phase = AudioAmpsStopBegin; break;
         case AudioAmpsStopBegin: t->phase = AudioAmpsStopFinish; break;
         case AudioAmpsStopFinish:
-            if (t->bad) {
-                g->off_errors++;
-                hold_reset(g);
-            }
             g->started = 0;
             g->have_first = 0;
             transition_end(g, t, t->bad ? AudioAmpsErrBus : AudioAmpsOk);
@@ -281,9 +392,7 @@ void audio_amps_begin_mute(AudioAmps *g, AudioAmpsTransition *t) {begin_group(g,
 void audio_amps_begin_unmute(AudioAmps *g, AudioAmpsTransition *t)
 {
     begin_group(g, t, AudioAmpsUnmute);
-    if (g->started == (1u << AUDIO_AMPS) - 1u) return;
-    t->phase = AudioAmpsIdle;
-    t->result = AudioAmpsErrState;
+    if (!g->started) t->result = AudioAmpsErrState;
 }
 
 static void note_settle(AudioAmpsTransition *t, uint64_t now, uint32_t minimum_us)
@@ -293,56 +402,76 @@ static void note_settle(AudioAmpsTransition *t, uint64_t now, uint32_t minimum_u
         t->min_settle_us = settle > UINT32_MAX ? UINT32_MAX : (uint32_t)settle;
 }
 
+/* A transfer failed. 1: it is sent again after the pause. 0: its tries are spent and the amplifier is lost. -1: and its reset line
+ * failed as well, so every line was asserted and the transition is over. */
+static int step_failed(AudioAmps *g, AudioAmpsTransition *t, int r, uint64_t now)
+{
+    if (r == Fs19xxErrBus && t->tries < AUDIO_AMPS_RETRIES) {
+        t->tries++;
+        g->retries++;
+        t->step_us = now + 1000u * AUDIO_AMPS_RETRY_MS;
+        return 1;
+    }
+    t->tries = 0;
+    t->bad |= 1u << t->slot;
+    t->ready_us[t->slot] = 0;
+    if (!audio_amps_lose(g, t->slot, 0)) return 0;
+    g->off_errors++;
+    hold_reset(g);
+    transition_end(g, t, AudioAmpsErrBus);
+    return -1;
+}
+
 void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(void *), void *ctx)
 {
     if (!t->phase) return;
     const uint64_t now = clock_us(ctx);
     if (now < t->step_us) return;
     Fs19xx *a = &g->amp[t->slot];
-    int r;
+    int r = 0;
     ++t->transfers;
     switch (t->phase) {
     case AudioAmpsStart:
+    case AudioAmpsStartFinish:
         /* Include the possibly touched amp in rollback even on a NACK. */
         g->started |= 1u << t->slot;
+        if (t->phase == AudioAmpsStartFinish && !t->settled) note_settle(t, now, FS19XX_START_WAIT_US);
         r = fs19xx_start_step(a, t->gain, 1);
-        if (r < 0) {transition_end(g, t, AudioAmpsErrStart); return;}
-        t->step_us = 0;
-        if (r != Fs19xxSettle) return;
-        /* Each chip settles while the next chip uses the bus. The extra
-         * microsecond rounds the sampled clock up for a minimum dwell. */
-        t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_START_WAIT_US;
-        break;
-    case AudioAmpsStartFinish:
-        if (!t->settled) note_settle(t, now, FS19XX_START_WAIT_US);
-        r = fs19xx_start_step(a, t->gain, 1);
-        if (r < 0) {transition_end(g, t, AudioAmpsErrStart); return;}
-        t->settled = r != Fs19xxOk;
-        if (r != Fs19xxOk) return;
         break;
     case AudioAmpsUnmute:
-    case AudioAmpsMute:
-        if (fs19xx_mute(a, t->phase == AudioAmpsMute)) {transition_end(g, t, AudioAmpsErrBus); return;}
-        break;
-    case AudioAmpsStopMute:
-        if (!fs19xx_mute(a, 1)) break;
-        /* An unacknowledged mute makes a register-driven shutdown unsafe. */
-        g->off_errors++;
-        hold_reset(g);
-        transition_end(g, t, AudioAmpsErrBus);
-        return;
-    case AudioAmpsStopRelock:
-        if (fs19xx_otp_relock(a)) t->bad |= 1u << t->slot;
-        break;
-    case AudioAmpsStopBegin:
-        if (fs19xx_power_down(a)) t->bad |= 1u << t->slot;
-        else t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
-        break;
+    case AudioAmpsMute: r = fs19xx_mute(a, t->phase == AudioAmpsMute); break;
+    case AudioAmpsStopMute: r = fs19xx_mute(a, 1); break;
+    case AudioAmpsStopRelock: r = fs19xx_otp_relock(a); break;
+    case AudioAmpsStopBegin: r = fs19xx_power_down(a); break;
     case AudioAmpsStopFinish:
         /* BCLK still runs during the entire local undo. */
         note_settle(t, now, FS19XX_STOP_WAIT_US);
-        if (fs19xx_shutdown_finish(a, 0)) t->bad |= 1u << t->slot;
+        r = fs19xx_shutdown_finish(a);
         break;
+    }
+    if (r < 0) {
+        const int again = step_failed(g, t, r, clock_us(ctx));
+        if (again) return;
+        /* A start, a mute or an unmute ends here: the owner undoes the plan and comes back with the amplifiers that answer. An
+         * unacknowledged stop is safe already (that chip is in hardware reset): the others are still taken down in order. */
+        if (t->phase < AudioAmpsStopMute) {
+            transition_end(g, t, t->phase <= AudioAmpsStartFinish ? AudioAmpsErrStart : AudioAmpsErrBus);
+            return;
+        }
+    } else {
+        t->tries = 0;
+        if (t->phase == AudioAmpsStart) {
+            t->step_us = 0;
+            if (r != Fs19xxSettle) return;
+            /* Each chip settles while the next chip uses the bus. The extra
+             * microsecond rounds the sampled clock up for a minimum dwell. */
+            t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_START_WAIT_US;
+        } else if (t->phase == AudioAmpsStartFinish) {
+            t->settled = r != Fs19xxOk;
+            if (r != Fs19xxOk) {t->step_us = 0; return;}
+        } else if (t->phase == AudioAmpsStopBegin) {
+            t->ready_us[t->slot] = clock_us(ctx) + 1u + FS19XX_STOP_WAIT_US;
+        }
     }
     ++t->slot;
     transition_next(g, t);
@@ -350,7 +479,8 @@ void audio_amps_step(AudioAmps *g, AudioAmpsTransition *t, uint64_t (*clock_us)(
 
 int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigned cap)
 {
-    if (slot >= AUDIO_AMPS || g->started != (1u << AUDIO_AMPS) - 1u) return AudioAmpsErrState;
+    if (slot >= AUDIO_AMPS || !g->started) return AudioAmpsErrState;
+    if (!(g->started >> slot & 1u)) return AudioAmpsOk;
     if (cap > FS19XX_GAIN_HARD_LIMIT) cap = FS19XX_GAIN_HARD_LIMIT;
     if (gain > cap) gain = cap;
     const int r = fs19xx_write(&g->amp[slot], FS19XX_REG_VOLCTRL, (uint16_t)(gain << 8 | 0x00c0u));
@@ -362,7 +492,7 @@ int audio_amps_try_gain_slot(AudioAmps *g, unsigned slot, unsigned gain, unsigne
 
 int audio_amps_unmute(AudioAmps *g)
 {
-    if (g->started != (1u << AUDIO_AMPS) - 1u) return AudioAmpsErrState;
+    if (g->started != AUDIO_AMPS_ALL) return AudioAmpsErrState;
     int r = AudioAmpsOk;
     for (unsigned s = 0; !r && s < AUDIO_AMPS; ++s)
         if (fs19xx_mute(&g->amp[s], 0)) r = AudioAmpsErrBus;
@@ -372,10 +502,16 @@ int audio_amps_unmute(AudioAmps *g)
     return r;
 }
 
-unsigned audio_amps_check(AudioAmps *g)
+unsigned audio_amps_check(AudioAmps *g, unsigned *electrical)
 {
+    if (electrical) *electrical = 0;
     if (!g->started) return 0;
-    return fs19xx_group_check(g->status, g->have_first ? g->first : 0, AUDIO_AMPS);
+    const unsigned bad = fs19xx_group_check(g->status, g->have_first ? g->first : 0, g->started, electrical);
+    if (!bad && !g->have_first) {
+        for (unsigned s = 0; s < AUDIO_AMPS; ++s) g->first[s] = g->status[s];
+        g->have_first = 1;
+    }
+    return bad;
 }
 
 unsigned audio_amps_off(AudioAmps *g)
@@ -385,12 +521,11 @@ unsigned audio_amps_off(AudioAmps *g)
         if (g->present >> s & 1u) (void)fs19xx_mute(&g->amp[s], 1);
     for (unsigned s = 0; s < AUDIO_AMPS; ++s)
         if ((g->present >> s & 1u) && fs19xx_shutdown(&g->amp[s])) bad |= 1u << s;
-    if (bad) {
-        g->off_errors++;
-        /* A NACK can leave an amp powered. Assert hardware reset before
-         * callers tear down the DSP graph and its clock. */
-        hold_reset(g);
-    }
+    /* A NACK can leave an amp powered. Assert its hardware reset before
+     * callers tear down the DSP graph and its clock. */
+    if (bad) g->off_errors++;
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        if (bad >> s & 1u) (void)audio_amps_lose(g, s, 0);
     g->started = 0;
     g->have_first = 0;
     done(g);
@@ -399,7 +534,7 @@ unsigned audio_amps_off(AudioAmps *g)
 
 void audio_amps_hold(AudioAmps *g)
 {
-    if (g->present && audio_amps_off(g)) return;   /* already held in reset */
+    if (g->present) (void)audio_amps_off(g);
     audio_amps_reset(g);
 }
 
@@ -407,4 +542,51 @@ void audio_amps_reset(AudioAmps *g)
 {
     hold_reset(g);
     done(g);
+}
+
+/* Text into a fixed line (the core has no libc): always terminated. */
+struct Line {char *out; size_t size, n;};
+
+static void put(struct Line *l, const char *s)
+{
+    for (; *s; ++s) if (l->n + 1 < l->size) l->out[l->n++] = *s;
+    l->out[l->n] = 0;
+}
+
+static void put_u(struct Line *l, const char *name, uint32_t v, unsigned base)
+{
+    char digits[12];
+    unsigned k = sizeof digits;
+    digits[--k] = 0;
+    do {digits[--k] = "0123456789abcdef"[v % base]; v /= base;} while (v);
+    put(l, name);
+    put(l, base == 16 ? "0x" : "");
+    put(l, digits + k);
+}
+
+void audio_amps_text(const AudioAmps *g, char *line, size_t size)
+{
+    if (!size) return;
+    struct Line l = {line, size, 0};
+    line[0] = 0;
+    put_u(&l, "usable ", g->configured, 16);
+    put_u(&l, " lost ", AUDIO_AMPS_ALL & ~(g->configured | g->fault), 16);
+    put_u(&l, " fault ", g->fault, 16);
+    put(&l, " boot");
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+        static const char *const names[AUDIO_AMPS] = {" tl:", " tr:", " bl:", " br:"};
+        put(&l, names[s]);
+        put(&l, g->boot >> s & 1u ? "ok" : g->probe[s] == 1 ? "not-tried" : g->probe[s] ? "no-answer" : !g->preset_data ? "no-preset" : "failed");
+    }
+    put_u(&l, " retries ", audio_amps_retries(g), 10);
+    put_u(&l, " losses ", g->losses, 10);
+    put_u(&l, " recoveries ", g->recoveries, 10);
+    put_u(&l, "/", g->attempts, 10);
+    put(&l, " last-loss ");
+    if (g->lost_slot < 0) put(&l, "none");
+    else {
+        put(&l, audio_amp_name((unsigned)g->lost_slot));
+        put_u(&l, " at-ms ", g->lost_ms, 10);
+    }
+    put_u(&l, " reset-errors ", g->reset_errors, 10);
 }

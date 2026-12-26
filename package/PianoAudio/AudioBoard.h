@@ -24,6 +24,11 @@ void boardSetup(AudioSessionOps &ops, const BoardArgs &args);
 // The longest register transfer on the amplifiers' bus since boardBusMeasure (the live owner's start), in microseconds.
 void boardBusMeasure();
 uint32_t boardBusMaxUs();
+// What the amplifiers' bus has carried since boardSetup: transfers, the ones that failed, and how often a held line was clocked free.
+struct BoardBusCounts {
+  uint32_t transfers, errors, recoveries;
+};
+BoardBusCounts boardBusCounts();
 void boardRequestFluence();
 void boardFluenceState(char *line, size_t size);
 // Live owner, at a released input boundary. This sets policy only, with no MMIO.

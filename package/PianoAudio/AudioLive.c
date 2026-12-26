@@ -990,6 +990,73 @@ static void amp_trace_end(AudioLive *l, const char *action, const char *result)
 
 static int live_amps_off(void *owner);
 
+#define AUDIO_AMP_RETRY_NOTES 8u   /* lines about single transfers sent again, per boot */
+
+static unsigned amps_usable(const AudioLive *l) {return l->amps->configured;}
+
+/* One line whenever the set of usable amplifiers changes, whatever the number of tries behind it. */
+static void amp_note(AudioLive *l)
+{
+    const unsigned usable = amps_usable(l), was = l->amp_seen;
+    if (usable == was) return;
+    l->amp_seen = usable;
+    char line[400];
+    audio_amps_text(l->amps, line, sizeof line);
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i)
+        if ((usable ^ was) >> i & 1u)
+            LOG(l, "live: amp %s: %s", audio_amp_name(i), usable >> i & 1u ? "back: configured, muted and powered down" :
+                l->amps->fault >> i & 1u ? "electrical fault: held in reset for this boot" : "lost: held in reset, tried again");
+    LOG(l, "live: amplifiers: %s", line);
+}
+
+/* The lost amplifiers' tries: between two runs of the speaker path and never beside a running Mic, because a try sleeps (AudioAmps.h).
+ * starting: a speaker start waits for them. Returns 1 when one was made (its caller comes back at once for the next). */
+static int amp_recover_allowed(const AudioLive *l)
+{
+    return l->spk_state == LiveDown && path_idle(l->mic_state) && !mic_wanted(l->sh) && !plan_busy(&l->hplan) && !l->hold_mask &&
+           !l->sleeping && !l->held && !l->aborting && !l->off && !l->sleep_failed && !l->amp_transition.phase;
+}
+
+static int amp_recover_tick(AudioLive *l, int starting)
+{
+    if (!amp_recover_allowed(l)) return 0;
+    const int slot = audio_amps_recover_due(l->amps, starting);
+    if (slot < 0) return 0;
+    (void)audio_amps_recover(l->amps, (unsigned)slot);
+    amp_note(l);
+    return 1;
+}
+
+static void amp_lose(AudioLive *l, unsigned slot, int fault)
+{
+    (void)audio_amps_lose(l->amps, slot, fault);
+    l->amp_bad |= 1u << slot;
+    amp_note(l);
+}
+
+/* The transfer to this slot failed. 1: it is sent again at amp_retry_at. 0: its tries are spent and the amplifier is lost. */
+static int amp_try_again(AudioLive *l, unsigned slot, const char *what)
+{
+    if (l->amp_tries < AUDIO_AMPS_RETRIES) {
+        l->amp_tries++;
+        l->amps->retries++;
+        l->amp_retry_at = l->now + AUDIO_AMPS_RETRY_MS;
+        if (++l->amp_retries <= AUDIO_AMP_RETRY_NOTES)
+            LOG(l, "live: amp %s: %s failed on the bus: try %u of %u in %u ms (%u this boot)%s", audio_amp_name(slot), what, l->amp_tries,
+                AUDIO_AMPS_RETRIES, AUDIO_AMPS_RETRY_MS, l->amp_retries, l->amp_retries == AUDIO_AMP_RETRY_NOTES ? ": the last such line" : "");
+        return 1;
+    }
+    l->amp_tries = 0;
+    amp_lose(l, slot, 0);
+    return 0;
+}
+
+static void amp_answered(AudioLive *l)
+{
+    if (l->amp_tries) ++l->amp_retries_ok;
+    l->amp_tries = 0;
+}
+
 static void amp_tick(AudioLive *l)
 {
     /* A status read or a gain write of this pass was its one transfer. */
@@ -1012,11 +1079,13 @@ static void amp_tick(AudioLive *l)
     }
     if (!l->amp_transition.phase)
         amp_trace_end(l, l->amp_action == AmpPowerOn ? "on" : "off", audio_amps_error(l->amp_transition.result));
+    if (l->amp_transition.bad) amp_note(l);
 }
 
 static void live_amps_hold(AudioLive *l)
 {
     if (l->amps->released) audio_amps_reset(l->amps);
+    l->amp_seen = 0;
     amp_trace_end(l, l->amp_action == AmpPowerOn ? "on" : "off", "reset");
     l->amp_transition = (AudioAmpsTransition){0};
     l->amp_action = AmpNoAction;
@@ -1033,10 +1102,11 @@ static int live_amps_on(void *owner)
     if (l->amp_action == AmpPowerOn) {
         if (l->amp_transition.phase) return ArLocalPending;
         if (!l->amp_transition.result) {
-            const unsigned gain = l->amps->amp[0].gain;
-            const int db10 = fs19xx_gain_db10(gain);
-            LOG(l, "live: amplifiers on: all four powered up MUTED, gain %u (-%d.%d dB)", gain, -db10 / 10, -db10 % 10);
+            const int db10 = fs19xx_gain_db10(l->amp_transition.gain);
+            LOG(l, "live: amplifiers on: slots %#x powered up MUTED, gain %u (-%d.%d dB)", l->amps->started, l->amp_transition.gain,
+                -db10 / 10, -db10 % 10);
         }
+        l->amp_start_failed = l->amp_transition.result != 0;
         return l->amp_transition.result;
     }
     l->cfg.gain = __atomic_load_n(&l->sh->amp_gain_requested, __ATOMIC_ACQUIRE);
@@ -1046,7 +1116,10 @@ static int live_amps_on(void *owner)
     /* Both speaker plans ACK device START before this local step. */
     const uint64_t ready = l->ops.clock_us(l->ops.ctx) + 1u + AUDIO_AMPS_BCLK_SETTLE_US;
     audio_amps_begin_start(l->amps, &l->amp_transition, l->cfg.gain, live_gain_cap(l), ready);
-    if (!l->amp_transition.phase) return l->amp_transition.result;
+    if (!l->amp_transition.phase) {
+        l->amp_start_failed = l->amp_transition.result != 0;
+        return l->amp_transition.result;
+    }
     amp_trace_begin(l);
     return ArLocalPending;
 }
@@ -1090,6 +1163,10 @@ static int prot_choose(AudioLive *l)
         l->prot_failed = 0;
     }
     if (!load(&l->sh->spk_prot)) return 0;
+    if (!l->probe_noamps && amps_usable(l) != AUDIO_AMPS_ALL) {   /* its V/I feedback is of all four */
+        LOG(l, PROT ": slots %#x of the amplifiers are usable: the passthrough graph and its lower gain cap", amps_usable(l));
+        return 0;
+    }
     if (!l->prot_ready) {
         LOG(l, PROT ": asked for, but %s: the passthrough graph", l->prot_why ? l->prot_why : "the private files are not there");
         return 0;
@@ -1285,6 +1362,7 @@ static void late_recovery_check_playback(AudioLive *l)
 static void spk_begin(AudioLive *l, uint32_t now)
 {
     l->amp_action = AmpNoAction;
+    l->amp_start_failed = 0;
     l->amp_epoch = l->ledger_epoch;
     ar_speaker_defaults(&l->speaker);
     l->spk_dma_offset = l->cfg.lpi_playback && !l->probe_only ? AUDIO_DMA_LPI_SPEAKER : AUDIO_DMA_SPEAKER;
@@ -1382,7 +1460,7 @@ static void stream_begin(AudioLive *l, uint32_t now)
     l->prime_left = AUDIO_LIVE_DEPTH;
     l->spk_ending = l->unmuted = l->dsp_error = l->stream_unsent = 0;
     l->amp_bad = 0;
-    l->amp_retry = 0;
+    l->amp_tries = l->amp_confirm = 0;
     l->stream_at = l->next_status = now;
     l->spk_reason = 0;
     l->status_poll_active = 0;
@@ -1410,7 +1488,7 @@ static void stream_begin(AudioLive *l, uint32_t now)
     l->mon_stopping = l->live_bad = 0;
     l->mon_at = now - SPK_MONITOR_MS;   /* the first battery voltage and live data at once */
     LOG(l, "live: speaker: stream up: 10 ms periods, %u in flight, the ring's target %u frames; ceiling %d, gain %u; %u silent periods "
-        "first, the amplifiers muted", depth, AUDIO_LIVE_TARGET, l->chain.ceiling, l->amps->amp[0].gain, AUDIO_UNMUTE_PERIODS);
+        "first, the amplifiers muted", depth, AUDIO_LIVE_TARGET, l->chain.ceiling, l->cfg.gain, AUDIO_UNMUTE_PERIODS);
     if (l->prot_active)
         LOG(l, PROT ": up: SP_RX protects the four speakers; battery voltage and live data every %u ms", SPK_MONITOR_MS);
     if (l->mip_active)
@@ -1485,8 +1563,11 @@ static void fill_period(AudioLive *l, uint32_t slot, uint32_t burst)
     audio_chain_run(&l->chain, l->quad, AUDIO_PERIOD_FRAMES);
     volatile uint64_t *d = (volatile uint64_t *)(void *)(l->ops.dma + l->spk_dma_offset + slot * AUDIO_SPK_PERIOD_BYTES);
     int sound = 0;
+    const unsigned silent = AUDIO_AMPS_ALL & ~l->amps->started;   /* nothing goes to a slot whose amplifier is not known to be up */
     for (uint32_t i = 0; i < AUDIO_PERIOD_FRAMES; ++i) {
-        const int16_t *f = l->quad + 4u * i;
+        int16_t *f = l->quad + 4u * i;
+        for (unsigned c = 0; silent && c < 4; ++c)
+            if (silent >> c & 1u) f[c] = 0;
         for (unsigned c = 0; c < 4; ++c) {
             const int32_t v = f[c] < 0 ? -(int32_t)f[c] : f[c];
             if (v > l->peak) l->peak = v;
@@ -1530,60 +1611,46 @@ static void status_sample(AudioLive *l)
     l->monitor_field = l->status_poll.next;
     const int complete = audio_amps_poll(l->amps, &l->status_poll);
     l->monitor_end = l->ops.clock_ms ? l->ops.clock_ms(l->ops.ctx) : l->now;
-    if (complete == AUDIO_AMPS_POLL_BUS) {
-        const unsigned slot = l->status_poll.bus_slot, field = l->status_poll.bus_field;
-        if (!l->amp_retry) {
-            /* Transport only (no STATUS was read): BitI2c::run recovers the lines before the next START and ends every
-             * transaction with a STOP, so the next tick reads the same field again. A flagged STATUS never comes here. */
-            l->amp_retry = 1;
-            l->amp_retry_slot = slot;
-            l->amp_retry_field = field;
-            ++l->amp_retries;
-            LOG(l, "live: amp: status read failed on the bus slot %u field %u: retrying once on the next tick (retry %u this boot)",
-                slot, field, l->amp_retries);
-            return;
-        }
-        l->amp_retry = 0;
-        l->status_poll.failed |= 1u << slot;
-        LOG(l, "live: amp: status read failed again slot %u field %u (after slot %u field %u): no more retries",
-            slot, field, l->amp_retry_slot, l->amp_retry_field);
-    }
-    if (complete < 0) {
-        l->amp_bad |= l->status_poll.failed;
-        LOG(l, "live: amp: a status read failed (slots %#x)", l->status_poll.failed);
+    if (complete == AUDIO_AMPS_POLL_BUS) {   /* transport only: no STATUS was read, the lines are recovered before the next START */
+        (void)amp_try_again(l, l->status_poll.bus_slot, "a status read");
         return;
     }
-    if (l->amp_retry) {
-        l->amp_retry = 0;
-        ++l->amp_retries_ok;
-        LOG(l, "live: amp: status read retried ok slot %u field %u (%u of %u retries ok this boot)", l->amp_retry_slot,
-            l->amp_retry_field, l->amp_retries_ok, l->amp_retries);
-    }
+    amp_answered(l);
     if (!complete) return;
     l->status_poll_active = 0;
     ++l->status_polls;
-    const unsigned bad = audio_amps_check(l->amps);
+    unsigned electrical = 0;
+    const unsigned confirmed = l->amp_confirm, bad = audio_amps_check(l->amps, &electrical);
+    l->amp_confirm = 0;
+    if (bad && !(bad & confirmed)) {
+        /* One answer that looks wrong may be another register's (a bus edge taken for a START): those slots once more, now. */
+        l->amp_confirm = bad;
+        zero(&l->status_poll, sizeof l->status_poll);
+        l->status_poll.only = bad;
+        l->status_poll_active = 1;
+        return;
+    }
     if (!bad && !l->amp_bad && !l->dsp_error && l->late_recovery_poll) late_recovery_complete_poll(l);
     if (!bad && l->gain_witness && l->gain_reports < 8) {
         ++l->gain_reports;
         l->gain_witness = 0;
         for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+            if (!(l->amps->started >> i & 1u)) continue;
             const Fs19xxStatus *st = &l->amps->status[i];
             LOG(l, "aud-gain231-v1: active snapshot %u slot %u requested %u gain %u VOLCTRL 0x%04x STATUS 0x%04x DIGSTAT 0x%04x DACCTRL 0x%04x bus-errors %u",
                 l->gain_reports, i, l->cfg.gain, st->volctrl >> 8, st->volctrl, st->status, st->digstat, st->dacctrl, l->amps->amp[i].bus_errors);
         }
     }
-    if (bad) {
-        l->amp_bad |= bad;
-        for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
-            if (!(bad >> i & 1u)) continue;
-            char names[80];
-            const Fs19xxStatus *st = &l->amps->status[i];
-            fs19xx_status_names(st->status & FS19XX_STATUS_BITS, names, sizeof names);
-            LOG(l, "live: amp %s: STATUS 0x%04x (%s) PWRCTRL 0x%04x DIGSTAT 0x%04x VOLCTRL 0x%04x: flagged by the group check", audio_amp_name(i),
-                st->status, names[0] ? names : "none", st->pwrctrl, st->digstat, st->volctrl);
-        }
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
+        if (!(bad >> i & 1u)) continue;
+        char names[80];
+        const Fs19xxStatus *st = &l->amps->status[i];
+        fs19xx_status_names(st->status & FS19XX_STATUS_BITS, names, sizeof names);
+        LOG(l, "live: amp %s: STATUS 0x%04x (%s) PWRCTRL 0x%04x DIGSTAT 0x%04x VOLCTRL 0x%04x: flagged by the group check", audio_amp_name(i),
+            st->status, names[0] ? names : "none", st->pwrctrl, st->digstat, st->volctrl);
     }
+    for (unsigned i = 0; i < AUDIO_AMPS; ++i)
+        if (bad >> i & 1u) amp_lose(l, i, electrical >> i & 1u);
 }
 
 /* A fault while the stream runs: the amplifiers down at once, the buffer zeroed, the plan undone. */
@@ -1849,14 +1916,16 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
             l->gain_slot = 0;
             l->gain_changing = 1;
             l->status_poll_active = 0;   /* never publish a mixed-gain snapshot */
+            l->amp_tries = l->amp_confirm = 0;
         }
         if (l->gain_changing) {
             l->amp_bus_used = 1;
-            const int gain_error = audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l));
-            if (gain_error) {
-                stream_fault(l, AudioGuardAmplifier, now);
+            if (l->amp_tries && (int32_t)(now - l->amp_retry_at) < 0) return;
+            if (audio_amps_try_gain_slot(l->amps, l->gain_slot, l->gain_target, live_gain_cap(l))) {
+                if (!amp_try_again(l, l->gain_slot, "a gain write")) stream_fault(l, AudioGuardAmplifier, now);
                 return;
             }
+            amp_answered(l);
             if (++l->gain_slot == AUDIO_AMPS) {
                 l->cfg.gain = l->gain_target;
                 l->gain_changing = 0;
@@ -1870,10 +1939,12 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         if (!l->status_poll_active && (int32_t)(now - l->next_status) >= 0) {
             zero(&l->status_poll, sizeof l->status_poll);
             l->status_poll_active = 1;
+            l->amp_tries = l->amp_confirm = 0;
             l->late_recovery_poll = l->late_clean_periods == LATE_RECOVERY_PERIODS;
             l->next_status = now + l->cfg.status_ms;
         }
         if (l->status_poll_active) {
+            if (l->amp_tries && (int32_t)(now - l->amp_retry_at) < 0) return;
             status_sample(l);
             if (l->amp_bad) stream_fault(l, AudioGuardAmplifier, now);
         }
@@ -1946,6 +2017,9 @@ static void spk_tick(AudioLive *l, uint32_t now)
             active = spk_active(l, now, &silent);
         }
         if (!active && !probe) return;
+        /* The lost amplifiers first, so that the path starts on all that answer. With none there is nothing to play on: the sound flag
+         * stays, and amp_recover_tick goes on trying. */
+        if ((active || l->probe_amps) && (amp_recover_tick(l, 1) || !amps_usable(l))) return;
         if (!hold_gate(l, "speaker")) return;   /* duplex-hold1: the held clocks first (the sound flag stays for the next tick) */
         if (playback) store(&l->sh->sound, 0);
         if (probe && active) probe_end(l, "ended: real sound took over");
@@ -2014,6 +2088,17 @@ static void spk_tick(AudioLive *l, uint32_t now)
             store(&l->sh->sound, 0);
             return;
         }
+        if (down && l->amp_start_failed) {
+            /* That amplifier is in reset and the plan undone: at once again, on the ones that answer. */
+            LOG(l, "live: speaker: an amplifier did not start (%s), everything the plan did is undone: down; it comes back on slots %#x",
+                audio_amps_error(l->amp_transition.result), amps_usable(l));
+            l->splan.active = 0;
+            l->prot_active = 0;
+            l->mip_active = 0;
+            l->probe_only = l->probe_noamps = 0;
+            l->spk_state = LiveDown;
+            return;
+        }
         LOG(l, "live: speaker: the plan failed at %s (status %#x): the speaker path is OFF for this boot",
             ar_seq_step_name(&l->splan.seq, l->splan.seq.failed_step), l->splan.seq.error_status);
         l->splan.active = 0;
@@ -2056,6 +2141,10 @@ static void spk_tick(AudioLive *l, uint32_t now)
         } else if (reason == AudioGuardLate && ++l->late_stops >= AUDIO_LIVE_LATE_STOPS) {
             LOG(l, "live: speaker: %u late stops: the speaker path is OFF for this boot", l->late_stops);
             l->spk_state = LiveOff;
+        } else if (reason == AudioGuardAmplifier) {   /* the ones that failed are in reset; what is left plays on */
+            LOG(l, "live: speaker: down (an amplifier failed); it comes back with the next sound on slots %#x", amps_usable(l));
+            l->spk_state = LiveDown;
+            store(&l->sh->sound, 0);
         } else if (reason && reason != AudioGuardLate && reason != AudioGuardQuiet) {
             LOG(l, "live: speaker: stopped by %s: the speaker path is OFF for this boot", audio_guard_reason(reason));
             l->spk_state = LiveOff;
@@ -2678,6 +2767,7 @@ int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *
     l->guard = s->guard;
     l->ports = s->ports;
     l->amps = (AudioAmps *)&s->amps;
+    l->amp_seen = l->amps->configured;
     l->sh = sh;
     __atomic_store_n(&sh->amp_gain_requested, l->cfg.gain, __ATOMIC_RELEASE);
     store(&sh->input_fault, !l->cfg.mic);
@@ -2813,6 +2903,10 @@ static uint32_t live_delay(const AudioLive *l)
     /* While sleeping in charger quiet, the PM caller's timeout is the
      * bound. The owner cannot send and only the local amp shutdown runs. */
     if (l->sleeping && l->held) return wait;
+    if (amp_recover_allowed(l)) {
+        const uint32_t ms = audio_amps_recover_wait(l->amps);
+        if (ms < AUDIO_LIVE_IDLE_TICK_MS) wait = sooner(wait, ms ? 1000u * ms : 1u);
+    }
     /* A clean Endfire fallback can retire the plan before the Mic releases
      * its control gate. Run that local stop step without waiting for RX. */
     if (l->mic_state == LiveStopping && !l->mplan.active) return 1;
@@ -2851,7 +2945,10 @@ static uint32_t live_delay(const AudioLive *l)
                 wait = sooner(wait, until_ms(now, l->lpi_drain - AUDIO_LPI_MARGIN_MS));
             /* Finish the bounded safety reads between batch sleeps. The
              * ordinary pump uses the next WRITE_DONE for the next slice. */
-            if ((l->status_poll_active || l->gain_changing) && !l->stream_unsent && !l->spk_ending) return 1;
+            if ((l->status_poll_active || l->gain_changing) && !l->stream_unsent && !l->spk_ending) {
+                if (!l->amp_tries) return 1;
+                wait = sooner(wait, until_ms(now, l->amp_retry_at));
+            }
         }
     }
     return wait;
@@ -2868,7 +2965,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
             live_gain_cap(l), l->cfg.ceiling, l->cfg.level >= 9 ? AUDIO_CEILING_MAX : AUDIO_CEILING_TEST, l->cfg.level >= 9 ? "on" : "off (level 9)",
             l->cfg.idle_ms, l->ports->name);
     }
-    l->now = now_ms;
+    l->now = l->amps->now_ms = now_ms;
     l->amp_bus_used = 0;
     const int old_spk_state = l->spk_state, old_mic_state = l->mic_state;
     const uint32_t epoch = __atomic_load_n(&l->sh->epoch,__ATOMIC_ACQUIRE);
@@ -2920,6 +3017,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
         hold_retry = hold_tick(l, now_ms);
     }
     if (!l->sleep_failed) amp_tick(l);
+    (void)amp_recover_tick(l, 0);
     if (!l->probing && !l->probe_only) {
         uint32_t reserved = PROBE_RESERVED;
         __atomic_compare_exchange_n(&l->sh->spk_probe, &reserved, 0u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -3082,8 +3180,7 @@ int audio_live_parked(AudioLive *l)
         l->hold_mask || plan_busy(&l->hplan) || l->amp_transition.phase) return 0;
     /* Graph stops, UNMAPs, and plan-owned TDM/VA releases have all ACKed.
      * Preserve configured amps in powered-down mute, not terminal reset. */
-    if (l->amps->started ||
-        l->amps->reset_errors || (l->amps->off_errors && l->amps->released)) return -1;
+    if (l->amps->started || l->amps->reset_errors) return -1;   /* one whose stop was not acknowledged is in reset */
     dma_zero(l, 0, l->cfg.lpi_playback ? AUDIO_DMA_LPI_BYTES : AUDIO_DMA_BYTES);
     if (l->ops.tdm_pins && l->ops.tdm_pins(l->ops.ctx,0)) return -1;
     audio_ring_reset(&l->sh->out); audio_ring_reset(&l->sh->in);
