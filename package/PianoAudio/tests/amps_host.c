@@ -286,6 +286,38 @@ static void live_misses(const uint8_t *fsm, unsigned bytes, unsigned times)
     }
 }
 
+// Exhaust one transfer's budget, including each verify and the post-dwell TS
+// steps. Only this slot may be taken down or run through I2SCTRL again.
+static void live_replays(const uint8_t *fsm, unsigned bytes)
+{
+    for (unsigned at = 0; at < 80; ++at) {
+        AudioAmps g;
+        AudioAmpsTransition t;
+        live_group(&g, fsm, bytes);
+        const unsigned first = m.events;
+        audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+        for (unsigned i = 0; i < at; ++i) step_once(&g, &t);
+        const unsigned slot = t.slot;
+        for (unsigned i = 0; i <= AUDIO_AMPS_RETRIES; ++i) {
+            m.fail_once = 1;
+            m.fail_after = 0;
+            step_once(&g, &t);
+        }
+        CHECK(t.restart_phase && t.slot == slot);
+        drive_transition(&g, &t);
+        CHECK(!t.result && t.restarted == (1u << slot) && g.started == 15 && !g.losses);
+        CHECK(t.min_settle_us >= FS19XX_START_WAIT_US && g.slot_recovered[slot] == 1);
+        for (unsigned i = first; i < m.events; ++i) {
+            CHECK(m.ev[i].kind == 'W');
+            if (m.ev[i].reg == FS19XX_REG_PWRCTRL && m.ev[i].value == FS19XX_PWRCTRL_PWDN) CHECK(m.ev[i].slot == slot);
+        }
+        for (unsigned s = 0; s < AUDIO_AMPS; ++s) {
+            CHECK(g.slot_tries[s] == 2u + (s == slot) && !g.slot_failed[s] && !m.amp[s].reg[FS19XX_REG_OTPACC]);
+            CHECK(g.amp[s].state == Fs19xxPlaying && g.amp[s].muted && (m.amp[s].reg[FS19XX_REG_TSCTRL] & FS19XX_TSCTRL_TSEN));
+        }
+    }
+}
+
 // An amplifier that goes silent at any transfer of a start, a mute, an unmute or a stop: its tries spent, it alone is in reset; the
 // others are taken down in order; the next start plays on them; it comes back by its reset line once it answers.
 static void live_losses(const uint8_t *fsm, unsigned bytes)
@@ -626,6 +658,7 @@ int main(void)
     live_transition(fsm, fsm_bytes);
     live_start_undone(fsm, fsm_bytes);
     for (unsigned times = 1; times <= AUDIO_AMPS_RETRIES; ++times) live_misses(fsm, fsm_bytes, times);
+    live_replays(fsm, fsm_bytes);
     live_losses(fsm, fsm_bytes);
     recovery_schedule(fsm, fsm_bytes);
     transient_reset(fsm, fsm_bytes);

@@ -107,9 +107,11 @@ int main(void)
                 noise.mismatches += session.amps.old_mismatches[s] + session.amps.amp[s].mismatches;
             }
         }
+        CHECK(noise.cold_ok == 1000 && all == 1000);
+        CHECK(noise.percent || noise.bursts == 2000);
         CHECK(noise.read_lost && noise.write_lost > noise.silent && noise.silent && noise.retries && noise.mismatches);
-        printf("loss %u%% bursts %u: 1000 cold (%u level 5 full), 1000 audible (%u all four), reads lost %u/%u writes lost %u/%u "
-               "(%u silent) retries %u mismatches %u\n", noise.percent, noise.bursts, noise.cold_ok, all, noise.read_lost, noise.reads,
+        printf("%s: 1000 cold (%u level 5 full), 1000 audible (%u all four), reads lost %u/%u writes lost %u/%u "
+               "(%u silent) retries %u mismatches %u\n", noise.percent == 2 ? "loss 2%" : noise.percent ? "loss 10%" : "2000 bursts", noise.cold_ok, all, noise.read_lost, noise.reads,
                noise.write_lost, noise.writes, noise.silent, noise.retries, noise.mismatches);
     }
     printf("PASS amp loss: %u checks\n", checks);

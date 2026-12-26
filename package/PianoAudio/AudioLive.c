@@ -2985,7 +2985,8 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     const uint32_t out = (uint32_t)load(&l->sh->want_out);
     if (epoch != l->ledger_epoch || out != l->ledger_out) {
         if (epoch != l->ledger_epoch) {
-            l->amp_epoch_pending = AUDIO_AMPS_ALL & ~(l->amps->configured | l->amps->fault);
+            /* Include chips recovered at boot that may fail again during this power-up. */
+            l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
             AudioRing *r = &l->sh->out;
             const uint32_t old = __atomic_load_n(&l->sh->output_head, __ATOMIC_ACQUIRE) - r->tail;
             if (old <= audio_ring_fill(r)) audio_ring_skip(r, old);
