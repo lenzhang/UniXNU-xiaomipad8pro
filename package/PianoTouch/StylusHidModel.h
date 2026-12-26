@@ -419,6 +419,45 @@ inline bool parseStylusFrame(const uint8_t *p, size_t len, StylusFrameInfo &out)
   return true;
 }
 
+// A stale packet may still be present after a controller reset. Check the
+// transport before trusting either checksum or the frame counter.
+inline bool readStylusFrame(const uint8_t *frame, size_t len, StylusFrameInfo &info)
+{
+  info = {};
+  return len <= kMaxFrame && frameKind(frame, uint32_t(len)) == FrameKind::data &&
+         parseStylusFrame(frame + kTransportBytes, len - kTransportBytes, info);
+}
+
+// Caller-owned storage for offline calibration work. The hand slice is just
+// one quarter, never a complete finger snapshot or a source of pen position.
+constexpr size_t kPlaneNodes = 480;
+struct StylusMatrices {
+  StylusFrameInfo info;
+  int16_t tip40[kPlaneNodes], tip60[kPlaneNodes], ring40[kPlaneNodes], ring60[kPlaneNodes];
+  int16_t hand[kStylusQuarterNodes];
+};
+static_assert(100 + 4 * kPlaneNodes * 2 == kStylusTrailerOffset);
+static_assert(kStylusTrailerOffset + 20 + kStylusQuarterBytes == kStylusPacketMin);
+
+inline bool decodeStylusMatrices(const uint8_t *frame, size_t len, StylusMatrices &out)
+{
+  if (!readStylusFrame(frame, len, out.info)) return false;
+  const uint8_t *p = frame + kTransportBytes + 100;
+  auto plane = [&](auto &nodes) {
+    for (int16_t &v : nodes) {
+      v = int16_t(le16(p));
+      p += 2;
+    }
+  };
+  plane(out.tip40);
+  plane(out.tip60);
+  plane(out.ring40);
+  plane(out.ring60);
+  p += 20;   // skip the validated checksum trailer
+  plane(out.hand);
+  return true;
+}
+
 struct PenUpdate {
   bool hasReport = false;
   bool cancelTouches = false;  // cancel and release forwarded contacts before the pen report
