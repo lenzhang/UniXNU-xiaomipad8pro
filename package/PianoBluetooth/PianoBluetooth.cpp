@@ -1701,6 +1701,7 @@ void PianoBluetooth::transportFault(int error)
   fHostConfig.clear();   // the retired file's configuration must not reach a fresh open
   const bool stopped = stopController(PowerOff::runtime);
   fBootError = EIO;
+  setProperty("piano-bt-state", stopped ? "transport fault: off until the next open" : "transport fault: teardown incomplete");
   note("bt-path1: H4 fault (%s), endpoint unavailable%s", bringupErrorName(error), stopped ? "" : ", teardown incomplete");
   if (!hwCancelled(nullptr)) qbt_transport_fault_finished();
 }

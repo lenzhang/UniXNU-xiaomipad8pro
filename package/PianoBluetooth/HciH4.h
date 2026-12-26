@@ -1005,9 +1005,8 @@ class H4ScoTypesPatcher {
 // it; a CVSD call is untouched either way.
 // Host side: a stream filter (the converted command is longer, so it writes to its own buffer of outCap(n) bytes), stateful
 // across split writes. A command header is held until its opcode is known only while the switch is on; with the switch off the
-// output is the input, byte for byte. Controller side: in place. While a converted command waits for its answer, the bytes of an
-// event up to its opcode are held back from the host (holdBack(), at most 6), so the opcode can still be rewritten when it arrives
-// split across reads. An HCI Reset's Command Complete or reset() forgets the waiting commands.
+// output is the input, byte for byte. Controller side: in place, on whole events only (H4ControllerRx keeps an unfinished one), so
+// the opcode can still be rewritten. An HCI Reset's Command Complete or reset() forgets the waiting commands.
 class H4SyncEnhancer {
  public:
   static constexpr uint16_t kSetup = 0x0428, kAccept = 0x0429, kEnhancedSetup = 0x043d, kEnhancedAccept = 0x043e;
@@ -1086,8 +1085,7 @@ class H4SyncEnhancer {
     return w;
   }
 
-  // Controller -> host, in place: buf[from..to) are the bytes new since the last call; buf[from - 1] may be rewritten, which
-  // holdBack() guarantees is still the event's previous byte.
+  // Controller -> host, in place: buf[from..to) are the bytes new since the last call; an event lies whole between them.
   void controller(uint8_t *buf, size_t from, size_t to)
   {
     for (size_t i = from; i < to; ++i) {
@@ -1114,16 +1112,6 @@ class H4SyncEnhancer {
     }
   }
 
-  // Trailing controller bytes the host must not get yet: the event being received, up to its opcode, while a converted command
-  // waits for its answer.
-  size_t holdBack() const
-  {
-    if (!rType_ || rType_ != kH4Event || !waitingAtStart_) return 0;
-    const uint8_t code = rPos_ > 1 ? rHdr_[0] : 0;
-    if (code && code != kEvCommandStatus && code != kEvCommandComplete) return 0;
-    const size_t opHi = code == kEvCommandComplete ? 5 : 6;
-    return rPos_ <= opHi ? rPos_ : 0;
-  }
   bool txIdle() const { return tType_ == 0; }
   unsigned waiting() const { return pendSetup_ + pendAccept_; }
   const Stats &stats() const { return stats_; }

@@ -1474,23 +1474,21 @@ static void testEscoHci()
     const std::vector<uint8_t> out = run(e, s, 0, true, nullptr);
     CHECK(out.size() == 63 && le16(out.data() + 4 + 56) == 0x03c4);
   }
-  // Controller side, as flushRx drives it: map in place, hand over all but holdBack(), keep the rest for the next read.
+  // Controller side, as flushRx drives it: map whole events in place, keep an unfinished one for the next read.
   auto rx = [](H4SyncEnhancer &e, const std::vector<uint8_t> &in, const std::vector<size_t> &cuts) {
     std::vector<uint8_t> buf, delivered;
-    size_t observed = 0, at = 0;
+    H4ControllerRx whole;
+    size_t at = 0;
     std::vector<size_t> ends = cuts;
     ends.push_back(in.size());
     for (size_t end : ends) {
       buf.insert(buf.end(), in.begin() + long(at), in.begin() + long(end));
       at = end;
-      e.controller(buf.data(), observed, buf.size());
-      observed = buf.size();
-      const size_t held = e.holdBack();
-      CHECK(held <= 6 && held <= buf.size());
-      const size_t ready = buf.size() - held;
+      const size_t mapped = whole.ready(), ready = whole.inspect(buf.data(), buf.size());
+      e.controller(buf.data(), mapped, ready);
       delivered.insert(delivered.end(), buf.begin(), buf.begin() + long(ready));
       buf.erase(buf.begin(), buf.begin() + long(ready));
-      observed -= ready;
+      whole.consume(ready);
     }
     CHECK(buf.empty());
     return delivered;
@@ -1545,7 +1543,7 @@ static void testEscoHci()
   {   // reset() drops held state and waiting commands
     H4SyncEnhancer e = armed();
     e.reset();
-    CHECK(e.waiting() == 0 && e.holdBack() == 0);
+    CHECK(e.waiting() == 0);
   }
 }
 
@@ -2149,6 +2147,95 @@ static void testLeScanClamp()
   }
 }
 
+// flushRx's order of stages over random reads, short stage buffers and a host that takes little: the failure check, the opcode
+// mapper, the scan answer filter, the SCO splitter. The host gets exactly the expected stream; after a failure only a part of what
+// came before it.
+static void testRxStages()
+{
+  using Bytes = std::vector<uint8_t>;
+  Bytes in, want;
+  const auto both = [&](const Bytes &rx, const Bytes &host) {
+    in.insert(in.end(), rx.begin(), rx.end());
+    want.insert(want.end(), host.begin(), host.end());
+  };
+  const auto same = [&](const Bytes &b) { both(b, b); };
+  same({0x04, 0x2c, 17, 0x00, 0x0c, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0x0c, 0x06, 0x3c, 0x00, 0x3c, 0x00, 0x02});   // rx-len 60
+  both({0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04}, {0x04, 0x0f, 0x04, 0x00, 0x01, 0x28, 0x04});   // the converted set-up's answer
+  for (unsigned round = 0; round < 6; ++round) {
+    Bytes sco = {0x03, 0x0c, 0x00, 120}, halves;
+    for (unsigned i = 0; i < 120; ++i) {
+      if (i % 60 == 0) halves.insert(halves.end(), {0x03, 0x0c, 0x00, 60});
+      sco.push_back(uint8_t(i + round));
+      halves.push_back(uint8_t(i + round));
+    }
+    both(sco, halves);
+    same({kIbsWakeInd, 0x04, 0x3e, 4, 1, 0, 1, 0});
+    Bytes acl = {0x02, 0x01, 0x20, 0x00, 0x05};   // 1280 bytes with event-like contents
+    for (unsigned i = 0; i < 1280; ++i) acl.push_back(uint8_t("\x04\x10\x01\x42\x04\xff\x02\x01\x09"[i % 9]));
+    same(acl);
+    Bytes vendor = {0x04, 0xff, 255, 0, 8};
+    vendor.resize(258, uint8_t(round));
+    same(vendor);
+    if (round == 2) both({0x04, 0x0e, 4, 1, 0x0b, 0x20, 0}, {});   // the driver's own scan replay: its answer never reaches the host
+  }
+  const Bytes endings[] = {{}, {0x04, 0x10, 0x01, 0x42}, {0x04, 0xff, 0x04, 0x01, 0x09, 0, 0}, {0x77}};
+  uint32_t seed = 1;
+  const auto rnd = [&](uint32_t n) { return ((seed = seed * 1664525u + 1013904223u) >> 16) % n; };
+  for (unsigned run = 0; run < 400; ++run) {
+    const Bytes &failure = endings[run % 4];
+    Bytes wire = in;
+    wire.insert(wire.end(), failure.begin(), failure.end());
+    if (!failure.empty()) wire.insert(wire.end(), in.begin(), in.begin() + 64);
+    H4ControllerRx check;
+    H4SyncEnhancer esco;
+    H4LeScanClamp scan;
+    H4ScoSplitter split;
+    uint8_t tx[256];
+    const uint8_t setup[] = {0x01, 0x28, 0x04, 17, 0x0b, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0, 0x0d, 0x00, 0x60, 0x00, 0x02, 0xbe, 0x02};
+    esco.host(setup, sizeof setup, tx, sizeof tx, true, false, [](const H4SyncEnhancer::Seen &) {});
+    const uint8_t params[] = {1, 0x0b, 0x20, 7, 1, 48, 0, 48, 0, 1, 0}, ack[] = {4, 0x0e, 4, 1, 0x0b, 0x20, 0};
+    scan.host(params, sizeof params, tx, sizeof tx, false, [](const H4LeScanClamp::Seen &) {});
+    scan.filterController(ack, sizeof ack, tx, sizeof tx);
+    CHECK(esco.waiting() == 1 && scan.nextReplay(true, tx, sizeof tx) && scan.suppressPending() == 1);
+    uint8_t raw[600], clamp[160], out[200];
+    size_t at = 0, rawHave = 0, clampHave = 0, outHave = 0;
+    Bytes host;
+    unsigned idle = 0;
+    for (unsigned step = 0; idle < 8 && step < 100000; ++step) {
+      const size_t n = std::min({size_t(rnd(run < 4 ? 2 : 65)), wire.size() - at, sizeof raw - rawHave});
+      std::copy_n(wire.begin() + long(at), n, raw + rawHave);
+      at += n;
+      rawHave += n;
+      const size_t mapped = check.ready(), ready = check.inspect(raw, rawHave);
+      if (check.fault() != H4ControllerRx::Fault::none) break;
+      esco.controller(raw, mapped, ready);
+      const auto a = scan.filterController(raw, ready, clamp + clampHave, sizeof clamp - clampHave);
+      clampHave += a.out;
+      const auto b = split.feed(clamp, clampHave, out + outHave, sizeof out - outHave, true, [](const H4ScoSplitter::Seen &) {});
+      std::copy(clamp + b.in, clamp + clampHave, clamp);
+      clampHave -= b.in;
+      outHave += b.out;
+      const size_t taken = std::min(outHave, size_t(rnd(80)));
+      host.insert(host.end(), out, out + taken);
+      std::copy(out + taken, out + outHave, out);
+      outHave -= taken;
+      std::copy(raw + a.in, raw + rawHave, raw);
+      rawHave -= a.in;
+      check.consume(a.in);
+      idle = at == wire.size() && !rawHave && !clampHave && !outHave ? idle + 1 : 0;
+    }
+    if (failure.empty()) {
+      CHECK(idle == 8);   // nothing stays behind in a stage
+      CHECK(check.fault() == H4ControllerRx::Fault::none && host == want);
+    } else {
+      CHECK(check.fault() != H4ControllerRx::Fault::none && host.size() <= want.size());
+      CHECK(host.size() + sizeof raw + sizeof clamp + sizeof out + 8 >= want.size());   // no more is withheld than was staged
+      CHECK(std::equal(host.begin(), host.end(), want.begin()));
+    }
+    CHECK(esco.stats().mapped == 1 && scan.suppressPending() == 0);
+  }
+}
+
 int main()
 {
   testSurveyGates();
@@ -2169,6 +2256,7 @@ int main()
   testWbs();
   testScoSplit();
   testLeScanClamp();
+  testRxStages();
   testCodec();
   testSetup();
   testSetupReplyDeadline();
