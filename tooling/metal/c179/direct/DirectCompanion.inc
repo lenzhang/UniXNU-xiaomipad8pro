@@ -41,7 +41,7 @@ static bool directReadsCompanion(NAMDirectTexture* texture)
 
 // Argument buffers may take the ID of a heap's coded texture after the encoder that declared the heap has ended, too
 // late to decode it: every such texture is known from its creation (directDecodeHeapMembers).
-static MTLResourceID directArgumentID(NAMDirectObject* object);
+static MTLResourceID directArgumentID(NAMDirectTexture* texture);
 static void directNoteHeapTexture(NAMDirectTexture* texture)
 {
     if (texture.heap && directReadsCompanion(texture))

@@ -10,6 +10,9 @@
 //          capture   weather; every fifth frame is also drawn into a new IOSurface and handed to a reader after
 //                    commitAndWaitUntilSubmitted, as WindowServer answers a screenshot. ring_late_ms is how long after
 //                    that the ring has all of its passes: until then the reader's lock finds nothing to wait for (W-220)
+//          editor    no Core Animation: a video editor's or a game's frame of 56 render and 4 compute encoders that take their
+//                    textures from argument buffers, eight declared per encoder, with 2,000 such textures alive
+//          editor500 the same frame with 500 alive: what the frame costs must not follow the textures it does not use
 //
 // COMPOSITOR_COST_STEADY=NAME:SECONDS runs a process that never stops drawing instead, as WindowServer does: SECONDS at
 // 60 frames per second (motion), 8 s with one frame per second (slow: a desktop at rest that still draws a blur now and then),
@@ -28,6 +31,7 @@
 #include <sys/resource.h>
 #include <algorithm>
 #include <deque>
+#include <optional>
 #include <string>
 #include <vector>
 #include "DirectBundleHost.hpp"
@@ -148,6 +152,77 @@ CALayer* card(CGRect frame, double radius, id content)
     [l addSublayer:icon];
     return l;
 }
+// The editor scene's frame.
+struct Editor {
+    static constexpr size_t used = 480, each = 8, encoders = 60;
+    std::vector<id<MTLTexture>> textures;
+    std::vector<id<MTLBuffer>> arguments;   // one per encoder: the handles of its eight textures
+    id<MTLRenderPipelineState> pipeline;
+    id<MTLComputePipelineState> kernel;
+    id<MTLBuffer> result;
+
+    Editor(id<MTLDevice> device, size_t alive)
+    {
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@R"(#include <metal_stdlib>
+            using namespace metal;
+            struct Layers { array<texture2d<float>, 8> t [[id(0)]]; };
+            struct V { float4 p [[position]]; uint layer [[flat]]; };
+            vertex V full(uint i [[vertex_id]], uint n [[instance_id]]) { return {float4(float2(i & 1, i >> 1) * 4 - 1, 0, 1), n}; }
+            fragment float4 layer(V v [[stage_in]], constant Layers& l [[buffer(0)]]) { return l.t[v.layer & 7].read(uint2(v.p.xy) & 31); }
+            kernel void mix(constant Layers& l [[buffer(0)]], device float4* o [[buffer(1)]], uint i [[thread_position_in_grid]])
+            { o[i] = l.t[i & 7].read(uint2(i, 0)); })" options:nil error:&error];
+        auto* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"full"];
+        desc.fragmentFunction = [library newFunctionWithName:@"layer"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        pipeline = library ? [device newRenderPipelineStateWithDescriptor:desc error:&error] : nil;
+        kernel = pipeline ? [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"mix"] error:&error] : nil;
+        if (!kernel) { std::printf("FAIL: editor scene: %s\n", error.localizedDescription.UTF8String); std::exit(1); }
+        auto* picture = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:32 height:32 mipmapped:NO];
+        picture.storageMode = MTLStorageModeShared;
+        std::vector<MTLResourceID> handles;
+        for (size_t i = 0; i < alive; ++i) {
+            textures.push_back([device newTextureWithDescriptor:picture]);
+            handles.push_back(textures.back().gpuResourceID);
+        }
+        for (size_t e = 0; e < encoders; ++e)
+            arguments.push_back([device newBufferWithBytes:&handles[e * each] length:each * sizeof(MTLResourceID) options:MTLResourceStorageModeShared]);
+        result = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    }
+    void eachOf(size_t encoder, auto use) const
+    {
+        for (size_t i = encoder * each; i < (encoder + 1) * each; ++i)
+            use(textures[i]);
+    }
+    void encode(id<MTLCommandBuffer> commands, id<MTLTexture> target) const
+    {
+        for (size_t e = 0; e < encoders; ++e) {
+            if (e % 15 == 14) {
+                id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+                [encoder setComputePipelineState:kernel];
+                [encoder setBuffer:arguments[e] offset:0 atIndex:0];
+                [encoder setBuffer:result offset:0 atIndex:1];
+                eachOf(e, [&](id<MTLTexture> t) { [encoder useResource:t usage:MTLResourceUsageRead]; });
+                for (int i = 0; i < 4; ++i)
+                    [encoder dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [encoder endEncoding];
+                continue;
+            }
+            auto* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = target;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            [encoder setRenderPipelineState:pipeline];
+            [encoder setFragmentBuffer:arguments[e] offset:0 atIndex:0];
+            eachOf(e, [&](id<MTLTexture> t) { [encoder useResource:t usage:MTLResourceUsageRead stages:MTLRenderStageFragment]; });
+            for (int i = 0; i < 8; ++i)
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:i];
+            [encoder endEncoding];
+        }
+    }
+};
 IOSurfaceRef newSurface(int w, int h)
 {
     return IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
@@ -163,6 +238,7 @@ int main(int argc, char** argv)
         const int frames = atoi(argv[3]), inFlight = atoi(argv[4]), warm = 48;
         const int W = argc > 6 ? atoi(argv[5]) : 3048, H = argc > 6 ? atoi(argv[6]) : 2032;
         const bool capture = scene == "capture", weather = capture || scene == "weather";
+        const bool editing = scene.starts_with("editor");
         host<void(unsigned)>("piano_phase3_host_setup")(0);
         void* bundle = dlopen([@(argv[1]) stringByAppendingPathComponent:@"Contents/MacOS/NativeAdrenoMetal"].fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW);
         if (!bundle) { std::printf("FAIL: dlopen %s\n", dlerror()); return 1; }
@@ -240,7 +316,16 @@ int main(int argc, char** argv)
         CARenderer* renderer = [CARenderer rendererWithMTLTexture:chain[0] options:@{kCARendererMetalCommandQueue: queue}];
         renderer.layer = root;
         renderer.bounds = root.bounds;
+        std::optional<Editor> editor;
+        if (editing)
+            editor.emplace(device, scene == "editor500" ? 500 : 2000);
         const auto draw = [&](id<MTLTexture> target) {
+            if (editor) {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                editor->encode(commands, target);
+                [commands commit];
+                return commands;
+            }
             [renderer setDestination:target];
             [renderer beginFrameAtTime:CACurrentMediaTime() timeStamp:nullptr];
             [renderer addUpdateRect:root.bounds];
@@ -259,6 +344,8 @@ int main(int argc, char** argv)
         std::deque<id<MTLCommandBuffer>> shown;
         const CGPoint home = moved.position;
         const auto animate = [&](int f) {
+            if (editor)
+                return;
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             if (weather)

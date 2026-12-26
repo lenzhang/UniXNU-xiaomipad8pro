@@ -40,7 +40,7 @@ wait "$a" && wait "$b" || exit 1
 
 # The counts repeat exactly; of the instructions the least of three runs counts, the two bundles taking turns.
 for round in 1 2 3; do
-    for row in "desktop 40 3" "weather 20 3" "capture 40 3"; do
+    for row in "desktop 40 3" "weather 20 3" "capture 40 3" "editor 20 3" "editor500 20 3"; do
         read -r scene frames flight <<<"$row"
         run installed "$installed" "$scene" "$frames" "$flight" COMPOSITOR_COST_NO_IDLE=1 || exit 1
         run new "$new" "$scene" "$frames" "$flight" COMPOSITOR_COST_NO_IDLE=1 || exit 1
