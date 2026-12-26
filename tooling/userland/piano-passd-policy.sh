@@ -10,8 +10,8 @@
 # audit A8, 2026-12-09). Its receipt is $STATE/applied. Once it exists, a passd that is
 # enabled again means somebody ran `launchctl enable gui/501/com.apple.passd`: the owner's
 # switch. That state stands; --apply only records it ("policy=owner") and --check passes on
-# it. Until this change every boot (through the installer's --install) and every login (an
-# Aqua agent then, piano-first-login's queue now) ran `launchctl disable` again, so the owner's enable lasted until the next one.
+# it. Until this change every boot (through the installer's --install) and every login (the
+# Aqua agent's --apply, a task of PianoHelper now) ran `launchctl disable` again, so the owner's enable lasted until the next one.
 # While the policy is in force launchd's override database is written only when the state
 # differs: once to apply, once to restore.
 set -u
@@ -145,7 +145,7 @@ if [ "$MODE" = --remove ]; then
   rm -f "$STATE/applied" || fail 'cannot drop the applied record; state kept'
   exit 0
 fi
-if ! gui; then status 'PENDING gui/501 absent; piano-first-login applies at login'; exit $?; fi
+if ! gui; then status 'PENDING gui/501 absent; the login task applies it'; exit $?; fi
 current=$(override) || fail 'cannot read disabled state'
 if [ -f "$STATE/applied" ] && [ "$current" != true ] && [ "$current" != disabled ]; then
   # Applied here, and enabled again since: only an explicit `launchctl enable` does that, which is the owner's switch.

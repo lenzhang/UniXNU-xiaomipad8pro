@@ -22,11 +22,12 @@ number is two jobs, and the session job's plist covers both session kinds.
 
 macOS announces ("App background activity") and lists in Login Items every plist that appears in `/Library/LaunchDaemons`,
 `/Library/LaunchAgents` or `~/Library/LaunchAgents`: launchd hands those directories to smd, which records them in Background Task
-Management. The three plists of this layout are in the App-cryptex view instead, which launchd reads itself:
+Management. The three plists of this layout, and the boot guard's `boot-switch clear-attempts` job, are in the App-cryptex view instead, which launchd reads itself:
 
     /private/var/ngpu/app-library/LaunchDaemons/com.unixnu.piano-system.plist
     /private/var/ngpu/app-library/LaunchDaemons/com.unixnu.pianousb-shell.plist
     /private/var/ngpu/app-library/LaunchAgents/com.unixnu.piano-session.plist
+    /private/var/ngpu/app-library/LaunchAgents/org.unixnu.piano.boot-healthy.plist
 
 The kernel (k27 patch 0074, `sheng-gpu-addon=1`) mounts that directory read-only over `/System/Cryptexes/App/System/Library` before it
 starts launchd. The Metal plugin comes through the same view. A boot without the view has no Metal plugin and none of these jobs; the
@@ -40,17 +41,17 @@ that night came from seven other plists the installer of that layout put into `/
 installer writes nothing of ours there, not even for a moment, except in a rollback to a kit whose own jobs live there.
 
 Piano Monitor's menu bar app keeps its own "open at login" switch: a visible app the user controls. Its bundle has
-no launchd agent: the two that earlier kits sealed in it (the keyboard watcher, the Wallet policy) are a task and a step of a task now,
+no launchd agent: the two that earlier kits sealed in it (the keyboard watcher, the Wallet policy) are tasks now,
 so an old registration has nothing to load.
 
 ## PianoHelper
 
 - It starts, reaps, restarts and stops children, and does no work of its own. A task that hangs or crashes affects nothing else. If
   the helper dies, launchd ends its process group and starts it again after 5 s (`KeepAlive`); a restarted helper starts the
-  long-running tasks again. A run-once task counts as done when it ended by itself, in success or not: one that was cut off with the
-  helper (or stopped by it) runs again, a finished one does not.
-- Policy per row: start at load, once per boot, always restart, restart after a failure, or run while a directory has entries;
-  seconds between two starts (default 10); seconds from SIGTERM to SIGKILL (default 15); environment; output files.
+  long-running tasks again. A one-shot receipt requires exit 0 without a stop request. The helper retries failed
+  `ONLY_ONCE` tasks until success and starts a missing program when it appears. Boot-only replacements wait for reboot.
+- Adaptive tasks space consecutive short attempts by 1, 2, 3 … seconds. Program arrival, new queue entries or login can
+  wake waiting work sooner. The first-login worker checks each request's own GUI domain. The default stop timeout is 15 s.
 - `SIGUSR1` (sent by `install.sh`) restarts exactly the tasks whose program changed. A new PianoHelper or plist waits for the next boot.
 - `PianoHelper tasks UID` prints one line per task: `SCOPE LABEL on|off|absent|earlier-definition`.
 
@@ -60,7 +61,7 @@ What a task used from launchd, and what does it now:
 | --- | --- | --- |
 | `MachServices` | power-settings | declared on the system job's plist, since launchd gives a declared service only to that process. The helper passes each request and the sender's uid to the task (`relay.h`), on a queue of its own |
 | `QueueDirectories` | first-login | the helper watches the directory (kqueue) and runs the task while it has entries |
-| `LaunchOnlyOnce` | eight run-once tasks, the three boot steps | a mark per boot session and task in `/private/var/run`, written when the task ended |
+| `LaunchOnlyOnce` | nine run-once tasks, the three boot steps | a success mark per boot and task in `/private/var/run`. Aqua marks also use the audit session in per-user temporary storage |
 | on-demand start | wifi-join | the last step of airportd-kick, its only caller |
 | `LimitLoadToSessionType=LoginWindow` | rotation, keyboard | the session job's plist lists `Aqua` and `LoginWindow`; uid 0 means login window |
 | `ProcessType=Background` | lw-quiet | `taskpolicy -b` in the row |
@@ -69,50 +70,62 @@ What a task used from launchd, and what does it now:
 ## Tasks
 
 `S` system, `D` desktop session, `L` login window. "once" = once per boot; "always" / "failure" = restarted after any exit / a failure,
-with the seconds between two starts. Labels have the prefix `com.unixnu.piano-`.
+with seconds between starts where fixed. Desktop one-shots run once per Aqua session. Labels have the prefix `com.unixnu.piano-`.
 
 | Task | Runs | What it does |
 | --- | --- | --- |
+| account-agents | S once | iCloud and Find My jobs the old seed switched off, given back before anybody logs in ([README](../tooling/userland/icloud/README.md)) |
+| airdrop-defaults | S once | AirDrop's pairing codes off unless the user set them, so devices of one Apple Account see each other |
 | airplay-420 | S once | decoder preferences AirPlay receiving needs |
-| airportd-kick | S load, failure 30 | waits for the Wi-Fi driver, wakes airportd, then the saved-network join (`piano-wifi-join`); after a cut only the join is made up for |
+| airportd-kick | S load, failure 30 | waits for the Wi-Fi driver, wakes airportd, then the saved-network join (`piano-wifi-join`), which stays until a network is joined or the owner decides otherwise; after a cut only the join is made up for |
+| aned-helper | S failure 60, stop limit 5 | The neural engine's helper: offers an engine once the DSP has passed its proof, else rests ([drivers/ane.md](drivers/ane.md) section 7). |
 | battery-saver | S always 10 | low-power settings by power source |
-| bluetooth-path1 | S load | starts the Bluetooth runtime (kits that have it) |
 | boot-settime | S once | clock and time zone when the RTC has no date (`/private/var/settime.sh`, of the seed) |
 | boot-install | S once | `install.sh --boot`: completes an install that was cut |
 | boot-desk-dev | S once | the USB network address and development desk setup (`/private/var/piano/desk-dev.sh auto`) |
 | boot-quiet | S load | launchd overrides of services this tablet has no hardware for |
-| brightness-sync | S failure 10 | brightness slider to panel, and after wake |
+| brightness-sync | S failure adaptive | brightness slider to panel, and after wake |
+| computer-name | S once | a tablet with only the product's name gets one of its own |
 | data-concurrent | S load | concurrent I/O on the Data volume |
 | desktop-ux | S once | the desktop services this tablet uses |
-| first-login | S while its queue has entries, 15 | per account: Piano Monitor's login item, the Wallet daemon policy |
+| first-login | S while its queue has entries, adaptive | per account: Piano Monitor's login item |
 | iconcache-sync | S once | empties the icon cache after a Metal driver change |
-| keepawake | S failure 10 | the maintenance keep-awake switch |
+| keepawake | S failure adaptive | the maintenance keep-awake switch |
 | keyboard-type | S once | ANSI keyboard type, so no setup window |
-| lw-quiet | S always, stop limit 5 | stops audiomxd's spin at the login window |
+| lw-quiet | S failure 10, stop limit 5 | stops audiomxd at the login window while it spins; ends at once with `piano-lw-quiet=0` |
 | pmset-defaults | S once | sleep defaults |
 | policy-agent | S always 10 | background resource policy |
 | power-settings | S always 10 | the service behind Piano Tablet Settings |
+| screen-sharing | S once | the preference that keeps Screen Sharing in Standard mode |
+| setup-pages | S once | after setup, no account stops at Setup Assistant's pages ([userland.md](userland.md)) |
+| securetoken | S once | lets an account that an earlier installer kept out of SecureToken have one, when the kernel makes them |
 | spotlight-index | S once | the indexing preference |
-| spotlight-scope | S failure 60 | Spotlight exclusions of a new store |
+| spotlight-scope | S failure adaptive | Spotlight exclusions of a new store |
 | still-wallpaper | S once | still lock and idle picture per account |
 | swap-vm | S once | the swap volume |
+| update | S once | `piano-update boot`: tells the boot guard that the desktop came, installs the userland of a self-update and undoes one that did not start ([tablet-update.md](tablet-update.md)) |
+| update-notices | S once | no badge, notice or download for a macOS update, which cannot be installed here |
 | usbnet-address | S failure 30 | the USB network's fixed address |
 | wifi-controls | S failure 10 | hands Wi-Fi to the system after the desktop is up |
 | wifi-supplicant | S failure 10 | the Wi-Fi association helper |
-| osk-watch-loginwindow | L failure 10 | the on-screen keyboard at the login window |
-| rotated-loginwindow | L failure 10 | rotation at the login window |
+| osk-watch-loginwindow | L failure adaptive | the on-screen keyboard at the login window |
+| rotated-loginwindow | L failure adaptive | rotation at the login window |
 | camera-default | D load | front camera as default |
-| osk-watch | D failure 10 | the on-screen keyboard of the desktop ([on-screen-keyboard.md](on-screen-keyboard.md)) |
-| rotated | D failure 10 | rotation in the desktop |
-| slim-session | D load | tells policy-agent that a session began |
+| icloud | D failure 60 | one line on whether what iCloud needs is ready ([README](../tooling/userland/icloud/README.md)) |
+| osk-watch | D failure adaptive | the on-screen keyboard of the desktop ([on-screen-keyboard.md](on-screen-keyboard.md)) |
+| panel-rate | D failure adaptive | the panel starts at 120 Hz, or at the rate it had, in each combination of displays macOS has no choice for; it touches each once |
+| passd-policy | D load | the Wallet daemon (uid 501): stock where the keystore and nfcd are there, held where one is absent; records what it reads in `passd-policy/status` |
+| pen | D failure adaptive | the Focus Pen: no pen scan while it charges, and the cursor on the panel ([README](../tooling/native/piano-pen/README.md)) |
+| rotated | D failure adaptive | rotation in the desktop |
+| slim-session | D load | posts the login event used by boot-quiet, policy-agent and the first-login queue |
+| store-apps | D load | LaunchServices records for the apps in `/Applications` that have none there, so the App Store offers Open |
 
 Deleted, not moved (2026-12-26):
 
 - **login-front**: brought the Finder to the front once after login; a cosmetic step no feature needs.
-- **aerial-idle-still first-login**: per-account still idle picture; `still-wallpaper` writes the same defaults for each account at boot.
+- **aerial-idle-still first-login** used to replace idle video before hardware decoding. `still-wallpaper` covers desktop and login pictures.
 - **coreimage-restore** (and `piano-coreimage-compat`): removed an old Core Image preference; the policy that set it was retired on
   2026-12-19 ([camera.md](drivers/camera.md)).
-- **passd-policy agent**: a step of `first-login` now; the root part always ran from the installer.
 - **osk-first-boot**: put the system keyboard into the login window's feature store, which macOS 27.3 refuses; `osk-watch-loginwindow`
   turns that keyboard on there.
 - **wifi-join job**: see airportd-kick. **org.droidvm.run.0**, the seed's boot job: its three useful steps are the `boot-` rows, its
@@ -124,8 +137,9 @@ Deleted, not moved (2026-12-26):
 
 Put its full label on a line of `/Library/Preferences/com.unixnu.piano.startup-disabled` (root). The helper reads the file when it
 starts: at the next boot, or for the desktop tasks at the next login. Remove the line to turn the task on.
-`/Library/Preferences/com.unixnu.piano.startup-migrated` holds what was already off when a tablet moved to this layout
-(`system`, `gui/UID` or `gui/0`, the label, `disabled`, `default-off`, `pending` or `unregistered`); its lines count the same way.
+`/Library/Preferences/com.unixnu.piano.startup-migrated` records domain (`system`, `gui/UID` or `gui/0`), label and state.
+`disabled` and `pending` keep a task off in that domain. Earlier kits wrote `unregistered` and `default-off` without a user
+choice. These records remain for rollback and no longer suppress startup.
 `launchctl disable` has no effect on a task.
 
 ## Install and rollback

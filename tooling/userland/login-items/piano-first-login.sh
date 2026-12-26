@@ -67,11 +67,6 @@ open_menu_bar() {
         sleep 1
     done
 }
-# The owner's choice from the time this step was a job of its own (docs/startup-jobs.md, "What is switched off").
-switched_off() {
-    grep -qxF "$1" "$R/Library/Preferences/com.unixnu.piano.startup-disabled" 2>/dev/null ||
-        grep -Eq "^gui/$uid $1 (disabled|default-off|pending|unregistered)\$" "$R/Library/Preferences/com.unixnu.piano.startup-migrated" 2>/dev/null
-}
 ready() { launchctl print "gui/$uid" >/dev/null 2>&1; }
 # park FILE UID WHAT CODE: launchd reruns this job while the queue directory is
 # non-empty, so a request whose registration fails would repeat it every
@@ -172,10 +167,6 @@ case "$mode" in
         printf '%s\n' "$bundle" > "$state/applied/$uid.new"
         mv -f "$state/applied/$uid.new" "$state/applied/$uid"
         mv -f "$f" "$state/done/$uid"
-        # The passd policy needs this account's session, which an installer at boot does not have yet.
-        if [ "$uid" = 501 ] && [ -f "$R/usr/local/libexec/piano-passd-policy" ] && ! switched_off com.unixnu.piano-passd-policy; then
-            sh "$R/usr/local/libexec/piano-passd-policy" --install || true   # it logs and records its own failure
-        fi
         rm -f "$state/started/$uid"
     done
     if [ "$mode" = --run-live ]; then exit "$failed"; fi ;;

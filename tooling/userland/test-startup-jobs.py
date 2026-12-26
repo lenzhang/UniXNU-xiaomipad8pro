@@ -197,8 +197,8 @@ int main(int argc, char **argv) {{
         bluetooth = 'tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist'
         standalone['com.unixnu.piano-bluetooth-path1'] = plistlib.loads(git_file(SUPERVISOR_KIT, bluetooth))
         own = {Path(path).stem for path in OLD_PLISTS.values()} | {'com.unixnu.pianousb-shell'}
-        # wifi-join is the last step of airportd-kick, passd-policy a step of first-login.
-        self.assertEqual(set(standalone) - own - set(rows), {'com.unixnu.piano-wifi-join', 'com.unixnu.piano-passd-policy'})
+        # wifi-join is the last step of airportd-kick.
+        self.assertEqual(set(standalone) - own - set(rows), {'com.unixnu.piano-wifi-join'})
         seed = {'com.unixnu.piano-boot-settime', 'com.unixnu.piano-boot-install', 'com.unixnu.piano-boot-desk-dev'}
         self.assertEqual(set(rows) - set(supervised) - set(standalone), seed)
         for label in seed:
@@ -547,8 +547,8 @@ int main(int argc, char **argv) {{
         runners, states, shell = self.boot(root)
         self.assertTrue(shell, 'no recovery shell')
         for label, runs in runners.items():
-            if label == 'com.unixnu.piano-osk-watch' and not runs and (root / f'{AGENTS}/{label}.plist'.lstrip('/')).exists():
-                continue   # the earlier kit's agent, on an account whose owner has it off
+            if label in ('com.unixnu.piano-osk-watch', 'com.unixnu.piano-passd-policy') and not runs and (root / f'{AGENTS}/{label}.plist'.lstrip('/')).exists():
+                continue   # the earlier kit's agents, on an account whose owner has them off
             if label == 'com.unixnu.piano-bluetooth-path1' and not runs:
                 continue   # this kit does not have it
             self.assertEqual(len(runs), 1, (label, runs))
@@ -570,7 +570,7 @@ int main(int argc, char **argv) {{
         old_receipt = rig.root(STATE + '/receipt.tsv').read_bytes()
         new_stage = rig.files(self.new_units())
         (rig.tmp / 'launchd/announced').unlink(missing_ok=True)
-        off = {f'com.unixnu.piano-{name}' for name in OFF} - DELETED - {'com.unixnu.piano-passd-policy'}
+        off = {f'com.unixnu.piano-{name}' for name in OFF} - DELETED
 
         def off_states(root):
             """Off in the helper, or still with a definition of the supervisor kit, which reads the same list."""
@@ -779,9 +779,138 @@ int main(int argc, char **argv) {{
         self.assertIn(f'{STATE}/startup-choices.before: stale, moved aside to {STATE}/{aside.name}/startup-choices.before', log)
         states = self.boot(rig.root('/'))[1]
         self.assertEqual({label for label, state in states.items() if state == 'off'},
-                         {f'com.unixnu.piano-{name}' for name in ('osk-watch', 'rotated', 'slim-session')})
-        self.assertIn('gui/501 com.unixnu.piano-passd-policy disabled', rig.root(MIGRATED).read_text())
+                         {f'com.unixnu.piano-{name}' for name in ('osk-watch', 'passd-policy', 'rotated', 'slim-session')})
         self.assertEqual((rig.tmp / 'launchd/disabled').read_text().split(), switched)
+
+    # ---- the passd policy at login ----------------------------------------------------------------------------------------
+
+    PASSD, TARGET = '/usr/local/libexec/piano-passd-policy', 'gui/501/com.apple.passd'
+    IN_FORCE = 'PASS disabled=true loaded=false uid=501 policy=passd1\n'
+
+    def passd_rig(self, name, *, in_force=True):
+        """The kit with the real policy, installed and registered in an earlier session; then a boot with nobody logged in."""
+        rig = self.rig(name)
+        ctl = rig.tmp / 'bin/launchctl'
+        # A passd that does not go away: $LAUNCHD/stuck.
+        fixtures.write(ctl, ctl.read_text().replace('case "$1" in\n', '[ "$1" != bootout ] || [ ! -e "$L/stuck" ] || exit 5\ncase "$1" in\n', 1), 0o755)
+        fixtures.write(rig.tmp / 'bin/id', '#!/bin/sh\necho "$TEST_UID"\n', 0o755)
+        rig.env['TEST_UID'] = '0'
+        rig.files([(unit, on, [(dest, mode, (HERE / 'piano-passd-policy.sh').read_bytes() if dest == self.PASSD else data)
+                               for dest, mode, data in files]) for unit, on, files in self.new_units()])
+        self.session(rig, 501)
+        code, log = rig.run('--live', rig.new)
+        self.assertEqual(code, 0, log)
+        self.assertEqual(self.passd_status(rig), self.IN_FORCE)
+        self.assertEqual(self.pending(rig), [])
+        if not in_force:
+            for path in ('applied', 'original'):
+                rig.root(f'{STATE}/passd-policy/{path}').unlink()
+            (rig.tmp / 'launchd/disabled').write_text('')
+        self.boot_installer(rig)
+        return rig
+
+    def boot_installer(self, rig):
+        self.session(rig)
+        code, log = rig.run('--boot', rig.new)
+        self.assertEqual(code, 0, log)
+        self.assertIn('PENDING gui/501 absent', self.passd_status(rig))
+
+    def session(self, rig, *uids):
+        """The launchd jobs of this layout, and the desktop sessions of UIDS."""
+        (rig.tmp / 'launchd/loaded').write_text('system/com.unixnu.piano-system\nsystem/com.unixnu.pianousb-shell\n' + ''.join(
+            f'gui/{uid}\nuser/{uid}\ngui/{uid}/com.unixnu.piano-session\n' for uid in uids))
+
+    def passd_status(self, rig):
+        return rig.root(STATE + '/passd-policy/status').read_text()
+
+    def pending(self, rig):
+        return [path.name for path in rig.root(STATE + '/login-items/pending').iterdir()]
+
+    def log_in(self, rig, *uids, passd=False):
+        """The last of UIDS logs in: the queue's worker if a request waits, and each desktop task the helper starts in that session."""
+        self.session(rig, *uids)
+        if passd:
+            with (rig.tmp / 'launchd/loaded').open('a') as loaded:
+                loaded.write(self.TARGET + '\n')
+        (rig.tmp / 'launchd/calls').write_text('')
+        if self.pending(rig):
+            self.first_login(rig)
+        states = self.boot(rig.root('/'), uids[-1])[1]
+        for row in inventory(self.scheduler):
+            if row[0] == 'aqua' and states[row[1]] == 'on' and row[11].startswith('/usr/local/'):
+                subprocess.run(['/bin/sh', rig.root(row[11]), *row[12:]], env={**rig.env, 'TEST_UID': str(uids[-1])},
+                               capture_output=True, text=True, timeout=30)
+        return (rig.tmp / 'launchd/calls').read_text().splitlines()
+
+    def test_login_records_a_passd_policy_in_force_without_a_queued_request(self):
+        """Tablet 1, 2026-12-26: the boot installer wrote PENDING, nothing was queued, and --check failed from the login on."""
+        rig = self.passd_rig('passd-in-force')
+        self.assertEqual(self.pending(rig), [])
+        self.assertEqual(rig.run('--check', rig.new)[0], 0)   # nobody is logged in
+        self.log_in(rig, 502)
+        self.assertIn('PENDING gui/501 absent', self.passd_status(rig))   # another account says nothing about uid 501
+        calls = self.log_in(rig, 501)
+        self.assertEqual(self.passd_status(rig), self.IN_FORCE)
+        self.assertFalse([c for c in calls if c.split()[0] in ('disable', 'enable', 'bootout', 'bootstrap')], calls)   # read, not applied again
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 0, log)
+        self.log_in(rig, 501, 502)
+        self.assertEqual(self.passd_status(rig), self.IN_FORCE)
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 0, log)
+        # The recorded PASS does not blind the check: passd is loaded after all.
+        with (rig.tmp / 'launchd/loaded').open('a') as loaded:
+            loaded.write(self.TARGET + '\n')
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 1, log)
+        self.assertIn('FAIL passd remains loaded', log)
+
+    def test_login_never_records_a_passd_policy_that_is_not_in_force(self):
+        rig = self.passd_rig('passd-stuck')
+        (rig.tmp / 'launchd/stuck').touch()
+        self.log_in(rig, 501, passd=True)   # disabled, but loaded, and it does not go
+        self.assertEqual(self.passd_status(rig), 'FAIL passd still loaded after bootout\n')
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 1, log)
+        self.assertIn('FAIL passd remains loaded', log)
+        # Never applied to this account: the login applies it, as the queue's step did, and only then records it.
+        rig = self.passd_rig('passd-first', in_force=False)
+        self.assertEqual([c for c in self.log_in(rig, 501, passd=True) if c.split()[0] in ('disable', 'bootout')],
+                         [f'disable {self.TARGET}', f'bootout {self.TARGET}'])
+        self.assertEqual(self.passd_status(rig), self.IN_FORCE)
+        self.assertEqual(rig.run('--check', rig.new)[0], 0)
+
+    def test_login_keeps_the_owners_passd(self):
+        rig = self.passd_rig('passd-owner')
+        (rig.tmp / 'launchd/disabled').write_text('')
+        (rig.tmp / 'launchd/enabled').write_text('user/501/com.apple.passd\n')
+        calls = self.log_in(rig, 501, passd=True)
+        self.assertEqual(self.passd_status(rig), 'PASS disabled=false loaded=true uid=501 policy=owner\n')
+        self.assertFalse([c for c in calls if c.split()[0] in ('disable', 'bootout')], calls)
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 0, log)
+        self.assertIn('policy=owner', log)
+
+    def test_login_with_a_queued_request_records_the_passd_policy(self):
+        rig = self.passd_rig('passd-queued')
+        rig.root(STATE + '/login-items/done/501').unlink()   # an account that was never registered
+        self.boot_installer(rig)
+        self.assertEqual(self.pending(rig), ['501'])
+        self.log_in(rig, 501)
+        self.assertEqual((self.pending(rig), rig.root(STATE + '/login-items/done/501').read_text()), ([], 'main\n'))
+        self.assertEqual(self.passd_status(rig), self.IN_FORCE)
+        code, log = rig.run('--check', rig.new)
+        self.assertEqual(code, 0, log)
+
+    def test_a_passd_task_that_is_switched_off_does_not_run_at_login(self):
+        label = 'com.unixnu.piano-passd-policy'
+        for file, text in (('/Library/Preferences/com.unixnu.piano.startup-disabled', f'{label}\n'), (MIGRATED, f'gui/501 {label} disabled\n')):
+            with self.subTest(file=file):
+                rig = self.passd_rig('passd-off-' + Path(file).suffix[1:])
+                fixtures.write(rig.root(file), text)
+                self.log_in(rig, 501)
+                self.assertIn('PENDING gui/501 absent', self.passd_status(rig))
+                self.assertEqual(rig.run('--check', rig.new)[0], 1)   # as before: nothing recorded the policy at this login
 
     def test_no_view_in_this_boot_changes_nothing(self):
         rig = self.rig('no-view', view=False)
