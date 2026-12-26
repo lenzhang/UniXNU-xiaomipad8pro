@@ -42,6 +42,16 @@ inline void stencil_surfaces(piano_render_attachment& attachment, StencilSlice s
     if (dst.layout) attachment.resolve = dst.surface();
 }
 
+// Different Metal views can identify the same packed mip and face. Their
+// offsets already include the view base. Compare only the addressed layers.
+inline bool aliases_packed_surface(const piano_render_surface& a, const piano_render_surface& b,
+                                   uint32_t layers)
+{
+    return a.memory.buffer && a.memory.buffer == b.memory.buffer &&
+           a.memory.offset == b.memory.offset && a.row_pitch == b.row_pitch && a.tiled == b.tiled &&
+           (layers == 1 || a.layer_stride == b.layer_stride);
+}
+
 inline void merge_packed_actions(RenderPass& pass)
 {
     using L = tiler::LoadAction;
