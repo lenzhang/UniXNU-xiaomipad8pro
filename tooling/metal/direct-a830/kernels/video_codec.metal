@@ -57,17 +57,21 @@ static float2 chroma_at(texture2d<float, access::read> luma, texture2d<float, ac
     }
 }
 
-// The chroma of a pixel: samples sit in the middle of the pixels they cover on each subsampled axis and
-// are interpolated linearly, whatever the filter of the draw, as measured on Apple's device.
+// The chroma of a pixel: samples sit where the surface says (tex::chroma_site) and are interpolated linearly, whatever the
+// filter of the draw, as measured on Apple's device.
 static float2 chroma_of(texture2d<float, access::read> luma, texture2d<float, access::read> chroma,
                         constant piano_video_codec& codec, uint2 p)
 {
     const int2 shift = int2(codec.shift_x, codec.shift_y);
     const int2 base = int2(p) >> shift;
-    if (codec.flags & PIANO_VIDEO_HOLD || !(codec.shift_x | codec.shift_y))
+    if (!(codec.shift_x | codec.shift_y))
         return chroma_at(luma, chroma, codec, base);
-    const int2 side = select(int2(-1), int2(1), (p & 1u) != 0) * shift;
-    const float2 weight = 0.25f * float2(shift);
+    const float2 site = float2(codec.site_x, codec.site_y);
+    float2 distance = (float2(p & 1u) - site) * float2(shift); // in pixels
+    if (codec.flags & PIANO_VIDEO_HOLD)
+        distance = select(distance, 0.0f, site == 0.5f); // a sample that sits on a pixel comes back from there as it is
+    const int2 side = int2(sign(distance));
+    const float2 weight = 0.5f * abs(distance);
     return mix(mix(chroma_at(luma, chroma, codec, base), chroma_at(luma, chroma, codec, base + int2(side.x, 0)), weight.x),
                mix(chroma_at(luma, chroma, codec, base + int2(0, side.y)), chroma_at(luma, chroma, codec, base + side), weight.x),
                weight.y);
@@ -144,14 +148,13 @@ static float3 encoded(texture2d<float, access::read> image, constant piano_video
     return transform(codec.encode, rgb);
 }
 
-static float2 chroma_mean(texture2d<float, access::read> image, constant piano_video_codec& codec, uint2 c)
+// The chroma sample a pass stores: the picture where the sample sits.
+static float2 chroma_stored(texture2d<float, access::read> image, constant piano_video_codec& codec, uint2 c)
 {
-    const uint2 shift = uint2(codec.shift_x, codec.shift_y), origin = c << shift, count = uint2(1) << shift;
-    float2 sum = 0;
-    for (uint y = 0; y < count.y; ++y)
-        for (uint x = 0; x < count.x; ++x)
-            sum += encoded(image, codec, origin + uint2(x, y)).yz;
-    return sum / float(count.x * count.y);
+    const uint2 shift = uint2(codec.shift_x, codec.shift_y), origin = c << shift;
+    const float2 site = float2(codec.site_x, codec.site_y) * float2(shift);
+    return mix(mix(encoded(image, codec, origin).yz, encoded(image, codec, origin + uint2(shift.x, 0)).yz, site.x),
+               mix(encoded(image, codec, origin + uint2(0, shift.y)).yz, encoded(image, codec, origin + shift).yz, site.x), site.y);
 }
 
 fragment float4 video_encode_fs(float4 position [[position]], constant piano_video_codec& codec [[buffer(0)]],
@@ -163,7 +166,7 @@ fragment float4 video_encode_fs(float4 position [[position]], constant piano_vid
     switch (codec.kind) {
     case PIANO_VIDEO_WORD: return float4(encoded(image, codec, p), 0);
     case PIANO_VIDEO_INTERLEAVED: {
-        const float2 c = chroma_mean(image, codec, p);
+        const float2 c = chroma_stored(image, codec, p);
         const float y0 = encoded(image, codec, uint2(2 * p.x, p.y)).x, y1 = encoded(image, codec, uint2(2 * p.x + 1, p.y)).x;
         return codec.flags & PIANO_VIDEO_REVERSED ? float4(c.x, y0, c.y, y1) : float4(y0, c.x, y1, c.y);
     }
@@ -171,13 +174,13 @@ fragment float4 video_encode_fs(float4 position [[position]], constant piano_vid
         float3 word;
         for (uint i = 0; i < 3; ++i) {
             const uint index = 3 * p.x + i;
-            word[i] = codec.plane ? chroma_mean(image, codec, uint2(index / 2, p.y))[index & 1]
+            word[i] = codec.plane ? chroma_stored(image, codec, uint2(index / 2, p.y))[index & 1]
                                   : encoded(image, codec, uint2(index, p.y)).x;
         }
         return float4(word, 0);
     }
     default: {
-        float2 v = codec.plane ? chroma_mean(image, codec, p) : float2(encoded(image, codec, p).x, 0);
+        float2 v = codec.plane ? chroma_stored(image, codec, p) : float2(encoded(image, codec, p).x, 0);
         if (codec.flags & PIANO_VIDEO_TEN_IN_16)
             v = rint(saturate(v) * 1023.0f) * (64.0f / 65535.0f);
         return float4(v, 0, 1);

@@ -258,7 +258,7 @@ static void directDepthCopy(NAMDirectCommandBuffer* commands, const DirectConver
 
 static piano_video_codec directCodecUniforms(NAMDirectTexture* texture, const tex::VideoCodec& codec, NSUInteger level)
 {
-    return tex::video_uniforms(codec, texture->_videoMatrix, u32(std::max<NSUInteger>(1, texture.width >> level)),
+    return tex::video_uniforms(codec, texture->_videoMatrix, texture->_chromaSite, u32(std::max<NSUInteger>(1, texture.width >> level)),
                                u32(std::max<NSUInteger>(1, texture.height >> level)));
 }
 
@@ -669,6 +669,12 @@ static uint8_t directVideoMatrix(MTLTextureDescriptor* desc, IOSurfaceRef surfac
             standard = tex::VideoStandard::bt2020;
     }
     return uint8_t(tex::video_matrix(standard, tex::video_full_range(IOSurfaceGetPixelFormat(surface))));
+}
+
+static tex::ChromaSite directChromaSite(IOSurfaceRef surface)
+{
+    id value = surface ? CFBridgingRelease(IOSurfaceCopyValue(surface, CFSTR("IOSurfaceChromaLocationTopField"))) : nil;
+    return tex::chroma_site([value isKindOfClass:NSString.class] ? [value UTF8String] : "");
 }
 
 struct DirectVideoPlanes {

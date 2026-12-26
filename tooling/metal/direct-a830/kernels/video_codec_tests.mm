@@ -69,11 +69,13 @@ void planes(Image& image, const tex::VideoCodec& codec, bool to_surface)
     IOSurfaceUnlock(surface, 0, nullptr);
 }
 
-void open(Image& image, uint32_t fourcc, MTLPixelFormat format, unsigned matrix)
+void open(Image& image, uint32_t fourcc, MTLPixelFormat format, unsigned matrix, const char* location = nullptr)
 {
     require(CVPixelBufferCreate(nullptr, W, H, fourcc, (__bridge CFDictionaryRef)@{
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES}, &image.pixels) == 0,
         "create the surface");
+    if (location)
+        IOSurfaceSetValue(CVPixelBufferGetIOSurface(image.pixels), CFSTR("IOSurfaceChromaLocationTopField"), (__bridge CFStringRef)@(location));
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
     desc.pixelFormat = format;
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
@@ -107,18 +109,23 @@ void finish(id<MTLCommandBuffer> commands)
 }
 
 void draw(id<MTLLibrary> library, NSString* vertex, NSString* fragment, id<MTLTexture> target,
-          id<MTLTexture> a, id<MTLTexture> b, const void* bytes, size_t length)
+          id<MTLTexture> a, id<MTLTexture> b, const void* bytes, size_t length, bool keep = false)
 {
     auto* desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = [library newFunctionWithName:vertex];
     desc.fragmentFunction = [library newFunctionWithName:fragment];
     desc.colorAttachments[0].pixelFormat = target.pixelFormat;
+    if (keep) { // load the target and blend nothing onto it
+        desc.colorAttachments[0].blendingEnabled = YES;
+        desc.colorAttachments[0].sourceRGBBlendFactor = desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        desc.colorAttachments[0].destinationRGBBlendFactor = desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
     NSError* error = nil;
     auto pipeline = [device newRenderPipelineStateWithDescriptor:desc error:&error];
     require(pipeline != nil, error.localizedDescription.UTF8String ?: "pipeline");
     auto* pass = [MTLRenderPassDescriptor new];
     pass.colorAttachments[0].texture = target;
-    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].loadAction = keep ? MTLLoadActionLoad : MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     auto commands = [queue commandBuffer];
     auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
@@ -150,7 +157,7 @@ std::vector<float> texels(id<MTLTexture> texture)
     return {values, values + W * H * 4};
 }
 
-struct Case { unsigned format; uint32_t fourcc; unsigned matrix; bool encode = true; };
+struct Case { unsigned format; uint32_t fourcc; unsigned matrix; bool encode = true; const char* location = nullptr; };
 
 void run(const Case& test)
 {
@@ -158,16 +165,16 @@ void run(const Case& test)
     require(format.has_value(), "catalogue row");
     const auto codec = tex::video_codec(*format);
     require(codec.has_value(), "codec row");
-    const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix);
+    const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix) + (test.location ? std::string(" chroma ") + test.location : "");
     Image image;
-    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix);
+    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix, test.location);
     if (!test.matrix && !codec->extended() && !codec->rgb) {
         const auto answer = ((NSUInteger (*)(id, SEL))objc_msgSend)(image.native, sel_registerName("colorSpaceConversionMatrix"));
         require(answer == tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc)),
                 name + ": the default matrix follows the surface");
     }
     const auto matrix = test.matrix ? test.matrix : tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc));
-    auto uniforms = tex::video_uniforms(*codec, matrix, W, H);
+    auto uniforms = tex::video_uniforms(*codec, matrix, tex::chroma_site(test.location ?: ""), W, H);
 
     // Decode: random codes in every sample, the unused low bits of sixteen-bit samples clear.
     std::mt19937 random(test.format * 31 + test.matrix);
@@ -246,15 +253,32 @@ void run(const Case& test)
     }
     planes(image, *codec, true);
     const auto again = surface_bytes(image, *codec);
-    size_t moved = 0;
-    for (size_t i = 0; i < again.size();) {
-        unsigned n = 0, m = 0;
-        const auto a = sample(ours, i, n), b = sample(again, i, m);
-        for (unsigned c = 0; c < n; ++c) moved += std::abs(a[c] - b[c]) > 1;
-        i += n;
+    const auto changes = [&](const std::vector<uint8_t>& after) {
+        size_t moved = 0;
+        for (size_t i = 0; i < after.size();) {
+            unsigned n = 0, m = 0;
+            const auto a = sample(ours, i, n), b = sample(after, i, m);
+            for (unsigned c = 0; c < n; ++c) moved += std::abs(a[c] - b[c]) > 1;
+            i += n;
+        }
+        return moved;
+    };
+    const auto moved = changes(again);
+    // Chroma that belongs to one pixel or two, not to a mean of four, can take another pixel of the block out of the RGB
+    // range, which no pass can store back. Apple's own load, empty blend and store of the same bytes gives the bound.
+    size_t bound_moved = 0;
+    if (test.location && moved) {
+        for (unsigned p = 0; p < codec->planes; ++p) {
+            uniforms.plane = p;
+            uniforms.flags &= ~unsigned(PIANO_VIDEO_HOLD);
+            draw(codecs, @"video_codec_vs", @"video_encode_fs", image.planes[p], drawn, nil, &uniforms, sizeof uniforms);
+        }
+        planes(image, *codec, true);
+        draw(probes, @"fill_vs", @"fill_fs", image.native, companion, nil, seed, sizeof seed, true);
+        bound_moved = changes(surface_bytes(image, *codec));
     }
-    printf("reload %-14s moved %zu of %zu\n", name.c_str(), moved, again.size());
-    require(moved == 0, "a load and a store of " + name + " keep the picture");
+    printf("reload %-14s moved %zu of %zu, Apple's own %zu\n", name.c_str(), moved, again.size(), bound_moved);
+    require(moved <= bound_moved, "a load and a store of " + name + " keep the picture");
 }
 
 // The filter a shader samples with: Apple's texture unit against ordinary sampling of the decoded companion, at another
@@ -265,7 +289,7 @@ void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t 
     const auto codec = *tex::video_codec(*tex::metalKey(test.format));
     const std::string name = std::to_string(test.format) + " matrix " + std::to_string(test.matrix) + " " + fragment.UTF8String;
     Image image;
-    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix);
+    open(image, test.fourcc, MTLPixelFormat(test.format), test.matrix, test.location);
     IOSurfaceRef surface = CVPixelBufferGetIOSurface(image.pixels);
     IOSurfaceLock(surface, 0, nullptr);
     for (unsigned p = 0; p < codec.planes; ++p) {
@@ -288,7 +312,7 @@ void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t 
     IOSurfaceUnlock(surface, 0, nullptr);
     planes(image, codec, false);
     const auto matrix = test.matrix ? test.matrix : tex::video_matrix(tex::VideoStandard::bt601, tex::video_full_range(test.fourcc));
-    const auto uniforms = tex::video_uniforms(codec, matrix, W, H);
+    const auto uniforms = tex::video_uniforms(codec, matrix, tex::chroma_site(test.location ?: ""), W, H);
     const auto companion = image2d(codec.image, W, H);
     draw(codecs, @"video_codec_vs", @"video_decode_fs", companion, image.planes[0], image.planes[1], &uniforms, sizeof uniforms);
     const float size[4]{float(across), float(down), 0, 0};
@@ -310,7 +334,7 @@ void run_filter(const Case& test, NSString* fragment, uint32_t across, uint32_t 
 void run_plain(unsigned format)
 {
     const auto codec = *tex::video_codec(*tex::metalKey(format));
-    const auto uniforms = tex::video_uniforms(codec, 0, W, H);
+    const auto uniforms = tex::video_uniforms(codec, 0, {}, W, H);
     auto* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormat(format) width:W height:H mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     desc.storageMode = MTLStorageModeShared;
@@ -383,7 +407,7 @@ void run_pvrtc(unsigned format)
                                                                           width:size height:size mipmapped:NO];
         target.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
         auto companion = [device newTextureWithDescriptor:target];
-        const auto uniforms = tex::video_uniforms(codec, 0, size, size);
+        const auto uniforms = tex::video_uniforms(codec, 0, {}, size, size);
         draw(codecs, @"video_codec_vs", @"pvrtc_decode_fs", companion, blocks, nil, &uniforms, sizeof uniforms);
         auto sampled = [companion newTextureViewWithPixelFormat:MTLPixelFormat(tex::format_info(codec.sampled).metal)];
         auto count = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
@@ -540,6 +564,14 @@ int main(int argc, char** argv)
                                 try { run_filter({family.format, fourcc, matrix}, fragment, across, down); }
                                 catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
                             }
+                }
+            // Where a decoder says the chroma sits ("DV 4:2:0": a place the GPU does not know), in every subsampled layout.
+            for (const auto& [format, fourcc, matrix, encode, unnamed] : {Case{500, '420v', 7}, {500, '420f', 8}, {520, '420v', 7}, {502, '422v', 7},
+                     {501, 'yuvs', 7}, {562, '2vuy', 7}, {505, 'x420', 9}, {506, 'x422', 7}, {508, 'p420', 0, false}, {509, 'p422', 7, false}, {540, '420f', 0}})
+                for (const char* location : {"Left", "Center", "TopLeft", "Top", "BottomLeft", "Bottom", "DV 4:2:0"}) {
+                    if (getenv("FORMAT") && atoi(getenv("FORMAT")) != int(format)) continue;
+                    try { run({format, fourcc, matrix, encode, location}); }
+                    catch (const std::exception& e) { fprintf(stderr, "FAIL: %s\n", e.what()); failed = true; }
                 }
             for (const unsigned format : {501u, 562u, 504u}) {
                 if (getenv("FORMAT") && unsigned(atoi(getenv("FORMAT"))) != format) continue;

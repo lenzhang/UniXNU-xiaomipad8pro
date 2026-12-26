@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <string_view>
 
 namespace piano::a830::tex {
 
@@ -136,7 +137,23 @@ constexpr bool video_full_range(uint32_t code)
     return code == '420f' || code == '422f' || code == '444f' || code == 'yuvf' || lead == 0x7866 || lead == 0x7066;
 }
 
-inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix, uint32_t width, uint32_t height)
+// Where a chroma sample sits between the two pixels it covers on each subsampled axis.
+struct ChromaSite {
+    float x = .5f, y = .5f;
+};
+
+// The place an IOSurface names in IOSurfaceChromaLocationTopField; the bottom field's value does not count. Video decoders write
+// it ("Left" for H.264), and a surface without it, or with another value, has its chroma in the middle. Measured on an M5 Pro.
+constexpr ChromaSite chroma_site(std::string_view location)
+{
+    ChromaSite site;
+    if (location == "Left" || location == "TopLeft" || location == "BottomLeft") site.x = 0;
+    if (location == "Top" || location == "TopLeft") site.y = 0;
+    if (location == "Bottom" || location == "BottomLeft") site.y = 1;
+    return site;
+}
+
+inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix, ChromaSite site, uint32_t width, uint32_t height)
 {
     piano_video_codec out{};
     out.kind = codec.kind;
@@ -145,6 +162,8 @@ inline piano_video_codec video_uniforms(const VideoCodec& codec, unsigned matrix
     out.shift_y = codec.shift_y;
     out.width = width;
     out.height = height;
+    out.site_x = site.x;
+    out.site_y = site.y;
     float rows[3][4]{};
     bool converts = true;
     if (codec.rgb) {

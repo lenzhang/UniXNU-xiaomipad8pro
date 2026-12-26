@@ -16,7 +16,7 @@ enum piano_video_flag {
     PIANO_VIDEO_SRGB = 1,
     PIANO_VIDEO_REVERSED = 2,
     PIANO_VIDEO_TEN_IN_16 = 4, // samples in the high ten bits of sixteen
-    PIANO_VIDEO_HOLD = 8,      // decode: repeat the chroma sample, so that an encode returns it unchanged
+    PIANO_VIDEO_HOLD = 8,      // decode: repeat a chroma sample that sits between pixels, so that an encode returns it unchanged
     PIANO_VIDEO_ALPHA = 16,    // plane 1, or the PVRTC block, holds alpha
     PIANO_VIDEO_TWO_BITS = 32, // PVRTC: 8x4 texels per block instead of 4x4
 };
@@ -29,4 +29,5 @@ struct piano_video_codec {
     unsigned width, height;    // of the image, in pixels
     unsigned plane;            // the plane an encode writes
     unsigned slice;            // of a 3D source (volume_decode_fs, volume_encode_fs)
+    float site_x, site_y;      // where a chroma sample sits between the two pixels it covers on a subsampled axis: 0 to 1
 };

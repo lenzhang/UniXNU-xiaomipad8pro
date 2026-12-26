@@ -151,6 +151,21 @@ static void dm188(id<MTLDevice> device, char** argv)
         require(![device newTextureWithDescriptor:describe(500, 32, 33) iosurface:surface.ref plane:0], "dm188 rows outside the plane");
     }
 
+    // Where the surface says its chroma sits, taken when the texture is made: a decoder writes "Left" for H.264.
+    struct Place { NSString* name; float x, y; };
+    for (const auto& [name, x, y] : {Place{nil, .5f, .5f}, {@"Left", 0, .5f}, {@"TopLeft", 0, 0}, {@"Top", .5f, 0}, {@"BottomLeft", 0, 1},
+                                     {@"Bottom", .5f, 1}, {@"Center", .5f, .5f}, {@"DV 4:2:0", .5f, .5f}}) {
+        Surface surface('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
+        if (name) IOSurfaceSetValue(surface.ref, CFSTR("IOSurfaceChromaLocationTopField"), (__bridge CFStringRef)name);
+        auto texture = [device newTextureWithDescriptor:describe(500, 32, 32) iosurface:surface.ref plane:0];
+        IOSurfaceSetValue(surface.ref, CFSTR("IOSurfaceChromaLocationTopField"), CFSTR("Top"));
+        const auto ivar = texture ? class_getInstanceVariable(object_getClass(texture), "_chromaSite") : nullptr;
+        require(ivar, "dm188 chroma place");
+        std::array<float, 2> site;
+        std::memcpy(site.data(), static_cast<const char*>((__bridge void*)texture) + ivar_getOffset(ivar), sizeof site);
+        require(site == std::array{x, y}, "dm188 the surface's chroma place");
+    }
+
     // A 4:2:0 surface is decoded for every draw that samples it: Apple's device places the chroma and converts each texel
     // before the sampler filters, which the hardware's own two-plane fetch does not.
     Surface nv12('420v', 32, 32, {{32, 32, 1}, {16, 16, 2}});
