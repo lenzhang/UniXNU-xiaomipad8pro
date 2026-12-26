@@ -24,6 +24,7 @@ static struct {
     int fail_once;
     unsigned transfers;
     unsigned transfer_us;
+    unsigned reset_dead;   // slots whose reset line does not move
 } m;
 
 static void defaults(struct Amp *a)
@@ -71,6 +72,7 @@ static void sleep_us(void *ctx, uint32_t us) {(void)ctx; m.now_us += us;}
 static int reset(void *owner, unsigned slot, int release)
 {
     (void)owner;
+    if (m.reset_dead >> slot & 1u) return -1;
     event('R', (int)slot, 0, (uint16_t)release);
     if (!release || !m.amp[slot].released) {defaults(&m.amp[slot]); m.amp[slot].wedged = 0;}
     m.amp[slot].released = release;
@@ -208,9 +210,9 @@ static void live_transition(const uint8_t *fsm, unsigned bytes)
     CHECK(!t.phase && !t.result);
 }
 
-// A stop that arrives after any transfer of a start, and a transfer of the start that is not acknowledged at any place (fail): the
-// group ends down with the OTP locked, no register but the relock comes between the mutes and the power-downs, and it starts again.
-static void live_start_undone(const uint8_t *fsm, unsigned bytes, int fail)
+// A stop that arrives after any transfer of a start: the group ends down with the OTP locked, no register but the relock comes between
+// the mutes and the power-downs, and it starts again.
+static void live_start_undone(const uint8_t *fsm, unsigned bytes)
 {
     unsigned relocks = 0;
     for (unsigned at = 0; at < 48; ++at) {
@@ -219,14 +221,7 @@ static void live_start_undone(const uint8_t *fsm, unsigned bytes, int fail)
         live_group(&g, fsm, bytes);
         audio_amps_begin_start(&g, &t, 231, 231, m.now_us + AUDIO_AMPS_BCLK_SETTLE_US);
         for (unsigned k = 0; k < at; ++k) step_once(&g, &t);
-        if (fail) {
-            m.fail_once = 1;
-            m.fail_after = 0;
-            step_once(&g, &t);
-            CHECK(t.result == AudioAmpsErrStart && !t.phase && m.fail_after == -1);
-        }
-        const unsigned touched = at + (fail ? 1u : 0u);
-        const unsigned amps = touched >= 40 ? 4 : (touched + 9) / 10;
+        const unsigned amps = at >= 40 ? 4 : (at + 9) / 10;
         unsigned open = 0;
         for (unsigned i = 0; i < AUDIO_AMPS; ++i) open += g.amp[i].otp_open;
         CHECK(open <= 1);
@@ -242,45 +237,163 @@ static void live_start_undone(const uint8_t *fsm, unsigned bytes, int fail)
         CHECK(drive_transition(&g, &t) == 48 && !t.result && g.started == 0xf);
         for (unsigned i = 0; i < AUDIO_AMPS; ++i) CHECK(m.amp[i].reg[FS19XX_REG_OTPACC] == 0);
     }
-    CHECK(relocks == 4 * (fail ? 5 : 4));   // the unlock itself may have landed although it was not acknowledged
+    CHECK(relocks == 4 * 4);
 }
 
-// Any transfer of a stop, a mute or an unmute not acknowledged. The stop ends in reset; the others are followed by a stop.
-static void live_down_failures(const uint8_t *fsm, unsigned bytes)
+// Every transfer of a start, a stop, a mute and an unmute not acknowledged `times` times in a row, then answered: sent again after 5 ms
+// each time, nothing lost, and the chips see the same writes in the same order as without the misses (pad2 2026-12-26: one write of a
+// live start missed once took the speaker for the boot).
+static void live_misses(const uint8_t *fsm, unsigned bytes, unsigned times)
 {
-    for (unsigned at = 0; at < 13 + 8; ++at) {
+    static struct Event good[256];
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        static const unsigned transfers[] = {48, 4, 4, 12};
+        unsigned expected = 0;
+        for (unsigned at = 0; at <= transfers[kind]; ++at) {   // the last pass (moved first below) misses nothing: the good sequence
+            const unsigned miss = at ? at - 1 : transfers[kind];
+            AudioAmps g;
+            AudioAmpsTransition t;
+            live_group(&g, fsm, bytes);
+            audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+            if (kind) {drive_transition(&g, &t); CHECK(!t.result);}
+            if (kind == 1) audio_amps_begin_unmute(&g, &t);
+            if (kind == 2) audio_amps_begin_mute(&g, &t);
+            if (kind == 3) audio_amps_begin_stop(&g, &t);
+            const unsigned first = m.events;
+            for (unsigned k = 0; k < miss; ++k) step_once(&g, &t);
+            if (miss < transfers[kind]) {
+                const unsigned slot = t.slot;
+                for (unsigned k = 0; k < times; ++k) {
+                    m.fail_once = 1;
+                    m.fail_after = 0;
+                    const uint64_t before = m.now_us;
+                    step_once(&g, &t);
+                    CHECK(t.phase && t.slot == slot && t.tries == k + 1 && (k == 0 || m.now_us - before >= 5000));
+                }
+                drive_transition(&g, &t);
+                CHECK(t.transfers == transfers[kind] + times && audio_amps_retries(&g) == times);
+            }
+            CHECK(!t.phase && !t.result && !t.bad && !g.losses && g.configured == 0xf && g.started == (kind == 3 ? 0u : 0xfu));
+            if (!at) {
+                expected = m.events - first;
+                memcpy(good, m.ev + first, expected * sizeof *good);
+            }
+            CHECK(m.events - first == expected);
+            for (unsigned i = 0; i < expected; ++i)
+                CHECK(m.ev[first + i].slot == good[i].slot && m.ev[first + i].reg == good[i].reg && m.ev[first + i].value == good[i].value);
+        }
+    }
+}
+
+// An amplifier that goes silent at any transfer of a start, a mute, an unmute or a stop: its tries spent, it alone is in reset; the
+// others are taken down in order; the next start plays on them; it comes back by its reset line once it answers.
+static void live_losses(const uint8_t *fsm, unsigned bytes)
+{
+    for (unsigned at = 0; at < 48 + 4 + 4 + 12; ++at) {
         AudioAmps g;
         AudioAmpsTransition t;
         live_group(&g, fsm, bytes);
+        const unsigned kind = at < 48 ? 0 : at < 52 ? 1 : at < 56 ? 2 : 3;
+        const unsigned skip = kind == 0 ? at : kind == 1 ? at - 48 : kind == 2 ? at - 52 : at - 56;
         audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
-        if (at == 12) for (unsigned k = 0; k < 4; ++k) step_once(&g, &t);   // the relock of a cancelled start
-        else drive_transition(&g, &t);
-        const unsigned first = m.events, mutes = at >= 13;
-        if (!mutes) audio_amps_begin_stop(&g, &t);
-        else if (at < 17) audio_amps_begin_unmute(&g, &t);
-        else audio_amps_begin_mute(&g, &t);
-        const unsigned skip = at == 12 ? 1 : mutes ? (at - 13) % 4 : at;
+        if (kind) drive_transition(&g, &t);
+        if (kind == 1) audio_amps_begin_unmute(&g, &t);
+        if (kind == 2) audio_amps_begin_mute(&g, &t);
+        if (kind == 3) audio_amps_begin_stop(&g, &t);
         for (unsigned k = 0; k < skip; ++k) step_once(&g, &t);
-        const unsigned slot = t.slot;
-        m.fail_once = 1;
-        m.fail_after = 0;
-        step_once(&g, &t);
-        CHECK(m.fail_after == -1);
-        if (mutes) {
-            CHECK(!t.phase && t.result == AudioAmpsErrBus && g.started == 0xf && g.released);
-            audio_amps_begin_stop(&g, &t);
-            drive_transition(&g, &t);
-            CHECK(!t.result && g.released);
-        } else {
-            if (at < 4) CHECK(!t.phase);   // a mute that is not acknowledged: reset at once
-            drive_transition(&g, &t);
-            CHECK(t.result == AudioAmpsErrBus && !g.released && !g.present && g.off_errors == 1);
-            if (at < 8)   // SYSCTRL never cleared on a chip that did not acknowledge its mute or its power-down
-                for (unsigned i = first; i < m.events; ++i)
-                    CHECK(m.ev[i].kind == 'R' || m.ev[i].slot != slot || m.ev[i].reg != FS19XX_REG_SYSCTRL);
-        }
+        const unsigned slot = t.slot, bit = 1u << slot;
+        m.amp[slot].present = 0;
+        const unsigned lost = m.events;
+        drive_transition(&g, &t);
+        CHECK(t.result == (kind ? AudioAmpsErrBus : AudioAmpsErrStart) && t.bad == bit && g.losses == 1 && audio_amps_retries(&g) == 3);
+        CHECK(g.configured == (0xfu & ~bit) && !(g.started & bit) && !m.amp[slot].released && g.lost_slot == (int)slot);
+        audio_amps_begin_stop(&g, &t);
+        drive_transition(&g, &t);
+        CHECK(!t.result && !g.started && !g.reset_errors);
         check_down(&g);
+        for (unsigned i = lost; i < m.events; ++i) CHECK(m.ev[i].kind == 'R' ? m.ev[i].slot == slot && !m.ev[i].value : m.ev[i].slot != slot);
+        // the next start: the three that answer, the lost one untouched and still in reset
+        audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+        CHECK(drive_transition(&g, &t) == 36 && !t.result && g.started == (0xfu & ~bit) && !m.amp[slot].released);
+        audio_amps_begin_unmute(&g, &t);
+        CHECK(drive_transition(&g, &t) == 3 && !t.result);
+        AudioAmpsPoll poll = {0};
+        unsigned reads = 0;
+        int r;
+        while (!(r = audio_amps_poll(&g, &poll))) ++reads;
+        CHECK(r == 1 && reads == 17 && audio_amps_check(&g, 0) == 0);
+        audio_amps_begin_stop(&g, &t);
+        CHECK(drive_transition(&g, &t) == 9 && !t.result);
+        // back
+        g.now_ms = 10;
+        CHECK(audio_amps_recover_due(&g, 0) == (int)slot && audio_amps_recover(&g, slot) == 0 && !m.amp[slot].released);
+        CHECK(audio_amps_recover_due(&g, 0) == -1 && audio_amps_recover_wait(&g) == 2000 && m.notes == 0);
+        m.amp[slot].present = 1;
+        g.now_ms += 2000;
+        CHECK(audio_amps_recover_due(&g, 0) == (int)slot && audio_amps_recover(&g, slot) == 1 && g.configured == 0xf);
+        CHECK(g.attempts == 2 && g.recoveries == 1 && audio_amps_recover_due(&g, 1) == -1 && audio_amps_recover_wait(&g) == UINT32_MAX);
+        check_down(&g);
+        audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+        CHECK(drive_transition(&g, &t) == 48 && !t.result && g.started == 0xf);
     }
+}
+
+// The tries of a dead amplifier over an hour, an electrical fault (never tried), and a reset line that fails.
+static void recovery_schedule(const uint8_t *fsm, unsigned bytes)
+{
+    AudioAmps g;
+    live_group(&g, fsm, bytes);
+    m.transfer_us = 0;
+    m.amp[1].present = 0;
+    CHECK(!audio_amps_lose(&g, 1, 0) && g.configured == 0xd);
+    unsigned tries = 0;
+    uint32_t last = 0, gap = 0;
+    for (g.now_ms = 0; g.now_ms < 3600000u; g.now_ms += 100) {
+        const int slot = audio_amps_recover_due(&g, 0);
+        if (slot < 0) continue;
+        CHECK(slot == 1 && audio_amps_recover(&g, 1) == 0);
+        if (tries) {CHECK(g.now_ms - last >= gap); gap = g.now_ms - last;}
+        last = g.now_ms;
+        ++tries;
+        CHECK(audio_amps_recover_due(&g, 1) == -1);   // a speaker start right after a try does not wait for another
+    }
+    CHECK(tries >= 55 && tries <= 65 && gap == 64000 && m.notes == 0 && g.attempts == tries && !g.recoveries);
+    g.now_ms = last + 2000;
+    CHECK(audio_amps_recover_due(&g, 0) == -1 && audio_amps_recover_due(&g, 1) == 1);   // a start does not wait for the slow timer
+    m.amp[1].present = 1;
+    CHECK(audio_amps_recover(&g, 1) == 1);
+    g.now_ms += 1000;
+    CHECK(!audio_amps_lose(&g, 1, 0) && audio_amps_recover_due(&g, 0) == -1);   // lost again at once: the wait goes on
+    g.now_ms += 64000;
+    CHECK(audio_amps_recover_due(&g, 0) == 1 && audio_amps_recover(&g, 1) == 1);
+    g.now_ms += AUDIO_AMPS_STEADY_MS;
+    CHECK(!audio_amps_lose(&g, 1, 0) && audio_amps_recover_due(&g, 0) == 1);    // steady for two minutes: at once again
+    CHECK(audio_amps_recover(&g, 1) == 1);
+
+    CHECK(!audio_amps_lose(&g, 3, 1) && g.fault == 0x8 && g.configured == 0x7 && !m.amp[3].released);
+    const unsigned events = m.events;
+    g.now_ms += 3600000u;
+    CHECK(audio_amps_recover_due(&g, 1) == -1 && audio_amps_recover_wait(&g) == UINT32_MAX && !audio_amps_recover(&g, 3) && m.events == events);
+    char line[400];
+    g.boot = 0xf;
+    audio_amps_text(&g, line, sizeof line);
+    CHECK(strstr(line, "usable 0x7 lost 0x0 fault 0x8 boot tl:ok tr:ok bl:ok br:ok retries 0 losses 4 recoveries 3/"));
+    CHECK(strstr(line, " last-loss Bottom Right at-ms ") && strstr(line, " reset-errors 0"));
+    char tiny[8];
+    audio_amps_text(&g, tiny, sizeof tiny);
+    CHECK(!strcmp(tiny, "usable "));
+
+    // the reset line of the amplifier that went silent fails too: every line is told, the stop says so, nothing is tried again
+    AudioAmpsTransition t;
+    live_group(&g, fsm, bytes);
+    audio_amps_begin_start(&g, &t, 231, 231, m.now_us);
+    drive_transition(&g, &t);
+    m.amp[2].present = 0;
+    m.reset_dead = 1 << 2;
+    audio_amps_begin_stop(&g, &t);
+    drive_transition(&g, &t);
+    CHECK(t.result == AudioAmpsErrBus && g.reset_errors && audio_amps_recover_due(&g, 1) == -1);
+    for (int i = 0; i < 4; ++i) CHECK(m.amp[i].released == (i == 2));
 }
 
 int main(void)
@@ -302,14 +415,14 @@ int main(void)
     const unsigned before = m.events;
     CHECK(audio_amps_start(&g, 160) == AudioAmpsErrState && m.events == before);
 
-    // all four or none: one silent, one foreign
+    // each stands alone: one silent, one foreign; the other two are configured, those two held in reset
     model();
     m.amp[1].present = 0;
     m.amp[3].devid = 0x1700;
     audio_amps_init(&g, &io);
     CHECK(audio_amps_probe(&g) == 0x5 && g.probe[1] == Fs19xxErrTimeout && g.probe[3] == Fs19xxErrId);
-    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsErrMissing && !g.present && !g.released);
-    for (int i = 0; i < 4; ++i) CHECK(!m.amp[i].released);   // held in reset again
+    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsErrMissing && g.present == 0x5 && g.configured == 0x5 && g.losses == 2);
+    for (int i = 0; i < 4; ++i) CHECK(m.amp[i].released == !(i & 1));
 
     // the preset refused: not the stock file without "any"; nothing configured, all held
     model();
@@ -326,13 +439,15 @@ int main(void)
     memcpy(three, fsm, sizeof three);
     three[28 + 4 * 0 + 2] = 7;   // the first descriptor (0x34's block) of another kind
     sfsm_put16(three + 24, fsm_crc16(three + 26, fsm_bytes - 26));
-    CHECK(audio_amps_configure(&g, three, fsm_bytes, 1) == AudioAmpsErrBlock && g.find[2] == FsmNoBlock);
-    // a bus error while configuring the third: all four shut down and held
+    CHECK(audio_amps_configure(&g, three, fsm_bytes, 1) == AudioAmpsErrBlock && g.find[2] == FsmNoBlock && g.configured == 0xb);
+    CHECK(!m.amp[2].released);
+    // the bus gone while configuring: what is not configured is held
     model();
     audio_amps_init(&g, &io);
     audio_amps_probe(&g);
     m.fail_after = 40;
-    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsErrConfigure && !g.configured && !g.released);
+    CHECK(audio_amps_configure(&g, fsm, fsm_bytes, 1) == AudioAmpsErrConfigure && g.configured != 0xf);
+    for (int i = 0; i < 4; ++i) CHECK(m.amp[i].released == (int)(g.configured >> i & 1u));
 
     // the happy path: configured, all down, started muted at a gain capped to 160, unmuted, checked, off (mutes first), held
     model();
@@ -347,12 +462,13 @@ int main(void)
         CHECK(!(m.amp[i].reg[FS19XX_REG_PWRCTRL] & 1));
     }
     CHECK(audio_amps_read(&g) == 0 && !audio_amps_all_down(&g));
-    CHECK(audio_amps_check(&g) == 0xf);   // muted, the DACs do not run: not "playing" (the session checks only after the unmute)
+    CHECK(audio_amps_check(&g, 0) == 0xf);   // muted, the DACs do not run: not "playing" (the session checks only after the unmute)
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk);
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_UNMUTE);
-    CHECK(audio_amps_read(&g) == 0 && g.have_first && audio_amps_check(&g) == 0);
+    CHECK(audio_amps_read(&g) == 0 && !g.have_first && audio_amps_check(&g, 0) == 0 && g.have_first);
     m.amp[1].reg[FS19XX_REG_STATUS] |= 0x0100;   // OTWDS on the top right one
-    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0x2);
+    unsigned electrical = 0;
+    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g, &electrical) == 0x2 && electrical == 0x2);
     const unsigned at = m.events;
     CHECK(audio_amps_off(&g) == 0 && !g.started);
     for (unsigned i = 0; i < 4; ++i) CHECK(m.ev[at + i].kind == 'W' && m.ev[at + i].reg == FS19XX_REG_DACCTRL && m.ev[at + i].value == FS19XX_DACCTRL_MUTE);
@@ -382,19 +498,19 @@ int main(void)
     for (int i = 0; i < 4; ++i) CHECK(m.amp[i].reg[FS19XX_REG_VOLCTRL] >> 8 == FS19XX_GAIN_HARD_LIMIT && m.amp[i].reg[FS19XX_REG_DACCTRL] == FS19XX_DACCTRL_MUTE);
     CHECK(audio_amps_unmute(&g) == AudioAmpsOk);
     for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_try_gain_slot(&g, s, 192, 231) == AudioAmpsOk);
-    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);
+    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g, 0) == 0);
     for (unsigned s = 0; s < 4; ++s) {
         CHECK(g.amp[s].gain == 192 && g.status[s].volctrl == 0xc0c0);
         const unsigned writes = m.events;
         CHECK(audio_amps_try_gain_slot(&g, s, UINT32_MAX, 231) == AudioAmpsOk);   // the caller's cap (passthrough): 231
         CHECK(m.events == writes + 1 && g.amp[s].gain == 231 && m.amp[s].reg[FS19XX_REG_VOLCTRL] == 0xe7c0);
     }
-    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);   // active 231 is healthy
+    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g, 0) == 0);   // active 231 is healthy
     for (unsigned s = 0; s < 4; ++s) {   // no cap from the caller: the core's hard limit 243 (protected), healthy too
         CHECK(audio_amps_try_gain_slot(&g, s, UINT32_MAX, UINT32_MAX) == AudioAmpsOk);
         CHECK(g.amp[s].gain == 243 && m.amp[s].reg[FS19XX_REG_VOLCTRL] == 0xf3c0);
     }
-    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g) == 0);
+    CHECK(audio_amps_read(&g) == 0 && audio_amps_check(&g, 0) == 0);
     for (unsigned s = 0; s < 4; ++s) CHECK(audio_amps_try_gain_slot(&g, s, 231, 231) == AudioAmpsOk);
     CHECK(audio_amps_try_gain_slot(&g, 4, 231, 231) == AudioAmpsErrState);
     m.transfer_us = 0;
@@ -471,12 +587,14 @@ int main(void)
     audio_amps_begin_start(&g, &t, 160, 160, m.now_us);
     CHECK(t.phase == AudioAmpsStart);
     audio_amps_step(&g, &t, clock_us, 0);
-    CHECK(t.result == AudioAmpsErrStart && t.phase == AudioAmpsIdle && g.amp[0].state == Fs19xxFailed && m.events == quiet);
+    CHECK(t.result == AudioAmpsErrStart && t.phase == AudioAmpsIdle && m.events == quiet + 1);
+    CHECK(m.ev[quiet].kind == 'R' && m.ev[quiet].slot == 0 && !m.ev[quiet].value && g.configured == 0xe);   // lost: held in reset
     CHECK(m.long_notes == 0);
     live_transition(fsm, fsm_bytes);
-    live_start_undone(fsm, fsm_bytes, 0);
-    live_start_undone(fsm, fsm_bytes, 1);
-    live_down_failures(fsm, fsm_bytes);
+    live_start_undone(fsm, fsm_bytes);
+    for (unsigned times = 1; times <= AUDIO_AMPS_RETRIES; ++times) live_misses(fsm, fsm_bytes, times);
+    live_losses(fsm, fsm_bytes);
+    recovery_schedule(fsm, fsm_bytes);
     printf("PASS amps: %u checks\n", checks);
     return 0;
 }

@@ -413,24 +413,30 @@ static void testStartStop(void)
     // status: all four running and equal; then one differs, one stops, a read fails
     Fs19xxStatus st[4], first[4];
     for (int i = 0; i < 4; ++i) CHECK(fs19xx_read_status(&amps[i], &first[i]) == 0 && fs19xx_status_running(&first[i]));
-    CHECK(fs19xx_group_check(first, 0, 4) == 0);
+    CHECK(fs19xx_group_check(first, 0, 0xf, 0) == 0);
     for (int i = 0; i < 4; ++i) fs19xx_read_status(&amps[i], &st[i]);
-    CHECK(fs19xx_group_check(st, first, 4) == 0);
+    CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0);
     st[2].status ^= 0x0004;   // OTPDS changed on bottom left
-    CHECK(fs19xx_group_check(st, first, 4) == 0x4);
+    unsigned electrical = 0;
+    CHECK(fs19xx_group_check(st, first, 0xf, &electrical) == 0x4 && electrical == 0x4);
+    CHECK(fs19xx_group_check(st, first, 0xb, &electrical) == 0 && !electrical);   // only the slots asked for
     st[2].status ^= 0x0004;
+    st[0].status ^= 0x0002;   // the PLL's flag on the first slot: that one alone is flagged, and it is no electrical fault
+    CHECK(fs19xx_group_check(st, 0, 0xf, &electrical) == 0x1 && !electrical);
+    CHECK(fs19xx_group_check(st, first, 0xf, &electrical) == 0x1 && !electrical);
+    st[0].status ^= 0x0002;
     st[3].digstat = 0;        // bottom right's DAC stopped
-    CHECK(fs19xx_group_check(st, first, 4) == 0x8);
+    CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0x8);
     st[3].digstat = FS19XX_DIGSTAT_DACRUN;
     st[1].ok = 0;
-    CHECK(fs19xx_group_check(st, first, 4) == 0x2);
+    CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0x2);
     st[1].ok = 1;
     first[0].status = 0x0040;  // top left's own first reading differs from now
-    CHECK(fs19xx_group_check(st, first, 4) == 0x1);
+    CHECK(fs19xx_group_check(st, first, 0xf, 0) == 0x1);
     st[0].volctrl = 0xf4c0;    // a gain above the hard limit 243 read back
-    CHECK(fs19xx_group_check(st, 0, 4) & 0x1);
+    CHECK(fs19xx_group_check(st, 0, 0xf, 0) & 0x1);
     st[0].volctrl = 0xf3c0;    // 243 itself is healthy (the protected cap; AudioLive allows it only under protection)
-    CHECK(!(fs19xx_group_check(st, 0, 4) & 0x1));
+    CHECK(!(fs19xx_group_check(st, 0, 0xf, 0) & 0x1));
 
     // shut down: mute, power down, 35 ms, blocks off; then the status says down
     const uint64_t slept = m.slept_us;
@@ -891,13 +897,13 @@ static void testRecovery(void)
     CHECK(fs19xx_read_status(a, &st) == Fs19xxOk && moved(a, b, 7, 0, 1, 10000) && m.notes_n == 0);
 
     // the line is driven and the chip answers the probe, but its reset never completes (the power-down write after each request is
-    // not acknowledged): five tries (75 ms), the shut-down, Failed with the reset's own error
+    // not acknowledged): five tries (75 ms), the shut-down (its power-down write tried four times), Failed with the reset's own error
     one_amp();
     CHECK(fs19xx_configure(a, &preset) == Fs19xxOk);
     b = counters(a);
     m.amp[0].wedged = 1; m.fail_reg = FS19XX_REG_PWRCTRL;
     CHECK(fs19xx_read_status(a, &st) == Fs19xxErrBus && !st.ok && a->state == Fs19xxFailed && a->last_error == Fs19xxErrTimeout);
-    CHECK(moved(a, b, 31, 13, 35, 180000 + LINE_US + 75000 + FS19XX_STOP_WAIT_US) && line_toggled());
+    CHECK(moved(a, b, 31, 16, 38, 210000 + LINE_US + 75000 + FS19XX_STOP_WAIT_US) && line_toggled());
     CHECK(left_down() && nothing_to_start(a));
     m.fail_reg = -1;
     CHECK(m.violations == 0);
