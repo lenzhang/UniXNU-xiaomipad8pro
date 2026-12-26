@@ -6,7 +6,8 @@
 thread_call_t gStallCall;
 Monitor gStallMonitor;      // the watch's own readings and critical hold: the thread's are in use while it stands
 Policy gStallPolicy;
-uint32_t gStallBusy, gStallActs, gStallLogged, gStallCritical, gStallPace;
+stall::Look gStallLooking;
+uint32_t gStallActs, gStallLogged, gStallCritical, gStallPace;
 int32_t gStallDeci;
 stall::Stages gStallStages;
 stall::Record gStallRecord;
@@ -51,7 +52,8 @@ bool stallHold(SchedDomain &ds, unsigned cap, uint64_t stamp)
 }
 
 // The protections, on the watch's own reading. The sensors' status words are plain loads that need no lock and no answer from
-// anyone; the threshold interrupt's handler reads the same registers in interrupt context. As in the thread's own pass a cpu zone
+// anyone; the threshold interrupt's handler reads the same registers in interrupt context. Not while the thread stands in them itself
+// (stall::sensorsFree). As in the thread's own pass a cpu zone
 // at the cut, or without a reading, takes the slowest levels; the halt needs its second over 125 C.
 enum class Heat { none, near, cut };
 Heat stallProtect(uint64_t stamp)
@@ -75,15 +77,19 @@ Heat stallProtect(uint64_t stamp)
 
 [[clang::noinline]] void stallLook(uint64_t stamp)
 {
-  if (!gStall.claim(stamp) || __atomic_exchange_n(&gStallBusy, 1u, __ATOMIC_ACQUIRE)) return;
+  if (!gStall.claim(stamp) || !gStallLooking.begin(stamp, gStall.ticks(stall::kLookMs))) return;
   const auto due = gStall.due();
   bool act = true;
   if (due.pace == stall::Pace::load || due.pace == stall::Pace::hot) {
     bool done = true;
     const bool over = stamp > due.at;
-    // Over the limit the clock comes first, whatever the sensors say; before it they decide.
+    const uint64_t since = gStallStages.since();
+    const bool inSensors = !stall::sensorsFree(gStallStages.now()), blind = inSensors || gStallLooking.blind();
+    // Over the limit the clock comes first, whatever the sensors say. Before it they decide; a thread that has stood in them for
+    // kPeekMs decides as well (a reading of them all takes well under one).
+    const bool stuck = inSensors && stamp > since && stamp - since > gStall.ticks(stall::kPeekMs);
     if (over) for (auto &ds : gScheduler->domains) done &= stallHold(ds, ds.safe, stamp);
-    const Heat heat = stallProtect(stamp);
+    const Heat heat = !blind ? stallProtect(stamp) : stuck && !over ? Heat::near : Heat::none;
     act = over || heat != Heat::none;
     if (act) {
       if (!over || heat == Heat::cut)
@@ -95,7 +101,7 @@ Heat stallProtect(uint64_t stamp)
   } else {
     gStall.lookAgain(stamp, stall::kAgainMs);   // at rest: a wake-up
   }
-  __atomic_store_n(&gStallBusy, 0u, __ATOMIC_RELEASE);
+  gStallLooking.end();
   if (!act) return;
   irq::hookKick();
   if (gStallCall) thread_call_enter(gStallCall);
@@ -129,37 +135,4 @@ void stallCall(thread_call_param_t, thread_call_param_t)
     note("[%us] CRITICAL while the thermal thread stands: HALTING the system", upS());
     haltSystem();
   }
-}
-
-// machdep.piano_thermal_gap: one line of totals, then the last gaps over their limit, the newest first.
-struct sysctl_oid gStallOid;
-int sysctlStall(struct sysctl_oid *, void *, int, struct sysctl_req *req)
-{
-  if (req->newptr) return EPERM;
-  constexpr size_t size = 1600;
-  if (!req->oldptr) return SYSCTL_OUT(req, nullptr, size);
-  constexpr size_t room = size + sizeof(stall::Record::Copy);
-  auto *copy = static_cast<stall::Record::Copy *>(IOMallocData(room));
-  if (!copy) return ENOMEM;
-  char *text = reinterpret_cast<char *>(copy + 1);
-  if (!gStallRecord.copy(*copy)) {
-    IOFreeData(copy, room);
-    return EAGAIN;
-  }
-  // the pass in progress, when it is late already
-  const auto due = gStall.due();
-  const uint64_t now = mach_absolute_time();
-  uint64_t lateNs = 0;
-  if (due.at && now > due.at) absolutetime_to_nanoseconds(now - due.from, &lateNs);
-  int at = snprintf(text, size, "limit_ms=%u hot_limit_ms=%u rest_limit_ms=%u longest_ms=%u longest_rest_ms=%u over=%u acted=%u late_now_ms=%llu",
-                    stall::kLimitMs[2], stall::kLimitMs[3], stall::kLimitMs[1], copy->longestLoadMs, copy->longestRestMs, copy->over,
-                    __atomic_load_n(&gStallActs, __ATOMIC_RELAXED), (unsigned long long)(lateNs / 1000000ull));
-  for (unsigned i = 0; i < copy->kept; ++i) {
-    const auto &g = copy->gaps[i];
-    at = catf(text, size, at, "\nup_ms=%llu len_ms=%u limit_ms=%u pace=%s stage=%s own_us=%u cpu=%u>%u watch=%u", (unsigned long long)g.upMs,
-              g.ms, g.limitMs, stall::paceName(g.pace), stall::stageName(g.stage), g.ownUs, g.from, g.to, unsigned(g.acted));
-  }
-  const int status = SYSCTL_OUT(req, text, strlen(text) + 1);
-  IOFreeData(copy, room);
-  return status;
 }

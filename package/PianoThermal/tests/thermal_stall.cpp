@@ -73,7 +73,7 @@ struct World {
   int band = 0;
   // the stall
   int places = -1, stopAt = -1;
-  bool stalled = false;
+  bool stalled = false, sensorsFree = true;            // the thread does not stand in the sensors' registers
   End end = End::late;
   uint64_t stallNs = 3 * kSec, stoppedAt = 0, backAt = 0, calledAt = 0;
   std::string where;
@@ -290,6 +290,9 @@ struct World {
     stopAt = -1;
     stalled = true;
     where = what;
+#ifdef STALL_WATCH
+    sensorsFree = stall::sensorsFree(gStallStages.now());
+#endif
     stoppedAt = now;
     calledAt = 0;
     const uint64_t to = now + stallNs;
@@ -320,6 +323,7 @@ uint64_t hostActive(unsigned cpu) { return w.active[cpu]; }
 void hostTouch(const char *what, uint64_t ns)
 {
   if (!std::strcmp(what, "sensor")) w.readAt = w.now;
+  if (!std::strcmp(what, "sensor") && w.stalled && !w.sensorsFree) w.fail("a second core reads the registers the thread stands in");
   if (w.ctx == Ctx::callback && std::strcmp(what, "sensor") && std::strcmp(what, "clock") && std::strcmp(what, "spin lock") && std::strcmp(what, "register"))
     w.fail(std::string("a callback uses ") + what);
   if (w.ctx != Ctx::thread) return;
@@ -510,12 +514,16 @@ void child(const Scene &s, int place, Result *r)
   const double act = s.limitMs + 10 + 8 + 2;           // the limit, the next quantum, the CPUCP's own time, the model's steps
   if (w.peak >= kCut && !s.mayPass) std::snprintf(text, sizeof text, "the die reached %.1f C", w.peak), w.fail(text);
   if (r->high > act) std::snprintf(text, sizeof text, "the clock stood above the safe level for %.0f ms", r->high), w.fail(text);
-  if (r->blind > act) std::snprintf(text, sizeof text, "nobody read the sensors for %.0f ms", r->blind), w.fail(text);
+  if (r->blind > act && w.sensorsFree) std::snprintf(text, sizeof text, "nobody read the sensors for %.0f ms", r->blind), w.fail(text);
   if (w.staleNs > 10 * kMs) std::snprintf(text, sizeof text, "back, and fast for %.0f ms before a reading", double(w.staleNs) / 1e6), w.fail(text);
   if (s.check) s.check();
   // The thread has the clock again: one level, known to all, and the way up is open.
   if (w.halted) return;
   loop(w.now + 1500 * kMs);
+  if (w.board > 100) {                                 // still over the critical point: the halt is the thread's now
+    if (!w.halted) w.fail("back, and no halt over 125 C");
+    return;
+  }
   w.setLoad(Load::none);
   loop(w.now + 1500 * kMs);
   w.setLoad(Load::eight);
@@ -662,6 +670,7 @@ const std::vector<Scene> &scenes()
       {.name = "the 115 C cut and the 125 C halt while the thread is away", .load = Load::eight, .when = atTrip, .stallNs = 4 * kSec,
        .atStop = [] { w.board = 126; },
        .check = [] {
+         if (!w.sensorsFree) return;                   // the safe level is what is left there
          if (w.level[0] || w.level[1]) w.fail("over 115 C the clusters are not at their slowest level");
          if (!w.halted) w.fail("no halt over 125 C");
          if (!w.parked) w.fail("the GPU was not parked");
@@ -669,7 +678,7 @@ const std::vector<Scene> &scenes()
        .mayPass = true, .limitMs = 75},
       {.name = "no sensor gives a reading while the thread is away", .load = Load::eight, .when = atTrip,
        .atStop = [] { w.unreadable = true; },
-       .check = [] { if (w.level[0] || w.level[1]) w.fail("without a reading the clusters are not at their slowest level"); w.unreadable = false; },
+       .check = [] { if (w.sensorsFree && (w.level[0] || w.level[1])) w.fail("without a reading the clusters are not at their slowest level"); w.unreadable = false; },
        .limitMs = 75},
     };
     // the onset in steps of 20 ms: from the cold die through the trip

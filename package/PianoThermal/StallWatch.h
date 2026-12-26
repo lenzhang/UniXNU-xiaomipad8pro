@@ -35,13 +35,38 @@ constexpr uint32_t kSafeKhz[2] = {1785600, 1689600};
 constexpr const char *paceName(Pace p) { return p == Pace::hot ? "hot" : p == Pace::load ? "load" : p == Pace::rest ? "rest" : "-"; }
 
 // Where the thread is in its pass.
-enum class Stage : uint8_t { wait, top, sweep, pause, inputs, plan, request, mailbox, readback, resume, after, settle };
+enum class Stage : uint8_t { wait, top, sweep, pause, inputs, plan, request, mailbox, readback, resume, after, windows, settle };
 constexpr const char *stageName(Stage s)
 {
   constexpr const char *const names[] = {"wait", "top", "sweep", "pause", "inputs", "plan", "request", "mailbox", "readback", "resume",
-                                         "after", "settle"};
+                                         "after", "windows", "settle"};
   return unsigned(s) < sizeof names / sizeof names[0] ? names[unsigned(s)] : "?";
 }
+
+// The stages in which the thread itself uses the TSENS registers. What makes it stand is not known yet; one candidate is a register
+// access that does not return. Then a second core must not follow it there: the watch takes the clusters without a reading.
+constexpr bool sensorsFree(Stage s) { return s != Stage::sweep && s != Stage::windows; }
+
+// One look at a time, and none that waits for a look which itself does not return: that one was in the sensors (the clusters are
+// written first), so from then on the watch reads none.
+class Look {
+ public:
+  bool begin(uint64_t stamp, uint64_t patience)
+  {
+    uint64_t was = __atomic_load_n(&since_, __ATOMIC_ACQUIRE);
+    if (was && stamp < was + patience) return false;
+    if (!__atomic_compare_exchange_n(&since_, &was, stamp | 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return false;
+    if (was) __atomic_store_n(&blind_, 1u, __ATOMIC_RELEASE);
+    return true;
+  }
+  void end() { __atomic_store_n(&since_, 0ull, __ATOMIC_RELEASE); }
+  bool blind() const { return __atomic_load_n(&blind_, __ATOMIC_ACQUIRE) != 0; }
+
+ private:
+  uint64_t since_ = 0;
+  uint32_t blind_ = 0;
+};
+constexpr uint32_t kLookMs = 10;
 
 // The time from which a callback looks (the limit; in the hot pace kPeekMs), with the pace in its two low bits; 0: nothing to watch. The thread puts it at
 // the end of a pass; a load event or a threshold interrupt may bring it forward; a callback that finds it past looks. The clock's
@@ -62,7 +87,7 @@ class Watch {
       look1_[i] = Pace(i) == Pace::hot ? ms * kPeekMs : limit_[i];
     }
   }
-  uint64_t limit(Pace p) const { return limit_[unsigned(p)]; }
+  uint64_t ticks(uint32_t ms) const { return ms_ * ms; }
 
   // The thread: the pass has ended (Pace::none: it parks). What it was due by.
   Due settle(uint64_t now, Pace pace)
@@ -125,16 +150,17 @@ class Stages {
     __atomic_store_n(&now_, uint8_t(next), __ATOMIC_RELAXED);
   }
   // A stage that may use time up to `from` (the wait's own length).
-  void from(uint64_t stamp) { at_ = stamp; }
+  void from(uint64_t stamp) { __atomic_store_n(&at_, stamp, __ATOMIC_RELAXED); }
   void end(uint64_t stamp)
   {
     if (stamp > at_ && stamp - at_ > most_) {
       most_ = stamp - at_;
       longest_ = Stage(now_);
     }
-    at_ = stamp;
+    __atomic_store_n(&at_, stamp, __ATOMIC_RELAXED);
   }
   Stage longest() const { return longest_; }
+  uint64_t since() const { return __atomic_load_n(&at_, __ATOMIC_RELAXED); }   // about when it began
   Stage now() const { return Stage(__atomic_load_n(&now_, __ATOMIC_RELAXED)); }
   void restart()
   {

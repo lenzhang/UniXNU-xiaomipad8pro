@@ -25,9 +25,9 @@ JOBS = 4
 
 TYPES = ['struct Args {', 'struct Cpu {', 'struct PerfDomain {']
 ONE_LINE = ['bool adaptiveGovernor()', 'bool cpuIccEnabled()', 'uint32_t curTickMs(bool responsive)']
-GLOBALS = ['void readCpuKnobs()', 'ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t',
+GLOBALS = ['void readCpuKnobs()', 'ClusterTrips liveJunctionTrips(', 'bool keepFastCpuLoad(', 'uint32_t configuredTickMs()', 'void domainBusy(int32_t', 'uint64_t napEnd(',
            'void gpuWorkNotice(']
-DRIVER = ['kick()', 'cpuSample(', 'cpuPauseScheduler(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
+DRIVER = ['kick()', 'cpuSample(', 'cpuPauseScheduler(', 'cpuAdoptHeld(', 'passGap(', 'cpuAdoptLevels(', 'cpuTakeLevels(', 'cpuResumeScheduler(', 'cpuAccount(', 'cpuRecordLevel(',
           'cpuThermalLimits(', 'cpuJunctionInputs(', 'publishChange(', 'updatePolicy(', 'refreshTrips(', 'passDark(', 'passRebase(',
           'passLoad(', 'guardHolds(', 'clusterLimited(', 'passSweep(', 'polledLoadMs(', 'passLoadDue(', 'passDeadlines(', 'passSettle(',
           'pollLoop(']

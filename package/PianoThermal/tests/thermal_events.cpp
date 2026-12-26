@@ -22,6 +22,7 @@
 #include "Perf.h"
 #include "Policy.h"
 #include "Schedutil.h"
+#include "StallWatch.h"
 #include "Scmi.h"
 #include "Trips.h"
 #include "../PianoPower/CpuIcc.h"
@@ -214,7 +215,22 @@ uint64_t adreno830_dcvs_load()
 }
 static volatile uint32_t gGpuIdleSeen;       // gpuWorkNotice's (the shipped one, below)
 
+// The stall watch's side of the kernel: its thread call runs in place. No scene here stops the thread, so it must never act.
+stall::Watch pianothermal::gStall;
+using thread_call_param_t = void *;
+using thread_call_t = void (*)(thread_call_param_t, thread_call_param_t);
+static void thread_call_enter(thread_call_t call) { call(nullptr, nullptr); }
+static uint64_t thread_get_runtime_self() { return nowNs(); }
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
+static unsigned cpu_number() { return 0; }
+static void adreno830_dcvs_park() {}
+static int piano_thermal_halt(char *) { CHECK(false); return 0; }
+struct Deci {
+  char s[16];
+  explicit Deci(int32_t d) { deciText(d, s, sizeof s); }
+};
 #include "SchedulerCallbacks.inc"
+#include "StallWatch.inc"
 // readCpuKnobs' boot line: piano-cpufreq-hot alone, or nothing.
 static const uint32_t *gBootHot;
 static bool PE_parse_boot_argn(const char *name, uint32_t *value, size_t)
@@ -294,6 +310,8 @@ class PianoThermal {
   void passSweep(Sweep why, uint64_t at);
   bool passLoadDue(uint64_t now, bool anew);
   Wake::Nap passSettle(uint64_t now);
+  void passGap(uint64_t end, stall::Pace pace);
+  void cpuAdoptHeld(unsigned d);
   void passDeadlines(Wake &wake, uint64_t now);
   uint32_t polledLoadMs(uint64_t now) const;
   bool guardHolds() const;
@@ -331,6 +349,9 @@ class PianoThermal {
   }
 
   PollLoop poll_;
+  uint64_t sweepAt_ = 0, passEndOwn_ = 0;
+  uint32_t passActs_ = 0;
+  uint8_t passCpu_ = 0;
   SweepClock sweeps_;
   AtWork atWork_, gpuAtWork_;
   trips::Limits limitsUsed_;
@@ -481,6 +502,11 @@ struct World {
     gBeforeStep = nullptr;
     unregisterPerfcontrol(thermal->sched_);
     CHECK(!model.runaway && !model.badWrite);
+    stall::Record::Copy late;
+    CHECK(gStallRecord.copy(late) && !late.over && !gStallActs);   // no pass over its limit, nothing for the watch to do
+    for (unsigned i = 0; i < late.kept; ++i)
+      std::printf("  a late pass: %u ms of %u ms, %s, stage %s, watch %u\n", late.gaps[i].ms, late.gaps[i].limitMs, stall::paceName(late.gaps[i].pace),
+                  stall::stageName(late.gaps[i].stage), late.gaps[i].acted);
   }
 
   uint32_t around(uint32_t mean) { return mean / 4 + uint32_t(rng() % (mean * 3 / 2 + 1)); }
@@ -693,6 +719,10 @@ void PianoThermal::start()
   registerPerfcontrol(sched_, schedutil_);
   cpuOk_ = governing_ = true;
   sweeps_.configure(gArgs.fastMs, SweepClock::kRestMs);
+  gStall = {};
+  gStall.configure(gThreads ? kSec : kMs);   // real threads under TSan have no such times
+  gStallRecord = {};
+  gStallActs = 0;
   refreshTrips();
   poll_.lastLog = poll_.lastCpuLog = powerAtNs_ = nowNs();
 }
@@ -707,6 +737,7 @@ bool PianoThermal::park(bool &stop)
   stop = nowNs() >= w.end;
   if (!sleepWanted_ || stop) return false;
   sleepWanted_ = false;
+  gStall.settle(nowNs(), stall::Pace::none);               // as shipped: nothing to watch while parked
   w.masked = w.rng() % 4 != 0;                             // else a sleep that ends before the platform masks anything
   if (w.masked) CHECK(gMachine->suspendPrepare(kEnv) == int(kControllers) || !gMachine->live());
   if (w.asleep) w.asleep();
