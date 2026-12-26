@@ -330,6 +330,7 @@ static void reception()
   Fixture f;
   f.enable();
   f.ready();
+  CHECK(f.e.selection.mode == kHttRxModeAwdlAction);
   nw_awdl_proto sender;
   CHECK(!nw_awdl_proto_init(&sender,other,998));
   nw_awdl_proto_set_enabled(&sender,true,1,998);
@@ -366,7 +367,10 @@ static void reception()
   f.e.status(st,1003);
   CHECK(events == 1 && st.rx_mif == 1 && st.peer_count == 1 && !st.is_master);
   CHECK(st.master_metric == 60 && !memcmp(other,st.master_mac,6) && f.e.proto.has_master_sync);
+  CHECK(f.e.desiredSelectionMode(1003) == kHttRxModeAwdlData);
   CHECK(nw_awdl_proto_expire_peers(&f.e.proto,7000) == 1 && nw_awdl_proto_is_master(&f.e.proto));
+  f.e.status(st,7000);
+  CHECK(!st.peer_count && f.e.desiredSelectionMode(7000) == kHttRxModeAwdlAction);
   uint8_t fixture[45] = {0xd0};
   memset(fixture+4,0xff,6);
   memcpy(fixture+10,other,6);
@@ -709,6 +713,90 @@ static void btCh6CoexAndMonitorWindow()
   CHECK(!f->e.en0DedupActive(1021 + 251));
 }
 
+static void fullQueueRejoin()
+{
+  auto stage = std::make_unique<AwdlTxStage>();
+  auto radio = std::make_unique<AwdlDataQueue>();
+  stage->update(true, true);
+  uint8_t eth[60] = {};
+  for (unsigned i = 0; i < radio->kSlots; ++i) {
+    eth[14] = uint8_t(i);
+    CHECK(stage->queue.push(eth, sizeof eth, 10));
+    CHECK(stage->moveOne(*radio, 11));
+  }
+  CHECK(radio->full() && stage->queue.push(eth, sizeof eth, 12));
+  CHECK(!stage->moveOne(*radio, 13) && stage->queue.count == 1);
+  // Lose the pass and rejoin before the worker runs. A full old radio
+  // queue must be invalidated before checking space for the new packet.
+  stage->update(true, false);
+  stage->update(true, true);
+  eth[14] = 0xfe;
+  CHECK(stage->queue.push(eth, sizeof eth, 14));
+  CHECK(stage->moveOne(*radio, 15));
+  CHECK(stage->queue.empty() && radio->count == 1 && radio->at(0).eth[14] == 0xfe);
+  CHECK(!stage->moveOne(*radio, 16) && radio->count == 1);
+}
+
+static void sleepDuringData()
+{
+  auto f = std::make_unique<Fixture>();
+  auto &e = f->e;
+  f->sta.connected = true;
+  f->sta.home_freq_mhz = 2437;
+  f->enable();
+  f->ready();
+  const auto oldScan = e.scan.scanId;
+  const Bytes packet = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 2, 16);
+  CHECK(e.enqueueData(packet.data(), packet.size(), 1002));
+  f->turn(1002);
+  const uint32_t old = e.dataTx[0].desc;
+  CHECK(old && e.dataQueue.empty() && e.selection.mode == kHttRxModeAwdlData);
+  Bytes pending(e.dataTx[0].va, e.dataTx[0].va + kAwdlDataTxSlotBytes);
+  CHECK(e.enqueueData(packet.data(), packet.size(), 1003));
+  f->sta.sleeping = true;
+  f->httCredits = 1;
+  f->turn(1004);
+  CHECK(!e.proto.enabled && !e.ch6CoexActive && e.selection.pending());
+  CHECK(e.dataQueue.empty() && !e.enqueueData(packet.data(), packet.size(), 1005));
+  CHECK(e.dataTx[0].desc == old && !memcmp(pending.data(), e.dataTx[0].va, pending.size()));
+  f->scan(kWmiScanEvCompleted, 1006);
+  CHECK(!e.quiet() && !e.deleting);
+  f->httCredits = -1;
+  f->turn(1007);
+  f->restored();
+  CHECK(e.quiet() && e.deleting && e.dataTx[0].desc == old);
+  auto complete = [&](uint32_t desc, uint64_t us) {
+    uint32_t done[] = {(kWmiTagOffchanDataTxComplEvent << 16) | 12, desc, 0, 0};
+    CHECK(e.event(kWmiEvtOffchanDataTxCompletion, reinterpret_cast<uint8_t *>(done), sizeof done, us));
+  };
+  complete(old, 1008000);
+  CHECK(!e.dataTx[0].desc);
+  uint32_t ack[] = {(kWmiTagVdevDeleteRespEvent << 16) | 4, e.device};
+  CHECK(e.event(kWmiEvtVdevDeleteResp, reinterpret_cast<uint8_t *>(ack), sizeof ack, 1009000));
+  CHECK(e.waitMs(250, 1010000) == 250 && !e.en0DedupActive(1300));
+
+  f->sta.sleeping = false;
+  e.apply(f->settings, "US", 1300);
+  f->turn(1300);
+  CHECK(e.roc.state == NW_ROC_STARTING && e.scan.scanId != oldScan);
+  f->scan(kWmiScanEvForeignChannel, 1301);
+  e.scanEvent({kWmiScanEvCompleted, 0, 0, 0, oldScan, e.device}, 1302);
+  CHECK(e.ready() && e.dataQueue.empty() && !e.proto.peer_count && !e.proto.stats.tx_data);
+  CHECK(e.enqueueData(packet.data(), packet.size(), 1303));
+  f->turn(1303);
+  const uint32_t current = e.dataTx[0].desc;
+  CHECK(current && current != old && e.proto.stats.tx_data == 1);
+  complete(old, 1304000);
+  CHECK(e.dataTx[0].desc == current);
+  complete(current, 1305000);
+  CHECK(!e.dataTx[0].desc);
+  f->sta.scanning = true;
+  f->turn(1306);
+  f->scan(kWmiScanEvCompleted, 1307);
+  f->restored();
+  CHECK(e.idle() && e.staConnected && e.staHomeFreq == 2437);
+}
+
 int main()
 {
   frames();
@@ -719,5 +807,7 @@ int main()
   offchanDataTx();
   dataDecapAndEscalation();
   btCh6CoexAndMonitorWindow();
-  std::puts("awdl_engine_host: 8/8 (M1 discovery + M2 offchan Data TX, Data RX decap, 5 GHz escalation, BT ch6 coex & monitor window)");
+  fullQueueRejoin();
+  sleepDuringData();
+  std::puts("awdl_engine_host: 10/10 (discovery, data, coexistence, queue generations, sleep and rejoin)");
 }

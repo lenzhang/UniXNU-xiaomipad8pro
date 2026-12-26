@@ -112,6 +112,16 @@ int main()
   REQUEST(0, -ENETDOWN, piano_wifi_awdl_tx_data(&packet, sizeof frame));
   c.setTxLive(true);
   REQUEST(1, 0, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  for (unsigned i = 1; i < c.tx.queue.kSlots; ++i)
+    REQUEST(1, 0, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  REQUEST(0, -ENOBUFS, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  TELL(0, piano_wifi_awdl_interface_up(&c, 0));
+  CHECK(c.tx.queue.full() && c.tx.enabled());
+  TELL(1, piano_wifi_awdl_interface_up(&owner, 0));
+  CHECK(c.tx.queue.empty() && c.tx.flush);
+  REQUEST(0, -ENETDOWN, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  TELL(1, piano_wifi_awdl_interface_up(&owner, 1));
+  REQUEST(1, 0, piano_wifi_awdl_tx_data(&packet, sizeof frame));
 
   // reads wake nobody
   pw_awdl_status status;
@@ -121,7 +131,10 @@ int main()
 
   TELL(1, piano_wifi_awdl_wake_worker());
   c.live = true;
+  piano_wcn_wifi_ch6_coex = 1;
   TELL(1, piano_wifi_awdl_sleep_quiesce());
+  CHECK(c.quiescing && c.tx.queue.empty() && !piano_wcn_wifi_ch6_coex);
+  REQUEST(0, -ENETDOWN, piano_wifi_awdl_tx_data(&packet, sizeof frame));
   c.live = c.quiescing = false;
   gMsixWake.onKick = [] { CHECK(!gAwdlControl->settings.enabled && !gAwdlControl->lock->held); };
   REQUEST(1, 0, piano_wifi_awdl_configure(0, 0, nullptr));
@@ -129,6 +142,14 @@ int main()
   TELL(0, piano_wifi_awdl_detach(&c));
   TELL(1, piano_wifi_awdl_detach(&owner));
   CHECK(!c.sink.ctx && !c.settings.enabled);
+  REQUEST(0, -ENETDOWN, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  int replacement = 0;
+  sink.ctx = &replacement;
+  REQUEST(1, 0, piano_wifi_awdl_attach(&sink));
+  TELL(0, piano_wifi_awdl_detach(&owner));
+  TELL(0, piano_wifi_awdl_interface_up(&owner, 1));
+  CHECK(c.sink.ctx == &replacement && !c.tx.enabled() && c.tx.queue.empty());
+  TELL(1, piano_wifi_awdl_detach(&replacement));
 
   std::printf("awdl_control_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
