@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// The watch over the thermal thread (docs/drivers/thermal.md section 13.8): how long it may be silent, the word that says when its
+// The watch over the thermal thread (docs/drivers/thermal.md section 18): how long it may be silent, the word that says when its
 // next pass is late, and the record of the passes that were. One pass of that thread has stood still for 2 to 25 s (since Step 93,
 // both tablets); the clusters then keep their last level, and neither the junction ladder, the 115 C cut nor the 125 C halt acts.
 // The scheduler's callbacks go on during such a stall, so they compare one word (SchedulerCallbacks.inc); what they do when it is

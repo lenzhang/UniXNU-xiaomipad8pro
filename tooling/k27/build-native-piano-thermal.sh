@@ -12,7 +12,7 @@
 # tests/uplow_host.cpp (TsensIrq.h against a model of the controllers and a level line), with the DT TsensIrq.h's SPI table against
 # the TSENS nodes (tooling/k27/check-tsens-irq.py); PianoThermalIrq.cpp is the third object. tests/test_thermal_events.py runs the
 # thermal thread's own functions, cut out of PianoThermal.cpp, against a virtual clock and the scheduler's event rates;
-# tests/test_thermal_stall.py stops the thread at every place of a pass, with a die that heats at the recorded slopes (section 13.8).
+# tests/test_thermal_stall.py stops the thread at every place of a pass, with a die that heats at the recorded slopes (section 18).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE), K27_OBJ (default k27-native-obj), CXX (host compiler
 #                for the tests, default c++), K27_KERNEL (for the import check; skipped when absent),
 #                PIANO_THERMAL_HOST_SANITIZE=1 (ASan + UBSan for the host fixtures; then also the threads under TSan and
