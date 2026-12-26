@@ -34,7 +34,12 @@ static void dm193(id<MTLDevice> device, char** argv)
     id<MTLDevice> system = MTLCreateSystemDefaultDevice();
     require(system != nil && ![NSStringFromClass(object_getClass(system)) containsString:@"NAMDirect"],
             "dm193 needs the real system device as the oracle");
-    require([[(id)device valueForKey:@"supportsExtendedXR10Formats"] boolValue], "dm193 extended-range formats answer YES");
+    const bool answered = [[(id)device valueForKey:@"supportsExtendedXR10Formats"] boolValue];
+    require(answered == [device supportsFamily:MTLGPUFamilyApple2], "dm193 extended-range drawables are answered with Apple2");
+    if (!answered) {
+        puts("dm-193: without Apple2 WindowServer cannot show an extended-range drawable, so none is offered");
+        return;
+    }
     auto shaders = library(device, argv[2]);
     auto queue = [device newCommandQueue];
     const std::array<float, 16 * 8> cells{};
