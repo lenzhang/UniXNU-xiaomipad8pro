@@ -67,8 +67,9 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
 @end
 
 // The status window. PIANO_CAMERA_WINDOW_TEST=1 (the host check) prints the window's size and the first state line, then quits.
-@interface Panel : NSObject <NSApplicationDelegate, OSSystemExtensionRequestDelegate>
+@interface Panel : NSObject <NSApplicationDelegate, NSWindowDelegate, OSSystemExtensionRequestDelegate>
 @property(strong) NSWindow *window;
+@property BOOL reopenPending;
 @property(strong) NSTextField *state;
 @property(strong) NSButton *activate;
 @property(strong) OSSystemExtensionRequest *request;
@@ -144,6 +145,7 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
+  self.window.delegate = self;
   self.window.title = @"Piano Camera";
   self.window.releasedWhenClosed = NO;
   self.window.contentView = column;
@@ -152,6 +154,50 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
   [self.window makeKeyAndOrderFront:nil];
   [NSApp activate];
   [self readState];
+}
+
+// Photo Booth owns its capture UI. Only restore our status window when AppKit
+// returns focus to us. A Dock reopen can arrive before that activation.
+- (void)restoreWindow
+{
+  NSWindow *window = self.window;
+  if (!NSApp.isActive || !window) return;
+  BOOL reopen = self.reopenPending;
+  if (window.attachedSheet) return;
+  self.reopenPending = NO;
+  if (!reopen && (!window.isVisible || window.isMiniaturized)) return;
+  if (window.isMiniaturized) [window deminiaturize:nil];
+  [window makeKeyAndOrderFront:nil];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)note
+{
+  [self restoreWindow];
+}
+
+- (void)windowDidEndSheet:(NSNotification *)note
+{
+  [self restoreWindow];
+}
+
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible
+{
+  self.reopenPending = YES;
+  [self restoreWindow];
+  return NO;
+}
+
+- (void)windowWillClose:(NSNotification *)note
+{
+  self.window = nil;
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note
+{
+  // Don't wait for approval or start another status read during Quit.
+  self.request.delegate = nil;
+  self.request = nil;
+  self.window = nil;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender
@@ -168,12 +214,14 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
 
 - (void)requestNeedsUserApproval:(OSSystemExtensionRequest *)request
 {
+  if (!self.window || request != self.request) return;
   self.activate.enabled = YES;
   [self show:@"The extension waits for approval: Settings › General › Login Items & Extensions › Camera Extensions."];
 }
 
 - (void)request:(OSSystemExtensionRequest *)request didFinishWithResult:(OSSystemExtensionRequestResult)result
 {
+  if (!self.window || request != self.request) return;
   self.activate.enabled = YES;
   if (result == OSSystemExtensionRequestCompleted) [self readState];
   else [self show:@"The extension will be active after a restart."];
@@ -181,12 +229,14 @@ static NSString *const kExtension = @"com.unixnu.PianoCamera.Extension";
 
 - (void)request:(OSSystemExtensionRequest *)request didFailWithError:(NSError *)error
 {
+  if (!self.window || request != self.request) return;
   self.activate.enabled = YES;
   [self show:[NSString stringWithFormat:@"The request failed: %@ %ld (%@).", error.domain, (long)error.code, error.localizedDescription]];
 }
 
 - (void)request:(OSSystemExtensionRequest *)request foundProperties:(NSArray<OSSystemExtensionProperties *> *)properties
 {
+  if (!self.window || request != self.request) return;
   if (!properties.count) {
     [self show:@"The camera extension is not installed yet. Activate it to add the cameras."];
     return;

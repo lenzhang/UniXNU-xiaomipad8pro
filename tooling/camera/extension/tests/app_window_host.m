@@ -38,7 +38,9 @@
 @interface TestApp : NSObject
 @property(weak) id delegate;
 @property(strong) TestMenu *mainMenu;
-@property BOOL regular, running, active;
+@property BOOL regular, running;
+@property(getter=isActive) BOOL active;
+@property unsigned activations;
 @end
 static TestApp *app;
 @implementation TestApp
@@ -48,10 +50,105 @@ static TestApp *app;
   return self.regular = (policy == NSApplicationActivationPolicyRegular);
 }
 - (void)run { self.running = YES; }
-- (void)activate { self.active = YES; }
-- (void)terminate:(id)sender { self.running = NO; }
+- (void)activate { ++_activations; self.active = YES; }
+- (void)terminate:(id)sender
+{
+  [self.delegate applicationWillTerminate:[NSNotification notificationWithName:@"quit" object:self]];
+  self.running = NO;
+}
 @end
 
+// Inert controls let the real launch delegate build its single window.
+@interface TestView : NSObject
+@property(strong) id font;
+@property(copy) NSString *stringValue;
+@property NSInteger orientation, alignment, bezelStyle;
+@property CGFloat spacing;
+@property NSEdgeInsets edgeInsets;
+@property BOOL enabled;
+@end
+@implementation TestView
++ (instancetype)labelWithString:(NSString *)text { return [self new]; }
++ (instancetype)wrappingLabelWithString:(NSString *)text { return [self new]; }
++ (instancetype)boldSystemFontOfSize:(CGFloat)size { return [self new]; }
++ (instancetype)buttonWithTitle:(NSString *)title target:(id)target action:(SEL)action { return [self new]; }
++ (instancetype)stackViewWithViews:(NSArray *)views { return [self new]; }
+@end
+
+@interface TestWindow : NSObject
+@property(copy) NSString *title;
+@property(weak) id delegate;
+@property(strong) id contentView, attachedSheet;
+@property BOOL releasedWhenClosed, isVisible, isMiniaturized;
+@property NSRect frame;
+@property unsigned orders;
+@end
+@implementation TestWindow
+- (instancetype)initWithContentRect:(NSRect)rect styleMask:(NSWindowStyleMask)style backing:(NSBackingStoreType)backing defer:(BOOL)defer
+{
+  if ((self = [super init])) _frame = rect;
+  return self;
+}
+- (void)setContentSize:(NSSize)size {}
+- (void)center {}
+- (void)deminiaturize:(id)sender { CHECK(app.isActive); self.isMiniaturized = NO; }
+- (void)makeKeyAndOrderFront:(id)sender { ++_orders; self.isVisible = YES; }
+@end
+
+@interface TestRequest : NSObject
+@property(weak) id delegate;
+@end
+static unsigned submissions;
+@implementation TestRequest
++ (instancetype)propertiesRequestForExtension:(NSString *)name queue:(dispatch_queue_t)queue { return [self new]; }
++ (instancetype)activationRequestForExtension:(NSString *)name queue:(dispatch_queue_t)queue { return [self new]; }
++ (instancetype)deactivationRequestForExtension:(NSString *)name queue:(dispatch_queue_t)queue { return [self new]; }
++ (instancetype)sharedManager { return [self new]; }
+- (void)submitRequest:(TestRequest *)request
+{
+  CHECK(request.delegate);
+  ++submissions;
+  if (!app.running) [request.delegate request:(id)request foundProperties:@[]];
+}
+@end
+
+// Keep even the handoff and the LaunchServices inputs local to the fixture.
+static unsigned handoffs;
+@interface TestWorkspace : NSObject
+@end
+@implementation TestWorkspace
++ (instancetype)sharedWorkspace { return [self new]; }
++ (instancetype)configuration { return [self new]; }
+- (BOOL)openURL:(NSURL *)url { CHECK(NO); return NO; }
+- (void)openApplicationAtURL:(NSURL *)url configuration:(id)configuration completionHandler:(id)completion
+{
+  CHECK([url.lastPathComponent isEqual:@"Photo Booth.app"] && !completion);
+  ++handoffs;
+  app.active = NO;
+}
+@end
+
+@interface TestBundle : NSObject
+@end
+@implementation TestBundle
++ (instancetype)mainBundle { return [self new]; }
+- (NSString *)bundleIdentifier { return @"com.unixnu.PianoCamera"; }
+- (NSString *)bundlePath { return @"PianoCamera.app"; }
+@end
+static const char *launcher;
+#define getuid() 1000u
+#define setvbuf(stream, buffer, mode, size) ((void)0)
+#define getenv(name) (!strcmp(name, "__CFBundleIdentifier") ? launcher : NULL)
+#define NSBundle TestBundle
+#define NSWorkspace TestWorkspace
+#define NSWorkspaceOpenConfiguration TestWorkspace
+#define NSWindow TestWindow
+#define NSTextField TestView
+#define NSButton TestView
+#define NSFont TestView
+#define NSStackView TestView
+#define OSSystemExtensionRequest TestRequest
+#define OSSystemExtensionManager TestRequest
 #define NSMenu TestMenu
 #define NSMenuItem TestItem
 #define NSApplication TestApp
@@ -73,9 +170,94 @@ int main(void)
     CHECK([quit.title isEqual:@"Quit Piano Camera"] && [quit.keyEquivalent isEqual:@"q"]);
     CHECK(quit.keyEquivalentModifierMask == NSEventModifierFlagCommand);
     CHECK(quit.target == app && quit.action == @selector(terminate:));
-    [quit.target terminate:quit];
-    CHECK(!app.running);
     puts("PASS native Quit menu wiring");
+
+    Panel *panel = app.delegate;
+    NSNotification *note = [NSNotification notificationWithName:@"fixture" object:app];
+    [panel applicationDidFinishLaunching:note];
+    TestWindow *window = panel.window;
+    CHECK(window.delegate == panel && window.isVisible && submissions == 1);
+    unsigned initial = window.orders, activations = app.activations;
+    [panel openPhotoBooth:nil];
+    CHECK(handoffs == 1 && !app.isActive);
+    [panel request:(id)panel.request foundProperties:@[]];
+    CHECK(panel.state.stringValue.length && window.orders == initial && !app.isActive);
+    app.active = YES;
+    [panel applicationDidBecomeActive:note];
+    CHECK(window.orders == initial + 1);
+    puts("PASS inactive completion and active return");
+
+    window.isMiniaturized = YES;
+    window.isVisible = NO;
+    [panel applicationDidBecomeActive:note];
+    CHECK(window.isMiniaturized && window.orders == initial + 1);
+    app.active = NO;
+    CHECK(![panel applicationShouldHandleReopen:(id)app hasVisibleWindows:NO]);
+    CHECK(window.isMiniaturized && window.orders == initial + 1 && !app.isActive);
+    app.active = YES;
+    [panel applicationDidBecomeActive:note];
+    CHECK(!window.isMiniaturized && window.isVisible && window.orders == initial + 2);
+    CHECK(![panel applicationShouldHandleReopen:(id)app hasVisibleWindows:YES]);
+    CHECK(panel.window == window && window.orders == initial + 3 && submissions == 1);
+    CHECK(app.activations == activations);
+    puts("PASS minimize and repeated reopen reuse one window");
+
+    window.attachedSheet = [NSObject new];
+    [panel applicationDidBecomeActive:note];
+    CHECK(window.orders == initial + 3);
+    window.attachedSheet = nil;
+    app.active = NO;
+    [window.delegate windowDidEndSheet:note];
+    CHECK(!app.isActive && window.orders == initial + 3);
+    app.active = YES;
+    [window.delegate windowDidEndSheet:note];
+    CHECK(window.orders == initial + 4);
+    puts("PASS sheet keeps focus until dismissed and app active");
+
+    TestRequest *old = panel.request;
+    [panel activateExtension:nil];
+    TestRequest *pending = panel.request;
+    NSString *status = panel.state.stringValue;
+    CHECK(submissions == 2 && pending.delegate == panel && !panel.activate.enabled);
+    [panel request:(id)old foundProperties:@[]];
+    CHECK([panel.state.stringValue isEqual:status] && !panel.activate.enabled);
+    [quit.target terminate:quit];
+    CHECK(!app.running && !pending.delegate && !panel.request);
+    [panel request:(id)pending didFinishWithResult:OSSystemExtensionRequestCompleted];
+    [panel requestNeedsUserApproval:(id)pending];
+    [panel request:(id)pending didFailWithError:[NSError errorWithDomain:@"fixture" code:1 userInfo:nil]];
+    [panel request:(id)pending foundProperties:@[]];
+    [panel applicationDidBecomeActive:note];
+    CHECK([panel.state.stringValue isEqual:status] && submissions == 2 && window.orders == initial + 4);
+    puts("PASS Quit with activation pending ignores late callbacks");
+
+    launcher = "com.unixnu.PianoCamera";
+    const char *opened[] = { "PianoCamera" };
+    CHECK(pianoCameraMain(1, opened) == 0 && app.running);
+    panel = app.delegate;
+    [panel applicationDidFinishLaunching:note];
+    TestWindow *second = panel.window;
+    CHECK(second != window && second.delegate == panel);
+    pending = panel.request;
+    [second.delegate windowWillClose:[NSNotification notificationWithName:@"close" object:second]];
+    CHECK([panel applicationShouldTerminateAfterLastWindowClosed:(id)app]);
+    unsigned orders = second.orders;
+    [panel applicationDidBecomeActive:note];
+    CHECK(second.orders == orders && !panel.window);
+    [app terminate:nil];
+    CHECK(!pending.delegate && !app.running);
+    puts("PASS app launch, close during initial read and last-window termination");
+
+    app = [TestApp new];
+    unsigned before = submissions;
+    const char *properties[] = { "PianoCamera", "properties" };
+    CHECK(pianoCameraMain(2, properties) == 0);
+    launcher = "com.apple.Terminal";
+    CHECK(pianoCameraMain(1, opened) == 0);
+    launcher = NULL;
+    CHECK(pianoCameraMain(1, opened) == 0);
+    CHECK(submissions == before + 3 && !app.running && !app.mainMenu && !app.delegate);
+    puts("PASS explicit properties and shell defaults stay headless");
   }
   return 0;
 }
