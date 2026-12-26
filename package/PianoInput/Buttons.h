@@ -71,6 +71,16 @@ class Debounce {
     }
     return down;
   }
+  // Do not round a 32 ms confirmation up to the next 10 ms tick.
+  uint32_t nextSample(uint64_t now, uint32_t limit) const
+  {
+    for (const Key &k : state_) {
+      if (!k.primed || (k.settled && k.candidate == k.stable) || now < k.since) continue;
+      const uint64_t elapsed = now - k.since;
+      if (elapsed < kDebounceMs && kDebounceMs - elapsed < limit) limit = uint32_t(kDebounceMs - elapsed);
+    }
+    return limit;
+  }
   void resetAfterSleep()
   {
     *this = Debounce();
@@ -104,7 +114,13 @@ constexpr uint32_t kAccEnableBit = 1u << 0;
 // The keys' interrupt bits per peripheral: PON KPDPWR (bit 7) and RESIN (bit 6), PM8550 GPIO6 (bit 0).
 constexpr uint32_t kAccKeys[2] = {kPonPower | kPonVolumeDown, kGpioLevel};
 // A delivering line interrupts this wait. A held or debouncing key stays at 10 ms.
-constexpr uint32_t kIrqGuardMs = 100;
+constexpr uint32_t kIrqGuardMs = 45;
+inline bool guardDue(uint64_t elapsed, uint32_t pon, uint32_t gpio)
+{
+  // A suppressed GIC interrupt still leaves the arbiter bit. Also check
+  // the actual levels once a second even when the arbiter reads empty.
+  return elapsed >= 1000 || (pon & kAccKeys[0]) || (gpio & kAccKeys[1]);
+}
 inline uint32_t irqWaitPeriod(uint32_t period, bool irqLive) { return irqLive && period > kPollMs ? kIrqGuardMs : period; }
 // A shared accumulator can contain non-key events. Never acknowledge them.
 inline bool accEntry(uint32_t status, uint32_t keys, uint32_t *cleared)

@@ -622,14 +622,21 @@ void PianoInput::pollThread(void *self, wait_result_t)
       input->fIrqLive = false;
     }
     const bool busy = __atomic_exchange_n(&gSimPending, 0u, __ATOMIC_ACQ_REL) || input->fFilter.busy();
-    const uint32_t period = irqWaitPeriod(busy ? kPollMs : kIdlePollMs, input->fIrqLive);
+    const uint32_t period = input->fFilter.nextSample(now, irqWaitPeriod(busy ? kPollMs : kIdlePollMs, input->fIrqLive));
     pianoirq::WakeStats::Window w;
     if (wakes.due(now, &w))
       note("idle: %u wakeups in %u s, irq %u, summary %u, misses %u", w.wakeups, w.seconds, w.irqs, input->fIrqLive, input->fMiss.total);
     if (__atomic_load_n(&input->fSleepWanted, __ATOMIC_ACQUIRE)) continue;
-    const bool kicked = gInputKick.wait(seen, period, false);
-    wakes.count(!kicked ? pianoirq::Woke::timeout :
-                __atomic_load_n(&input->fPending, __ATOMIC_ACQUIRE) ? pianoirq::Woke::irq : pianoirq::Woke::kick);
+    for (;;) {
+      if (gInputKick.wait(seen, period, false)) {
+        wakes.count(__atomic_load_n(&input->fPending, __ATOMIC_ACQUIRE) ? pianoirq::Woke::irq : pianoirq::Woke::kick);
+        break;
+      }
+      wakes.count(pianoirq::Woke::timeout);
+      if (busy || !input->fIrqLive || !input->fLine.live() ||
+          __atomic_load_n(&input->fSleepWanted, __ATOMIC_ACQUIRE) ||
+          guardDue(nowMs() - now, rd32(input->fChnls[0].va + kAccStatus), rd32(input->fChnls[1].va + kAccStatus))) break;
+    }
   }
 }
 

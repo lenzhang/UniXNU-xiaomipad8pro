@@ -759,7 +759,7 @@ static void testInputIrq()
     while (t < until) {
       ++l.wakes;
       const uint32_t period = irqWaitPeriod(l.d.busy() ? kPollMs : kIdlePollMs, l.irqLive);
-      uint64_t next = t + period;
+      uint64_t next = t + l.d.nextSample(t, period);
       if (l.irqLive && l.delivering && pressAt && pressAt > t && pressAt < next) next = pressAt;   // the kick
       t = next;
       l.wake(t, pressAt, length);
@@ -774,11 +774,11 @@ static void testInputIrq()
       CHECK(l.irqLive);
     }
   }
-  {   // a quiet minute on the interrupt: ~600 wakes at the 100 ms guard (the 40 ms polls were ~1500), none a press sample
+  {   // a quiet minute on the interrupt: ~1333 wakes at the 45 ms guard (the 40 ms polls were ~1500), none a press sample
       // (the first samples settle the fresh filter at the 10 ms period, as the kext's start does)
     Loop l;
     run(l, 60000, 0, 0);
-    CHECK(l.wakes >= 595 && l.wakes <= 610);
+    CHECK(l.wakes >= 1330 && l.wakes <= 1340);
     CHECK(!l.reported);
     CHECK(l.irqLive);   // no key latched: no miss counted
   }
@@ -807,10 +807,13 @@ static void testInputIrq()
     run(l, 90000, 70000, 120);
     CHECK(l.irqLive && l.reported && l.released);
   }
-  // A silent summary can miss the first press even while the path still believes it is armed.
+  CHECK(!guardDue(999, 0x20, 0x40));
+  CHECK(guardDue(1000, 0, 0));
+  CHECK(guardDue(45, kPonPower, 0) && guardDue(45, 0, kGpioLevel));
+  // A silent summary must still capture the first press via the accumulator.
   // Compare phases of a press long enough for the 40 ms fallback with its ordinary debounce.
   unsigned missed = 0;
-  for (uint64_t phase = 0; phase < kIrqGuardMs; ++phase) {
+  for (uint64_t phase = 0; phase < 100; ++phase) {
     const uint64_t at = 10000 + phase;
     Loop polled;
     polled.irqLive = false;
@@ -824,8 +827,8 @@ static void testInputIrq()
       ++missed;
     }
   }
-  CHECK(missed > 0);
-  std::printf("silent PMIC IRQ: 100 ms guard missed %u/%u modeled 82 ms presses\n", missed, kIrqGuardMs);
+  CHECK(missed == 0);
+  std::printf("silent PMIC IRQ: %u ms guard missed %u/100 modeled 82 ms presses\n", kIrqGuardMs, missed);
 }
 
 int main()
