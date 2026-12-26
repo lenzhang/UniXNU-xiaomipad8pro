@@ -300,6 +300,36 @@ static void sessions()
   CHECK(bt_tty_session_read_status(&tty, tty.generation, false) == EIO);
 }
 
+static void interruptedFile()
+{
+  const auto reset = command(0x0c03);
+  Port port;
+  CHECK(port.send({4, 0xff, 4, 1, 3, 12, 0}).empty());
+  CHECK(port.send(reset) == reset);
+  for (const Bytes &frame : {reset, answer(0x0c03), Bytes{2,1,0,4,0,1,3,12,0},
+                             Bytes{3,1,0,2,0,0}, Bytes{5,1,0,1,192,0}}) {
+    for (size_t cut = 0; cut <= frame.size(); ++cut) {
+      BtTtySession s{};
+      s.open = true;
+      CHECK(!bt_tty_session_attach(&s, 1));
+      auto &cursor = frame.front() == 4 ? s.rx : s.tx;
+      bt_h4_track(&cursor, frame.data(), frame.size());
+      for (size_t i = 0; i < cut; ++i) bt_h4_track(&cursor, &frame[i], 1);
+      const bool split = cut && cut < frame.size();
+      CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held != split);
+      CHECK(bt_tty_session_resume(&s) && bt_tty_session_result(&s, 0));
+      CHECK(bt_tty_session_status(&s, s.generation) == (split ? EIO : 0));
+      if (split) {
+        CHECK(bt_tty_session_read_status(&s, s.generation, false) == ESTALE);
+        CHECK(!bt_tty_session_close(&s));
+        s.open = true;
+        CHECK(!bt_tty_session_attach(&s, 2));
+        CHECK(bt_tty_session_off(&s, ENETDOWN, kBtTtySuspended) && s.held);
+      }
+    }
+  }
+}
+
 int main()
 {
   toggles();
@@ -307,5 +337,6 @@ int main()
   largePackets();
   codec();
   sessions();
-  std::puts("stock_h4_host: 5 groups passed");
+  interruptedFile();
+  std::puts("stock_h4_host: 6 groups passed");
 }

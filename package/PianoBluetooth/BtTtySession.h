@@ -3,6 +3,7 @@
 #define PIANO_BT_TTY_SESSION_H
 
 #include <stdbool.h>
+#include "BtH4Boundary.h"
 #include <stdint.h>
 #if KERNEL
 #include <sys/errno.h>
@@ -38,6 +39,7 @@ typedef struct {
     bool held;
     BtTtyWake wake;
     BtTtyPower power;
+    BtH4Boundary tx,rx;
 } BtTtySession;
 
 static inline int bt_tty_session_status(const BtTtySession *s, uint64_t generation)
@@ -50,7 +52,7 @@ static inline int bt_tty_session_status(const BtTtySession *s, uint64_t generati
 }
 
 /* Park the old receive loop until wake setup or fault teardown finishes.
- * ESTALE tells the matched daemon to reopen with a new HCI session. */
+ * ESTALE signals that a new HCI session is required. */
 static inline int bt_tty_session_read_status(const BtTtySession *s, uint64_t generation, bool has_data)
 {
     if (s->open && s->generation == generation) {
@@ -69,6 +71,8 @@ static inline bool bt_tty_session_read_ready(const BtTtySession *s, bool has_dat
 static inline int bt_tty_session_attach(BtTtySession *s, uint64_t now_ms)
 {
     if (s->boot) return s->boot < 0 ? EAGAIN : s->boot;
+    s->tx.have = s->rx.have = 0;
+    s->tx.left = s->rx.left = 0;
     s->attached = true;
     s->attached_at_ms = now_ms;
     return 0;
@@ -142,7 +146,11 @@ static inline bool bt_tty_session_off(BtTtySession *s, int error, BtTtyPower pow
 {
     if (s->power == kBtTtyShuttingDown ||
         (power == kBtTtyRunning && (s->power != kBtTtyRunning || s->user_off))) return false;
-    if (power == kBtTtySuspended && s->open && s->attached) {
+    /* The cold climb drops both rings and worker staging. A partial H4
+     * packet at the file boundary would splice a payload into a fresh stream.
+     * Retire just that file through the existing wake-reopen path. */
+    const bool split = s->tx.have || s->tx.left || s->rx.have || s->rx.left;
+    if (power == kBtTtySuspended && s->open && s->attached && !split) {
         /* A plain system sleep does NOT retire the open file: the wake climb
          * brings the controller back underneath the same generation. Shutdown,
          * restart, faults and files nobody attached still retire as before. */

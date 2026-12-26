@@ -4,6 +4,7 @@
 // on RX. Data headers and payloads can pass under arbitrary tty backpressure.
 #pragma once
 #include "HciH4.h"
+#include "BtH4Boundary.h"
 
 namespace pianobt {
 
@@ -37,16 +38,22 @@ class StockH4 {
       if (!have_) {
         if (!take(frame_, 1)) return 0;
         have_ = 1;
-        need_ = prefix(frame_[0]);
-        if (!need_ || frame_[0] == kH4Event) {
+        need_ = bt_h4_prefix(frame_[0]);
+        if (!need_) {
           have_ = need_ = 0;
           return 0;
         }
       }
       if (!fill(take)) return 0;
-      if (need_ == prefix(frame_[0])) {
-        need_ += body(frame_);
+      if (need_ == bt_h4_prefix(frame_[0])) {
+        need_ += bt_h4_body(frame_);
         if (!fill(take)) return 0;
+      }
+      // An event is RX-only. Discard the entire misplaced frame, including
+      // any command-like bytes in its payload.
+      if (frame_[0] == kH4Event) {
+        have_ = need_ = 0;
+        return 0;
       }
       wideVoice_ = false;
       if (frame_[0] == kH4Command) {
@@ -109,7 +116,7 @@ class StockH4 {
       }
       if (i == n) break;
       if (!header_) {
-        header_ = prefix(data[i]);
+        header_ = bt_h4_prefix(data[i]);
         if (!header_) header_ = 1;  // IBS or an unrecognized indicator, never a length
       }
       while (i < n && buffered_ < header_) rx_[buffered_++] = data[i++];
@@ -119,7 +126,7 @@ class StockH4 {
         if (buffered_ < header_) continue;
         event();
       } else if (header_ != 1) {
-        payload_ = body(rx_);
+        payload_ = bt_h4_body(rx_);
       }
       header_ = 0;
     }
@@ -127,21 +134,6 @@ class StockH4 {
   }
 
  private:
-  static unsigned prefix(uint8_t type)
-  {
-    switch (type) {
-    case kH4Event: return 3;
-    case kH4Command: case kH4Sco: return 4;
-    case kH4Acl: case kH4Iso: return 5;
-    default: return 0;
-    }
-  }
-  static unsigned body(const uint8_t *p)
-  {
-    if (*p == kH4Acl) return le16(p + 3);
-    if (*p == kH4Iso) return le16(p + 3) & 0x3fff;
-    return p[3];
-  }
   template<class Take> bool fill(Take &take)
   {
     while (have_ < need_) {

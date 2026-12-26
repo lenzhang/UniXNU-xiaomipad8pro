@@ -38,7 +38,8 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
   administered address from the chosen chip identifier when no private ADT address was supplied. Addresses are never logged.
 - From level 2 the driver joins the power tree. System sleep and the POSIX H4 close use the same teardown (BT_EN low, UART
   stopped, Bluetooth's clock and rail ownership dropped). Wi-Fi keeps its own enable line and rail ownership. Wake brings an
-  enabled controller back with its held file. A user-disabled controller stays off until the next startup request.
+  enabled controller back with its held file at an H4 boundary. If a partial packet crosses the file boundary
+  at suspend, the old file must reopen to avoid splicing a payload into a new session. A user-disabled controller stays off until the next startup request.
 
 Design, hardware facts, the shared-power helper and the change PianoWifi makes to use it, the macOS-side verdict, the ladder, the
 batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.

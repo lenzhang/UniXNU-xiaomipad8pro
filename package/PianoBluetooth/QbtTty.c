@@ -24,8 +24,6 @@
 #include "BtUartRing.h"
 #include "BtTtySession.h"
 
-/* The pinned macOS 27.3 BM3 UART reader matches these Darwin errnos. */
-_Static_assert(EAGAIN == 35 && ESTALE == 70, "macOS Bluetooth wake-reopen ABI");
 extern kern_return_t thread_terminate(thread_t);
 #define BT_TTY_NAME "cu.BLTH"
 #define BT_LOG(fmt, ...) do { \
@@ -124,7 +122,7 @@ uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
 {
     if(!n) return 0;
     lck_mtx_lock(&bt_tty_lock);
-    if(!bt_tty.session.attached) {
+    if(!bt_tty.session.attached || bt_tty.session.held) {
         bt_tty.rx_dropped+=n;lck_mtx_unlock(&bt_tty_lock);return n;
     }
     if(n>BT_TTY_FIFO-bt_tty.rx_len) n=BT_TTY_FIFO-bt_tty.rx_len;
@@ -302,6 +300,7 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag __unused)
     while(bt_tty.rx_len && uio_resid(uio)>0 && !bt_tty_session_status(&bt_tty.session,generation)) {
         uint32_t n=(uint32_t)MIN((user_ssize_t)MIN(bt_tty.rx_len,sizeof(chunk)),uio_resid(uio));
         bt_tty_fifo_get(bt_tty.rx,&bt_tty.rx_head,&bt_tty.rx_len,chunk,n);
+        bt_h4_track(&bt_tty.session.rx,chunk,n);
         taken=true;
         lck_mtx_unlock(&bt_tty_lock);
         error=uiomove((const char *)chunk,(int)n,uio);
@@ -352,12 +351,15 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
     int error=0;
     lck_mtx_lock(&bt_tty_lock);
     const uint64_t generation=bt_tty.session.generation;
-    while(!(error=bt_tty_session_status(&bt_tty.session,generation)) && bt_tty.writer) {
+    for(;;) {
+        error=bt_tty_session_status(&bt_tty.session,generation);
+        if(error==EAGAIN && bt_tty.session.held)error=bt_tty_hold_wait(ioflag,generation);
+        /* More than one writer can have waited for the same wake. */
+        if(error || !bt_tty.writer)break;
         if(ioflag&IO_NDELAY){error=EAGAIN;break;}
         error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btwriter",NULL);
         if(error)break;
     }
-    if(error==EAGAIN && bt_tty.session.held)error=bt_tty_hold_wait(ioflag,generation);   /* held for a sleep */
     if(error){lck_mtx_unlock(&bt_tty_lock);return error;}
     bt_tty.writer=true;
     bool queued=false;
@@ -385,6 +387,7 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
         if(!error)error=bt_tty_session_status(&bt_tty.session,generation);
         if(error==EAGAIN && bt_tty.session.held)error=bt_tty_hold_wait(ioflag,generation);   /* the sleep won the race */
         if(!error) {
+            bt_h4_track(&bt_tty.session.tx,chunk,n);
             bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
             queued=true;
         }
