@@ -99,6 +99,38 @@ class CExecutor(unittest.TestCase):
             p.update(PadTop=pad, PadBot=pad, PadLeft=pad, PadRight=pad, PaddingMode="Zero")
         return p
 
+    def test_coreml_layers(self):
+        sys.path.insert(0, str(SRC.parent / "anegraph" / "tests"))
+        try:
+            import coreml_fixture
+        finally:
+            sys.path.pop(0)
+        runner = coreml_fixture.build_reference(self.tmp.name)
+        for shape, cout, kh, kw, dy, dx, groups in (([1, 1, 2, 6, 37], 3, 2, 17, 2, 2, 1),
+                                                   ([2, 3, 2, 6, 37], 3, 2, 17, 2, 2, 1),
+                                                   ([3, 2, 4, 20, 7], 4, 16, 3, 1, 2, 2)):
+            with self.subTest(shape=shape):
+                b, d, c, h, w = shape
+                k = [(i * 13 % 17 - 8) / 16 for i in range(cout * (c // groups) * kh * kw)]
+                with tempfile.TemporaryDirectory(dir=self.tmp.name) as folder:
+                    x, ref = coreml_fixture.reference(folder, runner, shape, cout, k, kh, kw, dy, dx, groups)
+                net = Net(c, h, w)
+                net.net["x"].update(BatchSize=b, InputDepth=d)
+                net.add("r", unit("Neuron", "x", {"Type": "ReLU"}), out=True)
+                p = self.conv_params(net, k, kh, kw)
+                p.update(Dilation=[dy, dx])
+                net.add("c", unit("Conv", "r", p, OutputChannels=cout, NumGroups=groups), out=True)
+                for annotated in (False, True):
+                    if annotated:
+                        net.net["r"]["Params"]["DebugName"] = "activation"
+                        net.net["c"].update(SourceLine=123, UnrelatedMetadata={"key": "value"})
+                        p["Comment"] = "anisotropic"
+                    r, outs = self.run_graph(net, x)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(len(outs), 2)
+                    for got, expected in zip(outs, ref):
+                        self.close(got, expected)
+
     def test_wide_dilated_layers(self):
         # Three independent regressions. Dilation used to be silently ignored.
         for w, width, dx in ((9, 3, 2), (20, 17, 1), (38, 17, 2)):
