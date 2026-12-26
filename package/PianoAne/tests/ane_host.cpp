@@ -3452,6 +3452,45 @@ static void testEventsHelperDeath()
     checkEventsBalanced();
 }
 
+// The real detach drops the lock between clearing ready and sweeping the table. Registration can
+// finish in that gap. The old helper can no longer receive an announcement or set a failure target.
+static void testEventsDetachDuringRegistration()
+{
+    resetEvents();
+    Harness h;
+    h.attach();
+    h.core->setReady(true, 0xd0);
+    h.open(1, kCallback, kRefcon);
+    FakeEvent *gate = newEvent(0x711), *done = newEvent(0x712);
+    const auto list = eventList({{0x711, 0, 1}}, {{0x712, kSignalAtEnd, 1}});
+    auto c = h.eventCall(list, 0, 1, true);
+    CHECK(c.queued && h.core->beginDetach(h.generation));
+    h.settle(c);
+    CHECK(!c.answered && !h.core->forwarding());
+    Garbage g;
+    h.core->sweepDetached(g);
+    h.drain(g);
+    CHECK(h.core->helperGone() && h.callerDone(c));
+    const Outcome o = h.finish(c);
+    CHECK(o.reason == kPianoAneReason_helper_died && !o.asyncAdopted && ledger.ipcReleases[c.port] == 1);
+    CHECK(ledger.sends[c.port].empty() && signalsOf(done).empty() && !h.stat(kPianoAneStat_events_lost));
+
+    // A new generation waits on the same event. Deliver the old notification first.
+    h.attach();
+    h.core->setReady(true, 0xd0);
+    auto next = h.eventCall(list);
+    PianoAneRequestHeader hdr{};
+    CHECK(next.answered && next.id != c.id && !takeCall(h, hdr));
+    setValue(gate, 1);
+    CHECK(h.fire(1) == 1 && !takeCall(h, hdr) && h.stat(kPianoAneStat_events_callbacks_stale) == 1);
+    CHECK(h.fire() == 1 && takeCall(h, hdr) && hdr.requestId == next.id);
+    answer(h, next.id);
+    CHECK(oneMessage(next.port, 0) && signalsOf(done) == std::vector<uint64_t>{1});
+    h.detach();
+    checkBalanced();
+    checkEventsBalanced();
+}
+
 // The kext stops with waits registered: every held request ends (an answered one with its failure message after its
 // type 0; a waiting caller and one still registering with kReturnNotAttached). No forwarding after terminal stop.
 static void testEventsStop()
@@ -4096,6 +4135,7 @@ int main(int argc, char **argv)
     testEventsWaits();
     testEventsClientClose();
     testEventsHelperDeath();
+    testEventsDetachDuringRegistration();
     testEventsStop();
     testEventsStopRace();
     testEventsExpiry();

@@ -874,7 +874,9 @@ public:
     {
         if (!r->registering) return false;
         r->registering = false;
-        if (r->state != State::EventWait) return false;   // ended meanwhile (client closed, helper died, kext stop)
+        // During unpublish the old helper is already gone for WaitRequest. Leave the caller's reference
+        // with the caller for the detach sweep, instead of answering a call nobody can acknowledge.
+        if (r->state != State::EventWait || fDetaching) return false;
         if (status != kReturnSuccess) {
             finishCaller(r, status, kPianoAneReason_no_memory);
             end(r, g);
@@ -903,7 +905,7 @@ public:
     {
         Request *r = find(id);
         bool changed = false;
-        if (r && r->events && r->state == State::EventWait) {
+        if (!fDetaching && r && r->events && r->state == State::EventWait) {
             EventSet *s = r->events;
             for (uint32_t i = 0; i < s->waits; ++i) {
                 EventEntry &e = s->wait[i];
