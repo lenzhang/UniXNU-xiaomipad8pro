@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 11:20:00 +0800
+Subject: [PATCH] k27 0178: where WindowServer's main thread runs
+
+machdep.piano_ws_main_us (read only, a string): the microseconds WindowServer's
+main thread ran on cpu0 to cpu7 since boot, up to its last switch off a CPU.
+cpu6 and cpu7 are the Prime CPUs. Time in interrupts taken over the thread
+counts, as in the thread's own CPU time. No existing counter answers this: the
+0153 counters count dispatches, and recount sees one core type, because k27
+0100 gives both clusters type P.
+
+The switch hook of 0151 does it: one compare of the task's max_priority per
+context switch, 64 bytes per CPU, no lock and no shared write. The hook runs
+while piano-oryon-prime-pull or piano-oryon-prime-stats is set.
+
+SPDX-License-Identifier: APSL-2.0
+---
+ bsd/dev/arm64/sysctl.c        | 15 +++++++++++++++
+ osfmk/kern/piano_prime_idle.h |  1 +
+ osfmk/kern/sched_amp.c        | 38 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 54 insertions(+)
+
+diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
+index d50a9f4..4372044 100644
+--- a/bsd/dev/arm64/sysctl.c
++++ b/bsd/dev/arm64/sysctl.c
+@@ -429,6 +429,21 @@ sysctl_piano_oryon_prime_stats SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_machdep, OID_AUTO, piano_oryon_prime_stats,
+     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+     0, 0, sysctl_piano_oryon_prime_stats, "A", "Oryon placement counters by CPU (piano-oryon-prime-stats)");
++
++/* piano (k27 0178) */
++extern size_t piano_oryon_ws_main_format(char *buf, size_t size);
++static int
++sysctl_piano_ws_main_us SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2, oidp)
++	char buf[21 * MAX_CPUS + 1];
++	size_t used = piano_oryon_ws_main_format(buf, sizeof(buf));
++	return SYSCTL_OUT(req, buf, used + 1);
++}
++
++SYSCTL_PROC(_machdep, OID_AUTO, piano_ws_main_us,
++    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++    0, 0, sysctl_piano_ws_main_us, "A", "Microseconds WindowServer's main thread ran on cpu0 to cpu7");
+ #endif /* __ARM_AMP__ && CONFIG_SCHED_EDGE_OPT_OUT && !CONFIG_SCHED_EDGE */
+ 
+ extern uint64_t piano_prime_idle_picks;
+diff --git a/osfmk/kern/piano_prime_idle.h b/osfmk/kern/piano_prime_idle.h
+index 78bc9cd..fdba041 100644
+--- a/osfmk/kern/piano_prime_idle.h
++++ b/osfmk/kern/piano_prime_idle.h
+@@ -25,6 +25,7 @@ extern int piano_oryon_prime_pull;
+ extern int piano_oryon_prime_stats;
+ extern bool piano_oryon_pull_enabled(void);
+ extern size_t piano_oryon_stats_format(char *buf, size_t size);
++extern size_t piano_oryon_ws_main_format(char *buf, size_t size);
+ extern void piano_oryon_became_idle(processor_t processor);
+ extern void piano_oryon_on_core(processor_t processor, thread_t thread);
+ #endif
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 6244d1b..9f06f44 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -282,6 +282,43 @@ piano_oryon_stats_format(char *buf, size_t size)
+ 	return n;
+ }
+ 
++/*
++ * piano (k27 0178): where WindowServer's main thread runs. Only a TASK_GRAPHICS_SERVER task has max_priority
++ * MAXPRI_RESERVED, and a task's first thread heads its list (compared, never followed). One slot per CPU,
++ * written by that CPU alone.
++ */
++static struct piano_ws_time {
++	uint64_t since, ticks;
++} __attribute__((aligned(64))) piano_ws_main[MAX_CPUS];
++
++static void
++piano_oryon_ws_time(processor_t processor, thread_t thread)
++{
++	struct piano_ws_time *t = &piano_ws_main[processor->cpu_id];
++	task_t task = get_threadtask(thread);
++	if (__improbable(t->since)) {
++		os_atomic_store(&t->ticks, t->ticks + processor->last_dispatch - t->since, relaxed);
++		t->since = 0;
++	}
++	if (__improbable(task->max_priority == MAXPRI_RESERVED) &&
++	    (thread_t)(void *)queue_first(&task->threads) == thread) {
++		t->since = processor->last_dispatch;
++	}
++}
++
++/* Microseconds on each CPU, up to the last switch away from the thread. */
++size_t
++piano_oryon_ws_main_format(char *buf, size_t size)
++{
++	size_t n = 0;
++	for (unsigned i = 0; i < MAX_CPUS; i++) {
++		uint64_t ns;
++		absolutetime_to_nanoseconds(os_atomic_load(&piano_ws_main[i].ticks, relaxed), &ns);
++		n += scnprintf(buf + n, size - n, "%s%llu", i ? " " : "", ns / NSEC_PER_USEC);
++	}
++	return n;
++}
++
+ static bool
+ piano_oryon_worker(thread_t thread)
+ {
+@@ -310,6 +347,7 @@ void
+ piano_oryon_on_core(processor_t processor, thread_t thread)
+ {
+ 	processor_set_t base = processor->processor_set;
++	piano_oryon_ws_time(processor, thread);
+ 	if (__improbable(piano_oryon_prime_stats) && piano_prime_pset && piano_oryon_worker(thread)) {
+ 		struct piano_prime_counts *c = &piano_counts[processor->cpu_id];
+ 		if (base == piano_oryon_base_pset) {
+-- 
+2.50.0
