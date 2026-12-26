@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+// Controller failure additions from yzddmr6/onepluspad-2pro-macos 6ee14162, adapted for Piano (see UPSTREAM).
 // Host tests of PianoBluetooth's portable code:
 //   GeniUart.h  what level 1 loads and when (GCC/TLMM always; the wrapper and SE6 only with all five branches running, never a FIFO
 //               window; the SMMU stream scan), the decoders (RCG and DFS rates, FIFO geometry, serial clock), the clock plan for
@@ -259,7 +261,7 @@ static void testH4()
   const uint8_t b[] = {0x01, 0x03, 0x0c};
   const uint8_t c[] = {0x00, 0xfe, 0x77, 0x02, 0x2a, 0x20, 0x02, 0x00, 0xaa, 0xbb, 0x04, 0xff, 0x00, 0xfd};
   dec.feed(a, sizeof a, sinkFor(seen));
-  CHECK(seen.packets.empty() && !dec.idle());
+  CHECK(seen.packets.empty() && !dec.idle() && !dec.lost());
   dec.feed(b, sizeof b, sinkFor(seen));
   dec.feed(c, sizeof c, sinkFor(seen));
   CHECK(seen.packets.size() == 3 && dec.idle());
@@ -269,19 +271,68 @@ static void testH4()
   CHECK(seen.packets[1].first == kH4Acl && seen.packets[1].second.size() == 6);
   CHECK(seen.packets[2].first == kH4Event && seen.packets[2].second.size() == 2);
   CHECK(seen.ibs.size() == 2 && seen.ibs[0] == kIbsSleepInd && seen.ibs[1] == kIbsWakeInd);
-  CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2);
+  CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2 && dec.lost());
+  dec.reset();
   // An ACL packet longer than the buffer is skipped whole; the next packet decodes.
   std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x08};   // 2048 bytes
   big.resize(big.size() + 2048, 0x55);
   big.insert(big.end(), {0x04, 0x10, 0x01, 0x42});
   seen = {};
   dec.feed(big.data(), big.size(), sinkFor(seen));
-  CHECK(dec.stats().oversized == 1 && seen.packets.size() == 1 && seen.packets[0].second[0] == kEvHardwareError);
+  CHECK(dec.stats().oversized == 1 && !dec.lost() && seen.packets.size() == 1 && seen.packets[0].second[0] == kEvHardwareError);
+  CHECK(controllerFailed(seen.packets[0].second.data(), 3) && !controllerFailed(seen.packets[0].second.data() + 1, 2));
+  const uint8_t crash[] = {0xff, 0x04, 0x01, 0x09, 0xab, 0x7f}, version[] = {0xff, 0x04, 0x00, 0x08, 0x00, 0x00};
+  CHECK(controllerFailed(crash, sizeof crash) && !controllerFailed(version, sizeof version));
   CommandStatus cs;
   const uint8_t st[6] = {0x0f, 0x04, 0x0c, 0x01, 0x48, 0xfc};
   CHECK(parseCommandStatus(st, 6, cs) && cs.status == 0x0c && cs.opcode == 0xfc48);
   const uint8_t bad[5] = {0x0e, 0x04, 0x01, 0x03, 0x0c};
   CHECK(!parseCommandComplete(bad, 5, cc));   // its length byte says 4 parameters, only 3 are there
+}
+
+static void testControllerRx()
+{
+  using Fault = H4ControllerRx::Fault;
+  using Bytes = std::vector<uint8_t>;
+  const Bytes good = {kH4Event, kEvVendor, 4, 0, 8, 1, 9};
+  const Bytes tail = {4, 0x0e, 4, 1, 3, 12, 0, 4, 0x3e, 4, 1, 0, 1, 0, 0x77, 4, 0x10, 1, 0};
+  for (const auto &[frame, fault] : std::vector<std::pair<Bytes, Fault>>{
+           {{4, 0x10, 1, 0x42}, Fault::hardware}, {{4, 0xff, 4, 1, 9, 0xab, 0x7f}, Fault::vendor},
+           {{4, 0xff, 2, 1, 9}, Fault::vendor}, {{0x77}, Fault::framing}}) {
+    for (size_t cut = 0; cut <= frame.size(); ++cut) {
+      H4ControllerRx rx;
+      Bytes raw(frame.begin(), frame.begin() + cut);
+      CHECK(rx.inspect(raw.data(), raw.size()) == 0);
+      CHECK(rx.fault() == (cut == frame.size() ? fault : Fault::none));
+      raw.insert(raw.end(), frame.begin() + cut, frame.end());
+      raw.insert(raw.end(), tail.begin(), tail.end());
+      CHECK(!rx.inspect(raw.data(), raw.size()) && rx.fault() == fault);
+      CHECK(!rx.inspect(good.data(), good.size()) && rx.fault() == fault);
+      rx.reset();
+      CHECK(rx.inspect(good.data(), good.size()) == good.size() && rx.fault() == Fault::none);
+    }
+  }
+
+  // Coalesced traffic, one byte per read, a blocked consumer and then partial takes.
+  Bytes stream = {0xfc, 0xfd, 0xfe, 4, 0xff, 0, 4, 0xff, 1, 1, 4, 0xff, 2, 1, 8,
+                  3, 1, 0, 4, 4, 0x10, 1, 0, 2, 1, 0x20, 0xff, 0xff};
+  for (size_t i = 0; i < 65535; ++i) stream.push_back(tail[i % tail.size()]);
+  stream.insert(stream.end(), good.begin(), good.end());
+  H4ControllerRx rx;
+  Bytes raw, delivered;
+  for (size_t i = 0; i < stream.size() || !raw.empty(); ++i) {
+    if (i < stream.size()) raw.push_back(stream[i]);
+    const size_t ready = rx.inspect(raw.data(), raw.size());
+    CHECK(rx.fault() == Fault::none && ready <= raw.size());
+    CHECK(rx.inspect(raw.data(), raw.size()) == ready);
+    if (i >= stream.size() && !ready) { CHECK(false); break; }
+    const size_t take = i % 3 ? std::min(ready, size_t(2)) : 0;
+    delivered.insert(delivered.end(), raw.begin(), raw.begin() + take);
+    raw.erase(raw.begin(), raw.begin() + take);
+    rx.consume(take);
+    CHECK(raw.size() < 32);
+  }
+  CHECK(delivered == stream);
 }
 
 static void testH4LengthLimits()
@@ -2094,6 +2145,7 @@ int main()
   testUartPlan();
   testH4();
   testH4LengthLimits();
+  testControllerRx();
   testUartRing();
   testLeMask();
   testLeReady();

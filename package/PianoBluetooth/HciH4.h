@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+// Controller failure additions from yzddmr6/onepluspad-2pro-macos 6ee14162, adapted for Piano (see UPSTREAM).
 // HCI over a UART (H4, Bluetooth Core Specification Vol 4 Part A): the packet indicators, an encoder for commands and ACL data, and an
 // incremental decoder that turns the byte stream from the controller into whole packets. Portable (host tests in tests/bt_host.cpp);
 // no allocation, bounded buffers, every length checked before it is used.
@@ -85,6 +87,7 @@ class H4Decoder {
         header_ = headerLength(b);
         if (!header_) {
           ++stats_.resyncs;
+          lost_ = true;
           continue;
         }
         type_ = b;
@@ -114,12 +117,15 @@ class H4Decoder {
     return n;
   }
   bool idle() const { return type_ == 0; }
+  // Only an unknown indicator loses framing. Larger ACL/ISO payloads still have a known end.
+  bool lost() const { return lost_; }
+  size_t pendingEventBytes() const { return type_ == kH4Event ? 1 + have_ : 0; }
   const Stats &stats() const { return stats_; }
   void reset()
   {
     type_ = 0;
     have_ = need_ = header_ = 0;
-    skip_ = false;
+    skip_ = lost_ = false;
   }
 
  private:
@@ -148,8 +154,54 @@ class H4Decoder {
   uint8_t buf_[kMax] = {};
   uint8_t type_ = 0;
   size_t have_ = 0, need_ = 0, header_ = 0;
-  bool skip_ = false;
+  bool skip_ = false, lost_ = false;
   Stats stats_;
+};
+
+// Complete events only, without their H4 indicator.
+// The controller says that it failed: Hardware Error, or the vendor event that this one sends when its firmware crashes. About 1.2 MB of
+// its memory follow without H4 framing, then it starts again without what the host had set.
+inline bool controllerFailed(const uint8_t *ev, size_t len)
+{
+  return ev[0] == kEvHardwareError || (ev[0] == kEvVendor && len >= 4 && ev[2] == 0x01 && ev[3] == 0x09);
+}
+
+// The UART owner checks newly appended bytes before ANY in-place rewrite or filtering.
+// Keep a split event (at most 257 pending bytes including the indicator) in raw until
+// classified. Other traffic can stream even when a packet exceeds the staging buffer.
+class H4ControllerRx {
+ public:
+  enum class Fault { none, hardware, vendor, framing };
+  Fault fault() const { return fault_; }
+
+  // Return the safe prefix of raw[0..have). On failure discard the whole batch
+  // and refuse every later byte of this stream, including plausible H4 in a dump.
+  size_t inspect(const uint8_t *raw, size_t have)
+  {
+    while (seen_ < have && fault_ == Fault::none) {
+      decoder_.feed(raw + seen_, 1, [&](uint8_t type, const uint8_t *packet, size_t bytes) {
+        if (type == kH4Event && controllerFailed(packet, bytes))
+          fault_ = packet[0] == kEvHardwareError ? Fault::hardware : Fault::vendor;
+      });
+      ++seen_;
+      if (decoder_.lost()) fault_ = Fault::framing;
+    }
+    return fault_ == Fault::none ? seen_ - decoder_.pendingEventBytes() : 0;
+  }
+
+  // The caller compacts only the part of the safe prefix actually consumed.
+  void consume(size_t taken) { seen_ -= taken; }
+  void reset()
+  {
+    decoder_.reset();
+    seen_ = 0;
+    fault_ = Fault::none;
+  }
+
+ private:
+  H4Decoder decoder_;
+  size_t seen_ = 0;
+  Fault fault_ = Fault::none;
 };
 
 // The host's LE event mask, patched in the host-to-controller byte stream (piano-bt-lemask; docs/drivers/bluetooth.md, "LE link

@@ -112,3 +112,12 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
+
+Runtime H4 recovery from yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent),
+  commit 6ee14162c52529c7a809acfc7e4b7bab78a07875.
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
+  drivers/soc/bluetooth/LICENSE identical to LICENSE, Copyright (c) 2026, Leo Zhang. All rights reserved.
+  drivers/soc/bluetooth/HciH4.h -> HciH4.h: controllerFailed verbatim, lost flag only for unknown indicators.
+    Local H4ControllerRx checks raw bytes once and holds partial events before transforms.
+  drivers/soc/bluetooth/tests/bt_host.cpp -> tests/bt_host.cpp: predicate cases and vectors verbatim,
+    retain Piano's large ACL behavior and add split, tail and partial-consumer tests.
