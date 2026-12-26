@@ -293,7 +293,7 @@ inline void computePipeline(id state) {
     const auto found = gComputePipelines.find((uintptr_t)(__bridge void *)state);
     if (found != gComputePipelines.end()) gEncoder.function = found->second;
 }
-inline void computeTexture(id object) {
+inline void computeTexture(id object, NSUInteger index) {
     if (![object conformsToProtocol:@protocol(MTLTexture)]) return;
     texture(object);
     const uint64_t address = addressOf(object);
@@ -301,8 +301,8 @@ inline void computeTexture(id object) {
     id<MTLTexture> t = object;
     const bool writable = (t.usage & (MTLTextureUsageShaderWrite | MTLTextureUsage(0x10000))) != 0;
     std::lock_guard<std::mutex> lock(gLock);
-    gEncoder.bound.emplace_back(address, 0);
-    gFreshBound.emplace_back(address, 0);
+    gEncoder.bound.emplace_back(address, int(index));
+    gFreshBound.emplace_back(address, int(index));
     if (writable && std::find(gEncoder.writes.begin(), gEncoder.writes.end(), address) == gEncoder.writes.end())
         gEncoder.writes.push_back(address);
     if (writable && std::find(gFreshWrites.begin(), gFreshWrites.end(), address) == gFreshWrites.end())
@@ -329,6 +329,16 @@ inline void dispatch(NSInvocation *inv, NSUInteger grid, NSUInteger local) {
     op.byGroups = strstr(sel_getName(inv.selector), "Threadgroups") != nullptr;
     op.bound = gFreshBound.empty() ? gEncoder.bound : gFreshBound;
     op.writes = gFreshBound.empty() ? gEncoder.writes : gFreshWrites;
+    // CA's two-image blur and downsample kernels read slot 0 and write slot 1.
+    // Both intermediates have write usage across the frame. Counting slot 0
+    // as another output loses the dependency on the preceding dispatch.
+    if (op.bound.size() == 2 && (op.function.find("downsample_") == 0 || op.function.find("narrow_blur_") == 0)) {
+        const auto &a = op.bound[0], &b = op.bound[1];
+        const auto &src = a.second == 0 ? a : b, &dst = a.second == 0 ? b : a;
+        if (src.second == 0 && dst.second == 1 && src.first != dst.first &&
+            std::find(op.writes.begin(), op.writes.end(), dst.first) != op.writes.end())
+            op.writes = {dst.first};
+    }
     gFreshBound.clear();
     gFreshWrites.clear();
     gOps.push_back(op);
