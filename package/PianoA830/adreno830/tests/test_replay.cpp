@@ -1051,12 +1051,61 @@ static void testClientExitRecovery()
     CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1);
 }
 
+/* A process that exits costs no other process its work. A replay runs a job from its beginning, and a compute job that has already
+ * written over its own input gives a wrong result the second time. So a dead job waiting behind another process's running job asks
+ * for no reset: it keeps its DMA references, and the reset comes once the CP stands in the dead job itself (the once-a-second orphan
+ * tick asks again). Every job behind that one has not started. */
+static void testExitBehindRunningJob()
+{
+    adreno830_ext_inflight=6;   /* several jobs of one app at a time, as the product runs */
+    for(const uint32_t seed:{0u,UINT32_MAX-1,UINT32_MAX})for(const bool deadRuns:{false,true}) {
+        boot();
+        if(seed)W->ring.seedFence(seed);
+        const uint32_t running=submitJob(BENCH),dead=submitJob(HOG),peer=submitJob(BENCH),frame=submitJob(WS);
+        CHECK(W->submit.cancelContext(contextOf(HOG)) && W->object.deviceReferences()==5);
+        CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess);
+        CHECK(!gRecovery.stats().recoveries && !gOps.count("gmuForceOff") && !gShell.beginsReplay);
+        CHECK(W->submit.outstanding()==4 && W->object.deviceReferences()==5);   /* the dead job's memory stays pinned */
+        CHECK(W->submit.wait(running,&ringclock,0,&gShell.status[BENCH])==kIOReturnTimeout);
+        complete(running,0);
+        CHECK(W->submit.wait(running,&ringclock,0,&gShell.status[BENCH])==kIOReturnSuccess);
+        if(deadRuns) {
+            /* It ends by itself before the tick: no reset at all. */
+            complete(dead,0);
+            CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && !gRecovery.stats().recoveries);
+            CHECK(!W->submit.hasCancelledJobs() && W->object.deviceReferences()==3);
+        } else {
+            /* The tick finds the CP in the dead job: the reset drops that job alone, and nothing that started runs again. */
+            CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess);
+            CHECK(gRecovery.stats().recoveries==1 && gRecovery.stats().lastCause==A830FaultClientExit);
+            CHECK(gShell.plan.done==running && gShell.plan.failed==1 && gShell.plan.replay_jobs==2);
+            CHECK(gShell.plan.first_replay==peer && gShell.plan.last_replay==frame && !gShell.plan.fault_ranges);
+            CHECK(W->submit.wait(dead,&ringclock,0)==NativeAdrenoAbiFenceDiscarded && W->object.deviceReferences()==3);
+        }
+        CHECK(W->submit.wait(running,&ringclock,0,&gShell.status[BENCH])==kIOReturnSuccess);
+        CHECK(W->submit.wait(peer,&ringclock,0,&gShell.status[BENCH])==kIOReturnTimeout);
+        complete(frame,wptr());
+        CHECK(W->submit.wait(peer,&ringclock,0,&gShell.status[BENCH])==kIOReturnSuccess);
+        CHECK(W->submit.wait(frame,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+        CHECK(!gShell.faults(BENCH) && !gShell.faults(WS) && W->object.deviceReferences()==1);
+    }
+    /* The render server's place has to be free for its successor, and every client of the desktop goes with it: no waiting. */
+    boot();
+    const uint32_t running=submitJob(BENCH),dead=submitJob(WS);
+    CHECK(W->submit.cancelContext(contextOf(WS)) && gRecovery.recoverClientExit()==kIOReturnSuccess);
+    CHECK(gRecovery.stats().recoveries==1 && gShell.plan.replay_jobs==1 && gShell.plan.first_replay==running);
+    CHECK(W->submit.wait(dead,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+    adreno830_ext_inflight=0;
+}
+
+/* The dead job the exit found at the head can still end while the reset begins. The next one is then innocent, and a fault in it is
+ * dropped, not run again. */
 static void testClientExitWithFaultedHead()
 {
     for(bool headRetires:{false,true}) {
         boot();
         const uint32_t rendered=submitJob(WS);
-        const uint32_t faulted=submitJob(WS,2),exiting=submitJob(HOG);
+        const uint32_t exiting=submitJob(HOG),faulted=submitJob(WS,2);
         const uint32_t peer=submitJob(BENCH),nextFrame=submitJob(WS);
         complete(rendered,0);
         gPipeRegs[A8XX_CP_IB1_BASE]=uint32_t(BufferIova);
@@ -1065,15 +1114,16 @@ static void testClientExitWithFaultedHead()
         CHECK(W->submit.cancelContext(contextOf(HOG)));
         CHECK(W->object.deviceReferences()==5);
         gOps.during=[&](const std::string &name) {
+            if(name=="gate:1")complete(exiting,0);
             if(name=="gmuForceOff" && headRetires)complete(faulted,0);
         };
         CHECK(gRecovery.recoverClientExit()==kIOReturnSuccess && !gRecovery.lost());
         gOps.during=nullptr;
         CHECK(gRecovery.stats().lastCause==A830FaultClientExit);
         CHECK(gShell.plan.replay_jobs==2 && gShell.plan.first_replay==peer && gShell.plan.last_replay==nextFrame);
-        CHECK(gShell.plan.failed==(headRetires?1u:2u) && !gShell.plan.fault_ranges);
+        CHECK(gShell.plan.failed==(headRetires?0u:1u) && !gShell.plan.fault_ranges);
         CHECK(!gShell.faults(WS) && !gShell.faults(BENCH) && W->object.deviceReferences()==3);
-        CHECK(W->submit.wait(exiting,&ringclock,0)==NativeAdrenoAbiFenceDiscarded);
+        CHECK(W->submit.wait(exiting,&ringclock,0)==kIOReturnSuccess);
         CHECK(W->submit.wait(faulted,&ringclock,0,&gShell.status[WS])==
               (headRetires?kIOReturnSuccess:NativeAdrenoAbiFenceDiscarded));
         CHECK(W->submit.wait(peer,&ringclock,0,&gShell.status[BENCH])==kIOReturnTimeout);
@@ -1466,6 +1516,7 @@ int main()
     testReplayFailure();
     testAbSwitch();
     testClientExitRecovery();
+    testExitBehindRunningJob();
     testClientExitWithFaultedHead();
     testRingReplay();
     testDailyLine();
@@ -1477,7 +1528,8 @@ int main()
     std::printf("PASS: A830 recovery replay end to end: culprit alone faulted (WindowServer kept), innocent jobs replayed with their own "
                 "fences and context entries, S6 at the restart fence, the hold packet, culprit on the final fence, driver causes "
                 "replay all, repeated culprit refused after %u hangs, third in 60 s final, hang during replay, poisoned/gap/room "
-                "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, R3b daily vs strict, "
+                "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, no reset while an exited process's job waits behind another's, "
+                "R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
                 "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job, "
                 "SMMU IRQ and slow watchdog, fault capture across CX collapse and restore, 3 no-progress hangs and timed reopen (%u checks)\n",
