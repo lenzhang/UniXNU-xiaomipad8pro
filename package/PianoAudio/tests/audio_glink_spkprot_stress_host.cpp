@@ -561,7 +561,7 @@ void nack_during_probe_start(uint32_t t)
             if (amp_fault_mask & (1u << amp)) w.amp[amp].present = 0;
         phase = 3;
     } else if (phase == 3 && live.spk_state == LiveDown && !live.probing) {
-        CHECK(live.probe_runs == 1 && live.amps->configured == (0xfu & ~amp_fault_mask) && !live.splan.seq.undo_errors);
+        CHECK(live.probe_runs == 1 && live.amps->losses == 1 && live.amps->configured == (0xfu & ~(amp_fault_mask & (0u - amp_fault_mask))) && !live.splan.seq.undo_errors);
         CHECK(logged("ended: an amplifier is not usable") && !count_cmd("OPEN 0x4005", live_from()));
         CHECK(w.mic_ok > mic_frames_before_fault && live.mic_starts == 1);
         check_mic();

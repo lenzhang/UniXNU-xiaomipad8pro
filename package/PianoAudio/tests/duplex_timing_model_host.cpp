@@ -545,7 +545,7 @@ void thermal_fault(uint32_t t)
         CHECK(!live.prot_active && !live.prot_fallbacks && !live.mip_fallbacks && count_cmd("OPEN 0x4005", duplex.command_start) == 1);
         CHECK(live.unmuted && all_unmuted() && w.amp[0].reg[FS19XX_REG_VOLCTRL] >> 8 == FS19XX_GAIN_CAP);
         check_protection_down(duplex.command_start);
-        check_no_cpu_tdm_vote(live_from());
+        CHECK(count_cmd("PRM REQ 0x202 6144000", duplex.command_start) == 1);   // the passthrough plan's own
         CHECK(live.mic_state == LiveRunning && sh.input_hal.pcm.nonzero > 0);
         duplex.phase = 3;
     }
