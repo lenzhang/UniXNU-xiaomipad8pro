@@ -891,6 +891,24 @@ def run_tests():
         r_dis = h.run("--status")
         assert r_dis.returncode == 1 and "DRIFT gui/501/com.apple.duetexpertd override=true (R2 restored it" in r_dis.stdout, r_dis.stdout
 
+        # e2. A job whose load fails now: enabled is what lasts, so it is a WARN; the line settles, the run passes and the
+        #     login pass is not skipped (2026-12-26: with many labels one failing load must not hold up the others).
+        fresh(gui=False, user=False, disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}},
+              loaded={"system": ["com.apple.mobileactivationd"], "gui/501": []},
+              fail_ops=["bootstrap:gui/501/com.apple.duetexpertd"])
+        r_wb = h.run("--boot")
+        assert r_wb.returncode == 0 and "WARN gui/501/com.apple.duetexpertd: enabled, but not loaded now" in r_wb.stdout, r_wb.stdout
+        assert "FAIL" not in r_wb.stdout and h.db()["disabled"]["uid/501"]["com.apple.duetexpertd"] == "enabled"
+        assert "gui/501\tcom.apple.duetexpertd\ttrue" in r2_file.read_text()
+
+        # e3. The state between an install and the next boot: --status counts a label that waits for its enable once,
+        #     as R2 pending, and does not announce that its recorded `true` would come back.
+        fresh(disabled={"uid/501": {"com.apple.duetexpertd": "disabled"}})
+        (state / "receipt.tsv").write_text("gui/501\tcom.apple.duetexpertd\ttrue\n")
+        r_w = h.run("--status")
+        assert r_w.returncode == 0 and "RETIRE" not in r_w.stdout and "R2 pending: the one-time enable of" in r_w.stdout, r_w.stdout
+        assert "RETIRE" not in h.run("--dry-run").stdout
+
         # f. --status as the console user: the records are root's, so an applied policy has no readable
         #    receipt. It says so (exit 2); it does not claim NOT_APPLIED (the tablet's answer on 2026-12-19).
         state = h.root / "private/var/db/piano-userland/boot-quiet"

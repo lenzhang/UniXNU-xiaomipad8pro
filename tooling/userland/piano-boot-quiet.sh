@@ -189,8 +189,13 @@ com.apple.speech.speechdatainstallerd
 # com.apple.proactive.appDirectory for Siri AI's Apps (Launchpad) grid. Like R1, an existing
 # disabled override (whether recorded by an earlier boot-quiet run or inherited from the VM-era
 # seed's disabled.plist) is ours and is enabled once in r2-restore.tsv; unlike the R1 calendar
-# jobs, if gui/<uid> is already live and the agent is not loaded, it is also bootstrapped at once
+# jobs, if its domain is already live and the job is not loaded, it is also bootstrapped at once
 # so com.apple.proactive.appDirectory answers immediately without a logout or reboot.
+# Both domains (2026-12-26): R2_SYS holds system labels, R2_GUI those of UID 501. One label a line, one line per label ever
+# in r2-restore.tsv: a label is given back once, and a choice the owner makes afterwards stands. A label is taken back
+# into the policy by moving its line to a list above (then the regress row and the test name it too).
+R2_SYS='
+'
 R2_GUI='
 com.apple.duetexpertd
 '
@@ -397,12 +402,13 @@ do_dry_run() {
   if [ -f "$RECEIPT" ]; then
     while IFS='	' read -r dom label orig; do
       [ -n "$dom" ] || continue
-      is_listed "$dom" "$label" ||
+      is_listed "$dom" "$label" || r2_waits "$dom" "$label" ||
         printf '  RETIRE %-9s %-48s no list names it -> back to %s\n' "$dom" "$label" "$orig"
     done < "$RECEIPT"
   fi
   printf '  R1     one-time enable: %s of 8 label(s) still to look at (launchctl enable only; no bootstrap)\n' "$(r1_open)"
-  printf '  R2     one-time enable: %s of 1 label(s) still to look at (launchctl enable + live gui bootstrap)\n' "$(r2_open)"
+  printf '  R2     one-time enable: %s of %s label(s) still to look at (launchctl enable + bootstrap into a live domain)\n' \
+    "$(r2_open)" "$(r2_labels | awk 'END { print NR }')"
   pn=$(read_ac_powernap)
   printf '  PMSET AC powernap=%s -> 0\n' "$pn"
   say "DRY-RUN complete (zero changes made)"
@@ -590,6 +596,7 @@ do_status() {
   while IFS='	' read -r dom label orig; do
     [ -n "$dom" ] || continue
     if ! is_listed "$dom" "$label"; then
+      r2_waits "$dom" "$label" && continue   # counted by r2_open below
       say "RETIRE pending $dom/$label: no list names it; the next apply restores '$orig'"
       pending=$((pending + 1))
       continue
@@ -705,7 +712,7 @@ retire_stale() {
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
       continue
     fi
-    if r1_is_open "$dom" "$label" || r2_is_open "$dom" "$label"; then
+    if r1_is_open "$dom" "$label" || r2_waits "$dom" "$label"; then
       printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
       continue
     fi
@@ -821,21 +828,23 @@ r2_has() {
   [ -f "$R2_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R2_RECEIPT"
 }
 
-r2_is_open() {
-  [ -f "$R2_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && $3 == "" { f=1; exit 0 } END { exit !f }' "$R2_RECEIPT"
+# "DOMAIN LABEL" for every R2 label.
+r2_labels() {
+  local label
+  for label in $R2_SYS; do printf 'system %s\n' "$label"; done
+  for label in $R2_GUI; do printf '%s %s\n' "$GUI_DOMAIN" "$label"; done
 }
 
-r2_open() {
-  local n=0 dom label state
-  if [ -f "$R2_RECEIPT" ]; then
-    while IFS='	' read -r dom label state; do
-      [ -n "$dom" ] && [ -z "$state" ] && n=$((n + 1))
-    done < "$R2_RECEIPT"
-  else
-    for label in $R2_GUI; do n=$((n + 1)); done
-  fi
-  printf '%s\n' "$n"
+# The R2 labels the one-time enable has not settled: their line in r2-restore.tsv is open, or not written yet.
+r2_waiting() {
+  r2_labels | awk -v f="$R2_RECEIPT" '
+    BEGIN { while ((getline line < f) > 0) { split(line, a, "\t"); if (a[3] != "") settled[a[1] " " a[2]] = 1 } }
+    !($0 in settled)'
 }
+
+r2_waits() { r2_waiting | grep -qxF "$1 $2"; }
+
+r2_open() { r2_waiting | awk 'END { print NR }'; }
 
 R2_GIVEN=0
 R2_WAIT=0
@@ -846,10 +855,10 @@ reenable_r2() {
   R2_GIVEN=0; R2_WAIT=0; R2_ERRS=0; R2_KICK=0
   : > "$R2_RECEIPT.new" || return 1
   [ ! -f "$R2_RECEIPT" ] || cat "$R2_RECEIPT" >> "$R2_RECEIPT.new"
-  for label in $R2_GUI; do
-    r2_has "$GUI_DOMAIN" "$label" && continue
-    printf '%s\t%s\t\n' "$GUI_DOMAIN" "$label" >> "$R2_RECEIPT.new" || return 1
-  done
+  r2_labels | while read -r dom label; do
+    r2_has "$dom" "$label" && continue
+    printf '%s\t%s\t\n' "$dom" "$label" || exit 1
+  done >> "$R2_RECEIPT.new" || return 1
   mv -f "$R2_RECEIPT.new" "$R2_RECEIPT" || return 1
   : > "$R2_RECEIPT.keep" || return 1
   while IFS='	' read -r dom label state; do
@@ -883,17 +892,15 @@ reenable_r2() {
         fi
         plist=$(plist_path "$dom" "$label")
         if [ "$eff" = "$dom" ] && [ -f "$plist" ] && ! job_loaded "$dom" "$label"; then
-          if ! launchctl bootstrap "$dom" "$plist" >/dev/null 2>&1; then
-            say "FAIL $dom/$label: bootstrap of $plist failed"
-            R2_ERRS=$((R2_ERRS + 1))
-            printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
-            continue
-          fi
+          # Enabled is what lasts: launchd loads the job itself at its next boot or login, so a load that fails now
+          # is reported and does not hold up the other labels (a failed system pass would skip the login pass).
+          launchctl bootstrap "$dom" "$plist" >/dev/null 2>&1 || job_loaded "$dom" "$label" ||
+            say "WARN $dom/$label: enabled, but not loaded now; launchd loads it at the next boot or login"
         fi
         # The session is up: its clients may hold a dead connection to the service (R2_GUI_CLIENTS).
-        [ "$eff" = "$dom" ] && R2_KICK=1
+        [ "$dom" != system ] && [ "$eff" = "$dom" ] && R2_KICK=1
         R2_GIVEN=$((R2_GIVEN + 1))
-        say "restored $eff/$label: disabled before; enabled again for Apps grid (com.apple.proactive.appDirectory)"
+        say "restored $eff/$label: disabled before; enabled again, as macOS has it"
         ;;
       *)
         say "FAIL $eff/$label: unrecognized override '$cur' (one-time enable)"
@@ -925,24 +932,24 @@ restart_r2_clients() {
 }
 
 # DRIFT lines for the R2 labels: a service this policy says it restored must not read disabled again (an older
-# copy of this helper that still lists it, or anything else, turned it off: the Apps grid is empty again).
-# A label whose one-time enable is still open is pending, not drift. Whether the service answers is the
-# installed regression row appsgrid-appdirectory-served (tooling/regress/checks.tsv).
+# copy of this helper that still lists it, or anything else, turned it off). A label whose one-time enable is still
+# open is pending, not drift. The installed regression rows are boot-quiet-r2-* (tooling/regress/checks.tsv).
 R2_DRIFT=0
 check_r2() {
-  local label cur
+  local dom label cur
   R2_DRIFT=0
   [ -f "$R2_RECEIPT" ] || return 0
-  domain_present "$GUI_DOMAIN" || return 0
-  for label in $R2_GUI; do
-    r2_has "$GUI_DOMAIN" "$label" || continue
-    r2_is_open "$GUI_DOMAIN" "$label" && continue
-    cur=$(read_override "$GUI_DOMAIN" "$label" 2>/dev/null || echo err)
+  while read -r dom label; do
+    if [ "$dom" != system ] && ! domain_present "$dom"; then continue; fi
+    r2_waits "$dom" "$label" && continue
+    cur=$(read_override "$dom" "$label" 2>/dev/null || echo err)
     if [ "$cur" = true ] || [ "$cur" = err ]; then
-      say "DRIFT $GUI_DOMAIN/$label override=$cur (R2 restored it: expected enabled)"
+      say "DRIFT $dom/$label override=$cur (R2 restored it: expected enabled)"
       R2_DRIFT=$((R2_DRIFT + 1))
     fi
-  done
+  done <<EOF
+$(r2_labels)
+EOF
 }
 
 # ---------------------------------------------------------------------------
