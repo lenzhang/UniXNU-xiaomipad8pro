@@ -1130,7 +1130,7 @@ static void testSleep()
 static PianoChargeCpInput cpIn(int vbat, int tcool, int twarm, int soc)
 {
   PianoChargeCpInput c{};
-  c.t_valid = c.soc_valid = c.verified = 1;
+  c.t_valid = c.soc_valid = 1;
   c.vbat_max_mv = vbat; c.vbat_min_mv = vbat - 10;
   c.t_cool_c = tcool; c.t_warm_c = twarm;
   c.soc_max_pct = soc;
@@ -1141,60 +1141,39 @@ static PianoChargeCpInput cpIn(int vbat, int tcool, int twarm, int soc)
 
 static void testCp()
 {
-  PianoChargeCpState s{};
-  PianoChargeCpInput c = cpIn(3800, 25, 26, 50);
-  CHECK(piano_charge_cp_ibat_ma(&c, &s) == 8000 && s.profile == PIANO_CHG_CP_NORMAL);   // normal table, first step
-  c.running = 1;
-  c.vbat_max_mv = 4200;
-  CHECK(piano_charge_cp_ibat_ma(&c, &s) == 7230);
-  c.vbat_max_mv = 4100;
-  CHECK(piano_charge_cp_ibat_ma(&c, &s) == 7230);            // the stage only moves on
-  c.vbat_max_mv = 4387;
-  CHECK(piano_charge_cp_ibat_ma(&c, &s) == 0);               // the firmware's float less 13 mV: the buck finishes
-  // FFC (the float option on, verified, 18-47 degC, below 95 %)
+  // below 95 %: the stock's fast table; the voltage alone passes the first step, the others wait for their taper current
   PianoChargeCpState f{};
   PianoChargeCpInput d = cpIn(3800, 25, 26, 50);
-  d.full_charge = 1;
-  CHECK(piano_charge_cp_ibat_ma(&d, &f) == 12000 && f.profile == PIANO_CHG_CP_FFC);   // 12.4 A, the stage's 12 A
+  d.ibat_ma = 12000;
+  CHECK(piano_charge_cp_ibat_ma(&d, &f) == 12000 && f.profile == PIANO_CHG_CP_FFC);   // 12.4 A, twice the 6 A source
   d.running = 1;
   d.vbat_max_mv = 4200; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 10650);
-  d.vbat_max_mv = 4320; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 9040);
-  d.vbat_max_mv = 4480; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230);
-  d.vbat_max_mv = 4540; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 0);
+  d.vbat_max_mv = 4100; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 10650);              // the stage only moves on
+  d.vbat_max_mv = 4320; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 10650);
+  d.ibat_ma = 9040; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 9040);
+  d.vbat_max_mv = 4480; d.ibat_ma = 7230; CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230);
   d.vbat_max_mv = 4200; d.soc_max_pct = 95;
   CHECK(piano_charge_cp_ibat_ma(&d, &f) == 7230 && f.profile == PIANO_CHG_CP_NORMAL);   // 95 %: the normal table, past 4150
-  // with the float option on, the normal table runs to 4473
   PianoChargeCpState n{};
-  PianoChargeCpInput e = cpIn(4400, 25, 26, 96);
-  e.full_charge = 1; e.running = 1;
-  CHECK(piano_charge_cp_ibat_ma(&e, &n) == 7230);
-  e.vbat_max_mv = 4473; CHECK(piano_charge_cp_ibat_ma(&e, &n) == 0);
-  // temperature
-  PianoChargeCpState w{};
-  PianoChargeCpInput t = cpIn(3800, 30, 37, 50);
-  CHECK(piano_charge_cp_ibat_ma(&t, &w) == 8000);
-  t.t_warm_c = 38; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 0);   // no start from 38
-  t.running = 1; t.t_warm_c = 40; t.now_ms = 1000;
-  CHECK(piano_charge_cp_ibat_ma(&t, &w) == 4500);
-  t.t_warm_c = 38; t.now_ms = 21000; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 4500);   // held 30 s
-  t.now_ms = 31000; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 5000);
-  t.now_ms = 40000; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 5000);
-  t.now_ms = 46000; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 5500);
-  t.t_warm_c = 39; t.now_ms = 80000; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 5500);   // not 2 degC cooler: no step
-  t.t_warm_c = 44; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 4500);
-  t.t_warm_c = 45; CHECK(piano_charge_cp_ibat_ma(&t, &w) == 0);
-  PianoChargeCpState k{};
-  PianoChargeCpInput u = cpIn(3800, 17, 20, 50);
-  CHECK(piano_charge_cp_ibat_ma(&u, &k) == 4500);
-  u.t_cool_c = 14; CHECK(piano_charge_cp_ibat_ma(&u, &k) == 0);
+  PianoChargeCpInput e = cpIn(3800, 25, 26, 96);
+  CHECK(piano_charge_cp_ibat_ma(&e, &n) == 8000 && n.profile == PIANO_CHG_CP_NORMAL);
+  // the temperature rows, and nothing outside 8 to 55
+  struct T {int cool, warm; uint32_t ma;};
+  for (const T &t : {T{7, 20, 0}, T{8, 20, 4520}, T{12, 20, 4520}, T{13, 20, 7232}, T{17, 20, 7232}, T{18, 20, 12000}, T{30, 47, 12000},
+                     T{30, 48, 4520}, T{30, 54, 4520}, T{30, 55, 0}}) {
+    PianoChargeCpState w{};
+    const PianoChargeCpInput c = cpIn(3800, t.cool, t.warm, 50);
+    CHECK(piano_charge_cp_ibat_ma(&c, &w) == t.ma);
+  }
   // the source and the window
   PianoChargeCpState q{};
   PianoChargeCpInput v = cpIn(3800, 25, 26, 50);
   v.apdo_ma = 3000; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 6000);
   v.apdo_ma = 6000; v.vbus_mv = 20000; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 6700);   // 67 W
-  v.vbus_mv = 7900; v.verified = 0; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
-  v.verified = 1; v.vbat_min_mv = 3400; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
-  v.vbat_min_mv = 3790; v.cell_ma_max = -7000; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
+  v.vbus_mv = 7900;
+  v.vbat_min_mv = 3400; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
+  v.vbat_min_mv = 3790; v.vbat_max_mv = 4551; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
+  v.vbat_max_mv = 3800; v.cell_ma_max = -7000; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
   v.cell_ma_max = 3000; v.t_valid = 0; CHECK(piano_charge_cp_ibat_ma(&v, &q) == 0);
 }
 

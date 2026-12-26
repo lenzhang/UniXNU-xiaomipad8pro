@@ -171,6 +171,7 @@ static const Gate kGate[] = {
   {"health limit entry", PIANO_CPS_GATE_SOC, [](Bench &b) {b.y.soc_entry_max = 77; b.y.soc_pct = 77;}},
   {"cell 3449 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
   {"cell 4551 mV", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
+  {"a cool cell above its 4480 mV float", PIANO_CPS_GATE_CELL_VOLTS, [](Bench &b) {b.y.vbat_max_mv = 4481; b.y.t_cool_dc = 120;}},
   {"battery 7.9 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_cool_dc = 79;}},
   {"battery 45.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 450;}},
   {"battery 48.0 C", PIANO_CPS_GATE_BATTERY_TEMP, [](Bench &b) {b.y.t_warm_dc = 480;}},
@@ -197,7 +198,7 @@ static void gates() {
   }
   // the reference's inclusive ends still start
   for (void (*f)(Bench &) : {+[](Bench &b) {b.y.soc_pct = 90;}, +[](Bench &b) {b.y.vbat_min_mv = 3450; b.y.vbat_max_mv = 3460;},
-                             +[](Bench &b) {b.y.t_cool_dc = 80;}, +[](Bench &b) {b.y.t_warm_dc = 449;},
+                             +[](Bench &b) {b.y.t_cool_dc = 80;}, +[](Bench &b) {b.y.vbat_max_mv = 4550; b.y.vbat_min_mv = 4540;}, +[](Bench &b) {b.y.t_warm_dc = 449;},
                              +[](Bench &b) {b.y.apdo_ma = 5000;}, +[](Bench &b) {b.y.t_conn_dc = 489;}}) {
     Bench b; f(b); CHECK(b.until(PIANO_CPS_ENABLING, 10000));
   }
@@ -251,11 +252,11 @@ static const Exit kExit[] = {
   {"die 125 C", PIANO_CPS_EXIT_TDIE, Retry, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
   {"input gone on the pump's ADC", PIANO_CPS_EXIT_DETACH, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
   {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
-  {"pump stopped by itself", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.switching = 0;}},
-  {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
+  {"pump stopped by itself, no flag", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.switching = 0;}},
+  {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
   {"cell 7 A", PIANO_CPS_EXIT_CELL_OCP, Replug, [](Bench &b) {b.y.ibat_b_ma = 7000;}},
   {"bus 11 V", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 11000;}},
-  {"bus above the stage", PIANO_CPS_EXIT_BUS_HIGH, Replug, [](Bench &b) {b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
+  {"bus above the stage", PIANO_CPS_EXIT_BUS_HIGH, Retry, [](Bench &b) {b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
   {"authentication gone", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.pd_authenticated = 0;}},
   {"verified reads 0", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.d.mipps_verified = 0;}},
   {"VERIFY_PROCESS set", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.verify_idle = 0;}},
@@ -322,6 +323,10 @@ static void bounded() {
     {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 5, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
     {"the bus collapses at every start", PIANO_CPS_EXIT_DETACH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
     {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
+    {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
+    {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
+    {"a flagged SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_HW;}},
+    {"the bus rises above the stage every time", PIANO_CPS_EXIT_BUS_HIGH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
     {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 11, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
     {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 3, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
     {"connector 50 C in every session", PIANO_CPS_EXIT_CONN, 3, nullptr, [](Bench &b) {b.y.t_conn_dc = b.s.state == PIANO_CPS_CC ? 500 : 300;}},

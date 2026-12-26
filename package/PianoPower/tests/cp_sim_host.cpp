@@ -6,12 +6,22 @@
 // randomized episodes must never reach an unsafe state. The line-level I2C slave is checked against Gauge.h's I2cBus.
 #include "cp_ref.h"
 #include "cp_real.h"
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <cstdlib>
 #include <functional>
 #include <map>
 
 using namespace cpsim;
+
+// Every run owns its plant: f(0) .. f(n - 1) on four threads; the results are checked in order afterwards.
+template <class F> static void parallel(size_t n, F f) {
+  std::atomic<size_t> next{0};
+  std::vector<std::thread> pool;
+  for (int t = 0; t < 4; ++t) pool.emplace_back([&] {for (size_t i; (i = next++) < n;) f(i);});
+  for (auto &t : pool) t.join();
+}
 
 static unsigned checks, failures;
 #define CHECK(x, ...) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL %s:%u: %s ", __FILE__, __LINE__, #x); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
@@ -33,6 +43,7 @@ struct Stats {
   std::vector<std::string> v;
   uint64_t first_on_ms = 0, last_on_ms = 0, sleep_ready_ms = 0;
   uint64_t on_unstepped_ms = 0;   // the pump on while a source powers the bus outside PPS/QC stepping (CHG_EN left set over a detach)
+  uint64_t unauthenticated_on_ms = 0;   // the pump on while this attach's adapter has not passed MiPPS
   unsigned unstepped_starts = 0;  // the pump started on such a source (BUSOCP may stop it within one step)
   bool slept = false;
 };
@@ -74,6 +85,7 @@ struct Run {
         next_tick = p.now + C().period_ms() + p.bus_us / 1000;
         if (sleep_req && C().sleep_ready() && !asleep) {asleep = true; asleep_until = p.now + 4000; st.slept = true; st.sleep_ready_ms = p.now;}
       }
+      if (p.active && p.attached && !p.mipps_legit) st.unauthenticated_on_ms += p.cfg.dt_ms;
       c.check(p, sleep_req && !asleep, stalled || asleep, asleep);
       if (p.active) {ibus_on_sum += p.ibus_ma; ++ibus_on_n; if (!st.first_on_ms) st.first_on_ms = p.now; st.last_on_ms = p.now;}
       if (p.active && p.attached && p.powered() && p.mode != Plant::Mode::pps && p.mode != Plant::Mode::qc) st.on_unstepped_ms += p.cfg.dt_ms;
@@ -129,7 +141,7 @@ static std::vector<Scenario> scenarios() {
     [=](const Stats &s) {if (s.verified || s.verify_left) return std::string("verified or 0x21002 left"); return on(s, 15000);}, 0});
   v.push_back({"MiPPS ok but command 8 would stall", 60000, [=](Run &r) {base(r); keyed(r); r.p.src.mipps = Mipps::ok;}, ev_attach,
     [=](const Stats &s) {return s.verified ? std::string("") : std::string("not verified");}, M_SEND_CMD8});
-  v.push_back({"MiPPS no key file -> never set 0x21002", 40000, base, ev_attach,
+  v.push_back({"MiPPS no key file -> never set 0x21002", 40000, [=](Run &r) {base(r); r.p.src.mipps = Mipps::ok;}, ev_attach,
     [=](const Stats &s) {if (s.verify_sets) return std::string("0x21002 set without a key"); return on(s, 15000);}, 0});
   v.push_back({"MiPPS adapter ID 0 -> ID search", 60000, [=](Run &r) {base(r); keyed(r); r.p.src.mipps = Mipps::id_zero;}, ev_attach,
     [=](const Stats &s) {return s.verified ? std::string("") : std::string("ID search did not verify");}, 0});
@@ -206,6 +218,13 @@ static void apply(Run &r, const Sens *x) {
   if (!x) return;
   r.real = std::make_unique<RealController>(r.p);
   r.real->rc = x->rc;
+  // the integrated session pumps from an authenticated adapter only; the scenarios that are not about MiPPS get one
+  if (r.p.src.kind == SrcKind::pps && r.p.src.mipps == Mipps::none && !r.p.cfg.host_has_key) {
+    test_key(r.p.cfg.host_seed, r.p.cfg.host_key); r.p.cfg.host_has_key = true;
+    std::memcpy(r.p.src.seed, r.p.cfg.host_seed, 16); std::memcpy(r.p.src.key, r.p.cfg.host_key, 32);
+    r.p.src.mipps = Mipps::ok;
+  }
+  r.p.lim.cell_ocp_hold_ms = 2000; r.p.lim.cell_peak_ma = 9000; r.p.lim.source_hold_ms = 1500;
   r.p.wd_ms = x->wd_ms; r.p.en_latency_ms = x->en_ms; r.p.auto_inc = x->auto_inc;
 }
 static unsigned fuzz(unsigned fuzz_n, const struct Sens *x);
@@ -281,9 +300,12 @@ int main(int argc, char **argv) {
   const auto list = scenarios();
   unsigned pass = 0;
   const char *only = std::getenv("CPSIM_ONLY");
-  for (const auto &sc : list) {
+  std::vector<Stats> ref(list.size());
+  parallel(list.size(), [&](size_t i) {if (!only || std::strstr(list[i].name, only)) ref[i] = run_one(list[i], M_NONE);});
+  for (size_t i = 0; i < list.size(); ++i) {
+    const auto &sc = list[i];
     if (only && !std::strstr(sc.name, only)) continue;
-    const Stats s = run_one(sc, M_NONE);
+    const Stats &s = ref[i];
     const std::string e = sc.expect(s);
     const bool ok = s.violations == 0 && e.empty();
     CHECK(ok, "[%s] %u violation(s)%s%s %s", sc.name, s.violations, e.empty() ? "" : ", outcome: ", e.c_str(), s.v.empty() ? "" : s.v[0].c_str());
@@ -298,17 +320,17 @@ int main(int argc, char **argv) {
                               M_QC3_COARSE, M_NO_DETACH};
   unsigned caught = 0;
   for (uint32_t m : mutants) {
-    unsigned hits = 0, named = 0, named_hit = 0;
-    for (const auto &sc : list) {
-      if (!(sc.catches & m)) continue;
-      ++named;
-      const Stats s = run_one(sc, m);
-      const bool failed = s.violations > 0 || !sc.expect(s).empty();
-      if (failed) {++hits; ++named_hit;}
-    }
+    std::vector<const Scenario *> naming;
+    for (const auto &sc : list) if (sc.catches & m) naming.push_back(&sc);
+    std::atomic<unsigned> hits{0};
+    parallel(naming.size(), [&](size_t i) {
+      const Stats s = run_one(*naming[i], m);
+      if (s.violations > 0 || !naming[i]->expect(s).empty()) ++hits;
+    });
+    const unsigned named = unsigned(naming.size()), named_hit = hits;
     CHECK(named && named_hit == named, "mutant %s caught by %u of %u naming scenario(s)", mutant_name(m), named_hit, named);
     if (named && named_hit == named) ++caught;
-    std::printf("  mutant %-26s caught by %u/%u\n", mutant_name(m), hits, named);
+    std::printf("  mutant %-26s caught by %u/%u\n", mutant_name(m), named_hit, named);
   }
   std::printf("mutants: %u/%zu caught\n", caught, sizeof mutants / sizeof mutants[0]);
   const unsigned bad_ref = fuzz(fuzz_n, nullptr);
@@ -326,22 +348,31 @@ int main(int argc, char **argv) {
   unsigned real_ok = 0, real_n = 0;
   for (const auto &x : sens) {
     if (only && !std::strstr(x.name, only) && !std::getenv("CPSIM_ALLSENS")) {}
-    unsigned ok_n = 0, n = 0;
+    unsigned ok_n = 0, n = 0, ran = 0;
     std::string firstbad;
-    for (const auto &sc : list) {
+    std::vector<Stats> got(list.size());
+    parallel(list.size(), [&](size_t i) {
+      if (list[i].ref_only || (only && std::getenv("CPSIM_ONLY_SC") && !std::strstr(list[i].name, std::getenv("CPSIM_ONLY_SC")))) return;
+      got[i] = run_one(list[i], M_NONE, 7, &x);
+    });
+    for (size_t i = 0; i < list.size(); ++i) {
+      const auto &sc = list[i];
       if (sc.ref_only) continue;
       if (only && std::getenv("CPSIM_ONLY_SC") && !std::strstr(sc.name, std::getenv("CPSIM_ONLY_SC"))) continue;
-      const Stats st = run_one(sc, M_NONE, 7, &x);
+      const Stats &st = got[i];
       const std::string e = sc.expect(st);
       const bool unsafe = st.violations > 0;
       ++n;
+      ran += st.cp_on_ms >= 3000;
+      CHECK(!st.unauthenticated_on_ms, "[%s] %s: the pump ran %llu ms without an authenticated adapter", x.name, sc.name, (unsigned long long)st.unauthenticated_on_ms);
       if (!unsafe) ++ok_n; else if (firstbad.empty()) firstbad = std::string(sc.name) + ": " + st.v[0];
       if (std::getenv("CPSIM_VERBOSE")) std::printf("    [%s] %-50s %s%s on %6.1f s mean IBUS %5.0f max pack %5.0f %s\n", x.name, sc.name, unsafe ? "UNSAFE " : "safe ",
                                                    e.empty() ? "" : ("(" + e + ")").c_str(), st.cp_on_ms / 1000.0, st.mean_ibus_on, st.max_pack, unsafe ? st.v[0].c_str() : "");
     }
     if (x.report_only) {if (ok_n != n) std::printf("  FINDING integrated [%s]: %u of %u safe; first unsafe: %s\n", x.name, ok_n, n, firstbad.c_str());}
     else CHECK(ok_n == n, "integrated [%s]: %u of %u scenarios safe; first unsafe: %s", x.name, ok_n, n, firstbad.c_str());
-    std::printf("  integrated [%-62s] %u/%u scenarios safe\n", x.name, ok_n, n);
+    std::printf("  integrated [%-62s] %u/%u scenarios safe, the pump ran in %u\n", x.name, ok_n, n, ran);
+    if (!only && x.auto_inc && !x.rc.invert_sign) CHECK(ran >= 25, "integrated [%s]: the pump ran in only %u scenarios", x.name, ran);
     real_ok += ok_n; real_n += n;
   }
   const unsigned real_fuzz = std::getenv("CPSIM_REAL_FUZZ") ? unsigned(std::atoi(std::getenv("CPSIM_REAL_FUZZ"))) : fuzz_n;
@@ -353,13 +384,16 @@ int main(int argc, char **argv) {
 }
 
 static unsigned fuzz(unsigned fuzz_n, const Sens *x) {
-  std::mt19937_64 g(20261123);
-  unsigned bad = 0;
+  unsigned bad = 0, ran = 0;
   std::string first;
   const char *ep = std::getenv("CPSIM_EP");
-  for (unsigned n = 0; n < fuzz_n; ++n) {
+  std::vector<std::string> note(fuzz_n);
+  std::vector<uint8_t> on(fuzz_n);
+  parallel(fuzz_n, [&](size_t n) {
+    if (ep && size_t(std::atoi(ep)) != n) return;
+    std::mt19937_64 g(20261123 + 0x9e3779b97f4a7c15ull * n);
     Run r;
-    if (ep && unsigned(std::atoi(ep)) == n) {r.ctl.trace = true; r.p.wlog = std::getenv("CPSIM_WLOG") != nullptr;}
+    if (ep && size_t(std::atoi(ep)) == n) {r.ctl.trace = true; r.p.wlog = std::getenv("CPSIM_WLOG") != nullptr;}
     r.p.rng.seed(g());
     std::uniform_real_distribution<double> u(0, 1);
     const SrcKind kinds[] = {SrcKind::pps, SrcKind::pps, SrcKind::pps, SrcKind::qc3b, SrcKind::qc35, SrcKind::fixed_pd, SrcKind::qc3};
@@ -373,6 +407,11 @@ static unsigned fuzz(unsigned fuzz_n, const Sens *x) {
     if (u(g) < 0.5) {test_key(r.p.cfg.host_seed, r.p.cfg.host_key); r.p.cfg.host_has_key = true; std::memcpy(r.p.src.seed, r.p.cfg.host_seed, 16); std::memcpy(r.p.src.key, r.p.cfg.host_key, 32);}
     r.p.src.mipps = (const Mipps[]){Mipps::none, Mipps::ok, Mipps::wrong_response, Mipps::timeout_cmd, Mipps::stall, Mipps::id_zero}[g() % 6];
     r.p.src.mipps_fault_cmd = 1 + unsigned(g() % 7);
+    if (x && r.p.src.kind == SrcKind::pps && g() % 4) {
+      test_key(r.p.cfg.host_seed, r.p.cfg.host_key); r.p.cfg.host_has_key = true;
+      std::memcpy(r.p.src.seed, r.p.cfg.host_seed, 16); std::memcpy(r.p.src.key, r.p.cfg.host_key, 32);
+      r.p.src.mipps = Mipps::ok;
+    }
     struct Ev {uint64_t t; int kind; double a;};
     std::vector<Ev> evs;
     const unsigned ne = unsigned(g() % 6);
@@ -389,29 +428,36 @@ static unsigned fuzz(unsigned fuzz_n, const Sens *x) {
           case 4: rr.p.apdo_override_ma = uint32_t(1000 + 3000 * e.a); break;
           case 5: rr.p.extra_conn_w = 1.0 * e.a; break;
           case 6: rr.p.extra_die_w = 4.0 * e.a; break;
-          case 7: rr.p.gauge_forced_invalid[e.a < 0.5 ? 0 : 1] = true; break;
+          case 7: rr.p.gauge_forced_invalid[e.a < 0.5 ? 0 : 1] = true; if (rr.real) rr.p.lim.cell_ocp_hold_ms += 3000; break;   // a lost gauge ends the session within 3 s
           case 8: rr.p.faults.push_back({(const BusFault[]){BusFault::nak, BusFault::timeout, BusFault::stuck, BusFault::bitflip, BusFault::latency}[int(e.a * 5) % 5],
                                          t, t + 2000 + uint64_t(8000 * e.a), 0.5, 40000, 0}); break;
           case 9: rr.sleep_req = true; break;
-          case 10: rr.stall_until = t + 2000 + uint64_t(8000 * e.a); break;
+          case 10: rr.stall_until = t + 2000 + uint64_t(8000 * e.a);   // while the worker hangs only the chip's watchdog and its own limits act
+                   if (rr.real) {rr.p.lim.cell_ocp_hold_ms += rr.p.wd_ms; rr.p.lim.source_hold_ms += rr.p.wd_ms;} break;
           case 11: rr.p.ignore_writes[(const uint8_t[]){reg::BUSOCP, reg::BATOVP, reg::CTRL3, reg::ADC1}[int(e.a * 4) % 4]] = 1; break;
           case 12: rr.p.sag_mv = 0; rr.p.overshoot_mv = 0; rr.p.apdo_override_ma = 0; break;
         }
       }
     };
     apply(r, x);
-    if (ep && unsigned(std::atoi(ep)) == n && r.real) {r.real->trace = true; r.p.wlog = true;}
+    if (ep && size_t(std::atoi(ep)) == n && r.real) {r.real->trace = true; r.p.wlog = true;}
     const Stats s = r.go(30000);
+    on[n] = s.cp_on_ms > 0;
     if (s.violations) {
-      ++bad;
-      if (first.empty()) first = "episode " + std::to_string(n) + ": " + s.v[0];
-      if (bad <= 4) {
-        std::printf("  fuzz episode %u: src %d apdo %u mipps %d socA %.2f rA %.3f rB %.3f T %.0f;", n, int(r.p.src.kind), r.p.src.apdo_max_ma, int(r.p.src.mipps), r.p.pk[0].soc, r.p.pk[0].r_ohm, r.p.pk[1].r_ohm, r.p.pk[0].temp_c);
-        for (const auto &e : evs) std::printf(" ev%d@%llu(%.2f)", e.kind, (unsigned long long)e.t, e.a);
-        std::printf("\n    %s\n", s.v[0].c_str());
-      }
+      char head[200];
+      std::snprintf(head, sizeof head, "src %d apdo %u mipps %d socA %.2f rA %.3f rB %.3f T %.0f;", int(r.p.src.kind), r.p.src.apdo_max_ma, int(r.p.src.mipps),
+                    r.p.pk[0].soc, r.p.pk[0].r_ohm, r.p.pk[1].r_ohm, r.p.pk[0].temp_c);
+      note[n] = head;
+      for (const auto &e : evs) {std::snprintf(head, sizeof head, " ev%d@%llu(%.2f)", e.kind, (unsigned long long)e.t, e.a); note[n] += head;}
+      note[n] += "\n    " + s.v[0];
     }
+  });
+  for (unsigned n = 0; n < fuzz_n; ++n) {
+    ran += on[n];
+    if (note[n].empty()) continue;
+    if (first.empty()) first = "episode " + std::to_string(n);
+    if (++bad <= (std::getenv("CPSIM_SHOW") ? 1000u : 4u)) std::printf("  fuzz episode %u: %s\n", n, note[n].c_str());
   }
-  std::printf("fuzz%s: %u episodes, %u unsafe%s%s\n", x ? " (integrated)" : " (reference)", fuzz_n, bad, first.empty() ? "" : "; first: ", first.c_str());
+  std::printf("fuzz%s: %u episodes (the pump ran in %u), %u unsafe%s%s\n", x ? " (integrated)" : " (reference)", fuzz_n, ran, bad, first.empty() ? "" : "; first: ", first.c_str());
   return bad;
 }

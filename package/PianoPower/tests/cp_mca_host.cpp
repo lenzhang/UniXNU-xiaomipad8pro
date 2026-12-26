@@ -23,7 +23,6 @@ struct Replay {
   PianoMca m{};
   PianoChargeContract contract{};
   ChargeLink buck;
-  PianoCpConfig config{};
   PianoCpState state{};
   PianoCpPlan plan{};
   PianoCpSys sys{};
@@ -39,26 +38,24 @@ struct Replay {
   int temp = 300, vbat = 3688;
   bool after = false, wet = false, dtpt = false, authCurrent = true, pending = false;
 
-  explicit Replay(bool optIn) {
+  Replay() {
     piano_mca_init(&m, 1, 1);
     LinkOptions options;
     options.strictContract = options.health = true;
     options.kick = false;
     options.hv = 1;
+    options.pump = true;
     buck.configure(m, options);
     piano_mca_link(&m, 1);
     m.board_allowed = 1;
     m.board_done = 7;
-    piano_mca_allow_cp(1, 1); // allowlist would accept a QC pulse if the planner misclassified the source
     piano_contract_init(&contract);
     piano_contract_link(&contract, 1);
     piano_contract_allow_firmware_pdos(&contract, 1);
-    piano_cp_config_default(&config);
     piano_cp_init(&state);
-    config.mca = optIn;
-    config.qc3 = config.mipps = 1;
     state.was_awake = 1;
-    driver.armed = driver.present = driver.ctrl2_valid = 1;
+    sys = {};
+    driver.present = driver.ctrl2_valid = 1;
     board.version = PIANO_BOARD_TEMPS_VERSION;
     board.valid = 1u << PIANO_BOARD_TEMP_CONNECTOR;
     board.milli_c[PIANO_BOARD_TEMP_CONNECTOR] = 31000;
@@ -160,6 +157,7 @@ struct Replay {
     view.packsMs = now;
     view.board = &board;
     if (held) {
+      view.cpBuckOwned = true;
       view.cpBuckIclMa = uint16_t(plan.out.buck_icl_ma);
       view.cpBuckFccMa = uint16_t(plan.out.buck_fcc_ma);
     }
@@ -196,28 +194,29 @@ struct Replay {
     sys.volt_pending |= pending;
     sys.mipps_cleanup_pending = piano_mipps_cleanup_pending(&auth);
     piano_mipps_fill_cp_in(&auth, 1, &driver);
+    sys.verify_idle = 1;
+    sys.pd_authenticated = authCurrent && auth.verified && auth.cleared;
     const bool current = observation.current(sys, m.links, buck.st.attach_ms);
     observation.fill(sys, contract, state, authCurrent && auth.verified && auth.cleared && !sys.mipps_cleanup_pending, current);
     sys.buck_readback = current && observation.cycle != buckCycle && observation.iclMa >= 0 && observation.iclMa <= 500;
     if (current) ack.fill(sys, observation, attach);
-    piano_cp_decide(&config, &sys, &driver, &state, &plan);
-    CHECK(!(plan.out.req_valid & PIANO_CPS_REQ_QC_PULSE));
+    piano_cp_decide(&sys, &driver, &state, &plan);
   }
 
   void startRequest() {
     step();
     CHECK(state.state == PIANO_CPS_BUCK_HOLD && !sys.contract_valid);
     CHECK(plan.out.req_valid & PIANO_CP_REQ_BUCK);
-    CHECK(!buckStep(true, false) && buck.plan.icl_ma == 500 && buck.plan.fcc_ma == 500);
+    CHECK(!buckStep(true, false) && buck.plan.icl_ma == 0 && buck.plan.fcc_ma == 500);
     step();
     CHECK(state.state == PIANO_CPS_BUCK_HOLD && (buck.st.pending & kCurrents));
-    piano_charge_ack(&buck.st, PIANO_CHG_ICL, 500, 0);
+    piano_charge_ack(&buck.st, PIANO_CHG_ICL, 0, 0);
     piano_charge_ack(&buck.st, PIANO_CHG_FCC, 500, 0);
     buckCycle = m.cycles;
     cycle();  // ACKed limits, but the charger still reads 1500 mA
     step();
     CHECK(state.state == PIANO_CPS_BUCK_HOLD && !sys.buck_readback);
-    icl = fcc = 500;
+    icl = 0; fcc = 500;
     cycle();
     step();
     CHECK(state.state == PIANO_CPS_SET_START && !(plan.out.req_valid & PIANO_CP_REQ_PPS));
@@ -281,11 +280,12 @@ struct Replay {
 };
 
 void lifecycle() {
-  Replay daily(false);
+  Replay daily;
+  daily.authCurrent = false;
   daily.step();
   CHECK(daily.state.state == PIANO_CPS_IDLE && !daily.plan.mca_authority && !daily.sys.contract_valid);
 
-  Replay b(true);
+  Replay b;
   b.running();
   b.driver.adc.ibus_ma = PIANO_CPS_STAGE_IBUS_MA;
   const uint64_t firstAck = b.ack.atMs;
@@ -312,23 +312,23 @@ void lifecycle() {
   b.ack.fill(other, stale, b.attach);
   CHECK(!other.pps_taken_word && !other.pps_ack_ms);
 
-  b.vbat = 4350;  // 4387 mV normal CV, with its 40 mV entry margin
+  b.vbat = 4505;  // the fast profile's 4540 mV CV, with its 40 mV entry margin
   PianoCpSys cv = b.sys;
   cv.vbat_max_mv = b.vbat;
-  b.driver.adc.ibus_ma = int32_t(piano_cp_ibat_target(&b.config, &cv, &b.driver, &b.state, 1, 7680) / 2);
+  b.driver.adc.ibus_ma = int32_t(piano_cp_ibat_target(&cv, &b.driver, &b.state, 1, 7680) / 2);
   b.now += 800;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CV);
-  b.driver.adc.ibus_ma = PIANO_CPS_STAGE_IBUS_MA;
+  b.driver.adc.ibus_ma = 3600;   // within the regulator's band: only the renewal is due
   b.now = b.ack.atMs + PIANO_CPS_PPS_REFRESH_MS;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CV && (b.plan.out.req_valid & PIANO_CP_REQ_PPS) && b.plan.pps_word == word);
   b.send();
   b.cycle();
   b.step();
-  b.driver.armed = 0;
+  b.soc = 80;   // the 80 % hold
   b.step();
-  CHECK(b.state.state == PIANO_CPS_STOPPING && b.plan.exit_reason == PIANO_CPS_EXIT_DISARM && !b.plan.handback);
+  CHECK(b.state.state == PIANO_CPS_STOPPING && b.plan.exit_reason == PIANO_CPS_EXIT_HEALTH && !b.plan.handback);
   b.driver.switching = 0;
   b.now += 499;
   b.step();
@@ -336,8 +336,8 @@ void lifecycle() {
   b.now++;
   b.driver.stop_proven = 1;
   b.step();
-  CHECK(b.plan.handback && !b.plan.owns_volt && !b.plan.mca_authority && b.plan.handback_prop == PIANO_CHG_PPS);
-  piano_charge_cp_handback(&b.buck.st, b.plan.handback_prop, b.plan.handback_value, b.now);
+  CHECK(b.plan.handback && !b.plan.owns_volt && !b.plan.mca_authority && b.plan.handback_word);
+  piano_charge_cp_handback(&b.buck.st, b.plan.handback_word, b.now);
   CHECK(!b.buckStep(false)); // the raw-unmapped buck first lowers its transition ICL
   b.cycle();
   CHECK(b.buckStep(false) && b.busMv == 5000);
@@ -348,10 +348,10 @@ void lifecycle() {
 
 void gatesAndStops() {
   for (unsigned test = 0; test < 13; ++test) {
-    Replay b(true);
+    Replay b;
     switch (test) {
-    case 0: b.driver.armed = 0; break;
-    case 1: b.temp = 420; break;
+    case 0: b.auth.verified = 0; break;
+    case 1: b.temp = 450; break;
     case 2: b.soc = 77; break;
     case 3: b.wet = true; b.cycle(); break;
     case 4: b.dtpt = true; break;
@@ -362,13 +362,13 @@ void gatesAndStops() {
     case 9: b.contract.notify_pending = 1; break;
     case 10: b.now += CpMcaObservation::kFreshMs + 1; break;
     case 11: b.pdState = 1; b.cycle(); break;
-    case 12: b.observation.pdo[0][1] = b.observation.pdo[1][1] = 8200; break;
+    case 12: b.observation.pdo[0][1] = b.observation.pdo[1][1] = 7600; break;   // below 2 x cell + 300
     }
     b.step();
     CHECK(b.state.state == PIANO_CPS_IDLE);
   }
   for (unsigned test = 0; test < 9; ++test) {
-    Replay b(true);
+    Replay b;
     b.running();
     unsigned why = PIANO_CPS_EXIT_SAFETY;
     switch (test) {
@@ -393,10 +393,10 @@ void gatesAndStops() {
     b.driver.ctrl2_valid = b.driver.stop_proven = 1;
     b.driver.faults = 0;
     b.step();
-    CHECK(bool(b.plan.handback) == (test < 7) && b.state.state == PIANO_CPS_LATCHED);
+    CHECK(bool(b.plan.handback) == (test < 7) && b.state.state == (test == 7 ? PIANO_CPS_IDLE : PIANO_CPS_LATCHED));
   }
 
-  Replay none(true);
+  Replay none;
   none.startRequest();
   none.state.active_src = PIANO_CPS_SRC_NONE;
   none.step();
@@ -405,7 +405,7 @@ void gatesAndStops() {
 }
 
 void failedRenewal() {
-  Replay b(true);
+  Replay b;
   b.running();
   const uint64_t ok = b.ack.atMs;
   b.now = ok + PIANO_CPS_PPS_REFRESH_MS;
@@ -430,43 +430,42 @@ void boardFreshness() {
   b.period_ms = 5000;
   b.age_ms[PIANO_BOARD_TEMP_CONNECTOR] = 3280;
   b.age_ms[PIANO_BOARD_TEMP_CONNECTOR2] = 5200;
-  CHECK(CpMcaObservation::boardFresh(b, true, 300, PIANO_BOARD_TEMP_CONNECTOR, true));
-  CHECK(CpMcaObservation::boardFresh(b, true, 700, PIANO_BOARD_TEMP_CONNECTOR2, true));
-  CHECK(!CpMcaObservation::boardFresh(b, true, 300, PIANO_BOARD_TEMP_CONNECTOR, false));
+  CHECK(CpMcaObservation::boardFresh(b, true, 300, PIANO_BOARD_TEMP_CONNECTOR));
+  CHECK(CpMcaObservation::boardFresh(b, true, 700, PIANO_BOARD_TEMP_CONNECTOR2));
   b.age_ms[PIANO_BOARD_TEMP_CONNECTOR] = 7501;
-  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR, true));
+  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR));
   b.age_ms[PIANO_BOARD_TEMP_CONNECTOR] = 2000;
   b.period_ms = 30000;
-  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR, true));
+  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR));
   b.period_ms = 5000;
   b.state = PIANO_BOARD_TEMPS_STOPPED;
-  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR, true));
+  CHECK(!CpMcaObservation::boardFresh(b, true, 0, PIANO_BOARD_TEMP_CONNECTOR));
   b.state = PIANO_BOARD_TEMPS_RUNNING;
-  CHECK(!CpMcaObservation::boardFresh(b, false, 0, PIANO_BOARD_TEMP_CONNECTOR, true));
+  CHECK(!CpMcaObservation::boardFresh(b, false, 0, PIANO_BOARD_TEMP_CONNECTOR));
 }
 void busOcpTracksLiveCurrent() {
-  Replay b(true);
+  Replay b;
   b.running();
   b.driver.adc.ibus_ma = 4200;
-  b.temp = 440;  // 44.0 C derates target to 4500 mA (2250 mA bus) while live ibus is still 4200 mA
+  b.temp = 100;  // 10.0 C: the stock 8-13 C row, 4520 mA less the buck's 1000 (1760 mA bus), while live ibus is still 4200 mA
   b.now += 800;
   b.step();
   CHECK(b.state.state == PIANO_CPS_CC);
-  CHECK(b.plan.ibus_target_ma == 2250);
-  // BUSOCP must stay above live 4200 mA + 1000 mA margin (= 5000 mA), NEVER slashed to 3250 mA!
+  CHECK(b.plan.ibus_target_ma == 1760);
+  // BUSOCP must stay above live 4200 mA + 1000 mA margin (= 5000 mA), never slashed to the new target's
   CHECK(b.state.busocp_ma >= 5000);
-  // Once PPS steps down and live ibus follows to 2200 mA, BUSOCP lowers safely to 3250 mA
-  b.driver.adc.ibus_ma = 2200;
+  // Once PPS steps down and live ibus follows to 1700 mA, BUSOCP follows the target
+  b.driver.adc.ibus_ma = 1700;
   b.now += 800;
   b.step();
-  CHECK(b.state.busocp_ma == 3250);
+  CHECK(b.state.busocp_ma >= 2750 && b.state.busocp_ma <= 3000);
 }
 void consecutiveStepDownRenewsLease() {
-  Replay b(true);
+  Replay b;
   b.running();
   const uint64_t startAck = b.ack.atMs;
   b.driver.adc.ibus_ma = 4600;
-  b.temp = 425;  // 42.5 C derates target to 8000 mA (4000 mA bus) -> consecutive 700 ms step-downs
+  b.temp = 150;  // 15.0 C: the stock 13-18 C row, 7232 mA (3616 mA bus) -> consecutive 700 ms step-downs
   for (unsigned i = 0; i < 14; ++i) {
     b.now += 750;
     b.step();
@@ -489,74 +488,6 @@ void consecutiveStepDownRenewsLease() {
   CHECK(b.now >= startAck + PIANO_CPS_PPS_EXPIRE_MS + 1000);
   CHECK(b.state.pps_confirmed_ms > startAck);
 }
-void aggressiveRetryAndRamp() {
-  // OWNER-0450: prompt 3 s wake settle, 5 s fallback retry, 15 s transient-fault retry up to 5 faults/attach,
-  // while LOST/STUCK still latch immediately and hard thermal/OCP exits remain intact.
-  Replay b(true);
-  b.running();
-  const uint64_t t0 = b.now;
-  // Transient HW fault -> stops cleanly and retries after 15 s (not 60 s), staying unlatched for up to 4 transient faults
-  for (unsigned attempt = 0; attempt < 4; ++attempt) {
-    b.driver.faults = PIANO_CP_FAULT_HW;
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_STOPPING && b.plan.exit_reason == PIANO_CPS_EXIT_PUMP_FAULT);
-    b.driver.switching = 0;
-    b.driver.stop_proven = 1;
-    b.driver.faults = 0;
-    b.now += PIANO_CP_GUARD_MS + 10;
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_IDLE && !b.plan.latched);
-    CHECK(b.state.retry_ms == b.now + 15000);
-    // Complete guarded 5 V handback so contract_transition clears and bus is back at 5 V
-    b.busMv = 5000;
-    b.buck.st.hv = PIANO_CHG_HV_OFF;
-    b.buck.st.contract_transition = 0;
-    b.buck.st.contract_mode_change = 0;
-    b.contract.updated_ms = b.now;
-    // Must not restart before 15 s
-    b.now += 14000;
-    b.contract.updated_ms = b.now;
-    b.cycle();
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_IDLE);
-    // Restarts cleanly at 15 s!
-    b.now += 1100;
-    b.contract.updated_ms = b.now;
-    b.cycle();
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_BUCK_HOLD);
-    b.icl = b.fcc = 500;
-    piano_charge_ack(&b.buck.st, PIANO_CHG_ICL, 500, 0);
-    piano_charge_ack(&b.buck.st, PIANO_CHG_FCC, 500, 0);
-    b.buckCycle = b.m.cycles;
-    b.cycle();
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_SET_START);
-    b.now += 10;
-    b.step();
-    b.send(0);
-    b.busMv = 7680;
-    b.cycle();
-    b.step();
-    b.step();
-    b.driver.switching = 1;
-    b.step();
-    b.now += 350;
-    b.driver.adc.ibus_ma = 800;
-    b.step();
-    CHECK(b.state.state == PIANO_CPS_CC);
-  }
-  // 5th transient fault latches for the attach
-  b.driver.faults = PIANO_CP_FAULT_HW;
-  b.step();
-  b.driver.switching = 0;
-  b.driver.stop_proven = 1;
-  b.driver.faults = 0;
-  b.now += PIANO_CP_GUARD_MS + 10;
-  b.step();
-  CHECK(b.state.state == PIANO_CPS_LATCHED && b.plan.latched);
-  CHECK(b.now > t0);
-}
 // chgfast ONE change (2026-12-01): the send-time verdict of the session's own word. A PPS word above the 5000 mA budget whose
 // only failing term is the auth is sent clamped to 5000 mA (the Run 5 word), never dropped in silence; a genuine held/safe/
 // mcaSafe refusal still drops and names its term.
@@ -565,7 +496,7 @@ void wordGate()
   const uint32_t run5ish = (7960u / 20) << 16 | 6000u / 50;   // 7960 mV / 6000 mA: tonight's ask, at the verified budget
   // (i) the auth alone not current: sent, clamped to 5000 mA, same voltage
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, true, true, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, false);
     CHECK(v.send && v.clamped);
     CHECK(v.word == ((7960u / 20) << 16 | 5000u / 50));
@@ -573,43 +504,37 @@ void wordGate()
   }
   // the auth current: the 6000 mA word goes out as asked, unclamped
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, true, true, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, true);
     CHECK(v.send && !v.clamped && v.word == run5ish);
   }
   // a word at or below 5000 mA with the auth not current: sent unclamped (the original clause could not have dropped it either)
   {
     const uint32_t word = (8100u / 20) << 16 | 5000u / 50;
-    const CpWordVerdict v = cp_word_gate(true, word, 6000, true, true, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(word, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, false);
     CHECK(v.send && !v.clamped && v.word == word);
   }
   // (ii) a genuine safety false drops, naming the term
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, false, true, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, false, true, false, false, false, false, false, false,
                                          false, true, true, true, true, true, true);
     CHECK(!v.send && !v.clamped && !std::strcmp(v.why, "held"));
   }
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, true, true, true, false, false, true, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, true, false, false, true, false, false, false,
                                          false, true, true, true, true, true, true);
     CHECK(!v.send && !std::strcmp(v.why, "safe(safety-stop)"));
   }
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, true, false, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, false, false, false, false, false, false, false,
                                          false, true, false, false, true, true, true);
     CHECK(!v.send && !std::strcmp(v.why, "safe(running,charge-enable,lpd)"));
   }
   {
-    const CpWordVerdict v = cp_word_gate(true, run5ish, 6000, true, true, true, false, false, false, false, false, false,
+    const CpWordVerdict v = cp_word_gate(run5ish, 6000, true, true, false, false, false, false, false, false,
                                          false, true, true, true, true, false, true);
     CHECK(!v.send && !std::strcmp(v.why, "mcaSafe"));
-  }
-  // a QC pulse never clamps: with every gate but the auth holding it goes out
-  {
-    const CpWordVerdict v = cp_word_gate(false, PIANO_CHG_QC_UP, 6000, true, true, true, false, false, false, false, false,
-                                         false, false, true, true, true, true, true, false);
-    CHECK(v.send && !v.clamped && v.word == PIANO_CHG_QC_UP);
   }
 }
 // chgalign round 3 item 2 (2026-12-01): the 6 A budget exists only on a PD_VERIFIED re-read from the firmware completed
@@ -645,7 +570,7 @@ void postStartVerified()
 // (PianoMca.c piano_mca_receive, after advance()), so the bus (field 0, the policy's attach term) is re-read at once instead
 // of after the whole pass-through; before, piano_mca_refresh only set refresh_wanted and finish() honored it at the cycle end.
 void notificationRestartsAtAnswerBoundary() {
-  Replay b(true);
+  Replay b;
   uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
   uint8_t notify[16]{};
   piano_contract_put32(notify, PIANO_MCA_OWNER);
@@ -706,7 +631,7 @@ void notificationRestartsAtAnswerBoundary() {
 // answer cannot pin the cycle at field 0: the third notification goes back to the old wait-for-the-cycle-end path, the cycle
 // completes (cycles counts, the 5 s sweep's decisions and the cp capture keep their pacing), and the counter resets.
 void notificationStormStillCompletesCycles() {
-  Replay b(true);
+  Replay b;
   uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
   uint8_t notify[16]{};
   piano_contract_put32(notify, PIANO_MCA_OWNER);
@@ -748,7 +673,6 @@ int main()
   boardFreshness();
   busOcpTracksLiveCurrent();
   consecutiveStepDownRenewsLease();
-  aggressiveRetryAndRamp();
   wordGate();
   postStartVerified();
   notificationRestartsAtAnswerBoundary();

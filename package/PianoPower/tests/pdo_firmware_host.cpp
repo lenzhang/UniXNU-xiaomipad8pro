@@ -512,16 +512,15 @@ static void mippsVendorObject() {
     CHECK(b.contract.mv == 5000 && b.contract.ma == 3250 && b.contract.pdos == 7 && !b.contract.offer_rejects);
     CHECK(b.link.in.contract_protocol == PIANO_CONTRACT_PPS && !(b.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED));
     CHECK(b.icl <= 1500 && !b.voltageRequests && b.bus == 5000);
-    // the pump's source view at this 5 V: a valid PPS contract and the 3.3-11 V APDO; held until the ladder is ready
+    // the pump's view at this 5 V: a valid contract; its PPS object comes from the codec's observation (cp_mca_host)
     PianoCpSys y{};
     piano_charge_cp_sys(&b.link.cfg, &b.link.in, &b.link.st, &y);
-    CHECK(y.contract_valid && y.contract_pps && y.src_kind == PIANO_CPS_SRC_PPS && y.apdo_max_mv == 11000 && y.apdo_ma == 5000);
-    CHECK(y.ladder_hold && b.link.st.ladder == PIANO_CHG_LAD_5V_CONTRACT);
+    CHECK(y.contract_valid && y.src_kind == PIANO_CPS_SRC_NONE && b.link.st.ladder == PIANO_CHG_LAD_5V_CONTRACT);
     for (unsigned i = 0; i < 16 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
     CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1 && b.wrote(PIANO_CHG_PD_FIXED, 9000));
     CHECK(b.link.st.ladder_obj == 2 && b.contract.object == 2 && b.link.st.ladder == PIANO_CHG_LAD_9V);
     piano_charge_cp_sys(&b.link.cfg, &b.link.in, &b.link.st, &y);
-    CHECK(!y.ladder_hold);   // the pump may start from the confirmed 9 V (Ubuntu cp_try_start with hv ON)
+    CHECK(y.contract_valid);
   }
 }
 
@@ -587,14 +586,14 @@ static void ladderOrder() {
     CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1 && b.link.st.ladder_obj == 2 && b.contract.object == 2);
     CHECK(b.link.in.mipps_pending && seen(b.ladders, {PIANO_CHG_LAD_5V_READY, PIANO_CHG_LAD_9V_ASKED, PIANO_CHG_LAD_9V}));
   }
-  // 2. the pump first: an armed pump that would start from this 5 V holds the buck's 9 V (cp_try_start before apply_policy)
+  // 2. the pump first: a pump that would start from this 5 V holds the buck's 9 V (cp_try_start before apply_policy)
   {
     Bench b(true, 1, true); b.mcaPdos = true; b.cpFirst = true;
     for (unsigned i = 0; i < 12; ++i) b.tick();
     CHECK(!b.voltageRequests && b.link.st.ladder == PIANO_CHG_LAD_5V_READY);
     PianoCpSys y{};
     piano_charge_cp_sys(&b.link.cfg, &b.link.in, &b.link.st, &y);
-    CHECK(!y.ladder_hold && y.src_kind == PIANO_CPS_SRC_PPS);   // the pump may start here, on the listed 3.3-11 V APDO
+    CHECK(y.contract_valid);
     b.cpFirst = false;   // it cannot (or ended): the buck's 9 V follows
     for (unsigned i = 0; i < 12 && b.link.st.hv != PIANO_CHG_HV_ON; ++i) b.tick();
     CHECK(b.link.st.hv == PIANO_CHG_HV_ON && b.voltageRequests == 1);
@@ -606,7 +605,7 @@ static void ladderOrder() {
     CHECK(!b.voltageRequests && b.bus == 5000 && b.link.st.ladder == PIANO_CHG_LAD_5V);
     PianoCpSys y{};
     piano_charge_cp_sys(&b.link.cfg, &b.link.in, &b.link.st, &y);
-    CHECK(y.ladder_hold && !y.contract_valid);
+    CHECK(!y.contract_valid);
   }
   // 4. an object the latest 0x21011 list does not advertise is never requested: the offer had 9 V, this cycle's list does not
   {

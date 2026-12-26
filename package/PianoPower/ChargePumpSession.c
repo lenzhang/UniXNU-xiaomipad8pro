@@ -318,7 +318,9 @@ static void finish(Ctx *x)
                       why == PIANO_CPS_EXIT_TAPER || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
     uint8_t *strikes = guard_strikes(s, why);
     if (!clean && !strikes && !(why == PIANO_CPS_EXIT_START_FAIL && s->errors)) s->total_errors++;
-    if (!clean && (why == PIANO_CPS_EXIT_I2C || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_ENABLE_FAIL)) s->consecutive_i2c++;
+    /* the chip's own failures: a bus error, a missed deadline, no current, or the stage off without a protection flag */
+    if (!clean && (why == PIANO_CPS_EXIT_I2C || why == PIANO_CPS_EXIT_WATCHDOG || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_ENABLE_FAIL ||
+                   (why == PIANO_CPS_EXIT_PUMP_FAULT && !s->exit_faults))) s->consecutive_i2c++;
     if (!clean && (why == PIANO_CPS_EXIT_START_FAIL || why == PIANO_CPS_EXIT_BUCK || why == PIANO_CPS_EXIT_STALL)) s->start_fails++;
     int guard_latched = 0;
     if (same_source && strikes) {
@@ -327,8 +329,8 @@ static void finish(Ctx *x)
     }
     const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->consecutive_i2c >= PIANO_CPS_I2C_ERRORS_MAX ||
         s->start_fails >= START_FAILS_MAX || why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
-        why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_WATCHDOG ||
-        why == PIANO_CPS_EXIT_CELL_OCP || why == PIANO_CPS_EXIT_BUS_HIGH || why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK);
+        why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_CELL_OCP ||
+        ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults) ||   /* a protection flag, or 11 V */ why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK);
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->taper_polls = 0; s->stall_polls = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->buck_step = 0;
@@ -385,7 +387,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         iabs(y->ibat_a_ma) < PIANO_CPS_CELL_OCP_MA && iabs(y->ibat_b_ma) < PIANO_CPS_CELL_OCP_MA &&
         !(d->switching && adc_has(d, PIANO_CP_ADC_VBUS) && y->vbat_max_mv > 0 &&
           (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV ||
-           d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_REQ_MARGIN_MV)))
+           d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV)))
         return PIANO_CPS_EXIT_LOAN;
     if (d->lost) return PIANO_CPS_EXIT_LOST;
     if (d->faults & PIANO_CP_FAULT_KICK_LATE) {*faults = d->faults; return PIANO_CPS_EXIT_WATCHDOG;}
@@ -424,8 +426,10 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     }
     if (d->switching && adc_has(d, PIANO_CP_ADC_VBUS) && y->vbat_max_mv > 0 &&
         (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV ||
-         d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV))
+         d->adc.vbus_mv > 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV)) {
+        if (d->adc.vbus_mv >= (int32_t)PIANO_CPS_REQ_MAX_MV) *faults = PIANO_CP_FAULT_HW;
         return PIANO_CPS_EXIT_BUS_HIGH;
+    }
     if (!y->pd_authenticated || !y->verify_idle || !d->mipps_verified) return PIANO_CPS_EXIT_AUTH_LOST;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
     if (!y->mca_ready || (s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv || s->req_ma > y->apdo_ma)))
@@ -456,8 +460,8 @@ static uint8_t start_gate(Ctx *x)
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_GATE_GAUGES;
     const unsigned entry = y->soc_entry_max ? umin(y->soc_entry_max, PIANO_CPS_SOC_ENTRY) : PIANO_CPS_SOC_ENTRY;
     if (y->soc_pct < 0 || (unsigned)y->soc_pct >= entry) return PIANO_CPS_GATE_SOC;
-    if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 || y->vbat_max_mv > PIANO_CPS_VBAT_START_MAX_MV ||
-        y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
+    if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 || y->vbat_max_mv > PIANO_CPS_VBAT_START_MAX_MV)
+        return PIANO_CPS_GATE_CELL_VOLTS;
     if (s->cell_zone < PIANO_CPS_TBAT_MIN || y->t_warm_dc >= 10 * PIANO_CPS_TBAT_MAX) return PIANO_CPS_GATE_BATTERY_TEMP;
     if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return PIANO_CPS_GATE_CONNECTOR;
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return PIANO_CPS_GATE_DIE_TEMP;
@@ -466,7 +470,9 @@ static uint8_t start_gate(Ctx *x)
     if (!restart_margin(y, s)) return PIANO_CPS_GATE_RETRY;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
     if (!start || y->apdo_ma < PIANO_CPS_APDO_MIN_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
-    return piano_cp_ibat_target(y, d, s, 0, start) > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;
+    const uint32_t target = piano_cp_ibat_target(y, d, s, 0, start);   /* selects the profile, and with it the cells' float */
+    if (y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
+    return target > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;
 }
 
 /* the bus OCP for the bus target: max(target, live ibus) + 1000, within [1000, 7000], reprogrammed on a step's move.

@@ -195,7 +195,6 @@ struct Rig {
   I2cBus i2c{bus.io()};
   Sc8541 drv{Sc8541::Clock{&bus, nowMs}};
   Rig() { bus.devs = {&cp, &gauge}; }
-  void armAll() { drv.arm.bootArg = true; drv.arm.sysctl = true; }
   void advanceMs(unsigned ms) { bus.clk.us += uint64_t(ms) * 1000; cp.tick(); }
   void hook() { i2c.setHook([](void *ctx, I2cBus &b) { static_cast<Sc8541 *>(ctx)->beforeBusTransaction(b); }, &drv); }
 };
@@ -241,54 +240,20 @@ static void testGaugeNeverWritten()
   CHECK(r.bus.starts == 0 && r.gauge.writes == 0, "no bus activity for a refused write");
 }
 
-static void testProbeAndUnarmed()
+static void testProbe()
 {
   Rig r;
   CHECK(r.drv.probe(r.i2c) && r.drv.present(), "probe reads id 0x41");
   CHECK(r.cp.writes == 0, "probe writes nothing");
-  for (int mode = 0; mode < 3; ++mode) {
-    Rig q;
-    q.drv.arm.bootArg = mode == 1;
-    q.drv.arm.sysctl = mode == 2;
-    q.drv.probe(q.i2c);
-    CHECK(!q.drv.start(q.i2c, 3500), "start refused unarmed (mode %d)", mode);
-    CHECK(q.cp.writes == 0, "unarmed: no SC8541 write at all (mode %d, %u writes)", mode, q.cp.writes);
-    CHECK(q.drv.takeFaults() & PIANO_CP_FAULT_UNARMED, "unarmed fault reported");
-    CHECK(!q.drv.setBusOcp(q.i2c, 4000) && !q.drv.kick(q.i2c) && q.cp.writes == 0,
-          "unarmed: setBusOcp and kick write nothing (mode %d, %u writes)", mode, q.cp.writes);
-    q.advanceMs(PIANO_CP_GUARD_MS + 1);
-    q.drv.guard(q.i2c);
-    CHECK(q.cp.writes == 0, "unarmed: the guard writes nothing (mode %d)", mode);
-  }
-  {
-    // disarmed while switching: no further write but the stop
-    Rig d;
-    d.armAll();
-    d.drv.probe(d.i2c);
-    d.drv.start(d.i2c, 3500);
-    d.drv.arm.sysctl = false;
-    const size_t w = d.cp.writeLog.size();
-    CHECK(!d.drv.setBusOcp(d.i2c, 4000), "disarmed: setBusOcp refused");
-    bool other = false;
-    for (size_t i = w; i < d.cp.writeLog.size(); ++i) other |= d.cp.writeLog[i] != PIANO_CP_REG_CTRL2;
-    CHECK(!other, "disarmed: the only write is the CTRL2 stop");
-    CHECK(!d.cp.chgEn && !d.drv.switching(), "disarmed while switching: the refused write stops the stage");
-    d.advanceMs(PIANO_CP_KICK_MS);
-    const size_t w2 = d.cp.writeLog.size();
-    d.drv.kick(d.i2c);
-    CHECK(d.cp.writeLog.size() == w2, "disarmed and stopped: no watchdog write");
-  }
   Rig bad;
   bad.cp.regs[PIANO_CP_REG_DEVICE] = 0x42;
   CHECK(!bad.drv.probe(bad.i2c) && (bad.drv.takeFaults() & PIANO_CP_FAULT_ID), "a wrong id is not the SC8541");
-  bad.armAll();
   CHECK(!bad.drv.start(bad.i2c, 3500) && bad.cp.writes == 0, "not present: no write");
 }
 
 static void testStart()
 {
   Rig r;
-  r.armAll();
   r.drv.probe(r.i2c);
   CHECK(r.drv.start(r.i2c, 3500), "start");
   CHECK(r.drv.switching(), "switching after start");
@@ -327,7 +292,6 @@ static void testStart()
 static void testVacOvp()
 {
   Rig r;
-  r.armAll();
   r.cp.regs[PIANO_CP_REG_USBOVP] = 0xe0;
   r.drv.probe(r.i2c);
   CHECK(!r.drv.start(r.i2c, 3500), "start refused on a non-stock VAC OVP");
@@ -338,7 +302,6 @@ static void testVacOvp()
 static void testReadback()
 {
   Rig r;
-  r.armAll();
   r.cp.stuckReg = PIANO_CP_REG_BUSOVP;
   r.drv.probe(r.i2c);
   CHECK(!r.drv.start(r.i2c, 3500), "start fails on a read-back mismatch");
@@ -353,7 +316,6 @@ static void testReadback()
 static void testNak()
 {
   Rig r;
-  r.armAll();
   r.drv.probe(r.i2c);
   r.cp.nackAddrCount = 1;
   CHECK(!r.drv.start(r.i2c, 3500), "start fails on one NAK");
@@ -363,7 +325,6 @@ static void testNak()
   r.drv.guard(r.i2c);
   CHECK(r.drv.start(r.i2c, 3500), "start works after the NAK");
   Rig q;
-  q.armAll();
   q.drv.probe(q.i2c);
   q.cp.nackAddrCount = 100;
   q.drv.start(q.i2c, 3500);
@@ -389,7 +350,6 @@ static void testStuckBus()
 static void testStopStuck()
 {
   Rig r;
-  r.armAll();
   r.drv.probe(r.i2c);
   r.drv.start(r.i2c, 3500);
   r.advanceMs(100);
@@ -404,25 +364,49 @@ static void testStopStuck()
   CHECK(r.drv.guard(r.i2c), "second guard: clear");
 }
 
+// A pump lost on an earlier attach (three bus errors in a row) gets one new try per attach, and only when its id reads and CHG_EN and
+// BYPASS read clear twice. renew() writes nothing.
+static void testRenew()
+{
+  const auto lose = [](Rig &r) {
+    uint8_t v = 0;
+    CHECK(r.drv.probe(r.i2c), "probe");
+    r.cp.nackAddrCount = 1000;
+    for (int i = 0; i < 3; ++i) r.drv.readCtrl2(r.i2c, &v);
+    CHECK(r.drv.lost(), "three errors in a row: lost");
+    r.drv.takeFaults();
+  };
+  Rig fine;
+  CHECK(fine.drv.probe(fine.i2c) && fine.drv.renew(fine.i2c), "nothing to renew");
+  Rig r;
+  lose(r);
+  CHECK(!r.drv.renew(r.i2c) && r.drv.lost(), "the chip still does not answer: lost stays");
+  r.cp.nackAddrCount = 0;
+  CHECK(!r.drv.start(r.i2c, 3500) && !r.cp.writes, "no start while lost");
+  r.cp.chgEn = true;
+  r.advanceMs(100);
+  CHECK(!r.drv.renew(r.i2c) && r.drv.lost(), "CHG_EN reads set: lost stays");
+  r.cp.chgEn = false;
+  r.cp.regs[PIANO_CP_REG_DEVICE] = 0x42;
+  CHECK(!r.drv.renew(r.i2c) && r.drv.lost(), "another id: lost stays");
+  r.cp.regs[PIANO_CP_REG_DEVICE] = PIANO_CP_DEVICE_ID;
+  CHECK(r.drv.renew(r.i2c) && !r.drv.lost() && !r.cp.writes, "id and CTRL2 fine: usable again, nothing written");
+  CHECK(r.drv.start(r.i2c, 3500), "and it starts");
+}
+
 static void testPhysicalProof()
 {
   Rig hot;
-  hot.drv.verifyHardware = true;
-  hot.armAll();
   hot.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_TDIE + 1] = 230; // 115.0 C
   CHECK(hot.drv.probe(hot.i2c) && !hot.drv.start(hot.i2c, 3500) && !hot.cp.chgEn,
         "hot die refuses physical enable");
   Rig interrupted;
-  interrupted.drv.verifyHardware = true;
-  interrupted.armAll();
   CHECK(interrupted.drv.probe(interrupted.i2c) && interrupted.drv.start(interrupted.i2c, 3500), "start with readback delay");
   interrupted.drv.stop(interrupted.i2c, 0);
   CHECK(!interrupted.cp.chgEn && interrupted.drv.stopPending(), "stop cancels an enable before CTRL2 reads set");
   for (unsigned fault = 0; fault < 3; ++fault) {
     Rig r;
-    r.drv.verifyHardware = true;
-    r.armAll();
-    CHECK(r.drv.probe(r.i2c) && r.drv.start(r.i2c, 3500), "opt-in start");
+    CHECK(r.drv.probe(r.i2c) && r.drv.start(r.i2c, 3500), "start");
     piano_cp_in in{};
     r.drv.pollSwitching(r.i2c);
     r.drv.fill(&in);
@@ -456,7 +440,6 @@ static void testPhysicalProof()
 static void testBusOcp()
 {
   Rig r;
-  r.armAll();
   r.drv.probe(r.i2c);
   r.drv.start(r.i2c, 3500);
   r.drv.setBusOcp(r.i2c, 7500); CHECK(r.drv.busOcpMa() == 7000 && (r.cp.regs[PIANO_CP_REG_BUSOCP] & 0x1f) == 24, "7500 -> 7000");
@@ -468,7 +451,6 @@ static void testBusOcp()
 static void testAdc()
 {
   Rig r;
-  r.armAll();
   r.drv.probe(r.i2c);
   r.drv.start(r.i2c, 3500);
   auto put = [&](unsigned ch, uint16_t raw) { r.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * ch] = uint8_t(raw >> 8); r.cp.regs[PIANO_CP_REG_ADC_BASE + 2 * ch + 1] = uint8_t(raw); };
@@ -523,7 +505,6 @@ static void testWatchdogUnderLoad()
   {
     // the test's own sensitivity: without the bus hook, 12 x 40 ms of gauge stretching delays the kick past its period
     Rig n;
-    n.armAll();
     n.drv.probe(n.i2c);
     n.drv.start(n.i2c, 3500);
     const uint64_t gap = runLoad(n, 40);
@@ -531,7 +512,6 @@ static void testWatchdogUnderLoad()
           (unsigned long long)gap);
   }
   Rig r;
-  r.armAll();
   r.hook();
   r.drv.probe(r.i2c);
   r.drv.start(r.i2c, 3500);
@@ -767,13 +747,14 @@ int main()
 {
   testAllowlist();
   testGaugeNeverWritten();
-  testProbeAndUnarmed();
+  testProbe();
   testStart();
   testVacOvp();
   testReadback();
   testNak();
   testStuckBus();
   testStopStuck();
+  testRenew();
   testPhysicalProof();
   testBusOcp();
   testAdc();

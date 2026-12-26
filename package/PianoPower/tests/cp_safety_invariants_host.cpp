@@ -34,7 +34,6 @@ struct Bench {
   PianoChargeState buck{};
   PianoChargeInput in{};
   PianoChargePlan charge{};
-  PianoCpConfig cpCfg{};
   PianoCpState cp{};
   PianoCpPlan plan{};
   PianoMipps mipps{};
@@ -44,7 +43,8 @@ struct Bench {
   uint32_t rdo = kFixed5Rdo;
   uint32_t ppsTaken = 0, icl = 100, fcc = 500, enable = 1, fv = 4400;
   unsigned starts = 0, stops = 0, fixed5Writes = 0, ppsWrites = 0;
-  bool boardReadable = true;
+  bool boardReadable = true, authenticated = false;
+  uint64_t ppsAck = 0;
   uint64_t gaugeAge = 0;
 
   Bench() {
@@ -59,7 +59,7 @@ struct Bench {
     cfg.kick = 0;
     CHECK(piano_charge_config_limit(&cfg, 1, cfg.stop_pct, cfg.resume_pct) == 0);
     piano_charge_init(&buck);
-    piano_cp_config_default(&cpCfg);
+    cfg.pump = 1;
     piano_cp_init(&cp);
     mca.links = 1;
     mca.board_allowed = 1;
@@ -119,6 +119,11 @@ struct Bench {
     view.packsFresh = gaugeAge <= 45000;
     view.packsMs = plant.now > gaugeAge ? plant.now - gaugeAge : 0;
     view.board = boardReadable ? &freshBoard : nullptr;
+    if (plan.owns_volt) {
+      view.cpBuckOwned = true;
+      view.cpBuckIclMa = uint16_t(plan.out.buck_icl_ma);
+      view.cpBuckFccMa = uint16_t(plan.out.buck_fcc_ma);
+    }
     view.mippsBusy = piano_mipps_cleanup_pending(&mipps);
     ChargeLink::fill(in, mca, view);
   }
@@ -134,14 +139,23 @@ struct Bench {
     sys.vbat_min_mv = std::min(packs[0].voltageMv, packs[1].voltageMv);
     sys.ibat_a_ma = packs[0].currentMa;
     sys.ibat_b_ma = packs[1].currentMa;
-    sys.pps_taken_word = ppsTaken;
+    // the codec's observation: the PPS object of the list, the verified read, the bus read after the ACK
+    if (mca.pdos == 4 && plant.attached) {
+      sys.src_kind = PIANO_CPS_SRC_PPS;
+      sys.apdo_min_mv = pdos[3][0]; sys.apdo_max_mv = pdos[3][1]; sys.apdo_ma = pdos[3][2];
+      sys.mca_ready = 1; sys.mca_entry = !cp.mca_authority && plant.set_mv == 5000;
+    }
+    sys.verify_idle = 1; sys.pd_authenticated = authenticated && plant.attached;
+    sys.buck_readback = 1;
+    sys.pps_taken_word = ppsTaken; sys.pps_ack_ms = ppsAck; sys.pps_bus_ms = plant.now;
     sys.mipps_cleanup_pending = piano_mipps_cleanup_pending(&mipps);
+    driver.pollSwitching(bus);
     piano_cp_in input{};
     driver.fill(&input);
     if (input.switching) driver.readAdc(bus, &input.adc);
     input.faults = driver.takeFaults();
-    piano_mipps_fill_cp_in(&mipps, cpCfg.mipps, &input);
-    piano_cp_decide(&cpCfg, &sys, &input, &cp, &plan);
+    piano_mipps_fill_cp_in(&mipps, 1, &input);
+    piano_cp_decide(&sys, &input, &cp, &plan);
     switch (plan.out.action) {
       case PIANO_CP_ACT_NONE: break;
       case PIANO_CP_ACT_START:
@@ -157,13 +171,14 @@ struct Bench {
         break;
     }
     if (plan.out.req_valid & PIANO_CP_REQ_PPS) {
-      CHECK(piano_cp_write_allowed(&cpCfg, PIANO_CHG_PPS, plan.pps_word, 4));
+      CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, plan.pps_word, 4));
       acceptPps(plan.pps_word);
       ppsTaken = plan.pps_word;
+      ppsAck = plant.now;
     }
     if (plan.handback) {
       CHECK(!fetEnabled() && !plan.owns_volt);
-      piano_charge_cp_handback(&buck, plan.handback_prop, plan.handback_value, plant.now);
+      piano_charge_cp_handback(&buck, plan.handback_word, plant.now);
       ppsTaken = 0;
     }
     CHECK(plant.write_violations.empty());
@@ -207,6 +222,7 @@ struct Bench {
           CHECK(!fetEnabled() && !plan.owns_volt);
           acceptPps(w.value);
           break;
+        case PIANO_CHG_RESTART_AICL: CHECK(!fetEnabled() && !plan.owns_volt); break;
         default: CHECK(false);
       }
       piano_charge_ack(&buck, w.property, w.value, 0);
@@ -221,15 +237,15 @@ struct Bench {
     }
   }
 
-  void arm() {
+  void authenticate() {
     mca.pdos = 4;
-    driver.arm.bootArg = driver.arm.sysctl = true;
+    authenticated = true;
+    mipps.state = PIANO_MIPPS_DONE;
+    mipps.verified = mipps.cleared = 1;
   }
 
   void openPump(unsigned maxTicks = 200) {
-    arm();
-    // Enter through the session's acknowledged reduced-current barrier.
-    cfg.icl_cap_ma = cfg.fcc_cap_ma = 500;
+    authenticate();
     const unsigned previousStarts = starts;
     for (unsigned i = 0; i < maxTicks && !(cp.state == PIANO_CPS_OPENING && plant.active); ++i) ticks(1);
     CHECK(cp.state == PIANO_CPS_OPENING && fetEnabled() && plant.active && starts == previousStarts + 1);
@@ -262,29 +278,24 @@ static void defaults() {
   CHECK(source.is_open());
   const std::string code{std::istreambuf_iterator<char>(source), std::istreambuf_iterator<char>()};
   for (const char *setting : {
-         "gArgs.hv = bootArg(\"piano-power-hv\", chargeimage::defaults.hv);",
+         "gArgs.hv = bootArg(\"piano-power-hv\", 1);",
          "gArgs.b4pd = bootArg(\"piano-power-b4pd\", 0) == 1;",
-         "gArgs.cp = bootArg(\"piano-power-cp\", chargeimage::defaults.cp) == 1;",
-         "gArgs.cpAuto = gArgs.cpMca && bootArg(\"piano-power-cp-auto\", chargeimage::defaults.cpAuto) == 1;",
-         "gArgs.mipps = bootArg(\"piano-power-mipps\", chargeimage::defaults.mipps) == 1;",
          "gArgs.health = bootArg(\"piano-power-health\", 0);",
          "gArgs.healthStop = bootArg(\"piano-power-health-stop\", 80);",
          "gArgs.healthResume = bootArg(\"piano-power-health-resume\", 75);",
-         "int gCpArm = 0;",
+         "o.pump = gCpSess && gCpHook;",
+         "o.mippsRequired = gArgs.mipps;",
        }) CHECK(code.find(setting) != std::string::npos);
+  // the pump and MiPPS have no switch
+  for (const char *gone : {"piano-power-cp", "piano-power-mipps", "piano_power_cp_arm"}) CHECK(code.find(gone) == std::string::npos);
 
   Bench b;
   b.mca.pdos = 4;
   CHECK(b.cfg.hv == 0 && b.cfg.stop_pct == 80 && b.cfg.resume_pct == 75);
-  CHECK(!b.driver.arm.bootArg && !b.driver.arm.sysctl);
-  for (unsigned gate = 0; gate < 3; ++gate) {
-    b.driver.arm.bootArg = gate == 1;
-    b.driver.arm.sysctl = gate == 2;
-    CHECK(!b.driver.start(b.bus, 2000));
-    b.ticks(160);
-    CHECK(b.contract.valid && b.buck.ladder == PIANO_CHG_LAD_5V_READY);
-    CHECK(!b.fetEnabled() && !b.starts && !b.ppsWrites && !b.plant.cp_writes);
-  }
+  // a PPS charger that is not authenticated: the pump is never written to, the buck keeps the source
+  b.ticks(480);
+  CHECK(b.contract.valid && b.buck.ladder == PIANO_CHG_LAD_5V_READY && b.cp.gate == PIANO_CPS_GATE_AUTH);
+  CHECK(!b.fetEnabled() && !b.starts && !b.ppsWrites && !b.plant.cp_writes);
 }
 
 static void unmappedVendorRdo() {
@@ -294,7 +305,7 @@ static void unmappedVendorRdo() {
   for (const auto &k : cases) {
     Bench b;
     b.cfg.hv = 2;
-    b.arm();
+    b.mca.pdos = 4;
     b.ticks(5);
     CHECK(b.contract.valid && b.contract.object == 1 && b.contract.mv == 5000);
     // cp-first2: object 7 appears after the initial 5 V snapshot, with the
@@ -349,7 +360,7 @@ static void healthHold() {
   b.ticks(10);
   CHECK(b.buck.hold && !b.enable && !b.fetEnabled());
   b.gaugeAge = 0;
-  b.packs[1].tempDeciC = 371;
+  b.packs[1].tempDeciC = 450;
   b.ticks(200);
   CHECK(!b.buck.hold && b.enable && !b.fetEnabled() && b.starts == 1);
   b.packs[1].tempDeciC = 300;
@@ -363,14 +374,13 @@ static void healthHold() {
 
 static void thermalAndSensorStops() {
   {
-    scenario = "37 C entry boundary";
+    scenario = "45 C entry boundary";
     Bench b;
-    b.arm();
-    b.packs[1].tempDeciC = 371;
+    b.authenticate();
+    b.packs[1].tempDeciC = 450;
     b.ticks(200);
     CHECK(b.cp.sessions == 0 && b.starts == 0 && !b.fetEnabled() && b.plant.set_mv == 5000);
-    // The live entry rule is inclusive at 37.0 C.
-    b.packs[1].tempDeciC = 370;
+    b.packs[1].tempDeciC = 449;
     b.openPump();
   }
 
@@ -413,42 +423,36 @@ static void thermalAndSensorStops() {
 }
 
 static void electricalFaults() {
-  for (const unsigned reason : {PIANO_CPS_EXIT_BUS_HIGH, PIANO_CPS_EXIT_CELL_OCP, PIANO_CPS_EXIT_PUMP_FAULT}) {
+  for (const unsigned reason : {PIANO_CPS_EXIT_BUS_HIGH, PIANO_CPS_EXIT_CELL_OCP}) {
     scenario = piano_cp_exit_name(reason);
     Bench b;
-    CHECK(b.cpCfg.latch_faults == 3);
-    b.cpCfg.latch_faults = 1;  // explicit first-fault latch; the live default remains three
     b.openPump();
     if (reason == PIANO_CPS_EXIT_BUS_HIGH) {
       // Inject one over-voltage ADC sample while CHG_EN is set.
       constexpr unsigned vbus = PIANO_CP_REG_ADC_BASE + 2 * PIANO_CP_ADC_VBUS;
-      constexpr unsigned raw = 10000 * 1000 / 3750;
+      constexpr unsigned raw = 11100 * 1000 / 3750;   // the hardware ceiling, not a relative excursion
       b.plant.r[vbus] = uint8_t(raw >> 8);
       b.plant.r[vbus + 1] = uint8_t(raw);
-    } else if (reason == PIANO_CPS_EXIT_CELL_OCP) {
-      b.packs[1].currentMa = 7000;
     } else {
-      // A transient address NACK on the real bit-banged ADC read. The bus
-      // is usable for the emergency STOP on the same session pass.
-      b.plant.faults.push_back({cpsim::BusFault::nak, b.plant.now, b.plant.now + 1});
-      piano_cp_adc adc{};
-      CHECK(!b.driver.readAdc(b.bus, &adc) && b.plant.cp_err > 0);
-      b.plant.faults.clear();
+      b.packs[1].currentMa = 7000;
     }
     b.pumpStep();
     b.checkStop(reason);
-    if (reason == PIANO_CPS_EXIT_PUMP_FAULT) CHECK(b.plan.exit_faults & PIANO_CP_FAULT_BUS);
     b.packs[1].currentMa = 300;
     b.checkFallback();
     b.ticks(700);
-    CHECK(b.plan.latched && b.cp.faults_this_attach == 1 && !b.fetEnabled() && b.starts == 1);
+    CHECK(b.plan.latched && b.cp.total_errors == 1 && !b.fetEnabled() && b.starts == 1);
     b.plant.detach();
     b.ticks(10);
     CHECK(b.plan.latched && !b.fetEnabled());
+    b.authenticated = false;   // an authentication belongs to one attach
     b.rdo = kFixed5Rdo;
     b.plant.attach();
     b.ticks(10);
-    CHECK(!b.plan.latched && b.cp.faults_this_attach == 0 && !b.fetEnabled());
+    CHECK(!b.plan.latched && b.cp.total_errors == 0 && !b.fetEnabled());
+    b.ticks(100);
+    CHECK(b.starts == 1 && !b.fetEnabled());
+    b.authenticate();
     b.ticks(180);
     CHECK(b.starts == 2 && b.fetEnabled());
   }
@@ -467,21 +471,25 @@ static void electricalFaults() {
   CHECK(b.starts == 2 && b.fetEnabled());
 }
 
-static void defaultFaultBudget() {
-  scenario = "default latch after three faults";
+static void busFaultBudget() {
+  scenario = "five I2C failures in a row";
   Bench b;
-  CHECK(b.cpCfg.latch_faults == 3);
-  for (unsigned fault = 1; fault <= 3; ++fault) {
-    b.openPump(fault == 1 ? 200 : 650);
-    b.packs[1].currentMa = 7000;
+  for (unsigned fault = 1; fault <= 5; ++fault) {
+    b.openPump(650);
+    // A transient address NACK on the real bit-banged ADC read. The bus
+    // is usable for the emergency STOP on the same session pass.
+    b.plant.faults.push_back({cpsim::BusFault::nak, b.plant.now, b.plant.now + 1});
+    piano_cp_adc adc{};
+    CHECK(!b.driver.readAdc(b.bus, &adc) && b.plant.cp_err > 0);
+    b.plant.faults.clear();
     b.pumpStep();
-    b.checkStop(PIANO_CPS_EXIT_CELL_OCP);
-    b.packs[1].currentMa = 300;
+    b.checkStop(PIANO_CPS_EXIT_I2C);
+    CHECK(b.plan.exit_faults & PIANO_CP_FAULT_BUS);
     b.checkFallback();
-    CHECK(b.cp.faults_this_attach == fault && bool(b.plan.latched) == (fault == 3));
+    CHECK(b.cp.total_errors == fault && bool(b.plan.latched) == (fault == 5));
   }
   b.ticks(700);
-  CHECK(b.plan.latched && b.starts == 3 && !b.fetEnabled());
+  CHECK(b.plan.latched && b.starts == 5 && !b.fetEnabled());
 }
 
 static void sustainedNack() {
@@ -523,8 +531,6 @@ static void mippsTimeout() {
   b.mca.pdos = 4;
   b.ticks(160);
   CHECK(b.buck.ladder == PIANO_CHG_LAD_5V_READY);
-  b.arm();
-  b.cpCfg.mipps = 1;
   b.cfg.hv = 2;
   b.plant.src.mipps = cpsim::Mipps::timeout_cmd;
   b.plant.src.mipps_fault_cmd = 1;
@@ -563,7 +569,7 @@ static void mippsTimeout() {
 }
 
 int main() {
-  scenario = "default-off and owner arm";
+  scenario = "defaults";
   defaults();
   scenario = "cp-first2 unmapped vendor object";
   unmappedVendorRdo();
@@ -571,7 +577,7 @@ int main() {
   healthHold();
   thermalAndSensorStops();
   electricalFaults();
-  defaultFaultBudget();
+  busFaultBudget();
   sustainedNack();
   ppsRefreshTimeout();
   mippsTimeout();

@@ -139,7 +139,7 @@ struct RefController final : Controller {
   }
   void mipps_send(Firmware &fw, uint64_t now, unsigned cmd, const uint8_t *b, unsigned n) {
     mcmd = cmd; mdeadline = now + deadline_of(cmd, n == 4 ? b[0] : 0);
-    fw.write(prop::VDM + cmd - 1, b, n);
+    fw.write(prop::VDM + cmd - 1, n == 16 ? mipps_words(b).data() : b, n);
   }
   void mipps_tick(const Sensors &s, Firmware &fw) {
     const uint64_t now = s.now_ms;
@@ -180,6 +180,7 @@ struct RefController final : Controller {
       case 4: for (auto &x : mchal) x = uint8_t(rnd()); mipps_send(fw, now, 5, mchal, 16); return;
       case 5: {
         if (fw.read(prop::AUTH, mans, 16)) {mipps_finish(fw, false); st = St::idle; return;}
+        std::memcpy(mans, mipps_words(mans).data(), 16);
         fw.get(prop::ADAPTER_ID, &mid);
         bool match = false;
         uint8_t exp[16];

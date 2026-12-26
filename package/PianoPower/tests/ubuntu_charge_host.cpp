@@ -39,16 +39,13 @@ void readCycle(PianoMca &m, unsigned advertised, unsigned verified)
 }
 
 struct Pump {
-  PianoCpConfig cfg{};
   PianoCpSys in{};
   PianoCpState st{};
   PianoCpPlan plan{};
   piano_cp_in drv{};
 
   explicit Pump(unsigned ma = 6000, bool verified = true) {
-    piano_cp_config_default(&cfg);
     piano_cp_init(&st);
-    cfg.mca = cfg.fast = cfg.full_charge = cfg.qc3 = 1;
     st.was_awake = 1;
     in.now_ms = 4000;
     in.attach_seq = in.service_generation = 1;
@@ -57,7 +54,7 @@ struct Pump {
     in.apdo_min_mv = 3300;
     in.apdo_max_mv = 11000;
     in.apdo_ma = ma;
-    in.mca_ready = in.mca_entry = in.contract_valid = 1;
+    in.mca_ready = in.mca_entry = in.contract_valid = in.verify_idle = in.pd_authenticated = 1;
     in.bus_valid = in.gauges_valid = in.cells_valid = in.conn_valid = 1;
     in.vbus_mv = 5000;
     in.soc_pct = 40;
@@ -65,7 +62,7 @@ struct Pump {
     in.vbat_max_mv = 3900;
     in.t_cool_dc = in.t_warm_dc = in.t_conn_dc = 300;
     in.buck_icl_set_ma = in.buck_fcc_set_ma = 1500;
-    drv.armed = drv.present = drv.ctrl2_valid = drv.stat_valid = drv.mipps_done = 1;
+    drv.present = drv.ctrl2_valid = drv.stat_valid = drv.mipps_done = 1;
     drv.mipps_verified = verified;
     drv.post_start_verified = verified;   // chgalign B2: the worker's post-start re-read, modeled current with the auth
     drv.source_budget_ma = verified ? 6000 : 5000;
@@ -73,7 +70,7 @@ struct Pump {
 
   void tick(unsigned ms = 0) {
     in.now_ms += ms;
-    piano_cp_decide(&cfg, &in, &drv, &st, &plan);
+    piano_cp_decide(&in, &drv, &st, &plan);
     CHECK(plan.ibus_target_ma <= PIANO_CPS_STAGE_IBUS_MA);
     if (plan.out.req_valid & PIANO_CP_REQ_PPS)
       CHECK(plan.out.pps_mv * plan.out.pps_ma / 1000 <= PIANO_CPS_POWER_MW);
@@ -144,7 +141,6 @@ void sourceCapability()
   PianoMca m{};
   piano_mca_init(&m, 1, 1);
   piano_mca_use_external_policy(&m, 1, 1, 0);
-  piano_mca_allow_cp(1, 0);
   m.pump = 1;
   readCycle(m, 6100, 0);
   CHECK(m.pdos == 3 && m.pdo[1][2] == 6000 && m.pdo[2][2] == 3000);
@@ -159,17 +155,18 @@ void sourceCapability()
   observation.capture(m, standard.in.now_ms, 1, standard.in.now_ms);
   standard.in.apdo_ma = 0;
   standard.in.mca_ready = 0;
-  observation.fill(standard.in, contract, standard.st, true, true, true);
+  observation.fill(standard.in, contract, standard.st, true, true);
   CHECK(standard.in.mca_entry && standard.in.apdo_ma == 5000 && !observation.verified);
   CHECK(piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 5000), 4));
   CHECK(!piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 6000), 4));
-  standard.start(5000);
+  standard.tick();   // not authenticated: the buck keeps this charger, whatever its PPS offers
+  CHECK(standard.st.state == PIANO_CPS_IDLE && standard.st.gate == PIANO_CPS_GATE_AUTH && !standard.plan.owns_volt);
 
   readCycle(m, 1500, 0);
-  Pump cable(3000, false);
+  Pump cable(3000);
   observation.capture(m, cable.in.now_ms, 1, cable.in.now_ms);
   cable.in.mca_ready = 0;
-  observation.fill(cable.in, contract, cable.st, false, true, true);
+  observation.fill(cable.in, contract, cable.st, false, true);
   CHECK(cable.in.apdo_ma == 3000 && cable.in.apdo_max_mv == 8400);
   cable.start(3000);
 
@@ -177,10 +174,10 @@ void sourceCapability()
   Pump direct;
   observation.capture(m, direct.in.now_ms, 1, direct.in.now_ms);
   direct.in.mca_ready = 0;
-  observation.fill(direct.in, contract, direct.st, false, true, true);
+  observation.fill(direct.in, contract, direct.st, false, true);
   CHECK(observation.verified && direct.in.apdo_ma == 5000);
   direct.in.mca_ready = 0;
-  observation.fill(direct.in, contract, direct.st, true, true, true);
+  observation.fill(direct.in, contract, direct.st, true, true);
   CHECK(direct.in.apdo_ma == 6000);
   m.cp_high_current = 1;
   CHECK(piano_mca_write_allowed_for(&m, PIANO_MCA_PPS, ppsWord(8100, 6000), 4));
@@ -200,16 +197,15 @@ void sourceCapability()
     pre.start(5000);
   }
 
-  Pump small(1500, false);
+  Pump small(1500);
   small.in.t_warm_dc = 419;
   small.in.apdo_max_mv = piano_cp_start_mv(small.in.vbat_max_mv);
-  small.in.ladder_hold = 1;
   small.start(1500);
-  Pump closed(1499, false);
+  Pump closed(1499);
   closed.tick();
   CHECK(closed.st.state == PIANO_CPS_IDLE);
   closed.in.apdo_ma = 3000;
-  closed.in.t_warm_dc = 420;
+  closed.in.t_warm_dc = 450;
   closed.tick(100);
   CHECK(closed.st.state == PIANO_CPS_IDLE);
 }
@@ -328,7 +324,7 @@ void parallelBuck()
   pump.in.buck_ibus_ma = 1600;
   pump.tick(500);
   CHECK(pump.plan.ibus_target_ma == 3800);
-  pump.in.vbat_max_mv = 4440;
+  pump.in.vbat_max_mv = 4500;   // 40 mV below the fast profile's 4540
   pump.tick(500);
   CHECK(pump.st.state == PIANO_CPS_CV && pump.plan.out.buck_icl_ma == 0 && pump.plan.out.buck_fcc_ma == 500);
   buck.in.cp_buck_icl_ma = 0;
@@ -410,7 +406,7 @@ void retryAndGuards()
   check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_a_ma = 7000;}, true);
   check(PIANO_CPS_EXIT_CELL_OCP, [](Pump &p) {p.in.ibat_b_ma = -7000;}, true);
   check(PIANO_CPS_EXIT_BUS_HIGH, [](Pump &p) {p.drv.adc.vbus_mv = 11000;}, true);
-  check(PIANO_CPS_EXIT_WATCHDOG, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_KICK_LATE;}, true);
+  check(PIANO_CPS_EXIT_WATCHDOG, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_KICK_LATE;}, false);
   check(PIANO_CPS_EXIT_PUMP_FAULT, [](Pump &p) {p.drv.faults = PIANO_CP_FAULT_HW;}, true);
   check(PIANO_CPS_EXIT_LOST, [](Pump &p) {p.drv.lost = 1;}, true);
   check(PIANO_CPS_EXIT_SAFETY, [](Pump &p) {p.in.safety_stop = 1;}, false);
@@ -421,7 +417,7 @@ void retryAndGuards()
   brownout.tick(100);
   CHECK(brownout.plan.exit_reason == PIANO_CPS_EXIT_DETACH);
   brownout.guardedStop(false);
-  CHECK(brownout.plan.handback_prop == PIANO_CHG_PPS);
+  CHECK(brownout.plan.handback_word && brownout.st.total_errors == 1);
 
   Pump stuck;
   stuck.running();
@@ -512,54 +508,6 @@ void plainChargersUnchanged()
   CHECK(passes == 9u * 24u * 2u * 120u && writes > 1000);
 }
 
-void qcPulses()
-{
-  for (unsigned kind : {PIANO_CPS_SRC_QC3B, PIANO_CPS_SRC_QC35}) {
-    const int step = kind == PIANO_CPS_SRC_QC3B ? 200 : 20;
-    const int cap = kind == PIANO_CPS_SRC_QC3B ? 9500 : 10000;
-    for (bool up : {false, true}) {
-      Pump qc(0, false);
-      qc.in.src_kind = static_cast<uint8_t>(kind);
-      qc.in.mca_entry = qc.in.mca_ready = 0;
-      qc.in.vbus_mv = 9000;
-      qc.in.vbat_max_mv = up ? 4390 : 3900;
-      qc.in.buck_icl_set_ma = qc.in.buck_fcc_set_ma = 500;
-      qc.in.buck_readback = 1;
-      qc.tick();
-      qc.tick(100);
-      qc.tick(200);
-      CHECK(qc.plan.qc_pulse == (up ? PIANO_CHG_QC_UP : PIANO_CHG_QC_DOWN));
-      for (unsigned i = 0; i < 60 && qc.st.state == PIANO_CPS_SET_START; ++i) {
-        const int dir = qc.plan.qc_pulse == PIANO_CHG_QC_UP ? 1 : -1;
-        qc.in.qc_pulses_taken += dir;
-        qc.in.qc_ack_ms = qc.in.now_ms + 1;
-        qc.in.qc_bus_ms = qc.in.now_ms;
-        qc.tick(200);
-        CHECK(!qc.plan.qc_pulse);
-        qc.in.vbus_mv += dir * step;
-        qc.in.qc_bus_ms = qc.in.now_ms + 1;
-        qc.tick(200);
-      }
-      CHECK(qc.st.state == PIANO_CPS_ENABLING && qc.in.vbus_mv <= cap);
-      qc.tick(100);
-      CHECK(qc.plan.out.action == PIANO_CP_ACT_START);
-
-      qc.st.state = PIANO_CPS_CV;
-      qc.in.vbat_max_mv = 4460;
-      qc.drv.switching = 1;
-      qc.drv.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE);
-      qc.drv.adc.ibus_ma = 50;
-      qc.drv.adc.vbus_mv = cap - step / 2;
-      qc.st.req_mv = 8800; // stale estimate must never authorize an up pulse
-      qc.tick(500);
-      CHECK(!qc.plan.qc_pulse);
-      qc.drv.adc.vbus_mv = cap + step / 2;
-      qc.tick(500);
-      CHECK(qc.plan.qc_pulse == PIANO_CHG_QC_DOWN);
-    }
-  }
-}
-
 }  // namespace
 
 int main()
@@ -569,6 +517,5 @@ int main()
   retryAndGuards();
   buckModes();
   plainChargersUnchanged();
-  qcPulses();
   std::puts("Ubuntu charging P1–P5 host regressions passed");
 }

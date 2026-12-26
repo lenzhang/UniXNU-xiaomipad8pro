@@ -87,7 +87,7 @@ struct Rig {
     void settle(unsigned n = 6) {for (unsigned i = 0; i < n; ++i) step();}
 };
 
-// A PPS/QC-capable pump source for the session model.
+// An authenticated PPS source for the session model.
 static PianoCpSys cpSys(uint32_t apdo_ma = 3000)
 {
     PianoCpSys y{};
@@ -103,14 +103,14 @@ static PianoCpSys cpSys(uint32_t apdo_ma = 3000)
     y.bus_valid = 1; y.vbus_mv = 9000; y.ibus_ma = 1000;
     y.src_kind = PIANO_CPS_SRC_PPS;
     y.apdo_min_mv = 3300; y.apdo_max_mv = 11000; y.apdo_ma = apdo_ma;
-    y.contract_valid = 1; y.contract_pps = 1; y.contract_mv = 9000; y.contract_ma = apdo_ma;
+    y.contract_valid = y.mca_ready = y.mca_entry = y.verify_idle = y.pd_authenticated = 1;
     return y;
 }
 static piano_cp_in cpDrv()
 {
     piano_cp_in d{};
     d.now_ms = 20000;
-    d.armed = d.present = d.ctrl2_valid = 1;
+    d.present = d.ctrl2_valid = 1;
     d.mipps_done = 1; d.mipps_verified = 1; d.source_budget_ma = 6000;
     d.stat_valid = 1;
     return d;
@@ -477,88 +477,48 @@ static void usbFiveVoltFloat()
 }
 
 static void pumpParity()
-{   // the session gates: entry TBAT 8..55, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 3 polls
-    {   // a cool cell at 9 degC enters with the parity, not without
-        PianoCpConfig c{};
-        c.qc3 = 0; c.mipps = 1;
-        for (const unsigned parity : {0u, 1u}) {
-            c.parity = (uint8_t)parity;
-            PianoCpState s{};
-            piano_cp_init(&s);
-            PianoCpSys y = cpSys();
-            piano_cp_in d = cpDrv();
-            y.t_cool_dc = 95;   // 9.5 degC
-            CHECK(piano_cp_may_start(&c, &y, &d, &s) == (int)parity, "tbat 9.5 degC entry (parity %u)", parity);
-        }
-    }
-    {   // a warm cell at 50 degC: refused without the parity, the stock exit bound applies with it
-        PianoCpConfig c{};
-        c.mipps = 1; c.parity = 1;
+{   // the session gates: 8 to below 45 degC, start vbat 4550, the APDO floor 1500, the taper end 3000 mA x 3 polls
+    const auto gate = [](auto alter, uint32_t ma = 6000) {
         PianoCpState s{};
         piano_cp_init(&s);
-        PianoCpSys y = cpSys();
+        PianoCpSys y = cpSys(ma);
         piano_cp_in d = cpDrv();
-        y.t_warm_dc = 500;   // 50 degC: under the stock 55, over the conservative 37/45
-        CHECK(!piano_cp_may_start(&c, &y, &d, &s), "50 degC with a cell above 4060 mV");
-        y.vbat_max_mv = 4060;
-        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 1, "50 degC enters with the parity");
-        y.t_warm_dc = 550;
-        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 0, "the stock entry still ends at 55 degC");
-        c.parity = 0;
-        y.t_warm_dc = 400;   // 40 degC: over the conservative 37
-        CHECK(piano_cp_may_start(&c, &y, &d, &s) == 0, "40 degC never enters without it");
-    }
-    {   // the APDO floor: a 1600 mA APDO is enough with the parity in the standard mode, not without
-        PianoCpConfig c{};
-        c.mipps = 1;
-        for (const unsigned parity : {0u, 1u}) {
-            c.parity = (uint8_t)parity;
-            PianoCpState s{};
-            piano_cp_init(&s);
-            PianoCpSys y = cpSys(1600);
+        alter(y);
+        return piano_cp_start_gate(&y, &d, &s);
+    };
+    CHECK(gate([](auto &y) {y.t_cool_dc = 95;}) == PIANO_CPS_GATE_OPEN, "9.5 degC enters");
+    CHECK(gate([](auto &y) {y.t_cool_dc = 79;}) == PIANO_CPS_GATE_BATTERY_TEMP, "7.9 degC does not");
+    CHECK(gate([](auto &y) {y.t_warm_dc = 449;}) == PIANO_CPS_GATE_OPEN, "44.9 degC enters");
+    for (int dc : {450, 480, 500, 549, 550})   // stock: 48 to 55 at 4520 mA below 4060 mV; ours ends with the buck's 9 V at 45
+        CHECK(gate([dc](auto &y) {y.t_warm_dc = dc; y.vbat_max_mv = 4060; y.vbat_min_mv = 4050;}) == PIANO_CPS_GATE_BATTERY_TEMP, "%d does not", dc);
+    CHECK(gate([](auto &) {}, 1600) == PIANO_CPS_GATE_OPEN, "a 1600 mA APDO is enough");
+    CHECK(gate([](auto &) {}, 1450) == PIANO_CPS_GATE_SOURCE, "1450 mA is not");
+    {   // the taper end: at the FFC profile's CV limit with 2900 mA measured, the third poll ends the session
+        PianoCpState s{};
+        piano_cp_init(&s);
+        s.state = PIANO_CPS_CC;
+        s.active_src = PIANO_CPS_SRC_PPS;
+        s.active_attach = 1;   // the session runs on this attach
+        s.mca_authority = 1;
+        s.req_mv = 9000; s.req_ma = 3000; s.req_word = piano_charge_pps_word(9000, 3000);
+        s.ibat_target_ma = 4000; s.ibus_target_ma = 2000;
+        PianoCpSys y = cpSys();
+        y.buck_readback = 1; y.buck_icl_set_ma = 0; y.buck_fcc_set_ma = 500;   // the CV preconditions
+        y.vbat_max_mv = 4540;
+        PianoCpPlan plan{};
+        int exit_poll = -1;
+        for (unsigned i = 0; i < 16 && exit_poll < 0 && !s.exit_reason; ++i) {
             piano_cp_in d = cpDrv();
-            CHECK(piano_cp_may_start(&c, &y, &d, &s) == (int)parity, "APDO 1600 mA entry (parity %u)", parity);
+            d.now_ms = i * 500;
+            d.switching = 1;
+            d.adc.valid = ~0u;
+            d.adc.ibus_ma = 2900; d.adc.vbus_mv = 9000; d.adc.vbat_mv = 8800; d.adc.ibat_ma = 2900;
+            d.adc.tdie_dc = 400;
+            y.now_ms = d.now_ms;
+            piano_cp_decide(&y, &d, &s, &plan);
+            if (s.exit_reason == PIANO_CPS_EXIT_TAPER) exit_poll = int(i);
         }
-    }
-    {   // the taper end: at the CV limit with 2900 mA measured, three polls end the session with the parity;
-        // without it the target rule (2500) keeps it running
-        for (const unsigned parity : {0u, 1u}) {
-            PianoCpConfig c{};
-            c.mipps = 1; c.mca = 1; c.fast = 1; c.full_charge = 1; c.parity = (uint8_t)parity;
-            PianoCpState s{};
-            piano_cp_init(&s);
-            s.state = PIANO_CPS_CC;
-            s.active_src = PIANO_CPS_SRC_PPS;
-            s.active_attach = 1;   // the session runs on this attach
-            s.mca_authority = 1;
-            s.req_mv = 9000; s.req_ma = 3000; s.req_word = piano_charge_pps_word(9000, 3000);
-            s.pps_confirmed_ms = 0;
-            s.ibat_target_ma = 4000; s.ibus_target_ma = 2000;
-            PianoCpSys y = cpSys();
-            y.mca_ready = y.mca_entry = 1;
-            y.buck_readback = 1; y.buck_icl_set_ma = 0; y.buck_fcc_set_ma = 500;   // the CV preconditions
-            y.vbat_max_mv = 4470;   // at the 4473 - 10 mV CV hold
-            if (parity) y.vbat_max_mv = 4540;  // the selected FFC profile ends at 4540
-            PianoCpPlan plan{};
-            int exit_poll = -1;
-            for (unsigned i = 0; i < 16; ++i) {
-                piano_cp_in d = cpDrv();
-                d.now_ms = i * 500;
-                d.switching = 1;
-                d.stat_valid = 1;
-                d.adc.valid = ~0u;
-                d.adc.ibus_ma = 2900; d.adc.vbus_mv = 9000; d.adc.vbat_mv = 8800; d.adc.ibat_ma = 2900;
-                d.adc.tdie_dc = 400;
-                y.now_ms = d.now_ms;
-                piano_cp_decide(&c, &y, &d, &s, &plan);
-                if (s.exit_reason == PIANO_CPS_EXIT_TAPER) {exit_poll = int(i); break;}
-                if (s.exit_reason) break;
-            }
-            // the stock end fires on the third 2900 mA poll (i=2); the conservative target rule only after the CV trim has
-            // walked 4000 mA down to 2500 mA (i >= 7)
-            if (parity) CHECK(exit_poll >= 0 && exit_poll <= 4, "the stock taper end at the third poll (exit %d)", exit_poll);
-            else CHECK(exit_poll < 0 || exit_poll >= 7, "the target rule ends later (exit %d)", exit_poll);
-        }
+        CHECK(exit_poll == 3, "the taper end at the third CV poll (exit %d)", exit_poll);
     }
 }
 
@@ -612,7 +572,7 @@ struct AndroidTrace {
                 std::cin >> lo >> hi >> cap;
                 const int temp = std::clamp(lo, -1, 55);
                 PianoChargeCpInput in{};
-                in.parity = in.full_charge = in.soc_valid = in.verified = in.t_valid = in.running = 1;
+                in.soc_valid = in.t_valid = in.running = 1;
                 in.soc_max_pct = 22;
                 in.vbat_min_mv = in.vbat_max_mv = 4100;
                 in.vbus_mv = 9000; in.apdo_ma = 6000;
@@ -654,7 +614,7 @@ struct AndroidTrace {
                     ++perf;
                 } else {std::cin >> ma; ++counters; CHECK(ma == 6024);}
                 PianoChargeCpInput in{};
-                in.parity = in.full_charge = in.soc_valid = in.verified = in.t_valid = in.running = 1;
+                in.soc_valid = in.t_valid = in.running = 1;
                 in.soc_max_pct = soc;
                 in.t_warm_c = in.t_cool_c = dc / 10;
                 in.ibat_ma = ma;
@@ -676,24 +636,21 @@ struct AndroidTrace {
 
 static void pumpCapture(const AndroidTrace *trace = nullptr)
 {
-    PianoCpConfig cfg{};
-    cfg.mca = cfg.fast = cfg.full_charge = cfg.parity = cfg.mipps = cfg.require_auth = 1;
     PianoCpState st{};
     PianoCpSys y = cpSys(6000);
     piano_cp_in d = cpDrv();
     y.vbat_min_mv = 3450;
     y.vbat_max_mv = 3728;
-    y.contract_mv = y.vbus_mv = 5000;
-    y.contract_pps = 0;
+    y.vbus_mv = 5000;
     y.mca_ready = y.mca_entry = y.verify_idle = y.pd_authenticated = 1;
     y.buck_icl_set_ma = 3000;
     y.buck_fcc_set_ma = 3000;
     y.buck_readback = 1;
-    const auto start = [&] {return piano_cp_may_start(&cfg, &y, &d, &st) != 0;};
+    const auto start = [&] {return piano_cp_start_gate(&y, &d, &st) == PIANO_CPS_GATE_OPEN;};
     CHECK(start(), "authenticated 5 V with an APDO");
-    d.armed = 0;
-    CHECK(!start(), "an unarmed pump cannot start");
-    d.armed = 1;
+    d.mipps_verified = 0;
+    CHECK(!start(), "a failed authentication holds CP");
+    d.mipps_verified = 1;
     y.verify_idle = 0;
     CHECK(!start(), "VERIFY_PROCESS holds CP");
     y.verify_idle = 1;
@@ -717,10 +674,10 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     y.t_cool_dc = 79;
     CHECK(!start(), "below cell zone 8");
     y.t_cool_dc = 80;
-    y.t_warm_dc = 549;
-    CHECK(start(), "8.0 and 54.9 C are within the entry window");
-    y.t_warm_dc = 550;
-    CHECK(!start(), "cell at 55.0 C");
+    y.t_warm_dc = 449;
+    CHECK(start(), "8.0 and 44.9 C are within the entry window");
+    y.t_warm_dc = 450;
+    CHECK(!start(), "cell at 45.0 C");
     y.t_cool_dc = 285;
     y.t_warm_dc = 297;
     y.soc_pct = 1;
@@ -733,8 +690,8 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     y.ibat_a_ma = 6400; y.ibat_b_ma = 6001;
     CHECK(!start(), "combined overcurrent at entry");
     y.ibat_a_ma = y.ibat_b_ma = 500;
-    y.src_kind = PIANO_CPS_SRC_QC35;
-    CHECK(!start(), "authenticated profile admits only PPS");
+    y.src_kind = PIANO_CPS_SRC_NONE;
+    CHECK(!start(), "only a PPS object starts the pump");
     y.src_kind = PIANO_CPS_SRC_PPS;
     PianoMca m{};
     pianopower::CpMcaObservation observation;
@@ -748,7 +705,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
             y.pd_authenticated = pianopower::ChargeLink::pdAuthenticated(m, exchanged);
             PianoCpState trial = st;
             PianoCpPlan proposed{};
-            piano_cp_decide(&cfg, &y, &d, &trial, &proposed);
+            piano_cp_decide(&y, &d, &trial, &proposed);
             if (!y.pd_authenticated) CHECK(!proposed.pps_word && proposed.out.action != PIANO_CP_ACT_START && !start());
         };
         refreshProof(true); // firmware verified; attached source still type 10
@@ -779,7 +736,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         y.apdo_ma = 0;
         y.src_kind = PIANO_CPS_SRC_NONE;
         const bool fresh = observation.current(y, m.links, 1);
-        observation.fill(y, contract, st, y.pd_authenticated, fresh, true);
+        observation.fill(y, contract, st, y.pd_authenticated, fresh);
         CHECK(fresh && y.mca_entry && y.mca_ready && y.apdo_ma == 6000);
         CHECK(start() && y.vbus_mv == 5000);
     }
@@ -789,7 +746,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     const auto poll = [&](unsigned delay = 100) {
         y.now_ms += delay;
         d.now_ms = y.now_ms;
-        piano_cp_decide(&cfg, &y, &d, &st, &plan);
+        piano_cp_decide(&y, &d, &st, &plan);
     };
     const auto acknowledgePps = [&] {
         y.vbus_mv = d.adc.vbus_mv = int32_t(st.req_mv);
@@ -902,18 +859,17 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         auto state = st;
         PianoCpPlan stopped{};
         alter(input, driver, state);
-        piano_cp_decide(&cfg, &input, &driver, &state, &stopped);
+        piano_cp_decide(&input, &driver, &state, &stopped);
         CHECK(stopped.exit_reason == reason && stopped.out.action == PIANO_CP_ACT_STOP && !stopped.pps_word,
               "expected %s, got %s", piano_cp_exit_name(reason), piano_cp_exit_name(stopped.exit_reason));
     };
     stop(PIANO_CPS_EXIT_DETACH, [](auto &x, auto &, auto &) {x.attached = 0;});
     stop(PIANO_CPS_EXIT_SLEEP, [](auto &x, auto &, auto &) {x.sleep_pending = 1;});
-    stop(PIANO_CPS_EXIT_DISARM, [](auto &, auto &d, auto &) {d.armed = 0;});
     stop(PIANO_CPS_EXIT_HEALTH, [](auto &x, auto &, auto &) {x.health_hold = 1;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &x, auto &, auto &) {x.cells_valid = 0;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &, auto &d, auto &) {d.adc.valid = 0;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_max_mv = 4551;});
-    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.t_warm_dc = 480; x.vbat_max_mv = 4100;});
+    for (int dc : {450, 480, 550}) stop(PIANO_CPS_EXIT_TBAT, [dc](auto &x, auto &, auto &) {x.t_warm_dc = dc; x.vbat_max_mv = 4100;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.soc_pct = 95; x.vbat_max_mv = 4481;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {
@@ -922,7 +878,6 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {
         x.t_cool_dc = 120; x.t_warm_dc = 160; x.vbat_max_mv = 4501;
     });
-    stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_warm_dc = 550;});
     stop(PIANO_CPS_EXIT_TBAT, [](auto &x, auto &, auto &) {x.t_cool_dc = 79;});
     stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.t_conn_dc = 500;});
     stop(PIANO_CPS_EXIT_CONN, [](auto &x, auto &, auto &) {x.conn_valid = 0;});
@@ -933,7 +888,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
     stop(PIANO_CPS_EXIT_CELL_OCP, [](auto &x, auto &, auto &) {x.ibat_b_ma = 7000;});
     stop(PIANO_CPS_EXIT_BUS_HIGH, [](auto &, auto &d, auto &) {d.adc.vbus_mv = PIANO_CPS_REQ_MAX_MV;});
     stop(PIANO_CPS_EXIT_WATCHDOG, [](auto &, auto &d, auto &) {d.faults = PIANO_CP_FAULT_KICK_LATE;});
-    stop(PIANO_CPS_EXIT_ERRORS, [](auto &, auto &, auto &s) {s.errors = PIANO_CPS_ERRORS_MAX;});
+    stop(PIANO_CPS_EXIT_ERRORS, [](auto &, auto &, auto &s) {s.total_errors = PIANO_CPS_ERRORS_MAX;});
     stop(PIANO_CPS_EXIT_LOST, [](auto &, auto &d, auto &) {d.lost = 1;});
     stop(PIANO_CPS_EXIT_SAFETY, [](auto &x, auto &, auto &) {x.safety_stop = 1;});
     stop(PIANO_CPS_EXIT_I2C, [](auto &, auto &d, auto &) {d.faults = PIANO_CP_FAULT_BUS;});
@@ -952,7 +907,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
             input.t_skin_dc = skin;
             input.t_conn_dc = conn;
             state.next_ms = input.now_ms;
-            piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+            piano_cp_decide(&input, &driver, &state, &vote);
             CHECK(vote.ibat_target_ma == expected && vote.state == PIANO_CPS_CC,
                   "skin %d, connector %d: target %u vs %u", skin, conn, vote.ibat_target_ma, expected);
         };
@@ -966,7 +921,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         thermal(310, 450, 10500);
         thermal(310, 480, 6200);
         input.t_skin_dc = 450;
-        piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+        piano_cp_decide(&input, &driver, &state, &vote);
         CHECK(vote.out.action == PIANO_CP_ACT_STOP && vote.exit_reason == PIANO_CPS_EXIT_SAFETY);
 
         // Each episode goes through admission, a guard stop, the 5 s retry and
@@ -974,27 +929,26 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         for (int reason : {PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_CONN, PIANO_CPS_EXIT_IBAT_HIGH, PIANO_CPS_EXIT_SAFETY}) {
             input = cpSys(6000);
             input.mca_entry = input.mca_ready = input.verify_idle = input.pd_authenticated = 1;
-            input.contract_mv = input.vbus_mv = 5000;
+            input.vbus_mv = 5000;
             input.vbat_max_mv = 3900; input.vbat_min_mv = 3850;
-            input.contract_pps = 0;
             driver = cpDrv();
             piano_cp_init(&state);
             const auto guardPoll = [&] {
                 input.now_ms += 6000;
-                piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+                piano_cp_decide(&input, &driver, &state, &vote);
             };
             guardPoll();
             for (int strike = 1; strike <= 3; ++strike) {
                 guardPoll();
                 CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
-                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 550 : 300;
+                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 450 : 300;
                 input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN ? 500 : 300;
                 input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6201 : 500;
                 input.safety_stop = reason == PIANO_CPS_EXIT_SAFETY;
                 guardPoll();
                 CHECK(vote.exit_reason == reason);
                 input.safety_stop = 0;
-                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 540 : 300;
+                input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 440 : 300;
                 input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_SAFETY ? 490 : 300;
                 input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6100 : 500;
                 guardPoll();
@@ -1020,7 +974,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         input.ibat_a_ma = 6000;
         input.ibat_b_ma = 6000 + delta;
         driver.adc.ibus_ma = 700;
-        piano_cp_decide(&cfg, &input, &driver, &state, &vote);
+        piano_cp_decide(&input, &driver, &state, &vote);
         CHECK(vote.ibat_target_ma == 12000 && !vote.exit_reason);
         const int direction = (state.req_mv > st.req_mv) - (state.req_mv < st.req_mv);
         CHECK(direction == (delta <= -400 ? 1 : delta > 0 ? -1 : 0),
@@ -1058,7 +1012,7 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
 static void pumpThermalReplay()
 {
     PianoChargeCpInput in{};
-    in.parity = in.full_charge = in.soc_valid = in.verified = in.t_valid = in.running = 1;
+    in.soc_valid = in.t_valid = in.running = 1;
     in.soc_max_pct = 22;
     in.vbat_min_mv = 4117;
     in.vbat_max_mv = 4120;
