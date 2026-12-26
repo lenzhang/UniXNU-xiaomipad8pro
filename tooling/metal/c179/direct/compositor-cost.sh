@@ -40,11 +40,14 @@ for round in 1 2 3; do
         run new "$new" "$scene" "$frames" "$flight" COMPOSITOR_COST_NO_IDLE=1 || exit 1
     done
 done
-# Two frames in flight, and the memory that stays: six seconds of sleep each, so side by side.
-pids=()
-for scene in desktop weather; do
-    run installed "$installed" "$scene" 20 2 & pids+=($!)
-    run new "$new" "$scene" 20 2 & pids+=($!)
+# Two frames in flight, and the memory that stays: six seconds of sleep each, so side by side. There the hosts disturb each
+# other: one buffer more in a run is timing, so here too the least counts, of two runs.
+for round in 1 2; do
+    pids=()
+    for scene in desktop weather; do
+        run installed "$installed" "$scene" 20 2 & pids+=($!)
+        run new "$new" "$scene" 20 2 & pids+=($!)
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || exit 1; done
 done
-for pid in "${pids[@]}"; do wait "$pid" || exit 1; done
 python3 -B "$here/compositor-cost.py" "$out/installed/lines" "$out/new/lines"
