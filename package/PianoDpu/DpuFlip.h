@@ -2215,12 +2215,10 @@ class Flipper {
       const uint32_t pending = directUncertain ? directFlush | (cursorStaged ? overlay::kCursorStageFlush : 0) : 0;
       const auto base = directBasePlan(pending);
       if (!base.ok || base.baseStage != directStage) return r.result = kPianoDpuFlipIndeterminate;
-      // Drain old fault indications, then require a clean bonded shadow handoff.
+      // Always try the emergency shadow on a verified route. A raw
+      // syndrome may belong to the other output. Leave it for its owner
+      // and retain the leases if the drain below cannot prove a clean stop.
       underruns();
-      SmmuIo io{hw};
-      if (sharedContext) {
-        if (fsr() & smmu::kFsrFaults) return r.result = kPianoDpuFlipIndeterminate;
-      } else smmu::clearFault(io, plan.cb);
       static constexpr overlay::CursorTarget hidden{};
       const bool preserve = keepCursor && !directUncertain && !cursorStaged &&
                             !(cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe));

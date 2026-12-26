@@ -3082,6 +3082,35 @@ static void testStaleReshow()
   if (a.refs) r.f.revert("model done");
 }
 
+static void testDirectFaultOwnership()
+{
+  for (bool sibling : {false, true}) {
+    Rig r;
+    CHECK(r.ready());
+    directCrossbar(r);
+    r.f.cfg.directScanout = true;
+    r.f.sharedContext = r.hw.sharedSmmu = true;
+    FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
+    auto frame = directRequest(r, &surface), shadow = directRequest(r, nullptr);
+    CHECK(r.f.requestDirect(frame) == kPianoDpuFlipShown);
+    const auto cb = r.smmu.cb();
+    r.smmu.fault(sibling ? dp::slotIova(0) : r.f.current.base, 3, 2);
+    r.f.watch();
+    const auto result = r.f.requestDirect(shadow);
+    CHECK(r.dpu.act(0, kSrc0Addr) == kSplash && r.dpu.act(1, kSrc0Addr) == kSplash);
+    CHECK(r.smmu.rd(cb + sm::kFsr) == 2);
+    if (sibling) {
+      CHECK(result == kPianoDpuFlipShown && !surface.refs && surface.lease.drops == 1);
+    } else {
+      CHECK(result == kPianoDpuFlipIndeterminate && surface.refs == 1 && !surface.lease.drops);
+      // Only the model owner can clear this unresolved status.
+      r.smmu.regs[cb + sm::kFsr] = 0;
+      CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
+    }
+    CHECK(!surface.refs && surface.lease.drops == 1 && !r.hw.liveCookies);
+  }
+}
+
 static void testSharedBankPrimaryRecovery()
 {
   Rig r;
@@ -5366,6 +5395,7 @@ int main(int argc, char **argv)
   testStaleReshow();
   testIsolatedPanelSubmission();
   testPanelFaultGuards();
+  testDirectFaultOwnership();
   testSharedBankPrimaryRecovery();
   testDirectCursor();
   testCursorGeometry();
