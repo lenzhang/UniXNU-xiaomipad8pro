@@ -94,6 +94,7 @@ Every directory with an `UPSTREAM` provenance file:
 | `package/PianoBluetooth/PianoBluetooth.cpp`, `BtBringup.h` | BSD-2-Clause-Patent | yzddmr6/onepluspad-2pro-macos `6ee14162c52529c7a809acfc7e4b7bab78a07875`, `drivers/soc/bluetooth/Sm8750Bluetooth.cpp` (pump design only, locally implemented callback unwind and cold teardown) |
 | `package/PianoCamera/` | GPL-2.0-or-later | our own code |
 | `package/PianoDp/` | GPL-2.0-or-later | our own code |
+| `package/PianoDp/gpl-2.0-only/` (`DpStreamMath.h`, `DpTransport.h`) | GPL-2.0-only | `DpStreamMath.h`: yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4` `drivers/soc/dp/DpStreamMath.h`, verbatim, from Linux `dp_ctrl.c`, `drm_fixed.h` (MIT) and `rational.c`, credits retained; `DpTransport.h`: our own glue around it. Owner decision 2026-12-22 |
 | `package/PianoDpu/` | GPL-2.0-or-later | our own code |
 | `package/PianoDwc3/` | GPL-2.0-or-later | our own code; re-implemented from Project-SunUEFI `4ef87402e9d58465af871e4c4f4a5de87599d81c` (facts only) |
 | `package/PianoIR/` | GPL-2.0-or-later | our own code (compiles this repository's `GeniSpi.c/.h` unchanged) |
