@@ -240,7 +240,7 @@ void native_adreno_recovery_end(bool recovered,uint8_t cause,const struct A830Ha
  * begin_replay: begin without faulting or charging anybody (the halt and the gate only).
  * plan: once the GPU stopped (NativeAdrenoSubmit::plan): for charge_culprit, the process whose job the CP stood in is charged one hang
  *        (never the render server) and its connection alone gets faults += 1 (Turnip: that process's device is lost); *restart gets
- *        the fence S6 restarts at. Later jobs from the culprit run only their fence markers. An unsafe plan returns
+ *        the fence S6 restarts at. Later jobs from the culprit's queue run only their fence markers. An unsafe plan returns
  *        A830RecoveryPlanUnavailable. A previously lost device may discard all old work on revive.
  * replay: after S7 and IRQ restore, submit the kept jobs in fence order. *replayed counts innocent submits. */
 void native_adreno_recovery_begin_replay(void);

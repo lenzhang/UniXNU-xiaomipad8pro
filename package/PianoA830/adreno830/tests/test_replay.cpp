@@ -1144,6 +1144,38 @@ static void testExitBehindRunningJob()
     adreno830_ext_inflight=0;
 }
 
+/* A hang takes the rest of the queue it happened on. The connection's other queues are separate timelines: their jobs run and their
+ * waits close once. A connection that is gone loses the jobs of every queue. */
+static void testSiblingQueueSurvives()
+{
+    adreno830_ext_inflight=6;
+    for(const bool closed:{false,true}) {
+        boot();
+        const uint32_t before=submitJob(HOG,1,kIOReturnSuccess,1),guilty=submitJob(HOG);
+        const uint32_t sibling=submitJob(HOG,1,kIOReturnSuccess,1),chained=submitJob(HOG),other=submitJob(HOG,1,kIOReturnSuccess,7);
+        const uint32_t frame=submitJob(WS);
+        complete(before,0);
+        if(closed)CHECK(W->submit.cancelContext(contextOf(HOG)));
+        CHECK(gRecovery.recover(A830FaultWatchdog,1)==kIOReturnSuccess);
+        const NativeAdrenoSubmitPlan &p=gShell.plan;
+        CHECK(p.culprit_fence==guilty && p.culprit_context==contextOf(HOG) && p.fault_ranges==NativeAdrenoRangeBit(HOG));
+        CHECK(p.failed==(closed?4u:2u) && p.replay_jobs==(closed?1u:3u) && p.last_replay==frame);
+        CHECK(W->object.deviceReferences()==(closed?2u:4u));
+        auto *hog=&gShell.status[HOG];
+        CHECK(W->submit.wait(before,&ringclock,0,hog)==kIOReturnSuccess);
+        for(const uint32_t fence:{guilty,chained})CHECK(W->submit.wait(fence,&ringclock,0,hog)==NativeAdrenoAbiFenceDiscarded);
+        for(const uint32_t fence:{sibling,other})
+            CHECK(W->submit.wait(fence,&ringclock,0,hog)==(closed?NativeAdrenoAbiFenceDiscarded:kIOReturnTimeout));
+        complete(frame,wptr());
+        for(const uint32_t fence:{sibling,other})
+            CHECK(W->submit.wait(fence,&ringclock,0,hog)==(closed?NativeAdrenoAbiFenceDiscarded:kIOReturnSuccess));
+        for(const uint32_t fence:{guilty,chained})CHECK(W->submit.wait(fence,&ringclock,0,hog)==NativeAdrenoAbiFenceDiscarded);
+        CHECK(W->submit.wait(frame,&ringclock,0,&gShell.status[WS])==kIOReturnSuccess);
+        CHECK(!W->submit.outstanding() && W->object.deviceReferences()==1 && !gShell.faults(WS));
+    }
+    adreno830_ext_inflight=0;
+}
+
 /* The dead job the exit found at the head can still end while the reset begins. The next one is then innocent, and a fault in it is
  * dropped, not run again. */
 static void testClientExitWithFaultedHead()
@@ -1564,6 +1596,7 @@ int main()
     testAbSwitch();
     testClientExitRecovery();
     testExitBehindRunningJob();
+    testSiblingQueueSurvives();
     testClientExitWithFaultedHead();
     testRingReplay();
     testDailyLine();
@@ -1575,7 +1608,7 @@ int main()
     std::printf("PASS: A830 recovery replay end to end: culprit alone faulted (WindowServer kept), innocent jobs replayed with their own "
                 "fences and context entries, S6 at the restart fence, the hold packet, culprit on the final fence, driver causes "
                 "replay all, repeated culprit refused after %u hangs, third in 60 s final, hang during replay, poisoned/gap/room "
-                "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, no reset while an exited process's job waits behind another's, "
+                "fallbacks, replay failure at S6.0x18, A/B switch, client-exit cancellation and reopen, no reset while an exited process's job waits behind another's, sibling queues kept, "
                 "a connection barred after 2 hangs in 60 s, R3b daily vs strict, "
                 "10 s watchdog on both sides of fence rollover, "
                 "capped restart vote, page-fault IB and single-client attribution, 2 s watchdog bound and 1.5 s job, "

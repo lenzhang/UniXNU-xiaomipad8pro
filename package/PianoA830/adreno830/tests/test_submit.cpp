@@ -236,7 +236,7 @@ static unsigned extInflightCases()
     }
     /* Recovery with an external client N = 4 or 6 deep (its reserved slot and N - 1 shared ones). */
     for(const uint32_t limit:{4u,6u}) {
-        /* The external client is the culprit, in a shared slot (its reserved job passed): its later jobs (same context) are
+        /* The external client is the culprit, in a shared slot (its reserved job passed): the later jobs of its queue are
          * cancelled, the other clients' jobs behind it are replayed with their own fences, only its range is faulted. */
         {
             Path p;CHECK(exposed(p)==kIOReturnSuccess);
@@ -244,7 +244,7 @@ static unsigned extInflightCases()
             extSetting(limit);
             uint32_t fence=0;
             CHECK(extSubmit(p,0,0,5,&fence)==kIOReturnSuccess && fence==1);
-            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,n,8,&fence)==kIOReturnSuccess && fence==2+n);
+            for(uint32_t n=0;n<limit;++n)CHECK(extSubmit(p,3,0,8,&fence)==kIOReturnSuccess && fence==2+n);
             CHECK(extSubmit(p,3,limit,8,&fence)==kIOReturnBusy);
             CHECK(extSubmit(p,5,0,9,&fence)==kIOReturnSuccess && fence==limit+2);
             CHECK(extSubmit(p,0,1,5,&fence)==kIOReturnSuccess && fence==limit+3);
