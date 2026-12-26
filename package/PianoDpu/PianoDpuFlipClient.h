@@ -170,6 +170,23 @@ struct PianoDpuFlipRequest {
   uint32_t flushMask;         // the CTL_FLUSH bits this request wrote (0: nothing went out; a refused request: its last flush)
   uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out). Both: the flip trace
 };                              // (docs/drivers/native-gop-display.md, "flip trace"). The request grew on 2026-12-14: both kexts of one kit.
+// Selector 7 is kernel-only. V5 carries the modifier and the producer-owned
+// extent of each plane. V1 did not establish either property.
+namespace pianodpu::flip {
+constexpr uintptr_t kPianoDpuFlipUbwc = 7;
+constexpr uint32_t kUbwcVersion = 5;
+constexpr uint64_t kQcomCompressed = (5ull << 56) | 1;
+struct UbwcFrame {
+  uint64_t metaOffset = 0, metaStride = 0;
+  uint64_t modifier = 0, metaBytes = 0, dataBytes = 0;
+};
+struct UbwcRequest {
+  PianoDpuFlipRequest flip;
+  UbwcFrame plane;
+  bool producerComplete = false;
+};
+} // namespace pianodpu::flip
+
 // CTL_FLUSH's bit of the cursor plane's own pipe (DMA4; DpuHw.h kPipes, pinned in DpuFlip.h against overlay::kCursorFlush). A cursor
 // request that flushed anything beside it re-latched the mixer stages or the CTL with it (a show, a hide): what the flip trace counts.
 constexpr uint32_t kPianoDpuCursorPipeFlush = 1u << 13;

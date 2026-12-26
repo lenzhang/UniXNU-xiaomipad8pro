@@ -4,7 +4,6 @@
 // storm guard; the table memory; the surfaces' wired pages), the boot arguments,
 // flip startup on the survey's thread, the watch while a surface is on the panel, and the "PianoDpuFlip" platform function.
 //   piano-dpu-flip=N      0 keeps the boot framebuffer, 4 (default) serves flips, 5 first shows the DMA4 test cursor.
-//   piano-dpu-ubwc-scanout=1  allow the explicit UBWC 5.0 HBB16 RGB plane-pair handoff (default 0).
 //   piano-dpu-irq=0       CTL_FLUSH polled every ~1 ms instead of the vsync interrupt (default 1)
 //   piano-dpu-flush=MASK  the CTL_FLUSH bits of a flip (default 0: the pipes' own bits)
 //   piano-dpu-underrun=0  an underrun is not checked (default 1: counted per frame, the frame stays; a streak of frames with one
@@ -1013,7 +1012,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   }
   const bool video = kind == kPianoDpuFlipVideo;
   const bool ubwc = kind == flip::kPianoDpuFlipUbwc;
-  const uint32_t version = direct ? kPianoDpuDirectVersion : scale ? kPianoDpuScaleVersion : video ? kPianoDpuVideoVersion : kPianoDpuFlipVersion;
+  const uint32_t version = direct ? kPianoDpuDirectVersion : scale ? kPianoDpuScaleVersion : video ? kPianoDpuVideoVersion :
+                           ubwc ? flip::kUbwcVersion : kPianoDpuFlipVersion;
   const size_t minSize = direct ? sizeof(PianoDpuDirectRequest) : video ? sizeof(PianoDpuVideoRequest)
                               : ubwc ? sizeof(flip::UbwcRequest) : sizeof(PianoDpuFlipRequest);
   if (!r || r->size < minSize || r->version != version) {
@@ -1337,7 +1337,6 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   flip::Config &cfg = gFlipper.cfg;
   cfg.irq = bootArg("piano-dpu-irq", 1) != 0;
   cfg.scaler = pianoDpuScalerEnabled(bootArg("piano-dpu-scaler", 1));
-  cfg.ubwcScanout = bootArg("piano-dpu-ubwc-scanout", 0) == 1;
   char refresh[16] = {};
   const bool autonomousRefresh = PE_parse_boot_arg_str("piano-dpu-refresh", refresh, sizeof refresh) && !strcmp(refresh, "auto");
   const bool hardwarePair = bootArg("native-gop-display-builtin", 1) != 1 && bootArg("piano-dpu-dyn-refresh", 0) == 1;

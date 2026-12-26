@@ -76,6 +76,9 @@ constexpr uint32_t kOpBwcEnable = 1u;
 // UBWC 5.0 (SM8750: ubwc_5_0_hbb16) for a non-YUV, non-DX RGB format, as Linux's dpu_hw_setup_format_impl programs it since
 // 258b080dc280 ("fix SSPP_UBWC_STATIC_CTRL programming on UBWC 5.x+"): STATIC_CTRL BIT(30) | BIT(31); FETCH_CONFIG the reset
 // value 0x87 with highest_bank_bit - 13 in bits 18+ (HBB16: 3); UBWC_ERROR_STATUS cleared by writing BIT(31) after the format.
+// Direct uses the native RGBA tile order for immutable BGRA8 textures.
+// DpuSurvey::decodeFormat assigns R=2, G=0, B=1, A=3.
+constexpr uint32_t kTileUnpack = 0x03010002;
 constexpr uint32_t kUbwcStaticRgb = 1u << 30 | 1u << 31;
 constexpr uint32_t kFetchConfigUbwc = 0x87u | (16u - 13u) << 18;
 constexpr uint32_t kUbwcErrorClear = 1u << 31;   // the clear request, not a decode error bit
@@ -205,19 +208,6 @@ inline bool sameTarget(const Target &a, const Target &b)
          a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix && a.ubwc == b.ubwc;
 }
 
-// Kernel-only PianoDpuFlip handoff selector. Uses the legacy flip header with an explicit UBWC 5.0 HBB16 plane pair.
-// flip.offset/rowBytes describe the bitstream, metaOffset/metaStride describe the metadata in the same descriptor.
-// The caller waits for the producer fence before submission and keeps the frame immutable while shown.
-constexpr uintptr_t kPianoDpuFlipUbwc = 7;
-struct UbwcFrame {
-  uint64_t metaOffset, metaStride;
-};
-struct UbwcRequest {
-  PianoDpuFlipRequest flip;
-  UbwcFrame plane;
-  bool producerComplete = false;
-};
-
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
 // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
 // it, an odd surface is copied instead. Only plain 'BGRA' is taken: an '&BGA' frame (27.3's WindowServer framebuffers) arrives here
@@ -229,7 +219,7 @@ struct Need {
 };
 inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
 {
-  if (r.format != kFourccBgra && r.format != kFourccLosslessBgra) return {kPianoDpuFlipFormat};
+  if (u.modifier != kQcomCompressed || (r.format != kFourccBgra && r.format != kFourccLosslessBgra)) return {kPianoDpuFlipFormat};
   if (r.planes != 2) return {kPianoDpuFlipPlanes};
   if (r.width < kPanelWidth || r.height < kPanelHeight || r.width > UINT16_MAX || r.height > UINT16_MAX)
     return {kPianoDpuFlipSize};
@@ -242,7 +232,8 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
   constexpr uint64_t limit = smmu::kSlotBytes - smmu::kGuardPages * 4096ull;
   const uint64_t dataBytes = align(r.rowBytes * align(r.height, 16), 4096);
   const uint64_t metaBytes = align(u.metaStride * align((r.height + 3) / 4, 16), 4096);
-  if (r.offset > limit || u.metaOffset > limit || dataBytes > limit - r.offset || metaBytes > limit - u.metaOffset)
+  if (dataBytes > u.dataBytes || metaBytes > u.metaBytes ||
+      r.offset > limit || u.metaOffset > limit || dataBytes > limit - r.offset || metaBytes > limit - u.metaOffset)
     return {kPianoDpuFlipSize};
   const uint64_t dataEnd = r.offset + dataBytes, metaEnd = u.metaOffset + metaBytes;
   if (r.offset < metaEnd && u.metaOffset < dataEnd) return {kPianoDpuFlipSize};
@@ -251,11 +242,11 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
 }
 
 inline Need checkSurface(const PianoDpuFlipRequest &r, uint32_t version = kPianoDpuFlipVersion,
-                         const UbwcFrame *ubwc = nullptr, bool ubwcEnabled = false)
+                         const UbwcFrame *ubwc = nullptr)
 {
   Need n;
   if (r.size < sizeof(PianoDpuFlipRequest) || r.version != version) return {kPianoDpuFlipVersionMismatch};
-  if (ubwc) return ubwcEnabled ? checkUbwc(r, *ubwc) : Need{kPianoDpuFlipOff};
+  if (ubwc) return checkUbwc(r, *ubwc);
   if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
   else if (r.width < kPanelWidth || r.height < kPanelHeight) n.result = kPianoDpuFlipSize;
@@ -325,7 +316,6 @@ struct Config {
   bool irq = true;            // piano-dpu-irq: the vsync interrupt (else CTL_FLUSH polled every ~1 ms)
   bool directScanout = false;
   bool scaler = false;
-  bool ubwcScanout = false;   // piano-dpu-ubwc-scanout=1
   bool yuv = false;           // piano-dpu-yuv=1: PianoDpuVideoRequest serves a fullscreen 420v on the base VIG pair (default off: refused)
   // MM0 bandwidth for the video fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps the NV12 fetch to add on top
   // of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host rigs without one).
@@ -553,6 +543,9 @@ class Flipper {
   smmu::BankRegs found;
   smmu::Tables tables;
   smmu::Slots slots;
+  // The backing can remain reachable after a missed latch. Remember its
+  // decoder program until the last such hold has retired.
+  Target submitted[smmu::kSlots]{};
   uint64_t guardPa = 0;
   Target current;             // what the pipes fetch (latched); the boot framebuffer's from a toBootDropped on (bootPending)
   // toBoot's flush did not latch (toBootDropped): the registers hold the boot framebuffer's program, waiting for a frame start,
@@ -803,6 +796,7 @@ class Flipper {
         const PipeState &ps = path.pipe[i];
         const uint64_t b = kMdp + kPipes[ps.pipe].base;
         hw.wr(b + kOpMode, ps.opMode & ~kOpBwcEnable);
+        hw.wr(b + kUnpack, ps.unpack);
         hw.wr(b + kUbwcStatic, ps.ubwcStatic);
         hw.wr(b + kSrc2Addr, ps.addr2);
         hw.wr(b + kYStride1, ps.ystride1);
@@ -834,6 +828,7 @@ class Flipper {
         hw.wr(b + kSrc2Addr, t.base1);
         hw.wr(b + kYStride0, t.stride);
         hw.wr(b + kYStride1, t.stride1);
+        hw.wr(b + kUnpack, kTileUnpack);
         hw.wr(b + kFetchConfig, kFetchConfigUbwc);
         hw.wr(b + kSrcFormat, ps.ubwcFormat());
         hw.wr(b + kOpMode, ps.opMode | kOpBwcEnable);
@@ -1023,6 +1018,20 @@ class Flipper {
     const bool requireFrame = flush != 0;  // the direct lease retires only at a frame boundary
     if (!flush) flush = path.flushMask;
     Latch l = present(&t, flush, requireFrame, cursor, cursorResult, flushCursor);
+    if (l.ok && t.ubwc) {
+      for (unsigned i = 0; i < path.count; ++i) {
+        const auto &pipe = path.pipe[i];
+        const uint64_t b = kMdp + kPipes[pipe.pipe].base;
+        if (hw.rd(b + kSrc0Addr) != t.base || hw.rd(b + kSrc2Addr) != t.base1 ||
+            hw.rd(b + kYStride0) != t.stride || hw.rd(b + kYStride1) != t.stride1 ||
+            hw.rd(b + kSrcFormat) != pipe.ubwcFormat() || hw.rd(b + kUnpack) != kTileUnpack ||
+            hw.rd(b + kOpMode) != (pipe.opMode | kOpBwcEnable) ||
+            hw.rd(b + kUbwcStatic) != kUbwcStaticRgb || hw.rd(b + kFetchConfig) != kFetchConfigUbwc) {
+          l.ok = false;
+          l.readback = true;
+        }
+      }
+    }
     if (l.ok && ubwcStaged && !t.ubwc) {
       // Confirm the decoder is off before releasing a backing which it could still fetch.
       for (unsigned i = 0; i < path.count; ++i) {
@@ -1399,6 +1408,7 @@ class Flipper {
   {
     hw.surfaceRelease(slots.slot[s].cookie);
     slots.clear(s);
+    submitted[s] = {};
     cleanEpochs[s] = {};
     ++st.evictions;
   }
@@ -1471,6 +1481,17 @@ class Flipper {
     return true;
   }
 
+  bool conflictsWithLiveLayout(const void *memory, const Target &next) const
+  {
+    for (unsigned i = 0; i < smmu::kSlots; ++i) {
+      if (int(i) != slots.shown && int(i) != slots.pending && !(rec.held & (1u << i))) continue;
+      if (slots.slot[i].key2 != memory) continue;
+      // Two full panel frames cannot be disjoint in one 32 MiB window.
+      if ((submitted[i].ubwc || next.ubwc) && !sameTarget(submitted[i], next)) return true;
+    }
+    return false;
+  }
+
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false, const overlay::CursorTarget *cursor = nullptr,
                        PianoDpuCursorResult *cursorResult = nullptr, const VideoFrame *video = nullptr,
                        const UbwcFrame *ubwc = nullptr)
@@ -1481,7 +1502,7 @@ class Flipper {
     // A suspended engine (giveUp) serves nothing until its quiet time passed; the request that comes then is the re-arm flip.
     const bool rearm = rec.suspended();
     if (rearm && !rearmDue(hw.nowUs())) return refuse(r, kPianoDpuFlipOff);
-    const Need need = video ? checkVideo(r, *video) : checkSurface(r, kPianoDpuFlipVersion, ubwc, cfg.ubwcScanout);
+    const Need need = video ? checkVideo(r, *video) : checkSurface(r, ubwc ? kUbwcVersion : kPianoDpuFlipVersion, ubwc);
     if (need.result != kPianoDpuFlipShown) return refuse(r, need.result);
     const uint64_t end = need.offset + need.bytes;
     if (ubwc) {
@@ -1548,13 +1569,6 @@ class Flipper {
       ++st.cleanReasons[unsigned(CleanReason::backing)];
       return refuse(r, kPianoDpuFlipSize);
     }
-    const auto action = cleanForFlip(unsigned(s), r, need, producerComplete, mapped);
-    if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
-    if (!hw.surfaceBackingCurrent(r)) {
-      cleanEpochs[s] = {};
-      return refuse(r, kPianoDpuFlipStale);
-    }
-    const uint64_t cleanUs = hw.nowUs() - c0;
     Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
     if (video) {
       t.video = {uint32_t(r.width), uint32_t(r.height)};
@@ -1567,6 +1581,14 @@ class Flipper {
       t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(ubwc->metaOffset);
       t.stride1 = uint32_t(ubwc->metaStride);
     }
+    if (conflictsWithLiveLayout(r.memory, t)) return refuse(r, kPianoDpuFlipFormat);
+    const auto action = cleanForFlip(unsigned(s), r, need, producerComplete, mapped);
+    if (action == CleanEpoch::Action::refused) return refuse(r, kPianoDpuFlipClean);
+    if (!hw.surfaceBackingCurrent(r)) {
+      cleanEpochs[s] = {};
+      return refuse(r, kPianoDpuFlipStale);
+    }
+    const uint64_t cleanUs = hw.nowUs() - c0;
     if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
         sameTarget(current, t)) {
       Latch c{};
@@ -1605,6 +1627,7 @@ class Flipper {
                           !bootPending && slots.pending < 0 && !cursorShown.visible() && !cursorAsyncPending &&
                           !cursorStaged && !videoStaged && !scalerStaged && !ubwcStaged && !panelRecoveryUsed &&
                           !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
+    submitted[s] = t;
     const Submission frame{s, slots.slot[s].cookie, slots.slot[s].used, t};
     slots.pending = s;
     uint32_t ringFrame = 0, ringLine = 0;
@@ -1741,8 +1764,9 @@ class Flipper {
   {
     auto &r = u.flip;
     r.latchUs = r.workUs = 0;
-    if (r.size < sizeof(u) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
-    if (!cfg.ubwcScanout) return r.result = kPianoDpuFlipOff;
+    if (r.size < sizeof(u) || r.version != kUbwcVersion) return r.result = kPianoDpuFlipVersionMismatch;
+    if (r.surface && !r.memory) return r.result = kPianoDpuFlipMemory;
+    if (r.surface && !u.producerComplete) return r.result = kPianoDpuFlipFence;
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy() || directBusy()) return r.result = kPianoDpuFlipPaused;
     return r.surface ? flipSurface(r, u.producerComplete, nullptr, nullptr, nullptr, &u.plane) : toBoot(r);
@@ -1911,7 +1935,7 @@ class Flipper {
         if (stepY != scaler::kUnityStep) return fail(C::pipeQseed, side, stepY, scaler::kUnityStep);
       }
       if (!basePlanes(side, why)) return false;
-      const uint32_t wantUnpack = yuvBase.on ? yuv.unpack : p.unpack;
+      const uint32_t wantUnpack = yuvBase.on ? yuv.unpack : current.ubwc ? kTileUnpack : p.unpack;
       const uint32_t unpack = hw.rd(b + kUnpack);
       if (unpack != wantUnpack) return fail(C::pipeUnpack, side, unpack, wantUnpack);
       // A compressed base holds the decoder program (programFrame): BWC_EN and the UBWC frame format.
@@ -2301,7 +2325,10 @@ class Flipper {
       const uint32_t op = yuvBase.on ? scaler::value(yuv.scaler, kOpMode)
                                      : p.opMode | (current.scale.scaled() ? scaler::kPixelExtensionOverride : 0) |
                                        (current.ubwc ? kOpBwcEnable : 0);
-      if (p.pipe != i || p.multirect || p.offset[0] || read(b + kUnpack) != (yuvBase.on ? yuv.unpack : p.unpack)) return {};
+      const auto unpack = read(b + kUnpack);
+      const bool linearPending = current.ubwc && allowedPending && unpack == p.unpack;
+      if (p.pipe != i || p.multirect || p.offset[0] ||
+          (!linearPending && unpack != (yuvBase.on ? yuv.unpack : current.ubwc ? kTileUnpack : p.unpack))) return {};
       const uint32_t liveOp = read(b + kOpMode);
       // A timed-out direct flip out of UBWC may already have written the linear shadow program.
       const bool pendingLinearOp = current.ubwc && allowedPending && liveOp == (p.opMode & ~kOpBwcEnable);
@@ -2510,6 +2537,7 @@ class Flipper {
     const Need need = checkSurface(r, kPianoDpuDirectVersion);
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
     if (r.width != kPanelWidth || r.height != kPanelHeight) return r.result = kPianoDpuFlipSize;
+    if (conflictsWithLiveLayout(r.memory, Target{})) return r.result = kPianoDpuFlipFormat;
     const auto base = directBasePlan();
     if (!base.ok) return r.result = kPianoDpuFlipPlan;
     if (!hw.surfaceDirectCurrent(r, request.seed)) return r.result = kPianoDpuFlipStale;
@@ -2589,7 +2617,7 @@ class Flipper {
     for (unsigned i = 0; i < path.count; ++i) {
       const Pipe &pipe = kPipes[path.pipe[i].pipe];
       const uint32_t status = hw.rd(kMdp + pipe.base + kUbwcError);
-      if ((status & ~kUbwcErrorClear) && status != UINT32_MAX) {
+      if (status & ~kUbwcErrorClear) {
         hw.note("%s: UBWC decode error status %08x", pipe.name, status);
         error = true;
       }

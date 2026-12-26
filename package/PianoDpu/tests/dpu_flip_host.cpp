@@ -284,7 +284,7 @@ struct DpuModel {
   {
     const uint64_t b = kMdp + kPipes[i].base;
     for (uint32_t off : {kSrc0Addr, kSrc1Addr, kSrc2Addr, kYStride0, kYStride1, kSrcFormat, kSrcFormatRec1, kSrcXy, kSrcXyRec1,
-                         kOpMode, kUbwcStatic,
+                         kOpMode, kUbwcStatic, kUnpack,
                          kSrcSize, kSrcSizeRec1, kMultirect, kOutSize, kOutXy})
       active[b + off] = rd(b + off);
     if (kPipes[i].vig)
@@ -4530,12 +4530,11 @@ static uint64_t traceHash(const std::vector<std::pair<uint64_t, uint32_t>> &writ
   }
   return h;
 }
-static uint64_t bgraSessionHash(bool yuvSwitch, bool ubwcSwitch = false)
+static uint64_t bgraSessionHash(bool yuvSwitch)
 {
   Rig r;
   (void)yuvSwitch;
   CHECK(readyCursor(r));
-  r.f.cfg.ubwcScanout = ubwcSwitch;
 #ifndef PIANO_DPU_YUV_MAIN
   r.f.cfg.yuv = yuvSwitch;
 #endif
@@ -4561,7 +4560,7 @@ static uint64_t bgraSessionHash(bool yuvSwitch, bool ubwcSwitch = false)
   return traceHash(r.dpu.writes);
 }
 
-static auto directSessionWrites(Rig &r)
+static void testLinearDirect(Rig &r)
 {
   CHECK(r.ready());
   directCrossbar(r);
@@ -4574,17 +4573,19 @@ static auto directSessionWrites(Rig &r)
   CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown);
   CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
   CHECK(!a.refs && !b.refs);
-  return std::make_pair(r.dpu.writes, r.smmu.writes);
+  CHECK(!r.dpu.writes.empty() && !r.smmu.writes.empty());
 }
 
 static constexpr uint64_t kUbwcMetaBytes = 256ull * 544, kUbwcDataBytes = 12800ull * 2144;
 static constexpr uint64_t kUbwcBytes = kUbwcMetaBytes + kUbwcDataBytes;
 static UbwcRequest ubwcRequest(FakeSurface *surface, uint32_t format = kFourccBgra)
 {
-  UbwcRequest u{req(surface, kSplashStride, format), {0, 256}};
+  UbwcRequest u{req(surface, kSplashStride, format), {0, 256, kQcomCompressed, kUbwcMetaBytes, kUbwcDataBytes}};
+  u.flip.version = kUbwcVersion;
   u.flip.size = sizeof u;
   u.flip.planes = 2;
   u.flip.offset = kUbwcMetaBytes;
+  u.producerComplete = true;
   return u;
 }
 
@@ -4593,6 +4594,7 @@ static void checkRestoredRgb(Rig &r, uint32_t base, bool boot)
   for (unsigned side = 0; side < 2; ++side) {
     const auto &p = r.f.path.pipe[side];
     CHECK(r.dpu.act(side, kSrc0Addr) == base + p.offset[0]);
+    CHECK(r.dpu.act(side, kUnpack) == p.unpack);
     CHECK(r.dpu.act(side, kSrc2Addr) == p.addr2);
     CHECK(r.dpu.act(side, kYStride0) == p.ystride0 && r.dpu.act(side, kYStride1) == p.ystride1);
     CHECK(r.dpu.act(side, kUbwcStatic) == p.ubwcStatic && r.dpu.act(side, kSrcXy) == p.srcXy);
@@ -4603,13 +4605,29 @@ static void checkRestoredRgb(Rig &r, uint32_t base, bool boot)
   CHECK(!r.f.current.ubwc && !r.f.ubwcStaged);
 }
 
+static void testLiveUbwcAlias()
+{
+  Rig r;
+  CHECK(r.ready());
+  FakeSurface surface(0x8d0000000ull, kUbwcBytes);
+  auto u = ubwcRequest(&surface);
+  CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
+  auto linear = req(&surface);
+  const unsigned writes = r.dpu.flushWrites;
+  CHECK(r.f.request(linear, true) == kPianoDpuFlipFormat && r.dpu.flushWrites == writes);
+  CHECK(r.f.current.ubwc && surface.refs == 1);
+  r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = UINT32_MAX;
+  r.f.watch();
+  CHECK(r.f.state == State::failed && !surface.refs);
+  if (surface.refs) r.f.revert("model done");
+}
+
 static void testUbwcAdmission()
 {
   Rig off, on;
-  CHECK(!off.f.cfg.ubwcScanout);
-  on.f.cfg.ubwcScanout = true;
-  CHECK(directSessionWrites(off) == directSessionWrites(on));
-  CHECK(bgraSessionHash(false) == 0xa37b3ef99b3795faull && bgraSessionHash(false, true) == bgraSessionHash(false));
+  testLinearDirect(off);
+  CHECK(on.ready());
+  CHECK(bgraSessionHash(false) == 0xa37b3ef99b3795faull);
 
   FakeSurface surface(0x8d0000000ull, kUbwcBytes);
   const auto valid = ubwcRequest(&surface);
@@ -4619,10 +4637,12 @@ static void testUbwcAdmission()
     CHECK(r.f.requestUbwc(u) == reason && !u.flip.latchUs && !u.flip.workUs);
     CHECK(r.dpu.writes.size() == dp && r.smmu.writes.size() == smmu && r.f.st.maps == maps);
   };
-  reject(off, valid, kPianoDpuFlipOff);
-  reject(off, ubwcRequest(&surface, kFourccLosslessBgra), kPianoDpuFlipOff);
+  auto old = valid;
+  old.flip.version = kPianoDpuFlipVersion;
+  reject(off, old, kPianoDpuFlipVersionMismatch);  // do not downgrade a compressed request
   auto plain = valid.flip;
   plain.size = sizeof plain;
+  plain.version = kPianoDpuFlipVersion;
   const auto dp = off.dpu.writes.size();
   CHECK(off.f.request(plain) == kPianoDpuFlipPlanes);
   plain.format = kFourccLosslessBgra;
@@ -4635,6 +4655,11 @@ static void testUbwcAdmission()
     reject(on, u, result);
   };
   invalid([](auto &u) { u.flip.size = sizeof(PianoDpuFlipRequest); }, kPianoDpuFlipVersionMismatch);
+  invalid([](auto &u) { u.flip.memory = nullptr; }, kPianoDpuFlipMemory);
+  invalid([](auto &u) { u.plane.modifier = 0; }, kPianoDpuFlipFormat);
+  invalid([](auto &u) { u.plane.modifier ^= 2; }, kPianoDpuFlipFormat);
+  invalid([](auto &u) { --u.plane.metaBytes; }, kPianoDpuFlipSize);
+  invalid([](auto &u) { --u.plane.dataBytes; }, kPianoDpuFlipSize);
   invalid([](auto &u) { u.flip.planes = 1; }, kPianoDpuFlipPlanes);
   invalid([](auto &u) { u.flip.format = kFourcc420v; }, kPianoDpuFlipFormat);
   invalid([](auto &u) { u.flip.width = UINT64_MAX; }, kPianoDpuFlipSize);
@@ -4656,13 +4681,14 @@ static void testUbwcAdmission()
   invalid([](auto &u) { u.plane.metaOffset = limit - kUbwcMetaBytes + 64; }, kPianoDpuFlipSize);
   auto edge = valid;
   edge.flip.offset = limit - kUbwcDataBytes;
-  const auto need = checkSurface(edge.flip, kPianoDpuFlipVersion, &edge.plane, true);
+  const auto need = checkSurface(edge.flip, kUbwcVersion, &edge.plane);
   CHECK(need.result == kPianoDpuFlipShown && need.offset == 0 && need.bytes == limit);
   auto larger = valid;
   larger.flip.width += 1;
   larger.flip.height += 1;
   larger.flip.rowBytes += 256;
-  CHECK(checkSurface(larger.flip, kPianoDpuFlipVersion, &larger.plane, true).result == kPianoDpuFlipShown);
+  larger.plane.dataBytes += 256 * 2144;
+  CHECK(checkSurface(larger.flip, kUbwcVersion, &larger.plane).result == kPianoDpuFlipShown);
 
   // Reject a short descriptor, a short page list, and a cached linear window with too few pages for the compressed layout.
   --surface.length;
@@ -4677,8 +4703,18 @@ static void testUbwcAdmission()
   on.f.revert("model done");
   CHECK(!surface.refs);
 
+  Rig delayed;
+  CHECK(delayed.ready());
+  FakeSurface pending(0x8e0000000ull, kUbwcBytes);
+  auto retry = ubwcRequest(&pending);
+  retry.producerComplete = false;
+  reject(delayed, retry, kPianoDpuFlipFence);
+  retry.producerComplete = true;
+  CHECK(delayed.f.requestUbwc(retry) == kPianoDpuFlipShown && pending.refs == 1);
+  delayed.f.revert("model done");
+  CHECK(!pending.refs);
+
   Rig multirect(2);
-  multirect.f.cfg.ubwcScanout = true;
   CHECK(multirect.ready());
   reject(multirect, valid, kPianoDpuFlipPlan);
 }
@@ -4687,7 +4723,6 @@ static void testUbwcProgram()
 {
   for (int variant : {0, 1}) {
     Rig r(variant);
-    r.f.cfg.ubwcScanout = true;
     for (unsigned side = 0; side < 2; ++side) {
       const uint64_t pipe = kMdp + kPipes[side].base;
       r.dpu.regs[pipe + kOpMode] = 0x80000000u | (side << 13);
@@ -4704,15 +4739,18 @@ static void testUbwcProgram()
     // The split variants also cover either physical plane order, an aligned gap, a nonzero base offset,
     // and both accepted format tags.
     FakeSurface a(0x8d0000000ull, kUbwcBytes + 8192);
+    a.cacheMode = 0; // require a physical clean even with a retired producer
     auto u = ubwcRequest(&a, variant ? kFourccLosslessBgra : kFourccBgra);
     u.flip.offset = variant ? 4096 : kUbwcMetaBytes + 4096;
     u.plane.metaOffset = variant ? 4096 + kUbwcDataBytes + 64 : 64;
-    auto linear = req(&a);
+    FakeSurface rgb(0x8e0000000ull, kSplashStride * kPanelHeight);
+    auto linear = req(&rgb);
     CHECK(r.f.request(linear) == kPianoDpuFlipShown);
+    const uint32_t linearBase = r.f.current.base;
     r.dpu.writes.clear();
     const auto flushes = r.dpu.flushWrites;
     CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.current.ubwc && r.f.watching());
-    CHECK(r.dpu.flushWrites == flushes + 1 && r.f.st.maps == 1 && a.refs == 1);
+    CHECK(r.dpu.flushWrites == flushes + 1 && r.f.st.maps == 2 && a.refs == 1);
     const uint32_t base = sm::slotIova(unsigned(r.f.slots.shown));
     const uint32_t data = base + uint32_t(u.flip.offset), meta = base + uint32_t(u.plane.metaOffset);
     CHECK(r.hw.cleanOffset == (variant ? 4096u : 64u));
@@ -4722,7 +4760,7 @@ static void testUbwcProgram()
       const uint64_t pipe = kMdp + kPipes[side].base;
       const std::pair<uint32_t, uint32_t> expected[] = {
         {0x14, data}, {0x1c, meta}, {0x24, 12800}, {0x28, 256},
-        {0x30, 0x800236ffu}, {0x38, p.opMode | 1u}, {0x44, 0xc0000000u},
+        {0x30, 0x800236ffu}, {0x34, 0x03010002u}, {0x38, p.opMode | 1u}, {0x44, 0xc0000000u},
       };
       for (const auto &[reg, value] : expected) {
         CHECK(r.dpu.act(side, reg) == value);
@@ -4740,7 +4778,7 @@ static void testUbwcProgram()
       const auto count = std::count_if(r.dpu.writes.begin(), r.dpu.writes.end(), [&](const auto &w) {
         return w.first >= pipe && w.first < pipe + 0x200;
       });
-      CHECK(count == 9 + (variant && side));
+      CHECK(count == 10 + (variant && side));
     }
     CHECK((r.dpu.fetchIova == std::vector<uint32_t>{data, data + 2135 * 12800 + 6399,
            meta, meta + 533 * 256 + 99, data + 6400, data + 2135 * 12800 + 12799,
@@ -4750,11 +4788,12 @@ static void testUbwcProgram()
     CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 1);
     if (variant) u.plane.metaOffset += 64;
     else u.flip.offset += 4096;
-    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 2);
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFormat && r.dpu.flushWrites == flushes + 1);
+    CHECK(r.f.request(linear) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 2);
+    checkRestoredRgb(r, linearBase, false);
+    // The same backing can be reused with fresh plane positions after retirement.
+    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 3);
     CHECK(r.dpu.act(1, kSrc0Addr) == base + u.flip.offset && r.dpu.act(1, kSrc2Addr) == base + u.plane.metaOffset);
-    CHECK(r.f.request(linear) == kPianoDpuFlipShown && r.dpu.flushWrites == flushes + 3);
-    checkRestoredRgb(r, base, false);
-    CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
     auto shadow = req(nullptr);
     CHECK(r.f.request(shadow) == kPianoDpuFlipShown);
     checkRestoredRgb(r, uint32_t(kSplash), true);
@@ -4769,7 +4808,6 @@ static void testUbwcRecovery()
   for (auto fail : {Failure::decodeAtFlip, Failure::decodeOnWatch, Failure::smmu, Failure::missedFirstLatch,
                     Failure::missedRestore, Failure::stickyDecode}) {
     Rig r;
-    r.f.cfg.ubwcScanout = true;
     CHECK(r.ready());
     const uint64_t vig1 = kMdp + kPipes[1].base;
     FakeSurface surface(0x8d0000000ull, kUbwcBytes);
@@ -4783,9 +4821,6 @@ static void testUbwcRecovery()
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFault && r.hw.said("SMMU fault at a flip"));
     } else if (fail == Failure::decodeOnWatch) {
       CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.watching());
-      r.dpu.regs[vig1 + kUbwcError] = UINT32_MAX;  // an unavailable status read
-      r.f.watch();
-      CHECK(r.f.state == State::ready);
       r.dpu.regs[vig1 + kUbwcError] = 8;
       r.f.watch();
       CHECK(r.hw.said("UBWC decode error while a surface was shown"));
@@ -4794,7 +4829,8 @@ static void testUbwcRecovery()
       if (!initial) CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown);
       if (fail == Failure::stickyDecode) r.dpu.ignoredWrite = vig1 + kOpMode;
       else r.dpu.latchNever = true;
-      auto linear = req(&surface);
+      FakeSurface rgb(0x8e0000000ull, kSplashStride * kPanelHeight);
+      auto linear = req(&rgb);
       CHECK((initial ? r.f.requestUbwc(u) : r.f.request(linear)) == kPianoDpuFlipLatch);
       CHECK(r.f.smmuOn && surface.refs == 1 && r.f.ubwcStaged);
       if (fail == Failure::stickyDecode) {
@@ -4805,7 +4841,7 @@ static void testUbwcRecovery()
         // a latch that did not come: the frame is dropped and the registers go back to the frame shown (the boot framebuffer's
         // linear words at the first flip, the compressed program again over a compressed frame); the window stays held and
         // nothing is let go until a latch confirms
-        CHECK(!r.f.quarantined() && r.f.state == State::ready && r.f.rec.held == 1 && r.f.st.dropped == 1);
+        CHECK(!r.f.quarantined() && r.f.state == State::ready && r.f.rec.held == (initial ? 1u : 2u) && r.f.st.dropped == 1);
         CHECK(bool(r.dpu.rd(vig1 + kOpMode) & 1u) == !initial && (r.dpu.rd(vig1 + kSrcFormat) >> 30) == (initial ? 0u : 2u));
       }
       r.dpu.latchNever = false;
@@ -4818,7 +4854,7 @@ static void testUbwcRecovery()
 
   for (bool timeout : {false, true}) {
     Rig r;
-    r.f.cfg.ubwcScanout = r.f.cfg.directScanout = true;
+    r.f.cfg.directScanout = true;
     CHECK(r.ready());
     directCrossbar(r);
     FakeSurface data(0x8d0000000ull, kUbwcBytes), rgb(0x8c3000000ull, kSplashStride * kPanelHeight);
@@ -4838,7 +4874,6 @@ static void testUbwcRecovery()
       // boot framebuffer's program (what the caller holds as shown, never the compressed frame's). It latches with the decoder
       // still on: the settle is not sound, the memory safety's (quarantined, off for the boot), not a drop that leaves flips on
     Rig r;
-    r.f.cfg.ubwcScanout = true;
     CHECK(r.ready());
     const uint64_t vig1 = kMdp + kPipes[1].base;
     FakeSurface surface(0x8d0000000ull, kUbwcBytes), linear(0x8e0000000ull, 2136ull * 12800);
@@ -4921,7 +4956,6 @@ static void testCursorRouteHealth()
   for (const uint32_t reg : {kSrc2Addr, kYStride1}) {   // the metadata plane a compressed flip wrote is not what the pipe holds
     Rig r;
     CHECK(readyCursor(r));
-    r.f.cfg.ubwcScanout = true;
     FakeSurface a(0x8d0000000ull, kUbwcBytes), b(0x8e0000000ull, kUbwcBytes);
     auto c = cursorReq(&glyph, ++x);
     for (FakeSurface *surface : {&a, &b, &a}) {
@@ -4958,7 +4992,6 @@ static void testUbwcCursorAndStatus()
   {
     Rig r;
     CHECK(readyCursor(r));
-    r.f.cfg.ubwcScanout = true;
     FakeSurface surface(0x8d0000000ull, kUbwcBytes), glyph(kXnuDramBase + 0x6000000, 65536);
     auto u = ubwcRequest(&surface);
     CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.f.current.ubwc);
@@ -4979,7 +5012,8 @@ static void testUbwcCursorAndStatus()
     CHECK(!r.f.cursorRoute(&why) && why.check == PianoDpuRouteCheck::pipeFormat && why.expected == format);
     r.dpu.regs[vig0 + kSrcFormat] = format;
     // Back to the linear surface under the visible cursor: the linear words are the route's again.
-    auto linear = req(&surface);
+    FakeSurface rgb(0x8e0000000ull, kSplashStride * kPanelHeight);
+    auto linear = req(&rgb);
     CHECK(r.f.request(linear) == kPianoDpuFlipShown && !r.f.current.ubwc && !(r.dpu.act(0, kOpMode) & 1u));
     CHECK(r.f.cursorRoute(&why));
     c = cursorReq(&glyph, 1590, 200);
@@ -4991,7 +5025,6 @@ static void testUbwcCursorAndStatus()
   }
   {
     Rig r;
-    r.f.cfg.ubwcScanout = true;
     CHECK(r.ready());
     const uint64_t vig0 = kMdp + kPipes[0].base, vig1 = kMdp + kPipes[1].base;
     r.dpu.regs[vig0 + kUbwcError] = 2;   // left by the boot loader
@@ -5022,7 +5055,6 @@ static void testUbwcAfterScaling()
   for (bool scaledFirst : {false, true}) {
     Rig r;
     CHECK(readyCursor(r));
-    r.f.cfg.ubwcScanout = true;
     if (scaledFirst) enterScaled(r);
     FakeSurface surface(0x8d0000000ull, kUbwcBytes);
     auto u = ubwcRequest(&surface);
@@ -5071,7 +5103,7 @@ static void testUbwcAfterVideo()
 {
   Rig r;
   CHECK(readyCursor(r));
-  r.f.cfg.yuv = r.f.cfg.ubwcScanout = true;
+  r.f.cfg.yuv = true;
   FakeSurface video(0x8c3000000ull, 1920ull * 1080 * 3 / 2), surface(0x8d0000000ull, kUbwcBytes);
   auto v = videoReq(&video);
   CHECK(r.f.requestVideo(v) == kPianoDpuFlipShown && r.f.videoStaged);
@@ -5406,6 +5438,7 @@ int main(int argc, char **argv)
   testTcr2Tbi();
   testCursorRouteReasons();
   testYuvCursorRoute();
+  testLiveUbwcAlias();
   testUbwcAdmission();
   testUbwcProgram();
   testUbwcRecovery();
@@ -5415,7 +5448,7 @@ int main(int argc, char **argv)
   testUbwcAfterVideo();
   testVideoFlip();
 #endif
-  std::puts("PianoDpu UBWC: off/on write traces, plane admission, split fetch, linear restoration and fail-soft recovery");
+  std::puts("PianoDpu UBWC: linear write trace, plane admission, split fetch, linear restoration and fail-soft recovery");
   testCursorRouteEpoch();
   testCursorReads();
   testCursorRouteHealth();
