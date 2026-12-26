@@ -52,6 +52,30 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(self_tests.runtime_skip(line))
 
 
+    def test_nested_and_empty_runs_are_not_evidence(self):
+        for line in ('real package: SKIP (no PACKAGE argument)',
+                     'test-uva47: no XNU source provided: the constants check is skipped',
+                     '== the session tests skip: no stock GPT bins',
+                     'Ran 0 tests in 0.000s', '2 passed, 1 skipped in 0.1s',
+                     'test thing ... skipped "no kit"'):
+            with self.subTest(line=line):
+                self.assertTrue(self_tests.runtime_skip(line))
+        for line in ('1 passed, 0 skipped', 'PASS noise skipped', 'skip_count=3',
+                     'fixture: expected 1 once-only skip log', '10 passed, 0 skipped in 1s'):
+            self.assertFalse(self_tests.runtime_skip(line), line)
+
+    def test_public_evidence_omits_child_output(self):
+        results = [('a', True, 1, 'real package: SKIP (private location)'),
+                   ('b', False, 2, 'private failure details')]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'report.xml'
+            self_tests.write_junit(path, results, [], public=True)
+            suite = ElementTree.parse(path).getroot()
+            self.assertEqual(suite.get('skipped'), '1')
+            self.assertEqual(suite.get('failures'), '1')
+            self.assertNotIn('private', path.read_text())
+
+
 class SuiteTests(unittest.TestCase):
     def test_python_host_runner_is_discovered(self):
         runner = 'package/Example/tests/run-example-host.py'
