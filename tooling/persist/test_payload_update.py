@@ -10,11 +10,14 @@ import contextlib
 import copy
 import io
 import json
+import plistlib
 import shutil
 import struct
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -62,9 +65,9 @@ def adt_blob(window_bytes):
     return node([('name', b'\0')], [chosen])
 
 
-def make_esp(path, *, label=b'UXNU-ESP   '):
+def make_esp(path, *, sector=4096, label=b'UXNU-ESP   '):
     """A blank but valid FAT32 image (4 KiB sectors, one sector per cluster, >= 65525 clusters as EDK2 requires)."""
-    sector, spc, reserved, nfats = 4096, 1, 8, 2
+    spc, reserved, nfats = 1, 8, 2
     clusters = 65530
     fat_len = -(-((clusters + 2) * 4) // sector)
     total = reserved + nfats * fat_len + clusters
@@ -85,9 +88,9 @@ def make_esp(path, *, label=b'UXNU-ESP   '):
     return path
 
 
-def base_esp(path, seed, args=SINGLE_POOL_ARGS):
+def base_esp(path, seed, args=SINGLE_POOL_ARGS, *, sector=4096):
     """The synthetic installed ESP: the boot menu, kernel payload trio, Data seed, firmware, Ubuntu and maint files."""
-    make_esp(path)
+    make_esp(path, sector=sector)
     image = pu.Fat32Image(path)
     image.replace_file('EFI/UniXNU/unixnu.toml', menu_toml(args))
     image.replace_file('EFI/UniXNU/Payloads/kernel.macho', KC_BASE)
@@ -219,9 +222,16 @@ class TestPackAndVerify(Fixture):
         (bad / pu.MANIFEST_NAME).write_text('{not json')
         self.refuse(lambda: pu.verify_bundle(bad, esp=self.esp), 'invalid json')
 
-    def test_unknown_manifest_key_refused(self):
-        patched = self.manifest_patch(self.bundle, lambda m: m.update(surprise=1), self.tmp / 'b-unknown')
-        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe'), 'keys must be exactly')
+    def test_optional_metadata(self):
+        def annotate(doc):
+            for row in (doc, doc['compatibility'], doc['files'][0]):
+                row['annotation'] = 'optional'
+        patched = self.manifest_patch(self.bundle, annotate, self.tmp / 'b-optional')
+        pu.verify_bundle(patched, esp=self.esp, panel='boe', hw_serial=SERIAL)
+
+    def test_unknown_manifest_key_cannot_replace_required_key(self):
+        patched = self.manifest_patch(self.bundle, lambda m: m.update(surprise=m.pop('files')), self.tmp / 'b-unknown')
+        self.refuse(lambda: pu.verify_bundle(patched, esp=self.esp, panel='boe'), 'manifest.json needs')
 
     def test_extra_payload_file_refused(self):
         extra = self.tmp / 'b-extra'
@@ -584,6 +594,206 @@ class TestFat32Writer(unittest.TestCase):
         image = pu.Fat32Image(path)
         image.scan()
         self.assertEqual(image._dirs['EFI/UniXNU/fresh/']['entries'], {}, 'the new directory is empty')
+
+
+class TestProjectPair(unittest.TestCase):
+    def setUp(self):
+        import pair_journal
+        self.pair = pair_journal
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.root = self.tmp / 'copies'
+        self.root.mkdir(mode=0o700)
+        self.old = self.artifacts('old', 6)
+        self.new = self.artifacts('new', 7)
+        self.a = self.describe(self.old, None)
+        self.b = self.describe(self.new, self.key(self.a))
+
+    def key(self, manifest):
+        return self.pair.identity(manifest)
+
+    def artifacts(self, name, abi):
+        src = self.tmp / name
+        src.mkdir()
+        esp = src / 'esp.img'
+        plugin = f'NativeAdrenoMetal{abi}'
+        fixture = common.by_path('selector_fixture', HERE.parent / 'k27/test-plugin-name.py')
+        kc = fixture.kc_fixture(src / 'collection', abi, plugin)
+        base_esp(esp, seed_blob(), sector=512)
+        image = pu.Fat32Image(esp)
+        image.replace_file('EFI/UniXNU/Payloads/kernel.macho', kc.read_bytes() + b'native-adreno-scanout\0')
+        image.flush()
+        bundle = src / (plugin + '.bundle')
+        directory = bundle / 'Contents/MacOS'
+        directory.mkdir(parents=True)
+        (directory.parent / 'Info.plist').write_bytes(plistlib.dumps({'CFBundleExecutable': 'NativeAdrenoMetal'}))
+        for part in ('NativeAdrenoMetal', 'libpiano_a830_direct.dylib'):
+            (directory / part).write_bytes(f'piano-a830-uc-abi={abi}\0piano-a830-needs-scanout=1\0'.encode())
+            (directory / part).chmod(0o755)
+        return esp, bundle
+
+    def describe(self, artifacts, parent):
+        return self.pair.describe(*artifacts, parent=parent, panel='boe', build={'key': 'a' * 64})
+
+    def publish(self, manifest, artifacts):
+        self.pair.publish(self.root, manifest, *artifacts)
+
+    def selected(self):
+        return self.pair.selected(self.root)
+
+    def test_switch_and_rollback(self):
+        self.assertEqual(self.describe(self.new, self.key(self.a)), self.b)
+        self.publish(self.a, self.old)
+        self.publish(self.b, self.new)
+        self.assertEqual(self.selected(), self.key(self.b))
+        self.pair.rollback(self.root, self.key(self.b), self.key(self.a))
+        self.assertEqual(self.selected(), self.key(self.a))
+
+
+    def test_range_lengthless_and_bad_prefix(self):
+        dest = self.tmp / 'partial'
+        data = b'abcdefg'
+        expected = {'sha256': pu.file_sha256(data), 'bytes': len(data), 'executable': False}
+
+        class Range(io.BytesIO):
+            def read(stream, size):
+                offsets.append(stream.tell())
+                return super().read(min(size, 2))
+
+        class Lengthless(Range):
+            def seekable(stream):
+                return False
+
+        for prefix, source, start in ((b'abc', Range, 3), (b'bad', Range, 3), (b'ab', Lengthless, 0)):
+            offsets = []
+            dest.write_bytes(prefix)
+            self.pair.transfer(source(data), dest, expected)
+            self.assertEqual(offsets[0], start)
+            self.assertEqual(dest.read_bytes(), data)
+        dest.unlink()
+        with self.assertRaises(pu.Refused):
+            self.pair.transfer(Lengthless(b'abc'), dest, expected)
+        self.assertEqual(dest.read_bytes(), b'abc')
+
+    def test_disk_lock_metadata_wrong_parent_and_corruption(self):
+        self.publish(self.a, self.old)
+        with self.pair.locked(self.root), self.assertRaises(BlockingIOError):
+            self.publish(self.b, self.new)
+        with self.assertRaisesRegex(pu.Refused, 'wrong rollback'):
+            self.publish(dict(self.b, parent='f' * 64), self.new)
+        with patch.object(self.pair.os, 'statvfs', return_value=SimpleNamespace(f_frsize=4096, f_bavail=0)), \
+             self.assertRaisesRegex(pu.Refused, 'space'):
+            self.publish(self.b, self.new)
+        direct = self.new[1] / 'Contents/MacOS/libpiano_a830_direct.dylib'
+        data = direct.read_bytes()
+        direct.write_bytes(b'x' * len(data))
+        with self.assertRaisesRegex(pu.Refused, 'product hash'):
+            self.publish(self.b, self.new)
+        self.assertEqual(self.selected(), self.key(self.a))
+        direct.write_bytes(data)
+        annotated = copy.deepcopy(self.b)
+        for record in (annotated, annotated['image'], annotated['files']['esp.img']):
+            record['annotation'] = {'future': True}
+        self.publish(annotated, self.new)
+        self.assertEqual(self.selected(), self.key(annotated))
+        with self.assertRaises(pu.Refused):
+            self.pair.rollback(self.root, self.key(annotated), 'f' * 64)
+        self.assertEqual(self.selected(), self.key(annotated))
+
+    def test_damaged_new_generation_can_return_to_verified_parent(self):
+        self.publish(self.a, self.old)
+        self.publish(self.b, self.new)
+        (self.root / self.key(self.b) / 'esp.img').unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.selected()
+        self.pair.rollback(self.root, self.key(self.b), self.key(self.a))
+        self.assertEqual(self.selected(), self.key(self.a))
+
+    def test_incompatible_neighbors_layout_and_abi(self):
+        self.publish(self.a, self.old)
+        esp, bundle = self.new
+        with self.assertRaises(pu.Refused):
+            self.describe((esp, self.old[1]), None)
+        image = pu.Fat32Image(esp)
+        image.replace_file('EFI/UniXNU/unixnu.toml', menu_toml(PHASE_A_ARGS))
+        image.flush()
+        with self.assertRaisesRegex(pu.Refused, 'layout'):
+            self.publish(self.describe(self.new, self.key(self.a)), self.new)
+        image.replace_file('EFI/UniXNU/unixnu.toml', menu_toml(SINGLE_POOL_ARGS))
+        image.replace_file(pu.SEED_PATH, seed_blob(fill=b't'))
+        image.flush()
+        with self.assertRaisesRegex(pu.Refused, 'neighbors'):
+            self.publish(self.describe(self.new, self.key(self.a)), self.new)
+        image.replace_file(self.pair.KC, (esp.parent / 'collection').read_bytes())
+        image.flush()
+        with self.assertRaisesRegex(pu.Refused, 'scanout'):
+            self.describe(self.new, None)
+        self.assertEqual(self.selected(), self.key(self.a))
+
+    def test_recheck_rollback_and_reject_staging_links(self):
+        self.publish(self.a, self.old)
+        stage = self.root / ('.' + self.key(self.b) + '.pending')
+        stage.mkdir()
+        neighbor = self.tmp / 'other'
+        neighbor.write_bytes(b'untouched')
+        (stage / 'esp.img').symlink_to(neighbor)
+        with self.assertRaises(pu.Refused):
+            self.publish(self.b, self.new)
+        self.assertEqual(neighbor.read_bytes(), b'untouched')
+        (stage / 'esp.img').unlink()
+        rollback = self.root / self.key(self.a) / 'esp.img'
+        with rollback.open('r+b') as stream:
+            stream.write(b'broken')
+        with self.assertRaises(pu.Refused):
+            self.publish(self.b, self.new)
+        self.assertEqual(self.pair.current(self.root), self.key(self.a))
+
+    def boundaries(self, action, cut=None):
+        events = []
+        def instrument(module, name):
+            real = getattr(module, name)
+            def counted(*args, **kw):
+                result = real(*args, **kw)
+                events.append(name)
+                if len(events) == cut:
+                    raise InterruptedError('simulated stop')
+                return result
+            return patch.object(module, name, counted)
+        with contextlib.ExitStack() as stack:
+            for name in ('fsync', 'replace', 'rename'):
+                stack.enter_context(instrument(self.pair.os, name))
+            for name in ('transfer', 'assemble', 'verify', 'compatible'):
+                stack.enter_context(instrument(self.pair, name))
+            action()
+        return events
+
+    def test_every_publish_and_rollback_boundary(self):
+        self.publish(self.a, self.old)
+        old, new = self.key(self.a), self.key(self.b)
+        forward = lambda: self.publish(self.b, self.new)
+        backward = lambda: self.pair.rollback(self.root, new, old)
+        publish = self.boundaries(forward)
+        rollback = self.boundaries(backward)
+        self.assertEqual(publish.count('transfer'), len(self.b['files']))
+        self.assertEqual(publish.count('replace'), 2)
+        self.assertEqual(publish.count('rename'), 1)
+        self.assertGreater(publish.count('fsync'), len(self.b['files']))
+        self.assertLess(publish.index('compatible'), len(publish) - 2)
+        for action, events, target in ((forward, publish, new), (backward, rollback, old)):
+            if target == old:
+                forward()
+            for i, event in enumerate(events, 1):
+                with self.subTest(target=target, step=i, event=event):
+                    if target == new:
+                        shutil.rmtree(self.root / new)
+                    with self.assertRaises(InterruptedError):
+                        self.boundaries(action, i)
+                    self.assertIn(self.selected(), (old, new))
+                    action()
+                    self.assertEqual(self.selected(), target)
+                    (backward if target == new else forward)()
+        print(f'Verified {len(publish)} publish and {len(rollback)} rollback boundaries')
 
 
 if __name__ == '__main__':

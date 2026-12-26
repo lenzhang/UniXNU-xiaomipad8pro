@@ -14,7 +14,7 @@ installed ESP, and apply it onto a copy of the image without rebuilding the 1 Gi
   payload_update.py apply-image --bundle DIR --esp ESP.IMG --output NEW.IMG [--installed-record R]
                          [--panel P] [--hw-serial S] [--dry-run]
 
-manifest.json (format 1, strict: unknown or missing keys are refused) pins every payload file's SHA-256 and size; the
+manifest.json (format 1, required keys plus optional metadata) pins every payload file's SHA-256 and size; the
 target's compatibility constraints (seed identity, panel vendor, the XNU RAM window and the DarwinBoot window bound the
 update was validated with, the store layout kind, optionally the unit's ABL hardware serial); and rollback_expect: the
 pre-update SHA-256 every target file must still have (null: the file must not exist), so an update refuses to apply on
@@ -25,7 +25,8 @@ bound) exceeds what the target's own ADT and, when a build record names one, its
 
 apply-image verifies first, then writes a fresh copy of the ESP with only the manifest's files replaced: the BPB
 geometry, every untouched file (Ubuntu, maint, unixnu.toml, firmware, ...) and both FAT copies are preserved, and the
-result is read back and checked (common.fat32_read) before it is reported. Nothing here touches a device.
+result is read back and checked (common.fat32_read) before it is reported. Use scripts/ci/release_pair.py to seal
+the finished copy with its matching desktop bundle and pair_journal.py for durable selection. Nothing here touches a device.
 """
 import argparse
 import hashlib
@@ -88,9 +89,9 @@ def normalize_sha(value, what):
 
 
 def validate_manifest(manifest):
-    """Strict manifest check: exact key sets, types and ranges. Returns (files, compatibility, rollback_expect)."""
+    """Validate required fields, types and ranges. Returns (files, compatibility, rollback_expect)."""
     need(isinstance(manifest, dict), f'{MANIFEST_NAME} must be a JSON object')
-    need(set(manifest) == MANIFEST_KEYS, f'{MANIFEST_NAME} keys must be exactly {sorted(MANIFEST_KEYS)}, '
+    need(MANIFEST_KEYS <= manifest.keys(), f'{MANIFEST_NAME} needs {sorted(MANIFEST_KEYS)}, '
          f'got {sorted(manifest)}')
     need(manifest['format'] == FORMAT and manifest['kind'] == KIND,
          f'{MANIFEST_NAME} must be format {FORMAT} kind {KIND!r}')
@@ -100,7 +101,7 @@ def validate_manifest(manifest):
     need(isinstance(files, list) and files, f'{MANIFEST_NAME} files must be a non-empty list')
     seen, entries = set(), []
     for item in files:
-        need(isinstance(item, dict) and set(item) == FILE_KEYS, f'each file entry needs exactly {sorted(FILE_KEYS)}')
+        need(isinstance(item, dict) and FILE_KEYS <= item.keys(), f'each file entry needs {sorted(FILE_KEYS)}')
         need(valid_esp_path(item['path']), f'file path must be a FAT-safe path under {ESP_ROOT}, got {item.get("path")!r}')
         need(item['path'].casefold() not in seen, f'duplicate file path {item["path"]!r}')
         seen.add(item['path'].casefold())
@@ -109,10 +110,10 @@ def validate_manifest(manifest):
              f'{item["path"]} bytes must be a sane size')
         entries.append({'path': item['path'], 'sha256': item['sha256'], 'bytes': item['bytes']})
     compat = manifest['compatibility']
-    need(isinstance(compat, dict) and set(compat) <= COMPAT_KEYS and
+    need(isinstance(compat, dict) and
          {'seed_sha256', 'panel', 'ram_window_mib', 'min_darwinboot_window_mib', 'layout_kind'} <= set(compat),
          f'{MANIFEST_NAME} compatibility needs {sorted(COMPAT_KEYS - {"hw_serial"})} (hw_serial optional), '
-         f'got {sorted(compat)}')
+         f'got {sorted(compat) if isinstance(compat, dict) else type(compat).__name__}')
     normalize_sha(compat['seed_sha256'], 'compatibility seed_sha256')
     need(compat['panel'] in PANELS, f'compatibility panel must be one of {PANELS}')
     need(compat['layout_kind'] in LAYOUTS, f'compatibility layout_kind must be one of {LAYOUTS}')
