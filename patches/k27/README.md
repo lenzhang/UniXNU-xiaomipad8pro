@@ -176,7 +176,7 @@ sampled independently and grouped by the CPU executing each hook.
 |---|---|
 | negative | A remote negative Prime hint verified under lock with pull enabled |
 | recovered | A verified negative probe found an eligible idle Prime under lock |
-| base / prime | An eligible default or foreground worker went on core on d0 / d1 |
+| base / prime | An eligible default or foreground worker (since 0179 also a fixed-priority user thread) went on core on d0 / d1 |
 | idle | At a base dispatch an unlocked d1 hint indicated an available Prime |
 | ipi | A Prime issued a remote reconsideration request after dropping the lock |
 | local | A base CPU requested a local AST on dispatch |
@@ -187,8 +187,8 @@ switch traces for actual migrations and residency. A recovered hint can
 reflect a change while acquiring the lock. Sample outside score runs.
 
 Run `python3 tooling/k27/test-piano-prime-pull.py /path/to/staged/xnu`
-against a local tree through 0150–0153. The test stages temporary copies,
-replays 0150, 0151 and 0153 with optimizations and ASan/UBSan, then checks mutants.
+against a local tree with 0150 or later. The test stages temporary copies,
+replays 0150, 0151, 0153, 0178 and 0179 with optimizations and ASan/UBSan, then checks mutants.
 The simulated 55 µs join orders events. Injected stale reads are adversarial
 inputs. Neither establishes a device timing or the cause of a particular run.
 
@@ -494,3 +494,16 @@ then a summary.
 - `bash tooling/k27/test-piano-waits.sh` compiles the pure part (`piano_waits_core.h`: the frame walk's bounds, the fold, the
   lines, the caps, Ctrl-C past the cap, the special reply owner, names of tasks without a process) against a model, plain and with ASan and UBSan (20000 fuzzed stacks: no read outside the stack), checks the
   patch's copies of both headers byte for byte, and that the reference table names the lines of its functions.
+
+### Prime cores for fixed-priority user threads (0178, 0179)
+
+[0179](0179-k27-piano-prime-pull-fixed-priority.patch) lets the pull of 0151 fetch user threads with a fixed priority
+of 31 or more, and fetch the highest priority first. WindowServer's main thread (79) is one: it woke with both Prime CPUs
+busy, started on a base CPU and stayed there, because a freed Prime CPU fetched time-share threads only. A pull still needs
+an idle Prime CPU and displaces nobody. Real-time, bound, affinity and kernel_task threads stay out. It has no switch of its
+own and is active wherever 0151 is (`piano-oryon-prime-pull=1`). It is the last patch of the series: delete the file to drop it.
+
+[0178](0178-k27-piano-ws-main-cpu-time.patch) adds the read-only `machdep.piano_ws_main_us`: eight numbers, the microseconds
+WindowServer's main thread ran on cpu0 to cpu7 since boot. The Prime share is (cpu6 + cpu7) / all of them, between two reads.
+Time in interrupts counts, so a busy interrupt line on cpu0 shows up in the first number. The counter needs the same boot
+argument. `tooling/k27/test-piano-prime-pull.py` covers both patches.

@@ -32,6 +32,8 @@ static unsigned checks;
 #define AFFINITY_SET_NULL NULL
 #define BASEPRI_RTQUEUES 97
 #define MAXPRI 127
+#define MAXPRI_RESERVED 79
+#define NSEC_PER_USEC 1000ull
 #define BASEPRI_DEFAULT 31
 #define BASEPRI_UTILITY 20
 #define MAXPRI_THROTTLE 4
@@ -61,7 +63,7 @@ typedef struct pset *processor_set_t;
 typedef struct thread *thread_t;
 typedef struct runq { thread_t jobs[8]; int highq, count, urgency; } *run_queue_t;
 typedef struct node { uint64_t pset_map, pset_idle_map, pset_non_rt_map; } *pset_node_t;
-typedef struct task { processor_set_t pset_hint; int t_flags; } *task_t;
+typedef struct task { processor_set_t pset_hint; int t_flags, max_priority; struct { void *next; } threads; } *task_t;
 struct pset {
     int cluster_id, pset_type, cpu_preferred_last_chosen, last_chosen, online_processor_count;
     pset_id_t pset_id;
@@ -80,10 +82,12 @@ struct thread {
     bool at_safe_point, started;
     int wait_event;
     thread_t handoff_thread;
+    task_t task;
     struct affinity { processor_set_t aset_pset; } *affinity_set;
 };
 struct processor {
     int cpu_id, deadline, current_pri, current_recommended_pset_type, ast;
+    uint64_t last_dispatch;
     uint state;
     bool is_recommended, first_timeslice, current_is_eagerpreempt, next_idle_short;
     processor_set_t processor_set;
@@ -119,6 +123,9 @@ static int sched_amp_spill_deferred_ipi = 1, sched_amp_pcores_preempt_immediate_
 #define atomic_load(p) ((stale && (p) == &pnode.pset_idle_map) ? UINT64_C(1) : *(p))
 #define os_atomic_load(p,o) ((stale && (const void *)(p) == (const void *)&prime.cpu_state_map[PROCESSOR_IDLE] && held != &prime) ? 0 : *(p))
 #define os_atomic_inc(p,o) (++*(p))
+#define os_atomic_store(p,v,o) (*(p) = (v))
+#define queue_first(q) ((q)->next)
+#define absolutetime_to_nanoseconds(t,p) (*(p) = (t) * 1000)
 static int lsb_first(uint64_t m) { return m ? __builtin_ctzll(m) : -1; }
 static int lsb_next(uint64_t m, int b) { return b == 63 ? -1 : lsb_first(m & (UINT64_MAX << (b+1))); }
 static int bit_count(uint64_t m) { return __builtin_popcountll(m); }
@@ -233,7 +240,7 @@ static bool thread_unblock(thread_t t, wait_result_t result) {
 #define simple_lock_assert(...) ((void)0)
 #define simple_lock(...) abort()
 #define simple_unlock(...) abort()
-#define get_threadtask(t) (&job)
+#define get_threadtask(t) ((t)->task ? (t)->task : &job)
 #define TF_USE_PSET_HINT_CLUSTER_TYPE 1
 #define sfi_thread_classify(t) 0
 #define panic(...) abort()
@@ -284,6 +291,14 @@ static struct thread worker(int pri) {
     return t;
 }
 
+static __unused struct thread fixed(int pri) {
+    struct thread t = worker(pri);
+    t.sched_mode = TH_MODE_FIXED;
+    sched_update_thread_bucket(&t);
+    CHECK(t.th_sched_bucket == TH_BUCKET_FIXPRI);
+    return t;
+}
+
 static void state(int id, uint next) {
     current = &cpus[id];
     processor_set_t p = current->processor_set;
@@ -322,6 +337,7 @@ static void reset(bool enabled, bool busy6) {
     for (int i = 0; i < 8; ++i) {
         processor_array[i] = &cpus[i];
         idles[i].state = TH_RUN | TH_IDLE;
+        idles[i].task = kernel_task;
         cpus[i] = (struct processor){.cpu_id=i, .processor_set=i < 6 ? &base : &prime,
             .state=PROCESSOR_IDLE, .idle_thread=&idles[i], .active_thread=&idles[i],
             .is_recommended=true, .current_pri=-1};
@@ -433,7 +449,7 @@ static void wave(bool enabled, bool busy6, int misses) {
         CHECK(!reconsider(2));
     }
     printf("%s pull=%d CPU6=%s%s starts=%d,%d,%d join@55us 0->7%s at %s\n",
-           STATS ? "0153" : PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
+           FIXED_PULL ? "0179" : WS_TIME ? "0178" : STATS ? "0153" : PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
            misses == 3 ? " forced stale x3" : misses ? " stale hint" : "", first[0], first[1], first[2],
            all_base && !busy6 ? " 1->6" : "", enabled ? "AST" : "quantum");
 }
@@ -578,8 +594,9 @@ static void permutations(int *order, int n) {
 
 static void restrictions(void) {
     struct affinity a = {&base};
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 18; ++i) {
         reset(true, true);
+        piano_oryon_kernel_base = 1;
         thread_t t = &workers[0];
         switch (i) {
         case 0: t->bound_processor = &cpus[0]; break;
@@ -594,15 +611,132 @@ static void restrictions(void) {
         case 9: piano_oryon_topology = false; break;
         case 10: *t = worker(37); break;
         case 11: break;
+        case 12: *t = fixed(79); t->task = kernel_task; break;
+        case 13: *t = fixed(79); t->task = kernel_task; piano_oryon_kernel_base = 0; break;
+        case 14: *t = fixed(30); break;
+        case 15: *t = fixed(BASEPRI_RTQUEUES); break;
+        case 16: *t = fixed(79); t->bound_processor = &cpus[0]; break;
+        case 17: *t = fixed(79); break;
         }
         state(0, PROCESSOR_RUNNING);
         current->active_thread = t;
         current->first_timeslice = true;
         on_core(current, t);
         go_idle(7);
-        CHECK(signals == (i >= 10));
+        CHECK(signals == (i == 10 || i == 11 || (FIXED_PULL && (i == 7 || i == 17))));
+    }
+    piano_oryon_kernel_base = 1;
+}
+
+// Both Primes are busy when the drawing thread (fixed 79) and a driver worker (time-share 31) wake. Then the
+// Primes go idle one after the other. order=1: the drawing thread has the lower CPU number.
+static void frame_thread(void) {
+    for (int order = 0; order < 2; ++order) {
+        reset(true, true);
+        state(6, PROCESSOR_RUNNING);
+        workers[1] = fixed(79);
+        for (int i = 0; i < 2; ++i) {
+            thread_t t = &workers[i ^ order];
+            current = &cpus[7];
+            CHECK(place(t) == i);
+            start(i, t);
+        }
+        CHECK(!signals);        // a busy Prime is never asked to give way
+        int draw = !order, first = FIXED_PULL ? draw : !draw;
+        go_idle(7);
+        CHECK(signals == 1 && last_signal == first);
+        CHECK(!reconsider(!first) && reconsider(first) && redispatch(first) == 7);
+        signals = 0;
+        go_idle(6);
+        CHECK(signals == FIXED_PULL);
+#if FIXED_PULL
+        CHECK(last_signal == !draw && reconsider(!draw) && redispatch(!draw) == 6);
+#else
+        CHECK(!reconsider(draw));       // only a used-up quantum brings it back
+        cpus[draw].first_timeslice = false;
+        CHECK(reconsider(draw));
+#endif
+    }
+    // The Prime is freed between the wake-up's choice and the first dispatch.
+    reset(true, true);
+    workers[1] = fixed(79);
+    current = &cpus[7];
+    CHECK(place(&workers[1]) == 0);
+    go_idle(7);
+    start(0, &workers[1]);
+    CHECK(!signals && current->ast == (FIXED_PULL ? AST_PREEMPT : AST_NONE));
+}
+
+#if FIXED_PULL
+static void run_on(int id, thread_t t) {
+    state(id, PROCESSOR_RUNNING);
+    current->active_thread = t;
+    current->current_pri = t->sched_pri;
+    current->first_timeslice = true;
+    on_core(current, t);
+}
+
+// Every mix of three running threads and one freed Prime: the highest eligible priority, among equals the lowest CPU.
+static void priority_order(void) {
+    enum { KINDS = 9 };
+    for (int mix = 0; mix < KINDS * KINDS * KINDS; ++mix) {
+        reset(true, true);
+        int best = -1, best_pri = 0;
+        for (int cpu = 0, m = mix; cpu < 3; ++cpu, m /= KINDS) {
+            thread_t t = &workers[cpu];
+            bool eligible = true;
+            switch (m % KINDS) {
+            case 0: *t = worker(31); break;
+            case 1: *t = worker(47); break;
+            case 2: *t = fixed(31); break;
+            case 3: *t = fixed(61); break;
+            case 4: *t = fixed(79); break;
+            case 5: *t = worker(20); eligible = false; break;
+            case 6: *t = fixed(4); eligible = false; break;
+            case 7: *t = fixed(81); t->task = kernel_task; eligible = false; break;
+            case 8: *t = fixed(BASEPRI_RTQUEUES); eligible = false; break;
+            }
+            run_on(cpu, t);
+            if (eligible && t->sched_pri > best_pri) {
+                best = cpu;
+                best_pri = t->sched_pri;
+            }
+        }
+        go_idle(7);
+        CHECK(signals == (best >= 0) && last_signal == best);
+        for (int cpu = 0; cpu < 3; ++cpu) CHECK(reconsider(cpu) == (cpu == best));
+        // Taken by a wake-up before the signal arrives: the thread stays where it is.
+        state(7, PROCESSOR_DISPATCHING);
+        for (int cpu = 0; cpu < 3; ++cpu) CHECK(!reconsider(cpu));
     }
 }
+
+// On a Prime a fixed-priority thread gives way exactly when a time-share thread of the same priority does.
+static void same_exit(void) {
+    for (int pri = 31; pri <= 79; pri += 16) {
+        for (int queued = pri - 1; queued <= pri + 1; ++queued) {
+            for (int fresh = 0; fresh < 2; ++fresh) {
+                ast_t answer[2];
+                for (int mode = 0; mode < 2; ++mode) {
+                    reset(true, true);
+                    workers[0] = mode ? fixed(pri) : worker(pri);
+                    workers[1] = worker(queued);
+                    run_on(7, &workers[0]);
+                    current->first_timeslice = fresh;
+                    pset_lock(&prime);
+                    run_queue_enqueue(&prime.pset_runq, &workers[1], SCHED_TAILQ);
+                    pset_unlock(&prime);
+                    thread_lock(&workers[0]);
+                    answer[mode] = csw_check(&workers[0], current, AST_NONE);
+                    thread_unlock(&workers[0]);
+                }
+                CHECK(answer[0] == answer[1]);
+                CHECK(!!(answer[1] & AST_PREEMPT) == (queued > pri || (!fresh && queued == pri)));
+            }
+        }
+    }
+}
+#endif
 
 static void masks(void) {
     for (unsigned m = 0; m < 64; ++m) {
@@ -696,6 +830,40 @@ static void observations(void) {
 }
 #endif
 
+#if WS_TIME
+static void ws_run(int cpu, thread_t t, uint64_t from, uint64_t to) {
+    state(cpu, PROCESSOR_RUNNING);
+    current->active_thread = t;
+    current->last_dispatch = from;
+    on_core(current, t);
+    current->active_thread = current->idle_thread;
+    current->last_dispatch = to;
+    on_core(current, current->idle_thread);
+}
+
+static void ws_time(void) {
+    struct output r;
+    struct task ws = {.pset_hint = &prime, .max_priority = MAXPRI_RESERVED};
+    struct thread draw = fixed(79), other = fixed(79), app = worker(47);
+    reset(true, true);
+    draw.task = other.task = &ws;
+    ws.threads.next = &draw;
+    job.max_priority = 63;
+    job.threads.next = &app;
+    ws_run(0, &draw, 100, 150);
+    ws_run(7, &draw, 200, 260);
+    ws_run(7, &draw, 300, 301);
+    ws_run(3, &other, 300, 400);
+    ws_run(4, &app, 300, 400);
+    memset(&r, 0xa5, sizeof(r));
+    CHECK(!sysctl_piano_ws_main_us(NULL, NULL, 0, &r));
+    CHECK(!strcmp(r.bytes, "50 0 0 0 0 0 0 61") && r.n == strlen(r.bytes) + 1);
+    for (int i = 0; i < 8; ++i) piano_ws_main[i].ticks = UINT64_MAX / 1000;
+    CHECK(!sysctl_piano_ws_main_us(NULL, NULL, 0, &r));
+    CHECK(r.n == strlen(r.bytes) + 1 && r.n == 8 * 18);
+}
+#endif
+
 int main(void) {
 #if PATCHED
     CHECK(piano_oryon_prime_pull == 0);
@@ -704,6 +872,11 @@ int main(void) {
     CHECK(schedules == 240);
     masks();
     restrictions();
+    frame_thread();
+#if FIXED_PULL
+    priority_order();
+    same_exit();
+#endif
     races();
 #endif
     for (int enabled = 0; enabled <= PATCHED; ++enabled) {
@@ -716,6 +889,9 @@ int main(void) {
 #if STATS
     observations();
 #endif
-    printf("%s %u checks passed\n", STATS ? "0153" : PATCHED ? "0151" : "0150", checks);
+#if WS_TIME
+    ws_time();
+#endif
+    printf("%s %u checks passed\n", FIXED_PULL ? "0179" : WS_TIME ? "0178" : STATS ? "0153" : PATCHED ? "0151" : "0150", checks);
     return 0;
 }

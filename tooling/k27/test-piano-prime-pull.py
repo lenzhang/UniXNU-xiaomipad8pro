@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Replay the 0150, 0151 and 0153 AMP launch policies from a staged k27 XNU."""
+"""Replay the 0150, 0151, 0153 and 0179 AMP launch policies from a staged k27 XNU."""
 import argparse
 import os
 from pathlib import Path
@@ -25,6 +25,8 @@ NEEDED_XNU_FILES = (
 PATCH = HERE.parents[1] / "patches/k27/0151-k27-piano-oryon-prime-pull.patch"
 STATS = PATCH.with_name("0153-k27-piano-oryon-prime-stats.patch")
 CENSUS = PATCH.with_name("0157-k27-piano-vmfault-census.patch")
+WS_TIME = PATCH.with_name("0178-k27-piano-ws-main-cpu-time.patch")
+FIXED = PATCH.with_name("0179-k27-piano-prime-pull-fixed-priority.patch")
 MTHP = PATCH.with_name("0158-k27-piano-mthp64k-zerofill-hint.patch")
 
 
@@ -42,7 +44,8 @@ def extract(kern, patched):
 
     prim, amp, common = map(read, ["sched_prim.c", "sched_amp.c", "sched_amp_common.c"])
     stats = "piano_oryon_prime_stats" in amp
-    parts = [f"#define PATCHED {int(patched)}\n#define STATS {int(stats)}\n"]
+    parts = [f"#define PATCHED {int(patched)}\n#define STATS {int(stats)}\n"
+             f"#define WS_TIME {int('piano_oryon_ws_time' in amp)}\n#define FIXED_PULL {int('k27 0179' in amp)}\n"]
     for source, functions in [
         (read("processor.h"), "change_locked_pset next_pset"),
         (read("processor.c"), "pset_available_cpumap pset_update_processor_state"),
@@ -158,6 +161,20 @@ def run(kern, patched, mutants):
             ("stats terminator", "buf, used + 1", "buf, used"),
             ("stats truncation", "80 + 256 * MAX_CPUS", "80 + 64 * MAX_CPUS"),
         ]
+    if "#define WS_TIME 1" in code:
+        changes += [
+            ("any thread timed", "(thread_t)(void *)queue_first(&task->threads) == thread", "true"),
+            ("any task timed", "task->max_priority == MAXPRI_RESERVED", "true"),
+            ("open interval", "t->since = 0;", "(void)0;"),
+        ]
+    if "#define FIXED_PULL 1" in code:
+        changes += [
+            ("fixed left out", "thread->th_sched_bucket == TH_BUCKET_FIXPRI &&", "false &&"),
+            ("kernel threads join", "get_threadtask(thread) != kernel_task", "true"),
+            ("low fixed joins", "thread->sched_pri >= BASEPRI_DEFAULT", "true"),
+            ("lowest CPU first", "processor_array[next]->current_pri > processor_array[id]->current_pri", "false"),
+            ("last of equals", "processor_array[next]->current_pri > ", "processor_array[next]->current_pri >= "),
+        ]
     for name, old, new in changes:
         if old not in code:
             raise ValueError(f"mutation site missing for {name}")
@@ -190,6 +207,10 @@ def main():
         bsd.mkdir(parents=True)
         shutil.copyfile(xnu / "bsd/dev/arm64/sysctl.c", bsd / "sysctl.c")
         apply = ["git", "-C", root, "--git-dir=/dev/null", "apply"]
+        # Newest first: 0179 and 0178 sit on top of 0153.
+        for marker, patch in (("k27 0179", FIXED), ("piano_oryon_ws_time", WS_TIME)):
+            if marker in (kern / "sched_amp.c").read_text():
+                subprocess.run([*apply, "--reverse", patch], check=True)
         # The mTHP sysctls are nested in the census hunk. Undo them first,
         # only in the temporary BSD fixture used to reconstruct 0153.
         sysctls = (bsd / "sysctl.c").read_text()
@@ -204,7 +225,13 @@ def main():
         subprocess.run([*apply, PATCH], check=True)
         run(kern, True, False)
         subprocess.run([*apply, STATS], check=True)
-        run(kern, True, not args.no_mutants)
+        run(kern, True, False)
+        for patch in (WS_TIME, FIXED):
+            if patch.is_file():     # each can be dropped from the end of the series
+                subprocess.run([*apply, patch], check=True)
+                run(kern, True, False)
+        if not args.no_mutants:
+            run(kern, True, True)
 
 
 if __name__ == "__main__":
