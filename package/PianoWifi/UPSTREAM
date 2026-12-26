@@ -316,3 +316,12 @@ BSD-2-Clause-Patent, drivers/soc/wifi/Sm8750Wifi (2026-12-25):
   2 ms steps, the MSI-X route after mission mode, the line kept attached and switched at the distributor, PARF's gate by
   read-modify-write, the kicks of the producers the 50 ms slice had hidden. The bounded waits of the bring-up and the teardown
   keep their own steps.
+
+Managed Wi-Fi · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Reference: drivers/soc/wifi/Sm8750Wifi/{Sm8750Wifi.cpp,Sm8750Wifi80211.h,Sm8750WifiEthernet.cpp,Sm8750WifiNet.h,WifiApple80211.h,WifiNet.h,WifiAssocSnapshot.h,WifiSta.h,WifiProfile.h}
+Destination: package/PianoWifi/{PianoWifi.cpp,PianoWifi80211.h,PianoWifiEthernet.cpp,PianoWifiNet.h,WifiApple80211.h,WifiNet.h,WifiAssocSnapshot.h,WifiSta.h,WifiProfile.h,WifiUserControl.h}
+BSD-2-Clause-Patent. Copyright (c) 2026, Leo Zhang. All rights reserved.
+Association and message contract adapted to Piano's join deadlines, ownership,
+key completion and expiry. Original implementations and tests, no source excerpts.
+History: 1357ec36b10027d8ee80407a07151fa9f623489e,
+de0b4eb9e5a383a2db6af4c72ad60f50510155fa, a4ce01cef3280b26b2b7d50e6168fa2d343d2eb0.

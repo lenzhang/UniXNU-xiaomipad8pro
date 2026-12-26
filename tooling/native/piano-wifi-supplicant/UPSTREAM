@@ -1,0 +1,9 @@
+
+Managed Wi-Fi · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Reference: userland/wifi-services/sm8750-wifi-supplicant/{EnterpriseState.h,sm8750-wifi-supplicant.c}
+Destination: tooling/native/piano-wifi-supplicant/{piano-wifi-supplicant.c,ManagedJoin.h}
+BSD-2-Clause-Patent. Copyright (c) 2026, Leo Zhang. All rights reserved.
+Association and message contract adapted to Piano's join deadlines, ownership,
+key completion and expiry. Original implementations and tests, no source excerpts.
+History: 1357ec36b10027d8ee80407a07151fa9f623489e,
+de0b4eb9e5a383a2db6af4c72ad60f50510155fa, a4ce01cef3280b26b2b7d50e6168fa2d343d2eb0.
