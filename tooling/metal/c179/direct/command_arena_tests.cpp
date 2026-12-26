@@ -171,6 +171,70 @@ void test_hold_balance()
         CFRelease(o);
 }
 
+// What the arena knows about a held object: the accesses its command buffer already has, and the encoder that compared
+// its storage with its attachments. A model keeps every tracked range; the cache may forget, never invent.
+void test_held_accesses()
+{
+    std::vector<CFMutableArrayRef> objects;
+    for (int i = 0; i < 200; ++i)
+        objects.push_back(CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks));
+    struct Known {
+        uint64_t read = UINT64_MAX, write = UINT64_MAX, tested = UINT64_MAX, by = 0;
+    };
+    std::vector<Known> model(objects.size());
+    std::mt19937 random(11);
+    size_t skipped = 0;
+    {
+        DirectCommandArena arena;
+        uint64_t encoder = 1;
+        for (int i = 0; i < 100000; ++i) {
+            if (random() % 40 == 0)
+                ++encoder;
+            const size_t which = random() % (random() % 3 ? 20 : objects.size());
+            const uint64_t offset = random() % 8 * 256;
+            const bool write = random() % 2, rest = random() % 4;
+            auto& held = arena.hold(objects[which]);
+            auto& known = model[which];
+            if (held.covers(offset, write)) {
+                ++skipped;
+                CHECK((write ? known.write : std::min(known.read, known.write)) <= offset);
+            } else if (rest) {
+                const bool lowerRead = held.write && !write;   // not kept beside the write: tracked again next time
+                held.track(offset, write);
+                CHECK(held.covers(offset, write) || lowerRead);
+                (write ? known.write : known.read) = std::min(offset, write ? known.write : known.read);
+            }
+            if (held.untested(encoder, offset, rest)) {
+                if (rest) {
+                    known.tested = known.by == encoder ? std::min(known.tested, offset) : offset;
+                    known.by = encoder;
+                }
+            } else {
+                CHECK(known.by == encoder && known.tested <= offset);
+            }
+        }
+    }
+    CHECK(skipped > 1000);   // how many depends on which addresses share a slot
+    for (auto o : objects)
+        CFRelease(o);
+
+    // A part tracks nothing beyond itself; a read is not a write; an earlier offset is new.
+    CFMutableArrayRef object = CFArrayCreateMutable(nullptr, 0, &kCFTypeArrayCallBacks);
+    {
+        DirectCommandArena arena;
+        auto& held = arena.hold(object);
+        CHECK(!held.covers(4096, false) && held.untested(1, 4096, true));
+        held.track(4096, false);
+        CHECK(held.covers(4096, false) && held.covers(8192, false));
+        CHECK(!held.covers(4096, true) && !held.covers(0, false));
+        held.track(8192, true);
+        CHECK(held.covers(8192, true) && held.covers(8192, false) && !held.covers(4096, true));
+        CHECK(!held.untested(1, 4096, true) && held.untested(1, 0, false) && held.untested(1, 0, true));
+        CHECK(!held.untested(1, 0, false) && held.untested(2, 0, true));
+    }
+    CFRelease(object);
+}
+
 // Arenas of several recording threads share the pool; each frees on another thread, as the cleanup queue does.
 void test_threads()
 {
@@ -348,6 +412,7 @@ int main()
     test_sizing_from_last_use();
     test_destructors();
     test_hold_balance();
+    test_held_accesses();
     test_threads();
     test_totals();
     test_pool_reuse_growing();
@@ -358,6 +423,6 @@ int main()
         std::fprintf(stderr, "command-arena-tests: %d failure(s)\n", failures);
         return 1;
     }
-    std::printf("command-arena-tests: OK (10 tests)\n");
+    std::printf("command-arena-tests: OK (11 tests)\n");
     return 0;
 }
