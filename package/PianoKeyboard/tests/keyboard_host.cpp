@@ -1317,6 +1317,11 @@ static void testBacklight()
 static void testPollPlan()
 {
   PollPlan p;
+  CHECK(p.deadlineWait(100, PollMode::idle, 90, false, false, 0, 0, 0, 0) == 2000);
+  CHECK(p.deadlineWait(100, PollMode::active, 90, false, false, 0, 0, 0, 0) == 990);
+  CHECK(p.deadlineWait(100, PollMode::slow, 90, false, false, 800, 900, 130, 150) == 30);
+  CHECK(p.deadlineWait(100, PollMode::slow, 90, false, false, 800, 900, 130, 99) == 0);
+  CHECK(p.deadlineWait(100, PollMode::idle, 90, true, false, 0, 0, 0, 0) == 0);
   const PollConfig &c = p.config();
   CHECK(c.activeMs == 4 && c.idleMs == 30 && c.slowMs == 200 && c.holdMs == 2000 && c.hallMs == 500);
   // Before any frame: idle when attached and open, slow when detached or closed.

@@ -15,18 +15,12 @@
 //   4 power-on   the bus released to its pull-ups, reset released after 2 ms, 500 ms for the boot ROM, sleep released, 50 ms;
 //                boot ROM id 0xc8 in state 0
 //   5 firmware   the image's header (state 1), its 101 data blocks (3 ms after each write), verify (state 3), boot
-//   6 serving    gpio97's rising edges latched in TLMM (no GIC interrupt: polled every piano-keyboard-poll ms), each frame read
-//                from register 0x4c and split into reports; attach messages answered as Linux does (keyboard power, Caps LED,
-//                touchpad on, mic LED, backlight: Wn8030Piano.h attachCommands), the keyboard power repeated every 12 s while
-//                attached; the hall sensor polled every 500 ms. A bring-up that stops early (a failed step, piano-keyboard-stop)
-//                still polls the hall sensor. The latch is polled at 4 ms while reports flow, 30 ms idle, 200 ms detached or closed
-//                (Wn8030Piano.h PollPlan; one wait function, waitForEdge, for a later GPIO interrupt).
+//   6 serving    gpio97 rising for WN8030 frames, both gpio80 edges for the lid. Read the MCU on
+//                events and drain in bounded bursts. Retain timed checks for missed interrupts.
 // The I2C bus is driven in software (BitI2c.h); the QUP engine is not touched.
 //
 // The hall sensor: Ubuntu's gpio-keys switch-lid on TLMM gpio80 (GPIO_ACTIVE_LOW: low = cover closed), separate from the MCU's
-// connected bit. Keep the DT's pull and polarity, but make the pin a both-edge, raw-status latch with the apps target disabled;
-// the serving loop consumes that latch and the level, so a close/open shorter than the 500 ms poll cannot disappear. macOS is told
-// nothing unless piano-keyboard-lid=1.
+// connected bit. The shared TLMM summary only wakes the awake worker. Sleep keeps gpio95's existing latch.
 //
 // Boot arguments (default: native HID devices):
 //   piano-keyboard=0            disable the driver
@@ -61,9 +55,6 @@
 //   piano-keyboard-backlight-idle=S  backlight off after S s without a key or touch, back at the next (default 0: never)
 //   piano-keyboard-poll=MS      the latch poll while reports flow (default 4)       piano-keyboard-idle-poll=MS  idle (default 30)
 //   piano-keyboard-slow-poll=MS detached or closed (default 200); the hall sensor every 500 ms
-//   piano-keyboard-irq=1        wait for gpio97's edge by the TLMM summary interrupt (SPI 208, package/common/PianoIrq.h) instead of
-//                               sleeping: the wait then times out after 500 ms (the hall sensor's period) at most; back to polling
-//                               after 3 waits that timed out with the edge latched, or when the line's storm guard trips. Default 0
 // Other drivers can watch (IORegistry properties of this service, each change also a kIOMessageServicePropertyChange):
 //   piano-keyboard-attached  0/1 connected with a usable pogo link      piano-keyboard-hall    0 closed / 1 open (gpio80)
 //   piano-keyboard-link      ok / failed (pogo error) / detached (also while probing)
@@ -151,7 +142,7 @@ namespace {
 struct Args {
   uint32_t level, stop, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, fnrow, hall, lid;
   uint32_t hallPull, hallActiveLow, hallTrace, hallSim;
-  uint32_t dpi, scrollRes, scroll, scrollInvert, gestures, mt, typing, backlightIdle, idlePoll, slowPoll, irq;
+  uint32_t dpi, scrollRes, scroll, scrollInvert, gestures, mt, typing, backlightIdle, idlePoll, slowPoll;
   uint32_t blank, lidDrop, resting, tapMs, tapTravel, tapVeto;
   uint32_t hall2;
 };
@@ -217,7 +208,7 @@ void readArgs()
   gArgs.backlightIdle = clampArg(bootArg("piano-keyboard-backlight-idle", 30), 0, 3600);
   gArgs.idlePoll = clampArg(bootArg("piano-keyboard-idle-poll", 30), 1, 200);
   gArgs.slowPoll = clampArg(bootArg("piano-keyboard-slow-poll", 200), 10, 1000);
-  gArgs.irq = bootArg("piano-keyboard-irq", 1);   // event-driven by default (2026-12-01, AUDIT.md rank 2); =0 the polled fallback
+
   gArgs.blank = bootArg("piano-keyboard-blank", 1);
   gArgs.lidDrop = bootArg("piano-keyboard-lid-drop", 0);
 }
@@ -701,7 +692,11 @@ class PianoKeyboard : public IOService {
   uint32_t fSwipesSent = 0;
   uint64_t fNextWakeLog = 0;
   unsigned fWakeLogs = 0;
-  // the gpio97 interrupt (piano-keyboard-irq=1)
+  pianoirq::tlmm::Pin fHallPin{};
+  uint32_t fHallSeen = 0;
+  bool fHallRelay = false;
+  static void hallRelay(void *self, wait_result_t);
+  // The MCU and Hall pin have separate permanent summary slots.
   pianoirq::tlmm::Pin fPin = {};
   pianoirq::MissGuard fMiss = pianoirq::missGuard(3);
   bool fIrqLive = false;
@@ -784,6 +779,7 @@ class PianoKeyboard : public IOService {
   void pollHall2(uint64_t now);
   bool simHall(uint64_t now, bool edge);
   void hallOnly();
+  void waitForResume();
   void lidNotify(bool closed);
   void acceptHall(int level, uint64_t now, const char *when);
   bool policyAnswer(bool *latch, bool *now);
@@ -857,8 +853,7 @@ bool PianoKeyboard::start(IOService *provider)
        "within 45 mm: the right button, else the left", gArgs.tapMs, gArgs.tapTravel,
        gArgs.tapVeto ? "dropped while a finger is on the touch screen" : "sent whatever the touch screen does",
        gArgs.resting ? "not counted while another finger is above it" : "counted (piano-keyboard-resting=0)");
-  note("interrupt: piano-keyboard-irq=%u (%s); panel brightness keys %s (piano-backlight-keys)", gArgs.irq,
-       gArgs.irq ? "gpio97 on the TLMM summary when it opens" : "polled", pianobacklight::keysEnabled() ? "on" : "off");
+  note("interrupt: gpio97 and gpio80 on TLMM, panel brightness keys %s", pianobacklight::keysEnabled() ? "on" : "off");
   note("multitouch: piano-keyboard-mt=%u (%s): two or more counted fingers go to macOS's own multitouch stack "
        "(AppleTopCaseHIDEventDriver's AppleMultitouchTrackpadHIDEventDriver via the PianoCoverMultitouch personality, "
        "location %#x 'PKM', surface %u x %u): momentum scrolling, pinch, rotate, two-finger-tap secondary click and "
@@ -910,7 +905,7 @@ void PianoKeyboard::run()
                       step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
                       step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
                       step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
-                      step(6, "serving: gpio97 edges latched and polled, frames read from register 0x4c");
+                      step(6, "serving: gpio97 rising interrupt, frames read from register 0x4c");
   setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
   if (!served) {
     armHallEdge();
@@ -1055,19 +1050,33 @@ void PianoKeyboard::pollHall2(uint64_t now)
        (unsigned long long)(fStartMs && now >= fStartMs ? now - fStartMs : 0), fHall < 0 ? "not read" : fHall ? "open" : "closed");
 }
 
-// Ubuntu's gpio-keys switch-lid is an EDGE interrupt on gpio80. Keep the DT's pull and active-low level, but consume both edges
-// through TLMM's raw status latch. The apps target is disabled: this is edge-latched polling, not a second unowned GIC handler.
+// The common summary has one wait channel per pin. Forward only a
+// generation change. The serving thread alone owns all MMIO and HID state.
+void PianoKeyboard::hallRelay(void *self, wait_result_t)
+{
+  auto *k = static_cast<PianoKeyboard *>(self);
+  auto &pin = k->fHallPin;
+  uint32_t seen = k->fHallSeen;
+  while (pin.live()) {
+    pianoirq::waitFor(&pin.s->gen[pin.slot], seen, 0, false);
+    if (seen != pin.gen()) {
+      seen = pin.gen();
+      k->kickServe();
+    }
+  }
+  thread_terminate(current_thread());
+}
+
 void PianoKeyboard::armHallEdge()
 {
   if (!gArgs.hall || !gHall.page.va) return;
-  constexpr uint32_t kEnable = 1u << 0, kPolarity = 1u << 1, kDetect = 3u << 2, kRaw = 1u << 4;
-  const uint32_t found = gHall.intrCfg;
-  const uint32_t cfg = (found & ~(kEnable | kPolarity | kDetect | kRaw)) | kDetect | kPolarity | kRaw;
-  wr32(gHall.page.va + kIntrStatus, 0);
-  wr32(gHall.page.va + kIntrCfg, cfg);
+  char why[128] = {};
   fHallEdge = true;
-  note("hall: gpio80 INTR_CFG %08x -> %08x (both edges, raw status latch, interrupt disabled; pull %u preserved, GPIO_ACTIVE_LOW)",
-       found, rd32(gHall.page.va + kIntrCfg), gHall.ctl & 3);
+  if (!fHallPin.open("PianoKeyboard", 80, gHall.page.va, pianoirq::tlmm::Trigger::both, why, sizeof why, true)) {
+    note("hall: gpio80 IRQ unavailable (%s), keeping latch checks", why);
+    return;
+  }
+  note("hall: gpio80 both edges on TLMM slot %u, pull %u preserved", fHallPin.slot, gHall.ctl & 3);
 }
 
 // Sample gpio80 at the poll interval or on a latched edge. An edge schedules a short confirmation before publishing the level.
@@ -1077,20 +1086,29 @@ void PianoKeyboard::pollHall(uint64_t now)
   if (fHallEdge) {
     edge = (rd32(gHall.page.va + kIntrStatus) & 1u) != 0;
     if (edge) {
-      wr32(gHall.page.va + kIntrStatus, 0);
+      fHallPin.clear();
       ++fHallEdges;
     }
   }
-  if (fHall >= 0 && gHallSimLock && simHall(now, edge)) return;
-  if (fHall < 0 || (!edge && now < fHallNextMs && fHallDebounce.waitMs(now, 1))) return;
-  fHallNextMs = now + fPoll.config().hallMs;
+  if (fHall >= 0 && gHallSimLock && simHall(now, edge)) {
+    fHallDebounce.reset(fHall);
+    fHallNextMs = now + fPoll.config().hallMs;
+    return;
+  }
+  if (fHall < 0) return;
+  if (edge) {
+    fHallDebounce.sample(fHall, fHall, true, now);
+    return;
+  }
+  if (fHallDebounce.pending() ? fHallDebounce.waitMs(now, 1) != 0 : now < fHallNextMs) return;
+  fHallNextMs = now + (fHallPin.live() ? PollPlan::kLostEdgeMs : fPoll.config().hallMs);
   const uint32_t raw = rd32(gHall.page.va + kIo) & 1u;
   const int sample = int(hallOpenFromRaw(raw, gArgs.hallActiveLow));
-  if (edge || gArgs.hallTrace)
+  if (fHallDebounce.pending() || gArgs.hallTrace)
     note("hall: gpio80 poll raw %u -> %s (edge %u, accepted %s, sample %s)", raw, sample ? "open" : "closed", edge ? 1 : 0,
          fHall ? "open" : "closed", sample ? "open" : "closed");
   const bool confirmingEdge = fHallDebounce.pending();
-  if (fHallDebounce.sample(fHall, sample, edge, now)) acceptHall(sample, now, confirmingEdge ? " (gpio80 edge confirmed)" : "");
+  if (fHallDebounce.sample(fHall, sample, false, now)) acceptHall(sample, now, confirmingEdge ? " (gpio80 edge confirmed)" : "");
 }
 
 // piano-keyboard-hall-sim=1 (HallSim.h): a requested simulated level accepted, or the sensor read again when one ends. True while a
@@ -1156,17 +1174,41 @@ void PianoKeyboard::lidNotify(bool closed)
 }
 
 // The bring-up stopped (a failed step, piano-keyboard-stop): the hall sensor is still polled and logged.
+void PianoKeyboard::waitForResume()
+{
+  IOLockLock(fSleepLock);
+  fParked = true;
+  IOLockWakeup(fSleepLock, &fParked, false);
+  while (fSleepWanted) IOLockSleep(fSleepLock, &fSleepWanted, THREAD_UNINT);
+  fParked = false;
+  IOLockUnlock(fSleepLock);
+}
+
 void PianoKeyboard::hallOnly()
 {
   if (fHall < 0) return;
-  note("hall: polled every %u ms without the keyboard (the bring-up stopped at step %d)", fPoll.config().hallMs, piano_keyboard_stage);
+  note("hall: no keyboard (bring-up stopped at step %d)", piano_keyboard_stage);
   fStartMs = nowMs();
   lidNotify(!fHall);
+  __atomic_store_n(&fServing, true, __ATOMIC_RELEASE);
   for (;;) {
+    const uint32_t control = fPollWake.now();
+    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {
+      waitForResume();
+      fHallNextMs = 0;
+      continue;
+    }
     const uint64_t now = nowMs();
     pollHall(now);
     pollHall2(now);
-    IOSleep(fHallDebounce.waitMs(nowMs(), fPoll.config().hallMs));
+    const uint32_t wait = fHallDebounce.waitMs(nowMs(), fPoll.config().hallMs);
+    if (!wait) continue;
+    if (fHallPin.live() && !fHallDebounce.pending()) {
+      const uint32_t seen = fHallPin.gen();
+      fHallPin.arm();
+      if (!fHallPin.latched()) fHallPin.wait(seen, wait, fPollWake, control);
+      fHallPin.mask();
+    } else fPollWake.wait(control, wait, false);
   }
 }
 
@@ -1327,7 +1369,7 @@ void PianoKeyboard::armIrq()
   setProperty("piano-keyboard-status", uint64_t(fStatusLevel), 32);
   setProperty("piano-keyboard-attached", 0ull, 32);
   setProperty("piano-keyboard-link", linkName(fCover.link()));
-  if (!gArgs.irq) return;
+
   // The same latch, and its interrupt on the TLMM summary line, enabled only while the loop waits (open() writes INTR_CFG again,
   // latched and not enabled, with the PDC wake bit cleared: gpio97 is never a wake source).
   char why[160] = {};
@@ -1759,37 +1801,40 @@ void PianoKeyboard::dispatch(const Report &r)
   }
 }
 
-// The serving loop's one wait, then whether gpio97's rising edge was latched meanwhile (the latch is cleared here). Polled: sleep
-// ms (TLMM keeps an edge that comes during the sleep, so a sleep only delays the frame). With the interrupt live (docs/power-irq.md
-// §6): arm, wait for the handler (it masks the pin again) or the timeout, mask; an LED request also ends the wait (ledRequest). A
-// wait that timed out with the edge latched is a miss: three in a row and the loop polls from then on, as it does when the summary
-// line goes away (its storm guard).
+// Consume the latch only after masking. Recheck after arming so a
+// transition during service never needs another edge to wake the worker.
 bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
 {
-  const uint32_t polledSeen = fPollWake.now();
-  if (detached && fDetachedDark.active()) {
+  const uint32_t control = fPollWake.now();
+  const bool hall = fHallRelay && fHallPin.live() && !fHallDebounce.pending();
+  if (!fHallRelay && detached && fDetachedDark.active()) {
     const uint32_t hallMs = fPoll.config().hallMs;
-    const uint32_t darkMs = hallMs < pianodark::kKeyboardDetachedMs ? hallMs : pianodark::kKeyboardDetachedMs;
-    ms = pianodark::backoffMs(ms, true, darkMs);
+    ms = pianodark::backoffMs(ms, true, hallMs < pianodark::kKeyboardDetachedMs ? hallMs : pianodark::kKeyboardDetachedMs);
   }
-  if (ms) ms = fHallDebounce.waitMs(nowMs(), ms);
+  ms = fHallDebounce.waitMs(nowMs(), ms);
   bool woke = false;
-  if (fIrqLive && fPin.live() && ms) {
+  if (ms && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {
+    const bool data = fIrqLive && fPin.live();
     const uint32_t seen = fPin.gen();
-    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
-    fPin.arm();
-    woke = fPollWake.now() != polledSeen || fPin.wait(seen, ms);
-    fPin.mask();   // the handler masked it already when it fired; after a timeout or a kick it is still armed
-    if (!woke && fPin.gen() != seen) woke = true;   // the edge came between the timeout and the mask
-  } else if (ms) {
-    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
-    fPollWake.wait(polledSeen, ms);
+    if (hall) fHallPin.arm();
+    if (data) fPin.arm();
+    if (data && (fPin.latched() || (fIrqWasLow && level(kIrq)))) woke = true;
+    if (!woke && !(hall && fHallPin.latched()) && !__atomic_load_n(&fKickPending, __ATOMIC_ACQUIRE)) {
+      if (data) {
+        pianoirq::waitFor(&fPin.s->gen[fPin.slot], seen, ms, true, false, &fPollWake.gen, control);
+      } else fPollWake.wait(control, ms, false);
+    }
+    if (data) {
+      fPin.mask();
+      woke |= fPin.gen() != seen;
+    }
+    if (hall) fHallPin.mask();
   }
   const bool kicked = __atomic_exchange_n(&fKickPending, 0u, __ATOMIC_ACQ_REL);
   const bool edge = rd32(pinVa(kIrq) + kIntrStatus) & 1;
-  if (edge) wr32(pinVa(kIrq) + kIntrStatus, 0);
+  if (edge) fPin.clear();
   if (fIrqLive && ms) {
-    switch (waitEnd(woke, edge, kicked)) {
+    switch (waitEnd(woke || kicked, edge, kicked)) {
     case WaitEnd::irq:
       ++fIrqWakes;
       fMiss.delivered();
@@ -1816,6 +1861,13 @@ void PianoKeyboard::serve()
   fStartMs = nowMs();
   fLastReadMs = fStartMs;
   uint64_t nextDescribe = 15000;
+  if (fHallPin.live()) {
+    fHallSeen = fHallPin.gen();
+    thread_t relay = nullptr;
+    fHallRelay = kernel_thread_start(hallRelay, this, &relay) == KERN_SUCCESS;
+    if (fHallRelay) thread_deallocate(relay);
+    else note("hall: could not start IRQ waiter, keeping latch checks");
+  }
   note("serving: reports go to macOS");
   lidNotify(!fHall);
   if (fGate.hall(fHall)) note("hall: the cover is closed at start: key and touchpad input dropped until it opens (piano-keyboard-lid-drop=1)");
@@ -1852,7 +1904,7 @@ void PianoKeyboard::serve()
     const bool levelDue = !edge && !fReadAgain && high && fIrqWasLow;
     fIrqWasLow = !high;
     if (levelDue) ++fLevelReads;
-    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= (fEdgeSeen ? fPoll.readEveryMs(before) : 100u);
+    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= (fEdgeSeen || fIrqLive ? fPoll.readEveryMs(before) : 100u);
     unsigned burst = 0;
     if (due && !fCover.running()) {   // blanked: the MCU sleeps, nothing is read (an edge is dropped)
       fReadAgain = false;
@@ -1917,11 +1969,20 @@ void PianoKeyboard::serve()
       note("idle: %u wakeups in %u s, irq %u (%u active at %u ms, %u idle at %u ms, %u slow at %u ms%s), now %s; %u reads, %u frames "
            "so far%s", minute.wakes, minute.ms / 1000, fIrqWakes - fIrqWakesAtMinute, minute.inMode[0], fPoll.config().activeMs,
            minute.inMode[1], fPoll.config().idleMs, minute.inMode[2], fPoll.config().slowMs,
-           fIrqLive ? "; the interrupt is live: waits up to 500 ms" : "", pollModeName(mode), fReads, fFrames,
-           gArgs.irq && !fIrqLive ? "; interrupt off (polled)" : "");
+           fIrqLive ? "; IRQ live" : "", pollModeName(mode), fReads, fFrames,
+           !fIrqLive ? "; interrupt off (polled)" : "");
     if (minute.wakes) fIrqWakesAtMinute = fIrqWakes;
     const bool erroring = fConsecutiveErrors >= 50;
-    const uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring);
+    const bool interrupts = fIrqLive && fPin.live() && fHallRelay && fHallPin.live();
+    const uint64_t at = nowMs();
+    uint32_t waitMs = interrupts ?
+        fPoll.deadlineWait(at, mode, fLastReadMs, fReadAgain, erroring,
+                           fCover.enabled() || fCover.retryPending() ? fDisplayReadMs : 0,
+                           fAttached && fCover.running() ? fKeepaliveMs : 0, fCover.deadline(), fBacklight.deadline()) :
+        fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring);
+    if (interrupts && !fHallDebounce.pending()) waitMs = PollPlan::until(at, fHallNextMs, waitMs);
+    if (!fCover.running() && waitMs > fPoll.config().hallMs) waitMs = fPoll.config().hallMs;  // gpio95
+
     edge = waitForEdge(waitMs, mode == PollMode::slow && !fAttached && !fReadAgain && !erroring);
   }
 }
@@ -1965,11 +2026,9 @@ IOReturn PianoKeyboard::displayInterest(void *target, void *, UInt32 type, IOSer
 // Both wait modes must accept a kick, including the 1 s read-error backoff.
 void PianoKeyboard::kickServe()
 {
+  __atomic_store_n(&fKickPending, 1u, __ATOMIC_RELEASE);
   fPollWake.kick();
-  if (__atomic_load_n(&fIrqLive, __ATOMIC_ACQUIRE)) {
-    __atomic_store_n(&fKickPending, 1u, __ATOMIC_RELEASE);
-    pianoirq::kick(&fPin.s->gen[fPin.slot]);
-  }
+  if (__atomic_load_n(&fIrqLive, __ATOMIC_ACQUIRE)) fPin.wakeWaiter();
 }
 
 // piano-keyboard-blank=1: NativeGopDisplay's piano-display-power (looked up every 2 s until found, then its message, and a read
@@ -2045,6 +2104,7 @@ void PianoKeyboard::sleepPark()
   const uint32_t n = ++fSleeps;
   pollHall(nowMs());
   applyCover(fCover.sleep(true, nowMs()), "system sleep");
+  if (fHallPin.ok) fHallPin.mask();
   if (fIrqLive && fPin.live()) fPin.mask();   // gpio97's enable off (never a wake source)
   bool latch = false, wake = false;
   const bool answered = policyAnswer(&latch, &wake);
@@ -2067,12 +2127,7 @@ void PianoKeyboard::sleepPark()
   note("sleep %u: scanning stopped, MCU %s; gpio95 latch %s (%s): INTR_CFG %08x -> %08x; post-arm status %u -> acked %u", n,
        fCover.running() ? "running (piano-keyboard-blank=0)" : "blanked", d.arm ? "ARMED" : "off", d.why, fStatusCfg,
        rd32(status + kIntrCfg), postArmStatus, ackedStatus);
-  IOLockLock(fSleepLock);
-  fParked = true;
-  IOLockWakeup(fSleepLock, &fParked, false);
-  while (fSleepWanted) IOLockSleep(fSleepLock, &fSleepWanted, THREAD_UNINT);
-  fParked = false;
-  IOLockUnlock(fSleepLock);
+  waitForResume();
   // the wake: gpio95's latch read and cleared, its configuration as found, the hall and the display read again
   const bool latched = rd32(status + kIntrStatus) & 1;
   wr32(status + kIntrCfg, latchCfg(fStatusCfg, false));
@@ -2118,6 +2173,7 @@ IOReturn PianoKeyboard::setPowerState(unsigned long state, IOService *)
       __atomic_store_n(&fSleepWanted, true, __ATOMIC_RELEASE);
       IOLockUnlock(fSleepLock);
       kickServe();
+      fHallPin.wakeWaiter();  // hall-only waits directly on this pin
       IOLockLock(fSleepLock);
       uint64_t deadline = 0;
       clock_interval_to_deadline(900, kMillisecondScale, &deadline);

@@ -1163,6 +1163,10 @@ class Backlight {
     if (level_ > 100 || shown_ != 0 || !level_) return -1;
     return show(int(level_));   // back from the idle off
   }
+  uint64_t deadline() const
+  {
+    return idleMs_ && level_ && level_ <= 100 && shown_ > 0 ? lastInputMs_ + idleMs_ : 0;
+  }
   int tick(uint64_t ms)
   {
     if (!idleMs_ || level_ > 100 || !level_ || shown_ <= 0 || ms - lastInputMs_ < idleMs_) return -1;
@@ -1249,6 +1253,25 @@ class PollPlan {
     if (!irqLive) return sleepMs(m);
     const uint32_t every = readEveryMs(m);
     return every < cfg_.hallMs ? every : cfg_.hallMs;
+  }
+  // With both GPIOs armed, the periodic guard only bounds a lost latch.
+  // Bookkeeping and recovery retain their own absolute deadlines.
+  static constexpr uint32_t kLostEdgeMs = 2000;
+  static uint32_t until(uint64_t now, uint64_t due, uint32_t limit)
+  {
+    if (!due) return limit;
+    if (due <= now) return 0;
+    return due - now < limit ? uint32_t(due - now) : limit;
+  }
+  uint32_t deadlineWait(uint64_t now, PollMode mode, uint64_t lastRead, bool burst, bool erroring,
+                        uint64_t display, uint64_t keepalive, uint64_t cover, uint64_t light) const
+  {
+    if (burst) return 0;
+    uint32_t ms = erroring ? 1000 : until(now, lastRead + readEveryMs(mode), kLostEdgeMs);
+    ms = until(now, display, ms);
+    ms = until(now, keepalive, ms);
+    ms = until(now, cover, ms);
+    return until(now, light, ms);
   }
   // One wakeup of the loop in mode m. Every 60 s (from the first wakeup) a minute's summary is ready for takeMinute().
   void wake(uint64_t now, PollMode m)

@@ -420,6 +420,16 @@ int main()
   testRolloverChurn(false);
   testRolloverChurn(true);
   testFiveContactGestures();
+  CoverFixture delayed;
+  delayed.sampleHall(kOpen, true, 0);
+  delayed.sampleHall(kOpen, false, 20);
+  const auto before = delayed.changes.size();
+  delayed.sampleHall(kOpen, true, 25);  // IRQ while the level still looks open
+  delayed.sampleHall(kClosed, false, 30);
+  delayed.sampleHall(kClosed, false, 31);
+  CHECK(delayed.changes.size() == before);
+  delayed.sampleHall(kClosed, false, 45);
+  CHECK(delayed.changes.size() == before + 1);
   testHallBlanking();
   testCorruptionAndRecovery();
   testAndroidAttachSequence();

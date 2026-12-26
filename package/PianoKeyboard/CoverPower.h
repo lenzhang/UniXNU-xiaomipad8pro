@@ -76,30 +76,35 @@ class HallDebounce {
   {
     if (!pending_) return limit;
     const uint64_t elapsed = now >= edgeMs_ ? now - edgeMs_ : 0;
-    const uint32_t left = elapsed < kConfirmMs ? kConfirmMs - uint32_t(elapsed) : 0;
+    const uint32_t delay = settled_ ? kConfirmMs : 5;
+    const uint32_t left = elapsed < delay ? delay - uint32_t(elapsed) : 0;
     return left < limit ? left : limit;
   }
   bool sample(int accepted, int level, bool edge, uint64_t now)
   {
-    if (level == accepted) {
-      reset(level);
-      return false;
-    }
     if (edge) {
-      candidate_ = level;
+      // GPIO80 can still show the old level on entry. Read it after 5 ms,
+      // then confirm at 20 ms from the last latch, even under MCU traffic.
+      settled_ = false;
       pending_ = true;
       edgeMs_ = now;
       return false;
     }
     if (pending_ && waitMs(now, 1)) return false;
-    const bool agreed = candidate_ == level;
+    if (pending_ && !settled_) {
+      settled_ = true;
+      candidate_ = level;
+      if (level == accepted) reset(level);
+      if (!pending_ || waitMs(now, 1)) return false;
+    }
+    const bool changed = level != accepted && candidate_ == level;
     reset(level);
-    return agreed;
+    return changed;
   }
 
  private:
   int candidate_ = -1;
-  bool pending_ = false;
+  bool pending_ = false, settled_ = false;
   uint64_t edgeMs_ = 0;
 };
 
@@ -214,6 +219,11 @@ class CoverPower {
     return changed;
   }
   bool retryPending() const { return retry_ || retryLowUntil_; }
+  uint64_t deadline() const
+  {
+    if (display_ == 1 && retryPending()) return retryLowUntil_ ? retryLowUntil_ : retryDue_;
+    return early_ && display_ == 0 ? earlySince_ + kEarlyWakeMs : 0;
+  }
   bool retryDue(uint64_t now) const
   {
     const uint64_t deadline = retryLowUntil_ ? retryLowUntil_ : retryDue_;
