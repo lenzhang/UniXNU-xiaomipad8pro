@@ -1836,6 +1836,72 @@ static void testHandOff()
   CHECK(plain.run() == kLinkDone && plain.firmware.deleteSeen);
 }
 
+// WifiTally.h: what the chip sent, by pipe and by identifier, since the association; a new association clears it, a new ladder
+// does not, and the scans count on.
+static std::string tallyText(const MessageTally &tally, uint64_t now)
+{
+  MessageTally copy;
+  char line[1024] = {};
+  CHECK(tally.read(copy));
+  tallyLine(copy, now, line, sizeof line);
+  return line;
+}
+
+static void testMessageTally()
+{
+  Host h;
+  CHECK(h.start());
+  MessageTally tally;
+  h.link.tally = &tally;
+  LinkOptions options;
+  options.handOff = true;
+  h.begin(options);
+  h.firmware.sendReady();
+  CHECK(h.run() == kLinkHandOff);
+  CHECK(h.link.tally == &tally && tally.scans == 2 && tally.associations == 0);   // the bring-up's two rounds
+  CHECK(tally.pipe[0] >= 3 && tally.pipe[1] == 1 && tally.pipe[2] >= h.link.events && tally.pipe[3] == h.link.commands - h.link.httMessages);
+  CHECK(tally.pipe[4] == h.link.httMessages);
+
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  tally.associated(h.now);
+  const uint64_t from = h.now;
+  CHECK(tallyText(tally, h.now) == "association=1 for 0 ms scans=2; pipes: ce0=0 ce1=0 ce2=0 ce3=0 ce4=0; events: more=0");
+  const uint8_t none[4] = {};
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  const uint8_t bssid[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+  h.firmware.sendBeacon("piano-test", bssid, 2437, -42, 6, false);
+  h.firmware.event(0x1dabc, none, sizeof none);                    // one no level knows
+  h.firmware.toHost(h.firmware.httEndpoint, none, sizeof none, false, 1);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  CHECK(tallyText(tally, from + 20) == "association=1 for 20 ms scans=2; pipes: ce0=0 ce1=1 ce2=4 ce3=0 ce4=0; "
+                                       "events: 0x1d011=2 0x7001=1 0x1dabc=1 more=0");
+  // a scan of level 7's, whose events the hook takes
+  h.link.hook = &handOffHook;
+  h.firmware.sendScanEvent(kWmiScanEvStarted, 0, 2412);
+  h.firmware.sendScanEvent(kWmiScanEvForeignChannel, 0, 2437);
+  h.firmware.sendScanEvent(kWmiScanEvCompleted, kWmiScanReasonCompleted, 0);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  CHECK(tallyText(tally, from + 20) == "association=1 for 20 ms scans=3; pipes: ce0=0 ce1=1 ce2=7 ce3=0 ce4=0; "
+                                       "events: 0x1d011=2 0x7001=1 0x1dabc=1 0x3001=3 more=0");
+  // the next association starts from nothing, and a full table says how much it left out
+  tally.associated(from + 1000);
+  h.firmware.event(kWmiEvtDiag, none, sizeof none);
+  for (unsigned i = 0; i < 4; ++i) h.turn();
+  CHECK(tallyText(tally, from + 1500) == "association=2 for 500 ms scans=3; pipes: ce0=0 ce1=0 ce2=1 ce3=0 ce4=0; "
+                                         "events: 0x1d011=1 more=0");
+  for (uint32_t id = 0; id < MessageTally::kKinds + 3; ++id) tally.firmwareEvent(0x70000 + id);
+  CHECK(tally.kinds == MessageTally::kKinds && tally.more == 4 && tally.event[0].count == 1);
+  const std::string full = tallyText(tally, from + 1500);
+  CHECK(full.size() < 1000 && full.substr(full.size() - 7) == " more=4");
+  // a new ladder keeps the owner's table; a table being cleared is not read
+  h.begin(options);
+  CHECK(h.link.tally == &tally && tally.associations == 2 && tally.kinds == MessageTally::kKinds);
+  MessageTally copy;
+  ++tally.change;
+  CHECK(!tally.read(copy));
+}
+
 // piano-wifi-sbs (2026-11-29): the MAC configuration's bytes, the defaults read from the service-ready-ext event, the command
 // only with the boot argument, right behind the hardware mode, and the MACs' events read whoever takes them.
 static unsigned gMacNotes[8];
@@ -2621,6 +2687,7 @@ int main()
   testReceiveBuffers();
   testOneBand();
   testHandOff();
+  testMessageTally();
   testMacConfig();
   testFaults();
   testExpire();

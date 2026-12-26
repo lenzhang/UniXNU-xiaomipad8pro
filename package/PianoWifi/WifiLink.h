@@ -28,7 +28,8 @@
 #include "WifiHtc.h"
 #include "WifiHtt.h"
 #include "WifiRegulatory.h"
-#include "WifiWow.h"
+#include "WifiTally.h"
+#include "WifiWmi.h"
 
 namespace pianowifi {
 
@@ -106,6 +107,26 @@ inline const char *linkErrorName(int error)
   }
 }
 
+struct WakeScanTarget {
+  uint32_t freq = 0;
+  uint8_t bssid[6] = {}, ssid[kSsidMax] = {}, ssidLength = 0;
+
+  uint32_t permittedChannel(const WmiScanRequest &request) const {
+    for (uint32_t i = 0; freq && i < request.channelCount; ++i)
+      if (request.channels[i] == freq) return freq;
+    return 0;
+  }
+
+  bool matches(const ScanEntry &entry) const {
+    if (entry.freq != freq || entry.heardFreq != freq || entry.hidden || entry.ssidLength != ssidLength) return false;
+    for (unsigned i = 0; i < sizeof bssid; ++i)
+      if (entry.bssid[i] != bssid[i]) return false;
+    for (unsigned i = 0; i < ssidLength; ++i)
+      if (entry.ssidRaw[i] != ssid[i]) return false;
+    return true;
+  }
+};
+
 struct LinkOptions {
   uint32_t timeoutMs = kWmiTimeoutMs;
   uint32_t scanWaitMs = kScanWaitMsDefault;
@@ -132,12 +153,13 @@ struct LinkOptions {
   // A restart's fast join (level 8, piano-wifi-fastrestart): with the hand-off, no scan at all. The virtual device, the data
   // interface's version and the receive rings are as with the scans; level 7 then joins the network it joined last.
   bool noScan = false;
+  WakeScanTarget wakeScan;
   uint64_t (*scanTimeNs)() = nullptr;
   // The station's own address when the join profile names one (set before the virtual device is created): it wins over every
-  // other source, and en1 takes the same.
+  // other source, and en0 takes the same.
   bool ownMacSet = false;
   uint8_t ownMac[6] = {};
-  // Where ownMac came from when it is not the join profile's: the unit's en0 address (PianoUnitMac.h, piano-wifi-en0=1).
+  // Where ownMac came from when it is not the join profile's: the unit's en0 address (PianoUnitMac.h).
   const char *ownMacFrom = nullptr;
   bool regSnap = false;
   uint64_t regulatoryGeneration = 0;
@@ -193,15 +215,10 @@ struct ScanRound {
   PdevStats stats;
 };
 
-struct EventCount {
-  uint32_t id = 0, count = 0;
-};
-
 struct Link {
   Ce *ce = nullptr;
   ChipIo io;
   Htc htc;
-  WowReply wow;
   LinkOptions options;
   WmiServiceReady caps;
   WmiServiceAvailable services;
@@ -215,6 +232,7 @@ struct Link {
   uint64_t deadline = 0, settle = 0, extSettle = 0, began = 0;
   bool ext2Seen = false;          // the second extended capability event: the last the firmware sends before it waits
   bool scanStarted = false, scanCompleted = false, scanTimedOut = false, stopped = false, deleted = false;
+  bool wakeTargetSeen = false;
   uint32_t scanReason = 0, scanChannels = 0, scanEventsSeen = 0;
   // the radio's set-up (P22, §10.27)
   RegDomain reg;
@@ -243,6 +261,9 @@ struct Link {
   uint64_t statsDeadline = 0, httDeadline = 0, ringSettle = 0;
   EventCount eventCount[24];
   uint32_t eventKinds = 0, eventKindsDropped = 0;
+  uint32_t logOffSent = 0;        // of kWmiDbglogOff's commands, how many went out
+  bool logOffRefused = false;     // the transport refused one: not tried again before the next ladder
+  MessageTally *tally = nullptr;  // the owner's table since the association; it outlives the ladder's passes
   void (*note)(void *ctx, int step, const char *what) = nullptr;
   void *noteCtx = nullptr;
   // Level 7's hook: every event of the message interface goes to it first, and one it takes (returns true) goes nowhere else.
@@ -257,6 +278,10 @@ struct Link {
 
 namespace linkdetail {
 
+constexpr uint32_t kWakeScanId = kWmiScanId + 3;
+constexpr uint32_t kWakeScanWaitMs = 1500;
+
+inline uint32_t fullScanId(const Link &link) { return kWmiScanId + 2 * link.round; }
 
 // The chain mask the resource configuration and a virtual device take, out of the chain count the firmware reported: a count
 // that is not between one and eight is not believed (it would shift a word off its end), and the chip's two chains are what
@@ -338,11 +363,12 @@ inline bool pipesOf(uint32_t service, uint8_t &ulPipe, uint8_t &dlPipe)
 
 // One message out on an endpoint: a claimed buffer, the message built after the transport's header, the credits taken (an
 // endpoint under credit flow control), the header written and one descriptor on the endpoint's outbound pipe.
-// Returns 1 sent, 0 "not now" (no credits, no buffer of ours free), -1 failed for good.
+// Returns 1 sent, 0 "not now" (no credits, no buffer of ours free), -1 failed for good: `error` says why, and nothing of the
+// message is left behind.
 template <class Build>
-inline int send(Link &link, uint8_t endpoint, Build build)
+inline int offer(Link &link, uint8_t endpoint, int &error, Build build)
 {
-  if (endpoint >= kHtcEndpoints || !link.htc.ep[endpoint].used) return fail(link, kLinkErrState), -1;
+  if (endpoint >= kHtcEndpoints || !link.htc.ep[endpoint].used) return error = kLinkErrState, -1;
   const int buffer = ceClaim(*link.ce);
   if (buffer < 0) {
     ++link.creditWaits;
@@ -353,7 +379,7 @@ inline int send(Link &link, uint8_t endpoint, Build build)
   const uint32_t payload = build(va + kHtcHeaderBytes, capacity);
   if (!payload) {
     ceRelease(*link.ce, uint32_t(buffer));
-    return fail(link, kLinkErrBuild), -1;
+    return error = kLinkErrBuild, -1;
   }
   if (!htcTakeCredits(link.htc, endpoint, payload + kHtcHeaderBytes)) {
     ceRelease(*link.ce, uint32_t(buffer));
@@ -366,11 +392,38 @@ inline int send(Link &link, uint8_t endpoint, Build build)
   // completion's status entry.
   if (pipe < 0 || !ceSend(*link.ce, link.io, unsigned(pipe), unsigned(buffer), total, endpoint)) {
     ceRelease(*link.ce, uint32_t(buffer));
-    return fail(link, kLinkErrSend), -1;
+    htcReturnCredits(link.htc, endpoint, payload + kHtcHeaderBytes);
+    return error = kLinkErrSend, -1;
   }
   if (endpoint == 0) ++link.controlMessages;
   else ++link.commands;
   return 1;
+}
+
+// The same for a message the ladder cannot do without: a failure for good ends the ladder.
+template <class Build>
+inline int send(Link &link, uint8_t endpoint, Build build)
+{
+  int error = kLinkErrNone;
+  const int rc = offer(link, endpoint, error, build);
+  if (rc < 0) fail(link, error);
+  return rc;
+}
+
+// The firmware's diagnostics log off, once for each start of the firmware, after its ready event: in a scan two of three events
+// are this log's, and each wakes the thread. The command has no answer, and whether this firmware obeys is not known
+// (docs/drivers/wifi.md section 13.8). It goes out in turns that have no command of the ladder's to send, one a turn, and nothing
+// waits for it: a transport that refuses it only ends the attempt.
+inline void turnFirmwareLog(Link &link)
+{
+  if (!link.ready.seen || link.logOffRefused || link.logOffSent == kWmiDbglogOffCount || link.pending != kLinkSendNothing) return;
+  int error = kLinkErrNone;
+  const int rc = offer(link, uint8_t(link.endpoint), error, [&](uint8_t *at, uint32_t capacity) {
+    WmiWriter w;
+    return wmiBuildDbglogConfig(w, at, capacity, kWmiDbglogOff[link.logOffSent]);
+  });
+  if (rc > 0) ++link.logOffSent;
+  else if (rc < 0) link.logOffRefused = true;
 }
 
 inline int sendChannelList(Link &link)
@@ -554,11 +607,20 @@ inline bool sendPending(Link &link, uint64_t nowMs)
       afterScan(link, nowMs);
       return false;
     }
+    const uint32_t channel = link.options.wakeScan.permittedChannel(request);
+    if (link.options.wakeScan.freq)
+      link.request.scanId = channel ? kWakeScanId : fullScanId(link);
     rc = send(link, uint8_t(link.endpoint), [&](uint8_t *at, uint32_t capacity) {
       WmiWriter w;
-      return wmiBuildStartScan(w, at, capacity, request);
+      return wmiBuildStartScan(w, at, capacity, request, channel);
     });
-    if (rc == 1) enter(link, kLinkScanning, nowMs);
+    if (rc == 1) {
+      enter(link, kLinkScanning, nowMs);
+      if (channel) {
+        if (link.deadline > nowMs + kWakeScanWaitMs) link.deadline = nowMs + kWakeScanWaitMs;
+        if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: scanning the last associated channel");
+      }
+    }
     break;
   }
   case kLinkSendStopScan:
@@ -630,21 +692,15 @@ inline void afterReady(Link &link, uint64_t nowMs)
   afterPre(link, kLinkHwMode, nowMs);
 }
 
-// Every event identifier with its count (P23): the first 24 kinds are kept, the rest counted together.
-inline void countEvent(Link &link, uint32_t id)
+// Every event identifier with its count: since the ladder began (P23, the first 24 kinds, the rest counted together), and in the
+// owner's table since the association. A scan counts whoever asked for it, so before the hook can take its event.
+inline void countEvent(Link &link, uint32_t id, const uint8_t *payload, uint32_t length)
 {
-  for (uint32_t i = 0; i < link.eventKinds; ++i)
-    if (link.eventCount[i].id == id) {
-      ++link.eventCount[i].count;
-      return;
-    }
-  if (link.eventKinds < sizeof link.eventCount / sizeof link.eventCount[0]) {
-    link.eventCount[link.eventKinds].id = id;
-    link.eventCount[link.eventKinds].count = 1;
-    ++link.eventKinds;
-    return;
-  }
-  ++link.eventKindsDropped;
+  countKind(link.eventCount, sizeof link.eventCount / sizeof link.eventCount[0], link.eventKinds, link.eventKindsDropped, id);
+  if (!link.tally) return;
+  link.tally->firmwareEvent(id);
+  WmiScanEvent scan;
+  if (id == kWmiEvtScan && wmiParseScanEvent(scan, payload, length) && (scan.type & kWmiScanEvStarted)) link.tally->scanStarted();
 }
 
 // The round's own counts, taken when it ends (the scan list and the frame counters run on across both rounds).
@@ -713,14 +769,21 @@ inline void startRound2(Link &link, uint64_t nowMs)
   link.pending = kLinkSendScan;
 }
 
+inline void wakeScanFallback(Link &link, uint64_t nowMs)
+{
+  // The targeted request has ended. Give the full scan a different ID so a late event cannot finish it.
+  link.options.wakeScan.freq = 0;
+  link.request.scanId = fullScanId(link);
+  link.scanStarted = link.scanCompleted = false;
+  link.scanReason = 0;
+  enter(link, kLinkScanStart, nowMs);
+  link.pending = kLinkSendScan;
+  if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target unavailable, scanning the full channel plan");
+}
+
 inline void onControl(Link &link, const HtcRx &rx, uint64_t nowMs)
 {
   switch (rx.message) {
-  case kHtcMsgSuspendComplete:
-  case kHtcMsgNackSuspend:
-    if (link.wow.suspend == WowReply::Waiting)
-      link.wow.suspend = rx.message == kHtcMsgSuspendComplete ? WowReply::Complete : WowReply::Nack;
-    return;
   case kHtcMsgReady: {
     if (link.step != kLinkTransport) {
       ++link.unexpected;
@@ -829,7 +892,8 @@ inline void updateRegulatoryChannels(Link &link)
 
 inline void onCountryEvent(Link &link, const uint8_t *payload, uint32_t length, bool extended, uint64_t now)
 {
-  RegDomain domain;
+  // The ladder's thread only (onEvent): the parsed domain is a 700-byte scratch, so it lives off the event stack.
+  static RegDomain domain;
   if (!regParseValidated(domain, payload, length, extended, true)) {
     ++link.badMessages;
     return;
@@ -909,7 +973,7 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
   const uint32_t payloadLength = length - kWmiCmdHeaderBytes;
   ++link.events;
   link.lastEvent = id;
-  countEvent(link, id);
+  countEvent(link, id, payload, payloadLength);
   observeMac(link, id, payload, payloadLength);
   if (link.hook && link.hook(link.hookCtx, id, payload, payloadLength, nowMs)) {
     ++link.hooked;
@@ -957,6 +1021,15 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
     ++link.scanEventsSeen;
     if (ev.type & kWmiScanEvStarted) link.scanStarted = true;
     if (ev.type & (kWmiScanEvForeignChannel | kWmiScanEvBssChannel)) ++link.scanChannels;
+    if (ev.scanId == kWakeScanId && link.step != kLinkScanning && link.step != kLinkTeardown) return;
+    if (ev.scanId == kWakeScanId && link.step == kLinkScanning &&
+        (ev.type & (kWmiScanEvCompleted | kWmiScanEvDequeued | kWmiScanEvStartFailed))) {
+      if (!wmiScanCompleted(ev) || !link.wakeTargetSeen) {
+        wakeScanFallback(link, nowMs);
+        return;
+      }
+      if (link.note) link.note(link.noteCtx, link.step, "wifi-sleep-scans: target heard in a completed wake scan");
+    }
     if (ev.type & kWmiScanEvStartFailed) {
       link.scanReason = ev.reason;
       fail(link, kLinkErrScan);
@@ -1027,7 +1100,10 @@ inline void onEvent(Link &link, const uint8_t *message, uint32_t length, uint64_
       return;
     }
     ++link.mgmtFrames;
-    scanAdd(link.scan, rx, link.options.scanTimeNs ? link.options.scanTimeNs() : 0);
+    const ScanEntry *entry = scanAdd(link.scan, rx, link.options.scanTimeNs ? link.options.scanTimeNs() : 0);
+    if (link.request.scanId == kWakeScanId && link.step == kLinkScanning && link.scanStarted && entry &&
+        link.options.wakeScan.matches(*entry))
+      link.wakeTargetSeen = true;
     return;
   }
   case kWmiEvtServiceReadyExt:
@@ -1117,7 +1193,9 @@ inline void linkBegin(Link &link, Ce &ce, const ChipIo &io, const LinkOptions &o
   void *const hookCtx = link.hookCtx;
   const auto macNote = link.macNote;
   void *const macNoteCtx = link.macNoteCtx;
+  MessageTally *const tally = link.tally;
   renew(link);
+  link.tally = tally;
   link.macNote = macNote;
   link.macNoteCtx = macNoteCtx;
   link.mac.sbsArg = options.sbs;
@@ -1158,18 +1236,6 @@ inline void linkReceive(Link &link, const uint8_t *data, uint32_t length, uint64
       ++link.unexpected;
       return;
     }
-    if (wmiEventId(rx.payload, rx.length) == kWowHostWakeEvent) {
-      if (link.wow.waitingForWake) {
-        const auto header = kWmiCmdHeaderBytes;
-        if (wowParseWake(rx.payload + header, rx.length - header, link.wow.reason)) {
-          link.wow.woke = true;
-          link.wow.waitingForWake = false;
-        } else {
-          ++link.badMessages;
-        }
-      }
-      return;
-    }
     onEvent(link, rx.payload, rx.length, nowMs);
     return;
   case kHtcBad:
@@ -1182,14 +1248,21 @@ inline void linkReceive(Link &link, const uint8_t *data, uint32_t length, uint64
   }
 }
 
+// The copy engine's events: each message counted by its pipe, and one that came in taken through the transport.
+inline void linkPollCe(Link &link, uint64_t nowMs)
+{
+  cePoll(*link.ce, link.io, [&](uint32_t kind, uint32_t pipe, uint8_t *va, uint32_t length, uint32_t) {
+    if (link.tally) link.tally->message(pipe);
+    if (kind == kCeReceived) linkReceive(link, va, length, nowMs);
+  });
+}
+
 // The transport's own turn: the copy engine's events (each message through the transport and into the step machine or the
 // hook), the buffers given back, the receive rings kept from running dry.
 inline void linkPump(Link &link, uint64_t nowMs)
 {
   if (!link.ce) return;
-  cePoll(*link.ce, link.io, [&](uint32_t kind, uint32_t, uint8_t *va, uint32_t length, uint32_t) {
-    if (kind == kCeReceived) linkReceive(link, va, length, nowMs);
-  });
+  linkPollCe(link, nowMs);
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(*link.ce, link.io, i);
   // The receive rings the hardware consumes, kept from running dry (P23), every turn once they are announced.
   if (link.options.htt && link.options.htt->announced) httTurn(*link.options.htt);
@@ -1229,6 +1302,7 @@ inline int linkRun(Link &link, uint64_t nowMs)
   if (!link.ce || link.step == kLinkDone || link.step == kLinkStopped) return link.step;
   linkPump(link, nowMs);
   if (link.step == kLinkDone || link.step == kLinkStopped) return link.step;
+  turnFirmwareLog(link);
   if (link.chanListSent && link.chanListDirty && sendChannelList(link) < 0) return link.step;
   if (link.step == kLinkHandOff) {
     if (link.options.regSnap) turnCountry(link, nowMs);
@@ -1298,7 +1372,8 @@ inline int linkRun(Link &link, uint64_t nowMs)
   // there instead, so that a firmware death after the virtual device cannot be blamed on the scan.
   if (link.step == kLinkVdev && link.pending == kLinkSendNothing && link.settle && nowMs >= link.settle) {
     link.settle = 0;
-    if (link.options.handOff && link.options.noScan) {
+    if (link.options.handOff && (link.options.noScan || (link.options.wakeScan.permittedChannel(link.request) &&
+        (link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0))) {
       // no first round: the data interface's version and the rings (as after it), or the hand-off at once
       if ((link.options.pre & kPreRxRings) && link.options.htt && link.httEndpoint > 0) {
         enter(link, kLinkHttVersion, nowMs);
@@ -1376,9 +1451,7 @@ inline bool linkStopRequest(Link &link, uint64_t nowMs)
 {
   using namespace linkdetail;
   if (!link.ce) return true;
-  cePoll(*link.ce, link.io, [&](uint32_t kind, uint32_t, uint8_t *va, uint32_t length, uint32_t) {
-    if (kind == kCeReceived) linkReceive(link, va, length, nowMs);
-  });
+  linkPollCe(link, nowMs);
   for (unsigned i = 0; i < kCeHostPipeCount; ++i) cePostRx(*link.ce, link.io, i);
   if (link.endpoint > 0) {
     if (link.scanStarted && !link.scanCompleted && !link.stopped) {
