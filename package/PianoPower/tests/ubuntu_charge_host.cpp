@@ -455,6 +455,8 @@ void buckModes()
   pps.in.contract_mv = pps.in.bus_mv = 9000;
   pps.tick();
   CHECK(pps.link.st.hv == PIANO_CHG_HV_ON);
+  pps.tick();  // AICL enable read-back
+  CHECK(pps.plan.icl_ma == 2500 && pps.plan.fcc_ma == 3500);
   pps.in.chgr_status = 7;
   bool withdrew = false;
   for (unsigned i = 0; i < 6; ++i) {
@@ -475,6 +477,36 @@ void buckModes()
   fixed.pd(true);
   for (unsigned tries = 0; tries < 8 && fixed.link.st.hv != PIANO_CHG_HV_ASKED; ++tries) fixed.tick();
   CHECK(fixed.writes(PIANO_CHG_PD_FIXED, 9000));
+  fixed.in.contract_object = 2;
+  fixed.in.contract_mv = fixed.in.bus_mv = 9000;
+  fixed.in.contract_ma = 3000;
+  fixed.in.type = PIANO_CHG_T_PPS;
+  fixed.tick();
+  fixed.tick();
+  CHECK(fixed.plan.icl_ma == 1600 && fixed.plan.fcc_ma == 3000);
+
+  // The explicit PPS preference with a weak fixed PDO, and the normal
+  // fallback with only 5 V fixed. Both still need the new RDO.
+  for (bool weak : {false, true}) {
+    Buck b;
+    b.pd(weak);
+    if (weak) {
+      b.link.cfg.hv = 2;
+      b.in.fixed9_ma = b.in.pdo[1][2] = 900;
+    }
+    CHECK(!piano_charge_config_limit(&b.link.cfg, 1, 85, 79));
+    for (unsigned i = 0; i < 10 && b.link.st.hv != PIANO_CHG_HV_ASKED; ++i) b.tick();
+    CHECK(b.writes(PIANO_CHG_PPS, ppsWord(9000, 2500)));
+    CHECK(b.plan.icl_ma <= 1600);
+    b.in.contract_protocol = 2; b.in.contract_object = 3;
+    b.in.contract_ma = 2000; b.in.contract_mv = b.in.bus_mv = 9000;
+    b.tick();
+    b.tick();
+    CHECK(b.plan.icl_ma == 2000 && b.plan.fcc_ma == 3500);
+    b.in.soc_max_pct = 85;
+    b.tick();
+    CHECK(b.link.st.hold && !b.plan.charge);
+  }
 }
 
 // A charger the pump never runs on is decided the same, write for write, with the pump present and absent: the tag's buck behaviour.

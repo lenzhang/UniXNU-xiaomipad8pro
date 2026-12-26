@@ -652,14 +652,14 @@ static void androidPdCapture() {
   b.exchangeCurrent = true;
   b.ticks(6);
   CHECK(b.raises == 1 && b.bus == 9000 && b.link.in.contract_protocol == 1 &&
-        b.link.plan.icl_why == PIANO_CHG_ICL_9V && b.icl == 1600 && b.fcc == 3200);
+        b.link.plan.icl_why == PIANO_CHG_ICL_9V && b.icl == 1600 && b.fcc == 3000);
 
   scenario = "Android PPS source with a validated APDO at 9 V";
   Bench apdo(pps, true, true);
   apdo.exchangeCurrent = apdo.pdVerified = apdo.typeVerified = true;
   for (unsigned i = 0; i < 6; ++i) apdo.tick(1000);
   CHECK(apdo.ppsWrites && apdo.link.in.contract_protocol == 2 && apdo.link.plan.icl_why == PIANO_CHG_ICL_9V);
-  CHECK(apdo.icl == 2500 && apdo.fcc == PIANO_CHG_FCC_HV_MAX);
+  CHECK(apdo.icl == 2500 && apdo.fcc == 3500);
   apdo.tick(1000);
   const unsigned scans = apdo.aiclReruns;
   CHECK(scans > 0);
@@ -685,7 +685,7 @@ static void stuckHvAicl() {
     if (refuse) CHECK(b.link.st.tries[PIANO_CHG_S_AICL] == 3 && b.icl == 1600);
     else CHECK(b.icl < 1600);
     for (unsigned i = 0; i < 14; ++i) b.tick(500);
-    CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3200);
+    CHECK(b.bus == 9000 && b.icl == 1600 && b.fcc == 3000);
   }
 }
 
@@ -875,7 +875,7 @@ static void pumpFallbackLadder(bool authenticated) {
     for (unsigned i = 0; i < 200; ++i) b.tick(500);
     CHECK(b.link.st.pps_buck_refused && b.withdrawals && b.fixedAttempts);
     if (mode.refuseFixed) CHECK(b.bus == 5000 && b.icl >= 500 && b.link.st.hv == PIANO_CHG_HV_BLOCKED);
-    else CHECK(b.bus == 9000 && b.link.in.contract_protocol == 1 && b.icl == 1600 && b.fcc == 3200);
+    else CHECK(b.bus == 9000 && b.link.in.contract_protocol == 1 && b.icl == 1600 && b.fcc == 3000);
     const auto attempts = b.ppsWrites;
     b.ticks(3);
     CHECK(b.ppsWrites == attempts);

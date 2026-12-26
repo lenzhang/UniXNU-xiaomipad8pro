@@ -141,6 +141,7 @@ struct Bench {
     link.checkContract(mca, contract, now);
     link.checkOwnBus(mca, &contract, &port, now);
     if (sample) sampleMca();
+    if (!adcAgeMs) ++adc.rounds;
     for (auto &ts : adc.atUs) ts = now > adcAgeMs ? (now - adcAgeMs) * 1000 : 0;
     CHECK(adc::fillBoardTemps(adc, now * 1000, &board) >= 0);
     CHECK(adc::fillSkinTemps(adc, now * 1000, &skin));
@@ -562,7 +563,7 @@ static void keepalive() {
 }
 
 static void thermals() {
-  scenario = "skin at 42 C keeps the source budget and 44 C latches withdrawal";
+  scenario = "skin at 42 C applies wired level 9 and 44 C latches withdrawal";
   Bench skin;
   skin.link.cfg.hv_order = 0;
   skin.on();
@@ -571,6 +572,7 @@ static void thermals() {
   skin.decide();
   CHECK(skin.skin.virtual_milli_c == 42000 && !skin.link.st.pps_skin_hot && skin.icl == 2500);
   skin.drain();
+  CHECK(skin.icl == 1700);
   skin.queueRenew();
   for (auto &t : skin.adc.milliC) t = 44963;
   skin.decide();
@@ -583,7 +585,7 @@ static void thermals() {
   skin.assertNoVoltage(first);
   skin.adcAgeMs = 0;
   for (auto &t : skin.adc.milliC) t = 42841;
-  skin.on();  // skin proxy is now just below 42 C
+  skin.on(1700);  // the wired stage needs 39 C to clear
   CHECK(!skin.link.st.pps_skin_hot);
 
   for (auto role : {PIANO_BOARD_TEMP_CONNECTOR, PIANO_BOARD_TEMP_CONNECTOR2, PIANO_BOARD_TEMP_CHARGER}) {

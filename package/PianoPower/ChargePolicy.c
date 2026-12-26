@@ -204,7 +204,7 @@ int piano_charge_config_transaction(PianoChargeConfig *c, unsigned on, unsigned 
 int piano_charge_pps_enabled(const PianoChargeConfig *c)
 {
     return c->writes && c->strict_contract &&
-           ((stock_pd(c) && !c->limit) || (c->limit && c->stop_pct == 80 && c->resume_pct == 75)) &&
+           (stock_pd(c) || c->limit) &&
            (c->hv == 2 || (c->hv == 1 && c->hv_order));
 }
 
@@ -1609,7 +1609,7 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
             if (at9 && !other && !(s->pending & (1u << PIANO_CHG_S_VOLT)) && s->volt_set_prop == PIANO_CHG_PD_FIXED &&
                 s->volt_set_value == HV_MV) {
                 if (s->hv == PIANO_CHG_HV_ASKED) p->events |= PIANO_CHG_EV_HV_ON;
-                if (fixed9) s->hv_ma = piano_charge_icl_9v(piano_charge_class(in->type), umin(ma9, in->contract_ma));
+                if (fixed9) s->hv_ma = umin(HV_PD_ROW_MA, umin(ma9, in->contract_ma));
                 else if (s->hv == PIANO_CHG_HV_ASKED || unmapped) s->hv_ma = umin(ma9, HV_PD_ROW_MA);
                 s->hv = PIANO_CHG_HV_ON;
                 s->contract_transition = 0;
@@ -2685,7 +2685,10 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!charge_ok && p->why_off != PIANO_CHG_OFF_FIRMWARE) plan_enable(c, in, s, p, now, 0);
     uint32_t icl;
     if (hv_on) {
-        const uint32_t row = s->hv_qc ? piano_charge_icl_qc3_9v(hv_ma) : piano_charge_icl_9v(cls, hv_ma);
+        /* B4,12,33-34. The confirmed protocol selects the vote. A
+         * PPS-capable partner may still be on a fixed 9 V contract. */
+        const int protocol = stock_pd(c) && pd_hv ? (s->hv_pps ? PIANO_CHG_C_PD_PPS : PIANO_CHG_C_PD) : cls;
+        const uint32_t row = s->hv_qc ? piano_charge_icl_qc3_9v(hv_ma) : piano_charge_icl_9v(protocol, hv_ma);
         icl = pd_hv ? umin(stock_pd(c) && !s->hv_list ? row : hv_ma, thermal_icl) :
                       umin(row, hv_caps(c) ? PIANO_CHG_ICL_ABS_MAX : icl_cap(c));
         p->icl_why = PIANO_CHG_ICL_9V;
@@ -2787,7 +2790,7 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (!hv_on && ramped(c) && p->icl_why == PIANO_CHG_ICL_RP) full = umax(full, piano_charge_fcc_full(PIANO_CHG_C_DCP, 0));
     /* ICL/AICL limits source draw. The PMIC allocates the remaining power after system load to battery CC/CV. */
     const int fast = hv_on && hv_caps(c);
-    const uint32_t pd_fcc = stock_pd(c) ? umin(PIANO_CHG_FCC_HV_MAX, 2 * umax(icl, row_icl)) :
+    const uint32_t pd_fcc = stock_pd(c) ? umin(s->hv_pps ? 3500u : 3000u, 2 * umax(icl, row_icl)) :
                             c->source_max ? 4000u : umin(4000u, 2 * icl);
     if (fast && s->hv_qc) full = piano_charge_qc_fcc_9v(s->type);
     if (pd_hv) full = pd_fcc;
