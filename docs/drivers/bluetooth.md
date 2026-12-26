@@ -406,7 +406,7 @@ recommendation: C for input devices, A kept open for audio if the owner accepts 
 | Boot arg | Default | Effect |
 |---|---|---|
 | `piano-bt=N` | 0 (probe() declines, nothing mapped) | 1 the read-only survey; 2 + power (rails, BT_EN); 3 + the UART; 4 + the controller set-up (5 and up run 4). Below 2 the radio is never powered |
-| `piano-bt-delay=S` | 0; **30** at level ≥2 when `piano-wifi≥1` is in the same boot | wait S seconds first (PianoWifi's SPMI reads of the same regulators and of BT_EN must not overlap ours until it takes the PMU lock, §7.2) |
+| `piano-bt-delay=S` | 0 | Optional diagnostic wait, capped at 600 seconds. Wi-Fi and Bluetooth serialize PMU and SPMI accesses (§7.2). |
 | `piano-bt-se=0` / `piano-bt-smmu=0` / `piano-bt-hwcg=1` | 1 / 1 / 0 | level 1 only: skip SE6 even when clocked / skip the SMMU / count a hardware-gated AHB branch with its vote bit as running (level 3 always does) |
 | `piano-bt-spmi=0\|1` | 1; 0 at level 1 when `piano-wifi-spmi=1` or `piano-wifi≥2` | level 1's BT_EN reads (levels ≥2 read BT_EN regardless, under the PMU lock) |
 | `piano-bt-baud=B` | 3200000 | the operating speed (a QCA baud code: 115200 stays at the initial speed; 921600, 1000000, 2000000, 3000000 are fallbacks) |

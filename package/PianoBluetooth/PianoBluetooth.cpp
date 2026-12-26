@@ -23,8 +23,7 @@
 // pull-downs, BT_EN low, this driver's clock votes withdrawn, the rails put). Below piano-bt=2 the radio is never powered. From level
 // 2 the driver joins the power tree (package/include/PianoPowerContract.h): system sleep takes the radio down the same way and the
 // wake brings it back to the same level.
-// Other arguments: piano-bt-delay=S (wait first; 60 by default at level 2 and up when piano-wifi runs in the same boot, whose SPMI
-// reads must not overlap ours), piano-bt-se=0, piano-bt-smmu=0, piano-bt-hwcg=1, piano-bt-spmi=0|1 (the survey's; levels 2 and up
+// Other arguments: piano-bt-delay=S (optional initial wait, default 0), piano-bt-se=0, piano-bt-smmu=0, piano-bt-hwcg=1, piano-bt-spmi=0|1 (the survey's; levels 2 and up
 // read BT_EN regardless), piano-bt-baud=B (the operating speed, default 3200000; 115200 stays at the initial one), piano-bt-peri=0
 // (no WCN7860 peripheral baud frame), piano-bt-ibs=1 (keep the NVM's in-band sleep bit), piano-bt-reset0=0 (no HCI_Reset before
 // the version), piano-bt-loop=0 (no loopback self test), piano-bt-release=0 (never withdraw a rail enable), piano-bt-blind=1 (vote a
@@ -126,7 +125,7 @@ struct Args {
   uint32_t level, delay, se, smmu, hwcg, spmi;
   uint32_t baud, peri, ibs, reset0, loop, release, blind, addr, stop;
   uint32_t irqOnly;   // piano-rpmh-irq-only (PianoRpmhIrqOnly.h): the RSC completion rule, read once at start
-  bool spmiDefaulted, delayDefaulted, wcnSleepRelease, sampleBtEn;
+  bool spmiDefaulted, wcnSleepRelease, sampleBtEn;
 };
 Args gArgs;
 
@@ -141,10 +140,8 @@ void readArgs()
 {
   gArgs.level = bootArg("piano-bt", pianoboot::kDefaultBluetoothLevel);
   uint32_t v = 0;
-  gArgs.delayDefaulted = !PE_parse_boot_argn("piano-bt-delay", &v, sizeof v);
-  // PianoWifi's level 1 PMIC survey and level 2 read the same peripherals over the observer channel and take no PMU lock yet
-  // (docs/drivers/bluetooth.md section 7.2): at level 2 and up, by default, start after it.
-  gArgs.delay = gArgs.delayDefaulted ? (gArgs.level >= 2 && bootArg("piano-wifi", pianoboot::kDefaultWifiLevel) >= 1 ? 60 : 0) : v;
+  // The survey and bring-up share the WCN PMU and SPMI locks with Wi-Fi.
+  gArgs.delay = bootArg("piano-bt-delay", kBtStartDelaySeconds);
   if (gArgs.delay > 600) gArgs.delay = 600;
   gArgs.se = bootArg("piano-bt-se", 1);
   gArgs.smmu = bootArg("piano-bt-smmu", 1);
@@ -1230,9 +1227,9 @@ bool PianoBluetooth::start(IOService *provider)
     note("bt-reset-watchdog-v1: sampler rc=%d interval_ms=1000", rc);
     if (rc == KERN_SUCCESS) thread_deallocate(sampler);
   }
-  note("start: piano-bt=%u delay=%u%s se=%u smmu=%u hwcg=%u spmi=%u%s (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN "
+  note("start: piano-bt=%u delay=%u se=%u smmu=%u hwcg=%u spmi=%u%s (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN "
        "PPID 0x%03x)",
-       gArgs.level, gArgs.delay, gArgs.delayDefaulted && gArgs.delay == 30 ? " (piano-wifi runs in this boot)" : "", gArgs.se, gArgs.smmu,
+       gArgs.level, gArgs.delay, gArgs.se, gArgs.smmu,
        gArgs.hwcg, gArgs.spmi, gArgs.spmiDefaulted && !gArgs.spmi ? " (PianoWifi reads BT_EN in this boot)" : "",
        (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
   if (gArgs.level >= 2)

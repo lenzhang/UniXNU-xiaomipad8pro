@@ -37,6 +37,8 @@
 
 namespace pianobt {
 
+constexpr uint32_t kBtStartDelaySeconds = 0;
+
 // The windows the owner maps for levels 2 and up.
 enum Win : unsigned { kWinGcc, kWinTlmm, kWinSe, kWinQup, kWinCount };
 constexpr uint64_t kWinBase[kWinCount] = {kGcc, kTlmm, kSe6, kQup2};

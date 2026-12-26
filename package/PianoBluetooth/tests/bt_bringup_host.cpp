@@ -224,6 +224,9 @@ static void testLevels()
 
 static void testWifiFirst()
 {
+  // With both radios requested, start immediately after Wi-Fi owns the rails.
+  // The contended PMU case below must still fail before a write.
+  static_assert(kBtStartDelaySeconds == 0);
   gB = {};
   Board b;
   CHECK(piano_wcn_rails_get(&b.wifi, PIANO_WCN_WLAN) == PianoWcnOk && b.rails.txs == 6);

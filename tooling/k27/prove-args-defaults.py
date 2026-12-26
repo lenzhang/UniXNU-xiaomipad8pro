@@ -239,7 +239,7 @@ def resolve(args, table, derived, keys, preset_keys, swapinfo_hold=None):
         elif name in preset_keys:
             # Track the preset's presence bit as well as the value (e.g. dcvs-max/maxGiven).
             value = (defaults(table, name), True) if preset else ('<board fallback>', False)
-        elif name == 'piano-bt-delay' and rows:
+        elif name == 'piano-bt-delay' and rows and defaults(table, name) == '60':  # archived Wi-Fi-dependent default
             value = '60' if int(bt) >= 2 and int(wifi) >= 1 else '0'
         elif name == 'piano-bt-spmi' and rows:
             value = '1' if int(bt) >= 2 else '0'
