@@ -164,6 +164,8 @@ int main() {
 #define ARMCPU_SMP_SLOTS 8
 static uint64_t gTimerStatsHz = 0;
 static uint64_t armcpu_ipi_sent = 40, armcpu_ipi_interrupts = 39;
+static volatile uint64_t armcpu_irq_long_drains = 2;
+static volatile uint32_t armcpu_irq_drain_most = 4294967295u, armcpu_irq_drain_id = 336;
 static constexpr uint64_t NSEC_PER_SEC = 1000000000;
 static uint64_t rate, current;
 static uint64_t deadline() { return 70000; }
@@ -222,6 +224,7 @@ int main() {
   assert(strstr(buffer, "hz=19200000 ipi_sent=40 ipi_taken=39\\n"));
   assert(strstr(buffer, "cpu0 awake 0/0/0/0 max_us=0\\n"));
   assert(strstr(buffer, "cpu7 idle 0/0/0/5 max_us=2000\\n"));
+  assert(!strcmp(strstr(buffer, "drains "), "drains long=2 most=4294967295 id=336\\n"));   // last, so older readers keep theirs
   assert(armcpu_timer_stats_format(buffer, 1) == 0 && buffer[0] == '\\0');
   assert(armcpu_timer_stats_format(buffer, 4) == 3 && strcmp(buffer, "hz=") == 0);
 }
@@ -235,6 +238,60 @@ int main() {
         kernel_patch = patch.read_text()
         self.assertIn('SYSCTL_PROC(_machdep, OID_AUTO, armcpu_timer_stats,', kernel_patch)
         self.assertIn('return getCpuDatap()->rtcPop;', kernel_patch)
+
+
+    def test_longest_drain_names_its_last_interrupt(self):
+        """ArmCpu::interrupt itself, its three system register instructions replaced by a scripted controller."""
+        body = re.search(r'^void ArmCpu::interrupt \(void\)\n.*?^}', self.text, re.DOTALL | re.MULTILINE).group()
+        for instruction, double in (('__asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));', 'id = next ();'),
+                                    ('__asm__ volatile ("msr icc_eoir1_el1, %0\\n\\tisb" :: "r" (id) : "memory");',
+                                     'assert (id < 1020);')):
+            self.assertEqual(body.count(instruction), 1)
+            body = body.replace(instruction, double)
+        record = re.findall(r'^volatile uint\d+_t armcpu_irq_(?:long_drains|drain_most|drain_id) = \d+;', self.text, re.MULTILINE)
+        self.assertEqual(len(record), 3)
+        fixture = self.root / 'drain.cpp'
+        fixture.write_text("""
+#include <cassert>
+#include <cstdint>
+#include <cstdlib>
+#include <vector>
+#define ARMCPU_SMP_SLOTS 8
+#define panic(...) abort()
+""" + '\n'.join(record) + """
+static uint64_t gTimerStatsHz, armcpu_timer_interrupts, armcpu_ipi_interrupts, armcpu_spi_unhandled;
+static uint32_t armcpu_irq_phase, armcpu_irq_id, armcpu_core_timer[8], armcpu_core_sgi[8], armcpu_spi_unhandled_id, gDist = 1;
+static bool diagnosePower, gSpiIpi;
+static constexpr uint32_t kIpiSpiBase = 1008;
+static struct ArmCpuTimerStats { bool pendingAtIdleExit; } gTimerStats[8];
+static void recordTimerInterrupt(ArmCpuTimerStats &, bool) {}
+static void rtclock_intr(int) {}
+static void (*ipi_handler)();
+static void write32(uint32_t, uint32_t, uint32_t) {}
+static std::vector<uint32_t> script;
+static size_t at;
+static uint64_t next() { return at < script.size() ? script[at++] : 1023; }
+static bool spiDispatch(uint32_t) { return true; }
+struct ArmCpu { unsigned logicalId = 0; void interrupt(); };
+""" + body + """
+static void drain(std::vector<uint32_t> ids) { script = ids; at = 0; ArmCpu().interrupt(); }
+int main() {
+  drain({});
+  assert(armcpu_irq_drain_most == 0 && armcpu_irq_drain_id == 1023 && armcpu_irq_long_drains == 0);
+  drain({27, 0, 332});
+  assert(armcpu_irq_drain_most == 3 && armcpu_irq_drain_id == 332);
+  drain({27, 0});                                    // shorter: the record stays
+  drain({115, 115, 27});                             // as long: the first one stays
+  assert(armcpu_irq_drain_most == 3 && armcpu_irq_drain_id == 332);
+  std::vector<uint32_t> held(500, 336);
+  held.insert(held.begin(), 27);
+  drain(held);
+  assert(armcpu_irq_drain_most == 501 && armcpu_irq_drain_id == 336 && armcpu_irq_long_drains == 1);
+}
+""")
+        binary = self.root / 'drain'
+        subprocess.run(['c++', '-std=c++20', '-Wall', '-Wextra', '-Werror', fixture, '-o', binary], check=True)
+        subprocess.run([binary], check=True)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,44 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -47,6 +47,7 @@
+ // when it signals end of interrupt, and the virtual timer fires again.
+ volatile uint64_t armcpu_irq_long_drains = 0;
+ volatile uint32_t armcpu_irq_drain_most = 0;
++volatile uint32_t armcpu_irq_drain_id = 1023;   // the last INTID the longest drain took: a line held up names itself (armcpu_timer_stats)
+ volatile uint32_t armcpu_quiesce_calls = 0,armcpu_halt_calls = 0;
+ // Secondary-CPU bring-up evidence (smp=1). Step values: 1 nub started, 2 registered, 3 start thread running,
+ // 4 PSCI CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running.
+@@ -746,6 +747,7 @@
+ void ArmCpu::interrupt (void)
+ {
+   unsigned drained=0;
++  uint32_t last=1023;
+   for (;;) {
+     armcpu_irq_phase=1;
+     uint64_t id;
+@@ -760,11 +762,12 @@
+     if ((id & 0xffffff) >= 1020) {
+       armcpu_irq_phase=0;
+       if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
+-      if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
++      if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; armcpu_irq_drain_id = last; }
+       break;
+     }
+     // Only an interrupt that never stops coming (a level line nobody clears) is a fault: a million in one drain.
+     ++drained;
++    last = static_cast<uint32_t> (id & 0xffffff);
+     if(diagnosePower && drained>1000000)panic("ArmCpu: IRQ drain exceeds 1000000 id=%llx timer=%llu IPI=%llu",id,armcpu_timer_interrupts,armcpu_ipi_interrupts);
+     if ((id & 0xffffff) == 27) {
+       armcpu_timer_interrupts = armcpu_timer_interrupts + 1;
+@@ -827,5 +830,10 @@
+       used += strnlen (buffer + used, size - used);
+     }
+   }
++  if (used < size - 1) {
++    snprintf (buffer + used, size - used, "drains long=%llu most=%u id=%u\n",
++              static_cast<unsigned long long> (armcpu_irq_long_drains), armcpu_irq_drain_most, armcpu_irq_drain_id);
++    used += strnlen (buffer + used, size - used);
++  }
+   return used;
+ }

@@ -4,3 +4,4 @@
 - Linux `linux-sm8750-piano@51d28211803b`, `sm8750.dtsi` CPU, MDSS, GIC, PCIe0 and UFS nodes supply the affinities and interrupts. The GICv3 irqchip driver provides the reference order for fixed routing. The port uses ArmCpu's existing masked registration sequence.
 - `0008-self-ipi-default-on.patch` restores the boot self-IPI default of ArmCpu `b83b1ac2` (the installed June source: on, `armcpu-self-ipi=0` disables), which `16040839` ships off.
 - `0009-timer-stats-mach-timebase.patch` is a local correction to 0006. The 50, 200 and 1000 µs boundaries and maximum lateness use Mach ticks because both the deadline and the sample are in that domain. The raw counter can run at a different frequency.
+- `0010-irq-drain-record.patch` adds the last INTID of the longest interrupt drain beside `armcpu_irq_long_drains` and `armcpu_irq_drain_most`, and prints the three as the last line of `machdep.armcpu_timer_stats`.
