@@ -99,6 +99,36 @@ class CExecutor(unittest.TestCase):
             p.update(PadTop=pad, PadBot=pad, PadLeft=pad, PadRight=pad, PaddingMode="Zero")
         return p
 
+    def test_wide_dilated_layers(self):
+        # Three independent regressions. Dilation used to be silently ignored.
+        for w, width, dx in ((9, 3, 2), (20, 17, 1), (38, 17, 2)):
+            with self.subTest(width=width, dx=dx):
+                net = Net(1, 2, w)
+                k = [float((i % 5) - 2) for i in range(width)]
+                p = self.conv_params(net, k, 1, width)
+                p.update(Dilation=[1, dx], DebugName="horizontal")
+                net.add("c", unit("Conv", "x", p, OutputChannels=1, SourceLine=9), out=True)
+                x = [float(i % 11 - 5) for i in range(w * 2)]
+                r, outs = self.run_graph(net, x)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.close(outs[0], [sum(v * x[y*w + j + i*dx] for i, v in enumerate(k))
+                                     for y in range(2) for j in range(w - (width-1)*dx)])
+
+    def test_batch_depth_planes(self):
+        for batch, depth in ((2, 1), (1, 3), (2, 3)):
+            with self.subTest(batch=batch, depth=depth):
+                net = Net(2, 1, 2)
+                net.net["x"].update(BatchSize=batch, InputDepth=depth)
+                net.add("a", unit("Neuron", "x", {"Type": "ReLU", "Comment": "keep"}), out=True)
+                net.add("c", unit("Conv", "a", self.conv_params(net, [2., -1.], 1, 1), OutputChannels=1), out=True)
+                x = list(range(-1, batch * depth * 4 - 1))
+                a = [max(0, v) for v in x]
+                r, outs = self.run_graph(net, x)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.close(outs[0], a)
+                self.close(outs[1], [2*a[i] - a[i + depth*2]
+                                     for b in range(batch) for i in range(b*4*depth, b*4*depth + depth*2)])
+
     def test_conv_stride_pad_bias(self):
         cin, h, w, cout = 2, 5, 6, 3
         x = [f16(((i * 37) % 23 - 11) / 8) for i in range(cin * h * w)]
