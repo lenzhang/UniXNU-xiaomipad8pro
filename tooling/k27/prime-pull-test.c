@@ -449,7 +449,7 @@ static void wave(bool enabled, bool busy6, int misses) {
         CHECK(!reconsider(2));
     }
     printf("%s pull=%d CPU6=%s%s starts=%d,%d,%d join@55us 0->7%s at %s\n",
-           FIXED_PULL ? "0179" : WS_TIME ? "0178" : STATS ? "0153" : PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
+           FIXED_PULL ? "0181" : WS_TIME ? "0180" : STATS ? "0153" : PATCHED ? "0151" : "0150", enabled, busy6 ? "dispatching" : "idle",
            misses == 3 ? " forced stale x3" : misses ? " stale hint" : "", first[0], first[1], first[2],
            all_base && !busy6 ? " 1->6" : "", enabled ? "AST" : "quantum");
 }
@@ -892,6 +892,6 @@ int main(void) {
 #if WS_TIME
     ws_time();
 #endif
-    printf("%s %u checks passed\n", FIXED_PULL ? "0179" : WS_TIME ? "0178" : STATS ? "0153" : PATCHED ? "0151" : "0150", checks);
+    printf("%s %u checks passed\n", FIXED_PULL ? "0181" : WS_TIME ? "0180" : STATS ? "0153" : PATCHED ? "0151" : "0150", checks);
     return 0;
 }

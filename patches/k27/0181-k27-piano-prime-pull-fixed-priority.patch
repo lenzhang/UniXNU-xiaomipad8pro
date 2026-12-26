@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: UniXNU-piano <noreply@unixnu-piano.invalid>
 Date: Sat, 26 Dec 2026 11:20:00 +0800
-Subject: [PATCH] k27 0179: Prime pull takes fixed-priority user threads, highest priority first
+Subject: [PATCH] k27 0181: Prime pull takes fixed-priority user threads, highest priority first
 
 WindowServer's main thread (79) woke while both Prime CPUs were busy, started on
 the base pset and stayed there: the pull of 0151 fetched time-share threads
@@ -31,7 +31,7 @@ index 9f06f44..bed3be5 100644
  }
  
 +/*
-+ * piano (k27 0179): fixed-priority user threads (WindowServer's main thread is one, at 79) are pulled like
++ * piano (k27 0181): fixed-priority user threads (WindowServer's main thread is one, at 79) are pulled like
 + * time-share workers. Before, one that woke with both Prime CPUs busy stayed on the base pset until it blocked,
 + * while a freed Prime CPU fetched priority-31 workers. kernel_task never joins, whatever
 + * machdep.piano_oryon_kernel_base says. RT, bound and idle threads have no preferred pset.
