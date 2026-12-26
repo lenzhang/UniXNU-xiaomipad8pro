@@ -138,10 +138,11 @@ private:
     const auto reach = std::make_shared<const DirectReach>(_resident);
     // The passes added here count as recorded: they and the textures join what the command buffer uses.
     _active = true;
-    std::unordered_set<const void*> kept;
-    const auto keep = [&](NAMDirectTexture* texture) {
-        if (kept.insert((__bridge const void*)texture).second)
-            [self retainResource:texture usage:MTLResourceUsageRead];
+    std::unordered_map<const void*, bool> kept;   // written
+    const auto keep = [&](NAMDirectTexture* texture, bool writes) {
+        const auto [use, fresh] = kept.try_emplace((__bridge const void*)texture, writes);
+        if (fresh || (writes && !std::exchange(use->second, true)))
+            [self retainResource:texture usage:MTLResourceUsageRead | (writes ? MTLResourceUsageWrite : 0)];
     };
     try {
         for (const auto& encoder : encoders)
@@ -158,8 +159,11 @@ private:
     }
     return reach;
 }
+// A kernel names the textures it takes from argument buffers by their handles, which nobody reads here. One that can
+// store to such a texture may store to every one it reaches that takes stores: the CPU, a later reader and the display
+// wait for it (trackRange:write:). The commands of an indirect command buffer may bring any kernel.
 - (void)settleEncoder:(DirectEncoderLookups&)lookups reach:(const DirectReach&)reach
-                 keep:(const std::function<void(NAMDirectTexture*)>&)keep
+                 keep:(const std::function<void(NAMDirectTexture*, bool)>&)keep
 {
     auto& engine = *gDirectDeviceState->backend->compute;
     auto* encoder = [NAMDirectEncoder new];   // for its conversions only
@@ -175,11 +179,11 @@ private:
             if (!reached || kernel.declared != declared) {
                 reached = &reach.through(kernel.declared);
                 declared = kernel.declared;
-                for (NAMDirectTexture* texture : *reached)
-                    keep(texture);
             }
             if (reached->empty())
                 continue;
+            for (NAMDirectTexture* texture : *reached)
+                keep(texture, kernel.writes && [texture shaderStorageWritable]);
             auto& uploads = kernel.at.task->uploads;
             for (NAMDirectTexture* texture : *reached) {
                 directAddImage(encoder, *kernel.found, texture, engine, uploads, kernel.at.dispatch);
@@ -193,13 +197,13 @@ private:
             }
             directSortImages(*kernel.found);
             std::ranges::stable_sort(uploads, {}, &DirectTextureUpload::dispatch);
-            for (auto& copy : takeDirectLinearWritebacks())
+            for (auto& copy : takeDirectLinearWritebacks(kernel.writes))
                 writebacks.push_back(std::move(copy));
         }
         for (const auto& replay : lookups.replays) {
             const auto& found = reach.through(replay.declared);
             for (NAMDirectTexture* texture : found) {
-                keep(texture);
+                keep(texture, [texture shaderStorageWritable]);
                 if (texture->backing)
                     directKernelTexture(encoder, texture, directShaderWritesCoded(texture));
             }
@@ -223,7 +227,7 @@ private:
 }
 // The draws read the textures only (gfx/air.rs refuses a storage texture in an argument buffer).
 - (void)settlePass:(const DirectPassLookups&)pass reach:(const DirectReach&)reach
-              keep:(const std::function<void(NAMDirectTexture*)>&)keep
+              keep:(const std::function<void(NAMDirectTexture*, bool)>&)keep
 {
     auto* encoder = [NAMDirectEncoder new];   // for its conversions only
     encoder.device = self.device;
@@ -234,7 +238,7 @@ private:
             if (!pass.stages[stage])
                 continue;
             for (NAMDirectTexture* texture : reach.through(pass.declared[stage])) {
-                keep(texture);
+                keep(texture, false);
                 [pass.declared[stage] addObject:texture];
                 // The replay may stage a copy of it (declareIndirect:).
                 link.readsAttachment = link.readsAttachment || directOverlapsAny(pass.attachments, [texture directRange]);
