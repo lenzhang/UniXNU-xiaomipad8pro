@@ -83,11 +83,45 @@ static void played(uint64_t due, int32_t peak)
     noise.slots = live.amps->started;
 }
 
+// Acknowledged power writes disappear for an entire stream. Once all four
+// slots are waiting on the slow timer, reopen before any timer can expire.
+static unsigned closed_at;
+static int power_gone(uint8_t reg, int write)
+{
+    return write && reg == FS19XX_REG_PWRCTRL && live.amp_transition.phase == AudioAmpsStart;
+}
+
+static void reopen(uint32_t t)
+{
+    if (!closed_at && !live.amps->configured && live.spk_state == LiveDown && !live.amp_epoch_pending &&
+        audio_amps_recover_wait(live.amps) > 500) {
+        CHECK(!w.sound_periods && !live.amps->fault && live.amps->failed_starts >= AUDIO_AMPS);
+        closed_at = t;
+    }
+    const int on = !closed_at || t >= closed_at + 100;
+    fixture_bus_loss = !closed_at ? power_gone : 0;
+    if (on != w.out_running) device(on, 0);
+    w.sound_on = on;
+    w.amplitude = 12000;
+    if (closed_at && t >= closed_at + 900) CHECK(w.sound_periods && live.amps->started == AUDIO_AMPS_ALL);
+}
+
+static void next_stream(void)
+{
+    const struct Scenario sc = {10, 243, 1, 0, 4500, AudioPortsUbuntu, 0, reopen};
+    run(&sc);
+    CHECK(closed_at && closed_at < 3500 && !w.violations && !off_for_boot());
+    for (unsigned s = 0; s < AUDIO_AMPS; ++s)
+        CHECK(w.chan_sound[s] && session.amps.slot_failed[s] && session.amps.slot_recovered[s] && session.amps.old_mismatches[s] >= 8);
+    printf("ACKed power losses: %u failed starts, four channels heard after reopen at %u ms\n", session.amps.failed_starts, closed_at + 100);
+}
+
 int main(void)
 {
     preset_bytes = sfsm_build(preset, sizeof preset, 1);
     spk_reset(); spk_files(); mip_files(); g_spk = 3; g_miplay = 1;
     const struct Scenario sc = {10, 243, 1, 0, 2000, AudioPortsUbuntu, 0, playback};
+    next_stream();
     fixture_played = played;
     const unsigned rates[] = {2, 10, 0};
     for (unsigned k = 0; k < N(rates); ++k) {
