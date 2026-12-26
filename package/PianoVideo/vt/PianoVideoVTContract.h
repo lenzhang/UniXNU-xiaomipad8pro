@@ -410,7 +410,37 @@ struct FormatReport {
   const char *av1Reason = nullptr;
   const uint8_t *av1Config = nullptr;
   uint32_t av1ConfigBytes = 0;
+  // The same for a refused avcC (its bytes: avcBytes): the word goes into the decision's line.
+  const char *avcReason = nullptr;
+  const uint8_t *avcConfig = nullptr;
 };
+// A refused avcC, once per refused dsta: at most its first 128 bytes as hex, 64 a line. Codec parameters only, as an av1C.
+constexpr uint32_t kAvcRefusalBytes = 128, kAvcRefusalLine = 64;
+struct AvcRefusalLine { uint32_t bytes = 0; char hex[2 * kAvcRefusalLine + 1] = {}; };
+inline bool avcRefusal(const uint8_t *p, uint32_t n, uint32_t at, AvcRefusalLine &out) {
+  out = AvcRefusalLine{};
+  const uint32_t shown = n < kAvcRefusalBytes ? n : kAvcRefusalBytes;
+  if (!p || at >= shown) return false;
+  out.bytes = shown - at < kAvcRefusalLine ? shown - at : kAvcRefusalLine;
+  constexpr char digits[] = "0123456789abcdef";
+  for (uint32_t i = 0; i < out.bytes; ++i) { out.hex[2 * i] = digits[p[at + i] >> 4]; out.hex[2 * i + 1] = digits[p[at + i] & 15]; }
+  return true;
+}
+// A dcan asks as often as the client likes, so only a dsta earns the bytes.
+inline bool avcRefusalOf(const uint8_t *message, uint32_t bytes, const FormatReport &r) {
+  vtwire::Header head;
+  return r.avcReason && r.avcConfig && vtwire::header(message, bytes, head) && head.type == vtwire::cc("dsta");
+}
+__attribute__((noinline)) inline void logAvcRefusal(const uint8_t *message, uint32_t bytes, const FormatReport &r) {
+#ifdef KERNEL
+  AvcRefusalLine line;
+  if (!avcRefusalOf(message, bytes, r)) return;
+  for (uint32_t at = 0; avcRefusal(r.avcConfig, r.avcBytes, at, line); at += kAvcRefusalLine)
+    IOLog("PianoVideoVT AVC: avcC refused size %ux%u bytes %u reason %s at %u hex %s\n", r.width, r.height, r.avcBytes, r.avcReason, at, line.hex);
+#else
+  (void)message; (void)bytes; (void)r;
+#endif
+}
 // A refused av1C, once per refused dsta (a session's one format request; never per frame): its first 64 bytes
 // as hex and the parser branch that refused it, so the next refusal names its own cause instead of a byte
 // count. An av1C is codec parameters only - profile, level, chroma, the sequence header OBU - no identity,
@@ -474,6 +504,8 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   r.av1Reason = nullptr;
   r.av1Config = nullptr;
   r.av1ConfigBytes = 0;
+  r.avcReason = nullptr;
+  r.avcConfig = nullptr;
   r.declinedEnvelope = false;
   r.decision = "extension-layout";
   if (!imageExtensions(d.extensions, d.extensionsSize, r.atomBytes, r.terminalZero)) return false;
@@ -507,8 +539,19 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
     parsed.s.codedWidth = d.width; parsed.s.codedHeight = d.height;
     parsed.depth = parsed.vp9.bitDepth;
     parsed.s.level = parsed.vp9.hfiLevel();
-  } else if (!(hevc?codec::parseHevc(parameter.body,parameter.size,parsed):codec::parseAvc(parameter.body,parameter.size,parsed,true)) ||
-      d.width != parsed.s.width || d.height != parsed.s.height) return false;
+  } else if (hevc) {
+    if (!codec::parseHevc(parameter.body,parameter.size,parsed) || d.width != parsed.s.width || d.height != parsed.s.height) return false;
+  } else {
+    r.avcConfig = parameter.body;
+    if (!codec::parseAvc(parameter.body,parameter.size,parsed,true,&r.avcReason)) return false;
+    // The output has the container's size, as Apple's decoder's has: a writer that left the 1088 rows uncropped in its SPS is
+    // cropped here. Only inwards: the picture has no samples for a larger one.
+    if (d.width < 96 || d.height < 96 || d.width > parsed.s.width || d.height > parsed.s.height) {
+      r.avcReason = "container-size"; return false;
+    }
+    parsed.s.right += parsed.s.width - d.width; parsed.s.bottom += parsed.s.height - d.height;
+    parsed.s.width = d.width; parsed.s.height = d.height;
+  }
   // AVC is parsed to its widest syntax so that a stream outside the envelope in force is reported as such, not as bad syntax.
   r.decision = av1?"av1-native-envelope":vp9?"vp9-native-envelope":hevc?"hevc-native-envelope":"avc-native-envelope";
   if (!av1) {
@@ -535,7 +578,11 @@ inline bool formatParsed(const vtwire::ImageDescription &d, FormatReport *report
   Atom colr;
   if(find(d.extensions,r.atomBytes,cc("colr"),colr)) {
     if(!unique(d.extensions,r.atomBytes,cc("colr"),colr)||colr.size<10)return false;
-    if(vtwire::be32(colr.body)==cc("nclx") && (colr.size!=11 || (colr.body[10]&0x80)))return false;
+    if(vtwire::be32(colr.body)==cc("nclx")) {
+      const bool full = colr.size==11 && (colr.body[10]&0x80);
+      if(colr.size!=11 || (full && d.codec!=cc("avc1")))return false;
+      if(full && !(parsed.s.color & avc::kSignalType))parsed.s.color |= avc::kFullRange;   // the SPS's own word goes first
+    }
   }
   parsed.hevcHighLevel = hevc && parsed.s.level > session::kWideHevcLevel;
   r.decision = "accept";
@@ -576,7 +623,7 @@ inline bool formatRequest(const uint8_t *m, uint32_t n, FormatReport &r, codec::
                           bool wideAvc = false, bool hevcL61 = false) {
   vtwire::ImageDescription d;
   const bool ok = formatDescription(m,n,r,d) && format(d, &r, config, wide, wideAvc, hevcL61);
-  if (!ok) logAv1Refusal(m,n,r);
+  if (!ok) { logAv1Refusal(m,n,r); logAvcRefusal(m,n,r); }
   return ok;
 }
 // The decoder's pixel buffer attributes (Dpba). Direct output asks CoreVideo for the VPU's own linear layout
@@ -627,7 +674,7 @@ inline bool layout(const native::Layout &l, uint64_t length) {
     l.stride == expectedStride && l.scanlines == ((l.codedHeight+31)&~31u) &&
     uint64_t(l.yOffset) == uint64_t(l.cropTop)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
     uint64_t(l.uvOffset) == uint64_t(l.stride)*l.scanlines+uint64_t(l.cropTop/2)*l.stride+uint64_t(l.cropLeft)*sampleBytes &&
-    l.bytes <= length && l.bytes <= kMaxSurfaceBytes && l.format == vtwire::cc(ten?"x420":"420v") &&
+    l.bytes <= length && l.bytes <= kMaxSurfaceBytes && (l.format == vtwire::cc(ten?"x420":"420v") || (l.format == enc::k420f && l.codec == vtwire::cc("avc1"))) &&
     !(l.yOffset & (sampleBytes-1)) && !(l.uvOffset & (sampleBytes-1)) &&
     extent(l.yOffset,l.stride,l.height,uint64_t(l.width)*sampleBytes,l.bytes) &&
     extent(l.uvOffset,l.stride,l.height/2,uint64_t(l.width)*sampleBytes,l.bytes) &&
@@ -655,7 +702,7 @@ inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, b
     s.plane[1].offset >= s.plane[0].offset + uint64_t(height-1)*s.plane[0].stride + rowBytes;
 }
 inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
-  return s.format == format && (format == enc::k420v || format == enc::kX420) &&
+  return s.format == format && (format == enc::k420v || format == enc::k420f || format == enc::kX420) &&
     biPlanarSurface(s,width,height,format == enc::kX420);
 }
 // Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:

@@ -277,7 +277,7 @@ public:
       const uint8_t type = p[0] & 31;
       const bool reference = (p[0] & 0x60) != 0;
       if (type == 7) {
-        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, avc::kWide, true, fullRange)) return {};
+        if (havePicture || incoming.spsBytes || !reference || !avc::sps(p, n, incoming.s, avc::kWide)) return {};
         const auto &s = incoming.s;
         if (bool(s.color & kColorFullRange) != fullRange || s.profile != profileIdc || s.level != levelIdc ||
             s.codedWidth != expected.codedWidth ||

@@ -1916,7 +1916,7 @@ void planarFullRangeInput() {
       } else {
         avc::Sps sps;
         assert(size > 8 && be16(data + 6) <= size - 8);
-        assert(avc::sps(data + 8, be16(data + 6), sps, avc::kWide, true, true) && (sps.color & enc::kColorFullRange));
+        assert(avc::sps(data + 8, be16(data + 6), sps, avc::kWide) && (sps.color & enc::kColorFullRange));
       }
       assert(!h.ack(id));
       paddedSource = nullptr;

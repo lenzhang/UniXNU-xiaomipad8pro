@@ -39,7 +39,8 @@ struct Config {
   uint32_t hfiLevel() const { return av1Mode ? av1.hfiLevel() : vp9Mode ? vp9.hfiLevel() : hevcMode ? hevc.hfiLevel() : avc.hfiLevel(); }
   uint32_t hfiTier() const { return hevcMode ? hevc.hfiTier() : av1Mode ? av1.hfiTier() : 0; }
   uint32_t format() const { return av1Mode ? 0x61763031u : vp9Mode ? 0x76703039u : hevcMode ? 0x68766331u : 0x61766331u; } // av01 / vp09 / hvc1 / avc1
-  uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : 0x34323076u; } // x420 / 420v
+  // x420 / 420f / 420v. Only AVC admits full range: the samples go out as coded, under the label they need.
+  uint32_t pixelFormat() const { return depth == 10 ? 0x78343230u : s.color & avc::kFullRange ? 0x34323066u : 0x34323076u; }
 };
 inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
   if (!wide) return kHevcMaxLevel;
@@ -49,36 +50,48 @@ inline uint32_t hevcMaxLevel(bool wide, bool hevcL61 = false) {
 // never a second constant: the wide envelope's is session::kWideAvcLevel (6.2), the narrow one's session::kAvcLevel (4.2).
 // avcWide and avcHevcAdmission read the same two levels. HEVC's are hevcMaxLevel's.
 inline uint32_t avcMaxLevel(bool wide) { return wide ? session::kWideAvcLevel : session::kAvcLevel; }
-// H.264 Table A-1 for the wide levels: MaxFS (macroblocks a frame) and MaxDpbMbs. 6.0, 6.1 and 6.2 (MaxMBPS
+// H.264 Table A-1: MaxFS (macroblocks a frame) and MaxDpbMbs. 6.0, 6.1 and 6.2 (MaxMBPS
 // 4,177,920 / 8,355,840 / 16,711,680: an 8K picture at 30 / 60 / 120 fps) share MaxFS 139,264 and MaxDpbMbs 696,320.
 inline uint32_t avcMaxFs(uint32_t level) {
-  return level == 50 ? 22080 : level == 51 || level == 52 ? 36864 : level >= 60 && level <= 62 ? 139264 : 0;
+  switch (level) {
+    case 9: case 10: return 99; case 11: case 12: case 13: case 20: return 396; case 21: return 792; case 22: case 30: return 1620;
+    case 31: return 3600; case 32: return 5120; case 40: case 41: return 8192; case 42: return 8704; case 50: return 22080;
+    case 51: case 52: return 36864; case 60: case 61: case 62: return 139264; default: return 0;
+  }
 }
 inline uint32_t avcMaxDpbMbs(uint32_t level) {
-  return level == 50 ? 110400 : level == 51 || level == 52 ? 184320 : level >= 60 && level <= 62 ? 696320 : 0;
+  switch (level) {
+    case 9: case 10: return 396; case 11: return 900; case 12: case 13: case 20: return 2376; case 21: return 4752;
+    case 22: case 30: return 8100; case 31: return 18000; case 32: return 20480; case 40: case 41: return 32768; case 42: return 34816;
+    case 50: return 110400; case 51: case 52: return 184320; case 60: case 61: case 62: return 696320; default: return 0;
+  }
 }
-// The AVC envelope (AVC-4K.md). Narrow: what V8 qualified (1920x1080, coded 1088, level 4.2, four references).
-// Wide: only a stream the narrow envelope does not hold,
-// level 5.0-6.2 with its frame size inside MaxFS, and a DPB the reserved pictures hold whatever the firmware derives it from:
-// the level's MaxDpbFrames (min(MaxDpbMbs / frame, 16)) plus the two pictures the firmware adds (1080p High 4.0: DPB 4, PSC
-// N 6) must fit kWideAvcMaxN, and the stream's own references and max_dec_frame_buffering must fit that DPB.
-inline bool avcNarrow(const avc::Sps &s) {
-  return s.width <= session::kAvcWidth && s.height <= session::kAvcHeight && s.codedWidth <= session::kAvcWidth &&
-    s.codedHeight <= session::kAvcCodedHeight && s.level <= session::kAvcLevel && s.refs <= avc::kNarrow.refs;
-}
+// The AVC envelope (AVC-4K.md). The firmware asks for the stream's DPB plus two pictures (1080p High 4.0: DPB 4, PSC N 6), and
+// the reserved layout holds AvcGeometry::MaxN pictures up to 1920x1088, kWideAvcMaxN above it. A stream whose DPB needs more is
+// declined here, before the session exists; the PSC check (VideoSession.h pscSupported) bounds the firmware's real count again.
+// Narrow: 1920x1080, coded 1088, level 4.2. Wide: any other picture whose frame size is inside its level's MaxFS and whose own
+// references and max_dec_frame_buffering are inside the level's MaxDpbFrames (min(MaxDpbMbs / frame, 16)).
 inline uint32_t avcLevelDpb(const avc::Sps &s) {
   const uint32_t frame = s.macroblocks(), fs = avcMaxFs(s.level);
   if (!frame || !fs || frame > fs) return 0;
   const uint32_t dpb = avcMaxDpbMbs(s.level) / frame;
   return dpb > 16 ? 16 : dpb;
 }
+inline bool avcPicturesFit(const avc::Sps &s) {
+  const unsigned held = session::AvcGeometry::wide(s.codedWidth, s.codedHeight) ? session::kWideAvcMaxN : session::AvcGeometry::MaxN;
+  // More references than were admitted before (four, eight from level 5.0) and no stated DPB: the firmware may take the level's.
+  const uint32_t level = !s.restricted && s.refs > (s.level < 50 ? 4u : 8u) ? avcLevelDpb(s) : 0;
+  return s.refs + 2 <= held && s.maxDpb + 2 <= held && level + 2 <= held;
+}
+inline bool avcNarrow(const avc::Sps &s) {
+  return s.width <= session::kAvcWidth && s.height <= session::kAvcHeight && s.codedWidth <= session::kAvcWidth &&
+    s.codedHeight <= session::kAvcCodedHeight && s.level <= session::kAvcLevel && avcPicturesFit(s);
+}
 inline bool avcWide(const avc::Sps &s) {
   const uint32_t dpb = avcLevelDpb(s);
   return !avcNarrow(s) && s.width <= session::kWideAvcWidth && s.height <= session::kWideAvcHeight &&
     s.codedWidth <= session::kWideAvcWidth && s.codedHeight <= session::kWideAvcCodedHeight &&
-    s.level >= 50 && s.level <= session::kWideAvcLevel && dpb &&
-    s.refs <= dpb && s.maxDpb <= dpb &&
-    s.refs + 2 <= session::kWideAvcMaxN && s.maxDpb + 2 <= session::kWideAvcMaxN;
+    s.level <= session::kWideAvcLevel && dpb && s.refs <= dpb && s.maxDpb <= dpb && avcPicturesFit(s);
 }
 // Keep exact rational rates. A full HEVC clock duration can be a product of
 // two uint32_t values. Normalize before comparing independent VPS/SPS clocks.
@@ -240,11 +253,11 @@ inline bool nativeAdmitted(const Config &c, bool wide = false) {
   if (c.isVp9()) return allowed(vp9Admission(c.vp9,wide,rate));
   return allowed(avcHevcAdmission(c, wide, rate, c.hevcHighLevel));
 }
-inline bool parseAvc(const uint8_t *p, uint32_t n, Config &c, bool wide = false) {
+inline bool parseAvc(const uint8_t *p, uint32_t n, Config &c, bool wide = false, const char **why = nullptr) {
   memset(&c, 0, sizeof(c)); c.depth = 8;
   // The widest AVC syntax (avc::kEightK: 7680x4320, levels to 6.2), so that a stream outside the envelope in force is
   // reported as such; the narrow one is V8's.
-  if (!avc::config(p, n, c.avc, wide ? avc::kEightK : avc::kNarrow)) return false; c.s = c.avc.s; return true;
+  if (!avc::config(p, n, c.avc, wide ? avc::kEightK : avc::kNarrow, why)) return false; c.s = c.avc.s; return true;
 }
 inline bool parseVp9(const uint8_t *p, uint32_t n, Config &c) {
   memset(&c, 0, sizeof(c)); c.vp9Mode = true; c.depth = 8;

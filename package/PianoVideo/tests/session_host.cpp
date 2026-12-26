@@ -331,6 +331,10 @@ static void generalGeometryTests() {
   CHECK(tx.pscSupported());
   tx.psc.returned=0x0a;CHECK(!tx.pscSupported());tx.psc.returned=0x2a;
   tx.psc.n=17;CHECK(!tx.pscSupported());tx.psc.n=16;
+  // High with constraint_set4/5 may come back under its other name, Constrained High (17); no other profile does.
+  tx.psc.returned|=1u<<7;tx.psc.profile=17;CHECK(tx.pscSupported());tx.psc.profile=2;CHECK(!tx.pscSupported());tx.psc.profile=4;tx.psc.returned=0x2a;
+  // An SPS that leaves the 1088 rows uncropped under a 1080 container: more rows than shown, never fewer.
+  tx.psc.crop[1]=0;CHECK(tx.pscSupported());tx.activeHeight=1090;CHECK(!tx.pscSupported());tx.activeHeight=1080;tx.psc.crop[1]=8;
   tx.psc.crop[1]=7;CHECK(!tx.pscSupported());tx.psc.crop[1]=10;CHECK(!tx.pscSupported());
   tx.psc.crop[1]=8;CHECK(tx.adoptPscGeometry());
   tx.psc.resolution=0x07800438;tx.psc.crop[1]=0;

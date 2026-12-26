@@ -123,7 +123,13 @@ void admission() {
     {Stream(1920, 1080, 41, 4, 4), true, true, "accept"},
     {Stream(1920, 1080, 42, 4), true, true, "accept"},
     {Stream(1920, 1080, 51, 4, 4), false, true, "accept"},
-    {Stream(1920, 1080, 41, 5, 5), false, false, "avc-native-envelope"},
+    // More references than level 4.1 allows at 1080p: the reserved pictures hold them (16 up to 1920x1088).
+    {Stream(1920, 1080, 41, 5, 5), true, true, "accept"},
+    {Stream(1920, 1080, 41, 14, 14), true, true, "accept"},
+    {Stream(1920, 1080, 41, 15, 15), false, false, "avc-native-envelope"},
+    // A portrait phone picture: above the 1088 rows of the narrow envelope at an ordinary level.
+    {Stream(1080, 1920, 40, 4, 4), false, true, "accept"},
+    {Stream(1080, 1920, 40, 5, 5), false, false, "avc-native-envelope"},
     // 4K labelled with a 1080p level.
     {Stream(3840, 2160, 42, 4, 4), false, false, "avc-native-envelope"},
     // Beyond the syntax: six references. The 8K picture at a level whose MaxFS cannot hold it; beyond the envelope:
