@@ -517,9 +517,10 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail,bool revive)
     __atomic_fetch_add(&recoverEvents_,1u,__ATOMIC_RELAXED);
     if(cause==A830FaultPageFault)__atomic_fetch_add(&pageFaultRecovers_,1u,__ATOMIC_RELAXED);
     adreno830_status_recovering(A830SRunning,uint32_t((env_.nowNs(env_.context)-begin)/NsPerMs));
-    /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. */
+    /* Context cancellation is a controlled reset. Counting it against the fault budget could lose every live client on exit. A hang
+     * of a client's job is held against its connection, which is barred for repeating it; it says nothing about the GPU. */
     const bool restartAllowed=config_.enabled &&
-        (A830ContextReset(cause) || allowed(begin) || (revive && !strictMode()));
+        (A830ContextReset(cause) || (A830FaultBlamesClient(cause) && !strictMode()) || allowed(begin) || (revive && !strictMode()));
     const uint64_t budgetOpens=config_.enabled && !restartAllowed?budgetOpensAt(begin):0;
     if(!qualification_ && !restartAllowed) {
         /* Final: the Lost gate faults every connection, so every job in flight is lost with it. */

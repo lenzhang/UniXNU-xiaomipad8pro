@@ -66,7 +66,7 @@ static inline const char *A830FaultCauseName(uint8_t cause)
 }
 
 /* Whether a fault is one a client's job can cause, so the hang is charged to the process whose job the CP stood in
- * (native_adreno_recovery_begin, NativeAdrenoClientHangLimit): RBBM HANG_DETECT, CP_HW_ERROR (a protected register or an
+ * (native_adreno_recovery_begin, NativeAdrenoHangLimit): RBBM HANG_DETECT, CP_HW_ERROR (a protected register or an
  * illegal packet in an IB) and the software watchdog. A GMU fault or watchdog bite, an HFI exchange, the fenced WPTR write,
  * a slumber or wake and the S8 self-test are the driver's own (unlike hangClass, which counts the self-test as a hang). */
 static inline bool A830FaultBlamesClient(uint8_t cause)
@@ -113,8 +113,8 @@ struct A830RecoveryOps {
 struct A830RecoveryConfig {
     bool enabled=true;              /* M10: a global loss is recovered first; false = M7-M9 behaviour (loss is final) */
     bool replay=true;               /* the replay ops are used (and adreno830_recovery_set_replay did not turn it off) */
-    uint32_t windowMs=60000;        /* the 3rd report within this window is final */
-    uint8_t maxInWindow=2;          /* recoveries allowed within the window */
+    uint32_t windowMs=60000;        /* the 3rd failure of the driver's own within this window is final */
+    uint8_t maxInWindow=2;          /* such recoveries allowed within the window; client hangs and exits do not count */
     uint32_t watchdogPeriodMs=500;  /* progress check period while work is in flight */
     uint32_t watchdogLimitMs=2000;  /* no progress for this long = hang */
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */

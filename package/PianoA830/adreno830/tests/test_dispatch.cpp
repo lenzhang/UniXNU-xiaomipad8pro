@@ -264,6 +264,7 @@ static void appendWakesNewWinner()
     f.train(f.b,9000);
     f.train(f.a);
     f.submit(f.a);
+    f.b.clock_us=f.a.clock_us; // Equal use, and B has the older turn.
     Dispatch::Request ordinary{&f.a},display{&f.display},oversized{&f.b};
     f.append(ordinary);
     f.append(display);
@@ -363,6 +364,7 @@ static void oversizedFairness()
     }
     const auto loneSmall=f.publish(small[0]); // The older small connection gets its turn once.
     f.append(small[0]);
+    f.a.clock_us=f.b.clock_us; // Equal use, and the oversized one has the older turn.
     f.append(newcomer);
     f.complete(previousFlip,3100);
     // Simulate the longest drain in publication count. Display can keep

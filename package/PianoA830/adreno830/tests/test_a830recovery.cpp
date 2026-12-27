@@ -4,7 +4,7 @@
  * RBBM_INT_0_MASK goes to 0, the snapshot is taken (GX registers only with GX up), the in-flight jobs fail, the GBIF
  * halts GX side -> client -> arbiter -> release, A830Gmu::forceOff runs after the halt, then S4/S5 (no CX timer re-seed
  * and no SMMU restore while CX stayed up), S6 with the memptrs fence at the last submitted seqno, S7 resume only, the
- * fence waiters are woken, the storm-guarded lines re-enabled, the gate opens. The 3rd report within 60 s and a failed
+ * fence waiters are woken, the storm-guarded lines re-enabled, the gate opens. The 3rd driver fault within 60 s and a failed
  * recovery are final. Reports coalesce; the software watchdog fires after 2 s without progress while work is in
  * flight and never without work. A fault during slumber or wake recovers through a full power-up. The design profile
  * throughout; the annibale profile runs the same restart (operations and register writes), and its next slumber releases
@@ -136,17 +136,19 @@ static void testIfpcDuringRecovery()
 static void testRateLimit()
 {
     boot();
-    CHECK(gRecovery.recover(A830FaultHang,1)==kIOReturnSuccess);
+    /* Hangs of clients' jobs are held against their connections and use up nothing. */
+    for(unsigned i=0;i<8;++i)CHECK(gRecovery.recover(i%2?A830FaultHang:A830FaultCpHwError,i)==kIOReturnSuccess);
+    CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnSuccess);
     gEnv.now+=10ull*1000000000;
-    CHECK(gRecovery.recover(A830FaultCpHwError,2)==kIOReturnSuccess);
+    CHECK(gRecovery.recover(A830FaultHfi,2)==kIOReturnSuccess && gRecovery.recover(A830FaultWatchdog,2)==kIOReturnSuccess);
     gEnv.now+=10ull*1000000000;
     gOps.calls.clear();
-    /* 3rd within 60 s: final, no bring-up. */
-    CHECK(gRecovery.recover(A830FaultWatchdog,3)==A830ReturnNotResponding);
+    /* The 3rd of the driver's own within 60 s: final, no bring-up. */
+    CHECK(gRecovery.recover(A830FaultWptrFence,3)==A830ReturnNotResponding);
     CHECK(gRecovery.lost() && gPower.phase()==A830PowerLost && gOps.count("gmuStart")==0 && gOps.gates.back()==A830GateLost);
-    CHECK(gOps.gateCauses.size()>=2 && gOps.gateCauses[gOps.gateCauses.size()-2]==A830FaultWatchdog &&
-          gOps.gateCauses.back()==A830FaultWatchdog);
-    CHECK(gStatus.lost.back()[0]==A830SRunning && gStatus.lost.back()[1]==A830FaultWatchdog && gRecovery.stats().lostCause==A830FaultWatchdog);
+    CHECK(gOps.gateCauses.size()>=2 && gOps.gateCauses[gOps.gateCauses.size()-2]==A830FaultWptrFence &&
+          gOps.gateCauses.back()==A830FaultWptrFence);
+    CHECK(gStatus.lost.back()[0]==A830SRunning && gStatus.lost.back()[1]==A830FaultWptrFence && gRecovery.stats().lostCause==A830FaultWptrFence);
     CHECK(adreno830_recovery_gate()==A830GateLost);
     /* Lost is final: reports and recover() do nothing. */
     gOps.calls.clear();
@@ -156,7 +158,7 @@ static void testRateLimit()
     /* Spaced more than 60 s apart, recoveries go on. */
     boot();
     for(unsigned i=0;i<5;++i) {
-        CHECK(gRecovery.recover(A830FaultHang,i)==kIOReturnSuccess);
+        CHECK(gRecovery.recover(A830FaultGmu,i)==kIOReturnSuccess);
         gEnv.now+=31ull*1000000000;
     }
     CHECK(gRecovery.stats().recoveries==5 && !gRecovery.lost());
@@ -617,7 +619,7 @@ static void testClientExitRevive()
     CHECK(gOps.gates==std::vector<uint8_t>({A830GateRecovering,A830GateOpen}) && gRecovery.stats().revives==0);
 
     boot(config,A830PowerConfig{},ops);
-    CHECK(gRecovery.recover(A830FaultHang,0)==A830ReturnNotResponding && gRecovery.lost());
+    CHECK(gRecovery.recover(A830FaultGmu,0)==A830ReturnNotResponding && gRecovery.lost());
     CHECK(NativeAdrenoOpenRefusal(gRecovery.lost(),0,0)==NativeAdrenoReturnNotResponding);
     CHECK(adreno830_recovery_client_exit()==kIOReturnSuccess && !gRecovery.lost());
     CHECK(gRecovery.stats().revives==1 && gRecovery.stats().recoveries==1 && gOps.count("gmuForceOff")==1);
@@ -657,7 +659,7 @@ int main()
     testDisplayWakeRecovery();
     testProfiles();
     std::printf("PASS: A830 recovery: gate, mask, snapshot, jobs failed, GBIF halt GX/client/arbiter, forceOff, S4-S7 "
-                "without timer re-seed or SMMU while CX stayed up, fence waiters, irq restore; 3rd in 60 s and failed "
+                "without timer re-seed or SMMU while CX stayed up, fence waiters, irq restore; 3rd driver fault in 60 s and failed "
                 "restart failures lose the device; successful client-exit or 60 s restart permits opens again (disabled never retries); "
                 "reports coalesce; 2 s watchdog; slumber/wake faults recover; the same restart in the "
                 "annibale and design profiles, the annibale slumber after it releasing the kept OOB_GPU (%u checks)\n",gChecks);

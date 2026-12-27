@@ -1316,7 +1316,7 @@ int main(int argc,char **argv)
             NativeAdrenoClientRecord *board=NativeAdrenoClientRecordFor(rows,4,"PosterBoard",isLive);
             NativeAdrenoClientRecord *weather=NativeAdrenoClientRecordFor(rows,4,"WeatherPoster",isLive);
             CHECK(aegir==&rows[1] && board==&rows[2] && weather==&rows[3] && !asked);
-            aegir->hangs=NativeAdrenoClientHangLimit;aegir->opens=1;board->opens=1;board->slot=2;live.push_back("PosterBoard");
+            aegir->hangs=2;aegir->opens=1;board->opens=1;board->slot=2;live.push_back("PosterBoard");
             weather->opens=2;weather->refused=4;weather->closes=2;weather->peak_mib=9;weather->last_refusal=7;
             CHECK(NativeAdrenoClientRecordFor(rows,4,"WeatherPoster",isLive)==weather && !asked);
             NativeAdrenoClientRecord *maps=NativeAdrenoClientRecordFor(rows,4,"Maps",isLive);
@@ -1327,8 +1327,7 @@ int main(int argc,char **argv)
             CHECK(NativeAdrenoClientRecordFor(rows,4,"Notes",isLive)==sms && !std::strcmp(sms->name,"Notes"));
             live.push_back("Notes");
             CHECK(!NativeAdrenoClientRecordFor(rows,4,"Calendar",isLive));   /* live or charged: none given up */
-            CHECK(NativeAdrenoClientRecordFor(rows,4,"AegirPoster",isLive)==aegir &&
-                  NativeAdrenoOpenRefusal(false,0,0,aegir->hangs)==NativeAdrenoReturnNotPermitted);
+            CHECK(NativeAdrenoClientRecordFor(rows,4,"AegirPoster",isLive)==aegir && aegir->hangs==2);
             live.clear();rows[0].opens=4;
             CHECK(NativeAdrenoClientRecordFor(rows,4,"Calendar",isLive)==board);   /* opens 1 before Notes' 4, Maps' 5 */
             NativeAdrenoClientRecord one[1]={};   /* names as the 20-byte buffer holds them: 19 characters compared and kept */
@@ -1374,14 +1373,19 @@ int main(int argc,char **argv)
               !NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList,"AegirPoster",20) &&
               !NativeAdrenoListNamesProcess(NativeAdrenoLargeClientList,"WidgetRenderer_Def",20));
 #endif
-        /* A global loss refuses; no per-process cap beyond sheng-gpu-metal-opens (the old eight per boot is gone); a name whose jobs
-         * hung the GPU twice is refused (the shell never passes the render server's hangs). */
+        /* A global loss refuses; no per-process cap beyond sheng-gpu-metal-opens (the old eight per boot is gone). Hangs bar the
+         * connection that caused them, at the third within 60 s of the one before, and never a new one. */
         CHECK(NativeAdrenoOpenRefusal(false,0,1000)==kIOReturnSuccess && NativeAdrenoOpenRefusal(false,40,39)==kIOReturnSuccess);
         CHECK(NativeAdrenoOpenRefusal(false,40,40)==kIOReturnBusy && NativeAdrenoOpenRefusal(true,0,0)==NativeAdrenoReturnNotResponding);
-        CHECK(NativeAdrenoOpenRefusal(false,0,8)==kIOReturnSuccess && NativeAdrenoOpenRefusal(false,0,0,1)==kIOReturnSuccess);
-        CHECK(NativeAdrenoOpenRefusal(false,0,0,NativeAdrenoClientHangLimit)==NativeAdrenoReturnNotPermitted &&
-              NativeAdrenoOpenRefusal(true,0,0,9)==NativeAdrenoReturnNotResponding && NativeAdrenoClientHangLimit==2 &&
-              NativeAdrenoReturnNotPermitted==IOReturn(0xe00002e2u));
+        CHECK(NativeAdrenoOpenRefusal(false,0,8)==kIOReturnSuccess);
+        {
+            NativeAdrenoStatus old,apart,fresh;
+            CHECK(!old.noteHang(1000) && !old.noteHang(1000+NativeAdrenoHangWindowUs-1) && !old.contextLost());
+            CHECK(old.noteHang(1000+2*(NativeAdrenoHangWindowUs-1)) && old.contextLost());
+            old.revive();
+            CHECK(old.contextLost() && !fresh.contextLost());
+            for(uint64_t i=1;i<9;++i)CHECK(!apart.noteHang(i*NativeAdrenoHangWindowUs));
+        }
         CHECK(NativeAdrenoHandoffLast==0x7007 && NativeAdrenoHandoffBase==0x7000 && NativeAdrenoScanoutType==0x5343);
         /* M9: BAND (0x7004) and WAIT_SWAP2 (0x7005) reach the presenter, and the display hold (0x7006, 2026-12-14); the shown surfaces
          * (0x7007, W-220) belong to the same methods, 0x7008 and the export method 0x7100 do not. */
@@ -2417,7 +2421,7 @@ int main(int argc,char **argv)
         "wait), per-connection faults with FAR attribution, 32 slots with 4 GiB (1+3 large+8 small)/16 GiB (1+3 large+28 small)/2 GiB "
         "windows, slot classes (apps leave 3/4 small slots to the listed processes, which may borrow a large one; an app never takes a "
         "large one), per-name rows (an idle row without hangs given up), the "
-        "grant and large-client lists and the open policy with the hang refusal, capacity 256..16384, imports with direction-split "
+        "grant and large-client lists and the open policy and the hang limit, capacity 256..16384, imports with direction-split "
         "maintenance, M9 scanout import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no "
         "Memory lock on owned BO allocation or release), "
         "dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous fallback, poisoned commit, "
