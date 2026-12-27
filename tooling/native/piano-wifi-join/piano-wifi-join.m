@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// piano-wifi-join: hands PianoWifi the network to join, once, from a root-only file (docs/drivers/wifi.md §13.2).
+// piano-wifi-join: gets the owner's network, from a root-only file, joined once per boot (docs/drivers/wifi.md §13.2).
 //
 //   /usr/local/libexec/piano-wifi-join [FILE]      (FILE defaults to /private/var/db/piano-wifi/profile)
 //
-// Run as root at boot by the LaunchDaemon com.unixnu.piano-wifi-join. The file is the owner's and stays on the tablet: it must
+// Run as root at boot by piano-airportd-kick, after airportd's adoption. The file is the owner's and stays on the tablet: it must
 // be a regular file owned by root with no group or other permission bits (like an ssh key), in a directory owned by root with
 // none either; anything else is refused without reading it. Its lines, `key=value`, value to the end of the line:
 //   ssid=NAME            the network's name, 1 to 32 bytes, as it is (no quoting)
@@ -11,8 +11,10 @@
 //   psk=PASSPHRASE       for wpa2-psk: 8 to 63 printable characters, or 64 hex digits
 //   bssid=aa:bb:cc:dd:ee:ff   optional: the access point to prefer
 //   mac=02:..:..:..:..:..     optional: the station's own address (locally administered)
-// After airportd adopts the interface, daily boots provision the native saved network.
-// CoreWLAN owns any fallback association, which must publish a new SET20.
+// The network is made one of macOS's saved ones, which airportd joins by itself. If it does not, CoreWLAN is asked for the
+// association. BootJoin.h decides what comes when: a service that is late is waited for, not given up on.
+// Every call that may block (CoreWLAN, CoreLocation, the keychain) runs in a child of its own with an alarm, so none of them can
+// hold the join up, and an answer that comes after its child has ended reaches nobody.
 #import <Foundation/Foundation.h>
 #import <CoreWLAN/CoreWLAN.h>
 #import <IOKit/IOKitLib.h>
@@ -55,14 +57,6 @@ static int finish(int status, const char *stage)
   return status;
 }
 
-static void alarm_expired(int signo)
-{
-  static const char line[] = "PianoWifiBootJoinTimelineV1: exit signal=SIGALRM\n";
-  (void)write(STDERR_FILENO, line, sizeof line - 1);
-  // SA_RESETHAND restores the default disposition. Preserve the signal observed by launchd.
-  (void)kill(getpid(), signo);
-}
-
 static void wipe(void *p, size_t n)
 {
   volatile unsigned char *at = (volatile unsigned char *)p;
@@ -96,10 +90,8 @@ static int safe_open(const char *path)
   return fd;
 }
 
-enum {
-  BootJoinDeadline = 480, NativeJoinGraceSeconds = 35, ProvisionDeadline = 25,
-  LocationStableSeconds = 10, LocationQuerySeconds = 8
-};
+// How long one child may take. An expired one is started again; the join itself has no deadline.
+enum { ProvisionDeadline = 25, QueryDeadline = 8, AttemptDeadline = 120 };
 static const char kick_receipt[] = "/var/run/piano-airportd-kick";
 extern char **environ;
 
@@ -156,7 +148,6 @@ extern OSStatus SecTrustedApplicationCreateApplicationGroup(
 - (NSDictionary *)dictionaryRepresentation;
 @end
 
-enum saved_profile { SavedReady = 0, SavedUnavailable = 1, SavedPreserved = 2 };
 enum known_profile { KnownUnavailable, KnownAbsent, KnownMatches, KnownPreserve };
 
 static enum known_profile known_profile_state(NSDictionary *records, NSData *ssid, uint64_t mask, BOOL exact)
@@ -289,66 +280,73 @@ static enum saved_profile provision(const struct piano_wifi_profile *p)
   return SavedUnavailable;
 }
 
+// The parent sends a validated regular file via stdin; read directly so
+// stdio does not keep an extra copy of the secret.
+static const char *read_profile(int fd, struct piano_wifi_profile *p)
+{
+  uint8_t bytes[4097];
+  size_t length = 0;
+  ssize_t n;
+  do {
+    n = read(fd, bytes + length, sizeof bytes - length);
+    if (n > 0) length += (size_t)n;
+  } while (length < sizeof bytes && (n > 0 || (n < 0 && errno == EINTR)));
+  const char *problem = !length ? "it is empty" : length == sizeof bytes ? "it is too long" : n < 0 ? "it cannot be read" :
+                        piano_wifi_profile_parse(bytes, (uint32_t)length, p);
+  wipe(bytes, sizeof bytes);
+  return problem;
+}
+
 static int provision_from_stdin(void)
 {
   char boot[64];
   if (native_boot() != 1 || !boot_uuid(boot, sizeof boot) || !kick_completed(kick_receipt, boot))
     return SavedUnavailable;
   alarm(ProvisionDeadline);
-  // The parent sends a validated regular file via stdin; read directly so
-  // stdio does not keep an extra copy of the secret.
-  uint8_t bytes[4097];
-  size_t length = 0;
-  ssize_t n;
-  do {
-    n = read(STDIN_FILENO, bytes + length, sizeof bytes - length);
-    if (n > 0) length += (size_t)n;
-  } while (length < sizeof bytes && (n > 0 || (n < 0 && errno == EINTR)));
   struct piano_wifi_profile p = {};
-  const char *problem = !length || length == sizeof bytes || n < 0 ? "read" :
-                        piano_wifi_profile_parse(bytes, (uint32_t)length, &p);
-  wipe(bytes, sizeof bytes);
   int result = SavedUnavailable;
-  if (!problem) {
+  if (!read_profile(STDIN_FILENO, &p)) {
     @autoreleasepool { result = provision(&p); }
   }
   piano_wifi_profile_wipe(&p);
   return result;
 }
 
-static enum saved_profile provision_from_file(char *executable, int fd)
+// Runs this program again for one call and returns its exit status, or -1 if it was ended by a signal (its alarm, or because
+// `obsolete` found that nobody needs the answer any more).
+static int run_child(char *const args[], int fd, int (*obsolete)(void *), void *context)
 {
   posix_spawn_file_actions_t actions;
-  if (lseek(fd, 0, SEEK_SET) < 0 || posix_spawn_file_actions_init(&actions)) return SavedUnavailable;
-  char *args[] = { executable, "--provision-stdin", NULL };
+  if (posix_spawn_file_actions_init(&actions)) return -1;
   pid_t pid;
-  int error = posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO);
-  if (!error) error = posix_spawn(&pid, executable, &actions, NULL, args, environ);
+  int error = fd < 0 ? 0 : posix_spawn_file_actions_adddup2(&actions, fd, STDIN_FILENO);
+  if (!error) error = posix_spawn(&pid, args[0], &actions, NULL, args, environ);
   posix_spawn_file_actions_destroy(&actions);
-  if (error) return SavedUnavailable;
+  if (error) return -1;
   int status;
-  pid_t waited;
-  do {
-    waited = waitpid(pid, &status, 0);
-  } while (waited < 0 && errno == EINTR);
-  if (waited != pid || !WIFEXITED(status)) return SavedUnavailable;
-  const int result = WEXITSTATUS(status);
-  return result == SavedReady ? SavedReady : result == SavedPreserved ? SavedPreserved : SavedUnavailable;
+  for (;;) {
+    const pid_t waited = waitpid(pid, &status, obsolete ? WNOHANG : 0);
+    if (waited == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (waited < 0 && errno != EINTR) return -1;
+    if (waited) continue;
+    if (obsolete(context)) {
+      kill(pid, SIGKILL);
+      obsolete = NULL;
+    } else {
+      usleep(250000);
+    }
+  }
 }
 
-static uint64_t monotonic_seconds(void)
+// Does not run on while the tablet sleeps: airportd could not have joined in that time either.
+static uint64_t awake_seconds(void)
 {
-  return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / NSEC_PER_SEC;
+  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / NSEC_PER_SEC;
 }
 
 // airportd answers a non-entitled client's GET SSID only through a synchronous CoreLocation proxy. After boot locationd can die
 // and respawn every ~3 s (EXC_ARM_PAC_FAIL, LOCATIOND-SSID.md), and that call then blocks for a random time. Before the first
-// CoreWLAN call: one live locationd PID for LocationStableSeconds, and a CoreLocation query that returns in a child of its own.
-struct location_readiness {
-  pid_t pid;
-  uint64_t since;
-};
-
+// scan: one live locationd PID for LocationStableSeconds, and a CoreLocation query that returns.
 static pid_t location_service_pid(void)
 {
   const int estimated = proc_listallpids(NULL, 0);
@@ -371,292 +369,316 @@ static pid_t location_service_pid(void)
   return result;
 }
 
-static int location_query_result(char *executable)
+// Asks for the global switch only and never prompts. Without it macOS hides the names in a scan, which is the owner's choice:
+// the saved network is still airportd's to join.
+static int location_consent(void)
 {
-  // Isolate the synchronous CoreLocation call from our CoreWLAN client.
-  // The child sets its own alarm and checks only the global switch.
-  char *args[] = { executable, "--location-query", NULL };
-  pid_t pid;
-  if (posix_spawn(&pid, executable, NULL, NULL, args, environ)) return 0;
-  int status;
-  pid_t waited;
-  do {
-    waited = waitpid(pid, &status, 0);
-  } while (waited < 0 && errno == EINTR);
-  return waited == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  alarm(QueryDeadline);
+  @autoreleasepool {
+    return [CLLocationManager locationServicesEnabled] ? ConsentGiven : ConsentWithheld;
+  }
 }
 
-static int location_ready(struct location_readiness *state, char *executable, unsigned attempt)
+// USB networking can own en0. Resolve only the interface whose filter PianoWifi80211 registered. The number stands for that
+// controller and that interface: a controller that restarts, or answers on another name, gives another one.
+static NSString *answering_interface(uint64_t *instance, uint64_t *airportd)
 {
-  const uint64_t now = monotonic_seconds();
-  const pid_t pid = location_service_pid();
-  if (pid != state->pid) {
-    state->pid = pid;
-    state->since = now;
-  }
-  if (!pid || now - state->since < LocationStableSeconds) {
-    timeline("location attempt=%u stable=0 present=%d", attempt, pid != 0);
-    return 0;
-  }
-  const int returned = location_query_result(executable);
-  const int same_pid = pid == location_service_pid();
-  timeline("location attempt=%u stable=1 query_returned=%d same_pid=%d", attempt, returned, same_pid);
-  if (returned && same_pid) return 1;
-  state->pid = 0;
-  return 0;
-}
-
-struct apple_join {
-  const struct piano_wifi_profile *profile;
-  uint64_t kick_time;
-  char *executable;
-  struct location_readiness location;
-  int location_passed;
-  CWInterface *interface;
-  CWNetwork *network;
-  unsigned readiness_attempt;
-};
-// USB networking can own en0. Resolve only the interface whose filter
-// PianoWifi80211 registered, including after a controller restart.
-static CWInterface *pianoInterface(void)
-{
+  *instance = 0;
+  if (airportd) *airportd = 0;
   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoWifi80211"));
   if (!service) return nil;
   id value = CFBridgingRelease(IORegistryEntryCreateCFProperty(
       service, CFSTR("piano-wifi-apple80211-answering"), kCFAllocatorDefault, 0));
+  id adopted = airportd ? CFBridgingRelease(IORegistryEntryCreateCFProperty(
+      service, CFSTR("piano-wifi-airportd-adopted"), kCFAllocatorDefault, 0)) : nil;
+  uint64_t entry = 0;
+  const kern_return_t known = IORegistryEntryGetRegistryEntryID(service, &entry);
   IOObjectRelease(service);
-  if (![value isKindOfClass:[NSString class]]) return nil;
+  if (known != KERN_SUCCESS || ![value isKindOfClass:[NSString class]]) return nil;
   NSString *name = value;
   if (![name hasPrefix:@"en"] || name.length < 3) return nil;
+  uint64_t unit = 0;
   for (NSUInteger i = 2; i < name.length; ++i) {
     unichar c = [name characterAtIndex:i];
     if (c < '0' || c > '9') return nil;
+    unit = unit * 10 + (c - '0');
   }
-  return [[CWWiFiClient sharedWiFiClient] interfaceWithName:name];
+  *instance = entry << 16 | (unit & 0xffff);
+  if ([adopted isKindOfClass:[NSNumber class]]) *airportd = [adopted unsignedLongLongValue];
+  return name;
 }
 
-// Raw SET20 acceptance, also used before and after the CoreWLAN call.
-static uint32_t receipt(void *unused)
+// nil if the interface is not the one the caller means.
+static CWInterface *wifi_interface(uint64_t instance)
 {
-  (void)unused;
-  char line[256] = {}; size_t n = sizeof line;
-  if (sysctlbyname(PIANO_WIFI_PROFILE_SYSCTL, line, &n, NULL, 0)) {
-    timeline("SET20 poll result=read-error errno=%d", errno);
-    return 0;
-  }
+  uint64_t now;
+  NSString *name = answering_interface(&now, NULL);
+  return name && now == instance ? [[CWWiFiClient sharedWiFiClient] interfaceWithName:name] : nil;
+}
+
+static int power_on(uint64_t instance)
+{
+  return wifi_interface(instance).powerOn;
+}
+
+// The newest accepted SET20. An unreadable one is an errno, ENOENT before the driver has registered.
+static int accepted_join(uint32_t *generation)
+{
+  char line[256] = {};
+  size_t n = sizeof line;
+  *generation = 0;
+  if (sysctlbyname(PIANO_WIFI_PROFILE_SYSCTL, line, &n, NULL, 0)) return errno;
   static const char prefix[] = "set (generation ";
   const char *digits = line + sizeof prefix - 1;
   if (!n || n > sizeof line || memchr(line, 0, n) != line + n - 1 ||
-      strncmp(line, prefix, sizeof prefix - 1) || *digits < '0' || *digits > '9') {
-    timeline("SET20 poll result=no-apple-generation");
-    return 0;
-  }
+      strncmp(line, prefix, sizeof prefix - 1) || *digits < '0' || *digits > '9') return 0;
   char *end;
   errno = 0;
-  unsigned long value = strtoul(digits, &end, 10);
+  const unsigned long value = strtoul(digits, &end, 10);
   const char *source = strstr(end, " source apple-set20");
-  unsigned generation = !errno && value <= UINT32_MAX && !strncmp(end, "): ", 3) && source &&
-                        !strcmp(source, " source apple-set20") ? (unsigned)value : 0;
-  timeline("SET20 poll generation=%u", generation);
-  return generation;
+  if (!errno && value <= UINT32_MAX && !strncmp(end, "): ", 3) && source && !strcmp(source, " source apple-set20"))
+    *generation = (uint32_t)value;
+  return 0;
 }
 
-static int native_join_seen(CWInterface *interface)
+// The accepted SET20 that is pending or joined now, 0 without one, -1 unreadable. A kernel without that receipt reports only the
+// accepted one, which then counts as current unless it is the helper's own.
+static int64_t current_join(uint32_t accepted, uint32_t own)
 {
   uint64_t generation = 0;
   size_t size = sizeof generation;
-  if (sysctlbyname(PIANO_WIFI_CURRENT_JOIN_SYSCTL, &generation, &size, NULL, 0) == 0) {
-    if (size != sizeof generation || generation > UINT32_MAX) {
-      timeline("fallback skipped=invalid-current-join");
-      return 1;
-    }
-    timeline("SET20 current generation=%u", (unsigned)generation);
-    if (!generation) return 0;
-  } else if (errno == ENOENT) {
-    // The opt-in OID is absent on the default path and on older kernels.
-    if (!receipt(NULL) && !interface.ssidData.length) return 0;
-  } else {
-    timeline("fallback skipped=current-join-read-error errno=%d", errno);
-    return 1;
-  }
-  timeline("fallback skipped=association-present-or-requested");
-  return 1;
+  if (sysctlbyname(PIANO_WIFI_CURRENT_JOIN_SYSCTL, &generation, &size, NULL, 0) == 0)
+    return size == sizeof generation && generation <= UINT32_MAX ? (int64_t)generation : -1;
+  if (errno != ENOENT) return -1;
+  return accepted == own ? 0 : (int64_t)accepted;
 }
 
-static int ready(void *context)
+// Whether the association may still be asked for: the same interface, powered, and no request since `seen`.
+static int attempt_problem(CWInterface *interface, uint64_t instance, uint32_t seen)
 {
-  struct apple_join *a = context;
-  const unsigned attempt = ++a->readiness_attempt;
-  const uint64_t since_kick = monotonic_seconds() - a->kick_time;
-  if (since_kick < NativeJoinGraceSeconds) return 0;
-  // airportd's own auto-join (DRIVER_AVAILABLE, scan TIMESTAMP, ASSOCIATE outcome) usually joins first: the kernel receipt needs no
-  // CoreWLAN or CoreLocation call, so it is read before the CoreLocation gate, whose query can stay unanswered for minutes.
-  if (native_join_seen(nil)) return -1;
-  if (!a->location_passed) {
-    if (!location_ready(&a->location, a->executable, attempt)) return 0;
-    a->location_passed = 1;
-  }
-  timeline("interface attempt=%u begin", attempt);
-  a->interface = pianoInterface();
-  timeline("interface attempt=%u present=%d", attempt, a->interface != nil);
-  if (!a->interface) return 0;
-  timeline("power attempt=%u begin", attempt);
-  const BOOL powered = a->interface.powerOn;
-  timeline("power attempt=%u on=%d", attempt, powered);
-  if (!powered) {
-    timeline("fallback skipped=powered-off");
-    return -1;
-  }
-  if (native_join_seen(a->interface)) return -1;
-  NSData *name = [NSData dataWithBytes:a->profile->ssid length:a->profile->ssid_len];
-  NSError *error = nil;
-  timeline("scan attempt=%u begin", attempt);
-  NSSet<CWNetwork *> *found = [a->interface scanForNetworksWithSSID:name error:&error];
-  const NSUInteger count = error ? 0 : found.count;
-  timeline("scan attempt=%u has_error=%d code=%ld candidates=%lu", attempt, error != nil,
-           (long)error.code, (unsigned long)count);
-  if (error || !count) return 0;
-  for (CWNetwork *network in found) {
-    if (![network.ssidData isEqualToData:name]) continue;
-    if (a->profile->flags & PianoWifiProfileBssid) {
-      char bssid[18]; const uint8_t *b = a->profile->bssid;
-      snprintf(bssid, sizeof bssid, "%02x:%02x:%02x:%02x:%02x:%02x", b[0],b[1],b[2],b[3],b[4],b[5]);
-      if ([network.bssid caseInsensitiveCompare:[NSString stringWithUTF8String:bssid]] != NSOrderedSame) continue;
-    }
-    a->network = network;
-    timeline("scan attempt=%u match=1", attempt);
-    return 1;
-  }
-  timeline("scan attempt=%u match=0", attempt);
+  uint64_t now;
+  uint32_t accepted;
+  if (!answering_interface(&now, NULL) || now != instance) return AttemptStale;
+  if (!interface.powerOn) return AttemptPowerOff;
+  if (accepted_join(&accepted) || (accepted && accepted != seen) || current_join(accepted, seen)) return AttemptStale;
+  size_t size = 0;
+  if (sysctlbyname(PIANO_WIFI_CURRENT_JOIN_SYSCTL, NULL, &size, NULL, 0) && errno == ENOENT && interface.ssidData.length)
+    return AttemptNative;
   return 0;
 }
-static int associate(void *context)
+
+static int association_result(NSError *error)
 {
-  struct apple_join *a = context;
-  if (!a->interface.powerOn || native_join_seen(a->interface)) return -1;
-  const struct piano_wifi_profile *p = a->profile;
-  NSString *password = p->psk_len ? [[NSString alloc] initWithBytes:p->psk length:p->psk_len encoding:NSUTF8StringEncoding] : nil;
-  NSError *error = nil;
-  puts("piano-wifi-join: Apple boot join invoked (credentials not logged)"); fflush(stdout);
-  timeline("associate begin");
-  const BOOL ok = [a->interface associateToNetwork:a->network password:password error:&error];
-  timeline("associate returned ok=%d has_error=%d code=%ld", ok, error != nil, (long)error.code);
-  // Do not print NSError descriptions: Apple may include network identifiers.
-  if (!ok) fprintf(stderr, "piano-wifi-join: Apple association failed (code %ld)\n", (long)error.code);
-  return ok;
+  if ([error.domain isEqualToString:CWErrorDomain]) {
+    switch (error.code) {
+      case kCWInvalidPMKErr: case kCWChallengeFailureErr: case kCWOperationNotPermittedErr: return AttemptRefused;
+      case kCWTimeoutErr: case kCWSupplicantTimeoutErr: case kCWAPFullErr: return AttemptTimeout;
+    }
+  }
+  return AttemptFailed;
 }
-static void pause_join(void *unused) { (void)unused; sleep(2); }
+
+static int attempt(const struct piano_wifi_profile *p, uint64_t instance, uint32_t seen)
+{
+  CWInterface *interface = wifi_interface(instance);
+  if (!interface) return AttemptStale;
+  int problem = attempt_problem(interface, instance, seen);
+  if (problem) return problem;
+  NSData *name = [NSData dataWithBytes:p->ssid length:p->ssid_len];
+  NSError *error = nil;
+  NSSet<CWNetwork *> *found = [interface scanForNetworksWithSSID:name error:&error];
+  timeline("scan has_error=%d code=%ld candidates=%lu", error != nil, (long)error.code, (unsigned long)found.count);
+  CWNetwork *match = nil;
+  NSUInteger nameless = 0;
+  for (CWNetwork *network in found) {
+    if (!network.ssidData) ++nameless;
+    if (![network.ssidData isEqualToData:name]) continue;
+    if (p->flags & PianoWifiProfileBssid) {
+      char bssid[18]; const uint8_t *b = p->bssid;
+      snprintf(bssid, sizeof bssid, "%02x:%02x:%02x:%02x:%02x:%02x", b[0],b[1],b[2],b[3],b[4],b[5]);
+      if (!network.bssid ||
+          [network.bssid caseInsensitiveCompare:[NSString stringWithUTF8String:bssid]] != NSOrderedSame) continue;
+    }
+    match = network;
+    break;
+  }
+  if (!match) return nameless && nameless == found.count ? AttemptNameless : AttemptAbsent;
+  // The scan takes seconds. What happened meanwhile wins, and so does the end of the parent.
+  if ((problem = attempt_problem(interface, instance, seen))) return problem;
+  if (getppid() == 1) return AttemptStale;
+  NSString *password = p->psk_len ? [[NSString alloc] initWithBytes:p->psk length:p->psk_len encoding:NSUTF8StringEncoding] : nil;
+  timeline("associate begin");
+  error = nil;
+  const BOOL ok = [interface associateToNetwork:match password:password error:&error];
+  // Do not print NSError descriptions: Apple may include network identifiers.
+  timeline("associate returned ok=%d has_error=%d code=%ld", ok, error != nil, (long)error.code);
+  return ok ? AttemptJoined : association_result(error);
+}
+
+static int attempt_from_stdin(uint64_t instance, uint32_t seen)
+{
+  alarm(AttemptDeadline);
+  struct piano_wifi_profile p = {};
+  int result = AttemptStale;
+  if (!read_profile(STDIN_FILENO, &p)) {
+    @autoreleasepool { result = attempt(&p, instance, seen); }
+  }
+  piano_wifi_profile_wipe(&p);
+  return result;
+}
+
+struct boot_join {
+  char *executable;
+  const char *path;
+  struct piano_wifi_profile_stamp stamp;
+  int approved;
+  uint64_t edition, waiting_since;
+  const char *waiting;
+  uint64_t instance;           // of the attempt that runs
+  uint32_t seen;
+};
+
+// The owner's file is the consent to this join, so it is looked at before every step: one that is replaced is used from then on,
+// one that is taken away ends the join.
+static int approval(struct boot_join *b)
+{
+  const int fd = safe_open(b->path);
+  if (fd < 0) return fd == -2 ? 0 : -1;
+  struct stat st;
+  if (fstat(fd, &st)) {
+    close(fd);
+    return -1;
+  }
+  const struct piano_wifi_profile_stamp stamp = {
+    (uint64_t)st.st_ino, (uint64_t)st.st_size, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec,
+    st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec
+  };
+  if (!b->edition || !piano_wifi_profile_stamp_same(&stamp, &b->stamp)) {
+    struct piano_wifi_profile p = {};
+    const char *problem = read_profile(fd, &p);
+    piano_wifi_profile_wipe(&p);
+    b->stamp = stamp;
+    ++b->edition;
+    b->approved = problem ? -1 : 1;
+    timeline("profile edition=%llu %s", (unsigned long long)b->edition, problem ? "refused" : "ok");
+    if (problem) fprintf(stderr, "piano-wifi-join: the profile is not usable: %s; nothing handed over\n", problem);
+  }
+  close(fd);
+  return b->approved;
+}
+
+static void look(void *context, const struct piano_join *j, struct piano_join_view *v)
+{
+  struct boot_join *b = context;
+  *v = (struct piano_join_view){ .now = awake_seconds(), .approved = approval(b), .native = native_boot() };
+  v->edition = b->edition;
+  @autoreleasepool { (void)answering_interface(&v->instance, &v->airportd); }
+  const int error = accepted_join(&v->accepted);
+  if (error == ENOENT) v->native = -1;
+  v->current = error ? -1 : current_join(v->accepted, j->own);
+  v->location = location_service_pid();
+}
+
+static int powered(void *context)
+{
+  struct boot_join *b = context;
+  char instance[24];
+  uint64_t now;
+  @autoreleasepool { (void)answering_interface(&now, NULL); }
+  snprintf(instance, sizeof instance, "%llu", (unsigned long long)now);
+  const int status = run_child((char *[]){ b->executable, "--power-query", instance, NULL }, -1, NULL, NULL);
+  timeline("power %s", status == 0 ? "on" : status == 1 ? "off" : "unanswered");
+  return status == 0;
+}
+
+static enum saved_profile provision_from_file(void *context)
+{
+  struct boot_join *b = context;
+  const int fd = safe_open(b->path);
+  if (fd < 0) return SavedUnavailable;
+  const int status = run_child((char *[]){ b->executable, "--provision-stdin", NULL }, fd, NULL, NULL);
+  close(fd);
+  timeline("native provisioning=%s", status == SavedReady ? "verified" : status == SavedPreserved ? "preserved" : "unavailable");
+  return status == SavedReady ? SavedReady : status == SavedPreserved ? SavedPreserved : SavedUnavailable;
+}
+
+static enum piano_join_consent locate(void *context)
+{
+  struct boot_join *b = context;
+  const int status = run_child((char *[]){ b->executable, "--location-query", NULL }, -1, NULL, NULL);
+  timeline("location consent=%s", status == ConsentGiven ? "given" : status == ConsentWithheld ? "withheld" : "unanswered");
+  return status == ConsentGiven ? ConsentGiven : status == ConsentWithheld ? ConsentWithheld : ConsentUnanswered;
+}
+
+// While CoreWLAN works: another interface, or a request after the attempt's own, makes the answer worthless.
+static int attempt_obsolete(void *context)
+{
+  const struct boot_join *b = context;
+  uint64_t instance;
+  uint32_t accepted;
+  @autoreleasepool { (void)answering_interface(&instance, NULL); }
+  return instance != b->instance || (!accepted_join(&accepted) && accepted && accepted - b->seen > 1);
+}
+
+static int associate(void *context, const struct piano_join *j)
+{
+  struct boot_join *b = context;
+  char instance[24], seen[16];
+  snprintf(instance, sizeof instance, "%llu", (unsigned long long)j->instance);
+  snprintf(seen, sizeof seen, "%u", j->seen);
+  const int fd = safe_open(b->path);
+  if (fd < 0) return AttemptStale;
+  b->instance = j->instance;
+  b->seen = j->seen;
+  const int status = run_child((char *[]){ b->executable, "--associate-stdin", instance, seen, NULL }, fd, attempt_obsolete, b);
+  close(fd);
+  static const char *const names[] = { "joined", "failed", "not-in-range", "name-withheld", "powered-off", "interface-changed",
+                                       "association-present", "refused", "timeout" };
+  timeline("attempt result=%s", status < 0 ? "ended" : status < (int)(sizeof names / sizeof *names) ? names[status] : "failed");
+  return status < 0 ? AttemptTimeout : status;
+}
+
+// Looks every 2 s, and every 10 s once the same wait has gone on for 10 minutes.
+static void pause_join(void *context, const struct piano_join *j)
+{
+  struct boot_join *b = context;
+  const uint64_t now = awake_seconds();
+  if (!b->waiting || strcmp(b->waiting, j->waiting)) {
+    b->waiting = j->waiting;
+    b->waiting_since = now;
+    timeline("waiting for=%s", j->waiting);
+  }
+  sleep(now - b->waiting_since < 600 ? 2 : 10);
+}
 
 int main(int argc, char **argv)
 {
-  const char *path = argc > 1 ? argv[1] : PIANO_WIFI_PROFILE_PATH;
   if (geteuid() != 0) {
     fprintf(stderr, "piano-wifi-join: run as root\n");
     return finish(1, "root");
   }
-  if (argc == 2 && !strcmp(argv[1], "--provision-stdin"))
-    return provision_from_stdin();
-  if (argc == 2 && !strcmp(argv[1], "--location-query")) {
-    alarm(LocationQuerySeconds);
-    @autoreleasepool {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      (void)[CLLocationManager locationServicesEnabled];
-#pragma clang diagnostic pop
-    }
-    return 0;
+  if (argc == 2 && !strcmp(argv[1], "--provision-stdin")) return provision_from_stdin();
+  if (argc == 2 && !strcmp(argv[1], "--location-query")) return location_consent();
+  if (argc == 3 && !strcmp(argv[1], "--power-query")) {
+    alarm(QueryDeadline);
+    @autoreleasepool { return power_on(strtoull(argv[2], NULL, 10)) ? 0 : 1; }
   }
+  if (argc == 4 && !strcmp(argv[1], "--associate-stdin"))
+    return attempt_from_stdin(strtoull(argv[2], NULL, 10), (uint32_t)strtoul(argv[3], NULL, 10));
   timeline("start");
-  // No PianoWifi in this boot (or not at a level that joins): nothing to do. launchd may start this before the kext has
-  // registered its sysctl, so it is looked for during 30 s before that conclusion.
-  size_t probe = 0;
-  for (int attempt = 1; ; ++attempt) {
-    const int result = sysctlbyname(PIANO_WIFI_PROFILE_SYSCTL, NULL, &probe, NULL, 0);
-    timeline("OID attempt=%d result=%d errno=%d", attempt, result, result ? errno : 0);
-    if (!result) break;
-    if (attempt == 30) return finish(0, "OID");
-    sleep(1);
-  }
-  const int fd = safe_open(path);
-  timeline("profile open=%s", fd == -2 ? "missing" : fd < 0 ? "refused" : "ok");
-  if (fd == -2) return finish(0, "profile-missing");
-  if (fd < 0) return finish(1, "profile-open");
+  struct boot_join b = { .executable = argv[0], .path = argc > 1 ? argv[1] : PIANO_WIFI_PROFILE_PATH };
   char boot[64];
-  if (!boot_uuid(boot, sizeof boot) || !kick_completed(kick_receipt, boot)) {
-    close(fd);
-    return finish(1, "airportd-kick-missing");
+  if (!boot_uuid(boot, sizeof boot) || !kick_completed(kick_receipt, boot)) return finish(1, "airportd-kick-missing");
+  const struct piano_join_transport transport = { &b, look, powered, provision_from_file, locate, associate, pause_join };
+  struct piano_join join = {};
+  switch (piano_boot_join(&join, &transport)) {
+    case JoinComplete:
+      puts("PianoWifiBootAppleJoinV1: fresh SET20/profile receipt; one boot request complete");
+      return finish(0, "complete");
+    case JoinNative: return finish(0, "association-present-or-requested");
+    case JoinPreserved: return finish(0, "owner-settings-preserved");
+    case JoinWithdrawn: return finish(0, "profile-missing");
+    case JoinDiagnostic: return finish(1, "boot-mode");
+    default: return finish(1, b.approved == 1 ? "association-refused" : "profile-refused");
   }
-  const uint64_t kick_time = monotonic_seconds();
-  timeline("airportd adoption=confirmed");
-  const int native = native_boot();
-  if (native != 1) {
-    close(fd);
-    return finish(1, "boot-mode");
-  }
-  static char text[4097];
-  const ssize_t got = pread(fd, text, sizeof text, 0);
-  timeline("profile read=%s errno=%d", got > 0 ? "ok" : got == 0 ? "empty" : "error", got < 0 ? errno : 0);
-  if (got <= 0 || got == sizeof text) {
-    close(fd);
-    wipe(text, sizeof text);
-    return finish(1, "profile-read");
-  }
-  // The shared parser (WifiProfile.h): the kext's and this helper's rules are one, the supplicant's the same (a last line
-  // without its newline is a file still being written: refused, review of 2026-11-14 R1/R2).
-  struct piano_wifi_profile p;
-  const char *problem = piano_wifi_profile_parse((const uint8_t *)text, (uint32_t)got, &p);
-  timeline("profile parse=%s", problem ? "refused" : "ok");
-  wipe(text, sizeof text);
-  if (problem) {
-    close(fd);
-    fprintf(stderr, "piano-wifi-join: the profile is not usable: %s; nothing handed over\n", problem);
-    piano_wifi_profile_wipe(&p);
-    return finish(1, "profile-parse");
-  }
-  // Bound both readiness and synchronous CoreWLAN/XPC calls. No retry after an
-  // association (including an API failure or missing receipt).
-  struct sigaction action = {};
-  action.sa_handler = alarm_expired;
-  action.sa_flags = SA_RESETHAND;
-  sigemptyset(&action.sa_mask);
-  const int handler = sigaction(SIGALRM, &action, NULL);
-  alarm(BootJoinDeadline);
-  timeline("readiness deadline_seconds=%u alarm_logging=%d", BootJoinDeadline, handler == 0);
-  int rc;
-  @autoreleasepool {
-    enum saved_profile saved = SavedPreserved;
-    CWInterface *interface = pianoInterface();
-    if (interface && !interface.powerOn) {
-      timeline("fallback skipped=powered-off");
-    } else {
-      saved = provision_from_file(argv[0], fd);
-      if (saved == SavedUnavailable) {
-        timeline("native provisioning=retry");
-        // Give the System keychain time to initialize on the first boot.
-        while (monotonic_seconds() - kick_time < 20) sleep(1);
-        if (interface && !interface.powerOn) saved = SavedPreserved;
-        else
-        saved = provision_from_file(argv[0], fd);
-      }
-      timeline("native provisioning=%s", saved == SavedReady ? "verified" :
-               saved == SavedPreserved ? "preserved" : "unavailable");
-    }
-    close(fd);
-    if (saved == SavedPreserved) {
-      rc = PianoBootJoinSkipped;
-    } else {
-      struct apple_join a = { .profile = &p, .kick_time = kick_time, .executable = argv[0] };
-      struct piano_boot_join_transport transport = { &a, ready, receipt, associate, pause_join };
-      rc = piano_boot_join(&transport, BootJoinDeadline / 2);
-    }
-  }
-  piano_wifi_profile_wipe(&p);
-  if (rc == PianoBootJoinSkipped) return finish(0, "fallback-skipped");
-  if (rc) {
-    fprintf(stderr, "piano-wifi-join: boot transaction failed stage %d; no retry\n", rc);
-    static const char *const stage[] = { "complete", "readiness", "associate", "SET20" };
-    return finish(1, stage[rc]);
-  }
-  puts("PianoWifiBootAppleJoinV1: fresh SET20/profile receipt; one boot request complete");
-  return finish(0, "complete");
 }
