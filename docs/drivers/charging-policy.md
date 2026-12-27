@@ -194,7 +194,7 @@ USB 5 V session without PD as well (`plan_fv`, §21 and §29); a PD source at 5 
   raising it cancels an idle sleep in progress (`evaluateAssertions` → `cancelIdlePowerDown`). The display still sleeps.
 - **With s2idle** (k27 0062, `piano-sleep=1`, [power.md](../power.md) §3): while held, idle sleep never starts, so the cycle sees
   the limit. Demand sleep (Apple menu, power key, lid through PianoKeyboard's clamshell, `pmset sleepnow`, `piano-sleep-test`)
-  cannot be refused by a driver: `kIOMessageCanSystemSleep`, the cancellable question, is asked of clients only for idle sleep
+  is not refused by this hold (§13.1 has the one that does): `kIOMessageCanSystemSleep`, the cancellable question, is asked of clients only for idle sleep
   (`askChangeDown`: "This must be idle sleep"). So the handover (§6) stops a protected charge for the sleep (`sleep_charge` 0, the
   default: Ubuntu v1.1.0's first model, "host SOC polling cannot run asleep"), or with `sleep_charge` 1 lets it charge on unwatched
   (to the firmware's full). Ubuntu's final model (refuse suspend, `-EBUSY`) has no macOS form; a later one would be a timed wake
@@ -428,6 +428,28 @@ itself offers. The default is still the policy's CDP row (900 mA, Ubuntu's and x
 1600 mA about 7.3 W (≈ −0.4 A); the packs break even at about 2.0 A in, or with the system under about 4 W (900 mA) or 7 W (1600 mA).
 The charge current is the CDP row's 900 mA, derated from 39 °C (the packs reached 37.7 °C on 2026-11-11). So "battery ≥ 0 at the login
 screen" on this port needs the Rp limit and a quieter system (display dimmed, GPU idle), or a wall charger.
+
+#### 13.1 What is on the port: a computer, a dock, a charger (2026-12-27; host-tested, not run)
+
+`ChargeSource.h` reads the firmware's type, the port's Rp and the partner's data role once, for the policy, for the QC gate and for the
+adapter shown to macOS. After yzddmr6/onepluspad-2pro-macos `8ba1bacd3` (`UPSTREAM-full-chargepc-1227`).
+
+- **The offer stays.** A 1.5 or 3.0 A Rp used to be dropped at every decision whose port reading said nothing, so a computer's input
+  fell to its row and climbed again. It now ends with the source: VBUS gone, the port empty or sourced by us, another cable.
+- **A dock's data lines stay the dock's.** A UCSI partner that is a USB device to the tablet (UFP, or a powered cable with one behind it)
+  is no DCP or QC charger, whatever the detection says: no 0x2011 voltage request goes out on D+/D-. Its Type-C current and its PD contract
+  count as before.
+- **What macOS is shown** is the source: USB (500 mA), CDP (900), DCP (1500), Type-C or PD, with its own current, or the Rp's above
+  500 mA. The policy's kind (dock and contract corrections included) feeds `p.adapterKind` (`BatteryTelemetry.h`); its family code and
+  `Description` follow without a second table.
+- **A charge keeps the system up**, its cover closed too. §5's hold is against idle sleep only, so a closed cover ended the supervised
+  charge. A CPU assertion now makes the root domain stop at a dark wake (`checkSystemCanSleep`) while a charger charges. A full battery,
+  a held one (limit, pause, admin stop) and a computer port sleep as before.
+- **Plugged in asleep.** The wake for external power takes the same assertion until a decision names the source or finds none.
+
+A computer at the default Rp gets 500 mA, stock's own number: no property of this firmware is known to name a higher one.
+`tests/charge_source.sh` runs the worker's own code against a model firmware, with the gadget unconfigured, configured, suspended and
+enumerating again, with and without a display.
 
 ### 14. Test images and expected lines (owner present, the Mac's port, RAM boots)
 
