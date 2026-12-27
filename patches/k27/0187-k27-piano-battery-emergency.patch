@@ -10,7 +10,7 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 --- a/iokit/Kernel/IOPMrootDomain.cpp
 +++ b/iokit/Kernel/IOPMrootDomain.cpp
-@@ -550,5 +550,9 @@
+@@ -550,5 +550,17 @@
  extern "C" int piano_sleep_sched_set(uint32_t kind, uint64_t value);
  extern "C" uint32_t piano_sleep_sched_last_kind(void);
  extern "C" const char *piano_sleep_sched_kind_name(uint32_t kind);
@@ -18,9 +18,17 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 + * A wake spends this request. Only recovered supply arms another one. */
 +enum { kPianoReserveReady, kPianoReserveRequested, kPianoReserveEntering, kPianoReserveSpent };
 +static UInt32 gPianoReserve;
++static bool gPianoReserveOnline;
++extern "C" bool piano_emergency_on_battery(void);
++extern "C" bool
++piano_emergency_on_battery(void)
++{
++	return __atomic_load_n(&gPianoReserve, __ATOMIC_ACQUIRE) == kPianoReserveEntering &&
++	       !__atomic_load_n(&gPianoReserveOnline, __ATOMIC_ACQUIRE);
++}
  /* k27 0088: the battery's orderly shutdown (PianoPower, L3): the kernel's halt after a grace (bsd/kern/kern_shutdown.c) */
  extern "C" int reboot_kernel(int howto, char *message);
-@@ -3448,4 +3452,7 @@
+@@ -3448,4 +3460,7 @@
  		const uint32_t piano_kind = piano_wake ? piano_sleep_sched_last_kind() : 0;
 +		if (piano_wake) {
 +			(void)OSCompareAndSwap(kPianoReserveEntering, kPianoReserveSpent, &gPianoReserve);
@@ -28,17 +36,18 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
  		if (piano_wake && piano_kind != 0) {
  			const char *piano_kname = piano_sleep_sched_kind_name(piano_kind);
  			setProperty(kIOPMRootDomainWakeReasonKey, "rtc");
-@@ -4594,5 +4601,9 @@
+@@ -4594,5 +4609,10 @@
  		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
  		piano_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
 +		/* Recovery can precede this window while the PM event is queued. */
-+		if (lowBatteryCondition && !OSCompareAndSwap(kPianoReserveRequested, kPianoReserveEntering, &gPianoReserve)) {
++		if (lowBatteryCondition && !thermalEmergencyState &&
++		    !OSCompareAndSwap(kPianoReserveRequested, kPianoReserveEntering, &gPianoReserve)) {
 +			(void)piano_s2idle_cancel("PianoPower", "battery emergency withdrawn before entry");
 +		}
  		if (!clamshellClosed) {
  			piano_s2idle_lid_opened();
  		}
-@@ -10210,5 +10221,36 @@
+@@ -10210,5 +10230,38 @@
  		default: return kIOReturnNotReady;
  		}
  	}
@@ -64,6 +73,8 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 +		    __atomic_load_n(&gPianoCritActive, __ATOMIC_ACQUIRE)) {
 +			return kIOReturnNotReady;
 +		}
++		/* An already attached weak port is not a new plug at the USB baseline. */
++		__atomic_store_n(&gPianoReserveOnline, param2 != NULL, __ATOMIC_RELEASE);
 +		if (!OSCompareAndSwap(kPianoReserveReady, kPianoReserveRequested, &gPianoReserve)) {
 +			return kIOReturnBusy;
 +		}
@@ -75,3 +86,17 @@ diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
 +	}
  	/*
  	 * piano (k27 0088): the battery's orderly shutdown: param1 = the caller's name, param2 = the reason (C strings), param3 =
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -2500,4 +2500,10 @@ piano_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+ 	piano_wake_baseline(&base);
++	/* A charger arriving after the driver's last sample is already
++	 * present at the baseline. No later attach edge will wake us. */
++	extern bool piano_emergency_on_battery(void);
++	if (base.usb_attached && piano_emergency_on_battery()) {
++		(void)piano_s2idle_cancel("PianoPower", "supply arrived at battery sleep entry");
++	}
+ 	/* An open raw Hall baseline can precede the debounced notification.
+ 	 * After a closed baseline, the normal lid wake detector stays armed. */
+ 	if (piano_hall != NULL && !base.cover_closed) {

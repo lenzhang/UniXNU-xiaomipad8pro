@@ -253,6 +253,22 @@ static void emergencyCases() {
     publish(61001, 2, -900, true);
     CHECK(rootDomain.requests == 1 && !orderingError && !gCritLastExternal);
 
+    // A plug can arrive after the final worker sample but before 0062
+    // records its baseline. It is then invisible to edge-only detection.
+    reset();
+    publish(1000, 2, -900, false);
+    beginEntry();
+    baseline(true);
+    CHECK(rootDomain.requests == 1 && piano_cancel_pending(&window));
+    wake();
+    reset();
+    publish(1000, 2, -900, true);
+    publish(31000, 2, -900, true);
+    beginEntry();
+    baseline(true);
+    CHECK(rootDomain.requests == 1 && !piano_cancel_pending(&window));
+    wake();
+
     // Original charge and weaker-pack trips both win at confirmation.
     for (bool voltage : {true, false}) {
         reset();

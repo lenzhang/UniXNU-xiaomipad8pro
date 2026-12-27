@@ -46,9 +46,14 @@ static int shutdownRequest(void *param1, void *param2, void *param3)
 static IOReturn receivePowerNotification(unsigned bits) { return rootDomain.receivePowerNotification(bits); }
 static int emergency(void *param1, void *param2)
 #include "notify.inc"
-static void beginEntry(bool lowBatteryCondition = true) {
+static void beginEntry(bool lowBatteryCondition = true, bool thermalEmergencyState = false) {
     piano_cancel_open(&window, window.attempt + 1, true, !lowBatteryCondition);
 #include "entry.inc"
+}
+static void baseline(bool powered) {
+    piano_pm_wake base{};
+    piano_pm_wake_arm(&base, 23, true, true, 0, true, 1, true, 0, true, powered);
+#include "baseline.inc"
 }
 static void wake() {
     const bool piano_wake = true;

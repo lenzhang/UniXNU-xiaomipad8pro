@@ -20,16 +20,15 @@ def caller():
     return ''.join(line for line in src.splitlines(True) if 'BatteryEmergency.h"' in line) + code
 
 
-
 def kernel(tmp):
     # Only the four additions to the root domain, plus the unmodified 0088
     # grace worker and request branch. No host IOKit or real kernel symbols.
     patch, = (root / 'patches/k27').glob('*-k27-piano-battery-emergency.patch')
     pieces = []
     for hunk in patch.read_text().split('\n@@ ')[1:]:
-        pieces.append(''.join(line[1:] for line in hunk.splitlines(True) if line.startswith('+')))
-    state, wake, entry, action = pieces
-    for name, code in [('state', state), ('wake', wake), ('entry', entry),
+        pieces.append(''.join(line[1:] for line in hunk.splitlines(True) if line.startswith('+') and not line.startswith('+++ ')))
+    state, wake, entry, action, baseline = pieces
+    for name, code in [('state', state), ('wake', wake), ('entry', entry), ('baseline', baseline),
                        ('notify', action[action.index('{', action.index('else if')):])]:
         (tmp / (name + '.inc')).write_text(code)
     import runpy
