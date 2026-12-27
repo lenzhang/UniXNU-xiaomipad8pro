@@ -139,7 +139,8 @@ class Site:
 
     def expand(self, value, **names):
         names = {'repo': self.data['repo'], 'work': self.data.get('work', ''), 'home': str(Path.home()), **names}
-        return re.sub(r'\{(\w+)\}', lambda m: str(names.get(m[1], m[0])), value)
+        fill = lambda text: re.sub(r'\{(\w+)\}', lambda m: str(names.get(m[1], m[0])), text)
+        return fill(fill(value))        # {work} may itself start with {repo}
 
     def text(self, key, default=None):
         value = self.data.get(key, default)
