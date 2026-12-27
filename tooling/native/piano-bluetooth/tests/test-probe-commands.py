@@ -245,7 +245,7 @@ class ProbeCommands(unittest.TestCase):
             f = fields['le-connect']
             self.assertEqual((code, f['by'], f['survived'], f['services'], f['reads'], f['read_max']), (0, by, '1', '2', '3', '180'))
             self.assertEqual(state['calls'], ['le-connect ' + SENSOR_ID, 'le-cancel ' + SENSOR_ID])
-            self.assertGreater(state['seconds'], 35)   # beyond ATT's 30 s
+            self.assertGreater(float(f['t_ms']), 35000)   # beyond ATT's 30 s
             self.others(state)
 
     @unittest.skipUnless(STOCK_H4, "this tree's driver has no StockH4.h")
@@ -261,6 +261,9 @@ class ProbeCommands(unittest.TestCase):
         code, fields, _, _ = self.run_probe('--le-connect', 'sensor', le=[sensor(reports=True)])
         f = fields['le-connect']
         self.assertEqual((code, f['le_length_changes'], f['le_phy_updates'], f['le_ready_synth']), (0, '1', '1', '0'))
+        # A link lost before the driver next publishes is counted too.
+        code, fields, _, _ = self.run_probe('--le-connect', 'sensor', le=[sensor(dropsAfter=1)])
+        self.assertEqual((code, fields['le-connect']['le_connections'], fields['le-connect']['le_ready_synth']), (4, '1', '2'))
 
     @unittest.skipUnless(STOCK_H4, "this tree's driver has no StockH4.h")
     def test_counters_are_the_drivers(self):
