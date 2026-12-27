@@ -35,7 +35,7 @@ struct PianoPower : IOService {
     CxSnapshot fCxLast{};
     bool fPolicyOn = true, fCxHave = false, fUsbInDisagree = false;
     unsigned fPsPublishCycles = 0, fConfigRevision = 0;
-    uint64_t fAcRecheckDue = 0;
+    uint64_t fAcRecheckDue = 0, fPackContinuousMs = 0;
     struct {
         struct { bool seen; } ps;
         template<class Line> void battery(const BatteryValues &, uint64_t, bool, Line) {}
@@ -47,24 +47,13 @@ struct PianoPower : IOService {
 };
 #include "caller.inc"
 
-static piano_sched schedule{};
-IOReturn IOService::callPlatformFunction(const char *name, bool, void *a, void *b, void *, void *) {
-    if (!strcmp(name, "piano-sleep-sched"))
-        return piano_sched_set(&schedule, rootDomain.schedule, uintptr_t(a), uintptr_t(b), 1800000000) <= 1
-                ? kIOReturnSuccess : kIOReturnUnsupported;
-    assert(!strcmp(name, "piano-critical-shutdown"));
-    rootDomain.willShutdown = a;
-    return kIOReturnSuccess;
-}
-IOReturn IOPMrootDomain::receivePowerNotification(unsigned bits) {
-    if (bits & kIOPMSetACAdaptorConnected) ac = bits & kIOPMSetValue;
-    if (bits & kIOPMPowerEmergency) ++requests;
-    return kIOReturnSuccess;
-}
-
+#include "RootFixture.h"
+static uint64_t asleepMs;
+static int lowerMv = 3700;
 static PianoPower owner;
 static void publish(uint64_t ms, int percent, int ma, bool online, int mv = 3700) {
     tick = ms;
+    owner.fPackContinuousMs = ms + asleepMs;
     for (auto &g : owner.fPack) {
         g.ok = percent >= 0;
         g.voltageMv = mv;
@@ -74,6 +63,7 @@ static void publish(uint64_t ms, int percent, int ma, bool online, int mv = 3700
         g.timeToEmpty = 40;
         g.timeToFull = 90;
     }
+    owner.fPack[1].voltageMv = lowerMv;
     owner.fBattery = combinePacks(owner.fPack, 2);
     owner.fMca.valid = (1ull << McaUsbType) | (1ull << McaChargeEnable);
     owner.fMca.value[McaUsbType] = online;
@@ -84,14 +74,14 @@ static void publish(uint64_t ms, int percent, int ma, bool online, int mv = 3700
     owner.publishBattery(ms / 1000, &p);
 }
 
-static int failures;
-#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL %d %s\n", __LINE__, #expr); ++failures; } } while (0)
+static int failures, checks;
+#define CHECK(expr) do { ++checks; if (!(expr)) { fprintf(stderr, "FAIL %d %s\n", __LINE__, #expr); ++failures; } } while (0)
 static bool flagIs(const char *key, bool value) {
     auto *flag = dynamic_cast<OSBoolean *>(gBattery->psProperty(key));
     return flag && flag->getValue() == value;
 }
 
-int main() {
+static void publicationCases() {
     gCritMode = 2;
     publish(10000, 82, -1500, false);
     const unsigned before = gBattery->statusUpdates;
@@ -163,6 +153,150 @@ int main() {
     CHECK(flagIs("TelemetryValid", false) && gBattery->statusUpdates == staleBase + 1);
     publish(101200, 82, 500, true);
     CHECK(flagIs("TelemetryValid", true) && gBattery->statusUpdates == staleBase + 2);
-    printf("publisher: %d failures\n", failures);
+}
+
+static void reset() {
+    // End the preceding supply episode before restarting the fixture clock.
+    if (gBattery) publish(tick + 1, 50, 600, true);
+    OSSafeReleaseNULL(gHealthPack);
+    OSSafeReleaseNULL(gBattery);
+    gRootAc = {};
+    gCrit = {};
+    gCritMode = 2;
+    gCritHoldOn = false;
+    gCritHoldId = 0;
+    gCritPeriodSent = ~0u;
+    gCritSchedTold = false;
+    gCritSchedAnswer = kIOReturnSuccess;
+    gArgs = {};
+    asleepMs = 0;
+    lowerMv = 3700;
+    gPianoReserve = kPianoReserveReady;
+    gPianoCritActive = 0;
+    pending = nullptr;
+    rootDomain = {};
+    rootAvailable = true;
+    schedule = {};
+    window = {};
+    polls = halts = shutdowns = waitMs = 0;
+    reject = orderingError = false;
+    owner.fAcDebounce = {};
+    owner.fContract = {};
+}
+
+static void emergencyCases() {
+    reset();
+    publish(1000, 11, -900, false);
+    publish(1100, 10, -900, false);
+    CHECK(gBattery->warn && !gBattery->critical && !rootDomain.requests);
+    publish(2000, 3, -900, false);
+    CHECK(gCrit.holding() && schedule.at[5] == 1800);
+    publish(12000, 2, -900, false);
+    publish(12001, 2, -900, false);
+    CHECK(!orderingError && polls == 2 && rootDomain.requests == 1 && gCrit.readings() == 2);
+    beginEntry();
+    CHECK(!piano_cancel_consume(&window, true));
+    wake();
+    // Awake clock excludes suspend. The gauge sample and watch include it.
+    asleepMs = 60000;
+    publish(12002, 2, -900, false);
+    CHECK(rootDomain.requests == 1 && shutdowns == 1 && !orderingError && pending);
+    publish(12003, -1, 0, false);
+    publish(12004, 1, 800, true);
+    if (pending) pending(pendingArg, 0);
+    CHECK(!gPianoCritActive && !gCrit.holding() && !halts && !schedule.at[5] && gCrit.cancels() == 1);
+
+    // A charger arrives either in the event queue or after the kOff window opens.
+    for (bool early : {true, false}) {
+        reset();
+        publish(1000, 2, -900, false);
+        if (!early) beginEntry();
+        publish(1100, 2, 600, true);
+        if (early) beginEntry();
+        CHECK(rootDomain.requests == 1 && piano_cancel_consume(&window, true) && !schedule.at[5]);
+        wake();
+        beginEntry(false);
+        CHECK(!piano_cancel_consume(&window, true));
+        wake();
+        publish(1500, 2, -900, false); // first unplug observation is debounced
+        CHECK(rootDomain.requests == 1);
+        publish(2000, 2, -900, false);
+        CHECK(rootDomain.requests == 2 && !orderingError && gBattery->critical);
+    }
+
+    reset();
+    publish(1000, 2, -900, false);
+    beginEntry();
+    CHECK(!piano_cancel_consume(&window, true));
+    wake();
+    publish(1200, 2, -900, false);
+    publish(1300, 3, -900, false);
+    publish(1400, 2, -900, false);
+    publish(1500, -1, 0, false);
+    publish(1600, 2, -900, false);
+    CHECK(rootDomain.requests == 1 && polls == 4 && !orderingError && !shutdowns);
+    publish(1700, 2, -900, true);
+    publish(31700, 2, -900, true);
+    CHECK(rootDomain.requests == 1 && gBattery->critical); // Rp alone did not recover
+    publish(31800, 2, 600, true);
+    publish(31900, 2, -900, true);
+    publish(61900, 2, -900, true);
+    CHECK(rootDomain.requests == 2 && !orderingError);
+
+    reset();
+    publish(1000, 2, -900, true);
+    publish(30999, 2, -900, true);
+    publish(31000, 0, -900, true); // implausible zero capacity
+    publish(31001, 2, -900, true);
+    publish(61000, 2, -900, true);
+    CHECK(!rootDomain.requests && !gBattery->critical);
+    publish(61001, 2, -900, true);
+    CHECK(rootDomain.requests == 1 && !orderingError && !gCritLastExternal);
+
+    // Original charge and weaker-pack trips both win at confirmation.
+    for (bool voltage : {true, false}) {
+        reset();
+        const int pct = voltage ? 30 : 3;
+        lowerMv = voltage ? 3350 : 3700;
+        publish(1000, pct, -900, false);
+        publish(31000, pct, -900, false);
+        publish(61000, 2, -900, false);
+        CHECK(shutdowns == 1 && !rootDomain.requests && pending && gCritLastMv == unsigned(lowerMv));
+        if (pending) pending(pendingArg, 0);
+        CHECK(halts == 1 && waitMs == 60000);
+    }
+    reset();
+    publish(1000, 2, -900, false);
+    beginEntry();
+    publish(31000, 2, -900, false);
+    publish(61000, 2, -900, false);
+    CHECK(shutdowns == 1 && !orderingError && piano_cancel_pending(&window));
+
+    for (bool supported : {false, true}) {
+        reset();
+        rootDomain.schedule = supported;
+        reject = true;
+        publish(1000, 2, -900, false);
+        publish(31000, 2, -900, false);
+        publish(61000, 2, -900, false);
+        CHECK(rootDomain.requests == unsigned(supported) && shutdowns == 1 && !orderingError);
+    }
+
+    reset();
+    rootAvailable = false;
+    gArgs.psFloor = 20;
+    publish(1000, 2, -900, false);
+    CHECK(!rootDomain.requests && gBattery->critical);
+    rootAvailable = true;
+    publish(1100, 2, -900, false);
+    CHECK(rootDomain.requests == 1 && !rootDomain.ac && schedule.at[5] == 60 && !orderingError);
+    reset();
+}
+
+int main() {
+    gCritMode = 2;
+    publicationCases();
+    emergencyCases();
+    printf("publisher and emergency: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

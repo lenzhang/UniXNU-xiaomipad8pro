@@ -172,7 +172,7 @@ public:
 class IOPMrootDomain : public IOService {
 public:
     bool ac = true, held = false, schedule = true, willShutdown = false;
-    unsigned requests = 0, cancels = 0;
+    unsigned requests = 0;
     IOReturn receivePowerNotification(unsigned);
     unsigned createPMAssertion(unsigned, unsigned, IOService *, const char *) { return 1; }
     void setPMAssertionLevel(unsigned, unsigned level) { held = level == kIOPMDriverAssertionLevelOn; }

@@ -1,0 +1,77 @@
+Subject: [PATCH] k27: consume one battery emergency per loss of supply
+SPDX-License-Identifier: APSL-2.0
+
+Use the stock low-battery transition. A charger can arrive while the event
+is queued, before 0064 opens the cancellation window. Check both sides of
+that window. A wake, including an aborted suspend, consumes the attempt.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/iokit/Kernel/IOPMrootDomain.cpp b/iokit/Kernel/IOPMrootDomain.cpp
+--- a/iokit/Kernel/IOPMrootDomain.cpp
++++ b/iokit/Kernel/IOPMrootDomain.cpp
+@@ -550,5 +550,9 @@
+ extern "C" int piano_sleep_sched_set(uint32_t kind, uint64_t value);
+ extern "C" uint32_t piano_sleep_sched_last_kind(void);
+ extern "C" const char *piano_sleep_sched_kind_name(uint32_t kind);
++/* PianoPower and the PM work loop race between the notification and kOff.
++ * A wake spends this request. Only recovered supply arms another one. */
++enum { kPianoReserveReady, kPianoReserveRequested, kPianoReserveEntering, kPianoReserveSpent };
++static UInt32 gPianoReserve;
+ /* k27 0088: the battery's orderly shutdown (PianoPower, L3): the kernel's halt after a grace (bsd/kern/kern_shutdown.c) */
+ extern "C" int reboot_kernel(int howto, char *message);
+@@ -3448,4 +3452,7 @@
+ 		const uint32_t piano_kind = piano_wake ? piano_sleep_sched_last_kind() : 0;
++		if (piano_wake) {
++			(void)OSCompareAndSwap(kPianoReserveEntering, kPianoReserveSpent, &gPianoReserve);
++		}
+ 		if (piano_wake && piano_kind != 0) {
+ 			const char *piano_kname = piano_sleep_sched_kind_name(piano_kind);
+ 			setProperty(kIOPMRootDomainWakeReasonKey, "rtc");
+@@ -4594,5 +4601,9 @@
+ 		/* piano (k27 0064): the drivers go down next; from here until the freeze one of them may cancel this suspend */
+ 		piano_s2idle_cancel_window(true, lastSleepReason == kIOPMSleepReasonClamshell);
++		/* Recovery can precede this window while the PM event is queued. */
++		if (lowBatteryCondition && !OSCompareAndSwap(kPianoReserveRequested, kPianoReserveEntering, &gPianoReserve)) {
++			(void)piano_s2idle_cancel("PianoPower", "battery emergency withdrawn before entry");
++		}
+ 		if (!clamshellClosed) {
+ 			piano_s2idle_lid_opened();
+ 		}
+@@ -10210,5 +10221,36 @@
+ 		default: return kIOReturnNotReady;
+ 		}
+ 	}
++	/* PianoPower sends every critical sample, independent of the powerd
++	 * announcement rate. A withdrawn request cannot cancel a later lid sleep. */
++	else if (functionName && functionName->isEqualTo("piano-battery-emergency")) {
++		if (param1 == NULL) {
++			/* param2 indicates supply recovery. An invalid reading or
++			 * momentary voltage rebound alone does not rearm sleep. */
++			bool entering;
++			if (param2) {
++				entering = __atomic_exchange_n(&gPianoReserve, kPianoReserveReady, __ATOMIC_ACQ_REL) == kPianoReserveEntering;
++			} else {
++				(void)OSCompareAndSwap(kPianoReserveRequested, kPianoReserveSpent, &gPianoReserve);
++				entering = OSCompareAndSwap(kPianoReserveEntering, kPianoReserveSpent, &gPianoReserve);
++			}
++			if (entering) {
++				(void)piano_s2idle_cancel("PianoPower", "battery emergency withdrawn during entry");
++			}
++			return kIOReturnSuccess;
++		}
++		if (!piano_sleep_enabled() || IOPMRootDomainGetWillShutdown() ||
++		    __atomic_load_n(&gPianoCritActive, __ATOMIC_ACQUIRE)) {
++			return kIOReturnNotReady;
++		}
++		if (!OSCompareAndSwap(kPianoReserveReady, kPianoReserveRequested, &gPianoReserve)) {
++			return kIOReturnBusy;
++		}
++		const IOReturn result = receivePowerNotification(kIOPMPowerEmergency);
++		if (result != kIOReturnSuccess) {
++			(void)OSCompareAndSwap(kPianoReserveRequested, kPianoReserveSpent, &gPianoReserve);
++		}
++		return result;
++	}
+ 	/*
+ 	 * piano (k27 0088): the battery's orderly shutdown: param1 = the caller's name, param2 = the reason (C strings), param3 =
