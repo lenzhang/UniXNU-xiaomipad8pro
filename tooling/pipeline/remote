@@ -378,8 +378,10 @@ def pack_inputs(tree, wanted):
     return out.getvalue()
 
 
-def run_here(command, why):
+def run_here(command, ins, why):
     print(f'remote: {why}: runs on this Mac', file=sys.stderr, flush=True)
+    ours = {there: source for source, _, there in (word.partition('=') for word in ins) if there}   # its place in the tree is only there
+    command = [ours.get(word, word) for word in command]
     os.environ['PIANO_COMPUTE'] = 'mac'
     try:
         os.execvp(command[0], command)
@@ -400,7 +402,7 @@ def run(args):
     env = {key: value for key, value in os.environ.items() if FORWARD.fullmatch(key) and not PRIVATE.search(key) and key not in OURS}
     os.chdir(folder)
     if away := outside(tree, [*args.command, *env.values()]):
-        return run_here(args.command, f'{away} is not in the tree')
+        return run_here(args.command, args.ins, f'{away} is not in the tree')
     machine = None
     try:
         with tempfile.TemporaryDirectory(prefix='piano-remote-') as scratch:
@@ -425,7 +427,7 @@ def run(args):
         machine.close()
         return code
     except Unreachable as error:
-        return run_here(args.command, str(error))
+        return run_here(args.command, args.ins, str(error))
 
 
 def ask_simple(ask, choose=None):
