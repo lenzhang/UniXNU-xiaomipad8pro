@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tests/installer/test_network.py and tests/image/test_tablet_assembly.py.
+# Changed: this repository's modules and pins, and the cases marked below.
+"""Release files, Apple's members and the archives' key over a network that loses connections, ignores ranges or names no length."""
+import errno
+import hashlib
+import http.client
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from unittest import mock
+import urllib.error
+import zipfile
+import zlib
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import progress as shown_progress  # noqa: E402
+import transfer  # noqa: E402
+from transfer import apple_aea  # noqa: E402
+
+FETCH = transfer._fetch_inputs()
+FCS_METADATA = {'com.apple.wkms.fcs-key-url': b'https://wkms-public.apple.com/fcs-keys/key'}
+
+
+class DecryptionKey(unittest.TestCase):
+    """fcs_key_pem over a network that ANSWERS as listed: an exception, or the key's bytes."""
+
+    def setUp(self):
+        self.get = apple_aea.fcs_key_pem
+        sleep = mock.patch.object(apple_aea.time, 'sleep')
+        self.sleep = sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def opener(self, answers):
+        self.asked = []
+
+        def open_(request, timeout):
+            self.asked.append(request.full_url)
+            answer = answers[min(len(self.asked), len(answers)) - 1]
+            if isinstance(answer, Exception):
+                raise answer
+            reply = io.BytesIO(answer)
+            reply.geturl = lambda: request.full_url
+            return reply
+        return open_
+
+    def test_a_lost_connection_is_tried_again(self):
+        lost = [http.client.RemoteDisconnected('Remote end closed connection without response'),
+                urllib.error.URLError(ConnectionResetError(104, 'Connection reset by peer')),
+                http.client.IncompleteRead(b'-----')]
+        self.assertEqual(self.get(FCS_METADATA, self.opener([*lost, b'PEM'])), b'PEM')
+        self.assertEqual((len(self.asked), self.sleep.call_count), (4, 3))
+
+    def test_the_error_names_the_server_and_what_is_missing(self):
+        lost = http.client.RemoteDisconnected('Remote end closed connection without response')
+        with self.assertRaises(OSError) as caught:
+            self.get(FCS_METADATA, self.opener([lost]))
+        self.assertGreater(len(self.asked), 1)
+        # setup_server.fail shows the first 300 characters.
+        for part in ('decryption key', 'wkms-public.apple.com', 'closed connection', 'image itself is kept', 'try again'):
+            self.assertIn(part, str(caught.exception)[:300])
+
+    def test_a_refusal_is_not_repeated(self):
+        refused = urllib.error.HTTPError('https://wkms-public.apple.com/', 404, 'Not Found', {}, None)
+        with self.assertRaises(OSError):
+            self.get(FCS_METADATA, self.opener([refused]))
+        self.assertEqual(len(self.asked), 1)
+
+
+class Asset(http.server.BaseHTTPRequestHandler):
+    """A release asset, over server.answers connections that close after server.each bytes."""
+
+    def do_GET(self):
+        server, at = self.server, 0
+        end = len(server.content)
+        if (asked := self.headers.get('Range')) and server.ranges:
+            at, last = map(int, asked.removeprefix('bytes=').split('-'))
+            end = min(end, last + 1)
+        server.asked.append(at)
+        time.sleep(server.silent)
+        if len(server.asked) > server.answers:
+            self.send_error(503)
+            return
+        if server.refuse or at >= len(server.content):
+            self.send_error(server.refuse or 416)
+            return
+        self.send_response(206 if server.ranges else 200)
+        if server.sized:
+            self.send_header('Content-Length', str(end - at))
+        else:
+            self.close_connection = True
+        if server.ranges:
+            self.send_header('Content-Range', f'bytes {at}-{end - 1}/{len(server.content)}')
+        self.end_headers()
+        self.wfile.write(server.content[at:min(end, at + server.each)])
+
+    def log_message(self, *args):
+        pass
+
+
+class ReleaseAssets(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Asset)
+        self.server.content, self.server.each, self.server.ranges, self.server.sized = os.urandom(1 << 20), 1 << 30, True, True
+        self.server.refuse, self.server.asked, self.server.silent, self.server.answers = None, [], 0, 1 << 30
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.url = f'http://127.0.0.1:{self.server.server_port}/asset'
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        sleep = mock.patch.object(apple_aea, 'time', mock.Mock())
+        sleep.start()
+        self.addCleanup(sleep.stop)
+
+    def get(self):
+        self.signs = []
+        self.progress = transfer.Progress(lambda *a: self.signs.append(a), 'download', 1 << 30)
+        return transfer.get(self.url, self.dir / 'asset', self.progress,
+                                hashlib.sha256(self.server.content).hexdigest())
+
+    def fetched(self, asked):
+        self.assertEqual(self.get().read_bytes(), self.server.content)
+        self.assertEqual(self.server.asked, asked)
+        self.assertEqual(self.progress.done, len(self.server.content))
+        self.assertEqual([p.name for p in self.dir.iterdir()], ['asset'])
+
+    def test_a_closed_connection_is_taken_up_where_it_stopped(self):
+        self.server.each = 300 << 10
+        self.fetched([0, 300 << 10, 600 << 10, 900 << 10])
+
+    def test_a_large_file_comes_over_several_connections(self):
+        piece = transfer.PIECE
+        self.server.content, self.server.each = os.urandom(12 * piece + 5), piece - 1   # and each is lost once
+        self.assertEqual(self.get().read_bytes(), self.server.content)
+        self.assertEqual(sorted(self.server.asked), sorted(n * piece + lost for n in range(13) for lost in (0, piece - 1) if n < 12 or not lost))
+        self.assertEqual(self.progress.done, len(self.server.content))
+
+    def test_a_connection_that_always_closes_soon_still_gets_there(self):
+        self.server.each = (1 << 20) // (3 * apple_aea.RETRIES)
+        self.assertEqual(self.get().read_bytes(), self.server.content)
+
+    def test_a_later_attempt_takes_up_what_an_earlier_one_left(self):
+        (self.dir / 'asset.part').write_bytes(self.server.content[:4096])
+        self.fetched([4096])
+        # Stopped between the last byte and the check.
+        (self.dir / 'asset').rename(self.dir / 'asset.part')
+        self.server.asked.clear()
+        self.fetched([1 << 20])
+
+    def test_a_server_without_ranges_sends_it_again(self):
+        self.server.ranges = False
+        (self.dir / 'asset.part').write_bytes(self.server.content[:4096])
+        self.fetched([0])
+
+    def test_a_server_without_length_delivers_the_file(self):
+        errors = []
+        previous = threading.excepthook
+        threading.excepthook = errors.append
+        self.addCleanup(setattr, threading, 'excepthook', previous)
+        self.server.ranges = self.server.sized = False
+        self.fetched([0])
+        self.assertEqual(errors, [])
+
+    def test_a_part_of_another_file_is_fetched_whole(self):
+        (self.dir / 'asset.part').write_bytes(bytes(4096))
+        self.fetched([4096, 0])
+
+    def test_what_does_not_match_is_not_kept(self):
+        with mock.patch.object(transfer, 'digest', return_value='other'), \
+                self.assertRaisesRegex(ValueError, 'SHA-256 other, expected'):
+            self.get()
+        self.assertEqual((self.server.asked, list(self.dir.iterdir())), ([0], []))
+
+    def test_what_arrived_before_the_server_was_gone_is_kept(self):
+        self.server.each, self.server.answers = 300 << 10, 2
+        with self.assertRaisesRegex(OSError, 'Service Unavailable.*goes on after 1 MiB'):
+            self.get()
+        self.assertEqual((self.dir / 'asset.part').read_bytes(), self.server.content[:600 << 10])
+
+    def test_the_error_says_what_is_missing_and_that_the_rest_is_kept(self):
+        self.server.shutdown()
+        self.server.server_close()
+        (self.dir / 'asset.part').write_bytes(self.server.content[:4096])
+        with self.assertRaisesRegex(OSError, 'asset: the download keeps failing .*refused.*try again.*goes on after 0 MiB'):
+            self.get()
+        self.assertEqual((self.dir / 'asset.part').stat().st_size, 4096)
+
+    def test_a_server_that_says_nothing_yet_does_not_look_like_a_hang(self):
+        self.server.silent = 2.5
+        self.fetched([0])
+        self.assertGreater(len(self.signs), 3)
+
+    def test_a_refusal_is_not_repeated(self):
+        self.server.refuse = 404
+        with self.assertRaisesRegex(OSError, 'Not Found'):
+            self.get()
+        self.assertEqual(self.server.asked, [0])
+
+    @unittest.skipUnless(os.path.exists('/dev/full'), 'needs /dev/full')
+    def test_a_full_disk_is_reported_as_such(self):
+        (self.dir / 'asset.part').symlink_to('/dev/full')
+        with self.assertRaisesRegex(RuntimeError, 'asset: .*No space left'):
+            self.get()
+        self.assertEqual(self.server.asked, [0])
+
+    # Piano: a full disk on a host without /dev/full, what the screen shows, a folder with two names.
+
+    def test_a_disk_that_fills_up_part_way_keeps_what_fits(self):
+        room = [300 << 10]
+
+        class Full(io.FileIO):
+            def write(self, data):   # as the kernel: what still fits, then ENOSPC
+                if data and not room[0]:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                count = super().write(bytes(data[:room[0]]))
+                room[0] -= count
+                return count
+        opened = lambda path, mode='r', **options: Full(path, mode) if mode == 'ab' else open(path, mode, **options)
+        with mock.patch.object(transfer, 'open', opened, create=True), self.assertRaisesRegex(RuntimeError, 'asset: .*No space left'):
+            self.get()
+        self.assertEqual((self.dir / 'asset.part').read_bytes(), self.server.content[:300 << 10])
+        self.server.asked.clear()
+        self.fetched([300 << 10])
+
+    def test_the_screen_ends_at_the_files_size_and_never_goes_back(self):
+        self.server.content, self.server.each = os.urandom(9 * transfer.PIECE + 7), transfer.PIECE // 2
+        screen = shown_progress.Progress(shown_progress.STEPS['update-installer'], {})
+        percents = []
+
+        def show(*args):
+            screen.update(*args)
+            percents.append(screen.message()['percent'])
+        size = len(self.server.content)
+        transfer.get(self.url, self.dir / 'asset', transfer.Progress(show, 'download', size),
+                     hashlib.sha256(self.server.content).hexdigest())
+        step = screen.message()['steps'][-1]
+        self.assertEqual((step['done_bytes'], step['total_bytes'], (self.dir / 'asset').stat().st_size), (size, size, size))
+        self.assertEqual((percents, percents[-1]), (sorted(percents), 100))
+
+    def test_a_file_that_is_already_there_under_another_path_is_left_alone(self):
+        real, link = self.dir / 'real', self.dir / 'link'
+        real.mkdir()
+        link.symlink_to(real)
+        (real / 'kernel').write_bytes(b'kernel')
+        sums = self.dir / 'sums'
+        sums.write_text(f'{hashlib.sha256(b"kernel").hexdigest()}  kernel\n')
+        count = transfer.started(None, [], link, ['kernel'])
+        transfer.prebuilt(link, sums, real, ['kernel'], count)
+        self.assertEqual(((real / 'kernel').read_bytes(), count.done, count.total), (b'kernel', 6, 6))
+        (real / 'kernel').write_bytes(b'damage')
+        with self.assertRaisesRegex(ValueError, 'expected'):
+            transfer.prebuilt(link, sums, real, ['kernel'], count)
+        self.assertEqual((real / 'kernel').read_bytes(), b'damage')
+
+    def test_the_releases_archives_come_from_a_folder_or_a_server_and_are_kept(self):
+        sums, cache = self.dir / 'sums', self.dir / 'cache'
+        sums.write_text(f'{hashlib.sha256(self.server.content).hexdigest()} *asset\n')
+        for _ in range(2):
+            transfer.prebuilt(self.url.removesuffix('/asset'), sums, cache, ['asset'], transfer.Progress(None, 'download', 1))
+            self.assertEqual((cache / 'asset').read_bytes(), self.server.content)
+        self.assertEqual(self.server.asked, [0])
+        with self.assertRaisesRegex(ValueError, 'lists no other'):
+            transfer.prebuilt(self.dir, sums, cache, ['other'], transfer.Progress(None, 'download', 1))
+
+
+class Response:
+    def __init__(self, data, start, end, total):
+        self.data, self.status = data[start:end + 1], 206
+        self.headers = {'Content-Range': f'bytes {start}-{end}/{total}'}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, size=-1):
+        piece, self.data = (self.data, b'') if size < 0 else (self.data[:size], self.data[size:])
+        return piece
+
+
+class MemberDownload(unittest.TestCase):
+    """download_member over fetch-inputs' chunked download, against an IPSW served from memory."""
+    CHUNK, CHUNKS, RETRIES = 4096, 10, 3
+    clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=lambda seconds: time.sleep(0.01))   # no retry back-off
+
+    def setUp(self):
+        self.content = bytes(range(256)) * (self.CHUNK * self.CHUNKS // 256 - 3)   # the last chunk short
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as ipsw:
+            ipsw.writestr('m.bin', self.content)
+            self.header = ipsw.getinfo('m.bin').header_offset
+        self.ipsw = archive.getvalue()
+        self.data_at = self.ipsw.index(self.content)
+        self.member = dict(file='m.bin', path='m.bin', bytes=len(self.content), crc32=f'{zlib.crc32(self.content):08x}',
+                           sha256=hashlib.sha256(self.content).hexdigest())
+        self.source = dict(url='test.ipsw', bytes=len(self.ipsw), server_sha256='s')
+        self.requested, self.failed, self.fail_from = [], [], None
+        self.failure, self.failures = OSError('connection reset'), self.RETRIES
+        self.server_sha256 = 's'
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+
+    def request(self, url, start=None, end=None, method='GET'):
+        if method == 'HEAD':
+            reply = Response(b'', 0, 0, 0)
+            reply.headers = {'Content-Length': str(len(self.ipsw)), 'x-amz-meta-digest-sha256': self.server_sha256}
+            return reply
+        if self.data_at <= start < self.data_at + len(self.content) and 'compressed' in self.member:
+            chunk = (start - self.data_at) // self.CHUNK
+            if self.fail_from is not None and chunk >= self.fail_from:
+                self.failed.append(chunk)
+                if self.failed.count(chunk) <= self.failures:
+                    raise self.failure
+            self.requested.append(chunk)
+        return Response(self.ipsw, start, end, len(self.ipsw))
+
+    def download(self):
+        self.shown = []
+        progress = transfer.Progress(lambda *a: self.shown.append(a), 'download', self.member['bytes'])
+        # run_path returns a copy of the module's globals: patch the ones its functions see.
+        with mock.patch.object(transfer, '_fetch_inputs', lambda: FETCH), \
+                mock.patch.dict(FETCH['download'].__globals__, {'request': self.request, 'CHUNK': self.CHUNK,
+                                                                 'time': self.clock}), \
+                mock.patch.multiple(apple_aea, RETRIES=self.RETRIES, time=self.clock):
+            final = transfer.download_member(self.source, self.member, self.directory, progress)
+        self.assertEqual(self.shown[-1], ('download', self.member['bytes'], self.member['bytes']))
+        return final
+
+    def test_a_failed_download_resumes_with_the_chunks_it_lacks(self):
+        self.fail_from = 6
+        with self.assertRaises(FETCH['Failed']):
+            self.download()
+        done = set(json.loads((self.directory / 'm.bin.part.json').read_text())['done'])
+        self.assertTrue(done and done <= set(range(6)))
+        self.fail_from, self.requested = None, []
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), sorted(set(range(self.CHUNKS)) - done))
+        self.assertEqual(sorted(p.name for p in self.directory.iterdir()), ['m.bin'])
+
+    def test_a_lost_chunk_is_asked_for_again_and_a_refused_one_is_not(self):
+        self.fail_from, self.failures = 6, self.RETRIES - 1
+        self.assertEqual(self.download().read_bytes(), self.content)
+        (self.directory / 'm.bin').unlink()
+        self.fail_from, self.failed = 0, []
+        self.failure = urllib.error.HTTPError(self.source['url'], 403, 'Forbidden', {}, None)
+        with self.assertRaisesRegex(FETCH['Failed'], 'Forbidden'):
+            self.download()
+        self.assertEqual(len(self.failed), len(set(self.failed)))
+
+    def test_a_full_disk_is_reported_as_such(self):
+        full = OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        with mock.patch.object(os, 'pwrite', side_effect=full), self.assertRaisesRegex(FETCH['Failed'], 'No space left'):
+            self.download()
+        self.assertEqual(len(self.requested), len(set(self.requested)))
+
+    def test_a_finished_member_is_kept_and_a_damaged_one_fetched_again(self):
+        final = self.directory / 'm.bin'
+        final.write_bytes(self.content)
+        self.download()
+        self.assertEqual(self.requested, [])
+        final.write_bytes(b'\xff' + self.content[1:])
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
+
+
+    def test_a_resumed_member_that_fails_its_pin_starts_afresh(self):
+        self.fail_from = 6
+        with self.assertRaises(FETCH['Failed']):
+            self.download()
+        data = next(p for p in self.directory.iterdir() if not p.name.endswith('.json'))
+        raw = bytearray(data.read_bytes())
+        raw[self.data_at] ^= 0xff
+        data.write_bytes(bytes(raw))
+        self.fail_from = None
+        with self.assertRaises((FETCH['Failed'], ValueError)):   # the ZIP's CRC-32 catches it first, the pin otherwise
+            self.download()
+        self.requested = []
+        self.assertEqual(self.download().read_bytes(), self.content)
+        self.assertEqual(sorted(self.requested), list(range(self.CHUNKS)))
+
+    # Piano: a member's place comes from the server.
+
+    def test_a_member_is_found_in_the_servers_file_and_only_in_the_pinned_one(self):
+        self.download()
+        self.assertEqual((self.member['header'], self.member['method'], self.member['compressed']), (self.header, 0, len(self.content)))
+        for change in (dict(source=dict(self.source, server_sha256='other')), dict(member=dict(self.member, crc32='00000000'))):
+            for name, value in change.items():
+                setattr(self, name, value)
+            self.source.pop('entries', None)
+            self.member.pop('compressed', None)
+            (self.directory / 'm.bin').unlink(missing_ok=True)
+            with self.subTest(change=list(change)), self.assertRaisesRegex(FETCH['Failed'], 'another file|the pin is'):
+                self.download()
+            self.source['server_sha256'] = 's'
+
+    def test_an_installation_takes_the_pinned_members_and_shows_all_their_bytes(self):
+        pinned, members = transfer.apple_members('26C60')
+        self.assertEqual(set(members), set(transfer.ASSEMBLY))
+        self.assertTrue(pinned['url'].endswith('_26C60_Restore.ipsw'))
+        mirror, cache = self.directory / 'mirror', self.directory / 'cache'
+        (mirror / 'keys').mkdir(parents=True)
+        for component, member in members.items():
+            data = component.encode()
+            (mirror / member['file']).write_bytes(data)
+            member.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+            if member.get('plain'):
+                (mirror / 'keys' / (member['file'] + '.fcs.pem')).write_bytes(b'pem of ' + data)
+        for attempt in range(2):
+            count = transfer.started(None, members.values(), 'https://release.example', ['kernel'])
+            self.assertEqual(count.total, transfer.PREBUILT + sum(m['bytes'] for m in members.values()))
+            with mock.patch.object(apple_aea, 'metadata', lambda path: (0, b'', path)), \
+                    mock.patch.object(apple_aea, 'archive_key', lambda values, pem: pem):
+                images, encrypted = transfer.apple_images(pinned, members, cache, count, mirror)
+            self.assertEqual(count.done, count.total - transfer.PREBUILT)
+            self.assertEqual({(m['component'], key) for m, _, key, _ in encrypted},
+                             {(c, b'pem of ' + c.encode()) for c in (('OS', 'Cryptex1,SystemOS') if not attempt else ('OS',))})
+            self.assertIsNone(images['OS'])
+            # The assembly decrypted the cryptex and failed later: the next attempt has its plain image and needs no archive.
+            member = members['Cryptex1,SystemOS']
+            images['Cryptex1,SystemOS'].write_bytes(b'plain')
+            (cache / member['file']).unlink(missing_ok=True)
+            member.update(plain_bytes=5, plain_sha256=hashlib.sha256(b'plain').hexdigest())
+
+
+if __name__ == '__main__':
+    unittest.main()

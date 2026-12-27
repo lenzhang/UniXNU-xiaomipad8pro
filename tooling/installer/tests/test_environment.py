@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tests/installer/test_network.py
+# (SelfImage) and test_tablet.py (SelfUpdate).
+# Changed: the program that knows the environment's files and the transfers are the real ones, over a server on this host.
+"""The installation environment on the ESP: known by its own digests, fetched and resumed, and replaced in one rename wherever the
+power goes."""
+import contextlib
+import gzip
+import hashlib
+import http.server
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+import types
+import unittest
+from unittest import mock
+
+INSTALLER = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(INSTALLER))
+import environment  # noqa: E402
+import transfer  # noqa: E402
+
+BOOT_BYTES = 96 << 20 >> 6   # a small boot_a
+MENU = '[boot]\ndefault = "macos"\n\n[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+# piano-self-image as the tablet runs it, with its two inputs from the tablet's files read from the test's.
+SELF_IMAGE = '''
+import pathlib, runpy, sys
+files = {'/etc/piano-installer.json': sys.argv[1], '/proc/cmdline': sys.argv[2]}
+read = pathlib.Path.read_text
+pathlib.Path.read_text = lambda self, *a, **k: read(pathlib.Path(files.get(str(self), self)), *a, **k)
+sys.argv = sys.argv[3:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def boot_image(kernel, ramdisk, dtb, cmdline):
+    """An Android v2 boot image: a header page, then the gzipped kernel, the ramdisk and the DTB on pages."""
+    kernel = gzip.compress(kernel, mtime=0)
+    header = bytearray(4096)
+    struct.pack_into('<8s10I', header, 0, b'ANDROID!', len(kernel), 0, len(ramdisk), 0, 0, 0, 0, 4096, 2, 0)
+    header[64:64 + len(cmdline)] = cmdline
+    struct.pack_into('<IIQ', header, 1644, 1660, len(dtb), 0)
+    image = bytes(header) + b''.join(part + bytes(-len(part) % 4096) for part in (kernel, ramdisk, dtb))
+    return image + bytes(BOOT_BYTES - len(image))
+
+
+class Release:
+    """An environment of VERSION: its files, and installer.img, sealed to the size of boot_a."""
+
+    def __init__(self, version, build=b''):
+        files = {'Image': b'kernel ' * 9999 + version.encode(), 'initramfs.img': os.urandom(BOOT_BYTES // 2) + build,
+                 'piano.dtb': b'dtb ' * 99 + version.encode()}
+        self.version = version
+        self.line = 'rdinit=/init piano.initrd_sha256=' + sha(files['initramfs.img'])
+        self.image = boot_image(files['Image'], files['initramfs.img'], files['piano.dtb'], self.line.encode())
+        self.files = files | {'cmdline': self.line.encode() + b'\n'}
+        self.directory = environment.env_directory(version, self.line)
+
+
+OLD, NEW = Release('0.2.0-dp2'), Release('0.2.0-dp3')
+
+
+class Server(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = self.server.files.get(self.path)
+        if data is None:
+            return self.send_error(404)
+        first, last = map(int, self.headers['Range'].removeprefix('bytes=').split('-'))
+        self.server.asked.append((self.path, first))
+        if first >= len(data):
+            return self.send_error(416)
+        piece = data[first:last + 1]
+        self.send_response(206)
+        self.send_header('Content-Range', f'bytes {first}-{first + len(piece) - 1}/{len(data)}')
+        self.send_header('Content-Length', str(len(piece)))
+        self.end_headers()
+        self.wfile.write(piece)
+
+    def log_message(self, *args):
+        pass
+
+
+class Stop(Exception):
+    """A reset of the tablet."""
+
+
+class Tablet(environment.Environment):
+    """The rest of the installer on the tablet, over a directory that stands for the ESP and one for the environment's root."""
+
+    def __init__(self, folder, work, target=None):
+        self.root, self.store, self.work = folder / 'root', folder / 'esp', work
+        self.target_release, self.commands, self.shown = target, [], []
+        self.channel, self.fb = self, types.SimpleNamespace(variable=lambda name: hex(BOOT_BYTES))
+        self.events = types.SimpleNamespace(step=lambda name: None, transferred=lambda *args: self.shown.append(args))
+        work.mkdir(parents=True)
+
+    def path(self, name):
+        return self.root / name.lstrip('/')
+
+    @contextlib.contextmanager
+    def esp(self, write=False, table=None):
+        yield self.store
+
+    def assembly(self):
+        return vars(transfer)
+
+    def check_power(self):
+        pass
+
+    def put(self, root, rel, source):
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        staged = target.with_name(target.name + '.NEW')
+        with Path(source).open('rb') as src, staged.open('wb') as dst:
+            shutil.copyfileobj(src, dst, 4 << 20)
+        staged.replace(target)
+
+    def put_bytes(self, root, rel, data):
+        (self.work / 'staged').write_bytes(data)
+        self.put(root, rel, self.work / 'staged')
+
+    def run(self, command):
+        self.commands.append(command)
+        words = shlex.split(command.removeprefix('if ').removesuffix('; then echo present; fi'))
+        if words[0] == 'piano-self-image':
+            done = subprocess.run([sys.executable, '-c', SELF_IMAGE, self.path('/etc/piano-installer.json'), self.path('/proc/cmdline'),
+                                   INSTALLER / 'piano-self-image', *words[1:]], capture_output=True, text=True)
+            if command.startswith('if '):
+                return '' if done.returncode else 'present'
+            if done.returncode:
+                raise RuntimeError(done.stderr.strip())
+        elif command not in ('sync', 'installer-device set-next-boot menu'):
+            raise AssertionError('Unexpected command: ' + command)
+        return ''
+
+
+class OnTheEsp(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir, self.runs = Path(folder.name), 0
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Server)
+        self.server.asked = []
+        self.base = f'http://127.0.0.1:{self.server.server_port}'
+        self.server.files = {'/new/installer.img': NEW.image, '/old/installer.img': OLD.image,
+                             '/new/sums': f'{"0" * 64}  other\n{sha(NEW.image)}  installer.img\n'.encode()}
+        threading.Thread(target=self.server.serve_forever, kwargs=dict(poll_interval=0.01), daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        output = contextlib.redirect_stdout(io.StringIO())
+        output.__enter__()
+        self.addCleanup(output.__exit__, None, None, None)
+
+    def tablet(self, directory=OLD.directory):
+        """A tablet whose menu starts OLD, which is running, in DIRECTORY; None: a fresh ESP."""
+        self.runs += 1
+        folder = self.dir / f'tablet-{self.runs}'
+        for rel, data in {'root/etc/piano-installer.json': json.dumps(dict(
+                version=OLD.version, url=self.base + '/old/installer.img', kernel_sha256=sha(OLD.files['Image']),
+                dtb_sha256=sha(OLD.files['piano.dtb']))).encode(), 'root/proc/cmdline': b'androidboot.mode=normal ' + OLD.files['cmdline'],
+                f'esp/{environment.DIR}/backup/boot_a.img': b'stock boot', f'esp/{environment.DIR}/install.log': b'log'}.items():
+            (folder / rel).parent.mkdir(parents=True, exist_ok=True)
+            (folder / rel).write_bytes(data)
+        if directory:
+            for name, data in OLD.files.items():
+                (folder / 'esp' / directory).mkdir(exist_ok=True)
+                (folder / 'esp' / directory / name).write_bytes(data)
+            (folder / 'esp' / environment.MENU).parent.mkdir(parents=True)
+            (folder / 'esp' / environment.MENU).write_text(environment.set_installer(MENU, directory, OLD.line))
+        return folder
+
+    def open(self, folder, target=None):
+        self.runs += 1
+        return Tablet(folder, self.dir / f'work-{self.runs}', target)
+
+    def update(self, folder, sums='/new/sums', image='/new/installer.img'):
+        tablet = self.open(folder, dict(version=NEW.version, sums_url=self.base + sums, image_url=self.base + image))
+        tablet.update_installer()
+        return tablet
+
+    def held(self, folder):
+        return {p.relative_to(folder / 'esp').as_posix(): p.read_bytes() for p in (folder / 'esp').rglob('*') if p.is_file()}
+
+    def started(self, folder):
+        """The environment the boot menu starts: its directory, and whose files are there."""
+        files = self.held(folder)
+        entry = next(e for e in tomllib.loads(files[environment.MENU].decode())['entry'] if e['id'] == 'installer')
+        directory = str(Path(entry['path']).parent).lstrip('/')
+        found = {name: files.get(f'{directory}/{name}') for name in environment.ENV}
+        self.assertEqual([entry[key] for key in environment.ENTRY], [f'/{directory}/{name}' for name in environment.ENTRY.values()])
+        self.assertEqual(entry['args'].encode() + b'\n', found['cmdline'])
+        return directory, next((r.version for r in (OLD, NEW) if r.files == found), None)
+
+    def test_this_releases_environment_is_fetched_once_and_started(self):
+        folder = self.tablet(directory=None)
+        tablet = self.open(folder)
+        tablet.fetch_env(None)
+        self.assertEqual(tablet.environment, (OLD.directory, OLD.line))   # write_menu() makes the menu of a fresh ESP
+        self.assertEqual({n: d for n, d in self.held(folder).items() if n.startswith(OLD.directory)},
+                         {f'{OLD.directory}/{name}': data for name, data in OLD.files.items()})
+        self.assertEqual(tablet.shown[-1][:2], ('download', BOOT_BYTES))
+        self.assertEqual(tablet.env_bytes, BOOT_BYTES)
+        tablet.transferred('download', 5, 100)
+        self.assertEqual(tablet.shown[-1], ('download', 5 + BOOT_BYTES, 100 + BOOT_BYTES))
+        self.server.asked.clear()
+        again = self.open(folder)
+        again.fetch_env(None)
+        self.assertEqual((again.environment, self.server.asked), (tablet.environment, []))
+
+    def test_what_an_attempt_left_of_the_image_is_not_fetched_again(self):
+        folder = self.tablet()
+        (folder / 'esp' / environment.DIR / 'installer.img.part').write_bytes(NEW.image[:5000])
+        self.update(folder)
+        self.assertEqual(self.server.asked, [('/new/sums', 0), ('/new/installer.img', 5000)])
+        self.assertEqual(self.started(folder), (NEW.directory, NEW.version))
+
+    def test_an_image_that_is_not_the_released_one_changes_nothing(self):
+        folder = self.tablet()
+        before = self.held(folder)
+        for image, message in (('/old/installer.img', 'SHA-256 .*, expected'), ('/none', 'Not Found')):
+            with self.subTest(image=image), self.assertRaisesRegex((ValueError, OSError), message):
+                self.update(folder, image=image)
+            self.assertEqual({name: data for name, data in self.held(folder).items() if not name.endswith('.part')}, before)
+        damaged = bytearray(OLD.image)
+        damaged[damaged.index(b'dtb dtb')] ^= 1
+        self.server.files['/old/installer.img'] = bytes(damaged)
+        fresh = self.tablet(directory=None)
+        with self.assertRaisesRegex(RuntimeError, 'piano.dtb differs from the running environment'):
+            self.open(fresh).fetch_env(None)
+        self.assertNotIn(OLD.directory + '/Image', self.held(fresh))
+
+    def test_without_room_the_one_there_stays(self):
+        for enough in (0, 1):   # for nothing, and for the download but not for what is in it
+            folder = self.tablet()
+            before = self.held(folder)
+            free = iter([1 << 20] * enough + [1])
+            with self.subTest(enough=enough), self.assertRaisesRegex(ValueError, 'which has 0 MiB free; the one there stays'), \
+                    mock.patch.object(environment.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=next(free))):
+                self.update(folder)
+            self.assertEqual(self.held(folder), before)
+
+    def test_another_build_of_the_same_version_has_a_directory_of_its_own(self):
+        self.assertNotEqual(*(Release('0.2.0', build).directory for build in (b'1', b'2')))
+
+    def test_the_environment_is_on_the_disk_before_the_menu_names_it_and_the_old_one_goes_after(self):
+        folder, order = self.tablet(), []
+        run, rename, remove = Tablet.run, Path.replace, shutil.rmtree
+
+        def replaced(path, target):
+            order.append(Path(target).name)
+            return rename(path, target)
+        with mock.patch.object(Tablet, 'run', lambda t, command: (order.append(command.split()[0]), run(t, command))[1]), \
+                mock.patch.object(Path, 'replace', replaced), \
+                mock.patch.object(shutil, 'rmtree', lambda path, **options: (order.append('remove'), remove(path, **options))):
+            self.update(folder)
+        self.assertEqual(order, ['piano-self-image', *environment.ENV, 'sync', Path(environment.MENU).name, 'sync', 'remove',
+                                 'installer-device'])
+
+    @contextlib.contextmanager
+    def power_cut(self, at):
+        """The power goes at the AT-th thing done to the ESP: a file half written, or a rename, a removal or a sync not done."""
+        left = [at]
+
+        def cutting(real, half=None):
+            def call(*args, **kwargs):
+                left[0] -= 1
+                if left[0] <= 0:
+                    if half and not left[0]:
+                        half(*args)
+                    raise Stop
+                return real(*args, **kwargs)
+            return call
+
+        def half(src, dst, length=0):
+            data = src.read()
+            dst.write(data[:len(data) // 2])
+        run = Tablet.run
+        with mock.patch.object(shutil, 'copyfileobj', cutting(shutil.copyfileobj, half)), \
+                mock.patch.object(shutil, 'rmtree', cutting(shutil.rmtree)), \
+                mock.patch.object(Path, 'replace', cutting(Path.replace)), mock.patch.object(Path, 'unlink', cutting(Path.unlink)), \
+                mock.patch.object(Tablet, 'run', lambda t, command: (cutting(run) if command == 'sync' else run)(t, command)):
+            yield left
+
+    def test_the_menu_starts_a_whole_environment_wherever_the_power_goes(self):
+        before = after = 0
+        kept = {f'{environment.DIR}/{name}' for name in ('backup/boot_a.img', 'install.log')}
+        for at in range(1, 100):
+            folder = self.tablet()
+            with self.subTest(at=at), self.power_cut(at) as left:
+                try:
+                    self.update(folder)
+                except Stop:
+                    pass
+            found = self.started(folder)
+            self.assertIn(found, [(OLD.directory, OLD.version), (NEW.directory, NEW.version)])
+            before, after = before + (found[1] == OLD.version), after + (found[1] == NEW.version)
+            if left[0] > 0:
+                break
+            self.update(folder)
+            self.assertEqual(self.started(folder), (NEW.directory, NEW.version))
+            self.assertEqual({name for name in self.held(folder) if name != environment.MENU},
+                             kept | {f'{NEW.directory}/{name}' for name in environment.ENV})
+        self.assertTrue(before > 8 and after > 2, (before, after))
+
+
+class Menu(unittest.TestCase):
+    def test_only_the_installers_entry_changes(self):
+        first = environment.set_installer(MENU, 'EFI/piano-installer/a', 'console=tty0 quoted="x"')
+        self.assertTrue(first.startswith(MENU))
+        self.assertIsNone(environment.installer_directory(MENU))
+        self.assertEqual(environment.installer_directory(first), 'EFI/piano-installer/a')
+        tail = '\n[[entry]]\nid = "tools"\npath = "Payloads/x"\nargs = "y"\n'
+        second = environment.set_installer(first + tail, 'EFI/piano-installer/b', r'a=\1')
+        entries = {e['id']: e for e in tomllib.loads(second)['entry']}
+        self.assertEqual((entries['installer']['path'], entries['installer']['args']), ('/EFI/piano-installer/b/Image', r'a=\1'))
+        self.assertTrue(second.endswith(tail) and second.startswith(MENU))
+
+
+if __name__ == '__main__':
+    unittest.main()
