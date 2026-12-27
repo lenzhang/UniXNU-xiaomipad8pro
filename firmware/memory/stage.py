@@ -39,5 +39,23 @@ def stage(board):
     memory.write_text(source)
 
 
+def stage_loader(driver):
+    """Install after DarwinBoot's numbered patches in the fresh private copy."""
+    source = driver / 'DarwinBoot.c'
+    text = source.read_text()
+    # The bodies come from the external DarwinBoot pin. Remove only the old
+    # run finder and its caller, keeping the intervening diagnostics.
+    if '#include "PianoMemoryAdt.inc"' not in text:
+        raise ValueError('Missing DarwinBoot live handoff patch')
+    for name in ('AllocateWindowLegacy', 'RunEnd'):
+        pattern = rf'(?ms)^STATIC[ \t\n]+[A-Z0-9_]+[ \t\n]+{name} *\(.*?^\}}\n'
+        text, count = re.subn(pattern, '', text)
+        if count != 1:
+            raise ValueError(f'Expected the superseded {name} in {source}')
+    source.write_text(text)
+    for name in ('PianoMemoryFdt.h', 'PianoMemoryFdt.c', 'PianoBoard.h', 'PianoMemoryAdt.inc', 'MemoryPlan.h'):
+        shutil.copyfile(SOURCE / name, driver / name)
+
+
 if __name__ == '__main__':
-    stage(Path(sys.argv[1]))
+    {'board': stage, 'loader': stage_loader}[sys.argv[1]](Path(sys.argv[2]))

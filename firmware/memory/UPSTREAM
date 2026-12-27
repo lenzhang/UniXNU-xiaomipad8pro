@@ -15,6 +15,9 @@ tools/fw-stage-profile.py -> stage.py
 boot/darwin/DarwinLoader.c and boot/darwin/MemoryHandoff.inc -> MemoryPlan.h
     Adapt bank conversion and final ownership rules to DarwinBoot's existing
     placement, allocation, DMA exclusion and fixed ADT properties.
+boot/darwin/DarwinBundle.c and DarwinBundle.h -> PianoMemoryAdt.inc
+    Grow the in-memory ADT, preserve sibling properties and refresh offsets
+    before payload placement. Include the Piano panic store and DMA slots.
 tests/boot/{memory_oracle.py,test_dynamic_memory.c,test_dynamic_memory.py,test_memory_map.py}
     -> tests/bootram/ (Piano host inputs, real handoff and ADT encoder).
 
