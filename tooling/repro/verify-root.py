@@ -107,9 +107,13 @@ def main(argv=None):
     ok(f'manifest at block 0 recomputed and equal (sha256 {hashlib.sha256(expect).hexdigest()[:16]}...)')
     if a.manifest_json:
         m = json.loads(a.manifest_json.read_text())
-        if m.get('digest') != sw['file_manifest']['digest']:
-            fail(f'the SystemOS file manifest {m.get("digest")} is not the pin {sw["file_manifest"]["digest"]}')
-        ok('SystemOS file-level manifest equals the pin')
+        pin = sw.get('file_manifest')
+        if pin is None:
+            print(f'note  {a.pins.name} pins no SystemOS file-level manifest yet: this one is {m["digest"]}')
+        elif m.get('digest') != pin['digest']:
+            fail(f'the SystemOS file manifest {m.get("digest")} is not the pin {pin["digest"]}')
+        else:
+            ok('SystemOS file-level manifest equals the pin')
     else:
         print('note  SystemOS file-level manifest not checked here: sudo python3 tooling/repro/volume-manifest.py --image '
               f'{r / "systemos.img"} --compare {a.pins}')
@@ -130,7 +134,9 @@ def main(argv=None):
     whole = full_hash.hexdigest()
     if whole != record.get('image_sha256'):
         fail('root.json image_sha256 differs from the SHA-256 of root.img')
-    print(f'PASS: root image {whole} (this build\'s own; the reference build was {pins["image"]["reference_build"]["sha256"][:16]}...)')
+    reference = pins['image'].get('reference_build')
+    print(f'PASS: root image {whole} (this build\'s own'
+          + (f'; the reference build was {reference["sha256"][:16]}...)' if reference else ')'))
     return 0
 
 

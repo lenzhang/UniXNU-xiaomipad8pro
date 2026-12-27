@@ -1,0 +1,141 @@
+{
+ "schema": 1,
+ "comment": "macOS 27.3.1 mac17j inputs selected by K273_PINS. Only names, sizes, UUIDs and digests are recorded.",
+ "ipsw": {
+  "product_version": "27.3.1",
+  "build": "26C91",
+  "identity": "k114cap",
+  "url": "https://updates.cdn-apple.com/2026FallFCS/b4fd2908-58c9-4027-b19b-0a631089ba22/UniversalMac_27.3.1_26C91_Restore.ipsw",
+  "size": 25731481818,
+  "server_sha256": "92b0957141a4685d6beed7c9b8c58b2384ca18c28c3bac627b0aa9e0c45845e8",
+  "build_manifest_sha256": "c041140b13e70c8619aa6cddd5ec73adc9bcae198af2b1c9c48527b915fe2182"
+ },
+ "members": [
+  {
+   "component": "KernelCache",
+   "path": "kernelcache.release.mac17j",
+   "file": "kernelcache.release.mac17j",
+   "size": 32747338,
+   "crc32": "9538e049",
+   "sha256": "321f5be074bcac6e00c3f75574d43b8a0a00aa1582df569610c5b574d8633652"
+  },
+  {
+   "component": "DeviceTree",
+   "path": "Firmware/all_flash/DeviceTree.k114cap.im4p",
+   "file": "DeviceTree.k114cap.im4p",
+   "size": 106627,
+   "crc32": "232d2bb6",
+   "sha256": "0b222bf170e47e5ca415c5fea244e524e9a427cd2a4436d50e4ba75b18f16c57"
+  },
+  {
+   "component": "StaticTrustCache",
+   "path": "Firmware/141-78788-090.dmg.aea.trustcache",
+   "file": "141-78788-090.dmg.aea.trustcache",
+   "size": 445897,
+   "crc32": "137308cb",
+   "sha256": "24f64ad4ac053b40ed244c3db3f40dd0e86254f24448c67351f910b39feb50e8"
+  },
+  {
+   "component": "Cryptex1,SystemTrustCache",
+   "path": "Firmware/141-78703-092.dmg.aea.trustcache",
+   "file": "141-78703-092.dmg.aea.trustcache",
+   "size": 3503,
+   "crc32": "c4f03f98",
+   "sha256": "3cbee5c51211d7da87dd1aafd4b8988501ffa38ff81b004677cdeec7396a7996"
+  },
+  {
+   "component": "Cryptex1,AppTrustCache",
+   "path": "Firmware/141-78526-093.dmg.trustcache",
+   "file": "141-78526-093.dmg.trustcache",
+   "size": 2135,
+   "crc32": "67e1f3e7",
+   "sha256": "96c0c299ed764814e1c5a3c526105ff9691c36058411edc9e2eddefc9bfe1165"
+  },
+  {
+   "component": "SystemVolume",
+   "path": "Firmware/141-78788-090.dmg.aea.root_hash",
+   "file": "141-78788-090.dmg.aea.root_hash",
+   "size": 229,
+   "crc32": "fb30499d",
+   "sha256": "0f925a7a10dde12262e7dcd87a7274411758d8283bb0cbcaa86c522a70fd13be"
+  },
+  {
+   "component": "Cryptex1,SystemVolume",
+   "path": "Firmware/141-78703-092.dmg.aea.root_hash",
+   "file": "141-78703-092.dmg.aea.root_hash",
+   "size": 229,
+   "crc32": "0299badb",
+   "sha256": "9bbdaa6afadca1e0b415b3d648a84b9f0ba430f5de6d6bf66c376f077e28516c"
+  },
+  {
+   "component": "Cryptex1,AppVolume",
+   "path": "Firmware/141-78526-093.dmg.root_hash",
+   "file": "141-78526-093.dmg.root_hash",
+   "size": 229,
+   "crc32": "6b555b50",
+   "sha256": "a5a4cad34bf2c5a08e95b84de0f2f45daa135387858e8d9c37a279ce0d3474ed"
+  },
+  {
+   "component": "Cryptex1,AppOS",
+   "path": "141-78526-093.dmg",
+   "file": "141-78526-093.dmg",
+   "size": 52428800,
+   "crc32": "18c361d2",
+   "sha256": "dce4486e4d8e380b32fff4500e10c60cd97ede2dccfa8a5e2b63f7a85d31a326"
+  },
+  {
+   "component": "Cryptex1,SystemOS",
+   "path": "141-78703-092.dmg.aea",
+   "file": "141-78703-092.dmg.aea",
+   "size": 2415919104,
+   "crc32": "ef36e444",
+   "sha256": "5c18e5344b1b16dad78d7b54aab63cd08e1756e99ada910ff8e36e661639517f",
+   "decrypted": {
+    "file": "141-78703-092.dmg",
+    "size": 2923429888,
+    "sha256": "fb1c25bc24936addb7dbf524db6d57fb552abf5fdb4598d2631bbd28d5d2c4fc"
+   }
+  },
+  {
+   "component": "OS",
+   "path": "141-78788-090.dmg.aea",
+   "file": "141-78788-090.dmg.aea",
+   "size": 11274289152,
+   "crc32": "eff4f5ac",
+   "sha256": "5c7cb6de73fd0618ea83e461511de603c46048411ff5d2c888e7bbfb1e741a99",
+   "decrypted": {
+    "file": "141-78788-090.dmg",
+    "size": 14392754176,
+    "sha256": "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02"
+   }
+  }
+ ],
+ "kernelcache": {
+  "from": "kernelcache.release.mac17j",
+  "file": "kc/kc273-mac17j.bin",
+  "size": 124583936,
+  "sha256": "0c825660283362c6cfaf03a042f4d3e819d1c83d75b9d8fef980db0965157b87"
+ },
+ "root": {
+  "os_window": {
+   "from": "141-78788-090.dmg",
+   "offset": 1048576,
+   "size": 14392754176,
+   "sha256": "efda5932e82e16be774cc93f6fb75072dfc8033f44f2c4a7bcfd0ebc90679f02",
+   "volume_uuid": "F0E48403-5DA1-4FCB-9A47-9ECA8B7D9D5A",
+   "reproducible": true
+  },
+  "systemos": {
+   "size": 6442450944,
+   "offset": 14393802752,
+   "reproducible": false,
+   "why": "make-systemos.sh runs newfs_apfs (a random container and volume UUID) and ditto into the new volume (creation times, allocation order, compression choices of the host): no two runs give the same bytes. Check the file-level manifest instead (tooling/repro/volume-manifest.py). The volume UUID of a local rebuild is its own: it flows into root.json and from there into the ADT and ESP arguments (PIANO_SYSTEMOS_UUID), so it never has to equal ours. No file manifest is pinned for this build yet: the first make-systemos.sh run records its digest."
+  },
+  "image": {
+   "size": 20836253696
+  },
+  "trust": {
+   "base_bundle_sha256": "2b87b2241090c90508f26c8ca33129f7540922481a102359e99cf0adf00d10d6"
+  }
+ }
+}

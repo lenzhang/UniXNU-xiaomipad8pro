@@ -326,7 +326,7 @@ class ChecksumContracts(unittest.TestCase):
             self.assertEqual(unreadable, [])
             self.assertEqual(manifest['digest'], sha256('\n'.join(lines).encode()))
             self.assertEqual(manifest['file_bytes'], 8)
-            write(pin, json.dumps({'systemos': {'file_manifest': manifest}}).encode())
+            write(pin, json.dumps({'root': {'systemos': {'file_manifest': manifest}}}).encode())
             compare = ('--compare', str(pin))
             os.utime(first, (1, 1))
             self.assertEqual(walk(*compare), before)

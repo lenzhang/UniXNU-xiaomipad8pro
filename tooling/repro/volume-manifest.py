@@ -6,8 +6,9 @@ allocation order, so two runs of tooling/k273/make-systemos.sh never give the sa
   volume-manifest.py MOUNTPOINT [--json OUT.json] [--lines OUT.txt]
   volume-manifest.py --image IMAGE.img [--json OUT.json] [--lines OUT.txt]    attach IMAGE read-only (hdiutil, ownership on), walk it,
                                                                                detach; the image file is never written
-  volume-manifest.py ... --compare PINS.json      exit 1 unless the digest equals PINS.json's systemos.file_manifest (per-group
-                                                  digests name where a mismatch is)
+  volume-manifest.py ... --compare PINS.json      exit 1 unless the digest equals PINS.json's root.systemos.file_manifest (per-group
+                                                  digests name where a mismatch is). A build that pins none yet: the
+                                                  digest is reported to be recorded there, exit 0
 
 One line per entry, sorted by path (relative to the volume root, never following links):
   d MODE UID GID FLAGS PATH            directory
@@ -142,7 +143,10 @@ def main():
         a.json.write_text(json.dumps(s, indent=1) + '\n')
     print(f'manifest: {s["entries"]} entries {s["counts"]}, {s["file_bytes"]} file bytes, digest {s["digest"]}')
     if a.compare:
-        pin = json.loads(a.compare.read_text())['systemos']['file_manifest']
+        pin = json.loads(a.compare.read_text())['root']['systemos'].get('file_manifest')
+        if pin is None:
+            print(f'note  {a.compare.name} pins no file-level manifest for this build yet: record this digest there')
+            return
         if s['digest'] != pin['digest']:
             bad = sorted(k for k in set(pin['groups']) | set(s['groups']) if pin['groups'].get(k) != s['groups'].get(k))
             print(f'MISMATCH: digest {s["digest"]}, the pin is {pin["digest"]}; groups that differ: {", ".join(bad[:20])}')

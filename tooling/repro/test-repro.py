@@ -37,6 +37,7 @@ from pathlib import Path
 D = Path(__file__).resolve().parents[2]
 R = D / 'tooling/repro'
 PINS = json.loads((R / 'pins.json').read_text())
+BUILDS = {path.name: json.loads(path.read_text()) for path in sorted(R.glob('pins*.json'))}
 HEX64 = re.compile(r'[0-9a-f]{64}')
 
 
@@ -105,27 +106,55 @@ class Pins(unittest.TestCase):
         adt = (D / 'configs/k273-adt.toml').read_text()
         self.assertIn(f'"root_match_volume_uuid" = "{PINS["root"]["os_window"]["volume_uuid"]}"', adt)
 
+    def test_every_build_is_complete(self):
+        self.assertIn('pins-26c91.json', BUILDS)
+        for name, pins in BUILDS.items():
+            with self.subTest(pins=name):
+                self.assertEqual([m['component'] for m in pins['members']], [m['component'] for m in PINS['members']])
+                self.assertIn(f'_{pins["ipsw"]["product_version"]}_{pins["ipsw"]["build"]}_', pins['ipsw']['url'])
+                members = {m['component']: m for m in pins['members']}
+                for m in pins['members']:
+                    self.assertEqual(Path(m['path']).name, m['file'])
+                    for part in (m, m.get('decrypted', m)):
+                        self.assertRegex(part['sha256'], HEX64)
+                        self.assertGreater(part['size'], 0)
+                kernel, window = pins['kernelcache'], pins['root']['os_window']
+                self.assertEqual(kernel['from'], members['KernelCache']['file'])
+                self.assertEqual((window['from'], window['size'], window['sha256']),
+                                 tuple(members['OS']['decrypted'][k] for k in ('file', 'size', 'sha256')))
+                self.assertEqual(str(uuid.UUID(window['volume_uuid'])).upper(), window['volume_uuid'])
+        for value in (lambda p: p['ipsw']['build'], lambda p: p['kernelcache']['sha256'], lambda p: p['root']['os_window']['volume_uuid']):
+            self.assertEqual(len({value(p) for p in BUILDS.values()}), len(BUILDS), 'two builds share an identity')
+
     def test_root_layout_and_reference_manifest(self):
-        r = PINS['root']
         mib = 1 << 20
-        self.assertEqual(r['os_window']['offset'], mib)
-        self.assertEqual(r['systemos']['offset'], mib + (r['os_window']['size'] + mib - 1) // mib * mib)
-        windows = [{'name': 'OS', 'offset': r['os_window']['offset'], 'size': r['os_window']['size'], 'sha256': r['os_window']['sha256']},
-                   {'name': 'SystemOS', 'offset': r['systemos']['offset'], 'size': r['systemos']['size'],
-                    'sha256': r['systemos']['reference_build']['sha256']}]
-        header, total = vr.manifest_bytes(windows)
-        self.assertEqual(total, r['image']['size'])
-        self.assertEqual(hashlib.sha256(header).hexdigest(), r['image']['reference_build']['manifest_sha256'])
-        fm = r['systemos']['file_manifest']
-        self.assertRegex(fm['digest'], HEX64)
-        self.assertEqual(fm['entries'], sum(fm['counts'].values()))
-        self.assertFalse(r['systemos']['reproducible'])
+        for name, pins in BUILDS.items():
+            with self.subTest(pins=name):
+                r = pins['root']
+                self.assertEqual(r['os_window']['offset'], mib)
+                self.assertEqual(r['systemos']['offset'], mib + (r['os_window']['size'] + mib - 1) // mib * mib)
+                reference = r['systemos'].get('reference_build', {'sha256': '0' * 64})
+                windows = [{'name': 'OS', 'offset': r['os_window']['offset'], 'size': r['os_window']['size'],
+                            'sha256': r['os_window']['sha256']},
+                           {'name': 'SystemOS', 'offset': r['systemos']['offset'], 'size': r['systemos']['size'],
+                            'sha256': reference['sha256']}]
+                header, total = vr.manifest_bytes(windows)
+                self.assertEqual(total, r['image']['size'])
+                self.assertFalse(r['systemos']['reproducible'])
+                # a build is pinned before anybody made its SystemOS: then neither the reference nor the file manifest is there
+                fm = r['systemos'].get('file_manifest')
+                self.assertEqual({fm is None}, {'reference_build' not in r['systemos'], 'reference_build' not in r['image']})
+                if fm:
+                    self.assertEqual(hashlib.sha256(header).hexdigest(), r['image']['reference_build']['manifest_sha256'])
+                    self.assertRegex(fm['digest'], HEX64)
+                    self.assertEqual(fm['entries'], sum(fm['counts'].values()))
 
     def test_no_payload_in_the_pins(self):
         # hashes, sizes, names and URLs only: no long base64 or hex blobs beyond sha256 length
-        text = (R / 'pins.json').read_text()
-        self.assertIsNone(re.search(r'[A-Za-z0-9+/=]{100,}', text))
-        self.assertNotIn('base64:', text)
+        for name in BUILDS:
+            text = (R / name).read_text()
+            self.assertIsNone(re.search(r'[A-Za-z0-9+/=]{100,}', text), name)
+            self.assertNotIn('base64:', text, name)
 
 
 class LocalIpsw(unittest.TestCase):
@@ -302,6 +331,40 @@ class VerifyRoot(unittest.TestCase):
                 vr.main([str(tmp), '--pins', str(pins), '--quick'])
             self.assertIn('block 0', out.getvalue())
 
+    def test_the_systemos_manifest_is_compared_or_reported_for_the_first_time(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            path = self.build(tmp)
+            (tmp / 'tree').mkdir()
+            (tmp / 'tree/file').write_text('content')
+            made = tmp / 'made.json'
+            pins = json.loads(path.read_text())
+
+            def both():
+                """The two steps of fetch-and-build.sh: compare the new volume, then verify the root image made with it."""
+                path.write_text(json.dumps(pins))
+                with redirect_stdout(io.StringIO()) as out:
+                    argv, sys.argv = sys.argv, ['volume-manifest.py', str(tmp / 'tree'), '--json', str(made), '--compare', str(path)]
+                    try:
+                        vm.main()
+                    finally:
+                        sys.argv = argv
+                    self.assertEqual(vr.main([str(tmp), '--pins', str(path), '--manifest-json', str(made)]), 0)
+                return out.getvalue()
+
+            for part in (pins['root']['systemos'], pins['root']['image']):
+                part.pop('reference_build')
+            del pins['root']['systemos']['file_manifest']
+            text = both()
+            manifest = json.loads(made.read_text())
+            self.assertEqual(text.count(manifest['digest']), 2, text)
+            self.assertIn('PASS', text)
+            pins['root']['systemos']['file_manifest'] = manifest
+            self.assertIn('ok: the file-level manifest equals the pin', both())
+            (tmp / 'tree/file').write_text('changed')
+            with self.assertRaises(SystemExit):
+                both()
+
     def test_full_verification_checks_padding_against_recorded_image_hash(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
@@ -449,7 +512,8 @@ class Scripts(unittest.TestCase):
             pins_path = fixture / 'pins.json'
             env = dict(os.environ, K273_KERNEL=str(kernel), K273_KC=str(kernel), K273_INPUTS=str(root.parent),
                        K273_ROOT='k273', PIANO_KC_ONLY='0', PIANO_EXTRA_ARGS='', K273_ROOT_PART='')
-            for name, expected in [('pins.json', 'linux_data'), ('pins-26c60.json', 'linux_rootfs')]:
+            for name, expected in [('pins.json', 'linux_data'), ('pins-26c60.json', 'linux_rootfs'),
+                                   ('pins-26c91.json', 'linux_rootfs')]:
                 with self.subTest(pins=name):
                     pins_path.write_bytes((R / name).read_bytes())
                     pins = json.loads(pins_path.read_text())
