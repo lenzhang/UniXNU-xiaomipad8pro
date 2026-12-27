@@ -59,6 +59,13 @@ int main(void)
   REQUIRE(info.chip_id == 0x44050001u, "chip_id %#x, want the A830's 0x44050001", info.chip_id);
   REQUIRE(info.flags & NativeAdrenoDeviceClientIova, "DeviceInfo without ClientIova");
 
+  mach_vm_address_t view = 0;
+  mach_vm_size_t viewBytes = 0;
+  REQUIRE(IOConnectMapMemory64(conn, NativeAdrenoProgressType, mach_task_self(), &view, &viewBytes, kIOMapAnywhere | kIOMapReadOnly) == KERN_SUCCESS &&
+          viewBytes >= sizeof(NativeAdrenoAbiProgress), "IOConnectMapMemory64(progress page)");
+  const NativeAdrenoAbiProgress *progress = (const NativeAdrenoAbiProgress *)(uintptr_t)view;
+  REQUIRE(progress->generation && !progress->reclaimed, "a new connection's progress page");
+
   struct NativeAdrenoAbiQueue create = {};
   struct NativeAdrenoAbiQueueReply queue = {};
   REQUIRE(call(NativeAdrenoMethodCreateQueue, &create, sizeof create, &queue, sizeof queue) == KERN_SUCCESS && queue.queue, "CreateQueue");
@@ -119,6 +126,9 @@ int main(void)
     struct NativeAdrenoAbiWaitFence wait = {fence.fence, 1000000000ull};
     REQUIRE(call(NativeAdrenoMethodWaitFence, &wait, sizeof wait, NULL, 0) == KERN_SUCCESS, "WaitFence (out of line)");
   }
+  REQUIRE(NativeAdrenoAbiFenceSucceeded(progress, queue.queue, fence.fence) && NativeAdrenoAbiFenceSucceeded(progress, queue.queue, before) &&
+          !NativeAdrenoAbiFenceSucceeded(progress, queue.queue, fence.fence + 1) && !NativeAdrenoAbiFenceSucceeded(progress, 0, fence.fence),
+          "the page: fence %llu of queue %llu, and no other", (unsigned long long)fence.fence, (unsigned long long)queue.queue);
   printf("PASS: out-of-line SubmitJob of %zu bytes (%u pins)\n", sizeof large, many);
   struct NativeAdrenoAbiTimestamp stamp = {};
   REQUIRE(call(NativeAdrenoMethodGetTimestamp, NULL, 0, &stamp, sizeof stamp) == KERN_SUCCESS, "GetTimestamp");
@@ -160,15 +170,21 @@ int main(void)
   REQUIRE(call(NativeAdrenoMethodBoSetPurgeable, &purge, sizeof purge, &previous, sizeof previous) == KERN_SUCCESS &&
           previous.previous_state == NativeAdrenoPurgeableEmpty, "BoSetPurgeable NonVolatile returns Empty");
   struct NativeAdrenoAbiBoFree freeing = {bo.handle};
+  struct NativeAdrenoAbiBoFreeReply freed = {UINT64_MAX};
+  REQUIRE(call(NativeAdrenoMethodBoFree, &freeing, sizeof freeing, &freed, sizeof freed) == KERN_SUCCESS && !freed.sequence, "BoFree with its reply");
+  REQUIRE(call(NativeAdrenoMethodBoAlloc, &alloc, sizeof alloc, &bo, sizeof bo) == KERN_SUCCESS, "BoAlloc after the free");
+  freeing.handle = bo.handle;
   REQUIRE(call(NativeAdrenoMethodBoFree, &freeing, sizeof freeing, NULL, 0) == KERN_SUCCESS, "BoFree");
   REQUIRE(call(NativeAdrenoMethodCloseQueue, &queue, sizeof queue, NULL, 0) == KERN_SUCCESS, "CloseQueue");
   REQUIRE(IOServiceClose(conn) == KERN_SUCCESS, "IOServiceClose");
+  REQUIRE(!progress->generation && !NativeAdrenoAbiFenceSucceeded(progress, queue.queue, fence.fence), "a closed connection's page proves nothing");
   printf("PASS: NativeAdreno ABI v6 handshake over IOKit (%s, versioned open, tunnel selector %u): Query v%u (in %u / out %u bits, max BO %llu MiB), "
          "DeviceInfo chip %#x GMEM %u KiB VA %#llx+%#llx HBB %u UBWC %u flags %#x, queue, 64 KiB BO at %#llx, CPU lease, %u submits of %zu bytes -> "
          "fence %llu retired, timestamp, status; obsolete open and selectors refused\n",
          name, admitted, params.abi_version, params.input_bits, params.output_bits, (unsigned long long)(params.max_bo_bytes >> 20), info.chip_id,
          info.gmem_bytes >> 10, (unsigned long long)info.va_start, (unsigned long long)info.va_size, info.highest_bank_bit, info.ubwc_version,
          info.flags, (unsigned long long)mapped.iova, frames, sizeof wire, (unsigned long long)fence.fence);
+  puts("PASS: progress page: this queue's fences only, nothing after the close; BoFree with and without its reply");
   puts("PASS: v5 priority, notes, surface generation and purgeable BOs");
   return 0;
 }
