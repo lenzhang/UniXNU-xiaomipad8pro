@@ -1,27 +1,40 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// AppleKeyStore for an ephemeral offline fixture: a notification service (the public IOKit matching class used by
-// MKBEventsRegister) and, only when sheng-aks=1 is set, a user client that answers the state queries of the unchanged
-// libaks/MobileKeyBag truthfully for this environment: no keybag, no passcode, nothing locked. Key wrapping is software,
-// keyed from the platform identity, so the keychain works and its items survive a restart. Nothing protects that identity:
-// this offers no hardware data protection and must not be taken for secure storage. Keybag, passcode and reference-key
-// operations stay unsupported.
+// Copyright (c) 2026, NativeKeyStoreEvents contributors. All rights reserved.
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+// A software AppleKeyStore for a machine without a Secure Enclave: a notification service (the public IOKit matching class used by
+// MKBEventsRegister) and a user client that gives the unchanged libaks/MobileKeyBag each account's software keybag, a screen lock
+// that only the account's password opens, and key wrapping. Keys are wrapped in software, keyed from the platform identity, so the
+// keychain works and its items survive a restart. Nothing protects that identity: this offers no hardware data protection and must
+// not be taken for secure storage. FileVault / SecureToken (74..78, 84, 85), reference keys (43) and attestation stay unsupported.
 //
 // UniXNU-piano (package/AppleKeyStoreState/UPSTREAM): the service exists only with piano-aks=1 (native_aks_state_enabled; no
-// service at all otherwise, as before this driver), is named AppleKeyStore so libaks's first lookup
-// (IOService:/IOResources/AppleKeyStore) finds it, and answers ONLY the selectors below. Every other selector, including the
-// upstream's bag/unlock bookkeeping (4, 5, 9, 12, 13, 55, 102: unload/set-system/unlock-device/unlock-bag/lock-bag/unload-session),
-// returns kAksError, the code libaks returns by itself when it has no connection: their callers (keybagd, loginwindow's
-// authorization, opendirectoryd, secd's backup paths) see exactly the answer of a system without an AppleKeyStore. Selector
-// numbers re-read from macOS 27.3 (26C5035r) AppleKeyStore.framework (UPSTREAM).
+// service at all otherwise), is named AppleKeyStore so libaks's first lookup (IOService:/IOResources/AppleKeyStore) finds it.
+// Every selector not below returns kAksError, the code libaks returns by itself when it has no connection. The bag, lock and
+// configuration calls are adapted from onepluspad-2pro-macos's KeyStoreStandIn.cpp (UPSTREAM), whose argument layouts they use.
+//
+// Error codes are part of the contract. Apple's published Security sources (securityd/SecKeybagSupport.c ks_crypt, SecItemDb.c)
+// take kAksError from unwrap as "can't be decrypted on this device, ever" and delete the keychain item, and kIOReturnNotPermitted as
+// "keychain is locked". So kAksError answers unwrap only for a blob whose tag does not verify; a closed bag, a caller that may not
+// use it and a missing identity answer something else.
+//
+// Who may ask follows the entitlements AppleSEPKeyStore checks (kClientPolicy): opening the service and reading states needs none.
 //
 // Answers (selectors and layouts read from the unchanged target's libaks/MobileKeyBag, see docs/touch-nt36532e.md; the set that is
 // enough for the system daemons on iOS 16.7 was established on hardware by github.com/dipa-studio/ios-sweet, whose notes document it):
 //   0                                          open handshake (libaks closes the connection when it fails)
 //   26, 27, 101                                aks_assert_hold / aks_assert_drop / aks_assert_consume: succeed, no outputs
-//   14       aks_get_system                        scalar out: system keybag handle 0 (keybagd then needs no systembag.kb)
-//   7        aks_get_lock_state(device)            scalar out: bit 2 = unlocked since boot
-//   17, 35   aks_get_(extended_)device_state       struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
-//            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4, sls = lock state (0 unlocked; 3 would be "no passcode").
+//   2, 6     aks_create_bag, aks_load_bag          scalar out: handle 1, this connection's staging bag; 6 takes the saved bag
+//   3        aks_save_bag                          scalar in: bag; struct out: the saved bag (KeyStoreUsers.h)
+//   5        aks_set_system                        scalars in: staging bag, uid: registers it as that account's (-uid)
+//   4, 13    aks_unload_bag, aks_lock_bag          scalar in: bag: the account's keys close
+//   12       aks_unlock_bag                        succeeds only for a bag that is open; the password comes with 9
+//   8, 32    aks_lock_device, at once              scalar in: bag: the screen locks after the lock delay, or now
+//   9        aks_unlock_device                     scalars in: bag, address and length of the password, whether it is a context
+//   15       aks_change_secret                     scalars in: bag, -, -, old and new password (address, length), ...; scalar out 0
+//   14       aks_get_system                        scalar out: the system bag 0 (keybagd then needs no systembag.kb), or -uid
+//   7        aks_get_lock_state                    scalar out: bit 0 = locked, bit 2 = unlocked since boot
+//   17, 35, 142  aks_get_(extended_)device_state   struct out: DER SET{ SEQUENCE{ UTF8String key, INTEGER value } ... }
+//            keys ss sls sb sfa sgs sas sgpe srcd sms bh; ss = 4 once unlocked since boot, sls 0 unlocked, 1 locked, 2 locking.
 //   10       aks_wrap_key                          scalars in: bag, class; scalar out: class; struct in: key; struct out: blob
 //   11       aks_unwrap_key                        scalars in: bag, class; struct in: blob; struct out: key
 //   23       aks_get_bag_uuid                      scalar in: bag; struct out: 16 bytes derived from the identity
@@ -30,125 +43,131 @@
 //   84 op 0x1a aks_fv_sidp_status               struct out: DER SEQUENCE{ OCTET STRING(21 zero bytes) }, the unprovisioned SIDP
 //            status the SEP returns; Setup Assistant's init gate treats every rc but 0/0xe00002e6 as bad security state. The
 //            other fv ops of the multiplexer (0x11 owner-exists, 0x1c, 7/8/0xc/0xd the FileVault stash path) stay refused.
-//   31       aks_get_configuration                 scalar in: user id; struct out: DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
+//   31       aks_get_configuration                 scalar in: bag; struct out: DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
 //            (UniXNU-piano). MobileKeyBag builds the GracePeriod dictionary from it; the Lock Screen settings extension
-//            force-unwraps that value and traps without it. Only the grace period is described, as 0 ("require the password
-//            immediately"): the value loginwindow, sysadminctl and MKBScreenLockEnabled already act on when the configuration
-//            is missing, the strictest one, and fixed (aks_set_configuration, 30, stays refused: there is no SEP to verify who
-//            changes it). No other key: no config flags (loginwindow keeps its own migration decision), no unlock-attempt
-//            limit or backoff (this service counts no attempts), no escrow periods, no keybag user/group identity, no passcode
-//            generation.
+//            force-unwraps that value and traps without it. Without a saved lock delay only the grace period is described, as 0
+//            ("require the password immediately"): the value loginwindow, sysadminctl and MKBScreenLockEnabled already act on when
+//            the configuration is missing, and no config flags, so loginwindow keeps its own migration decision. A saved delay
+//            comes with "cf" 1 (kMKBConfigFlagGracePeriodSet): without it loginwindow resets the delay from the screen saver
+//            preferences. No other key: no unlock-attempt limit or backoff (this service counts no attempts), no escrow periods, no
+//            keybag user/group identity, no passcode generation.
+//   30       aks_set_configuration                 scalars in: bag, address and length of a DER SET{ "gp", ["p"] }: saves the
+//            account's lock delay (KeyStoreConfig.h) for its password, or for loginwindow's com.apple.keystore.config.set.
+#include "KeyStoreBoard.h"
+#include "KeyStoreConfig.h"
+#include "KeyStoreCrypto.h"
+#include "KeyStoreDer.h"
+#include "KeyStorePassword.h"
+#include "KeyStoreUsers.h"
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
-extern "C" void native_keyevents_open_refused(void);
-extern "C" bool native_aks_state_enabled(void);
-extern "C" uint32_t native_aks_lock_state(void);
-extern "C" void native_aks_call(uint32_t selector, int32_t result);
-extern "C" void native_aks_opened(void);
-extern "C" size_t native_aks_device_id(uint8_t *out, size_t capacity);
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/copyio.h>
+#include <sys/kauth.h>
+using namespace pianoaks;
 
 namespace {
+constexpr uint32_t kSelCreateBag = 2, kSelSaveBag = 3, kSelUnloadBag = 4, kSelSetSystem = 5, kSelLoadBag = 6;
+constexpr uint32_t kSelLockDevice = 8, kSelUnlockDevice = 9, kSelUnlockBag = 12, kSelLockBag = 13, kSelChangeSecret = 15;
+constexpr uint32_t kSelLockDeviceNow = 32, kSelSetConfiguration = 30, kSelInternalState = 142;
 constexpr uint32_t kSelLockState = 7, kSelGetSystem = 14, kSelDeviceState = 17, kSelExtendedDeviceState = 35;
 constexpr uint32_t kSelWrapKey = 10, kSelUnwrapKey = 11, kSelBagUuid = 23, kSelGeneration = 40, kSelCacheFlow = 160;
 constexpr uint32_t kSelConfiguration = 31;                             // aks_get_configuration
-constexpr uint64_t kGracePeriodImmediate = 0;                          // seconds; INT_MAX would be "screen lock off"
+constexpr int64_t kGracePeriodImmediate = 0;                           // seconds; kMaxGracePeriod would be "screen lock off"
+constexpr int64_t kConfigFlagGracePeriodSet = 1;
 constexpr uint32_t kSelFvMultiplexer = 84;                             // dispatched by scalarIn[0] = fv op
 constexpr uint64_t kFvOpSidpStatus = 0x1a;                             // aks_fv_sidp_status
 // DER SEQUENCE(0x17){ OCTET STRING(0x15) } of 21 zero bytes: an unprovisioned SIDP status (provisioned=0, initialized=0).
 constexpr uint8_t kFvSidpStatusReply[25] = {0x30, 0x17, 0x04, 0x15};   // the remaining 21 bytes are zero-initialized
 constexpr size_t kTagBytes = 8, kMaxKeyBytes = 256;
-constexpr uint64_t kUnlockedSinceBoot = 4;
+constexpr size_t kMaxSecretBytes = 1024;        // loginwindow sends strnlen(password, 1024) bytes to MKBUnlockDevice
+constexpr size_t kMaxChangeBytes = 2048;        // a configuration change: the lock delay and a password
+constexpr uint64_t kLockedState = 1, kUnlockedSinceBoot = 4;
+constexpr int64_t kLockingState = 2;            // MobileKeyBag's "locking": a lock requested, its delay running
 constexpr uint32_t kStateFlags = 4;
 constexpr uint64_t kSystemHandle = 0;
-constexpr IOReturn kAksError = (IOReturn)0xe00002bc;   // what libaks reports itself when the connection is missing
 
-// Self-contained so wrapping does not depend on when the kernel's crypto provider registers.
-class Sha256 {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    uint8_t buffer[64];
-    uint64_t total = 0;
-    size_t fill = 0;
-    static uint32_t rotate(uint32_t v, unsigned n) { return (v >> n) | (v << (32 - n)); }
-    void block(const uint8_t *p) {
-        static const uint32_t k[64] = {
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-        uint32_t w[64];
-        for (unsigned i = 0; i < 16; ++i)
-            w[i] = (uint32_t)p[i * 4] << 24 | (uint32_t)p[i * 4 + 1] << 16 | (uint32_t)p[i * 4 + 2] << 8 | p[i * 4 + 3];
-        for (unsigned i = 16; i < 64; ++i) {
-            uint32_t s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t s[8];
-        for (unsigned i = 0; i < 8; ++i) s[i] = h[i];
-        for (unsigned i = 0; i < 64; ++i) {
-            uint32_t t1 = s[7] + (rotate(s[4], 6) ^ rotate(s[4], 11) ^ rotate(s[4], 25)) +
-                          ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
-            uint32_t t2 = (rotate(s[0], 2) ^ rotate(s[0], 13) ^ rotate(s[0], 22)) +
-                          ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
-            for (unsigned j = 7; j > 0; --j) s[j] = s[j - 1];
-            s[4] += t1;
-            s[0] = t1 + t2;
-        }
-        for (unsigned i = 0; i < 8; ++i) h[i] += s[i];
-    }
+// Entitlements as com.apple.driver.AppleSEPKeyStore's clients hold them (the table and its holders: onepluspad-2pro-macos; secd's
+// is also in Apple's published securityd/entitlements.plist).
+constexpr uint32_t kCapKeys = 1, kCapBags = 2, kCapDevice = 4, kCapConfig = 8, kCapInfo = 16;
+struct ClientRule { const char *entitlement, *also; bool administrator; uint32_t caps; };
+constexpr ClientRule kClientPolicy[] = {
+    {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapKeys},      // secd, securityd_system, coreauthd, ctkd
+    {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapBags},   // applekeystored
+    {"com.apple.keystore.device", nullptr, false, kCapDevice},                  // loginwindow, applekeystored
+    {"com.apple.keystore.config.set", nullptr, false, kCapConfig},              // loginwindow
+    {"com.apple.keystore.info", nullptr, false, kCapInfo},
+};
+uint32_t clientCaps(task_t task, void *security) {
+    const auto entitled = [task](const char *name) {
+        OSObject *value = task ? IOUserClient::copyClientEntitlement(task, name) : nullptr;
+        const bool yes = value == kOSBooleanTrue;
+        if (value) value->release();
+        return yes;
+    };
+    uint32_t caps = 0;
+    for (const ClientRule &rule : kClientPolicy)
+        if (entitled(rule.entitlement) && (!rule.also || entitled(rule.also)) &&
+            (!rule.administrator || IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess))
+            caps |= rule.caps;
+    return caps;
+}
+
+// A password in kernel memory: off the stack, wiped when done.
+class Secret {
+    uint8_t *fBytes = nullptr;
+    size_t fLength = 0;
 public:
-    void update(const void *data, size_t n) {
-        const uint8_t *p = (const uint8_t *)data;
-        total += n;
-        while (n) {
-            if (!fill && n >= sizeof buffer) { block(p); p += sizeof buffer; n -= sizeof buffer; continue; }
-            size_t take = sizeof buffer - fill < n ? sizeof buffer - fill : n;
-            for (size_t i = 0; i < take; ++i) buffer[fill + i] = p[i];
-            fill += take; p += take; n -= take;
-            if (fill == sizeof buffer) { block(buffer); fill = 0; }
-        }
+    Secret() = default;
+    Secret(const Secret &) = delete;
+    Secret &operator=(const Secret &) = delete;
+    ~Secret() { if (fBytes) { wipe(fBytes, fLength); IOFreeData(fBytes, fLength); } }
+    IOReturn read(uint64_t address, uint64_t length, size_t limit) {
+        if (length > limit) return kIOReturnBadArgument;
+        if (!length) return kIOReturnSuccess;
+        fBytes = static_cast<uint8_t *>(IOMallocData((size_t)length));
+        if (!fBytes) return kIOReturnNoMemory;
+        fLength = (size_t)length;
+        return copyin((user_addr_t)address, fBytes, fLength) ? kIOReturnBadArgument : kIOReturnSuccess;
     }
-    void final(uint8_t out[32]) {
-        uint64_t bits = total * 8;
-        const uint8_t one = 0x80, zero = 0;
-        update(&one, 1);
-        while (fill != 56) update(&zero, 1);
-        uint8_t length[8];
-        for (unsigned i = 0; i < 8; ++i) length[i] = (uint8_t)(bits >> (56 - 8 * i));
-        update(length, 8);
-        for (unsigned i = 0; i < 8; ++i)
-            for (unsigned j = 0; j < 4; ++j) out[i * 4 + j] = (uint8_t)(h[i] >> (24 - 8 * j));
-    }
+    const uint8_t *bytes() const { return fBytes; }
+    size_t length() const { return fLength; }
+};
+// The record of an account's password, wiped when done.
+struct PasswordRecord : ShadowHash {
+    bool found;
+    explicit PasswordRecord(uint32_t uid) : ShadowHash{} { found = isUser(uid) && native_aks_password_record(uid, this); }
+    ~PasswordRecord() { wipe(static_cast<ShadowHash *>(this), sizeof(ShadowHash)); }
+    bool matches(const uint8_t *password, size_t length) const { return found && passwordMatches(password, length, *this); }
 };
 
-// The same identity gives the same key at every boot, or existing keychain items could not be opened again.
+// The same identity gives the same key at every boot, or existing keychain items could not be opened again. Derived at each use:
+// a shared copy published without a barrier could hand another CPU a key of zeros, and what that wraps is lost.
 bool deviceKey(uint8_t key[32]) {
-    static uint8_t cached[32];
-    static volatile bool ready;
-    if (!ready) {
-        uint8_t id[32];
-        size_t n = native_aks_device_id(id, sizeof id);
-        if (!n) return false;
-        static const char domain[] = "UniXNU AppleKeyStore v1";
-        Sha256 hash;
-        hash.update(domain, sizeof domain - 1);
-        hash.update(id, n);
-        hash.final(cached);
-        ready = true;
-    }
-    for (unsigned i = 0; i < 32; ++i) key[i] = cached[i];
+    uint8_t id[32];
+    const size_t n = native_aks_device_id(id, sizeof id);
+    if (!n) return false;
+    static const char domain[] = "UniXNU AppleKeyStore v1";
+    Sha256 hash;
+    hash.update(domain, sizeof domain - 1);
+    hash.update(id, n);
+    hash.final(key);
     return true;
 }
+struct DeviceKey {
+    uint8_t bytes[32];
+    bool ok;
+    DeviceKey() : bytes{}, ok(deviceKey(bytes)) {}
+    ~DeviceKey() { wipe(bytes, sizeof bytes); }
+};
 void wrapTag(const uint8_t key[32], const uint8_t *plain, size_t n, uint8_t tag[kTagBytes]) {
     uint8_t digest[32];
     const uint8_t label = 'T';
     Sha256 hash;
     hash.update(key, 32); hash.update(&label, 1); hash.update(plain, n); hash.final(digest);
     for (size_t i = 0; i < kTagBytes; ++i) tag[i] = digest[i];
+    wipe(digest, sizeof digest);
 }
 void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8_t *in, uint8_t *out, size_t n) {
     const uint8_t label = 'S';
@@ -159,6 +178,7 @@ void wrapStream(const uint8_t key[32], const uint8_t tag[kTagBytes], const uint8
         hash.update(key, 32); hash.update(&label, 1); hash.update(tag, kTagBytes); hash.update(counter, 4);
         hash.final(digest);
         for (size_t i = 0; i < 32 && at + i < n; ++i) out[at + i] = in[at + i] ^ digest[i];
+        wipe(digest, sizeof digest);
     }
 }
 IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_t n) {
@@ -179,14 +199,17 @@ IOReturn writeOutput(IOExternalMethodArguments *args, const uint8_t *data, size_
     args->structureOutputSize = (uint32_t)n;
     return kIOReturnSuccess;
 }
+// The blob format (tag, then the key under a stream keyed by the tag) and its key are fixed: every keychain item already saved
+// depends on them, and so does going back to an earlier image. It names no account, so who may use it is decided by the bag.
 IOReturn wrapKey(IOExternalMethodArguments *args) {
     size_t n = args->structureInputSize;
     if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1 || !args->structureInput ||
         !n || n > kMaxKeyBytes) return kIOReturnBadArgument;
-    uint8_t key[32], blob[kTagBytes + kMaxKeyBytes];
-    if (!deviceKey(key)) return kAksError;
-    wrapTag(key, (const uint8_t *)args->structureInput, n, blob);
-    wrapStream(key, blob, (const uint8_t *)args->structureInput, blob + kTagBytes, n);
+    uint8_t blob[kTagBytes + kMaxKeyBytes];
+    const DeviceKey key;
+    if (!key.ok) return kIOReturnNotReady;
+    wrapTag(key.bytes, (const uint8_t *)args->structureInput, n, blob);
+    wrapStream(key.bytes, blob, (const uint8_t *)args->structureInput, blob + kTagBytes, n);
     IOReturn rc = writeOutput(args, blob, kTagBytes + n);
     if (rc == kIOReturnSuccess) args->scalarOutput[0] = args->scalarInput[1];
     return rc;
@@ -195,138 +218,331 @@ IOReturn unwrapKey(IOExternalMethodArguments *args) {
     size_t n = args->structureInputSize;
     if (args->scalarInputCount != 2 || args->scalarOutputCount != 0 || !args->structureInput ||
         n <= kTagBytes || n > kTagBytes + kMaxKeyBytes) return kIOReturnBadArgument;
-    uint8_t key[32], plain[kMaxKeyBytes], tag[kTagBytes];
-    if (!deviceKey(key)) return kAksError;
+    uint8_t plain[kMaxKeyBytes], tag[kTagBytes];
+    const DeviceKey key;
+    if (!key.ok) return kIOReturnNotReady;
     const uint8_t *blob = (const uint8_t *)args->structureInput;
     n -= kTagBytes;
-    wrapStream(key, blob, blob + kTagBytes, plain, n);
-    wrapTag(key, plain, n, tag);
-    uint8_t difference = 0;
-    for (size_t i = 0; i < kTagBytes; ++i) difference |= (uint8_t)(tag[i] ^ blob[i]);
-    return difference ? kAksError : writeOutput(args, plain, n);
+    wrapStream(key.bytes, blob, blob + kTagBytes, plain, n);
+    wrapTag(key.bytes, plain, n, tag);
+    IOReturn rc = equalBytes(tag, blob, kTagBytes) ? writeOutput(args, plain, n) : kAksError;
+    wipe(plain, sizeof plain);
+    return rc;
 }
 IOReturn bagUuid(IOExternalMethodArguments *args) {
-    uint8_t key[32], digest[32];
-    if (!deviceKey(key)) return kAksError;
+    uint8_t digest[32];
+    const DeviceKey key;
+    if (!key.ok) return kAksError;
     const uint8_t label = 'U';
     Sha256 hash;
-    hash.update(key, 32); hash.update(&label, 1); hash.final(digest);
+    hash.update(key.bytes, 32); hash.update(&label, 1); hash.final(digest);
     args->scalarOutputCount = 0;
     return writeOutput(args, digest, 16);
 }
-
-struct DerWriter {
-    uint8_t *p; size_t cap, n = 0; bool ok = true;
-    void put(uint8_t b) { if (n < cap) p[n++] = b; else ok = false; }
-    void len(size_t l) { if (l < 0x80) put((uint8_t)l); else { put(0x81); put((uint8_t)l); } }   // entries stay below 256 bytes
-};
-// Smallest two's-complement big-endian INTEGER content for a non-negative value.
-size_t derIntegerContent(uint64_t v, uint8_t out[9]) {
-    uint8_t raw[8];
-    for (int i = 0; i < 8; ++i) raw[i] = (uint8_t)(v >> (56 - 8 * i));
-    size_t start = 0;
-    while (start < 7 && raw[start] == 0) ++start;
-    size_t n = 0;
-    if (raw[start] & 0x80) out[n++] = 0;
-    while (start < 8) out[n++] = raw[start++];
-    return n;
+size_t encodeState(uint8_t *out, size_t capacity, int64_t flags, int64_t lock, int64_t bag) {
+    const DerEntry entries[] = {{"ss", flags}, {"sls", lock}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
+                                {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", bag}};
+    return encodeSet(entries, sizeof entries / sizeof entries[0], out, capacity);
 }
-size_t entrySize(const char *key, uint64_t value) {
-    uint8_t c[9]; size_t kl = 0; while (key[kl]) ++kl;
-    size_t body = (2 + kl) + (2 + derIntegerContent(value, c));
-    return 2 + body;
-}
-struct DerEntry { const char *key; uint64_t value; };
-// DER SET of SEQUENCE{UTF8String key, INTEGER value}, the layout libaks's der_dict_iterate reads. Returns the length, or 0 when
-// the buffer is too small.
-size_t encodeSet(const DerEntry *entries, size_t count, uint8_t *out, size_t capacity) {
-    size_t total = 0;
-    for (size_t e = 0; e < count; ++e) total += entrySize(entries[e].key, entries[e].value);
-    DerWriter w{out, capacity};
-    w.put(0x31); w.len(total);
-    for (size_t e = 0; e < count; ++e) {
-        uint8_t c[9]; size_t kl = 0; while (entries[e].key[kl]) ++kl;
-        size_t il = derIntegerContent(entries[e].value, c);
-        w.put(0x30); w.len((2 + kl) + (2 + il));
-        w.put(0x0c); w.put((uint8_t)kl); for (size_t i = 0; i < kl; ++i) w.put((uint8_t)entries[e].key[i]);
-        w.put(0x02); w.put((uint8_t)il); for (size_t i = 0; i < il; ++i) w.put(c[i]);
-    }
-    return w.ok ? w.n : 0;
+// aks_get_configuration's reply (header): the grace period, and the flag that it was set when it was.
+size_t encodeConfiguration(uint8_t *out, size_t capacity, bool saved, int64_t gracePeriod) {
+    const DerEntry entries[] = {{"cf", kConfigFlagGracePeriodSet}, {"gp", saved ? gracePeriod : kGracePeriodImmediate}};
+    return saved ? encodeSet(entries, 2, out, capacity) : encodeSet(entries + 1, 1, out, capacity);
 }
 }  // namespace
 
-extern "C" size_t native_aks_encode_state(uint8_t *out, size_t capacity, uint32_t lockState) {
-    const DerEntry entries[] = {{"ss", kStateFlags}, {"sls", lockState}, {"sb", 0}, {"sfa", 0}, {"sgs", 0},
-                                {"sas", 0}, {"sgpe", 0}, {"srcd", 0}, {"sms", 0}, {"bh", 0}};
-    return encodeSet(entries, sizeof entries / sizeof entries[0], out, capacity);
-}
-// aks_get_configuration's reply (header): the grace period only, 0 = require the password immediately.
-extern "C" size_t native_aks_encode_configuration(uint8_t *out, size_t capacity) {
-    const DerEntry entries[] = {{"gp", kGracePeriodImmediate}};
-    return encodeSet(entries, sizeof entries / sizeof entries[0], out, capacity);
-}
-
 class AppleKeyStoreUserClient final : public IOUserClient {
     OSDeclareDefaultStructors(AppleKeyStoreUserClient)
-public:
-    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
-    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
-                            OSObject *, void *) override {
-        IOReturn rc = kAksError;   // UniXNU-piano: unanswered selectors get libaks's own no-connection code (header)
-        if (!args) rc = kAksError;
-        else switch (selector) {
+    UserStates *fUsers = nullptr;
+    IOLock *fConfigLock = nullptr;
+    StagingBag fStaging;
+    uint32_t fCaps = 0, fUid = 0;
+
+    bool may(uint32_t cap) const { return (fCaps & cap) != 0; }
+
+    // Whether the caller may use the keys of a bag now. 0, -2 and -3 are the calling account's own bag, or the system's for a daemon,
+    // whose keys are always available. -6 is the device bag, which AppleSEPKeyStore gives every holder of the keychain entitlement.
+    IOReturn mayUseKeys(uint64_t raw) const {
+        if (!may(kCapKeys)) return kIOReturnNotPermitted;
+        int32_t handle = 0;
+        uint32_t uid = 0;
+        if (!bagHandle(raw, handle)) return kIOReturnNotPermitted;
+        if (handle == kAnyCallerDeviceHandle) return kIOReturnSuccess;
+        if (handle == 0 || handle == kSessionHandle || handle == kDeviceHandle) {
+            if (!isUser(fUid)) return kIOReturnSuccess;
+            uid = fUid;
+        } else if (!handleUser(handle, uid) || uid != fUid) {
+            return kIOReturnNotPermitted;
+        }
+        return fUsers->open(uid) ? kIOReturnSuccess : kIOReturnNotPermitted;
+    }
+
+    // The account a lock, unlock or change names: -3 the session's, -uid that one. uid 0 for -3 without a session.
+    static bool deviceUser(uint64_t raw, uint32_t &uid) {
+        int32_t handle = 0;
+        if (!bagHandle(raw, handle)) return false;
+        if (handle != kDeviceHandle) return handleUser(handle, uid);
+        if (!native_aks_session_user(&uid) || !isUser(uid)) uid = 0;
+        return true;
+    }
+
+    struct BagState { int64_t flags, lock, bag; };
+    IOReturn bagState(uint64_t raw, BagState &state) const {
+        state = {kStateFlags, 0, 0};
+        int32_t handle = 0;
+        uint32_t uid = 0;
+        const bool valid = bagHandle(raw, handle);
+        const bool named = valid && handleUser(handle, uid);
+        if (valid && handle == kStagingHandle && may(kCapBags)) {
+            bool open = false;
+            if (!fUsers->stagingOpen(fStaging, open)) return kAksError;
+            state = {kStateFlags, open ? 0 : 1, kStagingHandle};
+        } else if (named && may(kCapBags)) {
+            // applekeystored: not found makes it load or create the account's bag.
+            if (!fUsers->registered(uid)) return kAksNotFound;
+            state = {kStateFlags, fUsers->open(uid) ? 0 : 1, handle};
+        } else if (valid && isUser(fUid) && (handle == 0 || handle == kSessionHandle)) {
+            state = {kStateFlags, fUsers->open(fUid) ? 0 : 1, handle ? -(int64_t)fUid : 0};
+        } else if (named || (valid && (handle == kAnyCallerDeviceHandle || (handle == kDeviceHandle && isUser(fUid))))) {
+            const ScreenState screen = fUsers->screen(named ? uid : handle == kDeviceHandle ? fUid : 0);
+            state = {screen.unlockedSinceBoot ? kStateFlags : 0, screen.locked ? 1 : screen.locking ? kLockingState : 0, 0};
+        }
+        return kIOReturnSuccess;
+    }
+
+    IOReturn lockDevice(IOExternalMethodArguments *args, bool now) {
+        if (!may(kCapDevice)) return kIOReturnNotPermitted;
+        if (args->scalarInputCount != 1 || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!deviceUser(args->scalarInput[0], uid)) return kAksError;
+        int64_t delay = 0;
+        if (!now) readGracePeriod(uid ? uid : fUsers->console(), delay);
+        fUsers->lock(uid, delay, kMaxGracePeriod);
+        return kIOReturnSuccess;
+    }
+    IOReturn unlockDevice(IOExternalMethodArguments *args) {
+        if (!may(kCapDevice)) return kIOReturnNotPermitted;
+        const uint32_t count = args->scalarInputCount;
+        if ((count != 3 && count != 4) || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!deviceUser(args->scalarInput[0], uid)) return kAksError;
+        // Only a Secure Enclave can ask the credential manager whether a context holds the password.
+        if (count == 4 && args->scalarInput[3]) return kIOReturnNotPermitted;
+        Secret password;
+        const IOReturn rc = password.read(args->scalarInput[1], args->scalarInput[2], kMaxSecretBytes);
+        if (rc != kIOReturnSuccess) return rc;
+        // Without a password the call asks whether the lock delay still runs. A locked account opens then only if its password is
+        // the empty one, which is a password like any other.
+        if (!password.length() && fUsers->stayUnlocked(uid)) return kIOReturnSuccess;
+        const PasswordRecord record(uid);
+        if (!password.length() && record.found && fUsers->knownNotEmpty(uid, record.salt)) return kIOReturnNotPermitted;
+        if (record.matches(password.bytes(), password.length())) return fUsers->unlock(uid);
+        if (!password.length() && record.found) fUsers->rememberNotEmpty(uid, record.salt);
+        else IOLog("AppleKeyStoreState: unlock refused: %s\n", record.found ? "the password does not match" : "no usable password record");
+        return kIOReturnNotPermitted;
+    }
+    // bag, generation, flags, old and new password, KEK, further secret, [options]. OpenDirectory holds the only record, written before
+    // or after this call, so whoever knows either password is entitled and nothing is stored here.
+    IOReturn changeSecret(IOExternalMethodArguments *args) {
+        if (!may(kCapDevice)) return kIOReturnNotPermitted;
+        if ((args->scalarInputCount != 11 && args->scalarInputCount != 12) || args->scalarOutputCount != 1 || !args->scalarOutput)
+            return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!deviceUser(args->scalarInput[0], uid)) return kAksError;
+        Secret before, after;
+        IOReturn rc = before.read(args->scalarInput[3], args->scalarInput[4], kMaxSecretBytes);
+        if (rc == kIOReturnSuccess) rc = after.read(args->scalarInput[5], args->scalarInput[6], kMaxSecretBytes);
+        if (rc != kIOReturnSuccess) return rc;
+        const PasswordRecord record(uid);
+        if (!record.matches(after.bytes(), after.length()) && !record.matches(before.bytes(), before.length())) {
+            IOLog("AppleKeyStoreState: password change refused: %s\n", record.found ? "neither password matches" : "no usable password record");
+            return kIOReturnNotPermitted;
+        }
+        args->scalarOutput[0] = 0;
+        return kIOReturnSuccess;
+    }
+
+    // The account whose configuration a bag names. False for another account's, 0 for the system's.
+    bool configUser(uint64_t raw, uint32_t &uid) const {
+        int32_t handle = 0;
+        if (!bagHandle(raw, handle)) return false;
+        const bool named = handleUser(handle, uid);
+        if (isUser(fUid)) {
+            if (named && uid != fUid) return false;
+            uid = fUid;
+        } else if (!named && (!native_aks_session_user(&uid) || !isUser(uid))) {
+            uid = fUsers->console();
+        }
+        return true;
+    }
+    IOReturn getConfiguration(IOExternalMethodArguments *args) const {
+        // libaks sends the bag and an out-of-line 0x8000-byte buffer. A bag that is not the caller's gets the default.
+        if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        int64_t delay = 0;
+        const bool saved = configUser(args->scalarInputCount ? args->scalarInput[0] : 0, uid) && uid && readGracePeriod(uid, delay);
+        uint8_t der[32];
+        const size_t n = encodeConfiguration(der, sizeof der, saved, delay);
+        return n ? writeOutput(args, der, n) : kIOReturnNoSpace;
+    }
+    IOReturn setConfiguration(IOExternalMethodArguments *args) {
+        if (args->scalarInputCount != 3 || args->scalarOutputCount != 0 || !args->scalarInput[2]) return kIOReturnBadArgument;
+        uint32_t uid = 0;
+        if (!configUser(args->scalarInput[0], uid) || !uid) return kIOReturnNotPermitted;
+        Secret der;
+        const IOReturn rc = der.read(args->scalarInput[1], args->scalarInput[2], kMaxChangeBytes);
+        if (rc != kIOReturnSuccess) return rc;
+        ConfigChange change;
+        if (!parseConfigChange(der.bytes(), der.length(), change) || !change.hasGracePeriod || change.gracePeriod < 0 ||
+            change.gracePeriod > kMaxGracePeriod) return kIOReturnBadArgument;
+        // A key this service does not keep must not look saved.
+        if (change.hasOther) return kIOReturnUnsupported;
+        // A credential-manager context cannot be checked here (unlockDevice), so it proves nothing: the password or loginwindow does.
+        if (change.password ? !PasswordRecord(uid).matches(change.password, change.passwordLength) : !may(kCapConfig))
+            return kIOReturnNotPermitted;
+        IOLockLock(fConfigLock);
+        const bool saved = saveGracePeriod(uid, change.gracePeriod);
+        IOLockUnlock(fConfigLock);
+        return saved ? kIOReturnSuccess : kIOReturnIOError;
+    }
+
+    // The software keybags: applekeystored only.
+    IOReturn bagCall(uint32_t selector, IOExternalMethodArguments *args) {
+        if (!may(kCapBags)) return kIOReturnNotPermitted;
+        const bool makes = selector == kSelCreateBag || selector == kSelLoadBag;
+        if (makes ? args->scalarOutputCount != 1 || !args->scalarOutput : args->scalarOutputCount != 0 || !args->scalarInputCount)
+            return kIOReturnBadArgument;
+        int32_t handle = 0;
+        if (!makes && !bagHandle(args->scalarInput[0], handle)) return kAksError;
+        switch (selector) {
+        case kSelCreateBag:
+            fUsers->create(fStaging);
+            args->scalarOutput[0] = kStagingHandle;
+            return kIOReturnSuccess;
+        case kSelLoadBag: {
+            const DeviceKey key;
+            uint32_t uid = 0;
+            if (!key.ok) return kIOReturnNotReady;
+            if (!args->structureInput || !decodeBag(key.bytes, (const uint8_t *)args->structureInput, args->structureInputSize, uid))
+                return kAksError;
+            fUsers->load(fStaging, uid);
+            args->scalarOutput[0] = kStagingHandle;
+            return kIOReturnSuccess;
+        }
+        case kSelSaveBag: {
+            const DeviceKey key;
+            uint32_t uid = 0;
+            uint8_t bag[kBagBytes];
+            if (!key.ok) return kIOReturnNotReady;
+            if (!fUsers->savedUser(fStaging, handle, uid)) return kAksError;
+            encodeBag(key.bytes, uid, bag);
+            return writeOutput(args, bag, sizeof bag);
+        }
+        case kSelSetSystem: {
+            // The target is a uid, 0 the system's, -3 the caller's own.
+            int32_t target = 0;
+            if (args->scalarInputCount < 2) return kIOReturnBadArgument;
+            if (handle != kStagingHandle || !bagHandle(args->scalarInput[1], target)) return kAksError;
+            const uint32_t uid = target == kDeviceHandle ? fUid : (uint32_t)target;
+            if (uid && !isUser(uid) && target != kDeviceHandle) return kAksError;
+            return fUsers->registerBag(fStaging, isUser(uid) ? uid : 0);
+        }
+        case kSelUnloadBag: return fUsers->unload(fStaging, handle);
+        case kSelLockBag: return fUsers->closeBag(fStaging, handle);
+        default: {   // kSelUnlockBag. No layout for its password is known; the account's bag opens with the device (9).
+            uint32_t uid = 0;
+            bool open = false;
+            if (handle == kStagingHandle ? !fUsers->stagingOpen(fStaging, open) : !handleUser(handle, uid)) return kAksError;
+            return (uid ? fUsers->open(uid) : open) ? kIOReturnSuccess : kIOReturnNotPermitted;
+        }
+        }
+    }
+
+    IOReturn getSystem(IOExternalMethodArguments *args) const {
+        if (args->scalarOutputCount < 1 || !args->scalarOutput) return kIOReturnBadArgument;
+        int64_t bag = kSystemHandle;
+        int32_t request = 0;
+        if (args->scalarInputCount && bagHandle(args->scalarInput[0], request) && request) {
+            const uint32_t uid = request == kDeviceHandle ? fUid : request > 0 ? (uint32_t)request : 0;
+            if (isUser(uid) && may(kCapBags)) {
+                if (!fUsers->registered(uid)) return kAksNotFound;
+                bag = -(int64_t)uid;
+            } else if (isUser(uid) && uid == fUid && may(kCapKeys)) {
+                bag = -(int64_t)uid;
+            }
+        }
+        args->scalarOutput[0] = (uint64_t)bag;
+        args->scalarOutputCount = 1;
+        return kIOReturnSuccess;
+    }
+
+    IOReturn call(uint32_t selector, IOExternalMethodArguments *args) {
+        if (args->scalarInputCount && !args->scalarInput) return kIOReturnBadArgument;
+        switch (selector) {
         // Handshake right after IOServiceOpen (a failure makes libaks drop the connection and reopen on every call), and the
-        // assertion calls that need no answer in an environment without keybags (UniXNU-piano: the bag/unlock calls are not here).
+        // assertion calls that need no answer.
         case 0: case 26: case 27: case 101: case kSelCacheFlow:
             args->scalarOutputCount = 0;
-            rc = kIOReturnSuccess;
-            break;
-        case kSelGetSystem:
-            if (args->scalarOutputCount < 1 || !args->scalarOutput) { rc = kIOReturnBadArgument; break; }
-            args->scalarOutput[0] = kSystemHandle;
-            args->scalarOutputCount = 1;
-            rc = kIOReturnSuccess;
-            break;
-        case kSelLockState:
-            rc = (args->scalarInputCount == 1 && args->scalarOutputCount == 1 && args->scalarOutput)
-                     ? kIOReturnSuccess : kIOReturnBadArgument;
-            if (rc == kIOReturnSuccess) args->scalarOutput[0] = kUnlockedSinceBoot;
-            break;
-        case kSelDeviceState:
-        case kSelExtendedDeviceState: {
-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
+            return kIOReturnSuccess;
+        case kSelCreateBag: case kSelSaveBag: case kSelUnloadBag: case kSelSetSystem: case kSelLoadBag: case kSelUnlockBag: case kSelLockBag:
+            return bagCall(selector, args);
+        case kSelLockDevice: return lockDevice(args, false);
+        case kSelLockDeviceNow: return lockDevice(args, true);
+        case kSelUnlockDevice: return unlockDevice(args);
+        case kSelChangeSecret: return changeSecret(args);
+        case kSelGetSystem: return getSystem(args);
+        case kSelLockState: {
+            BagState state;
+            if (args->scalarInputCount != 1 || args->scalarOutputCount != 1 || !args->scalarOutput) return kIOReturnBadArgument;
+            if (bagState(args->scalarInput[0], state) != kIOReturnSuccess) return kAksError;
+            args->scalarOutput[0] = (state.lock == 1 ? kLockedState : 0) | (state.flags ? kUnlockedSinceBoot : 0);
+            return kIOReturnSuccess;
+        }
+        case kSelInternalState:
+            if (!may(kCapInfo)) return kIOReturnNotPermitted;
+            [[fallthrough]];
+        case kSelDeviceState: case kSelExtendedDeviceState: {
+            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) return kIOReturnBadArgument;
+            BagState state{kStateFlags, 0, 0};
+            const IOReturn rc = args->scalarInputCount ? bagState(args->scalarInput[0], state) : kIOReturnSuccess;
+            if (rc != kIOReturnSuccess) return rc;
             uint8_t der[160];
-            size_t n = native_aks_encode_state(der, sizeof der, native_aks_lock_state());
-            if (!n) { rc = kIOReturnNoSpace; break; }
-            rc = writeOutput(args, der, n);
-            break;
+            const size_t n = encodeState(der, sizeof der, state.flags, state.lock, state.bag);
+            return n ? writeOutput(args, der, n) : kIOReturnNoSpace;
         }
-        case kSelConfiguration: {
-            // UniXNU-piano: libaks sends the user id (not read: there is one configuration) and an out-of-line 0x8000-byte buffer.
-            if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }
-            uint8_t der[16];
-            size_t n = native_aks_encode_configuration(der, sizeof der);
-            rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;
-            break;
+        case kSelConfiguration: return getConfiguration(args);
+        case kSelSetConfiguration: return setConfiguration(args);
+        case kSelWrapKey: case kSelUnwrapKey: {
+            if (args->scalarInputCount != 2) return kIOReturnBadArgument;
+            const IOReturn rc = mayUseKeys(args->scalarInput[0]);
+            return rc != kIOReturnSuccess ? rc : selector == kSelWrapKey ? wrapKey(args) : unwrapKey(args);
         }
-        case kSelWrapKey: rc = wrapKey(args); break;
-        case kSelUnwrapKey: rc = unwrapKey(args); break;
-        case kSelBagUuid: rc = bagUuid(args); break;
+        case kSelBagUuid: return bagUuid(args);
         case kSelGeneration:
-            if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) { rc = kIOReturnBadArgument; break; }
+            if (args->scalarInputCount != 2 || !args->scalarOutput || args->scalarOutputCount != 1) return kIOReturnBadArgument;
             args->scalarOutput[0] = 0;
-            rc = kIOReturnSuccess;
-            break;
+            return kIOReturnSuccess;
         case kSelFvMultiplexer:
             // Only the SIDP status read of Setup Assistant's aks_fv_sidp_status (the caller pre-zeroes its out slots, so a
             // short output buffer decodes the same); every other fv op keeps the no-connection code.
-            if (args->scalarInputCount >= 1 && args->scalarInput && args->scalarInput[0] == kFvOpSidpStatus) {
-                writeOutput(args, kFvSidpStatusReply, sizeof kFvSidpStatusReply);
-                rc = kIOReturnSuccess;
-            }
-            break;
-        default: break;
+            if (!args->scalarInputCount || args->scalarInput[0] != kFvOpSidpStatus) return kAksError;
+            writeOutput(args, kFvSidpStatusReply, sizeof kFvSidpStatusReply);
+            return kIOReturnSuccess;
+        default: return kAksError;   // unanswered selectors get libaks's own no-connection code (header)
         }
+    }
+
+public:
+    void configure(UserStates *users, IOLock *configLock, uint32_t caps, uint32_t uid) {
+        fUsers = users;
+        fConfigLock = configLock;
+        fCaps = caps;
+        fUid = uid;
+    }
+    IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+                            OSObject *, void *) override {
+        const IOReturn rc = args ? call(selector, args) : kAksError;
         native_aks_call(selector, (int32_t)rc);
         return rc;
     }
@@ -335,11 +551,19 @@ OSDefineMetaClassAndStructors(AppleKeyStoreUserClient, IOUserClient)
 
 class AppleKeyStore final : public IOService {
     OSDeclareDefaultStructors(AppleKeyStore)
+    UserStates fUsers;
+    IOLock *fConfigLock = nullptr;
+
+    void destroy() {
+        fUsers.destroy();
+        if (fConfigLock) { IOLockFree(fConfigLock); fConfigLock = nullptr; }
+    }
     IOReturn open(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **out) {
         if (out) *out = nullptr;
         if (!native_aks_state_enabled() || !out) { native_keyevents_open_refused(); return kIOReturnNotReady; }   // kept: start refuses first
         AppleKeyStoreUserClient *client = new AppleKeyStoreUserClient;
         if (!client) return kIOReturnNoMemory;
+        client->configure(&fUsers, fConfigLock, clientCaps(task, security), (uint32_t)kauth_getuid());
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release(); return kIOReturnError;
         }
@@ -349,6 +573,15 @@ class AppleKeyStore final : public IOService {
         return kIOReturnSuccess;
     }
 public:
+    // libaks opens the service by its path, which finds this object before start().
+    bool init(OSDictionary *dictionary = nullptr) override {
+        if (!IOService::init(dictionary)) return false;
+        fConfigLock = IOLockAlloc();
+        if (fConfigLock && fUsers.init(this)) return true;
+        destroy();
+        return false;
+    }
+    void free() override { destroy(); IOService::free(); }
     bool start(IOService *provider) override {
         // UniXNU-piano: no service without piano-aks=1, and the default name (the class's, AppleKeyStore) libaks looks up by path.
         if (!native_aks_state_enabled()) return false;
@@ -369,4 +602,3 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AppleKeyStore, IOService)
-extern "C" IOService *native_keyevents_allocate(void) { return new AppleKeyStore; }

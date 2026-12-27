@@ -1,25 +1,29 @@
-"""Compile the actual service against a narrow host lifecycle test double.
+"""Compile the actual service against the host double (KeyStoreHost.h) and check its open/answer boundaries.
 
-Checks the open/answer boundaries, not real IOKit registration. With the synthetic provider disabled the service does not start and
-every open is refused (closed boundary); with it the user client also wraps and unwraps keys (10, 11) in a form checked against
-hashlib here, and answers the handshake/assertion selectors, get_system (14), lock state (7) and device state (17, 35; decoded below
-the way libaks decodes it), the fv multiplexer's SIDP status read (84 when scalarIn[0] is op 0x1a; every other fv op of 84 stays
-refused), the configuration (31: the grace period only, read back through models of libaks's parser, a strict DER reader and
-every reader of it on the system, against a known-positive reply shaped like a Mac's), and answers every other selector, the
-upstream's bag/unlock bookkeeping and the configuration setter (30) included, with kAksError, the code libaks returns by itself
-without a connection (UniXNU-piano, UPSTREAM). Outputs above 4096 bytes arrive as an unprepared memory descriptor: the double only
-copies into it while it is prepared.
+This is not real IOKit registration. With the provider disabled the service does not start and every open is refused (closed
+boundary); with it the user client of a keychain daemon wraps and unwraps keys (10, 11) in a form checked against hashlib here, and
+answers the handshake/assertion selectors, get_system (14), lock state (7) and device state (17, 35; decoded below the way libaks
+decodes it), the fv multiplexer's SIDP status read (84 when scalarIn[0] is op 0x1a; every other fv op of 84 stays refused) and the
+configuration (31: the grace period only, read back through models of libaks's parser, a strict DER reader and every reader of it on
+the system, against a known-positive reply shaped like a Mac's). Bag, lock and password calls are refused to a client without their
+entitlement (test_lifecycle.py covers them with it); every other selector gets kAksError, the code libaks returns by itself without
+a connection (UniXNU-piano, UPSTREAM). Outputs above 4096 bytes arrive as an unprepared memory descriptor: the double only copies
+into it while it is prepared.
 The test is built twice, plain and with AddressSanitizer + UndefinedBehaviorSanitizer. --mutants also builds it against mutated
 copies of the driver (wrong key, value, tag, selector, extra keys, missing wiring or bounds checks) and fails if one passes.
 UniXNU-piano: adapted from AppleKeyStoreState 58e5461's test_closed_boundary.py (package/AppleKeyStoreState/UPSTREAM).
 """
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
+import shutil
 import subprocess
 import sys
 import tempfile
 
-root = Path(__file__).resolve().parent.parent   # UniXNU-piano: the test lives in tests/
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # python3 -I
+from host_build import PACKAGE, PLAIN, SANITIZED, build, shims
+
 # UniXNU-piano: aks_get_configuration (selector 31) as its readers see it. Written from macOS 27.3's AppleKeyStore.framework and
 # MobileKeyBag and the readers named below (their 27.3 code), not from the driver: if the driver's reply changes, these models
 # say what each reader then does.
@@ -236,9 +240,10 @@ def der_set(items):
 mac_reply = der_set([("etp", 172800), ("epp", 604800), ("guuid", bytes(16)), ("mua", 10), ("cf", 1), ("bd", 5),
                      ("uuuid", bytes(16)), ("gp", 0x7fffffff), ("cpg", 0)])
 assert len(mac_reply) == 131 and mac_reply[:3] == bytes([0x31, 0x81, 0x80])   # as measured
-# The device-state reply (17/35), pinned so that a change of the shared encoder shows.
-state_reply = {lock: der_set([("ss", 4), ("sls", lock), ("sb", 0), ("sfa", 0), ("sgs", 0), ("sas", 0), ("sgpe", 0),
-                              ("srcd", 0), ("sms", 0), ("bh", 0)]).hex() for lock in (0, 3)}
+# The device-state reply (17/35), pinned so that a change of the shared encoder shows: a daemon's own bag, and the screen of a system
+# nobody has unlocked yet.
+state_reply = {lock: der_set([("ss", 0 if lock else 4), ("sls", lock), ("sb", 0), ("sfa", 0), ("sgs", 0), ("sas", 0), ("sgpe", 0),
+                              ("srcd", 0), ("sms", 0), ("bh", 0)]).hex() for lock in (0, 1)}
 # The on-disk blob format: existing keychain items depend on it, so the test pins it independently of the C++ code.
 identity = bytes(range(1, 9))
 device_key = hashlib.sha256(b"UniXNU AppleKeyStore v1" + identity).digest()
@@ -249,103 +254,13 @@ expected_blob = (tag + bytes(a ^ b for a, b in zip(plain_key, stream))).hex()
 expected_uuid = hashlib.sha256(device_key + b"U").hexdigest()[:32]
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
-    (work / "IOKit").mkdir()
-    (work / "IOKit/IOService.h").write_text(r'''
-#pragma once
-#include <cassert>
-#include <cstdint>
-#include <cstddef>
-#include <cstring>
-using UInt32 = uint32_t;
-using IOByteCount = size_t;
-using task_t = void *;
-using IOReturn = int;
-constexpr IOReturn kIOReturnSuccess = 0;
-constexpr IOReturn kIOReturnNotReady = -7;
-constexpr IOReturn kIOReturnBadArgument = -8;
-constexpr IOReturn kIOReturnNoSpace = -9;
-constexpr IOReturn kIOReturnNoMemory = -10;
-constexpr IOReturn kIOReturnError = -11;
-constexpr IOReturn kIOReturnIOError = -12;
-constexpr IOReturn kIOReturnVMError = -13;
-enum IODirection { kIODirectionNone = 0, kIODirectionIn = 1, kIODirectionOut = 2 };
-class OSDictionary {};
-class OSObject { public: virtual ~OSObject() = default; void release() { delete this; } };
-// UniXNU-piano: the caller's memory for outputs above 4096 bytes (XNU's is_io_connect_method, unprepared). writeBytes copies only
-// into prepared (wired) memory and never past the end, as IOMemoryDescriptor.h requires; prepare/complete are counted.
-class IOMemoryDescriptor {
-public:
-    uint8_t bytes[0x8000]; size_t length = 512;
-    int wired = 0, prepares = 0, completes = 0;
-    IOReturn prepareResult = kIOReturnSuccess;
-    bool shortCopy = false;
-    size_t getLength() const { return length; }
-    IOReturn prepare(IODirection direction) {
-        assert(direction == kIODirectionIn);
-        ++prepares;
-        if (prepareResult != kIOReturnSuccess) return prepareResult;
-        ++wired;
-        return kIOReturnSuccess;
-    }
-    IOReturn complete(IODirection direction) {
-        assert(direction == kIODirectionIn && wired > 0);
-        --wired; ++completes;
-        return kIOReturnSuccess;
-    }
-    IOByteCount writeBytes(IOByteCount offset, const void *p, IOByteCount n) {
-        if (!wired || offset > length || n > length - offset) return 0;
-        if (shortCopy && n) --n;
-        memcpy(bytes + offset, p, n);
-        return n;
-    }
-};
-struct IOExternalMethodArguments {
-    const uint64_t *scalarInput; uint32_t scalarInputCount; uint64_t *scalarOutput; uint32_t scalarOutputCount;
-    void *structureOutput; uint32_t structureOutputSize;
-    IOMemoryDescriptor *structureOutputDescriptor = nullptr; uint32_t structureOutputDescriptorSize = 0;
-    const void *structureInput = nullptr; uint32_t structureInputSize = 0;
-};
-struct IOExternalMethodDispatch {};
-class IOService;
-class IOUserClient : public OSObject {
-public:
-    bool terminated = false, started = false;
-    virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
-    bool attach(IOService *) { return true; }
-    void detach(IOService *) {}
-    virtual bool start(IOService *) { started = true; return true; }
-    void terminate() { terminated = true; }
-    virtual IOReturn clientClose() { return kIOReturnSuccess; }
-    virtual IOReturn externalMethod(uint32_t, IOExternalMethodArguments *, IOExternalMethodDispatch * = nullptr,
-                                    OSObject * = nullptr, void * = nullptr) = 0;
-};
-#define OSDeclareDefaultStructors(name)
-#define OSDefineMetaClassAndStructors(name, base)
-class IOService : public OSObject {
-public:
-    bool baseOK = true;
-    unsigned properties = 0, failProperty = 0, publications = 0, stops = 0;
-    virtual bool start(IOService *) { return baseOK; }
-    virtual void stop(IOService *) { ++stops; }
-    void setName(const char *) {}
-    bool setProperty(const char *, bool) { return ++properties != failProperty; }
-    void registerService() { ++publications; }
-    virtual IOReturn newUserClient(task_t, void *, UInt32, OSDictionary *, IOUserClient **) = 0;
-    virtual IOReturn newUserClient(task_t, void *, UInt32, IOUserClient **) = 0;
-};
-''')
-    (work / "IOKit/IOUserClient.h").write_text("#pragma once\n#include <IOKit/IOService.h>\n")
+    shims(work)
     (work / "test.cpp").write_text(r'''
-#include <cassert>
-#include <cstring>
+#include "KeyStoreHost.h"
 #include <initializer_list>
-#include <map>
-#include <string>
 static bool enabled;
 static unsigned refused, opened, calls;
-static uint32_t lockState;
 extern "C" bool native_aks_state_enabled() { return enabled; }
-extern "C" uint32_t native_aks_lock_state() { return lockState; }
 extern "C" void native_keyevents_open_refused() { ++refused; }
 extern "C" void native_aks_opened() { ++opened; }
 extern "C" void native_aks_call(uint32_t, int32_t) { ++calls; }
@@ -363,6 +278,11 @@ static std::string hex(const uint8_t *p, size_t n) {
     return s;
 }
 #include "NativeKeyStoreEvents.cpp"
+// No session, no accounts, no saved lock delay: test_lifecycle.py has them.
+extern "C" bool native_aks_session_user(uint32_t *) { return false; }
+extern "C" bool native_aks_password_record(uint32_t, ShadowHash *) { return false; }
+extern "C" size_t native_aks_config_read(uint32_t, uint8_t *, size_t) { return 0; }
+extern "C" bool native_aks_config_write(uint32_t, size_t, const uint8_t *, size_t) { return false; }
 #include "config_reader.h"
 static std::string unhex(const char *s) {
     std::string out;
@@ -391,117 +311,15 @@ static bool decode(const uint8_t *p, size_t n, std::map<std::string, int64_t> &o
     }
     return true;
 }
-// Exercise the published user client through two independent connections. The
-// task handles are opaque test labels. Piano reports global state, so none of
-// these denials establishes per-user security or password verification.
-static void lifecycle() {
-    auto connect = [](IOService *service, unsigned *task) {
-        IOUserClient *client = nullptr;
-        assert(service->newUserClient(task, nullptr, 0, &client) == kIOReturnSuccess);
-        assert(client && client->started && !client->terminated);
-        IOExternalMethodArguments hello{};
-        assert(client->externalMethod(0, &hello) == kIOReturnSuccess);
-        return client;
-    };
-    auto close = [](IOUserClient *client) {
-        assert(client->clientClose() == kIOReturnSuccess && client->terminated);
-        client->release();
-    };
-    auto readState = [](IOUserClient *client, uint64_t user, uint32_t expected) {
-        for (uint32_t sel : {17u, 35u}) {
-            uint8_t bytes[256];
-            IOExternalMethodArguments out{&user, 1, nullptr, 0, bytes, sizeof bytes};
-            assert(client->externalMethod(sel, &out) == kIOReturnSuccess);
-            std::map<std::string, int64_t> state;
-            assert(decode(bytes, out.structureOutputSize, state));
-            assert(state.at("sls") == expected && state.at("ss") == 4);
-        }
-    };
-    auto refused = [](IOUserClient *client, uint32_t selector, uint64_t operation) {
-        IOMemoryDescriptor out;
-        memset(out.bytes, 0xa5, sizeof out.bytes);
-        IOExternalMethodArguments args{&operation, 1, nullptr, 0, nullptr, 0, &out, 0};
-        assert(client->externalMethod(selector, &args) == (IOReturn)0xe00002bc);
-        assert(!out.prepares && !out.completes && !out.wired && !args.structureOutputDescriptorSize);
-        for (auto byte : out.bytes) assert(byte == 0xa5);
-    };
-
-    unsigned first = 501, second = 502;
-    auto *service = native_keyevents_allocate();
-    assert(service->start(nullptr));
-    auto *a = connect(service, &first);
-    auto *b = connect(service, &second);
-    assert(a != b);
-    lockState = 0;
-    readState(a, first, 0);
-    lockState = 1;  // simulate a board state change while both clients remain open
-    readState(a, first, 1);
-    readState(b, second, 1);
-    for (auto *client : {a, b}) {
-        for (uint64_t user : {first, second}) {
-            // Unsupported lifecycle, policy changes, reference keys and token operations.
-            for (uint32_t sel : {4u, 5u, 9u, 12u, 13u, 30u, 43u, 55u, 74u, 75u, 76u, 77u, 78u, 85u, 102u})
-                refused(client, sel, user);
-            readState(client, user, 1);
-        }
-        for (uint64_t op : {3u, 16u, 17u}) refused(client, 84, op);
-    }
-    close(a);
-    readState(b, second, 1);
-    a = connect(service, &first);
-    readState(a, first, 1);
-    lockState = 0;
-    readState(b, second, 0);
-    readState(a, first, 0);
-    close(a);
-    close(b);
-    delete service;
-
-    // Recreate the service with the existing synthetic provider and fixture.
-    // Missing provider and invalid input must leave the destination untouched.
-    service = native_keyevents_allocate();
-    assert(service->start(nullptr));
-    a = connect(service, &first);
-    readState(a, first, 0);
-    auto blob = unhex(EXPECTED_BLOB);
-    uint64_t params[] = {0, 7};
-    uint8_t bytes[64];
-    auto reopen = [&]() {
-        memset(bytes, 0xa5, sizeof bytes);
-        IOExternalMethodArguments args{params, 2, nullptr, 0, bytes, sizeof bytes, nullptr, 0,
-                                       blob.data(), static_cast<uint32_t>(blob.size())};
-        auto rc = a->externalMethod(11, &args);
-        if (rc == kIOReturnSuccess) {
-            assert(args.structureOutputSize == 40);
-            for (unsigned i = 0; i < 40; ++i) assert(bytes[i] == i);
-        } else {
-            for (auto byte : bytes) assert(byte == 0xa5);
-        }
-        return rc;
-    };
-    haveIdentity = false;
-    assert(reopen() == (IOReturn)0xe00002bc);
-    haveIdentity = true;
-    blob.back() ^= 1;
-    assert(reopen() == (IOReturn)0xe00002bc);
-    blob.back() ^= 1;
-    assert(reopen() == kIOReturnSuccess);
-    close(a);
-    delete service;
-}
-int main(int argc, char **) {
-    if (argc > 1) {
-        enabled = true;
-        lifecycle();
-        return 0;
-    }
+int main() {
     // UniXNU-piano: without the switch there is no service at all.
     {
         AppleKeyStore off;
         assert(!off.start(nullptr) && !off.publications && !off.properties);
     }
     enabled = true;
-    auto *device = static_cast<AppleKeyStore *>(native_keyevents_allocate());
+    auto *device = new AppleKeyStore;
+    assert(device->init());
     IOService *base = device;
     assert(base->start(nullptr) && device->publications == 1);
     enabled = false;
@@ -521,8 +339,9 @@ int main(int argc, char **) {
     assert(refused == 12 && !opened);
     // State mode: the client opens and answers only the state queries.
     enabled = true;
+    MockTask daemon{{"com.apple.keystore.access-keychain-keys"}, false};
     IOUserClient *client = nullptr;
-    assert(base->newUserClient(nullptr, nullptr, 0, nullptr, &client) == kIOReturnSuccess && client && client->started);
+    assert(base->newUserClient(&daemon, &daemon, 0, nullptr, &client) == kIOReturnSuccess && client && client->started);
     assert(opened == 1);
     uint64_t in[1] = {0}, outScalar[1] = {0};
     IOExternalMethodArguments a{in, 1, outScalar, 1, nullptr, 0};
@@ -537,11 +356,16 @@ int main(int argc, char **) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == kIOReturnSuccess);
     }
-    // UniXNU-piano: the bag/unlock bookkeeping keeps the no-connection answer (unload/set-system/unlock-device/unlock-bag/lock-bag/
-    // unload-session-bags, 102): a wrong password must never "unlock" through this service.
-    // ram1-0408 census (27.3): FileVault key creation/size/protection (74, 76, 78), internal state (142), fs migration / signing
-    // key (49) and 169 stay refused too, and so does the configuration setter (30); the configuration (31) is answered below.
-    for (uint32_t sel : {4u, 5u, 9u, 12u, 13u, 30u, 42u, 49u, 55u, 74u, 76u, 78u, 102u, 142u, 169u}) {
+    // UniXNU-piano: the bag, lock, password (2..6, 8, 9, 12, 13, 15, 32) and internal state (142) calls need an entitlement this
+    // client does not have, and a configuration change (30) its arguments. FileVault key creation/size/protection (74, 76, 78), fs
+    // migration / signing key (49), unload-session-bags (55), 42, 102 and 169 (ram1-0408 census, 27.3) stay unanswered.
+    for (uint32_t sel : {2u, 3u, 4u, 5u, 6u, 8u, 9u, 12u, 13u, 15u, 32u, 142u}) {
+        IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
+        assert(client->externalMethod(sel, &h) == kIOReturnNotPermitted);
+    }
+    IOExternalMethodArguments change{nullptr, 0, nullptr, 0, nullptr, 0};
+    assert(client->externalMethod(30, &change) == kIOReturnBadArgument);
+    for (uint32_t sel : {42u, 49u, 55u, 74u, 75u, 76u, 77u, 78u, 85u, 102u, 169u}) {
         IOExternalMethodArguments h{nullptr, 0, nullptr, 0, nullptr, 0};
         assert(client->externalMethod(sel, &h) == (IOReturn)0xe00002bc);
     }
@@ -573,14 +397,14 @@ int main(int argc, char **) {
         assert(client->externalMethod(84u, &noScalar) == (IOReturn)0xe00002bc);
     }
     uint8_t buffer[0x1000];
-    for (uint32_t want : {0u, 3u}) {
-        lockState = want;
+    for (uint32_t want : {0u, 1u}) {   // the daemon's own bag, and the screen (-6) nobody has unlocked yet
+        in[0] = want ? (uint64_t)-6 : 0;
         for (uint32_t sel : {17u, 35u}) {
             IOExternalMethodArguments s{in, 1, nullptr, 0, buffer, sizeof buffer};
             assert(client->externalMethod(sel, &s) == kIOReturnSuccess && s.structureOutputSize > 20 && s.structureOutputSize < 200);
             std::map<std::string, int64_t> state;
             assert(decode(buffer, s.structureOutputSize, state));
-            assert(state.size() == 10 && state["sls"] == want && state["ss"] == 4 && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
+            assert(state.size() == 10 && state["sls"] == want && state["ss"] == (want ? 0 : 4) && state["bh"] == 0 && state.count("sgpe") && state.count("srcd"));
             // Large outputs come through a descriptor.
             IOMemoryDescriptor descriptor;
             IOExternalMethodArguments d{in, 1, nullptr, 0, nullptr, 0, &descriptor, 0};
@@ -598,20 +422,21 @@ int main(int argc, char **) {
             assert(client->externalMethod(sel, &bad) == kIOReturnBadArgument);
         }
     }
-    // Everything else (keys, bags, passcodes are not provided) gets the no-connection code; so does a missing argument block.
-    for (uint32_t sel : {1u, 2u, 3u, 6u, 8u, 15u, 16u, 18u, 36u, 43u, 73u, 1000u}) {
+    in[0] = 0;
+    // Everything else gets the no-connection code; so does a missing argument block.
+    for (uint32_t sel : {1u, 16u, 18u, 36u, 43u, 73u, 1000u}) {
         IOExternalMethodArguments x{in, 1, outScalar, 1, buffer, sizeof buffer};
         assert(client->externalMethod(sel, &x) == (IOReturn)0xe00002bc);
     }
     assert(client->externalMethod(7, nullptr) == (IOReturn)0xe00002bc);
-    // Without an identity no key is derived, and wrapping reports the plain AKS error.
+    // Without an identity no key is derived, and wrapping does not claim that the blob can never be opened.
     {
         haveIdentity = false;
         uint64_t wrapIn[2] = {0, 7}, wrapOut[1] = {0};
         uint8_t key[40], blob[64];
         for (unsigned i = 0; i < sizeof key; ++i) key[i] = (uint8_t)i;
         IOExternalMethodArguments w{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
-        assert(client->externalMethod(10, &w) == (IOReturn)0xe00002bc);
+        assert(client->externalMethod(10, &w) == kIOReturnNotReady);
         haveIdentity = true;
         // The blob matches the independently computed format and the class comes back unchanged.
         w = IOExternalMethodArguments{wrapIn, 2, wrapOut, 1, blob, sizeof blob, nullptr, 0, key, sizeof key};
@@ -799,18 +624,19 @@ int main(int argc, char **) {
         assert(any.prepares == 2 && any.completes == 2 && !any.wired);
         // The encoder: 0 (refused) below 11 bytes, null buffer included; the state reply (17/35) is byte for byte the pinned one.
         uint8_t enc[200];
-        for (size_t capacity : {size_t(0), size_t(1), size_t(10)}) assert(native_aks_encode_configuration(enc, capacity) == 0);
-        assert(native_aks_encode_configuration(nullptr, 0) == 0);
-        assert(native_aks_encode_configuration(enc, 11) == 11 && native_aks_encode_configuration(enc, sizeof enc) == 11);
-        size_t stateBytes = native_aks_encode_state(enc, sizeof enc, 0);
+        for (size_t capacity : {size_t(0), size_t(1), size_t(10)}) assert(encodeConfiguration(enc, capacity, false, 0) == 0);
+        assert(encodeConfiguration(nullptr, 0, false, 0) == 0);
+        assert(encodeConfiguration(enc, 11, false, 0) == 11 && encodeConfiguration(enc, sizeof enc, false, 0) == 11);
+        size_t stateBytes = encodeState(enc, sizeof enc, 4, 0, 0);
         assert(hex(enc, stateBytes) == STATE0);
-        stateBytes = native_aks_encode_state(enc, sizeof enc, 3);
-        assert(hex(enc, stateBytes) == STATE3);
+        stateBytes = encodeState(enc, sizeof enc, 0, 1, 0);
+        assert(hex(enc, stateBytes) == STATE1);
     }
     assert(client->clientClose() == kIOReturnSuccess && static_cast<IOUserClient *>(client)->terminated);
     assert(calls > 10);
     client->release();
-    delete device;
+    device->release();
+    assert(!gAllocated && gCalls.empty());
     enabled = true;
     AppleKeyStore failed;
     failed.baseOK = false;
@@ -823,65 +649,60 @@ int main(int argc, char **) {
     }
 ''').replace('EXPECTED_BLOB', '"' + expected_blob + '"').replace('EXPECTED_UUID', '"' + expected_uuid + '"')
       .replace('MAC_REPLY', '"' + mac_reply.hex() + '"').replace('STATE0', '"' + state_reply[0] + '"')
-      .replace('STATE3', '"' + state_reply[3] + '"'))
+      .replace('STATE1', '"' + state_reply[1] + '"'))
     (work / "config_reader.h").write_text(CONFIG_READER)
 
-    def build(directory, flags):
-        return subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", *flags, "-I", str(work), "-I", str(root),
-                               str(directory / "test.cpp"), "-o", str(directory / "test")], capture_output=True, text=True)
-    for flags in (["-O2"], ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]):
-        built = build(work, flags)
+    def check(name, flags):
+        built = build(work, [work / "test.cpp"], work / name, flags)
         assert built.returncode == 0, built.stdout + built.stderr
-        subprocess.run([str(work / "test")], check=True)
-        # deviceKey caches its first successful derivation for the process lifetime.
-        subprocess.run([str(work / "test"), "lifecycle"], check=True)
-    if "--mutants" in sys.argv[1:]:
-        # Each mutant: (name, [(text in NativeKeyStoreEvents.cpp, replacement, which occurrence)]). Each must build and fail.
-        source = (root / "NativeKeyStoreEvents.cpp").read_text()
-        shape = "if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) { rc = kIOReturnBadArgument; break; }"
-        room = ("uint8_t der[16];", "uint8_t der[64];", 0)
-        mutants = [
-            ("lost locked state", [("sizeof der, native_aks_lock_state()",
-                                    "sizeof der, native_aks_lock_state() == 1 ? 0 : native_aks_lock_state()", 0)]),
-            ("key gq", [('{"gp", kGracePeriodImmediate}', '{"gq", kGracePeriodImmediate}', 0)]),
-            ("grace period 300 s", [("kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 300;", 0)]),
-            ("screen lock off", [("kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 0x7fffffff;", 0)]),
-            ("adds cf=0", [('{{"gp", kGracePeriodImmediate}}', '{{"gp", kGracePeriodImmediate}, {"cf", 0}}', 0), room]),
-            ("adds mua=10", [('{{"gp", kGracePeriodImmediate}}', '{{"gp", kGracePeriodImmediate}, {"mua", 10}}', 0), room]),
-            ("selector 32", [("kSelConfiguration = 31;", "kSelConfiguration = 32;", 0)]),
-            ("SEQUENCE for SET", [("w.put(0x31); w.len(total);", "w.put(0x30); w.len(total);", 0)]),
-            ("non-minimal INTEGER", [("while (start < 7 && raw[start] == 0)", "while (start < 6 && raw[start] == 0)", 0)]),
-            ("no prepare", [("IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;", 0)]),
-            ("no complete", [("out->complete(kIODirectionIn);", "", 0)]),
-            ("short copy accepted", [("if (written != n) return kIOReturnIOError;", "(void)written;", 0)]),
-            ("no descriptor bound", [("if (n > out->getLength()) return kIOReturnNoSpace;", "", 0)]),
-            ("no in-band bound", [("if (!args->structureOutput || n > args->structureOutputSize)",
-                                   "if (!args->structureOutput)", 0)]),
-            ("encoder failure ignored", [("rc = n ? writeOutput(args, der, n) : kIOReturnNoSpace;",
-                                          "rc = n ? writeOutput(args, der, n) : kIOReturnSuccess;", 0),
-                                         ("uint8_t der[16];", "uint8_t der[8];", 0)]),
-            ("request shape unchecked", [(shape, "if (args->scalarInputCount > 2) { rc = kIOReturnBadArgument; break; }", 1)]),
-        ]
-        survivors = []
-        for number, (name, edits) in enumerate(mutants):
-            mutated = source
-            for old, new, which in edits:
-                parts = mutated.split(old)
-                assert len(parts) > which + 1, f"mutant {name}: text not found"
-                mutated = old.join(parts[:which + 1]) + new + old.join(parts[which + 1:])
-            directory = work / f"mutant{number}"
-            directory.mkdir()
-            (directory / "NativeKeyStoreEvents.cpp").write_text(mutated)
-            (directory / "test.cpp").write_text((work / "test.cpp").read_text())
-            built = build(directory, ["-O0", "-Wno-unused-variable", "-Wno-unused-but-set-variable"])
-            assert built.returncode == 0, f"mutant {name} does not build: {built.stderr}"
-            ran = subprocess.run([str(directory / "test")], capture_output=True)
-            if ran.returncode == 0:
-                ran = subprocess.run([str(directory / "test"), "lifecycle"], capture_output=True)
-            print(f"mutant {name}: {'SURVIVED' if ran.returncode == 0 else 'killed'}")
-            if ran.returncode == 0:
-                survivors.append(name)
-        assert not survivors, f"mutants survived: {survivors}"
-        print(f"PASS: {len(mutants)} of {len(mutants)} mutants killed")
-print("PASS: disabled publication, software state, two clients, refusal boundaries and synthetic reopen "
-      "(plain and ASan/UBSan builds)")
+        subprocess.run([str(work / name)], check=True)
+
+    def survives(number, name, edits):
+        package = work / f"mutant{number}" / "AppleKeyStoreState"
+        package.mkdir(parents=True)
+        for source in PACKAGE.glob("*.h"):
+            shutil.copy(source, package)
+        texts = {file: (PACKAGE / file).read_text() for file in ("NativeKeyStoreEvents.cpp", "KeyStoreDer.h")}
+        for file, old, new in edits:
+            assert texts[file].count(old) == 1, f"mutant {name}: text found {texts[file].count(old)} times"
+            texts[file] = texts[file].replace(old, new)
+        for file, text in texts.items():
+            (package / file).write_text(text)
+        shutil.copy(work / "test.cpp", package)
+        built = build(work, [package / "test.cpp"], package / "test", ("-O0", "-Wno-unused"), package)
+        assert built.returncode == 0, f"mutant {name} does not build: {built.stderr}"
+        killed = subprocess.run([str(package / "test")], capture_output=True).returncode != 0
+        print(f"mutant {name}: {'killed' if killed else 'SURVIVED'}", flush=True)
+        return not killed
+
+    with ThreadPoolExecutor(4) as jobs:
+        for each in [jobs.submit(check, "plain", PLAIN), jobs.submit(check, "sanitized", SANITIZED)]:
+            each.result()
+        if "--mutants" in sys.argv[1:]:
+            # Each mutant: (name, [(file, text, replacement)]). Each must build and fail.
+            driver, der = "NativeKeyStoreEvents.cpp", "KeyStoreDer.h"
+            reply = 'encodeSet(entries + 1, 1, out, capacity);'
+            shape = "BadArgument;\n        uint32_t uid = 0;\n        int64_t delay = 0;"
+            mutants = [
+                ("lost locked state", [(driver, "screen.locked ? 1 : screen.locking", "screen.locking")]),
+                ("key gq", [(driver, '{"gp", saved', '{"gq", saved')]),
+                ("grace period 300 s", [(driver, "kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 300;")]),
+                ("screen lock off", [(driver, "kGracePeriodImmediate = 0;", "kGracePeriodImmediate = 0x7fffffff;")]),
+                ("adds cf=1", [(driver, reply, "encodeSet(entries, 2, out, capacity);")]),
+                ("selector 33", [(driver, "kSelConfiguration = 31;", "kSelConfiguration = 33;")]),
+                ("SEQUENCE for SET", [(der, "w.put(0x31); w.len(total);", "w.put(0x30); w.len(total);")]),
+                ("non-minimal INTEGER", [(der, "while (start < 7 && raw", "while (start < 6 && raw")]),
+                ("no prepare", [(driver, "IOReturn wired = out->prepare(kIODirectionIn);", "IOReturn wired = kIOReturnSuccess;")]),
+                ("no complete", [(driver, "out->complete(kIODirectionIn);", "")]),
+                ("short copy accepted", [(driver, "if (written != n) return kIOReturnIOError;", "(void)written;")]),
+                ("no descriptor bound", [(driver, "if (n > out->getLength()) return kIOReturnNoSpace;", "")]),
+                ("no in-band bound", [(driver, "if (!args->structureOutput || n > args->structureOutputSize)", "if (!args->structureOutput)")]),
+                ("request shape unchecked", [(driver, "if (args->scalarInputCount > 1 || args->scalarOutputCount != 0) return kIOReturn" + shape,
+                                              "if (args->scalarInputCount > 2) return kIOReturn" + shape)]),
+                ("reference keys answered", [(driver, "case kSelCacheFlow:\n", "case kSelCacheFlow: case 43:\n")]),
+            ]
+            results = [jobs.submit(survives, number, *mutant) for number, mutant in enumerate(mutants)]
+            survivors = [mutant[0] for mutant, result in zip(mutants, results) if result.result()]
+            assert not survivors, f"mutants survived: {survivors}"
+            print(f"PASS: {len(mutants)} of {len(mutants)} mutants killed")
+print("PASS: disabled publication, software state, refusal boundaries, wrapped-key format and configuration (plain and ASan/UBSan builds)")

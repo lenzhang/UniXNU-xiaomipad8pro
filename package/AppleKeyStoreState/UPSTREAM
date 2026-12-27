@@ -4,7 +4,13 @@ AppleKeyStore and AppleKeyStoreUserClient): an AppleKeyStore service on IOResour
 queries (no keybag, no passcode, nothing locked) and wraps keys in software, keyed from the platform identity. This is NOT hardware
 data protection: the wrapping key is derived from /chosen unique-chip-id, which is not secret.
 
-PianoKeyStore.cpp: piano's board functions for it (switch, lock state, identity, census lines), following UniXNU-sheng's
+KeyStoreUsers.h, KeyStorePassword.h, KeyStoreDer.h's reader, PBKDF2 in KeyStoreCrypto.h, the bag, lock and configuration calls of
+NativeKeyStoreEvents.cpp, the file access of PianoKeyStore.cpp and the kernel, volume and directory doubles of tests/KeyStoreHost.h:
+adapted from onepluspad-2pro-macos (github.com/yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and
+contributors) at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/common/platform/KeyStoreStandIn.cpp and its
+KeyStoreHostFixture.h. KeyStoreConfig.h, KeyStoreBoard.h and tests/test_lifecycle.py, lifecycle.cpp and host_build.py are piano's.
+
+PianoKeyStore.cpp: piano's board functions for it (switch, identity, accounts, saved lock delay, census lines), following UniXNU-sheng's
 package/KeyStoreProbe.cpp (UniXNU-sheng 00ba909, BSD-2-Clause-Patent), as a kext of its own instead of kernel code.
 
 Changed here (marked "UniXNU-piano"):
@@ -12,28 +18,48 @@ Changed here (marked "UniXNU-piano"):
   system has no AppleKeyStore at all, as before this driver.
 - The service keeps its class name AppleKeyStore, so libaks's first lookup, IOService:/IOResources/AppleKeyStore, finds it
   (upstream renames it; libaks then falls back to class matching).
-- Only the handshake (0), the assertions (26, 27, 101), the state queries (7, 14, 17, 35), wrapping (10, 11), the bag UUID (23), the
-  generation (40) and the cache flow (160) are answered. Every other selector, including the upstream's bag/unlock bookkeeping
-  (4 unload_bag, 5 set_system, 9 unlock_device, 12 unlock_bag, 13 lock_bag, 55 unload_session_bags, 102), returns kAksError
-  (0xe00002bc), the code libaks returns by itself when it has no connection (upstream: success for those, 0xe00002c7 for the rest):
-  their callers see exactly a system without an AppleKeyStore, and no password can "unlock" anything through this service.
+- Selectors without an answer return kAksError (0xe00002bc), the code libaks returns by itself when it has no connection (upstream:
+  0xe00002c7): their callers see exactly a system without an AppleKeyStore.
+- Each local account has a software keybag, a screen lock and a lock delay (2..6, 8, 9, 12, 13, 15, 30, 32). Only the account's
+  password, checked against its local record as OpenDirectory checks it, opens a closed bag or a locked screen. No password, hash or
+  key is stored. Until the first unlock after a start the system reports "locked, not unlocked since boot".
+- A client needs the entitlement AppleSEPKeyStore asks for (kClientPolicy) for keys, bags, the lock and the configuration. Before,
+  any process could unwrap any blob through any handle.
+- Unwrap answers kAksError only for a blob that does not verify. secd deletes a keychain item on that code (Apple's published
+  SecKeybagSupport.c, SecItemDb.c), so a missing identity, a closed bag and a refused caller answer something else.
+- The device key is derived at each use. The upstream caches it in a static that another CPU could read half written.
 - The fv multiplexer (84) answers only op 0x1a (aks_fv_sidp_status) with DER SEQUENCE{OCTET STRING(21 zero bytes)}, the
   unprovisioned SIDP status (Setup Assistant's init gate maps every other rc than 0/0xe00002e6 to its NO_OWNERS alert); every
   other fv op of 84 (0x11 owner-exists, 0x1c, the FileVault stash path 7/8/0xc/0xd) stays refused.
 - The configuration (31, aks_get_configuration) is answered with the grace period only, DER SET{ SEQUENCE{ "gp", INTEGER 0 } }
   ("require the password immediately"): the Lock Screen settings extension force-unwraps MobileKeyBag's GracePeriod and trapped
   on every opening; 0 is what loginwindow, sysadminctl and MKBScreenLockEnabled already act on without a configuration (macOS
-  27.3's MobileKeyBag and its readers). No other configuration key is described, and the setter (30) stays refused.
+  27.3's MobileKeyBag and its readers). An account's saved lock delay replaces the 0 and adds "cf" 1 (it was set). No other
+  configuration key is described; a change (30) that names one is refused.
 - Outputs above 4096 bytes (libaks's 0x8000-byte configuration buffer) arrive as the caller's memory descriptor, unprepared:
   writeOutput prepares it around the copy and reports the size only when every byte was written (before: writeBytes on the
   unprepared descriptor).
-- The test lives in tests/ and checks the above (--mutants: also against mutated copies of the driver).
+- The tests live in tests/ (--mutants: also against mutated copies of the driver).
+
+Different from onepluspad-2pro-macos:
+- Lock state is per account, and a staging bag (handle 1) belongs to the connection that made it. Making or loading a bag never
+  opens an account that is locked; selector 12 opens nothing without a password.
+- A credential-manager context (selector 9's and "acmh" in 30) proves nothing here and is refused.
+- The lock delay is a root-only file per account with two slots, not NVRAM, which is RAM on most units (docs/identity.md section 11).
+- SecureToken and FileVault operations (74..78, 84 except op 0x1a, 85) and reference keys (43) are not taken over: they would enrol
+  existing accounts and claim Secure Enclave keys on a machine without one.
+- An account with the empty password unlocks with it.
+
+What it does not do: the blob names no account, so accounts are kept apart by entitlement, user id and bag state, not by
+cryptography; a locked screen leaves a logged-in account's keys usable; unlock attempts are not limited.
 
 Why piano needs it: macOS 27.3's widgets (WidgetRenderer through ChronoServices'
 DefaultKeybagStateProvider: MKBGetDeviceLockState, MKBDeviceUnlockedSinceBoot, MKBEventsRegister) show placeholders when libaks
 finds no AppleKeyStore ("failed to open connection to AppleKeyStore: 256"): the keybag counts as never unlocked, so only class D
 content may load. Selector numbers and the device-state DER keys were re-read from 27.3's AppleKeyStore.framework and match the
 upstream's.
+
+The saved lock delay is /private/var/db/piano-keystore-lock-delay.<uid>. An earlier driver ignores it and the saved bags.
 
 The wrapped-blob format and the identity (unique-chip-id, the ADT's) must not change once keychain items exist: a different identity
 or format makes every item wrapped before it unreadable.
