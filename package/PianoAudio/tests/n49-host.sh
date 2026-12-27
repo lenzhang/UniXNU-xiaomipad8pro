@@ -20,3 +20,7 @@ for test in n49_reopen n49_link n49_rebind; do
     cc -std=c11 "${flags[@]}" -I"$p/tests" "$here/$test.c" "${objects[@]}" -lm -o "$build/$test"
     "$build/$test"
 done
+sed -n '/^void PianoAudioDevice::outputReady(/,/^void PianoAudioDevice::engineMain(/{ /^void PianoAudioDevice::engineMain(/!p; }' "$p/PianoAudioDevice.cpp" > "$build/device.inc"
+cc -std=c11 "${flags[@]}" -I"$p/tests" -c "$here/n49_paced.c" -o "$build/period.o"
+c++ -std=c++20 "${flags[@]}" "$here/n49_device.cpp" "$build/period.o" "${objects[@]}" -lm -o "$build/period"
+"$build/period"

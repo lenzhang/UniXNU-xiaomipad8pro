@@ -1,21 +1,20 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
-/* The PCM transport under PianoAudio's macOS devices (PianoAudioDevice.cpp), in place of a virtio-snd transport: each device's
- * engine thread hands it one period at a time, interleaved S16 at 48 kHz (the speaker's stereo out, the microphone's input in
- * the stream's published channel count).
- *   null  (AudioPcm.c): takes every output period and gives no input, so the devices run on their own clock into silence (the HAL
- *         still has a default output; nothing reaches any hardware): piano-audio=3..7
- *   dsp   (AudioDsp.cpp, piano-audio=8..10): play() puts the Speaker's periods into AudioLive.h's ring, which the live thread takes
- *         through the safety chain into the DSP's buffers once the speaker plan runs (it starts the plan at the first sound and
- *         takes it down after the device stopped or went silent); capture() gives the Mic's periods from the capture ring (level
- *         10); until the live paths run, or when they are off, it behaves as the null transport
- * running() is called with the engine thread stopped; play() and capture() from that thread only; control() from the HAL's
- * property writes on the Speaker device. */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
+/* IOAudio2 at 48 kHz. Built-in playback is pulled on the DSP owner.
+ * Capture, diagnostic silence and the separate DP transport use the device
+ * thread. The output epoch identifies which StartIO owns a callback. */
 #ifndef PIANO_AUDIO_PCM_H
 #define PIANO_AUDIO_PCM_H
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+typedef struct PianoOutputSink {
+    void *context;
+    void (*ready)(void *context, uint32_t epoch, uint64_t anchor_host_time);
+    void (*stopped)(void *context, uint32_t epoch);
+    uint32_t (*pull)(void *context, uint32_t epoch, int16_t *stereo, uint32_t frames, uint64_t host_time);
+} PianoOutputSink;
 
 typedef struct PianoPcmTransport {
     const char *name;
@@ -33,6 +32,8 @@ typedef struct PianoPcmTransport {
     /* Independent digital input level/mute, applied after FIFO read and before
      * delivery to the mapped HAL ring. Does not change VA gain or clocks. */
     void (*input_control)(void *context, int level_percent, int mute);
+    /* Null detaches and drains the last callback. Returns the request epoch. */
+    const uint32_t *(*bind_output)(void *context, const PianoOutputSink *sink);
 } PianoPcmTransport;
 
 typedef struct {

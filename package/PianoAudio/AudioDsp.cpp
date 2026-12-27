@@ -212,8 +212,7 @@ uint32_t levelsWord(const AudioSession &s)
 }
 
 // ------------------------------------------------------------------------------------------------ levels 8-10
-// The dsp transport (AudioPcm.h): the devices' engine threads hand their periods to AudioLive.h's shared state; the first sound
-// and every start or stop of a device wake the owner, along with transport events.
+// Start and stop wake the owner. Only capture retains a host engine.
 AudioLiveShared *gShared;
 AudioLive *gLive;
 IOLock *gSpkStatusLock;
@@ -306,13 +305,41 @@ void dspRunning(void *, int output, int input)
     }
     liveWake();
 }
-uint32_t dspPlay(void *, const int16_t *stereo, uint32_t frames)
+// The owner is the sole callback producer. Detach waits out its last
+// call. Never take this lock from StartIO/StopIO under the device lock.
+IOLock *gSinkLock;
+PianoOutputSink gSink;
+
+const uint32_t *bindOutput(void *, const PianoOutputSink *sink)
 {
-    int wake = 0;
-    const uint32_t n = audio_live_play(gShared, stereo, frames, nowMs(), &wake);
-    if (wake) ownerSignal(AudioWakePlay);
+    IOLockLock(gSinkLock);
+    gSink = sink ? *sink : PianoOutputSink{};
+    IOLockUnlock(gSinkLock);
+    return &gShared->epoch;
+}
+
+void outputReady(void *, uint32_t epoch, uint64_t anchor)
+{
+    IOLockLock(gSinkLock);
+    if (gSink.ready) gSink.ready(gSink.context, epoch, anchor);
+    IOLockUnlock(gSinkLock);
+}
+
+void outputStopped(void *, uint32_t epoch)
+{
+    IOLockLock(gSinkLock);
+    if (gSink.stopped) gSink.stopped(gSink.context, epoch);
+    IOLockUnlock(gSinkLock);
+}
+
+uint32_t pullOutput(void *, uint32_t epoch, int16_t *stereo, uint32_t frames, uint64_t host)
+{
+    IOLockLock(gSinkLock);
+    const uint32_t n = gSink.pull ? gSink.pull(gSink.context, epoch, stereo, frames, host) : 0;
+    IOLockUnlock(gSinkLock);
     return n;
 }
+
 uint32_t dspCapture(void *, int16_t *frames, uint32_t frames_count, uint32_t channels)
 {
     const bool first = !gShared->input_hal.first_delivery;
@@ -336,8 +363,8 @@ void dspInputControl(void *, int level, int mute)
     piano_audio_log("mic control: input-level %d mute %d gain-q15 %d effective-mute %d contract mic-input1:linear-db:pre-HAL",
         level, mute, __atomic_load_n(&gShared->input_q15, __ATOMIC_ACQUIRE), __atomic_load_n(&gShared->input_muted, __ATOMIC_ACQUIRE));
 }
-PianoPcmTransport gDsp = {"dsp", nullptr, AUDIO_LIVE_OUTPUT_LATENCY, AUDIO_LIVE_INPUT_LATENCY, dspRunning, dspPlay, dspCapture,
-                                dspControl, dspInputControl};
+PianoPcmTransport gDsp = {"dsp", nullptr, AUDIO_LIVE_DEPTH * AUDIO_PERIOD_FRAMES, AUDIO_LIVE_INPUT_LATENCY, dspRunning, nullptr, dspCapture,
+                                dspControl, dspInputControl, bindOutput};
 
 void liveSummary(const AudioLive &l, char *line, size_t size)
 {
@@ -967,7 +994,8 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
     lc.miplay = int(a->miplay);   // MIPLAY: 0, or AudioSpkProt.h's request (checked by PianoAudio.cpp and AudioLive)
     lc.spk_probe = int(a->spkProbe);   // spk-probe1: 0 ignores machdep.piano_audio_spk_probe, 1 takes it
     lc.duplex_hold = int(a->duplexHold);   // duplex-hold1: 0, 1 or 3 (checked by PianoAudio.cpp and AudioLive)
-    lc.lpi_playback = a->lpiPlayback;
+    lc.output = {nullptr, outputReady, outputStopped, pullOutput};
+    nanoseconds_to_absolutetime(piano_audio_frames_to_ns(AUDIO_PERIOD_FRAMES), &lc.period_ticks);
     lc.mic_late_recovery = int(a->micLateRecovery);   // mic-late1: 0 keeps the per-boot Mic late-stop latch as it was
     static AudioLiveSpk *spkState;   // kept for the boot, as gLive
     if (!spkState) spkState = IOMallocType(AudioLiveSpk);
@@ -1059,7 +1087,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         }
         audio_owner_service_rx(&gRxAtUs, &gRxMaxUs, nowUs);
         for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {
-            const uint32_t n = audio_inbox_get(&gInbox, in, sizeof in);
+            const uint32_t n = audio_inbox_get_at(&gInbox, in, sizeof in, &gLive->rx_time);
             if (!n) break;
             if (!pianoaudio::displayReceive(in, n)) audio_live_receive(gLive, in, n, now);
         }
@@ -1104,7 +1132,7 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         if (!d) break;
         if (d <= 1u || audio_inbox_pending(&gInbox) >= AUDIO_WAKE_INBOX_WATERMARK) continue;
         const uint64_t elapsed = nowUs(nullptr) - sleepAt;
-        if (elapsed < d) liveSleep(uint32_t(d - elapsed), audio_live_lpi_batch(gLive));
+        if (elapsed < d) liveSleep(uint32_t(d - elapsed), false);
     }
     // The built-in devices are done. The display's graph is closed as long as the DSP takes commands: its link waits for that.
     pianoaudio::displayEnd();
@@ -1178,26 +1206,21 @@ extern "C" int piano_audio_input_channels(void)
     return sh && __atomic_load_n(&sh->mic_dual, __ATOMIC_ACQUIRE) ? 2 : 1;
 }
 
-extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad, bool lpi_playback)
+extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad)
 {
     if (gShared) return 0;
     gSpkStatusLock = IOLockAlloc();
-    AudioLiveShared *sh = gSpkStatusLock ? IOMallocType(AudioLiveShared) : nullptr;
-    const size_t outBytes = lpi_playback ? AUDIO_LPI_RING_BYTES : AUDIO_LIVE_RING_BYTES;
-    int16_t *out = sh ? static_cast<int16_t *>(IOMallocData(outBytes)) : nullptr;
-    int16_t *in = out ? static_cast<int16_t *>(IOMallocData(AUDIO_LIVE_MIC_RING_BYTES)) : nullptr;
-    if (!in) {   // kept for the boot otherwise (the devices' engines may run at any time)
-        if (out) IOFreeData(out, outBytes);
+    gSinkLock = IOLockAlloc();
+    AudioLiveShared *sh = gSpkStatusLock && gSinkLock ? IOMallocType(AudioLiveShared) : nullptr;
+    int16_t *in = sh ? static_cast<int16_t *>(IOMallocData(AUDIO_LIVE_MIC_RING_BYTES)) : nullptr;
+    if (!in) {
         if (sh) IOFreeType(sh, AudioLiveShared);
+        if (gSinkLock) IOLockFree(gSinkLock);
+        if (gSpkStatusLock) IOLockFree(gSpkStatusLock);
         return -1;
     }
-    bzero(out, outBytes);
     bzero(in, AUDIO_LIVE_MIC_RING_BYTES);
-    audio_live_shared_init(sh, out, in, audio_volume_q15(volume_percent > 100 ? 100 : int(volume_percent)));
-    if (lpi_playback) {
-        (void)audio_ring_init(&sh->out, out, AUDIO_LPI_RING, 2);
-        gDsp.output_latency = AUDIO_LPI_OUTPUT_LATENCY;
-    }
+    audio_live_shared_init(sh, nullptr, in, audio_volume_q15(volume_percent > 100 ? 100 : int(volume_percent)));
     if (!mic_dual) (void)audio_live_mic_dual_select(sh, 0);   // mic-array1's explicit rollback: piano-audio-mic-dual=0 (or the bare token)
     if (mic_quad) (void)audio_live_mic_quad_select(sh, 1);    // mic-quad1: piano-audio-mic-quad=1 (the ring geometry follows at the Mic start)
     gShared = sh;
@@ -1227,7 +1250,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     ops.log = sessionLog;
     ops.send = sessionSend;
     const pianoaudio::BoardArgs b = {a->level, a->smmu, a->micRoute, a->micGain,
-                                   a->lpiPlayback && gShared, liveWake, c.preset_any};
+                                   false, liveWake, c.preset_any};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
     if (a->level >= 5) registerAmps();

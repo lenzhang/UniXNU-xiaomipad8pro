@@ -29,7 +29,6 @@ struct PianoAudioLevelArgs {
   uint32_t liveGain, liveCeilingDb, micGain;   // levels 8-10 (0: the level's default)
   uint32_t spk;                       // piano-audio-spk: speaker protection from the first start (odd: 1 + SPK_VAR_* bits, AudioSpkProt.h); 0 passthrough
   uint32_t duplexHold;                // piano-audio-duplex-hold: duplex-hold1's mask (AudioLive.h audio_live_hold_select: 0 off, 1, 3)
-  bool lpiPlayback;                   // piano-audio-lpi=1: opt in to buffered speaker playback
   uint32_t miplay;                    // piano-audio-miplay: MIPLAY inside the protection plan (AudioSpkProt.h spk_miplay_valid; 0 off)
   uint32_t spkProbe;                  // piano-audio-spk-probe=1: machdep.piano_audio_spk_probe may start spk-probe1 (AudioLive.h audio_live_spk_probe)
   uint32_t tap;                       // piano-audio-tap: the microphone tap for "Mic (noise reduced)" at level 10 (AudioTap.h; default 1)
@@ -83,6 +82,6 @@ int piano_audio_levels(const PianoAudioLevelArgs *args, char *summary, size_t si
 // master volume of level 9 (piano-audio-volume); mic_dual applies the boot's mic-dual1 default (audio_live_shared_init's 1, or 0
 // for the explicit piano-audio-mic-dual=0 rollback); mic_quad the boot's mic-quad1 flag (default 0). 0, or -1 (no memory: the
 // devices then use the null transport).
-extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad, bool lpi_playback);
+extern "C" int piano_audio_live_prepare(uint32_t volume_percent, int mic_dual, int mic_quad);
 // PianoAudio.cpp: a property on the PianoAudio service (the levels' summaries, levels 8-10's state while they run).
 extern "C" void piano_audio_set_property(const char *key, const char *value);

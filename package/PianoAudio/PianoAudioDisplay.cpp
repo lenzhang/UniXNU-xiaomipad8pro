@@ -62,7 +62,7 @@ uint32_t play(void *, const int16_t *stereo, uint32_t frames)
 {
   return audio_display_fifo_write(gFifo, reinterpret_cast<const int32_t *>(stereo), frames);
 }
-const PianoPcmTransport kTransport = {"displayport", nullptr, AUDIO_DP_OUTPUT_LATENCY, 0, running, play, nullptr, nullptr, nullptr};
+const PianoPcmTransport kTransport = {"displayport", nullptr, AUDIO_DP_OUTPUT_LATENCY, 0, running, play, nullptr, nullptr, nullptr, nullptr};
 
 IOService *publishDevice(const pianodpd::Sink &sink)
 {

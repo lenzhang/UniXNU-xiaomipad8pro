@@ -134,7 +134,6 @@ void readArgs()
   if (!spk_miplay_valid(int(l.miplay))) l.miplay = 0;   // inside the protection plan only (machdep.piano_audio_miplay at run time)
   l.duplexHold = bootArg("piano-audio-duplex-hold", 0);   // duplex-hold1 A/B: 0 off, 1 the two LPASS votes, 3 also the VA mclk
   if (!ar_hold_valid(int(l.duplexHold))) l.duplexHold = 0;   // level 10 (machdep.piano_audio_duplex_hold at run time)
-  l.lpiPlayback = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-lpi");
   l.spkProbe = l.level >= 9 && piano_audio_spk_probe_enabled(PE_boot_args());
   l.micLateRecovery = piano_audio_boot_enabled(PE_boot_args(), "piano-audio-mic-late-recovery", true);   // mic-late1 (governed default on; =0/bare token off)
   l.tap = bootArg("piano-audio-tap", 1) ? 1 : 0;   // level 10: the microphone tap of "Mic (noise reduced)" (AudioTap.h); 0 none
@@ -454,7 +453,7 @@ bool PianoAudio::start(IOService *provider)
   }
   if (gArgs.level >= 8) {
     const auto &l = gArgs.levels;
-    const int prepareResult = piano_audio_live_prepare(gArgs.volume, l.micDual, l.micQuad, l.lpiPlayback);
+    const int prepareResult = piano_audio_live_prepare(gArgs.volume, l.micDual, l.micQuad);
     note("levels 8-%u: the Speaker%s on the DSP for the rest of the boot (SOUND from the speakers once levels 4-6 passed); %s",
          l.level, gArgs.level >= 10 ? " and the Mic" : "",
          prepareResult ? "no memory for the DSP transport: the devices stay silent" : "the DSP transport");

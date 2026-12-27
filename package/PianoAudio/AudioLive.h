@@ -2,12 +2,8 @@
 /* PianoAudio's levels 8-10 (docs/drivers/audio.md section 8): the macOS devices on the DSP, after levels 4-6 passed in the same boot
  * (the session hands over the four amplifiers configured and powered down, the TDM pins muxed, the PCM streams through bypass and
  * the audio slice mapped: AudioSessionConfig.keep):
- *   8  the Speaker device's periods (AudioPcm.h's dsp transport: its engine thread writes them into the ring below) played through
- *      the speaker plan: brought up when the device runs with sound, the amplifiers started muted at the playing gain (at most 160
- *      at this level) and unmuted after four silent periods came back AND the output epoch's PCM lead is primed, every 10 ms DSP period taken from the ring through the
- *      safety chain (the slots, the DC blocker, the master gain, the fades, the -20 dBFS ceiling of this level), the amplifiers'
- *      group check while they play; taken down (a fade to silence, the amplifiers muted, after idle_ms without sound their power,
- *      the plan undone) when the device stops, is muted or plays only silence
+ *   8  Start the speaker graph at StartIO. Four silent returns establish its host anchor. Pull a stereo period from
+ *      the HAL ring on each subsequent return. The FS19xx chain retains its measured gains, ramp, ceiling and mute.
  *   9  also the daily level: the playing gain up to the core's FS19XX_GAIN_CAP (231), the ceiling up to -1 dBFS, the kernel's own
  *      master volume and mute (boot arguments, the Speaker device's properties) ramped without a click; the HAL's own volume works
  *      on the samples before they come here
@@ -18,11 +14,8 @@
  *      while a tap client is open (AudioTap.h: "Mic (noise reduced)"), each period's frames going into the tap as well (the
  *      pair interleaved when mic-dual1 is on: the plug-in's two-mic suppressor; else the mono mix)
  * The rules of AudioSession.h hold here too: one DSP command at a time over both plans, each answer checked, the reverse unwind;
- * nothing new while PianoPower asks for quiet (a running stream stops, and comes back after); at any sign of trouble in PianoPower's
- * health no DSP command any more, the amplifiers muted, powered down and held in reset at once. A refused command or period, or an
- * amplifier whose status changes while it plays, ends that path for the boot; a late period stops it (the third time for the boot).
- * Two clocks: the devices run on the host clock, the DSP on the TDM's; each ring's fill is held near its target by dropping or
- * repeating single frames (counted).
+ * charger quiet holds new traffic. A lost channel retires both graphs. A new channel must answer SPF before either
+ * runs again. Unconfirmed closure requires a cleanup walk at the next open. Capture retains its FIFO drift correction.
  * Speaker protection (levels 9-10, piano-audio-spk=1 or machdep.piano_audio_spk=1 while the speaker is down; AudioSpkProt.h): the
  * speaker plan is the stock FSADSP pair instead of the passthrough device graph, with the two private files the session's ops carry;
  * while it runs, every SPK_MONITOR_MS the battery voltage goes to SP_RX and its live data is read and logged ("PianoSpeakerProtV1
@@ -41,6 +34,8 @@
 #define PIANO_AUDIO_LIVE_H
 #include <stdint.h>
 #include "AudioTiming.h"
+#include "AudioPeriod.h"
+#include "AudioPcm.h"
 #include "AudioLedger.h"
 #include "AudioSession.h"
 #include "AudioCapture.h"
@@ -240,6 +235,8 @@ typedef struct {
 } AudioLiveSpk;
 
 typedef struct {
+    PianoOutputSink output;
+    uint64_t period_ticks;
     uint32_t level;                      /* 8, 9 or 10 (others are clamped) */
     unsigned gain;                       /* the amplifiers' gain while playing: at most 160 at level 8, FS19XX_GAIN_CAP from 9 */
     int32_t ceiling;                     /* the chain's ceiling: AUDIO_CEILING_TEST at level 8, at most AUDIO_CEILING_MAX from 9 */
@@ -312,6 +309,8 @@ typedef struct {
     int display_busy;                     /* a command of the external display's graph is out (AudioDisplay.h): none of these plans' then */
     uint32_t started_at, now;
     /* ---- the speaker path */
+    PianoPeriodClock clock;
+    uint64_t rx_time;
     AudioLivePlan splan;
     ArSpeakerPlan speaker;
     int spk_state, spk_mode, spk_reason, spk_ending;

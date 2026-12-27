@@ -194,7 +194,7 @@ static int drift_update(AudioLiveDrift *d, uint32_t fill)
 void audio_live_shared_init(AudioLiveShared *sh, int16_t *out_storage, int16_t *in_storage, int32_t volume_q15)
 {
     zero(sh, sizeof *sh);
-    (void)audio_ring_init(&sh->out, out_storage, AUDIO_LIVE_RING, 2);
+    if (out_storage) (void)audio_ring_init(&sh->out, out_storage, AUDIO_LIVE_RING, 2);
     (void)audio_ring_init(&sh->in, in_storage, AUDIO_LIVE_MIC_RING, 2);
     sh->volume_q15 = volume_q15 < 0 ? 0 : volume_q15 > AUDIO_Q15_ONE ? AUDIO_Q15_ONE : volume_q15;
     sh->input_q15 = AUDIO_Q15_ONE;
@@ -729,6 +729,9 @@ static int spk_volume_zero(const AudioLive *l)
 /* A running output at the master volume floor follows the mute lifecycle. */
 static int spk_playback_requested(const AudioLive *l)
 {
+    /* A muted HAL still needs its sample clock. Silence the data, never
+     * stop returning periods just because the user turned the level down. */
+    if (l->cfg.output.pull) return load(&l->sh->want_out);
     return load(&l->sh->want_out) && !spk_volume_zero(l) && (l->cfg.level < 9 || !load(&l->sh->muted));
 }
 
@@ -1383,6 +1386,10 @@ static int sound_old(const AudioLive *l, uint32_t now, uint32_t from)
 
 static int spk_active(AudioLive *l, uint32_t now, int *silent)
 {
+    if (l->cfg.output.pull) {
+        *silent = 0;
+        return !l->sleeping && load(&l->sh->want_out) && !spk_volume_zero(l) && !load(&l->sh->muted);
+    }
     const AudioLiveShared *sh = l->sh;
     const int have = load(&sh->have_sound);
     const uint32_t at = __atomic_load_n(&sh->sound_at, __ATOMIC_ACQUIRE);
@@ -1599,7 +1606,20 @@ static void fill_period(AudioLive *l, uint32_t slot, uint32_t burst)
 {
     const int listening = l->spk_primed && spk_same_epoch(l) && (l->spk_mode == SpkPlaying || l->spk_mode == SpkFading || l->spk_mode == SpkMuting);
     int full = 0;
-    if (listening) {
+    if (l->cfg.output.pull && !l->probe_only) {
+        const PianoOutputSink *sink = &l->cfg.output;
+        uint32_t n = 0;
+        if (l->pump.returned > AUDIO_LIVE_DEPTH && spk_same_epoch(l) && l->amp_epoch == l->ledger_epoch &&
+            load(&l->sh->want_out) && !l->sleeping) {
+            n = sink->pull(sink->context, l->amp_epoch, l->stereo, AUDIO_PERIOD_FRAMES, l->clock.last_done);
+            full = n == AUDIO_PERIOD_FRAMES;
+            l->sh->offered += AUDIO_PERIOD_FRAMES;
+            l->sh->taken += n;
+            if (!full) l->underruns++;
+        }
+        if (!listening) n = 0;
+        for (uint32_t i = 2u * n; i < 2u * AUDIO_PERIOD_FRAMES; ++i) l->stereo[i] = 0;
+    } else if (listening) {
         full = take_period(l, burst);
     } else {
         for (uint32_t i = 0; i < 2u * AUDIO_PERIOD_FRAMES; ++i) l->stereo[i] = 0;
@@ -1790,6 +1810,12 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         return;
     }
     if (r) {stream_fault(l, r, now); return;}
+    if (l->cfg.output.pull && !l->probe_only && l->amp_epoch != l->ledger_epoch) {
+        /* Close/open raced the owner. Drain without consuming the new ring. */
+        l->spk_ending = 1;
+        if (!l->pump.in_flight) stream_end(l, now, 1);
+        return;
+    }
     if (spk_lpi(l) && lpi_output_boundary(l)) {
         /* Clients can invalidate half a second of queued PCM. The plan's undo
          * begins with the amplifiers, muted before the graphs' STOP, and the
@@ -1813,6 +1839,10 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         /* fallthrough: unmute */
     case SpkQuiet:
         if (l->spk_mode == SpkQuiet && !active) {
+            if (l->cfg.output.pull && !l->probe_only) {
+                if (l->sleeping || !load(&l->sh->want_out)) l->spk_ending = 1;
+                break;
+            }
             /* PCM can resume during a silence-triggered fade. Muted PCM
              * cannot extend the quiet hold or keep the speaker clock on. */
             const int follow_sound = l->hold_from_sound && spk_playback_requested(l) && load(&l->sh->have_sound);
@@ -1832,7 +1862,7 @@ static void spk_stream_tick(AudioLive *l, uint32_t now)
         l->spk_ending = 0;
         /* Silent DONE proves only the transport. Both cold and warm starts
          * need this epoch's accepted PCM and the worst four-slot burst budget. */
-        if (!spk_has_prefill(l)) break;
+        if (!l->cfg.output.pull && !spk_has_prefill(l)) break;
         l->unmute_epoch = l->ledger_epoch;
         l->status_poll_active = 0;   /* discard a snapshot taken before this unmute */
         l->amp_action = AmpUnmute;
@@ -2078,7 +2108,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
              * timestamp again after taking it, including a racing producer. */
             active = spk_active(l, now, &silent);
         }
-        if (!active && !probe) return;
+        if (!active && !probe && !l->cfg.output.pull) return;
         /* The lost amplifiers first (once per start of the device before the slow timer says so), so that the path starts on all that
          * answer. With none there is nothing to play on: the sound flag stays, and amp_recover_tick goes on trying. */
         if (active || l->probe_amps) {
@@ -2138,7 +2168,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
             l->spk_state = LiveDown;
             return;
         }
-        if (down && l->splan.seq.error == ArSeqErrStatus && ++l->spk_plan_fails < AUDIO_LIVE_PLAN_FAILS) {   /* refused with a status, not lost */
+        if (!l->cfg.output.pull && down && l->splan.seq.error == ArSeqErrStatus && ++l->spk_plan_fails < AUDIO_LIVE_PLAN_FAILS) {   /* refused with a status, not lost */
             /* everything the plan did is undone: down, not OFF (owner 12-13: a speaker start while the Mic ran had its period buffer
              * map refused, and the speaker stayed silent until a reboot). Alongside the Mic it waits for the Mic to go down. */
             l->spk_wait_mic = !path_idle(l->mic_state);
@@ -2155,7 +2185,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
             store(&l->sh->sound, 0);
             return;
         }
-        if (down && l->amp_start_failed) {
+        if (!l->cfg.output.pull && down && l->amp_start_failed) {
             /* That amplifier is in reset and the plan undone: at once again, on the ones that answer. */
             LOG(l, "live: speaker: an amplifier did not start (%s), everything the plan did is undone: down; it comes back on slots %#x",
                 audio_amps_error(l->amp_transition.result), amps_usable(l));
@@ -2205,6 +2235,10 @@ static void spk_tick(AudioLive *l, uint32_t now)
             l->prot_fallbacks++;
             l->spk_state = LiveDown;
             store(&l->sh->sound, 0);
+        } else if (l->cfg.output.pull && (reason == AudioGuardLate || reason == AudioGuardDsp)) {
+            /* Playback.h: rebuild a failed stream of a still-open device.
+             * A failure before ready instead completes this open in error. */
+            l->spk_state = l->pump.returned >= AUDIO_LIVE_DEPTH ? LiveDown : LiveOff;
         } else if (reason == AudioGuardLate && ++l->late_stops >= AUDIO_LIVE_LATE_STOPS) {
             LOG(l, "live: speaker: %u late stops: the speaker path is OFF until the next open", l->late_stops);
             l->spk_state = LiveOff;
@@ -2892,7 +2926,7 @@ static void go_off(AudioLive *l, uint32_t now)
 int audio_live_init(AudioLive *l, const AudioLiveConfig *c, const AudioSession *s, AudioLiveShared *sh)
 {
     zero(l, sizeof *l);
-    if (!s || !s->kept || !s->guard || !s->ops.dma || !s->ops.clock_us || !sh || !sh->out.data || !sh->in.data) return -1;
+    if (!s || !s->kept || !s->guard || !s->ops.dma || !s->ops.clock_us || !sh || (!sh->out.data && !c->output.pull) || !sh->in.data) return -1;
     l->cfg = *c;
     l->cfg.lpi_playback = c->lpi_playback && s->ops.dma_bytes >= AUDIO_DMA_LPI_BYTES && sh->out.frames >= AUDIO_LPI_RING;
     l->plan_token = 0x8000u;
@@ -3169,6 +3203,8 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
         }
         hold_retry = hold_tick(l, now_ms);
     }
+    if (l->cfg.output.stopped && old_spk_state != LiveOff && l->spk_state == LiveOff)
+        l->cfg.output.stopped(l->cfg.output.context, l->splan.opened);
     if (!l->sleep_failed) amp_tick(l);
     if (!l->amp_tried) (void)amp_recover_tick(l, 0);
     if (!l->probing && !l->probe_only) {
@@ -3215,6 +3251,13 @@ void audio_live_receive(AudioLive *l, const uint8_t *packet, uint32_t length, ui
     if (kind == ArWriteDone && l->spk_state == LiveRunning) {
         const int r = ar_pump_done(&l->pump, &a);
         if (r == 1) {
+            if (l->cfg.output.pull && !l->probe_only) {
+                const uint64_t anchor = piano_period_return(&l->clock, l->rx_time, l->cfg.period_ticks,
+                                                            l->pump.returned, AUDIO_LIVE_DEPTH);
+                if (l->pump.returned == AUDIO_LIVE_DEPTH && spk_same_epoch(l) && l->amp_epoch == l->ledger_epoch &&
+                    load(&l->sh->want_out) && !l->sleeping)
+                    l->cfg.output.ready(l->cfg.output.context, l->amp_epoch, anchor);
+            }
             if (l->late_stops && !l->prot_active) {
                 const uint32_t slot = l->pump.last_slot;
                 const uint64_t bit = UINT64_C(1) << slot;
