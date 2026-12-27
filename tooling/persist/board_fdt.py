@@ -76,6 +76,8 @@ def list_socs(dtb, socs):
     existing = _pairs(dtb, span)
     if not existing:
         raise ValueError('the device tree names no SoC (qcom,msm-id)')
+    if not any(word & 0xffff in SOC_IDS for word, _ in existing):
+        return dtb
     extra = b''.join(PAIR.pack(*p) for p in soc_pairs(socs) if p[0] & 0xffff in SOC_IDS and tuple(p) not in existing)
     if not extra:
         return dtb
@@ -94,6 +96,8 @@ def list_socs(dtb, socs):
 def boot_tree(path):
     """Use the recorded pairs, or extract them from the same pinned local live DT before its first recording."""
     data = path.read_bytes()
+    if not PINS.is_file():
+        return data
     pins = json.loads(PINS.read_text())
     rows = pins.get('boot_socs')
     if rows is None:

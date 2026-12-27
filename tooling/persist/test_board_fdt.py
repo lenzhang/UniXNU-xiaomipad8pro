@@ -74,11 +74,15 @@ class BootTree(unittest.TestCase):
                 pins.write_text(json.dumps({'boot_socs': MORE}))
                 live.unlink()
                 self.assertEqual(fdt.boot_tree(path), tree([BASE, *MORE]))
+                pins.unlink()
+                self.assertEqual(fdt.boot_tree(path), path.read_bytes())
 
     def test_nested_property_and_bounds(self):
         import board_fdt as fdt
         with self.assertRaisesRegex(ValueError, 'names no SoC'):
             fdt.list_socs(tree([]), MORE)
+        foreign = tree([(999, 1)])
+        self.assertEqual(fdt.list_socs(foreign, MORE), foreign)
         data = tree([BASE])
         for bad in (data[:-1], data[:8] + bytes(4) + data[12:], data.replace(b'qcom,msm-id\0', b'qcom,msm-idx')):
             with self.assertRaises(ValueError):
