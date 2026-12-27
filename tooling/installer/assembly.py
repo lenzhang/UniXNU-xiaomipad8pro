@@ -1,0 +1,352 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/build-support/tablet.py.
+# Changed: the transfers are transfer.py and the disk is tooling/persist/volumes/direct.py; the boot files are this repository's
+# payload folder (kernel, device tree, trust cache, seed) and the drivers' files; vendor images come from this tablet's Android.
+"""Install and update on the tablet: the steps a build on a computer takes, run in the installation environment as root from the release's
+prebuilt archives, Apple's own files and this tablet's Android partitions, with the system disk assembled on the macOS partition: in place
+(assemble), or beside the installed one (assemble_beside). update() makes the boot files alone, for a macOS that stays.
+
+Every function returns or stages the same things: the ESP files of one version, whose folder below EFI/UniXNU/Payloads the menu names,
+the parts of boot_a, and this repository's programs for macOS's own updater. RELEASE says what they are made for."""
+from dataclasses import dataclass
+import importlib.util
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import struct
+import subprocess
+import sys
+
+from board import REPO
+import device_tree
+import macos_release
+import menu_config
+import stock_firmware
+import transfer
+from transfer import Progress, download, parse_sha256sums, preflight  # noqa: F401 - environment.Environment takes them from here
+import userland_seed
+
+for folder in ('', 'tooling/linux-build', 'tooling/persist', 'tooling/k273', 'tooling/userland/account-setup'):
+    sys.path.insert(0, str(REPO / folder))
+import account_seed  # noqa: E402
+import firmware as run_time_firmware  # noqa: E402
+import trust_gate  # noqa: E402
+from tooling.adt import boot_args  # noqa: E402
+from tooling.persist.volumes import apfs_vm, boot, build_volumes, direct, system_disk  # noqa: E402
+from tooling.persist.volumes.installation import Window, resume  # noqa: E402, F401
+
+BESIDE, SCRATCH, GIB, PAGE = direct.BESIDE, direct.SCRATCH, direct.GIB, direct.PAGE
+STAGES = 8   # of an assembly's progress, each as long as the decryption, which is counted in its bytes
+MODULE = Path('/lib/modules/apfs.ko')
+PROGRAMS = Path('/opt/piano/bin')          # mkapfs, apfsck and macho-inventory built for the tablet
+SUMS = Path('/opt/piano/prebuilt.sha256')  # the release's prebuilt archives: SHA-256, two spaces, file name
+PREBUILT = REPO / 'tooling/build/support/prebuilt.py'
+ROLES = ('kernel', 'kexts', 'setup')       # the archives an installation takes; the programs are in the last one, as their package
+SCAN = 'EFI/UniXNU/scan'                   # what an update needs of the installed system: its volumes and the code it trusts
+BOOT_PARTS = dict(selector='selector.bin', uefi='uefi.img')   # of the setup archive: what boot_a gets behind Android's kernel
+
+
+def tool(relative):
+    return runpy.run_path(str(REPO / relative))
+
+
+def imported(name, relative):
+    spec = importlib.util.spec_from_file_location(name, REPO / relative)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@dataclass
+class Release:
+    """What the boot files are made for. IDENTITY: identity.load(); HW_SERIAL: the bootloader's; MENU(folder, args): how
+    unixnu.toml starts macOS from FOLDER, as (the function that gives its bytes for a line, ARGS with the user's changes); SHELL: the
+    environment's (local.LocalSerial)."""
+    identity: dict
+    hw_serial: str
+    menu: object
+    shell: object
+    out: Path
+    progress: object = None
+    source: str = None     # the release's download URL, or a directory
+    sums: Path = SUMS
+    mirror: Path = None    # a directory of Apple's members, for a test
+    module: Path = MODULE
+    programs: Path = PROGRAMS
+
+    def __post_init__(self):
+        self.version = (REPO / 'VERSION').read_text().strip()
+        self.names = [tool(PREBUILT.relative_to(REPO))['ARCHIVE_NAMES'][role] for role in ROLES]
+        self.source = self.source or f'{tool(PREBUILT.relative_to(REPO))["DEFAULT_RELEASE_BASE"]}/v{self.version}'
+        self.out = Path(self.out)
+
+
+def store_window(first, pages, part):
+    """tooling/persist/volumes Window of the Data store layout.pool() places on the partition PART."""
+    return Window(part.name, (first - part.first) * PAGE, pages, first)
+
+
+def unpacked(release, cache, work):
+    """The release's archives, checked, unpacked into WORK/build."""
+    output = work / 'build'
+    shutil.rmtree(output, ignore_errors=True)
+    output.mkdir(parents=True)
+    tool(PREBUILT.relative_to(REPO))['unpack'](cache, output, ROLES)
+    return output
+
+
+def collection(output, kernelcache, reader, known):
+    """The kernel collection of the prebuilt kernel and drivers with Apple's, the vendor images its drivers embed filled in."""
+    support = tool('tooling/build/support/collection.py')
+    base, inputs = output / 'base-kernelcache.bin', output / 'inputs'
+    subprocess.run([sys.executable, REPO / 'tooling/k273/decompress-kernelcache.py', kernelcache, base], check=True, stdout=subprocess.DEVNULL)
+    groups = support['BOARD']['GROUPS']
+    names = [row['file'] for group in groups.values() for row in group.get('firmware', [])]
+    for name, data in stock_firmware.collect(reader, known, names).items():
+        path = inputs / 'firmware' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    os.environ['PIANO_FWSET'] = known['short_name']   # firmware.py checks the images against this set
+    env = dict(os.environ, K273_KC=str(base), PYTHONDONTWRITEBYTECODE='1')
+    support['link'](output, inputs, REPO, output / 'kernel/kernel.macho', dict.fromkeys(groups, 'release\nprebuilt'), env)
+    return output / 'collection/kernelcollection.bin'
+
+
+def driver_files(kc, reader, known, tree):
+    """The files the drivers read from the ESP at run time, those the collection's pins name. A pin of one unit's own data has no digest
+    a release could know: that file stays what the ESP has."""
+    pins = run_time_firmware.pins_in(Path(kc).read_bytes())
+    wanted = {path: pin['sha256'] for path, pin in pins.items() if not pin['private']}
+    for name, data in stock_firmware.collect(reader, known, (), wanted).items():
+        path = tree / run_time_firmware.ESP_DIR / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+
+def apple_trust(images):
+    """Apple's three trust caches of this macOS as one bundle."""
+    trust = imported('make_trust', 'tooling/k273/make-trust.py')
+    parts = [trust.im4p_module(images[name]) for name in ('StaticTrustCache', 'Cryptex1,SystemTrustCache', 'Cryptex1,AppTrustCache')]
+    starts, at = [], 4 + 4 * len(parts)
+    for part in parts:
+        starts.append(at)
+        at += len(part)
+    return struct.pack(f'<{len(parts) + 1}I', len(parts), *starts) + b''.join(parts)
+
+
+def programs(release, output, work):
+    """This repository's programs of the release: (their files, the records of their code)."""
+    files = userland_seed.read(output / 'setup' / userland_seed.PACKAGE)
+    folder, stream = work / 'programs', work / 'programs.bin'
+    shutil.rmtree(folder, ignore_errors=True)
+    userland_seed.unpack(files, folder)
+    with stream.open('wb') as out:
+        subprocess.run([Path(release.programs) / 'macho-inventory', folder], check=True, stdout=out)
+    return files, trust_gate.inventory_records(stream)
+
+
+def kernel_arguments(window, known, package, version):
+    """The shipped arguments, and with them which version runs and which package of programs goes with it (piano-update.sh)."""
+    args = [*boot.arguments(window)]
+    if known['short_name'] != 'os3':
+        args.append('piano-fwset=' + known['short_name'])
+    return [*args, 'piano-version=' + version, 'piano-userland=' + userland_seed.digest(package)]
+
+
+def boot_tree(release, output, work, record, seed, roots, apple, kernelcache, before=()):
+    """The ESP files of this version in OUT/esp for the system disk RECORD (tooling/persist/volumes), whose code is ROOTS. BEFORE: the
+    records of the programs that run until macOS has installed this version's. Returns (the files, {ESP path: file}, the result)."""
+    tree = release.out / 'esp'
+    shutil.rmtree(tree, ignore_errors=True)
+    setup = output / 'setup'
+    files, records = programs(release, output, work)
+    with stock_firmware.stock(release.shell) as reader:
+        known = stock_firmware.installed_set(reader)
+        kc = collection(output, kernelcache, reader, known)
+        driver_files(kc, reader, known, tree)
+    apply = setup / userland_seed.APPLY
+    trust = trust_gate.make_trust([*roots, *records, *before], apple)
+    parts = {'.trustcache': trust}
+    # One name for one set of contents: what differs between two builds of a version gets a folder of its own.
+    mark = userland_seed.digest(b''.join(userland_seed.digest(data).encode() for data in
+                                         (kc.read_bytes(), trust, (setup / 'kernel.adt').read_bytes(), apply.read_bytes())))[:8]
+    version = f'{release.version}-{mark}'
+    folder = f'{menu_config.PAYLOADS}/v-{version}'
+    shipped = kernel_arguments(Window(**record['store']), known, apply.read_bytes(), version)
+    menu, line = release.menu(folder, ' '.join(shipped))
+    words, tail = boot_args.fit(line.split(), menu_config.MACOS)
+    shipped, _ = boot_args.fit(shipped, menu_config.MACOS)   # the line a menu nobody changed has
+    adt = device_tree.personalise((setup / 'kernel.adt').read_bytes(), release.identity, release.hw_serial, record['boot'])
+    if tail:
+        adt = boot_args.with_set(adt, menu_config.MACOS, tail)
+    parts['.adt'] = adt
+    place = tree / folder
+    place.mkdir(parents=True)
+    kernel = place / menu_config.KERNEL
+    shutil.copyfile(kc, kernel)
+    for suffix, data in parts.items():
+        kernel.with_name(kernel.name + suffix).write_bytes(data)
+    shutil.copyfile(seed, place / menu_config.SEED)
+    (place / 'VERSION').write_text(json.dumps(macos_release.version_record(
+        release.version, roots, record['store']['pages'] * PAGE, ' '.join(shipped)), sort_keys=True) + '\n')
+    (place / 'userland-inventory.json').write_text(json.dumps(dict(records=records)) + '\n')
+    (tree / menu_config.MENU).write_bytes(menu(' '.join(words)))
+    scan = tree / SCAN
+    scan.mkdir(parents=True)
+    (scan / 'root-inventory.json').write_text(json.dumps(dict(records=roots)) + '\n')
+    (scan / 'apple.trustcache').write_bytes(apple)
+    outputs = {}
+    for role in ('selector', 'uefi'):
+        outputs[role] = shutil.copyfile(setup / BOOT_PARTS[role], release.out / BOOT_PARTS[role])
+    result = dict(esp=tree, folder=folder, version=version, files=outputs, userland=dict(
+        stage=userland_seed.stage(files), package=shutil.copyfile(setup / userland_seed.PACKAGE, release.out / userland_seed.PACKAGE),
+        apply=shutil.copyfile(apply, release.out / userland_seed.APPLY)))
+    return result
+
+
+def esp_files(tree):
+    """{ESP path: file} of TREE, the menu last."""
+    paths = sorted(p for p in tree.rglob('*') if p.is_file())
+    found = {path.relative_to(tree).as_posix(): path for path in paths}
+    return {**{rel: path for rel, path in found.items() if rel != menu_config.MENU}, menu_config.MENU: found[menu_config.MENU]}
+
+
+class Making:
+    """One assembly: what direct.py calls while it makes the system disk. SETTINGS (account_seed.load) and the release's programs go into
+    a new Data volume; None makes Apple's alone, for a system that goes beside an installed one and leaves its Data volume there."""
+
+    def __init__(self, release, settings=None):
+        self.release, self.settings, self.recipe = release, settings, {}
+        if settings is not None:
+            self.recipe.update(user=settings.get('user', ''), templates=account_seed.user_templates(settings))
+        self.source, self.pins = transfer.apple_members(macos_release.build())
+        self.kept = release.out / 'kept'   # what outlives the scratch filesystem
+        self.kept.mkdir(parents=True, exist_ok=True)
+        self.result = None
+
+    def members(self, directory, disk, offset, room):
+        """direct.py make_system: every file from the network, then Apple's system image decrypted straight into its place."""
+        release = self.release
+        fetched = transfer.started(release.progress, self.pins.values(), release.source, release.names)
+        cache = directory / 'prebuilt'
+        transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+        images, encrypted = transfer.apple_images(self.source, self.pins, directory / 'apple', fetched, release.mirror)
+        stage = sum(member['plain_bytes'] for member, *_ in encrypted)
+        self.steps = Progress(release.progress, 'assemble', STAGES * stage)
+        self.stage = stage
+        for member, archive, key, plain in encrypted:
+            if plain:
+                decrypt(member, archive, key, plain, 0, self.steps)
+                archive.unlink()
+            else:
+                if member['plain_bytes'] > room:
+                    raise ValueError(f'{member["plain"]} does not fit the new system disk')
+                decrypt(member, archive, key, disk, offset, self.steps)
+        self.output = unpacked(release, cache, self.kept)
+        self.apple = apple_trust(images)
+        self.kernelcache = shutil.copyfile(images['KernelCache'], self.kept / 'kernelcache')
+        if self.settings is not None:
+            tools, archive = apfs_vm.Local(directory, release.module, release.programs), directory / 'originals.tar'
+            with archive.open('wb') as out:
+                out.truncate(account_seed.ORIGINALS_SIZE)
+            size = self.pins['OS']['plain_bytes']
+            apfs_vm.job(tools, 'originals', account_seed.originals_script(), [(disk, False), (archive, True)],
+                        directory / 'originals.log', ranges={0: (offset, size)})
+            overlay = directory / 'overlay.tar'
+            overlay.unlink(missing_ok=True)
+            account_seed.overlay(overlay, self.settings, archive)
+            userland_seed.add(overlay, userland_seed.read(self.output / 'setup' / userland_seed.PACKAGE))
+            self.recipe['overlay'] = overlay
+        return images
+
+    def prepare(self, tools, disk, record, seed):
+        """direct.py, with the volumes made and checked: their code scanned, and the boot files that trust it."""
+        self.steps.add(2 * self.stage)
+        stream = self.kept / 'inventory.bin'
+        build_volumes.inventory(tools, disk, record, Path(self.release.programs) / 'macho-inventory', stream)
+        roots = trust_gate.inventory_records(stream)
+        stream.unlink()
+        self.steps.add(self.stage)
+        self.result = boot_tree(self.release, self.output, self.kept, record, seed, roots, self.apple, self.kernelcache, self.before)
+        self.steps.add(self.stage)
+        return esp_files(self.result['esp'])
+
+    before = ()
+
+    def copied(self, pages):
+        """The pages of a system copied over the installed one, in the stages that are left; the last of them ends with the step."""
+        left = self.steps.total - self.steps.done
+        self.steps.add(min(max(left - (1 << 20), 0), pages * PAGE * (STAGES - 5)))
+
+    def done(self):
+        self.steps.add(self.steps.total - self.steps.done)
+        shutil.rmtree(self.kept)
+        return self.result
+
+
+def decrypt(member, archive, key, target, offset, progress):
+    """An Apple Encrypted Archive member into TARGET at OFFSET (a file, or the system disk itself), checked against its pin."""
+    reported = 0
+
+    def report(done, total):
+        nonlocal reported
+        progress.add(done - reported)
+        reported = done
+
+    size, digest = transfer.apple_aea.decrypt(archive, target, key, offset=offset, progress=report, workers=min(4, os.cpu_count() or 1))
+    if (size, digest) != (member['plain_bytes'], member['plain_sha256']):
+        raise ValueError(f'{member["plain"]}: {size} bytes, SHA-256 {digest}; pinned {member["plain_bytes"]}, {member["plain_sha256"]}')
+
+
+def assemble(device, window, recipe, downloads, release):
+    """Download Apple's files and the prebuilt archives and make the system disk in WINDOW (store_window) of the partition DEVICE. RECIPE:
+    the file with the account's settings. DOWNLOADS: an empty directory where the scratch filesystem is mounted. Returns the ESP's
+    files in OUT/esp (EFI/UniXNU/scan/disk.json too), the parts of boot_a and the programs."""
+    making = Making(release, account_seed.load(recipe))
+    record = direct.assemble(device, window, downloads, macos_release.build(), release.module, release.programs,
+                             making.members, making.recipe, making.prepare)
+    (making.result['esp'] / SCAN / 'disk.json').write_text(json.dumps(record, indent=2) + '\n')
+    return making.done()
+
+
+def assemble_beside(device, window, downloads, release, esp, installed):
+    """This version's macOS beside the one installed in WINDOW, then in its place: the disk's checkpoint and the ESP's files change
+    together (tooling/persist/volumes/installation.py), and the Data volume stays. ESP: the mounted ESP; INSTALLED: the folder there that
+    the installed system starts from. Returns what assemble() does."""
+    making = Making(release)
+    making.before = program_records(esp, installed)
+    direct.assemble_beside(device, window, downloads, macos_release.build(), release.module, release.programs,
+                           making.members, making.recipe, making.prepare, esp, making.copied)
+    return making.done()
+
+
+def program_records(esp, folder):
+    """The code of the programs the installed version brought: they run until macOS has put the new ones in place."""
+    path = Path(esp) / folder / 'userland-inventory.json'
+    return json.loads(path.read_text())['records'] if path.is_file() else []
+
+
+def update(esp, installed, downloads, release):
+    """An update that keeps macOS: only Apple's kernel collection and the prebuilt archives are downloaded, into DOWNLOADS (memory); the
+    trust cache is the installed system's scan with the new programs. The system disk is neither mounted nor read. ESP: the mounted
+    ESP, read only here. Returns what assemble() does."""
+    esp, downloads = Path(esp), Path(downloads)
+    source, members = transfer.apple_members(macos_release.build())
+    kernelcache = members['KernelCache']
+    fetched = transfer.started(release.progress, [kernelcache], release.source, release.names)
+    cache, work = downloads / 'prebuilt', downloads / 'work'
+    transfer.prebuilt(release.source, release.sums, cache, release.names, fetched)
+    archive = transfer.download_member(source, kernelcache, downloads, fetched, release.mirror)
+    output = unpacked(release, cache, work)
+    record = json.loads((esp / SCAN / 'disk.json').read_text())
+    roots = json.loads((esp / SCAN / 'root-inventory.json').read_text())['records']
+    seed = work / 'seed.img'
+    system_disk.empty_seed(seed, record['store']['pages'] * PAGE)
+    result = boot_tree(release, output, work, record, seed, roots, (esp / SCAN / 'apple.trustcache').read_bytes(), archive,
+                       program_records(esp, installed))
+    shutil.rmtree(result['esp'] / SCAN)   # the system stays, and so does what was recorded of it
+    shutil.rmtree(work)
+    return result
