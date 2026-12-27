@@ -10,7 +10,7 @@ See `package/PianoDpu/penrate/LICENSE`, `LICENSE.Dpu`, `LICENSE.Touch` and
 - `drivers/common/include/Sm8750DpuSteady.h`, `drivers/board/erhai/touch/Nt36536.cpp`,
   and `drivers/soc/display/Sm8750Dpu/{Sm8750Dpu.cpp,DpuFlip.cpp,DpuFlip.h,DpuFlipKernel.h,tests/dpu_flip_host.cpp}`
   → `package/PianoDpu/penrate/{PenClient.h,PenDemand.h,tests/}` and the
-  `PianoDpu.cpp`, `DpuIdle.h`, `DpuSlices.cpp` integration. The request lasts
+  `PianoDpu.cpp`, `DpuIdle.h`, `DpuRefresh.h`, `DpuSlices.cpp` integration. The request lasts
   for the connection. Piano uses its bonded timing latch at frame start.
 - `userland/stylus/{ErhaiPen.m,PenSession.h,tests/pen_session.cpp}` and
   `userland/panel-rate/{erhai-panel-rate.c,org.erhai.panel-rate.plist}`
