@@ -69,6 +69,7 @@ struct pw_awdl_status {
   uint32_t self_metric, master_metric, dist_to_master, master_counter;
   uint32_t tx_psf, tx_mif, rx_psf, rx_mif, tx_data, rx_data, rx_dropped;
   uint32_t tx_offchan_data, tx_offchan_fallback, tx_offchan_completions, rx_data_dedup;
+  uint32_t tx_data_acked, tx_data_failed, tx_data_retries;   // unicast: by the firmware's completions, not by what was queued
   uint32_t peer_count;
   struct pw_awdl_peer_info peers[PW_AWDL_MAX_PEERS];
 };

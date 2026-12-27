@@ -110,6 +110,11 @@ struct Fixture {
     e.proto.peer_count = 1;
     return p;
   }
+  void complete(uint32_t desc, uint32_t status, uint64_t ms)
+  {
+    uint32_t done[] = {(kWmiTagOffchanDataTxComplEvent << 16) | 12, desc, status, 0};
+    CHECK(e.event(kWmiEvtOffchanDataTxCompletion, reinterpret_cast<uint8_t *>(done), sizeof done, ms * 1000));
+  }
   void restored()
   {
     CHECK(!e.selection.pending() && !e.selection.active() && htt.size() >= 4);
@@ -379,10 +384,10 @@ static void reception()
   f.e.status(st,1003);
   CHECK(events == 1 && st.rx_mif == 1 && st.peer_count == 1 && !st.is_master);
   CHECK(st.master_metric == 60 && !memcmp(other,st.master_mac,6) && f.e.proto.has_master_sync);
-  CHECK(f.e.desiredSelectionMode(1003) == kHttRxModeAwdlData);
+  CHECK(f.e.desiredSelectionMode() == kHttRxModeAwdlData);
   CHECK(nw_awdl_proto_expire_peers(&f.e.proto,7000) == 1 && nw_awdl_proto_is_master(&f.e.proto));
   f.e.status(st,7000);
-  CHECK(!st.peer_count && f.e.desiredSelectionMode(7000) == kHttRxModeAwdlAction);
+  CHECK(!st.peer_count && f.e.desiredSelectionMode() == kHttRxModeAwdlAction);
   uint8_t fixture[45] = {0xd0};
   memset(fixture+4,0xff,6);
   memcpy(fixture+10,other,6);
@@ -494,13 +499,14 @@ static void offchanDataTx()
     const Bytes uc = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 0x02 /* SYN */, 16);
     const uint8_t mcast[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
     const Bytes mc = makeIpv6Udp(mcast, f->state.mac, 5353, 5353, 24);
+    f->heard(1002);
     CHECK(f->e.enqueueData(uc.data(), uc.size(), 1002));
     CHECK(f->e.enqueueData(mc.data(), mc.size(), 1002));
     CHECK(nw_awdl_proto_is_escalated(&f->e.proto, 1002));
     const size_t wmiBefore = f->wmi.size();
     const size_t httBefore = f->htt.size();
     f->turn(1002);
-    // Mid-ROC upgrade to Mode 2 (MO Action + MO/MD Data) happens immediately on escalation/data.
+    // Mid-ROC upgrade to Mode 2 (MO Action + MO/MD Data) happens as soon as a peer is heard.
     CHECK(f->e.selection.mode == kHttRxModeAwdlData && f->htt.size() == httBefore + 4);
     CHECK((wmiGet(f->htt[httBefore].data(), 5) & kHttRxSelDataAwdlMoMd) == kHttRxSelDataAwdlMoMd);
     // PSF + MIF + unicast offchan data + multicast mgmt data.
@@ -759,6 +765,7 @@ static void sleepDuringData()
   f->ready();
   const auto oldScan = e.scan.scanId;
   const Bytes packet = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 2, 16);
+  f->heard(1002);
   CHECK(e.enqueueData(packet.data(), packet.size(), 1002));
   f->turn(1002);
   const uint32_t old = e.dataTx[0].desc;
@@ -777,15 +784,12 @@ static void sleepDuringData()
   f->turn(1007);
   f->restored();
   CHECK(e.quiet() && e.deleting && e.dataTx[0].desc == old);
-  auto complete = [&](uint32_t desc, uint64_t us) {
-    uint32_t done[] = {(kWmiTagOffchanDataTxComplEvent << 16) | 12, desc, 0, 0};
-    CHECK(e.event(kWmiEvtOffchanDataTxCompletion, reinterpret_cast<uint8_t *>(done), sizeof done, us));
-  };
-  complete(old, 1008000);
-  CHECK(!e.dataTx[0].desc);
+  f->complete(old, 3, 1008);   // not acknowledged, but the session is over: no second try
+  CHECK(e.dataTx[0].free() && !e.txDataAcked && !e.dataPending());
   uint32_t ack[] = {(kWmiTagVdevDeleteRespEvent << 16) | 4, e.device};
   CHECK(e.event(kWmiEvtVdevDeleteResp, reinterpret_cast<uint8_t *>(ack), sizeof ack, 1009000));
-  CHECK(e.waitMs(250, 1010000) == 250 && !e.en0DedupActive(1300));
+  CHECK(e.waitMs(250, 1010000) == 4);   // en0's diverted frames are still coming out of the ring
+  CHECK(e.waitMs(250, 1300000) == 250 && !e.en0DedupActive(1300));
 
   f->sta.sleeping = false;
   e.apply(f->settings, "US", 1300);
@@ -798,9 +802,9 @@ static void sleepDuringData()
   f->turn(1303);
   const uint32_t current = e.dataTx[0].desc;
   CHECK(current && current != old && e.proto.stats.tx_data == 1);
-  complete(old, 1304000);
+  f->complete(old, 0, 1304);
   CHECK(e.dataTx[0].desc == current);
-  complete(current, 1305000);
+  f->complete(current, 0, 1305);
   CHECK(!e.dataTx[0].desc);
   f->sta.scanning = true;
   f->turn(1306);
@@ -826,6 +830,222 @@ static void stagedBurst()
     radio->popFront();
   }
   CHECK(stage->queue.empty());
+}
+
+// The firmware's side of one visit: on channel 1 ms after the start, back home at the end of the dwell.
+static unsigned runMs(Fixture &f, uint64_t &ms, uint64_t until, uint64_t *onChannel = nullptr, uint32_t idleWait = 250)
+{
+  unsigned turns = 0;
+  uint64_t arrive = 0, leave = 0;
+  while (ms < until) {
+    if (arrive && ms >= arrive) {
+      f.scan(kWmiScanEvForeignChannel, uint32_t(ms));
+      arrive = 0;
+    }
+    if (leave && ms >= leave) {
+      f.scan(kWmiScanEvCompleted, uint32_t(ms));
+      leave = 0;
+    }
+    f.turn(ms);
+    ++turns;
+    for (auto &s : f.e.tx) s.desc = 0;
+    if (f.e.roc.state == NW_ROC_STARTING && !leave) {
+      arrive = ms + 1;
+      leave = arrive + f.e.roc.dwell_ms;
+    }
+    uint64_t next = ms + f.e.waitMs(idleWait, ms * 1000);
+    CHECK(next > ms);
+    if (arrive && arrive < next) next = arrive;   // an event of the firmware wakes the thread
+    if (leave && leave < next) next = leave;
+    if (onChannel && f.e.ready()) *onChannel += next - ms;
+    ms = next;
+  }
+  return turns;
+}
+
+// Nobody around: no data selection, no escalation, no claim on a busy station, and the thread sleeps between the visits.
+static void noPeer()
+{
+  const uint8_t mcast[6] = {0x33, 0x33, 0, 0, 0, 0xfb};
+  {
+    auto f = std::make_unique<Fixture>();
+    f->enable();
+    f->ready();
+    const Bytes mdns = makeIpv6Udp(mcast, f->state.mac, 5353, 5353, 24);
+    const Bytes syn = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 2, 16);
+    CHECK(f->e.enqueueData(mdns.data(), mdns.size(), 1002) && f->e.enqueueData(syn.data(), syn.size(), 1002));
+    CHECK(!nw_awdl_proto_is_escalated(&f->e.proto, 1002) && !f->e.peerTraffic(1002));
+    const size_t htt = f->htt.size();
+    f->turn(1002);
+    CHECK(f->e.proto.stats.tx_data == 2 && f->e.selection.mode == kHttRxModeAwdlAction && f->htt.size() == htt);
+    // A station download keeps its radio although a frame is queued, and nothing polls for the rest of the slot.
+    CHECK(f->e.enqueueData(mdns.data(), mdns.size(), 1003));
+    f->sta.connected = f->sta.bulk_throughput = true;
+    f->sta.home_freq_mhz = 5220;
+    f->turn(1004);
+    CHECK(f->e.roc.state == NW_ROC_CANCELLING);
+    f->scan(kWmiScanEvCompleted, 1005);
+    f->turn(1006);
+    f->restored();
+    CHECK(f->e.idle() && f->e.held && f->e.waitMs(250, 1006000) > 40);
+  }
+  auto f = std::make_unique<Fixture>();
+  f->enable();
+  uint64_t ms = 1000, onChannel = 0;
+  runMs(*f, ms, 3000);
+  const uint64_t from = ms;
+  const unsigned turns = runMs(*f, ms, from + 10000, &onChannel);
+  uint64_t slots = 0;
+  for (uint8_t ch : f->e.proto.idle_chanseq) slots += ch != 0;
+  std::printf("idle, no peer: %u turns and %llu ms on channel in %llu ms (%llu of 16 slots)\n", turns,
+              (unsigned long long)onChannel, (unsigned long long)(ms - from), (unsigned long long)slots);
+  // 4 ms polls while a visit lasts, a few turns around it, none between.
+  CHECK(turns <= onChannel / 4 + 6 * slots * 10 && onChannel <= (ms - from) * slots / 16);
+  // Off: no turn of its own at all.
+  f->settings.configure(0, 0, nullptr);
+  f->e.apply(f->settings, "US", ms);
+  f->turn(ms);
+  if (f->e.roc.state != NW_ROC_IDLE) f->scan(kWmiScanEvCompleted, uint32_t(ms + 1));
+  f->turn(ms + 2);
+  CHECK(f->e.quiet() && f->e.waitMs(250, (ms + 3) * 1000) == 250);
+}
+
+// A peer joins in the middle of a visit, stays while data is acknowledged, and leaves.
+static void peerJoin()
+{
+  auto f = std::make_unique<Fixture>();
+  auto &e = f->e;
+  f->enable();
+  f->ready();
+  CHECK(e.selection.mode == kHttRxModeAwdlAction && !e.divertedMs);
+  nw_awdl_proto sender;
+  CHECK(!nw_awdl_proto_init(&sender, other, 1000));
+  nw_awdl_proto_set_enabled(&sender, true, 1, 1000);
+  uint8_t mif[1504] = {};
+  size_t n = 0;
+  CHECK(!nw_awdl_proto_build_mif(&sender, start, mif, 1500, &n));
+  CHECK(e.receive(mif, uint32_t(n), false, -40, 5220, 1002000));
+  e.drain({});
+  CHECK(e.proto.peer_count == 1);
+  const auto scan = e.scan.scanId;
+  f->turn(1003);
+  CHECK(e.ready() && e.selection.mode == kHttRxModeAwdlData && e.scan.scanId == scan && e.divertedMs == 1003);
+  // A station download yields to traffic with a peer that is there, and to nothing less.
+  f->sta.connected = f->sta.bulk_throughput = true;
+  f->sta.home_freq_mhz = 5220;
+  const Bytes syn = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 2, 16);
+  CHECK(e.enqueueData(syn.data(), syn.size(), 1004) && e.peerTraffic(1004));
+  f->turn(1004);
+  CHECK(e.ready() && !e.held);
+  f->sta.bulk_throughput = false;
+  // Five seconds without an action frame expire a peer, counted from the last frame it acknowledged.
+  const auto &p = e.proto.peers[0];
+  uint32_t desc = 0;
+  for (auto &s : e.dataTx) if (s.desc) desc = s.desc;
+  CHECK(desc && p.last_seen_ms == 1002);
+  f->complete(desc, 0, 1005);
+  CHECK(e.txDataAcked == 1 && p.last_seen_ms == 1005);
+  f->scan(kWmiScanEvCompleted, 1050);
+  f->restored();
+  CHECK(e.waitMs(250, 1051000) <= 4);   // en0's diverted frames are still coming out of the ring
+  uint64_t ms = 1051;
+  runMs(*f, ms, 6003);
+  CHECK(e.proto.peer_count == 1);
+  f->turn(6004);
+  CHECK(e.proto.peer_count == 1);
+  f->turn(6005);
+  CHECK(!e.proto.peer_count && !e.dataPending());
+  ms = 6006;
+  if (e.roc.state != NW_ROC_IDLE) f->scan(kWmiScanEvCompleted, 6006);
+  const uint64_t last = e.divertedMs;
+  runMs(*f, ms, 8000);
+  CHECK(e.divertedMs == last && !e.diverted(ms) && e.selection.mode != kHttRxModeAwdlData);
+}
+
+// The firmware's verdict on a data frame decides: done, once more, or lost.
+static void dataCompletions()
+{
+  auto f = std::make_unique<Fixture>();
+  auto &e = f->e;
+  f->enable();
+  f->ready();
+  f->heard(1002);
+  const Bytes packet = makeIpv6Tcp(other, f->state.mac, 49152, 8770, 0x10, 32);
+  auto &s = e.dataTx[0];
+  CHECK(e.enqueueData(packet.data(), packet.size(), 1002));
+  f->turn(1002);
+  const uint32_t first = s.desc;
+  CHECK(first && !(s.va[1] & 8) && s.bytes);
+  Bytes sent(s.va, s.va + s.bytes);
+  f->complete(first, 3, 1003);
+  CHECK(!s.desc && s.waiting && !s.free() && e.dataPending() && !e.txDataFailed);
+  // The buffer is the retry's: the next frame takes another slot.
+  CHECK(e.enqueueData(packet.data(), packet.size(), 1004));
+  f->turn(1004);
+  CHECK(!s.desc && e.dataTx[1].desc);
+  f->complete(e.dataTx[1].desc, 0, 1005);
+  f->turn(1037);
+  CHECK(!s.desc && !e.txDataRetries);
+  f->turn(1038);
+  CHECK(s.desc && s.desc != first && !s.waiting && e.txDataRetries == 1);
+  sent[1] |= 8;   // the same frame, sequence number included, with the Retry bit
+  CHECK(!memcmp(sent.data(), s.va, sent.size()));
+  f->complete(first, 0, 1039);   // the first try's descriptor is spent
+  CHECK(s.desc && e.txDataAcked == 1);
+  f->complete(s.desc, 0, 1040);
+  CHECK(s.free() && e.txDataAcked == 2 && !e.dataPending());
+
+  // Three more tries, then it is lost. Any other verdict loses it at once, and a group frame has nobody to answer.
+  uint64_t now = 1041;
+  CHECK(e.enqueueData(packet.data(), packet.size(), now));
+  CHECK(e.transmitData(now * 1000) == 1);
+  for (unsigned i = 0; i < 3; ++i) {
+    f->complete(s.desc, i & 1 ? 1 : 3, now);
+    CHECK(s.waiting && !e.transmitData((now + 34) * 1000));
+    now += 35;
+    CHECK(e.transmitData(now * 1000) == 1);
+  }
+  f->complete(s.desc, 3, now);
+  CHECK(s.free() && e.txDataFailed == 1 && e.txDataRetries == 4);
+  CHECK(e.enqueueData(packet.data(), packet.size(), now) && e.transmitData(now * 1000) == 1);
+  f->complete(s.desc, 2, now);
+  CHECK(s.free() && e.txDataFailed == 2);
+  const uint8_t mcast[6] = {0x33, 0x33, 0, 0, 0, 0xfb};
+  const Bytes mdns = makeIpv6Udp(mcast, f->state.mac, 5353, 5353, 24);
+  CHECK(e.enqueueData(mdns.data(), mdns.size(), now) && e.transmitData(now * 1000) == 1);
+  f->complete(s.desc, 3, now);
+  CHECK(s.free() && e.txDataFailed == 2 && e.txDataAcked == 2);
+
+  // A busy command queue keeps the retry; the frame's own 700 ms end it, visit or not.
+  CHECK(e.enqueueData(packet.data(), packet.size(), now) && e.transmitData(now * 1000) == 1);
+  f->complete(s.desc, 3, now);
+  f->wmiBusy = true;
+  CHECK(!e.transmitData((now + 35) * 1000) && s.waiting);
+  f->wmiBusy = false;
+  f->sta.scanning = true;
+  f->turn(now + 700);
+  CHECK(s.waiting);
+  f->turn(now + 701);
+  CHECK(s.free() && e.txDataFailed == 3);
+  f->sta.scanning = false;
+
+  // Off cancels the waiting try, and what the firmware still holds starts none.
+  now += 702;
+  for (unsigned i = 0; i < 2; ++i) CHECK(e.enqueueData(packet.data(), packet.size(), now));
+  e.proto.peers[0].last_seen_ms = now;
+  CHECK(e.transmitData(now * 1000) == 2);
+  f->complete(e.dataTx[0].desc, 3, now);
+  const uint32_t held = e.dataTx[1].desc;
+  f->settings.configure(0, 0, nullptr);
+  e.apply(f->settings, "US", now);
+  CHECK(e.dataTx[0].free() && e.dataTx[1].desc == held && !e.dataPending());
+  f->complete(held, 3, now + 1);
+  CHECK(e.dataTx[1].free() && !e.dataPending());
+  pw_awdl_status st;
+  f->settings.configure(1, 1, f->state.mac);
+  e.apply(f->settings, "US", now + 2);
+  e.status(st, now + 2);
+  CHECK(st.enabled && st.tx_data_acked == 2 && st.tx_data_retries == 4 && st.tx_data_failed >= 3);
 }
 
 static void aggregates()
@@ -950,6 +1170,9 @@ int main()
   fullQueueRejoin();
   sleepDuringData();
   stagedBurst();
+  noPeer();
+  peerJoin();
+  dataCompletions();
   aggregates();
-  std::puts("awdl_engine_host: 12/12 (discovery, data, aggregates, coexistence, queue generations, sleep and rejoin)");
+  std::puts("awdl_engine_host: 15/15 (discovery, data, coexistence, sleep, rejoin, peer activation, completions, aggregates)");
 }

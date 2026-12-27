@@ -153,11 +153,12 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
     IOLockLock(c.lock);
     for (;;) {
       IOSimpleLockLock(c.txLock);
+      if (c.tx.flush) a.dropData();   // awdl0 went down in between: its frames that wait for another try go too
       const bool moved = c.tx.moveOne(a.dataQueue, nowMs());
       IOSimpleLockUnlock(c.txLock);
       if (!moved) break;
       const auto &item = a.dataQueue.at(a.dataQueue.count - 1);
-      nw_awdl_proto_note_tx_eth(&a.proto, item.eth, item.len, item.queuedMs);
+      a.noteTx(item.eth, item.len, item.queuedMs);
     }
     if (c.settings.enabled && !c.quiescing)
       a.turn(sta, gLink.chanList, nowUs(), gLink.options.settleMs);
@@ -172,10 +173,15 @@ __attribute__((noinline)) void awdlTurn(bool safe, bool connected, bool stopping
                     memcmp(st.master_mac, c.status.master_mac, 6) != 0 || st.peer_count != c.status.peer_count ||
                     peerEvents != pass.lastPeerEvents;
   pass.lastPeerEvents = peerEvents;
+  const uint32_t peers = c.status.peer_count;
   const bool seq = st.enabled && memcmp(st.chanseq, c.status.chanseq, sizeof st.chanseq);
   c.status = st;
   if (!run && a.quiet()) awdlAcknowledge(c);
   IOLockUnlock(c.lock);
+  // Discovery and data apart, without a peer's address: once when somebody is there, once when nobody is left.
+  if (peers != st.peer_count && (!peers || !st.peer_count))
+    note("AWDL: %u peers, Data tx %u (acked %u failed %u retries %u) rx %u (A-MSDU %u dropped %u)", st.peer_count, st.tx_data,
+         st.tx_data_acked, st.tx_data_failed, st.tx_data_retries, st.rx_data, a.rxAmsduMsdus, st.rx_dropped);
   if (sync && sink.state_changed) sink.state_changed(sink.ctx, &st);
   if (seq && sink.chanseq_changed) sink.chanseq_changed(sink.ctx);
   IOLockUnlock(c.calls);
@@ -213,11 +219,13 @@ __attribute__((noinline)) void awdlEnd()
   }
   __atomic_store_n(&piano_wcn_wifi_ch6_coex, 0u, __ATOMIC_RELEASE);
   // Distinguish status-only reception from payload delivery at the RAM boot without logging any peer data.
-  note("AWDL: ROC starts %u completed %u, PSF/MIF tx %u/%u rx %u/%u, Data tx %u (offchan %u fallback %u compl %u) rx %u (dedup %u), "
+  note("AWDL: ROC starts %u completed %u, PSF/MIF tx %u/%u rx %u/%u, Data tx %u (offchan %u fallback %u compl %u "
+       "acked %u failed %u retries %u) rx %u (dedup %u A-MSDU %u), "
        "MO status %u act %u/%u data %u/%u en0-reinj %u en0-dedup %u",
        a.roc.stats.starts, a.roc.stats.completions, a.proto.stats.tx_psf, a.proto.stats.tx_mif,
        a.proto.stats.rx_psf, a.proto.stats.rx_mif, a.proto.stats.tx_data, a.txOffchanData, a.txOffchanFallback,
-       a.txOffchanCompletions, a.proto.stats.rx_data, a.rxDataDedup, a.mo.statusPpdus,
+       a.txOffchanCompletions, a.txDataAcked, a.txDataFailed, a.txDataRetries, a.proto.stats.rx_data, a.rxDataDedup,
+       a.rxAmsduMsdus, a.mo.statusPpdus,
        a.mo.errActionCandidates, a.mo.errActionDelivered, a.mo.errDataCandidates, a.mo.errDataDelivered,
        a.mo.errEn0Reinjected, a.mo.errEn0DedupDropped);
   nw_awdl_rx_hook_unbind(&a.rx);

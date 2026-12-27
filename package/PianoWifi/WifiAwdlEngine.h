@@ -257,7 +257,23 @@ struct AwdlEngine {
     uint64_t bus;
     uint32_t desc;   // nonzero until the matching completion, even across ROC and vdev deletion
   } tx[kAwdlMgmtTxSlots] = {};
-  Slot dataTx[kAwdlDataTxSlots] = {};
+  // A data frame keeps its slot from the first transmission to its last completion. Between two tries (`waiting`) the slot has
+  // no descriptor and the firmware does not own its memory.
+  struct DataSlot : Slot {
+    uint64_t queuedMs, retryAt;
+    uint16_t bytes;
+    uint8_t retries, generation;   // a slot's consecutive descriptors differ, so a late completion never frees a successor
+    bool waiting;
+    bool unicast() const { return !(va[4] & 1u); }
+    bool free() const { return !desc && !waiting; }
+  } dataTx[kAwdlDataTxSlots] = {};
+  // The completion's status (WMI_MGMT_TX_COMP_TYPE): the peer did not acknowledge, or the firmware dropped the frame at a
+  // channel switch. Both come back when the peer was away, so a unicast frame is tried again. Values, count and delay as
+  // onepluspad-2pro-macos WifiHw.h / WifiAwdlBridge.h.
+  static constexpr uint32_t kTxDiscard = 1, kTxNoAck = 3, kDataRetryMs = 35;
+  static constexpr uint8_t kDataRetries = 3;
+  // The monitor destination ring has no interrupt. Look at it this often while it can fill.
+  static constexpr uint32_t kRingPollMs = 4;
   AwdlTransport io = {};
   AwdlSelection selection;
   nw_roc_engine roc = {};
@@ -272,12 +288,14 @@ struct AwdlEngine {
   DpAwdlMoStats mo;
   WmiScanRequest scan;
   uint8_t command[256] = {};
-  uint32_t chains = 0, serial = 0, dataSerial = 0, electionId = 0;
+  uint32_t chains = 0, serial = 0, electionId = 0;
   uint8_t offchanServices = 0;
-  uint64_t settleUntil = 0, nextSlot = 0, cancelUntil = 0, monitorLastActiveMs = 0;
+  uint64_t settleUntil = 0, nextSlot = 0, cancelUntil = 0, monitorLastActiveMs = 0, divertedMs = 0;
   uint32_t txOffchanData = 0, txOffchanFallback = 0, txOffchanCompletions = 0, txOffchanOk = 0, txOffchanErrors = 0;
+  uint32_t txDataAcked = 0, txDataFailed = 0, txDataRetries = 0;
   uint32_t rxDataOther = 0, rxDataDedup = 0, rxAmsduMsdus = 0;
   bool deleting = false, stopPending = false, ch6CoexActive = false, staConnected = false;
+  bool held = false;   // the last turn left this slot to the station, the regulatory rules or a vdev on its way out
   uint32_t staHomeFreq = 0;
   bool present() const { return nw_vdev_get(&vdevs, device) != nullptr; }
   bool idle() const { return roc.state == NW_ROC_IDLE && !selection.pending(); }
@@ -320,19 +338,75 @@ struct AwdlEngine {
     if (io.btCoex) io.btCoex(io.ctx, ch6CoexActive);
   }
 
-  HttRxSelMode desiredSelectionMode(uint64_t nowMs) const
+  HttRxSelMode desiredSelectionMode() const
   {
     if (roc.state != NW_ROC_ON_CHANNEL) return kHttRxModeNormal;
-    if (proto.peer_count > 0 || nw_awdl_proto_is_escalated(&proto, nowMs) || !dataQueue.empty())
-      return kHttRxModeAwdlData;
-    return kHttRxModeAwdlAction;
+    // The data selection also takes en0's unicast frames past the reorder unit. A peer sends no data before its action
+    // frames, and those need no data selection: open it for a peer that was heard, never for a frame of our own.
+    return proto.peer_count ? kHttRxModeAwdlData : kHttRxModeAwdlAction;
   }
 
-  // Enqueue one outbound 802.3 frame from awdl0; immediately triggers 5 GHz escalation when matched.
+  void select(HttRxSelMode mode, uint64_t now)
+  {
+    selection.request(mode);
+    monitorLastActiveMs = now;
+    selection.send(io);
+    noteDiversion(now);
+  }
+
+  // The data selection takes en0's unicast frames to the monitor destination ring, and some still lie there after the restore.
+  bool diverted(uint64_t now) const
+  {
+    return divertedMs && now >= divertedMs && now - divertedMs <= DpRxDedup::kWindowMs;
+  }
+
+  void noteDiversion(uint64_t now)
+  {
+    if (selection.mode == kHttRxModeAwdlData || (selection.pending() && diverted(now))) divertedMs = now;
+  }
+
+  bool dataPending() const
+  {
+    if (!dataQueue.empty()) return true;
+    for (const auto &s : dataTx) if (s.waiting) return true;
+    return false;
+  }
+
+  // Traffic with a peer that is there. macOS sends mDNS on awdl0 with nobody around: such a frame goes out in a visit that
+  // takes place anyway and asks for no more of the station's time.
+  bool peerTraffic(uint64_t now) const
+  {
+    return proto.peer_count && (dataPending() || nw_awdl_proto_is_escalated(&proto, now));
+  }
+
+  void noteTx(const uint8_t *eth, size_t len, uint64_t nowMs)
+  {
+    if (proto.peer_count) nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
+  }
+
+  // Data received from a peer, or acknowledged by it, is as good a sign of life as its action frames.
+  void peerAlive(const uint8_t *mac, uint64_t now)
+  {
+    for (auto &p : proto.peers)
+      if (p.in_use && !memcmp(p.mac, mac, 6) && p.last_seen_ms < now) p.last_seen_ms = now;
+  }
+
+  // The end of a session. The firmware keeps the slots it still owns; their completions free them and start no retry.
+  void dropData()
+  {
+    dataQueue.clear();
+    dataRxDedup.reset();
+    for (auto &s : dataTx) {
+      s.waiting = false;
+      s.retries = 0;
+    }
+  }
+
+  // Enqueue one outbound 802.3 frame from awdl0; with a peer there it triggers 5 GHz escalation at once when matched.
   bool enqueueData(const uint8_t *eth, size_t len, uint64_t nowMs)
   {
     if (!proto.enabled || !eth || len < 14 || len > NW_AWDL_MAX_ETH_FRAME) return false;
-    nw_awdl_proto_note_tx_eth(&proto, eth, len, nowMs);
+    noteTx(eth, len, nowMs);
     return dataQueue.push(eth, len, nowMs);
   }
 
@@ -345,15 +419,13 @@ struct AwdlEngine {
       memcpy(proto.hostname, "piano", 6);
       nw_awdl_proto_set_enabled(&proto, true, s.mode, now);
       nw_awdl_rx_ring_flush(&rx);
-      dataQueue.clear();
-      dataRxDedup.reset();
+      dropData();
       nextSlot = 0;
     }
     if (!s.enabled && proto.enabled) {
       nw_awdl_proto_set_enabled(&proto, false, 0, now);
       nw_awdl_rx_ring_flush(&rx);
-      dataQueue.clear();
-      dataRxDedup.reset();
+      dropData();
       action.bytes = 0;
     }
     nw_awdl_rx_ring_set_enabled(&rx, proto.enabled);
@@ -406,6 +478,7 @@ struct AwdlEngine {
   {
     if (selection.active() || selection.pending()) monitorLastActiveMs = now;
     selection.send(io);
+    noteDiversion(now);
     if (roc.state != NW_ROC_CANCELLING) return;
     if (stopPending) {
       WmiWriter w;
@@ -456,9 +529,7 @@ struct AwdlEngine {
         nw_roc_on_foreign_chan(&roc, e.freq, now);
         mo.lastRssiDbm = DpAwdlMoStats{}.lastRssiDbm;
       }
-      selection.request(desiredSelectionMode(now));
-      monitorLastActiveMs = now;
-      selection.send(io);
+      select(desiredSelectionMode(), now);
     }
   }
 
@@ -506,6 +577,7 @@ struct AwdlEngine {
 
   void deliverData(size_t ethLen, uint64_t now, const pw_awdl_events &events)
   {
+    peerAlive(decapBuf + 6, now);
     nw_awdl_proto_note_rx_eth(&proto, decapBuf, ethLen, now);
     ++proto.stats.rx_data;
     if (events.data_rx) events.data_rx(events.ctx, decapBuf, ethLen);
@@ -618,7 +690,7 @@ struct AwdlEngine {
       MgmtTxComplete c;
       if (!assocParseMgmtTxComplete(c, p, n) || (c.descId & kAwdlDescMask) != kAwdlDescBase) return false;
       for (auto &s : tx) if (s.desc == c.descId) s.desc = 0;
-      for (auto &s : dataTx) if (s.desc == c.descId) s.desc = 0;
+      completeData(c, us / 1000);
       return true;
     }
     if (id == kWmiEvtOffchanDataTxCompletion) {
@@ -627,13 +699,34 @@ struct AwdlEngine {
       ++txOffchanCompletions;
       if (c.status == kWmiMgmtTxStatusOk) ++txOffchanOk;
       else ++txOffchanErrors;
-      for (auto &s : dataTx) if (s.desc == c.descId) s.desc = 0;
+      completeData(c, us / 1000);
       return true;
     }
     if (id != kWmiEvtMgmtRx || !proto.enabled) return false;
     WmiMgmtRx m;
     if (!wmiParseMgmtRx(m, p, n) || m.status) return false;
     return receive(m.frame, m.bytes, false, int8_t(m.signalDbm), m.freq ? m.freq : dot11ChannelFreq(m.channel, 0), us);
+  }
+
+  void completeData(const MgmtTxComplete &c, uint64_t now)
+  {
+    for (auto &s : dataTx) {
+      if (!s.desc || s.desc != c.descId) continue;
+      s.desc = 0;
+      if (!s.unicast()) return;   // nobody acknowledges a group frame
+      if (c.status == kWmiMgmtTxStatusOk) {
+        ++txDataAcked;
+        peerAlive(s.va + 4, now);
+      } else if (s.retries && proto.enabled && (c.status == kTxNoAck || c.status == kTxDiscard)) {
+        --s.retries;
+        s.waiting = true;
+        s.retryAt = now + kDataRetryMs;
+        s.va[1] |= 0x08u;   // the 802.11 Retry bit: the peer drops the second copy when only its answer was lost
+      } else {
+        ++txDataFailed;
+      }
+      return;
+    }
   }
 
   // Inspect the ring only on the ladder, after linkPump/dpPoll. Neither source keeps a pointer into a recycled DMA buffer.
@@ -679,8 +772,7 @@ struct AwdlEngine {
       nw_awdl_proto_set_enabled(&proto, false, 0, now);
       nw_awdl_rx_ring_set_enabled(&rx, false);
       nw_awdl_rx_ring_flush(&rx);
-      dataQueue.clear();
-      dataRxDedup.reset();
+      dropData();
       action.bytes = 0;
     }
     if (!preempt(NW_ROC_END_PREEMPT_SLEEP, now) || !present()) return;
@@ -728,17 +820,46 @@ struct AwdlEngine {
     return true;
   }
 
-  // Drain up to 4 ready Ethernet frames per turn into the 16-slot AWDL Data TX DMA pool.
+  // Hands one encapsulated frame to the firmware, the first time or again, under a descriptor of its own.
   // Unicast Data uses WMI_OFFCHAN_DATA_TX_SEND_CMDID when firmware advertises offchan WMI support;
   // multicast/broadcast Data (and fallback when firmware lacks offchan bits) uses WMI_MGMT_TX_SEND_CMDID.
+  bool sendData(DataSlot &s)
+  {
+    MgmtTx m;
+    m.vdevId = device;
+    m.descId = kAwdlDataDescBase + s.generation * kAwdlDataTxSlots + uint32_t(&s - dataTx);
+    m.freq = roc.target_freq_mhz;
+    m.frame = s.va;
+    m.bus = s.bus;
+    m.bytes = s.bytes;
+    const bool offchan = s.unicast() && offchanServices != 0;
+    WmiWriter w;
+    if (!sendWmi(offchan ? assocBuildOffchanDataTx(w, command, sizeof command, m)
+                         : assocBuildMgmtTx(w, command, sizeof command, m))) return false;
+    s.desc = m.descId;
+    s.generation = uint8_t((s.generation + 1u) % (kAwdlDataDescCount / kAwdlDataTxSlots));
+    s.waiting = false;
+    if (offchan) ++txOffchanData;
+    else if (s.unicast()) ++txOffchanFallback;
+    return true;
+  }
+
+  // Up to 4 frames per turn into the 16-slot AWDL Data TX DMA pool, the ones that wait for another try first.
   uint32_t transmitData(uint64_t us)
   {
     const uint64_t now = us / 1000;
     dataQueue.expireOlderThan(now);
     uint32_t sent = 0;
+    for (auto &s : dataTx) {
+      if (sent == 4) return sent;
+      if (!s.waiting || now < s.retryAt || !nw_awdl_proto_peer_ready_on_chan(&proto, s.va + 4, roc.target_freq_mhz, us)) continue;
+      if (!sendData(s)) return sent;
+      ++txDataRetries;
+      ++sent;
+    }
     while (sent < 4 && !dataQueue.empty()) {
       unsigned slotIdx = 0;
-      while (slotIdx < kAwdlDataTxSlots && dataTx[slotIdx].desc) ++slotIdx;
+      while (slotIdx < kAwdlDataTxSlots && !dataTx[slotIdx].free()) ++slotIdx;
       if (slotIdx == kAwdlDataTxSlots) break;
       // Pick the first queued frame whose destination is ready on the active ROC channel.
       uint32_t qOff = dataQueue.count;
@@ -751,7 +872,7 @@ struct AwdlEngine {
       }
       if (qOff == dataQueue.count) break;
       const auto &entry = dataQueue.at(qOff);
-      Slot &s = dataTx[slotIdx];
+      DataSlot &s = dataTx[slotIdx];
       const uint16_t prevSeq = proto.data_seq;
       const uint32_t prevTxData = proto.stats.tx_data;
       size_t n = 0;
@@ -759,30 +880,29 @@ struct AwdlEngine {
         dataQueue.eraseOffset(qOff);
         continue;
       }
-      MgmtTx m;
-      m.vdevId = device;
-      m.descId = kAwdlDataDescBase + ((dataSerial++ * kAwdlDataTxSlots + slotIdx) % kAwdlDataDescCount);
-      m.freq = roc.target_freq_mhz;
-      m.frame = s.va;
-      m.bus = s.bus;
-      m.bytes = uint32_t(n);
-      const bool unicast = (entry.eth[0] & 1u) == 0;
-      const bool useOffchan = unicast && offchanServices != 0;
-      WmiWriter w;
-      const uint32_t cmdBytes = useOffchan ? assocBuildOffchanDataTx(w, command, sizeof command, m)
-                                           : assocBuildMgmtTx(w, command, sizeof command, m);
-      if (!sendWmi(cmdBytes)) {
+      s.bytes = uint16_t(n);
+      s.queuedMs = entry.queuedMs;
+      s.retries = kDataRetries;
+      if (!sendData(s)) {
         proto.data_seq = prevSeq;
         proto.stats.tx_data = prevTxData;
         break;
       }
-      s.desc = m.descId;
-      if (useOffchan) ++txOffchanData;
-      else if (unicast) ++txOffchanFallback;
       dataQueue.eraseOffset(qOff);
       ++sent;
     }
     return sent;
+  }
+
+  // A try that waits past the frame's original deadline is over, whether or not there is a visit to send it in.
+  void expireData(uint64_t now)
+  {
+    dataQueue.expireOlderThan(now);
+    for (auto &s : dataTx)
+      if (s.waiting && now >= s.queuedMs && now - s.queuedMs > AwdlDataQueue::kMaxAgeMs) {
+        s.waiting = false;
+        ++txDataFailed;
+      }
   }
 
   static bool permitted(uint32_t freq, const ChanList &channels)
@@ -803,39 +923,41 @@ struct AwdlEngine {
       shutdown(now);
       return;
     }
+    held = false;
     nw_awdl_proto_expire_peers(&proto, now);
-    dataQueue.expireOlderThan(now);
+    expireData(now);
     nw_vdev_set_primary_state(&vdevs, sta.connected, sta.home_freq_mhz);
-    const bool escalated = nw_awdl_proto_is_escalated(&proto, now);
+    const bool traffic = peerTraffic(now);
     const uint32_t freq = nw_awdl_proto_slot_freq_mhz(&proto, nw_awdl_proto_slot_at(&proto, us), now);
     proto.current_slot_freq_mhz = freq;
     updateBtCoex(nw_awdl_proto_ch6_active(&proto, now));
     if (!nw_p2p_sta_coex_allows_roc(&sta) || sta.high_throughput ||
-        (sta.bulk_throughput && !escalated && dataQueue.empty())) {
+        (sta.bulk_throughput && !traffic)) {
+      held = true;
       preempt(sta.scanning ? NW_ROC_END_PREEMPT_SCAN : NW_ROC_END_PREEMPT_ROAM, now);
       return;
     }
     nw_roc_tick(&roc, now);
     serviceExit(now);
-    if (deleting) return;
+    if (deleting) {
+      held = true;
+      return;
+    }
     if (!present() && !create(sta, now, settleMs)) return;
     const uint32_t left = nw_awdl_proto_slot_remaining_ms(&proto, us);
-    if (!permitted(freq, channels) || (roc.state != NW_ROC_IDLE && freq != roc.target_freq_mhz)) {
+    held = !permitted(freq, channels);
+    if (held || (roc.state != NW_ROC_IDLE && freq != roc.target_freq_mhz)) {
       preempt(NW_ROC_END_EXPIRED, now);
       return;
     }
-    // If peer/escalation/data state upgraded mid-ROC while on channel, arm Mode 2 (MO Action+Data) immediately.
+    // The first peer heard during a visit opens Mode 2 (MO Action+Data) at once, the last one lost closes it.
     if (roc.state == NW_ROC_ON_CHANNEL && !selection.pending()) {
-      const HttRxSelMode want = desiredSelectionMode(now);
-      if (want != selection.mode) {
-        selection.request(want);
-        monitorLastActiveMs = now;
-        selection.send(io);
-      }
+      const HttRxSelMode want = desiredSelectionMode();
+      if (want != selection.mode) select(want, now);
     }
     if (idle() && now >= settleUntil && now >= nextSlot && left >= NW_ROC_MIN_DWELL_MS) {
       // One passive visit per 64 TU slot. Shorter visits when the station has recent interactive traffic and AWDL is idle.
-      const uint32_t limit = (sta.sta_active && !escalated && dataQueue.empty()) ? 16 : 56;
+      const uint32_t limit = (sta.sta_active && !traffic) ? 16 : 56;
       uint64_t cookie;
       if (!nw_roc_request(&roc, &vdevs, &sta, device, freq, left < limit ? left : limit, now, &cookie)) {
         nextSlot = now + left;
@@ -847,18 +969,42 @@ struct AwdlEngine {
     if (!proto.last_psf_ms || now >= proto.last_psf_ms + NW_AWDL_PSF_PERIOD_MS) transmit(psf, us);
     if (!proto.last_mif_ms || now >= proto.last_mif_ms + NW_AWDL_MIF_PERIOD_MS) transmit(mif, us);
     if (action.bytes && (!action.freq || action.freq == freq)) transmit(peer, us);
-    if (!dataQueue.empty()) transmitData(us);
+    if (dataPending()) transmitData(us);
+  }
+
+  // When the next visit can begin. The rest of a slot that is spent or not ours asks for no turn: whatever ends that early
+  // (the station's scan, an answer of the firmware, a request of awdl0's) wakes the thread by itself.
+  uint32_t nextVisitMs(uint64_t us) const
+  {
+    const uint64_t now = us / 1000;
+    const uint8_t slot = nw_awdl_proto_slot_at(&proto, us);
+    const uint32_t left = nw_awdl_proto_slot_remaining_ms(&proto, us);
+    if (!held && nw_awdl_proto_slot_freq_mhz(&proto, slot, now)) {
+      uint64_t at = nextSlot > settleUntil ? nextSlot : settleUntil;
+      if (at < now) at = now;
+      if (at + NW_ROC_MIN_DWELL_MS <= now + left) return at > now ? uint32_t(at - now) : kRingPollMs;
+    }
+    for (uint32_t k = 1; k <= NW_AWDL_CHANSEQ_LEN; ++k)
+      if (nw_awdl_proto_slot_freq_mhz(&proto, uint8_t(slot + k), now)) return left + (k - 1) * NW_AWDL_SLOT_US / 1000;
+    return UINT32_MAX;
   }
 
   uint32_t waitMs(uint32_t normal, uint64_t us) const
   {
-    if (!proto.enabled && quiet()) return normal;
-    uint32_t ms = nw_roc_next_wait_ms(&roc, us / 1000);
-    const uint32_t slot = nw_awdl_proto_slot_remaining_ms(&proto, us);
-    if (slot < ms) ms = slot;
-    if (ms > 4) ms = 4;
-    if (selection.pending() || roc.state == NW_ROC_CANCELLING || !ms) ms = 1;
-    return normal < ms ? normal : ms;
+    const uint64_t now = us / 1000;
+    uint32_t ms = normal;
+    const auto within = [&](uint32_t due) { if (due < ms) ms = due ? due : 1; };
+    if (selection.pending() || roc.state == NW_ROC_CANCELLING) within(1);
+    // Drain what the data selection diverted from en0 promptly, also after the visit and after AWDL went off.
+    if (diverted(now)) within(kRingPollMs);
+    if (roc.state != NW_ROC_IDLE) {
+      within(nw_roc_next_wait_ms(&roc, now));
+      if (proto.enabled) within(nw_awdl_proto_slot_remaining_ms(&proto, us));
+      within(kRingPollMs);
+    } else if (proto.enabled) {
+      within(nextVisitMs(us));
+    }
+    return ms;
   }
 
   void status(pw_awdl_status &out, uint64_t now) const
@@ -889,6 +1035,9 @@ struct AwdlEngine {
     out.tx_offchan_fallback = txOffchanFallback;
     out.tx_offchan_completions = txOffchanCompletions;
     out.rx_data_dedup = rxDataDedup;
+    out.tx_data_acked = txDataAcked;
+    out.tx_data_failed = txDataFailed;
+    out.tx_data_retries = txDataRetries;
     static_assert(PW_AWDL_MAX_PEERS == NW_AWDL_MAX_PEERS);
     for (auto &p : proto.peers) if (p.in_use) {
       auto &peer = out.peers[out.peer_count++];
