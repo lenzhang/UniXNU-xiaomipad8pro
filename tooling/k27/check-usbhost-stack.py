@@ -13,7 +13,9 @@ own bundles pull in (the closure of the stack bundle's and PianoXhciHost's libra
   - a stack personality on a provider that exists at boot (IOPlatformExpertDevice, IOPlatformDevice, IOService, AppleARMIODevice,
     IODTNub) without a name match (name-matched ones are listed: the ADT must not have such a node).
   - A2 without the SCSI block driver, the three kernel HID fallbacks scoped to the host nub, or USB audio with Apple's own
-    AppleAudioClockLibs (a sound card would enumerate and stop there).
+    AppleAudioClockLibs (a sound card would enumerate and stop there);
+  - A2 with an accessory of ACCESSORIES that no kept kext takes (it would enumerate and stop there), or with a personality that
+    names a bundle the collection lacks: IOCatalogue holds that match open, so the device stays busy and dead.
 Exit 0 when the stack is gated, 1 otherwise. With none of the stack bundles in the collection: nothing to check (exit 0).
 
 Path A2 (PianoXhciHost, docs/drivers/usb-host.md §5.4) differs in one way that is printed, not refused: our own subclass names
@@ -43,6 +45,40 @@ RESOURCE_GATES = (
 )
 # Resources the stack's own kexts publish once loaded (so a personality waiting for one cannot match before the stack loads).
 STACK_RESOURCES = {'com.apple.iokit.SCSISubsystemGlobals'}
+# One nub per class of accessory, as its USB or HID descriptor gives it, and the driver that must take it.
+APPLE_USB, APPLE_BLUETOOTH = 0x05ac, 0x004c
+DEVICE, INTERFACE, HID, L2CAP = 'IOUSBHostDevice', 'IOUSBHostInterface', 'IOHIDInterface', 'IOBluetoothL2CAPChannel'
+PATCHER, TOPCASE = 'com.apple.driver.usb.realtek8153patcher', 'com.apple.driver.AppleTopCaseHIDEventDriver'
+USB_TOPCASE, MAGIC_KEYS = 'com.apple.driver.AppleUSBTopCaseDriver', 'com.apple.driver.AppleHIDKeyboard'
+ACTUATOR, OLD_MAGIC = 'com.apple.driver.AppleActuatorDriver', 'com.apple.driver.AppleBluetoothMultitouch'
+IPHONE, ACM = 'com.apple.driver.usb.AppleUSBHostiOSDevice', 'com.apple.driver.usb.cdc.acm'
+NCM, ECM = 'com.apple.driver.usb.cdc.ncm', 'com.apple.driver.usb.cdc.ecm'
+ACCESSORIES = (
+    # A Realtek adapter starts in its vendor configuration; the patcher selects the one with CDC NCM.
+    ('Realtek RTL8153 Ethernet', DEVICE, {'idVendor': 0x0bda, 'idProduct': 0x8153, 'bDeviceClass': 0}, PATCHER),
+    ('Realtek RTL8156 Ethernet', DEVICE, {'idVendor': 0x0bda, 'idProduct': 0x8156, 'bDeviceClass': 0}, PATCHER),
+    ('CDC NCM Ethernet', INTERFACE, {'bInterfaceClass': 2, 'bInterfaceSubClass': 13, 'bInterfaceProtocol': 0}, NCM),
+    ('CDC ECM Ethernet', INTERFACE, {'bInterfaceClass': 2, 'bInterfaceSubClass': 6, 'bInterfaceProtocol': 0}, ECM),
+    ('CDC ACM serial port', INTERFACE, {'bInterfaceClass': 2, 'bInterfaceSubClass': 2, 'bInterfaceProtocol': 1}, ACM),
+    ('CDC ACM serial data', INTERFACE, {'bInterfaceClass': 10, 'bInterfaceSubClass': 0, 'bInterfaceProtocol': 0}, ACM),
+    ('USB audio control', INTERFACE, {'bInterfaceClass': 1, 'bInterfaceSubClass': 1, 'bInterfaceProtocol': 0}, USB_AUDIO),
+    ('USB audio stream', INTERFACE, {'bInterfaceClass': 1, 'bInterfaceSubClass': 2, 'bInterfaceProtocol': 0}, USB_AUDIO),
+    ('iPhone', DEVICE, {'idVendor': APPLE_USB, 'idProduct': 0x12a8, 'bDeviceClass': 0}, IPHONE),
+    ('Magic Trackpad, wired', INTERFACE, {'idVendor': APPLE_USB, 'idProduct': 0x0324, 'bConfigurationValue': 1,
+     'bInterfaceNumber': 1, 'bInterfaceClass': 3, 'bInterfaceSubClass': 0, 'bInterfaceProtocol': 0}, USB_TOPCASE),
+    ('Magic Trackpad touch, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (1, 2)}, TOPCASE),
+    ('Magic Trackpad click, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x0324, 'usage': (0xff00, 13)}, ACTUATOR),
+    ('Magic Trackpad touch, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0324, 'usage': (1, 2)}, TOPCASE),
+    ('Magic Trackpad click, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0324, 'usage': (0xff00, 13)}, ACTUATOR),
+    ('Magic Mouse, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x0323, 'usage': (1, 2)}, TOPCASE),
+    ('Magic Mouse of 2009, Bluetooth', L2CAP, {'VendorID': APPLE_USB, 'ProductID': 0x030d, 'PSM': 17}, OLD_MAGIC),
+    ('Magic Keyboard, wired', HID, {'VendorID': APPLE_USB, 'ProductID': 0x029a, 'usage': (1, 6)}, MAGIC_KEYS),
+    ('Magic Keyboard, Bluetooth', HID, {'VendorID': APPLE_BLUETOOTH, 'ProductID': 0x029a, 'usage': (1, 6)}, MAGIC_KEYS),
+)
+# Kernel modules without personalities, named by a system extension's.
+ACCESSORY_MODULES = (('USB camera', 'com.apple.UVCService'),)
+IDENTITY = ('idVendor', 'bDeviceClass', 'bConfigurationValue', 'bInterfaceNumber', 'bInterfaceClass', 'bInterfaceSubClass',
+            'bInterfaceProtocol', 'VendorID', 'PSM')
 BOOT_PROVIDERS = {'IOPlatformExpertDevice', 'IOPlatformDevice', 'IOService', 'AppleARMIODevice', 'IODTNub'}
 
 
@@ -89,6 +125,39 @@ def check_a2_consumers(by_id):
     return problems
 
 
+def matches(personality, provider, nub):
+    """Whether a personality takes a nub on what the descriptor says (a rule that asks for more does not)."""
+    if personality.get('IOProviderClass') != provider or {'IOPropertyMatch', 'IOParentMatch', 'IONameMatch'} & personality.keys():
+        return False
+    if any(key in personality and personality[key] not in ('*', nub.get(key)) for key in IDENTITY):
+        return False
+    for key in ('idProduct', 'ProductID'):
+        wanted = [*personality.get(f'{key}Array', ()), *([personality[key]] if key in personality else [])]
+        if wanted and nub.get(key, 0) & personality.get(f'{key}Mask', 0xffff) not in wanted and '*' not in wanted:
+            return False
+    pairs = personality.get('DeviceUsagePairs')
+    return not pairs or nub.get('usage') in {(pair.get('DeviceUsagePage'), pair.get('DeviceUsage')) for pair in pairs}
+
+
+def check_accessories(by_id):
+    rules = [(bundle, name, p) for bundle, row in by_id.items() for name, p in (row.get('IOKitPersonalities') or {}).items()]
+    problems = [f'A2: {what}: {module} is not in the collection' for what, module in ACCESSORY_MODULES if module not in by_id]
+    for what, provider, nub, driver in ACCESSORIES:
+        takers = [p for _, _, p in rules if matches(p, provider, nub)]
+        first = max((p.get('IOProbeScore', 0) for p in takers), default=0)
+        if driver not in by_id:
+            problems.append(f'A2: {what}: {driver} is not in the collection')
+        elif not any(p.get('CFBundleIdentifier') == driver and p.get('IOProbeScore', 0) == first for p in takers):
+            problems.append(f'A2: {what}: no personality gives it to {driver}')
+    absent = {}
+    for bundle, name, p in rules:
+        if p.get('CFBundleIdentifier', bundle) not in by_id:
+            absent.setdefault((bundle, p['CFBundleIdentifier']), []).append(name)
+    problems.extend(f'{bundle}: {len(names)} personalities ("{names[0]}") name {driver}, which is not in the collection'
+                    for (bundle, driver), names in sorted(absent.items()))
+    return problems
+
+
 def read_prelink_info(kc):
     prelink = next(s for s in kc.segments if s['name'] == '__PRELINK_INFO')
     section = next(s for s in prelink['sections'] if s['name'] == '__info')
@@ -127,7 +196,11 @@ def main():
             todo.extend(by_id[name].get('OSBundleLibraries', {}))
         return seen
 
-    stack = closure([lib for b in ours for lib in by_id[b].get('OSBundleLibraries', {})])
+    # The accessory drivers are part of the stack. A bundle without an executable loads nothing, so it keeps nothing out of it.
+    accessories = {driver for *_, driver in ACCESSORIES} | {module for _, module in ACCESSORY_MODULES}
+    rules_only = {e['CFBundleIdentifier'] for e in info if not e.get('OSKernelResource') and '_PrelinkExecutableLoadAddr' not in e}
+    ours += sorted(rules_only - set(ours))
+    stack = closure([lib for b in ours for lib in by_id[b].get('OSBundleLibraries', {})] + sorted(accessories))
     others = closure([lib for e in info if e['CFBundleIdentifier'] not in ours and e['CFBundleIdentifier'] not in stack
                       for lib in e.get('OSBundleLibraries', {})] +
                      [e['CFBundleIdentifier'] for e in info if e['CFBundleIdentifier'] not in ours and e['CFBundleIdentifier'] not in stack])
@@ -152,6 +225,11 @@ def main():
         problems.extend(consumer_problems)
         if not consumer_problems:
             print('usbhost stack: A2 SCSI direct-access block driver, USB audio and host-nub-scoped HID fallbacks present')
+        accessory_problems = check_accessories(by_id)
+        problems.extend(accessory_problems)
+        if not accessory_problems:
+            print(f'usbhost stack: a driver for each of {len(ACCESSORIES) + len(ACCESSORY_MODULES)} accessory interfaces, '
+                  'and no personality without its bundle')
     gated = 0
     for name in only:
         for pname, p in (by_id[name].get('IOKitPersonalities') or {}).items():
