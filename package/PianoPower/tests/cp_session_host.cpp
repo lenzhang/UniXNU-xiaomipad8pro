@@ -271,7 +271,8 @@ static void goesFirst() {
   }
 }
 
-enum After {Retry, Replug, Clean};   // what follows an exit: a new session after 5 s, the latch until a replug, or at once
+enum After {Retry, Replug, Clean, Tail};   // what follows an exit: a new session 30 s after it last carried, the latch until a
+                                           // replug, at once, or after a recharge
 struct Exit {const char *what; int why; After after; void (*f)(Bench &);};
 static const Exit kExit[] = {
   {"sleep", PIANO_CPS_EXIT_SLEEP, Clean, [](Bench &b) {b.y.sleep_pending = 1;}},
@@ -294,7 +295,7 @@ static const Exit kExit[] = {
   {"MiPPS cleanup", PIANO_CPS_EXIT_CONTRACT, Retry, [](Bench &b) {b.y.mipps_cleanup_pending = 1;}},
   {"I2C", PIANO_CPS_EXIT_I2C, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_BUS;}},
   {"die 125 C", PIANO_CPS_EXIT_TDIE, Retry, [](Bench &b) {b.d.adc.tdie_dc = 1250;}},
-  {"input gone on the pump's ADC", PIANO_CPS_EXIT_DETACH, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
+  {"input gone on the pump's ADC", PIANO_CPS_EXIT_SOURCE_LOST, Retry, [](Bench &b) {b.d.adc.vbus_mv = 300;}},
   {"SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, Replug, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_HW;}},
   {"pump stopped by itself, no flag", PIANO_CPS_EXIT_PUMP_FAULT, Retry, [](Bench &b) {b.d.switching = 0;}},
   {"loop deadline missed", PIANO_CPS_EXIT_WATCHDOG, Retry, [](Bench &b) {b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
@@ -306,9 +307,9 @@ static const Exit kExit[] = {
   {"authentication gone", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.pd_authenticated = 0;}},
   {"verified reads 0", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.d.mipps_verified = 0;}},
   {"VERIFY_PROCESS set", PIANO_CPS_EXIT_AUTH_LOST, Replug, [](Bench &b) {b.y.verify_idle = 0;}},
-  {"11 errors", PIANO_CPS_EXIT_ERRORS, Replug, [](Bench &b) {b.s.total_errors = PIANO_CPS_ERRORS_MAX;}},
-  {"cell 4551 mV", PIANO_CPS_EXIT_TAPER, Replug, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
-  {"cell 3449 mV", PIANO_CPS_EXIT_TAPER, Replug, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
+  {"11 errors", PIANO_CPS_EXIT_ERRORS, Retry, [](Bench &b) {b.s.total_errors = PIANO_CPS_ERRORS_MAX;}},
+  {"cell 4551 mV", PIANO_CPS_EXIT_TAPER, Tail, [](Bench &b) {b.y.vbat_max_mv = 4551;}},
+  {"cell 3449 mV", PIANO_CPS_EXIT_CELL_LOW, Retry, [](Bench &b) {b.y.vbat_min_mv = 3449;}},
 };
 
 static void exits() {
@@ -342,14 +343,21 @@ static void exits() {
       b.tick();
       CHECKN(b.p.events & PIANO_CPS_EV_UNLATCHED, e.what);
     }
-    CHECKN(b.until(PIANO_CPS_BUCK_HOLD, 15000), e.what);
-    CHECKN(e.after != Retry || b.now >= ended + 5000, e.what);
+    if (e.after == Tail) {
+      b.ticks(3000);
+      CHECKN(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_TAIL && b.p.sleep_ready, e.what);
+      b.y.soc_pct -= 3;                         // a recharge: at once
+    }
+    const uint64_t from = e.after == Retry ? ended : b.now;
+    CHECKN(b.until(PIANO_CPS_BUCK_HOLD, 40000), e.what);
+    CHECKN(e.after != Retry || (b.now >= from + 28000 && b.now <= from + 31000), e.what);
+    CHECKN(e.after != Tail || b.now <= from + 200, e.what);
     CHECKN(e.after != Clean || b.now <= ended + 4000, e.what);
     CHECKN(b.toCC() && b.s.sessions == 2 && b.s.carried == 2, e.what);
   }
   // the reasons with a scenario of their own below
   for (int r : {PIANO_CPS_EXIT_DETACH, PIANO_CPS_EXIT_BUCK, PIANO_CPS_EXIT_OPEN_FAIL, PIANO_CPS_EXIT_ENABLE_FAIL, PIANO_CPS_EXIT_START_FAIL,
-                PIANO_CPS_EXIT_STUCK, PIANO_CPS_EXIT_LOST, PIANO_CPS_EXIT_STALL}) seen[r] = true;
+                PIANO_CPS_EXIT_STUCK, PIANO_CPS_EXIT_LOST, PIANO_CPS_EXIT_STALL, PIANO_CPS_EXIT_ENTRY_EXHAUSTED}) seen[r] = true;
   for (int r = 1; r < PIANO_CPS_EXIT_REASONS; ++r) {CHECKN(seen[r], piano_cp_exit_name(r)); CHECK(std::strcmp(piano_cp_exit_name(r), "?"));}
   // the pump lost by the driver: latched, and a replug does not help while it stays lost
   {Bench b; CHECK(b.toCC()); b.fault = [](Bench &x) {x.d.lost = 1;}; b.ticks(10); CHECK(b.s.state == PIANO_CPS_LATCHED && b.s.exits[PIANO_CPS_EXIT_LOST] == 1);
@@ -357,24 +365,26 @@ static void exits() {
    b.fault = nullptr; b.d.lost = 0; ++b.y.attach_seq; b.source(); CHECK(b.toCC());}
 }
 
-// A cause that stays: how many sessions one attach may cost, in an hour. Never a storm, never more than the budget; a replug renews it.
+// A cause that stays: how many sessions one attach may cost, in an hour. Without a delivery the first and three more
+// (ChargePumpRoute.h); a session that carried current comes back every time, 30 s after it did. Chip failures and a hot contact
+// keep their own ends. A replug renews all of it.
 static void bounded() {
   struct Row {const char *what; int why; unsigned most; void (*setup)(Bench &); void (*f)(Bench &);};
   const Row rows[] = {
-    {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 5, [](Bench &b) {b.capMa = 100;}, nullptr},
+    {"11-24: the source gives 100 mA and stays there", PIANO_CPS_EXIT_OPEN_FAIL, 4, [](Bench &b) {b.capMa = 100;}, nullptr},
     {"opens, then falls to 100 mA", PIANO_CPS_EXIT_STALL, 5, nullptr, [](Bench &b) {b.capMa = b.s.state == PIANO_CPS_CC ? 100 : 100000;}},
-    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 6, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
-    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 6, [](Bench &b) {b.busFollows = false;}, nullptr},
-    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 11, [](Bench &b) {b.buckObeys = false;}, nullptr},
-    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 11, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
-    {"the bus collapses at every start", PIANO_CPS_EXIT_DETACH, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
-    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 11, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
-    {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
-    {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 5, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
+    {"the PPS word never taken", PIANO_CPS_EXIT_START_FAIL, 4, [](Bench &b) {b.ack = false;}, [](Bench &b) {if (b.s.state == PIANO_CPS_IDLE) b.y.volt_pending = 0;}},
+    {"the bus never follows the word", PIANO_CPS_EXIT_START_FAIL, 4, [](Bench &b) {b.busFollows = false;}, nullptr},
+    {"the buck never pauses", PIANO_CPS_EXIT_BUCK, 4, [](Bench &b) {b.buckObeys = false;}, nullptr},
+    {"CHG_EN never reads set", PIANO_CPS_EXIT_ENABLE_FAIL, 4, nullptr, [](Bench &b) {b.d.switching = 0; b.d.stop_proven = 1;}},
+    {"the bus collapses at every start", PIANO_CPS_EXIT_SOURCE_LOST, 0, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 300;}},
+    {"I2C fails in every session", PIANO_CPS_EXIT_I2C, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_BUS;}},
+    {"the loop misses its deadline every time", PIANO_CPS_EXIT_WATCHDOG, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.faults = PIANO_CP_FAULT_KICK_LATE;}},
+    {"the stage turns itself off every time", PIANO_CPS_EXIT_PUMP_FAULT, 4, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_OPENING) b.d.switching = 0;}},
     {"a flagged SC8541 fault", PIANO_CPS_EXIT_PUMP_FAULT, 1, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.faults = PIANO_CP_FAULT_HW;}},
     {"the bus rises above the stage every time", PIANO_CPS_EXIT_BUS_HIGH, 0, nullptr, [](Bench &b) {if (b.s.state == PIANO_CPS_CC) b.d.adc.vbus_mv = 2 * 3900 + 1201;}},
     {"gauge lost in every session", PIANO_CPS_EXIT_GAUGE, 0, nullptr, [](Bench &b) {b.y.cells_valid = b.s.state != PIANO_CPS_CC;}},
-    {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 3, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
+    {"battery 45 C in every session", PIANO_CPS_EXIT_TBAT, 0, nullptr, [](Bench &b) {b.y.t_warm_dc = b.s.state == PIANO_CPS_CC ? 450 : 300;}},
     {"connector 50 C in every session", PIANO_CPS_EXIT_CONN, 3, nullptr, [](Bench &b) {b.y.t_conn_dc = b.s.state == PIANO_CPS_CC ? 500 : 300;}},
   };
   for (const Row &r : rows) {
@@ -386,7 +396,7 @@ static void bounded() {
     for (unsigned i = 0; i < 36000; ++i) {
       b.tick();
       if (!(b.p.events & PIANO_CPS_EV_START)) continue;
-      CHECKN(!last || b.now - last >= 5000, r.what);
+      CHECKN(!last || b.now - last >= 30000, r.what);
       last = b.now; ++starts;
       if (!r.most && starts == 12) break;
     }
@@ -394,10 +404,8 @@ static void bounded() {
       CHECKN(starts == 12 && b.s.exits[r.why] == 11 && !b.s.total_errors && !b.s.chip_errors && !b.handbackWhileOn, r.what);
       continue;
     }
-    const unsigned exhausted = r.why == PIANO_CPS_EXIT_START_FAIL ? 1u : 0u; // the eleventh source refusal
-    CHECKN(starts == r.most && b.s.sessions == starts && b.s.exits[r.why] == starts - exhausted &&
-           b.s.exits[PIANO_CPS_EXIT_ERRORS] == exhausted, r.what);
-    CHECKN(b.s.state == PIANO_CPS_LATCHED && !b.d.switching && b.p.sleep_ready && !b.handbackWhileOn, r.what);
+    CHECKN(starts == r.most && b.s.sessions == starts && b.s.exits[r.why] == starts, r.what);
+    CHECKN((b.s.state == PIANO_CPS_LATCHED || b.s.gate == PIANO_CPS_GATE_EXHAUSTED) && !b.d.switching && b.p.sleep_ready && !b.handbackWhileOn, r.what);
     std::printf("  %-48s %-11s %2u session(s) in an hour\n", r.what, piano_cp_exit_name(r.why), starts);
     b.fault = nullptr; b.ack = b.busFollows = b.buckObeys = true; b.capMa = 100000;
     b.y.t_warm_dc = 260; b.y.t_conn_dc = 300; b.y.cells_valid = 1;
@@ -439,10 +447,10 @@ static void batterySteps() {
   CHECK(b.s.state == PIANO_CPS_CC);
   b.y.t_warm_dc = 450; b.tick();
   CHECK(b.s.state == PIANO_CPS_STOPPING && b.s.exit_reason == PIANO_CPS_EXIT_TBAT);
-  // no restart from 45 down to 43, one below it
-  for (int dc : {450, 449, 440, 430}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
+  // no restart from 45 down to 40 (full current alone lifts the reading by 4 C), one below it
+  for (int dc : {450, 449, 440, 430, 429, 400}) {b.y.t_warm_dc = dc; b.ticks(100); CHECK(b.s.state == PIANO_CPS_IDLE && b.s.sessions == 1);}
   CHECK(b.s.gate == PIANO_CPS_GATE_RETRY);
-  b.y.t_warm_dc = 429; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
+  b.y.t_warm_dc = 399; CHECK(b.until(PIANO_CPS_CC, 10000) && b.s.sessions == 2);
   // the stock rows below: 18 C 12 A, 13 C 7100 mA, 8 C 4320 mA
   struct Cold {int dc; uint32_t most;};
   for (const Cold &c : {Cold{170, 7100}, Cold{120, 4320}, Cold{85, 4320}}) {
@@ -464,7 +472,7 @@ static void batterySteps() {
   }
 }
 
-// CV, the taper and the hand-back: the buck finishes the charge; no second pump session before a replug.
+// CV, the taper and the hand-back: the buck finishes the charge; no second pump session before a recharge or a replug.
 static void taper() {
   Bench b;
   CHECK(b.toCC());
@@ -476,12 +484,12 @@ static void taper() {
   for (int i = 0; i < 2000 && b.s.state == PIANO_CPS_CV; ++i) b.tick();
   CHECK(std::find(b.states.begin(), b.states.end(), uint8_t(PIANO_CPS_CV)) != b.states.end());
   CHECK(b.s.exit_reason == PIANO_CPS_EXIT_TAPER);
-  CHECK(b.until(PIANO_CPS_LATCHED, 3000));
+  CHECK(b.until(PIANO_CPS_IDLE, 3000));
   CHECK(b.handbacks == 1 && !b.handbackWhileOn && b.s.exits[PIANO_CPS_EXIT_TAPER] == 1 && !b.aboveCeiling);
   b.tick();
   CHECK(!b.p.owns_volt && b.p.sleep_ready && !b.s.total_errors);
   b.y.vbat_max_mv = 4300; b.ticks(3000);
-  CHECK(b.s.sessions == 1);
+  CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_TAIL);
   ++b.y.attach_seq; b.source(); b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890;
   CHECK(b.toCC());
 }
@@ -514,12 +522,12 @@ static void replug() {
       b.y.pd_authenticated = b.d.mipps_done = b.d.mipps_verified = 1; b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890;
       CHECKN(b.toCC() && b.s.sessions == started + 1, name);
     }
-  // a timed re-link on the same cable keeps the budget; a sleep in CC resumes
+  // a timed re-link on the same cable keeps what the attachment taught; a sleep in CC resumes
   Bench b;
   CHECK(b.toCC());
-  b.s.total_errors = 4;
+  b.s.chip_errors = b.s.total_errors = 4;
   ++b.y.service_generation; b.ticks(20);
-  CHECK(b.s.total_errors == 4 && b.s.exits[PIANO_CPS_EXIT_DETACH] == 1);
+  CHECK(b.s.chip_errors == 4 && b.s.route.delivered && b.s.exits[PIANO_CPS_EXIT_DETACH] == 1);
 }
 
 // The word above 5 A follows the firmware's verified read, each way.
@@ -562,8 +570,8 @@ static void packShare() {
     b.d.stop_proven = 1;
     b.tick();
     CHECK(b.handbacks == 1 && !b.handbackWhileOn && !b.p.sleep_ready);
-    b.ticks(60);
-    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_GAUGES);
+    b.ticks(600);   // past its slot: a slot is not spent on a gate that is closed
+    CHECK(b.s.sessions == 1 && b.s.gate == PIANO_CPS_GATE_RETRY && !b.s.route.recovery);
     b.pumpObeys = true;
     b.y.cells_valid = 1;
     b.fault = nullptr;
@@ -670,7 +678,7 @@ static void requestsBounded() {
 static void statusLine() {
   Bench b;
   pianopower::PumpStatus v{"PPS", true, "9 V", 600, 3900, 3890, 260, 300, 310, 0};
-  char text[640];
+  char text[704];
   b.tick();
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
   CHECK(std::string(text) == "pump state=idle gate=settle adapter=PPS auth=yes rung=9 V ask=0mV/0mA bus=5000mV/0mA buck=0mA batt=600mA "
@@ -689,7 +697,7 @@ static void statusLine() {
   for (auto &n : b.s.exits) n = 65535;
   pianopower::pumpStatusText(text, sizeof text, v, b.s, b.p, b.y, b.d);
   const std::string full = text;
-  CHECK(full.size() < sizeof text - 1 && full.find("stall:65535") != std::string::npos);
+  CHECK(full.size() < sizeof text - 1 && full.find("cell-low:65535") != std::string::npos);
   for (size_t cap = 1; cap < full.size(); cap += 7) {
     std::vector<char> small(cap);
     pianopower::pumpStatusText(small.data(), cap, v, b.s, b.p, b.y, b.d);

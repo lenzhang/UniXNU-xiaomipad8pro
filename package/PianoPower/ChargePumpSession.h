@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include "ChargePump.h"
 #include "ChargePolicy.h"
+#include "ChargePumpRoute.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,7 +39,7 @@ enum {
     PIANO_CPS_CC,            /* constant current, 500 ms steps */
     PIANO_CPS_CV,            /* constant voltage / taper, 500 ms steps */
     PIANO_CPS_STOPPING,      /* STOP asked; the source held until CHG_EN reads clear */
-    PIANO_CPS_LATCHED,       /* too many fault exits this attach (or the driver lost the pump): off until the next attach */
+    PIANO_CPS_LATCHED,       /* a protection ended the pump on this attach (or the driver lost it): off until the next attach */
     PIANO_CPS_STATES
 };
 
@@ -54,6 +55,9 @@ enum {
     PIANO_CPS_EXIT_ENABLE_FAIL, PIANO_CPS_EXIT_START_FAIL, PIANO_CPS_EXIT_ERRORS, PIANO_CPS_EXIT_STUCK, PIANO_CPS_EXIT_LOST,
     PIANO_CPS_EXIT_SAFETY, PIANO_CPS_EXIT_I2C, PIANO_CPS_EXIT_AUTH_LOST, PIANO_CPS_EXIT_IBAT_HIGH,
     PIANO_CPS_EXIT_STALL,        /* switching, and the bus carries next to nothing in CC (OPEN_IBUS_MA) */
+    PIANO_CPS_EXIT_SOURCE_LOST,  /* the bus fell with the cable still in: the source reset or gave way */
+    PIANO_CPS_EXIT_ENTRY_EXHAUSTED, /* the bus rose, and no request brought it into the pump's window */
+    PIANO_CPS_EXIT_CELL_LOW,     /* the lower cell under PIANO_CPS_VBAT_MIN_MV */
     PIANO_CPS_EXIT_REASONS
 };
 
@@ -65,6 +69,8 @@ enum {
     PIANO_CPS_GATE_AUTH, PIANO_CPS_GATE_SOURCE, PIANO_CPS_GATE_PENDING, PIANO_CPS_GATE_GAUGES, PIANO_CPS_GATE_SOC,
     PIANO_CPS_GATE_CELL_VOLTS, PIANO_CPS_GATE_BATTERY_TEMP, PIANO_CPS_GATE_CONNECTOR, PIANO_CPS_GATE_DIE_TEMP,
     PIANO_CPS_GATE_CELL_CURRENT, PIANO_CPS_GATE_TARGET,
+    PIANO_CPS_GATE_TAIL,         /* ended full: until a recharge (ChargePumpRoute.h) */
+    PIANO_CPS_GATE_EXHAUSTED,    /* this source had its tries: until another APDO or attach */
     PIANO_CPS_GATES
 };
 
@@ -88,6 +94,9 @@ typedef struct {
     uint32_t apdo_min_mv, apdo_max_mv, apdo_ma;   /* PPS: the APDO the session uses */
     uint8_t contract_valid;  /* a validated contract now (ChargePolicy's strict contract) */
     uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
+    uint8_t pps_offered;     /* the firmware's list holds a usable APDO (the worker's) */
+    uint8_t raised;          /* the buck's 9 V is up and confirmed */
+    uint8_t raised_list;     /* ... from the firmware's list, with no decoded contract a session could start from */
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
     uint8_t verify_idle, pd_authenticated;
     uint8_t pd_auth_failed, pd_auth_unavailable;  /* clean failure or no exchange, with fresh proof */
@@ -130,8 +139,12 @@ typedef struct {
     uint8_t errors, total_errors, chip_errors, read_failure;
     uint8_t exit_reason;
     uint32_t exit_faults;
-    uint64_t state_ms, next_ms, retry_ms, awake_since_ms, request_ms, stop_ms;
+    uint64_t state_ms, next_ms, awake_since_ms, request_ms, stop_ms, walk_ms;
     uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
+    uint8_t rose, reenable, full, delivered;   /* this session: the bus rose, a stop before another enable, ended full, carried */
+    PianoPumpRoute route;                      /* when the next session may start */
+    int32_t fail_vbus_mv, fail_ibus_ma;        /* what the pump measured when the last session failed, */
+    uint32_t fail_set_mv;                      /* and the voltage asked then */
     uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma, initial_ibus_ma;
     uint8_t buck_step;
     uint32_t ibat_target_ma, ibus_target_ma, derate_ma;
@@ -163,6 +176,7 @@ typedef struct {
     uint8_t sleep_ready;         /* the pump reads off and the session holds nothing */
     uint8_t latched;
     uint8_t mca_authority;       /* a confirmed MCA-backed PPS session currently holds the source */
+    uint8_t reserve;             /* a retry is due and the list's 9 V stands in its way: the buck goes back to 5 V for it */
     uint32_t events;
 } PianoCpPlan;
 
@@ -187,10 +201,10 @@ typedef struct {
 #define PIANO_CPS_REQ_MAX_MV 11000u       /* = BUSOVP (CP-SPEC 11000): the request never reaches the trip */
 #define PIANO_CPS_APDO_MIN_MA 1500u
 #define PIANO_CPS_WAKE_SETTLE_MS 3000u    /* awake this long before a session may start (and after every wake) */
-#define PIANO_CPS_I2C_ERRORS_MAX 5u
 #define PIANO_CPS_PPS_REFRESH_MS 4000u
 #define PIANO_CPS_PPS_EXPIRE_MS 8000u
 #define PIANO_CPS_ERRORS_MAX 11u          /* Ubuntu: total errors >= 11 end the session */
+#define PIANO_CPS_I2C_ERRORS_MAX 5u       /* stock: this many chip failures end the pump for the attach */
 
 uint32_t piano_cp_wired_limit(unsigned level);
 void piano_cp_init(PianoCpState *s);
@@ -208,6 +222,8 @@ int piano_cp_start_gate(const PianoCpSys *sys, const struct piano_cp_in *drv, co
  * on its way is missing. The buck's 9 V would end the chance: the pump starts from 5 V (or a 9 V contract it can read). */
 #define PIANO_CPS_FIRST_HOLD_MS 15000u
 int piano_cp_goes_first(int gate, uint64_t since_auth_ms);
+/* Idle, with the next session not due on this attach yet (or no more): the buck need not wait for it. */
+static inline int piano_cp_waits(const PianoCpState *s) {return pump_route_waits(&s->route);}
 /* The firmware writes the session may ever make: a PPS word 6000-11000 mV (20 mV steps) at 1000-6000 mA (50 mA steps). */
 int piano_cp_write_allowed(uint32_t property, uint32_t value, uint8_t bytes);
 /* The battery current the session targets: the voltage table of the profile in force (normal, FFC, cold, cool), the skin and

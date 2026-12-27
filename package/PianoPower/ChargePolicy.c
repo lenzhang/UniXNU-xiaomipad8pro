@@ -1511,7 +1511,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     }
     if ((!pd_buck && now < s->attach_ms + HV_WAIT_MS) || now < s->hv_retry_ms) return 0;
     /* The pump may take the 5 V session first. Pending MiPPS alone does not reserve it. */
-    if (in->cp_first) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
+    if (in->cp_first || in->cp_reserve) {p->ladder_refusal = PIANO_CHG_LREF_ORDER; return 0;}
     unsigned object = pps ? in->pps9_object : in->fixed9_object;
     if (!object) object = piano_charge_listed_object(in, pps, HV_MV, pps ? budget : HV_FIXED_MIN_MA);
     if (!pps && in->fixed9_object && (in->valid & PIANO_CHG_IN_PDOS) && !(in->valid & PIANO_CHG_IN_PDO_UCSI) &&
@@ -1600,7 +1600,8 @@ static uint32_t strict_list(const PianoChargeConfig *c, const PianoChargeInput *
     const int healthy = gauge_fresh(in, now) && t->valid && (in->safety & PIANO_CHG_SAFE_ALL) == PIANO_CHG_SAFE_ALL &&
                         !in->faults && t->cool >= 15 && t->warm <= 45 && !s->conn_hot && !s->chgr_hot && !s->pps_skin_hot &&
                         (in->valid & PIANO_CHG_IN_VERIFY) && in->verify == 0 && hv_float_matches(c, s, in);
-    const int wanted = charge_ok && c->hv == 1 && c->writes && !cp_buck_owns(in);
+    /* A due pump retry takes this 9 V down: the pump cannot start from a contract nobody decoded. */
+    const int wanted = charge_ok && c->hv == 1 && c->writes && !cp_buck_owns(in) && !in->cp_reserve;
     const uint8_t why = !charge_ok ? PIANO_CHG_FALLBACK_HEALTH : !wanted ? PIANO_CHG_FALLBACK_MODE :
                         !auth ? PIANO_CHG_FALLBACK_AUTH : !healthy ? PIANO_CHG_FALLBACK_SAFETY :
                         ma9 < HV_FIXED_MIN_MA && typed && unmapped ? PIANO_CHG_FALLBACK_SOURCE : PIANO_CHG_FALLBACK_NO_CONTRACT;
@@ -3126,6 +3127,8 @@ void piano_charge_cp_sys(const PianoChargeConfig *c, const PianoChargeInput *in,
     /* the source's PPS object is the codec's own observation (CpMcaObservation::fill): after MiPPS the firmware sits on an object no
      * contract describes. A validated contract only says the object list is the one the policy uses too. */
     y->contract_valid = (uint8_t)(c->strict_contract && strict_contract(in));
+    y->raised = s->hv == PIANO_CHG_HV_ON && !s->contract_transition;
+    y->raised_list = y->raised && s->hv_list && !strict_contract(in);
     y->bus_valid = (in->valid & PIANO_CHG_IN_BUS) != 0;
     y->vbus_mv = in->bus_mv;
     y->ibus_ma = (in->valid & PIANO_CHG_IN_IBUS) ? in->ibus_ma : 0;

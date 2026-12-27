@@ -876,14 +876,15 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         CHECK(stopped.exit_reason == reason && stopped.out.action == PIANO_CP_ACT_STOP && !stopped.pps_word,
               "expected %s, got %s", piano_cp_exit_name(reason), piano_cp_exit_name(stopped.exit_reason));
     };
-    stop(PIANO_CPS_EXIT_DETACH, [](auto &x, auto &, auto &) {x.attached = 0;});
+    stop(PIANO_CPS_EXIT_DETACH, [](auto &x, auto &, auto &) {x.attached = x.physical_sink = 0;});
+    stop(PIANO_CPS_EXIT_SOURCE_LOST, [](auto &x, auto &, auto &) {x.attached = 0; x.physical_sink = 1;});
     stop(PIANO_CPS_EXIT_SLEEP, [](auto &x, auto &, auto &) {x.sleep_pending = 1;});
     stop(PIANO_CPS_EXIT_HEALTH, [](auto &x, auto &, auto &) {x.health_hold = 1;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &x, auto &, auto &) {x.cells_valid = 0;});
     stop(PIANO_CPS_EXIT_GAUGE, [](auto &, auto &d, auto &) {d.adc.valid = 0;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_max_mv = 4551;});
     for (int dc : {450, 480, 550}) stop(PIANO_CPS_EXIT_TBAT, [dc](auto &x, auto &, auto &) {x.t_warm_dc = dc; x.vbat_max_mv = 4100;});
-    stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
+    stop(PIANO_CPS_EXIT_CELL_LOW, [](auto &x, auto &, auto &) {x.vbat_min_mv = 3449;});
     stop(PIANO_CPS_EXIT_TAPER, [](auto &x, auto &, auto &s) {
         s.curve = {};  // no previous FFC admission
         x.soc_pct = 95; x.vbat_max_mv = 4481;
@@ -940,8 +941,9 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
         piano_cp_decide(&input, &driver, &state, &vote);
         CHECK(vote.out.action == PIANO_CP_ACT_STOP && vote.exit_reason == PIANO_CPS_EXIT_SAFETY);
 
-        // Each episode goes through admission, a guard stop, the 5 s retry and
-        // recovery. A fresh attach releases the three-strike guard lockout.
+        // Each episode goes through admission, a guard stop, its retry slot and
+        // recovery. A hot contact or too much current ends the pump at the third
+        // stop. A hot battery or a prohibition that passed does not.
         for (int reason : {PIANO_CPS_EXIT_TBAT, PIANO_CPS_EXIT_CONN, PIANO_CPS_EXIT_IBAT_HIGH, PIANO_CPS_EXIT_SAFETY}) {
             input = cpSys(6000);
             input.mca_entry = input.mca_ready = input.verify_idle = input.pd_authenticated = 1;
@@ -954,9 +956,13 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
                 piano_cp_decide(&input, &driver, &state, &vote);
             };
             guardPoll();
+            const bool lockout = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_IBAT_HIGH;
+            const auto nextTry = [&] {
+                for (int i = 0; i < 100 && vote.state != PIANO_CPS_BUCK_HOLD; ++i) guardPoll();
+                return vote.state == PIANO_CPS_BUCK_HOLD;
+            };
             for (int strike = 1; strike <= 3; ++strike) {
-                guardPoll();
-                CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
+                CHECK(nextTry());
                 input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 450 : 300;
                 input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN ? 500 : 300;
                 input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6201 : 500;
@@ -967,15 +973,16 @@ static void pumpCapture(const AndroidTrace *trace = nullptr)
                 input.t_warm_dc = reason == PIANO_CPS_EXIT_TBAT ? 440 : 300;
                 input.t_conn_dc = reason == PIANO_CPS_EXIT_CONN || reason == PIANO_CPS_EXIT_SAFETY ? 490 : 300;
                 input.ibat_a_ma = input.ibat_b_ma = reason == PIANO_CPS_EXIT_IBAT_HIGH ? 6100 : 500;
-                guardPoll();
-                CHECK(vote.state == (strike < 3 ? PIANO_CPS_IDLE : PIANO_CPS_LATCHED),
+                for (int i = 0; i < 100; ++i) guardPoll();
+                CHECK(vote.state == (strike < 3 || !lockout ? PIANO_CPS_IDLE : PIANO_CPS_LATCHED),
                       "%s near-limit restart after stop %d", piano_cp_exit_name(reason), strike);
                 input.t_conn_dc = input.t_warm_dc = 300;
                 input.ibat_a_ma = input.ibat_b_ma = 500;
             }
-            guardPoll();
-            CHECK(vote.state == PIANO_CPS_LATCHED);
+            CHECK(nextTry() != lockout);
+            CHECK(!lockout || vote.state == PIANO_CPS_LATCHED);
             ++input.attach_seq;
+            if (!lockout) guardPoll();   // the session of the old attachment ends first
             guardPoll();
             CHECK(vote.state == PIANO_CPS_BUCK_HOLD);
         }

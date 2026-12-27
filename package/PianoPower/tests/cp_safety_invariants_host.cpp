@@ -491,10 +491,13 @@ static void busFaultBudget(bool running) {
     b.checkStop(PIANO_CPS_EXIT_I2C);
     CHECK(b.plan.exit_faults & PIANO_CP_FAULT_BUS);
     b.checkFallback();
-    CHECK(b.cp.total_errors == fault && b.cp.chip_errors == (running ? fault : 0u) && bool(b.plan.latched) == (fault == limit));
+    // The pump carried current each time: no source error stays, and only the chip's own running reads end it for the attach.
+    CHECK(b.cp.total_errors == b.cp.chip_errors && b.cp.chip_errors == (running ? fault : 0u) &&
+          bool(b.plan.latched) == (running && fault == limit));
   }
   b.ticks(700);
-  CHECK(b.plan.latched && b.starts == limit && !b.fetEnabled());
+  if (running) CHECK(b.plan.latched && b.starts == limit && !b.fetEnabled());
+  else CHECK(!b.plan.latched && b.starts == limit + 1 && b.fetEnabled());
 }
 
 static void sustainedNack() {

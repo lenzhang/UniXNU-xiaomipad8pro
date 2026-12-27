@@ -75,6 +75,7 @@ struct LinkView {
   bool willSleep = false, shutdown = false;   // a handover is asked for
   bool mippsBusy = false;                     // MiPPS runs or owes its 0x21002 = 0: no voltage step (an authentication)
   bool cpFirst = false;                       // charge/mipps2: the pump starts from this 5 V (no 9 V request now)
+  bool cpReserve = false;                     // a pump retry is due: the firmware list's 9 V goes back to 5 V for it
   bool mippsFailed = false;                   // ordinary PD after an unavailable or cleared failed exchange
   bool mippsPending = false;                  // MiPPS may run or has not finished (diagnostic status)
   bool mippsCurrent = false;                  // this attachment completed the 5 V exchange and cleanup
@@ -284,6 +285,7 @@ class ChargeLink {
     if (v.mippsFailed && !v.mippsBusy && has(McaVerify) && !m.value[McaVerify]) x.valid |= PIANO_CHG_IN_PD_STANDARD;
     x.mipps_pending = (v.mippsPending || v.mippsBusy) ? 1 : 0;
     x.cp_first = v.cpFirst ? 1 : 0;
+    x.cp_reserve = v.cpReserve ? 1 : 0;
     x.cp_buck_owned = v.cpBuckOwned;
     x.cp_buck_icl_ma = v.cpBuckIclMa;
     x.usb_online = piano_mca_usb_online(&m);

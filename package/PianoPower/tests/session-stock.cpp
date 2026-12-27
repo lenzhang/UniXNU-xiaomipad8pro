@@ -115,7 +115,9 @@ static void fullDuringRetry() {
         r.y.done = 0;
         r.y.soc_pct = r.y.soc_high_pct = 89;
         r.cells(4300, 3000);
-        r.tick(3999);
+        const uint64_t due = r.s.route.next_ms;   // 30 s after it last carried
+        CHECK(due > r.y.now_ms + 25000 && due <= r.y.now_ms + 30000);
+        r.tick(unsigned(due - r.y.now_ms) - 1);
         CHECK(r.s.gate == PIANO_CPS_GATE_RETRY);
         r.tick(1);
         CHECK(r.p.state == PIANO_CPS_BUCK_HOLD);
@@ -146,7 +148,7 @@ static void fullDuringRetry() {
     r.tick(100);
     CHECK(r.s.curve.done && !r.s.curve.ffc);
     r.stop(PIANO_CPS_EXIT_TAPER);
-    CHECK(r.p.latched);
+    CHECK(!r.p.latched && r.s.route.tail && r.s.state == PIANO_CPS_IDLE);
 }
 
 static void entryAndHealth() {
@@ -316,7 +318,7 @@ static void mixedAndTaper() {
         }
         r.tick(500);
         r.stop(PIANO_CPS_EXIT_TAPER);
-        CHECK(r.p.latched && !r.s.chip_errors);
+        CHECK(!r.p.latched && r.s.route.tail && !r.s.chip_errors);
     }
 }
 

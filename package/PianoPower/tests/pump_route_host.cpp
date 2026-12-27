@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin (scenarios): yzddmr6/onepluspad-2pro-macos@8ba1bacd308cd8c9f370867ffa0f331450a854c4
+//   drivers/soc/power/tests/charge.cpp and drivers/board/erhai/pump/tests/session.cpp, BSD-2-Clause-Patent: the PPS retry slots,
+//   the warm end, the recharge, a source reset against a removal, the walk to the pump's window and its exhaustion.
+// The bench is Piano's: the SC8541 session, ChargePumpMca.h's admission, ChargeLink and ChargePolicy run against one source, so a
+// session's end, the 9 V that follows it and the next session are the ones the tablet's code makes. Synthetic source, pump and packs.
+// PianoPower.cpp's own glue is not built here: step() repeats runCpSession()'s order.
+#include <cstdio>
+static unsigned checks, failures;
+static const char *scene = "";
+#define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL %d [%s]: %s\n", __LINE__, scene, #x); } } while (0)
+#include "ChargeBench.h"
+#include "ChargePumpMca.h"
+#include <functional>
+
+using namespace pianopower;
+using namespace pianopower::test;
+
+static constexpr uint32_t kVendorRdo = 0x7301f441u;   // the request the firmware makes after MiPPS: no object of the list
+
+struct Rig : Bench {
+  PianoCpSys y{};
+  PianoCpState s{};
+  PianoCpPlan p{};
+  piano_cp_in d{};
+  bool vendor = false, plugged = true, pumpEnables = true, loseAcks = false, dropped = false;
+  int32_t lossMv = 60, stuckMv = 0, sourceMa = 6000, warmDc = 300, coolDc = 300, connDc = 300, cellMv = 3900, socPct = 40;
+  uint32_t wordMv = 0, wordMa = 0, attach = 1, taken = 0;
+  uint64_t ackMs = 0, stopMs = 0, attachedAt = 0, askedMs = 0, buckAt = 0;
+  bool pending = false, wantBuck = false, rootReserve = false;
+  unsigned starts = 0, enables = 0, handbacks = 0;
+  uint64_t startedAt = 0, endedAt = 0;
+  std::vector<uint32_t> words;
+  std::function<void(Rig &)> fault;                   // on the inputs of one session pass
+
+  static Options daily() {
+    Options o;
+    o.installed = o.order = o.caps = o.qc = o.fvHot = o.stockTable = true;
+    return o;
+  }
+  explicit Rig(const Charger &c, bool vendorRdo = false) : Bench(c, daily()), vendor(vendorRdo) {
+    if (vendor) rdo = kVendorRdo;
+    link.cfg.source_max = 1;
+    piano_cp_init(&s);
+    d.present = d.ctrl2_valid = d.stat_valid = d.stop_proven = 1;
+    d.mipps_done = d.mipps_verified = d.post_start_verified = 1;
+    d.source_budget_ma = 6000;
+  }
+
+  int32_t busNow() const {
+    if (!plugged) return 0;
+    if (dropped) return 900;
+    if (!wordMv) return int32_t(bus);
+    return stuckMv ? stuckMv : int32_t(wordMv) - lossMv;
+  }
+  // The pump carries 7 mA per mV above 2 x VBAT + 280 mV, at most what the source gives.
+  void plant() {
+    const int32_t vbus = busNow();
+    d.adc.valid = d.switching ? 1u << PIANO_CP_ADC_IBUS | 1u << PIANO_CP_ADC_VBUS | 1u << PIANO_CP_ADC_TDIE : 0;
+    d.adc.ibus_ma = d.switching ? std::clamp(7 * (vbus - 2 * cellMv - 280), 0, std::min<int32_t>(sourceMa, int32_t(wordMa))) : 0;
+    d.adc.vbus_mv = vbus;
+    d.adc.tdie_dc = 450;
+    const int32_t cells = d.switching ? d.adc.ibus_ma * 2 + (icl ? int32_t(fcc) : 0) : int32_t(fcc);
+    for (auto &g : packs) {
+      g.voltageMv = cellMv; g.currentMa = cells / 2; g.socPct = socPct;
+    }
+    packs[0].tempDeciC = coolDc; packs[1].tempDeciC = warmDc;
+    for (unsigned i = 0; i < 4; ++i) board.milli_c[i] = i == PIANO_BOARD_TEMP_CONNECTOR || i == PIANO_BOARD_TEMP_CONNECTOR2 ? connDc * 100 : 30000;
+    if (stopMs && now >= stopMs + PIANO_CP_GUARD_MS) {d.stop_proven = 1; stopMs = 0;}
+  }
+  void session() {
+    plant();
+    piano_charge_cp_sys(&link.cfg, &link.in, &link.st, &y);
+    y.now_ms = d.now_ms = now;
+    y.sleep_pending = sleeping; y.awake = !sleeping;
+    y.attached = plugged && busNow() >= 4000; y.physical_sink = plugged;
+    y.attach_seq = attach; y.service_generation = 1;
+    y.pps_offered = ch.ppsObject != 0;
+    y.verify_idle = y.pd_authenticated = 1;
+    y.vbat_max_mv = cellMv; y.vbat_min_mv = cellMv - 8;
+    y.ibat_a_ma = packs[0].currentMa; y.ibat_b_ma = packs[1].currentMa;
+    y.t_cool_dc = coolDc; y.t_warm_dc = warmDc; y.soc_pct = y.soc_high_pct = socPct;
+    y.cells_valid = y.gauges_valid = 1; y.conn_valid = 1; y.t_conn_dc = connDc;
+    y.buck_icl_set_ma = link.st.icl_set; y.buck_fcc_set_ma = link.st.fcc_set; y.buck_readback = link.st.icl_set == icl;
+    y.volt_pending |= pending;
+    CpMcaObservation o;
+    o.link = 1; o.attachMs = link.st.attach_ms; o.sampledMs = o.busMs = now; o.busMv = busNow(); o.verified = o.ready = plugged && ch.pd;
+    o.count = o.ready ? ch.n : 0;
+    for (unsigned i = 0; i < o.count; ++i) for (unsigned k = 0; k < 3; ++k) o.pdo[i][k] = ch.fw[i][k];
+    const bool from9 = link.st.ladder == PIANO_CHG_LAD_9V;
+    if (s.state != PIANO_CPS_IDLE || ((link.st.hv == PIANO_CHG_HV_OFF || from9) && !link.st.contract_transition && !link.st.contract_mode_change))
+      o.fill(y, contract, s, true, y.attached, from9);
+    y.pps_taken_word = taken; y.pps_ack_ms = ackMs; y.pps_bus_ms = now > ackMs ? now : 0;
+    if (fault) fault(*this);
+    const bool owned = p.owns_volt, reserved = p.reserve;
+    const uint32_t icl0 = p.out.buck_icl_ma, fcc0 = p.out.buck_fcc_ma;
+    // the pump goes before the buck's 9 V: gCpFirst and policyView()'s settle
+    pumpFirst = (link.st.hv == PIANO_CHG_HV_OFF && piano_cp_goes_first(piano_cp_start_gate(&y, &d, &s), now - attachedAt)) ||
+                (s.state == PIANO_CPS_IDLE && !piano_cp_waits(&s) && now < s.awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS);
+    piano_cp_decide(&y, &d, &s, &p);
+    d.faults = 0;
+    limits();
+    if (p.events & PIANO_CPS_EV_START) {++starts; startedAt = now;}
+    if (p.out.action == PIANO_CP_ACT_START) {
+      // the entry: the input suspended and read back, the bus measured in the pump's window, the last stop proven
+      const int32_t start = int32_t(piano_cp_start_mv(cellMv));
+      CHECK(!icl && fcc <= 500 && busNow() >= start - 200 && busNow() <= start + 300 && d.stop_proven && !d.switching);
+      ++enables; d.switching = pumpEnables; d.stop_proven = 0;
+    } else if (p.out.action == PIANO_CP_ACT_STOP) {
+      d.switching = 0; d.stop_proven = 0; stopMs = now;
+    }
+    if (p.out.req_valid & PIANO_CP_REQ_PPS) {
+      CHECK(piano_cp_write_allowed(PIANO_CHG_PPS, p.pps_word, 4) && !pending);
+      CHECK(p.out.pps_mv <= std::min<uint32_t>({y.apdo_max_mv, 2u * uint32_t(cellMv) + 2000u, 11000u}) && p.out.pps_ma <= y.apdo_ma);
+      words.push_back(p.pps_word);
+      if (loseAcks) {pending = true; askedMs = now;}
+      else {taken = p.pps_word; ackMs = now; wordMv = p.out.pps_mv; wordMa = p.out.pps_ma;}
+    }
+    if (pending && now >= askedMs + 10000) pending = false;   // the codec gives the write up
+    if (p.handback) {
+      CHECK(!d.switching && d.stop_proven && !p.owns_volt && icl <= 500 && fcc <= 500);
+      ++handbacks; endedAt = now;
+      piano_charge_cp_handback(&link.st, p.handback_word, now);
+      link.st.hv_retry_ms = now;
+      link.st.restart_aicl = 1;
+      bus = wordMv ? wordMv : bus;
+      wordMv = wordMa = taken = 0; ackMs = 0;
+    }
+    pumpOwns = (p.out.req_valid & PIANO_CP_REQ_BUCK) != 0;
+    pumpIclMa = uint16_t(p.out.buck_icl_ma); pumpFccMa = uint16_t(p.out.buck_fcc_ma);
+    pumpReserve = p.reserve;
+    cpOff = !p.owns_volt && !p.handback && !d.switching && d.stop_proven;
+    wantBuck |= owned != bool(p.owns_volt) || p.handback || reserved != bool(p.reserve) || icl0 != p.out.buck_icl_ma || fcc0 != p.out.buck_fcc_ma;
+  }
+  void limits() {
+    CHECK(d.adc.ibus_ma < int32_t(PIANO_CP_BUSOCP_MAX_MA));
+    CHECK(!d.switching || (packs[0].currentMa < 7000 && packs[1].currentMa < 7000));
+    CHECK(!p.handback || (!d.switching && d.stop_proven));
+    CHECK(!p.sleep_ready || !d.switching);
+  }
+  void buck() {
+    const bool owned = p.owns_volt || d.switching;
+    const size_t from = writes.size();
+    const uint32_t before = bus;
+    if (wordMv) bus = uint32_t(busNow());
+    mcaCycle();
+    observe();
+    connected = plugged;
+    port.attached = port.sourceSeen = plugged;
+    decide();
+    if (wordMv && bus == uint32_t(busNow())) bus = before;
+    for (size_t i = from; i < writes.size(); ++i) {
+      const auto &w = writes[i];
+      const bool volt = w.property == PIANO_CHG_PD_FIXED || w.property == PIANO_CHG_PPS || w.property == PIANO_CHG_QC_VOLT;
+      CHECK(!volt || (!owned && !d.switching));        // the source moves only behind the off proof
+      if (w.property == PIANO_CHG_ICL && owned) CHECK(w.value <= std::max<uint32_t>(pumpIclMa, 500));
+    }
+    if (vendor && !p.owns_volt) rdo = kVendorRdo;      // whatever it is asked, this source's request stays unreadable
+  }
+  void step() {
+    now += 100;
+    session();
+    if (wantBuck || now >= buckAt + 1000) {wantBuck = false; buckAt = now; buck();}
+  }
+  void run(uint64_t ms) {for (const uint64_t end = now + ms; now < end;) step();}
+  bool until(const std::function<bool()> &ok, uint64_t ms) {
+    for (const uint64_t end = now + ms; now < end;) {if (ok()) return true; step();}
+    return ok();
+  }
+  bool toCC(uint64_t ms = 60000) {return until([&] {return s.state == PIANO_CPS_CC;}, ms);}
+  bool idle(uint64_t ms = 5000) {return until([&] {return s.state == PIANO_CPS_IDLE;}, ms);}
+  void pull() {plugged = connected = false; port.attached = port.sourceSeen = false; wordMv = wordMa = taken = 0; ackMs = 0; pending = false; bus = 0;}
+  void plug() {plugged = connected = true; port.attached = port.sourceSeen = true; bus = 5000; ++attach; attachedAt = now; if (vendor) rdo = kVendorRdo; else rdo = fixedRdo(1, 3000);}
+};
+
+// The bus falls with the cable in: a source reset. The buck's 9 V carries on, and the pump comes back from it: from a decoded
+// contract directly, from the firmware list's only once that is taken back to 5 V (the pump cannot start from it).
+static void droop() {
+  for (const bool vendor : {false, true}) {
+    scene = vendor ? "droop, 9 V from the list" : "droop, decoded 9 V";
+    Rig r(xiaomi67(), vendor);
+    CHECK(r.toCC());
+    r.run(20000);
+    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 1);
+    const size_t from = r.writes.size();
+    r.dropped = true;
+    r.step();
+    CHECK(r.s.state == PIANO_CPS_STOPPING && r.p.out.action == PIANO_CP_ACT_STOP && r.s.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST);
+    r.dropped = false;
+    CHECK(r.idle());
+    const uint64_t lost = r.now;
+    CHECK(r.until([&] {return r.link.st.hv == PIANO_CHG_HV_ON;}, 25000) && r.bus == 9000);   // no gap: 9 V until the slot
+    CHECK(r.starts == 1 && r.s.gate == PIANO_CPS_GATE_RETRY);
+    const uint64_t raised = r.now;
+    CHECK(r.toCC(60000) && r.starts == 2);
+    CHECK(r.startedAt >= lost + 28000 && r.startedAt <= lost + 45000 && r.startedAt > raised);
+    if (vendor) CHECK(r.count(PIANO_CHG_PD_FIXED, from) >= 3 && !r.barrierFails);           // 5 V, 9 V, 5 V
+    r.run(30000);
+    CHECK(r.s.state == PIANO_CPS_CC && r.starts == 2);
+  }
+}
+
+// The cable pulled: no failure, nothing owed, and the next cable starts at once.
+static void unplug() {
+  scene = "unplug";
+  Rig r(xiaomi67());
+  CHECK(r.toCC());
+  r.run(5000);
+  r.pull();
+  r.step();
+  CHECK(r.p.out.action == PIANO_CP_ACT_STOP);
+  r.run(3000);
+  CHECK(r.s.state == PIANO_CPS_IDLE && r.s.exit_reason == PIANO_CPS_EXIT_DETACH && !r.d.switching && !r.p.owns_volt);
+  CHECK(!r.s.total_errors && !piano_cp_waits(&r.s));
+  r.plug();
+  const uint64_t at = r.now;
+  CHECK(r.toCC(30000) && r.starts == 2 && r.startedAt <= at + 15000);
+}
+
+// The battery reaches 45 C again and again. The pump leaves each time, waits until it is under 40 C, and always comes back.
+static void warm() {
+  scene = "warm hold and cooling";
+  Rig r(xiaomi67());
+  for (unsigned round = 1; round <= 5; ++round) {
+    CHECK(r.toCC(120000) && r.starts == round);
+    r.run(3000);
+    r.warmDc = 450;
+    r.step();
+    CHECK(r.p.out.action == PIANO_CP_ACT_STOP && r.s.exit_reason == PIANO_CPS_EXIT_TBAT);
+    for (int dc : {449, 429, 400}) {
+      r.warmDc = dc;
+      r.run(40000);
+      CHECK(r.s.state == PIANO_CPS_IDLE && r.starts == round && !r.d.switching);
+    }
+    r.warmDc = 399;
+  }
+  CHECK(r.toCC(120000));
+  scene = "cold";
+  Rig k(xiaomi67());
+  k.coolDc = k.warmDc = 150;
+  CHECK(k.toCC());
+  k.coolDc = 79;
+  k.step();
+  CHECK(k.s.exit_reason == PIANO_CPS_EXIT_TBAT);
+  k.coolDc = 99; k.run(60000);
+  CHECK(k.starts == 1);
+  k.coolDc = 100;
+  CHECK(k.toCC(60000) && k.starts == 2);
+}
+
+// Full: the buck finishes, the pump stays away, and a recharge brings it back without a replug.
+static void recharge() {
+  scene = "taper, full, recharge";
+  Rig r(xiaomi67());
+  r.socPct = 88;
+  CHECK(r.toCC());
+  r.cellMv = 4560;
+  r.step();
+  CHECK(r.p.out.action == PIANO_CP_ACT_STOP && r.s.exit_reason == PIANO_CPS_EXIT_TAPER);
+  r.cellMv = 4400;
+  r.run(120000);
+  CHECK(r.s.state == PIANO_CPS_IDLE && r.starts == 1 && r.bus == 9000);
+  r.socPct = 90; r.run(60000);
+  r.socPct = 88; r.run(60000);
+  CHECK(r.starts == 1);                 // two points are the gauge, not a recharge
+  r.socPct = 87; r.cellMv = 4250;
+  CHECK(r.toCC(30000) && r.starts == 2);
+}
+
+// A source that never carries: the first session and three more, 30, 120 and 480 s after its 9 V was up. Another APDO starts over.
+static void slots() {
+  scene = "a source that never carries";
+  Rig r(xiaomi67());
+  r.sourceMa = 100;
+  std::vector<uint64_t> at;
+  unsigned seen = 0;
+  uint64_t up = 0;
+  for (const uint64_t end = r.now + 3600000; r.now < end;) {
+    r.step();
+    if (r.starts != seen) {seen = r.starts; at.push_back(r.now);}
+    if (!up && seen == 1 && r.link.st.hv == PIANO_CHG_HV_ON) up = r.now;
+  }
+  CHECK(at.size() == 4 && up);
+  if (at.size() == 4) {
+    const auto near = [&](uint64_t t, uint64_t ms) {return t >= up + ms && t <= up + ms + 25000;};
+    CHECK(near(at[1], 30000) && near(at[2], 120000) && near(at[3], 480000));
+  }
+  CHECK(r.s.state == PIANO_CPS_IDLE && r.bus == 9000 && r.link.st.hv == PIANO_CHG_HV_ON && r.s.gate == PIANO_CPS_GATE_EXHAUSTED);
+  r.sourceMa = 6000;
+  r.ch.fw[5][2] = 3000;
+  r.d.mipps_verified = 1;
+  CHECK(r.toCC(120000) && r.starts == 5);
+}
+
+// The walk. A cable or a source that reads low gets a higher request, counted and bounded.
+static void walk() {
+  scene = "a source 900 mV low";
+  Rig r(xiaomi67());
+  r.lossMv = 900;
+  CHECK(r.toCC(30000) && r.starts == 1 && r.enables == 1 && r.words.size() >= 2);
+  CHECK((r.words[0] >> 16) * 20 == piano_cp_start_mv(3900));
+  scene = "a bus that never rises";
+  Rig flat(xiaomi67());
+  flat.stuckMv = 5000;
+  CHECK(flat.until([&] {return flat.s.exits[PIANO_CPS_EXIT_START_FAIL] == 1;}, 30000) && !flat.enables);
+  CHECK(flat.words.size() == 2);        // 8100, then the ceiling, held there while it is counted
+  CHECK((flat.words.back() >> 16) * 20 == 9800);
+  scene = "a bus that stops short";
+  Rig low(xiaomi67());
+  low.stuckMv = 7000;
+  CHECK(low.until([&] {return low.handbacks == 1;}, 30000) && low.s.exit_reason == PIANO_CPS_EXIT_ENTRY_EXHAUSTED && !low.enables);
+  low.stuckMv = 0;
+  low.run(1200000);
+  CHECK(low.starts == 1 && low.bus == 9000);   // not with these capabilities again
+  low.pull(); low.run(3000); low.plug();
+  CHECK(low.toCC(30000));
+}
+
+// An enable that does not take is stopped, proven off and repeated from the window, three times.
+static void enable() {
+  scene = "the second enable takes";
+  Rig r(xiaomi67());
+  r.pumpEnables = false;
+  CHECK(r.until([&] {return r.enables == 1;}, 30000));
+  r.run(800);
+  r.pumpEnables = true;
+  CHECK(r.toCC(10000) && r.starts == 1 && r.enables == 2);
+  scene = "no enable takes";
+  Rig n(xiaomi67());
+  n.pumpEnables = false;
+  CHECK(n.until([&] {return n.handbacks == 1;}, 40000) && n.enables == 4 && n.s.exit_reason == PIANO_CPS_EXIT_ENABLE_FAIL);
+}
+
+// Lost answers and refused reductions.
+static void writesLost() {
+  scene = "answers stop in CC";
+  Rig r(xiaomi67());
+  CHECK(r.toCC());
+  r.run(5000);
+  r.loseAcks = true;
+  CHECK(r.until([&] {return r.s.state == PIANO_CPS_IDLE;}, 60000) && !r.d.switching);
+  r.loseAcks = false;
+  CHECK(r.toCC(120000) && r.starts == 2);
+  scene = "the input pause refused";
+  Rig q(xiaomi67());
+  q.refuse.insert(key(PIANO_CHG_ICL, 0));
+  CHECK(q.until([&] {return q.s.exits[PIANO_CPS_EXIT_BUCK] == 1;}, 60000) && !q.enables && q.words.empty());
+  q.refuse.clear();
+  CHECK(q.toCC(120000) && q.starts == 2);
+}
+
+// The pause button (or a prohibition that passes) is no fault of the pump, however often.
+static void pauses() {
+  scene = "paused five times";
+  Rig r(xiaomi67());
+  for (unsigned i = 1; i <= 5; ++i) {
+    CHECK(r.toCC(120000) && r.starts == i);
+    r.run(2000);
+    r.link.cfg.pause = 1;
+    r.wantBuck = true;
+    CHECK(r.until([&] {return r.s.state == PIANO_CPS_IDLE;}, 5000));
+    r.run(40000);
+    CHECK(!r.enable && !r.d.switching && r.starts == i);
+    r.link.cfg.pause = 0;
+  }
+  CHECK(r.toCC(120000));
+}
+
+// The lid: the pump off and proven before the sleep is let go, the session back after the wake.
+static void lid() {
+  scene = "lid";
+  Rig r(xiaomi67());
+  for (unsigned i = 1; i <= 4; ++i) {
+    CHECK(r.toCC(60000) && r.starts == i);
+    r.run(3000);
+    r.sleeping = true;
+    r.step();
+    CHECK(r.p.out.action == PIANO_CP_ACT_STOP && !r.p.sleep_ready);
+    CHECK(r.until([&] {return r.p.sleep_ready && r.link.plan.sleep_ready;}, 15000) && !r.d.switching && r.d.stop_proven && r.bus == 5000);
+    r.now += 600000;
+    r.sleeping = false; ++r.wakes;
+    const uint64_t woke = r.now;
+    CHECK(r.toCC(60000) && r.startedAt >= woke + 3000 && r.startedAt <= woke + 12000);
+    r.run(1000);
+    r.sleeping = true; r.step(); r.run(8000); r.sleeping = false; ++r.wakes;
+    r.starts = i;
+  }
+}
+
+int main() {
+  droop();
+  unplug();
+  warm();
+  recharge();
+  slots();
+  walk();
+  enable();
+  writesLost();
+  pauses();
+  lid();
+  std::printf("pump route: %u checks, %u failures\n", checks, failures);
+  return failures != 0;
+}

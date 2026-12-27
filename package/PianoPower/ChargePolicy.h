@@ -217,6 +217,7 @@ typedef struct {
     /* MiPPS status for diagnostics, and the validated contract's object position (0: none). */
     uint8_t mipps_pending, contract_object;
     uint8_t cp_first;       /* charge/mipps2: the pump starts from this 5 V now: the buck asks no 9 V (Ubuntu: cp first) */
+    uint8_t cp_reserve;     /* a pump retry is due: a 9 V taken from the firmware's list goes back to 5 V for it, and no 9 V is asked */
     uint8_t cp_buck_owned;
     uint16_t cp_buck_icl_ma, cp_buck_fcc_ma; /* charge pump's reduced-current request while it owns the source */
     /* the charger firmware (PianoMca's last cycle) */

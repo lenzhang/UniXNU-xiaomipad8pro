@@ -89,6 +89,8 @@ struct Bench {
   uint32_t rdo = fixedRdo(1, 3000), bus = 5000, icl = 100, fcc = 500, enable = 1, fv = 4400;
   bool connected = true, fwReady = true, ignoreFixed5 = false, cpOff = true, packsFresh = true;
   bool hub = false, provider = false, sleeping = false;
+  bool pumpOwns = false, pumpReserve = false, pumpFirst = false;   // the pump session's side of PianoPower's LinkView
+  uint16_t pumpIclMa = 0, pumpFccMa = 0;
   uint32_t wakes = 0;
   int measuredIbusMa = 0, hwAicl = -1;
   unsigned overridePpsMa = 0, overridePpsMv = 0;
@@ -131,6 +133,8 @@ struct Bench {
     v.contract = &contract; v.safetyFresh = true; v.cpOff = cpOff; v.dtptValid = alerts.complete(); v.dtpt = alerts.active();
     v.packs = packs; v.packsFresh = packsFresh; v.packsMs = now; v.board = &board; v.skin = &skin;
     if (opt.installed) v.port = &port;
+    m.cp_buck_owned = pumpOwns;
+    v.cpBuckOwned = pumpOwns; v.cpBuckIclMa = pumpIclMa; v.cpBuckFccMa = pumpFccMa; v.cpReserve = pumpReserve; v.cpFirst = pumpFirst;
     return v;
   }
   bool raise(const PianoChargeWrite &w) const {

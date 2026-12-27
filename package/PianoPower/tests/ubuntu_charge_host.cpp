@@ -377,9 +377,10 @@ void retryAndGuards()
     consecutive.guardedStop(i == 5);
     CHECK(consecutive.st.total_errors == i && consecutive.st.chip_errors == i);
     if (i < 5) {
-      CHECK(consecutive.st.retry_ms == consecutive.in.now_ms + 5000);
-      consecutive.tick(4999);
-      CHECK(consecutive.st.state == PIANO_CPS_IDLE);
+      // it carried current: the next one 30 s after that (ChargePumpRoute.h)
+      CHECK(consecutive.st.route.delivered && consecutive.st.route.next_ms > consecutive.in.now_ms);
+      consecutive.tick(unsigned(consecutive.st.route.next_ms - consecutive.in.now_ms) - 1);
+      CHECK(consecutive.st.state == PIANO_CPS_IDLE && consecutive.st.gate == PIANO_CPS_GATE_RETRY);
       consecutive.in.now_ms++;
       consecutive.in.vbus_mv = 5000;
     }
@@ -396,9 +397,10 @@ void retryAndGuards()
     CHECK(total.st.chip_errors == 0);
     total.drv.faults = PIANO_CP_FAULT_BUS;
     total.tick(100);
-    total.guardedStop(i == 11);
-    CHECK(total.st.total_errors == i && total.st.chip_errors == 0);
-    total.in.now_ms += 5000;
+    total.guardedStop(false);   // each session carried current: no quota, and no source errors kept
+    CHECK(total.st.total_errors == 0 && total.st.chip_errors == 0 && total.st.exits[PIANO_CPS_EXIT_I2C] == i);
+    CHECK(total.st.route.next_ms > total.in.now_ms);
+    total.in.now_ms = total.st.route.next_ms;
     total.in.vbus_mv = 5000;
   }
 
@@ -425,9 +427,9 @@ void retryAndGuards()
   brownout.running();
   brownout.in.attached = 0; // low VBUS, with a physical sink still present
   brownout.tick(100);
-  CHECK(brownout.plan.exit_reason == PIANO_CPS_EXIT_DETACH);
+  CHECK(brownout.plan.exit_reason == PIANO_CPS_EXIT_SOURCE_LOST);
   brownout.guardedStop(false);
-  CHECK(brownout.plan.handback_word && brownout.st.total_errors == 1);
+  CHECK(brownout.plan.handback_word && brownout.st.route.fell_back && brownout.st.route.delivered);
 
   Pump stuck;
   stuck.running();

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // UniXNU-piano: the SC8541 charge-pump session (ChargePumpSession.h). Pure C: no I/O, no allocation, no clock but sys->now_ms.
 #include "ChargePumpSession.h"
+#include "gpl-2.0-only/PumpWalk.h"
 
 static void zero(void *p, unsigned n) {uint8_t *b = (uint8_t *)p; while (n--) *b++ = 0;}
 static uint32_t umin(uint32_t a, uint32_t b) {return a < b ? a : b;}
@@ -10,7 +11,7 @@ static int32_t dc_floor(int32_t dc) {return dc >= 0 ? dc / 10 : -((-dc + 9) / 10
 static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10);}
 
 #define BUCK_HOLD_MS 20000u        /* the buck's barrier taken within this, else the session gives up (no fault) */
-#define START_TIMEOUT_MS 3000u     /* the start voltage: contract and bus within this of the request */
+#define START_TIMEOUT_MS 3000u     /* the start voltage: acknowledged and measured within this of the request */
 #define START_TRIES 2u
 #define ENABLE_TIMEOUT_MS 1000u    /* CHG_EN reads set within this of START (the CHG_EN latency) */
 #define SOURCE_HEADROOM_MA 200u
@@ -32,13 +33,13 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define REG_IBUS_PER_STEP_MA 140   /* ~140 mA per 20 mV */
 #define VBUS_STAGE_MARGIN_MV 1200  /* the pump's bus at most 2 x VBAT + 1200 at the stage */
 #define VBUS_REQ_MARGIN_MV 2000    /* the request at most 2 x VBAT + 2000; the pump's bus above that: a fault */
-#define START_BUS_BELOW_MV 500     /* the bus at the start: within -500 / +300 mV of the request (the cable drop) */
-#define START_BUS_ABOVE_MV 300
+#define START_BUS_BELOW_MV 200     /* the bus at the start: this much under the request at most (donor kPpsEntryWindowMv; lower
+                                    * than that and the ten opening steps do not reach the pump), */
+#define START_BUS_ABOVE_MV 300     /* or this much over */
 #define VOLT_PENDING_MS 2000u      /* a voltage request not answered within this counts as an error */
 #define STOP_STUCK_MS 2000u        /* CHG_EN still set this long after STOP: stuck (the driver's guard stops again) */
 #define STOP_RESEND_MS 500u
 #define PIANO_CPS_INPUT_LOST_MV 4000   /* the pump's VBUS below this: no source (a detach seen on the pump's own ADC) */
-#define RETRY_MS 5000u             /* OWNER-0450: the next start after an exit that does not end the pump for the attach */
 #define CV_ENTER_MV 40             /* CV from this far below the session's voltage limit */
 #define CV_HOLD_MV 13
 #define CELL_SOFT_MARGIN_MA 2000   /* one pack above half the target plus this, two polls in a row: cell OCP */
@@ -101,9 +102,7 @@ static uint8_t *guard_strikes(PianoCpState *s, int reason)
 {
     switch (reason) {
     case PIANO_CPS_EXIT_CONN: return &s->connector_stops;
-    case PIANO_CPS_EXIT_TBAT: return &s->battery_temp_stops;
     case PIANO_CPS_EXIT_IBAT_HIGH: return &s->battery_current_stops;
-    case PIANO_CPS_EXIT_SAFETY: return &s->safety_stops;
     default: return 0;
     }
 }
@@ -112,6 +111,7 @@ static int restart_margin(const PianoCpSys *y, const PianoCpState *s)
 {
     if ((s->connector_stops || s->safety_stops) && y->t_conn_dc >= 450) return 0;
     if ((s->battery_temp_stops || s->safety_stops) && (y->t_cool_dc < 100 || y->t_warm_dc >= 10 * (PIANO_CPS_TBAT_MAX - 2))) return 0;
+    if (s->battery_temp_stops && y->t_warm_dc >= PUMP_ROUTE_COOLED_DC) return 0;
     if ((s->battery_current_stops || s->safety_stops) &&
         y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA - IBAT_HEADROOM_MA) return 0;
     return 1;
@@ -129,12 +129,14 @@ const char *piano_cp_state_name(int state) {return state >= 0 && state < PIANO_C
 
 static const char *const kExits[PIANO_CPS_EXIT_REASONS] = {
     "none", "detach", "sleep", "health", "gauge", "tbat", "connector", "taper", "contract", "buck", "loan",
-    "pump-fault", "tdie", "cell-ocp", "bus-high", "watchdog", "open-fail", "enable-fail", "start-fail", "errors", "stuck", "lost", "safety", "i2c", "auth-lost", "ibat-high", "stall"};
+    "pump-fault", "tdie", "cell-ocp", "bus-high", "watchdog", "open-fail", "enable-fail", "start-fail", "errors", "stuck", "lost", "safety", "i2c", "auth-lost", "ibat-high", "stall",
+    "source-lost", "entry-exhausted", "cell-low"};
 const char *piano_cp_exit_name(int reason) {return reason >= 0 && reason < PIANO_CPS_EXIT_REASONS ? kExits[reason] : "?";}
 
 static const char *const kGates[PIANO_CPS_GATES] = {
     "open", "running", "latched", "retry", "pump", "detached", "settle", "loan", "health", "safety", "auth", "source", "pending",
-    "gauges", "soc", "cell-volts", "battery-temp", "connector", "die-temp", "cell-current", "target"};
+    "gauges", "soc", "cell-volts", "battery-temp", "connector", "die-temp", "cell-current", "target",
+    "tail", "exhausted"};
 const char *piano_cp_gate_name(int gate) {return gate >= 0 && gate < PIANO_CPS_GATES ? kGates[gate] : "?";}
 
 static int in_session(int state) {return state >= PIANO_CPS_BUCK_HOLD && state <= PIANO_CPS_CV;}
@@ -295,14 +297,27 @@ static int ask_pps(Ctx *x, uint32_t mv, uint32_t renew_ma)
     return 1;
 }
 
-static int pps_response(const Ctx *x, int32_t below)
+/* The word in force is the one asked, acknowledged, and the bus was read after that. */
+static int pps_measured(const Ctx *x)
 {
     const PianoCpSys *y = x->sys;
     const PianoCpState *s = x->s;
-    if (!s->req_word || y->volt_pending || y->pps_taken_word != s->req_word || !y->bus_valid) return 0;
-    if (!y->mca_ready || y->mca_blocked || !y->pps_ack_ms || y->pps_ack_ms < s->pps_sent_ms ||
-        y->pps_bus_ms < y->pps_ack_ms) return 0;
-    return y->vbus_mv >= (int32_t)s->req_mv - below && y->vbus_mv <= (int32_t)s->req_mv + START_BUS_ABOVE_MV;
+    return s->req_word && !y->volt_pending && y->pps_taken_word == s->req_word && y->bus_valid && y->mca_ready && !y->mca_blocked &&
+           y->pps_ack_ms && y->pps_ack_ms >= s->pps_sent_ms && y->pps_bus_ms >= y->pps_ack_ms;
+}
+
+static int pps_response(const Ctx *x, int32_t below)
+{
+    const PianoCpSys *y = x->sys;
+    return pps_measured(x) && y->vbus_mv >= (int32_t)x->s->req_mv - below &&
+           y->vbus_mv <= (int32_t)x->s->req_mv + START_BUS_ABOVE_MV;
+}
+
+/* The bus is where the pump may be enabled, whatever had to be asked for it. */
+static int entry_ready(const Ctx *x)
+{
+    const int32_t start = (int32_t)piano_cp_start_mv(x->sys->vbat_max_mv), vbus = x->sys->vbus_mv;
+    return start && pps_measured(x) && vbus >= start - START_BUS_BELOW_MV && vbus <= start + START_BUS_ABOVE_MV;
 }
 
 /* charge/mipps2 ladder: a PPS step up only once the previous one is confirmed: the word acknowledged by the firmware, nothing in
@@ -336,6 +351,9 @@ static void finish(Ctx *x)
 {
     PianoCpState *s = x->s;
     PianoCpPlan *p = x->p;
+    /* The pump sees the bus fall first. By now the connector has spoken: no plug, no fault of the source. */
+    if (s->exit_reason == PIANO_CPS_EXIT_SOURCE_LOST && !x->sys->attached && !x->sys->physical_sink)
+        s->exit_reason = PIANO_CPS_EXIT_DETACH;
     const uint8_t why = s->exit_reason;
     /* the request the session left in force goes back to the buck's barrier */
     const int raised = s->active_src == PIANO_CPS_SRC_PPS && (s->req_word != 0 || x->sys->pps_taken_word != 0);
@@ -351,21 +369,25 @@ static void finish(Ctx *x)
      * opening reads from running reads and from missing pack telemetry. */
     const int replugged = s->active_attach != x->sys->attach_seq;
     const int clean = why == PIANO_CPS_EXIT_SLEEP || why == PIANO_CPS_EXIT_HEALTH || why == PIANO_CPS_EXIT_LOAN ||
-                      why == PIANO_CPS_EXIT_TAPER || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
+                      s->full || (why == PIANO_CPS_EXIT_DETACH && !same_source) || replugged;
     uint8_t *strikes = guard_strikes(s, why);
     const int chip = s->read_failure == 2 || why == PIANO_CPS_EXIT_OPEN_FAIL || why == PIANO_CPS_EXIT_STALL ||
                      why == PIANO_CPS_EXIT_WATCHDOG || (why == PIANO_CPS_EXIT_PUMP_FAULT && !s->exit_faults);
     const int total = chip || s->read_failure || why == PIANO_CPS_EXIT_ENABLE_FAIL || why == PIANO_CPS_EXIT_BUCK ||
-                      (why == PIANO_CPS_EXIT_START_FAIL && !s->errors) || (why == PIANO_CPS_EXIT_DETACH && same_source);
+                      (why == PIANO_CPS_EXIT_START_FAIL && !s->errors) || why == PIANO_CPS_EXIT_SOURCE_LOST ||
+                      (why == PIANO_CPS_EXIT_DETACH && same_source);
     if (!clean && total && s->total_errors < PIANO_CPS_ERRORS_MAX) ++s->total_errors;
     if (!clean && chip && s->chip_errors < PIANO_CPS_I2C_ERRORS_MAX) ++s->chip_errors;
+    /* A session that carried current leaves no source errors behind; the chip's own count stays for the attach. */
+    if (s->delivered || why == PIANO_CPS_EXIT_ERRORS) s->total_errors = s->chip_errors;
+    if (same_source && why == PIANO_CPS_EXIT_TBAT) s->battery_temp_stops = 1;
+    if (same_source && why == PIANO_CPS_EXIT_SAFETY) s->safety_stops = 1;
     int guard_latched = 0;
     if (same_source && strikes) {
         if (*strikes < GUARD_STOP_LIMIT) ++*strikes;
         guard_latched = *strikes >= GUARD_STOP_LIMIT;
     }
-    const int terminal = !replugged && (guard_latched || s->total_errors >= PIANO_CPS_ERRORS_MAX || s->chip_errors >= PIANO_CPS_I2C_ERRORS_MAX ||
-        why == PIANO_CPS_EXIT_ERRORS || why == PIANO_CPS_EXIT_TAPER ||
+    const int terminal = !replugged && (guard_latched || s->chip_errors >= PIANO_CPS_I2C_ERRORS_MAX ||
         why == PIANO_CPS_EXIT_AUTH_LOST || why == PIANO_CPS_EXIT_CELL_OCP ||
         why == PIANO_CPS_EXIT_LOST || why == PIANO_CPS_EXIT_STUCK ||
         ((why == PIANO_CPS_EXIT_PUMP_FAULT || why == PIANO_CPS_EXIT_BUS_HIGH) && s->exit_faults));   /* a protection flag, or 11 V */
@@ -380,7 +402,11 @@ static void finish(Ctx *x)
         p->events |= PIANO_CPS_EV_LATCHED;
     } else {
         set_state(x, PIANO_CPS_IDLE);
-        s->retry_ms = x->now + (clean ? 0 : RETRY_MS);
+        if (s->full && !replugged) pump_route_full(&s->route, x->sys->soc_pct);
+        else if (!clean) {
+            if (why == PIANO_CPS_EXIT_ENTRY_EXHAUSTED) s->route.exhausted = 1;
+            pump_route_failed(&s->route, x->now);
+        }
     }
 }
 
@@ -395,6 +421,9 @@ static void begin_exit(Ctx *x, uint8_t reason, uint32_t faults)
     s->read_failure = !read_failed ? 0 : s->state >= PIANO_CPS_CC ? 2 : 1;
     s->exit_reason = reason;
     s->exit_faults = faults;
+    s->fail_vbus_mv = adc_has(x->drv, PIANO_CP_ADC_VBUS) ? x->drv->adc.vbus_mv : x->sys->vbus_mv;
+    s->fail_ibus_ma = adc_has(x->drv, PIANO_CP_ADC_IBUS) ? x->drv->adc.ibus_ma : 0;
+    s->fail_set_mv = s->req_mv;
     x->p->events |= PIANO_CPS_EV_EXIT;
     const int source_requested = s->req_word || s->req_mv;
     if (s->start_sent || x->drv->switching || source_requested) {
@@ -414,7 +443,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     const struct piano_cp_in *d = x->drv;
     const PianoCpState *s = x->s;
     *faults = 0;
-    if (!y->attached) return PIANO_CPS_EXIT_DETACH;
+    if (!y->attached) return y->physical_sink ? PIANO_CPS_EXIT_SOURCE_LOST : PIANO_CPS_EXIT_DETACH;
     if (s->active_attach != y->attach_seq || s->active_service != y->service_generation)
         return PIANO_CPS_EXIT_DETACH;
     if (y->sleep_pending || !y->awake) return PIANO_CPS_EXIT_SLEEP;
@@ -449,7 +478,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     }
     if (!d->present) return PIANO_CPS_EXIT_LOST;
     if (y->health_hold) return PIANO_CPS_EXIT_HEALTH;
-    if (y->done) return PIANO_CPS_EXIT_TAPER;
+    if (y->done) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
     if (thermal_limit(y, s) <= 1500u) return PIANO_CPS_EXIT_SAFETY;
     if (y->safety_stop) return PIANO_CPS_EXIT_SAFETY;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_EXIT_GAUGE;
@@ -462,8 +491,8 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         PianoChargeCpInput ci = {0};
         profile_input(y, s, &ci);
         piano_charge_cp_select_profile(&ci, &x->s->curve);
-        if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv > cell_fv_mv(s))
-            return PIANO_CPS_EXIT_TAPER;
+        if (y->vbat_max_mv > cell_fv_mv(s)) {x->s->full = 1; return PIANO_CPS_EXIT_TAPER;}
+        if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV) return PIANO_CPS_EXIT_CELL_LOW;
     }
     /* sim (fork B): the gauges' sign checked against the pump: the pump pushing >= 2 A into the cells while they read as a
      * discharge of more than half of it means the pack currents cannot be trusted (an inverted sign hides the per-pack share) */
@@ -474,7 +503,7 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (s->state >= PIANO_CPS_OPENING) {
         if (!adc_has(d, PIANO_CP_ADC_TDIE) || !adc_has(d, PIANO_CP_ADC_IBUS) || !adc_has(d, PIANO_CP_ADC_VBUS))
             return PIANO_CPS_EXIT_GAUGE;   /* the pump's own readings are what the loop runs on */
-        if (d->adc.vbus_mv < PIANO_CPS_INPUT_LOST_MV) return PIANO_CPS_EXIT_DETACH;   /* the input gone (this pass's reading) */
+        if (d->adc.vbus_mv < PIANO_CPS_INPUT_LOST_MV) return PIANO_CPS_EXIT_SOURCE_LOST;   /* the input gone (this pass's reading) */
         if (!d->switching) {*faults = d->faults; return PIANO_CPS_EXIT_PUMP_FAULT;}   /* the pump stopped by itself */
     }
     if (d->switching && adc_has(d, PIANO_CP_ADC_VBUS) && y->vbat_max_mv > 0 &&
@@ -493,23 +522,12 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     return PIANO_CPS_EXIT_NONE;
 }
 
-/* the start gates (IDLE -> BUCK_HOLD): the first that does not hold, or PIANO_CPS_GATE_OPEN */
-static uint8_t start_gate(Ctx *x)
+/* the battery's and the board's side of a start */
+static uint8_t cell_gate(const Ctx *x)
 {
     const PianoCpSys *y = x->sys;
     const struct piano_cp_in *d = x->drv;
-    PianoCpState *s = x->s;
-    if (x->now < s->retry_ms) return PIANO_CPS_GATE_RETRY;
-    if (!d->present || d->lost || d->switching || d->faults || !d->ctrl2_valid) return PIANO_CPS_GATE_PUMP;
-    if (!y->attached) return PIANO_CPS_GATE_DETACHED;
-    if (!y->awake || y->sleep_pending || x->now < s->awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS) return PIANO_CPS_GATE_SETTLE;
-    if (y->source_loan) return PIANO_CPS_GATE_LOAN;   /* G3: no pump start while a source loan is admitted or live */
-    /* the adapter: MiPPS finished at 5 V, and its PPS object read back in this attachment */
-    if (!auth_finished(y, d)) return PIANO_CPS_GATE_AUTH;
-    if (y->health_hold || y->done) return PIANO_CPS_GATE_HEALTH;
-    if (y->safety_stop) return PIANO_CPS_GATE_SAFETY;
-    if (y->mipps_cleanup_pending || y->volt_pending) return PIANO_CPS_GATE_PENDING;
-    if (y->src_kind != PIANO_CPS_SRC_PPS || !y->mca_entry || !y->mca_ready || y->mca_blocked) return PIANO_CPS_GATE_SOURCE;
+    const PianoCpState *s = x->s;
     if (!y->gauges_valid || !y->cells_valid) return PIANO_CPS_GATE_GAUGES;
     const unsigned entry = y->soc_entry_max ? umin(y->soc_entry_max, PIANO_CPS_SOC_ENTRY) : PIANO_CPS_SOC_ENTRY;
     if (y->soc_pct < 0 || (unsigned)y->soc_pct >= entry) return PIANO_CPS_GATE_SOC;
@@ -520,12 +538,61 @@ static uint8_t start_gate(Ctx *x)
     if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return PIANO_CPS_GATE_DIE_TEMP;
     if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA ||
         y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_IBAT_MAX_MA) return PIANO_CPS_GATE_CELL_CURRENT;
-    if (!restart_margin(y, s)) return PIANO_CPS_GATE_RETRY;
+    return restart_margin(y, s) ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_RETRY;
+}
+
+/* the start gates (IDLE -> BUCK_HOLD): the first that does not hold, or PIANO_CPS_GATE_OPEN. The attachment's own history
+ * (ChargePumpRoute.h) comes before them, in start_gate. */
+static uint8_t input_gate(Ctx *x)
+{
+    const PianoCpSys *y = x->sys;
+    const struct piano_cp_in *d = x->drv;
+    PianoCpState *s = x->s;
+    if (!d->present || d->lost || d->switching || d->faults || !d->ctrl2_valid) return PIANO_CPS_GATE_PUMP;
+    if (!y->attached) return PIANO_CPS_GATE_DETACHED;
+    if (!y->awake || y->sleep_pending || x->now < s->awake_since_ms + PIANO_CPS_WAKE_SETTLE_MS) return PIANO_CPS_GATE_SETTLE;
+    if (y->source_loan) return PIANO_CPS_GATE_LOAN;   /* G3: no pump start while a source loan is admitted or live */
+    /* the adapter: MiPPS finished at 5 V, and its PPS object read back in this attachment */
+    if (!auth_finished(y, d)) return PIANO_CPS_GATE_AUTH;
+    if (y->health_hold || y->done) return PIANO_CPS_GATE_HEALTH;
+    if (y->safety_stop) return PIANO_CPS_GATE_SAFETY;
+    if (y->mipps_cleanup_pending || y->volt_pending) return PIANO_CPS_GATE_PENDING;
+    if (y->src_kind != PIANO_CPS_SRC_PPS || !y->mca_entry || !y->mca_ready || y->mca_blocked) return PIANO_CPS_GATE_SOURCE;
+    const uint8_t cell = cell_gate(x);
+    if (cell) return cell;
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
     if (!start || source_ibus_budget(y, d, start) < 500u + SOURCE_HEADROOM_MA + 2u * OPEN_IBUS_MA || y->apdo_min_mv > start || y->apdo_max_mv < start) return PIANO_CPS_GATE_SOURCE;
     const uint32_t target = piano_cp_ibat_target(y, d, s, 0, start);   /* selects the profile, and with it the cells' float */
     if (y->vbat_max_mv > cell_fv_mv(s)) return PIANO_CPS_GATE_CELL_VOLTS;
     return target > 1500u ? PIANO_CPS_GATE_OPEN : PIANO_CPS_GATE_TARGET;
+}
+
+static uint8_t start_gate(Ctx *x)
+{
+    const PianoPumpRoute *r = &x->s->route;
+    if (r->tail) return PIANO_CPS_GATE_TAIL;
+    if (pump_route_spent(r)) return PIANO_CPS_GATE_EXHAUSTED;
+    if (pump_route_waits(r)) return PIANO_CPS_GATE_RETRY;
+    return input_gate(x);
+}
+
+/* The history of this attachment, once per idle call: a recharge, another APDO, and the slot of the next try. */
+static void route_service(Ctx *x)
+{
+    const PianoCpSys *y = x->sys;
+    PianoPumpRoute *r = &x->s->route;
+    if (y->gauges_valid && y->cells_valid) pump_route_charge(r, y->soc_pct);
+    if (y->mca_ready) {
+        const uint32_t source[3] = {y->apdo_min_mv, y->apdo_max_mv, y->apdo_ma};
+        pump_route_source(r, source);
+    }
+    if (!r->fell_back) return;
+    PianoCpState copy = *x->s;
+    Ctx probe = {y, x->drv, &copy, x->p, x->now};
+    const uint8_t gate = input_gate(&probe);
+    const int down = gate == PIANO_CPS_GATE_SOURCE && y->raised_list && y->pps_offered && !y->mca_blocked &&
+                     cell_gate(&probe) == PIANO_CPS_GATE_OPEN;
+    pump_route_service(r, x->now, y->raised, gate == PIANO_CPS_GATE_OPEN || down);
 }
 
 /* the bus OCP for the bus target: max(target, live ibus) + 1000, within [1000, 7000], reprogrammed on a step's move.
@@ -634,6 +701,7 @@ static int regulate(Ctx *x, int cv)
     if (!at_cv || ibat < 0 || ibat >= threshold) s->taper_polls = 0;
     else ++s->taper_polls;
     if (target <= 1500 || s->taper_polls >= PIANO_CPS_TAPER_POLLS) {
+        s->full = s->taper_polls >= PIANO_CPS_TAPER_POLLS;
         begin_exit(x, PIANO_CPS_EXIT_TAPER, 0);
         return 0;
     }
@@ -745,7 +813,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         s->attach_seq = sys->attach_seq;
         s->total_errors = s->chip_errors = 0;
         s->connector_stops = s->battery_temp_stops = s->battery_current_stops = s->safety_stops = 0;
-        s->retry_ms = 0;
+        zero(&s->route, sizeof s->route);
         if (was_latched && !drv->lost) {set_state(&x, PIANO_CPS_IDLE); p->events |= PIANO_CPS_EV_UNLATCHED;}
     }
     if (sys->awake && !sys->sleep_pending) {
@@ -765,6 +833,11 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         }
         if (confirmed) s->pps_confirmed_ms = sys->pps_ack_ms;
     }
+    if (s->state >= PIANO_CPS_OPENING && s->state <= PIANO_CPS_CV && drv->switching && adc_has(drv, PIANO_CP_ADC_IBUS) &&
+        drv->adc.ibus_ma >= PUMP_ROUTE_DELIVER_MA) {
+        s->delivered = 1;
+        pump_route_delivered(&s->route, now);
+    }
     uint32_t faults = 0;
     if (in_session(s->state)) {
         const uint8_t why = stop_reason(&x, &faults);
@@ -782,8 +855,14 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             break;
         }
         if (drv->lost) {set_state(&x, PIANO_CPS_LATCHED); p->events |= PIANO_CPS_EV_LATCHED; break;}
+        route_service(&x);
         s->gate = start_gate(&x);
         if (s->gate == PIANO_CPS_GATE_OPEN) {
+            const uint32_t source[3] = {sys->apdo_min_mv, sys->apdo_max_mv, sys->apdo_ma};
+            pump_route_open(&s->route, source);
+            s->battery_temp_stops = s->safety_stops = 0;
+            s->rose = s->reenable = s->full = s->delivered = 0;
+            s->walk_ms = 0;
             set_state(&x, PIANO_CPS_BUCK_HOLD);
             s->errors = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0; s->start_sent = 0;
             s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->exit_reason = 0; s->exit_faults = 0;
@@ -822,9 +901,26 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
                 begin_exit(&x, PIANO_CPS_EXIT_START_FAIL, 0);
             break;
         }
-        if (pps_response(&x, START_BUS_BELOW_MV)) {
+        if (entry_ready(&x)) {
             s->pps_confirmed_ms = sys->pps_ack_ms;
+            s->tries = 0;
             set_state(&x, PIANO_CPS_ENABLING);
+            break;
+        }
+        /* Acknowledged and measured outside the window: walk the request until the bus is in it. It fails on its count, held at
+         * the ceiling, not on a clock. */
+        if (pps_measured(&x)) {
+            const uint64_t since = s->walk_ms > sys->pps_ack_ms ? s->walk_ms : sys->pps_ack_ms;
+            if (sys->pps_bus_ms < since + PUMP_WALK_POLL_MS) break;
+            s->walk_ms = sys->pps_bus_ms;
+            s->request_ms = now;
+            if (sys->vbus_mv > PUMP_WALK_ROSE_MV) s->rose = 1;
+            const int32_t top = (int32_t)(ceiling_mv(&x) / 20u * 20u);
+            int32_t mv = pump_walk((int32_t)s->req_mv, sys->vbus_mv, (int32_t)piano_cp_start_mv(sys->vbat_max_mv));
+            int spent = mv < (int32_t)umax(PIANO_CPS_REQ_MIN_MV, sys->apdo_min_mv);
+            if (mv > top) {mv = top; spent = ++s->tries > PUMP_WALK_RETRIES;}
+            if (spent) begin_exit(&x, s->rose ? PIANO_CPS_EXIT_ENTRY_EXHAUSTED : PIANO_CPS_EXIT_START_FAIL, 0);
+            else if (mv / 20 * 20 != (int32_t)s->req_mv && !ask_pps(&x, (uint32_t)mv, 0)) begin_exit(&x, PIANO_CPS_EXIT_CONTRACT, 0);
             break;
         }
         if (now >= s->request_ms + START_TIMEOUT_MS) {
@@ -835,8 +931,15 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
         }
         break;
     case PIANO_CPS_ENABLING:
+        if (s->reenable) {   /* the last enable did not take: proven off before the next */
+            if (drv->stop_proven && drv->ctrl2_valid && !drv->switching && now >= s->stop_ms + PIANO_CP_GUARD_MS) {
+                s->reenable = 0;
+                s->state_ms = now;
+            } else if (now >= s->stop_ms + STOP_STUCK_MS) begin_exit(&x, PIANO_CPS_EXIT_ENABLE_FAIL, drv->faults);
+            break;
+        }
         if (!s->start_sent) {
-            if (!pps_response(&x, START_BUS_BELOW_MV)) {
+            if (!entry_ready(&x)) {
                 if (now >= s->state_ms + START_TIMEOUT_MS) begin_exit(&x, PIANO_CPS_EXIT_CONTRACT, 0);
                 break;
             }
@@ -853,7 +956,12 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
             s->tries = 0;
             p->events |= PIANO_CPS_EV_ENABLED;
         } else if (now >= s->state_ms + ENABLE_TIMEOUT_MS) {
-            begin_exit(&x, PIANO_CPS_EXIT_ENABLE_FAIL, drv->faults);
+            if (++s->tries > PUMP_WALK_RETRIES) {begin_exit(&x, PIANO_CPS_EXIT_ENABLE_FAIL, drv->faults); break;}
+            p->out.action = PIANO_CP_ACT_STOP;
+            p->out.stop_reason = PIANO_CPS_EXIT_ENABLE_FAIL;
+            s->reenable = 1;
+            s->start_sent = 0;
+            s->stop_ms = now;
         }
         break;
     case PIANO_CPS_OPENING:
@@ -958,6 +1066,7 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
     p->exit_reason = s->exit_reason;
     p->exit_faults = s->exit_faults;
     p->latched = s->state == PIANO_CPS_LATCHED;
+    p->reserve = s->state == PIANO_CPS_IDLE && s->route.reserved;
     p->sleep_ready = (uint8_t)(!p->owns_volt && !p->handback && !(drv->present && drv->switching) &&
                                p->out.action != PIANO_CP_ACT_START);
 }
