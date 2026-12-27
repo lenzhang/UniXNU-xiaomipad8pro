@@ -16,6 +16,40 @@
 
 namespace pianowifi {
 
+// A periodic scan leaves an association's channel only once its port has been open this long: the handshake's and DHCP's frames
+// come first, on a rejoin as on the first join.
+constexpr uint32_t kBgScanAfterOpenMs = 10000;
+inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, uint64_t now)
+{
+  return linkUp && sta.step == kStaAssociated && sta.authorized && !sta.disconnect && now >= authorizedAt &&
+         now - authorizedAt >= kBgScanAfterOpenMs;
+}
+
+// The association's own signal, from the firmware's beacon measurement. The radio's thread owns the edge to a weak signal; only
+// the current reading crosses to other threads.
+struct BeaconSignal {
+  int32_t dbm = 0;     // 0: none measured for this association yet
+  bool weak = false;
+
+  int32_t read() const { return __atomic_load_n(&dbm, __ATOMIC_RELAXED); }
+  void reset()
+  {
+    __atomic_store_n(&dbm, 0, __ATOMIC_RELAXED);
+    weak = false;
+  }
+  // Returns true once when an open port's signal falls to the roam trigger. ath12k's invalid readings (core.h
+  // ATH12K_INVALID_RSSI_EMPTY -128 and ATH12K_INVALID_RSSI_FULL -1) are not taken.
+  bool update(int32_t sample, bool authorized)
+  {
+    if (sample <= -128 || sample >= -1) return false;
+    __atomic_store_n(&dbm, sample, __ATOMIC_RELAXED);
+    if (!authorized) return false;
+    const bool wasWeak = weak;
+    weak = sample <= kMacRoamTriggerDbm;
+    return weak && !wasWeak;
+  }
+};
+
 inline void scanNameWipe(WmiScanName &n)
 {
   volatile uint8_t *raw = reinterpret_cast<volatile uint8_t *>(&n);
