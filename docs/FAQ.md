@@ -1,39 +1,56 @@
-# Frequently asked questions
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos docs/FAQ.md at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-Clause-Patent.txt. -->
+# Piano 安装常见问题
 
-Status date: 2026-12-01. The short answers, then the long stories. The full open-problem list lives in
-[known-issues.md](known-issues.md); per-feature status is [STATUS.md](STATUS.md).
+[English](FAQ.en.md) · [安装与恢复](INSTALL.md) · [电脑端步骤](BUILD.md) · [早期桌面记录（英文）](#things-you-will-notice)
 
-## The basics
+## A 槽
 
-**What is this?**
-Native macOS 27.3 booting on the Xiaomi Pad 8 Pro ("piano", Snapdragon 8 Elite SM8750) — a full macOS desktop at
-EL1 on the tablet's own hardware: its display, touch screen, Wi-Fi, cameras, speakers, battery and charging. No
-virtual machine, no emulation; the tablet runs macOS the way a Mac does.
+**为什么跳过菜单直接进入 Android？** ABL 先选 Android 启动槽，之后 Piano 才能选择系统。组合选择器在 `boot_a`，从 B 启动会绕过它。即使 A 是活动槽，一次性请求、默认澎湃 OS、充电或恢复模式也可能进入 Android。先查[启动标记](boot-flag.md)和 [ABL 变量](INSTALL.md#进入引导程序-fastboot)，再判断是否损坏。
 
-**Which devices does this work on?**
-Only the one reference unit (a 16 GB/512 GB Xiaomi Pad 8 Pro) has an installed, verified system. **Installing on
-any other unit is not supported yet.** You can already build everything and do a zero-write RAM boot on your own
-unit (see [quick-start.md](quick-start.md)), but the write-to-disk step is pinned to the reference unit's
-geometry and is owner-assisted for now. A second unit (24 GB/1 TB) is prepared but its disk has never been
-written. Buying check: the tablet must be the SM8750 ("Snapdragon 8 Elite") model, not SM8950. A unit with 8 GB or
-12 GB of RAM has a RAM profile of its own (the "RAM SKUs" table in [INSTALL.md](INSTALL.md)): defined and covered
-by host tests, **not verified on a real unit**; the tooling refuses any size that is not 8, 12 or 16 GB.
+| 现象 | 原因与下一步 |
+| --- | --- |
+| 安装前为 B 槽 | A 槽启动文件可能属于其他 Android 版本，手动切槽不能让内核、厂商启动文件和 Android 系统匹配。请机主按匹配的小米恢复流程取得可启动且受支持的原厂 A 槽，启动一次再核查变量。没有对应流程就停止。 |
+| 安装后变为 B、`slot-unbootable:a: yes` 或加载错误 | 保留两槽和最后的收据。不要 OTA、切槽、擦除 `boot_a` 或反复尝试遭拒的 RAM 镜像。与维护者核查启动组合和 GPT。若无法启动 RAM 维护系统，停止写盘操作。 |
+| A 可启动但 `slot-successful:a: no` | ABL 可能扣减次数，记录 `slot-retry-count:a`。[abl-check](../tooling/persist/maint-session.py) 会提示缺少成功标记，日常更新要求成功。已验证的维护修复中，`slot-success-crc` 使用保存的 ABL 状态、已映射并备份的启动镜像及已验证的 GPT，为 LUN 4 的 `boot_a` 项设置第 54 位，重算主备校验并回读。回 ABL 复核。此步骤不能修复坏镜像或激活 A 槽。 |
 
-**Can I just download and install it?**
-This is a source-only developer preview. The release carries our sources, build recipes and (from CI) our own
-kernels and kext binaries — never Apple's files, never a system image. You build the system yourself from Apple's
-freely downloadable 27.3 IPSW on your own Mac. There is no installer today, and no one-click path.
+**黑屏怎么办？** [XNU 前的保护](../firmware/selector/bootguard_sdam.h)可在主项失败后选择有效回退项，随后停在 fastboot 或关机以中止循环。[已装 XNU 的保护](boot-guard.md)也可能在早期健康判断失败后重试。崩溃或看门狗复位可能直接回 ABL。两者都不能恢复个人数据。记下最后阶段，按[恢复](INSTALL.md#恢复)操作，不要假定等固定时间就能自愈。
 
-**Is my tablet's data safe?**
-The tooling never writes the firmware partitions, the other boot slot, or Android's data — those are hard rules
-checked by the tooling itself, with verified backups and read-back before and after every authorized write. But
-this is early software: keep full backups (the Ubuntu prerequisite step creates them) before anything touches the
-disk. See the safety block in [quick-start.md](quick-start.md).
+## 备份
 
-**Does Android survive?**
-Yes. Android stays installed and untouched, and it is your charging fallback: macOS does not charge the battery
-from a powered-off state the way Android does, so an intact Android side matters. Going back is documented in
-[USING.md](USING.md) §Recover and [persistent-boot.md](persistent-boot.md).
+| 异机保存的内容 | 用途和限制 |
+| --- | --- |
+| **各系统**个人文件及共享空间 | 解锁、缩小 Android、新建池和恢复出厂都可能丢文件。先从副本打开几个样本。 |
+| 不可覆盖的原始 GPT、分区镜像、清单、校验和及已知原厂启动集 | [backup-partitions.sh](../tooling/persist/backup-partitions.sh) 跳过 `userdata` 和整 LUN 节点。它生成的 `android-set` 来自 `boot_b`、`init_boot_b` 和 `vendor_boot_b`。核实来源和本机原厂系统的兼容性。另存原始 A 槽文件。已装选择器的备份不能充当原厂 Android。 |
+| 私有身份、AVB 密钥、校准、配置、新旧封装套件、种子、信任、部署和运行目录 | 在这台机器上重现或撤销特定版本。原件另存受保护副本，禁止公开。 |
+| 已验证且配套的 Data 和 ESP 备份 | 恢复存储会回到备份时刻，之后的文件要另存。单有 ESP 不能恢复 Data。 |
+
+### 时间机器能备份什么
+
+把**时间机器（Time Machine）**作为额外的 macOS 文件备份。Piano 尚未验证完整备份和恢复。可在可信局域网内尝试 Mac 或 NAS 提供的兼容 SMB 时间机器目标。保存一个不重要的文件，备份后修改，再恢复旧版并比对。另存独立副本。[参考版本](../README.md)的 USB 主机存储不适合作为唯一恢复途径。
+
+macOS 丢失后先恢复能启动的 Piano 系统及匹配的启动链，再尝试用迁移助理迁回账户、应用、设置和文件，或单独恢复文件。时间机器不能重建本系统、ESP、GPT、Android、Linux、固件或逐机签名材料。即使计划保留 Data 也要先备份。
+
+## 回 Android
+
+只启动一次时，可在已配置的[启动磁盘或菜单](switch-apple-ui.md)中选择澎湃 OS。选择器损坏时，[配套切换流程](persistent-boot.md#7-roll-back-least-invasive-first)在 ABL 使用 Ubuntu 发布包的 `tools/piano-switch.py` 替换 A 槽启动集。只用本机已验证匹配的原厂三件套，将当前 macOS 三件套保存为反向回退集。先确认设备、两个集合及机主授权。返回 Piano 要用配套启动集，核查槽位成功标记并冷启动。
+
+恢复出厂是另一项操作，需要原始完整备份和匹配的维护流程。仅恢复分区表不能撤销 Android 的格式化。如无法确定原厂启动集、原始布局或设备身份，保留现场并停止。修改过的机器不能重新上锁。
+
+## 键盘盖
+
+桌面复制用 **Command+C**，粘贴用 **Command+V**。打开并接好小米键盘盖，用键盘显示程序确认哪颗键会点亮 ⌘。标准 HID 映射中它是 GUI（常标 Win），Alt 对应 Option（⌥），Ctrl 对应 Control。先在文本编辑里复制一个词。不要按空格键旁的位置猜测键帽。
+
+如需交换 Command 和 Option，进入系统设置 → 键盘 → 键盘快捷键 → 修饰键。选中已接的键盘盖，记下原分配，更改这两项并测试。撤销时在同一键盘上恢复原设置。若列表中没有键盘盖，打开后重新接好，排查期间用[屏幕键盘](on-screen-keyboard.md)。避免更改所有键盘。
+
+[PianoKeyboard](../package/PianoKeyboard/PianoKeyboard.cpp) 通过触点提供 I2C 键盘（[HID 标识](../package/PianoKeyboard/HidDescriptors.h) `0x1af4:0x504b`，页 1，用途 6）。[Wn8030Piano.h](../package/PianoKeyboard/Wn8030Piano.h) 透传修饰位，可选右 Control 功能键行。此盖拆下后通过蓝牙工作的能力尚未验证。独立蓝牙键盘有自己的映射。固件阶段操作见[切换系统](INSTALL.md#切换系统)。
+
+---
+
+<!-- Original Piano FAQ excerpts below retain GPL-2.0-or-later. -->
+以下为 2026 年 12 月初的英文桌面与发布记录。安装、支持范围和恢复以[上面的流程](INSTALL.md)为准。
 
 ## Things you will notice
 

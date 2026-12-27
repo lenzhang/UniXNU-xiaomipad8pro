@@ -1,0 +1,48 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos docs/FAQ.en.md at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-Clause-Patent.txt. -->
+# Piano installation questions
+
+[简体中文](FAQ.md) · [Installation and recovery](INSTALL.en.md) · [Computer steps](BUILD.en.md) · [Earlier desktop notes](FAQ.md#things-you-will-notice)
+
+## Slot A
+
+**Why can Android start without the picker?** ABL chooses an Android boot slot before Piano can offer a system. The combined selector lives in `boot_a`. A boot from B skips it. With A active, a one-time request, persistent HyperOS default, charging or recovery can also select Android. Check [the boot flag](boot-flag.md) and [ABL variables](INSTALL.en.md#enter-bootloader-fastboot) before inferring damage.
+
+| Observation | What it means and what to do |
+| --- | --- |
+| B before installation | The A boot set may belong to another Android version. A manual slot flip cannot make the kernel, vendor boot and Android system match. Have the owner establish a supported, bootable stock A through the matching Xiaomi recovery procedure, boot it and recheck the variables. Without that procedure, stop. |
+| B after installation, `slot-unbootable:a: yes` or a load error | Preserve both slots and the last receipts. Do not take an OTA, switch slots, erase `boot_a` or keep trying a rejected RAM image. Check the exact boot set and GPT with the maintainer. If RAM maintenance cannot start, stop before any write. |
+| Bootable A but `slot-successful:a: no` | ABL may consume attempts. Record `slot-retry-count:a`. [abl-check](../tooling/persist/maint-session.py) reports the missing mark. The daily updater requires success. For a qualified maintenance repair, `slot-success-crc` uses the saved ABL state, mapped and backed-up boot image and verified GPT. It sets bit 54 of the LUN 4 `boot_a` entry and recomputes checksums in both copies with readback. Recheck in ABL. It cannot fix a bad image or activate A. |
+
+**What if the screen goes dark?** The [pre-XNU guard](../firmware/selector/bootguard_sdam.h) can select a valid rollback entry after a failed primary, then stop the loop in fastboot or power off. The [installed XNU guard](boot-guard.md) can also retry an early failed health decision. A panic or watchdog bite may go directly to ABL. Neither mechanism restores personal data. Keep the last observed stage and use [recovery](INSTALL.en.md#recover) instead of assuming a fixed wait or automatic recovery.
+
+## Backups
+
+| Keep off the tablet | What it can recover |
+| --- | --- |
+| Personal files from **each** OS, including shared storage | Unlocking, shrinking Android, fresh pool creation and a factory restore can all lose files. Open sample files from the copy before proceeding. |
+| Immutable original GPTs, partition images, manifest, checksums and known stock boot set | [backup-partitions.sh](../tooling/persist/backup-partitions.sh) skips `userdata` and whole-LUN nodes. When present its `android-set` is copied from `boot_b`, `init_boot_b` and `vendor_boot_b`. Check provenance and compatibility with the stock system on this unit. Preserve the original slot A files separately. An installed selector backup cannot stand in for stock Android. |
+| Private identity, AVB key, calibration, profile, old and new sealed kits, seed, trust, deployment and run folders | Reproduce or undo a specific release on this unit. Keep separate protected copies of the originals. Never publish these materials. |
+| Verified matched Data and ESP backups | A store restore rewinds everything to the backup point. Keep later files separately. An ESP backup alone cannot recover Data. |
+
+### Can I use Time Machine?
+
+Treat **Time Machine** as an additional macOS file backup. A full Piano backup and restore is unqualified. Try a compatible Mac or NAS Time Machine destination over SMB on a trusted LAN. Save an expendable file, back it up, change it, restore the earlier copy and compare it. Keep an independent copy. USB host storage is not a dependable recovery path on the [reference build](../README.en.md).
+
+After losing macOS, first recover a working Piano system and matching boot chain. Then try Migration Assistant for accounts, applications, settings and files, or restore individual files. Time Machine does not rebuild this system, the ESP, GPT, Android, Linux, firmware or per-unit signing material. Back up even when an update intends to keep Data.
+
+## Android
+
+For one boot choose HyperOS in [Startup Disk or the picker](switch-apple-ui.md) where configured. For a damaged selector, the [companion switch procedure](persistent-boot.md#7-roll-back-least-invasive-first) uses the Ubuntu release's `tools/piano-switch.py` in ABL. It replaces the slot A boot set. Use only the unit's verified, matching stock triplet and save its current macOS triplet as the inverse rollback set. Verify the target, both sets and explicit consent first. Returning to Piano needs its matching set, slot-success check and a cold boot.
+
+Factory recovery is a separate operation using the original full backup and matching maintenance procedure. Restoring only the partition table will not undo Android's reformat. If the stock set, original geometry or device identity is uncertain, preserve the evidence and stop. Never relock a modified device.
+
+## Cover keys
+
+On the desktop use **Command+C** and **Command+V**. With the attached Xiaomi cover open, press the key that lights ⌘ in Keyboard Viewer. With standard HID mapping that is GUI (often the Win key), Alt is Option (⌥) and Ctrl is Control. Try copying a word in TextEdit first. Do not guess a printed key from the position beside the space bar.
+
+To swap Command and Option, open System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys. Select the attached cover, record the original assignments, change those two and test. To undo, restore the recorded assignments on that same keyboard. If it is absent, reseat the open cover and use the [on-screen keyboard](on-screen-keyboard.md) while checking it. Avoid changing every keyboard.
+
+[PianoKeyboard](../package/PianoKeyboard/PianoKeyboard.cpp) exposes an I2C keyboard over the contacts ([HID IDs](../package/PianoKeyboard/HidDescriptors.h) `0x1af4:0x504b`, page 1, usage 6). [Wn8030Piano.h](../package/PianoKeyboard/Wn8030Piano.h) passes modifier bits through, with an optional right-Control function row. Detached Bluetooth operation of this cover is unverified. A separately paired Bluetooth keyboard has its own mappings. For firmware controls see [Switch systems](INSTALL.en.md#switch-systems).

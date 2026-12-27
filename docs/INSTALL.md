@@ -1,232 +1,100 @@
-简体中文 | [English](INSTALL.en.md)
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+Origin: yzddmr6/onepluspad-2pro-macos docs/INSTALL.md at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Piano adaptation. See upstream/NOTICE-full-guide-1227.md and ../LICENSES/BSD-2-Clause-Patent.txt. -->
+# Piano 安装、升级与恢复
 
-# 安装、升级与恢复（v0.2.0-dp2 开发者预览）
+[English](INSTALL.en.md) · [给助手的操作流程](AGENT-INSTALL.md) · [电脑端步骤](BUILD.md) · [恢复](#恢复)
 
-本页说明拿到这个项目之后，从头到尾要做什么：准备什么、怎么构建、怎样安全地试运行、怎样回到 Android。每一步都指向实际执行
-它的脚本或文档。凡是项目外的人目前还做不到的步骤，本页直接写明**尚不可用**，不做推测。
+**小米平板 8 Pro，`piano`，SM8750，原生 macOS 27.3。** 解锁会清空平板，改分区可能丢失所有系统的数据。**解锁前**先把文件备份到另一台设备。写入中断时直接看[恢复](#恢复)，保留原运行目录。
 
-> [!CAUTION]
-> **这是实验性的开发者预览版，不是成品。** 驱动全部自行编写，会有 bug、功能缺失，平板上的数据有丢失的可能。
-> - 需要**解锁 Bootloader**，解锁会清空平板，并可能影响保修。
-> - **永远可用的逃生方式：** 任何状态下按住**电源键 + 音量减 15-20 秒**进入 ABL fastboot（ABL 从不被写入）。
-> - **绝不把另一台设备的文件**（内核集合、ADT、GPT 校验值、Data 种子、ESP、Android 启动组）复制到你的设备上
->   （[quick-start.md](quick-start.md) 中的 never-copy 表）。
+## 选择操作
 
-**一句话现状：** 本版只发布源码。仅凭公开仓库，你可以阅读和测试代码、获取并校验苹果的输入文件、检查本机分区布局；完整构建
-镜像还需要四项尚未公开的输入，所以零写入的 RAM 启动要在补齐它们之后才能做；写盘安装目前只支持开发者的两台参考设备。
+| 目的 | 从哪里开始 | 会改变什么 |
+| --- | --- | --- |
+| 在自己的设备上试机 | [准备](#准备)，然后[在 Mac 上准备 RAM 试启动](BUILD.md#ram-试启动) | 临时载荷使用易失 Data，不会把桌面装进磁盘。 |
+| 首次写盘 | 用已验证的逐机套件[现场安装](BUILD.md#首次安装) | 分区缩小 Android 空间，首次启动会重新格式化 `userdata`。新建存储和写入可选文件系统会破坏原内容。 |
+| 升级已装系统 | [升级](#升级) | 保留布局、身份和用户 Data。系统组件和受管用户态文件可能改变。 |
+| 修复或清空 macOS | [恢复](#恢复) | 先恢复配套的桌面和启动文件。重新初始化会丢失 macOS 账户和文件。当前源码没有通用的保留 Android 和 Linux 的重装命令。 |
+| 使用澎湃 OS 或 Ubuntu | [切换系统](#切换系统) | 选择启动目标保留布局。恢复出厂分区是另一项破坏性操作。 |
 
 ## 准备
 
-### 平板
-
-| 项目 | 要求 | 出处 |
-|---|---|---|
-| 型号 | 小米平板 8 Pro，25091RP04C，骁龙 8 至尊版（SM8750）；不是 SM8950 版本 | [SKILL §1.3](../skills/install-piano-macos/SKILL.zh-CN.md) |
-| 存储 | 512 GB（工具的默认布局）；1 TB 布局在工具中存在；256 GB 尚未覆盖 | SKILL「Known gaps」G10 |
-| 系统 | 原厂 HyperOS **OS3.0.303.0**，**A 槽**；更新的版本需先降级 | [quick-start.md](quick-start.md) §0 |
-| 内存 | 一个镜像服务所有容量（按需内存池）。16 GB 在参考设备上验证；8 / 12 / 24 GB 的内存规划只有推断的 fixture，**未在真机上验证** | 本文「RAM 容量（8 GB / 12 GB / 16 GB / 24 GB）」 |
-| Bootloader | 已通过小米官方流程解锁（需小米账号与等待期）；`fastboot getvar unlocked` 为 `yes` | SKILL §1.3 |
-| 电量与线材 | 电量高于 50 %；USB-C 数据线直连电脑，不经 Hub | SKILL §1.3 |
-
-### RAM 容量（8 GB / 12 GB / 16 GB / 24 GB）：一个镜像，按需内存池
-
-在统一内存线上（2026-12-08，`DESIGN-unified-memory.md`，IMPL-WP2 与 IMPL-WP8）不再有按 SKU 的镜像或启动输入：带
-`firmware/patches/darwinboot/0006` 的 DarwinBoot 每次启动探测这台设备自己的内存（FDT 的 `/memory`、`/reserved-memory`、
-`/ddr-regions`）并画出自己的窗口，内核按它管理的内存来定各项预算（k27 0137），驱动都是内核 VM 的客户。所以每台设备构建和
-安装的都是同一个通用 ADT（`out/adt/piano-k27.adt`：静态值是旧 FD 的回退线，加上内存规划的占位符）。
-
-各种容量现在是**证据**，不是运行时的来源：`tooling/adt/fixtures/*.json` 每个容量一份，内容是探测读到的输入和规划必须给出的
-结果，MemoryPlan 的主机测试从这些文件构建：
-
-| fixture | DDR 顶端 | 探测到的 MAIN | `/pram` | 旧 FD 用的静态线 | 证据 |
-|---|---|---|---|---|---|
-| `16g-measured` | `0xc00000000` | 14 GiB | `0xbffe00000` | 13308 MiB | pad1 运行中的设备树实测（2026-11-10） |
-| `24g-pad2-measured` | `0xe00000000` | 22 GiB | `0xdffe00000` | 无：旧 FD 用 16g 线启动 | **未在真机上验证**：pad1 的低位布局加 8 GiB 推断 |
-| `12g-inferred` | `0xb00000000` | 10 GiB | `0xaffe00000` | 9212 MiB | **未在真机上验证**：按磁盘上 SM8750 12 GB 机型的内存图推断 |
-| `8g-inferred` | `0xa00000000` | 6 GiB | `0x9ffe00000` | 5116 MiB | **未在真机上验证**：只按地址算术推断 |
-
-- **构建：** 原生镜像使用通用 ADT，由 DarwinBoot 在启动时探测 RAM。
-  `make-piano-adt.py --ram 8g|12g|16g` 只为夹具和旧 FD 生成一条静态线。
-- **设备的容量**由它自己的设备树决定（XBL 训练 DDR，ABL 据此写入 `/memory`），不看 `hw.memsize`，也不猜。Android 下无需 root：
-
-  ```sh
-  adb shell cat /sys/firmware/devicetree/base/memory/reg > memory-reg.bin
-  python3 tooling/adt/ram_profiles.py --dt-reg memory-reg.bin
-  ```
-
-  它打印容量；没有 fixture 描述的顶端会被拒绝（exit 2）并给出量到的顶端。这是一个写进运行日志的事实，不是构建的输入。
-- **安装器**不再按 SKU 设门，也没有 `--unverified-ram`。它仍然拒绝几何混搭的 ADT，并要求 ADT 的静态 `/pram` 落在这台设备的 DDR
-  区间内（旧 FD 会原样使用它）；每次确认启动后，它读取这次启动探测到的规划（`/chosen` 的 `dram-base`、`dram-size`、
-  `piano-memory-plan`），把探测到的 DRAM 顶端和这台设备自己的顶端一起写进运行日志。这是一行日志，不会中止安装。
-- **随固定配置一起退出的启动参数：** `piano-gpu-mem-cap-mib`、`piano-extra-ram*`、`piano-video-4k`、`piano-gpu-tier`（kext 不再读），
-  以及 `vm_compression_limit=1572864`（压缩池的 6 GiB 定值；k27 0146 在没有该参数时把池定在内核管理的内存本身，显式给出时仍然
-  生效）。`data-volatile-mib` / `data-volatile-reserve-mib` 仍由 NativeRamBlock 读取，保留。
-
-### 电脑与输入
-
-| 角色 | 要求 | 状态 |
-|---|---|---|
-| **构建主机** | Apple 芯片 Mac（M1 及以后），macOS 27.2.1 + **完整 Xcode 27.2**，Homebrew 位于 `/opt/homebrew`，Python 3.11+，约 90 GiB 可用空间；`bash tooling/repro/check-host.sh` 须为 `0 FAIL` | 可用（[SKILL §1.1-1.2](../skills/install-piano-macos/SKILL.zh-CN.md)） |
-| Intel Mac / Linux 构建主机 | — | **尚不可用。** x86_64 Linux 可以编译内核、kext 与内核集合（[linux-build](linux-build.md)），但还没有实际运行记录；GPU 组件与安装包仍须在 Mac 上完成 |
-| **苹果文件**（自己下载，本项目从不分发） | macOS 27.3（26C5035r）IPSW 成员与 AEA 密钥：`tooling/repro/fetch-ipsw.py`；Kernel Debug Kit 头文件与 `ld-classic`（KDK 需要 Apple 开发者账号） | IPSW 可用；KDK 一项见下文「尚不具备」 |
-| **Ubuntu 移植项目的发布**（外部） | [xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline) 的 v1.1.0 发布：维护用 RAM 镜像与启动 DTB（`tooling/repro/boot-dtb.py`），以及回到 Android 用的 `piano-switch.py` | 可用（外部项目） |
-| **安装主机**（连接平板） | 同一台 Mac：`fastboot`、前台终端（Terminal 中运行，后台进程会因「本地网络」权限丢失 USB 网络）；`~/.config/piano/env` 设置文件（[SKILL §1.4](../skills/install-piano-macos/SKILL.zh-CN.md)） | 可用；Linux 上只有 `fastboot boot`、`ssh` 和串口终端可用，仓库自带的控制台辅助脚本是为 macOS 写的 |
-
-### 会写入什么、绝不写入什么
-
-| 分区 / 区域 | 谁写 | 说明 |
-|---|---|---|
-| 分区布局、`linux_rootfs`、`linux_data` | 先由 Ubuntu 移植项目的安装器建立 | 它会先做全分区与 GPT 备份；Android 的 `userdata` 被缩小，Android 下次启动时会重新格式化它（设计如此） |
-| LUN 0 GPT（新增一个 ESP 分区，从 `linux_rootfs` 末尾切出）、ESP、`boot_a`、根镜像区域、Data 存储区域 | 本项目的 `tooling/persist/maint-session.py`，只在维护 RAM 镜像中用 `dd` 写，写前备份、写后全区回读校验 | 仅限参考设备，见「安装」第 5 步 |
-| `xbl`、`abl`、`tz`、`hyp`、`vbmeta`、`dtbo`、`persist`、modem/EFS/校准分区、**任何 `_b` 分区**、`userdata`、`super`、`metadata`、`vendor_boot_a`、`init_boot_a` | **绝不写入** | 也绝不使用 `fastboot flash`/`erase`/`set_active`/`oem` 或 `flash_all_lock`（[SKILL §5.1](../skills/install-piano-macos/SKILL.zh-CN.md)） |
-
-### 先装 Ubuntu 移植项目
-
-解锁、全分区备份、分区布局和本机专属文件，全部来自配套的 Ubuntu 移植项目
-[xiaomipad-8pro-mainline](https://github.com/yzddmr6/xiaomipad-8pro-mainline) 的 `docs/INSTALL.en.md`。请先完整走完它。
-以下文件请永久保存在平板之外：每个 LUN 的全分区 + GPT 备份；本机自己的 AVB 签名密钥 `boot-signing.pem` 与
-`boot-profile.json`；A 槽 Android 启动组（`boot`、`init_boot`、`vendor_boot`）。
-
-然后只读检查本机布局：`python3 -I tooling/repro/unit-profile.py --lun0 "$LUN0_GPT" --lun4 "$LUN4_GPT"`（SKILL §2.5）。
-
-### 本机数据（只来自你自己的设备）
-
-触摸校准、传感器包、扬声器保护参数、蓝牙/Wi-Fi 地址与原厂固件，全部从**你自己的**设备提取（Ubuntu 项目的工具），见
-SKILL §2.4。放在 `private/`（git 忽略），绝不贴到 issue。GPU、键盘、触摸 kext 的构建从 `PIANO_GPU_FW`、`PIANO_KEYBOARD_FW`、
-`PIANO_TOUCH_FW_DIR` 读取原厂固件，构建前请指向你自己的副本。**本项目不在仓库中分发任何厂商固件。**
+- 对照 [board.toml](../board.toml) 和 ABL 产品名核实机型。[参考配置](../README.md)为澎湃 OS OS3.0.303.0 上的 16 GB / 512 GB 和 24 GB / 1 TB。[检测器](../tooling/repro/detect-unit.py)也识别 OS4.0.5，能识别不代表已实机装通。保留匹配本机地区的固件和 Wi-Fi 数据。
+- 以本机 LUN 0 的 4 KiB 块数为准。[布局工具](../tooling/persist/layout_pad2.py)按 128、256、512 GB、1 TB 和 2 TB 分档，小容量布局省去 Linux 和共享区。见[容量选择](BUILD.md#布局)。引导器实测内存。[16 GB](../tooling/adt/fixtures/16g-measured.json) 和 [24 GB](../tooling/adt/fixtures/24g-pad2-measured.json) 有实测记录，[8 GB](../tooling/adt/fixtures/8g-inferred.json) 和 [12 GB](../tooling/adt/fixtures/12g-inferred.json) 为推算。
+- 先充好电，使用直连 USB-C 数据线、稳定供电和前台 Mac 终端。电脑控制期间保持连接。机主亲自办理小米解锁并私下输入凭据。准备[逐机资料](install-per-unit.md)、[备份](FAQ.md#备份)和 [Mac 输入](BUILD.md#主机)。即使不启动 Ubuntu，也需要配套 Ubuntu 项目的维护工具。
 
 ### 尚不具备（对新用户）
 
-- **四项构建输入尚未公开**（SKILL「Known gaps」G1-G4）：KDK 头文件与 `ld-classic`，以及四组原生 kext 头文件（后者目前既没有
-  公开下载也没有生成脚本）；基础信任包（`K273_BASE_TRUST`）；干净的 Data 种子（`K273_SEED`，开发者的种子含账户数据，永不分发）；
-  GPU 驱动输入（Mesa/Turnip、Metal 翻译层、绑定辅助程序、arm64e bridge，[tooling/metal/UPSTREAM](../tooling/metal/UPSTREAM)）。
-- **写盘安装：仅两台参考设备已实测，四种存储容量按规则计算**（G6-G8）。布局工具不再写死磁盘容量或某一台设备的原厂 GPT：容量等级是按设备自身
-  LUN 0 块数划分的区间，默认分区表（可启动的三系统布局）只由这个数字按等级推算。对以下平板，写入工具仍会**有意拒绝**：缺少设备配置文件、
-  原厂 GPT 与其自身记录的哈希不符、或 Android 前缀分区不是原厂布局；日常更新器仍绑定参考设备的 AVB 公钥与安装记录。
+这是源码预览。公开仓库缺少完整的新机打包流程，也不附带[构建说明](BUILD.md#主机)中的私有种子、信任材料、签名材料和本机硬件数据。只有参考机已验证写盘。其他设备公开流程到离线检查为止，输入齐全时可做 RAM 试启动。不能借用其他机器的套件继续。
 
-  | 存储等级 | Android `userdata` | ESP | macOS 池 | Linux | `shared_data` | 预留尾部 | 布局 |
-  |---|---|---|---|---|---|---|---|
-  | 128 GB（约 122 GiB） | 16 GiB | 2 GiB | 其余空间，约 88 GiB（80 GiB Data 种子） | — | — | 2 GiB | 仅 Android + macOS |
-  | 256 GB（约 245 GiB） | 32 GiB | 2 GiB | 128 GiB | 32 GiB | 约 34 GiB | 2 GiB | 三系统 |
-  | 512 GB（约 475 GiB） | 64 GiB | 2 GiB | 128 GiB | 128 GiB | 约 136 GiB | 2 GiB | 三系统 |
-  | 1 TB（约 984 GiB） | 128 GiB | 2 GiB | 512 GiB | 128 GiB | 约 197 GiB | 2 GiB | 三系统 |
+### 进入引导程序 fastboot
 
-  **未在真实的 128 / 256 / 512 GB 设备上验证。** 512 GB 与 1 TB 两行是规则对两台参考设备所报告块数给出的结果；从未读取过 128 GB 或 256 GB
-  设备，同一标称容量的其他 UFS 颗粒可能报告不同的块数（区间会吸收这种差异，尺寸随之按同一规则移动）。已安装的设备保留各自的分区表：
-  1 TB 参考设备在其配置文件中为 Windows 预留 199 GiB，512 GB 设备沿用原有布局、不重新分区。**128 GB 等级只有 Android + macOS**
-  （没有 Linux，没有共享卷）：macOS 需要至少 16 GiB 的 Data 池；放不下 Android 的 16 GiB `userdata`、2 GiB ESP、这样的池和 2 GiB
-  尾部的设备会被点名拒绝。
-- **没有 Linux 构建主机路径**（见上表）。
-- **没有「原厂 Android → 直接安装」的公开路径。** 工具中的三系统安装器（`tooling/persist/install-pad2.sh`）只在带有该设备自身
-  原厂 GPT 哈希的设备配置文件下运行，没有用户文档，请勿运行。
+确认没有写入进行时，同时按住电源和音量减，直到出现 fastboot 画面（[Piano 操作说明](../skills/install-piano-macos/SKILL.md)约 15–20 秒）。在 Mac 上读取第一列，每条命令都把 `SERIAL` 换成同一个硬件序列号，注意标准错误输出。
+
+```sh
+fastboot devices
+fastboot -s SERIAL getvar product
+fastboot -s SERIAL getvar is-userspace
+fastboot -s SERIAL getvar unlocked
+fastboot -s SERIAL getvar current-slot
+fastboot -s SERIAL getvar slot-unbootable:a
+fastboot -s SERIAL getvar slot-successful:a
+fastboot -s SERIAL getvar slot-retry-count:a
+fastboot -s SERIAL getvar battery-soc-ok
+```
+
+应看到 `piano`、`is-userspace: no`（ABL）、`unlocked: yes`、`current-slot: a`、`slot-unbootable:a: no` 和 `battery-soc-ok: yes`。无设备或身份不明时检查线缆、端口和目标。若处在 fastbootd（`yes`），回到引导程序重新检查。设备锁定时停止写盘准备。另查 [A 槽成功标记和剩余次数](FAQ.md#a-槽)。不要用擦除、强刷、强切槽位或重新上锁消除报错。
 
 ## 安装
 
-### 1. 获取源码与固定版本的依赖
+1. **电脑。** 依次做[主机检查、逐机配置和 RAM 试启动](BUILD.md)。保留旧套件和全部原始备份。RAM 启动等不到尚未安装的根卷只能作为诊断结果。
+2. **电脑和机主。** 有合格的首次安装套件时，核对计划中的系统、容量和写入范围，向机主说明将清除的内容并取得明确同意。[逐阶段操作](BUILD.md#首次安装)，包括机主在场的 Android 首次启动。已有 Ubuntu 布局必须使用自己的记录，不能套用原厂分区方案。
+3. **平板。** 维护系统在电脑控制下写盘，保持供电直到回读结束。选择器和 ESP 验证后，从磁盘启动 macOS 并[检查结果](#首次启动)。仅预留 Linux 分区不会装好 Ubuntu。
+
+## 首次启动
+
+在**平板**的终端中对照所选构建记录检查系统。[默认输入](../tooling/repro/pins.json)为 27.3 / 26C5035r，另存项目提交号和 ESP 摘要。
 
 ```sh
-git clone https://github.com/lenzhang/UniXNU-xiaomipad8pro.git UniXNU-piano && cd UniXNU-piano
-git checkout v0.2.0-dp2
-export UNIXNU_RESEARCH="$PWD/out/unixnu-research"   # 在每个用于构建的终端里都保持导出
-python3 scripts/fetch-pins.py --dry-run && python3 scripts/fetch-pins.py
-bash tooling/repro/check-host.sh                     # 只有 0 FAIL 才继续
+sw_vers
+sysctl machdep.piano_boot_guard
 ```
 
-`UNIXNU_RESEARCH` 未设置时，部分脚本会回落到另一个默认目录（例如 `tooling/firmware/build-fd.sh` 第 17 行），所以请始终导出。
+[日用 ESP](../tooling/persist/build-esp.py) 通常让[启动保护](boot-guard.md)在**清醒时间**满 180 秒时判断。`armed` 表示尚未判断，`healthy` 通常表示 `launchd` 已执行且 CPU 检查通过。失败可能重置回 ABL。定时 RAM 测试可能显示 `deferred`。倒计时结束或保护通过都不能证明桌面可用或升级已提交。
 
-### 2. 获取苹果的文件
-
-```sh
-python3 -I tooling/repro/fetch-ipsw.py --dry-run
-python3 -I tooling/repro/fetch-ipsw.py --remove-aea      # 只下载需要的成员，逐个比对 tooling/repro/pins.json
-python3 -I tooling/repro/boot-dtb.py "$PIANO_V110/release/boot/boot-ram-maintenance.img"
-```
-
-（SKILL §2.2-2.3。KDK 头文件与 `ld-classic` 见 [ci.md](ci.md)「Phase 3 standalone kernel build」。）
-
-### 3. 逐机身份，然后构建（只在 Mac 上，不接触平板）
-
-0. 只读识别本机，并在第一次构建镜像**之前**生成它自己的身份：
-   `python3 tooling/repro/detect-unit.py --getprop getprop.txt --meminfo meminfo.txt` 写出 `out/profiles/SERIAL.json`；
-   `python3 tooling/identity/gen-unit-identity.py ~/.config/piano/SERIAL/mac-identity.toml` 为本机生成 serial、MLB、ROM
-   和 UUID 文件，只写一次、权限 0600，不打印也不覆盖。请私下备份。**发布阻断项：** 当前缺少文件不会触发构建硬失败，
-   构建器会保留旧的共享 serial，所以必须核对构建命令确实传入 `--unit-identity`。详见
-   [identity.md](identity.md) 第 10 节及其中单独的 `IOPlatformUUID` 限制。
-
-```sh
-bash tooling/repro/fetch-and-build.sh --dry-run                  # 列出全部命令；不下载、不构建、不写入
-bash tooling/repro/fetch-and-build.sh host inputs systemos root  # 用你自己的 IPSW 在本地重建根镜像
-K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_RESET_AFTER=900 bash tooling/repro/fetch-and-build.sh kernel fd image
-```
-
-之后三项镜像检查（`check-piano-bootargs-kc.py`、`check-ram-window.py`、`verify-ram-images.py`）必须全部返回 0（SKILL §3，
-[building.md](building.md)）。缺少「尚不具备」中的四项输入时，脚本会在对应步骤拒绝继续。
-
-### 4. RAM 启动：只读预览，不写磁盘
-
-`fastboot boot` 只把镜像载入内存，**不写任何分区**（SKILL §4）：
-
-0. 核对 `out/profiles/SERIAL.json` 与第 3 步的身份文件都属于 `fastboot devices` 列出的同一台设备。新设备不需要任何
-   维护者变量：`tooling/persist/test-new-unit-no-env.py` 在全部未设置的情况下走通这一路径；
-1. `python3 tooling/persist/maint-session.py --serial SERIAL abl-check`（只读；SERIAL 取自 `fastboot devices`，也可写入
-   `~/.config/piano/env` 的 `PIANO_SERIAL`；没有序列号时真实运行会直接停止）；
-2. `python3 tooling/native/usb-console.py --capture 960`（通过 USB 获取内核日志）；
-3. `fastboot boot out/ram/boot-piano-macos-ram-A-bundled.img`，对照 SKILL §4 第 3 步检查控制台输出；
-4. 可选：`maint-session.py --serial SERIAL --dry-run maint-boot map maint-exit`。在参考设备以外的设备上，`map` 会在 GPT 检查处
-   **有意停止**。
-
-磁盘上还没有根卷时，启动会停在等待根卷处——这正是第一次 RAM 启动的预期终点。启动异常只需重启：什么都没有写入。
-
-### 5. 写入磁盘
-
-> **尚不可用（参考设备以外的设备）。** 绝不要强行绕过写入工具的拒绝。如果你走到了第 4 步，请提 issue：你的构建产物、RAM
-> 验证结果和 Ubuntu 侧的备份包，正是一次安装需要的材料。已有一个只读的本机探测工具，可用你自己设备的数据校验写入计划
-> （[persistent-boot.md](persistent-boot.md)「Live-unit probe」），但写入工具尚未接入它。
-
-参考设备上的每次写入都遵守：先 `--dry-run` 并逐行阅读；先备份（三重 SHA-256 校验）；写后丢弃缓存全区回读校验；同一时间只有
-一个会话；绝不中断正在进行的写入（SKILL §5.1-5.2，[persistent-boot.md](persistent-boot.md)）。
-
-### 6. 首次启动检查
-
-从磁盘首次启动时：启动守护报告健康、RAM 窗口、Data 存储状态、`sw_vers` 为 27.3 26C5035r、`hw.model` 为 Mac17,11、登录窗口、
-触摸、键盘保护套、Wi-Fi、声音、电池、一次冷启动循环（SKILL §6）。
+核对内存计划、存储池、持久 Data（恢复后为状态 2）、原账户、登录窗口和桌面响应。冷启动后再打开已保存文件，检查触摸、[键盘盖快捷键](FAQ.md#键盘盖)、Wi-Fi、声音、充电及其他已装系统。使用私有种子对应的账户，在本机更改共用的初始密码，删除旧账户前先验证另一个管理员能登录。
 
 ## 升级
 
-- **新用户：** 每个版本都从对应标签重新构建；不存在可下载的二进制升级包。
-- **参考设备：** 日常更新只替换 ESP 与 Data 侧的用户态层，上一版 ESP 保留为回退；若用户态层引入了旧 ESP 不信任的新签名，先在
-  仍信任新旧两套的 ESP 下恢复旧用户态，再写回旧 ESP（[install-esp-v3.md](install-esp-v3.md)）。所用的维护者工具
-  （`tooling/w49-ultimate-installer/`）只为参考设备编写，不是用户安装器。本版的参考构建 `w49-r5u9d` 就是这样装到两台设备上的
-  （12-06），平板竖着放时安装器的面板检查也能通过。设备二的扬声器校准文件从它自己的 persist 备份中提取后放进 ESP，不在仓库里。
-- 变更记录：[CHANGELOG.md](../CHANGELOG.md)；本版说明：[release-notes/v0.2.0-dp2.md](release-notes/v0.2.0-dp2.md)。
+先核对当前和目标版本、可用空间、电量（不插电需 ≥ 30%）、网络和备份。`v1.0.0-rc` 起提供三种升级路径：
+
+1. **公开版平板端免电脑在线升级（推荐）。** 菜单栏 `Piano Monitor` 检测到 GitHub Release 新版后（右上角蓝点 / `有新版本…`），点开可查看更新日志与本说明。重启平板，在多系统菜单选择 **`Options → Install and update`** 连接 Wi-Fi：维护系统会自动检测最新 Release、先更新自身安装环境，再选择 **`Update macOS`** 在线更新内核、驱动与用户态，保留全部用户数据与账号。若当前系统尚未在 ESP 中写入维护环境，只需在电脑执行一次 `fastboot boot installer.img` 并选择 **`Update macOS`**（此后即可完全免电脑在线升级）。
+2. **图形与推理增强包免重启切换（`DirectMetal` / `DirectInfer`）。** 从对应仓库发布页将 `.tar.gz` 与 `.manifest.json` 下载到同一目录，在 macOS 终端执行 `sudo /usr/local/bin/piano-update install --pack directmetal --from <目录>`（或 `directinfer`），校验内核 ABI 与 SHA-256 后直接安装，无需重启或进维护系统。
+3. **局域网发布端一键「重启并更新」（`Restart and Update`）。** 若配合电脑端 `tooling/pipeline/serve` 完成一次 `sudo /usr/local/bin/piano-update setup <UNIT> <URL>` 配对，`Piano Monitor` 面板内会直接出现 **「重启并更新 / Restart and Update」** 按钮；点击确认即自动重启进维护系统下载验签并回桌面（含 180 秒桌面启动保护自动回退，详见[平板自更新](tablet-update.md)）。
+
+| 平板阶段 | 操作 |
+| --- | --- |
+| 重启前 | 核对显示版本与预期目标。Wi-Fi 未取得地址、发布端不可达或空间不足时先解决问题。异机保留备份。 |
+| 重启进入维护系统 | 观察本版本显示的进度。出错时记录最后完成的阶段。写入时不能关机，也不要让电脑更新覆盖当前事务。 |
+| 回到桌面 | 检查[首次启动](#首次启动)及更新器结论。待确认版本仍需由已安装的健康检查确认。回到旧版时保留回退集和失败记录。两版均无法启动时按[恢复](#恢复)处理。 |
+
+**从电脑更新（维护者流水线）。** 维护者仍可用配套封装 ESP 与桌面走[已登记设备更新](BUILD.md#日常更新)，仅更新现有池上的 ESP 和受管用户态。跨系统大版本请使用明确支持相应迁移且保留 Data 的发布包；保留数据的升级也要先备份，回退后旧应用可能打不开新版资料库。
+
+改过布局后不要使用 Apple 软件更新或澎湃 OS OTA。Android 更新可能切换活动槽或覆盖启动链。升级、保留数据修复和全新安装要分别决定。
+
+## 切换系统
+
+有[启动菜单](switch-apple-ui.md)时用音量键选已检测到的系统，电源键确认。选择器先于菜单运行。[启动磁盘与启动标记](boot-flag.md)区分仅下一次和永久默认，都不会选择 Android B 槽。缺少条目时，先核查分区、文件和配置。预启动恢复不要依赖触摸、USB 键盘或键盘盖。
 
 ## 恢复
 
-由轻到重（SKILL §5.3，[persistent-boot.md](persistent-boot.md) §7）：
+| 情况 | 下一步 |
+| --- | --- |
+| 卡死、崩溃或没有菜单 | 写入停止后[进入 ABL](#进入引导程序-fastboot)。即使直接进了 Android 也要查 [A 槽](FAQ.md#a-槽)。配套且已知正常的 RAM 载荷优先于磁盘 ESP。 |
+| 状态不明、掉电或断线 | 保存最后阶段和日志，先[只读检查](BUILD.md#检查现场)。GPT 不完整、启动组合未知或回读失败时保留匹配备份，交维护者判断。 |
+| 新桌面启动失败 | 平板升级先看是否已回到旧版。电脑升级用原目录[续做或回退](BUILD.md#中断处理)。不要用全新安装完成失败的升级。 |
+| 需要重装 macOS | 先恢复旧 ESP 和兼容用户态。确需重建 Data 时先导出文件、确认清除，并只用已验证适合本布局的方案。系统正常后再迁回文件。 |
+| 回 Android | 优先一次性进入澎湃 OS。需要替换启动链时见[回 Android 与恢复出厂](FAQ.md#回-android)。 |
 
-- **备份在哪里：** Ubuntu 安装器做的全分区 + GPT 备份（你自己保存的外置磁盘）；本项目每次写入前的区域备份在
-  `PIANO_BACKUP_DIR`；会话状态在 `out/persistent/<serial>/`。
-- **无法启动 / 卡死 / 内核崩溃：** 启动守护会在 180 秒内退回 ABL fastboot；或按住电源键 + 音量减 15-20 秒。从 ABL 起任何 RAM
-  镜像都能照常启动，RAM 镜像自带的载荷优先于磁盘上的 ESP。
-- **安装中断：** 不要重试同一次写入。先进入 fastboot，用 `maint-session.py --serial SERIAL --dry-run maint-boot map maint-exit`
-  只读查看当前状态；再用 `maint-session.py rollback boot-a | esp | store | gpt` 从经过校验的备份撤销对应步骤（每次回滚都会回读校验）。
-  `maint-session.py` 以退出码 3 停止时表示进入保护状态，先查明状态再继续。
-- **回到 Android：** 在 ABL 下，用 Ubuntu 发布包中的 `tools/piano-switch.py` 和**你自己的** `android-set` 把 A 槽 Android 启动组写回
-  （[persistent-boot.md](persistent-boot.md) §7 的 Android 一行）。本项目从不触碰 `userdata`、`super`、`metadata`。Android 也是
-  macOS 关机充电不可用时的充电途径。
-- **多系统切换：** `boot_a` 上的启动选择器在开机时选择系统；切回 Android 用上面的 `piano-switch.py`，切回 macOS 用同一工具写回
-  macOS 启动组，然后由 `maint-session.py ... slot-success-crc` 修正槽位标记（persistent-boot.md §7）。
-- **恢复出厂：** 在维护镜像中用你自己的全量备份恢复。绝不使用 `flash_all_lock`。
-
-## 已知问题
-
-- 本页「尚不具备」中的各项：四项非公开构建输入、仅参考设备可写盘、没有 Linux 构建主机、没有原厂 Android 直接安装路径。
-- 只覆盖 512 GB 与 1 TB 型号、HyperOS OS3.0.303.0（A 槽）；其他地区/固件的 Wi-Fi `board.bin` 不同（G11）。
-- 固件（FD）构建不能逐位复现（EDK II 时间戳），请只以哈希标识它（G9）。
-- 回到 Android 与维护镜像依赖 Ubuntu 移植项目的 v1.1.0 发布。
-- USB 主机还不能用（USB 键盘、鼠标、Hub 枚举失败，正在修）；不支持外接显示器。安装与恢复请用键盘保护套或屏幕软键盘，
-  不要依赖 USB 键盘。
-- 系统层面的已知问题（蓝牙配对、睡眠、充电、软键盘、红外等）见[发布说明](release-notes/v0.2.0-dp2.md)与 [known-issues.md](known-issues.md)。
-
-**反馈问题：** 用 GitHub 的 issue 表单（构建问题 / 启动报告 / 设备与功能报告），附上发布标签、本页的步骤、完整命令与控制台日志；
-发帖前删除序列号、MAC 地址、校准文件、密钥与 Wi-Fi 网络名。
+求助时提供源码提交、系统版本、操作路线、最后成功阶段、脱敏报错、保护和槽位状态及回读结果。原日志留在本地。去掉序列号、地址、账户、密钥、校准、私有路径和网络名。不要上传镜像、分区转储或套件。[来源与许可](upstream/NOTICE-full-guide-1227.md)
