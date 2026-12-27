@@ -26,6 +26,8 @@ import subprocess
 import tempfile
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 REPO = Path(__file__).resolve().parents[2]
 MODEL = REPO / 'tooling/k27/piano-wimg-generation-model.cpp'
 XNU = None
@@ -233,7 +235,7 @@ class WimgGenerationTests(unittest.TestCase):
         # Our kexts: one makes a descriptor of several physical ranges, for the CPU view of a buffer of the GPU, which it refuses for an
         # imported surface; none redirects a mapping.
         listed = subprocess.run(['git', 'grep', '-lF', '-e', 'withAddressRanges(', '-e', 'withPhysicalRanges(', '-e', '->redirect(', '--', 'package'],
-                                cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+                                env=GIT_ENV, cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
         self.assertEqual([path for path in listed if '/tests/' not in path], ['package/PianoA830/adreno830/NativeAdrenoPublish.cpp'])
         self.assertNotIn('->redirect(', (REPO / listed[0]).read_text())
         view = code(block((REPO / 'package/PianoA830/adreno830/NativeAdrenoUserClient.cpp').read_text(), 'IOReturn NativeAdrenoUserClient::cpuMap('))
@@ -305,7 +307,7 @@ class WimgGenerationTests(unittest.TestCase):
         not among it (NativeAdreno: makeWriteCombined is skipped for `imported_`)."""
         setters = ('pmap_set_cache_attributes', 'pmap_batch_set_cache_attributes', 'IOSetProcessorCacheMode', 'IOMapPages')
         listed = subprocess.run(['git', 'grep', '-lwF', *(word for name in setters for word in ('-e', name)), '--', 'package'],
-                                cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
+                                env=GIT_ENV, cwd=REPO, capture_output=True, text=True, check=True).stdout.split()
         users = {}
         for path in listed:
             # A call, not the `extern "C" void` declaration of the function.

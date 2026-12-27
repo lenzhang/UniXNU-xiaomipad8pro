@@ -13,11 +13,14 @@ boot-arg are present, the global starts at 0).
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0095-k27-no-global-library-validation.patch'
@@ -72,11 +75,11 @@ class NoGlobalLibraryValidationTests(unittest.TestCase):
                 (root / sub / f).parent.mkdir(parents=True, exist_ok=True)
                 (root / sub / f).write_bytes(data)
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        subprocess.run([*apply, '--check', PATCH], cwd=root / 'patched', check=True)
-        subprocess.run([*apply, PATCH], cwd=root / 'patched', check=True)
+        subprocess.run([*apply, '--check', PATCH], env=GIT_ENV, cwd=root / 'patched', check=True)
+        subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=root / 'patched', check=True)
         for f in FILES:
             (root / 'reverse' / f).write_bytes((root / 'patched' / f).read_bytes())
-        subprocess.run([*apply, '--reverse', PATCH], cwd=root / 'reverse', check=True)
+        subprocess.run([*apply, '--reverse', PATCH], env=GIT_ENV, cwd=root / 'reverse', check=True)
         cls.patched = {f: (root / 'patched' / f).read_text() for f in FILES}
         cls.patched_cs = root / 'patched' / FILES[0]
         cls.reverse = {f: (root / 'reverse' / f).read_bytes() for f in FILES}

@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 POLICY_DIR = HERE / 'piano-perflevel'
@@ -318,7 +320,7 @@ def run(args):
         patched = root / 'patched'
         patched.mkdir()
         applied = subprocess.run(['git', f'--git-dir={root / ".git"}', 'apply', '--no-index',
-                                  f'--include=*/{Path(POLICY).name}', '--whitespace=nowarn', str(PATCH)],
+                                  f'--include=*/{Path(POLICY).name}', '--whitespace=nowarn', str(PATCH)], env=GIT_ENV,
                                  cwd=patched, capture_output=True, text=True)
         if applied.returncode:
             raise SystemExit(f'{PATCH.name}: {applied.stderr.strip()}')

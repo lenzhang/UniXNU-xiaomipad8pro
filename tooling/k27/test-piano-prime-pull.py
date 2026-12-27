@@ -11,6 +11,8 @@ import tempfile
 
 from k27_xnu_input import resolve_xnu
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 NEEDED_XNU_FILES = (
     "osfmk/kern/sched_amp.c",
@@ -216,25 +218,25 @@ def main():
         # Newest first: 0181 and 0180 sit on top of 0153.
         for marker, patch in (("k27 0181", FIXED), ("piano_oryon_ws_time", WS_TIME)):
             if marker in (kern / "sched_amp.c").read_text():
-                subprocess.run([*apply, "--reverse", patch], check=True)
+                subprocess.run([*apply, "--reverse", patch], env=GIT_ENV, check=True)
         # The mTHP sysctls are nested in the census hunk. Undo them first,
         # only in the temporary BSD fixture used to reconstruct 0153.
         sysctls = (bsd / "sysctl.c").read_text()
         for marker, patch in (("sysctl_piano_mthp64k", MTHP), ("sysctl_piano_vmfault_census", CENSUS)):
             if marker in sysctls:
-                subprocess.run([*apply, "--reverse", "--include=bsd/dev/arm64/sysctl.c", patch], check=True)
+                subprocess.run([*apply, "--reverse", "--include=bsd/dev/arm64/sysctl.c", patch], env=GIT_ENV, check=True)
         if "piano_oryon_prime_stats" in (kern / "sched_amp.c").read_text():
-            subprocess.run([*apply, "--reverse", STATS], check=True)
+            subprocess.run([*apply, "--reverse", STATS], env=GIT_ENV, check=True)
         if "piano_oryon_prime_pull" in (kern / "sched_amp.c").read_text():
-            subprocess.run([*apply, "--reverse", PATCH], check=True)
+            subprocess.run([*apply, "--reverse", PATCH], env=GIT_ENV, check=True)
         run(kern, False, False)
-        subprocess.run([*apply, PATCH], check=True)
+        subprocess.run([*apply, PATCH], env=GIT_ENV, check=True)
         run(kern, True, False)
-        subprocess.run([*apply, STATS], check=True)
+        subprocess.run([*apply, STATS], env=GIT_ENV, check=True)
         run(kern, True, False)
         for patch in (WS_TIME, FIXED):
             if patch.is_file():     # each can be dropped from the end of the series
-                subprocess.run([*apply, patch], check=True)
+                subprocess.run([*apply, patch], env=GIT_ENV, check=True)
                 run(kern, True, False)
         if not args.no_mutants:
             run(kern, True, True)

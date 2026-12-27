@@ -18,6 +18,8 @@ import sys
 import tempfile
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0137-k27-memory-budgets-shares-of-managed-memory.patch'
 POOL_PATCHES = sorted((REPO / 'patches/k27').glob('0146-k27-*.patch'))    # the pool is the memory managed
@@ -240,10 +242,10 @@ def patched_files(xnu, workspace):
     carried = xnu is not None and (xnu / HEADER).is_file()     # the tree has k27 0137: only the pool patches are left
     for patch in POOL_PATCHES if carried else (PATCH, *POOL_PATCHES):
         command = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        if subprocess.run([*command, '--reverse', '--check', patch], cwd=workspace,
+        if subprocess.run([*command, '--reverse', '--check', patch], env=GIT_ENV, cwd=workspace,
                           capture_output=True).returncode == 0:
             continue                 # the tree already carries this patch
-        subprocess.run([*command, patch], cwd=workspace, check=True)
+        subprocess.run([*command, patch], env=GIT_ENV, cwd=workspace, check=True)
     return {name: (workspace / name).read_text() for name in (HEADER, PAGEOUT, COMPRESSOR)}
 
 

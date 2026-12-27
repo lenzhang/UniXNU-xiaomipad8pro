@@ -14,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import uuid
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 TOOLS = Path(__file__).resolve().parents[1]
 REPO = TOOLS.parents[1]
@@ -90,9 +91,9 @@ def stage_legacy(source, dest):
             shutil.copyfile(source / name, path)
     for path in sorted([*(REPO / 'patches/k273-kc').glob('*.patch'), *(REPO / 'patches/k27-kc').glob('*.patch')]):
         command = ['git', '--git-dir=/dev/null', 'apply']
-        reverse = subprocess.run([*command, '--reverse', '--check', path], cwd=dest, capture_output=True)
+        reverse = subprocess.run([*command, '--reverse', '--check', path], env=GIT_ENV, cwd=dest, capture_output=True)
         if reverse.returncode:
-            subprocess.run([*command, path], cwd=dest, check=True)
+            subprocess.run([*command, path], env=GIT_ENV, cwd=dest, check=True)
 
 
 def compare_layout(args, root):

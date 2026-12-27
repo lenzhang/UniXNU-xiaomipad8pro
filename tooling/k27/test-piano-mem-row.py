@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0105-k27-piano-boot-memory-row.patch'
@@ -139,7 +140,7 @@ def main():
         candidate.parent.mkdir(parents=True)
         candidate.write_text(baseline)
         if not args.parent:
-            subprocess.run(['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all', PATCH],
+            subprocess.run(['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all', PATCH], env=GIT_ENV,
                            cwd=workspace, check=True)
         BootMemoryRowTests.workspace = workspace
         BootMemoryRowTests.parent = compile_checkpoint(baseline, workspace / 'parent', sanitizers)

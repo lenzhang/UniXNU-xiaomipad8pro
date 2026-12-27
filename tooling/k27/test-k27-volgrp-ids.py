@@ -11,11 +11,14 @@ lookups through every fsid, the busy counts. With --recipes (the kernel build's 
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0083-k27-volgrp-ids-paired-boot-volumes-share-one-file-id-space.patch'
@@ -314,14 +317,14 @@ class VolgrpIdsTests(unittest.TestCase):
             cls.baseline[rel] = (cls.xnu / rel).read_bytes()
             dest.write_bytes(cls.baseline[rel])
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        subprocess.run([*apply, '--check', PATCH], cwd=root, check=True)
-        subprocess.run([*apply, PATCH], cwd=root, check=True)
+        subprocess.run([*apply, '--check', PATCH], env=GIT_ENV, cwd=root, check=True)
+        subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=root, check=True)
         cls.root = root
         cls.patched = {rel: (root / rel).read_text() for rel in FILES}
         cls.lines = {rel: code_lines(text) for rel, text in cls.patched.items()}
         reverse = Path(cls.scratch.name) / 'reverse'
         subprocess.run(['cp', '-R', str(root), str(reverse)], check=True)
-        subprocess.run([*apply, '--reverse', PATCH], cwd=reverse, check=True)
+        subprocess.run([*apply, '--reverse', PATCH], env=GIT_ENV, cwd=reverse, check=True)
         cls.reversed = {rel: (reverse / rel).read_bytes() for rel in FILES}
         cls.reverse_header = (reverse / 'bsd/vfs/k27_volgrp_ids.h').exists()
 

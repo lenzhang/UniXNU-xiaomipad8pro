@@ -9,11 +9,13 @@ App cryptex view). With --recipe (an XNU compile_commands entry for kern_exec.o,
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0079-k27-data-systemdata-root-data-volume-flag.patch'
@@ -51,14 +53,14 @@ class DataSystemDataTests(unittest.TestCase):
         dest.parent.mkdir(parents=True)
         dest.write_bytes(baseline)
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        subprocess.run([*apply, '--check', PATCH], cwd=root, check=True)
-        subprocess.run([*apply, PATCH], cwd=root, check=True)
+        subprocess.run([*apply, '--check', PATCH], env=GIT_ENV, cwd=root, check=True)
+        subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=root, check=True)
         cls.patched_path = dest
         cls.patched = code_lines(dest.read_text())
         reverse = root / 'reverse' / EXEC
         reverse.parent.mkdir(parents=True)
         reverse.write_bytes(dest.read_bytes())
-        subprocess.run([*apply, '--reverse', PATCH], cwd=root / 'reverse', check=True)
+        subprocess.run([*apply, '--reverse', PATCH], env=GIT_ENV, cwd=root / 'reverse', check=True)
         cls.round_trip = (baseline, reverse.read_bytes())
 
     @classmethod

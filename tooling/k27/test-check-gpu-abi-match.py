@@ -17,6 +17,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location('check_gpu_abi_match', HERE / 'check-gpu-abi-match.py')
 mod = importlib.util.module_from_spec(spec)
@@ -185,7 +187,7 @@ class Test(unittest.TestCase):
             self.assertEqual(mod.main(['--built-plugin', str(tablet_folder(tmp))]), 1)
             self.assertEqual(mod.main(['--built-plugin', str(Path(tmp) / 'absent')]), 1)
         sources = subprocess.run(['git', '-C', str(HERE), 'grep', '-l', 'piano-a830-needs-scanout=1', '--', ':/tooling/metal', ':/package'],
-                                 capture_output=True, text=True, check=False)
+                                 env=GIT_ENV, capture_output=True, text=True, check=False)
         if sources.returncode == 0:       # beside the request, in no other source
             self.assertEqual(sources.stdout.split(), ['../metal/c179/direct/DirectCommands.inc'])
         built = os.environ.get('GPU_ABI_BUILT_PLUGIN')

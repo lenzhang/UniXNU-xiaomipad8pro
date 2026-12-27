@@ -14,11 +14,14 @@ tooling/k27/piano-pm/test_piano_rpmh_sleep_policy.c.
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0086-k27-piano-sleep-rpmh-the-drv2-sleep-wake-sets-and-ss3.patch'
@@ -77,8 +80,8 @@ class RpmhSleepTests(unittest.TestCase):
             (root / f).write_bytes(data)
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
         for patch in PATCHES:
-            subprocess.run([*apply, '--check', patch], cwd=root, check=True)
-            subprocess.run([*apply, patch], cwd=root, check=True)
+            subprocess.run([*apply, '--check', patch], env=GIT_ENV, cwd=root, check=True)
+            subprocess.run([*apply, patch], env=GIT_ENV, cwd=root, check=True)
         for f in FILES + [NEW]:
             cls.new[f] = (root / f).read_bytes()
         reverse = root / 'reverse'
@@ -86,7 +89,7 @@ class RpmhSleepTests(unittest.TestCase):
             (reverse / f).parent.mkdir(parents=True, exist_ok=True)
             (reverse / f).write_bytes(cls.new[f])
         for patch in reversed(PATCHES):
-            subprocess.run([*apply, '--reverse', patch], cwd=reverse, check=True)
+            subprocess.run([*apply, '--reverse', patch], env=GIT_ENV, cwd=reverse, check=True)
         cls.round_trip = ({f: cls.base[f] for f in FILES}, {f: (reverse / f).read_bytes() for f in FILES},
                           (reverse / NEW).exists())
         cls.pm0 = code_lines(cls.base[PM].decode())

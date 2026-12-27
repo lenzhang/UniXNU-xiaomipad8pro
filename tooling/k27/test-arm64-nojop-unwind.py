@@ -3,11 +3,14 @@
 """Apply k27 patch 0078 to a scratch copy and audit the EL0 PAC boundaries."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / 'patches/k27/0078-k27-arm64-nojop-dwarf-unwind.patch'
@@ -41,10 +44,10 @@ class NoJopUnwindTests(unittest.TestCase):
             dest.parent.mkdir(parents=True)
             dest.write_bytes(baseline)
             apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-            subprocess.run([*apply, '--check', PATCH], cwd=scratch, check=True)
-            subprocess.run([*apply, PATCH], cwd=scratch, check=True)
+            subprocess.run([*apply, '--check', PATCH], env=GIT_ENV, cwd=scratch, check=True)
+            subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=scratch, check=True)
             cls.locore = source_lines(dest.read_text())
-            subprocess.run([*apply, '--reverse', PATCH], cwd=scratch, check=True)
+            subprocess.run([*apply, '--reverse', PATCH], env=GIT_ENV, cwd=scratch, check=True)
             cls.round_trip = (baseline, dest.read_bytes())
         cls.proc_reg = source_lines((cls.xnu / ARM64 / 'proc_reg.h').read_text())
 

@@ -2,12 +2,15 @@
 """Test (a): one ABI header drives the kernel personality and bundle selector."""
 import importlib.util
 import json
+import os
 import plistlib
 import struct
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -27,7 +30,7 @@ abi_check = load('check_gpu_abi_match', HERE / 'check-gpu-abi-match.py')
 
 def abi5_header():
     return subprocess.check_output(['git', '-C', str(ROOT), 'show',
-                                    '8be477768:package/PianoA830/adreno830/NativeAdrenoABI.h'], text=True)
+                                    '8be477768:package/PianoA830/adreno830/NativeAdrenoABI.h'], env=GIT_ENV, text=True)
 
 
 def kc_fixture(path, abi, name, plugin_class='NativeAdrenoMetalDevice', macho=False):

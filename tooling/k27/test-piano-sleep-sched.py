@@ -22,11 +22,14 @@ The decisions themselves: tooling/k27/piano-pm/test_piano_sleep_sched_policy.c.
 """
 
 import argparse
+import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = next((REPO / 'patches/k27').glob('0088-k27-piano-sleep-sched-*.patch'))
@@ -110,15 +113,15 @@ class SleepSchedTests(unittest.TestCase):
             (root / f).parent.mkdir(parents=True, exist_ok=True)
             (root / f).write_bytes(data)
         apply = ['git', '--git-dir=/dev/null', 'apply', '--whitespace=error-all']
-        subprocess.run([*apply, '--check', PATCH], cwd=root, check=True)
-        subprocess.run([*apply, PATCH], cwd=root, check=True)
+        subprocess.run([*apply, '--check', PATCH], env=GIT_ENV, cwd=root, check=True)
+        subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=root, check=True)
         for f in FILES + [NEW]:
             cls.new[f] = (root / f).read_bytes()
         reverse = root / 'reverse'
         for f in FILES + [NEW]:
             (reverse / f).parent.mkdir(parents=True, exist_ok=True)
             (reverse / f).write_bytes(cls.new[f])
-        subprocess.run([*apply, '--reverse', PATCH], cwd=reverse, check=True)
+        subprocess.run([*apply, '--reverse', PATCH], env=GIT_ENV, cwd=reverse, check=True)
         cls.round_trip = ({f: cls.base[f] for f in FILES}, {f: (reverse / f).read_bytes() for f in FILES},
                           (reverse / NEW).exists())
         cls.pm0 = code_lines(cls.base[FILES[0]].decode())

@@ -31,6 +31,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts'))
 from repo_manifest import load_manifest
@@ -217,13 +219,13 @@ def firmware_kit(out, override):
             candidate = root / name
             if not all((candidate / file).is_file() for file in files):
                 continue
-            head = subprocess.run(['git', '-C', candidate, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+            head = subprocess.run(['git', '-C', candidate, 'rev-parse', 'HEAD'], env=GIT_ENV, capture_output=True, text=True)
             if head.returncode == 0 and head.stdout.strip() == pin:
                 return candidate.resolve()
 
         cache = out / 'kits'
         fetch = subprocess.run([sys.executable, REPO / 'scripts/fetch-pins.py', '--only', name],
-                               env=dict(os.environ, UNIXNU_RESEARCH=str(cache), GIT_TERMINAL_PROMPT='0'),
+                               env=dict(GIT_ENV, UNIXNU_RESEARCH=str(cache), GIT_TERMINAL_PROMPT='0'),
                                capture_output=True, text=True)
         if fetch.returncode:
             (out / 'adreno-firmware.log').write_text(fetch.stdout + fetch.stderr)
@@ -264,7 +266,7 @@ def run(root, out, firmware, names, macos, plain):
     if firmware:
         command += ['--firmware', str(REPO / 'out/native-kexts/PianoA830/firmware'),
                     '--pins', str(PACKAGE / 'board/piano-gpu-firmware.json')]
-    env = dict(os.environ)
+    env = GIT_ENV.copy()
     if macos:
         env['CCC_OVERRIDE_OPTIONS'] = '+-DADRENO830_MACOS'
     result = subprocess.run(command + list(names), capture_output=True, text=True, env=env)

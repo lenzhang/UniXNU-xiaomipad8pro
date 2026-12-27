@@ -3,11 +3,13 @@
 """Apply 0104 to scratch XNU files and exercise the real promotion and timer policy."""
 
 import argparse
+import os
 import re
 from pathlib import Path
 import subprocess
 import tempfile
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 REPO = Path(__file__).resolve().parents[2]
 PATCH = REPO / "patches/k27/0104-k27-ui-critical-thread-group-timers.patch"
@@ -283,10 +285,10 @@ def main():
             path.write_bytes(data)
         apply = ["git", "--git-dir=/dev/null", "apply", "--whitespace=error-all"]
         if not args.parent:
-            subprocess.run([*apply, PATCH], cwd=scratch, check=True)
+            subprocess.run([*apply, PATCH], env=GIT_ENV, cwd=scratch, check=True)
         sources = {name: (scratch / name).read_text() for name in FILES}
         if not args.parent:
-            subprocess.run([*apply, "--reverse", PATCH], cwd=scratch, check=True)
+            subprocess.run([*apply, "--reverse", PATCH], env=GIT_ENV, cwd=scratch, check=True)
             for name, data in baseline.items():
                 if (scratch / name).read_bytes() != data:
                     raise RuntimeError(f"patch reversal changed {name}")

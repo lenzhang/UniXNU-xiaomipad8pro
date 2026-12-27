@@ -8,6 +8,8 @@ import pwd
 import subprocess
 import sys
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 
@@ -52,7 +54,7 @@ def _find_xnu_mirror(commit, user_home):
     for candidate in candidates:
         if not candidate.is_dir():
             continue
-        probe = subprocess.run(['git', '-C', str(candidate), 'cat-file', '-e', f'{commit}^{{commit}}'],
+        probe = subprocess.run(['git', '-C', str(candidate), 'cat-file', '-e', f'{commit}^{{commit}}'], env=GIT_ENV,
                                capture_output=True)
         if probe.returncode == 0:
             return candidate
@@ -73,7 +75,7 @@ def _stage_subset(scratch, needed, user_home):
     xnu.mkdir(parents=True, exist_ok=True)
     needed_set = set(needed)
     for rel in sorted(needed_set):
-        res = subprocess.run(['git', '-C', str(mirror), 'show', f'{commit}:{rel}'], capture_output=True)
+        res = subprocess.run(['git', '-C', str(mirror), 'show', f'{commit}:{rel}'], env=GIT_ENV, capture_output=True)
         if res.returncode == 0:
             dest = xnu / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +94,7 @@ def _stage_subset(scratch, needed, user_home):
         cmd = ['git', '--git-dir=/dev/null', 'apply', '--no-index', '--whitespace=nowarn']
         for rel in sorted(touched):
             cmd.append(f'--include={rel}')
-        res = subprocess.run(cmd, cwd=xnu, input=data, capture_output=True)
+        res = subprocess.run(cmd, env=GIT_ENV, cwd=xnu, input=data, capture_output=True)
         if res.returncode != 0:
             raise ValueError(f'{entry["path"]}: patch does not apply to subset: {res.stderr.decode().strip()}')
     return xnu
