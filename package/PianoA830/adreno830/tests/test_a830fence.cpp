@@ -1291,9 +1291,41 @@ void frameTimes()
     ++attributionCases;
 }
 
+/* ran(): the run a completion ends began when its first job found the ring empty, however many jobs it had; what a recovery skipped,
+ * lost its stamp or is too old to be on record has none, and a waiter woken before the accounting accounts it itself. */
+void runs()
+{
+    Rig *rig=fresh();
+    A830Fence &f=rig->fence;
+    const uint64_t t0=a830Now()-1000000000,ms=1000000;
+    const auto at=[&](uint32_t done,uint64_t when) {rig->publish(done);f.queueCompleted(when,false);};
+    A830Run run{};
+    EXPECT(!f.ran(0,&run) && !f.ran(1,&run));
+    f.queueSubmitted(1,t0,kRender);f.queueSubmitted(2,t0+2*ms,kExternal);f.queueSubmitted(3,t0+9*ms,kRender);
+    EXPECT(!f.ran(1,&run));
+    at(1,t0+10*ms);
+    EXPECT(f.ran(1,&run) && run.since==t0 && run.done==t0+10*ms && !f.ran(3,&run));
+    at(3,t0+13*ms);
+    EXPECT(f.ran(3,&run) && run.since==t0 && run.done==t0+13*ms);
+    f.queueSubmitted(4,t0+20*ms,kRender);
+    rig->publish(4);                                       /* the waiter is there before the interrupt's accounting */
+    EXPECT(f.ran(4,&run) && run.since==t0+20*ms && run.done>=t0+20*ms && f.queueSeen()==4);
+    f.queueSubmitted(5,a830Now(),kRender);f.queueSubmitted(6,a830Now(),kRender);
+    f.queueSkip(5);
+    at(6,a830Now());
+    EXPECT(!f.ran(5,&run) && !f.ran(6,&run));             /* when the ring's work began went with the skip */
+    const uint64_t again=a830Now();
+    f.queueSubmitted(7,again,kRender);
+    at(7,again+ms);
+    EXPECT(f.ran(7,&run) && run.since==again && run.done==again+ms);
+    for(uint32_t seq=8;seq<=72;++seq) {f.queueSubmitted(seq,again+seq*ms,kRender);at(seq,again+seq*ms+ms/2);}
+    EXPECT(!f.ran(8,&run) && f.ran(9,&run) && run.since==again+9*ms);
+}
+
 int main()
 {
     basics();
+    runs();
     racingWakeups();
     noMmioWhileWaiting();
     missedInterruptWatchdog();

@@ -4,6 +4,7 @@
 #include "A830CpTiming.h"
 #include "NativeAdrenoFenceLine.h"
 #include "A830Sched.h"
+#include "NativeAdrenoABI.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -83,6 +84,8 @@ struct A830WaitStats {
     bool late;            /* completed only after a timeout: the interrupt did not wake the waiter */
     uint64_t returned;    /* a830Now() at return */
 };
+/* The stretch of work a completion ends (mach time): since the GPU last went from empty to busy, until it was seen done. */
+struct A830Run {uint64_t since,done;};
 /* Record of the looks for a lost interrupt (host tools, status page). */
 struct A830WatchdogStats {
     uint64_t ticks,armed;
@@ -97,6 +100,8 @@ class A830Fence final {
     uint32_t irq_seq_=0;         /* fence interrupts seen (the top half's fence_irq_seq) */
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
     uint32_t retired_=0;         /* mark() at the last retire hook */
+    volatile NativeAdrenoAbiFencePage *fence_page_=nullptr;   /* setFencePage */
+    const uint32_t *ext_lost_=nullptr,*ext_recovering_=nullptr;
     bool shutdown_=false;
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false;
     uint32_t irq_seen_=0;        /* mark() as the top half last saw it (signal), or a catch-up that was no interrupt's */
@@ -111,9 +116,16 @@ class A830Fence final {
      * service time, the external service and the stampless completions accounted before it, by seqno % A830FenceQueueStamps. */
     struct QueueJob {uint64_t start,service,ext_before;uint32_t seq,missed_before,source,row;};
     QueueJob q_jobs_[A830FenceQueueStamps]={};
+    /* Each accounted job's run, read by ran(). seq 0 while it is written; since 0: not known. */
+    struct QueueRun {uint32_t seq;uint64_t since,done;};
+    QueueRun q_runs_[A830FenceQueueStamps]={};
+    /* The submitter's, under its ring lock: since when the GPU has had work without a pause, 0: not known, after a recovery; and that of
+     * each stamped job, stored before its stamp. The jobs pass in any order, so a completion cannot tell. */
+    uint64_t q_busy_since_=0,q_since_[A830FenceQueueStamps]={};
     /* The accountant's: the seqnos up to q_newest_ that have not passed, oldest first. */
     enum : uint32_t {QueueOpen=NativeAdrenoFenceLine::Entries};
     uint32_t q_open_[QueueOpen]={},q_open_count_=0,q_newest_=0;
+    uint32_t q_over_[A830FenceQueueStamps]={};   /* a pass' own: too large for the stack of the waiter it runs on */
     uint32_t q_seen_=0;          /* everything up to it is accounted; read lock-free */
     uint64_t q_done_at_=0;       /* when q_seen_ was seen completed (absolute time; 0: not known, after start() or a recovery) */
     uint64_t q_ext_total_=0;     /* external service time accounted so far (absolute time) */
@@ -142,6 +154,9 @@ class A830Fence final {
     /* The end of one sleep before deadline_abs (> now): the deadline with 332 on, at most A830_FENCE_POLL_SLICE_US while polling(). */
     uint64_t sleepUntil(uint64_t now,uint64_t deadline_abs) const;
     void armWatchdog();
+    uint32_t fencePageFlags() const;
+    void publishFencePage() const;
+    void publishFenceFlags() const;
     void signalled() const {if(config_.signalled)config_.signalled(config_.signalled_context);}
     /* One accounting pass (q_busy_ held): every seqno that passed since the last one, in order. */
     void queuePass(uint64_t now);
@@ -189,6 +204,8 @@ public:
         if(config_.line)return config_.line->lowWater();
         return config_.memptrs?__atomic_load_n(&config_.memptrs[1],__ATOMIC_ACQUIRE):0;
     }
+    /* The newest fence that is over, whatever is unfinished before it. */
+    uint32_t newestCompleted() const {return config_.line?config_.line->newestPassed():completed();}
     bool passed(uint32_t seq) const {return config_.line?config_.line->passed(seq):static_cast<int32_t>(completed()-seq)>=0;}
     /* Moves with every fence that passes. */
     uint32_t mark() const {return config_.line?config_.line->passedCount():completed();}
@@ -222,6 +239,9 @@ public:
     void queueRestart();
     void takeQueue(Adreno830StatusQueue *out);
     void takeQueueAt(Adreno830StatusQueue *out,uint64_t now);
+    /* The run seq ended, once it completed: accounts it when nobody has yet. False when it is not known (skipped, too old). Any
+     * thread, no lock. */
+    bool ran(uint32_t seq,A830Run *run);
     uint32_t queueSeen() const {return __atomic_load_n(&q_seen_,__ATOMIC_ACQUIRE);}
     /* The CP-side timing (A830CpTiming.h): the window's report (scratch: a830cptiming::WindowSamples words of the caller's) and
      * the window's reset. Any thread, no lock; all zero before start() or without slots. */
@@ -232,6 +252,13 @@ public:
     void dispatchTiming(uint32_t seq,uint32_t &service_us,uint32_t &framing_us,uint32_t *queue_us) const;
 #endif
     void *event() {return &event_;}
+    /* The page the clients map read-only (NativeAdrenoABI.h): the completed fences and why they may not decide. The two words are the
+     * publish shell's gate (NativeAdrenoRecoveryGate); it calls syncFencePage() after it changes either. */
+    void setFencePage(volatile NativeAdrenoAbiFencePage *page,const uint32_t *ext_lost=nullptr,
+                      const uint32_t *ext_recovering=nullptr);
+    void syncFencePage() const;
+    /* The GPU was reset: fences up to `issued` may have been discarded. The recovery owner, with submissions still halted. */
+    void noteFenceReset(uint32_t issued) const;
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
 };

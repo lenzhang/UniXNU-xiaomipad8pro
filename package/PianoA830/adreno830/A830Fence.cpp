@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830Fence.h"
+#include "A830FrameTrace.h"
 #include "A830Irq.h"
 #include "A830Regs.h"
 #include "Adreno830Status.h"
@@ -45,6 +46,76 @@ void (*a830FencePassHook)(A830Fence *);
 #endif
 
 A830Fence *A830Fence::instance() {return __atomic_load_n(&gInstance,__ATOMIC_ACQUIRE);}
+
+uint32_t A830Fence::fencePageFlags() const
+{
+    const uint32_t *extLost=__atomic_load_n(&ext_lost_,__ATOMIC_ACQUIRE);
+    const uint32_t *extRec=__atomic_load_n(&ext_recovering_,__ATOMIC_ACQUIRE);
+    const bool isLost=lost() || (extLost && __atomic_load_n(extLost,__ATOMIC_ACQUIRE)!=0);
+    const bool isRec=extRec && __atomic_load_n(extRec,__ATOMIC_ACQUIRE)!=0;
+    return (isLost?NativeAdrenoFenceFlagLost:0u)|
+           (polling() || (config_.line && config_.line->stretched())?NativeAdrenoFenceFlagPolling:0u)|
+           (isRec?NativeAdrenoFenceFlagRecovering:0u);
+}
+
+void A830Fence::publishFenceFlags() const
+{
+    volatile NativeAdrenoAbiFencePage *page=__atomic_load_n(&fence_page_,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    uint32_t f=fencePageFlags();
+    for(unsigned i=0;i<8u;++i) {
+        __atomic_store_n(&page->flags,f,__ATOMIC_SEQ_CST);
+        const uint32_t cur=fencePageFlags();
+        if(cur==f)return;
+        f=cur;
+    }
+}
+
+void A830Fence::publishFencePage() const
+{
+    volatile NativeAdrenoAbiFencePage *page=__atomic_load_n(&fence_page_,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    /* Zero is no fence (NativeAdrenoFenceSeq.h): it never replaces one from before the wrap. While a job is unfinished since too long ago
+     * the flag keeps readers off, and the words follow whatever the distance: 32 bits would call a step of half the range one back. */
+    const bool far=config_.line && config_.line->stretched();
+    const auto advance=[far](volatile uint32_t *word,uint32_t seq) {
+        uint32_t cur=__atomic_load_n(word,__ATOMIC_RELAXED);
+        while(seq && (!cur || far || static_cast<int32_t>(seq-cur)>0) &&
+              !__atomic_compare_exchange_n(word,&cur,seq,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {}
+    };
+    /* newest first: a reader that finds a fence behind retired never asks it. */
+    advance(&page->newest,newestCompleted());
+    advance(&page->retired,completed());
+    publishFenceFlags();
+}
+
+void A830Fence::syncFencePage() const
+{
+    publishFencePage();
+}
+
+void A830Fence::noteFenceReset(uint32_t issued) const
+{
+    if(volatile NativeAdrenoAbiFencePage *page=__atomic_load_n(&fence_page_,__ATOMIC_ACQUIRE))
+        __atomic_store_n(&page->reset,issued,__ATOMIC_SEQ_CST);
+}
+
+void A830Fence::setFencePage(volatile NativeAdrenoAbiFencePage *page,const uint32_t *ext_lost,
+                             const uint32_t *ext_recovering)
+{
+    __atomic_store_n(&ext_lost_,ext_lost,__ATOMIC_RELEASE);
+    __atomic_store_n(&ext_recovering_,ext_recovering,__ATOMIC_RELEASE);
+    if(page) {
+        const uint32_t flags=fencePageFlags();
+        __atomic_store_n(&page->version,NativeAdrenoFencePageVersion,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->newest,newestCompleted(),__ATOMIC_RELAXED);
+        __atomic_store_n(&page->retired,completed(),__ATOMIC_RELAXED);
+        __atomic_store_n(&page->flags,flags,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->magic,NativeAdrenoFencePageMagic,__ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&fence_page_,page,__ATOMIC_RELEASE);
+    publishFenceFlags();
+}
 
 IOReturn A830Fence::start(const A830FenceConfig &config)
 {
@@ -156,7 +227,12 @@ IOReturn A830Fence::wait(uint32_t seq,uint64_t deadline_abs,A830WaitStats *stats
     }
     /* A waiter that saw its fence pass before the interrupt's top half measures those completions itself (while polling, the
      * only ones measured before the DCVS thread's take). */
-    if(result==kIOReturnSuccess)queueCompleted(s.returned,polling());
+    if(result==kIOReturnSuccess) {
+        publishFencePage();
+        queueCompleted(s.returned,polling());
+    } else if(polling()) {
+        publishFenceFlags();
+    }
     return result;
 }
 
@@ -251,6 +327,7 @@ void A830Fence::signal(uint64_t irqAt)
     __atomic_fetch_add(&irq_seq_,1u,__ATOMIC_RELAXED);
     signalled();
     noteSeen(mark());   /* the lost-interrupt detector's mark: a completion past it came without its interrupt */
+    publishFencePage();
     signalDisplayWatch(false);
     a830Wakeup(&event_);
     const uint64_t wokeAt=a830Now();
@@ -276,6 +353,7 @@ void A830Fence::wakeAll()
 void A830Fence::markLost()
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
+    publishFenceFlags();
     stopWatchdog();
     wakeAll();
 }
@@ -284,6 +362,7 @@ void A830Fence::clearLost()
 {
     noteSeen(mark());   /* what the recovery gave up passed without an interrupt; it is no lost one */
     __atomic_store_n(&lost_,false,__ATOMIC_RELEASE);
+    publishFenceFlags();
     startWatchdog();
 }
 
@@ -388,6 +467,7 @@ A830WatchdogStats A830Fence::watchdogStats() const
 void A830Fence::ringStamp(void *cookie,uint32_t seq,uint32_t flags)
 {
     if(A830Fence *fence=static_cast<A830Fence *>(cookie))fence->queueSubmitted(seq,a830Now(),flags);
+    A830_TRACE(kPianoTraceGpuSubmit,seq,a830TracePid(),flags);
 }
 
 /* The frame ledger's row of an accounted job; NativeAdrenoFrameRows: a later job already has its place. */
@@ -405,6 +485,11 @@ void A830Fence::queueSubmitted(uint32_t seq,uint64_t now,uint32_t flags)
     const uint32_t depth=int32_t(seq-done)>0?NativeAdrenoFenceDistance(done,seq):1u;
     __atomic_store_n(&q_rows_[seq&(A830FenceQueueStamps-1)],(flags&NativeAdrenoRingRowMask)>>NativeAdrenoRingRowShift<<24|(seq&0xffffff),
         __ATOMIC_RELAXED);
+    if(depth==1)q_busy_since_=now;   /* it found the GPU without work */
+    /* No stamp while its run changes: a completion that reads both sees that it was too late. */
+    __atomic_store_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],uint64_t(0),__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&q_since_[seq&(A830FenceQueueStamps-1)],q_busy_since_,__ATOMIC_RELAXED);
     __atomic_store_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],stampOf(seq,now,flags,depth),__ATOMIC_RELEASE);
     atomicMax(&q_depth_,depth);
     __atomic_fetch_add(&q_submitted_,1u,__ATOMIC_RELAXED);
@@ -437,7 +522,8 @@ void A830Fence::queuePass(uint64_t now)
     /* What passed of the seqnos that were open and of those given since: over[] in their order, at most as many as can have a stamp. The
      * ones older than that count, as completions whose stamp is gone. */
     const uint32_t newest=config_.line?config_.line->lastSubmitted():completed();
-    uint32_t over[A830FenceQueueStamps],count=0,kept=0,passes=0;
+    auto &over=q_over_;
+    uint32_t count=0,kept=0,passes=0;
     const auto sort=[&](uint32_t seq) {
         if(!passed(seq) && kept<QueueOpen) {q_open_[kept++]=seq;return;}
         over[passes++%A830FenceQueueStamps]=seq;
@@ -464,11 +550,15 @@ void A830Fence::queuePass(uint64_t now)
     const uint64_t at=now<q_done_at_?q_done_at_:now;
     uint64_t measured=0,sum=0,longest=0,rs=0,rsSum=0,rsLongest=0,fw=0,fwSum=0,fwLongest=0,ext=0,extSum=0,extLongest=0;
     uint32_t slow=0,fwOver=0;
-    for(uint32_t i=0;i<count;++i) {
+    for(uint32_t i=0,before=0;i<count;++i) {
         const uint32_t seq=over[(first+i)%A830FenceQueueStamps];
+        /* The rings finish on their own: the frame timeline has one entry for each run of numbers, (before, seq]. */
+        if(!i || seq!=NativeAdrenoNextFence(over[(first+i-1)%A830FenceQueueStamps]))before=seq==1?UINT32_MAX:seq-1;
+        if(i+1==count || over[(first+i+1)%A830FenceQueueStamps]!=NativeAdrenoNextFence(seq))A830_TRACE(kPianoTraceGpuRetire,seq,before,polled);
         const uint64_t stamp=__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_ACQUIRE);
         QueueJob &job=q_jobs_[seq&(A830FenceQueueStamps-1)];
         job.seq=seq;job.ext_before=q_ext_total_;job.missed_before=q_missed_total_;job.start=job.service=0;job.source=kJobUnknown;job.row=NativeAdrenoFrameRows;
+        uint64_t since=0;
         if(!stampFor(stamp,seq)) {++missed;++q_missed_total_;}
         else {
             uint64_t latency=(now-stamp)&kStampTimeMask;
@@ -481,6 +571,9 @@ void A830Fence::queuePass(uint64_t now)
             uint64_t waited=(at-stamp)&kStampTimeMask;
             if(waited>kStampTimeMask/2)waited=0;
             const uint64_t stamped=at-waited;
+            since=__atomic_load_n(&q_since_[seq&(A830FenceQueueStamps-1)],__ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if(__atomic_load_n(&q_stamps_[seq&(A830FenceQueueStamps-1)],__ATOMIC_RELAXED)!=stamp)since=0;   /* a later job's by now */
             job.start=q_done_at_>stamped?q_done_at_:stamped;
             job.service=at-job.start;
             job.source=sourceOf(stamp);
@@ -505,6 +598,12 @@ void A830Fence::queuePass(uint64_t now)
             }
         }
         q_done_at_=at;
+        QueueRun &run=q_runs_[seq&(A830FenceQueueStamps-1)];
+        __atomic_store_n(&run.seq,0u,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&run.since,since,__ATOMIC_RELAXED);
+        __atomic_store_n(&run.done,at,__ATOMIC_RELAXED);
+        __atomic_store_n(&run.seq,seq,__ATOMIC_RELEASE);
         /* UniXNU-piano (2026-12-13): the CP-side timing of this seqno, after the fence acquire above showed its work complete. */
         if(config_.timing)cpSample(seq,now,polled,stamp,i+1==count);
     }
@@ -517,6 +616,7 @@ void A830Fence::queuePass(uint64_t now)
         }
     });
     __atomic_store_n(&q_seen_,seen,__ATOMIC_RELEASE);
+    publishFencePage();
     if(polled)__atomic_store_n(&q_polled_,1u,__ATOMIC_RELAXED);   /* seen without the fence interrupt: batched passes (4.13.5) */
     if(measured)__atomic_fetch_add(&q_sum_,measured<<kSumBits|sum,__ATOMIC_RELAXED);
     if(longest)atomicMax(&q_max_,longest);
@@ -539,6 +639,18 @@ void A830Fence::cpSample(uint32_t seq,uint64_t now,bool polled,uint64_t stamp,bo
     uint64_t start=0,end=0,done=0;
     if(!a830cptiming::Read(config_.timing,seq,&start,&end,&done)) {timing_.Miss();return;}
     timing_.Add(start,end,done,now,stampFor(stamp,seq),stamp&kStampTimeMask,newest,polled);
+}
+
+bool A830Fence::ran(uint32_t seq,A830Run *run)
+{
+    /* The interrupt wakes a waiter before it accounts. */
+    if(static_cast<int32_t>(queueSeen()-seq)<0)queueCompleted(a830Now(),polling());
+    const QueueRun &slot=q_runs_[seq&(A830FenceQueueStamps-1)];
+    if(!seq || __atomic_load_n(&slot.seq,__ATOMIC_ACQUIRE)!=seq)return false;
+    run->since=__atomic_load_n(&slot.since,__ATOMIC_RELAXED);
+    run->done=__atomic_load_n(&slot.done,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return run->since && __atomic_load_n(&slot.seq,__ATOMIC_RELAXED)==seq;
 }
 
 #ifdef ADRENO830_MACOS
@@ -600,6 +712,7 @@ void A830Fence::queueRestart()
     /* What finished before the stop first, with its stamps. Nothing is on a ring from here to the restart, so nobody stamps. */
     queueCompleted(a830Now(),false);
     for(uint64_t &stamp:q_stamps_)__atomic_store_n(&stamp,uint64_t(0),__ATOMIC_RELEASE);
+    q_busy_since_=0;
     __atomic_store_n(&q_restart_,1u,__ATOMIC_RELEASE);
 #ifdef ADRENO830_MACOS
     timing_.InvalidateDispatchClock();
