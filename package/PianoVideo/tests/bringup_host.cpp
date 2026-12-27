@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Host tests of PianoVideo levels 2-4 (V1-V3: VideoBringup.h and the headers under it) against one model of the SoC:
 //   - GCC's video branches; VIDEO_CC (PLL0 that locks only when configured and running, the shared RCG whose update completes only
 //     on a running source, GDSCs whose CFG reports power-up/down, branches that run only inside a powered GDSC on a running RCG, the

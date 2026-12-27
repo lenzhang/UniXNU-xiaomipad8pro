@@ -10,6 +10,15 @@ int main()
   testram::bind();
   {
     Run x;
+    CHECK(x.go() == kOk);
+    x.m->lines.clear();
+    CHECK(x.b->teardown(&x.mem) == kOk && x.m->allOff() && !x.b->dmaHeld);
+    std::printf("healthy teardown %zu lines\n", x.m->lines.size());
+    for (const auto &line : x.m->lines) std::printf("%s\n", line.c_str());
+    CHECK(x.m->lines.empty());
+  }
+  {
+    Run x;
     x.m->pixelTableAvailable = true;
     CHECK(x.go() == kOk);
     auto &b = *x.b;

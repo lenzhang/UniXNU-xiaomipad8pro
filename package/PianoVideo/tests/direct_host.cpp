@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
 // Copyright (c) 2026 Leo Zhang.
 // Direct output (VideoDirect.h): the layout predicate against CoreVideo's measured layouts, the leaf retargeting walked as
 // the SMMU would, and the slot choice.
