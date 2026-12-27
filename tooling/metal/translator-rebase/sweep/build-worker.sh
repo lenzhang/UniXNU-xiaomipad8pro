@@ -6,7 +6,7 @@ build=${2:?worker build directory}
 scripts=$(cd "$(dirname "$0")" && pwd -P)
 mkdir -p "$build/src"
 build=$(cd "$build" && pwd -P)
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 cp "$scripts/worker.rs" "$build/src/main.rs"
 cp "$tree/Cargo.lock" "$tree/rust-toolchain.toml" "$build/"
 python3 - "$build/Cargo.toml" "$tree" <<'PY'
@@ -30,4 +30,4 @@ serde_json = "1"
 ''')
 PY
 cd "$build"
-CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$build/target"} cargo build --release --offline
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$build/target"} cargo build --release

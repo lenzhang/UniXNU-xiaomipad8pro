@@ -19,13 +19,12 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 MODE=${1:---dry-run}
 TIP_ARG=${2:?usage: build-ram84.sh [--dry-run|--build] TIP}
 case "$MODE" in --dry-run|--build) ;; *) echo "usage: build-ram84.sh [--dry-run|--build] TIP" >&2; exit 64;; esac
-SCRATCH=${PIANO_SCRATCH:-$HOME/scratch}
-REPO=${PIANO_REPO:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/UniXNU-piano}
 WT=$(cd "$HERE/../../.." && pwd -P)
-R=${RELEASE84_WT:-$SCRATCH/wt-s36p55}
+REPO=${PIANO_REPO:-$WT}
+R=${RELEASE84_WT:-$REPO}
 STEP=${RAM84_BASE_STEP:-84}
 KIT=${RAM84_BASE_KIT:-$R/out/step36p$STEP-pad1}
-KCD=${KC84_KIT:-/Volumes/extssd2tb/scratch/s36p84-staging/audited-kcs-s36p84}
+KCD=${KC84_KIT:-$REPO/out/audited-kcs-s36p84}
 LOADER_TIP=${LOADER_TIP:-bbf46a28f}
 PD=$REPO/private/host-checks/20261217-display
 OUT=${RAM84_OUT:-$WT/out/ram84-pad1}
@@ -65,7 +64,7 @@ print('RAM84 base ESP', image_sha[:16], 'installed' if image_sha == installed['s
 PY
 mkdir -p "$OUT"/{esp,fd,inputs,adt,args,logs,tools,esp-x}
 cp -p "$HERE"/../step79/ramtools/*.py "$OUT/tools/"
-export MTOOLS_SKIP_CHECK=1 PATH=/opt/homebrew/bin:$HOME/.local/bin:$PATH
+export MTOOLS_SKIP_CHECK=1
 mcopy -s -n -i "$ESPD/esp.img" ::/EFI "$OUT/esp-x/"
 U=$OUT/esp-x/EFI/UniXNU
 cp -p "$U"/Payloads/k273/* "$U/piano-sensors.pack" "$U/unixnu.toml" "$OUT/esp/"

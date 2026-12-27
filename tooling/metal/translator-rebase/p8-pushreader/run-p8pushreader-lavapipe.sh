@@ -64,7 +64,7 @@ gmi() {
     shift
     local cache="$root/cache-$label" trace="$root/gmi-$label"
     mkdir -p "$cache" "$trace"
-    /opt/homebrew/bin/genv DYLD_INSERT_LIBRARIES="$injector" GMI_NAM="$nam" GMI_TURNIP="$icd" \
+    genv DYLD_INSERT_LIBRARIES="$injector" GMI_NAM="$nam" GMI_TURNIP="$icd" \
         GMI_NAM_CACHE="$cache/" NATIVE_METAL_SHARED_CACHE_DIR="$cache" GMI_DIR="$trace" \
         GMI_FRAMES= GMI_STAGING_MB=1 "$@" || return
     awk -v "path=own NAM $nam (Turnip $icd,"         'index($0, path) && /class NativeBridgeMetalDevice$/ {print; found=1} END {exit !found}' "$trace"/gmi-*.log

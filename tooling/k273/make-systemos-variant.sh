@@ -51,7 +51,7 @@ sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 echo "checking the pinned image's sha256" >&2
 [ "$(sha "$PINNED")" = "$PINNED_SHA" ] || { echo "$PINNED: sha256 is not $PINNED_SHA" >&2; exit 1; }
 
-WORK=$(mktemp -d /tmp/systemos-variant.XXXXXX)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/systemos-variant.XXXXXX")
 WHOLE=""
 cleanup() {
   if [ -n "$WHOLE" ]; then

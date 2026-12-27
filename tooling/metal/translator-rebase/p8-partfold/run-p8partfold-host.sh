@@ -40,7 +40,7 @@ sim() {
     for arg in "$@"; do
         args+=("${arg//@CACHE@/$cache}")
     done
-    check "$label" /opt/homebrew/bin/genv "DYLD_INSERT_LIBRARIES=$shim" "NATIVE_METAL_SHARED_CACHE_DIR=$cache" "$executable" "${args[@]}"
+    check "$label" genv "DYLD_INSERT_LIBRARIES=$shim" "NATIVE_METAL_SHARED_CACHE_DIR=$cache" "$executable" "${args[@]}"
 }
 sim a830 "$probes/bridge-smoke" "$nam" "$icd" @CACHE@
 sim icb "$probes/icb-check" "$nam" "$icd" @CACHE@ --submission-only
@@ -50,6 +50,6 @@ sim compiler "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@
 check compiler-marker grep -Fx 'PASS: MTLLibraryErrorDomain / MTLLibraryErrorCompileFailure' "$logs/p8partfold-exact-compiler.log"
 sim bc "$probes/bc-capability-host" "$nam" "$icd" @CACHE@
 sim compiler-stress "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@ --stress
-sim compiler-unreachable /opt/homebrew/bin/genv NATIVE_METAL_COMPILER_SERVICE=com.apple.MTLCompilerService.Unreachable "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@ --transport-failure
-sim compiler-inproc /opt/homebrew/bin/genv NATIVE_METAL_INPROC_COMPILER=1 "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@
+sim compiler-unreachable genv NATIVE_METAL_COMPILER_SERVICE=com.apple.MTLCompilerService.Unreachable "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@ --transport-failure
+sim compiler-inproc genv NATIVE_METAL_INPROC_COMPILER=1 "$probes/oop-compiler-check" "$nam" "$icd" @CACHE@
 exit "$failed"
