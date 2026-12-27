@@ -4,6 +4,9 @@
 // shape, the stream guard, the single-producer ring with its overrun and underrun handling.
 //   cc -std=c11 -Wall -Wextra -Werror pcm_host.c ../AudioSafety.c -lm && ./a.out
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
