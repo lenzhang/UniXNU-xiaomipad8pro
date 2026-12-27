@@ -18,6 +18,7 @@ sys.path.insert(0, str(HERE))
 import account_seed as seed  # noqa: E402
 
 HOME = 'Users/local'
+WORD = 'secret'
 ACCOUNT = f'{seed.USERS}/local.plist'
 SYSTEM_GLOBAL = seed.GLOBAL
 USER_GLOBAL = f'{HOME}/{seed.GLOBAL}'
@@ -32,7 +33,7 @@ ORIGINALS |= {seed.STAFF: plistlib.dumps({'name': ['staff'], 'gid': ['20'], 'use
 
 
 def seeded(originals=None, **settings):
-    entries = seed.files({'user': 'local', 'password': 'secret', **settings}, originals or {})
+    entries = seed.files({'user': 'local', 'password': WORD, **settings}, originals or {})
     return {path: (plistlib.loads(data) if path.endswith('.plist') else data, mode, uid, gid)
             for path, data, mode, uid, gid in entries}
 
@@ -52,7 +53,7 @@ class Account(unittest.TestCase):
         entries = seeded(ORIGINALS)
         record, *owner = entries[ACCOUNT]
         self.assertEqual(owner, [0o600, 0, 0])
-        self.assertEqual((record['uid'], record['gid'], record['home']), (['501'], ['20'], ['/Users/local']))
+        self.assertEqual((record['uid'], record['gid'], record['home']), (['501'], ['20'], ['/' + HOME]))
         for group in (seed.STAFF, seed.ADMIN):
             members, *owner = entries[group]
             self.assertEqual(owner, [0o600, 0, 0])
