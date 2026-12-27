@@ -1,0 +1,543 @@
+Subject: k27: use Clutch group interactivity in Piano's AMP chooser
+
+The Oryon build sets CONFIG_SCHED_EDGE_OPT_OUT. Preserve its two
+AMP queues, placement policy, fixed and bound precedence and urgency.
+Apply 0188 to the unbound timeshare candidates at AMP's best priority.
+Use Clutch's group history across psets, including FG and IN separately,
+without changing the AMP bucket numbers used by the power controller.
+
+Adapted from yzddmr6/onepluspad-2pro-macos ad43594151adce5ef4c0b2143ec8626ac384c92c
+and the group accounting of XNU ac9718fb1af618d5ce8678d0dc6e8a58f252216f.
+See NOTICE-full-spm-1227.md.
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0024-x1e-ui-critical-tg-and-strict-timers.patch
+
+diff --git a/osfmk/kern/piano_amp_interactivity.h b/osfmk/kern/piano_amp_interactivity.h
+new file mode 100644
+index 000000000..b96c28ace
+--- /dev/null
++++ b/osfmk/kern/piano_amp_interactivity.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/* Piano's AMP adapter for the XNU Clutch group counters. */
++#ifndef _KERN_PIANO_AMP_INTERACTIVITY_H_
++#define _KERN_PIANO_AMP_INTERACTIVITY_H_
++
++/* AMP combines FG and IN in th_sched_bucket. Keep separate Clutch histories. */
++enum { AMP_SKIP, AMP_FG, AMP_IN, AMP_DF, AMP_UT, AMP_BG, AMP_BUCKETS };
++
++typedef union {
++	struct { uint64_t count, stamp; };
++	unsigned __int128 packed;
++} piano_amp_counter_t;
++
++typedef union {
++	struct { uint64_t used, blocked; };
++	unsigned __int128 packed;
++} piano_amp_cpu_t;
++
++struct piano_amp_bucket {
++	piano_amp_cpu_t cpu;
++	piano_amp_counter_t running, pending, score;
++	/* Protected by the respective pset locks. */
++	uint32_t queued[MAX_CPU_CLUSTERS];
++};
++
++struct piano_amp_group {
++	struct piano_amp_bucket bucket[AMP_BUCKETS - 1];
++};
++
++struct piano_amp_group *piano_amp_group(struct thread_group *);
++void piano_amp_init_group(struct piano_amp_group *);
++void piano_amp_run_change(thread_t, struct thread_group *, bool);
++void piano_amp_charge(thread_t, uint32_t);
++
++#endif
+diff --git a/osfmk/kern/piano_amp_interactivity.inc b/osfmk/kern/piano_amp_interactivity.inc
+new file mode 100644
+index 000000000..070976b6b
+--- /dev/null
++++ b/osfmk/kern/piano_amp_interactivity.inc
+@@ -0,0 +1,248 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/* Included by sched_amp.c on Piano. The two psets share each group's history. */
++#include <kern/sched_clutch_interactivity.h>
++#include <kern/piano_amp_interactivity.h>
++
++/* sched_clutch.c: interactive_pri, adjust threshold / ratio, pending deltas
++ * and thread quantums in bucket order. Use the target's Mach timebase. */
++enum { AMP_PRI = 8, AMP_WINDOW_US = 500000, AMP_RATIO = 10 };
++static uint64_t amp_window, amp_delay[AMP_BUCKETS], amp_quantum[AMP_BUCKETS];
++static uint32_t amp_load[AMP_BUCKETS];
++
++static void
++piano_amp_init(void)
++{
++	static const uint32_t delay_us[] = { 0, 10000, 37500, 75000, 150000, 250000 };
++#if XNU_TARGET_OS_OSX
++	static const uint32_t quantum_us[] = { 0, 10000, 10000, 10000, 4000, 2000 };
++#else
++	static const uint32_t quantum_us[] = { 0, 10000, 8000, 6000, 4000, 2000 };
++#endif
++	sched_amp_init();
++	clock_interval_to_absolutetime_interval(AMP_WINDOW_US, NSEC_PER_USEC, &amp_window);
++	for (int i = AMP_FG; i < AMP_BUCKETS; i++) {
++		clock_interval_to_absolutetime_interval(delay_us[i], NSEC_PER_USEC, &amp_delay[i]);
++		clock_interval_to_absolutetime_interval(quantum_us[i], NSEC_PER_USEC, &amp_quantum[i]);
++	}
++}
++
++void
++piano_amp_init_group(struct piano_amp_group *group)
++{
++	/* thread_group_create_and_retain zeroes the allocation before publication. */
++	for (int i = AMP_FG; i < AMP_BUCKETS; i++) {
++		struct piano_amp_bucket *b = &group->bucket[i - 1];
++		b->cpu.blocked = amp_window;
++		b->running.stamp = b->pending.stamp = UINT64_MAX;
++		b->score.count = 2 * AMP_PRI;
++	}
++}
++
++static inline struct piano_amp_bucket *
++piano_amp_bucket(struct thread_group *tg, uint8_t bucket)
++{
++	assert(bucket >= AMP_FG && bucket < AMP_BUCKETS);
++	return &piano_amp_group(tg)->bucket[bucket - 1];
++}
++
++static inline uint8_t
++piano_amp_class(thread_t thread)
++{
++	if (thread->sched_mode != TH_MODE_TIMESHARE) {
++		return AMP_SKIP;
++	}
++	int pri = thread->base_pri;
++	if (pri > BASEPRI_USER_INITIATED) {
++		return AMP_FG;
++	}
++	if (pri > BASEPRI_DEFAULT) {
++		return AMP_IN;
++	}
++	if (pri > BASEPRI_UTILITY) {
++		return AMP_DF;
++	}
++	return pri > MAXPRI_THROTTLE ? AMP_UT : AMP_BG;
++}
++
++/* Use priority.c's existing sched_tick_delta, never a second clock sample. */
++void
++piano_amp_charge(thread_t thread, uint32_t delta)
++{
++	uint8_t bucket = thread->th_amp_run_bucket;
++	if (bucket && delta && thread->bound_processor == PROCESSOR_NULL) {
++		struct piano_amp_bucket *b = piano_amp_bucket(thread->thread_group, bucket);
++		os_atomic_add(&b->cpu.used, MIN(delta, amp_window), relaxed);
++	}
++}
++
++/* Thread lock held. Called before changing the group pointer, and on
++ * runnable, blocked and QoS transitions. Count the whole group's sleep
++ * only when its last runnable member blocks, as in Clutch. */
++void
++piano_amp_run_change(thread_t thread, struct thread_group *next, bool runnable)
++{
++	uint8_t from = thread->th_amp_run_bucket;
++	uint8_t to = runnable && next ? piano_amp_class(thread) : AMP_SKIP;
++	if (from == to && (!from || next == thread->thread_group)) {
++		return;
++	}
++
++	piano_amp_counter_t old, updated;
++	uint64_t now = mach_absolute_time();
++	if (from) {
++		/* Close the old accounting interval before its owner changes.
++		 * Preserve the same timeshare totals as sched_clutch_thread_tick_delta. */
++		uint32_t delta;
++		sched_tick_delta(thread, delta);
++		if (thread->pri_shift < INT8_MAX) {
++			thread->sched_usage += delta;
++		}
++		thread->cpu_delta += delta;
++		piano_amp_charge(thread, delta);
++		struct piano_amp_bucket *b = piano_amp_bucket(thread->thread_group, from);
++		os_atomic_rmw_loop(&b->running.packed, old.packed, updated.packed, relaxed, {
++			updated.count = old.count - 1;
++			updated.stamp = updated.count ? old.stamp : now;
++		});
++	}
++	thread->th_amp_run_bucket = to;
++	if (to) {
++		struct piano_amp_bucket *b = piano_amp_bucket(next, to);
++		os_atomic_rmw_loop(&b->running.packed, old.packed, updated.packed, relaxed, {
++			updated.count = old.count + 1;
++			updated.stamp = UINT64_MAX;
++		});
++		if (!old.count && now > old.stamp) {
++			os_atomic_add(&b->cpu.blocked, MIN(now - old.stamp, amp_window), relaxed);
++		}
++	}
++}
++
++/* Snapshot under the pset lock. AMP can change base priority before
++ * removing the thread, so unlink must use its enqueue bucket. */
++static void
++piano_amp_enqueue(processor_set_t pset, thread_t thread)
++{
++	uint8_t bucket = thread->th_amp_run_bucket;
++	thread->th_amp_queued_bucket = bucket;
++	if (!bucket) {
++		return;
++	}
++	struct piano_amp_bucket *b = piano_amp_bucket(thread->thread_group, bucket);
++	if (b->queued[pset->cluster_id]++ == 0) {
++		os_atomic_inc(&amp_load[bucket], relaxed);
++	}
++	uint64_t now = mach_absolute_time();
++	piano_amp_counter_t old, updated;
++	os_atomic_rmw_loop(&b->pending.packed, old.packed, updated.packed, relaxed, {
++		updated.count = old.count + 1;
++		updated.stamp = old.count ? old.stamp : now;
++	});
++}
++
++/* Removing or migrating a peer is not service for the remaining threads. */
++static void
++piano_amp_unlink(processor_set_t pset, thread_t thread, bool dispatched, uint64_t now)
++{
++	uint8_t bucket = thread->th_amp_queued_bucket;
++	if (!bucket) {
++		return;
++	}
++	struct piano_amp_bucket *b = piano_amp_bucket(thread->thread_group, bucket);
++	piano_amp_counter_t old, updated;
++	os_atomic_rmw_loop(&b->pending.packed, old.packed, updated.packed, relaxed, {
++		updated.count = old.count - 1;
++		updated.stamp = !updated.count ? UINT64_MAX :
++		    (dispatched ? MAX(now, old.stamp) : old.stamp);
++	});
++	if (--b->queued[pset->cluster_id] == 0) {
++		os_atomic_dec(&amp_load[bucket], relaxed);
++	}
++	thread->th_amp_queued_bucket = AMP_SKIP;
++}
++
++static uint8_t
++piano_amp_score(thread_t thread, uint64_t now)
++{
++	uint8_t bucket = thread->th_amp_queued_bucket;
++	struct thread_group *tg = thread->thread_group;
++	struct piano_amp_bucket *b = piano_amp_bucket(tg, bucket);
++	uint8_t floor = 0;
++	if (bucket <= AMP_DF && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL)) {
++		floor = bucket == AMP_DF ? AMP_PRI : 2 * AMP_PRI;
++	}
++	piano_amp_counter_t last, old, updated;
++	last.packed = os_atomic_load_wide(&b->score.packed, relaxed);
++	if (last.stamp >= now) {
++		return MAX(floor, (uint8_t)last.count);
++	}
++
++	uint64_t interval = amp_delay[bucket] + os_atomic_load(&amp_load[bucket], relaxed) * amp_quantum[bucket];
++	uint8_t pending;
++	os_atomic_rmw_loop(&b->pending.packed, old.packed, updated.packed, relaxed, {
++		pending = now > old.stamp ? sched_clutch_pending_intervals(now - old.stamp, interval) : 0;
++		if (!pending) {
++			os_atomic_rmw_loop_give_up();
++		}
++		updated.count = old.count;
++		updated.stamp = now - (now - old.stamp) % interval;
++	});
++
++	piano_amp_cpu_t cpu, adjusted;
++	os_atomic_rmw_loop(&b->cpu.packed, cpu.packed, adjusted.packed, relaxed, {
++		adjusted = cpu;
++		if (cpu.used + cpu.blocked >= amp_window) {
++			adjusted.used /= AMP_RATIO;
++			adjusted.blocked /= AMP_RATIO;
++		} else if (!pending) {
++			os_atomic_rmw_loop_give_up();
++		}
++		sched_clutch_cpu_pending_adjust(&adjusted.used, &adjusted.blocked, pending,
++		    AMP_PRI, (uint8_t)last.count, amp_window / AMP_RATIO);
++	});
++	uint8_t score = sched_clutch_score_from_pair(adjusted.used, adjusted.blocked, AMP_PRI, (uint8_t)last.count);
++	os_atomic_rmw_loop(&b->score.packed, old.packed, updated.packed, relaxed, {
++		if (old.stamp >= now) {
++			updated = old;
++			os_atomic_rmw_loop_give_up();
++		}
++		updated.count = MAX(score, floor);
++		updated.stamp = now;
++	});
++	return MAX(floor, (uint8_t)updated.count);
++}
++
++/* AMP owns the priority bitmap, preemption and placement. Compare only
++ * candidates at the winning unbound priority. Preserve queue order on
++ * equal scores and never pass a fixed-priority thread. */
++static thread_t
++piano_amp_dispatch(processor_set_t pset)
++{
++	run_queue_t rq = &pset->pset_runq;
++	thread_t best = run_queue_peek(rq);
++	if (!best->th_amp_queued_bucket) {
++		return run_queue_dequeue(rq, SCHED_HEADQ);
++	}
++	uint64_t now = mach_absolute_time();
++	circle_queue_t queue = &rq->queues[rq->highq];
++	if (circle_queue_first(queue) != circle_queue_last(queue)) {
++		thread_t candidate;
++		uint8_t high = 0;
++		cqe_foreach_element(candidate, queue, runq_links) {
++			if (!candidate->th_amp_queued_bucket) {
++				break;
++			}
++			uint8_t score = piano_amp_score(candidate, now);
++			if (score > high) {
++				best = candidate;
++				high = score;
++				if (high == 2 * AMP_PRI) {
++					break;
++				}
++			}
++		}
++	}
++	piano_amp_unlink(pset, best, true, now);
++	run_queue_remove(rq, best);
++	return best;
++}
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+index fef1f43c0..63c593f69 100644
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -485,6 +485,10 @@ struct thread {
+ 	bool                    wake_active;    /* wake event on stop */
+ 	bool                    at_safe_point;  /* thread_abort_safely allowed */
+ 	uint8_t                 sched_saved_run_weight;
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	uint8_t                 th_amp_run_bucket;     /* thread lock */
++	uint8_t                 th_amp_queued_bucket;  /* pset lock */
++#endif
+ #if DEVELOPMENT || DEBUG
+ 	bool                    pmap_footprint_suspended;
+ #endif /* DEVELOPMENT || DEBUG */
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index ab8497fc9..81891bde5 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -39,6 +39,9 @@
+ #include <kern/locks.h>
+ #include <kern/thread_group.h>
+ #include <kern/sched_clutch.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++#include <kern/piano_amp_interactivity.h>
++#endif
+ #include <kern/sched_rt.h>
+
+ #if CONFIG_THREAD_GROUPS
+@@ -64,10 +67,20 @@ struct thread_group {
+ 	queue_chain_t           tg_queue_chain;
+ #if CONFIG_SCHED_CLUTCH
+ 	struct sched_clutch     tg_sched_clutch;
++#elif defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	struct piano_amp_group tg_amp;
+ #endif /* CONFIG_SCHED_CLUTCH */
+ 	uint8_t                 tg_machine_data[] __attribute__((aligned(TG_MACHINE_DATA_ALIGN_SIZE)));
+ } __attribute__((aligned(8)));
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++struct piano_amp_group *
++piano_amp_group(struct thread_group *tg)
++{
++	return &tg->tg_amp;
++}
++#endif
++
+ static SECURITY_READ_ONLY_LATE(zone_t) tg_zone;
+ static uint32_t tg_count;
+ static queue_head_t tg_queue;
+@@ -274,7 +287,8 @@ thread_group_create_and_retain(uint32_t flags)
+ 	 * of that structure is tied directly to the lifetime of the thread group.
+ 	 */
+ 	sched_clutch_init_with_thread_group(&(tg->tg_sched_clutch), tg);
+-
++#elif defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__
++	piano_amp_init_group(&tg->tg_amp);
+ #endif /* CONFIG_SCHED_CLUTCH */
+
+ 	lck_mtx_lock(&tg_lock);
+@@ -796,6 +810,9 @@ static void
+ thread_set_resolved_thread_group(thread_t t, struct thread_group *old_tg,
+     struct thread_group *resolved_tg, bool on_self)
+ {
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	piano_amp_run_change(t, resolved_tg, (t->state & (TH_RUN | TH_IDLE)) == TH_RUN);
++#endif
+ 	t->thread_group = resolved_tg;
+
+ 	/* Thread is either running already or is runnable but not on a runqueue */
+@@ -1077,6 +1094,9 @@ thread_set_thread_group(thread_t t, struct thread_group *tg)
+ 		thread_lock(t);
+
+ 		assert((t->options & TH_OPT_IPC_TG_BLOCKED) == 0);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++		piano_amp_run_change(t, tg, (t->state & (TH_RUN | TH_IDLE)) == TH_RUN);
++#endif
+ 		t->thread_group = tg;
+
+ 		KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_SET),
+@@ -1140,6 +1160,9 @@ thread_set_autojoin_thread_group_locked(thread_t t, struct thread_group *tg)
+ 		struct thread_group *old_tg = t->thread_group;
+ 		struct thread_group *home_tg = thread_group_get_home_group(t);
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++		piano_amp_run_change(t, resolved_tg, (t->state & (TH_RUN | TH_IDLE)) == TH_RUN);
++#endif
+ 		t->thread_group = resolved_tg;
+
+ 		KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_SET),
+diff --git a/osfmk/kern/priority.c b/osfmk/kern/priority.c
+index 0023ac6ef..6fdc64cdf 100644
+--- a/osfmk/kern/priority.c
++++ b/osfmk/kern/priority.c
+@@ -79,6 +79,9 @@
+ #include <kern/machine.h>
+ #include <kern/policy_internal.h>
+ #include <kern/sched_clutch.h>
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++#include <kern/piano_amp_interactivity.h>
++#endif
+
+ #ifdef CONFIG_MACH_APPROXIMATE_TIME
+ #include <machine/commpage.h>  /* for commpage_update_mach_approximate_time */
+@@ -489,6 +492,8 @@ lightweight_update_priority(thread_t thread)
+ 		 * as part of the same thread group.
+ 		 */
+ 		sched_clutch_cpu_usage_update(thread, delta);
++#elif defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && CONFIG_THREAD_GROUPS
++		piano_amp_charge(thread, delta);
+ #endif /* CONFIG_SCHED_CLUTCH */
+
+ 		priority = sched_compute_timeshare_priority(thread);
+@@ -682,6 +687,8 @@ update_priority(
+ 		 * as part of the same thread group.
+ 		 */
+ 		sched_clutch_cpu_usage_update(thread, delta);
++#elif defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && CONFIG_THREAD_GROUPS
++		piano_amp_charge(thread, delta);
+ #endif /* CONFIG_SCHED_CLUTCH */
+
+ 		const struct shift_data *shiftp = &sched_decay_shifts[ticks];
+@@ -791,6 +798,9 @@ sched_run_incr(thread_t thread)
+ 	uint32_t new_count = os_atomic_inc(&sched_run_buckets[TH_BUCKET_RUN], relaxed);
+
+ 	sched_incr_bucket(thread->th_sched_bucket);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	piano_amp_run_change(thread, thread->thread_group, true);
++#endif
+
+ 	return new_count;
+ }
+@@ -801,6 +811,9 @@ sched_run_decr(thread_t thread)
+ 	assert((thread->state & (TH_RUN | TH_IDLE)) != TH_RUN);
+
+ 	sched_decr_bucket(thread->th_sched_bucket);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	piano_amp_run_change(thread, thread->thread_group, false);
++#endif
+
+ 	uint32_t new_count = os_atomic_dec(&sched_run_buckets[TH_BUCKET_RUN], relaxed);
+
+@@ -869,6 +882,12 @@ sched_update_thread_bucket(thread_t thread)
+ 		break;
+ 	}
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	/* A move between FG and IN does not change AMP's th_sched_bucket. */
++	if ((thread->state & (TH_RUN | TH_IDLE)) == TH_RUN) {
++		piano_amp_run_change(thread, thread->thread_group, true);
++	}
++#endif
+ 	if (old_bucket != new_bucket) {
+ 		thread->th_sched_bucket = new_bucket;
+ 		thread->pri_shift = sched_pri_shifts[new_bucket];
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index 9503168a0..5dcae2b1d 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -124,9 +124,17 @@ sched_amp_thread_eligible_for_pset(thread_t thread, processor_set_t pset);
+ static void
+ sched_amp_cpu_init_completed(void);
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++#include "piano_amp_interactivity.inc"
++#endif
++
+ const struct sched_dispatch_table sched_amp_dispatch = {
+ 	.sched_name                                     = "amp",
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	.init                                           = piano_amp_init,
++#else
+ 	.init                                           = sched_amp_init,
++#endif
+ 	.timebase_init                                  = sched_timeshare_timebase_init,
+ 	.processor_init                                 = sched_amp_processor_init,
+ 	.pset_init                                      = sched_amp_pset_init,
+@@ -613,6 +621,11 @@ sched_amp_choose_thread(
+ 		chosen_runq = main_runq;
+ 	}
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	if (chosen_runq == main_runq) {
++		return piano_amp_dispatch(pset);
++	}
++#endif
+ 	return run_queue_dequeue(chosen_runq, SCHED_HEADQ);
+ }
+
+@@ -625,6 +638,11 @@ sched_amp_processor_enqueue(
+ 	run_queue_t     rq = amp_runq_for_thread(processor, thread);
+ 	boolean_t       result;
+
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++	if (rq == amp_main_runq(processor)) {
++		piano_amp_enqueue(processor->processor_set, thread);
++	}
++#endif
+ 	result = run_queue_enqueue(rq, thread, options);
+ 	thread_set_runq_locked(thread, processor);
+
+@@ -769,6 +787,9 @@ sched_amp_processor_queue_shutdown(processor_t processor, struct pulled_thread_q
+ 	if (pset->online_processor_count == 0 || !pset_is_recommended(pset)) {
+ 		while (rq->count > 0) {
+ 			thread_t thread = run_queue_dequeue(rq, SCHED_HEADQ);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++			piano_amp_unlink(pset, thread, false, 0);
++#endif
+ 			pulled_thread_queue_enqueue(threadq, thread);
+ 		}
+ 	}
+@@ -791,6 +812,11 @@ sched_amp_processor_queue_remove(
+ 		 * that run queue.
+ 		 */
+ 		run_queue_t rq = amp_runq_for_thread(processor, thread);
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++		if (rq == amp_main_runq(processor)) {
++			piano_amp_unlink(pset, thread, false, 0);
++		}
++#endif
+ 		run_queue_remove(rq, thread);
+ 	} else {
+ 		/*
+@@ -843,7 +869,11 @@ sched_amp_steal_thread(processor_set_t pset)
+ 		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
+ 		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
+ 		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {
++#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
++			thread = piano_amp_dispatch(pset);
++#else
+ 			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
++#endif
+ 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
+ 			SCHED(update_pset_load_average)(pset, 0);
+ 		}
