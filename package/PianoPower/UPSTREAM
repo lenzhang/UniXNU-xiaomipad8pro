@@ -169,7 +169,7 @@ and IOPMrootDomain.cpp (APSL, facts only).
 yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
   drivers/soc/power/UsbcPan.h -> package/PianoPower/PianoMca.c (BSD-2-Clause-Patent portions).
   Linux drivers/soc/qcom/pmic_glink_altmode.c protocol. Adapted to PianoMca.h/C codec, per-port
-  replay bits; the replays pause up to 64 s where the donor repeats every second. PianoPower.cpp and PortEvents.c/h, package/include/PianoAdspContract.h
+  replay bits; every second as the donor, the replays taking turns between the ports and the enable. PianoPower.cpp and PortEvents.c/h, package/include/PianoAdspContract.h
   and package/PianoDp/{PianoDp.cpp,DpAuxEngine.cpp,DpConnector.h,DpPort.h} implement Piano's own
   sequence-tagged DIO completion before ACK with a bounded escape. UsbcObservation.h and
   package/include/PianoUsbcArbiter.h use the same bounded route prefix as the USB/DP parsers.

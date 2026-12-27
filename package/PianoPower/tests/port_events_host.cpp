@@ -100,16 +100,11 @@ int main()
     CHECK(piano_mca_pan_next(&m, out) == PIANO_MCA_PAN_REQUEST_BYTES);
     CHECK(out[12] == PIANO_MCA_PAN_ACK && out[16] == 0);   // command 0x11, argument: port 0
 
-    // Nobody answers: owed until answered. The first replay is immediate, the later ones pause 1, 2, 4 .. 64 s.
-    piano_mca_pan_timeout(&m);
-    CHECK(!piano_mca_pan_pause(&m) && piano_mca_pan_next(&m, out) && out[12] == PIANO_MCA_PAN_ACK && out[16] == 0);
-    CHECK(!piano_mca_pan_next(&m, out));   // one outstanding request
+    // Nobody answers: owed until answered, one request at a time, each after the owner's timer.
     for (unsigned k = 0; k < 300; ++k) {
-        piano_mca_pan_timeout(&m);
-        CHECK(piano_mca_pan_pause(&m) == 1000u << (k < 6 ? k : 6));
         CHECK(!piano_mca_pan_next(&m, out));
-        m.pan_defer = 0;                   // the owner's timer
-        CHECK(piano_mca_pan_next(&m, out) && out[12] == PIANO_MCA_PAN_ACK && out[16] == 0);
+        piano_mca_pan_timeout(&m);
+        CHECK(m.pan_tries == k + 1 && piano_mca_pan_next(&m, out) && out[12] == PIANO_MCA_PAN_ACK && out[16] == 0);
     }
     CHECK(piano_mca_receive(&m, answer, sizeof answer) == McaPanDone && !m.pan_tries && !piano_mca_pan_next(&m, out));
     CHECK(piano_mca_receive(&m, answer, sizeof answer) == McaIgnored);
@@ -142,19 +137,18 @@ int main()
     m.pan_hold = 0;
     CHECK(piano_mca_pan_next(&m, out) && out[16] == 0);
 
-    // A fresh notification does not wait for a replay's pause.
+    // A fresh notification goes before the replays and starts its own count; the replays then take turns.
     piano_mca_pan_timeout(&m);
-    CHECK(piano_mca_pan_next(&m, out));
+    CHECK(piano_mca_pan_next(&m, out) && out[16] == 0 && m.pan_tries == 1);
     piano_mca_pan_timeout(&m);
-    CHECK(m.pan_defer && !piano_mca_pan_next(&m, out));
-    notify(0);
-    CHECK(piano_mca_pan_next(&m, out) && out[16] == 0 && !m.pan_tries);
-    // ... and does not inherit it: unanswered, it is repeated at once, then after 1 s.
+    notify(1);
+    CHECK(piano_mca_pan_next(&m, out) && out[16] == 1 && !m.pan_tries);
     piano_mca_pan_timeout(&m);
-    CHECK(!piano_mca_pan_pause(&m) && piano_mca_pan_next(&m, out) && out[16] == 0);
-    piano_mca_pan_timeout(&m);
-    CHECK(piano_mca_pan_pause(&m) == 1000 && !piano_mca_pan_next(&m, out));
-    m.pan_defer = 0;
+    for (const unsigned port : {0u, 1u, 0u}) {
+        CHECK(piano_mca_pan_next(&m, out) && out[16] == port);
+        piano_mca_pan_timeout(&m);
+    }
+    CHECK(piano_mca_pan_next(&m, out) && out[16] == 1 && piano_mca_receive(&m, answer, sizeof answer) == McaPanDone);
     CHECK(piano_mca_pan_next(&m, out) && out[16] == 0);
 
     // Sleep in the middle of an acknowledgement: the connection stands and the acknowledgement stays due, each once.

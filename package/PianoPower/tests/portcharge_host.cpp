@@ -767,6 +767,14 @@ void admission()
       CHECK(on == !required);
     }
   }
+  // A plain source that refuses the PPS word still has its fixed 9 V object.
+  {
+    test::Options opt;
+    opt.hv = 2; opt.order = opt.caps = opt.stockTable = true;
+    test::Bench plain(test::thirdParty65(0), opt);
+    for (unsigned ma = 500; ma <= 5000; ma += 50) plain.refuse.insert(test::key(PIANO_CHG_PPS, (9000 / 20) << 16 | ma / 50));
+    CHECK(plain.untilOn(40) && plain.bus == 9000 && plain.count(PIANO_CHG_PPS) == 1);
+  }
   for (const char *name : {"os3", "noid"}) {
     piano_fwset_use(name);
     gArgs.mipps = true;

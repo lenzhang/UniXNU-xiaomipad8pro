@@ -69,6 +69,7 @@ package/PianoPower/tests/port_events_host.cpp        # SUITE: package/PianoPower
 package/PianoPower/tests/power_buck_health_stress_host.cpp  # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/portcharge_host.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh (portcharge.sh)
 package/PianoPower/tests/ports_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/pps_buck_hv2_audit_host.cpp # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh

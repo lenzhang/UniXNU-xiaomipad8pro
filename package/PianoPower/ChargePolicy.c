@@ -1275,7 +1275,7 @@ static void strict_fallback(const PianoChargeInput *in, PianoChargeState *s, Pia
 static void buck_request_failed(const PianoChargeConfig *c, const PianoChargeInput *in, PianoChargeState *s,
                                 PianoChargePlan *p, uint8_t reason)
 {
-    if (stock_pd(c) && c->mipps_required && s->volt_want_prop == PIANO_CHG_PPS) {
+    if (stock_pd(c) && s->volt_want_prop == PIANO_CHG_PPS) {
         s->pps_buck_refused = 1;
         s->hv = PIANO_CHG_HV_OFF;
     } else {

@@ -58,3 +58,4 @@ run usbc_host.cpp UsbcRelay PianoMca PianoFwSets
 run arbiter_host.cpp
 run rsc_irq_host.cpp
 run rsc_irq_handoff_host.cpp
+"$P/tests/portcharge.sh"
