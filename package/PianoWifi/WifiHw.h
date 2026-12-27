@@ -1289,9 +1289,9 @@ constexpr uint32_t kRxDescIpv4 = 1u << 10, kRxDescIpv6 = 1u << 11, kRxDescTcp = 
                    kRxDescIpFragment = 1u << 14, kRxDescIpHeader = 1u << 19, kRxDescIpExtension = 1u << 20,
                    kRxDescL4Header = 1u << 21;
 constexpr uint32_t kRxDescL4ChecksumBad = 1u << 18, kRxDescIpChecksumBad = 1u << 19;
-// An A-MSDU's marks: info13 15 the chip's parser gave the MPDU up, 22 the subframe's DA or SA does not fit the MPDU's
+// An A-MSDU's marks: info7 (16 bits at 64) 15 the chip could not take it apart, info13 22 the subframe's DA or SA does not fit the MPDU's
 // addresses; mpdu_start info6 30 the MPDU's QoS control says A-MSDU (one with a single subframe too).
-constexpr uint32_t kRxDescParserError = 1u << 15, kRxDescAmsduAddrMismatch = 1u << 22, kRxDescAmsduPresent = 1u << 30;
+constexpr uint32_t kRxDescInfo7 = 64, kRxDescAmsduParserError = 1u << 15, kRxDescAmsduAddrMismatch = 1u << 22, kRxDescAmsduPresent = 1u << 30;
 constexpr uint32_t kRxDescErrors = (1u << 31) | (1u << 29) | (1u << 28) | (1u << 27) | (1u << 17) | (1u << 16) | (1u << 12);
 constexpr uint32_t kRxDescMsduDone = 1u << 31, kRxDescTidShift = 15, kRxDescTidMask = 0xf;
 constexpr uint32_t kRxDecapRaw = 0, kRxDecapNativeWifi = 1, kRxDecapEthernet = 2, kRxDecap8023 = 3;

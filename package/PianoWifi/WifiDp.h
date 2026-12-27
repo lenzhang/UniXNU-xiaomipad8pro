@@ -1043,7 +1043,7 @@ inline bool deliverBuffer(Dp &dp, RxBufferView &buffer, bool continuation, bool 
   bool forUs = true;
   if (ethernet && amsdu) {
     if (first) now.begin(frame, info13);
-    if (info13 & kRxDescParserError) now.open = false;
+    if (get16(va + kRxDescInfo7) & kRxDescAmsduParserError) now.open = false;
     mpdu.open = now.open && !last;
     forUs = now.open && now.forUs(frame, info13);
     if (!forUs) ++dp.st.rxAmsduDropped;
@@ -1622,7 +1622,7 @@ inline uint32_t dpPollAwdlMo(Dp &dp, const ChipIo &io, DpAwdlMoStats &st, bool d
           else now.open = true;
           now.open = now.open && en0->acceptsMpdu(va);
         }
-        if (amsdu && (info13 & kRxDescParserError)) now.open = false;
+        if (amsdu && (get16(va + kRxDescInfo7) & kRxDescAmsduParserError)) now.open = false;
         mpdu = now;
         const bool forUs = now.open && en0->acceptsFrame(frame) && (!amsdu || now.forUs(frame, info13));
         if (!now.open || (lone && !forUs)) {   // a lone MSDU for another station teaches the dedup nothing

@@ -64,7 +64,7 @@ struct Msdu {
   const uint8_t *ra = kOwn;
   bool amsdu = false, done = true, continues = false;
   uint32_t decap = kRxDecapEthernet, info11 = 0;
-  uint16_t seq = 0;
+  uint16_t seq = 0, info7 = 0;
 };
 
 struct Rig {
@@ -116,6 +116,8 @@ struct Rig {
     const bool first = m.place & kFirst;
     put(va + kRxDescInfo14, m.done ? kRxDescMsduDone : 0);
     put(va + kRxDescInfo13, m.info13);
+    va[64] = uint8_t(m.info7);
+    va[65] = uint8_t(m.info7 >> 8);
     const uint32_t info5 = (first ? kRxDescFirstMsdu : 0) | (m.place & kLast ? kRxDescLastMsdu : 0) | 2u << kRxDescL3PadShift;
     va[kRxDescInfo5] = uint8_t(info5);
     va[kRxDescInfo5 + 1] = uint8_t(info5 >> 8);
@@ -234,7 +236,9 @@ static void testAmsduRules()
     run("EAPOL to another group", {a, eapol(b, kGroup), c}, {0, 2}, split);
     run("an errored first", {flags(a, 1u << 12), b, c}, {}, split);
     run("an errored later one", {a, flags(b, 1u << 29), c}, {0}, split);
-    run("the parser gave it up", {flags(a, 1u << 15), b, c}, {}, split);
+    run("the chip could not take it apart", {with(a, [](Msdu &m) { m.info7 = 1u << 15; }), b, c}, {}, split);
+    run("nor its later part", {a, with(b, [](Msdu &m) { m.info7 = 1u << 15; }), c}, {0}, split);
+    run("the parser's general flag (ath12k drops nothing for it)", {flags(a, 1u << 15), b, c}, {0, 1, 2}, split);
     run("a first not done", {with(a, [](Msdu &m) { m.done = false; }), b, c}, {}, split);
     run("a first of another decapsulation", {with(a, [](Msdu &m) { m.decap = kRxDecapRaw; }), b, c}, {}, split);
     run("a first over two buffers", {with(a, [](Msdu &m) { m.continues = true; }), a, b, c}, {}, split);
@@ -311,6 +315,9 @@ static void testMonitorOther()
   run({change(a, kOther, 0x140), b, c}, {1, 2});
   run({change(a, kOther, 0x140), b, c}, {});                                                 // its key was learned all the same
   run({Msdu{.frame = frameTo(kOwn, 80, 5), .seq = 0x150}}, {0});
+  Msdu broken = change(a, kOwn, 0x160);
+  broken.info7 = 1u << 15;
+  run({broken, b, c}, {});
   CHECK(stats.errLinksReturned == link && stats.errRecycled == stats.errMsdus && !stats.errBadCookie);
 }
 
