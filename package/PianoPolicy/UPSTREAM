@@ -1,4 +1,6 @@
-PianoPolicy is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). The empty index reply in Smc.h
+PianoPolicy is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE), but for the change below. What it is based on:
+
+The empty index reply in Smc.h
 adapts drivers/soc/power/SmcChargeLimit.h from yzddmr6/onepluspad-2pro-macos,
 7c40bbe96f74dff9dc4e0356670258a181b3ed81 at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
@@ -7,7 +9,13 @@ See LICENSES/BSD-2-Clause-Patent.txt.
 CHLS in Smc.h and AppleSmc.cpp adapts drivers/soc/power/{AppleSMCBridge.cpp,AppleSMCBridge.h,SmcChargeLimit.h}
 at the same commit and licence. The shared client forwards to PianoPower. See
 package/PianoPower/NOTICE.full-stats-1227.md for revisions and licences.
-Piano keeps its existing class, admission, direct keys and counters. Other references:
+Piano keeps its existing class, admission, direct keys and counters.
+
+yzddmr6/onepluspad-2pro-macos, commit e137b8fe7d42d0c9f86b0fc032254a768ea124b3 (BSD-2-Clause-Patent; its Sm8750Policy
+  derives from this package): drivers/common/policy/Sm8750Policy/{Policy.h,Sm8750Policy.cpp,tests/policy_host.cpp}: a closed cover
+  on external power left to macOS's clamshell rule, no demand sleep. Adapted: Piano's battery display-off choice stays.
+
+Other references:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoKeyboard: its published properties (piano-keyboard-hall, -attached, -status, kIOMessageServicePropertyChange) and

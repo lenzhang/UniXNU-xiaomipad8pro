@@ -10,10 +10,12 @@
 // requests (display wake), sleep now (the power key), PianoThermal's profile, PianoA830's GPU ceiling (client 1 of its slots).
 //
 // The rules (Ubuntu's, docs/ubuntu-history/device.md 2.2-2.3 and kernel.md 2.3/2.9, as behaviour):
-//   cover closed on battery          -> system sleep, only with system sleep on, the cover-open wake armed (piano-sleep-wake bit 2)
-//                                       and the cover seen open since boot; else, and on external power, lock only (no sleep)
+//   cover closed                     -> macOS's clamshell rule, only with system sleep on, the cover-open wake armed
+//                                       (piano-sleep-wake bit 2) and the cover seen open since boot; else lock only (no sleep).
+//                                       The rule is a Mac's: sleep, but not on external power with an external display (powerd
+//                                       holds the clamshell off then, and WindowServer turns only the panel off)
 //                                       (2026-11-29, piano-power-settings: machdep.piano_policy_lid_sleep_batt=0 makes the battery
-//                                       close lock only too, "display off"; machdep.piano_policy_lid_sleep_ac=1 makes the AC one sleep)
+//                                       close lock only, "display off")
 //   cover opened                     -> clamshell open and a user-active request (the display wakes; from a suspend 0062 wakes)
 //   keyboard status (gpio95) rising  -> display wake, only while the display is off, the cover open and attached, and the display
 //                                       has been off for the hold-off (1 s); never gpio97 (not an input here at all)
@@ -55,8 +57,6 @@ constexpr uint32_t kWakePowerKey = 1, kWakeLid = 2, kWakeUsb = 4, kWakeVolumeDow
 // IOPMrootDomain::receivePowerNotification messages (IOKit/pwr_mgt/IOPM.h, IOPMPrivate.h; PianoPolicy.cpp checks the values).
 constexpr uint32_t kSleepNow = 1u << 0, kClamshellClosed = 1u << 4, kDisableClamshell = 1u << 6, kEnableClamshell = 1u << 7,
                    kClamshellOpened = 1u << 10, kSetValue = 1u << 16, kSetAcAdaptorConnected = 1u << 18;
-// k27 0064: this demand sleep expires with the lid close, just like a battery clamshell sleep.
-constexpr uint32_t kLidSleepNow = kSleepNow | (1u << 19);
 
 // PianoThermal's profile call ("piano-thermal-profile", docs/policy.md 5.2): 0 by the power source (as today), 1 Power Saver,
 // 2 Balanced, 3 High Power (Energy Mode, docs/policy.md 12); PianoThermal publishes the highest mode it takes as
@@ -95,7 +95,6 @@ constexpr uint32_t kPowerSaverGpuKhz = 342000;   // Ubuntu power-saver OPP
 struct Config {
   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)
   bool lid = false;              // piano-policy-lid=1: act on the cover (only once the hall polarity is verified)
-  bool lidSleepAC = false;       // opted-in demand sleep on a real AC close; never falsify AC or clear powerd masks
   bool lidSleepBattery = true;   // piano-policy-lid-sleep-batt (default 1): a battery close sleeps; 0: lock only (display off)
   bool powerKeyDisplayOff = false;   // piano-policy-powerkey-action=1: a short press turns the display off instead of sleeping
   bool lidConflict = false;      // piano-keyboard-lid != 0: PianoKeyboard already tells IOPMrootDomain the clamshell
@@ -122,7 +121,6 @@ struct Inputs {
   bool hpm = false;              // machdep.piano_policy_hpm (macOS High Power Mode; Energy Mode step E2)
   uint32_t thermalProfiles = kThermalBalanced;   // PianoThermal's piano-thermal-profiles: the highest profile mode it takes
   bool lidSleepArmed = true;    // explicit runtime safety gate while physical polarity awaits observation
-  int lidSleepAC = -1;           // machdep.piano_policy_lid_sleep_ac (root writes 0/1): the AC opt-in now; -1: Config's (boot arg)
   int lidSleepBattery = -1;      // machdep.piano_policy_lid_sleep_batt (0/1): a battery close sleeps (1) or only locks (0); -1: Config's
   int powerKeyAction = -1;       // machdep.piano_policy_powerkey_action (0 sleep, 1 display off); -1: Config's
   bool sleepOn = false;          // machdep.piano_sleep begins with "on" (k27 0062 and piano-sleep=1)
@@ -148,9 +146,7 @@ struct View {
   bool keyboardLatch = false;    // PianoKeyboard may arm the gpio95 latch for a system sleep (0062 bit 16)
 };
 
-// The AC lid demand-sleep opt-in in force: the runtime switch when it was read, else the boot argument's.
-inline bool lidSleepAC(const Config &c, const Inputs &in) { return in.lidSleepAC < 0 ? c.lidSleepAC : in.lidSleepAC != 0; }
-// The same for the battery close (default: sleep, as before the setting existed) and the power key's short press.
+// The battery close (default: sleep) and the power key's short press: the runtime switch when it was read, else the boot argument's.
 inline bool lidSleepBattery(const Config &c, const Inputs &in)
 {
   return in.lidSleepBattery < 0 ? c.lidSleepBattery : in.lidSleepBattery != 0;
@@ -171,8 +167,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
     v.closeWhy = "no hall reading (PianoKeyboard absent or piano-keyboard-hall=0)";
   } else {
     v.close = Close::lock;
-    if (in.power == Power::external && !lidSleepAC(c, in)) v.closeWhy = "on external power: lock only";
-    else if (in.power == Power::unknown) v.closeWhy = "power source unknown (piano-power-ps=1 publishes it): lock only";
+    if (in.power == Power::unknown) v.closeWhy = "power source unknown (piano-power-ps=1 publishes it): lock only";
     else if (in.power == Power::battery && !lidSleepBattery(c, in)) v.closeWhy = "on battery: display off only (piano-power-settings)";
     else if (!in.lidSleepArmed) v.closeWhy = "lid sleep not armed: physical observation pending";
     else if (!in.sleepOn) v.closeWhy = "no system sleep (k27 0062 with piano-sleep=1): lock only";
@@ -180,7 +175,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
     else if (!seenOpen) v.closeWhy = "the cover has not been seen open since boot: lock only";
     else {
       v.close = Close::sleep;
-      v.closeWhy = in.power == Power::external ? "AC lid demand-sleep opted in" : "on battery: sleep";
+      v.closeWhy = "macOS's clamshell rule";
     }
   }
   if (in.lpm) {
@@ -265,7 +260,6 @@ class Engine {
         out.add(Kind::root, kClamshellOpened, "cover open");
         if (in.lid == Lid::open) out.add(Kind::userActive, 0, "cover open");
         lid_ = 0;
-        acDemand_ = false;
       }
       lidOpens_ = in.lidOpens;
       // Disable before reporting AC connected, and report AC disconnected before enabling sleep.
@@ -286,11 +280,6 @@ class Engine {
         lid_ = closed;
       }
     }
-    // AC desktop/clamshell masks are owned by powerd. Use the explicit demand
-    // request once per eligible closed epoch, after mirroring the real lid/AC.
-    const bool demand = lidSleepAC(c_, in) && v.close == Close::sleep && in.power == Power::external && in.lid == Lid::closed;
-    if (demand && !acDemand_) out.add(Kind::root, kLidSleepNow, "AC lid demand-sleep opted in");
-    acDemand_ = demand;
     if (c_.profile) {
       const bool high = !in.lpm && in.hpm && in.thermalProfiles >= kThermalPerformance;
       const uint32_t mode = in.lpm ? kThermalSaver : high ? kThermalPerformance : c_.lpmOnly || in.hpm ? kThermalBalanced : kThermalAuto;
@@ -495,7 +484,6 @@ class Engine {
   }
 
   Config c_;
-  bool acDemand_ = false;
   bool seenOpen_ = false;
   uint32_t lidOpens_ = 0;
   int ac_ = -1, clamshell_ = -1, lid_ = -1;    // what IOPMrootDomain was told (-1 nothing yet)
@@ -587,8 +575,7 @@ inline const char *thermalName(Thermal t)
 inline const char *rootName(uint32_t m)
 {
   switch (m) {
-    case kSleepNow:
-    case kLidSleepNow: return "kIOPMSleepNow";
+    case kSleepNow: return "kIOPMSleepNow";
     case kClamshellClosed: return "kIOPMClamshellClosed";
     case kClamshellOpened: return "kIOPMClamshellOpened";
     case kDisableClamshell: return "kIOPMDisableClamshell";

@@ -30,7 +30,6 @@ struct Config {
   bool lidArmed = false;  // Disarmed Goal 9 fixture (piano-policy-lid-arm=0).
   HallPolarity polarity = HallPolarity::closedLow;
   Power power = Power::battery;
-  bool lidSleepAC = false;
   bool sleepEnabled = true;
   uint32_t wakeMask = kWakePowerKey | kWakeLid;
   uint32_t sleepMaxSeconds = 2;  // Synthetic piano-sleep-max. A bounded timer is required in this model.
@@ -169,7 +168,6 @@ class SleepLidPolicyModel {
   {
     pianopolicy::Config policy;
     policy.lid = true;
-    policy.lidSleepAC = config_.lidSleepAC;
     Inputs in;
     in.lid = lid_;
     in.power = config_.power;

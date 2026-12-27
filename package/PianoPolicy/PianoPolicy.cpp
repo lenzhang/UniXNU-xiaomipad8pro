@@ -46,7 +46,7 @@
 // Display-off power key (2026-11-29, docs/policy.md section 13): piano-policy-display-sleep-requests (a counter, with a
 // kIOMessageServicePropertyChange named after it): userland (piano-power-settings) runs pmset displaysleepnow and writes
 // machdep.piano_policy_display_sleep_served; when the display is still on kDisplayFallbackMs later, the request becomes a kIOPMSleepNow.
-// The three choices (machdep.piano_policy_lid_sleep_batt, _lid_sleep_ac, _powerkey_action; root, 0/1) start at the boot arguments below.
+// The two choices (machdep.piano_policy_lid_sleep_batt, _powerkey_action; root, 0/1) start at the boot arguments below.
 // Scheduled wakes (2026-11-29, docs/policy.md section 14; k27 0088 with piano-sleep-sched=1): the platform's PM settings controller
 // for the wake calendar keys (WakeByCalendarDate, MaintenanceWakeCalendarDate, SleepServiceWakeCalendarKey, WakeRelativeToSleep),
 // registered with IOPMrootDomain as a Mac's RTC driver registers its own; each setting (PmSchedule.h) goes to the kernel's table of
@@ -112,7 +112,7 @@ namespace {
 
 struct Args {
   uint32_t level, lid, profile, powerKey, kbd, holdoffMs, lpm, displayTick, keyboardLid, thermal,
-      thermalGpuMhz, sleep, sleepWake, lidSleepAC, lidSleepBatt, powerKeyAction, sched;
+      thermalGpuMhz, sleep, sleepWake, lidSleepBatt, powerKeyAction, sched;
 };
 Args gArgs;
 
@@ -128,7 +128,6 @@ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v
 void readArgs()
 {
   gArgs.level = clampArg(bootArg("piano-policy", pianoboot::kDefaultPolicyLevel), 0, 2);
-  gArgs.lidSleepAC = bootArg("piano-policy-lid-sleep-ac", 0);
   gArgs.lidSleepBatt = bootArg("piano-policy-lid-sleep-batt", 1) ? 1 : 0;
   gArgs.powerKeyAction = bootArg("piano-policy-powerkey-action", 0) == 1 ? 1 : 0;
   gArgs.lid = bootArg("piano-policy-lid", 1);
@@ -191,7 +190,6 @@ int numberProperty(IOService *s, const char *key)
 
 // ---------------------------------------------------------------------------------------------------------------- sysctls
 volatile uint32_t gLidArm;
-volatile uint32_t gLidSleepAC;   // machdep.piano_policy_lid_sleep_ac: the AC opt-in, from piano-policy-lid-sleep-ac at start
 volatile uint32_t gLidSleepBatt = 1;       // machdep.piano_policy_lid_sleep_batt: 1 a battery close sleeps (today), 0 display off only
 volatile uint32_t gPowerKeyAction;         // machdep.piano_policy_powerkey_action: 0 sleep (today), 1 display off
 volatile uint32_t gDisplaySleepServed;     // machdep.piano_policy_display_sleep_served: piano-power-settings' count of requests it served
@@ -253,19 +251,6 @@ int sysctlLidArm(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
   return 0;
 }
 
-// The AC lid demand-sleep opt-in at run time (one boot can test both AC behaviours; the owner can choose without a new profile).
-int sysctlLidSleepAC(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
-{
-  int v = int(__atomic_load_n(&gLidSleepAC, __ATOMIC_ACQUIRE));
-  const int err = sysctl_handle_int(oidp, &v, 0, req);
-  if (err || !req->newptr) return err;
-  if (v != 0 && v != 1) return EINVAL;
-  __atomic_store_n(&gLidSleepAC, uint32_t(v), __ATOMIC_RELEASE);
-  note("sleep-contract1: AC lid demand-sleep %s by the runtime switch (real AC preserved)", v ? "opted in" : "off");
-  kickFromSysctl();
-  return 0;
-}
-
 // The battery close choice (piano-power-settings writes it from its plist; 0/1 root).
 int sysctlLidSleepBatt(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -305,7 +290,7 @@ int sysctlDisplaySleepServed(struct sysctl_oid *oidp, void *, int, struct sysctl
 
 // Policy sysctls are registered at start. Filled in at run time rather
 // than by SYSCTL_OID's static initializer: its parent and handler are signed pointers on arm64e.
-struct sysctl_oid gOidStatus, gOidEnergy, gOidLpm, gOidHpm, gOidLidArm, gOidLidSleepAC, gOidLidSleepBatt, gOidPowerKeyAction, gOidDisplayServed;
+struct sysctl_oid gOidStatus, gOidEnergy, gOidLpm, gOidHpm, gOidLidArm, gOidLidSleepBatt, gOidPowerKeyAction, gOidDisplayServed;
 
 }  // namespace
 
@@ -427,13 +412,10 @@ bool PianoPolicy::start(IOService *provider)
   __atomic_store_n(&gLidArm,bootArg("piano-policy-lid-arm",1)?1u:0u,__ATOMIC_RELEASE);
   fConfig.act = gArgs.level >= 2;
   fConfig.lid = gArgs.lid != 0;
-  fConfig.lidSleepAC = gArgs.lidSleepAC == 1;
   fConfig.lidSleepBattery = gArgs.lidSleepBatt != 0;
   fConfig.powerKeyDisplayOff = gArgs.powerKeyAction == 1;
   __atomic_store_n(&gLidSleepBatt, fConfig.lidSleepBattery ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&gPowerKeyAction, fConfig.powerKeyDisplayOff ? 1u : 0u, __ATOMIC_RELEASE);
-  __atomic_store_n(&gLidSleepAC, fConfig.lidSleepAC ? 1u : 0u, __ATOMIC_RELEASE);
-  note("sleep-contract1: AC lid demand-sleep %s (real AC preserved)", fConfig.lidSleepAC ? "opted in" : "off");
   fConfig.lidConflict = gArgs.keyboardLid != 0;
   fConfig.profile = gArgs.profile != 0;
   fConfig.lpmOnly = gArgs.profile == 2;
@@ -492,10 +474,6 @@ bool PianoPolicy::start(IOService *provider)
           "PianoPolicy: macOS Low Power Mode (0/1)");
   fillOid(gOidLidArm,"piano_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
   sysctl_register_oid(&gOidLidArm);
-  fillOid(gOidLidSleepAC, "piano_policy_lid_sleep_ac", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLidSleepAC, "I",
-          "PianoPolicy: AC lid demand-sleep opt-in (0/1; piano-policy-lid-sleep-ac at boot)");
-  sysctl_register_oid(&gOidLidSleepAC);
-  note("machdep.piano_policy_lid_sleep_ac registered (%u)", __atomic_load_n(&gLidSleepAC, __ATOMIC_ACQUIRE));
   fillOid(gOidLidSleepBatt, "piano_policy_lid_sleep_batt", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLidSleepBatt, "I",
           "PianoPolicy: battery cover close sleeps (1) or only turns the display off (0); piano-policy-lid-sleep-batt at boot");
   sysctl_register_oid(&gOidLidSleepBatt);
@@ -757,7 +735,6 @@ Inputs PianoPolicy::gather(bool readProfiles)
   in.lidOpens = __atomic_load_n(&fLidOpens, __ATOMIC_ACQUIRE);   // before the Hall read, so a newer open remains pending
   const int hall = numberProperty(kb, "piano-keyboard-hall");
   in.lidSleepArmed=__atomic_load_n(&gLidArm,__ATOMIC_ACQUIRE)!=0;
-  in.lidSleepAC = int(__atomic_load_n(&gLidSleepAC, __ATOMIC_ACQUIRE));
   in.lidSleepBattery = int(__atomic_load_n(&gLidSleepBatt, __ATOMIC_ACQUIRE));
   in.powerKeyAction = int(__atomic_load_n(&gPowerKeyAction, __ATOMIC_ACQUIRE));
   in.lid = hall < 0 ? Lid::unknown : hall ? Lid::open : Lid::closed;
@@ -928,7 +905,7 @@ void PianoPolicy::describe(const Inputs &in, const View &v)
            "sleep %s, wake mask %#x; thermal %s; close: %s "
            "(%s); profile %s (%s); GPU ceiling %u MHz (written %u%s); keyboard wake %u, latch %u; sent: root %u, user-active %u, "
            "profile %u, gpu %u; power keys %u, keyboard wakes %u, input changes %u; display messages %u (%s), tick %u ms; "
-           "choices: lid battery %s, lid AC %s, power key %s (set by piano-power-settings|boot args); closing the cover would: on "
+           "choices: lid battery %s, power key %s (set by piano-power-settings|boot args); closing the cover would: on "
            "battery %s (%s), on power %s (%s); display-off requests %u (served %u, fell back %u)\n",
            gArgs.level, fConfig.act ? "acting" : "decisions only", lidName(in.lid), in.attached ? "" : "not ", powerName(in.power),
            screenName(in.screen), in.lpm ? 1u : 0u, in.hpm ? 1u : 0u, in.thermalProfiles, in.sleepOn ? "on" : "off", in.wakeMask,
@@ -939,7 +916,7 @@ void PianoPolicy::describe(const Inputs &in, const View &v)
            __atomic_load_n(&fUserActive, __ATOMIC_RELAXED), fProfileCalls, fGpuCalls, __atomic_load_n(&fKeys, __ATOMIC_RELAXED),
            fKbdWakes, fInputChanges, __atomic_load_n(&fDisplayMessages, __ATOMIC_ACQUIRE),
            in.displayEvents ? "events" : "polled", fEngine.tickMs(in),
-           sleepChoiceName(lidSleepBattery(fConfig, in)), sleepChoiceName(lidSleepAC(fConfig, in)),
+           sleepChoiceName(lidSleepBattery(fConfig, in)),
            powerKeyDisplayOff(fConfig, in) ? "display off" : "sleep", closeName(vb.close), vb.closeWhy, closeName(vp.close),
            vp.closeWhy, __atomic_load_n(&fDisplayRequests, __ATOMIC_RELAXED), __atomic_load_n(&gDisplaySleepServed, __ATOMIC_ACQUIRE),
            __atomic_load_n(&fDisplayFellBack, __ATOMIC_RELAXED));

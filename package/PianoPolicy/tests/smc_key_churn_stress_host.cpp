@@ -135,7 +135,6 @@ static void churn()
   config.thermalOwnsGpu = true;    // exercise thermal protection on a shared GPU slot
   Engine engine(config);
   Inputs in;
-  in.lidSleepAC = 0;
   in.lidSleepArmed = true;
   in.sleepOn = true;
   in.wakeMask = kWakePowerKey | kWakeLid;
@@ -152,14 +151,14 @@ static void churn()
   const uint32_t acOn = kSetAcAdaptorConnected | kSetValue;
   const uint32_t acOff = kSetAcAdaptorConnected;
   const Phase phases[] = {
-    {true,  false, false, false, false, Thermal::normal,   Profile::balanced,    kThermalAuto,        {kDisableClamshell, acOn}},
+    {true,  false, false, false, false, Thermal::normal,   Profile::balanced,    kThermalAuto,        {acOn}},
     {true,  true,  true,  true,  false, Thermal::warm,     Profile::saver,       kThermalSaver,       {kClamshellClosed}},
-    {false, true,  false, true,  true,  Thermal::passive,  Profile::saver,       kThermalSaver,       {acOff, kEnableClamshell}},
+    {false, true,  false, true,  true,  Thermal::passive,  Profile::saver,       kThermalSaver,       {acOff}},
     {false, false, false, false, true,  Thermal::critical, Profile::performance, kThermalPerformance, {kClamshellOpened}},
     {false, true,  false, false, false, Thermal::normal,   Profile::saver,       kThermalAuto,        {kClamshellClosed}},
-    {true,  true,  true,  false, true,  Thermal::passive,  Profile::performance, kThermalPerformance, {kDisableClamshell, acOn}},
+    {true,  true,  true,  false, true,  Thermal::passive,  Profile::performance, kThermalPerformance, {acOn}},
     {true,  false, false, true,  true,  Thermal::warm,     Profile::saver,       kThermalSaver,       {kClamshellOpened}},
-    {false, false, false, false, false, Thermal::unknown,  Profile::saver,       kThermalAuto,        {acOff, kEnableClamshell}},
+    {false, false, false, false, false, Thermal::unknown,  Profile::saver,       kThermalAuto,        {acOff}},
   };
   std::array<uint8_t, kLargeBytes> frame;
   frame.fill(0xcc);
@@ -191,10 +190,10 @@ static void churn()
     in.lpm = p.lpm;
     in.hpm = p.hpm;
     auto expectedRoot = p.root;
-    if (i == 0) expectedRoot.push_back(kClamshellOpened);
+    if (i == 0) expectedRoot.insert(expectedRoot.end(), {kEnableClamshell, kClamshellOpened});
     const auto actions = engine.step(in, i);
     const View state = view(engine.config(), in, engine.seenOpen());
-    CHECK(state.close == (p.ac ? Close::lock : Close::sleep) && state.profile == p.profile);
+    CHECK(state.close == Close::sleep && state.profile == p.profile);
     const bool held = p.band >= Thermal::passive;
     std::vector<uint32_t> root;
     unsigned userActive = 0;

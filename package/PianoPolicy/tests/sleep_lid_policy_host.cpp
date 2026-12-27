@@ -122,9 +122,8 @@ void armedClamshell()
 void lidSleepEligibility()
 {
   constexpr std::array lockOnly{
-      Config{.power = Power::external, .lidSleepAC = true},
-      Config{.lidArmed = true, .power = Power::external},
-      Config{.lidArmed = true, .power = Power::unknown, .lidSleepAC = true},
+      Config{.power = Power::external},
+      Config{.lidArmed = true, .power = Power::unknown},
       Config{.lidArmed = true, .sleepEnabled = false},
       Config{.lidArmed = true, .wakeMask = kWakePowerKey},
       Config{.lidArmed = true, .sleepMaxSeconds = 0},
@@ -139,13 +138,13 @@ void lidSleepEligibility()
     assert(model.displayOn());
   }
 
-  SleepLidPolicyModel optedIn({.lidArmed = true, .power = Power::external, .lidSleepAC = true});
-  confirm(optedIn, 0, kOpen);
-  confirm(optedIn, 11, kClosed);
-  assert(optedIn.phase() == Phase::freezing);
-  ackCpus(optedIn, 22);
-  confirm(optedIn, 23, kOpen);
-  checkRestored(optedIn, Outcome::lidOpen);
+  SleepLidPolicyModel onPower({.lidArmed = true, .power = Power::external});
+  confirm(onPower, 0, kOpen);
+  confirm(onPower, 11, kClosed);
+  assert(onPower.phase() == Phase::freezing);
+  ackCpus(onPower, 22);
+  confirm(onPower, 23, kOpen);
+  checkRestored(onPower, Outcome::lidOpen);
 }
 
 void unknownAndChatteringHall()

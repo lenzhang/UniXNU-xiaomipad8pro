@@ -101,10 +101,11 @@ require the password immediately). `piano-backlight-lid=1` (PianoBacklight) cuts
 | Event | Cover | Power | Display | System sleep (0062) | What happens |
 |---|---|---|---|---|---|
 | cover closes | was open since boot | battery | any | on, wake bit 2 | clamshell sleep allowed, closed → IOPMrootDomain sleeps (reason Clamshell); cover-open wake |
-| cover closes | any | external or unknown | any | any | **lock only**: closed, no sleep; agent: display sleep → lock; `piano-backlight-lid=1`: backlight off |
-| cover closes | not yet seen open, or | battery | any | off / no bit 2 | lock only, as above |
-| unplug | closed | → battery | – | on, bit 2 | AC gone, then clamshell sleep allowed: the root domain re-evaluates and sleeps |
-| plug in | any | → external | – | – | clamshell sleep refused first, then the AC adaptor (no sleep in between) |
+| cover closes | was open since boot | external | any | on, wake bit 2 | the same report; macOS's clamshell rule decides: sleep, or with an external display in use powerd holds the clamshell sleep off and WindowServer turns only the panel off |
+| cover closes | not yet seen open, or | any | any | off / no bit 2 | **lock only**: closed, no sleep; agent: display sleep → lock; `piano-backlight-lid=1`: backlight off |
+| cover closes | any | unknown | any | any | lock only, as above |
+| unplug | closed | → battery | – | on, bit 2 | AC gone: the root domain re-evaluates and sleeps |
+| plug in | any | → external | – | – | the AC adaptor only |
 | cover opens (awake) | → open | any | any | – | clamshell open + user active: the display wakes |
 | cover opens (suspended) | → open | – | – | bit 2 | 0062 wakes (`piano.lid`), then as above |
 | gpio95 rises | open, attached | any | off ≥ 1 s | – | user active (display wake), once per display-off period; closed, detached, display on or unknown: ignored |
@@ -303,7 +304,7 @@ implement the cover-open-only and keyboard-only-when-open rules.
 | `piano-policy-kbd-holdoff=MS` | 1000 | the display off at least this long before gpio95 counts (0..10000) |
 | `piano-policy-lpm=1` | 0 | Low Power Mode on from boot (`machdep.piano_policy_lpm` starts at 1; writing 0 turns it off): a test's switch, for an unattended run with the Mac's cable (external power) |
 | `piano-policy-display-tick=1` | 0 | the 5 s display tick of before 2026-11-12 while a keyboard wake could come, even with NativeGopDisplay's messages (the A/B switch) |
-| `piano-policy-lid-sleep-batt=0` | 1 | a cover close on battery only locks (display off, the AC rule): `machdep.piano_policy_lid_sleep_batt` starts at this; piano-power-settings writes it (§13) |
+| `piano-policy-lid-sleep-batt=0` | 1 | a cover close on battery only locks (display off): `machdep.piano_policy_lid_sleep_batt` starts at this; piano-power-settings writes it (§13) |
 | `piano-policy-powerkey-action=1` | 0 | a short press with the display on asks userland for a display sleep instead of sleeping the system: `machdep.piano_policy_powerkey_action` starts at this (§13) |
 | `piano-smc=N` | 1 | the AppleSMC stand-in (§12): 0 none; 1 published, for client types 0 (libSMC's users) and 1 (IOKit.framework, powerd); 2 is the same as 1. Independent of `piano-policy` |
 | `piano-smc-mshp=0` | 1 | the stand-in answers `MSHP` "not found" too (an SMC without keys and without High Power Mode: the A/B) |
@@ -311,7 +312,7 @@ implement the cover-open-only and keyboard-only-when-open rules.
 Read, not owned: `piano-keyboard-lid`, `piano-gpu-dcvs-max`, `piano-gpu-maxlevel`, `piano-thermal`, `piano-thermal-gpu-mhz`; PianoA830's
 property `piano-gpu-ceiling-clients`. sysctl:
 `machdep.piano_policy` (state, decisions, counters), `machdep.piano_policy_lpm` (root, 0/1), `machdep.piano_policy_hpm` (root, 0/1,
-§12.5), `machdep.piano_policy_lid_sleep_ac` / `_lid_sleep_batt` / `_powerkey_action` (root, 0/1) and `_display_sleep_served` (§13), `machdep.piano_smc` (the stand-in's clients, keys and counters, §12).
+§12.5), `machdep.piano_policy_lid_sleep_batt` / `_powerkey_action` (root, 0/1) and `_display_sleep_served` (§13), `machdep.piano_smc` (the stand-in's clients, keys and counters, §12).
 
 ### 7. Idle sleep on battery: macOS's timers (pmset)
 
@@ -440,27 +441,19 @@ before `sleep`.
 `tooling/k27/build-policy-test-images.sh`, `tooling/native/piano-policy-agent/piano-policy-agent.sh` and its
 `com.unixnu.piano-policy-agent.plist` (installed by `configs/userland.toml`).
 
-### Explicit AC lid sleep opt-in
+### A closed cover on external power (2026-12-27)
 
-`piano-policy-lid-sleep-ac=1` lets the sole PianoPolicy lid owner issue one
-`kIOPMSleepNow` demand request per eligible closed epoch on known external power,
-after reporting the real AC and clamshell state. The default remains lock only.
-Unknown power, absent sleep/lid-wake capability, a cover never seen open, and
-`piano-keyboard-lid` ownership conflict still prohibit this request. Powerd's
-clamshell masks remain its own. Physical hall polarity and full tablet recovery
-are acceptance gates; `piano-keyboard-hall-active-low` defaults to 1 from the
-third-party Linux DT, and every raw edge is logged even with poll tracing off.
-The first unattended sleep test uses `piano-policy-lid-arm=0`
-(`machdep.piano_policy_lid_arm`, root writes 0/1) to keep lid sleep disarmed and uses the existing
-kernel maximum-duration wake timer. Real cover acceptance is attended; it first observes a valid physical close/open,
-then arms the same image while open. Lid reporting keeps a single owner throughout.
+PianoPolicy reports the cover and the adaptor and leaves the decision to macOS, whose rule is a Mac's: it sleeps, unless an
+external display is in use. Then powerd holds the clamshell sleep off and WindowServer turns only the panel off, so the external
+display goes on alone. Losing the power with the cover closed lets the root domain sleep. The demand sleep PianoPolicy sent before
+(`piano-policy-lid-sleep-ac`, `machdep.piano_policy_lid_sleep_ac`, bit 19 of the sleep-now message in kernel patch 0064) and the
+"cover close on power" choice are gone: a demand sleep would put an external display out. From the donor's e137b8fe (UPSTREAM).
 
-`machdep.piano_policy_lid_sleep_ac` (root writes 0/1, starts at `piano-policy-lid-sleep-ac`) switches the AC opt-in at run
-time, so one boot can check both AC behaviours and the owner can choose without a new profile; `piano-policy-lid-arm=0` still
-wins over it. The daily choice (2026-11-26) follows Ubuntu v1.4.0: on a charger closing the cover locks and turns the display
-off while charging goes on (a demand sleep would stop charging below the limit, PianoPower's handover); on battery it sleeps.
-The physical closed level was seen on a 27.3 boot (2026-11-16: `hall: cover closed (gpio80 0, ...)`, then `cover open
-(gpio80 1, ...)` 30 s later, same pull as the installed profile), so the daily profile arms the gate (`piano-policy-lid-arm=1`).
+Unknown power, absent sleep or lid-wake capability, a cover never seen open and the `piano-keyboard-lid` ownership conflict still
+hold the clamshell sleep off. `piano-keyboard-hall-active-low` defaults to 1 from the third-party Linux DT, and every raw edge is
+logged even with poll tracing off. `piano-policy-lid-arm=0` (`machdep.piano_policy_lid_arm`, root writes 0/1) keeps lid sleep
+disarmed for an unattended first test. The physical closed level was seen on a 27.3 boot (2026-11-16: `hall: cover closed
+(gpio80 0, ...)`, then `cover open (gpio80 1, ...)` 30 s later), so the daily profile arms the gate.
 
 ### 12. Energy Mode: the AppleSMC stand-in (step E1, 2026-11-22)
 
@@ -549,7 +542,7 @@ release image:
 
 ### 13. Cover and power-key choices (2026-11-29, piano-power-settings; host-tested, not run on the tablet)
 
-Three user choices, stored in `/Library/Preferences/com.unixnu.piano.plist` by the root daemon `piano-power-settings`
+The user's choices, stored in `/Library/Preferences/com.unixnu.piano.plist` by the root daemon `piano-power-settings`
 (`tooling/native/piano-power-settings`) and applied to live sysctls.
 The kernel defaults equal the behaviour before the settings existed, so a boot without the daemon changes nothing.
 
@@ -563,8 +556,7 @@ closing and opening and the charger coming and going.
 
 | Setting (plist key) | Choices (default) | Sysctl (kernel default) | Rule in `Policy.h` |
 |---|---|---|---|
-| cover close on battery (`LidCloseOnBattery`) | `sleep` (default) / `displayOff` | `machdep.piano_policy_lid_sleep_batt` 1 / 0 (1) | `view()`: battery with 0 gives `Close::lock` ("on battery: display off only"): the AC sequence (DisableClamshell, ClamshellClosed), the agent's `pmset displaysleepnow` |
-| cover close on power (`LidCloseOnPower`) | `displayOff` (default) / `sleep` | `machdep.piano_policy_lid_sleep_ac` 0 / 1 (0) | the AC opt-in of the section above; charging pauses while asleep |
+| cover close on battery (`LidCloseOnBattery`) | `sleep` (default) / `displayOff` | `machdep.piano_policy_lid_sleep_batt` 1 / 0 (1) | `view()`: battery with 0 gives `Close::lock` ("on battery: display off only"): the lock-only sequence (DisableClamshell, ClamshellClosed), the agent's `pmset displaysleepnow` |
 | power key short press (`PowerKeyShortPress`) | `displayOff` (default in the plist) / `sleep` | `machdep.piano_policy_powerkey_action` 1 / 0 (0) | `Engine::powerKey`: `Key::displayOff` with `Kind::displaySleep` |
 
 A display-off press bumps the property `piano-policy-display-sleep-requests` on the PianoPolicy service (with a
