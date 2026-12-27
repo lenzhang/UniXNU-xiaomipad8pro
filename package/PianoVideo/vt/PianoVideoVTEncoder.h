@@ -486,9 +486,10 @@ struct EncoderSession {
     if (!input.request) return;
     int rc = invalid || abandon ? InvalidSession : fault;
     FrameRecord *slot = nullptr;
+    // The token names the frame. A still screen sends one pixel buffer again and again, so its UUID may repeat.
     for (auto &f : frames) {
       if (!f.timestamp) { if (!slot) slot = &f; }
-      else if (f.token == input.frame.token || !memcmp(f.pixel, input.frame.pixel, sizeof f.pixel)) rc = Parameter;
+      else if (f.token == input.frame.token) rc = Parameter;
     }
     if (!rc && nowMs() >= input.deadline) rc = Busy;
     // A large sample can still be crossing the VT queue after its RAW
