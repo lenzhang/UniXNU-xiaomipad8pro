@@ -98,6 +98,18 @@ struct Fixture {
     CHECK(wmiGet(wmi[1].data(), 0) == kWmiCmdStartScan && wmiGet(wmi[1].data(), 16) == 0x6111);
     scan(kWmiScanEvForeignChannel);
   }
+  // A peer heard on the air, on our channel in every slot.
+  nw_awdl_peer &heard(uint64_t ms, uint8_t channel = 44)
+  {
+    auto &p = e.proto.peers[0];
+    p = {};
+    p.in_use = p.has_chanseq = true;
+    memcpy(p.mac, other, 6);
+    memset(p.chanseq, channel, sizeof p.chanseq);
+    p.last_seen_ms = ms;
+    e.proto.peer_count = 1;
+    return p;
+  }
   void restored()
   {
     CHECK(!e.selection.pending() && !e.selection.active() && htt.size() >= 4);
@@ -816,6 +828,115 @@ static void stagedBurst()
   CHECK(stage->queue.empty());
 }
 
+static void aggregates()
+{
+  auto f = std::make_unique<Fixture>();
+  auto &e = f->e;
+  f->enable();
+  f->ready();
+  f->heard(1002);
+  std::vector<Bytes> got;
+  pw_awdl_events ev = {};
+  ev.ctx = &got;
+  ev.data_rx = [](void *ctx, const uint8_t *eth, size_t len) { static_cast<std::vector<Bytes> *>(ctx)->emplace_back(eth, eth + len); };
+  uint16_t seq = 0;
+  // 802.11 header (26 bytes, 30 with an HT control field) and the body of one Ethernet packet with Apple's LLC and data header.
+  auto header = [&](uint8_t qos, bool htc) {
+    Bytes h(htc ? 30 : 26, 0);
+    h[0] = 0x88;
+    h[1] = htc ? 0x80 : 0;
+    memcpy(&h[4], f->state.mac, 6);
+    memcpy(&h[10], other, 6);
+    memcpy(&h[16], kShengAwdlBssid, 6);
+    h[22] = uint8_t(++seq << 4);
+    h[23] = uint8_t(seq >> 4);
+    h[24] = qos;
+    return h;
+  };
+  auto body = [](const Bytes &eth) {
+    Bytes b = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, 0, 0, 0, 0, eth[12], eth[13]};
+    b.insert(b.end(), eth.begin() + 14, eth.end());
+    return b;
+  };
+  auto subframe = [](Bytes &out, const Bytes &eth, const Bytes &b, bool last) {
+    out.insert(out.end(), eth.begin(), eth.begin() + 12);
+    out.push_back(uint8_t(b.size() >> 8));
+    out.push_back(uint8_t(b.size()));
+    out.insert(out.end(), b.begin(), b.end());
+    while (!last && (14 + b.size()) % 4 && (out.size() - 26) % 4) out.push_back(0);
+  };
+  auto wrap = [](const Bytes &b) {
+    Bytes w = {0xaa, 0xaa, 3, 0, 0, 0, uint8_t(b.size() >> 8), uint8_t(b.size())};
+    w.insert(w.end(), b.begin(), b.end());
+    return w;
+  };
+  auto rx = [&](const Bytes &m, uint64_t ms = 1003) { return e.receiveData(m.data(), uint32_t(m.size()), false, ms * 1000, ev); };
+  const Bytes one = makeIpv6Tcp(f->state.mac, other, 8770, 50000, 0x10, 33), two = makeIpv6Tcp(f->state.mac, other, 8770, 50000, 0x10, 1400);
+
+  // Two packets in one A-MSDU, with the padding between them.
+  Bytes m = header(0x80, false);
+  subframe(m, one, body(one), false);
+  subframe(m, two, body(two), true);
+  CHECK(rx(m) && got.size() == 2 && got[0] == one && got[1] == two && e.rxAmsduMsdus == 2 && e.proto.stats.rx_data == 2);
+  m[1] |= 8;
+  CHECK(!rx(m) && got.size() == 2 && e.rxDataDedup == 1);
+  // The first subframe survives a cut second one. Every shorter cut stays inside the frame.
+  m = header(0x80, false);
+  subframe(m, one, body(one), false);
+  subframe(m, one, body(one), true);
+  m.pop_back();
+  got.clear();
+  CHECK(rx(m) && got.size() == 1 && got[0] == one);
+  while (m.size() > 26) {
+    m.pop_back();
+    std::unique_ptr<uint8_t[]> tight(new uint8_t[m.size()]);   // the sanitizer sees a read past the end
+    memcpy(tight.get(), m.data(), m.size());
+    e.receiveData(tight.get(), uint32_t(m.size()), false, 1003000, ev);
+  }
+  // One packet behind an HT control field, one behind the chip's RFC 1042 header, and both inside an A-MSDU.
+  got.clear();
+  m = header(0, true);
+  auto b = body(two);
+  m.insert(m.end(), b.begin(), b.end());
+  CHECK(rx(m) && got.size() == 1 && got[0] == two);
+  const Bytes full = makeIpv6Tcp(f->state.mac, other, 8770, 50000, 0x10, 1440);   // 1500 bytes of IP: a body of 1516
+  CHECK(full.size() == 1514);
+  m = header(0, false);
+  b = wrap(body(full));
+  m.insert(m.end(), b.begin(), b.end());
+  CHECK(rx(m) && got.size() == 2 && got[1] == full);
+  m = header(0x80, false);
+  subframe(m, full, wrap(body(full)), false);
+  subframe(m, one, body(one), true);
+  CHECK(rx(m) && got.size() == 4 && got[2] == full && got[3] == one);
+  // A subframe for another station, a fragment, a protected frame and a foreign BSSID are not ours to deliver.
+  const auto dropped = e.proto.stats.rx_data_dropped;
+  Bytes foreign = one;
+  foreign[5] ^= 1;
+  m = header(0x80, false);
+  subframe(m, foreign, body(foreign), false);
+  subframe(m, one, body(one), true);
+  CHECK(rx(m) && got.size() == 5 && got[4] == one && e.rxDataOther == 1);
+  m = header(0x80, false);
+  subframe(m, one, body(one), true);
+  Bytes bad = m;
+  bad[1] |= 4;
+  CHECK(!rx(bad));
+  bad = m;
+  bad[22] |= 1;
+  CHECK(!rx(bad));
+  bad = m;
+  bad[1] |= 0x40;
+  CHECK(!rx(bad));
+  bad = m;
+  bad[16] ^= 2;
+  CHECK(!rx(bad) && got.size() == 5 && e.proto.stats.rx_data_dropped == dropped + 4);
+  // Late data after sleep belongs to nobody.
+  f->sta.sleeping = true;
+  f->turn(1004);
+  CHECK(!rx(m, 1005) && got.size() == 5);
+}
+
 int main()
 {
   frames();
@@ -829,5 +950,6 @@ int main()
   fullQueueRejoin();
   sleepDuringData();
   stagedBurst();
-  std::puts("awdl_engine_host: 11/11 (discovery, data, coexistence, queue generations, sleep and rejoin)");
+  aggregates();
+  std::puts("awdl_engine_host: 12/12 (discovery, data, aggregates, coexistence, queue generations, sleep and rejoin)");
 }

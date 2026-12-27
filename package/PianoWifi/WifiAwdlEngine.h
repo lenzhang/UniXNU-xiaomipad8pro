@@ -268,6 +268,7 @@ struct AwdlEngine {
   AwdlDataQueue dataQueue;
   AwdlDataRxDedup dataRxDedup;
   uint8_t decapBuf[NW_AWDL_MAX_ETH_FRAME] = {};
+  uint8_t msduBuf[NW_AWDL_MAX_DOT11_DATA_FRAME] = {};   // one MSDU of an A-MSDU as a data frame of its own
   DpAwdlMoStats mo;
   WmiScanRequest scan;
   uint8_t command[256] = {};
@@ -275,7 +276,7 @@ struct AwdlEngine {
   uint8_t offchanServices = 0;
   uint64_t settleUntil = 0, nextSlot = 0, cancelUntil = 0, monitorLastActiveMs = 0;
   uint32_t txOffchanData = 0, txOffchanFallback = 0, txOffchanCompletions = 0, txOffchanOk = 0, txOffchanErrors = 0;
-  uint32_t rxDataOther = 0, rxDataDedup = 0;
+  uint32_t rxDataOther = 0, rxDataDedup = 0, rxAmsduMsdus = 0;
   bool deleting = false, stopPending = false, ch6CoexActive = false, staConnected = false;
   uint32_t staHomeFreq = 0;
   bool present() const { return nw_vdev_get(&vdevs, device) != nullptr; }
@@ -473,6 +474,13 @@ struct AwdlEngine {
   {
     if (!proto.enabled || !frame) return false;
     if (raw && length >= 4) length -= 4;
+    if (length >= NW_IEEE80211_HDR_LEN && ((frame[1] & 0x04u) || (frame[22] & 0x0fu))) {   // a fragment is no packet
+      ++proto.stats.rx_data_dropped;
+      return false;
+    }
+    uint32_t header = 0;
+    const bool amsdu = aggregate(frame, length, header);
+    if (amsdu || header) return receiveMsdus(frame, length, header, amsdu, us, events);
     size_t ethLen = 0;
     if (nw_awdl_data_decap(frame, length, decapBuf, sizeof decapBuf, &ethLen) != 0) {
       ++proto.stats.rx_data_dropped;
@@ -492,10 +500,103 @@ struct AwdlEngine {
       ++rxDataDedup;
       return false;
     }
-    nw_awdl_proto_note_rx_eth(&proto, decapBuf, ethLen, us / 1000);
+    deliverData(ethLen, us / 1000, events);
+    return true;
+  }
+
+  void deliverData(size_t ethLen, uint64_t now, const pw_awdl_events &events)
+  {
+    nw_awdl_proto_note_rx_eth(&proto, decapBuf, ethLen, now);
     ++proto.stats.rx_data;
     if (events.data_rx) events.data_rx(events.ctx, decapBuf, ethLen);
-    return true;
+  }
+
+  // Whether nw_awdl_data_decap cannot read this frame as it stands: an A-MSDU (true), or one MSDU behind an HT control field or
+  // the RFC 1042 header the chip puts in front of a body over 1500 bytes. `header` is then where the bodies begin.
+  static bool aggregate(const uint8_t *f, uint32_t n, uint32_t &header)
+  {
+    const bool qos = n >= 26 && (f[0] & NW_IEEE80211_STYPE_QOS_DATA);
+    const uint32_t at = !qos ? 24u : (f[1] & 0x80u) ? 30u : 26u;
+    if (qos && (f[24] & 0x80u)) {
+      header = at;
+      return true;
+    }
+    const uint32_t wrap = wrapped(f + at, n > at ? n - at : 0);
+    if (at == 30u || wrap) header = at + wrap;
+    return false;
+  }
+
+  static uint32_t wrapped(const uint8_t *body, uint32_t n)
+  {
+    static const uint8_t rfc1042[6] = {0xaa, 0xaa, 3, 0, 0, 0}, apple[8] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0};
+    if (n < 16 || memcmp(body, rfc1042, 6) || memcmp(body + 8, apple, 8)) return 0;
+    const uint32_t inner = uint32_t(body[6]) << 8 | body[7];
+    return inner > 1500 && inner == n - 8 ? 8 : 0;
+  }
+
+  // Each MSDU becomes a plain data frame in msduBuf and takes nw_awdl_data_decap's checks. The addresses and the duplicate
+  // check are the MPDU's; a subframe has its own destination and source.
+  bool receiveMsdus(const uint8_t *f, uint32_t n, uint32_t at, bool amsdu, uint64_t us, const pw_awdl_events &events)
+  {
+    if (n < at || (f[1] & 0x43u) || memcmp(f + 16, nw_awdl_default_bssid, 6)) {   // protected, or to or from an access point
+      ++proto.stats.rx_data_dropped;
+      return false;
+    }
+    if (!memcmp(f + 10, proto.self_mac, 6)) return false;
+    if (!(f[4] & 1u) && memcmp(f + 4, proto.self_mac, 6)) {
+      ++rxDataOther;
+      return false;
+    }
+    const uint8_t tid = (f[0] & NW_IEEE80211_STYPE_QOS_DATA) ? (f[24] & 15u) : 16;
+    if (dataRxDedup.isDuplicate(f + 10, uint16_t(f[22] | uint16_t(f[23]) << 8), tid, (f[1] & 8u) != 0, us / 1000)) {
+      ++rxDataDedup;
+      return false;
+    }
+    bool delivered = false;
+    while (at < n) {
+      const uint8_t *da = f + 4, *sa = f + 10;
+      uint32_t bytes = n - at;
+      if (amsdu) {
+        if (bytes < 14) break;
+        da = f + at;
+        sa = da + 6;
+        const uint32_t inner = uint32_t(da[12]) << 8 | da[13];
+        at += 14;
+        if (inner > n - at) break;
+        bytes = inner;
+      }
+      const uint8_t *body = f + at;
+      at += bytes;
+      if (amsdu) {
+        at += (4 - (bytes + 14) % 4) % 4;   // the padding between two subframes
+        const uint32_t wrap = wrapped(body, bytes);
+        body += wrap;
+        bytes -= wrap;
+      }
+      size_t ethLen = 0;
+      if (NW_IEEE80211_HDR_LEN + bytes > sizeof msduBuf) {
+        ++proto.stats.rx_data_dropped;
+        continue;
+      }
+      memset(msduBuf, 0, NW_IEEE80211_HDR_LEN);
+      msduBuf[0] = NW_IEEE80211_FC_DATA;
+      memcpy(msduBuf + 4, da, 6);
+      memcpy(msduBuf + 10, sa, 6);
+      memcpy(msduBuf + 16, nw_awdl_default_bssid, 6);
+      memcpy(msduBuf + NW_IEEE80211_HDR_LEN, body, bytes);
+      if (nw_awdl_data_decap(msduBuf, NW_IEEE80211_HDR_LEN + bytes, decapBuf, sizeof decapBuf, &ethLen)) {
+        ++proto.stats.rx_data_dropped;
+        continue;
+      }
+      if (!(da[0] & 1u) && memcmp(da, proto.self_mac, 6)) {
+        ++rxDataOther;
+        continue;
+      }
+      if (amsdu) ++rxAmsduMsdus;
+      deliverData(ethLen, us / 1000, events);
+      delivered = true;
+    }
+    return delivered;
   }
 
   bool event(uint32_t id, const uint8_t *p, uint32_t n, uint64_t us)
