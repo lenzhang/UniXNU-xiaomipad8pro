@@ -15,6 +15,12 @@ using IOReturn=int;
 using IOOptionBits=unsigned;
 using IOByteCount=size_t;
 using addr64_t=uint64_t;
+#ifndef __APPLE__   /* a Mac links libSystem's */
+extern "C" __attribute__((weak)) uint64_t mach_absolute_time(void)
+{
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+#endif
 inline void *IOMallocZero(size_t bytes) {return std::calloc(1,bytes);}
 inline void IOFree(void *ptr,size_t) {std::free(ptr);}
 inline thread_local unsigned io_data_fail_on_alloc=0;
