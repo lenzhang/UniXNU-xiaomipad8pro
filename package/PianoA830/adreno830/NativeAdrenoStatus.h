@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_STATUS_H
 #define NATIVE_ADRENO_STATUS_H
 #include <IOKit/IOTypes.h>
+#include "NativeAdrenoABI.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -122,11 +123,39 @@ public:
     uint64_t gpuNs() const {return __atomic_load_n(&gpu_ns_,__ATOMIC_RELAXED);}
     uint64_t untimed() const {return __atomic_load_n(&untimed_,__ATOMIC_RELAXED);}
     uint64_t submitted() const {return __atomic_load_n(&submitted_,__ATOMIC_RELAXED);}
-    /* What it has had of the GPU among the applications, as the rings count it (A830Rings::used): NativeAdrenoSubmit under its Ring lock. */
+    /* Whose connection it is (NativeAdrenoFrameLedger::open()), before its first job. 0: a process without a row of its own. */
+    void setProcess(uint64_t who) const {process_=who;}
+    uint64_t process() const {return process_;}
+    /* What a connection of such a process has had of the GPU (NativeAdrenoSubmit::Account): NativeAdrenoSubmit under its Ring lock. */
     void noteRingUsed(uint64_t used) const {if(used>ring_used_)ring_used_=used;}
     uint64_t ringUsed() const {return ring_used_;}
+    /* The connection's progress page (NativeAdrenoAbiProgress), a zeroed page the client maps read-only: attached once, when the
+     * client first asks for it. What passed before is not on it, so those fences are WaitFence's to answer. NativeAdrenoSubmit
+     * writes the queues under its Ring lock; closeProgress ends the page's use, whoever still has it mapped. */
+    void attachProgress(NativeAdrenoAbiProgress *page,uint64_t generation)
+    {
+        __atomic_store_n(&page->issued,issued_,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->generation,generation,__ATOMIC_RELEASE);
+        __atomic_store_n(&progress_,page,__ATOMIC_RELEASE);
+    }
+    void closeProgress()
+    {if(NativeAdrenoAbiProgress *page=progress())__atomic_store_n(&page->generation,uint64_t(0),__ATOMIC_RELEASE);}
+    /* Each accepted job's, before its client has the fence. The connection's lock is held, as for attachProgress. */
+    void noteIssued(uint64_t sequence) const
+    {issued_=sequence;if(NativeAdrenoAbiProgress *page=progress())raise(&page->issued,sequence);}
+    void noteCompleted(uint32_t queue,uint64_t sequence) const
+    {if(NativeAdrenoAbiProgress *page=progress())raise(&page->queues[queue].completed,sequence);}
+    /* The accepted frees finished so far (NativeAdrenoAbiBoFreeReply). */
+    void noteReclaimed(uint64_t sequence) const {if(NativeAdrenoAbiProgress *page=progress())raise(&page->reclaimed,sequence);}
+    /* Before any completion at or past it. */
+    void noteDiscarded(uint32_t queue,uint64_t sequence) const
+    {if(NativeAdrenoAbiProgress *page=progress())raise(&page->queues[queue].discarded,sequence);}
 private:
-    mutable uint64_t gpu_ns_=0,untimed_=0,submitted_=0,ring_used_=0;
+    NativeAdrenoAbiProgress *progress() const {return __atomic_load_n(&progress_,__ATOMIC_ACQUIRE);}
+    static void raise(uint64_t *at,uint64_t value)
+    {if(value>__atomic_load_n(at,__ATOMIC_RELAXED))__atomic_store_n(at,value,__ATOMIC_RELEASE);}
+    NativeAdrenoAbiProgress *progress_=nullptr;
+    mutable uint64_t gpu_ns_=0,untimed_=0,submitted_=0,ring_used_=0,process_=0,issued_=0;
 };
 
 /* Shared ABI flags. The caller owns the slot lock across reopen and the sweep, so a new

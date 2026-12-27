@@ -29,7 +29,8 @@ constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNotPermitted=static_cast<IOReturn>(0xe00002e2u);
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
-constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000;
+constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000,kIOMemoryKernelUserShared=0x400000;
+constexpr unsigned kIOMapAnywhere=1,kIOMapUserOptionsMask=0xfff,kIOMapReadOnly=0x1000;   /* IOTypes.h's values */
 constexpr unsigned kIOMemoryPurgeable=0x40,kIOMemoryPurgeableKeepCurrent=1,
  kIOMemoryPurgeableNonVolatile=2,kIOMemoryPurgeableVolatile=3,kIOMemoryPurgeableEmpty=4;
 inline void *kernel_task=reinterpret_cast<void *>(1);
@@ -116,6 +117,7 @@ public:
     bool memref=false;   /* prepare() succeeded once: the descriptor's memory reference exists (xnu keeps it through complete() until free) */
     task_t owner=nullptr;   /* the object's owner (vo_owner): set by a successful setOwnership, kept through complete/volatile/empty */
     unsigned purgeable=0;
+    unsigned direction=kIODirectionInOut;   /* of a kernel page shared with a client: what its memory entry grants */
     unsigned references=1;
     void retain() {std::lock_guard<std::recursive_mutex> guard(fixtureLock());++references;}
     static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *task,unsigned options,size_t bytes,uint64_t mask) {
@@ -133,6 +135,11 @@ public:
         std::memset(d->raw,0xa5,stored);++fixture.created;fixture.live.push_back(d);return d;
     }
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
+        if(task==kernel_task && (options&kIOMemoryKernelUserShared) && bytes==alignment) {
+            auto *d=inTaskWithPhysicalMask(kernel_task,options|kIOMemoryMapperNone,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
+            if(d)d->direction=options&kIODirectionInOut;
+            return d;
+        }
         if(task || !(options&kIOMemoryPageable) || alignment!=4096)std::abort();
         auto *d=inTaskWithPhysicalMask(kernel_task,options,bytes,UINT64_C(0xFFFFFFFFFFFFF000));
         if(d) {d->vm_object=true;d->write_combined=options&kIOMapWriteCombineCache;
