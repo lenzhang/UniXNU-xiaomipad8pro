@@ -3676,6 +3676,7 @@ static void testStreamDmaLifetime()
     }
   }
   r.b.dmaFail = true;
+  r.ops.liveFrames = 0;   // else the model's limit cancels it first
   const unsigned stores = r.b.smmuStores;
   const auto none = r.run(Sensor::front, opt);
   CHECK(none.failure == StreamFailure::memory && none.cleanOff && r.b.allocs == streams && r.b.frees == streams);
