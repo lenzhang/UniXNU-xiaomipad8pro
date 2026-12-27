@@ -66,7 +66,7 @@ public:
         HoldMs=64,                                     /* Linux icc-bwmon.c: lower after 16 windows of 4 ms below the threshold */
     };
     enum Reason : uint8_t {NotStarted=1,Sleep=2,Heat=4}; /* why nothing is voted */
-    explicit Sm8750ClusterVotes(Port &port):port_(port) {}
+    explicit constexpr Sm8750ClusterVotes(Port &port):port_(port) {}
 
     /* Any context that may wake a thread, so a scheduler callback too. The needs are read under the lock: of two callers the later one
      * reads the last. */
@@ -84,7 +84,7 @@ public:
         port_.unlock();
         if(send)port_.enter();
     }
-    /* Withdraw the vote, or vote again once no reason is left. The next settle() tells the DRAM. True: there is something to tell. */
+    /* Withdraw the vote, or vote again once no reason is left. The next settle() tells the DRAM. True: this made something to tell. */
     bool withdraw(Reason reason,bool on)
     {
         port_.lock();
@@ -97,7 +97,7 @@ public:
             }
             armLocked();
         }
-        const bool send=!sent_valid_ || (is?0:vote_)!=report_.sent;
+        const bool send=is!=was && (!sent_valid_ || (is?0:vote_)!=report_.sent);
         port_.unlock();
         return send;
     }
