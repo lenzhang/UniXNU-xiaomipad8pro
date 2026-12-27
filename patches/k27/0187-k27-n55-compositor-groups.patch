@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 13:06:00 +0800
+Subject: [PATCH] priv: let the MAC policies decide the work-interval privilege
+
+The iPadOS bring-up granted PRIV_WORK_INTERVAL to every process, because
+no policy loaded on that system granted it to SpringBoard and UIKit. The
+system now runs macOS's Sandbox, which grants it to the programs that hold
+com.apple.private.kernel.work-interval, so decide it as on a Mac.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Piano adaptation of the compositor part of yzddmr6's sched patch.
+0156 already selects the macOS CREATE2 cases. Remove the blanket
+grant from baseline 0002 before relying on those checks. Reuse 0104's
+locked marker and saved creator flags for immediate and deferred groups.
+See NOTICE-full-spm-1227.md and NOTICE-ui-critical.md.
+
+Origin: https://github.com/sqlsec/Snapdragon-Hackintosh/blob/7ad4c767de76f00c24f1a2bb7c5a42847626f017/patches/xnu-x1e/0024-x1e-ui-critical-tg-and-strict-timers.patch
+
+diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
+index 05e76792a..88adf2dda 100644
+--- a/bsd/kern/kern_priv.c
++++ b/bsd/kern/kern_priv.c
+@@ -82,16 +82,6 @@ priv_check_cred(kauth_cred_t cred, int priv, int flags)
+ #endif
+ 	int error;
+
+-	/*
+-	 * CoreAnimation creates its render-server work interval as an ordinary user, and
+-	 * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"
+-	 * without it. This board loads no Sandbox/AMFI privilege policy that would grant it,
+-	 * and the policy set that is present denies it, so it is decided before the policies.
+-	 */
+-	if (priv == PRIV_WORK_INTERVAL) {
+-		return 0;
+-	}
+-
+ 	/*
+ 	 * We first evaluate policies that may deny the granting of
+ 	 * privilege unilaterally.
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index a43f0f05b..73e78c03c 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -1103,15 +1103,14 @@ work_interval_default_thread_group_flags(thread_t thread, uint32_t create_flags)
+ {
+ 	const uint32_t ui_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
+ 	struct thread_group *home_group = thread_group_get_home_group(thread);
+-	uint32_t inherited = home_group == NULL ? 0 : thread_group_get_flags(home_group) & ui_flags;
+ 	uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
+
+-	/* Piano permits work-interval creation by apps. The requested type alone grants no flags. */
+-	if (inherited &&
+-	    (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER || wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR)) {
++	/* CREATE2 requires PRIV_WORK_INTERVAL for both server types, even without GROUP. */
++	if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER || wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++		thread_group_mark_ui_critical(home_group);
+ 		return ui_flags;
+ 	}
+-	return inherited;
++	return home_group ? thread_group_get_flags(home_group) & ui_flags : THREAD_GROUP_FLAGS_DEFAULT;
+ }
+ #endif /* CONFIG_THREAD_GROUPS */
+
+@@ -1210,10 +1209,8 @@ kern_work_interval_create(thread_t thread,
+ 	__kdebug_only uint64_t tg_id = 0;
+ #if CONFIG_THREAD_GROUPS
+ 	struct thread_group *tg;
+-	if (create_flags & WORK_INTERVAL_FLAG_GROUP) {
+-		/* Capture the creator's policy before a port holder can set a workload ID. */
+-		work_interval->wi_default_tg_flags = work_interval_default_thread_group_flags(thread, create_flags);
+-	}
++	/* Capture the creator's flags before a port holder can set a workload ID. */
++	work_interval->wi_default_tg_flags = work_interval_default_thread_group_flags(thread, create_flags);
+ 	if ((create_flags &
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) ==
+ 	    (WORK_INTERVAL_FLAG_GROUP | WORK_INTERVAL_FLAG_HAS_WORKLOAD_ID)) {
