@@ -138,7 +138,7 @@ int main()
     const Built wide=build(16,true);
 #endif
     CHECK(wide.status==kIOReturnSuccess && wide.paged && wide.aperture==UINT64_C(1)<<48 && wide.input_bits==48 && wide.tcr==0x00803510u &&
-          wide.table_pages<16);
+          wide.table_pages<16+4*8);   /* four records, each seven or eight tables of 2 MiB */
     CHECK(build(0,true).aperture==wide.aperture && build(512,true).aperture==wide.aperture);
     const struct {unsigned code,bits;uint32_t tcr;} inputs[]={{0,32,0x00803519u},{1,36,0x00803519u},{2,40,0x00803518u},{3,42,0x00803516u},
                                                               {4,44,0x00803514u},{5,48,0x00803510u}};
