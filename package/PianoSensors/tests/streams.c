@@ -1433,6 +1433,62 @@ static void extra_open(int stream, const SscSuid *suid, uint32_t generation)
     ss_service(&eng, stream, 1, generation);
 }
 
+static void test_alternating_consumers(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    cfg.extra = 1;
+    fresh(&cfg);
+    bring_up(0);
+    extra_open(SS_PROX, &kProx, 1);
+    ss_sensor(&eng, SS_PROX, 1, &kProx, SSC_STREAM_ON_CHANGE, 0);
+    conditions(0, 0, 1, 1, 1);
+    ss_tick(&eng);
+    CHECK(ss_idle(&eng) && hub[SS_PROX].pending && !hub[SS_MAG].requests);
+    CHECK(ss_deadline(&eng) == clock_ms + 250);   // extras ride the poll even with both base consumers idle
+    const HubEvent near = proximity_event(1, 933, SX_HIGH), far = proximity_event(0, 2, SX_HIGH);
+    report(SS_PROX, &kProx, &near, 1);
+    hub[SS_PROX].pending = 0;
+    respond(SS_PROX, hub[SS_PROX].txn, 1);
+    const SsExtra *p = ss_extra_sample(&eng, SS_PROX);
+    CHECK(p && p->sample.near && p->sample.timestamp == clock_ms * 19200);
+    for (unsigned cycle = 0; cycle < 3; ++cycle) {
+        conditions(1, 0, 1, 1, 1);
+        run(300);
+        CHECK(out.light_valid && !hub[SS_ACCEL].enabled && out.edge == PS_EDGE_NONE);
+        conditions(0, 1, 1, 1, 0);                // detach and switch to rotation
+        run(40);
+        CHECK(!out.light_valid && hub[SS_ACCEL].enabled && hub[SS_ACCEL].batch_us == 200000);
+        CHECK(!eng.last_accel_ticks && out.edge == PS_EDGE_NONE);
+        const HubEvent left = sensor_event((float[]){0, 9.81f, 0}, 3, 3, 1);
+        const HubEvent pair[] = {left, left};
+        for (unsigned j = 0; j < 2; ++j) {
+            const uint64_t times[] = {clock_ms, clock_ms + 100};
+            clock_ms += 200;
+            report_at(SS_ACCEL, &kAccel, pair, 2, times);
+            CHECK(out.edge == (j ? PS_EDGE_LEFT : PS_EDGE_NONE));
+        }
+        conditions(1, 1, 1, 1, 1);
+        CHECK(out.edge == PS_EDGE_NONE && !eng.last_accel_ticks);
+        const unsigned dropped = eng.ch[SS_ACCEL].dropped;
+        report(SS_ACCEL, &kAccel, pair, 2);       // queued at attach, cannot seed the next edge
+        CHECK(eng.ch[SS_ACCEL].dropped == dropped + 2);
+        report(SS_PROX, &kProx, cycle % 2 ? &near : &far, 1);
+        p = ss_extra_sample(&eng, SS_PROX);
+        CHECK(p && p->sample.near == cycle % 2 && p->sample.timestamp == clock_ms * 19200);
+        run(100);
+    }
+    CHECK(hub[SS_PROX].requests == 1 && eng.ch[SS_PROX].samples == 4 && !eng.ch[SS_PROX].dropped);
+    CHECK(hub[SS_ACCEL].enables == 3 && hub[SS_ACCEL].disables == 3 && !clean());
+    conditions(0, 0, 1, 0, 1);
+    run(100);
+    CHECK(!ss_extra_sample(&eng, SS_PROX) && hub[SS_PROX].disables == 1);
+    hub[SS_PROX].pending = 0;
+    respond(SS_PROX, hub[SS_PROX].txn, 1);
+    CHECK(ss_idle(&eng) && !ss_deadline(&eng));
+    puts("PASS alternating light and rotation, fresh detach, late batches, proximity across cover changes");
+}
+
 static void test_extra_streams(void)
 {
     const float field[] = {-30.0f, 30.0f, -50.0f};
@@ -1832,6 +1888,7 @@ int main(int argc, char **argv)
     test_guard();
     test_sleep();
     test_service();
+    test_alternating_consumers();
     test_extra_streams();
     test_log();
     printf("PASS PianoSensors stream tests: %u checks\n", checks);

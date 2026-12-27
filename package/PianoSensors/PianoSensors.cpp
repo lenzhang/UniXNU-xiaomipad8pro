@@ -30,7 +30,7 @@
 // piano-sensors-amd=1 enables the raise-to-wake stream (level 4): the "amd" data type is looked up at level 3 regardless (its SUID
 //                    logged, the stack never failing when absent); with the argument an on-change AMD stream on its own QRTR port is
 //                    armed while the system is awake, the display known off and the cover detached, and a moving state asks
-//                    PianoPolicy's user-active request (the display wake), at most one per 3 s (default 0).
+//                    PianoPolicy's user-active request (the display wake), at most one per 3 s (default 1).
 // piano-sensors-gyro-log=1 logs one gyro sample burst at level 4 (SUID from the list, the attributes' lowest rate at or under 25 Hz,
 //                    the first sample and the burst count in the log, piano-sensors-gyro published); no stream is kept after it.
 // piano-sensors-persist=1 replaces the pack's registry with a read-only ext4 snapshot before attach (default 0).
@@ -118,7 +118,9 @@ void readArgs()
   gArgs.smmu = bootArg("piano-sensors-smmu", 1);
   gArgs.nopack = bootArg("piano-sensors-nopack", 0);
   gArgs.persist = bootArg("piano-sensors-persist", 0) == 1;
-  gArgs.extra = gArgs.level == 4 && bootArg("piano-sensors-extra", 1) == 1;
+  // The telemetry request is the only mag/proximity subscriber. Neither the
+  // level-3 inventory nor rotation, ALS or the keyboard hall needs these streams.
+  gArgs.extra = gArgs.level == 4 && bootArg("piano-sensors-extra", 0) == 1;
   gArgs.amd = gArgs.level == 4 && bootArg("piano-sensors-amd", 1) == 1;
   gArgs.gyroLog = gArgs.level == 4 && bootArg("piano-sensors-gyro-log", 0) == 1;
   gArgs.channel = bootArg("piano-sensors-channel", 1);
@@ -134,7 +136,7 @@ void readArgs()
   if (gArgs.rpcDeadline > 45) gArgs.rpcDeadline = 45;   // the sensor PD's watchdog fired 59 s after an attach left unserved
   gArgs.als = bootArg("piano-sensors-als", 1);
   gArgs.rotate = bootArg("piano-sensors-rotate", 1);
-  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 1) == 1 && gArgs.rotate >= 2;
+  gArgs.accelCover = bootArg("piano-sensors-accel-cover", 0) == 1 && gArgs.rotate >= 2;
   gArgs.accelHz = bootArg("piano-sensors-accel-hz", SS_ACCEL_HZ);
   if (gArgs.accelHz < 1 || gArgs.accelHz > 100) gArgs.accelHz = SS_ACCEL_HZ;
   gArgs.accelBatch = bootArg("piano-sensors-accel-batch", SS_ACCEL_BATCH_MS);
@@ -912,7 +914,7 @@ const ScOps kScOps = {nullptr, scNow, scSend, scMayRequest, scResult, scTrace, s
 
 // ------------------------------------------------------------------------------------------------------------ level 4: the streams
 SsEngine *gEngine;
-int gStreamPort[SS_TOTAL_STREAMS] = {-1, -1, -1, -1};
+int gStreamPort[SS_TOTAL_STREAMS] = {-1, -1, -1, -1, -1, -1};
 PianoQrtrServer gStreamServer[SS_TOTAL_STREAMS];
 IOService *gSelf;
 void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version);
@@ -1297,11 +1299,11 @@ bool PianoSensors::start(IOService *provider)
     sc.accel_sample_time = gArgs.accelSampleTime;
     sc.axes = gArgs.axes;
     sc.amd = gArgs.amd;
-    sc.gyro_log = gArgs.gyroLog;
-    if (gArgs.extra) {
+    if (gArgs.extra || gArgs.gyroLog) {
       gExtraRings = static_cast<ExtraRing *>(IOMallocZeroData(sizeof(ExtraRing) * (SS_TOTAL_STREAMS - SS_STREAMS)));
-      sc.extra = gExtraRings != nullptr;
-      note("extra sensors: %s", sc.extra ? "opted in" : "no memory for receive queues");
+      sc.extra = gArgs.extra && gExtraRings;
+      sc.gyro_log = gArgs.gyroLog && gExtraRings;
+      note("extra sensors: %s", gExtraRings ? "opted in" : "no memory for receive queues");
     }
     ss_init(gEngine, &kSsOps, &sc);
     for (int i = 0; i < SS_STREAMS; ++i)
@@ -1622,7 +1624,7 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
     // Not off in time: their ports are closed (the hub drops a gone client's requests), unless PianoPower asks for quiet (then they
     // stay on through the sleep: nothing is sent while it configures the charger).
     if (!idle && !h.quiet) ss_force_off(gEngine);
-    if (gEngine->cfg.extra && !h.quiet && guardState() != SG_OFF && !piano_adsp_quiet()) ss_force_extra_off(gEngine);
+    if (gExtraRings && !h.quiet && guardState() != SG_OFF && !piano_adsp_quiet()) ss_force_extra_off(gEngine);
     note("streams: ready for the sleep after %llu ms%s", (unsigned long long)(t - sleepSince),
          idle ? "" : h.quiet ? " (not off: PianoPower asks for quiet)" : " (ports closed)");
     __atomic_store_n(&gAckDue, 0u, __ATOMIC_RELEASE);

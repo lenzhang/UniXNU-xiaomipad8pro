@@ -885,6 +885,17 @@ uint64_t ss_deadline(const SsEngine *e)
         if (d && d <= at) d = ch->up && ch->found ? at + 250 : 0;
         if (d && (!best || d < best)) best = d;
     }
+    /* Extras never signal the worker. Even with both consumers idle (e.g. docked
+     * with manual brightness), drain their eight slots at the normal cadence.
+     * A 1 s sleep would overflow at 12.5 Hz. Keep sleep acknowledgement separate. */
+    for (int i = SS_STREAMS; i < SS_TOTAL_STREAMS; ++i) {
+        if (!e->ch[i].open || !e->ch[i].up) continue;
+        const PasStream *s = cstream_of(e, i);
+        if (s->state != PAS_ON && s->outstanding == PAS_ACT_NONE) continue;
+        const uint64_t d = at + SS_EXTRA_REQUEST_MS;
+        if (!best || d < best) best = d;
+        break;
+    }
     if (e->lux_pending) {
         const uint64_t d = e->lux_ms + SS_LUX_MS;
         if (!best || d < best) best = d;
