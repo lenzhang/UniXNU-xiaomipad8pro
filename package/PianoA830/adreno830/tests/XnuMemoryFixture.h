@@ -27,7 +27,7 @@ inline void IOFreeData(void *ptr,size_t) {std::free(ptr);}
 constexpr IOReturn kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnBusy=2,
  kIOReturnNoResources=3,kIOReturnNoMemory=4,kIOReturnUnsupported=5,
  kIOReturnNotReady=6,kIOReturnIOError=7,kIOReturnTimeout=8,kIOReturnNotFound=9,kIOReturnAborted=static_cast<IOReturn>(0xe00002ebu),
- kIOReturnNotPermitted=static_cast<IOReturn>(0xe00002e2u);
+ kIOReturnNotPermitted=static_cast<IOReturn>(0xe00002e2u),kIOReturnNotResponding=static_cast<IOReturn>(0xe00002edu);
 using IODirection=unsigned;
 constexpr unsigned kIODirectionOut=2,kIODirectionInOut=3,kIOMemoryMapperNone=0x800,kIOMemoryPhysicallyContiguous=0x10,kIOMemoryPersistent=0x10000;
 constexpr unsigned kIOMemoryPageable=0x100000,kIOMapWriteCombineCache=0x200000,kIOMemoryKernelUserShared=0x400000;
