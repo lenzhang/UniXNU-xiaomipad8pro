@@ -13,3 +13,8 @@ added triage, limits from Case.h and the separation of offline cases.
 expect/ and host/test_expect.cpp are from tests/metal/conformance/ with
 attribution added. Color.h moves the same Gpu.h and Gpu.mm pixel comparison
 into the portable oracle for a wrong-channel and NaN regression.
+
+Runner.{h,cpp} and host/test_runner.cpp come from the same conformance
+directory. The judge separates dispositions, preserves every mismatch and
+checks terminal records, peer completion and exit status. Host tests use
+ordinary child processes plus wait-status inputs for crashes and hangs.
