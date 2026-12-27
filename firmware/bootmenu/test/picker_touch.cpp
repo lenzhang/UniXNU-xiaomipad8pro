@@ -6,6 +6,7 @@
 extern "C" {
 #include "uefi_picker_glue.h"
 #include "touch/confirm.h"
+#include "touch/controller.h"
 #include "piano_gh_wdt.h"
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -238,6 +239,9 @@ static bool replay(Scenario which)
                           which == simultaneous ? PICKER_BOOT_UBUNTU : PICKER_BOOT_ANDROID;
     bool ok = opens == 1 && closes == (which != noEvent) && !memcmp(saved, pins, sizeof pins) &&
               status == (error ? EFI_DEVICE_ERROR : EFI_SUCCESS) && action == expected && pings;
+    ok &= piano_panel_summary.reads == frames;
+    if (which == corrupt) ok &= piano_panel_summary.bad_checksum == 1;
+    if (selects) ok &= piano_panel_summary.decoded > 0 && piano_panel_summary.setup_ms > 0;
     if (which == simultaneous) ok &= nextKey && frames == 17 && signals == 3;
     if (which == absent) ok &= chip.bootloaderResets == 15 && !windows && !signals;
     else if (which == earlyKey || which == keyError) ok &= windows == 1 && !chip.bootChecks;

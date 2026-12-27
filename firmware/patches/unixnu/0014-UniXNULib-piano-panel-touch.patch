@@ -47,15 +47,31 @@ diff --git a/package/UniXNUPkg/Library/UniXNULib/Main.c b/package/UniXNUPkg/Libr
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Library/UniXNULib/Menu.c
 --- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  #include "Internal.h"
  #include "piano_gh_wdt.h"
  #include "PianoPicker/piano_tools_logic.h"
 +#include "PianoPicker/touch/confirm.h"
++#include "PianoPicker/touch/controller.h"
  #include "PianoPicker/pogo_uefi_platform.h"
  #include "PianoPicker/uefi_picker_disk_detect.h"
  #include "PianoPicker/uefi_picker_glue.h"
-@@ -1034,7 +1035,7 @@
+@@ -560,6 +562,14 @@
+              &Action,
+              PogoBackend
+              );
++  if (piano_panel_summary.phase != NULL) {
++    UniXNULog (
++      "picker: touch %a (%u ms), reads %u decoded %u checksum errors %u",
++      piano_panel_summary.phase, piano_panel_summary.setup_ms, piano_panel_summary.reads,
++      piano_panel_summary.decoded, piano_panel_summary.bad_checksum
++      );
++    piano_panel_summary.phase = NULL;
++  }
+   mPogoActive = FALSE;
+   if (UniXNUPogoFailed ()) {
+     PogoLogStopTerms (FALSE);
+@@ -1034,7 +1044,7 @@
      return FALSE;
    }
 
@@ -64,7 +80,7 @@ diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Libr
      UniXNULog ("menu: confirmation needs an input device, cancelled");
      Result = FALSE;
      goto Done;
-@@ -1045,7 +1046,13 @@
+@@ -1045,7 +1055,13 @@
 
    UnicodeSPrint (Line, sizeof (Line), L"%s", Entry->Confirm);
    UniXNUUiDrawStatus (Ui, 0, Line);
@@ -79,7 +95,7 @@ diff --git a/package/UniXNUPkg/Library/UniXNULib/Menu.c b/package/UniXNUPkg/Libr
 
    //
    // The press that chose the entry, and anything typed since, must not answer the question.
-@@ -1066,6 +1073,8 @@
+@@ -1066,6 +1082,8 @@
        UniXNUUiDrawStatus (Ui, 1, L"");
      }
 

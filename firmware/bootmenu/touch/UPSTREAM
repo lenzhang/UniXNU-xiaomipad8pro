@@ -1,0 +1,21 @@
+Origin: yzddmr6/onepluspad-2pro-macos
+Revision of all imported material: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Licence: BSD-2-Clause-Patent (LICENSE). Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+
+drivers/common/touch/TouchSpiTiming.h -> TouchSpiTiming.h (unchanged)
+drivers/common/touch/TouchSpiTlmm.h -> TouchSpiTlmm.h (unchanged)
+drivers/common/touch/tests/spi-timing.cpp -> ../test/picker_spi_timing.cpp (unchanged)
+drivers/board/erhai/touch/Nt36536Protocol.h -> bus.cpp (separate TX and RX phases on the framed NT36532E bus)
+firmware/boot-manager/ErhaiTouch.c -> pointer.c, controller.cpp (private event, TLMM handoff, cooperative Piano download)
+firmware/boot-manager/tests/test_touch.c -> ../test/picker_touch.cpp (event and pin checks, synthetic Piano chip)
+firmware/boot-manager/PickerLogic.h -> confirm.h (thirds of the display)
+firmware/boot-manager/unixnu-boot-manager.patch -> ../uefi_picker_glue.c and ../../patches/unixnu/0014-UniXNULib-piano-panel-touch.patch (release on a single target, confirmation and cleanup)
+tools/boot-stage-darwin.py -> stage.py (render the selected known-set inputs inside the disposable package)
+
+Original UniXNU patch target: UniXNU/UniXNU 47657585ad2b357de7d544e7bd94057d0cef6c13.
+Piano target: UniXNU/UniXNU d830d23b0d19c9322d906c21afeca1d6c54aeffe, BSD-2-Clause-Patent.
+PianoTouch Se2Bus.h, Nt36532.h, TouchMatrix.h, TouchTrack.h and TouchPace.h are used in place.
+See package/PianoTouch/UPSTREAM, LICENSE and NOTICE for their provenance and permissions.
+The cooperative state machine follows Nt36532.h. The synthetic model in
+../test/picker_controller.h comes from package/PianoTouch/tests/touch_host.cpp.
+No donor firmware, panel data, calibration or driver binary is included.

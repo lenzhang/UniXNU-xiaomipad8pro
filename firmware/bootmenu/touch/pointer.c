@@ -7,6 +7,7 @@
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
+struct panel_summary piano_panel_summary;
 static EFI_ABSOLUTE_POINTER_MODE mode;
 static EFI_ABSOLUTE_POINTER_STATE state;
 static bool changed, more, held;
@@ -48,11 +49,14 @@ static EFI_ABSOLUTE_POINTER_PROTOCOL pointer = {reset, get_state, NULL, &mode};
 EFI_ABSOLUTE_POINTER_PROTOCOL *piano_pointer_open(bool portrait, bool resume)
 {
     uint32_t x, y;
+    piano_panel_summary = (struct panel_summary){.phase = "event"};
+    start = GetPerformanceCounter();
     if (!gBS->CreateEventEx || !gBS->SignalEvent || !gBS->CloseEvent || !gBS->CheckEvent)
         return NULL;
     if (gBS->CreateEventEx(EVT_NOTIFY_WAIT, TPL_CALLBACK, notify, NULL, NULL,
                            &pointer.WaitForInput) != EFI_SUCCESS)
         return NULL;
+    piano_panel_summary.phase = "image";
     if (!panel_open(portrait, resume, &x, &y)) {
         piano_pointer_close();
         return NULL;
@@ -60,7 +64,6 @@ EFI_ABSOLUTE_POINTER_PROTOCOL *piano_pointer_open(bool portrait, bool resume)
     mode.AbsoluteMaxX = x;
     mode.AbsoluteMaxY = y;
     state = (EFI_ABSOLUTE_POINTER_STATE){0};
-    start = GetPerformanceCounter();
     due = 0;
     more = true;
     pointer.Reset(&pointer, 0);
@@ -81,6 +84,8 @@ bool piano_pointer_service(void)
         piano_pointer_close();
         return false;
     }
+    if (more && result != PANEL_MORE && !piano_panel_summary.setup_ms)
+        piano_panel_summary.setup_ms = (uint32_t)(now / 1000000);
     more = result == PANEL_MORE;
     due = wait ? elapsed() + (UINT64)wait * 1000000 : 0;
     if (result == PANEL_CHANGED) {
@@ -110,6 +115,8 @@ UINTN piano_pointer_delay(UINTN poll_us)
 void piano_pointer_close(void)
 {
     if (pointer.WaitForInput) {
+        if (!piano_panel_summary.setup_ms)
+            piano_panel_summary.setup_ms = (uint32_t)(elapsed() / 1000000);
         panel_close();
         gBS->CloseEvent(pointer.WaitForInput);
         pointer.WaitForInput = NULL;

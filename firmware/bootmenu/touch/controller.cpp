@@ -201,6 +201,7 @@ FrameResult decode(uint64_t now, bool &decoded)
     auto &c = s.chip;
     // One page and one contiguous read per edge. Splitting a 5449-byte
     // BOE report across repeated page selects risks a mid-scan rewrite.
+    ++piano_panel_summary.reads;
     if (readFrame(c, frame, sizeof frame)) return FrameResult::invalid;
     const auto kind = frameKind(frame, frameBytes(c));
     if (kind == FrameKind::handshake) return FrameResult::handshake;
@@ -213,6 +214,7 @@ FrameResult decode(uint64_t now, bool &decoded)
         return seq.duplicate(le16(p + 2)) && packetChecksum(p, c.payload) > 0 ?
                FrameResult::duplicate : FrameResult::invalid;
     const Feed feed = matrixFeed(matrix, p, c.payload);
+    if (feed == Feed::badChecksum) ++piano_panel_summary.bad_checksum;
     if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
     s.sequence = seq;
     if (feed == Feed::learning) {
@@ -221,6 +223,7 @@ FrameResult decode(uint64_t now, bool &decoded)
         // median while that burst lasts. Waiting for 48 misses the menu.
         matrixSettle(matrix);
     } else if (feed == Feed::decoded) {
+        ++piano_panel_summary.decoded;
         trackerUpdate(tracker, matrix.points, matrix.pointCount, now);
         s.stall.decoded(now, matrix.pointCount);
         decoded = true;
@@ -331,6 +334,12 @@ int panel_open(int portrait, int resume, uint32_t *max_x, uint32_t *max_y)
 
 panel_result panel_step(uint64_t now, panel_sample *sample, unsigned *wait)
 {
+    static const char *const stages[] = {
+        "engine", "trim reset", "trim", "reset", "banks", "SRAM", "auto copy", "boot",
+        "reset state", "calibration", "command", "command ack", "scanning"
+    };
+    static_assert(sizeof stages / sizeof *stages == Scan + 1);
+    piano_panel_summary.phase = stages[s.phase];
     *wait = 0;
     if (s.phase == Scan) return scan(now, *sample, wait);
     const auto result = setup(wait);

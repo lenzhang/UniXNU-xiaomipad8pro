@@ -5,6 +5,14 @@
 extern "C" {
 #endif
 
+// UniXNULog consumes one summary after the picker has released the bus.
+// No report payloads, coordinates, firmware contents or calibration data.
+struct panel_summary {
+    const char *phase;
+    uint32_t setup_ms, reads, decoded, bad_checksum;
+};
+extern struct panel_summary piano_panel_summary;
+
 enum panel_contact { PANEL_UP, PANEL_DOWN, PANEL_CONFLICT };
 struct panel_sample {
     uint32_t x, y;
