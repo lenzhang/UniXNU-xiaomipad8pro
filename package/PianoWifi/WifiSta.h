@@ -91,9 +91,9 @@ inline uint32_t staAssociationGeneration(uint32_t saeArmed, uint32_t current)
   return saeArmed && saeArmed == current ? current : current + 1;
 }
 
-// The order the candidates are tried in, by their channel's class: a 5 GHz channel the station may transmit on at once, then a
-// radar (passive) 5 GHz one, then 2.4 GHz, then a 5 GHz one weaker than minRssi5. Each try's class is logged, which separates
-// "transmission on a passive or radar channel is blocked" from "our frame is wrong everywhere".
+// A candidate's class, logged with each try. A radar channel stays distinct for the log and for its passive operation, but a
+// permitted one competes on signal with the other 5 GHz channels (CandidateRank); a 5 GHz one weaker than minRssi5 yields to
+// 2.4 GHz.
 enum StaClass : uint32_t { kStaClass5 = 0, kStaClassRadar = 1, kStaClass24 = 2, kStaClassWeak5 = 3 };
 constexpr unsigned kStaCandidatesMax = 6;
 
@@ -509,11 +509,36 @@ inline uint32_t classOf(const Sta &s, const StaChoice &c)
   return c.radar ? kStaClassRadar : kStaClass5;
 }
 
-// Every access point of the profile's network out of the scan list (the names compared byte for byte), in the order they are
-// tried: the profile's access point first when it names one in the list; then by class (with bit 3) — 5 GHz not radar, 5 GHz
-// radar, 2.4 GHz, weak 5 GHz — and the strongest first inside a class; a radar channel only with bit 4. Returns how many were
-// kept (at most `capacity`); `total` counts every entry of the name, `radar` those left out for their radar channel, `hidden`
-// the list's entries that do not say their name (a directed probe is what can name them).
+// What a network's advertised security gives a profile's join (selectSecurity).
+struct SecurityChoice {
+  bool rsn = false, saeActive = false, saeH2e = false;
+  uint8_t groupCipher = 0, pairwise = 0, akm = 0;
+};
+inline bool selectSecurity(uint8_t security, uint32_t flags, const ScanEntry &n, SecurityChoice &s);
+
+// The order the candidates are tried in: one the profile can join first; then the access point the profile names; then the band
+// (5 GHz with its permitted radar channels, 2.4 GHz, weak 5 GHz); then the strongest; a radar channel after an equal one.
+struct CandidateRank {
+  bool compatible, preferred;
+  uint32_t band;
+  int32_t rssi;
+  bool radar;
+
+  bool before(const CandidateRank &other) const
+  {
+    if (compatible != other.compatible) return compatible;
+    if (preferred != other.preferred) return preferred;
+    if (band != other.band) return band < other.band;
+    if (rssi != other.rssi) return rssi > other.rssi;
+    return !radar && other.radar;
+  }
+};
+
+// Every access point of the profile's network out of the scan list (the names compared byte for byte), ranked before the list
+// is cut to `capacity`: one the profile cannot join never crowds out one it can, but stays in the list so that a security error
+// is reported when nothing fits. Bit 3 prefers 5 GHz, a radar channel is taken only with bit 4. Returns how many were kept;
+// `total` counts every entry of the name, `radar` those left out for their radar channel, `hidden` the list's entries that do
+// not say their name (a directed probe is what can name them).
 inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint32_t &total, uint32_t &radar, uint32_t &hidden)
 {
   total = radar = hidden = 0;
@@ -521,7 +546,7 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
   if (capacity > kStaCandidatesMax) capacity = kStaCandidatesMax;
   const ScanList &list = *s.env.scan;
   uint32_t kept = 0;
-  int64_t keys[kStaCandidatesMax] = {};
+  CandidateRank keys[kStaCandidatesMax] = {};
   const uint64_t nowNs = s.env.scanTimeNs ? s.env.scanTimeNs() : 0;
   for (uint32_t i = 0; i < list.count; ++i) {
     const ScanEntry &e = list.entries[i];
@@ -547,11 +572,13 @@ inline uint32_t chooseAll(const Sta &s, StaChoice *out, uint32_t capacity, uint3
       continue;
     }
     c.cls = classOf(s, c);
-    // a smaller key is tried first
-    int64_t key = ((s.options.flags & kStaFlagPrefer5) ? int64_t(c.cls) * 1000 : 0) - c.rssi;
-    if (s.bssidGiven && sameMac(e.bssid, s.bssidPref)) key = INT64_MIN;
+    SecurityChoice selection;
+    const bool prefer5 = (s.options.flags & kStaFlagPrefer5) != 0;
+    const uint32_t band = !prefer5 || c.cls == kStaClassRadar ? uint32_t(kStaClass5) : c.cls;
+    const CandidateRank key{selectSecurity(s.security, s.options.flags, e, selection),
+                            s.bssidGiven && sameMac(e.bssid, s.bssidPref), band, c.rssi, prefer5 && c.radar};
     uint32_t at = kept;
-    while (at > 0 && keys[at - 1] > key) --at;
+    while (at > 0 && key.before(keys[at - 1])) --at;
     if (at >= capacity) continue;
     const uint32_t last = kept < capacity ? kept : capacity - 1;
     for (uint32_t k = last; k > at; --k) {
@@ -593,18 +620,17 @@ inline bool staPmfActive(const Sta &s)
 // profile (wifi-sae, the flag on) needs the SAE key management with CCMP both ways — management frame protection required
 // is exactly what that lane asks for, not what it refuses. A transition access point (PSK and SAE both offered) joins by
 // the PSK lane for a WPA2-PSK profile, as it always has. Returns false when the join must not be tried.
-inline bool securityFits(Sta &s)
+inline bool selectSecurity(uint8_t security, uint32_t flags, const ScanEntry &n, SecurityChoice &s)
 {
-  const ScanEntry &n = s.choice.net;
   const ScanSecurity &sec = n.security;
-  s.saeActive = s.saeH2e = false;   // Reset the last candidate's SAE mode.
-  if (s.security == 0) {   // open
+  s = {};
+  if (security == 0) {   // open
     s.rsn = false;
     return !(n.capability & kDot11CapPrivacy) && !sec.rsn && !sec.wpa1;
   }
   if (!sec.rsn || sec.truncated) return false;
-  if (s.security == PianoWifiSecSae) {   // wifi-sae: the profile asks for the SAE lane
-    if (!(s.options.flags & kStaFlagSae)) return false;
+  if (security == PianoWifiSecSae) {   // wifi-sae: the profile asks for the SAE lane
+    if (!(flags & kStaFlagSae)) return false;
     if (!(sec.akm & (1u << kRsnAkmSae))) return false;
     if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
     if (sec.groupCipher != kRsnCipherCcmp || n.rsnxeMalformed) return false;
@@ -620,13 +646,13 @@ inline bool securityFits(Sta &s)
     return true;
   }
   if (!(sec.pairwise & (1u << kRsnCipherCcmp))) return false;
-  if (piano_wifi_managed(s.security)) {
+  if (piano_wifi_managed(security)) {
     // The four-way exchange checks the AP's complete RSNE. Never substitute a PSK suite.
     if (!n.rsnElementLength || n.rsnElementLength > sizeof(piano_wifi_8021x_link::ap_rsn)) return false;
     const bool ccmp = sec.groupCipher == kRsnCipherCcmp;
     const bool protectedEap = ccmp && (sec.akm & (1u << kAkmEap256)) &&
         (sec.rsnCaps & kRsnCapMfpCapable) && sec.mgmtCipher == kRsnMgmtCipherBipCmac128;
-    if (!protectedEap && (s.security == PianoWifiSecEnterprise256 || !(sec.akm & (1u << kAkmEap)) ||
+    if (!protectedEap && (security == PianoWifiSecEnterprise256 || !(sec.akm & (1u << kAkmEap)) ||
         (sec.rsnCaps & kRsnCapMfpRequired) || (!ccmp && sec.groupCipher != kRsnCipherTkip))) return false;
     s.akm = protectedEap ? kAkmEap256 : kAkmEap;
     s.groupCipher = sec.groupCipher;
@@ -636,7 +662,7 @@ inline bool securityFits(Sta &s)
   }
   const bool psk = (sec.akm & (1u << kRsnAkmPsk)) && !(sec.rsnCaps & kRsnCapMfpRequired) &&
                    (sec.groupCipher == kRsnCipherCcmp || sec.groupCipher == kRsnCipherTkip);
-  const bool pskSha256 = (s.options.flags & kStaFlagSae) && (sec.akm & (1u << kRsnAkmPskSha256)) &&
+  const bool pskSha256 = (flags & kStaFlagSae) && (sec.akm & (1u << kRsnAkmPskSha256)) &&
                          (sec.rsnCaps & kRsnCapMfpCapable) && sec.mgmtCipher == kRsnMgmtCipherBipCmac128 &&
                          sec.groupCipher == kRsnCipherCcmp;
   if (!psk && !pskSha256) return false;
@@ -645,6 +671,20 @@ inline bool securityFits(Sta &s)
   s.pairwise = kRsnCipherCcmp;
   s.akm = psk ? kRsnAkmPsk : kRsnAkmPskSha256;
   return true;
+}
+
+// The chosen candidate's, kept by the station (nothing of the last candidate's stays).
+inline bool securityFits(Sta &s)
+{
+  SecurityChoice selected;
+  const bool fits = selectSecurity(s.security, s.options.flags, s.choice.net, selected);
+  s.rsn = selected.rsn;
+  s.saeActive = selected.saeActive;
+  s.saeH2e = selected.saeH2e;
+  s.groupCipher = selected.groupCipher;
+  s.pairwise = selected.pairwise;
+  s.akm = selected.akm;
+  return fits;
 }
 
 // The station's parameters, in the order this chip's own host sends them after a virtual device: the transmit

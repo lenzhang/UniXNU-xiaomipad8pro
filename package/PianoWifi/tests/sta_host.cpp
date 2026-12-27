@@ -854,6 +854,108 @@ static StaOptions fastOptions()
   return o;
 }
 
+// The strongest access point the profile can join on 5 GHz, whatever its channel's class, the scan's order and the names' other
+// security; the list is ranked before it is cut.
+static void testFiveGhzCandidates()
+{
+  const uint16_t cap = kDot11CapEss | kDot11CapPrivacy;
+  const uint8_t radar[6] = {0x3c, 0x52, 0xa1, 0x10, 0x20, 0x51};
+  const std::vector<uint8_t> enterprise = {1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 1, 0, 0};
+  const auto direct = beacon(kAp5, kName, sizeof kName, true, true, cap, enterprise);
+  const auto passive = beacon(radar, kName, sizeof kName, true, true, cap, enterprise);
+  for (bool reversed : {false, true}) {
+    for (int signal : {-83, -82, -74, -73, -72, -33}) {
+      ScanList list;
+      if (reversed) addToList(list, passive, 5260, signal);
+      addToList(list, direct, 5180, -73);
+      if (!reversed) addToList(list, passive, 5260, signal);
+      Sta s = chooser(list, nullptr);
+      CHECK(staSetProfile(s, kName, sizeof kName, PianoWifiSecEnterprise, nullptr));
+      const auto c = stadetail::choose(s);
+      CHECK(c.found && c.freq == (signal > -73 ? 5260u : 5180u));
+      CHECK(c.passive == (signal > -73) && c.radar == c.passive);
+      s.options.flags &= ~kStaFlagRadarOk;
+      CHECK(stadetail::choose(s).freq == 5180);
+      s.options.flags |= kStaFlagRadarOk;
+      CHECK(staSetProfile(s, kName, sizeof kName, PianoWifiSecEnterprise, kAp5));
+      CHECK(stadetail::choose(s).freq == 5180);
+    }
+  }
+  // seven of one name: the one access point the profile can join was the seventh and fell off the list that is tried
+  for (bool wrongSecurity : {true, false}) {
+    Model m;
+    m.reg.seen = true;
+    m.reg.ruleCount = 2;
+    m.reg.rule[0] = RegRule{5170, 5250, 80, 23, 0};
+    m.reg.rule[1] = RegRule{5250, 5330, 80, 23, kRegRuleFlagRadar};
+    chanListBuild(m.chanList, m.reg, true);
+    for (uint8_t i = 0; i < kStaCandidatesMax; ++i) {
+      const uint8_t other[6] = {0x3c, 0x52, 0xa1, 0x10, 0x22, i};
+      const auto psk = beacon(other, kName, sizeof kName, true, true, cap);
+      addToList(m.list, wrongSecurity ? psk : beacon(other, kName, sizeof kName, true, true, cap, enterprise),
+                wrongSecurity ? 5260 : 5180, (wrongSecurity ? -30 : -73) - i);
+    }
+    addToList(m.list, wrongSecurity ? direct : passive, wrongSecurity ? 5180 : 5260, wrongSecurity ? -73 : -33);
+    m.deauthAfterUpMs = 1500;
+    m.begin(fastOptions(), true, PianoWifiSecEnterprise);
+    CHECK(m.run() == kStaDone && m.sta.akm == stadetail::kAkmEap);
+    CHECK(m.sta.choice.candidates == kStaCandidatesMax + 1 && m.sta.candCount == m.sta.options.maxCandidates);
+    CHECK(m.startFreq == (wrongSecurity ? 5180u : 5260u));
+    CHECK(std::memcmp(m.upBssid, wrongSecurity ? kAp5 : radar, 6) == 0);
+    CHECK(bool(m.startInfo & kWmiChanInfoPassive) == !wrongSecurity);
+    CHECK(m.authFreqs.size() == 1 && m.authFreqs[0] == m.startFreq);
+  }
+  {   // nothing the profile can join: the list still names the network, so that the join ends with its security error
+    ScanList list;
+    addToList(list, beacon(kAp5, kName, sizeof kName, true, true, cap), 5180, -40);
+    Sta s = chooser(list, nullptr);
+    CHECK(staSetProfile(s, kName, sizeof kName, PianoWifiSecEnterprise, nullptr));
+    s.choice = stadetail::choose(s);
+    CHECK(s.choice.found && !stadetail::securityFits(s) && !s.rsn && !s.akm);
+  }
+  {   // a BSSID that moves: 5 GHz, then renamed and back on 2.4 GHz; the choice follows what it says now
+    ScanList list;
+    addToList(list, beacon(kAp5, kName, sizeof kName, true, true, cap), 5180, -35);
+    addToList(list, beacon(radar, kName, sizeof kName, true, true, cap), 5260, -60);
+    Sta s = chooser(list, nullptr);
+    CHECK(stadetail::choose(s).freq == 5180);
+    addToList(list, beacon(kAp5, (const uint8_t *)"guest", 5, true, true, cap), 5180, -35);
+    StaChoice c = stadetail::choose(s);
+    CHECK(list.count == 2 && c.freq == 5260 && std::memcmp(c.net.bssid, radar, 6) == 0 && c.candidates == 1);
+    addToList(list, beacon(kAp5, kName, sizeof kName, true, false, cap), 2437, -20);
+    c = stadetail::choose(s);
+    CHECK(list.count == 2 && c.freq == 5260 && c.candidates == 2);   // stronger, but on 2.4 GHz now
+  }
+}
+
+// The periodic scan's grace belongs to the association, and a link that turns weak asks for one scan.
+static void testScanAfterRejoin()
+{
+  BeaconSignal signal;
+  CHECK(!signal.update(-74, true) && signal.read() == -74);
+  CHECK(signal.update(-75, true) && !signal.update(-76, true));
+  for (int bad : {0, -1, -128, 2, -129}) CHECK(!signal.update(bad, true) && signal.read() == -76);
+  CHECK(!signal.update(-79, true));
+  CHECK(!signal.update(-74, true) && signal.update(-75, true));
+  signal.reset();
+  CHECK(signal.read() == 0);
+  CHECK(!signal.update(-78, false) && signal.update(-78, true));
+  Sta station;
+  station.step = kStaAssociated;
+  const uint64_t now = 90000;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.authorized = true;
+  CHECK(!stationMayScan(station, false, 0, now));
+  CHECK(!stationMayScan(station, true, now + 1, now));
+  CHECK(!stationMayScan(station, true, now - 9999, now));
+  CHECK(stationMayScan(station, true, now - 10000, now));
+  station.disconnect = kStaDiscBeaconMiss;
+  CHECK(!stationMayScan(station, true, 0, now));
+  station.disconnect = 0;
+  station.step = kStaTeardown;
+  CHECK(!stationMayScan(station, true, 0, now));
+}
+
 static void testJoinWpa2()
 {
   Model m;
@@ -1117,7 +1219,7 @@ static void testFailures()
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.startFreq == 5200 && !(m.startInfo & kWmiChanInfoPassive) && m.sta.choice.cls == kStaClass5);
   }
-  {   // the order of the candidates: 5 GHz not radar, then radar, then 2.4 GHz, whatever their strength
+  {   // the stronger 5 GHz candidate first (a radar channel here), then the other 5 GHz one, then the strongest, on 2.4 GHz
     Model m;
     m.reg.seen = true;
     m.reg.ruleCount = 3;
@@ -1135,8 +1237,8 @@ static void testFailures()
     m.deauthAfterUpMs = 100;
     m.begin(fastOptions());
     CHECK(m.run() == kStaDone && m.sta.candCount == 3 && m.sta.candAt == 2);
-    CHECK(m.sta.cand[0].cls == kStaClass5 && m.sta.cand[1].cls == kStaClassRadar && m.sta.cand[2].cls == kStaClass24);
-    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5200 && m.authFreqs[3] == 5260 && m.authFreqs[6] == 2437);
+    CHECK(m.sta.cand[0].cls == kStaClassRadar && m.sta.cand[1].cls == kStaClass5 && m.sta.cand[2].cls == kStaClass24);
+    CHECK(m.authFreqs.size() == 7 && m.authFreqs[0] == 5260 && m.authFreqs[3] == 5200 && m.authFreqs[6] == 2437);
     CHECK(m.hasReport(kStaRepCandidate, 3));
   }
   {   // a network found by our scan (the beacon arrives while it runs; the first scan is the directed one on 5 GHz)
@@ -2105,6 +2207,8 @@ int main()
   testReorderQueues();
   testPeerMap();
   testChoice();
+  testFiveGhzCandidates();
+  testScanAfterRejoin();
   testJoinWpa2();
   testLivePowerSave();
   testJoinOpen();
