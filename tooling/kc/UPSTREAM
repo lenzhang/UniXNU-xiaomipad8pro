@@ -25,6 +25,10 @@ ptrauth_disc.py                scripts/ptrauth_disc.py
 kc-disasm.py                   scripts/kc-disasm.py
 kc-keep.txt                   configs/kc-keep.txt (bundle identifiers)
 
+yzddmr6/onepluspad-2pro-macos at 2ed0c1410cfd0c4c635e36110626c1d5dbe6bb1d
+(BSD-2-Clause-Patent) added the game controller, disc image, WebDAV, L2TP and
+PPPoE identifiers to kernel/config/desktop-kc-keep.txt. kc-keep.txt takes them.
+
 UniXNU-piano's transition delta is based on the above commit and recorded
 as Git tree 544f9468b660aabbc73ee24638adabd14c274671. Its attribution and
 patch history are in patches/k27-tree/README.md.
