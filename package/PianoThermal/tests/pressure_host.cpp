@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The real driver, its virtual clock and CPUCP. Pressure expectations adapted
+// from envelope_governor.cpp (BSD-2-Clause-Patent, see NOTICE-full-pressure-1227.md).
+#define main stallMain
+#include "thermal_stall.cpp"
+#undef main
+#include "../../PianoPolicy/Policy.h"
+#include "gpu/board/PianoGpuCeiling.h"
+
+namespace {
+unsigned pressureChecks, pressureFailures;
+#define COUNT(x) do { ++pressureChecks; if (!(x)) { ++pressureFailures; std::printf("%d: %s\n", __LINE__, #x); } } while (0)
+
+void events(std::initializer_list<int> expected)
+{
+  ++pressureChecks;
+  if (pressureEvents != std::vector<int>(expected)) {
+    ++pressureFailures;
+    std::printf("sample %u/%d skin %d: got", pressureController, pressureDeci, pressureQuiet);
+    for (auto v : pressureEvents) std::printf(" %d", v);
+    std::printf(" expected");
+    for (auto v : expected) std::printf(" %d", v);
+    std::puts("");
+  }
+  pressureEvents.clear();
+}
+
+void onePass()
+{
+  unsigned visits = 0;
+  w.passTop = [&] { if (++visits == 2) w.until = w.now; };
+  loop(0);
+  w.passTop = nullptr;
+}
+
+void sweep(unsigned controller, int32_t die, int32_t skin = 36000)
+{
+  pressureController = controller;
+  pressureDeci = die;
+  pressureQuiet = skin - perf::kExteriorSkinBiasMilli;
+  w.show();
+  w.upper();
+  onePass();  // one pass, through the next sleep
+}
+
+void ramps()
+{
+  sweep(0, 450);
+  events({1000, 2100, 3008, 4100, 0});
+  COUNT(pressureProperties["skin-mC"] == 36000);
+  sweep(0, 949);
+  events({});
+  COUNT(pressureProperties["hottest-cpu-deci-c"] == 949);
+  sweep(0, 950);
+  events({1005, 2094, 3008, 4100, 1});
+  sweep(0, 951);
+  events({2087, 3008, 4100});
+  sweep(0, 870);
+  events({2094, 3008, 4100});
+  sweep(0, 869);
+  events({1000, 2100, 3008, 4100, 0});
+  sweep(2, 949);
+  events({});
+  sweep(2, 950);
+  events({1005, 2100, 3008, 4100, 1});
+  refuseLimits = true;
+  sweep(2, 1050);
+  events({2});
+  refuseLimits = false;
+  sweep(2, 1000);
+  events({2100, 3008, 4100});
+  sweep(2, 999);
+  events({2100, 3008, 4100, 1});
+  sweep(2, 900);
+  events({});
+  sweep(2, 899);
+  events({1000, 2100, 3008, 4100, 0});
+  sweep(3, 1050);
+  events({1005, 2100, 3008, 4100, 2});
+  COUNT(piano_thermal_state == int(State::passive));
+  sweep(3, 450);
+  events({1000, 2100, 3008, 4100, 0});
+  sweep(0, 450, 41999);
+  events({});
+  sweep(0, 450, 42000);
+  events({1005, 2071, 3008, 4100, 1});
+  sweep(0, 450, 45000);
+  events({2021, 3008, 4100, 2});
+  sweep(0, 450, 44000);
+  events({});
+  sweep(0, 450, 43999);
+  events({2039, 3008, 4100, 1});
+  sweep(0, 450, 41000);
+  events({2071, 3008, 4100});
+  sweep(0, 450, 40999);
+  events({1000, 2100, 3008, 4100, 0});
+  w.unreadable = true;
+  sweep(0, 450);
+  events({-1});
+  COUNT(!pressureProperties.count("thermal-state"));
+  sweep(0, 450);
+  events({});
+  w.unreadable = false;
+  // The safety ladder remains at the slowest levels until a falling sample.
+  sweep(0, 450);
+  events({1005, 2011, 3008, 4100, 1});
+  pressureBackground = 440;
+  sweep(0, 440);
+  events({1000, 2100, 3008, 4100, 0});
+}
+
+void modes()
+{
+  pianopolicy::Config config;
+  config.act = config.lpmOnly = true;
+  pianopolicy::Engine policy(config);
+  pianopolicy::Inputs in;
+  in.power = pianopolicy::Power::external;
+  in.thermalProfiles = kProfileMax;
+  in.gpuClients = pianogpu::kCeilingClients;
+  pianogpu::CeilingSlots slots;
+  OSSymbol key;
+  key.s = "piano-thermal-profile";
+  w.setLoad(Load::eight);
+  loop(w.now + 100 * kMs);
+  pressureEvents.clear();
+  for (unsigned flags : {2, 3, 1, 0, 1, 2}) {
+    const bool low = flags & 1;
+    in.setEnergyFlags(flags);
+    const auto a = policy.step(in, w.now / kMs);
+    for (unsigned i = 0; i < a.n; ++i) {
+      const auto &x = a.a[i];
+      if (x.kind == pianopolicy::Kind::thermalProfile) {
+        COUNT(gT->callPlatformFunction(&key, false, (void *)uintptr_t(x.value), nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        policy.profileDone(x.value, pianopolicy::Result::taken);
+      } else if (x.kind == pianopolicy::Kind::gpuCeiling) {
+        COUNT(slots.set(x.client, x.value, nullptr));
+        policy.gpuDone(x.value, pianopolicy::Result::taken, in.thermal, x.client);
+      }
+    }
+    onePass();
+    COUNT(pressureProperties["low-power-mode"] == low);
+    COUNT(slots.effective == (low ? 342000u : 0u));
+    COUNT(gT->profile_ == (low ? 1u : flags == 2 ? 3u : 2u));
+    for (unsigned d = 0; d < 2; ++d) {
+      const auto &ds = gT->sched_.domains[d];
+      const auto want = low ? (d ? 2246400u : 2400000u) : kMhz[d].back();
+      COUNT(kMhz[d][ds.policy.ceiling] == want);
+      COUNT(kMhz[d][schedTarget(gT->sched_, gT->sched_.domains[d], ds.policy, w.now)] == want);
+    }
+    events({});
+  }
+  w.setLoad(Load::none);
+}
+
+void critical()
+{
+  sweep(0, 1150);
+  events({1005, 2011, 3008, 4100, 2});
+  sweep(0, 1250);
+  COUNT(!w.halted && pressureProperties["thermal-state"] == 2);
+  loop(w.now + 1100 * kMs);
+  events({1010, 2011, 3008, 4100, 3});
+  COUNT(w.halted && w.parked);
+}
+}
+
+int main()
+{
+  Result r{};
+  gResult = &r;
+  pressureRecord = true;
+  boot();
+  ramps();
+  modes();
+  critical();
+  COUNT(!r.failed[0]);
+  if (r.failed[0]) std::puts(r.failed);
+  std::printf("pressure: %u checks, %u failures\n", pressureChecks, pressureFailures);
+  return pressureFailures != 0;
+}

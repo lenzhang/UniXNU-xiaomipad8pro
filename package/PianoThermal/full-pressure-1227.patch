@@ -1,0 +1,709 @@
+diff --git a/package/PianoThermal/PianoThermal.cpp b/package/PianoThermal/PianoThermal.cpp
+index 52cb8a92f..59c243bb3 100644
+--- a/package/PianoThermal/PianoThermal.cpp
++++ b/package/PianoThermal/PianoThermal.cpp
+@@ -101,6 +101,8 @@
+ #include <PianoDisplayFollow.h>
+ #include "PianoThermalAdc.h"
+ #include "ThermalLog.h"
++#include "ThermalPressure.h"
++#include "PowerMode.h"
+ #include "PianoThermalIrq.h"
+ #include "PianoCpuIcc.h"
+ #include "../PianoPower/CpuIcc.h"
+@@ -175,7 +177,7 @@ constexpr uint32_t kA830Valid = 1u << 0, kA830Limiting = 1u << 1, kA830Emergency
+ struct Args {
+   uint32_t level, cpufreq, shutdown, logS, clock, srot, warmC, marginC, delay, sleepMask, boostS, boostCap, boostStepC,
+       boostEndC;
+-  uint32_t cap[2], bat[2], ac[2], minMhz[2], hispeed[2], tickMs, fastMs, gpuMhz, hotC,
++  uint32_t cap[2], bat[2], saverKhz[2], ac[2], minMhz[2], hispeed[2], tickMs, fastMs, gpuMhz, hotC,
+       releaseC, cutC;
+   bool capGiven[2], hispeed0Given;
+   bool android, androidArmed, scmiSleep, adaptive, cpuIcc;
+@@ -188,7 +190,7 @@ struct Args {
+   // Power states (Perf.h): the performance floor (machdep.piano_cpufreq_ac_floor: cpu6-7 MHz, 0 off; cpu0-5's), the floor
+   // in Automatic on a strong source too, the Low Power cap (machdep.piano_cpufreq_lpm_cap: cpu6-7 MHz, 0 off; cpu0-5's), the input
+   // gate (on / off mW, hold ms)
+-  uint32_t acFloor, acFloor0, acFloorAuto, lpmCap, lpmCap0, batteryStrictPct;
++  uint32_t acFloor, acFloor0, acFloorAuto, lpmCap, lpmCap0, guardP, guardE, batteryStrictPct;
+   // the battery-balance latch (Perf.h BalanceGate, owner 13:1x): the source's sanity minimum, the deadband, the grace band, the
+   // hold / drop percentages (boot defaults of their sysctls), the averaging window and the return hold
+   uint32_t acMinMw, acDeadbandMa, acGraceMa, acHoldPct, acDropPct, acWindowMs, acReturnMs;
+@@ -303,8 +305,14 @@ void readArgs()
+   gArgs.android = bootArg("piano-cpufreq-android", 0) == 1;
+   gArgs.androidArmed = gArgs.android && gArgs.capGiven[0] && gArgs.capGiven[1] &&
+       androidCpuArmed(CpuMode(gArgs.cpufreq), gArgs.cap[0], gArgs.cap[1]);
+-  gArgs.bat[0] = bootArg("piano-cpufreq-bat0", kSaver[0]);
+-  gArgs.bat[1] = bootArg("piano-cpufreq-bat1", kSaver[1]);
++  // The legacy source caps and the battery guards retain their Piano defaults.
++  // Only an explicit user mode selects the 2.4 GHz envelope.
++  for (unsigned d = 0; d < 2; ++d) {
++    uint32_t value = 0;
++    const bool given = PE_parse_boot_argn(d ? "piano-cpufreq-bat1" : "piano-cpufreq-bat0", &value, sizeof value);
++    gArgs.bat[d] = given ? value : kSaver[d];
++    gArgs.saverKhz[d] = mode::effectiveCapKhz(given ? capKhz(value) : 0, true);
++  }
+   gArgs.ac[0] = bootArg("piano-cpufreq-ac0", kBalanced[0]);
+   gArgs.ac[1] = bootArg("piano-cpufreq-ac1", 4320);   // c17.2 governance: the full table's top, not Balanced's kBalanced[1] (4089)
+   gArgs.minMhz[0] = bootArg("piano-cpufreq-min0", 0);
+@@ -365,16 +373,21 @@ void readArgs()
+   if (gArgs.fullReleaseC) gArgs.fullReleaseC = clampU(gArgs.fullReleaseC, 40, 118);
+   gArgs.fullGate = bootArg("piano-cpufreq-fullopp-gate", 0) ? 1 : 0;
+   // owner 2026-11-29 (Perf.h PowerState): the performance floor (the hispeed levels 1958.4 / 1555.2 MHz) in ac-strong (Automatic
+-  // and High Power; -ac-floor-auto=0: High Power only) and in battery-high; the Low Power cap 1555.2 / 1958.4 MHz in low-power;
++  // and High Power; -ac-floor-auto=0: High Power only) and in battery-high; Low Power selects the fastest OPP at or below 2.4 GHz;
+   // ac-strong = a charger that can deliver >= -floor-on-mw (10 W; Perf.h chargerCapabilityMw) for -floor-hold-ms (5 s), until it
+   // reads under -floor-off-mw (8 W). The thermal
+   // limit, skin steps and caps stay on top; piano-cpufreq-ac-floor=0 / -lpm-cap=0 keep the rules before.
+   gArgs.acFloor = clampU(bootArg("piano-cpufreq-ac-floor", 1958), 0, perf::kAcFloorMaxMhz);
+   gArgs.acFloor0 = clampU(bootArg("piano-cpufreq-ac-floor0", 1555), 0, 2745);
+   gArgs.acFloorAuto = bootArg("piano-cpufreq-ac-floor-auto", 1) ? 1 : 0;
+-  gArgs.lpmCap = bootArg("piano-cpufreq-lpm-cap", 1958);
++  // Low charge and hot-pack protection used the old mode defaults. Keep
++  // those separate, including any board overrides, when changing user mode.
++  gArgs.guardP = bootArg("piano-cpufreq-lpm-cap", 1958);
++  if (gArgs.guardP) gArgs.guardP = clampU(gArgs.guardP, 1017, 4320);
++  gArgs.guardE = clampU(bootArg("piano-cpufreq-lpm-cap0", 1555), 384, 3532);
++  gArgs.lpmCap = bootArg("piano-cpufreq-lpm-cap", mode::kLowPowerCapKhz / 1000);
+   if (gArgs.lpmCap) gArgs.lpmCap = clampU(gArgs.lpmCap, 1017, 4320);
+-  gArgs.lpmCap0 = clampU(bootArg("piano-cpufreq-lpm-cap0", 1555), 384, 3532);
++  gArgs.lpmCap0 = clampU(bootArg("piano-cpufreq-lpm-cap0", mode::kLowPowerCapKhz / 1000), 384, 3532);
+   // owner 13:1x (Perf.h BalanceGate): on external power released while the battery is not draining; at or above -ac-hold-pct (80)
+   // always, the drop under it after -ac-window-ms (60 s) of a mean under -ac-grace-ma (300; from -ac-drop-pct, 70) or
+   // -ac-deadband-ma (100, under it), back after -ac-return-ms (30 s) of charging / holding; never from a source under -ac-min-mw
+@@ -1808,6 +1821,8 @@ class PianoThermal : public IOService {
+   void publish(const Monitor &m, bool message);
+   void publishChange(uint64_t now);
+   void protect(const PolicyEvent &e);
++  pressure::Publisher pressure_;
++  void publishPressure();
+   void haltIfCritical();
+   void cpuStart();
+   void cpuDiscoverDomains(CpuMode mode);
+@@ -2110,6 +2125,7 @@ IOReturn PianoThermal::callPlatformFunction(const OSSymbol *functionName, bool w
+     if (before != mode) {
+       kick();
+       setProperty("piano-thermal-profile", uint64_t(mode), 32);
++      setProperty("low-power-mode", Profile(mode) == Profile::saver);
+       note("[%us] cpufreq: profile %s (PianoPolicy)%s", upS(), profileName(Profile(mode)),
+            gArgs.cpufreq == 2 ? ": the fixed level (piano-cpufreq=2) has no power caps, ignored"
+            : Profile(mode) == Profile::performance && !__atomic_load_n(&gPerf, __ATOMIC_ACQUIRE)
+@@ -2236,6 +2252,7 @@ bool PianoThermal::start(IOService *provider)
+   setProperty("piano-cpufreq", gArgs.cpufreq, 32);
+   if (gArgs.cpufreq >= 2) {
+     setProperty("piano-thermal-profile", 0ull, 32);
++    setProperty("low-power-mode", false);
+     setProperty("piano-thermal-profiles", uint64_t(kProfileMax), 32);   // mode 3 (High Power) is taken
+   }
+   gThermalLogLock = IOLockAlloc();
+@@ -2259,6 +2276,7 @@ bool PianoThermal::start(IOService *provider)
+        "the clock, the last eight late passes");
+   // piano-thermal-irq=1 uses the threshold interrupts, so a sleep masks them (the hooks: lower only while it is live, as Linux)
+   sleep_ = SleepPlan(gArgs.sleepMask != 0 || irq::hookLevel() != 0);
++  pressure_.start();
+   registerService();
+   gSelfThermal = this;
+   gKickGate.open();
+@@ -2312,6 +2330,7 @@ void PianoThermal::stop(IOService *provider)
+     IOLockUnlock(sleepLock_);
+   }
+   unregisterPerfcontrol(sched_);
++  pressure_.stop(*this);
+   IOService::stop(provider);
+ }
+
+@@ -4033,6 +4052,12 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
+                                                         __atomic_load_n(&gGpuFloorMhz, __ATOMIC_ACQUIRE), kGpuFloorMhz[d]);
+   const uint32_t gpuFloorKhz = gpuFloorMhz ? g.khz(g.fastestAtMost(capKhz(gpuFloorMhz))) : 0;
+   const perf::Skin &boostSkin = envOn ? envelopeSkin_ : skin_;
++  const bool saver = perfMode && profile == Profile::saver;
++  g.setBatteryKhz(saver ? gArgs.saverKhz[d] : capKhz(gArgs.bat[d]));
++  const uint32_t guardP = lpmCapMhz == gArgs.lpmCap ? gArgs.guardP : lpmCapMhz;
++  const bool strict = pstate == perf::PowerState::batteryLow;
++  const uint32_t powerCap = capKhz(perf::lowPowerCapMhz(d, strict ? guardP : lpmCapMhz,
++      strict ? gArgs.guardE : gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0]));
+   g.setHispeedKhz(effectiveHispeedKhz(d, profile == Profile::performance && fullNow));
+   // The silicon gate of bursts and boosts (perf-cpu1: a burst from the skin cap straight to 4089.6 MHz on a zone already at
+   // 78-87 C read 101.9 C one poll later): none opens while the cluster's hottest cpu zone is at piano-cpufreq-gate-open (75 C)
+@@ -4095,7 +4120,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
+     g.setDownTicks(perf::downTicksFor(gArgs.perfDownMs, policyTick));
+     // the Low Power cap last: nothing (a pin, a burst) lifts the ceiling over it
+     const perf::RuntimeCap rc = perf::fullOppCap(capNow, burst_[d].open(), burstKhz, boostCap,
+-        capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
++        powerCap, gAboveRefused[d]);
+     g.setRuntimeCaps(false, 0, rc.khz, rc.above);
+   } else if (perfMode) {
+     const bool high = highNow;
+@@ -4126,7 +4151,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
+     // ceiling, the burst over it while open (unless the firmware refused that); the thermal limit on top; Low Power last
+     const perf::HighPowerCap hp = perf::highPowerCap(capKhz(gArgs.hpmTop[d]), gAboveRefused[d]);
+     const perf::RuntimeCap rc = perf::policyCap(high, beyond, hp, skinKhz, burst_[d].open(), burstKhz, boostCap,
+-        capKhz(perf::lowPowerCapMhz(d, lpmCapMhz, gArgs.lpmCap0, pstate, gArgs.bat[1], gArgs.bat[0])), gAboveRefused[d]);
++        powerCap, gAboveRefused[d]);
+     g.setRuntimeCaps(false, 0, rc.khz, rc.above);
+   } else {
+     burst_[d].cancel(nowMs);
+@@ -4142,7 +4167,7 @@ void PianoThermal::cpuTick(const Monitor &m, bool slow, bool loadTick, bool sens
+   if (envOn && envCaps_[d].atCeiling())
+     g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), envCaps_[d].khz()));
+   if (battHeat >= perf::BatteryHeat::hot)
+-    g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), capKhz(perf::batteryCapMhz(d, battHeat, lpmCapMhz, gArgs.lpmCap0,
++    g.setRuntimeCaps(false, 0, perf::fullCapKhz(g.perfKhz(), capKhz(perf::batteryCapMhz(d, battHeat, guardP, gArgs.guardE,
+                                                                                         gArgs.bat[1], gArgs.bat[0]))));
+   // Maximum requests obey every skin rung, including the approach rungs where a normal burst can briefly lift the cap.
+   if (perfMax && envOn) g.clampPerfKhz(envCaps_[d].khz());
+@@ -4417,6 +4442,14 @@ void PianoThermal::cpuPerfReport()
+   protect(e);
+ }
+
++[[clang::noinline]] void PianoThermal::publishPressure()
++{
++  pressure::Reading r;
++  r.sample(monitor_, reached_, policy_.state(), governor_, domainOk_, envCaps_, cpuPolicy_.envOn);
++  const Step at(stall::Stage::clients);
++  pressure_.publish(*this, r, monitor_.anyFresh(), envelopeSkin_, gCpuCount);
++}
++
+ // The windows follow the limits in force (Trips.h): built once before the first sweep, then again whenever one of them has moved
+ // (the hot row with the power state, the skin's junction rungs, cool recovery, the boot boost's end, the loop's switch).
+ [[clang::noinline]] void PianoThermal::refreshTrips()
+@@ -4848,6 +4881,7 @@ uint64_t napEnd(const Wake::Nap &nap)
+     gStallStages.mark(stall::Stage::work, mach_absolute_time());
+     refreshTrips();
+     if (pass.darkEntered || pass.darkLeaving) reportDark(pass.darkLeaving, pass.litTick);
++    publishPressure();
+     haltIfCritical();
+     // Measurement does not arm sweep pins or change the governor target.
+     if (governing_ && __atomic_exchange_n(&gMeasureReq, 0u, __ATOMIC_ACQ_REL)) measureSweep();
+diff --git a/package/PianoThermal/Governor.h b/package/PianoThermal/Governor.h
+index 0a40008b8..c707f583b 100644
+--- a/package/PianoThermal/Governor.h
++++ b/package/PianoThermal/Governor.h
+@@ -644,6 +644,7 @@ class Governor {
+   }
+   bool aboveSustained() const { return above_; }
+   void setDownTicks(uint32_t n) { config_.downTicks = n ? n : 1; }
++  void setBatteryKhz(uint32_t khz) { config_.batteryKhz = khz; }
+   void setHispeedKhz(uint32_t khz) { config_.hispeedKhz = khz; }
+   void clampPerfKhz(uint32_t khz)
+   {
+diff --git a/package/PianoThermal/Perf.h b/package/PianoThermal/Perf.h
+index ae7e8d0f6..31e50aa14 100644
+--- a/package/PianoThermal/Perf.h
++++ b/package/PianoThermal/Perf.h
+@@ -683,14 +683,9 @@ inline uint32_t perfFloorKhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, Pow
+   return on ? (cluster ? pMhz : eMhz) * 1000u : 0;
+ }
+
+-// The Low Power cap (machdep.piano_cpufreq_lpm_cap: root, 0 = the Power Saver caps alone as before, else cpu6-7's cap in MHz;
+-// boot default piano-cpufreq-lpm-cap, 1958; cpu0-5's piano-cpufreq-lpm-cap0, 1555), in low-power only, in MHz (the caller's capKhz
+-// admits the whole MHz; 0 none), on top of the Power Saver caps (piano-cpufreq-bat0/1, 1785 / 1958). "Just usable": cpu6-7 1958.4
+-// is the stock daily scene's cap at 37-39 C (Android's UI at a warm skin) and where a System Settings pane measured ~1.0 s
+-// (w7: the 1958 MHz skin step); one level lower (1689.6) is -14 % clock on the main thread. cpu0-5 1555.2 is the stock daily
+-// scene's cap at 41-44 C (background and system work; the UI threads run on cpu6-7). No launch pin can lift above it.
+-// battery-low takes the same cap whatever the mode; with the switch 0 there it takes the Power Saver caps (saverP / saverE), which
+-// Automatic and High Power do not otherwise apply (their profile's power is external).
++// The explicit user mode uses the highest OPP at or below 2.4 GHz and any
++// lower user caps. A zero runtime cap leaves the profile ceiling in force.
++// For battery-low the caller supplies Piano's independent guard limits.
+ inline uint32_t lowPowerCapMhz(unsigned cluster, uint32_t pMhz, uint32_t eMhz, PowerState s, uint32_t saverP = 0, uint32_t saverE = 0)
+ {
+   if (s == PowerState::batteryLow) return pMhz ? (cluster ? pMhz : eMhz) : (cluster ? saverP : saverE);
+diff --git a/package/PianoThermal/tests/scene_host.cpp b/package/PianoThermal/tests/scene_host.cpp
+index fd3586ff6..77da709ac 100644
+--- a/package/PianoThermal/tests/scene_host.cpp
++++ b/package/PianoThermal/tests/scene_host.cpp
+@@ -87,9 +87,11 @@ void sceneLimits()
+       EXPECT(ceiling(), normal);
+       EXPECT(g.khz(g.floorLevel()) < launch, true);
+     }
++    p.profile = Profile::saver;
+     p.pstate = PowerState::lowPower;
+     p.power = profilePower(gT->power_, Profile::saver);
+-    EXPECT(ceiling(), d ? 1958400 : 1555200);
++    EXPECT(ceiling(), d ? 2246400 : 2400000);
++    p.profile = Profile::balanced;
+     p.power = PowerSource::external;
+     p.pstate = PowerState::acStrong;
+     p.envOn = true;
+diff --git a/package/PianoThermal/tests/thermal_stall_kernel.h b/package/PianoThermal/tests/thermal_stall_kernel.h
+index 3ff089a45..bd747203c 100644
+--- a/package/PianoThermal/tests/thermal_stall_kernel.h
++++ b/package/PianoThermal/tests/thermal_stall_kernel.h
+@@ -151,7 +151,8 @@ struct OSString : OSObject {
+   bool isEqualTo(const char *t) const { return s == t; }
+ };
+ struct OSSymbol : OSString {
+-  static const OSSymbol *withCStringNoCopy(const char *) { return new OSSymbol; }
++  static const OSSymbol *withCStringNoCopy(const char *name) { auto *key = new OSSymbol; key->s = name; return key; }
++  void release() const { const_cast<OSSymbol *>(this)->OSObject::release(); }
+ };
+ struct OSData : OSObject {
+   static OSData *withBytes(const void *, size_t) { return new OSData; }
+@@ -161,14 +162,16 @@ struct OSDictionary : OSObject {
+   std::string service;
+   static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
+   ~OSDictionary() override { for (auto &i : items) i.second->release(); }
+-  void setObject(const char *k, OSObject *o)
++  bool setObject(const char *k, OSObject *o)
+   {
+     o->retain();
+     if (auto *&was = items[k]) was->release(), was = o;
+     else was = o;
++    return true;
+   }
+   OSObject *getObject(const char *k) const { const auto i = items.find(k); return i == items.end() ? nullptr : i->second; }
+ };
++#include "pressure_root.h"
+ struct IOPMPowerState {};
+ struct IOService : OSObject {
+   std::string name;
+@@ -186,8 +189,20 @@ struct IOService : OSObject {
+   OSObject *copyProperty(const char *k) { hostTouch("registry", 1000); return property(k); }
+   void setProperty(const char *, OSObject *) { hostTouch("registry", 1000); }
+   void setProperty(const char *, const char *) { hostTouch("registry", 1000); }
+-  void setProperty(const char *, uint64_t, unsigned) { hostTouch("registry", 1000); }
+-  void messageClients(uint32_t, void *) { hostTouch("registry", 1000); }
++  bool setProperty(const char *key, uint64_t n, unsigned)
++  {
++    hostTouch("registry", 1000);
++    if (pressureRecord) pressureProperties[key] = unsigned(n);
++    return true;
++  }
++  bool setProperty(const char *key, bool b) { return setProperty(key, uint64_t(b), 1); }
++  void removeProperty(const char *key) { if (pressureRecord) pressureProperties.erase(key); }
++  void messageClients(uint32_t, void *arg)
++  {
++    hostTouch("registry", 1000);
++    if (pressureRecord && !std::strcmp(static_cast<char *>(arg), "thermal-state"))
++      pressureEvents.push_back(pressureProperties.count("thermal-state") ? int(pressureProperties.at("thermal-state")) : -1);
++  }
+   bool isInactive() const { return false; }
+   void registerService() {}
+   IOService *getProvider() { return nullptr; }
+diff --git a/package/PianoThermal/tests/thermal_stall.cpp b/package/PianoThermal/tests/thermal_stall.cpp
+index 57ad87b33..776fdc027 100644
+--- a/package/PianoThermal/tests/thermal_stall.cpp
++++ b/package/PianoThermal/tests/thermal_stall.cpp
+@@ -174,7 +174,8 @@ struct World {
+       for (unsigned s = 0; s < kMap[c].count; ++s) {
+         const bool cpuZone = c < 2 && s >= kMap[c].cpuFirst && s <= kMap[c].cpuLast;
+         const double t = cpuZone ? die[c] - (s & 1) : board + 8;
+-        reg[s] = unreadable ? 0 : kStatusValid | (uint32_t(int32_t(t * 10)) & 0xfff);
++        const int32_t sample = pressureRecord ? (c == pressureController && s == pressureSensor ? pressureDeci : pressureBackground) : int32_t(t * 10);
++        reg[s] = unreadable ? 0 : kStatusValid | (uint32_t(sample) & 0xfff);
+       }
+     }
+   }
+@@ -612,6 +613,7 @@ perf::Skin hookSkin(int32_t milliC[5], uint32_t &validMask)
+ {
+   hostTouch("registry", 200);
+   for (unsigned i = 0; i < 5; ++i) milliC[i] = 34000;
++  if (pressureRecord) milliC[perf::kSkinQuiet] = pressureQuiet;
+   validMask = perf::kSkinMask;
+   return {true, 34000, perf::kSkinMask};
+ }
+diff --git a/package/PianoThermal/tests/thermal_events.cpp b/package/PianoThermal/tests/thermal_events.cpp
+index 0388f16d2..e7a811896 100644
+--- a/package/PianoThermal/tests/thermal_events.cpp
++++ b/package/PianoThermal/tests/thermal_events.cpp
+@@ -351,6 +351,7 @@ class PianoThermal {
+   void cpuSampleSoc(IOService *, bool) {}
+   void reportDark(bool, uint32_t) {}
+   void measureSweep() {}
++  void publishPressure() {}  // full registry and root-domain caller in pressure_host.cpp
+   void haltIfCritical() { halted_ |= policy_.state() == State::critical; }
+   void protect(const PolicyEvent &e);
+   void publish(const Monitor &m, bool message);
+diff --git a/package/PianoPolicy/Policy.h b/package/PianoPolicy/Policy.h
+index d4fdba516..45af750d9 100644
+--- a/package/PianoPolicy/Policy.h
++++ b/package/PianoPolicy/Policy.h
+@@ -90,6 +90,8 @@ constexpr uint32_t kDisplayFallbackMs = 2000;
+ constexpr uint32_t kWakeGraceMs = 3000;
+ constexpr const char *kWakeKeyWhy = "the display lit by itself a moment before the press began (motion, the cover, a key): a wake key only wakes";
+
++constexpr uint32_t kPowerSaverGpuKhz = 342000;   // Ubuntu power-saver OPP
++
+ struct Config {
+   bool act = false;              // piano-policy=2 (1: decisions logged, nothing sent)
+   bool lid = false;              // piano-policy-lid=1: act on the cover (only once the hall polarity is verified)
+@@ -99,8 +101,6 @@ struct Config {
+   bool lidConflict = false;      // piano-keyboard-lid != 0: PianoKeyboard already tells IOPMrootDomain the clamshell
+   bool profile = true;           // piano-policy-profile (0: no PianoThermal profile, no GPU ceiling)
+   bool lpmOnly = false;          // piano-policy-profile=2: Low Power Mode is the only switch (Balanced on battery without it)
+-  uint32_t gpuKhz = 342000;      // piano-policy-gpu-mhz: Power Saver's GPU ceiling (Ubuntu's Power Saver: 342 MHz); 0 none
+-  bool gpuNeeded = false;        // PianoA830's own maximum is above gpuKhz (piano-gpu-dcvs-max / -maxlevel given); else a no-op
+   bool thermalOwnsGpu = false;   // PianoThermal at level 2: it writes the same single GPU ceiling slot at its passive trip
+   uint32_t thermalGpuKhz = 160000;   // piano-thermal-gpu-mhz: the ceiling PianoThermal sets at passive (put back after a race)
+   bool powerKey = true;          // piano-policy-powerkey
+@@ -202,7 +202,7 @@ inline View view(const Config &c, const Inputs &in, bool seenOpen)
+     v.profile = Profile::saver;
+     v.profileWhy = in.power == Power::battery ? "on battery" : "power source unknown";
+   }
+-  v.gpuKhz = c.profile && v.profile == Profile::saver && c.gpuNeeded ? c.gpuKhz : 0;
++  v.gpuKhz = c.profile && in.lpm ? kPowerSaverGpuKhz : 0;
+   v.keyboardWake = c.keyboard && in.screen == Screen::off && in.lid == Lid::open && in.attached;
+   v.keyboardLatch = in.lid == Lid::open && in.attached && in.sleepOn && (in.wakeMask & kWakeKeyboard);
+   return v;
+diff --git a/package/PianoPolicy/PianoPolicy.cpp b/package/PianoPolicy/PianoPolicy.cpp
+index 0bd82247c..5ef620ae1 100644
+--- a/package/PianoPolicy/PianoPolicy.cpp
++++ b/package/PianoPolicy/PianoPolicy.cpp
+@@ -27,8 +27,7 @@
+ //                     clamshell rules see it), kIOPMSleepNow (the power key); requestUserActive (display wake: cover open, power
+ //                     key with the display off, gpio95, AMD motion with the display off and the cover detached)
+ //   PianoThermal      callPlatformFunction("piano-thermal-profile", mode): 1 Power Saver with Low Power Mode, 0 its own choice
+-//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Power Saver's ceiling (342 MHz), 0 clears; only
+-//                     when PianoA830's own maximum is above it. With PianoA830's slots client 1 (the lowest slot wins: PianoThermal's
++//   PianoA830         callPlatformFunction("piano-gpu-ceiling", kHz, client): Low Power Mode's ceiling (342 MHz), 0 clears. With PianoA830's slots client 1 (the lowest slot wins: PianoThermal's
+ //                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
+ //                     PianoThermal's passive ceiling (the breadcrumb read; since 2026-12-01 its state/report messages wake this
+ //                     thread and the put-back is at once — the 5 s tick only while a PianoThermal sends none)
+@@ -59,7 +58,7 @@
+ //   piano-policy=2          act
+ //   piano-policy-lid=1      act on the cover (clamshell, clamshell sleep, AC adaptor). Only once the hall polarity is verified
+ //                           (docs/drivers/keyboard.md 10.3) and with piano-keyboard-lid=0 (else PianoKeyboard tells the clamshell)
+-//   piano-policy-profile=0  no PianoThermal profile, no GPU ceiling            piano-policy-gpu-mhz=M  Power Saver's GPU ceiling (342)
++//   piano-policy-profile=0  no PianoThermal profile, no GPU ceiling
+ //   piano-policy-profile=2  Low Power Mode is the only switch: without it Balanced (PianoThermal profile 2) on battery too
+ //   piano-policy-powerkey=0 the power key stays macOS's                       piano-policy-kbd=0  no display wake by gpio95
+ //   piano-policy-kbd-holdoff=MS  the display off at least MS before gpio95 counts (1000)
+@@ -89,7 +88,6 @@
+ #include <stdarg.h>
+ #include "Policy.h"
+ #include "PmSchedule.h"
+-#include <PianoGpuAndroidPreset.h>
+
+ using namespace pianopolicy;
+
+@@ -113,9 +111,8 @@ volatile int32_t piano_policy_stage = 0;
+ namespace {
+
+ struct Args {
+-  uint32_t level, lid, profile, gpuMhz, powerKey, kbd, holdoffMs, lpm, displayTick, keyboardLid, gpuDcvsMax, gpuMaxLevel, thermal,
++  uint32_t level, lid, profile, powerKey, kbd, holdoffMs, lpm, displayTick, keyboardLid, thermal,
+       thermalGpuMhz, sleep, sleepWake, lidSleepAC, lidSleepBatt, powerKeyAction, sched;
+-  bool gpuMaxGiven;
+ };
+ Args gArgs;
+
+@@ -126,7 +123,6 @@ uint32_t bootArg(const char *name, uint32_t fallback, bool *given = nullptr)
+   if (given) *given = found;
+   return found ? v : fallback;
+ }
+-bool rawBootArg(void *, const char *name, uint32_t *value) { return PE_parse_boot_argn(name, value, sizeof *value); }
+ uint32_t clampArg(uint32_t v, uint32_t lo, uint32_t hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+ void readArgs()
+@@ -137,22 +133,13 @@ void readArgs()
+   gArgs.powerKeyAction = bootArg("piano-policy-powerkey-action", 0) == 1 ? 1 : 0;
+   gArgs.lid = bootArg("piano-policy-lid", 1);
+   gArgs.profile = bootArg("piano-policy-profile", 2);
+-  gArgs.gpuMhz = bootArg("piano-policy-gpu-mhz", 342);
+-  if (gArgs.gpuMhz) gArgs.gpuMhz = clampArg(gArgs.gpuMhz, 160, 1100);
+   gArgs.powerKey = bootArg("piano-policy-powerkey", 1);
+   gArgs.kbd = bootArg("piano-policy-kbd", 1);
+   gArgs.holdoffMs = clampArg(bootArg("piano-policy-kbd-holdoff", 1000), 0, 10000);
+   gArgs.lpm = bootArg("piano-policy-lpm", 0) == 1 ? 1 : 0;
+   gArgs.displayTick = bootArg("piano-policy-display-tick", 0) == 1 ? 1 : 0;
+-  // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, PianoA830's
+-  // DCVS maximum (342 MHz unless piano-gpu-dcvs-max or piano-gpu-maxlevel is given), PianoThermal's level and passive GPU ceiling.
++  // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, PianoThermal's level and passive GPU ceiling.
+   gArgs.keyboardLid = bootArg("piano-keyboard-lid", 0);
+-  bool dcvsGiven = false, levelGiven = false;
+-  // gpu/throttle1: PianoA830's Android-curve preset (PianoGpuAndroidPreset.h: 1100 MHz / level 14 when no GPU knob is given)
+-  const uint32_t gpuLevel = bootArg("piano-gpu", pianoboot::kDefaultGpuLevel);
+-  gArgs.gpuDcvsMax = pianogpu::presetArg(rawBootArg, nullptr, gpuLevel, "piano-gpu-dcvs-max", 342, &dcvsGiven);
+-  gArgs.gpuMaxLevel = pianogpu::presetArg(rawBootArg, nullptr, gpuLevel, "piano-gpu-maxlevel", 0, &levelGiven);
+-  gArgs.gpuMaxGiven = (dcvsGiven && gArgs.gpuDcvsMax > gArgs.gpuMhz) || (levelGiven && gArgs.gpuMaxLevel);
+   gArgs.thermal = clampArg(bootArg("piano-thermal", pianoboot::kDefaultThermalLevel), 0, 2);
+   gArgs.thermalGpuMhz = clampArg(bootArg("piano-thermal-gpu-mhz", 160), 100, 1100);
+   // k27 0062's own (its piano_sleep_init): the system sleep state when machdep.piano_sleep refuses our read (resolveSleep).
+@@ -450,8 +437,6 @@ bool PianoPolicy::start(IOService *provider)
+   fConfig.lidConflict = gArgs.keyboardLid != 0;
+   fConfig.profile = gArgs.profile != 0;
+   fConfig.lpmOnly = gArgs.profile == 2;
+-  fConfig.gpuKhz = gArgs.gpuMhz * 1000u;
+-  fConfig.gpuNeeded = gArgs.gpuMaxGiven;
+   fConfig.thermalOwnsGpu = gArgs.thermal >= 2;
+   fConfig.thermalGpuKhz = gArgs.thermalGpuMhz * 1000u;
+   fConfig.powerKey = gArgs.powerKey != 0;
+@@ -465,11 +450,10 @@ bool PianoPolicy::start(IOService *provider)
+   size_t len = sizeof sleep - 1;
+   const int err = kernel_sysctlbyname("machdep.piano_sleep", sleep, &len, nullptr, 0);
+   const SleepSource sleepFrom = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
+-  note("start: piano-policy=%u (%s), cover %s, profile %s, GPU ceiling %u MHz (%s), power key %s, keyboard wake %s (hold-off %u ms)",
++  note("start: piano-policy=%u (%s), cover %s, profile %s, Low Power GPU ceiling %u MHz, power key %s, keyboard wake %s (hold-off %u ms)",
+        gArgs.level, fConfig.act ? "acting" : "decisions only: nothing sent",
+        !fConfig.lid ? "not acted on (piano-policy-lid=0)" : fConfig.lidConflict ? "NOT acted on: piano-keyboard-lid is set" : "acted on",
+-       fConfig.lpmOnly ? "on (Low Power Mode is the only switch)" : fConfig.profile ? "on" : "off", gArgs.gpuMhz,
+-       !gArgs.gpuMhz ? "none" : fConfig.gpuNeeded ? "PianoA830's own maximum is above it" : "a no-op: PianoA830's own maximum is 342 MHz",
++       fConfig.lpmOnly ? "on (Low Power Mode is the only switch)" : fConfig.profile ? "on" : "off", kPowerSaverGpuKhz / 1000,
+        fConfig.powerKey ? "on" : "off", fConfig.keyboard ? "on" : "off", fConfig.holdoffMs);
+   const char *const state = fSleepOn ? "on" : "off (piano-sleep=1 turns it on)";
+   const char *const wakeKey = fWakeMask & kWakePowerKey ? "power key" : "-";
+diff --git a/package/PianoPolicy/tests/policy_host.cpp b/package/PianoPolicy/tests/policy_host.cpp
+index 476059764..1fc3b1229 100644
+--- a/package/PianoPolicy/tests/policy_host.cpp
++++ b/package/PianoPolicy/tests/policy_host.cpp
+@@ -80,11 +80,11 @@ static void table()
+             for (int sleep = 0; sleep < 3; ++sleep)
+               for (int seen = 0; seen < 2; ++seen)
+                 for (int attached = 0; attached < 2; ++attached)
+-                  for (int gpuNeeded = 0; gpuNeeded < 2; ++gpuNeeded) {
++                  for (unsigned clients : {0u, 4u}) {
+                     Config c = actLid();
+                     c.lid = lidOn;
+-                    c.gpuNeeded = gpuNeeded;
+                     Inputs in;
++                    in.gpuClients = clients;
+                     in.lid = lid;
+                     in.power = power;
+                     in.screen = screen;
+@@ -101,7 +101,7 @@ static void table()
+                     CHECK(*v.closeWhy);
+                     // The profile: Power Saver with Low Power Mode or off external power, Balanced on it without.
+                     CHECK(v.profile == ((lpm || power != Power::external) ? Profile::saver : Profile::balanced));
+-                    CHECK(v.gpuKhz == (v.profile == Profile::saver && gpuNeeded ? 342000u : 0u));
++                    CHECK(v.gpuKhz == (lpm ? 342000u : 0u));
+                     // gpio95: only with the display off, the cover open and attached; the latch for a suspend only with the cover
+                     // open and attached, system sleep on and its bit 16.
+                     CHECK(v.keyboardWake == (screen == Screen::off && lid == Lid::open && attached));
+@@ -454,11 +454,11 @@ static void displayEventsTick()
+   CHECK(f.tickMs(fi) == 0);
+   // The GPU's shared-slot tick is not the display's: it stays with the display evented.
+   Config g = actLid();
+-  g.gpuNeeded = true;
+   g.thermalOwnsGpu = true;
+   Engine s(g);
+   Inputs si = base();
+   si.displayEvents = true;
++  si.lpm = true;
+   run(s, si);
+   CHECK(s.tickWhy(si) == Engine::Tick::gpuShared && s.tickMs(si) == Engine::kTickMs);
+   si.gpuClients = 4;   // PianoA830 with slots: no tick at all
+@@ -469,7 +469,6 @@ static void displayEventsTick()
+ static void profile()
+ {
+   Config c = actLid();
+-  c.gpuNeeded = true;
+   Engine e(c);
+   Inputs in = base();
+   in.power = Power::external;
+@@ -482,20 +481,13 @@ static void profile()
+   // Off again: back to PianoThermal's own choice, no ceiling.
+   in.lpm = false;
+   CHECK(run(e, in) == "profile:0 gpu:0");
+-  // On battery: PianoThermal's own choice already is Power Saver; the ceiling.
++  // The power source alone never votes for the GPU.
+   in.power = Power::battery;
+-  s = run(e, in);
+-  CHECK(s.find("profile:") == std::string::npos && s.find("gpu:342000") != std::string::npos);
+-  // Without gpuNeeded (PianoA830's own maximum is 342 MHz): no GPU call ever.
+-  Engine q(actLid());
++  CHECK(run(e, in).find("gpu:") == std::string::npos);
+   Inputs b = base();
+-  CHECK(run(q, b).find("gpu:") == std::string::npos);
+-  b.lpm = true;
+-  CHECK(run(q, b).find("gpu:") == std::string::npos);
+   // The profile part off: nothing.
+   Config off = actLid();
+   off.profile = false;
+-  off.gpuNeeded = true;
+   Engine o(off);
+   b.lpm = true;
+   s = run(o, b);
+@@ -508,7 +500,6 @@ static void lpmOnly()
+ {
+   Config c = actLid();
+   c.lpmOnly = true;
+-  c.gpuNeeded = true;
+   Engine e(c);
+   Inputs in = base();   // on battery
+   CHECK(view(c, in, true).profile == Profile::balanced);
+@@ -542,14 +533,14 @@ static void highPowerMode()
+       for (Power power : {Power::unknown, Power::battery, Power::external})
+         for (int lpm = 0; lpm < 2; ++lpm)
+           for (int hpm = 0; hpm < 2; ++hpm)
+-            for (int gpuNeeded = 0; gpuNeeded < 2; ++gpuNeeded) {
++            for (unsigned clients : {0u, 4u}) {
+               Config c = actLid();
+               c.lpmOnly = rule == 1;
+-              c.gpuNeeded = gpuNeeded;
+               Inputs in = base();
+               in.power = power;
+               in.lpm = lpm;
+               in.hpm = hpm;
++              in.gpuClients = clients;
+               in.thermalProfiles = t3 ? kThermalPerformance : thermalProfiles(-1);
+               const View v = view(c, in, true);
+               Engine e(c);
+@@ -564,7 +555,7 @@ static void highPowerMode()
+                 }
+               if (lpm) {
+                 CHECK(v.profile == Profile::saver && sent && mode == kThermalSaver);
+-                CHECK(v.gpuKhz == (gpuNeeded ? c.gpuKhz : 0));
++                CHECK(v.gpuKhz == kPowerSaverGpuKhz);
+               } else if (hpm && t3) {
+                 CHECK(v.profile == Profile::performance && sent && mode == kThermalPerformance);
+                 CHECK(v.gpuKhz == 0);
+@@ -596,7 +587,6 @@ static void highPowerMode()
+   };
+   Config c = actLid();
+   c.lpmOnly = true;
+-  c.gpuNeeded = true;
+   Engine e(c);
+   Inputs in = base();
+   in.thermalProfiles = kThermalPerformance;
+@@ -638,7 +628,6 @@ static void energySnapshotTransitions()
+   Config c = actLid();
+   c.lid = false;
+   c.lpmOnly = true;
+-  c.gpuNeeded = true;
+   c.thermalOwnsGpu = true;
+   for (Power power : {Power::battery, Power::external}) {
+     for (Thermal thermal : {Thermal::normal, Thermal::warm, Thermal::passive, Thermal::critical, Thermal::unknown}) {
+@@ -712,10 +701,10 @@ static void profileUnsupported()
+ static void thermalSharedSlot()
+ {
+   Config c = actLid();
+-  c.gpuNeeded = true;
+   c.thermalOwnsGpu = true;
+   Engine e(c);
+   Inputs in = base();
++  in.lpm = true;
+   CHECK(run(e, in).find("gpu:342000") != std::string::npos);
+   CHECK(e.gpuWritten() == 342000);
+   CHECK(e.tickMs(in) == Engine::kTickMs);
+@@ -723,15 +712,16 @@ static void thermalSharedSlot()
+   in.thermal = Thermal::passive;
+   CHECK(run(e, in).find("gpu:") == std::string::npos);
+   CHECK(e.gpuHeld());
+-  in.power = Power::external;
++  in.lpm = false;
+   CHECK(run(e, in).find("gpu:") == std::string::npos);
+-  in.power = Power::battery;
++  in.lpm = true;
+   // Back below passive (PianoThermal cleared the slot): ours again.
+   in.thermal = Thermal::warm;
+   CHECK(run(e, in).find("gpu:342000") != std::string::npos);
+   // The race: passive came between the read and the write: PianoThermal's ceiling put back.
+   Engine r(c);
+   Inputs ri = base();
++  ri.lpm = true;
+   Actions a = r.step(ri, 0);
+   CHECK(str(a).find("gpu:342000") != std::string::npos);
+   const Actions back = r.gpuDone(342000, Result::taken, Thermal::passive);
+@@ -745,12 +735,14 @@ static void thermalSharedSlot()
+   // The state a CPU-zone trip publishes today (warm, never PASSIVE: Policy.h skips cpu-* at the passive level): nothing put back.
+   Engine w(c);
+   Inputs wi = base();
++  wi.lpm = true;
+   CHECK(str(w.step(wi, 0)).find("gpu:342000") != std::string::npos);
+   const Actions warmBack = w.gpuDone(342000, Result::taken, Thermal::warm);
+   CHECK(warmBack.n == 0 && !w.gpuHeld());
+   // PianoA830 not there yet: asked again at the next step.
+   Engine m(c);
+   Inputs mi = base();
++  mi.lpm = true;
+   Actions first = m.step(mi, 0);
+   CHECK(str(first).find("gpu:342000") != std::string::npos);
+   m.gpuDone(342000, Result::absent, Thermal::normal);
+@@ -760,6 +752,7 @@ static void thermalSharedSlot()
+   nk.keyboard = false;
+   Engine t(nk);
+   Inputs ti = base();
++  ti.lpm = true;
+   run(t, ti);
+   CHECK(t.tickMs(ti) == Engine::kTickMs);
+   Config nt = nk;
+@@ -773,26 +766,27 @@ static void ownGpuSlot()
+ {
+   // PianoA830 with its slots (piano-gpu-ceiling-clients = 4, docs/policy.md 5.3): client 1, nothing of the interim arbitration.
+   Config c = actLid();
+-  c.gpuNeeded = true;
+   c.thermalOwnsGpu = true;
+   c.keyboard = false;   // the keyboard's own tick out of the way
+   Engine e(c);
+   Inputs in = base();
++  in.lpm = true;
+   in.gpuClients = 4;
+-  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened gpu:342000@1");
++  CHECK(run(e, in) == "root:kIOPMSetACAdaptorConnected (none) root:kIOPMEnableClamshell root:kIOPMClamshellOpened profile:1 gpu:342000@1");
+   CHECK(e.gpuOwnSlot() && e.gpuWritten() == 342000 && !e.gpuHeld());
+   CHECK(e.tickMs(in) == 0);   // no 5 s tick for the GPU
+   // PianoThermal passive (the shell no longer reads the breadcrumb; even a stale one is ignored): Balanced clears our slot, Power
+   // Saver writes it again, never held.
+   in.thermal = Thermal::passive;
+-  in.power = Power::external;
++  in.lpm = false;
+   CHECK(run(e, in).find("gpu:0@1") != std::string::npos && !e.gpuHeld());
+-  in.power = Power::battery;
++  in.lpm = true;
+   CHECK(run(e, in).find("gpu:342000@1") != std::string::npos && !e.gpuHeld());
+   CHECK(e.tickMs(in) == 0);
+   // No put-back after a write, whatever the breadcrumb says.
+   Engine r(c);
+   Inputs ri = base();
++  ri.lpm = true;
+   ri.gpuClients = 4;
+   Actions a = r.step(ri, 0);
+   CHECK(str(a).find("gpu:342000@1") != std::string::npos);
+@@ -802,6 +796,7 @@ static void ownGpuSlot()
+   for (uint32_t clients : {0u, 1u}) {
+     Engine o(c);
+     Inputs oi = base();
++    oi.lpm = true;
+     oi.gpuClients = clients;
+     CHECK(run(o, oi).find("gpu:342000") != std::string::npos);
+     CHECK(run(o, oi).find("@") == std::string::npos);
+@@ -813,23 +808,26 @@ static void ownGpuSlot()
+   // wrote client 1; from then on our own slot (no put-back now, no tick, client 1 for the next writes).
+   Engine m(c);
+   Inputs mi = base();
++  mi.lpm = true;
+   Actions first = m.step(mi, 0);
+   CHECK(str(first).find("gpu:342000") != std::string::npos && str(first).find("@") == std::string::npos);
+   CHECK(m.gpuDone(342000, Result::taken, Thermal::passive, kGpuClientPolicy).n == 0);
+   CHECK(m.gpuOwnSlot() && m.gpuWritten() == 342000 && !m.gpuHeld() && m.tickMs(mi) == 0);
+-  mi.power = Power::external;
++  mi.lpm = false;
+   CHECK(str(m.step(mi, 0)).find("gpu:0@1") != std::string::npos);
+   // Seen once, for the boot: an input without the property later does not bring the shared path back.
+   Engine l(c);
+   Inputs li = base();
++  li.lpm = true;
+   li.gpuClients = 4;
+   run(l, li);
+   li.gpuClients = 0;
+-  li.power = Power::external;
++  li.lpm = false;
+   CHECK(run(l, li).find("gpu:0@1") != std::string::npos && l.gpuOwnSlot());
+   // Seen before any write (PianoA830 published first, the shared path had held for PianoThermal): the hold is dropped.
+   Engine h(c);
+   Inputs hi = base();
++  hi.lpm = true;
+   hi.thermal = Thermal::passive;
+   CHECK(run(h, hi).find("gpu:") == std::string::npos && h.gpuHeld());
+   hi.gpuClients = 4;
+@@ -839,6 +837,7 @@ static void ownGpuSlot()
+   obs.act = false;
+   Engine ob(obs);
+   Inputs oi = base();
++  oi.lpm = true;
+   oi.gpuClients = 4;
+   CHECK(run(ob, oi).find("gpu:342000@1") != std::string::npos);
+ }
+diff --git a/package/PianoPolicy/tests/smc_key_churn_stress_host.cpp b/package/PianoPolicy/tests/smc_key_churn_stress_host.cpp
+index 082f91216..6e4718d55 100644
+--- a/package/PianoPolicy/tests/smc_key_churn_stress_host.cpp
++++ b/package/PianoPolicy/tests/smc_key_churn_stress_host.cpp
+@@ -132,7 +132,6 @@ static void churn()
+   policy::Config config;
+   config.act = true;               // piano-policy=2
+   config.lid = true;
+-  config.gpuNeeded = true;
+   config.thermalOwnsGpu = true;    // exercise thermal protection on a shared GPU slot
+   Engine engine(config);
+   Inputs in;
