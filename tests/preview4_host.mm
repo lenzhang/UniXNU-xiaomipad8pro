@@ -248,9 +248,10 @@ static void aliases()
 }
 
 #include "preview4_pool.inc"
+#include "preview4_frame.inc"
 int main()
 {
-    @autoreleasepool { layouts(); aliases(); pool::run(); }
+    @autoreleasepool { layouts(); aliases(); pool::run(); frame(); }
     printf("preview host %d checks, %d failed\n", checks, errors);
     return errors != 0;
 }

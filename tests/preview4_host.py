@@ -4,6 +4,7 @@
 from preview4_record import decode
 import os
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -17,6 +18,27 @@ def section(path, start, end):
     text = path.read_text()
     i = text.index(start)
     return text[i:text.index(end, i)]
+
+
+def idr(y):
+    """Generate a 16x16 baseline H.264 access unit from scratch."""
+    def ue(value):
+        bits = f'{value + 1:b}'
+        return '0' * (len(bits) - 1) + bits
+
+    def pack(bits):
+        bits += '0' * (-len(bits) % 8)
+        return int(bits, 2).to_bytes(len(bits) // 8, 'big')
+
+    def nal(kind, data):
+        return bytes([0, 0, 0, 1, kind]) + data
+
+    sps = bytes([66, 0, 10]) + pack(ue(0) * 2 + ue(2) + ue(1) + '0' + ue(0) * 2 + '11001')
+    pps = pack(ue(0) * 2 + '00' + ue(0) * 3 + '000' + ue(0) * 3 + '0001')
+    header = pack(ue(0) + ue(2) + ue(0) + '0000' + ue(0) + '00' + ue(0) + ue(25))
+    pcm = bytes([y]) * 256 + bytes([128]) * 128
+    data = nal(0x67, sps) + nal(0x68, pps) + nal(0x65, header + pcm + bytes([128]))
+    return struct.pack('=i', len(data)) + data
 
 
 def build(tmp):
@@ -40,18 +62,20 @@ def build(tmp):
                                'if (idle_pool_timer'))
     emit('take.inc', section(transport, 'const uint64_t needed_mapped = rounded;', 'auto bo = take_cached();'))
     env = dict(os.environ, TMPDIR=str(tmp))
+    ffmpeg = Path('/opt/homebrew/opt/ffmpeg')
     subprocess.run(['clang++', '-std=c++20', '-fobjc-arc', '-framework', 'Foundation',
-                    '-I', tmp, '-I', ENGINE, '-Wall', '-Werror', '-O0',
+                    '-I', tmp, '-I', ENGINE, '-I', ffmpeg / 'include',
+                    '-L', ffmpeg / 'lib', '-lavcodec', '-lavutil', '-Wall', '-Werror', '-O0',
                     Path(__file__).with_suffix('.mm'), '-o', tmp / 'host'], env=env, check=True)
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(dir=ROOT) as work:
         build(Path(work))
-        host = subprocess.run([Path(work) / 'host'], capture_output=True, text=True)
-        print(host.stderr, end='')
+        host = subprocess.run([Path(work) / 'host'], input=idr(48) + idr(192), capture_output=True)
+        print(host.stderr.decode(), end='')
         host.check_returncode()
-        lines = host.stdout.splitlines()
+        lines = host.stdout.decode().splitlines()
         print(lines.pop())
         trace = ['pfr 1', 'tex 4 2 10 16 16 1 1 1 1 1 0 1', 'render 7 2 16 16',
                  'e7 draw 3 0 3 1', 'e7 end', *lines]
