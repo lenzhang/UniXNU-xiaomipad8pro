@@ -1,15 +1,43 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 // Host tests for which on-screen keyboard there is, and for when the touch keyboard is up. From onepluspad-2pro-macos 99d7077f,
 // userland/osk/tests/osk_policy.cpp (../NOTICE).
+// Origin: onepluspad-2pro-macos 5a77dded, userland/osk/tests/osk_policy.cpp (pen and typing descriptors).
 #include "../OskPolicy.h"
 #include "../TouchFocus.h"
+#include "../TouchKeys.h"
 #include <cassert>
 #include <cstdio>
 #include <initializer_list>
 
+static void testLetters() {
+    const auto types = [](std::initializer_list<uint8_t> d) { return osk_types_letters(d.begin(), d.size()); };
+    // The donor's #669 pen advertises Generic Desktop / Keyboard, with five slots for F21 alone.
+    assert(!types({0x05, 1, 0x09, 6, 0xa1, 1, 0x85, 2, 0x95, 5, 0x75, 8, 0x15, 0, 0x25, 0x70,
+                   0x05, 7, 0x19, 0x70, 0x29, 0x70, 0x81, 0, 0xc0}));
+    // Boot keyboard: modifiers and LED outputs before the letter array.
+    assert(types({0x05, 1, 0x09, 6, 0xa1, 1, 0x05, 7, 0x19, 0xe0, 0x29, 0xe7, 0x15, 0, 0x25, 1, 0x75, 1, 0x95, 8, 0x81, 2,
+                  0x95, 5, 0x05, 8, 0x19, 1, 0x29, 5, 0x91, 2, 0x95, 6, 0x75, 8, 0x25, 0x65, 0x05, 7, 0x19, 0, 0x29, 0x65, 0x81, 0, 0xc0}));
+    assert(types({0x05, 7, 0x19, 4, 0x2a, 0xff, 0, 0x81, 2}));  // bitmap
+    assert(types({0x05, 7, 0x09, 4, 0x81, 2}));
+    assert(types({0x0b, 4, 0, 7, 0, 0x81, 2}));  // usage with its own page
+    assert(!types({0x05, 9, 0x19, 1, 0x29, 5, 0x81, 2}));  // buttons
+    assert(!types({0x05, 7, 0x09, 4, 0x81, 1}));          // constant padding
+    for (uint8_t item : {0x91, 0xa1, 0xb1, 0xc0}) {
+        assert(!types({0x05, 7, 0x09, 4, item, 0, 0x09, 0x70, 0x81, 2}));
+    }
+    assert(!types({0x05, 7, 0x19, 0, 0x2a, 0xff}));
+    assert(!types({}));
+    assert(!types({0xfe, 3}));
+    assert(!types({0xfe, 6, 1, 0x05, 7, 0x09, 4, 0x81, 2}));  // opaque payload
+    assert(types({0xfe, 1, 1, 0xff, 0x05, 7, 0x09, 4, 0x81, 2}));
+}
+
 static void testDeviceClassification() {
     // The tablet's own services: the cover's keyboard, the buttons, the USB debug keyboard, the touch keyboard.
     for (const char *transport : {"I2C", "SPMI", "USB", "Virtual", ""}) assert(!osk_is_external_keyboard(true, transport, 1, 6));
+    // Even a complete typing descriptor must not let our own or a virtual HID suppress touch typing.
+    assert(osk_types_letters(kTouchDescriptor, sizeof(kTouchDescriptor)));
     assert(!osk_is_external_keyboard(false, "Virtual", 1, 6));
     // Composite devices with a keyboard collection beside their own usage.
     assert(!osk_is_external_keyboard(false, "Bluetooth Low Energy", 13, 2));  // stylus
@@ -143,6 +171,7 @@ static void testFocus() {
 }
 
 int main() {
+    testLetters();
     testDeviceClassification();
     testRules();
     testTouchLife();

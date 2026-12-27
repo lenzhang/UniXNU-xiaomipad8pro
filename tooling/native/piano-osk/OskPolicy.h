@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 // Which on-screen keyboard there is: plain C, so the host tests cover it. From onepluspad-2pro-macos 99d7077f,
 // userland/osk/OskPolicy.h (NOTICE).
+// Origin: onepluspad-2pro-macos 5a77dded, userland/osk/OskPolicy.h (letter input in a report descriptor).
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -14,13 +17,49 @@ extern "C" {
 #define OSK_HID_PAGE_GENERIC_DESKTOP 0x01u
 #define OSK_HID_USAGE_GD_KEYBOARD 0x06u
 
-// Classify an IOHIDDevice as an external physical keyboard. The tablet's own HID services publish Built-In: the cover's keyboard
+// First check whether an IOHIDDevice could be an external keyboard. The tablet's own HID services publish Built-In: the cover's keyboard
 // (tracked through PianoKeyboard's piano-keyboard-attached instead), the buttons, the touch screen, the USB debug keyboard and the
 // touch keyboard. Software keyboards must not hide the on-screen keyboard, and composite HID devices (BLE styluses, mice, gamepads,
 // consumer remotes) must not only because they expose a secondary keyboard collection in DeviceUsagePairs.
 static inline bool osk_is_external_keyboard(bool builtIn, const char *transport, uint32_t primaryUsagePage, uint32_t primaryUsage) {
     return !builtIn && primaryUsagePage == OSK_HID_PAGE_GENERIC_DESKTOP && primaryUsage == OSK_HID_USAGE_GD_KEYBOARD &&
            !(transport && strcmp(transport, "Virtual") == 0);
+}
+
+// A pen can itself be a keyboard with just a function key. Look for an input for Keyboard A (page 7, usage 4) in an
+// individual usage or a range. Local usages belong only to the next main item (HID 1.11, 6.2.2).
+static inline bool osk_types_letters(const uint8_t *d, size_t length) {
+    const uint32_t a = 0x00070004u;
+    uint32_t page = 0, first = UINT32_MAX;
+    bool letter = false;
+    for (size_t i = 0; i < length;) {
+        const uint8_t item = d[i++];
+        if (item == 0xfe) {  // long item: length, tag, payload
+            if (length - i < 2 || d[i] > length - i - 2) return false;
+            i += 2 + d[i];
+            continue;
+        }
+        const size_t size = (item & 3u) == 3u ? 4u : item & 3u;
+        if (size > length - i) return false;
+        uint32_t value = 0;
+        for (size_t k = 0; k < size; ++k) value |= (uint32_t)d[i + k] << (8 * k);
+        i += size;
+        const uint32_t usage = size == 4 ? value : (page << 16) | value;
+        switch (item & 0xfcu) {
+            case 0x04: page = value; break;
+            case 0x08: letter |= usage == a; break;
+            case 0x18: first = usage; break;
+            case 0x28: letter |= first <= a && usage >= a && (first >> 16) == (usage >> 16); break;
+            case 0x80:  // Input (Data)
+                if (letter && !(value & 1u)) return true;
+                // fall through
+            case 0x90: case 0xa0: case 0xb0: case 0xc0:
+                letter = false;
+                first = UINT32_MAX;
+                break;
+        }
+    }
+    return false;
 }
 
 // PianoTouchKeyboard's application, as far as it has been heard of.
