@@ -324,6 +324,7 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   IOService *fDpPort = nullptr;
   IOService *dpPort() { return fDpPort; }
   IOReturn dpModeStatus = kIOReturnSuccess;
+  static inline NativeGopDisplay *sLit[2];
   bool dpRollback = false;
   bool clearDpFrames()
   {

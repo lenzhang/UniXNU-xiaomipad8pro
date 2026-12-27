@@ -43,7 +43,9 @@ parts.append('void NativeGopDisplay::jobDonePhysical(NativeGopDisplay *display)\
 loop = driver.split('void NativeGopDisplay::copyLoop()', 1)[1]
 assert 'flipped = runDpJob(job, retired, covered);' in loop
 power = body('IOReturn NativeGopDisplay::do_power_state_change_gated(')
-assert power.index('if (on == fDisplayOn)') < power.index('if (fPhysical)\n        powerDp(on);') < power.index('fDisplayOn = on;')
+assert power.index('if (on == fDisplayOn)') < power.index('if (fPhysical)\n        powerDp(on);') < power.index('__atomic_store_n(&fDisplayOn, on')
+
+assert 'if (setsGpuClock() && fenced && job.kind != Job::kNone && fGpu' in driver   # and not the panel's frames alone
 
 main = r'''
 using gopcompose::SwapLayers;
