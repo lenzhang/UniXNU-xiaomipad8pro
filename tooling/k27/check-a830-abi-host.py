@@ -63,7 +63,7 @@ def main():
         sh('xcrun', 'clang', '-std=c11', '-O1', '-fPIC', '-c', source, '-o', obj)
         objects.append(obj)
     for source in [SIM / 'host_gpu_service.cpp', *(A / f'{s}.cpp' for s in (
-            'NativeAdrenoMemory', 'NativeAdrenoSmmuMemory', 'NativeAdrenoVm', 'NativeAdrenoRing', 'NativeAdrenoSubmit', 'NativeAdrenoUserClient',
+            'NativeAdrenoMemory', 'NativeAdrenoSmmuMemory', 'NativeAdrenoVm', 'NativeAdrenoRing', 'A830Rings', 'NativeAdrenoSubmit', 'NativeAdrenoUserClient', 'tests/A830HostSched',
             'NativeAdrenoTimer', 'NativeAdrenoSmmuContext', 'NativeAdrenoGpuContext', 'NativeAdrenoGmuContext',
             'NativeAdrenoGmuMemory'))]:
         obj = out / (source.stem + '.o')

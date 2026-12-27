@@ -74,7 +74,7 @@ SIM = A830 / 'tests/hostsim'
 SMMU = Path(os.environ.get('ARMSMMU4K_TREE', PACKAGE / 'kits/ArmSmmu4K'))
 PM4 = Path(os.environ.get('ADRENOPM4_TREE', PACKAGE / 'kits/AdrenoPM4'))
 ARCH = ['-target', 'arm64e-apple-macos14.0']   # the bundle's Turnip is arm64e: so is every image of the test process
-CORE = ['NativeAdrenoMemory', 'NativeAdrenoSmmuMemory', 'NativeAdrenoVm', 'NativeAdrenoRing', 'NativeAdrenoSubmit',
+CORE = ['NativeAdrenoMemory', 'NativeAdrenoSmmuMemory', 'NativeAdrenoVm', 'NativeAdrenoRing', 'A830Rings', 'tests/A830HostSched', 'NativeAdrenoSubmit',
         'NativeAdrenoUserClient', 'NativeAdrenoTimer', 'NativeAdrenoSmmuContext', 'NativeAdrenoGpuContext',
         'NativeAdrenoGmuContext', 'NativeAdrenoGmuMemory']
 # The device name and the device's extensions of the one physical device, opened as vulkan_smoke.c opens the driver. Generated
@@ -299,14 +299,14 @@ def main():
     kit_headers = sorted(set(SMMU.glob('*.h')) | set(paged.glob('*.h')) | set(PM4.glob('*.h')))
     kits = [compile_one(s, out / f'{s.stem}.o', ['-I', SMMU], kit_headers) for s in kit_sources]
     headers = sorted(A830.glob('*.h')) + kit_headers
-    objects = kits + [compile_one(A830 / f'{n}.cpp', out / f'{n}.o', kernel_flags, headers) for n in CORE]
+    objects = kits + [compile_one(A830 / f'{n}.cpp', out / f'{Path(n).name}.o', kernel_flags, headers) for n in CORE]
     objects.append(compile_one(SIM / 'host_gpu_service.cpp', out / 'host_gpu_service.o', kernel_flags, headers))
     # The same kernel core as piano's kext builds it (-DADRENO830_MACOS: macOS's per-object limit, window table and VM capacity), into
     # out/turnip-a830/hostsim/macos, for the macOS runs of section 4.
     macos_out = out / 'macos'
     macos_out.mkdir(exist_ok=True)
     macos_flags = kernel_flags + ['-DADRENO830_MACOS']
-    macos_objects = kits + [compile_one(A830 / f'{n}.cpp', macos_out / f'{n}.o', macos_flags, headers) for n in CORE]
+    macos_objects = kits + [compile_one(A830 / f'{n}.cpp', macos_out / f'{Path(n).name}.o', macos_flags, headers) for n in CORE]
     macos_objects.append(compile_one(SIM / 'host_gpu_service.cpp', macos_out / 'host_gpu_service.o', macos_flags, headers))
     # The shim, answering the macOS plugin's service name as the iOS one: a generated copy, the source stays as it is.
     shim_source = out / 'host_iokit_shim.cpp'

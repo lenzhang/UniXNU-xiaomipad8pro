@@ -112,11 +112,11 @@ if [ "$#" -eq 0 ]; then
         hs_objs+=("$hs/AdrenoPM4.o")
         hs_kflags=(-target arm64e-apple-macos14.0 -std=c++23 -O1 -fPIC -DADRENO830_HOST_TEST -DADRENO830_MACOS
             -I "$inc" -I "$a830/tests" -I "$a830" -I "$smmu" -I "$pm4" -I "$a830/platform/sm8750")
-        for src in NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing NativeAdrenoSubmit \
+        for src in NativeAdrenoMemory NativeAdrenoSmmuMemory NativeAdrenoVm NativeAdrenoRing A830Rings tests/A830HostSched NativeAdrenoSubmit \
                    NativeAdrenoUserClient NativeAdrenoTimer NativeAdrenoSmmuContext NativeAdrenoGpuContext \
                    NativeAdrenoGmuContext NativeAdrenoGmuMemory; do
-            xcrun clang++ "${hs_kflags[@]}" -c "$a830/$src.cpp" -o "$hs/$src.o"
-            hs_objs+=("$hs/$src.o")
+            xcrun clang++ "${hs_kflags[@]}" -c "$a830/$src.cpp" -o "$hs/${src##*/}.o"
+            hs_objs+=("$hs/${src##*/}.o")
         done
         xcrun clang++ "${hs_kflags[@]}" -c "$sim/host_gpu_service.cpp" -o "$hs/host_gpu_service.o"
         hs_objs+=("$hs/host_gpu_service.o")
