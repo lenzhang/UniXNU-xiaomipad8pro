@@ -118,6 +118,14 @@ int main(void)
     assert(methodMatches(AVCaptureDevice.class, selection, "v", 2));
     assert(methodMatches(NSClassFromString(@"AVCaptureProprietaryDefaultsSingleton"),
         NSSelectorFromString(@"objectForKey:"), "@", 1));
-    puts("camera-default session/no-camera/typed-history/preservation/explicit-selection/readback/app-choice-check/ABI PASS");
+    // A readable receipt whose target list differs (an older build's) re-applies; only a malformed one is a bad receipt.
+    id current = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":targetDomains()};
+    assert(receiptSchemaValid(current) && receiptValid(current));
+    id earlier = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":@[@"com.apple.PhotoBooth"]};
+    assert(receiptSchemaValid(earlier) && !receiptValid(earlier));
+    id malformed = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":@[@1]};
+    assert(!receiptSchemaValid(malformed) && !receiptValid(malformed));
+    assert(!receiptSchemaValid(@YES) && !receiptSchemaValid(@{@"format":@1}));
+    puts("camera-default session/no-camera/typed-history/preservation/explicit-selection/readback/app-choice-check/ABI/receipt PASS");
   }
 }

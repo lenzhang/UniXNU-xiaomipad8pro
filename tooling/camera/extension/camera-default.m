@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
+// Receipt schema check: Snapdragon8Elite-Hackintosh tooling/camera/extension/camera-default.m (MIT).
 // Initialize the two stock camera apps through their own AVFoundation histories.
 // No AVCaptureSession, device input, or camera acquisition is created here.
 #import <Foundation/Foundation.h>
@@ -19,6 +20,20 @@ typedef BOOL (^PianoCameraSetter)(id camera, NSString *domain);
 static NSArray<NSString *> *targetDomains(void)
 {
   return @[@"com.apple.PhotoBooth", @"com.apple.QuickTimePlayerX"];
+}
+
+static BOOL receiptSchemaValid(id value)
+{
+  if (![value isKindOfClass:NSDictionary.class] || ![value[@"format"] isEqual:@1] ||
+      ![value[@"frontUID"] isEqual:PIANO_FRONT_ID] || ![value[@"targets"] isKindOfClass:NSArray.class]) return NO;
+  for (id entry in value[@"targets"])
+    if (![entry isKindOfClass:NSString.class]) return NO;
+  return YES;
+}
+
+static BOOL receiptValid(id value)
+{
+  return receiptSchemaValid(value) && [value[@"targets"] isEqual:targetDomains()];
 }
 
 static NSString *historyKey(NSString *domain)
@@ -195,12 +210,6 @@ static NSString *receiptPath(void)
       @"Library/Application Support/PianoCamera/camera-default.plist"];
 }
 
-static BOOL receiptValid(id value)
-{
-  return [value isKindOfClass:NSDictionary.class] && [value[@"format"] isEqual:@1] &&
-      [value[@"frontUID"] isEqual:PIANO_FRONT_ID] && [value[@"targets"] isEqual:targetDomains()];
-}
-
 static BOOL saveReceipt(NSString *path)
 {
   NSData *data = [NSPropertyListSerialization dataWithPropertyList:
@@ -230,8 +239,8 @@ int main(int argc, const char **argv)
       // The descriptor deliberately remains open until exit, including through readback.
       if (!explicitSelection && [NSFileManager.defaultManager fileExistsAtPath:path]) {
         id receipt = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:NULL];
-        if (!receiptValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_BAD_RECEIPT"); return 1; }
-        puts("CMIO_CAMERA_DEFAULT_ALREADY_APPLIED"); return 0;
+        if (!receiptSchemaValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_BAD_RECEIPT"); return 1; }
+        if (receiptValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_ALREADY_APPLIED"); return 0; }
       }
     }
     Class preferences = NSClassFromString(@"AVCaptureProprietaryDefaultsSingleton");
