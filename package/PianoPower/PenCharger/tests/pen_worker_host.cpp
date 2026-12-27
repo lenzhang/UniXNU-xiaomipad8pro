@@ -378,6 +378,46 @@ void isolateFails()
   CHECK(same({}) && c.s.status().stopReason == StopReason::Supply);
 }
 
+// The pump was given up under a cable (the driver's bus errors latch the real session), then the cable went. Only another attach
+// clears that latch, and the pen charges between the two: whether the pump switches is the chip's CHG_EN, which the gate reads.
+void latchedPump()
+{
+  for (const bool switching : {false, true}) {
+    PenBench b;
+    b.run(2000);
+    Sc8541 pump({nullptr, [](void *) {return gNow;}});
+    const I2cIo io = {&gBuses[0], busSda, busScl, busReadSda, busReadScl, busDelay};
+    I2cBus bus(io);
+    b.pump.regs[PIANO_CP_REG_DEVICE] = PIANO_CP_DEVICE_ID;
+    takePin(gBuses[0].scl);
+    CHECK(pump.probe(bus));
+    b.pump.powered = [] {return false;};
+    for (unsigned i = 0; i < PIANO_CP_MAX_BUS_ERRORS; ++i) pump.pollSwitching(bus);
+    b.pump.powered = [] {return true;};
+    givePin(gBuses[0].scl);
+    CHECK(pump.lost() && !pump.switching() && !pump.stopPending());
+    CpSession session;
+    piano_cp_init(&session.st);
+    session.sys.now_ms = gNow;
+    session.sys.awake = session.sys.attached = session.sys.physical_sink = 1;
+    session.sys.attach_seq = 1;
+    pump.fill(&session.drv);
+    piano_cp_decide(&session.sys, &session.drv, &session.st, &session.plan);
+    session.sys.attached = session.sys.physical_sink = 0;         // unplugged: no new attach
+    session.sys.now_ms += 1000;
+    piano_cp_decide(&session.sys, &session.drv, &session.st, &session.plan);
+    CHECK(session.st.state == PIANO_CPS_LATCHED);
+    gCpHook = &pump;
+    gCpSess = &session;
+    if (switching) b.pump.regs[PIANO_CP_REG_CTRL2] = PIANO_CP_CHG_EN;
+    b.dock(true);
+    b.run(1500);
+    CHECK(same(switching ? Log{} : kUp));
+    gCpSess = nullptr;
+    gCpHook = nullptr;
+  }
+}
+
 void policyWaits()
 {
   PenBench b;
@@ -470,7 +510,7 @@ int main(int argc, char **argv)
   const std::string only = argc > 1 ? argv[1] : "";
   const struct {const char *name; void (*run)();} cases[] = {
     {"attach", attach}, {"timing", timing}, {"removal", removal}, {"thermal", thermal}, {"wired", wired}, {"race", race}, {"blind-vbus", blindVbus},
-    {"lost-firmware", lostFirmware}, {"failed-climb", failedClimb}, {"stuck-off", stuckOff}, {"isolate-fails", isolateFails},
+    {"lost-firmware", lostFirmware}, {"failed-climb", failedClimb}, {"stuck-off", stuckOff}, {"isolate-fails", isolateFails}, {"latched-pump", latchedPump},
     {"policy-waits", policyWaits}, {"sleep-shutdown", sleepAndShutdown}, {"loan", loan}, {"channel", channelRules}};
   unsigned bad = 0;
   for (const auto &c : cases) {
