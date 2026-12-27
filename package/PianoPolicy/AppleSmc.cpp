@@ -6,7 +6,7 @@
 // IOPMFeatureIsAvailable("HighPowerMode") is true; for Mac17,11 that needs an AppleSMC service whose user client answers the SMC
 // key 'MSHP' with 1 (Smc.h). This is that service and nothing more: 'MSHP' is the only key it answers from itself; the 27.3
 // charge-limit trio 'BSEC'/'BSCL'/'BSEI' mirrors PianoPower's applied state read-only through the registry, with the one 'BSCL'
-// write forwarded into PianoPower's transaction; every other key and every other write is "not found" (Smc.h answer(),
+// write forwarded into PianoPower's transaction. CHLS uses the same worker for entitled platform clients (Smc.h answer(),
 // host-tested in tests/smc_host.cpp).
 //   AppleSMC        an IOService on IOResources, IOUserClientClass AppleSMCClient (the sandboxed Battery settings extension may open
 //                   exactly that user client class). Deliberately NOT an AppleSMCFamily: Apple's kexts cast to that metaclass
@@ -24,6 +24,7 @@
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
+#include <kern/task.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSDictionary.h>
@@ -241,6 +242,19 @@ int shipLimitWrite(void *user, uint8_t byte)
   return err;
 }
 
+// BSD-2-Clause-Patent portions from AppleSMCBridge.cpp, see PianoPower/NOTICE.full-stats-1227.md.
+// Keep the two bytes together in both directions. Only the worker publishes an applied pair.
+int chlsWrite(void *user, unsigned percent, uint8_t flags)
+{
+  OSDictionary *d = OSDictionary::withCapacity(1);
+  OSNumber *n = OSNumber::withNumber(pianopower::packSmcChargeState(percent, flags), 64);
+  const bool ok = d && n && d->setObject("PianoCHLS", n) &&
+                  static_cast<IOService *>(user)->setProperties(d) == kIOReturnSuccess;
+  OSSafeReleaseNULL(n);
+  OSSafeReleaseNULL(d);
+  return ok ? 0 : 1;
+}
+
 // PianoPower replaces the values while this reads them, so each is copied (retained), never borrowed. It replaces them one by one:
 // a read in that moment can pair an old value with a new one. That is harmless: nothing is stored or decided from it, a 'BSCL' write
 // does not use it, the next call reads the settled values, and a client fetches the three keys in separate calls anyway.
@@ -300,7 +314,7 @@ bool AppleSMC::start(IOService *provider)
   char t[5];
   keyText(kKeyMSHP, t);
   smcNote("start: AppleSMC stand-in published (piano-smc=%u: client types 0x%x; '%s' = %s; shiplimit %u: 'BSEC'/'BSCL'/'BSEI' "
-          "mirror PianoPower's applied state, a 'BSCL' write is forwarded to its charge-limit transaction; every other key and "
+          "mirror PianoPower's applied state, a 'BSCL' write is forwarded to its charge-limit transaction; CHLS for entitled platform clients; "
           "every other write: not found; machdep.piano_smc)", gSmc.level, gSmc.typeMask, t,
           gSmc.config.mshp ? "1 (High Power Mode supported)" : "not found", gSmc.config.shipLimit ? 1u : 0u);
   return true;
@@ -321,7 +335,7 @@ class AppleSMCClient : public IOUserClient {
   char fName[33] = "";
   int fPid = -1;
   uint32_t fType = 0;
-  bool fEntitled = false;
+  bool fEntitled = false, fChls = false;
 };
 
 OSDefineMetaClassAndStructors(AppleSMCClient, IOUserClient)
@@ -338,6 +352,13 @@ bool AppleSMCClient::initWithTask(task_t owningTask, void *securityToken, UInt32
       fEntitled = e == kOSBooleanTrue;
       e->release();
     }
+  }
+  // The rest of this shared client must still open for libSMC enumeration and MSHP.
+  if (allowed && owningTask && fEntitled) {
+    OSObject *soc = IOUserClient::copyClientEntitlement(owningTask, "com.apple.private.iokit.soc-limit");
+    fChls = pianopower::smcOpenStatus(type, soc == kOSBooleanTrue, fEntitled, task_get_platform_binary(owningTask) != 0)
+            == pianopower::SmcOpenStatus::Allowed;
+    OSSafeReleaseNULL(soc);
   }
   bool first = false, firstRefusal = false;
   uint32_t total = 0;
@@ -383,6 +404,7 @@ IOReturn AppleSMCClient::clientClose()
 IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                                         void *)
 {
+  if (!args) return kIOReturnBadArgument;
   // The kernel returns as many output bytes as these sizes say: none, until selector 2 has filled its frame.
   size_t inBytes = 0, outBytes = args->structureOutputSize;
   args->structureOutputSize = 0;
@@ -403,10 +425,22 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   // The trio is answered from PianoPower's applied state: one registry lookup, only for these keys, outside gSmcLock.
   ShipLimit ship;
   IOService *peer = nullptr;
-  if (gSmc.config.shipLimit && args->structureInput && args->structureInputSize >= kMinBytes &&
+  if (args->structureInput && args->structureInputSize >= kMinBytes &&
       !args->structureInputDescriptor && static_cast<const uint8_t *>(args->structureInput)[kCommandAt] != kCmdKeyByIndex) {
     const uint32_t key = getU32(static_cast<const uint8_t *>(args->structureInput) + kKeyAt);
-    if (key == kKeyBSEC || key == kKeyBSCL || key == kKeyBSEI) {
+    if (key == pianopower::kSmcKeyChls && fChls) {
+      if (isInactive() || args->scalarInputCount || args->scalarOutputCount) return kIOReturnBadArgument;
+      peer = shipLimitPeer();
+      if (peer) {
+        OSObject *obj = peer->copyProperty("PianoCHLS");
+        if (const OSNumber *n = OSDynamicCast(OSNumber, obj)) {
+          ship.chls = pianopower::unpackSmcChargeState(n->unsigned64BitValue());
+          ship.user = peer;
+          ship.writeChls = chlsWrite;
+        }
+        OSSafeReleaseNULL(obj);
+      }
+    } else if (gSmc.config.shipLimit && (key == kKeyBSEC || key == kKeyBSCL || key == kKeyBSEI)) {
       peer = shipLimitPeer();
       if (peer) shipLimitRead(peer, &ship);
     }
@@ -459,6 +493,7 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   IOLockUnlock(gSmcLock);
   char t[5];
   keyText(c.key, t);
+  if (c.ret == kUnsupportedCommand) return kIOReturnUnsupported;
   if (c.ret) {
     if (badCount <= 4)
       smcNote("call from %s (pid %d): structure refused (in %u, out %u bytes)", fName, fPid, unsigned(inBytes), unsigned(outBytes));

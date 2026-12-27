@@ -4,6 +4,9 @@ adapts drivers/soc/power/SmcChargeLimit.h from yzddmr6/onepluspad-2pro-macos,
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 SPDX-License-Identifier: BSD-2-Clause-Patent
 See LICENSES/BSD-2-Clause-Patent.txt.
+CHLS in Smc.h and AppleSmc.cpp adapts drivers/soc/power/{AppleSMCBridge.cpp,AppleSMCBridge.h,SmcChargeLimit.h}
+at the same commit and licence. The shared client forwards to PianoPower. See
+package/PianoPower/NOTICE.full-stats-1227.md for revisions and licences.
 Piano keeps its existing class, admission, direct keys and counters. Other references:
 
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
