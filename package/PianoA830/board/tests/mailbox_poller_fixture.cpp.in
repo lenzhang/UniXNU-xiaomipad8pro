@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host fixture of test-mailbox-poller.py: NativeAdrenoPublish.cpp's mailbox server and doorbell, extracted, over host doubles.
+#include "PianoGpuIdle.h"
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <thread>
+
+typedef int IOReturn, wait_result_t;
+typedef uint64_t AbsoluteTime;
+constexpr IOReturn kIOReturnSuccess = 0, kIOReturnBadArgument = -1, kIOReturnNoMemory = -2, kIOReturnUnsupported = -3;
+constexpr int THREAD_UNINT = 0, kMillisecondScale = 1;
+constexpr uint32_t NativeAdrenoMarkerDoorbell = 0x7db0;
+
+struct Done {};
+struct IOLock {
+  std::mutex mutex;
+  std::condition_variable changed;
+  uint64_t wakes = 0;
+};
+static IOLock lock;
+static struct {IOLock *lock;} g = {&lock};
+
+struct AGXDeviceUserClient {
+  std::function<void()> released;   // runs once: after the server's look, before it takes the lock again
+  void retain() {}
+  void release()
+  {
+    auto run = std::move(released);
+    released = nullptr;
+    if (run) run();
+  }
+};
+static AGXDeviceUserClient client;
+static AGXDeviceUserClient *gMailboxOwner = &client;
+static bool gMailboxMapped = true;
+static volatile uint32_t words[1024];
+static volatile uint32_t *gMailboxWords = words;
+static uint32_t gMailboxDoorbell;
+static volatile uint32_t gMailboxRings = 0, gMailboxDark = 0;
+static pianogpu::MailboxPace gMailboxPace;
+static struct {uint32_t mb_calls;} native_adreno_metal_diag;
+
+static uint64_t clockUs = 1000;
+static uint64_t nowUs() {return clockUs;}
+static uint32_t lastWaitMs;
+static std::function<void()> beforeSleep;   // runs once under the lock, after the wait was decided
+static unsigned timedSleeps, lateSleeps;
+static std::function<bool()> onSleep;       // decides a timed sleep: true = the time ran out, else wait for a wake
+
+static int current_thread() {return 0;}
+static void thread_set_thread_name(int, const char *) {}
+static void *IOMallocData(size_t n) {return ::operator new(n);}
+static void IOFreeData(void *p, size_t) {::operator delete(p);}
+static void boot_progress_gpu_event(const char *) {}
+static void IOLockLock(IOLock *l) {l->mutex.lock();}
+static void IOLockUnlock(IOLock *l) {l->mutex.unlock();}
+static void IOLockWakeup(IOLock *l, void *, bool) {++l->wakes; l->changed.notify_all();}
+static void IOLockSleep(IOLock *l, void *, int) {l->mutex.unlock(); throw Done{};}
+static void clock_interval_to_deadline(uint32_t ms, int, uint64_t *deadline)
+{
+  lastWaitMs = ms;
+  *deadline = ms;
+  auto run = std::move(beforeSleep);
+  beforeSleep = nullptr;
+  if (run) run();
+}
+static bool pending() {return words[1] != words[2];}
+static void IOLockSleepDeadline(IOLock *l, void *, uint64_t ms, int)
+{
+  ++timedSleeps;
+  if (onSleep && !onSleep()) {
+    // A wake must end this wait; the time running out is the lost wake.
+    const uint64_t before = l->wakes;
+    std::unique_lock guard(l->mutex, std::adopt_lock);
+    if (!l->changed.wait_for(guard, std::chrono::seconds(20), [&] {return l->wakes != before;})) ++lateSleeps;
+    guard.release();
+    return;
+  }
+  if (pending()) ++lateSleeps;   // it went to sleep over a request that had already come
+  clockUs += ms * 1000;
+}
+
+static unsigned served;
+static uint32_t servedLast;
+static std::function<void()> afterServe;
+static IOReturn runCore(AGXDeviceUserClient *, uint32_t method, const void *, uint32_t, void *, uint32_t)
+{
+  ++served;
+  servedLast = method;
+  if (afterServe) afterServe();
+  return kIOReturnSuccess;
+}
+
+@POLLER@
+static IOReturn ringDoorbell(uint32_t value)
+{
+@DOORBELL@
+  return kIOReturnSuccess;
+}
+
+static unsigned bad;
+static void check(bool ok, const char *what)
+{
+  if (!ok) {std::printf("FAIL: %s\n", what); ++bad;}
+}
+static uint32_t sequence;
+static void request() {words[3] = ++sequence; words[5] = 0; words[6] = 0; words[1] = sequence;}
+static void ring() {ringDoorbell(NativeAdrenoMarkerDoorbell);}
+static void reset(bool trusted)
+{
+  for (auto &w : words) w = 0;
+  sequence = served = timedSleeps = lateSleeps = lastWaitMs = 0;
+  gMailboxPace = {};
+  if (trusted) for (unsigned i = 0; i < pianogpu::kTrustAfter; ++i) gMailboxPace.request(clockUs, true);
+  client.released = nullptr;
+  beforeSleep = nullptr;
+  afterServe = nullptr;
+  onSleep = nullptr;
+}
+static void run()
+{
+  try {nativeAdrenoMailboxPoller(nullptr, 0);}
+  catch (const Done &) {}
+}
+static void stop() {lock.mutex.unlock(); throw Done{};}
+
+int main()
+{
+  // A request and its ring between the server's look at the page and its wait: served before any wait.
+  reset(true);
+  onSleep = [] {
+    if (timedSleeps == 1) {client.released = [] {request(); ring();}; return true;}
+    if (served || timedSleeps == 3) stop();
+    return true;
+  };
+  run();
+  check(served == 1 && servedLast == 1 && lateSleeps == 0, "a ring between the last look and the wait is served before the wait");
+
+  // The same with the request alone (its ring still to come).
+  reset(true);
+  onSleep = [] {
+    if (timedSleeps == 1) {client.released = [] {request();}; return true;}
+    if (served || timedSleeps == 3) stop();
+    return true;
+  };
+  run();
+  check(served == 1 && lateSleeps == 0, "a request seen at the last look is served before the wait");
+
+  // The ring after the last look, while the server holds the lock: the doorbell waits for the lock and wakes the sleeper.
+  reset(true);
+  {
+    std::thread doorbell;
+    beforeSleep = [&] {
+      const uint32_t before = __atomic_load_n(&gMailboxRings, __ATOMIC_ACQUIRE);
+      request();
+      doorbell = std::thread(ring);
+      while (__atomic_load_n(&gMailboxRings, __ATOMIC_ACQUIRE) == before) std::this_thread::yield();
+    };
+    onSleep = [] {
+      if (timedSleeps == 1) return false;
+      stop();
+      return true;
+    };
+    run();
+    doorbell.join();
+    check(served == 1 && lateSleeps == 0, "a ring that finds the lock held wakes the server out of its wait");
+  }
+
+  // An empty queue: one wait per look at the trusted pace, nothing served, no loop without a wait.
+  reset(true);
+  onSleep = [] {
+    if (timedSleeps == 61) stop();
+    return true;
+  };
+  {
+    const uint64_t from = clockUs;
+    run();
+    check(served == 0 && lastWaitMs == pianogpu::kTrustedMs && clockUs - from == 60ull * pianogpu::kTrustedMs * 1000,
+          "an empty queue waits the whole trusted pace each time");
+    check(clockUs - from == 60000000ull, "an empty queue costs 60 looks a minute");
+  }
+
+  // A ring without a request ends one wait, not every later one.
+  reset(true);
+  onSleep = [] {
+    if (timedSleeps == 1) client.released = ring;
+    if (timedSleeps == 4) stop();
+    return true;
+  };
+  run();
+  check(served == 0 && timedSleeps == 4, "a ring without a request is consumed by one look");
+
+  // Repeated wakes: each request rings while the one before is served; every one is answered, once.
+  reset(true);
+  afterServe = [] {
+    if (served < 1000) client.released = [] {request(); ring();};
+  };
+  onSleep = [] {
+    if (timedSleeps == 1) {client.released = [] {request(); ring();}; return true;}
+    stop();
+    return true;
+  };
+  run();
+  check(served == 1000 && words[2] == 1000 && lateSleeps == 0, "1000 back-to-back rings: every request answered without a wait between");
+  check(gMailboxPace.trusted() && gMailboxPace.unrung == 0, "requests found by their ring keep the trust");
+
+  if (!bad) std::printf("PASS: mailbox server: no ring or request lost before the wait, empty queue, repeated wakes\n");
+  return bad ? 1 : 0;
+}
