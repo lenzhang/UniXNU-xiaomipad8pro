@@ -20,10 +20,12 @@
 // (tooling/userland/startup-jobs/relay.h):
 //   1. reads /Library/Preferences/com.unixnu.piano.plist at start and whenever it changes (a vnode watch; a slow retry while the file or
 //      the kernel's sysctls are absent, or PianoBacklight while the brightness choice is off), and writes the three sysctls PianoPolicy
-//      owns and PianoBacklight's automatic mode (only when they differ). A missing plist means
-//      the defaults (battery sleep, power display off, key display off); a bad value falls back to that key's default, logged.
+//      owns and PianoBacklight's automatic mode (only when they differ). A choice the plist does not hold is
+//      not imposed: the cover sysctls and the brightness mode stay as the boot arguments, the driver or a tool left them (their own
+//      defaults are ours: battery sleep, power display off, automatic); only the power key's default (display off) is written. A bad
+//      value counts as no choice, logged. A choice taken out while the daemon runs gets its default back.
 //   2. serves the Mach service: "get" and "set" (key, value), from a peer whose euid is root or a member of admin. The plist is written
-//      here, atomically (the UI never writes it, never touches a sysctl). "bootflag" reads the OS switch's byte (machdep.piano_bootflag is
+//      here, atomically, the one key that was set (the UI never writes it, never touches a sysctl). "bootflag" reads the OS switch's byte (machdep.piano_bootflag is
 //      root-only both ways, so the pane and PianoMonitor read it here); "bootflag-set" <request> writes it: the request number is checked
 //      against the whitelist first (1..8 valid, 9/10 reserved for the Windows tile, anything else refused) and only then written as root by
 //      sysctlbyname; the PianoDwc3 kext refuses every write unless piano-bootflag-write=1 (EPERM), and the daemon maps that and the other
@@ -87,6 +89,7 @@ static const char *gLogFile;
 static dispatch_queue_t gQ;
 static struct ps_settings gSettings;    // as last applied
 static int gHaveSettings, gKernelOk;
+static unsigned gOwned;                 // one bit a key: this run applied a choice of the plist (a choice taken out again gets its default)
 static uint32_t gHandled;               // display-off requests handled (the counter's last value acted on)
 static int gBaselined;
 static dispatch_source_t gWatch, gRetry;
@@ -270,11 +273,17 @@ static int backlight_set(int on)
   return kr == KERN_SUCCESS ? 0 : (int)kr;
 }
 
-// Brings PianoBacklight's automatic mode in line with the AutomaticBrightness choice (nothing when it already is).
-static void backlight_apply(const char *why, const struct ps_settings *s)
+// Brings PianoBacklight's automatic mode in line with the AutomaticBrightness choice (nothing when it already is). Without a choice in the
+// plist the driver's state stays, and S takes it: it is the driver's default, or somebody's (piano-brightness-control --auto 0).
+static void backlight_apply(const char *why, struct ps_settings *s)
 {
-  const int value = s->v[PS_AUTO_BRIGHTNESS];
   const int requested = backlight_requested();
+  if (!ps_given(s, PS_AUTO_BRIGHTNESS) && !(gOwned & 1u << PS_AUTO_BRIGHTNESS)) {
+    gBacklightPending = 0;
+    if (requested >= 0) s->v[PS_AUTO_BRIGHTNESS] = requested ? PS_AUTO_ON : PS_AUTO_OFF;
+    return;
+  }
+  const int value = s->v[PS_AUTO_BRIGHTNESS];
   const enum ps_backlight_action a = ps_backlight_decide(value, requested);
   const int was = gBacklightPending;
   gBacklightPending = a == PS_BL_UNAVAILABLE;
@@ -430,7 +439,7 @@ static int apply(const char *why)
 {
   enum ps_plist_state state;
   int bad;
-  const struct ps_settings s = load_settings(&state, &bad);
+  struct ps_settings s = load_settings(&state, &bad);
   if (state == PS_PLIST_BAD) say("%s: %s is not a readable property list: the defaults apply", why, gPlist);
   else if (bad) say("%s: %d setting(s) of %s invalid: their defaults apply", why, bad, gPlist);
   int absent = 0, failed = 0;
@@ -438,7 +447,10 @@ static int apply(const char *why)
     const int want = ps_sysctl_value(&s, k);
     int cur = -1;
     int err = sysctl_get(ps_sysctl_names[k], &cur);
-    if (err == 0 && cur == want) continue;
+    if (err == 0 && !ps_policy_write(&s, k, cur, gOwned >> k & 1u)) {
+      s.v[k] = ps_policy_value(k, cur);   // the choice, or without one what is in force
+      continue;
+    }
     if (err == 0) err = sysctl_set(ps_sysctl_names[k], want);
     if (err == ENOENT) {
       ++absent;
@@ -456,6 +468,8 @@ static int apply(const char *why)
         absent == PS_NPOLICY ? "PianoPolicy choices" : "choice sysctl", gRetryMs / 1000);
   backlight_apply(why, &s);
   charge_apply(why, &s);
+  if (!absent && !failed && !gBacklightPending) gOwned = 0;   // every default is back where a choice went away
+  gOwned |= s.given;
   gSettings = s;
   gHaveSettings = 1;
   gKernelOk = !absent && !failed;
@@ -728,11 +742,7 @@ static void handle(xpc_connection_t peer, xpc_object_t msg, uid_t euid)
     if (st != PS_REQ_OK) say("request from uid %u refused: %s", (unsigned)euid, ps_status_text(st));
   }
   if (st == PS_REQ_OK && r.op == PS_OP_SET) {
-    enum ps_plist_state state;
-    int bad;
-    struct ps_settings s = load_settings(&state, &bad);   // the file's other values stay as they are
-    s.v[r.key] = r.value;
-    const int err = ps_plist_write(gPlist, &s);
+    const int err = ps_plist_set(gPlist, r.key, r.value);   // the file's other values stay as they are
     if (err) {
       xpc_dictionary_set_bool(reply, "ok", false);
       xpc_dictionary_set_string(reply, "error", strerror(-err));
@@ -843,15 +853,21 @@ static int cmd_check(void)
     const int err = sysctl_get(ps_sysctl_names[k], &cur);
     const int want = ps_sysctl_value(&s, k);
     if (err) printf("sysctl.%s=absent (errno %d) wants %d\n", ps_sysctl_names[k], err, want), ++absent;
-    else printf("sysctl.%s=%d wants %d%s\n", ps_sysctl_names[k], cur, want, cur == want ? "" : " MISMATCH"), mismatch += cur != want;
+    else {
+      const int wrong = ps_policy_write(&s, k, cur, 0);
+      printf("sysctl.%s=%d wants %d%s\n", ps_sysctl_names[k], cur, want, wrong ? " MISMATCH" : cur != want ? " (no choice in the plist: left)" : "");
+      mismatch += wrong;
+    }
   }
   {
     // PianoBacklight's automatic mode: a mismatch only where the driver has automatic mode (without it "off" cannot apply: UNAVAILABLE)
     const int requested = backlight_requested();
     const int want = s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON;
-    const enum ps_backlight_action a = ps_backlight_decide(s.v[PS_AUTO_BRIGHTNESS], requested);
+    const enum ps_backlight_action a =
+        ps_given(&s, PS_AUTO_BRIGHTNESS) ? ps_backlight_decide(s.v[PS_AUTO_BRIGHTNESS], requested) : PS_BL_NONE;
     if (requested < 0) printf("backlight.%s=absent wants %d%s\n", PS_BACKLIGHT_REQUESTED, want, a == PS_BL_UNAVAILABLE ? " UNAVAILABLE" : "");
-    else printf("backlight.%s=%d wants %d%s\n", PS_BACKLIGHT_REQUESTED, requested, want, a == PS_BL_WRITE ? " MISMATCH" : "");
+    else printf("backlight.%s=%d wants %d%s\n", PS_BACKLIGHT_REQUESTED, requested, want,
+                a == PS_BL_WRITE ? " MISMATCH" : requested != want ? " (no choice in the plist: left)" : "");
     mismatch += a == PS_BL_WRITE;
   }
   {
@@ -922,18 +938,14 @@ static int cmd_set(const char *key, const char *value)
     fprintf(stderr, "%s\n", ps_status_text(st));
     return 64;
   }
-  enum ps_plist_state state;
-  int bad;
-  struct ps_settings s = load_settings(&state, &bad);
-  s.v[r.key] = r.value;
-  const int err = ps_plist_write(gPlist, &s);
+  const int err = ps_plist_set(gPlist, r.key, r.value);
   if (err) {
     fprintf(stderr, "the plist could not be written: %s\n", strerror(-err));
     return 74;
   }
   apply("--set");
   notify_post(PS_NOTIFY_CHANGED);   // the daemon watches the new plist and applies it (idempotent)
-  print_settings(&s);
+  print_settings(&gSettings);
   return gKernelOk ? 0 : 1;
 }
 

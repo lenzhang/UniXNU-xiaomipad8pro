@@ -326,8 +326,8 @@ grep -qxF 'AutomaticBrightness=off' "$out/set6" || fail 'set: the reply does not
 [ "$(cat "$BL")" = 0 ] && [ "$(blcalls)" = 1 ] && grep -qxF 'piano-backlight-auto=0' "$BLC" || fail 'off: piano-backlight-auto=0 not written once'
 [ "$(/usr/libexec/PlistBuddy -c 'Print :AutomaticBrightness' "$PL")" = off ] || fail 'off: the plist value'
 logged 'set: AutomaticBrightness = off: piano-backlight-auto-requested 1 -> 0' || fail 'no change line for off'
-for k in LidCloseOnBattery LidCloseOnPower PowerKeyShortPress; do /usr/libexec/PlistBuddy -c "Print :$k" "$PL" > /dev/null || fail "the plist lost $k"; done
-echo '  ok    set off: the plist (all four keys), piano-backlight-auto=0 once, logged old -> new'
+[ "$(plutil -convert json -o - "$PL")" = '{"AutomaticBrightness":"off"}' ] || fail "the plist holds more than the one choice made: $(plutil -p "$PL")"
+echo '  ok    set off: the plist (that key alone), piano-backlight-auto=0 once, logged old -> new'
 client set LidCloseOnPower sleep > /dev/null || fail 'set'
 sleep 0.5
 [ "$(blcalls)" = 1 ] || fail 'another setting rewrote piano-backlight-auto although the driver already agreed'

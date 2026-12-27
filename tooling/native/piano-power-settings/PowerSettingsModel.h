@@ -33,6 +33,7 @@ enum ps_charge_value { PS_CHG_ON = 0, PS_CHG_OFF = 1 };   // the two values of P
 
 struct ps_settings {
   int v[PS_NKEYS];   // PS_SLEEP or PS_DISPLAY_OFF; PS_AUTO_ON or PS_AUTO_OFF; PS_CHG_ON or PS_CHG_OFF
+  unsigned given;    // one bit a key: the plist holds a valid choice for it (clear: V is the default)
 };
 
 static const char *const ps_key_names[PS_NKEYS] = {"LidCloseOnBattery", "LidCloseOnPower", "PowerKeyShortPress", "AutomaticBrightness",
@@ -55,7 +56,7 @@ static const char *const ps_sysctl_names[PS_NPOLICY] = {"machdep.piano_policy_li
 static inline struct ps_settings ps_defaults(void)
 {
   // ChargeLimit defaults off: a missing key (every install before it existed) charges to 100 %, exactly the behaviour before.
-  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}};
+  struct ps_settings s = {{PS_SLEEP, PS_DISPLAY_OFF, PS_DISPLAY_OFF, PS_AUTO_ON, PS_CHG_OFF}, 0};
   return s;
 }
 
@@ -94,6 +95,23 @@ static inline const char *ps_value_name(int key, int value)
 static inline int ps_sysctl_value(const struct ps_settings *s, int key)
 {
   return key == PS_POWER_KEY ? s->v[key] == PS_DISPLAY_OFF : s->v[key] == PS_SLEEP;
+}
+
+static inline int ps_given(const struct ps_settings *s, int key) { return (s->given >> key & 1u) != 0; }
+
+// Whether the sysctl of policy KEY, which holds CURRENT, is to be written. A choice in the plist always applies. Without one the two
+// cover sysctls stay as they are: their kernel defaults are ours, so another valid value there is somebody's (a boot argument
+// piano-policy-lid-sleep-*, or sysctl). OWNED: this run applied a choice from the plist that is gone now, so the default goes back. The
+// power key's kernel default (sleep) is not ours, so its default is always written.
+static inline int ps_policy_write(const struct ps_settings *s, int key, int current, int owned)
+{
+  if (current == ps_sysctl_value(s, key)) return 0;
+  return ps_given(s, key) || owned || key == PS_POWER_KEY || (current != 0 && current != 1);
+}
+// The value of policy KEY that a sysctl holding CURRENT stands for.
+static inline int ps_policy_value(int key, int current)
+{
+  return (key == PS_POWER_KEY ? current != 0 : current == 0) ? PS_DISPLAY_OFF : PS_SLEEP;
 }
 
 // AutomaticBrightness against PianoBacklight's published piano-backlight-auto-requested (REQUESTED 1/0; -1: no PianoBacklight, or one

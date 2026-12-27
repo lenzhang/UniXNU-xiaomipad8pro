@@ -88,9 +88,18 @@ int main(void)
   // the sysctls: battery and power say "sleeps" with 1, the key says "display off" with 1; the defaults 1, 0, 1
   CHECK(ps_sysctl_value(&d, PS_LID_BATTERY) == 1 && ps_sysctl_value(&d, PS_LID_POWER) == 0 && ps_sysctl_value(&d, PS_POWER_KEY) == 1);
   for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
-    struct ps_settings s = {{a, b, c}};
+    struct ps_settings s = {{a, b, c}, 0};
     CHECK(ps_sysctl_value(&s, PS_LID_BATTERY) == (a == PS_SLEEP) && ps_sysctl_value(&s, PS_LID_POWER) == (b == PS_SLEEP) &&
           ps_sysctl_value(&s, PS_POWER_KEY) == (c == PS_DISPLAY_OFF));
+  }
+  // a write only where the kernel differs, and without a choice only the power key's default, over a value that is no choice, or where this
+  // run's own choice went away
+  for (int key = 0; key < PS_NPOLICY; ++key) for (int given = 0; given < 2; ++given) for (int owned = 0; owned < 2; ++owned) {
+    struct ps_settings s = ps_defaults();
+    s.given = given ? 1u << key : 0;
+    const int want = ps_sysctl_value(&s, key);
+    CHECK(!ps_policy_write(&s, key, want, owned) && ps_policy_write(&s, key, 9, owned) && ps_policy_value(key, want) == s.v[key]);
+    CHECK(ps_policy_write(&s, key, !want, owned) == (given || owned || key == PS_POWER_KEY) && ps_policy_value(key, !want) == !s.v[key]);
   }
   CHECK(!strcmp(ps_sysctl_names[PS_LID_BATTERY], "machdep.piano_policy_lid_sleep_batt") &&
         !strcmp(ps_sysctl_names[PS_LID_POWER], "machdep.piano_policy_lid_sleep_ac") &&
@@ -194,8 +203,8 @@ int main(void)
   CHECK(st == PS_PLIST_OK && bad == 2 && s.v[PS_AUTO_BRIGHTNESS] == PS_AUTO_ON && s.v[PS_POWER_KEY] == d.v[PS_POWER_KEY]);
   CFRelease(dict);
   {
-    struct ps_settings w4 = {{PS_SLEEP, PS_SLEEP, PS_SLEEP, PS_AUTO_OFF, PS_CHG_ON}};
-    CHECK(ps_plist_write(path, &w4) == 0);
+    CHECK(ps_plist_set(path, PS_POWER_KEY, PS_SLEEP) == 0 && ps_plist_set(path, PS_AUTO_BRIGHTNESS, PS_AUTO_OFF) == 0 &&
+          ps_plist_set(path, PS_CHARGE_LIMIT, PS_CHG_ON) == 0);
     dict = ps_plist_read(path, &st);
     s = ps_plist_settings(dict, &bad);
     CFStringRef k4 = ps_cf("AutomaticBrightness");
@@ -236,14 +245,14 @@ int main(void)
   CFRelease(dict);
   // write: atomic, kept key, mode 0644, no leftover
   write_file(path, "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>Other</key><integer>7</integer></dict></plist>");
-  struct ps_settings w = {{PS_DISPLAY_OFF, PS_SLEEP, PS_SLEEP, PS_AUTO_ON, PS_CHG_OFF}};
-  CHECK(ps_plist_write(path, &w) == 0);
+  CHECK(ps_plist_set(path, PS_LID_BATTERY, PS_DISPLAY_OFF) == 0);
   CHECK(entries(dir) == 1);
   struct stat sb;
   CHECK(!stat(path, &sb) && (sb.st_mode & 07777) == 0644);
   dict = ps_plist_read(path, &st);
   s = ps_plist_settings(dict, &bad);
-  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[0] == PS_DISPLAY_OFF && s.v[1] == PS_SLEEP && s.v[2] == PS_SLEEP && s.v[4] == PS_CHG_OFF);
+  CHECK(st == PS_PLIST_OK && bad == 0 && s.v[0] == PS_DISPLAY_OFF && s.given == 1u << PS_LID_BATTERY);   // the one choice, no other key
+  CHECK(CFDictionaryGetCount(dict) == 2);
   CFStringRef other = ps_cf("Other");
   CFNumberRef n = CFDictionaryGetValue(dict, other);
   int seven = 0;
@@ -253,7 +262,7 @@ int main(void)
   // write into a directory that is not there: the error comes back, nothing is left
   char nowhere[300];
   snprintf(nowhere, sizeof nowhere, "%s/missing/x.plist", dir);
-  CHECK(ps_plist_write(nowhere, &w) < 0);
+  CHECK(ps_plist_set(nowhere, PS_LID_BATTERY, PS_SLEEP) < 0);
   CHECK(entries(dir) == 1);
   unlink(path);
   rmdir(dir);

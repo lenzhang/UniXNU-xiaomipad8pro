@@ -62,22 +62,25 @@ static inline struct ps_settings ps_plist_settings(CFDictionaryRef dict, int *ba
     if (CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString((CFStringRef)v, text, sizeof text, kCFStringEncodingUTF8))
       value = ps_value_parse_for(k, text);
     if (value < 0) ++*bad;
-    else s.v[k] = value;
+    else {
+      s.v[k] = value;
+      s.given |= 1u << k;
+    }
   }
   return s;
 }
 
-// Writes SETTINGS into the plist at PATH, other keys kept; 0 or -errno. As root the file is root:wheel 0644.
-static inline int ps_plist_write(const char *path, const struct ps_settings *settings)
+// Writes the one choice KEY = VALUE into the plist at PATH; 0 or -errno. Every other key stays as it is: a choice nobody made stays
+// absent (a later default reaches it), and a value this version does not know (written by a newer one) survives. As root the file is
+// root:wheel 0644.
+static inline int ps_plist_set(const char *path, int key, int value)
 {
   enum ps_plist_state state;
   CFMutableDictionaryRef dict = ps_plist_read(path, &state);
-  for (int k = 0; k < PS_NKEYS; ++k) {
-    CFStringRef key = ps_cf(ps_key_names[k]), val = ps_cf(ps_value_name(k, settings->v[k]));
-    CFDictionarySetValue(dict, key, val);
-    CFRelease(key);
-    CFRelease(val);
-  }
+  CFStringRef name = ps_cf(ps_key_names[key]), val = ps_cf(ps_value_name(key, value));
+  CFDictionarySetValue(dict, name, val);
+  CFRelease(name);
+  CFRelease(val);
   CFDataRef xml = CFPropertyListCreateData(kCFAllocatorDefault, dict, kCFPropertyListXMLFormat_v1_0, 0, NULL);
   CFRelease(dict);
   if (!xml) return -EINVAL;
