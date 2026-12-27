@@ -21,7 +21,7 @@
 // The ABI, as the source read it off 21H461's AudioServerDriverTransports_IOA2 (ASDT::IOA2UserClient) and CoreAudio (HALS_IOA2UCDevice):
 //   registry   the description, as dictionary keys with spaces ("device UID", "output streams"/"input streams", ...); sample rates
 //              are Fixed64 (32.32) SInt64 numbers
-//   open       IOServiceOpen type 0 (HAL hosts and root only: AudioClientGate.h); IOConnectSetNotificationPort type 0
+//   open       IOServiceOpen type 0 (HAL hosts only: AudioClientGate.h); IOConnectSetNotificationPort type 0
 //              (IOAudio2Notification)
 //   memory     type 0: the IOAudio2EngineStatus (>= 0x28 bytes: +0 zero sample time, +8 its host time, +0x10 seed; read twice until
 //              equal; +0x20 the HAL's write end). type 0x10000000 + stream ID: the stream's ring buffer
@@ -530,7 +530,7 @@ void PianoAudioDevice::stop(IOService *provider) {
     super::stop(provider);
 }
 
-// The open gate (AudioClientGate.h): a HAL host (driver-host entitlement and platform code) or root, refused before a user client
+// The open gate (AudioClientGate.h): a HAL host (driver-host entitlement and platform code), refused before a user client
 // exists; otherwise the user client is made as before (IOUserClientClass). Judged outside the device lock.
 IOReturn PianoAudioDevice::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
                                          IOUserClient **handler) {
@@ -539,7 +539,7 @@ IOReturn PianoAudioDevice::newUserClient(task_t owningTask, void *securityID, UI
     const pianoaudio::DeviceOpener opener = pianoaudio::deviceOpener(owningTask);
     if (!opener.allowed()) {
         if (__atomic_add_fetch(&refused, 1u, __ATOMIC_RELAXED) <= 8)
-            IOLog("PianoAudio: %s open refused (not a HAL host, not root): pid %d entitlement %d platform %d\n", uid, proc_selfpid(),
+            IOLog("PianoAudio: %s open refused (not a HAL host): pid %d entitlement %d platform %d\n", uid, proc_selfpid(),
                   opener.entitled, opener.platform);
         return kIOReturnNotPrivileged;
     }

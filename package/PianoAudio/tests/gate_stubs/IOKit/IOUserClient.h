@@ -3,8 +3,8 @@
 // Host stand-in for the parts of IOKit/IOUserClient.h that AudioClientGate.h uses (tests/client_gate_host.cpp). A task is a
 // MockTask: its signature's driver-host entitlement, whether it is platform code, its effective UID and whether that UID is on
 // console. copyClientEntitlement answers as XNU does (the value retained, or null; the booleans are the kOSBoolean singletons);
-// clientHasPrivilege (kIOClientPrivilegeConsoleUser comes from AudioClientGate.h, as in the kext
-// headers) answers "root" by UID 0 and "console" by the console flag (root is never listed in IOConsoleUsers).
+// clientHasPrivilege (kIOClientPrivilegeConsoleUser comes from PianoCallerPrivilege.h, as in the
+// kext headers) answers "root" by UID 0 and "console" by the console flag (root is never listed in IOConsoleUsers).
 #ifndef PIANO_AUDIO_TEST_IOUSERCLIENT_H
 #define PIANO_AUDIO_TEST_IOUSERCLIENT_H
 #include <stdint.h>

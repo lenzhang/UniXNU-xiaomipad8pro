@@ -7,6 +7,11 @@ uses its existing start/stop and control selectors, and copies the mono S16
 authorization, or change TCC policy. This measures the driver delivery path;
 an authorized application recording remains a separate acceptance.
 
+Since the Mic opens only to the HAL's hosts (`package/PianoAudio/AudioClientGate.h`), `--capture` and `--control` are
+refused with `kIOReturnNotPrivileged` on a current image, for root too. Record through coreaudiod instead
+(`piano-hal-rec.c`, `piano-mic-tap`); the level and mute stay settable by root or the console user through the Mic
+device's registry properties. `--selftest` and the saved-file checkers are unaffected.
+
 Build with the command in the source header, then ad-hoc sign the executable
 for the target. `--selftest` touches no device and needs no privileges.
 Run `--control 100 0` for input unity/unmuted, `--control 50 0` for the declared

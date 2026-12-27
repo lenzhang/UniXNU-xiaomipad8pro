@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // AudioClientGate.h on the host, against stand-ins for IOUserClient and task_get_platform_binary (tests/gate_stubs/):
 //   open      who may open the Speaker/Mic user clients: the HAL hosts (driver-host entitlement, any value but false, and platform
-//             code) and root; an exhaustive matrix plus the named callers (coreaudiod, the driver service, piano-mic-diag as root,
+//             code), and nobody else; an exhaustive matrix plus the named callers (coreaudiod, the driver service, root programs,
 //             apps, ad-hoc programs naming the entitlement, daemons); every entitlement value released.
 //   controls  who may set a device's level or mute through setProperties: root and the console user; nobody else, whole requests;
 //             the hog owner and any other key from anyone, without even asking the caller's privilege (so reads, which never reach
@@ -64,22 +64,23 @@ static void openGate()
                     DeviceOpener o;
                     const bool got = opens({e, platform != 0, uid, console != 0}, &o);
                     const bool entitled = e == Entitlement::True || e == Entitlement::String;
-                    const bool want = (entitled && platform) || uid == Root;
+                    const bool want = entitled && platform;
                     char what[160];
                     snprintf(what, sizeof what, "open matrix: entitlement %d platform %d uid %u console %d: %s, expected %s",
                              int(e), platform, uid, console, got ? "opens" : "refused", want ? "opens" : "refused");
                     expect(got == want, what);
-                    snprintf(what, sizeof what, "open matrix: entitlement %d platform %d uid %u: reported %d %d %d",
-                             int(e), platform, uid, o.entitled, o.platform, o.root);
-                    expect(o.entitled == entitled && o.platform == (platform != 0) && o.root == (uid == Root), what);
+                    snprintf(what, sizeof what, "open matrix: entitlement %d platform %d uid %u: reported %d %d",
+                             int(e), platform, uid, o.entitled, o.platform);
+                    expect(o.entitled == entitled && o.platform == (platform != 0), what);
                 }
 
     // The callers that matter, by name.
     expect(opens({Entitlement::True, true, CoreAudioD, false}), "coreaudiod (HAL host, _coreaudiod, not root) opens");
     expect(opens({Entitlement::True, true, CoreAudioD, false}), "Core-Audio-Driver-Service (HAL host) opens");
     expect(opens({Entitlement::String, true, CoreAudioD, false}), "HAL host with a non-boolean value opens (as IOAudio2Family)");
-    expect(opens({Entitlement::Absent, false, Root, false}), "piano-mic-diag (root, ad hoc, no entitlement) opens");
-    expect(opens({Entitlement::Absent, true, Root, false}), "piano-mic-diag (root, trust-cached) opens");
+    expect(!opens({Entitlement::Absent, false, Root, false}), "a root program without the entitlement (piano-mic-diag) is refused");
+    expect(!opens({Entitlement::True, false, Root, false}), "an ad-hoc root program naming the entitlement is refused");
+    expect(!opens({Entitlement::Absent, true, Root, false}), "root platform code without the entitlement is refused");
     expect(!opens({Entitlement::Absent, false, User, true}), "a console user's app (no entitlement) is refused");
     expect(!opens({Entitlement::True, false, User, true}), "an ad-hoc program naming the entitlement (console user) is refused");
     expect(!opens({Entitlement::True, false, CoreAudioD, false}), "an ad-hoc program naming the entitlement (daemon) is refused");

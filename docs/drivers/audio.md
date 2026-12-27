@@ -605,7 +605,7 @@ the first daily image uses 176 and 6 dB (about 15 dB under Ubuntu's UCM level); 
 volume and mute can be set by root or the console user through the Speaker device's properties (`piano-audio-volume`,
 `piano-audio-mute`; IORegistryEntrySetCFProperties on the IOAudio2Device whose `device UID` is Speaker; the Mic's are
 `piano-audio-input-level` / `piano-audio-input-mute`). Anyone else is refused (`AudioClientGate.h`). Only HAL hosts
-(driver-host entitlement and platform code) and root may open either device's user client. Level 10's Mic logs
+(driver-host entitlement and platform code) may open either device's user client; root is refused too, as IOAudio2Family refuses it. Level 10's Mic logs
 `live: mic: the Mic device runs: the capture plan`, the DMIC path's register line (`mic: LPI gpio6-9 to dmic1/dmic2 (CFG 00000244
 00000044 00000244 00000044 ...); VA macro: TX0 CTL 00000024 CFG0 000000d0 VOL 00000028 ... DMIC CTL 00000005 00000005, gain 124
 (+40 dB)`), `live: mic: capture up`, and at the device's stop `live: mic: the Mic device stopped: down after N ms`.
