@@ -2,10 +2,18 @@
 // Offline only. Feed synthetic NT36532E packets through PianoTouch's real
 // decoder and tracker. No controller access, firmware or unit calibration.
 #include "../../../package/PianoTouch/TouchTrack.h"
+extern "C" {
+#include "uefi_picker_glue.h"
+#include "piano_gh_wdt.h"
+#include <Library/TimerLib.h>
+#include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/AbsolutePointer.h>
+}
 
 #include <cassert>
 #include <cstdio>
+#include <cstring>
+#include <initializer_list>
 
 using namespace pianotouch;
 
@@ -20,8 +28,9 @@ static Feed decode(Matrix &matrix, const Frame &frame)
     constexpr unsigned cols = 60, rows = 40;
     uint8_t p[kPacketHeaderBytes + 2 * cols * rows] = {};
     p[0] = 0xa5;
-    put16(p + 2, frame.ms);
-    put16(p + 28, frame.ms);
+    const uint16_t sequence = matrix.lastFrameNo + 1;
+    put16(p + 2, sequence);
+    put16(p + 28, sequence);
     p[48] = cols;
     p[49] = rows;
     p[56] = 3;
@@ -132,6 +141,10 @@ static Panel panel;
 
 static void protocol_test()
 {
+    auto corner = pressed(0, 0, 90);
+    assert(corner.CurrentX == UINT16_MAX && corner.CurrentY == 0);
+    corner = pressed(kPanelW - 1, kPanelH - 1, 90);
+    assert(corner.CurrentX == 0 && corner.CurrentY == UINT16_MAX);
     panel.start(kPanelBoe, 90);
     auto &p = panel.protocol;
     EFI_ABSOLUTE_POINTER_STATE s;
@@ -154,8 +167,155 @@ static void protocol_test()
     assert(p.GetState(&p, &s) == EFI_NOT_READY);
 }
 
+// Each CheckEvent advances at most one announced packet. A missing provider
+// leaves exactly the same matrix script unread. No synthetic EFI tap queue.
+static struct {
+    const Frame *next, *end;
+    unsigned ms, pings, checks, lookups, reports, errors, keys;
+    bool present, simultaneous_key;
+} run;
+
+static EFI_STATUS locate(EFI_GUID *guid, void *registration, void **out)
+{
+    static const EFI_GUID expected = EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
+    assert(!registration && !memcmp(guid, &expected, sizeof expected));
+    ++run.lookups;
+    if (!run.present)
+        return EFI_NOT_FOUND;
+    *out = &panel.protocol;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS check_event(EFI_EVENT event)
+{
+    assert(event == &panel && run.ms == 10 * run.checks);
+    ++run.checks;
+    if (run.next != run.end && run.next->ms <= run.ms)
+        panel.announce(*run.next++);
+    if (panel.pending == EFI_NOT_READY)
+        return EFI_NOT_READY;
+    if (panel.pending == EFI_SUCCESS)
+        ++run.reports;
+    else
+        ++run.errors;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS key(EFI_SIMPLE_TEXT_INPUT_PROTOCOL *, EFI_INPUT_KEY *out)
+{
+    if (!run.simultaneous_key)
+        return EFI_NOT_READY;
+    if (run.ms == 100)
+        *out = {SCAN_RIGHT, 0};
+    else if (run.ms == 130)
+        *out = {0, '\r'};
+    else
+        return EFI_NOT_READY;
+    ++run.keys;
+    return EFI_SUCCESS;
+}
+
+UINT64 GetPerformanceCounter() { return UINT64(run.ms) * 1000000; }
+UINT64 GetTimeInNanoSecond(UINT64 ticks) { return ticks; }
+
+int64_t PianoGhWdtHostSmc(uint64_t fn, uint64_t a, uint64_t b)
+{
+    assert(fn == GH_WDT_PING && !a && !b);
+    ++run.pings;
+    return 0;
+}
+
+static EFI_STATUS stall(UINTN us)
+{
+    assert(us == 10000 && run.ms < 500 && run.pings == run.ms / 10 + 1);
+    run.ms += 10;
+    return EFI_SUCCESS;
+}
+
+static EFI_SIMPLE_TEXT_INPUT_PROTOCOL input = {key};
+static EFI_SYSTEM_TABLE system_table = {&input};
+static EFI_BOOT_SERVICES services;
+EFI_SYSTEM_TABLE *gST = &system_table;
+EFI_BOOT_SERVICES *gBS = &services;
+
+static unsigned cases;
+enum class Input { touch, absent, key_on_lift };
+
+static void pick(std::initializer_list<Frame> frames, picker_action expected, unsigned at_ms,
+                 unsigned reports, unsigned deadline = 200, Input input_mode = Input::touch)
+{
+    run = {};
+    run.next = frames.begin();
+    run.end = frames.end();
+    run.present = input_mode != Input::absent;
+    run.simultaneous_key = input_mode == Input::key_on_lift;
+    // Scale the mock GOP down, preserving the native or quarter-turn aspect.
+    bool portrait = panel.rotation == 90 || panel.rotation == 270;
+    unsigned w = (portrait ? kPanelH : kPanelW) / 4;
+    unsigned h = (portrait ? kPanelW : kPanelH) / 4;
+    static uint32_t pixels[kPanelW / 4 * (kPanelH / 4)];
+    EFI_GRAPHICS_OUTPUT_MODE_INFORMATION info = {w, h, PixelBlueGreenRedReserved8BitPerColor, w};
+    EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE mode = {&info, uintptr_t(pixels), sizeof pixels};
+    EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {&mode};
+    picker_action action;
+    assert(uefi_picker_run(&gop, PICKER_ANDROID, PICKER_AVAIL_ALL, 0, deadline, &action) == EFI_SUCCESS);
+    assert(action == expected && run.ms == at_ms && run.pings == at_ms / 10);
+    assert(run.reports == reports && run.keys == (run.simultaneous_key ? 2u : 0u));
+    assert(panel.pending == EFI_NOT_READY);
+    if (run.present)
+        assert(run.next == run.end && run.checks && run.lookups > 1);
+    else
+        assert(run.next == frames.begin() && !run.checks && run.lookups == 1);
+    run.next = run.end = nullptr;
+    ++cases;
+}
+
+static void menu_tests()
+{
+    services.RaiseTPL = mock_raise_tpl;
+    services.RestoreTPL = mock_restore_tpl;
+    services.LocateProtocol = locate;
+    services.CheckEvent = check_event;
+    services.Stall = stall;
+
+    const std::initializer_list<Frame> tap = {{20, 5, 18}, {100}};
+    panel.start(kPanelBoe, 0);
+    pick(tap, PICKER_BOOT_ANDROID, 200, 0, 200, Input::absent);
+    panel.start(kPanelBoe, 0);
+    pick(tap, PICKER_BOOT_MACOS, 100, 2);
+    // Independent electrode locations for the first card in each orientation.
+    panel.start(kPanelBoe, 90);
+    pick({{20, 29, 35}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    panel.start(kPanelBoe, 180);
+    pick({{20, 54, 21}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    panel.start(kPanelBoe, 270);
+    pick({{20, 30, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    panel.start(kPanelCsot, 90);
+    pick({{20, 29, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+    panel.start(kPanelBoe, 90, 1);
+    pick({{20, 29, 4}, {100}}, PICKER_BOOT_MACOS, 100, 2);
+
+    panel.start(kPanelBoe, 0);
+    pick({{20, 5, 18}, {40, 8, 18}, {60, 11, 18}, {80, 8, 18}, {100, 5, 18}, {150}},
+         PICKER_BOOT_ANDROID, 200, 6); // drag out and return before lift
+    panel.start(kPanelBoe, 0);
+    pick({{20, 5, 18}}, PICKER_BOOT_ANDROID, 200, 1); // silence is not a lift
+    panel.start(kPanelBoe, 0);
+    pick(tap, PICKER_BOOT_ANDROID, 100, 2, 100); // deadline beats lift
+    panel.start(kPanelBoe, 0);
+    pick(tap, PICKER_BOOT_UBUNTU, 130, 2, 100, Input::key_on_lift); // key beats both
+    panel.start(kPanelBoe, 0);
+    pick({{20, 5, 18}, {100, 5, 18, true}}, PICKER_BOOT_ANDROID, 200, 1);
+    assert(run.errors == 1 && panel.matrix.pointCount == 2);
+    panel.start(kPanelBoe, 0);
+    pick({{20, 5, 18}, {100, -1, -1, false, true}}, PICKER_BOOT_ANDROID, 200, 1);
+    assert(run.errors == 1 && panel.matrix.badChecksum == 1);
+}
+
 int main()
 {
     protocol_test();
     puts("PASS: synthetic Piano matrix to normalized EFI down, motion and lift");
+    menu_tests();
+    printf("PASS: %u matrix-to-picker cases with mock EFI and watchdog\n", cases);
 }
