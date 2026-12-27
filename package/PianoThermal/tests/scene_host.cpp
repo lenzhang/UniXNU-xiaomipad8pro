@@ -138,12 +138,16 @@ void refusal()
   // A 4320 request with two settled 4089.6 samples leads to one mailbox
   // reassertion. A denial must hold when callbacks resume in *this* pass.
   w.strict = true;
-  gT->readback_[1].accepted(top, w.now - 3 * kSec);
+  gT->cpuApply(1, top, w.now - 3 * kSec, top);
+  EXPECT(w.fcNext[1], top);
+  w.run(w.now + 10 * kMs);
+  w.level[1] = 13;
+  w.firmware();
   auto &ch = gT->channel_;
   auto ring = ch.io.ring;
   ch.io.ring = [](void *) {
     const auto msg = scmi::decodeHeader(w.shm()[scmi::kHeader / 4]).message;
-    if (msg == scmi::kLevelGet) w.reply(0, {13});
+    if (msg == scmi::kLevelGet) w.reply(0, {w.level[1]});
     else {
       EXPECT(msg, scmi::kLevelSet);
       EXPECT(w.shm()[scmi::kPayload / 4 + 1], 15);
@@ -164,6 +168,7 @@ void refusal()
   const auto &policy = gT->sched_.domains[1].policy;
   EXPECT(policy.enabled, true);
   EXPECT(g.khz(policy.ceiling), 4089600);
+  EXPECT(gPd[1].ceilKhz, 4089600);
   gT->cpuPauseScheduler(w.now);
   gT->cpuConfigureDomain(1, p);
   EXPECT(g.khz(g.ceiling(p.power)), 4089600);
@@ -193,7 +198,7 @@ void missedDeadline()
   const uint64_t start = w.now;
   const auto lowerings = gFcLowered;
   const auto lost = ch.unanswered;
-  w.level[1] = 13;
+  EXPECT(w.level[1], 13);
   w.lateNs = kSec;
   gT->cpuApply(1, 0, start, 0);
   EXPECT(ch.lastError == scmi::kErrTimeout, true);
