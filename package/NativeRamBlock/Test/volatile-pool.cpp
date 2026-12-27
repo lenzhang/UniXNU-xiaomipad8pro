@@ -438,21 +438,22 @@ static void partU(const Seed &seed) {
 
 int main() {
   Seed seed;
-  // Representative managed sizes for the four SKUs, with firmware holes already excluded.
-  for (uint32_t managedMiB : {6160u, 10256u, 15462u, 23654u}) {
+  // The whole disk where that much may be wired, else what may be; nothing taken before the first write either way.
+  const uint64_t disk = kPages + VolatileDisk::entries(kLogical);
+  for (uint32_t wireMiB : {4096u, 8192u, 12000u, 16384u}) {
     VolatilePool pool;
-    pool.configureBudget(uint64_t(managedMiB) << 20, 0, 0);
-    CHECK(pool.budgetPages == uint64_t(std::min(managedMiB / 4, 2048u)) * 256);
+    pool.configureBudget(disk, uint64_t(wireMiB) << 20, 0);
+    CHECK(pool.budgetPages == std::min<uint64_t>(disk, wireMiB * 256ull));
     CHECK(!pool.prefillPages && !pool.wantsRefill());
   }
   VolatilePool bounded;
-  bounded.configureBudget(128u << 20, 63, 65537);
-  CHECK(bounded.budgetPages == 256u * 256 && !bounded.wantsRefill());
-  bounded.configureBudget(16ull << 30, 128, 512);
+  bounded.configureBudget(disk, 128u << 20, 65537);
+  CHECK(bounded.budgetPages == 128u * 256 && !bounded.wantsRefill());
+  bounded.configureBudget(disk, 128u << 20, 512);
   CHECK(bounded.budgetPages == 128u * 256 && bounded.prefillPages == bounded.budgetPages && bounded.wantsRefill());
   {
     Fixture f(seed);
-    f.p.configureBudget(16ull << 30, 128, 0);
+    f.p.configureBudget(disk, 128u << 20, 0);
     f.p.chunkCapacity = VolatilePool::capacityFor(f.p.budgetPages);
     f.p.chunks = static_cast<VolatileChunk *>(calloc(f.p.chunkCapacity, sizeof(VolatileChunk)));
     f.rs.r[0].room = 32768;

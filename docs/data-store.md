@@ -389,9 +389,11 @@ Now:
 
 | Boot argument | Default | Meaning |
 |---|---|---|
-| `data-volatile-mib=N` | a quarter of XNU's `max_mem`, within 256 MiB to 2 GiB | the budget (64 to 65536) |
 | `data-volatile-reserve-mib=N` | 0 | optional boot prefill, capped by the budget |
 | `data-volatile-unmap=0` | 1 | do not advertise unmap |
+
+The budget is what the disk can use (every page and its directory leaves), up to `vm_global_user_wire_limit`, the most XNU lets be
+wired while the rest of memory stays pageable. Nothing is taken before the first write.
 
 **The budget and the sessions.** All of Data's written pages are wired RAM. A smaller budget does not make Data need less: it
 turns the excess into failed writes, and a failed metadata write corrupts the container (above). The two sessions of 2026-11-12:
@@ -411,7 +413,7 @@ first, but not returned to the system.
 Lines (8 GiB; with the 13 GiB window the budget is about 3.3 GiB and the reservation 2048 MiB):
 
 ```
-NativeRamBlock: volatile: budget 2048 MiB (data-volatile-mib), 1365 MiB reserved at start (data-volatile-reserve-mib), chunks of 2 MiB down to a page; a write past the budget (no space) or after 10000 ms without pages (no memory) fails as an I/O error; unmap on
+NativeRamBlock: volatile: budget B MiB (the disk, up to XNU's wire limit), 0 MiB reserved at start (data-volatile-reserve-mib), chunks of 2 MiB down to a page; a write past the budget (no space) or after 10000 ms without pages (no memory) fails as an I/O error; unmap on
 NativeRamBlock: volatile: 1365 MiB reserved at start in T ms (C chunks, F of them fallbacks, A failed allocations): writes under it never wait for memory
 NativeRamBlock: volatile: N pages, M MiB resident (H MiB held in chunks, peak P MiB, budget B MiB); U pages unmapped; writes refused: X no space, Y no memory; W waits, F chunk failures; R MiB ready (reserve S MiB), K fallback chunks, E rounds with nothing to be had
 ```
@@ -671,7 +673,7 @@ Log in and use the desktop as in the hung runs (let Spotlight import). Expected 
 - No hard reset over at least 10 minutes. The kernel's periodic lines (PianoDwc3, PianoTouch) keep coming.
 
 If the budget is reached, the line shows `writes refused: X no space` and APFS reports write errors. That is the designed limit,
-not a hang. To see the limit on purpose, add `data-volatile-mib=512` to `PIANO_EXTRA_ARGS` for a second image.
+not a hang. To see the limit on purpose, lower XNU's wire limit (`vm.global_user_wire_limit`), which bounds the budget.
 
 Since the boot reservation (2026-11-12), also expected:
 - `NativeRamBlock: volatile: N MiB reserved at start in T ms` (1365 with 8 GiB, 2048 with the 13 GiB window) within a second or

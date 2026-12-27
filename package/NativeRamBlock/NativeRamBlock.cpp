@@ -13,7 +13,7 @@
 #include <libkern/crypto/sha2.h>
 #include <mach/machine.h>
 #include <machine/machine_routines.h>
-#include <mach/vm_param.h>   // max_mem: managed memory for the volatile Data budget
+#include <mach/vm_param.h>   // max_mem
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -42,6 +42,7 @@
 #include <PianoRam.h>
 
 extern "C" {
+extern uint64_t vm_global_user_wire_limit;   // osfmk/vm/vm_kern.c kmem_set_user_wire_limits
 int native_ram_block_volume_device(const char *, dev_t *, char *, size_t);
 volatile uint32_t native_ram_block_ready = 0;
 volatile uint64_t native_ram_block_bytes = 0;
@@ -183,16 +184,12 @@ class NativeRamBlock : public IOBlockStorageDevice {
   bool reserveShown = false;
   static constexpr uint32_t kAdmitMs = 10000;      // the longest a write waits for pages before it is refused (an I/O error)
 
-  // Only the boot arguments need parsing here. The host suite exercises the pool policy.
+  // Only the boot argument needs parsing here. The host suite exercises the pool policy.
   void configureVolatilePool() {
-    uint32_t budgetMiB = 0;
     uint32_t prefillMiB = 0;
-    if (!PE_parse_boot_argn("data-volatile-mib", &budgetMiB, sizeof budgetMiB))
-      budgetMiB = 0;
     if (!PE_parse_boot_argn("data-volatile-reserve-mib", &prefillMiB, sizeof prefillMiB))
       prefillMiB = 0;
-    // max_mem includes the adopted pages and excludes the firmware holes.
-    pool.configureBudget(max_mem, budgetMiB, prefillMiB);
+    pool.configureBudget(vol.bytes / 4096 + VolatileDisk::entries(vol.bytes), vm_global_user_wire_limit, prefillMiB);
     pool.chunkCapacity = VolatilePool::capacityFor(pool.budgetPages);
   }
 
@@ -640,7 +637,7 @@ public:
             features->release();
           }
         }
-        IOLog("NativeRamBlock: volatile: budget %llu MiB (data-volatile-mib), %llu MiB reserved at start (data-volatile-reserve-mib), "
+        IOLog("NativeRamBlock: volatile: budget %llu MiB (the disk, up to XNU's wire limit), %llu MiB reserved at start (data-volatile-reserve-mib), "
               "chunks of 2 MiB down to a page; a write past the budget (no space) or after %u ms without pages (no memory) fails as an "
               "I/O error; unmap %s\n",
               pool.budgetPages / 256, pool.prefillPages / 256, kAdmitMs, unmapOn ? "on" : "off (data-volatile-unmap=0)");

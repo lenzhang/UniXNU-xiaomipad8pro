@@ -66,13 +66,12 @@ struct VolatilePool {
   uint64_t exhaustedRounds = 0;      // rounds in which every size of every kind failed
   uint64_t recordGrowths = 0;
 
-  void configureBudget(uint64_t managedBytes, uint32_t budgetMiB, uint32_t prefillMiB) {
+  // The pool's pages are wired. The budget is what the disk can use (every page of it and its directory leaves), up to the most
+  // XNU lets be wired while the rest of memory stays pageable (vm_global_user_wire_limit). The prefill is for diagnostics.
+  void configureBudget(uint64_t diskPages, uint64_t wireLimitBytes, uint32_t prefillMiB) {
     constexpr uint64_t pagesPerMiB = (1u << 20) / 4096;
-    constexpr uint64_t minPages = 256 * pagesPerMiB, maxPages = 2048 * pagesPerMiB;
-    const uint64_t quarter = managedBytes / 4 / 4096;
-    // Keep the default bounded by the kernel's private data VA range. Explicit overrides are for diagnostics.
-    budgetPages = quarter < minPages ? minPages : quarter > maxPages ? maxPages : quarter;
-    if (budgetMiB >= 64 && budgetMiB <= 65536) budgetPages = budgetMiB * pagesPerMiB;
+    const uint64_t wireable = wireLimitBytes / 4096;
+    budgetPages = diskPages < wireable ? diskPages : wireable;
     prefillPages = prefillMiB <= 65536 ? prefillMiB * pagesPerMiB : 0;
     if (prefillPages > budgetPages) prefillPages = budgetPages;
     reservePages = 0;

@@ -67,7 +67,7 @@ what a builder, an installer and a user meet. The pages from [History](#history)
 | `piano-video-4k` | Retired with the 4K reservation (IMPL-WP4): the arena is per session |
 | `piano-gpu-mem-cap-mib`, `piano-gpu-user-vm` | Retired with the GPU cap and its fallback (IMPL-WP5) |
 | `vm_compression_limit` | Off every profile (IMPL-WP8): k27 0146 makes the pool the memory the kernel manages, also under `piano-vm-budget=0`, which fits the kernel map on the 8/12/16/24 GB units; given, the argument still pins it |
-| `data-volatile-mib`, `data-volatile-reserve-mib` | Kept: NativeRamBlock still reads them (a `max_mem` default, no prefill) |
+| `data-volatile-reserve-mib` | Kept: NativeRamBlock still reads it (no prefill by default); `data-volatile-mib` is gone, the budget is the disk up to XNU's wire limit |
 
 ## History
 

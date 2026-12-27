@@ -63,3 +63,10 @@ Changed: their requests are descriptors dispatched in batches by the block layer
 runs its request and a small write outlives its completion (PipelineDirect.h), so a stage is lent in units of 128 KiB, one small
 command. Memory a command may still own stays lent alone, not a whole lane set's. Gone: the 31 admission stages, the lane sets'
 stages, their three sizes and fallbacks (52.5 MiB).
+
+The volatile disk's budget (2026-12-27): adapted from the same repository, by yzddmr6, same licence:
+  d9b4897ea4decca2a1da4f12183deb075480272f (no 2 GiB cap once a failed contiguous allocation gives its pages back: patches/k27/0065
+  here too) and 55d9cce58cab441aa483c59af2f2514717d66b1f (the disk's own pages, up to vm_global_user_wire_limit)
+  drivers/common/ramblock/NativeRamBlock.cpp (volatileBudgetPages) -> VolatilePool.h (configureBudget), NativeRamBlock.cpp.
+  Removed with it: data-volatile-mib. Kept from here: nothing is reserved at start (theirs takes a sixth of memory), so
+  data-volatile-reserve-mib and data-volatile-unmap stay for diagnostics.

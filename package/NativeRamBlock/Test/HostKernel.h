@@ -130,6 +130,7 @@ inline bool PE_parse_boot_argn(const char *name, void *value, int size) {
 }
 inline bool PE_parse_boot_arg_str(const char *, char *, int) { return false; }
 inline uint64_t max_mem = 0, gDramBase = 0;
+extern "C" { inline uint64_t vm_global_user_wire_limit = 4ULL << 30; }
 inline uintptr_t ml_static_ptovirt(uint64_t) { return 0; }
 
 struct sysctl_req { void *newptr = nullptr; std::string out; };
