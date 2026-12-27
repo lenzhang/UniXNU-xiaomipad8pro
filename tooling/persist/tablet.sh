@@ -26,10 +26,12 @@
 #   discard-info NODE                     whether the disk of partition NODE takes discards and which blkdiscard there is
 #   discard NODE NAME START SIZE          WRITE: blkdiscard the whole partition NODE, only when NODE is the LUN 0 partition named NAME
 #                                         at START with SIZE (512-byte units, sysfs; blockdev too), never a whole disk
+#   guard-byte [VALUE]                    the boot guard's byte in the PMIC (SDAM 0x7100 offset 0x4A); with a decimal VALUE: WRITE it.
+#                                         A byte that is not the guard's (0x00, 0x5x) is never written
 #   zero NODE NAME START SIZE             WRITE: zeros over the whole partition NODE (dd from /dev/zero, conv=fsync), the same guard
 set -u
 export PATH=${PIANO_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
-P=${PIANO_PP_DIR:-/run/pp}   # (PIANO_PP_DIR, PIANO_DEV_DIR, PIANO_PATH and PIANO_HOST_IP only for a host-side test of this script)
+P=${PIANO_PP_DIR:-/run/pp}   # (PIANO_PP_DIR, PIANO_DEV_DIR, PIANO_SYS_DIR, PIANO_PATH and PIANO_HOST_IP only for a host-side test of this script)
 DEV=${PIANO_DEV_DIR:-/dev}   # discard and zero only
 mkdir -p "$P"
 host_ip() { [ -n "${PIANO_HOST_IP:-}" ] || . /etc/piano-network; echo "$PIANO_HOST_IP"; }
@@ -210,6 +212,20 @@ drop-caches)
 rereadpt)
 	blockdev --rereadpt "/dev/$1" 2>/dev/null && echo "reread=blockdev" || { partx -u "/dev/$1" && echo "reread=partx"; }
 	;;
+guard-byte)
+	f=
+	for d in "${PIANO_SYS_DIR:-/sys}"/bus/nvmem/devices/*; do
+		case "$(readlink -f "$d/of_node" 2>/dev/null)" in *sdam@7100) f=$d/nvmem ;; esac
+	done
+	[ -n "$f" ] && [ -f "$f" ] || die "no sdam@7100 nvmem device"
+	v=$(od -An -v -tu1 -j 74 -N 1 "$f" | tr -d ' ')
+	if [ $# -gt 0 ]; then
+		case "$v" in 0|8[0-9]|9[0-5]) ;; *) die "the byte at 0x4A is not the boot guard's ($v)" ;; esac
+		printf "\\$(printf '%03o' "$1")" | dd of="$f" bs=1 seek=74 count=1 conv=notrunc 2>/dev/null || die "write the guard byte"
+		v=$(od -An -v -tu1 -j 74 -N 1 "$f" | tr -d ' ')
+	fi
+	echo "guard=$v"
+	;;
 discard-info)
 	l=$(lun0)
 	q=/sys/block/$l/queue
@@ -239,6 +255,6 @@ zero)
 	tail -1 "$P/dd.err"; echo "zeroed=$1 bytes=$bytes"
 	;;
 *)
-	die "usage: tablet.sh map|hash|zero-sha|peek|send|fetch|file-sha|copy|copy-list|hash-list|send-list|restore-list|write|restore|job|job-status|drop-caches|rereadpt|discard-info|discard|zero"
+	die "usage: tablet.sh map|hash|zero-sha|peek|send|fetch|file-sha|copy|copy-list|hash-list|send-list|restore-list|write|restore|job|job-status|drop-caches|rereadpt|discard-info|discard|guard-byte|zero"
 	;;
 esac

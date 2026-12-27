@@ -900,7 +900,8 @@ class Session:
         return record
 
     def verify_stock_backups(self):
-        if getattr(self, 'stock_verified', False):
+        # pad1's Android files; a unit with a profile has its own full backup, which restore-android checks
+        if getattr(self, 'stock_verified', False) or not self.layout.legacy:
             return
         stock = {'boot.img': common.ANDROID_BOOT_A_SHA256, 'vendor_boot.img': common.ANDROID_VENDOR_BOOT_SHA256,
                  'init_boot.img': common.ANDROID_INIT_BOOT_SHA256}
@@ -2955,7 +2956,7 @@ def restore_android(s):
             s.t('write', 'blank.bin', node, 0, MiB, timeout=600)
             s.need(s.region_sha(node, 0, ERASED // B, name=f'check-{name}-head') == zero_sha(ERASED), f'{name} begins blank')
     s.save(android_restoring=None, gpt_state='old', boot_a_written=None, boot_a_writing=None, selector_write_sha256=None, boot_rollback=None,
-           esp_written=None, esp_sha256=None)
+           boot_trial=None, esp_written=None, esp_sha256=None)
     (OUT / 'installed.json').unlink(missing_ok=True)
     s.log('  ok    Android\'s boot images and partition table are back; Android sets itself up at the next start. Keep the bootloader '
           'unlocked: locking it with this backup\'s images can leave a tablet that does not start')
@@ -3496,6 +3497,43 @@ def write_esp(s, image_name):
     verify_esp_write(s, record, lun, esp)
 
 
+def adt_identity(adt):
+    """What Apple's side knows this tablet by, from an ESP's ADT: ECID, Wi-Fi address, serial number and MLB."""
+    spec = importlib.util.spec_from_file_location('adt_dump', D / 'tooling/adt/adt-dump.py')
+    dump = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dump)
+    (root, children), _ = dump.parse(adt)
+    found = {name: value for name, value in dict(root).items() if name in ('serial-number', 'mlb-serial-number')}
+    for props, _ in children:
+        named = dict(props)
+        if named.get('name', b'').rstrip(b'\0') == b'chosen':
+            found.update({name: named[name] for name in ('unique-chip-id', 'mac-address-wifi0') if name in named})
+    return found
+
+
+def esp_identity(path):
+    files = common.fat32_read(path)['files']
+    menu = common.toml_loads(files['EFI/UniXNU/unixnu.toml'].decode())
+    entry = next(e for e in menu['entry'] if e['id'] == menu['boot']['default'])
+    return adt_identity(files[f'EFI/UniXNU/{entry["path"]}.adt'])
+
+
+@step('identity-kept', 'host only: --esp carries the identity of the installed ESP')
+def identity_kept(s):
+    """An update and a reinstall that keeps the other systems keep the tablet's identity: a new ECID invalidates the Apple account,
+    the keychain and the Bluetooth keys of this tablet. Checked on the two images, before anything is written."""
+    record, (old_name, old_sha) = s.preflight_esp(s.a.esp), s.ledger_esp()
+    old = OUT / old_name if old_name and IMAGE_NAME.fullmatch(old_name) else None
+    if s.execute and not (old and old.is_file() and common.sha(old) == old_sha):
+        raise Stop('the image of the installed ESP (installed.json) is not in out/persistent: its identity cannot be compared')
+    if not old or not old.is_file():
+        return
+    before, after = esp_identity(old), esp_identity(OUT / record['image'])
+    changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+    s.need(not changed, f'{record["image"]} keeps the identity of the installed {old_name}' +
+           (f': {", ".join(changed)} would change (build it with this tablet\'s values)' if changed else ''))
+
+
 @step('esp-delta', 'maintenance, WRITE partition 37: only the MiB in which --esp differs from the installed ESP',
       writes='LUN 0: the unit layout\'s esp partition, the changed MiB only')
 def esp_delta(s):
@@ -3707,6 +3745,64 @@ def maint_exit(s):
         subprocess.run(['python3', str(MAINT_SHELL), 'sync; piano-maint fastboot', '20'], capture_output=True, text=True, timeout=60)
     if not s.wait(s.serial, True, 120):
         raise Stop('not back in ABL fastboot')
+
+
+TRIAL_ARMED = 0x58     # firmware/selector/bootguard_sdam.h: count 0, LAST_FAILED. The next boot is an ordinary first try
+
+
+def guard_byte(s, value=None):
+    """The boot guard's byte (SDAM 0x7100, offset 0x4A); VALUE is written first. UEFI counts a try in it, and PianoDwc3 clears it to 0
+    once the system has run piano-bootguard-clear-s."""
+    r = s.t('guard-byte', *([] if value is None else [value]))
+    return int(r['guard']) if r else None
+
+
+@step('trial-arm', 'maintenance, WRITE the boot guard\'s byte (SDAM), nothing when boot_a already holds --boot-image',
+      writes='SDAM 0x7100 offset 0x4A')
+def trial_arm(s):
+    """Before a new boot_a image is started from RAM (boot-trial): the guard's byte gets a value a started system clears and nothing
+    else does, so that trial-check reads from the tablet whether the system came up with these very bytes."""
+    image, entry, _ = signed_boot_image(s)
+    now = s.tablet_boot_a()
+    if s.execute and now == entry['sha256']:
+        s.log(f'  ok    boot_a holds {image.name} already: no trial')
+        s.save(boot_trial=None)
+        return
+    if s.write(f'guard byte {TRIAL_ARMED:#04x} for the trial of {image.name}'):
+        got = guard_byte(s, TRIAL_ARMED)
+        s.need(got == TRIAL_ARMED, f'the guard byte reads {got:#04x}')
+        s.save(boot_trial={'image': image.name, 'sha256': entry['sha256'], 'passed': False})
+
+
+@step('boot-trial', 'ABL fastboot, RAM boot of --boot-image (no writes); nothing without trial-arm')
+def boot_trial(s):
+    """ram-boot-a of the image trial-arm was for."""
+    trial = s.state.get('boot_trial')
+    if s.execute and not trial:
+        s.log('  ok    no trial is due')
+        return
+    s.need(trial['image'] == s.a.boot_image if s.execute else None, 'the image is the one trial-arm was for')
+    ram_boot_a(s)
+
+
+@step('trial-check', 'maintenance, read only: did the system come up with the image of the trial')
+def trial_check(s):
+    """The guard's byte is 0 again: the system started from RAM with the image ran until it cleared it. The byte still set means it did
+    not, and boot-a does not get to write that image in this run. boot_a itself was not touched."""
+    trial = s.state.get('boot_trial')
+    if s.execute and not trial:
+        s.log('  ok    no trial was due')
+        return
+    got = guard_byte(s)
+    s.need(got == 0 if s.execute else None, f'the system came up with {trial["image"] if trial else "the image"} (guard byte '
+           f'{got if got is None else hex(got)}); if not, boot_a keeps the image it has')
+    if s.execute:
+        s.save(boot_trial=dict(trial, passed=True))
+
+
+def trial_passed(s, sha):
+    trial = s.state.get('boot_trial') or {}
+    return trial.get('passed') is True and trial.get('sha256') == sha
 
 
 def ram_test(s, image, expect_uefi, reset_after):
@@ -3946,6 +4042,55 @@ def whole_boot_a(s):
                    'write, or put an older boot_a back with rollback boot-a there') from None
 
 
+@step('boot-compose', 'maintenance, read only on the tablet; writes the boot_a image of this tablet in out/persistent')
+def boot_compose(s):
+    """The boot_a image for this tablet out of its own: the Android kernel, ramdisk and boot version of the boot_a it has now (or, when
+    that starts macOS alone, of the full backup's, --android-set), with --selector-bin and the UEFI of --uefi-image behind the kernel
+    (boot_hook.py). After an Android update boot_a is a new one and so is the image. The record of --uefi-image gets it as a signed
+    image, and the steps after this one take it as --boot-image. The tablet's boot_a, when it already is that image, is kept."""
+    boot_a = map_boot_a(s)
+    s.backup('boot_a', boot_a, 0, common.BOOT_PARTITION_BYTES // MiB, MiB, 'partition boot_a (whole)')
+    selector, uefi = ((OUT / name) if name else None for name in (s.a.selector_bin, s.a.uefi_image))
+    s.need(bool(selector and uefi and selector.is_file() and uefi.is_file()), '--selector-bin and --uefi-image name files in out/persistent')
+    record_path = next((OUT / r for r in [(s.boot['unsigned'].get(uefi.name) or {}).get('record')] if r), None) if uefi else None
+    s.need(record_path is not None and s.boot['unsigned'][uefi.name]['sha256'] == common.sha(uefi),
+           f'{s.a.uefi_image} is the image of its build record')
+    if not s.execute:
+        return
+    whole_boot_a(s)
+    live = saved_boot_a(s)
+    try:
+        android = live
+        if not boot_hook.has_linux(boot_hook.read_android(live.read_bytes())['kernel']):
+            android = Path(android_set(s)['images']['boot_a'][0])
+            s.log(f'  info  boot_a starts macOS alone: the Android of {android.parent.name}/{android.name} goes into the new image')
+        elif boot_hook.is_hooked_with(live.read_bytes(), selector, uefi):
+            s.log('  ok    boot_a already is this selector and UEFI with this Android: it stays')
+            android = None
+        if android is None:
+            data = live.read_bytes()
+            name = f'boot-{hashlib.sha256(data).hexdigest()[:16]}-signed.img'
+            atomic_write_bytes(OUT / name, data)
+        else:
+            image = boot_hook.hook_boot_image(android, selector, uefi, OUT / '.boot-composed.img', live)
+            name = f'boot-{common.sha(image)[:16]}-signed.img'
+            os.replace(image, OUT / name)
+    except (OSError, ValueError) as exc:
+        raise Stop(f'no boot_a image for this tablet: {exc}') from None
+    record = json.loads(record_path.read_text())
+    digest = common.sha(OUT / name)
+    record.setdefault('signed', {})[name] = {'sha256': digest, 'selector_sha256': common.sha(selector), 'uefi_image': uefi.name,
+                                             'android_boot_sha256': common.sha(android) if android else None}
+    atomic_write_text(record_path, json.dumps(record, indent=2) + '\n')
+    s.boot = s.boot_records()
+    s.a.boot_image = name
+    s.save(boot_image=name)
+    for step, esp in (('esp', s.a.esp), ('esp-delta', s.a.esp), ('esp-final', s.a.esp_final)):
+        if step in s.a.steps:
+            s.pair(digest, s.preflight_esp(esp), f'{name} with the ESP this session writes')
+    s.log(f'  ok    {name}: sha256 {digest}')
+
+
 def check_boot_image_pair(s, sha, what, *, require_esp=False):
     """Before boot_a gets the contents SHA: the ESP on the tablet (read from it) must boot with their DarwinBoot (the pair rule).
     An FD whose DarwinBoot takes every window and writes every memory-plan placeholder needs no read; Ubuntu's boot_a boots
@@ -4119,8 +4264,8 @@ def boot_a_step(s):
     esp = check_boot_image_pair(s, signed or f'planned:{s.a.boot_image}', f'{image.name} with the ESP on the tablet',
                                 require_esp=selector and s.layout.legacy)
     if selector and s.layout.legacy:
-        s.need(s.a.selector_r1 == [signed, esp['sha256']] if esp else False,
-               'operator R1 pass names the exact signed selector and live ESP SHA-256 values (--selector-r1)')
+        s.need(trial_passed(s, signed) or bool(esp) and s.a.selector_r1 == [signed, esp['sha256']],
+               'the system came up with this very image (trial-check), or the operator R1 pass names it and the live ESP (--selector-r1)')
     now = s.region_sha(boot_a, 0, s.sizes['boot_a'] // MiB, MiB, name='sha-boot_a')
     if s.execute and now == signed:
         s.log(f'  ok    boot_a holds {image.name} already: nothing to write')
@@ -4996,7 +5141,9 @@ def main():
     p.add_argument('--rollback-esp', nargs=2, metavar=('IMAGE', 'SHA256'),
                    help='rollback esp or esp-final: restore a pinned recovery ESP from out/persistent')
     p.add_argument('--boot-image', default='boot-piano-macos-persistent-v4-signed.img', help='the boot_a image (out/persistent)')
-    p.add_argument('--android-set', type=Path, metavar='DIR', help='restore-android: the full backup of this tablet '
+    p.add_argument('--selector-bin', metavar='NAME', help='boot-compose: the selector (firmware/selector) in out/persistent')
+    p.add_argument('--uefi-image', metavar='NAME', help='boot-compose: the unsigned boot image whose kernel is the UEFI (build-boot.py)')
+    p.add_argument('--android-set', type=Path, metavar='DIR', help='restore-android, boot-compose: the full backup of this tablet '
                    '(backup-partitions.sh)')
     p.add_argument('--selector-r1', nargs=2, metavar=('BOOT_SHA256', 'ESP_SHA256'),
                    help='attest an observed write-free selector R1 pass for the signed boot image and live ESP')
@@ -5081,7 +5228,7 @@ def main():
                 record = s.preflight_esp(a.esp_final if name == 'esp-final' else a.esp)
                 if name == 'esp-delta' or (s.ledger_esp()[0] and not s.state.get('backups', {}).get(s.layout.esp_backup_key)):
                     installed_esp(s)
-                if any(k == 'step' and step == 'boot-a' for k, step in todo):
+                if ('step', 'boot-a') in todo and ('step', 'boot-compose') not in todo:   # boot-compose checks the pair it makes
                     # this session writes both: their memory-plan pair is checked here, before anything is sent
                     s.pair_plan((s.boot['signed'].get(a.boot_image) or {}).get('sha256') or f'planned:{a.boot_image}', record,
                                 f'{name} {record["image"]} with --boot-image {a.boot_image} in this session')
