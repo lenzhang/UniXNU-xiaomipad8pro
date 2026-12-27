@@ -22,7 +22,7 @@ struct TouchWakeMachine {
   // A failed upload owns its retry deadline. Unrelated control notifications
   // must neither restart the delay nor run SPI before that deadline.
   template<class Ops>
-  uint32_t step(Ops &ops, bool sleep, bool live)
+  uint32_t step(Ops &ops, bool sleep)
   {
     if (sleep) {
       if (phase != WakePhase::Asleep) {
@@ -63,7 +63,8 @@ struct TouchWakeMachine {
     }
     if (ops.quiescing()) return 0;
     if (ops.irqLatched()) return kDrainYieldMs;
-    if (!live) return kFallbackPollMs;
+    // The shared summary can trip while the controller is uploading.
+    if (!ops.irqLive()) return kFallbackPollMs;
     ops.armIrq();
     // Raw status can rise in the drain/arm window, before interrupt delivery.
     return ops.irqLatched() ? 0 : kActiveIdleWaitMs;

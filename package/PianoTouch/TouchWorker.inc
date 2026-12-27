@@ -50,6 +50,9 @@ void PianoTouch::run()
   }
   if (!step(7, "frames: latched gpio162 rising edges")) return;
   setProperty("piano-touch-stage", uint64_t(uint32_t(piano_touch_stage)), 32);
+  setProperty("TouchAsleep", false);
+  setProperty("TouchWakeCount", uint64_t(0), 32);
+  setProperty("TouchWakeReloads", uint64_t(0), 32);
   serve();
 }
 
@@ -189,6 +192,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
     uint64_t timeMs() const { return nowMs(); }
     bool quiescing() const { return t.inputQuiescing(); }
     void onSleep() { t.quiesce(); }
+    bool irqLive() const { return t.fPin.live(); }
     bool irqLatched() const { return t.fPin.latched(); }
     void maskAndClearIrq() { t.fPin.mask(); t.fPin.clear(); }
     void armIrq() { t.fPin.arm(); armed = true; }
@@ -202,7 +206,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   } ops{*this, mc, armed};
   const WakePhase before = fMachine.phase;
   const uint32_t reloads = fMachine.reloads;
-  uint32_t wait = fMachine.step(ops, !fPower.reporting(), fPin.live());
+  uint32_t wait = fMachine.step(ops, !fPower.reporting());
   if (before != fMachine.phase || reloads != fMachine.reloads) {
     setProperty("TouchAsleep", fMachine.phase == WakePhase::Asleep);
     setProperty("TouchWakeCount", uint64_t(fMachine.wakes), 32);

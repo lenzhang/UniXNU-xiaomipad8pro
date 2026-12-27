@@ -13,6 +13,7 @@ struct Controller {
     TouchWakeMachine machine;
     uint64_t now = 10;
     unsigned pending = 0, frames = 0, uploads = 0, sleeps = 0;
+    bool summary = true;
     bool armed = false, failed = false, race = false, quiet = false;
     FrameResult next = FrameResult::usable;
 
@@ -20,11 +21,12 @@ struct Controller {
     bool quiescing() const { return quiet; }
     void onSleep() { ++sleeps; armed = false; }
     void maskAndClearIrq() { armed = false; if (pending) --pending; }
+    bool irqLive() const { return summary; }
     bool irqLatched() const { return pending != 0; }
     void armIrq() { armed = true; if (race) { ++pending; race = false; } }
     bool reloadFirmware() { assert(!armed); ++uploads; return !failed; }
     uint32_t readAnnounced() { assert(!armed); ++frames; machine.recovery.observed(next); return 0; }
-    unsigned step(bool sleep = false, bool live = true) { return machine.step(*this, sleep, live); }
+    unsigned step(bool sleep = false, bool live = true) { summary = live; return machine.step(*this, sleep); }
 };
 
 int main() {

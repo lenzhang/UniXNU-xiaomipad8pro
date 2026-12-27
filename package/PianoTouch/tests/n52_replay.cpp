@@ -90,7 +90,7 @@ struct Pin {
     unsigned slot = 0, armed = 1, masked = 0;
     uintptr_t page = 0;
     bool ok = false;
-    bool live() const { return ok; }
+    bool live() const { return ok && s->state == 1; }
     unsigned gen() const { return generationCount; }
     void latchOnly(uintptr_t va, Trigger, bool) { page = va; }
     bool open(const char *, unsigned gpio, uintptr_t va, Trigger t, char *, size_t, bool keep) {
@@ -135,7 +135,7 @@ static const size_t piano_touch_firmware_boe_size = image.size(), piano_touch_fi
 // leaves the slave selected with the same byte offset for the next command.
 static uint8_t txDma[65536], rxDma[65536];
 static unsigned reg[0x1000 / 4];
-static bool selected, prearm;
+static bool selected, prearm, dropSummary;
 static std::function<void()> blankDuringDma;
 static uint32_t wrapper(void *, uint32_t) { return 0x40010000; }
 static uint32_t seRd(void *, uint32_t r) {
@@ -164,6 +164,7 @@ static void seWr(void *, uint32_t r, uint32_t v) {
         if (!chip.reading && chip.base == kBootRdy && !opened) early = false;
         if (broken && !chip.reading && chip.base == kIlmGolden) chip.in[1] ^= 1;
         chip.end();
+        if (dropSummary && chip.bootChecks == 2) pianoirq::tlmm::table.state = 0;
         if (prearm && chip.reading && chip.base == chip.eventBuf() + kEvHostCmd && chip.hostCmds.size() == 3) {
             prearm = false;
             chip.produce(3, [](unsigned, unsigned) { return 0; });
@@ -274,7 +275,7 @@ static bool bound(IOService *s, const char *uuid) {
     return value && value->isEqualTo(uuid);
 }
 
-enum Scenario { idle, first, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError };
+enum Scenario { idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError };
 static void replay(Scenario scenario) {
     host_iokit::reset();
     chip = {};
@@ -284,6 +285,8 @@ static void replay(Scenario scenario) {
     high = scenario == levelHigh;
     race = scenario == idle;
     prearm = scenario == first;
+    dropSummary = scenario == drop;
+    pianoirq::tlmm::table.state = 1;
     blankDuringDma = {};
     opens = waits = samples = arms = generationCount = writes = fullDuplex = rxOnly = idleResets = 0;
     gArgs = {};
@@ -297,7 +300,7 @@ static void replay(Scenario scenario) {
     gArgs.cpuHoldUs = 2000;
     IOService panel("NativeGopDisplay"), replacement("NativeGopDisplay"), child("IOHIDEventService");
     panel.setProperty("IOMFBUUID", uuidA);
-    panel.setProperty(pianodisplay::kPowerKey, true);
+    panel.setProperty(pianodisplay::kPowerKey, scenario != darkBoot);
     if (scenario != late) host_iokit::publishService(&panel);
     PianoTouch t;
 #if N52_CURRENT
@@ -324,6 +327,7 @@ static void replay(Scenario scenario) {
     unsigned before = 0, phase = 0;
     bool darkIdle = false, stopped = false;
     unsigned recovered = 0;
+    bool blocked = false, cleared = false;
     auto finish = [] { throw EndPass{}; };
     onWait = [&](unsigned ms, bool armed) {
         assert(++waits < 5000);
@@ -339,6 +343,15 @@ static void replay(Scenario scenario) {
                 finish();
             }
             clockMs += ms;
+            break;
+        case darkBoot:
+            if (!phase++) {
+                darkIdle = opened && !armed && !writes && !chip.bootChecks && ms == 60000;
+                power(true);
+            } else {
+                check("initially dark panel defers all SPI until lit", darkIdle && armed && chip.bootChecks == 1);
+                finish();
+            }
             break;
         case first:
             check("boot packet drained before first arm", !prearm && armed && early &&
@@ -400,7 +413,7 @@ static void replay(Scenario scenario) {
                 finish();
             }
             break;
-        case wake: case coalesced: case lostImage: case retry:
+        case drop: case wake: case coalesced: case lostImage: case retry:
             if (!phase++) {
                 power(false);
                 if (scenario == coalesced) power(true);
@@ -427,7 +440,9 @@ static void replay(Scenario scenario) {
                 clockMs += ms;
             } else {
                 const bool clean = !t.fReads && !t.fNativeSent && !t.fStylus.packets && !latched;
-                if (scenario == retry)
+                if (scenario == drop)
+                    check("summary tripped during upload stays masked", chip.bootChecks == 2 && clean && !armed && ms == 20);
+                else if (scenario == retry)
                     check("CRC failure masked until retry", chip.bootFails && armed && chip.st == ChipModel::St::running && clean);
                 else if (scenario == wake) {
                     check("no dark polling or transfers", darkIdle);
@@ -442,13 +457,14 @@ static void replay(Scenario scenario) {
             const unsigned down = kProbeFrames + kRefFrames + 3;
             if (recovered) {
                 if (recovered == 1) {
-                    assert(t.fRearm.waiting && t.fNative.downs == 1);
+                    blocked = t.fRearm.waiting && t.fNative.downs == 1;
                     produce();
                 } else if (recovered == 2) {
-                    assert(!t.fRearm.waiting && t.fNative.downs == 1);
+                    cleared = !t.fRearm.waiting && t.fNative.downs == 1;
                     produce(true);
                 } else {
-                    check("held finger blocked until clear then one fresh down", t.fNative.downs == 2 &&
+                    check("held finger blocked until clear then one fresh down",
+                          chip.bootChecks == 2 && blocked && cleared && t.fNative.downs == 2 &&
                           t.fNative.cancels == 1 && nativeBalanced(t.fNative) && !t.fStylus.packets);
                     finish();
                 }
@@ -474,10 +490,6 @@ static void replay(Scenario scenario) {
                 check(scenario == watchdog ? "four watchdog reports cancel once and restore" :
                       "valid THP interrupts a watchdog run", ok);
                 if (scenario == interrupted) finish();
-                if (!ok) {
-                    check("held finger blocked until clear then one fresh down", false);
-                    finish();
-                }
                 recovered = 1;
                 produce(true);
             }
@@ -507,7 +519,7 @@ static void replay(Scenario scenario) {
 }
 int main() {
     setbuf(stdout, nullptr);
-    for (auto s : {idle, first, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError}) replay(s);
+    for (auto s : {idle, first, darkBoot, drop, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError}) replay(s);
     printf("N52 real caller: %u passed, %u failed\n", passed, failures);
     return failures ? 1 : 0;
 }
