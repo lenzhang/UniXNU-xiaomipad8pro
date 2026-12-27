@@ -13,6 +13,7 @@ from struct import error as StructError
 from tempfile import TemporaryDirectory
 
 from fileset_kc import Kernelcache, load_commands, segment_at
+import kc_move
 
 HERE = Path(__file__).resolve().parent
 PAGE = 0x4000
@@ -90,14 +91,38 @@ class Layout:
             roots.update(descriptor.get('libraries', {}))
             excluded.update(descriptor.get('stands_in_for', ()))
         info = prelink_info(kc)['_PrelinkInfoDictionary']
-        retained = dependency_closure(info, roots, excluded) & kc.entries.keys()
-        print(f'{len(retained)} kexts may be kept')
-        self.retained = sorted((*self.span(seg), name) for name in retained for seg in kc.macho(name)['segments']
-                               if seg['size'] and seg['name'] != '__LINKEDIT')
+        self.libraries = {entry['CFBundleIdentifier']: entry.get('OSBundleLibraries', {}) for entry in info}
+        self.kept = dependency_closure(info, roots, excluded) & kc.entries.keys()
+        self.held = self.kept | (excluded & kc.entries.keys()) | {kc_move.KERNEL}
+        print(f'{len(self.kept)} kexts may be kept')
+        spans = {name: {seg['name']: self.span(seg) for seg in kc.macho(name)['segments']
+                        if seg['size'] and seg['name'] != '__LINKEDIT'} for name in self.held}
+        self.retained = sorted((*span, name) for name in self.kept for span in spans[name].values())
+        self.code = {name: spans[name][kc_move.CODE] for name in self.kept if kc_move.CODE in spans[name]}
+        self.others = [span for name in self.held - self.kept for span in spans[name].values()]
+        self.places = {}
 
     def span(self, seg):
         start = seg['va'] - self.kc.base
         return start, start + seg['size']
+
+    def under(self, spans):
+        """The kept kexts whose code lies under the kernel's SPANS, no longer retained there: they get another place."""
+        moves = {name: (low, high - low) for name, (low, high) in self.code.items()
+                 if any(start < high and low < end for start, end in spans)}
+        self.retained = [row for row in self.retained if row[2] not in moves or row[:2] != self.code[row[2]]]
+        return moves
+
+    def place(self, moves, spans, text):
+        """New places for MOVES below TEXT, the start of the kernel's __TEXT_EXEC. XNU maps the kexts' code from the
+        collection's __TEXT_EXEC to the kernel's (arm_vm_init.c segPLKTEXTEXECB), not the pages after it."""
+        taken = [(low, high) for low, high, _ in self.retained] + self.others + spans
+        self.places = kc_move.choose_places(moves, (self.top['__TEXT_EXEC'][0], text), taken)
+        for name, at in sorted(self.places.items()):
+            start, size = moves[name]
+            print(f'{name}: code {start:#x}-{start + size:#x} goes to {at:#x}, out of the kernel\'s')
+            self.retained.append((at, at + size, name))
+        self.retained.sort()
 
     def relink(self, segments):
         sizes = {name: seg['size'] for name, seg in segments.items()}
@@ -110,8 +135,10 @@ class Layout:
         starts = {name: self.apple[name][0] for name in ('__DATA_CONST', '__LASTDATA_CONST', '__KLD', '__LAST', '__LINKINFO')}
         starts['__TEXT'] = PAGE
         starts['__PRELINK_TEXT'] = self.top['__PRELINK_INFO'][0]
-        starts['__TEXT_EXEC'], reserved['__TEXT_EXEC'] = self.text_room(
-            starts['__KLD'], starts['__KLD'] - reserved['__TEXT_EXEC'], reserved['__TEXT_EXEC'])
+        text = starts['__KLD'] - reserved['__TEXT_EXEC']
+        moves = self.under([(text, starts['__KLD'])])
+        starts['__TEXT_EXEC'], reserved['__TEXT_EXEC'] = self.text_room(starts['__KLD'], text, reserved['__TEXT_EXEC'])
+        self.place(moves, [], starts['__TEXT_EXEC'])
         cursor = self.apple['__BOOTDATA'][1]
         for name in reversed(DATA_PARTS):
             cursor -= reserved[name]
@@ -136,6 +163,8 @@ class Layout:
         sizes = {name: seg['size'] for name, seg in segments.items()}
         base = kernel_base(segments)
         starts = {name: seg['va'] - base for name, seg in segments.items()}
+        spans = [(starts[name], starts[name] + size) for name, size in sizes.items() if size and name != '__LINKEDIT']
+        self.place(self.under(spans), spans, starts['__TEXT_EXEC'])
         self.check(starts, sizes, sizes)
         if starts['__TEXT'] != PAGE or starts['__DATA_CONST'] != self.top['__DATA_CONST'][0]:
             raise ValueError('linked kernel has incompatible __TEXT or __DATA_CONST start')
@@ -178,6 +207,11 @@ class Layout:
         print(f'kc-layout: DATA_CONST_START={const[0]:#x} DATA_START={starts["__KLDDATA"]:#x}; '
               f'kext __DATA from {starts["__PRELINK_DATA"]:#x}')
 
+    def move(self, path):
+        """Rewrite the collection at PATH, the one checked, with the kexts at their new places."""
+        if self.places:
+            path.write_bytes(kc_move.move(self.kc, self.libraries, self.kept, self.held, self.places))
+
     def write(self, shell, starts, kernel):
         flags = ' '.join(f'-Wl,-segaddr,{name},{BASE + starts[name]:#x}' for name in RELINK_ORDER)
         script = f'# Generated by tooling/kc/kc_layout.py\nprintf \'%s\\n\' \'{RENAME_CSTRING} {flags}\'\n'
@@ -203,6 +237,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check-linked', action='store_true')
     mode.add_argument('--write', type=Path, metavar='SEGADDRS.sh')
+    parser.add_argument('--move', action='store_true',
+                        help='with --check-linked: rewrite KC with the code of the kept kexts out of the kernel (kc_move.py)')
     parser.add_argument('--natives', type=Path, help='directory of native descriptors')
     parser.add_argument('--native', type=Path, nargs='*', default=(), help='individual native descriptors')
     parser.add_argument('--base', type=lambda value: int(value, 0), default=LINK_BASE,
@@ -210,6 +246,8 @@ def main():
     args = parser.parse_args()
     if args.write and args.write.suffix != '.sh':
         parser.error('--write needs a .sh path for the shell and JSON pair')
+    if args.move and not args.check_linked:
+        parser.error('--move needs --check-linked')
     global BASE
     BASE = args.base
     descriptors = list(args.native)
@@ -222,6 +260,8 @@ def main():
         segments = kernel_segments(data)
         if args.check_linked:
             layout.linked(segments)
+            if args.move:
+                layout.move(args.kc)
         else:
             starts = layout.relink(segments)
             if args.write:

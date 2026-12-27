@@ -61,9 +61,7 @@ if [ -n "$legacy_tree" ] && { [ -f scripts/kc-build.py ] ||
      [[ ${BUILDER##*/} == kc-build27-piano.py || ${BUILDER##*/} == kc-build273-piano.py ]]; }; then
   python3 "$CHECK_KC" --tree .
 fi
-if [ "$LAYOUT" = "$KC_TOOLS/kc_layout.py" ]; then
-  python3 "$LAYOUT" "$KC_BASE" "$KERNEL" --check-linked --native "$@"
-else
+if [ "$LAYOUT" != "$KC_TOOLS/kc_layout.py" ]; then
   layout=$(python3 "$LAYOUT" "$KC_BASE" "$KERNEL")
   if [[ $layout == *CONFLICT* ]]; then
     echo "layout CONFLICT: regenerate the segment addresses with $LAYOUT and relink the kernel" >&2
@@ -75,19 +73,22 @@ read -r -a roots <<< "$(tr '\n' ' ' < "$KEEP")"
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" --self-test >&2
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" "$@" >&2
 export KC_NATIVE_PLACEMENT=${KC_NATIVE_PLACEMENT:-best-fit}
-KC_LINK_INPUT=$KC_BASE
-if [ "$KC_LINE" = k273 ] || [ -n "$LEGACY" ]; then
-  scratch=$(mktemp -d)
-  trap 'rm -f "$scratch/routed.bin" "$scratch/base.bin" "$scratch/base.bin.new"; rmdir "$scratch"' EXIT
-fi
+scratch=$(mktemp -d)
+trap 'rm -f "$scratch/routed.bin" "$scratch/base.bin" "$scratch/base.bin.new"; rmdir "$scratch"' EXIT
+KC_LINK_INPUT=$scratch/routed.bin
 if [ "$KC_LINE" = k273 ]; then
-  KC_LINK_INPUT=$scratch/routed.bin
   python3 "$PIANO_REPO/tooling/k27/xhci-abi.py" route-ir0 "$KC_BASE" --out "$KC_LINK_INPUT" \
     --abi "${PIANO_XHCI_ABI:-$PIANO_REPO/data/usb-xhci/abi-26C5035r-mac17j.json}"
+else
+  cat "$KC_BASE" > "$KC_LINK_INPUT"
 fi
 if [ -n "$LEGACY" ]; then
   python3 "$PIANO_REPO/tooling/k27/normalize-bluetooth-codeless.py" "$KC_LINK_INPUT" "$scratch/base.bin"
   KC_LINK_INPUT=$scratch/base.bin
+fi
+# The code of the kept kexts under the kernel's segments moves in this copy of the base, so the builder sees it at its new place.
+if [ "$LAYOUT" = "$KC_TOOLS/kc_layout.py" ]; then
+  python3 "$LAYOUT" "$KC_LINK_INPUT" "$KERNEL" --check-linked --move --native "$@"
 fi
 python3 -u "$BUILDER" "$KC_LINK_INPUT" "$KERNEL" "$OUT" --keep ${roots[@]+"${roots[@]}"} "${DI[@]}" --native "$@" > "${OUT%.bin}.log" 2>&1 \
   || { tail -20 "${OUT%.bin}.log"; exit 1; }

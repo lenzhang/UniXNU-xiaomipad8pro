@@ -29,6 +29,18 @@ yzddmr6/onepluspad-2pro-macos at 2ed0c1410cfd0c4c635e36110626c1d5dbe6bb1d
 (BSD-2-Clause-Patent) added the game controller, disc image, WebDAV, L2TP and
 PPPoE identifiers to kernel/config/desktop-kc-keep.txt. kc-keep.txt takes them.
 
+yzddmr6/onepluspad-2pro-macos at 219fb8a00085abcf02b72681a257bc5d669542b9
+(BSD-2-Clause-Patent, Copyright (c) 2026 yzddMr6 and contributors), unchanged
+through 8ba1bacd308cd8c9f370867ffa0f331450a854c4:
+kc_move.py                    tools/build-support/collection.py (pc_relative,
+                              move_code, choose_places, shift_function_starts,
+                              and evict's rewriting as move)
+tests/row34/test-move.py      tests/collection/test_eviction.py
+Piano's changes: kc_layout.py finds the kexts and their places, so the planner,
+the layout check and the builder agree, and code goes only below the kernel's
+__TEXT_EXEC, the range XNU maps for kexts. kc-build.py's overlap check follows
+readback of the same file.
+
 UniXNU-piano's transition delta is based on the above commit and recorded
 as Git tree 544f9468b660aabbc73ee24638adabd14c274671. Its attribution and
 patch history are in patches/k27-tree/README.md.

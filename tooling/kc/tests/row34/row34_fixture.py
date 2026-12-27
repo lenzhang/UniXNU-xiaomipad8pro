@@ -23,23 +23,61 @@ from kc_layout import BASE, PAGE
 from row34_inventory import SEVEN
 
 KERNEL, STOCK, IMPORT = owned.KERNEL, owned.STOCK, owned.IMPORT
+DROPPED = 'com.fixture.dropped'     # no root and no library: its code makes room for what moves
 HID, KPI, PPP = 'com.apple.iokit.IOHIDFamily', 'com.apple.kpi.bsd', 'com.apple.nke.ppp'
 CONTROLLER, PERSONALITY, CD9660, UDF, WEBDAV, L2TP, PPPOE = SEVEN
 # OSBundleLibraries between executables in the 27.3 mac17j collection (26C5035r). Every kext also names the KPIs.
 LIBRARIES = {HID: (), CONTROLLER: (HID,), PERSONALITY: (HID,), CD9660: (), UDF: (), WEBDAV: (),
              PPP: (), L2TP: (PPP,), PPPOE: (PPP,)}
-# As in mac17j, udf and webdav are the last two __TEXT_EXEC of the collection, below __KLD, and one that was kept before
-# (corecrypto there, IOHIDFamily here) lies above the others.
-EXEC = {name: 0x80000 + i * 0x1000 for i, name in enumerate(LIBRARIES)} | {HID: 0xc8000, UDF: 0xe0000, WEBDAV: 0xe1000}
+# As in mac17j, udf and webdav are the last two __TEXT_EXEC of the collection, below __KLD and under the replacement kernel's
+# text, unaligned in their pages, and one that was kept before (corecrypto there, IOHIDFamily here) lies above the others.
+EXEC = {name: 0x80000 + i * 0x1000 for i, name in enumerate(LIBRARIES)} | {HID: 0xc8000, UDF: 0xe0230, WEBDAV: 0xe1030}
+CODE_SIZE = dict.fromkeys(LIBRARIES, 0x1000) | {UDF: 0xdf4, WEBDAV: 0xf08}
+EXEC[DROPPED], CODE_SIZE[DROPPED] = 0x84000, 0x2000
+ORDER = [*LIBRARIES, DROPPED]
 SIZE = 0x1000
 CONST, DATA = 0x58000, 0x260000
+START, HELPER = 0x10, 0x40          # a kext's two functions, in its __text
+RET, NOP = 0xd65f03c0, 0xd503201f
+FUNCTIONS = 0x180                   # LC_FUNCTION_STARTS after the kext's symbols, in the fixture's __LINKEDIT
 
 
 def slot(name, start):
-    return start + list(LIBRARIES).index(name) * SIZE
+    return start + ORDER.index(name) * SIZE
 
 
-def stock(leave_out=(), listed_twice=(), subtype=2):
+def adrp(pc, page):
+    offset = (page - (pc & ~0xfff)) >> 12
+    return 0x90000000 | (offset & 3) << 29 | (offset >> 2 & 0x7ffff) << 5
+
+
+def uleb(values):
+    out = bytearray()
+    for value in values:
+        while value >> 7:
+            out.append(value & 0x7f | 0x80)
+            value >>= 7
+        out.append(value)
+    return bytes(out)
+
+
+def code(name, at, size):
+    """A kext's instructions as the collection has them: ADRP and ADD to its own data and code, branches inside its code."""
+    words = [NOP] * (size // 4)
+    start, helper = START // 4, HELPER // 4
+    pc = STOCK + at + START
+    own = STOCK + slot(name, CONST) + 0x100
+    words[start:start + 6] = [adrp(pc, own & ~0xfff), 0x91000000 | (own & 0xfff) << 10,         # its __DATA_CONST
+                              adrp(pc + 8, (STOCK + at + HELPER) & ~0xfff), 0x91000000 | ((at + HELPER) & 0xfff) << 10,
+                              0x94000000 | (helper - start - 4), RET]                           # bl helper
+    words[helper:helper + 3] = [0xb4000040, 0x17ffffff, RET]                                    # cbz +8, b -4, ret
+    words[-1] = RET
+    return pack(f'<{len(words)}I', *words)
+
+
+def stock(leave_out=(), listed_twice=(), subtype=2, exec_at=(), code_size=(), poke=()):
+    """The base. exec_at and code_size place code elsewhere, poke writes instruction words at offsets."""
+    places, sizes = EXEC | dict(exec_at), CODE_SIZE | dict(code_size)
     data = bytearray(0x290000)
     kernel = {'__TEXT': 0x8000, '__DATA_CONST': 0x40000, '__LASTDATA_CONST': 0x54000, '__TEXT_EXEC': 0xd0000,
               '__KLD': 0xf4000, '__LAST': 0xf8000, '__KLDDATA': 0x230000, '__DATA': 0x234000, '__BOOTDATA': 0x244000,
@@ -51,22 +89,37 @@ def stock(leave_out=(), listed_twice=(), subtype=2):
 
     rows = [{'CFBundleIdentifier': KPI, 'OSKernelResource': True}]
     pointers = {}
-    names = [name for name in LIBRARIES if name not in leave_out]
+    names = [name for name in ORDER if name not in leave_out]
     for name in names:
         text, const, values = slot(name, 0x1c000), slot(name, CONST), slot(name, DATA)
-        head = bytearray(owned.header(11, [owned.segment(STOCK + at, seg, SIZE, offset=at) for seg, at in (
-            ('__TEXT', text), ('__TEXT_EXEC', EXEC[name]), ('__DATA_CONST', const), ('__DATA', values))]
-            + [owned.segment(STOCK + 0x284000, '__LINKEDIT', 3 * PAGE, offset=0x284000)]))
+        at, size = places[name], sizes[name]
+        linkedit = 0x285000 + ORDER.index(name) * 0x200
+        libraries = LIBRARIES.get(name, ())
+        table = owned.symbols(data, linkedit, [
+            (f'_{name.rsplit(".", 1)[1]}_start', 0xf, 1, STOCK + at + START), ('_helper', 0xe, 1, STOCK + at + HELPER),
+            ('_const', 0xe, 2, STOCK + const + 0x100), ('_absent', 1, 0, 0)])
+        functions = uleb([at + START - text, HELPER - START]) + bytes(3)
+        owned.put(data, linkedit + FUNCTIONS, functions)
+        head = bytearray(owned.header(11, [
+            owned.segment(STOCK + text, '__TEXT', SIZE, offset=text),
+            owned.segment(STOCK + at, '__TEXT_EXEC', size, [('__text', STOCK + at, size, at)], at),
+            owned.segment(STOCK + const, '__DATA_CONST', SIZE, offset=const),
+            owned.segment(STOCK + values, '__DATA', SIZE, offset=values),
+            owned.segment(STOCK + 0x284000, '__LINKEDIT', 3 * PAGE, offset=0x284000),
+            table, pack('<4I', 0x26, 16, linkedit + FUNCTIONS, len(functions))]))
         pack_into('<I', head, 8, subtype)
         owned.put(data, text, head)
         pack_into('<Q', data, values + 156, STOCK + text)
-        pack_into('<I', data, EXEC[name], 0xd65f03c0)
-        for i, target in enumerate([0xd0000, *(EXEC[library] for library in LIBRARIES[name])]):
+        owned.put(data, at, code(name, at, size))
+        for i, target in enumerate([0xd0000, *(places[library] for library in libraries),
+                                    at + START, at + HELPER | 0x8001c0de << 32]):     # own functions, the last one signed
             pointers[const + 8 * i] = target
         row = {'CFBundleIdentifier': name, 'CFBundleVersion': '1.0', '_PrelinkExecutableLoadAddr': STOCK + text - (1 << 64),
                '_PrelinkKmodInfo': STOCK + values - (1 << 64),
-               'OSBundleLibraries': dict.fromkeys((KPI, *LIBRARIES[name]), '1.0')}
+               'OSBundleLibraries': dict.fromkeys((KPI, *libraries), '1.0')}
         rows += [row] * (2 if name in listed_twice else 1)
+    for offset, word in dict(poke).items():
+        pack_into('<I', data, offset, word)
 
     info = plistlib.dumps({'_PrelinkInfoDictionary': rows})
     owned.put(data, 0x100000, info)

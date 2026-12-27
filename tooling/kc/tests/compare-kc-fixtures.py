@@ -123,9 +123,12 @@ def compare_layout(args, root):
 
 
 def compare_links(args, root):
-    legacy_input = root / 'base-normalized.bin'
-    run(REPO / 'tooling/k27/normalize-bluetooth-codeless.py', args.base, legacy_input)
-    stock = Kernelcache(args.base.read_bytes())
+    # Both builders take the base with the kept kexts' code out of the kernel's segments, as build-kc-k27.sh gives it.
+    base, legacy_input = root / 'base-moved.bin', root / 'base-normalized.bin'
+    shutil.copyfile(args.base, base)
+    run(TOOLS / 'kc_layout.py', base, args.kernel, '--check-linked', '--move', '--native', *args.descriptors)
+    run(REPO / 'tooling/k27/normalize-bluetooth-codeless.py', base, legacy_input)
+    stock = Kernelcache(base.read_bytes())
     starts = {seg['name']: seg['va'] - stock.base for seg in stock.segments}
     kernel = kernel_segments(args.kernel.read_bytes())
     # Relink plans use a reference kernel and growth margin. The link compares
@@ -141,7 +144,7 @@ def compare_links(args, root):
     old, new = (root / f'{label}.bin' for label in ('legacy', 'owned'))
     wrapper = 'kc-build27-piano.py' if args.line == 'k27' else 'kc-build273-piano.py'
     run(root / 'k27' / wrapper, legacy_input, args.kernel, old, '--keep', *keep, '--native', *args.descriptors, env=env, cwd=root)
-    run(TOOLS / 'kc-build.py', args.base, args.kernel, new, '--keep', *keep, '--native', *args.descriptors, env=env)
+    run(TOOLS / 'kc-build.py', base, args.kernel, new, '--keep', *keep, '--native', *args.descriptors, env=env)
     if old.with_suffix('.natives.json').read_bytes() != new.with_suffix('.natives.json').read_bytes():
         raise ValueError('native symbol maps differ')
     comparison = root / 'owned-legacy-uuids.bin'

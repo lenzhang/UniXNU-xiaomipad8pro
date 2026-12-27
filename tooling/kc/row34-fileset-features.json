@@ -15,6 +15,16 @@
     "section": ["__TEXT_EXEC", "__text"],
     "symbols": ["_cd9660_module_start"]
   },
+  "UDF file system": {
+    "entry": "com.apple.filesystems.udf",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_udf_module_start"]
+  },
+  "WebDAV file system": {
+    "entry": "com.apple.filesystems.webdav",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_webdav_fs_module_start"]
+  },
   "PPP, the library of L2TP and PPPoE": {
     "entry": "com.apple.nke.ppp",
     "section": ["__TEXT_EXEC", "__text"],

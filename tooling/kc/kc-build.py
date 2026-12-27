@@ -411,6 +411,12 @@ class CollectionLink:
             print(f'native placement ({placement}) {segment}: {allocator.room(segment)}')
         return linked, definitions_by_bundle
 
+    def check_overlaps(self):
+        used = sorted(self.occupied)
+        for (_, end, left), (start, _, right) in zip(used, used[1:]):
+            if start < end:
+                raise LinkError(f'{left} and {right} overlap at {start:#x} (kc_layout.py --move makes room for the kernel)')
+
     def rebind_stand_ins(self, sites, kext_targets, definitions):
         if not self.stand_ins:
             return
@@ -466,6 +472,7 @@ class CollectionLink:
         sites, kext_targets = bindings.rebase()
         print(f'kexts: {len(sites)} chained pointers')
         linked, definitions = self.install_natives(sites, placement, const_to_text, kernel_sites)
+        self.check_overlaps()
         self.rebind_stand_ins(sites, kext_targets, definitions)
 
         const_start = self.top['__DATA_CONST']['va'] - self.kc.base
