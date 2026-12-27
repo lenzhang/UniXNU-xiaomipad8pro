@@ -1332,7 +1332,7 @@ of the buck still require the corresponding HV or QC option.
 |---|---|
 | PPS source and cable | MCA preserves up to 6000 mA in a programmable capability. Standard RDO decoding and unverified CP requests are capped at 5000 mA, and the pump uses the highest-current APDO covering the requested voltage. A request above 5000 mA requires the current attachment's successful MiPPS result and live `0x21010 = 1`. Authentication loss stops a high-current session and latches the pump for that attachment. Requests are bounded by the APDO, 11 V and the 67 W policy limit. |
 | Parallel SC8541 and PMIH010x | Opening uses a 500 mA FCC vote with buck ICL paused. With the pump in CC, the buck steps through 1, 2, 3 and 4 A FCC as the source and battery targets permit. The controller reserves 200 mA of source headroom and accounts for live buck input and acknowledged battery-current votes. It caps the SC8541 stage target at 3800 mA. Before taper the buck returns to 500 mA FCC and zero ICL. A hard exit stops the pump immediately and issues the reduced buck votes. Voltage handback waits for the stop proof and safe buck limits. The buck can restart AICL with `0x2014` after restoring its limits. |
-| Selection and recovery | MiPPS runs first, then the pump starts from 5 V (§32). The PD buck fallback prefers fixed 9 V, then PPS at 9 V, then 5 V. QC3B and QC3.5 stay on the 9 V buck. Transient I²C errors stop the session through the guard and allow a 5 s retry. Eleven total errors or five consecutive pump errors latch the attachment. A completed taper also hands the source back for buck charging until detach. |
+| Selection and recovery | MiPPS runs first, then the pump starts from 5 V (§32). The PD buck fallback prefers fixed 9 V, then PPS at 9 V, then 5 V. QC3B and QC3.5 stay on the 9 V buck. A failed session hands the source to the buck's 9 V and comes back from it (§32). Five failures of the pump itself latch the attachment. A completed taper hands the source back for buck charging until the charge has fallen three points. |
 | Normal full charging | Without the 80/75% limit, valid dual-gauge evidence allows up to 4480 mV FV and selects 246 mA ITERM. Software CV trims FV in 5 mV steps and FCC in 50 mA increments near the endpoint. Status 5 can reassert charging at capacity-weighted raw SOC of 97% or less. Status 6 and 7 use a bounded restart after returning to 5 V. Sleep, detach and gauge loss restore the 4400 mV/100 mA profile, subject to the warm-cell float policy. |
 | Buck input | On qualified 5 V sources, FCC can follow ICL up to 3000 mA. DCP, FLOAT and UNKNOWN can run hardware AICL through `0x2012` and `0x2013`. A collapse within 10 s of a raised vote holds the source at its 1500 mA DCP or 1000 mA FLOAT/UNKNOWN floor for the attachment. A validated fixed 9 V PD contract can use up to 4000 mA FCC with `piano-power-hv-caps=1`, within twice the RDO-bounded input limit. |
 | QC3B and QC3.5 | Entry and regulation use measured VBUS for both pulse directions. Requests stay within 9500 mV for QC3B and 10000 mV for QC3.5. |
@@ -1574,34 +1574,41 @@ buck leaves the 5 V to the pump for at most 15 s after the authentication while 
 | Source | an APDO of at least 1.5 A that covers 2 x cell + 300 mV | the same |
 | State of charge | below 91 % (with the 80/75 limit: below 77 %) | below 91 % |
 | Cells | lowest at least 3450 mV, highest at most 4550 mV and at most the profile's float | the same |
-| Battery | 8 °C or more, below 45 °C (after a temperature stop: 10 °C and below 43 °C) | 8 °C to 55 °C, 4520 mA from 48 °C |
+| Battery | 8 °C or more, below 45 °C (after a temperature stop: 10 °C and below 40.0 °C) | 8 °C to 55 °C, 4520 mA from 48 °C |
 | Connector, die | below 50 °C, below the SC8541 start limit | no connector rule |
 | Cell current | below 7 A on each pack | the same |
 
 Battery current: the stock voltage and temperature tables, the skin and connector rows, 12.4 A in total, 3.8 A of bus current through the
 SC8541, 67 W, and the source's own current less 200 mA.
 
+How a session starts: the buck input is paused and read back, PPS is asked at 2 x cell + 300 mV, and the request is walked (2 V, 1 V, 500,
+200 or 100 mV by the error) until the bus is within -200 / +300 mV of that. The pump is then enabled. An enable that does not take is
+stopped, proven off and repeated, three times. Once the pump carries 300 mA, a source that gives voltage up at its current limit keeps it.
+
 How a session ends:
 
 | Reason | Next |
 |---|---|
-| Taper (below 3 A for three polls), detach, sleep, a USB host loan, the 80/75 hold | the buck; taper: no pump until the next attach |
-| Battery temperature, connector, total current, safety | the buck; again when back inside with a margin; the third stop is final for the attach |
-| I²C error, enable or opening failure, a missed loop deadline, a stage that switched itself off | again after 5 s; five in a row or eleven in total are final for the attach |
-| A bus above 2 x cell + 1.2 V, a lost gauge or contract, the die limit | again after 5 s; eleven in total are final |
-| No current at the start voltage, the buck not at its reduced current, no bus current while switching | again after 5 s; the second time is final |
+| Detach, sleep, a USB host loan, the 80/75 hold | the buck; the pump again when that is over |
+| Taper (below 3 A for three polls), full | the buck finishes; the pump again once the charge has fallen three points |
+| Battery at 45 °C, or too cold | the buck; the pump again below 40.0 °C and from 10 °C, however often |
+| The bus gone with the cable in, an I²C error, a contract or gauge lost, an enable, opening or start failure, no bus current, the skin or die limit | the buck's 9 V; the pump again 30, 120 and 480 s after that is up. Once the pump has carried 300 mA on this attach there is no quota; else three retries, and another PPS object starts them over |
+| A bus that rises but never reaches the start window | the buck; the pump again with another PPS object or plug-in |
+| The connector limit or the total current, the third time; five failures of the pump itself (I²C while it runs, no current after the enable or while it switches, a missed loop deadline, a stage that switched itself off) | final for the attach |
 | A protection flag of the SC8541, 11 V on the bus, 7 A in a pack, a verified adapter that is no longer verified, a pump that does not stop | final for the attach |
 
 "Final" lasts until the next plug-in, never until the next boot. After every end the pump is proven off before the voltage goes back to 5 V,
-and the buck continues from there. Each state change is one log line.
+and the buck continues from there. A retry starts from the decoded 9 V. After MiPPS the 9 V may be one nobody can decode (the firmware's
+list): that one goes back to 5 V for the retry. Each state change is one log line.
 
 Reading it without a meter: `machdep.piano_power_charge` and the `Pump` string of `PianoCharge` carry one line:
 `pump state= gate= adapter= auth= rung= ask= bus= buck= batt= cell= tbat= tconn= tskin= tdie= sessions= carried= errors= last= exits=`.
-Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason.
+Temperatures are in tenths of a degree. `carried` counts the sessions that really carried current; `exits` counts the ends by reason. After a failure
+`fail=` is the bus and current the pump measured and the voltage asked, `tries=` the retries taken and `next=` the seconds to the next one.
 
 Packaging: without the MiPPS key file no authentication ever runs, so none finishes and the pump never runs. Build with `PIANO_POWER_MIPPS=require`, stage the
 file on the ESP, and check with `tooling/k27/check-mipps-packaging.sh KC ESP_IMG`.
 
 Tablet evidence: three attended sessions on 2026-11-28 (40 s, then two ended by faults of ours that are fixed). Not yet run on a
 tablet with this policy. Host tests: `cp_session_host`, `cp_sim_host`, `cp_mca_host`, `cp_safety_invariants_host`, `cp_driver_host`,
-`charge_parity_host`, `policy_host`, `loan_settle_host`.
+`charge_parity_host`, `policy_host`, `loan_settle_host`, `pump_route_host`.

@@ -1,0 +1,24 @@
+The pump's PPS route (2026-12-27), https://github.com/yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+PPS only: SUPERVOOC, the two-pump share, the OnePlus cell tables, board values and firmware are not here.
+
+BSD-2-Clause-Patent (LICENSE):
+  drivers/soc/power/ChargeSupply.h (RetrySlots, PumpRoute) and drivers/soc/power/ChargeModel.h (pumpRoute, pumpResult, startTail,
+  supervise, the pump's withdrawal of the raised contract) -> ChargePumpRoute.h, in C, and its calls in ChargePumpSession.c, the
+  cp_reserve input of ChargePolicy.c/.h and ChargeLink.h, and PianoPower.cpp's glue. Scenarios of drivers/soc/power/tests/charge.cpp
+  and drivers/board/erhai/pump/tests/session.cpp -> tests/pump_route_host.cpp, rewritten for Piano's session, contract and policy.
+    ee5b804988f05e6addbe9989657c08994b6986c5  the route, its reserve and the tail
+    1bf65a13c1d49c070ebbafea030b0f18e9a38321  the PPS retry slots 30, 120, 480 s
+    d7942b3dab43def2982e37d3d2540e7adc58f991  the plug decides an unplug, not the port
+    71237b91ddf7e630baa902fada5ceece5ebeabea  the pump comes back under 40.0 C
+  Piano's own: a session may start from a decoded 9 V, so only the firmware-list 9 V is taken down; the recharge at three points under
+  full (stock starts one at 97 %); the 45 C exit and every trip of the SC8541.
+
+GPL-2.0-only (gpl-2.0-only/LICENSE):
+  drivers/board/erhai/pump/PumpSession.h (ppsWalk, kPpsStartRetries, kPpsPollMs, kPpsStartMv) -> gpl-2.0-only/PumpWalk.h, in C.
+    5a042266050e84f965be49668c45553b70addf6a  the PPS session
+    dbbc15a6ab127feb09e3e7fd8594f7adf3212bd7  the start the way the stock charger does it
+    (9698a8adab24876ae60c223102b064ea9c1a1b6c, delivery once the pumps carry, and 5cba58e6515bc7418b67023c15e76b4bad1b93c9, the
+    readings of a rearm: the same behaviour written in ChargePumpSession.c and ChargePumpStatus.h, no text taken)
+  That file is after OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750 cc463675855afb8702a263f415330a240f5cd919
+  vendor/oplus/kernel/charger/v2/oplus_chg_pps.c, Copyright (C) 2018-2024 Oplus, GPL-2.0-only (oplus_pps_charge_start).
+  ChargePumpSession.c includes it, so the built PianoPower carries a GPL-2.0-only part.
