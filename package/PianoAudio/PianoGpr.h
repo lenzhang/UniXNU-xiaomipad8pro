@@ -3,7 +3,7 @@
  * size in words, total size, destination and source domain, source and destination port, token, opcode) followed by the payload. This
  * is the codec and the first exchange an audio client makes: asking the DSP's audio framework manager (APM) whether the framework is
  * ready. No I/O and no waits: the owner sends the bytes, feeds back what arrives and runs the retry and answer timers.
- * UniXNU-sheng package/ShengGpr.h (UPSTREAM; hardware-verified on SM8550), unchanged but for its name. */
+ * UniXNU-sheng package/ShengGpr.h (UPSTREAM; hardware-verified on SM8550), with unbounded queries on the live link. */
 #ifndef PIANO_GPR_H
 #define PIANO_GPR_H
 #include <stdint.h>

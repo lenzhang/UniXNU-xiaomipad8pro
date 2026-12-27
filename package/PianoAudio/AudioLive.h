@@ -251,7 +251,7 @@ typedef struct {
     int spk_prot;                        /* piano-audio-spk: speaker protection asked for from the first start */
     AudioLiveSpk *spk_state;             /* its state, the owner's (zeroed, kept for the boot); null: passthrough only */
     int duplex_hold;                     /* piano-audio-duplex-hold: audio_live_hold_select's mask from the first start (0 off) */
-    int lpi_playback;                    /* piano-audio-lpi=1: use the deeper speaker region */
+    int lpi_playback;                    /* legacy FIFO geometry used by the host replay */
     int miplay;                          /* piano-audio-miplay: audio_live_miplay_select's request from the first start (0 off) */
     int spk_probe;                       /* piano-audio-spk-probe=1: audio_live_spk_probe's requests are taken (0: ignored) */
     int mic_late_recovery;               /* piano-audio-mic-late-recovery=1: old Mic late stops expire after clean capture (0: kept) */

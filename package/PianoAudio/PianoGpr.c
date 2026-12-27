@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
-/* UniXNU-sheng package/ShengGpr.c (UPSTREAM), unchanged but for the header's name. */
+/* UniXNU-sheng package/ShengGpr.c (UPSTREAM), with unbounded queries on the live link. */
 #include "PianoGpr.h"
 
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}

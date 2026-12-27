@@ -53,7 +53,7 @@ typedef struct {
 } AudioDspGuard;
 void adg_init(AudioDspGuard *g, uint32_t settle_ms);
 int adg_observe(AudioDspGuard *g, const AdgObservation *o, uint32_t now_ms);
-/* An error of ours (a refused command, a late period, a DSP that stopped answering): off for the rest of the boot. */
+/* Stop this guard. A new DSP session initializes a fresh guard. */
 void adg_trip(AudioDspGuard *g, int reason);
 const char *adg_reason(int reason);
 

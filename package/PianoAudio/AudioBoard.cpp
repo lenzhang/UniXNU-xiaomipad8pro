@@ -414,7 +414,7 @@ void publish(void *) { dsb(); }
 
 bool dmaSetup(AudioSessionOps &ops)
 {
-  const uint64_t pa = PIANO_DSP_MEMORY_AUDIO, bytes = gArgs.lpiPlayback ? AUDIO_DMA_LPI_BYTES : AUDIO_DMA_BYTES;
+  const uint64_t pa = PIANO_DSP_MEMORY_AUDIO, bytes = AUDIO_DMA_BYTES;
   // The PCM buffers belong to the fixed Audio slice of the CDSP reservation.
   const char *why = nullptr;
   if (!pianoram::firmwareReserved(pa, bytes, pianoram::managedPageNumber, nullptr, &why)) {

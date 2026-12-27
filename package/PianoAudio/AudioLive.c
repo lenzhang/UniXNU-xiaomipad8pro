@@ -1553,8 +1553,8 @@ static void stream_begin(AudioLive *l, uint32_t now)
     l->spk_state = LiveRunning;
     l->mon_stopping = l->live_bad = 0;
     l->mon_at = now - SPK_MONITOR_MS;   /* the first battery voltage and live data at once */
-    LOG(l, "live: speaker: stream up: 10 ms periods, %u in flight, the ring's target %u frames; ceiling %d, gain %u; %u silent periods "
-        "first, the amplifiers muted", depth, AUDIO_LIVE_TARGET, l->chain.ceiling, l->cfg.gain, AUDIO_UNMUTE_PERIODS);
+    LOG(l, "live: speaker: stream up: 10 ms periods, %u in flight, %s, ceiling %d, gain %u, %u silent periods first, amplifiers muted",
+        depth, l->cfg.output.pull ? "WRITE_DONE clock" : "FIFO", l->chain.ceiling, l->cfg.gain, AUDIO_UNMUTE_PERIODS);
     if (l->prot_active)
         LOG(l, PROT ": up: SP_RX protects the four speakers; battery voltage and live data every %u ms", SPK_MONITOR_MS);
     if (l->mip_active)
@@ -3148,10 +3148,9 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     if (!l->started_at) {
         l->started_at = now_ms ? now_ms : 1;
         const int db10 = fs19xx_gain_db10(l->cfg.gain);
-        LOG(l, "live: level %u: the Speaker%s on the DSP: playing gain %u (-%d.%d dB, cap %u), ceiling %d (max %d), master volume %s; down after "
-            "%u ms without sound; ports %s", l->cfg.level, l->cfg.mic ? " and the Mic" : "", l->cfg.gain, -db10 / 10, -db10 % 10,
+        LOG(l, "live: level %u: the Speaker%s on the DSP: playing gain %u (-%d.%d dB, cap %u), ceiling %d (max %d), master volume %s, ports %s", l->cfg.level, l->cfg.mic ? " and the Mic" : "", l->cfg.gain, -db10 / 10, -db10 % 10,
             live_gain_cap(l), l->cfg.ceiling, l->cfg.level >= 9 ? AUDIO_CEILING_MAX : AUDIO_CEILING_TEST, l->cfg.level >= 9 ? "on" : "off (level 9)",
-            l->cfg.idle_ms, l->ports->name);
+            l->ports->name);
     }
     l->now = l->amps->now_ms = now_ms;
     l->amp_bus_used = l->amp_tried = 0;

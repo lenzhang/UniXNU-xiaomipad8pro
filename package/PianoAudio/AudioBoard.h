@@ -63,7 +63,6 @@ struct BoardArgs {
   uint32_t smmu;        // 0: the SMMU is left alone (the streams must bypass already)
   int micRoute;        // level 10: initial signed capture route
   uint32_t micGain;     // level 10: the VA decimators' gain (AudioVa.h: 0..124, 84 = 0 dB; 0 means the default 124)
-  bool lpiPlayback;
   void (*wakeOwner)();  // first newly available data wakes an already open stream
   int presetAny;        // same legacy ESP policy as level 5
 };

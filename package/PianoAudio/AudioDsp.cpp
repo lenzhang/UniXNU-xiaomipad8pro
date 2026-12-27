@@ -979,7 +979,7 @@ void registerOwnerStats()
     sysctl_register_oid(&gOwnerOid);
 }
 
-// For the rest of the boot (until PianoPower's health stops it): the live paths on the session's hardware.
+// The live owner keeps the device requests while the DSP is away.
 __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
 {
     AudioLiveConfig lc;
@@ -1251,7 +1251,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     ops.log = sessionLog;
     ops.send = sessionSend;
     const pianoaudio::BoardArgs b = {a->level, a->smmu, a->micRoute, a->micGain,
-                                   false, liveWake, c.preset_any};
+                                   liveWake, c.preset_any};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);
     if (a->level >= 5) registerAmps();

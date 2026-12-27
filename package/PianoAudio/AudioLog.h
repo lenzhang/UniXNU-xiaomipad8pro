@@ -15,7 +15,7 @@ extern "C" uint32_t piano_audio_log_dropped(void);
 extern "C" int piano_audio_dsp_link(uint32_t wait_s, uint32_t settle_ms, int ports, int try_ports, char *summary, size_t size);
 
 // AudioDsp.cpp: levels 4-7 (AudioSession.h) after level 2, or level 5 alone without the DSP (dsp 0); then, from piano-audio=8,
-// levels 8-10 (AudioLive.h) for the rest of the boot when levels 4-6 passed. The arguments as parsed.
+// levels 8-10 (AudioLive.h) on the prepared local hardware. The arguments as parsed.
 struct PianoAudioLevelArgs {
   uint32_t level;                     // 4..10
   int dsp;                            // level 2 reached "APM ready" in this boot
@@ -75,8 +75,7 @@ inline bool piano_audio_spk_probe_enabled(const char *args)
 // "Mic (noise reduced)" plug-in opens (shared: AudioLive.h's AudioLiveShared); wake() runs the live thread at an open or close.
 // 0, or -1 (no memory; no tap this boot).
 extern "C" int piano_audio_tap_publish(void *shared, void (*wake)(void));
-// Runs until the levels are done (levels 4-7 bounded; levels 8-10 for the rest of the boot, until PianoPower's health stops
-// them); the summary for the log and ioreg. 0 when every level that ran passed.
+// Runs until the levels are done (levels 4-7 bounded; levels 8-10 across channel restarts); the summary for the log and ioreg. 0 when every level that ran passed.
 int piano_audio_levels(const PianoAudioLevelArgs *args, char *summary, size_t size);
 // AudioDsp.cpp: the dsp transport's shared state (levels 8-10), made once before the devices are published; volume_percent is the
 // master volume of level 9 (piano-audio-volume); mic_dual applies the boot's mic-dual1 default (audio_live_shared_init's 1, or 0
