@@ -31,7 +31,10 @@ logged = re.search(r"^static bool panLogged.*$", source, re.M)
 (out / "portcharge_code.inc").write_text((logged.group() + "\n" if logged else "") + "".join(
     function(n) for n in ("cancelPan", "requeuePan", "serviceMca", "pumpMca", "cpAnswered", "filterCpWrites", "relinkMca",
                           "sourceSettleView", "channelReceive")) +
-    "".join(function(n, True) for n in ("panUnanswered", "pumpCharger", "publishPort", "publishVotes")))
+    "".join(function(n, True) for n in ("panUnanswered", "pumpCharger")))
+votes = function("publishVotes", True)
+(out / "portcharge_votes.inc").write_text(
+    "#define PORTCHARGE_VOTES 1\n" + between("static const char *iclVote(", "\n}\n") + votes if votes else "")
 (out / "portcharge_next.inc").write_text(
     between("if (fCycleDue && fCycleDue < next) next = fCycleDue;", "if (fPolicyOn && now + floorMs < next) next = now + floorMs;"))
 (out / "portcharge_fwset.inc").write_text(

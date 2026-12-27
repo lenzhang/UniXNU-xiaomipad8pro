@@ -46,6 +46,14 @@ using namespace pianopower;
 
 // ---- the kernel's side
 struct IOLock {};
+struct OSNumber {uint64_t v; static OSNumber *withNumber(uint64_t v, unsigned) {return new OSNumber{v};} void release() {delete this;}};
+struct OSString {std::string v; static OSString *withCString(const char *v) {return new OSString{v};} void release() {delete this;}};
+struct OSDictionary {
+  std::map<std::string, uint64_t> number;
+  std::map<std::string, std::string> text;
+  void setObject(const char *k, const OSNumber *v) {number[k] = v->v;}
+  void setObject(const char *k, const OSString *v) {text[k] = v->v;}
+};
 struct IOSimpleLock {};
 typedef void *event_t;
 #define IOLockLock(l) ((void)(l))
@@ -77,6 +85,7 @@ struct Args {bool dpLive = false, mipps = true, reverseVbus = false, sourceLease
 PianoMipps gMipps;
 bool gMippsActive;
 uint64_t gMippsDoneMs;
+[[maybe_unused]] uint64_t gMippsAttachMs;
 Sc8541 *gCpHook;
 void *gIo;
 IOLock gLock;
@@ -199,6 +208,7 @@ class PianoPower {
   void filterCpWrites(uint64_t now);
   void relinkMca(uint64_t now, const char *why);
   void sourceSettleView(bool &settled, bool &forward) const;
+  void publishVotes(OSDictionary *d);
   static void channelReceive(void *context, const uint8_t *data, uint32_t length);
 
   void serviceSource(uint64_t) {}
@@ -218,6 +228,7 @@ class PianoPower {
   bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false) const {return standard;}
 };
 #include "portcharge_code.inc"
+#include "portcharge_votes.inc"
 
 namespace {
 // The worker's loop: it runs for a message, for the deadlines run() computes, and never otherwise; the offer watch runs on the DSP
@@ -268,13 +279,14 @@ struct Bench {
   void run(uint64_t ms)
   {
     for (const uint64_t end = gNow + ms; gNow < end; ++gNow) {
-      if (gNow >= offerDue) if (const uint32_t d = piano_power_offer_poll()) offerDue = gNow + d;
       for (size_t i = 0; i < gFw.replies.size();) {
         if (gFw.replies[i].at > gNow) {++i; continue;}
         const auto m = gFw.replies[i].data;
         gFw.replies.erase(gFw.replies.begin() + long(i));
         deliver(m);
+        offerDue = 0;                                 // adspThread polls the watch after every doorbell
       }
+      if (gNow >= offerDue) if (const uint32_t d = piano_power_offer_poll()) offerDue = gNow + d;
       if (gNow >= held && (p.fRingCount || p.fLinkChanged || gNow >= next)) pass();
     }
   }
@@ -560,6 +572,103 @@ void lifecycle()
   CHECK(sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1 && sentPan(PIANO_MCA_PAN_ACK, 0).empty());
 }
 
+// The model's distance from the source folding back to the zero limit, over the poll's phase and the firmware's read time, with the
+// worker held all along. These are the model's milliseconds, not the tablet's.
+void foldTiming()
+{
+  gCase = "foldback timing";
+  uint64_t first = ~0ull, last = 0, effect = 0;
+  for (const unsigned read : {5u, 20u, 80u, 150u}) {
+    for (unsigned phase = 0; phase < 100; phase += 5) {
+      Bench b;
+      b.settle();
+      gFw.readLatency = read;
+      watchOffer(b.p.fChannel, (9000u / 20) << 16 | 3000u / 50);
+      b.run(400 + phase);
+      gFw.offerMa = 2950;
+      gFw.sent.clear();
+      gFw.iclAt = 0;
+      b.held = gNow + 1000;
+      const uint64_t folded = gNow;
+      b.run(1000);
+      uint64_t zero = 0;
+      for (const auto &s : gFw.sent)
+        if (!zero && get32(&s.data[8]) == PIANO_MCA_OP_WRITE && get32(&s.data[12]) == PIANO_MCA_ICL) zero = s.at;
+      CHECK(zero && gFw.iclAt && zero - folded <= 200 + read);
+      first = std::min(first, zero - folded);
+      last = std::max(last, zero - folded);
+      effect = std::max(effect, gFw.iclAt - folded);
+#ifdef PORTCHARGE_VOTES
+      CHECK(gTimes.folds && gTimes.zeroAt == zero && gTimes.offerMs == read && gTimes.ackAt == gFw.iclAt);
+#endif
+      watchOffer(nullptr, 0);
+    }
+  }
+  std::printf("  model: zero limit issued %llu to %llu ms after the foldback, in effect by %llu ms, the worker held throughout\n",
+              (unsigned long long)first, (unsigned long long)last, (unsigned long long)effect);
+}
+
+#ifdef PORTCHARGE_VOTES
+void votes()
+{
+  gCase = "published votes";
+  gTimes = {};
+  Bench b;
+  gFw.portLatency = 70;
+  b.settle();
+  const auto shown = [&] {OSDictionary d; b.p.publishVotes(&d); return d;};
+  b.p.fLink.plan.icl_why = PIANO_CHG_ICL_CONN;
+  OSDictionary d = shown();
+  CHECK(d.text["ICLVote"] == "connector hot" && !d.text.count("PumpInputVote"));
+  CHECK(d.number["PortAnswerMs"] == 70 && d.number["PortAnswerMaxMs"] == 70 && !d.number["PortOwed"]);
+  CHECK(d.number["OfferZeroSentMs"] == ~0u && d.number["OfferZeroAckMs"] == ~0u && d.number["OfferZeroReadMs"] == ~0u);
+  gFw.mutedPorts = 4;
+  b.notify(2);
+  b.run(3500);
+  d = shown();
+  CHECK(d.number["PortUnanswered"] == 3);
+  CpSession &s = b.session;
+  gCpSess = &s;
+  const struct {unsigned budget, apdo, mv, ma; const char *vote;} rows[] = {
+    {4100, 5000, 9000, 4100, "standard source"}, {5000, 6000, 9000, 5000, "verified, read again due"},
+    {6000, 6100, 9000, 6000, "verified source"}, {6000, 3000, 9000, 3000, "source offer"}, {6000, 6100, 11400, 5877, "67 W"}};
+  for (const auto &r : rows) {
+    s.st.state = PIANO_CPS_CC;
+    s.st.req_mv = r.mv;
+    s.sys.apdo_ma = r.apdo;
+    s.drv.source_budget_ma = r.budget;
+    s.plan.out.req_valid = PIANO_CP_REQ_BUCK;
+    d = shown();
+    CHECK(d.text["PumpInputVote"] == r.vote && d.number["PumpInputVoteMA"] == r.ma && d.text["ICLVote"] == "pump session");
+  }
+  s.st.state = PIANO_CPS_IDLE;
+  s.attachMs = 2000; s.sessionStartMs = 5500; s.stopProofMs = 90;
+  gMippsAttachMs = 2000; gMippsDoneMs = 4000;
+  d = shown();
+  CHECK(d.text["PumpInputVote"] == "none" && !d.number["PumpInputVoteMA"]);
+  CHECK(d.number["PumpStartMs"] == 3500 && d.number["PumpStopProofMs"] == 90 && d.number["MiPPSProofMs"] == 2000);
+  s.attachMs = 9000;                                  // another attach: the old session's start says nothing about it
+  CHECK(!shown().number["PumpStartMs"]);
+  // The fold's own times, down to the worker's read-back.
+  watchOffer(b.p.fChannel, (9000u / 20) << 16 | 3000u / 50);
+  b.run(300);
+  gFw.offerMa = 2950;
+  b.run(300);
+  b.p.fCycleDue = gNow;
+  b.next = gNow;
+  b.run(1500);
+  d = shown();
+  std::printf("  model: zero limit sent %llu, answered %llu, read back %llu ms after the fold was seen\n",
+              (unsigned long long)d.number["OfferZeroSentMs"], (unsigned long long)d.number["OfferZeroAckMs"],
+              (unsigned long long)d.number["OfferZeroReadMs"]);
+  CHECK(d.number["OfferFolds"] == 1 && d.number["OfferZeroSentMs"] <= 1 && d.number["OfferZeroAckMs"] <= 61);
+  CHECK(d.number["OfferZeroReadMs"] >= d.number["OfferZeroAckMs"] && d.number["OfferZeroReadMs"] < 1500);
+  for (const auto &t : d.text) for (const char *no : {"dapter", "erial", "key"}) CHECK(t.second.find(no) == std::string::npos);
+  gCpSess = nullptr;
+  gMippsAttachMs = gMippsDoneMs = 0;
+}
+#endif
+
 // ---- admission: what the firmware set and the source say, never a name
 void admissionArgs()
 {
@@ -616,6 +725,10 @@ int main(int argc, char **argv)
     {"unanswered", unansweredPort}, {"ports", otherPorts}, {"foldback-pps", [] {foldback(PIANO_MCA_PPS, (9000u / 20) << 16 | 3000u / 50);}},
     {"foldback-icl", [] {foldback(PIANO_MCA_ICL, 1500);}}, {"foldback-lost", [] {foldback(PIANO_MCA_ICL, 1500, true);}}, {"cancelled", cancelled},
     {"queue", queueFull}, {"reverse", reverseHold},
+    {"fold-timing", foldTiming},
+#ifdef PORTCHARGE_VOTES
+    {"votes", votes},
+#endif
     {"lifecycle", lifecycle}, {"admission", admission}};
   for (const auto &c : cases) {
     if (!only.empty() && only != c.name) continue;
