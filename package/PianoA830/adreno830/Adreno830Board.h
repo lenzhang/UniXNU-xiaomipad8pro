@@ -58,7 +58,7 @@ enum Adreno830Knob : uint32_t {
      *    profile kept, and the DCVS ceiling is GMU level n (n beyond the table: its top) instead of 342 MHz, still under the
      *    ACD-off 734 MHz ceiling, an explicit pagani-gpu-dcvs-max and the thermal rule (A830Dcvs). In the design profile
      *    (whose table is already whole) n is only that ceiling.
-     *  - pagani-gpu-irq=1: S8 attaches GPU interrupt 332 as the design does and unmasks the ring fence interrupt only
+     *  - pagani-gpu-irq=1: S8 attaches GPU interrupt 332 as the design does and unmasks the rings' two, fence and switch
      *    (A830IrqConfig::own_mask), so fence waits wake on it; a refused attach or a fence interrupt that never arrives
      *    leaves the polled fences of the first round (irq_off bit 0), never a failure. No effect in the design profile
      *    (332 is its hard dependency there). */

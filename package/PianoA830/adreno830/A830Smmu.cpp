@@ -726,7 +726,7 @@ bool A830Smmu::acknowledgeFault(uint32_t off,uint32_t fsr)
         (!write32(off+A830_SMMU_CB_RESUME,A830_SMMU_RESUME_TERMINATE) && !barrier());
     return cleared && resumed;
 }
-bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries,
+bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint8_t ring,uint32_t completed,uint32_t issued,uint32_t recoveries,
                            bool firstWatchdogFault)
 {
     const uint32_t off=cbOffset(b.cb);
@@ -736,7 +736,7 @@ bool A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
-    fault.firstWatchdogFault=firstWatchdogFault;fault.sampled=sampled;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
+    fault.firstWatchdogFault=firstWatchdogFault;fault.sampled=sampled;fault.ring=ring;fault.completed=completed;fault.issued=issued;fault.recoveries=recoveries;
     if(b.cb==config_.cb_gpu) {
         b.probe_far=fault.far;b.probe_fsr=fsr;
     }
@@ -844,15 +844,15 @@ void A830Smmu::contextIrq(void *context)
     if(!access.acquired || !b->enabled || !s->irqUsable(*b))return;
     /* The jobs in flight right now, before any register read (M14 P0): the faulting one is among them unless it completed in the
      * few microseconds since the fault. */
-    uint32_t completed=0,issued=0;
+    uint8_t ring=0;uint32_t completed=0,issued=0;
     const uint32_t recoveries=s->config_.status?__atomic_load_n(&s->config_.status->recoveries,__ATOMIC_RELAXED):0;
     const bool sampled=s->config_.platform.fences!=nullptr;
-    if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&completed,&issued);
+    if(sampled)s->config_.platform.fences(s->config_.platform.cookie,&ring,&completed,&issued);
     const uint32_t off=s->cbOffset(b->cb);
     __atomic_fetch_add(&b->irqs,uint64_t(1),__ATOMIC_RELAXED);
     uint32_t fsr=0;
     if(s->read32(off+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault)) {s->stormGuard(*b,false);return;}
-    s->recordFault(*b,fsr,false,sampled,completed,issued,recoveries);
+    s->recordFault(*b,fsr,false,sampled,ring,completed,issued,recoveries);
     if(s->config_.platform.fault_notify)s->config_.platform.fault_notify(s->config_.platform.cookie);
     uint32_t again=0;
     const bool progress=!s->read32(off+A830_SMMU_CB_FSR,&again) && (!(again&kFault) || (again&kFault)!=(fsr&kFault));
@@ -888,12 +888,12 @@ void A830Smmu::checkPendingFault(Bank &b,bool watchdog)
     uint32_t fsr=0;
     if(read32(cbOffset(b.cb)+A830_SMMU_CB_FSR,&fsr) || !(fsr&kFault))return;
 
-    uint32_t completed=0,issued=0;
+    uint8_t ring=0;uint32_t completed=0,issued=0;
     const bool sampled=config_.platform.fences!=nullptr;
-    if(sampled)config_.platform.fences(config_.platform.cookie,&completed,&issued);
+    if(sampled)config_.platform.fences(config_.platform.cookie,&ring,&completed,&issued);
     const uint32_t recoveries=config_.status?__atomic_load_n(&config_.status->recoveries,__ATOMIC_RELAXED):0;
     const bool first=watchdog && __atomic_fetch_add(&b.watchdog_faults,uint64_t(1),__ATOMIC_RELAXED)==0;
-    recordFault(b,fsr,true,sampled,completed,issued,recoveries,first);
+    recordFault(b,fsr,true,sampled,ring,completed,issued,recoveries,first);
     if(config_.platform.fault_notify)config_.platform.fault_notify(config_.platform.cookie);
 }
 uint32_t A830Smmu::probeFault(uint64_t *far)

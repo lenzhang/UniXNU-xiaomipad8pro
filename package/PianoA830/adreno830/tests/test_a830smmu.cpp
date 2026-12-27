@@ -251,7 +251,7 @@ static void takeOverCases(uint32_t aperture_gib)
      * K90 wrote ACTLR 0x303 (with CACHE_LOCK kept the write is only recorded: readbackCases). */
     model.boot(31+aperture_gib,0x2,!annibale());
     A830Smmu smmu;
-    host.fenced=true;host.completed=7;host.issued=9;   /* the ring's fences the 710 top half reads first (M14 P0) */
+    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;   /* the ring's fences the 710 top half reads first (M14 P0) */
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess);
     CHECK(smmu.survey(nullptr)==kIOReturnSuccess && smmu.releaseCacheLock()==kIOReturnSuccess);
     CHECK(smmu.clearGlobalFault()==kIOReturnSuccess);
@@ -296,7 +296,7 @@ static void takeOverCases(uint32_t aperture_gib)
     CHECK(gpuReport.streams==2 && gpuReport.table_pages==(aperture_gib==16?8209u:aperture_gib==4?2053u:1027u));
     CHECK(gpu.apertureBytes()==(uint64_t(aperture_gib)<<30) && gpu.inputBits()==(aperture_gib==16?34u:32u));
     CHECK(gpu.smmu().arena()->bytes==gpu.apertureBytes() && gpu.smmu().stateHandle()->tables.table_pages==gpuReport.table_pages);
-    CHECK(wcPages-wcBefore==(0x1C000+0x7000+0x8000+3*0x1000)/4096);   /* every kernel buffer write-combined */
+    CHECK(wcPages-wcBefore==(0x1C000+0x7000+4*0x1000+4*(0x8000+0x1000+0xE00000))/4096);   /* every kernel buffer write-combined */
     CHECK(model.at(0x800)==0x80000000 && model.at(0xC00)==0x300 && model.at(0x800+12)==0x80000001 && model.at(0xC00+12)==0x300);
     CHECK(model.at(cb0+0x30)==tcrOf0(aperture_gib) && model.at(cb0)==sctlrRead(0) && model.at(cb0+4)==0x303 && model.at(cb0+0x38)==mair0());
     CHECK(gpuReport.program.actlr==0x303 && gpuReport.program.actlr_read==0x303 && smmu.bankState(0)->actlr_written);
@@ -388,7 +388,7 @@ static void takeOverCases(uint32_t aperture_gib)
         CHECK(!strncmp(line,"gpu fault cb12 far ",19));
     }
     /* The IRQ carries the ring's fences. */
-    CHECK(seen[0].sampled && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
+    CHECK(seen[0].sampled && seen[0].ring==2 && seen[0].completed==7 && seen[0].issued==9 && host.fence_reads==1);
     model.fault(0,0x2,0x20002000,0);   /* still pending while the VM maps and unmaps: nothing polls it */
     CHECK(!big.allocate(0x202000,36,false,0x202000));   /* 514 pages: more than the 512 a page-by-page invalidation covers */
     uint64_t bigHandle=0;

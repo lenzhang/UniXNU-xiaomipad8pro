@@ -161,7 +161,9 @@ void native_adreno_note_page_fault(const struct A830SmmuFault &fault);
  * command words at the IBs hold; it prints only, after native_adreno_note_page_fault, in the same thread context. */
 struct NativeAdrenoFaultDetail {
     uint64_t far;
-    uint32_t index,lines,completed,issued;
+    uint32_t index,lines;
+    uint8_t ring;                 /* the one the CP is on, with its own numbers */
+    uint32_t completed,issued;
     bool ibs;
     uint32_t rptr;
     uint64_t ib1[2],ib2[2];

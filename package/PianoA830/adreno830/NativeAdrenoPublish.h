@@ -14,7 +14,7 @@
  * device-level fault hooks (page-fault attribution, global loss, recovery, retire) are in NativeAdrenoStatus.h. */
 class NativeAdrenoVm;
 class NativeAdrenoSubmit;
-class NativeAdrenoRing;
+class A830Rings;
 class NativeAdrenoTimer;
 struct NativeAdrenoRingClock;
 struct NativeAdrenoAbiDeviceInfo;
@@ -248,8 +248,8 @@ static inline unsigned NativeAdrenoFaultIbSlot(const NativeAdrenoPlaceMap &place
     return owner;
 }
 /* What the jobs in flight at a CB0 page fault say next to its FAR window (M14 P0, ARCHITECTURE 4.12.3): a verdict that is counted
- * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the fences in (completed, issued]
- * the interrupt's top half read (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so
+ * (native_adreno_fault_attribution, the meter line's pf), never charged. ranges: the client ranges of the jobs in (completed, issued] of
+ * the ring the CP ran, as the interrupt's top half read them (NativeAdrenoSubmit::rangesInFlight; known: that answer exists). Every client switch drains the ring, so
  * one connection alone in flight is normally the one whose job made the access: alike, it is the connection whose window holds FAR
  * (far_slot); apart, it is another one, or FAR lies in no window (far_slot NativeAdrenoNoPlace: the kernel range, a free window);
  * undecided, nothing or several connections were in flight or the history cannot say; polled, the poll found the fault (no fences at
@@ -270,12 +270,12 @@ static inline NativeAdrenoFaultVerdict NativeAdrenoFaultVerdictFor(unsigned far_
  * counts[NativeAdrenoFaultVerdicts]. Returns that place, NativeAdrenoNoPlace for nobody. Thread context (the history takes the Ring
  * lock). */
 template<class Places,class Submit>
-static inline unsigned NativeAdrenoFaultNote(const Places &places,const Submit *submit,uint64_t far,uint32_t completed,
-    uint32_t issued,bool sampled,volatile uint32_t *counts)
+static inline unsigned NativeAdrenoFaultNote(const Places &places,const Submit *submit,uint64_t far,uint8_t ring,
+    uint32_t completed,uint32_t issued,bool sampled,volatile uint32_t *counts)
 {
     const unsigned slot=places.at(far);
     NativeAdrenoRanges ranges;
-    const bool known=sampled && submit && submit->rangesInFlight(completed,issued,&ranges)==kIOReturnSuccess;
+    const bool known=sampled && submit && submit->rangesInFlight(ring,completed,issued,&ranges)==kIOReturnSuccess;
     const NativeAdrenoFaultVerdict verdict=NativeAdrenoFaultVerdictFor(slot,sampled,known,ranges);
     counts[verdict]=counts[verdict]+1;
     return slot;
@@ -536,7 +536,7 @@ extern "C" {
  * Fence waits (WaitFence, and the submit retry of a caller with nothing in flight) sleep in the ring's completion wait without
  * any lock of the shell (NativeAdrenoRing::observeFence): A830Fence::wait once the orchestrator installed it as the ring's waiter
  * (NativeAdrenoRing::setWaiter, ARCHITECTURE 4.13.3), else polling with the clock's idle hook. */
-IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,
+IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit *submit,A830Rings *rings,
     const NativeAdrenoRingClock *clock,const NativeAdrenoTimer *timer,const NativeAdrenoAbiDeviceInfo *info,
     uint32_t input_bits,uint32_t output_bits);
 /* The two hooks Adreno830Status.cpp calls (weak empty defaults there, the definitions here; thread context, never a hot path):

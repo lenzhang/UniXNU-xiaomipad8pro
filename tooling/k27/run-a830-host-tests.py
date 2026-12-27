@@ -174,8 +174,7 @@ def publish_test(root, out, name, text, plain):
 def submit_close_test(root, out, plain):
     source = (root / 'NativeAdrenoPublish.cpp').read_text()
     methods = []
-    for name in ('AGXDeviceUserClient::clientClose(', 'AGXDeviceUserClient::submitJob(', 'AGXDeviceUserClient::submit(',
-                 'void native_adreno_dispatch_refresh('):
+    for name in ('AGXDeviceUserClient::clientClose(', 'AGXDeviceUserClient::submitJob(', 'AGXDeviceUserClient::submit('):
         signature = source.index(name)
         start = source.rfind('\n', 0, signature) + 1
         end = source.index('\n}\n', start) + 3

@@ -438,11 +438,11 @@ int main()
         CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==4 && op(ring[2])==0x14 && ring[6]==3);
         // The ring's fabricated completion of fence 3 cannot certify the
         // failed render or a swap first observed after recovery.
-        epoch.endReset(last);
+        epoch.endReset(r.lastSubmitted());
         const auto newRender=sample();
         CHECK(newRender.fresh() && !newRender.covers(failed) && !newRender.covers(newRender));
         auto fabricated=newRender;
-        fabricated.issued=fabricated.completed=last;
+        fabricated.issued=fabricated.completed=r.lastSubmitted();
         CHECK(!fabricated.fresh() && !newRender.covers(fabricated));
         memptrs[1]=fence;
         CHECK(sample().covers(newRender));
@@ -555,7 +555,7 @@ int main()
     {
         constexpr uint32_t R=NativeAdrenoRingSourceRender,E=NativeAdrenoRingSourceExternal,K=NativeAdrenoRingSourceKernel,
             C=NativeAdrenoRingStampContext;
-        const uint32_t one[1]={0x1234};uint32_t fence=0,last=0;
+        const uint32_t one[1]={0x1234};uint32_t fence=0;
         std::vector<uint32_t> words[2];
         for(unsigned i=0;i<2;++i) {
             reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);r.setWaiter(&stampingHook);

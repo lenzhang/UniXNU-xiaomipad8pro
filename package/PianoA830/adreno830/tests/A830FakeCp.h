@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <vector>
+#include <sys/mman.h>
 #ifndef CHECK
 #define CHECK(x) do {if(!(x)) {std::fprintf(stderr,"%s:%d: %s\n",__FILE__,__LINE__,#x);std::exit(1);}} while(0)
 #endif
@@ -23,7 +24,7 @@
 class FakeCp {
     enum : uint32_t {RingWords=GpuRingBytes/4};
     enum : uint64_t {Packet=100,Slice=100000,Pause=100000};   /* ns: one packet; how long a long IB runs per step; a settle() without work */
-    struct Free {void operator()(uint8_t *memory) const {std::free(memory);}};
+    struct Free {size_t bytes=0;void operator()(uint8_t *memory) const {munmap(memory,bytes);}};
     std::unique_ptr<uint8_t,Free> pages_[GpuBufferCount];
     NativeAdrenoGpuBuffer buffers_[GpuBufferCount]{};
     /* The CP: its registers, and what it knows of the ring it runs, or left. */
@@ -118,8 +119,9 @@ public:
         a830HostManualCalls(true);
         a830HostClock(&clock_);
         const auto make=[&](unsigned buffer,uint64_t iova,uint64_t bytes) {
-            pages_[buffer].reset(static_cast<uint8_t *>(std::aligned_alloc(4096,bytes)));
-            std::memset(pages_[buffer].get(),0,bytes);
+            void *const memory=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANON,-1,0);   /* zero, and there once touched */
+            CHECK(memory!=MAP_FAILED);
+            pages_[buffer]=std::unique_ptr<uint8_t,Free>(static_cast<uint8_t *>(memory),Free{size_t(bytes)});
             buffers_[buffer]={0,bytes,iova,pages_[buffer].get()};
         };
         make(GpuBufferSmmuInfo,GpuSmmuInfoIova,GpuPageBytes);
@@ -227,6 +229,23 @@ public:
                 return true;
             }
         }
+    }
+    /* For a test that says itself how far the GPU got, and runs nothing: ring's submissions up to number are over. */
+    void finished(unsigned ring,uint32_t number)
+    {
+        volatile uint32_t *const shadow=memptrs(ring);
+        Ring &r=rings_[ring];
+        r.save=buffers_[GpuBufferRecord+ring].iova;    /* each of them said where the ring is kept */
+        if(number==rings[ring].lastSubmitted()) {
+            r.at=rings[ring].writeIndex();
+            if(ring==loaded_)r.wptr=r.at;
+            else reinterpret_cast<Record *>(pages_[GpuBufferRecord+ring].get())->rptr=r.at;
+            shadow[0]=r.at;
+        }
+        shadow[3]=number;
+        __atomic_store_n(&shadow[1],number,__ATOMIC_RELEASE);
+        if(leaving() && rings_[loaded_].at==rings_[loaded_].wptr)change();
+        else interrupt();
     }
     void settle() {while(a830HostRunCalls(false)) {}}
     /* step() and the interrupt it raised. */

@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* A CPU lock of an IOSurface waits for the GPU jobs that write it (NativeAdrenoSurfaceSync.h): the real user client core, submit
  * object, ring, fence and IOSurface side over the SMMU model, a CP driven by hand and a model of IOSurface's device caches.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoSmmuContext.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp A830Fence.cpp A830Irq.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoSmmuContext.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp A830Fence.cpp A830Irq.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "XnuMemoryFixture.h"
 #include "../A830Emergency.h"
 #include "A830FakeGpu.h"
 #include "A830Fence.h"
 #include "A830HostSched.h"
 #include "A830SmmuModel.h"
+#include "JobsDone.h"
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoUserClient.h"
 #include "../../../include/PianoDisplayProducer.h"
@@ -51,31 +52,47 @@ template<class F> bool eventually(F &&f)
 }
 void settle() {std::this_thread::sleep_for(std::chrono::milliseconds(30));}
 
-/* The GPU: the ring's memory, a completed fence the test moves, and the driver state the publish shell adds (the reset epoch, the
- * recovery gate, the loss). */
+/* The GPU: the rings, whose jobs end when the test says so, and the driver state the publish shell adds (the reset epoch, the recovery
+ * gate, the loss). */
 struct Gpu {
     A830SmmuModel model;
+    FakeCp cp;
     NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     A830Fence fence;
-    uint32_t regs[0x1000]{},ringmem[8192]{},fences[1024]{};
+    std::vector<uint32_t> packets=std::vector<uint32_t>(NativeAdrenoSubmitReplayStoreWords);
     pianodisplay::Epoch epoch;
     std::atomic<bool> recovering{false},lost{false};
     std::atomic<uint64_t> skew_us{0};   /* moves the waiter's clock ahead (the stall detector) */
     std::atomic<uint64_t> still_us{0};  /* the waiter's clock without the host's own time, which a busy host lets run between two looks */
     std::atomic<uint32_t> moved{0};     /* the command processor got on within a job (A830Fence::progress) */
     NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
-    std::mutex connections;             /* stands for the locks the publish shell attaches to the submit object */
+    std::recursive_mutex locks[3];      /* those the publish shell attaches to the submit object */
 
-    uint32_t completed() const {return __atomic_load_n(&fences[1],__ATOMIC_ACQUIRE);}
-    /* The CP wrote the fence after its cache clean, and the interrupt woke the waiters. */
+    /* Every job up to it is over. */
+    uint32_t completed() const {return submit.line().lowWater();}
+    bool over(uint32_t seq) const {return submit.line().passed(seq);}
+    /* The CP wrote the fences of all jobs up to seq after its cache clean, and the interrupt woke the waiters. */
     void complete(uint32_t seq)
     {
-        __atomic_store_n(&fences[0],__atomic_load_n(&regs[0x0807],__ATOMIC_ACQUIRE),__ATOMIC_RELEASE);
-        __atomic_store_n(&fences[1],seq,__ATOMIC_RELEASE);
+        {
+            const NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+            EXPECT(jobsDone(cp,submit,seq));
+        }
         fence.signal(a830Now());
     }
+    /* The GPU stops and starts again. What had not ended runs again, but for the job it stood in, if that is to blame. */
+    void reset() {recovering=true;epoch.beginReset();fence.wakeAll();}
+    uint32_t restart(bool blame=false)
+    {
+        NativeAdrenoSubmitRewind out;
+        EXPECT(!submit.halt() && !submit.rewind(blame,&out));
+        cp.hang_at=0;
+        cp.recover();
+        submit.resume();
+        return out.culprit_fence;
+    }
+    void running(uint32_t issued) {epoch.endReset(issued);recovering=false;fence.wakeAll();}
 };
 Gpu *gpu;
 
@@ -95,9 +112,7 @@ struct StillClock {
 const NativeAdrenoSurfaceWaiter waiter={
     [](uint32_t fence) {
         return NativeAdrenoSurfaceLook(fence,gpu->epoch,[] {return gpu->recovering.load();},[] {return gpu->lost.load();},
-            [](uint32_t *issued,uint32_t *completed) {
-                *completed=gpu->completed();*issued=gpu->ring.lastSubmitted();return true;
-            });
+            [](uint32_t job,bool *over) {*over=gpu->over(job);return true;});
     },
     [] {return NativeAdrenoSurfaceProgress{gpu->epoch.read(),gpu->completed(),gpu->moved.load()};},
     [](uint32_t fence,NativeAdrenoSurfaceJob seen) {
@@ -142,18 +157,15 @@ void boot()
     binding={&programmer,&context,0,A830SmmuModel::cb(0),routes,2};
     EXPECT(!g->vm.attachPaged(binding,1000));
     EXPECT(!g->vm.reserveWindow(0,0x100000) && !g->vm.reserveWindow(0x4000000,0xC00000));
-    static NativeAdrenoRingIo io;
-    io={g->regs,
-        [](void *cookie_,uint32_t reg,uint32_t value) {__atomic_store_n(static_cast<uint32_t *>(cookie_)+reg,value,__ATOMIC_RELEASE);return 0;},
-        [](void *cookie_,uint32_t reg,uint32_t *value) {*value=static_cast<uint32_t *>(cookie_)[reg];return 0;},
-        [](void *) {return 0;},nullptr,nullptr,nullptr};
-    static const NativeAdrenoRingCache cache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
-        [](void *,volatile uint32_t *,size_t) {return 0;}};
-    EXPECT(!g->ring.attach(&io,&cache,g->ringmem,sizeof g->ringmem,0x100000,g->fences,sizeof g->fences,0x108000));
-    g->vm.setFenceSource(&g->fences[1]);
-    EXPECT(!g->submit.attach(&g->vm,&g->ring));
+    a830HostClock(nullptr);   /* the waiters' time is the real one */
+    g->vm.setFenceSource(&g->submit.line());
+    const NativeAdrenoSubmitLocks locks={g,
+        [](void *c,NativeAdrenoSubmitLock which) {static_cast<Gpu *>(c)->locks[which].lock();},
+        [](void *c,NativeAdrenoSubmitLock which) {static_cast<Gpu *>(c)->locks[which].unlock();}};
+    EXPECT(!g->submit.attachReplayStore(g->packets.data(),g->packets.size()) && !g->submit.attachLocks(&locks));
+    EXPECT(!g->submit.attach(&g->vm,&g->cp.rings));
     A830FenceConfig config{};
-    config.memptrs=g->fences;config.watchdog_period_ms=3600000;config.hang_ms=3600000;
+    config.memptrs=g->cp.memptrs(A830Rings::Desktop);config.line=&g->submit.line();config.watchdog_period_ms=3600000;
     EXPECT(g->fence.start(config)==kIOReturnSuccess);
     EXPECT(!NativeAdrenoSurfaceSyncStart(&accelerator,[]() -> IOSurfaceRoot * {return hostSurfaces.asRoot();},&waiter));
 }
@@ -168,7 +180,7 @@ struct Process {
     Process(const void *who,unsigned slot,const NativeAdrenoSurfaceOps *ops=&native_adreno_surface_ops)
         : task(who),base(Window+slot*0x10000000ull)
     {
-        EXPECT(!client.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,&gpu->ring,36,36,NativeAdrenoClientMinObjects));
+        EXPECT(!client.open(NativeAdrenoAbiVersion,&gpu->vm,&gpu->submit,36,36,NativeAdrenoClientMinObjects));
         EXPECT(!client.setScope(slot*NativeAdrenoAbiMaxQueues,base,0x10000000));
         client.setSurfaceOps(ops);
         NativeAdrenoAbiBoAlloc request{page,12,0};
@@ -275,11 +287,7 @@ void fenceRules()
     v=3;F::raise(&v,0xfffffffe);EXPECT(v==3);
     v=10;F::raise(&v,10+0x90000000u);EXPECT(v==10+0x90000000u);   /* unused for more than half the range */
     using J=NativeAdrenoSurfaceJob;
-    EXPECT(NativeAdrenoSurfaceJobState(7,9,6)==J::running && NativeAdrenoSurfaceJobState(7,9,7)==J::done);
-    EXPECT(NativeAdrenoSurfaceJobState(9,9,8)==J::running && NativeAdrenoSurfaceJobState(6,9,8)==J::done);
-    EXPECT(NativeAdrenoSurfaceJobState(12,9,8)==J::done);
-    EXPECT(NativeAdrenoSurfaceJobState(1,2,0xffffffff)==J::running && NativeAdrenoSurfaceJobState(0xffffffff,2,0xffffffff)==J::done);
-    /* A reset that starts, runs or passes around the look at the ring: the completed value is then the restart value. */
+    /* A reset that starts, runs or passes around the look at the job: it says nothing. */
     struct Epoch {
         uint32_t values[2];
         mutable unsigned reads=0;
@@ -287,8 +295,9 @@ void fenceRules()
     };
     const auto look=[](uint32_t before,uint32_t after) {
         return NativeAdrenoSurfaceLook(7,Epoch{{before,after}},[] {return false;},[] {return false;},
-            [](uint32_t *issued,uint32_t *completed) {*issued=*completed=9;return true;});
+            [](uint32_t,bool *over) {*over=true;return true;});
     };
+    EXPECT(NativeAdrenoSurfaceLook(7,Epoch{{4,4}},[] {return false;},[] {return false;},[](uint32_t,bool *) {return true;})==J::running);
     EXPECT(look(4,4)==J::done && look(4,5)==J::resetting && look(5,5)==J::resetting && look(4,6)==J::resetting);
     EXPECT(NativeAdrenoSurfaceWait(waiter,1,0,0).us==0);
 }
@@ -405,38 +414,41 @@ void consecutiveWriters()
     EXPECT(!hostSurfaces.live_caches && !hostSurfaces.live_surfaces);
 }
 
-/* A reset stores a completed fence that says nothing about jobs it will replay. */
+/* A reset runs again what had not ended: nobody gets past before that is over. */
 void recovery()
 {
     auto *surface=hostSurfaces.create(40,{TaskA});
     Process a(TaskA,0);
     const uint64_t bo=a.surface(40);
-    const uint32_t before=gpu->completed(),f=a.submit({{bo,true}});
+    const uint32_t f=a.submit({{bo,true}});
     {
         Locker reader(surface);
         EXPECT(reader.waits());
-        gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();
-        gpu->fence.forceComplete(f);                  /* past the reader's fence, its job not redone */
+        gpu->reset();
         EXPECT(reader.waits());
-        gpu->fence.forceComplete(before);             /* the restart value; the job is in the ring again */
-        gpu->epoch.endReset(f);gpu->recovering=false;gpu->fence.wakeAll();
+        EXPECT(!gpu->restart());                      /* the job is in line again */
+        EXPECT(reader.waits());
+        gpu->running(f);
         EXPECT(reader.waits());
         gpu->complete(f);
         EXPECT(reader.returns());
     }
     a.reap(f);
-    /* Discarded: the restart value covers it, and the end of the reset releases the reader. */
+    /* The job the GPU hung in is given up, and the end of the reset releases the reader. */
     const uint32_t gone=a.submit({{bo,true}});
     {
         Locker reader(surface);
         EXPECT(reader.waits());
-        gpu->recovering=true;gpu->epoch.beginReset();
-        gpu->fence.forceComplete(gone);
+        gpu->cp.hang_at=uint32_t(a.base>>8);
+        gpu->cp.run();
+        gpu->reset();
+        EXPECT(gpu->restart(true)==gone);
         EXPECT(reader.waits());
-        gpu->epoch.endReset(gone);gpu->recovering=false;gpu->fence.wakeAll();
+        gpu->running(gone);
         EXPECT(reader.returns());
     }
-    a.reap(gone);
+    const NativeAdrenoAbiWaitFence wait{gone,0};
+    EXPECT(a.client.waitFence(&wait,&gpu->clock)==NativeAdrenoAbiFenceDiscarded);
     /* Lost for good; a loss that a recovery still works on is not final. */
     const uint32_t never=a.submit({{bo,true}});
     {
@@ -777,12 +789,11 @@ void slowProgress()
         EXPECT(reader.waits());
         for(const uint32_t fence:earlier) {pass(4.5);gpu->complete(fence);pass(0);}      /* 18 s */
         for(unsigned i=0;i<4;++i) {pass(4.5);++gpu->moved;pass(0);}                      /* 36 s */
-        const uint32_t restart=gpu->completed();
         for(unsigned i=0;i<2;++i) {
             pass(4.5);
-            gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();pass(4.5);
-            gpu->fence.forceComplete(restart);
-            gpu->epoch.endReset(f);gpu->recovering=false;gpu->fence.wakeAll();pass(0);
+            gpu->reset();pass(4.5);
+            EXPECT(!gpu->restart());
+            gpu->running(f);pass(0);
         }                                                                                /* 54 s */
         EXPECT(!stallLines && !stallReleases && !reader.done());
         gpu->complete(f);
@@ -851,13 +862,10 @@ void events()
     fixture.metadata_fail=false;
     /* A reset: not before the job is done again. */
     EXPECT(!surface->signalEvent(&event,7));
-    const uint32_t restart=gpu->completed();
-    gpu->recovering=true;gpu->epoch.beginReset();gpu->fence.wakeAll();
-    gpu->fence.forceComplete(f4);
+    gpu->reset();
     settle();
-    EXPECT(event.value==5);
-    gpu->fence.forceComplete(restart);
-    gpu->epoch.endReset(f4);gpu->recovering=false;gpu->fence.wakeAll();
+    EXPECT(event.value==5 && !gpu->restart());
+    gpu->running(f4);
     settle();
     EXPECT(event.value==5);
     gpu->complete(f4);
@@ -919,13 +927,11 @@ void load()
             const bool reset=++jobs%200==0;
             for(unsigned line=0;line<Lines;++line) {
                 if(reset && line==Lines/2) {
-                    /* Half drawn: a reset whose completed fence runs ahead of the job, then the job again. */
-                    const uint32_t restart=gpu->completed();
-                    gpu->recovering=true;gpu->epoch.beginReset();
-                    gpu->fence.forceComplete(gpu->ring.lastSubmitted());
+                    /* Half drawn: a reset, then the job again. */
+                    gpu->reset();
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                    gpu->fence.forceComplete(restart);
-                    gpu->epoch.endReset(job.fence);gpu->recovering=false;
+                    EXPECT(!gpu->restart());
+                    gpu->running(job.fence);
                 }
                 for(unsigned i=0;i<Surfaces;++i)if(job.mask&(1u<<i))__atomic_store_n(&target[i].pixels[line],job.fence,__ATOMIC_RELAXED);
                 if(random()%8==0)std::this_thread::yield();
@@ -958,8 +964,8 @@ void load()
     uint32_t last[2]={};
     for(unsigned frame=0;frame<Frames;++frame) {
         const unsigned p=random()&1,mask=1+random()%7;
-        EXPECT(eventually([&] {return int32_t(gpu->ring.lastSubmitted()-gpu->completed())<3;}));
-        for(unsigned c=0;c<2;++c)if(last[c] && int32_t(gpu->completed()-last[c])>=0 && !gpu->recovering) {
+        EXPECT(eventually([&] {return int32_t(gpu->submit.lastSubmitted()-gpu->completed())<3;}));
+        for(unsigned c=0;c<2;++c)if(last[c] && gpu->over(last[c]) && !gpu->recovering) {
             const NativeAdrenoAbiWaitFence wait{last[c],0};
             (void)who[c]->client.waitFence(&wait,&gpu->clock);
             last[c]=0;
@@ -986,7 +992,7 @@ void load()
             EXPECT(target[i].surface->volatileKeepsPixels());
         }
     }
-    EXPECT(eventually([&] {return gpu->completed()==gpu->ring.lastSubmitted() && !gpu->recovering;}));
+    EXPECT(eventually([&] {return gpu->completed()==gpu->submit.lastSubmitted() && !gpu->recovering;}));
     stop=true;
     gpuThread.join();
     for(auto &reader:readers)reader.join();
@@ -1004,7 +1010,7 @@ void frameLedger()
 {
     auto &ledger=native_adreno_frame_ledger;
     const NativeAdrenoRingWaiter meter{&gpu->fence,A830Fence::ringWaiter,A830Fence::ringStamp};
-    gpu->ring.setWaiter(&meter);
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)gpu->cp.rings[ring].setWaiter(&meter);
     HostSurface *s[3];
     for(unsigned i=0;i<3;++i)s[i]=hostSurfaces.create(90+i,{TaskA,TaskB});
     const uint64_t app=ledger.open(100,"Maps",false,gpu->fence.queueSeen()),ws=ledger.open(200,"WindowServer",true,gpu->fence.queueSeen());
@@ -1032,10 +1038,10 @@ void frameLedger()
     EXPECT(of(app,NativeAdrenoFrameUnlisted)==1 && of(ws,NativeAdrenoFrameUnlisted)==1);
     gpu->complete(b.submit({{read[0],false},{read[1],false}}));
     EXPECT(of(app,NativeAdrenoFrameReread)==2 && ledger.totalOf(NativeAdrenoFrameLateReads)==late);
-    /* A reset: the forced fence is nobody's work, and the pictures go on. */
+    /* A reset: the job counts when it is done again, and the pictures go on. */
     const auto jobs=of(app,NativeAdrenoFrameJobs),ticks=of(app,NativeAdrenoFrameTicks),skipped=ledger.totalOf(NativeAdrenoFrameSkippedJobs);
-    const uint32_t before=gpu->completed(),lost=a.submit({{draw[0],true}});
-    gpu->epoch.beginReset();gpu->fence.forceComplete(lost);gpu->fence.forceComplete(before);gpu->epoch.endReset(lost);
+    const uint32_t lost=a.submit({{draw[0],true}});
+    gpu->reset();EXPECT(!gpu->restart());gpu->running(lost);
     gpu->complete(lost);
     EXPECT(of(app,NativeAdrenoFrameJobs)==jobs && of(app,NativeAdrenoFrameTicks)==ticks &&
            ledger.totalOf(NativeAdrenoFrameSkippedJobs)==skipped+1);
@@ -1064,12 +1070,12 @@ void frameLedger()
     EXPECT(ledger.totalOf(NativeAdrenoFrameAdmitted)==admitted+1);
     /* The surfaces go away with an unread picture in one. */
     a.reap(a.submit({{draw[1],true}})-1);
-    gpu->complete(gpu->ring.lastSubmitted());
+    gpu->complete(gpu->submit.lastSubmitted());
     a.exit();b.exit();
     EXPECT(of(app,NativeAdrenoFrameFreed)==1);
-    ledger.close(app,gpu->ring.lastSubmitted());ledger.close(ws,gpu->ring.lastSubmitted());
+    ledger.close(app,gpu->submit.lastSubmitted());ledger.close(ws,gpu->submit.lastSubmitted());
     for(auto *surface:s)surface->asSurface()->release();
-    gpu->ring.setWaiter(nullptr);
+    for(unsigned ring=0;ring<A830Rings::Count;++ring)gpu->cp.rings[ring].setWaiter(nullptr);
 }
 }
 

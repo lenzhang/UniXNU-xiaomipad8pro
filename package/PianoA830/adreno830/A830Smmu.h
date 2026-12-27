@@ -85,7 +85,8 @@ struct A830SmmuFault {
     bool terminated;                 /* GPU fault acknowledged, including RESUME if stalled */
     bool ucheKnown;
     uint32_t uche;
-    uint32_t completed,issued;        /* completed fence and last one issued at the IRQ or poll */
+    uint8_t ring;                     /* what the CP ran at the IRQ or poll, */
+    uint32_t completed,issued;        /* and that ring's own completed and last issued numbers */
     uint32_t recoveries;              /* recovery count before sampling the fences */
 };
 enum : unsigned {A830SmmuFaultRing=32};
@@ -147,9 +148,9 @@ struct A830SmmuPlatform {
     void (*fault_notify)(void *cookie);
     /* CP_SMMU_APERTURE_ID for a bank (Sm8750ScmSetGpuSmmuAperture); x0 out. Null: grantAperture records "not run". */
     int (*aperture)(void *cookie,uint32_t context_bank,int64_t *x0);
-    /* Optional (M14 P0): the ring's completed fence (memptrs + 4) and the last fence issued, read lock-free at the top of contextIrq,
+    /* Optional (M14 P0): the ring the CP runs, and of that ring the completed number (memptrs + 4) and the last issued, read lock-free at the top of contextIrq,
      * so the bottom half can name the jobs that were in flight at the fault. Interrupt context: loads only. Null: faults carry none. */
-    void (*fences)(void *cookie,uint32_t *completed,uint32_t *issued);
+    void (*fences)(void *cookie,uint8_t *ring,uint32_t *completed,uint32_t *issued);
     /* The thread-side FSR consumer masks local IRQs while it owns the bank's fault registers. */
     uintptr_t (*irq_disable)(void *cookie)=nullptr;
     void (*irq_restore)(void *cookie,uintptr_t state)=nullptr;
@@ -228,7 +229,7 @@ private:
     IOReturn stopBank(unsigned cb);
     IOReturn disableBank(unsigned cb,uint32_t asid);
     bool stopContext(Bank &bank,uint32_t *sctlr);
-    bool recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint32_t completed,uint32_t issued,uint32_t recoveries,
+    bool recordFault(Bank &bank,uint32_t fsr,bool polled,bool sampled,uint8_t ring,uint32_t completed,uint32_t issued,uint32_t recoveries,
                      bool firstWatchdogFault=false);
     bool acknowledgeFault(uint32_t offset,uint32_t fsr);
     struct FaultAccess;

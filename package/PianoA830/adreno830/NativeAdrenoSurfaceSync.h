@@ -37,10 +37,13 @@ struct NativeAdrenoSurfaceOps {
      * another process than the render server only holds). */
     void (*submitted)(void *surface,uint32_t fence,bool write,uint32_t source);
     void (*detach)(void *surface);
+    /* The newest job that writes the surface, for a job that uses it: jobs of different programs run in any order. 0: none. */
+    uint32_t (*writer)(void *surface);
 };
 
 /* The newest job that writes a surface and the newest that uses it in any way; 0: none. Every connection that imported the surface
- * shares them. Zero bytes are the empty state. */
+ * shares them. A job begins after the newest writer of each surface it uses, so with the newest write every write is over. Zero bytes
+ * are the empty state. */
 struct NativeAdrenoSurfaceFences {
     uint32_t write,use;
 
@@ -71,29 +74,22 @@ struct NativeAdrenoSurfaceFences {
  * says nothing until the reset is over. */
 enum class NativeAdrenoSurfaceJob : uint8_t {done,running,resetting,lost};
 
-/* The state of `fence` from one coherent look at the ring. */
-constexpr NativeAdrenoSurfaceJob NativeAdrenoSurfaceJobState(uint32_t fence,uint32_t issued,uint32_t completed)
-{
-    /* newer than anything issued: left from before the sequence wrapped */
-    return int32_t(fence-completed)<=0 || int32_t(fence-issued)>0?NativeAdrenoSurfaceJob::done:NativeAdrenoSurfaceJob::running;
-}
-
-/* One look at the ring, valid across recoveries (epoch: pianodisplay::Epoch, odd during a reset). The epoch is read before and after:
+/* One look at the job, valid across recoveries (epoch: pianodisplay::Epoch, odd during a reset). The epoch is read before and after:
  * a reset stores the restart value of the completed fence long before it replays the jobs that must still pass it. After a loss
- * that no recovery is working on, nothing will pass and nothing is written any more. fences(&issued,&completed): false when they
- * cannot be read. */
-template<class Epoch,class Recovering,class Lost,class Fences>
-NativeAdrenoSurfaceJob NativeAdrenoSurfaceLook(uint32_t fence,const Epoch &epoch,Recovering recovering,Lost lost,Fences fences)
+ * that no recovery is working on, nothing will pass and nothing is written any more. passed(fence,&over): this job alone, whatever
+ * the others do; false when that cannot be said. */
+template<class Epoch,class Recovering,class Lost,class Passed>
+NativeAdrenoSurfaceJob NativeAdrenoSurfaceLook(uint32_t fence,const Epoch &epoch,Recovering recovering,Lost lost,Passed passed)
 {
     using J=NativeAdrenoSurfaceJob;
     const auto before=epoch.read();
     if(recovering())return J::resetting;
     if(lost())return J::lost;
-    uint32_t issued=0,completed=0;
-    if((before&1u) || !fences(&issued,&completed))return J::resetting;
+    bool over=false;
+    if((before&1u) || !passed(fence,&over))return J::resetting;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if(before!=epoch.read() || recovering())return J::resetting;
-    return NativeAdrenoSurfaceJobState(fence,issued,completed);
+    return over?J::done:J::running;
 }
 
 /* What the recovery takes for progress: a reset began or ended, a fence passed, the command processor moved (A830Fence::progress). */

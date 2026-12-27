@@ -261,7 +261,7 @@ IOReturn NativeAdrenoVm::detach()
         if(trackPhysicalMappings())phys_index_.release();
         phys_index_degraded_=false;
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
-        capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fence_=nullptr;
+        capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fences_=nullptr;
     }
     locksFree(lock_,records_lock_);
     return kIOReturnSuccess;
@@ -858,9 +858,7 @@ IOReturn NativeAdrenoVm::mapClient(NativeAdrenoMemory *memory,uint64_t iova,unsi
 bool NativeAdrenoVm::completed(uint64_t fence) const
 {
     if(!fence)return true;
-    if(!fence_)return false;
-    const uint32_t done=__atomic_load_n(fence_,__ATOMIC_ACQUIRE);
-    return int32_t(done-uint32_t(fence))>=0;
+    return fences_ && fences_->passed(uint32_t(fence));
 }
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
@@ -1096,11 +1094,11 @@ IOReturn NativeAdrenoVm::acquireImported()
     native_adreno_coherent_skips[3]=native_adreno_coherent_skips[3]+1;
     return kIOReturnSuccess;
 }
-void NativeAdrenoVm::setFenceSource(const volatile uint32_t *completed)
+void NativeAdrenoVm::setFenceSource(const NativeAdrenoFenceLine *fences)
 {
     VM_LOCKED;
     RECORDS_LOCKED;
-    fence_=completed;
+    fences_=fences;
 }
 IOReturn NativeAdrenoVm::noteUse(uint64_t handle,uint64_t fence)
 {

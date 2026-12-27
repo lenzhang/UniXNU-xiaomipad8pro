@@ -112,13 +112,16 @@ static void transactions()
     CHECK(s.vm.holdJob(handle)==kIOReturnSuccess && s.object.deviceReferences()==2);
     CHECK(s.vm.unmap(handle)==kIOReturnBusy);
     CHECK(s.vm.retireJobAfterCompletion(handle)==kIOReturnSuccess);
-    /* The buffer's own last use (fence 7) against the memptrs fence: no global idle. */
-    volatile uint32_t fence=5;
+    /* The buffer's own last use (fence 7), on a ring where 5 is over: no global idle. */
+    volatile uint32_t ring=5;
+    NativeAdrenoFenceLine line;
+    line.bind(1,&ring);
+    for(uint32_t n=1;n<=7;++n) {CHECK(line.issue()==n);line.placed(n,1,n);}
     CHECK(s.vm.noteUse(handle,7)==kIOReturnSuccess && s.vm.lastUse(handle)==7 && !s.vm.idle(handle));
     CHECK(s.vm.unmap(handle)==kIOReturnBusy);   /* no fence source: a used mapping is busy */
-    s.vm.setFenceSource(&fence);
+    s.vm.setFenceSource(&line);
     CHECK(s.vm.unmap(handle)==kIOReturnBusy && s.vm.noteUse(handle,6)==kIOReturnSuccess && s.vm.lastUse(handle)==7);
-    fence=7;
+    ring=7;
     CHECK(s.vm.idle(handle));
     model.tlbival.clear();
     const unsigned syncs=model.tlbsync,asids=model.tlbiasid;
@@ -126,12 +129,15 @@ static void transactions()
     CHECK(model.tlbival.size()==2 && model.tlbival[0]==(uint64_t(1)<<48|0x800) && model.tlbival[1]==(uint64_t(1)<<48|0x801));
     CHECK(model.tlbsync==syncs+1 && model.tlbiasid==asids && model.violations==0 && model.aborts==0);
     CHECK(s.vm.objectCount()==0 && s.vm.spanCount()==0 && s.object.deviceReferences()==0 && s.object.release()==kIOReturnSuccess);
-    /* Fences wrap at 32 bits as the memptrs word does. */
+    /* The numbers begin anew after 32 bits. */
     CHECK(!object(s,1));
     CHECK(s.vm.map(&s.object,0,0x800000,3,0,2,&handle)==kIOReturnSuccess);
-    fence=0xFFFFFFF0u;
+    line.seed(0xFFFFFFFEu);
+    for(uint32_t n=8;n<=10;++n)line.placed(line.issue(),1,n);
+    ring=9;
     CHECK(s.vm.noteUse(handle,0x1'0000'0002ull)==kIOReturnSuccess && s.vm.unmap(handle)==kIOReturnBusy);
-    fence=2;
+    CHECK(line.lastSubmitted()==2);
+    ring=10;
     CHECK(s.vm.unmap(handle)==kIOReturnSuccess && !s.object.release());
     CHECK(s.tables.release()==kIOReturnBusy);
     release(s);
@@ -638,8 +644,8 @@ static unsigned mapNoTlbCases()
         CHECK(s.vm.map(&s.object,0,0x0,3,0,2,&refused)==kIOReturnBadArgument && !refused);   /* below the region */
         CHECK(model.writes==writes && model.reads==reads);
         ++checks;
-        volatile uint32_t fence=0;
-        s.vm.setFenceSource(&fence);
+        const NativeAdrenoFenceLine line;
+        s.vm.setFenceSource(&line);
         CHECK(s.vm.unmap(handle)==kIOReturnSuccess && model.tlbival.size()==2 && model.tlbiasid==asids &&
               model.tlbsync==syncs+1);
         CHECK(!s.object.release());

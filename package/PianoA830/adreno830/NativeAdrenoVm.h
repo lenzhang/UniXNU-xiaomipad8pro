@@ -2,6 +2,7 @@
 #ifndef NATIVE_ADRENO_VM_H
 #define NATIVE_ADRENO_VM_H
 #include "NativeAdrenoSmmuContext.h"
+#include "NativeAdrenoFenceLine.h"
 #include "NativeAdrenoHandleIndex.h"
 #include "NativeAdrenoPhysPageIndex.h"
 #include "NativeAdrenoPagedAliases.h"
@@ -170,7 +171,7 @@ class NativeAdrenoVm final {
     uint64_t context_offset_=0;
     struct Window {uint64_t iova,bytes;unsigned upper;} windows_[NativeAdrenoVmMaxWindows]{};
     size_t window_count_=0;
-    const volatile uint32_t *fence_=nullptr;
+    const NativeAdrenoFenceLine *fences_=nullptr;
     void *lock_=nullptr;           /* the table lock */
     void *records_lock_=nullptr;   /* the records lock (taken after the table lock, never before it) */
     ArmSmmu4KRange *ranges_=nullptr;
@@ -322,7 +323,7 @@ public:
     IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);
     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
      * a mapping that was ever used counts as busy. */
-    void setFenceSource(const volatile uint32_t *completed);
+    void setFenceSource(const NativeAdrenoFenceLine *);
     /* The submission with this fence reads or writes the mapping (Submit, per buffer, before it is queued). */
     IOReturn noteUse(uint64_t handle,uint64_t fence);
     /* The fence of the last use (0: never used) and whether it completed. */

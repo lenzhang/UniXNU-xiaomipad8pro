@@ -180,9 +180,8 @@ IOReturn A830Cp::globalFault(uint16_t step,uint32_t *sgfsr)
 
 /* ARCHITECTURE 4.8, steps 1-17 (Linux hw_init order, KGSL gen8_start values). The annibale profile writes the subset annibale
  * proved, in its order (kernel-sequences 9.2 rows 1-31, the direct ring; section 14 row 29): the halt releases read back
- * strictly, RBBM_INT_0_MASK = 0 right after them, steps 3-15 without the eight extra writes of the design (UCHE CCHE trap and
- * write-through bases, RBBM and slice perfcounter enables, CP_PERFCTR_CP_SEL[0], bicubic TABLE_0, the GMEM save/restore
- * enable, RBBM_INT_CLEAR_CMD), the CP global mask, the SECVID range last. Step 9a follows config.llcc_scid in both profiles
+ * strictly, RBBM_INT_0_MASK = 0 right after them, steps 3-15 without the seven extra writes of the design (UCHE CCHE trap and
+ * write-through bases, RBBM and slice perfcounter enables, CP_PERFCTR_CP_SEL[0], bicubic TABLE_0, RBBM_INT_CLEAR_CMD), the CP global mask, the SECVID range last. Step 9a follows config.llcc_scid in both profiles
  * (0 unless pagani-gpu-llcc=1 activated the slices). */
 IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
 {
@@ -303,12 +302,10 @@ IOReturn A830Cp::initLocked(const A830HwInitConfig &config)
     A830_TRY(pipeWrite(A830CpStepProtect,A8XX_PIPE_BR,A8XX_CP_PROTECT_PIPE(15),A830_HWINIT_PROTECT_LAST_VALUE));
     A830_TRY(pipeWrite(A830CpStepProtect,A8XX_PIPE_BV,A8XX_CP_PROTECT_PIPE(15),A830_HWINIT_PROTECT_LAST_VALUE));
     A830_TRY(aperture(A830CpStepProtect,A8XX_PIPE_NONE));
-    /* 14. GMEM save/restore for preemption (Linux writes it unconditionally; harmless without preemption). Not annibale's. */
-    if(!annibale) {
-        A830_TRY(pipeWrite(A830CpStepGmemSaveRestore,A8XX_PIPE_BR,A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
-                           A830_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_VALUE));
-        A830_TRY(aperture(A830CpStepGmemSaveRestore,A8XX_PIPE_NONE));
-    }
+    /* 14. GMEM save/restore for the switch between rings (Linux writes it unconditionally). */
+    A830_TRY(pipeWrite(A830CpStepGmemSaveRestore,A8XX_PIPE_BR,A8XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
+                       A830_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_VALUE));
+    A830_TRY(aperture(A830CpStepGmemSaveRestore,A8XX_PIPE_NONE));
     /* 15. Per pipe: privileged CP accesses (BR also the crash dumper), the software and hardware fault interrupt masks. */
     for(uint32_t pipe=PipeFirst;pipe<=PipeLast;++pipe) {
         if(!hwInitPipe(pipe))continue;
@@ -903,7 +900,8 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     record_.hwcg_snapshot_valid=0;
     if(!io_.read32(io_.cookie,A8XX_RBBM_CLOCK_CNTL_GLOBAL,&record_.hwcg_global_snapshot))record_.hwcg_snapshot_valid|=1;
     if(!io_.read32(io_.cookie,A8XX_RBBM_CGC_P2S_STATUS,&record_.hwcg_p2s_snapshot))record_.hwcg_snapshot_valid|=2;
-    return kIOReturnSuccess;
+    if((s=ring_->begin()))return fail(A830CpStepSwitching,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,s);
+    return idle(timeout_us,A830CpStepSwitching);
 }
 IOReturn A830Cp::haltSqe()
 {

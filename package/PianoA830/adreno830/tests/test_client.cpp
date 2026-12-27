@@ -1,12 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 /* Userspace client and kernel dispatch over software SMMU/CP peers.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp NativeAdrenoClient.cpp Adreno830Status.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp NativeAdrenoClient.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "XnuMemoryFixture.h"
+#include "JobsDone.h"
 #include "NativeAdrenoClient.h"
 #include "NativeAdrenoUserClient.h"
 #include <cstdio>
 #include <cstring>
 #include <vector>
+#undef CHECK
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
@@ -38,21 +40,11 @@ static int mwrite64(void *c,size_t at,uint64_t v)
 {CHECK(c==&mf && at%8==0 && at<=SMMU_BYTES-8);int f=mevent();if(f && !mf.after)return 1;std::memcpy(mmio+at/4,&v,8);return f;}
 static int mbarrier(void *c){CHECK(c==&mf);return mevent();}
 struct CpPeer {
-    std::vector<uint32_t> regs,writes;
-    unsigned publish=0,acquire=0,barriers=0,fail_publish=0;
+    std::vector<uint32_t> regs;
     CpPeer():regs(0x10000,0){}
 };
 static CpPeer cp;
 static uint64_t clock_us=0;
-static int cwrite(void *c,uint32_t reg,uint32_t v)
-{CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
-static int cread(void *c,uint32_t reg,uint32_t *v)
-{CHECK(c==&cp && v && reg<cp.regs.size());*v=cp.regs[reg];return 0;}
-static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return 0;}
-static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
-{CHECK(c==&cp && w && bytes && bytes<=32768);++cp.publish;return cp.publish==cp.fail_publish;}
-static int cacquire(void *c,volatile uint32_t *w,size_t bytes)
-{CHECK(c==&cp && w && bytes>=8 && bytes<=4096);++cp.acquire;return 0;}
 static uint64_t cnow(void *c){CHECK(c==&cp);return clock_us;}
 static int cidle(void *c){CHECK(c==&cp);clock_us+=1000;return 0;}
 struct Path {
@@ -60,14 +52,12 @@ struct Path {
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
+    FakeCp gpu;
     NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
     NativeAdrenoSubmit execbuf;
     NativeAdrenoUserClient client;
 };
-static uint32_t ringmem[8192],fencemem[1024];
-static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
-static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
+static std::vector<uint32_t> packets(NativeAdrenoSubmitReplayStoreWords);
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
 static int timeread(void *c,uint32_t address,uint32_t *value)
 {CHECK(c==&cp && value && address<cp.regs.size());*value=cp.regs[address];return 0;}
@@ -84,7 +74,6 @@ static void smmuReset(void)
 static int exposed(Path &p)
 {
     smmuReset();cp=CpPeer{};clock_us=0;
-    std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
     if(p.tables.allocate(32*4096,40,true,32*4096))return kIOReturnNoMemory;
     if(NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,0x800000,65536,0,16,&p.arena,&p.state,&p.visibility))
         return kIOReturnBadArgument;
@@ -101,11 +90,10 @@ static int exposed(Path &p)
     if(ArmSmmu4KAttachStreams(&smmuio,&streams,routes,2,2,&context,&route_result))return kIOReturnBadArgument;
     NativeAdrenoVmRegion lower={&p.tables,&p.arena,&p.state};
     if(p.vm.attach(&smmuio,&context,&streams,&lower,nullptr,32,1000))return kIOReturnBadArgument;
-    p.vm.setFenceSource(&fencemem[1]);
-    if(p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000))
-        return kIOReturnBadArgument;
-    if(p.execbuf.attach(&p.vm,&p.ring))return kIOReturnBadArgument;
-    return p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36);
+    p.vm.setFenceSource(&p.execbuf.line());
+    if(p.execbuf.attachReplayStore(packets.data(),packets.size()))return kIOReturnBadArgument;
+    if(p.execbuf.attach(&p.vm,&p.gpu.rings))return kIOReturnBadArgument;
+    return p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,32,36);
 }
 
 /* The transport is exactly the kernel dispatch entry, so a successful
@@ -166,14 +154,14 @@ int main()
         NativeAdrenoAbiSubmitBuffer buffer{handle,0x800000,1024};
         uint64_t fence=0;
         CHECK(client.submit(&buffer,1,0,0,&fence)==kIOReturnSuccess && fence==1);
-        fencemem[1]=1;
+        CHECK(jobsDone(p.gpu,p.execbuf,1));
         CHECK(client.waitFence(fence,0)==kIOReturnSuccess);
         /* An earlier fence is satisfied by ring order: no CPU wait (ARCHITECTURE 4.13.3); a fence never issued is refused. */
         CHECK(client.submit(&buffer,1,fence,0,&fence)==kIOReturnSuccess && fence==2);
         uint64_t refused=0;
         CHECK(client.submit(&buffer,1,9,0,&refused)==kIOReturnBadArgument && !refused);
         CHECK(client.waitFence(fence,0)==kIOReturnTimeout);
-        fencemem[1]=2;
+        CHECK(jobsDone(p.gpu,p.execbuf,2));
         CHECK(client.waitFence(fence,UINT64_C(1000000))==kIOReturnSuccess);
         cp.regs[NativeAdrenoTimer::cpLowRegister()]=0x42;cp.regs[NativeAdrenoTimer::cpHighRegister()]=7;
         uint64_t ticks=0;
@@ -189,7 +177,7 @@ int main()
         uint64_t qfence=0;
         CHECK(client.submit(&queued,1,0,0,&qfence,queue)==kIOReturnSuccess);
         CHECK(client.closeQueue(queue)==kIOReturnBusy);
-        fencemem[1]=qfence;
+        CHECK(jobsDone(p.gpu,p.execbuf,uint32_t(qfence)));
         CHECK(client.waitFence(qfence,0)==kIOReturnSuccess);
         CHECK(client.closeQueue(queue)==kIOReturnSuccess);
         CHECK(client.submit(&queued,1,0,0,&qfence,queue)==kIOReturnBadArgument);

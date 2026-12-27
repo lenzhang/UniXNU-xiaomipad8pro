@@ -358,13 +358,13 @@ NativeAdrenoMemory *NativeAdrenoUserClient::memoryOf(uint64_t handle)
     Entry *entry=find(handle);return entry && !entry->unreleasable?&entry->memory:nullptr;
 }
 IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
-    NativeAdrenoSubmit *submit,NativeAdrenoRing *ring,uint32_t input_bits,uint32_t output_bits,size_t objects)
+    NativeAdrenoSubmit *submit,uint32_t input_bits,uint32_t output_bits,size_t objects)
 {
     if(open_ || vm_ || submit_)return kIOReturnBusy;
     if(abi_version!=NativeAdrenoAbiVersion)return kIOReturnUnsupported;
-    if(!vm || !submit || !ring || input_bits<31 || input_bits>48 ||
+    if(!vm || !submit || input_bits<31 || input_bits>48 ||
         output_bits<32 || output_bits>48 || vm->poisoned() || submit->poisoned() ||
-        ring->poisoned() || objects<NativeAdrenoClientMinObjects || objects>NativeAdrenoClientMaxObjects ||
+        objects<NativeAdrenoClientMinObjects || objects>NativeAdrenoClientMaxObjects ||
         (objects&(objects-1)))return kIOReturnBadArgument;
     /* UniXNU-piano (2026-11-23, GPU-PAGED P1c, private P1-GATE.md section 8): the connection's tables from kmem's shared data range
      * (NativeAdrenoNewMeta), as the GPU's other metadata since gpu/daily3c: on RAM boots the private range also carries the volatile
@@ -380,7 +380,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
     for(unsigned i=0;i<NativeAdrenoSizeClasses;++i)
         {__atomic_store_n(&size_count_[i],uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&size_bytes_[i],uint64_t(0),__ATOMIC_RELAXED);}
 #endif
-    vm_=vm;submit_=submit;ring_=ring;input_bits_=input_bits;output_bits_=output_bits;
+    vm_=vm;submit_=submit;input_bits_=input_bits;output_bits_=output_bits;
     next_handle_=1;open_=true;retry_fence_=0;scanout_={};setSource(NativeAdrenoRingSourceExternal);
     queues_[0]={0,true};
     /* Each client is a new GPU context for the CP (the ring's context entry when the submitting client changes). */
@@ -426,7 +426,7 @@ IOReturn NativeAdrenoUserClient::close()
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     setSource(NativeAdrenoRingSourceExternal);
     priority_={1,3};
-    open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
+    open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     surface_ops_=nullptr;
     return kIOReturnSuccess;
 }
@@ -477,7 +477,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     if(!open_)return kIOReturnNotReady;
     params->abi_version=NativeAdrenoAbiVersion;
     params->input_bits=input_bits_;params->output_bits=output_bits_;
-    params->flags=NativeAdrenoParamsHostImport;
+    params->flags=NativeAdrenoParamsHostImport|NativeAdrenoParamsBufferBegins;
     params->flags|=NativeAdrenoParamsSubmitManifestSeed|(uint32_t(capacity())<<NativeAdrenoParamsPinLimitShift);
     /* The connection's capability: BoSetPurgeable is accepted on this connection. It is not a per-BO answer - the ABI has no
      * query for one - and the truth per BO is NativeAdrenoMemory::purgeable(), false for a chunked BO whose pages the kernel
@@ -1019,22 +1019,31 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoSubmitCommands *reques
         return SUBMIT_REFUSE(Count,kIOReturnBadArgument,request->buffer_count);
     if(request->queue>=NativeAdrenoAbiMaxQueues || !queues_[request->queue].active)
         return SUBMIT_REFUSE(Queue,kIOReturnBadArgument,request->queue);
-    /* No CPU wait for an earlier fence: the one ring frames work in issue order, with context-entry cache maintenance
-     * and same-context BR/BV ordering. WaitFence on the CPU separately checks exact recovery outcomes. */
+    /* No CPU wait for an earlier fence: the job waits in line for it (after_), as it does for the newest writer of each surface it uses.
+     * WaitFence on the CPU separately checks exact recovery outcomes. */
     const IOReturn waitable=validateWaitFence(request->wait_fence);
     if(waitable)return SUBMIT_REFUSE(WaitFence,waitable,request->wait_fence);
     if(const IOReturn status=resumeConnection())return status;
     NativeAdrenoSubmitBuffer *buffers=submit_buffers_;
     for(uint32_t i=0;i<request->buffer_count;++i) {
         const NativeAdrenoAbiSubmitBuffer &wire=request->buffers[i];
-        if(!wire.bytes || (wire.bytes&3))return SUBMIT_REFUSE_ENTRY(Bytes,kIOReturnBadArgument,i,wire,0,0,0);
+        const uint64_t ib_bytes=wire.bytes&~uint64_t(NativeAdrenoSubmitBufferBegins);
+        if(!ib_bytes || (ib_bytes&3))return SUBMIT_REFUSE_ENTRY(Bytes,kIOReturnBadArgument,i,wire,0,0,0);
         Entry *entry=find(wire.handle);
         if(!entry)return SUBMIT_REFUSE_ENTRY(Handle,kIOReturnBadArgument,i,wire,0,0,next_handle_);
         if(!entry->mapped)return SUBMIT_REFUSE_ENTRY(NotMapped,kIOReturnBadArgument,i,wire,0,entry->memory.bytes(),0);
-        buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
+        buffers[i]={entry->mapped,wire.iova,(size_t)ib_bytes,ib_bytes!=wire.bytes};
     }
     NativeAdrenoSubmitHandles *unused=nullptr;
-    NativeAdrenoSubmit::Pins resolved{nullptr,0,pins?pins->job_:unused,pins?pins->commit_gate:nullptr};
+    NativeAdrenoSubmit::Pins resolved{nullptr,0,pins?pins->job_:unused,after_,0};
+    const NativeAdrenoFenceLine &line=submit_->line();
+    const uint32_t passed=line.lowWater();
+    const auto follow=[&](uint32_t fence) {
+        if(!fence || int32_t(fence-passed)<=0 || !line.issuedFence(fence) || line.passed(fence))return;
+        for(uint32_t i=0;i<resolved.after_count;++i)if(after_[i]==fence)return;
+        if(resolved.after_count<sizeof after_/sizeof *after_)after_[resolved.after_count++]=fence;
+    };
+    follow(uint32_t(request->wait_fence));
     Entry *surfaces=nullptr;
     /* The distinct bytes of every BO the job holds: the transient charge names temporary memory of these BOs only, so a charge above
      * it (one that counts a BO twice, or one the job does not pin) is refused. */
@@ -1051,7 +1060,7 @@ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoSubmitCommands *reques
                 return SUBMIT_REFUSE_ENTRY(Handle,kIOReturnBadArgument,UINT32_MAX,wire,0,0,handle);
             handles[i]=entry->mapped;
             pinned_bytes+=entry->memory.bytes();   /* every pin is in the table once */
-            if(entry->surface) {entry->next_surface=surfaces;surfaces=entry;}
+            if(entry->surface) {entry->next_surface=surfaces;surfaces=entry;follow(surface_ops_->writer(entry->surface));}
         }
         resolved.handles=handles;
         resolved.count=pins->count_;
@@ -1255,7 +1264,7 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         memcpy(&request,input,sizeof(request));
         if(!open_)status=kIOReturnNotReady;
         else if(request.foreground>5 || request.background>5 || request.foreground==3)status=kIOReturnBadArgument;
-        else priority_=request;    /* The one ring keeps FIFO order across all priorities. */
+        else priority_=request;    /* Kept for the ABI: the rings' order goes by who submits and how much of the GPU it has had (A830Rings.h). */
         break;
     }
     case NativeAdrenoMethodNote: {

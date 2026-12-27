@@ -284,9 +284,10 @@ void detach(void *surface)
     static_cast<IOSurfaceDeviceCache *>(surface)->release();
     count(gStats.detached);
 }
+uint32_t writer(void *surface) {return recordOf(static_cast<IOSurfaceDeviceCache *>(surface))->fences.pending(true);}
 }
 
-const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach};
+const NativeAdrenoSurfaceOps native_adreno_surface_ops={attach,submitted,detach,writer};
 
 void NativeAdrenoSurfaceScanout(void *surface,uint32_t lane)
 {

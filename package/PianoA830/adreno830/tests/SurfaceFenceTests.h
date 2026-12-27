@@ -214,20 +214,20 @@ static int wireThrough()
     CHECK(!p.client.mapBo(&map, &mapped));
     const uint64_t surfacePage0 = surfaceBase, surfacePage1 = surfaceBase + 2 * 4096;
     struct Publication {
-        const NativeAdrenoRing &ring;
+        const NativeAdrenoFenceLine &line;
         const Table &table;
         uint32_t before = 0;
         unsigned observed = 0;
-    } publication{p.ring,table};
+    } publication{p.execbuf.line(),table};
     const NativeAdrenoSubmitLocks locks{&publication,
         [](void *cookie,NativeAdrenoSubmitLock which) {
             auto &s = *static_cast<Publication *>(cookie);
-            if(which==NativeAdrenoSubmitLockRing)s.before=s.ring.lastSubmitted();
+            if(which==NativeAdrenoSubmitLockRing)s.before=s.line.lastSubmitted();
         },
         [](void *cookie,NativeAdrenoSubmitLock which) {
             auto &s = *static_cast<Publication *>(cookie);
-            if(which==NativeAdrenoSubmitLockRing && s.before!=s.ring.lastSubmitted()) {
-                CHECK(s.table.lastSubmitted()==s.ring.lastSubmitted());
+            if(which==NativeAdrenoSubmitLockRing && s.before!=s.line.lastSubmitted()) {
+                CHECK(s.table.lastSubmitted()==s.line.lastSubmitted());
                 ++s.observed;
             }
         }};
@@ -252,45 +252,45 @@ static int wireThrough()
         complete(fence);
         CHECK(!abiCall(p.client, 6, &wait, sizeof(wait)));
     };
-    const auto retired = [&] {return uint32_t(fencemem[1]);};
+    const auto retired = [&] {return p.execbuf.line().lowWater();};
 
     /* 1. A background client's manifested write to its own BO: the surface is unknown, the answer is today's rule. */
     const uint32_t f1 = submitManifest(full, {{background, 0, 1 | NativeAdrenoAccessFlagWrite}});
     CHECK(f1 && table.lastSubmitted() == f1 && table.unmanifestedHigh() == 0);
     CHECK(pagesWithFence(table, f1).size() == 1);
-    Reply r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    Reply r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(!r.matched && r.target == f1);
 
     /* 2. The surface's own write, then more background work behind it: the surface's target stays at its own fence. */
     const uint32_t f2 = submitManifest(full, {{imported.handle, 0, 2 | NativeAdrenoAccessFlagWrite},
                                               {background, 0, 1 | NativeAdrenoAccessFlagRead}}, f1);
     const uint32_t f3 = submitManifest(full, {{background, 0, 1 | NativeAdrenoAccessFlagWrite}}, f2);
-    CHECK(f2 == f1 + 1 && f3 == f2 + 1 && p.ring.lastSubmitted() == f3);
-    r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    CHECK(f2 == f1 + 1 && f3 == f2 + 1 && p.execbuf.lastSubmitted() == f3);
+    r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(r.matched && !r.unmanifested && r.target == f2 && r.global == f3);
     /* The surface's page 0 is the BO base. A write that starts at page 1 keys that page as well. */
     CHECK(!ask(table, surfacePage1, f3).matched);
-    /* With the CP past f2 only, the surface is retired while the ring's newest (the background's f3) is not: the flip proceeds. */
+    /* With the CP past f2 only, the surface is retired while the newest job (the background's f3) is not: the flip proceeds. */
     complete(f2);
     CHECK(int32_t(retired() - r.target) >= 0 && int32_t(retired() - r.global) < 0);
 
     /* 3. A write at offset page 1 keys both the BO base and that page. */
     const uint32_t f4 = submitManifest(full, {{imported.handle, 1, 1 | NativeAdrenoAccessFlagWrite}});
-    r = ask(table, surfacePage1, p.ring.lastSubmitted());
+    r = ask(table, surfacePage1, p.execbuf.lastSubmitted());
     CHECK(r.matched && r.target == f4);
-    r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(r.matched && r.target == f4);   /* the BO's identity moves with its newest write */
 
     /* 4. A complete manifest with only reads writes nothing: nothing recorded as unmanifested, nothing keyed. */
     const uint32_t f5 = submitManifest(full, {{imported.handle, 0, 2 | NativeAdrenoAccessFlagRead}});
     CHECK(table.unmanifestedHigh() == 0 && table.lastSubmitted() == f5);
-    r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(r.matched && r.target == f4);
 
     /* 5. A manifest without the Complete flag, and a submit with no manifest: unmanifested, every matched target is raised. */
     const uint32_t f6 = submitManifest(NativeAdrenoManifestFlagHasManifest, {{background, 0, 1 | NativeAdrenoAccessFlagWrite}});
     CHECK(table.unmanifestedHigh() == f6);
-    r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(r.matched && r.unmanifested && r.target == f6);
     NativeAdrenoSubmitCommands plain{};
     plain.buffer_count = 1;
@@ -299,9 +299,9 @@ static int wireThrough()
     CHECK(!jobCall(p.client, p.execbuf, jobRecord(plain), &plainReply, sizeof(plainReply)));
     const uint32_t f7 = uint32_t(plainReply.fence);
     CHECK(f7 == f6 + 1 && table.unmanifestedHigh() == f7);
-    r = ask(table, surfacePage0, p.ring.lastSubmitted());
+    r = ask(table, surfacePage0, p.execbuf.lastSubmitted());
     CHECK(r.matched && r.unmanifested && r.target >= f7 && r.target == f7);
-    CHECK(!ask(table, 0x7ff000, p.ring.lastSubmitted()).matched);
+    CHECK(!ask(table, 0x7ff000, p.execbuf.lastSubmitted()).matched);
 
     /* 6. An access the table cannot resolve to a page (no handle) is refused by the manifest check, so nothing is recorded. */
     {
@@ -314,11 +314,11 @@ static int wireThrough()
         manifest.accesses[0] = {0x7777, 0, 1 | NativeAdrenoAccessFlagWrite, 0};
         NativeAdrenoAbiSubmitReply reply{};
         CHECK(jobCall(p.client, p.execbuf, jobRecord(manifest), &reply, sizeof(reply)) == kIOReturnBadArgument);
-        CHECK(table.stats.records == before && p.ring.lastSubmitted() == f7);
+        CHECK(table.stats.records == before && p.execbuf.lastSubmitted() == f7);
     }
 
     /* 7. A device recovery epoch raises the unmanifested high-water to everything issued. */
-    table.recordRecovery(1, p.ring.lastSubmitted());
+    table.recordRecovery(1, p.execbuf.lastSubmitted());
     CHECK(table.unmanifestedHigh() == f7);
 
     for(uint32_t fence=f1;fence!=f7+1;++fence)retire(fence);

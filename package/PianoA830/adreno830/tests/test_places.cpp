@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* UniXNU-piano (2026-12-23, W-091): the connections' places over their whole life. The registry (NativeAdrenoPlaceRegistry.h) and the
- * map (NativeAdrenoPlaces.h) under the real user-client core, submit object, ring and paged VM, over the SMMU model and a CP that
- * completes in ring order. The shell here is the publish shell's part of a connection's life, in its order and under its locks
+ * map (NativeAdrenoPlaces.h) under the real user-client core, submit object, rings and paged VM, over the SMMU model and a CP
+ * whose jobs end when a test says so. The shell here is the publish shell's part of a connection's life, in its order and under its locks
  * (NativeAdrenoPublish.cpp mount, clientClose, closeCore, reapOrphans, which need IOKit): a connection's lock, then the registry's; a
  * close waits for the submit in progress; a core that still holds objects stays in its place as an orphan until a reap frees it.
  *  - 500 connections open at once, then opened and closed in random order, each with a BO mapped at an edge of its window and jobs;
@@ -14,6 +14,7 @@
  *    entry and wire nothing more; connections up to the budget, the next one refused, counted and noted once; a connection's growth
  *    refused while its objects stay; every charge back after a close, a reap and the end (the budget at 0). */
 #include "XnuMemoryFixture.h"
+#include "JobsDone.h"
 #include "A830SmmuModel.h"
 #include "NativeAdrenoPlaceRegistry.h"
 #include "NativeAdrenoTableBudget.h"
@@ -31,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#undef CHECK
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::fflush(stderr);std::_Exit(1);}}while(0)
 IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out) {CHECK(out);*out={};return kIOReturnSuccess;}
 IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
@@ -50,42 +52,10 @@ constexpr char Process[]="PosterBoard",Server[]="backboardd";
 #endif
 constexpr uint64_t Page=4096;
 
-/* The GPU: the SMMU model, and a CP that takes the ring's doorbell (WPTR, one a job) and completes in order when told to. */
+/* The GPU: the SMMU model, and the CP of a shell (Shell::gpu). */
 static A830SmmuModel model;
 static NativeAdrenoSmmuProgrammer programmer;
 static const ArmSmmu4KStream routes[2]={{0,0},{3,1}};
-static struct Cp {
-    std::vector<uint32_t> regs=std::vector<uint32_t>(0x10000,0);
-    uint32_t ring[8192]{},fences[1024]{};
-    uint32_t next=0;                    /* the last job's fence */
-    std::vector<uint32_t> ends;         /* the ring index each job ends at, by fence - 1; under lock */
-    std::mutex lock;
-    std::atomic<uint32_t> issued{0},done{0};
-    /* The jobs up to fence are finished. */
-    void complete(uint32_t fence)
-    {
-        uint32_t end;
-        {std::lock_guard<std::mutex> held(lock);CHECK(fence && fence<=ends.size());end=ends[fence-1];}
-        __atomic_store_n(&fences[0],end,__ATOMIC_RELEASE);
-        __atomic_store_n(&fences[1],fence,__ATOMIC_RELEASE);
-        done.store(fence,std::memory_order_release);
-    }
-    void completeAll() {if(const uint32_t all=issued.load(std::memory_order_acquire))complete(all);}
-} cp;
-static int cpWrite(void *,uint32_t reg,uint32_t value)
-{
-    cp.regs[reg]=value;
-    if(reg==0x0807) {   /* the doorbell, under the Ring lock */
-        std::lock_guard<std::mutex> held(cp.lock);
-        cp.ends.push_back(value);
-        cp.issued.store(uint32_t(cp.ends.size()),std::memory_order_release);
-    }
-    return 0;
-}
-static int cpRead(void *,uint32_t reg,uint32_t *value) {*value=cp.regs[reg];return 0;}
-static const NativeAdrenoRingIo ringIo{nullptr,cpWrite,cpRead,[](void *) {return 0;},nullptr,nullptr,nullptr};
-static const NativeAdrenoRingCache ringCache{nullptr,[](void *,const volatile uint32_t *,size_t) {return 0;},
-    [](void *,volatile uint32_t *,size_t) {return 0;}};
 static uint64_t nowUs()
 {return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 static const NativeAdrenoRingClock ringClock{nullptr,[](void *) {return nowUs();},
@@ -112,17 +82,31 @@ struct Connection {
 };
 /* The publish shell's registry, its three locks and the parts of a connection's life that touch them. */
 struct Shell {
-    std::mutex lock,submitLocks[4];   /* the registry's; one per NativeAdrenoSubmitLock */
+    std::mutex lock;                  /* the registry's */
+    std::recursive_mutex submitLocks[3];   /* one per NativeAdrenoSubmitLock */
+    FakeCp gpu;
+    std::vector<uint32_t> packets=std::vector<uint32_t>(NativeAdrenoSubmitReplayStoreWords);
     NativeAdrenoVm vm;
     NativeAdrenoSmmuContext smmu;
-    NativeAdrenoRing ring;
     NativeAdrenoSubmit submit;
     Places places;
     NativeAdrenoTableBudget budget;   /* the shell's gTables: 256 MiB, as with 16 GiB of memory */
     std::atomic<unsigned> waits{0},reaped{0};   /* submits that found the job pool full; orphans that released everything */
     std::vector<uint32_t> scratch=std::vector<uint32_t>(size_t(1)<<16);
-    NativeAdrenoSubmitLocks locks{submitLocks,[](void *c,NativeAdrenoSubmitLock which) {static_cast<std::mutex *>(c)[which].lock();},
-        [](void *c,NativeAdrenoSubmitLock which) {static_cast<std::mutex *>(c)[which].unlock();}};
+    NativeAdrenoSubmitLocks locks{submitLocks,[](void *c,NativeAdrenoSubmitLock which) {static_cast<std::recursive_mutex *>(c)[which].lock();},
+        [](void *c,NativeAdrenoSubmitLock which) {static_cast<std::recursive_mutex *>(c)[which].unlock();}};
+
+    /* The jobs up to fence are finished. */
+    void complete(uint32_t fence)
+    {
+        bool all;
+        {
+            const NativeAdrenoSubmitGuard ring(&submit,NativeAdrenoSubmitLockRing);
+            all=jobsDone(gpu,submit,fence);
+        }
+        if(!all)CHECK(!submit.retireCompleted());
+    }
+    void completeAll() {complete(submit.lastSubmitted());}
 
     void up()
     {
@@ -134,9 +118,6 @@ struct Shell {
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) -> IOReturn {return kIOReturnSuccess;},
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) -> IOReturn {return kIOReturnSuccess;},
             [](void *,unsigned) -> IOReturn {return kIOReturnUnsupported;}};
-        for(uint32_t &reg:cp.regs)reg=0;
-        std::memset(cp.ring,0,sizeof cp.ring);std::memset(cp.fences,0,sizeof cp.fences);
-        cp.ends.clear();cp.issued=0;cp.done=0;
         NativeAdrenoVmPagedConfig config;
         config.input_bits=InputBits;config.output_bits=36;config.aperture=UINT64_C(1)<<InputBits;
         config.alias_scratch=scratch.data();config.alias_scratch_entries=scratch.size();
@@ -145,9 +126,9 @@ struct Shell {
         CHECK(!smmu.preparePaged(root,config.aperture,NativeAdrenoSmmuContext::MaxLeaves,0,1,4000,36,InputBits));
         const NativeAdrenoSmmuBinding binding{&programmer,smmu.configHandle(),0,A830SmmuModel::cb(0),routes,2};
         CHECK(!vm.attachPaged(binding,262144));
-        CHECK(!ring.attach(&ringIo,&ringCache,cp.ring,sizeof cp.ring,0x100000,cp.fences,sizeof cp.fences,0x108000));
-        vm.setFenceSource(&cp.fences[1]);
-        CHECK(!submit.attach(&vm,&ring) && !submit.attachLocks(&locks));
+        a830HostClock(nullptr);
+        vm.setFenceSource(&submit.line());
+        CHECK(!submit.attach(&vm,&gpu.rings) && !submit.attachReplayStore(packets.data(),packets.size()) && !submit.attachLocks(&locks));
         budget.note=[](uint64_t,uint64_t,uint64_t) {++budgetNotes;};
         budget.init(UINT64_C(16)<<30);
         CHECK(budget.most()==UINT64_C(256)<<20);
@@ -202,7 +183,7 @@ struct Shell {
         if(place==NativeAdrenoNoPlace) {places.refuse();return kIOReturnNoResources;}
         if(!places.reach(place))return places.overBudget()?kIOReturnNoResources:kIOReturnNoMemory;
         const NativeAdrenoClientWindow window=places.map().window(place);
-        IOReturn status=box->core.open(NativeAdrenoAbiVersion,&vm,&submit,&ring,InputBits,36,NativeAdrenoClientMaxObjects);
+        IOReturn status=box->core.open(NativeAdrenoAbiVersion,&vm,&submit,InputBits,36,NativeAdrenoClientMaxObjects);
         if(status)return status;   /* kIOReturnNoResources: the table budget */
         CHECK(!box->core.attachStatus(&box->status));
         status=box->core.setScope(place*NativeAdrenoAbiMaxQueues,window.start,window.bytes);
@@ -309,7 +290,7 @@ static unsigned randomOrder()
             NativeAdrenoAbiSubmitReply reply{};
             const IOReturn status=c.connection.box->core.submit(&request,&reply,&ringClock);
             /* the pool of job slots is full, or this connection's own share of them */
-            if(status==NativeAdrenoSubmitRetry || status==kIOReturnBusy) {cp.complete(cp.done+1);continue;}
+            if(status==NativeAdrenoSubmitRetry || status==kIOReturnBusy) {s.complete(s.submit.line().lowWater()+1);continue;}
             CHECK(!status && reply.fence);fence=uint32_t(reply.fence);break;
         }
         CHECK(s.submit.issued(fence));
@@ -319,7 +300,7 @@ static unsigned randomOrder()
         Client &c=*live[index];
         const unsigned place=c.connection.place;
         const uint64_t iova=c.iova;
-        cp.completeAll();
+        s.completeAll();
         CHECK(!s.close(c.connection,1000000) && !s.places.connection(place) && !s.places.orphan(place) && !s.vm.pagedLeaf(iova));
         taken.erase(place);++closed;
         live.erase(live.begin()+long(index));
@@ -389,7 +370,7 @@ static void exhaustion()
     const uint64_t iova=last.start+last.bytes-Page,handle=s.bo(*all.back(),iova);
     uint32_t fence=0;
     CHECK(!s.submitJob(*all.back(),handle,iova,&fence) && fence && s.vm.pagedLeaf(iova));
-    cp.completeAll();
+    s.completeAll();
     /* full: a clean refusal, whoever asks; nothing else moves */
     Connection late;
     const size_t bytes=s.places.bytes();
@@ -413,8 +394,6 @@ static void dyingClient(bool hangs)
     std::unique_ptr<Shell> shell(new Shell);
     shell->up();
     Shell &s=*shell;
-    std::vector<uint32_t> store(NativeAdrenoSubmitReplayStoreWords);
-    CHECK(!s.submit.attachReplayStore(store.data(),store.size()));
     Connection dead,other,next;
     std::vector<std::unique_ptr<Connection>> below;   /* the dying one's place is past the submit object's pool of ranges (macOS) */
     const unsigned at=std::min<unsigned>(s.places.map().count()-4,300);
@@ -428,23 +407,19 @@ static void dyingClient(bool hangs)
     const size_t pages=fixture.live.size();
     CHECK(s.close(dead,1000)==kIOReturnTimeout && !dead.box);
     CHECK(s.places.live()==at && s.places.orphans()==1 && s.places.orphan(at) && !s.places.connection(at));
-    CHECK(s.vm.pagedLeaf(deadIova) && fixture.live.size()==pages && s.submit.hasCancelledJobs());
+    CHECK(s.vm.pagedLeaf(deadIova) && fixture.live.size()==pages && s.submit.outstanding()==2);
     CHECK(!s.reap() && s.places.orphan(at) && s.budget.inUse()==s.charged());   /* the orphan keeps its tables, and their charge */
     CHECK(!s.open(next,Process) && next.place==at+2);   /* not the orphan's place */
     const uint64_t nextIova=s.places.map().window(at+2).start,nextBo=s.bo(next,nextIova);
     CHECK(!s.submitJob(next,nextBo,nextIova,&third) && third==second+1);
     const size_t held=fixture.live.size();
-    if(!hangs)cp.complete(first);
-    else {   /* the CP stops in the dead one's job: halt, plan, restart the ring, replay the innocent jobs */
-        NativeAdrenoRanges inFlight;
-        CHECK(!s.submit.halt(&inFlight) &&
-              inFlight==(NativeAdrenoRangeBit(at)|NativeAdrenoRangeBit(at+1)|NativeAdrenoRangeBit(at+2)));
-        NativeAdrenoSubmitPlan plan{};
-        CHECK(!s.submit.plan(false,&plan) && plan.replay_ranges==(NativeAdrenoRangeBit(at+1)|NativeAdrenoRangeBit(at+2)) &&
-              plan.replay_jobs==2 && plan.failed==1);
-        uint32_t stopped=0,replayed=0;
-        CHECK(!s.ring.recover(&stopped,&plan.restart) && stopped==third);
-        CHECK(!s.submit.replay(&replayed) && replayed==2 && !s.submit.hasCancelledJobs());
+    if(!hangs)s.complete(first);
+    else {   /* the CP stops in the dead one's job: what the others have runs again */
+        s.gpu.hang_at=uint32_t(deadIova>>8);
+        NativeAdrenoSubmitRewind out;
+        CHECK(!s.submit.halt() && !s.submit.rewind(true,&out) && out.others==2 && !out.siblings && !s.submit.hasCancelledJobs());
+        s.gpu.hang_at=0;
+        s.gpu.recover();
         s.submit.resume();
     }
     const uint64_t orphanCharge=s.budget.inUse();
@@ -455,13 +430,10 @@ static void dyingClient(bool hangs)
     CHECK(!s.open(heir,Process) && heir.place==at && !heir.box->core.liveObjects() && !heir.box->core.windowPeak());
     CHECK(s.vm.pagedLeaf(otherIova) && s.vm.pagedLeaf(nextIova) && !other.box->status.faults() && !next.box->status.faults() &&
           s.submit.outstanding()==2);
-    const uint32_t end=s.ring.writeIndex();
-    __atomic_store_n(&cp.fences[0],end,__ATOMIC_RELEASE);__atomic_store_n(&cp.fences[1],third,__ATOMIC_RELEASE);
-    cp.done=third;
+    s.complete(third);
     CHECK(!s.submit.wait(third,&ringClock,1000) && !s.submit.retireCompleted() && !s.submit.outstanding());
     for(Connection *c:{&other,&next,&heir})CHECK(!s.close(*c,1000));
     for(auto &c:below)CHECK(!s.close(*c,1000));
-    CHECK(!s.submit.attachReplayStore(nullptr,0));
     s.down();
 }
 /* Dies while its thread waits for a job slot: other connections' jobs hold the whole pool and the CP does not move. The close ends the
@@ -491,7 +463,7 @@ static void dyingInSubmit()
         CHECK(!s.close(c,0) && !s.places.orphans() && !s.places.connection(place));
         process.join();
         CHECK(result==kIOReturnAborted && s.submit.outstanding()==busy.size());
-        cp.completeAll();
+        s.completeAll();
         for(auto &b:busy)CHECK(!s.close(*b,1000));
     }
     s.down();
@@ -509,8 +481,8 @@ static unsigned threads()
     std::thread gpu([&] {
         std::mt19937 random(7);
         for(;;) {
-            const uint32_t issued=cp.issued.load(std::memory_order_acquire),done=cp.done.load(std::memory_order_acquire);
-            if(issued!=done)cp.complete(done+1+random()%(issued-done));
+            const uint32_t issued=s.submit.lastSubmitted(),done=s.submit.line().lowWater();
+            if(issued!=done)s.complete(done+1+random()%(issued-done));
             else if(!working.load(std::memory_order_acquire))break;
             if(random()&1)std::this_thread::yield();
         }
@@ -564,7 +536,11 @@ static unsigned threads()
                         const IOReturn result=s.submitJob(c,handle,iova,&fence);
                         started=true;
                         if(result==kIOReturnAborted)break;
-                        if(result==kIOReturnBusy) {CHECK(last && !s.submit.wait(last,&ringClock,10000000));continue;}   /* its share is in flight */
+                        if(result==kIOReturnBusy) {   /* its share is in flight */
+                            const IOReturn waited=s.submit.wait(last,&ringClock,10000000);
+                            CHECK(last && (!waited || (waited==NativeAdrenoAbiFenceDiscarded && c.closing)));
+                            continue;
+                        }
                         CHECK(!result && fence);last=fence;++job;++jobs;
                     }
                 });
@@ -582,7 +558,7 @@ static unsigned threads()
     grower.join();
     working=false;
     gpu.join();tick.join();reader.join();
-    cp.completeAll();
+    s.completeAll();
     s.reap();
     CHECK(s.reaped==orphaned && s.places.peak()<=s.places.map().count());
 #ifdef ADRENO830_MACOS

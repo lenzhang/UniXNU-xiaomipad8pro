@@ -37,10 +37,14 @@ public:
     void look();
 
     NativeAdrenoRing &operator[](unsigned ring) {return ring_[ring];}
+    const NativeAdrenoRing &operator[](unsigned ring) const {return ring_[ring];}
     unsigned current() const {return __atomic_load_n(&current_,__ATOMIC_ACQUIRE);}
     /* An application's idle ring gets a program that has had so much of the GPU; how much that is by now. */
     void enter(unsigned ring,uint64_t used);
     uint64_t used(unsigned ring) const {return __atomic_load_n(&used_[ring],__ATOMIC_RELAXED);}
+    /* Before each submission to ring, by whoever serializes them: whether another ring had work since the last one there, or has some.
+     * Then the GPU's caches may hold what that work replaced, and the submission needs the cache barrier. */
+    bool mixed(unsigned ring);
     /* What is in flight, for those who decide about power: a switch is work, too, for it has registers read. */
     uint32_t submitted() const {uint32_t all=0;for(const NativeAdrenoRing &ring:ring_)all+=ring.lastSubmitted();return all;}
     uint32_t retired() const
@@ -72,6 +76,7 @@ private:
     uint64_t least_=0;                                 /* the most that the one with the least has had */
     uint64_t charged_=0;                               /* used_ counts up to then; */
     bool working_=false;                               /* from then on, too: an application's ring had work at that look */
+    uint32_t others_[Count]={};                        /* mixed(): the other rings' numbers at the last submission */
     A830Call *alarm_=nullptr;
     uint64_t alarm_at_=0;
     GpuTimes times_;                                   /* from asking the CP to switch until that was seen to be done */

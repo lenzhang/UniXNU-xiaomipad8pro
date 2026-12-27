@@ -275,12 +275,25 @@ void sleeps()
     cp.run();
     CHECK(done(cp,{30}));
 }
+/* The caches are the four rings' together: a ring's next submission drops them once another ring ran something in between, or still does. */
+void mixes()
+{
+    FakeCp cp;
+    A830Rings &rings=cp.rings;
+    CHECK(!rings.mixed(High) && !put(cp,High,1) && !rings.mixed(High) && !put(cp,High,2));
+    cp.run();
+    CHECK(!rings.mixed(High) && !put(cp,High,3));       /* its own work changes nothing */
+    CHECK(rings.mixed(Low) && !put(cp,Low,4) && rings.mixed(High) && rings.mixed(High));
+    cp.run();
+    CHECK(rings.mixed(High) && !rings.mixed(High) && rings.mixed(Low) && !rings.mixed(Low));
+    CHECK(done(cp,{1,2,3,4}));
+}
 }
 
 int main()
 {
-    switching();inside();wraps();arrivals();lostInterrupts();sleeps();
+    switching();inside();wraps();arrivals();lostInterrupts();sleeps();mixes();
     a830HostShutdown();
-    std::puts("PASS a830 rings: 6 cases");
+    std::puts("PASS a830 rings: 7 cases");
     return 0;
 }

@@ -6,8 +6,9 @@
  * of a split one. An entry that is not purgeable (main's kind, fixture.entries_not_purgeable) is refused, counted, and the BO goes on as
  * before. Park, volatile, purge and resume keep the owner. Through NativeAdrenoMemory and through the real user client over the software
  * SMMU/CP peers. No IOKit.
- * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp */
+ * host-test: NativeAdrenoMemory.cpp NativeAdrenoSmmuMemory.cpp NativeAdrenoVm.cpp NativeAdrenoRing.cpp A830Rings.cpp NativeAdrenoSubmit.cpp NativeAdrenoUserClient.cpp NativeAdrenoTimer.cpp Adreno830Status.cpp tests/A830HostSched.cpp */
 #include "XnuMemoryFixture.h"
+#include "JobsDone.h"
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPoolBypass.h"
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <string>
 #include <vector>
 static unsigned checks;
+#undef CHECK
 #define CHECK(x) do {++checks;if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 #define SMMU_BYTES 0x40000
 #define CB 0x22000
@@ -46,21 +48,11 @@ static int mwrite64(void *c,size_t at,uint64_t v)
 {CHECK(c==&mf && at%8==0 && at<=SMMU_BYTES-8);int f=mevent();if(f && !mf.after)return 1;std::memcpy(mmio+at/4,&v,8);return f;}
 static int mbarrier(void *c){CHECK(c==&mf);return mevent();}
 struct CpPeer {
-    std::vector<uint32_t> regs,writes;
-    unsigned publish=0,acquire=0,barriers=0,fail_publish=0;
+    std::vector<uint32_t> regs;
     CpPeer():regs(0x10000,0){}
 };
 static CpPeer cp;
 static uint64_t clock_us=0;
-static int cwrite(void *c,uint32_t reg,uint32_t v)
-{CHECK(c==&cp && reg<cp.regs.size());cp.regs[reg]=v;cp.writes.push_back(reg);return 0;}
-static int cread(void *c,uint32_t reg,uint32_t *v)
-{CHECK(c==&cp && v && reg<cp.regs.size());*v=cp.regs[reg];return 0;}
-static int cbarrier(void *c){CHECK(c==&cp);++cp.barriers;return 0;}
-static int cpublish(void *c,const volatile uint32_t *w,size_t bytes)
-{CHECK(c==&cp && w && bytes && bytes<=32768);++cp.publish;return cp.publish==cp.fail_publish;}
-static int cacquire(void *c,volatile uint32_t *w,size_t bytes)
-{CHECK(c==&cp && w && bytes>=8 && bytes<=4096);++cp.acquire;return 0;}
 static uint64_t cnow(void *c){CHECK(c==&cp);return clock_us;}
 static int cidle(void *c){CHECK(c==&cp);clock_us+=1000;return 0;}
 struct Path {
@@ -68,14 +60,12 @@ struct Path {
     ArmSmmu4KLiveArena arena;
     ArmSmmu4KLiveState state{};
     ArmSmmu4KLiveVisibility visibility;
+    FakeCp gpu;
     NativeAdrenoVm vm;
-    NativeAdrenoRing ring;
     NativeAdrenoSubmit execbuf;
     NativeAdrenoUserClient client;
 };
-static uint32_t ringmem[8192],fencemem[1024];
-static NativeAdrenoRingIo ringio{&cp,cwrite,cread,cbarrier,nullptr,nullptr,nullptr};
-static NativeAdrenoRingCache ringcache{&cp,cpublish,cacquire};
+static std::vector<uint32_t> packets(NativeAdrenoSubmitReplayStoreWords);
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
 static void smmuReset(void)
 {
@@ -96,7 +86,6 @@ static int failed(int step,int status)
 static int exposed(Path &p,uint32_t output_bits=36)
 {
     smmuReset();cp=CpPeer{};clock_us=0;
-    std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
     int status=p.tables.allocate(32*4096,40,true,32*4096);
     if(status)return failed(1,status);
     status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,ArenaBytes,0,16,&p.arena,&p.state,&p.visibility);
@@ -116,12 +105,12 @@ static int exposed(Path &p,uint32_t output_bits=36)
     NativeAdrenoVmRegion lower={&p.tables,&p.arena,&p.state};
     status=p.vm.attach(&smmuio,&context,&streams,&lower,nullptr,1024,1000);
     if(status)return failed(4,status);
-    p.vm.setFenceSource(&fencemem[1]);
-    status=p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000);
+    p.vm.setFenceSource(&p.execbuf.line());
+    status=p.execbuf.attachReplayStore(packets.data(),packets.size());
     if(status)return failed(5,status);
-    status=p.execbuf.attach(&p.vm,&p.ring);
+    status=p.execbuf.attach(&p.vm,&p.gpu.rings);
     if(status)return failed(6,status);
-    status=p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,output_bits);
+    status=p.client.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,32,output_bits);
     return status?failed(7,status):kIOReturnSuccess;
 }
 
@@ -288,7 +277,7 @@ int main()
     CHECK(bo && calls()==calls0+1 && callIs(calls0,bo->descriptor(),B,kIOReturnSuccess) && own(0)==size_t(1)<<20 &&
           fixture.task_references==refs0+1);
     NativeAdrenoUserClient other;
-    CHECK(other.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,&p.ring,32,36)==kIOReturnSuccess);
+    CHECK(other.open(NativeAdrenoAbiVersion,&p.vm,&p.execbuf,32,36)==kIOReturnSuccess);
     other.setOwnerTask(C);
     NativeAdrenoAbiBoAllocReply theirs{};
     CHECK(other.allocBo(&alloc,&theirs)==kIOReturnSuccess && calls()==calls0+2 &&

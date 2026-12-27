@@ -99,9 +99,8 @@ struct A830PowerOps {
     void (*oobClear)(void *context);                                  /* A830Gmu::oobClear (a reference with none held: no-op) */
     /* A830Hfi::send: one H2F command (payload without the header) and its acknowledgement. */
     IOReturn (*hfiSend)(void *context,uint8_t id,const uint32_t *payload,uint8_t dwords);
-    /* S6: A830Cp::hwInit + startCp. The ring restarts empty (software RPTR/WPTR 0, ring page cleared) and the memptrs
-     * fence word is `fence` once it returns (written after any memptrs clearing), so no waiter sees it go back. */
-    IOReturn (*cpStart)(void *context,uint32_t fence,uint16_t *step);
+    /* S6: A830Cp::hwInit + startCp. The rings restart empty, and the CP with the desktop's; what they issued counts as retired. */
+    IOReturn (*cpStart)(void *context,uint16_t *step);
     /* S7 without PAS: CP_SET_SECURE_MODE 0, RB_GC_GMEM_PROTECT and HWCG under the startup OOB_GPU. */
     IOReturn (*secureResume)(void *context,uint16_t *step);
     /* GIC lines (A830PowerIrq* bits): ArmCpu's armcpu_spi_mask on the wired lines (A830Irq, A830Gmu). enable=true turns back
@@ -416,10 +415,9 @@ public:
     /* The GPU bring-up shared with the recovery (mutex held): optional CX power-on, SMMU/timer restore after a
      * collapse, GMU start (S4/S5), CP start (S6, memptrs fence = last submitted), secure resume (S7), interrupt lines.
      * Leaves the phase alone. *step is the A830WakeStep* reached (the failing one on error), *subStep the operation's
-     * own step; progress (may be null) is called as each step begins. UniXNU-piano (2026-11-22): restart (optional; the recovery's
-     * replay plan) is the memptrs fence S6 restarts at instead of the last submitted one. */
+     * own step; progress (may be null) is called as each step begins. */
     IOReturn bringUp(uint8_t &level,uint8_t &bus,bool powerOn,uint16_t *step,uint16_t *subStep,
-                     void (*progress)(void *context,uint16_t step),void *progressContext,const uint32_t *restart=nullptr);
+                     void (*progress)(void *context,uint16_t step),void *progressContext);
 
 private:
     IOReturn wakeLocked(A830WakeReason reason);

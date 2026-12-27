@@ -69,6 +69,19 @@ void A830Rings::wipe()
     for(Record *record:record_)memset(static_cast<void *>(record),0,A830_PREEMPT_RECORD_BYTES);
 }
 
+bool A830Rings::mixed(unsigned ring)
+{
+    uint32_t others=0;
+    bool idle=true;
+    for(unsigned other=0;other<Count;++other)if(other!=ring) {
+        const uint32_t done=ring_[other].completed();
+        others+=done+ring_[other].lastSubmitted();
+        idle&=done==ring_[other].lastSubmitted();
+    }
+    const bool same=others==others_[ring];   /* both numbers only grow */
+    others_[ring]=others;
+    return !idle || !same;
+}
 void A830Rings::enter(unsigned ring,uint64_t used)
 {
     GpuHeld held(lock_);

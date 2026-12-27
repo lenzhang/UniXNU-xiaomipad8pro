@@ -192,12 +192,13 @@ struct A830SmmuHostPlatform {
     static void notify(void *cookie) {++static_cast<A830SmmuHostPlatform *>(cookie)->notifies;}
     /* The ring's fences a context fault's top half reads (M14 P0): bound when fenced is set, counted per read. */
     bool fenced=false;
+    uint8_t ring=0;
     uint32_t completed=0,issued=0;
     unsigned fence_reads=0;
-    static void fences(void *cookie,uint32_t *completed,uint32_t *issued)
+    static void fences(void *cookie,uint8_t *ring,uint32_t *completed,uint32_t *issued)
     {
         auto *p=static_cast<A830SmmuHostPlatform *>(cookie);
-        ++p->fence_reads;*completed=p->completed;*issued=p->issued;
+        ++p->fence_reads;*ring=p->ring;*completed=p->completed;*issued=p->issued;
     }
     static int aperture(void *cookie,uint32_t cb,int64_t *x0)
     {

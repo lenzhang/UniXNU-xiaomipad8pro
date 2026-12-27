@@ -39,7 +39,7 @@ extern "C" void adreno830_initial_display_scanout(uint32_t hz);
  * Its two performance switches (Adreno830Board.h, both 0 by default, S0 checks maxlevel <= 16 and irq <= 1):
  *  - pagani-gpu-maxlevel=n: S0 builds the vote tables with A830VotesFullTable (the design's whole DT table, the first vote
  *    still {1, 1, 2}) and S10 hands n to A830Dcvs as the ceiling level (A830DcvsConfig::maxLevel);
- *  - pagani-gpu-irq=1: S8 attaches 332 (step 0x01) with A830IrqConfig::own_mask = the fence interrupt only and runs the
+ *  - pagani-gpu-irq=1: S8 attaches 332 (step 0x01) with A830IrqConfig::own_mask = the rings' two (fence, switch) and runs the
  *    CP_MEM_WRITE check with its interrupt criteria; a refused attach is recorded (irq_off bit 0), a fence interrupt that does
  *    not arrive or wake the waiter turns 332 off for the boot (A830Irq::fallBack); either way S8 carries on with the polled
  *    fences above, never failing for it. With 332 live the fence interrupt wakes waiters and kicks the retirement.
