@@ -1,0 +1,11 @@
+SPDX-License-Identifier: APSL-2.0
+Copyright (c) 2026 yzddmr6
+
+Origin: yzddmr6/onepluspad-2pro-macos d46d254b727d1f60556d5a55ee6577eb9ec80753
+kernel/patches/xnu-12377.121.6/local/bsd-complete-darwin26-clofork-and-at-syscall-semantics.patch
+and its .patch.license. Checked through 8ba1bacd308cd8c9f370867ffa0f331450a854c4: one revision, Git blob
+7114bcff6d2d629383e288f693380f1f1121ccff, the same blob here. The header it adds, bsd/kern/k27_fd_clofork.h, is
+BSD-2-Clause-Patent.
+
+The donor applies it after its k27 patches, Piano directly after 0004: no k27 patch touches these lines. The donor's
+k273/0002 and 0003 are Piano's own (lenzhang/UniXNU-xiaomipad8pro e6b679160c2bb81d7886ca931bb0d906323fd80b); the diffs are the same.
