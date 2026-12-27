@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -127,6 +129,26 @@ class Import(unittest.TestCase):
         self.assertRaises(ValueError, self.selection, list(index.OFFLINE))
         self.assertRaises(ValueError, self.selection, [])
         self.assertRaises(ValueError, ledger.bind_run, self.state, self.root / 'bin', 'fixture', 'other')
+
+    def test_selected_ledger_and_missing_pair(self):
+        self.selection(NAMES[:1])
+        self.record(NAMES[0])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ledger.write(self.path), 0)
+        results = (self.path / 'ledger.jsonl').read_text().splitlines()
+        self.assertEqual(len(results), 236)
+        summary = json.loads((self.path / 'ledger.json').read_text())
+        self.assertEqual(summary['distribution'], {'success': 1, 'unrun': 231, 'offline-pass': 4})
+        self.assertEqual(summary['pair'], {'D': 'fixture-D', 'K': 'fixture-K'})
+        self.state.meta['pair']['K'] = None
+        store(self.path / 'run.json', self.state.meta)
+        self.assertIn('missing paired revision K', ledger.assemble(self.path)[1]['errors'])
+
+    def test_empty_input(self):
+        rows, summary = ledger.assemble(self.path)
+        self.assertTrue(summary['errors'])
+        self.assertEqual(summary['distribution'], {'unrun': 232, 'offline-pass': 4})
+        self.assertEqual(len(rows), 236)
 
     def test_duplicate_result(self):
         self.record(NAMES[0])

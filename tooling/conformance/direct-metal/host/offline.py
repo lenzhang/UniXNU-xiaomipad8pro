@@ -31,6 +31,17 @@ class Queue:
         self.pending.append(job)
         return job
 
+    def write(self, job, now, pages, stores, *, drop=False):
+        # The same page number in another client must never resolve here.
+        for page, value in stores:
+            key = job.client, page
+            if key in pages:
+                pages[key] = value
+            elif not drop:
+                self.retire(job, now, cause='unmapped')
+                return
+        self.retire(job, now)
+
     def retire(self, job, now, *, cause=None, fill=None):
         self.pending.remove(job)
         job.elapsed = now - job.submitted
@@ -100,13 +111,18 @@ def check_wild(job, untouched):
 
 def wild():
     # Both permitted policies for an unmapped destination. No real address.
-    for cause in ('unmapped', None):
+    for drop in (False, True):
         queue = Queue()
-        works(queue, 'peer', 0)
-        before = queue.words.copy()
+        # Faults.mm has 64 lanes, one word every 1024 uints.
+        pages = {('peer', page): 0x42424242 for page in range(64)}
+        stores = [(page, page) for page in range(64)]
+        before = pages.copy()
         job = queue.submit('unmapped', 0)
-        queue.retire(job, 0, cause=cause)
-        check_wild(job, queue.words == before)
+        queue.write(job, 0, pages, stores, drop=drop)
+        check_wild(job, pages == before)
+        require(bool(job.error) != drop, 'unmapped policy was not exercised')
+        queue.write(queue.submit('peer', 0), 0, pages, stores)
+        require(all(pages['peer', page] == page for page in range(64)), 'mapped write failed')
         works(queue, 'new', 0)
     return 'error and dropped-write paths preserve peer data and subsequent work'
 
