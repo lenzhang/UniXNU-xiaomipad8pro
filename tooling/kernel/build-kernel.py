@@ -119,7 +119,7 @@ def build_fakeroot(root, xnu, kdk, pins, env):
         dest = work / 'src' / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
-            materialize_pin(dest, name, pins, None)
+            materialize_pin(dest, name, pins, input_path('K27_PLATFORM_SOURCE_ROOT') if os.environ.get('K27_PLATFORM_SOURCE_ROOT') else None)
         elif source.revision(dest, 'HEAD') != pins[name]['commit']:
             raise ValueError(f'{name} fakeroot source commit changed')
     run('bash', '-euo', 'pipefail', '-c',
