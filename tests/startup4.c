@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <stdint.h>
 #include <syslog.h>
 #include <notify.h>
 #include <Block.h>
@@ -34,6 +36,8 @@ static uint32_t subscribe(const char *name, int *token, dispatch_queue_t queue, 
     return NOTIFY_STATUS_OK;
 }
 
+static uint64_t simulated_time;
+#define clock_gettime_nsec_np(clock) simulated_time
 #define notify_register_dispatch subscribe
 #define main helper_main
 #define fopen preferences
@@ -79,14 +83,16 @@ static void choices(void)
         assert(file);
         for (size_t i = 0; i < COUNT(desktop); i++)
             fprintf(file, "gui/501 " LABEL "%s %s extra\n", desktop[i], states[s]);
-        fprintf(file, "gui/0 " LABEL "rotated-loginwindow pending\n");
+        fprintf(file, "gui/0 " LABEL "rotated-loginwindow pending\n"
+                      "system\t" LABEL "brightness-sync  disabled\textra\n"
+                      "system " LABEL "brightness-sync default-off\n");
         assert(!fclose(file));
         for (size_t i = 0; i < COUNT(desktop); i++) {
             assert(lookup(desktop[i])->scope == AQUA);
             assert(off(desktop[i], 501) == (s >= 3));
             assert(!off(desktop[i], 502));
         }
-        assert(off("rotated-loginwindow", 501));
+        assert(off("rotated-loginwindow", 501) && off("brightness-sync", 501));
     }
     FILE *file = fopen(strrchr(PREFERENCES, '/') + 1, "w");
     assert(file);
@@ -97,6 +103,7 @@ static void choices(void)
 
 static void complete(const struct Task *task, struct Child *child, int dir, int status, uint64_t now)
 {
+    simulated_time = now;
     assert(!child->pid && next_start(child) <= now);
     started(task, child, now);
     child->ran = child->executable;
@@ -117,6 +124,13 @@ static void once(void)
         if (!(task->flags & ONLY_ONCE) && !(task->scope == AQUA && run_once(task)))
             continue;
         struct Child child = {.pending = true};
+        // A child can handle the helper's SIGTERM and return zero.
+        child.pid = 42;
+        child.kill_at = NS;
+        outcome = 0;
+        reap(dir, "boot:1", task, &child, true);
+        assert(!already_finished(dir, "boot:1", task, &child));
+        child = (struct Child){.pending = true};
         complete(task, &child, dir, 3 << 8, 0);
         assert(!already_finished(dir, "boot:1", task, &child));
         assert(next_start(&child) > 0 && next_start(&child) != UINT64_MAX);
@@ -200,7 +214,7 @@ static void failures(void)
         const struct Task *task = lookup(names[i]);
         assert(!task->throttle && task->flags & ON_FAILURE);
         struct Child child = {.pending = true};
-        uint64_t now = uptime(), previous = 0;
+        uint64_t now = 0, previous = 0;
         for (unsigned attempt = 0; attempt < 12; attempt++) {
             complete(task, &child, -1, 1 << 8, now);
             uint64_t due = next_start(&child);
