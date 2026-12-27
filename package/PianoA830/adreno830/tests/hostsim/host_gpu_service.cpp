@@ -39,6 +39,7 @@ extern "C" int proc_selfpid(void);
 extern "C" int proc_selfpid(void) {return 100;}
 extern "C" {
 volatile uint32_t adreno830_ext_inflight=0,adreno830_gap_jobs_peak=0;
+NativeAdrenoFrameLedger native_adreno_frame_ledger;
 }
 NativeAdrenoFrameLedger native_adreno_frame_ledger;   /* Adreno830Status.cpp's, which is not linked here */
 
