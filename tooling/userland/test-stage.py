@@ -27,6 +27,9 @@
               archive's determinism and its SHA256SUMS) and on configs/userland.toml itself (every real unit builds and checks)
 7b. carry    stage.py --live --carry: the installed addon units carried byte for byte (--carry-file: one replaced), the refusals (no --carry, a unit it
               would prune, a torn staging, seed mode), idempotence, and install.sh --live on a scratch root leaving them untouched
+7d. addon    --recognizeme-dir / PIANO_RECOGNIZEME_DIR on a synthetic signed app (nested framework, XPC service, relative links) and
+              preference pane: every nested CDHash in the emitted trust cache, the consent client's only recorded, install.sh --live on a
+              scratch root with strict seals, a carried second update, and every refusal
 7c. npu      the NPU DSP runtime (stage.py's piano-npu-dsp unit): the owner's local copy of the stock dsp_a set, every file checked
               against source.json, the three files PianoFastrpc opens staged under /private/var/piano/npu-dsp by --live and
               install.sh, the same bytes with --npu-runtime and PIANO_NPU_RUNTIME, off with --no-npu-runtime, and every refusal
@@ -1546,6 +1549,7 @@ def test_manifest(tmp):
 def stage_run(*args, env=None):
     environment = {k: v for k, v in os.environ.items() if not k.startswith('PIANO_GPU_ADDON')}
     environment['PIANO_NPU_RUNTIME'] = 'off'   # a firmware/npu on this host is part 7c's business, never another part's
+    environment.pop('PIANO_RECOGNIZEME_DIR', None)
     environment.update(env or {})
     r = sh([sys.executable, str(HERE / 'stage.py'), *map(str, args)], timeout=720, capture_output=True, text=True, env=environment)
     return r.returncode, r.stdout + r.stderr
@@ -2212,6 +2216,158 @@ def npu_runtime_tests(tmp):
           + ('' if code == 0 else ':\n' + out_text[-1200:]))
 
 
+def recognizeme_tests(tmp):
+    """7d. The external Face ID add-on, from a synthetic fixture (no file of the real one): app > framework > XPC service, all signed."""
+    print('7d. external add-on (--recognizeme-dir)')
+    source = tmp / 'addon'
+    app, pane = source / 'RecognizeMe.app', source / 'RecognizeMe.prefPane'
+    framework = app / 'Contents/Frameworks/Fixture.framework'
+    version = framework / 'Versions/B'
+    xpc = version / 'XPCServices/Fixture.xpc'
+
+    def binary(path, name):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(build_c(tmp / 'build-c', name, f'int main(void) {{ return {len(name)}; }}\n'), path)
+
+    def info(path, name, kind):
+        write(path, plistlib.dumps({'CFBundleExecutable': name, 'CFBundleIdentifier': f'org.example.{name.lower()}',
+                                    'CFBundlePackageType': kind}))
+
+    binary(app / 'Contents/MacOS/RecognizeMe', 'RecognizeMe')
+    info(app / 'Contents/Info.plist', 'RecognizeMe', 'APPL')
+    write(app / 'Contents/Resources/en.lproj/Fixture.strings', '"a" = "b";\n')
+    write(app / 'Contents/Resources/Fixture.mlmodelc/weights/icon@2x', 'synthetic\n')
+    binary(version / 'Fixture', 'Fixture')
+    binary(version / 'Helper', 'Helper')
+    info(version / 'Resources/Info.plist', 'Fixture', 'FMWK')
+    binary(xpc / 'Contents/MacOS/Service', 'Service')
+    info(xpc / 'Contents/Info.plist', 'Service', 'XPC!')
+    links = {'Versions/Current': 'B', 'Fixture': 'Versions/Current/Fixture', 'Resources': 'Versions/Current/Resources',
+             'XPCServices': 'Versions/Current/XPCServices'}
+    for name, target in links.items():
+        (framework / name).symlink_to(target)
+    binary(pane / 'Contents/MacOS/RecognizeMe', 'RecognizeMePane')
+    info(pane / 'Contents/Info.plist', 'RecognizeMe', 'BNDL')
+
+    def sign(*paths):
+        for path in paths:
+            sh(['codesign', '--force', '--sign', '-', str(path)], timeout=60, check=True, capture_output=True)
+
+    sign(xpc, version / 'Helper', framework, app, pane)
+    job = write(source / 'ryo.RecognizeMe.agent.plist',
+                job_plist('ryo.RecognizeMe.agent', [stage.RECOGNIZEME_CLIENT, '--background'], LimitLoadToSessionType='Aqua'))
+
+    def cd(path):
+        text = sh(['codesign', '-dvvv', str(path)], timeout=60, capture_output=True, text=True).stderr
+        return re.search(r'^CDHash=([0-9a-f]+)', text, re.M).group(1)
+
+    base = '/Applications/RecognizeMe.app/Contents/Frameworks/Fixture.framework'
+    want = {f'{base}/Versions/B/Fixture': cd(version / 'Fixture'), f'{base}/Versions/B/Helper': cd(version / 'Helper'),
+            f'{base}/Versions/B/XPCServices/Fixture.xpc/Contents/MacOS/Service': cd(xpc / 'Contents/MacOS/Service'),
+            '/Library/PreferencePanes/RecognizeMe.prefPane/Contents/MacOS/RecognizeMe': cd(pane / 'Contents/MacOS/RecognizeMe')}
+    client = cd(app / 'Contents/MacOS/RecognizeMe')
+    manifest = write(tmp / 'userland.toml', BASE + unit_toml('tool', [
+        {'source': str(write(tmp / 'tool.sh', '#!/bin/sh\n', 0o755)), 'dest': '/usr/local/bin/tool', 'mode': '0755', 'trust': False}]))
+    old = bytes([0x11]) * 20
+    trust = write(tmp / 'kernel.macho.trustcache', trust_cache([[old]]))
+
+    def live(name, *args, env=None):
+        code, text = stage_run('--manifest', manifest, '--installed-trust', trust, '--live', tmp / name, *args, env=env)
+        check(code == 0, f'{name}: staged' + ('' if code == 0 else ':\n' + text[-2000:]))
+        return json.loads((tmp / name / 'live.json').read_text()) if code == 0 else None
+
+    plain = live('plain')
+    report = live('with', '--recognizeme-dir', source)
+    by_env = live('by-env', env={'PIANO_RECOGNIZEME_DIR': str(source)})
+    if not (plain and report and by_env):
+        return
+    check(not any('RecognizeMe' in f['dest'] for f in plain['files']), 'without the option nothing of the add-on is staged')
+    check(by_env['archive_sha256'] == report['archive_sha256'], 'PIANO_RECOGNIZEME_DIR stages the same bytes as --recognizeme-dir')
+    files = {f['dest']: f for f in report['files'] if f['unit'] == stage.RECOGNIZEME_UNIT}
+    check({d: f['cdhash'] for d, f in files.items() if f['cdhash']} == want, 'every nested Mach-O has codesign\'s CDHash')
+    check(files[stage.RECOGNIZEME_CLIENT]['cdhash'] is None and
+          files[stage.RECOGNIZEME_CLIENT]['untrusted_cdhashes'] == {'thin': client}, 'the consent client\'s CDHash is recorded, not trusted')
+    hashes = hashes_of((tmp / 'with/kernel.macho.trustcache').read_bytes(), tmp)
+    check(hashes == {old, *map(bytes.fromhex, want.values())}, 'the emitted trust cache: the installed one and the four nested CDHashes')
+    check({d.removeprefix(base + '/'): f['from'] for d, f in files.items() if f['kind'] == 'link'} ==
+          {name: f'link:{target}' for name, target in links.items()}, 'the framework\'s links are recorded with their relative targets')
+    check(files[stage.RECOGNIZEME_JOB]['label'] == 'ryo.RecognizeMe.agent' and files[stage.RECOGNIZEME_JOB]['kind'] == 'agent',
+          'the agent is one launchd job of the unit')
+
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / f'rig-{tag}', shell)
+        shutil.copytree(tmp / 'with/staging', rig.tmp / 'stage', dirs_exist_ok=True)
+        code, out = rig.run('--live', umask=0o077)
+        root = rig.root('/Applications/RecognizeMe.app')
+        check(code == 0 and all(os.readlink(rig.root(f'{base}/{n}')) == t for n, t in links.items()),
+              f'{tag}: install.sh accepts the three destinations and the relative links' + ('' if code == 0 else '\n' + out[-1500:]))
+        seals = [sh(['codesign', '--verify', '--deep', '--strict', str(p)], timeout=60, capture_output=True, text=True)
+                 for p in (root, rig.root('/Library/PreferencePanes/RecognizeMe.prefPane'))]
+        check(all(r.returncode == 0 for r in seals), f'{tag}: both installed seals pass codesign --deep --strict ' +
+              ''.join(r.stderr for r in seals))
+        check(all(stat.S_IMODE(d.stat().st_mode) == 0o755 for d in (root, *root.rglob('*')) if d.is_dir() and not d.is_symlink()),
+              f'{tag}: every bundle directory is 0755 under umask 077')
+        check(rig.run('--check')[0] == 0, f'{tag}: --check passes')
+        code, out = rig.run('--live')
+        check(code == 0 and '(changed:)' in out, f'{tag}: a second run changes nothing')
+        # The confinement rule on its own: a staged link that would leave the framework is refused, and nothing is made.
+        manifest_file = rig.tmp / 'stage/manifest.tsv'
+        original = manifest_file.read_text()
+        staged = rig.tmp / f'stage/files/{stage.RECOGNIZEME_UNIT}/links{base}/Versions/Current'
+        for target in ('../../../../../../etc', 'B/../../..', './B', '-B', 'B/', 'B//C', ''):
+            staged.write_text(target)
+            manifest_file.write_text(original.replace(sha(b'B'), sha(target.encode())))
+            code, out = rig.run('--live')
+            check(code != 0 and 'is not absolute' in out and os.readlink(rig.root(f'{base}/Versions/Current')) == 'B',
+                  f'{tag}: link target {target!r} is refused')
+        staged.write_text('B')
+        manifest_file.write_text(original)
+        # A symbolic link in the way of a bundle directory is never followed.
+        outside = rig.tmp / 'outside'
+        outside.mkdir()
+        (root / 'Contents/Resources/en.lproj').rename(rig.tmp / 'moved.lproj')
+        (root / 'Contents/Resources/en.lproj').symlink_to(outside)
+        code, out = rig.run('--live')
+        check(code != 0 and 'symbolic link in destination directory' in out and not list(outside.iterdir()),
+              f'{tag}: a symlinked destination directory is refused')
+
+    code, text = stage_run('--manifest', manifest, '--installed-trust', trust, '--live', tmp / 'carried', '--carry', tmp / 'with/staging',
+                           '--carry-unit', stage.RECOGNIZEME_UNIT)
+    check(code == 0, 'an installed add-on is carried by the next update without its directory' + ('' if code == 0 else ':\n' + text[-2000:]))
+    if code == 0:
+        carried = {f['dest']: f['sha256'] for f in json.loads((tmp / 'carried/live.json').read_text())['files']
+                   if f['unit'] == stage.RECOGNIZEME_UNIT}
+        check(carried == {d: f['sha256'] for d, f in files.items()}, 'the carried rows are the same files and links')
+    code, text = stage_run('--manifest', manifest, '--installed-trust', trust, '--live', tmp / 'pruned', '--carry', tmp / 'with/staging')
+    check(code != 0 and 'would prune: ' + stage.RECOGNIZEME_UNIT in text, 'an update that would silently drop the add-on is refused')
+
+    def reject(what, match, change, directory=None):
+        copy = tmp / 'reject' / what.replace(' ', '-')
+        shutil.copytree(source, copy, symlinks=True)
+        change(copy)
+        code, text = stage_run('--manifest', manifest, '--plan', '--recognizeme-dir', directory or copy)
+        check(code != 0 and match in text, f'refused: {what}' + ('' if match in text else f' ({text[-300:]})'))
+
+    def link(name, target):
+        return lambda d: (d / 'RecognizeMe.app/Contents/Resources' / name).symlink_to(target)
+
+    reject('a changed resource', 'RecognizeMe.app', lambda d: write(d / 'RecognizeMe.app/Contents/Resources/en.lproj/Fixture.strings', 'x'))
+    reject('no preference pane', 'not a signed bundle', lambda d: (d / 'RecognizeMe.prefPane').rename(d / 'other'))
+    reject('no agent plist', 'no ryo.RecognizeMe.agent.plist', lambda d: (d / job.name).unlink())
+    reject('a missing directory', 'not a directory', lambda d: None, tmp / 'nowhere')
+    reject('a directory inside the repository', 'outside this repository', lambda d: None, D / 'tooling')
+
+    def resealed(change):
+        def apply(d):
+            change(d)
+            sign(d / 'RecognizeMe.app')
+        return apply
+
+    reject('an absolute link', 'invalid destination for symbolic link', resealed(link('absolute', '/etc/hosts')))
+    reject('a link outside a framework', 'only a framework', resealed(link('inside', 'en.lproj')))
+
+
 def main():
     quick = '--quick' in sys.argv
     with tempfile.TemporaryDirectory(prefix='userland-test-') as tmp:
@@ -2240,6 +2396,7 @@ def main():
             live_tests(tmp / 'v')
             carry_tests(tmp / 'cy')
             npu_runtime_tests(tmp / 'n')
+            recognizeme_tests(tmp / 'rm')
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
 
