@@ -683,11 +683,12 @@ std::filesystem::path usable_cache_directory(const std::filesystem::path& config
 DirectShaderCache::Options DirectShaderCache::user_options(bool render)
 {
     Options options;
-    // These Mesa development modes may replace the compiler's input or
-    // output, change optimizations, or require per-invocation diagnostics.
+    // Mesa's own settings are in no key. These may replace the compiler's input or
+    // output, change device features or optimizations, or require per-invocation diagnostics.
     for (const char* name : {"IR3_SHADER_OVERRIDE_PATH", "IR3_SHADER_DEBUG", "NIR_DEBUG",
                              "IR3_SHADER_BISECT_LO", "IR3_SHADER_BISECT_HI",
                              "NIR_SHADER_BISECT_LO", "NIR_SHADER_BISECT_HI",
+                             "FD_DEV_FEATURES", "GCM", "MESA_SPIRV_FORCE_UNSTRUCTURED",
                              "MESA_SPIRV_READ_PATH", "MESA_SPIRV_DUMP_PATH", "MESA_SPIRV_DEBUG"}) {
         if (const char* value = std::getenv(name); value && *value) {
             options.bypass = true;
