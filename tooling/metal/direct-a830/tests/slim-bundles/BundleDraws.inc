@@ -20,13 +20,15 @@ kernel void encodeRange(uint at [[thread_position_in_grid]], device Commands& co
     command.set_vertex_buffer(numbers + at, 0);
     command.draw_primitives(primitive_type::triangle_strip, 0, 4, 1, at);
 }
-vertex void encodeInPass(uint at [[vertex_id]], device Commands& commands [[buffer(0)]], const device ushort* narrow [[buffer(1)]],
-                         const device uint* wide [[buffer(2)]]) {
+vertex float4 encodeInPass(uint at [[vertex_id]], device Commands& commands [[buffer(0)]], const device ushort* narrow [[buffer(1)]],
+                           const device uint* wide [[buffer(2)]]) {
     render_command command(commands.list, at);
     if (at % 5 == 0) command.reset();
     else if (at % 2) command.draw_indexed_primitives(primitive_type::triangle_strip, 4, narrow + 2, 1, 4, at);
     else command.draw_indexed_primitives(primitive_type::triangle_strip, 4, wide + 2, 1, 4, at);
+    return float4(2, 2, 0, 1); // outside the view
 }
+fragment float4 nothing() { return 0; }
 vertex float4 tile(uint id [[vertex_id]], constant uint& number [[buffer(0)]]) { return float4(id, number, 0, 1); }
 fragment float4 f(constant float& value [[buffer(0)]]) { return value; }
 fragment float4 g(constant float& value [[buffer(0)]]) { return -value; }
@@ -85,17 +87,16 @@ static void dm238(id<MTLDevice> device, char**)
     const auto render = [&](NSString* vertex, NSString* fragment) {
         auto* desc = [MTLRenderPipelineDescriptor new];
         desc.vertexFunction = [library newFunctionWithName:vertex];
-        desc.fragmentFunction = fragment ? [library newFunctionWithName:fragment] : nil;
-        desc.rasterizationEnabled = fragment != nil;
+        desc.fragmentFunction = [library newFunctionWithName:fragment];
         desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
         desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-        desc.supportIndirectCommandBuffers = fragment != nil;
+        desc.supportIndirectCommandBuffers = YES;
         auto state = [device newRenderPipelineStateWithDescriptor:desc error:&error];
         require(state, error.localizedDescription.UTF8String ?: "dm238 render pipeline");
         return state;
     };
-    id<MTLRenderPipelineState> states[] = {render(@"tile", @"f"), render(@"tile", @"g")};
-    auto encodeInPass = render(@"encodeInPass", nil);
+    const std::array states{render(@"tile", @"f"), render(@"tile", @"g")};
+    auto encodeInPass = render(@"encodeInPass", @"nothing");
     auto encodeRange = kernel(@"encodeRange"), chain = kernel(@"chain");
     auto queue = [device newCommandQueue];
     const auto texture = [&](MTLPixelFormat format, MTLStorageMode storage) {
