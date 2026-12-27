@@ -19,7 +19,9 @@ void PianoTouch::run()
       stage(-3, "SPI pin unavailable");
       return;
     }
-    // These four pins carry SPI, never interrupts or PDC wake.
+  }
+  // These four pins carry SPI, never interrupts or PDC wake.
+  for (unsigned p = kMiso; p <= kCs; ++p) {
     wr32(pinVa(p) + kIntrCfg, gPin[p].intrCfg & ~(pianoirq::tlmm::kCfgEnable | pianoirq::tlmm::kCfgWakeupEnable));
   }
   latchIrq();
@@ -82,7 +84,7 @@ bool PianoTouch::restore(const MatrixConfig &mc)
     if (writeByte(fChip, kSwrst, 0xaa)) return false;
     IOSleep(15);  // Piano NT36532E idle software reset, touch.md §13
   }
-  if (!identify() || !firmware() || !startScanning() || !fChip.fwInfoValid || inputQuiescing()) return false;
+  if (pianotouch::identify(fChip) || !firmware() || !startScanning() || inputQuiescing()) return false;
   if (piano_touch_stage != 7) stage(7, "frames restored");
   if (!fMatrix->haveReference || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum)
     matrixReset(*fMatrix, mc);
@@ -134,6 +136,9 @@ uint32_t PianoTouch::readAnnounced()
     const uint32_t us = uint32_t(nowUs() - t0);
     fReadUsSum += us;
     if (us > fReadUsMax) fReadUsMax = us;
+    // A blank may land between the DMA doorbell and completion. Discard
+    // the whole packet before feeding either the matrix or the pen stream.
+    if (inputQuiescing()) return 0;
     if (rc) ++fReadErrors;
     const FrameResult result = rc ? FrameResult::invalid : frame(us);
     fMachine.recovery.observed(result);
@@ -169,7 +174,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   const bool systemOff = __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE);
   const bool held = fPanelPark.state() != PanelPark::released;
   const int display = displayState();
-  fPower.step(systemOff, blank ? pianodisplay::kOff : display, held);
+  fPower.step(systemOff, display, held || blank);
   flushReleases();
   if (fScreenLock && __atomic_load_n(&fAxesWant, __ATOMIC_RELAXED) >= 0) {
     IOLockLock(fScreenLock);
@@ -233,6 +238,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   if (fBurst.held) wakeBy(wait, pass, fBurst.lastBusyMs + kHoldMs);
   return wait;
 }
+
 void PianoTouch::serve()
 {
   MatrixConfig mc;

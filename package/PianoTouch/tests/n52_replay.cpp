@@ -135,7 +135,8 @@ static const size_t piano_touch_firmware_boe_size = image.size(), piano_touch_fi
 // leaves the slave selected with the same byte offset for the next command.
 static uint8_t txDma[65536], rxDma[65536];
 static unsigned reg[0x1000 / 4];
-static bool selected;
+static bool selected, prearm;
+static std::function<void()> blankDuringDma;
 static uint32_t wrapper(void *, uint32_t) { return 0x40010000; }
 static uint32_t seRd(void *, uint32_t r) {
     if (r == GENI_FW_REVISION_RO) return GENI_PROTO_SPI << GENI_FW_PROTO_SHIFT;
@@ -163,6 +164,12 @@ static void seWr(void *, uint32_t r, uint32_t v) {
         if (!chip.reading && chip.base == kBootRdy && !opened) early = false;
         if (broken && !chip.reading && chip.base == kIlmGolden) chip.in[1] ^= 1;
         chip.end();
+        if (prearm && chip.reading && chip.base == chip.eventBuf() + kEvHostCmd && chip.hostCmds.size() == 3) {
+            prearm = false;
+            chip.produce(3, [](unsigned, unsigned) { return 0; });
+            latched = true;
+        }
+        if (blankDuringDma && chip.reading && chip.base == chip.eventBuf()) blankDuringDma();
         ++writes;
     }
     if (op != GENI_M_CMD_RX_ONLY) {
@@ -176,7 +183,19 @@ static void seWr(void *, uint32_t r, uint32_t v) {
 }
 
 using wait_result_t = int;
+#if N52_CURRENT
+static Region gGcc, gQup, gSmmu;
+static constexpr int kIODirectionNone = 0;
+struct IOBufferMemoryDescriptor : OSObject {
+    static IOBufferMemoryDescriptor *withCapacity(unsigned cap, int) {
+        assert(cap == kScreenReportBytes);
+        return new IOBufferMemoryDescriptor;
+    }
+    void setLength(unsigned len) { assert(len == kScreenReportBytes); }
+};
+#else
 using IOBufferMemoryDescriptor = OSObject;
+#endif
 #define OSTypeAlloc(type) new type
 constexpr const char *kIOHIDBuiltInKey = "Built-In";
 [[maybe_unused]] constexpr unsigned kIOServiceSynchronous = 0;
@@ -255,7 +274,7 @@ static bool bound(IOService *s, const char *uuid) {
     return value && value->isEqualTo(uuid);
 }
 
-enum Scenario { idle, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError };
+enum Scenario { idle, first, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError };
 static void replay(Scenario scenario) {
     host_iokit::reset();
     chip = {};
@@ -264,6 +283,8 @@ static void replay(Scenario scenario) {
     selected = opened = latched = broken = false;
     high = scenario == levelHigh;
     race = scenario == idle;
+    prearm = scenario == first;
+    blankDuringDma = {};
     opens = waits = samples = arms = generationCount = writes = fullDuplex = rxOnly = idleResets = 0;
     gArgs = {};
     gArgs.level = 2;
@@ -302,6 +323,7 @@ static void replay(Scenario scenario) {
     };
     unsigned before = 0, phase = 0;
     bool darkIdle = false, stopped = false;
+    unsigned recovered = 0;
     auto finish = [] { throw EndPass{}; };
     onWait = [&](unsigned ms, bool armed) {
         assert(++waits < 5000);
@@ -317,6 +339,35 @@ static void replay(Scenario scenario) {
                 finish();
             }
             clockMs += ms;
+            break;
+        case first:
+            check("boot packet drained before first arm", !prearm && armed && early &&
+                  opens == 1 && arms == 1 && !latched && t.fGood == 1 && t.fReads == 1);
+            finish();
+            break;
+        case storm:
+            if (!phase) produce();
+            else if (phase <= 32) latched = true;
+            else if (phase == 33) {
+                before = writes;
+                darkIdle = !armed && ms == 32;
+            } else {
+                check("stale burst backs off then waits for an edge", darkIdle && armed && !samples &&
+                      writes == before && t.fGood && t.fStale == 32 && !t.fNativeSent && !t.fStylus.packets);
+                finish();
+            }
+            ++phase;
+            clockMs += ms > 32 ? 12 : ms;
+            break;
+        case midRead:
+            if (!phase++) {
+                blankDuringDma = [&] { power(false); };
+                produce();
+            } else {
+                check("blank during DMA discards the completed frame", !armed && t.fReads == 1 &&
+                      !t.fGood && !t.fStylus.packets && !t.fNativeSent && ms == 60000);
+                finish();
+            }
             break;
         case levelHigh:
             if (waits == 2) {
@@ -389,7 +440,20 @@ static void replay(Scenario scenario) {
             // Learn a real reference, start a touch, repeat its counter and
             // present FD/FE transport blocks over an otherwise valid packet.
             const unsigned down = kProbeFrames + kRefFrames + 3;
-            if (phase < down) produce(phase >= down - 3);
+            if (recovered) {
+                if (recovered == 1) {
+                    assert(t.fRearm.waiting && t.fNative.downs == 1);
+                    produce();
+                } else if (recovered == 2) {
+                    assert(!t.fRearm.waiting && t.fNative.downs == 1);
+                    produce(true);
+                } else {
+                    check("held finger blocked until clear then one fresh down", t.fNative.downs == 2 &&
+                          t.fNative.cancels == 1 && nativeBalanced(t.fNative) && !t.fStylus.packets);
+                    finish();
+                }
+                ++recovered;
+            } else if (phase < down) produce(phase >= down - 3);
             else if (phase == down) {
                 assert(t.fNative.downs == 1);
                 before = t.fNativeSent;
@@ -409,7 +473,13 @@ static void replay(Scenario scenario) {
                     !t.fStylus.packets && t.fNativeSent == before + 2 && t.fRearm.waiting;
                 check(scenario == watchdog ? "four watchdog reports cancel once and restore" :
                       "valid THP interrupts a watchdog run", ok);
-                finish();
+                if (scenario == interrupted) finish();
+                if (!ok) {
+                    check("held finger blocked until clear then one fresh down", false);
+                    finish();
+                }
+                recovered = 1;
+                produce(true);
             }
             ++phase;
             clockMs += 12;
@@ -437,7 +507,7 @@ static void replay(Scenario scenario) {
 }
 int main() {
     setbuf(stdout, nullptr);
-    for (auto s : {idle, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError}) replay(s);
+    for (auto s : {idle, first, storm, midRead, levelHigh, wake, coalesced, lostImage, retry, watchdog, interrupted, late, replace, startupError}) replay(s);
     printf("N52 real caller: %u passed, %u failed\n", passed, failures);
     return failures ? 1 : 0;
 }
