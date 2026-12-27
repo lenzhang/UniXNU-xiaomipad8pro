@@ -58,3 +58,20 @@ atomic load and a clock read per command buffer, one `openat` a second. A plugin
 
 A recording names the program and carries object sizes, formats and call counts only; run `privacy-scan.py` on it
 before it is copied anywhere public anyway.
+
+## Maps render-pass counter
+
+Use the fixed four-encoder stream to exercise the merge itself. All three boundaries
+can merge even though every encoder updates a fence. The generated recording has
+60 frames, so expect 180 merges.
+
+```sh
+tooling/metal/c179/direct/frontend-replay.sh synthetic:vectorkit-fence-every-encoder . --fast --expect 'merged_passes==180'
+```
+
+For a saved Maps smoke log, run `python3 tooling/metal/c179/direct/tools/maps_pass_merge.py rpass-maps-open.txt 1`
+with the number of completed pans as the last argument. VectorKit can use framebuffer fetch
+to draw the primary scene in a single encoder on Apple1. Between two samples from
+the same process, a rise in `end_last` alone shows no opportunity to merge.
+This is INFO. A rise in `merged` shows the optimization ran. If only other pass
+ends rise alongside `end_last`, inspect the split reasons before blaming the merge code.
