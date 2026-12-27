@@ -752,6 +752,19 @@ void piano_mca_timeout(PianoMca *m)
     finish(m);
 }
 
+void piano_mca_unsent(PianoMca *m, int drop)
+{
+    if (!m->in_flight) return;
+    const int write = m->sent_write;
+    m->in_flight = m->sent_write = 0;
+    if (m->aux && m->aux->in_flight) {
+        m->aux->in_flight = 0;
+        m->aux->wanted = 1;
+        m->aux->sent--;
+    }
+    if (write && drop) drop_write(m);
+}
+
 void piano_mca_pan_timeout(PianoMca *m)
 {
     if (!m->pan_in_flight) return;

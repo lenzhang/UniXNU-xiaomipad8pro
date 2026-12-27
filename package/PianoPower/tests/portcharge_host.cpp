@@ -287,6 +287,14 @@ std::vector<uint64_t> sentPan(uint32_t command, uint32_t port, bool acceptedOnly
       at.push_back(s.at);
   return at;
 }
+std::vector<uint32_t> writes(uint32_t property)
+{
+  std::vector<uint32_t> v;
+  for (const auto &s : gFw.sent)
+    if (s.accepted && get32(s.data.data()) == PIANO_MCA_OWNER && get32(&s.data[8]) == PIANO_MCA_OP_WRITE && get32(&s.data[12]) == property)
+      v.push_back(get32(&s.data[20]));
+  return v;
+}
 
 void unansweredPort()
 {
@@ -351,6 +359,141 @@ void otherPorts()
   b.p.fPanLost = true;
   b.run(3000);
   CHECK(!sentPan(PIANO_MCA_PAN_ENABLE, 0).empty());
+}
+
+// The pump holds a 9 V APDO, the offer folds back while the worker has a PPS word or a limit raise ready to go: neither may leave, the
+// zero limit goes out from the DSP thread, and the port notification of the same moment is acknowledged in the same pass.
+void foldback(uint32_t property, uint32_t value, bool lost = false)
+{
+  gCase = lost ? "a withdrawn offer beside a PAN" : property == PIANO_MCA_PPS ? "foldback beside a PPS word and a PAN" : "foldback beside a limit raise and a PAN";
+  Bench b;
+  b.settle();
+  b.p.fMca.valid = ~0u;
+  gCpSess = &b.session;
+  b.p.fMca.pump = 1;
+  const uint32_t word = (9000u / 20) << 16 | 3000u / 50;
+  watchOffer(b.p.fChannel, word);
+  b.run(500);
+  CHECK(!gOffer.folded);
+  if (lost) gFw.offerMv = 5000;                       // the list no longer has an object above 5 V
+  else gFw.offerMa = 2950;                            // 3000 mA was requested
+  b.held = gNow + 400;                                // the worker is held
+  const uint64_t folded = gNow;
+  b.run(400);
+  CHECK(gOffer.folded && gFw.icl == 0 && gFw.iclAt);
+  uint64_t zero = 0;
+  for (const auto &s : gFw.sent)
+    if (!zero && get32(&s.data[0]) == PIANO_MCA_OWNER && get32(&s.data[8]) == PIANO_MCA_OP_WRITE && get32(&s.data[12]) == PIANO_MCA_ICL) zero = s.at;
+  std::printf("  model: foldback -> zero limit issued %llu ms, in effect %llu ms, the worker held 400 ms\n",
+              (unsigned long long)(zero - folded), (unsigned long long)(gFw.iclAt - folded));
+  CHECK(zero && zero - folded <= 200);
+  CHECK(piano_mca_queue(&b.p.fMca, property, value, 4) == 0);
+  const int slot = piano_charge_write_slot(property);
+  b.p.fLink.st.pending = uint8_t(1u << slot);
+  b.p.fMca.cursor = 0xff;                             // between two cycles, where writes go
+  b.p.fMca.in_flight = 0;
+  b.p.fRequestDue = 0;
+  gFw.replies.clear();
+  gFw.sent.clear();
+  b.notify(0);
+  const uint32_t failed = b.p.fMca.writes_failed;
+  b.pass();
+  CHECK(writes(property).empty());                    // never on the wire
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() == 1);   // in this very pass
+  bool settled = false, forward = false;
+  b.p.sourceSettleView(settled, forward);
+  std::printf("  revoked %s: late answer awaited %u, settled %u, counted failed %u, policy slot pending %u\n",
+              piano_mca_property_name(property), b.p.fMca.late_pending, settled, b.p.fMca.writes_failed - failed, b.p.fLink.st.pending);
+  CHECK(!b.p.fMca.late_pending && settled && b.p.fMca.writes_failed == failed && !b.p.fMca.source_uncertain);
+  CHECK(!b.p.fLink.st.pending);                       // the policy may plan it afresh
+  CHECK(!b.p.fMca.queued && !b.p.fMca.sent_write);
+  // The next session: an answer the last one's watch still had on the way says nothing about this offer.
+  gFw.replies.clear();
+  gFw.offerMv = 11000; gFw.offerMa = 5000;
+  watchOffer(nullptr, 0);
+  watchOffer(b.p.fChannel, word);
+  std::vector<uint8_t> stale(PIANO_MCA_RESPONSE_BYTES);
+  put32(&stale[0], PIANO_MCA_OWNER); put32(&stale[4], 1); put32(&stale[8], PIANO_MCA_OP_READ); put32(&stale[12], PIANO_MCA_PDOS);
+  put32(&stale[20], gOffer.seq);
+  b.deliver(stale);
+  CHECK(!gOffer.folded);
+  b.run(500);
+  CHECK(!gOffer.folded);
+  watchOffer(nullptr, 0);
+  gCpSess = nullptr;
+}
+
+// The writes are withdrawn before their turn (a source loan, a lost contract): neither leaves, and the port is acknowledged.
+void cancelled()
+{
+  gCase = "cancelled writes beside a PAN";
+  for (const bool loan : {true, false}) {
+    Bench b;
+    b.settle();
+    b.p.fMca.cursor = 0xff;
+    b.p.fMca.in_flight = 0;
+    b.p.fRequestDue = 0;
+    gFw.replies.clear();
+    CHECK(piano_mca_queue(&b.p.fMca, PIANO_MCA_ICL, 1500, 4) == 0);
+    b.p.fLink.st.pending = 1u << PIANO_CHG_S_ICL;
+    if (loan) b.p.fMca.source_blocks_writes = 1;
+    else {
+      ++b.p.fContract.generation;                     // another contract than the one the write was planned for
+      gArgs.ucsi = 0;
+    }
+    b.notify(2);
+    b.pass();
+    CHECK(writes(PIANO_MCA_ICL).empty() && !b.p.fLink.st.pending && !b.p.fMca.queued);
+    CHECK(sentPan(PIANO_MCA_PAN_ACK, 2).size() == 1);
+  }
+}
+
+void queueFull()
+{
+  gCase = "a full send queue";
+  Bench b;
+  b.settle();
+  b.run(5000);
+  b.p.fMca.cursor = 0xff;
+  b.p.fMca.in_flight = 0;
+  b.p.fRequestDue = 0;
+  gFw.replies.clear();
+  gFw.sent.clear();
+  CHECK(piano_mca_queue(&b.p.fMca, PIANO_MCA_ICL, 1500, 4) == 0);
+  gFw.full = 2;
+  const uint64_t start = gNow;
+  const uint32_t failed = b.p.fMca.writes_failed;
+  b.next = gNow;
+  b.run(5000);
+  uint64_t at = 0;
+  for (const auto &s : gFw.sent)
+    if (!at && s.accepted && get32(s.data.data()) == PIANO_MCA_OWNER && get32(&s.data[8]) == PIANO_MCA_OP_WRITE) at = s.at;
+  const auto w = writes(PIANO_MCA_ICL);
+  std::printf("  the limit write behind a full queue: %s, failures counted %u\n",
+              at ? (std::to_string(at - start) + " ms").c_str() : "lost", b.p.fMca.writes_failed - failed);
+  CHECK(w.size() == 1 && w[0] == 1500 && at - start <= 500);
+  CHECK(b.p.fMca.writes_failed == failed && !b.p.fMca.late_pending && !b.p.fMca.last_result);
+}
+
+// Our own manual-gate loan is open and the codec has been linked again: the charger waits, the port does not.
+void reverseHold()
+{
+  gCase = "a reverse supply beside a PAN";
+  Bench b;
+  b.settle();
+  gArgs.reverseVbus = true;
+  gSourcePower.gate.owned_ = true;
+  gSourcePower.link = b.p.fMca.links + 1;
+  CHECK(gSourcePower.gate.ownsHardware());
+  b.p.fRequestDue = 0;
+  b.p.fMca.in_flight = 0;
+  gFw.replies.clear();
+  gFw.sent.clear();
+  CHECK(piano_mca_queue(&b.p.fMca, PIANO_MCA_ICL, 1500, 4) == 0);
+  b.notify(0);
+  b.pass();
+  CHECK(writes(PIANO_MCA_ICL).empty());
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() == 1);
 }
 
 void lifecycle()
@@ -421,7 +564,10 @@ int main(int argc, char **argv)
 {
   const std::string only = argc > 1 ? argv[1] : "";
   const struct {const char *name; void (*run)();} cases[] = {
-    {"unanswered", unansweredPort}, {"ports", otherPorts}, {"lifecycle", lifecycle}};
+    {"unanswered", unansweredPort}, {"ports", otherPorts}, {"foldback-pps", [] {foldback(PIANO_MCA_PPS, (9000u / 20) << 16 | 3000u / 50);}},
+    {"foldback-icl", [] {foldback(PIANO_MCA_ICL, 1500);}}, {"foldback-lost", [] {foldback(PIANO_MCA_ICL, 1500, true);}}, {"cancelled", cancelled},
+    {"queue", queueFull}, {"reverse", reverseHold},
+    {"lifecycle", lifecycle}};
   for (const auto &c : cases) {
     if (!only.empty() && only != c.name) continue;
     const unsigned failed = gFailed;

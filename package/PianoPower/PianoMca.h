@@ -263,6 +263,9 @@ static inline int piano_mca_notify_fields(const uint8_t *data, uint32_t length, 
 }
 /* The owner's timer gave up on the request (or the port request) in flight. */
 void piano_mca_timeout(PianoMca *m);
+/* The request piano_mca_next just built never left: no answer is owed. It is built again next time, a write after the owner's checks
+ * run again; drop: a write is taken off the queue instead (the owner revoked it). */
+void piano_mca_unsent(PianoMca *m, int drop);
 void piano_mca_pan_timeout(PianoMca *m);
 void piano_mca_pan_cancel(PianoMca *m);
 /* Sleep and a lost message: what was sent is owed again, the port and the acknowledgements due stay. */
