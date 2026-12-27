@@ -45,6 +45,7 @@ namespace piano::direct { enum class FailureReason { dispatch_variant_failed }; 
 @end
 static NAMDirectComputeReflection* metadata;
 static auto directComputePipelineReflection(MTLComputePipelineDescriptor*) { return metadata; }
+static int directArgumentHandles(NSArray*) { return 0; }
 
 @interface NAMDirectComputePipeline : NAMDirectObject {
 @public
@@ -53,6 +54,7 @@ static auto directComputePipelineReflection(MTLComputePipelineDescriptor*) { ret
 }
 @property(nonatomic, strong) NAMDirectFunction* function;
 @property(nonatomic) BOOL supportIndirectCommandBuffers;
+@property(nonatomic) int argumentHandles;
 @property(nonatomic, copy) NSArray *linkedFunctions, *privateFunctions, *binaryFunctions, *preloadedLibraries;
 @property(nonatomic, copy) NSString* label;
 @end

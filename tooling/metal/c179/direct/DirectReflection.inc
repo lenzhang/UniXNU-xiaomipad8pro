@@ -509,9 +509,25 @@ static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NSArra
     return result;
 }
 
-static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDirectFunction* function)
+// The slots a kernel only reads. A slot no argument names, or one that any argument may write, is not one of them.
+static void directReadOnlySlots(NSArray<NAMDirectArgument*>* arguments, std::array<bool, native::buffer_slots>& buffers,
+                                std::array<bool, native::texture_slots>& textures)
 {
-    return directArgumentHandles(directFunctionStageReflection(function));
+    std::array<bool, native::buffer_slots> writtenBuffers{};
+    std::array<bool, native::texture_slots> writtenTextures{};
+    auto mark = [](auto& read, auto& written, NAMDirectArgument* argument, NSUInteger count) {
+        const NSUInteger first = std::min<NSUInteger>(argument.index, read.size());
+        for (NSUInteger i = first; i < first + std::min<NSUInteger>(count, read.size() - first); ++i) {
+            written[i] |= argument.access != MTLBindingAccessReadOnly;
+            read[i] = !written[i];
+        }
+    };
+    for (NAMDirectArgument* argument in arguments) {
+        if (argument.type == MTLArgumentTypeBuffer)
+            mark(buffers, writtenBuffers, argument, 1);
+        else if (argument.type == MTLArgumentTypeTexture)
+            mark(textures, writtenTextures, argument, argument.arrayLength);   // the index is the first slot of an array
+    }
 }
 
 static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePipelineDescriptor* descriptor)

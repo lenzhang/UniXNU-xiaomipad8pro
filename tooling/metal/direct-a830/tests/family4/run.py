@@ -41,6 +41,8 @@ def pipeline(directory):
                        "- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:")
     (directory / "Methods.inc").write_text(methods)
     (directory / "Creation.inc").write_text(
+        section((DIRECT / "DirectReflection.inc").read_text(), "static void directReadOnlySlots",
+                "static NAMDirectComputeReflection* directComputePipelineReflection") +
         section(device, "static bool wantsPipelineReflection", "static native::DirectShaderArchiveAccess") +
         section(device, "static NAMDirectComputePipeline* makeDirectComputePipeline", "static void reportAllocationFailure"))
     metal = (DIRECT / "DirectMetal.inc").read_text()
