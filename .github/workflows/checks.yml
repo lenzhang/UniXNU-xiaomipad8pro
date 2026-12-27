@@ -81,7 +81,7 @@ jobs:
         env:
           UNIXNU_RESEARCH: ${{ runner.temp }}/self-test-sources
         run: python3 scripts/fetch-pins.py --only DarwinBoot
-      - name: Host tests (including Adreno830 with pinned public kits)
+      - name: Public T1 host tests (including Adreno830 with pinned public kits)
         # One job for the whole list did not finish in 60 min on this runner (run 47739358377: cancelled at 3517 s with one
         # suite still running; the slowest suite took 1144 s there while the four heaviest ran at once). The list is split into
         # three shards of about equal estimated time, 20 min each there. A suite is failed at SELFTEST_TIMEOUT.
@@ -95,6 +95,28 @@ jobs:
           if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=; fi
           python3 scripts/ci/self-tests.py --shard ${{ matrix.shard }}/${{ strategy.job-total }} \
             --junit "$RUNNER_TEMP/self-tests.xml" --coverage "$RUNNER_TEMP/coverage.json" ${base:+--since "$base"}
+      - name: Summarize public host evidence
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/coverage.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          from collections import Counter
+          import json
+          from pathlib import Path
+          import sys
+
+          report = Path(sys.argv[1])
+          if not report.is_file():
+              print("No T1 report for this shard.")
+              sys.exit()
+          data = json.loads(report.read_bytes())
+          plan = data["plan"]
+          counts = Counter(data["results"].values())
+          print(f"T1 shard recorded {counts['pass']} passed, {counts['fail']} failed and {counts['skip']} runtime skips.")
+          print(f"Across all shards the plan selects {len(plan['selected'])} runners. "
+                f"{len(plan['unavailable'])} candidates lack inputs, {len(plan['obsolete'])} are obsolete "
+                f"and {len(plan['unregistered'])} are unregistered.")
+          print("T2 needs authorized local inputs. T3 distribution is unavailable.")
+          PY
       - name: Verify pool capture with real APFS image attachments
         if: matrix.shard == 1
         run: bash tooling/pool/test-pool-capture-check.sh --real-apfs

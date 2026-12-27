@@ -149,6 +149,34 @@ def classify(root, inventory, runnable, candidates, skips):
     return suites, copies, unavailable, obsolete
 
 
+def resolve(root, tests, skips, unregistered, inventory=None):
+    """Use the same ownership rules for a local listing and a clean release."""
+    runnable, suites, stale = registrations(root, tests, skips)
+    # This runner discovers these names itself. Keep the declaration tied to
+    # the actual glob so that removal of the loop exposes the sources again.
+    gpu = 'package/PianoA830/adreno830/tests/run-host-tests.py'
+    if gpu in runnable:
+        recipe = (root / gpu).read_text()
+        for path in unregistered:
+            if (Path(path).parent == Path(gpu).parent and Path(path).match('test_*.c*')
+                    and "TESTS.glob('test_*.c*')" in recipe):
+                suites[path] = gpu
+            elif path in ('package/PianoPower/tests/test_sm8750_scm.c',
+                          'package/PianoA830/adreno830/tests/adreno_display_lease_host.cpp') and Path(path).name in recipe:
+                suites[path] = gpu
+    candidates = set(unregistered) - suites.keys()
+    members, copies, unavailable, obsolete = classify(root, inventory, runnable, candidates, skips)
+    suites.update(members)
+    pending = candidates - suites.keys() - copies.keys() - unavailable.keys() - obsolete.keys()
+    # A broken explicit association must not silently downgrade to a text hit.
+    references = suite_references(root, runnable, pending - inventory.SUITES.keys() if inventory else pending)
+    return runnable, {
+        'suites': suites, 'references': references, 'stale': sorted(stale),
+        'unregistered': sorted(pending - references.keys()),
+        'duplicates': copies, 'unavailable': unavailable, 'obsolete': obsolete,
+    }
+
+
 def plan(root, base, tests, skips, unregistered, inventory=None):
     head = revision(root, 'HEAD')
     base = revision(root, base) if base else None
@@ -171,25 +199,8 @@ def plan(root, base, tests, skips, unregistered, inventory=None):
         if affected.intersection(dependencies):
             affected.add(name)
         keys[name] = digest(canonical([name, files[name], [keys[d] for d in dependencies]]))
-    runnable, suites, stale = registrations(root, tests, skips)
-    # This runner discovers these names itself. Keep the declaration tied to
-    # the actual glob so that removal of the loop exposes the sources again.
-    gpu = 'package/PianoA830/adreno830/tests/run-host-tests.py'
-    if gpu in runnable:
-        recipe = (root / gpu).read_text()
-        for path in unregistered:
-            if (Path(path).parent == Path(gpu).parent and Path(path).match('test_*.c*')
-                    and "TESTS.glob('test_*.c*')" in recipe):
-                suites[path] = gpu
-            elif path in ('package/PianoPower/tests/test_sm8750_scm.c',
-                          'package/PianoA830/adreno830/tests/adreno_display_lease_host.cpp') and Path(path).name in recipe:
-                suites[path] = gpu
-    candidates = set(unregistered) - suites.keys()
-    members, copies, unavailable, obsolete = classify(root, inventory, runnable, candidates, skips)
-    suites.update(members)
-    pending = candidates - suites.keys() - copies.keys() - unavailable.keys() - obsolete.keys()
-    # A broken explicit association must not silently downgrade to a text hit.
-    references = suite_references(root, runnable, pending - inventory.SUITES.keys() if inventory else pending)
+    runnable, details = resolve(root, tests, skips, unregistered, inventory)
+    suites, references = details['suites'], details['references']
     # Detect turning a previously runnable test into an exclusion, even when
     # the only edited file was the skip list.
     newly_skipped = set(skips).intersection(changed) - suites.keys() if base else set()
@@ -215,11 +226,8 @@ def plan(root, base, tests, skips, unregistered, inventory=None):
             'modules': [line.split('#')[0].strip() for line in modules if line.split('#')[0].strip()],
             'line': 'k273', 'pins': digest((root / 'unixnu.lock').read_bytes()),
             'keys': keys, 'changed': changed, 'removed': removed, 'affected': sorted(affected),
-            'selected': sorted(selected), 'excluded': skips, 'suites': suites,
+            'selected': sorted(selected), 'excluded': skips, **details,
             'newly_skipped': sorted(newly_skipped),
-            'references': references, 'stale': sorted(stale),
-            'unregistered': sorted(pending - references.keys()),
-            'duplicates': copies, 'unavailable': unavailable, 'obsolete': obsolete,
             'tiers': {'T1': 'public', 'T2': 'authorized local only', 'T3': 'unavailable'}}
 
 

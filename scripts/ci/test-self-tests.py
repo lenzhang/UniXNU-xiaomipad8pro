@@ -51,6 +51,17 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertTrue(self_tests.runtime_skip(line))
 
+    def test_filtered_list_explains_unavailable_source_once(self):
+        local = 'userspace/direct-metal/test-bundle-mutations.py'
+        output = io.StringIO()
+        for i in (1, 2):
+            with patch.object(self_tests, 'tracked', return_value=[local]), \
+                 patch.object(self_tests, 'load_skips', return_value={}), \
+                 patch.object(sys, 'argv', ['self-tests.py', '--list', '--only', local, '--shard', f'{i}/2']), \
+                 redirect_stdout(output):
+                self_tests.main()
+        self.assertEqual(output.getvalue().count(local), 1)
+        self.assertIn('unavailable ' + local, output.getvalue())
 
     def test_nested_and_empty_runs_are_not_evidence(self):
         for line in ('real package: SKIP (no PACKAGE argument)',
