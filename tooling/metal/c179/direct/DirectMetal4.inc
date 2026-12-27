@@ -446,11 +446,10 @@ struct Direct4Replay {
             return;
         __unsafe_unretained NAMDirectComputeEncoder* encoder = compute;
         bound[0].bind(next,
-            [&](size_t i, NAMDirectBuffer* buffer, NSUInteger offset, NSUInteger stride) {
-                if (stride != MTLAttributeStrideStatic)
-                    fail("Metal 4 compute argument table with an attribute stride is not supported");
-                else
-                    [encoder setBuffer:buffer offset:offset atIndex:i];
+            [&](size_t i, NAMDirectBuffer* buffer, NSUInteger offset, NSUInteger) {
+                // A shared table can specify a vertex fetch stride. Kernel arguments
+                // use the address alone. bindStage still passes the stride to vertex.
+                [encoder setBuffer:buffer offset:offset atIndex:i];
             },
             [&](size_t i, NAMDirectTexture* texture) { [encoder setTexture:texture atIndex:i]; },
             [&](size_t i, NAMDirectSampler* sampler) { [encoder setSamplerState:sampler atIndex:i]; });
@@ -1096,9 +1095,9 @@ struct Direct4Replay {
 {
     if (table && ![(id)table isKindOfClass:NAMDirect4ArgumentTable.class])
         [self fail:@"foreign Metal 4 argument table"];
-    else if (stages & ~(MTLRenderStageVertex | MTLRenderStageFragment))
-        [self fail:@"Metal 4 argument table for a tile, object or mesh stage is not supported"];
     else {
+        // A table may cover more stages than the pipeline uses. Only the
+        // active stages consume bindings. Mesh and tile pipelines fail at creation.
         if (stages & MTLRenderStageVertex)
             _tables[0] = (NAMDirect4ArgumentTable*)table;
         if (stages & MTLRenderStageFragment)
