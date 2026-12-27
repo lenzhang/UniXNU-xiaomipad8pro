@@ -95,3 +95,8 @@ or USB personality were copied. The donor's format references are VoodooInput
 d897813718c2ef9ad143b6a86240fe52dcb1693e, VoodooInputSimulatorDevice.cpp,
 Copyright 2018 Alexandre Daoud and Kishor Prins, and drivers/hid/hid-magicmouse.c
 in torvalds/linux e5f0a698b34ed76002dc5cff3804a61c80233a7a.
+tests/continuity_host.cpp adapts the HID field walker and Fn/lid sequences
+from tests/key-layout.cpp and palm/delivery vectors from tests/native-trackpad.cpp
+(BSD-2-Clause-Patent), with state and trajectory scenarios from tests/cover-state.cpp,
+tests/touchpad-wire.cpp and tests/gestures.cpp (GPL-2.0-only). The input bytes are
+synthetic WN8030 data. The host reader compiles the actual driver methods.
