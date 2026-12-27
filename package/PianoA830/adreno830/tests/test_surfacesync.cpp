@@ -63,6 +63,7 @@ struct Gpu {
     pianodisplay::Epoch epoch;
     std::atomic<bool> recovering{false},lost{false};
     std::atomic<uint64_t> skew_us{0};   /* moves the waiter's clock ahead (the stall detector) */
+    std::atomic<uint64_t> still_us{0};  /* the waiter's clock without the host's own time, which a busy host lets run between two looks */
     std::atomic<uint32_t> moved{0};     /* the command processor got on within a job (A830Fence::progress) */
     NativeAdrenoRingClock clock{nullptr,[](void *) {return uint64_t(0);},[](void *) {return 0;}};
     std::mutex connections;             /* stands for the locks the publish shell attaches to the submit object */
@@ -81,7 +82,16 @@ Gpu *gpu;
 std::atomic<unsigned> stallLines{0},stallReleases{0},sleeps{0};
 std::mutex stallLock;
 NativeAdrenoSurfaceStalled lastStall{};
-uint64_t waiterNow() {return a830AbsToNs(a830Now())/1000+gpu->skew_us.load();}
+uint64_t waiterNow()
+{
+    const uint64_t still=gpu->still_us.load();
+    return (still?still:a830AbsToNs(a830Now())/1000)+gpu->skew_us.load();
+}
+/* Only pass() moves the waiter's clock while this lives. */
+struct StillClock {
+    StillClock() {gpu->still_us=a830AbsToNs(a830Now())/1000;}
+    ~StillClock() {gpu->still_us=0;}
+};
 const NativeAdrenoSurfaceWaiter waiter={
     [](uint32_t fence) {
         return NativeAdrenoSurfaceLook(fence,gpu->epoch,[] {return gpu->recovering.load();},[] {return gpu->lost.load();},
@@ -727,6 +737,7 @@ void pass(double seconds)
 /* A driver that is stuck: said once after 5 s without progress, given up after 10. */
 void stall()
 {
+    const StillClock still;
     auto *surface=hostSurfaces.create(70,{TaskA});
     Process a(TaskA,0);
     const uint64_t bo=a.surface(70);
@@ -753,6 +764,7 @@ void stall()
  * that follow each other. A lost device ends the wait at once. */
 void slowProgress()
 {
+    const StillClock still;
     auto *surface=hostSurfaces.create(71,{TaskA}),*other=hostSurfaces.create(72,{TaskA});
     Process a(TaskA,0);
     const uint64_t bo=a.surface(71),busy=a.surface(72);
