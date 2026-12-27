@@ -129,11 +129,13 @@ rm -f "$O/abi/NativeAdrenoABI.h.new"
 # (progressive sub-stream BO sizing), followed by 0030 (resident BO reuse) 0031 (CS reserve retirement), 0032 (Direct Metal session),
 # 0033 (WindowServer prefers sysmem), 0034 (the per-surface fence's write manifest, Method 19),
 # 0035 (A830 degenerate-primitive rasterization), 0036 (the kernel's page of completed fences), 0037 (small BOs at the top of the
-# GPU window, no command buffer across a multiple of 4 GiB) and 0038 (the BO cache's budget by what the connection is).
+# GPU window, no command buffer across a multiple of 4 GiB), 0038 (the BO cache's budget by what the connection is), 0039 (where a
+# command buffer begins and that the CP may leave its buffers, for the kernel's four rings) and 0040 (the CP can leave a dispatch
+# behind a barrier).
 # 0020 (the CB continuation) stays out. The glob applies them in
 # numeric order; a missing or duplicate number is a staged-series mistake, so check both before applying.
 PATCHES=("$P"/mesa/*.patch)
-[[ ${#PATCHES[@]} -eq 37 ]] || { echo "expected 37 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
+[[ ${#PATCHES[@]} -eq 39 ]] || { echo "expected 39 Mesa patches under $P/mesa, got ${#PATCHES[@]}" >&2; exit 1; }
 PATCH_NUMBERS=
 for p in "${PATCHES[@]}"; do
   number=${p##*/}; number=${number%%-*}
