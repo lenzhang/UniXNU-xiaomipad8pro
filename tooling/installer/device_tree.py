@@ -80,6 +80,24 @@ def personalise(template, values, hw_serial, boot):
     return data
 
 
+def blank(data):
+    """The device tree DATA as a release has it: no tablet's values, and no volumes."""
+    root, chosen = _load(data)
+    for node, name, value in ((root, 'serial-number', b'PLACEHOLDER\0'), (root, 'mlb-serial-number', b'PLACEHOLDER\0'),
+                              (chosen, 'piano-unit-rom', b'\0'), (chosen, 'piano-hw-serial', b'\0'), (chosen, 'unique-chip-id', bytes(8)),
+                              (chosen, 'mac-address-wifi0', bytes(6)), (chosen, 'boot-uuid', b'\0'), (chosen, 'owner-preboot-uuid', b'\0')):
+        put(node, name, value)
+    arm_io = child(root, 'arm-io')
+    radio = child(arm_io, 'piano-bt') if arm_io else None
+    if radio:
+        put(radio, 'bt-address', bytes(6))
+    matching = get(chosen, 'root-matching') or b''
+    if len(UUID.findall(matching)) != 1:
+        raise ValueError('the device tree does not name one root volume')
+    put(chosen, 'root-matching', UUID.sub(b'00000000-0000-0000-0000-000000000000', matching))
+    return boot_args.serialize(root)
+
+
 def installed_identity(data):
     """The identity file for a tablet this repository's other tools installed, from the device tree DATA it starts macOS with: its
     Apple state is tied to these values. None when the tree carries none of its own."""

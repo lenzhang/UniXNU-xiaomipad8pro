@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 SCHEMA_VERSION = 1
 MULTI_TIMEOUT = 5            # seconds to reach a volume key before the default starts, with more than one system
+MENU = 'EFI/UniXNU/unixnu.toml'
 PAYLOADS = 'EFI/UniXNU/Payloads'
 KERNEL, SEED = 'kernel.macho', 'scratch-data.img'
 MACOS, ROLLBACK = 'macos', 'macos-rollback'
