@@ -30,6 +30,6 @@ python3 "$D/tooling/k27/check-policy-header.py" osfmk/arm64/piano_halt_policy.h 
 python3 "$D/tooling/k27/check-policy-header.py" osfmk/arm64/piano_orderly_policy.h "$S/piano_orderly_policy.h" "$D"/patches/k27/0080-*.patch
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -I "$S" "$S/test_piano_halt_record.c" -o "$T/test_halt_record"
 "$T/test_halt_record"
-for header in piano_halt_trace piano_halt_record; do
-  python3 "$D/tooling/k27/check-policy-header.py" "osfmk/arm64/$header.h" "$S/$header.h" "$D"/patches/k27/0097-*.patch
-done
+python3 "$D/tooling/k27/check-policy-header.py" osfmk/arm64/piano_halt_trace.h "$S/piano_halt_trace.h" "$D"/patches/k27/0097-*.patch
+python3 "$D/tooling/k27/check-policy-header.py" osfmk/arm64/piano_halt_record.h "$S/piano_halt_record.h" \
+  "$D"/patches/k27/0097-*.patch "$D"/patches/k27/0184-*.patch

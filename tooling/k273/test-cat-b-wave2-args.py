@@ -13,10 +13,7 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
 - the Category A set: the six daily-cat-a-args.py flags exactly once with the promoted value;
 - the Wave 2 Category B set: all seventeen tokens exactly once with the exact value, INCLUDING the one
   replace (piano-policy-lid-sleep-ac 0 -> 1, the reader PianoPolicy.cpp:133 takes 0/1) and the
-  0061 pairing (piano-cpuidle-pd never without piano-cpuidle=1: piano_cpuidle_init returns before
-  the pd read when piano-cpuidle is absent, so pd alone tests nothing), the pd pin as =0 (the
-  2026-12-07 early-boot CPU-4 freeze fix: pd=1's warm-reset path is off on the daily line) and
-  pd=0 as the ONE change (the pd=1 line put back differs in that one token, same byte lengths);
+  zero idle and power-down pins. 0182 enables prime retention even with these pins.
 - the readers: every active token's exact reader needle is present, and USB completion IRQ attach
   is automatic with the historical pin still present for older kernels;
 - the conflicts: no duplicated name anywhere; piano-dpu-smmu only as =3 (no =2 pair with the
@@ -177,22 +174,17 @@ class CatBWave2Args(unittest.TestCase):
                          'piano-bt-wbs is the byte-identical opt-in (machdep.piano_bt_wbs at run time), never a wave-2 token')
 
     def test_cpuidle_pd_pairing(self):
-        # Codex P1 2026-12-02: piano-cpuidle-pd was on the line without piano-cpuidle. 0061's
-        # piano_cpuidle_init returns at `level == 0 && probe == 0` BEFORE the pd read, and the pd
-        # request applies at level 1: pd alone never initializes the idle loop, so nothing ran.
-        # 2026-12-13 (ANALYSIS-cpu3-idle-hang-s36p28-1213.md): the line runs WFI-only idle, piano-cpuidle=0
-        # exactly once; the pd token stays (dead behind the level-0 gate) so the line keeps its shape.
-        self.assertEqual(self.names.get('piano-cpuidle'), ['0'],
-                         'piano-cpuidle exactly once as =0 (WFI-only idle: CPU_SUSPEND lost CPU 3 under Gunyah)')
+        self.assertEqual(self.names.get('piano-cpuidle'), ['0'], 'cpu0-5 stay in WFI')
         # 2026-12-07 (REA-early-boot-freeze): the daily line pins pd=0, the compiled default. pd=1 asked
         # for ret as a power-down (StateType bit 30) and Gunyah's warm-reset return intermittently left
         # CPU 4 without interrupts at <=2 s uptime on both pads; the reference retention path stays on.
         self.assertEqual(self.names.get('piano-cpuidle-pd'), ['0'], 'the pd pin exactly once as =0 (off)')
         patch = next((REPO / 'patches/k27').glob('0061-*.patch')).read_text()
-        gate = patch.find('if (level == 0 && probe == 0)')
+        prime = next((REPO / 'patches/k27').glob('0182-*.patch')).read_text()
+        self.assertIn('+\tif (piano_idle_prime_level((int)level, primes) == 0 && probe == 0)', prime)
+        self.assertIn('+\tlevel = (uint32_t)piano_idle_prime_level((int)level, primes);', prime)
         pd_read = patch.find('PE_parse_boot_argn("piano-cpuidle-pd"')
         level_read = patch.find('PE_parse_boot_argn("piano-cpuidle"')
-        self.assertGreater(pd_read, gate, 'the pd read must sit after the level-0 early return')
         self.assertGreater(pd_read, level_read, 'the pd read must sit after the piano-cpuidle read')
         # the kext's range: only ==1 powers down, so =0 (like the absent default) keeps plain retention
         self.assertIn('piano_cpuidle_pd = pd == 1', patch, 'the pd value range is ==1')
@@ -204,7 +196,7 @@ class CatBWave2Args(unittest.TestCase):
         # (every other token unchanged, so no budget moves). Since 2026-12-13 the idle level is 0 as well
         # (piano-cpuidle=1 -> =0, the same byte length): compared against the pd=1, level-1 line.
         self.assertIn('piano-cpuidle-pd=0', self.words)
-        self.assertIn('piano-cpuidle=0', self.words, 'WFI-only idle since 2026-12-13')
+        self.assertIn('piano-cpuidle=0', self.words, 'cpu0-5 in WFI')
         before = ['piano-cpuidle-pd=1' if w == 'piano-cpuidle-pd=0' else 'piano-cpuidle=1' if w == 'piano-cpuidle=0' else w
                   for w in self.words]
         self.assertEqual(len(before), len(self.words), 'the token count is unchanged')

@@ -61,8 +61,8 @@ class PolicyChecks(unittest.TestCase):
             patches = root / 'patches/k27'
             patches.mkdir(parents=True)
             # The suite's header checks cover 0061+0062, 0064, 0082, 0086+0087 (applied in order), 0088, 0140 and
-            # 0150+0162; the fake worktree needs every patch the loop names, else the check exits before the --kext step.
-            for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088', '0140', '0150', '0162'):
+            # 0150+0162 and 0182+0183; the fake worktree needs every patch the loop names, else the check exits before the --kext step.
+            for prefix in ('0061', '0062', '0064', '0082', '0086', '0087', '0088', '0140', '0150', '0162', '0182', '0183'):
                 patch, = PATCHES.glob(f'{prefix}-*.patch')
                 shutil.copyfile(patch, patches / patch.name)
             patch, = PATCHES.glob('0186-*.patch')  # changes 0061's header too
