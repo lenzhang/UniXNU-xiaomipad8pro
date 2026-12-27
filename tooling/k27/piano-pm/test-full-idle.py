@@ -11,18 +11,26 @@ import tempfile
 here = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--root', type=Path, default=here.parents[2])
-root = parser.parse_args().root.resolve()
+parser.add_argument('--staged', type=Path, help='exercise an already applied XNU source tree')
+options = parser.parse_args()
+root = options.root.resolve()
 daily = runpy.run_path(str(root / 'tooling/k273/cat-b-wave2-args.py'))['build']()[0]
 args = [w for w in daily.split() if w.startswith('piano-cpuidle')]
 print(f'daily {len(daily.encode())} bytes', *args, flush=True)
 with tempfile.TemporaryDirectory(prefix='full-idle-') as tmp:
     work = Path(tmp)
-    arm = work / 'osfmk/arm64'
+    tree = options.staged.resolve() if options.staged else work
+    arm = tree / 'osfmk/arm64'
     paths = ['osfmk/kern/piano_prime_idle.h', *('osfmk/arm64/' + s for s in (
         'piano_pm.c', 'piano_pm.h', 'piano_pm_policy.h', 'piano_guard_dump.h', 'piano_idle_phase.h',
         'piano_cpuidle_gate_policy.h', 'piano_cpuidle_prime_policy.h', 'piano_cpuidle_wake_policy.h',
         'piano_s2idle_policy.h'))]
-    for patch in sorted((root / 'patches/k27').glob('0*.patch')):
+    if options.staged:
+        bsd = (tree / 'bsd/kern/bsd_init.c').read_text()
+        assert bsd.count('piano_cpuidle_start();') == 1
+        assert bsd.index('vm_init_before_launchd();') < bsd.index('piano_cpuidle_start();')
+        assert 'piano_idle_launchd' not in (tree / 'osfmk/vm/vm_resident.c').read_text()
+    for patch in ([] if options.staged else sorted((root / 'patches/k27').glob('0*.patch'))):
         text = patch.read_text(errors='replace')
         if not any('diff --git a/' + p + ' ' in text for p in paths):
             continue
@@ -49,6 +57,8 @@ with tempfile.TemporaryDirectory(prefix='full-idle-') as tmp:
     (work / 'entry.inc').write_text('\n'.join(re.search(r'^[^\n]+\n' + n + r'\(.*?^}', pm, re.M | re.S)[0] for n in names))
     product = work / 'idle'
     subprocess.run(['clang', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
-                    '-fno-sanitize-recover=all', '-I', work, '-I', arm, '-I', work / 'osfmk/kern',
+                    '-fno-sanitize-recover=all', '-I', work, '-I', arm, '-I', tree / 'osfmk/kern',
                     here / 'test_full_idle.c', '-o', product], check=True)
-    raise SystemExit(subprocess.run([product, *args]).returncode)
+    status = subprocess.run([product, *args]).returncode
+    pending = subprocess.run([product, *args, 'pending']).returncode
+    raise SystemExit(status or pending)

@@ -60,7 +60,8 @@ static struct processor { int state; } processors[MAX_CPUS];
 static cpu_data_t data[MAX_CPUS];
 static ml_topology_info_t topology;
 static unsigned local, arm, wfis, calls, modes, boot_level, pd, param;
-static int rc;
+static int rc, mode_rc;
+static bool retry_ok;
 static uint64_t piano_quick_ticks, piano_resume_pa, piano_idle_until[MAX_CPUS];
 static uint32_t piano_all_mask, piano_idle_mask, piano_latency_us = UINT32_MAX;
 static int64_t piano_psci_suspend_features = 3, piano_psci_set_mode;
@@ -102,12 +103,12 @@ static int piano_pm_call(int fn, unsigned state, uint64_t pa, unsigned cpu)
 	if (fn == PSCI_SET_SUSPEND_MODE) {
 		CHECK(!locked && !piano_idle_ready && !piano_cpuidle_cur && state == 1);
 		++modes;
-		return 0;
+		return mode_rc;
 	}
 	CHECK(fn == PSCI_CPU_SUSPEND64 && !pa && cpu == local && phase.phase == PI_CALL);
 	param = state;
 	++calls;
-	return rc;
+	return retry_ok && state == 4 ? 0 : rc;
 }
 #include "entry.inc"
 
@@ -138,6 +139,11 @@ int main(int argc, char **argv)
 	processors[7].state = 0; // launch before the last secondary reaches its idle loop
 	piano_cpuidle_init();
 	piano_pm_domains_setup(3);
+	const bool pending = !strcmp(argv[argc - 1], "pending");
+	if (pending) {
+		CHECK(!piano_cpuidle_set_level(0));
+		mode_rc = PSCI_E_DENIED;
+	}
 	enter(0, 1000, 0);
 	CHECK(!modes && !calls && !piano_cpuidle_level());
 #ifdef OLD_GATE
@@ -145,6 +151,14 @@ int main(int argc, char **argv)
 #else
 	piano_cpuidle_start();
 #endif
+	if (pending) {
+		CHECK(modes == 1 && !piano_osi && piano_idle_ready && !piano_cpuidle_level());
+		enter(7, 1000, 0);
+		CHECK(!piano_cpuidle_set_level(1));
+		enter(0, 1000, 4);
+		printf("pending level, OSI refused: %u checks, %u failures\n", checks, failures);
+		return failures != 0;
+	}
 	CHECK(modes == 1 && piano_osi && piano_cpuidle_level() == 1);
 	enter(0, 1000, 4);
 	processors[7].state = PROCESSOR_IDLE;
@@ -189,7 +203,15 @@ int main(int argc, char **argv)
 	unsigned before = calls;
 	CHECK(!piano_idle_do(&data[local], pc, 2, 0x01000054, piano_counter(), false, false));
 	CHECK(calls == before + 2 && pc->denied[2] == 1 && !pc->disabled[2] && param == 4);
+	retry_ok = true;
+	before = calls;
+	CHECK(piano_idle_do(&data[local], pc, 2, 0x01000054, piano_counter(), false, false) == 1);
+	CHECK(calls == before + 2 && pc->denied[2] == 2 && !pc->disabled[1] && !pc->disabled[2]);
+	retry_ok = false;
 	rc = -2;
+	local = 5;
+	CHECK(!piano_idle_do(&data[5], &piano_idle[5], 2, 0x01000054, piano_counter(), false, false));
+	CHECK(piano_idle[5].disabled[2] && !piano_idle[5].disabled[1]);
 	enter(6, 1000, 4);
 	CHECK(pc->disabled[1] && !pc->disabled[2] && !piano_idle[5].disabled[1]);
 	enter(6, 1000, 0);
