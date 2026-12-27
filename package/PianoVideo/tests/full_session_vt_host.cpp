@@ -131,6 +131,16 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
     auto record = pixels.record(SurfaceID);
     EncoderSurfaceFixture::put(record, 0x90, 2176);
     EncoderSurfaceFixture::put(record, 0x128, 1088);
+    // Build the expected RAW outside the worker's timed request. Check every
+    // active byte, padded row and page tail in a single comparison at submit.
+    const auto &g = iris.preparedGeometry;
+    Bytes expected(g.rawBytes, 0);
+    for (unsigned i = 0; i < 2; ++i)
+      for (unsigned row = 0; row < (height >> i); ++row)
+        memcpy(expected.data() + (i ? g.uvOffset : 0) + row*g.stride,
+               pixels.bytes.data() + pixels.planes[i].offset + row*pixels.planes[i].stride,
+               w * (ten ? 2 : 1));
+    iris.repeatRaw = &expected;
     paddedSource = &pixels;
     paddedRecord = &record;
     const hevcfixture::Fixture sets(ten ? 10 : 8, false, w, 2176, ten ? 153 : 150, 16, 0);
@@ -150,6 +160,7 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
     uint32_t n = 0;
     assert(vtcontract::plistData(config.body, config.size, hvcc, n) && n == sets.hvcc.size());
     assert(!memcmp(hvcc, sets.hvcc.data(), n) && !h.ack(id));
+    iris.repeatRaw = nullptr;
     iris.probeSets = nullptr;
     paddedSource = nullptr;
     paddedRecord = nullptr;
