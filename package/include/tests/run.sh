@@ -10,6 +10,7 @@
 # PianoCamera, PianoBluetooth and PianoWifi run it before their own tests (one full image build runs it several times already).
 # PianoUnitMac.h's sibling PianoUnitIdentity.h (the unit's MLB and ROM into NVRAM from the device tree, docs/identity.md section 11)
 # is unit_identity_host. PianoSmmuLeaf.h (the stage-1 leaf and the ASID of every translating bank) is smmu_leaf_host.
+# PianoCallerPrivilege.h (root, the console user or neither: who sets the charge and audio controls) is caller_privilege_host.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$D/tooling/pipeline/compute.sh"
@@ -24,6 +25,8 @@ for t in scm_lock_host wcn_rails_host mm_votes_host spmi_lock_host gpu_preset_ho
   "${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t"
 done
+"${CXX:-c++}" -std=c++20 "${flags[@]}" -I "$P" -I "$P/tests/host" "$P/tests/caller_privilege_host.cpp" -o "$T/caller_privilege_host"
+"$T/caller_privilege_host"
 # The protocol halves are plain C too.
 printf '#include "PianoScmLock.h"\n#include "PianoWcnRails.h"\n#include "PianoMmVotes.h"\n#include "PianoSpmi.h"\nint main(void) { return piano_scm_lock_owner(0) == 0 && piano_wcn_rails_owners(0) == 0 && piano_mm_need(0, 0, 0) == 0 && piano_spmi_owner(0) == 0 ? 0 : 1; }\n' > "$T/c.c"
 "${CC:-cc}" -std=c11 "${flags[@]}" -I "$P" "$T/c.c" -o "$T/c" && "$T/c"
