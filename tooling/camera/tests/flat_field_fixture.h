@@ -383,10 +383,11 @@ static void radialScene(Fixture *f, int rear, unsigned warm, unsigned shot)
       const double slope = .14 + .04 * site + .09 * rear + .025 * warm * (3 - site);
       const double falloff = pow(1 + slope * t, 2.2);
       double level = shot ? 410 : 570;
-      if (shot == 3) {
+      if (shot >= 3) {
         const unsigned q = x / 2;
         const unsigned mid = q < pw ? pw / 2 : q >= w - pw ? w - pw + pw / 2 : (w - pw) / 2 + pw / 2;
         level = q < mid ? 115 : 470;
+        if (shot == 4 && (q == mid || q + 1 == mid)) level = q == mid ? 355 : 230;
       }
       seed = 1664525u * seed + 1013904223u;
       const int noise = (int)(seed >> 29) - 4;
@@ -426,6 +427,26 @@ static void radialFlats(void)
       render(a, rear);
       assert(fabsf(a->color.warm - warm) < .02f);
       assert(cornerError(a) < 12);
+
+      // Sensitivity controls: one new clip and a deliberately soft chart.
+      // Neither should be confused with a change to the flat-field fit.
+      setCode(a, 0, 0, 1022);
+      radialScene(edge, rear, warm, 4);
+      FlatScore soft;
+      assert(scoreRadial(a, b, edge, &cal.radial, &soft) && soft.clipped == 1);
+      for (unsigned i = 0; i < 5; ++i) assert(soft.edge[i] < after.edge[i] / 2);
+
+      // Spatially uniform phase offsets (even unequal greens) must not
+      // become white-balance or exposure corrections.
+      for (unsigned y = 0; y < train->h; ++y)
+        for (unsigned x = 0; x < train->w; ++x)
+          setCode(train, x, y, 160 + 125 * (2 * (y % 2) + x % 2));
+      PianoLiveRadial uniform;
+      assert(fitRadial(train, &uniform, &excluded) && !excluded);
+      for (unsigned i = 0; i < 4; ++i) {
+        assert(fabsf(uniform.r2[i]) < 1e-6f);
+        assert(fabsf(uniform.r4[i]) < 1e-6f);
+      }
       memset(train->raw, 0xff, train->h * train->stride);
       assert(!fitRadial(train, &cal.radial, &excluded) && excluded == train->w * train->h);
       memset(train->raw, 0, train->h * train->stride);
