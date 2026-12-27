@@ -23,8 +23,10 @@
 namespace piano::a830::render {
 
 // The packets of one command: its vertex buffers, a draw of primitives and an indexed draw, one of which has no
-// instances. They are a buffer of their own (CP_INDIRECT_BUFFER), since the command processor fetches a buffer ahead of
-// running it and would not see a change to the one it is in.
+// instances. They are a buffer of their own, which the draw buffer calls: the command processor fetches a buffer ahead
+// of running it and would not see a change to the one it is in, nor to one that the primary buffer calls. The call at
+// this level follows tu_draw_memory of yzddmr6/onepluspad-2pro-macos 8ba1bacd (tests/slim-bundles/UPSTREAM.md), which
+// runs on this GPU.
 class RecordedPackets {
 public:
     // `strides` is read at the layout's buffers.

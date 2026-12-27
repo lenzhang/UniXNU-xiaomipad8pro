@@ -1,4 +1,6 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: MIT AND BSD-2-Clause-Patent */
+// The shaders and scenes follow tests/metal/conformance/cases/IndirectCommands.mm of yzddmr6/onepluspad-2pro-macos
+// 8ba1bacd308cd8c9f370867ffa0f331450a854c4, Copyright (c) 2026 yzddmr6 and contributors (UPSTREAM.md).
 // The five indirect-commands.* conformance programs (tooling/conformance/direct-metal/cases/IndirectCommands.mm) as the
 // kernel receives them, for c179/direct/test-bundle-host.sh. The mock runs no shaders: at a dispatch the case writes the
 // records the translated kernel writes. A vertex function that encodes commands (WebKit's render bundles) has no such
