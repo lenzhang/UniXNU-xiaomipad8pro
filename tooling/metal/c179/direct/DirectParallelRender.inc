@@ -32,15 +32,19 @@
         _last = part->_last;
     }
     part->_first = part->_last = part->_resources = nullptr;
-    part->_buffers = {};
     _arena->make<std::shared_ptr<piano::direct::DirectCommandArena>>(std::move(part->_arena));
+}
+// The stream before a part is another encoder's: its defaults are recorded like other values.
+- (void)startPart
+{
+    _state.continues = true;
+    _visibilityMode = UINT32_MAX;
 }
 - (void)endPart
 {
     if (_ended)
         [self fail:@"Direct encoder already ended"];
     _ended = YES;
-    _batch = nullptr;
 }
 @end
 
@@ -75,6 +79,7 @@
     }
     [part recordArgumentResources];
     // An encoder starts with Metal's defaults, whatever the one before it left in the pass.
+    [part startPart];
     [part setViewport:{0, 0, double(_width), double(_height), 0, 1}];
     [part setScissorRect:{0, 0, _width, _height}];
     [part setDepthStencilState:nil];

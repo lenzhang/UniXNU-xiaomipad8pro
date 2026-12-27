@@ -48,9 +48,9 @@ void renderBytes(id<MTLDevice> device, id<MTLCommandQueue> queue)
             const auto* client = memory.put_last(source, gap);
             [encoder setVertexBytes:client length:length atIndex:1];
             [encoder setFragmentBytes:client length:length atIndex:4];
-            using Slots = std::array<std::array<__unsafe_unretained id<MTLBuffer>, buffer_slots>, 2>;
-            const auto& bound = ivar<Slots>(encoder, "_buffers");
-            for (id<MTLBuffer> copy : {bound[0][1], bound[1][4]})
+            struct Bound { __unsafe_unretained id<MTLBuffer> buffer; uint64_t offset, rest; };   // DirectBufferEntry
+            const auto& bound = ivar<std::array<std::array<Bound, buffer_slots>, 2>>(encoder, "_state");
+            for (id<MTLBuffer> copy : {bound[0][1].buffer, bound[1][4].buffer})
                 require(copy.length == length && !std::memcmp(copy.contents, source.data(), length), "dm122 render inline bytes");
         }
     [encoder endEncoding];
