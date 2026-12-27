@@ -1,0 +1,47 @@
+# Per-frame latency: the drivers' timeline rings, their analysis and the tools that measure with them (job full-gputime-1227)
+
+SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+
+Upstream  yzddmr6/onepluspad-2pro-macos, Copyright (c) 2026 yzddMr6 and contributors
+Tree      8ba1bacd308cd8c9f370867ffa0f331450a854c4
+
+Piano file                                   Upstream path                                             Licence               Taken
+package/include/PianoFrameTrace.h            drivers/soc/frametrace/FrameTrace.h                       BSD-2-Clause-Patent   adapted
+tooling/benchmarks/FrameTraceAnalyze.h       userland/bench/FrameTraceAnalyze.h                        BSD-2-Clause-Patent   adapted
+tooling/benchmarks/piano-bench.c             userland/bench/erhai-bench.c                              BSD-2-Clause-Patent   adapted
+tooling/benchmarks/tests/test_bench_host.c   userland/bench/tests/test_bench_host.c                    BSD-2-Clause-Patent   adapted
+tooling/benchmarks/metal/*                   userland/bench/metal/*                                    BSD-2-Clause-Patent   one name
+tooling/benchmarks/snapdragon-hackintosh/**  userland/bench/snapdragon-hackintosh/**                   see its ORIGIN.toml   verbatim
+package/PianoA830/adreno830/A830Clock.h      drivers/soc/gpu/Sm8750Gpu/adreno830/A830Clock.h           MIT                   adapted
+package/NativeGopDisplay/GopFrameTrace.h     drivers/soc/display/NativeGopDisplay/NativeGopDisplay.cpp BSD-2-Clause-Patent   adapted
+package/PianoTouch/InjectMove.h              drivers/board/erhai/touch/Nt36536.cpp                     BSD-2-Clause-Patent   adapted
+
+snapdragon-hackintosh/ is https://github.com/sqlsec/Snapdragon-Hackintosh at 3563c007c6de461a9c6899f8e0ffe091dbd8e971, Copyright (c)
+2026 sqlsec and the Snapdragon Hackintosh contributors (its LICENSE, MIT), as the upstream above carries it.
+
+Revisions the taken code comes from
+c10c805b390476d67ac9c52683b7edcd138527bd  the default-off timeline ring and the time of the touch's move
+a942b19cf1a02671626d09460aac2c570fc906dc  wakeup, STREAM, storage, trace and touchlat
+54e74a1701c963985996d5c29b119a047954f756  display-hold tickets (superseded there and here: see below)
+a372044f0926879f65db05c20c0cc718fcd70e1a  Metal takes a display hold (Metal's: not taken)
+bf8be2257466d5e4fda7397f15ea78685550da9c  the retired-fence page (removed again upstream: not taken)
+09513c946abf610caac42c9424d73faf8b5760f1  Metal's timing report (removed again upstream: not taken)
+9616126463657b1fa1755f73fc35f831f38789ee  the DPU's counters are fresh when they are read
+9e32954c97c470f9507f70a8c5d780c2af70adc0  Snapdragon-Hackintosh's measuring tools
+fc83b45e7eafa1c785d87881a8370ae8b4d68cbd  how those are built
+3be4fafee65f7db8028a54941e79cd1db28661ae  a frame's GPU fence comes from FenceDone when it is learned late
+0af6ae3fe31cc3fbcfb8051e944fed0ece369783  the hold a swap waits for is the one outstanding at swap_submit
+3fe39c5969a990f0136e6fe93811991ce4d9c4d2  a frame's GPU time is that of the fence the display waited for
+f083c8bf6cd21d9a7a19f59d942cc86942feaf90  FrameInfo keys (Piano has them: GopFrameInfo.h)
+531053498377c7f61d93f46b270ab65afb2ca750  Metal's command-buffer lifecycle (Metal's: not taken)
+1fefaf04197a07622a42ac3e3e955639b56b1023  metal-bench
+df90230892db03ea80a399a65ea51ae228a9e2ca  the clocks are paired by the counter that jobs write
+f4a63e25a1f74c6737e35157927f9704c860f547  GPU times are converted at their own rate
+e0bc42e5d4f822e2d81f49966401d737a5ec0e44  the pointer is counted apart from the frames
+f56aed548fee299276106b0d89a51f53265ce8a3  the panel's frames are counted apart from the USB-C display's
+5e4138b1a50a897345a591d7745ae6aef55839c7  the pen in touchlat
+
+Adapted: names (piano_trace, PianoA830, PianoDpu); the CPU levels, the touch script's status and the battery come from Piano's drivers;
+the external display's counts are printed beside the panel's instead of left out; the pen can hover. The hold a swap waits for is
+Piano's own (GopDisplayHold.h), so its events are kinds 26 and 27 of the display's ring in place of the donor's kind 9 of the GPU's.
+The image's stager (configs/userland.toml) builds the tools; upstream's build.py is not taken.

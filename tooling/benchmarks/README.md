@@ -219,3 +219,31 @@ query failure. Repeat optimized runs under matched load and temperature.
   may issue traps internally. In k27 the time handlers return before generic
   Mach syscall accounting, so `mach_calls` cannot measure their frequency.
   Compare CPU endpoints, switches and control overhead before timing claims.
+
+## Frame timeline: `piano-bench`
+
+`PianoA830` and `NativeGopDisplay` each keep a ring of timed events (`package/include/PianoFrameTrace.h`). Both are off until root
+asks for them; while off, a trace point is one relaxed load and a branch. Origin and licences: `FRAME-TRACE.UPSTREAM`.
+
+- `piano-bench trace capture [s=10] [prefix]` (root): turns both rings on, waits, reads them and prints JSON. With a prefix it also
+  writes `PREFIX.gpu.bin` and `PREFIX.disp.bin`, which `trace analyze` reads on any machine. `trace on|off|dump` do the parts.
+  - `submit_to_program_ms` and, inside it, `hold_ms`: from `swap_submit` to the end of the last display hold taken before it. A swap that
+    waits for no hold is not in `hold_ms`; `held_swaps` counts the others.
+  - `gpu_render_ms`: from the submission to the observed retirement of the fence the display waited for. When that fence retired alone,
+    `gpu_prior_overlap_ms` is the part spent behind the job before it and `gpu_final_tail_ms` the rest.
+  - `fence_wait_ms`, `fence_to_flip_ms`, `flip_latch_ms`, `dpu_latch_us`, `program_to_shown_ms`, `submit_to_shown_ms`.
+  - `shown_frames` and `frame_ms` count new frames only. Every change of the pointer, with a frame or without, is in `pointer_updates`
+    and `pointer_ms`.
+  Each distribution has its own sample count `n`, and percentiles do not add. The rings hold the panel only.
+- `piano-bench frames [s=10]`: the new frames and pointer updates counted by the driver itself (`frames-shown` and `pointer-updates` of
+  each `NativeGopDisplay`), one line for the panel and one, starting with `external`, for the display on the USB-C port.
+- `piano-bench touchlat [samples=50] [settle_ms=150] [x y dx [pen|hover]]` (root, `piano-touch-inject=1`): from the injected move to the
+  first presentation after it, for a finger, the pen on the glass (`pen`) or above it (`hover`). A pointer that was only flushed counts
+  from the next vsync.
+- `piano-bench cpu|freq|wakeup|stream|storage|telemetry|modes`: as `piano-bench` without arguments lists them. On Ubuntu:
+  `gcc -O2 -pthread piano-bench.c -o piano-bench`, with `drmframes` in place of the live trace.
+
+`piano-metal-bench` (`metal/`) times submissions, encoding, passes, memory and pipelines through the public Metal API. `piano-mem-bw`,
+`piano-gpu-microbench`, `piano-pixel-regression`, `piano-mouse-drag`, `piano-window-drag` and `piano-safari-drag` are
+Snapdragon-Hackintosh's tools, unchanged (`snapdragon-hackintosh/ORIGIN.toml`); `frame-pacing.html`, `receive.py` and `report.py` beside
+them measure a browser. Test: `clang -std=c11 -Wall -Wextra -Werror tests/test_bench_host.c -o /tmp/t && /tmp/t`.
