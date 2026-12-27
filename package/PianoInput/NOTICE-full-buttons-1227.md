@@ -19,3 +19,20 @@ PianoInput ancestry. See `package/PianoInput/LICENSE.ErhaiButtons`,
   `package/PianoInput/Buttons.h`, `PianoInput.cpp` and `tests/buttons_host.cpp`.
   Piano keeps its mapping, mask before EOI, storm bound and per-key debounce,
   restores routing on park and uses its untimed wait at idle.
+- `cd6e206f735c52312e5e3a6fbc28895902f51dcb` supplied shared wake slots
+  in `drivers/common/irq/Sm8750Irq.h` and
+  `drivers/board/erhai/keyboard/KeyboardUart.cpp`. The deadline selection in
+  `Sm8750Irq.h` came from `a5be2fe9ae5f8631f6e310b462d865e67bbb52b4`.
+  Adapted at `package/common/PianoIrq.h` and
+  `package/PianoKeyboard/CoverIrq.h` for three TLMM pins, preexisting
+  latches, software kicks and untimed waits. The host cases from
+  `drivers/soc/usb/host/common/tests/irq_host.cpp` at the slot revision
+  and `41082ca9c8f799b64539c3b7eed0cb145a91db90` are adapted in
+  `package/PianoKeyboard/tests/cover_worker.cpp.in`.
+- `drivers/board/erhai/keyboard/ErhaiKeyboard.cpp` (GPL-2.0-only),
+  `cd6e206f735c52312e5e3a6fbc28895902f51dcb`,
+  `d162c78927869868d6ac1da671914107fcbd515c` and
+  `835bd8ab5e776abe33957c3b1a38f6dc2a231ee7` informed the event order,
+  deadlines and Hall settling in `package/PianoKeyboard/PianoKeyboard.cpp`.
+  Behaviour only. Piano retains its own BSD-2-Clause-Patent WN8030 I²C
+  implementation, GPIO95 sleep policy and 5/20 ms confirmation.
