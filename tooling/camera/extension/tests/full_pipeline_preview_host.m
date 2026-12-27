@@ -150,9 +150,11 @@ int main(int argc, char **argv)
         ++frames;
       };
       CMIOExtensionStreamProperties *props = [CMIOExtensionStreamProperties streamPropertiesWithDictionary:@{}];
-      props.activeFormatIndex = @([source.formats indexOfObjectPassingTest:^BOOL(CMIOExtensionStreamFormat *f, NSUInteger idx, BOOL *stop) {
-        return CMFormatDescriptionGetMediaSubType(f.formatDescription) == kCVPixelFormatType_32BGRA;
-      }]);
+      // The AVFoundation device and CMIO stream both expose formats with
+      // formatDescription. Exercise the app's selector on the provider list.
+      id selected = nativePreviewFormat((id)source);
+      assert(selected);
+      props.activeFormatIndex = @([source.formats indexOfObjectIdenticalTo:selected]);
       props.frameDuration = props.maxFrameDuration = timeDictionary(CMTimeMake(1, 30));
       assert([source setStreamProperties:props error:NULL]);
       assert([source startStreamAndReturnError:NULL]);
