@@ -20,12 +20,11 @@ def generate(variants):
              '  uint32_t bytes = 0;',
              '  const uint8_t *digest = nullptr;',
              '};',
-             'struct WifiBoardFiles {']
+             'struct WifiBoardFiles { WifiMember board, regdb, phy, aux, qdss, second; };', '',
+             'inline WifiBoardFiles wifiBoardFiles(uint64_t userdataFirst)', '{', '  WifiBoardFiles files{};']
+    # Populate names at lookup time. A file-scope WlfwClient must need no dynamic initializer.
     for role, name in board_profile.WIFI.items():
-        lines.append(f'  WifiMember {role}{{{json.dumps(name)}}};')
-    lines.extend(['  WifiMember second{nullptr};', '};', '',
-                  'inline WifiBoardFiles wifiBoardFiles(uint64_t userdataFirst)', '{',
-                  '  WifiBoardFiles files;'])
+        lines.append(f'  files.{role}.name = {json.dumps(name)};')
     specific = [v for v in variants if v.get('wifi_firmware') or v.get('second')]
     if not specific:
         lines.append('  (void)userdataFirst;')
@@ -51,7 +50,7 @@ def generate(variants):
                       '  if (lookup("userdata", &lun, &first, &blocks) && !lun) return wifiBoardFiles(first);'])
     else:
         lines.append('  (void)lookup;')
-    lines.extend(['  return {};', '}', '}  // namespace pianowifi', ''])
+    lines.extend(['  return wifiBoardFiles(0);', '}', '}  // namespace pianowifi', ''])
     return '\n'.join(lines)
 
 
