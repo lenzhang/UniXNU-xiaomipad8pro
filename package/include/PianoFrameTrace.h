@@ -35,12 +35,12 @@ enum {
                                 // answer covers it, bit2 b is a fence, bit3 refresh job
   kPianoTraceFlipRequest = 19,  // a: content (a PianoDpu call starts)
   kPianoTraceFlipDone = 20,     // a: content, b: PianoDpu result | latched << 16, c: flush-to-latch us (the call returned)
-  kPianoTraceShown = 21,        // a: content, b: bit0 flip latched (else a completed copy), bit1 a new frame, bit2 the pointer changed,
+  kPianoTraceShown = 21,        // a: content, b: bit0 latched (else a completed copy), bit1 a new frame, bit2 the pointer changed,
                                 // bit3 the pointer's plane is flushed and not latched yet (the next vsync takes it);
                                 // c: the refresh period in ticks
   kPianoTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kPianoTraceSwapWait = 23,     // a: swap id, b: return code, c: kLastCompletedSwap (low 24 bits) | options << 24
-  kPianoTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 vblank armed, bit1 hw active
+  kPianoTraceVsync = 24,        // at the interrupt. a: the vsyncs told so far, b: us since the one before, c: bit0 vblank armed, bit1 hw active
   kPianoTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | (total << 8)
   kPianoTraceHoldTake = 26,     // a: display hold ticket (WindowServer committed a frame whose GPU work is not submitted yet), b: holds now
   kPianoTraceHoldEnd = 27,      // a: ticket, b: 0 its work was submitted, 1 it failed, 2 its task left, c: the oldest hold left (0: none)
@@ -76,14 +76,16 @@ static inline __attribute__((always_inline)) bool pianoTraceOn(const PianoTraceR
   return __builtin_expect((__atomic_load_n(&ring->on, __ATOMIC_RELAXED) & 1u) != 0, 0);
 }
 
-static __attribute__((noinline, cold)) void pianoTraceSlow(PianoTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b, uint32_t c)
+// time: when it happened, for an event told later than that (the vsync's interrupt stamp); 0: now.
+static __attribute__((noinline, cold)) void pianoTraceSlow(PianoTraceRing *ring, uint32_t kind, uint32_t a, uint32_t b, uint32_t c,
+                                                           uint64_t time = 0)
 {
   const uint32_t was = __atomic_fetch_add(&ring->on, 2u, __ATOMIC_SEQ_CST);   // one atomic: a stop sees this writer or it sees the stop
   PianoTraceEntry *entries = __atomic_load_n(&ring->entries, __ATOMIC_ACQUIRE);
   if (entries && (was & 1u)) {
     const uint64_t index = __atomic_fetch_add(&ring->next, 1, __ATOMIC_RELAXED);
     PianoTraceEntry &e = entries[index & (ring->capacity - 1)];
-    e.t = mach_absolute_time();
+    e.t = time ? time : mach_absolute_time();
     e.kind = kind;
     e.a = a;
     e.b = b;
