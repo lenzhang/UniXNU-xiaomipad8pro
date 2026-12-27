@@ -148,6 +148,18 @@ testPanelReplacementUpdatesScreenAndEventService()
 int
 main()
 {
+    for (auto role : {"piano-dp-fake", "piano-dp-physical"}) {
+        IOService dp("NativeGopDisplay");
+        dp.setProperty("NativeGopDisplayRole", role);
+        dp.setProperty("IOMFBUUID", "00000000-0000-0000-0000-000000000001");
+        char text[40]{};
+        assert(!pianotouch::readDisplayUuid(&dp, text, sizeof text));
+    }
+    host_iokit::reset();
+    host_iokit::failMatching = true;
+    pianodisplay::Follow failed;
+    assert(!failed.start(nullptr, nullptr));
+    assert(!host_iokit::liveLocks && !host_iokit::liveNotifiers && !host_iokit::liveObjects);
     testLatePublishAndInvalidUuidRejection();
     testPanelReplacementUpdatesScreenAndEventService();
     std::printf("PASS touch display-sync host\n");

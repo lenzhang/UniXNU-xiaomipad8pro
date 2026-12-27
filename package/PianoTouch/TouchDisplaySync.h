@@ -14,12 +14,12 @@ namespace pianotouch {
 
 inline bool readDisplayUuid(IOService *display, char *out, size_t size) {
     if (!display || !out || !size) return false;
-    // Piano has a RAM-backed D6 instance of this class.
+    // Piano publishes its RAM-backed and wired DP heads under this same class.
     OSObject *role = display->copyProperty("NativeGopDisplayRole");
     const OSString *name = OSDynamicCast(OSString, role);
-    const bool fake = name && name->isEqualTo("piano-dp-fake");
+    const bool external = name && (name->isEqualTo("piano-dp-fake") || name->isEqualTo("piano-dp-physical"));
     OSSafeReleaseNULL(role);
-    if (fake) return false;
+    if (external) return false;
     OSObject *obj = display->copyProperty("IOMFBUUID");
     const OSString *u = OSDynamicCast(OSString, obj);
     const bool ok = u && screenUuidValid(u->getCStringNoCopy());

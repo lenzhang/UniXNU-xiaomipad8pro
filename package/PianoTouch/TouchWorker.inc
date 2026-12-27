@@ -83,6 +83,7 @@ bool PianoTouch::restore(const MatrixConfig &mc)
     IOSleep(15);  // Piano NT36532E idle software reset, touch.md §13
   }
   if (!identify() || !firmware() || !startScanning() || !fChip.fwInfoValid || inputQuiescing()) return false;
+  if (piano_touch_stage != 7) stage(7, "frames restored");
   if (!fMatrix->haveReference || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum)
     matrixReset(*fMatrix, mc);
   fSequence = {};
@@ -195,8 +196,9 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
     }
   } ops{*this, mc, armed};
   const WakePhase before = fMachine.phase;
+  const uint32_t reloads = fMachine.reloads;
   uint32_t wait = fMachine.step(ops, !fPower.reporting(), fPin.live());
-  if (before != fMachine.phase) {
+  if (before != fMachine.phase || reloads != fMachine.reloads) {
     setProperty("TouchAsleep", fMachine.phase == WakePhase::Asleep);
     setProperty("TouchWakeCount", uint64_t(fMachine.wakes), 32);
     setProperty("TouchWakeReloads", uint64_t(fMachine.reloads), 32);
