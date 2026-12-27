@@ -23,7 +23,7 @@ static struct {
     bool ownBus = true, psGuard = true, psAcDebounce = true, psAcSync = true;
     bool psHealth = true, psFields = true, critTest = false;
 } gArgs;
-static struct { struct { int state; } st; } *gCpSess;
+static struct Pump { PianoCpState st{}; PianoCpPlan plan{}; PianoCpSys sys{}; piano_cp_in drv{}; } *gCpSess;
 
 struct PianoPower : IOService {
     PackReading fBattery{};
@@ -171,7 +171,7 @@ static void publicationCases() {
 static void reset() {
     // End the preceding supply episode before restarting the fixture clock.
     if (gBattery) publish(tick + 1, 50, 600, true);
-    OSSafeReleaseNULL(gHealthPack);
+    if (gBattery) gBattery->free();
     OSSafeReleaseNULL(gBattery);
     gRootAc = {};
     gCrit = {};

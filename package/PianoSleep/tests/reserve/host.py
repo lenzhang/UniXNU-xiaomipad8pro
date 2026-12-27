@@ -53,7 +53,7 @@ def main():
         for header in ('IOKit/IOService.h', 'IOKit/IOLib.h', 'IOKit/pwr_mgt/IOPM.h',
                        'IOKit/pwr_mgt/IOPMPrivate.h', 'IOKit/pwr_mgt/IOPMPowerSource.h',
                        'IOKit/pwr_mgt/RootDomain.h', 'kern/clock.h', 'libkern/c++/OSBoolean.h',
-                       'libkern/c++/OSSymbol.h', 'libkern/c++/OSNumber.h',
+                       'libkern/c++/OSArray.h', 'libkern/c++/OSSymbol.h', 'libkern/c++/OSNumber.h',
                        'libkern/c++/OSString.h', 'libkern/c++/OSDictionary.h'):
             path = tmp / header
             path.parent.mkdir(exist_ok=True, parents=True)

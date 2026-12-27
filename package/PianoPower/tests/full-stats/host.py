@@ -47,8 +47,11 @@ with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix='.full-stats-') as direc
         obj = out / (src.stem + '.o')
         run('clang', '-std=c11', *flags, '-c', src, '-o', obj)
         objects.append(obj)
-    for name, body in [('chls', smc_source())]:
+    (out / "publication.inc").write_text(between(worker, "void PianoPower::publishBattery(", "// The critical battery watch"))
+    failed = False
+    for name, body in [('power_source', (here / 'power_source.cpp').read_text()), ('chls', smc_source())]:
         src = out / (name + '.cpp')
         src.write_text(body)
-        run('clang++', '-std=c++20', *flags, src, *objects, '-o', out / name)
-        run(out / name)
+        run('clang++', '-std=c++20', *flags, '-I', here, src, *objects, '-o', out / name)
+        failed |= subprocess.run([out / name]).returncode != 0
+    sys.exit(int(failed))

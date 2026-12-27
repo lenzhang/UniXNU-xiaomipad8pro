@@ -2,7 +2,7 @@
 // Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
 // Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
 // Copyright (c) 2026 yzddmr6 and contributors
-// Origin: drivers/soc/power/PowerSource.cpp (NOTICE-full-critical-1227.md).
+// Origin: drivers/soc/power/PowerSource.cpp (NOTICE-full-critical-1227.md, NOTICE.full-stats-1227.md).
 // The battery for macOS (piano-power-ps=1): an IOPMPowerSource whose values come from the two fuel gauges and the Type-C state that
 // PianoPower reads at level 1 (BatteryMap.h). No DSP is needed and nothing is written to any hardware here.
 //
@@ -14,13 +14,13 @@
 //
 // Reserve uses the source after AC debounce. Keep the physical attachment
 // in AppleRawExternalConnected and mirror the effective supply to XNU.
-#include <kern/clock.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/pwr_mgt/IOPMPrivate.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
@@ -57,8 +57,27 @@ void syncRootAc(bool enabled, bool external)
 }
 }  // namespace
 
+// macOS 27.3's powerd reads the battery per pack and per bank: the pack's BatteryData, then each AppleSmartBatteryBank child's
+// (_readPackAndBankBatteryData, every 250 ms while a bank is missing). This pack is one bank.
+class AppleSmartBatteryPack : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryPack)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
+class AppleSmartBatteryBank : public IOService {
+    OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+
 class AppleSmartBattery : public IOPMPowerSource {
   OSDeclareDefaultStructors(AppleSmartBattery)
+
+  AppleSmartBatteryPack *pack = nullptr;
+  AppleSmartBatteryBank *bank = nullptr;
+  PackCycles cycles;
+  uint64_t updated = 0;
+  unsigned percent = 0;
+  bool valid = false, attached = false, charging = false, full = false, held = false;
+  ReserveView reported = {true, false, false, kTimeUnknown};
 
   // The native 27.3 write surface (20261201-smc-battery): powerd's IORegistryEntrySetCFProperties carries exactly one number,
   // ShipChargeLimitData (0 limit off, non-zero on at 80/75, 50..99 at that stop, ChargePolicy.h piano_charge_config_ship). It
@@ -72,13 +91,23 @@ class AppleSmartBattery : public IOPMPowerSource {
     return owner ? owner->setProperties(properties) : kIOReturnUnsupported;
   }
 
-  void number(const char *key, int64_t value)
-  {
-    const OSSymbol *symbol = OSSymbol::withCString(key);
-    OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32);
-    if (symbol && n) setPSProperty(symbol, n);
-    OSSafeReleaseNULL(n);
-    OSSafeReleaseNULL(symbol);
+  void property(const char *name, OSObject *value) {
+      const OSSymbol *key = OSSymbol::withCString(name);
+      if (key && value) setPSProperty(key, value);
+      OSSafeReleaseNULL(key);
+  }
+  void number(const char *name, int64_t value) {
+      OSNumber *n = OSNumber::withNumber((uint64_t)value, 32);
+      property(name, n);
+      OSSafeReleaseNULL(n);
+  }
+  static void adapterNumber(OSDictionary *dict, const char *name, uint32_t value) {
+      OSNumber *n = OSNumber::withNumber(value, 32);
+      if (n) { dict->setObject(name, n); n->release(); }
+  }
+  static void telemetryNumber(OSDictionary *dict, const char *name, int64_t value) {
+      OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
+      if (n) { dict->setObject(name, n); n->release(); }
   }
   void flag(const char *key, bool value)
   {
@@ -102,10 +131,166 @@ class AppleSmartBattery : public IOPMPowerSource {
     settingsChangedSinceUpdate = true;
   }
 
- public:
-  void apply(const BatteryValues &v, const ReserveView &level)
+  static uint32_t familyCode(AdapterKind k) {
+      switch (k) {
+      case AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
+      case AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
+      case AdapterKind::Dedicated:
+      case AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
+      case AdapterKind::UsbPd:
+      case AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
+      case AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
+      case AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
+      }
+  }
+  void adapter(const BatteryValues &v) {
+      const auto &p = v.power;
+      OSDictionary *details = OSDictionary::withCapacity(10);
+      if (!details) return;
+      if (v.adapter) {
+          adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, familyCode(p.adapterKind));
+          adapterNumber(details, kIOPMPSAdapterDetailsVoltage, v.adapterMv);
+          adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, v.adapterMa);
+          adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, v.adapterWatts);
+          adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, v.adapterMa);
+          adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
+          details->setObject("IsWireless", kOSBooleanFalse);
+          if (const char *description = adapterDescription(p.adapterKind)) {
+              if (OSString *desc = OSString::withCString(description)) {
+                  details->setObject(kIOPMPSAdapterDetailsDescriptionKey, desc);
+                  desc->release();
+              }
+          }
+          if (p.hvcCount) {
+              if (OSArray *menu = OSArray::withCapacity(p.hvcCount)) {
+                  for (unsigned i = 0; i < p.hvcCount; ++i) {
+                      if (OSDictionary *entry = OSDictionary::withCapacity(3)) {
+                          adapterNumber(entry, "Index", i);
+                          adapterNumber(entry, "MaxCurrent", p.hvcMenu[i].maxMa);
+                          adapterNumber(entry, "MaxVoltage", p.hvcMenu[i].maxMv);
+                          menu->setObject(entry);
+                          entry->release();
+                      }
+                  }
+                  details->setObject("UsbHvcMenu", menu);
+                  adapterNumber(details, "UsbHvcHvcIndex", p.hvcIndex);
+                  menu->release();
+              }
+          }
+      }
+      property("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
+      property(kIOPMPSAdapterDetailsKey, details);
+      if (OSArray *raw = OSArray::withCapacity(1)) {
+          if (v.adapter) raw->setObject(details);
+          property("AppleRawAdapterDetails", raw);
+          raw->release();
+      }
+      details->release();
+  }
+  void powerTelemetry(const BatteryValues &v) {
+      const auto &p = v.power;
+      OSDictionary *telemetry = OSDictionary::withCapacity(5);
+      if (!telemetry) return;
+      if (v.known) {
+          telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
+          telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
+          telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
+          telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
+          telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
+      }
+      property("PowerTelemetryData", telemetry);
+      telemetry->release();
+  }
+
+  static bool healthNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned bits)
   {
+    OSNumber *n = OSNumber::withNumber(value, bits);
+    const bool ok = n && dict->setObject(key, n);
+    OSSafeReleaseNULL(n);
+    return ok;
+  }
+
+  void health(const BatteryValues &v)
+  {
+    OSDictionary *props = batteryHealthProperties<OSDictionary, OSString>(v, healthNumber);
+    if (!props) return; // retain the last complete sample through an incomplete gauge read
+    OSObject *data = props->getObject("BatteryData");
+    property("BatteryData", data);
+    if (pack) {
+      pack->setProperty("BatteryData", data);
+      bank->setProperty("BatteryData", data);
+    } else {
+      AppleSmartBatteryPack *candidate = OSTypeAlloc(AppleSmartBatteryPack);
+      AppleSmartBatteryBank *child = OSTypeAlloc(AppleSmartBatteryBank);
+      if (candidate && candidate->init() && child && child->init() &&
+          candidate->setProperty("ID", props->getObject("ID")) &&
+          candidate->setProperty("FeatureFlags", props->getObject("FeatureFlags")) &&
+          candidate->setProperty("BankCount", uint64_t(1), 32) &&
+          candidate->setProperty("BatteryData", data) &&
+          child->setProperty("ID", uint64_t(0), 32) && child->setProperty("BatteryData", data) &&
+          child->attach(candidate)) {
+        if (candidate->attach(this)) {
+          pack = candidate;
+          bank = child;
+          pack->registerService(kIOServiceSynchronous);
+          bank->registerService(kIOServiceSynchronous);
+        } else {
+          child->detach(candidate);
+        }
+      }
+      if (!pack) {
+        OSSafeReleaseNULL(child);
+        OSSafeReleaseNULL(candidate);
+        IOLog("PianoPower: battery: FAILED to create pack and bank\n");
+      }
+    }
+    props->release();
+  }
+
+ public:
+  void free() override
+  {
+    OSSafeReleaseNULL(bank);
+    OSSafeReleaseNULL(pack);
+    IOPMPowerSource::free();
+  }
+
+  void stale()
+  {
+    if (!valid) return;
+    valid = false;
+    flag("TelemetryValid", false);
+    flag("PianoAdapterContractKnown", false);
+    clear("PianoNetPowerMW");
+    clear("PianoChargePathName");
+    clear("PianoAdapterSource");
+    BatteryValues empty;
+    adapter(empty);
+    powerTelemetry(empty);
+    charger(empty);
+    updateStatus();
+  }
+
+  void apply(BatteryValues v, const ReserveView &level)
+  {
+    // #618: the weak-port burst can exceed 40 reports/s. Coalesce before
+    // allocating the registry dictionaries. A change that powerd acts on is
+    // published and announced immediately, even on the same uptime tick.
+    if (v.gaugeFields && cycles.update(v.cycles < kCycleCountUnknown, v.cycles)) v.cycles = cycles.count;
+    const bool edge = level.external != reported.external || level.warn != reported.warn ||
+                      level.critical != reported.critical || v.external != attached || v.charging != charging ||
+                      v.percent != percent || v.full != full || v.healthHold != held || (!pack && healthPackReady(v));
+    if (valid && !edge && v.sampleMs - updated < 1000) return;
+    updated = v.sampleMs;
+    reported = level;
+    attached = v.external;
+    charging = v.charging;
+    percent = v.percent;
+    full = v.full;
+    held = v.healthHold;
+    valid = true;
     flag("TelemetryValid", true);
+    health(v);
     flag("PianoChargeLimitEnabled", v.healthEnabled);
     flag("PianoChargeHold", v.healthHold);
     flag("PianoChargePending", v.healthPending);
@@ -134,7 +319,9 @@ class AppleSmartBattery : public IOPMPowerSource {
     flag("PianoAdapterContractKnown", v.adapterContractKnown);
     text("PianoAdapterSource", v.adapterContractKnown ? "UCSI RDO" : "Rp/unknown");
     if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
+    else clear("PianoNetPowerMW");
     if (v.pathName[0]) text("PianoChargePathName", v.pathName);
+    else clear("PianoChargePathName");
     setBatteryInstalled(v.installed);
     setExternalConnected(level.external);
     setExternalChargeCapable(v.chargeCapable);
@@ -176,97 +363,38 @@ class AppleSmartBattery : public IOPMPowerSource {
     flag("built-in", true);
     flag("AppleRawExternalConnected", v.external);
     if (v.temperatureValid) number("Temperature", v.temperatureCenti);
+    else clear("Temperature");
     text("DeviceName", "bq27z561 x2");
     text("Manufacturer", "Texas Instruments");
-    OSDictionary *adapter = OSDictionary::withCapacity(6);
-    if (adapter) {
-      if (v.adapter) {
-        OSNumber *family = OSNumber::withNumber(v.adapterFamily, 32), *w = OSNumber::withNumber(v.adapterWatts, 32),
-                 *mv = OSNumber::withNumber(v.adapterMv, 32), *ma = OSNumber::withNumber(v.adapterMa, 32),
-                 *id = OSNumber::withNumber((unsigned long long)0, 32);
-        if (family) {adapter->setObject(kIOPMPSAdapterDetailsFamilyKey, family); family->release();}
-        if (w) {adapter->setObject(kIOPMPSAdapterDetailsWattsKey, w); w->release();}
-        if (mv) {adapter->setObject(kIOPMPSAdapterDetailsVoltage, mv); mv->release();}
-        if (ma) {adapter->setObject(kIOPMPSAdapterDetailsAmperageKey, ma); ma->release();}
-        if (id) {adapter->setObject(kIOPMPSAdapterDetailsIDKey, id); id->release();}
-        adapter->setObject("IsWireless", kOSBooleanFalse);   // the key a Mac's dict carries; no constant in this xnu's IOPM.h
-      }
-      const OSSymbol *key = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
-      if (key) setPSProperty(key, adapter);
-      OSSafeReleaseNULL(key);
-      const OSSymbol *rawKey = OSSymbol::withCString("AppleRawAdapterDetails");
-      if (rawKey) setPSProperty(rawKey, adapter);
-      OSSafeReleaseNULL(rawKey);
-      adapter->release();
-    }
-    applyCharger(chargerData(v));
-  }
-
-  void batteryData(OSDictionary *data)
-  {
-    const OSSymbol *key = OSSymbol::withCString("BatteryData");
-    if (key) {setPSProperty(key, data); OSSafeReleaseNULL(key);}
-  }
-
-  // Raw samples may arrive in bursts. A change that powerd acts on is
-  // announced immediately, even on the same uptime tick (issue #618).
-  void announce(const BatteryValues &v, const ReserveView &r, uint64_t now)
-  {
-    const bool edge = r.external != reported.external || r.warn != reported.warn ||
-                      r.critical != reported.critical || v.charging != updatedCharging ||
-                      v.percent != updatedPercent;
-    if (!stale && !edge && now - updated < 1000) return;
-    updated = now;
-    updatedPercent = v.percent;
-    updatedCharging = v.charging;
-    reported = r;
-    stale = false;
-    updateStatus();
-  }
-
-  void invalidate()
-  {
-    if (stale) return;
-    stale = true;
-    flag("TelemetryValid", false);
-    applyCharger({});
-    clear(kIOPMPSAdapterDetailsKey);
-    clear("AppleRawAdapterDetails");
+    adapter(v);
+    powerTelemetry(v);
+    charger(v);
     updateStatus();
   }
 
  private:
-  void applyCharger(const ChargerDataPub &cd)
+  void charger(const BatteryValues &v)
   {
-    OSDictionary *charger = OSDictionary::withCapacity(3);
-    OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
-             *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
-    if (charger && notCharging && slowCharging) {
-      charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
-      charger->setObject("NotChargingReason", notCharging);
-      charger->setObject("SlowChargingReason", slowCharging);
-      const OSSymbol *key = OSSymbol::withCString("ChargerData");
-      if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
+    {   // ChargerData (ChargerData.h): whether it charges and, with a source connected, why not or why slowly
+      const ChargerDataPub cd = chargerData(v);
+      OSDictionary *charger = OSDictionary::withCapacity(3);
+      OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
+               *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
+      if (charger && notCharging && slowCharging) {
+        charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+        charger->setObject("NotChargingReason", notCharging);
+        charger->setObject("SlowChargingReason", slowCharging);
+        const OSSymbol *key = OSSymbol::withCString("ChargerData");
+        if (key) {setPSProperty(key, charger); OSSafeReleaseNULL(key);}
+      }
+      OSSafeReleaseNULL(slowCharging);
+      OSSafeReleaseNULL(notCharging);
+      OSSafeReleaseNULL(charger);
     }
-    OSSafeReleaseNULL(slowCharging);
-    OSSafeReleaseNULL(notCharging);
-    OSSafeReleaseNULL(charger);
   }
-
-  ReserveView reported = {true, false, false, kTimeUnknown};
-  uint64_t updated = 0;
-  unsigned updatedPercent = 0;
-  bool updatedCharging = false, stale = true;
 };
 
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
-
-// powerd 27.3 matches this class and ID=0; a BatteryData property on the power
-// source alone cannot satisfy that lookup. This is the same logical A+B pack.
-class AppleSmartBatteryPack : public IOService {
-  OSDeclareDefaultStructors(AppleSmartBatteryPack)
-};
-OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 
 namespace {
 // Both publishers run on the PianoPower worker. The watch must still
@@ -274,57 +402,6 @@ namespace {
 Reserve gReserve;
 ReserveView gLevel = {true, false, false, kTimeUnknown};
 AppleSmartBattery *gBattery;
-AppleSmartBatteryPack *gHealthPack;
-
-bool healthNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned bits)
-{
-  OSNumber *n = OSNumber::withNumber(value, bits);
-  const bool ok = n && dict->setObject(key, n);
-  OSSafeReleaseNULL(n);
-  return ok;
-}
-
-void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
-{
-  OSDictionary *props = batteryHealthProperties<OSDictionary, OSString>(v, healthNumber);
-  if (!props) return; // keep the last complete sample across a transient invalid health report
-  // Give the source and its logical pack the same complete reserve sample.
-  OSDictionary *data = OSDynamicCast(OSDictionary, props->getObject("BatteryData"));
-  if (!data || !healthNumber(data, "StateOfCharge", v.percent, 32) ||
-      !healthNumber(data, "AvgTimeToEmpty", v.timeToEmpty, 32) ||
-      !healthNumber(data, "InstantAmperage", uint64_t(int64_t(v.instantMa)), 64)) {
-    props->release();
-    return;
-  }
-  battery->batteryData(data);
-  AppleSmartBatteryPack *pack = gHealthPack;
-  if (!pack) {
-    pack = OSTypeAlloc(AppleSmartBatteryPack);
-    if (!pack || !pack->init() || !pack->attach(battery)) {
-      IOLog("PianoPower: battery: FAILED to create the health pack\n");
-      OSSafeReleaseNULL(pack);
-      props->release();
-      return;
-    }
-  }
-  bool ok = true;
-  if (!gHealthPack) {
-    ok = pack->setProperty("ID", props->getObject("ID")) &&
-         pack->setProperty("FeatureFlags", props->getObject("FeatureFlags"));
-  }
-  ok = ok && pack->setProperty("BatteryData", data);
-  props->release();
-  if (!ok) {
-    IOLog("PianoPower: battery: FAILED to publish the health pack properties\n");
-    if (!gHealthPack) { pack->detach(battery); pack->release(); }
-    return;
-  }
-  if (!gHealthPack) {
-    pack->registerService(); // ready before the source is registered or its update notification is sent
-    gHealthPack = pack;
-    IOLog("PianoPower: battery: ps-health: AppleSmartBatteryPack ID=0 published (nominal metric)\n");
-  }
-}
 }
 
 const ReserveView &pianopower::batteryReserve()
@@ -332,46 +409,38 @@ const ReserveView &pianopower::batteryReserve()
   return gLevel;
 }
 
+void pianoBatteryInvalidate()
+{
+  if (gBattery) gBattery->stale();
+}
+
 bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
 {
-  if (!v.known) {
+  if (!v.known || !v.installed) {
     gReserve.draining = false; // a gap is not evidence of uninterrupted drain
-    if (gBattery) gBattery->invalidate();
+    pianoBatteryInvalidate();
     return gBattery != nullptr;
   }
-  uint64_t ns;
-  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-  const uint64_t now = ns / 1000000;
-  gLevel = reserve(gReserve, v, now);
+  gLevel = reserve(gReserve, v, v.sampleMs);
   if (!gBattery) {
     if (!owner) return false;
     AppleSmartBattery *b = OSTypeAlloc(AppleSmartBattery);
-    if (!b || !b->init()) {
+    if (!b || !b->init() || !b->attach(owner)) {
       IOLog("PianoPower: battery: FAILED to create the power source\n");
       OSSafeReleaseNULL(b);
       return false;
     }
-    // The values are in the registry before anyone can find the service.
-    if (!b->attach(owner)) {
-      IOLog("PianoPower: battery: FAILED to attach the power source\n");
-      b->release();
-      return false;
-    }
     gOwner = owner;
+    // The values are in the registry before anyone can find the service.
     b->apply(v, gLevel);
-    updateHealthPack(b, v);
-    b->announce(v, gLevel, now);
     b->registerService();
     gBattery = b;   // the attachment keeps it; this reference is the driver's
-    syncRootAc(v.rootAcSync, gLevel.external);
     IOLog("PianoPower: battery: AppleSmartBattery (IOPMPowerSource) published: %u %%, %s%s\n", v.percent,
           gLevel.external ? (v.charging ? "on power, charging" : v.full ? "on power, full" : "on power, not charging") : "on battery",
           v.clamped ? " (shown at the floor)" : "");
-    return true;
+  } else {
+    gBattery->apply(v, gLevel);
   }
-  updateHealthPack(gBattery, v);
-  gBattery->apply(v, gLevel);
-  gBattery->announce(v, gLevel, now);
   syncRootAc(v.rootAcSync, gLevel.external);
   return true;
 }

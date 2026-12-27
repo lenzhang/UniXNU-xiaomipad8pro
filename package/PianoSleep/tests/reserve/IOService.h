@@ -70,6 +70,23 @@ public:
     const std::string &string() const { return value_; }
 };
 
+class OSArray : public OSObject {
+    std::vector<OSObject *> items_;
+public:
+    static OSArray *withCapacity(unsigned) { return new OSArray(); }
+    bool setObject(OSObject *value) {
+        if (!value) return false;
+        value->retain();
+        items_.push_back(value);
+        return true;
+    }
+    unsigned getCount() const { return unsigned(items_.size()); }
+    OSObject *getObject(unsigned i) const { return i < items_.size() ? items_[i] : nullptr; }
+    ~OSArray() override {
+        for (OSObject *item : items_) item->release();
+    }
+};
+
 class OSDictionary : public OSObject {
     std::map<std::string, OSObject *> items_;
 public:
@@ -203,6 +220,16 @@ enum { kIOPMSetValue = 1u << 16, kIOPMSetACAdaptorConnected = 1u << 18 };
 #define kIOPMPSBatteryHealthKey "BatteryHealth"
 #define kIOPMFairValue 1
 #define kIOPMGoodValue 2
+
+enum {
+    kIOPSFamilyCodeDisconnected = 0,
+    kIOPSFamilyCodeUSBHost = 1,
+    kIOPSFamilyCodeUSBChargingPortDedicated = 2,
+    kIOPSFamilyCodeUSBChargingPortDownstream = 3,
+    kIOPSFamilyCodeUSBCBrick = 4,
+    kIOPSFamilyCodeUSBCTypeC = 5,
+    kIOPSFamilyCodeUSBCPD = 6,
+};
 
 #define kIOPMPSAdapterDetailsKey                 "AdapterDetails"
 #define kIOPMPSAdapterDetailsFamilyKey           "FamilyCode"

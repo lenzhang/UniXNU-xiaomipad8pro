@@ -8,8 +8,8 @@
 // published; 0 always means none:
 //   NotChargingReason (a source is connected and the battery does not charge; 0 while charging or on battery)
 //     0x8       kNotChargingPause     cfg.pause (machdep.piano_power_pause): the charger powers the system, the battery waits
-//     0x400000  kNotChargingSocHold   the charge limit's SoC hold (ChargePolicy.c stop/resume, 80/75 or the user's limit): the
-//                                     value of a charge-inhibit hold on the Macs whose ChargerData this mirrors
+//     0x01000000  kNotChargingSocHold   the charge limit's SoC hold (ChargePolicy.c stop/resume, 80/75 or the user's limit): bit 24
+//                                     in powerd's BatteryChargingStateManager (PowerValues.h)
 //     0x2       kNotChargingThermal   a temperature stop (battery hot/cold, the warm float hold) or a board thermistor holding the
 //                                     input limit (connector >= 60 degC: 100 mA; charger >= 85 degC: 500 mA)
 //     0x4       kNotChargingRestart   the charging restart (cfg.kick) has the enable at 0 for its stop/resume
@@ -26,7 +26,7 @@
 namespace pianopower {
 
 constexpr uint32_t kNotChargingNone = 0, kNotChargingGeneric = 0x1, kNotChargingThermal = 0x2, kNotChargingRestart = 0x4,
-                   kNotChargingPause = 0x8, kNotChargingSocHold = 0x400000;
+                   kNotChargingPause = 0x8, kNotChargingSocHold = 0x01000000;
 constexpr uint32_t kSlowChargingNone = 0, kSlowChargingThermal = 0x1, kSlowChargingPort = 0x2;
 
 // What the policy's last decision says about a connected source (the publisher's BatteryValues hold flags).

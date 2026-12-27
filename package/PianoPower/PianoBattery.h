@@ -7,7 +7,9 @@
 #include "BatteryMap.h"
 
 // Publishes the power source on the first call with a reading (nothing before: 0 % would read as an empty battery) and updates it
-// afterwards; a missing reading marks telemetry stale. owner: the service it is attached under. Returns true once published.
+// afterwards; a lost sample marks telemetry stale and clears what is live, retaining the last valid capacities.
+// owner: the service it is attached under. Returns true once published.
 bool pianoBatteryUpdate(IOService *owner, const pianopower::BatteryValues &v);
+void pianoBatteryInvalidate();
 
 #endif

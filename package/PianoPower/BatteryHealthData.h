@@ -25,11 +25,17 @@ template <class Dictionary, class String, class NumberWriter>
 Dictionary *batteryHealthProperties(const BatteryValues &v, NumberWriter number)
 {
   if (!healthPackReady(v)) return nullptr;
-  Dictionary *props = Dictionary::withCapacity(3), *data = Dictionary::withCapacity(11);
+  Dictionary *props = Dictionary::withCapacity(3), *data = Dictionary::withCapacity(18);
   String *serial = String::withCString(kLogicalBatterySerial);
   bool ok = props && data && serial;
   if (ok) {
     ok = data->setObject("Serial", serial);
+    ok = number(data, "StateOfCharge", v.percent, 32) && ok;
+    ok = number(data, "FullChargeCapacity", v.fullMah, 32) && ok;
+    ok = number(data, "AppleRawCurrentCapacity", v.rawMah, 32) && ok;
+    ok = number(data, "AvgTimeToEmpty", v.timeToEmpty, 32) && ok;
+    ok = number(data, "AvgTimeToFull", v.timeToFull, 32) && ok;
+    ok = number(data, "InstantAmperage", uint64_t(int64_t(v.instantMa)), 64) && ok;
     ok = number(data, "RemainingCapacity", v.rawMah, 32) && ok;
     ok = number(data, "MaxCapacity", v.fullMah, 32) && ok; // mAh here; source MaxCapacity stays 100
     ok = number(data, "AppleRawMaxCapacity", v.fullMah, 32) && ok; // required again by the history update path
@@ -37,9 +43,12 @@ Dictionary *batteryHealthProperties(const BatteryValues &v, NumberWriter number)
     ok = number(data, "NominalChargeCapacity", v.fullMah, 32) && ok;
     ok = number(data, "CycleCount", v.cycles, 32) && ok;
     ok = number(data, "Voltage", v.voltageMv, 32) && ok;
-    ok = number(data, "AverageCurrent", uint64_t(int64_t(v.amperageMa)), 32) && ok;
+    ok = number(data, "AverageCurrent", uint64_t(int64_t(v.amperageMa)), 64) && ok;
     ok = number(data, "FullyCharged", v.full ? 1 : 0, 32) && ok;
-    if (v.temperatureValid) ok = number(data, "Temperature", uint64_t(int64_t(v.temperatureCenti)), 32) && ok;
+    if (v.temperatureValid) {
+      ok = number(data, "Temperature", uint64_t(int64_t(v.temperatureCenti)), 64) && ok;
+      ok = number(data, "VirtualTemperature", uint64_t(int64_t(v.temperatureCenti)), 64) && ok;
+    }
     ok = number(props, "ID", 0, 32) && ok; // one logical aggregate, matching the existing source
     ok = number(props, "FeatureFlags", kPackNominalHealthMetric, 64) && ok;
     ok = props->setObject("BatteryData", data) && ok;
