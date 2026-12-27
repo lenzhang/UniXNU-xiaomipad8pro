@@ -27,23 +27,25 @@ void handoff()
   switchAt(0, 1000, idle, bg);
   EXPECT(ds.current == 2);
   ds.policy.floor = 0;
-  switchAt(0, 1200, bg, util);
+  switchAt(0, 1200, bg, util);   // down limited: 200 us after the rise (5 ms down limit)
+  EXPECT(ds.current == 2 && words[0] == 30);
+  switchAt(0, 1400, util, idle); // the idle demand asks 0, still under the down limit
+  EXPECT(ds.current == 2);
+  switchAt(0, 6500, idle, idle); // 5.5 ms after the rise: the fall lands
   EXPECT(!ds.current && words[0] == 10);
-  switchAt(0, 1400, util, bg);
-  switchAt(0, 1600, bg, idle);
-  switchAt(0, 1800, idle, util);
+  switchAt(0, 6700, idle, util);
   EXPECT(!core.burst && !core.interactiveFloor(nowUs, halfLife) && !ds.current);
-  switchAt(0, 2000, util, first);
-  switchAt(0, 2200, first, second);
+  switchAt(0, 6900, util, first);
+  switchAt(0, 7100, first, second);
   EXPECT(core.interactiveFloor(nowUs, halfLife) == kInteractiveFloorKhz && ds.current == 1);
-  switchAt(0, 2400, second, bg);
+  switchAt(0, 12100, second, bg); // 5 ms after the rise at 7100: the fall lands
   EXPECT(!core.interactiveFloor(nowUs, halfLife) && !ds.current);
-  switchAt(0, 2600, bg, idle);
-  switchAt(0, 4600, idle, first);
+  switchAt(0, 12300, bg, idle);
+  switchAt(0, 14300, idle, first);
   EXPECT(!core.burst && !core.interactiveFloor(nowUs, halfLife));
-  switchAt(0, 4800, first, idle);
+  switchAt(0, 14500, first, idle);
   for (unsigned i = 0; i < 12; ++i) {
-    const uint64_t t = 8000 + 3000 * i;
+    const uint64_t t = 20000 + 3000 * i;
     switchAt(i % 6, t, idle, bg);
     switchAt(i % 6, t + 150, bg, util);
     switchAt(i % 6, t + 300, util, idle);
@@ -64,9 +66,9 @@ void migration()
   EXPECT(heavy.fiEst == kUtilOne && ds.current == 3);
   switchAt(6, 100800, work, first);
   EXPECT(core.wall >= kUtilOne * 9 / 10 && core.fi >= kUtilOne * 9 / 10 && ds.current == 3);
-  switchAt(6, 102800, first, second);
+  switchAt(6, 105600, first, second);   // 5 ms after the fall's last write
   EXPECT(core.wall < kUtilOne / 2 && ds.current == 0 && words[1] == 10);
-  switchAt(6, 103000, second, idle);
+  switchAt(6, 105800, second, idle);
 }
 
 void saturation()
@@ -98,7 +100,7 @@ void storageRelease()
   nowUs += 1000;
   storageBoost(false);
   EXPECT(!gStorageFloor.level(0) && ds.current == 2 && gFcChanges == changes);
-  switchAt(0, nowUs + 1000, idle, idle);
+  switchAt(0, nowUs + 5000, idle, idle);   // the 5 ms down limit after storageBoost(true)'s write
   EXPECT(ds.current == 0 && gFcChanges == changes + 1);
 }
 
@@ -122,15 +124,15 @@ void accounting()
   quantum(7, 2000800, work);
   EXPECT(gQuantumUpdates == q && gCswUpdates == c);
   EXPECT(ds.current == 3 && ds.moves == moves + 1);
-  switchAt(7, 2003200, work, idle);
-  EXPECT(ds.current == 0 && ds.levelTime[3] == 2500 && ds.moves == moves + 2);
+  switchAt(7, 2005700, work, idle);   // 5 ms after the rise at 2000700: the down limit allows the fall
+  EXPECT(ds.current == 0 && ds.levelTime[3] == 5000 && ds.moves == moves + 2);
   EXPECT(gCswUpdates == c + 1);
-  nowUs = 2003100;  // a timestamp older than the most recent completed write
+  nowUs = 2005600;  // a timestamp older than the most recent completed write (2005700)
   ds.policy.floor = 2;
-  installed->csw(CONTEXT_SWITCH, 7, 2003300, 0, &idle, &work, nullptr, nullptr);
+  installed->csw(CONTEXT_SWITCH, 7, 2005800, 0, &idle, &work, nullptr, nullptr);
   EXPECT(ds.current == 0 && ds.moves == moves + 2);
   EXPECT(gCswUpdates == c + 1);
-  switchAt(7, 2003300, work, idle);
+  switchAt(7, 2006200, work, idle);   // 500 us after the fall: the up limit allows the rise
   EXPECT(ds.current == 2 && ds.moves == moves + 3);
 }
 }

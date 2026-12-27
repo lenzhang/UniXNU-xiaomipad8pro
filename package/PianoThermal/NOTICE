@@ -15,3 +15,10 @@ BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
 The stepped thermal plant replay is in tests/junction_host.cpp.
 Copyright (c) 2026, Leo Zhang. All rights reserved.
 BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
+
+Input boost fastchannel ramp and asymmetric schedutil rate limits adapt Snapdragon8Elite-Hackintosh
+(https://github.com/mccding/Snapdragon8Elite-Hackintosh) tree 7e83fa0, drivers/PianoThermal/Schedutil.h and
+SchedulerCallbacks.inc (commit cc1ef8e, 2026-12-21; repository LICENSE MIT, files BSD-2-Clause-Patent;
+Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors). The 500 us up / 5 ms down limits,
+per-domain input-boost floors and immediate boostInputNow are adapted to Piano's domain locks, policy ceilings
+and host callback fixtures.

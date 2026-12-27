@@ -869,7 +869,9 @@ static void testStream()
   const double csw = perSecond(w.switches, span), writes = perSecond(gFcChanges, span);
   std::printf("  stream at rest: %.0f context switches/s, %.0f FastChannel writes/s: %.2f sweeps/s, %.2f passes/s, %.2f waits/s\n", csw, writes,
               perSecond(w.sweeps, span), perSecond(w.passes, span), perSecond(w.wokenByTimer + unsigned(span / w.boardPeriod), span));
-  CHECK(csw > 9000 && csw < 13000 && writes > 1700 && writes < 3000);   // the daily tablet: about 10,000 and 2,000
+  // About 10,000 switches/s; the 500 us up / 5 ms down rate limits hold the writes near 460/s (the 45 us
+  // symmetric limit before them gave about 2,000/s, the daily tablet's figure).
+  CHECK(csw > 9000 && csw < 13000 && writes > 350 && writes < 700);
   CHECK(swept(Sweep::start) == 1 && !swept(Sweep::irq) && !swept(Sweep::trip) && !swept(Sweep::guard));
   CHECK(swept(Sweep::rest) >= span / (1125 * kMs) - 1 && swept(Sweep::rest) <= span / kSec);
   CHECK(gLoadKicks == 0);
