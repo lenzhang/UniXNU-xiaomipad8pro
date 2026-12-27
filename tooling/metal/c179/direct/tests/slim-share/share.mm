@@ -426,7 +426,7 @@ void exitCase()
 
 // ---- reuse: storage made, opened and dropped over and over holds nothing back and never shows older bytes
 
-// Direct's currentAllocatedSize is always 0; the surfaces it holds imported are counted instead.
+// Direct's currentAllocatedSize leaves imported surfaces out; the surfaces it holds imported are counted instead.
 NSUInteger held()
 {
     return direct ? ((NSUInteger (*)(id, SEL))objc_msgSend)(device, sel_registerName("directIOSurfaceImportCacheCount")) : 0;
