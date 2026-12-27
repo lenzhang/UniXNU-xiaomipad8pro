@@ -134,7 +134,7 @@
      gBS->RaiseTPL (Tpl);
    }
  
-   Print (L"fastboot: boot returned %r\n", Status);
+   DEBUG ((DEBUG_INFO, "fastboot: boot returned %r\n", Status));
    mBooting = FALSE;
    if (mPollEnabled) {
 @@ -853,12 +858,16 @@

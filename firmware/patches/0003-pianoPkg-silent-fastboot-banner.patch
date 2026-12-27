@@ -1,6 +1,15 @@
 diff --git a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
 --- a/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
 +++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/PianoFastboot.c
+@@ -518,7 +518,7 @@ BootDownloaded (
+     gBS->RaiseTPL (Tpl);
+   }
+
+-  Print (L"fastboot: boot returned %r\n", Status);
++  DEBUG ((DEBUG_INFO, "fastboot: boot returned %r\n", Status));
+   gBS->SetTimer (mPollEvent, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FB_POLL_MS));
+   mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
+ }
 @@ -746,10 +746,10 @@ PianoFastbootStart (
    }
  

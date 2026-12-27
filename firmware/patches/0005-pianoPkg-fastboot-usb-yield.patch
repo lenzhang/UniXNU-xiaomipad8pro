@@ -168,7 +168,7 @@ index 90e49669..41baf033 100644
 @@ -519,8 +666,16 @@ BootDownloaded (
    }
 
-   Print (L"fastboot: boot returned %r\n", Status);
+   DEBUG ((DEBUG_INFO, "fastboot: boot returned %r\n", Status));
 -  gBS->SetTimer (mPollEvent, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (FB_POLL_MS));
 -  mUsb->Send (FB_EP_RX, FB_RX_SIZE, mRx);
 +  mBooting = FALSE;
