@@ -394,5 +394,35 @@ class LateReadyTests(RunFixture):
         self.assertEqual(self.boot(1e9, console_until=1e9, returns_to_abl=400), ("FROZE", 400))
 
 
+class RestorationTests(RunFixture):
+    def test_only_the_boot_this_run_started_is_adopted(self):
+        previous, current = BootIdentity(SESSIONS[1], 101), BootIdentity(SESSIONS[2], 102)
+        folder, reads = self.root, []
+
+        def installed(value):
+            def read(log):
+                reads.append(value)
+                return value
+            return read
+
+        def late(number=1, attempt=folder, outcome="TIMEOUT", before=None, now=current, live=NEW):
+            self.tablet.read_ssh_esp_sha = installed(live)
+            return self.tablet.late_boot(number, attempt, outcome, before, now, NEW, self.root / "log")
+
+        self.assertTrue(late())
+        self.assertTrue(late(outcome=""))                              # interrupted while it waited
+        self.assertTrue(late(number=2, before=previous))
+        self.assertFalse(late(live=OLD))                               # another image is installed
+        self.assertFalse(late(live=None))                              # unreadable: maintenance reads it
+        self.assertEqual(len(reads), 5)
+        self.assertFalse(late(attempt=None))                           # no boot was started
+        self.assertFalse(late(now=None))
+        self.assertFalse(late(number=2))                               # the session before it is not known
+        self.assertFalse(late(number=2, before=current))               # it has not rebooted
+        for outcome in ("FROZE", "FAIL gui-dead (x)", "FAIL boot (x)", "FAIL fastboot (x)"):
+            self.assertFalse(late(outcome=outcome))
+        self.assertEqual(len(reads), 5)
+
+
 if __name__ == "__main__":
     unittest.main()

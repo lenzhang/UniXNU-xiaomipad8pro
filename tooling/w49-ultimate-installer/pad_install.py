@@ -1961,6 +1961,14 @@ printf '\nBOOT_LOGO_END\n'
             require(identity is not None, "Missing or ambiguous stopped boot identity")
         return number, identity, previous, outcome
 
+    def late_boot(self, number, folder, outcome, previous, current, sha, log):
+        """True when CURRENT is the boot this run started and stopped waiting for: attempt FOLDER ended without an identity,
+        the session is not the one before it, and the live ESP is the written image. The ESP is written from maintenance and
+        every later attempt starts with a reboot, so no older session can answer with that ESP. Such a boot is qualified as it
+        runs; anything else goes through recover_boot_transition."""
+        return (folder is not None and outcome in ("", "TIMEOUT") and current is not None and current != previous
+                and (number == 1 or previous is not None) and self.read_ssh_esp_sha(log) == sha)
+
     def recover_boot_transition(self, esp, plan, mismatch):
         # There is no pinned macOS identity across an interrupted reboot. Read
         # back the candidate from the selected unit before touching userland.
@@ -2041,6 +2049,9 @@ printf '\nBOOT_LOGO_END\n'
         current = self.boot_identity(log)
         if identity and current and current != identity:
             raise Stop("The selected unit is no longer in the stopped boot session")
+        if identity is None and self.late_boot(number, attempts.get(number), outcome, previous, current, plan["sha"], log):
+            identity = current
+            self.log(f"Boot {number} answered after the installer stopped waiting. Its ESP is the verified install.")
         self.log(f"Resuming {original} at boot {number}. Checks: {log}")
         self.run = original
         self.resume_number = number
