@@ -11,6 +11,7 @@ Validate the operation, operands and layout by name. Extra compiler annotations 
 """
 from __future__ import annotations
 
+import math
 import plistlib
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,57 @@ def half_bits(v: Any) -> float:
     return float(np.array([v], dtype="<i2").view("<f2")[0])
 
 
+def _integer(v: Any) -> int:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or int(v) != v:
+        raise Unsupported(f"integer geometry {v!r}")
+    return int(v)
+
+
+def _shape(*dims: int) -> tuple[int, ...]:
+    if min(dims) < 1 or max(dims) > 1 << 14 or math.prod(dims) > _MAX_ELEMS:
+        raise Unsupported(f"tensor size {dims}")
+    return dims
+
+
+def _window(p, h, w):
+    def pair(key):
+        values = p.get(key, [1, 1])
+        if not isinstance(values, list) or len(values) != 2:
+            raise Unsupported(f"{key} geometry")
+        return tuple(map(_integer, values))
+
+    kh, kw = _integer(p["KernelHeight"]), _integer(p["KernelWidth"])
+    sy, sx = pair("Step")
+    dy, dx = pair("Dilation")
+    pt, pb, pl, pr = (_integer(p.get(k, 0)) for k in ("PadTop", "PadBot", "PadLeft", "PadRight"))
+    eh, ew = (kh - 1) * dy + 1, (kw - 1) * dx + 1
+    if min(kh, kw, sy, sx, dy, dx) < 1 or min(pt, pb, pl, pr) < 0 or h + pt + pb < eh or w + pl + pr < ew \
+            or max(sy, sx, dy, dx, h + pt + pb, w + pl + pr) >= 1 << 31 or _integer(p.get("KernelDepth", 1)) != 1:
+        raise Unsupported("window geometry")
+    oh, ow = (h + pt + pb - eh) // sy + 1, (w + pl + pr - ew) // sx + 1
+    return kh, kw, sy, sx, dy, dx, pt, pb, pl, pr, oh, ow
+
+
+def _tap(x, y, col, sy, sx, oh, ow, fill=0.0):
+    """Gather a strided window tap without allocating the padded canvas."""
+    c, h, w = x.shape
+    top, left = max(0, -(y // sy)), max(0, -(col // sx))
+    bottom, right = min(oh, (h - 1 - y) // sy + 1), min(ow, (w - 1 - col) // sx + 1)
+    if top >= bottom or left >= right:
+        return np.full((c, oh, ow), fill, np.float32), (slice(0), slice(0))
+    region = slice(top, bottom), slice(left, right)
+    data = x[:, y + top*sy:y + bottom*sy:sy, col + left*sx:col + right*sx:sx]
+    if data.shape == (c, oh, ow):
+        return data, region
+    buf = np.full((c, oh, ow), fill, np.float32)
+    buf[:, region[0], region[1]] = data
+    return buf, region
+
+
+def _public(x):
+    return x[0, :, 0] if x.shape[0] == x.shape[2] == 1 else x
+
+
 class Graph:
     def __init__(self, directory: str | Path, plist_name: str = "net.plist"):
         self.dir = Path(directory)
@@ -57,14 +109,15 @@ class Graph:
                 raise Unsupported(f"unit {n!r} has no description")
 
     # ---- description -------------------------------------------------------------------------
-    def input_shape(self, name: str) -> tuple[int, int, int]:
+    def input_shape(self, name: str) -> tuple[int, ...]:
         d = self.net[name]
-        kind, il, c = d.get("InputType", "Float16"), int(d.get("InputInterleave", 1)), int(d["InputChannels"])
-        # Float16 planes, or 8-bit pixels with the channels side by side (a pixel buffer). The tensor is [C, H, W]
-        # either way; the difference is only how a surface holds it (input_layout).
-        if d.get("BatchSize", 1) != 1 or not ((kind == "Float16" and il == 1) or (kind == "UInt8" and il in (1, c))):
-            raise Unsupported(f"input {name}: batch/interleave/type {d.get('BatchSize')}/{il}/{kind}")
-        return c, int(d["InputHeight"]), int(d["InputWidth"])
+        kind = d.get("InputType", "Float16")
+        il, c = _integer(d.get("InputInterleave", 1)), _integer(d["InputChannels"])
+        if not ((kind == "Float16" and il == 1) or (kind == "UInt8" and il in (1, c))):
+            raise Unsupported(f"input {name}: interleave/type {il}/{kind}")
+        b, depth = _integer(d.get("BatchSize", 1)), _integer(d.get("InputDepth", 1))
+        shape = _shape(b, c, depth, _integer(d["InputHeight"]), _integer(d["InputWidth"]))
+        return (c, *shape[-2:]) if b == depth == 1 else shape
 
     def input_layout(self, name: str) -> tuple[str, int]:
         """(element type, channels stored side by side) of an input's surface."""
@@ -106,7 +159,7 @@ class Graph:
         buf = self._weights[index]
         dt = _DTYPES[kind]
         end = offset + count * dt.itemsize
-        if offset < 0 or count < 0 or end > buf.size:
+        if offset < 0 or not 0 < count <= _MAX_ELEMS or end > buf.size:
             raise Unsupported(f"weights [{offset}, {end}) outside file of {buf.size} bytes")
         return np.frombuffer(buf, dtype=dt, count=count, offset=offset).astype(np.float32)
 
@@ -181,8 +234,7 @@ class Graph:
                 if any(int(p.get(k, 0)) for k in keys) and modes.get(axis, "Background") != "Background":
                     raise Unsupported(f"Padding mode {modes.get(axis)} on {axis}")
         elif t == "Reshape":
-            if not {"ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"}.issubset(p) \
-                    or int(p["ReshapedBatch"]) != 1 or int(p["ReshapedDepth"]) != 1:
+            if not {"ReshapedBatch", "ReshapedChannel", "ReshapedDepth", "ReshapedHeight", "ReshapedWidth"}.issubset(p):
                 raise Unsupported(f"Reshape params {p}")
         elif t == "Transpose":
             dims = p.get("TransposeDimensions")
@@ -200,25 +252,20 @@ class Graph:
     def _conv(self, u: dict[str, Any], x: np.ndarray) -> np.ndarray:
         p = u["Params"]
         cin, h, w = x.shape
-        cout = int(u["OutputChannels"])
-        kh, kw = int(p["KernelHeight"]), int(p["KernelWidth"])
-        sy, sx = (int(v) for v in p.get("Step", [1, 1]))   # order checked against the reference (square so far)
-        pt, pb = int(p.get("PadTop", 0)), int(p.get("PadBot", 0))
-        pl, pr = int(p.get("PadLeft", 0)), int(p.get("PadRight", 0))
-        groups = int(u.get("NumGroups", 1))
-        if cin % groups or cout % groups:
+        cout, groups = _integer(u["OutputChannels"]), _integer(u.get("NumGroups", 1))
+        kh, kw, sy, sx, dy, dx, pt, pb, pl, pr, oh, ow = _window(p, h, w)
+        _shape(cout, oh, ow)
+        if groups < 1 or cin % groups or cout % groups:
             raise Unsupported(f"groups {groups} for {cin}->{cout}")
         cg = cin // groups
         k = self._blob(int(p["KernelIndex"]), int(p["KernelOffset"]), cout * cg * kh * kw, p["KernelType"])
         k = k.reshape(cout, cg, kh, kw)
-        xp = np.pad(x, ((0, 0), (pt, pb), (pl, pr))) if (pt or pb or pl or pr) else x
-        oh = (h + pt + pb - kh) // sy + 1
-        ow = (w + pl + pr - kw) // sx + 1
         y = np.zeros((cout, oh * ow), dtype=np.float32)
         og = cout // groups
         for i in range(kh):
             for j in range(kw):
-                tap = xp[:, i:i + (oh - 1) * sy + 1:sy, j:j + (ow - 1) * sx + 1:sx].reshape(cin, oh * ow)
+                values, _ = _tap(x, i*dy - pt, j*dx - pl, sy, sx, oh, ow)
+                tap = values.reshape(cin, oh * ow)
                 if groups == 1:
                     y += k[:, :, i, j] @ tap
                 elif cg == 1 and og == 1:
@@ -260,7 +307,8 @@ class Graph:
         if kind not in ("Float16", "Float32") or min(c, h, w) < 1 or c * h * w > _MAX_ELEMS:
             raise Unsupported(f"constant {name!r} type/shape")
         item = _DTYPES[kind].itemsize
-        row, plane = int(d.get("ConstantRowStride", w * item)), int(d.get("ConstantPlaneStride", h * w * item))
+        row = _integer(d.get("ConstantRowStride", w * item))
+        plane = _integer(d.get("ConstantPlaneStride", h * row))
         if row < w * item or plane < h * row:
             raise Unsupported(f"constant {name!r} strides")
         base, index = int(d["ConstantByteOffset"]), int(d["ConstantIndex"])
@@ -275,26 +323,22 @@ class Graph:
     @staticmethod
     def _pool(p: dict[str, Any], x: np.ndarray) -> np.ndarray:
         c, h, w = x.shape
-        kh, kw = int(p["KernelHeight"]), int(p["KernelWidth"])
-        sy, sx = (int(v) for v in p.get("Step", [1, 1]))
-        pt, pb, pl, pr = (int(p.get(k, 0)) for k in ("PadTop", "PadBot", "PadLeft", "PadRight"))
-        if min(kh, kw, sy, sx) < 1 or min(pt, pb, pl, pr) < 0 or h + pt + pb < kh or w + pl + pr < kw:
-            raise Unsupported(f"Pooling geometry {p}")
-        oh, ow = (h + pt + pb - kh) // sy + 1, (w + pl + pr - kw) // sx + 1
+        kh, kw, sy, sx, dy, dx, pt, pb, pl, pr, oh, ow = _window(p, h, w)
+        _shape(c, oh, ow)
+        if (kh > 1 and dy != 1) or (kw > 1 and dx != 1):
+            raise Unsupported("dilated pooling")
         is_max = p["Type"] == "Max"
         fill = -np.inf if is_max else 0.0
-        xp = np.pad(x, ((0, 0), (pt, pb), (pl, pr)), constant_values=fill)
-        ones = np.pad(np.ones((1, h, w), dtype=np.float32), ((0, 0), (pt, pb), (pl, pr)))
         acc = np.full((c, oh, ow), fill, dtype=np.float64)
         cnt = np.zeros((1, oh, ow), dtype=np.float64)
         for i in range(kh):
             for j in range(kw):
-                tap = xp[:, i:i + (oh - 1) * sy + 1:sy, j:j + (ow - 1) * sx + 1:sx]
+                tap, region = _tap(x, i - pt, j - pl, sy, sx, oh, ow, fill)
                 acc = np.maximum(acc, tap) if is_max else acc + tap
-                cnt += ones[:, i:i + (oh - 1) * sy + 1:sy, j:j + (ow - 1) * sx + 1:sx]
+                cnt[0][region] += 1
         if is_max:
             return acc.astype(np.float32)
-        div = cnt if p.get("AverageCountExcludePadding", False) else float(kh * kw)
+        div = np.maximum(cnt, 1) if p.get("AverageCountExcludePadding", False) else float(kh * kw)
         return (acc / div).astype(np.float32)
 
     @staticmethod
@@ -334,13 +378,41 @@ class Graph:
         return perm
 
     def _unit(self, u: dict[str, Any], env: dict[str, np.ndarray]) -> np.ndarray:
-        t = u["Type"]
-        bottom = u["Bottom"]
-        names = bottom if isinstance(bottom, list) else [bottom]
-        for b in names:
-            if b not in env:
-                raise Unsupported(f"unknown input {b!r}")
+        names = u["Bottom"] if isinstance(u["Bottom"], list) else [u["Bottom"]]
+        if not names or any(b not in env for b in names):
+            raise Unsupported("unknown input")
         ins = [env[b] for b in names]
+        p = u.get("Params") or {}
+        if u["Type"] == "Reshape":
+            shape = _shape(*(_integer(p["Reshaped" + k]) for k in ("Batch", "Channel", "Depth", "Height", "Width")))
+            if len(ins) != 1 or math.prod(shape) != ins[0].size:
+                raise Unsupported(f"Reshape {ins[0].shape} to {shape}")
+            return ins[0].reshape(shape)
+        if u["Type"] in ("Conv", "Pooling"):
+            b, c, d, h, w = ins[0].shape
+            oh, ow = _window(p, h, w)[-2:]
+            _shape(b, _integer(u["OutputChannels"]) if u["Type"] == "Conv" else c, d, oh, ow)
+        if u["Type"] == "ScaledElementWise" and len(ins) == 2:
+            try:
+                shape = _shape(*np.broadcast_shapes(*(x.shape for x in ins)))
+            except ValueError as e:
+                raise Unsupported("elementwise shapes") from e
+            ins = [np.broadcast_to(x, shape) for x in ins]
+        batch, _, depth, _, _ = ins[0].shape
+        if any(x.shape[0] != batch or x.shape[2] != depth for x in ins):
+            raise Unsupported("batch/depth mismatch")
+        out = None
+        for b in range(batch):
+            for d in range(depth):
+                plane = self._image(u, [x[b, :, d] for x in ins])
+                if out is None:
+                    c, h, w = plane.shape
+                    out = np.empty(_shape(batch, c, depth, h, w), dtype=np.float32)
+                out[b, :, d] = plane
+        return out
+
+    def _image(self, u: dict[str, Any], ins: list[np.ndarray]) -> np.ndarray:
+        t = u["Type"]
         p = u.get("Params") or {}
         if t == "Concat":
             axis = _AXES[p["Dimension"]]
@@ -414,26 +486,23 @@ class Graph:
             if (x.shape[0] + sum(pads[0])) * (x.shape[1] + sum(pads[1])) * (x.shape[2] + sum(pads[2])) > _MAX_ELEMS:
                 raise Unsupported("Padding result size")
             return np.pad(x, pads, constant_values=np.float32(p.get("BackgroundValue", 0)))
-        if t == "Reshape":
-            shape = (int(p["ReshapedChannel"]), int(p["ReshapedHeight"]), int(p["ReshapedWidth"]))
-            if min(shape) < 1 or shape[0] * shape[1] * shape[2] != x.size:
-                raise Unsupported(f"Reshape {x.shape} to {shape}")
-            return x.reshape(shape)
         if t == "Transpose":
             return np.transpose(x, self._permutation(p))
         raise Unsupported(f"unit kind {t}")
 
     def run(self, feeds: dict[str, np.ndarray], fp16: bool = True, keep: bool = False) -> dict[str, np.ndarray]:
-        """feeds: input name -> float array [C, H, W]. Returns output name -> float32 [C, H, W]
-        (every unit's tensor when keep is set)."""
+        """Packed [B,C,D,H,W], with [C,H,W] for singleton batch and depth.
+        Return the outputs, or every named tensor with keep=True."""
         env: dict[str, np.ndarray] = {}
         for n in self.inputs:
             x = np.asarray(feeds[n], dtype=np.float32)
             if x.shape != self.input_shape(n):
                 raise ValueError(f"input {n}: shape {x.shape}, expected {self.input_shape(n)}")
+            if x.ndim == 3:
+                x = x[None, :, None]
             env[n] = x.astype(np.float16).astype(np.float32) if fp16 else x
         for n in self.constants:
-            env[n] = self._constant(n)
+            env[n] = self._constant(n)[None, :, None]
         last: dict[str, int] = {}
         for i, n in enumerate(self.units):
             b = self.net[n]["Bottom"]
@@ -444,7 +513,7 @@ class Graph:
             u = self.net[n]
             self._check_unit(n, u)
             y = np.ascontiguousarray(self._unit(u, env), dtype=np.float32)
-            if y.ndim != 3 or y.size > _MAX_ELEMS:
+            if y.ndim != 5 or y.size > _MAX_ELEMS:
                 raise Unsupported(f"{n}: result shape {y.shape}")
             if fp16:
                 with np.errstate(over="ignore"):
@@ -456,5 +525,5 @@ class Graph:
                     if last.get(s) == i and s not in outs and s not in self.constants:
                         env.pop(s, None)
         if keep:
-            return env
-        return {o: env[self.net[o]["Bottom"]] for o in self.outputs}
+            return {n: _public(x) for n, x in env.items()}
+        return {o: _public(env[self.net[o]["Bottom"]]) for o in self.outputs}

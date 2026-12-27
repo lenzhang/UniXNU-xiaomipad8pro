@@ -83,6 +83,41 @@ class GraphTests(unittest.TestCase):
             p.update(PadTop=pad, PadBot=pad, PadLeft=pad, PadRight=pad, PaddingMode="Zero")
         return p
 
+    def test_batch_depth_dilation(self):
+        b = Builder(2, 6, 37)
+        b.net["x"].update(BatchSize=2, InputDepth=3)
+        k = self.f16(3, 2, 2, 17)
+        p = self.conv_params(b, k)
+        p.update(Dilation=[2, 2], DebugName="spatial")
+        b.add("y", unit("Conv", "x", p, OutputChannels=3, SourceLine=7))
+        b.add("s", unit("Reshape", "y", {"ReshapedBatch": 3, "ReshapedDepth": 2, "ReshapedChannel": 3,
+                                         "ReshapedHeight": 5, "ReshapedWidth": 4, "Comment": "flat order"}))
+        b.out("s")
+        graph = b.graph(self.tmp.name)
+        self.assertEqual(graph.input_shape("x"), (2, 2, 3, 6, 37))
+        x = self.f16(*graph.input_shape("x"))
+        result = graph.run({"x": x}, fp16=False, keep=True)
+        taps = np.lib.stride_tricks.sliding_window_view(x, (3, 33), axis=(3, 4))
+        y = np.einsum("bcdhwrs,ocrs->bodhw", taps[..., ::2, ::2], k, dtype=np.float64)
+        np.testing.assert_allclose(result["y"], y, atol=2e-5, rtol=1e-5)
+        np.testing.assert_array_equal(result["s"], result["y"].reshape(3, 3, 2, 5, 4))
+        self.assertEqual(graph.net["y"]["Params"]["DebugName"], "spatial")
+        self.assertEqual(graph.net["y"]["SourceLine"], 7)
+        self.assertEqual(graph.net["s"]["Params"]["Comment"], "flat order")
+
+    def test_window_and_volume_overflow(self):
+        b = Builder(1, 2, 3)
+        p = self.conv_params(b, np.ones((1, 1, 1, 2)))
+        b.add("y", unit("Conv", "x", p, OutputChannels=1))
+        b.out("y")
+        for attrs in ({"Dilation": [1, 0]}, {"KernelDepth": 3}, {"PadLeft": 1 << 32}, {"Step": [1, "2"]}):
+            b.net["y"]["Params"] = dict(p, **attrs)
+            with self.assertRaises(Unsupported):
+                b.graph(self.tmp.name).run({"x": np.ones((1, 2, 3))})
+        b.net["x"].update(BatchSize=16384, InputDepth=16384)
+        with self.assertRaises(Unsupported):
+            b.graph(self.tmp.name).input_shape("x")
+
     def test_conv_stride_pad_bias(self):
         x, k, bias = self.f16(3, 10, 12), self.f16(5, 3, 3, 3), self.f16(5)
         b = Builder(3, 10, 12)
