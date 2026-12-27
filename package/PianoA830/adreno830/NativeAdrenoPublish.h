@@ -563,7 +563,7 @@ IOReturn native_adreno_fence_event_wait(uint32_t seq,uint64_t timeout_ns,pianodi
 IOReturn native_adreno_display_fence_watch(uint32_t seq,uint64_t timeout_ns,pianodisplay::FenceWake *wake=nullptr);
 /* Per-surface GPU fence (NativeAdrenoSurfaceFence.h, NativeAdrenoPublish.cpp; the board's callPlatformFunction
  * "native-adreno-surface-fences-v2": param1 = uint64_t *firstPa, param2 = NativeAdrenoSurfaceFenceReply *). */
-extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *completed);
+extern "C" bool native_adreno_fence_sequence(uint64_t *issued,uint64_t *completed,const uint64_t *own=nullptr);
 extern "C" IOReturn native_adreno_surface_fences(uint64_t firstPa,NativeAdrenoSurfaceFenceReply *reply);
 /* The promise behind the plugin's seed rule (AdrenoMetal SurfaceMaintenance.h, METAL2VULKAN_SURFACE_CLEAN=seed), a property of the accelerator and
  * the published service, value 1: NativeAdrenoVm's map path cleans a non-coherent import through its physical pages, invalidating

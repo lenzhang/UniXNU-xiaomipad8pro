@@ -75,20 +75,22 @@ struct NativeGopDisplay {
     IOService *fGpu = nullptr;
     std::vector<uint64_t> waits;
     std::vector<uint64_t> starts;
+    std::vector<bool> owns;                 // the wait was for that one job
     uint64_t retireByGuard = 0, nextWriter = 0;
     IOReturn nextStatus = kIOReturnSuccess;
     bool evict = false;
     uint64_t nextOpaque = 0;
     uint64_t ticketNowUs() const { return 1 + clockNs / 1000; }
     uint32_t querySurfaceFence(const IOSurface *, NativeAdrenoSurfaceFenceReply &);
-    uint64_t pickSurfaceFence(const Job &);
+    uint64_t pickSurfaceFence(const Job &, bool &own);
     bool checkSurfaceFence(const Job &, uint32_t, uint64_t, uint64_t &);
     gopfence::Acquire waitJobFence(const Job &, bool, uint64_t started = mach_absolute_time());
-    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact)
+    bool waitGpuFence(uint64_t fence, bool *answered, uint64_t acquireStarted, bool exact, bool own)
     {
         if ((fence > UINT32_MAX && !exact)) std::abort();
         waits.push_back(fence);
         starts.push_back(acquireStarted);
+        owns.push_back(own);
         *answered = fGpu != nullptr;
         if (!*answered) return false;
         auto &reply = fGpu->reply;
@@ -186,6 +188,7 @@ int main()
     d.retireByGuard = 901;
     CHECK(canLatch(d.waitJobFence(job, true)));
     CHECK(d.waits == std::vector<uint64_t>{901} && gpu.reply.retired == 901 && gpu.reply.global == 1000);
+    CHECK(d.owns == std::vector<bool>{true});   // and not for an older job of another program
     CHECK(gpu.calls == 2 && gpu.lastName == &symbol && !gpu.lastWait && gpu.lastPa == 0x40001000 && surface.memory.lastOffset == 0x4000);
     CHECK(state.acquireSource == S::surface && state.acquireWaitNs[unsigned(S::surface)] == 1000 && !state.acquireFallbacks);
     CHECK(state.surfFenceCheck.advanced == 1 && state.surfFencePick.hits == 1 && state.surfFencePick.saved == 99);
@@ -194,6 +197,13 @@ int main()
     d.retireByGuard = 900;
     CHECK(!canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{901});
     CHECK(gpu.calls == 1 && gpu.reply.retired == 900 && state.acquiredFence == 1000);
+
+    // A job that may have written anywhere came after the writer: everything up to it, on whatever ring.
+    reset();
+    gpu.reply.target = 950;
+    gpu.reply.unmanifested = 1;
+    d.retireByGuard = 950;
+    CHECK(canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{950} && d.owns == std::vector<bool>{false});
 
     // An ordinary miss, off, unavailable and no-page each keep and count the global wait.
     for (unsigned test = 0; test < 4; ++test) {
@@ -205,6 +215,7 @@ int main()
         d.retireByGuard = 1000;
         CHECK(canLatch(d.waitJobFence(job, true)) && d.waits == std::vector<uint64_t>{1000});
         CHECK(state.acquireSource == S::global && state.acquireWaitNs[unsigned(S::global)] == 1000 && state.acquireFallbacks == 1);
+        CHECK(d.owns == std::vector<bool>{false});
         CHECK(state.surfFencePick.misses == unsigned(test == 0) && state.surfFencePick.kept == unsigned(test != 0));
         surface.memory.pa = 0x40001000;
     }
@@ -314,6 +325,6 @@ int main()
     CHECK(state.surfFencePick.kept == 1 && state.acquireFallbacks == 1 && state.acquireSource == S::global);
     CHECK(surface.memory.lookups == lookups && surface.memory.completes == completes);
 
-    std::puts("GOP production surface acquire: 18 scenarios passed");
+    std::puts("GOP production surface acquire: 19 scenarios passed");
     return 0;
 }

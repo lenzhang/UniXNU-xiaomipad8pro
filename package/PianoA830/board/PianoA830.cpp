@@ -2999,7 +2999,7 @@ IOReturn PianoA830::callPlatformFunction(const OSSymbol *functionName, bool wait
     return kIOReturnSuccess;
   }
   if (functionName && functionName->isEqualTo("native-adreno-fence-sequence"))
-    return native_adreno_fence_sequence(static_cast<uint64_t *>(param1), static_cast<uint64_t *>(param2))
+    return native_adreno_fence_sequence(static_cast<uint64_t *>(param1), static_cast<uint64_t *>(param2), static_cast<const uint64_t *>(param3))
         ? kIOReturnSuccess : kIOReturnNotReady;
   if (functionName && functionName->isEqualTo("native-adreno-fences")) {
     if (!param1 || !param2) return kIOReturnBadArgument;
