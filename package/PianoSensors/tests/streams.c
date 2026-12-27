@@ -600,6 +600,41 @@ static void test_inert(void)
 }
 
 // ---------------------------------------------------------------- light
+static void test_light_metadata(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    fresh(&cfg);
+    bring_up(0);
+    conditions(1, 0, 1, 1, 0);
+    run(100);
+    CHECK(out.light_valid && out.lux == 300);
+    // Existing ambient_light has no CCT contract. Vary optional fields
+    // without manufacturing a colour event or rejecting the lux sample.
+    const unsigned before = publishes, samples = eng.light.samples;
+    for (unsigned i = 0; i < 6; ++i) {
+        const HubEvent sample = sensor_event((float[]){300, i % 2 ? 6500 : 3000, 77}, 3, 3, i % 2);
+        report(SS_LIGHT, &kLight, &sample, 1);
+    }
+    CHECK(publishes == before && eng.light.samples == samples + 6 && out.target == 370);
+    const HubEvent bad = sensor_event((float[]){NAN, 6500}, 2, 3, 1);
+    report(SS_LIGHT, &kLight, &bad, 1);
+    CHECK(!eng.light.sample_valid && publishes == before && out.lux == 300);
+    const HubEvent lux = sensor_event((float[]){305, NAN, 123}, 3, 3, 1);
+    run(300);
+    report(SS_LIGHT, &kLight, &lux, 1);
+    CHECK(out.light_valid && out.lux == 305 && out.changed == SS_OUT_LUX);
+    const uint32_t session = out.light_session;
+    conditions(1, 0, 0, 1, 0);
+    run(200);
+    report(SS_LIGHT, &kLight, &lux, 1);
+    CHECK(!out.light_valid);
+    conditions(1, 0, 1, 1, 0);
+    run(100);
+    CHECK(out.light_valid && out.light_session != session && out.lux == 300 && out.target == 370);
+    puts("PASS ambient_light ignores optional metadata, retains lux and renews after wake");
+}
+
 static void test_light(void)
 {
     SsConfig cfg;
@@ -1729,6 +1764,7 @@ int main(int argc, char **argv)
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     test_bytes();
     test_inert();
+    test_light_metadata();
     test_light();
     test_light_cycles();
     test_accel_gate_contract();
