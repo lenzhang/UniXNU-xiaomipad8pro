@@ -117,6 +117,7 @@ enum : uint16_t {
     A830S5StepOob=0x20,A830S5StepGx=0x21,
     A830S5StepCounters=0x22,   /* GMU-side counters and AO clock gating (A830GmuStepCounters) */
     A830S5StepIrqs=0x23,       /* 336/337 attach (record only) */
+    A830S5StepGxSupply=0x25,   /* S1's APPS gfx/gmxc votes taken back once the GMU votes its own */
     A830S5StepBind=0x24,       /* binding the GMU, its firmware memory and the HFI (once per boot) */
 };
 /* S6/S7: the module's own step numbers (A830CpStep*, A830ZapStep*: 4.8 and 4.11 steps written so the two hex digits read as

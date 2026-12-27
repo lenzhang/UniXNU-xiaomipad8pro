@@ -112,6 +112,11 @@ struct A830PowerOps {
     IOReturn (*prepareCxCollapse)(void *context)=nullptr;            /* recovery: hold CM3 reset and ensure GX is off */
     IOReturn (*drainGpuIrq)(void *context)=nullptr;                  /* after masking GPU interrupts, before reset */
     IOReturn (*readIfpcEntries)(void *context,uint64_t *entries)=nullptr;  /* CX counter, no wake */
+    /* The CX GDSC's other supplies from APPS (Sm8750RpmhHostGx: gfx.lvl and gmxc.lvl at their enable levels), as Linux's
+     * power-domain hierarchy votes them around the GDSC (sm8750.dtsi gxclkctl: GFX, GMXC, GPU_CC_CX_GDSC): on before every
+     * cxPowerOn, completed before it clears SW_COLLAPSE; off once gmuStart succeeded (the GMU's RSC then votes both itself)
+     * and after every cxPowerOff (nothing is sent when already off). May be null (no such supplies). */
+    IOReturn (*gxSupply)(void *context,bool on)=nullptr;
 };
 
 struct A830IfpcResidency {

@@ -80,6 +80,7 @@ enum {
     Sm8750RpmhLockOwnerCpu = 0x43505500,    /* 'CPU' */
 
     /* votes, ARCHITECTURE 4.3.2-4.3.3 */
+    Sm8750RpmhRetention = 0x10,             /* RPMH_REGULATOR_LEVEL_RETENTION: never an enable level (Linux rpmhpd.c) */
     Sm8750RpmhLowSvs = 0x40,                /* RPMH_REGULATOR_LEVEL_LOW_SVS: cx/mx with pagani-gpu-rails=0 */
     Sm8750RpmhCn0On = 0x60000001,           /* host CN0 (x 0, y enable_mask); GMU CNOC table level 1 */
     Sm8750RpmhCn0Off = 0x40000000,          /* GMU CNOC table level 0 only: never a host vote */
@@ -233,6 +234,10 @@ int Sm8750RpmhResourcesParse(const Sm8750CmdDb *db, Sm8750RpmhResources *out);
 /* First hlvl whose vlvl >= `vlvl` (LOW_SVS 0x40 for pagani-gpu-rails=0; 1 gives the lowest
  * nonzero level); Range when every level is lower. */
 int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl);
+/* The lowest level an ARC is enabled at: the first hlvl whose vlvl is neither 0 nor RETENTION (16). Linux rpmhpd.c
+ * rpmhpd_update_level_mapping's enable_corner, the level a power domain gets when it is powered on without a performance
+ * state; Range when the table has none. */
+int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl);
 /* hlvl of the highest vlvl (pagani-gpu-rails=1, the default). */
 int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl);
 
@@ -356,6 +361,9 @@ typedef struct Sm8750RpmhHost {
     uint32_t mx_hlvl, cx_hlvl;              /* delivered levels while Sm8750RpmhHeldRails */
     uint32_t cx_want_hlvl, cx_floor_hlvl;   /* GPU request and the CDSP PAS proxy floor */
     uint32_t rails_retry;                  /* a failed write invalidates the no-change shortcut */
+    /* Sm8750RpmhHostGx's votes, apart from `held`. gx_on: 0 off, 1 on, Sm8750RpmhGxUnknown after somebody else voted the two rails
+     * (the GMU's force-off) or failed to: the next HostGx is sent whichever way it goes. gmxc 0 when cmd-db has none. */
+    uint32_t gx_on, gfx_hlvl, gmxc_hlvl;
     uint32_t ddr_kbps;                      /* delivered host peak (0 = keepalive minimum) */
     uint32_t ddr_base_kbps;                 /* delivered host base before the display contribution */
     Sm8750RpmhBandwidth display_ddr;       /* display carried by the last delivered word, or staged for the first vote */
@@ -374,6 +382,14 @@ void Sm8750RpmhHostInit(Sm8750RpmhHost *host, const Sm8750RpmhIo *drv2, const Sm
 int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest);
 /* S2, after GPU_INIT_REGS: CN0 0x60000001, once. */
 int Sm8750RpmhHostCn0(Sm8750RpmhHost *host);
+/* The GPU CX GDSC's other supplies, gfx.lvl and gmxc.lvl, at their enable levels (on) or 0 (off), in one TCS that waits on
+ * both. Linux powers the CX GDSC inside a power-domain hierarchy whose gxclkctl consumer takes GFX and GMXC (sm8750.dtsi
+ * gxclkctl: power-domains GFX, GMXC, GPU_CC_CX_GDSC), so APPS votes both at their enable levels before the GDSC comes up
+ * (rpmh trace: gfx.lvl 1, gmxc.lvl 2 at resume) and takes them back with it. Sends nothing when the state is already held; a
+ * failed send leaves it as it was. The power transitions send these without the host-vote mutex, so the orchestrator gives them
+ * a Sm8750RpmhHost of their own (the request, result and counters below are the object's). */
+enum {Sm8750RpmhGxUnknown = 2};
+int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on);
 /* S2: DDR boot level (pagani-gpu-ddr, kBps of DT level 11 by default); S5: the floor
  * (pagani-gpu-ddr-floor, = boot level by default, so nothing is sent; 0 = keepalive minimum). */
 int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps);

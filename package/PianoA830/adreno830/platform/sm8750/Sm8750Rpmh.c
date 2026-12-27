@@ -296,6 +296,19 @@ int Sm8750RpmhArcLevel(const Sm8750RpmhArc *arc, uint32_t vlvl, uint32_t *hlvl)
     return Sm8750RpmhRange;
 }
 
+int Sm8750RpmhArcEnableLevel(const Sm8750RpmhArc *arc, uint32_t *hlvl)
+{
+    if (!arc_usable(arc) || !hlvl)
+        return Sm8750RpmhArgument;
+    for (uint32_t h = 0; h < arc->count; h++) {
+        if (arc->vlvl[h] && arc->vlvl[h] != Sm8750RpmhRetention) {
+            *hlvl = h;
+            return Sm8750RpmhOk;
+        }
+    }
+    return Sm8750RpmhRange;
+}
+
 int Sm8750RpmhArcTop(const Sm8750RpmhArc *arc, uint32_t *hlvl)
 {
     uint32_t top = 0;
@@ -1093,6 +1106,32 @@ int Sm8750RpmhHostRails(Sm8750RpmhHost *host, int highest)
     if (!rc)
         rc = highest ? Sm8750RpmhArcTop(&res->cx, &cx) : Sm8750RpmhArcLevel(&res->cx, Sm8750RpmhLowSvs, &cx);
     return rc ? rc : host_rails(host, mx, cx, host->cx_floor_hlvl);
+}
+
+int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on)
+{
+    uint32_t gfx = 0, gmxc = 0;
+    Sm8750RpmhRequest request = {{{0, 0}}, 0, 0};
+    int rc;
+    if (!host || !host->res)
+        return Sm8750RpmhArgument;
+    const Sm8750RpmhResources *res = host->res;
+    const int gmxc_present = arc_usable(&res->gmxc);
+    if (host->gx_on == (uint32_t)!!on)
+        return Sm8750RpmhOk;
+    if (on && ((rc = Sm8750RpmhArcEnableLevel(&res->gfx, &gfx)) ||
+               (gmxc_present && (rc = Sm8750RpmhArcEnableLevel(&res->gmxc, &gmxc)))))
+        return rc;
+    request.cmd[request.count++] = (Sm8750RpmhCmd){res->gfx.addr, gfx};
+    if (gmxc_present)
+        request.cmd[request.count++] = (Sm8750RpmhCmd){res->gmxc.addr, gmxc};
+    request.wait_mask = (1u << request.count) - 1;
+    if ((rc = host_send(host, &request)))
+        return rc;
+    host->gx_on = (uint32_t)!!on;
+    host->gfx_hlvl = gfx;
+    host->gmxc_hlvl = gmxc;
+    return Sm8750RpmhOk;
 }
 
 int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)

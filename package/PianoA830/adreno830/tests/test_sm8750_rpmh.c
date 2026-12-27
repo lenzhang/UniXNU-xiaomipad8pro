@@ -1402,10 +1402,60 @@ static void check_host_rules(const Rsc *m, const Sm8750RpmhResources *res)
                 CHECK(d == 0x60000001);
             else if (a == res->acv.addr)
                 CHECK((d & 0x9fffffffu) == 1 || (d & 0x9fffffffu) == 0);
-            else
+            else if (a == res->gfx.addr || (res->gmxc.present && a == res->gmxc.addr)) {
+                uint32_t on = 0;   /* the CX GDSC's other supplies: their enable level or off */
+                CHECK(!Sm8750RpmhArcEnableLevel(a == res->gfx.addr ? &res->gfx : &res->gmxc, &on) && (d == on || d == 0));
+            } else
                 CHECK(a == res->mx.addr || a == res->cx.addr);
         }
     }
+}
+
+/* The CX GDSC's other supplies (Linux's hierarchy: gxclkctl takes GFX and GMXC): gfx and gmxc at the first level that is neither
+ * 0 nor RETENTION (rpmhpd enable_corner), one TCS waiting on both, sent only on a change, and back to 0; gfx alone without gmxc. */
+static void test_host_gx(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    uint32_t h = 99;
+    CHECK(Sm8750RpmhArcEnableLevel(&res.gfx, &h) == Sm8750RpmhOk && h == 2);          /* 0, 0x10 (RETENTION) skipped */
+    Sm8750RpmhArc ret_only = res.gfx;
+    ret_only.vlvl[0] = 0x10;
+    ret_only.count = 1;
+    CHECK(Sm8750RpmhArcEnableLevel(&ret_only, &h) == Sm8750RpmhRange);
+    const Sm8750RpmhArc device_gfx = {0x30050, {0x0, 0x30, 0x40}, 3, 1, 32};         /* the tablet: gfx.lvl 1 as Linux sends */
+    CHECK(Sm8750RpmhArcEnableLevel(&device_gfx, &h) == Sm8750RpmhOk && h == 1);
+
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    const uint32_t both[2] = {res.gfx.addr, res.gmxc.addr};
+    Sm8750RpmhHostInit(&host, &io, &res);
+    CHECK(Sm8750RpmhHostGx(&host, 0) == Sm8750RpmhOk && m->nsent == 0);              /* off and not held: nothing */
+    CHECK(Sm8750RpmhHostGx(&host, 1) == Sm8750RpmhOk && host.gx_on == 1 && host.gfx_hlvl == 2 && host.gmxc_hlvl == 2);
+    check_sent(&m->sent[0], 2, 3, both, (const uint32_t[]){2, 2});
+    CHECK(Sm8750RpmhHostGx(&host, 1) == Sm8750RpmhOk && m->nsent == 1);              /* held: nothing */
+    CHECK(Sm8750RpmhHostGx(&host, 0) == Sm8750RpmhOk && host.gx_on == 0);
+    check_sent(&m->sent[1], 2, 3, both, (const uint32_t[]){0, 0});
+    /* Somebody else voted the two rails: the next call is sent, whichever way it goes. A failed send leaves the state. */
+    host.gx_on = Sm8750RpmhGxUnknown;
+    CHECK(Sm8750RpmhHostGx(&host, 0) == Sm8750RpmhOk && m->nsent == 3 && host.gx_on == 0);
+    CHECK(host.held == 0);                                                            /* the other votes' word untouched */
+    check_host_rules(m, &res);
+
+    Spec no_gmxc = Default;
+    no_gmxc.gmxc = 0;
+    load(&no_gmxc);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res) && !res.gmxc.present);
+    Rsc *m2 = rsc_new(3, 16);
+    Sm8750RpmhIo io2 = rsc_io(m2);
+    Sm8750RpmhHostInit(&host, &io2, &res);
+    CHECK(Sm8750RpmhHostGx(&host, 1) == Sm8750RpmhOk && host.gmxc_hlvl == 0);
+    check_sent(&m2->sent[0], 1, 1, (const uint32_t[]){res.gfx.addr}, (const uint32_t[]){2});
+    CHECK(Sm8750RpmhHostGx(NULL, 1) == Sm8750RpmhArgument);
+    free(m);
+    free(m2);
 }
 
 static void test_host_policy(void)
@@ -1908,6 +1958,7 @@ int main(void)
     test_lock();
     test_lock_threads();
     test_host_policy();
+    test_host_gx();
 #ifdef ADRENO830_MACOS
     test_host_idle();   /* UniXNU-piano */
     test_host_ddr_floor();
