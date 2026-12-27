@@ -46,6 +46,19 @@ static void generations(void)
     o.crash = "last fatal";
     CHECK(audio_link_observe(&l, channel, &o) == AudioLinkBack && !o.crash);
 
+    // Another GLINK service or a charger restart during the SPF exchange
+    // cannot consume the only chance to come online.
+    uint8_t q[GPR_HEADER_BYTES];
+    CHECK(audio_link_tick(&l, &o, 0, q));
+    ++o.link_generation;
+    ++o.charger_generation;
+    o.charger_pd = 0;
+    CHECK(!audio_link_observe(&l, channel, &o));
+    CHECK(!audio_link_tick(&l, &o, 1, q) && l.guard.state == AdgWait);
+    o.quiet = 0;
+    o.charger_pd = ADG_CHARGER_UP;
+    CHECK(!audio_link_observe(&l, channel, &o));
+    CHECK(!audio_link_tick(&l, &o, 2, q) && l.guard.state == AdgRun);
     AudioInbox inbox;
     audio_inbox_init(&inbox);
     uint8_t b = 7;

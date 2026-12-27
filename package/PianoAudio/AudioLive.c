@@ -860,7 +860,10 @@ static int reopen_plan(AudioLive *l, AudioLivePlan *p, uint32_t epoch, int wante
     if (!plan_settled(p)) return 0;
     p->active = 0;
     LOG(l, "live: %s cleanup: %u undo errors, %u unanswered", p->name, s->undo_errors, s->timeouts);
-    if (s->timeouts || s->dsp_down || s->mapping_uncertain) return 0;
+    if (s->timeouts || s->dsp_down) return 0;
+    /* GraphLeftovers.cleaned: a complete second reverse walk may answer
+     * "not open" for the old handle when only the first reply was lost. */
+    s->mapping_uncertain = s->mapping_live = 0;
     s->undo_errors = s->handle = 0;
     return 1;
 }
@@ -2864,14 +2867,7 @@ unsigned audio_live_channel(AudioLive *l, AudioLink *link, AudioInbox *inbox, ui
         __atomic_store_n(&inbox->tail, __atomic_load_n(&inbox->head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     }
     if (!link->online) return events;
-    if (link->state == AlReady) {
-        /* The shared charger can restart independently. Respect its quiet
-         * window without attributing its GLINK generation to adsp_apps. */
-        if (o->charger_pd != ADG_CHARGER_UP) o->quiet = 1;
-        link->guard.charger0 = o->charger_generation;
-        link->guard.link0 = o->link_generation;
-        return events;
-    }
+    if (link->state == AlReady) return events;
 
     uint8_t packet[AUDIO_INBOX_BYTES], q[GPR_HEADER_BYTES];
     for (unsigned i = 0; i < AUDIO_INBOX_SLOTS; ++i) {

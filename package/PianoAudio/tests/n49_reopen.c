@@ -4,7 +4,7 @@
 #include <live_host.c>
 #undef main
 
-static unsigned stage;
+static unsigned stage, already_closed;
 static void reopen(uint32_t t)
 {
     if (!stage && t >= 100) {
@@ -18,6 +18,14 @@ static void reopen(uint32_t t)
         stage++;
     } else if (stage == 2 && live.spk_state == LiveOff) {
         CHECK(!any_powered() && live.splan.seq.undo_errors && w.map_spk);
+        if (already_closed) {
+            // UNMAP took effect but its response was lost. On replay the
+            // DSP answers "not open" (AudioRecovery host case, status 9).
+            w.map_spk = 0;
+            w.fail_limit = 2;
+            w.drop = 0;
+            w.fail_status = 9;
+        }
         device(1, 0);
         stage++;
     } else if (stage == 3 && live.unmuted && live.spk_starts == 2) {
@@ -34,7 +42,10 @@ int main(void)
     const struct Scenario sc = {9, 160, 6, 600, 8500, AudioPortsUbuntu, 0, reopen};
     g_fail = "UNMAP 0x55";
     g_drop = 1;
-    run(&sc);
-    CHECK(stage == 4 && !w.violations && !w.map_spk && live.amps->recoveries == 4);
+    for (already_closed = 0; already_closed <= 1; ++already_closed) {
+        stage = 0;
+        run(&sc);
+        CHECK(stage == 4 && !w.violations && !w.map_spk && live.amps->recoveries == 4);
+    }
     printf("reopen: PASS (%u checks)\n", checks);
 }

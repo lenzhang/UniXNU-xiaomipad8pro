@@ -185,6 +185,13 @@ unsigned audio_link_observe(AudioLink *l, uint32_t channel, AdgObservation *o)
     }
     /* SMEM 423 is the last fatal's text, retained across a restart. */
     if (l->online && l->fatals) o->crash = 0;
+    /* Only our channel edges identify this DSP session. Other GLINK
+     * clients can change the global generations even during SPF. */
+    if (l->online && l->guard.started) {
+        if (o->charger_pd != ADG_CHARGER_UP) o->quiet = 1;
+        l->guard.charger0 = o->charger_generation;
+        l->guard.link0 = o->link_generation;
+    }
     return events;
 }
 

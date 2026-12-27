@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* PianoAudio's side of the shared DSP (docs/drivers/audio.md 10.1; PianoPower owns the DSP, package/include/PianoAdspContract.h):
  *   the guard      when audio may send anything at all: the DSP up with its charger domain up and settled, PianoPower not asking for
- *                  quiet; and off for the rest of the boot at the first sign of trouble (the fatal bit or a fatal report, a crash
- *                  reason, after we started: a new link or charger generation; or an error of ours)
+ *                  quiet. The live owner observes adsp_apps edges before each tick and resets this guard on session loss.
  *   the inbox      where the DSP thread's receive callback copies each packet (it must not block), for the audio thread
  *   the link       level 2's one exchange: is the APM ready? (sheng's GprSpfProbe: one query in flight, an answer timer, a retry
- *                  pause, a limit on tries); nothing else is sent
+ *                  pause, unlimited live queries); nothing else is sent
  * The model is PianoSensors' SensorsGuard (sensors.md section 7). Portable C, no allocation, no clock: the glue (AudioDsp.cpp) feeds
  * PianoPower's health and its own channel state each tick with the time, and sends what it is given. */
 #ifndef PIANO_AUDIO_DSP_LINK_H
