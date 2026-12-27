@@ -202,6 +202,7 @@ def main():
     guard_darwinboot_patch = (R / 'firmware/patches/darwinboot/0007-DarwinBoot-gunyah-guard-stage-pings-and-args-gated-disarm.patch').read_text()
     gh_wdt = (R / 'firmware/bootmenu/piano_gh_wdt.h').read_text()
     glue = (R / 'firmware/bootmenu/uefi_picker_glue.c').read_text()
+    tick = (R / 'firmware/bootmenu/guard/PianoTick.h').read_text()   # the menus' one wait: ping, then stall
     sec = guard_darwinboot_patch.split('+++ b/DarwinBootPkg/Driver/piano_gh_wdt.h', 1)[1].split('\n', 1)[1]
     body = ''.join(line[1:] + '\n' for line in sec.split('\n') if line.startswith('+'))
     arm_line = guard_piano_patch.find('+  Guarded = PianoGhWdtArm ();')
@@ -238,7 +239,7 @@ def main():
          'the picker disarms before every non-XNU StartImage (Linux/Windows/EFI app/tool)'),
         (menu_ping >= 0 and menu_ping < guard_unixnu_patch.find('Status = gBS->WaitForEvent'),
          'the menu tick loop pings at its tick, not from a timer callback of the guard'),
-        ('#include "piano_gh_wdt.h"' in glue and 'PianoGhWdtPing();' in glue and
+        ('#include "piano_gh_wdt.h"' in glue and 'PianoMenuWait(' in glue and 'PianoGhWdtPing();' in tick and
          'piano_gh_wdt.h' in setup and 'piano_gh_wdt.h' in guard_piano_patch,
          'the graphical picker tick pings; the header is staged into both trees and included'),
         (guard_darwinboot_patch.count('+  PianoGhWdtPing ();') >= 7 and

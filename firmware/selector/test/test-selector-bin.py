@@ -53,7 +53,7 @@ check('dc\tcivac' in dis or 'dc civac' in dis, 'splash framebuffer clean present
 # (FB_BASE >> 16) - 1, 0xff2f = ((FB_BASE + FB_BYTES) >> 16) - 1).
 lines = dis.splitlines()
 addr = lambda i: int(lines[i].split(':')[0], 16)
-stores = [i for i, l in enumerate(lines) if re.search(r'\bstr\s+xzr,\s+\[', l)]
+stores = [i for i, l in enumerate(lines) if re.search(r'\bstr\s+xzr,\s+\[(?!sp)', l)]   # not a local's
 civac = [i for i, l in enumerate(lines) if re.search(r'dc\s+civac', l)]
 check(len(stores) == 1, 'the splash range is zeroed by one 64-bit store')
 check(civac and stores and addr(stores[0]) < addr(civac[0]), 'the zero store loop is before the dc civac loop')
