@@ -42,7 +42,6 @@ tooling/native/test-usb-console.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documenta
 tooling/persist/maint-session.py ^192\.168\.88\.(2|10)$  # fixed compatibility endpoint used by the maintenance image
 tooling/persist/maint-session.py ^02:00:00:88:00:0[12]$  # fixed compatibility endpoint used by the maintenance image
 tooling/persist/test-prepared-maint-image.py ^02:00:5e:00:53:[0-9a-f]{2}$  # RFC documentation MAC fixture
-tooling/linux-build/build_linux.py ^[/]home/builder$  # fixed home directory of the container build user
 patches/k27/README.md private/host-checks  # privacy-scan: ok. The series rows' why-references name the analysis that motivated a patch (0094 like 0090-0093 before it), audited host-check notes, not a maintainer private path
 tooling/metal/c179/adapter/bridge/NativeMetalObjects.rs ^device\.private$  # Rust method on the Metal adapter, not a network hostname
 tooling/userland/spotlight-scope/fixtures/data.plist ^is[.]internal$  # Spotlight volume-attribute key in the boot store fixture

@@ -8,15 +8,12 @@ no tablet and no build output are needed; run them with unittest from the reposi
 """
 import concurrent.futures
 import hashlib
-import io
 import json
-import lzma
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-import zlib
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -28,7 +25,6 @@ if str(TOOLING) not in sys.path:
     sys.path.insert(0, str(TOOLING))
 
 import apple_aea  # noqa: E402
-import darwin_ld  # noqa: E402
 import preflight  # noqa: E402
 import trust_gate  # noqa: E402
 
@@ -36,32 +32,9 @@ LOCK = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
 REPRO_PINS = json.loads((REPO / 'tooling/repro/pins.json').read_text())
 
 
-def make_xar(payload_member, extra_members=()):
-    """A minimal xar archive (28-byte big-endian header, zlib TOC, heap) holding pbzx streams."""
-    toc_entries = [payload_member, *extra_members]
-    toc = '<xar TOC="1"><type>' + ''.join(
-        f'<file><name>{e["name"]}</name><data>'
-        f'<encoding style="{e["style"]}"/><offset>{e["offset"]}</offset>'
-        f'<length>{e["length"]}</length></data></file>' for e in toc_entries) + '</type></xar>'
-    packed = zlib.compress(toc.encode())
-    header = b'xar!' + struct.pack('>HHQQI', 28, 1, len(packed), len(toc), 4)
-    return header + packed + payload_member['blob']
-
-
 def apple(name):
     """One named [[apple_input]] entry from the lock."""
     return next(e for e in LOCK['apple_input'] if e['name'] == name)
-
-
-def make_pbzx(pieces):
-    """A pbzx stream: magic, 8-byte flags, then (flags, length, data) per piece."""
-    out = io.BytesIO()
-    out.write(b'pbzx')
-    out.write(struct.pack('>Q', 0x1000000))
-    for data in pieces:
-        out.write(struct.pack('>QQ', 0x1000000, len(data)))
-        out.write(data)
-    return out.getvalue()
 
 
 def trust_module(cdhash, hash_type, identifier=b'\x0f' * 16):
@@ -103,8 +76,7 @@ def code_directory(algorithm):
 
 class LockSchema(unittest.TestCase):
     def test_digests_and_commits_are_hex(self):
-        for table in (LOCK['builder'], LOCK['kit'], LOCK['signer'], LOCK['rustup'], LOCK['darling'],
-                      LOCK['dtc'], LOCK['libfdt']):
+        for table in (LOCK['signer'], LOCK['dtc'], LOCK['libfdt']):
             for key, value in table.items():
                 if key in ('sha256', 'image_sha256'):
                     self.assertRegex(value, r'^[0-9a-f]{64}$', f'{table} {key}')
@@ -123,13 +95,10 @@ class LockSchema(unittest.TestCase):
             if 'member' in entry:
                 self.assertTrue(entry['build'] and entry['member'], entry['name'])
 
-    def test_kc_base_matches_the_repository_pins(self):
-        member = next(m for m in REPRO_PINS['members'] if m['path'] == 'kernelcache.release.mac17j')
-        self.assertEqual(apple('kc_base')['sha256'], member['sha256'])
-        self.assertEqual(apple('kc_base')['build'], REPRO_PINS['ipsw']['build'])
+    def test_device_tree_matches_the_repository_pins(self):
+        self.assertEqual(apple('device_tree')['build'], REPRO_PINS['ipsw']['build'])
         dt = next(m for m in REPRO_PINS['members'] if m['path'].endswith('DeviceTree.k114cap.im4p'))
         self.assertEqual(apple('device_tree')['sha256'], dt['sha256'])
-        self.assertEqual(apple('kc_reference')['sha256'], REPRO_PINS['k27']['kernelcache']['sha256'])
 
     def test_no_apple_payload_is_vendored(self):
         self.assertNotIn('vendor', str(TOOLING))
@@ -166,21 +135,8 @@ class PreflightAggregation(unittest.TestCase):
         joined = '\n'.join(problem for _, problem in problems)
         # None of these must be swallowed by an earlier failure:
         for expected in ('docker not found', 'statically linked busybox', 'libelf', '/dev/kvm',
-                         'cryptography', 'Kernel_Debug_Kit', 'iPhoneOS26.5.sdk', 'MacOSX26.1.sdk',
-                         'kernelcache.release.mac17j', 'trust bundle', 'Data seed'):
+                         'cryptography', 'DeviceTree.k114cap.im4p', 'trust bundle', 'Data seed'):
             self.assertIn(expected, joined)
-
-    def test_missing_kdk_lists_the_pinned_url(self):
-        problems = preflight.check('macos', self.inputs, None, None, None, dry_run=True)
-        kdk = next(p for c, p in problems if 'Kernel_Debug_Kit' in p)
-        self.assertIn(apple('kdk')['url'], kdk)
-
-    def test_sdk_digest_mismatch_is_reported(self):
-        (self.inputs / 'iPhoneOS26.5.sdk').mkdir()
-        (self.inputs / 'iPhoneOS26.5.sdk' / 'SDKSettings.json').write_text('{"x":1}')
-        problems = preflight.check('macos', self.inputs, None, None, None, dry_run=True)
-        self.assertTrue(any('not the pinned SDKSettings.json' in p for _, p in problems), problems)
-        self.assertTrue(any('MacOSX26.1.sdk missing' in p for _, p in problems), problems)
 
     def test_macos_dry_check_never_requires_docker_or_kvm(self):
         problems = preflight.check('macos', self.inputs, None, None, None, dry_run=True)
@@ -191,12 +147,7 @@ class PreflightAggregation(unittest.TestCase):
 
     def test_clean_macos_passes(self):
         files = {
-            'Kernel_Debug_Kit_26.5.2_build_25F84.dmg': apple('kdk')['sha256'],
-            'iPhoneOS26.5.sdk/SDKSettings.json': apple('sdk')['settings_sha256'],
-            'MacOSX26.1.sdk/SDKSettings.json': apple('mac_sdk')['settings_sha256'],
-            'apple/26C5035r/kernelcache.release.mac17j': apple('kc_base')['sha256'],
             'apple/26C5035r/DeviceTree.k114cap.im4p': apple('device_tree')['sha256'],
-            'apple/26A434/kernelcache.release.vma2': apple('kc_reference')['sha256'],
         }
         digests = {}
         for name, sha in files.items():
@@ -357,44 +308,6 @@ class AppleAeaTests(unittest.TestCase):
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['profile'], 1)
-
-
-class DarwinLdTests(unittest.TestCase):
-    def test_pkg_streams_offsets(self):
-        blob = make_pbzx([b'plain', lzma.compress(b'compressed')])
-        archive = make_xar({'name': 'Payload', 'style': 'application/octet-stream',
-                            'offset': 0, 'length': len(blob), 'blob': blob})
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.pkg')
-        self.addCleanup(lambda: __import__('os').unlink(tmp.name))
-        tmp.write(archive)
-        tmp.close()
-        with open(tmp.name, 'rb') as stream:
-            found = darwin_ld.clt_streams(stream, Path(tmp.name))
-            self.assertEqual(len(found), 1)
-            offset, length = found[0]
-            self.assertEqual(length, len(blob))
-            stream.seek(offset)
-            self.assertEqual(stream.read(4), b'pbzx')
-            stream.seek(offset + 12)  # the first piece header sits after the 12-byte pbzx preamble
-            flags, size = struct.unpack('>QQ', stream.read(16))
-            self.assertEqual((flags, size), (0x1000000, 5))
-
-    def test_pkg_rejects_wrong_payload_style(self):
-        blob = make_pbzx([b'x'])
-        archive = make_xar({'name': 'Payload', 'style': 'application/x-alg',
-                            'offset': 0, 'length': len(blob), 'blob': blob})
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.pkg')
-        self.addCleanup(lambda: __import__('os').unlink(tmp.name))
-        tmp.write(archive)
-        tmp.close()
-        with open(tmp.name, 'rb') as stream:
-            with self.assertRaises(ValueError):
-                darwin_ld.clt_streams(stream, Path(tmp.name))
-
-    def test_path_mapping(self):
-        self.assertEqual(darwin_ld._map_path('/build/x/out'), '/Volumes/SystemRoot/build/x/out')
-        self.assertEqual(darwin_ld._map_path('-L/project/lib'), '-L/Volumes/SystemRoot/project/lib')
-        self.assertEqual(darwin_ld._map_path('/tmp/other'), '/tmp/other')
 
 
 class TrustGateTests(unittest.TestCase):

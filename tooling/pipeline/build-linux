@@ -16,7 +16,6 @@ The Mac's half: check the folder, run the host tests that need Apple's framework
 collection into the normal cache and run `build`. OUT/ready/<short sha>/ and its manifest are those of a Mac build.
 """
 import argparse
-import hashlib
 import importlib
 import json
 import os
@@ -34,6 +33,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 LINUX = HERE / 'linux'
 sys.path[:0] = [str(HERE), str(LINUX)]
+from image import image
+
 HOME = Path(os.environ.get('PIANO_DEV_HOME', Path.home() / 'piano-dev')).expanduser() / 'linux'      # everything of this lane
 SITE = HOME / 'config/build-site.toml'
 LOCKS = (REPO / 'pins/inputs.lock', REPO / 'pins/linux-inputs.lock')
@@ -41,14 +42,6 @@ DISK_GIB = 40       # image 8, inputs and sources 3, one kernel's objects 12, ca
 MEMORY_GIB = 14     # the container limit under which the sister project's kernel build is proven
 UPSTREAM = ('UniXNU,UniXNU-sm8750-common,AdrenoFirmware,uefi-sheng,xnu,ArmCpu,ArmDTPlatform,DarwinBoot,AppleKeyStoreState,'
             'GopFramebuffer,RamBlock,XnuPrelink,ArmSmmu4K,AdrenoPM4')      # setup-dev.py's list
-
-
-def image():
-    """The image's name says what it was built from: another recipe or tool is another image."""
-    total = hashlib.sha256()
-    for name in ('Dockerfile', 'apple-tool', 'xnu-linux.mk', 'cc_kext.c', 'include/copyfile.h'):
-        total.update((LINUX / name).read_bytes())
-    return f'piano-build:{total.hexdigest()[:16]}'
 
 
 def quiet(*command):

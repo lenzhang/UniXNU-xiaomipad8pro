@@ -7,19 +7,13 @@ no build runs; the live stages are only ever planned here. Run with unittest fro
 
     python3 -m unittest tooling/linux-build/tests/test_linux_build_phase2.py -v
 """
-import contextlib
 import hashlib
 import json
 import os
-import shutil
-import socket
-import socketserver
 import struct
 import subprocess
 import sys
 import tempfile
-import threading
-import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,11 +25,8 @@ if str(TOOLING) not in sys.path:
 
 import apfs_vm  # noqa: E402
 import build_linux  # noqa: E402
-import darwin_ld  # noqa: E402
 import trust_gate  # noqa: E402
 
-LOCK = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
-DOCKERFILE = REPO / 'tooling/linux-build/Dockerfile'
 
 
 def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', trust_bundle=True):
@@ -44,44 +35,22 @@ def settings(tmp, panel='', hw_serial='', unique_chip_id='47554e5941480001', tru
     inputs.mkdir(parents=True, exist_ok=True)
     output = Path(tmp) / 'out'
     output.mkdir(parents=True, exist_ok=True)
+    linked = inputs / 'kc-k27-native.bin'       # what tooling/pipeline/build-linux made
+    linked.write_bytes(b'kc')
     bundle = None
     if trust_bundle:
         bundle = inputs / 'base.trustcache'
         bundle.write_bytes(b'')
     return build_linux.Settings(inputs=inputs, output=output, panel=panel, hw_serial=hw_serial,
-                                unique_chip_id=unique_chip_id, trust_bundle=bundle)
+                                unique_chip_id=unique_chip_id, trust_bundle=bundle, collection=linked)
 
 
 def fake_ipsw_members(inputs):
-    """The Apple members the kc and apfs stages consume (names and structure, not contents)."""
+    """The Apple members the apfs stage consumes (names and structure, not contents)."""
     base = inputs / 'apple' / '26C5035r'
     base.mkdir(parents=True, exist_ok=True)
-    for name in ('kernelcache.release.mac17j', 'OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
+    for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
         (base / name).write_bytes(b'x' * 64)
-
-
-class DockerfileTagContract(unittest.TestCase):
-    def test_lock_image_ends_with_the_dockerfile_digest(self):
-        want = hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:16]
-        self.assertTrue(LOCK['container']['image'].endswith(':' + want),
-                        f'{LOCK["container"]["image"]} must end in :{want}')
-        self.assertEqual(build_linux.KIT_TAG, LOCK['container']['image'])
-
-    def test_container_tag_refuses_a_stale_lock(self):
-        with mock.patch.object(build_linux, 'KIT_TAG', 'unixnu-piano-appleclang:stale'):
-            with self.assertRaises(build_linux.PlanError):
-                build_linux.container_tag()
-
-    def test_kit_base_is_the_pinned_ubuntu_digest(self):
-        text = DOCKERFILE.read_text()
-        from_line = next(line for line in text.splitlines() if line.startswith('FROM '))
-        self.assertIn(LOCK['kit']['image'], from_line)
-        self.assertIn(f'SNAPSHOT={LOCK["kit"]["snapshot"]}', text)
-
-    def test_preflight_contract_matches_the_lock(self):
-        # The same rule preflight.check enforces once the Dockerfile exists.
-        want = hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:16]
-        self.assertTrue(LOCK['container']['image'].endswith(':' + want))
 
 
 class StageGraph(unittest.TestCase):
@@ -96,104 +65,42 @@ class StageGraph(unittest.TestCase):
                 for dep in build_linux.DEPENDS[name]:
                     self.assertLess(order.index(dep), index, f'{dep} before {stage}')
 
-    def test_esp_takes_kc_adt_and_trust(self):
+    def test_esp_takes_adt_and_trust(self):
         order = build_linux.resolve('esp')
-        for dep in ('kc', 'adt', 'trust'):
+        for dep in ('adt', 'trust'):
             self.assertIn(dep, order)
+
+    def test_the_collection_is_an_input(self):
+        """The kernel, the kexts and the collection have one Linux recipe, tooling/pipeline/build-linux."""
+        for stage in ('kernel', 'kexts', 'kc', 'sdk'):
+            self.assertNotIn(stage, build_linux.STAGES)
+        s = settings(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_ipsw_members(s.inputs)
+        s.collection = None
+        with self.assertRaisesRegex(build_linux.PlanError, 'build-linux'):
+            build_linux.BUILDERS['apfs'](s)
 
 
 class DryRunPlans(unittest.TestCase):
     def plan(self, stage, s):
-        steps, linker = build_linux.BUILDERS[stage](s)
-        return steps, linker
+        return build_linux.BUILDERS[stage](s)
 
     def argv_text(self, steps):
         return '\n'.join(' '.join(str(a) for a in step.argv) for step in steps)
 
     def test_preflight_forwards_the_private_inputs(self):
         s = settings(self.enterContext(tempfile.TemporaryDirectory()))
-        steps, linker = self.plan('preflight', s)
-        self.assertFalse(linker)
+        steps = self.plan('preflight', s)
         text = self.argv_text(steps)
         self.assertIn('preflight.py', text)
         self.assertIn('--platform linux', text)
         self.assertIn(str(s.trust_bundle), text)
 
-    def test_sdk_needs_exactly_two_xips(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        s = settings(tmp)
-        with self.assertRaises(build_linux.PlanError):
-            self.plan('sdk', s)
-        (s.inputs / 'Xcode_26.5.xip').write_bytes(b'')
-        with self.assertRaises(build_linux.PlanError):
-            self.plan('sdk', s)
-        (s.inputs / 'Xcode_26.1.xip').write_bytes(b'')
-        steps, _ = self.plan('sdk', s)
-        text = self.argv_text(steps)
-        self.assertIn('apple-sdk', text)
-        self.assertIn('Xcode_26.5.xip', text)
-
-    def test_kernel_links_through_the_darling_socket(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        s = settings(tmp)
-        (s.inputs / 'CLTools-052-59890.pkg').write_bytes(b'')
-        steps, linker = self.plan('kernel', s)
-        self.assertTrue(linker)
-        text = self.argv_text(steps)
-        self.assertIn('--line k273', text)
-        self.assertIn('ld-client', text)
-        self.assertIn(f'{build_linux.SOCK_MARK}:/ldsock', text)
-        self.assertIn('UNIXNU_LD_SOCKET=/ldsock/ld.sock', text)
-        self.assertIn(build_linux.DARLING_TAG, text)
-        # The linker runtime command is the darwin_ld one, printed for the plan.
-        runtime = darwin_ld.runtime_command(s.output / 'cltools', s.output, build_linux.DARLING_TAG)
-        self.assertIn('--cap-add', runtime)
-        self.assertIn('SYS_PTRACE', runtime)
-        self.assertIn(str(s.output / 'cltools') + ':/opt/apple:ro', runtime)
-
-    def test_kernel_builds_the_darling_image_from_pinned_debs(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        s = settings(tmp)
-        (s.inputs / 'CLTools-052-59890.pkg').write_bytes(b'')
-        steps, _ = self.plan('kernel', s)
-        text = self.argv_text(steps)
-        self.assertIn(LOCK['darling']['filename'], text)
-        self.assertIn(LOCK['darling']['sha256'], text)
-        recipe = build_linux.darling_dockerfile(build_linux.KIT_TAG)
-        self.assertIn(f'FROM {build_linux.KIT_TAG}', recipe)
-        self.assertIn('COPY debs/*.deb /tmp/', recipe)
-        self.assertIn('dpkg -i', recipe)
-
-    def test_kexts_run_the_repo_loop_without_a_linker(self):
-        s = settings(self.enterContext(tempfile.TemporaryDirectory()))
-        steps, linker = self.plan('kexts', s)
-        self.assertFalse(linker)
-        text = self.argv_text(steps)
-        self.assertIn('PIANO_STOP_AFTER=kexts', text)
-        self.assertIn('build-native-image.sh', text)
-        self.assertIn('KC_LINE=k273', text)
-        self.assertNotIn(build_linux.SOCK_MARK, text)
-
-    def test_kc_needs_the_pinned_base_and_compacts(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        s = settings(tmp)
-        (s.output / 'kernel').mkdir()
-        (s.output / 'kernel' / 'kernel.macho').write_bytes(b'')
-        with self.assertRaises(build_linux.PlanError):
-            self.plan('kc', s)
-        fake_ipsw_members(s.inputs)
-        steps, linker = self.plan('kc', s)
-        self.assertFalse(linker)
-        text = self.argv_text(steps)
-        self.assertIn('build-kc-k27.sh', text)
-        self.assertIn('compact-kc-linkedit.py', text)
-        self.assertIn('KC_BASE=' + str(s.inputs / 'apple/26C5035r/kernelcache.release.mac17j'), text)
-
     def test_adt_carries_panel_and_hw_serial(self):
         for panel, serial, in (('boe', 'deadbeef'), ('csot', '')):
             tmp = self.enterContext(tempfile.TemporaryDirectory())
             s = settings(tmp, panel=panel, hw_serial=serial)
-            steps, _ = self.plan('adt', s)
+            steps = self.plan('adt', s)
             text = self.argv_text(steps)
             self.assertIn(f'piano-k273-{panel}.adt', text)
             self.assertIn(f'PIANO_PANEL={panel}', steps[0].display())
@@ -227,8 +134,7 @@ class DryRunPlans(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         s = settings(tmp, trust_bundle=False)
         fake_ipsw_members(s.inputs)
-        steps, linker = self.plan('apfs', s)
-        self.assertFalse(linker)
+        steps = self.plan('apfs', s)
         argv_text = [step.argv for step in steps]
         run_index = next(i for i, argv in enumerate(argv_text)
                          if any('apfs_vm.py' in str(a) for a in argv))
@@ -242,90 +148,6 @@ class DryRunPlans(unittest.TestCase):
         self.assertIn('test -f', command)
         self.assertIn('layout.json', command)
         self.assertIn('manifest.bin', command)
-
-
-class KernelRunnerOrder(unittest.TestCase):
-    def make_kernel_settings(self):
-        tmp = self.enterContext(tempfile.TemporaryDirectory())
-        s = settings(tmp)
-        (s.inputs / 'CLTools-052-59890.pkg').write_bytes(b'')
-        return s
-
-    def test_preparation_build_then_collection_run_in_plan_order(self):
-        """Regression (weekly review #10, 7b0f65f6): the result copy must run after the socket-backed
-        build (never in the pre-linker pending partition), and the kernel path must come from the
-        builder's --kernel-path interface (the versioned root directory)."""
-        s = self.make_kernel_settings()
-        executed = []
-
-        def recording_execute(steps, run_settings, sockdir=None):
-            executed.append((sockdir, [(bool(step.sock), ' '.join(str(a) for a in step.argv[:2]))
-                                       for step in steps]))
-
-        stubs = [
-            mock.patch.object(build_linux, 'execute', recording_execute),
-            mock.patch.object(build_linux.sys, 'platform', 'linux'),
-            mock.patch.object(darwin_ld, 'extract_cltools',
-                              lambda *a, **k: Path(s.output) / 'cltools'),
-            mock.patch.object(darwin_ld, 'linker',
-                              lambda *a, **k: contextlib.nullcontext('FAKE-SOCK-DIR')),
-        ]
-        for stub in stubs:
-            stub.start()
-            self.addCleanup(stub.stop)
-        build_linux.run_stage(s, 'kernel')
-        self.assertEqual(len(executed), 2, executed)
-        self.assertIsNone(executed[0][0])                       # preparation outside the linker
-        self.assertFalse(any(sock for sock, _ in executed[0][1]))
-        self.assertEqual(executed[1][0], 'FAKE-SOCK-DIR')       # build + collection inside
-        self.assertEqual([sock for sock, _ in executed[1][1]], [True, False])
-        steps, linker = build_linux.BUILDERS['kernel'](s)
-        self.assertTrue(linker)
-        copy = steps[-1]
-        self.assertFalse(copy.sock)
-        command = copy.argv[-1]
-        self.assertIn('--kernel-path', command)
-        self.assertIn('kernel.macho', command)
-        self.assertNotIn('/build/out/kernel-root/obj/', command)   # no hardcoded unversioned root
-
-    def test_ld_classic_shim_is_wired_and_forwarded(self):
-        """Regression (weekly review #11): the builder needs LD_CLASSIC (verified against its digest)
-        pointed at the socket shim, and the container filter must forward it."""
-        with mock.patch.dict(build_linux.os.environ, {'LD_CLASSIC': '/host/ld',
-                                                      'LD_CLASSIC_SHA256': 'ab' * 32}):
-            forwarded = build_linux.pass_env()
-            self.assertEqual(forwarded.get('LD_CLASSIC'), '/host/ld')
-            self.assertEqual(forwarded.get('LD_CLASSIC_SHA256'), 'ab' * 32)
-        steps, _ = build_linux.BUILDERS['kernel'](self.make_kernel_settings())
-        build_step = next(step for step in steps if step.sock)
-        script = build_step.argv[-1]
-        self.assertIn('/project/tooling/linux-build/ld-client', script)
-        self.assertIn('LD_CLASSIC=/build/out/ld', script)
-        self.assertIn('LD_CLASSIC_SHA256=$(sha256sum /build/out/ld', script)
-        self.assertIn(build_linux.SOCK_MARK, ' '.join(str(a) for a in build_step.argv))
-
-    def test_compiler_and_linker_mount_the_same_paths(self):
-        """Regression (weekly review #11): compiler output lives under /build/out, so the Darling
-        container must mount the output tree at /build/out too (and the inputs at /build/inputs), or
-        the rewritten link-request paths name different files."""
-        s = self.make_kernel_settings()
-        steps, _ = build_linux.BUILDERS['kernel'](s)
-        build_step = next(step for step in steps if step.sock)
-        compiler_text = ' '.join(str(a) for a in build_step.argv)
-        out_mount = f'{s.output}:/build/out'
-        self.assertIn(out_mount, compiler_text)
-        self.assertIn(f'{s.inputs}:/build/inputs', compiler_text)
-        runtime = darwin_ld.runtime_command(s.output / 'cltools', s.output, build_linux.DARLING_TAG,
-                                            inputs=s.inputs)
-        runtime_text = ' '.join(runtime)
-        self.assertIn(out_mount, runtime_text)
-        self.assertIn(f'{s.inputs}:/build/inputs:ro', runtime_text)
-        self.assertNotIn(f'{s.output}:/build ', runtime_text)
-        # A rewritten link-request path resolves to the same file in both containers.
-        link_arg = '/build/out/kernel-root/k273-native-0066/obj/x.o'
-        mapped = darwin_ld._map_path(link_arg)
-        self.assertTrue(mapped.startswith('/Volumes/SystemRoot/build/out/'))
-        self.assertEqual(mapped.removeprefix('/Volumes/SystemRoot'), link_arg)
 
 
 class ApfsPlans(unittest.TestCase):
@@ -471,60 +293,6 @@ class ApfsPlans(unittest.TestCase):
         self.assertEqual(apfs_vm.check_plan(record), [])
 
 
-class LdClientProtocol(unittest.TestCase):
-    def test_request_round_trip(self):
-        requests = []
-
-        class Handler(socketserver.StreamRequestHandler):
-            def handle(self):
-                cwd, args = json.loads(self.rfile.readline())
-                requests.append((cwd, args))
-                self.wfile.write(json.dumps([0, 'linked ' + args[0] + '\n']).encode())
-
-        server = socketserver.UnixStreamServer((path := tempfile.mkdtemp() + '/ld.sock'), Handler)
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        # Cleanups run last-in first-out: shutdown before join, remove the socket directory last.
-        self.addCleanup(shutil.rmtree, path.rsplit('/', 1)[0], True)
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        # The client is the executable script; import its request() by path.
-        spec = __import__('importlib').util.spec_from_loader(
-            'ld_client', __import__('importlib').machinery.SourceFileLoader('ld_client', str(TOOLING / 'ld-client')))
-        module = __import__('importlib').util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        rc, out = module.request(path, '/work', ['-arch', 'arm64e'])
-        self.assertEqual((rc, out), (0, 'linked -arch\n'))
-        self.assertEqual(requests, [('/work', ['-arch', 'arm64e'])])
-
-    def test_client_subprocess_exit_status(self):
-        class Handler(socketserver.StreamRequestHandler):
-            def handle(self):
-                self.rfile.readline()
-                self.wfile.write(json.dumps([3, 'ld: error\n']).encode())
-
-        directory = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, directory, True)
-        server = socketserver.UnixStreamServer(str(Path(directory) / 'ld.sock'), Handler)
-        thread = threading.Thread(target=server.serve_forever)
-        thread.start()
-        self.addCleanup(thread.join)
-        self.addCleanup(server.shutdown)
-        result = subprocess.run(
-            [sys.executable, str(TOOLING / 'ld-client'), '-arch', 'arm64e'],
-            env=dict(os.environ, UNIXNU_LD_SOCKET=str(Path(directory) / 'ld.sock')),
-            capture_output=True, text=True)
-        self.assertEqual(result.returncode, 3)
-        self.assertEqual(result.stdout, 'ld: error\n')
-
-    def test_client_without_socket_fails_cleanly(self):
-        result = subprocess.run([sys.executable, str(TOOLING / 'ld-client')],
-                                env={k: v for k, v in os.environ.items() if k != 'UNIXNU_LD_SOCKET'},
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn('UNIXNU_LD_SOCKET', result.stderr)
-
-
 def super_blob(cd_blobs):
     """A compact SuperBlob holding the given CodeDirectory blobs (big-endian)."""
     total = 12 + 8 * len(cd_blobs) + sum(len(b) for b in cd_blobs)
@@ -660,20 +428,6 @@ class StepHelpers(unittest.TestCase):
         with self.assertRaises(SystemExit):
             build_linux.cmd_make_trust([stream], base, tmp / 'bundle')
 
-    def test_stage_descriptors_rewrites_out(self):
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        s = build_linux.Settings(inputs=tmp, output=tmp)
-        written = build_linux.stage_descriptors(s)
-        names = build_linux.kext_list()
-        self.assertEqual(len(written), len(names))
-        for name, path in zip(names, written):
-            descriptor = json.loads(Path(path).read_text())
-            self.assertEqual(descriptor['name'], name)
-        sample = json.loads(Path(written[0]).read_text())
-        flattened = json.dumps(sample)
-        self.assertNotIn('@OUT@', flattened)
-        self.assertIn(str(REPO / 'out'), flattened)
-
     def test_esp_record_needs_mtools_or_fails_cleanly(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         esp = tmp / 'esp.img'
@@ -710,8 +464,8 @@ class StampFreshness(unittest.TestCase):
         self.assertIn('panel=csot', parts)
         self.assertIn('hw-serial=aa', parts)
         self.assertIn('unique-chip-id=47554e5941480001', parts)
-        self.assertTrue(any(p.startswith('container=unixnu-piano-appleclang:') for p in parts))
-        self.assertNotIn('panel=csot', build_linux.stamp_args(s, 'kernel'))
+        self.assertTrue(any(p.startswith('container=piano-build:') for p in parts))
+        self.assertNotIn('panel=csot', build_linux.stamp_args(s, 'trust'))
 
     def fake_repo(self, tmp):
         """A minimal repo tree so the stamp inputs resolve (content_hash hashes what exists)."""
@@ -723,47 +477,6 @@ class StampFreshness(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('placeholder\n')
         return repo
-
-    def test_a_driver_source_change_stales_the_kexts_stamp(self):
-        """Regression (weekly review #9): kext stamps must hash the driver sources they compile."""
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        repo = self.fake_repo(tmp)
-        s = build_linux.Settings(inputs=tmp / 'inputs', output=tmp / 'out',
-                                 unique_chip_id='47554e5941480001')
-        (s.output / 'native-kexts').mkdir(parents=True)
-        (s.output / 'native-kexts' / 'manifest.txt').write_text('')
-        with mock.patch.object(build_linux, 'REPO', repo):
-            build_linux.record_stamp(s, 'kexts')
-            fresh, reasons = build_linux.is_fresh(s, 'kexts')
-            self.assertTrue(fresh, reasons)
-            driver = repo / 'package/PianoPower/ChargePumpSession.c'
-            driver.write_text('int changed(void) { return 1; }\n')
-            fresh, reasons = build_linux.is_fresh(s, 'kexts')
-        self.assertFalse(fresh)
-        self.assertTrue(any('ChargePumpSession.c' in r for r in reasons), reasons)
-
-    def test_a_rebuilt_kernel_artifact_stales_the_kc_stamp(self):
-        """Regression (weekly review #9): KC stamps must hash the consumed kernel and kext products."""
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        repo = self.fake_repo(tmp)
-        s = build_linux.Settings(inputs=tmp / 'inputs', output=tmp / 'out',
-                                 unique_chip_id='47554e5941480001')
-        (s.inputs / 'apple' / '26C5035r').mkdir(parents=True)
-        (s.inputs / 'apple' / '26C5035r' / 'kernelcache.release.mac17j').write_bytes(b'base')
-        (s.output / 'kernel').mkdir(parents=True)
-        (s.output / 'kernel' / 'kernel.macho').write_bytes(b'kernel-v1')
-        (s.output / 'native-kexts').mkdir(parents=True)
-        (s.output / 'native-kexts' / 'manifest.txt').write_text('')
-        (s.output / 'kc').mkdir(parents=True)
-        (s.output / 'kc' / 'kc.bin').write_bytes(b'kc-v1')
-        with mock.patch.object(build_linux, 'REPO', repo):
-            build_linux.record_stamp(s, 'kc')
-            fresh, reasons = build_linux.is_fresh(s, 'kc')
-            self.assertTrue(fresh, reasons)
-            (s.output / 'kernel' / 'kernel.macho').write_bytes(b'kernel-v2')
-            fresh, reasons = build_linux.is_fresh(s, 'kc')
-        self.assertFalse(fresh)
-        self.assertTrue(any('kernel.macho' in r for r in reasons), reasons)
 
     def test_a_unique_chip_id_change_stales_the_adt_stamp(self):
         """Regression (weekly review #9): unique_chip_id must participate in ADT freshness."""
@@ -805,14 +518,9 @@ class StampFreshness(unittest.TestCase):
         s = build_linux.Settings(inputs=Path('/inputs'), output=Path('/out'),
                                  unique_chip_id='47554e5941480001',
                                  trust_bundle=Path('/inputs/base.trustcache'),
-                                 data_seed=Path('/inputs/seed.img'))
-        self.assertIn('package', build_linux.STAMP_INPUTS['kexts'](s))
-        self.assertIn('tooling/k27', build_linux.STAMP_INPUTS['kexts'](s))
-        kc = build_linux.STAMP_INPUTS['kc'](s)
-        self.assertIn(str(Path('/out/kernel/kernel.macho')), kc)
-        self.assertIn(str(Path('/out/native-kexts')), kc)
+                                 data_seed=Path('/inputs/seed.img'), collection=Path('/linux/kc-k27-native.bin'))
         apfs = build_linux.STAMP_INPUTS['apfs'](s)
-        self.assertIn(str(Path('/out/kc/kc.bin')), apfs)
+        self.assertIn(str(Path('/linux/kc-k27-native.bin')), apfs)
         self.assertIn(str(Path('/inputs/apple/26C5035r/OS.dmg')), apfs)
         self.assertIn(str(Path('/inputs/seed.img')), apfs)
         trust = build_linux.STAMP_INPUTS['trust'](s)
@@ -821,7 +529,7 @@ class StampFreshness(unittest.TestCase):
         self.assertIn(str(Path('/out/apfs/data.img')), trust)
         self.assertIn(str(Path('/inputs/base.trustcache')), trust)
         esp = build_linux.STAMP_INPUTS['esp'](s)
-        self.assertIn(str(Path('/out/kc/kc.bin')), esp)
+        self.assertIn(str(Path('/linux/kc-k27-native.bin')), esp)
         self.assertIn(str(Path('/out/trust/kernel.macho.trustcache')), esp)
         self.assertIn(str(Path('/out/adt/piano-k273.adt')), esp)
 
@@ -842,8 +550,7 @@ class TrustInventoryStage(unittest.TestCase):
         trees inside the helper VM (expected path prefixes preserved), never pass the raw .img files to
         the directory walker."""
         s = self.make_trust_settings()
-        steps, linker = build_linux.BUILDERS['trust'](s)
-        self.assertFalse(linker)
+        steps = build_linux.BUILDERS['trust'](s)
         argv_text = [' '.join(str(a) for a in step.argv) for step in steps]
         # The plan's host commands (the stream disk truncate) run before the scanner compiles.
         self.assertEqual(argv_text[0].split()[0], 'truncate')
@@ -889,7 +596,7 @@ class TrustInventoryStage(unittest.TestCase):
 
     def test_inventory_run_refuses_a_non_linux_host(self):
         s = self.make_trust_settings()
-        steps, _ = build_linux.BUILDERS['trust'](s)
+        steps = build_linux.BUILDERS['trust'](s)
         run_step = next(step for step in steps if any('apfs_vm.py' in str(a) for a in step.argv))
         plan_path = run_step.argv[run_step.argv.index('--work') - 1]
         record = json.loads(Path(plan_path).read_text())
@@ -926,16 +633,13 @@ class CliEndToEnd(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (tmp / 'inputs').mkdir()
         (tmp / 'out').mkdir()
-        (tmp / 'inputs' / 'x.xip').write_bytes(b'')
-        (tmp / 'inputs' / 'y.xip').write_bytes(b'')
         result = subprocess.run(
-            [sys.executable, str(TOOLING / 'build_linux.py'), 'build', '--stage', 'sdk', '--json',
+            [sys.executable, str(TOOLING / 'build_linux.py'), 'build', '--stage', 'preflight', '--json',
              '--inputs', str(tmp / 'inputs'), '--output', str(tmp / 'out')],
             capture_output=True, text=True, cwd=str(REPO))
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
-        self.assertEqual(plan['stage'], 'sdk')
-        self.assertFalse(plan['linker_runtime'])
+        self.assertEqual(plan['stage'], 'preflight')
         self.assertTrue(plan['steps'])
 
     def test_live_refusal_on_this_host(self):
@@ -943,9 +647,8 @@ class CliEndToEnd(unittest.TestCase):
             self.skipTest('this is a Linux host')
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (tmp / 'inputs').mkdir()
-        (tmp / 'inputs' / 'CLTools-052-59890.pkg').write_bytes(b'')
         result = subprocess.run(
-            [sys.executable, str(TOOLING / 'build_linux.py'), 'build', '--stage', 'kexts',
+            [sys.executable, str(TOOLING / 'build_linux.py'), 'build', '--stage', 'trust',
              '--inputs', str(tmp / 'inputs'), '--output', str(tmp / 'out')],
             capture_output=True, text=True, cwd=str(REPO))
         self.assertNotEqual(result.returncode, 0)
