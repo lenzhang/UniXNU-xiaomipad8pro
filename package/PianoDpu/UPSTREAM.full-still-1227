@@ -1,0 +1,22 @@
+Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Terms in LICENSE.full-still-1227. Local GPL-2.0-or-later headers remain in place.
+
+drivers/soc/display/Sm8750Dpu/ to package/PianoDpu/
+DpuTiming.h, DpuHw.h, DpuCold.h -> DpuStill.h and the guarded timing words.
+DpuFlip.h/.cpp, DpuFlipKernel.h, Sm8750DpuFlipClient.h -> DpuStill.h,
+DpuFlip.h/.cpp, DpuFlipKernel.h, DpuSlices.cpp and PianoDpu.cpp.
+tests/dpu_flip_host.cpp and tests/dpu_refresh_host.cpp -> tests/full_still_1227.h.
+drivers/common/include/Sm8750DpuSteady.h -> package/include/PianoDpuSteady.h.
+drivers/soc/display/NativeGopDisplay/{NativeGopDisplay.cpp,GopRefresh.h}
+-> package/NativeGopDisplay/NativeGopDisplay.cpp (activity, Piano's existing VBL clients).
+Revisions and local adaptations in NOTICE.full-still-1227.md. Piano uses its own
+timing group, panel power path, store guard, IRQ gate and scanout verification.
+The donor UPSTREAM records the following background for the timing code.
+
+The panel's refresh rates (DpuTiming.h). OnePlus's SM8750 display driver (GPL-2.0, specification only: dsi_ctrl.c, dsi_ctrl_hw_cmn.c,
+  dsi_ctrl_reg.h, sde_encoder_phys_vid.c, sde_hw_intf.c) for the DSI hosts' timing double buffer, the engines' shadow words and
+  INTF_CONFIG2 bits 24 and 28. That these words in one frame are all a switch between the panel's modes takes, and the line of
+  INTF_PROG_DR_START, were found on the tablet by Ayuilos
+  (https://github.com/yzddmr6/onepluspad-2pro-macos pull request 583); the code is new.
