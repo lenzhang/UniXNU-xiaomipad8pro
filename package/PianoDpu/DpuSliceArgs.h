@@ -32,21 +32,18 @@ struct SliceArgs {
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
   idle::Settings idle;    // piano-dpu-idle-refresh and its parameters (DpuIdle.h); the sysctls change them live
 
-  // The hardware pair owns the scanout rate. Under the presentation pair
-  // only a live direct handoff blocks the display-off downshift.
+  // Only an actual direct handoff owns the flip path. The worker arms
+  // idle at verified 120, holds other selections fixed and parks for sleep.
   const char *idleRefusal(bool directOwnsFlip = false) const
   {
     if (!modesEnabled() || modeHz != modes::kInheritedModeHz) return "needs the M3 120 Hz profile (piano-dpu-modes=120)";
-    if (dynamicRefresh) return "macOS owns the rate (piano-dpu-dyn-refresh=1)";
-    if (directOwnsFlip || (directScanout && !presentationRefresh))
-      return "direct scanout owns the flip path (piano-dpu-direct-scanout)";
-    if (panel) return "panel sleep owns display off (piano-dpu-panel)";
+    if (directOwnsFlip) return "direct scanout owns the flip path (piano-dpu-direct-scanout)";
     return nullptr;
   }
 
   bool modesEnabled() const { return modeHz && !refresh && refreshDb; }
   bool wanted() const { return refresh || modesEnabled() || pcc || panel || nightShift; }
-  bool allowsIdleBits(unsigned bits) const { return !presentationRefresh || !(bits & ~idle::kBitDark); }
+  bool allowsIdleBits(unsigned bits) const { return !(bits & ~idle::kBitsAll); }
   // The DP arena starts on the inherited panel route. The built-in native
   // mode selector can change rates later under the shared flip lock.
   bool fixedPanel() const { return !refresh && !dynamicRefresh && (modeHz == 0 || modeHz == modes::kInheritedModeHz); }
@@ -97,13 +94,16 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   readNumber("native-gop-display-night-shift", &nightShift, sizeof nightShift);
   args.nightShift = nightShift == 1;
   if (args.nightShift) args.pcc = 0;   // the two experiments share one PCC
-  const unsigned panelArg = argNumber("piano-dpu-panel", 0, 0, UINT32_MAX);
+  // Light sleep retains the running bonded video path (the lit y12o
+  // recovery). Keep the explicit M5 profile's trace and engine selection.
+  uint32_t panelArg = 1;
+  const bool panelSpecified = readNumber("piano-dpu-panel", &panelArg, sizeof panelArg);
   args.panel = panelArg != 0;
-  args.panelTrace = panelArg == 1;
+  args.panelTrace = panelSpecified && panelArg == 1;
   // m5ab1 closed the host contention of a CMD_MODE_EN left on after the stopped-host wake: video-only is the default since 2026-11-29
   // (=0 restores the combined mode of m5obs3).
   args.panelVideoOnly = argNumber("piano-dpu-panel-video-only", 1, 0, UINT32_MAX) == 1;
-  args.panelMode = argNumber("piano-dpu-panel-mode", 1, 0, 15);
+  args.panelMode = argNumber("piano-dpu-panel-mode", 1, 0, UINT32_MAX) & 31u;
   args.ahbVote = argNumber("piano-dpu-ahb-vote", (args.nightShift || args.modesEnabled() || args.panel) && args.level >= 2 ? 1 : 0, 0, 2);
   args.pccEncode = argNumber("piano-dpu-pcc-encode", 1, 0, 1);
   args.pccNegative = argNumber("piano-dpu-pcc-negative", 0, 0, 1);
@@ -132,15 +132,13 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
     }
     args.pccTest = ok && k == 3;
   }
-  args.panelEngines = argNumber("piano-dpu-panel-engines", 1, 0, 1);
+  args.panelEngines = argNumber("piano-dpu-panel-engines", panelSpecified ? 1 : 0, 0, 1);
   args.panelHs = argNumber("piano-dpu-panel-hs", 0, 0, 1);
   args.panelTest = argNumber("piano-dpu-panel-test", 0, 0, 1000);
   // The idle refresh: an invalid rate keeps the default (the sysctls refuse one with EINVAL).
-  args.idle.bits = argNumber("piano-dpu-idle-refresh", args.presentationRefresh ? idle::kBitDark : 0u, 0, idle::kBitsAll);
-  if (args.presentationRefresh) {
-    args.idle.bits &= idle::kBitDark;
-    args.idle.darkIdleUsesConfiguredRate = true;
-  }
+  const unsigned idleDefault = args.presentationRefresh ? idle::kBitDark | idle::kBitStatic : 0u;
+  args.idle.bits = argNumber("piano-dpu-idle-refresh", idleDefault, 0, UINT32_MAX) & idle::kBitsAll;
+  args.idle.darkIdleUsesConfiguredRate = args.presentationRefresh;
   const unsigned idleHz = argNumber("piano-dpu-idle-hz", args.idle.idleHz, 0, UINT32_MAX);
   if (idle::validRate(idleHz)) args.idle.idleHz = idleHz;
   const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);
