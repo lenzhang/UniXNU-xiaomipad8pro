@@ -168,6 +168,66 @@ class System(unittest.TestCase):
         self.assertFalse(summary["complete"])
         self.assertTrue((self.work / "incomplete/default.tsv").is_file())
 
+    def compare(self, *names, status=0):
+        return self.invoke(TOOLS / "compare-corpus.py", *(self.work / name for name in names), status=status)
+
+    def test_comparison(self):
+        self.prepare_batch()
+        self.batch("before", "--manifest", self.fixed)
+        self.driver.write_text(self.driver.read_text().replace(
+            '"repair\\tkernel\\tFAIL\\tAIR->SPIR-V\\ttranslation\\t"', 'make("repair","kernel")'))
+        self.batch("after", "--manifest", self.fixed)
+        text = self.compare("before", "after")
+        self.assertIn("NEWLY COMPILING default repair kernel ordinal=3", text)
+        self.assertIn("default raw=7 eligible=5 passed=4 non-RT=3/4", text)
+        self.assertIn("default raw=7 eligible=5 passed=5 non-RT=4/4", text)
+        self.assertIn("alternate raw=1 eligible=1 passed=1", text)
+        self.assertIn("newly compiling 1", text)
+        self.assertIn("NEWLY FAILING default repair kernel ordinal=3", self.compare("after", "before", status=1))
+        path = self.work / "after/default.tsv"
+        lines = path.read_text().splitlines()
+        # Regress the first of two identical names and stages. A dict keyed
+        # by name and stage silently retains only the second (still OK).
+        lines[2] = "shared\tfragment\tFAIL\tir3\tregisters\t"
+        path.write_text("\n".join(lines) + "\n")
+        text = self.compare("before", "after", status=1)
+        self.assertIn("NEWLY FAILING default shared fragment ordinal=1", text)
+        self.assertIn("registers", text)
+
+    def test_changed_set(self):
+        self.prepare_batch()
+        self.batch("before")
+        self.sets.write_text("repair\tone\t125:33:00000000\n")
+        text = self.batch("different", "--manifest", self.fixed, status=1)
+        self.assertIn("options[0]", text)
+        self.batch("different")
+        text = self.compare("before", "different", status=1)
+        self.assertIn("not the same corpus", text)
+        self.assertIn("options[0]", text)
+        self.assertNotIn("%", text)
+        self.assertNotIn("newly compiling", text)
+        self.a.write_bytes(container(("other", 1)))
+        self.batch("changed", status=1)
+        text = self.compare("before", "changed", status=1)
+        self.assertIn("entries[0]", text)
+        self.assertNotIn("%", text)
+
+    def test_both_tables_short_or_corrupt(self):
+        self.prepare_batch()
+        self.batch("before")
+        path = self.work / "before/default.tsv"
+        lines = path.read_text().splitlines()
+        for change in (lines[:-1], lines[:1] + ["garbage"] + lines[2:],
+                       lines[:1] + [lines[1].replace("instrs=2", "instrs=oops")] + lines[2:],
+                       lines[:1] + [lines[1].replace("vertex", "kernel")] + lines[2:]):
+            path.write_text("\n".join(change) + "\n")
+            text = self.compare("before", "before", status=1)
+            self.assertNotIn("%", text)
+            self.assertNotIn("Traceback", text)
+        path.write_text("\n".join(lines) + "\n")
+        (self.work / "before/default+options.tsv").unlink()
+        self.assertIn("default+options", self.compare("before", "before", status=1))
+
 
 def ok(name, stage, code="ab"):
     tag = {"vertex": "vs", "fragment": "fs", "kernel": "cs"}[stage]
