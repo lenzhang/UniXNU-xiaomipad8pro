@@ -29,7 +29,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>   // bzero, bcopy
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -62,7 +61,6 @@ static int failures, checks;
       fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
     }                                                       \
   } while (0)
-
 
 // ----------------------------------------------------------------------------- the hostkit mock definitions
 namespace {

@@ -30,7 +30,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>   // bzero, bcopy
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -62,7 +61,6 @@ static int failures, checks;
       fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
     }                                                       \
   } while (0)
-
 
 // ----------------------------------------------------------------------------- the hostkit mock definitions
 namespace {
@@ -248,6 +246,17 @@ namespace {
 // (branchOn(0) is true - CLK_OFF clear), the s7 RCG at the XO 19.2 MHz setting.
 uint32_t &voteWord() { return *reinterpret_cast<uint32_t *>(gGcc.va + kGccVote); }
 
+// Bring-up has ended: run() sets stage 4 first and writes the state line after it.
+bool waitReady()
+{
+  char state[256] = "";
+  for (int ms = 0; ms < 10000; ++ms, usleep(1000)) {
+    stateLine(state, sizeof state);
+    if (piano_ir_stage == 4 && strstr(state, "ready")) return true;
+  }
+  return false;
+}
+
 PianoIR *startedService()
 {
   auto *d = new PianoIR;
@@ -359,7 +368,7 @@ int main()
     // run() on a real pthread (it ends sleeping on gStopping; the join below breaks it out)
     pthread_t th;
     CHECK(pthread_create(&th, nullptr, [](void *) -> void * { gWorkerFn(gWorkerArg, 0); return nullptr; }, nullptr) == 0);
-    for (int ms = 0; ms < 10000 && piano_ir_stage != 4; ++ms) usleep(1000);
+    CHECK(waitReady());
     CHECK(piano_ir_stage == 4);                 // bring-up completed: the survey ran, the engine is configured
     CHECK(gSpi.info.fifo_disabled == 1);        // the mock engine reads as the tablet does
     CHECK(!gBusUp);                             // THE GUARD: geniUp succeeded, but the GPI lane refused (step 2:
@@ -439,10 +448,11 @@ int main()
     wr32(gSe.va + 0x068, 0x00010100u);                    // GENI_FW_REVISION_RO: protocol 1 (SPI)
     wr32(gSe.va + 0xe24, (32u << 24) | (16u << 16));      // SE_HW_PARAM_0: 32-bit words, TX FIFO depth 16
     voteWord() = 0x00f1009fu;   // the board's `votes as found`, BEFORE bring-up: owners' bits 0-3 + bits 4,7
-    piano_ir_stage = 0;         // case 6 already left stage 4: re-arm the wait below
+    piano_ir_stage = 0;         // case 6 already left stage 4 and its line: re-arm the wait below
+    gState[0] = 0;
     pthread_t th;
     CHECK(pthread_create(&th, nullptr, [](void *) -> void * { gWorkerFn(gWorkerArg, 0); return nullptr; }, nullptr) == 0);
-    for (int ms = 0; ms < 10000 && piano_ir_stage != 4; ++ms) usleep(1000);
+    CHECK(waitReady());
     CHECK(piano_ir_stage == 4);                 // bring-up completed over the seeded word
     CHECK(gSpi.info.fifo_disabled == 1);
     CHECK(!gBusUp);                             // the survey-only guard again
