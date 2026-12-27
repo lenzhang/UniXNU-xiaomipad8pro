@@ -164,10 +164,9 @@ static inline bool native_adreno_direct_compute_requested()
     return native_adreno_direct_compute_enabled(std::nullopt, native_adreno_direct_boot_args());
 }
 
-// Rows 2 and 3 (direct_defaults.h): the Direct device (render frontend) and RT
-// ray queries ship ON for every process except WindowServer, which stays on the
-// Vulkan path until Direct render covers the compositor (a scope limit, not a
-// refusal). Measured: GB7.1 Metal 9249 on the Direct device vs 4712 for a plain
+// Rows 2 and 3 (direct_defaults.h): request compute ray queries for every
+// process. WindowServer still defaults to the hybrid render frontend.
+// Measured: GB7.1 Metal 9249 on the Direct device vs 4712 for a plain
 // launch on the hybrid Vulkan device with Direct compute (owner 12-15: Direct-first).
 #define PIANO_DIRECT_DEFAULT_RENDER 1
 #define PIANO_DIRECT_DEFAULT_RT 1
@@ -176,7 +175,7 @@ inline constexpr char native_adreno_direct_rt_knob[] = "PIANO_METAL_DIRECT_RT";
 
 // The same order as row 1: a set environment value decides alone ("1" on,
 // anything else off); else the last boot-arg token KNOB=value ("1" on, anything
-// else off); else the shipped default, which WindowServer does not get.
+// else off); else the shipped default for the requested feature.
 static inline bool native_adreno_direct_knob_enabled(
     std::string_view knob, bool shipped_default, std::optional<std::string_view> environment,
     std::string_view boot_args, std::string_view program)
@@ -188,7 +187,8 @@ static inline bool native_adreno_direct_knob_enabled(
     while (true) {
         const auto start = boot_args.find_first_not_of(whitespace);
         if (start == std::string_view::npos)
-            return requested.value_or(shipped_default && program != native_adreno_direct_compute_default_off_program);
+            return requested.value_or(shipped_default &&
+                (knob == native_adreno_direct_rt_knob || program != native_adreno_direct_compute_default_off_program));
         boot_args.remove_prefix(start);
         const auto token = boot_args.substr(0, boot_args.find_first_of(whitespace));
         if (token.size() > knob.size() && token.compare(0, knob.size(), knob) == 0 && token[knob.size()] == '=')

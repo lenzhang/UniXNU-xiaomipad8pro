@@ -179,7 +179,7 @@ static void process_reader()
     unsetenv(native_adreno_direct_render_knob);
 }
 
-// (d) Rows 2 and 3 resolve like row 1, and WindowServer keeps the Vulkan path unless asked.
+// (d) The compositor render default is independent of compute ray queries.
 static void render_and_rt()
 {
     REQUIRE(PIANO_DIRECT_DEFAULT_RENDER == 1);
@@ -189,7 +189,8 @@ static void render_and_rt()
         REQUIRE(native_adreno_direct_render_enabled(nullopt, nullopt, "debug=0x14e", program));
     }
     constexpr auto compositor = "WindowServer";
-    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "", compositor));
+    REQUIRE(native_adreno_direct_rt_enabled(nullopt, "", compositor));
+    REQUIRE(!native_adreno_direct_rt_enabled(nullopt, "PIANO_METAL_DIRECT_RT=0", compositor));
     REQUIRE(!native_adreno_direct_render_enabled(nullopt, nullopt, "", compositor));
     REQUIRE(native_adreno_direct_rt_enabled("1", "", compositor));
     REQUIRE(native_adreno_direct_render_enabled(nullopt, "1", "", compositor));
