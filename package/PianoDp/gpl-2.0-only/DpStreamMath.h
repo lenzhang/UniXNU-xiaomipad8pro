@@ -4,6 +4,8 @@
 // 8 bpc RGB without DSC or FEC. The results are bit for bit Linux's (tests/dp_d0_host.cpp).
 // Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
 // Copyright 2009 Red Hat Inc. (drm_fixed.h: MIT); Copyright (C) 2009 emlix GmbH; Copyright (C) 2019 Trent Piepho
+// The PHY spread compensation below is adapted from sqlsec/Snapdragon-Hackintosh (MIT, Copyright (c) 2026 sqlsec and the
+// Snapdragon Hackintosh contributors), commits d26a3e95fbffde242ab4c4a8cc973cf81fafeb09; see package/PianoDp/UPSTREAM.
 #pragma once
 #include <stdint.h>
 
@@ -12,6 +14,15 @@ namespace sm8750dp {
 struct DpFraction {
   uint32_t m = 0, n = 0;   // both 16 bits
 };
+
+// The QMP PHY always spreads its link clock down by 0.223 % on average (SSC in the DP serdes tables): a 120.000 Hz mode was
+// measured at 119.732 Hz on HBR3, and macOS paces frames by the advertised rate. The pixel RCG, MSA M/N and TU therefore
+// use a pixel clock raised by this spread, which the PHY's spread takes off again: 120.000 Hz on average.
+constexpr uint32_t kDpSpreadPpm = 2235;
+constexpr uint32_t dpSpreadKhz(uint32_t khz)
+{
+  return khz + uint32_t((uint64_t(khz) * kDpSpreadPpm + 500000u) / 1000000u);
+}
 
 // rational_best_approximation(parent, clock) with 16-bit terms: the convergent or semi-convergent nearest to clock / parent.
 inline DpFraction dpPixelFraction(uint32_t clockKhz, uint32_t parentKhz)

@@ -30,6 +30,7 @@ static constexpr DpTiming k1440p120{497750, 2560, 160, 48, 32, 1440, 85, 3, 5, t
 static constexpr DpTiming k4k30{297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
 static constexpr DpTiming k4k60Rb{533250, 3840, 160, 48, 32, 2160, 62, 3, 5, true, false};
 static constexpr DpTiming k4k60Cta{594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+static constexpr DpTiming k4k120Cta{1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
 
 using Block = std::array<uint8_t, kEdidBlockBytes>;
 using Descriptor = std::array<uint8_t, 18>;
@@ -157,8 +158,8 @@ static void testEdidTimings()
   auto fullBase = baseBlock(k1080p60, 3);
   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
   seal(fullBase.data());
-  Block fullCta{2, 3, 13, 2, 0x48, 16, 93, 94, 95, 97, 98, 105, 107};
-  for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
+  Block fullCta{2, 3, 15, 2, 0x4a, 16, 93, 94, 95, 97, 98, 105, 107, 118, 120};
+  for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
@@ -175,6 +176,41 @@ static void testEdidTimings()
   seal(emptyCta.data());
   const auto empty = wireEdid({baseBlock(k1080p60, 1), emptyCta});
   CHECK(parseEdid(empty.data(), empty.size(), info) == Edid::Ok && info.modeCount == 1);
+}
+
+// CTA-861 short video descriptors 118 and 120: the two 4K120 picture aspects at 1188 MHz (SVD 119 is 100/120 Hz).
+static void testCta4k120()
+{
+  for (uint8_t vic : {uint8_t(118), uint8_t(120)}) {
+    Block cta{2, 3, 6, 0, 0x41, vic};
+    seal(cta.data());
+    const auto bytes = wireEdid({baseBlock(k1080p60, 1), cta});
+    EdidInfo info;
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok);
+    CHECK(info.modeCount == 2 && info.hasVic(vic) && info.modes[1].vic == vic);
+    CHECK(sameTiming(info.modes[1].timing, k4k120Cta) && validDpTiming(k4k120Cta));
+  }
+  // Both picture aspects in one block parse to two entries; a YCbCr 4:2:0-only VDB (tag 7, extended tag 0x0e) is not an RGB entry.
+  Block both{2, 3, 7, 0, 0x42, 118, 120};
+  seal(both.data());
+  const auto two = wireEdid({baseBlock(k1080p60, 1), both});
+  EdidInfo info;
+  CHECK(parseEdid(two.data(), two.size(), info) == Edid::Ok && info.modeCount == 3);
+  CHECK(info.hasVic(118) && info.hasVic(120) && sameTiming(info.modes[1].timing, k4k120Cta) &&
+        sameTiming(info.modes[2].timing, k4k120Cta));
+  Block y420{2, 3, 7, 0, 0xe2, 0x0e, 118};
+  seal(y420.data());
+  const auto only420 = wireEdid({baseBlock(k1080p60, 1), y420});
+  CHECK(parseEdid(only420.data(), only420.size(), info) == Edid::Ok && info.modeCount == 1 && !info.hasVic(118));
+
+  // 1188 MHz x 24 bits is 28.512 Gbit/s, more than four HBR3 lanes carry (25.92 Gbit/s): the mode is parsed but not offered
+  // on Piano's one-pixel-a-clock RGB stream; the 1080p60 timing beside it is.
+  EdidInfo edid;
+  edid.modeCount = 2;
+  edid.modes[0] = {k4k120Cta, 120};
+  edid.modes[1] = {k1080p60, 16};
+  const auto modes = buildDpExternalModes(edid, {kDpHbr3Khz, 4}, DpPixelFormat::Rgb8, kDpHbr3Khz);
+  CHECK(modes.count == 1 && modes.modes[0].pixelHz == 148500000);
 }
 
 static void testMalformedEdid()
@@ -898,6 +934,15 @@ static void testStreamMath()
   const DpTransferUnit wide = dpTransferUnit(533250, 3840, 160, kDpHbr3Khz, 2), one = dpTransferUnit(241500, 2560, 160, kDpHbr3Khz, 2);
   CHECK(wide.tu == 0x1f && wide.validBoundary == 0xc0020 && wide.validBoundary2 == 0x23003f);
   CHECK(one.tu == 0x23 && one.validBoundary == 0x260011 && one.validBoundary2 == 0x910021);
+  // The PHY spreads its link clock down by 0.223 %: the pixel clock is programmed 0.2235 % up, so the stream runs at the
+  // advertised rate (a 120.000 Hz mode had been measured at 119.732 Hz on HBR3).
+  CHECK(dpSpreadKhz(0) == 0 && dpSpreadKhz(148500) == 148832 && dpSpreadKhz(533250) == 534442 && dpSpreadKhz(1188000) == 1190655);
+  for (uint32_t pclk : {533250u, 241500u, 148500u, 1188000u}) {
+    const DpFraction f = dpPixelFraction(dpSpreadKhz(pclk), 1350000);
+    CHECK(f.m && f.n && f.m <= 0xffff && f.n <= 0xffff);
+    const double real = 1350000.0 * f.m / f.n * (1.0 - 0.00223);
+    CHECK(real > pclk * 0.99999 && real < pclk * 1.00001);
+  }
 }
 
 static void testBandwidthMatrix()
@@ -1065,7 +1110,7 @@ static void testExternalModes()
   CHECK(capped.count == DpExternalModes::kMaxModes && !capped.timingId(capped.count));
   // Descending pixel clock; equal clocks keep EDID order (detailed timings before VICs, then index ascending).
   size_t at = 0;
-  for (size_t pair = 14; at < capped.count; --pair) {
+  for (size_t pair = EdidInfo::kMaxModes / 2 - 1; at < capped.count; --pair) {
     for (const size_t source : {2 * pair, 2 * pair + 1}) {
       if (at >= capped.count) break;
       CHECK(capped.modes[at].pixelHz == edid.modes[source].timing.pixelKhz * 1000);
@@ -1439,6 +1484,7 @@ static void testQmpTables()
 int main()
 {
   testEdidTimings();
+  testCta4k120();
   testMalformedEdid();
   testHdmiVsdb();
   testDisplayId();

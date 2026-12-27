@@ -110,7 +110,7 @@ struct EdidTile {
 
 struct EdidInfo {
   // Four base DTDs, up to six per extension, and one entry per supported VIC.
-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 10;
   static constexpr size_t kNoMode = ~size_t(0);
   size_t preferredMode = kNoMode; // base-block first DTD when the preferred-timing feature bit (byte 24 bit 1) is set
   char manufacturer[4]{};
@@ -203,6 +203,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
+    case 118: case 120: return {1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     default: return {};
   }
 }

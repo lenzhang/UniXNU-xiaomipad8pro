@@ -29,11 +29,16 @@ inline StreamPlan planStream(DpLink link, const DpExternalTiming &mode)
 {
   DpQmpPhySettings phy;
   const uint32_t khz = mode.pixelHz / 1000;
-  if (!validDpLink(link) || !lookupDpQmpPhy(link.rateKhz, {}, phy) || !khz || khz > phy.rate->vco_div_clk_hz / 1000) return {};
-  const auto clock = sm8750dp::dpPixelFraction(khz, phy.rate->vco_div_clk_hz / 1000);
+  if (!validDpLink(link) || !lookupDpQmpPhy(link.rateKhz, {}, phy) || !khz) return {};
+  const uint32_t vcoKhz = phy.rate->vco_div_clk_hz / 1000;
+  // The PHY's link clock (and its vco_div) runs 0.223 % slow on average: program the pixel RCG and size the TU for the
+  // raised pixel clock, and MSA M/N (from the same fraction) follows it, so the sink sees the advertised 120.000 Hz.
+  const uint32_t wanted = sm8750dp::dpSpreadKhz(khz);
+  if (wanted > vcoKhz) return {};
+  const auto clock = sm8750dp::dpPixelFraction(wanted, vcoKhz);
   const auto &h = mode.horizontal;
   return {link, mode, clock, sm8750dp::dpMvidNvid(clock, link.rateKhz),
-          sm8750dp::dpTransferUnit(khz, h.active, h.total - h.active, link.rateKhz, link.lanes)};
+          sm8750dp::dpTransferUnit(wanted, h.active, h.total - h.active, link.rateKhz, link.lanes)};
 }
 
 } // namespace pianodp

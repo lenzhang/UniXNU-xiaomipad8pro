@@ -697,7 +697,12 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   // the timing staging (DpuMdpClock.h, docs/drivers/dpu-m3-144.md "MDP clock ownership"). PianoDpu writes no rail vote (PianoDp owns
   // the PIANO_MM_DISPLAY slot): it reads the live level and fails closed when that read fails or reads below NOM_L1. A step that
   // cannot lock writes PLL0's previous L and ALPHA back and refuses the switch too: the current mode is kept, nothing was staged.
-  const bool restoreLowerVote = o.runtime && o.nativeModes && hz == kHighModeHz && r.from != kHighModeHz;
+  // A fast (144 Hz) mode raises the core to 575 MHz before its timing is staged. Whatever does not commit that timing (a
+  // refusal before staging, a failed stage or a verified rollback) puts the clock and its vote back too: a prepared fast
+  // mode that never starts restores them.
+  const bool raisedHigh = hz == kHighModeHz && r.from != kHighModeHz;
+  const bool votedHigh = hz == kHighModeHz && !o.allowUnqualified;
+  const bool restoreLowerVote = o.runtime && o.nativeModes && raisedHigh;
   const auto releaseHighVote = [&](const Mode &mode) {
     // Keep a safe vote for the restored or newly committed scanout. If the clock
     // could not be lowered, keep the high vote until another verified transition.
@@ -707,14 +712,14 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   if (hz == kHighModeHz) {
     if (!io.mmcxAtNomL1()) {
       r.why = "MMCX is below NOM_L1 (vlvl 0x140) for the 575 MHz MDP corner";
-      if (restoreLowerVote) releaseHighVote(previous);
+      if (restoreLowerVote || votedHigh) releaseHighVote(previous);
       return r;
     }
     const auto step = io.stepMdpClock(mdpclock::kHighMdpHz);
     if (!step.ok) {
       r.why = step.why;
       r.clockUnsafe = step.retuneStarted && !step.restored;
-      if (restoreLowerVote && !r.clockUnsafe) releaseHighVote(previous);
+      if ((restoreLowerVote || votedHigh) && !r.clockUnsafe) releaseHighVote(previous);
       return r;
     }
   }
@@ -725,7 +730,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
       r.clockUnsafe = step.retuneStarted && !step.restored;
       if (o.nativeModes && r.clockUnsafe) r.why = "the MDP clock could not be restored";
     }
-    if (o.runtime && o.nativeModes) releaseHighVote(mode);
+    if ((o.runtime && o.nativeModes) || (raisedHigh && votedHigh)) releaseHighVote(mode);
   };
   if (r.from == hz) {
     r.why = verifyRate(io, before[0], r.rate, nullptr, &r.underruns, o.initialCadence ? &r.cadenceAttempts : nullptr, &r.bondedMotion);
@@ -733,6 +738,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
   }
   if (!o.runtime && !io.clearModeUnderruns()) {
     r.why = "could not clear stale INTF underrun status";
+    if (raisedHigh) stepDown(previous);
     return r;
   }
   bool commandTriggered = false;
@@ -772,7 +778,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     // clock can continue driving the lower mode if the step to 532 MHz fails.
     if (!r.why && r.from == kHighModeHz && hz != kHighModeHz) {
       stepDown(*target);
-    } else if (r.why && restoreLowerVote) {
+    } else if (r.why && (restoreLowerVote || raisedHigh)) {
       stepDown(previous);
     }
     return r;
@@ -836,7 +842,7 @@ Result switchTiming(Io &io, unsigned hz, const Options &o, Replay replay = noCol
     else
       r.restoreWhy = verifyCombined(before);
   }
-  if (!r.restoreWhy && restoreLowerVote) {
+  if (!r.restoreWhy && (restoreLowerVote || raisedHigh)) {
     stepDown(previous);
     if (r.clockUnsafe) r.restoreWhy = r.clockWhy;
   }

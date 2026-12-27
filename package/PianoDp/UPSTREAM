@@ -107,3 +107,16 @@ BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
   Local differences: Piano's training, tickets, route replay and USB-C arbiter stay; HBR2 is the board's limit.
   The port's one owner, 9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5 and 387a5fbac7e0f191c4e71a40f6877f4610c178c8: PianoDp works in the passes of
   PianoUsbHost (PianoUsbcPort.h). samePlug() in DpConnector.h is the comparison of drivers/soc/dp/DpOutput.h, reconcile(); no source copied.
+
+CTA-861 4K120 (2026-12-27), yzddmr6/onepluspad-2pro-macos PR #939, 84264bf217bbc8a334934c104c40ac61879ac72a (base 9bf2fb5f2614145f7f07bc8c56ad92dfb0860225),
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/dp/DpEdid.h -> DpEdid.h: CTA short video descriptors 118 and 120 (4K 3840x2160 at 120 Hz, 1188 MHz, 4400x2250 raster)
+  and kMaxModes 4 + 3 * 6 + 10 for the extra VIC timings; drivers/soc/dp/tests/dp_d0_host.cpp -> tests/dp_d0_host.cpp: ten SVDs in the
+  full CTA block, and testCta4k120 for both picture aspects, a 4:2:0-only VDB and the mode builder's 28.512 Gbit/s HBR3 refusal.
+
+PHY downspread compensation (2026-12-27; host-tested), sqlsec/Snapdragon-Hackintosh d26a3e95fbffde242ab4c4a8cc973cf81fafeb09 (MIT,
+Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors), tools/stage1-kc/native-display/X1ETypecDp.h:
+  kDpSpreadPpm = 2235, dpSpreadKhz and the raised pixel clock for the RCG, MSA M/N and TU -> gpl-2.0-only/DpStreamMath.h (dpSpreadKhz)
+  and gpl-2.0-only/DpTransport.h (planStream: 0.2235 % up, the PHY's 0.223 % down; MSA M/N from the same fraction). tests/dp_d0_host.cpp
+  testStreamMath and tests/dp_sm8750_host.cpp testTransport, testPlanStream and testPixelAndStream updated; tests/dp_connect_retry_fixture.cpp
+  expects the compensated observation line.

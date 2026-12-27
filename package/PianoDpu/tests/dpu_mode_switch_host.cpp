@@ -194,6 +194,52 @@ void clockAndRail()
   checkMode(io, 120);
 }
 
+// A fast mode (144 Hz) raises the MDP clock to 575 MHz before its timing is staged. A refusal before the timing is touched,
+// a failed stage and a verified rollback all put the clock and its vote back: the prepared fast mode never started.
+void fastModeAbortRestoresClock()
+{
+  struct NoClear : model::Dpu {
+    explicit NoClear() : model::Dpu(model::modeSwitchFixture()) {}
+    bool clearModeUnderruns()
+    {
+      irqUnderruns = 0;
+      return false;
+    }
+  };
+  const m::Options fixed144{.fixedHz = m::kHighModeHz};
+  {
+    NoClear io;
+    const auto r = m::switchTiming(io, 144, fixed144);
+    CHECK(r.why && std::strcmp(r.why, "could not clear stale INTF underrun status") == 0);
+    CHECK(!r.timingTouched && !r.reverted && !r.clockWhy && !r.clockUnsafe);
+    checkMode(io, 120);
+    CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l && io.regs[mdpclock::kAlpha] == mdpclock::kInherited.alpha);
+    CHECK(io.clockSteps.size() == 2 && io.clockSteps[0].ok && io.clockSteps[1].ok && io.clockSteps[1].writes == 4);
+    CHECK(io.bandwidthVotes.size() == 2);   // the 144 MHz vote, then the 120 Hz panel's vote restored
+  }
+  {
+    auto io = model::modeSwitchFixture();
+    io.dropStore = intfReg(2, kIntfProgFetch);
+    io.dropValue = 0x106da1;
+    io.dropCount = 1;
+    const auto r = m::switchTiming(io, 144, fixed144);
+    CHECK(r.why && r.reverted && r.timingTouched && !r.restoreWhy && !r.clockWhy && !r.clockUnsafe);
+    checkMode(io, 120);
+    CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l && io.regs[mdpclock::kAlpha] == mdpclock::kInherited.alpha);
+    CHECK(io.clockSteps.size() == 2 && io.clockSteps[0].ok && io.clockSteps[1].ok && io.clockSteps[1].writes == 4);
+    CHECK(io.bandwidthVotes.size() == 2);
+  }
+  // The rail read refuses 144 before the step: the clock stays put and the vote is released.
+  {
+    auto io = model::modeSwitchFixture();
+    io.mmcxVlvl = 0x100;
+    const auto r = m::switchTiming(io, 144, fixed144);
+    CHECK(r.why && std::strcmp(r.why, "MMCX is below NOM_L1 (vlvl 0x140) for the 575 MHz MDP corner") == 0);
+    CHECK(io.clockSteps.empty() && io.bandwidthVotes.size() == 2);
+    CHECK(io.regs[mdpclock::kL] == mdpclock::kInherited.l);
+  }
+}
+
 void allPairs()
 {
   for (bool boe : {true, false}) {
@@ -574,7 +620,7 @@ void fixed144Boot()
     auto starved = io;
     const auto restored = m::switchTiming(starved, 144, options);
     CHECK(restored.why && restored.reverted && restored.from == from && !restored.restoreWhy);
-    CHECK(restored.underruns == kUnderrunBits && starved.bandwidthVotes.size() == 1);
+    CHECK(restored.underruns == kUnderrunBits && starved.bandwidthVotes.size() == 2);   // the 144 MHz vote, then the restored rate
     checkMode(starved, from);
 
     io.votedMinFetchLineNs = 2900;
@@ -1015,6 +1061,7 @@ int main()
 {
   pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   clockAndRail();
+  fastModeAbortRestoresClock();
   allPairs();
   repeatedSwitches();
   refusals();

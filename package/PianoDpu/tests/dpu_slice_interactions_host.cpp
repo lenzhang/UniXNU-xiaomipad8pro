@@ -787,7 +787,7 @@ void testDailyCombo(unsigned hz, bool switchFrom60, bool failReadback)
   });
   CHECK(switched.timingTouched == (switchFrom60 || hz == 144));
   CHECK(invalidations == unsigned(switched.timingTouched) && replays == invalidations);
-  CHECK(hz == 144 ? io.bandwidthVotes.size() == 1 : io.bandwidthVotes.empty());
+  CHECK(hz == 144 ? io.bandwidthVotes.size() == (failReadback ? 2u : 1u) : io.bandwidthVotes.empty());   // failed fast mode restores the vote
   CHECK(flip::sameTarget(flipper.current, originalTarget) && hw.active == originalPipes);
   CHECK(bool(switched.why) == failReadback && switched.reverted == failReadback && !switched.restoreWhy);
   const unsigned verifiedHz = failReadback ? switched.from : hz;

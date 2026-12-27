@@ -246,13 +246,14 @@ void testFailures()
 
 void testTransport()
 {
+  // The pixel clock, MSA M/N and TU carry the PHY's 0.2235 % spread compensation (DpStreamMath.h's dpSpreadKhz).
   struct Vector { uint32_t khz, lanes, width, total, m, n, size, boundary, moderation; };
   for (auto v : {
-      Vector{74250, 2, 1280, 1650, 8965, 65200, 0x3e, 0x0058000d, 0},
-      Vector{148500, 2, 1920, 2200, 17985, 65400, 0x1f, 0x0026000e, 0x0041001b},
-      Vector{241500, 2, 2560, 2720, 28980, 64800, 0x34, 0x00200024, 0x00450047},
-      Vector{297000, 2, 3840, 4400, 36025, 65500, 0x27, 0x000f0021, 0},
-      Vector{594000, 4, 3840, 4400, 72050, 65500, 0x27, 0x000b0021, 0}}) {
+      Vector{74250, 2, 1280, 1650, 0x3467, 0x17c42, 0x2a, 0x490009, 0x180011},
+      Vector{148500, 2, 1920, 2200, 0x6e0f, 0x18f52, 0x2a, 0x310012, 0x270023},
+      Vector{241500, 2, 2560, 2720, 0x4eca, 0xafc8, 0x39, 0x1c0027, 0},
+      Vector{297000, 2, 3840, 4400, 0xdc1e, 0x18f52, 0x2a, 0x140024, 0x450047},
+      Vector{594000, 4, 3840, 4400, 0x1b2fb, 0x18a8e, 0x2a, 0x100024, 0x450047}}) {
     const DpExternalTiming mode{{uint16_t(v.total), uint16_t(v.width), 44, 100, 0, true}, {1125, 1080, 5, 36, 4, true},
                                 v.khz * 1000, 60u << 16};
     const DpLink link{540000, v.lanes};
@@ -265,6 +266,20 @@ void testTransport()
   auto mode = kTest1080p60;
   mode.pixelHz = 0;
   CHECK(!planStream({540000, 2}, mode));
+
+  // A 120.000 Hz mode (the tablet's panel rate): the programmed pixel clock runs 0.2235 % high and the PHY's 0.223 %
+  // spread takes it off again; the TU is sized for the raised clock, so the sink sees the advertised rate.
+  auto fast = kTest1080p60;
+  fast.pixelHz = 533250000;
+  fast.horizontal = {4400, 3840, 88, 296, 176, true};
+  fast.vertical = {2250, 2160, 10, 72, 8, true};
+  const DpLink fastLink{kDpHbr2Khz, 4};
+  const auto plan = planStream(fastLink, fast);
+  CHECK(plan.clock.m && plan.clock.n && plan.mn.m && plan.mn.n && plan.tu.tu);
+  const double real = 1350000.0 * plan.clock.m / plan.clock.n * (1.0 - 0.00223);
+  CHECK(real > 533250.0 * 0.99999 && real < 533250.0 * 1.00001);
+  CHECK(plan.tu.tu == sm8750dp::dpTransferUnit(sm8750dp::dpSpreadKhz(533250), 3840, 560, kDpHbr2Khz, 4).tu);
+  CHECK(plan.matches(fastLink, fast) && !plan.matches({kDpHbr3Khz, 4}, fast));
 }
 
 void testPixelAndStream()
@@ -300,7 +315,10 @@ void testPixelAndStream()
       CHECK(!ops.release(ops.mmio.context, DpResource::LinkClocks));
       if (!blocked) {
         const auto clock = pixelClock(plan.clock.m, plan.clock.n);
-        CHECK(clock.m == 11 && uint16_t(~clock.n) == (rate == 162000 ? 60 : 100) - 11);   // 148.5 of 810 or 1350 MHz
+        CHECK(clock.cfg == 0x2201 && clock.m == plan.clock.m && uint16_t(~clock.n) == plan.clock.n - plan.clock.m &&
+              uint16_t(~clock.d) == plan.clock.n);
+        const double real = (rate == 162000 ? 810000.0 : 1350000.0) * plan.clock.m / plan.clock.n * (1.0 - 0.00223);
+        CHECK(real > 148500.0 * 0.99999 && real < 148500.0 * 1.00001);
         CHECK(hw.regs[rcg + kRcgCfg] == 0x2201 && hw.regs[pixel] == 1);
         CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 2 && !hw.regs[kDpP0 + kP0DscDto] && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
         CHECK((hw.regs[kLink + kLinkConfigCtrl] & 1) && hw.regs[kLink + kLinkMisc] == 0x21);

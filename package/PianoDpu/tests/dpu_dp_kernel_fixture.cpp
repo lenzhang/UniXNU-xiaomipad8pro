@@ -459,6 +459,19 @@ void checkFailures()
     hw.calls.clear();
     CHECK(request(Action::connect).result == Result::backend && hw.calls == c.calls && restored());
   }
+  // The same failures of a fast mode that raised the MDP core clock before it never started: the clock returns to the
+  // inherited 532 MHz and the DP bandwidth vote goes back with it.
+  Connection fast = uhd;
+  fast.mode.horizontal = {2640, 2560, 32, 40, 8, true};
+  fast.mode.vertical = {1543, 1440, 8, 6, 89, false};
+  fast.mode.pixelHz = 540000000;
+  CHECK(minimumMdpHz(external::timing(fast.mode)) == kMdpHighHz);
+  for (const auto &c : cases) {
+    hw.fail = c.fail;
+    hw.calls.clear();
+    CHECK(request(Action::connect, fast).result == Result::backend && hw.calls == c.calls && restored());
+    CHECK(gLive.coreClock().mdpHz == inheritedHz && (hw.actualVote & 0x3fffffffu) == savedVote);
+  }
   // The link's clocks do not go down: held, and the next try finishes.
   hw.fail = "";
   CHECK(request(Action::connect).result == Result::ok);

@@ -61,4 +61,5 @@ Apple's APFS's (not verified), kept until shown unused. The piano arguments (`na
 Nothing in the native collection reads them: `offline-hid-input`, `offline-hid-home`, `offline-key-events`, `sheng-aks`,
 `sheng-aks-sls` (only a key-store kext the native set does not link), `ml-timeout-lock-scale`, `ml-timeout-lock-panic-scale`,
 `ca-triple-buffer`, `ca-free-wakeup` (the VM-era Metal plugin's; since 2026-12-14 the installed NativeAdrenoMetal turns both on in
-WindowServer without an argument, installed-lineage plugin 0018). The VM's device arguments were never in a native image.
+WindowServer without an argument, installed-lineage plugin 0018; plugin 0019 reads each display's refresh from
+`-minimumFrameTime`). The VM's device arguments were never in a native image.
