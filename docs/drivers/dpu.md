@@ -50,7 +50,7 @@ hypervisor family, "K90" = an SM8750 phone). Every offset is in `package/PianoDp
 | DCS mode | the panel's commands go in low power (MIPI_DSI_MODE_LPM), on both links (DSI0 then DSI1) | panel | verified (source) |
 | Panel sleep | off: 0x28, 20 ms, 0x10, 100 ms; on: 0x11, 120 ms, 0x29, 10 ms; the stock term sequence is the same (05 28, FF 14, 05 10, FF 64) | panel, XML | verified (sources) |
 | DSI timing shadow | SunUEFI's working patch: DB mode base + 0x1ec, timing flush + 0x1e8 (msm-relative 0x1e8/0x1e4); downstream's list as the UniXNU ports read it: + 0x1e8 / + 0x1e4, with + 0x1ec the TPG FIFO reset PeripheralIO pulses | SunUEFI, PeripheralIO | **conflicting: needs-boot** (`piano-dpu-refresh-db` selects; default SunUEFI's) |
-| macOS's colour inputs | `swap_set_color_matrix`: IOMFBColorFixedMatrix taken as 9 × u64 S31.32, [output][input], 1.0 = 1 << 32 (Asahi's DCP driver sends that layout for the same-named type); `set_gamma_table`: IOMFBGammaTable taken as 3 × (1 + 256) u32, 0xc0c bytes (iOS night-light tools' layout) | Asahi, GammaThingy (facts) | **inferred: needs-boot (B1d-0 logs the raw bytes)** |
+| macOS's colour inputs | `swap_set_color_matrix`: IOMFBColorFixedMatrix is not a bare 9 × u64: the identity arrives as 0 0 0, 1 0 0, 0 1 0 in its first 72 bytes (pad1, 2026-12-27), so it is logged and not applied; `set_gamma_table`: IOMFBGammaTable taken as 3 × (1 + 256) u32, 0xc0c bytes (iOS night-light tools' layout) | Asahi, GammaThingy (facts) | **inferred: needs-boot (B1d-0 logs the raw bytes)** |
 
 ## 3. Ubuntu as the specification
 
@@ -221,7 +221,7 @@ the DSI shadow offsets are confirmed by B1a's raw `timing words`.
 +0x10/+0x14/+0x18, input G at +0x1c/+0x20/+0x24, and input B at +0x28/+0x2c/+0x30. Enable is +0 bit 0.
 CTL_DSPP0/1_FLUSH bit 4 and CTL_FLUSH bit 29 latch the words with the frame. A warm white point can use a diagonal
 (e.g. 3400 K ≈ 1.0, 0.73, 0.45). macOS reaches the display through IOMFB's `swap_set_color_matrix` (slot
-343), a stub in NativeGopDisplay unless `piano-dpu-pcc` is given, and ColorSync's ICC blocks. `set_gamma_table` (slot 307)
+343), which NativeGopDisplay logs but does not apply (its layout is not a bare 3x3), `set_matrix` (Night Shift), and ColorSync's ICC blocks. `set_gamma_table` (slot 307)
 stays a stub: its table is opaque and unsized, so no driver reads it.
 A per-channel linear gamma ramp maps onto a PCC diagonal. A non-linear one needs GC v2 via REGDMA.
 Re-applied at display-on; no CPU cost per frame. Needs the DSPP in ABL's path (B1a reads the PCC/GC enables; LM n → DSPP n is the
@@ -393,7 +393,7 @@ request and wakes the slices' thread):
 |---|---|---|
 | `PianoDpuSwap` | NativeGopDisplay's `program_hardware_gated`, each frame shown (`piano-dpu-refresh=auto`) | none |
 | `PianoDpuMode` | NativeGopDisplay startup, synchronously (`piano-dpu-modes=1`, `=120` or `=144`) | p1 = configured fixed rate, p2 = optional `unsigned *` for the verified rate |
-| `PianoDpuColorMatrix` | NativeGopDisplay's `swap_set_color_matrix`, each new matrix of a function (`piano-dpu-pcc`) | p1 = the 72 bytes, p2 = the function, p3 = the third argument |
+| `PianoDpuColorMatrix` | NativeGopDisplay's `set_block` 0x33, the ICC matrix (`piano-dpu-pcc`) | p1 = the 72 bytes, p2 = the function, p3 = the third argument |
 | `PianoDpuGammaTable` | NativeGopDisplay's `set_block` 0x34, the decoded ICC curve | p1 = the words, p2 = 771 |
 | `PianoDpuPanel` | NativeGopDisplay's copy worker, synchronously, outside the display gate (`piano-dpu-panel=1`) | p1 = on |
 
@@ -429,7 +429,7 @@ All from the IOMobileFramebufferLegacy hooks (the 27.0.1 ABI generated at build 
 | `piano-dpu-refresh-idle=MS`, `-burst=N`, `-window=MS`, `-dwell=MS` | 1000, 2, 250, 200 | the policy |
 | `piano-dpu-idle-refresh=N` | 1 with the built-in presentation pair, otherwise 0 | §4.8 idle refresh under `piano-dpu-modes=120`: bit 0 display off → `dark_hz`, bit 1 lit static → `idle_hz`, bit 2 burst rule, bit 3 content rate (60 Hz at <= 60 swaps/s); live through `machdep.piano_dpu_idle_refresh` |
 | `piano-dpu-idle-hz=HZ`, `-idle-dark-hz=HZ`, `-idle-ms=MS`, `-idle-deep-ms=MS` | 60, 30, 1100, 0 | its parameters (a 120 Hz VFP-family rate 10..120; 100..600000 ms; 0..600000 ms), live through the matching `machdep.piano_dpu_idle_*` |
-| `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once, then macOS's colour matrices and the ICC blocks (NativeGopDisplay logs and forwards `swap_set_color_matrix` and `set_block`) |
+| `piano-dpu-pcc=1` | 0 | B1d: the PCC as found written once, then the ICC blocks (NativeGopDisplay forwards `set_block`; `swap_set_color_matrix` is only logged) |
 | `native-gop-display-night-shift=1` | 0 | M4 location-9 matrix and brightness correction on DSPP0/1 (§4.4.1) |
 | `piano-dpu-pcc-encode=0`, `piano-dpu-pcc-negative=1` | 1, 0 | a diagonal as sent (default: linear → encoded); negative coefficients as two's complement (default: clamped) |
 | `piano-dpu-pcc-test=R,G,B` | none | a test diagonal in thousandths written as the PCC's values after the start (0..4000 each) |

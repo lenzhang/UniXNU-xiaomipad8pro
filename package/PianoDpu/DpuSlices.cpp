@@ -13,8 +13,8 @@
 //   piano-dpu-refresh-db=0|1|2           the DSI timing shadow: 1 SunUEFI's place (default), 2 downstream's, 0 none (TOTAL directly)
 //   piano-dpu-refresh-test=N             first N round trips 120 -> 60 -> 120, one second at each rate (stops at an anomaly)
 //   piano-dpu-refresh-idle=MS, -burst=N, -window=MS, -dwell=MS   the policy (1000, 2, 250, 200)
-//   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start, then macOS's colour
-//                                        matrices (NativeGopDisplay forwards swap_set_color_matrix) and the ICC curve, fitted
+//   piano-dpu-pcc=1                      the PCC as found (the identity, normally) written once at the start, then ColorSync's
+//                                        ICC matrix and curve (NativeGopDisplay forwards set_block), fitted
 //   piano-dpu-pcc-encode=0               a diagonal as macOS sends it (default: from linear light to the encoded values)
 //   piano-dpu-pcc-negative=1             negative coefficients as two's complement S3.15 (default: clamped to 0)
 //   piano-dpu-pcc-test=R,G,B             a diagonal in thousandths written as the PCC's values after the start (e.g. 1000,1000,500)
