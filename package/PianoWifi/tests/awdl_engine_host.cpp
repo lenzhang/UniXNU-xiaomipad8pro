@@ -797,6 +797,25 @@ static void sleepDuringData()
   CHECK(e.idle() && e.staConnected && e.staHomeFreq == 2437);
 }
 
+// The stack's burst for one visit outgrows the radio's 16 slots: the stage holds it, in order, until the ladder comes round.
+static void stagedBurst()
+{
+  auto stage = std::make_unique<AwdlTxStage>();
+  auto radio = std::make_unique<AwdlDataQueue>();
+  stage->update(true, true);
+  uint8_t eth[60] = {};
+  for (unsigned i = 0; i < 128; ++i) {
+    eth[14] = uint8_t(i);
+    CHECK(stage->queue.push(eth, sizeof eth, 10));
+  }
+  CHECK(!stage->queue.push(eth, sizeof eth, 10) && stage->queue.droppedFull == 1);
+  for (unsigned i = 0; i < 128; ++i) {
+    CHECK(stage->moveOne(*radio, 11) && radio->at(0).eth[14] == i);
+    radio->popFront();
+  }
+  CHECK(stage->queue.empty());
+}
+
 int main()
 {
   frames();
@@ -809,5 +828,6 @@ int main()
   btCh6CoexAndMonitorWindow();
   fullQueueRejoin();
   sleepDuringData();
-  std::puts("awdl_engine_host: 10/10 (discovery, data, coexistence, queue generations, sleep and rejoin)");
+  stagedBurst();
+  std::puts("awdl_engine_host: 11/11 (discovery, data, coexistence, queue generations, sleep and rejoin)");
 }

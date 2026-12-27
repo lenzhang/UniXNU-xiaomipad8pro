@@ -115,6 +115,7 @@ int main()
   for (unsigned i = 1; i < c.tx.queue.kSlots; ++i)
     REQUEST(1, 0, piano_wifi_awdl_tx_data(&packet, sizeof frame));
   REQUEST(0, -ENOBUFS, piano_wifi_awdl_tx_data(&packet, sizeof frame));
+  CHECK(c.tx.queue.count == 128);
   TELL(0, piano_wifi_awdl_interface_up(&c, 0));
   CHECK(c.tx.queue.full() && c.tx.enabled());
   TELL(1, piano_wifi_awdl_interface_up(&owner, 0));

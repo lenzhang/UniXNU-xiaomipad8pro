@@ -83,8 +83,9 @@ struct AwdlTransport {
 };
 
 // Bounded Ethernet TX queue for awdl0 data frames (lives on heap inside AwdlControl / AwdlPass, never on stack).
-struct AwdlDataQueue {
-  static constexpr uint32_t kSlots = 16u;
+template <uint32_t Slots>
+struct AwdlFrameQueue {
+  static constexpr uint32_t kSlots = Slots;
   static constexpr uint64_t kMaxAgeMs = 700u;
   struct Entry {
     uint64_t queuedMs = 0;
@@ -151,10 +152,14 @@ struct AwdlDataQueue {
   }
 };
 
+using AwdlDataQueue = AwdlFrameQueue<16>;
+
+// The network stack's bursts wait here while the radio serves the station: 128 frames, as WifiAwdlBridge.h's data queue
+// (onepluspad-2pro-macos kAwdlDataQueueCap).
 // The producer never touches the ladder's queue. Remember a down edge until
 // the ladder consumes it, even if BSD has already brought the link back up.
 struct AwdlTxStage {
-  AwdlDataQueue queue;
+  AwdlFrameQueue<128> queue;
   bool up = false, live = false, flush = false;
 
   bool enabled() const { return up && live; }
