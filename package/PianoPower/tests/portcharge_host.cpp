@@ -669,6 +669,66 @@ void votes()
 }
 #endif
 
+// A supply swapped while the system sleeps, shorter than any poll of ours: only the port controller's latched change tells.
+void sleepSwap()
+{
+  gCase = "a supply change inside a sleep";
+  struct {bool change, gone; uint64_t closed;} rows[] = {{false, false, 0}, {true, false, 1}, {false, true, 1}};
+  for (const auto &r : rows) {
+    Bench b;
+    b.settle();
+    auto &h = b.p.fHistory;
+    h.observe(1000, true, false, 1);
+    h.connector(true, false);
+    b.p.fHandover.request(true);
+    b.p.fHandover.update(b.p.fHandover.snapshot(), gNow);
+    CHECK(b.p.fHandover.active());
+    // The UCSI status answer as it arrives during the handover, through the worker's own receive path.
+    auto status = [&](bool connected, bool change) {
+      auto &c = b.p.fContract;
+      piano_contract_init(&c);
+      piano_contract_link(&c, 1);
+      c.initialized = c.enabled = 1;
+      uint8_t request[PIANO_CONTRACT_REQUEST_MAX];
+      const uint32_t seq = c.seq;
+      uint64_t control = 0;
+      for (unsigned i = 0; i < 200 && c.seq == seq; ++i) {
+        const uint32_t n = piano_contract_next(&c, gNow, request);
+        if (!n) {gNow += 200; continue;}
+        const uint32_t op = get32(request + 8);
+        std::vector<uint8_t> m(op == PIANO_CONTRACT_WRITE ? 16 : 64);
+        put32(&m[0], PIANO_CONTRACT_OWNER); put32(&m[4], 1); put32(&m[8], op);
+        if (op == PIANO_CONTRACT_WRITE) control = get32(request + 20);
+        else {
+          m[12] = 0x10; m[13] = 1;
+          const unsigned command = control & 255;
+          if (command == 0x12) c.connector_event = change;   // the CCI named the connector (contract_host.cpp has that path)
+          uint32_t cci = c.stage == PianoContractProbe ? 0 : command == 1 ? 1u << 27 : command == 4 ? 1u << 29 : 1u << 31;
+          if (command == 6) {cci |= 16u << 8; put32(&m[28], 0x4046); m[32] = 1;}
+          else if (command == 0x12) {
+            cci |= 9u << 8;
+            put32(&m[28], (connected ? 1u << 19 | 3u << 16 : 0) | (change ? 1u << 14 : 0));
+            put32(&m[32], connected ? test::fixedRdo(1, 3000) : 0);
+          }
+          put32(&m[16], cci);
+        }
+        gNow += 20;
+        b.deliver(m);
+        b.p.serviceMca(gNow);
+      }
+      CHECK(c.seq != seq && c.status_valid);
+    };
+    if (r.gone) status(false, true);
+    else status(true, r.change);
+    b.p.fHandover.request(false);
+    b.p.fHandover.update(b.p.fHandover.snapshot(), gNow);
+    h.resume(gNow);
+    h.observe(gNow + 100, true, false, 1);              // the same pin, the same Rp
+    std::printf("  change bit %u, disconnect %u during the sleep: sessions closed %llu\n", r.change, r.gone, (unsigned long long)h.count);
+    CHECK(h.count == r.closed && h.active);
+  }
+}
+
 // ---- admission: what the firmware set and the source say, never a name
 void admissionArgs()
 {
@@ -729,7 +789,7 @@ int main(int argc, char **argv)
 #ifdef PORTCHARGE_VOTES
     {"votes", votes},
 #endif
-    {"lifecycle", lifecycle}, {"admission", admission}};
+    {"sleep-swap", sleepSwap}, {"lifecycle", lifecycle}, {"admission", admission}};
   for (const auto &c : cases) {
     if (!only.empty() && only != c.name) continue;
     const unsigned failed = gFailed;
