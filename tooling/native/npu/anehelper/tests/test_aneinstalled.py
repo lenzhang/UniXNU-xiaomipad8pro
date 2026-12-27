@@ -157,6 +157,7 @@ static io_service_t lookup(const char *name) {
 static CFTypeRef property(io_service_t service, CFStringRef key) {
     assert(service == 11 && CFEqual(key, CFSTR("ForwardsWhenReady")));
     checked = 1;
+    if (scenario("stop-before-open")) raise(SIGTERM);
     if (scenario("legacy")) return NULL;
     return CFRetain(scenario("false") ? kCFBooleanFalse : kCFBooleanTrue);
 }
@@ -277,6 +278,11 @@ class Installed(unittest.TestCase):
                 self.assertEqual(calls['release'], calls['open'])
         self.assertEqual(self.invoke('open-error', 1)[0]['close'], 0)
 
+    def test_stop_before_open(self):
+        calls, proc = self.invoke('stop-before-open', 0)
+        self.assertEqual((calls['release'], calls['open']), (1, 0))
+        self.assertIn('stop=1 status=0', proc.stderr)
+
     def test_stop_during_open_retry(self):
         for case in ('term', 'interrupt'):
             with self.subTest(case=case):
@@ -286,7 +292,8 @@ class Installed(unittest.TestCase):
     def test_transient_hello_errors(self):
         for case in ('detached', 'memory', 'ipc', 'empty'):
             with self.subTest(case=case):
-                calls, _ = self.invoke(case, 1)
+                calls, proc = self.invoke(case, 1)
+                self.assertIn('stop=0 status=1', proc.stderr)
                 self.assertEqual((calls['hello'], calls['wait'], calls['close']), (1, 0, 1))
 
     def test_refusal_or_version_mismatch(self):

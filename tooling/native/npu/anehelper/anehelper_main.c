@@ -99,6 +99,10 @@ static int run(void)
                 fprintf(stderr, "no ForwardsWhenReady, leaving control unopened\n");
                 return 0;
             }
+            if (stopping) {
+                IOObjectRelease(service);
+                return 0;
+            }
             io_connect_t conn = IO_OBJECT_NULL;
             kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0, &conn);
             IOObjectRelease(service);
@@ -134,6 +138,6 @@ int main(int argc, char **argv)
     rotate_log();
     fprintf(stderr, "start pid=%d advertise=0 control=%u\n", getpid(), kPianoAneControlVersion);
     int result = run();
-    fprintf(stderr, "exit handled=0 announced=0 stop=%d\n", (int)stopping);
+    fprintf(stderr, "exit handled=0 announced=0 stop=%d status=%d\n", (int)stopping, stopping ? 0 : result);
     return stopping ? 0 : result;
 }
