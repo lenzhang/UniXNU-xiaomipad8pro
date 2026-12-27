@@ -475,7 +475,9 @@ void rolloverAndSleep()
         World w;
         w.rig.submit->line().seed(issued);
         w.rig.hangAt(1);
-        const uint32_t bad=w.job(App,0,1),frame=w.job(WS,0,2),peer=w.job(Peer,0,3);
+        const uint32_t bad=w.job(App,0,1);
+        w.rig.cp.run();                                /* it stands in there when the others come */
+        const uint32_t frame=w.job(WS,0,2),peer=w.job(Peer,0,3);
         CHECK(bad && frame && peer && (peer<bad || issued==0xffffffff));
         w.rig.cp.run();
         CHECK(gPower.enterSlumber(A830SlumberFull)==kIOReturnBusy);
