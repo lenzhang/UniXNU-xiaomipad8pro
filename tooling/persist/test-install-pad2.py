@@ -477,6 +477,10 @@ def build_fixtures(ws, stock):
     h1, entries_blob, disk_blocks, first_usable, last_usable = tps2.builder.parse_tables(head0, tail0)
     assert disk_blocks == BLOCKS
     spec = json.loads((HERE / 'pad2-triple-os.template.json').read_text())['layout_spec']
+    # every stage hashes the whole Shared image: 4 GiB of it, and the rest of the disk in the reserved tail
+    spare = next(e for e in layout_mod.triple_os(spec)['entries'] if e['name'] == 'shared_data')['blocks'] - 4 * layout_mod.GIB
+    spec = {k: v for k, v in spec.items() if k != 'windows_gib'}
+    spec['reserved_tail_blocks'] = layout_mod.triple_os(spec)['tail_blocks'] + spare
     table = layout_mod.triple_os(spec)
     profile = {'layout_kind': layout_mod.TRIPLE_OS_MARKER, 'serial': SERIAL, 'capacity': table['capacity'],
                'layout_spec': spec, 'stock_gpt': {'head_sha256': hashlib.sha256(head0).hexdigest(),
