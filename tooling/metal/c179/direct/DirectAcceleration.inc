@@ -18,6 +18,22 @@ static NBBuffer *nativeBuffer(id<MTLBuffer> object)
 }
 
 #include "DirectBvh.inc"
+#include "DirectRayBatch.inc"
+
+struct DirectASView {
+    std::shared_ptr<const DirectBridgeScene> structure;
+};
+
+static DirectASView directASView(std::shared_ptr<DirectASPlacement> placement, bool top,
+                                 std::vector<DirectSceneRef> children, direct::Buffer heap)
+{
+    auto scene = std::make_shared<DirectBridgeScene>();
+    scene->placement = placement;
+    scene->top = top;
+    scene->children = std::move(children);
+    scene->structure = bvh::AccelerationStructure::from_gpu_build(placement->buffer, top, placement, std::move(heap));
+    return {std::move(scene)};
+}
 
 @interface NBAccelerationStructure : NBObject
 @property(nonatomic) std::shared_ptr<DirectASPlacement> placement;
@@ -62,7 +78,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
 
 @implementation NBAccelerationEncoder
 - (void)build:(NBAccelerationStructure *)destination descriptor:(MTLAccelerationStructureDescriptor *)descriptor
-      scratch:(id<MTLBuffer>)scratch offset:(NSUInteger)offset refit:(bool)refit {
+      scratch:(id<MTLBuffer>)scratch offset:(NSUInteger)offset refit:(NBAccelerationStructure *)source {
     if (![destination isKindOfClass:[NBAccelerationStructure class]]) {
         [self.commandBuffer refuse:@"foreign native acceleration structure"];
         return;
@@ -77,17 +93,18 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
     ENCODE(try {
         const auto sizes = directASSizes(build);
         auto placement = destination.placement;
-        if (placement->buffer.size() < sizes.acceleration_structure_bytes)
+        if (destination.size < sizes.acceleration_structure_bytes)
             throw std::invalid_argument("native acceleration structure allocation is too small");
-        if (refit && (build.top || !destination.nativeView.structure || destination.nativeView.top))
-            throw std::invalid_argument("native refit requires an existing bottom-level acceleration structure");
+        const auto previous = source ? source.nativeView.structure : nullptr;
+        if (source && (!previous || previous->top != build.top))
+            throw std::invalid_argument("native refit requires a source build of the same level");
 
-        const size_t scratchSize = refit ? sizes.refit_scratch_bytes : sizes.build_scratch_bytes;
-        auto temporary = scratch ? bvhView(directBuffer(nativeBuffer(scratch)), offset)
+        const size_t scratchSize = previous ? sizes.refit_scratch_bytes : sizes.build_scratch_bytes;
+        auto temporary = scratch ? directScratch(bvhView(directBuffer(nativeBuffer(scratch)), offset), scratchSize)
                                  : bvhView(requireDirectEngine().new_buffer(scratchSize));
         auto input = bvhView(directBuffer(build.input));
         auto out = bvhView(placement->buffer);
-        std::vector<std::shared_ptr<const bvh::AccelerationStructure>> children;
+        std::vector<DirectSceneRef> children;
         bvh::GpuBvhBuffer heap, indices;
         if (build.top && build.instances.count) {
             std::shared_ptr<DirectASHeap> pool;
@@ -99,10 +116,10 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
                     throw std::invalid_argument("native instances require native bottom-level acceleration structures");
                 auto *as = (NBAccelerationStructure *)child;
                 const auto view = as.nativeView;
-                if (!view.structure || view.top || (pool && as.placement->pool != pool))
+                if (!view.structure || view.structure->top || (pool && as.placement->pool != pool))
                     throw std::invalid_argument("native instances require bottom-level structures in one native heap");
                 pool = as.placement->pool;
-                const uint64_t address = view.structure->gpu_resource_id();
+                const uint64_t address = view.structure->structure->gpu_resource_id();
                 memcpy(table.contents().data()+children.size()*sizeof(address), &address, sizeof(address));
                 children.push_back(view.structure);
             }
@@ -112,18 +129,28 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
             indices = bvhView(directBuffer(build.indices));
         }
 
-        auto view = directASView(placement, build.top, std::move(children));
+        auto view = directASView(placement, build.top, std::move(children), heap.buffer);
         const auto structure = view.structure;
-        const int queued = enqueueDirect(self.handle, [build, structure, out, temporary, input, heap, indices, refit] {
+        const int queued = enqueueDirect(self.handle, [build, structure, out, temporary, input, heap, indices, previous] {
             auto& builder = directBvhBuilder();
-            direct::Fence fence;
-            if (build.top)
-                fence = builder.gpu_build_tlas(build.instances, input, heap, indices, temporary, out);
-            else if (refit)
-                fence = builder.gpu_refit_blas(build.geometry, input, indices, temporary, out);
-            else
-                fence = builder.gpu_build_blas(build.geometry, input, indices, temporary, out);
-            return gDirectState.buildFence.wait(requireDirectEngine(), fence) && structure->compacted_size() != 0;
+            std::unique_lock guard(gBridgeASLock);
+            if (previous)
+                previous->checkCurrent();
+            const auto wait = [](const auto& fence) {
+                if (!gDirectState.buildFence.wait(requireDirectEngine(), fence))
+                    throw std::runtime_error("native BVH fence timed out");
+            };
+            structure->write([&] {
+                if (build.top) {
+                    wait(builder.gpu_build_tlas(build.instances, input, heap, indices, temporary, out));
+                } else if (previous) {
+                    directRefitCopy(builder, previous, out, wait);
+                    wait(builder.gpu_refit_blas(build.geometry, input, indices, temporary, out));
+                } else {
+                    wait(builder.gpu_build_blas(build.geometry, input, indices, temporary, out));
+                }
+            });
+            return true;
         });
         if (queued == 1)
             destination.nativeView = std::move(view);
@@ -136,17 +163,18 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)destination
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
                      scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset {
-    [self build:(NBAccelerationStructure *)destination descriptor:descriptor scratch:scratch offset:offset refit:false];
+    [self build:(NBAccelerationStructure *)destination descriptor:descriptor scratch:scratch offset:offset refit:nil];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
                        destination:(id<MTLAccelerationStructure>)destination
                      scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)offset {
-    if (destination && destination != source) {
-        [self.commandBuffer refuse:@"native BVH refit is in place"];
+    if (![(id)source isKindOfClass:[NBAccelerationStructure class]]) {
+        [self.commandBuffer refuse:@"foreign native refit source"];
         return;
     }
-    [self build:(NBAccelerationStructure *)source descriptor:descriptor scratch:scratch offset:offset refit:true];
+    [self build:(NBAccelerationStructure *)(destination ?: source) descriptor:descriptor
+        scratch:scratch offset:offset refit:(NBAccelerationStructure *)source];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)source
                         descriptor:(MTLAccelerationStructureDescriptor *)descriptor
@@ -170,14 +198,27 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
         auto view = src.nativeView;
         if (!view.structure)
             throw std::invalid_argument("native acceleration structure copy has no source build");
-        auto out = directASView(dst.placement, view.top, view.children);
+        const auto& children = view.structure->children;
+        direct::Buffer heap;
+        if (!children.empty()) {
+            auto& storage = children.front()->placement->pool->storage;
+            heap = storage.new_buffer(0, storage.size());
+        }
+        auto out = directASView(dst.placement, view.structure->top, children, std::move(heap));
         const auto from = bvhView(src.placement->buffer), to = bvhView(dst.placement->buffer);
         const auto finished = out.structure;
-        const int queued = enqueueDirect(self.handle, [view, from, to, finished] {
-            if (!view.structure->compacted_size() || view.structure->compacted_size() > to.bytes)
+        const auto capacity = dst.size;
+        const int queued = enqueueDirect(self.handle, [view, from, to, finished, capacity] {
+            std::unique_lock guard(gBridgeASLock);
+            view.structure->checkReady();
+            if (view.structure->structure->compacted_size() > capacity)
                 return false;
-            auto fence = directBvhBuilder().gpu_copy_as(from, to);
-            return gDirectState.copyFence.wait(requireDirectEngine(), fence) && finished->compacted_size() != 0;
+            finished->write([&] {
+                auto fence = directBvhBuilder().gpu_copy_as(from, to);
+                if (!gDirectState.copyFence.wait(requireDirectEngine(), fence))
+                    throw std::runtime_error("native BVH copy fence timed out");
+            });
+            return true;
         });
         if (queued == 1)
             dst.nativeView = std::move(out);

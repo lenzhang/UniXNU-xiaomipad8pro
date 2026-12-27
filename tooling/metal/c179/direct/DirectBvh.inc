@@ -56,24 +56,6 @@ static std::shared_ptr<DirectASPlacement> allocateDirectAS(size_t size)
     return place(std::move(pool));
 }
 
-struct DirectASChildren {
-    std::shared_ptr<DirectASPlacement> placement;
-    std::vector<std::shared_ptr<const bvh::AccelerationStructure>> references;
-};
-struct DirectASView {
-    bool top = false;
-    std::shared_ptr<const bvh::AccelerationStructure> structure;
-    std::vector<std::shared_ptr<const bvh::AccelerationStructure>> children;
-};
-
-static DirectASView directASView(std::shared_ptr<DirectASPlacement> placement, bool top,
-                                 std::vector<std::shared_ptr<const bvh::AccelerationStructure>> children = {})
-{
-    auto owner = std::make_shared<DirectASChildren>(DirectASChildren{placement, children});
-    return {top, bvh::AccelerationStructure::from_gpu_build(placement->buffer, top, std::move(owner)),
-            std::move(children)};
-}
-
 struct DirectBuild {
     bvh::GpuGeometry geometry{};
     bvh::GpuInstances instances{};
