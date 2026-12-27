@@ -19,47 +19,51 @@
 #                the lists of faults the event and stall fixtures must find)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-. "$D/tooling/k27/k27-sdk-env.sh"
+. "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
 P=$D/package/PianoThermal; O=$D/out/native-kexts/PianoThermal
 mkdir -p "$O/host-tests"
 # Host fixtures exercise production policy and transport helpers with regular or instrumented builds.
 host_flags=(-O2 -Wall -Wextra -Werror)
-frame_flags=(-Wframe-larger-than=384)
+frame_flags=()
+[ "$(uname -m)" != arm64 ] || frame_flags=(-Wframe-larger-than=384)   # an x86 frame says nothing about the kext's
 if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then
   host_flags+=(-g -fsanitize=address,undefined -fno-sanitize-recover=all)
   frame_flags=()
 fi
-# The shared RPMh implementation belongs to PianoA830. Build it for the CPU interconnect fixture.
 RPMH_DIR=$D/package/PianoA830/adreno830/platform/sm8750
-"${CC:-cc}" -std=c11 "${host_flags[@]}" -c "$RPMH_DIR/Sm8750Rpmh.c" -o "$O/host-tests/Sm8750Rpmh.o"
 "$D/package/common/tests/run.sh" >&2
+build_fixture() {   # NAME
+  "${CXX:-c++}" -std=c++20 "${host_flags[@]}" ${frame_flags[@]+"${frame_flags[@]}"} \
+    -I "$P" -I "$D/package/include" -I "$RPMH_DIR" "$P/tests/$1.cpp" -o "$O/host-tests/$1"
+}
+if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 for fixture in "$P"/tests/*_host.cpp; do
   case $fixture in   # these are built by their scripts, over the fixtures of schedutil_host.cpp and thermal_stall.cpp
     */decay_host.cpp) python3 "$P/tests/decay_host.py"; continue ;;
-    */scene_host.cpp) python3 "$P/tests/scene_replay.py"; continue ;;
-    */pressure_host.cpp) python3 "$P/tests/pressure_replay.py"; continue ;;
+    */scene_host.cpp | */pressure_host.cpp | */cpu_icc_host.cpp) continue ;;   # tests/run-driver-host.sh
   esac
   test_name=${fixture##*/}
   test_name=${test_name%.cpp}
-  inputs=("$fixture")
-  if [[ $test_name == cpu_icc_host ]]; then inputs+=("$O/host-tests/Sm8750Rpmh.o"); fi
-  "${CXX:-c++}" -std=c++20 "${host_flags[@]}" ${frame_flags[@]+"${frame_flags[@]}"} \
-    -I "$P" -I "$D/package/include" -I "$RPMH_DIR" "${inputs[@]}" -o "$O/host-tests/$test_name"
+  build_fixture "$test_name"
   "$O/host-tests/$test_name"
 done
 "${CXX:-c++}" -std=c++20 "${host_flags[@]}" -DSTORAGE_VOTE_GLUE -I "$P" -I "$P/tests" "$P/StorageVoteTest.cpp" -o "$O/host-tests/StorageVoteTest"
 "$O/host-tests/StorageVoteTest"
 python3 "$P/tests/test_thermal_events.py"
-python3 "$P/tests/test_thermal_stall.py"
 if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then
   python3 "$P/tests/test_thermal_events.py" --threads
   python3 "$P/tests/test_thermal_events.py" --mutants
-  python3 "$P/tests/test_thermal_stall.py" --mutants
 fi
+fi
+host_tests_done
+. "$D/tooling/k27/k27-sdk-env.sh"
+bash "$P/tests/run-driver-host.sh"
+if [[ ${PIANO_THERMAL_HOST_SANITIZE:-0} == 1 ]]; then python3 "$P/tests/test_thermal_stall.py" --mutants; fi
 DTB=${PIANO_DTB:-$D/out/inputs/piano-boot.dtb}
 if probe_input "thermal DT tables (PIANO_DTB)" "$DTB"; then
   command -v dtc > /dev/null || probe_failed "thermal DT tables" "no dtc in PATH to decompile $DTB (brew install dtc)"
+  for fixture in thermal_host adc_host uplow_host; do build_fixture "$fixture"; done
   "$O/host-tests/thermal_host" --map > "$O/host-tests/map.txt"
   python3 "$D/tooling/k27/check-thermal-map.py" "$DTB" "$O/host-tests/map.txt" \
     || { echo "Error: Tsens.h's sensor map differs from the DT's thermal zones" >&2; exit 1; }
@@ -70,9 +74,15 @@ if probe_input "thermal DT tables (PIANO_DTB)" "$DTB"; then
   python3 "$D/tooling/k27/check-tsens-irq.py" "$DTB" "$O/host-tests/uplow-map.txt" \
     || { echo "Error: TsensIrq.h's interrupt table differs from the DT's TSENS nodes" >&2; exit 1; }
 fi
+k27_hidevent_headers
 python3 "$D/tooling/k27/build-native-kext.py" PianoThermal "$P/PianoThermal.cpp" "$P/PianoThermalAdc.cpp" "$P/PianoThermalIrq.cpp" "$P/PianoCpuIcc.cpp" \
-  "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" --obj "${K27_OBJ:-k27-native-obj}" --extra-flag=-Wframe-larger-than=384
+  "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" \
+  -I "$D/package/PianoSensors/hid" -I "$K27_HEADER_ROOT/inc-hid" -I "$HIDEVENT" -I "$K27_HEADER_ROOT/inc-gfx" \
+  -I "$K27_HEADER_ROOT/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}" --extra-flag=-Wframe-larger-than=384
 # The GPU hooks come from PianoA830, a library of the descriptor, resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _adreno830_dcvs_park \
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
+  --library-prefix __ZN17IOHIDEventService --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService \
+  --library-prefix __ZN10IOHIDEvent16temperatureEvent --library-prefix __ZN10IOHIDEvent10powerEvent \
+  --library-prefix _adreno830_dcvs_park \
   --library-prefix _adreno830_dcvs_load --library-prefix _adreno830_thermal_state --library-prefix _piano_log_verbose --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDb --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhCpuIcc >&2
