@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
+// Colour extension entries of the format description: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
 #pragma once
 #include "../VideoDirectAttributes.h"
 #include "../VideoEncodeHEVC.h"
