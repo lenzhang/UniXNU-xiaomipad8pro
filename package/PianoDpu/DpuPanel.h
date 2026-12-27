@@ -124,6 +124,7 @@ struct Options {
   bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
   bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
   bool replay = false;         // the M5 grey wake replay (bit 4): the on-command before 0x11, the PPS after 0x29; stopped engines only
+  bool b3First = false;        // GPIO100 low (CSOT P81) reverses the final rate pair
   unsigned rateHz = 0;         // with replay: the live rate's panel-side group replaces the table's boot-time B2/B3 bytes
 };
 
@@ -371,8 +372,16 @@ Replay sendOnCommand(Io &io, const Options &o)
       return rp;
     }
     for (unsigned i = 0; i < len; ++i) payload[i] = paneltables::kOnCommand[at + i];
+    // The table ends with the BOE B2/B3 pair. Other pages can use the
+    // same command numbers and must stay byte-for-byte unchanged.
+    const bool rate = len == 2 && at + len + 3 >= paneltables::kOnCommandReplayBytes &&
+                      (payload[0] == 0xb2 || payload[0] == 0xb3);
+    if (rate && o.b3First) {
+      payload[0] ^= 1;
+      payload[1] = payload[0] == 0xb2 ? kModes[1].b2 : kModes[1].b3;
+    }
     // The live rate's group replaces the table's boot-time (120 Hz) B2/B3 bytes when the caller sets a rate.
-    if (o.rateHz && len == 2 && (payload[0] == 0xb2 || payload[0] == 0xb3))
+    if (rate && o.rateHz)
       for (const Mode &m : modes::kPanelModes)
         if (m.hz == o.rateHz) payload[1] = payload[0] == 0xb2 ? m.b2 : m.b3;
     if (!dcsAllowed(payload[0], true)) {
