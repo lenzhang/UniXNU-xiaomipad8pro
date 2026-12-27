@@ -47,7 +47,14 @@ void native_adreno_dispatch_refresh();
 
 /* Serialized by the submit shell. A queued request lives on its calling
  * thread. The ledger is in hardware fence order, independent of software
- * selection order. A parked request has no BO references or fence. */
+ * selection order. A parked request has no BO references or fence.
+ *
+ * Ordinary work shares the GPU by time, not by count (start-time fair queuing). The unit is the process: all its connections keep
+ * one clock, so a second queue brings no second share. A publication advances the clock by the job's estimate, its completion
+ * replaces that by the measured time, and the lowest clock goes next; equal clocks take turns. A process that asks again after a
+ * pause joins at the clock of the job served last, so it neither hoards idle time nor owes more than its own last job. A new
+ * process joins one estimate behind that, so a stream of new processes cannot keep passing one that waits.
+ * With no display owner nothing is held back: requests go to the ring as they come. */
 template<unsigned JobSlots>
 class NativeAdrenoDispatch {
     struct RecentMaximum {
@@ -80,6 +87,9 @@ public:
         const void *task=nullptr;
         uint64_t last_ordinary=0;
         RecentMaximum service{};
+        uint64_t clock_us=0;          /* the process' GPU time: the same in every connection of the task */
+        Connection *next=nullptr;     /* the dispatcher's list, from the first request until detach() */
+        bool joined=false;
     };
     struct Request {
         Connection *connection;
@@ -147,16 +157,22 @@ public:
     void setOwner(const void *owner)
     {
         if(owner_==owner)return;
+        const void *previous=owner_;
         owner_=owner;
         ++owner_epoch_;
         display_run_=0;
         display_service_.clear();
         recount();
-        for(Request *p=head_;p;p=p->next)p->ordinary_ahead=isDisplay(p->connection) && ordinary_depth_;
+        for(Request *p=head_;p;p=p->next) {
+            p->ordinary_ahead=isDisplay(p->connection) && ordinary_depth_;
+            // Display work was not charged. What of it still waits competes from here on.
+            if(previous && p->connection->task==previous)catchUp(*p->connection);
+        }
     }
     template<class Wake>
     void append(Request &request,uint64_t now,Wake wake)
     {
+        join(*request.connection);
         // A new connection joins the current round. Later arrivals cannot
         // continually take the turn of a connection already waiting.
         if(!request.connection->last_ordinary)request.connection->last_ordinary=ordinary_turn_;
@@ -188,6 +204,12 @@ public:
     {
         for(unsigned i=0;i<count_;++i)if(job(i).connection==&connection)job(i).connection=nullptr;
         recount();
+        for(Connection **link=&connections_;*link;link=&(*link)->next)if(*link==&connection) {
+            *link=connection.next;
+            connection.next=nullptr;
+            connection.joined=false;
+            break;
+        }
     }
     void pause()
     {
@@ -250,8 +272,11 @@ public:
             // All previously tracked jobs were collected before reserve.
             // One new publication may race a retirement, including across reset.
             job(count_++)={request.connection,fence,charge,active_charge_,active_owner_epoch_,active_recovery_epoch_,
-                          display_wait?duration(request.arrived_us,published_us):0,active_display_,display_wait};
+                          display_wait?duration(request.arrived_us,published_us):0,still_display?0:active_charge_,
+                          active_display_,display_wait};
             if(!still_display) {
+                if(request.connection->clock_us>fair_us_)fair_us_=request.connection->clock_us;
+                setClock(*request.connection,request.connection->clock_us+active_charge_);
                 ordinary_us_+=charge;
                 ++ordinary_depth_;
                 for(Request *p=head_;p;p=p->next)if(isDisplay(p->connection))p->ordinary_ahead=true;
@@ -301,6 +326,7 @@ private:
     struct Job {
         Connection *connection;
         uint32_t fence,charge_us,estimate_us,owner_epoch,recovery_epoch,publish_wait_us;
+        uint32_t fair_us;             /* what the process' clock was advanced by; 0 for display work */
         bool display,display_wait;
     };
     struct Selection {
@@ -316,6 +342,32 @@ private:
         // A non-preemptible job can use the empty ordinary ledger by itself.
         return !owner_ || !ordinary_depth_ || ordinary_us_+estimateUs(*request.connection)<=budgetUs();
     }
+    static bool before(const Connection &a,const Connection &b)
+    {
+        return a.clock_us!=b.clock_us?a.clock_us<b.clock_us:a.last_ordinary<b.last_ordinary;
+    }
+    static bool together(const Connection &a,const Connection &b) {return &a==&b || (a.task && a.task==b.task);}
+    void setClock(const Connection &connection,uint64_t us)
+    {
+        for(Connection *p=connections_;p;p=p->next)if(together(*p,connection))p->clock_us=us;
+    }
+    void catchUp(const Connection &connection)
+    {
+        if(connection.clock_us<fair_us_)setClock(connection,fair_us_);
+    }
+    void join(Connection &connection)
+    {
+        if(!connection.joined) {
+            connection.clock_us=fair_us_+estimateUs(connection);
+            for(const Connection *p=connections_;p;p=p->next)if(together(*p,connection)) {connection.clock_us=p->clock_us;break;}
+            connection.next=connections_;
+            connections_=&connection;
+            connection.joined=true;
+        }
+        // One that already waits keeps what it is behind; it was not idle.
+        for(const Request *p=head_;p;p=p->next)if(together(*p->connection,connection))return;
+        catchUp(connection);
+    }
     Selection choose() const
     {
         if(!owner_)return {head_,false,false};
@@ -323,7 +375,7 @@ private:
         for(Request *p=head_;p;p=p->next) {
             if(isDisplay(p->connection)) {
                 if(!display)display=p;
-            } else if(!ordinary || p->connection->last_ordinary<ordinary->connection->last_ordinary)ordinary=p;
+            } else if(!ordinary || before(*p->connection,*ordinary->connection))ordinary=p;
         }
         const bool contended=display && ordinary;
         // Keep the earned ordinary turn across further display publications
@@ -364,6 +416,10 @@ private:
         if(timing.framing_us!=UINT32_MAX)framing_.add(timing.framing_us);
         const uint32_t service=timing.service_us?timing.service_us:1;
         const uint32_t actual=padded(service);
+        // The estimate stands for a job without a stamp, so unmeasured work still takes turns.
+        if(done.fair_us && done.connection)
+            setClock(*done.connection,done.connection->clock_us-done.fair_us+
+                service+(timing.framing_us==UINT32_MAX?0:timing.framing_us));
         ++stats_.measured;
         stats_.estimated_us+=done.estimate_us;
         stats_.actual_us+=actual;
@@ -385,8 +441,9 @@ private:
     }
 
     Request *head_=nullptr,**tail_=&head_,*active_=nullptr;
+    Connection *connections_=nullptr;
     const void *owner_=nullptr;
-    uint64_t generation_=0,ordinary_turn_=1,ordinary_us_=0;
+    uint64_t generation_=0,ordinary_turn_=1,ordinary_us_=0,fair_us_=0;
     uint32_t period_us_=FastestPeriodUs,owner_epoch_=0,recovery_epoch_=0;
     uint32_t active_charge_=0,active_owner_epoch_=0,active_recovery_epoch_=0;
     unsigned display_run_=0,ordinary_depth_=0,oldest_=0,count_=0;
