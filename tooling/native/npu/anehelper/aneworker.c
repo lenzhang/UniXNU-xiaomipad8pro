@@ -550,14 +550,22 @@ AWorker *aw_create(const AWConfig *config, FILE *log)
 
 void aw_destroy(AWorker *const *w, int n, double end)
 {
-    for (int i = 0; i < n; i++) {
-        while (w[i] && w[i]->all) aw_remove(w[i]->all);
-        if (w[i] && w[i]->fd >= 0) close(w[i]->fd);                       // the child finishes in order and leaves
-    }
+    // Closing every socket tells all children to leave. Removing individual
+    // programs here could send more messages or wait for a busy child.
+    for (int i = 0; i < n; i++) if (w[i] && w[i]->fd >= 0) close(w[i]->fd);
     for (int i = 0; i < n; i++) if (w[i] && !reap_until(w[i], end, NULL, 0)) kill(w[i]->pid, SIGKILL);
     // Readers and workers share end. A slow exit must not start a new second for every PID.
     const double reap_end = end + 1;
-    for (int i = 0; i < n; i++) if (w[i]) { reap_until(w[i], reap_end, NULL, 0); free(w[i]); }
+    for (int i = 0; i < n; i++) if (w[i]) {
+        reap_until(w[i], reap_end, NULL, 0);
+        while (w[i]->all) {
+            AWProgram *p = w[i]->all;
+            w[i]->all = p->next;
+            forget(p);
+            free(p);
+        }
+        free(w[i]);
+    }
 }
 
 // ---- programs

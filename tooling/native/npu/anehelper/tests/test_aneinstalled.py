@@ -26,7 +26,8 @@ WORKERS = r'''
 #include <unistd.h>
 
 static long long awake_ns, sleep_ns;
-static int killed, gone;
+static int killed, gone, closed;
+static int close_socket(int fd) { assert(fd >= 11 && fd <= 13); closed++; return 0; }
 static int fake_clock(clockid_t clock, struct timespec *ts) {
     long long ns = awake_ns + (clock == CLOCK_MONOTONIC ? sleep_ns : 0);
     *ts = (struct timespec){ns / 1000000000, ns % 1000000000};
@@ -44,10 +45,12 @@ static int signal_child(pid_t pid, int sig) {
     return 0;
 }
 static pid_t poll_child(pid_t pid, int *status, int flags) {
+    assert(closed == 3);
     assert(pid >= 1 && pid <= 3 && flags == WNOHANG);
     *status = 0;
     return (gone & (1 << pid)) ? pid : 0;
 }
+#define close close_socket
 #define clock_gettime fake_clock
 #define nanosleep advance
 #define kill signal_child
@@ -83,7 +86,17 @@ int main(int argc, char **argv) {
         worker->all = NULL;
         gone = 14;
     }
+    for (int i = 1; i <= 3; i++) {
+        w[i]->fd = 10 + i;
+        if (!strcmp(argv[1], "active")) {
+            AWProgram *p = aw_add(w[i], &(AWSpec){0}, NULL);
+            p->state = kRunning;
+            p->slot = 0;
+            w[i]->slot[0] = p;
+        }
+    }
     aw_destroy(w, 4, end);
+    assert(closed == 3);
     printf("%.3f %d\n", aw_awake(), killed);
 }
 '''
@@ -108,6 +121,9 @@ class Workers(unittest.TestCase):
 
     def test_reaped_worker_is_never_signalled(self):
         self.check_stop('mixed', '4.000 10')
+
+    def test_close_all_sockets_before_waiting_even_with_active_jobs(self):
+        self.check_stop('active', '4.000 14')
 
     def test_clean_children_do_not_wait(self):
         self.check_stop('early', '0.000 0')
