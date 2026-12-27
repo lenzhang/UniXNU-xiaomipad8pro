@@ -1,0 +1,109 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, initramfs/{init,usb-acm}, as adapted in
+# https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/installer/init.
+# Changed: names; this tablet's kernel has its drivers as modules, and its touch panel's frames are read by a program (touch).
+export PATH=/bin:/usr/bin LC_ALL=C.UTF-8 HOME=/run
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+# The last boot's console (XNU's too: it writes the ramoops console zone), as Linux recovered it.
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+mkdir -p /run /sys/kernel/config /dev/disk/by-partlabel /dev/shm
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+mkdir -p /run/piano
+exec </dev/console >/dev/console 2>&1
+. /etc/installer-board
+# The session ends once neither the host nor the on-screen installer has marked activity for SESSION_SECONDS,
+# or one host command has run that long: installer-server marks as each command starts and ends, piano-setup
+# (installer-mark) on every action and progress step, so a slow but working transfer never ends it. A session
+# a host has driven returns to fastboot, where the host can start again; an on-screen session left idle
+# restarts the tablet normally. A damaged partition table (tooling/installer/boot_slot.py) holds the session open.
+# A kernel hang is covered by the Gunyah watchdog when the platform exposes it.
+installer-mark
+(
+    while sleep 10; do
+        read -r up _ </proc/uptime; read -r last </run/installer-active || last=
+        [ -e /run/installer-hold ] || [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
+    done
+    sync
+    if [ -e /run/installer-host ] || ! pidof piano-installer-ui >/dev/null; then
+        reboot-bootloader
+    fi
+    reboot -f
+) &
+for wd in /sys/class/watchdog/watchdog*; do
+    [ -f "$wd/identity" ] || continue
+    if [ "$(cat "$wd/identity")" = 'Gunyah Watchdog' ]; then
+        watchdog -T 30 -t 5 "/dev/${wd##*/}"
+    fi
+done
+# The bootloader's identity arguments (serial number, lock state): on the kernel command line after ABL, in
+# /chosen/piano,abl-bootargs after the boot menu, which copies them from ABL's device tree.
+if grep -q 'androidboot\.' /proc/cmdline; then
+    cat /proc/cmdline >/run/piano/abl-cmdline
+else
+    tr -d '\000' </proc/device-tree/chosen/piano,abl-bootargs >/run/piano/abl-cmdline 2>/dev/null || :
+fi
+# The Wi-Fi board file of a tablet sold outside China, chosen before the driver loads; then this kernel's drivers that are
+# modules, each after what it needs (build-environment).
+piano-wlan-region /run/piano/abl-cmdline
+while read -r module; do insmod "$module"; done </etc/piano-modules
+# Storage and the USB controller probe asynchronously. There is no installed
+# root, filesystem repair, swap activation or automatic storage mount.
+has_partitions() {
+    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+}
+i=0
+until has_partitions super persist boot_a init_boot_a vendor_boot_a && [ -e /sys/class/udc/* ]; do
+    i=$((i+1)); [ "$i" -lt 60 ] || break
+    sleep 1
+done
+for entry in /sys/class/block/*/uevent; do
+    name=$(sed -n 's/^PARTNAME=//p' "$entry")
+    dev=$(sed -n 's/^DEVNAME=//p' "$entry")
+    [ -z "$name" ] || ln -s "/dev/$dev" "/dev/disk/by-partlabel/$name"
+done
+# $DISK is the disk with super, which no layout moves, and $DISK<n> its partition n while the table has one. Its sd
+# name differs between starts: the disks take one each as their probes finish, a USB disk too.
+disk=$(readlink /dev/disk/by-partlabel/super)
+disk=${disk%%[0-9]*}
+for n in '' $(seq 128); do ln -s "$disk$n" "$DISK$n"; done
+# Only an explicit write transaction (host apply, or the on-screen installer after the user confirms) lifts the
+# disk's read-only bit.
+blockdev --setro "$DISK"
+python3 /opt/piano/src/tooling/installer/touch.py </dev/null >/run/piano/touch.log 2>&1 &
+# The on-screen installer: it starts the interface and drives Wi-Fi, download and the disk.
+python3 /opt/piano/src/tooling/installer/piano-setup </dev/null >/run/piano/setup.log 2>&1 &
+mount -t configfs configfs /sys/kernel/config
+g=/sys/kernel/config/usb_gadget/piano-installer
+mkdir -p "$g"
+echo "$USB_VENDOR" >"$g/idVendor"
+echo "$USB_PRODUCT" >"$g/idProduct"
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
+serial=$(tr ' ' '\n' </run/piano/abl-cmdline | sed -n 's/^androidboot\.serialno=//p' | head -n 1)
+echo "$serial" >"$g/strings/0x409/serialnumber"
+echo 'Piano RAM installer' >"$g/strings/0x409/product"
+echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
+echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
+echo 100 >"$g/configs/c.1/MaxPower"
+mkdir "$g/functions/acm.GS0"
+ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+# Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,
+# before it registers the partner. Switching it under a bound gadget drops the SuperSpeed link, so the host would see
+# the installer twice and lose the serial port it opened first. Without a cable there is no partner and no host.
+i=0
+until [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+    i=$((i+1)); sleep 1
+done
+set -- /sys/class/udc/*
+echo "${1##*/}" >"$g/UDC"
+# The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
+# prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.
+while :; do
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done

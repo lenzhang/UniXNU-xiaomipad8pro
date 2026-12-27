@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/installer/device.
+# Changed: this tablet is known by the device tree's compatible, and its boot request is tooling/switch/bootflag.sh. What the donor's
+# installer on a computer asks (version, clear-boot-state, android-archive) and macos_nvram's guard are not here: this board has neither.
+# Read-only inspection helpers for the installation transaction.
+set -eu
+. /etc/installer-board
+
+case "$1" in
+inspect)
+    printf 'MODEL='; tr '\000' ' ' </sys/firmware/devicetree/base/compatible; echo
+    printf 'CMDLINE='; cat /proc/cmdline
+    printf 'SECTOR='; blockdev --getss "$DISK"
+    echo TABLE
+    sgdisk --print "$DISK"
+    for n in $(sgdisk --print "$DISK" | awk '$1 ~ /^[0-9]+$/ {print $1}'); do
+        sgdisk --info="$n" "$DISK"
+    done
+    echo MOUNTS
+    cat /proc/mounts
+    ;;
+boot-info)
+    for name in boot_a init_boot_a vendor_boot_a; do
+        path="/dev/disk/by-partlabel/$name"
+        printf '%s ' "$name"; blockdev --getsize64 "$path"
+        sha256sum "$path"
+    done
+    ;;
+sensors)
+    # This tablet's sensor registry and SoC identity, for its sensor pack. persist is mounted
+    # read-only without journal replay; only sensors/registry leaves it. The steps run in a worker
+    # whose output goes to a file; a step that fails or hangs (even in uninterruptible sleep) ends
+    # this operation within 60 seconds, and the installer goes on without the pack.
+    rm -rf /run/sensors; mkdir -p /run/sensors /run/persist
+    (
+        mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug
+        for name in soc_id revision; do printf 'SOC0 %s ' "$name"; cat "/sys/devices/soc0/$name"; done
+        for name in hardware_platform hardware_platform_subtype platform_version; do
+            printf 'SOCINFO %s ' "$name"; cat "/sys/kernel/debug/qcom_socinfo/$name"
+        done
+        blockdev --setro /dev/disk/by-partlabel/persist
+        mount -t ext4 -o ro,noload /dev/disk/by-partlabel/persist /run/persist
+        tar -C /run/persist -cf /run/sensors/persist.tar sensors/registry || { umount /run/persist; exit 1; }
+        umount /run/persist
+    ) >/run/sensors/report 2>&1 &
+    worker=$!
+    # The trapped signal interrupts wait even when the worker cannot be killed.
+    trap 'kill -9 "$worker" 2>/dev/null; cat /run/sensors/report; echo "Sensor read did not finish within 60 seconds"; exit 1' USR1
+    (sleep 60; kill -USR1 $$) &
+    timer=$!
+    status=0
+    wait "$worker" || status=$?
+    kill "$timer" 2>/dev/null || :
+    cat /run/sensors/report
+    exit "$status"
+    ;;
+set-next-boot)
+    # The boot menu, whatever starts by default: "once macOS" is the way to it (firmware/selector/bootflag.h).
+    [ "${2:-}" = menu ] || { echo "Unknown next-boot target: ${2:-}" >&2; exit 1; }
+    sh /opt/piano/src/tooling/switch/bootflag.sh once-macos
+    ;;
+*) echo 'Unknown installer operation' >&2; exit 1 ;;
+esac
