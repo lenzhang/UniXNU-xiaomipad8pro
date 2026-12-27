@@ -443,14 +443,15 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
 
 /* Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
  * drivers/soc/power/UsbcPan.h (BSD-2-Clause-Patent). A request nobody answered is owed again, coalesced per command and
- * port: the firmware's port state machine stands until each notification is acknowledged. The first replay is immediate, the
- * later ones pause 1, 2, 4 .. 64 s (an absent owner costs one wake a minute); a fresh notification never waits for a pause. */
+ * port: the firmware's port state machine stands until each notification is acknowledged. One request is in flight at a time and
+ * the owner's timer gives each a second, the donor's pace. What was not asked yet goes first, ports before the enable; the
+ * replays then take turns, so a silent port holds back neither another port nor the enable. */
 #define PAN_ENABLE_BIT (1u << PIANO_MCA_PAN_PORTS)
 
 void piano_mca_pan_cancel(PianoMca *m)
 {
     m->pan_enable = m->pan_pending = m->pan_in_flight = m->pan_replay = 0;
-    m->pan_tries = m->pan_defer = m->pan_hold = m->pan_seen = m->pan_cmd = m->pan_port = 0;
+    m->pan_tries = m->pan_hold = m->pan_seen = m->pan_cmd = m->pan_port = 0;
 }
 
 void piano_mca_pan_requeue(PianoMca *m)
@@ -459,34 +460,24 @@ void piano_mca_pan_requeue(PianoMca *m)
         if (m->pan_cmd == PIANO_MCA_PAN_ENABLE) m->pan_enable = 1;
         else m->pan_pending |= (uint8_t)(1u << m->pan_port);
     }
-    m->pan_in_flight = m->pan_replay = m->pan_tries = m->pan_defer = m->pan_hold = 0;
-}
-
-uint32_t piano_mca_pan_pause(const PianoMca *m)
-{
-    if (!m->pan_defer) return 0;
-    return 1000u << (m->pan_tries < 8 ? m->pan_tries - 2 : 6);
+    m->pan_in_flight = m->pan_replay = m->pan_tries = m->pan_hold = 0;
 }
 
 uint32_t piano_mca_pan_next(PianoMca *m, uint8_t out[PIANO_MCA_PAN_REQUEST_BYTES])
 {
-    if (m->pan_in_flight) return 0;
-    uint32_t command, argument = 0;
-    const unsigned waiting = m->pan_defer ? m->pan_replay : 0;
-    const unsigned ready = m->pan_pending & ~m->pan_hold & ~waiting;
-    const unsigned fresh = ready & ~m->pan_replay;
-    if (ready) {
-        const unsigned ports = fresh ? fresh : ready;
-        while (!((ports >> argument) & 1)) argument++;
-        m->pan_pending &= (uint8_t)~(1u << argument);
-        command = PIANO_MCA_PAN_ACK;
-        if (fresh) m->pan_tries = m->pan_defer = 0;   /* its own row of tries: its first replay is immediate too */
-    } else if (m->pan_enable && !(waiting & PAN_ENABLE_BIT)) {
-        command = PIANO_MCA_PAN_ENABLE;
-        m->pan_enable = 0;
-    } else {
-        return 0;
-    }
+    const unsigned owed = (m->pan_pending & ~m->pan_hold) | (m->pan_enable ? PAN_ENABLE_BIT : 0);
+    if (m->pan_in_flight || !owed) return 0;
+    const unsigned fresh = owed & ~m->pan_replay;
+    /* a slot is a port, or after them the enable; a replay's turn starts behind the last one sent */
+    unsigned slot = fresh ? 0 : (m->pan_cmd == PIANO_MCA_PAN_ENABLE ? PIANO_MCA_PAN_PORTS : m->pan_port) + 1u;
+    while (!(((fresh ? fresh : owed) >> (slot % (PIANO_MCA_PAN_PORTS + 1))) & 1)) slot++;
+    slot %= PIANO_MCA_PAN_PORTS + 1;
+    if (fresh) m->pan_tries = 0;
+    const unsigned enable = slot == PIANO_MCA_PAN_PORTS;
+    const uint32_t command = enable ? PIANO_MCA_PAN_ENABLE : PIANO_MCA_PAN_ACK, argument = enable ? 0 : slot;
+    if (enable) m->pan_enable = 0;
+    else m->pan_pending &= (uint8_t)~(1u << slot);
+    m->pan_replay &= (uint8_t)~(1u << slot);
     zero(out, PIANO_MCA_PAN_REQUEST_BYTES);
     header(out, PIANO_MCA_OWNER_PAN, PIANO_MCA_PAN_WRITE);
     put32(out + 12, command);
@@ -494,8 +485,6 @@ uint32_t piano_mca_pan_next(PianoMca *m, uint8_t out[PIANO_MCA_PAN_REQUEST_BYTES
     m->pan_in_flight = 1;
     m->pan_cmd = (uint8_t)command;
     m->pan_port = (uint8_t)argument;
-    const unsigned bit = command == PIANO_MCA_PAN_ENABLE ? PAN_ENABLE_BIT : 1u << argument;
-    m->pan_replay &= (uint8_t)~bit;
     return PIANO_MCA_PAN_REQUEST_BYTES;
 }
 
@@ -767,8 +756,7 @@ void piano_mca_pan_timeout(PianoMca *m)
 {
     if (!m->pan_in_flight) return;
     m->pan_in_flight = 0;
-    if (m->pan_tries < 255) m->pan_tries++;
-    m->pan_defer = m->pan_tries > 1;
+    m->pan_tries++;
     if (m->pan_cmd == PIANO_MCA_PAN_ENABLE) {
         m->pan_enable = 1;
         m->pan_replay |= PAN_ENABLE_BIT;
@@ -813,7 +801,7 @@ static int receive_pan(PianoMca *m, const uint8_t *data, uint32_t length)
     const uint32_t opcode = le32(data + 8) & 0xff;
     if (opcode == PIANO_MCA_PAN_WRITE) {
         if (!m->pan_in_flight) {m->ignored++; return McaIgnored;}
-        m->pan_in_flight = m->pan_tries = m->pan_defer = 0;
+        m->pan_in_flight = m->pan_tries = 0;
         m->pan_acks++;   /* the answers to our writes (the enable's included); they carry nothing else */
         if (m->pan_cmd == PIANO_MCA_PAN_ENABLE && m->pan_enabled != 1) {m->pan_enabled = 1; m->events |= McaEvPanEnabled;}
         return McaPanDone;

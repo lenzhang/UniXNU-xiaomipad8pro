@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 Leo Zhang.
+// The charger worker's transport glue as it ships: portcharge_source.py cuts serviceMca, pumpMca and their helpers out of
+// PianoPower.cpp, this file gives them a clock, a channel and a model of the charger firmware. Everything the worker calls outside
+// the transport (policy, publication, the pump's bus) is a counted stand-in. The firmware's latencies are the model's own numbers.
+#include <algorithm>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+#include "ChargerPmic.h"
+#include "ChargerEnable.h"
+#include "ChargerFix.h"
+#include "ChargePumpImpl.h"
+#define private public            // the gate of an open loan, without its I2C transaction
+#include "ReverseVbus.h"
+#undef private
+#include "FirmwareSource.h"
+#include "ChargePumpMca.h"
+#include "ChargeMipps.h"
+#include "ChargeLink.h"
+#include "GaugeAlerts.h"
+#include "UsbcObservation.h"
+#include "UsbcRelay.h"
+#include <PianoDarkIdle.h>
+extern "C" {
+#include "PianoAdsp.h"
+#include "Servreg.h"
+#include "PianoFwSets.h"
+#include "PortEvents.h"
+}
+
+namespace {
+unsigned gFailed, gChecks;
+const char *gCase = "";
+}
+#define CHECK(x) do {++gChecks; if (!(x)) {++gFailed; std::printf("FAIL %s: line %d: %s\n", gCase, __LINE__, #x);}} while (0)
+
+using namespace pianopower;
+
+// ---- the kernel's side
+struct IOLock {};
+struct IOSimpleLock {};
+typedef void *event_t;
+#define IOLockLock(l) ((void)(l))
+#define IOLockUnlock(l) ((void)(l))
+#define IOSimpleLockLock(l) ((void)(l))
+#define IOSimpleLockUnlock(l) ((void)(l))
+namespace {
+uint64_t gNow = 1000;
+uint64_t nowMs() {return gNow;}
+[[maybe_unused]] uint64_t sessionTimeMs() {return gNow;}
+void thread_wakeup(event_t) {}
+bool gVerbose = std::getenv("PORTCHARGE_LOG") != nullptr;
+unsigned gNotes, gPanNotes;
+__attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
+{
+  char line[512];
+  va_list ap;
+  va_start(ap, fmt);
+  std::vsnprintf(line, sizeof line, fmt, ap);
+  va_end(ap);
+  ++gNotes;
+  gPanNotes += !std::strncmp(line, "PAN ", 4);
+  if (gVerbose) std::printf("%8llu %s\n", (unsigned long long)gNow, line);
+}
+
+struct Args {bool dpLive = false, mipps = true, reverseVbus = false, sourceLease = false; uint32_t ucsi = 0, writeMs = 3000;} gArgs;
+[[maybe_unused]] char gMippsText[200];
+PianoMipps gMipps;
+bool gMippsActive;
+uint64_t gMippsDoneMs;
+Sc8541 *gCpHook;
+void *gIo;
+IOLock gLock;
+PortState gPort;
+PortState readPort(void *, const ChargerLayout &) {return gPort;}
+uint32_t gPdUps = 1;
+bool gPdUp = true;
+void put32(uint8_t *p, uint32_t v) {for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(v >> (8 * i));}
+uint32_t get32(const uint8_t *p) {return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;}
+
+// ---- the charger firmware
+struct Sent {uint64_t at; std::vector<uint8_t> data; bool accepted;};
+struct Reply {uint64_t at; std::vector<uint8_t> data;};
+struct Firmware {
+  std::vector<Sent> sent;
+  std::vector<Reply> replies;
+  std::map<uint32_t, uint32_t> value;      // property -> first word
+  uint32_t offerMv = 11000, offerMa = 5000;
+  uint32_t portLatency = 40, readLatency = 20, writeLatency = 60;
+  bool ports = true;                       // the port owner answers
+  uint8_t mutedPorts = 0;                  // ... but not these ports' acknowledgements
+  unsigned full = 0;                       // this many sends find the queue full
+  std::function<bool(const uint8_t *)> refuse;
+  uint32_t icl = 0;
+  uint64_t iclAt = 0;
+
+  int take(const void *bytes, uint32_t size)
+  {
+    const uint8_t *p = static_cast<const uint8_t *>(bytes);
+    const bool ok = !full && !(refuse && refuse(p));
+    sent.push_back({gNow, {p, p + size}, ok});
+    if (!ok) {if (full) --full; return -1;}
+    const uint32_t owner = get32(p);
+    if (owner == PIANO_MCA_OWNER_PAN) {
+      if (ports && !(get32(p + 12) == PIANO_MCA_PAN_ACK && (mutedPorts >> p[16] & 1))) {
+        std::vector<uint8_t> r(24);
+        put32(r.data(), PIANO_MCA_OWNER_PAN); put32(&r[4], 1); put32(&r[8], PIANO_MCA_PAN_WRITE);
+        replies.push_back({gNow + portLatency, r});
+      }
+      return 0;
+    }
+    if (owner != PIANO_MCA_OWNER) return 0;
+    const bool write = get32(p + 8) == PIANO_MCA_OP_WRITE;
+    std::vector<uint8_t> r(PIANO_MCA_RESPONSE_BYTES);
+    std::memcpy(r.data(), p, 16);
+    std::memcpy(&r[20], p + 16, 4);
+    const uint32_t property = get32(p + 12), word = get32(p + 20);
+    if (write) {
+      value[property] = word;
+      if (property == PIANO_MCA_ICL) {icl = word; iclAt = gNow + writeLatency;}
+    } else if (property == PIANO_MCA_PDOS) {
+      const uint32_t list[2][3] = {{5000, 5000, 3000}, {5000, offerMv, offerMa}};
+      for (unsigned i = 0; i < 2; ++i) for (unsigned k = 0; k < 3; ++k) put32(&r[24 + 12 * i + 4 * k], list[i][k]);
+    } else put32(&r[24], value[property]);
+    replies.push_back({gNow + (write ? writeLatency : readLatency), r});
+    return 0;
+  }
+};
+Firmware gFw;
+}  // namespace
+struct PianoAdspChannel {};
+extern "C" {
+int piano_adsp_send(PianoAdspChannel *, const void *data, uint32_t length) {return gFw.take(data, length);}
+uint32_t piano_qrtr_charger_pd(uint32_t *ups) {*ups = gPdUps; return gPdUp ? SERVREG_STATE_UP : 0;}
+void piano_adsp_wake() {}
+int piano_usbc_arbiter_pan(const uint8_t *, uint32_t) {return 0;}
+int piano_usbc_relay_receive(const uint8_t *, uint32_t) {return 0;}
+int piano_usbc_relay_attached() {return 0;}
+void piano_usbc_dp_revoke() {}
+}
+namespace {
+#include "portcharge_types.inc"
+}  // namespace
+
+// ---- the worker
+class PianoPower {
+ public:
+  PianoMca fMca{};
+  PianoChargeContract fContract{};
+  ChargeLink fLink;
+  SleepHandover fHandover;
+  ChargeHistory fHistory{};
+  GaugeAlerts fAlerts;
+  ChargerLayout fCharger;
+  ChargerEnable fChgEn;
+  ChargerFix fFix;
+  UsbcDpPanGate fDpPan;
+  PianoAdspChannel channel, *fChannel = &channel;
+  IOSimpleLock lock, *fRingLock = &lock;
+  static constexpr unsigned kRing = 8;
+  struct McaRing {struct {uint32_t length; uint8_t data[PIANO_ADSP_MAX_MESSAGE]; uint64_t dpPan, receivedMs; uint32_t panEpoch;} entries[kRing];};
+  McaRing ring{}, *fRing = &ring;
+  unsigned fRingHead = 0, fRingCount = 0;
+  uint32_t fDropped = 0, fLinkUp = 0, fLinkChanged = 0, fDarkOn = 0;
+  bool fDpLinkLost = false, fDpOverflow = false, fPanLost = false, fSpmi = false, fPolicyOn = true, fShutdownSeen = false;
+  uint32_t fPanEpoch = 0, fPanDrained = 0, fPanSleep = 0;
+  uint32_t fPanSeq[PIANO_MCA_PAN_PORTS]{}, fPanSentSeq = 0;
+  uint64_t fPanAt[PIANO_MCA_PAN_PORTS]{}, fPanSentAt = 0, fRouteDue = 0, fPanRetry = 0;
+  uint64_t fDpStatusRequest = 0, fDpStatusCommitted = 0;
+  bool fWasUp = false, fChannelUp = false, fGateTimedOut = false;
+  uint64_t fChannelSinceMs = 0, fContractRefresh = 0;
+  uint32_t fPdUpsLinked = 0;
+  uint64_t fRequestDue = 0, fPanDue = 0, fUcsiDue = 0, fCycleDue = 0, fStartMs = 0;
+  uint32_t fUcsiNotesLogged = 0, fIgnoredSeen = 0, fIgnoredLogged = 0, fContractLogCount = 0;
+  uint8_t fContractLoggedStage = 0xff;
+  uint32_t fSendRefusals = 0;
+  uint32_t fPanAnswerMs = 0, fPanAnswerMaxMs = 0;
+
+  unsigned decisions = 0;
+  std::function<void(uint64_t)> onPolicy;
+  bool authenticated = false, standard = false;
+
+  void cancelPan();
+  void requeuePan(bool enable);
+  void panUnanswered(uint64_t now);
+  void serviceMca(uint64_t now);
+  void pumpMca(uint64_t now);
+  void pumpCharger(uint64_t now);
+  bool cpAnswered(uint64_t now);
+  void filterCpWrites(uint64_t now);
+  void relinkMca(uint64_t now, const char *why);
+  void sourceSettleView(bool &settled, bool &forward) const;
+  static void channelReceive(void *context, const uint8_t *data, uint32_t length);
+
+  void serviceSource(uint64_t) {}
+  void stepPolicy(uint64_t now) {++decisions; if (onPolicy) onPolicy(now);}
+  void stepQuiet(uint64_t) {}
+  void publishDpUsbc(uint64_t = 0) {}
+  void logMcaEvents() {fMca.events = 0;}
+  void logMcaNotification(const uint8_t *, uint32_t) {}
+  void logFirmwareContract() {}
+  void offerFirmwarePdos(bool) {}
+  void mcaLine(char *line, size_t) {*line = 0;}
+  void diagLine(char *line, size_t) {*line = 0;}
+  void diagPortLine(char *line, size_t, bool) {*line = 0;}
+  bool mippsExchangeCurrent() const {return authenticated;}
+  bool mippsFailedCurrent() const {return false;}
+  bool cpMcaAuthCurrent() const {return authenticated;}
+  bool cpStandardCurrent(uint64_t, bool * = nullptr, bool = false) const {return standard;}
+};
+#include "portcharge_code.inc"
+
+namespace {
+// The worker's loop: it runs for a message, for the deadlines run() computes, and never otherwise; the offer watch runs on the DSP
+// thread, so it keeps going while the worker is held.
+struct Bench {
+  PianoPower p;
+  CpSession session;
+  uint64_t offerDue = 0, held = 0, next = 0;
+  unsigned passes = 0;
+
+  explicit Bench(bool policy = true)
+  {
+    gNow = 1000; gFw = {}; gArgs = {}; gSourcePower = {}; gOffer = {}; gCpSess = nullptr; gWatching = 0;
+    gPdUp = true; gPdUps = 1; gPort = {}; gNotes = gPanNotes = 0; gMipps = {}; gMippsActive = false;
+    gOfferLock = &gLock;
+    piano_port_reset_for_test();
+    piano_port_route_cancel();
+    piano_mca_init(&p.fMca, 1, 1);
+    piano_mca_use_external_policy(&p.fMca, 1, 1, 0);
+    piano_mca_allow_icl(&p.fMca, 3000);
+    piano_contract_init(&p.fContract);
+    p.fPolicyOn = policy;
+    gFw.value[PIANO_MCA_PD_STATE] = 2;
+    p.fLinkUp = 1;
+    p.fLinkChanged = 1;
+  }
+  void deliver(const std::vector<uint8_t> &m) {PianoPower::channelReceive(&p, m.data(), uint32_t(m.size()));}
+  void notify(unsigned port)
+  {
+    std::vector<uint8_t> m(32);
+    put32(m.data(), PIANO_MCA_OWNER_PAN); put32(&m[4], 2); put32(&m[8], 0xff010000u | PIANO_MCA_PAN_NOTIFY);
+    m[12] = uint8_t(port); m[13] = 1; m[14] = 3; m[20] = 0x44;
+    deliver(m);
+  }
+  uint64_t deadline()
+  {
+    uint64_t now = gNow, next = now + 30000;
+    PianoPower &w = p;
+    auto &fCycleDue = w.fCycleDue; auto &fRequestDue = w.fRequestDue; auto &fPanDue = w.fPanDue; auto &fRouteDue = w.fRouteDue;
+    auto &fMca = w.fMca; auto &fLink = w.fLink; auto &fDarkOn = w.fDarkOn; auto &fPolicyOn = w.fPolicyOn;
+    [[maybe_unused]] auto &fPanRetry = w.fPanRetry; (void)fMca;
+    if (w.fChannel && w.fWasUp) {
+#include "portcharge_next.inc"
+    }
+    return next;
+  }
+  void pass() {++passes; p.serviceMca(gNow); next = deadline();}
+  void run(uint64_t ms)
+  {
+    for (const uint64_t end = gNow + ms; gNow < end; ++gNow) {
+      if (gNow >= offerDue) if (const uint32_t d = piano_power_offer_poll()) offerDue = gNow + d;
+      for (size_t i = 0; i < gFw.replies.size();) {
+        if (gFw.replies[i].at > gNow) {++i; continue;}
+        const auto m = gFw.replies[i].data;
+        gFw.replies.erase(gFw.replies.begin() + long(i));
+        deliver(m);
+      }
+      if (gNow >= held && (p.fRingCount || p.fLinkChanged || gNow >= next)) pass();
+    }
+  }
+  void settle() {run(1500); gFw.sent.clear();}
+};
+
+std::vector<uint64_t> sentPan(uint32_t command, uint32_t port, bool acceptedOnly = true)
+{
+  std::vector<uint64_t> at;
+  for (const auto &s : gFw.sent)
+    if ((s.accepted || !acceptedOnly) && get32(s.data.data()) == PIANO_MCA_OWNER_PAN && get32(&s.data[12]) == command && get32(&s.data[16]) == port)
+      at.push_back(s.at);
+  return at;
+}
+
+void unansweredPort()
+{
+  gCase = "an unanswered acknowledgement";
+  Bench b;
+  b.settle();
+  gFw.mutedPorts = 1;
+  const unsigned quiet = [&] {const unsigned n = b.passes; b.run(20000); return b.passes - n;}();
+  b.notify(0);
+  const unsigned before = b.passes;
+  const uint64_t start = gNow;
+  b.run(20000);
+  const unsigned waiting = b.passes - before;
+  const auto at = sentPan(PIANO_MCA_PAN_ACK, 0);
+  uint64_t gap = 0, least = ~0ull;
+  for (size_t i = 1; i < at.size(); ++i) {gap = std::max(gap, at[i] - at[i - 1]); least = std::min(least, at[i] - at[i - 1]);}
+  std::printf("  unanswered port 0, 20 s: %zu acknowledgements, longest gap %llu ms, worker passes %u (%u without it), %u PAN lines\n",
+              at.size(), (unsigned long long)gap, waiting, quiet, gPanNotes);
+  CHECK(!at.empty() && at[0] - start <= 1);
+  CHECK(at.size() >= 19 && at.size() <= 21 && gap <= 1001 && least >= 1000);
+  CHECK(waiting <= quiet + 25);                       // the 200 ms policy floor carries it
+  // It answers again: the next replay ends it.
+  gFw.mutedPorts = 0;
+  const uint64_t back = gNow;
+  gFw.sent.clear();
+  b.run(3000);
+  const auto again = sentPan(PIANO_MCA_PAN_ACK, 0);
+  CHECK(again.size() == 1 && again[0] - back <= 1000 && !b.p.fMca.pan_pending && !b.p.fMca.pan_in_flight);
+  // Hours without an owner: one request a second, and the log does not follow each of them.
+  gFw.mutedPorts = 1;
+  b.notify(0);
+  gFw.sent.clear();
+  gPanNotes = 0;
+  b.run(600000);
+  std::printf("  ten minutes: %zu acknowledgements, %u PAN lines\n", sentPan(PIANO_MCA_PAN_ACK, 0).size(), gPanNotes);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() >= 595 && gPanNotes < 60);
+}
+
+void otherPorts()
+{
+  gCase = "one silent port beside live ones";
+  Bench b;
+  b.settle();
+  gFw.mutedPorts = 1;
+  b.notify(0);
+  b.run(10);
+  // Port 1's acknowledgement is lost once (the queue is full), so it is a replay beside port 0's.
+  gFw.refuse = [](const uint8_t *p) {return get32(p) == PIANO_MCA_OWNER_PAN && get32(p + 12) == PIANO_MCA_PAN_ACK && p[16] == 1;};
+  b.notify(1);
+  b.run(1500);
+  CHECK(!sentPan(PIANO_MCA_PAN_ACK, 1, false).empty() && sentPan(PIANO_MCA_PAN_ACK, 1).empty());
+  gFw.refuse = nullptr;
+  const uint64_t start = gNow;
+  b.run(8000);
+  const auto one = sentPan(PIANO_MCA_PAN_ACK, 1);
+  std::printf("  port 1 beside a silent port 0: %s\n", one.empty() ? "never acknowledged in 8 s"
+              : (std::to_string(one[0] - start) + " ms").c_str());
+  CHECK(one.size() == 1 && one[0] - start <= 2000);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() >= 6);
+  // The enable is owed after a lost message; a silent port must not hold it back either.
+  gFw.sent.clear();
+  b.p.fPanLost = true;
+  b.run(3000);
+  CHECK(!sentPan(PIANO_MCA_PAN_ENABLE, 0).empty());
+}
+
+void lifecycle()
+{
+  gCase = "lifecycle";
+  Bench b;
+  b.settle();
+  gFw.mutedPorts = 7;
+  // The charger service goes away with an acknowledgement owed: nothing is sent, and nothing survives into the next generation.
+  b.notify(1);
+  b.run(2500);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 1).size() == 3);
+  gPdUp = false;
+  b.p.fLinkChanged = 1;
+  b.run(50);
+  gFw.sent.clear();
+  b.run(5000);
+  CHECK(gFw.sent.empty());
+  gPdUp = true; ++gPdUps;
+  gFw.mutedPorts = 0;
+  b.p.fLinkChanged = 1;
+  b.run(3000);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 1).empty() && sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1);
+  // A detach's own notification is the last one owed: one acknowledgement, not one per event.
+  gFw.sent.clear();
+  gFw.portLatency = 400;
+  b.notify(0); b.run(100); b.notify(0); b.run(100); b.notify(0);
+  b.run(3000);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() == 2 && !b.p.fMca.pan_pending);
+  // Sleep: nothing leaves while the handover is asked for, and what was owed goes out after the wake, once.
+  gFw.sent.clear();
+  gFw.portLatency = 40;
+  gFw.mutedPorts = 1;
+  b.notify(0);
+  b.run(100);
+  b.p.fHandover.request(true);
+  b.run(3000);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() == 1);
+  gFw.mutedPorts = 0;
+  b.p.fHandover.request(false);
+  b.run(3000);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).size() == 2 && !b.p.fMca.pan_pending);
+  // A stale frame of the previous link never becomes an acknowledgement on this one.
+  gFw.sent.clear();
+  b.notify(0);
+  ++b.p.fPanEpoch;
+  b.run(1500);
+  CHECK(sentPan(PIANO_MCA_PAN_ACK, 0).empty());
+  // The overflowed ring asks for the port again.
+  gFw.sent.clear();
+  b.p.fPanLost = true;
+  b.run(1500);
+  CHECK(sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1);
+  // The codec linked again by a wake: the enable once, no old acknowledgement.
+  gFw.mutedPorts = 1;
+  b.notify(0);
+  b.run(100);
+  gFw.mutedPorts = 0;
+  gFw.sent.clear();
+  b.p.relinkMca(gNow, "test");
+  b.run(1500);
+  CHECK(sentPan(PIANO_MCA_PAN_ENABLE, 0).size() == 1 && sentPan(PIANO_MCA_PAN_ACK, 0).empty());
+}
+
+}  // namespace
+
+int main(int argc, char **argv)
+{
+  const std::string only = argc > 1 ? argv[1] : "";
+  const struct {const char *name; void (*run)();} cases[] = {
+    {"unanswered", unansweredPort}, {"ports", otherPorts}, {"lifecycle", lifecycle}};
+  for (const auto &c : cases) {
+    if (!only.empty() && only != c.name) continue;
+    const unsigned failed = gFailed;
+    std::printf("%s\n", c.name);
+    c.run();
+    std::printf("  %s\n", gFailed == failed ? "ok" : "FAILED");
+  }
+  std::printf("portcharge_host: %u checks, %u failures\n", gChecks, gFailed);
+  return gFailed != 0;
+}
