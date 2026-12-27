@@ -1,4 +1,4 @@
-### Awake key and cover interrupts (PianoInput and PianoKeyboard)
+## Awake key and cover interrupts (PianoInput and PianoKeyboard)
 
 From yzddmr6/onepluspad-2pro-macos, final tree
 `8ba1bacd308cd8c9f370867ffa0f331450a854c4`. BSD-2-Clause-Patent unless specified.
@@ -25,7 +25,8 @@ PianoInput ancestry. See `package/PianoInput/LICENSE.ErhaiButtons`,
   `Sm8750Irq.h` came from `a5be2fe9ae5f8631f6e310b462d865e67bbb52b4`.
   Adapted at `package/common/PianoIrq.h` and
   `package/PianoKeyboard/CoverIrq.h` for three TLMM pins, preexisting
-  latches, software kicks and untimed waits. The host cases from
+  latches, software kicks and untimed waits. The keyboard source licence
+  is retained in `package/PianoKeyboard/LICENSE.GENI`. The host cases from
   `drivers/soc/usb/host/common/tests/irq_host.cpp` at the slot revision
   and `41082ca9c8f799b64539c3b7eed0cb145a91db90` are adapted in
   `package/PianoKeyboard/tests/cover_worker.cpp.in`.
@@ -36,6 +37,11 @@ PianoInput ancestry. See `package/PianoInput/LICENSE.ErhaiButtons`,
   deadlines and Hall settling in `package/PianoKeyboard/PianoKeyboard.cpp`.
   Behaviour only. Piano retains its own BSD-2-Clause-Patent WN8030 I²C
   implementation, GPIO95 sleep policy and 5/20 ms confirmation.
+- `c92c5e5068831ea5205654bd64b7b371e25d7403`,
+  `kernel/patches/xnu-12377.121.6/local/arm64-let-a-driver-hold-a-wake-interrupt-line-while-awake.patch`
+  (APSL-2.0), supplies the ownership rule for `package/PianoInput/PianoInput.cpp`.
+  Piano keeps the one permanent handler, masks and restores the route for
+  its polling suspend loop, then proves the line again. Behaviour only.
 - `ac71efbb86863bf91b3e5029f6abc9d68899e126`,
   `kernel/patches/xnu-12377.121.6/local/arm64-share-one-SPMI-lock-with-the-drivers.patch`
   (APSL-2.0, original licence sidecar retained), adapted to
