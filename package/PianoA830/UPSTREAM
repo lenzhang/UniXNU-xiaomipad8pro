@@ -221,6 +221,8 @@ wrapper that includes Adreno830's v2 header unchanged and adds the one v1 name T
 wraps) and abi/abi_handshake.cpp (BSD-2-Clause-Patent; the KMD's call sequence, run on Adreno830's tests/hostsim by
 tooling/k27/check-a830-abi-host.py).
 
+2026-12-27, GPU mailbox, slumber and CX wake: see ATTRIBUTION-full-mailbox-1227.md (donor paths, revisions, sha256 before and after).
+
 Data (facts, not code):
   piano's boot DT out/inputs/piano-boot.dtb (sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840, the DT ABL
   hands Ubuntu's mainline kernel) and piano's live stock DT unixnu-research/Unixnu-SM8750-Piano/inputs/piano-live.dtb (sha256
