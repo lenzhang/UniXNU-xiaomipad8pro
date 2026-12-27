@@ -23,6 +23,8 @@ class Runner(unittest.TestCase):
         self.assertIn('MLX Python tests',doc['missing'])
         self.assertIn('MLX native tests',doc['missing'])
         self.assertNotIn('480', {str(c['id']) for c in doc['local']})
+        self.assertEqual(doc['historical']['system_ops_approx'],480)
+        self.assertIsNone(doc['historical']['mlx_ids'])
 
     def test_scalar_child(self):
         c=next(c for c in inventory() if c['id']=='mlx.conv2d')

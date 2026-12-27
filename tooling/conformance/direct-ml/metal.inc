@@ -111,7 +111,8 @@ static NSDictionary *metal(NSString *op, NSDictionary *v, NSDictionary *plan) {
         uint32_t parameter=0;
         NSMutableArray *held = [NSMutableArray new];
         auto x = floats(v[@"x"]);
-        id<MTLBuffer> src=nil;
+        // Keep the no-copy owner through the early-release check even under ARC optimization.
+        __attribute__((objc_precise_lifetime)) id<MTLBuffer> src=nil;
         IOSurfaceRef surface = nullptr;
         if ([op isEqual:@"sample"]) {
             src = fillTextures(desc.computeFunction, cb, held);

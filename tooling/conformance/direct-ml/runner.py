@@ -72,7 +72,9 @@ def dependencies(c, plan):
 def catalog(plan):
     local=inventory()
     doc=dict(tool_sha256=tool_hash(),plan_sha256=digest(dump(plan).encode()),local=local,upstream=[],
-             sources={},missing=[],errors=[],exclusions=[],dependencies={},artifacts={})
+             sources={},missing=[],errors=[],exclusions=[],dependencies={},artifacts={},
+             historical=dict(origin='8ba1bacd:docs/METAL.en.md',system_ops_approx=480,
+                             pytorch_ops=17,mlx_ids=None))
     for c in local:
         missing=dependencies(c, plan)
         if missing:
@@ -259,6 +261,7 @@ def run(plan,doc,root,ids):
     absent=sorted(set(ids)-set(map(key,selected)))
     summary=dict(selected=len(selected)+len(absent),uncollected=absent,
                  missing=doc['missing'],errors=doc['errors'],exclusions=doc['exclusions'],
+                 historical=doc['historical'],
                  pair={k:plan.get(k) for k in ('direct','kernel','compiler')},
                  tool_sha256=doc['tool_sha256'],os=platform.platform(),artifacts=doc['artifacts'])
     rows=[]
