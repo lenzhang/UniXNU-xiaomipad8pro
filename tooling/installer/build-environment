@@ -471,7 +471,7 @@ def tree(work):
     (root / 'etc/resolv.conf').symlink_to('/run/resolv.conf')
     release = (REPO / 'VERSION').read_text().strip()
     (root / 'opt/piano/release.json').write_text(json.dumps(dict(
-        version=release, macos=macos_release.release()['macos'], assets=f'{options["release_base"]}/v{release}')) + '\n')
+        version=release, macos=macos_release.release(), assets=f'{options["release_base"]}/v{release}')) + '\n')
     if (work / 'prebuilt.sha256').is_file():
         shutil.copyfile(work / 'prebuilt.sha256', root / 'opt/piano/prebuilt.sha256')
     # The USB identity a host installer looks for: Linux's own gadget, with the product name in init.
