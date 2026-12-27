@@ -1,0 +1,15 @@
+Origin: yzddmr6/onepluspad-2pro-macos
+Commit: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Copyright (c) 2026 yzddmr6 and contributors
+SPDX-License-Identifier: BSD-2-Clause-Patent
+
+This directory keeps BSD-2-Clause-Patent including the Piano adaptations.
+LICENSE is the upstream root licence verbatim. NOTICE preserves the credit
+and terms supplied with CASES.tsv. Include both files with binary copies.
+
+CASES.tsv is the pinned allocation from slim-direct-1227, derived from
+tests/metal/conformance/cases/*.mm. Locations refer to the donor. Piano
+added triage, limits from Case.h and the separation of offline cases.
+expect/ and host/test_expect.cpp are from tests/metal/conformance/ with
+attribution added. Color.h moves the same Gpu.h and Gpu.mm pixel comparison
+into the portable oracle for a wrong-channel and NaN regression.
