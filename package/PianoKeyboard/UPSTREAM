@@ -82,3 +82,7 @@ their licence. KeyState.h implements KeyState and changed-report publication fro
 ErhaiKeyboard.cpp with WN8030 rollover and the one-usage report. The standard Fn
 positions follow boards/erhai/board.toml. No Erhai private key codes, modifier
 swaps or second consumer slot. CoverHid.h adapts HidReports.h for that interface.
+CoverAttach.h takes TouchpadPolicy and the failed-start evidence rule from
+CoverAttach.h. WN8030 0x21 carries enabled, not disabled. Its a2 report supplies
+connection evidence only when the MCU runs. A cold start failure therefore
+waits for the next accepted Hall opening. No UART, DMA or supply data imported.
