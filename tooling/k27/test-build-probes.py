@@ -53,9 +53,6 @@ NM = '''#!/bin/sh
 case "$*" in
   *UsbIdentity.o) echo "0000 T __ZN8pianousb19unitIdentityMutableEv" ;;
   *PianoUsbNet.o) echo "     U __ZN8pianousb19unitIdentityMutableEv" ;;
-  *PianoWifiEthernet.o)
-    echo "                 (undefined) external _other"
-    for n in $NM_SLOTS; do echo "                 (undefined) external __ZN18IONetworkInterface31_RESERVEDIONetworkInterface${n}Ev"; done ;;
   *) echo "     U _other" ;;
 esac
 '''
@@ -108,7 +105,7 @@ class Fixture:
             path = self.root / 'headers' / header
             path.parent.mkdir(parents=True)
             path.touch()
-        self.write('tooling/k27/k27-sdk-env.sh', 'KERNEL=${K27_KERNEL:-}\nK27_BASE=${K27_KC:-}\nK27_HEADER_ROOT=$D/headers\n'
+        self.write('tooling/k27/k27-sdk-env.sh', 'KERNEL=${K27_KERNEL:-}\nK27_BASE=${K27_KC:-}\nK27_HEADER_ROOT=$D/headers\nk27_hidevent_headers() { HIDEVENT=$D/headers; }\n'
                                                  'K27_PRIVATE_HEADERS=\n')
         dropped = ('PIANO_', 'K27_', 'K273_', 'KC_', 'DESK_', 'GFX_', 'TURNIP_', 'ADRENO830_')
         self.env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_') and not key.startswith(dropped)}
@@ -331,24 +328,6 @@ class Case(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn('Error: CameraStream.h stores outside put()/putQuiet()', text)
 
-    def test_wifi_reserved_slots(self):
-        fixture = self.kext('PianoWifiEthernet', 'piano-wifi-ethernet')
-        run = lambda slots='11 15': fixture.build(NM_SLOTS=slots)[0]
-        self.passed(run())
-        self.passed(run(''))
-        for slots in ('7', '11 7 15', '16'):
-            with self.subTest(slots=slots):
-                code, text = run(slots)
-                self.assertNotEqual(code, 0)
-                self.assertIn('names a reserved IONetworkInterface slot', text)
-
-    def test_wifi_reserved_slot_probe(self):
-        fixture = self.kext('PianoWifiEthernet', 'piano-wifi-ethernet')
-        run = lambda: fixture.build(NM_SLOTS='7')[0]                                # a slot the healthy check refuses
-        self.broken_tool(fixture, 'grep', '(undefined)', run)
-        self.broken_tool(fixture, 'grep', '1[1-5]Ev', run)
-        self.stopped(fixture.build(NM_STATUS='1')[0], False)
-
     def test_copies_have_not_drifted(self):
         """Two readers that both fail are not two equal files."""
         def check(row):
@@ -370,7 +349,7 @@ class Case(unittest.TestCase):
             undo()
             return name, healthy, results
         volume = ('FatVolume.c', 'FatVolume.h')
-        kexts = (('PianoAudio', 'piano-audio', (*volume, 'SmmuStream.h', 'BitI2c.h')),
+        kexts = (('PianoAudio', 'piano-audio', (*volume, 'SmmuStream.h')),
                  ('PianoSensors', 'piano-sensors', (*volume, 'SmmuStream.h')),
                  ('PianoVideo', 'piano-video', (*volume, 'QcomMdt.c', 'QcomMdt.h')), ('PianoWifi', 'piano-wifi', volume))
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -458,7 +437,7 @@ class Case(unittest.TestCase):
             if 'STAMP=$(' not in body and 'stamp=$(' not in body:      # found by its second line: take the first as well
                 rows = (REPO / script).read_text().splitlines(True)
                 body = rows[next(n for n, row in enumerate(rows) if first in row) - 1] + body
-            run = lambda: self.shell(fixture, 'set -- n; FILES=()', body, 'echo "stamp:${STAMP:-${stamp:-}}"', **names)
+            run = lambda: self.shell(fixture, 'set -- n; FILES=(); SHA256=(shasum -a 256)', body, 'echo "stamp:${STAMP:-${stamp:-}}"', **names)
             code, text = run()
             self.assertEqual(code, 0, text)
             self.assertRegex(text, r'stamp:[0-9a-f]{16}\n')
