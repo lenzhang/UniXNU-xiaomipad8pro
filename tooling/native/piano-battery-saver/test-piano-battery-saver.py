@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Host tests of piano-battery-saver (docs/policy.md section 4.2).
 
-The real script runs under /bin/sh (and /bin/dash where present) against stub tools on PATH (pmset, mdutil, launchctl, stat, id,
-dscl, pgrep, taskpolicy, notifyutil, sysctl, sleep, logger) and a scratch root (PIANO_USERLAND_ROOT). Never calls the host's
+The real script runs under /bin/sh (and /bin/dash where present) against stub tools on PATH (pmset, mdutil, launchctl, id,
+pgrep, taskpolicy, notifyutil, sysctl, sleep, logger) and a scratch root (PIANO_USERLAND_ROOT). Never calls the host's
 mdutil, launchctl or taskpolicy. Every test also checks the unit's limits: no persistent launchd override, no signal tool, no
 pmset or sysctl write (the CPU/GPU performance mode is not this unit's), and no Spotlight write at all (defaults audit A18,
 2026-12-09): the only mdutil call the unit can make is `mdutil -i on /System/Volumes/Data`, once, for a volume that the receipt
@@ -34,7 +34,7 @@ esac
 exit 0
 ''',
     'launchctl': '[ -e "$MODEL/launchctl-fail" ] && exit 3\nexit 0\n',
-    'stat': 'cat "$MODEL/console-user"\n',
+    'stat': 'echo user\n',                                                # the console user and home an earlier version asked for
     'id': 'case "$1" in -u) echo 501 ;; -g) echo 20 ;; esac\n',
     'dscl': 'echo "NFSHomeDirectory: /Users/user"\n',
     'pgrep': 'cat "$MODEL/pgrep/$2" 2>/dev/null\nexit 0\n',
@@ -77,7 +77,6 @@ class Saver(unittest.TestCase):
         still = self.root / 'usr/local/share/piano/wallpaper'
         still.mkdir(parents=True)
         (still / 'Index.plist').write_bytes(STILL)
-        (self.model / 'console-user').write_text('user\n')
         (self.model / 'md/_').write_text('off\n')                       # "/": Indexing disabled (the installed system today)
         (self.model / 'md/_System_Volumes_Data').write_text('on\n')
         self.power(BATTERY)
@@ -110,6 +109,14 @@ class Saver(unittest.TestCase):
         (self.state / 'spotlight.volumes').write_text(text)
         (self.model / 'md/_System_Volumes_Data').write_text('off\n')
 
+    def earlier_version(self):
+        """What a version before 2026-12-27 left on a tablet on battery: the still picture shown, the user's Aerial in its receipt."""
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.index.write_bytes(STILL)
+        (self.state / 'wallpaper.501.plist').write_bytes(AERIAL)
+        (self.state / 'wallpaper.501.home').write_text(f'{self.index}\n')
+        (self.state / 'state').write_text('battery\n')
+
     def owner(self, *args):
         """What the owner does by hand (`mdutil -i off VOLUME`; System Settings' Spotlight switch writes the same flag).
         The stub logs to the unit's call file: the owner's own lines are taken out again."""
@@ -134,29 +141,28 @@ class Saver(unittest.TestCase):
     def md(self, volume):
         return (self.model / 'md' / volume.replace('/', '_')).read_text().strip()
 
-    def test_battery_then_ac(self):
-        self.assertEqual(self.run_agent('--event').returncode, 0)
-        self.assertEqual(self.index.read_bytes(), STILL)
-        self.assertEqual((self.state / 'wallpaper.501.plist').read_bytes(), AERIAL)
-        self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
-        self.assertFalse((self.state / 'spotlight.volumes').exists())
-        calls = self.calls()
-        self.assertEqual(calls.count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 1)
-        self.assertFalse([c for c in calls if c.startswith('mdutil')], calls)   # A18: indexing is macOS's and the owner's
-        # a second battery event changes nothing
-        self.run_agent('--event')
+    def test_the_desktop_is_the_users(self):
+        for choice in (AERIAL, USERS, STILL):
+            self.index.write_bytes(choice)
+            for source, state in ((BATTERY, 'battery'), (BATTERY, 'battery'), (AC, 'ac')):
+                self.power(source)
+                self.assertEqual(self.run_agent('--event').returncode, 0)
+                self.assertEqual(self.index.read_bytes(), choice)
+                self.assertEqual((self.state / 'state').read_text().strip(), state)
+        self.assertFalse(list(self.state.glob('wallpaper.*')))
+        self.assertFalse([c for c in self.calls() if c.startswith(('launchctl', 'mdutil'))], self.calls())
+
+    def test_upgrade_puts_the_aerial_back_once(self):
+        self.earlier_version()
+        (self.model / 'events').write_text('0\n')
+        self.assertEqual(self.run_agent().returncode, 0)            # the new version starts, still on battery
+        self.assertEqual(self.index.read_bytes(), AERIAL)
+        self.assertFalse(list(self.state.glob('wallpaper.*')))
         self.assertEqual(self.calls().count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 1)
-        # external power: the wallpaper back, byte for byte; the indexing flags were never touched
+        self.index.write_bytes(STILL)                               # the user picks the stock picture afterwards: it stays
         self.power(AC)
         self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertFalse((self.state / 'wallpaper.501.plist').exists())
-        self.assertFalse((self.state / 'spotlight.volumes').exists())
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertEqual(self.md('/'), 'off')
-        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
-        self.assertEqual((self.state / 'state').read_text().strip(), 'ac')
-        self.assertEqual(self.calls().count('launchctl kickstart -k gui/501/com.apple.wallpaper.agent'), 2)
+        self.assertEqual(self.index.read_bytes(), STILL)
 
     def test_owner_mdutil_choice_stands_across_the_power_source(self):
         # A18: until 2026-12-09 battery ran `mdutil -i off` on Data and external power `mdutil -i on`, so the owner's own
@@ -175,60 +181,33 @@ class Saver(unittest.TestCase):
         self.assertEqual(self.md('/'), 'on')
         self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
-    def test_still_choice_is_never_touched(self):
-        self.index.write_bytes(USERS)
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), USERS)
-        self.assertFalse((self.state / 'wallpaper.501.plist').exists())
-        self.assertFalse([c for c in self.calls() if c.startswith('launchctl')])
-        self.power(AC)
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), USERS)
-
-    def test_user_changed_wallpaper_on_battery(self):
-        self.run_agent('--event')
+    def test_upgrade_keeps_a_wallpaper_chosen_on_battery(self):
+        self.earlier_version()
         self.index.write_bytes(USERS)
         self.power(AC)
         self.run_agent('--event')
         self.assertEqual(self.index.read_bytes(), USERS)
         self.assertFalse((self.state / 'wallpaper.501.plist').exists())
-
-    def test_no_console_user_or_login_window(self):
-        for user in ('root', 'loginwindow', '_mbsetupuser'):
-            (self.model / 'console-user').write_text(user + '\n')
-            self.run_agent('--event')
-            self.assertEqual(self.index.read_bytes(), AERIAL)
-            self.run_agent('--restore')
 
     def test_kill_switch(self):
-        self.state.mkdir(parents=True)
+        self.earlier_version()
+        (self.state / 'defer').write_text('photoanalysisd\n')
+        (self.model / 'pgrep/photoanalysisd').write_text('411\n')
         (self.state / 'off').write_text('')
-        self.run_agent('--event')
+        self.run_agent('--event')                      # on battery: the switch puts everything back and nothing is applied
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertNotEqual(self.run_agent('--apply').returncode, 0)
-        (self.state / 'off').unlink()
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), STILL)
-        (self.state / 'off').write_text('')
-        self.run_agent('--event')                      # still on battery: the switch puts everything back
-        self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         self.assertEqual((self.state / 'state').read_text().strip(), 'ac')
+        self.assertFalse([c for c in self.calls() if c.startswith('taskpolicy')])
+        self.assertNotEqual(self.run_agent('--apply').returncode, 0)
 
     def test_conf_switches(self):
         self.state.mkdir(parents=True)
-        (self.state / 'conf').write_text('wallpaper=0\n')
+        (self.state / 'defer').write_text('photoanalysisd\n')
+        (self.model / 'pgrep/photoanalysisd').write_text('411\n')
+        (self.state / 'conf').write_text('defer = 0\nwallpaper=1\nspotlight=1\n')   # stale lines mean nothing any more
         self.run_agent('--event')
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertFalse((self.state / 'wallpaper.501.plist').exists())
-        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')])
-        self.run_agent('--restore')
-        (self.state / 'conf').write_text('wallpaper = 0\nspotlight=1\n')   # a stale spotlight line means nothing any more
-        self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertFalse([c for c in self.calls() if c.startswith('mdutil')])
+        self.assertFalse([c for c in self.calls() if c.startswith(('mdutil', 'taskpolicy'))])
 
     def test_defer_list(self):
         self.run_agent('--event')
@@ -336,17 +315,16 @@ class Saver(unittest.TestCase):
         self.run_agent('--event')
         self.power('')
         self.run_agent('--event')
-        self.assertEqual(self.index.read_bytes(), STILL)
         self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
 
     def test_apply_and_restore_by_hand_on_ac(self):
         self.power(AC)
         self.assertEqual(self.run_agent('--apply').returncode, 0)
-        self.assertEqual(self.index.read_bytes(), STILL)
+        self.assertEqual(self.index.read_bytes(), AERIAL)
         self.assertEqual(self.md('/System/Volumes/Data'), 'on')
         status = self.run_agent('--status').stdout
         self.assertIn('state battery', status)
-        self.assertIn('conf: wallpaper 1 defer 1', status)
+        self.assertIn('conf: defer 1', status)
         self.assertNotIn('spotlight', status)
         self.assertEqual(self.run_agent('--restore').returncode, 0)
         self.assertEqual(self.index.read_bytes(), AERIAL)
@@ -354,20 +332,14 @@ class Saver(unittest.TestCase):
         self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
     def test_apply_one_part(self):
-        self.power(AC)
-        self.assertEqual(self.run_agent('--apply', 'wallpaper').returncode, 0)
-        self.assertEqual(self.index.read_bytes(), STILL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.run_agent('--restore')
+        self.assertEqual(self.run_agent('--apply', 'defer').returncode, 0)
+        for part in ('wallpaper', 'spotlight', 'bogus'):            # the first two are gone
+            self.assertEqual(self.run_agent('--apply', part).returncode, 2)
         self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.run_agent('--apply', 'spotlight').returncode, 2)   # --apply spotlight is gone with the pause
-        self.assertEqual(self.index.read_bytes(), AERIAL)
-        self.assertEqual(self.md('/System/Volumes/Data'), 'on')
-        self.assertEqual(self.run_agent('--apply', 'bogus').returncode, 2)
         self.assertFalse([c for c in self.calls() if c.startswith('mdutil')], self.calls())
 
     def test_agent_start_puts_back_leftovers_then_applies(self):
-        self.run_agent('--event')                       # an earlier run left battery applied, then the tablet rebooted on AC
+        self.earlier_version()                          # an earlier run left battery applied, then the tablet rebooted on AC
         self.power(AC)
         (self.model / 'events').write_text('0\n')
         r = self.run_agent()
@@ -377,7 +349,7 @@ class Saver(unittest.TestCase):
         # a start on battery: put back first, then (debounced) applied again; sleep is the stub
         self.power(BATTERY)
         r = self.run_agent()
-        self.assertEqual(self.index.read_bytes(), STILL)
+        self.assertEqual(self.index.read_bytes(), AERIAL)
         self.assertEqual((self.state / 'state').read_text().strip(), 'battery')
         self.assertTrue([c for c in self.calls() if c.startswith('sleep ')])
 

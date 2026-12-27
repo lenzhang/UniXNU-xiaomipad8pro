@@ -1,22 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # piano-battery-saver: on battery, quiet the background work the user does not see; on external power, put it back
-# (owner 2026-11-29). Userland only, stock tools only (notifyutil, pmset, stat, id, dscl, plutil, cmp, install, launchctl,
-# mdutil, pgrep, taskpolicy, logger), configuration through documented tools and the account's own wallpaper store; nothing of
-# macOS is replaced or patched. It never touches the CPU/GPU performance mode (PianoPolicy / PianoThermal own that).
+# (owner 2026-11-29). Userland only, stock tools only (notifyutil, pmset, id, cmp, launchctl, mdutil, pgrep,
+# taskpolicy, logger); nothing of macOS is replaced or patched. It never touches the CPU/GPU performance mode (PianoPolicy / PianoThermal own that).
 #
 # The power source is macOS's own (pmset -g batt: 'Battery Power' / 'AC Power'), heard through powerd's notification
 # com.apple.system.powersources.source. Battery is applied after DEBOUNCE s of a stable reading and never before MIN_UP s of
 # uptime; external power at once. What battery does, each part with its own switch in battery-saver/conf (name=0 turns it off):
-#   wallpaper=1  The console user's animated desktop (an Aerial choice: provider com.apple.wallpaper.choice.aerials in the
-#                account's store Index.plist, played by WallpaperAerialsExtension) becomes the still picture of the
-#                piano-still-wallpaper unit (/usr/local/share/piano/wallpaper/Index.plist: the system's stock picture). The
-#                user's Index.plist is kept byte for byte beside our state and put back on external power, unless the user
-#                chose another wallpaper meanwhile (then the user's stays and the copy is dropped). A still choice is never
-#                touched. The wallpaper agent reads its store again through launchctl kickstart -k gui/UID/com.apple.wallpaper.agent.
 #   defer=1      Each process named in battery-saver/defer (one name a line; the file is absent by default: macOS's own
 #                scheduler already defers its background tasks on battery, so a name goes there only with a measured saving)
 #                gets "taskpolicy -b" (darwin background: CPU and I/O throttled, clients still answered) and "taskpolicy -B" back.
+# The desktop picture is not touched any more (2026-12-27): until then battery replaced the user's Aerial by the still picture of
+# piano-still-wallpaper. The choice is the user's. What an earlier version replaced is still put back, once:
+# battery-saver/wallpaper.UID.plist holds the user's store byte for byte, and the first start, restore or change to external power
+# writes it back, unless the user chose another wallpaper meanwhile (then that stays).
 # Spotlight is not touched any more (2026-12-09, defaults audit row A18): until then battery ran "mdutil -i off" on
 # /System/Volumes/Data and external power "mdutil -i on" again, so an indexing flag the owner set (mdutil, or System Settings'
 # Spotlight switch) was rewritten at every change of the power source, and the saver finished piano-spotlight-index's deferred
@@ -26,11 +23,11 @@
 # receipt. Nothing writes a new one.
 # The kill switch is the file battery-saver/off: everything is put back and nothing is applied while it exists. A start of this
 # agent (every boot, every launchd restart) first puts back whatever an earlier run left applied, so a reboot or a crash on
-# battery never leaves the still picture in place by accident.
-# State: /private/var/db/piano-userland/battery-saver/ (state, log, wallpaper.UID.plist + .home, deferred.pids; a legacy
-# spotlight.volumes receipt only until it is put back).
-# Modes (root): no argument = the agent; --status; --restore (put everything back now); --apply [wallpaper|defer]
-# (battery's actions, or one of them, now, whatever the power source and the conf: the measurement's A/B; --restore undoes it);
+# battery leaves nothing applied by accident.
+# State: /private/var/db/piano-userland/battery-saver/ (state, log, deferred.pids; an earlier version's wallpaper.UID.plist
+# + .home and spotlight.volumes only until they are put back).
+# Modes (root): no argument = the agent; --status; --restore (put everything back now); --apply [defer]
+# (battery's actions now, whatever the power source and the conf: the measurement's A/B; --restore undoes it);
 # --event (one evaluation of the power source, no waiting).
 # Installed by the userland pipeline (configs/userland.toml unit piano-battery-saver) as /usr/local/libexec/piano-battery-saver
 # with /Library/LaunchDaemons/com.unixnu.piano-battery-saver.plist.
@@ -39,7 +36,6 @@ SRC=com.apple.system.powersources.source
 R=${PIANO_USERLAND_ROOT:-}
 D=$R/private/var/db/piano-userland/battery-saver
 STILL=$R/usr/local/share/piano/wallpaper/Index.plist
-AERIAL=com.apple.wallpaper.choice.aerials
 WPAGENT=com.apple.wallpaper.agent
 VOLUMES='/System/Volumes/Data'
 DEBOUNCE=${PIANO_SAVER_DEBOUNCE:-30}
@@ -71,11 +67,7 @@ uptime_s() {   # seconds since boot; a failed read counts as long enough
 state() { cat "$D/state" 2>/dev/null || echo ac; }
 set_state() { printf '%s\n' "$1" > "$D/state.new" && mv -f "$D/state.new" "$D/state"; }
 
-# ---- wallpaper --------------------------------------------------------------------------------------------------------------
-is_aerial() {   # the store's choice is an Aerial (the provider string, as plutil prints it; the raw bytes as a second look)
-  plutil -p "$1" 2>/dev/null | grep -Fq "$AERIAL" && return 0
-  grep -a -Fq "$AERIAL" "$1" 2>/dev/null
-}
+# ---- wallpaper: only the put-back of what an earlier version replaced ----------------------------------------------------
 put_file() {   # source, destination, uid, gid: whole or not at all, the account's own
   t="$2.piano-saver.$$"
   cp "$1" "$t" 2>/dev/null && chmod 644 "$t" && { [ -n "${PIANO_SAVER_NOCHOWN:-}" ] || chown "$3:$4" "$t"; } && mv -f "$t" "$2" && return 0
@@ -83,30 +75,6 @@ put_file() {   # source, destination, uid, gid: whole or not at all, the account
   return 1
 }
 reload_wallpaper() { launchctl kickstart -k "gui/$1/$WPAGENT" > /dev/null 2>&1 || say "wallpaper: uid $1: the wallpaper agent did not restart (it reads the store at its next start)"; }
-wallpaper_still() {
-  u=$(stat -f %Su "$R/dev/console" 2>/dev/null) || return 0
-  case "$u" in ''|root|loginwindow|_*) return 0 ;; esac
-  uid=$(id -u "$u" 2>/dev/null) && gid=$(id -g "$u" 2>/dev/null) || return 0
-  [ "$uid" -ge 501 ] 2>/dev/null || return 0
-  [ -e "$D/wallpaper.$uid.plist" ] && return 0   # already still by us
-  home=$(dscl . -read "/Users/$u" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p')
-  [ -n "$home" ] || return 0
-  i="$R$home/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
-  [ -f "$i" ] && [ -f "$STILL" ] || return 0
-  is_aerial "$i" || return 0   # a still choice (the user's or ours): nothing to save
-  if ! cp "$i" "$D/wallpaper.$uid.plist.new" || ! printf '%s\n' "$i" > "$D/wallpaper.$uid.home" ||
-    ! mv -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.plist"; then
-    rm -f "$D/wallpaper.$uid.plist.new" "$D/wallpaper.$uid.home"
-    return 0
-  fi
-  if put_file "$STILL" "$i" "$uid" "$gid"; then
-    reload_wallpaper "$uid"
-    say "wallpaper: uid $uid: the animated desktop (Aerial) -> the still picture; the user's choice kept in $D/wallpaper.$uid.plist"
-  else
-    rm -f "$D/wallpaper.$uid.plist" "$D/wallpaper.$uid.home"
-    say "wallpaper: uid $uid: the still choice could not be written; nothing changed"
-  fi
-}
 wallpaper_back() {
   for s in "$D"/wallpaper.*.plist; do
     [ -f "$s" ] || continue
@@ -169,7 +137,6 @@ defer_back() {
 
 # ---- the two states ---------------------------------------------------------------------------------------------------------
 apply_battery() {
-  if conf wallpaper; then wallpaper_still; fi
   if conf defer; then defer_apply; fi
   set_state battery
 }
@@ -196,7 +163,7 @@ evaluate() {   # $1 = wait: debounce and the first minutes of a boot; nowait: de
         [ "$(source_now)" = battery ] || return 0   # it did not last: the queued notification decides
       fi
       apply_battery
-      say "battery: the saver's actions applied (wallpaper $(conf wallpaper && echo 1 || echo 0), defer $(conf defer && echo 1 || echo 0))" ;;
+      say "battery: the saver's actions applied (defer $(conf defer && echo 1 || echo 0))" ;;
     *) : ;;   # no reading: keep what is in force
   esac
 }
@@ -212,7 +179,7 @@ case "${1:-}" in
   '') ;;
   --status)
     echo "state $(state); power source $(source_now); kill switch $([ -e "$D/off" ] && echo on || echo off)"
-    echo "conf: wallpaper $(conf wallpaper && echo 1 || echo 0) defer $(conf defer && echo 1 || echo 0)"
+    echo "conf: defer $(conf defer && echo 1 || echo 0)"
     for f in spotlight.volumes deferred.pids; do [ -f "$D/$f" ] && { echo "== $f"; cat "$D/$f"; }; done
     for f in "$D"/wallpaper.*.plist; do [ ! -f "$f" ] || echo "saved wallpaper choice: $f"; done
     echo "== log"; tail -n "${2:-20}" "$D/log" 2>/dev/null; exit 0 ;;
@@ -220,20 +187,19 @@ case "${1:-}" in
   --apply) [ -e "$D/off" ] && { echo "kill switch on: nothing applied" >&2; exit 1; }
     case "${2:-}" in
       '') apply_battery ;;
-      wallpaper) wallpaper_still; set_state battery ;;
       defer) defer_apply; set_state battery ;;
-      *) echo 'usage: piano-battery-saver --apply [wallpaper|defer]' >&2; exit 2 ;;
+      *) echo 'usage: piano-battery-saver --apply [defer]' >&2; exit 2 ;;
     esac
     say "apply by hand: ${2:-all} (whatever the power source; --restore undoes it)"; exit 0 ;;
   --event) evaluate nowait; exit 0 ;;
-  *) echo 'usage: piano-battery-saver [--status [N] | --restore | --apply [wallpaper|defer] | --event]' >&2; exit 2 ;;
+  *) echo 'usage: piano-battery-saver [--status [N] | --restore | --apply [defer] | --event]' >&2; exit 2 ;;
 esac
 
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
 # A start puts back what an earlier run left applied (a reboot or a crash on battery), then decides afresh.
 if applied || [ "$(state)" != ac ]; then restore_all; say "start: an earlier run's actions put back"; fi
-say "started (pid $$): battery -> still desktop, named processes deferred; external power -> back ($D/off is the kill switch)"
+say "started (pid $$): battery -> named processes deferred; external power -> back ($D/off is the kill switch)"
 notify_dir=$(mktemp -d "${TMPDIR:-/tmp}/piano-saver.XXXXXXXX") || exit 1
 mkfifo "$notify_dir/events" || exit 1
 notifyutil -w "$SRC" < /dev/null > "$notify_dir/events" & notify_pid=$!

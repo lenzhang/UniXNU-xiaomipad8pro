@@ -191,19 +191,16 @@ agent adds a power state on top:
 
 The owner's request of 2026-11-29: on battery, turn off background work the user does not see, and restore it on external power,
 without changing macOS's mechanisms and without touching the CPU/GPU performance mode. A unit of its own
-(`tooling/native/piano-battery-saver/piano-battery-saver.sh`, LaunchDaemon `com.unixnu.piano-battery-saver`), because one of its
-actions is outside 4.1's rules for the slim agent (which stay as they are for that agent): it restarts the wallpaper agent. It is
+(`tooling/native/piano-battery-saver/piano-battery-saver.sh`, LaunchDaemon `com.unixnu.piano-battery-saver`). It is
 undone at every start of the unit, so a reboot or a crash on battery leaves nothing off.
 - **Trigger.** `com.apple.system.powersources.source`; the source read with `pmset -g batt` ('Battery Power' / 'AC Power').
   Battery is applied after 30 s of a stable reading and never before 120 s of uptime; external power at once. A weak source the
   battery still drains under is 'AC Power' to macOS and to this unit.
-- **Animated desktop** (`wallpaper`, on). When the console user's store
-  (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`) holds an Aerial choice (provider
-  `com.apple.wallpaper.choice.aerials`, played by WallpaperAerialsExtension), the file is copied byte for byte to
-  `battery-saver/wallpaper.UID.plist` and replaced by the still choice of unit `piano-still-wallpaper`
-  (`/usr/local/share/piano/wallpaper/Index.plist`: the system's stock picture); `launchctl kickstart -k
-  gui/UID/com.apple.wallpaper.agent` makes the agent read it. On external power the copy goes back, unless the user chose
-  another wallpaper meanwhile (then the user's stays). A still choice is never touched.
+- **The desktop picture: not touched any more (2026-12-27; host-tested, not run on the tablet).** Until then battery replaced the
+  console user's Aerial choice in `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist` by the still choice of unit
+  `piano-still-wallpaper` and restarted the wallpaper agent. The choice is the user's. What an earlier version replaced is still put
+  back, once: `battery-saver/wallpaper.UID.plist` (the user's file, byte for byte) goes back at the unit's first start, its restore or
+  the first change to external power, unless the user chose another wallpaper meanwhile (then the user's stays).
 - **Spotlight: not touched any more (defaults audit row A18, 2026-12-09; host-tested, not run on the tablet).** Until then the saver
   ran `mdutil -i off` on `/System/Volumes/Data` when it was enabled and `mdutil -i on` again on external power, so an indexing flag
   the owner set (with `mdutil`, or with System Settings' Spotlight switch, which writes the same flag) was rewritten at every change
@@ -216,15 +213,15 @@ undone at every start of the unit, so a reboot or a crash on battery leaves noth
   only while that pid is still that process). The file is absent by default: dasd defers the background tasks of
   photoanalysisd, mediaanalysisd, suggestd, bird and the update checks on battery by itself (4.1); a name goes in only with a
   saving measured by `idle-power.sh` (the per-step `top`).
-- **Switches.** `battery-saver/conf` lines `wallpaper=0`, `defer=0`; the file `battery-saver/off` is the kill
-  switch (everything put back, nothing applied). `piano-battery-saver --status | --restore | --apply [wallpaper|defer] | --event`
+- **Switches.** `battery-saver/conf` line `defer=0`; the file `battery-saver/off` is the kill
+  switch (everything put back, nothing applied). `piano-battery-saver --status | --restore | --apply [defer] | --event`
   (`--apply` forces battery's actions on any source: the measurement's A/B).
-- **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, the saved wallpaper choice, `deferred.pids` (a
-  `spotlight.volumes` receipt only until the earlier version's pause is put back).
-- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 21
+- **State.** `/private/var/db/piano-userland/battery-saver/`: `state`, `log`, `deferred.pids` (an earlier version's
+  `wallpaper.UID.plist` and `spotlight.volumes` only until they are put back).
+- Tests: `tooling/native/piano-battery-saver/test-piano-battery-saver.py` (the real script under sh and dash on stub tools: 20
   cases, among them no pmset/sysctl write, no launchd override, no `mdutil` call at all unless an earlier version's receipt names
   the volume, the owner's `mdutil -i off` standing across battery and external power, and the deferred-init marker left alone).
-- Open (tablet): whether the 27.3 wallpaper agent shows the replaced store after the kickstart.
+- Open (tablet): whether the 27.3 wallpaper agent shows the store that is put back after the kickstart.
 
 ### 5. What the other drivers must add (their owners; nothing here changes their packages)
 
@@ -555,6 +552,14 @@ release image:
 Three user choices, stored in `/Library/Preferences/com.unixnu.piano.plist` by the root daemon `piano-power-settings`
 (`tooling/native/piano-power-settings`) and applied to live sysctls.
 The kernel defaults equal the behaviour before the settings existed, so a boot without the daemon changes nothing.
+
+**Only choices that were made count (2026-12-27; host-tested, not run on the tablet).** A set writes its one key. Until then it wrote
+all five, which froze that day's defaults and replaced a value this version did not know. Without a choice the two cover sysctls stay
+as the boot arguments (`piano-policy-lid-sleep-batt`, `-ac`) or a `sysctl` left them, and the brightness mode as the driver or
+`piano-brightness-control` left it: their own defaults are the ones in the table. The power key's default differs from the kernel's and
+is written. A choice taken out of the plist while the daemon runs gets its default back. `ChargeLimit` is as before: a missing key is
+`off`. Host tests: `tests/desktop4/run-desktop4-host.sh`, which also takes each pair of cover choices through `Policy.h` with the cover
+closing and opening and the charger coming and going.
 
 | Setting (plist key) | Choices (default) | Sysctl (kernel default) | Rule in `Policy.h` |
 |---|---|---|---|

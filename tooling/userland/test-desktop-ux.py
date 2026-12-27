@@ -20,8 +20,8 @@ GUI = [("com.apple.GamePolicyAgent", "com.apple.GamePolicyAgent"),
        ("com.apple.usernoted", "com.apple.usernoted"),
        ("com.apple.chronod", "com.apple.chronod")]
 
-# The unit's limits: enable + bootstrap only; it must never disable, boot out or unload anything.
-FORBIDDEN = ("disable", "bootout", "killall", "pkill", "launchctl remove", "SIGSTOP")
+# The unit's limits: bootstrap only; it must never enable (that writes over a launchctl disable), disable, boot out or unload anything.
+FORBIDDEN = ("enable ", "disable ", "bootout", "killall", "pkill", "launchctl remove", "SIGSTOP")
 
 LAUNCHCTL_STUB = r'''#!/usr/bin/env python3
 import json, os, re, sys
@@ -51,6 +51,13 @@ if cmd == "enable":
         sys.exit(125)
     db["enabled"].setdefault(dom, {})[lbl] = True
     save(); sys.exit(0)
+if cmd == "print-disabled":
+    save()
+    if args[1] not in db["domains"]:
+        sys.exit(125)
+    for lbl, on in db["enabled"].get(args[1], {}).items():
+        print(f'\t\t"{lbl}" => {"enabled" if on else "disabled"}')
+    sys.exit(0)
 if cmd == "print":
     save()
     dom, lbl = split(args[1])
@@ -65,6 +72,8 @@ if cmd == "bootstrap":
     lbl = m.group(1) if m else plist.stem
     if dom not in db["domains"] or not plist.is_file():
         sys.exit(5)
+    if db["enabled"].get(dom, {}).get(lbl) is False:
+        sys.exit(119)
     if lbl not in db["loaded"].setdefault(dom, []):
         db["loaded"][dom].append(lbl); save()
     sys.exit(0)
@@ -132,25 +141,21 @@ def run_tests():
     with tempfile.TemporaryDirectory(prefix="test-desktop-ux-") as td:
         h = Harness(Path(td))
 
-        # 1. Fresh system with a live gui/501 session: every label enabled, every job file bootstrapped,
-        #    the label used for enable/print and the exact plist path for bootstrap.
+        # 1. Fresh system with a live gui/501 session: every job file bootstrapped, no override written,
+        #    the label used for print and the exact plist path for bootstrap.
         r = h.run()
         assert r.returncode == 0, r.stdout + r.stderr
         db = h.db()
         for label, stem in SYS:
-            assert db["enabled"]["system"].get(label) is True, label
             assert label in db["loaded"]["system"], label
         for label, stem in GUI:
-            assert db["enabled"]["gui/501"].get(label) is True, label
             assert label in db["loaded"]["gui/501"], label
         calls = h.calls()
-        assert "enable gui/501/com.apple.WindowManager.agent" in calls, calls
+        assert db["enabled"] == {}, db["enabled"]
         assert "print gui/501/com.apple.WindowManager.agent" in calls, calls
         assert f"bootstrap gui/501 {h.root}/System/Library/LaunchAgents/com.apple.WindowManager.plist" in calls, calls
-        assert "enable system/com.apple.GameController.gamecontrollerd" in calls, calls
         assert f"bootstrap system {h.root}/System/Library/LaunchDaemons/com.apple.GameController.gamecontrollerd.plist" in calls, calls
         # GamePolicyAgent went to the gui domain, never to system
-        assert not [c for c in calls if c.startswith("enable system/com.apple.GamePolicyAgent")], calls
         assert not [c for c in calls if "GamePolicyAgent" in c and "LaunchDaemons" in c], calls
         assert not [c for c in calls if c.startswith("bootstrap system") and "GamePolicyAgent" in c], calls
         for c in calls:
@@ -163,13 +168,12 @@ def run_tests():
         assert r2.returncode == 0, r2.stdout + r2.stderr
         assert not [c for c in h.calls()[len(before):] if c.startswith("bootstrap")], h.calls()[len(before):]
 
-        # 3. No GUI session: the gui enables fail best-effort (the override DB belongs to the
-        #    login; the labels have no disable anyway, so launchd loads them at the next login).
+        # 3. No GUI session: launchd loads the agents itself at the next login.
         h.reset_db(domains=("system",))
         r3 = h.run()
         assert r3.returncode == 0, r3.stdout + r3.stderr
         db = h.db()
-        assert "gui/501" not in db["enabled"] or not db["enabled"]["gui/501"]
+        assert db["enabled"] == {}, db["enabled"]
         assert not [c for c in h.calls() if c.startswith("bootstrap gui")], h.calls()
 
         # 4. A missing job file is skipped without failing the run (system and gui alike).
@@ -181,7 +185,6 @@ def run_tests():
         db = h.db()
         assert "com.apple.GameController.gamecontrollerd" in db["loaded"]["system"]
         assert "com.apple.GamePolicyAgent" not in db["loaded"]["gui/501"]
-        assert db["enabled"]["gui/501"]["com.apple.GamePolicyAgent"] is True
         assert "com.apple.WindowManager.agent" not in db["loaded"]["gui/501"]
         assert "com.apple.usernoted" in db["loaded"]["gui/501"]
         (h.root / "System/Library/LaunchAgents/com.apple.GamePolicyAgent.plist").write_text(plist_body("com.apple.GamePolicyAgent"))
@@ -192,9 +195,7 @@ def run_tests():
         r5 = h.run(uid=502)
         assert r5.returncode == 0, r5.stdout + r5.stderr
         db = h.db()
-        assert db["enabled"]["gui/502"]["com.apple.chronod"] is True
-        assert db["enabled"]["gui/502"]["com.apple.GamePolicyAgent"] is True
-        assert db["enabled"].get("gui/501", {}) == {}
+        assert set(db["loaded"]["gui/502"]) == {label for label, _ in GUI}, db["loaded"]
 
         # 6. --status changes nothing beyond prints.
         h.reset_db()
@@ -205,17 +206,28 @@ def run_tests():
         assert "WindowManager.agent" in r6.stdout
         assert len(h.calls()) == n + 5  # one system print + four gui prints
 
-        # 7. The kill switch changes nothing.
+        # 7. A job the owner disabled stays disabled and unloaded, boot after boot; --status says so.
+        h.reset_db()
+        db = h.db()
+        db["enabled"] = {"gui/501": {"com.apple.chronod": False}}
+        h.db_path.write_text(json.dumps(db))
+        for _ in range(2):
+            assert h.run().returncode == 0
+            assert h.db()["enabled"] == {"gui/501": {"com.apple.chronod": False}}, h.db()["enabled"]
+            assert set(h.db()["loaded"]["gui/501"]) == {label for label, _ in GUI} - {"com.apple.chronod"}, h.db()["loaded"]
+        assert "com.apple.chronod disabled (gui/501)" in h.run("--status").stdout
+
+        # 8. The kill switch changes nothing.
         state = h.root / "private/var/db/piano-userland/desktop-ux"
         state.mkdir(parents=True, exist_ok=True)
         (state / "off").touch()
         h.reset_db()
-        r7 = h.run()
-        assert r7.returncode == 0, r7.stdout + r7.stderr
+        r8 = h.run()
+        assert r8.returncode == 0, r8.stdout + r8.stderr
         assert h.calls() == [], h.calls()
         assert "kill switch" in (state / "log").read_text()
 
-    print("ALL 7 HOST UNIT TESTS PASSED (piano-desktop-ux.sh)")
+    print("ALL 8 HOST UNIT TESTS PASSED (piano-desktop-ux.sh)")
 
 
 if __name__ == "__main__":
