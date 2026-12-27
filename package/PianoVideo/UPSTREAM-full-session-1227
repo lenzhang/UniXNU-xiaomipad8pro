@@ -37,3 +37,11 @@ tests/{vt_encode_host,full_session_vt_host}.cpp. Adapted to the existing Piano
 UUID list, per-client request IDs, native SID leases, surface mappings and pins.
 vt/Sm8750VideoVTContract.h and vt/Sm8750VideoVTHost.cpp retain the Leo Zhang
 copyright and Origin above. Shared integration is supplied for composition.
+
+99d859374a0ba14bcdd493947586e5d0def44692 vt/Sm8750VideoVTEncoder.h,
+vt/Sm8750VideoVTEncHost.cpp and tests/vt_enc_host.cpp
+-> VideoEncodeContract.h, vt/PianoVideoVTEncoder.h, vt/PianoVideoVTEncodeWire.h
+and tests/{EncoderPageFixture.h,vt_encode_host.cpp,full_session_vt_host.cpp}.
+Use Piano's managed and linearly mapped 4 KiB pages and cache attributes
+instead of assuming an aperture run across adopted memory. Retain the
+descriptor mapping for non-cacheable GPU buffers and existing direct pin path.

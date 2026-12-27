@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors.
 // Adapted from drivers/soc/video/tests/vt_enc_host{,_session}.cpp (UPSTREAM-full-session-1227).
+#define PIANO_VIDEO_VT_ENCODER_HOST_TEST
+#include "vt_cancel_kernel_shim.h"
+#include "EncoderPageFixture.h"
 #define main original_vt_encode_host_main
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wreturn-type"
@@ -118,9 +121,83 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
   h.control(cc("epfr"), 0);
   assert(iris.preparedSettings.tenBit == ten && iris.preparedSettings.level == level &&
          iris.preparedSettings.fps == fps && iris.preparedGeometry.width == w);
+  if (hevc && w == 4096) {
+    // DCI arrives as 2176 rows in a 0x200-offset pool. Only 2160 are visible.
+    EncoderSurfaceFixture pixels(w, height, ten ? enc::kX420 : enc::k420v, 128);
+    pixels.planes[0].offset = 512;
+    pixels.planes[1].offset = 512 + 2176 * pixels.planes[0].stride;
+    pixels.bytes.assign(pixels.planes[1].offset + 1088 * pixels.planes[1].stride, 0xca);
+    pixels.fill();
+    auto record = pixels.record(SurfaceID);
+    EncoderSurfaceFixture::put(record, 0x90, 2176);
+    EncoderSurfaceFixture::put(record, 0x128, 1088);
+    paddedSource = &pixels;
+    paddedRecord = &record;
+    const hevcfixture::Fixture sets(ten ? 10 : 8, false, w, 2176, ten ? 153 : 150, 16, 0);
+    iris.probeSets = &sets;
+    assert(!h.send(h.frame(), SurfaceID));
+    h.expect(cc("efrm"), 0);
+    const auto [id, bytes] = h.emission(0, true);
+    const auto sample = child({0, bytes.data(), uint32_t(bytes.size())}, cc("sbuf"));
+    const auto fdsc = child(sample, cc("fdsc"));
+    const auto dims = child(fdsc, cc("vdim"));
+    assert(dims.size == 8 && e2host::little(dims.body, 4) == w && e2host::little(dims.body+4, 4) == height);
+    const auto ext = child(child(fdsc, cc("extn")), cc("dict"));
+    Atom desc, config;
+    assert(vtcontract::dictionaryEntry(ext.body, ext.size, 49, "", desc));
+    assert(vtcontract::dictionaryEntry(desc.body, desc.size, 112, "", config));
+    const uint8_t *hvcc = nullptr;
+    uint32_t n = 0;
+    assert(vtcontract::plistData(config.body, config.size, hvcc, n) && n == sets.hvcc.size());
+    assert(!memcmp(hvcc, sets.hvcc.data(), n) && !h.ack(id));
+    iris.probeSets = nullptr;
+    paddedSource = nullptr;
+    paddedRecord = nullptr;
+  }
   h.control(cc("einv"), 0);
   h.waitWorker();
   return true;
+}
+
+bool pageCopy(bool src10, bool dst10)
+{
+  using namespace pianovideo;
+  constexpr unsigned prefix = 513; // split P010 words across aperture pages
+  constexpr unsigned w = 640, h = 480;
+  const unsigned pitch = w * (src10 ? 2 : 1) + 16;
+  vtcontract::Surface view{};
+  view.id = SurfaceID;
+  view.format = src10 ? enc::kX420 : enc::k420v;
+  view.planes = 2;
+  view.plane[0] = {w,h,512,pitch,0};
+  view.plane[1] = {w/2,h/2,512 + pitch*h,pitch,0};
+  view.size = 512 + pitch*h*3/2;
+  Bytes pixels(prefix + view.size);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = uint8_t(i*13);
+  view.base = uintptr_t(pixels.data()+prefix);
+  if (!vtcontract::encoderSurface(view, SurfaceID, w, h, dst10)) return false;
+  encoder::EncoderSession s{};
+  assert(s.geometry.configure(w,h,enc::CodecEncodeHevc,enc::RcVbrCfr,dst10));
+  Bytes expected(s.geometry.rawBytes, 0xcd), raw(expected.size(), 0xef);
+  s.raw = expected.data();
+  assert(s.stageSource(view, pixels.data()+prefix));
+  s.raw = raw.data();
+  SurfaceDescriptor memory(uintptr_t(pixels.data()), pixels.size());
+  memory.deny = true;
+  aperture::bytes = pixels.data();
+  aperture::reads = 0;
+  const bool copied = s.readMappedSource(view, &memory, prefix);
+  bool ok = copied && raw == expected && !memory.denials && !memory.mappings && aperture::reads > 1 && !memory.prepared;
+  // A later non-cacheable page must switch the whole copy to the descriptor.
+  memory.deny = false;
+  aperture::noncacheable = pianoram::pageOf(aperture::base) + 1;
+  aperture::reads = 0;
+  std::fill(raw.begin(), raw.end(), 0xab);
+  ok &= s.readMappedSource(view, &memory, prefix) && raw == expected && aperture::reads == 1 &&
+        memory.mappings == 1 && !memory.prepared;
+  aperture::bytes = nullptr;
+  aperture::noncacheable = 0;
+  return ok;
 }
 
 bool padded(uint32_t w, uint32_t h, bool src10, bool dst10)
@@ -188,6 +265,9 @@ int main()
   };
   unsigned surfaces = 0;
   for (bool src : {false,true}) for (bool dst : {false,true}) surfaces += padded(3840,2160,src,dst);
+  unsigned pages = 0;
+  for (bool src : {false,true}) for (bool dst : {false,true}) pages += pageCopy(src,dst);
+  std::printf("VT segment copies %u/4\n", pages);
   unsigned pools = negotiate(cc("avc1"),640,480,false,30,9);
   pools += negotiate(cc("avc1"),4096,2160,false,120,17);
   pools += negotiate(cc("hvc1"),4096,2160,false,30,7);
@@ -197,5 +277,5 @@ int main()
   root->release();
   assert(unlocks == locks && releases == leases && !sourceLocked);
   std::printf("VT padded %u/4, pools %u/4, same-client pairs %u/2\n", surfaces, pools, pairs);
-  return surfaces != 4 || pools != 4 || pairs != 2;
+  return pages != 4 || surfaces != 4 || pools != 4 || pairs != 2;
 }

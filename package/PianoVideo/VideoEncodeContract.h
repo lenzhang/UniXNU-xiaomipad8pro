@@ -24,34 +24,32 @@ inline bool overlaps(uintptr_t a, size_t aBytes, uintptr_t b, size_t bBytes)
   return a <= b ? b - a < aBytes : a - b < bBytes;
 }
 
+// The source segment can end between the bytes of a P010 sample.
+inline void copyRawSpan(uint8_t *dst, const uint8_t *src, size_t pos, size_t bytes, bool src10, bool dst10)
+{
+  if (src10 == dst10) memcpy(dst + pos, src, bytes);
+  else if (src10) {
+    for (size_t k = !(pos & 1); k < bytes; k += 2) dst[(pos+k)/2] = src[k];
+  } else {
+    for (size_t k = 0; k < bytes; ++k) {
+      dst[2*(pos+k)] = 0;
+      dst[2*(pos+k)+1] = src[k];
+    }
+  }
+}
+
 inline void copyBiPlanarInput(const InputView &src, uint8_t *raw, const Geometry &g)
 {
-  const unsigned sampleBytes = g.tenBit ? 2u : 1u;
+  const bool src10 = isP010(src.format);
   for (unsigned i = 0; i < 2; ++i) {
     const auto [offset, stride] = src.planes[i];
     const size_t rows = i ? chromaSamples(g.height) : g.height;
-    const size_t rowBytes = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * sampleBytes;
+    const size_t rowBytes = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * (src10 ? 2 : 1);
     uint8_t *out = raw + (i ? g.uvOffset : 0);
     const uint8_t *in = src.data + offset;
-    // Let the platform memcpy handle alignment and wide transfers. The probe
-    // packs each plane, but its UV origin differs from Iris's padded origin.
-    if (isP010(src.format) != g.tenBit) {
-      // P010 stores the ten significant bits at the high end of each LE word.
-      const size_t samples = rowBytes / sampleBytes;
-      for (size_t row = 0; row < rows; ++row) {
-        auto *d = out + row * g.stride;
-        const auto *s = in + row * stride;
-        if (g.tenBit) {
-          for (size_t x = 0; x < samples; ++x) { d[2*x] = 0; d[2*x+1] = s[x]; }
-        } else {
-          for (size_t x = 0; x < samples; ++x) d[x] = s[2*x+1];
-        }
-      }
-    } else if (stride == rowBytes && g.stride == rowBytes) memcpy(out, in, rows * rowBytes);
-    else {
-      for (size_t row = 0; row < rows; ++row)
-        memcpy(out + row * g.stride, in + row * stride, rowBytes);
-    }
+    if (src10 == g.tenBit && stride == rowBytes && g.stride == rowBytes) memcpy(out, in, rows * rowBytes);
+    else for (size_t row = 0; row < rows; ++row)
+      copyRawSpan(out + row*g.stride, in + row*stride, 0, rowBytes, src10, g.tenBit);
   }
 }
 
@@ -186,6 +184,32 @@ inline bool validEncoderInput(const InputView &src, bool tenBit)
          biPlanarInputFits(src.planes[0], src.planes[1], src.width, src.height, p010 ? 2 : 1, src.bytes);
 }
 
+inline void clearRawPadding(uint8_t *raw, const Geometry &g)
+{
+  const unsigned sampleBytes = g.tenBit ? 2 : 1;
+  // Every active byte is written below. Clear only row tails and the gaps
+  // after the last active samples (including the final page round-up).
+  // planeFits bounds the last active byte, even for a short final row.
+  for (unsigned i = 0; i < 2; ++i) {
+    const size_t rows = i ? chromaSamples(g.height) : g.height;
+    const size_t active = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * sampleBytes;
+    uint8_t *out = raw + (i ? g.uvOffset : 0);
+    if (active < g.stride)
+      for (size_t row = 0; row + 1 < rows; ++row)
+        memset(out + row * g.stride + active, 0, g.stride - active);
+    auto *tail = out + (rows - 1) * g.stride + active;
+    memset(tail, 0, raw + (i ? g.rawBytes : g.uvOffset) - tail);
+  }
+}
+
+inline void convertRawRange(uint8_t *raw, const Geometry &g, uint32_t format, bool fullRange)
+{
+  if (fullRange != isFullRange(format)) {
+    if (g.tenBit) scaleP010Range(raw, g, fullRange);
+    else scale420Range(raw, g, fullRange);
+  }
+}
+
 // Stage only active samples into Iris RAW, with independently checked source
 // and destination strides. The source may end at its last active byte.
 inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapacity, const Geometry &g, bool fullRange)
@@ -204,26 +228,11 @@ inline bool copyEncoderInput(const InputView &src, uint8_t *raw, size_t rawCapac
   for (unsigned i = 0; i < src.planeCount; ++i) planes[i] = src.planes[i];
   InputView input = src;
   input.planes = planes;
-  // Every active byte is written below. Clear only row tails and the gaps
-  // after the last active samples (including the final page round-up).
-  // planeFits bounds the last active byte, even for a short final row.
-  for (unsigned i = 0; i < 2; ++i) {
-    const size_t rows = i ? chromaSamples(g.height) : g.height;
-    const size_t active = (i ? size_t(chromaSamples(g.width)) * 2 : g.width) * sampleBytes;
-    uint8_t *out = raw + (i ? g.uvOffset : 0);
-    if (active < g.stride)
-      for (size_t row = 0; row + 1 < rows; ++row)
-        memset(out + row * g.stride + active, 0, g.stride - active);
-    auto *tail = out + (rows - 1) * g.stride + active;
-    memset(tail, 0, raw + (i ? g.rawBytes : g.uvOffset) - tail);
-  }
+  clearRawPadding(raw, g);
   if (src.format == kBgra) convertBgra420(input, raw, g);
   else if (src.format == kf420) copyPlanarInput(input, raw, g);
   else copyBiPlanarInput(input, raw, g);
-  if (fullRange != isFullRange(src.format)) {
-    if (g.tenBit) scaleP010Range(raw, g, fullRange);
-    else scale420Range(raw, g, fullRange);
-  }
+  convertRawRange(raw, g, src.format, fullRange);
   return true;
 }
 

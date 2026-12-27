@@ -2,6 +2,12 @@
 // Copyright (c) 2026 Leo Zhang.
 // Auto levels, Epba and colour extension entries: Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors (UPSTREAM).
 #pragma once
+#ifdef KERNEL
+#include <PianoRam.h>
+#include <vm/memory_types.h>
+extern "C" vm_offset_t phystokv(uint64_t);
+extern "C" unsigned pmap_cache_attributes(ppnum_t);
+#endif
 #include "../VideoEncodeHEVC.h"
 #include "PianoVideoVTContract.h"
 

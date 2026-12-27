@@ -329,12 +329,63 @@ struct EncoderSession {
     return true;
   }
 
+#if defined(KERNEL) || defined(PIANO_VIDEO_VT_ENCODER_HOST_TEST)
+  // PhysicalReadWindow and copySurfaceSegmentsToRaw, adapted from
+  // Sm8750VideoVTEncHost.cpp and Sm8750VideoVTEncoder.h. Piano maps adopted
+  // pages individually. Never assume adjacent pages share a virtual run.
+  // The surface is validated and locked, and its descriptor prepared.
+  __attribute__((noinline)) bool stagePages(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t base) {
+    if (view.planes != 2) return false;
+    const bool src10 = enc::isP010(view.format);
+    uint64_t start = 0, end = 0;
+    const uint8_t *window = nullptr;
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto &plane = view.plane[i];
+      const unsigned rows = i ? enc::chromaSamples(geometry.height) : geometry.height;
+      const unsigned bytes = (i ? 2 * enc::chromaSamples(geometry.width) : geometry.width) * (src10 ? 2 : 1);
+      for (unsigned row = 0; row < rows; ++row) {
+        uint8_t *dst = raw + (i ? geometry.uvOffset : 0) + row * geometry.stride;
+        const auto rowOffset = plane.offset + row * plane.stride;
+        for (unsigned done = 0; done < bytes;) {
+          const auto at = rowOffset + done;
+          if (at < start || at >= end) {
+            IOByteCount length = 0;
+            const uint64_t pa = mem->getPhysicalSegment(base + at, &length, kIOMemoryMapperNone);
+            const auto within = pa & (pianoram::kPage - 1);
+            const auto page = pa - within;
+            if (!pa || !length || !pianoram::linearMapped(page) || !pianoram::pageManaged(page)) return false;
+            // WindowServer and GPU pages can be write-combined. A cacheable
+            // alias would violate their attributes. Map those via the descriptor.
+            const auto attr = pmap_cache_attributes(pianoram::pageOf(page)) & VM_WIMG_MASK;
+            if (attr != VM_WIMG_USE_DEFAULT && attr != VM_WIMG_COPYBACK) return false;
+            const auto addr = phystokv(page);
+            if (!addr) return false;
+            window = reinterpret_cast<const uint8_t *>(addr) + within;
+            start = at;
+            const auto remaining = pianoram::kPage - within;
+            end = start + (length < remaining ? length : remaining);
+          }
+          const unsigned n = end - at < bytes - done ? unsigned(end - at) : bytes - done;
+          enc::copyRawSpan(dst, window + (at - start), done, n, src10, geometry.tenBit);
+          done += n;
+        }
+      }
+    }
+    enc::clearRawPadding(raw, geometry);
+    enc::convertRawRange(raw, geometry, view.format, input.fullRange);
+    return true;
+  }
+#endif
+
   __attribute__((noinline)) bool readMappedSource(const vtcontract::Surface &view, IOMemoryDescriptor *mem, uint64_t offset = 0) {
     if (!mem || offset > mem->getLength() || view.size > mem->getLength() - offset || mem->prepare()) return false;
     // One range decision for direct, staged and pre-install fallback submissions.
     input.fullRange = serial ? streamFullRange : enc::isFullRange(view.format);
     input.format = view.format;
     if (captureDirect(view, mem, offset)) return true; // The pin owns the outstanding prepare.
+#if defined(KERNEL) || defined(PIANO_VIDEO_VT_ENCODER_HOST_TEST)
+    if (stagePages(view, mem, offset)) return !mem->complete();
+#endif
     // kIOMapAnywhere alone, as copyFrameKernel and captureDirect map: 27.3 refuses a read-only mapping of a
     // pool-backed surface's own descriptor (every frame of s36p20 was refused here). The copy only reads.
     auto *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere, offset, view.size);
