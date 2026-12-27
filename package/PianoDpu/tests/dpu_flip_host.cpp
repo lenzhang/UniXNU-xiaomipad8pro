@@ -4368,14 +4368,127 @@ static void testLiveUbwcAlias()
   CHECK(r.f.current.compressed.metaBytes == kUbwcMetaBytes && r.f.current.compressed.offset == kUbwcMetaBytes);
   ++surface.seed;
   CHECK(r.f.requestUbwc(u) == kPianoDpuFlipStale);
+  // WindowServer draws the frame on the panel again and offers it: the pipes fetch it already, and a capture has to find
+  // the new revision.
   ++u.plane.seed;
-  CHECK(r.f.requestUbwc(u) == kPianoDpuFlipFormat && r.dpu.flushWrites == writes);
+  CHECK(r.f.requestUbwc(u) == kPianoDpuFlipShown && r.dpu.flushWrites == writes && surface.refs == 1);
+  CHECK(r.f.current.ubwc && r.f.current.compressed.seed == surface.seed && r.f.st.reshows == 1);
+  // Tiles at another place of the same backing are another program.
+  auto moved = u;
+  moved.flip.rowBytes += 256;
+  moved.plane.dataBytes += 256 * 2144;
+  surface.length += 256 * 2144;
+  r.f.backingBytes[r.f.slots.shown] = surface.length;
+  CHECK(r.f.requestUbwc(moved) != kPianoDpuFlipShown && r.dpu.flushWrites == writes);
+  surface.length -= 256 * 2144;
   for (unsigned i = 0; i < 2; ++i) {
     r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = UINT32_MAX;
     r.f.watch();
   }
   CHECK(r.f.state == State::ready && r.f.suspended() && !surface.refs);
   if (surface.refs) r.f.revert("model done");
+}
+
+// The producer's lease over a compressed desktop: the surface it drew is the one the pipes decode, from latch to retirement.
+static void testUbwcLease()
+{
+  Rig r;
+  CHECK(r.ready());
+  directCrossbar(r);
+  r.f.cfg.directScanout = true;
+  FakeSurface a(0x8c3000000ull, kUbwcBytes), b(0x8d5000000ull, kUbwcBytes), rows(0x8e7000000ull, kSplashStride * kPanelHeight);
+  const auto compressed = [&](FakeSurface &surface) {
+    auto q = directRequest(r, &surface);
+    const auto u = ubwcRequest(&surface, kFourccLosslessBgra);
+    q.flip.offset = u.flip.offset;
+    q.flip.format = u.flip.format;
+    q.flip.planes = u.flip.planes;
+    q.plane = u.plane;
+    return q;
+  };
+  const auto refused = [&](PianoDpuDirectRequest q, uint32_t reason) {
+    const auto writes = r.dpu.writes.size();
+    CHECK(r.f.requestDirect(q) == reason && r.dpu.writes.size() == writes && !a.refs && !a.lease.references);
+  };
+  // Tiles offered as rows never reach the pipes, nor does a plane that overlaps its flags or leaves the backing.
+  auto q = compressed(a);
+  q.plane = {};
+  refused(q, kPianoDpuFlipFormat);
+  q = compressed(a);
+  q.plane.metaOffset = 64;
+  refused(q, kPianoDpuFlipSize);
+  q = compressed(a);
+  --a.length;
+  refused(q, kPianoDpuFlipSize);
+  ++a.length;
+  q = compressed(a);
+  q.flip.size -= sizeof q.plane;
+  refused(q, kPianoDpuFlipVersionMismatch);
+
+  const FakeSurface *shown = nullptr;
+  for (unsigned frame = 0; frame < 4; ++frame) {
+    auto &next = frame % 2 ? b : a;
+    q = compressed(next);
+    CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown && r.f.directBusy() && r.f.current.ubwc);
+    CHECK(r.f.current.compressed.metaBytes == kUbwcMetaBytes && r.f.current.compressed.offset == kUbwcMetaBytes);
+    CHECK(r.f.slots.slot[r.f.slots.shown].key == &next && next.refs == 1 && next.lease.references == 1);
+    CHECK(r.hw.cleanOffset == 0 && r.hw.cleanBytes == kUbwcBytes);   // the flags with the tiles
+    for (unsigned side = 0; side < 2; ++side) {
+      const auto &p = r.f.path.pipe[side];
+      CHECK(r.dpu.act(side, kSrc0Addr) == r.f.current.base && r.dpu.act(side, kSrc2Addr) == r.f.current.base1);
+      CHECK(r.f.current.base - r.f.current.base1 == kUbwcMetaBytes && r.dpu.act(side, kSrcXy) == p.ubwcSrcXy());
+      CHECK(r.dpu.act(side, kUnpack) == kTileUnpack && (r.dpu.act(side, kOpMode) & kOpBwcEnable));
+    }
+    if (shown) CHECK(!shown->refs && !shown->lease.references);
+    shown = &next;
+  }
+  CHECK(!r.dpu.blackFrames);   // MDSS top was set for these tiles before the first of them was scanned
+  // Rows follow tiles and tiles rows without the splash in between.
+  auto linear = directRequest(r, &rows);
+  CHECK(r.f.requestDirect(linear) == kPianoDpuFlipShown && !r.f.current.ubwc && !b.refs && rows.refs == 1);
+  CHECK(!(r.dpu.act(0, kOpMode) & kOpBwcEnable));
+  q = compressed(a);
+  CHECK(r.f.requestDirect(q) == kPianoDpuFlipShown && r.f.current.ubwc && !rows.refs);
+  // A decode error while the lease is shown keeps both holds until the shadow has latched.
+  r.dpu.regs[kMdp + kPipes[1].base + kUbwcError] = 4;
+  r.f.watch();
+  CHECK(r.f.directUncertain && a.refs == 1 && a.lease.references == 1);
+  auto next = compressed(b);
+  CHECK(r.f.requestDirect(next) == kPianoDpuFlipIndeterminate && !b.refs);
+  auto shadow = directRequest(r, nullptr);
+  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !a.refs && !a.lease.references && !r.f.directBusy());
+  checkRestoredRgb(r, uint32_t(kSplash), true);
+
+  // A decoder that does not take the tiles' geometry: the lease is refused with nothing staged, not shown black.
+  Rig deaf;
+  CHECK(deaf.ready());
+  directCrossbar(deaf);
+  deaf.f.cfg.directScanout = true;
+  deaf.dpu.ignoredWrite = kMdss + 0x144;
+  FakeSurface d(0x8c3000000ull, kUbwcBytes);
+  auto unread = directRequest(deaf, &d);
+  const auto tiles = ubwcRequest(&d, kFourccLosslessBgra);
+  unread.flip.offset = tiles.flip.offset;
+  unread.flip.format = tiles.flip.format;
+  unread.flip.planes = tiles.flip.planes;
+  unread.plane = tiles.plane;
+  const auto flushes = deaf.dpu.flushWrites;
+  CHECK(deaf.f.requestDirect(unread) == kPianoDpuFlipFormat && deaf.dpu.flushWrites == flushes);
+  CHECK(!deaf.f.directBusy() && !d.refs && !d.lease.references && !deaf.dpu.blackFrames);
+
+  // An error at the flip itself: nothing is released before the shadow.
+  Rig bad;
+  CHECK(bad.ready());
+  directCrossbar(bad);
+  bad.f.cfg.directScanout = true;
+  bad.dpu.ubwcErrorPipe = kMdp + kPipes[1].base;
+  bad.dpu.ubwcErrorBits = 4;
+  FakeSurface c(0x8c3000000ull, kUbwcBytes);
+  q = compressed(c);
+  q.producer = bad.hw.producer;
+  CHECK(bad.f.requestDirect(q) == kPianoDpuFlipIndeterminate && c.refs == 1 && c.lease.references == 1);
+  shadow = directRequest(bad, nullptr);
+  CHECK(bad.f.requestDirect(shadow) == kPianoDpuFlipShown && !c.refs && !c.lease.references);
 }
 
 static void testUbwcAdmission()
@@ -5635,6 +5748,7 @@ int main(int argc, char **argv)
   testCursorRouteReasons();
   testYuvCursorRoute();
   testLiveUbwcAlias();
+  testUbwcLease();
   testUbwcAdmission();
   testUbwcProgram();
   testUbwcDecoder();

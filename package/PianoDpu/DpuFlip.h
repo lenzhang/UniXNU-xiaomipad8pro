@@ -216,6 +216,19 @@ inline bool sameTarget(const Target &a, const Target &b)
          a.base1 == b.base1 && a.stride1 == b.stride1 && a.matrix == b.matrix && a.ubwc == b.ubwc &&
          a.compressed == b.compressed;
 }
+// What the pipes fetch and how, without the revision drawn there: a surface drawn again keeps its program.
+inline bool sameFetch(const Target &a, Target b)
+{
+  b.compressed.seed = a.compressed.seed;
+  return sameTarget(a, b);
+}
+// Two programs that read one backing differently, wherever its windows are: rows against tiles, or tiles at another place.
+inline bool readsDifferently(const Target &a, const Target &b)
+{
+  auto x = a.compressed, y = b.compressed;
+  x.seed = y.seed = 0;
+  return a.ubwc != b.ubwc || (a.ubwc && !(x == y));
+}
 
 // The surface rules (the 'BGRA' requests NativeGopDisplay sends). Rows and offsets in multiples of 64 bytes is this driver's policy,
 // not a measured DPU limit: the boot framebuffer's 12800 and msm's buffers on this DPU (32-pixel aligned pitch, 128 bytes) satisfy
@@ -1522,9 +1535,21 @@ class Flipper {
       if (int(i) != slots.shown && int(i) != slots.pending && !(rec.held & (1u << i))) continue;
       if (slots.slot[i].key2 != memory) continue;
       // Two full panel frames cannot be disjoint in one 32 MiB window.
-      if ((submitted[i].ubwc || next.ubwc) && !sameTarget(submitted[i], next)) return true;
+      if (readsDifferently(submitted[i], next)) return true;
     }
     return false;
+  }
+
+  static Target frameTarget(unsigned slot, const PianoDpuFlipRequest &r, const UbwcFrame *ubwc)
+  {
+    Target t{smmu::slotIova(slot) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
+    if (!ubwc) return t;
+    t.ubwc = true;
+    t.base1 = smmu::slotIova(slot) + uint32_t(ubwc->metaOffset);
+    t.stride1 = uint32_t(ubwc->metaStride);
+    t.compressed = {uint32_t(r.width), uint32_t(r.height), ubwc->seed, uint32_t(r.offset), t.stride,
+                    uint32_t(ubwc->dataBytes), uint32_t(ubwc->metaOffset), t.stride1, uint32_t(ubwc->metaBytes)};
+    return t;
   }
 
   uint32_t flipSurface(PianoDpuFlipRequest &r, bool producerComplete = false, const overlay::CursorTarget *cursor = nullptr,
@@ -1608,19 +1633,12 @@ class Flipper {
       ++st.cleanReasons[unsigned(CleanReason::backing)];
       return refuse(r, kPianoDpuFlipSize);
     }
-    Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true};
+    Target t = frameTarget(unsigned(s), r, ubwc);
     if (video) {
       t.video = {uint32_t(r.width), uint32_t(r.height)};
       t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(video->offset1);
       t.stride1 = uint32_t(video->rowBytes1);
       t.matrix = video->matrix;
-    }
-    if (ubwc) {
-      t.ubwc = true;
-      t.base1 = smmu::slotIova(unsigned(s)) + uint32_t(ubwc->metaOffset);
-      t.stride1 = uint32_t(ubwc->metaStride);
-      t.compressed = {uint32_t(r.width), uint32_t(r.height), ubwc->seed, uint32_t(r.offset), t.stride,
-                      uint32_t(ubwc->dataBytes), uint32_t(ubwc->metaOffset), t.stride1, uint32_t(ubwc->metaBytes)};
     }
     if (conflictsWithLiveLayout(r.memory, t)) return refuse(r, kPianoDpuFlipFormat);
     const auto action = cleanForFlip(unsigned(s), r, need, producerComplete, mapped);
@@ -1631,7 +1649,7 @@ class Flipper {
     }
     const uint64_t cleanUs = hw.nowUs() - c0;
     if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
-        sameTarget(current, t)) {
+        sameFetch(current, t)) {
       Latch c{};
       if (cursor) c = present(nullptr, 0, false, cursor, cursorResult);
       r.flushMask = c.mask;   // a reshow flushes the cursor's bits alone (none without a cursor update)
@@ -1651,6 +1669,7 @@ class Flipper {
         revert("unsettled memory fault at reshow");
         return refuse(r, kPianoDpuFlipFault);
       }
+      current = submitted[s] = t;   // the same fetch: the revision a capture has to find is this one's
       ++st.reshows;
       st.recordCleanShown(action);
       if (cfg.cadenceS) ++cad.reshows;
@@ -2619,16 +2638,17 @@ class Flipper {
     const bool hasCursor = request.activeSlots & 2u;
     if (!overlay::singleBaseSwap(request.activeSlots, request.changedSlots, hasCursor)) return r.result = kPianoDpuFlipPlan;
     if (hasCursor && (!cursor || !cursor->glyph.surface)) return r.result = kPianoDpuFlipCursorRefused;
-    const Need need = checkSurface(r, kPianoDpuDirectVersion);
+    const UbwcFrame *ubwc = request.plane.modifier ? &request.plane : nullptr;
+    const Need need = checkSurface(r, kPianoDpuDirectVersion, ubwc);
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
     if (r.width != kPanelWidth || r.height != kPanelHeight) return r.result = kPianoDpuFlipSize;
-    if (conflictsWithLiveLayout(r.memory, Target{})) return r.result = kPianoDpuFlipFormat;
+    if (conflictsWithLiveLayout(r.memory, frameTarget(0, r, ubwc))) return r.result = kPianoDpuFlipFormat;
     const auto base = directBasePlan();
     if (!base.ok) return r.result = kPianoDpuFlipPlan;
     if (!hw.surfaceDirectCurrent(r, request.seed)) return r.result = kPianoDpuFlipStale;
 
     const uint64_t t0 = hw.nowUs(), length = hw.surfaceLength(r);
-    if (r.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
+    if (need.offset + need.bytes > length || length > uint64_t(smmu::kSlotPages - smmu::kGuardPages) * 4096)
       return r.result = kPianoDpuFlipSize;
     const int old = slots.shown;
     if (old >= 0 && (slots.slot[old].key == r.surface || slots.slot[old].key2 == r.memory))
@@ -2671,16 +2691,17 @@ class Flipper {
       cursor->result = CursorResult::mapping;
       return rejectDirect(r, index, kPianoDpuFlipCursorRefused);
     }
+    if (ubwc && !pianodpu::ubwc::programDecoder(hw, decoderTold)) return rejectDirect(r, index, kPianoDpuFlipFormat);
     slots.pending = s;
     r.workUs = uint32_t(hw.nowUs() - t0);
     const uint32_t cursorMask = overlay::cursorFlush(cursorShown, nextCursor, hasCursor);
     const bool moved = overlay::cursorMoved(cursorShown, nextCursor, cursorMask);
-    const auto l = flushTo({smmu::slotIova(index) + uint32_t(r.offset), uint32_t(r.rowBytes), true}, directFlush,
-                           &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
+    const Target next = submitted[index] = frameTarget(index, r, ubwc);
+    const auto l = flushTo(next, directFlush, &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
     r.latchUs = l.us;
     r.flushMask = l.mask;
     l.publish(r);
-    if (!l.ok || !settleFault("at a direct flip", s) || underruns() || !hw.surfaceDirectProducer(request))
+    if (!l.ok || !settleFault("at a direct flip", s) || (ubwc && ubwcError()) || underruns() || !hw.surfaceDirectProducer(request))
       return holdDirect(r);
 
     slots.shown = s;

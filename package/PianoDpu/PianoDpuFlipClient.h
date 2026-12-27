@@ -94,6 +94,7 @@ constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
 constexpr uint32_t kPianoDpuScaleVersion = 3;
 constexpr bool pianoDpuScalerEnabled(uint32_t arg) { return arg == 1; }
 // Version 1 used a boolean producer flag. It must never be mistaken for a lease.
+// A request without the compressed plane is shorter and is refused by its size.
 constexpr uint32_t kPianoDpuDirectVersion = 2;
 constexpr unsigned kPianoDpuDirectDefault = 1;
 constexpr bool pianoDpuDirectEnabled(uint32_t arg, bool autonomousRefresh, bool dynamicRefresh)
@@ -233,6 +234,8 @@ struct PianoDpuDirectRequest {
   // It certifies successful GPU completion for the offered revision and the
   // opaque RGB SDR desktop contract. Exclusion survives GPU teardown.
   void *lease;
+  // The producer drew UBWC into this same backing (modifier nonzero; flip.offset and rowBytes are the tiles). Zero: rows.
+  pianodpu::flip::UbwcFrame plane;
 };
 
 inline pianodisplay::LeaseFailure pianoDpuLeaseRequestFailure(const PianoDpuDirectRequest &r)

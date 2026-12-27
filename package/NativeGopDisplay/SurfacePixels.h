@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved. Licence: full-cursor-1227/LICENSE.
+// Origin: onepluspad-2pro-macos drivers/common/include/SurfacePixels.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+// (dd442b98, 215528b8). Changed for Piano: the desktop alone is compressed. See UPSTREAM.
+#pragma once
+#include <stdint.h>
+
+/* Where the pixels of a one-plane '&BGA' IOSurface lie, for everyone who touches them: the Metal driver in each process and the
+ * display. Its creator only provides the room (Core Animation: compression type 2, rows of 12800 bytes, 27983872 bytes in all).
+ * What goes in there is decided here from what IOSurface says of it, so both ends reach the same answer without a message.
+ *
+ * UBWC 5.0: a byte of flags for each block of 16 x 4 pixels, then the pixels in tiles, as Mesa lays them out (fdl6_layout_image,
+ * DRM_FORMAT_MOD_QCOM_COMPRESSED) and the display controller reads them (Linux dpu_formats.c). The pixels are R, G, B, A in this
+ * order whatever the surface's format says.
+ *
+ * Only a frame of the panel's size is compressed. The DPU's VIG pair is the one display path that decodes UBWC: the cursor plane,
+ * the RGB scaler and an external head's composition all read rows, and none of them takes a frame of this size from '&BGA'. */
+enum : uint32_t { SurfacePanelWidth = 3200, SurfacePanelHeight = 2136 };
+enum : uint32_t { SurfaceLosslessBgra = 0x26424741u };   /* '&BGA' */
+
+struct SurfacePlane {                                   /* as IOSurface describes it */
+    uint32_t pixelFormat, planes, compressionType;
+    uint64_t offset, width, height, bytesPerElement;
+    uint64_t surfaceBytes;                              /* IOSurface's allocation size, the same number in every process */
+};
+struct SurfacePixels {
+    uint64_t flagsOffset, flagsBytesPerRow, flagsBytes; /* flagsBytesPerRow zero: plain rows, as IOSurface describes them */
+    uint64_t offset, bytesPerRow, bytes;
+    constexpr bool compressed() const { return flagsBytesPerRow != 0; }
+};
+
+static constexpr uint64_t surfaceAlign(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
+static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane)
+{
+    /* Offset zero: the shader binding of an optimally laid out texture starts at its allocation. */
+    if (plane.pixelFormat != SurfaceLosslessBgra || plane.planes != 1 || !plane.compressionType || plane.bytesPerElement != 4 ||
+        plane.width != SurfacePanelWidth || plane.height != SurfacePanelHeight || plane.offset)
+        return {};
+    const uint64_t flagsRow = surfaceAlign(surfaceAlign(plane.width, 16) / 16, 64);
+    const uint64_t flags = surfaceAlign(flagsRow * surfaceAlign(surfaceAlign(plane.height, 4) / 4, 16), 4096);
+    const uint64_t row = surfaceAlign(plane.width * 4, 256), tiles = surfaceAlign(row * surfaceAlign(plane.height, 16), 4096);
+    if (flags + tiles > plane.surfaceBytes)
+        return {};
+    return {0, flagsRow, flags, flags, row, tiles};
+}

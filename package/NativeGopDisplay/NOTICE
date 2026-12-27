@@ -33,3 +33,9 @@ GopScale.h adapts the integer bilinear rows of yzddmr6/onepluspad-2pro-macos
 drivers/soc/display/NativeGopDisplay/GopScale.h.
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
 BSD-2-Clause-Patent. See LICENSE.GopScale.
+
+SurfacePixels.h adapts drivers/common/include/SurfacePixels.h from
+yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos),
+commit 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+BSD-2-Clause-Patent. See full-cursor-1227/LICENSE for the license terms.

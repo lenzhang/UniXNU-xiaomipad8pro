@@ -7,6 +7,7 @@
 
 #include "../../NativeGopDisplay/GopVideoPixels.h"
 #include "../../NativeGopDisplay/GopShot.h"
+#include "../../NativeGopDisplay/SurfacePixels.h"
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -115,10 +116,64 @@ static void capturePixels()
 namespace tex = piano::a830::tex;
 using namespace pianodpu::flip;
 
+// WindowServer's desktop as three console logs of Step 93 describe it, and the one layout three parties must agree on: what
+// surfacePixels says of the surface, what Direct draws there, and what the DPU accepts to fetch.
+constexpr SurfacePlane kDesktop{SurfaceLosslessBgra, 1, 2, 0, 3200, 2136, 4, 27983872};
+static void desktopPixels()
+{
+  static_assert(SurfacePanelWidth == pianodpu::kPanelWidth && SurfacePanelHeight == pianodpu::kPanelHeight);
+  static_assert(SurfaceLosslessBgra == kFourccLosslessBgra);
+  constexpr auto p = surfacePixels(kDesktop);
+  static_assert(p.compressed() && !p.flagsOffset && p.offset == p.flagsBytes);
+  tex::TextureSpec spec{};
+  spec.format = tex::Format::bgra8_unorm;
+  spec.mode = tex::LayoutMode::ubwc;
+  spec.width = 3200;
+  spec.height = 2136;
+  const auto layout = tex::TextureLayout::create(spec);
+  const auto &m = layout.mips().front();
+  assert(p.flagsOffset == m.flag_offset && p.flagsBytesPerRow == m.flag_pitch && p.flagsBytes == m.flag_slice_bytes);
+  assert(p.offset == m.offset && p.bytesPerRow == m.row_pitch && p.bytes == m.slice_bytes);
+  assert(p.offset + p.bytes == layout.size_bytes() && layout.size_bytes() == 27582464);
+  UbwcRequest u{};
+  u.flip.version = kUbwcVersion;
+  u.flip.size = sizeof u;
+  u.flip.width = kDesktop.width;
+  u.flip.height = kDesktop.height;
+  u.flip.format = kDesktop.pixelFormat;
+  u.flip.planes = 2;
+  u.flip.offset = p.offset;
+  u.flip.rowBytes = p.bytesPerRow;
+  u.plane = {p.flagsOffset, p.flagsBytesPerRow, kQcomCompressed, p.flagsBytes, p.bytes};
+  const auto need = checkSurface(u.flip, kUbwcVersion, &u.plane);
+  assert(need.result == kPianoDpuFlipShown && !need.offset && need.bytes == layout.size_bytes());
+
+  const auto plain = [](auto change) {
+    auto plane = kDesktop;
+    change(plane);
+    return !surfacePixels(plane).compressed();
+  };
+  // The last tile has to fit: one byte less and both ends see rows.
+  auto tight = kDesktop;
+  tight.surfaceBytes = layout.size_bytes();
+  assert(surfacePixels(tight).compressed() && plain([&](auto &s) { s.surfaceBytes = layout.size_bytes() - 1; }));
+  assert(plain([](auto &s) { s.surfaceBytes = 0; }));
+  // Linear frames, XR's formats, video, two-plane surfaces and an element that is no pixel keep IOSurface's rows.
+  assert(plain([](auto &s) { s.compressionType = 0; }));
+  for (uint32_t format : {0x42475241u /* BGRA */, 0x26623338u /* &b38 */, 0x26773372u /* &w3r */, 0x34323076u /* 420v */})
+    assert(plain([&](auto &s) { s.pixelFormat = format; }));
+  assert(plain([](auto &s) { s.planes = 0; }) && plain([](auto &s) { s.planes = 2; }));
+  assert(plain([](auto &s) { s.bytesPerElement = 1024; }) && plain([](auto &s) { s.offset = 4096; }));
+  // The cursor, a scaled mode and an external head's frame are read as rows.
+  for (auto size : {std::pair{64u, 64u}, {512u, 512u}, {2560u, 1709u}, {3840u, 2160u}, {3201u, 2136u}, {3200u, 2135u}})
+    assert(plain([&](auto &s) { s.width = size.first; s.height = size.second; }));
+}
+
 int main()
 {
   videoPixels();
   capturePixels();
+  desktopPixels();
   for (auto format : {tex::Format::bgra8_unorm, tex::Format::bgra8_srgb}) {
     for (unsigned width : {3200u, 3201u}) {
       tex::TextureSpec spec{};
