@@ -19,6 +19,7 @@
 #include "PenEvents.h"
 #include "PenFixture.h"
 #include "TouchInject.h"
+#include "InjectMove.h"
 #include "TouchNative.h"
 #include "TouchPace.h"
 #include "TouchPower.h"
@@ -37,7 +38,7 @@ enum IOHIDReportType { kIOHIDReportTypeInput, kIOHIDReportTypeOutput };
 static uint64_t gNow = 100000;   // ms
 static uint64_t nowMs() { return gNow; }
 static void IOSleep(unsigned ms) { gNow += ms; }
-#define mach_absolute_time() (gNow * 1000000)
+static uint64_t mach_absolute_time() { return gNow * 1000000; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static void note(const char *, ...) {}
 static int piano_touch_stage;
