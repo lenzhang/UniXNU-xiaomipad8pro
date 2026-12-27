@@ -8,7 +8,7 @@ download. Every problem is listed at once. The kernel's own list is tooling/pipe
 
     tooling/linux-build/preflight.py --inputs /path/to/inputs [--output /path/to/build]
         [--platform auto|linux|macos] [--dry-run] [--json]
-        [--trust-bundle PATH] [--data-seed PATH]
+        [--trust-bundle PATH]
 
 --platform macos is the dry check for a Mac host: no Docker or KVM is expected, the Apple tools
 (hdiutil, xip, aa) are; input digests are verified the same way. --dry-run does not ask the Docker daemon. Exit status 1 when any problem was found.
@@ -16,21 +16,19 @@ download. Every problem is listed at once. The kernel's own list is tooling/pipe
 import argparse
 import ctypes
 import ctypes.util
-import hashlib
 import json
 import os
 import platform
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tooling/pipeline/linux'))
 from image import image  # noqa: E402
 
-PIN = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
+IMAGES = 'apple/26C5035r'
 GIB = 1 << 30
 # A full 27.3 root image plus RAM images and build trees plans about 40 GiB (planning estimate).
 FRESH_OUTPUT_GIB = 40
@@ -41,7 +39,8 @@ DOCKER_GIB = 8
 PROGRAMS_LINUX = [
     ('git', 'git', 'pinned source checkouts'),
     ('patch', 'patch', 'source patch series'),
-    ('dpkg-deb', 'dpkg', 'pinned Ubuntu packages (dtc, libfdt)'),
+    ('dpkg-deb', 'dpkg', 'the pinned helper kernel'),
+    ('curl', 'curl', 'the pinned helper kernel'),
     ('tar', 'tar', 'source archives and the APFS helper VM'),
     ('cpio', 'cpio', 'APFS helper VM initramfs'),
     ('make', 'make', 'APFS tools and module'),
@@ -52,8 +51,7 @@ PROGRAMS_LINUX = [
     ('mformat', 'mtools', 'ESP image for the RAM images'),
     ('mmd', 'mtools', 'ESP image for the RAM images'),
     ('mcopy', 'mtools', 'ESP image for the RAM images'),
-    ('dtc', 'device-tree-compiler', 'piano ADT (dts/piano.dts)'),
-    ('docker', 'docker.io', 'the Mach-O scanner is compiled in the build image'),
+    ('docker', 'docker.io', 'the ADT and the Mach-O scanner are made in the build image'),
 ]
 PROGRAMS_MACOS = [
     ('git', 'git', 'pinned source checkouts'),
@@ -80,11 +78,6 @@ def free_gib(path):
     return stat.f_bavail * stat.f_frsize / GIB, path
 
 
-def digest(path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
-
-
 def static_busybox():
     busybox = shutil.which('busybox')
     if busybox and shutil.which('file') and 'statically linked' in subprocess.run(
@@ -94,27 +87,14 @@ def static_busybox():
 
 
 def apple_inputs(inputs):
-    """The pinned Apple inputs: what is missing, and what is present but not the pinned file."""
-    problems = []
-    for entry in PIN['apple_input']:
-        if 'member' in entry:
-            path = inputs / 'apple' / entry['build'] / Path(entry['member']).name
-            source = f'the {entry["build"]} IPSW (Apple input; decrypt .aea members with tooling/linux-build/apple_aea.py)'
-            if not path.is_file():
-                problems.append(('input', f'{path} missing: take {entry["member"]} from {source}'))
-            elif digest(path) != entry['sha256']:
-                problems.append(('input', f'{path} differs from the pinned SHA-256 {entry["sha256"]}; take it again from {source}'))
-            continue
-        path = inputs / entry['filename']
-        if not path.is_file():
-            problems.append(('input', f'{entry["filename"]} missing from {inputs}: download {entry["url"]} '
-                            '(Apple Developer sign-in) and put it there unchanged'))
-        elif digest(path) != entry['sha256']:
-            problems.append(('input', f'{path} differs from the pinned SHA-256 {entry["sha256"]}; download it again'))
-    return problems
+    """The three disk images of the IPSW, decrypted, that the apfs and trust stages read."""
+    return [('input', f'{IMAGES}/{name} missing from {inputs}: {what} of the 27.3 IPSW (the .dmg.aea members, decrypted with '
+             'tooling/linux-build/apple_aea.py)') for name, what in
+            (('OS.dmg', 'the largest image, the system volume'), ('SystemOS.cryptex.dmg', 'the system cryptex'),
+             ('App.cryptex.dmg', 'the app cryptex')) if not (inputs / IMAGES / name).is_file()]
 
 
-def check(kind, inputs, output, trust_bundle, data_seed, dry_run):
+def check(kind, inputs, output, trust_bundle, dry_run):
     problems = []
     if kind == 'linux':
         if platform.machine() != 'x86_64':
@@ -142,16 +122,14 @@ def check(kind, inputs, output, trust_bundle, data_seed, dry_run):
         if not os.access('/dev/kvm', os.R_OK | os.W_OK):
             problems.append(('host', '/dev/kvm is missing or not readable and writable by this user '
                             '(APFS helper VM; enable virtualization and add the user to the kvm group)'))
-        missing = [e for e in PIN['apple_input'] if 'member' in e
-                   and not (inputs / 'apple' / e['build'] / Path(e['member']).name).is_file()]
+        missing = apple_inputs(inputs)
         encrypted = list(inputs.rglob('*.aea'))
         if missing or encrypted:
             try:
                 import cryptography  # noqa: F401  apple_aea.py imports it for the FCS key unwrap
             except ImportError:
-                problems.append(('host', 'Python package cryptography not found (downloads and decrypts Apple '
-                                f'members such as {missing[0]["member"] if missing else encrypted[0].name}; '
-                                'Debian/Ubuntu package python3-cryptography)'))
+                problems.append(('host', 'Python package cryptography not found (decrypts the IPSW\'s '
+                                'members; Debian/Ubuntu package python3-cryptography)'))
         if encrypted and not library('lzfse'):
             problems.append(('host', f'liblzfse not found (decrypts LZFSE segments of {len(encrypted)} .aea '
                             'input(s); Debian/Ubuntu package liblzfse1)'))
@@ -178,12 +156,10 @@ def check(kind, inputs, output, trust_bundle, data_seed, dry_run):
                         'full Xcode command line tools'))
 
     problems += apple_inputs(inputs)
-    for name, path in (('trust bundle', trust_bundle), ('Data seed', data_seed)):
-        if path is None:
-            problems.append(('input', f'{name} not supplied: it is a private local input (the 27.0.1 base '
-                            'bundle and the installed system\'s Data seed); pass --trust-bundle and --data-seed'))
-        elif not Path(path).is_file():
-            problems.append(('input', f'{name} file not found: {path}'))
+    if trust_bundle is None:
+        problems.append(('input', 'trust bundle not supplied: the 27.0.1 base bundle is a private local input; pass --trust-bundle'))
+    elif not Path(trust_bundle).is_file():
+        problems.append(('input', f'trust bundle file not found: {trust_bundle}'))
 
     if output is not None:
         space, where = free_gib(output)
@@ -201,10 +177,9 @@ def main():
     parser.add_argument('--dry-run', action='store_true', help='do not ask the Docker daemon')
     parser.add_argument('--json', action='store_true', help='machine-readable problem list')
     parser.add_argument('--trust-bundle', type=Path, help='the 27.0.1 base trust bundle (private local input)')
-    parser.add_argument('--data-seed', type=Path, help='the Data seed (private local input)')
     args = parser.parse_args()
     kind = args.platform if args.platform != 'auto' else ('macos' if sys.platform == 'darwin' else 'linux')
-    problems = check(kind, args.inputs.resolve(), args.output, args.trust_bundle, args.data_seed, args.dry_run)
+    problems = check(kind, args.inputs.resolve(), args.output, args.trust_bundle, args.dry_run)
     if args.json:
         print(json.dumps([dict(category=c, problem=p) for c, p in problems], indent=2))
     elif problems:

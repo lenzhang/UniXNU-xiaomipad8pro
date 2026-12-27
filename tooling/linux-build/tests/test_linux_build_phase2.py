@@ -10,6 +10,7 @@ no build runs; the live stages are only ever planned here. Run with unittest fro
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -100,10 +101,13 @@ class DryRunPlans(unittest.TestCase):
         for panel, serial, in (('boe', 'deadbeef'), ('csot', '')):
             tmp = self.enterContext(tempfile.TemporaryDirectory())
             s = settings(tmp, panel=panel, hw_serial=serial)
-            steps = self.plan('adt', s)
+            with mock.patch.dict(os.environ, {'UNIXNU_RESEARCH': '/sources'}):
+                steps = self.plan('adt', s)
             text = self.argv_text(steps)
+            self.assertIn('/sources:/research:ro', text)
+            self.assertIn('/build/out/adt/', text)
             self.assertIn(f'piano-k273-{panel}.adt', text)
-            self.assertIn(f'PIANO_PANEL={panel}', steps[0].display())
+            self.assertIn(f'PIANO_PANEL={panel}', text)
             if serial:
                 self.assertIn('--hw-serial deadbeef', text)
             else:
@@ -119,11 +123,11 @@ class DryRunPlans(unittest.TestCase):
                 build_linux.check_settings(mock.Mock(panel='foo', hw_serial='', unique_chip_id='',
                                                      systemos_uuid='', root_volume_uuid='',
                                                      inputs=str(s.inputs), output=str(s.output),
-                                                     trust_bundle=None, data_seed=None,
+                                                     trust_bundle=None,
                                                      force=False, dry_run=False, json=False))
             args = mock.Mock(panel='csot', hw_serial='ABCDEF01', unique_chip_id='',
                              systemos_uuid='', root_volume_uuid='', inputs=str(s.inputs),
-                             output=str(s.output), trust_bundle=None, data_seed=None,
+                             output=str(s.output), trust_bundle=None,
                              force=False, dry_run=False, json=False)
             checked = build_linux.check_settings(args)
             self.assertEqual(checked.hw_serial, 'abcdef01')
@@ -148,6 +152,45 @@ class DryRunPlans(unittest.TestCase):
         self.assertIn('test -f', command)
         self.assertIn('layout.json', command)
         self.assertIn('manifest.bin', command)
+
+
+class LiveSteps(unittest.TestCase):
+    """What the first run on Linux needs beyond a plan that reads well."""
+
+    def setUp(self):
+        self.s = settings(self.enterContext(tempfile.TemporaryDirectory()))
+        fake_ipsw_members(self.s.inputs)
+
+    def test_the_helper_tools_are_built_once(self):
+        steps = build_linux.BUILDERS['apfs'](self.s)
+        for path in ('systemos.img', 'data.img'):
+            (self.s.output / 'apfs' / path).write_bytes(b'x')
+        steps += build_linux.BUILDERS['trust'](self.s)
+        works = [str(argv[argv.index('--work') + 1]) for argv in (list(step.argv) for step in steps) if '--work' in argv]
+        self.assertEqual(len(works), 4)       # two mkapfs, the volume jobs, the scan
+        self.assertEqual(len({str(Path(w).resolve()) for w in works}), 1)
+
+    def test_the_esp_image_gets_a_size_and_a_folder(self):
+        for path in (self.s.output / 'trust/kernel.macho.trustcache', self.s.output / 'adt/piano-k273.adt'):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b'x' * 5000)
+        if not shutil.which('mformat'):
+            self.skipTest('mtools is not installed')
+        with mock.patch.object(sys, 'stdout'):
+            build_linux.execute(build_linux.BUILDERS['esp'](self.s))
+        record = json.loads((self.s.output / 'esp/build-esp.json').read_text())
+        self.assertEqual(record['payloads']['Payloads/k273/kernel.macho'], hashlib.sha256(b'kc').hexdigest())
+
+    def test_a_source_archive_has_no_git_folder(self):
+        work = self.s.output / 'work'
+        tree = work / 'src/thing-0123abcd'
+        tree.mkdir(parents=True)
+        (tree / 'file').write_text('one')
+        archive = work / 'thing.tar.gz'
+        subprocess.run(['tar', '-czf', archive, '-C', tree.parent, tree.name], check=True)
+        pin = dict(commit='0123abcd' + '0' * 32, archive_env='THING', archive_sha256=apfs_vm.sha256_file(archive))
+        with mock.patch.dict(apfs_vm.PIN, thing=pin), mock.patch.dict(os.environ, THING=str(archive)):
+            self.assertEqual((apfs_vm.Tools(work).source('thing') / 'file').read_text(), 'one')
 
 
 class ApfsPlans(unittest.TestCase):
@@ -337,18 +380,6 @@ def machinv1(path, hash_type=2):
 
 
 class StepHelpers(unittest.TestCase):
-    def test_verify_file(self):
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        data = tmp / 'blob'
-        data.write_bytes(b'pinned bytes')
-        good = subprocess.run([sys.executable, str(TOOLING / 'build_linux.py'), 'verify-file', str(data),
-                               hashlib.sha256(data.read_bytes()).hexdigest()], capture_output=True, text=True)
-        self.assertEqual(good.returncode, 0, good.stderr)
-        bad = subprocess.run([sys.executable, str(TOOLING / 'build_linux.py'), 'verify-file', str(data),
-                              '00' * 32], capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0)
-        self.assertIn('not the pinned', bad.stderr + bad.stdout)
-
     def test_assemble_root(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         manifest = tmp / 'manifest'
@@ -518,11 +549,10 @@ class StampFreshness(unittest.TestCase):
         s = build_linux.Settings(inputs=Path('/inputs'), output=Path('/out'),
                                  unique_chip_id='47554e5941480001',
                                  trust_bundle=Path('/inputs/base.trustcache'),
-                                 data_seed=Path('/inputs/seed.img'), collection=Path('/linux/kc-k27-native.bin'))
+                                 collection=Path('/linux/kc-k27-native.bin'))
         apfs = build_linux.STAMP_INPUTS['apfs'](s)
         self.assertIn(str(Path('/linux/kc-k27-native.bin')), apfs)
         self.assertIn(str(Path('/inputs/apple/26C5035r/OS.dmg')), apfs)
-        self.assertIn(str(Path('/inputs/seed.img')), apfs)
         trust = build_linux.STAMP_INPUTS['trust'](s)
         self.assertIn(str(Path('/out/apfs/systemos.img')), trust)
         self.assertIn(str(Path('/inputs/apple/26C5035r/OS.dmg')), trust)

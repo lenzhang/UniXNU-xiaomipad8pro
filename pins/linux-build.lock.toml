@@ -5,24 +5,6 @@
 # Pinned inputs of the volume, trust and ESP stages on Linux (docs/linux-build.md). The kernel, the kexts and the collection
 # take theirs from inputs.lock and linux-inputs.lock. Apple payloads are never vendored here: the IPSW stays a user-supplied input.
 
-[signer]
-# rcodesign (apple-platform-rs): bundle signing and AEA/bundle inspection without macOS codesign.
-url = "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-filename = "apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz"
-commit = "2312b1e5bd77322c019613e0ca624e222c6c6e08"
-sha256 = "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002"
-
-[dtc]
-# Device-tree compiler for piano's ADT (dts/piano.dts), from the Ubuntu archive (amd64).
-url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_amd64.deb"
-filename = "device-tree-compiler_1.7.0-2build1_amd64.deb"
-sha256 = "b2c1e8c86f18b6bda26408f92bfb9ec1a1e40bfdc41f1034600ccd68e82d2ed7"
-
-[libfdt]
-url = "https://archive.ubuntu.com/ubuntu/pool/main/d/device-tree-compiler/libfdt1_1.7.0-2build1_amd64.deb"
-filename = "libfdt1_1.7.0-2build1_amd64.deb"
-sha256 = "274d20dfab9d6b216b5de85446a93f6ce5b2cd82c847b8dfdc508577f76eb96a"
-
 [apfsprogs]
 # mkapfs/apfsck run on the host (they only write/read a file); the commit the proven 27.3 line pins.
 git = "https://github.com/linux-apfs/apfsprogs"
@@ -40,7 +22,7 @@ archive_env = "LINUX_APFS_RW_ARCHIVE"
 patches = ["patches/linux-apfs-rw-archive-flags.patch"]
 
 [apfs_guest]
-# The pinned helper-VM kernel: image and matching headers, user-supplied debs (verified digests),
+# The pinned helper-VM kernel: image and matching headers, fetched by apfs_vm.py and checked,
 # compiled into the initramfs apfs.ko on the Linux host.
 release = "6.14.0-29-generic"
 url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-signed-hwe-6.14/"
@@ -59,12 +41,3 @@ sha256 = "116ab8f92824f585791715feda9da3d889b391c17d147a8b3a3917f98fc29146"
 filename = "linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
 url = "https://snapshot.ubuntu.com/ubuntu/20250901T000000Z/pool/main/l/linux-hwe-6.14/linux-headers-6.14.0-29-generic_6.14.0-29.29~24.04.1_amd64.deb"
 sha256 = "b495d267b3f9054349dc0ffaf71b783b09880188f124cb9f8e25ce1b00e8f520"
-
-# ---- user-supplied Apple inputs (downloaded by the user, verified against these digests) ----
-
-[[apple_input]]
-name = "device_tree"
-build = "26C5035r"
-member = "Firmware/all_flash/DeviceTree.k114cap.im4p"
-sha256 = "7810505c5da4894725aed79b21ba673d651fc9fddaf04aafce58ab6f8cd65797"
-note = "piano's Apple device tree (identity k114cap) from the 26C5035r IPSW; the panel-variant ADT (BOE vs CSOT, GPIO100 panel ID) is generated in this repository."

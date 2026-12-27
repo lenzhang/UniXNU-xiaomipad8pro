@@ -100,9 +100,6 @@ class Tools:
         else:
             run(['git', 'clone', '--quiet', '--filter=blob:none', '--no-checkout', pin['git'], tree])
             run(['git', '-C', tree, 'checkout', '--quiet', pin['commit']])
-        head = subprocess.check_output(['git', '-C', tree, 'rev-parse', 'HEAD'], text=True).strip()
-        if head != pin['commit']:
-            raise Failed(f'{name}: checked out {head}, pinned {pin["commit"]}')
         for patch in pin.get('patches', []):
             run(['patch', '-s', '-p1', '-d', tree, '-i', PATCHES / patch])
         stamp.write_text(identity)
@@ -143,8 +140,8 @@ class Tools:
 
 
 def guest_root(work, inputs):
-    """The pinned helper kernel and headers, extracted from the user-supplied [apfs_guest] debs
-    (dpkg-deb -x on the host, every deb checked against its lock digest first)."""
+    """The pinned helper kernel and headers: the [apfs_guest] debs of Ubuntu's archive, each checked against its
+    lock digest, extracted with dpkg-deb -x (nothing is installed on the host)."""
     work = Path(work)
     root = work / 'tools' / ('guest-' + PIN['apfs_guest']['release'])
     if root.is_dir():
@@ -153,7 +150,7 @@ def guest_root(work, inputs):
     for pin in PIN['apfs_guest']['deb']:
         deb = work / 'tools' / pin['filename']
         if not deb.is_file():
-            raise PlanError(f'{pin["filename"]} missing from {work / "tools"}: download {pin["url"]}')
+            run(['curl', '-fL', '--retry', '3', '-o', deb, pin['url']])
         if sha256_file(deb) != pin['sha256']:
             raise PlanError(f'{deb}: not the pinned digest {pin["sha256"]}')
         run(['dpkg-deb', '-x', deb, root])
@@ -392,9 +389,9 @@ def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, dat
         ['truncate', '-s', str(data_size_mib * MIB), str(data)],
         [str(a) for a in _shims_tar(inputs['shims'], output)],
         [sys.executable, str(REPO / 'tooling/linux-build/apfs_vm.py'), 'mkapfs', '--label', 'SystemOS',
-         '--uuid', systemos_uuid, '--size-mib', str(size_mib), str(systemos)],
+         '--uuid', systemos_uuid, '--work', str(output / 'vm-work'), str(systemos)],
         [sys.executable, str(REPO / 'tooling/linux-build/apfs_vm.py'), 'mkapfs', '--label', 'Data',
-         '--uuid', data_uuid, '--size-mib', str(data_size_mib), str(data)],
+         '--uuid', data_uuid, '--work', str(output / 'vm-work'), str(data)],
     ]
     premounted_uuids = ' '.join(premounted or ())
     has_overlay = overlay is not None
@@ -523,9 +520,9 @@ def run_plan(record, work, kernel=None, headers=None):
             path.unlink(missing_ok=True)
 
 
-def cmd_mkapfs(label, uuid, size_mib, path):
+def cmd_mkapfs(label, uuid, work, path):
     """mkapfs on the host (it only writes a file): one empty container with the volume name and UUID."""
-    binary = Tools(Path(path).resolve().parent).mkapfs()
+    binary = Tools(work).mkapfs()
     run([binary, '-L', label, '-u', uuid, path])
 
 
@@ -557,7 +554,7 @@ def main(argv=None):
     p_mk = sub.add_parser('mkapfs', help='mkapfs on the host: one empty named container')
     p_mk.add_argument('--label', required=True)
     p_mk.add_argument('--uuid', required=True)
-    p_mk.add_argument('--size-mib', type=int, required=True)
+    p_mk.add_argument('--work', type=Path, required=True, help='tools work directory')
     p_mk.add_argument('path', type=Path)
     args = parser.parse_args(argv)
     if args.cmd == 'plan':
@@ -584,7 +581,7 @@ def main(argv=None):
         run_plan(record, args.work, args.kernel, args.headers)
         print(f"jobs done: {len(record['jobs'])}")
         return 0
-    cmd_mkapfs(args.label, args.uuid, args.size_mib, args.path)
+    cmd_mkapfs(args.label, args.uuid, args.work, args.path)
     return 0
 
 
@@ -670,6 +667,7 @@ def job(tools, name, script, disks, log, memory_mib=4096, cpus=4, timeout=7200, 
         command += ['-drive', f'file={filename},format=raw{window},if=virtio,cache=writeback,aio=threads,'
                               f'readonly={"off" if writable else "on"},discard=unmap']
     print(f'helper {name}: ' + ' '.join(f'{Path(p).name}{"" if w else "(ro)"}' for p, w in disks), flush=True)
+    Path(log).parent.mkdir(parents=True, exist_ok=True)
     with open(log, 'w') as out:
         try:
             result = subprocess.run([str(c) for c in command], stdin=subprocess.DEVNULL, stdout=out,

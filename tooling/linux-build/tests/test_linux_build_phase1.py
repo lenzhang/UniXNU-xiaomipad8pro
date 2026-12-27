@@ -29,12 +29,6 @@ import preflight  # noqa: E402
 import trust_gate  # noqa: E402
 
 LOCK = tomllib.loads((REPO / 'pins/linux-build.lock.toml').read_text())
-REPRO_PINS = json.loads((REPO / 'tooling/repro/pins.json').read_text())
-
-
-def apple(name):
-    """One named [[apple_input]] entry from the lock."""
-    return next(e for e in LOCK['apple_input'] if e['name'] == name)
 
 
 def trust_module(cdhash, hash_type, identifier=b'\x0f' * 16):
@@ -76,36 +70,12 @@ def code_directory(algorithm):
 
 class LockSchema(unittest.TestCase):
     def test_digests_and_commits_are_hex(self):
-        for table in (LOCK['signer'], LOCK['dtc'], LOCK['libfdt']):
+        for table in (LOCK['apfsprogs'], LOCK['linux-apfs-rw'], *LOCK['apfs_guest']['deb']):
             for key, value in table.items():
-                if key in ('sha256', 'image_sha256'):
+                if key.endswith('sha256'):
                     self.assertRegex(value, r'^[0-9a-f]{64}$', f'{table} {key}')
                 if key == 'commit':
                     self.assertRegex(value, r'^[0-9a-f]{40}$', f'{table} {key}')
-
-    def test_apple_inputs_have_digest_fields(self):
-        for entry in LOCK['apple_input']:
-            digest_value = entry.get('sha256') or entry.get('settings_sha256')
-            self.assertIsNotNone(digest_value, entry['name'])
-            self.assertRegex(digest_value, r'^[0-9a-f]{64}$')
-            if 'url' in entry:
-                self.assertTrue(entry['url'].startswith('https://'), entry['name'])
-            if 'filename' in entry:
-                self.assertNotIn('/', entry['filename'], entry['name'])
-            if 'member' in entry:
-                self.assertTrue(entry['build'] and entry['member'], entry['name'])
-
-    def test_device_tree_matches_the_repository_pins(self):
-        self.assertEqual(apple('device_tree')['build'], REPRO_PINS['ipsw']['build'])
-        dt = next(m for m in REPRO_PINS['members'] if m['path'].endswith('DeviceTree.k114cap.im4p'))
-        self.assertEqual(apple('device_tree')['sha256'], dt['sha256'])
-
-    def test_no_apple_payload_is_vendored(self):
-        self.assertNotIn('vendor', str(TOOLING))
-        for entry in LOCK['apple_input']:
-            if 'url' in entry:
-                self.assertTrue(entry['url'].startswith('https://'),
-                                'Apple inputs are downloaded, never vendored')
 
 
 class PreflightAggregation(unittest.TestCase):
@@ -129,42 +99,34 @@ class PreflightAggregation(unittest.TestCase):
             self.addCleanup(stub.stop)
 
     def test_every_problem_is_listed_in_one_pass(self):
-        problems = preflight.check('linux', self.inputs, None, None, None, dry_run=True)
+        problems = preflight.check('linux', self.inputs, None, None, dry_run=True)
         categories = {category for category, _ in problems}
         self.assertEqual(categories, {'host', 'input'}, problems)
         joined = '\n'.join(problem for _, problem in problems)
         # None of these must be swallowed by an earlier failure:
         for expected in ('docker not found', 'statically linked busybox', 'libelf', '/dev/kvm',
-                         'cryptography', 'DeviceTree.k114cap.im4p', 'trust bundle', 'Data seed'):
+                         'cryptography', 'OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg', 'trust bundle'):
             self.assertIn(expected, joined)
 
     def test_macos_dry_check_never_requires_docker_or_kvm(self):
-        problems = preflight.check('macos', self.inputs, None, None, None, dry_run=True)
+        problems = preflight.check('macos', self.inputs, None, None, dry_run=True)
         joined = '\n'.join(p for _, p in problems)
         self.assertNotIn('docker', joined)
         self.assertNotIn('/dev/kvm', joined)
         self.assertNotIn('busybox', joined)
 
     def test_clean_macos_passes(self):
-        files = {
-            'apple/26C5035r/DeviceTree.k114cap.im4p': apple('device_tree')['sha256'],
-        }
-        digests = {}
-        for name, sha in files.items():
-            path = self.inputs / name
+        for name in ('OS.dmg', 'SystemOS.cryptex.dmg', 'App.cryptex.dmg'):
+            path = self.inputs / 'apple/26C5035r' / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b'')
-            digests[str(path)] = sha
         bundle = self.inputs / 'base.trustcache'
         bundle.write_bytes(trust_bundle([trust_module('a' * 40, 2)]))
-        seed = self.inputs / 'scratch-data.img'
-        seed.write_bytes(b'')
-        stubs = [mock.patch.object(preflight.shutil, 'which', return_value='/usr/bin/tool'),
-                 mock.patch.object(preflight, 'digest', side_effect=lambda p: digests[str(p)])]
+        stubs = [mock.patch.object(preflight.shutil, 'which', return_value='/usr/bin/tool')]
         for stub in stubs:
             stub.start()
             self.addCleanup(stub.stop)
-        problems = preflight.check('macos', self.inputs, None, bundle, seed, dry_run=True)
+        problems = preflight.check('macos', self.inputs, None, bundle, dry_run=True)
         self.assertEqual(problems, [])
 
 
