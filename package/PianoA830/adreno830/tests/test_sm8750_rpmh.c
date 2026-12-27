@@ -736,6 +736,11 @@ static void test_levels(void)
     CHECK(Sm8750RpmhResourcesParse(&db, NULL) == Sm8750RpmhArgument);
 }
 
+static Sm8750RpmhBandwidth peak(uint32_t kbps)
+{
+    return (Sm8750RpmhBandwidth){0, kbps};
+}
+
 static void test_encoding(void)
 {
     Sm8750RpmhResources res;
@@ -760,16 +765,16 @@ static void test_encoding(void)
         {10687500, 0x6fffffff, 0x2a6fe9bf, 0x60000004},     /* level 7: GPU perfmode from here */
         {18597656, 0x6fffffff, 0x2fffffff, 0x60000004},     /* level 11, both clamped */
     };
-    /* Host votes (Linux HLOS): SH0/MC0 keepalive (x = y >= 1, never valid 0), ACV BIT(0). */
+    /* Host votes (Linux HLOS), a peak alone: x = 0, y the peak; SH0/MC0 keepalive at 0 (x = y = 1, never valid 0), ACV BIT(0). */
     static const struct {
         uint32_t kbps, sh0, mc0, acv;
     } host[] = {
         {0, 0x60004001, 0x20004001, 0x40000000},            /* floor 0: keepalive minimum, ACV off */
-        {1, 0x60004001, 0x20004001, 0x60000001},
-        {2136718, 0x642c50b1, 0x22160858, 0x60000001},      /* pagani-gpu-ddr=2 */
-        {5285156, 0x6a52a94a, 0x252954a5, 0x60000001},      /* pagani-gpu-ddr-floor=3 */
-        {10687500, 0x6fffffff, 0x2a6fe9bf, 0x60000001},     /* never BIT(2) */
-        {18597656, 0x6fffffff, 0x2fffffff, 0x60000001},     /* default: level 11, the author's bandwidth */
+        {1, 0x60000001, 0x20000001, 0x60000001},
+        {2136718, 0x600010b1, 0x20000858, 0x60000001},      /* pagani-gpu-ddr=2 */
+        {5285156, 0x6000294a, 0x200014a5, 0x60000001},      /* pagani-gpu-ddr-floor=3 */
+        {10687500, 0x60003fff, 0x200029bf, 0x60000001},     /* never BIT(2) */
+        {18597656, 0x60003fff, 0x20003fff, 0x60000001},     /* default: level 11, the author's bandwidth */
     };
     for (unsigned i = 0; i < sizeof(gmu) / sizeof(gmu[0]); i++) {
         CHECK(Sm8750RpmhGmuBwRequest(&res, gmu[i].kbps, &r) == Sm8750RpmhOk);
@@ -778,7 +783,7 @@ static void test_encoding(void)
         CHECK(r.cmd[0].data == gmu[i].sh0 && r.cmd[1].data == gmu[i].mc0 && r.cmd[2].data == gmu[i].acv);
     }
     for (unsigned i = 0; i < sizeof(host) / sizeof(host[0]); i++) {
-        CHECK(Sm8750RpmhHostDdrRequest(&res, host[i].kbps, &r) == Sm8750RpmhOk);
+        CHECK(Sm8750RpmhHostDdrRequest(&res, peak(host[i].kbps), &r) == Sm8750RpmhOk);
         CHECK(r.count == 3 && r.wait_mask == 5);
         CHECK(r.cmd[0].addr == 0x50008 && r.cmd[1].addr == 0x50004 && r.cmd[2].addr == 0x50000);
         CHECK(r.cmd[0].data == host[i].sh0 && r.cmd[1].data == host[i].mc0 && r.cmd[2].data == host[i].acv);
@@ -787,10 +792,10 @@ static void test_encoding(void)
     for (uint32_t i = 0; i < 12 + 4; i++) {
         uint32_t kbps = i < 12 ? DdrKbps[i] : (uint32_t)Sm8750RpmhAcvPerfmodeKbps - 2 + (i - 12);
         Sm8750RpmhRequest g;
-        CHECK(!Sm8750RpmhGmuBwRequest(&res, kbps, &g) && !Sm8750RpmhHostDdrRequest(&res, kbps, &r));
+        CHECK(!Sm8750RpmhGmuBwRequest(&res, kbps, &g) && !Sm8750RpmhHostDdrRequest(&res, peak(kbps), &r));
         for (unsigned b = 0; b < 2; b++) {
-            CHECK((r.cmd[b].data & 1u << 29) && ((r.cmd[b].data >> 14) & 0x3fff) && (r.cmd[b].data & 0x3fff));
-            CHECK(kbps ? g.cmd[b].data == r.cmd[b].data : !(g.cmd[b].data & 1u << 29));
+            CHECK((r.cmd[b].data & 1u << 29) && (r.cmd[b].data & 0x3fff));
+            CHECK(kbps ? (g.cmd[b].data & ~(0x3fffu << 14)) == r.cmd[b].data : !(g.cmd[b].data & 1u << 29));
         }
         CHECK(r.cmd[2].data == (kbps ? 0x60000001u : 0x40000000u));
         CHECK(g.cmd[2].data == (!kbps ? 0x40000000u : kbps >= 10687500 ? 0x60000004u : 0x60000000u));
@@ -809,14 +814,15 @@ static void test_encoding(void)
     };
     for (unsigned level = 0; level < 12; level++) {
         Sm8750RpmhRequest g;
-        CHECK(!Sm8750RpmhGmuBwRequest(&res, DdrKbps[level], &g) && !Sm8750RpmhHostDdrRequest(&res, DdrKbps[level], &r));
+        CHECK(!Sm8750RpmhGmuBwRequest(&res, DdrKbps[level], &g) && !Sm8750RpmhHostDdrRequest(&res, peak(DdrKbps[level]), &r));
         if (!level) {
             CHECK(g.cmd[0].data == 0x40000000 && g.cmd[1].data == 0 && g.cmd[2].data == 0x40000000);
             CHECK(r.cmd[0].data == 0x60004001 && r.cmd[1].data == 0x20004001 && r.cmd[2].data == 0x40000000);
             continue;
         }
         CHECK(g.cmd[0].data == k90_rows[level][0] && g.cmd[1].data == k90_rows[level][1]);
-        CHECK(r.cmd[0].data == k90_rows[level][0] && r.cmd[1].data == k90_rows[level][1]);
+        for (unsigned b = 0; b < 2; b++)
+            CHECK(r.cmd[b].data == (k90_rows[level][b] & ~(0x3fffu << 14)));
         CHECK(g.cmd[2].data == (level >= 7 ? 0x60000004u : 0x60000000u) && r.cmd[2].data == 0x60000001);
     }
 
@@ -825,13 +831,13 @@ static void test_encoding(void)
     load(&s);
     CHECK(!Sm8750RpmhResourcesParse(&db, &res));
     CHECK(!Sm8750RpmhGmuBwRequest(&res, 2136718, &r) && r.wait_mask == 4 && r.cmd[0].data == 0x242c50b1);
-    CHECK(!Sm8750RpmhHostDdrRequest(&res, 0, &r) && r.wait_mask == 4 && r.cmd[0].data == 0x20004001);
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, peak(0), &r) && r.wait_mask == 4 && r.cmd[0].data == 0x20004001);
     s.vcd[1] = 1;                                           /* all different: everything commits */
     s.vcd[2] = 2;
     load(&s);
     CHECK(!Sm8750RpmhResourcesParse(&db, &res));
     CHECK(!Sm8750RpmhGmuBwRequest(&res, 2136718, &r) && r.wait_mask == 7 && r.cmd[1].data == 0x62160858);
-    CHECK(!Sm8750RpmhHostDdrRequest(&res, 2136718, &r) && r.wait_mask == 7 && r.cmd[1].data == 0x62160858);
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, peak(2136718), &r) && r.wait_mask == 7 && r.cmd[1].data == 0x60000858);
 
     load(&Default);
     CHECK(!Sm8750RpmhResourcesParse(&db, &res));
@@ -845,7 +851,7 @@ static void test_encoding(void)
     Sm8750RpmhResources broken = res;
     broken.mc0.unit = 0;
     CHECK(Sm8750RpmhGmuBwRequest(&broken, 2136718, &r) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhHostDdrRequest(&broken, 2136718, &r) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhHostDdrRequest(&broken, peak(2136718), &r) == Sm8750RpmhArgument);
     broken = res;
     broken.cn0.present = 0;
     CHECK(Sm8750RpmhHostCn0Request(&broken, &r) == Sm8750RpmhArgument);
@@ -859,7 +865,7 @@ static void test_encoding(void)
     CHECK(Sm8750RpmhRailRequest(NULL, 3, 4, 1, &r) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhRailRequest(&res, 3, 4, 1, NULL) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhGmuBwRequest(NULL, 0, &r) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhHostDdrRequest(&res, 0, NULL) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhHostDdrRequest(&res, peak(0), NULL) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhHostCn0Request(NULL, &r) == Sm8750RpmhArgument);
     CHECK(Sm8750RpmhHostCn0Request(&res, NULL) == Sm8750RpmhArgument);
 }
@@ -1389,7 +1395,7 @@ static void check_sent(const Sent *t, unsigned n, uint32_t wait, const uint32_t 
 }
 
 /* HLOS rules on everything the host put on apps DRV-2 (ARCHITECTURE 4.3.2): SH0/MC0 valid with
- * x, y >= 1; CN0 exactly 0x60000001; ACV only BIT(0) or off; ARC levels only. */
+ * a need in x or y; CN0 exactly 0x60000001; ACV only BIT(0) or off; ARC levels only. */
 static void check_host_rules(const Rsc *m, const Sm8750RpmhResources *res)
 {
     for (unsigned s = 0; s < m->nsent; s++) {
@@ -1397,7 +1403,7 @@ static void check_host_rules(const Rsc *m, const Sm8750RpmhResources *res)
         for (unsigned i = 0; i < t->n; i++) {
             uint32_t a = t->addr[i], d = t->data[i];
             if (a == res->sh0.addr || a == res->mc0.addr)
-                CHECK((d & 1u << 29) && ((d >> 14) & 0x3fff) >= 1 && (d & 0x3fff) >= 1);
+                CHECK((d & 1u << 29) && (d & 0xfffffff));
             else if (a == res->cn0.addr)
                 CHECK(d == 0x60000001);
             else if (a == res->acv.addr)
@@ -1478,7 +1484,7 @@ static void test_host_policy(void)
     CHECK(Sm8750RpmhHostCn0(&host) == Sm8750RpmhOk);
     check_sent(&m->sent[1], 1, 1, cn0, (const uint32_t[]){0x60000001});
     CHECK(Sm8750RpmhHostDdr(&host, DdrKbps[Sm8750RpmhDdrDefaultLevel]) == Sm8750RpmhOk);
-    check_sent(&m->sent[2], 3, 5, ddr, (const uint32_t[]){0x6fffffff, 0x2fffffff, 0x60000001});
+    check_sent(&m->sent[2], 3, 5, ddr, (const uint32_t[]){0x60003fff, 0x20003fff, 0x60000001});
     CHECK(host.held == (Sm8750RpmhHeldRails | Sm8750RpmhHeldCn0 | Sm8750RpmhHeldDdr) && host.ddr_kbps == 18597656);
     CHECK(Sm8750RpmhHostDdr(&host, DdrKbps[Sm8750RpmhDdrDefaultLevel]) == Sm8750RpmhOk);    /* S5 floor */
     CHECK(Sm8750RpmhHostCn0(&host) == Sm8750RpmhOk && Sm8750RpmhHostRails(&host, 1) == Sm8750RpmhOk);
@@ -1496,9 +1502,9 @@ static void test_host_policy(void)
     check_sent(&m->sent[0], 2, 3, rails_up, (const uint32_t[]){3, 4});
     CHECK(Sm8750RpmhHostCn0(&host) == Sm8750RpmhOk);
     CHECK(Sm8750RpmhHostDdr(&host, DdrKbps[2]) == Sm8750RpmhOk);
-    check_sent(&m->sent[2], 3, 5, ddr, (const uint32_t[]){0x642c50b1, 0x22160858, 0x60000001});
+    check_sent(&m->sent[2], 3, 5, ddr, (const uint32_t[]){0x600010b1, 0x20000858, 0x60000001});
     CHECK(Sm8750RpmhHostDdr(&host, DdrKbps[3]) == Sm8750RpmhOk);
-    check_sent(&m->sent[3], 3, 5, ddr, (const uint32_t[]){0x6a52a94a, 0x252954a5, 0x60000001});
+    check_sent(&m->sent[3], 3, 5, ddr, (const uint32_t[]){0x6000294a, 0x200014a5, 0x60000001});
     CHECK(Sm8750RpmhHostDdr(&host, DdrKbps[0]) == Sm8750RpmhOk);
     check_sent(&m->sent[4], 3, 5, ddr, (const uint32_t[]){0x60004001, 0x20004001, 0x40000000});
     CHECK((host.held & Sm8750RpmhHeldDdr) && host.ddr_kbps == 0);
@@ -1594,12 +1600,12 @@ static void test_host_ddr_floor(void)
     Sm8750RpmhHost host;
     Sm8750RpmhRequest want;
     Sm8750RpmhHostInit(&host, &io, &res);
-    CHECK(Sm8750RpmhHostDdrFloor(NULL, 1) == Sm8750RpmhArgument);
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == 0 && !(host.held & Sm8750RpmhHeldDdr));
+    CHECK(Sm8750RpmhHostClientsDdr(NULL, peak(1)) == Sm8750RpmhArgument);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(2188800)) == Sm8750RpmhOk && m->nsent == 0 && !(host.held & Sm8750RpmhHeldDdr));
     /* the dark scan-out's floor asked by the GPU side: the vote sent is the PCIe floor */
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 1);
     CHECK(host.ddr_kbps == 2188800 && host.ddr_want_kbps == 781250);
-    CHECK(!Sm8750RpmhHostDdrRequest(&res, 2188800, &want) && host.request.cmd[1].data == want.cmd[1].data &&
+    CHECK(!Sm8750RpmhHostDdrRequest(&res, peak(2188800), &want) && host.request.cmd[1].data == want.cmd[1].data &&
           host.request.cmd[0].data == want.cmd[0].data);
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 1);           /* same effective vote: nothing sent */
     CHECK(Sm8750RpmhHostDdr(&host, 0) == Sm8750RpmhOk && m->nsent == 1 && host.ddr_kbps == 2188800);
@@ -1607,16 +1613,16 @@ static void test_host_ddr_floor(void)
     CHECK(Sm8750RpmhHostDdr(&host, 6671875) == Sm8750RpmhOk && m->nsent == 2 && host.ddr_kbps == 6671875);
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && m->nsent == 3 && host.ddr_kbps == 2188800);
     /* link down: the floor goes, the GPU side's own request is voted at once */
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 4 && host.ddr_kbps == 781250);
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 4);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(0)) == Sm8750RpmhOk && m->nsent == 4 && host.ddr_kbps == 781250);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(0)) == Sm8750RpmhOk && m->nsent == 4);
     /* link up again while the GPU holds less: raised at once; while it holds more: nothing to send */
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == 5 && host.ddr_kbps == 2188800);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(2188800)) == Sm8750RpmhOk && m->nsent == 5 && host.ddr_kbps == 2188800);
     CHECK(Sm8750RpmhHostDdr(&host, 6671875) == Sm8750RpmhOk && m->nsent == 6);
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && m->nsent == 6 && host.ddr_kbps == 6671875);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(0)) == Sm8750RpmhOk && m->nsent == 6 && host.ddr_kbps == 6671875);
     /* a failed send leaves the held vote as it was; the floor stays recorded and the next call tries again */
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 781250);
     m->complete_ms = -1;
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhTimeout && host.ddr_kbps == 781250 && host.ddr_floor_kbps == 2188800);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(2188800)) == Sm8750RpmhTimeout && host.ddr_kbps == 781250 && host.clients_ddr.peak_kbps == 2188800);
     m->complete_ms = 1;
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 2188800);
     free(m);
@@ -1631,17 +1637,17 @@ static void test_host_ddr_floor_retries_failed_release(void)
     Sm8750RpmhIo io = rsc_io(m);
     Sm8750RpmhHost host;
     Sm8750RpmhHostInit(&host, &io, &res);
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(2188800)) == Sm8750RpmhOk);
     CHECK(Sm8750RpmhHostDdr(&host, 781250) == Sm8750RpmhOk && host.ddr_kbps == 2188800);
     m->complete_ms = -1;
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhTimeout && host.ddr_retry &&
-          host.ddr_floor_kbps == 0 && host.ddr_kbps == 2188800 && host.ddr_want_kbps == 781250);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(0)) == Sm8750RpmhTimeout && host.ddr_retry &&
+          host.clients_ddr.peak_kbps == 0 && host.ddr_kbps == 2188800 && host.ddr_want_kbps == 781250);
     const unsigned sent = m->nsent;
     m->complete_ms = 1;
     /* A new raise must restore the confirmed vote even if the timed-out release reached the hardware. */
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 2188800) == Sm8750RpmhOk && m->nsent == sent + 1 &&
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(2188800)) == Sm8750RpmhOk && m->nsent == sent + 1 &&
           host.ddr_kbps == 2188800 && !host.ddr_retry);
-    CHECK(Sm8750RpmhHostDdrFloor(&host, 0) == Sm8750RpmhOk && host.ddr_kbps == 781250);
+    CHECK(Sm8750RpmhHostClientsDdr(&host, peak(0)) == Sm8750RpmhOk && host.ddr_kbps == 781250);
     free(m);
 }
 
@@ -1895,23 +1901,22 @@ static void test_display_ddr(void)
     CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz60) && m->nsent == 2);
     m->complete_ms = Sm8750RpmhPolls + 1;
     CHECK(Sm8750RpmhHostDisplayDdr(&host, off) == Sm8750RpmhTimeout && host.ddr_retry);
-    CHECK(host.display_ddr.avg_kbps == 1640448 && host.ddr_kbps == 4257792);
+    CHECK(!host.display_ddr.avg_kbps && host.ddr_avg_kbps == 1640448 && host.ddr_kbps == 4257792);
     rsc_delay(m, 1000);
     m->complete_ms = 1;
     CHECK(!Sm8750RpmhHostDisplayDdr(&host, off) && !host.ddr_retry && !host.ddr_kbps);
     check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){0x60004001, 0x20004001, 0x40000000});
 
-    /* Exercise all DDR indices, including every GPU nominal bus level, with the display average added to X. */
+    /* Every DDR level as the host's own peak beside the display: it moves Y alone. */
     CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz120));
     for (unsigned level = 1; level < sizeof(DdrKbps) / sizeof(*DdrKbps); ++level) {
         const uint32_t gpu = DdrKbps[level];
         const uint32_t peak = level <= 2 ? 4257792 : gpu;
         CHECK(!Sm8750RpmhHostDdr(&host, gpu) && host.ddr_kbps == peak);
-        const uint32_t sh0_x = 1640 + gpu / 500, mc0_x = 820 + gpu / 1000;
         const uint32_t sh0_y = peak / 500, mc0_y = peak / 1000, max = Sm8750RpmhBcmVoteMask;
         check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){
-            Sm8750BcmCommand(1, 1, sh0_x < max ? sh0_x : max, sh0_y < max ? sh0_y : max),
-            Sm8750BcmCommand(0, 1, mc0_x < max ? mc0_x : max, mc0_y < max ? mc0_y : max), 0x60000001});
+            Sm8750BcmCommand(1, 1, 1640, sh0_y < max ? sh0_y : max),
+            Sm8750BcmCommand(0, 1, 820, mc0_y < max ? mc0_y : max), 0x60000001});
     }
     CHECK(!Sm8750RpmhHostDdr(&host, 0));
     m->read_response = Sm8750BcmCommand(1, 1, 820, 4257);
@@ -1925,6 +1930,48 @@ static void test_display_ddr(void)
     CHECK(!Sm8750RpmhHostDisplayDdr(&host, off));
     CHECK(m->sent[m->nsent - 1].data[1] == Sm8750BcmCommand(0, 1, 1, 10944));
     CHECK(!Sm8750RpmhCpuIcc(&io, NULL, 0, &result));
+    free(m);
+}
+
+/* The masters of one second on the tablet, joined as Linux's icc aggregate does: the averages of the display (120 Hz), Wi-Fi and
+ * video add up in X, storage (HS-G5 rate B, two lanes) states a peak and adds nothing, the largest peak is Y. The words are
+ * computed by hand from cmd-db's unit and width: SH0 avg/2000 and peak/500, MC0 avg/4000 and peak/1000. */
+static void test_concurrent_ddr(void)
+{
+    Sm8750RpmhResources res;
+    load(&Default);
+    CHECK(!Sm8750RpmhResourcesParse(&db, &res));
+    Rsc *m = rsc_new(3, 16);
+    Sm8750RpmhIo io = rsc_io(m);
+    Sm8750RpmhHost host;
+    Sm8750RpmhHostInit(&host, &io, &res);
+    const Sm8750RpmhBandwidth hz120 = {3280896, 4257792}, off = {0, 0}, wifi = {100000, 2188800}, storage = {0, 5836800},
+        video = {6030000, 6030000};
+    const uint32_t addresses[] = {0x50008, 0x50004, 0x50000};
+#define LAST(sh0x, sh0y, mc0x, mc0y) check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){ \
+        Sm8750BcmCommand(1, 1, sh0x, sh0y), Sm8750BcmCommand(0, 1, mc0x, mc0y), 0x60000001})
+    CHECK(!Sm8750RpmhHostDdr(&host, 0));
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, storage));
+    LAST(0, 11673, 0, 5836);
+    CHECK(!Sm8750RpmhHostDisplayDdr(&host, hz120));
+    LAST(1640, 11673, 820, 5836);
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, Sm8750RpmhBandwidthJoin(video, storage))));
+    LAST(4705, 12060, 2352, 6030);
+    unsigned sent = m->nsent;                               /* storage ends under video's larger peak: the same need, no write */
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, video)) && m->nsent == sent);
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, Sm8750RpmhBandwidthJoin(wifi, storage)));
+    LAST(1690, 11673, 845, 5836);
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, wifi));
+    LAST(1690, 8515, 845, 4257);
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, off) && !Sm8750RpmhHostDisplayDdr(&host, off));
+    check_sent(&m->sent[m->nsent - 1], 3, 5, addresses, (const uint32_t[]){0x60004001, 0x20004001, 0x40000000});
+    /* The largest numbers stay in their fields. */
+    const Sm8750RpmhBandwidth most = Sm8750RpmhBandwidthJoin((Sm8750RpmhBandwidth){UINT32_MAX, 1}, (Sm8750RpmhBandwidth){1, UINT32_MAX});
+    CHECK(most.avg_kbps == UINT32_MAX && most.peak_kbps == UINT32_MAX);
+    CHECK(!Sm8750RpmhHostClientsDdr(&host, most));
+    LAST(0x3fff, 0x3fff, 0x3fff, 0x3fff);
+#undef LAST
+    check_host_rules(m, &res);
     free(m);
 }
 
@@ -1968,6 +2015,7 @@ int main(void)
 #endif
     test_cpu_icc();
     test_display_ddr();
+    test_concurrent_ddr();
     puts("PASS: SM8750 RPMh cmd-db lookups, DRV-2 ACTIVE TCS protocol, DRV-2 lock and host vote policy");
     return 0;
 }

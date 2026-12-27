@@ -260,21 +260,27 @@ int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint
 
 /* Both DDR encoders return {SH0, MC0, ACV} with commit on the last BCM and wherever the next BCM
  * has another VCD, and wait_mask = the commit bits. SH0/MC0: peak = kbps*width/buswidth (buswidth
- * 16 and 4), vote = peak*1000/unit clamped to [1, 0x3fff], x = y = vote. */
+ * 16 and 4), vote = peak*1000/unit clamped to [1, 0x3fff]. */
 
 /* GMU bandwidth table row (A830Votes, HFI BW_VOTE_TBL; never sent from apps DRV-2): 0 kBps gives
- * valid 0 for all three; ACV y = BIT(2) from 10687500 kBps, else 0. */
+ * valid 0 for all three, else x = y = vote; ACV y = BIT(2) from 10687500 kBps, else 0. */
 int Sm8750RpmhGmuBwRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out);
-/* Host DDR vote (apps DRV-2, HLOS identity): SH0/MC0 are keepalive, so 0 kBps still votes
- * x = y = 1 and never valid 0; ACV y = BIT(0) when kbps > 0, valid 0 only at 0 kBps. */
-int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out);
+/* One bus master's DRAM need in the units of Linux's icc_set_bw: avg is what it moves over all channels together, peak the
+ * rate it needs of one channel. Averages add up and the largest peak counts. */
 typedef struct Sm8750RpmhBandwidth {
     uint32_t avg_kbps, peak_kbps;
 } Sm8750RpmhBandwidth;
-/* Keep the host base in its existing BCM units. Add the display's per-channel average to X
- * and take the larger peak for Y, as the Qualcomm interconnect voter does. */
-int Sm8750RpmhDisplayDdrRequest(const Sm8750RpmhResources *res, uint32_t base_kbps,
-    Sm8750RpmhBandwidth display, Sm8750RpmhRequest *out);
+static inline Sm8750RpmhBandwidth Sm8750RpmhBandwidthJoin(Sm8750RpmhBandwidth a, Sm8750RpmhBandwidth b)
+{
+    a.avg_kbps = a.avg_kbps > UINT32_MAX - b.avg_kbps ? UINT32_MAX : a.avg_kbps + b.avg_kbps;
+    if (a.peak_kbps < b.peak_kbps)
+        a.peak_kbps = b.peak_kbps;
+    return a;
+}
+/* Host DDR vote (apps DRV-2, HLOS identity), as Linux's bcm_aggregate: x = the average's share of one channel, y = the peak.
+ * SH0/MC0 are keepalive, so no need at all still votes x = y = 1 and never valid 0; ACV y = BIT(0) with any need, valid 0
+ * without. */
+int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need, Sm8750RpmhRequest *out);
 /* Host CN0 vote: always 0x60000001 (keepalive; 0x40000000 belongs to the GMU CNOC table). */
 int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *out);
 
@@ -365,10 +371,11 @@ typedef struct Sm8750RpmhHost {
      * (the GMU's force-off) or failed to: the next HostGx is sent whichever way it goes. gmxc 0 when cmd-db has none. */
     uint32_t gx_on, gfx_hlvl, gmxc_hlvl;
     uint32_t ddr_kbps;                      /* delivered host peak (0 = keepalive minimum) */
-    uint32_t ddr_base_kbps;                 /* delivered host base before the display contribution */
-    Sm8750RpmhBandwidth display_ddr;       /* display carried by the last delivered word, or staged for the first vote */
-    uint32_t ddr_want_kbps;                 /* the GPU side's last request, before the floor */
-    uint32_t ddr_floor_kbps;                /* another bus master's standing need (a live PCIe link): never voted below */
+    uint32_t ddr_avg_kbps;                  /* delivered host average */
+    /* What the next vote is made of; each stands until its owner changes it, also when a write fails. */
+    uint32_t ddr_want_kbps;                 /* the host's own request: a peak (the boot vote, the idle base, the CPU step) */
+    Sm8750RpmhBandwidth display_ddr;        /* the scanout */
+    Sm8750RpmhBandwidth clients_ddr;        /* the other bus masters together (A830DdrClients) */
     uint32_t ddr_retry;                     /* the last DDR write did not complete; send again even at the last confirmed rate */
     uint32_t sent;                          /* TCS transactions attempted */
     uint32_t failures;                      /* attempted host writes that did not complete/read back */
@@ -395,9 +402,9 @@ int Sm8750RpmhHostGx(Sm8750RpmhHost *host, int on);
 int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps);
 int Sm8750RpmhHostDisplayDdr(Sm8750RpmhHost *host, Sm8750RpmhBandwidth display);
 /* UniXNU-piano (2026-12-03): these three words are DRV2's only DDR votes, so another kext's bandwidth need has to be folded in
- * here (Linux: the interconnect framework's aggregate; cnss votes memnoc_to_ddr while WLAN is up). The floor is the peak of the
- * other masters; the vote sent is max(the GPU side's request, the floor). Setting it re-sends at once when a vote is held. */
-int Sm8750RpmhHostDdrFloor(Sm8750RpmhHost *host, uint32_t floor_kbps);
+ * here (Linux: the interconnect framework's aggregate; cnss votes memnoc_to_ddr while WLAN is up). Setting the display's or the
+ * clients' need re-sends at once when a vote is held; before the first vote it waits for that one. */
+int Sm8750RpmhHostClientsDdr(Sm8750RpmhHost *host, Sm8750RpmhBandwidth clients);
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (A830Idle.h, piano-gpu-idle=2): the idle rails. Each of mx and cx at the first level of its table whose vlvl reaches
  * `vlvl`, but never above the level held (this only lowers: cx first, then mx, waits on both, one TCS, the DRV-2 lock as for every

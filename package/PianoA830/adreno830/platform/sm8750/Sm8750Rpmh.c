@@ -344,11 +344,10 @@ int Sm8750RpmhRailRequest(const Sm8750RpmhResources *res, uint32_t mx_hlvl, uint
     return Sm8750RpmhOk;
 }
 
-typedef enum { GmuTable, HostVote } BcmUse;
-
-/* {SH0, MC0, ACV} for one bandwidth, in one of the two encodings of ARCHITECTURE 4.3.2. */
-static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhBandwidth display,
-    BcmUse use, Sm8750RpmhRequest *out)
+/* {SH0, MC0, ACV} of ARCHITECTURE 4.3.2 from the two fields of each bandwidth BCM and the ACV's enable bits. `gate`: without a
+ * need the BCMs go invalid (the GMU table); else SH0 and MC0 keep the minimum. */
+static int ddr_request(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need, uint32_t channels, uint32_t acv, int gate,
+    Sm8750RpmhRequest *out)
 {
     if (!res || !out)
         return Sm8750RpmhArgument;
@@ -358,24 +357,19 @@ static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750Rpmh
         if (!bcm[i]->present || (i < 2 && !bcm[i]->unit))
             return Sm8750RpmhArgument;
     *out = (Sm8750RpmhRequest){0};
-    const uint32_t peak = kbps > display.peak_kbps ? kbps : display.peak_kbps;
+    const int any = need.avg_kbps || need.peak_kbps;
     for (unsigned i = 0; i < 3; i++) {
         int commit = i == 2 || bcm[i]->vcd != bcm[i + 1]->vcd;
         uint32_t data;
-        if (i == 2) {                       /* ACV: a fixed BCM, an enable bit and no bandwidth */
-            uint32_t bit = use == HostVote ? (uint32_t)Sm8750RpmhAcvHlosEnable :
-                kbps >= (uint32_t)Sm8750RpmhAcvPerfmodeKbps ? (uint32_t)Sm8750RpmhAcvGpuPerfmode : 0;
-            data = peak || display.avg_kbps ? Sm8750BcmCommand(commit, 1, 0, bit) : Sm8750BcmCommand(commit, 0, 0, 0);
-        } else if (!kbps && use == GmuTable) {
+        if (!any && (gate || i == 2)) {
             data = Sm8750BcmCommand(commit, 0, 0, 0);
+        } else if (i == 2) {                /* ACV: a fixed BCM, an enable bit and no bandwidth */
+            data = Sm8750BcmCommand(commit, 1, 0, acv);
         } else {
-            uint32_t x = kbps ? Sm8750BcmPeakField(kbps, bcm[i]->width, buswidth[i], bcm[i]->unit) : 0;
-            uint32_t y = peak ? Sm8750BcmPeakField(peak, bcm[i]->width, buswidth[i], bcm[i]->unit) : 0;
-            if (display.avg_kbps)
-                x += Sm8750BcmPeakField(display.avg_kbps, bcm[i]->width, buswidth[i] * Sm8750RpmhDdrChannels, bcm[i]->unit);
-            if (x > Sm8750RpmhBcmVoteMask)
-                x = Sm8750RpmhBcmVoteMask;
-            if (!x && !y)                   /* SH0 and MC0 keepalive */
+            uint32_t x = need.avg_kbps ?
+                Sm8750BcmPeakField(need.avg_kbps, bcm[i]->width, buswidth[i] * channels, bcm[i]->unit) : 0;
+            uint32_t y = need.peak_kbps ? Sm8750BcmPeakField(need.peak_kbps, bcm[i]->width, buswidth[i], bcm[i]->unit) : 0;
+            if (!any)                       /* SH0 and MC0 keepalive */
                 x = y = 1;
             data = Sm8750BcmCommand(commit, 1, x, y);
         }
@@ -388,20 +382,16 @@ static int ddr_request(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750Rpmh
     return Sm8750RpmhOk;
 }
 
+/* A table row is one bus level: the same rate in both fields. */
 int Sm8750RpmhGmuBwRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out)
 {
-    return ddr_request(res, kbps, (Sm8750RpmhBandwidth){0}, GmuTable, out);
+    return ddr_request(res, (Sm8750RpmhBandwidth){kbps, kbps}, 1,
+        kbps >= (uint32_t)Sm8750RpmhAcvPerfmodeKbps ? (uint32_t)Sm8750RpmhAcvGpuPerfmode : 0, 1, out);
 }
 
-int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, uint32_t kbps, Sm8750RpmhRequest *out)
+int Sm8750RpmhHostDdrRequest(const Sm8750RpmhResources *res, Sm8750RpmhBandwidth need, Sm8750RpmhRequest *out)
 {
-    return Sm8750RpmhDisplayDdrRequest(res, kbps, (Sm8750RpmhBandwidth){0}, out);
-}
-
-int Sm8750RpmhDisplayDdrRequest(const Sm8750RpmhResources *res, uint32_t base_kbps,
-    Sm8750RpmhBandwidth display, Sm8750RpmhRequest *out)
-{
-    return ddr_request(res, base_kbps, display, HostVote, out);
+    return ddr_request(res, need, Sm8750RpmhDdrChannels, (uint32_t)Sm8750RpmhAcvHlosEnable, 0, out);
 }
 
 int Sm8750RpmhHostCn0Request(const Sm8750RpmhResources *res, Sm8750RpmhRequest *out)
@@ -1148,24 +1138,23 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
     return Sm8750RpmhOk;
 }
 
-static int host_ddr(Sm8750RpmhHost *host, uint32_t kbps, Sm8750RpmhBandwidth display)
+static int host_ddr(Sm8750RpmhHost *host)
 {
     Sm8750RpmhRequest request;
+    const Sm8750RpmhBandwidth need = Sm8750RpmhBandwidthJoin((Sm8750RpmhBandwidth){0, host->ddr_want_kbps},
+        Sm8750RpmhBandwidthJoin(host->display_ddr, host->clients_ddr));
     int rc;
-    if (kbps < host->ddr_floor_kbps)
-        kbps = host->ddr_floor_kbps;
-    if (!host->ddr_retry && (host->held & Sm8750RpmhHeldDdr) && host->ddr_base_kbps == kbps &&
-        host->display_ddr.avg_kbps == display.avg_kbps && host->display_ddr.peak_kbps == display.peak_kbps)
+    if (!host->ddr_retry && (host->held & Sm8750RpmhHeldDdr) && host->ddr_avg_kbps == need.avg_kbps &&
+        host->ddr_kbps == need.peak_kbps)
         return Sm8750RpmhOk;
-    if ((rc = Sm8750RpmhDisplayDdrRequest(host->res, kbps, display, &request)))
+    if ((rc = Sm8750RpmhHostDdrRequest(host->res, need, &request)))
         return rc;
     rc = host_send(host, &request);
     host->ddr_retry = rc != Sm8750RpmhOk;
     if (rc)
         return rc;
-    host->ddr_base_kbps = kbps;
-    host->display_ddr = display;
-    host->ddr_kbps = kbps > display.peak_kbps ? kbps : display.peak_kbps;
+    host->ddr_avg_kbps = need.avg_kbps;
+    host->ddr_kbps = need.peak_kbps;
     host->held |= Sm8750RpmhHeldDdr;
     return Sm8750RpmhOk;
 }
@@ -1175,28 +1164,23 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t kbps)
     if (!host || !host->res)
         return Sm8750RpmhArgument;
     host->ddr_want_kbps = kbps;
-    return host_ddr(host, kbps, host->display_ddr);
+    return host_ddr(host);
 }
 
 int Sm8750RpmhHostDisplayDdr(Sm8750RpmhHost *host, Sm8750RpmhBandwidth display)
 {
     if (!host || !host->res)
         return Sm8750RpmhArgument;
-    if (!(host->held & Sm8750RpmhHeldDdr)) {
-        host->display_ddr = display;
-        return Sm8750RpmhOk;
-    }
-    return host_ddr(host, host->ddr_want_kbps, display);
+    host->display_ddr = display;
+    return host->held & Sm8750RpmhHeldDdr ? host_ddr(host) : Sm8750RpmhOk;
 }
 
-int Sm8750RpmhHostDdrFloor(Sm8750RpmhHost *host, uint32_t floor_kbps)
+int Sm8750RpmhHostClientsDdr(Sm8750RpmhHost *host, Sm8750RpmhBandwidth clients)
 {
     if (!host || !host->res)
         return Sm8750RpmhArgument;
-    host->ddr_floor_kbps = floor_kbps;
-    if (!(host->held & Sm8750RpmhHeldDdr))
-        return Sm8750RpmhOk;                /* no vote yet: the first one carries the floor */
-    return Sm8750RpmhHostDdr(host, host->ddr_want_kbps);
+    host->clients_ddr = clients;
+    return host->held & Sm8750RpmhHeldDdr ? host_ddr(host) : Sm8750RpmhOk;
 }
 
 #ifdef ADRENO830_MACOS
