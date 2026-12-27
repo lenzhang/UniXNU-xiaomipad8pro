@@ -8,19 +8,24 @@
 // ---- what the frontend asks of the engine when it makes a pipeline
 
 namespace piano::a830 {
+static void archived(const DirectShaderArchiveAccess& archive)
+{
+    if (archive.contains && !archive.contains(DirectShaderKey{}))
+        throw std::runtime_error("Direct binary archive miss");
+    if (archive.recorded)
+        *archive.recorded = DirectShaderKey{};
+}
 ComputePipelineInfo Engine::linked_air_info(std::span<const std::byte>, std::string_view, std::span<const FunctionConstant>,
     std::span<const LinkedAirFunction>, uint32_t, const DirectShaderArchiveAccess& archive, const DirectShaderKeySeedSlot*) const
 {
-    if (archive.contains && !archive.contains(DirectShaderKey{}))
-        throw std::runtime_error("Direct compute binary archive miss");
-    if (archive.recorded)
-        *archive.recorded = DirectShaderKey{};
+    archived(archive);
     return {0, 1024, 32};
 }
 // A render pipeline is only its name here. Both its stages take textures from argument buffers.
 int render::create_linked_pipeline(piano_render_engine*, const piano_render_pipeline_desc*, piano_render_pipeline** out,
-    std::span<const LinkedAirFunction>, std::span<const LinkedAirFunction>, std::optional<uint32_t>, const DirectShaderArchiveAccess&)
+    std::span<const LinkedAirFunction>, std::span<const LinkedAirFunction>, std::optional<uint32_t>, const DirectShaderArchiveAccess& archive)
 {
+    archived(archive);
     static char pipeline;
     *out = reinterpret_cast<piano_render_pipeline*>(&pipeline);
     return PIANO_RENDER_OK;

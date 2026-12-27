@@ -638,7 +638,7 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
 }
 
 @implementation NAMDirectLibrary (NAMDirectReflection)
-- (MTLFunctionReflection*)reflectionForFunctionWithName:(NSString*)name API_AVAILABLE(macos(26.0), ios(26.0))
+- (id)reflectionForFunctionWithName:(NSString*)name API_AVAILABLE(macos(26.0), ios(26.0))
 {
     NSData* bytes = self.bytes;
     __strong NSDictionary* decoded = nil;
