@@ -186,7 +186,6 @@ struct Rig {
   DpSoundPort<Env, LinkModel> port{env};
   LinkModel link;
   DpTrainingHpd hpd;
-  SleepGate power;
   StreamSession video;
   AudioDisplay d{};
   AudioDisplayFifo fifo{};
@@ -374,9 +373,7 @@ struct Rig {
   void stream(bool sound = true)
   {
     CHECK(!video.generation());
-    CHECK(power.beginWork());
     DpTrainingTicket t(hpd, routed);
-    t.armSleep(power);
     link.clocks = true;
     video.begin(t);
     pianodpd::Sink sink;
@@ -393,7 +390,6 @@ struct Rig {
     port.retire();
     video.drained();
     link.clocks = false;
-    power.releaseWork();
     return true;
   }
   // PianoDp::drainStream(true): the DPU may be busy, then the picture stays.
@@ -482,10 +478,10 @@ static void stuck()
     r.hpdLevel(false);
     unsigned tries = 0;
     while (!r.close()) {
-      CHECK(r.link.clocks && ++tries < 60 && !r.power.mayFreeze());
+      CHECK(r.link.clocks && ++tries < 60);
       r.env.sleep(100);
     }
-    CHECK(tries >= 5 && r.power.mayFreeze());
+    CHECK(tries >= 5 && !r.link.clocks);
   }
   Rig r;
   r.plug();
@@ -651,9 +647,7 @@ static void sleepWake()
   Rig r;
   r.plug();
   r.play();
-  CHECK(r.power.suspend() && !r.power.mayFreeze() && !r.video.current(r.video.generation()));
-  CHECK(r.close() && r.power.mayFreeze() && r.power.takeAck());
-  r.power.resume();
+  CHECK(r.close() && !r.link.clocks && !r.video.generation());
   r.stream();
   r.pass(12);
   CHECK(r.d.streaming && r.close());

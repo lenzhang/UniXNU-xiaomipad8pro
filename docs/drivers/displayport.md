@@ -52,10 +52,8 @@ stream's DPU display profile). USB, host-loan and UOR exclusions are run-time ad
 running controller when QSCRATCH already selects UTMI as PIPE (no USB register is written; under the USB2 host lease a PIPE switch is
 refused), the level comes from `machdep.piano_usbc.dp` (0 off, 1 DPCD+EDID only, 2 training, 3 stream), `machdep.piano_usbc.lanes`
 filters pins, `machdep.piano_usbc.dio_usb` (default 1) keeps the DIO4485 USB pair on in pin C/E (ENABLE 0xf8, SELECT 0x18 / 0x78).
-A switch change re-admits the last route of the same ticket without a new PAN. Sleep (2026-12-07): a service in the power tree with
-`piano-sleep-cancel=1` (the daily line) admits routes on a `piano-sleep=1` boot; a suspend closes a live route on PianoDp's worker before
-the freeze and a route that did not close cancels the suspend (X6, `DpSleepGate.h`). Without the join or without the cancel, the
-2026-11-28 rule stands: a route is admitted only while sleep is disabled at run time. See `docs/drivers/usb-host.md` (dock concurrency)
+A switch change re-admits the last route of the same ticket without a new PAN. Sleep: before a sleep the port owner's pass
+closes the route, and the first one after the wake trains it (`package/PianoDp/README.md`). See `docs/drivers/usb-host.md` (dock concurrency)
 for the arbiter and the switch table.
 
 ## End-to-end check status

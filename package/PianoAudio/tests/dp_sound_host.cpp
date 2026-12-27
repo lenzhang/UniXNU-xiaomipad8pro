@@ -100,7 +100,6 @@ static ArAnswer submit(ArPump &p)
 struct Route {
   DpTrainingHpd hpd;
   StreamSession video;
-  SleepGate power;
   ArSeq seq{};
   ArPump dma{};
   uint64_t generation = 0;
@@ -119,9 +118,8 @@ struct Route {
     e.hpd = present;
     const uint32_t id = hpd.observe(e);
     if (present) {
-      CHECK(!video.generation() && power.beginWork());
+      CHECK(!video.generation());
       DpTrainingTicket ticket(hpd, id);
-      ticket.armSleep(power);
       video.begin(ticket);
     }
   }
@@ -224,7 +222,6 @@ struct Route {
     clocks = signal = false;
     trace += "clocks-off ";
     video.drained();
-    power.releaseWork();
     return true;
   }
 };
@@ -275,23 +272,17 @@ static void duplex()
     const auto a = submit(r.dma), b = submit(r.dma), capture = submit(mic);
     CHECK(ar_pump_free_slot(&r.dma) < 0 && !r.complete(g, capture));
     if (previous) CHECK(!r.complete(previous, old) && old.token != a.token && r.dma.in_flight == 2);
-    if (cycle == 0) r.video.revoke();  // mode switch
-    if (cycle == 1) CHECK(r.power.suspend());
+    if (cycle < 2) r.video.revoke();  // mode switch, sleep
     if (cycle == 2) r.plug(false);
     CHECK(!r.video.current(g) && !r.retire() && r.muted && r.clocks && r.lease);
     CHECK(r.complete(g, b) && !r.retire() && r.dma.in_flight == 1);
     CHECK(ar_pump_done(&mic, &capture) == 1 && !mic.errors);
     r.closeAck = false;
     CHECK(r.complete(g, a) && !r.retire() && r.open && r.clocks);
-    CHECK(!r.power.mayFreeze());
     r.closeAck = true;
     CHECK(r.retire() && !r.dma.in_flight && !r.hal && r.speaker && !r.clocks);
     CHECK(r.trace == "publish sdp open start mute drain stop close off withdraw speaker clocks-off ");
-    CHECK(!r.complete(g, a) && r.power.mayFreeze());
-    if (cycle == 1) {
-      CHECK(r.power.takeAck());
-      r.power.resume();
-    }
+    CHECK(!r.complete(g, a));
     old = a;
     previous = g;
   }
