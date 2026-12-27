@@ -87,8 +87,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.trial(GOOD[:18])[1], dict(calendar='OPEN', drive='OPEN', photos='OPEN'))
 
     def test_nothing_typed_is_kept(self):
-        secret = 'someone@example.invalid'
-        answers = [word for step in GOOD for word in (secret, f'ok {secret}', f'fail {secret}', '123456', step)]
+        typed = 'someone@example.invalid'
+        answers = [word for step in GOOD for word in (typed, f'ok {typed}', f'fail {typed}', '123456', step)]
         record, verdicts, out = self.trial(answers)
         self.assertEqual(set(verdicts.values()), {'PASS'})
         self.assertNotIn('example', json.dumps(record) + out)
