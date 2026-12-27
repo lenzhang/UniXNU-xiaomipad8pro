@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+#include "ChargeLink.h"
+using namespace pianopower;
+static constexpr IOReturn kIOReturnBusy = -2, kIOReturnNotPrivileged = -3;
+static const char *kIOClientPrivilegeAdministrator = "admin";
+static task_t current_task() { return nullptr; }
+using event_t = void *;
+static void thread_wakeup(event_t) {}
+static void note(const char *, ...) {}
+static int gPause;
+static struct { bool write = true; } gArgs;
+struct PianoPower : IOService {
+  bool fPolicyOn = true;
+  PianoMca fMca{};
+  ChargeLink fLink;
+  // FIELDS
+  IOReturn setProperties(OSObject *) override;
+  void applyChargeRequest(uint64_t);
+};
+// METHODS
+
+int main()
+{
+  AppleSMC service;
+  SInt32 score = 0;
+  CHECK("start", service.probe(nullptr, &score) && service.start(nullptr));
+  constexpr auto key = key4('C','H','L','S');
+  for (uint32_t type : {0u, 1u}) {
+    PianoPower power;
+    IOService::power = &power;
+    IOLock lock;
+    power.fConfigLock = &lock;
+    piano_charge_config_default(&power.fLink.cfg);
+    auto &cfg = power.fLink.cfg;
+    cfg.hv = 2;
+    power.shipLimitSet(false, 80, false);
+    AppleSMCClient client, other;
+    CHECK("open", client.initWithTask(&power, nullptr, type, nullptr) && client.start(&service));
+    CHECK("open", other.initWithTask(nullptr, nullptr, type, nullptr) && other.start(&service));
+    for (size_t size : {kSmallBytes, kLargeBytes}) {
+      auto read = [&](uint32_t k) {return call(client, 2, frame(kCmdRead, k, size), size, false);};
+      auto write = [&](unsigned percent, unsigned flags, unsigned n = 2) {
+        auto in = frame(kCmdWrite, key, size, uint8_t(percent));
+        in[kBytesAt + 1] = uint8_t(flags);
+        putU32(in.data() + kDataSizeAt, n);
+        return call(client, 2, in, size, false);
+      };
+      auto info = call(client, 2, frame(kCmdKeyInfo, key, size), size, false);
+      CHECK("info", info.ret == 0 && info.out[kResultAt] == 0 && getU32(info.out.data()+kDataSizeAt) == 2);
+      CHECK("access", call(other, 2, frame(kCmdRead, key, size), size, false).out[kResultAt] == kKeyNotFound);
+      for (uint32_t idx : {0u, 1u, UINT32_MAX}) {
+        auto q = frame(kCmdKeyByIndex, key, size);
+        putU32(q.data() + 0x2c, idx);
+        auto end = call(other, 2, q, size, false);
+        CHECK("enumeration", end.out[kResultAt] == 0xb8 && getU32(end.out.data()) == 0);
+      }
+      const auto revision = power.fConfigRevision;
+      CHECK("invalid", write(54, 2).ret == kIOReturnBadArgument && write(80, 4, 1).ret == kIOReturnBadArgument);
+      CHECK("idle", !power.fConfigPending && read(kKeyBSCL).out[kBytesAt] == 1);
+      CHECK("queue", write(85, 0xa5).ret == 0 && power.fConfigPending && write(90, 1).ret != 0);
+      CHECK("pending", read(key).out[kBytesAt] == 0 && !cfg.limit);
+      power.applyChargeRequest(1000);
+      const auto applied = read(key);
+      CHECK("pair", applied.out[kBytesAt] == 85 && applied.out[kBytesAt+1] == 0xa5);
+      CHECK("policy", cfg.limit && cfg.stop_pct == 85 && cfg.resume_pct == 80 && cfg.hv == 2 && power.fConfigRevision == revision + 1);
+      CHECK("hold", piano_charge_soc_hold(0,85,cfg.stop_pct,cfg.resume_pct) &&
+            piano_charge_soc_hold(1,81,cfg.stop_pct,cfg.resume_pct) && !piano_charge_soc_hold(1,80,cfg.stop_pct,cfg.resume_pct));
+      CHECK("mirror", read(kKeyBSCL).out[kBytesAt] == 2 && read(kKeyBSEI).out[kBytesAt] == 85);
+      CHECK("flags", write(85, 4).ret == 0);
+      power.applyChargeRequest(1100);
+      CHECK("flags", read(key).out[kBytesAt+1] == 4);
+      cfg.admin_stop = 1;
+      power.fInhibitUntil = 3000;
+      CHECK("full", write(100, 1).ret == 0);
+      power.applyChargeRequest(1200);
+      CHECK("full", !cfg.limit && read(key).out[kBytesAt] == 100 && read(kKeyBSCL).out[kBytesAt] == 1);
+      CHECK("inhibit", cfg.admin_stop && power.fInhibitUntil == 3000);
+      power.applyChargeRequest(3000);
+      CHECK("bscl", call(client, 2, frame(kCmdWrite,kKeyBSCL,size,2), size, false).ret == 0);
+      power.applyChargeRequest(3100);
+      CHECK("bscl", cfg.limit && cfg.stop_pct == 80 && cfg.resume_pct == 75 && read(key).out[kBytesAt] == 80);
+      CHECK("off", write(0, 0).ret == 0);
+      power.applyChargeRequest(3200);
+      CHECK("off", !cfg.limit && read(key).out[kBytesAt] == 0);
+    }
+    client.clientClose();
+    other.clientClose();
+  }
+  printf("CHLS worker: 2 client types x 2 sizes, %d failures\n", failures);
+  return failures != 0;
+}
