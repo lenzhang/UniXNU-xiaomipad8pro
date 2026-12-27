@@ -8,9 +8,8 @@
  *   sysctl machdep.piano_cpufreq_state  per-cluster MHz, skin_mC, charger_mw, soc_pct, batt_mC
  *   sysctl machdep.piano_gpu_state      GPU MHz/lvl/cap/why + deci-C temperatures
  *   sysctl machdep.piano_policy         human status text, shown as-is
- *   ioreg  AppleSmartBattery + parent PianoCharge dict: Voltage mV, InstantAmperage mA
- *          (negative = discharging), Temperature centi-C, PianoNetPowerMW mW (+ charging),
- *          InputMW, IBUS, VBUS, ChargePathName
+ *   ioreg  AppleSmartBattery: BatteryData, ChargerData, AdapterDetails, PowerTelemetryData;
+ *          its parent's PianoLastCharge
  */
 import Foundation
 import AppKit
@@ -42,7 +41,7 @@ struct BatteryState {
   var instantMa: Double?        // negative = discharging
   var pct: Double?
   var tempCC: Double?           // centi-C
-  var netMw: Double?            // PianoNetPowerMW, + charging
+  var netMw: Double?            // BatteryPower, + charging
   var inputMw: Double?
   var ibusMa: Double?
   var vbusMv: Double?
@@ -50,12 +49,61 @@ struct BatteryState {
   var charging: Bool?
   var path: String?
   var lastCharge: String?
+  var loadMw: Double?
+  var limitPct: Int?
+  var held = false
+  var minutes: Int?
+  var cycles: Int?
+  var healthPct: Double?
+
+  static func fromPowerSource(_ d: [String: Any]) -> BatteryState {
+    guard d["TelemetryValid"] as? Bool == true,
+          let power = d["PowerTelemetryData"] as? [String: NSNumber] else { return BatteryState() }
+    let data = d["BatteryData"] as? [String: Any]
+    let charger = d["ChargerData"] as? [String: Any]
+    var b = BatteryState()
+    b.voltageMv = (d["Voltage"] as? NSNumber)?.doubleValue
+    b.instantMa = (d["InstantAmperage"] as? NSNumber).map { Double($0.int32Value) }
+    b.tempCC = (d["Temperature"] as? NSNumber)?.doubleValue
+    b.pct = (d["CurrentCapacity"] as? NSNumber)?.doubleValue
+    b.external = d["ExternalConnected"] as? Bool
+    b.charging = d["IsCharging"] as? Bool
+    b.netMw = power["BatteryPower"].map { Double($0.int64Value) }
+    b.loadMw = power["SystemLoad"]?.doubleValue
+    // A weak source still delivers its input after ExternalConnected reports the battery.
+    if d["AppleRawExternalConnected"] as? Bool == true {
+      b.inputMw = power["SystemPowerIn"]?.doubleValue
+      b.ibusMa = power["SystemCurrentIn"]?.doubleValue
+      b.vbusMv = power["SystemVoltageIn"]?.doubleValue
+      b.path = (d["AdapterDetails"] as? [String: Any])?["Description"] as? String
+    }
+    if d["PianoChargeLimitEnabled"] as? Bool == true { b.limitPct = (d["PianoChargeStop"] as? NSNumber)?.intValue }
+    b.held = ((charger?["NotChargingReason"] as? NSNumber)?.intValue ?? 0) & (1 << 24) != 0
+    if let m = (d[b.charging == true ? "AvgTimeToFull" : "AvgTimeToEmpty"] as? NSNumber)?.intValue,
+       m > 0 && m < 65535 { b.minutes = m }
+    b.cycles = (data?["CycleCount"] as? NSNumber)?.intValue
+    if let design = (data?["DesignCapacity"] as? NSNumber)?.doubleValue, design > 0,
+       let nominal = (data?["NominalChargeCapacity"] as? NSNumber)?.doubleValue {
+      b.healthPct = min(100, nominal * 100 / design)
+    }
+    return b
+  }
+
+  var details: String {
+    var items = [String]()
+    if let limitPct { items.append(held ? "保持 / Held at \(limitPct)%" : "上限 / Limit \(limitPct)%") }
+    if let minutes { items.append(charging == true ? "充满 / Full in \(minutes) min" : "剩余 / Left \(minutes) min") }
+    if let cycles { items.append("循环 / Cycles \(cycles)") }
+    if let healthPct { items.append(String(format: "健康 / Health %.0f%%", healthPct)) }
+    return items.joined(separator: " · ")
+  }
   var watts: Double? {          // V x A, negative = discharging
     guard let v = voltageMv, let a = instantMa else { return nil }
     return v * a / 1e6
   }
   var packWatts: Double? { netMw.map { $0 / 1000 } ?? watts }
   var sysWatts: Double? {
+    if let loadMw { return loadMw / 1000 }
     guard let pack = packWatts else { return nil }
     if let input = inputMw { return input / 1000.0 - pack }
     return external == false ? -pack : nil
@@ -78,7 +126,7 @@ struct BatteryState {
     return "\(w) · VBUS \(format(vbusMv, "%.0f mV")) · IBUS \(format(ibusMa, "%.0f mA")) · \(path ?? "-")"
   }
   var batteryDetail: String {
-    let state = packWatts.map { $0 < 0 ? "discharging" : $0 > 0 ? "charging" : "idle" } ?? "-"
+    let state = held ? "held" : packWatts.map { $0 < 0 ? "discharging" : $0 > 0 ? "charging" : "idle" } ?? "-"
     let v = format(voltageMv.map { $0 / 1000 }, "%.3f V")
     return "\(signedPack) · \(v) · \(format(instantMa, "%+.0f mA")) · \(state) · \(format(pct, "%.0f%%"))"
   }
@@ -288,29 +336,12 @@ enum MonitorRead {
     let batt = IOIteratorNext(it)
     if batt == 0 { return b }
     defer { IOObjectRelease(batt) }
-    if let d = dict(batt) {
-      b.voltageMv = d["Voltage"] as? Double ?? (d["Voltage"] as? Int).map(Double.init)
-      let inst = (d["InstantAmperage"] ?? d["Amperage"]) as? NSNumber
-      b.instantMa = inst.map { Double($0.int64Value) }
-      b.tempCC = d["Temperature"] as? Double ?? (d["Temperature"] as? Int).map(Double.init)
-      b.netMw = (d["PianoNetPowerMW"] as? NSNumber).map { Double($0.int64Value) }
-      b.pct = d["CurrentCapacity"] as? Double ?? (d["CurrentCapacity"] as? Int).map(Double.init)
-      b.external = d["ExternalConnected"] as? Bool
-      b.charging = d["IsCharging"] as? Bool
-      b.path = d["PianoChargePathName"] as? String
-    }
+    guard let d = dict(batt) else { return b }
+    b = BatteryState.fromPowerSource(d)
     var parent: io_registry_entry_t = 0
     guard IORegistryEntryGetParentEntry(batt, kIOServicePlane, &parent) == kIOReturnSuccess else { return b }
     defer { IOObjectRelease(parent) }
-    if let pd = dict(parent) {
-      if let last = pd["PianoLastCharge"] as? [String: Any] { b.lastCharge = MonitorParse.lastCharge(last) }
-      if let charge = pd["PianoCharge"] as? [String: Any] {
-        b.inputMw = charge["InputMW"] as? Double ?? (charge["InputMW"] as? Int).map(Double.init)
-        b.ibusMa = charge["IBUS"] as? Double ?? (charge["IBUS"] as? Int).map(Double.init)
-        b.vbusMv = charge["VBUS"] as? Double ?? (charge["VBUS"] as? Int).map(Double.init)
-        if b.path == nil { b.path = charge["ChargePathName"] as? String }
-      }
-    }
+    if let last = dict(parent)?["PianoLastCharge"] as? [String: Any] { b.lastCharge = MonitorParse.lastCharge(last) }
     return b
   }
 
@@ -731,6 +762,16 @@ enum MonitorSelfTest {
     expect(last.contains("3300–11000 mV · 3000 mA") && last.contains("8800 mV · 2000 mA"), "history grant and ACK")
     expect(last.contains("0001912c c0dc213c"), "history PDO order")
     expect(MonitorParse.lastCharge(["PeakMW": 2500]).contains("2.50 W · net –"), "history without gauges")
+    let held = BatteryState.fromPowerSource([
+      "TelemetryValid": true, "ExternalConnected": false, "AppleRawExternalConnected": true, "IsCharging": false, "AvgTimeToFull": 65535,
+      "PianoChargeLimitEnabled": true, "PianoChargeStop": 85, "ChargerData": ["NotChargingReason": 1 << 24],
+      "PowerTelemetryData": ["SystemPowerIn": 0, "SystemLoad": 4000, "BatteryPower": -4000],
+      "AdapterDetails": ["Description": "PD PPS", "Watts": 45],
+      "BatteryData": ["CycleCount": 0, "DesignCapacity": 9200, "NominalChargeCapacity": 8740]])
+    expect(held.inputMw == 0 && held.sysWatts == 4 && held.netMw == -4000, "measured zero input and signed pack")
+    expect(held.path == "PD PPS" && held.held && held.limitPct == 85 && held.minutes == nil, "charge hold")
+    expect(held.cycles == 0 && held.healthPct == 95, "bank health")
+    expect(BatteryState.fromPowerSource(["TelemetryValid": false]).sysWatts == nil, "invalid sample")
 
     if let txt = read("cpufreq-sample1.txt") {
       let c = MonitorParse.cpufreqState(txt)

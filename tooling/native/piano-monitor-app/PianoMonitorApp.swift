@@ -162,6 +162,7 @@ struct PopoverView: View {
             Text(b.inputDetail)
             Text("电池 / Battery").font(.caption).bold()
             Text(b.batteryDetail)
+            if !b.details.isEmpty { Text(b.details) }
             if let last = b.lastCharge {
               Text("上次充电 / Last charge").font(.caption).bold()
               Text(last)
