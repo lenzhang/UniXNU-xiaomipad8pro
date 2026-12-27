@@ -3,16 +3,24 @@
 """Offline, tiny Git histories. Only the local fixture compiler is invoked."""
 import json
 from pathlib import Path
+import os
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import host_inventory as inventory
 import release_graph as graph
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 
 class GraphTests(unittest.TestCase):
     def setUp(self):
+        # graph.plan and release_pair also invoke Git in this fixture.
+        environment = patch.dict(os.environ, GIT_ENV, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
@@ -40,7 +48,7 @@ class GraphTests(unittest.TestCase):
         file.write_text(data)
 
     def git(self, *args):
-        return subprocess.check_output(['git', *args], cwd=self.root, text=True).strip()
+        return subprocess.check_output(['git', *args], env=GIT_ENV, cwd=self.root, text=True).strip()
 
     def commit(self):
         self.git('add', '.')

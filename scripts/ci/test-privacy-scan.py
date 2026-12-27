@@ -14,6 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # The class lists below are the public ones: keep a maintainer's local private inventory out of them.
 os.environ['PIANO_PRIVACY_INVENTORY'] = '/nonexistent'
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 spec = importlib.util.spec_from_file_location('privacy_scan', HERE / 'privacy-scan.py')
 ps = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ps)
@@ -135,7 +136,7 @@ class GitDiff(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
             ['git', '-C', str(self.root), '-c', 'user.name=Fixture',
-             '-c', 'user.email=fixture@example.test', *args], text=True,
+             '-c', 'user.email=fixture@example.test', *args], env=GIT_ENV, text=True,
         )
 
     def commit(self, message='Update fixture'):
@@ -145,7 +146,7 @@ class GitDiff(unittest.TestCase):
     def scan(self, base):
         return subprocess.run(
             [sys.executable, str(self.script), f'--diff={base}'],
-            cwd=self.root, capture_output=True, text=True, timeout=10,
+            cwd=self.root, env=GIT_ENV, capture_output=True, text=True, timeout=10,
         )
 
     def test_scans_committed_lines_in_quoted_paths_and_diff_disabled_files(self):
@@ -200,7 +201,7 @@ class GitDiff(unittest.TestCase):
         self.git('add', '-A')
         path.write_text('clean working copy\n')
         (self.root / 'fixture.o').unlink()
-        result = subprocess.run([sys.executable, str(self.script), '--staged'], cwd=self.root,
+        result = subprocess.run([sys.executable, str(self.script), '--staged'], cwd=self.root, env=GIT_ENV,
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn('capture.txt:1: LAN address', result.stdout)
@@ -228,7 +229,7 @@ class GitDiff(unittest.TestCase):
         output.unlink()
         (self.root / 'unstaged.txt').write_text(J(['192.', '168.1.20']) + '\n')
         result = subprocess.run([sys.executable, str(self.script), '--staged'],
-                                cwd=self.root, capture_output=True, text=True, timeout=10)
+                                cwd=self.root, env=GIT_ENV, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f'{path.name}:2: LAN address', result.stdout)
         self.assertIn('staged.DMG: file type not allowed', result.stdout)

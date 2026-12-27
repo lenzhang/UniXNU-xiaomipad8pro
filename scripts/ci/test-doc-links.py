@@ -13,6 +13,8 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER_INDEX = 'docs/drivers/README.md'
 # Vendored upstream README whose relative links point into its original repository.
@@ -41,7 +43,7 @@ def repository_files(root):
     # The full index supplies non-Markdown targets and their parent directories.
     try:
         result = subprocess.run(
-            ['git', 'ls-files', '-z'], cwd=root, capture_output=True, check=True,
+            ['git', 'ls-files', '-z'], env=GIT_ENV, cwd=root, capture_output=True, check=True,
         )
         return set(os.fsdecode(result.stdout).split('\0')) - {''}
     except (OSError, subprocess.CalledProcessError):

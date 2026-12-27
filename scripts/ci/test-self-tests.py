@@ -17,6 +17,8 @@ from pathlib import Path
 from unittest.mock import patch
 from xml.etree import ElementTree
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+
 spec = importlib.util.spec_from_file_location('self_tests', Path(__file__).with_name('self-tests.py'))
 self_tests = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(self_tests)
@@ -174,8 +176,8 @@ class SuiteTests(unittest.TestCase):
             tracked = root / path
             tracked.parent.mkdir(parents=True)
             tracked.touch()
-            subprocess.run(['git', 'init', '-q', tmp], check=True)
-            subprocess.run(['git', '-C', tmp, 'add', '--', path], check=True)
+            subprocess.run(['git', 'init', '-q', tmp], env=GIT_ENV, check=True)
+            subprocess.run(['git', '-C', tmp, 'add', '--', path], env=GIT_ENV, check=True)
             with patch.object(self_tests, 'ROOT', root):
                 self.assertEqual(self_tests.collect(None, {}), ([('py', path, None)], []))
 
@@ -282,11 +284,11 @@ class SuiteTests(unittest.TestCase):
                 first.write_text('sleep 30 &\nprintf "%s\\n" "$!" > active\nwait\n')
                 second = runner.with_name('test-b.sh')
                 second.write_text('touch pending-ran\n')
-                subprocess.run(['git', 'init', '-q', tmp], check=True)
-                subprocess.run(['git', '-C', tmp, 'add', 'scripts'], check=True)
+                subprocess.run(['git', 'init', '-q', tmp], env=GIT_ENV, check=True)
+                subprocess.run(['git', '-C', tmp, 'add', 'scripts'], env=GIT_ENV, check=True)
                 active = root / 'active'
                 with subprocess.Popen([sys.executable, str(runner), '--jobs', '1'], stderr=subprocess.PIPE,
-                                      env=dict(os.environ, SELFTEST_TIMEOUT='10')) as process:
+                                      env=dict(GIT_ENV, SELFTEST_TIMEOUT='10')) as process:
                     deadline = time.monotonic() + 8
                     while not (active.exists() and active.stat().st_size) and time.monotonic() < deadline:
                         time.sleep(0.02)

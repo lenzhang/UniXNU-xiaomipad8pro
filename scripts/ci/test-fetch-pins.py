@@ -10,12 +10,13 @@ import sys
 import tempfile
 import unittest
 
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
 FETCH = Path(__file__).resolve().parents[1] / 'fetch-pins.py'
 
 
 def git(path, *args):
-    return subprocess.check_output(['git', '-C', str(path), *args], text=True).strip()
+    return subprocess.check_output(['git', '-C', str(path), *args], env=GIT_ENV, text=True).strip()
 
 
 class FetchPins(unittest.TestCase):
@@ -41,7 +42,7 @@ class FetchPins(unittest.TestCase):
     def fetch(self, *args):
         return subprocess.run(
             [sys.executable, str(FETCH), '--lock', str(self.lock), *args],
-            env=dict(os.environ, UNIXNU_RESEARCH=str(self.research)),
+            env=dict(GIT_ENV, UNIXNU_RESEARCH=str(self.research)),
             capture_output=True, text=True, timeout=10,
         )
 
