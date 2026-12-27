@@ -62,61 +62,35 @@ struct CeilingSlots {
   }
 };
 
-// The GPU's power policy (owner 2026-11-29 12:00; PianoThermal reports the state through "piano-gpu-power-state"):
-//   kPowerFloor     external power with performance released (PianoThermal's battery-balance verdict, Perf.h acReleased: the
-//                   battery not draining, a source of 5 W or more; the CPU floor's own ac-strong) in any Energy Mode but Low
-//                   Power, or battery with High Power: a floor
-//                   (piano-gpu-ac-floor, machdep.piano_gpu_ac_floor, default 607 MHz) during a submission stream until idle;
-//   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 342 MHz)
-//                   in ceiling slot kCeilingLowPower;
-//   kPowerGovernor  everything else (Automatic on battery, or on a weak source): the governor alone, as before.
-// The thermal ceiling, the skin table and the other slots win in every state: the floor is applied under the ceilings.
-// The levels come from one model of the compositor's fence wait: a light desktop's frame took 7.4 ms from WindowServer's heartbeat
-// to the flush at 222 MHz (installed line, fence wait 7-9 ms); with about 1 ms that does not scale with frequency and 0.5 ms of the
-// display worker's 1 ms fence poll: wait = 1.5 + 6.4 x 222 / MHz ms (powerFenceUs).
-//   120 Hz: the floor is the lowest table level at 4 ms or less: 525 MHz 4.2 ms, 607 MHz 3.8 ms -> 607.
+// The GPU's power policy (PianoThermal reports the state through "piano-gpu-power-state"). The chosen Energy Mode bounds the clock,
+// the GPU's work drives it inside that bound:
+//   kPowerLowCap    Energy Mode Low Power on any source: a ceiling (piano-gpu-lpm-cap, machdep.piano_gpu_lpm_cap, default 342 MHz, the
+//                   same tablet's Ubuntu power-saver maximum and an OPP of every speed bin) in ceiling slot kCeilingLowPower;
+//   every other     the governor alone, up to the other ceilings. kPowerFloor is PianoThermal's word for performance released (external
+//   state           power, or High Power on battery); neither the supply nor the state of charge moves the GPU's clock.
+// Until 2026-12-27 kPowerFloor held 607 MHz through every submission stream, a second 607 MHz input floor did so in all states, and a
+// battery under 30 % got the Low Power ceiling in every mode. On pad1 607 MHz alone was 54..61 % of the time at 2.8..3.9 % busy
+// (2026-12-22). What a late frame needs comes from its own signals: the fence deadline (A830Dcvs::checkDeadlineBoost), the display's
+// late-fence request (GopLateBoost.h) and the display floor of a window with work in it (A830Dcvs::decide).
+// The ceiling's level comes from one model of the compositor's fence wait: a light desktop's frame took 7.4 ms from WindowServer's
+// heartbeat to the flush at 222 MHz (installed line, fence wait 7-9 ms); with about 1 ms that does not scale with frequency and 0.5 ms
+// of the display worker's 1 ms fence poll: wait = 1.5 + 6.4 x 222 / MHz ms (powerFenceUs).
 //   60 Hz:  one swap is outstanding and the latch comes up to one panel period (8.33 ms) after the flush, so two heartbeats
 //           (16.67 ms) hold in every phase only with a wait of 8.33 ms or less: 160 MHz 10.4 ms (no), 222 MHz 7.9 ms (0.4 ms of
 //           margin, measured as a rigid 60 /s only with the lightest desktop), 342 MHz 5.7 ms -> 342, the lowest level with margin.
-constexpr uint32_t kAcFloorDefaultMhz = 607, kAcFloorMinMhz = 222, kAcFloorMaxMhz = 1100;
+constexpr uint32_t kAcFloorDefaultMhz = 607, kAcFloorMinMhz = 222, kAcFloorMaxMhz = 1100;   // PianoGpuKnobs.h's ac_floor row only
 constexpr uint32_t kLowCapDefaultMhz = 342, kLowCapMinMhz = 160, kLowCapMaxMhz = 1100;
 enum : uint32_t { kPowerGovernor = 0, kPowerFloor = 1, kPowerLowCap = 2 };
 constexpr bool powerStateValid(uintptr_t state) { return state <= kPowerLowCap; }
-constexpr bool acFloorValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kAcFloorMinMhz && mhz <= kAcFloorMaxMhz); }
 constexpr bool lowCapValid(uintptr_t mhz) { return mhz == 0 || (mhz >= kLowCapMinMhz && mhz <= kLowCapMaxMhz); }
-constexpr uint32_t powerFloorMhz(uint32_t state, uint32_t floorMhz)
-{
-  return state == kPowerFloor && acFloorValid(floorMhz) ? floorMhz : 0;
-}
+// The state in force for a reported one: the Low Power ceiling or the governor alone.
+constexpr uint32_t powerStateEffective(uint32_t reported) { return reported == kPowerLowCap ? kPowerLowCap : kPowerGovernor; }
 constexpr uint32_t powerCapMhz(uint32_t state, uint32_t capMhz)
 {
   return state == kPowerLowCap && lowCapValid(capMhz) ? capMhz : 0;
 }
-// battery-strict (owner 2026-11-29 12:4x; machdep.piano_gpu_battery_strict_pct, default 30, 0 off): on battery under that state
-// of charge the Low Power ceiling whatever the Energy Mode, and no floor; entered under the threshold, left at threshold + 3 or
-// on external power. At or above it the battery follows the Energy Mode. A charge that cannot be read does not enter or keep it.
-constexpr uint32_t kBatteryStrictDefaultPct = 30, kBatteryStrictLeavePct = 3;
-constexpr bool batteryStrictValid(uintptr_t pct) { return pct <= 100; }
-struct BatteryStrict {
-  bool on = false;
-  // soc < 0: no reading. Returns the latched state.
-  bool update(bool onBattery, int soc, uint32_t pct)
-  {
-    if (!onBattery || !pct || !batteryStrictValid(pct) || soc < 0 || soc > 100) on = false;
-    else if (uint32_t(soc) < pct) on = true;
-    else if (uint32_t(soc) >= pct + kBatteryStrictLeavePct) on = false;
-    return on;
-  }
-};
-// Temperature removes the floor. Only the actual Low Power state or low SOC selects the Low Power cap.
-enum : uint32_t { kBatteryNormal = 0, kBatteryWarm = 1, kBatteryHot = 2, kBatteryCritical = 3 };
-constexpr uint32_t powerStateEffective(uint32_t reported, bool batteryStrict, uint32_t batteryHeat = kBatteryNormal)
-{
-  if (batteryStrict) return kPowerLowCap;
-  return reported == kPowerFloor && batteryHeat >= kBatteryWarm ? uint32_t(kPowerGovernor) : reported;
-}
 constexpr uint32_t powerFenceUs(uint32_t mhz) { return mhz ? 1500 + 6400u * 222u / mhz : 0; }
-constexpr uint32_t kFence120Us = 4000, kFence60Us = 8333, kFence60MarginUs = 1000;
+constexpr uint32_t kFence60Us = 8333, kFence60MarginUs = 1000;
 
 // DCVS converts a boost's MHz to kHz in a uint32_t.
 inline bool boostArgumentsFit(uintptr_t mhzOrLevel, uintptr_t holdMs, uintptr_t capMhz)
