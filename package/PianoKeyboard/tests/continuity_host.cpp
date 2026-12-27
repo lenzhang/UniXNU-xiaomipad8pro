@@ -123,12 +123,16 @@ struct HostBus {
   std::deque<WireFrame> frames;
   std::vector<std::pair<int,int>> commands;
   bool nack = false;
+  bool *sleepAfterHeader = nullptr;
   uint8_t cmd = 0, state = kStateIdle;
   unsigned failedByte = 0, blocks = 0;
   I2c write(uint8_t, const uint8_t *data, unsigned size) {
     if (data[0] == kRegBoot) {
       cmd = data[1];
-      if (cmd == kRomHeader) state = kStateHeader;
+      if (cmd == kRomHeader) {
+        state = kStateHeader;
+        if (sleepAfterHeader && starts == 2) *sleepAfterHeader = true;
+      }
       if (cmd == kRomVerify) state = kStateVerified;
       if (cmd == kRomData) {
         CHECK(size == kDataWire && state == kStateHeader);
@@ -170,7 +174,7 @@ void PianoKeyboard::pollHall2(uint64_t) {}
 void PianoKeyboard::armHallEdge() {}
 void PianoKeyboard::armHallEdge2() {}
 void PianoKeyboard::armIrq() {}
-void PianoKeyboard::waitForResume() {}
+void PianoKeyboard::waitForResume() { fSleepWanted = false; ++fSleeps; }
 void PianoKeyboard::lidNotify(bool) {}
 void PianoKeyboard::authAnswer(const Report &) {}
 void PianoKeyboard::published(const char *) {}
@@ -243,6 +247,12 @@ int main() {
     try { d.run(); } catch (EndOfInput &) {}
     return starts == 3 && samples == 6 && serving == 1 && resets == 2 && d.fBus.blocks == 3;
   });
+  runCase("sleep interrupts a recovery transfer before data", [](auto &d) {
+    failuresLeft = 1;
+    d.fBus.sleepAfterHeader = &d.fSleepWanted;
+    try { d.run(); } catch (EndOfInput &) {}
+    return starts == 3 && serving == 1 && d.fSleeps == 1 && d.fBus.blocks == 2;
+  });
   runCase("failed HID sibling restarts at a2 with one keyboard", [](auto &d) {
     failChild = int(Kind::touchpad);
     try { d.run(); } catch (EndOfInput &) {}
@@ -277,6 +287,16 @@ int main() {
     input(d,{kKeysUp,media(0)});
     return h.reports.size() == 4 && h.reports[2] == Data({5,0,0,0,0,0,0,0,0}) &&
            h.reports[3] == Data({6,0,0}) && h.tickles == 2 && d.fMtSent == 0;
+  });
+  runCase("missed key-up is still owed when only consumer input resumes", [&](auto &d) {
+    attach(d);
+    input(d,{held});
+    d.fHid[0]->refuse = true;
+    d.acceptHall(0,now,"");
+    d.acceptHall(1,now,"");
+    input(d,{media(0xe9)});
+    auto &r = d.fHid[0]->reports;
+    return r.size()==4 && r[2]==Data({5,0,0,0,0,0,0,0,0}) && r[3]==Data({6,0xe9,0});
   });
   runCase("unplug with modifiers, media and drag then mouse-only reattach", [&](auto &d) {
     attach(d);

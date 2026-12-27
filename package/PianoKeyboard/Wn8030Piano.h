@@ -366,14 +366,14 @@ class Keys {
  public:
   bool fnRow = false;
   // Returns true on rollover, when the input key slots cannot be used to detect new presses.
-  bool filter(const uint8_t *in, uint8_t out[kKeyboardBytes])
+  bool filter(const uint8_t *in, uint8_t out[kKeyboardBytes] = nullptr)
   {
     bool rollover = false;
     for (unsigned i = 3; i < kKeyboardBytes; ++i) rollover |= in[i] >= 1 && in[i] <= 3;
     if (rollover) ++rollovers_;
     state_.keyboard(in + 1, rollover, fnRow);
     state_.reports(keys_, media_);
-    for (unsigned i = 0; i < kKeyboardBytes; ++i) out[i] = keys_[i];
+    if (out) for (unsigned i = 0; i < kKeyboardBytes; ++i) out[i] = keys_[i];
     return rollover;
   }
   bool consumer(uint16_t usage)
@@ -420,12 +420,14 @@ class Keys {
     }
     return false;
   }
-  void reset()
+  // Forget physical state immediately. A refused release leaves the last
+  // delivered collection dirty until the next real report reconciles it.
+  void reset(bool keysUp = true, bool mediaUp = true)
   {
     state_ = {};
     state_.reports(keys_, media_);
-    for (unsigned i = 0; i < kKeyboardBytes; ++i) lastKeys_[i] = keys_[i];
-    for (unsigned i = 0; i < kConsumerBytes; ++i) lastMedia_[i] = media_[i];
+    if (keysUp) for (unsigned i = 0; i < kKeyboardBytes; ++i) lastKeys_[i] = keys_[i];
+    if (mediaUp) for (unsigned i = 0; i < kConsumerBytes; ++i) lastMedia_[i] = media_[i];
   }
   const uint8_t *sent() const { return keys_ + 3; }
   uint32_t rollovers() const { return rollovers_; }
