@@ -12,12 +12,13 @@ import tempfile
 from test_gop_vblank_dispatch import ROOT, methods
 
 CORE = ROOT / 'package/PianoA830/adreno830'
+GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 PARTS = ('A830Dcvs.cpp', 'A830PowerState.cpp', 'A830Recovery.cpp', 'A830Fence.cpp')
 
 
 def source(path, revision):
     if revision:
-        return subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT, text=True)
+        return subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT, env=GIT_ENV, text=True)
     return (ROOT / path).read_text()
 
 
