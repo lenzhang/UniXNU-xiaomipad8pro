@@ -50,6 +50,17 @@ class Live(unittest.TestCase):
                            (0x9d200000,0x9eb00000), (0xa7600000,0xa7602000)]:
             self.assertFalse(any(a < right and a+n > left for a,n in ranges(p, 'outside')))
 
+    def test_efi_holds_win_over_broader_grants(self):
+        self.efi += [(0x900000000, 4096, 0), (0xbe000000, 4096, 4, 1 << 63),
+                     (0xbe001000, 4096, 7), (0x900000000, 8192, 7)]
+        p = self.plan(self.grants)
+        self.assertEqual(p.level, 0)
+        self.assertIn((0x900000000, 4096), ranges(p, 'excluded'))
+        self.assertTrue(self.mp.finalize(p, self.efi[::-1], []))
+        low = ranges(p, 'outside')
+        self.assertFalse(any(a <= 0xbe000000 < a+n for a,n in low))
+        self.assertIn(0xbe001000, [a for a,n in low])
+
     def test_no_reserved_pram(self):
         p = self.plan(self.grants, memreserve=[(0xbffe00000, 0x1000)])
         self.assertEqual(p.level, 0)

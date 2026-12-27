@@ -188,11 +188,12 @@ static inline int mp_efi_reclaimable(const MEMORY_PLAN_EFI_RANGE *d) {
   return !(d->attribute & MEMORY_PLAN_EFI_RUNTIME) &&
          (d->type == 1u || d->type == 2u || d->type == 3u || d->type == 4u || d->type == 7u);
 }
-static inline int mp_map_valid(const MEMORY_PLAN_EFI_RANGE *map, unsigned int count) {
+static inline int mp_map_valid(const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, int disjoint) {
   if (!map || !count || count > MEMORY_PLAN_MAX_EFI) { return 0; }
   for (unsigned int i = 0; i < count; ++i) {
     if (!map[i].size || (map[i].base & (MEMORY_PLAN_PAGE - 1)) || (map[i].size & (MEMORY_PLAN_PAGE - 1)) ||
         map[i].base > ~0ULL - map[i].size) { return 0; }
+    if (!disjoint) continue;
     for (unsigned int j = i + 1; j < count; ++j) {
       MEMORY_PLAN_RANGE a = {map[i].base, map[i].size}, b = {map[j].base, map[j].size};
       if (mp_overlap(a, b)) { return 0; }
@@ -201,17 +202,47 @@ static inline int mp_map_valid(const MEMORY_PLAN_EFI_RANGE *map, unsigned int co
   return 1;
 }
 
-// Prove [base,end) is covered by descriptors accepted by predicate, without assuming descriptor order.
+// MemoryHandoff.inc finalize_outside. Reconcile each interval at every
+// descriptor boundary. A conflicting owner wins regardless of EFI map order.
+// The optional held diagnostic needs unambiguous descriptor types separately.
+static inline int mp_efi_runs(const MEMORY_PLAN_RANGE *grant, unsigned int grant_count,
+                              const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, int allocating,
+                              MEMORY_PLAN_RANGE *out, unsigned int *n, unsigned int cap) {
+  *n = 0;
+  for (unsigned int i = 0; i < grant_count; ++i) {
+    MEMORY_PLAN_U64 cursor = grant[i].base, limit = cursor + grant[i].size;
+    while (cursor < limit) {
+      MEMORY_PLAN_U64 next = limit;
+      int present = 0, held = 0;
+      for (unsigned int j = 0; j < count; ++j) {
+        const MEMORY_PLAN_EFI_RANGE *d = &map[j];
+        MEMORY_PLAN_U64 end = d->base + d->size;
+        if (d->base > cursor) { next = mp_min(next, d->base); continue; }
+        if (cursor >= end) continue;
+        present = 1;
+        held |= !mp_efi_reclaimable(d) || (allocating && d->type != 7u);
+        next = mp_min(next, end);
+      }
+      if (present && !held) {
+        if (*n && out[*n - 1].base + out[*n - 1].size == cursor) {
+          out[*n - 1].size += next - cursor;
+        } else if (!mp_add(out, n, cap, cursor, next - cursor)) { return 0; }
+      }
+      cursor = next;
+    }
+  }
+  return 1;
+}
+
 static inline int mp_covered_by(MEMORY_PLAN_U64 base, MEMORY_PLAN_U64 size,
-                                const MEMORY_PLAN_EFI_RANGE *map, unsigned int count, int conventional_only) {
+                                const MEMORY_PLAN_EFI_RANGE *map, unsigned int count) {
   MEMORY_PLAN_U64 cursor = base, end = base + size;
   while (cursor < end) {
     MEMORY_PLAN_U64 next = cursor;
     for (unsigned int i = 0; i < count; ++i) {
       MEMORY_PLAN_U64 de = map[i].base + map[i].size;
-      int accepted = conventional_only ? (map[i].type == 7u && !(map[i].attribute & MEMORY_PLAN_EFI_RUNTIME))
-                                       : mp_efi_ram(map[i].type);
-      if (accepted && map[i].base <= cursor && de > cursor) { next = mp_max(next, de); }
+      if (map[i].base < end && de > cursor && !mp_efi_ram(map[i].type)) return 0;
+      if (map[i].base <= cursor && de > cursor) { next = mp_max(next, de); }
     }
     if (next == cursor) { return 0; }
     cursor = next;
@@ -247,8 +278,8 @@ static inline MEMORY_PLAN_RANGE mp_run(struct em_range r) {
 // ABL's layout is available. At boot intersect it with the actual EFI free list.
 static inline void MemoryPlanPlace(MEMORY_PLAN *plan, const struct em_memory_layout *layout,
                                    const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count, MEMORY_PLAN_U64 used) {
-  MEMORY_PLAN_RANGE high[EM_MAX_MAIN], available[MEMORY_PLAN_MAX_EFI];
-  unsigned int high_count = layout->main_count, available_count = 0;
+  MEMORY_PLAN_RANGE high[EM_MAX_MAIN];
+  unsigned int high_count = layout->main_count;
   unsigned int reason = MEMORY_PLAN_REASON_NONE;
   mp_zero(plan, sizeof(*plan));
   plan->fdt_bytes = layout->fdt_total_size;
@@ -265,12 +296,7 @@ static inline void MemoryPlanPlace(MEMORY_PLAN *plan, const struct em_memory_lay
   if (map) {
     MEMORY_PLAN_RANGE alloc[EM_MAX_MAIN];
     unsigned int n;
-    for (unsigned int i = 0; i < map_count; ++i) {
-      if (map[i].type == 7u && !(map[i].attribute & MEMORY_PLAN_EFI_RUNTIME))
-        available[available_count++] = (MEMORY_PLAN_RANGE){map[i].base, map[i].size};
-    }
-    if (!mp_normalize(available, &available_count) ||
-        !mp_intersect(alloc, &n, EM_MAX_MAIN, high, high_count, available, available_count)) {
+    if (!mp_efi_runs(high, high_count, map, map_count, 1, alloc, &n, EM_MAX_MAIN)) {
       reason = MEMORY_PLAN_REASON_CAPACITY; goto refuse;
     }
     mp_copy(high, alloc, n * sizeof(*high));
@@ -347,11 +373,11 @@ static inline void MemoryPlanBuild(MEMORY_PLAN *plan, const unsigned char *fdt, 
   mp_zero(plan, sizeof(*plan));
   plan->level = MEMORY_PLAN_LEVEL_REFUSE;
   if (!fdt || !fdt_bytes) { plan->reason = MEMORY_PLAN_REASON_NO_FDT; return; }
-  if (!mp_map_valid(map, map_count)) { plan->reason = MEMORY_PLAN_REASON_MAP; return; }
+  if (!mp_map_valid(map, map_count, 0)) { plan->reason = MEMORY_PLAN_REASON_MAP; return; }
   if (!em_parse_fdt(fdt, fdt_bytes, fdt_address, &layout)) { plan->reason = MEMORY_PLAN_REASON_BAD_FDT; return; }
   for (unsigned int i = 0; i < layout.bank_count; ++i) plan->banks[i] = mp_run(layout.banks[i]);
   if (!mp_inside_banks(fdt_address, layout.fdt_total_size, plan->banks, layout.bank_count) ||
-      !mp_covered_by(fdt_address, layout.fdt_total_size, map, map_count, 0)) {
+      !mp_covered_by(fdt_address, layout.fdt_total_size, map, map_count)) {
     mp_zero(plan->banks, sizeof(plan->banks));
     plan->reason = MEMORY_PLAN_REASON_FDT_OUTSIDE;
     return;
@@ -364,21 +390,12 @@ static inline void MemoryPlanBuild(MEMORY_PLAN *plan, const unsigned char *fdt, 
 static inline int MemoryPlanFinalize(MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_RANGE *map, unsigned int map_count,
                                      const MEMORY_PLAN_RANGE *dma, int dma_count) {
   plan->outside_count = plan->kept_count = 0; plan->outside_bytes = 0;
-  if (plan->level != MEMORY_PLAN_LEVEL_L0 || !mp_map_valid(map, map_count) || dma_count > (int)MEMORY_PLAN_MAX_KEPT) { return 0; }
+  if (plan->level != MEMORY_PLAN_LEVEL_L0 || !mp_map_valid(map, map_count, 0) || dma_count > (int)MEMORY_PLAN_MAX_KEPT) { return 0; }
   if (dma_count < 0) { dma_count = -1; }
   MEMORY_PLAN_RANGE eligible[MEMORY_PLAN_MAX_EFI], holes[MEMORY_PLAN_MAX_KEPT + 1];
   unsigned int eligible_count = 0, hole_count = 0;
-  for (unsigned int i = 0; i < plan->low_count; ++i) {
-    for (unsigned int j = 0; j < map_count; ++j) {
-      MEMORY_PLAN_U64 b = mp_max(plan->low[i].base, map[j].base);
-      MEMORY_PLAN_U64 e = mp_min(plan->low[i].base + plan->low[i].size, map[j].base + map[j].size);
-      if (b >= e) { continue; }
-      if (mp_efi_reclaimable(&map[j])) {
-        if (!mp_add(eligible, &eligible_count, MEMORY_PLAN_MAX_EFI, b, e - b)) { goto fail; }
-      }
-    }
-  }
-  if (!mp_normalize(eligible, &eligible_count)) { goto fail; }
+  if (!mp_efi_runs(plan->low, plan->low_count, map, map_count, 0,
+                   eligible, &eligible_count, MEMORY_PLAN_MAX_EFI)) { goto fail; }
   if (dma_count < 0) {
     // 0005's fail-closed heap rule: without readable controller state no DXE-heap page is published.
     if (!mp_add(holes, &hole_count, MEMORY_PLAN_MAX_KEPT + 1, 0xbd930000ULL, 0x1a6d0000ULL)) { goto fail; }
@@ -604,7 +621,7 @@ static inline int MemoryPlanHeld(const MEMORY_PLAN *plan, const MEMORY_PLAN_EFI_
   if (!count || !total) { return 0; }
   *count = *total = 0;
   if (plan->level != MEMORY_PLAN_LEVEL_L0 || !out || !cap || plan->bank_count > MEMORY_PLAN_MAX_BANKS ||
-      plan->outside_count > MEMORY_PLAN_MAX_OUTSIDE || !mp_map_valid(map, map_count)) { return 0; }
+      plan->outside_count > MEMORY_PLAN_MAX_OUTSIDE || !mp_map_valid(map, map_count, 1)) { return 0; }
   for (unsigned int i = 0; i < plan->outside_count; ++i) {
     if (!plan->outside[i].size || plan->outside[i].base > ~0ULL - plan->outside[i].size ||
         (i && plan->outside[i - 1].base + plan->outside[i - 1].size > plan->outside[i].base)) { return 0; }
