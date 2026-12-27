@@ -1623,7 +1623,7 @@ static void build(B *b, const void *ctx)
     free(b->u); b->u = NULL;                    // the graph owns the units now
     b->n_u = 0;
     g->v = v;
-    for (int i = g->n_in + g->n_const; i < at; i++) for (int j = 0; j < v[i].n_in; j++) { v[i].in[j] = final[v[i].in[j]]; v[v[i].in[j]].last_use = i; }
+    for (int i = g->n_in + g->n_const; i < at; i++) for (int j = 0; j < v[i].n_in; j++) { v[i].in[j] = final[v[i].in[j]]; v[v[i].in[j]].last_use = i; v[v[i].in[j]].readers++; }
     for (int i = 0; i < g->n_out; i++) { g->out_value[i] = final[g->out_value[i]]; v[g->out_value[i]].is_output = 1; }
 }
 
