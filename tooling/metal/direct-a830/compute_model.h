@@ -121,14 +121,17 @@ model_read(const uint8_t *p, unsigned bits)
    return v;
 }
 
-/* The texel a nearest sample reads on one axis, or -1 outside a clamp-to-zero
- * axis. `u` is the coordinate the shader hands to the sampler. */
+/* The texel a nearest sample reads on one axis, or -1 outside an axis that reads
+ * zero there: clamp to zero (4), or to a transparent black border (5), how a
+ * constexpr sampler states the same. `u` is the coordinate the shader hands to
+ * the sampler, `shift` where its word has the axis. */
 static int
-model_nearest(float u, unsigned size, int offset, unsigned address)
+model_nearest(float u, unsigned size, int offset, uint32_t sampler, unsigned shift)
 {
+   const unsigned address = (sampler >> shift) & 7, border = (sampler >> 14) & 3;
    const double texel = floorf(u * (float)size) + offset;
-   MODEL_CHECK(address == 0 || address == 4);
-   if (address == 4 && !(texel >= 0 && texel < size))
+   MODEL_CHECK(address == 0 || address == 4 || (address == 5 && border == 0));
+   if (address && !(texel >= 0 && texel < size))
       return -1;
    return texel < 0 ? 0 : texel > size - 1 ? (int)size - 1 : (int)texel;
 }
@@ -173,8 +176,8 @@ model_tex(struct model *m, unsigned t, const nir_tex_instr *tex, struct model_va
          x = -1;
    } else {
       MODEL_CHECK(tex->op == nir_texop_txl && !(image->sampler & 6)); /* nearest */
-      x = model_nearest(coord->c[0].f32, image->width, offset ? offset->c[0].i32 : 0, (image->sampler >> 5) & 7);
-      y = model_nearest(coord->c[1].f32, image->height, offset ? offset->c[1].i32 : 0, (image->sampler >> 8) & 7);
+      x = model_nearest(coord->c[0].f32, image->width, offset ? offset->c[0].i32 : 0, image->sampler, 5);
+      y = model_nearest(coord->c[1].f32, image->height, offset ? offset->c[1].i32 : 0, image->sampler, 8);
       if (tex->is_array)
          layer = CLAMP((int)floorf(coord->c[2].f32), 0, (int)image->layers - 1);
    }
