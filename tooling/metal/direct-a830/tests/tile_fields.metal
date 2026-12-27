@@ -7,10 +7,11 @@ using namespace metal;
 kernel void tile_fields(device const uchar *in [[buffer(0)]], device uint *out [[buffer(1)]],
                         device const uint &step [[buffer(2)]], uint lane [[thread_index_in_threadgroup]])
 {
-    threadgroup uint words[72];
+    threadgroup uint words[80];
     for (uint i = 0; i < 8; i++)
         words[lane * 8 + i] = 0xa5a5a5a5;
     words[64 + lane] = 0x5a5a5a5a;
+    words[72 + lane] = 0x5a5a5a5a;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     threadgroup half *halves = reinterpret_cast<threadgroup half *>(words);
@@ -34,9 +35,13 @@ kernel void tile_fields(device const uchar *in [[buffer(0)]], device uint *out [
     // Words 64 to 71: each word's halves, then its bytes, belong to different threads.
     shorts[128 + lane] = ushort(0x1100 * lane + 7);
     bytes[272 + lane] = uchar(0x30 + lane);
+    // Words 72 to 79: the upper half of a float, as a bfloat is stored, above one of another thread's.
+    shorts[144 + lane * 2 + 1] = as_type<ushort2>(float(in[lane * 4]) * 1.1f).y;
+    shorts[144 + (lane ^ 1) * 2] = as_type<ushort2>(float(in[lane * 4 + 1]) * 1.1f).y;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = 0; i < 8; i++)
         out[lane * 8 + i] = words[lane * 8 + i];
     out[64 + lane] = words[64 + lane];
+    out[72 + lane] = words[72 + lane];
 }

@@ -98,6 +98,17 @@ tile_field_value(nir_builder *b, nir_def *def, unsigned width, struct hash_table
    return nir_u2uN(b, def, width);
 }
 
+/* The word `bits` cuts the bits of `field` from, or `bits` where it cuts fewer; null where it may have others. */
+static nir_def *
+tile_masked_word(nir_def *bits, uint32_t field)
+{
+   uint32_t cut;
+   for (unsigned i = 0; i < 2; ++i)
+      if (tile_literal(tile_operand(bits, nir_op_iand, i), &cut) && !(cut & ~field))
+         return cut == field ? tile_operand(bits, nir_op_iand, !i) : bits;
+   return NULL;
+}
+
 /* AIR stores a half or a byte to threadgroup memory as two atomics on its word: and with
  * ~(mask << s) | bits, then or with bits, bits = value << s. Local memory takes stores of 16 and 8
  * bits, which leave the word's other bytes to whoever writes them. */
@@ -145,8 +156,11 @@ store_tile_field(nir_builder *b, nir_intrinsic_instr *set, void *ranges)
       width = util_bitcount(~k);
       if ((width != 8 && width != 16) || start % width || ~k != BITFIELD_RANGE(start, width))
          return false;
+      nir_def *whole = tile_masked_word(bits, ~k);
       if (tile_literal(bits, &v))
          value = nir_imm_intN_t(b, 0, width);
+      else if (whole) /* a field another word has at the same place, as a bfloat is a float's upper half */
+         value = nir_u2uN(b, nir_ushr_imm(b, whole, start), width);
       else if (!start)
          value = tile_field_value(b, bits, width, ranges);
       else if (!tile_literal(tile_operand(bits, nir_op_ishl, 1), &by) || by != start)
