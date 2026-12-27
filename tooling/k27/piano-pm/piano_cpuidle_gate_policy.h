@@ -6,9 +6,8 @@
  * piano_cpuidle_init runs at EARLY_BOOT, before the secondary CPUs are started with PSCI CPU_ON. A secondary that took a
  * CPU_SUSPEND while its siblings were still in CPU_ON was, on the tablet, never resumed (REA-stuck-cpu: "CPU N took no interrupt
  * across 2 ticks", always at the guard's first possible tick). Linux's cpuidle-psci registers after smp_init, so only WFI runs
- * during bring-up there. So the level in force stays 0 (WFI) until a one-shot thread call, armed at EARLY_BOOT, has seen every CPU
- * of the topology up on PIANO_IDLE_GATE_CHECKS checks in a row (one check each PIANO_IDLE_GATE_PERIOD_MS), or has run out of time at
- * PIANO_IDLE_GATE_LIMIT_MS after it was armed: then the level goes to the boot argument's. Time is in the caller's unit (ms).
+ * during bring-up there. So the level in force stays 0 (WFI) until a one-shot thread call, armed just before launchd,
+ * observes every CPU up on consecutive checks. The timeout warns once and never authorizes a suspend.
  */
 #ifndef PIANO_CPUIDLE_GATE_POLICY_H
 #define PIANO_CPUIDLE_GATE_POLICY_H
@@ -18,19 +17,19 @@
 
 #define PIANO_IDLE_GATE_CHECKS       2u       /* consecutive checks with every CPU up */
 #define PIANO_IDLE_GATE_PERIOD_MS    1000u    /* between two checks (the first one too, from the arming) */
-#define PIANO_IDLE_GATE_LIMIT_MS     30000u   /* from the arming: raise whatever the CPUs */
+#define PIANO_IDLE_GATE_LIMIT_MS     30000u   /* from the arming: warn if still waiting */
 
 /* piano_idle_gate_check's answers */
 #define PIANO_GATE_WAIT      0   /* level stays 0, check again after PERIOD_MS */
 #define PIANO_GATE_RAISE_UP  1   /* every CPU up on CHECKS checks in a row: raise to the boot argument's level */
-#define PIANO_GATE_RAISE_LIMIT 2 /* LIMIT_MS passed with a CPU still not up: raise the same */
+#define PIANO_GATE_WARN 2 /* still WFI, check again */
 #define PIANO_GATE_DONE      3   /* the gate has decided already: nothing to do (a second call changes nothing) */
 
 struct piano_idle_gate {
 	uint64_t armed_ms;     /* the caller's clock at the arming */
 	uint32_t up_checks;    /* consecutive checks that found every CPU up */
 	uint32_t checks;       /* checks made */
-	bool     decided;
+	bool     decided, warned;
 };
 
 static inline void
@@ -39,7 +38,7 @@ piano_idle_gate_arm(struct piano_idle_gate *g, uint64_t now_ms)
 	g->armed_ms = now_ms;
 	g->up_checks = 0;
 	g->checks = 0;
-	g->decided = false;
+	g->decided = g->warned = false;
 }
 
 /* One CPU of the topology counts as up when its cpu_data exists, its processor has left START (state >= the idle state), InitState
@@ -63,9 +62,9 @@ piano_idle_gate_check(struct piano_idle_gate *g, uint64_t now_ms, bool every_cpu
 		g->decided = true;
 		return PIANO_GATE_RAISE_UP;
 	}
-	if (now_ms - g->armed_ms >= PIANO_IDLE_GATE_LIMIT_MS) {
-		g->decided = true;
-		return PIANO_GATE_RAISE_LIMIT;
+	if (!g->warned && now_ms - g->armed_ms >= PIANO_IDLE_GATE_LIMIT_MS) {
+		g->warned = true;
+		return PIANO_GATE_WARN;
 	}
 	return PIANO_GATE_WAIT;
 }
@@ -79,15 +78,11 @@ piano_idle_gate_initial_level(int max)
 	return 0;
 }
 
-/* The level the sysctl and the gate leave in force: a level set through machdep.piano_cpuidle_level before the gate decided stays
- * (the gate only ends); else the gate's answer raises 0 to the boot argument's level (max); WAIT and DONE change nothing. */
+/* A pending sysctl value wins at release, never before it. */
 static inline int
-piano_idle_gate_level(int cur, int max, int answer, bool set_by_sysctl)
+piano_idle_gate_level(int wanted, int max, int answer, bool set_by_sysctl)
 {
-	if (set_by_sysctl) {
-		return cur;
-	}
-	return (answer == PIANO_GATE_RAISE_UP || answer == PIANO_GATE_RAISE_LIMIT) ? max : cur;
+	return answer == PIANO_GATE_RAISE_UP && !set_by_sysctl ? max : wanted;
 }
 
 #endif /* PIANO_CPUIDLE_GATE_POLICY_H */

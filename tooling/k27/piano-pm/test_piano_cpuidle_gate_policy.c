@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of k27 0140's piano_cpuidle_gate_policy.h: piano-cpuidle's PSCI states only after the secondary CPUs are up. The level
 // in force starts at 0 (WFI) whatever the boot argument says; the gate raises it to the argument's level after two checks 1 s apart
-// that found every CPU up, or at 30 s from the arming at the latest; a CPU that is never up holds it at 0 until 30 s; a level set
+// that found every CPU up, a CPU that is never up holds it at 0 even past the 30 s warning; a level set
 // through the sysctl before the gate decides is never overwritten. The old behaviour (the argument's level in force from
 // piano_cpuidle_init, no gate) fails the initial-level and the "stays 0 before" checks.
 // tooling/k27/test-piano-pm.sh builds and runs it and checks that the 0140 patch carries this header byte for byte.
@@ -18,7 +18,7 @@ static int failures, checks;
 /* A model of the kernel side: the level in force, the sysctl's flag, the CPUs' up times (ms; UINT64_MAX never), and the one-shot
  * thread call that checks every PERIOD_MS from the arming until the gate decides. Returns the time of the raise, or UINT64_MAX. */
 struct model {
-	int cur, max;
+	int cur, max, wanted;
 	bool by_sysctl;
 	uint64_t up_at[8];
 	int ncpu;
@@ -61,7 +61,7 @@ run(struct model *m, uint64_t t0, uint64_t end_ms, uint64_t sysctl_at, int sysct
 	for (uint64_t t = t0 + PIANO_IDLE_GATE_PERIOD_MS; t <= end_ms; t += PIANO_IDLE_GATE_PERIOD_MS) {
 		if (sysctl_at && !wrote && t > sysctl_at) {
 			m->by_sysctl = true;
-			m->cur = sysctl_level;
+			m->wanted = sysctl_level;
 			wrote = true;
 		}
 		const int before = m->cur;
@@ -74,12 +74,11 @@ run(struct model *m, uint64_t t0, uint64_t end_ms, uint64_t sysctl_at, int sysct
 				m->level_before_raise_max = before;
 			}
 		}
-		const int now = piano_idle_gate_level(m->cur, m->max, answer, m->by_sysctl);
-		if (answer == PIANO_GATE_RAISE_UP || answer == PIANO_GATE_RAISE_LIMIT) {
+		if (answer == PIANO_GATE_RAISE_UP) {
 			m->raised_at = t - m->g.armed_ms;
 			m->raised_answer = answer;
+			m->cur = piano_idle_gate_level(m->wanted, m->max, answer, m->by_sysctl);
 		}
-		m->cur = now;
 	}
 }
 
@@ -135,7 +134,7 @@ test_late_cpu(void)
 	CHECK(piano_idle_gate_check(&g, 5000, true) == PIANO_GATE_DONE, "a decided gate answered again");
 }
 
-/* One CPU never up: level 0 until 30 s from the arming, then the raise; not a tick earlier. */
+/* One CPU never up: one warning, keep checking without promoting. */
 static void
 test_never_up(void)
 {
@@ -148,15 +147,21 @@ test_never_up(void)
 		run(&m, t0, t0 + 29000, 0, 0);
 		CHECK(m.raised_at == UINT64_MAX && m.cur == 0, "never up: raised at 29 s (level %d)", m.cur);
 		run(&m, t0 + 29000, t0 + 60000, 0, 0);
-		CHECK(m.raised_at == 30000, "never up: raised at %llu ms, want 30000", (unsigned long long)m.raised_at);
-		CHECK(m.raised_answer == PIANO_GATE_RAISE_LIMIT, "never up: answer %d", m.raised_answer);
-		CHECK(m.cur == 2, "never up: level %d after the limit, want 2", m.cur);
+		CHECK(m.raised_at == UINT64_MAX && m.cur == 0 && m.g.warned && !m.g.decided, "raised despite missing CPU");
+		CHECK(m.g.checks == 60, "stopped polling at timeout");
 	}
 	/* the limit is from the arming, whatever the check times */
 	struct piano_idle_gate g;
 	piano_idle_gate_arm(&g, 100);
 	CHECK(piano_idle_gate_check(&g, 100 + 29999, false) == PIANO_GATE_WAIT, "limit 1 ms early");
-	CHECK(piano_idle_gate_check(&g, 100 + 30000, false) == PIANO_GATE_RAISE_LIMIT, "limit not at 30000 ms");
+	CHECK(piano_idle_gate_check(&g, 100 + 30000, false) == PIANO_GATE_WARN, "limit not at 30000 ms");
+	CHECK(piano_idle_gate_check(&g, 31100, false) == PIANO_GATE_WAIT, "duplicate warning");
+	CHECK(piano_idle_gate_check(&g, 32100, true) == PIANO_GATE_WAIT, "early promotion");
+	CHECK(piano_idle_gate_check(&g, 33100, true) == PIANO_GATE_RAISE_UP, "lost late CPU");
+	piano_idle_gate_arm(&g, 0);
+	CHECK(piano_idle_gate_check(&g, 30000, true) == PIANO_GATE_WARN, "missing deadline warning");
+	CHECK(piano_idle_gate_check(&g, 31000, true) == PIANO_GATE_RAISE_UP, "lost good sample at timeout");
+	CHECK(piano_idle_gate_level(0, 1, PIANO_GATE_WARN, false) == 0, "warning raised level");
 }
 
 /* machdep.piano_cpuidle_level written before the gate decides stays; the gate ends without touching it. */
@@ -169,7 +174,7 @@ test_sysctl_override(void)
 			m.up_at[i] = 0;
 		}
 		run(&m, 0, 40000, 500, set);   /* written before the first check */
-		CHECK(m.cur == set, "sysctl %d before the gate: level %d after it", set, m.cur);
+		CHECK(m.level_before_raise_max == 0 && m.cur == set, "sysctl %d before the gate: level %d after it", set, m.cur);
 	}
 	/* written after the gate raised: plain sysctl, the gate is over and has no say */
 	struct model m = boot(3, 8, 0);
