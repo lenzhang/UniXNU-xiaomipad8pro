@@ -1137,6 +1137,18 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx, uint64_t heardNs 
     bool same = true;
     for (unsigned k = 0; k < 6; ++k) same = same && have.bssid[k] == found.bssid[k];
     if (!same) continue;
+    // An access point that uses its BSSID for another network name (a renamed router, a hotspot set up again) is another
+    // network: the entry is replaced whole, so that no name, security, DTIM period or PHY element of the old one stays.
+    if (have.ssidLength && !have.hidden && found.ssidLength && !found.hidden) {
+      bool sameSsid = have.ssidLength == found.ssidLength;
+      for (unsigned k = 0; sameSsid && k < found.ssidLength; ++k) sameSsid = have.ssidRaw[k] == found.ssidRaw[k];
+      if (!sameSsid) {
+        have = found;
+        have.beacons = isProbe ? 0 : 1;
+        have.probes = isProbe ? 1 : 0;
+        return &have;
+      }
+    }
     // T-18 (office, many access points of one network): the signal is this round's strongest, not the best ever heard: a
     // far access point heard strong an hour ago must not win the rejoin over the one next to the tablet now
     if (have.heardRound != list.round || found.rssi > have.rssi) have.rssi = found.rssi;
