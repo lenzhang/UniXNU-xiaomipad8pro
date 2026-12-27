@@ -1,0 +1,122 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "../../piano_tools_logic.c"
+#include "../PianoSelector.h"
+#include "../LinuxFdtTransplant.h"
+typedef unsigned UINTN, BOOLEAN, EFI_STATUS;
+typedef int INTN;
+typedef uint8_t UINT8;
+typedef int8_t INT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef uint64_t UINT64;
+typedef __WCHAR_TYPE__ CHAR16;
+#define CONST const
+#define STATIC static
+#define VOID void
+#define IN
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))
+enum {FALSE, TRUE, EFI_SUCCESS=0, UniXNUEntryAction, UniXNUEntryXnu, UniXNUEntryLinux, UniXNUEntryEfi,
+    UniXNUActionAndroid, UniXNUActionAndroidDefault, UniXNUActionUbuntu, UniXNUActionUbuntuDefault,
+    UniXNUActionMacosDefault, UniXNUActionReset, UniXNUActionShutdown, UniXNUActionFastboot,
+    UniXNUUiGraphics, EfiBltVideoFill, EfiBltBufferToVideo};
+typedef struct {int Type, Action, Volume, Path, Initrd, Dtb, ArgsFile, Confirm, PianoFailed;
+    const char *Id; const CHAR16 *Args, *Title;} UNIXNU_ENTRY;
+typedef struct {UNIXNU_ENTRY *Entries; UINTN EntryCount, DefaultIndex, FallbackTimeout;
+    INTN Timeout, Volume;} UNIXNU_CONFIG;
+static int files[16], cache;
+static int uefi_picker_has_file(int v,int path) {return v && files[path];}
+static int uefi_picker_has_macos(int v,int path) {return uefi_picker_has_file(v,path);}
+static int PianoHasTrustCache(int v,int path) {return v && path && cache;}
+#include "../PianoEntries.h"
+typedef struct {UINT8 Blue,Green,Red,Reserved;} EFI_GRAPHICS_OUTPUT_BLT_PIXEL;
+struct info {UINTN HorizontalResolution,VerticalResolution;};
+struct mode {struct info *Info;};
+typedef struct gop {struct mode *Mode; void (*Blt)(struct gop*,EFI_GRAPHICS_OUTPUT_BLT_PIXEL*,int,...);} EFI_GRAPHICS_OUTPUT_PROTOCOL;
+typedef struct {int Mode; EFI_GRAPHICS_OUTPUT_PROTOCOL *Gop; CHAR16 Notice[128];} UNIXNU_UI;
+typedef struct {UINT16 ScanCode,UnicodeChar;} EFI_INPUT_KEY;
+static unsigned stalls,pings,mPogoActive,mInToolsMenu,lang;
+static struct piano_menu menu;
+static UINT64 GetPerformanceCounter(void) {return (UINT64)stalls*10000000;}
+static UINT64 GetTimeInNanoSecond(UINT64 ns) {return ns;}
+static void PianoGhWdtPing(void) {++pings;}
+static EFI_STATUS stall(UINTN us) {assert(us==10000 && ++stalls==pings && stalls<5000);return 0;}
+static struct services {EFI_STATUS (*Stall)(UINTN);} bs={stall}, *gBS=&bs;
+static BOOLEAN UniXNUToolsPollKey(EFI_INPUT_KEY *k,BOOLEAN *p)
+{
+    (void)p; k->ScanCode=0; k->UnicodeChar='L'; return lang && stalls==1;
+}
+static int StrCmp(const CHAR16 *a,const CHAR16 *b) {while (*a && *a==*b) {a++;b++;} return *a-*b;}
+#define UnicodeSPrint(d,n,f,c,...) ((d)[0]=(c)[0], (d)[1]=0)
+#define UniXNUPogoFailed() 0
+#define UniXNUToolsPreparePogo(v) 1
+#define UniXNUToolsStopPogo() 1
+#define UniXNUPogoTeardownNotice(...) ((void)0)
+#define UniXNUUiDrawFrame(...) ((void)0)
+#define UniXNUUiDrawEntry(...) ((void)0)
+#define UniXNUUiDrawStatus(...) ((void)0)
+#define DrawCountdown(...) ((void)0)
+#define PianoIdleSeconds() menu.idle_seconds
+#define PianoResumeSeconds() ((UINTN)menu.resume_seconds)
+#define PianoIdleTarget(c) PianoAuto(&menu,c)
+#include "../PianoWait.h"
+#include "../PianoFullMenu.inc"
+int fdt_check_header(const void *f) {return !f;}
+int fdt_subnode_offset(const void *f,int off,const char *name) {assert(f && !off && !strcmp(name,"chosen"));return 1;}
+int fdt_add_subnode(void *f,int off,const char *name) {(void)f;(void)off;(void)name;assert(0);return -1;}
+int fdt_setprop(void *f,int off,const char *name,const void *v,int len)
+{
+    assert(off==1 && !strcmp(name,PIANO_INSTALLED_PROPERTY) && len==4);
+    memcpy(f,v,4);return 0;
+}
+int main(void)
+{
+    struct piano_sel_in in={.can_run=1,.have_uefi=1,.flag_ok=1,.flag=piano_bootflag_encode(3,0)};
+    struct piano_sel_out out=piano_select(&in);
+    stage0_u64 page[512]={0};
+    UNIXNU_ENTRY src[]={
+        {.Type=UniXNUEntryXnu,.Volume=1,.Path=1,.Id="macos"},
+        {.Type=UniXNUEntryXnu,.Volume=1,.Path=2,.Initrd=3,.Id="macos-prev"},
+        {.Type=UniXNUEntryLinux,.Volume=2,.Path=4,.Initrd=5,.Dtb=6,.ArgsFile=7,.Id="linux"},
+        {.Type=UniXNUEntryAction,.Action=UniXNUActionUbuntuDefault},
+        {.Type=UniXNUEntryAction,.Action=UniXNUActionAndroid},
+        {.Type=UniXNUEntryLinux,.Volume=1,.Path=8,.Id="maint-linux"}};
+    UNIXNU_ENTRY list[ARRAY_SIZE(src)];
+    const char *ids[ARRAY_SIZE(src)];
+    memset(files,1,sizeof(files));
+    for (int i=0;i<3;i++) {
+        files[7]=cache=i>0;
+        files[1]=i!=2;
+        piano_selector_publish(page,&in,&out,1);
+        memcpy(list,src,sizeof(list));
+        UNIXNU_CONFIG c={list,ARRAY_SIZE(src),0,15,3,1};
+        assert(!PianoDiscover(&menu,&c,0,page,NULL));
+        PianoChoose(&menu,&c,ids);
+        assert(menu.inventory.installed==(i?14:6));
+        assert(c.EntryCount==(i==0?3:i==1?6:5));
+        assert(c.DefaultIndex==(i==0?0:i==1?2:1));
+        assert((menu.previous!=NULL)==(i>0));
+        assert((menu.notice!=NULL)==(i==0));
+        UINT8 adt[4],temp[4],fdt[4];
+        piano_inventory_adt(&menu.inventory,adt,4,temp,4);
+        assert(!linux_fdt_set_installed_os(fdt,menu.inventory.installed));
+        assert(adt[0]==fdt[3] && !adt[3] && !fdt[0] && !temp[0]);
+        UNIXNU_UI ui={0};
+        if (!i) {
+            lang=1;
+            assert(UniXNUMenuRun(&ui,&c,FALSE)==0 && mLang==1 && stalls==1801);
+            assert(TrNotice(gPickerNotices[1].En)==gPickerNotices[1].Zh);
+            mInToolsMenu=1;
+            assert(!UniXNUMenuRun(&ui,&c,FALSE) && stalls==3301);
+            mInToolsMenu=0;
+        } else {
+            c.DefaultIndex=0; menu.session.handoff.target=0;
+            menu.session.guard.macos=4; menu.session.guard.boot_bin=2;
+            PianoChoose(&menu,&c,ids);
+            assert(c.DefaultIndex==c.EntryCount-1 && menu.notice);
+        }
+    }
+    puts("selector, discovery, recovery, ADT/FDT, full menu and tools: ok");
+}

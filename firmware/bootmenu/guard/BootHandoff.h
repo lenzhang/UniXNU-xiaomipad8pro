@@ -314,7 +314,7 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
         } else if (bh_str_eq(chosen_id, "macos") && has_macos_prev &&
                    guard->boot_bin >= BOOT_GUARD_PAUSE_ATTEMPTS &&
                    d.notice == (const char *)0) {
-            d.notice = "BOOT.BIN failed twice; loading previous BOOT.BIN";
+            d.notice = "macOS failed twice; loading previous macOS";
         }
     }
     return d;

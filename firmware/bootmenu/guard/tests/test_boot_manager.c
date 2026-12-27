@@ -210,7 +210,7 @@ static void test_launcher_and_darwin_fallback_guard(void)
     assert(d.menu_countdown_sec == -1 && d.notice != NULL);
     d = boot_apply_handoff_policy_ex(triple_ids, 6, 0, 0, NULL, &g, 1);
     assert(d.default_index == 0 && d.menu_countdown_sec == 0);
-    assert(d.notice != NULL && strstr(d.notice, "previous BOOT.BIN") != NULL);
+    assert(d.notice != NULL && strstr(d.notice, "previous macOS") != NULL);
     assert(boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV);
     assert(boot_darwin_record_attempt(&io, 1) == 0);
 
