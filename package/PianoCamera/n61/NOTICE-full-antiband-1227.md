@@ -19,3 +19,11 @@
     `package/PianoCamera/CameraAntiBanding.h`, `CameraStream.h`, `PianoCamera.cpp`
     and `tests/camera_host.cpp`. Adapted to Piano's S5KJN1/OV32D40 timing, RAW
     and NV12 live metering, existing receiver interrupt, lease handover and sleep.
+  - `userland/camera-extension/ErhaiCameraExtension.m` from
+    `0f170c4a59f52a4ba78203c4b9b8f229ec399751` and
+    `e90211e4680e0080334387d7ce6921540edc3aec` maps to
+    `tooling/camera/extension/CameraAntiBanding.h`, `PianoCameraApp.m` and
+    `PianoCameraExtension.m`. Piano uses its extension preferences domain,
+    app controls, capture timestamps, generation cancellation and single-pipeline handover.
+    `3449813c67532ff875cd097e7cb79b736eda7c7f` unified the donor ISP.
+    Piano retains its existing shared preview and system capture pipeline.
