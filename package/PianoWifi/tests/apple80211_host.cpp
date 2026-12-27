@@ -11,7 +11,16 @@
 #include "WifiLink.h"
 #include "WifiSta.h"
 #include "WifiUserControl.h"
+#if defined(__has_include) && __has_include(<net/if_media.h>) && !defined(PIANO_WIFI_NO_IF_MEDIA_H)
 #include <net/if_media.h>   // the SIOCGIFMEDIA type words wifip2pd tests (PianoWifiMediaDefaultV1)
+#else
+// BSD/Darwin net/if_media.h values (cross-checked against the real header by PianoWifi80211.h in the kext build).
+constexpr uint32_t IFM_ETHER = 0x00000020;
+constexpr uint32_t IFM_IEEE80211 = 0x00000080;
+constexpr uint32_t IFM_AUTO = 0;
+constexpr uint32_t IFM_FDX = 0x00100000;
+constexpr uint32_t IFM_NMASK = 0x000000e0;
+#endif
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
