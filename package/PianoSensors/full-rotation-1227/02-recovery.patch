@@ -366,7 +366,7 @@ index 53207b2eb..bd826e0f7 100644
      // 20 off/on cycles (the S4 test on the host): every session's readings resume, each first sample marked
      pas_init(&st, &c);
 diff --git a/package/PianoSensors/PianoSensors.cpp b/package/PianoSensors/PianoSensors.cpp
-index 0bb2a5a74..5b0d6dbb1 100644
+index 0bb2a5a74..d9e854a93 100644
 --- a/package/PianoSensors/PianoSensors.cpp
 +++ b/package/PianoSensors/PianoSensors.cpp
 @@ -2,22 +2,22 @@
@@ -396,6 +396,15 @@ index 0bb2a5a74..5b0d6dbb1 100644
  // PianoDspMemory.h's split; 0: no file service), -bank=N (3),
  // -smmu=0 (leave the SMMU alone), -nopack=1 (level 2 without a pack: every open fails, the paths are logged), -channel=0 (level 1
  // does not register the channel), -log=0..2 (1), -rpc-frame=N (1: the file service's framing, SensorsRpc.h's SSR_FRAME_* bits: 1 Linux's
+@@ -34,7 +34,7 @@
+ // piano-sensors-gyro-log=1 logs one gyro sample burst at level 4 (SUID from the list, the attributes' lowest rate at or under 25 Hz,
+ //                    the first sample and the burst count in the log, piano-sensors-gyro published); no stream is kept after it.
+ // piano-sensors-persist=1 replaces the pack's registry with a read-only ext4 snapshot before attach (default 0).
+-// Without piano-sensors the driver declines in probe() and maps nothing.
++// With piano-sensors=0 the driver declines in probe() and maps nothing.
+ // Properties on the PianoSensors service (stable; sensors.md §5 lists them with their units).
+ #include "../include/PianoDriverDefaults.h"
+ #include <IOKit/IOService.h>
 @@ -78,6 +78,9 @@ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, voi
  // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
  volatile int32_t piano_sensors_stage = 0;
@@ -1648,10 +1657,17 @@ index ef9bbb66c..ec222f8b7 100644
          snt_str(&t, " (");
          snt_str(&t, ch->why);
 diff --git a/package/PianoSensors/SensorsStream.h b/package/PianoSensors/SensorsStream.h
-index 8acaed9df..c6368680f 100644
+index 8acaed9df..164a1d12a 100644
 --- a/package/PianoSensors/SensorsStream.h
 +++ b/package/PianoSensors/SensorsStream.h
-@@ -28,9 +28,8 @@
+@@ -22,15 +22,14 @@
+  *
+  * The off/on rules are AutoStream.h's (Ubuntu v1.1.1's fix as a rule): one request outstanding per client, no nested close, the first
+  * event kept also before the enable's answer, a re-arm when it never comes, a disable first when the hub's state is unknown. The
+- * outputs change only when their value does; a sequence number moves with every change (the consumers poll it, sensors.md section 5).
++ * outputs change only when their value does; a sequence number moves with every change (edge and light consumers receive change notifications).
+  * Stream on/off and its failures are logged through a limiter per stream (a burst of 8 lines, then one per 30 s, the lines left out
+  * counted in the next one); the counters in ss_status are always complete.
   *
   * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables all
   * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
@@ -1750,10 +1766,56 @@ index 8acaed9df..c6368680f 100644
  void ss_status(const SsEngine *e, int stream, char *out, uint32_t size);
  const char *ss_stream_name(int stream);
 diff --git a/package/PianoSensors/tests/bringup.c b/package/PianoSensors/tests/bringup.c
-index abec3eb58..b29dd7680 100644
+index abec3eb58..a2b557f5b 100644
 --- a/package/PianoSensors/tests/bringup.c
 +++ b/package/PianoSensors/tests/bringup.c
-@@ -582,21 +582,6 @@ static void controls(void)
+@@ -14,7 +14,7 @@
+ // the tid the client id), the tablet's failure reproduced with PaganiSensors' framing and the session released, the ladder (pag ->
+ // meta, meta -> meta+ctx4 -> meta+ctx4+tid, the framing kept for next2), the ladder exhausted (released, no next2), the release withheld
+ // from a DSP the glue says may not be told, the deadline (an open never answered: released well inside the PD's minute), an abort by
+-// the glue, no release after a link loss, and the guard's file-service strike.
++// the glue, no release after a link loss, and recovery on a new channel.
+ #include <signal.h>
+ #include <sys/mman.h>
+ #include <sys/wait.h>
+@@ -407,6 +407,12 @@ static void tablet_failure(void)
+     CHECK(dsp.order[dsp.messages - 1] == (1u << 8 | 1));                                 /* the release is the last message */
+     CHECK(!ssr_core_step(&core) && dsp.messages == 6);                                   /* stopped: nothing more */
+
++    const uint32_t last_id = core.next_id;
++    dsp.init_rule = INIT_ALWAYS;
++    CHECK(ssr_core_retry(&core) && core.next_id == last_id && core.pack_done);
++    CHECK(run(100) && dsp.attaches == 2 && dsp.releases == 1 && dsp.next2s == 1);
++    CHECK(core.status.stage == SsrStListen);
++
+     /* PaganiSensors' framing with the ladder (piano-sensors-rpc-frame=0): the control, then Linux's page in the same session */
+     start(SSR_FRAME_PAG, 0, INIT_NEEDS_PAGE);
+     CHECK(run(100) && dsp.next2s == 1 && dsp.inits == 2 && !dsp.init_page[0] && dsp.init_page[1] && dsp.releases == 0);
+@@ -448,6 +454,14 @@ static void withheld_and_deadline(void)
+     dsp.tell = 0;
+     CHECK(!run(100) && dsp.releases == 0 && core.status.release == SSR_RELEASE_WITHHELD && logged("release withheld"));
+
++    CHECK(!ssr_core_retry(&core) && dsp.attaches == 1);
++    ssr_core_channel(&core, 0);
++    CHECK(ssr_core_step(&core) && core.status.stage == SsrStChannel);
++    dsp.tell = 1;
++    dsp.init_rule = INIT_ALWAYS;
++    ssr_core_channel(&core, 1);
++    CHECK(run(100) && dsp.attaches == 2 && dsp.next2s == 1 && core.status.stage == SsrStListen);
++
+     /* an open never answered: 5 s per try, 1 s apart; the deadline (15 s after the attach) releases the session */
+     start(0, 0, INIT_ALWAYS);
+     dsp.silent_open = 1;
+@@ -456,7 +470,7 @@ static void withheld_and_deadline(void)
+     CHECK(dsp.release_at - dsp.attach_at >= SSR_DEADLINE_MS && dsp.release_at - dsp.attach_at < SSR_DEADLINE_MS + 7000);   /* < 59 s */
+     CHECK(logged("the listener was not up within the deadline") && core.status.stage == -SsrStRegister);
+
+-    /* the glue's abort while the bring-up is held (the guard struck, or quiet ran past the deadline) */
++    /* the glue's abort while the bring-up is held (quiet ran past the deadline) */
+     start(0, 0, INIT_ALWAYS);
+     dsp.silent_open = 1;
+     for (unsigned i = 0; i < 50 && !dsp.opens; ++i) CHECK(ssr_core_step(&core));
+@@ -582,21 +596,6 @@ static void controls(void)
      printf("PASS controls: a direct read of the arena faults, an unaligned word is refused, aligned words and bytes pass\n");
  }
 
@@ -1775,7 +1837,7 @@ index abec3eb58..b29dd7680 100644
  int main(void)
  {
      void *map = mmap(NULL, SSR_ARENA_BYTES, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
-@@ -610,7 +595,6 @@ int main(void)
+@@ -610,7 +609,6 @@ int main(void)
      ladder();
      withheld_and_deadline();
      odd_offsets();
