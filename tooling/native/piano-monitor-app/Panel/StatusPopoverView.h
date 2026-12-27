@@ -41,6 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)popoverRequestShowMoreMenuFromView:(NSView *)anchorView;
 - (void)popoverRequestBoot:(ErhaiBootTarget *)target;
 - (void)popoverRequestCancelPendingBoot;
+- (void)popoverNeedsDetails;
 @end
 
 @interface ErhaiStatusPopoverController : NSViewController

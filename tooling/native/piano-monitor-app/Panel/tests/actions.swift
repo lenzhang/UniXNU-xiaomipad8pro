@@ -3,7 +3,37 @@ import Foundation
 
 @main
 struct Actions {
+  @MainActor
   static func main() {
+    var d = ErhaiPanelDetails()
+    var power = ErhaiPowerSample()
+    var s = Sample()
+    s.skinMC = 39700
+    s.clusters = [Cluster(id: 0, nowMhz: 1800, ceilMhz: 2500, limitMhz: 2100)]
+    s.gpu = GpuState(have: true, mhz: 222, capMhz: 607, rawDC: 455)
+    s.battery = BatteryState(netMw: -2300, inputMw: 400, ibusMa: 100, vbusMv: 4000)
+    PianoServices.merge(s, into: &d, power: &power)
+    precondition(d.clusterCount == 1 && d.clusters.0.mhz == 1800 && d.clusters.0.limitMhz == 2100)
+    precondition(d.skinTempC == 39.7 && d.gpuTempC == 45.5 && d.gpuMaxMhz == 607)
+    precondition(power.inputMv == 4000 && power.inputMa == 100 && power.batteryW == -2.3)
+    precondition(abs(power.loadW - 2.7) < 0.000001)
+    let workspace = NotificationCenter()
+    let locks = NotificationCenter()
+    var reads = 0
+    let model = MonitorModel(readSample: { reads += 1; return s }, session: MonitorSession(),
+                             workspace: workspace, lockNotifications: locks)
+    var deliveries = 0
+    model.onSample = { deliveries += 1 }
+    model.setClosedInterval(10)
+    precondition(model.samplingInterval == 10 && reads == 1)
+    model.setPopoverOpen(true)
+    precondition(model.samplingInterval == 1 && reads == 2 && deliveries == 1)
+    locks.post(name: MonitorModel.screenLocked, object: nil)
+    precondition(model.samplingInterval == nil && reads == 2 && deliveries == 2)
+    model.setPopoverOpen(false)
+    locks.post(name: MonitorModel.screenUnlocked, object: nil)
+    precondition(model.samplingInterval == 10 && reads == 3)
+    print("PASS Piano units, sampler open, lock, close, unlock")
     // Exercise the real config parser, ESP probe, target filter and monitor action path.
     let menu = """
     version = 1

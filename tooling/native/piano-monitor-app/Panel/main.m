@@ -302,7 +302,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     ErhaiPrefs prefs = _store.prefs;
     _barRenderer.pianoText = self.services.barText;
     _barRenderer.pianoWidthSample = self.services.barWidthSample;
-    btn.accessibilityLabel = self.services.barText;
     NSString *sig = [_barRenderer signatureForPrefs:prefs cpu:_cpu memory:_mem network:_net power:_power];
     NSAppearance *appearance = btn.effectiveAppearance ?: [NSAppearance currentDrawingAppearance];
     NSAppearanceName appearanceName = appearance.name ?: @"";
@@ -328,6 +327,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                      outWidth:&newWidth];
     if (!cgImg) return;
 
+    btn.accessibilityLabel = self.services.barText.length ? self.services.barText : NSProcessInfo.processInfo.processName;
     _lastBarSignature = sig;
     _lastAppearanceName = [appearanceName copy];
 
@@ -520,14 +520,19 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_platformUpdater checkIfDue];
 }
 
+- (void)popoverWillClose:(NSNotification *)notification {
+    (void)notification;
+    // A thermal notification may already be queued when AppKit starts the closing animation.
+    _popoverOpen = NO;
+    [self.services setPanelOpen:NO];
+}
+
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
-    _popoverOpen = NO;
     _lastPopoverCloseTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (_popoverController.isCustomizeMode) {
         _popoverController.customizeMode = NO;
     }
-    [self.services setPanelOpen:NO];
 }
 
 #pragma mark - ErhaiStatusPopoverDelegate & Menu Actions
@@ -541,6 +546,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_popoverController prefsChanged];
     [self updateStatusBarImage];
     [self.services setClosedInterval:_store.prefs.refreshSec];
+}
+
+- (void)popoverNeedsDetails {
+    if (!_popoverOpen) return;
+    _details = [_metrics sampleDetails:[_popoverController detailsNeeded] primaryInterface:_net.primaryInterface];
+    [self.services updateDetails:&_details power:&_power];
+    [self refreshPopoverTelemetry];
 }
 
 - (void)popoverDidChangePrefs:(ErhaiPrefs)prefs {

@@ -18,7 +18,7 @@ for name in Registry Prefs Profile SystemMetrics Controls BootSwitch UpdateCheck
 done
 xcrun swiftc -j 2 -O -target arm64-apple-macos14.0 -enable-bare-slash-regex \
   -import-objc-header "$panel/PianoPanel.h" "$monitor/"{PianoMonitorApp,MonitorCore,LoginItems}.swift \
-  "$panel/PanelBoot.swift" "$startup/"{BootFlagBridge,BootTargetProbe,StartupMenuConfig}.swift "${files[@]}" \
+  "$panel/PanelBoot.swift" "$panel/PianoServices.swift" "$startup/"{BootFlagBridge,BootTargetProbe,StartupMenuConfig}.swift "${files[@]}" \
   -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore \
   -framework ApplicationServices -framework IOKit -framework ServiceManagement -framework SystemConfiguration \
   -o "$app/Contents/MacOS/PianoMonitor"

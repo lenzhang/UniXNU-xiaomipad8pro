@@ -1121,11 +1121,15 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 }
 
 - (void)layoutHeader {
-    _titleLabel.frame = NSMakeRect(44.0, 1.0, labelWidth(_titleLabel, _titleLabel.stringValue), 18.0);
+    CGFloat right = NSMinX(_moreBtn.frame) - kGap;
+    CGFloat reserve = _versionPill.hidden ? 0 : _versionPill.fittedWidth + 6.0;
+    CGFloat nameWidth = MIN(labelWidth(_titleLabel, _titleLabel.stringValue), MAX(0, right - 44.0 - reserve));
+    _titleLabel.frame = NSMakeRect(44.0, 1.0, nameWidth, 18.0);
     CGFloat pillX = NSMaxX(_titleLabel.frame) + 6.0;
-    _versionPill.frame = NSMakeRect(pillX, 2.0, MIN(_versionPill.fittedWidth, kInnerWidth - 34.0 - pillX), 16.0);
+    _versionPill.frame = NSMakeRect(pillX, 2.0, MAX(0, MIN(_versionPill.fittedWidth, right - pillX)), 16.0);
     _macOSField.frame = NSMakeRect(44.0, 20.0, labelWidth(_macOSField, _macOSField.stringValue), 16.0);
-    _authorPill.frame = NSMakeRect(NSMaxX(_macOSField.frame) + 4.0, 20.0, _authorPill.fittedWidth, 16.0);
+    CGFloat authorX = NSMaxX(_macOSField.frame) + 4.0;
+    _authorPill.frame = NSMakeRect(authorX, 20.0, MAX(0, MIN(_authorPill.fittedWidth, right - authorX)), 16.0);
 }
 
 - (void)buildDashboard {
@@ -1176,6 +1180,7 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     _bootInfo = addLabel(_switchCard, captionFont(), [NSColor secondaryLabelColor], NSTextAlignmentLeft, NSZeroRect);
     _bootInfo.lineBreakMode = NSLineBreakByWordWrapping;
     _bootInfo.maximumNumberOfLines = 0;
+    [(NSTextFieldCell *)_bootInfo.cell setWraps:YES];
     [_dashboardGroup addSubview:_switchCard];
 }
 
@@ -1480,7 +1485,10 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
 - (void)setExpanded:(BOOL)expanded {
     if (_expanded == expanded) return;
     _expanded = expanded;
-    if (self.isViewLoaded) [self relayout];
+    if (self.isViewLoaded) {
+        [self relayout];
+        if (_expanded && !_customizeMode) [self.delegate popoverNeedsDetails];
+    }
 }
 
 - (void)fitBelowButton:(NSStatusBarButton *)button {
@@ -1787,6 +1795,10 @@ static NSTextField *addLabel(NSView *parent, NSFont *font, NSColor *color, NSTex
     reshape |= [self refreshNetwork:net details:details rx:rxHistory tx:txHistory count:netCount];
     reshape |= [self refreshPower:power details:details thermalState:thermalState];
     reshape |= [self refreshHardware:details];
+    if (_expanded && _historyView && !_customizeMode) {
+        // A newly available reading, charge control or wrapped policy line changes the hosted view.
+        reshape |= NSHeight(_historyView.frame) != ceil(_historyView.fittingSize.height);
+    }
     if (reshape) [self relayout];
 }
 
