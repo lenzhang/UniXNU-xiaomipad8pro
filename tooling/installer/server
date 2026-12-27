@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6 and contributors
+# Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/installer/server (adapted; NOTICE-full-serial-1227.md).
+# Commands originate from the local host installer. Each response is framed;
+# failures stop that transaction, and never trigger a write retry.
+export PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C
+# The session deadline in init counts from the last of these marks: the uptime when a command starts and
+# when it ends. installer-host records that a host drives this session. In the maintenance image the deadline
+# is piano-maint's, which counts from its keepalive file.
+mark() {
+    { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active && : >/run/installer-host; } 2>/dev/null
+    [ ! -d /run/piano-maint ] || touch /run/piano-maint/keepalive
+}
+while IFS=' ' read -r token command; do
+    case "$token" in
+        I[0-9]*)
+            mark
+            printf '\nBEGIN %s\n' "$token"
+            /bin/sh -c "$command"
+            result=$?
+            mark
+            printf '\nEND %s %s\n' "$token" "$result"
+            ;;
+    esac
+done

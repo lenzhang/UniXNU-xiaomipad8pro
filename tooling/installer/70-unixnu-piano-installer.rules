@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6 and contributors
+# Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+# tools/installer/70-onepluspad-2pro-macos-installer.rules (product names adapted; NOTICE-full-serial-1227.md).
+# The tablet's USB serial ports are command shells, not modems. ModemManager (on by default on
+# many Linux desktops) probes every new ACM port with AT commands, which would land in the shell
+# as typed input; keep it away from the RAM installer and the development shell.
+# The product strings are set by tooling/installer/maintenance/usb-diag and by package/PianoDwc3.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{product}=="Piano RAM installer|piano macOS debug", ENV{ID_MM_DEVICE_IGNORE}="1"
+SUBSYSTEM=="tty", ATTRS{product}=="Piano RAM installer|piano macOS debug", ENV{ID_MM_DEVICE_IGNORE}="1"
+# Lets the logged-in user open the RAM installer's USB serial port without root.
+SUBSYSTEM=="tty", ATTRS{product}=="Piano RAM installer", MODE="0660", GROUP="plugdev", TAG+="uaccess"

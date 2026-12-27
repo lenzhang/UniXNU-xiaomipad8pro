@@ -1,0 +1,24 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Origin: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, boot/installer/init (the waits and the
+# channel's loop; adapted, NOTICE-full-serial-1227.md).
+# The host installer's channel in the maintenance image: /init starts it beside the network shell.
+export PATH=/usr/sbin:/usr/bin:/bin
+# Storage probes asynchronously, and a disk takes its sd name when its probe runs. Answer once every partition that a
+# session uses by name is there: super is on LUN 0, the boot partitions are on another unit. A damaged partition table has
+# none of them, and restoring it is what the session is for, so the wait ends.
+has_partitions() {
+    for name; do grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1; done
+}
+i=0
+until has_partitions super boot_a boot_b init_boot_a vendor_boot_a; do
+    i=$((i+1)); [ "$i" -lt 60 ] || break
+    sleep 1
+done
+# A host that reconnects gets a fresh server. Raw framing (no prompts, echo, newline translation or terminal signals) is
+# set on every open, on the descriptor the server reads.
+while :; do
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done

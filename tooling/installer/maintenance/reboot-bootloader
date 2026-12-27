@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026, Leo Zhang
+# The name the installer's transport ends a session by; here piano-maint knows how this board reaches fastboot.
+exec piano-maint fastboot

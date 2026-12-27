@@ -1,0 +1,79 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 yzddmr6
+# Origin: xiaomipad-8pro-mainline initramfs/usb-diag as the pinned maintenance image carries it, and
+# yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 boot/installer/init (the serial function and the
+# Type-C wait); both adapted, NOTICE-full-serial-1227.md. maint-session.py's prepare_maint_image puts it in place of /bin/usb-diag and
+# rewrites its network lines to the unit's.
+# usb-diag ncm   the network link and the installer's serial port (/dev/ttyGS0), in one gadget bound once
+# usb-diag acm   the serial port alone
+set -e
+mode=$1
+case "$mode" in acm|ncm) ;; *) exit 2 ;; esac
+[ -d /sys/kernel/config/usb_gadget ] || mount -t configfs configfs /sys/kernel/config
+g=/sys/kernel/config/usb_gadget/piano-diag
+mkdir "$g"
+# Linux gadget development IDs, not a production USB identity.
+echo 0x1d6b >"$g/idVendor"
+echo 0x0104 >"$g/idProduct"
+# Each function is a pair of interfaces: a host groups them by their association descriptors (as package/PianoDwc3 does).
+echo 0xef >"$g/bDeviceClass"
+echo 0x02 >"$g/bDeviceSubClass"
+echo 0x01 >"$g/bDeviceProtocol"
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
+serial=piano-diag
+for arg in $(cat /proc/cmdline); do
+	case "$arg" in androidboot.serialno=*) serial=piano-${arg#*=} ;; esac
+done
+echo "$serial" >"$g/strings/0x409/serialnumber"
+echo 'piano Linux development' >"$g/strings/0x409/manufacturer"
+echo 'Piano RAM installer' >"$g/strings/0x409/product"
+echo "$mode diagnostics" >"$g/configs/c.1/strings/0x409/configuration"
+echo 100 >"$g/configs/c.1/MaxPower"
+if [ "$mode" = ncm ]; then
+	. /etc/piano-network
+	mkdir -p "$g/functions/ncm.usb0"
+	echo "$PIANO_DEVICE_MAC" >"$g/functions/ncm.usb0/dev_addr"
+	echo "$PIANO_HOST_MAC" >"$g/functions/ncm.usb0/host_addr"
+	ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/ncm.usb0"
+fi
+mkdir -p "$g/functions/acm.GS0"
+ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
+# Bind once the Type-C stack has registered the host: UCSI sets the cable orientation, and with it the USB-SS switch,
+# before it registers the partner. Switching it under a bound gadget drops the SuperSpeed link, so the host would see
+# the installer twice and lose the serial port it opened first. Without a cable there is no partner and no host.
+# The pinned maintenance image has UCSI as a module and does not carry it: nothing switches there, and no partner comes.
+i=0
+until [ ! -d /sys/module/ucsi_glink ] || [ -e /sys/class/typec/port0-partner ] || [ "$i" -ge 15 ]; do
+	i=$((i + 1)); sleep 1
+done
+udc=
+i=0
+while [ "$i" -lt 10 ]; do
+	for path in /sys/class/udc/*; do
+		[ -e "$path" ] || continue
+		udc=${path##*/}
+		break
+	done
+	[ -z "$udc" ] || break
+	i=$((i + 1))
+	sleep 1
+done
+[ -n "$udc" ] || { echo "PIANO_USB: mode=$mode no UDC"; exit 1; }
+echo "$udc" >"$g/UDC"
+echo "<6>PIANO_USB: mode=$mode serial=$serial udc=$udc" >/dev/kmsg
+if [ "$mode" = ncm ]; then
+	ip link set usb0 up
+	ip address add "$PIANO_DEVICE_IP/24" dev usb0
+	cat > /run/udhcpd.conf <<EOF
+start $PIANO_HOST_IP
+end $PIANO_HOST_IP
+interface usb0
+lease_file /run/udhcpd.leases
+pidfile /run/udhcpd.pid
+max_leases 1
+option subnet 255.255.255.0
+EOF
+	touch /run/udhcpd.leases
+	udhcpd /run/udhcpd.conf
+fi
