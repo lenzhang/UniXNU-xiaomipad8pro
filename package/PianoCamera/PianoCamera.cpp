@@ -1024,6 +1024,7 @@ class Ops {
     return length >= iova::kPageBytes && pianoram::pageManaged(pa) ? pa : 0;
   }
   static uint64_t dmaPage(const Dma &d, uint32_t off) { return backingPage(d.cookie, off); }
+  static uint64_t dmaTablePage(const Dma &d, uint32_t off) { return backingPage(d.tableCookie, off); }
   static uint64_t dmaSharedPage(const Dma &d, uint32_t off) { return backingPage(d.sharedCookie, off); }
   static void releaseDma(Dma d)
   {
@@ -1061,25 +1062,21 @@ class Ops {
     backing.pa = dmaPage(backing, 0);
 
     const uint64_t tableBytes = (iova::tableBytes(windowBytes) + PAGE_SIZE - 1) & ~uint64_t(PAGE_SIZE - 1);
-    auto *table = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-        kernel_task, options | IOOptionBits(kIOMemoryPhysicallyContiguous), tableBytes, 0x0000fffffffff000ull);
+    auto *table = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, tableBytes, PAGE_SIZE);
     if (!table || table->prepare() != kIOReturnSuccess) {
       if (table) table->release();
       releaseDma(backing);
       return false;
     }
     backing.tableCookie = table;
-    IOByteCount length = 0;
-    backing.tablePa = table->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
     backing.tables = static_cast<uint64_t *>(table->getBytesNoCopy());
-    if (!backing.cpu || !backing.pa || !backing.tables || !backing.tablePa || length < tableBytes ||
-        !pianoram::rangeManaged(backing.tablePa, tableBytes)) {
+    if (!backing.cpu || !backing.pa || !backing.tables || !dmaTablePage(backing, 0)) {   // buildWindow asks for the rest
       ::note("dma: unusable frame backing or table layout");
       releaseDma(backing);
       return false;
     }
     ::note("dma: leased %llu bytes on demand, first page %#llx, tables %#llx", (unsigned long long)bytes,
-           (unsigned long long)backing.pa, (unsigned long long)backing.tablePa);
+           (unsigned long long)backing.pa, (unsigned long long)dmaTablePage(backing, 0));
     out = backing;
     return true;
   }

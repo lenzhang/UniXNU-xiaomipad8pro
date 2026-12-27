@@ -288,8 +288,7 @@ inline const char *streamFailureName(StreamFailure f)
 struct Dma {
   uint64_t pa = 0, bytes = 0;
   uint8_t *cpu = nullptr;
-  uint64_t tablePa = 0;
-  uint64_t *tables = nullptr;
+  uint64_t *tables = nullptr;   // contiguous for the CPU alone (Ops::dmaTablePage)
   void *cookie = nullptr;
   void *tableCookie = nullptr;
   uint8_t *sharedCpu = nullptr;
@@ -1054,7 +1053,8 @@ class Stream {
     const uint64_t paLimit = 1ull << iova::kPaBits[plan_.window.pasize];
     {
       iova::Window w;
-      if (!iova::buildWindow(w, d_.tables, d_.tablePa, uint32_t(r_.bytes), kIovaWindowBase, paLimit,
+      if (!iova::buildWindow(w, d_.tables, [this](uint32_t off) { return ops.dmaTablePage(d_, off); }, uint32_t(r_.bytes),
+                             kIovaWindowBase, paLimit,
                              [this, privateOffset](uint32_t off) {
                                return off < privateOffset ? ops.dmaSharedPage(d_, off) : ops.dmaPage(d_, off - privateOffset);
                              },
@@ -1077,7 +1077,7 @@ class Stream {
         return fail(kStepL3Memory, StreamFailure::refused, "SMMU route changed while acquiring backing");
       u_.route = true;
       unsigned spins = 0;
-      const char *e = iova::apply(plan_.window, kCamStream, d_.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },
+      const char *e = iova::apply(plan_.window, kCamStream, w.tablePa, [this](uint32_t off) { return ops.rd(kSmmu + off); },
                                   [this](uint32_t off, uint32_t v) { put(kSmmu + off, v, "SMMU: the window"); },
                                   [this, &spins]() {
                                     ops.udelay(1);

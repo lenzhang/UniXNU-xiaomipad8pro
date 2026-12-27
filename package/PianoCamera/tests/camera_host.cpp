@@ -516,6 +516,13 @@ struct Board {
     s.masterScl = pulled(scl) && !ourLow(scl);
     s.update();
   }
+  // The table pages lie apart in physical memory, as the allocator gives them: a page of something else after each.
+  uint64_t tablePagePa(uint32_t off) const { return tablePa + 2ull * (off & ~4095u); }
+  const uint64_t *tableAt(uint64_t pa) const
+  {
+    const uint64_t at = pa - tablePa;
+    return pa < tablePa || at % 8192 || at / 2 + 4096 > tableMem.size() * 8 ? nullptr : tableMem.data() + at / 16;
+  }
   // Our window is live: the camera stream's group valid and translating through a bank with translation on and our table.
   bool windowLive() const
   {
@@ -1099,16 +1106,17 @@ struct Board {
       if (!(v(cb) & 1u)) return (v(kSmmu + 0x1800 + 4 * b) & 1u) ? bus : bus & 0xffffffffull;
       if (bus >> 32) return 0;
       const uint64_t ttbr = uint64_t(v(cb + 0x20)) | uint64_t(v(cb + 0x24) & 0xffffu) << 32;
-      if (ttbr < tablePa || ttbr + 8192 > tablePa + tableMem.size() * 8) return 0;
-      const uint64_t l1 = tableMem[(ttbr - tablePa) / 8 + ((bus >> 30) & 3)];
+      const uint64_t *l1Page = tableAt(ttbr);
+      if (!l1Page) return 0;
+      const uint64_t l1 = l1Page[(bus >> 30) & 3];
       if ((l1 & 3) != 3) return 0;
-      const uint64_t l2pa = l1 & 0x0000fffffffff000ull;
-      if (l2pa < tablePa || l2pa + 4096 > tablePa + tableMem.size() * 8) return 0;
-      const uint64_t l2 = tableMem[(l2pa - tablePa) / 8 + ((bus >> 21) & 511)];
+      const uint64_t *l2Page = tableAt(l1 & iova::kOutMask);
+      if (!l2Page) return 0;
+      const uint64_t l2 = l2Page[(bus >> 21) & 511];
       if ((l2 & 3) != 3) return 0;
-      const uint64_t l3pa = l2 & iova::kOutMask;
-      if (l3pa < tablePa || l3pa + 4096 > tablePa + tableMem.size() * 8) return 0;
-      const uint64_t leaf = tableMem[(l3pa - tablePa) / 8 + ((bus >> 12) & 511)];
+      const uint64_t *l3Page = tableAt(l2 & iova::kOutMask);
+      if (!l3Page) return 0;
+      const uint64_t leaf = l3Page[(bus >> 12) & 511];
       return (leaf & 3) == 3 && (leaf >> 11 & 1) ? (leaf & iova::kOutMask) | (bus & 0xfff) : 0;   // Wi-Fi's window shares these addresses: a global leaf is no route
     }
     return 0;   // unmatched: USFCFG faults it
@@ -1570,20 +1578,20 @@ struct TestOps {
     d.cookie = &b;
     if (tables) {
       b.tableMem.assign(iova::tableBytes(uint32_t(bytes)) / 8, 0x1234567812345678ull);
-      d.tablePa = b.tablePa;
       d.tables = b.tableMem.data();
     }
     ++b.allocs;
     return true;
   }
   uint32_t invalidDmaOffset = UINT32_MAX;
+  uint32_t invalidTableOffset = UINT32_MAX;
+  uint64_t dmaTablePage(const Dma &, uint32_t off) const { return off == invalidTableOffset ? 0 : b.tablePagePa(off); }
   uint64_t dmaPage(const Dma &d, uint32_t off) const { return off == invalidDmaOffset ? 0 : d.pa + off; }
   bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
   {
     CHECK(b.sharedMem.size() == kLiveRingBytes && !dmaReserve.ready());
     if (!dmaAlloc(privateBytes, false, d)) return false;
     b.tableMem.assign(iova::tableBytes(windowBytes) / sizeof(uint64_t), 0);
-    d.tablePa = b.tablePa;
     d.tables = b.tableMem.data();
     d.sharedCpu = b.sharedMem.data();
     d.sharedCookie = &b.sharedMem;
@@ -2421,6 +2429,8 @@ static void testTables()
 
 // ========================================================================================================== level 3
 // The board as c1 found it, with the camera AHB's source on the XO (a consistent state: PLL0 is off).
+// A window's table pages one after another from pa.
+static auto tablesAt(uint64_t pa) { return [pa](uint32_t off) { return pa + off; }; }
 struct L3Rig : Rig {
   L3Rig()
   {
@@ -2696,7 +2706,7 @@ static void testSmmuOasGate()
       return managed[(offset / iova::kPageBytes) % 3] + offset % blockBytes;
     };
     iova::Window window;
-    CHECK(iova::buildWindow(window, tables, managed[0] + (1u << 20), bytes, kIovaWindowBase, 1ull << 36,
+    CHECK(iova::buildWindow(window, tables, tablesAt(managed[0] + (1u << 20)), bytes, kIovaWindowBase, 1ull << 36,
                             [&](uint32_t off) {
                               const uint64_t pa = scatter(off);
                               return pianoram::pageManaged(pa, managedPage) ? pa : 0;
@@ -2706,7 +2716,7 @@ static void testSmmuOasGate()
     CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
     CHECK(iova::translate(window, kIovaWindowBase + bytes) == 0);
     for (uint64_t bad : firmware) {
-      CHECK(!iova::buildWindow(window, tables, managed[0], bytes, kIovaWindowBase, 1ull << 36,
+      CHECK(!iova::buildWindow(window, tables, tablesAt(managed[0]), bytes, kIovaWindowBase, 1ull << 36,
                                [&](uint32_t off) {
                                  const uint64_t pa = off == kIovaBlockBytes ? bad : scatter(off);
                                  return pianoram::pageManaged(pa, managedPage) ? pa : 0;
@@ -3883,15 +3893,15 @@ static void testInvalidWindow()
   uint64_t pages[iova::tableBytes(kIovaBlockBytes) / 8] = {};
   iova::Window window;
   const auto top = [](uint32_t off) { return (1ull << 48) - kIovaBlockBytes + off; };
-  CHECK(!iova::buildWindow(window, pages, UINT64_MAX - 4095, kIovaBlockBytes, kIovaWindowBase, 1ull << 48, top));
-  CHECK(!iova::buildWindow(window, pages, 0x1000, kIovaBlockBytes, kIovaWindowBase, 1ull << 36, top));
-  CHECK(!iova::buildWindow(window, pages, (1ull << 36) - 4096, kIovaBlockBytes, kIovaWindowBase, 1ull << 36,
+  CHECK(!iova::buildWindow(window, pages, tablesAt(UINT64_MAX - 4095), kIovaBlockBytes, kIovaWindowBase, 1ull << 48, top));
+  CHECK(!iova::buildWindow(window, pages, tablesAt(0x1000), kIovaBlockBytes, kIovaWindowBase, 1ull << 36, top));
+  CHECK(!iova::buildWindow(window, pages, tablesAt((1ull << 36) - 4096), kIovaBlockBytes, kIovaWindowBase, 1ull << 36,
                            [](uint32_t off) { return 0x880000000ull + off; }));
-  CHECK(iova::buildWindow(window, pages, 0x1000, kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
+  CHECK(iova::buildWindow(window, pages, tablesAt(0x1000), kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
   CHECK(iova::translate(window, iova::kWindowEnd - 1) == (1ull << 48) - 1);
   CHECK(iova::translate(window, iova::kWindowEnd) == 0);
-  CHECK(!iova::buildWindow(window, pages, 0x1000, 2 * kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
-  CHECK(!iova::buildWindow(window, pages, 0x1000, 4096, kIovaWindowBase, 1ull << 48, [](uint32_t) { return 0x880000001ull; }));
+  CHECK(!iova::buildWindow(window, pages, tablesAt(0x1000), 2 * kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes, 1ull << 48, top));
+  CHECK(!iova::buildWindow(window, pages, tablesAt(0x1000), 4096, kIovaWindowBase, 1ull << 48, [](uint32_t) { return 0x880000001ull; }));
   iova::Plan plan;
   auto read = [](uint32_t) { return 0u; };
   auto write = [](uint32_t, uint32_t) { CHECK(false); };
@@ -3930,7 +3940,7 @@ static void testModeLayouts()
     CHECK(frameLayout(mode.width, mode.height, layout));
     CHECK(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
     CHECK(!(layout.stride & 15u) && layout.arena - layout.payload >= (256u << 10));
-    CHECK(iova::buildWindow(window, pages.data(), 0x1000, layout.arena, kIovaWindowBase, 1ull << 36,
+    CHECK(iova::buildWindow(window, pages.data(), tablesAt(0x1000), layout.arena, kIovaWindowBase, 1ull << 36,
                             [](uint32_t off) { return pa + off; }));
     CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
     CHECK(iova::translate(window, kIovaWindowBase) == pa);
@@ -3977,10 +3987,11 @@ static void testStartUnwind()
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
     CHECK(r.b.allocs == 1 && r.b.frees == 1 && !r.b.smmuStores && r.b.violations.empty());
   }
-  {
+  for (bool table : {false, true}) {   // one unusable page of the frame or of the tables: refused before any SMMU store
     L3Rig missing;
     missing.ops.reserveDma();
-    missing.ops.invalidDmaOffset = kIovaBlockBytes + iova::kPageBytes;
+    if (table) missing.ops.invalidTableOffset = 3 * iova::kPageBytes;
+    else missing.ops.invalidDmaOffset = kIovaBlockBytes + iova::kPageBytes;
     const auto result = missing.run(Sensor::front);
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
     CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.ops.dmaReserve.ready());

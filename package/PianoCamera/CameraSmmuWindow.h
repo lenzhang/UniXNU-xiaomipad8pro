@@ -68,7 +68,7 @@ inline bool fitsPhysical(uint64_t pa, uint64_t bytes, uint64_t limit)
 
 struct Window {
   const uint64_t *tables = nullptr;
-  uint64_t tablePa = 0;
+  uint64_t tablePa = 0;   // the L1 page's
   uint32_t base = 0, bytes = 0;
 };
 
@@ -76,16 +76,21 @@ struct MapAllPages {
   bool operator()(uint32_t) const { return true; }
 };
 
-// pageAt returns the physical backing of each mapped 4 KiB arena offset, or zero if it is unusable.
-template <class PageAt, class Mapped = MapAllPages>
-inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t bytes, uint32_t base,
+// The table pages are contiguous for the CPU alone: tableAt returns the physical address of each one's byte offset, pageAt that of
+// each mapped 4 KiB arena offset; either returns zero for a page that is unusable.
+template <class TableAt, class PageAt, class Mapped = MapAllPages>
+inline bool buildWindow(Window &w, uint64_t *tables, TableAt tableAt, uint32_t bytes, uint32_t base,
                         uint64_t outputLimit, PageAt pageAt, Mapped mapped = {})
 {
   w = {};
-  if (outputLimit > kDescriptorPaLimit || !tables || !pianoram::pageAligned(tablePa) ||
+  if (outputLimit > kDescriptorPaLimit || !tables ||
       (base & (kIovaBlockBytes - 1)) || base >= kWindowEnd || !bytes || bytes > kWindowEnd - base ||
-      !pianoram::pageAligned(bytes) || !fitsPhysical(tablePa, tableBytes(bytes), outputLimit))
+      !pianoram::pageAligned(bytes))
     return false;
+  for (uint32_t off = 0; off < tableBytes(bytes); off += kPageBytes) {
+    const uint64_t pa = tableAt(off);
+    if (!pianoram::pageAligned(pa) || !fitsPhysical(pa, kPageBytes, outputLimit)) return false;
+  }
 
   const uint64_t words = tableBytes(bytes) / sizeof(*tables);
   for (uint64_t i = 0; i < words; ++i) tables[i] = 0;
@@ -98,20 +103,20 @@ inline bool buildWindow(Window &w, uint64_t *tables, uint64_t tablePa, uint32_t 
     leaves[off / kPageBytes] = pageDesc(pa);
   }
   for (uint32_t i = 0; i * kIovaBlockBytes < bytes; ++i)
-    tables[kTableEntries + first + i] = tableDesc(tablePa + uint64_t(2 + i) * kPageBytes);
-  tables[0] = tableDesc(tablePa + kPageBytes);
-  w = {tables, tablePa, base, bytes};
+    tables[kTableEntries + first + i] = tableDesc(tableAt((2 + i) * kPageBytes));
+  tables[0] = tableDesc(tableAt(kPageBytes));
+  w = {tables, tableAt(0), base, bytes};
   return true;
 }
 
 inline uint64_t translate(const Window &w, uint64_t iova)
 {
-  if (!w.tables || iova >= kWindowEnd || w.tables[0] != tableDesc(w.tablePa + kPageBytes)) return 0;
+  if (!w.tables || iova >= kWindowEnd || (w.tables[0] & 3) != kDescTable) return 0;
   const uint32_t slot = uint32_t(iova / kIovaBlockBytes);
   const uint32_t first = w.base / kIovaBlockBytes;
   if (slot < first || (slot - first) * kIovaBlockBytes >= w.bytes) return 0;
   const uint32_t page = 2 + slot - first;
-  if (w.tables[kTableEntries + slot] != tableDesc(w.tablePa + uint64_t(page) * kPageBytes)) return 0;
+  if ((w.tables[kTableEntries + slot] & 3) != kDescTable) return 0;
   const uint64_t leaf = w.tables[page * kTableEntries + ((iova >> 12) & (kTableEntries - 1))];
   return (leaf & 3) == kDescPage ? (leaf & kOutMask) | (iova & (kPageBytes - 1)) : 0;
 }

@@ -110,7 +110,7 @@ class DmaPath {
     regs_[iova::kIdr2 / 4] = iova::kIdr2Ptfs4k | 2u << 4;
     regs_[iova::s2crOffset(0) / 4] = kS2crFault;
     regs_[iova::cbarOffset(0) / 4] = iova::kCbarStage1;
-    reserve_.install({kTargetPa, kPianoCameraSlotBytes, backing_.get(), kTablePa, tables_.data(), this});
+    reserve_.install({kTargetPa, kPianoCameraSlotBytes, backing_.get(), tables_.data(), this});
   }
 
   void map(uint32_t arena)
@@ -119,9 +119,9 @@ class DmaPath {
     assert(reserve_.take(arena, true, lease_));
     route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
-    assert(iova::buildWindow(window_, lease_.tables, lease_.tablePa, arena, kIovaWindowBase, 1ull << 40,
+    assert(iova::buildWindow(window_, lease_.tables, [](uint32_t off) { return kTablePa + off; }, arena, kIovaWindowBase, 1ull << 40,
                              [this](uint32_t off) { return lease_.pa + off; }));
-    assert(!iova::apply(route_.window, kCamStream, lease_.tablePa, read(), write(), [] { return true; }));
+    assert(!iova::apply(route_.window, kCamStream, kTablePa, read(), write(), [] { return true; }));
     assert(iova::translate(window_, kIovaWindowBase) == kTargetPa);
     assert(iova::translate(window_, kIovaWindowBase + arena - 1) == kTargetPa + arena - 1);
     assert(iova::translate(window_, kIovaWindowBase + arena) == 0);
@@ -506,7 +506,7 @@ void testGeometry()
 {
   std::array<uint64_t, 1024> tables{};
   DmaLease reserve;
-  reserve.install({0, kPianoCameraSlotBytes, nullptr, 0, tables.data(), &reserve});
+  reserve.install({0, kPianoCameraSlotBytes, nullptr, tables.data(), &reserve});
   const struct Mode {
     uint32_t width, height, stride, payload, arenaMiB;
     bool daily;
