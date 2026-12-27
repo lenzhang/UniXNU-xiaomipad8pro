@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/frametrace/FrameTrace.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4, renamed for
 // UniXNU-piano (tooling/benchmarks/FRAME-TRACE.UPSTREAM); the entry layout, the kinds up to 25 and the magic are the donor's. Kinds 26
-// and 27, SwapSubmit's b and Shown's bit 3 are Piano's: its display holds (GopDisplayHold.h) and its cursor-only programming.
+// through 28, SwapSubmit's b and Shown's bit 3 are Piano's: its display holds (GopDisplayHold.h), cursor-only programming and timed
+// presentation's request/decision (GopTimedPresent.h).
 // Frame timeline ring shared by the GPU (PianoA830) and display (NativeGopDisplay) drivers and read by tooling/benchmarks.
 //
 // Off by default. While off, a trace point costs one relaxed load of the ring's `on` word and a predicted branch: no clock read,
@@ -44,6 +45,8 @@ enum {
   kPianoTraceUnfinished = 25,   // a: content, b: fence, c: bit0 refresh | (total << 8)
   kPianoTraceHoldTake = 26,     // a: display hold ticket (WindowServer committed a frame whose GPU work is not submitted yet), b: holds now
   kPianoTraceHoldEnd = 27,      // a: ticket, b: 0 its work was submitted, 1 it failed, 2 its task left, c: the oldest hold left (0: none)
+  kPianoTraceSwapPace = 28,     // a: swap id, b: requested presentation's continuous ticks (low 32), c: goptimed::Decision
+                                // (0 due, 1 early, 2 needs phase, 3 ordinary unphased, 4 latch escape) | 0x100 when phase was usable
 };
 
 typedef struct PianoTraceEntry {

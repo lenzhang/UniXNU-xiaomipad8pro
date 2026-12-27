@@ -149,6 +149,20 @@ static void testCalibratedPrediction()
     assert(decide(nearEdge, clock) == Decision::NeedsPhase);
 }
 
+static void testTraceFields()
+{
+    constexpr uint64_t requested = 0x123456789abcdef0ull;
+    constexpr Decision decisions[] = {Decision::Due, Decision::Early, Decision::NeedsPhase, Decision::OrdinaryUnphased,
+                                      Decision::LatchEscape};
+    for (const auto decision : decisions) {
+        const auto plain = traceFields(requested, decision, false);
+        assert(plain.requested == 0x9abcdef0u && plain.decision == uint32_t(decision));
+        const auto phased = traceFields(requested, decision, true);
+        assert(phased.requested == plain.requested && phased.decision == (plain.decision | kTracePhased));
+        assert(deferred(decision) == (decision == Decision::Early || decision == Decision::NeedsPhase));
+    }
+}
+
 int main()
 {
     testRequestedTime();
@@ -157,5 +171,6 @@ int main()
     testPeriodEstimator();
     testRearmWithPendingIrq();
     testCalibratedPrediction();
-    std::puts("NativeGopDisplay timed-present: 6 cases passed");
+    testTraceFields();
+    std::puts("NativeGopDisplay timed-present: 7 cases passed");
 }

@@ -34,6 +34,11 @@ def main():
     ordered(display.split("void NativeGopDisplay::prepareProgrammed(", 1)[1].split("\n}", 1)[0], "job.serial = ++fPipe.serial",
             "kPianoTraceSwapProgram, at<uint32_t>(swap, kSwapID), job.fenced ? job.fence : 0, uint32_t(job.serial)",
             "admitProgrammed(swap, change)")
+    # W-260's deciding read: the target and the actual pacing decision precede either return, without changing that decision.
+    ordered(display.split("bool NativeGopDisplay::deferTimedPresent(", 1)[1].split("\n}", 1)[0],
+            "const auto decision = goptimed::decide(requested, clock)", "goptimed::traceFields(requested, decision, phased)",
+            "kPianoTraceSwapPace, at<uint32_t>(swap, kSwapID), trace.requested, trace.decision",
+            "if (!goptimed::deferred(decision))")
     run_job = display.split("bool NativeGopDisplay::runJob(", 1)[1].split("bool NativeGopDisplay::directProducerReady(", 1)[0]
     ordered(run_job, "runCursorJob(", "if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered))",
             "if (!*flipped && plan.count)",

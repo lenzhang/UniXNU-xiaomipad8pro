@@ -18,6 +18,19 @@ constexpr bool deferred(Decision decision)
     return decision == Decision::Early || decision == Decision::NeedsPhase;
 }
 
+// kPianoTraceSwapPace's b/c fields. The request's stamp was ingested before the display's hold and GPU waits; tracing the decision
+// here joins that pre-existing intent to the refresh on which an otherwise eligible swap was kept queued. The low stamp bits are
+// enough to unwrap it against the trace's own monotonic timestamps. Bit 8 distinguishes a usable hardware-vblank phase from an
+// unphased decision.
+constexpr uint32_t kTracePhased = 0x100;
+struct TraceFields {
+    uint32_t requested, decision;
+};
+constexpr TraceFields traceFields(uint64_t requestedContinuous, Decision decision, bool phased)
+{
+    return {uint32_t(requestedContinuous), uint32_t(decision) | (phased ? kTracePhased : 0u)};
+}
+
 constexpr bool consecutive(uint64_t now, uint64_t last, uint64_t nominal)
 {
     if (!last || now <= last || !nominal)
