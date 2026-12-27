@@ -16,7 +16,7 @@
 #     its pages). Owner and mode are set as the manifest says, also on an unchanged file.
 #   - A job that is on (default_on in configs/userland.toml) is loaded (launchctl bootstrap) when it is not; when the owner turned
 #     it off (launchctl disable), launchd refuses the bootstrap and it stays off. A job that is off has Disabled in its plist (written
-#     by stage.py) and is never loaded here; `launchctl enable system/<label>` (an agent: gui/<uid>/<label>) turns it on for good.
+#     by stage.py); `launchctl enable system/<label>` (an agent: gui/<uid>/<label>) turns it on for good, here as at boot.
 #   - A loaded job whose files changed is restarted (kickstart -k; bootout, wait for exit, and bootstrap when its plist changed).
 #   - Agents go to the console user's session; with nobody logged in, the next login window or login loads them.
 #   - A missing directory is made one level at a time, every level 0755 root:wheel (install -d -m 755 a/b/c sets c only; a and b took the
@@ -26,7 +26,7 @@
 #     file) is made 0755 root:wheel when it is not, also on an unchanged file;
 #     --check reports such a directory.
 #   - A file this installer put in place earlier (the receipt) that the manifest no longer lists is removed, its job booted out,
-#     when it is unchanged since; anything else is left alone.
+#     when it is unchanged since; anything else is left alone, and what it had replaced stays beside it in $STATE/prev, by its sha256.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
 #     sha256 column is that target's. It is made as DEST.piano-link and renamed over DEST (mv -fh: a regular file there, ours or a
 #     kept one, is replaced; a running program keeps its mapping); owner set with chown -h. --check and the receipt compare the
@@ -136,14 +136,17 @@ placed() {
 
 valid_rows() {
   awk -F '\t' '
-    function path(s) { return s ~ /^[A-Za-z0-9._+@\/-]+$/ && s !~ /(^|\/)\.{1,2}(\/|$)|\/\/|\/$/ }
+    function path(s) {
+      sub(/^(files\/pad-install)?\/Library\/Input Methods\/PianoTouchKeyboard\.app\//, "/PianoTouchKeyboard.app/", s)
+      return s ~ /^[A-Za-z0-9._+@\/-]+$/ && s !~ /(^|\/)\.{1,2}(\/|$)|\/\/|\/$/
+    }
     /^#/ || /^$/ { next }
     NF != 10 || $1 !~ /^[a-z0-9][a-z0-9-]*$/ || $2 !~ /^(file|link|daemon|agent)$/ || $3 !~ /^[01]$/ ||
       $4 !~ /^0[0-7][0145][0145]$/ || $5 !~ /^[a-z_][a-z0-9_]*$/ || $6 !~ /^[a-z_][a-z0-9_]*$/ ||
       length($7) != 64 || $7 ~ /[^0-9a-f]/ || !path($8) || (index($8, "files/" $1 "/") != 1 &&
         !(($2 == "agent" || $2 == "daemon") && $8 == "files/pad-install" $9 &&
           $9 == "/Library/" ($2 == "agent" ? "LaunchAgents/" : "LaunchDaemons/") $10 ".plist")) ||
-      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/var\/(piano\/bluetooth-path1|ngpu\/(addons|app-library))\/)/ ||
+      !path($9) || $9 !~ /^\/(usr\/local\/|Library\/|Applications\/|private\/var\/(piano\/(bluetooth-path1|npu-dsp|direct-pure)|ngpu\/(addons|app-library))\/)/ ||
       $10 !~ /^[A-Za-z0-9._+-]+$/ || seen[tolower($9)]++ { bad = 1 }
     END { exit bad }' "$1"
 }
@@ -250,6 +253,8 @@ keep() {
 }
 
 disabled() { launchctl print-disabled "$1" 2> /dev/null | grep -Eq "\"$2\" => (disabled|true)"; }
+# enabled DOMAIN LABEL: the owner turned it on (launchctl enable), which launchd puts before the plist's Disabled
+enabled() { launchctl print-disabled "$1" 2> /dev/null | grep -Eq "\"$2\" => (enabled|false)"; }
 
 # mkdirs DIR: DIR and every missing parent, one level at a time, each 0755 (root:wheel)
 mkdirs() {
@@ -260,11 +265,11 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Library/PreferencePanes/*.prefPane/*|/Applications/PianoTabletSettings.app/*|/Applications/PianoMonitor.app/*|"/Library/Input Methods/PianoTouchKeyboard.app"/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
-    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app|PianoMonitor.app) return 0 ;; esac
+    case "${bd##*/}" in *.bundle|*.driver|*.prefPane|PianoTabletSettings.app|PianoMonitor.app|PianoTouchKeyboard.app) return 0 ;; esac
     bd=$(dirname "$bd")
   done
 }
@@ -324,6 +329,11 @@ if [ "$MODE" != --check ]; then
     exec 9>> "$STATE/install.lock"
   fi
   /usr/bin/lockf -s -t 0 9 || { say 'installer state is unavailable or another install is active'; exit 1; }
+  # An installer that was cut while it added a row left half of it. The row comes before the file it is for, so that file is as it was.
+  if [ -s "$STATE/pending.tsv" ] && [ -n "$(tail -c 1 "$STATE/pending.tsv")" ]; then
+    say 'pending.tsv: its last row was cut; dropped'
+    sed '$d' "$STATE/pending.tsv" > "$STATE/pending.tsv.write" && mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
+  fi
   for rows in receipt.tsv pending.tsv; do
     if [ -e "$STATE/$rows" ]; then
       valid_rows "$STATE/$rows" || { say "$rows has malformed or duplicate rows"; exit 1; }
@@ -354,7 +364,20 @@ receipt_row() {
 }
 
 mark_pending() {
-  receipt_row >> "$STATE/pending.tsv" || exit 1
+  # Whole rows only: a cut leaves the list as it was before or after the row.
+  { cat "$STATE/pending.tsv" && receipt_row; } > "$STATE/pending.tsv.write" &&
+    mv -fh "$STATE/pending.tsv.write" "$STATE/pending.tsv" || exit 1
+}
+
+# leave_changed DEST: the owner replaced DEST after this installer did, and the manifest drops it. Theirs stays. The copy of the file
+# from before moves aside under its own sha256: were it still in place, the next take-over would count DEST as saved and lose theirs.
+leave_changed() {
+  original=$STATE/prev$1
+  if [ -e "$original" ] || [ -L "$original" ]; then
+    sig=$(fingerprint "$original") || return 1
+    mv -fh "$original" "$original.${sig##* }" || return 1
+  fi
+  rm -f "$STATE/prev-sha256$1"
 }
 
 restore_original() {
@@ -515,7 +538,13 @@ if [ "$MODE" != --check ]; then
       fi
       if [ -e "$dst" ] || [ -L "$dst" ]; then
         if ! placed "$kind" "$dst" "$want"; then
-          say "$dest: no longer in the manifest, but changed since it was installed: left"
+          if leave_changed "$dest"; then
+            say "$dest: no longer in the manifest, but changed since it was installed: left"
+          else
+            say "$dest: changed since it was installed; its saved original could not be moved aside: receipt kept"
+            receipt_row >> "$STATE/receipt.tsv.new" || exit 1
+            FAILED=1
+          fi
           continue
         fi
       fi
@@ -639,6 +668,7 @@ while IFS=$TAB read -r unit kind on mode owner group want staged dest label; do
     [ "$on" = 1 ] && say "$label: an agent; nobody is logged in: the next login window or login loads it"
     continue
   fi
+  if [ "$on" = 0 ] && [ "$unit" != piano-boot-quiet ] && enabled "$d" "$label"; then on=1; fi
   if [ "$MODE" = --check ]; then
     if loaded "$d" "$label"; then say "$label: loaded in $d"
     elif [ "$on" = 1 ] && disabled "$d" "$label"; then say "$label: on in the manifest, turned off by the owner (launchctl disable)"
