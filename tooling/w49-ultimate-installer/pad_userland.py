@@ -39,7 +39,7 @@ LIVE_SCRIPT_SHA = "ddb780ff3ed1df0f3953bedb75b91640eee9310a53c024ca6bed750bcc043
 # Use its fixed counterpart for live deployment of that release, while keeping
 # the staged bytes pinned by its release and rollback manifests.
 RELEASE_SCRIPT_BASE = "a6e1ca5c5f5ecc0bada4c566ae1ff20cb071c327e33f7c2f754bdad98bbbffb3"
-RELEASE_SCRIPT_SHA = "4c3c1dbab8aa80b124c8fb947ce9f2fe9a6e0875a951fe6089dc84cc2ef29553"
+RELEASE_SCRIPT_SHA = "235b044f930c78b8a28304fe67e44975be3a8fb000d1474d559c1a63d22dd8c3"
 
 
 @dataclass(frozen=True)
