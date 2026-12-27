@@ -200,7 +200,8 @@ void renderRetirementCase(id<MTLDevice> device, void* plugin, std::string_view s
     auto presented = dispatch_semaphore_create(0);
     auto scheduled = dispatch_semaphore_create(0);
     struct Order {
-        std::atomic<unsigned> completed{0}, presented{0}, scheduled{0};
+        std::atomic<unsigned> completed{0}, presented{0};
+        std::atomic<unsigned> scheduled[2]{};   // by queue: each has its own scheduled handlers
     };
     auto order = std::make_shared<Order>();
     const auto issue = [&](id<MTLCommandQueue> queue, unsigned sequence) {
@@ -217,7 +218,8 @@ void renderRetirementCase(id<MTLDevice> device, void* plugin, std::string_view s
         };
         [cb presentDrawable:drawable];
         [cb addScheduledHandler:^(id<MTLCommandBuffer>) {
-            order->scheduled = order->scheduled * 10 + sequence;
+            auto& heard = order->scheduled[sequence == 2];
+            heard = heard * 10 + sequence;
             dispatch_semaphore_signal(scheduled);
         }];
         [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
@@ -271,8 +273,9 @@ void renderRetirementCase(id<MTLDevice> device, void* plugin, std::string_view s
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::steady_clock::now() - began).count();
-    require(order->completed == (count == 1 ? 1u : 123u) && order->scheduled == order->completed,
-            "handlers preserve issue order across two queues and within one queue");
+    require(order->completed == (count == 1 ? 1u : 123u) && order->scheduled[0] == (count == 1 ? 1u : 13u) &&
+            order->scheduled[1] == (count == 1 ? 0u : 2u),
+            "completed handlers preserve issue order across two queues, scheduled ones within each");
     for (id<MTLCommandBuffer> cb in commands)
         require(cb.status == (failed ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted),
                 "exact fence outcome reaches each command");
