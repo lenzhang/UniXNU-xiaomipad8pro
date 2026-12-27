@@ -28,7 +28,7 @@
 enum { kRank = 8, kMaxText = 64 << 20, kMaxDepth = 32, kMaxOps = 100000, kMaxBuilt = 400000 };
 
 typedef struct { const char *p; int n; } Str;
-typedef enum { tOther, tString, tBool, tInt8, tUInt8, tInt32, tUInt64, tFloat16, tFloat32 } DType;
+typedef enum { tOther, tString, tBool, tInt8, tUInt8, tInt16, tUInt16, tInt32, tUInt64, tFloat16, tFloat32 } DType;
 typedef struct { DType t; int rank; long long d[kRank]; } Type;          // a dimension of -1 is not fixed
 
 typedef struct { Type type; const char *text; Str blob; long long off; } Lit;   // text: after the bracket; or a place in the weight file
@@ -158,7 +158,7 @@ static void skip_closed(B *b, char close)
 
 static DType dtype(Str s)
 {
-    static const struct { const char *n; DType t; } known[] = {{"string", tString}, {"bool", tBool}, {"int8", tInt8}, {"uint8", tUInt8}, {"int32", tInt32},
+    static const struct { const char *n; DType t; } known[] = {{"string", tString}, {"bool", tBool}, {"int8", tInt8}, {"uint8", tUInt8}, {"int16", tInt16}, {"uint16", tUInt16}, {"int32", tInt32},
         {"uint64", tUInt64}, {"fp16", tFloat16}, {"fp32", tFloat32}};
     for (size_t i = 0; i < sizeof known / sizeof known[0]; i++) if (is(s, known[i].n)) return known[i].t;
     return tOther;
@@ -527,6 +527,8 @@ static float *numbers(B *b, const Lit *l, long long *count)
     return out;
 }
 
+static long long count_of(const SV *s) { long long n = 1; for (int i = 0; i < s->rank; i++) n *= s->d[i]; return n; }
+
 // ---- operation parameters
 
 static const Arg *arg(const Op *o, const char *name) { for (int i = 0; i < o->n_args; i++) if (is(o->arg[i].name, name)) return &o->arg[i]; return NULL; }
@@ -543,12 +545,21 @@ static const Lit *constant(B *b, const Op *o, const char *name, int required)
     if (!l) die(b, "%s: %s is not a constant", b->where, name);
     return l;
 }
-// Integers (or booleans) of a constant parameter; -1 when it is absent.
+static int whole(DType t) { return t == tInt8 || t == tUInt8 || t == tInt16 || t == tUInt16 || t == tInt32; }
+// Integers (or booleans) of a constant parameter, or numbers that follow from the shapes (known()); -1 when it is absent.
 static int ints(B *b, const Op *o, const char *name, long long *out, int max)
 {
+    const Arg *a = arg(o, name);
+    const Val *made = a && a->kind == aRef ? find(b, a->ref) : NULL;
+    if (made && !made->lit && made->sv.node < 0 && made->sv.data && whole(made->type.t)) {
+        const long long n = count_of(&made->sv);
+        if (n > max) die(b, "%s: %s has too many values", b->where, name);
+        for (long long i = 0; i < n; i++) out[i] = (long long)made->sv.data[i];
+        return (int)n;
+    }
     const Lit *l = constant(b, o, name, 0);
     if (!l) return -1;
-    if (l->type.t != tInt32 && l->type.t != tBool && l->type.t != tUInt8 && l->type.t != tInt8) die(b, "%s: %s is not whole numbers", b->where, name);
+    if (!whole(l->type.t) && l->type.t != tBool) die(b, "%s: %s is not whole numbers", b->where, name);
     const long long n = elements(&l->type);
     if (n < 0 || n > max) die(b, "%s: %s has too many values", b->where, name);
     if (l->blob.p) {
@@ -589,8 +600,6 @@ static Str string(B *b, const Op *o, const char *name, const char *fallback)
 }
 
 // ---- values and units
-
-static long long count_of(const SV *s) { long long n = 1; for (int i = 0; i < s->rank; i++) n *= s->d[i]; return n; }
 
 static void check(B *b, const Val *v, const SV *s)
 {
@@ -667,7 +676,7 @@ static SV read_arg(B *b, const Arg *a, const char *what)
         return s;
     }
     if (v && !v->lit) {
-        if (v->sv.node < 0) die(b, "%s: %s (%.*s) is not available", b->where, what, v->name.n > 60 ? 60 : v->name.n, v->name.p);
+        if (v->sv.node < 0 && !v->sv.data) die(b, "%s: %s (%.*s) is not available", b->where, what, v->name.n > 60 ? 60 : v->name.n, v->name.p);
         return v->sv;
     }
     const Lit *l = literal(b, a);
@@ -1300,6 +1309,40 @@ static SV reduction(B *b, const Op *o, int sub)
     return out;
 }
 
+// The last dimensions of x as rows: each less its mean and by the root of its variance, then times gamma plus beta.
+static SV layer_norm(B *b, const Op *o)
+{
+    SV x = operand(b, o, "x");
+    long long axes[kRank], g[3];
+    int bits = 0;
+    const int n = ints(b, o, "axes", axes, kRank);
+    for (int i = 0; i < n; i++) { const long long a = axes[i] < 0 ? axes[i] + x.rank : axes[i]; if (a < 0 || a >= x.rank) die(b, "%s: axes", b->where); bits |= 1 << a; }
+    if (n < 1 || bits != ((1 << x.rank) - 1) - ((1 << (x.rank - n)) - 1)) die(b, "%s: axes that are not the last ones", b->where);
+    group(x.d, x.rank, (Split){x.rank > n ? x.rank - n - 1 : 0, x.rank - n}, g);
+    if (g[0] > kMaxDim || g[1] > kMaxDim || g[2] > kMaxDim) die(b, "%s: tensor size", b->where);
+    const float eps = (float)real(b, o, "epsilon", 1e-5);
+    if (!(eps > 0)) die(b, "%s: epsilon", b->where);              // the DSP would take one of its own
+    const int k = add_unit(b, kNorm, as_node(b, &x, g[0], g[1], g[2]), g[0], g[1], g[2]);
+    b->u[k].lo = eps;
+    SV y = result(&x, k);
+    if (arg(o, "gamma")) y = elementwise(b, kMul, y, operand(b, o, "gamma"));
+    return arg(o, "beta") ? elementwise(b, kAdd, y, operand(b, o, "beta")) : y;
+}
+
+// select(cond = equal(x, a number), a = a number, b = x): x with that number replaced. The only comparison that is read.
+static SV replace(B *b, const Op *o)
+{
+    const Arg *c = arg(o, "cond"), *other = arg(o, "b");
+    const Val *v = c && c->kind == aRef ? find(b, c->ref) : NULL;
+    const Op *e = v && v->op >= 0 && v->bound < 0 && is(b->op[v->op].name, "equal") ? &b->op[v->op] : NULL;
+    const Arg *x = e ? arg(e, "x") : NULL;
+    if (!x || x->kind != aRef || !other || other->kind != aRef || !same(x->ref, other->ref)) die(b, "%s: a selection that does not replace a number", b->where);
+    const float what = (float)real(b, e, "y", NAN), with = (float)real(b, o, "a", NAN);
+    if (isnan(what) || isnan(with)) die(b, "%s: a selection that does not replace a number", b->where);
+    const SV s = operand(b, o, "b");
+    return neuron(b, &s, kReplace, what, with);
+}
+
 static SV linear(B *b, const Op *o)
 {
     const SV x = operand(b, o, "x"), weight = operand(b, o, "weight");
@@ -1371,6 +1414,56 @@ static void set(B *b, Val *v, SV s)
     v->sv = s;
 }
 
+// Whole numbers that follow from the shapes: they stay numbers, for the parameters of later operations.
+static void known(B *b, Val *v, SV s)
+{
+    const size_t bytes = (size_t)count_of(&s) * sizeof(float);
+    check(b, v, &s);
+    if (s.node >= 0 || !s.data || !whole(v->type.t) || count_of(&s) > kMaxInputs) die(b, "%s: whole numbers that are computed", b->where);
+    s.data = memcpy(take(b, &b->keep, bytes), s.data, bytes);
+    v->sv = s;
+}
+// One dimension of a tensor's shape, all of them put together again, and conversions between.
+static int whole_numbers(B *b, const Op *o, Val *v)
+{
+    float at[kMaxInputs];
+    long long which[kMaxInputs];
+    SV s = {.rank = 1, .node = -1, .data = at};
+    if (is(o->name, "shape")) {
+        const SV x = operand(b, o, "x");
+        s.d[0] = x.rank;
+        for (int i = 0; i < x.rank; i++) at[i] = (float)x.d[i];
+    } else if (is(o->name, "gather") && whole(v->type.t)) {
+        const SV x = operand(b, o, "x");
+        const int n = ints(b, o, "indices", which, kMaxInputs);
+        if (x.node >= 0 || !x.data || x.rank != 1 || n < 1 || integer(b, o, "axis", 0) || integer(b, o, "batch_dims", 0)) die(b, "%s: whole numbers that are computed", b->where);
+        for (int i = 0; i < n; i++) {
+            const long long k = which[i] < 0 ? which[i] + x.d[0] : which[i];
+            if (k < 0 || k >= x.d[0]) die(b, "%s: indices", b->where);
+            at[i] = x.data[k];
+        }
+        s.rank = v->type.rank ? 1 : 0; s.d[0] = n;
+        if (!s.rank && n != 1) die(b, "%s: indices", b->where);
+    } else if (is(o->name, "concat") && whole(v->type.t)) {
+        const Arg *a = arg(o, "values");
+        long long n = 0;
+        if (!a || a->kind != aTuple || integer(b, o, "axis", 0) || integer(b, o, "interleave", 0)) die(b, "%s: operands", b->where);
+        for (int i = 0; i < a->n_items; i++) {
+            const SV x = read_arg(b, &a->item[i], "values");
+            const long long k = count_of(&x);
+            if (x.node >= 0 || !x.data || x.rank > 1 || n + k > kMaxInputs) die(b, "%s: whole numbers that are computed", b->where);
+            memcpy(at + n, x.data, (size_t)k * sizeof *at);
+            n += k;
+        }
+        s.d[0] = n;
+    } else if (is(o->name, "cast") && whole(v->type.t)) {
+        s = operand(b, o, "x");
+        if (s.node < 0) for (long long i = 0; i < count_of(&s); i++) if (s.data[i] != truncf(s.data[i]) || fabsf(s.data[i]) > 0x1p24f) die(b, "%s: whole numbers", b->where);
+    } else return 0;
+    known(b, v, s);
+    return 1;
+}
+
 static void translate(B *b, const Op *o)
 {
     static const struct { const char *name; int sub; } elt[] = {{"add", kAdd}, {"sub", kSub}, {"mul", kMul}, {"real_div", kDiv}, {"maximum", kMax}, {"minimum", kMin}};
@@ -1389,6 +1482,7 @@ static void translate(B *b, const Op *o)
         return;
     }
     if (o->n_out != 1) die(b, "operation %.*s is not served", n.n > 80 ? 80 : n.n, n.p);
+    if (is(n, "equal") || whole_numbers(b, o, v)) return;       // equal: read by the selection that asks for it (replace())
     if (is(n, "conv")) set(b, v, convolution(b, o));
     else if (is(n, "linear")) set(b, v, linear(b, o));
     else if (is(n, "matmul")) set(b, v, matmul(b, o));
@@ -1397,6 +1491,14 @@ static void translate(B *b, const Op *o)
     else if (is(n, "relu6")) { const SV x = operand(b, o, "x"); set(b, v, neuron(b, &x, kClamp, 0, 6)); }
     else if (is(n, "sigmoid")) { const SV x = operand(b, o, "x"); set(b, v, neuron(b, &x, kSigmoid, 0, 0)); }
     else if (is(n, "tanh")) { const SV x = operand(b, o, "x"); set(b, v, neuron(b, &x, kTanh, 0, 0)); }
+    else if (is(n, "exp")) { const SV x = operand(b, o, "x"); set(b, v, neuron(b, &x, kExp, 0, 0)); }
+    else if (is(n, "gelu")) {
+        const SV x = operand(b, o, "x");
+        if (!is(string(b, o, "mode", "EXACT"), "TANH_APPROXIMATION")) die(b, "%s: mode", b->where);
+        set(b, v, neuron(b, &x, kGelu, 0, 0));
+    }
+    else if (is(n, "select")) set(b, v, replace(b, o));
+    else if (is(n, "layer_norm")) set(b, v, layer_norm(b, o));
     else if (is(n, "silu")) { SV x = operand(b, o, "x"); x = result(&x, plain(b, &x)); set(b, v, elementwise(b, kMul, x, neuron(b, &x, kSigmoid, 0, 0))); }
     else if (is(n, "square")) { SV x = operand(b, o, "x"); x = result(&x, plain(b, &x)); set(b, v, elementwise(b, kMul, x, x)); }
     else if (is(n, "clip")) {

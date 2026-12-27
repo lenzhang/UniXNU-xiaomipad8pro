@@ -483,6 +483,69 @@ class Mil(unittest.TestCase):
         self.assertIn("tensor nowhere@output of the compiled program is not in model.mil", self.serve(text, {"x": x}, {"nowhere": x.shape}))
         self.assertIn("another shape in model.mil", self.serve(text, {"x": Array((1, 2, 4, 1), x.v)}, {"b": x.shape}))
 
+    # What the text recognizers have besides: numbers taken from a tensor's shape, and the layers of their attention.
+
+    def test_whole_numbers_from_a_shape(self):
+        """The shape of a tensor, dimensions of it, put together and converted, as the parameters of later operations."""
+        def whole(name, op, n=None, kind="int32"):
+            return "%s %s = %s" % ("tensor<%s, [%d]>" % (kind, n) if n else kind, name, op)
+        x = ramp((2, 3, 4, 5))
+        shape = whole("s", "shape(x = x)", 4)
+        for kind in ("int32", "int16", "uint16"):
+            self.check("reshape(shape = t, x = x)", {"x": x}, Array((2, 3, 20), x.v), before=[
+                shape, whole("sk", 'cast(dtype = string("%s"), x = s)' % kind, 4, kind),
+                whole("a", "gather(axis = int32(0), batch_dims = int32(0), indices = %s, validate_indices = bool(false), x = sk)" % ints(0, 1), 2, kind),
+                whole("b", 'cast(dtype = string("int32"), x = a)', 2),
+                whole("t", "concat(axis = int32(0), interleave = bool(false), values = (b, %s))" % ints(-1), 3)])
+        # One dimension as a scalar, counted from the end; the end of a slice.
+        self.check("slice_by_index(begin = %s, end = e, x = x)" % ints(0, 1, 0, 2), {"x": x}, Array.of((2, 2, 4, 3), lambda c: x[(c[0], c[1] + 1, c[2], c[3] + 2)]), before=[
+            shape, whole("w", "gather(axis = int32(0), indices = int32(-1), x = s)"),
+            whole("e", "concat(axis = int32(0), interleave = bool(false), values = (%s, w))" % ints(2, 3, 4), 4)])
+
+    def test_layer_norm(self):
+        for shape, axes in (((2, 3, 8), (-1,)), ((1, 4, 6), (2,)), ((2, 3, 4), (1, 2)), ((2, 2, 3, 4), (-2, -1))):
+            for scaled in (False, True):
+                x, f, k = Array(shape, [math.sin(1.7 * i) * 3 + i % 5 for i in range(count(shape))]), Weights(), len(axes)
+                tail = shape[len(shape) - k:]
+                gamma, beta = small(tail), ramp(tail)
+
+                def one(c, x=x, k=k, tail=tail, gamma=gamma, beta=beta, scaled=scaled):
+                    row = [x[c[:len(c) - k] + t] for t in cells(tail)]
+                    mean = sum(row) / len(row)
+                    y = (x[c] - mean) / math.sqrt(sum((v - mean) ** 2 for v in row) / len(row) + 1e-3)
+                    return y * gamma[c[len(c) - k:]] + beta[c[len(c) - k:]] if scaled else y
+                more = "beta = %s, gamma = %s, " % (blob("fp16", tail, f.add("fp16", beta.v)), blob("fp16", tail, f.add("fp16", gamma.v))) if scaled else ""
+                self.check("layer_norm(axes = %s, %sepsilon = fp32(0.001), x = x)" % (ints(*axes), more), {"x": x}, Array.of(shape, one), weights=f, rel=1e-4)
+
+    def test_gelu_exp_and_replacing_a_number(self):
+        x = ramp((1, 2, 3, 8), 0.25)
+        self.check('gelu(mode = string("TANH_APPROXIMATION"), x = x)', {"x": x},
+                   Array(x.shape, [0.5 * v * (1 + math.tanh(math.sqrt(2 / math.pi) * (v + 0.044715 * v ** 3))) for v in x.v]))
+        self.check("exp(x = x)", {"x": x}, Array(x.shape, [math.exp(v) for v in x.v]))
+        mask = Array(x.shape, [float(i % 3 == 0) for i in range(48)])
+        self.check("select(a = fp16(-1000), b = x, cond = c)", {"x": mask}, Array(x.shape, [-1000.0 if v == 0 else v for v in mask.v]),
+                   before=["tensor<bool, [1, 2, 3, 8]> c = equal(x = x, y = fp16(0))"])
+
+    def test_refusals_of_the_text_layers(self):
+        x = ramp((1, 2, 3, 3))
+        for op, why, before in (
+                ("layer_norm(axes = %s, epsilon = fp32(0.001), x = x)" % ints(1), "axes that are not the last ones", ()),
+                ("layer_norm(axes = %s, epsilon = fp32(0.001), x = x)" % ints(4), "axes", ()),
+                ("layer_norm(axes = %s, epsilon = fp32(0), x = x)" % ints(3), "epsilon", ()),
+                ("gelu(x = x)", "mode", ()),
+                ("select(a = fp16(1), b = x, cond = c)", "operation less is not served", ["tensor<bool, [1, 2, 3, 3]> c = less(x = x, y = fp16(0))"]),
+                ("select(a = fp16(1), b = z, cond = c)", "a selection that does not replace a number",
+                 ["tensor<bool, [1, 2, 3, 3]> c = equal(x = x, y = fp16(0))", tensor(x.shape, "z") + " = relu(x = x)"]),
+                ("select(a = x, b = x, cond = c)", "", ["tensor<bool, [1, 2, 3, 3]> c = equal(x = x, y = fp16(0))"]),
+                ("relu(x = c)", "is not available", ["tensor<bool, [1, 2, 3, 3]> c = equal(x = x, y = fp16(0))"]),
+                ("reshape(shape = t, x = x)", "indices", ["tensor<int32, [4]> s = shape(x = x)", "tensor<int32, [1]> t = gather(axis = int32(0), indices = %s, x = s)" % ints(4)]),
+                ("reshape(shape = t, x = x)", "another shape", ["tensor<int32, [3]> t = shape(x = x)"]),
+                ("reshape(shape = t, x = x)", "", ['tensor<int32, [1, 2, 3, 3]> t = cast(dtype = string("int32"), x = x)'])):
+            with self.subTest(op=op, why=why):
+                r = self.serve(model([tensor(x.shape, "x")], list(before) + [tensor(x.shape, "y") + " = " + op]), {"x": x}, {"y": x.shape})
+                self.assertIsInstance(r, str, op)
+                self.assertIn(why, r)
+
     def test_refusals(self):
         x = ramp((1, 2, 3, 3))
 
