@@ -164,8 +164,9 @@ struct Release {
 
 // The window's words back (see the header): the stream first made to fault (so nothing reaches memory in between), the group's match
 // as found (a free group: invalid), its S2CR as found when restorable (else fault), the bank's SCTLR as found (translation off), its
-// faults of ours cleared (the caller logged them), its other words as found, CBAR/CBA2R as found when restorable, then the TLBs
-// invalidated and synchronised (the owner calls this with the camera NoC still voted and clocked, before the table pages are freed).
+// faults of ours cleared (the caller logged them), the bank's own TLB invalidated and synchronised while its words still name our
+// table, its other words as found, CBAR/CBA2R as found when restorable, then all TLBs invalidated and synchronised (the owner calls
+// this with the camera NoC still voted and clocked, before the table pages are freed; after either timeout it keeps them).
 template <class Read, class Write, class Expired>
 inline Release releaseRoute(const RoutePlan &p, Read rd, Write wr, Expired expired)
 {
@@ -183,6 +184,13 @@ inline Release releaseRoute(const RoutePlan &p, Read rd, Write wr, Expired expir
   wr(cb + iova::kCbSctlr, p.foundSctlr & ~iova::kSctlrM);
   const uint32_t fsr = rd(cb + iova::kCbFsr);
   if (fsr & iova::kFsrFaults) wr(cb + iova::kCbFsr, fsr & iova::kFsrFaults);   // faults of ours (logged by the caller) cleared
+  wr(cb + iova::kCbTlbiAll, 0xffffffffu);
+  wr(cb + iova::kCbTlbSync, 0xffffffffu);
+  while (rd(cb + iova::kCbTlbStatus) & 1u)
+    if (expired()) {
+      out.error = "context TLB sync timeout";
+      return out;
+    }
   for (unsigned i = 0; i < 9; ++i) wr(cb + kBankWords[i], p.foundBank[i]);
   if (!out.cbarKept) {
     wr(0x1000 + 4 * p.bank, p.foundCbar);

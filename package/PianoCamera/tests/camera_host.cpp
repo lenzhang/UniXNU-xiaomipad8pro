@@ -3710,8 +3710,12 @@ static void testReservedLiveDma()
   CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0 && !unsafe.ops.dmaReserve.expire(UINT64_MAX).cookie);
 }
 
-static void testLiveReleaseTimeout()
+// The window's release ends in two fences, the bank's own and the global one. Either one that does not drain keeps the backing.
+static void releaseTimeout(bool context)
 {
+  L3Rig probe;
+  probe.run(Sensor::rear);
+  const uint32_t cb = probe.plan.window.cb;   // the plan is the board's: the next run takes the same bank
   L3Rig r;
   r.ops.reserveDma();
   r.ops.liveLimit = 2;
@@ -3719,20 +3723,27 @@ static void testLiveReleaseTimeout()
     if (step != kStepL3Down) return;
     CHECK(r.ops.liveFrames == 2 && r.b.aupFifo.empty() && !r.b.wmEnabled());
     CHECK(r.b.mm1On && r.b.cameraNocUp() && r.b.windowLive());
-    r.b.r[kSmmu + iova::kTlbGStatus] = 1;
+    r.b.r[kSmmu + (context ? cb + iova::kCbTlbStatus : iova::kTlbGStatus)] = 1;
   };
   StreamOptions opt;
   opt.live = true;
   opt.pattern = opt.ae = false;
   const auto result = r.run(Sensor::rear, opt);
   CHECK(!result.ok && result.wmStopped && !result.cleanOff && !result.bufferFreed);
-  CHECK(result.release.error && std::strcmp(result.release.error, "TLB sync timeout") == 0);
+  CHECK(result.release.error && std::strcmp(result.release.error, context ? "context TLB sync timeout" : "TLB sync timeout") == 0);
   const long reset = r.b.lastEvent("csid reset"), sync = r.b.lastEvent("smmu sync");
-  CHECK(reset >= 0 && reset < sync && sync < r.b.lastEvent("camnoc off"));
+  CHECK(r.plan.window.cb == cb && reset >= 0 && (context ? sync < reset : reset < sync && sync < r.b.lastEvent("camnoc off")));
   CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
+  CHECK((r.b.v(kSmmu + cb + iova::kCbTtbr0Lo) == uint32_t(r.b.tablePa)) == context);   // the bank's words go back after its fence
   Dma next;
   CHECK(r.ops.dmaReserve.busy() && !r.ops.dmaReserve.take(8u << 20, true, next));
   CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
+}
+
+static void testLiveReleaseTimeout()
+{
+  releaseTimeout(false);
+  releaseTimeout(true);
 }
 
 // Exercise the ownership boundary through the real Stream, including the

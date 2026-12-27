@@ -1,6 +1,13 @@
 PianoCamera is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): piano's two cameras (backlog B11). What it takes from other
 work, and from where:
 
+yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent):
+  drivers/soc/camera/CameraStream.h, CameraIsp.h, Sm8750Camera.cpp and tests/camera_host.cpp
+  adapted here for two guarded live RAW targets, one frame invalidation, a shared transfer table and sleep/wake.
+  Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+  Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+  Copyright (c) 2026, Leo Zhang. All rights reserved. See LICENSES/BSD-2-Clause-Patent.txt and NOTICE.md (N72).
+
 UniXNU-piano (this repository), BSD-2-Clause-Patent:
   package/PianoTorch/PianoTorch.cpp (sha256 c4c761fccfb0f66bfed228c876d20d8f77fbccb3891fc2c91ddf220b1a4a4b40) and
   package/PianoBluetooth/PianoBluetooth.cpp (sha256 91ad1ed3f14ebf37c9c2e0fcd7aeca5df94c438c2913df466b151c508131fa5c): the kext's
@@ -94,4 +101,21 @@ yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-C
   provide the standby, live AE and sleep logic adapted here for Piano. See n61/NOTICE-full-antiband-1227.md
   for the source revisions, destinations and adaptations, and n61/LICENSE.camera and n61/LICENSE.upstream for terms.
 
+yzddmr6/onepluspad-2pro-macos at 7e93a92cffc99a3d87b4ca94a67f4aef2ca9ae13 ("camera: map CameraSmmuWindow with on-demand 4 KiB L3
+pages", by snwct), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors. Their files carry "Origin:
+https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb".
+  drivers/soc/camera/CameraSmmu.h (releaseRoute: the bank's own TLB invalidate and sync, with its timeout) -> CameraSmmu.h.
+  drivers/soc/camera/CameraSmmuWindow.h (buildPageWindow: table pages that lie apart) -> CameraSmmuWindow.h (buildWindow), and
+    drivers/soc/camera/Sm8750Camera.cpp (dmaAlloc: tables without a contiguous allocation) -> PianoCamera.cpp (dmaAllocBacking).
+    Changed: each table page's address is asked for as the frame's are, where theirs are copied into an array for a 16 MiB window.
+  drivers/soc/camera/Sm8750Camera.cpp (dmaAlloc, dmaFree: the memory lives as long as its stream) -> PianoCamera.cpp (dmaAlloc,
+    dmaFree), CameraStream.h. Removed here: the 30 s idle lease and its VM pressure call.
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.
+
+Write verification in CameraPower.h: Snapdragon8Elite-Hackintosh
+  7e83fa091e64c07256a39d2b0253f63f8efab82b drivers/PianoCamera/CameraPower.h, MIT
+  (Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors).
+
+RPMh votes, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
+the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.
