@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# The Mac's half of the kexts' host tests: the suites that skip a part on Linux because it needs Apple's frameworks.
+# The Mac's half of the kexts' host tests: the suites that skip a part on Linux because it needs Apple's frameworks, and the GPU
+# driver's, which run its AArch64 instructions. The driver's firmware comes from PIANO_GPU_FW, as for its kext.
 # test-linux.py checks that every such suite the kext builders run is here.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -17,7 +18,7 @@ for i in "${!suites[@]}"; do
   bash "${suites[i]}" > "$logs/$i" 2>&1 & jobs+=($!)
 done
 suites+=(tooling/k27/run-a830-host-tests.py)
-python3 -B tooling/k27/run-a830-host-tests.py --no-firmware --out "$logs/a830" test_gmuctx test_p1vm > "$logs/$((${#suites[@]} - 1))" 2>&1 & jobs+=($!)
+{ python3 -B tooling/k27/stage-piano-gpu-firmware.py && python3 -B tooling/k27/run-a830-host-tests.py --out "$logs/a830"; } > "$logs/$((${#suites[@]} - 1))" 2>&1 & jobs+=($!)
 failed=0
 for i in "${!suites[@]}"; do
   wait "${jobs[i]}" || { failed=1; echo "FAILED ${suites[i]}"; }

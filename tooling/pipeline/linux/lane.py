@@ -71,7 +71,8 @@ def main():
             src = site.tree('build', commit)
             kernel, record = ensure_kernel(site, src, commit, logs)
             seconds['kernel'] = round(time.time() - begin)
-            seconds['kexts and collection'] = round(lane(site, src, kernel, logs))
+            # The GPU driver's host tests run its AArch64 instructions: the Mac's half (mac-suites.sh).
+            seconds['kexts and collection'] = round(lane(site, src, kernel, logs, PIANO_A830_HOST_TESTS='0'))
             check_native(site, src, logs)
             collect(site, src, commit, kernel, seconds, out)
     except Red as error:

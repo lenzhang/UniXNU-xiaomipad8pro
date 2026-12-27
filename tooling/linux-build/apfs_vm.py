@@ -18,7 +18,7 @@ one shell script and powers off. A module crash ends the guest, not the host. mk
 the host: they only write or read a file.
 
     apfs_vm.py plan --systemos OUT/systemos.img --os OS.dmg --cryptex CX.dmg --app APP.dmg
-                    --shims SHIMS.tar [--overlay OVERLAY.tar] [--account RECIPE.toml] [--size-mib 6144]
+                    --shims SHIMS.tar [--overlay OVERLAY.tar] [--account RECIPE.toml] [--size-mib 9216]
                     [--uuid HEX] [--json]
     apfs_vm.py run  PLAN.json          (Linux host with /dev/kvm: every job of the plan, in order)
 
@@ -212,6 +212,7 @@ for name in var etc tmp; do mkdir -p "private/$name"; ln -s "private/$name" "$na
 test -x sbin/fsck
 test -x sbin/mount
 {overlay_tar}
+df -m /m
 cd /
 umount /os /cx /app
 umount /m
@@ -348,7 +349,11 @@ def _shims_tar(shims_dir, work):
     return ['tar', '--owner=0', '--group=0', '-cpf', tar, '-C', shims_dir, 'sbin']
 
 
-def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=6144, data_size_mib=2048,
+# The SystemOS volume: 8511 MiB are used with build 26C62 (files are written uncompressed; Apple's cryptex image is 2.7 GiB).
+SYSTEMOS_MIB = 9216
+
+
+def plan(output, os_image, cryptex, app, shims, overlay=None, size_mib=SYSTEMOS_MIB, data_size_mib=2048,
          systemos_uuid=SYSTEMOS_UUID, data_uuid=DATA_UUID, account=None, root_uuid='', premounted=None):
     """The single-pool root and Data seed plan, checkable on any host: mkapfs/apfsck host commands, the
     KVM guest jobs, and the SHNGROOT root-manifest command (tooling/native/make-root-manifest.py).
@@ -536,7 +541,7 @@ def main(argv=None):
     p_plan.add_argument('--overlay', type=Path, help='extra files staged into SystemOS and the Data seed')
     p_plan.add_argument('--shims', type=Path, required=True, help='tooling/k273/systemos-shims directory')
     p_plan.add_argument('--output', type=Path, required=True)
-    p_plan.add_argument('--size-mib', type=int, default=6144)
+    p_plan.add_argument('--size-mib', type=int, default=SYSTEMOS_MIB)
     p_plan.add_argument('--data-size-mib', type=int, default=2048)
     p_plan.add_argument('--systemos-uuid', default=SYSTEMOS_UUID)
     p_plan.add_argument('--data-uuid', default=DATA_UUID)

@@ -184,7 +184,8 @@ def take(site, folder):
     with site.lock('build'):
         src = site.tree('build', commit)
         made, record = check_folder(site, src, folder)
-        run_logged(['bash', 'tooling/pipeline/linux/mac-suites.sh'], logs / 'mac-suites.log', src, site.build_env(src), 'Mac host tests')
+        run_logged(['bash', 'tooling/pipeline/linux/mac-suites.sh'], logs / 'mac-suites.log', src,
+                   site.build_env(src, site.section('collection_env', src=src)), 'Mac host tests')
         bundle = ensure_bundle(site, commit, logs)
         entry = site.cache / 'kernel' / record['key']
         new = entry.with_name(entry.name + '.new')

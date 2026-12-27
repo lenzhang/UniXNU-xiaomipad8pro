@@ -192,6 +192,11 @@ class LiveSteps(unittest.TestCase):
         with mock.patch.dict(apfs_vm.PIN, thing=pin), mock.patch.dict(os.environ, THING=str(archive)):
             self.assertEqual((apfs_vm.Tools(work).source('thing') / 'file').read_text(), 'one')
 
+    def test_the_pinned_patches_are_there(self):
+        for name in ('apfsprogs', 'linux-apfs-rw'):
+            for patch in apfs_vm.PIN[name]['patches']:
+                self.assertTrue((apfs_vm.PATCHES / patch).is_file(), patch)
+
 
 class ApfsPlans(unittest.TestCase):
     def make(self, tmp):

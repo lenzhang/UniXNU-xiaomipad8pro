@@ -16,7 +16,7 @@ git = "https://github.com/linux-apfs/apfsprogs"
 commit = "1bd1c1c2140d13d1b6d2e03379316572bee70aa3"
 archive_sha256 = "6055716b3c3f8a6db71b899a7b9340ecf801c24f06ba86e30c0a6129beb3e546"
 archive_env = "APFSPROGS_ARCHIVE"
-patches = ["patches/apfsprogs-root-owner.patch"]
+patches = ["apfsprogs-root-owner.patch"]
 
 [linux-apfs-rw]
 # The out-of-tree APFS module of the helper VM (it never loads into the build host's kernel).
@@ -24,7 +24,7 @@ git = "https://github.com/linux-apfs/linux-apfs-rw"
 commit = "03187127cd2e62cf78321cdb942eb3a7b17981f9"
 archive_sha256 = "8e320bddadcab2153cf4ab577953a35470384659d23a24719c0873b9894357c0"
 archive_env = "LINUX_APFS_RW_ARCHIVE"
-patches = ["patches/linux-apfs-rw-archive-flags.patch"]
+patches = ["linux-apfs-rw-archive-flags.patch"]
 
 [apfs_guest]
 # The pinned helper-VM kernel: image and matching headers, fetched by apfs_vm.py and checked,

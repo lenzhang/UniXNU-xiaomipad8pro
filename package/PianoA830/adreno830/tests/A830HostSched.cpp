@@ -255,6 +255,18 @@ unsigned a830HostRunCalls(bool ignore_deadline)
     return unsigned(due.size());
 }
 
+void a830HostDrainCalls(void)
+{
+    for(;;) {
+        (void)a830HostRunCalls(true);
+        std::unique_lock<std::mutex> g(lock());
+        changed().wait(g,[] {for(A830Call *call:calls())if(call->running)return false;return true;});
+        bool pending=false;
+        for(A830Call *call:calls())pending|=call->pending;
+        if(!pending)return;
+    }
+}
+
 bool a830HostCallPending(A830Call *call)
 {
     std::lock_guard<std::mutex> g(lock());
