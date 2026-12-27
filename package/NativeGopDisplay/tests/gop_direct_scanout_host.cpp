@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-multichar -fsanitize=address,undefined -fno-sanitize-recover=all -I .. gop_direct_scanout_host.cpp -o /tmp/gop_direct_scanout_host && /tmp/gop_direct_scanout_host
+#include "GopDesktopTiles.h"
 #include "GopDirectScanout.h"
 #include <algorithm>
 #include <cassert>
@@ -479,6 +480,8 @@ static void allocationLayout()
   s.allocation -= s.rowBytes - s.width * 4;
   assert(compositorHandoff(true, 1, 1, desktop) == Reason::bounds);
 }
+
+goptiles::Desktop goptiles::desktop;
 
 // What a WindowServer draws was settled when it opened the GPU; the switch is for the next one.
 static void desktopTilesSwitch()

@@ -6,6 +6,7 @@
 #include "../../PianoDpu/DpuExternal.h"
 #include "../../include/PianoDpDisplay.h"
 #include "../GopCompose.h"
+#include "../GopDesktopTiles.h"
 #include "../GopDirectScanout.h"
 #include "../GopDpHead.h"
 #include "../GopFence.h"
@@ -19,6 +20,8 @@
 #include <map>
 #include <utility>
 #include <vector>
+
+goptiles::Desktop goptiles::desktop;
 
 static unsigned checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::fprintf(stderr, "FAIL external_fixture:%d: %s\n", __LINE__, #x); } } while (0)

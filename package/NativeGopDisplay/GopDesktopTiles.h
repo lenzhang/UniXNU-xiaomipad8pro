@@ -28,6 +28,6 @@ struct Desktop {
         return now & 1;
     }
 };
-inline Desktop desktop;
+extern Desktop desktop;   // NativeGOPPresenter.cpp. Never inline: the kext build keeps one copy for each object then
 
 }  // namespace goptiles

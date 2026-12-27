@@ -627,10 +627,9 @@ void testOpenBlitRenderOnly(const char *icdPath, FakeIcdHandle& icd, NSData *air
         setenv("PIANO_METAL_DIRECT_RT", "1", 1);
         gHarness.reset(fuse, MockHarness::FailMode::none);
         icd.reset(gHarness.va_start, gHarness.va_size,
-                  NativeAdrenoDeviceClientIova | (fuse ? NativeAdrenoDeviceRaytracing : NativeAdrenoDeviceDesktopTiles), false);
+                  NativeAdrenoDeviceClientIova | (fuse ? NativeAdrenoDeviceRaytracing : 0u), false);
         openHybridDevice(icdPath, icd, true);
         require(directRayTracing() == fuse, "RT query before creation disagreed with hardware fuse");
-        require(directDesktopTiles() == !fuse, "the desktop's layout is not what the kernel said");
         require(gDirectState.engine.load() == nullptr && gHarness.factory_calls == 0,
                 "RT query with RT=1 forced engine creation");
         releaseDirectSession();

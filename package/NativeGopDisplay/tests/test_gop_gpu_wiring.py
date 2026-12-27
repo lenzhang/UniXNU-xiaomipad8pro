@@ -43,6 +43,10 @@ def main():
     assert 'append("", "flip-withheld-uncovered", &gFlipWithheldUncovered);' in display
     ordered(copy_loop, "runJob(job,", "if (fCopyStop)", "finishJob(fBusy,", "fJobDone->interruptOccurred(")
     # Tiles need their own switch, off unless asked for. The layout rule takes it, so that Metal and the display never differ.
+    # One state for both objects of the kext: an inline variable becomes a local copy in each (tooling/k27/coalesce-weak.py).
+    assert "\nextern Desktop desktop;" in source("package/NativeGopDisplay/GopDesktopTiles.h")
+    assert source("package/NativeGopDisplay/NativeGOPPresenter.cpp").count("goptiles::Desktop goptiles::desktop;") == 1
+    assert "goptiles::Desktop goptiles::desktop;" not in display
     packed = display.split("static gopdirect::Surface ioSurfacePackedRgb(", 1)[1].split("\n}\n", 1)[0]
     ordered(packed, "gopdirect::placeLossless(", "goptiles::desktop.active())")
     ordered(source("tooling/metal/c179/direct/DirectSurface.inc"), "return surfacePixels(", "directDesktopTiles())")

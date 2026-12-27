@@ -2,7 +2,6 @@
 #pragma once
 #include <string.h>
 #include "GopCompose.h"
-#include "GopDesktopTiles.h"
 #include "SurfacePixels.h"
 #include "../PianoDpu/DpuOverlayPlan.h"
 #include "../PianoDpu/DpuSmmu.h"

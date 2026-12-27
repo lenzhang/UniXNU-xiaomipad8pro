@@ -20,6 +20,8 @@
 
 SYSCTL_DECL(_machdep);
 
+goptiles::Desktop goptiles::desktop;
+
 namespace gopgpu {
 namespace {
 

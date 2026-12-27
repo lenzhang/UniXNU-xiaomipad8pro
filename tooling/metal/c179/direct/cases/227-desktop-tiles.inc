@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 // dm-227: WindowServer's desktop is a '&BGA' surface at the panel's size, and the DPU scans the storage the GPU drew. Every pass
 // writes UBWC into the surface itself: the flags at its start and the tiles behind them, at the offsets SurfacePixels.h gives the
-// display. No other surface, no copy and no conversion stands between the draw and the panel.
+// display. No other surface, no copy and no conversion stands between the draw and the panel. In the +real mode the kernel's device
+// information does not say tiles (native_gop_flip_compressed is 0): the same surface gets rows.
+// DM_DEFAULT_MODES: +real
 
 namespace dm227Fixture {
 
@@ -86,11 +88,19 @@ static void dm227(id<MTLDevice> device, char** argv)
     }
     const auto after = readStats();
     require(after.surfacesCreated == before.surfacesCreated, "dm227 a frame made another IOSurface");
+    const auto drawn = targets();
+    require(!drawn.empty(), "dm227 the trace has no colour target");
+    if (std::getenv("PIANO_PHASE3_HOST_DESKTOP_ROWS")) {
+        for (const auto& target : drawn)
+            require(!target.flag, "dm227 the pass writes tiles the display reads as rows");
+        for (auto surface : surfaces)
+            CFRelease(surface);
+        printf("dm227: %zu passes into the rows of 2 desktop surfaces\n", drawn.size());
+        return;
+    }
     require(after.blits == before.blits && after.linearCopies == before.linearCopies && after.dispatches == before.dispatches,
             "dm227 a frame was copied or converted");
     require(after.importedWrites >= before.importedWrites + 4, "dm227 the draws did not write the surface itself");
-    const auto drawn = targets();
-    require(!drawn.empty(), "dm227 the trace has no colour target");
     for (const auto& target : drawn)
         require(target.flag && target.image == target.flag + flags, "dm227 the pass does not write the panel's tiles");
     for (auto surface : surfaces)
