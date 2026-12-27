@@ -25,7 +25,7 @@ C = 'extern "C" '
 (build / 'core_restart_native.inc').write_text(
     section('using EncoderTransaction =', '// ------', '')
     + section('static codec::Workload liveWorkload(', 'static bool admitWorkload(')
-    + section('// A core that failed under its sessions', '// The caller holds the core-op lock from reservation')
+    + section('// A core that failed under its sessions', '// The caller holds the core-op lock only to issue')
     + section(C + 'bool piano_video_native_ready(void)', '// Wide codec support')
     + section('EncoderTransaction *nativeEncoder(uint32_t sid)', C + 'int piano_video_native_encoder_submit(')
     + section(C + 'int piano_video_native_encoder_submit_direct(', C + 'int piano_video_native_encoder_take(')
