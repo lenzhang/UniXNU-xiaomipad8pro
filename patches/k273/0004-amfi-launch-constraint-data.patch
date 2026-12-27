@@ -1,12 +1,17 @@
-k273: supply the launch constraint data used by the 27.3 RC AMFI
+k273: supply the launch constraint data used by the 27.3 AMFI
 
-Keep launch_type at byte zero and expose the following three boolean fields. Record the caller before exec or spawn installs the new image, then pass the actual operation and caller state to the existing MAC hook.
+Keep launch_type at byte zero and expose the following three boolean fields. Record the caller before exec or spawn installs the new image, then pass the actual operation and caller state to the existing MAC hook. AMFI of 26C60, 26C62 and 26C91 reads the fields through the three getters, which are exported beside the original one. The launcher role belongs to xpcproxy and to launchd as process 1.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: yzddmr6/onepluspad-2pro-macos 1fc9d07aac36b02e5de04624e9c4199b12de6b16,
+  kernel/patches/xnu-12377.121.6/local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch
+  (2026 yzddmr6): the process 1 rule for launchd and the Private.exports lines
 
 diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
-index 1a77e22..94f55bd 100644
+index c1c3929..78d3295 100644
 --- a/bsd/kern/kern_cs.c
 +++ b/bsd/kern/kern_cs.c
-@@ -1979,3 +1979,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
+@@ -1974,3 +1974,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
  {
  	return lcd->launch_type;
  }
@@ -29,16 +34,18 @@ index 1a77e22..94f55bd 100644
 +	return lcd->caller_is_xpc_launcher != 0;
 +}
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 641dccc..4450852 100644
+index 5d02523..0533eb6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -4331,6 +4331,26 @@ spawn_posix_cred_adopt(proc_t p,
+@@ -4331,6 +4331,28 @@ spawn_posix_cred_adopt(proc_t p,
  	return 0;
  }
  
 +/*
 + * Capture the caller's signing identity before the image being launched
-+ * replaces it. Only a platform caller may claim the XPC launcher role.
++ * replaces it: the parent for a spawn, the image being replaced for an exec.
++ * Only a platform caller may claim the XPC launcher role, and launchd only
++ * as process 1.
 + */
 +static unsigned int
 +exec_launch_caller_flags(proc_t p)
@@ -49,8 +56,8 @@ index 641dccc..4450852 100644
 +
 +	const char *identity = csproc_get_identity(p);
 +	unsigned int flags = IMGPF2_CALLER_IS_PLATFORM_BINARY;
-+	if (identity && (strcmp(identity, "com.apple.xpc.launchd") == 0 ||
-+	    strcmp(identity, "com.apple.xpc.proxy") == 0)) {
++	if (identity && (strcmp(identity, "com.apple.xpc.proxy") == 0 ||
++	    (proc_getpid(p) == 1 && strcmp(identity, "com.apple.xpc.launchd") == 0))) {
 +		flags |= IMGPF2_CALLER_IS_XPC_LAUNCHER;
 +	}
 +	return flags;
@@ -59,7 +66,7 @@ index 641dccc..4450852 100644
  /*
   * posix_spawn
   *
-@@ -4432,7 +4452,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+@@ -4432,7 +4454,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
  	imgp->ip_px_persona = NULL;
  	imgp->ip_px_pcred_info = NULL;
  	imgp->ip_cs_error = OS_REASON_NULL;
@@ -68,7 +75,7 @@ index 641dccc..4450852 100644
  	imgp->ip_subsystem_root_path = NULL;
  	imgp->ip_inherited_shared_region_id = NULL;
  	imgp->ip_inherited_jop_pid = 0;
-@@ -6098,7 +6118,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
+@@ -6098,7 +6120,7 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval __unused)
  	imgp->ip_seg = (is_64 ? UIO_USERSPACE64 : UIO_USERSPACE32);
  	imgp->ip_mac_return = 0;
  	imgp->ip_cs_error = OS_REASON_NULL;
@@ -112,6 +119,20 @@ index c5028e4..9953a71 100644
 +#define IMGPF2_CALLER_IS_XPC_LAUNCHER            0x00000008
 +
  #endif  /* !_SYS_IMGACT */
+diff --git a/config/Private.exports b/config/Private.exports
+index 9c32b79..b92efed 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -1454,6 +1454,9 @@ _SecureDTRestartPropertyIteration
+ __ZN9os_detail19GetOSValueObjectKTVEv
+ _gIOTrackingLeakScanCallback
+ _launch_constraint_data_get_launch_type
++_launch_constraint_data_get_is_exec
++_launch_constraint_data_get_caller_is_platform_binary
++_launch_constraint_data_get_caller_is_xpc_launcher
+ 
+ __ZNK8OSNumber10floatValueEv
+ __ZN8OSNumber9withFloatEf
 diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
 index 9d36c1a..35b8363 100644
 --- a/osfmk/kern/cs_blobs.h
