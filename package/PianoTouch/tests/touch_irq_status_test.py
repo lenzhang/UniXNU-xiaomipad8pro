@@ -17,8 +17,8 @@ class TouchIrqStatus(unittest.TestCase):
         self.assertIn('fPin.open("PianoTouch", 162,', (PACKAGE / "TouchWorker.inc").read_text())
 
         irq = (PACKAGE.parent / "common/PianoIrq.h").read_text()
-        self.assertRegex(irq, r'uint32_t gen\(\) const \{ return ok \? generation\(&s->gen\[slot\]\) : 0; \}')
-        self.assertRegex(irq, re.compile(r'kIntrStatus\) & 1\)\) continue;[^}]*kick\(&s->gen\[i\]\);', re.S))
+        self.assertRegex(irq, r'uint32_t gen\(\) const \{ return ok \? generation\(&s->gen\[wakeSlot\]\) : 0; \}')
+        self.assertRegex(irq, re.compile(r'kIntrStatus\) & 1\)\) continue;[^}]*kick\(&s->gen\[resolveWakeSlot\(i, s->wakeSlot\[i\], kSlots\)\]\);', re.S))
 
 
 if __name__ == "__main__":
