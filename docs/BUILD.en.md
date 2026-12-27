@@ -130,6 +130,20 @@ python3 tooling/persist/maint-session.py --serial SERIAL --profile PROFILE maint
 
 If already in maintenance, use `maint-attach` in place of `maint-boot` after identifying the session. A `STOPPED` (exit 3) can leave the tablet there. Keep any `HOLD`, logs and backups. Confirm the actual state before exiting or power cycling. Never run two writers.
 
+### Read the stop message
+
+| Message or observation | What to check |
+| --- | --- |
+| `no base trust bundle` or `no Data seed` | Supply the private inputs for this build. Never create an empty file to clear a check. |
+| `no manifest.json` or `the stock sda bins differ` | Incomplete backup or wrong profile. Preserve the set, check serial and original GPT pins. The backup tool can recheck completed files in the same directory. The staged caller starts a new timestamped directory. |
+| `install writes are on HOLD` or `another maintenance session is active` | Keep the state and consult the operator responsible for the current session. The session file is `session/state.json`. |
+| `Slot A must be current, successful and bootable` | Read [slot A](FAQ.en.md#slot-a). Charging can resolve a battery refusal but cannot repair a slot. |
+| `Pre-write return could not be verified` | The updater attempted to return from maintenance before writing. Check the actual boot and `prewrite-return-ssh.log`. A disconnected session does not prove a reboot. |
+| `Missing verified ESP write` or `Install intent differs from the verified write` | Keep `esp-install.log`, `esp-install.stdout`, the original kit and intent. Check the serial, new and backup digests and actual readback. Do not edit a receipt. |
+| `Resume requires the original installer launcher` | Reopen the same release with its original bindings and deployment. Do not substitute the generic launcher for a packaged command. |
+
+A live maintenance write checks the recovery source, flushes the write, drops cached pages and compares the region read back from storage. A failed comparison is a stop. The host closes its transfer server and session lock on exit. It can still take an explicit maintenance exit to return the tablet to ABL.
+
 ## Interruption
 
 | Last evidence | Decision |
@@ -149,6 +163,8 @@ bash tooling/w49-ultimate-installer/pad-install.sh --pad UNIT --resume RUN
 ```sh
 bash tooling/w49-ultimate-installer/pad-install.sh --pad UNIT --rollback RUN
 ```
+
+The daily rollback records `rollback-started.json`, restores the verified ESP, then deploys and qualifies its matching userland across two boots. This invalidates resume of the failed candidate. If you see `Rollback incomplete. ESP restored and tablet parked in ABL fastboot`, keep it parked. Recover the checksum-bound deployment for the backup ESP, follow the recorded operator instruction for that original run and verify the layer before use. Never boot for daily use on the ESP readback alone.
 
 Check rollback readback, compatible userland and GUI. `ROLLBACK OK, PENDING-LOGIN` still needs the owner. For a manual [trust transition](install-esp-v3.md#daily-update-and-rollback) restore the old layer while both are trusted before reverting the ESP.
 

@@ -130,6 +130,20 @@ python3 tooling/persist/maint-session.py --serial SERIAL --profile PROFILE maint
 
 若已在维护系统，确认会话后用 `maint-attach` 代替 `maint-boot`。`STOPPED`（退出码 3）可能把平板留在维护系统。保留 `HOLD`、日志和备份，确认现场后再决定能否退出或重启。禁止并发写入。
 
+### 看懂停止信息
+
+| 信息或现象 | 如何处理 |
+| --- | --- |
+| `no base trust bundle` 或 `no Data seed` | 补齐当前构建对应的私有输入，不能拿空文件代替。 |
+| `no manifest.json` 或 `the stock sda bins differ` | 备份不完整或配置不符。保留备份，核对序列号和原始 GPT 摘要。备份工具可复核同目录已完成文件，分阶段入口会新建带时间戳的目录。 |
+| `install writes are on HOLD` 或 `another maintenance session is active` | 保留现场，与当前会话负责人确认。状态文件为 `session/state.json`。 |
+| `Slot A must be current, successful and bootable` | 查看 [A 槽](FAQ.md#a-槽)。充电可以解决低电量拒绝，无法修复槽位。 |
+| `Pre-write return could not be verified` | 更新器写入前曾尝试从维护系统返回。看实际启动情况和 `prewrite-return-ssh.log`，断线不能证明已经重启。 |
+| `Missing verified ESP write` 或 `Install intent differs from the verified write` | 保留 `esp-install.log`、`esp-install.stdout`、原套件和意图。核对序列号、新旧摘要和实际回读。不要改收据。 |
+| `Resume requires the original installer launcher` | 使用原发布包、原绑定和部署目录，不能用通用入口代替发布包命令。 |
+
+维护系统写入前检查恢复来源，写入后刷盘、清理页缓存并比较介质回读。比对失败就停止。主机退出时会关闭传输服务并释放会话锁。平板仍可能需要明确退出维护系统才能回 ABL。
+
 ## 中断处理
 
 | 最后证据 | 决策 |
@@ -149,6 +163,8 @@ bash tooling/w49-ultimate-installer/pad-install.sh --pad UNIT --resume RUN
 ```sh
 bash tooling/w49-ultimate-installer/pad-install.sh --pad UNIT --rollback RUN
 ```
+
+日常回退记录 `rollback-started.json`，先还原已验证的 ESP，再通过两次启动部署和验证对应用户态。此后不能再续做失败的候选版本。若显示 `Rollback incomplete. ESP restored and tablet parked in ABL fastboot`，请保持停留。找回与备份 ESP 摘要绑定的部署，按原运行目录中记录的提示操作，验证用户态层后才可使用。只有 ESP 回读成功时不要进入日常使用。
 
 核实回退回读、用户态兼容性和 GUI。`ROLLBACK OK, PENDING-LOGIN` 仍需机主登录。如手动[过渡信任](install-esp-v3.md#daily-update-and-rollback)，要在两版均受信任时先恢复旧用户态，再还原 ESP。
 
