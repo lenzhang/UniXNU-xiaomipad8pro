@@ -6,3 +6,9 @@ to boot-switch.c, build.py, linux/* and tests/. Piano SDAM byte, journal stages,
 sysctl, ESP name, offline launcher removal and native compiler.
 boot/menu/{__init__,config,test_config}.py to menu/. Piano payload paths and
 board title. USB debugging and the donor cross-signing workflow are unrelated.
+firmware/boot-manager/unixnu-boot-manager.patch (and its .license) provides
+volume, args_file, FDT and policy glue for stage_guard.py after the Piano
+UniXNULib series. firmware/boot-manager/tests/test_menu_watchdog.py maps
+to tests/test_menu_watchdog.py. image/org.erhai.boot-healthy.plist maps to
+org.unixnu.piano.boot-healthy.plist. The command uses /usr/local/bin and the
+Piano sysctl set. Same upstream object and licence as above.

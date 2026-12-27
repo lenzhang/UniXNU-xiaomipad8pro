@@ -1,8 +1,13 @@
-yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-Copyright (c) 2026 yzddMr6 and contributors. BSD-2-Clause-Patent (LICENSE).
-boot/guard/boot_guard.h, firmware/boot-manager/BootHandoff.h,
-boot/stage0/handoff.h (record, identifiers and stage names),
-drivers/common/boot-mailbox/BootInventory.h and tests/inventory.cpp,
-tests/boot/test_{boot_guard,stage0}.c and firmware/boot-manager/tests/test_boot_manager.c
-Local include paths and policy tests only. Piano keeps its selector, key handling,
-single SDAM request byte and artwork.
+### Piano boot inventory, boot guard and restart tools
+
+The following adaptations come from yzddmr6/onepluspad-2pro-macos, commit `8ba1bacd308cd8c9f370867ffa0f331450a854c4` for every path below. Copyright (c) 2026 yzddMr6 and contributors. All rights reserved. The code uses BSD-2-Clause-Patent. The complete copyright, grant, conditions and disclaimer are in `firmware/bootmenu/guard/LICENSE`.
+
+| Upstream paths at this revision | Piano destinations and changes |
+|---|---|
+| `boot/stage0/handoff.h`, `boot/guard/boot_guard.h`, `firmware/boot-manager/BootHandoff.h` | `firmware/bootmenu/guard/{stage0_handoff.h,boot_guard.h,BootHandoff.h,PianoSelector.h,PianoSession.h}` and the selector integration. The CRC handoff follows Piano's selector words. The journal carries stages and menu and fastboot requests alongside the OS counters. |
+| `firmware/boot-manager/{ErhaiBootBridge.c,ErhaiGuardStore.h,ErhaiBootTerminal.h,LinuxFdtTransplant.h,unixnu-boot-manager.patch,unixnu-boot-manager.patch.license}`, `boot/darwin/{DarwinLoader.c,Handoff.h}` | `firmware/bootmenu/guard/{PianoBridge.inc,PianoEntries.h,PianoLaunch.inc,PianoGuardStore.h,PianoInventory.h,LinuxFdtTransplant.h}`, `tooling/switch/stage_guard.py` and its sidecar, UniXNULib and DarwinBoot integration. Piano uses EFI Block I/O, per-entry payloads, the entry HOB and an EFI table for the installed targets. |
+| `firmware/boot-manager/{UiPicker.c,generated/PickerAssets.h}`, `LICENSES/OFL-1.1.txt` and its `.license` | `firmware/bootmenu/guard/{PianoFullMenu.inc,PianoWait.h,PianoTick.h,GuardText.h,GuardFont.h,OFL-1.1.txt,OFL-1.1.txt.license}`. Piano keeps its picker artwork. The translated captions and notices use the Noto Sans CJK SC Regular glyph subset, copyright 2014–2021 Adobe and Google Inc., under SIL Open Font License 1.1. |
+| `drivers/common/boot-mailbox/{BootInventory.h,ErhaiBootMailbox.cpp}`, `drivers/common/privilege/CallerPrivilege.h` | `firmware/bootmenu/guard/{BootInventory.h,CallerPrivilege.h,PianoMailbox.h,PianoStore.h}` and the `package/{PianoDwc3,NativeUfs}` integration. Piano uses its existing selector byte, caller credentials and leased UFS slots. |
+| `boot/menu/{__init__.py,config.py,test_config.py}`, `tools/boot-switch/{boot-switch.c,build.py}`, `image/org.erhai.boot-healthy.plist` | `tooling/switch/{menu,boot-switch.c,build.py,org.unixnu.piano.boot-healthy.plist}`. The menu emits Piano paths and both ESP builders use the same candidates. macOS acknowledges startup at login. |
+| `tools/boot-switch/linux/{install,stage-uefi-linux,sync-desktop-links,erhai-boot-healthy.service,erhai-boot-inventory.service,org.erhai.boot.android.desktop,org.erhai.boot.macos.desktop,org.erhai.boot.switch.policy}` | `tooling/switch/linux/` with Piano unit and desktop names, the Piano ESP, verified system inventory, Ubuntu staging and retirement of previous launchers. |
+| `tests/boot/{test_boot_guard.c,test_stage0.c,test_boot_switch.py}`, `drivers/common/boot-mailbox/tests/inventory.cpp`, `firmware/boot-manager/tests/{test_boot_manager.c,test_menu_watchdog.py}` | `firmware/bootmenu/guard/tests/` and `tooling/switch/tests/`. Tests use the Piano record, staged menu waits and offline package layout. |
