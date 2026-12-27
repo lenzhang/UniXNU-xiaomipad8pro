@@ -402,7 +402,10 @@ static void reused()
         finish(cb);
         dropped &= released == 1;
     }
-    check(again && held && dropped, "an object at a finished one's address is held and released itself");
+    check(held && dropped, "an object at a finished one's address is held and released itself");
+#if !__has_feature(thread_sanitizer)   // it keeps freed memory back
+    check(again, "addresses came again");
+#endif
     std::printf("addresses reused=%u of 199\n", again);
 }
 
