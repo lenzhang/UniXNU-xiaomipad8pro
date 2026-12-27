@@ -333,63 +333,133 @@ static void lightDynamics()
     CHECK(rig.model.brightness() == previous);
 }
 
-// Only this mock service declares a second calibrated field in kelvin.
-// A raw count in Piano's ambient_light report must never opt into colour.
+// Synthetic SSC layout only. G = Y, X = (R - 2) - G/4, Z = B - G/8.
+// The 2856 K and 6500 K whites use independent, rounded blackbody anchors.
+// No channel order, saturation count or matrix here describes a Piano unit.
+static SxColourCalibration fixtureCalibration()
+{
+    SxColourCalibration cal{};
+    cal.suid = fixtureSuids[index(Stream::Light)];
+    constexpr int q = 65536;
+    cal.columns[0] = {{q, 0, 0}, 2 * q, float_bits(256)};
+    cal.columns[1] = {{-q / 4, q, -q / 8}, 0, 0};
+    cal.columns[2] = {{0, 0, q}, 0, 0};
+    return cal;
+}
+
 static void colourAtSteadyLux()
 {
+    const auto cal = fixtureCalibration();
     Rig rig;
-    rig.model.island(true, ++rig.generation, rig.now, true);
+    rig.model.island(true, ++rig.generation, rig.now, &cal);
     rig.lux(250, 300);
     rig.lux(250, 300);
     const int32_t steady = rig.model.brightness();
-    CHECK(steady == target(300));
+    const auto &reading = rig.model.colour();
+    CHECK(steady == target(300) && reading.status == SX_COLOUR_MISSING);
     const unsigned before = rig.model.colourChanges();
-    auto sample = [&](float kelvin) {
+    auto sample = [&](float red, float blue, unsigned status = 3) {
         rig.now += 250;
-        CHECK(rig.sample(Stream::Light, floats({300, kelvin, 77}), rig.now * ticksPerMs) == 1);
+        CHECK(rig.sample(Stream::Light, floats({300, red, 100, blue, nanSample}, status), rig.now * ticksPerMs) == 1);
         CHECK(rig.model.tick(rig.now) == -1 && rig.model.brightness() == steady);
     };
-    for (unsigned i = 0; i < 6; ++i) sample(i % 2 ? 6500 : 3000);
+    auto white = [&](bool cool) {
+        sample(cool ? 123.85f : 136.85f, cool ? 124.6f : 48.085f);
+        CHECK(reading.status == SX_COLOUR_OK && reading.ticks == rig.now * ticksPerMs);
+        CHECK(std::abs(int(reading.kelvin) - (cool ? 6500 : 2856)) < 20);
+        CHECK(std::abs(int(reading.xyz[0]) - (cool ? 290550 : 329550)) <= 1);
+        CHECK(reading.xyz[1] == 300000);
+        CHECK(std::abs(int(reading.xyz[2]) - (cool ? 336300 : 106755)) <= 1);
+    };
+    for (unsigned i = 0; i < 6; ++i) white(i % 2);
     CHECK(rig.model.colourChanges() == before + 6);
-    CHECK(rig.model.kelvin() == 6500);
-    sample(6500);
+    white(true);
     CHECK(rig.model.colourChanges() == before + 6);
     const auto last = rig.model.lastTicks(Stream::Light);
+    const auto warm = floats({300, 136.85f, 100, 48.085f});
     for (auto ticks : {last, last - 1, uint64_t{0}})
-        CHECK(rig.sample(Stream::Light, floats({300, 3000}), ticks) == 0);
+        CHECK(rig.sample(Stream::Light, warm, ticks) == 0);
     CHECK(rig.sample(Stream::Light, floats({nanSample, 3000}), last + 1) == 0);
-    CHECK(rig.model.kelvin() == 6500 && rig.model.lastTicks(Stream::Light) == last);
+    CHECK(reading.kelvin > 6400 && reading.ticks == last);
 
-    CHECK(rig.sample(Stream::Light, floats({300, 3000}, 0), last + 2) == 1);
-    CHECK(!rig.model.kelvin() && rig.model.brightness() == steady);
-    std::array<float, SSC_MAX_DATA + 1> extended{300, 6500};
-    CHECK(rig.sample(Stream::Light, floats(extended), last + 3) == 1 && rig.model.kelvin() == 6500);
+    sample(136.85f, 48.085f, 0);
+    CHECK(reading.status == SX_COLOUR_UNRELIABLE && !reading.kelvin);
+    std::array<float, SSC_MAX_DATA + 1> extended{300, 123.85f, 100, 124.6f};
+    CHECK(rig.sample(Stream::Light, floats(extended), reading.ticks + 1) == 1 && reading.kelvin > 6400);
     for (float invalid : {0.f, -1.f, nanSample, infSample}) {
-        sample(invalid);
-        CHECK(!rig.model.kelvin());
-        sample(3000);
-        CHECK(rig.model.kelvin() == 3000);
+        sample(invalid, 50);
+        CHECK(reading.status == SX_COLOUR_INVALID && !reading.kelvin);
+        CHECK(!(reading.xyz[0] || reading.xyz[1] || reading.xyz[2]));
+        white(false);
     }
+    sample(256, 50);
+    CHECK(reading.status == SX_COLOUR_SATURATED && !reading.kelvin);
+    white(false);
     rig.lux(250, 300);
-    CHECK(!rig.model.kelvin() && rig.model.brightness() == steady);
-    for (auto [input, expected] : {std::pair{999, 1000}, {1000, 1000}, {1001, 1001},
-                                  {14999, 14999}, {15000, 15000}, {15001, 15000}}) {
-        sample(input);
-        CHECK(rig.model.kelvin() == expected);
-    }
+    CHECK(reading.status == SX_COLOUR_MISSING && !reading.kelvin && rig.model.brightness() == steady);
+    white(true);
 
-    const auto old = report(Stream::Light, {{SSC_MSG_SENSOR_EVENT, last, floats({300, 3000})}});
+    const auto old = report(Stream::Light, {{SSC_MSG_SENSOR_EVENT, last, warm}});
     rig.model.island(false, rig.generation, rig.now);
-    CHECK(!rig.model.kelvin() && !rig.model.lightValid());
+    CHECK(!reading.kelvin && !reading.ticks && !rig.model.lightValid());
     rig.model.island(true, ++rig.generation, rig.now);
     CHECK(!rig.model.receive(Stream::Light, rig.generation - 1, old.data(), old.size(), rig.now));
-    sample(3000);
-    sample(6500);
-    CHECK(!rig.model.kelvin() && rig.model.lightValid() && rig.model.brightness() == steady);
-    rig.model.island(true, ++rig.generation, rig.now, true);
-    sample(3000);
-    sample(6500);
-    CHECK(rig.model.kelvin() == 6500 && rig.model.lightValid());
+    sample(136.85f, 48.085f);
+    sample(123.85f, 124.6f);
+    CHECK(reading.status == SX_COLOUR_UNMAPPED && !reading.kelvin && rig.model.lightValid());
+    rig.model.island(true, ++rig.generation, rig.now, &cal);
+    white(false);
+    white(true);
+    CHECK(rig.model.lightValid());
+}
+
+static void colourArithmetic()
+{
+    auto cal = fixtureCalibration();
+    const auto &source = fixtureSuids[index(Stream::Light)];
+    SxColour reading{};
+    SscSensorEvent se{};
+    se.status = 1;
+    se.count = 4;
+    uint64_t now = 0;
+    auto expect = [&](float lux, float r, float g, float b, SxColourStatus status) {
+        se.data[0] = float_bits(lux);
+        se.data[1] = float_bits(r);
+        se.data[2] = float_bits(g);
+        se.data[3] = float_bits(b);
+        sx_colour_update(&reading, &cal, &source, &se, ++now);
+        CHECK(reading.status == status && reading.ticks == now);
+        if (status != SX_COLOUR_OK) CHECK(!(reading.xyz[0] || reading.xyz[1] || reading.xyz[2] || reading.kelvin));
+    };
+    expect(0.125f, 7, 4, 4.5f, SX_COLOUR_OK);
+    CHECK(reading.xyz[0] == 125 && reading.xyz[1] == 125 && reading.xyz[2] == 125);
+    for (uint64_t ticks : {now, now - 1, UINT64_MAX}) {
+        CHECK(!sx_colour_update(&reading, &cal, &source, nullptr, ticks));
+        CHECK(reading.status == SX_COLOUR_OK && reading.ticks == now);
+    }
+    CHECK(sx_colour_update(&reading, &cal, &fixtureSuids[index(Stream::Mag)], &se, ++now));
+    CHECK(reading.status == SX_COLOUR_UNMAPPED && !reading.kelvin && !reading.ticks);
+    expect(300, 7, 4, 4.5f, SX_COLOUR_OK);
+    CHECK(sx_colour_update(&reading, nullptr, &source, &se, ++now));
+    CHECK(reading.status == SX_COLOUR_UNMAPPED && !reading.kelvin);
+    expect(0, 7, 4, 4.5f, SX_COLOUR_DARK);
+    expect(100, 7, 0, 4.5f, SX_COLOUR_INVALID);
+    expect(100, 7, 4, 0, SX_COLOUR_INVALID);
+    expect(100, 255.999f, 4, 4.5f, SX_COLOUR_OK);
+    expect(100, 256, 4, 4.5f, SX_COLOUR_SATURATED);
+    expect(100, 7, 4, std::numeric_limits<float>::max(), SX_COLOUR_SATURATED);
+    expect(1e7f, 7, 4, 4.5f, SX_COLOUR_SATURATED);
+    expect(100, 7, 0.0000152587890625f, 4.5f, SX_COLOUR_SATURATED);
+    se.count = 3;
+    expect(300, 7, 4, 4.5f, SX_COLOUR_MISSING);
+    se.count = SSC_MAX_DATA;
+    for (auto &col : cal.columns) col = {{INT32_MAX, INT32_MAX, INT32_MAX}, INT32_MIN, 0};
+    expect(300, 7, 4, 4.5f, SX_COLOUR_UNMAPPED);  // A fixed tint, even with multiple inputs.
+    cal.columns[0].xyz_q16[0] = INT32_MIN;
+    for (auto &bits : se.data) bits = float_bits(0x1p46f);
+    expect(300, 0x1p46f, 0x1p46f, 0x1p46f, SX_COLOUR_OK);
+    CHECK(reading.xyz[0] == 260000 && reading.xyz[1] == 300000 && reading.xyz[2] == 300000);
+    expect(300, 0x1p47f, 1, 1, SX_COLOUR_SATURATED);
 }
 
 static void validation()
@@ -574,6 +644,7 @@ int main()
     coverGate();
     lightCurve();
     lightDynamics();
+    colourArithmetic();
     colourAtSteadyLux();
     validation();
     sampleClock();

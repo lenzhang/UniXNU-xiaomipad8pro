@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "../SensorsStream.h"
+#include "../Colour.h"
 #include "../../PianoAuto/AutoRotate.h"
 #include "../../PianoBacklight/NativeBrightness.h"
 
@@ -56,12 +57,12 @@ public:
         ps_als_init(&als_);
     }
 
-    void island(bool up, uint32_t generation, uint64_t now, bool calibratedColour = false)
+    void island(bool up, uint32_t generation, uint64_t now, const SxColourCalibration *cal = nullptr)
     {
         if (up == up_ && generation == generation_) return;
         up_ = up;
         generation_ = generation;
-        calibratedColour_ = up && calibratedColour;
+        calibration_ = up ? cal : nullptr;
         channels_ = {};
         resetStream(Stream::Accel, now);
         resetStream(Stream::Light, now);
@@ -118,7 +119,7 @@ public:
     int rotation() const { return agent_.shown; }
     int32_t brightness() const { return millinits_; }
     unsigned colourChanges() const { return colourChanges_; }
-    float kelvin() const { return kelvin_; }
+    const SxColour &colour() const { return colour_; }
     bool lightValid() const { return als_.has != 0; }
     uint64_t lastTicks(Stream stream) const { return channels_[index(stream)].ticks; }
     unsigned faults(Stream stream) const { return channels_[index(stream)].faults; }
@@ -153,22 +154,13 @@ private:
         } else if (stream == Stream::Light) {
             ps_als_init(&als_);
             previousLightTarget_ = -1;
-            colour(0);
+            colour_ = {};
         }
     }
 
     void publish(int32_t permille)
     {
         if (permille >= 0) millinits_ = int32_t(referenceMillinits(uint32_t(permille)));
-    }
-
-    // Synthetic colour publications are independent of the lux hysteresis.
-    // Zero withdraws the last reading without taking the lux stream down.
-    void colour(float value)
-    {
-        const float next = std::isfinite(value) && value > 0 ? std::fmin(15000.f, std::fmax(1000.f, value)) : 0;
-        if (next != kelvin_) ++colourChanges_;
-        kelvin_ = next;
     }
 
     void light(uint32_t bits, uint64_t now)
@@ -213,8 +205,7 @@ private:
                 if (state >= 0) par_edge(&agent_, ps_edge_of(state), now);
             } else if (stream == Stream::Light) {
                 light(sample.data[0], now);
-                colour(calibratedColour_ && sample.count >= 2 && sample.status > 0 && lightValid()
-                           ? std::bit_cast<float>(sample.data[1]) : 0);
+                colourChanges_ += sx_colour_update(&colour_, calibration_, &fixtureSuids[index(stream)], &sample, event.timestamp);
             }
         }
         channel.ticks = event.timestamp;
@@ -227,9 +218,9 @@ private:
     SnoState orient_;
     ParAgent agent_;
     PsAls als_;
-    bool calibratedColour_ = false;
+    const SxColourCalibration *calibration_ = nullptr;
     unsigned colourChanges_ = 0;
-    float kelvin_ = 0;
+    SxColour colour_{};
     int32_t previousLightTarget_ = -1;
     int32_t millinits_ = -1;
     uint32_t generation_ = 0;
