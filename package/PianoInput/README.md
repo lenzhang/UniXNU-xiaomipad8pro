@@ -3,16 +3,19 @@ Measured 2026-11-11 06:50 (owner pressing, live over the USB console): vol+ (PM8
 reports accepted (handleReport 0); vol- (PON bit 6, PON [10] 0x50) down/up; power (PON bit 7, 0x90) down/up (masked in that run
 with piano-input-mask=6, so not reported to macOS). 0 read errors.
 
-SPI 746 is a level summary. The handler masks it before returning and clears only
-the PON and GPIO6 key accumulator bits. The worker acknowledges the PMIC latches,
-samples levels, then unmasks. Both key edges are enabled on start and resume.
-A stuck summary, failed setup or repeated missed delivery stops IRQ use. The
-worker checks the two accumulator words every 45 ms at rest and reads the
-peripherals about once per second even with no accumulator activity. It checks
-levels every 40 ms with the line stopped and at most 10 ms apart during a press
-or debounce. A silent accumulator and interrupt together can miss a short tap.
-W-034 requires attended checks including actual routing, read counts and churn.
-The measurements above predate this change.
+At start and resume the worker attaches or reuses SPI 746 (INTID 778),
+routes PDC pin 1 level-high and asks PON and GPIO6 to trigger at their
+current levels. Both must reach the handler within the donor's 20 ms proof
+window. It then arms both edges and reads levels before unmasking. An
+idle, proven line has no timer. Failed proof or a storm uses 40 ms level
+reads. A held key, a pending debounce, a failed latch clear, a failed
+read or a pending HID report takes at most 10 ms to the next sample.
+
+The handler masks before EOI and clears only the owned accumulator bits.
+The worker clears the corresponding PMIC latches before sampling. Parking
+masks the line, disables both sources and returns PDC routing to its prior
+state. The kernel polls the levels during suspend. W-034 still needs
+attended checks of delivery, storms, short taps and handoff on Piano.
 
 Power key and system sleep (2026-11-11, host-tested, not run; docs/policy.md 5.1, docs/power.md 4). With a PianoPolicy service
 there (`piano-policy=N`), the power key is held back (`PowerKey.h`): a press still down after 1.5 s is a long press, the HID Power

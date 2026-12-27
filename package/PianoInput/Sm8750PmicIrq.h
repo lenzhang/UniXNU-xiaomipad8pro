@@ -49,11 +49,18 @@ template <class Bus, class Select> bool enable(Bus &bus, unsigned i, uint8_t bit
   return bus.write(i, kLatchedClr, on, 2);
 }
 
+// A shared accumulator can contain non-key events. Never acknowledge them.
+inline bool accEntry(uint32_t status, uint32_t keys, uint32_t *cleared)
+{
+  *cleared = status & keys;
+  return *cleared != 0;
+}
+
 // The handler's part: what the peripheral triggered, the arbiter's line released.
 template <class Bus> uint32_t take(Bus &bus, unsigned i, uint8_t bits)
 {
-  const uint32_t status = bus.arbiter(i, kIrqStatus) & bits;
-  if (status) bus.arbiterWrite(i, kIrqClear, status);
+  uint32_t status;
+  if (accEntry(bus.arbiter(i, kIrqStatus), bits, &status)) bus.arbiterWrite(i, kIrqClear, status);
   return status;
 }
 

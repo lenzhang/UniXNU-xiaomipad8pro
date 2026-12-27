@@ -10,9 +10,12 @@
 #define PIANO_INPUT_BUTTONS_H
 #include <stdint.h>
 #include "HidReports.h"
+#include "Sm8750PmicIrq.h"
+
 #include "../common/PianoIrq.h"
 
 namespace pianoinput {
+using sm8750pmic::accEntry;
 
 constexpr uint16_t kPonPpid = 0x013, kVolUpGpioPpid = 0x18d;
 constexpr uint8_t kRegType = 0x04, kRegSubtype = 0x05, kRegRtStatus = 0x10, kRegGpioMode = 0x40, kRegGpioEnable = 0x46;
@@ -22,7 +25,7 @@ constexpr uint8_t kRegIntSetType = 0x11, kRegIntPolarityHigh = 0x12, kRegIntPola
 constexpr uint8_t kRegIntClear = 0x14;   // LATCHED_CLR, also used by Linux qpnpint_irq_ack.
 constexpr uint8_t kPonPower = 0x80, kPonVolumeDown = 0x40, kGpioLevel = 0x01;
 constexpr uint32_t kPollMs = 10, kDebounceMs = 32;
-// A stopped summary still needs a bounded release check for held keys.
+// Level polling when the summary is unavailable (ErhaiButtons).
 constexpr uint32_t kIdlePollMs = 40;
 
 // The keys held in one sample, as the bits of the buttons report.
@@ -109,26 +112,13 @@ class Debounce {
 // 2.4, Linux pm8941_pwrkey_probe): the arbiter accumulates each APID's periph interrupts in its owner
 // channel page (chnls 0x0c500000 + 0x1000 * APID) at these offsets, the summary asserts while any enabled accumulator word is set,
 // and the entry clears the word (the line drops). Pure parts host-tested with buttons_host.cpp.
-constexpr uint32_t kAccEnable = 0x100, kAccStatus = 0x104, kAccClear = 0x108;   // in the APID's chnls page
-constexpr uint32_t kAccEnableBit = 1u << 0;
-// The keys' interrupt bits per peripheral: PON KPDPWR (bit 7) and RESIN (bit 6), PM8550 GPIO6 (bit 0).
-constexpr uint32_t kAccKeys[2] = {kPonPower | kPonVolumeDown, kGpioLevel};
-// A delivering line interrupts this wait. A held or debouncing key stays at 10 ms.
-constexpr uint32_t kIrqGuardMs = 45;
-inline bool guardDue(uint64_t elapsed, uint32_t pon, uint32_t gpio)
+constexpr uint8_t kAccKeys[] = {kPonPower | kPonVolumeDown, kGpioLevel};
+// Zero selects Waiter's untimed overload. While a key is held or work
+// remains, keep the donor's sample cadence. Failed proof uses level reads.
+constexpr uint32_t nextSampleMs(bool busy, bool again, bool interrupt)
 {
-  // A suppressed GIC interrupt still leaves the arbiter bit. Also check
-  // the actual levels once a second even when the arbiter reads empty.
-  return elapsed >= 1000 || (pon & kAccKeys[0]) || (gpio & kAccKeys[1]);
+  return busy || again ? kPollMs : interrupt ? 0 : kIdlePollMs;
 }
-inline uint32_t irqWaitPeriod(uint32_t period, bool irqLive) { return irqLive && period > kPollMs ? kIrqGuardMs : period; }
-// A shared accumulator can contain non-key events. Never acknowledge them.
-inline bool accEntry(uint32_t status, uint32_t keys, uint32_t *cleared)
-{
-  *cleared = status & keys;
-  return *cleared != 0;
-}
-
 // Never let a level summary continuously retrigger, even if every entry
 // carries key bits. This bound is independent of ArmCpu's stray IRQ guard.
 struct SummaryWindow {
@@ -143,32 +133,6 @@ struct SummaryWindow {
     return ++entries <= 8;
   }
 };
-
-// Both-edge trigger. Keep unrelated enables and polarities untouched.
-template<class Read, class Write>
-bool armKeys(uint8_t keys, Read read, Write write)
-{
-  uint8_t value;
-  for (uint8_t reg = kRegIntSetType; reg <= kRegIntPolarityLow; ++reg) {
-    if (!read(reg, &value)) return false;
-    if ((value & keys) == keys) continue;
-    if (!write(reg, uint8_t(value | keys)) || !read(reg, &value) || (value & keys) != keys) return false;
-  }
-  return write(kRegIntClear, keys) && write(kRegIntEnable, keys) &&
-         read(kRegIntEnable, &value) && (value & keys) == keys;
-}
-
-// Thread only. A new transition after acknowledge belongs to the next
-// pending summary. The real-time level must be sampled after this call.
-template<class Read, class Write>
-bool ackKeys(uint8_t keys, Read read, Write write, bool *latched)
-{
-  uint8_t bits;
-  if (!read(kRegIntLatched, &bits)) return false;
-  bits &= keys;
-  *latched = bits != 0;
-  return !bits || write(kRegIntClear, bits);
-}
 
 }  // namespace pianoinput
 #endif

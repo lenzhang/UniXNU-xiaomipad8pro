@@ -43,3 +43,8 @@ Not read and not used: GPL code. piano-uefi selector/keys.c and Project-SunUEFI 
 pwrkey and SPMI arbiter drivers (GPL-2.0). The register facts come from the BSD sources above and from
 the local bring-up notes (touch-native-plan.md section 3, not published); the report descriptor from the HID 1.11 specification and the HID
 Usage Tables (consumer page 0x0C).
+
+Awake key interrupts: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+(BSD-2-Clause-Patent, LICENSE.ErhaiButtons, UPSTREAM.ErhaiButtons and sidecar).
+See NOTICE-full-buttons-1227.md here for the imported paths and revisions. The local GPL header
+covers Piano's changes in mixed files. The donor PMIC helper and model retain their own headers.

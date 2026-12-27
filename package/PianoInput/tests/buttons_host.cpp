@@ -200,163 +200,59 @@ static void testVolumeReadRecovery()
   }
 }
 
-// Historical timing control for comparison only.
-constexpr uint32_t kActiveHoldMs = 1000, kIdlePollMaxMs = 200;
-// The poll loop's period: kPollMs while the keys are busy and kActiveHoldMs after, then idleMs (piano-input-idle; 0, or anything
-// not above kPollMs: kPollMs always, the old behaviour; capped at kIdlePollMaxMs).
-struct PollPlan {
-  pianoirq::Backoff backoff;
-  explicit PollPlan(uint32_t idleMs)
-    : backoff(pianoirq::backoff(kPollMs, clampIdle(idleMs), clampIdle(idleMs), kActiveHoldMs, 0)) {}
-  static uint32_t clampIdle(uint32_t ms) { return ms <= kPollMs ? kPollMs : ms > kIdlePollMaxMs ? kIdlePollMaxMs : ms; }
-  bool adaptive() const { return backoff.idleMs > kPollMs; }
-  // After a sample at nowMs: the sleep before the next one.
-  uint32_t next(const Debounce &f, uint64_t nowMs)
-  {
-    if (f.busy()) backoff.activity(nowMs);
-    return backoff.periodMs(nowMs);
-  }
-  bool fast(uint64_t nowMs) const { return backoff.tier(nowMs) == 0; }
-};
-
-// The idle period while the display is off (piano-input-dark=MS, 2026-11-12; 0, the default: as lit; docs/power.md "Idle wakeups
-// by driver"): only the idle period stretches (a busy key keeps kPollMs), at most kIdlePollMaxMs (setPowerState's park waits 500 ms
-// for the thread). A press must then be seen by one sample and held kDebounceMs: one shorter than about the period plus the debounce
-// can be missed in the dark (the shortest always reported is checked on the host: buttons_host testDarkPolling), so opt-in until a
-// test of short presses on the tablet.
-inline uint32_t clampDark(uint32_t ms) { return ms > kIdlePollMaxMs ? kIdlePollMaxMs : ms; }
-inline uint32_t darkPeriod(uint32_t period, bool dark, uint32_t darkMs)
-{
-  if (!dark || period <= kPollMs) return period;
-  const uint32_t d = clampDark(darkMs);
-  return d > period ? d : period;
-}
-// piano-dark-idle bit 3 (2026-11-29, include/PianoDarkIdle.h kPowerKeyMs): the idle period while the display-off mode holds, unless
-// piano-input-dark asked its own (userDark: that argument is in force and the display is dark). A key being busy keeps 10 ms either way.
-// A press is then seen when it lasts kDarkIdlePollMs + kDebounceMs + one 10 ms sample at worst (142 ms; 82 ms lit).
-constexpr uint32_t kDarkIdlePollMs = 100;
-inline uint32_t darkIdlePeriod(uint32_t period, bool userDark, uint32_t userDarkMs, bool darkIdle)
-{
-  if (userDark) return darkPeriod(period, true, userDarkMs);
-  return darkPeriod(period, darkIdle, kDarkIdlePollMs);
-}
-
-// The misses' check, thread side: the peripherals' LATCHED_STS still shows a key edge the handler never answered
-// (`entries` unchanged since the last latched check). `limit` silent edges in a row declare the line dead (polled from then on).
-inline bool irqSilentEdge(bool keyLatched, uint64_t entries, uint64_t *entriesAtCheck)
-{
-  if (!keyLatched) return false;
-  const bool silent = entries == *entriesAtCheck;
-  *entriesAtCheck = entries;
-  return silent;
-}
-
-// The adaptive poll loop (PollPlan + Debounce) over a press of `length` ms starting at `start`: whether it was reported, when
-// (ms after the press began), the samples in total, and the samples in the idle second before it.
+// The key thread's waits (nextSampleMs + Debounce) over a press of `length` ms starting at `start`: whether it was reported, when (ms
+// after the press began), and the samples in the ten quiet seconds before it. With interrupts the thread wakes at both edges.
 struct PressRun {
   bool reported = false, released = false;
   uint64_t reportedAfter = 0;
-  unsigned samples = 0, idleSecondSamples = 0;
+  unsigned quietSamples = 0;
 };
-static PressRun runPress(uint32_t idleMs, uint64_t start, uint64_t length, uint8_t key = kKeyVolumeUp, uint32_t darkMs = 0)
+static PressRun runPress(bool interrupt, uint64_t start, uint64_t length, uint8_t key = kKeyVolumeUp)
 {
-  PollPlan plan(idleMs);
   Debounce d;
   PressRun r;
-  for (uint64_t t = 0; t < start + length + 3000;) {
-    const uint8_t keys = t >= start && t < start + length ? key : 0;
-    const uint8_t down = d.update(true, keys, t);
-    ++r.samples;
-    if (t >= start - 1000 && t < start) ++r.idleSecondSamples;
+  const uint64_t end = start + length + 3000;
+  for (uint64_t t = 0; t < end;) {
+    const uint8_t down = d.update(true, t >= start && t < start + length ? key : 0, t);
+    if (t >= start - 10000 && t < start) ++r.quietSamples;
     if ((down & key) && !r.reported) {
       r.reported = true;
       r.reportedAfter = t - start;
     }
     if (r.reported && !(down & key)) r.released = true;
-    t += darkPeriod(plan.next(d, t), darkMs != 0, darkMs);
+    const auto ms = d.nextSample(t, nextSampleMs(d.busy(), false, interrupt));
+    uint64_t next = ms ? t + ms : end;
+    if (interrupt)
+      for (uint64_t edge : {start, start + length})
+        if (t < edge && edge < next) next = edge;
+    t = next;
   }
   return r;
 }
 
-// piano-input-dark=MS: the display-off idle period; nothing changes lit or with 0; a busy key keeps 10 ms; capped at 200 ms; a press
-// of the period plus the debounce plus a fast poll is always reported (every phase), with about 1000/MS samples an idle second.
-static void testDarkPolling()
+static void testWaits()
 {
-  // piano-dark-idle bit 3 (Buttons.h darkIdlePeriod): 100 ms idle while the mode holds, the user's piano-input-dark wins, a busy key 10 ms
-  CHECK(kDarkIdlePollMs == 100);
-  CHECK(darkIdlePeriod(kIdlePollMs, false, 0, true) == kDarkIdlePollMs && darkIdlePeriod(kIdlePollMs, false, 0, false) == kIdlePollMs);
-  CHECK(darkIdlePeriod(kPollMs, false, 0, true) == kPollMs && darkIdlePeriod(kIdlePollMs, true, 150, true) == 150);
-  CHECK(darkIdlePeriod(kIdlePollMs, true, 150, false) == 150 && darkIdlePeriod(kIdlePollMs, false, 150, false) == kIdlePollMs);
-  {
-    // the worst-case press seen at the dark-idle period: 100 + 32 + 10 ms (every phase)
-    for (uint64_t phase = 0; phase < kDarkIdlePollMs; phase += 7) {
-      const PressRun r = runPress(kIdlePollMs, 10000 + phase, kDarkIdlePollMs + kDebounceMs + kPollMs, kKeyPower, kDarkIdlePollMs);
-      CHECK(r.reported && r.reportedAfter <= kDarkIdlePollMs + kDebounceMs + kPollMs);
+  // Interrupts: nothing at all while the keys are quiet, and a press is reported one debounce after it began, whatever its length
+  // above that and wherever it falls.
+  for (uint64_t phase = 0; phase < 40; phase += 3)
+    for (uint64_t length : {45ull, 82ull, 400ull, 2000ull}) {
+      const PressRun r = runPress(true, 20000 + phase, length, kKeyPower);
+      CHECK(r.reported && r.released && r.quietSamples == 0);
+      CHECK(r.reportedAfter <= kDebounceMs + kPollMs);
     }
-  }
-  CHECK(darkPeriod(kIdlePollMs, false, 100) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 0) == kIdlePollMs);
-  CHECK(darkPeriod(kPollMs, true, 100) == kPollMs && darkPeriod(kIdlePollMs, true, 100) == 100);
-  CHECK(darkPeriod(kIdlePollMs, true, 20) == kIdlePollMs && darkPeriod(kIdlePollMs, true, 5000) == kIdlePollMaxMs);
-  for (uint32_t dark : {100u, 200u})
-    for (uint64_t phase = 0; phase < dark; phase += 7) {
-      const uint64_t shortest = dark + kDebounceMs + kPollMs;
-      const PressRun r = runPress(kIdlePollMs, 10000 + phase, shortest, kKeyPower, dark);
-      CHECK(r.reported && r.released && r.reportedAfter <= dark + kDebounceMs + kPollMs);
-      CHECK(r.idleSecondSamples >= 1000 / dark - 1 && r.idleSecondSamples <= 1000 / dark + 1);
-    }
-  // A tap shorter than the period can fall between two samples in the dark (lit at 40 ms it is reported): why it is opt-in.
-  bool missed = false;
-  for (uint64_t phase = 0; phase < 100 && !missed; ++phase) missed = !runPress(kIdlePollMs, 10000 + phase, 60, kKeyPower, 100).reported;
-  CHECK(missed);
-}
-
-static void testAdaptivePolling()
-{
-  CHECK(!PollPlan(0).adaptive() && !PollPlan(10).adaptive() && PollPlan(40).adaptive());
-  CHECK(PollPlan(5000).backoff.idleMs == kIdlePollMaxMs);
-  {   // idle 0: the old 10 ms everywhere
-    const PressRun r = runPress(0, 10000, 60);
-    CHECK(r.reported && r.released && r.idleSecondSamples == 100);
-  }
-  // Idle 40 ms: 25 samples in an idle second instead of 100; every press of 82 ms or more is reported, at every phase of the
-  // idle period, and released; at most one idle period plus the debounce late.
+  CHECK(!runPress(true, 20000, 30).reported);   // below the debounce
+  // Without a working interrupt: every deliberate press still arrives.
   for (uint64_t phase = 0; phase < 40; ++phase) {
-    for (uint64_t length : {82ull, 100ull, 150ull, 400ull, 2000ull}) {
-      const PressRun r = runPress(kIdlePollMs, 10000 + phase, length);
-      CHECK(r.reported && r.released);
-      CHECK(r.reportedAfter <= kIdlePollMs + kDebounceMs + kPollMs);
-      CHECK(r.idleSecondSamples >= 24 && r.idleSecondSamples <= 26);
-    }
-    const PressRun power = runPress(kIdlePollMs, 20000 + phase, 120, kKeyPower);
-    CHECK(power.reported && power.released);
+    const PressRun r = runPress(false, 20000 + phase, 100);
+    CHECK(r.reported && r.released && r.reportedAfter <= kIdlePollMs + kDebounceMs + kPollMs);
   }
-  {   // a 30 ms tap is below the debounce: not reported at 10 ms polling either
-    CHECK(!runPress(0, 10000, 30).reported);
-    CHECK(!runPress(kIdlePollMs, 10003, 30).reported);
-  }
-  {   // after a press: 10 ms polling for kActiveHoldMs after the release (repeated presses stay fast), then idle again
-    PollPlan plan(kIdlePollMs);
-    Debounce d;
-    uint64_t t = 0;
-    for (; t < 3000; t += plan.next(d, t)) d.update(true, 0, t);
-    CHECK(!plan.fast(t));
-    for (; t < 3200; t += plan.next(d, t)) d.update(true, kKeyVolumeDown, t);
-    CHECK(plan.fast(t));
-    const uint64_t released = t;
-    uint64_t lastFast = t;
-    for (; t < 6000; t += plan.next(d, t)) {
-      d.update(true, 0, t);
-      if (plan.fast(t)) lastFast = t;
-    }
-    CHECK(lastFast + 2 * kPollMs >= released + kDebounceMs + kActiveHoldMs && lastFast <= released + kDebounceMs + kActiveHoldMs + 2 * kPollMs);
-    CHECK(!plan.fast(t));
-  }
-  {   // a key held at start (never up yet) keeps the polling fast: it is busy
-    PollPlan plan(kIdlePollMs);
-    Debounce d;
-    unsigned samples = 0;
-    for (uint64_t t = 0; t < 2000; t += plan.next(d, t), ++samples) CHECK(d.update(true, kKeyPower, t) == 0);
-    CHECK(samples >= 199);
+  // A failed read or report is tried again soon, whatever the keys say.
+  CHECK(nextSampleMs(false, true, true) == kPollMs && nextSampleMs(true, false, true) == kPollMs);
+  // A key held at start (never up yet) is sampled until it is released, and never reported.
+  Debounce d;
+  for (uint64_t t = 0; t < 2000; t += kPollMs) {
+    CHECK(d.update(true, kKeyPower, t) == 0);
+    CHECK(nextSampleMs(d.busy(), false, true) == kPollMs);
   }
 }
 
@@ -665,25 +561,8 @@ static void testKeySim()
   }
 }
 
-// Both edges, repeated levels and a new latch set during acknowledge.
 static void testKeyArm()
 {
-  uint8_t regs[32] = {};
-  regs[kRegIntSetType] = regs[kRegIntPolarityLow] = 8;
-  auto read = [&](uint8_t r, uint8_t *v) { *v = regs[r]; return true; };
-  auto write = [&](uint8_t r, uint8_t v) { regs[r] = v; return true; };
-  CHECK(armKeys(0xc0, read, write));
-  CHECK(regs[17] == 0xc8 && regs[18] == 0xc0 && regs[19] == 0xc8);
-  CHECK(!armKeys(1, read, [](uint8_t, uint8_t) { return false; }));
-  regs[kRegIntLatched] = 0x88;
-  bool latched;
-  CHECK(ackKeys(0xc0, read, [&](uint8_t r, uint8_t v) {
-    CHECK(r == kRegIntClear && v == 0x80);
-    regs[kRegIntLatched] = uint8_t((regs[kRegIntLatched] & ~v) | 0x40);
-    return true;
-  }, &latched));
-  CHECK(latched && regs[kRegIntLatched] == 0x48);
-  CHECK(ackKeys(0xc0, read, write, &latched) && latched && regs[kRegIntClear] == 0x40);
   SummaryWindow guard;
   for (int i = 0; i < 8; ++i) CHECK(guard.admit(0));
   CHECK(!guard.admit(9)); // stuck despite apparent key bits
@@ -701,144 +580,11 @@ static void testInputIrq()
   CHECK(accEntry(kGpioLevel, kAccKeys[1], &clear) && clear == kGpioLevel);            // GPIO6, vol+ (active low)
   CHECK(accEntry(kPonPower | kPonVolumeDown, kAccKeys[0], &clear) && clear == (kPonPower | kPonVolumeDown));
 
-  // irqWaitPeriod: a busy key keeps the 10 ms PollPlan period, every idle tier gives way to the guard, polled periods unchanged.
-  CHECK(irqWaitPeriod(kPollMs, true) == kPollMs);
-  CHECK(irqWaitPeriod(kIdlePollMs, true) == kIrqGuardMs && irqWaitPeriod(kIdlePollMaxMs, true) == kIrqGuardMs &&
-        irqWaitPeriod(kDarkIdlePollMs, true) == kIrqGuardMs);
-  CHECK(irqWaitPeriod(kIdlePollMs, false) == kIdlePollMs && irqWaitPeriod(kPollMs, false) == kPollMs);
-
-  // irqSilentEdge: a latched edge with the entries unchanged since the last check is the miss; entries advancing resets it.
-  uint64_t atCheck = 7;
-  CHECK(!irqSilentEdge(false, 7, &atCheck) && atCheck == 7);   // no key latched: nothing counted
-  CHECK(!irqSilentEdge(true, 9, &atCheck) && atCheck == 9);    // the handler answered (7 -> 9): delivered
-  CHECK(irqSilentEdge(true, 9, &atCheck) && atCheck == 9);     // the same entries again: silent
-  CHECK(!irqSilentEdge(true, 10, &atCheck) && atCheck == 10);
-
-  // The loop: INT_RT_STS from a scenario, the PMIC latching the press's and the release's edges (EDGE_BOTH), the handler entry
-  // (when the line delivers) waking the thread at the press. One wake per pass: the guard at rest, the 10 ms PollPlan period
-  // while the debounce has a candidate or a held key, the kick in between.
-  struct Loop {
-    Debounce d;
-    bool irqLive = true, delivering = true;
-    uint64_t entries = 0, entriesAtCheck = 0;
-    uint32_t misses = 0;
-    uint8_t latch = 0;           // LATCHED_STS's key bits (cleared by the audit, as LATCHED_CLR does)
-    uint8_t raw = 0;             // INT_RT_STS now
-    bool reported = false, released = false;
-    uint64_t reportedAfter = 0;
-    unsigned wakes = 0, samples = 0;
-    uint64_t lastSample = 0;
-    void wake(uint64_t now, uint64_t pressAt, uint64_t length) {
-      const uint8_t prev = raw;
-      raw = pressAt && now >= pressAt && now < pressAt + length ? kKeyPower : 0;
-      if (raw != prev) {   // the edge latched (EDGE_BOTH: down and up), the handler's entry clearing the accumulator and kicking
-        latch |= kKeyPower;
-        if (delivering) ++entries;
-      }
-      if (irqLive && samples && !d.busy() && !guardDue(now - lastSample, latch ? kPonPower : 0, 0)) return;
-      lastSample = now;
-      ++samples;
-      const uint8_t down = d.update(true, raw, now);
-      if ((down & kKeyPower) && !reported) {
-        reported = true;
-        reportedAfter = now - pressAt;
-      }
-      if (reported && !(down & kKeyPower)) released = true;
-      // irqAudit: the latch read and cleared, a silent edge a miss, three in a row -> polled.
-      if (irqLive) {
-        const uint64_t at = entries;
-        const bool wasLatched = latch != 0;
-        latch = 0;
-        if (wasLatched && irqSilentEdge(true, at, &entriesAtCheck)) {
-          if (++misses >= 3) irqLive = false;   // fMiss's limit; the note and fLine.disable are the kext's
-        } else if (wasLatched) {
-          misses = 0;
-        }
-      }
-    }
-  };
-  auto run = [](Loop &l, uint64_t until, uint64_t pressAt, uint64_t length) {
-    l.wake(0, pressAt, length);   // the start sample: the filter settles, nothing is latched
-    uint64_t t = 0;
-    while (t < until) {
-      ++l.wakes;
-      const uint32_t period = irqWaitPeriod(l.d.busy() ? kPollMs : kIdlePollMs, l.irqLive);
-      uint64_t next = t + l.d.nextSample(t, period);
-      if (l.irqLive && l.delivering && pressAt && pressAt > t && pressAt < next) next = pressAt;   // the kick
-      t = next;
-      l.wake(t, pressAt, length);
-    }
-  };
-  {   // a press of the polled floor (82 ms) delivered on the edge: reported within the debounce, no quantization by a period
-    for (uint64_t phase = 0; phase < kIrqGuardMs; phase += 13) {
-      Loop l;
-      run(l, 10000 + phase + 82 + 2000, 10000 + phase, 82);
-      CHECK(l.reported && l.released);
-      CHECK(l.reportedAfter <= kDebounceMs + kPollMs);   // woken at the edge, so at most the debounce + a sample
-      CHECK(l.irqLive);
-    }
-  }
-  {   // a quiet minute on the interrupt: ~1333 wakes at the 45 ms guard (the 40 ms polls were ~1500), none a press sample
-      // (the first samples settle the fresh filter at the 10 ms period, as the kext's start does)
-    Loop l;
-    run(l, 60000, 0, 0);
-    CHECK(l.wakes >= 1330 && l.wakes <= 1340);
-    CHECK(l.samples >= 60 && l.samples <= 65);
-    CHECK(!l.reported);
-    CHECK(l.irqLive);   // no key latched: no miss counted
-  }
-  {   // the old polled loop's minute for the same quiet time: ~1500 wakes at the 40 ms idle period
-    Loop l;
-    l.irqLive = false;
-    run(l, 60000, 0, 0);
-    CHECK(l.wakes >= 1495 && l.wakes <= 1510);
-  }
-  {   // the line never delivers: the press is still seen (at most the guard + the debounce + a sample, then the 10 ms busy
-      // samples), but its two latched edges are misses; the second press's third one puts the old loop back
-    Loop l;
-    l.delivering = false;
-    run(l, 20000, 10000, 82);
-    CHECK(l.reported && l.reportedAfter <= kIrqGuardMs + kDebounceMs + kPollMs);
-    CHECK(l.irqLive);            // two misses: the run needs three
-    run(l, 40000, 30000, 82);
-    CHECK(!l.irqLive);
-    run(l, 80000, 0, 0);   // a quiet stretch of the polled loop again: the 40 ms period
-    CHECK(l.wakes >= 1800);      // ~1000 more wakes at the 40 ms period after the fallback (the runs' tails included)
-  }
-  {   // a delivered press keeps the interrupt live, however many guards passed without a key before it
-    Loop l;
-    run(l, 60000, 0, 0);
-    CHECK(l.irqLive);
-    run(l, 90000, 70000, 120);
-    CHECK(l.irqLive && l.reported && l.released);
-  }
-  CHECK(!guardDue(999, 0x20, 0x40));
-  CHECK(guardDue(1000, 0, 0));
-  CHECK(guardDue(45, kPonPower, 0) && guardDue(45, 0, kGpioLevel));
-  // A silent summary must still capture the first press via the accumulator.
-  // Compare phases of a press long enough for the 40 ms fallback with its ordinary debounce.
-  unsigned missed = 0;
-  for (uint64_t phase = 0; phase < 100; ++phase) {
-    const uint64_t at = 10000 + phase;
-    Loop polled;
-    polled.irqLive = false;
-    run(polled, at + 200, at, 82);
-    CHECK(polled.reported && polled.released);
-    Loop silent;
-    silent.delivering = false;
-    run(silent, at + 200, at, 82);
-    if (!silent.reported) {
-      CHECK(silent.irqLive);
-      ++missed;
-    }
-  }
-  CHECK(missed == 0);
-  std::printf("silent PMIC IRQ: %u ms guard missed %u/100 modeled 82 ms presses\n", kIrqGuardMs, missed);
 }
 
 int main()
 {
-  testDarkPolling();
+  testWaits();
   testKeyArm();
   testInputIrq();
   testSpmi();
@@ -846,7 +592,6 @@ int main()
   testDebounce();
   testIndependentDebounce();
   testVolumeReadRecovery();
-  testAdaptivePolling();
   testPowerKey();
   testPowerHandoff();
   testKeyBurstsAndResume();

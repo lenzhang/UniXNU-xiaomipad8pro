@@ -133,7 +133,7 @@ class ButtonRun {
   int wakePoll(Levels levels)
   {
     CHECK(parked_);
-    return piano_pm_wake_check(&wake_, levels.valid, levels.pon, 0, 0, false, 0);
+    return piano_pm_wake_check(&wake_, levels.valid, levels.pon, 0, 0, false, 0, nextPoll_, 1000);
   }
 
   void resume()
