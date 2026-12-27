@@ -240,6 +240,13 @@ void restart() {
     assert(alice.sign(0, hers, kDigest) == kDamaged);
     gChipId.bytes = id;
     assert(alice.sign(0, hers, kDigest) == kOK);
+    // Keys written by Python open for their owner alone (test_refkeys.py).
+    gVolume.files[kSecret] = {std::vector<uint8_t>(32, 's'), 0, 0600, false};
+    Service another;
+    Keys her(another, gCryptoTokenKit, kAlice), him(another, gCryptoTokenKit, kBob), daemon(another, gCryptoTokenKit, 0);
+    const std::string python = load("python.refkey"), system = load("python-system.refkey");
+    assert(her.sign(0, python, kDigest) == kOK && him.validate(0, python) == kDamaged && daemon.validate(0, python) == kDamaged);
+    assert(daemon.sign(0, system, kDigest) == kOK && her.validate(0, system) == kDamaged && her.validate(-6, system) == kOK);
 }
 // The secret's making cut at every byte or not reaching the volume: no key is made with a value that may be lost.
 void interrupted() {
