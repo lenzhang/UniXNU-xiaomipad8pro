@@ -102,10 +102,10 @@ struct Client {
         return 0;
     }
     // MKBDeviceSetGracePeriod's request, written here independently of the driver's reader.
-    IOReturn setDelay(int64_t bag, uint32_t seconds, const std::string &password, const std::string &extra = "") {
+    IOReturn setDelay(int64_t bag, uint32_t seconds, const std::string &password, const std::string &extra = "", const std::string &value = "x") {
         std::string body = item("gp", 2, number(seconds));
         if (!password.empty()) body += item("p", 4, password);
-        if (!extra.empty()) body += item(extra, 4, "x");
+        if (!extra.empty()) body += item(extra, 4, value);
         const std::string der = tlv(0x31, body);
         return call(30, {u64(bag), (uint64_t)(uintptr_t)der.data(), der.size()});
     }

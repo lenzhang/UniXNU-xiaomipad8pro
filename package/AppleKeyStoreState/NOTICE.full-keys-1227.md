@@ -15,6 +15,7 @@ Copyright (c) 2026 yzddMr6 and contributors. Changes: Copyright (c) 2026 Leo Zha
 |---|---|---|
 | `324095dc9356a6f4946ca7aec1e490cbdfa007fa` | platform: port system-keybag AppleKeyStore service for bluetoothd | the service and its key derivation; the bag calls were taken before this change |
 | `111362e0bb7c404b2d177937cc21308628916277` | platform: add capability whitelist and per-UID user keybags to KeyStoreStandIn | the entitlement table (kClientPolicy) |
+| `d9cbcd23dd342abcaeb3e9aa945e8a3fbe5a383e` | platform: lock the device keybag with the screen lock | the rule for a credential-manager context in a lock-delay change (callerIsPlatformBinary) |
 | `1ff8c12f1842ac0c06500035096efc2dbefb92c4` | platform: implement software FileVault SecureToken ops in KeyStoreStandIn | KeyStoreFileVault.h: the SecureToken blobs and selectors 74..78, 84, 85 |
 | `53aa55681380cb7a46f9c7136afb37b822371f77` | platform: say what the software SecureToken changes, in comments and docs | the statement of what a software SecureToken is not |
 | `5aabfbfa73233b3a650e9b51f566c2e642af8724` | keystore: inject verified ACM passphrase and BootPolicy credentials | KeyStoreAcm.h: the two credentials |
@@ -26,6 +27,7 @@ Copyright (c) 2026 yzddMr6 and contributors. Changes: Copyright (c) 2026 Leo Zha
 | `c017fa07d6c6ea0a09fd70cc093be0ea95a5736c` | keystore: refuse a reference key whose access control cannot be checked | refUnconstrained in KeyStoreRefKey.h |
 | `b2f808c3b2c76b8a37d98af82e5c9c2f9c89fd84` | keystore: reference keys need a value only this installation has | KeyStoreSecret.h and native_aks_installation_secret in PianoKeyStore.cpp |
 | `e0115d5c0c054f9ac13c0728e9e662e2b212594d` | keystore: read a key's access control as the dictionary it is | refUnconstrained in KeyStoreRefKey.h |
+| `cec5413a0aa7d824cb3a42757ea11f93b89f2399` | image: let the account of an old installation have a SecureToken | `tooling/userland/piano-securetoken.sh` of the paired desktop change, from `image/project-links.sh` |
 | `be95309bd54b9ae5ef6ebc83c285e14c6198663a` | keystore: open the account's keybag with the password that opens the device | already the rule of selector 9 here; checked, no code taken |
 | `e4a0c2484c64fa5be9835fcd70d0cfe6367a329b` | keystore: ask of a caller what AppleSEPKeyStore asks, and no more | the entitlement rows for filevault, access-keychain-keys and sik.access |
 | `ff9e80ece9b85e86cb12888af9e7ecc09c7735e5` | keystore: an account with a SecureToken owns the volume | kFvStateOwner in KeyStoreFileVault.h |

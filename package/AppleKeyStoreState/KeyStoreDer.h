@@ -180,9 +180,9 @@ inline bool derOctetSequence(const uint8_t *p, size_t n, Bytes *items, size_t co
 }
 
 // What aks_set_configuration sends for MKBDeviceSetGracePeriod: "gp" (INTEGER) and, when the caller has one, the password "p" or a
-// credential-manager context "acmh" (OCTET STRING), which nothing here can check. An empty "p" is no password.
+// credential-manager context "acmh" (OCTET STRING), which nothing here can check. An empty one is none.
 struct ConfigChange {
-    bool hasGracePeriod = false, hasOther = false;
+    bool hasGracePeriod = false, hasContext = false, hasOther = false;
     int64_t gracePeriod = 0;
     const uint8_t *password = nullptr;   // inside the parsed bytes
     size_t passwordLength = 0;
@@ -199,6 +199,7 @@ inline bool parseConfigChange(const uint8_t *p, size_t n, ConfigChange &change) 
             if (item.content.length) { change.password = item.content.data; change.passwordLength = item.content.length; }
         } else if (item.is("acmh")) {
             if (item.tag != 0x04) return false;
+            if (item.content.length) change.hasContext = true;
         } else {
             change.hasOther = true;
         }

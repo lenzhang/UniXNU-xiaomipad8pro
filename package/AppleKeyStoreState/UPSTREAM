@@ -50,7 +50,9 @@ Changed here (marked "UniXNU-piano"):
 Different from onepluspad-2pro-macos:
 - Lock state is per account, and a staging bag (handle 1) belongs to the connection that made it. Making or loading a bag never
   opens an account that is locked; selector 12 opens nothing without a password.
-- A credential-manager context (selector 9's and "acmh" in 30) proves nothing here and is refused.
+- A credential-manager context cannot be checked here. Selector 9 refuses one. A lock-delay change (30) takes one ("acmh") only from a
+  program of the system, as the donor does, and trusts it to have asked for the password. It names no account, so it changes only the
+  delay of the caller's account, or of the session's for a daemon.
 - The lock delay is a root-only file per account with two slots, not NVRAM, which is RAM on most units (docs/identity.md section 11).
 - SecureToken operations need the entitlement com.apple.keystore.filevault alone, as at the donor's last revision. The service says
   so in its property SoftwareSecureToken. A lost identity answers kAksError there, as the donor's does.

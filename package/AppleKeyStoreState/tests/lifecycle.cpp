@@ -43,7 +43,15 @@ void firstBoot() {
     // Lock delay: an account's password changes it, loginwindow needs none, others are refused, unknown keys do not look saved.
     Client settings(service, gPlain, kAlice);
     assert(settings.delay(-3) == std::make_pair(int64_t(0), false));
-    assert(settings.setDelay(-3, 300, "") == kDenied && settings.setDelay(-3, 300, "wrong") == kDenied && settings.setDelay(-3, 300, "", "acmh") == kDenied);
+    assert(settings.setDelay(-3, 300, "") == kDenied && settings.setDelay(-3, 300, "wrong") == kDenied);
+    // A credential-manager context counts only from a program of the system, and never makes up for a wrong password.
+    gPlatformBinary = false;
+    assert(settings.setDelay(-3, 300, "", "acmh") == kDenied && login.setDelay(-3, 0, "", "acmh") == kOK);
+    gPlatformBinary = true;
+    assert(settings.setDelay(-3, 300, "wrong", "acmh") == kDenied && settings.setDelay(-3, 300, "", "acmh", "") == kDenied);
+    assert(settings.setDelay(-502, 300, "", "acmh") == kDenied && settings.setDelay(-3, 900, "", "acmh") == kOK);
+    assert(settings.delay(-3) == std::make_pair(int64_t(900), true));
+    gVolume.files.erase(kDelay + "501");
     assert(settings.setDelay(-3, 0x80000000, kAlicePassword) == kIOReturnBadArgument && settings.setDelay(-3, 300, kAlicePassword, "mua") == kIOReturnUnsupported);
     assert(!gVolume.files.count(kDelay + "501") && settings.delay(-3) == std::make_pair(int64_t(0), false));
     assert(settings.setDelay(-3, 300, kAlicePassword) == kOK && settings.delay(-3) == std::make_pair(int64_t(300), true));

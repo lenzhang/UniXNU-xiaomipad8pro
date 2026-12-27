@@ -57,7 +57,8 @@
 //            preferences. No other key: no unlock-attempt limit or backoff (this service counts no attempts), no escrow periods, no
 //            keybag user/group identity, no passcode generation.
 //   30       aks_set_configuration                 scalars in: bag, address and length of a DER SET{ "gp", ["p"] }: saves the
-//            account's lock delay (KeyStoreConfig.h) for its password, or for loginwindow's com.apple.keystore.config.set.
+//            account's lock delay (KeyStoreConfig.h) for its password, for loginwindow's com.apple.keystore.config.set, or for a
+//            program of the system that sends a credential-manager context ("acmh") instead.
 #include "KeyStoreBoard.h"
 #include "KeyStoreCall.h"
 #include "KeyStoreConfig.h"
@@ -71,7 +72,9 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
+#include <sys/codesign.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 using namespace pianoaks;
 
 namespace {
@@ -126,6 +129,11 @@ uint32_t clientCaps(task_t task, void *security) {
             (!rule.administrator || IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) == kIOReturnSuccess))
             caps |= rule.caps;
     return caps;
+}
+
+bool callerIsPlatformBinary() {
+    const proc_t process = current_proc();
+    return process && csproc_get_platform_binary(process);
 }
 
 // The record of an account's password, wiped when done.
@@ -362,9 +370,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             change.gracePeriod > kMaxGracePeriod) return kIOReturnBadArgument;
         // A key this service does not keep must not look saved.
         if (change.hasOther) return kIOReturnUnsupported;
-        // A credential-manager context cannot be checked here (unlockDevice), so it proves nothing: the password or loginwindow does.
-        if (change.password ? !PasswordRecord(uid).matches(change.password, change.passwordLength) : !may(kCapConfig))
-            return kIOReturnNotPermitted;
+        // A credential-manager context cannot be checked here (unlockDevice). It is taken only from a program of the system (the Lock
+        // Screen settings, sysadminctl), which is trusted to have asked for the password.
+        if (change.password ? !PasswordRecord(uid).matches(change.password, change.passwordLength)
+                            : !may(kCapConfig) && !(change.hasContext && callerIsPlatformBinary())) return kIOReturnNotPermitted;
         IOLockLock(fConfigLock);
         const bool saved = saveGracePeriod(uid, change.gracePeriod);
         IOLockUnlock(fConfigLock);

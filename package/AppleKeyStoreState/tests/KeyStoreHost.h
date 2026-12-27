@@ -326,6 +326,9 @@ struct vnode { std::string path; };
 using vnode_t = vnode *;
 using kauth_cred_t = void *;
 using proc_t = void *;
+inline bool gPlatformBinary = true;   // whether the calling process is part of the system
+inline proc_t current_proc() { return &gPlatformBinary; }
+inline int csproc_get_platform_binary(proc_t process) { return process == &gPlatformBinary && gPlatformBinary; }
 using errno_t = int;
 #define NULLVP nullptr
 constexpr int FREAD = 1, FWRITE = 2, O_CREAT = 0x200, VNODE_LOOKUP_NOFOLLOW = 1, UIO_SYSSPACE = 2, IO_NOAUTH = 0x8000;
