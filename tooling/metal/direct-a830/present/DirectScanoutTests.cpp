@@ -168,17 +168,17 @@ void test_planner() {
               tiled.dispatch.params == copy.dispatch.params,
           "the same frame on 16x4x1: 191 x 508 x 1 groups, the same words [grid]");
 
-    // ---- '&BGA': a lossless dictionary whose plane 0 is linear BGRA8
+    // ---- '&BGA' in rows; its tiles belong to the DPU's decoder and to no kernel here
     Surface bga = frame;
     bga.pixel_format = present::kFourccBgra8Lossless;
     bga.layout = Layout::kCompressed;
-    check(flipped(present::plan(bga, panel, flips_on())), "'&BGA' plane 0: DirectDpuFlip with the lossless switch on [admit]");
+    check(refused(present::plan(bga, panel, flips_on()), Refusal::kLayoutNotLinear), "'&BGA' tiles are never read as rows [layout]");
+    bga.layout = Layout::kLinear;
     gate = flips_on();
     gate.lossless_plane0_enabled = false;
     check(copied(present::plan(bga, panel, gate), FlipBlocker::kLosslessOff),
           "'&BGA' with the lossless switch off: copied, never flipped [flip-lossless]");
-    bga.layout = Layout::kLinear;
-    check(flipped(present::plan(bga, panel, flips_on())), "'&BGA' declared linear: flipped [admit]");
+    check(flipped(present::plan(bga, panel, flips_on())), "'&BGA' in rows: DirectDpuFlip with the lossless switch on [admit]");
     bga.plane_count = 2;
     check(refused(present::plan(bga, panel, flips_on()), Refusal::kPlaneCount), "'&BGA' with two planes: refused [planes]");
     bga.plane_count = 0;
@@ -284,7 +284,7 @@ void test_planner_refusals() {
     s.plane_count = 0;
     check(flipped(present::plan(s, panel, flips_on())), "'BGRA' with no plane count: taken as one [planes]");
 
-    // ---- layout: only linear rows, or '&BGA' under its plane-0 rule
+    // ---- layout: only linear rows
     for (const Layout layout : {Layout::kTiled, Layout::kUnknown, Layout::kCompressed}) {
         s = frame;
         s.layout = layout;

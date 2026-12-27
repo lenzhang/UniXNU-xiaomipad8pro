@@ -159,10 +159,9 @@ Plan plan(const Surface& s, const Scanout& o, const FlipGate& gate, Shape thread
     // one), and nothing here repairs a top-level layout itself.
     if (s.pixel_format == kFourccBgra8 ? s.plane_count > 1 : s.plane_count != 1) return refuse(Refusal::kPlaneCount);
 
-    // Layout: the kernels and the DPU read linear rows. An '&BGA' dictionary advertises lossless compression while plane 0
-    // holds linear BGRA8: it is taken as linear once its rows fit (GopDirectScanout.h packedRgbLayout), as checked below.
-    if (s.layout != Layout::kLinear && !(s.layout == Layout::kCompressed && lossless))
-        return refuse(Refusal::kLayoutNotLinear);
+    // Layout: the kernels read linear rows. The tiles of a compressed '&BGA' frame are the DPU's to decode (GopDirectScanout.h
+    // compressedPlane) and never come here; one that holds rows arrives as linear.
+    if (s.layout != Layout::kLinear) return refuse(Refusal::kLayoutNotLinear);
 
     // Pitch and offset: a whole row of pixels in each pitch, both in whole words.
     const uint64_t row_bytes = uint64_t(s.width) * bytes_per_pixel;

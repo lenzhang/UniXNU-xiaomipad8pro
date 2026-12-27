@@ -174,7 +174,7 @@ mutate "$planner" pitch-under-a-row-taken 'if (s.bytes_per_row < row_bytes) retu
 mutate "$planner" pitch-not-a-multiple-of-four-taken 'if (s.bytes_per_row & 3) return refuse(Refusal::kPitchMisaligned);' '' 1 pitch-4 --planner-only
 mutate "$planner" planes-not-checked \
   'if (s.pixel_format == kFourccBgra8 ? s.plane_count > 1 : s.plane_count != 1) return refuse(Refusal::kPlaneCount);' '' 1 planes --planner-only
-mutate "$planner" layout-not-checked 'if (s.layout != Layout::kLinear && !(s.layout == Layout::kCompressed && lossless))' 'if (false)' 1 layout --planner-only
+mutate "$planner" layout-not-checked 'if (s.layout != Layout::kLinear)' 'if (false)' 1 layout --planner-only
 mutate "$planner" flip-with-a-blending-fetch 'if (!gate.fetch_is_opaque) return FlipBlocker::kAlpha;' '' 1 flip-alpha --planner-only
 mutate "$planner" lossless-flipped-without-the-switch 'if (lossless && !gate.lossless_plane0_enabled) return FlipBlocker::kLosslessOff;' '(void)lossless;' 1 flip-lossless --planner-only
 mutate "$planner" flip-without-a-lease 'if (!gate.lease_acquired) return FlipBlocker::kLease;' '' 1 flip-lease --planner-only

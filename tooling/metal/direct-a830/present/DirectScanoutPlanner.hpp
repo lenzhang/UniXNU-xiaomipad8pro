@@ -2,7 +2,7 @@
 // The direct presenter's planner: what becomes of one frame (Phase 3b, WindowServer IOSurface zero-copy presentation). From the surface's
 // descriptor and the scanout's it names one of four outcomes, never a guess:
 //
-//   DirectDpuFlip            the DPU fetches the surface itself: no copy at all (a 'BGRA' frame, or '&BGA' from its linear plane 0)
+//   DirectDpuFlip            the DPU fetches the surface itself: no copy at all (a 'BGRA' frame, or an '&BGA' one that holds rows)
 //   DirectGpuOpaqueBgra8     direct_scanout_opaque_bgra8 copies the frame to the scanout with alpha 0xff
 //   DirectGpuConvertRgba16f  direct_scanout_rgba16f_to_bgrx8 converts a half-float frame through the display driver's table
 //   Refused                  a reason code: '&w4a' (8 bytes a pixel: every swap of it was refused, int-089), a frame whose rows do not
@@ -25,7 +25,7 @@ namespace piano::a830::present {
 
 // The frame formats, as IOSurface and the display driver spell their tags (GopCompose.h, GopShot.h).
 inline constexpr uint32_t kFourccBgra8 = 0x42475241u;          // 'BGRA': 8 bits a channel, blue first
-inline constexpr uint32_t kFourccBgra8Lossless = 0x26424741u;  // '&BGA': lossless-compression dictionary, plane 0 linear BGRA8
+inline constexpr uint32_t kFourccBgra8Lossless = 0x26424741u;  // '&BGA': lossless-compression dictionary, tiles or rows of BGRA8
 inline constexpr uint32_t kFourccRgba16f = 0x52476841u;        // 'RGhA': IEEE-754 binary16, red in the low half
 inline constexpr uint32_t kFourccWideGamut64 = 0x26773461u;    // '&w4a': the wide-gamut 64-bit framebuffer, 8 bytes a pixel
 
@@ -38,7 +38,7 @@ struct Surface {
     uint64_t bytes_per_row = 0;       // plane 0's pitch
     uint64_t alloc_size = 0;          // the whole allocation
     uint32_t plane_count = 0;
-    Layout layout = Layout::kLinear;  // what the producer says of it (an '&BGA' frame arrives as kCompressed)
+    Layout layout = Layout::kLinear;  // what the producer says of it (an '&BGA' frame in tiles is kCompressed, in rows kLinear)
     bool half_encoded = false;        // 'RGhA' only: values already sRGB-encoded (boot-arg fb-half=2); else linear light
 };
 
