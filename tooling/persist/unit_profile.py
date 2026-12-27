@@ -29,6 +29,7 @@ import zlib
 from pathlib import Path
 
 import common
+import board_profile
 
 MARKER = 'pad2-size-rule'
 REFUSED = 'REFUSED'   # detect-unit.py's verdict of a detection that failed a check
@@ -45,7 +46,7 @@ class UnitLayout:
 
     def __init__(self, kind, serial=None, *, lun0_blocks, part_keys, root_parts, esp_number, esp_first, esp_blocks,
                  esp_backup_key, esp_backup_what, gpt_old_pins, guid_overrides=None, nodes=None, starts=None,
-                 data_store_lba=None, store_last=None, table=None, refused_names=()):
+                 data_store_lba=None, store_last=None, table=None, refused_names=(), board=None):
         self.kind = kind                  # 'pad1' | 'pad2'
         self.serial = serial
         self.lun0_blocks = lun0_blocks
@@ -62,6 +63,8 @@ class UnitLayout:
         self.guid_overrides = dict(guid_overrides or {})
         self.nodes = dict(nodes or {})
         self.starts = dict(starts or {})
+        # Recompute from the verified GPT, never trust a saved resource name.
+        self.board = board_profile.resolve(self.starts.get('userdata', common.LUN0_FIRST_UNPROTECTED), board)
         self.data_store_lba = data_store_lba
         self.store_last = store_last
         self.table = table                # the raw profile layout (pad2), else None
@@ -156,7 +159,7 @@ def _unit_layout(want, path, profile, root_parts, lp):
                       starts={name: e['first'] for name, e in parts.items()},
                       data_store_lba=want['data_store_lba'],
                       store_last=want['store_bounds'][1],
-                      table=want,
+                      table=want, board=profile.get('board'),
                       refused_names=lp.uninstallable_names(want))
 
 

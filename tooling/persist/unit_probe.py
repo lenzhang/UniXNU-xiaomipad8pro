@@ -23,7 +23,8 @@ SKU) is driven by its own geometry:
       (`fastboot getvar all` text), "dram" ({"iomem_text": `cat /proc/iomem`} | {"dt_reg": [hex u64s]}
       (the `/sys/firmware/devicetree/base/memory` reg) | {"banks": [[a,b]..], "carved_out": [[a,b]..]}),
       "panel" ({"vendor": "BOE"|"CSOT", "panel_id"}), "seed_gib", "layout_spec" (a triple-os spec, when the
-      unit was installed from one).
+      unit was installed from one), "board" (optional product, project_ids, soc_id and socs, the
+      [SoC word, revision] pairs from qcom,msm-id). The board selects local files independently of RAM.
 
   unit_probe.py --from-json UNIT.json --check-plan PLAN.json
       Verify a write-plan JSON (write-plan-pad2.py's shape) against the *probed* unit: every write must sit
@@ -51,11 +52,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import board_profile  # noqa: E402
 
 D = common.DEVICE
 B = common.LBA
 GIB = 1 << 30
-USERDATA_FIRST = 3632128          # stock start (kept: `super` #33 ends at 3632127) — the Android prefix's end
+USERDATA_FIRST = common.LUN0_FIRST_UNPROTECTED          # stock start (kept: `super` #33 ends at 3632127) — the Android prefix's end
 ESP_MIN_BLOCKS = 262144           # 1 GiB: the ESP floor
 ESP_ALIGN = 1024                  # 4 MiB: the loosest start boundary an installed ESP uses (pad2: 8 MiB)
 RESERVE_BLOCKS = 262144           # 1 GiB the pool keeps at its partition's end (the bound store's reserve)
@@ -300,7 +302,7 @@ def validate_geometry(parts, blocks, kind):
     node, user_start, user_size = parts['userdata']
     if user_size <= 0 or user_start % 8 or user_size % 8:
         raise Refused(f'userdata ({node}): start {user_start} / size {user_size} is not whole 4 KiB LBAs')
-    if user_start // 8 != USERDATA_FIRST:
+    if board_profile.identify(user_start // 8) is None:
         raise Refused(f'userdata starts at LBA {user_start // 8}, not the stock {USERDATA_FIRST}: the Android '
                       f'partitions #1..#33 are not verifiably untouched — refuse, never guess')
     last_usable = blocks - 6
@@ -480,7 +482,8 @@ def build_profile(source, probe, lp, serial=None, panel=None, seed_gib=None):
                  'capacity_class': overrides['capacity_class'], 'mounted': m['mounted']},
         'boot_partitions': {name: node for name, node in sorted(m['other_luns'].items())},
         'layout_kind': kind,
-        'android_prefix_end_lba': USERDATA_FIRST,
+        'android_prefix_end_lba': partitions['userdata']['first_lba'],
+        'board': board_profile.resolve(partitions['userdata']['first_lba'], probe.get('board'), getvar.get('product')),
         'partitions': partitions,
         'overrides': overrides,
         'issues': issues,
