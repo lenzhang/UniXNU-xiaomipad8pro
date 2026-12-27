@@ -79,6 +79,30 @@ air_read_guard(nir_def *word, nir_def *guard, unsigned slot, unsigned width)
           air_record(query, &binding) && binding == slot;
 }
 
+/* The byte offset of a vector the AIR check `guard` already covers, or NULL.
+ * Its index is in words (safe >> 2) or in a wider element's words
+ * ((safe >> n) << (n - 2)), which start no higher than the checked offset.
+ * The offset is the vector's own only where the guard holds. */
+static nir_def *
+air_guarded_offset(nir_builder *b, nir_def *word, nir_def *guard, unsigned slot, unsigned width)
+{
+   if (!guard)
+      return NULL;
+   if (tile_operand(word, nir_op_bcsel, 0) == guard)
+      return air_read_guard(word, guard, slot, width) ?
+             nir_ishl_imm(b, tile_operand(word, nir_op_bcsel, 1), 2) : NULL;
+   uint32_t up = 0, down;
+   nir_def *element = word;
+   if (tile_literal(tile_operand(word, nir_op_ishl, 1), &up))
+      element = tile_operand(word, nir_op_ishl, 0);
+   nir_def *safe = tile_operand(element, nir_op_ushr, 0);
+   if (!safe || !tile_literal(tile_operand(element, nir_op_ushr, 1), &down) ||
+       down < 2 || down > 4 || up != down - 2 ||
+       !air_read_guard(nir_ushr_imm(b, safe, 2), guard, slot, width))
+      return NULL;
+   return nir_iand_imm(b, tile_operand(safe, nir_op_bcsel, 1), ~BITFIELD_MASK(down));
+}
+
 /* Dispatch guarantees at least one complete word for an ISAM view.
  * A failed AIR check selects that first word. The AIR result mask
  * remains intact. Never assume this for streaming or alias fallbacks. */
