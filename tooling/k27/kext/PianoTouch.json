@@ -32,6 +32,14 @@
       "IOProbeScore": 3000,
       "DigitizerCollectionDispatch": true,
       "DisplayIntegrated": true
+    },
+    "PianoPenReports": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoTouch",
+      "IOClass": "PianoPenReports",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 34,
+      "ProductID": 19840,
+      "IOProbeScore": 3000
     }
   },
   "vtable": {
@@ -42,5 +50,16 @@
     "ignore_slots": [
       16
     ]
-  }
+  },
+  "extra_vtables": [
+    {
+      "class": "PianoPenService",
+      "base": "IOHIDEventService",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 326,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ]
 }

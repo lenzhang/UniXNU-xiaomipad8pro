@@ -49,6 +49,8 @@ ALLOWED_IDS = {
 #   package/PianoUsbHost/gpl-2.0-only/: the combo PHY USB 3 shares with the display, the same rule; the package's UPSTREAM and NOTICE.md
 #   package/PianoDp/gpl-2.0-only/: the DisplayPort stream arithmetic and sound registers (owner rule 2026-12-22: sister code copied with its
 #   header); origin yzddmr6/onepluspad-2pro-macos drivers/soc/dp/DpStreamMath.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
+#   package/PianoTouch/PenFloat.h, PenSolver.h: Apache-2.0, the pen's solver as piano's Ubuntu has it; origin
+#   yzddmr6/xiaomipad-8pro-mainline device/piano-thp/src/nvt_stylus*.{cpp,hpp} at a43f79c27444faff59576b1309e125f037448abc.
 #   package/PianoPower/gpl-2.0-only/PumpWalk.h: the PPS start walk (same owner rule); origin yzddmr6/onepluspad-2pro-macos
 #   drivers/board/erhai/pump/PumpSession.h at 8ba1bacd308cd8c9f370867ffa0f331450a854c4.
 #   package/PianoKeyboard/{KeyState.h,TrackpadDelivery.h,tests/continuity_host.cpp}: key state and trackpad delivery (same owner rule); origin
@@ -57,6 +59,8 @@ ALLOWED_IDS = {
 #     (tooling/camera/extension/NOTICE.full-pipeline-1227.md); it is in no shipped binary.
 #   tooling/installer/{layout,sensors}.py: GPL-2.0-only, kept as ported (tooling/installer/NOTICE-full-setup-1227.md).
 PATH_IDS = {
+    'package/PianoTouch/PenFloat.h': 'Apache-2.0',
+    'package/PianoTouch/PenSolver.h': 'Apache-2.0',
     'package/PianoDp/gpl-2.0-only/DpSoundLink.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpStreamMath.h': 'GPL-2.0-only',
     'package/PianoDp/gpl-2.0-only/DpTransport.h': 'GPL-2.0-only',

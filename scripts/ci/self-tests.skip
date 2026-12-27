@@ -79,6 +79,7 @@ package/PianoPower/tests/pps_buck_hv2_audit_host.cpp # HEADER: PianoMca.c includ
 package/PianoPower/tests/trace_host.cpp              # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/ubuntu_charge_host.cpp      # SUITE: package/PianoPower/tests/run-charge-host.sh
 package/PianoPower/tests/usbc_host.cpp               # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoTouch/tests/pen_delivery_host.cpp        # SUITE: package/PianoTouch/tests/run-pen-delivery-host.sh (ASan/UBSan; the driver's own pen functions are taken out of PianoTouch.cpp first)
 package/PianoVideo/tests/bringup_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh
 package/PianoVideo/tests/enc_hevc_host.cpp             # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/airplay_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)

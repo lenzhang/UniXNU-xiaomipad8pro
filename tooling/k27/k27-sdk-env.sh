@@ -50,3 +50,17 @@ k27_graphics_headers() {
   fi
   [ -f "$GFX/IOKit/graphics/IOAccelerator.h" ] || { echo "no IOKit/graphics/IOAccelerator.h in $GFX" >&2; exit 1; }
 }
+
+# IOHIDEventService.h and IOHIDInterface.h (PianoTouch's pen), which inc-hid does not carry. inc-hid goes first on the include path:
+# it has the private keys the macOS SDK lacks.
+k27_hidevent_headers() {
+  local headers
+  headers=${MACOS_SDK:-$(xcrun --sdk macosx --show-sdk-path)}/System/Library/Frameworks/Kernel.framework/Headers
+  HIDEVENT=$D/out/k27/inc-hidevent
+  mkdir -p "$HIDEVENT/IOKit"
+  ln -sfn "$headers/IOKit/hid" "$HIDEVENT/IOKit/hid"
+  ln -sfn "$headers/IOKit/hidevent" "$HIDEVENT/IOKit/hidevent"
+  ln -sfn "$headers/IOKit/hidsystem" "$HIDEVENT/IOKit/hidsystem"
+  ln -sfn "$headers/HIDDriverKit" "$HIDEVENT/HIDDriverKit"
+  [ -f "$HIDEVENT/IOKit/hidevent/IOHIDEventService.h" ] || { echo "no IOKit/hidevent/IOHIDEventService.h in $headers" >&2; exit 1; }
+}

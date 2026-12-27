@@ -5,7 +5,8 @@
 # staged images downloaded into it, the decoder, the tracker and palms on synthetic frames through the native router, the power
 # states, the clock decoding, the frame pace; tests/touch_native_host.cpp: the native touch screen, its routing, ten contacts, the
 # power cancels and the test injection; tests/mt_hid_host.cpp: MtHid.h, the cover trackpad's model; tests/touch_stress_host.cpp:
-# THP bursts through SE DMA, the decoder, the tracker and the native router; tests/stylus_hid_host.cpp), then
+# THP bursts through SE DMA, the decoder, the tracker and the native router; tests/pen_solver_host.cpp, stylus_hid_host.cpp and
+# pen_delivery_host.cpp: the pen's solver, its parts and its whole path, the last compiled out of PianoTouch.cpp), then
 # the panel images staged and embedded, then the objects in
 # out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
 # Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
@@ -30,6 +31,7 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/k27/k27-sdk-env.sh" headers
 . "$D/tooling/k27/probe.sh"
 HID=$K27_HEADER_ROOT/inc-hid
+k27_hidevent_headers
 P=$D/package/PianoTouch; O=$D/out/native-kexts/PianoTouch
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
@@ -102,10 +104,11 @@ HOST_FLAGS=(-O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -DPIANO_TOUCH_SYNTHETIC_HEADER='"SyntheticCalibration.h"' -DPIANO_TOUCH_UNIT_HEADER='"PianoTouchCalibration.h"' \
   "$P/tests/touch_host.cpp" -o "$HOST/touch_host"
 "$HOST/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2
-for SUITE in touch_native_host mt_hid_host stylus_hid_host touch_stress_host; do
+for SUITE in touch_native_host mt_hid_host pen_solver_host stylus_hid_host touch_stress_host; do
   "${CXX:-c++}" -std=c++20 "${HOST_FLAGS[@]}" -I "$P" "$P/tests/$SUITE.cpp" "$HOST/GeniSpi.o" -o "$HOST/$SUITE"
   "$HOST/$SUITE" >&2
 done
+"$P/tests/run-pen-delivery-host.sh" >&2
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0
@@ -116,12 +119,14 @@ fi
 if [ "$HOLD" = 1 ]; then echo "PianoTouch: CPU latency hold compiled in ($(basename "$KERNEL") exports piano_cpuidle_latency_hold)" >&2
 else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_cpuidle_latency_hold; K27_KERNEL=... a 0061+ kernel)" >&2; fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
-  -I "$P" -I "$O/gen" -I "$D/package/PianoDwc3" -I "$HID" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" \
+  -I "$P" -I "$O/gen" -I "$D/package/PianoDwc3" -I "$HID" -I "$HIDEVENT" -I "$K27_HEADER_ROOT/inc-gfx" -I "$K27_HEADER_ROOT/storage-abi/include" \
   -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
-# IOHIDDevice's symbols and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the GCC lock word from PianoA830 (both
+# The symbols of IOHIDDevice, of the pen's IOHIDEventService, IOHIDInterface and IOHIDEvent, and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the GCC lock word from PianoA830 (both
 # libraries of the descriptor), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix __ZN17IOHIDEventService \
+  --library-prefix __ZNK17IOHIDEventService --library-prefix __ZTV17IOHIDEventService --library-prefix __ZN14IOHIDInterface \
+  --library-prefix __ZN10IOHIDEvent18vendorDefinedEvent --library-prefix _IOHIDSystemActivityTickle \
   --library-prefix _sm8750_gcc_vote_owner | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoTouch.json" --out "$D/out/k27/kext/PianoTouch.json" --out-root "$D/out"
