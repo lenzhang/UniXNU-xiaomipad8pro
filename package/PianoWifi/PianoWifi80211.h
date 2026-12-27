@@ -93,9 +93,9 @@ class PianoWifi80211 : public IO80211Controller {
   char fIfName[16] = {};
   unsigned fAttachTries = 0;
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
-  IOService *fAwdl = nullptr;   // piano-wifi-awdl=1: awdl0's controller (retained)
+  IOService *fAwdl = nullptr;   // awdl0's controller (retained)
   // The interface grant list: airportd and wifip2pd always; the AWDL clients (sharingd, wifivelocityd, rapportd) only while
-  // awdl0 runs (piano-wifi-awdl=1 and a successful spawn), so en0 is unchanged with the switch off.
+  // awdl0 runs (level 8 and a successful spawn), so en0 is unchanged without it.
   const char *awdlGrantList() const
   {
     return (fState && fState->awdl) ? "airportd,wifip2pd,sharingd,wifivelocityd,rapportd" : "airportd,wifip2pd";
@@ -428,7 +428,7 @@ bool PianoWifi80211::start(IOService *provider)
     return false;
   }
   reset(*fState);
-  fState->awdl = PianoWifiAwdl::enabled();   // piano-wifi-awdl=1: this en0 is awdl0's parent (caps bit 32, IOC 94/95/450)
+  fState->awdl = PianoWifiAwdl::enabled();   // this en0 is awdl0's parent (caps bit 32, IOC 94/95/450)
   uint32_t accept = 0;
   if (PE_parse_boot_argn("piano-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
   uint32_t gaps = kGapDefault;
@@ -495,8 +495,8 @@ bool PianoWifi80211::start(IOService *provider)
   if (fState->awdl) {
     // awdl0: a second controller under this one, with its own interface and user client; a refusal leaves en0 untouched.
     fAwdl = PianoWifiAwdl::spawn(this, fAddress.bytes);
-    note80211("piano-wifi-awdl=1: awdl0's control plane %s", fAwdl ? "started (discovery)" : "FAILED to start");
-    // A failed spawn leaves en0 as with piano-wifi-awdl=0: no caps bit 32, IOC 94/95/450 refused, the two-process grant list.
+    note80211("awdl0's control plane %s", fAwdl ? "started" : "FAILED to start");
+    // A failed spawn leaves en0 as without AWDL: no caps bit 32, IOC 94/95/450 refused, the two-process grant list.
     if (!fAwdl) fState->awdl = false;
   }
   return true;

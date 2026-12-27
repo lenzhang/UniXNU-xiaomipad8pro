@@ -2889,4 +2889,4 @@ and an array of structures with no headers of their own is tag `0x13`.
 | 610 | stop the scan | `0x03002` (command) | `0x04e` | 5 words: the requestor (0), the scan identifier, the kind (0 = this scan only), the virtual device (0) and the radio — the firmware matches the scan by its identifier and the kind, and zero is what its own host sends in the other two |
 | 610 | delete the device | `0x05002` (command) | `0x057` | one word: the identifier |
 
-AWDL (`awdl0` for AirDrop/AirPlay discovery): milestone M0 (control plane, loopback RF stub, `piano-wifi-awdl=1`, default 0) is [wifi-awdl.md](wifi-awdl.md).
+AWDL (`awdl0` for AirDrop/AirPlay), on with level 8, is [wifi-awdl.md](wifi-awdl.md).

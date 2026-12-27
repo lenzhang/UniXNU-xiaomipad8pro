@@ -56,3 +56,10 @@ nw_abi.h/WifiScan.h includes replaced by PianoWifiAwdlAbi.h, our own ABI) of
 zus12873/UniXNU-sheng commit 25d8b33 (package/). Nothing from the GPL-2.0
 tools/patches of Ath12kWifi or from QcaBluetooth, and nothing from nw_abi.h
 (no SPDX header), was read into the code; only hardware facts were used.
+
+WifiAwdlEngine.h's data path (the data selection opened for a heard peer only,
+the retry by completion status, A-MSDU, +HTC and RFC 1042 wrapped receive, the
+128-frame queue) and WifiDp.h's reassembly of AWDL MSDUs over several buffers
+follow WifiAwdlBridge.h, WifiAwdlFrame.h and WifiDp.h of onepluspad-2pro-macos
+8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent), with its
+corrections 6c2cdadd and d39895bb. The code here is written for this driver.
