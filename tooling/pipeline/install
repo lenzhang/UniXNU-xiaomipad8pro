@@ -73,8 +73,20 @@ def same_abi(folder, installed):
     return code == 0
 
 
-def smoke_image(site, folder, manifest, pad, installed, env):
-    """{'image', 'image_sha256'}: the new kernel and collection over the installed kit, signed for `fastboot boot`; made once per pair."""
+def boot_words(tree, kit, pad):
+    """{name: word} of the boot line KIT's EFI volume gives its kernel: the loader's entry, then the device tree's."""
+    sys.path.insert(0, str(tree / 'tooling/adt'))
+    import boot_args
+    esp = kit / f'esp-{KIT}-{pad}'
+    entry = (esp / 'unixnu.toml').read_text().split('id = "macos-27.3"\n', 1)[1].split('[[entry]]', 1)[0]
+    chosen = boot_args.chosen(boot_args.load((esp / 'kernel.macho.adt').read_bytes()))[0]
+    line = re.search(r'(?m)^args = "(.*)"$', entry)[1] + ' ' + next(p[2] for p in chosen if p[0] == 'piano-boot-args-macos').rstrip(b'\0').decode()
+    return {word.split('=')[0]: word for word in line.split()}
+
+
+def smoke_image(site, folder, manifest, pad, kit, installed, env):
+    """{'image', 'image_sha256'}: the new kernel, its collection and its boot words over the installed kit, signed for `fastboot boot`;
+    made once per pair."""
     work = site.work / 'smoke' / f"{manifest['commit'][:9]}-{pad}-{kit_esp(installed, pad)['sha256'][:8]}"
     done = work / 'image.json'
     if done.is_file() and Path(read(done)['image']).is_file() and sha256(read(done)['image']) == read(done)['image_sha256']:
@@ -82,7 +94,12 @@ def smoke_image(site, folder, manifest, pad, installed, env):
     say(f'{pad}: the RAM image of the new kernel')
     remove(work)
     name = f"ready{manifest['commit'][:9]}"
-    bundle, kit = work / f'direct-metal-s36p{name}', folder / 'collection'
+    bundle, collection = work / f'direct-metal-s36p{name}', folder / 'collection'
+    old, new = boot_words(folder / 'tree', installed, pad), boot_words(folder / 'tree', kit, pad)
+    changed = [word for key, word in new.items() if key in old and old[key] != word]
+    added = [word for key, word in new.items() if key not in old]
+    if gone := sorted(old.keys() - new.keys()):
+        say(f"{pad}: the RAM image still has the installed system's {' '.join(gone)}")
     for path in sorted((folder / 'userland').rglob('*')):
         if path.is_file():
             clone_file(path, bundle / path.relative_to(folder / 'userland'))
@@ -90,18 +107,19 @@ def smoke_image(site, folder, manifest, pad, installed, env):
     direct = 'libpiano_a830_direct.dylib'
     (work / f'{name}.txt').write_text(f"commit {(bundle / 'SOURCE_COMMIT.txt').read_text().strip()}\nPure NativeAdrenoMetal {sha256(plugin)}\n"
                                       f"Direct {direct} {sha256(bundle / direct)}\nbench {direct} {sha256(bundle / 'piano-direct-metal' / direct)}\n")
-    (work / 'collection.end').write_text(f'ready build {folder.name} rc=0 kit {kit.resolve()} \n')
+    (work / 'collection.end').write_text(f'ready build {folder.name} rc=0 kit {collection.resolve()} \n')
     try:
-        run_logged(['bash', site.section('tablet')['smoke_image'], pad, installed, kit, bundle], work / 'image.log', work, {
+        run_logged(['bash', site.section('tablet')['smoke_image'], pad, installed, collection, bundle], work / 'image.log', work, {
             **env, 'MODE': 'REAL', 'RP_TAG': name, 'RP_END': str(work / 'image.end'), 'RP_KC_END': str(work / 'collection.end'),
-            'RP_KERNEL_SHA': manifest['kernel']['sha256'], 'RP_RESET_AFTER': '3600'}, f'{pad} RAM image')
+            'RP_KERNEL_SHA': manifest['kernel']['sha256'], 'RP_RESET_AFTER': '3600',
+            'RP_REPLACE_ARGS': ' '.join(changed), 'RP_EXTRA_ARGS': ' '.join(added)}, f'{pad} RAM image')
     except Red:     # rc 6 with only the "same userland as installed" finding is the expected end: the pad keeps its installed userland
         if not re.search(r'== END rc=6 .*PRECHECK FAIL d IMAGE', (work / 'image.log').read_text()):
             raise
     record = read(re.search(r'RECORD (\S+)', (work / 'image.end').read_text())[1])
     if record['kc_sha256'] != manifest['parts']['collection'] or record['pad'] != pad or sha256(record['image']) != record['image_sha256']:
         raise Red(f'{pad} RAM image: its record is of another collection')
-    write_json(done, {k: record[k] for k in ('image', 'image_sha256', 'kc_sha256')})
+    write_json(done, {k: record[k] for k in ('image', 'image_sha256', 'kc_sha256')} | {'changed_words': changed, 'added_words': added})
     return read(done)
 
 
@@ -225,7 +243,7 @@ def install(site, pad, name, dry):
         return True, f'{folder.name} is what it runs: nothing done', None
     installed = Path(entry['installed_predecessor']['kit'])
     smoke = entry['new_kernel'] and not (site.work / 'smoke' / f"passed-{pad}-{manifest['kernel']['sha256'][:16]}.json").is_file()
-    image = smoke_image(site, folder, manifest, pad, installed, env) if smoke else None
+    image = smoke_image(site, folder, manifest, pad, kit, installed, env) if smoke else None
     desktop = not smoke or same_abi(folder, installed)
     tools = site.section('tablet', pad=pad)
     evidence = Path(tools['evidence']) / f"{pad}-{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}"
