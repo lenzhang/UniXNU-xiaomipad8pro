@@ -20,6 +20,7 @@ struct Test {
   bool is(const char *s) const {return !strcmp(name,s);}
   uint64_t ms=100, accepted=0;
   int panel=1;
+  unsigned queued=0;
   unsigned step=0, reads=0, keepalives=0, parks=0, reports=0, leds=0, timers=0;
   bool frame=false, fail=false, injected=false, wake=false;
   event_t event=0;
@@ -87,13 +88,21 @@ void prepare(event_t event,uint32_t timeout){
     trigger(kIrq,true);
   }
 }
+constexpr unsigned kSleep=3;
+void drive(unsigned pin,bool awake){
+  assert(pin==kSleep);
+  if(awake) test.gpio[kIrq][1]=1;
+}
+void IOSleep(unsigned ms){ test.ms+=ms; }
 struct Bus {
   I2c writeRead(uint8_t address,const uint8_t *reg,unsigned n,uint8_t *frame,unsigned len){
     assert(address==kAddress && n==1 && *reg==kRegRuntime && len==kFrameBytes);
     ++test.reads;
     if(test.fail){test.fail=false;return I2c::nackAddress;}
     memset(frame,0,len);
-    if(test.frame){
+    if(test.is("light-bus")) ++test.ms;
+    if(test.frame || test.queued){
+      if(test.queued) --test.queued;
       test.frame=false;
       frame[0]=0x57;frame[2]=0x39;frame[3]=0x23;frame[5]=0x38;frame[6]=0x80;frame[7]=0xa2;frame[12]=test.is("detach") && test.reports ? 0 : 0x31;
       frame[67]=sum8(frame+2,65);
@@ -163,8 +172,8 @@ struct PianoKeyboard {
   static bool panelPublished(void*,void*,IOService*,IONotifier*);
   static IOReturn displayInterest(void*,void*,UInt32,IOService*,void*,vm_size_t);
   void applyCover(CoverPower::Step,const char*);
-  void blank(const char*){}
-  void unblank(const char*,bool=false){}
+  void blank(const char*);
+  void unblank(const char*,bool=false);
   bool readFrame();
   void coverAttached(uint8_t);
   void dispatch(const Report &r){
@@ -173,8 +182,8 @@ struct PianoKeyboard {
     }
   }
   void backlight(int,const char*){}
-  void sendAttachCommands(int,uint8_t){++test.reports;}
-  void sendCommand(uint8_t cmd,uint8_t,const char*){if(cmd==kCmdIndicator)++test.leds; if(cmd==kCmdKeyboardPower)++test.keepalives;}
+  bool sendAttachCommands(int,uint8_t,const char** = nullptr){++test.reports;return true;}
+  bool sendCommand(uint8_t cmd,uint8_t,const char*){if(cmd==kCmdIndicator)++test.leds; if(cmd==kCmdKeyboardPower)++test.keepalives;return true;}
   template<class... A> void setProperty(A...){}
   void published(const char *key){if(!strcmp(key,"piano-keyboard-hall"))test.accepted=nowMs();}
   bool policyAnswer(bool*,bool*){return false;}
@@ -221,6 +230,10 @@ int thread_block(int){
   } else if(test.is("keepalive") && test.step==1 && ms) {
     test.ms+=ms;
     return 0;
+  } else if(test.is("unblank") && test.step==1){
+    test.queued=9;test.panel=1;
+    worker->displayInterest(worker,nullptr,kIOMessageServicePropertyChange,nullptr,
+                            const_cast<char*>(pianodisplay::kPowerKey),0);
   } else if(test.is("status") && test.step==1){
     trigger(95,true);
   } else if(test.is("led") && test.step==1) {
@@ -249,18 +262,18 @@ int main(){
   assert(due.waitMs(1000)==2000 && !due.waitMs(3000) && !due.waitMs(9000));
 #endif
   int failures=0;
-  for(const char *name: {"idle","before","during","assert","attach","read","bounce","hall-only","status","sleep","led","detach","keepalive","light","no-latch"}){
+  for(const char *name: {"idle","before","during","assert","attach","read","bounce","hall-only","status","sleep","led","detach","keepalive","light","light-bus","no-latch","unblank"}){
     test=Test{};test.name=name;
     tl::table={};tl::table.state=tl::kStateUp;
     tl::table.claimed=1; // another client owns slot zero
     PianoKeyboard k{};worker=&k;
     test.gpio[80][1]=1;k.fHall=1;k.fHallDebounce.reset(1);
     k.fCover.configure(true);k.fGate.configure(true);
-    if(test.is("light"))k.fBacklight.configure(50,5000);
-    if(test.is("before") || test.is("sleep") || test.is("led") || test.is("detach") || test.is("keepalive") || test.is("light")){
+    if(test.is("light") || test.is("light-bus"))k.fBacklight.configure(50,5000);
+    if(test.is("before") || test.is("sleep") || test.is("led") || test.is("detach") || test.is("keepalive") || test.is("light") || test.is("light-bus")){
       test.frame=true;trigger(97,true);
     }
-    if(test.is("status"))test.panel=0;
+    if(test.is("status") || test.is("unblank"))test.panel=0;
     if(!test.is("hall-only")) k.armIrq();
     k.armHallEdge();
     try { if(test.is("hall-only"))k.hallOnly();else k.serve(); } catch(Done&) {}
@@ -273,6 +286,8 @@ int main(){
     else if(test.is("no-latch"))ok=k.fHall==0 && k.fHallChanges==1 && test.accepted==120 && !test.timeout;
     else if(test.is("detach"))ok=!k.fAttached && test.reports==1 && test.reads==4 && !test.timeout;
     else if(test.is("keepalive"))ok=test.keepalives==1 && test.reads==2 && test.timeout==12000;
+    else if(test.is("unblank"))ok=k.fAttached && test.reads==10 && !test.queued && test.timeout==12000;
+    else if(test.is("light-bus"))ok=k.fAttached && test.timeout==4999;
     else if(test.is("light"))ok=k.fAttached && test.timeout==5000;
     else ok=k.fAttached && test.reports==1 && test.reads==(test.is("read")?3u:2u) && test.timeout==12000 &&
             (!test.is("led") || test.leds==1);

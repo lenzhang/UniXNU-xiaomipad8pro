@@ -29,7 +29,7 @@ code = code.replace("@PIN@", cut("struct Pin {", "}  // namespace tlmm", irq))
 code = code.replace("@FIELDS@", cut("  Backlight fBacklight;", "  static void threadMain("))
 code = code.replace("@WAITDECL@", cut("  bool waitForEdge(" if old else "  void waitForEdge(", "  void surveyHall();"))
 names = ["armIrq", "armHallEdge", "pollHall", "acceptHall", "hallOnly", "serve", "readFrame", "coverAttached",
-         "waitForEdge", "kickServe", "readDisplay", "displayInterest", "applyCover", "sleepPark"]
+         "waitForEdge", "kickServe", "readDisplay", "displayInterest", "applyCover", "sleepPark", "blank", "unblank"]
 if not old:
     names.extend(["panelPublished", "hallChangedOnArm"])
     code = '#include <cstddef>\n#define SHARED_SLOT\n' + code
