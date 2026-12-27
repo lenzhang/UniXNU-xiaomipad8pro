@@ -67,15 +67,26 @@ $(SPRITE_STAMP): FORCE $(if $(PRIVATE_SPRITE_DIR),$(PRIVATE_SPRITE_DIR)/picker_p
 
 all: $(OBJECTS) $(OUT)/host-preview $(OUT)/uefi-picker-test $(OUT)/pogo-uefi-kb-test $(OUT)/pogo-sm8750-test $(OUT)/pogo-uefi-platform-test $(OUT)/piano-tools-test $(OUT)/piano-gh-wdt-test
 
+POINTER_OBJS = $(addprefix $(OUT)/pointer-,apple_picker.o uefi_picker_glue.o pogo_uefi_kb.o pogo_sm8750_backend.o)
+TOUCH_HEADERS = $(addprefix ../../package/PianoTouch/,TouchTrack.h TouchMatrix.h Nt36532.h)
+
+$(OUT)/pointer-%.o: %.c $(HEADERS) $(GLUE_HEADERS) $(SM8750_HEADERS) | $(OUT)
+	$(CC) $(CPPFLAGS) $(MOCK) -I. -std=c11 $(WARN) $(SANITIZE) -c $< -o $@
+
+$(OUT)/piano-pointer-test: test/piano_pointer_test.cpp $(TOUCH_HEADERS) $(POINTER_OBJS)
+	$(CXX) $(CPPFLAGS) $(MOCK) -I. -std=c++17 $(WARN) $(SANITIZE) $< $(POINTER_OBJS) -o $@
+
 clean:
+	rm -f $(POINTER_OBJS) "$(OUT)/piano-pointer-test"
 	rm -f "$(SPRITE_STAMP)" $(OBJECTS) "$(OUT)/host-preview" "$(OUT)/host-preview-sanitized" \
 	  "$(OUT)/uefi-picker-test" "$(OUT)/pogo-uefi-kb-test" "$(OUT)/pogo-sm8750-test" \
 	  "$(OUT)/pogo-uefi-platform-test" "$(OUT)/piano-tools-test" "$(OUT)/piano-gh-wdt-test"
 
-test: all $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
+test: all $(OUT)/piano-pointer-test $(OUT)/host-preview-sanitized check-aarch64 check-no-timer-ping
 	$(OUT)/host-preview
 	$(OUT)/host-preview-sanitized
 	$(OUT)/uefi-picker-test
+	$(OUT)/piano-pointer-test
 	$(OUT)/pogo-uefi-kb-test
 	$(OUT)/pogo-sm8750-test
 	$(OUT)/pogo-uefi-platform-test
