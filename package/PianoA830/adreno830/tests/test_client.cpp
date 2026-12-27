@@ -176,11 +176,11 @@ int main()
         NativeAdrenoAbiSubmitBuffer queued{handle,0x800000,256};
         uint64_t qfence=0;
         CHECK(client.submit(&queued,1,0,0,&qfence,queue)==kIOReturnSuccess);
-        CHECK(client.closeQueue(queue)==kIOReturnBusy);
+        uint64_t none=0;
+        CHECK(client.closeQueue(queue)==kIOReturnSuccess);   /* its job runs on */
+        CHECK(client.submit(&queued,1,0,0,&none,queue)==kIOReturnBadArgument && p.execbuf.outstanding()==1);
         CHECK(jobsDone(p.gpu,p.execbuf,uint32_t(qfence)));
         CHECK(client.waitFence(qfence,0)==kIOReturnSuccess);
-        CHECK(client.closeQueue(queue)==kIOReturnSuccess);
-        CHECK(client.submit(&queued,1,0,0,&qfence,queue)==kIOReturnBadArgument);
         CHECK(client.freeBo(handle)==kIOReturnSuccess);
         CHECK(client.freeBo(handle)==kIOReturnBadArgument);
         CHECK(client.close()==kIOReturnSuccess && !client.isOpen());
