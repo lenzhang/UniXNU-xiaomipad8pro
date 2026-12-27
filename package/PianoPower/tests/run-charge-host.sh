@@ -3,9 +3,12 @@
 set -euo pipefail
 
 D=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$D/tooling/pipeline/compute.sh"
+if elsewhere "$0" "$@"; then exit 0; fi
 # shellcheck source=scripts/ci/host-test-jobs.sh
 source "$D/scripts/ci/host-test-jobs.sh"
 P=$D/package/PianoPower
+python3 "$P/tests/full-stats/host.py"
 T=$(mktemp -d "${TMPDIR:-/tmp}/piano-charge-host.XXXXXXXX")
 trap 'rm -rf -- "$T"' EXIT
 # PianoMca.c maps its property ids through the firmware known-set tables (piano-fwset, firmware/known-sets/README.md): the
@@ -28,7 +31,7 @@ compile_and_run() {
 
 run_charge_test() {
   case $1 in
-    qc_buck_host|contract_link_host|pdo_firmware_host|fastcharge_host|log_quiet_host|fw_source_host|xiaomi_orig_replay_host)
+    qc_buck_host|contract_link_host|pdo_firmware_host|fastcharge_host|log_quiet_host|fw_source_host|xiaomi_orig_replay_host|session-stock-buck)
       compile_and_run "$1" -I "$D/package/include" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
       ;;
     power_buck_health_stress_host)
@@ -65,7 +68,7 @@ run_charge_test() {
       done
       PIANO_TEST_NO_REAL_DEVICE=1 compile_and_run "$1" "${san[@]}" "$T/AcDebounce_acsync.o" "$T/ChargePolicy_acsync.o"
       ;;
-    cp_session_host|charge_parity_host)
+    cp_session_host|charge_parity_host|session-stock)
       "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/${1}_session.o"
       compile_and_run "$1" -I "$D/package/include" "$T/${1}_session.o" "$T/ChargePolicy.o" || return
       if [[ "$1" == charge_parity_host && -n "${PIANO_ANDROID_CHARGE_CAPTURE:-}" ]]; then
@@ -77,10 +80,10 @@ run_charge_test() {
       "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "${san[@]}" -I "$P" -c "$P/ChargePolicy.c" -o "$T/ChargePolicy_san.o"
       compile_and_run "$1" "${san[@]}" -I "$D/package/include" "$T/ChargePumpSession_san.o" "$T/ChargePolicy_san.o"
       ;;
-    loan_settle_host)
-      # G3 (P7): the pump session's clean stand-down for a reverse-VBUS source loan.
-      "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/ChargePumpSession_loan.o"
-      compile_and_run "$1" -I "$D/package/include" "$T/ChargePumpSession_loan.o" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
+    loan_settle_host|pump_route_host)
+      # G3 (P7): the pump session's clean stand-down for a reverse-VBUS source loan. pump_route: the session and the buck in turn.
+      "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I "$P" -c "$P/ChargePumpSession.c" -o "$T/${1}_session.o"
+      compile_and_run "$1" -I "$D/package/include" "$T/${1}_session.o" "$T/ChargePolicy.o" "$T/PianoMca.o" "$T/PianoFwSets.o"
       ;;
     *)
       compile_and_run "$1"
@@ -108,7 +111,8 @@ run_charge_sim() {
 }
 
 tests=(qc_buck_host qc_direct_host log_quiet_host power_host_san policy_host contract_link_host xiaomi_orig_replay_host pdo_firmware_host fastcharge_host contract_host contract_init_host
-       cp_driver_host cp_driver_host_san cp_session_host cp_session_host_san loan_settle_host charge_parity_host battery_host
+       cp_driver_host cp_driver_host_san cp_session_host cp_session_host_san loan_settle_host pump_route_host charge_parity_host battery_host
+       session-stock session-stock-buck
        charge_state_host power_buck_health_stress_host fwset_mca_host pps_buck_hv2_audit_host fw_source_host chargerdata_acsync_host_san)
 jobs=$(host_job_limit)
 if (( jobs == 1 )); then
