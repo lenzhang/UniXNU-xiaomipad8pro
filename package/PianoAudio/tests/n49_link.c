@@ -9,7 +9,7 @@ int main(void)
     AudioLink link;
     uint8_t q[GPR_HEADER_BYTES], a[GPR_MAX_PACKET];
     AdgObservation o = healthy();
-    audio_link_init(&link, GPR_PORT_APM, 0, ADG_SETTLE_MS);
+    audio_link_init(&link, GPR_PORT_APM, 0, 0u);
     CHECK(audio_link_tick(&link, &o, 0, q));
     audio_link_unsent(&link);
     CHECK(!audio_link_tick(&link, &o, 499, q));
@@ -30,7 +30,7 @@ static void generations(void)
 {
     AudioLink l;
     AdgObservation o = healthy();
-    audio_link_init(&l, GPR_PORT_APM, 0, ADG_SETTLE_MS);
+    audio_link_init(&l, GPR_PORT_APM, 0, 0u);
     o.fatal_reports = 3;
     uint32_t channel = 0;
     CHECK(!audio_link_observe(&l, channel, &o));

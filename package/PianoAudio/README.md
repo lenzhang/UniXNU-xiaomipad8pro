@@ -8,9 +8,8 @@ client of it (`package/include/PianoAdspContract.h`) and never starts, stops or 
 - `piano-audio=1`: a read-only survey: the main TLMM's configuration and level of the fourteen audio pins (bus, the amplifiers'
   reset and interrupt lines, the TDM pins) and the apps SMMU's stream-match entries of the DSP's PCM streams 0x1001/0x1041 (global
   page only). Every MMIO access is a load.
-- `piano-audio=2` (with `piano-power=2`): the DSP link: `adsp_apps` registered, PianoPower's health watched (off for the boot at the
-  first sign of trouble), one `APM_CMD_GET_SPF_STATE` from the GPR port set of `piano-audio-ports` (Ubuntu's by default); nothing
-  else is sent.
+- `piano-audio=2` registers `adsp_apps` and asks APM for the audio framework state on the selected GPR ports.
+  The live driver waits for SPF readiness across channel changes.
 - `piano-audio=3`: also the macOS devices "Speaker" and "Mic" (IOAudio2Devices, the VM-era audio kext's shape) on the null transport: their
   own clock, silence both ways, nothing reaches the hardware.
 - `piano-audio=4`: also the LPASS clocks, the DSP's resources: the TDM bit clock, the VA macro's votes and mclk requested and
@@ -23,13 +22,23 @@ client of it (`package/include/PianoAdspContract.h`) and never starts, stops or 
   closed: the TDM pins, the SMMU bypass of the PCM streams, the buffers in the audio slice of `package/include/PianoDspMemory.h`.
 - `piano-audio=7` with `piano-audio-tone=1`: also the tone walk, one speaker at a time (1 kHz, -20 dBFS, 600 ms each, gain 160, a 5 s
   watchdog; attended). Without `piano-audio-tone=1` nothing is powered up below level 8.
-- `piano-audio=8`: after levels 4-6 (7 with the tone), for the rest of the boot: the macOS Speaker on the DSP (the dsp transport: the
-  speaker plan at the first sound, the safety chain, down after 3 s of silence), gain 160, full scale at -20 dBFS.
-- `piano-audio=9`: also the daily level (`piano-audio-gain` up to 192, `piano-audio-ceiling` up to -1 dBFS, the kernel's master volume
-  and mute); `piano-audio=10`: also the Mic (the capture plan with the VA macro's DMIC path).
+- `piano-audio=8` prepares local amplifiers, TDM pins and DMA. Only the explicit tone walk also runs the diagnostic plans.
+  The Speaker opens its graph on StartIO. Gain is 160 with full scale at -20 dBFS.
+- `piano-audio=9` enables the daily speaker settings, including master volume and mute. The FS19xx gain limit is 231 on
+  passthrough and 243 only with the FourSemi protection pair running.
+- `piano-audio=10` also enables microphone capture through Piano's DMIC routes.
 
-Every DSP command goes out one at a time with its answer checked, the first error undoes what was done in reverse, and any change in
-PianoPower's health stops everything without another DSP command, the amplifiers muted, powered down and held in reset at once.
+The built-in IOAudio2 devices each expose one read-only source alongside volume and mute. Four silent 480-frame
+WRITE_DONE completions establish the speaker clock. Subsequent completions pull and clear periods of the mapped
+stereo ring. Muting preserves that clock. Each 7,680-frame wrap updates the zero timestamp from the minimum observed
+offset. Capture retains its own ring and clock.
+
+The owner serializes graph commands and unwinds each plan in reverse. A full inbox counts and drops the excess packet.
+An unconfirmed close leaves the plan and map handle for cleanup on the next open. After channel loss the owner resets the
+amplifiers, abandons the lost DSP's clocks and waits for a new channel and SPF response before reusing DMA. A new session
+reprobes the four slots before resuming requested streams. A latched electrical fault still keeps its slot in reset.
+The focused host replay in a composed tree is `nice -n 19 bash package/PianoAudio/tests/n49-host.sh`.
+
 See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-up results and installed-profile release coverage.
 
 | File | What |
@@ -51,13 +60,14 @@ See [the driver guide](../../docs/drivers/audio.md) for hardware details, bring-
 | `AudioPins.h`, `AudioBoard.{h,cpp}` | the pin values (TDM, reset lines, the bus) and the LPASS loads; the kext's hardware for levels 4-6 |
 | `GeniI2c.h` | amplifier bus clocks, FIFO commands and ACK handling on hub SE0 |
 | `SmmuStream.h` | the SMMU bypass of a stream, copied from PianoDwc3 |
+| `AudioDataSource.h`, `AudioPeriod.h` | fixed selector dictionaries and playback timestamps |
 | `AudioPcm.{h,c}`, `PianoAudioDevice.cpp` | the PCM transport interface and the null transport (the dsp transport is in `AudioDsp.cpp`); the IOAudio2Device classes (provenance: `UPSTREAM`) |
 | `tests/` | `audio_host.cpp`, `gpr_host.c`, `audioreach_host.c`, `sequence_host.c`, `fs19xx_host.c`, `amps_host.c`, `amp_bus_host.cpp`, `pcm_host.c`, `dsplink_host.c`, `session_host.c`, `live_host.c`, `va_host.c`, `preset_host.c`; `synthetic_fsm.h` (a made-up preset container) |
 
 Build: `tooling/k27/build-native-piano-audio.sh` (all host tests, the copies checked against their originals, the objects, the import
 check, `check-audio2-family.py`). PianoAudio follows PianoA830 (GCC lock and RPMh), PianoPower and NativeUfs
 in `configs/k27-native-kexts.txt`. Its descriptor names all three libraries. The build pins the stock preset by size and SHA-256
-and stages the owner's copy in the ignored `out/firmware/`. See `UPSTREAM` and `LICENSE` for sources and licences.
+and stages the owner's copy in the ignored `out/firmware/`. See `UPSTREAM`, `LICENSE` and `NOTICE.full-audio-1227.md` for sources and licences.
 
 ## Amplifier bus
 
