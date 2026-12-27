@@ -73,9 +73,9 @@ struct Vbl {
 void testCadence()
 {
     const auto defaults = slices::readStartupArgs([](auto...) { return false; }, [](auto...) { return false; });
-    // The installed defaults enable Night Shift and use backlight-only sleep.
+    // The installed defaults enable Night Shift and the panel's light sleep.
     // Only the literal 1 enables Night Shift; the cadence math below depends on refresh rate.
-    CHECK(defaults.nightShift && !defaults.panel && !gopcolor::nightShiftEnabled(0, false));
+    CHECK(defaults.nightShift && defaults.panel && !gopcolor::nightShiftEnabled(0, false));
     CHECK(goprefresh::periodNs(60) == 16666666 && goprefresh::periodFixed(60) == 0x04444444);
     Vbl daily{60, false};
     daily.arm(1000000);

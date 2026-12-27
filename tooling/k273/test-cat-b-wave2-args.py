@@ -50,9 +50,9 @@ daily_cat_a, m2 = w2.daily_cat_a, w2.m2_sleep
 READERS = (
     ('piano-gpu-irq', 'package/PianoA830/adreno830/Adreno830Board.h',
      '{"pagani-gpu-irq",&Adreno830Board::Adreno830Knobs::irq}'),
-    ('piano-video-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc", 0) == 1'),
-    ('piano-video-vt-enc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-vt-enc", 0) == 1'),
-    ('piano-video-enc-hevc', 'package/PianoVideo/PianoVideo.cpp', 'bootArg("piano-video-enc-hevc", 0) == 1'),
+    ('piano-video-enc', 'package/PianoVideo/VideoEncode.h', 'bootEnabled(args, "piano-video-enc")'),
+    ('piano-video-vt-enc', 'package/PianoVideo/VideoEncode.h', 'bootEnabled(args, "piano-video-vt-enc")'),
+    ('piano-video-enc-hevc', 'package/PianoVideo/VideoEncode.h', 'bootEnabled(args, "piano-video-enc-hevc")'),
     ('piano-policy-powerkey-action', 'package/PianoPolicy/PianoPolicy.cpp',
      'bootArg("piano-policy-powerkey-action", 0) == 1'),
     ('piano-policy-lid-sleep-ac', 'package/PianoPolicy/PianoPolicy.cpp',

@@ -669,6 +669,7 @@ struct DailyFlipIo {
   uint32_t smmuRd(uint32_t) { return 0; }
   uint64_t surfaceLength(const PianoDpuFlipRequest &) { return kBackingBytes; }
   bool surfaceBackingCurrent(const PianoDpuFlipRequest &r) { return r.surface == r.memory; }
+  bool surfaceDirectCurrent(const PianoDpuFlipRequest &r, uint32_t) { return surfaceBackingCurrent(r); }
   bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **)
   {
     *count = kBackingBytes / 4096;

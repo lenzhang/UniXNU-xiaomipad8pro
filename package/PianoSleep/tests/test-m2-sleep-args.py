@@ -7,6 +7,8 @@ import unittest
 root = Path(__file__).resolve().parents[3]
 builder = 'tooling/k273/m2-sleep-args.py'
 
+DROPPED = ('piano-sensors-rotate', 'piano-sensors-accel-cover', 'piano-sensors-extra', 'piano-sensors-accel-batch')
+
 
 def build(text):
     env = {'__file__': str(root / builder), '__name__': 'profile'}
@@ -25,10 +27,12 @@ class Profile(unittest.TestCase):
         self.assertIn('piano-sleep-wake=23', after[0].split())
         wanted = dict(arg.partition('=')[::2] for arg in before[0].split())
         wanted['piano-sleep-wake'] = '23'
+        for name in DROPPED:   # W-031: the daily line leaves the sensor rates to the drivers
+            wanted.pop(name, None)
         self.assertEqual(wanted, dict(arg.partition('=')[::2] for arg in after[0].split()))
         self.assertEqual(after[1], before[1])
         for a, b in ((before[0], after[0]), (before[2], after[2])):
-            old, new = a.split(), b.split()
+            old, new = [t for t in a.split() if t.partition('=')[0] not in DROPPED], b.split()
             old.remove('piano-sleep-wake=19')
             new.remove('piano-sleep-wake=23')
             self.assertEqual(old, new)
@@ -36,6 +40,7 @@ class Profile(unittest.TestCase):
         new = dict(after[3]['builder'])
         new['--arg'] = list(new['--arg'])
         new['--arg'].remove('piano-sleep-wake=23')
+        new['--drop-arg'] = [name for name in new['--drop-arg'] if name not in DROPPED]
         self.assertEqual(old, new)
 
 
