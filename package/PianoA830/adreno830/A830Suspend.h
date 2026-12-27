@@ -177,7 +177,6 @@ struct A830SuspendReport {
     uint32_t ddrBefore,ddrAfter,cxBefore,cxAfter,mxBefore,mxAfter;
     bool cxCollapsed;            /* the entry's CX power-off completed */
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
-    A830CxWakeReading cx;        /* adreno830_resume_gpu: what the wake's CX power-up found */
 };
 
 /* ---- UniXNU-piano (2026-11-29): the DDR in the kernel's DRV2 sleep set (L2 stage 2, piano-gpu-sleep-ddr=1) --------------------
@@ -365,7 +364,7 @@ extern "C" {
 int32_t adreno830_suspend_gpu(uint32_t idleWaitMs,A830SuspendReport *report);
 int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConfig *config,A830SuspendReport *report);
 int32_t adreno830_resume_votes(A830SuspendReport *report);
-int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report);
+int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report,A830CxWakeReading *cx);   /* cx: what the CX power-up found */
 /* The host votes as held now (for lines; vlvl and kBps), and whether a suspend's votes are down. */
 void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown);
 /* UniXNU-piano (2026-11-30): the sleep set's BCMs as they stand at the flush, at most `max` entries of `out`: the host
