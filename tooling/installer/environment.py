@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/tablet.py (the
+# installer environment on the ESP) and boot/menu/config.py (installer_directory, set_installer).
+# Changed: a base of the installer of its own; the menu entry carries the kernel command line, since this board's UniXNU has no args_file.
+"""The installation environment the boot menu starts, on the ESP: this release's, fetched before an assembly, or a newer one in its
+place ("update-installer"). environment.Environment is a base of the installer on the tablet (tablet.TabletInstaller), which has the
+disk (esp, put, put_bytes, path, channel, fb), the battery check, the events and the transfers (assembly: transfer.py's names)."""
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shlex
+import shutil
+import tomllib
+
+from transfer import digest
+
+DIR = 'EFI/piano-installer'
+KEEP = (DIR + '/backup', DIR + '/work')   # beside the environments: the backup of the original system, a stopped installation's work
+MENU = 'EFI/UniXNU/unixnu.toml'
+# The installer environment the boot menu entry starts, in a directory of its own (env_directory).
+ENV = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
+ENTRY = dict(path='Image', initrd='initramfs.img', dtb='piano.dtb')
+
+
+def need(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def env_directory(version, cmdline):
+    """The ESP directory of the installer environment of VERSION whose kernel command line is CMDLINE. The initramfs digest there
+    covers the kernel and device tree too, so another build of the same version gets a directory of its own."""
+    return f'{DIR}/{version}-{re.search(r"(?:^|\s)piano[.]initrd_sha256=([0-9a-f]{64})(?!\S)", cmdline)[1][:8]}'
+
+
+def installer_directory(text):
+    """The ESP directory of the installer environment that unixnu.toml's "Install and update" starts, or None."""
+    entry = next((e for e in tomllib.loads(text).get('entry', []) if e.get('id') == 'installer'), None)
+    return entry and str(PurePosixPath(entry['path']).parent).lstrip('/')
+
+
+def set_installer(text, directory, cmdline):
+    """unixnu.toml with "Install and update", added when it has none, starting the environment in DIRECTORY on the ESP with CMDLINE."""
+    want = {key: f'/{directory}/{name}' for key, name in ENTRY.items()} | {'args': cmdline.strip()}
+    if installer_directory(text) is None:
+        updated = text + '\n[[entry]]\nid = "installer"\ntitle = "Install and update"\ntype = "linux"\n' + ''.join(
+            f'{key} = {json.dumps(value)}\n' for key, value in want.items())
+    else:
+        blocks = re.split(r'^(?=[ \t]*\[)', text, flags=re.M)
+        at = next(i for i, block in enumerate(blocks) if re.search(r"""^\s*id\s*=\s*["']installer["']""", block, re.M))
+        for key, value in want.items():
+            blocks[at] = re.sub(rf'^(\s*{key}\s*=\s*).*$', lambda match: match[1] + json.dumps(value), blocks[at], flags=re.M)
+        updated = ''.join(blocks)
+    entry = next(e for e in tomllib.loads(updated)['entry'] if e['id'] == 'installer')
+    if {key: entry.get(key) for key in want} != want:
+        raise ValueError('Could not change the installer entry in place in unixnu.toml')
+    return updated
+
+
+class Environment:
+    env_bytes = 0   # what fetch_env downloaded, for the step's count
+    environment = None   # (directory, command line) of the environment the menu starts, for write_menu()
+
+    def fetch_env(self, table):
+        """This release's installer environment on the ESP, started by the boot menu. It is fetched before the assembly, so that
+        nothing after 13 GiB of downloads needs the network, and not when the ESP holds it."""
+        own = json.loads(self.path('/etc/piano-installer.json').read_text())
+        directory = env_directory(own['version'], self.path('/proc/cmdline').read_text())
+        with self.esp(write=True, table=table) as root:
+            if self.channel.run(f'if piano-self-image {shlex.quote(str(root / directory))}; then echo present; fi') == 'present':
+                self.start_env(root, directory)
+            else:
+                self.download_env(root, own['version'], own['url'])
+
+    def download_env(self, root, version, url, sha256=None):
+        """VERSION's installer.img from URL, put on the ESP for the boot menu: this release's, or, with its SHA256, another's."""
+        module, staged, image = self.assembly(), self.work / 'installer-env', root / DIR / 'installer.img'
+        image.parent.mkdir(parents=True, exist_ok=True)
+
+        def arrived(name, done, total):
+            self.env_bytes = done
+            self.events.transferred(name, done, None)   # its total comes with the assembly's
+
+        def check(part):
+            if sha256:
+                need(digest(part) == sha256, f'{url}: SHA-256 {digest(part)}, expected {sha256}')
+            self.channel.run(f'piano-self-image {shlex.quote(str(staged))} --from {shlex.quote(str(part))}' + (' --any' if sha256 else ''))
+        size = int(self.fb.variable('partition-size:boot_a'), 16)   # installer.img is sealed to it
+        part = image.with_name(image.name + '.part')
+        self.need_room(root, [size - part.stat().st_size if part.is_file() else size])
+        module['download'](url, image, module['Progress'](arrived, 'download', size), check)
+        image.unlink()
+        self.start_env(root, env_directory(version, (staged / 'cmdline').read_text()), staged)
+
+    def start_env(self, root, directory, staged=None):
+        """Have the boot menu start the installer environment in DIRECTORY, written there first when it comes from STAGED. The
+        whole environment is on the disk and read back before the menu, one file, names it in one rename; the one before goes
+        after that. So the menu starts a whole one wherever this stops."""
+        menu, args = root / MENU, ((staged or root / directory) / 'cmdline').read_text().strip()
+        text = menu.read_text() if menu.is_file() else None   # write_menu() makes a fresh ESP's
+        used = text and installer_directory(text)
+        self.drop_envs(root, used, None if staged else directory)
+        if staged:
+            self.need_room(root, [(staged / name).stat().st_size for name in ENV])
+            for name in ENV:
+                self.put(root, f'{directory}/{name}', staged / name)
+            self.channel.run('sync')
+        if used != directory and text is not None:
+            self.put_bytes(root, MENU, set_installer(text, directory, args).encode())
+            self.channel.run('sync')
+        if used and used != directory:
+            for name in ENV:
+                (root / used / name).unlink(missing_ok=True)
+        self.drop_envs(root, directory)
+        self.environment = directory, args
+
+    @staticmethod
+    def need_room(root, sizes):
+        """Stop before anything is written when files of SIZES do not fit on the ESP beside what it holds."""
+        disk = os.statvfs(root)
+        blocks = 2 + sum(-(-size // disk.f_frsize) for size in sizes)   # and their directory and the new menu
+        need(blocks <= disk.f_bavail, f'The new installation environment takes {blocks * disk.f_frsize >> 20} MiB on the EFI volume, which '
+             f'has {disk.f_bavail * disk.f_frsize >> 20} MiB free; the one there stays as it is')
+
+    @staticmethod
+    def drop_envs(root, *kept):
+        """Remove the installer environments in directories of their own on the ESP, whole or not, but KEPT."""
+        for path in sorted((root / DIR).iterdir()):
+            if path.is_dir() and path.relative_to(root).as_posix() not in (*KEEP, *kept):
+                shutil.rmtree(path)
+
+    def update_installer(self):
+        """Another release's installer environment in the place of this one, and the next start in the boot menu. The one-time
+        requests name the systems and the menu, not an entry of the menu."""
+        self.events.step('check')
+        self.check_power()
+        self.events.step('download')
+        module, release, sums = self.assembly(), self.target_release, self.work / 'PREBUILT-SHA256SUMS'
+        module['download'](release['sums_url'], sums, module['Progress'](None, 'download', 0), lambda part: None)
+        sha256 = module['parse_sha256sums'](sums.read_text()).get('installer.img')
+        need(sha256, 'PREBUILT-SHA256SUMS lists no installer.img')
+        with self.esp(write=True) as root:
+            self.download_env(root, release['version'], release['image_url'], sha256)
+        self.channel.run('installer-device set-next-boot menu')
+        print(f'Installer environment updated to {release["version"]}.', flush=True)
+
+    def transferred(self, name, done, total):
+        """The assembly's progress, its download counted on from fetch_env's."""
+        before = self.env_bytes if name == 'download' else 0
+        self.events.transferred(name, done + before, total + before)
