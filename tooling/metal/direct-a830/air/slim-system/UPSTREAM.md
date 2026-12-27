@@ -1,4 +1,4 @@
-# Tables of tables and lists of resources
+# System shader operations
 
 `../0083-translator-system-shader-pointers.patch` modifies steelbrain/metal2vulkan
 `624bab3918de5b978e1101517abca2b4fa426565` after the Direct AIR patches before 0083. The translator
@@ -25,6 +25,15 @@ Written new for the translator:
   Any other keeps its form and its code.
 - A row copied whole out of a table that holds addresses is copied part by part: an address has
   other bytes in the constant blob than in private memory.
+
+- A file-scope constant that names a function constant is evaluated for any value: float, vector and
+  integer arithmetic, conversions and MSL's math functions, IEEE 754's answer where fast math leaves it
+  open and zero for an integer quotient by zero.
+- `air.init_strided_private_tensor` with its macOS 27 operands and no auxiliary plane, and `matmul2d`'s
+  `_v2` and `_v3` calls that ask for no scale, no other layout and no constant operand, are the macOS 26
+  forms. The operands are read from the public headers of the macOS 27.3 SDK.
+- `atomic_wait` is a load repeated until its value differs; `atomic_notify` is nothing.
+- A linked module may declare function constants that the function linked from it does not read.
 
 The donor's `b41d53e2` (Mesa patch 0025, a word read from a vector of three halves) is not taken:
 `../../tests/slim-system/README.md` says what was measured.

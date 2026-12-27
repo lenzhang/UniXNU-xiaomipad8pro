@@ -3,8 +3,2156 @@
 # Requirements and test cases from the OnePlus Pad 2 Pro macOS port at 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
 # 1266c4ef and 133f2910, Copyright (c) 2026 yzddMr6 and contributors, BSD-2-Clause-Patent. No code of it is copied
 # (air/slim-system/UPSTREAM.md).
-# Piano modification: a constant table may hold addresses of others, and a list of resources may be a pointer's
-# argument or the function's own.
+# Piano modification: a constant table may hold addresses of others; a list of resources may be a pointer's argument or
+# the function's own; constants worked out from function constants, the tensor calls of macOS 27, atomic waits, and a
+# linked module's unread function constants are what Metal makes of them.
+diff --git a/crates/metal2vulkan-air/src/canon/async_copy.rs b/crates/metal2vulkan-air/src/canon/async_copy.rs
+--- a/crates/metal2vulkan-air/src/canon/async_copy.rs
++++ b/crates/metal2vulkan-air/src/canon/async_copy.rs
+@@ -213,7 +213,17 @@
+     m.release(plans.capacity() * std::mem::size_of::<(InstId, Lowered)>());
+     drop(plans);
+ 
+-    // The calls rewritten in place to the functions built for them, then inlined.
++    inline_built(body, parts, ep, calls, m)
++}
++
++/// `body` with each of `calls` made a call of the function built for it, and those inlined.
++pub(super) fn inline_built(
++    body: Body,
++    parts: &mut ModuleParts,
++    ep: &EntryPoint,
++    calls: Vec<(InstId, FuncId)>,
++    m: &mut Meter,
++) -> Result<Body, Error> {
+     let mut body = body;
+     for &(id, f) in &calls {
+         m.tick(1)?;
+@@ -256,7 +266,7 @@
+         m,
+         |_, _| Ok(()),
+     )?
+-    .ok_or_else(|| invariant("an expanded asynchronous copy was not inlined"))
++    .ok_or_else(|| invariant("an expanded call was not inlined"))
+ }
+ 
+ /// The function `lowered` of the callee type `ty`: its parameters are the call's operands.
+@@ -301,8 +311,17 @@
+         }
+     };
+     out.ret(result, m)?;
++    define(out, "async_copy", ty, m)
++}
++
++/// The function `out` holds the finished body of, of type `ty`, named for `what`.
++pub(super) fn define(out: Out<'_>, what: &str, ty: TypeId, m: &mut Meter) -> Result<FuncId, Error> {
++    let n = match out.parts.types.get(ty) {
++        Some(Type::Function { params, .. }) => params.len(),
++        _ => return Err(invariant("a built function's type is not a function")),
++    };
+     let Out { body, parts, .. } = out;
+-    let name = format!("__m2v.async_copy.{}", parts.funcs.len());
++    let name = format!("__m2v.{what}.{}", parts.funcs.len());
+     let name = parts.symbols.intern(name.as_bytes(), m)?;
+     let mut ps = Vec::new();
+     m.reserve(&mut ps, n)?;
+diff --git a/crates/metal2vulkan-air/src/canon/atomic_wait.rs b/crates/metal2vulkan-air/src/canon/atomic_wait.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/atomic_wait.rs
+@@ -0,0 +1,183 @@
++//! `atomic_wait` and `atomic_notify` as plain AIR.
++//!
++//! MSL 4.1's `atomic_wait_explicit_simdgroup(object, old, order, flags)` returns once the object holds
++//! another value than `old`, and answers it: `air.atomic.<space>.wait.simdgroup.<ty>(ptr, old, order,
++//! scope, flags, volatile)`. `atomic_notify_{one,all}_simdgroup(object)` lets a wait that sleeps look
++//! again: `air.atomic.<space>.notify.{one,all}.simdgroup.<ty>(ptr, volatile)`. A notification changes no
++//! memory, and a wait may look at any time, so [`expand`] makes a wait an atomic load repeated until its
++//! value differs, bit for bit, and a notification nothing.
++
++use crate::abi::EntryPoint;
++use crate::budget::Meter;
++use crate::error::Error;
++use crate::ir::{
++    ArgIdx, Body, Call, Callee, CastOp, FuncId, InstId, InstKind, IntPredicate, ModuleParts, Type,
++    TypeId, Value,
++};
++
++use super::async_copy::{define, inline_built};
++use super::out::Out;
++use super::rewrite::invariant;
++
++/// The wait's operands.
++const WAIT_ARGS: usize = 6;
++
++/// What one call becomes.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Lowered {
++    /// A notification: nothing.
++    Notify,
++    /// A wait whose load states these literals: order, scope, flags, volatile.
++    Wait([Value; WAIT_ARGS - 2]),
++}
++
++/// The memory and type tokens of a wait's or notification's name, and whether it is a wait.
++fn parse(name: &[u8]) -> Option<(&str, &str, bool)> {
++    let name = std::str::from_utf8(name).ok()?;
++    let (space, rest) = name.strip_prefix("air.atomic.")?.split_once('.')?;
++    let forms = [
++        ("wait.simdgroup.", true),
++        ("notify.one.simdgroup.", false),
++        ("notify.all.simdgroup.", false),
++    ];
++    let (ty, wait) = forms
++        .iter()
++        .find_map(|&(form, wait)| Some((rest.strip_prefix(form)?, wait)))?;
++    Some((space, ty, wait))
++}
++
++/// The wait or notification `kind` calls: its declaration, and what it becomes.
++fn site(parts: &ModuleParts, kind: &InstKind) -> Option<(FuncId, Lowered)> {
++    let InstKind::Call(call) = kind else {
++        return None;
++    };
++    let call: &Call = call;
++    let Callee::UnknownIntrinsic(f) = call.callee else {
++        return None;
++    };
++    let (_, _, wait) = parse(parts.symbols.get(parts.funcs.get(f)?.name)?)?;
++    Some(match (&call.args[..], wait) {
++        (&[_, _, order, scope, flags, volatile], true) => {
++            (f, Lowered::Wait([order, scope, flags, volatile]))
++        }
++        (&[_, _], false) => (f, Lowered::Notify),
++        _ => return None,
++    })
++}
++
++/// Make each wait and notification of entry `ep`'s inlined `body` what the module doc says.
++pub(super) fn expand(
++    body: Body,
++    parts: &mut ModuleParts,
++    ep: &EntryPoint,
++    m: &mut Meter,
++) -> Result<Body, Error> {
++    let mut any = false;
++    for f in parts.funcs.values() {
++        m.tick(1)?;
++        any |= f.body.is_none() && parts.symbols.get(f.name).and_then(parse).is_some();
++    }
++    if !any {
++        return Ok(body);
++    }
++    let mut plans = Vec::new();
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        if let Some((decl, lowered)) = site(parts, &inst.kind) {
++            m.reserve(&mut plans, 1)?;
++            plans.push((id, decl, lowered));
++        }
++    }
++    let mut made: Vec<((FuncId, Lowered), FuncId)> = Vec::new();
++    let mut calls: Vec<(InstId, FuncId)> = Vec::new();
++    m.reserve(&mut calls, plans.len())?;
++    for &(id, decl, lowered) in &plans {
++        let f = match made.iter().find(|(k, _)| *k == (decl, lowered)) {
++            Some(&(_, f)) => f,
++            None => {
++                let f = function(parts, decl, lowered, m)?;
++                m.reserve(&mut made, 1)?;
++                made.push(((decl, lowered), f));
++                f
++            }
++        };
++        calls.push((id, f));
++    }
++    m.release(made.capacity() * std::mem::size_of::<((FuncId, Lowered), FuncId)>());
++    m.release(plans.capacity() * std::mem::size_of::<(InstId, FuncId, Lowered)>());
++    if calls.is_empty() {
++        m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId)>());
++        return Ok(body);
++    }
++    inline_built(body, parts, ep, calls, m)
++}
++
++/// The function a call of `decl` that becomes `lowered` calls instead.
++fn function(
++    parts: &mut ModuleParts,
++    decl: FuncId,
++    lowered: Lowered,
++    m: &mut Meter,
++) -> Result<FuncId, Error> {
++    let f = parts
++        .funcs
++        .get(decl)
++        .ok_or_else(|| invariant("a declaration out of range"))?;
++    let ty = f.ty;
++    let name = parts.symbols.get(f.name).and_then(parse);
++    let (space, elem, _) = name.ok_or_else(|| invariant("a planned wait is not one"))?;
++    let load = format!("air.atomic.{space}.load.{elem}");
++    let (ret, params) = match parts.types.get(ty) {
++        Some(Type::Function { ret, params, .. }) => (*ret, params.to_vec()),
++        _ => return Err(invariant("a wait's callee is not a function")),
++    };
++    let mut out = Out::new(parts);
++    out.open(None)?;
++    if let Lowered::Wait([order, scope, flags, volatile]) = lowered {
++        let &[ptr, t, order_t, scope_t, flags_t, volatile_t] = &params[..] else {
++            return Err(invariant("a wait's operands"));
++        };
++        let (object, old) = (Value::Arg(ArgIdx::new(0)), Value::Arg(ArgIdx::new(1)));
++        let old = bits(&mut out, old, t, m)?;
++        let entry = out.current()?;
++        let look = crate::ir::BlockId::new(entry.raw() + 1);
++        out.br(look, m)?;
++        out.close(m)?;
++        out.open(None)?;
++        let types = [ptr, order_t, scope_t, flags_t, volatile_t];
++        let v = out.intrinsic(
++            &load,
++            t,
++            &types,
++            &[object, order, scope, flags, volatile],
++            m,
++        )?;
++        let now = bits(&mut out, v, t, m)?;
++        let same = out.icmp(IntPredicate::Eq, now, old, m)?;
++        let test = InstKind::CondBr {
++            c: same,
++            t: look,
++            f: crate::ir::BlockId::new(look.raw() + 1),
++            hints: None,
++        };
++        out.push_void(test, m)?;
++        out.close(m)?;
++        out.open(None)?;
++        let answers = !matches!(out.parts.types.get(ret), Some(Type::Void));
++        out.ret(answers.then_some(v), m)?;
++    } else {
++        out.ret(None, m)?;
++    }
++    define(out, "atomic_wait", ty, m)
++}
++
++/// The bits of `v`, of the type `ty` of an atomic object.
++fn bits(out: &mut Out<'_>, v: Value, ty: TypeId, m: &mut Meter) -> Result<Value, Error> {
++    match out.parts.types.get(ty) {
++        Some(Type::Float) => {
++            let int = out.int_ty(32, m)?;
++            out.cast(CastOp::Bitcast, v, int, m)
++        }
++        _ => Ok(v),
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/fold.rs b/crates/metal2vulkan-air/src/canon/fold.rs
+--- a/crates/metal2vulkan-air/src/canon/fold.rs
++++ b/crates/metal2vulkan-air/src/canon/fold.rs
+@@ -8,17 +8,19 @@
+ //! operation whose result would be poison (division by zero, an oversized shift, an out-of-range
+ //! element), is left unfolded. A fold never guesses: `None` means "not a constant here".
+ //!
+-//! The static-initializer interpreter alone also evaluates the basic float operations where
+-//! every IEEE 754 evaluation agrees ([`Folder::static_float_binop`]): a static initializer is the
+-//! deferred form of an MSL constant expression, which the pipeline build evaluates once, before any
+-//! entry runs, not the device's per-invocation arithmetic.
++//! The static-initializer interpreter alone also evaluates float operations, math functions and
++//! conversions ([`super::static_math`]): a static initializer is the deferred form of an MSL
++//! constant expression, which the pipeline build evaluates once, before any entry runs, not the
++//! device's per-invocation arithmetic.
+ 
+ use crate::budget::Meter;
+ use crate::error::Error;
+-use crate::intrinsics::LlvmIntOp;
++use crate::intrinsics::{LlvmIntOp, MathFn};
+ use crate::ir::{BinOp, CastOp, Const, ConstId, ConstTable, Constant, FloatPredicate};
+ use crate::ir::{IntPredicate, Type, TypeId, TypeTable};
+ 
++use super::static_math::{self, Format};
++
+ /// The most elements a fold expands a `zeroinitializer`/`undef` aggregate into. Larger aggregates
+ /// are left unfolded (a precision limit, never a semantic one).
+ const EXPAND_LIMIT: u64 = 4096;
+@@ -68,74 +70,6 @@
+     }
+ }
+ 
+-/// The float formats a static initializer's arithmetic is evaluated in (bfloat is not).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-enum FloatFormat {
+-    Half,
+-    Float,
+-    Double,
+-}
+-
+-impl FloatFormat {
+-    fn of(ty: &Type) -> Option<FloatFormat> {
+-        match ty {
+-            Type::Half => Some(FloatFormat::Half),
+-            Type::Float => Some(FloatFormat::Float),
+-            Type::Double => Some(FloatFormat::Double),
+-            _ => None,
+-        }
+-    }
+-
+-    /// The least positive normal value.
+-    fn min_normal(self) -> f64 {
+-        match self {
+-            FloatFormat::Half => 2f64.powi(-14),
+-            FloatFormat::Float => f64::from(f32::MIN_POSITIVE),
+-            FloatFormat::Double => f64::MIN_POSITIVE,
+-        }
+-    }
+-
+-    /// The sign bit of the stored bits.
+-    fn sign(self) -> u64 {
+-        match self {
+-            FloatFormat::Half => 1 << 15,
+-            FloatFormat::Float => 1 << 31,
+-            FloatFormat::Double => 1 << 63,
+-        }
+-    }
+-
+-    /// Whether `x` (a value of this format) is finite, nonzero, and normal.
+-    fn plain(self, x: f64) -> bool {
+-        x.is_finite() && x.abs() >= self.min_normal()
+-    }
+-}
+-
+-/// The bits of the half nearest to `x` (ties to even), for `|x|` at least the least normal half;
+-/// `None` when it rounds past the largest finite half. Exact integer arithmetic on `x`'s bits.
+-fn round_to_half(x: f64) -> Option<u16> {
+-    let bits = x.to_bits();
+-    let sign = ((bits >> 63) as u16) << 15;
+-    let mut exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
+-    if !(-14..=15).contains(&exp) {
+-        return None;
+-    }
+-    let frac = bits & ((1u64 << 52) - 1);
+-    let (shift, half) = (42u32, 1u64 << 41);
+-    let mut m = frac >> shift;
+-    let rem = frac & ((1u64 << shift) - 1);
+-    if rem > half || (rem == half && m & 1 == 1) {
+-        m += 1;
+-    }
+-    if m == 1 << 10 {
+-        m = 0;
+-        exp += 1;
+-    }
+-    if exp > 15 {
+-        return None;
+-    }
+-    Some(sign | (((exp + 15) as u16) << 10) | m as u16)
+-}
+-
+ /// The bits of the float (`mant` stored mantissa bits, `exp` exponent bits) nearest to the
+ /// integer `(-1)^neg * mag`, ties to even; out of range is infinity.
+ fn round_int_to_float(neg: bool, mag: u64, mant: u32, exp: u32) -> u64 {
+@@ -337,17 +271,52 @@
+         }
+     }
+ 
+-    /// A static initializer's `fadd`, `fsub`, `fmul`, or `fdiv` of two scalar `half`, `float`,
+-    /// or `double` constants, typed `ty`. Only the static-initializer interpreter calls it; SCCP
+-    /// never folds float arithmetic.
+-    ///
+-    /// Evaluated only where every IEEE 754 evaluation agrees, whatever the operation's fast-math
+-    /// flags and the evaluator's denormal mode: each operand is finite, nonzero, and normal, and
+-    /// the exact result is either zero (an exact cancellation, `+0` under round to nearest even)
+-    /// or finite and above the least normal value before rounding. The result is the exact value
+-    /// rounded to nearest even: `float` and `double` in host IEEE arithmetic, `half` by rounding
+-    /// the `double` result once more, which is innocuous for these operations (53 ≥ 2·11 + 2
+-    /// significand bits). Anything else is `None`.
++    /// A static initializer's operation, typed `ty`, of `args`: `f` over each lane's operands and
++    /// the lane's type, where an operand that is no vector is every lane's. `None` when `f` is of
++    /// some lane.
++    pub fn lanes(
++        &mut self,
++        ty: TypeId,
++        args: &[ConstId],
++        m: &mut Meter,
++        f: &mut dyn FnMut(
++            &mut Self,
++            TypeId,
++            &[ConstId],
++            &mut Meter,
++        ) -> Result<Option<ConstId>, Error>,
++    ) -> Result<Option<ConstId>, Error> {
++        let Some(&Type::Vector { elem, len }) = self.types.get(ty) else {
++            return f(self, ty, args, m);
++        };
++        let len = len as usize;
++        self.transient(m, |s, m| {
++            let mut columns = Vec::with_capacity(args.len());
++            for &a in args {
++                let vector = s.ty(a).and_then(|t| s.types.get(t));
++                columns.push(if matches!(vector, Some(Type::Vector { .. })) {
++                    match s.members(a, m)? {
++                        Some(xs) if xs.len() == len => xs,
++                        _ => return Ok(None),
++                    }
++                } else {
++                    vec![a; len]
++                });
++            }
++            let mut out = Vec::with_capacity(len);
++            for i in 0..len {
++                let lane: Vec<ConstId> = columns.iter().map(|c| c[i]).collect();
++                match f(s, elem, &lane, m)? {
++                    Some(c) => out.push(c),
++                    None => return Ok(None),
++                }
++            }
++            s.mk(ty, Const::Aggregate(out.into_boxed_slice()), m)
++                .map(Some)
++        })
++    }
++
++    /// A static initializer's float `op` over scalars, typed `ty` ([`super::static_math`]).
+     pub fn static_float_binop(
+         &mut self,
+         op: BinOp,
+@@ -356,78 +325,122 @@
+         b: ConstId,
+         m: &mut Meter,
+     ) -> Result<Option<ConstId>, Error> {
+-        let Some(format) = self.types.get(ty).and_then(FloatFormat::of) else {
++        let format = self.types.get(ty).and_then(Format::of);
++        let (Some(format), Some(x), Some(y)) = (format, self.float(a), self.float(b)) else {
+             return Ok(None);
+         };
+-        let (Some(x), Some(y)) = (self.float(a), self.float(b)) else {
+-            return Ok(None);
+-        };
+-        if self.ty(a) != Some(ty) || self.ty(b) != Some(ty) {
+-            return Ok(None);
++        self.mk_float(ty, static_math::float_binop(op, format, x, y), m)
++    }
++
++    /// A static initializer's integer `op` over scalars, typed `ty`: [`Folder::binop`], and zero for
++    /// a quotient or remainder by zero.
++    pub fn static_int_binop(
++        &mut self,
++        op: BinOp,
++        ty: TypeId,
++        a: ConstId,
++        b: ConstId,
++        m: &mut Meter,
++    ) -> Result<Option<ConstId>, Error> {
++        let quotient = matches!(op, BinOp::UDiv | BinOp::SDiv | BinOp::URem | BinOp::SRem);
++        if quotient && self.int(a).is_some() && self.int(b) == Some(0) {
++            return self.mk_int(ty, 0, m);
+         }
+-        if !format.plain(x) || !format.plain(y) {
+-            return Ok(None);
++        self.binop(op, ty, a, b, m)
++    }
++
++    /// A static initializer's `fneg` of a scalar, typed `ty`: its sign flipped.
++    pub fn static_float_neg(
++        &mut self,
++        ty: TypeId,
++        a: ConstId,
++        m: &mut Meter,
++    ) -> Result<Option<ConstId>, Error> {
++        let format = self.types.get(ty).and_then(Format::of);
++        let r = format.zip(self.float(a)).map(|(f, x)| f.bits(-x));
++        self.mk_float(ty, r, m)
++    }
++
++    /// A static initializer's math function `f` over scalars `args`, typed `ty`.
++    pub fn static_math(
++        &mut self,
++        f: MathFn,
++        ty: TypeId,
++        args: &[ConstId],
++        m: &mut Meter,
++    ) -> Result<Option<ConstId>, Error> {
++        if let Some(width) = self.int_bits(ty) {
++            let v: Option<Vec<u64>> = args.iter().map(|&a| self.int(a)).collect();
++            return match v.and_then(|v| static_math::int(f, width, &v)) {
++                Some(r) => self.mk_int(ty, r, m),
++                None => Ok(None),
++            };
+         }
+-        let exact = match op {
+-            BinOp::FAdd => x + y,
+-            BinOp::FSub => x - y,
+-            BinOp::FMul => x * y,
+-            BinOp::FDiv => x / y,
+-            _ => return Ok(None),
+-        };
+-        // Only a sum or difference of nonzero operands is exactly zero; a zero product or
+-        // quotient is an underflow.
+-        let cancels = matches!(op, BinOp::FAdd | BinOp::FSub);
+-        let bits = if exact == 0.0 && cancels {
+-            0
+-        } else if !exact.is_finite() || exact.abs() <= format.min_normal() {
+-            return Ok(None);
+-        } else {
+-            match format {
+-                FloatFormat::Double => exact.to_bits(),
+-                FloatFormat::Float => {
+-                    let (x, y) = (x as f32, y as f32);
+-                    let r = match op {
+-                        BinOp::FAdd => x + y,
+-                        BinOp::FSub => x - y,
+-                        BinOp::FMul => x * y,
+-                        _ => x / y,
+-                    };
+-                    if !r.is_finite() {
+-                        return Ok(None);
+-                    }
+-                    u64::from(r.to_bits())
+-                }
+-                FloatFormat::Half => match round_to_half(exact) {
+-                    Some(h) => u64::from(h),
+-                    None => return Ok(None),
+-                },
+-            }
+-        };
+-        self.mk(ty, Const::Float(bits), m).map(Some)
++        let format = self.types.get(ty).and_then(Format::of);
++        let v: Option<Vec<f64>> = args.iter().map(|&a| self.float(a)).collect();
++        let r = format
++            .zip(v)
++            .and_then(|(t, v)| static_math::float(f, t, &v));
++        self.mk_float(ty, r, m)
+     }
+ 
+-    /// A static initializer's `fneg` of a scalar `half`, `float`, or `double` constant that is
+-    /// finite, nonzero, and normal: its sign flipped. Anything else is `None`.
+-    pub fn static_float_neg(
++    /// A static initializer's conversion of scalar `x` to the scalar type `ty`, each an integer read
++    /// `signed` or a float.
++    pub fn static_convert(
+         &mut self,
++        x: ConstId,
+         ty: TypeId,
+-        a: ConstId,
++        (from_signed, to_signed): (bool, bool),
+         m: &mut Meter,
+     ) -> Result<Option<ConstId>, Error> {
+-        let Some(format) = self.types.get(ty).and_then(FloatFormat::of) else {
+-            return Ok(None);
+-        };
+-        let (Some(x), Some(Const::Float(bits))) = (self.float(a), self.value(a)) else {
+-            return Ok(None);
+-        };
+-        if self.ty(a) != Some(ty) || !format.plain(x) {
+-            return Ok(None);
++        let to = self.int_bits(ty);
++        let format = self.types.get(ty).and_then(Format::of);
++        match (self.float(x), self.int(x), to, format) {
++            // A `bool` is whether the value is not zero.
++            (Some(x), _, Some(1), _) => self.mk_int(ty, u64::from(x != 0.0), m),
++            (_, Some(x), Some(1), _) => self.mk_int(ty, u64::from(x != 0), m),
++            (Some(x), _, Some(w), _) => self.mk_int(ty, static_math::to_int(x, to_signed, w), m),
++            (Some(x), _, _, Some(f)) => self.mk_float(ty, Some(f.bits(x)), m),
++            (_, Some(v), Some(_), _) => {
++                let from = self.ty(x).and_then(|t| self.int_bits(t));
++                let v = match from {
++                    Some(w) if from_signed => sext(v, w) as u64,
++                    _ => v,
++                };
++                self.mk_int(ty, v, m)
++            }
++            (_, Some(v), _, Some(Format::BFloat)) => {
++                let from = self.ty(x).and_then(|t| self.int_bits(t));
++                let (neg, mag) = match from {
++                    Some(w) if from_signed && w > 1 => {
++                        let v = sext(v, w);
++                        (v < 0, v.unsigned_abs())
++                    }
++                    _ => (false, v),
++                };
++                // An integer past `f64`'s 53 bits keeps whether it had any below them, which is all
++                // that `bfloat`'s 8 ask of it.
++                let mag = match mag >> 53 {
++                    0 => mag,
++                    _ => (mag & !0x7ff) | (u64::from(mag & 0x7ff != 0) << 11),
++                };
++                let v = if neg { -(mag as f64) } else { mag as f64 };
++                self.mk_float(ty, Some(Format::BFloat.bits(v)), m)
++            }
++            (_, Some(_), _, Some(_)) => self.int_to_float(x, from_signed, ty, m),
++            _ => Ok(None),
+         }
+-        let bits = *bits ^ format.sign();
+-        self.mk(ty, Const::Float(bits), m).map(Some)
+     }
+ 
++    fn mk_float(
++        &mut self,
++        ty: TypeId,
++        bits: Option<u64>,
++        m: &mut Meter,
++    ) -> Result<Option<ConstId>, Error> {
++        bits.map(|b| self.mk(ty, Const::Float(b), m)).transpose()
++    }
++
+     /// `fcmp pred a, b` over scalar floats: an exact IEEE comparison, typed `ty` (`i1`).
+     pub fn fcmp(
+         &mut self,
+@@ -668,6 +681,30 @@
+         }
+         self.mk(ty, Const::Aggregate(lanes.into_boxed_slice()), m)
+             .map(Some)
++    }
++
++    /// `air.{all,any}` over the `i1` vector `v`, typed `ty` (`i1`).
++    pub fn bool_reduce(
++        &mut self,
++        all: bool,
++        ty: TypeId,
++        v: ConstId,
++        m: &mut Meter,
++    ) -> Result<Option<ConstId>, Error> {
++        let r = self.transient(m, |f, m| {
++            let lanes = f.members(v, m)?;
++            Ok(lanes.and_then(|v| {
++                let v: Option<Vec<u64>> = v.iter().map(|&c| f.int(c)).collect();
++                v.map(|v| match all {
++                    true => v.iter().all(|&x| x != 0),
++                    false => v.iter().any(|&x| x != 0),
++                })
++            }))
++        })?;
++        match r {
++            Some(r) => self.mk_int(ty, u64::from(r), m),
++            None => Ok(None),
++        }
+     }
+ 
+     /// `llvm.ctpop` over a scalar integer.
+@@ -859,27 +896,6 @@
+     }
+ 
+     #[test]
+-    fn doubles_round_to_the_nearest_even_normal_half() {
+-        assert_eq!(round_to_half(1.0), Some(0x3c00));
+-        assert_eq!(round_to_half(-2.0), Some(0xc000));
+-        assert_eq!(round_to_half(2f64.powi(-14)), Some(0x0400));
+-        assert_eq!(round_to_half(65504.0), Some(0x7bff));
+-        // Ties: 1 + 2^-11 is halfway to the odd neighbour and rounds down; 1 + 3·2^-11 rounds up
+-        // to the even one; just above a tie rounds up.
+-        assert_eq!(round_to_half(1.0 + 2f64.powi(-11)), Some(0x3c00));
+-        assert_eq!(round_to_half(1.0 + 3.0 * 2f64.powi(-11)), Some(0x3c02));
+-        assert_eq!(
+-            round_to_half(1.0 + 2f64.powi(-11) + 2f64.powi(-40)),
+-            Some(0x3c01)
+-        );
+-        // A carry into the exponent, and past the largest finite half.
+-        assert_eq!(round_to_half(2.0 - 2f64.powi(-12)), Some(0x4000));
+-        assert_eq!(round_to_half(65519.0), Some(0x7bff));
+-        assert_eq!(round_to_half(65520.0), None);
+-        assert_eq!(round_to_half(2f64.powi(-15)), None);
+-    }
+-
+-    #[test]
+     fn integers_round_to_the_nearest_even_float() {
+         let f32_of = |neg, mag| f32::from_bits(round_int_to_float(neg, mag, 23, 8) as u32);
+         assert_eq!(f32_of(false, 0), 0.0);
+diff --git a/crates/metal2vulkan-air/src/canon/link.rs b/crates/metal2vulkan-air/src/canon/link.rs
+--- a/crates/metal2vulkan-air/src/canon/link.rs
++++ b/crates/metal2vulkan-air/src/canon/link.rs
+@@ -841,7 +841,7 @@
+ /// the stage's own module is before inlining (`specialize_dynamic`, steps 3 and 4). That is what a
+ /// specialized `MTLFunction` whose module declares constants links (Metal resolves them before
+ /// linking; [`plan`]). `f` comes back with no values left to bind. `Ok(None)` when the module has
+-/// neither, or declares a constant `f` has no value for (refused by [`plan`] as before);
++/// neither, or declares a constant `f` has no value for (refused by [`plan`] where `f` reads one);
+ /// `Ok(Err(refusal))` when the values do not fit or an initializer does not evaluate; an outer
+ /// error for a budget stop. iPadOS 27's RenderBox links `displacementMap_v1`, specialized with
+ /// `RB::shaderVariant` and initializing its constant tables statically, as `custom_fn` (the icon
+@@ -949,26 +949,20 @@
+     // A specialized `MTLFunction` therefore resolves the module's constants before linking, and a
+     // constant nothing the import reaches reads costs nothing. A function specialized with a value
+     // for every constant its module declares comes here with them bound ([`bound_constants`]);
+-    // this refuses the rest, a module declaring a constant with no value, which is wider than
+-    // Metal where nothing the import reaches reads that constant.
+-    if !l.abi.function_constants.is_empty() {
+-        return Ok(Err(not_implemented(name, "air.function_constants")));
+-    }
++    // of the rest, the reach below refuses the function that reads one.
++    let declared = &l.abi.function_constants;
+     let constants = match &f.constants {
+         Ok(c) => c,
+         Err(e) => return Ok(Err(e.clone())),
+     };
+-    if let Some(&index) = constants.keys().next() {
+-        // The module declares no constant (the check above), so no index is declared.
++    let undeclared = |index: &&u32| declared.iter().all(|d| d.index != **index);
++    if let Some(&index) = constants.keys().find(undeclared) {
+         return Ok(Err(Error::InvalidRequest(
+             RequestError::FunctionConstantIndex { index },
+         )));
+     }
+     if l.module.data_layout() != layout {
+         return Ok(Err(link_problem(name, LinkProblem::DataLayout)));
+-    }
+-    if static_initializer(l) {
+-        return Ok(Err(not_implemented(name, "air.static_init")));
+     }
+     let visible = l.abi.visible_functions.iter().find(|v| {
+         l.module
+@@ -982,7 +976,53 @@
+     if l.module.func(func).is_none_or(|f| f.body.is_none()) {
+         return Ok(Err(link_problem(name, LinkProblem::NotVisible)));
+     }
+-    reach(l, Item::Func(func), imports, m, held)
++    let plan = match reach(l, Item::Func(func), imports, m, held)? {
++        Ok(plan) => plan,
++        Err(refusal) => return Ok(Err(refusal)),
++    };
++    let read = |g: GlobalId| plan.keep_g.get(g.index()).copied().unwrap_or(false);
++    if declared.iter().any(|d| read(d.global)) {
++        return Ok(Err(not_implemented(name, "air.function_constants")));
++    }
++    if initializes(l, &plan.keep_g, m)? {
++        return Ok(Err(not_implemented(name, "air.static_init")));
++    }
++    Ok(Ok(plan))
++}
++
++/// Whether a static initializer of `l`, which linking does not run, names one of the globals `kept`
++/// or calls a function that may.
++fn initializes(l: &LinkedCode, kept: &[bool], m: &mut Meter) -> Result<bool, Error> {
++    let parts = l.module.parts();
++    let mut open: Vec<ConstId> = Vec::new();
++    let mut seen = BTreeSet::new();
++    for f in parts.funcs.values().filter(|f| f.section == Some(Section::StaticInit)) {
++        for inst in f.body.iter().flat_map(|b| b.insts.values()) {
++            m.tick(1)?;
++            if let InstKind::Call(call) = &inst.kind {
++                if matches!(call.callee, Callee::Direct(_) | Callee::Indirect { .. }) {
++                    return Ok(true);
++                }
++            }
++            inst.kind.for_each_value(|v| {
++                if let Value::Const(c) = v {
++                    open.push(c);
++                }
++            });
++            while let Some(c) = open.pop() {
++                m.tick(1)?;
++                let Some(k) = parts.consts.get(c).filter(|_| seen.insert(c)) else {
++                    continue;
++                };
++                match k.value {
++                    Const::GlobalAddr(g) if kept.get(g.index()) != Some(&false) => return Ok(true),
++                    Const::FuncAddr(_) => return Ok(true),
++                    _ => open.extend_from_slice(k.value.children()),
++                }
++            }
++        }
++    }
++    Ok(false)
+ }
+ 
+ /// Whether `l` defines a static initializer, which linking does not run.
+diff --git a/crates/metal2vulkan-air/src/canon/link_tests.rs b/crates/metal2vulkan-air/src/canon/link_tests.rs
+--- a/crates/metal2vulkan-air/src/canon/link_tests.rs
++++ b/crates/metal2vulkan-air/src/canon/link_tests.rs
+@@ -435,6 +435,22 @@
+         assert_eq!(u.symbol, Some(DiagName::new("f")), "{u}");
+         assert_eq!(u.location, Some(at.clone()), "{u}");
+     }
++}
++
++/// A module may declare a constant with no value when the function linked from it reads none.
++#[test]
++fn a_linked_module_may_declare_a_constant_the_function_does_not_read() {
++    let mut l = callee("f", &[]);
++    let mut parts = code(&mut l).module.clone().into_parts();
++    let i32t = parts.types.lookup(&Type::Int(32)).unwrap();
++    let mut unread = parts.globals.values().next().expect("the table").clone();
++    unread.value_ty = i32t;
++    unread.init = None;
++    unread.linkage = Linkage::External;
++    let unread = parts.globals.push(unread, &mut meter()).unwrap();
++    code(&mut l).module = Module::new(parts, &mut meter()).unwrap();
++    code(&mut l).abi.function_constants = vec![super::tests::fc_decl(0, unread, i32t)];
++    link(&[l]).expect("nothing linked reads the constant");
+ }
+ 
+ /// A call to a declaration no reference names is still a function to link from a dynamic
+diff --git a/crates/metal2vulkan-air/src/canon/matmul2d/mod.rs b/crates/metal2vulkan-air/src/canon/matmul2d/mod.rs
+--- a/crates/metal2vulkan-air/src/canon/matmul2d/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/matmul2d/mod.rs
+@@ -26,14 +26,15 @@
+ //! simdgroup count no probe measured, a cooperative left input, a tensor destination, a dynamic
+ //! `k`, a tensor other than `tensor_inline`, an element type outside the measured ones, the
+ //! forms `get_element_index`, the copies,
+-//! conversions, reductions, the `_v2` and single-thread runs, and any stage but a kernel.
++//! conversions, reductions, the single-thread runs, a tensor with a scale, a layout or an operand
++//! in constant memory a `_v3` call states, and any stage but a kernel.
+ 
+ mod layout;
+ mod synth;
+ mod tensor;
+ 
+ use std::cell::Cell;
+-use std::collections::{BTreeMap, HashMap};
++use std::collections::{BTreeMap, BTreeSet, HashMap};
+ 
+ use crate::abi::{ArgTypeInfo, Builtin, EntryPoint, ParamBinding, ParamRole, Stage};
+ use crate::budget::Meter;
+@@ -42,11 +43,12 @@
+ use crate::intrinsics::{AirIntrinsic, LlvmIntrinsic, Tensor};
+ use crate::ir::{
+     ArgIdx, BinOp, Body, Call, Callee, CastOp, Const, FastMath, FuncId, Idx, InstId, InstKind,
+-    ModuleParts, Section, TailKind, Type, TypeId, Value,
++    ModuleParts, Section, TailKind, Type, TypeId, TypeLayouts, Value,
+ };
+-use crate::tensor_ops::{Descriptor, MatMul2dFn, DESCRIPTOR_BYTES, RESERVED_INDEX};
++use crate::tensor_ops::{Descriptor, MatMul2dFn, DESCRIPTOR_BYTES, EXT_PLAIN, RESERVED_INDEX};
+ 
+ use super::inline;
++use super::pieces::offset_from;
+ use super::rewrite::{append_params, invariant};
+ use synth::{Helper, Lowered, Run};
+ 
+@@ -119,8 +121,17 @@
+     Ok(false)
+ }
+ 
+-/// The site `kind` calls, with the call.
+-fn site<'b>(parts: &ModuleParts, kind: &'b InstKind) -> Option<(Site, &'b Call)> {
++/// What a [`site`]'s call passes.
++#[derive(Clone, Copy)]
++struct Passed<'b> {
++    /// The arguments of the form [`Site`] names.
++    args: &'b [Value],
++    /// The `__matmul2d_ext` a `_v3` call passes after them.
++    ext: Option<Value>,
++}
++
++/// The site `kind` calls, with what it passes.
++fn site<'b>(parts: &ModuleParts, kind: &'b InstKind) -> Option<(Site, Passed<'b>)> {
+     let InstKind::Call(call) = kind else {
+         return None;
+     };
+@@ -129,7 +140,13 @@
+         Callee::Air {
+             op: AirIntrinsic::Tensor(t),
+             ..
+-        } => Some((Site::Tensor(t), call)),
++        } => Some((
++            Site::Tensor(t),
++            Passed {
++                args: &call.args,
++                ext: None,
++            },
++        )),
+         Callee::Direct(f) => {
+             let func = parts.funcs.get(f).filter(|f| f.body.is_none())?;
+             let section = match func.section {
+@@ -137,7 +154,14 @@
+                 _ => None,
+             };
+             let name = parts.symbols.get(func.name)?;
+-            MatMul2dFn::of_declaration(name, section).map(|f| (Site::MatMul(f), call))
++            if let Some(f) = MatMul2dFn::of_v3(name, section) {
++                let (&ext, args) = call.args.split_last()?;
++                let ext = Some(ext);
++                return Some((Site::MatMul(f), Passed { args, ext }));
++            }
++            let args = &call.args;
++            MatMul2dFn::of_declaration(name, section)
++                .map(|f| (Site::MatMul(f), Passed { args, ext: None }))
+         }
+         _ => None,
+     }
+@@ -306,8 +330,8 @@
+     let mut objects: HashMap<InstId, Object> = HashMap::new();
+     for inst in body.insts.values() {
+         m.tick(1)?;
+-        if let Some((Site::MatMul(MatMul2dFn::Run(_)), call)) = site(parts, &inst.kind) {
+-            if let Some(Value::Inst(i)) = call.args.first() {
++        if let Some((Site::MatMul(MatMul2dFn::Run(_)), passed)) = site(parts, &inst.kind) {
++            if let Some(Value::Inst(i)) = passed.args.first() {
+                 if !objects.contains_key(i) {
+                     m.charge(OBJECT_BYTES)?;
+                     objects.insert(*i, Object::default());
+@@ -370,6 +394,103 @@
+     Ok(copies)
+ }
+ 
++/// The `__matmul2d_ext` objects of `body` that hold [`EXT_PLAIN`] and nothing else: each field
++/// stored, by whole bytes of its one value, and no use but those stores and the `_v3` calls'.
++fn plain_exts(body: &Body, parts: &ModuleParts, m: &mut Meter) -> Result<Exts, Error> {
++    // Per object, the fields stored so far, `None` once anything else uses it.
++    let mut objects: BTreeMap<InstId, Option<[bool; EXT_PLAIN.len()]>> = BTreeMap::new();
++    for inst in body.insts.values() {
++        m.tick(1)?;
++        if let Some((_, Passed { ext: Some(v), .. })) = site(parts, &inst.kind) {
++            if let Value::Inst(i) = v {
++                if objects.insert(i, Some([false; EXT_PLAIN.len()])).is_none() {
++                    m.charge(EXT_BYTES)?;
++                }
++            }
++        }
++    }
++    if objects.is_empty() {
++        return Ok(Exts::new());
++    }
++    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
++    let of = |v: Value| match offset_from(body, parts, &layouts, v) {
++        Some((Value::Inst(i), at)) => Some((i, at)),
++        _ => None,
++    };
++    for (id, inst) in body.insts.iter() {
++        m.tick(1)?;
++        let mut other = |v: Value| {
++            if let Some(o) = of(v).and_then(|(i, _)| objects.get_mut(&i)) {
++                *o = None;
++            }
++        };
++        match &inst.kind {
++            // An address inside the object, read where it is used.
++            InstKind::Gep { base, .. } if of(Value::Inst(id)).is_none() => other(*base),
++            InstKind::Gep { .. }
++            | InstKind::Cast {
++                op: CastOp::Bitcast,
++                ..
++            } => {}
++            InstKind::Store {
++                val,
++                ptr,
++                volatile: false,
++                atomic: None,
++                ..
++            } => {
++                other(*val);
++                let Some((i, at)) = of(*ptr) else {
++                    continue;
++                };
++                let Some(o) = objects.get_mut(&i) else {
++                    continue;
++                };
++                let field = usize::try_from(at).ok().filter(|&f| f < EXT_PLAIN.len());
++                let byte = value_ty(body, parts, *val).and_then(|t| width(parts, t)) == Some(8);
++                *o = match (*o, field) {
++                    (Some(mut seen), Some(f))
++                        if byte && eval(body, parts, *val) == Some(u64::from(EXT_PLAIN[f])) =>
++                    {
++                        seen[f] = true;
++                        Some(seen)
++                    }
++                    _ => None,
++                };
++            }
++            kind => {
++                let ext = site(parts, kind).and_then(|(_, p)| p.ext);
++                let mut passed = 0;
++                kind.for_each_value(|v| {
++                    if Some(v) == ext {
++                        passed += 1;
++                    } else {
++                        other(v);
++                    }
++                });
++                if let (Some(v), true) = (ext, passed > 1) {
++                    other(v);
++                }
++            }
++        }
++    }
++    drop(layouts);
++    let n = objects.len();
++    let plain = objects
++        .into_iter()
++        .filter(|(_, o)| *o == Some([true; EXT_PLAIN.len()]))
++        .map(|(i, _)| i)
++        .collect();
++    m.release(n * EXT_BYTES);
++    Ok(plain)
++}
++
++/// The objects [`plain_exts`] finds.
++type Exts = BTreeSet<InstId>;
++
++/// The bytes [`plain_exts`] charges per object.
++const EXT_BYTES: usize = std::mem::size_of::<(InstId, Option<[bool; EXT_PLAIN.len()]>)>();
++
+ /// The bytes [`expand`] charges per parameter of a function's key.
+ const KEY_BYTES: usize = std::mem::size_of::<(TypeId, Option<Value>)>();
+ 
+@@ -404,15 +525,23 @@
+     body: &Body,
+     parts: &ModuleParts,
+     s: Site,
+-    call: &Call,
++    passed: Passed<'_>,
+     kernel: bool,
+-    copies: &Copies,
++    (copies, exts): (&Copies, &Exts),
+ ) -> Result<Lowered, Error> {
+     let ev = |v: Value| eval(body, parts, v);
++    let args = passed.args;
++    if let Some(ext) = passed.ext {
++        if !matches!(ext, Value::Inst(i) if exts.contains(&i)) {
++            return Err(synth::refuse(
++                "a matmul2d layout or an operand in constant memory",
++            ));
++        }
++    }
+     let lowered = match s {
+         Site::Tensor(t) => {
+             let null = |v: Value| tensor::is_null(&parts.consts, v);
+-            let rank = tensor::form(t, &call.args, &ev, &null).ok_or_else(|| {
++            let rank = tensor::form(t, args, &ev, &null).ok_or_else(|| {
+                 synth::refuse(format!("a tensor operation {t:?} of an unmodeled form"))
+             })?;
+             match t {
+@@ -431,24 +560,22 @@
+                 let Value::Inst(i) = v else {
+                     return None;
+                 };
+-                let (Site::MatMul(f), call) = site(parts, &body.insts.get(i)?.kind)? else {
++                let (Site::MatMul(f), Passed { args, .. }) = site(parts, &body.insts.get(i)?.kind)?
++                else {
+                     return None;
+                 };
+                 if f != MatMul2dFn::TensorGetElementPointer
+-                    || call.args.get(9).copied().and_then(ev) != Some(u64::from(RESERVED_INDEX))
++                    || args.get(9).copied().and_then(ev) != Some(u64::from(RESERVED_INDEX))
+                 {
+                     return None;
+                 }
+-                Helper::of_call(f, &call.args, &ev).ok()
++                Helper::of_call(f, args, &ev).ok()
+             };
+-            let desc = call
+-                .args
+-                .first()
+-                .and_then(|&v| descriptor_at(parts, v, copies));
+-            Lowered::Run(Run::of_call(form, &call.args, desc, &ev, &storage)?)
++            let desc = args.first().and_then(|&v| descriptor_at(parts, v, copies));
++            Lowered::Run(Run::of_call(form, args, desc, &ev, &storage)?)
+         }
+         Site::MatMul(f) => {
+-            let h = Helper::of_call(f, &call.args, &ev)?;
++            let h = Helper::of_call(f, args, &ev)?;
+             match h.size()? {
+                 Some(value) => Lowered::Const {
+                     value,
+@@ -490,13 +617,14 @@
+     }
+     let kernel = matches!(ep.stage, Stage::Kernel { .. });
+     let copies = descriptor_copies(&body, parts, m)?;
++    let exts = plain_exts(&body, parts, m)?;
+     let mut plans = Vec::new();
+     for (id, inst) in body.insts.iter() {
+         m.tick(1)?;
+-        let Some((s, call)) = site(parts, &inst.kind) else {
++        let Some((s, passed)) = site(parts, &inst.kind) else {
+             continue;
+         };
+-        let plan = match classify(&body, parts, s, call, kernel, &copies) {
++        let plan = match classify(&body, parts, s, passed, kernel, (&copies, &exts)) {
+             Ok(l) => Plan::Lower(l),
+             Err(Error::Unsupported(_)) => Plan::Leave,
+             Err(e) => return Err(e),
+@@ -567,9 +695,11 @@
+             return Err(invariant("a planned call is not a call"));
+         };
+         let lanes_too = synth::needs_lanes(lowered);
++        // A descriptor's copy, which is no site, passes its own arguments.
++        let passed = site(parts, &inst.kind).map_or(&call.args[..], |(_, p)| p.args);
+         let mut params = Vec::new();
+-        m.reserve(&mut params, call.args.len() + 2)?;
+-        for &v in call.args.iter() {
++        m.reserve(&mut params, passed.len() + 2)?;
++        for &v in passed {
+             let ty = match v {
+                 Value::Arg(a) => entry_params.get(a.index()).copied(),
+                 v => value_ty(&body, parts, v),
+@@ -602,20 +732,20 @@
+                 f
+             }
+         };
+-        calls.push((*id, f, lanes_too));
++        calls.push((*id, f, lanes_too, passed.len()));
+     }
+     drop(made);
+     m.release(made_bytes);
+     m.release(plans.capacity() * std::mem::size_of::<(InstId, Plan)>());
+     drop(plans);
+     if calls.is_empty() {
+-        m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId, bool)>());
++        m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId, bool, usize)>());
+         return Ok((body, lanes));
+     }
+ 
+     // The calls rewritten in place to the functions built for them, then inlined.
+     let mut body = body;
+-    for &(id, f, with_lanes) in &calls {
++    for &(id, f, with_lanes, passed) in &calls {
+         m.tick(1)?;
+         let inst = body
+             .insts
+@@ -625,6 +755,7 @@
+             return Err(invariant("a planned call is not a call"));
+         };
+         let mut args = call.args.to_vec();
++        args.truncate(passed);
+         if with_lanes {
+             let l = lanes.ok_or_else(|| invariant("lanes not added"))?;
+             args.extend([
+@@ -644,7 +775,7 @@
+         m.release(call.heap_bytes());
+         **call = lowered;
+     }
+-    m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId, bool)>());
++    m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId, bool, usize)>());
+     drop(calls);
+     if let Some(replaced) = parts
+         .funcs
+@@ -705,22 +836,26 @@
+         return Ok(());
+     }
+     let kernel = matches!(stage, Stage::Kernel { .. });
+-    let mut copies = None;
++    let mut objects = None;
+     let mut first = None;
+     for (b, block) in body.blocks.iter() {
+         for i in block.inst_ids() {
+             m.tick(1)?;
+-            let Some((s, call)) = body.insts.get(i).and_then(|inst| site(parts, &inst.kind)) else {
++            let Some((s, passed)) = body.insts.get(i).and_then(|inst| site(parts, &inst.kind))
++            else {
+                 continue;
+             };
+-            if copies.is_none() {
+-                copies = Some(descriptor_copies(body, parts, m)?);
++            if objects.is_none() {
++                objects = Some((
++                    descriptor_copies(body, parts, m)?,
++                    plain_exts(body, parts, m)?,
++                ));
+             }
+-            let copies = copies
++            let (copies, exts) = objects
+                 .as_ref()
+-                .ok_or_else(|| invariant("descriptor copies"))?;
++                .ok_or_else(|| invariant("the calls' objects"))?;
+             let at = Location::function(name.clone(), Some(b.raw()), Some(i.raw()));
+-            match classify(body, parts, s, call, kernel, copies) {
++            match classify(body, parts, s, passed, kernel, (copies, exts)) {
+                 Err(Error::Unsupported(u)) => return Err(Error::Unsupported(u.at(at))),
+                 Err(e) => return Err(e),
+                 Ok(_) => {
+diff --git a/crates/metal2vulkan-air/src/canon/matmul2d/synth.rs b/crates/metal2vulkan-air/src/canon/matmul2d/synth.rs
+--- a/crates/metal2vulkan-air/src/canon/matmul2d/synth.rs
++++ b/crates/metal2vulkan-air/src/canon/matmul2d/synth.rs
+@@ -18,7 +18,7 @@
+ };
+ use crate::tensor_ops::{
+     DataType, Descriptor, DescriptorType, Inner, MatMul2dFn, Mode, OperandForm, OperandIndex,
+-    RunForm, TensorSpace, RESERVED_INDEX,
++    RunForm, TensorSpace, NO_SCALE, RESERVED_INDEX,
+ };
+ 
+ use super::super::out::Out;
+@@ -237,8 +237,8 @@
+         eval: &dyn Fn(Value) -> Option<u64>,
+         storage: &dyn Fn(Value) -> Option<Helper>,
+     ) -> Result<Run, Error> {
+-        if form.single_thread || form.v2 {
+-            return Err(refuse("a matmul2d run of the single-thread or v2 form"));
++        if form.single_thread {
++            return Err(refuse("a matmul2d run of the single-thread form"));
+         }
+         if args.len() != form.arity() {
+             return Err(refuse("a matmul2d run of another arity"));
+@@ -265,6 +265,10 @@
+                 let kind = args.get(at + 1).copied().and_then(eval);
+                 if kind.and_then(DescriptorType::from_raw) != Some(DescriptorType::Inline) {
+                     return Err(refuse("a matmul2d tensor other than tensor_inline"));
++                }
++                // The static extents a `_v2` run adds repeat the tensor object's own.
++                if form.v2 && args.get(at + 2).copied().and_then(eval) != Some(NO_SCALE) {
++                    return Err(refuse("a matmul2d tensor with a scale"));
+                 }
+             }
+         }
+diff --git a/crates/metal2vulkan-air/src/canon/matmul2d/tensor.rs b/crates/metal2vulkan-air/src/canon/matmul2d/tensor.rs
+--- a/crates/metal2vulkan-air/src/canon/matmul2d/tensor.rs
++++ b/crates/metal2vulkan-air/src/canon/matmul2d/tensor.rs
+@@ -51,7 +51,8 @@
+ }
+ 
+ /// The modeled form of a call of tensor operation `t` with `args`: its rank, read by `int`, when
+-/// the rank is at most [`MAX_RANK`], an initialization's index arrays are not null, and a slice
++/// the rank is at most [`MAX_RANK`], an initialization's index arrays are not null and its
++/// auxiliary plane, where its declaration has one, is, and a slice
+ /// has neither offsets nor extents (the copy constructor). `None` for another form, which stays a
+ /// call.
+ pub fn form(
+@@ -67,9 +68,10 @@
+             (int(bytes)? == INDEX_BYTES).then_some(r)
+         }
+         (Tensor::Extent, &[_, r, _]) => rank(r),
+-        (Tensor::InitStrided { .. }, &[_, r, _, extents, strides, _]) => {
++        (Tensor::InitStrided { .. }, &[_, r, _, extents, strides, _, ref aux @ ..]) => {
+             let r = rank(r)?;
+-            (r == 0 || !(null(extents) || null(strides))).then_some(r)
++            let whole = r == 0 || !(null(extents) || null(strides));
++            (whole && aux.first().is_none_or(|&data| null(data))).then_some(r)
+         }
+         (Tensor::Slice, &[_, _, r, offsets, extents]) => {
+             let r = rank(r)?;
+@@ -84,11 +86,11 @@
+     matches!(v, Value::Const(c) if matches!(consts.get(c).map(|k| &k.value), Some(Const::Null)))
+ }
+ 
+-/// `air.init_strided_private_tensor.i32.<space>(obj, rank, data, extents, strides, kind)` of
++/// `air.init_strided_private_tensor.i32.<space>(obj, rank, data, extents, strides, kind, ..)` of
+ /// [`form`] `rank`: the data pointer, then each extent and stride copied from the two index
+ /// arrays.
+ pub fn init(out: &mut Out<'_>, args: &[Value], rank: u64, m: &mut Meter) -> Result<(), Error> {
+-    let [obj, _, data, extents, strides, _kind] = *args else {
++    let [obj, _, data, extents, strides, ..] = *args else {
+         return Err(invariant("a tensor initialization of another form"));
+     };
+     out.store(data, obj, ALIGN, m)?;
+diff --git a/crates/metal2vulkan-air/src/canon/mod.rs b/crates/metal2vulkan-air/src/canon/mod.rs
+--- a/crates/metal2vulkan-air/src/canon/mod.rs
++++ b/crates/metal2vulkan-air/src/canon/mod.rs
+@@ -63,6 +63,7 @@
+ //! which per-function SCCP could not, and deletes the callees' dead paths with the caller's.
+ 
+ mod async_copy;
++mod atomic_wait;
+ mod command_writes;
+ mod const_loads;
+ mod devirt;
+@@ -103,6 +104,7 @@
+ #[cfg(test)]
+ mod speculate_tests;
+ mod static_init;
++mod static_math;
+ mod table_copy;
+ #[cfg(test)]
+ mod tests;
+@@ -629,6 +631,8 @@
+     // A kernel's simdgroup asynchronous copies complete when their calls return, shared by the
+     // simdgroup's lanes, and each wait is a simdgroup barrier.
+     let body = async_copy::expand(body, &mut parts, ep, m)?;
++    // A wait on an atomic object is a loop, and a notification nothing.
++    let body = atomic_wait::expand(body, &mut parts, ep, m)?;
+ 
+     // SCCP. The body it read is freed as soon as it has run.
+     let solved = {
+diff --git a/crates/metal2vulkan-air/src/canon/static_init.rs b/crates/metal2vulkan-air/src/canon/static_init.rs
+--- a/crates/metal2vulkan-air/src/canon/static_init.rs
++++ b/crates/metal2vulkan-air/src/canon/static_init.rs
+@@ -13,22 +13,20 @@
+ //! The interpreter executes, it does not analyze: each function runs from its entry block along
+ //! the one path the constants decide, a callee runs in a new frame, and every value is a
+ //! constant, a pointer into a global (`global + byte offset`), or **undefined from an unsupplied
+-//! function constant** (the SCCP lattice's `Fc`). What it evaluates: integer arithmetic,
+-//! comparisons, and casts ([`Folder`]), `fcmp` on constants, `select`, element and member access,
+-//! shuffles, integer-to-float conversions (rounded to nearest even), scalar `fadd`, `fsub`, `fmul`,
+-//! `fdiv`, and `fneg` where every IEEE 754 evaluation agrees (finite normal operands, and a result
+-//! that is an exact zero or normal: [`Folder::static_float_binop`]), GEPs with constant indices,
+-//! non-volatile loads and stores of globals, `llvm.{s,u}{max,min}` and `llvm.ctpop`, and the two
+-//! function-constant intrinsics (`air.normalize_function_constant_predicate` maps an undefined
+-//! operand to 0). Anything else (a loop, a load of an externally initialized global, a store
+-//! outside the constant address space, an overlapping access of another type, an alloca, other
+-//! float arithmetic, a call to a declaration) is `StaticInitNotEvaluable`. A branch on an
++//! function constant** (the SCCP lattice's `Fc`). What it evaluates, over scalars and vectors:
++//! integer and float arithmetic, comparisons, casts and conversions, the math functions of a value
++//! ([`Folder`], [`super::static_math`]), `select`, element and member access, shuffles, GEPs with
++//! constant indices, non-volatile loads and stores of globals, `llvm.{s,u}{max,min}` and
++//! `llvm.ctpop`, `air.{all,any}`, and the two function-constant intrinsics
++//! (`air.normalize_function_constant_predicate` maps an undefined operand to 0). Anything else (a
++//! loop, a load of an externally initialized global, a store outside the constant address space, an
++//! overlapping access of another type, an alloca, `frem`, a call to a declaration) is
++//! `StaticInitNotEvaluable`. A branch on an
+ //! unsupplied constant is `NeedsInput(FunctionConstant)`, a branch on `undef` is `UndefCondition`,
+ //! and a call cycle is `Unsupported{Recursion}`.
+ //!
+ //! [`super::static_values`] evaluates under [`Unevaluable::Opaque`]: a pure operation the
+-//! interpreter does not evaluate (float arithmetic outside the agreement, a conversion other than
+-//! integer to float) yields an opaque value instead of refusing, which taints what it flows into
++//! interpreter does not evaluate (`frem`, a conversion of an 8-bit float) yields an opaque value instead of refusing, which taints what it flows into
+ //! like an undefined value and leaves the globals it reaches unknown. Everything else still
+ //! refuses, as does a branch on, an address from, or a store through an opaque value.
+ //!
+@@ -77,8 +75,7 @@
+     Fc(u32),
+     /// The address `global + offset` (bytes).
+     Ptr(GlobalId, u64),
+-    /// Not evaluated: computed by a pure operation the interpreter does not evaluate (float
+-    /// arithmetic outside the agreement). Only [`Unevaluable::Opaque`] evaluation produces it.
++    /// Not evaluated: computed by a pure operation the interpreter does not evaluate. Only [`Unevaluable::Opaque`] evaluation produces it.
+     Opaque,
+ }
+ 
+@@ -477,109 +474,146 @@
+                     .ok_or_else(|| invariant("a PHI without its edge"))?;
+                 val(v)?
+             }
+-            InstKind::Call(call) => match call.callee {
+-                Callee::Direct(g) => {
+-                    let args = call
+-                        .args
+-                        .iter()
+-                        .map(|&a| val(a))
+-                        .collect::<Result<Vec<_>, _>>()?;
+-                    return Ok(Step::Call(g, args, at));
+-                }
+-                Callee::Air {
+-                    op: AirIntrinsic::FunctionConstant(FunctionConstant::IsDefined),
+-                    ..
+-                } => {
+-                    let g = match call.args.first().map(|&a| val(a)).transpose()? {
+-                        Some(SVal::C(c)) => self.ptr_of(c, &at)?,
+-                        Some(SVal::Ptr(g, 0)) => Some((g, 0)),
+-                        _ => None,
+-                    };
+-                    let state = g.and_then(|(g, _)| self.fcs.get(&g)).copied();
+-                    let Some(state) = state.filter(|s| s.decl) else {
+-                        return Err(not_evaluable(at));
+-                    };
+-                    SVal::C(self.int(ty, u64::from(state.supplied), m)?)
+-                }
+-                Callee::Air {
+-                    op: AirIntrinsic::FunctionConstant(FunctionConstant::NormalizePredicate(_)),
+-                    ..
+-                } => {
+-                    let x = match call.args.first().map(|&a| val(a)).transpose()? {
+-                        Some(SVal::C(c)) => Some(c),
+-                        Some(SVal::Fc(_)) => None,
+-                        Some(SVal::Opaque) => return Ok(Step::Next(Some(SVal::Opaque))),
+-                        _ => return Err(not_evaluable(at)),
+-                    };
+-                    let c = self.folder.normalize_predicate(ty, x, m)?;
+-                    SVal::C(c.ok_or_else(|| not_evaluable(at.clone()))?)
+-                }
+-                Callee::Llvm {
+-                    op: LlvmIntrinsic::Int { op, .. },
+-                    ..
+-                } => match &call.args[..] {
+-                    [a, b] => {
+-                        let (a, b) = (val(*a)?, val(*b)?);
+-                        self.pure2(a, b, &at, m, |f, x, y, m| f.int_minmax(op, ty, x, y, m))?
++            InstKind::Call(call) => {
++                let arg = |i: usize| match call.args.get(i) {
++                    Some(&v) => val(v),
++                    None => Err(not_evaluable(at.clone())),
++                };
++                match call.callee {
++                    Callee::Direct(g) => {
++                        let args = call
++                            .args
++                            .iter()
++                            .map(|&a| val(a))
++                            .collect::<Result<Vec<_>, _>>()?;
++                        return Ok(Step::Call(g, args, at));
+                     }
+-                    [x] if op == LlvmIntOp::Ctpop => {
+-                        let x = val(*x)?;
+-                        self.pure2(x, x, &at, m, |f, x, _, m| f.ctpop(ty, x, m))?
++                    Callee::Air {
++                        op: AirIntrinsic::FunctionConstant(FunctionConstant::IsDefined),
++                        ..
++                    } => {
++                        let g = match call.args.first().map(|&a| val(a)).transpose()? {
++                            Some(SVal::C(c)) => self.ptr_of(c, &at)?,
++                            Some(SVal::Ptr(g, 0)) => Some((g, 0)),
++                            _ => None,
++                        };
++                        let state = g.and_then(|(g, _)| self.fcs.get(&g)).copied();
++                        let Some(state) = state.filter(|s| s.decl) else {
++                            return Err(not_evaluable(at));
++                        };
++                        SVal::C(self.int(ty, u64::from(state.supplied), m)?)
+                     }
+-                    _ => return Err(not_evaluable(at)),
+-                },
+-                Callee::Air {
+-                    op: AirIntrinsic::Convert(c),
+-                    ..
+-                } if c.dst_kind == NumKind::Float
+-                    && c.src_kind != NumKind::Float
+-                    && c.src_fp8.is_none()
+-                    && !c.src.is_vector() =>
+-                {
+-                    let signed = c.src_kind == NumKind::Signed;
+-                    let x = match call.args.first() {
+-                        Some(&x) => val(x)?,
+-                        None => return Err(not_evaluable(at)),
+-                    };
+-                    self.pure2(x, x, &at, m, |f, x, _, m| f.int_to_float(x, signed, ty, m))?
+-                }
+-                // Any other conversion is a pure function of its operand.
+-                Callee::Air {
+-                    op: AirIntrinsic::Convert(_),
+-                    ..
+-                } => self.unevaluated(&at)?,
+-                _ => return Err(not_evaluable(at)),
+-            },
+-            InstKind::BinOp { op, a, b, .. } if op.is_float() => {
+-                let (op, a, b) = (*op, val(*a)?, val(*b)?);
+-                self.pure2(a, b, &at, m, |f, x, y, m| {
+-                    f.static_float_binop(op, ty, x, y, m)
+-                })?
++                    Callee::Air {
++                        op: AirIntrinsic::FunctionConstant(FunctionConstant::NormalizePredicate(_)),
++                        ..
++                    } => {
++                        let x = match call.args.first().map(|&a| val(a)).transpose()? {
++                            Some(SVal::C(c)) => Some(c),
++                            Some(SVal::Fc(_)) => None,
++                            Some(SVal::Opaque) => return Ok(Step::Next(Some(SVal::Opaque))),
++                            _ => return Err(not_evaluable(at)),
++                        };
++                        let c = self.folder.normalize_predicate(ty, x, m)?;
++                        SVal::C(c.ok_or_else(|| not_evaluable(at.clone()))?)
++                    }
++                    Callee::Llvm {
++                        op: LlvmIntrinsic::Int { op, .. },
++                        ..
++                    } => match &call.args[..] {
++                        [a, b] => {
++                            let (a, b) = (val(*a)?, val(*b)?);
++                            self.pure2(a, b, &at, m, |f, x, y, m| f.int_minmax(op, ty, x, y, m))?
++                        }
++                        [x] if op == LlvmIntOp::Ctpop => {
++                            let x = val(*x)?;
++                            self.pure2(x, x, &at, m, |f, x, _, m| f.ctpop(ty, x, m))?
++                        }
++                        _ => return Err(not_evaluable(at)),
++                    },
++                    Callee::Air {
++                        op: AirIntrinsic::Convert(c),
++                        ..
++                    } if c.src_fp8.is_none() => {
++                        let signed = (c.src_kind == NumKind::Signed, c.dst_kind == NumKind::Signed);
++                        let x = arg(0)?;
++                        self.pure(ty, &[x], &at, m, |f, ty, v, m| {
++                            f.static_convert(v[0], ty, signed, m)
++                        })?
++                    }
++                    Callee::Air {
++                        op: AirIntrinsic::Convert(_),
++                        ..
++                    } => self.unevaluated(&at)?,
++                    Callee::Air {
++                        op: AirIntrinsic::Math(math),
++                        ..
++                    } => {
++                        let operands = call.args.len() - usize::from(math.f.has_zero_flag());
++                        let args = (0..operands).map(arg).collect::<Result<Vec<_>, _>>()?;
++                        self.pure(ty, &args, &at, m, |f, ty, v, m| {
++                            f.static_math(math.f, ty, v, m)
++                        })?
++                    }
++                    Callee::Air {
++                        op: AirIntrinsic::BoolReduce(r),
++                        ..
++                    } => {
++                        let v = arg(0)?;
++                        self.pure(ty, &[v], &at, m, |f, ty, v, m| {
++                            f.bool_reduce(r.all, ty, v[0], m)
++                        })?
++                    }
++                    _ => return Err(not_evaluable(at)),
++                }
+             }
+             InstKind::BinOp { op, a, b, .. } => {
+                 let (op, a, b) = (*op, val(*a)?, val(*b)?);
+-                self.pure2(a, b, &at, m, |f, x, y, m| f.binop(op, ty, x, y, m))?
++                self.pure(ty, &[a, b], &at, m, |f, ty, v, m| match op.is_float() {
++                    true => f.static_float_binop(op, ty, v[0], v[1], m),
++                    false => f.static_int_binop(op, ty, v[0], v[1], m),
++                })?
+             }
+             InstKind::FNeg { v, .. } => {
+                 let x = val(*v)?;
+-                self.pure2(x, x, &at, m, |f, x, _, m| f.static_float_neg(ty, x, m))?
++                self.pure(ty, &[x], &at, m, |f, ty, v, m| {
++                    f.static_float_neg(ty, v[0], m)
++                })?
+             }
+             InstKind::ICmp { pred, a, b } => {
+                 let (p, a, b) = (*pred, val(*a)?, val(*b)?);
+-                self.pure2(a, b, &at, m, |f, x, y, m| f.icmp(p, ty, x, y, m))?
++                self.pure(ty, &[a, b], &at, m, |f, ty, v, m| {
++                    f.icmp(p, ty, v[0], v[1], m)
++                })?
+             }
+             InstKind::FCmp { pred, a, b, .. } => {
+                 let (p, a, b) = (*pred, val(*a)?, val(*b)?);
+-                self.pure2(a, b, &at, m, |f, x, y, m| f.fcmp(p, ty, x, y, m))?
++                self.pure(ty, &[a, b], &at, m, |f, ty, v, m| {
++                    f.fcmp(p, ty, v[0], v[1], m)
++                })?
+             }
+             InstKind::Cast {
+-                op: op @ (CastOp::SIToFP | CastOp::UIToFP),
++                op:
++                    op @ (CastOp::SIToFP
++                    | CastOp::UIToFP
++                    | CastOp::FPToSI
++                    | CastOp::FPToUI
++                    | CastOp::FPExt
++                    | CastOp::FPTrunc),
+                 v,
+             } => {
+-                let signed = *op == CastOp::SIToFP;
++                let signed = (*op == CastOp::SIToFP, *op == CastOp::FPToSI);
+                 let x = val(*v)?;
+-                self.pure2(x, x, &at, m, |f, x, _, m| f.int_to_float(x, signed, ty, m))?
++                self.pure(ty, &[x], &at, m, |f, ty, v, m| {
++                    f.static_convert(v[0], ty, signed, m)
++                })?
+             }
++            InstKind::Cast {
++                op: op @ (CastOp::Trunc | CastOp::ZExt | CastOp::SExt),
++                v,
++            } => {
++                let (op, x) = (*op, val(*v)?);
++                self.pure(ty, &[x], &at, m, |f, ty, v, m| f.cast(op, v[0], ty, m))?
++            }
+             InstKind::Cast { op, v } => {
+                 let (op, v) = (*op, val(*v)?);
+                 let reinterpret = matches!(op, CastOp::Bitcast | CastOp::AddrSpaceCast);
+@@ -612,7 +646,10 @@
+                     SVal::C(k) => match self.folder.int(k) {
+                         Some(0) => f,
+                         Some(_) => t,
+-                        None => return Err(not_evaluable(at)),
++                        // A vector's lanes pick each its own.
++                        None => self.pure(ty, &[SVal::C(k), t, f], &at, m, |f, _, v, _| {
++                            Ok(f.int(v[0]).map(|k| if k == 0 { v[2] } else { v[1] }))
++                        })?,
+                     },
+                     SVal::Ptr(..) => return Err(not_evaluable(at)),
+                 }
+@@ -757,6 +794,37 @@
+         )
+     }
+ 
++    /// A pure operation typed `ty`: undefined if any of its operands `args` is, `fold` over each
++    /// lane's constants ([`Folder::lanes`]).
++    fn pure(
++        &mut self,
++        ty: TypeId,
++        args: &[SVal],
++        at: &Location,
++        m: &mut Meter,
++        mut fold: impl FnMut(
++            &mut Folder<'a>,
++            TypeId,
++            &[ConstId],
++            &mut Meter,
++        ) -> Result<Option<ConstId>, Error>,
++    ) -> Result<SVal, Error> {
++        if let Some(t) = taint(args) {
++            return Ok(t);
++        }
++        let mut constants = Vec::with_capacity(args.len());
++        for a in args {
++            match a {
++                SVal::C(c) => constants.push(*c),
++                _ => return Err(not_evaluable(at.clone())),
++            }
++        }
++        match self.folder.lanes(ty, &constants, m, &mut fold)? {
++            Some(c) => Ok(SVal::C(c)),
++            None => self.unevaluated(at),
++        }
++    }
++
+     /// A two-operand pure operation: undefined if either operand is, `fold` over constants.
+     fn pure2(
+         &mut self,
+diff --git a/crates/metal2vulkan-air/src/canon/static_math.rs b/crates/metal2vulkan-air/src/canon/static_math.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-air/src/canon/static_math.rs
+@@ -0,0 +1,326 @@
++//! The math functions, conversions and float operations of a static initializer, each over one lane.
++//!
++//! A static initializer is an MSL constant expression that names a function constant. Metal
++//! evaluates it when it makes the pipeline, for any value of the constant and any function of the
++//! library, so what AIR leaves open here (a zero's sign, an infinity or a denormal under fast math,
++//! a quotient by integer zero, the last bits of `exp2`) has some answer, never a refusal. These give
++//! IEEE 754's in round to nearest even, `f64`'s functions rounded once to the operation's type, and
++//! zero for a quotient or remainder by zero.
++
++use std::f64::consts::PI;
++
++use crate::intrinsics::{MathFn, Sign};
++use crate::ir::{BinOp, Type};
++
++/// A float format an initializer computes in.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum Format {
++    Half,
++    BFloat,
++    Float,
++    Double,
++}
++
++impl Format {
++    pub fn of(ty: &Type) -> Option<Format> {
++        Some(match ty {
++            Type::Half => Format::Half,
++            Type::BFloat => Format::BFloat,
++            Type::Float => Format::Float,
++            Type::Double => Format::Double,
++            _ => return None,
++        })
++    }
++
++    /// The bits of the value of this format nearest to `x`, ties to even.
++    pub fn bits(self, x: f64) -> u64 {
++        match self {
++            Format::Double => x.to_bits(),
++            Format::Float => u64::from((x as f32).to_bits()),
++            // Every value of either is a float's.
++            Format::BFloat => u64::from((nearest(x, 7, -126, 127) as f32).to_bits() >> 16),
++            Format::Half => {
++                let sign = u64::from(x.is_sign_negative()) << 15;
++                let v = nearest(x, 10, -14, 15).abs();
++                sign | if v.is_nan() {
++                    0x7e00
++                } else if v.is_infinite() {
++                    0x7c00
++                } else if v < 2f64.powi(-14) {
++                    (v * 2f64.powi(24)) as u64
++                } else {
++                    // `f64`'s exponent and mantissa, in `half`'s bias and width.
++                    (v.to_bits() >> 42) - ((1023 - 15) << 10)
++                }
++            }
++        }
++    }
++}
++
++/// `x` rounded to nearest even among the values of a format of `mant` stored mantissa bits and
++/// normal exponents `min..=max`. Exact: only powers of two scale it.
++fn nearest(x: f64, mant: i32, min: i32, max: i32) -> f64 {
++    if !x.is_finite() || x == 0.0 {
++        return x;
++    }
++    let exp = ((x.to_bits() >> 52) & 0x7ff) as i32 - 1023;
++    // A denormal `f64` lies below half the least value of any of these formats.
++    let unit = 2f64.powi(exp.max(min) - mant);
++    let r = (x / unit).round_ties_even() * unit;
++    if r.abs() >= 2f64.powi(max) * 2.0 {
++        f64::INFINITY.copysign(x)
++    } else {
++        r
++    }
++}
++
++/// `x op y` in `format`; `None` for an operation AIR does not make of MSL.
++pub(super) fn float_binop(op: BinOp, format: Format, x: f64, y: f64) -> Option<u64> {
++    // An `f64` result of two `float`s or less rounds as the exact one would.
++    Some(format.bits(match op {
++        BinOp::FAdd => x + y,
++        BinOp::FSub => x - y,
++        BinOp::FMul => x * y,
++        BinOp::FDiv => x / y,
++        _ => return None,
++    }))
++}
++
++/// `f` over a lane of its float operands `v`, in `format`; `None` for one that is not a function of
++/// float lanes to a float lane.
++pub(super) fn float(f: MathFn, format: Format, v: &[f64]) -> Option<u64> {
++    use MathFn as M;
++    let r = match (f, v) {
++        (M::Fabs, &[x]) => x.abs(),
++        (M::Sqrt, &[x]) => x.sqrt(),
++        (M::Rsqrt, &[x]) => 1.0 / x.sqrt(),
++        (M::Exp, &[x]) => x.exp(),
++        (M::Exp2, &[x]) => x.exp2(),
++        (M::Exp10, &[x]) => 10f64.powf(x),
++        (M::Log, &[x]) => x.ln(),
++        (M::Log2, &[x]) => x.log2(),
++        (M::Log10, &[x]) => x.log10(),
++        (M::Sin, &[x]) => x.sin(),
++        (M::Cos, &[x]) => x.cos(),
++        (M::Tan, &[x]) => x.tan(),
++        (M::Asin, &[x]) => x.asin(),
++        (M::Acos, &[x]) => x.acos(),
++        (M::Atan, &[x]) => x.atan(),
++        (M::Sinh, &[x]) => x.sinh(),
++        (M::Cosh, &[x]) => x.cosh(),
++        (M::Tanh, &[x]) => x.tanh(),
++        (M::Asinh, &[x]) => x.asinh(),
++        (M::Acosh, &[x]) => x.acosh(),
++        (M::Atanh, &[x]) => x.atanh(),
++        (M::SinPi, &[x]) => (x % 2.0 * PI).sin(),
++        (M::CosPi, &[x]) => (x % 2.0 * PI).cos(),
++        (M::TanPi, &[x]) => (x % 1.0 * PI).tan(),
++        (M::Floor, &[x]) => x.floor(),
++        (M::Ceil, &[x]) => x.ceil(),
++        (M::Round, &[x]) => x.round(),
++        (M::Rint, &[x]) => x.round_ties_even(),
++        (M::Trunc, &[x]) => x.trunc(),
++        (M::Fract, &[x]) => {
++            // Below one, where the format's nearest value to `x - floor(x)` is one itself.
++            let bits = format.bits(x - x.floor());
++            let one = format.bits(1.0);
++            return Some(if bits == one { one - 1 } else { bits });
++        }
++        (M::FSign, &[x]) if x == 0.0 => x,
++        (M::FSign, &[x]) if x.is_nan() => 0.0,
++        (M::FSign, &[x]) => 1f64.copysign(x),
++        (M::Saturate, &[x]) => x.max(0.0).min(1.0),
++        (M::FMin | M::Min, &[x, y]) => x.min(y),
++        (M::FMax | M::Max, &[x, y]) => x.max(y),
++        (M::Pow | M::Powr, &[x, y]) => x.powf(y),
++        (M::Fmod, &[x, y]) => x % y,
++        (M::Atan2, &[y, x]) => y.atan2(x),
++        (M::Fma, &[x, y, z]) => match format {
++            Format::Float => f64::from((x as f32).mul_add(y as f32, z as f32)),
++            _ => x.mul_add(y, z),
++        },
++        (M::Mix, &[x, y, a]) => x + (y - x) * a,
++        (M::Clamp, &[x, lo, hi]) => x.max(lo).min(hi),
++        (M::FMin3, &[x, y, z]) => x.min(y).min(z),
++        (M::FMax3, &[x, y, z]) => x.max(y).max(z),
++        (M::FMedian3, &[x, y, z]) => x.min(y).max(x.max(y).min(z)),
++        _ => return None,
++    };
++    Some(format.bits(r))
++}
++
++/// `f` over a lane of its integer operands `v`, zero-extended from `width` bits (a bit offset or
++/// count from its own); the caller takes the result's low `width` bits. `None` for one that is not
++/// a function of integer lanes to an integer lane.
++pub(super) fn int(f: MathFn, width: u8, v: &[u64]) -> Option<u64> {
++    use MathFn as M;
++    let w = u32::from(width);
++    let mask = u64::MAX >> (64 - w);
++    // Every width is at most 64, so a sum of two operands fits an `i128`.
++    let value = |s: Sign, x: u64| match s {
++        Sign::Signed => i128::from(((x << (64 - w)) as i64) >> (64 - w)),
++        Sign::Unsigned => i128::from(x),
++    };
++    let saturate = |s: Sign, x: i128| match s {
++        Sign::Signed => x.clamp(-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1),
++        Sign::Unsigned => x.clamp(0, i128::from(mask)),
++    };
++    // The product's high half.
++    let high = |s: Sign, x: u64, y: u64| match s {
++        Sign::Signed => (value(s, x) * value(s, y)) >> w,
++        Sign::Unsigned => ((u128::from(x) * u128::from(y)) >> w) as i128,
++    };
++    let r = match (f, v) {
++        (M::Abs(s), &[x]) => value(s, x).abs(),
++        (M::AbsDiff(s), &[x, y]) => (value(s, x) - value(s, y)).abs(),
++        (M::IMin(s), &[x, y]) => value(s, x).min(value(s, y)),
++        (M::IMax(s), &[x, y]) => value(s, x).max(value(s, y)),
++        (M::IClamp(s), &[x, lo, hi]) => value(s, x).max(value(s, lo)).min(value(s, hi)),
++        (M::IMin3(s), &[x, y, z]) => value(s, x).min(value(s, y)).min(value(s, z)),
++        (M::IMax3(s), &[x, y, z]) => value(s, x).max(value(s, y)).max(value(s, z)),
++        (M::MulHi(s), &[x, y]) => high(s, x, y),
++        (M::MadHi(s), &[x, y, z]) => high(s, x, y) + value(s, z),
++        (M::MadSat(s), &[x, y, z]) if w < 64 => {
++            saturate(s, value(s, x) * value(s, y) + value(s, z))
++        }
++        (M::AddSat(s), &[x, y]) => saturate(s, value(s, x) + value(s, y)),
++        (M::SubSat(s), &[x, y]) => saturate(s, value(s, x) - value(s, y)),
++        (M::HAdd(s), &[x, y]) => (value(s, x) + value(s, y)) >> 1,
++        (M::RHAdd(s), &[x, y]) => (value(s, x) + value(s, y) + 1) >> 1,
++        (M::ExtractBits(s), &[x, at, n]) => {
++            let at = at.min(u64::from(w)) as u32;
++            let n = n.min(u64::from(w - at)) as u32;
++            if n == 0 {
++                0
++            } else {
++                let field = (x >> at) & (u64::MAX >> (64 - n));
++                match s {
++                    Sign::Signed => i128::from(((field << (64 - n)) as i64) >> (64 - n)),
++                    Sign::Unsigned => i128::from(field),
++                }
++            }
++        }
++        (M::InsertBits(_), &[base, insert, at, n]) => {
++            let at = at.min(u64::from(w)) as u32;
++            let n = n.min(u64::from(w - at)) as u32;
++            if n == 0 {
++                i128::from(base)
++            } else {
++                let field = (u64::MAX >> (64 - n)) << at;
++                i128::from((base & !field) | ((insert << at) & field))
++            }
++        }
++        (M::Popcount, &[x]) => i128::from(x.count_ones()),
++        (M::ReverseBits, &[x]) => i128::from(x.reverse_bits() >> (64 - w)),
++        (M::Bswap, &[x]) => i128::from(x.swap_bytes() >> (64 - w)),
++        (M::Rotate, &[x, by]) => {
++            let by = (by % u64::from(w)) as u32;
++            i128::from(if by == 0 {
++                x
++            } else {
++                (x << by) | (x >> (w - by))
++            })
++        }
++        (M::Clz { .. }, &[x]) => i128::from(x.leading_zeros() - (64 - w)),
++        (M::Ctz { .. }, &[x]) => i128::from(x.trailing_zeros().min(w)),
++        _ => return None,
++    };
++    Some(r as u64 & mask)
++}
++
++/// The integer of `width` bits `x` converts to: toward zero, the nearest end of the range past it,
++/// and zero for a NaN.
++pub(super) fn to_int(x: f64, signed: bool, width: u8) -> u64 {
++    let w = u32::from(width);
++    let r = if signed {
++        (x as i128).clamp(-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
++    } else {
++        (x as i128).clamp(0, i128::from(u64::MAX >> (64 - w)))
++    };
++    r as u64 & (u64::MAX >> (64 - w))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rounding_is_to_the_nearest_even_value() {
++        for bits in [0u32, 1, 0x3ff, 0x400, 0x401, 0x3c00, 0x7bff] {
++            let h = |b: u32| match b >> 10 {
++                0 => f64::from(b) * 2f64.powi(-24),
++                e => (1.0 + f64::from(b & 0x3ff) / 1024.0) * 2f64.powi(e as i32 - 15),
++            };
++            let (x, next) = (h(bits), h(bits + 1));
++            assert_eq!(Format::Half.bits(x), u64::from(bits));
++            assert_eq!(Format::Half.bits(-x), u64::from(bits | 0x8000));
++            if bits != 0x7bff {
++                let even = bits + (bits & 1);
++                assert_eq!(Format::Half.bits((x + next) / 2.0), u64::from(even));
++            }
++        }
++        assert_eq!(Format::Half.bits(65519.0), 0x7bff);
++        assert_eq!(Format::Half.bits(65520.0), 0x7c00);
++        assert_eq!(Format::Half.bits(f64::NEG_INFINITY), 0xfc00);
++        assert_eq!(Format::BFloat.bits(1.0 + 2f64.powi(-8)), 0x3f80);
++        assert_eq!(Format::BFloat.bits(1.0 + 3.0 * 2f64.powi(-8)), 0x3f82);
++        assert_eq!(Format::BFloat.bits(f64::from(f32::MAX)), 0x7f80);
++        assert_eq!(Format::Float.bits(0.1), u64::from(0.1f32.to_bits()));
++    }
++
++    #[test]
++    fn integer_functions_take_their_width_and_sign() {
++        use MathFn as M;
++        use Sign::{Signed as S, Unsigned as U};
++        let cases: [(MathFn, u8, &[u64], u64); 22] = [
++            (M::Abs(S), 8, &[0x80], 0x80),
++            (M::Abs(S), 32, &[0xffff_fffb], 5),
++            (M::AbsDiff(S), 8, &[0x80, 0x7f], 0xff),
++            (M::IMax(S), 16, &[0xffff, 1], 1),
++            (M::IMax(U), 16, &[0xffff, 1], 0xffff),
++            (M::IClamp(U), 32, &[12, 1, 5], 5),
++            (M::MulHi(U), 32, &[12, 0x8000_0000], 6),
++            (M::MulHi(S), 32, &[0xffff_ffff, 2], 0xffff_ffff),
++            (M::MulHi(U), 64, &[u64::MAX, u64::MAX], u64::MAX - 1),
++            (M::AddSat(S), 8, &[0x7f, 1], 0x7f),
++            (M::SubSat(U), 32, &[5, 12], 0),
++            (M::RHAdd(U), 8, &[0xff, 0xfe], 0xff),
++            (M::ExtractBits(S), 32, &[0b1100, 2, 2], 0xffff_ffff),
++            (M::ExtractBits(U), 32, &[0xdead_beef, 0, 32], 0xdead_beef),
++            (M::InsertBits(U), 32, &[0xffff_ffff, 0, 4, 8], 0xffff_f00f),
++            (M::ReverseBits, 8, &[0b1], 0x80),
++            (M::Bswap, 16, &[0x1234], 0x3412),
++            (M::Rotate, 8, &[0x81, 9], 0x03),
++            (M::Clz { zero_undef: false }, 16, &[1], 15),
++            (M::Clz { zero_undef: false }, 32, &[0], 32),
++            (M::Ctz { zero_undef: false }, 16, &[0], 16),
++            (M::Popcount, 32, &[0xf0f0], 8),
++        ];
++        for (f, w, v, want) in cases {
++            assert_eq!(int(f, w, v), Some(want), "{f:?} {w} {v:x?}");
++        }
++    }
++
++    #[test]
++    fn a_float_past_an_integers_range_is_its_end() {
++        assert_eq!(to_int(-1.5, false, 32), 0);
++        assert_eq!(to_int(-1.5, true, 32), 0xffff_ffff);
++        assert_eq!(to_int(f64::INFINITY, false, 8), 0xff);
++        assert_eq!(to_int(f64::NEG_INFINITY, true, 16), 0x8000);
++        assert_eq!(to_int(f64::NAN, true, 32), 0);
++        assert_eq!(to_int(1e30, false, 64), u64::MAX);
++    }
++
++    #[test]
++    fn a_fraction_stays_below_one() {
++        let least = [f64::from(-f32::MIN_POSITIVE)];
++        assert_eq!(
++            float(MathFn::Fract, Format::Float, &least),
++            Some(0x3f7f_ffff)
++        );
++        assert_eq!(
++            float(MathFn::Fract, Format::Float, &[-0.25]),
++            Some(0x3f40_0000)
++        );
++    }
++}
+diff --git a/crates/metal2vulkan-air/src/canon/tests.rs b/crates/metal2vulkan-air/src/canon/tests.rs
+--- a/crates/metal2vulkan-air/src/canon/tests.rs
++++ b/crates/metal2vulkan-air/src/canon/tests.rs
+@@ -1804,7 +1804,7 @@
+ }
+ 
+ #[test]
+-fn static_initializer_float_arithmetic_folds_where_every_ieee_evaluation_agrees() {
++fn static_initializer_float_arithmetic_is_ieees() {
+     // MPSHistogram's `kMaxBinIndex = float(kNumBins) - 1`: 2^2 - 1, and the exact cancellation 1 -
+     // 1, which is +0 under round to nearest even.
+     let minus_one = u64::from(f32::to_bits(-1.0));
+@@ -1852,21 +1852,48 @@
+         "store float 0x40200000, %a0, align 4"
+     );
+ 
+-    // Where evaluations can disagree, the initializer stays refused: a zero operand (the sign
+-    // of the result under `nsz`), an infinite operand (`half(65535)` overflows), a subnormal
+-    // result (flushed or not), an overflowing result, and `frem`.
+-    let refused = |ty, op, k, swap, n| {
+-        let err = float_static_init(ty, op, k, swap, n).unwrap_err();
+-        assert!(
+-            matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
+-            "{err:?}"
++    // Where fast math leaves the answer open, IEEE 754's: a zero operand, an infinite one
++    // (`half(65535)` overflows), and a subnormal and an overflowing result.
++    let cases = [
++        (
++            Type::Float,
++            BinOp::FAdd,
++            minus_one,
++            false,
++            0,
++            "float 0xBF800000",
++        ),
++        (Type::Half, BinOp::FDiv, 0x3c00, true, 65535, "half 0x0"),
++        (Type::Half, BinOp::FDiv, 0x3c00, true, 32768, "half 0x200"),
++        (
++            Type::Float,
++            BinOp::FMul,
++            0x7f00_0000,
++            false,
++            4,
++            "float 0x7F800000",
++        ),
++        (
++            Type::Float,
++            BinOp::FDiv,
++            0x3f80_0000,
++            true,
++            0,
++            "float 0x7F800000",
++        ),
++    ];
++    for (ty, op, k, swap, n, want) in cases {
++        assert_eq!(
++            fold(ty, op, k, swap, n),
++            format!("store {want}, %a0, align 4")
+         );
+-    };
+-    refused(Type::Float, BinOp::FAdd, minus_one, false, 0);
+-    refused(Type::Half, BinOp::FDiv, 0x3c00, true, 65535);
+-    refused(Type::Half, BinOp::FDiv, 0x3c00, true, 32768);
+-    refused(Type::Float, BinOp::FMul, 0x7f00_0000, false, 4);
+-    refused(Type::Float, BinOp::FRem, minus_one, false, 4);
++    }
++    // Metal makes no `frem`.
++    let err = float_static_init(Type::Float, BinOp::FRem, minus_one, false, 4).unwrap_err();
++    assert!(
++        matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
++        "{err:?}"
++    );
+ }
+ 
+ /// The value a kernel stores after a static initializer stores the `i64` `first` (if any) at
+@@ -2388,7 +2415,10 @@
+     // A field of any other first-class type reads the same way: the picked struct's own `i64`.
+     for (flag, kept, gone) in [(1, "333", "444"), (0, "444", "333")] {
+         let text = body_text(&picked_field(Some(flag), 1).unwrap());
+-        assert!(!text.contains("getelementptr") && !text.contains("load"), "{text}");
++        assert!(
++            !text.contains("getelementptr") && !text.contains("load"),
++            "{text}"
++        );
+         assert!(text.contains(kept) && !text.contains(gone), "{text}");
+     }
+     // Unsupplied, the select stays undecided, as before.
+diff --git a/crates/metal2vulkan-air/src/intrinsics/math.rs b/crates/metal2vulkan-air/src/intrinsics/math.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/math.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/math.rs
+@@ -196,6 +196,13 @@
+     },
+ }
+ 
++impl MathFn {
++    /// Whether the call passes, last, a flag the function itself carries (`zero_undef`).
++    pub const fn has_zero_flag(self) -> bool {
++        matches!(self, MathFn::Clz { .. } | MathFn::Ctz { .. })
++    }
++}
++
+ /// A decoded math intrinsic.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+ pub struct Math {
+diff --git a/crates/metal2vulkan-air/src/intrinsics/mod.rs b/crates/metal2vulkan-air/src/intrinsics/mod.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/mod.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/mod.rs
+@@ -218,7 +218,8 @@
+     /// Another operand form the same name may be declared with (a texture read's legacy form, a
+     /// 64-bit atomic min or max without its result, the AIR 2.9 form of an atomic or a barrier,
+     /// the AIR 2.7 form of a simdgroup-matrix block load or store, the AIR 2.5 kernel or vertex
+-    /// buffer setter without its attribute stride).
++    /// buffer setter without its attribute stride, a tensor's initialization without an auxiliary
++    /// plane).
+     fn alternative(self) -> Option<AirIntrinsic> {
+         match self {
+             AirIntrinsic::Texture(t) => t.alternative().map(AirIntrinsic::Texture),
+@@ -226,6 +227,7 @@
+             AirIntrinsic::Sync(s) => s.alternative().map(AirIntrinsic::Sync),
+             AirIntrinsic::SimdMatrix(m) => m.alternative().map(AirIntrinsic::SimdMatrix),
+             AirIntrinsic::IndirectCommand(c) => c.alternative().map(AirIntrinsic::IndirectCommand),
++            AirIntrinsic::Tensor(t) => t.alternative().map(AirIntrinsic::Tensor),
+             _ => None,
+         }
+     }
+diff --git a/crates/metal2vulkan-air/src/intrinsics/objects.rs b/crates/metal2vulkan-air/src/intrinsics/objects.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/objects.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/objects.rs
+@@ -207,10 +207,14 @@
+     /// `air.get_extent_private_tensor.i32`: `i32 (ptr, i16, i16)`.
+     Extent,
+     /// `air.init_strided_private_tensor.i32.{global,local}`: `void (ptr, i16, ptr data, ptr,
+-    /// ptr, i8)`, `data` in device or threadgroup memory.
++    /// ptr, i8)`, `data` in device or threadgroup memory; followed by `ptr data, i32, i8` when
++    /// `aux`.
+     InitStrided {
+         /// The data pointer's address space: device (`global`) or threadgroup (`local`).
+         data: AddrSpace,
++        /// The macOS 27 declaration, which adds the tensor's auxiliary plane: its data (null for
++        /// a tensor without one), and two values that describe it.
++        aux: bool,
+     },
+     /// `air.slice_private_tensor_private_tensor.s.i32`: `void (ptr, ptr, i16, ptr, ptr)`.
+     Slice,
+@@ -223,26 +227,44 @@
+             "get_extent_private_tensor.i32" => Tensor::Extent,
+             "init_strided_private_tensor.i32.global" => Tensor::InitStrided {
+                 data: AddrSpace::Device,
++                aux: true,
+             },
+             "init_strided_private_tensor.i32.local" => Tensor::InitStrided {
+                 data: AddrSpace::Threadgroup,
++                aux: true,
+             },
+             "slice_private_tensor_private_tensor.s.i32" => Tensor::Slice,
+             _ => return None,
+         })
++    }
++
++    /// The other declaration the same name may have: an initialization's before macOS 27, without
++    /// the auxiliary plane.
++    pub(super) fn alternative(self) -> Option<Tensor> {
++        match self {
++            Tensor::InitStrided { data, aux: true } => {
++                Some(Tensor::InitStrided { data, aux: false })
++            }
++            _ => None,
++        }
+     }
+ 
+     /// The typed signature.
+     pub fn signature(&self) -> Signature {
+         let p = Operand::Ptr(AddrSpace::Thread);
+         let i16s = num(Elem::I16, 1);
++        let i8s = num(Elem::I8, 1);
+         match *self {
+             Tensor::DescriptorSize => Signature::new(i16s, &[i16s, i16s]),
+             Tensor::Extent => Signature::new(num(Elem::I32, 1), &[p, i16s, i16s]),
+-            Tensor::InitStrided { data } => Signature::new(
+-                Operand::Void,
+-                &[p, i16s, Operand::Ptr(data), p, p, num(Elem::I8, 1)],
+-            ),
++            Tensor::InitStrided { data, aux: false } => {
++                Signature::new(Operand::Void, &[p, i16s, Operand::Ptr(data), p, p, i8s])
++            }
++            Tensor::InitStrided { data, aux: true } => {
++                let data = Operand::Ptr(data);
++                let i32s = num(Elem::I32, 1);
++                Signature::new(Operand::Void, &[p, i16s, data, p, p, i8s, data, i32s, i8s])
++            }
+             Tensor::Slice => Signature::new(Operand::Void, &[p, p, i16s, p, p]),
+         }
+     }
+diff --git a/crates/metal2vulkan-air/src/tensor_ops.rs b/crates/metal2vulkan-air/src/tensor_ops.rs
+--- a/crates/metal2vulkan-air/src/tensor_ops.rs
++++ b/crates/metal2vulkan-air/src/tensor_ops.rs
+@@ -9,8 +9,7 @@
+ //! declaration's section, the symbol's grammar, and the argument positions the header gives each
+ //! form. Nothing here keys on a kernel's or a library's own names.
+ //!
+-//! The forms (the header's macOS 26.2 spelling, which every corpus use and every owned fixture
+-//! has):
++//! The forms (the header's macOS 26.2 spelling):
+ //!
+ //! - **Cooperative-tensor helpers**, each taking the operand index
+ //!   (`__matmul2d_cooperative_operand_index`: left 0, right 1, destination 2) and the descriptor
+@@ -29,6 +28,10 @@
+ //!   tensor operand's scale type, scale block sizes, and static extents. The last argument of a
+ //!   simdgroup-scope `run` is the scope's thread count.
+ //!
++//! Deployment target 27.3 spells every one of them `_v3` ([`MatMul2dFn::of_v3`]): the helpers' 26.2
++//! arguments, or a `_v2` run's, then a pointer to a `__matmul2d_ext`, which states the cooperative
++//! tensors' layouts and which operands lie in constant memory ([`EXT_PLAIN`]).
++//!
+ //! The cooperative tensors' layout across threads is the implementation's (the header: "the
+ //! layout of data among lanes is implementation defined"): a guest reaches an element only
+ //! through these helpers, so a translation chooses its own.
+@@ -45,6 +48,14 @@
+ /// `get_element_pointer` of it to `run` and to the copy helpers as the storage itself.
+ pub const RESERVED_INDEX: u16 = u16::MAX;
+ 
++/// `__tensor_ops_datatype_invalid`: the scale type a `_v2` run passes for a tensor without one.
++pub const NO_SCALE: u64 = 0;
++
++/// The fields of the `__matmul2d_ext` a `_v3` call that asks for nothing more than its `_v2` form
++/// passes, a byte each from offset 0: the version, the three operands' layouts (`automatic`), and
++/// the flags.
++pub const EXT_PLAIN: [u8; 5] = [3, 0, 0, 0, 0];
++
+ /// `__matmul2d_cooperative_operand_index`: which operand of the product a cooperative tensor
+ /// holds.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+@@ -347,6 +358,18 @@
+         Some(std::str::from_utf8(rest).map_or(MatMul2dFn::Unmodeled, MatMul2dFn::parse))
+     }
+ 
++    /// The function a `_v3` declaration (deployment target 27.3) takes the arguments of, before
++    /// its trailing `__matmul2d_ext`: the 26.2 helper, or the `_v2` run. `None` for another
++    /// declaration.
++    pub fn of_v3(symbol: &[u8], section: Option<&[u8]>) -> Option<MatMul2dFn> {
++        let f = MatMul2dFn::of_declaration(symbol.strip_suffix(b"_v3")?, section)?;
++        Some(match f {
++            MatMul2dFn::Run(form) if form.v2 => MatMul2dFn::Unmodeled,
++            MatMul2dFn::Run(form) => MatMul2dFn::Run(RunForm { v2: true, ..form }),
++            f => f,
++        })
++    }
++
+     /// The function the symbol's name after [`PREFIX`] spells.
+     pub fn parse(rest: &str) -> MatMul2dFn {
+         match rest {
 diff --git a/crates/metal2vulkan/src/lower/access/blob.rs b/crates/metal2vulkan/src/lower/access/blob.rs
 --- a/crates/metal2vulkan/src/lower/access/blob.rs
 +++ b/crates/metal2vulkan/src/lower/access/blob.rs
@@ -864,7 +3012,7 @@ diff --git a/crates/metal2vulkan/src/memory/plan.rs b/crates/metal2vulkan/src/me
 diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
 --- a/crates/metal2vulkan/src/memory/provenance.rs
 +++ b/crates/metal2vulkan/src/memory/provenance.rs
-@@ -676,11 +676,171 @@
+@@ -676,11 +676,173 @@
  
  fn not_lowered() -> Error {
      Unsupported::not_implemented(Feature::Lowering(LowerFamily::Access)).into()
@@ -880,8 +3028,8 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
 +    /// Anything the constant blob holds no address of: a function, a sampler, another space's
 +    /// object, an address made from an integer.
 +    Other,
- }
- 
++}
++
 +/// What pointer constant `c` names, through its casts and constant `getelementptr`s.
 +pub(super) fn named(
 +    e: &Entry,
@@ -1005,6 +3153,14 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
 +    Ok(out)
 +}
 +
++/// The greatest common divisor, `0` having every one.
++pub(super) fn gcd(mut a: u64, mut b: u64) -> u64 {
++    while b != 0 {
++        (a, b) = (b, a % b);
++    }
++    a
++}
++
 +/// Whether a pointer of offsets `f` may have an offset in `lo..=hi`.
 +fn may_point(f: PtrFact, lo: i128, hi: i128) -> bool {
 +    if let OffsetRange::Span { lo: a, hi: b } = f.range {
@@ -1018,18 +3174,12 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
 +        Shape::Top => true,
 +        // Every offset is the base plus a multiple of the strides' common divisor.
 +        Shape::Strided { base, strides } => {
-+            let step = strides.iter().fold(0u64, |a, b| {
-+                let (mut a, mut b) = (a, b);
-+                while b != 0 {
-+                    (a, b) = (b, a % b);
-+                }
-+                a
-+            });
++            let step = strides.iter().fold(0u64, gcd);
 +            step == 0 || (hi - i128::from(base)).rem_euclid(i128::from(step)) <= hi - lo
 +        }
 +    }
-+}
-+
+ }
+ 
  /// Constant integer index `v` of `e`'s module, sign-extended from its width; `None` when not
  /// constant.
 -fn const_index(e: &Entry, v: Value) -> Option<i64> {
@@ -1037,7 +3187,7 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
      let Value::Const(c) = v else { return None };
      let k = e.module.consts().get(c)?;
      match (&k.value, e.module.types().get(k.ty)?) {
-@@ -824,6 +984,8 @@
+@@ -824,6 +986,8 @@
      changes: Vec<u8>,
      sets: RootSets,
      const_facts: BTreeMap<ConstId, PtrFact>,
@@ -1046,7 +3196,7 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
      /// The pointer sources of every pointer-typed `extractvalue`, sorted by instruction.
      extracts: Vec<(InstId, Extract)>,
      /// Store-to-load forwarding through pointer cells.
-@@ -1359,6 +1521,9 @@
+@@ -1359,6 +1523,9 @@
                      return Ok(x);
                  }
              }
@@ -1056,7 +3206,7 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
          }
          // An integer round trip of a handle-array element is that element's handle, as a
          // pointer load of it is.
-@@ -1559,6 +1724,70 @@
+@@ -1559,6 +1726,77 @@
          let s = self.sets.intern(roots, m)?;
          m.release(scratch);
          Ok(PtrFact::at(s, 0))
@@ -1114,6 +3264,8 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
 +            }
 +        }
 +        let mut out = PtrFact::BOTTOM;
++        // The least offset, and the distance every other is a multiple of from it.
++        let (mut least, mut step) = (None, 0u64);
 +        for (space, what) in found {
 +            let (root, at) = match what {
 +                Pointee::Null => (Root::Null, 0),
@@ -1122,12 +3274,17 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
 +            };
 +            let s = self.sets.single(root, m)?;
 +            out = self.join(out, PtrFact::at(s, at), m)?;
++            step = gcd(step, at.abs_diff(least.unwrap_or(at)));
++            least = Some(least.map_or(at, |l: i64| l.min(at)));
++        }
++        if let (Some(base), Some(strides)) = (least, Strides::one(step)) {
++            out.shape = Shape::Strided { base, strides };
 +        }
 +        Ok((out != PtrFact::BOTTOM).then_some(out))
      }
  
      fn join(&mut self, a: PtrFact, b: PtrFact, m: &mut Meter) -> Result<PtrFact, Error> {
-@@ -1966,6 +2195,7 @@
+@@ -1966,6 +2204,7 @@
          changes,
          sets: RootSets::new(),
          const_facts: BTreeMap::new(),
@@ -1135,7 +3292,7 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
          extracts: Vec::new(),
          cells: Cells::default(),
          abi: AbiIndex::of(e, m)?,
-@@ -2655,6 +2885,36 @@
+@@ -2655,6 +2894,36 @@
                      let element = plain.and_then(|a| self.cx.space_of(a)) == Some(t.space);
                      if touch != Touch::Read || !element {
                          return Err(not_lowered());
@@ -1172,7 +3329,22 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
                      }
                  }
              }
-@@ -3109,6 +3369,13 @@
+@@ -2740,10 +3009,10 @@
+                 _ => None,
+             })
+             .collect();
+-        for slot in Slot::access(f) {
+-            m.tick(1)?;
+-            grow(&mut self.slots, cells.len(), m)?;
+-            for &a in &cells {
++        for &a in &cells {
++            for slot in Slot::access(f, self.cx.alloca_bytes(a)) {
++                m.tick(1)?;
++                grow(&mut self.slots, 1, m)?;
+                 self.slots.push((a, slot, v, id));
+             }
+         }
+@@ -3109,6 +3378,13 @@
          if let Some(h) = exact_member(e, &self.cx.abi, roots, fact).and_then(|mem| mem.handle()) {
              self.seed(Value::Inst(id), Class::Handle(HandleClass::of_abi(h)), m)?;
          }
@@ -1186,11 +3358,160 @@ diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/
          Ok(())
      }
  
+diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
+--- a/crates/metal2vulkan/src/memory/provenance/cells.rs
++++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
+@@ -8,8 +8,8 @@
+ //! (`lower::access::cell`).
+ //!
+ //! **Slots.** A pointer access into a cell lands at its exact byte offset ([`Slot::At`]) or, when
+-//! a strided offset is bounded, at each possible pointer-width position in that range. An access
+-//! with no such bound can be anywhere ([`Slot::Any`]). A load at `o` reads the pointers stored at
++//! its offset is a multiple of a stride, at each such place of its range inside the alloca: an
++//! element's field, whichever the element. An access with no such place can be anywhere ([`Slot::Any`]). A load at `o` reads the pointers stored at
+ //! `o` and at `Any`; a load at `Any` reads every slot of the cell.
+ //!
+ //! **Closure.** The analysis first assumes every alloca forwards, runs the fixpoint, and then
+@@ -22,8 +22,8 @@
+ //! pointer into other memory. It is open too when its slots are not disciplined: two pointer
+ //! slots overlap, one slot is accessed as two pointer types, a pointer access at an unknown
+ //! offset meets any data access, a data access (a load or store of a non-pointer, a memory
+-//! intrinsic's bytes) overlaps a pointer slot, or a data access's bytes are not
+-//! translation-time constants. And every alloca is open when some access goes through a
++//! intrinsic's bytes) overlaps a pointer slot, or a data access's bytes are neither
++//! translation-time constants nor strided places as a slot's are. And every alloca is open when some access goes through a
+ //! thread-space pointer that may be `Dynamic` (it may alias any alloca). A verification that opens allocas reruns the fixpoint
+ //! with them open; a second one opens every alloca, so the analysis runs at most three rounds.
+ //!
+@@ -93,22 +93,39 @@
+         range.exact().map_or(Slot::Any, Slot::At)
+     }
+ 
+-    /// A bounded strided access meets only this range of slots. Every possible offset must have
+-    /// the same residue modulo the pointer size, and enumerating the range must stay bounded.
+-    pub(super) fn access(fact: PtrFact) -> impl Iterator<Item = Slot> {
+-        let bounded = match (fact.range, fact.shape) {
+-            (OffsetRange::Span { lo, hi }, Shape::Strided { base, strides })
+-                if hi.abs_diff(lo) / (POINTER_BYTES as u64) < MAX_BOUNDED_SLOTS
+-                    && base.rem_euclid(POINTER_BYTES) == lo.rem_euclid(POINTER_BYTES)
+-                    && strides.iter().all(|s| s % POINTER_BYTES as u64 == 0) =>
+-            {
+-                Some((lo..=hi).step_by(POINTER_BYTES as usize).map(Slot::At))
+-            }
+-            _ => None,
+-        };
+-        let fallback = bounded.is_none().then(|| Slot::of(fact.range));
+-        bounded.into_iter().flatten().chain(fallback)
++    /// The slots a pointer access with fact `fact` meets in an alloca of `size` bytes.
++    pub(super) fn access(fact: PtrFact, size: Option<i64>) -> impl Iterator<Item = Slot> {
++        let places = places(fact, size, POINTER_BYTES)
++            .filter(|(_, step)| *step as i64 % POINTER_BYTES == 0)
++            .map(|(range, step)| range.step_by(step).map(Slot::At));
++        let fallback = places.is_none().then(|| Slot::of(fact.range));
++        places.into_iter().flatten().chain(fallback)
+     }
++}
++
++/// The places an access of `bytes` bytes at a strided offset may have in an alloca of `size` bytes,
++/// and their distance: those of its range that lie wholly inside the alloca, outside which Metal
++/// defines no access. `None` when the offset is not strided, two places would overlap, or there are
++/// too many to list.
++fn places(
++    fact: PtrFact,
++    size: Option<i64>,
++    bytes: i64,
++) -> Option<(std::ops::RangeInclusive<i64>, usize)> {
++    let Shape::Strided { base, strides } = fact.shape else {
++        return None;
++    };
++    let step = strides.iter().fold(0, |g, s| super::gcd(g, s));
++    let step = i64::try_from(step).ok().filter(|&s| s >= bytes)?;
++    let last = size?.checked_sub(bytes)?;
++    let (lo, hi) = match fact.range {
++        OffsetRange::Span { lo, hi } => (lo.max(0), hi.min(last)),
++        OffsetRange::Top => (0, last),
++        OffsetRange::Empty => return None,
++    };
++    let first = lo.checked_add(base.checked_sub(lo)?.rem_euclid(step))?;
++    let few = hi.checked_sub(first)? / step < MAX_BOUNDED_SLOTS;
++    (first <= hi && few).then_some((first..=hi, usize::try_from(step).ok()?))
+ }
+ 
+ /// The endpoints of a copy between forwarding cells ([`Cx::copy_endpoints`]).
+@@ -372,6 +389,16 @@
+ }
+ 
+ impl Cx<'_> {
++    /// The size of alloca `a`, when it is a translation-time constant.
++    pub(super) fn alloca_bytes(&self, a: InstId) -> Option<i64> {
++        let body = self.e.module.func(self.e.func)?.body.as_ref()?;
++        let InstKind::Alloca { ty, count, .. } = body.insts.get(a)?.kind else {
++            return None;
++        };
++        let elem = i64::try_from(self.layouts.alloc_size(ty)?).ok()?;
++        self.const_index(count)?.checked_mul(elem)
++    }
++
+     /// The fact of the pointer that load `id` (pointer index `me`) reads through a pointer with
+     /// fact `f`, when `f` addresses only forwarding cells: the join of the pointers stored at the
+     /// slots it reads. `None` for any other load.
+@@ -398,7 +425,7 @@
+             if self.cells.readers.insert((a, me)) {
+                 self.cells.charge(READER_BYTES, m)?;
+             }
+-            for slot in Slot::access(f) {
++            for slot in Slot::access(f, self.alloca_bytes(a)) {
+                 m.tick(1)?;
+                 zeroed = zeroed || self.cells.zeroed(a, slot, m)?;
+                 let (first, last, wild) = match slot {
+@@ -462,7 +489,7 @@
+                 })
+                 .collect();
+             for a in cells {
+-                for slot in Slot::access(pf) {
++                for slot in Slot::access(pf, self.alloca_bytes(a)) {
+                     m.tick(1)?;
+                     let old = self.cells.contents.get(&(a, slot)).copied();
+                     let new = self.join(old.unwrap_or(PtrFact::BOTTOM), vf, m)?;
+@@ -1603,7 +1630,7 @@
+ const POINTER_BYTES: i64 = 8;
+ 
+ /// Above this many possible slots, use the existing whole-cell analysis.
+-const MAX_BOUNDED_SLOTS: u64 = 32;
++const MAX_BOUNDED_SLOTS: i64 = 32;
+ 
+ // Planning admits a generic pointer only when its roots identify private memory. Track
+ // generic accesses here so they retain the same forwarding and escape checks.
+@@ -1645,7 +1672,7 @@
+                 u.open = true;
+                 continue;
+             }
+-            for slot in Slot::access(f) {
++            for slot in Slot::access(f, cx.alloca_bytes(a)) {
+                 m.tick(1)?;
+                 match slot {
+                     Slot::At(o) => {
+@@ -1665,6 +1692,15 @@
+             }
+         } else if cx.e.module.types().holds_pointer(ty) {
+             u.open = true;
++        } else if let Some((at, step, n)) = size
++            .and_then(|n| i64::try_from(n).ok())
++            .filter(|&n| n > 0)
++            .and_then(|n| places(f, cx.alloca_bytes(a), n).map(|(at, step)| (at, step, n)))
++        {
++            for lo in at.step_by(step) {
++                m.tick(1)?;
++                note_range(u, (lo, lo + n), m)?;
++            }
+         } else {
+             let reach = size.map(super::Reach::at);
+             match Extent::of(f.range, reach) {
 diff --git a/crates/metal2vulkan/src/memory/tables.rs b/crates/metal2vulkan/src/memory/tables.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/metal2vulkan/src/memory/tables.rs
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,588 @@
 +//! What the memory analysis reads in another form: tables of resources that a pointer mixes with
 +//! others, and rows copied out of constant tables that hold pointers.
 +//!
@@ -1273,10 +3594,12 @@ new file mode 100644
 +            copies.push((k.param, copy));
 +        }
 +        for (k, &(param, copy)) in kept.iter().zip(&copies) {
++            let ty = parts.types.intern(Type::Ptr { space: k.space }, m)?;
 +            for i in 0..u64::from(k.count) {
 +                let part = Part {
 +                    at: i * 8,
-+                    what: Moved::Pointer(k.space),
++                    ty,
++                    align: Align::from_bytes(8),
 +                };
 +                v.copy(
 +                    parts,
@@ -1334,20 +3657,12 @@ new file mode 100644
 +        .ok_or_else(|| invariant("instruction ids"))
 +}
 +
-+/// What one part of a copy moves.
-+#[derive(Clone, Copy, PartialEq, Eq)]
-+enum Moved {
-+    /// A pointer into this space.
-+    Pointer(AddrSpace),
-+    Word,
-+    Byte,
-+}
-+
-+/// One part of a copy: where it is from the start of both ends, and what it is.
++/// One part of a copy: where it is from the start of both ends, and the type it is moved as.
 +#[derive(Clone, Copy, PartialEq, Eq)]
 +struct Part {
 +    at: u64,
-+    what: Moved,
++    ty: TypeId,
++    align: Option<Align>,
 +}
 +
 +/// A copy of a row into thread memory.
@@ -1400,50 +3715,88 @@ new file mode 100644
 +            continue;
 +        };
 +        let size = layouts.alloc_size(global.value_ty).unwrap_or(0);
-+        let held = provenance::held_pointers(e, &layouts, g, m)?;
-+        let mut places: Option<Vec<(u64, AddrSpace)>> = None;
++        let mut row: Option<Vec<Part>> = None;
 +        let mut same = true;
 +        let mut at = base;
 +        while same && at.checked_add(len).is_some_and(|end| end <= size) {
-+            let mut here = Vec::new();
-+            for &(o, space, _) in &held {
-+                m.tick(1)?;
-+                if o + 8 > at && o < at + len {
-+                    same &= o >= at && o + 8 <= at + len && (o - at) % 8 == 0;
-+                    here.push((o.wrapping_sub(at), space));
-+                }
-+            }
-+            same &= places.as_ref().is_none_or(|p| *p == here);
-+            places = Some(here);
++            let here = fields(e, &layouts, global.value_ty, (at, at + len), m)?;
++            same &= here.is_some() && (row.is_none() || row == here);
++            row = here;
 +            if step == 0 {
 +                break;
 +            }
 +            at = at.saturating_add(step);
 +        }
-+        let Some(places) = places.filter(|p| same && !p.is_empty()) else {
++        let Some(parts) = row.filter(|_| same) else {
 +            continue;
 +        };
-+        let mut parts = Vec::new();
-+        let mut at = 0;
-+        let mut next = places.iter().peekable();
-+        while at < len {
-+            m.tick(1)?;
-+            let end = next.peek().map_or(len, |(o, _)| *o);
-+            let (what, size) = if at == end {
-+                let (_, space) = next.next().ok_or_else(|| invariant("a held pointer"))?;
-+                (Moved::Pointer(*space), 8)
-+            } else if at % 4 == 0 && at + 4 <= end {
-+                (Moved::Word, 4)
-+            } else {
-+                (Moved::Byte, 1)
-+            };
-+            parts.push(Part { at, what });
-+            at += size;
++        if parts.iter().any(|p| types.holds_pointer(p.ty)) {
++            m.charge(parts.len().saturating_mul(std::mem::size_of::<Part>()))?;
++            rows.insert(id, Row { dst, src, parts });
 +        }
-+        m.charge(parts.len().saturating_mul(std::mem::size_of::<Part>()))?;
-+        rows.insert(id, Row { dst, src, parts });
 +    }
 +    Ok(rows)
++}
++
++/// The scalars, vectors and pointers of a value of type `ty` in its bytes `from..to`, each from
++/// `from`, without the padding between them. `None` when one crosses an end.
++fn fields(
++    e: &Entry,
++    layouts: &TypeLayouts,
++    ty: TypeId,
++    (from, to): (u64, u64),
++    m: &mut Meter,
++) -> Result<Option<Vec<Part>>, Error> {
++    let types = e.module.types();
++    let mut out = Vec::new();
++    let mut stack = vec![(ty, 0u64)];
++    while let Some((ty, at)) = stack.pop() {
++        m.tick(1)?;
++        match types.get(ty) {
++            Some(Type::Struct { fields, .. }) => {
++                let Some(offs) = layouts.field_offsets(ty) else {
++                    return Ok(None);
++                };
++                for (&f, &off) in fields.iter().zip(offs) {
++                    m.tick(1)?;
++                    let end = layouts.alloc_size(f).map(|s| at + off + s);
++                    if at + off < to && end.is_none_or(|end| end > from) {
++                        stack.push((f, at + off));
++                    }
++                }
++            }
++            Some(Type::Array { elem, len }) => {
++                let Some(stride) = layouts.alloc_size(*elem).filter(|&s| s != 0) else {
++                    return Ok(None);
++                };
++                let first = from.saturating_sub(at) / stride;
++                let end = to.saturating_sub(at).div_ceil(stride).min(*len);
++                for i in first..end {
++                    m.tick(1)?;
++                    stack.push((*elem, at + i * stride));
++                }
++            }
++            _ => {
++                let Some(size) = layouts.store_size(ty) else {
++                    return Ok(None);
++                };
++                if at + size <= from || at >= to {
++                    continue;
++                }
++                if at < from || at + size > to {
++                    return Ok(None);
++                }
++                let align = layouts.abi_align(ty).filter(|&a| at % a == 0).unwrap_or(1);
++                out.push(Part {
++                    at: at - from,
++                    ty,
++                    align: Align::from_bytes(align),
++                });
++            }
++        }
++    }
++    out.sort_unstable_by_key(|p| p.at);
++    Ok(Some(out))
 +}
 +
 +/// The constant `v` points into, the least offset it may have, and the distance between any two
@@ -1513,17 +3866,10 @@ new file mode 100644
 +        };
 +        off = sum;
 +        for (_, stride) in terms {
-+            step = gcd(step, stride);
++            step = provenance::gcd(step, stride);
 +        }
 +        v = base;
 +    }
-+}
-+
-+fn gcd(mut a: u64, mut b: u64) -> u64 {
-+    while b != 0 {
-+        (a, b) = (b, a % b);
-+    }
-+    a
 +}
 +
 +/// The tables of `e` a pointer that may lead elsewhere may lead to.
@@ -1608,7 +3954,7 @@ new file mode 100644
 +struct Vocab {
 +    void: TypeId,
 +    byte: TypeId,
-+    word: TypeId,
++    int: TypeId,
 +    thread: TypeId,
 +    constant: TypeId,
 +}
@@ -1619,7 +3965,7 @@ new file mode 100644
 +        Ok(Vocab {
 +            void: ty(Type::Void)?,
 +            byte: ty(Type::Int(8))?,
-+            word: ty(Type::Int(32))?,
++            int: ty(Type::Int(32))?,
 +            thread: ty(Type::Ptr {
 +                space: AddrSpace::Thread,
 +            })?,
@@ -1634,7 +3980,7 @@ new file mode 100644
 +        let value = Const::Int(i);
 +        Ok(parts.consts.intern(
 +            Constant {
-+                ty: self.word,
++                ty: self.int,
 +                value,
 +            },
 +            m,
@@ -1661,12 +4007,7 @@ new file mode 100644
 +        part: Part,
 +        m: &mut Meter,
 +    ) -> Result<(), Error> {
-+        let (ty, align) = match part.what {
-+            Moved::Pointer(space) => (parts.types.intern(Type::Ptr { space }, m)?, 8),
-+            Moved::Word => (self.word, 4),
-+            Moved::Byte => (self.byte, 1),
-+        };
-+        let align = Align::from_bytes(align);
++        let Part { ty, align, .. } = part;
 +        let at = Value::Const(self.index(parts, part.at, m)?);
 +        let mut place = |base: Value, ptr: TypeId, m: &mut Meter| {
 +            let kind = InstKind::Gep {
@@ -1803,3 +4144,24 @@ diff --git a/crates/metal2vulkan/src/tests/constant_blob_footprint.rs b/crates/m
          }
      };
      let word0 = match escaping {
+diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
+--- a/docs/REFUSALS.md
++++ b/docs/REFUSALS.md
+@@ -83,7 +83,7 @@
+ | `PointerToInteger` | Storing a pointer or converting it to an integer | - | `-` | via a helper: 1: `crates/metal2vulkan/src/lower/access/dynamic.rs (require_addresses)` | `rare`: pointer to integer casts |
+ | `PointerCompare` | Comparing pointers with different roots | - | `-` | via a helper: 1: `crates/metal2vulkan/src/lower/access/copy.rs (addressed)` | `rare`: comparing pointers of different roots |
+ | `HandleAsPointer` | A resource handle used as a byte pointer, or conflicting handle provenance | every device (no Vulkan mechanism); every device (not implemented) | `ours` | 6: `crates/metal2vulkan/src/lower/access/handle.rs (domain_kind)`, `crates/metal2vulkan/src/lower/access/handle.rs (element, 2 sites)` (+3) | `rare`: resource handles used as byte pointers |
+-| `ConstantGlobalEscaping` | A constant global whose address escapes | every device (not implemented) | `ours` | 2: `crates/metal2vulkan/src/memory/plan.rs (blob_nodes)`, `crates/metal2vulkan/src/memory/plan.rs (serialize)` | `rare`: a constant global whose address escapes |
++| `ConstantGlobalEscaping` | A constant global whose address escapes | every device (not implemented) | `ours` | 3: `crates/metal2vulkan/src/memory/plan.rs (blob_nodes)`, `crates/metal2vulkan/src/memory/plan.rs (serialize)` (+1) | `rare`: a constant global whose address escapes |
+ | `ThreadgroupMemorySize` | Threadgroup memory above the device limit | devices short of a device limit the site names; devices without VkLimit::MaxComputeSharedMemorySize; every device (no Vulkan mechanism) | `device` | 3: `crates/metal2vulkan/src/bind/plan/compute.rs (plan)`, `crates/metal2vulkan/src/memory/arena.rs (check)` (+1) | `rare`: threadgroup memory past a smaller device's limit |
+ | `CoherentMemory` | `coherent(device)` accesses (Vulkan memory model) | devices short of a Vulkan feature the site names | `device` | 1: `crates/metal2vulkan/src/lower/sync/memory_model.rs (check)` | `rare`: coherent(device) accesses |
+ | `Int64Atomics` | 64-bit atomics | devices short of a Vulkan feature the site names; devices without buffer device addresses (`addressed_needs`) | `device` | 2: `crates/metal2vulkan/src/lower/access/atomic.rs (select, 2 sites)` | `rare`: 64-bit atomics |
+@@ -585,7 +585,7 @@
+ - `feature::PointerToInteger`: `crates/metal2vulkan/src/lower/access/dynamic.rs (require_addresses)`
+ - `feature::PointerCompare`: `crates/metal2vulkan/src/lower/access/copy.rs (addressed)`
+ - `feature::HandleAsPointer`: `crates/metal2vulkan/src/lower/access/handle.rs (domain_kind)`; `crates/metal2vulkan/src/lower/access/handle.rs (element, 2 sites)`; `crates/metal2vulkan/src/memory/plan.rs (reprs)`; `crates/metal2vulkan/src/memory/provenance.rs (classify)`; `crates/metal2vulkan/src/memory/provenance.rs (seed)`
+-- `feature::ConstantGlobalEscaping`: `crates/metal2vulkan/src/memory/plan.rs (blob_nodes)`; `crates/metal2vulkan/src/memory/plan.rs (serialize)`
++- `feature::ConstantGlobalEscaping`: `crates/metal2vulkan/src/memory/plan.rs (blob_nodes)`; `crates/metal2vulkan/src/memory/plan.rs (serialize)`; `crates/metal2vulkan/src/memory/provenance.rs (access)`
+ - `feature::ThreadgroupMemorySize`: `crates/metal2vulkan/src/bind/plan/compute.rs (plan)`; `crates/metal2vulkan/src/memory/arena.rs (check)`; `crates/metal2vulkan/src/memory/plan.rs (too_large)`
+ - `feature::CoherentMemory`: `crates/metal2vulkan/src/lower/sync/memory_model.rs (check)`
+ - `feature::Int64Atomics`: `crates/metal2vulkan/src/lower/access/atomic.rs (select, 2 sites)`
