@@ -33,7 +33,7 @@ static const unsigned kPianoStreamFormats[kPianoOutputFormatCount] = {
 // the hardware writes) and two resized formats; there is no CPU ISP and no native BGRA format. Decided once, before the devices
 // are published; a kext that answers the other mode at stream start makes the provider exit, so it restarts with the right formats.
 static BOOL gPix;
-// Both sensors share one pipeline. A delayed wake must yield to a newer CMIO selection.
+// Both sensors share one pipeline. A reopen after sleep must yield to a newer CMIO selection.
 // Guarded by the PianoStreamSource class lock across open and publication.
 static uint64_t gCameraSelection;
 static const unsigned kPianoPixFormats[] = {kPianoOutput1080p, kPianoOutput720p, kPianoOutputVga};
@@ -59,7 +59,6 @@ static void (*gModeChanged)(void) = restartProvider;
   NSObject *_lifecycleLock;
   uint64_t _generation; // Written under the lifecycle lock, stable until the reader drains.
   uint64_t _selection;
-  unsigned _reconnects;
   int32_t _nativeWidth, _nativeHeight;
   uint32_t _sensor;
   BOOL _pix, _modeLogged;                       // hardware NV12 source (gPix at init)
@@ -421,7 +420,6 @@ static void attachColorMatrix(CVPixelBufferRef pb, BOOL bt601)
         discontinuity:gap ? CMIOExtensionStreamDiscontinuityFlagSampleDropped : CMIOExtensionStreamDiscontinuityFlagNone
              hostTime:(uint64_t)ns.value];
   CFRelease(sample);
-  _reconnects = 0;
   if (++_frame == 1)
     os_log(gLog, "camera first sample sensor=%u index=%lu seq=%llu pts_ns=%lld pool=%u", _sensor,
            (unsigned long)_activeFormat, sequence, ns.value, (unsigned)kPianoDeliveryBuffers);
@@ -666,7 +664,8 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       if (result == kIOReturnTimeout && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) continue;
       if (result) {
         failure = result;
-        if (atomic_load(&_running)) os_log_error(gLog, "camera RAW wait failed sensor=%u result=%#x", _sensor, result);
+        if (result == kIOReturnOffline) os_log(gLog, "camera suspended sensor=%u", _sensor);
+        else if (atomic_load(&_running)) os_log_error(gLog, "camera RAW wait failed sensor=%u result=%#x", _sensor, result);
         break;
       }
       deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
@@ -699,18 +698,12 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
       @synchronized (self->_lifecycleLock) {
         if (self->_generation != generation) return;
-        const BOOL clean = [self stopCurrentStreamAndReturnError:NULL];
-        // Piano reports a sleep interruption as Aborted. NotOpen also means
-        // another app took over on Piano, so it must not start a reconnect.
-        // Donor bounds: 350 ms after teardown, at most three without delivery.
-        if (!clean || failure != kIOReturnAborted || self->_reconnects >= 3) return;
-        ++self->_reconnects;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-          @synchronized (self->_lifecycleLock) {
-            if (self->_generation == generation) [self beginCurrentStream:NULL];
-          }
-        });
+        // Wait distinguishes sleep from camera handover. Only a clean sleep
+        // stop preserves this subscription. Start waits for wake in the driver.
+        if (![self stopCurrentStreamAndReturnError:NULL] || failure != kIOReturnOffline) return;
+        @synchronized (PianoStreamSource.class) {
+          if (self->_selection == gCameraSelection) [self beginCurrentStream:NULL];
+        }
       }
     });
   }
@@ -788,12 +781,11 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
     if (atomic_load(&_running)) return YES;
     [self stopCurrentStreamAndReturnError:NULL];
     ++_generation;
-    _reconnects = 0;
     return [self beginCurrentStream:outError];
   }
 }
 
-// Under the lifecycle lock. Stop and a later Start retire any pending wake.
+// Under the lifecycle lock.
 - (BOOL)beginCurrentStream:(NSError **)outError
 {
   _lastReadSequence = _ispTotal = _ispMax = _converted = 0;
@@ -806,7 +798,6 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
     self->_stalled = self->_configurationChanged = NO;
   });
   @synchronized (PianoStreamSource.class) {
-    if (_reconnects && _selection != gCameraSelection) return NO;
     if (![self openLiveAndReturnError:outError]) return NO;
     if (_sensor) _selection = ++gCameraSelection;
   }
