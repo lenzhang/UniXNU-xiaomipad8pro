@@ -17,3 +17,7 @@ debug boot argument. Keep Piano's existing time, login and guard policies.
 Read the Piano kernel's previous halt and console evidence separately from
 current IPS files. Treat explicit non-crash types consistently across JSON
 layouts and isolate a malformed report from the other users' reports.
+
+The paired kernel topic and tests are attributed in NOTICE-full-reporter-1227.md.
+The upstream patch sidecar and licence travel with that topic. The existing
+Piano CVP storage and PMIC halt trail remain the only persistent writers.
