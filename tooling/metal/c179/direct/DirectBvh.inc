@@ -163,6 +163,14 @@ static bvh::GpuBvhBuffer directScratch(bvh::GpuBvhBuffer view, size_t bytes)
     return view;
 }
 
+static direct::Buffer directChildHeap(const std::vector<DirectSceneRef>& children)
+{
+    if (children.empty())
+        return {};
+    auto& storage = children.front()->placement->pool->storage;
+    return storage.new_buffer(0, storage.size());
+}
+
 static void directRefitCopy(bvh::GpuBvhBuilder& builder, const DirectSceneRef& source,
                             const bvh::GpuBvhBuffer& out, auto&& wait)
 {

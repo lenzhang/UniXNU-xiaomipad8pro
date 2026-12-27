@@ -199,12 +199,7 @@ static bvh::GpuBvhBuilder& directBvhBuilder()
         if (!view.structure)
             throw std::invalid_argument("native acceleration structure copy has no source build");
         const auto& children = view.structure->children;
-        direct::Buffer heap;
-        if (!children.empty()) {
-            auto& storage = children.front()->placement->pool->storage;
-            heap = storage.new_buffer(0, storage.size());
-        }
-        auto out = directASView(dst.placement, view.structure->top, children, std::move(heap));
+        auto out = directASView(dst.placement, view.structure->top, children, directChildHeap(children));
         const auto from = bvhView(src.placement->buffer), to = bvhView(dst.placement->buffer);
         const auto finished = out.structure;
         const auto capacity = dst.size;

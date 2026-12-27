@@ -124,6 +124,88 @@
         [self fail:@(error.what())];
     }
 }
+- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)source
+          toAccelerationStructure:(id<MTLAccelerationStructure>)destination
+{
+    try {
+        const auto from = directStructure(source).scene;
+        auto* target = directStructure(destination);
+        if (self.ended || !from || from->placement == target.placement)
+            throw std::invalid_argument("invalid Direct acceleration structure copy");
+        auto scene = std::make_shared<DirectScene>();
+        scene->placement = target.placement;
+        scene->top = from->top;
+        scene->children = from->children;
+        scene->structure = bvh::AccelerationStructure::from_gpu_build(scene->placement->buffer,
+            scene->top, scene->placement, directChildHeap(scene->children));
+        [self.commandBuffer trackRange:from->range() write:false];
+        [self.commandBuffer trackRange:[target directRange] write:true];
+        const auto capacity = target.size;
+        if (!_builds)
+            _builds = [NSMutableArray array];
+        [_builds addObject:[^{
+            from->checkReady();
+            if (from->structure->compacted_size() > capacity)
+                throw std::invalid_argument("Direct AS copy exceeds destination");
+            auto& gpu = *gDirectDeviceState->backend->compute;
+            try {
+                scene->write([&] {
+                    const auto fence = nativeBvhBuilder().gpu_copy_as(bvhView(from->placement->buffer),
+                                                                     bvhView(scene->placement->buffer));
+                    if (!gDirectDeviceState->bvh.wait(gpu, fence))
+                        throw std::runtime_error("Direct AS copy fence timed out");
+                });
+            } catch (...) {
+                if (gpu.lost())
+                    directLoseDevice();
+                throw;
+            }
+        } copy]];
+        target.scene = scene;
+    } catch (const std::exception& error) {
+        [self fail:@(error.what())];
+    }
+}
+- (void)copyAndCompactAccelerationStructure:(id<MTLAccelerationStructure>)source
+                    toAccelerationStructure:(id<MTLAccelerationStructure>)destination
+{
+    // gpu_copy_as copies the compacted extent and relocates the root.
+    [self copyAccelerationStructure:source toAccelerationStructure:destination];
+}
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)structure
+                                       toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+                                   sizeDataType:(MTLDataType)type
+{
+    try {
+        const auto scene = directStructure(structure).scene;
+        const uint32_t bytes = type == MTLDataTypeUInt ? 4 : type == MTLDataTypeULong ? 8 : 0;
+        auto* target = nativeBuffer(buffer);
+        if (self.ended || !scene || !bytes || !target)
+            throw std::invalid_argument("invalid Direct compacted size write");
+        const auto dst = [target viewAt:offset length:bytes];
+        [self.commandBuffer trackRange:scene->range() write:false];
+        [self.commandBuffer trackRange:[target directRange].region(offset, bytes) write:true];
+        [self.commandBuffer holdReference:buffer];
+        if (!_builds)
+            _builds = [NSMutableArray array];
+        [_builds addObject:[^{
+            scene->checkCurrent();
+            const uint64_t size = scene->structure->compacted_size();
+            // Use the ordinary buffer blit path for private and imported storage too.
+            auto& renderer = render::unwrap(gDirectDeviceState->backend->render);
+            auto staging = renderer.allocate(bytes);
+            std::memcpy(staging.contents().data(), &size, bytes);
+            renderer.blit(render::Blit{{staging}, dst, bytes}, "AS compacted size");
+        } copy]];
+    } catch (const std::exception& error) {
+        [self fail:@(error.what())];
+    }
+}
+- (void)writeCompactedAccelerationStructureSize:(id<MTLAccelerationStructure>)structure
+                                       toBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset
+{
+    [self writeCompactedAccelerationStructureSize:structure toBuffer:buffer offset:offset sizeDataType:MTLDataTypeUInt];
+}
 - (void)updateFence:(id<MTLFence>)fence { [self recordUpdateFence:fence]; }
 - (void)waitForFence:(id<MTLFence>)fence { [self recordWaitForFence:fence]; }
 - (void)endEncoding
