@@ -1706,6 +1706,9 @@ static uint32_t strict_qc(const PianoChargeConfig *c, const PianoChargeInput *in
             if (at9 && !(s->pending & (1u << PIANO_CHG_S_VOLT)) && s->volt_set_prop == PIANO_CHG_QC_VOLT &&
                 s->volt_set_value == HV_MV) {
                 if (s->hv == PIANO_CHG_HV_ASKED) p->events |= PIANO_CHG_EV_HV_ON;
+                /* The voltage ACK carries no current. Use the same live QC type as FCC,
+                 * including a reclassification while the bus stays high. */
+                s->hv_ma = piano_charge_qc_icl_9v(in->type);
                 s->hv = PIANO_CHG_HV_ON;
                 s->contract_transition = 0;
                 return s->hv_ma;
@@ -2737,6 +2740,10 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
     if (hv_on && s->ramp_ma) ramp_restart(s);
     if (c->strict_contract) {
         if (!icl) icl = PIANO_CHG_ICL_DEFAULT;
+        /* A high QC bus can outlive the session. The 5 V DCP/Rp vote can exceed
+         * the QC input row until VBUS actually returns (xiaomi_mca.c:2487-89). */
+        if (!hv_on && !is_pd(cls) && in->bus_mv >= HV_5V_MAX_MV && piano_charge_is_qc(s->type))
+            icl = umin(icl, piano_charge_qc_icl_9v(s->type));
         /* Tier 4 of the step-down ladder (owner directive 2026-12-02): an attached charger the firmware classifies PD
          * while no validated session exists (a stale cached adapter, or a session this PPM never reported) degrades to
          * the class's own 5 V row from the source's advertisement — the same row an unmapped vendor object gets. Never
