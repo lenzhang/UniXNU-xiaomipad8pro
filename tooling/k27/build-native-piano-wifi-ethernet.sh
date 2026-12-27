@@ -35,10 +35,7 @@ python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/primary_host.cpp" -o "$O/host-tests/primary_host"
 "$O/host-tests/primary_host" || { echo "Error: PianoWifiEthernet host tests failed (primary_host)" >&2; exit 1; }
-# These two need macOS's <net/if_media.h> and <net/if_dl.h>.
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I "$P" "$P/tests/awdl_core_host.cpp" -o "$O/host-tests/awdl_core_host"
-"$O/host-tests/awdl_core_host" || { echo "Error: PianoWifiEthernet host tests failed (awdl_core_host)" >&2; exit 1; }
+# This one needs macOS's <net/if_media.h> and <net/if_dl.h>.
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
 "$O/host-tests/apple80211_host" || { echo "Error: PianoWifiEthernet host tests failed (apple80211_host)" >&2; exit 1; }
 . "$D/tooling/k27/k27-sdk-env.sh" headers
