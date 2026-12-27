@@ -65,6 +65,8 @@ acquire_lock() {
   [ ! -L "$LOCK" ] || exit 1
   exec 9>> "$LOCK"
   /usr/bin/lockf -s -t 5 9 || { say "FAIL state is locked ($LOCK)"; exit 1; }
+  # Other boot tasks write the same override files (piano-account-agents), each a whole file at a time: one after the other.
+  exec 8>> "${STATE%/*}/launchd-overrides.lock" && /usr/bin/lockf -s 8 || { say "FAIL cannot lock launchd's overrides"; exit 1; }
 }
 
 write_status() {
