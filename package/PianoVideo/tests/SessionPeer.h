@@ -265,14 +265,14 @@ struct Peer {
         const uint32_t rawBytes = av1 ? ag.raw : vp9 ? vg.raw : hevc ? hg.raw : 147456;
         CHECK(raw && resumed && b[5] == rawBytes && b[7] == 0);
         raws.push_back(b);
-        const unsigned captureMinimum = av1 && firmwareMinimum > 4 ? 4 : firmwareMinimum;
+        const unsigned captureMinimum = firmwareMinimum > 4 ? 4 : firmwareMinimum;   // the layout holds four RAW
         if (!scriptedCapture && (hevc || vp9 || av1) && (everyRaw || raws.size() == captureMinimum)) {
           b[7]=(hevcPicture&0x40)?0:rawBytes;b[8]=uint32_t(expectedToken);b[9]=uint32_t(expectedToken>>32);b[10]=0;
           post({packet(0x01000009,0,2,5,b),packet(0x03000162,0,2,1,{hevcPicture})});
         }
       }
       if (bt == 1) {
-        CHECK(input && (!raw || ((av1 || (vp9 && scriptedCapture)) && inputCount)) && b[5] == (vp9 ? 14155776 : 7077888) &&
+        CHECK(input && (!raw || ((av1 || (vp9 && scriptedCapture)) && inputCount)) && b[5] == (vp9 ? 14155776 : session::kStreamInputBytes) &&
               b[7] == expectedInput.size() && b[8] == uint32_t(expectedToken) && b[9] == uint32_t(expectedToken >> 32));
         CHECK(std::memcmp(arena.data() + b[2] - kArenaBase, expectedInput.data(), expectedInput.size()) == 0);
         ++inputCount;

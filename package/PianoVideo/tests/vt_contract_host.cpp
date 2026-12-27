@@ -58,7 +58,9 @@ static void streamTests() {
   codec::Config wrapped;CHECK(codec::parseAvc(conf.data(),uint32_t(conf.size()),wrapped));
   auto formatBody=sampleFormatBody(conf);vtwire::Atom fdsc;fdsc.type=vtwire::cc("fdsc");fdsc.body=formatBody.data();fdsc.size=uint32_t(formatBody.size());
   CHECK(vtcontract::sampleFormat(fdsc,wrapped));
-  for(auto bad:{sampleFormatBody(conf,true),sampleFormatBody(conf,false,true),sampleFormatBody(avcc(makeSps(77,2),p))}){
+  { const auto twice=sampleFormatBody(conf,false,true);   // the same record twice says one thing
+    fdsc.body=twice.data();fdsc.size=uint32_t(twice.size());CHECK(vtcontract::sampleFormat(fdsc,wrapped)); }
+  for(auto bad:{sampleFormatBody(conf,true),sampleFormatBody(avcc(makeSps(77,2),p))}){
     fdsc.body=bad.data();fdsc.size=uint32_t(bad.size());CHECK(!vtcontract::sampleFormat(fdsc,wrapped));
   }
   auto invalidFormat=formatBody;invalidFormat[8]^=1;fdsc.body=invalidFormat.data();fdsc.size=uint32_t(invalidFormat.size());CHECK(!vtcontract::sampleFormat(fdsc,wrapped));
@@ -87,8 +89,9 @@ static void streamTests() {
     normalized[5]^=1;CHECK(!avc::normalized(normalized.data(),bytes,c));
     vtcontract::InputReport report;
     for(unsigned flags:{0u,1u,2u,3u,4u,5u,6u,8u,9u,11u,15u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags&&report.hasToken&&report.token==124);}
-    for(unsigned flags:{16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.transportReject);}
-    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1),frameRequest(sample,1,1,0,71),frameRequest(sample,1,1,0,80)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
+    // Unknown decode flags are the caller's hints.
+    for(unsigned flags:{16u,17u,0x80000001u}) {auto request=frameRequest(sample,flags);CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.flags==flags);}
+    for(auto request:{frameRequest(sample,1,2),frameRequest(sample,1,1,1)})CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!report.transportReject);
     // IINA.md: FFmpeg/mpv sample buffers carry 0 size and 0 timing entries, so Apple's
     // serializer sends neither ssiz nor stia. Both are optional; when absent the sample size
     // is the AU data length and a sample without timestamps leaves the media clock unset. Either
@@ -106,14 +109,14 @@ static void streamTests() {
       CHECK(report.clock.source==expected);
       if(mask)CHECK(report.clock.epoch==7 && report.clock.us==((mask&8)?-1000000:-500000));
     }
-    // Present-but-wrong keeps today's sample-metadata refusal: wrong ssiz length, wrong stia
-    // length and duplicate atoms, with or without the other atom.
+    // A size past the data is refused, with or without the other atom. A timing entry of another length and an
+    // identical second atom lose no picture.
     for(unsigned mask:{1u,3u}){auto request=frameRequest(sample,1,1,1,72,nullptr,mask);
       CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
-    for(unsigned mask:{2u,3u}){auto request=frameRequest(sample,1,1,0,71,nullptr,mask);
-      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
+    for(unsigned mask:{2u,3u})for(unsigned bytes:{71u,80u}){auto request=frameRequest(sample,1,1,0,bytes,nullptr,mask);
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&report.clock.source==(bytes<72?FrameClock::None:FrameClock::Presentation));}
     for(unsigned mask:{1u,2u,3u}){auto request=frameRequest(sample,1,1,0,72,nullptr,mask,true);
-      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
+      CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped));}
     // nsmp == 1 stays required even when both optional atoms are gone.
     {auto request=frameRequest(sample,1,2,0,72,nullptr,0);
      CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),report,&wrapped)&&!strcmp(report.decision,"sample-metadata"));}
@@ -190,8 +193,8 @@ static void displayGeometryTests() {
     const auto outside = sampleFormatBody(record, false, false, tag, session::kMaxDecodeWidth + 2, visible);
     Atom oversized{cc("fdsc"), outside.data(), uint32_t(outside.size())};
     bool overEnvelope = false;
-    CHECK(!vtcontract::sampleFormat(oversized, control, scratch, &overEnvelope));
-    CHECK(overEnvelope == control.isHevc() && !vtcontract::sampleFormat(oversized, control));
+    CHECK(vtcontract::sampleFormat(oversized, control, scratch, &overEnvelope) && !overEnvelope);   // a presentation size
+    CHECK(vtcontract::sampleFormat(oversized, control));
     for (auto start : {visible, padded, visible - 8}) {
       d.height = start;
       CHECK(vtcontract::format(d, nullptr, &active));
@@ -210,7 +213,7 @@ static void displayGeometryTests() {
           vtcontract::InputReport report;
           CHECK(vtcontract::inputRequest(request.data(), request.size(), report, &active, &scratch) == accept);
           CHECK(!strcmp(report.decision, accept ? "accept" : "sample-format-change"));
-          if (accept) CHECK(vtcontract::continues(active, scratch) && scratch.s.bottom == coded - expected);
+          CHECK(active.s.height == expected && active.s.bottom == coded - expected);
         };
         submit(changed, false);
         submit(record, true);
@@ -260,7 +263,6 @@ static void hevcContractTests() {
       }
     }
     for(auto body:{sampleFormatBody(fixture.hvcc,true,false,cc("hvc1"),1920,1080),
-                   sampleFormatBody(fixture.hvcc,false,true,cc("hvc1"),1920,1080),
                    sampleFormatBody(fixture.hvcc,false,false,cc("avc1"),1920,1080)}){
       Atom fdsc{cc("fdsc"),body.data(),uint32_t(body.size())};CHECK(!vtcontract::sampleFormat(fdsc,cfg));
       auto request=frameRequest(sample,0,1,0,72,&body);vtcontract::InputReport report;
@@ -280,28 +282,26 @@ static void hevcContractTests() {
     CHECK(vtcontract::inputRequest(request.data(),request.size(),input,&parsed)&&input.picture.idr);
     inBand[4+fixture.vps.size()-1]^=1; // parameter set no longer matches hvcC
     request=frameRequest(inBand,1,1,0,72,&hev1);
-    CHECK(!vtcontract::inputRequest(request.data(),request.size(),input,&parsed));
+    CHECK(vtcontract::inputRequest(request.data(),request.size(),input,&parsed)&&input.picture.idr);   // the firmware reads the stream's own
     d.codec=cc("hvc1");
     --d.width;CHECK(!vtcontract::format(d,&report,&parsed));++d.width;
     const auto original=extensions;extensions.insert(extensions.end()-4,original.begin(),original.end()-4);
-    d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());CHECK(!vtcontract::format(d,&report,&parsed));
-    // The parser keeps accepting the wider syntax for analysis, while the
-    // native admission boundary must reject it before a hardware lease.
+    d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());CHECK(vtcontract::format(d,&report,&parsed)&&parsed.same(cfg));   // twice the same record
+    extensions[original.size()-4+30]^=1;CHECK(!vtcontract::format(d,&report,&parsed));   // two that differ
+    // The declared level refuses no picture the core holds.
     for(const auto &outside:{hevcfixture::Fixture(depth,true,3840,2160,183),
                             hevcfixture::Fixture(depth,true,3840,2160,120),
                             hevcfixture::Fixture(depth,true,1920,1080,183)}) {
       codec::Config wide;CHECK(codec::parseHevc(outside.hvcc.data(),uint32_t(outside.hvcc.size()),wide));
-      CHECK(!codec::nativeAdmitted(wide));
+      CHECK(codec::nativeAdmitted(wide) && codec::nativeAdmitted(wide,true));
       std::vector<uint8_t> ext;appendAtom(ext,cc("hvcC"),outside.hvcc.data(),uint32_t(outside.hvcc.size()));
       ImageDescription large;large.codec=cc("hvc1");large.width=wide.s.width;large.height=wide.s.height;
       large.extensions=ext.data();large.extensionsSize=uint32_t(ext.size());
-      CHECK(!vtcontract::format(large,&report,&parsed)&&!strcmp(report.decision,"hevc-native-envelope"));
-      CHECK(!codec::nativeAdmitted(wide,true));
-      CHECK(!vtcontract::format(large,&report,&parsed,true) && !strcmp(report.decision,wide.s.level==183?"level-high":"level-workload"));
+      CHECK(vtcontract::format(large,&report,&parsed)&&!strcmp(report.decision,"accept"));
     }
     hevcfixture::Fixture higher(depth,true,3840,2160,186);
     codec::Config outside;
-    CHECK(!codec::parseHevc(higher.hvcc.data(),uint32_t(higher.hvcc.size()),outside) || !codec::nativeAdmitted(outside,true));
+    CHECK(codec::parseHevc(higher.hvcc.data(),uint32_t(higher.hvcc.size()),outside) && codec::nativeAdmitted(outside,true));
     CHECK(codec::nativeAdmitted(cfg));
   }
 }
@@ -348,25 +348,26 @@ static void hevcLevel61Tests() {
   for (unsigned depth : {8u, 10u}) {
     for (unsigned level : {156u, 180u, 183u}) {
       const Fixture f(depth, true, 3840, 2160, level, 0, 2, &rate60);
-      check(f.hvcc, 3840, 2160, true, false, "level-high");
+      check(f.hvcc, 3840, 2160, true, false, "accept");
       check(f.hvcc, 3840, 2160, true, true, "accept");
       CHECK(config.s.level == level && config.hfiLevel() == (level == 156 ? 9u : level == 180 ? 10u : 11u));
     }
   }
-  check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, false, "level-high");
+  check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, false, "accept");
   check(Fixture(10,true,3840,2160,186).hvcc, 3840, 2160, true, true, "accept");
-  check(Fixture(10,true,1920,1080,183).hvcc, 1920, 1080, false, true, "hevc-native-envelope");
+  check(Fixture(10,true,1920,1080,183).hvcc, 1920, 1080, false, true, "accept");
   check(Fixture(10,true,8192,4352,183).hvcc, 8192, 4352, true, true, "accept");
   check(Fixture(10,true,8194,4320,183).hvcc, 8194, 4320, true, true, "dimensions");
   check(Fixture(10,true,3840,2184,183,24).hvcc, 3840, 2160, true, true, "accept");   // inside the 8K envelope (coded 2184, crop 24)
-  check(Fixture(10,true,3840,4360,183,24).hvcc, 3840, 2160, true, true, "hvcC-configuration");
+  check(Fixture(10,true,3840,4360,183,24).hvcc, 3840, 2160, true, true, "accept");   // the container shows a part of it
+  check(Fixture(10,true,8192,4360,183).hvcc, 8192, 4320, true, true, "hvcC-configuration");   // more macroblocks than the core
   check(Fixture(10,true,3840,2176,183,16,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(10,true,3840,2160,183,0,2,&rate60,nullptr,0,false,7).hvcc,
         3840, 2160, true, true, "accept");
-  check(Fixture(8,true,3840,2160,183,0,2,&rate60,nullptr,3).hvcc, 3840, 2160, true, true, "hevc-native-envelope");
+  check(Fixture(8,true,3840,2160,183,0,2,&rate60,nullptr,3).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(9,true,3840,2160,183).hvcc, 3840, 2160, true, true, "hvcC-configuration");
   check(Fixture(10,true,3840,2160,183,0,2,&rate240,&rate60).hvcc,
-        3840, 2160, true, true, "coded-rate-unknown");
+        3840, 2160, true, true, "accept");
   check(Fixture(10,true,3840,2160,150,0,2,&rate60).hvcc, 3840, 2160, true, true, "accept");
   check(Fixture(10,true,3840,2160,153,0,2,&rate240).hvcc, 3840, 2160, true, true, "accept");
 
@@ -374,7 +375,7 @@ static void hevcLevel61Tests() {
   auto hvcc = f.hvcc;
   hvcc[19] = 240;
   hvcc[21] |= 0x40; // constantFrameRate with avgFrameRate = 240 * 256
-  check(hvcc, 3840, 2160, true, false, "level-high");
+  check(hvcc, 3840, 2160, true, false, "accept");
   check(hvcc, 3840, 2160, true, true, "accept");
   CHECK(report.rate.num == 240 && report.rate.den == 1 && report.rate.workload == codec::kCoreMbps);
   const auto description = sampleFormatBody(hvcc, false, false, cc("hvc1"), 3840, 2160);
@@ -426,10 +427,6 @@ static void hevcConfigSeiTests() {
     codec::Config control, active, candidate;
     vtcontract::FormatReport format;
     CHECK(codec::parseHevc(f.hvcc.data(), f.hvcc.size(), control));
-    if (wide) {
-      CHECK(!vtcontract::formatRequest(start.data(), start.size(), format, &active));
-      CHECK(!strcmp(format.decision, "hevc-native-envelope"));
-    }
     CHECK(vtcontract::formatRequest(start.data(), start.size(), format, &active, wide));
     CHECK(active.same(control) && active.parameterBytes() == control.parameterBytes());
     // Exercise the descriptor and Config::same() predicates used by active dcan.
@@ -542,7 +539,7 @@ static void gridWriterTests() {
     c.body(c.key(c.top,"IOSurfaceProperties"),13,count);
     CHECK(r.p[r.offset(r.key(r.top,"DecoderCanClipEdges"))]==9);
     auto limit=[&](const char *key){return r.integer(r.key(r.top,key));};
-    CHECK(limit("MaximumTileWidth")== (wide?8192:1920) && limit("MaximumTileHeight")== (wide?4352:1080));
+    CHECK(limit("MaximumTileWidth")== (wide?8192:1920) && limit("MaximumTileHeight")== (wide?8192:1080));
     CHECK(limit("MaximumCanvasWidth")==8192 && limit("MaximumCanvasHeight")==8192);
     CHECK(limit("MaximumCanvasRowBytes")==16384);
     CHECK(limit("TileWidthPixelAlignment")==2 && limit("TileHeightPixelAlignment")==2 && limit("TileByteAlignment")==1);
@@ -570,10 +567,10 @@ static void capabilitiesTests(bool wide,bool hevcL61=false){
     uint64_t codecs;const auto *types=view.body(view.key(id,"VTCodecType"),10,codecs);CHECK(codecs==(hevc?2u:1u)&&view.string(types[0],hevc?"hvc1":"avc1"));
     if(hevc)CHECK(view.string(types[1],"hev1"));
     const auto cap=view.key(id,"VTDecoderCapabilities"),profiles=view.key(cap,"VTSupportedProfiles");
-    uint64_t number;const auto *values=view.body(profiles,10,number);CHECK(number==(hevc?2u:3u));
+    uint64_t number;const auto *values=view.body(profiles,10,number);CHECK(number==3u && view.integer(values[2])==(hevc?3:100));
     CHECK(view.integer(values[0])==(hevc?1:66)&&view.integer(values[1])==(hevc?2:77));
     const auto per=view.key(cap,"VTPerProfileSupport");
-    for(const char *profile:hevc?std::vector<const char *>{"1","2"}:std::vector<const char *>{"66","77","100"}){
+    for(const char *profile:hevc?std::vector<const char *>{"1","2","3"}:std::vector<const char *>{"66","77","100"}){
       const auto support=view.key(per,profile);CHECK(bytes[view.offset(view.key(support,"VTIsHardwareAccelerated"))]==9);
       const int level=hevc?(wide?(hevcL61?186:153):120):(wide?62:42);   // AVC advertises its admission ceiling, 6.2, with the 8K envelope
       CHECK(view.integer(view.key(support,"VTMaxDecodeLevel"))==level);
@@ -1113,10 +1110,11 @@ int main() {
   }
   extensions.resize(50);extensions.back()=1;d.extensions=extensions.data();d.extensionsSize=50;CHECK(!vtcontract::format(d));
   extensions.back()=0;
-  // Reject hidden atoms after a terminator, duplicate avcC, protection and HEVC.
+  // Reject hidden atoms after a terminator, two avcC that differ, protection and HEVC.
   extensions.insert(extensions.end(),ext,ext+46);d.extensions=extensions.data();d.extensionsSize=uint32_t(extensions.size());CHECK(!vtcontract::format(d));
   extensions.assign(ext,ext+46);extensions.insert(extensions.end(),ext,ext+46);extensions.resize(96);
-  d.extensions=extensions.data();d.extensionsSize=96;CHECK(!vtcontract::format(d));
+  d.extensions=extensions.data();d.extensionsSize=96;CHECK(vtcontract::format(d));   // the same avcC twice
+  extensions[46+12]^=1;CHECK(!vtcontract::format(d));
   for(auto kind:{vtwire::cc("sinf"),vtwire::cc("hvcC")}){
     extensions.assign(ext,ext+46);extensions.resize(58);vtwire::put32(extensions.data()+46,8);vtwire::put32(extensions.data()+50,kind);
     d.extensions=extensions.data();d.extensionsSize=58;CHECK(!vtcontract::format(d));

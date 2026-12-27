@@ -142,7 +142,7 @@ struct HevcGeometry {
 // NON_COMV are not provisioned (iris_vpu_dec_comv_size/non_comv_size return 0).
 struct Vp9Geometry {
   // The firmware's first PSC asks BUFFER_FW_MIN_OUTPUT_COUNT 11 for VP9 (pad1 Safari 1080p, 2026-12-08); Linux adopts the firmware's
-  // count (its own 9 is only the pre-PSC table value), so the layout holds 11 DPB/RAW pairs, as AV1's.
+  // count (its own 9 is only the pre-PSC table value), so the layout holds 11 to 16 (VideoBuffers.h populate()).
   static constexpr unsigned MaxN = 16, ScratchCount = 2;
   // iris_vpu_buffer.c hfi_buffer_persist_vp9d: 36x3840 probability + COMV-in-PERSIST 128x68x1024 + superframe 256 +
   // UDC 512 + 32x512 tile offsets + 32x6144 frame info + 4096 HDR10. Fixed, resolution-independent.
@@ -190,15 +190,6 @@ struct Vp9Geometry {
   }
   uint32_t scratchBytes(unsigned i, unsigned) const {
     return width && i == 0 ? bin : width && i == 1 ? line : 0;
-  }
-  // Layout::populate: eight-bit wide VP9 uses two input slots, two scratch
-  // generations and n DPB/RAW pairs. Each slot ends on a 16 KiB invalid guard.
-  static uint64_t arenaBytes(uint32_t w, uint32_t h, unsigned n) {
-    Vp9Geometry g;
-    if (!n || n > MaxN || !g.configure(w,h,8)) return 0;
-    const auto slot = [](uint32_t bytes) { return align(bytes,16384) + 16384; };
-    return align(2 * slot(InputBytes) + slot(PersistBytes) + 2 * (slot(g.bin) + slot(g.line)) +
-                 n * (slot(g.dpb) + slot(g.raw)), 2u << 20);
   }
 private:
   static uint32_t max3(uint32_t a, uint32_t b, uint32_t c) { return a > b ? (a > c ? a : c) : (b > c ? b : c); }

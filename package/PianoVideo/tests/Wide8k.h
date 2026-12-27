@@ -49,10 +49,11 @@ inline void fill(Av1Geometry &g)
   g.dpb = 50098176; g.bin = 199065600; g.comvPerUnit = 11489280; g.line = 11756544; g.partial = 66670592; g.partialCapacity = 68329472;
 }
 
-// The layout of the codec at 8K and today's N, as populate() makes it (false: no run fits a range).
-inline bool build(Layout &l, Kind k)
+// The layout of the codec at 8K, as populate() makes it for a stream that states minDpb pictures (0: none stated).
+inline bool build(Layout &l, Kind k, unsigned minDpb = 0)
 {
   l = Layout{};
+  l.minDpb = minDpb;
   l.general = true;
   switch (k) {
     case kAvc: l.avcWide = true; fill(l.geometry); break;
@@ -80,7 +81,7 @@ constexpr uint32_t kMiB = 1024 * 1024;
 // A slot of the layout: 16 KiB aligned capacity plus its 16 KiB invalid guard (Layout::add), independently of Layout.
 constexpr uint64_t slotBytes(uint64_t capacity) { return ((capacity + 16383) & ~16383ull) + 16384; }
 constexpr uint64_t roundMiB2(uint64_t bytes) { return (bytes + 2 * kMiB - 1) / (2 * kMiB) * (2 * kMiB); }
-// The non-pixel part (bitstream x2, persist, both scratch generations) and the pixel part (N DPB/RAW pairs), from the buffers'
+// The non-pixel part (bitstream x2, persist, both scratch generations) and the pixel part (the DPB and RAW), from the buffers'
 // own capacities: what the two runs must hold, and the sum the whole layout must hold.
 struct Parts { uint64_t nonPixel = 0, pixel = 0; };
 inline Parts parts(const Layout &l)

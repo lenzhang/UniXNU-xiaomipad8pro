@@ -15,7 +15,7 @@ static codec::Config admitted(uint32_t profile, uint32_t levelByte, uint32_t dep
   codec::Config c;
   const uint8_t vpcC[20] = {1, uint8_t(profile), uint8_t(levelByte), uint8_t(depth), 0, 1, 6, 6, 0, 0};
   CHECK(codec::parseVp9(vpcC, sizeof vpcC, c));
-  c.vp9.width = width; c.vp9.height = height; c.s.width = width; c.s.height = height;
+  c.vp9.width = width; c.vp9.height = height; c.s.width = c.s.codedWidth = width; c.s.height = c.s.codedHeight = height;
   CHECK(c.valid());
   return c;
 }
@@ -75,7 +75,7 @@ int main() {
     CHECK(codec::parseVp9(v20, sizeof v20, c) && c.vp9.levelByte == 0);   // the unpacked record too
     { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[4] = 1; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }          // profile 1
     { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[6] = 0xc2; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }       // 12-bit
-    { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[1] = 1; CHECK(!vp9::parseVpcC(bad, sizeof bad, u.vp9)); }          // FullBox flags
+    { uint8_t bad[12]; memcpy(bad, ff, sizeof bad); bad[1] = 1; CHECK(vp9::parseVpcC(bad, sizeof bad, u.vp9)); }           // FullBox flags say nothing of the picture
   }
   for (uint32_t level : {10u, 31u, 51u, 62u}) {   // defined levels are unchanged
     const uint8_t rec[12] = {1, 0, 0, 0, 0, uint8_t(level), 0x82, 1, 1, 1, 0, 0};
@@ -88,12 +88,12 @@ int main() {
     const uint8_t rec[20] = {1, 0, uint8_t(byte), 8, 0, 0, 0, 0, 0, 0};
     CHECK(codec::parseVp9(rec, sizeof rec, c) && c.vp9.hfiLevel() == index);
   }
-  // The envelope: active 96..1920x96..1080, profile 0 8-bit.
+  // The envelope is the core's: even sizes from 96x96 to 139264 macroblocks (PianoVideoCaps.h).
   CHECK(codec::nativeAdmitted(admitted(0, 21, 8, 1280, 720)));
   CHECK(codec::nativeAdmitted(admitted(0, 21, 8, 1920, 1080)));
   CHECK(codec::nativeAdmitted(admitted(0, 0, 8, 96, 96)));
   CHECK(codec::nativeAdmitted(admitted(2, 41, 10, 1920, 1080)));
-  for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}, {3840u, 2160u}})
+  for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}, {8194u, 720u}, {8192u, 4354u}})
     CHECK(!codec::nativeAdmitted(admitted(0, 21, 8, w, h)));
   // same() covers every admitted field; format/pixel-format follow the depth.
   const codec::Config a = admitted(0, 21, 8, 1280, 720), b = admitted(0, 21, 8, 1280, 720);
@@ -111,21 +111,20 @@ int main() {
         const auto stream = admitted(profile,w==1920?41:51,profile?10:8,w,h);
         codec::Rate rate;
         rate.add(num,den,"matrix");
-        // Above 4096 wide the envelope holds the picture, but level 5.1 (the row this stream declares) cannot: Workload.
-        const A want = w==1920 ? A::Narrow : !wide ? A::Envelope : w>4096 ? A::Workload : A::Wide;
-        CHECK(codec::vp9Admission(stream.vp9,wide,rate)==want);
-        CHECK(codec::nativeAdmitted(stream,wide)==(w==1920 || (wide && w<=4096)));
+        // Neither the declared level nor the declared clock refuses a picture the core holds.
+        CHECK(codec::vp9Admission(stream.vp9,wide,rate)==(w==1920 ? A::Narrow : A::Wide));
+        CHECK(codec::nativeAdmitted(stream,wide));
         ++matrix;
       }
   codec::Rate sixty;
   sixty.add(60,1,"matrix");
   CHECK(codec::vp9Admission(admitted(0,50,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
-  CHECK(!codec::nativeAdmitted(admitted(0,41,8,3840,2160),true));
-  // The firmware's level menu ends at 6.0: 5.2 is inside it, 6.1 is declined as level-high.
+  // The level is advisory: one below the picture's, and one above the firmware's menu (6.0), are taken.
+  CHECK(codec::nativeAdmitted(admitted(0,41,8,3840,2160),true));
   CHECK(codec::vp9Admission(admitted(0,52,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
   CHECK(codec::vp9Admission(admitted(0,61,8,3840,2160).vp9,true,sixty)==codec::Admission::Wide);
   CHECK(!codec::nativeAdmitted(admitted(0,51,8,4095,2160),true));
-  CHECK(!codec::nativeAdmitted(admitted(0,51,8,4096,4352),true));   // the coded height as a display height is outside the envelope
+  CHECK(codec::nativeAdmitted(admitted(0,51,8,4096,4352),true) && codec::nativeAdmitted(admitted(0,51,8,2160,3840),true));
   for (unsigned placeholder : {0u,10u}) {
     const auto webm=admitted(0,placeholder,8,3840,2160);
     CHECK(codec::nativeAdmitted(webm,true) && webm.hfiLevel()==9);
@@ -137,8 +136,7 @@ int main() {
     const bool dci=w==4096;
     CHECK(g.bin==(dci?53477376u:50135040u) && g.line==(dci?969472u:938240u));
     CHECK(g.dpb==(dci?13426688u:12591104u) && g.raw==(dci?13369344u:12533760u));
-    CHECK(slots.arenaBytes()==(dci?442499072u:417333248u));   // eleven DPB/RAW pairs (the firmware's VP9 minimum)
-    CHECK(session::Vp9Geometry::arenaBytes(w,2176,11)==slots.arenaBytes());
+    CHECK(slots.arenaBytes()==(dci?417333248u:392167424u) && slots.dpbCount==16 && slots.rawCount==4);   // sixteen DPB, four linear RAW
     native::Layout out;
     out.codec=cc("vp09"); out.width=out.codedWidth=w; out.height=2160; out.codedHeight=2176;
     out.bytes=g.raw; out.stride=g.stride; out.scanlines=g.scanlines; out.uvOffset=g.uvOffset;
@@ -152,16 +150,16 @@ int main() {
     out.bytes=t.raw; out.stride=t.stride; out.scanlines=t.scanlines; out.uvOffset=t.uvOffset;
     CHECK(vtcontract::layout(out,t.raw) && !vtcontract::layout(out,t.raw-1));
   }
-  CHECK(!session::Vp9Geometry::arenaBytes(8194,4352,11) && !session::Vp9Geometry::arenaBytes(7680,4352,12));
   std::printf("VP9 admission matrix: %u rows, 2 wide layouts passed through VT output checks\n",matrix);
   // Published key/inter frame prefixes and the one-byte show-existing header.
   const codec::Config cfg = admitted(0, 21, 8, 1280, 720);
-  const uint8_t key[8] = {0x82, 1, 2, 3, 4, 5, 6, 7}, inter[8] = {0x86, 1, 2, 3, 4, 5, 6, 7};
+  const uint8_t key[8] = {0x82, 0x49, 0x83, 0x42, 4, 5, 6, 7}, inter[8] = {0x86, 1, 2, 3, 4, 5, 6, 7};
   const uint8_t show[8] = {0x88, 1, 2, 3, 4, 5, 6, 7};
   codec::Picture pic;
   CHECK(codec::accessUnit(key, sizeof key, cfg, &pic) && pic.idr && !pic.showExisting && pic.reference);
   CHECK(!codec::accessUnit(key, sizeof key, cfg, &pic, 4));   // above the cap
   CHECK(!codec::accessUnit(key, 3, cfg, &pic));               // the four-byte floor
+  { uint8_t bad[8]; memcpy(bad, key, sizeof bad); bad[2] ^= 1; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // a key frame without its sync code
   CHECK(codec::accessUnit(inter, sizeof inter, cfg, &pic) && !pic.idr && !pic.showExisting);
   CHECK(codec::accessUnit(show, sizeof show, cfg, &pic) && pic.showExisting && !pic.idr);
   { uint8_t again = 0x8f; CHECK(codec::accessUnit(&again, 1, cfg, &pic) && pic.showExisting && !pic.decodeFrames); }
@@ -170,20 +168,20 @@ int main() {
   { uint8_t bad[8] = {0xa0, 0, 0, 0}; CHECK(!codec::accessUnit(bad, sizeof bad, cfg, &pic)); }   // profile 1 vs vpcC 0
   { uint8_t hidden[8] = {0x84, 0, 0, 0}; CHECK(codec::accessUnit(hidden, sizeof hidden, cfg, &pic) && !pic.showExisting && !pic.idr); }
   // A superframe is one sample: the first frame's header decides, the marker bytes never split.
-  const uint8_t super[12] = {0x80,9,9,9, 0x86,7,7,7, 0xc1,4,4,0xc1};
+  const uint8_t super[12] = {0x80,0x49,0x83,0x42, 0x86,7,7,7, 0xc1,4,4,0xc1};
   CHECK(codec::accessUnit(super, sizeof super, cfg, &pic) && pic.idr && pic.decodeFrames==2);
   CHECK(codec::normalized(key, sizeof key, cfg, &pic));
   uint8_t out[16];
   CHECK(codec::normalize(super,sizeof super,out,sizeof out,cfg,true)==sizeof super && !memcmp(super,out,sizeof super));
-  for (unsigned index : {4u,8u,9u,10u}) {
+  for (unsigned index : {4u,8u,9u,10u}) {   // a hidden index that does not add up is no index: one frame
     uint8_t bad[sizeof super]; memcpy(bad,super,sizeof super); bad[index]=0xff;
-    CHECK(!codec::accessUnit(bad,sizeof bad,cfg,&pic));
+    CHECK(index==4 ? !codec::accessUnit(bad,sizeof bad,cfg,&pic) : codec::accessUnit(bad,sizeof bad,cfg,&pic) && pic.idr && pic.decodeFrames==1);
   }
   CHECK(codec::normalize(key, sizeof key, out, sizeof out, cfg, true) == sizeof key && !memcmp(out, key, sizeof key));
   CHECK(!codec::normalize(key, sizeof key, out, 4, cfg, true));
   const codec::Config cfg2 = admitted(2, 41, 10, 1920, 1080);
-  CHECK(!codec::accessUnit(key, sizeof key, cfg2, &pic));     // profile disagreement with vpcC
-  const uint8_t key10[8] = {0x90, 1, 2, 3, 4, 5, 6, 7};       // profile high bit: 2
+  CHECK(codec::accessUnit(key, sizeof key, cfg2, &pic));      // the firmware compares a frame's profile with the session's
+  const uint8_t key10[8] = {0x92, 0x49, 0x83, 0x42, 4, 5, 6, 7};       // profile high bit: 2
   CHECK(codec::accessUnit(key10, sizeof key10, cfg2, &pic) && pic.idr);
   std::printf("vp9 admission: %s (%u failures)\n", failures ? "FAIL" : "PASS", failures);
   return failures ? 1 : 0;

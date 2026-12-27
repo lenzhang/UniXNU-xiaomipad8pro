@@ -170,7 +170,7 @@ static void sha256(const uint8_t *p, uint64_t n, uint8_t out[32]) { CC_SHA256(p,
 // ------------------------------------------------------------------------------------------------------------------ the SoC
 struct Faults {
   bool gccStuck = false, gdscStuck = false, codecGdscStuck = false, pllNoLock = false, rcgStuck = false, latchNoAck = false,
-       branchStuck = false, wrongDivider = false, rpmhNoComplete = false, drv2Busy = false, rscReadback = false, lpiDeny = false,
+       branchStuck = false, wrongDivider = false, rpmhNoComplete = false, rpmhLockBusy = false, lpiDeny = false,
        cpuLpiStuck = false, notIdle = false, noCmdDb = false, noFile = false, dmaFail = false, fwNoBoot = false, fwBadUc = false,
        fwNoReply = false, fwInitFail = false, fwSysError = false, fwNoVersion = false, fwNotIdle = false, smmuExisting = false,
        smmuNoBank = false, tlbStuck = false, sepFaults = true, s1BadTcr = false, s1BadSctlr = false,
@@ -276,33 +276,12 @@ struct Model {
   // --------------------------------------------------------------------------------------------------- rails, DRV-2
   uint32_t mxc = 0, mmcx = kMmcxNomL1, mm1 = kBcmMm1Off;   // the boot display holds MMCX at NOM_L1 (on DRV-2)
   bool allowMmcxDrop = false;
-  bool drv2Held = false;
-  unsigned drv2Takes = 0;
-  bool tcsBusy[3] = {};
-  uint32_t irqStatus = 0;
+  unsigned batches = 0;
   std::vector<uint8_t> cmddb;
   const uint8_t *cmdDb(uint32_t *bytes)
   {
     *bytes = uint32_t(cmddb.size());
     return f.noCmdDb ? nullptr : cmddb.data();
-  }
-  bool drv2Take(uint32_t *waits)
-  {
-    if (f.drv2Busy) {
-      now += 2000000;
-      *waits = 200000;
-      return false;
-    }
-    if (drv2Held) violation("the DRV-2 lock taken twice");
-    drv2Held = true;
-    ++drv2Takes;
-    *waits = 0;
-    return true;
-  }
-  void drv2Give()
-  {
-    if (!drv2Held) violation("the DRV-2 lock given without a hold");
-    drv2Held = false;
   }
   // The shared multimedia votes' words (PianoA830's piano_mm_votes / piano_mm_votes_owner in the kernel): PianoVideo the only client
   // unless a test adds the camera's needs.
@@ -326,44 +305,17 @@ struct Model {
       violation("a vote for an RPMh address that is not the video's: %#x", addr);
     }
   }
-  uint32_t rscRd(uint32_t o)
+  // The kernel's transport (PianoRpmhVote.h): every word of the batch, or none and its answer.
+  int rpmhVote(const piano_rpmh_cmd *cmds, unsigned n)
   {
-    if (o == 0) return 0x00030000;                    // DRV id: version 3
-    if (o == 0xc) return 16u << 27 | 6u << 12;        // NCMD 16, NTCS of DRV 2: 6
-    if (o == rpmh::kIrqStatus) return irqStatus;
-    for (unsigned t = 0; t < 3; ++t) {
-      const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
-      if (o == b + 0x28) return tcsBusy[t] ? 0 : 1;   // STATUS
+    ++batches;
+    if (f.rpmhLockBusy) now += 2000000;               // the owner word stayed held for the transport's 2 s
+    if (f.rpmhLockBusy || f.rpmhNoComplete) return -60;
+    for (unsigned i = 0; i < n; ++i) {
+      if (!cmds[i].wait) violation("a video vote nobody waits for: %#x", cmds[i].addr);
+      vote(cmds[i].addr, cmds[i].data);
     }
-    return R(kRscDrv2 + o);
-  }
-  void rscWr(uint32_t o, uint32_t v)
-  {
-    if (o == rpmh::kIrqClear) {
-      irqStatus &= ~v;
-      return;
-    }
-    uint32_t stored = v;
-    if (f.rscReadback && o >= kRscTcsBlock + 0x34) {   // a command's DATA register that does not read back
-      const uint32_t within = (o - kRscTcsBlock) % kRscTcsStride;
-      if (within >= 0x34 && (within - 0x34) % 24 == 8) stored = v ^ 1;
-    }
-    R(kRscDrv2 + o) = stored;
-    for (unsigned t = 0; t < 3; ++t) {
-      const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
-      if (o != b + 0x24 || v != (rpmh::kAmcEnable | rpmh::kAmcTrigger)) continue;
-      if (f.rpmhNoComplete) {
-        tcsBusy[t] = true;
-        return;
-      }
-      const uint32_t enable = R(kRscDrv2 + b + 0x2c);
-      for (unsigned i = 0; i < 16; ++i) {
-        if (!(enable & (1u << i))) continue;
-        vote(R(kRscDrv2 + b + 0x38 + 24 * i), R(kRscDrv2 + b + 0x3c + 24 * i));
-        R(kRscDrv2 + b + 0x40 + 24 * i) = rpmh::kCmdComplete;
-      }
-      irqStatus |= 1u << t;
-    }
+    return 0;
   }
 
   // ------------------------------------------------------------------------------------------------------------ GCC
@@ -502,7 +454,7 @@ struct Model {
   bool codecOn() { return ctrlOn() && mvs0On() && gccEn(kGccVideoAxi0) && branchOn(kCcMvs0Clk) && branchOn(kCcMvs0Freerun); }
   void coreReset()
   {
-    sessions.clear();
+    if (!fw.suspended) sessions.clear();   // SET_REMOTE_STATE(0): the firmware keeps its sessions in its memory
     for (auto it = r.lower_bound(kIris); it != r.end() && it->first < kIris + kIrisBytes;) it = r.erase(it);
     fw.hfiUp = false;
     fw.pcReady = false;
@@ -1067,10 +1019,6 @@ struct Model {
       return irisRd(o);
     }
     if (in(pa, kSmmu, kSmmuBytes)) return smmuRd(uint32_t(pa - kSmmu));
-    if (in(pa, kRscDrv2, kRscDrv2Bytes)) {
-      if (!drv2Held) violation("DRV-2 read without the DRV-2 lock");
-      return rscRd(uint32_t(pa - kRscDrv2));
-    }
     violation("a read of %#llx", (unsigned long long)pa);
     return 0;
   }
@@ -1088,10 +1036,6 @@ struct Model {
       return irisWr(o, v);
     }
     if (in(pa, kSmmu, kSmmuBytes)) return smmuWr(uint32_t(pa - kSmmu), v);
-    if (in(pa, kRscDrv2, kRscDrv2Bytes)) {
-      if (!drv2Held) violation("DRV-2 written without the DRV-2 lock");
-      return rscWr(uint32_t(pa - kRscDrv2), v);
-    }
     violation("a write to %#llx", (unsigned long long)pa);
   }
 
@@ -1101,7 +1045,7 @@ struct Model {
     const bool clocks = !(R(kVideoCc + kCcMvs0cClk) & 1) && !(R(kVideoCc + kCcMvs0cFreerun) & 1) && !(R(kVideoCc + kCcMvs0Clk) & 1) &&
                         !(R(kVideoCc + kCcMvs0Freerun) & 1) && !gccEn(kGccVideoAxi0) && !gccEn(kGccVideoAxi1);
     const bool pll = R(kVideoCc + kCcPll0 + kPllOpmode) == kPllStandby && !(R(kVideoCc + kCcPll0) & kPllOutctrl);
-    return !mvs0cOn() && !mvs0On() && clocks && pll && mxc == 0 && mm1 != kBcmMm1On && !drv2Held && depth == 0;
+    return !mvs0cOn() && !mvs0On() && clocks && pll && mxc == 0 && mm1 != kBcmMm1On && depth == 0;
   }
 };
 
@@ -1193,7 +1137,9 @@ static void testPowerCycles()
     if (l.rfind("write ", 0) == 0 && !firstCycle.count(l)) added.push_back(l);
   CHECK(added.size() == 2 && added[0] == "write videocc+0x8034 = 00226800 (mvs0c GDSC: out of collapse)" &&
         added[1] == "write videocc+0x8068 = 00226800 (mvs0 GDSC: out of collapse)");
-  CHECK(x.b->log.logged == two.b->log.logged && x.b->log.writes > 15 * one.b->log.writes);
+  // (every cycle after the first writes the same count; each of them reached the hardware)
+  CHECK(x.b->log.logged == two.b->log.logged &&
+        x.b->log.writes == one.b->log.writes + 19 * (two.b->log.writes - one.b->log.writes) && two.b->log.writes > one.b->log.writes);
   unsigned writeLines = 0;
   for (const auto &l : m.lines) writeLines += l.rfind("write ", 0) == 0;
   CHECK(writeLines == x.b->log.logged && x.b->log.overflow == 0);
@@ -1224,8 +1170,7 @@ static void testPowerFaults()
     int error, step;
   } cases[] = {
       {"rails not completed", [](Faults &f) { f.rpmhNoComplete = true; }, kErrRpmh, kStepRails},
-      {"DRV-2 lock busy", [](Faults &f) { f.drv2Busy = true; }, kErrRpmh, kStepRails},
-      {"an RSC write not read back", [](Faults &f) { f.rscReadback = true; }, kErrRpmh, kStepRails},
+      {"the RPMh owner word held", [](Faults &f) { f.rpmhLockBusy = true; }, kErrRpmh, kStepRails},
       {"controller GDSC stuck", [](Faults &f) { f.gdscStuck = true; }, kErrGdsc, kStepCtrlGdsc},
       {"PLL0 no lock", [](Faults &f) { f.pllNoLock = true; }, kErrPll, kStepCtrlClocks},
       {"RCG update stuck", [](Faults &f) { f.rcgStuck = true; }, kErrRcg, kStepCtrlClocks},
@@ -1242,7 +1187,7 @@ static void testPowerFaults()
       std::printf("  case %s: rc %d (%s) step %d\n", c.name, rc, errorName(rc), x.b->pst.failedStep);
     CHECK(rc == c.error && x.b->pst.failedStep == c.step);
     CHECK(x.m->allOff());
-    if (x.m->f.rpmhNoComplete) CHECK(x.b->votes.stuck[0] + x.b->votes.stuck[1] + x.b->votes.stuck[2] == 1 && x.m->mxc == 0);
+    if (x.m->f.rpmhNoComplete) CHECK(x.b->votes.last == -60 && x.m->mxc == 0);
     quiet(*x.m, c.name);
   }
 }
@@ -1831,6 +1776,49 @@ static void heldFor(Run &x, SessionMemory &s, CoreStep step, const char *what)
 // Whatever made the core fail, the controlled stop turns it off, and the next run() starts it from cold with a session of before
 // still holding its arena. The six kinds are testRestart's of yzddmr6/onepluspad-2pro-macos 0d74c15e (BSD-2-Clause-Patent,
 // Copyright (c) 2026 yzddmr6 and contributors; ../UPSTREAM). Here a refused PAS shutdown is not retried: that core stays held.
+// The system sleep's collapse: testResidentSleepResume of yzddmr6/onepluspad-2pro-macos 0be515d5 (BSD-2-Clause-Patent,
+// Copyright (c) 2026 yzddmr6 and contributors; ../UPSTREAM), over Piano's sessions.
+static void testResidentSleepResume()
+{
+  for (unsigned banks = 0; banks < 2; ++banks) {
+    Run x;
+    x.m->pixelTableAvailable = banks;
+    CHECK(x.go() == kOk && x.b->firstHfi && !x.b->residentCollapsed);
+    auto &b = *x.b;
+    const unsigned remote0 = x.m->count("scm remote0"), remote1 = x.m->count("scm remote1"), auths = x.m->count("scm auth");
+    CHECK(b.suspendResident() == kOk && b.residentCollapsed && !b.pst.on && b.pst.offVerified);
+    CHECK(b.rep.collapses == 1 && x.m->allOff() && x.m->fw.authed && x.m->fw.pcPreps == 1);
+    CHECK(x.m->count("scm remote0") == remote0 + 1);
+    const unsigned reads = x.m->reads, writes = x.m->writes;
+    CHECK(b.suspendResident() == kOk && b.rep.collapses == 1 && x.m->reads == reads && x.m->writes == writes);
+    // The next prepare brings the core back, with no PAS and no new firmware, and the first session still reaches its pages.
+    SessionMemory second;
+    CHECK(b.prepareResidentSession(second) == kOk && !b.residentCollapsed && b.pst.on && second.arena);
+    CHECK(reaches(x, x.mem) && reaches(x, second));
+    CHECK(x.m->count("scm remote1") == remote1 + 1 && x.m->count("scm auth") == auths && b.life.generation == 1);
+    // And again with both open.
+    CHECK(b.suspendResident() == kOk && b.resumeResident() == kOk && b.pst.on && b.rep.collapses == 2 && b.arenasLive() == 2);
+    quiet(*x.m, "resident sleep and resume");
+  }
+  {
+    Run x;
+    CHECK(x.go() == kOk);
+    x.m->fw.wfi = x.m->fw.idle = x.m->fw.pcReady = false;
+    CHECK(x.b->suspendResident() == kErrPc && !x.b->residentCollapsed && x.b->pst.on && !x.b->quarantineReason);
+    CHECK(!x.m->count("scm remote0") && !x.b->rep.collapses);
+    quiet(*x.m, "resident sleep, firmware busy");
+  }
+  {   // the core does not come back: its failure, and the controlled stop still turns it off
+    Run x;
+    CHECK(x.go() == kOk && x.b->suspendResident() == kOk);
+    x.m->f.scmFail = "remote1";
+    CHECK(x.b->resumeResident() == kErrScm && x.b->residentCollapsed && x.b->coreFault == kErrScm);
+    x.m->f = Faults{};
+    CHECK(x.b->controlledStop(kErrScm, quiesced) == kOk && x.m->allOff() && !x.b->residentCollapsed && !x.b->firstHfi);
+    quiet(*x.m, "resident resume refused");
+  }
+}
+
 static void testRestart()
 {
   for (unsigned kind = 0; kind < 6; ++kind) {
@@ -2053,14 +2041,15 @@ static void testSessionArenaPressure()
   }
 }
 
-// The real Bringup over the register/DMA model with 4K Main10 sessions (684 MiB arenas). With the whole table a third session
+// The real Bringup over the register/DMA model with 4K Main10 sessions whose SPS asks for eight pictures (608 MiB arenas). With the whole table a third session
 // takes LOW and a fifth is refused; when the larger contiguous allocation is refused, the core keeps today's 771 pages and HIGH
 // alone: two sessions place exactly as today (the second across 0xC0000000) and the third is refused before any allocation or
 // hardware write, with today's status. Either way nothing below 0x25A00000 or from 0xE0000000 translates.
 static void testIovaRungFallback()
 {
   session::Layout wide;
-  CHECK(wide.initHevc(3840, 2176, 10));
+  wide.minDpb = 8;
+  CHECK(wide.initHevc(3840, 2176, 10) && wide.arenaBytes() == 608u << 20);
   const uint32_t bytes = wide.arenaBytes(), pages = bytes / 4096;
   const uint32_t bases[4] = {session::kArenaBase, session::kArenaBase + bytes, kIovaLowBase, kIovaLowBase + bytes};
   for (bool refused : {false, true}) {
@@ -2071,7 +2060,7 @@ static void testIovaRungFallback()
     CHECK(x.b->dma.tablePages == tablePages && x.b->tables.pageCount == tablePages && x.mem.layout.base == session::kArenaBase);
     CHECK(x.b->retireArena(x.mem) == kOk && x.b->dmaHeld && x.m->arenaFrees == 1);
     CHECK(x.b->tables.cpu[0] == (refused ? 0u : vsmmu::tableDesc(x.b->tables.pa + 4096ull * vsmmu::kL2Page[0])));
-    x.b->hevc = true; x.b->avcWidth = 3840; x.b->avcHeight = 2176; x.b->bitdepth = 10;
+    x.mem.selection.hevc = true; x.mem.selection.avcWidth = 3840; x.mem.selection.avcHeight = 2176; x.mem.selection.bitdepth = 10; x.mem.selection.minDpb = 8;
     // Each session the way the native path runs them, one after the other: its base, its pages under both streams.
     const auto checkSession = [&](unsigned n) {
       uint64_t pa = 0;
@@ -2083,13 +2072,13 @@ static void testIovaRungFallback()
         CHECK(x.m->translate(kStreamSecond, bases[n] + 4096 * i + 0x10, &pa) && pa == x.mem.arena.arenaPages[i] + 0x10);
       }
       CHECK(!vsmmu::walk(x.b->tables, bases[n] + bytes));   // the block after the arena: walk only, a DMA read would latch FSR
-      // M0: the model's 684 MiB arena is non-adjacent pages (an adopted pair, then every other page), and every page of it is
+      // M0: the model's 608 MiB arena is non-adjacent pages (an adopted pair, then every other page), and every page of it is
       // under the table: its own backing, or nothing for the guards.
       CHECK(session::paRuns(x.mem.arena.arenaPages, pages) == pages - 1);
       for (unsigned i = 0; i < pages; ++i)
         CHECK(vsmmu::walk(x.b->tables, bases[n] + 4096 * i) == (x.mem.layout.mapped(i) ? x.mem.arena.arenaPages[i] : 0));
       // The first session alone in HIGH; the others beside the ranges held for their owners.
-      CHECK(x.b->arenaIova.usedMib(false) == (n == 0 ? 684 : 1368) && x.b->arenaIova.usedMib(true) == (n == 2 ? 684 : 0));
+      CHECK(x.b->arenaIova.usedMib(false) == (n == 0 ? 608 : 1216) && x.b->arenaIova.usedMib(true) == (n == 2 ? 608 : 0));
       CHECK(x.m->translate(kStreamFirst, kIovaBase, &pa) && pa == x.b->dma.pages[0]);
       CHECK(!vsmmu::walk(x.b->tables, kIovaLowBase - 4096) && !vsmmu::walk(x.b->tables, kIovaLimit));
     };
@@ -2124,7 +2113,7 @@ static void testIovaRungFallback()
     for (unsigned n = 0; n < (refused ? 2u : 4u); ++n) CHECK(x.b->arenaIova.release(bases[n], bytes));
     CHECK(x.b->arenaIova.usedMib(false) == 0 && x.b->arenaIova.usedMib(true) == 0);
     // The core is intact after a refusal: a 1080p session starts at today's base, and the core tears down cleanly.
-    x.b->avcWidth = 1920; x.b->avcHeight = 1088;
+    x.mem.selection.avcWidth = 1920; x.mem.selection.avcHeight = 1088;
     CHECK(x.b->prepareResidentSession(x.mem) == kOk && x.mem.layout.base == session::kArenaBase && x.b->retireArena(x.mem) == kOk);
     CHECK(x.b->teardown(&x.mem) == kOk && x.m->allOff() && !x.m->fw.authed && x.m->dmaFrees == 1);
     quiet(*x.m, refused ? "IOVA rung: high-only table" : "IOVA rung: whole table");
@@ -2164,7 +2153,7 @@ static void testPixelBank()
   CHECK(core.routed.bank && core.pixelRouted.bank && core.plan.bank != core.pixelPlan.bank);
   CHECK(core.routed.group[0] && !core.routed.group[1] && !core.pixelRouted.group[0] && core.pixelRouted.group[1]);
   CHECK(l.pixelBank && l.base2 == kPixelIovaBase && l.backedBytes() == x.mem.arena.arenaBytes);
-  CHECK(l.arenaBytes() - l.backedBytes() >= 215u * 1024 * 1024);
+  CHECK(l.arenaBytes() - l.backedBytes() >= 3u * 25067520);   // three of the four RAW are surface-only (P010 3840x2176)
   CHECK(core.arenaIova.pixelUsedMib() == l.runBytes(1) >> 20);
   CHECK(vsmmu::walk(core.tables, kIovaBase) == core.dma.pages[0] && !vsmmu::walk(p, kIovaBase));
   CHECK(!vsmmu::walk(p, kPixelIovaBase - 4096) && !vsmmu::walk(p, kIovaLimit));
@@ -2373,8 +2362,8 @@ static void testEncoderArenaMatrix()
   for (const Shape s : {Shape{720, false, false, 0x008e8000, 5804032}, Shape{720, true, false, 0x00780000, 5804032},
                         Shape{1080, false, false, 0x00e10000, 12636160}, Shape{1080, true, false, 0x00e10000, 12636160},
                         Shape{2160, false, false, 0x03dec000, 50434048}, Shape{2160, true, false, 0x031e0000, 50434048},
-                        Shape{720, true, true, 0x00ed4000, 8130560}, Shape{1080, true, true, 0x01e0c000, 16879616},
-                        Shape{2160, true, true, 0x071c8000, 67407872}}) {
+                        Shape{720, true, true, 0x00ce0000, 8130560}, Shape{1080, true, true, 0x01a00000, 16879616},
+                        Shape{2160, true, true, 0x031d8000, 67407872}}) {
     for (bool split : {true, false}) {
       Run x;
       x.m->pixelTableAvailable = split;
@@ -2647,20 +2636,17 @@ static void testRpmhPieces()
   CHECK(rpmh::arc(nodb.data(), uint32_t(nodb.size()), "mxc.lvl", &a) == rpmh::kNotCmdDb);
   CHECK(rpmh::commandOk({kAddrMxc, 4}) && !rpmh::commandOk({kAddrMxc, 0x100}) && rpmh::commandOk({kAddrMm1, kBcmMm1On}) &&
         !rpmh::commandOk({kAddrMm1, 0x80000000u}) && !rpmh::commandOk({0x40000, 1}) && !rpmh::commandOk({kAddrMxc + 1, 1}));
-  CHECK(rpmh::layoutFor(0x00020000).msgid == 0x30 && rpmh::layoutFor(0x00030000).msgid == 0x34);
-  // A busy TCS is skipped; a stuck one never used again; three stuck: no vote at all.
+  // One request is one batch of the kernel's; a refused word sends nothing, a failure is the caller's to see.
   Model m;
   WriteLog log;
   Ops<Model> ops(m, log);
-  bool stuck[3] = {true, false, false};
-  m.tcsBusy[1] = true;
-  rpmh::TcsResult r;
-  const rpmh::Cmd c = {kAddrMxc, 4};
-  CHECK(rpmh::send(ops, &c, 1, 1, stuck, &r) == kOk && r.tcs == 2 && r.busy == 3 && m.mxc == 4 && !m.drv2Held);
+  int r = 1;
+  const rpmh::Cmd c[2] = {{kAddrMxc, 4}, {kAddrMm1, kBcmMm1On}};
+  CHECK(rpmh::send(ops, c, 2, 3, &r) == kOk && r == 0 && m.batches == 1 && m.mxc == 4 && m.mm1 == kBcmMm1On);
   m.f.rpmhNoComplete = true;
-  CHECK(rpmh::send(ops, &c, 1, 1, stuck, &r) == kErrRpmh && stuck[2] && r.step == rpmh::kTcsPoll && !m.drv2Held);
-  CHECK(rpmh::send(ops, &c, 1, 1, stuck, &r) == kErrRpmh && r.step == rpmh::kTcsSelect);
-  CHECK(rpmh::send(ops, &c, 1, 2, stuck, &r) == kErrArgument);
+  CHECK(rpmh::send(ops, c, 1, 1, &r) == kErrRpmh && r == -60 && m.batches == 2);
+  const rpmh::Cmd bad = {kAddrMxc, 0x100};
+  CHECK(rpmh::send(ops, c, 1, 2, &r) == kErrArgument && rpmh::send(ops, &bad, 1, 1, &r) == kErrArgument && m.batches == 2);
   quiet(m, "rpmh pieces");
 }
 
@@ -2954,8 +2940,8 @@ static void testTwoRunSession()
     CHECK(build(x.mem.layout, kAvc) && leaseResident(x) == kOk && !x.b->sessionRefused);
     const Layout &l = x.mem.layout;
     CHECK(l.split && l.base == session::kArenaBase && l.base2 == kIovaLowBase && x.mem.arena.arenaBytes == total && x.m->refusedIova == 0);
-    CHECK(l.runBytes(0) == 768u * kMiB && l.runBytes(1) == 954u * kMiB);
-    CHECK(x.b->arenaIova.usedMib(false) == 768 && x.b->arenaIova.usedMib(true) == 954 && x.b->arenasLive() == 1);
+    CHECK(l.runBytes(0) == 964u * kMiB && l.runBytes(1) == 956u * kMiB);
+    CHECK(x.b->arenaIova.usedMib(false) == 964 && x.b->arenaIova.usedMib(true) == 956 && x.b->arenasLive() == 1);
     CHECK(x.b->arenaAt(l.base) && x.b->arenaAt(l.base + l.runBytes(0) - 1) && x.b->arenaAt(l.base2) && x.b->arenaAt(l.base2 + l.runBytes(1) - 1));
     CHECK(!x.b->arenaAt(l.base + l.runBytes(0)) && !x.b->arenaAt(l.base2 + l.runBytes(1)) && !x.b->arenaAt(kIovaBase));
     uint64_t pa = 0;
@@ -3124,6 +3110,7 @@ int main()
   testTwoRunSession();
   testArenaMapRefusalNotes();
   testNativeQuarantine();
+  testResidentSleepResume();
   testRestart();
   testStopNotProven();
   testRestartLimits();

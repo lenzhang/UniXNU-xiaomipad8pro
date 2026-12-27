@@ -257,7 +257,7 @@ static void residentArenaTests()
   mem.selection.avcWidth = 1920;
   mem.selection.avcHeight = 1088;
   std::vector<uint64_t> words(vsmmu::kMaxSessionTablePages * 512), uc(vsmmu::kUcPages);
-  std::vector<uint64_t> pages(188u * 1024 * 1024 / 4096);
+  std::vector<uint64_t> pages(202u * 1024 * 1024 / 4096);
   for (unsigned i = 0; i < uc.size(); ++i) uc[i] = kXnuDramBase + i * 4096ull;
   vsmmu::Tables tables{words.data(), kXnuDramBase + 0x2000000, vsmmu::kMaxSessionTablePages};
   // The arena from the window (scattered), and as the unified plan hands it out: adopted region0 pages first (the 402 MiB run
@@ -301,7 +301,7 @@ static void residentArenaTests()
       mem.encoding = nullptr;
       mem.selection.hevc = true;
       mem.selection.bitdepth = 10;
-      CHECK(core.prepareLayout(mem) && mem.layout.hevc && mem.layout.arenaBytes() == 188 * 1024 * 1024);
+      CHECK(core.prepareLayout(mem) && mem.layout.hevc && mem.layout.arenaBytes() == 202 * 1024 * 1024);
       CHECK(session::buildArena(tables, mem.layout, pages.data()));
       CHECK(session::unmapArena(tables, mem.layout.base, mem.layout.arenaBytes()));
       mem.selection.hevc = false;

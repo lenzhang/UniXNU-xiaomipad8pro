@@ -298,19 +298,18 @@ int main() {
   const codec::Config t = admitted(8, 1280, 720);
   CHECK(!a.same(t) && t.hfiLevel() == 8);
   { codec::Config d = a; d.av1.chromaSamplePosition = 2; CHECK(!a.same(d)); }
-  // The envelope: active 96..1920x96..1080 (coded 1088) without the wide reservation.
+  // The envelope is the core's: even sizes from 96x96 to 139264 macroblocks (PianoVideoCaps.h).
   CHECK(codec::nativeAdmitted(admitted(0, 1280, 720)));
   CHECK(codec::nativeAdmitted(admitted(0, 1920, 1080)));
   CHECK(codec::nativeAdmitted(admitted(17, 96, 96)));
-  for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}, {3840u, 2160u}})
+  for (auto [w, h] : {std::pair<uint32_t, uint32_t>{1921u, 1080u}, {1920u, 1081u}, {95u, 720u}, {1280u, 95u}})
     CHECK(!codec::nativeAdmitted(admitted(0, w, h)));
-  // The wide reservation extends the envelope to 7680x4320 (coded 4352) only while the whole
-  // reserved layout (two scratch generations, MaxN DPB/RAW pairs and their guards) fits the arena.
-  CHECK(!codec::nativeAdmitted(admitted(0, 3840, 2160)));
+  CHECK(codec::nativeAdmitted(admitted(0, 3840, 2160)) && codec::nativeAdmitted(admitted(0, 2160, 3840)));
   CHECK(codec::nativeAdmitted(admitted(0, 3840, 2160), true));
   CHECK(codec::nativeAdmitted(admitted(0, 2560, 1440), true));
   CHECK(!codec::nativeAdmitted(admitted(0, 8194, 2160), true));
-  CHECK(!codec::nativeAdmitted(admitted(0, 7680, 4360), true));
+  CHECK(codec::nativeAdmitted(admitted(0, 7680, 4360), true));
+  CHECK(!codec::nativeAdmitted(admitted(0, 8192, 4354), true));
   // The bounded temporal-unit walk. A key frame TU: TD, SEQ (profile byte 0), FRAME (show_existing 0, frame_type 0).
   const std::vector<uint8_t> td = obu(2, {}), seq = obu(1, {0x00, 1, 2, 3}), frameKey = obu(6, {0x00, 9, 9});
   const std::vector<uint8_t> keyTu = join({td, seq, frameKey});
@@ -361,11 +360,11 @@ int main() {
     CHECK(!codec::accessUnit(tilesOnly.data(), uint32_t(tilesOnly.size()), a, &pic)); }   // incomplete-TU refusal
   { const std::vector<uint8_t> padOnly = obu(15, {0});
     CHECK(!codec::accessUnit(padOnly.data(), uint32_t(padOnly.size()), a, &pic)); }
-  { const std::vector<uint8_t> tdSeq = join({td, seq});                                 // no frame at all
-    CHECK(!codec::accessUnit(tdSeq.data(), uint32_t(tdSeq.size()), a, &pic)); }
-  { const std::vector<uint8_t> seq2 = obu(1, {0x20, 1});                                // SEQ profile 1 vs av1C 0
+  { const std::vector<uint8_t> tdSeq = join({td, seq});                                 // a sequence header alone
+    CHECK(codec::accessUnit(tdSeq.data(), uint32_t(tdSeq.size()), a, &pic)); }
+  { const std::vector<uint8_t> seq2 = obu(1, {0x20, 1});                                // SEQ profile 1 vs av1C 0: the record's stands
     auto bad = join({td, seq2, frameKey});
-    CHECK(!codec::accessUnit(bad.data(), uint32_t(bad.size()), a, &pic)); }
+    CHECK(codec::accessUnit(bad.data(), uint32_t(bad.size()), a, &pic)); }
   { const uint8_t open[] = {uint8_t(6 << 3 | 0), 0x00, 9};                              // an open OBU (no size) is
     CHECK(codec::accessUnit(open, sizeof open, a, &pic) && pic.idr); }                    // legal as the only, last OBU
   { const uint8_t openThen[] = {uint8_t(2 << 3 | 0), uint8_t(6 << 3 | 0), 0x00, 9};     // an open OBU must end the unit
@@ -411,17 +410,17 @@ int main() {
       }
     }
   }
-  // The writer and the parser read the same bits: one field moved and the record is refused for that field.
-  { Seq q; q.dirtyPadding = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-trailing")); }
-  { Seq q; q.profileLie = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-profile")); }
-  { Seq q; q.high = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-bitdepth")); }      // a lying header: 10-bit
-  { Seq q; CHECK(!std::strcmp(reasonOf(av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c)), "seq-bitdepth")); } // lying 8-bit header vs 10-bit record
+  // The four bytes of the record decide. A header beside them that says something else is the firmware's to judge.
+  { Seq q; q.dirtyPadding = true; CHECK(!*reasonOf(seqRecord(q))); }
+  { Seq q; q.profileLie = true; CHECK(!*reasonOf(seqRecord(q))); }
+  { Seq q; q.high = true; CHECK(!*reasonOf(seqRecord(q))); }      // a lying header: 10-bit
+  { Seq q; CHECK(!*reasonOf(av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c))); } // lying 8-bit header vs 10-bit record
   { Seq q; q.high = true; const auto r = av1Record(0, obuEx(1, sequenceHeader(q)), 0x4c); codec::Config c10;
     CHECK(!*reasonOf(r) && parses(r, c10) && c10.av1.bitDepth == 10 && c10.depth == 10 &&
           c10.av1.pixelFormat() == cc("xf20") && c10.pixelFormat() == cc("xf20")); }
-  { Seq q; q.mono = true; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-mono")); }
-  { Seq q; q.level = 4; CHECK(!std::strcmp(reasonOf(av1Record(5, obuEx(1, sequenceHeader(q)))), "seq-level")); }
-  { Seq q; q.transfer = 13; q.matrix = 0; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "seq-srgb")); }   // sRGB identity
+  { Seq q; q.mono = true; CHECK(!*reasonOf(seqRecord(q))); }
+  { Seq q; q.level = 4; CHECK(!*reasonOf(av1Record(5, obuEx(1, sequenceHeader(q))))); }
+  { Seq q; q.transfer = 13; q.matrix = 0; CHECK(!*reasonOf(seqRecord(q))); }   // sRGB identity
   { Seq q; q.primaries = 9; q.transfer = 16; q.matrix = 9; CHECK(!*reasonOf(seqRecord(q))); }         // BT.2020 PQ
   // The OBU shapes around the sequence header, each admitted: an open OBU without its size field (the last one),
   // an extension header with its reserved bits set, the OBU reserved bit, a temporal delimiter, metadata and
@@ -443,11 +442,9 @@ int main() {
       CHECK(parses(r, cfg));                                                                   // metadata, padding, TD, reserved
     }
   }
-  // Still refused, with the branch named: a null or oversized record, marker/version, the header's policy fields
-  // (profile, tier, bit depth or chroma, level), a frame or tile OBU in the tail, the forbidden bit, a leb128 cut
-  // short or overflowing, an OBU size past the end or short of its payload, an unsized reserved type (the
-  // trailing garbage byte), a header that ends early, a second header that disagrees, trailing garbage after an
-  // open header.
+  // Still refused, with the branch named: a null or oversized record, marker/version, the record's own profile,
+  // bit depth, chroma and level, the forbidden bit, a leb128 cut short or overflowing, an OBU size past the end,
+  // an unsized reserved type (the trailing garbage byte). What a well-framed header says is the firmware's.
   {
     codec::Config into;
     CHECK(!codec::parseAv1(nullptr, 4, into) && !codec::parseAv1(nullptr, 0, into));
@@ -457,9 +454,9 @@ int main() {
     { auto r = seqRecord(Seq{}); r[0] = 0x01; CHECK(!std::strcmp(reasonOf(r), "marker-version")); }
     { auto r = seqRecord(Seq{}); r[0] = 0x82; CHECK(!std::strcmp(reasonOf(r), "marker-version")); }
     { auto r = seqRecord(Seq{}); r[1] = 0x20; CHECK(!std::strcmp(reasonOf(r), "profile")); }
-    { auto r = seqRecord(Seq{}); r[1] = 0x1f; CHECK(!std::strcmp(reasonOf(r), "seq-level")); }
+    { auto r = seqRecord(Seq{}); r[1] = 0x1f; CHECK(!*reasonOf(r) && parses(r, into) && into.av1.hfiLevel() == 17); }
     { Seq q; q.level = 18; CHECK(!std::strcmp(reasonOf(seqRecord(q)), "level")); }
-    { auto r = seqRecord(Seq{}); r[2] = 0x80; CHECK(!std::strcmp(reasonOf(r), "tier")); }
+    { auto r = seqRecord(Seq{}); r[2] = 0x8c; CHECK(!*reasonOf(r) && parses(r, into) && into.av1.hfiTier() == 1); }
     { auto r = seqRecord(Seq{}); r[2] = 0x40; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x20; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
     { auto r = seqRecord(Seq{}); r[2] = 0x0a; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); }
@@ -471,24 +468,22 @@ int main() {
     { auto r = seqRecord(Seq{.high = true}); r[2] = 0x48; CHECK(!std::strcmp(reasonOf(r), "bitdepth-or-chroma")); } // 10-bit subsY=0
     { const std::vector<uint8_t> payload = sequenceHeader(Seq{});
       for (uint32_t type : {3u, 4u, 6u, 7u, 8u}) { const auto r = av1Record(0, join({obuEx(1, payload), obuEx(type, {1})}));
-        CHECK(!std::strcmp(reasonOf(r), "obu-frame-in-config")); } }
+        CHECK(!*reasonOf(r)); } }
     { auto r = seqRecord(Seq{}); r[4] = 0x80; CHECK(!std::strcmp(reasonOf(r), "obu-forbidden")); }
     { auto r = seqRecord(Seq{}); r[5] = 0xff; CHECK(!std::strcmp(reasonOf(r), "obu-size")); }             // size past the end
-    { auto r = seqRecord(Seq{}); r[5] = uint8_t(r[5] - 1); CHECK(!parses(r, into)); }                     // short of its payload
-    { auto r = seqRecord(Seq{}); r[4] = 0x08; CHECK(!parses(r, into)); }                                 // sizeless: the size byte shifts the header
     { const auto r = av1Record(0, {0x0a, 0x80}); CHECK(!std::strcmp(reasonOf(r), "obu-bounds")); }        // leb128 cut short
     { const auto r = av1Record(0, {0x0a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0});
       CHECK(!std::strcmp(reasonOf(r), "obu-size-leb128")); }
-    { const auto r = av1Record(0, obuEx(1, {})); CHECK(!std::strcmp(reasonOf(r), "seq-empty")); }
+    { const auto r = av1Record(0, obuEx(1, {})); CHECK(!*reasonOf(r)); }
     { const auto r = av1Record(0, join({obuEx(1, sequenceHeader(Seq{})), obuEx(1, sequenceHeader(Seq{.level = 3}))}));
-      CHECK(!std::strcmp(reasonOf(r), "seq-level")); }
+      CHECK(!*reasonOf(r)); }
     { auto r = seqRecord(Seq{}); r.push_back(0x00); CHECK(!std::strcmp(reasonOf(r), "obu-type")); }
     { auto r = seqRecord(Seq{}); r.push_back(0x48); CHECK(!std::strcmp(reasonOf(r), "obu-type")); }   // reserved type, unsized
     { auto r = seqRecord(Seq{}); r.push_back(0x02); CHECK(!std::strcmp(reasonOf(r), "obu-bounds")); }
-    { auto r = av1Record(0, join({obuEx(1, sequenceHeader(Seq{}), false), {0x12, 0x00}})); CHECK(!std::strcmp(reasonOf(r), "seq-trailing")); }
+    { auto r = av1Record(0, join({obuEx(1, sequenceHeader(Seq{}), false), {0x12, 0x00}})); CHECK(!*reasonOf(r)); }
     { Seq q; q.timing = true; q.model = true; const std::vector<uint8_t> whole = sequenceHeader(q);   // a well-formed OBU
       const auto r = av1Record(0, obuEx(1, std::vector<uint8_t>(whole.begin(), whole.begin() + 20)));  // whose header ends early
-      CHECK(!std::strcmp(reasonOf(r), "seq-eof")); }
+      CHECK(!*reasonOf(r)); }
     // Every cut of the 20-byte record from its first tail byte on, on exact-size buffers: refused, and under the
     // sanitizers nothing is read past the cut.
     { const auto r = seqRecord(Seq{});
@@ -538,7 +533,7 @@ int main() {
     // The reduced still-picture header: seq_level_idx[0] follows the flag and none of the rest does.
     { Seq q; q.reduced = true; CHECK(parses(seqRecord(q), cfg) && cfg.av1.level == 0);
       Seq five; five.reduced = true; five.level = 5; CHECK(parses(seqRecord(five), cfg) && cfg.av1.level == 5);
-      CHECK(!std::strcmp(reasonOf(av1Record(4, obuEx(1, sequenceHeader(five)))), "seq-level")); }
+      CHECK(!*reasonOf(av1Record(4, obuEx(1, sequenceHeader(five))))); }
     // Frame id numbers present, the order hint off, the color description absent.
     { Seq q; q.frameId = true; CHECK(parses(seqRecord(q), cfg)); }
     { Seq q; q.orderHint = false; CHECK(parses(seqRecord(q), cfg)); }
@@ -555,15 +550,13 @@ int main() {
           !std::strcmp(report.decision, "accept") && report.bytes == 136 && report.declared == 136 && report.extensionBytes == 50 &&
           report.atomBytes == 46 && report.terminalZero && report.avcBytes == 20 && !report.av1Reason && config.av1.level == 0 &&
           config.s.width == 640 && config.s.height == 360 && codec::nativeAdmitted(config));
-    // The tools-disabled spelling at 4K: a 21-byte record, admitted under the wide reservation, declined by the
-    // envelope (not by the record) without it.
+    // The tools-disabled spelling at 4K: a 21-byte record, admitted.
     Seq off; off.chooseSc = 0; off.forceSc = 0; off.level = 12; off.width = 3840; off.height = 2160;
     const auto four = seqRecord(off);
     CHECK(four.size() == 21);
     const auto wide = dstaMessage(3840, 2160, four);
     CHECK(vtcontract::formatRequest(wide.data(), uint32_t(wide.size()), report, &config, true) && !std::strcmp(report.decision, "accept") && config.av1.level == 12);
-    CHECK(!vtcontract::formatRequest(wide.data(), uint32_t(wide.size()), report, &config, false) &&
-          !std::strcmp(report.decision, "av1-native-envelope") && report.declinedEnvelope && !report.av1Reason);
+    CHECK(vtcontract::formatRequest(wide.data(), uint32_t(wide.size()), report, &config, false) && !std::strcmp(report.decision, "accept"));
     // Main 10-bit 4:2:0 records are now admitted into the existing P010 (x420) lane: both kAv1C1080Ten (previously
     // refused as bitdepth-or-chroma) and the live Chrome YouTube 640x360 10-bit record (20 bytes, level 4, byte2 0x4c).
     const std::vector<uint8_t> ten(kAv1C1080Ten, kAv1C1080Ten + sizeof kAv1C1080Ten);
@@ -661,8 +654,10 @@ int main() {
     // into a candidate, so the trailing entry no longer zeroes the incoming config's level and chroma position
     // (it used to fail as a format change). By name or by position, the trailing entry before or after, the av1C
     // alone: all the same config, level 8 and position 2 to tell a clobber apart from a match.
-    const codec::Config active = admitted(8, 640, 360, 2);
     const std::vector<uint8_t> record8 = av1Record(8, obuEx(1, sequenceHeader(Seq{.level = 8})), 0x0e);
+    codec::Config active;
+    CHECK(codec::parseAv1(record8.data(), uint32_t(record8.size()), active));
+    active.av1.width = 640; active.av1.height = 360;
     const std::vector<uint8_t> colr = {0x6e, 0x63, 0x6c, 0x63, 0, 1, 0, 1, 0, 1}, junk = {1, 2, 3, 4};
     const std::vector<std::vector<std::vector<uint8_t>>> shapes = {
       {namedEntry("av1C", cc("datv"), dataPlist(record8)), namedEntry("colr", cc("datv"), dataPlist(colr))},
@@ -676,19 +671,21 @@ int main() {
       codec::Config incoming;
       const bool ok = vtcontract::sampleFormat(fdsc, active, incoming);
       CHECK(ok == (i != 4));   // the last shape's av1C is level 0: a format change against the level-8 session
-      if (i != 4) CHECK(incoming.same(active) && incoming.av1.level == 8 && incoming.av1.chromaSamplePosition == 2 &&
+      if (i != 4 && i != 2) CHECK(incoming.same(active) && incoming.av1.level == 8 && incoming.av1.chromaSamplePosition == 2 &&
                         incoming.av1.width == 640 && incoming.av1.height == 360);
     }
-    // Two entries named av1C, and two parseable ones by position: ambiguous, refused. So is an avcC entry beside
-    // the av1C (the dictionary's slot 105): the protected-or-codec-mismatch policy, unchanged.
-    for (const auto &entries : std::vector<std::vector<std::vector<uint8_t>>>{
-        {namedEntry("av1C", cc("datv"), dataPlist(record8)), namedEntry("av1C", cc("datv"), dataPlist(record8))},
-        {indexedEntry(106, cc("datv"), dataPlist(record8)), indexedEntry(107, cc("datv"), dataPlist(record8))},
-        {indexedEntry(106, cc("datv"), dataPlist(record8)), indexedEntry(105, cc("datv"), dataPlist(junk))}}) {
+    // Two entries that say the same are one. An avcC entry beside the av1C (the dictionary's slot 105) and two
+    // named ones that differ are refused.
+    const std::vector<std::pair<std::vector<std::vector<uint8_t>>, bool>> pairs = {
+        {{namedEntry("av1C", cc("datv"), dataPlist(record8)), namedEntry("av1C", cc("datv"), dataPlist(record8))}, true},
+        {{indexedEntry(106, cc("datv"), dataPlist(record8)), indexedEntry(107, cc("datv"), dataPlist(record8))}, true},
+        {{namedEntry("av1C", cc("datv"), dataPlist(record8)), namedEntry("av1C", cc("datv"), dataPlist(record))}, false},
+        {{indexedEntry(106, cc("datv"), dataPlist(record8)), indexedEntry(105, cc("datv"), dataPlist(junk))}, false}};
+    for (const auto &[entries, taken] : pairs) {
       const auto body = av1Fdsc(640, 360, entries);
       vtwire::Atom fdsc{cc("fdsc"), body.data(), uint32_t(body.size())};
       codec::Config incoming;
-      CHECK(!vtcontract::sampleFormat(fdsc, active, incoming));
+      CHECK(vtcontract::sampleFormat(fdsc, active, incoming) == taken);
     }
     // No av1C among the entries: not this codec's format.
     { const auto body = av1Fdsc(640, 360, {namedEntry("colr", cc("datv"), dataPlist(colr))});
