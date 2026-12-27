@@ -1,0 +1,11 @@
+{
+ "name": "direct-metal",
+ "kind": "matrix",
+ "bundle": "direct-metal",
+ "program": "piano-metal",
+ "list_args": ["--list"],
+ "run_args": ["--run", "__GTESTFILTER__"],
+ "shard_size": 1,
+ "case_timeout": 300,
+ "note": "One exact ID per shard. The child uses its CASE limit. The outer watchdog includes the harness's 60 s transport margin beyond the longest 240 s case."
+}
