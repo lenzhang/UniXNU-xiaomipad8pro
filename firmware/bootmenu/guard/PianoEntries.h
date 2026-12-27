@@ -158,7 +158,11 @@ static inline void PianoChoose(struct piano_menu *m, UNIXNU_CONFIG *c, const cha
         (unsigned)c->DefaultIndex, (int)c->Timeout, &m->session.handoff, &m->session.guard,
         m->session.has_prev);
     c->DefaultIndex = d.default_index;
-    c->Timeout = d.menu_countdown_sec;
+    // Piano encodes a persistent Ubuntu preference in the same target
+    // field as a one-shot. Only the latter requests immediate handoff.
+    if (!(m->session.handoff.target == STAGE0_ID_LINUX &&
+          !m->session.handoff.request_target && d.menu_countdown_sec == 0))
+        c->Timeout = d.menu_countdown_sec;
     if (d.notice) m->notice = d.notice;
     UINTN automatic = PianoAuto(m, c);
     m->no_auto = automatic == c->EntryCount;

@@ -193,5 +193,15 @@ int main(void)
         assert(both[0].Volume==1+staged && both[1].Type==UniXNUEntryAction);
         assert(both[1].Action==UniXNUActionFastboot);
     }
+    // A default is not a one-shot. Both select Ubuntu, only a one-shot
+    // should skip the configured picker countdown.
+    in.flag=piano_bootflag_encode(0,PIANO_DEF_F_UBUNTU);
+    out=piano_select(&in);
+    piano_selector_publish(page,&in,&out,0);
+    memcpy(list,src,sizeof(list));
+    UNIXNU_CONFIG normal={list,ARRAY_SIZE(src),0,15,3,1};
+    assert(!PianoDiscover(&menu,&normal,0,page,NULL));
+    PianoChoose(&menu,&normal,ids);
+    assert(PianoUbuntu(&list[normal.DefaultIndex]) && normal.Timeout==3);
     puts("selector, discovery, recovery, ADT/FDT, full menu and tools: ok");
 }
