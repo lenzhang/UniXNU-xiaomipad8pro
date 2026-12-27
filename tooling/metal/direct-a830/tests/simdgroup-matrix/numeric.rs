@@ -417,3 +417,36 @@ fn runtime_transpose() {
         }
     }
 }
+
+#[test]
+fn dawn_f16_f32() {
+    let bc = fixture("dawn.air");
+    let vectors = String::from_utf8(fixture("dawn.tsv")).unwrap();
+    let mut ids = std::collections::BTreeSet::new();
+    for row in vectors.lines() {
+        let mut fields = row.split('\t');
+        let name = fields.next().unwrap();
+        let kernel = fields.next().unwrap();
+        assert!(ids.insert(name));
+        let mut data = fields.map(unhex);
+        let input = data.next().unwrap();
+        let initial = data.next().unwrap();
+        let expected = data.next().unwrap();
+        assert_eq!(
+            (input.len(), initial.len(), expected.len()),
+            (256, 256, 256)
+        );
+        let mut c = Case {
+            name: name.into(),
+            kernel: kernel.into(),
+            ..Case::default()
+        };
+        if kernel.starts_with("ab_") {
+            c.members = vec![(input, vec![]), (initial, vec![])];
+        } else {
+            c.buffers = vec![(0, input, vec![]), (1, initial, vec![])];
+        }
+        replay(&bc, &c, &expected);
+    }
+    assert_eq!(ids.len(), 16);
+}
