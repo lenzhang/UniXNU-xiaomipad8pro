@@ -1,0 +1,326 @@
+diff --git a/uefi/pianoPkg/Library/KeypadDeviceLib/KeypadDeviceLib.c b/uefi/pianoPkg/Library/KeypadDeviceLib/KeypadDeviceLib.c
+index a806ea0..09f982e 100755
+--- a/uefi/pianoPkg/Library/KeypadDeviceLib/KeypadDeviceLib.c
++++ b/uefi/pianoPkg/Library/KeypadDeviceLib/KeypadDeviceLib.c
+@@ -48,9 +48,9 @@ KeySetState (
+ 
+   if (UnicodeChar && UnicodeChar < 0x7f) {
+     if (Value) {
+-      BitmapSet(gBitmapUnicodeChars, ScanCode);
++      BitmapSet(gBitmapUnicodeChars, UnicodeChar);
+     } else {
+-      BitmapClear(gBitmapUnicodeChars, ScanCode);
++      BitmapClear(gBitmapUnicodeChars, UnicodeChar);
+     }
+   }
+ }
+@@ -156,22 +156,53 @@ LibKeyUpdateKeyStatus (
+ #define KEY_DOWN   BIT1
+ #define KEY_POWER  BIT2
+ 
+-STATIC UINT16  mPonApid;
+-STATIC UINT16  mGpioApid;
++STATIC UINT16  mPonApid = 0xFFFF;   /* v6: 0xFFFF = not mapped */
++STATIC UINT16  mGpioApid = 0xFFFF;
+ STATIC BOOLEAN mKeysReady;
++STATIC BOOLEAN mFirstDelta;   /* v5: clamp the first KeypadDeviceGetKeys Delta */
++/* v6 (agy v5-all5 Sec 4.2) bring-up diagnostics, exported by KeypadDeviceGetDiag(): */
++STATIC BOOLEAN mPonFallback;
++STATIC BOOLEAN mGpioFallback;
++STATIC UINT8   mRawPon;
++STATIC UINT8   mRawGpio;
+ 
+ STATIC KEY_CONTEXT_PRIVATE KeyContextVolumeUp   = { .Mask = KEY_UP };
+ STATIC KEY_CONTEXT_PRIVATE KeyContextVolumeDown = { .Mask = KEY_DOWN };
+ STATIC KEY_CONTEXT_PRIVATE KeyContextPower      = { .Mask = KEY_POWER };
+ STATIC KEY_CONTEXT_PRIVATE *KeyList[] = { &KeyContextVolumeUp, &KeyContextVolumeDown, &KeyContextPower };
+ 
++//
++// v5: take the LAST CNFG==0 (EE0-owned) matching APID, exactly like the
++// real-hardware-verified selector's EarlyKeys.c FindApid
++// (bootselect/EarlyKeys.c:21-30). The first match is not authoritative: SPMI
++// table entries ahead of the enabled one may carry a shadow CNFG of 0, and
++// binding such a dead APID makes every read return RDATA0 = 0x00 - which for
++// the active-low Vol+ (PPID 0x18D, bit0) reads as "pressed" forever, a ghost
++// SCAN_LEFT that jumps the menu to the bottom entry while the real key (a
++// later APID) never responds.
++//
++// v6 (agy v5-all5 Sec 4.2): when the WHOLE table has no CNFG==0 entry for this
++// Ppid (some driver re-armed the CNFG owner bits), fall back to the LAST Ppid
++// match regardless of CNFG. The keys are read through the SPMI OBSERVER
++// channel (ARB_OBSV), which is read-only and hardware-legal through any EE's
++// observer slot - parity with UniXNULib PianoBootFlag.c FindSdam, which keeps
++// the last match when no CNFG==0 entry exists. *Fallback reports which of the
++// two mappings happened.
++//
+ STATIC
+ BOOLEAN
+ FindApid (
+-  UINT16  Ppid,
+-  UINT32  Count,
+-  UINT16 *Apid)
++  UINT16   Ppid,
++  UINT32   Count,
++  UINT16  *Apid,
++  BOOLEAN *Fallback)
+ {
++  BOOLEAN Found    = FALSE;
++  BOOLEAN AnyMatch = FALSE;
++  UINT16  LastAny  = 0;
++
++  *Fallback = FALSE;
++
+   for (UINT32 Index = 0; Index < Count; Index++) {
+     UINT32 Map = MmioRead32 (ARB_CORE + 0x2000 + 4 * Index);
+ 
+@@ -179,13 +210,22 @@ FindApid (
+       continue;
+     }
+ 
++    AnyMatch = TRUE;
++    LastAny  = (UINT16)Index;
++
+     if ((MmioRead32 (ARB_CNFG + 4 * Index) & 7) == 0) {
+       *Apid = (UINT16)Index;
+-      return TRUE;
++      Found = TRUE;
+     }
+   }
+ 
+-  return FALSE;
++  if (!Found && AnyMatch) {
++    *Apid     = LastAny;
++    *Fallback = TRUE;
++    return TRUE;
++  }
++
++  return Found;
+ }
+ 
+ STATIC
+@@ -199,6 +239,17 @@ ReadByte (
+ 
+   // EXT_READL, one byte
+   MmioWrite32 (Channel, (1U << 27) | ((UINT32)Address << 4));
++#if defined (__aarch64__)
++  // v5: dsb sy so the command write has COMPLETED before the first Status
++  // read. The UEFI Device-nGnRE mapping allows posted writes; without the
++  // barrier a stale ST_DONE=1 from the previous transaction can be read as
++  // this one's completion and the previous (garbage) RDATA0 is returned.
++  __asm__ volatile ("dsb sy" ::: "memory");
++#else
++  // No barrier on non-AArch64 hosts; piano only ever builds AArch64.
++#endif
++  (VOID)MmioRead32 (Channel + 0x08);
++  MicroSecondDelay (1);
+ 
+   for (UINTN Try = 0; Try < 1000; Try++) {
+     UINT32 Status = MmioRead32 (Channel + 0x08);
+@@ -222,13 +273,36 @@ STATIC
+ UINT32
+ ReadKeys ()
+ {
+-  UINT8 Pon, Gpio;
++  UINT8  Pon1, Gpio1, Pon2, Gpio2;
++  UINT32 First, Second;
+ 
+-  if (!mKeysReady || !ReadByte (mPonApid, 0x10, &Pon) || !ReadByte (mGpioApid, 0x10, &Gpio)) {
++  if (!mKeysReady) {
+     return 0;
+   }
+ 
+-  return ((Pon & 0x80) ? KEY_POWER : 0) | ((Pon & 0x40) ? KEY_DOWN : 0) | ((Gpio & 1) ? 0 : KEY_UP);
++  if (!ReadByte (mPonApid, 0x10, &Pon1) || !ReadByte (mGpioApid, 0x10, &Gpio1)) {
++    return 0;
++  }
++
++  // v6: keep the latest raw readings for KeypadDeviceGetDiag().
++  mRawPon  = Pon1;
++  mRawGpio = Gpio1;
++
++  // v5: sample twice, 50 us apart; only an identical pair is reported, so a
++  // single stale/garbled observer read cannot inject a ghost key event.
++  MicroSecondDelay (50);
++
++  if (!ReadByte (mPonApid, 0x10, &Pon2) || !ReadByte (mGpioApid, 0x10, &Gpio2)) {
++    return 0;
++  }
++
++  First  = ((Pon1 & 0x80) ? KEY_POWER : 0) | ((Pon1 & 0x40) ? KEY_DOWN : 0) | ((Gpio1 & 1) ? 0 : KEY_UP);
++  Second = ((Pon2 & 0x80) ? KEY_POWER : 0) | ((Pon2 & 0x40) ? KEY_DOWN : 0) | ((Gpio2 & 1) ? 0 : KEY_UP);
++  if (First != Second) {
++    return 0;
++  }
++
++  return First;
+ }
+ 
+ RETURN_STATUS
+@@ -243,9 +317,81 @@ KeypadDeviceConstructor ()
+     return RETURN_SUCCESS;
+   }
+ 
+-  mKeysReady = FindApid (0x013, Count, &mPonApid) && FindApid (0x18D, Count, &mGpioApid);
+-  if (!mKeysReady) {
+-    DEBUG ((EFI_D_ERROR, "%a: Failed to Find the Key Peripherals!\n", __FUNCTION__));
++  {
++    BOOLEAN PonOk  = FindApid (0x013, Count, &mPonApid, &mPonFallback);
++    BOOLEAN GpioOk = FindApid (0x18D, Count, &mGpioApid, &mGpioFallback);
++
++    mKeysReady = PonOk && GpioOk;
++    if (!mKeysReady) {
++      DEBUG ((
++        EFI_D_ERROR,
++        "%a: Failed to Find the Key Peripherals! pon apid 0x%x (fallback %d), gpio apid 0x%x (fallback %d)\n",
++        __FUNCTION__,
++        mPonApid,
++        mPonFallback,
++        mGpioApid,
++        mGpioFallback
++        ));
++    } else {
++      //
++      // v6 (agy v5-all5 Sec 4.2) one-shot bring-up diagnostic + v6r2 (lead
++      // review) anti-ghost gate. A dead APID (shadow CNFG entry, or a wrong
++      // observer-fallback pick) reads 0x00 forever; for the active-low Vol+
++      // (PPID 0x18D reg 0x10 bit0) that is "pressed forever" - the v5 ghost
++      // SCAN_LEFT. A healthy idle reads Pon 0x00 (nothing pressed) with GPIO
++      // bit0 SET (Vol+ released, pull-up), so BOTH registers reading exactly
++      // 0x00 - or a failing observer channel - means the mapping cannot be
++      // trusted: disable the keys and log instead of arming a ghost.
++      // KeypadDeviceGetDiag() exports the same values (plus the live raw
++      // readings from ReadKeys) to any module that links this library.
++      //
++      UINT8   RawPon  = 0;
++      UINT8   RawGpio = 0;
++      BOOLEAN PonReadOk  = ReadByte (mPonApid, 0x10, &RawPon);
++      BOOLEAN GpioReadOk = ReadByte (mGpioApid, 0x10, &RawGpio);
++
++      if (!PonReadOk || !GpioReadOk) {
++        mKeysReady = FALSE;
++        DEBUG ((
++          EFI_D_ERROR,
++          "%a: observer channel invalid (pon read %d, gpio read %d) - pon apid 0x%x (fallback %d), gpio apid 0x%x (fallback %d), raw pon 0x%02x raw gpio 0x%02x - keys DISABLED\n",
++          __FUNCTION__,
++          PonReadOk,
++          GpioReadOk,
++          mPonApid,
++          mPonFallback,
++          mGpioApid,
++          mGpioFallback,
++          RawPon,
++          RawGpio
++          ));
++      } else if ((RawPon == 0x00) && (RawGpio == 0x00)) {
++        mKeysReady = FALSE;
++        DEBUG ((
++          EFI_D_ERROR,
++          "%a: dead-APID signature (raw pon 0x00 AND raw gpio 0x00; active-low Vol+ would read pressed forever) - pon apid 0x%x (fallback %d), gpio apid 0x%x (fallback %d) - keys DISABLED\n",
++          __FUNCTION__,
++          mPonApid,
++          mPonFallback,
++          mGpioApid,
++          mGpioFallback
++          ));
++      } else {
++        mRawPon  = RawPon;
++        mRawGpio = RawGpio;
++        DEBUG ((
++          EFI_D_ERROR,
++          "%a: pon apid 0x%x (fallback %d), gpio apid 0x%x (fallback %d), raw pon 0x%02x raw gpio 0x%02x\n",
++          __FUNCTION__,
++          mPonApid,
++          mPonFallback,
++          mGpioApid,
++          mGpioFallback,
++          RawPon,
++          RawGpio
++          ));
++      }
++    }
+   }
+ 
+   return RETURN_SUCCESS;
+@@ -255,7 +401,9 @@ EFI_STATUS
+ EFIAPI
+ KeypadDeviceReset (KEYPAD_DEVICE_PROTOCOL *This)
+ {
+-  // Volume keys move along a row (Visor's icons), as Left and Right.
++  UINT32 Held;
++
++  // Volume keys move along a row (Visor/Neon icons), as Left and Right.
+   LibKeyInitializeKeyContext (&KeyContextVolumeUp.EfiKeyContext);
+   KeyContextVolumeUp.EfiKeyContext.KeyData.Key.ScanCode   = SCAN_LEFT;
+ 
+@@ -265,6 +413,25 @@ KeypadDeviceReset (KEYPAD_DEVICE_PROTOCOL *This)
+   LibKeyInitializeKeyContext (&KeyContextPower.EfiKeyContext);
+   KeyContextPower.EfiKeyContext.KeyData.Key.UnicodeChar   = CHAR_CARRIAGE_RETURN;
+ 
++  // Seed keys already held at reset (e.g. Vol- held through ABL/selector) so
++  // releasing them does not emit a spurious navigation or confirm event.
++  Held = ReadKeys ();
++  for (UINTN Index = 0; Index < ARRAY_SIZE (KeyList); Index++) {
++    if ((Held & KeyList[Index]->Mask) != 0) {
++      KeyList[Index]->EfiKeyContext.State     = KEYSTATE_PRESSED;
++      KeyList[Index]->EfiKeyContext.Longpress = TRUE;
++      KeyList[Index]->EfiKeyContext.Time      = MS2NS(10);
++      KeySetState (
++        KeyList[Index]->EfiKeyContext.KeyData.Key.ScanCode,
++        KeyList[Index]->EfiKeyContext.KeyData.Key.UnicodeChar,
++        TRUE
++        );
++    }
++  }
++
++  // v5: arm the first-Delta clamp (see KeypadDeviceGetKeys).
++  mFirstDelta = TRUE;
++
+   return EFI_SUCCESS;
+ }
+ 
+@@ -276,9 +443,45 @@ KeypadDeviceGetKeys (
+ {
+   UINT32  Held = ReadKeys ();
+ 
++  // v5: the keypad controller's first Delta after reset can be enormous (its
++  // "Last" counter starts at (UINT64)-1); a huge Delta would push any single
++  // glitch straight into the 100 ms auto-repeat state. Clamp the first frame
++  // (and any frame beyond 100 ms) to a nominal 20 ms step.
++  if (mFirstDelta || (Delta > MS2NS (100))) {
++    mFirstDelta = FALSE;
++    Delta = MS2NS (20);
++  }
++
+   for (UINTN Index = 0; Index < ARRAY_SIZE (KeyList); Index++) {
+     LibKeyUpdateKeyStatus (&KeyList[Index]->EfiKeyContext, KeypadReturnApi, (Held & KeyList[Index]->Mask) != 0, Delta);
+   }
+ 
+   return EFI_SUCCESS;
+ }
++
++//
++// v6 (agy v5-all5 Sec 4.2): one-call snapshot of the bring-up diagnostics. Any
++// module that links KeypadDeviceLib (e.g. a boot-log probe in UniXNULib) can
++// record PonApid/GpioApid, the observer-fallback flags and the raw PON/GPIO
++// register reads without touching the SPMI tables itself.
++//
++EFI_STATUS
++EFIAPI
++KeypadDeviceGetDiag (
++  KEYPAD_DEVICE_DIAG *Diag
++  )
++{
++  if (Diag == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  Diag->PonApid      = mPonApid;
++  Diag->GpioApid     = mGpioApid;
++  Diag->KeysReady    = mKeysReady;
++  Diag->PonFallback  = mPonFallback;
++  Diag->GpioFallback = mGpioFallback;
++  Diag->RawPon       = mRawPon;
++  Diag->RawGpio      = mRawGpio;
++
++  return EFI_SUCCESS;
++}

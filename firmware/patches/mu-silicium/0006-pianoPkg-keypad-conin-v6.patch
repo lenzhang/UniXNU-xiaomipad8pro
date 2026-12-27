@@ -1,0 +1,104 @@
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.c b/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.c
+index b8b94b5..78ec7e1 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.c
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.c
+@@ -18,6 +18,7 @@
+ #include <Library/DebugLib.h>
+ 
+ #include <Configuration/BootDevices.h>
++#include <Guid/ConsoleInDevice.h>
+ 
+ //
+ // Function prototypes
+@@ -303,12 +304,25 @@ KeypadControllerDriverStart (
+   //
+   // Install protocol interfaces for the keypad device.
+   //
+-  Status = gBS->InstallMultipleProtocolInterfaces (&Controller, &gEfiSimpleTextInProtocolGuid, &ConsoleIn->ConIn, &gEfiSimpleTextInputExProtocolGuid, &ConsoleIn->ConInEx, NULL);
++  // Piano v6 (agy v5-all5 Sec 4.2 #4A): gEfiConsoleInDeviceGuid is installed
++  // atomically with SimpleTextIn/TextInEx (the marker pattern Mu's own
++  // OnScreenKeyboardDxe uses). ConSplitterDxe's ConIn driver binding only
++  // supports a handle that carries gEfiConsoleInDeviceGuid
++  // (ConSplitterConInDriverBindingSupported -> ConSplitterSupported opens
++  // that GUID); without the marker the keypad's SimpleTextIn is never merged
++  // into gST->ConIn and the physical volume/power keys never reach the menu,
++  // no matter how many ConnectController passes run. With the marker present
++  // before Start returns, CoreConnectSingleController's do/while loop re-tests
++  // ConSplitter's binding in the SAME ConnectController call and binds it.
++  //
++  Status = gBS->InstallMultipleProtocolInterfaces (&Controller, &gEfiSimpleTextInProtocolGuid, &ConsoleIn->ConIn, &gEfiSimpleTextInputExProtocolGuid, &ConsoleIn->ConInEx, &gEfiConsoleInDeviceGuid, NULL, NULL);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "Failed to Install Keypad Protocol! Status = %r\n", Status));
+     goto CleanUp;
+   }
+ 
++  DEBUG ((EFI_D_ERROR, "KeypadDxe: SimpleTextIn + gEfiConsoleInDeviceGuid installed on the keypad handle (ConSplitter can merge it into gST->ConIn)\n"));
++
+   goto exit;
+ 
+ CleanUp:
+@@ -384,9 +398,10 @@ KeypadControllerDriverStop (
+   }
+ 
+   //
+-  // Uninstall the SimpleTextIn and SimpleTextInEx protocols
++  // Uninstall the SimpleTextIn, SimpleTextInEx and ConsoleInDevice protocols
++  // (v6: the marker goes away with the device so ConSplitter drops it too)
+   //
+-  Status = gBS->UninstallMultipleProtocolInterfaces (Controller, &gEfiSimpleTextInProtocolGuid, &ConsoleIn->ConIn, &gEfiSimpleTextInputExProtocolGuid, &ConsoleIn->ConInEx, NULL);
++  Status = gBS->UninstallMultipleProtocolInterfaces (Controller, &gEfiSimpleTextInProtocolGuid, &ConsoleIn->ConIn, &gEfiSimpleTextInputExProtocolGuid, &ConsoleIn->ConInEx, &gEfiConsoleInDeviceGuid, NULL, NULL);
+   if (EFI_ERROR (Status)) {
+     DEBUG ((EFI_D_ERROR, "Failed to Remove Keypad Protocol! Status = %r\n", Status));
+     goto exit;
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
+index 464e084..ef2b4dc 100644
+--- a/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KeypadDxe/KeypadDxe.inf
+@@ -32,6 +32,7 @@
+ 
+ [Packages]
+   MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
+   SiliciumPkg/SiliciumPkg.dec
+ 
+ [LibraryClasses]
+@@ -48,3 +49,6 @@
+   gEfiSimpleTextInputExProtocolGuid             ## BY_START
+   gKeypadDeviceProtocolGuid
+   gEfiDevicePathProtocolGuid
++
++[Guids]
++  gEfiConsoleInDeviceGuid                       ## PRODUCES (v6: ConSplitter ConIn marker, agy v5-all5 4.2)
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/Library/KeypadDeviceLib.h b/Silicon/Silicium/SiliciumPkg/Include/Library/KeypadDeviceLib.h
+index 1564ebf..c9241a7 100644
+--- a/Silicon/Silicium/SiliciumPkg/Include/Library/KeypadDeviceLib.h
++++ b/Silicon/Silicium/SiliciumPkg/Include/Library/KeypadDeviceLib.h
+@@ -14,6 +14,28 @@ KeypadDeviceGetKeys (
+   UINT64                  Delta
+   );
+ 
++//
++// Piano v6 (agy v5-all5 Sec 4.2): bring-up diagnostics snapshot of the piano
++// KeypadDeviceLib (volume/power keys through the SPMI observer channel).
++// Implemented in pianoPkg/Library/KeypadDeviceLib; the landing build must
++// carry both halves of the change together.
++//
++typedef struct {
++  UINT16  PonApid;      // SPMI APID mapped to PPID 0x013 (PON); 0xFFFF = unmapped
++  UINT16  GpioApid;     // SPMI APID mapped to PPID 0x18D (GPIO); 0xFFFF = unmapped
++  BOOLEAN KeysReady;    // both peripherals mapped
++  BOOLEAN PonFallback;  // TRUE: no CNFG==0 entry; last Ppid match used (observer read-only)
++  BOOLEAN GpioFallback; // TRUE: no CNFG==0 entry; last Ppid match used (observer read-only)
++  UINT8   RawPon;       // latest raw PON peripheral register 0x10 read
++  UINT8   RawGpio;      // latest raw GPIO peripheral register 0x10 read
++} KEYPAD_DEVICE_DIAG;
++
++EFI_STATUS
++EFIAPI
++KeypadDeviceGetDiag (
++  KEYPAD_DEVICE_DIAG *Diag
++  );
++
+ typedef enum {
+   KEYSTATE_RELEASED,
+   KEYSTATE_PRESSED,
