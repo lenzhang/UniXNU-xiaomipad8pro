@@ -149,6 +149,85 @@ bool piano_nam_air_render_pipeline_reflection(const PianoNamAirLibrary*, const v
 }
 @end
 
+// NAMLibraryAir.rs writes what is read here: every key has one type, and what an argument does not have is left out.
+static uint64_t directJsonU64(NSDictionary* json, NSString* key)
+{
+    return [json[key] unsignedLongLongValue];
+}
+
+static NAMDirectStructType* directBuildStructType(NSDictionary* json);
+
+static NAMDirectTextureReferenceType* directBuildTextureReferenceType(NSDictionary* json)
+{
+    if (!json)
+        return nil;
+    auto* type = [NAMDirectTextureReferenceType new];
+    type->_textureDataType = MTLDataType(directJsonU64(json, @"dataType"));
+    type->_textureType = MTLTextureType(directJsonU64(json, @"textureType"));
+    type->_access = MTLBindingAccess(directJsonU64(json, @"access"));
+    type->_depthTexture = [json[@"depth"] boolValue];
+    return type;
+}
+
+static NAMDirectArrayType* directBuildArrayType(NSDictionary* json);
+
+static NAMDirectPointerType* directBuildPointerType(NSDictionary* json)
+{
+    if (!json)
+        return nil;
+    auto* type = [NAMDirectPointerType new];
+    type->_elementType = MTLDataType(directJsonU64(json, @"elementType"));
+    type->_access = MTLBindingAccess(directJsonU64(json, @"access"));
+    type->_alignment = NSUInteger(directJsonU64(json, @"alignment"));
+    type->_dataSize = NSUInteger(directJsonU64(json, @"size"));
+    type->_elementIsArgumentBuffer = [json[@"argumentBuffer"] boolValue];
+    type->_elementStructType = directBuildStructType(json[@"struct"]);
+    type->_elementArrayType = directBuildArrayType(json[@"array"]);
+    return type;
+}
+
+static NAMDirectArrayType* directBuildArrayType(NSDictionary* json)
+{
+    if (!json)
+        return nil;
+    auto* type = [NAMDirectArrayType new];
+    type->_elementType = MTLDataType(directJsonU64(json, @"elementType"));
+    type->_arrayLength = NSUInteger(directJsonU64(json, @"length"));
+    type->_stride = NSUInteger(directJsonU64(json, @"stride"));
+    type->_argumentIndexStride = NSUInteger(directJsonU64(json, @"argumentIndexStride"));
+    type->_elementStructType = directBuildStructType(json[@"struct"]);
+    type->_elementArrayType = directBuildArrayType(json[@"array"]);
+    type->_elementPointerType = directBuildPointerType(json[@"pointer"]);
+    type->_elementTextureReferenceType = directBuildTextureReferenceType(json[@"texture"]);
+    return type;
+}
+
+static NAMDirectStructType* directBuildStructType(NSDictionary* json)
+{
+    if (!json)
+        return nil;
+    NSArray<NSDictionary*>* rawMembers = json[@"members"];
+    auto* members = [NSMutableArray<NAMDirectStructMember*> arrayWithCapacity:rawMembers.count];
+    auto* byName = [NSMutableDictionary<NSString*, NAMDirectStructMember*> dictionaryWithCapacity:rawMembers.count];
+    for (NSDictionary* m in rawMembers) {
+        auto* member = [NAMDirectStructMember new];
+        member->_memberName = m[@"name"];
+        member->_offset = NSUInteger(directJsonU64(m, @"offset"));
+        member->_dataType = MTLDataType(directJsonU64(m, @"dataType"));
+        member->_argumentIndex = NSUInteger(directJsonU64(m, @"argumentIndex"));
+        member->_structType = directBuildStructType(m[@"struct"]);
+        member->_arrayType = directBuildArrayType(m[@"array"]);
+        member->_pointerType = directBuildPointerType(m[@"pointer"]);
+        member->_textureReferenceType = directBuildTextureReferenceType(m[@"texture"]);
+        [members addObject:member];
+        byName[member->_memberName] = member;
+    }
+    auto* type = [NAMDirectStructType new];
+    type->_members = members;
+    type->_byName = byName;
+    return type;
+}
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 @interface NAMDirectArgument : MTLArgument {
@@ -156,8 +235,11 @@ bool piano_nam_air_render_pipeline_reflection(const PianoNamAirLibrary*, const v
     piano_direct_reflected_binding binding;
     NSString* argumentName;
     NAMDirectFunction* sourceFunction;
-    NAMDirectStructType* structType;
-    NAMDirectPointerType* pointerType;
+    NSDictionary* contents;   // of a buffer, as the AIR reader describes them
+@private
+    // Made from the contents when a caller first asks. No pipeline needs them.
+    NAMDirectStructType* _structType;
+    NAMDirectPointerType* _pointerType;
 }
 @end
 
@@ -172,8 +254,18 @@ bool piano_nam_air_render_pipeline_reflection(const PianoNamAirLibrary*, const v
 - (NSUInteger)bufferAlignment { return binding.alignment; }
 - (NSUInteger)bufferDataSize { return binding.data_size; }
 - (MTLDataType)bufferDataType { return MTLDataType(binding.data_type); }
-- (MTLStructType*)bufferStructType { return structType; }
-- (MTLPointerType*)bufferPointerType { return pointerType; }
+- (MTLStructType*)bufferStructType
+{
+    @synchronized(self) {
+        return _structType ?: (_structType = directBuildStructType(contents[@"struct"]));
+    }
+}
+- (MTLPointerType*)bufferPointerType
+{
+    @synchronized(self) {
+        return _pointerType ?: (_pointerType = directBuildPointerType(contents[@"pointer"]));
+    }
+}
 - (NSUInteger)threadgroupMemoryAlignment { return binding.alignment; }
 - (NSUInteger)threadgroupMemoryDataSize { return binding.data_size; }
 - (MTLTextureType)textureType { return MTLTextureType(binding.texture_type); }
@@ -248,149 +340,34 @@ static void directRegisterReflectionProtocols()
 @end
 #pragma clang diagnostic pop
 
-static uint64_t directJsonU64(NSDictionary* dict, NSString* key)
-{
-    NSNumber* value = [dict isKindOfClass:NSDictionary.class] ? dict[key] : nil;
-    return [value isKindOfClass:NSNumber.class] ? value.unsignedLongLongValue : 0;
-}
-
-static BOOL directJsonBool(NSDictionary* dict, NSString* key)
-{
-    NSNumber* value = [dict isKindOfClass:NSDictionary.class] ? dict[key] : nil;
-    return [value isKindOfClass:NSNumber.class] ? value.boolValue : NO;
-}
-
-static NAMDirectStructType* directBuildStructType(NSDictionary* json);
-static NAMDirectArrayType* directBuildArrayType(NSDictionary* json);
-static NAMDirectPointerType* directBuildPointerType(NSDictionary* json);
-static NAMDirectTextureReferenceType* directBuildTextureReferenceType(NSDictionary* json);
-
-static NAMDirectTextureReferenceType* directBuildTextureReferenceType(NSDictionary* json)
-{
-    if (![json isKindOfClass:NSDictionary.class])
-        return nil;
-    auto* type = [NAMDirectTextureReferenceType new];
-    type->_textureDataType = MTLDataType(directJsonU64(json, @"dataType"));
-    type->_textureType = MTLTextureType(directJsonU64(json, @"textureType"));
-    type->_access = MTLBindingAccess(directJsonU64(json, @"access"));
-    type->_depthTexture = directJsonBool(json, @"depth");
-    return type;
-}
-
-static NAMDirectPointerType* directBuildPointerType(NSDictionary* json)
-{
-    if (![json isKindOfClass:NSDictionary.class])
-        return nil;
-    auto* type = [NAMDirectPointerType new];
-    type->_elementType = MTLDataType(directJsonU64(json, @"elementType"));
-    type->_access = MTLBindingAccess(directJsonU64(json, @"access"));
-    type->_alignment = NSUInteger(directJsonU64(json, @"alignment"));
-    type->_dataSize = NSUInteger(directJsonU64(json, @"size"));
-    type->_elementIsArgumentBuffer = directJsonBool(json, @"argumentBuffer");
-    type->_elementStructType = directBuildStructType(json[@"struct"]);
-    type->_elementArrayType = directBuildArrayType(json[@"array"]);
-    return type;
-}
-
-static NAMDirectArrayType* directBuildArrayType(NSDictionary* json)
-{
-    if (![json isKindOfClass:NSDictionary.class])
-        return nil;
-    auto* type = [NAMDirectArrayType new];
-    type->_elementType = MTLDataType(directJsonU64(json, @"elementType"));
-    type->_arrayLength = NSUInteger(directJsonU64(json, @"length"));
-    type->_stride = NSUInteger(directJsonU64(json, @"stride"));
-    type->_argumentIndexStride = NSUInteger(directJsonU64(json, @"argumentIndexStride"));
-    type->_elementStructType = directBuildStructType(json[@"struct"]);
-    type->_elementArrayType = directBuildArrayType(json[@"array"]);
-    type->_elementPointerType = directBuildPointerType(json[@"pointer"]);
-    type->_elementTextureReferenceType = directBuildTextureReferenceType(json[@"texture"]);
-    return type;
-}
-
-static NAMDirectStructType* directBuildStructType(NSDictionary* json)
-{
-    if (![json isKindOfClass:NSDictionary.class])
-        return nil;
-    NSArray* rawMembers = json[@"members"];
-    if (![rawMembers isKindOfClass:NSArray.class])
-        return nil;
-    auto* members = [NSMutableArray<NAMDirectStructMember*> arrayWithCapacity:rawMembers.count];
-    auto* byName = [NSMutableDictionary<NSString*, NAMDirectStructMember*> dictionaryWithCapacity:rawMembers.count];
-    for (NSDictionary* m in rawMembers) {
-        if (![m isKindOfClass:NSDictionary.class])
-            continue;
-        auto* member = [NAMDirectStructMember new];
-        NSString* name = m[@"name"];
-        member->_memberName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
-        member->_offset = NSUInteger(directJsonU64(m, @"offset"));
-        member->_dataType = MTLDataType(directJsonU64(m, @"dataType"));
-        member->_argumentIndex = NSUInteger(directJsonU64(m, @"argumentIndex"));
-        member->_structType = directBuildStructType(m[@"struct"]);
-        member->_arrayType = directBuildArrayType(m[@"array"]);
-        member->_pointerType = directBuildPointerType(m[@"pointer"]);
-        member->_textureReferenceType = directBuildTextureReferenceType(m[@"texture"]);
-        [members addObject:member];
-        if (member->_memberName)
-            byName[member->_memberName] = member;
-    }
-    auto* type = [NAMDirectStructType new];
-    type->_members = [members copy];
-    type->_byName = [byName copy];
-    return type;
-}
-
-static NSArray<NAMDirectArgument*>* directBuildReflectionArguments(NSArray* rawBindings, NAMDirectFunction* sourceFunction)
+static NSArray<NAMDirectArgument*>* directBuildReflectionArguments(NSArray<NSDictionary*>* rawBindings, NAMDirectFunction* sourceFunction)
 {
     directRegisterReflectionProtocols();
-    if (![rawBindings isKindOfClass:NSArray.class])
-        return @[];
     auto* result = [NSMutableArray<NAMDirectArgument*> arrayWithCapacity:rawBindings.count];
     for (NSDictionary* b in rawBindings) {
-        if (![b isKindOfClass:NSDictionary.class])
-            continue;
         const uint32_t kind = uint32_t(directJsonU64(b, @"type"));
-        NAMDirectArgument* arg = nil;
-        switch (kind) {
-        case MTLBindingTypeBuffer:
-            arg = [NAMDirectBufferArgument new];
-            break;
-        case MTLBindingTypeThreadgroupMemory:
-            arg = [NAMDirectThreadgroupArgument new];
-            break;
-        case MTLBindingTypeTexture:
-            arg = [NAMDirectTextureArgument new];
-            break;
-        default:
-            arg = [NAMDirectArgument new];
-            break;
-        }
-        NSString* name = b[@"name"];
-        arg->argumentName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
+        Class type = kind == MTLBindingTypeBuffer ? NAMDirectBufferArgument.class
+            : kind == MTLBindingTypeThreadgroupMemory ? NAMDirectThreadgroupArgument.class
+            : kind == MTLBindingTypeTexture ? NAMDirectTextureArgument.class : NAMDirectArgument.class;
+        auto* arg = (NAMDirectArgument*)[type new];
+        arg->argumentName = b[@"name"];
         arg->sourceFunction = sourceFunction;
-        arg->binding = {};
-        arg->binding.type = kind;
-        arg->binding.access = uint32_t(directJsonU64(b, @"access"));
-        arg->binding.index = uint32_t(directJsonU64(b, @"index"));
-        arg->binding.used = bool(directJsonBool(b, @"used"));
-        arg->binding.argument = bool(directJsonBool(b, @"argument"));
-        arg->binding.array_length = 1;
-
-        if (NSDictionary* buf = b[@"buffer"]; [buf isKindOfClass:NSDictionary.class]) {
-            arg->binding.alignment = directJsonU64(buf, @"alignment");
-            arg->binding.data_size = directJsonU64(buf, @"size");
-            arg->binding.data_type = uint32_t(directJsonU64(buf, @"dataType"));
-            arg->structType = directBuildStructType(buf[@"struct"]);
-            arg->pointerType = directBuildPointerType(buf[@"pointer"]);
-        } else if (NSDictionary* tg = b[@"threadgroup"]; [tg isKindOfClass:NSDictionary.class]) {
-            arg->binding.alignment = directJsonU64(tg, @"alignment");
-            arg->binding.data_size = directJsonU64(tg, @"size");
-        } else if (NSDictionary* tex = b[@"texture"]; [tex isKindOfClass:NSDictionary.class]) {
-            arg->binding.texture_type = uint32_t(directJsonU64(tex, @"textureType"));
-            arg->binding.data_type = uint32_t(directJsonU64(tex, @"dataType"));
-            arg->binding.depth = bool(directJsonBool(tex, @"depth"));
-            arg->binding.array_length = uint32_t(std::max<uint64_t>(directJsonU64(tex, @"arrayLength"), 1));
-        }
+        arg->contents = b[@"buffer"];
+        NSDictionary* texture = b[@"texture"];
+        NSDictionary* detail = arg->contents ?: b[@"threadgroup"] ?: texture;
+        arg->binding = {
+            .type = kind,
+            .access = uint32_t(directJsonU64(b, @"access")),
+            .index = uint32_t(directJsonU64(b, @"index")),
+            .data_type = uint32_t(directJsonU64(detail, @"dataType")),
+            .texture_type = uint32_t(directJsonU64(texture, @"textureType")),
+            .array_length = uint32_t(std::max<uint64_t>(directJsonU64(texture, @"arrayLength"), 1)),
+            .alignment = directJsonU64(detail, @"alignment"),
+            .data_size = directJsonU64(detail, @"size"),
+            .used = bool([b[@"used"] boolValue]),
+            .argument = bool([b[@"argument"] boolValue]),
+            .depth = bool([texture[@"depth"] boolValue]),
+        };
         [result addObject:arg];
     }
     return [result copy];
@@ -557,38 +534,38 @@ struct DirectArgumentHandles {
     uint32_t pointers = 0;   // to argument buffers with textures behind another one
     bool incomplete = false;   // reflection or diagnostics left a region uninspected
 
-    // One texture, struct or array at `offset`; the arguments are what reflection holds for it, all but one nil.
-    void add(uint32_t buffer, uint64_t offset, NAMDirectTextureReferenceType* texture, NAMDirectStructType* record,
-             NAMDirectArrayType* array, NAMDirectPointerType* pointer)
+    // What lies at `offset`. It describes at most one of a texture, a struct, an array and a pointer.
+    void add(uint32_t buffer, uint64_t offset, NSDictionary* what)
     {
-        if (texture) {
+        if (what[@"texture"]) {
             if (places.size() < most)
                 places.push_back({buffer, offset});
             else
                 incomplete = true;
-        } else if (record) {
-            for (NAMDirectStructMember* one in record->_members) {
-                if (one->_offset > UINT64_MAX - offset) {
+        } else if (NSDictionary* record = what[@"struct"]) {
+            for (NSDictionary* one in record[@"members"]) {
+                const uint64_t inside = directJsonU64(one, @"offset");
+                if (inside > UINT64_MAX - offset) {
                     incomplete = true;
                     continue;
                 }
-                add(buffer, offset + one->_offset, one->_textureReferenceType, one->_structType, one->_arrayType, one->_pointerType);
+                add(buffer, offset + inside, one);
             }
-        } else if (array) {
-            for (NSUInteger i = 0; i < array->_arrayLength; ++i) {
+        } else if (NSDictionary* array = what[@"array"]) {
+            const uint64_t length = directJsonU64(array, @"length"), stride = directJsonU64(array, @"stride");
+            for (uint64_t i = 0; i < length; ++i) {
                 const auto before = places.size() + pointers;
-                if (i && (!array->_stride || i > (UINT64_MAX - offset) / array->_stride || places.size() >= most)) {
+                if (i && (!stride || i > (UINT64_MAX - offset) / stride || places.size() >= most)) {
                     incomplete = true;
                     break;
                 }
-                add(buffer, offset + i * array->_stride, array->_elementTextureReferenceType, array->_elementStructType,
-                    array->_elementArrayType, array->_elementPointerType);
+                add(buffer, offset + i * stride, array);
                 if (places.size() + pointers == before)
                     break;   // an element holds none
             }
-        } else if (pointer) {
+        } else if (NSDictionary* pointer = what[@"pointer"]) {
             DirectArgumentHandles behind;
-            behind.add(0, 0, nil, pointer->_elementStructType, pointer->_elementArrayType, nil);
+            behind.add(0, 0, pointer);
             pointers += !behind.places.empty() || behind.pointers || behind.incomplete;
         }
     }
@@ -603,17 +580,17 @@ static std::shared_ptr<const DirectArgumentHandles> directArgumentHandles(NAMDir
             result->incomplete = true;
             continue;
         }
-        auto* pointer = argument->pointerType;
+        NSDictionary* pointer = argument->contents[@"pointer"];
         const size_t first = result->places.size();
-        result->add(argument->binding.index, 0, nil, argument->structType ?: (pointer ? pointer->_elementStructType : nil),
-                    pointer ? pointer->_elementArrayType : nil, nil);
-        if (pointer && pointer->_elementStructType) {
+        result->add(argument->binding.index, 0, argument->contents[@"struct"] ? argument->contents : pointer);
+        if (pointer[@"struct"]) {
+            const uint64_t size = directJsonU64(pointer, @"size");
             for (size_t i = first; i < result->places.size(); ++i) {
                 auto& place = result->places[i];
-                if (pointer->_dataSize < sizeof(uint64_t) || place.offset > pointer->_dataSize - sizeof(uint64_t))
+                if (size < sizeof(uint64_t) || place.offset > size - sizeof(uint64_t))
                     result->incomplete = true;
                 else
-                    place.stride = pointer->_dataSize;
+                    place.stride = size;
             }
         }
     }
@@ -848,9 +825,9 @@ static NSArray<MTLVertexAttribute*>* directBuildVertexAttributes(id raw)
         a->_attrName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
         a->_attributeIndex = NSUInteger(directJsonU64(d, @"attributeIndex"));
         a->_attributeType = MTLDataType(directJsonU64(d, @"attributeType"));
-        a->_active = directJsonBool(d, @"active");
-        a->_patchData = directJsonBool(d, @"patchData");
-        a->_patchControlPointData = directJsonBool(d, @"patchControlPointData");
+        a->_active = [d[@"active"] boolValue];
+        a->_patchData = [d[@"patchData"] boolValue];
+        a->_patchControlPointData = [d[@"patchControlPointData"] boolValue];
         [out addObject:a];
     }
     return [out copy];
@@ -870,9 +847,9 @@ static NSArray<MTLAttribute*>* directBuildStageInputAttributes(id raw)
         a->_attrName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
         a->_attributeIndex = NSUInteger(directJsonU64(d, @"attributeIndex"));
         a->_attributeType = MTLDataType(directJsonU64(d, @"attributeType"));
-        a->_active = directJsonBool(d, @"active");
-        a->_patchData = directJsonBool(d, @"patchData");
-        a->_patchControlPointData = directJsonBool(d, @"patchControlPointData");
+        a->_active = [d[@"active"] boolValue];
+        a->_patchData = [d[@"patchData"] boolValue];
+        a->_patchControlPointData = [d[@"patchControlPointData"] boolValue];
         [out addObject:a];
     }
     return [out copy];
@@ -892,7 +869,7 @@ static NSDictionary<NSString*, MTLFunctionConstant*>* directBuildFunctionConstan
         c->_constName = [name isKindOfClass:NSString.class] ? [name copy] : @"";
         c->_dataType = MTLDataType(directJsonU64(d, @"type"));
         c->_constIndex = NSUInteger(directJsonU64(d, @"index"));
-        c->_required = directJsonBool(d, @"required");
+        c->_required = [d[@"required"] boolValue];
         if (c->_constName.length)
             out[c->_constName] = c;
     }
