@@ -438,5 +438,11 @@ class MemberDownload(unittest.TestCase):
             member.update(plain_bytes=5, plain_sha256=hashlib.sha256(b'plain').hexdigest())
 
 
+class Preflight(unittest.TestCase):
+    def test_an_environment_without_its_cryptography_stops_at_the_check(self):
+        with mock.patch.dict(sys.modules, {'cryptography': None}), self.assertRaises(ImportError):
+            transfer.preflight()
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -35,6 +35,13 @@ def _fetch_inputs():
     return runpy.run_path(str(REPO / 'tooling/installer/fetch-inputs.py'))
 
 
+def preflight():
+    """Load what opens Apple's archives: an environment without it stops at the check, not after 13 GiB. apple_aea.py loads it late."""
+    _fetch_inputs()
+    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+
+
 class Progress:
     """Bytes done of a step's total, reported through CALLBACK(step, done, total)."""
 
