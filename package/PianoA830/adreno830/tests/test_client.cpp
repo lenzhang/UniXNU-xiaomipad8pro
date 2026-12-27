@@ -59,9 +59,8 @@ struct Path {
 };
 static std::vector<uint32_t> packets(NativeAdrenoSubmitReplayStoreWords);
 static NativeAdrenoRingClock ringclock{&cp,cnow,cidle};
-static int timeread(void *c,uint32_t address,uint32_t *value)
-{CHECK(c==&cp && value && address<cp.regs.size());*value=cp.regs[address];return 0;}
-static NativeAdrenoTimeIo timeio{&cp,timeread};
+static uint64_t job_ticks=0;
+static IOReturn jobticks(const void *c,uint64_t *ticks) {CHECK(c==&cp && ticks);*ticks=job_ticks;return kIOReturnSuccess;}
 static void smmuReset(void)
 {
     std::memset(mmio,0,sizeof(mmio));mf={};streams=(ArmSmmu4KStreamState){};
@@ -127,8 +126,7 @@ int main()
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);
         NativeAdrenoStatus counters;CHECK(p.client.attachStatus(&counters)==kIOReturnSuccess);
-        NativeAdrenoTimer timer;CHECK(timer.attach(&timeio,NativeAdrenoTimeCp)==kIOReturnSuccess);
-        CHECK(p.client.attachTimer(&timer)==kIOReturnSuccess);
+        CHECK(p.client.attachTimestamp({&cp,jobticks})==kIOReturnSuccess);
         Wire wire{&p.client,&p.execbuf,&ringclock};
         NativeAdrenoTransport t=transport(&wire);
         NativeAdrenoClient client;
@@ -163,7 +161,7 @@ int main()
         CHECK(client.waitFence(fence,0)==kIOReturnTimeout);
         CHECK(jobsDone(p.gpu,p.execbuf,2));
         CHECK(client.waitFence(fence,UINT64_C(1000000))==kIOReturnSuccess);
-        cp.regs[NativeAdrenoTimer::cpLowRegister()]=0x42;cp.regs[NativeAdrenoTimer::cpHighRegister()]=7;
+        job_ticks=(UINT64_C(7)<<32)|0x42;
         uint64_t ticks=0;
         CHECK(client.timestamp(&ticks)==kIOReturnSuccess && ticks==((UINT64_C(7)<<32)|0x42));
         counters.noteFault();
@@ -176,9 +174,11 @@ int main()
         NativeAdrenoAbiSubmitBuffer queued{handle,0x800000,256};
         uint64_t qfence=0;
         CHECK(client.submit(&queued,1,0,0,&qfence,queue)==kIOReturnSuccess);
+        /* It closes with its job in flight: no more work on it, and the job still finishes. */
+        CHECK(client.closeQueue(queue)==kIOReturnSuccess);
         uint64_t none=0;
-        CHECK(client.closeQueue(queue)==kIOReturnSuccess);   /* its job runs on */
         CHECK(client.submit(&queued,1,0,0,&none,queue)==kIOReturnBadArgument && p.execbuf.outstanding()==1);
+        CHECK(client.waitFence(qfence,0)==kIOReturnTimeout);
         CHECK(jobsDone(p.gpu,p.execbuf,uint32_t(qfence)));
         CHECK(client.waitFence(qfence,0)==kIOReturnSuccess);
         CHECK(client.freeBo(handle)==kIOReturnSuccess);
