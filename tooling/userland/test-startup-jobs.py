@@ -44,6 +44,7 @@ OLD_PLISTS = {'system': '/Library/LaunchDaemons/com.unixnu.piano-system-support.
 # The eight tasks the owner switched off for uid 501.
 OFF = ['aerial-idle-still', 'camera-default', 'coreimage-restore', 'login-front', 'osk-watch', 'passd-policy', 'rotated', 'slim-session']
 DELETED = {f'com.unixnu.piano-{name}' for name in ('aerial-idle-still', 'coreimage-restore', 'login-front', 'osk-first-boot')}
+NEW = {'com.unixnu.piano-icloud'}   # tasks no earlier layout had
 FLAGS = {'AT_LOAD': 1, 'ONLY_ONCE': 2, 'ALWAYS': 4, 'ON_FAILURE': 8, 'QUEUE': 16, 'BOOT_ONLY': 32, 'RELAY': 64, 'SUPERVISED': 128}
 
 spec = importlib.util.spec_from_file_location('stage_fixtures', HERE / 'test-stage.py')
@@ -200,7 +201,7 @@ int main(int argc, char **argv) {{
         # wifi-join is the last step of airportd-kick.
         self.assertEqual(set(standalone) - own - set(rows), {'com.unixnu.piano-wifi-join'})
         seed = {'com.unixnu.piano-boot-settime', 'com.unixnu.piano-boot-install', 'com.unixnu.piano-boot-desk-dev'}
-        self.assertEqual(set(rows) - set(supervised) - set(standalone), seed)
+        self.assertEqual(set(rows) - set(supervised) - set(standalone), seed | NEW)
         for label in seed:
             self.assertEqual((rows[label]['legacy'], rows[label]['flags']), (SEED_JOB, 1 | 32))
         for label in sorted(set(standalone) & set(rows)):
@@ -551,6 +552,8 @@ int main(int argc, char **argv) {{
                 continue   # the earlier kit's agents, on an account whose owner has them off
             if label == 'com.unixnu.piano-bluetooth-path1' and not runs:
                 continue   # this kit does not have it
+            if label in NEW and not runs and not (root / SESSION_JOB.lstrip('/')).exists():
+                continue   # an earlier layout is in force
             self.assertEqual(len(runs), 1, (label, runs))
         extra = self.library(root) - old_library
         self.assertFalse(extra, 'macOS would announce it')

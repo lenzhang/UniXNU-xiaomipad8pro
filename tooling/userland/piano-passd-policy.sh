@@ -103,14 +103,15 @@ override() {
   # Only a complete list without our label establishes the default. Never
   # interpret a malformed value as the owner's decision to re-enable passd.
   printf '%s\n' "$values" | awk '
-    NR == 1 { opened = /^disabled services[[:space:]]*=[[:space:]]*\{/; next }
+    !opened { if (!NF) next; if (!/^[[:space:]]*disabled services[[:space:]]*=[[:space:]]*\{/) exit; opened = 1; next }
     $1 == "\"com.apple.passd\"" || $1 == "com.apple.passd" {
       sub(/[,;]$/, "", $3)
       if (seen++ || $2 != "=>" || $3 !~ /^(true|false|disabled|enabled)$/) bad=1
       value=$3
     }
+    NF { last = $0 }
     END {
-      if (!opened || !/^}[[:space:]]*$/ || bad) exit 1
+      if (!opened || last !~ /^[[:space:]]*}[[:space:]]*$/ || bad) exit 1
       if (!seen) value="default"
       if (value == "disabled") value="true"
       if (value == "enabled") value="false"
@@ -170,7 +171,10 @@ if [ "$MODE" = --install ]; then
   if [ "${PIANO_USERLAND_NOCHOWN:-0}" != 1 ]; then
     chown 501:20 "$STATE" || exit 1
     # State is account-owned: never write predictable paths there as root.
-    exec /usr/bin/sudo -u '#501' /bin/sh "$0" --apply
+    /usr/bin/sudo -u '#501' /bin/sh "$0" --apply
+    rc=$?
+    [ "$rc" -ne 75 ] || exit 0  # boot may precede gui/501
+    exit "$rc"
   fi
 fi
 if [ ! -d "$STATE" ]; then
@@ -219,8 +223,11 @@ fi
 gui=$(present "$DOMAIN") || fail 'cannot read gui/501'
 if [ "$gui" = false ]; then
   if [ "$MODE" = --check ]; then say 'PENDING gui/501 absent; check again after login'
-  else status 'PENDING gui/501 absent; the login task applies it'; fi
-  exit $?
+  else
+    status 'PENDING gui/501 absent; the login task applies it' || exit 1
+    [ "$MODE" != --apply ] || exit 75  # EX_TEMPFAIL, no successful login receipt yet
+  fi
+  exit 0
 fi
 current=$(override) || fail 'cannot read disabled state'
 if [ -f "$STATE/applied" ] && [ "$current" != true ]; then

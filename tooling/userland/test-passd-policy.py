@@ -47,9 +47,9 @@ if a[0] == 'print':
         print('}')
 elif a[0] == 'print-disabled':
     if a[1] == 'gui/501' and not s['gui']: sys.exit(113)
-    print('disabled services = {')
+    print('\\n\\tdisabled services = {')
     for label, v in s['overrides'].items(): print('  "' + label + '" => ' + str(v).lower())
-    print('}')
+    print('\\t}')
 elif a[0] in ('enable', 'disable'):
     receipt = pathlib.Path(os.environ['PIANO_USERLAND_ROOT']) / 'private/var/db/piano-userland/receipt.tsv'
     if not receipt.is_file() or 'piano-passd-policy' not in receipt.read_text():

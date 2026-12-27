@@ -213,6 +213,17 @@ dest = "/usr/local/libexec/piano-desktop-ux"
 mode = "0755"
 
 [[unit]]
+name = "piano-icloud"
+about = "at each desktop login, as the user: iCloud Drive's, shared albums' and the photo library's jobs given back once where the VM-era seed's launchd table still has them off (a job the user switched off stays off), then one line on whether network, clock, push and the jobs of Calendar, Drive and Photos are ready (tooling/userland/icloud/README.md)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/icloud/piano-icloud.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-icloud"
+mode = "0755"
+
+[[unit]]
 name = "piano-swap-vm"
 about = "swap for the compressor (docs/swap.md): the APFS VM volume (role V, quota min(1.5 x hw.memsize, a tenth of the pool)) added to the macOS pool, the Data volume's container, once by install.sh's step or by the job; the job mounts it once a boot at /System/Volumes/VM so the kernel's own swap files (vm.swapfileprefix /System/Volumes/VM/swapfile) have a writable place; with no usable volume the fallback for the boot, vm.swapfileprefix=/private/var/vm/swapfile on Data; nothing on a volatile Data volume; ships on, no boot-argument switch; state piano-swap-vm/ under /private/var/db, result /private/var/run/piano-swap-vm.status"
 default_on = true
