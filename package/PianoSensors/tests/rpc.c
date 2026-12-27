@@ -12,6 +12,7 @@
 // allocated exactly, and the pack: paths, lookups, directory listings, corrupted tables. With an argument: a pack made by
 // scripts/make-sensor-pack.py, read back through the service.
 #include <pthread.h>
+#include <unistd.h>
 #include "check.h"
 #include "../SensorsRpc.h"
 
