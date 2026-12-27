@@ -260,7 +260,7 @@ static Keyboard *keyboard;
     touch_enter(&focus, (__bridge const void *)controller);
     // The client is still busy with the focus change it reports.
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->focus.client != (__bridge const void *)controller) return;
+        if (self->focus.last != (__bridge const void *)controller) return;
         const bool text = touch_takes_text(client.length == INT_MAX,
                                            [client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
         if (!touch_learn(&self->focus, (__bridge const void *)controller, text)) return;

@@ -152,11 +152,34 @@ static void testFocus() {
     touch_enter(&f, &search);
     assert(!touch_learn(&f, &note, false) && !touch_leave(&f, &note) && touch_learn(&f, &search, true) && touch_is_up(&f));
 
+    // The first save panel of an application, as on the tablet: the panel's name field enters from the system's panel process, and 0.18 s
+    // later the application's own window, which has no field. The name field has not left.
+    int window = 0;
+    assert(touch_leave(&f, &search));
+    enter(&note, false, false);
+    touch_enter(&f, &window);
+    touch_learn(&f, &window, false);
+    assert(touch_is_up(&f));
+    assert(touch_leave(&f, &note) && !touch_is_up(&f) && !touch_leave(&f, &window));
+    // The next ones: the window first.
+    enter(&window, true, false);
+    enter(&note, false, false);
+    assert(touch_leave(&f, &note) && !touch_leave(&f, &window) && !touch_is_up(&f));
+    // The field leaves before the window has said that it has none, or the window leaves without a word.
+    enter(&note, false, false);
+    touch_enter(&f, &window);
+    assert(!touch_leave(&f, &note) && touch_learn(&f, &window, false) && !touch_is_up(&f) && touch_leave(&f, &window));
+    enter(&note, false, false);
+    touch_enter(&f, &window);
+    assert(!touch_leave(&f, &window) && touch_is_up(&f));
+    touch_enter(&f, &window);
+    assert(!touch_leave(&f, &note) && touch_leave(&f, &window) && !touch_is_up(&f));
+
     // Sent away by its key, it stays away until the focus changes; so does one raised by the menu bar stay up.
     f.choice = TOUCH_LOWER;
     assert(!touch_is_up(&f));
     enter(&note, false, false);
-    assert(touch_is_up(&f));
+    assert(touch_is_up(&f) && touch_leave(&f, &note));
     enter(&finder, false, true);
     f.choice = TOUCH_RAISE;
     assert(touch_is_up(&f));

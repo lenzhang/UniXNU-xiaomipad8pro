@@ -15,6 +15,7 @@ enum TouchChoice { TOUCH_NO_CHOICE, TOUCH_RAISE, TOUCH_LOWER };
 
 typedef struct {
     const void *client;       // the text client in the focus, NULL without one
+    const void *last;         // the one that entered last: the same, until it has said whether it takes text
     bool takesText;           // it does
     unsigned away;            // of enum TouchAway, more than one at a time
     enum TouchChoice choice;  // the user's, by the menu bar or the hide key, until the focus changes
@@ -24,22 +25,32 @@ typedef struct {
 // select a file by its name; they ask for a window of the input method's own.
 static inline bool touch_takes_text(bool noField, bool floatingInputWindow) { return !noField && !floatingInputWindow; }
 
-static inline void touch_enter(TouchFocus *f, const void *client) { f->client = client; }
+static inline void touch_enter(TouchFocus *f, const void *client) { f->last = client; }
 
-// What the client that entered last has said of itself. False: another one entered meanwhile.
+// What the client that entered last has said of itself. False: another one entered meanwhile, or this one has no field and one that
+// has not left does. The first save panel of an application is such a pair: the field is the panel process's, the window around it
+// the application's, and the window enters after the field.
 static inline bool touch_learn(TouchFocus *f, const void *client, bool takesText) {
-    if (f->client != client) return false;
+    if (f->last != client) return false;
+    if (!takesText && f->takesText && f->client != client) {
+        f->last = f->client;
+        return false;
+    }
+    f->client = client;
     f->takesText = takesText;
     f->choice = TOUCH_NO_CHOICE;
     return true;
 }
 
-// False: the next client entered before this one left.
+// False: another client has the focus, or entered before this one left.
 static inline bool touch_leave(TouchFocus *f, const void *client) {
-    if (f->client != client) return false;
-    f->client = 0;
-    f->takesText = false;
-    return true;
+    if (f->client != client && f->last != client) return false;
+    if (f->client == client) {
+        f->client = 0;
+        f->takesText = false;
+    }
+    if (f->last == client) f->last = f->client;
+    return !f->last;
 }
 
 static inline bool touch_is_up(const TouchFocus *f) {
