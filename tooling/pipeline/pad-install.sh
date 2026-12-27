@@ -34,7 +34,8 @@ KUUID=$(dwarfdump --uuid "$(one "$O3"/K-*.macho)" | awk '{print $2; exit}')
 mkdir -p "$RUN_DIR"
 /usr/bin/caffeinate -u -t 7200 >/dev/null 2>&1 &
 CAFF_PID=$!
-trap 'kill "$CAFF_PID" 2>/dev/null || true' EXIT
+VCAP=
+trap 'kill "$CAFF_PID" $VCAP 2>/dev/null || true' EXIT
 exec > >(tee -a "$RUN_DIR/driver.log") 2>&1
 echo "== $(date '+%F %T %Z') $PAD disk install: kit $O3 stage ${EXPECTED_STAGE_SUM:0:16} kernel $KUUID"
 
@@ -237,7 +238,7 @@ if [[ $PAIR == mismatch ]]; then
     [[ $W1 == "$W0" ]] || refuse_reverted "WindowServer pid changed $W0 -> $W1 between the push and the reboot"
     [[ $V1 == "$V0" ]] || refuse_reverted "the bindfs plugin view changed ${V0:0:16} -> ${V1:0:16} (new GPU clients would get the new plugin under the installed kernel)"
     park
-    /bin/bash "$CHAIN" install | tee "$RUN_DIR/install.log"; [[ ${PIPESTATUS[0]} == 0 ]] || { echo "STOP: chain install failed: lock held. Unless install.log shows the ESP written and read back the pad holds the old kernel; both bundles are on disk, so either kernel loads its own" >&2; exit 1; }
+    /bin/bash "$CHAIN" install | tee "$RUN_DIR/install.log" || { echo "STOP: chain install failed: lock held. Unless install.log shows the ESP written and read back the pad holds the old kernel; both bundles are on disk, so either kernel loads its own" >&2; exit 1; }
     disk_boot boot1 130 ""
     s=$(stage_sum); [[ $s == "$EXPECTED_STAGE_SUM" ]] || { echo "STOP: boot 1 stage '$s' is not the kit's: lock held" >&2; exit 1; }
     login boot1 300
@@ -245,7 +246,7 @@ if [[ $PAIR == mismatch ]]; then
 else
     # ============================================================ MATCH: the EFI volume first
     park
-    /bin/bash "$CHAIN" install | tee "$RUN_DIR/install.log"; [[ ${PIPESTATUS[0]} == 0 ]] || { echo "STOP: chain install failed: lock held" >&2; exit 1; }
+    /bin/bash "$CHAIN" install | tee "$RUN_DIR/install.log" || { echo "STOP: chain install failed: lock held" >&2; exit 1; }
     disk_boot boot1 130 ""; B1=$BOOT_SESSION
     login boot1 300
     push_userland boot1 || exit 1
@@ -263,8 +264,9 @@ verify_cap() {   # the kit's verify reboots once with no capture: arm disk_boot'
     b1=$(grep -oE "== verify $PAD TAG [^ ]+ boot [0-9A-Fa-f-]+" "$RUN_DIR/verify.log" | awk '{print $NF}' | tail -1)
     ( disk_boot verify 130 "$b1" ) > "$RUN_DIR/verify-capture.log" 2>&1 || true; }
 : > "$RUN_DIR/verify.log"; verify_cap & VCAP=$!
-/bin/bash "$CHAIN" verify | tee "$RUN_DIR/verify.log"; vrc=${PIPESTATUS[0]}
-for i in $(seq 1 120); do kill -0 $VCAP 2>/dev/null || break; sleep 2; done; kill $VCAP 2>/dev/null || true; wait $VCAP 2>/dev/null || true
+vrc=0; /bin/bash "$CHAIN" verify | tee "$RUN_DIR/verify.log" || vrc=$?
+grep -q -- '-- cold reboot' "$RUN_DIR/verify.log" || kill $VCAP 2>/dev/null || true     # it ended before its reboot: nothing to capture
+for i in $(seq 1 120); do kill -0 $VCAP 2>/dev/null || break; sleep 2; done; kill $VCAP 2>/dev/null || true; wait $VCAP 2>/dev/null || true; VCAP=
 echo "== $(date '+%T') verify reboot capture: $(grep -E 'capture verify|up on kernel' "$RUN_DIR/verify-capture.log" 2>/dev/null | tr '\n' ' ' | cut -c1-200)"
 [[ $vrc == 0 ]] || { echo "STOP: chain verify failed: lock held" >&2; exit 1; }
 login final 60
