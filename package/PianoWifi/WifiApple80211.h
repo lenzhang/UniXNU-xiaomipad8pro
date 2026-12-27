@@ -441,18 +441,21 @@ struct CapBit { uint8_t bit; const char *name; bool sae; };
 constexpr uint8_t kCapTkip = 1;  // RSN group cipher 2 (TKIP), confirmed in Associate2.
 constexpr uint8_t kCapWpa = 13;   // WPA fallback gate, inferred from handle+0x59 bit 5.
 constexpr uint8_t kCapWpa2 = 14;  // RSN/WPA2 gate, confirmed from handle[0x59] bit 6.
-constexpr uint8_t kCapNamedScan = 22, kCapScanDoneEvent = 46;   // SCAN_REQ_MULTIPLE sent; the framework waits for SCAN_DONE
+constexpr uint8_t kCapNamedScan = 22, kCapDualBand = 29, kCapScanDoneEvent = 46;   // SCAN_REQ_MULTIPLE sent; the framework waits for SCAN_DONE
 constexpr CapBit kCapBits[] = {
     {kCapTkip, "TKIP", false}, {2, "AES", false}, {3, "AES-CCM", false}, {6, "power management", false},
     {9, "short slot", false}, {10, "short preamble", false}, {kCapWpa, "WPA", false}, {kCapWpa2, "WPA2", false},
     {17, "short guard interval at 20 MHz", false}, {19, "TSN", false}, {kCapNamedScan, "named scans", false},
+    {kCapDualBand, "dual band", false},
     {kCapScanDoneEvent, "scan-done event", false}, {48, "MFP capable", true}, {52, "MFP required", true},
     {75, "WPA3-SAE", true}};
 constexpr uint32_t kCapBytes = 23;
-// APPLE80211_CAP_AWDL (byte 4 bit 0): advertised exactly while the awdl0 control plane runs (piano-wifi-awdl=1, State::awdl);
-// the NAN capability (bit 72) is never set, and the NAN requests stay refused (docs/drivers/wifi-awdl.md).
+// APPLE80211_CAP_AWDL (byte 4 bit 0): advertised exactly while PianoAwdl's VIRTUAL_IF_CREATE handler is registered
+// (State::awdlEnabled); the NAN capability (bit 72) is never set, and the NAN requests stay refused (docs/drivers/wifi-awdl.md).
 constexpr uint8_t kCapAwdl = 32, kCapNan = 72;
-constexpr uint32_t kVirtualRoleAwdl = 6;   // APPLE80211_VIF_AWDL (the registry string for it is "AirLink")
+// VIRTUAL_IF_CREATE (IOC 94): 32 bytes {u32 version (0 or 1), u8 mac[6], u16 rsv, u32 role (6 = AWDL), char name[16]}.
+constexpr uint32_t kVirtualIfCreateBytes = 32;
+constexpr uint32_t kVirtualIfRoleAwdl = 6;
 static_assert(kCapBytes * 8 > 75 && kCapWpa / 8 == 1 && kCapWpa2 / 8 == 1 && 48 / 8 == 6 && 52 / 8 == 6 && 75 / 8 == 9,
               "a capability's number is its index in the bitmap");
 
@@ -544,6 +547,7 @@ static_assert(sizeof(ChannelList) == 8 + 12 * kChannelsMax, "channel list");
 // arrays below with a unit stride. 0x190 is the distance between byte arrays.
 constexpr uint32_t kChannelsInfoBytes = 0x2720;
 constexpr uint32_t kChannelsInfoCountAt = 0x0c;
+constexpr uint32_t kChannelsInfoSpecAt = 0x0e;   // u16 chanSpec[400]
 constexpr uint32_t kChannelsInfoChannelAt = 0x32e;
 constexpr uint32_t kChannelsInfoIndoorAt = 0x4be;
 constexpr uint32_t kChannelsInfoDfsAt = 0x64e;
@@ -551,7 +555,6 @@ constexpr uint32_t kChannelsInfoPassiveAt = 0x7de;
 constexpr uint32_t kChannelsInfo40At = 0x96e;
 constexpr uint32_t kChannelsInfo80At = 0xafe;
 constexpr uint32_t kChannelsInfoBitmapAt = 0x12d0;
-constexpr uint32_t kLegacyChannelsInfoStride = 0x190;
 
 constexpr uint16_t kChannelFreqs[] = {2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
                                       5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825};
@@ -1127,7 +1130,7 @@ struct State {
   uint32_t accept = kAcceptDefault;   // kAccept*: how requests without a layout of ours are answered (a runtime switch, M1b)
   uint32_t acceptedUnknown = 0;   // requests answered only because of `accept`
   uint32_t sheng = 0;             // kSheng*: the UniXNU-sheng binding bits above (a runtime switch)
-  bool awdl = false;             // piano-wifi-awdl=1: this en0 is the parent of awdl0 (caps bit 32, VIRTUAL_IF_CREATE/DELETE, GATEWAY_ADDRESS)
+  bool awdlEnabled = false;       // PianoAwdl has registered a VIRTUAL_IF_CREATE handler: caps bit 32 and IOC 94
   bool sae = false;              // the SAE lane's switch (piano-wifi-sae), read before each request: the three capability bits
                                  // marked for the lane (kCapBits) are advertised exactly while it is on
   uint64_t nowNs = 0;             // the request's time (mach_continuous_time in ns): the scan records' TIMESTAMP
@@ -1200,6 +1203,7 @@ enum : uint32_t {
   kDoPowerChanged = 0x1,   // post kEvPowerChanged
   kDoScanStarted = 0x2,    // request a radio refresh and arm the scan's completion
   kDoDisassociate = 0x8,   // ask the radio worker to tear down and suppress retry
+  kDoVirtualIfCreate = 0x40,  // SET 94 for role 6 (AWDL): hand (virtualIfMac, virtualIfRole) to PianoAwdl
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
 };
 
@@ -1221,6 +1225,8 @@ struct Answer {
   uint32_t associationCredentialCipher = 0;
   bool associationHeaderValid = false;
   piano_wifi_profile associationProfileData = {};
+  uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
+  uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
 };
 
 // The user-space copies (copyin/copyout in the kext, memcpy in the host test); each returns 0 or an errno.
@@ -1239,6 +1245,10 @@ static_assert(sizeof(ScanResult) <= kScratchBytes && sizeof(ChannelList) <= kScr
 
 namespace detail {
 inline void zero(uint8_t *p, uint32_t n)
+{
+  for (uint32_t i = 0; i < n; ++i) p[i] = 0;
+}
+inline void wipe(volatile uint8_t *p, uint32_t n)
 {
   for (uint32_t i = 0; i < n; ++i) p[i] = 0;
 }
@@ -1358,7 +1368,7 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
                              (version == 1 || (version == 0 && a.associationHeader8 == 1));
   if (!modernVersion && version != 1) {
     associateProblem(a, kAssociateProblemVersion, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   // Associate2's selector is open-system (1); the upper word is the upper authentication value of a keyed request (the table
@@ -1374,23 +1384,23 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
       (flags == kAuthUpperWpa2 || flags == kAuthUpperSha2568021x);
   if (selector != 1 || (network->key_length ? path == kAuthPathRefused : flags != 0 && !managed)) {
     associateProblem(a, kAssociateProblemAuth, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->ssid_length < 1 || network->ssid_length > kSsidMax) {
     associateProblem(a, kAssociateProblemSsid, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->key_length > sizeof network->key) {
     associateProblem(a, kAssociateProblemKeyLength, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   if (network->key_length && !((network->key_cipher == 6 && network->key_length == 32) ||
                                (network->key_cipher == 10 && network->key_length >= 8 && network->key_length <= 63))) {
     associateProblem(a, kAssociateProblemCipher, layout);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   piano_wifi_profile &p = a.associationProfileData;
@@ -1424,13 +1434,13 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   if (problem) {
     associateProblem(a, kAssociateProblemProfile, layout);
     piano_wifi_profile_wipe(&p);
-    zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+    wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
   }
   a.associationProfile = true;
   a.associationProblem = kAssociateProblemNone;
   a.associationLayout = layout;
-  zero(reinterpret_cast<uint8_t *>(&wire), sizeof wire);
+  wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
   return true;
 }
 }  // namespace detail
@@ -1456,12 +1466,17 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const Regulato
 {
   if (!out || capacity < kChannelsInfoBytes) return 0;
   detail::zero(out, kChannelsInfoBytes);
+  out[0] = 1;   // version
   const uint16_t count = uint16_t(regulatory ? regulatory->count : kChannelCount);
   out[kChannelsInfoCountAt] = uint8_t(count);
   out[kChannelsInfoCountAt + 1] = uint8_t(count >> 8);
   for (uint32_t i = 0; i < count; ++i) {
     Channel channel;
     fillChannel(channel, regulatory ? regulatory->channels[i].frequency : kChannelFreqs[i], 0);
+    const bool is5g = (channel.flags & kChan5GHz) != 0;
+    const uint16_t spec = uint16_t((is5g ? 0xd000u : 0x1000u) | (channel.channel & 0xffu));
+    out[kChannelsInfoSpecAt + i * 2u] = uint8_t(spec & 0xffu);
+    out[kChannelsInfoSpecAt + i * 2u + 1u] = uint8_t(spec >> 8);
     uint32_t bitmap = channel.flags;
     if (!regulatory || !regulatory->channels[i].passive) bitmap |= kChanActive;
     if (regulatory) {
@@ -1476,7 +1491,8 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const Regulato
       out[kChannelsInfo40At + i] = regulatory->channels[i].maxBwMhz >= 40 ? 1 : 0;
       out[kChannelsInfo80At + i] = regulatory->channels[i].maxBwMhz >= 80 ? 1 : 0;
     } else {
-      out[kChannelsInfoChannelAt + i * kLegacyChannelsInfoStride] = uint8_t(channel.channel);
+      out[kChannelsInfoChannelAt + i] = uint8_t(channel.channel);
+      if (is5g && channel.channel != 165) out[kChannelsInfo40At + i] = out[kChannelsInfo80At + i] = 1;
     }
     for (unsigned byte = 0; byte < sizeof bitmap; ++byte)
       out[kChannelsInfoBitmapAt + i * sizeof(uint32_t) + byte] = uint8_t(bitmap >> (8 * byte));
@@ -1494,23 +1510,23 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
   uint32_t *w = reinterpret_cast<uint32_t *>(scratch);
   if (set) {
     switch (rq.type) {
-    case kVirtualIfCreate:   // awdl0's parent (piano-wifi-awdl=1): wifip2pd asks for role 6 (AWDL), which exists already
-    case kVirtualIfDelete:
-    case kGatewayAddress:
-      if (!s.awdl) { a.error = kErrUnsupported; return a; }
-      a.accepted = true;
-      ++s.acceptedUnknown;
-      if (rq.type == kVirtualIfCreate) {
-        // The role rides at +12 of the 16-byte create record, else in req_val (the layout wifip2pd's request has used).
-        uint32_t role = uint32_t(rq.value);
-        if (rq.length >= 16) {
-          uint32_t rec[4];
-          if ((a.error = copyIn(rq, io, rec, sizeof rec))) return a;
-          role = rec[3];
-        }
-        a.error = role == kVirtualRoleAwdl ? 0 : kErrUnsupported;
-      }
+    case kVirtualIfCreate: {   // wifip2pd asks en0 for awdl0
+      if (!s.awdlEnabled) { a.error = kErrUnsupported; return a; }
+      uint8_t req[kVirtualIfCreateBytes] = {};
+      if (rq.length < sizeof req) { a.error = kErrInval; return a; }
+      if ((a.error = copyIn(rq, io, req, sizeof req))) return a;
+      const auto u32 = [&](uint32_t at) {
+        return uint32_t(req[at]) | uint32_t(req[at + 1]) << 8 | uint32_t(req[at + 2]) << 16 | uint32_t(req[at + 3]) << 24;
+      };
+      uint8_t macOr = 0;
+      for (unsigned i = 0; i < 6; ++i) macOr |= req[4 + i];
+      // 26C5035r's wifip2pd sends version 0 or 1 with role 6 (the donor's live observation).
+      if (u32(0) > 1u || u32(12) != kVirtualIfRoleAwdl || macOr == 0u) { a.error = kErrInval; return a; }
+      a.virtualIfRole = u32(12);
+      for (unsigned i = 0; i < 6; ++i) a.virtualIfMac[i] = req[4 + i];
+      a.effects |= kDoVirtualIfCreate;
       return a;
+    }
     case kPower: {
       Power p;
       if (rq.length < sizeof p) { a.error = kErrInval; return a; }
@@ -1643,7 +1659,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     return a;
   }
   case kCardCapabilities: {
-    fillCapabilities(scratch, s.sae, s.awdl);   // the table kCapBits (22 and 46 always); its three SAE-lane bits follow the lane
+    fillCapabilities(scratch, s.sae, s.awdlEnabled);   // the table kCapBits (22 and 46 always); its three SAE-lane bits follow the lane
     a.error = bytes(rq, io, scratch, kCapBytes, a);
     return a;
   }

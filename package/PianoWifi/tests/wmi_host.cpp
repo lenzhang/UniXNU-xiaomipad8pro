@@ -1502,7 +1502,7 @@ struct CountryIo {
     }
     uint8_t info[apple::kChannelsInfoBytes];
     CHECK(!ask(false, apple::kChannelsInfo, info, sizeof info, &snapshot, false).error);
-    CHECK(get32(info + apple::kChannelsInfoCountAt) == channels);
+    CHECK((get32(info + apple::kChannelsInfoCountAt) & 0xffff) == channels);
   }
 };
 
@@ -2734,7 +2734,7 @@ static void testScanAging()
 
 static void testAwdlWmiPrimitives()
 {
-  // P2P_DEVICE vdev create (vdev 1, type STA, subtype P2P_DEVICE) vs default STA create (type STA, subtype NONE).
+  // en0's device create (vdev 0, type STA, subtype NONE).
   uint8_t buf[512] = {};
   const uint8_t laa[6] = {0x06, 0x50, 0x49, 0x41, 0x4e, 0x04};
   WmiWriter w;
@@ -2744,11 +2744,12 @@ static void testAwdlWmiPrimitives()
   const uint8_t *cmd = wmiFind(buf + kWmiCmdHeaderBytes, nDef - kWmiCmdHeaderBytes, kWmiTagVdevCreateCmd, &sz);
   CHECK(cmd && sz == 11 * 4 && wmiGet(cmd, 0) == 0 && wmiGet(cmd, 1) == kWmiVdevTypeStation && wmiGet(cmd, 2) == kWmiVdevSubtypeNone);
 
-  const uint32_t nP2p = wmiBuildVdevCreate(w, buf, sizeof buf, 1, laa, kWmiPdevIdSoc, 2, kWmiVdevTypeStation, kWmiVdevSubtypeP2pDevice);
-  CHECK(nP2p == nDef);
-  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nP2p - kWmiCmdHeaderBytes, kWmiTagVdevCreateCmd, &sz);
+  // AWDL's own device: vdev 1, a second plain station device (not P2P_DEVICE).
+  const uint32_t nAwdl = wmiBuildVdevCreate(w, buf, sizeof buf, 1, laa, kWmiPdevIdSoc, 2, kWmiVdevTypeStation, kWmiVdevSubtypeNone);
+  CHECK(nAwdl == nDef);
+  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nAwdl - kWmiCmdHeaderBytes, kWmiTagVdevCreateCmd, &sz);
   CHECK(cmd && sz == 11 * 4 && wmiGet(cmd, 0) == 1 && wmiGet(cmd, 1) == kWmiVdevTypeStation &&
-        wmiGet(cmd, 2) == kWmiVdevSubtypeP2pDevice && std::memcmp(cmd + 12, laa, 6) == 0);
+        wmiGet(cmd, 2) == kWmiVdevSubtypeNone && std::memcmp(cmd + 12, laa, 6) == 0);
 
   // VDEV delete response parser.
   uint8_t evBuf[64] = {};
@@ -2758,30 +2759,6 @@ static void testAwdlWmiPrimitives()
   const uint32_t evLen = wmiEnd(w);
   uint32_t delVdev = 99;
   CHECK(wmiParseVdevDeleteResp(delVdev, evBuf + kWmiCmdHeaderBytes, evLen - kWmiCmdHeaderBytes) && delVdev == 1);
-
-  // ROC start-scan with extraFlags & extraEventMask (including M2 offchan_data_tx), and vdev-scoped stop-scan.
-  WmiScanRequest req;
-  req.scanId = kAwdlScanIdBase | 7u;
-  req.requestorId = kWmiScanRequestorId;
-  req.vdevId = 1;
-  req.passive = true;
-  req.dwellPassiveMs = 48;
-  req.maxScanTimeMs = 548;
-  req.extraFlags = kWmiScanFlagPromisc | kWmiScanFlagOffchanMgmtTx | kWmiScanFlagOffchanDataTx;
-  req.extraEventMask = kWmiScanEvPreempted | kWmiScanEvStartFailed | kWmiScanEvForeignChannelExit;
-  const uint32_t nScan = wmiBuildStartScan(w, buf, sizeof buf, req, 5745);
-  CHECK(nScan > kWmiCmdHeaderBytes);
-  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nScan - kWmiCmdHeaderBytes, kWmiTagStartScanCmd, &sz);
-  CHECK(cmd && sz == kWmiStartScanWords * 4);
-  CHECK(wmiGet(cmd, 0) == (kAwdlScanIdBase | 7u) && wmiGet(cmd, 2) == 1 && wmiGet(cmd, 6) == 48 && wmiGet(cmd, 16) == 1);
-  CHECK((wmiGet(cmd, 4) & kWmiScanEvForeignChannelExit) != 0 && (wmiGet(cmd, 4) & kWmiScanEvPreempted) != 0);
-  CHECK(wmiGet(cmd, 14) == 0x6111u);
-
-  const uint32_t nStop = wmiBuildStopScanForVdev(w, buf, sizeof buf, kWmiScanRequestorId, req.scanId, 1);
-  CHECK(nStop > kWmiCmdHeaderBytes);
-  cmd = wmiFind(buf + kWmiCmdHeaderBytes, nStop - kWmiCmdHeaderBytes, kWmiTagStopScanCmd, &sz);
-  CHECK(cmd && sz == 5 * 4 && wmiGet(cmd, 0) == kWmiScanRequestorId && wmiGet(cmd, 1) == req.scanId &&
-        wmiGet(cmd, 2) == kWmiStopScanOne && wmiGet(cmd, 3) == 1);
 
   // WMI_SERVICE_READY 32-word nibble-encoded base bitmap (real Qualcomm wire form: 4 bits/word) +
   // WMI_SERVICE_AVAILABLE extended bitmap (tag 0x22f bits 128..255 + tag 0x010 ext2 bits 256..).
@@ -2801,8 +2778,6 @@ static void testAwdlWmiPrimitives()
   CHECK(wmiServiceBit(rdy, noAvail, kWmiService11dOffload));
   CHECK(wmiServiceBit(rdy, noAvail, kWmiServiceOffchanTxWmi));
   CHECK(!wmiServiceBit(rdy, noAvail, kWmiServiceOffchanTxWmi - 1));
-  CHECK(wmiOffchanDataTxServices(rdy, noAvail) == kWmiOffchanSvcTxWmi);
-  CHECK(wmiSupportsOffchanDataTx(rdy, noAvail));
 
   // WMI_SERVICE_AVAILABLE: segment offset 128, bit 144 (OFFCHAN_DATA_TID_SUPPORT) in word 0 bit 16,
   // plus ext2 array setting bit 281 (REG_CC_EXT) and bit 361 (WMSK_COMPACTION).
@@ -2827,10 +2802,6 @@ static void testAwdlWmiPrimitives()
   CHECK(wmiServiceBit(rdy, avail, 361u));
   CHECK(!wmiServiceBit(rdy, avail, 145u));
   CHECK(!wmiServiceBit(rdy, avail, 511u));
-  CHECK(wmiOffchanDataTxServices(rdy, avail) == (kWmiOffchanSvcTxWmi | kWmiOffchanSvcDataTid));
-  WmiServiceReady emptyRdy;
-  CHECK(wmiOffchanDataTxServices(emptyRdy, avail) == kWmiOffchanSvcDataTid);
-  CHECK(wmiSupportsOffchanDataTx(emptyRdy, avail));
   // Truncated SERVICE_AVAILABLE TLV must be rejected cleanly without mutating output.
   uint8_t badSa[24] = {};
   put32(badSa, 16u | uint32_t(kWmiTagServiceAvailableEvent) << kWmiTlvTagShift);

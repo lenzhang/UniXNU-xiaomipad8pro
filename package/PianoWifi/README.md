@@ -123,7 +123,8 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/irq_sleep_host.cpp`, `tests/msix_host.cpp` | `WifiIrq.h`: the masked receiver and the thread's sleep against a register model (an idle minute, a message during a turn, a lost interrupt against a late one, 1000 minutes of a settled association, a line that is off, power taken away, a time that falls due during the turn); `WifiMsix.h`: the route, the ring words, the counters and a storm of a vector nobody owns |
 | `tests/latewifi_host.cpp` | the restart, power, wait and sleep paths of `PianoWifi.cpp` itself (`latewifi_sources.py`) on a virtual clock with a model of the MSI receiver: late firmware, power-downs that are not confirmed, a radio off for hours, a request while it is parked, an event between the look and the sleep, a lost and a late interrupt |
 | `tests/log_worker_host.cpp` | the held log and its helper out of `PianoWifi.cpp` (`log_worker_sources.py`): hours without a line, a console that holds the helper, more lines than the ring holds, the flush, a level past its deadline |
-| `tests/awdl_control_host.cpp` | `PianoWifiAwdlControl.h`: every AWDL request the ladder's thread has to see kicks it after the store; a refused one and a read do not |
+| `tests/awdl_bridge_host.cpp`, `tests/awdl_radio_host.cpp` | `WifiAwdlBridge.h`, `WifiAwdlFrame.h` and the receive path's AWDL half: bring-up, templates, data and its retry, A-MSDU, peers coming and going, en0 beside it, teardown |
+| `tests/awdl_transfer_host.cpp`, `tests/awdl_transfer_sources.py` | files in both directions with two devices beside a station transfer, across a sleep, through `PianoWifi.cpp`'s own receive turn |
 
 The offline rejoin suite uses synthetic firmware rules and an AP that changes channel across station generations. It models
 SET22 disassociate followed by SET19 OFF/ON and a fresh SET20 from the client's saved network after ON or wake. Multi-AP

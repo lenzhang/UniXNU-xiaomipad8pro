@@ -549,6 +549,7 @@ inline void netKeysSent(NetKeys &k, bool group, uint64_t nowMs)
 inline bool netKeysMatches(const NetKeys &k, const KeyComplete &event, uint32_t vdev, const uint8_t *peer)
 {
   if (!k.inFlight || !event.seen || event.vdevId != vdev || event.index != k.inFlightIndex) return false;
+  if (((event.flags & kWmiKeyGroup) != 0) != k.inFlightGroup) return false;   // bit 0 is the key's kind; higher bits are usage
   for (unsigned i = 0; i < 6; ++i)
     if (peer[i] != event.peer[i]) return false;
   return true;

@@ -354,9 +354,13 @@ int main()
     event.seen = true;
     event.vdevId = 1;
     event.index = 1;
+    event.flags = kWmiKeyGroup | 0x8;   // bit 0 names the key's kind, higher usage bits are the firmware's
     for (unsigned i = 0; i < 6; ++i) event.peer[i] = peer[i];
     CHECK(netKeysMatches(k, event, 1, peer));
     CHECK(!netKeysMatches(k, event, 0, peer));
+    event.flags = kWmiKeyPairwise;   // a late pairwise completion of the same index is not this group key's
+    CHECK(!netKeysMatches(k, event, 1, peer));
+    event.flags = kWmiKeyGroup;
     event.peer[5] = 2;
     CHECK(!netKeysMatches(k, event, 1, peer));
     event.peer[5] = 1;
@@ -393,6 +397,7 @@ int main()
       event.seen = true;
       event.vdevId = 1;
       event.index = key.index;
+      event.flags = group ? kWmiKeyGroup : kWmiKeyPairwise;
       std::memcpy(event.peer, kAp, sizeof event.peer);
       CHECK(netKeysMatches(k, event, 1, kAp));
       bool reply = true;

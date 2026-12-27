@@ -39,25 +39,5 @@
     "ignore_slots": [
       16
     ]
-  },
-  "extra_vtables": [
-    {
-      "class": "PianoWifiAwdlInterface",
-      "base": "IOEthernetInterface",
-      "base_kext": "com.apple.iokit.IONetworkingFamily",
-      "slots": 346,
-      "ignore_slots": [
-        16
-      ]
-    },
-    {
-      "class": "PianoWifiAwdl",
-      "base": "IOEthernetController",
-      "base_kext": "com.apple.iokit.IONetworkingFamily",
-      "slots": 400,
-      "ignore_slots": [
-        16
-      ]
-    }
-  ]
+  }
 }

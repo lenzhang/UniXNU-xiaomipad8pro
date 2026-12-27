@@ -571,38 +571,6 @@ static void testMgmtTx()
   CHECK(complete.seen && complete.descId == 0x11 && complete.status == kWmiMgmtTxStatusOk);
   put32(event + 8, 1);
   CHECK(assocParseMgmtTxComplete(complete, event, 4 + 5 * 4) && complete.status == 1);
-
-  // M2 off-channel Data TX command (WMI_OFFCHAN_DATA_TX_SEND_CMDID 0x07009, tag 0x283) and completion (tag 0x282).
-  MgmtTx offTx;
-  offTx.vdevId = 1;
-  offTx.descId = kAwdlDataDescBase + 5;
-  offTx.freq = 5745;
-  offTx.bus = 0x20024000;
-  offTx.frame = big.data();
-  offTx.bytes = uint32_t(big.size());
-  WmiWriter w3;
-  uint8_t offBuf[512] = {};
-  const uint32_t offLen = assocBuildOffchanDataTx(w3, offBuf, sizeof offBuf, offTx);
-  CHECK(offLen && commandOf(offBuf) == uint32_t(kWmiCmdOffchanDataTxSend));
-  const uint8_t *offCmd = fixedOf(offBuf, offLen, kWmiTagOffchanDataTxSendCmd, &size);
-  CHECK(offCmd && size == kWmiMgmtTxWords * 4);
-  if (offCmd) {
-    CHECK(wmiGet(offCmd, 0) == 1 && wmiGet(offCmd, 1) == kAwdlDataDescBase + 5 && wmiGet(offCmd, 2) == 5745);
-    CHECK(wmiGet(offCmd, 3) == 0x20024000u && wmiGet(offCmd, 4) == 0);
-    CHECK(wmiGet(offCmd, 5) == big.size() && wmiGet(offCmd, 6) == kWmiMgmtTxInlineMax && wmiGet(offCmd, 7) == 0);
-  }
-  const uint8_t *offInline = fixedOf(offBuf, offLen, kWmiTagArrayByte, &size);
-  CHECK(offInline && size == kWmiMgmtTxInlineMax && std::memcmp(offInline, big.data(), kWmiMgmtTxInlineMax) == 0);
-  uint8_t offEv[64] = {};
-  put32(offEv, (3 * 4) | uint32_t(kWmiTagOffchanDataTxComplEvent) << kWmiTlvTagShift);
-  put32(offEv + 4, kAwdlDataDescBase + 5);
-  put32(offEv + 8, kWmiMgmtTxStatusOk);
-  put32(offEv + 12, 0);
-  MgmtTxComplete offDone;
-  CHECK(!assocParseMgmtTxComplete(offDone, offEv, 16));   // wrong tag for mgmt completion
-  CHECK(assocParseOffchanDataTxComplete(offDone, offEv, 16));
-  CHECK(offDone.seen && offDone.descId == kAwdlDataDescBase + 5 && offDone.status == 0 && offDone.pdevId == 0);
-  CHECK(!assocParseOffchanDataTxComplete(offDone, offEv, 12));   // truncated payload
 }
 
 // wifi6-he (P1 review, VHT kept beside HE): a peer that is both HE and VHT — a 5 GHz HE join's — carries **both** rate

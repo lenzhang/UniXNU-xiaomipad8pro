@@ -50,11 +50,11 @@ struct HttPeerMap {
   uint8_t mac[6] = {};
   bool unmapped = false, hasSearch = false;
 };
-constexpr unsigned kHttPeerMapsKept = 4;
+constexpr unsigned kHttPeerMapsKept = 16;
 
 struct HttRx {
   HttRing ring[kHttRings];
-  HttPeerMap peer[kHttPeerMapsKept];   // the last four peer maps and unmaps, the newest at (peerEvents - 1) % 4
+  HttPeerMap peer[kHttPeerMapsKept];   // the last peer maps and unmaps, the newest at (peerEvents - 1) % kHttPeerMapsKept
   uint32_t peerEvents = 0, peerUnmaps = 0;
   // the buffers: the refill ring's, then each status ring's
   uint64_t refillBus[kRxRefillEntries] = {};
@@ -69,7 +69,7 @@ struct HttRx {
   uint64_t statusBus[kRxRadios][kRxMonStatusEntries] = {};
   uint8_t *statusVa[kRxRadios][kRxMonStatusEntries] = {};
   uint32_t statusSlotBuffer[kRxRadios][kRxMonStatusEntries] = {};   // status ring slot -> which of its buffers sits there
-  bool moOwned = false;   // when true (piano-wifi-awdl=1 + level 8), dpPollAwdlMo drains kHttErrDst & kHttStatus0..1
+  bool errDstOwnedByDp = false;   // AWDL receives: the non-monitor destination ring is the data path's (dpAwdlRx)
   uint32_t rbm = kRxBufRbmFw;
   // what the firmware said, and the counters for the log
   bool versionSeen = false;
@@ -95,6 +95,17 @@ inline uint32_t load(volatile uint32_t *p) { return p ? *p : 0; }
 inline void store(volatile uint32_t *p, uint32_t v)
 {
   if (p) *p = v;
+}
+
+// The entries read are the chip's to write again only after the reads.
+inline void publishTail(const HttRing &ring)
+{
+#if defined(__aarch64__)
+  __asm__ volatile("dmb osh" ::: "memory");
+#else
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+  store(ring.tail, ring.ours * ring.entryWords);
 }
 
 inline void publishRefillHead(const HttRing &ring)
@@ -336,6 +347,15 @@ inline void httWriteRefill(HttRx &rx, uint32_t buffer)
 {
   using namespace httdetail;
   HttRing &r = rx.ring[kHttRefill];
+  // While AWDL receives, the done word and mpdu_start's flags go before reposting: a flush or a continuation buffer the hardware
+  // does not rewrite never replays an earlier packet's descriptor. httRefillFlush's barrier completes the clean.
+  if (rx.errDstOwnedByDp && rx.refillVa[buffer]) {
+    uint8_t *va = rx.refillVa[buffer];
+    put32(va + kRxDescInfo14, 0u);
+    put32(va + kRxDescMpduInfo4, 0u);
+    if (rx.refillCache.line)
+      rx.refillCache.invalidate(va + kRxDescInfo14, kRxDescMpduInfo4 + 4 - kRxDescInfo14, rx.refillCache.line);
+  }
   ++rx.refillGeneration[buffer];
   putBuffer(r.va + r.ours * r.entryWords * 4, rx.refillBus[buffer], rx.rbm, httRefillCookie(rx, buffer));
   rx.refillSlot[buffer] = uint16_t(r.ours);
@@ -400,38 +420,36 @@ inline void httTurn(HttRx &rx)
     rx.refillTaken = tail;   // how far the firmware has read (it wraps only after the whole ring)
     if (rx.refillWaitCount) httRefillRetry(rx, tail);
   }
-  if (!rx.moOwned) {
-    for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
-      HttRing &status = rx.ring[kHttStatus0 + radio];
-      if (!status.announced) continue;
-      const uint32_t tail = slotOf(status, load(status.tail));
-      // The free slots run from our head up to one before the hardware's tail; every buffer the hardware took between its old
-      // and its new tail goes back in, in the order it was taken.
-      uint32_t moved = 0;
-      while ((status.ours + 1) % status.entries != tail) {
-        // the oldest slot the hardware has taken is the one right after our head
-        const uint32_t takenSlot = (status.ours + 1) % status.entries;
-        const uint32_t buffer = rx.statusSlotBuffer[radio][takenSlot];
-        putBuffer(status.va + status.ours * status.entryWords * 4, rx.statusBus[radio][buffer % (kRxMonStatusEntries - 1)],
-                  rx.rbm, 0x80000u | radio << 12 | buffer);
-        rx.statusSlotBuffer[radio][status.ours] = buffer;
-        status.ours = (status.ours + 1) % status.entries;
-        ++moved;
-        if (moved == status.entries) break;
-      }
-      if (moved) {
-        store(status.head, status.ours * status.entryWords);
-        rx.statusRecycled += moved;
-      }
+  for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
+    HttRing &status = rx.ring[kHttStatus0 + radio];
+    if (!status.announced) continue;
+    const uint32_t tail = slotOf(status, load(status.tail));
+    // The free slots run from our head up to one before the hardware's tail; every buffer the hardware took between its old
+    // and its new tail goes back in, in the order it was taken.
+    uint32_t moved = 0;
+    while ((status.ours + 1) % status.entries != tail) {
+      // the oldest slot the hardware has taken is the one right after our head
+      const uint32_t takenSlot = (status.ours + 1) % status.entries;
+      const uint32_t buffer = rx.statusSlotBuffer[radio][takenSlot];
+      putBuffer(status.va + status.ours * status.entryWords * 4, rx.statusBus[radio][buffer % (kRxMonStatusEntries - 1)],
+                rx.rbm, 0x80000u | radio << 12 | buffer);
+      rx.statusSlotBuffer[radio][status.ours] = buffer;
+      status.ours = (status.ours + 1) % status.entries;
+      ++moved;
+      if (moved == status.entries) break;
     }
-    HttRing &errors = rx.ring[kHttErrDst];
-    if (errors.announced) {
-      const uint32_t head = slotOf(errors, load(errors.head));
-      if (head != errors.ours) {
-        rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
-        errors.ours = head;
-        store(errors.tail, errors.ours * errors.entryWords);
-      }
+    if (moved) {
+      store(status.head, status.ours * status.entryWords);
+      rx.statusRecycled += moved;
+    }
+  }
+  HttRing &errors = rx.ring[kHttErrDst];
+  if (errors.announced && !rx.errDstOwnedByDp) {
+    const uint32_t head = slotOf(errors, load(errors.head));
+    if (head != errors.ours) {
+      rx.errorsSeen += (head + errors.entries - errors.ours) % errors.entries;
+      errors.ours = head;
+      store(errors.tail, errors.ours * errors.entryWords);
     }
   }
   for (uint32_t radio = 0; radio < kRxRadios; ++radio) {
