@@ -228,3 +228,9 @@ Amplifier control transport (GeniI2c.h, AudioBoard.cpp, tests/amp_bus_host.cpp, 
 
 The display's sleep (2026-12-27), same project and commit (ce665d9c, drivers/soc/dp/DpOutput.h), a design reference: the device stays, silent, as long as
   the display is announced (AudioDisplayHost.h). No source copied.
+
+Who may open the devices and set their level (AudioClientGate.h), behaviour from yzddmr6/onepluspad-2pro-macos
+189afbcfe2821fdd973de87471e68515e7c24e91 drivers/soc/audio/AudioDriverHost.h and
+d56e965740da7b7a7a63553c2ede178693087538 drivers/soc/audio/AudioDeviceControls.h (BSD-2-Clause-Patent, Copyright (c) 2026
+OnePlus Pad 2 Pro macOS Port Contributors): the HAL's hosts alone open a device, root included; root or the console user sets
+its level and mute. The code is this package's; the caller's privilege is package/include/PianoCallerPrivilege.h.

@@ -207,3 +207,12 @@ N34 battery and SMC publication
   parallel gauges, UCSI offer, MCA measurements and charge policy. ChargerData
   reports a limit hold in bit 24. No donor electrical parameters.
   See NOTICE.full-stats-1227.md, LICENSE.full-stats-1227 and LICENSE.full-stats-1227.protocol.
+
+Who may set the charge controls (BSD-2-Clause-Patent, Copyright (c) 2026 OnePlus Pad 2 Pro macOS Port Contributors),
+yzddmr6/onepluspad-2pro-macos c3fdbb9ff853100af1d4471143fb9e86842a22a2:
+  drivers/soc/power/ChargeControls.h -> ChargeControls.h
+  drivers/soc/power/tests/controls.cpp -> tests/charge_controls_host.cpp
+  drivers/soc/power/ErhaiPower.cpp (setProperties) -> PianoPower.cpp (setProperties, applyChargeRequest)
+  drivers/common/privilege/CallerPrivilege.h -> ../include/PianoCallerPrivilege.h
+Piano judges its one-number limit and its six-key transaction in place of the donor's two keys and keeps
+piano_charge_config_ship and ChargePolicy's own validation. No donor electrical value or board code.
