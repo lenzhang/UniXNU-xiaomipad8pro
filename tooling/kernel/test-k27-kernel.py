@@ -200,6 +200,55 @@ class KernelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checkout is dirty'):
             source.stage(first, plan, str(upstream), baseline)
 
+    def test_changed_plan_restages_in_place_and_keeps_unchanged_file_mtimes(self):
+        upstream = self.root / 'upstream'
+        upstream.mkdir()
+        source.git(upstream, 'init', '-q')
+        (upstream / 'code.c').write_text('int code = 1;\n')
+        (upstream / 'other.c').write_text('int other;\n')
+        source.git(upstream, 'add', '-A')
+        source.git(upstream, 'commit', '-qm', 'original')
+        commit = source.revision(upstream, 'HEAD')
+        pin = {'commit': commit, 'sha256': source.tree_sha256(upstream, commit)}
+        baseline = self.root / 'baseline'
+        baseline.mkdir()
+        patches = []
+        for number, value in enumerate(('2', '3'), 1):
+            data = (b'--- a/code.c\n+++ b/code.c\n@@ -1 +1 @@\n'
+                    b'-int code = 1;\n+int code = ' + value.encode() + b';\n')
+            (baseline / f'p{number}.patch').write_bytes(data)
+            patches.append(entry(f'baseline/p{number}.patch', data))
+        first, second = (dict(xnu=pin, baseline_commit=commit, patches=[patch]) for patch in patches)
+        checkout = self.root / 'checkout'
+        source.stage(checkout, first, str(upstream), baseline)
+        self.assertEqual((checkout / 'code.c').read_text(), 'int code = 2;\n')
+        os.utime(checkout / 'other.c', ns=(1_000_000_000, 1_000_000_000))
+        unchanged = (checkout / 'other.c').stat().st_mtime_ns
+        state = source.stage(checkout, second, str(upstream), baseline)
+        self.assertEqual((checkout / 'code.c').read_text(), 'int code = 3;\n')
+        self.assertEqual((checkout / 'other.c').read_text(), 'int other;\n')
+        self.assertEqual((checkout / 'other.c').stat().st_mtime_ns, unchanged, 'git rewrites only the patched source')
+        self.assertEqual(state['plan'], second)
+        self.assertEqual(source.stage(checkout, second, str(upstream), baseline), state)
+
+    def test_prepare_root_keeps_objects_on_a_source_change_and_cleans_on_a_flags_change(self):
+        root = self.root / 'build'
+        (root / 'obj').mkdir(parents=True)
+        (root / 'obj/a.o').write_text('x')
+        (root / 'platform').mkdir()
+        (root / 'fakeroot-build').mkdir()
+        driver.prepare_root(root, {'source': {'a': 1}, 'toolchain': 't1'})
+        self.assertTrue((root / 'obj/a.o').is_file())
+        driver.prepare_root(root, {'source': {'a': 2}, 'toolchain': 't1'})
+        self.assertTrue((root / 'obj/a.o').is_file(), 'a changed patch plan keeps the compiled objects')
+        self.assertTrue((root / 'platform').is_dir())
+        self.assertTrue((root / 'fakeroot-build').is_dir())
+        driver.prepare_root(root, {'source': {'a': 2}, 'toolchain': 't2'})
+        self.assertFalse((root / 'obj').exists())
+        self.assertFalse((root / 'platform').exists())
+        self.assertFalse((root / 'fakeroot-build').exists())
+        self.assertEqual(json.loads((root / 'build-config.json').read_text()), {'source': {'a': 2}, 'toolchain': 't2'})
+
     def test_kext_header_scope_and_digest(self):
         for name in driver.KEXT_HEADERS:
             header = self.root / name / 'input.h'

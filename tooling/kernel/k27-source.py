@@ -225,6 +225,22 @@ def check_checkout(destination, metadata, state_file):
     return state
 
 
+def _apply_series(checkout, metadata, baseline, url):
+    applied = {}
+    for entry in metadata['patches']:
+        if not entry['path'].startswith(('armdtplatform/', 'armcpu/')):
+            before = revision(checkout, 'HEAD')
+            apply_patch(checkout, entry, verified_patch(entry, baseline, url))
+            applied[entry['path']] = (before, revision(checkout, 'HEAD'))
+    # The held patches stay in the series so the later hunks' context holds, and come out last.
+    for path in reversed(metadata.get('held', ())):
+        before, after = applied[path]
+        entry = next(entry for entry in metadata['patches'] if entry['path'] == path)
+        withhold(checkout, before, after, verified_patch(entry, baseline, url))
+    return {'plan': metadata, 'head': revision(checkout, 'HEAD'),
+            'tree': revision(checkout, 'HEAD^{tree}')}
+
+
 def stage(destination, metadata, source, baseline):
     if destination.is_symlink():
         raise ValueError(f'{destination}: expected an owned checkout directory')
@@ -233,15 +249,30 @@ def stage(destination, metadata, source, baseline):
         if supplied and destination.is_relative_to(Path(supplied).resolve()):
             raise ValueError('the XNU checkout must be outside the input directories')
     state_file = Path('.git/piano-source.json')
-    if destination.exists():
-        if not (destination / state_file).is_file():
-            raise ValueError(f'{destination}: existing checkout has no source record')
-        return check_checkout(destination, metadata, destination / state_file)
-
-    destination.parent.mkdir(parents=True, exist_ok=True)
     pin = metadata['xnu']
     upstream = metadata['baseline_commit']
     url = f'https://raw.githubusercontent.com/Droid-VM/macOS-DroidVM/{upstream}/patches/xnu-12377'
+    if destination.exists():
+        if not (destination / state_file).is_file():
+            raise ValueError(f'{destination}: existing checkout has no source record')
+        state = inputs.read_json(destination / state_file)
+        if state['plan'] == metadata and revision(destination, 'HEAD') == state['head']:
+            return check_checkout(destination, metadata, destination / state_file)
+        # A changed patch plan restages in place from the pinned commit: git rewrites only the files a patch names, so
+        # every unchanged source keeps its mtime and the XNU build recompiles only the modified translation units.
+        try:
+            revision(destination, pin['commit'])
+        except subprocess.CalledProcessError:
+            shutil.rmtree(destination)
+        else:
+            if tree_sha256(destination, pin['commit']) != pin['sha256']:
+                raise ValueError('XNU source commit or tree SHA-256 differs from its pin')
+            git(destination, 'checkout', '-q', '--detach', pin['commit'])
+            state = _apply_series(destination, metadata, baseline, url)
+            (destination / state_file).write_text(json.dumps(state, indent=2) + '\n')
+            return state
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.xnu-', dir=destination.parent) as temp:
         root = Path(temp)
         checkout = root / 'checkout'
@@ -251,19 +282,7 @@ def stage(destination, metadata, source, baseline):
         if revision(checkout, 'FETCH_HEAD') != pin['commit'] or tree_sha256(checkout, pin['commit']) != pin['sha256']:
             raise ValueError('XNU source commit or tree SHA-256 differs from its pin')
         git(checkout, 'checkout', '-q', '--detach', pin['commit'])
-        applied = {}
-        for entry in metadata['patches']:
-            if not entry['path'].startswith(('armdtplatform/', 'armcpu/')):
-                before = revision(checkout, 'HEAD')
-                apply_patch(checkout, entry, verified_patch(entry, baseline, url))
-                applied[entry['path']] = (before, revision(checkout, 'HEAD'))
-        # The held patches stay in the series so the later hunks' context holds, and come out last.
-        for path in reversed(metadata.get('held', ())):
-            before, after = applied[path]
-            entry = next(entry for entry in metadata['patches'] if entry['path'] == path)
-            withhold(checkout, before, after, verified_patch(entry, baseline, url))
-        state = {'plan': metadata, 'head': revision(checkout, 'HEAD'),
-                 'tree': revision(checkout, 'HEAD^{tree}')}
+        state = _apply_series(checkout, metadata, baseline, url)
         (checkout / state_file).write_text(json.dumps(state, indent=2) + '\n')
         # Publish only after the complete series applied. A failed fetch or am
         # leaves no checkout for a retry to mistake for a finished source.

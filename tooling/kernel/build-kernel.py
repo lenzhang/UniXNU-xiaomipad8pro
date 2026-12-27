@@ -10,6 +10,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -75,10 +76,12 @@ def toolchain():
     env['DEVELOPER_DIR'] = env.get('DEVELOPER_DIR') or run('xcode-select', '-p', capture=True).strip()
     env.setdefault('JOBS', str(os.cpu_count() or 4))
     env.setdefault('K27_BUILD_WERROR', '0')
-    gsed = Path(env.get('K27_GNU_SED_BIN', '/opt/homebrew/opt/gnu-sed/libexec/gnubin'))
+    gsed = Path(env.get('K27_GNU_SED_BIN') or
+                Path(run('brew', '--prefix', 'gnu-sed', capture=True).strip()) / 'libexec/gnubin')
     if not (gsed / 'sed').is_file():
         raise ValueError('set K27_GNU_SED_BIN to the directory containing GNU sed as sed')
-    env['PATH'] = os.pathsep.join((str(gsed), env.get('LLVM_BIN', '/opt/homebrew/opt/llvm/bin'), env['PATH']))
+    llvm = env.get('LLVM_BIN') or run('brew', '--prefix', 'llvm', capture=True).strip() + '/bin'
+    env['PATH'] = os.pathsep.join((str(gsed), llvm, env['PATH']))
     compiler = Path(run('xcrun', '-sdk', 'iphoneos', '--find', 'clang', capture=True, env=env).strip()).resolve(strict=True)
     info = {'developer_dir': env['DEVELOPER_DIR'],
             'xcode': run('xcodebuild', '-version', capture=True, env=env).strip(),
@@ -136,6 +139,15 @@ def build_platform(root, recipes, plan, pins, env):
     for name in PLATFORMS:
         work = root / 'platform' / name
         work.mkdir(parents=True, exist_ok=True)
+        stamp = work / '.inputs'
+        key = hashlib.sha256(json.dumps(
+            {'pin': pins[name]['commit'],
+             'patches': [entry for entry in plan['patches'] if entry['path'].startswith(f'{name.lower()}/')]},
+            sort_keys=True).encode()).hexdigest()
+        archive = work / f'lib{name}.a'
+        if archive.is_file() and stamp.is_file() and stamp.read_text().strip() == key:
+            hashes[name] = inputs.sha256(archive)
+            continue
         with TemporaryDirectory(prefix='.platform-', dir=work) as temp:
             stage = Path(temp)
             checkout = stage / name
@@ -147,14 +159,33 @@ def build_platform(root, recipes, plan, pins, env):
                                    input=data, env=source.GIT_ENV, check=True)
             obj = stage / 'objects'
             run(sys.executable, compiler, name, checkout / f'{name}.cpp', '--out', obj,
-                '-I', checkout, env=dict({k: v for k, v in env.items() if k != 'PIANO_K27_SDK'},   # this kernel's headers, not the SDK's
-                                         K27_RECIPE_DIR=str(recipes)))
-            archive = stage / f'lib{name}.a'
-            run('xcrun', 'libtool', '-static', '-D', '-o', archive,
+                '-I', checkout, '--recipe-dir', recipes, env=env)
+            out_archive = stage / f'lib{name}.a'
+            run('xcrun', 'libtool', '-static', '-D', '-o', out_archive,
                 *inputs.read_json(obj / 'objects.json'), env=env)
-            archive.replace(work / archive.name)
-            hashes[name] = inputs.sha256(work / archive.name)
+            out_archive.replace(archive)
+            stamp.write_text(key + '\n')
+            hashes[name] = inputs.sha256(archive)
     return hashes
+
+
+def prepare_root(root, context):
+    """Keep the compiled objects across a changed patch plan; clean them when the toolchain or config flags changed."""
+    config = root / 'build-config.json'
+    if config.exists():
+        old = inputs.read_json(config)
+        if old != context:
+            differing = [key for key in old.keys() | context.keys() if old.get(key) != context.get(key)]
+            if differing != ['source']:
+                for name in ('obj', 'sym', 'dst', 'platform', 'fakeroot-build', 'compile-recipes.log'):
+                    path = root / name
+                    if path.is_symlink() or path.is_file():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(path)
+            write_json(config, context)
+    else:
+        write_json(config, context)
 
 
 def build(root, xnu, plan, pins, reference):
@@ -181,11 +212,7 @@ def build(root, xnu, plan, pins, reference):
                                  HERE / 'k27-source.py', HERE / 'vma2-segaddrs.sh',
                                  REPO / 'tooling/kc/kc_layout.py', REPO / 'tooling/kc/fileset_kc.py',
                                  REPO / 'tooling/kc/kc-keep.txt', REPO / 'tooling/k27/build-native-kext.py')}}
-    config = root / 'build-config.json'
-    if config.exists() and inputs.read_json(config) != context:
-        raise ValueError(f'{root}: build inputs changed, use a fresh build root')
-    if not config.exists():
-        write_json(config, context)
+    prepare_root(root, context)
     receipt = root / 'kernel.build-record.json'
     receipt.unlink(missing_ok=True)
     for path in (root, kdk, ld, *(fakeroot[:1] if fakeroot else ())):
