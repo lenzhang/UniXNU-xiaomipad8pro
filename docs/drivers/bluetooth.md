@@ -15,7 +15,7 @@ Bluetooth audio remains open. [Owner session checklist](../tools/bt-session.md) 
 ## B9 clean-room host analysis
 
 The installed **v13.1y12u** ESP update carried forward the v13.1y12q Bluetooth runtime and radio settings. The daily baseline
-is `piano-bt=5`, `bt-lemask1` armed, LE-ready assist off, 3.2 Mbit/s with IBS off, and `piano-wifi-ps=0` with a 200 ms
+is `piano-bt=5`, 3.2 Mbit/s with IBS off, and `piano-wifi-ps=0` with a 200 ms
 inactivity default. The audit used the tracked driver and runtime sources, published protocol specifications, synthetic
 fixtures, and the prior captures cited here. Pairing, RF behavior with PS enabled, and audio still need hardware evidence.
 [Installed ESP update](../results-2026-11-27.md#installed-v131y12u-esp-only-update-and-reboot-check) · [Coexistence analysis](wifi-bt-coex.md)
@@ -60,8 +60,7 @@ Use the checklist’s readiness table on the intended boot UUID. Check `piano-bt
 `machdep.piano_bt_boot=0`, a nonempty firmware build, `piano-bt-host-ready=Yes`, `/dev/cu.BLTH`, the `bluetooth` ADT
 service settings (encoding 1, baud 3200000), and `IOBluetoothHCIController`. Verify the four runtime hashes and read-only
 mounts, running `bluetoothd` PID, controller `power=1` and Bluetooth On in System Profiler. Require
-`machdep.piano_bt_lemask=1`, a positive patch counter and kernel mask bits 6/11 set (normally `0x101f → 0x185f`), with
-`machdep.piano_bt_lerdy=0`. Check for a growing HCI trace. If it is missing, label trace-dependent findings unknown and
+a positive patch counter and mask bits 6/11 set in `piano-bt-h4-le-mask-to` (normally `0x101f → 0x185f`). Check for a growing HCI trace. If it is missing, label trace-dependent findings unknown and
 use UI and registry evidence. A failed readiness check defers pairing.
 
 ```bash
@@ -99,7 +98,7 @@ Keep only aggregate counts, timings and anonymous device roles in shared results
   requested and negotiated interval, latency, supervision timeout, and available PHY. Separate a rejected command, absent
   completion, nonzero completion (e.g. `0x3e`), and reason `0x08` after a successful link. On its handle follow remote
   features, length `0x07`, PHY `0x0c`, first ATT/SMP, encryption and HID. Check the daemon's link-ready state and
-  `piano-bt-h4-lerdy-injected-*` deltas. For Classic use inquiry, connection, authentication/encryption and HID.
+  `piano-bt-h4-le-ready-synth` delta. For Classic use inquiry, connection, authentication/encryption and HID.
   [HCI events and parameters](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core-61/out/en/host-controller-interface/host-controller-interface-functional-specification.html)
 
 The on/off retry is a matched observation for a failed device. If the same-boot Wi-Fi console is available, align the
@@ -415,8 +414,6 @@ recommendation: C for input devices, A kept open for audio if the owner accepts 
 | `piano-bt-blind=1` | 0 | vote a rail whose PMIC state could not be read (PianoWifi's `piano-wifi-blind`) |
 | `piano-bt-addr=0` | 1 | keep the NVM's default address even when the ADT has the unit's own |
 | `piano-bt-stop=N` | 0 | return after step N (201..205, 301..306, 400..412); the state of that step stays (a sleep still takes it down) |
-| `piano-bt-lemask=0` | 1 at level 5 (0 before bt/hid1, 2026-11-26) | level 5: OR LE Data Length Change (bit 6) and LE PHY Update Complete (bit 11) into the host's LE Set Event Mask (§8.5); root changes it at run time with `machdep.piano_bt_lemask` (applies to bluetoothd's next HCI start) |
-| `piano-bt-lerdy=1` | 0 | level 5: the LE link-ready assist (§8.5); `machdep.piano_bt_lerdy` at run time |
 | `piano-bt-nvm-bid=B` | 0x2e | level 4+: the board NVM `gngbtnv20.bB` when the controller reports board id 0x0000/0xffff (or the read fails); 0 loads the generic `gngbtnv20.bin` (btqca's rule, the behaviour before bt-nvm1); a missing board file falls back to `.bin` and says so. A real nonzero board id is never overridden (§8.8); `machdep.piano_bt_nvm_bid` at run time (level 5, the next climb) |
 
 ### 7. Build, kernel collection
@@ -866,23 +863,30 @@ LE Set PHY itself during link set-up: it relies on the controller's own procedur
 default PHY 2M). Both events are masked for type zero, so the wait never ends. Linux sets both bits for this chip's features
 (`hci_le_set_event_mask_sync`), which is why LE devices work under Ubuntu.
 
-`piano-bt-lemask=1` ORs both bits into every LE Set Event Mask that enables LE Connection Complete, in the H4 stream from
-bluetoothd to the controller (`HciH4.h` `H4LeMaskPatcher`, stateful across writes, no other byte touched). The kext logs each mask
-(`bt-lemask1: LE event mask 000000000000101f -> 000000000000185f`) and counts the link events it relays (`piano-bt-h4-le-connections`,
-`-le-length-changes`, `-le-phy-updates`, `-disconnections`; the first 32 logged with status, handle and reason, never an address).
-Note that bluetoothd's own HCI trace shows the mask before the patch.
+The kext completes the readiness itself (`StockH4.h`, after yzddmr6/onepluspad-2pro-macos, which measured both on the same
+WCN7860). There is no switch.
 
-`piano-bt-lerdy=1` (2026-11-24, host-tested; default 0; `machdep.piano_bt_lerdy` switches it at run time) covers the case the mask
-alone cannot: a controller and peer that never run the data length or PHY procedure (the event is only sent when a procedure
-changes something). `HciH4.h` `LeReadyAssist` follows each LE link: once its remote features are read, if neither a Data Length
-Change nor an ATT client request or SMP Pairing Request from the host has passed after 0.75 s, it hands the host, between two
-controller packets, the Data Length Change a procedure that changed nothing would produce (27 octets / 328 us both ways, the link's
-true values in that case); after 1.5 s, for a 2M peer without a PHY Update Complete, one with status 0 on LE 1M both ways; after
-2.25 s the same Data Length Change again (the 27.3 bluetoothd completes its length probe on an event with unchanged values when
-the first one made it rescale). A real event cancels its kind; the host's GATT/SMP start ends the assist for the link. Each
-injection is logged (`bt-lerdy1: injected LE data length change 27/328 handle=... step=N`) and counted
-(`piano-bt-h4-lerdy-features`, `-host-started`, `-injected-length`, `-injected-phy`). bluetoothd's HCI trace records the injected
-events as if the controller had sent them.
+- The mask. Every LE Set Event Mask of the host that enables LE Connection Complete gets bits 6 and 11 for what the controller can
+  do (Data Packet Length Extension; LE 2M or Coded PHY), and both while its features are not known yet. Bit 12 follows extended
+  advertising, and bit 40 is cleared for a controller without PAwR. Nothing else in the command changes. The kext logs the first
+  masks (`bt-lemask1: LE event mask 000000000000101f -> 000000000000185f`). bluetoothd's own HCI trace shows the mask before it.
+- The link. The controller sends the two events only when a procedure changes something, so a peer that starts neither would still
+  leave bluetoothd waiting. Directly behind the LE Read Remote Features Complete of a link whose two sides can do them, the host
+  gets a Data Length Change with 27 octets / 328 us both ways and a PHY Update Complete with LE 1M both ways: the values such a link
+  really has. Each is given once for a link and not when the controller has already reported it. A later real event passes as it is.
+  bluetoothd's HCI trace records them as if the controller had sent them.
+
+| Property | Meaning |
+|---|---|
+| `piano-bt-h4-le-masks`, `-le-masks-patched` | LE Set Event Mask commands seen, and those that changed |
+| `piano-bt-h4-le-mask-from`, `-le-mask-to` | the last one as the host sent it and as the controller got it |
+| `piano-bt-h4-le-ready-synth` | link-ready events the controller did not send (two for a passive link) |
+| `piano-bt-h4-le-connections`, `-le-length-changes`, `-le-phy-updates`, `-disconnections` | events of the controller itself; the first 32 are logged with status, handle and reason, never an address |
+| `piano-bt-h4-le-pb-fixed` | LE data whose start flag was the BR/EDR one |
+| `piano-bt-h4-vendor-commands`, `-adv-rand-replayed` | vendor commands of the host answered or translated, and advertising addresses set again |
+
+The counters run from the driver's start and survive a reset of the controller. They are published every 5 s while there is
+traffic, and once more after the last of it.
 
 The hands-free test peer: `le-test/le-peripheral SECONDS NONCE [plain|secure|hid]` on a Mac next to the tablet (from a Terminal
 window or a session started from one; over ssh CoreBluetooth reports unauthorized). `secure` adds an encryption-required
@@ -937,7 +941,7 @@ level 5 path. H4 indicators, HCI opcodes and event layouts, feature bits, and er
 
 - The model accepts exactly one CMD, ACL, SCO, or EVT frame at a time, using the existing decoder's 1024-byte payload
   limit for ACL. It matches command replies by event kind, exact length, and little-endian opcode. Its event-mask patch
-  uses the same `H4LeMaskPatcher` as level 5. It adds bits 6 and 11 to an eligible `0x2001` command and preserves local
+  uses the same `leEventMask` as level 5. It adds bits 6 and 11 to an eligible `0x2001` command and preserves local
   and remote feature masks byte for byte. The test supplies controller events explicitly.
 - The fixture permits three create attempts per request. `0x08` and `0x3e` allow retries after 20 ms and 40 ms of
   simulated time. A successful Disconnection Complete releases the handle and credits for its unacknowledged ACL
@@ -1001,13 +1005,14 @@ Only `/usr/local/libexec/piano-bt-probe` holds the scoped Bluetooth grant (its `
 because its CDHash is in the ESP trust cache); an ad hoc client sees `authorization=0 power=0`, and the same client with the
 entitlement but no trust-cache entry is killed. So the pairing and HID steps a test peer needs are probe modes. Each acts only on the
 address given on the command line (the test peer), prints one `piano-bt-path1 MODE: key=value ...` line per stage and names any
-other device by its last two octets at most; the older modes print exactly what they printed before.
+other device by its last two octets at most; the older modes print what they printed before, `--scan` also the tail and class of
+each classic device it finds.
 
 | Mode | What it does | Exit 0 when |
 |---|---|---|
 | `--paired [ADDR]` | `IOBluetoothDevice pairedDevices`: class, connected, HID profile, LE/BR paired per device | listed (or ADDR is paired) |
-| `--pair ADDR SECONDS` | `IOBluetoothDevicePair`; numeric comparison / Just Works confirmed and a legacy PIN request answered `0000`, both only for ADDR; every delegate callback (and every delegate selector the framework asks for but the probe lacks) is a line with `t_ms` | paired, error 0 |
-| `--unpair ADDR` | `-[IOBluetoothDevice remove]` (private), then the paired list | no longer paired |
+| `--pair ADDR [SECONDS]` | `IOBluetoothDevicePair`, 25 s unless given; numeric comparison / Just Works confirmed and a legacy PIN request answered `0000`, both only for ADDR; every delegate callback (and every delegate selector the framework asks for but the probe lacks) is a line with `t_ms`. Then the connection and the audio profile, as `--connect` | paired and connected |
+| `--unpair ADDR` | closes the link, `-[IOBluetoothDevice remove]` (private) for ADDR alone, then the paired list | no longer paired |
 | `--hid-connect ADDR SECONDS [page\|wait\|l2cap]` | `page` (default): `openConnection` with authentication and a page timeout of up to 40.96 s, then waits for the IOHIDDevice macOS's HID host creates for ADDR (IOKit matching notification; the address in any property of the device or of three ancestors); `wait`: no page, for a peer that connects itself; `l2cap`: opens PSM 0x11 and 0x13 itself and decodes the interrupt reports (keyboard report 1, mouse report 2) | an IOHIDDevice for ADDR (l2cap: the interrupt channel opened) |
 | `--hid-watch ADDR\|entry=0xID SECONDS [product=NAME]` | IOKit: opens (never seizes) the IOHIDDevices of ADDR, or the registry entry a `bt_hid_other` line named, and counts key downs (decoded, `%XX`-escaped `text=`), mouse X/Y/wheel and buttons; polls `IOHIDSystem` `HIDIdleTime` (`idle_resets`) as the known-positive. ADDR matches the forms 27.3 bluetoothd gives its `IOHIDUserDevice` (`SerialNumber` `XX:XX:XX:XX:XX:XX`, `LocationID` = the last four octets with the third's top bit cleared; `DeviceAddress`; raw bytes; one or two levels into arrays and dictionaries), in the address's order or byte-reversed (`match_key=...reversed`). When none does: the one Bluetooth IOHIDDevice whose `Product` is the device's name (IOBluetooth's cached name for ADDR, only with the Bluetooth grant; or `product=NAME`), `match_key=fallback.product`, never with two candidates (a `fallback=0 ... candidates=N` line). Every Bluetooth HID line ends with `name= serial_form= serial_tail=` (the `SerialNumber`'s shape and last two octets, never the address); the summary with `fallback= bt_hid_seen=` | any input value |
 | `--le-pair ADDR SECONDS` | `--le-pair` with CoreBluetooth's private `BDAddress` checked when it is reported (another test-service peer is skipped) | as `--le-pair` |
@@ -1020,12 +1025,28 @@ CDHash in the ESP trust cache, no TCC database or policy change), so a paired ke
 mouse answered without it).
 `tooling/native/piano-bluetooth/tests/test-probe-util.py` checks the pure helpers (`probe-util.h`: addresses, bluetoothd's HID forms,
 the Product fallback, the usage table against the test peer's keymap, the report decoder), probe.m's registry matcher on
-`IOHIDUserDevice`-shaped property sets, and that every new mode's argument errors exit before any framework call. The new probe
-is no longer staged (its unit was the retired runtime's); a session that needs it installs a build of it, whose CDHash the booted trust
-cache must hold.
+`IOHIDUserDevice`-shaped property sets. `tests/test-probe-commands.py` runs the commands against simulated frameworks. The userland
+unit `piano-bt-probe` stages the probe, and the boot's trust cache gets its CDHash with it.
 
 First tablet run (installed `combined5`, 2026-11-29): `--hid-watch ADDR` matched 0 devices by address, even though the peer's key
 presses and mouse moves reached macOS (`HIDIdleTime` reset 7/7). The address match is a probe bug and still needs a fix.
+
+#### 8.10 Power, bonds and LE links of your own devices (2026-12-27, host-tested; tablet result pending)
+
+The other commands of the sister project's probe, in the same tool (`tooling/native/piano-bluetooth/NOTICE-btdiag.md`). Exit status
+2 is a wrong argument, 3 a controller without power, 5 no Bluetooth grant, 4 anything that did not work.
+
+| Command | What it does | Exit 0 when |
+|---|---|---|
+| `--power 0\|1` | sets what the Bluetooth switch of System Settings sets, and waits up to 9 s for the controller. Off ends the links and keeps the bonds | the controller has that state |
+| `--connect ADDR` | connects a paired device with its stored key and asks for its audio profile. A device without a bond is refused, not paired | connected |
+| `--le-connect TEXT` | the first LE peripheral whose name, advertised name or CoreBluetooth identifier contains TEXT: connects within 15 s, reads every readable characteristic (UUID and length are printed, never the value) and holds the link 35 s, longer than ATT's 30 s | the link lasted and something was read |
+| `--tone HZ SECONDS [ADDR]` | plays a sine through the Bluetooth output (of ADDR), which is the default output for that time | the player ended well |
+
+`--le-connect` ends with the driver's side of the link (8.5): `le_connections`, `le_length_changes` and `le_phy_updates` are the
+controller's own events in this window, `le_ready_synth` those the driver added, `le_mask_from` and `le_mask_to` the last event mask
+as the host sent it and as the controller got it. `0 0 2` for the middle three is a passive peer whose link the driver completed;
+a timeout with `0 0 0` means that its features never came. `le_counters=0` is a kext without these counters.
 
 ### 9. Fallback
 
