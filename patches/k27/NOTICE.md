@@ -8,7 +8,13 @@ Patch 0101 adapts the idle CPU selector and validates SM8750 affinities from Uni
 
 Patches 0130-0134 import the discontiguous-physical-memory set that [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) runs on the same SoC and the same XNU (xnu-12377.121.6, the same droidvm and k27 baseline series): each diff is unchanged, its author and date are kept, and the source revisions are listed below. The first, second, fourth and fifth are rponeawa's contributions to UniXNU/UniXNU under BSD-2-Clause-Patent (their XNU-derived code is APSL-2.0, as this series); the third is that repository's own patch (BSD-2-Clause-Patent; XNU-derived code APSL-2.0).
 
-Patches 0164 and 0165 adapt [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) `7ad4c76`, `patches/xnu-x1e/0032-x1e-user-ssbs-default.patch` and `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`. That project is MIT licensed (Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors); its XNU patches are APSL-2.0, as this series.
+Patches 0164 and 0165 adapt [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) `7ad4c76`, `patches/xnu-x1e/0032-x1e-user-ssbs-default.patch` and `patches/xnu-x1e/0034-x1e-inner-shareable-normal-memory.patch`. That project is MIT licensed (Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors); those two XNU patches are APSL-2.0, as this series.
+
+Patch 0210 and `tooling/k27/test-k27-mmap-align.c` adapt PR #124 at `5b9550c9cf16b5802c860c9fe8bde666c0acac55`,
+`patches/xnu-x1e/0047-x1e-large-anon-mmap-natural-align.patch` and `tools/stage1-kc/test_x1e_mmap_align.c`.
+They retain the project's MIT licence and Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors;
+the patch has a `.license` sidecar and the host model has SPDX headers. The k27 names, file-backed exclusion and
+overflow regression cases are Piano's additions.
 
 Patch 0140 uses launchd ordering from yzddmr6/onepluspad-2pro-macos `afa79040fdaec9a2fbef19bb718f8410ef0c78a8`, `kernel/patches/xnu-12377.121.6/local/arm64-suspend-CPUs-only-once-every-CPU-is-up.patch` (APSL-2.0). Copyright (c) 2026 yzddMr6 and contributors. All rights reserved. Piano uses its own VM checkpoint and readiness policy.
 
@@ -99,6 +105,7 @@ POSSIBILITY OF SUCH DAMAGE.
   The corresponding host model in `tooling/k27/timebase-fasttrap-host.c` is from the same commit (BSD-2-Clause-Patent).
 - 0179 One second for a core to stop for a stackshot. The case is yzddmr6/onepluspad-2pro-macos `a494f515` (boot argument `ml-timeout-debug-ack=0`); the changed default is our own.
 - 0204 The system cache's slices from early boot. yzddmr6/onepluspad-2pro-macos `13545f410eb7035822f2293e47d4bcba614d79aa` (the CPUs' slices), `e85bb83839f373b80b831a8229f9edf766ffb91d` (the GPU's) and `10d369a6541d133ee72262ae66ddccda498ff5d8` (ISLAND1's views), read at `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, `kernel/patches/xnu-12377.121.6/local/`, APSL-2.0, 2026 yzddmr6. Piano's changes are in the header of `osfmk/arm64/piano_llcc_slices.h` and in [NOTICE-full-cache-1227.md](NOTICE-full-cache-1227.md).
+- 0210 Naturally align large anonymous `PROT_NONE` mappings. sqlsec/Snapdragon-Hackintosh PR #124 at [`5b9550c`](https://github.com/sqlsec/Snapdragon-Hackintosh/commit/5b9550c9cf16b5802c860c9fe8bde666c0acac55), `patches/xnu-x1e/0047-x1e-large-anon-mmap-natural-align.patch` and `tools/stage1-kc/test_x1e_mmap_align.c` (MIT, 2026 sqlsec and the Snapdragon Hackintosh contributors).
 
 yzddmr6/onepluspad-2pro-macos at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 
