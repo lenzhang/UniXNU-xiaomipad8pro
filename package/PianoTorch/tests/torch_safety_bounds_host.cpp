@@ -326,26 +326,40 @@ enum class StopEvent { displaySuspend, systemSuspend, clientDisconnect };
 
 class HostLifecycle {
  public:
-  explicit HostLifecycle(Torch &torch) : torch_(torch) {}
+  // Each login or switch gets a fresh generation, even for the same UID.
+  // qualifiedMa is a fake observation, never a statement about a real LED.
+  HostLifecycle(Torch &torch, std::array<unsigned, 2> qualifiedMa) : torch_(torch), qualifiedMa_(qualifiedMa) {}
 
-  bool queue(unsigned ma)
+  bool queue(unsigned ma, unsigned session = 1)
   {
     if (!clientConnected_ || !torch_.operational()) return false;
+    if (ma && (!session || (pending_ && !*pending_) ||
+               std::find(qualifiedMa_.begin(), qualifiedMa_.end(), ma) == qualifiedMa_.end())) return false;
     pending_ = ma;
+    pendingSession_ = session;
     return true;
   }
 
-  Torch::Outcome dispatch(uint64_t now)
+  Torch::Outcome dispatch(uint64_t now, unsigned console = 1)
   {
-    if (!pending_) return torch_.poll(now, {});
-    const unsigned ma = *pending_;
+    // Inject the current console at execution, after any scheduling delay.
+    // A lost owner cancels even a pending refresh. Admin OFF needs no owner.
+    const bool revoked = activeSession_ && activeSession_ != console;
+    const bool stale = pending_ && *pending_ && pendingSession_ != console;
+    const auto ma = pending_;
     pending_.reset();
-    return torch_.request(now, ma, 0, {});
+    Torch::Outcome result;
+    if (revoked || (ma && !*ma)) result = torch_.request(now, 0, 0, {});
+    else if (!ma || stale) result = torch_.poll(now, {});
+    else result = torch_.request(now, *ma, 0, {});
+    activeSession_ = result.lit ? console : 0;
+    return result;
   }
 
   Torch::Outcome stop(uint64_t now, StopEvent event)
   {
     pending_.reset();
+    activeSession_ = 0;
     if (event == StopEvent::clientDisconnect) {
       clientConnected_ = false;
       return torch_.request(now, 0, 0, {});
@@ -358,9 +372,37 @@ class HostLifecycle {
 
  private:
   Torch &torch_;
+  const std::array<unsigned, 2> qualifiedMa_;
+  unsigned pendingSession_ = 0, activeSession_ = 0;
   std::optional<unsigned> pending_;
   bool clientConnected_ = true;
 };
+
+void testConsoleRace()
+{
+  FlashPmic pmic;
+  Torch torch(pmic.bus(), {}, kDefaultMaxMa);
+  HostLifecycle dark(torch, {});
+  CHECK(!dark.queue(100));
+  HostLifecycle host(torch, {100});
+  CHECK(!host.queue(200) && !host.queue(100, 0));
+  CHECK(host.queue(100));
+  // User switch between admission and the worker. No transient light either.
+  CHECK(!host.dispatch(2, 2).lit && pmic.peakUa == 0 && pmic.writeAttempts == 0);
+  checkOff(pmic, torch);
+  CHECK(!host.dispatch(3, 1).lit && !pmic.writeAttempts);
+  CHECK(host.queue(100, 2) && host.dispatch(4, 2).lit);
+  CHECK(pmic.currentUa() == 100000 && pmic.reg[kRegChanEn] == kPianoChannelMask);
+  CHECK(host.queue(100, 2));
+  checkTeardown(pmic, torch, host.dispatch(5, 3), Reason::user);
+  CHECK(!host.dispatch(6, 2).lit);
+  CHECK(host.queue(100, 3) && host.dispatch(7, 3).lit);
+  checkTeardown(pmic, torch, host.dispatch(8, 0), Reason::user);  // logout
+  CHECK(host.queue(100, 4) && host.dispatch(9, 4).lit);
+  CHECK(host.queue(100, 4) && host.queue(0, 0) && !host.queue(100, 4));
+  checkTeardown(pmic, torch, host.dispatch(10, 4), Reason::user);
+  CHECK(!host.dispatch(11, 4).lit);
+}
 
 void testBootOff()
 {
@@ -382,13 +424,13 @@ void testLifecycleTeardown()
   for (StopEvent event : {StopEvent::displaySuspend, StopEvent::systemSuspend, StopEvent::clientDisconnect}) {
     FlashPmic pmic;
     Torch torch(pmic.bus(), {}, 400);
-    HostLifecycle host(torch);
+    HostLifecycle host(torch, {400, 50});
     CHECK(host.queue(400) && host.dispatch(2).lit && pmic.currentUa() == kSafetyCeilingUa);
     CHECK(host.queue(50));  // Pending ON must be discarded along with the active one.
     const bool disconnect = event == StopEvent::clientDisconnect;
     const auto off = host.stop(3, event);
     checkTeardown(pmic, torch, off, disconnect ? Reason::user : Reason::sleep);
-    CHECK(torch.operational() == disconnect && !host.queue(100));
+    CHECK(torch.operational() == disconnect && !host.queue(400));
 
     if (disconnect) host.connect();
     else host.resume();
@@ -409,6 +451,7 @@ int main()
   testHardwareWatchdog();
   testFaultCutoffs();
   testSpmiWriteFaults();
+  testConsoleRace();
   testBootOff();
   testLifecycleTeardown();
   if (failures) return 1;

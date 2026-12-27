@@ -755,6 +755,34 @@ static void testTeardownRetry()
   CHECK(!t.operational() && !t.request(60001, 100, 10, {}).lit);
 }
 
+// The write can succeed even when its readback is lost. Do not trust the
+// logical lit flag, or let a queued refresh bypass the pending OFF.
+static void testOffReadbackRace()
+{
+  for (uint8_t lost : {kRegChanEn, kRegModuleEn}) {
+    Arbiter a;
+    piano(a);
+    Port p(true);
+    GuardConfig config;
+    config.maxS = 2;
+    Torch t(p.bus, config, kHardMaxMa);
+    CHECK(t.request(1, 100, 2, {}).lit);
+    CHECK(t.request(2000, 100, 2, {}).lit && t.deadlineMs() == 2001);
+    a.unreadableRegs[lost] = true;
+    const auto expiry = t.request(2001, 100, 2, {});
+    CHECK(expiry.reason == Reason::timeout && !expiry.steps.ok && t.needsOff());
+    CHECK(expiry.steps.failedReg == lost && expiry.steps.writes == 8);
+    CHECK(a.flash(kRegModuleEn) == 0 && a.flash(kRegChanEn) == 0);
+    const auto sleep = t.quiesce(2002, Reason::sleep);
+    CHECK(!sleep.steps.ok && t.needsOff() && !t.operational());
+    a.unreadableRegs.clear();
+    t.resume();
+    const auto retry = t.request(2003, 100, 2, {});
+    CHECK(!retry.lit && retry.reason == Reason::writeFailed && !t.needsOff());
+    CHECK(!t.poll(2004, {}).lit && a.flash(kRegChanEn) == 0 && a.flash(kRegModuleEn) == 0);
+  }
+}
+
 static void testBootOff()
 {
   for (bool asleep : {false, true}) {
@@ -890,6 +918,7 @@ int main()
   testPartialGuardSample();
   testActivationSpmiFaults();
   testTeardownRetry();
+  testOffReadbackRace();
   testBootOff();
   testProbeReadback();
   testProbeSafety();
