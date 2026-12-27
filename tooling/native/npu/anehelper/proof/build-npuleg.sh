@@ -11,7 +11,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:?usage: build-npuleg.sh OUT_DIR LLAMA_CPP_DIR}"
 L="${2:?usage: build-npuleg.sh OUT_DIR LLAMA_CPP_DIR}"
-F="$here/../../fastrpc"
+F="$here/../../../fastrpc"
 SRC="$L/ggml/src/ggml-hexagon"
 bin="$L/build/bin"
 [ -f "$bin/libggml-cpu.so" ] || { echo "build-npuleg: no built ggml in $bin" >&2; exit 1; }

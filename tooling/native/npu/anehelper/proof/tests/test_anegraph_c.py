@@ -100,7 +100,7 @@ class CExecutor(unittest.TestCase):
         return p
 
     def test_coreml_layers(self):
-        sys.path.insert(0, str(SRC.parent / "anegraph" / "tests"))
+        sys.path.insert(0, str(SRC.parents[1] / "anegraph" / "tests"))
         try:
             import coreml_fixture
         finally:
@@ -137,7 +137,7 @@ class CExecutor(unittest.TestCase):
     def test_coreml_fp16_overflow(self):
         # GGML accumulates/returns float32. This case specifically exercises
         # the CPU helper's half conversion with a finite Core ML oracle.
-        sys.path.insert(0, str(SRC.parent / "anegraph" / "tests"))
+        sys.path.insert(0, str(SRC.parents[1] / "anegraph" / "tests"))
         try:
             import coreml_fixture
         finally:

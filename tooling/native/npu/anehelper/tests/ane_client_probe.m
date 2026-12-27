@@ -2,10 +2,12 @@
 // ane_client_probe: drive the system's neural-engine client directly (compile, load, describe, evaluate), with no
 // Core ML or Vision in between. On a Mac it gives the reference answers (what the daemon reports about a program and
 // the engine's outputs); on the tablet it is the live test driver for the load and request paths.
-// usage: ane_client_probe MODEL [OUTDIR [input0.f32 ...]]
+// usage: ane_client_probe [--runs N] MODEL [OUTDIR [input0.f32 ...]]
 //   MODEL    a compiled model folder or an .espresso.net file
-//   OUTDIR   evaluate twice and write each output as raw float32 [C,H,W]; inputs are raw float32 [C,H,W] in the
-//            daemon's symbol order (missing ones are zero). Without OUTDIR only the description is printed.
+//   OUTDIR   evaluate N times (default 2) and write each output of the last one as raw float32 [C,H,W]; inputs are raw
+//            float32 [C,H,W] in the daemon's symbol order (missing ones are zero). Without OUTDIR only the description is
+//            printed. The output surfaces are cleared before every evaluation, and its line ends in a digest of all their
+//            bytes (outputs=): tests/judge_runs.py tells from it which executor computed the reply.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
@@ -15,9 +17,19 @@ static IOSurfaceRef surf(size_t bytes) {
   return IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(bytes), (id)kIOSurfaceHeight: @1, (id)kIOSurfaceBytesPerElement: @1,
     (id)kIOSurfaceBytesPerRow: @(bytes), (id)kIOSurfaceAllocSize: @(bytes), (id)kIOSurfacePixelFormat: @0});
 }
+static unsigned long long digest(NSArray *surfs, NSUInteger from, BOOL clear) {
+  unsigned long long h = 0xcbf29ce484222325ull;
+  for (NSUInteger i = from; i < surfs.count; i++) { IOSurfaceRef s = (__bridge IOSurfaceRef)surfs[i];
+    IOSurfaceLock(s, clear ? 0 : kIOSurfaceLockReadOnly, NULL); unsigned char *b = IOSurfaceGetBaseAddress(s); const size_t n = IOSurfaceGetAllocSize(s);
+    if (clear) memset(b, 0, n); else for (size_t k = 0; k < n; k++) h = (h ^ b[k]) * 0x100000001b3ull;
+    IOSurfaceUnlock(s, clear ? 0 : kIOSurfaceLockReadOnly, NULL); }
+  return h;
+}
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc < 2) { fprintf(stderr, "usage: ane_client_probe MODEL [OUTDIR [input.f32 ...]]\n"); return 2; }
+    int runs = 2;
+    if (argc > 2 && !strcmp(argv[1], "--runs")) { runs = atoi(argv[2]); argv += 2; argc -= 2; }
+    if (argc < 2) { fprintf(stderr, "usage: ane_client_probe [--runs N] MODEL [OUTDIR [input.f32 ...]]\n"); return 2; }
     dlopen("/System/Library/PrivateFrameworks/AppleNeuralEngine.framework/AppleNeuralEngine", RTLD_NOW);
     Class Model = NSClassFromString(@"_ANEModel"), Client = NSClassFromString(@"_ANEClient"), Req = NSClassFromString(@"_ANERequest"), Obj = NSClassFromString(@"_ANEIOSurfaceObject");
     id model = ((id (*)(id, SEL, id, id))objc_msgSend)(Model, NSSelectorFromString(@"modelAtURL:key:"), [NSURL fileURLWithPath:@(argv[1])], @"{\"isegment\":0,\"inputs\":{},\"outputs\":{}}");
@@ -50,9 +62,10 @@ int main(int argc, char **argv) {
         [io[side] addObject:((id (*)(id, SEL, IOSurfaceRef))objc_msgSend)(Obj, NSSelectorFromString(@"objectWithIOSurface:"), s)]; [idx[side] addObject:@(i)]; [surfs addObject:(__bridge id)s]; } }
     if (argc < 3) { ((BOOL (*)(id, SEL, id, id, unsigned, NSError **))objc_msgSend)(client, NSSelectorFromString(@"unloadModel:options:qos:error:"), model, opts, 21, &err); return 0; }
     id req = ((id (*)(id, SEL, id, id, id, id, id))objc_msgSend)(Req, NSSelectorFromString(@"requestWithInputs:inputIndices:outputs:outputIndices:procedureIndex:"), io[0], idx[0], io[1], idx[1], @0);
-    for (int rep = 0; rep < 2; rep++) { CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); err = nil;
+    for (int rep = 0; rep < runs; rep++) { digest(surfs, ins.count, YES); CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); err = nil;
       ok = ((BOOL (*)(id, SEL, id, id, id, unsigned, NSError **))objc_msgSend)(client, NSSelectorFromString(@"evaluateWithModel:options:request:qos:error:"), model, opts, req, 21, &err);
-      printf("evaluate %d ok=%d ms=%.2f err=%s\n", rep, ok, (CFAbsoluteTimeGetCurrent() - t0) * 1e3, err ? err.description.UTF8String : "-"); if (!ok) return 1; }
+      const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1e3;
+      printf("evaluate %d ok=%d ms=%.2f err=%s outputs=%016llx\n", rep, ok, ms, err ? err.description.UTF8String : "-", digest(surfs, ins.count, NO)); fflush(stdout); if (!ok) return 1; }
     for (NSUInteger i = 0; i < outs.count; i++) { NSDictionary *t = outs[i]; IOSurfaceRef s = (__bridge IOSurfaceRef)surfs[ins.count + i];
       size_t C = [t[@"Channels"] unsignedLongValue], H = [t[@"Height"] unsignedLongValue], W = [t[@"Width"] unsignedLongValue], row = [t[@"RowStride"] unsignedLongValue], plane = [t[@"PlaneStride"] unsignedLongValue];
       NSMutableData *d = [NSMutableData dataWithLength:C * H * W * 4]; float *f = d.mutableBytes;
