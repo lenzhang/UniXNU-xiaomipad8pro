@@ -8,7 +8,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdio>
-#include <numeric>
+#include <cmath>
 
 using namespace piano::a830;
 using namespace piano::a830::render;
@@ -59,6 +59,61 @@ template<class V> struct depth2d {
 };
 #include "depthplus-inline.hpp"
 
+// Adjacent desk3 smoke rows 13 and 14. Host proxies only: check the
+// widened pair, a sample at every standard position and the two copy draws.
+static void beside_stencil(unsigned n, const MTLSamplePosition* pos)
+{
+    MTLRenderPipelineDescriptor smoke{250, 253};
+    const auto format = directPipelineDepthFormat(&smoke);
+    assert(format == 252);
+    tiler::Pass pass{.width = 32, .height = 32, .samples = n};
+    pass.depth.emplace().format = native_format(attachment_format(format, A::depth));
+    pass.stencil.emplace().format = native_format(stencil_format(smoke.stencilAttachmentPixelFormat));
+    assert(pass.depth->format == T::Depth32Float && pass.stencil->format == T::Stencil8);
+    const auto plan = tiler::plan(pass);
+    assert(plan && !plan->use_sysmem);
+    const auto& depth = plan->planes[8];
+    const auto& stencil = plan->planes[9];
+    assert(depth.bytes_per_pixel == 4 * n && stencil.bytes_per_pixel == n);
+    assert(depth.offset + depth.bytes <= stencil.offset);
+    assert(stencil.offset + stencil.bytes <= tiler::carve().depth);
+    smoke.stencilAttachmentPixelFormat = 0;
+    assert(directPipelineDepthFormat(&smoke) == 250);
+
+    rop::RopState state{};
+    state.rasterizer.sample_count = rop::SampleCount(n);
+    state.depth_stencil_format = P::Depth32Float_Stencil8;
+    state.depth_stencil.depth_compare_function = rop::CompareFunction::Less;
+    state.depth_stencil.has_front_face_stencil = true;
+    rop::RopRegisters wide{}, narrow{};
+    assert(rop::decode_rop_stream(rop::emit_rop_state(state), wide));
+    state.depth_stencil_format = P::Depth16Unorm;
+    state.depth_stencil = {};
+    assert(rop::decode_rop_stream(rop::emit_rop_state(state), narrow));
+    std::array<float, 8> values{};
+    for (unsigned i = 0; i < n; ++i)
+        values[i] = (32768 + i * 997) / 65535.f;
+    const auto transfer = [&](unsigned i) {
+        constexpr float4 pixel{{13, 9}};
+        return n == 1 ? depth_texel_fs(pixel, {values[0]}).value :
+            depth_samples_fs(pixel, i, {std::span(values).first(n)}).value;
+    };
+    for (unsigned i = 0; i < n; ++i) {
+        const float old = transfer(i);
+        const float z = pos[i].x;
+        const auto ref = uint8_t(70 + i);
+        const auto result = rop::simulate_rop_pixel(wide, {.depth_stencil_format = P::Depth32Float_Stencil8},
+            0, {.position = {2 * z - 1, 1 - 2 * pos[i].y, z}, .sample = i}, {.depth = old, .stencil = ref});
+        assert(result.pixel.stencil == ref && result.depth_written == (z < old));
+        values[i] = result.pixel.depth;
+        const auto stored = rop::simulate_rop_pixel(narrow, {.depth_stencil_format = P::Depth16Unorm},
+            0, {.position = {0, 0, transfer(i)}, .sample = i}, {});
+        assert(stored.depth_written && stored.pixel.depth == std::round(min(z, old) * 65535.f) / 65535.f);
+    }
+    if (n == 4 || n == 1)
+        std::printf("host proxy cap.family.zs.d16.s8.%ux OK\n", n);
+}
+
 static void patterns(unsigned n)
 {
     // Standard offsets in sixteenths, y in the high nibble.
@@ -72,11 +127,7 @@ static void patterns(unsigned n)
         assert(pos[i].x * 16 == (xy & 15) && pos[i].y * 16 == ((xy >> 4) & 15));
     }
     assert(pos[n].x == -1 && pos[n].y == -1);
-    MTLRenderPipelineDescriptor smoke{250, 253};
-    assert(directPipelineDepthFormat(&smoke) == 252);
-    assert(native_format(P::Depth32Float) == T::Depth32Float);
-    smoke.stencilAttachmentPixelFormat = 0;
-    assert(directPipelineDepthFormat(&smoke) == 250);
+    beside_stencil(n, pos);
     for (unsigned f : {255, 262}) {
         MTLRenderPipelineDescriptor stencil{0, f};
         assert(directPipelineDepthFormat(&stencil) == 255 && stencil_format(f) == P::Depth24Unorm_Stencil8);
@@ -297,7 +348,8 @@ static void aliases(unsigned n)
         .mip_levels = 1 + level, .samples = n});
     const auto view = layout.subview(F::x24_stencil8, {.base_mip = level, .mip_count = 1,
         .base_layer = 1, .layer_count = 3});
-    auto* id = reinterpret_cast<piano_render_buffer*>(uintptr_t(0x1000));
+    uint64_t level_tag{};
+    auto* id = reinterpret_cast<piano_render_buffer*>(&level_tag);
     auto a = plane_surface(layout, id, level, 2);
     auto b = plane_surface(view, id, 0, 1);
     assert(aliases_packed_surface(a, b, 2));
