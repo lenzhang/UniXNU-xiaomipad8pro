@@ -303,6 +303,8 @@ long packet of data type 0x0A on both links, packed by `DpuDsc.h` (our own VESA 
 `data/panel/nt36532-dsc.tbl` and checked byte-for-byte in the host tests against the committed `packed128` and the
 configuration the DPU's own DSC encoders run. `dcsAllowed` widens to the table's command bytes only while the bit is on;
 a hung replay record or PPS is taken back by the stopped hosts' reset and the wake stands, logging one on-command/PPS line.
+The replay exists only for a wake with stopped engines, where the references send it. The default light sleep keeps the video
+engines running: it sends `0x11`/`0x29` alone whatever the bit says, because no reset may take back a FIFO of a running host.
 
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
 be restored, the driver attempts the bonded video restart. The copy worker waits for each sleep and wake to

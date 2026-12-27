@@ -123,7 +123,7 @@ struct Options {
   bool fullLatch = true;
   bool powerRead = false;      // DCS 0x0a (get power mode) on DSI0 before 0x11 and after 0x29 in the stopped command window (bit 2)
   bool videoDisplayOn = false; // 0x29 once more in video mode after the scan-out restart (bit 3)
-  bool replay = false;         // the M5 grey wake replay (bit 4): the on-command before 0x11 (reference order), the PPS after 0x29
+  bool replay = false;         // the M5 grey wake replay (bit 4): the on-command before 0x11, the PPS after 0x29; stopped engines only
   unsigned rateHz = 0;         // with replay: the live rate's panel-side group replaces the table's boot-time B2/B3 bytes
 };
 
@@ -351,7 +351,7 @@ struct Replay {
 };
 
 template <class Io>
-Replay sendOnCommand(Io &io, const Options &o, bool commandOnly)
+Replay sendOnCommand(Io &io, const Options &o)
 {
   Replay rp;
   rp.attempted = true;
@@ -380,7 +380,7 @@ Replay sendOnCommand(Io &io, const Options &o, bool commandOnly)
       rp.fail.why = "a record outside the widened dcsAllowed";
       return rp;
     }
-    const Sent s = sendPacket(io, dcsWrite(payload, len), payload[0], o, commandOnly);
+    const Sent s = sendPacket(io, dcsWrite(payload, len), payload[0], o, true);
     ++index;
     if (!s.ok) {
       rp.failedAt = int(index - 1);
@@ -944,13 +944,15 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
   // (piano_init_sequence, the stock DT block qcom,mdss_dsi_p81_35_02_0b_dualdsi_dsc_vid, the loader's DSIInitSequence,
   // our own table header; M5-GREY2.md) — everything the IC's own configuration consists of that Sleep In wipes (vendor
   // pages, page-10 DSC enable, rate group): the IC samples that configuration at sleep-out, so pages written after 0x11
-  // land after the sample and the decoder stays off (the grey). In the stopped command window when the engines stopped,
-  // else in the front porch as the wake's own DCS. A replay that stops short leaves the PPS out too: the panel would
-  // keep a half-loaded configuration.
-  if (o.replay) {
+  // land after the sample and the decoder stays off (the grey). Only in the stopped command window, where the
+  // references send it (video off) and where a reset of the stopped hosts takes back a FIFO that a record left busy.
+  // With the engines running nothing may reset the hosts, and the lit retained-video wake (y12o) needs no replay.
+  // A replay that stops short leaves the PPS out too: the panel would keep a half-loaded configuration.
+  const bool replay = o.replay && enginesStopped;
+  if (replay) {
     trace.boundary(io, TraceStep::onCommand);
-    r.replay = sendOnCommand(io, o, enginesStopped);
-    if (!r.replay.ok() && enginesStopped && r.replay.fail.stores) {
+    r.replay = sendOnCommand(io, o);
+    if (!r.replay.ok() && r.replay.fail.stores) {
       // A hung record owns its FIFO: the stopped hosts' reset takes it back, as for a hung wake DCS.
       bool clean = resetDsiHosts(io, p.ctl, saved, trace);
       if (clean) {
@@ -981,14 +983,13 @@ Result panelOn(Io &io, const LivePath &p, const Options &o, bool enginesStopped,
   const Sent &last = r.dcs[r.step - 2];
   r.tUs[3] = io.nowUs() - t0;
   // The PPS (replay, bit 4): the 128-byte picture parameter set after 0x29 + 10 ms and before video timing, on both
-  // links, while the panel is awake and — with the engines stopped — the hosts are still in the stopped command
-  // window: the decoder configuration Sleep In wipes and the boot stages send once at boot (M5-GREY.md). A hung
+  // links, while the panel is awake and the hosts are still in the stopped command window: the decoder configuration Sleep In wipes and the boot stages send once at boot (M5-GREY.md). A hung
   // packet is taken back by the stopped hosts' reset; the wake then stands without the PPS and reports it.
-  if (last.ok && o.replay && r.replay.ok()) {
+  if (last.ok && replay && r.replay.ok()) {
     trace.boundary(io, TraceStep::ppsDone);
     const dsc::Pps pps = dsc::pack();
-    r.pps = sendPacket(io, ppsPacket(pps.b), kDsiPps, o, enginesStopped);
-    if (!r.pps.ok && r.pps.stores && enginesStopped) {
+    r.pps = sendPacket(io, ppsPacket(pps.b), kDsiPps, o, true);
+    if (!r.pps.ok && r.pps.stores) {
       bool ppsClean = resetDsiHosts(io, p.ctl, saved, trace);
       if (ppsClean) {
         auto wr = [&](uint64_t addr, uint32_t value) { ppsClean &= io.wr(addr, value); };

@@ -1816,7 +1816,7 @@ int panelModeSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req
   note("panel: machdep.piano_dpu_panel = %d: sleep %s, wake latch %s, power-mode reads %s, video-mode 0x29 %s, on-command + PPS replay %s",
        value, value & kPanelModeSleep ? "with the display (and piano-dark-idle bit 0)" : "off (backlight only)",
        value & kPanelModeLegacyLatch ? "INTF only (control)" : "the whole pixel path", value & kPanelModeRead ? "on" : "off",
-       value & kPanelModeVideoOn ? "on" : "off", value & kPanelModeReplay ? "on" : "off");
+       value & kPanelModeVideoOn ? "on" : "off", !(value & kPanelModeReplay) ? "off" : gPanelOptions.engines ? "on" : "off (the video engines keep running)");
   return 0;
 }
 
@@ -1859,7 +1859,7 @@ void registerPanelSysctls()
   m.oid_fmt = "I";
   m.oid_descr = "PianoDpu panel sleep: 1 sleep with the display (with piano-dark-idle bit 0), 2 INTF-only wake latch (control), "
                 "4 DCS power-mode reads at the wake, 8 display-on again in video mode, 16 replay the panel's on-command and PPS "
-                "at the wake (M5 grey wake)";
+                "at the wake (M5 grey wake; stopped engines only)";
   m.oid_version = SYSCTL_OID_VERSION;
   sysctl_register_oid(&m);
   struct sysctl_oid &st = oids[1];

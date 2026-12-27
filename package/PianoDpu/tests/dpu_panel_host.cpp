@@ -504,6 +504,22 @@ static void testReplay()
     CHECK(on.ok && on.replay.ok() && on.pps.ok && m.lit());
     CHECK(m.half[0].b2 == 0x00 && m.half[0].b3 == 0x80 && m.half[1].b2 == 0x00 && m.half[1].b3 == 0x80);
   }
+  for (const unsigned hang : {1u, 96u}) {
+    // engines retained (the default light sleep) with the bit set: a FIFO left busy could not be taken back from a running
+    // host, so no record and no PPS goes out, and the wake ends with both links idle
+    model::Dpu m = wakeFixture();
+    Options o;
+    o.engines = false;
+    o.replay = true;
+    m.hangLongAt[1] = hang;
+    LivePath p = readPath(m);
+    const Result off = panelOff(m, p, o);
+    const Result on = panelOn(m, p, o, off.enginesStopped, off.fetch);
+    CHECK(off.ok && !off.enginesStopped && on.ok && on.scanoutRestored && m.lit());
+    for (unsigned l = 0; l < 2; ++l)
+      CHECK(!m.dsi[l].dmaPending && m.rd(dsiReg(l, kDsiTpgCtrl)) == 0 && m.storesTo(dsiReg(l, kDsiSwReset)) == 0);
+    CHECK(!on.replay.attempted && !on.pps.command && m.longWrites.empty() && m.ppsPackets.empty());
+  }
   {   // a hung record: the replay stops there, the hosts are reset and restored, the wake stands without the PPS
     model::Dpu m = wakeFixture();
     Options o;
