@@ -184,6 +184,9 @@ static void hardwareNv12(void)
   assert(pianoNv12FrameValid(1920, 1080, 1920, 3110400) && pianoNv12FrameValid(1920, 1080, 1984, 1984u * 1080 * 3 / 2));
   assert(!pianoNv12FrameValid(1920, 1080, 1918, 1918u * 1080 * 3 / 2) && !pianoNv12FrameValid(1920, 1080, 1920, 3110399));
   assert(!pianoNv12FrameValid(1919, 1080, 1920, 3110400) && !pianoNv12FrameValid(0, 0, 0, 0));
+  // Products near 2^64 wrap if multiplied before the half-sum check: both sizes are wrong for stride x height.
+  assert(!pianoNv12FrameValid(1920, 0x80000000u, 0xc0000000u, 0x1000000000000000ULL));
+  assert(!pianoNv12FrameValid(1920, 0xe0000000u, 0xe0000000u, 0x2600000000000000ULL));
   PianoOutputRect r = pianoNv12Crop(1920, 1080, 1280, 720);
   assert(r.x == 0 && r.y == 0 && r.width == 1920 && r.height == 1080);
   r = pianoNv12Crop(1920, 1080, 640, 480);    // 4:3 from 16:9: the middle 1440 columns

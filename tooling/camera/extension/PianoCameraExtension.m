@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// NV12 plane checks: Snapdragon8Elite-Hackintosh tooling/camera/extension/PianoCameraExtension.m (MIT).
 // CMIO publisher for the two Piano sensors and a separate moving-pattern control.
 #import <CoreMediaIO/CoreMediaIO.h>
 #import <CoreMedia/CoreMedia.h>
@@ -595,10 +596,17 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   const uint8_t *y = (const uint8_t *)(uintptr_t)_raw + (uint64_t)frame->slot * kPianoCameraSlotBytes;
   const uint8_t *uv = y + (size_t)frame->stride * frame->height;
   if (CVPixelBufferLockBaseAddress(pb, 0)) return NO;
-  pianoCopyRows(y, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-                frame->width, frame->height);
-  pianoCopyRows(uv, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                frame->width, frame->height / 2);
+  uint8_t *dstY = CVPixelBufferGetPlaneCount(pb) >= 2 ? CVPixelBufferGetBaseAddressOfPlane(pb, 0) : NULL;
+  uint8_t *dstUV = dstY ? CVPixelBufferGetBaseAddressOfPlane(pb, 1) : NULL;
+  const size_t dstYStride = dstY ? CVPixelBufferGetBytesPerRowOfPlane(pb, 0) : 0;
+  const size_t dstUVStride = dstUV ? CVPixelBufferGetBytesPerRowOfPlane(pb, 1) : 0;
+  if (!dstY || !dstUV || !pianoOutputRowsValid(dstYStride, frame->width, frame->height) ||
+      !pianoOutputRowsValid(dstUVStride, frame->width, frame->height / 2)) {
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+    return NO;
+  }
+  pianoCopyRows(y, frame->stride, dstY, dstYStride, frame->width, frame->height);
+  pianoCopyRows(uv, frame->stride, dstUV, dstUVStride, frame->width, frame->height / 2);
   CVPixelBufferUnlockBaseAddress(pb, 0);
   attachColorMatrix(pb, YES);
   const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;

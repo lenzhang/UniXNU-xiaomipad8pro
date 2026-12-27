@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
+// NV12 frame bounds: Snapdragon8Elite-Hackintosh tooling/camera/extension/CameraOutput.h (MIT).
 // Output-only geometry and pacing. Both ABI 2 paths publish at sensor cadence. Retain slower client durations.
 #pragma once
 #include <Accelerate/Accelerate.h>
@@ -117,7 +118,9 @@ enum { kPianoPixWidth = 1920, kPianoPixHeight = 1080 };
 
 static inline int pianoNv12FrameValid(uint32_t width, uint32_t height, uint32_t stride, uint64_t bytes)
 {
-  return width && height && !(width & 1) && !(height & 1) && stride >= width && (uint64_t)stride * height * 3 / 2 == bytes;
+  if (!width || !height || (width & 1) || (height & 1) || stride < width) return 0;
+  const uint64_t yBytes = (uint64_t)stride * height, uvBytes = (uint64_t)stride * (height / 2);
+  return yBytes <= UINT64_MAX - uvBytes && yBytes + uvBytes == bytes;
 }
 
 static inline void pianoCopyRows(const uint8_t *src, size_t ss, uint8_t *dst, size_t ds, size_t rowBytes, uint32_t rows)
