@@ -3,6 +3,7 @@
 Source [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) at `8ba1bacd308cd8c9f370867ffa0f331450a854c4`. The following changes use BSD-2-Clause-Patent.
 
 * `fca7e164875409a0481907bffda6436acebf2af5` — `tools/build-support/kc/kc-build.py` and `tests/collection/test_native_uuid.py` → `tooling/kc/kc_prelink.py`, `tooling/kc/kc-build.py` and `tooling/kc/tests/test_native_uuid.py`. Use Piano’s native header writer, segment order, kmod layout, pointer list and synthetic object fixture. Both UUID consumers use the same linked result.
+* `51393eeb3ad14939e3e0c4823488e025b998e46d` — `drivers/common/log/LogLine.h` and `drivers/common/log/tests/log_line.cpp` → `package/PianoVideo/LogLine.h` and `package/PianoVideo/tests/log_line.cpp`. Use a local include and the Piano namespace.
 
 ```text
 Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
