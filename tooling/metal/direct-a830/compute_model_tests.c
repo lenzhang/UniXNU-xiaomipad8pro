@@ -341,13 +341,77 @@ tile_fields(const char *path)
    return wrong;
 }
 
+/* Runs of vectors that ir3 checks once (air_streams.h), over buffers that end before, inside and behind them.
+ * A vector that is not wholly inside reads zero and is not written, whichever copy of the run its thread took. */
+static unsigned
+buffer_turns(const char *path)
+{
+   static struct model m;
+   enum { THREADS = 64, WORDS = THREADS * 64 };
+   static const char *const entries[] = {"write_turns", "copy_turns", "chain_turns", "read_turns"};
+   static const uint32_t lengths[] = {WORDS * 4, WORDS * 4 - 4, WORDS * 4 - 16, WORDS * 2 + 40, 256, 252, 16, 12, 0};
+   static uint32_t from[WORDS], to[WORDS], want[WORDS];
+   const uint32_t local[3] = {THREADS, 1, 1}, turns = 3;
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < WORDS; ++i)
+      from[i] = 0x9e3779b9u * (i + 1);
+   for (unsigned run = 0; run < 2 * ARRAY_SIZE(entries); ++run) {
+      const unsigned kind = run / 2;
+      const struct kernel k = build(path, entries[kind], local, run & 1 ? UINT32_MAX : 0, 0, NULL, 0);
+      for (unsigned l = 0; l < ARRAY_SIZE(lengths); ++l) {
+         const uint32_t length = lengths[l];
+         memset(to, 0xa5, sizeof(to));
+         memset(want, 0xa5, sizeof(want));
+#define INSIDE(vector) (((vector) + 1) * 16 <= length)
+         for (unsigned at = 0; at < THREADS; ++at)
+            for (unsigned c = 0; c < 4; ++c) {
+               if (kind < 2) {
+                  for (unsigned i = at * 16; i < at * 16 + 16; ++i)
+                     if (INSIDE(i))
+                        want[i * 4 + c] = kind ? from[i * 4 + c] + at : at;
+               } else if (kind == 2) {
+                  uint32_t sum = at;
+                  for (unsigned i = at * 8; i < (at + turns) * 8; ++i)
+                     sum = sum * 3 + (INSIDE(i) ? from[i * 4 + c] : 0);
+                  want[at * 4 + c] = sum;
+               }
+            }
+#undef INSIDE
+         if (kind == 3) {
+            /* Only thread 5's run has the sum that is looked for. */
+            memset(from, 0, sizeof(from));
+            for (unsigned c = 0; c < 4; ++c)
+               from[5 * 64 + c] = 0x9e3779b9;
+            want[0] = length >= 5 * 256 + 16 ? 5 : want[0];
+         }
+         model_begin(&m, received, k.subgroup, k.views);
+         model_buffer(&m, 0, kind ? from : to, length);
+         if (kind)
+            model_buffer(&m, 1, to, kind == 1 ? length : sizeof(to));
+         if (kind == 2)
+            model_buffer(&m, 2, (void *)&turns, sizeof(turns));
+         model_group(&m, 0, 0, 0);
+         model_end(&m);
+         for (unsigned i = 0; i < WORDS; ++i)
+            if (to[i] != want[i]) {
+               fprintf(stderr, "buffer-turns: %s, %s, %u bytes: word %u is %08x, not %08x\n", entries[kind],
+                       run & 1 ? "buffer view" : "global load", length, i, to[i], want[i]);
+               wrong++;
+               break;
+            }
+      }
+   }
+   return wrong;
+}
+
 int
 main(int argc, char **argv)
 {
    CHECK(argc == 3);
    glsl_type_singleton_init_or_ref();
    const unsigned wrong = !strcmp(argv[1], "merged-bias") ? merged_bias(argv[2]) + merged_widths(argv[2]) :
-                          !strcmp(argv[1], "tile-fields") ? tile_fields(argv[2]) : pixel_reads(argv[2]);
+                          !strcmp(argv[1], "tile-fields") ? tile_fields(argv[2]) :
+                          !strcmp(argv[1], "buffer-turns") ? buffer_turns(argv[2]) : pixel_reads(argv[2]);
    ralloc_free(received);
    glsl_type_singleton_decref();
    printf("%s: %u wrong\n", argv[1], wrong);

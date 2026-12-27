@@ -19,3 +19,22 @@ kernel void write_turns(device uint4 *words [[buffer(0)]], uint at [[thread_posi
     for (uint i = 0; i < 16; i++)
         words[at * 16 + i] = uint4(at);
 }
+
+// Two runs in one block.
+kernel void copy_turns(device const uint4 *from [[buffer(0)]], device uint4 *to [[buffer(1)]],
+                       uint at [[thread_position_in_grid]])
+{
+    for (uint i = 0; i < 16; i++)
+        to[at * 16 + i] = from[at * 16 + i] + at;
+}
+
+// A run in a loop whose count only the dispatch knows: what it reads goes around the loop.
+kernel void chain_turns(device const uint4 *words [[buffer(0)]], device uint4 *sums [[buffer(1)]],
+                        constant uint &turns [[buffer(2)]], uint at [[thread_position_in_grid]])
+{
+    uint4 sum = at;
+    for (uint turn = 0; turn < turns; turn++)
+        for (uint i = 0; i < 8; i++)
+            sum = sum * 3 + words[(at + turn) * 8 + i];
+    sums[at] = sum;
+}
