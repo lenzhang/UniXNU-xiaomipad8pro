@@ -15,10 +15,10 @@ Under `drivers/soc/display/`, the following parts are adapted for Piano.
   → `package/PianoDpu/{DpuCursorPlan.h,DpuFlip.h,DpuSmmu.h,tests/}`.
   Single-link DMA4 on LM0/1, linear pipe initialization, coverage, guarded
   cursor windows and latch handling through Piano's existing flip interface.
-* `NativeGopDisplay/{GopCompose.h,NativeGopDisplay.cpp,tests/gop_host.cpp}`
-  → `package/NativeGopDisplay/{GopCompose.h,GopCursorPixels.h,GopInFlight.h,NativeGopDisplay.cpp,tests/}`.
+* `NativeGopDisplay/{GopCompose.h,GopFrameInfo.h,NativeGopDisplay.cpp,tests/gop_host.cpp}`
+  → `package/NativeGopDisplay/{GopCompose.h,GopCursorPixels.h,GopInFlight.h,GopFrameInfo.h,NativeGopDisplay.cpp,tests/}`.
   Straight-alpha pixels, merge and retire ready requests in program order,
-  retain screenshot readers, use Piano's work loop and producer fences.
+  retain screenshot readers and five classic frame keys, use Piano's work loop and producer fences.
 * `SwapChainTimeline.h` and `tests/swap-timeline.cpp` →
   `package/NativeGopDisplay/SwapChainTimeline.h` and its tests.
   Wait for the submitted ID through wrap, including family drops and aborts.
