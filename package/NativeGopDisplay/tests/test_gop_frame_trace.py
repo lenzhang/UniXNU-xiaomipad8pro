@@ -17,8 +17,10 @@ DISPLAY = 'package/NativeGopDisplay/NativeGopDisplay.cpp'
 N = 'bool __attribute__((noinline)) NativeGopDisplay::'
 V = 'void __attribute__((noinline)) NativeGopDisplay::'
 SOURCES = ['uint32_t traceID', 'uint8_t traceCursorOp', 'static gopdirect::Layout ioSurfaceLayout', 'static bool ioSurfaceLinear',
-           'static gopdirect::Surface ioSurfacePackedRgb', 'static gopbootcover::Picture bootPicture']
-METHODS = ['IOMemoryDescriptor *NativeGopDisplay::fillFlip', 'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph',
+           'static gopdirect::Surface ioSurfacePackedRgb', 'static gopbootcover::Picture bootPicture',
+           'static PackedRows __attribute__((noinline)) readPackedRows', 'static OSObject *decodeFrame', 'template <class Read>\nstatic int readDecoded']
+METHODS = [N + 'compressedFlip', N + 'openDecoded', 'void NativeGopDisplay::dropDecoded', 'int NativeGopDisplay::saveBootArtwork',
+           'int NativeGopDisplay::decodeBootArtwork', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip', 'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph',
            'void NativeGopDisplay::recordCursor', 'void NativeGopDisplay::recordLatch', 'void NativeGopDisplay::traceFence', V + 'traceShown', V + 'traceVsync', 'void NativeGopDisplay::invalidateCursorHoldImage',
            N + 'runCursorPosition', V + 'prepareCursorRetry', 'bool NativeGopDisplay::cursorCanOutliveBase',
            'bool NativeGopDisplay::runCursorJob', 'void NativeGopDisplay::cursorRefusal', 'uint32_t NativeGopDisplay::callDirectFrame',
@@ -277,6 +279,8 @@ def main():
     checks = ['-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-pthread']
     a830 = ROOT / 'package/PianoA830/adreno830'
     bodies = '\n'.join(methods(args.driver or DISPLAY, SOURCES + METHODS, None))
+    driver = (ROOT / (args.driver or DISPLAY)).read_text()
+    bodies = driver[driver.index('struct PackedRows {'):].split('\n};', 1)[0] + '\n};\n' + bodies
     bodies = bodies.replace('__asm__ volatile("dsb sy" ::: "memory");', 'std::atomic_thread_fence(std::memory_order_seq_cst);')
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
