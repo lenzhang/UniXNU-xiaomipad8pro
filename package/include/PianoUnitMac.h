@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// PianoUnitMac.h: the unit's own address for en0 — the Wi-Fi station's and, before Wi-Fi is up, PianoNullEthernet's.
+// PianoUnitMac.h: the unit's own address for en0, the built-in Wi-Fi interface's from the boot on and its station's.
 //
 // Why it exists (2026-12-05, docs/drivers/wifi.md "The station's address is the unit's"): en0's address was one source constant,
 // 02:50:49:41:4e:01, on every tablet. Two tablets on one access point were then one station to it: the one that ran the
@@ -28,7 +28,7 @@
 
 namespace pianounitmac {
 
-// The shared constants of piano's own prefix, all retired as unit addresses: PianoNullEthernet's and the station's old en0
+// The shared constants of piano's own prefix, all retired as unit addresses: en0's (the retired placeholder interface's and the station's)
 // (4e:01), the legacy USB network pair (4e:02, 4e:03) and the station's old second-interface address (4e:04). The same set as
 // PianoDwc3's kFixedMacs (UsbDescriptors.h).
 constexpr uint8_t kSharedPrefix[5] = {0x02, 0x50, 0x49, 0x41, 0x4e};

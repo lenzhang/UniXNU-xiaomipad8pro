@@ -5,8 +5,11 @@
 // (/Library/Preferences/SystemConfiguration/NetworkInterfaces.plist). When en0's address changed from the shared constant to
 // the unit's own (PianoUnitMac.h), the first boot found no record with the new address; for an unknown built-in interface the
 // namer reuses unit 0 only if the stored record's IOPathMatch equals the new interface's registry path, which it never does
-// here (the record: ".../PianoWifi80211/en0"; PianoNullEthernet before it is named: ".../PianoNullEthernet/IOEthernetInterface"),
+// here (the record: ".../PianoWifi80211/en0"; the interface before it is named: ".../IOEthernetInterface"),
 // so it took the next free unit: en3. The Wi-Fi interface then followed its address into en3, and nothing was en0 any more.
+// The unit a provider reserves (network-interface-unit-en, which PianoWifi carries as a Mac's Wi-Fi function does) does not
+// settle it either: the namer asks its database for the address first, and takes the reserved unit only while no record holds
+// that unit for another path — a record of a named en0 always does (ifnamer.c, builtinAvailable).
 // The same would happen on every unit whose address is new to its database: a first install, a restored Data volume, a
 // repaired tablet. A database edit before the boot does not hold either (configd writes its in-memory copy back).
 //

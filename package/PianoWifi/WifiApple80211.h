@@ -910,10 +910,9 @@ enum : uint32_t {
   kShengInterfaceBinding = 0x40, // interface primary/class/name/grant plus controller discovery identity A/B
   kShengInterfaceUc = 0x80,     // interface-side IOUserClientClass / open path
   kShengAssocState = 0x100,      // supplicant association state, request answers and transition kevs
-  kShengInterfaceName = 0x200,   // publish the BSD name/unit and registry identity before InterfaceNamer waits for IOKit quiet
 };
 constexpr uint32_t kShengAll = kShengMedium | kShengUcKernel | kShengGrant | kShengMediaFilter |
-                               kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState | kShengInterfaceName;
+                               kShengInterfaceBinding | kShengInterfaceUc | kShengAssocState;
 
 // The boot default of piano-wifi-sheng (2026-11-30, PianoWifiMediaDefaultV1): the 802.11 medium selected, nothing else. A real
 // Mac's Wi-Fi interface answers SIOCGIFMEDIA with an IEEE 802.11 type in ifm_current (IONetworkingFamily takes ifm_current from

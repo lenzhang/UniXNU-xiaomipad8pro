@@ -26,8 +26,9 @@ extern "C" {
 
 /* ============================================================================ 1. PianoWifi <-> PianoWifiEthernet (in the kernel)
  * Frames are Ethernet II as en0 carries them: destination, source, type, payload; 14 to PIANO_WIFI_NET_FRAME_MAX bytes, no
- * FCS. The station's frames must carry the station's own address as their source (the firmware drops others): en0 takes the
- * address PianoWifi publishes as the registry property piano-wifi-mac, and the link callback passes it again.
+ * FCS. The station's frames must carry the station's own address as their source (the firmware drops others): en0 has the
+ * address PianoWifi carries as its registry property local-mac-address, which the station takes unless a join profile names
+ * one of its own; the link callback passes the station's, and en0 takes that one.
  *
  * Received frames: ordinary data after authorization and native EAP during a managed association are
  * given to `packet_input` on PianoWifi's thread. It consumes a supplied mbuf even on drop. With no mbuf, the frame is

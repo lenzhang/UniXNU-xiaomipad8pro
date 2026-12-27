@@ -743,15 +743,11 @@ constexpr uint32_t kWmiMacConfigWords = 3;        // the command's structure: ra
 constexpr int32_t kSbsArgAbsent = -1, kSbsArgOff = 0, kSbsArgDefaults = 1;
 constexpr uint32_t kWmiPdevParamTxChainMask = 0x01, kWmiPdevParamRxChainMask = 0x02, kWmiPdevParamDynamicBw = 0x0a,
                    kWmiPdevParamPmfQos = 0x22, kWmiPdevParamArpAcOverride = 0x23, kWmiPdevParamMeshMcastEnable = 0x8f;
-// The address a virtual device takes when the firmware reports none and en0 is not Wi-Fi's (piano-wifi-en0=0, a bring-up
-// mode): locally administered (bit 1 of the first byte), not a group address. It is ONE constant for every unit: two tablets
-// in this mode on one network are one station to the access point (the earlier claim here that they "cannot collide by
-// construction" was wrong, and with piano-wifi-en0=1 the same mistake took the installed tablets' data paths down in turn:
-// docs/drivers/wifi.md "The station's address is the unit's"). The installed mode takes the unit's address (PianoUnitMac.h).
-// The last byte is 0x04:
-// 0x01 is PianoNullEthernet's built-in en0, 0x02 and 0x03 the two ends of PianoDwc3's USB network. Boot 10h: with 0x01 the
-// station's interface carried en0's address, macOS never gave it a name of its own (it was never attached to the network
-// stack), and ifconfig's "en0" was PianoNullEthernet all along.
+// The address WifiLink.h gives a virtual device when its caller names none and the firmware reports none (the driver always
+// names one: en0's, PianoUnitMac.h, or a join profile's): locally administered (bit 1 of the first byte), not a group address.
+// It is ONE constant for every unit, so it must never reach a network: two tablets with one address are one station to the
+// access point (docs/drivers/wifi.md "The station's address is the unit's"). The last byte is 0x04: 0x01 is the retired shared
+// en0 address, 0x02 and 0x03 the two ends of PianoDwc3's USB network (PianoUnitMac.h names all four).
 constexpr uint8_t kLocalMac[6] = {0x02, 0x50, 0x49, 0x41, 0x4e, 0x04};
 // The bits of piano-wifi-l6pre: which of those pieces level 6 does before it creates its virtual device, so that one boot can
 // take Ubuntu's whole order and the next can leave a piece out without a rebuild.

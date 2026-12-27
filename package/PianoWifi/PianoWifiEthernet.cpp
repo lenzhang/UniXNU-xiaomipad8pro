@@ -1,26 +1,35 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifiEthernet: the macOS side of the Wi-Fi path as docs/drivers/wifi.md section 5.2 B settles it — **an Ethernet-like
-// interface, not a Wi-Fi one**: an IOEthernetController that publishes the interface (en0 on the 27.3 line, boot 10b; en1 where
-// PianoNullEthernet takes en0), built in, carrying the networks PianoWifi's level 6 scan found as the registry property
-// `piano-wifi-scan`. With PianoWifi's level 8 it carries the station's frames (802.3 both ways) through PianoWifi's network
-// boundary (PianoWifiNet.h): it attaches with piano_wifi_net_attach, its output goes to piano_wifi_net_send, PianoWifi's thread
-// hands it the received frames and the link's state (up once the port is authorized, down when the association ends). Managed EAP
-// uses en0 before carrier, with EAPOL-Key on the privileged port throughout.
+// interface, not a Wi-Fi one**: an IOEthernetController whose interface is the tablet's built-in primary en0, as a MacBook's
+// Wi-Fi is. With PianoWifi's level 8 it carries the station's frames (802.3 both ways) through PianoWifi's network boundary
+// (PianoWifiNet.h): it attaches with piano_wifi_net_attach_packets, its output goes to piano_wifi_net_send_packet, PianoWifi's
+// thread hands it the received frames and the link's state (up once the port is authorized, down when the association ends).
+// Managed EAP uses en0 before carrier, with EAPOL-Key on the privileged port throughout.
 //
 // Why a separate kext: the controller needs IONetworkingFamily, and PianoWifi — which owns the chip, the rails and the DMA
-// window — needs nothing of it. This one has no hardware of its own: it matches the resource `PianoWifiLink`, which PianoWifi
-// publishes only when level 6 came up, so without `piano-wifi=6` (or when the level failed) macOS never sees the interface.
-// It links against PianoWifi (a library dependency) for the three boundary functions. Its shape is PianoNullEthernet's, which
-// is already vtable-checked in this collection (tooling/k27/kext/PianoWifiEthernet.json carries the same check).
+// window — needs nothing of it. Its provider is PianoWifi, the Wi-Fi function, which carries what a Mac's device tree carries
+// on its Wi-Fi function (built-in, network-interface-unit-en = 0, local-mac-address) and registers at its start, before any
+// firmware is there and whatever the radio does later. So the interface exists from the boot on, link down until the station's
+// port opens:
+//   - IONetworkInterface takes IOBuiltin from its controller's provider's built-in property, and IOPrimaryInterface is that
+//     property with unit 0 (IONetworkingFamily IONetworkInterface.cpp, init and setUnitNumber);
+//   - the kernel names it en0 as soon as the network stack is up (PianoIfSelfName.h, selfNameThread below), before configd
+//     runs; the unit the provider reserves (network-interface-unit-en) is configd's InterfaceNamer's answer to the same
+//     question, for a boot in which that request was refused, and keeps unit 0 from every other interface;
+//   - IOTimeSyncClockManager takes its clock identifier from the first built-in Ethernet-class interface's MAC: at its start
+//     if the interface is registered by then, else once the interface is published with its BSD name (IOTimeSyncFamily
+//     IOTimeSyncClockManager::start, interfaceMatched, delayedClockIDLookup). clocksyncd, and WindowServer behind it, wait for
+//     that clock, so login depends on this interface existing, never on the radio.
+// It links against PianoWifi (a library dependency) for the boundary functions.
 //
-// The address: the interface takes the virtual device's (PianoWifi's property `piano-wifi-mac`), which the station's frames
-// carry as their source; until that is there it keeps the locally administered address below, piano's own made-up one and
-// not the unit's (the unit's own is in the `persist` partition, never logged, never committed).
+// The address: the provider's local-mac-address, the unit's own (PianoUnitMac.h: /chosen mac-address-wifi0, else made from
+// the hardware serial); the station's virtual device takes the same one.
 #include "../include/PianoDriverDefaults.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOBSD.h>   // kIOBSDNameKey
+#include <kern/thread.h>   // the naming request waits for the network stack on its own kernel thread
 #include <mach/mach_time.h>   // mach_absolute_time: the milliseconds of nowMs below
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
@@ -31,7 +40,7 @@
 #include <net/if.h>   // IFF_UP, IFF_RUNNING
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-anon-enum-enum-conversion"   // the family's headers mix anonymous enums
-#define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5, as PianoNullEthernet does
+#define __PRIVATE_SPI__   // the shipped family uses IONetworkController's reserved slots 2-5
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkData.h>
@@ -39,7 +48,7 @@
 #include <IOKit/network/IONetworkStats.h>
 #include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputDropped
 #pragma clang diagnostic pop
-#include "../include/PianoIfSelfName.h"   // en0 takes unit 0 in the kernel at the hand-over (2026-12-05)
+#include "../include/PianoIfSelfName.h"   // en0 takes unit 0 in the kernel, whatever configd's database holds (2026-12-05)
 #include "PianoWifiNet.h"
 #include "WifiLinkQuality.h"
 #include "WifiTxPull.h"   // TX pull accounting, shared with tests/tx_pull_host.cpp
@@ -71,7 +80,9 @@ namespace {
 // The link speed en0 reports: this chip's 2x2 HE160 PHY rate. ifnet's baudrate, TCP's auto-tuning and the scheduler's queue
 // sizes are built from it, so a 2.4 GHz 150 Mbps figure left them sized for a tenth of the radio's real width; macOS shows it too.
 constexpr UInt64 kLinkSpeed = 2400ULL * 1000000ULL;
-constexpr uint64_t kWaitNs = 2ULL * 1000 * 1000 * 1000;
+// How long the naming thread goes on asking once the network stack is there. The stack knows every interface registered before
+// its own start by then, and the first request is accepted; the bound is the one the hand-over's request had.
+constexpr uint32_t kSelfNameBudgetMs = 1000;
 
 static_assert(pianowifi::kTxPullRingFull == ENOBUFS, "kTxPullRingFull is the full ring's answer (ENOBUFS)");
 static_assert(pianowifi::kTxPullQueueSlots >= pianowifi::kTxPullBatch);
@@ -131,16 +142,11 @@ class PianoWifiEthernet : public IOEthernetController {
   OSDeclareDefaultStructors(PianoWifiEthernet)
 
   IOEthernetInterface *fInterface = nullptr;
-  bool fTakeEn0 = false;   // piano-wifi-en0=1: take over PianoNullEthernet's built-in en0 (its address, primary)
-  bool takeOverEn0();
   // A work loop of its own (PianoUsbNet's pattern). Boot 10g: without one the controller had its provider's (IOResources,
   // none), the family's command gate never ran, and en0 was UP and RUNNING in ifconfig while enable() was never called and
   // not one frame reached outputPacket.
   IOWorkLoop *fWorkLoop = nullptr;
-  // Locally administered, "PIAN"; not the unit's own. The same as WifiHw.h kLocalMac, the virtual device's address when the
-  // firmware reports none; never PianoNullEthernet's 0x01 (boot 10h: an interface with en0's address got no name of its own).
-  // PianoWifi publishes the address the device really took as piano-wifi-mac, which wins.
-  IOEthernetAddress fAddress = {{0x02, 0x50, 0x49, 0x41, 0x4e, 0x04}};
+  IOEthernetAddress fAddress = {};   // the provider's local-mac-address (start); the station's when a join names its own
   bool fAttached = false;
   UInt64 fTxFrames = 0, fTxDrops = 0, fRxFrames = 0, fRxDrops = 0, fLinkChanges = 0;
   // RX and link quality run on the radio thread. Stop waits for its callbacks.
@@ -158,7 +164,6 @@ class PianoWifiEthernet : public IOEthernetController {
   // Skywalk's interface counters (WifiLinkQuality.h skywalkAccount): the packets and bytes handed up, the packets sent.
   void skywalkIn(uint32_t packets, uint64_t bytes);
   void skywalkOut();
-  void takeScanList(IOService *wifi);
   // Success transfers the chain to the radio.
   int sendOutput(mbuf_t packet, uint64_t ticket, bool deferKick);
   bool receiveFrame(const uint8_t *frame, uint32_t length, mbuf_t packet);
@@ -237,31 +242,6 @@ class PianoWifiEthernet : public IOEthernetController {
 };
 
 OSDefineMetaClassAndStructors(PianoWifiEthernet, IOEthernetController)
-
-// What level 6 found, copied onto this driver so that `ioreg -c PianoWifiEthernet` (and tooling/native/piano-wifi) finds the
-// list on the interface's own driver as well as on PianoWifi. The addresses are whole, as the list a later join needs; a log
-// line never carries them (docs/drivers/wifi.md section 11).
-void PianoWifiEthernet::takeScanList(IOService *wifi)
-{
-  if (!wifi) return;
-  if (OSObject *scan = wifi->copyProperty("piano-wifi-scan")) {
-    setProperty("piano-wifi-scan", scan);
-    if (OSArray *list = OSDynamicCast(OSArray, scan)) note("the scan list has %u network(s)", list->getCount());
-    scan->release();
-  }
-  if (OSObject *summary = wifi->copyProperty("piano-wifi-scan-summary")) {
-    setProperty("piano-wifi-scan-summary", summary);
-    summary->release();
-  }
-  if (OSObject *mac = wifi->copyProperty("piano-wifi-mac")) {
-    OSData *bytes = OSDynamicCast(OSData, mac);
-    if (bytes && bytes->getLength() == sizeof fAddress.bytes) {
-      memcpy(fAddress.bytes, bytes->getBytesNoCopy(), sizeof fAddress.bytes);
-      note("the interface takes the virtual device's address (last two bytes %02x:%02x)", fAddress.bytes[4], fAddress.bytes[5]);
-    }
-    mac->release();
-  }
-}
 
 void PianoWifiEthernet::counters(const char *why)
 {
@@ -389,11 +369,14 @@ void PianoWifiEthernet::netLink(void *ctx, int up, const uint8_t *mac)
   auto *self = static_cast<PianoWifiEthernet *>(ctx);
   if (!self) return;
   const bool now = up == PianoLinkData;
-  if (mac && now) {
-    bool same = true;
-    for (unsigned i = 0; i < 6; ++i) same = same && mac[i] == self->fAddress.bytes[i];
-    if (!same) note("the station's address is not the interface's: its frames would carry the wrong source (the interface "
-                    "keeps its own; docs §13.7)");
+  // The station takes en0's address unless a join profile names one of its own (WifiProfile.h, mac=); en0 then takes the
+  // station's, as a Mac's Wi-Fi interface takes a private address, so that its frames carry the source the station joined with.
+  if (mac && now && memcmp(mac, self->fAddress.bytes, sizeof self->fAddress.bytes) != 0) {
+    ifnet_t ifp = self->fInterface ? self->fInterface->getIfnet() : nullptr;
+    const errno_t rc = ifp ? ifnet_set_lladdr(ifp, mac, sizeof self->fAddress.bytes) : ENXIO;
+    if (!rc) memcpy(self->fAddress.bytes, mac, sizeof self->fAddress.bytes);
+    note("the station's address is not the interface's (a join profile names its own): the interface %s (%d)",
+         rc ? "cannot take it, its frames carry the wrong source" : "takes it", rc);
   }
   if (up == self->linkState()) { self->syncRunning(now); return; }
   __atomic_store_n(&self->fLinkState, up, __ATOMIC_RELEASE);
@@ -501,146 +484,31 @@ void PianoWifiEthernet::netSent(void *ctx, int drained)
   if (self->fInterface) ifaceSignalOutputThread(self->fInterface, 0);
 }
 
-// piano-wifi-en0=1: the Wi-Fi interface becomes the built-in en0. PianoNullEthernet publishes en0 at boot (TimeSync takes
-// its clock identifier from a built-in interface's address once, at its start, and WindowServer waits for that); once level
-// 6 is up and this driver starts, PianoNullEthernet is terminated, its interface leaves the network stack, and this one
-// registers with the same address (02:50:49:41:4e:01, which PianoWifi then gives the firmware's virtual device too), built
-// in and primary — so configd's saved naming gives it en0 again. Off by default: the interface takes its own address and the
-// next free unit (boot 10i). Returns true once no interface is named en0 any more.
-// The stack's own view of en0: an ifnet of that name (ifnet_find_by_name), and an interface in the registry that carries it.
-static bool ifnetNamed(const char *name)
+// en0 names itself (PianoIfSelfName.h). On its own thread: this driver starts inside PianoWifi's registration, which can come
+// before IOBSD starts the network stack, so the wait for the stack has no bound of ours. The interface is retained by start() for
+// this thread; a stop meanwhile only makes the request fail (the stack refuses an interface that is no longer published).
+static void selfNameThread(void *arg, wait_result_t)
 {
-  ifnet_t ifp = nullptr;
-  if (ifnet_find_by_name(name, &ifp) != 0 || !ifp) return false;
-  ifnet_release(ifp);
-  return true;
-}
-
-static bool registryNamed(const char *name)
-{
-  OSDictionary *named = IOService::serviceMatching("IONetworkInterface");
-  OSDictionary *props = OSDictionary::withCapacity(1);
-  OSString *bsd = OSString::withCString(name);
-  IOService *found = nullptr;
-  if (named && props && bsd) {
-    props->setObject(kIOBSDNameKey, bsd);
-    named->setObject(gIOPropertyMatchKey, props);
-    found = IOService::copyMatchingService(named);
+  IONetworkInterface *netif = static_cast<IONetworkInterface *>(arg);
+  if (OSDictionary *matching = IOService::serviceMatching("IONetworkStack")) {
+    IOService *stack = IOService::waitForMatchingService(matching);
+    matching->release();
+    OSSafeReleaseNULL(stack);
   }
-  OSSafeReleaseNULL(named);
-  OSSafeReleaseNULL(props);
-  OSSafeReleaseNULL(bsd);
-  if (!found) return false;
-  found->release();
-  return true;
-}
-
-// The null controller's own interface (its child in the service plane), retained, or null once it is gone.
-static IONetworkInterface *nullInterface(IOService *null)
-{
-  IONetworkInterface *found = nullptr;
-  if (OSIterator *children = null->getChildIterator(gIOServicePlane)) {
-    while (OSObject *child = children->getNextObject()) {
-      IONetworkInterface *iface = OSDynamicCast(IONetworkInterface, child);
-      if (iface && !iface->isInactive()) {
-        found = iface;
-        found->retain();
-        break;
-      }
-    }
-    children->release();
-  }
-  return found;
-}
-
-bool PianoWifiEthernet::takeOverEn0()
-{
-  // PianoNullEthernet never calls registerService() on itself (only its interface is registered), so matching does not find
-  // it (boot 10j: "no PianoNullEthernet to stand down"): it is looked for among IOResources' children by its class.
-  IOService *null = nullptr;
-  if (IOService *resources = IOService::getResourceService()) {
-    if (OSIterator *children = resources->getChildIterator(gIOServicePlane)) {
-      while (OSObject *child = children->getNextObject()) {
-        IOService *svc = OSDynamicCast(IOService, child);
-        if (svc && svc->getMetaClass() && strcmp(svc->getMetaClass()->getClassName(), "PianoNullEthernet") == 0) {
-          null = svc;
-          null->retain();
-          break;
-        }
-      }
-      children->release();
-    }
-  }
-  if (!null) {
-    note("en0: no PianoNullEthernet to stand down (ifnet en0 %s)", ifnetNamed("en0") ? "exists" : "does not exist");
-    return !ifnetNamed("en0") && !registryNamed("en0");
-  }
-  // Before: whether the stack has named anything en0 yet (configd names the interfaces; at this point of the boot it may not
-  // have), and the null's interface with its BSD name.
-  IONetworkInterface *theirs = nullInterface(null);
-  OSString *theirName = theirs ? OSDynamicCast(OSString, theirs->getProperty(kIOBSDNameKey)) : nullptr;
-  note("en0: before the stand-down: ifnet en0 %s, an interface named en0 in the registry %s; PianoNullEthernet's interface %s%s",
-       ifnetNamed("en0") ? "exists" : "does not exist", registryNamed("en0") ? "exists" : "does not exist",
-       theirs ? "is there, BSD name " : "is not there", theirs ? (theirName ? theirName->getCStringNoCopy() : "none yet") : "");
-  OSSafeReleaseNULL(theirs);
-  // Boots 10j and 10k-en0: terminate() left en0 the null's (its interface stayed attached and named, ours never got a name).
-  // The null detaches its interface itself, synchronously; terminate() is only the fallback for a null without the call.
-  const OSSymbol *standDown = OSSymbol::withCString("PianoNullEthernetStandDown");
-  const IOReturn rc = standDown ? null->callPlatformFunction(standDown, true, nullptr, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(standDown);
-  note("en0: PianoNullEthernet is asked to stand down (piano-wifi-en0=1): %s (%#x)",
-       rc == kIOReturnSuccess ? "its interface was detached" : "no stand-down call: the controller is terminated instead", rc);
-  if (rc != kIOReturnSuccess) null->terminate();
-  // Free means the stack's real state: no ifnet named en0, no interface in the registry named en0, and the null's interface
-  // gone from the registry; the times at which each came are logged.
-  uint64_t ifnetGoneMs = ~0ull, nameGoneMs = ~0ull, ifaceGoneMs = ~0ull;
-  bool free = false;
-  unsigned waited = 0;
-  for (; waited <= 10000; waited += 100) {
-    const bool ifnetThere = ifnetNamed("en0"), nameThere = registryNamed("en0");
-    IONetworkInterface *iface = nullInterface(null);
-    const bool ifaceThere = iface != nullptr;
-    OSSafeReleaseNULL(iface);
-    if (!ifnetThere && ifnetGoneMs == ~0ull) ifnetGoneMs = waited;
-    if (!nameThere && nameGoneMs == ~0ull) nameGoneMs = waited;
-    if (!ifaceThere && ifaceGoneMs == ~0ull) ifaceGoneMs = waited;
-    if (!ifnetThere && !nameThere && !ifaceThere) {
-      free = true;
-      break;
-    }
-    IOSleep(100);
-  }
-  // The controller itself stays (without its interface): terminating it let IOResources' next matching start a new instance,
-  // which took en0 again (boot 10m-en0).
-  null->release();
-  auto at = [](uint64_t ms) { return ms == ~0ull ? -1 : int(ms); };
-  if (free)
-    note("en0: free after %u ms (ifnet en0 gone at %d ms, the registry's name at %d ms, the null's interface at %d ms): this "
-         "interface is registered as the primary built-in one",
-         waited, at(ifnetGoneMs), at(nameGoneMs), at(ifaceGoneMs));
-  else
-    note("en0: still taken after 10 s (ifnet en0 %s, the registry's name %s, the null's interface %s): this interface is "
-         "registered as a secondary one",
-         ifnetGoneMs == ~0ull ? "still there" : "gone", nameGoneMs == ~0ull ? "still there" : "gone",
-         ifaceGoneMs == ~0ull ? "still there" : "gone");
-  return free;
+  const pianoifname::Result r = pianoIfNameUnit0(netif, kSelfNameBudgetMs);
+  note("PianoEn0SelfNameV1 %s: unit %d, %u request(s), %u ms after the network stack's start, last error %#x%s",
+       pianoifname::outcomeName(r.outcome), int(r.unit), r.attempts, r.waitedMs, unsigned(r.lastError),
+       (r.outcome == pianoifname::kNamedByUs || r.outcome == pianoifname::kAlreadyNamed) && r.unit != 0 ? " (NOT en0)" : "");
+  netif->release();
+  thread_terminate(current_thread());
 }
 
 bool PianoWifiEthernet::start(IOService *provider)
 {
   if (!IOEthernetController::start(provider)) return false;
-  // piano-wifi-en0: by default at level 8 (piano-wifi=8, since boot 10o-en0) this interface takes en0 over from
-  // PianoNullEthernet; the same default as PianoWifi's, whose station takes the null's address for it.
-  uint32_t level = pianoboot::kDefaultWifiLevel, takeEn0 = 0;
-  PE_parse_boot_argn("piano-wifi", &level, sizeof level);
-  if (!PE_parse_boot_argn("piano-wifi-en0", &takeEn0, sizeof takeEn0)) takeEn0 = level >= 8 ? 1 : 0;
-  fTakeEn0 = takeEn0 != 0;
-  // PianoWifi is the service that published the resource this driver matched: its properties are the scan's.
-  OSDictionary *matching = IOService::serviceMatching("PianoWifi");
-  IOService *wifi = matching ? IOService::waitForMatchingService(matching, kWaitNs) : nullptr;
-  OSSafeReleaseNULL(matching);
-  takeScanList(wifi);
-  OSSafeReleaseNULL(wifi);
+  // The address PianoWifi gives its function (PianoWifi::start always sets it), read before attachInterface publishes it.
+  if (OSData *mac = OSDynamicCast(OSData, provider->getProperty("local-mac-address")))
+    if (mac->getLength() == sizeof fAddress.bytes) memcpy(fAddress.bytes, mac->getBytesNoCopy(), sizeof fAddress.bytes);
 
   // The medium: Ethernet auto full duplex (what the interface has been until now), and — while the apple80211 front end runs
   // — an IEEE 802.11 auto one beside it, the UniXNU-sheng macOS-verified form (their en0's SIOCGIFMEDIA answer; the family
@@ -684,7 +552,6 @@ bool PianoWifiEthernet::start(IOService *provider)
     note("cannot attach the interface");
     return false;
   }
-  fInterface->setProperty(kIOBuiltin, true);
   if (!gOidTxPullUp) {
     bzero(&gOidTxPullState, sizeof gOidTxPullState);
     gOidTxPullState.oid_parent = &sysctl__machdep_children;
@@ -712,44 +579,18 @@ bool PianoWifiEthernet::start(IOService *provider)
     PianoWifiEthernet::stop(provider);
     return false;
   }
-  // PianoNullEthernet keeps the primary built-in en0 (TimeSync), unless this interface takes it over (piano-wifi-en0=1).
-  const bool en0Free = fTakeEn0 && takeOverEn0();
-  fInterface->setProperty(kIOPrimaryInterface, en0Free);
-  // InterfaceNamer normally assigns a missing interface only after the registry becomes quiet.  The
-  // IO80211Interface identity A/B makes that wait observable because its namer path opens IONetworkStack
-  // and waits for the interface identity before declaring quiet.  The sheng port's verified path avoids
-  // the cycle by publishing the complete en0 identity before registration.  Keep this behind its own bit:
-  // it is only valid for the Wi-Fi en0 hand-over, and leaves the family naming path unchanged otherwise.
-  const bool preassigned = en0Free && (sheng & pianowifi::a80211::kShengInterfaceName);
-  if (preassigned) {
-    OSString *name = OSString::withCString("en0");
-    OSNumber *unit = OSNumber::withNumber(0ULL, 32);
-    if (name && unit) {
-      fInterface->setProperty(kIOBSDNameKey, name);
-      fInterface->setProperty("BSD Name", name);
-      fInterface->setProperty("IOInterfaceName", name);
-      fInterface->setProperty("IOInterfaceNamePrefix", "en");
-      fInterface->setProperty("IOInterfaceUnit", unit);
-      fInterface->setProperty(kIOBuiltin, true);
-      fInterface->setProperty(kIOPrimaryInterface, true);
-      note("en0: preassigned BSD/IOKit identity before registration (unit 0, prefix en, built-in primary)");
-    } else {
-      note("en0: cannot preassign BSD/IOKit identity (no property object)");
-    }
-    OSSafeReleaseNULL(name);
-    OSSafeReleaseNULL(unit);
-  }
+  // IOBuiltin came from the provider's built-in property (IONetworkInterface::init); IOPrimaryInterface follows when the
+  // interface is named with unit 0 (IONetworkInterface::setUnitNumber).
   fInterface->registerService(kIOServiceSynchronous);
-  // The hand-over's interface takes unit 0 the same way PianoNullEthernet's did (PianoIfSelfName.h): en0 was just freed, and
-  // configd's database may not have met the placeholder yet (a fast radio) or may hold another unit for this address (the
-  // boot of 2026-12-05 04:34: en3). Not with the preassigned identity (that A/B names the interface by its properties), and
-  // only from the kernel's own threads: IONetworkStack checks the calling task.
-  if (en0Free && !preassigned) {
-    const pianoifname::Result named = pianoIfNameUnit0(fInterface, 1000);
-    note("PianoEn0SelfNameV1 %s: unit %d, %u request(s), %u ms, last error %#x%s", pianoifname::outcomeName(named.outcome),
-         int(named.unit), named.attempts, named.waitedMs, unsigned(named.lastError),
-         (named.outcome == pianoifname::kNamedByUs || named.outcome == pianoifname::kAlreadyNamed) && named.unit != 0
-             ? " (NOT en0)" : "");
+  {
+    fInterface->retain();
+    thread_t thread = THREAD_NULL;
+    if (kernel_thread_start(selfNameThread, fInterface, &thread) == KERN_SUCCESS)
+      thread_deallocate(thread);
+    else {
+      fInterface->release();
+      note("PianoEn0SelfNameV1 no thread: configd names the interface with the unit PianoWifi reserves");
+    }
   }
   // PianoWifi's network boundary: from here its thread may hand frames and the link's state to this driver.
   piano_wifi_net_client client;
@@ -771,12 +612,11 @@ bool PianoWifiEthernet::start(IOService *provider)
   };
   const int rc = piano_wifi_net_attach_packets(&client);
   fAttached = rc == 0;
-  // Without the preassignment bit the BSD name comes later, from configd (the counters' lines carry it): getUnitNumber() is 0
-  // until then, which is why boot 10a's "en0 published" was taken for the BSD name it never had.
-  note("the interface is published (MAC ..:%02x:%02x, built in, %s, link down until the station's port is "
-       "authorized, its own work loop %s; macOS names it); PianoWifi's data path %s; the scan list is the property "
-       "piano-wifi-scan",
-       fAddress.bytes[4], fAddress.bytes[5], en0Free ? "primary (en0 was freed)" : "not primary",
+  // The BSD name comes later (PianoEn0SelfNameV1's line, and the counters' lines carry it): getUnitNumber() is 0 until then.
+  const OSObject *builtIn = fInterface->getProperty(kIOBuiltin);
+  note("the interface is published (%s, link down until the station's port is authorized, its own work loop "
+       "%s); PianoWifi's data path %s",
+       builtIn == kOSBooleanTrue ? "built in" : "NOT built in",
        fWorkLoop ? "running" : "MISSING",
        fAttached ? "attached" : rc == ENODEV ? "not there (below level 6)" : "refused the attach");
   return true;

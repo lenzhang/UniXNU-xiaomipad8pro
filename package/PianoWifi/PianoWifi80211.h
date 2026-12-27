@@ -3,7 +3,7 @@
 // piano-wifi-apple80211 (default on, the installed value compiled in; governance): =0 keeps PianoWifiEthernet, the
 // Ethernet-like path, as the control.
 // Included once, at the end of PianoWifiEthernet.cpp: it derives from PianoWifiEthernet (declared there) and changes nothing of
-// it — the data path, the link, the en0 hand-over and the scan list's copy are PianoWifiEthernet's own.
+// it — the interface, its data path and the link are PianoWifiEthernet's own.
 //
 // What it adds, all of it public KPI or the families' own exported functions (no Apple class is subclassed, nothing is added to
 // the collection):
@@ -68,7 +68,6 @@ class PianoWifi80211 : public PianoWifiEthernet {
 
   using State = pianowifi::a80211::State;
   using Seen = pianowifi::a80211::Seen;
-  static constexpr unsigned kAttachTickMs = 200, kAttachTicks = 900;   // the ifnet waited for up to 180 s
   static constexpr unsigned kAssociationTickMs = 250;
   static constexpr uint32_t kScanLinesMax = 400;   // two lines a scan: about 200 scans, the first half hour of a boot
 
@@ -84,7 +83,7 @@ class PianoWifi80211 : public PianoWifiEthernet {
   thread_call_t fAttachCall = nullptr, fScanDoneCall = nullptr, fAssociationCall = nullptr;
   pianopower::DarkPoller fAssociationDark;
   char fIfName[16] = {};
-  unsigned fAttachTries = 0;
+  IONotifier *fPublished = nullptr;   // the interface's publications: the last one comes with its BSD name
   bool fSubtypeTaken = false, fRegistered = false, fSysctl = false;
   int fAirportdPid = 0;
   int fDriverAvailablePosted = -1;   // last DRIVER_AVAILABLE value attempted (-1: none yet); guarded by fSyncLock
@@ -121,6 +120,7 @@ class PianoWifi80211 : public PianoWifiEthernet {
   static void eapEvent(void *, ifnet_t, protocol_family_t, const struct kev_msg *);
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
+  static bool interfacePublished(void *self, void *, IOService *, IONotifier *);
   static void scanDoneTick(thread_call_param_t self, thread_call_param_t);
   static void associationTick(thread_call_param_t self, thread_call_param_t);
   static void associationDarkChanged(void *);
@@ -406,13 +406,18 @@ bool PianoWifi80211::start(IOService *provider)
   fState = static_cast<State *>(IOMallocZeroData(sizeof(State)));
   fScratch = static_cast<uint8_t *>(IOMallocZeroData(kScratchBytes));
   fSeen = static_cast<Seen *>(IOMallocZeroData(sizeof(Seen)));
-  fAttachCall = thread_call_allocate(&PianoWifi80211::attachTick, this);
+  // ONCE: two publications close together (the interface's own and the stack's) must not run the attach step side by side.
+  fAttachCall = thread_call_allocate_with_options(&PianoWifi80211::attachTick, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                  THREAD_CALL_OPTIONS_ONCE);
   fScanDoneCall = thread_call_allocate(&PianoWifi80211::scanDoneTick, this);
   fAssociationCall = thread_call_allocate(&PianoWifi80211::associationTick, this);
   if (!fLock || !fSyncLock || !fState || !fScratch || !fSeen || !fAttachCall || !fScanDoneCall || !fAssociationCall) {
     note80211("no memory for the apple80211 state: not started");
     return false;
   }
+  // The provider is PianoWifi; matching would not find it yet, since this starts inside PianoWifi::start's registerService.
+  fWifi = provider;
+  fWifi->retain();
   reset(*fState);
   uint32_t accept = 0;
   if (PE_parse_boot_argn("piano-wifi-apple80211-accept", &accept, sizeof accept)) fState->accept = accept;
@@ -444,17 +449,13 @@ bool PianoWifi80211::start(IOService *provider)
   IOEthernetAddress mac = {};
   getHardwareAddress(&mac);
   for (unsigned i = 0; i < 6; ++i) fState->mac[i] = mac.bytes[i];
-  if (OSDictionary *matching = IOService::serviceMatching("PianoWifi")) {
-    fWifi = IOService::copyMatchingService(matching);
-    matching->release();
-  }
   IOLockLock(fLock);
   refreshScanLocked();
   const uint32_t networks = fState->scan.count;
   IOLockUnlock(fLock);
   setProperty("piano-wifi-apple80211", true);
-  note80211("started (piano-wifi-apple80211=1): %u network(s) in PianoWifi's scan list%s; waiting for the BSD interface",
-            unsigned(networks), fWifi ? "" : " (PianoWifi not found: no scan list)");
+  note80211("started (piano-wifi-apple80211=1): %u network(s) in PianoWifi's scan list; waiting for the BSD interface",
+            unsigned(networks));
   fSysctl = registerAcceptSysctl(this);
   note80211("user-client mode %#x (machdep.piano_wifi_a80211_uc changes it at run time: 0x1 a client offered, 0x2 the controller "
             "carries IOInterfaceName, 0x4 event payloads, 0x8 the interface's class IO80211Interface (boot only), 0x10 the event "
@@ -474,23 +475,33 @@ bool PianoWifi80211::start(IOService *provider)
     capabilityLine(caps, sizeof caps, fState->sae);
     note80211("capabilities (get 12) %s [%s]", caps, fState->sae ? "SAE lane on" : "SAE lane off");
   }
-  arm(fAttachCall, kAttachTickMs);
+  // The interface registers at the boot, before the network stack names it; the stack registers it again once it has attached
+  // it under its BSD name (IONetworkStack::attachNetworkInterfaceToBSD). Each publication runs the attach step, which goes on
+  // once the ifnet is there.
+  if (OSDictionary *own = fNetif ? IOService::registryEntryIDMatching(fNetif->getRegistryEntryID()) : nullptr) {
+    fPublished = addMatchingNotification(gIOPublishNotification, own, &PianoWifi80211::interfacePublished, this);
+    own->release();
+  }
+  if (!fPublished) note80211("cannot watch the interface's publication: the apple80211 requests are not answered");
   armAssociation();
   fAssociationDark.start(pianodark::kSlotWifi80211, associationDarkChanged, this);
   return true;
 }
 
-// Every 200 ms until the network stack has attached the interface (its ifnet exists once it has a BSD name): then the filter,
-// the first events and the controller's registration.
+bool PianoWifi80211::interfacePublished(void *self, void *, IOService *, IONotifier *)
+{
+  auto *me = static_cast<PianoWifi80211 *>(self);
+  me->arm(me->fAttachCall, 0);
+  return true;
+}
+
+// At each publication of the interface, once the network stack has attached it (its ifnet exists once it has a BSD name):
+// the filter, the first events and the controller's registration, once.
 void PianoWifi80211::attachStep()
 {
-  if (stopping()) return;
+  if (stopping() || __atomic_load_n(&fRegistered, __ATOMIC_ACQUIRE)) return;
   ifnet_t ifp = fNetif ? fNetif->getIfnet() : nullptr;
-  if (!ifp) {
-    if (++fAttachTries < kAttachTicks) arm(fAttachCall, kAttachTickMs);
-    else note80211("no BSD interface after %u s: the apple80211 requests are not answered", kAttachTicks * kAttachTickMs / 1000);
-    return;
-  }
+  if (!ifp) return;
   snprintf(fIfName, sizeof fIfName, "%s%u", ifnet_name(ifp), unsigned(ifnet_unit(ifp)));
   note80211("PianoWifiBootPowerV1 filter attach: flags %#x, up %u, running %u",
             unsigned(ifnet_flags(ifp)), (ifnet_flags(ifp) & IFF_UP) ? 1u : 0u,
@@ -516,9 +527,9 @@ void PianoWifi80211::attachStep()
     note80211("%s: the interface filter was refused (%d): the apple80211 requests are not answered", fIfName, e);
     return;
   }
-  note80211("%s: ifnet appeared (unit %u); apple80211 requests answered from now on (after %u ms); the BSD interface reads "
+  note80211("%s: ifnet appeared (unit %u); apple80211 requests answered from now on; the BSD interface reads "
             "type %u, family %u, subfamily %u; IOInterfaceName %s", fIfName, unsigned(ifnet_unit(ifp)),
-            fAttachTries * kAttachTickMs, unsigned(ifnet_type(ifp)), unsigned(ifnet_family(ifp)), unsigned(ifnet_subfamily(ifp)),
+            unsigned(ifnet_type(ifp)), unsigned(ifnet_family(ifp)), unsigned(ifnet_subfamily(ifp)),
             named ? "the family's" : "set here");
   if (fUcMode & pianowifi::a80211::kUcControllerName) {
     // The lookup user space makes by IOInterfaceName takes any class: with these the controller can be what it finds and opens.
@@ -944,7 +955,7 @@ void PianoWifi80211::refreshScanLocked()
   const uint64_t epoch = piano_wifi_assoc_scan_epoch();
   fScanEpoch = epoch;
   if (!epoch) return;
-  OSObject *property = fWifi ? fWifi->copyProperty("piano-wifi-scan") : nullptr;
+  OSObject *property = fWifi->copyProperty("piano-wifi-scan");
   OSArray *list = OSDynamicCast(OSArray, property);
   for (unsigned i = 0; list && i < list->getCount() && snap.count < pianowifi::kScanEntriesMax; ++i) {
     OSDictionary *d = OSDynamicCast(OSDictionary, list->getObject(i));
@@ -1261,9 +1272,9 @@ void PianoWifi80211::setOverride(bool on, bool onInterface)
 }
 
 // The clean negative creates CWFApple80211 but then rejects en0 as a non-802.11 interface and cannot find its network service.
-// Public sheng facts put the primary flag, interface identity and grant on the interface before registration.  This switch
-// applies those facts and makes the controller's already-tested user client discoverable; it does not invent virtual-interface
-// wire layouts or claim an IOEthernetInterface subclass.
+// Public sheng facts put the interface identity and grant on the interface before registration (its primary flag is the
+// family's: built-in provider, unit 0).  This switch applies those facts and makes the controller's already-tested user
+// client discoverable; it does not invent virtual-interface wire layouts or claim an IOEthernetInterface subclass.
 void PianoWifi80211::applyInterfaceBinding(bool on)
 {
   if (on) {
@@ -1275,7 +1286,6 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     setProperty("IOInterfaceNamePrefix", "en");
     setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd");
     if (fNetif) {
-      fNetif->setProperty(kIOPrimaryInterface, true);
       fNetif->setProperty("IO80211InterfaceRole", "Infrastructure");
       fNetif->setProperty("IOInterfaceNamePrefix", "en");
       fNetif->setProperty("IOClassNameOverride", "IO80211Interface");
@@ -1288,14 +1298,14 @@ void PianoWifi80211::applyInterfaceBinding(bool on)
     if (!(fUcMode & pianowifi::a80211::kUcControllerName)) removeProperty("IOInterfaceName");
     if (!(shengMode() & pianowifi::a80211::kShengGrant)) removeProperty("NativeSandboxGrantProcess");
     if (fNetif) {
-      fNetif->setProperty(kIOPrimaryInterface, false);
       if (!(fUcMode & pianowifi::a80211::kUcOverrideIf)) fNetif->removeProperty("IOClassNameOverride");
       fNetif->removeProperty("IOUserClientClass");
       if (!(shengMode() & pianowifi::a80211::kShengGrant)) fNetif->removeProperty("NativeSandboxGrantProcess");
     }
   }
+  const bool primary = fNetif && fNetif->getProperty(kIOPrimaryInterface) == kOSBooleanTrue;
   note80211("%s: interface binding %s (primary=%s, interface IOClassNameOverride=%s, controller user client %s)", fIfName,
-            on ? "enabled" : "disabled", on ? "true" : "false", on ? "IO80211Interface" : "absent",
+            on ? "enabled" : "disabled", primary ? "true" : "false", on ? "IO80211Interface" : "absent",
             on ? "offered" : "unchanged");
 }
 
@@ -1512,7 +1522,7 @@ void PianoWifi80211::setGapMode(uint32_t mode, const char *why)
 // service. XX remains the explicit fallback until that event has appeared.
 void PianoWifi80211::refreshRegulatoryCountry()
 {
-  OSObject *property = fWifi ? fWifi->copyProperty("piano-wifi-regulatory-country") : nullptr;
+  OSObject *property = fWifi->copyProperty("piano-wifi-regulatory-country");
   OSString *country = OSDynamicCast(OSString, property);
   IOLockLock(fLock);
   pianowifi::a80211::setRegulatoryCountry(fState->country, country ? country->getCStringNoCopy() : nullptr,
@@ -1987,6 +1997,8 @@ void PianoWifi80211::quiesceCalls()
 
 void PianoWifi80211::stop(IOService *provider)
 {
+  if (fPublished) fPublished->remove();   // no publication arms the attach step from here on
+  fPublished = nullptr;
   IOLockLock(fLock);
   __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
   IOLockUnlock(fLock);
@@ -2004,12 +2016,12 @@ void PianoWifi80211::stop(IOService *provider)
     if (!fFilterGone) note80211("the interface filter did not report its detach within 2 s");
   }
   if (__atomic_load_n(&fRegistered, __ATOMIC_ACQUIRE)) report("at the stop");
-  OSSafeReleaseNULL(fWifi);
   PianoWifiEthernet::stop(provider);
 }
 
 void PianoWifi80211::free()
 {
+  OSSafeReleaseNULL(fWifi);   // here, not in stop: a request already inside may still read its properties
   if (fAttachCall) thread_call_free(fAttachCall);
   if (fScanDoneCall) thread_call_free(fScanDoneCall);
   if (fAssociationCall) thread_call_free(fAssociationCall);

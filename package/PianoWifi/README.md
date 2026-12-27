@@ -58,7 +58,8 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   `piano-wifi-scanwait` are the deadlines. `piano-wifi=6` implies `piano-wifi-mode=1`. No association, no keys, no data path.
 - `piano-wifi=7`: level 6 keeps its virtual device and the transport after the scan, and **the join** runs on them
   (`WifiSta.h`, docs/drivers/wifi.md §13.3): the network of the join profile (`machdep.piano_wifi_join`, written by root;
-  waited for up to `piano-wifi-l7wait` ms) chosen from the scan list — the strongest access point of the name, a 5 GHz one first
+  waited for up to `piano-wifi-l7wait` ms) chosen from the scan list — the strongest access point of the name the profile can join,
+  5 GHz (its permitted radar channels too) before 2.4 GHz
   — then the station's parameters (802.3 both ways, power save off), the peer and its HTT peer map, its default routing and 17
   reorder queues, the start on the network's channel, Open System authentication and the association request as management
   frames, the peer's association (WPA2: the four-way handshake still to come), the station up; watched for
@@ -67,9 +68,12 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
 - `piano-wifi=8` enables the data path. TX bounce buffers and native RX pages use cacheable CPU mappings with explicit
   cache maintenance. Control memory and ring descriptors use the write-combined mapping. The worker reaps up to eight
   consecutive nonempty passes before checking control work, then sleeps when the rings and TX queue allow it.
-- The macOS side (`PianoWifiEthernet.cpp`, its own kext): an `IOEthernetController` publishing `en1` built in and **link down**
-  with that scan list, gated on the resource `PianoWifiLink` which only a level 6 that came up publishes. On the tablet,
-  `tooling/native/piano-wifi` prints the list (addresses masked, `--full` for all of it, `status` for the ladder's result).
+- The macOS side (`PianoWifiEthernet.cpp`, its own kext): an `IOEthernetController` on PianoWifi publishing the built-in
+  primary `en0`, **link down** until the station's port opens. PianoWifi carries what a Mac's device tree carries on its Wi-Fi
+  function (`built-in`, `network-interface-unit-en` = 0, `local-mac-address`) and registers at its start, at every level, so
+  `en0` is there from the boot on whatever the firmware and the radio do. The kernel names it (`PianoIfSelfName.h`), whatever
+  configd's database holds. The scan list stays PianoWifi's property; on the tablet `tooling/native/piano-wifi` prints it
+  (addresses masked, `--full` for all of it, `status` for the ladder's result).
 - Power: the radio is off below `piano-wifi=2`; from there the driver joins the power tree and a suspend stops the radio (the
   scan, the device, the rings, then WLAN_EN low and PERST# asserted), with nothing brought back on the wake.
 
@@ -105,7 +109,7 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiDot11.h` | portable: the 802.11 frames of the join (authentication, association request with the RSN element, the answers, deauthentication), from IEEE 802.11 |
 | `WifiProfile.h` | the join profile's structure and rules, shared with `tooling/native/piano-wifi-join` |
 | `WifiReg11d.h` | portable: the 802.11d country offload (`piano-wifi-reg-11d`, default 0) — the firmware's 11d scan started with the association and stopped at its end, the new-country event parsed, and the decision that hands a code to the SET51 transaction: no unknown code, no repeat of the carried one, one change per association, the board default stands until one applies |
-| `PianoWifiEthernet.cpp` | the macOS side: `en0` on the 27.3 line (built in) with the scan list, and with level 8 the station's 802.3 frames and link through PianoWifi's boundary; its own kext, gated on the resource `PianoWifiLink`, linked against PianoWifi |
+| `PianoWifiEthernet.cpp` | the macOS side: the built-in primary `en0`, and with level 8 the station's 802.3 frames and link through PianoWifi's boundary; its own kext, matched on PianoWifi from the boot on, linked against PianoWifi |
 | `WifiTxPull.h` | en0's TX pull model (docs §5.2 B). `outputStart` reserves up to 64 credits before asking the family's classq for a packet list. No room answers `kIOReturnNoResources`. A transmit turn that freed slots signals the output thread once. `machdep.piano_wifi_tx_pull_state` reports the counts. |
 | `WifiHw.h` | the register facts, each with its source |
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of PianoPower's and PianoDwc3's (`UPSTREAM`; those packages are not modified) |
