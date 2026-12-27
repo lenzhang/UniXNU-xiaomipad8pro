@@ -2,7 +2,7 @@
 // PianoDpu: the bonded DSI link's register image computed from the panel mode alone, the first part of rebuilding the display
 // from power-off: the link rates, the DSI PHY PLL's divider words, the DSI hosts' video timing and compression word, the INTF
 // timing engines and the DSC encoders' picture words. Portable, no store (tests/cold-link.cpp checks it against the words the
-// boot chain programs on this tablet). The formulas are Linux msm's, read as the specification only:
+// P81 timing and DSC inputs specify). The formulas are Linux msm's, read as the specification only:
 //   dsi_host.c: dsi_adjust_pclk_for_compression, dsi_get_pclk_rate, dsi_byte_clk_get_rate (the rates), dsi_timing_setup (the
 //     video timing, DSC branch), dsi_update_dsc_timing (VIDEO_COMPRESSION_MODE_CTRL);
 //   phy/dsi_phy_7nm.c: dsi_pll_calc_dec_frac and dsi_pll_config_hzindep_reg for DSI_PHY_7NM_QUIRK_V7_2 (dsi_phy_3nm_8750_cfgs:
@@ -87,12 +87,11 @@ struct Pll {
 };
 inline uint32_t v72ClockInverters(uint64_t f)
 {
-  static const struct { uint64_t below; uint32_t value; } kTable[] = {
-      {163000000, 0xa0}, {175000000, 0x20}, {325000000, 0xa0}, {350000000, 0x20}, {650000000, 0xa0},
-      {700000000, 0x20}, {1300000000, 0xa0}, {2500000000, 0x20}, {4000000000, 0x00}};
-  for (const auto &e : kTable)
-    if (f < e.below) return e.value;
-  return 0x40;
+  // Linux DSI_PHY_7NM_QUIRK_V7_2, for the 600 MHz to 5 GHz VCO range.
+  if (f >= 4000000000) return 0x40;
+  if (f >= 2500000000) return 0;
+  if (f >= 1300000000 || (f >= 650000000 && f < 700000000)) return 0x20;
+  return 0xa0;
 }
 // The VCO rate back from the words (dsi_pll_7nm_vco_recalc_rate).
 constexpr uint64_t pllRate(uint32_t decimal, uint32_t fraction)

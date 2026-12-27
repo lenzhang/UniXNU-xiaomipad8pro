@@ -95,7 +95,7 @@ static void pllLimits()
   CHECK(!pll(kPllMaxHz + 1, 1, &p));
   CHECK(!pll(1000000000, 0, &p));
   CHECK(!pll(1000000000, 1000000000 / 20, &p));   // a pixel divider past CLK_CFG0's four bits
-  CHECK(v72ClockInverters(162999999) == 0xa0 && v72ClockInverters(4000000000) == 0x40 && v72ClockInverters(3999999999) == 0x00);
+  CHECK(v72ClockInverters(kPllMinHz) == 0xa0 && v72ClockInverters(650000000) == 0x20 && v72ClockInverters(4000000000) == 0x40 && v72ClockInverters(3999999999) == 0x00);
 }
 
 int main()
