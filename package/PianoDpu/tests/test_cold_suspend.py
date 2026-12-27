@@ -16,6 +16,9 @@ out = args.build.resolve()
 out.mkdir(parents=True, exist_ok=True)
 s = args.source.read_text()
 g = args.gop.read_text()
+lamp = (pkg / 'PianoBacklight/PianoBacklight.cpp').read_text()
+sleep = lamp[lamp.index('    if (p.sleep == 1) {'):lamp.index('    const bool resuming = p.sleep')]
+ack = lamp[lamp.index('    if (p.display) display(p.on,'):lamp.index('    if (p.reference >= 0')]
 dispatch = s.split('bool dpuSlicesPlatformFunction(')[-1].split('  if ((gA.dynamicRefresh')[0]
 dispatch = dispatch[dispatch.index('  if (!name) return false;'):]
 init = s.split('void dpuSlicesStart(IOService *dpu)\n{')[1].split('  if (gA.level < 2)')[0]
@@ -31,6 +34,19 @@ transition = s.split('    bool panelOk = true;')[1].split('    if (colorDirty')[
 colour = s.split('    if (colorDirty && gA.pcc)')[1].split('      if (nightMatrices !=')[0]
 cold = next((line for line in s.splitlines() if 'const bool coldWake = want' in line), '')
 (out / 'ColdCaller.inc').write_text(f'''
+bool lampBarrier(bool systemSleep) {{
+  auto &fCtl = rig->lamps;
+  struct {{ int sleep; bool display, on; unsigned system, api; }} p{{systemSleep ? 1 : -1, !systemSleep, false, 0, 0}};
+  auto display = [&](bool on, unsigned system, unsigned api) {{ fCtl.display(on, system, api); }};
+  const auto restartAmbient = []() {{}};
+  unsigned wakeDeadline = 1, gSleepTaken = 0, gBlankTaken = 0;
+  const unsigned asked = 1, blank = 1;
+  bool gDarkForSleep = false, gDarkForPanel = false;
+{sleep}
+{ack}
+  CHECK(systemSleep ? gSleepTaken == asked && !wakeDeadline : gBlankTaken == blank);
+  return systemSleep ? gDarkForSleep : gDarkForPanel;
+}}
 {readback}
 {night}
 {functions}

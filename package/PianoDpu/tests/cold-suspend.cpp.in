@@ -6,6 +6,7 @@
 #include "DpuBandwidth.h"
 #include "DpuNightShift.h"
 #include "DpuModeSwitch.h"
+#include "DpuSliceArgs.h"
 #include "PianoMmVotes.h"
 #include "tests/Ktz8866Chip.h"
 #include "../../NativeGopDisplay/GopPanelPower.h"
@@ -24,7 +25,7 @@ bool ml_set_interrupts_enabled(bool) { return true; }
 
 enum Fault { none, blank, stop, captureClock, railDown, halt, vote, activeVote, ccPll, domain, ahb,
              phy0, phy1, linkPll, byte1, lateByte, railUp, vendor, sleepOut, displayOn, pps, bandwidth,
-             start, timing, colour, external, holder };
+             start, timing, colour, external, holder, lampNack, lampRead, resleep, superseded };
 struct Rig {
   Model m;
   Fault fault;
@@ -33,8 +34,14 @@ struct Rig {
   uint64_t late = 0;
   Boot saved;
   struct Lamps : pianobacklight::Ics {
+    bool denyRead = false;
+    unsigned nacks = 0;
     uint8_t reg[2][pianobacklight::kRegCount]{};
-    bool read(unsigned ic, uint8_t r, uint8_t *v) override { *v = reg[ic][r]; return true; }
+    bool read(unsigned ic, uint8_t r, uint8_t *v) override {
+      if (denyRead && ic && r == pianobacklight::kRegEn) return false;
+      *v = reg[ic][r];
+      return true;
+    }
     bool write(unsigned ic, uint8_t r, uint8_t v) override;
     void done() override {}
     void log(const char *) override {}
@@ -52,16 +59,17 @@ bool Rig::Lamps::write(unsigned ic, uint8_t r, uint8_t v)
     CHECK(rig->full && rig->awake && !rig->touch);
   }
   if (r == kRegEn && ic && rig->fault == blank) return false;
+  if (r == kRegEn && ic && nacks) { --nacks; return false; }
   reg[ic][r] = v;
   return true;
 }
 extern unsigned gPccApplies;
-struct IOLock { bool held = false; } state, flip, copyLock;
+struct IOLock { bool held = false; } state, flipLock, copyLock;
 IOLock *gLock = &state;
 void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
 void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
 void IOLockWakeup(IOLock *l, void *, bool) { CHECK(l->held); }
-IOLock *flipTransactionLock() { return &flip; }
+IOLock *flipTransactionLock() { return &flipLock; }
 bool flipPanelPaused() { return rig->paused; }
 void flipPanelEnd(bool paused)
 {
@@ -141,7 +149,8 @@ void wr32(uintptr_t a, uint32_t v)
   }
   CHECK(m.wr(a, v));
 }
-struct IOMemoryMap {
+class IOMemoryMap {
+public:
   uintptr_t pa;
   uintptr_t getVirtualAddress() const { return pa; }
   void release() {}
@@ -234,7 +243,8 @@ struct {
 pcc::PanelColour gNightShiftBase, gNightShiftLast;
 bool gPccBroken;
 unsigned gPccApplies, gPccFailures;
-struct { bool modesEnabled() const { return true; } unsigned level = 2, ahbVote = 1, pccEncode = 1; bool directScanout = false; bool panel = true, panelEngines = false, pcc = false, nightShift = true; } gA;
+const auto noBootArg = [](const char *, void *, unsigned) { return false; };
+const auto gA = slices::readStartupArgs(noBootArg, noBootArg);
 bool gPanelUnsafe, gAsleep, gEnginesStopped, gPanelBroken, gDisplayOff, gNightShiftVerified;
 pcc::Replay gNightShiftReplay;
 void note(const char *, ...) {}
@@ -286,8 +296,7 @@ IOReturn IOService::callPlatformFunction(const char *s, bool, void *p1, void *p2
   }
   if (this == &backlight) {
     CHECK(!p1 && p4);
-    rig->lamps.display(false, 0, 0);
-    return rig->lamps.bothDark() ? 0 : -1;
+    return lampBarrier(false) ? 0 : -1;
   }
   if (this == &touch) {
     rig->touch = !p1;
@@ -359,9 +368,14 @@ void scenario(Fault f)
   m.failVbif = f == halt;
   m.failDsiPll = f == linkPll;
   r.hz = gHz;
+  CHECK(gA.panel && !gA.panelEngines && gA.nightShift && gA.idle.darkHz == gHz);
   install(&dpu);
   CHECK(r.actions == 2);
   NativeGopDisplay display;
+  if (f != blank) {
+    r.lamps.display(false, 0, 0);
+    r.bus.reg[0][kRegEn] |= kEnBacklight;
+  }
   CHECK(display.fPanelPower.request(false));
   display.copy();
   if (f == blank) {
@@ -369,9 +383,21 @@ void scenario(Fault f)
     return;
   }
   CHECK(r.touch && r.lamps.bothDark() && gAsleep);
+  CHECK(!(r.bus.reg[0][kRegEn] & kEnBacklight));
   // Do not trust an earlier display blank as the system-off readback.
   r.bus.reg[1][kRegEn] |= kEnBacklight;
-  r.lamps.sleep(true);
+  if (f == lampNack) r.bus.nacks = 1;
+  if (f == lampRead) r.bus.denyRead = true;
+  const bool confirmed = lampBarrier(true);
+  CHECK(confirmed == (f != lampRead));
+  if (f == lampRead) {
+    CHECK(!r.lamps.bothDark() && !r.lit);
+    return;
+  }
+  if (f == resleep) {
+    r.bus.reg[1][kRegEn] |= kEnBacklight;
+    CHECK(lampBarrier(true));
+  }
   CHECK(!(r.bus.reg[1][kRegEn] & kEnBacklight));
   const unsigned cycles = f == none ? 2 : 1;
   for (unsigned cycle = 0; cycle < cycles; ++cycle) {
@@ -403,7 +429,7 @@ void scenario(Fault f)
     edge(true);
     r.lamps.sleep(false);
     CHECK(r.lamps.bothDark() && !r.lit && r.touch && !gPccApplies);
-    CHECK(!state.held && !flip.held && !piano_mm_votes_owner);
+    CHECK(!state.held && !flipLock.held && !piano_mm_votes_owner);
     noViolations(m);
     if (f == captureClock) {
       CHECK(!r.active && r.starts == 2 && gCold.phase == Suspend::retained);
@@ -414,9 +440,12 @@ void scenario(Fault f)
       CHECK(!differences(m, b, false));
       if (f == lateByte) CHECK(r.late && m.now > r.late);
     }
-    if (cycle + 1 < cycles) r.lamps.sleep(true);
+    if (f == none)
+      std::printf("cycle %u: %u cold-on stores, %llu model us, %u starts, %u lamp enables\n",
+                  cycle, gCold.stores, (unsigned long long)gCold.us, r.starts, r.lit);
+    if (cycle + 1 < cycles) CHECK(lampBarrier(true));
   }
-  const bool shouldLight = f == none || f == vote || f == holder || f == lateByte || f == halt || f == railDown;
+  const bool shouldLight = f == none || f == vote || f == holder || f == lateByte || f == halt || f == railDown || f == lampNack || f == resleep;
   if (f >= activeVote && f <= bandwidth && f != lateByte) CHECK(!r.starts);
   if (f == timing) m.reg[kDsi[1] + kDsiTotal] ^= 1;
   if (f == colour) m.reg[slices::ctlReg(0, kCtlFlush)] = slices::kFlushIntf;
@@ -425,6 +454,11 @@ void scenario(Fault f)
   r.full = true;
   CHECK(display.fPanelPower.request(true));
   display.copy();
+  if (f == superseded) {
+    CHECK(display.fPanelPower.request(false));
+    CHECK(!display.fPanelPower.wakeComplete && !display.fPanelPower.canPresent() && !r.lit);
+    return;
+  }
   if (display.fPanelPower.wakeComplete) r.lamps.display(true, 1, 1);
   CHECK(display.fPanelPower.canPresent() == shouldLight);
   CHECK(r.touch == !shouldLight && r.lamps.bothDark() == !shouldLight);
@@ -437,12 +471,12 @@ void scenario(Fault f)
 
 int main()
 {
-  for (unsigned f = none; f <= holder; ++f) {
+  for (unsigned f = none; f <= superseded; ++f) {
     const unsigned before = gFailures;
     scenario(Fault(f));
     if (gFailures != before) std::fprintf(stderr, "scenario %u failed\n", f);
   }
   std::printf("cold-suspend: %u scenarios, %u checks, %u failures, %zu bytes of state\n",
-              unsigned(holder) + 1, gChecks, gFailures, sizeof(Suspend));
+              unsigned(superseded) + 1, gChecks, gFailures, sizeof(Suspend));
   return gFailures != 0;
 }
