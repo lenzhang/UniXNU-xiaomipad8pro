@@ -1,196 +1,41 @@
 #!/bin/sh
 # shellcheck disable=SC3043 # local is supported by macOS sh and dash.
-# SPDX-License-Identifier: GPL-2.0-or-later
+# SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
+# Copyright (c) 2026 yzddMr6 and contributors (the list, its record, the accounts' override files and the rule for a running job)
+# Origin: yzddmr6/onepluspad-2pro-macos image/project-links.sh at 8ba1bacd308cd8c9f370867ffa0f331450a854c4
 #
-# piano-boot-quiet: reversible, receipt-backed remediation for the macOS 27.3
-# post-boot CPU/process/power startup storm on Xiaomi Pad 8 Pro (piano, SM8750).
+# piano-boot-quiet: keeps launchd's overrides at the list of jobs that do harm on this tablet (tooling/userland/services/
+# disabled-jobs) at every boot. An update does not rewrite the Data volume's overrides, which only a new install seeds.
+#   - A listed job is disabled and removed, in the system domain or, with gui/, for every account with a home in /Users.
+#   - The list as last applied is kept (applied.tsv), so a job a later list or a new driver releases is enabled and loaded again.
+#   - A system from before that record gets back, once, what our earlier seeds and policies had off (restored-jobs).
+#   - Everything else in launchd's overrides is the user's and is never written.
+# Each override found before the first change is in receipt.tsv, which --rollback puts back.
+# fairplayd and lskdd: the collection keeps FairPlayIOKit, which both open, and SoftwareAES answers its key selectors. Their
+# lines in disabled-jobs name its IOKit class, so they are held only while the kernel publishes no FairPlayIOKit service.
 #
-# Follows the tooling/userland/piano-passd-policy.sh pattern:
-#   - Uses only documented launchctl disable/enable/bootout/bootstrap and pmset.
-#   - Never edits Apple binaries, system plists, or launchd databases directly.
-#   - Records every prior override (true|false|default) once in a receipt before
-#     changing anything, so repeated --apply is idempotent and --rollback restores
-#     the exact prior effective state (with user/<uid> fallback when gui/<uid> is
-#     absent).
-#   - Explicitly skips force-enabled system jobs from persistent disable (trying
-#     best-effort runtime bootout for com.apple.mobileactivationd only, which is
-#     already disabled in disabled.plist yet loaded due to launchd force-enabled).
-#   - Preserves Weather, desktop widgets, and core OS and hardware services.
-#   - Gives back what a list no longer names: the receipt entry is retired to its recorded original
-#     (a job that was off before this policy stays off), the eight R1 calendar jobs (2026-12-09)
-#     are each enabled again once, and so are the R2 services, with a load.
-#
-# Usage:
-#   piano-boot-quiet.sh [--profile recommended|minimal] [--include-home] [--uid 501]
-#                       --dry-run | --apply | --status | --rollback
-#   --boot applies once at launch, then waits for Aqua if the GUI policy is pending.
+# Usage: piano-boot-quiet.sh --boot | --apply | --dry-run | --status | --rollback
+#   --boot is --apply, but leaves everything alone while an installer is taking the policy off.
 #
 # Test seam (host unit tests only):
-#   PIANO_USERLAND_ROOT=<dir>  prefix for state dir and /System/Library/Launch*
+#   PIANO_USERLAND_ROOT=<dir>  prefix for the state, the lists, the override files, /Users and /System/Library/Launch*
 #   PIANO_BOOT_QUIET_NO_ROOT=1 skip root check in host tests
 set -u
 umask 077
 
 R=${PIANO_USERLAND_ROOT:-}
+JOBS=$R/usr/local/libexec/piano-disabled-jobs
+RESTORED=$R/usr/local/libexec/piano-restored-jobs
+DB=$R/private/var/db/com.apple.xpc.launchd
 STATE=$R/private/var/db/piano-userland/boot-quiet
+APPLIED=$STATE/applied.tsv
 RECEIPT=$STATE/receipt.tsv
-R1_RECEIPT=$STATE/r1-restore.tsv
-R2_RECEIPT=$STATE/r2-restore.tsv
 POWERNAP_ORIG=$STATE/powernap.orig
 LOCK=$STATE/policy.lock
-POLICY_VER=bootquiet1
-SESSION=com.unixnu.piano.slim.session
-SYNC=com.unixnu.piano.boot-quiet.sync
-
-MODE=''
-PROFILE=recommended
-INCLUDE_HOME=0
-TARGET_UID=501
-GUI_PENDING=0
-NOTIFY_PID=''
-NOTIFY_DIR=''
-
-# ---------------------------------------------------------------------------
-# Managed job lists (verified non-force-enabled on macOS 27.x; the 2026-12-01
-# addition mediaanalysisd is checked with --dry-run/--status on the
-# tablet: a force-enabled label shows as DRIFT loaded and moves to the bootout list)
-#
-# Audit note (2026-12-02, Gates 5/6 of the Apple-ecosystem REA): none of the safe
-# desktop-UX jobs is ever listed in the buckets below — before and after that audit
-# they stay enabled — and the daily desktop-UX unit (piano-desktop-ux) enables and
-# loads them: com.apple.GameController.gamecontrollerd (system) and the gui/501 agents
-# com.apple.GamePolicyAgent, com.apple.WindowManager.agent (its plist file is
-# com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (owner
-# policy keeps chronod and weatherd on in any case).
-# Off by other parts of piano, not here: passd (piano-passd-policy), watchdogd,
-# xprotectd and fskitd (the seed).
-# The Spotlight indexers (com.apple.metadata.mds, .index, .scan) are likewise never
-# disabled here; piano-spotlight-index clears the VM-era seed's disable of them.
-# ---------------------------------------------------------------------------
-
-# Bucket 1 (system domain): jobs with a demonstrated respawn loop because a kernel side is missing. Missing hardware alone is
-# no reason: nfcd and accessoryupdaterd had no loop, a stock Mac without the hardware runs both, and they left on 2026-12-27
-# (R2_SYS). keep_reason() below says why each label of the lists is still on one.
-# com.apple.fairplayd and com.apple.lskdd left on 2026-12-27 too: the collection keeps FairPlayIOKit, which both open, and
-# SoftwareAES answers its key selectors. Off, the App Store cannot fetch what an app needs to open.
-SYS_BROKEN='
-com.apple.prngseedd
-'
-
-# Tier 2A (system domain): telemetry. The owner decides; nothing here depends on a driver.
-# 2026-12-09 (the boot-quiet phase 2 REA, restore batch R1): the four one-shot calendar jobs
-# usbctelemetryd, csrutil.report, logkextloadsd and systemstats.daily left this list (R1_SYS).
-SYS_TELEMETRY='
-com.apple.SubmitDiagInfo
-com.apple.powerdatad
-'
-
-# Best-effort runtime bootout only: force-enabled in launchd (disabled.plist is
-# ignored at boot, causing 10 s EPERM loop against kernel k27-deny-exec).
-SYS_FORCE_ENABLED_BOOTOUT='
-com.apple.mobileactivationd
-'
-
-# Bucket 1 (gui/<uid> domain), both profiles.
-# com.apple.mediaanalysisd (2026-12-01): Live Text, Visual Look Up and the Photos analysis. The crash that put it here was our
-# Metal driver's (newBufferWithIOSurface: answered nil) and is fixed since that evening. It stays until a tablet gives the
-# right answers to the six Vision requests of W-223: the service stores what they answer in the Photos library.
-GUI_BROKEN='
-com.apple.mediaanalysisd
-'
-
-# Tier 2A (gui/<uid> domain): ad privacy and search feedback. The owner decides.
-# 2026-12-09 (R1): the three one-shot calendar jobs pluginkit.pkreporter, appleseed.seedusaged
-# and loginwindow.LWWeeklyMessageTracer left this list (R1_GUI).
-GUI_TELEMETRY='
-com.apple.ap.adprivacyd
-com.apple.parsec-fbf
-'
-
-# Tier 2B is gone (2026-12-27): the 21 Siri, Apple Intelligence, Spotlight knowledge, App Store, Tips, News, Game Center and
-# people agents were off from 2026-11-28 as "bloat", without a crash report or a driver reason. launchd starts them on demand,
-# in both profiles. retire_stale() gives an installed system the state the receipt recorded for each.
-
-# LABEL: why the policy still holds it (--dry-run prints it).
-keep_reason() {
-  case "$1" in
-    com.apple.prngseedd) echo 'no Secure Enclave driver: exits and is started again every 10 s' ;;
-    com.apple.mobileactivationd) echo 'our kernel refuses its exec: started again every 10 s' ;;
-    com.apple.mediaanalysisd) echo 'waits for right Vision answers on a tablet (W-223)' ;;
-    com.apple.SubmitDiagInfo|com.apple.powerdatad) echo "telemetry: the owner's decision" ;;
-    com.apple.ap.adprivacyd|com.apple.parsec-fbf) echo "ads and search feedback: the owner's decision" ;;
-    com.apple.homed) echo 'asked for with --include-home' ;;
-    *) echo 'no reason recorded' ;;
-  esac
-}
-
-# ---------------------------------------------------------------------------
-# Restore batch R1 (2026-12-09, the boot-quiet phase 2 REA): the eight one-shot calendar jobs
-# that left the lists above. launchctl disable persists in launchd's override database, so
-# taking a label out of a list does not by itself give the job back.
-# Each of the eight is enabled again once, by reenable_r1() below, in the domain it was disabled
-# in: disabled -> launchctl enable; not disabled -> nothing; no bootstrap (launchd loads and
-# schedules a calendar job itself, at its next boot or login). r1-restore.tsv is the receipt that
-# makes it once: one line per label (DOMAIN LABEL state), written when the label is settled, so
-# the step never looks at that label again and the owner's own later choice stands. A label the
-# unit's receipt names leaves that receipt with the step.
-# Origin: receipt.tsv records only the override found at the unit's first apply (true|false|default),
-# not who set it, and the pre-unit "disabled" of these eight is our own seed's (disabled.plist of
-# the seed era) or an earlier piano unit's: the owner never had a UI for these launchd jobs. So on
-# the first R1 run every R1 label is ours and a disabled override is enabled whatever the receipt's
-# original says; only a change the owner makes after its r1-restore.tsv line exists is theirs.
-# A "kept" line written by the earlier helper (which read the receipt's true as the owner's choice)
-# is reopened once, the same way.
-# ---------------------------------------------------------------------------
-R1_SYS='
-com.apple.usbctelemetryd
-com.apple.csrutil.report
-com.apple.logkextloadsd
-com.apple.systemstats.daily
-'
-
-R1_GUI='
-com.apple.pluginkit.pkreporter
-com.apple.appleseed.seedusaged
-com.apple.loginwindow.LWWeeklyMessageTracer
-com.apple.speech.speechdatainstallerd
-'
-
-# Restore batch R2 (2026-12-18): com.apple.duetexpertd left GUI_BLOAT because it hosts
-# com.apple.proactive.appDirectory for Siri AI's Apps (Launchpad) grid. Like R1, an existing
-# disabled override (whether recorded by an earlier boot-quiet run or inherited from the VM-era
-# seed's disabled.plist) is ours and is enabled once in r2-restore.tsv; unlike the R1 calendar
-# jobs, if its domain is already live and the job is not loaded, it is also bootstrapped at once
-# so com.apple.proactive.appDirectory answers immediately without a logout or reboot.
-# Both domains (2026-12-26): R2_SYS holds system labels, R2_GUI those of UID 501. One label a line, one line per label ever
-# in r2-restore.tsv: a label is given back once, and a choice the owner makes afterwards stands. A label is taken back
-# into the policy by moving its line to a list above (then the regress row and the test name it too).
-# nfcd and accessoryupdaterd (2026-12-27): the old seed had system jobs off before this policy first ran (the R1 note above),
-# so a recorded `true` is not a person's choice for these either. fairplayd and lskdd: this policy's own, see SYS_BROKEN.
-# The SMB RPC services (2026-12-27): the VM-era seed had them off too (docs/boot-time.md section 4). They need no hardware, and
-# the collection keeps smbfs now. com.apple.msrpc.echosvc is not here: Apple's own job file has it disabled on every Mac.
-R2_SYS='
-com.apple.nfcd
-com.apple.accessoryupdaterd
-com.apple.fairplayd
-com.apple.lskdd
-com.apple.msrpc.lsarpc
-com.apple.msrpc.mdssvc
-com.apple.msrpc.netlogon
-com.apple.msrpc.srvsvc
-com.apple.msrpc.wkssvc
-'
-R2_GUI='
-com.apple.duetexpertd
-'
-# The clients of an R2 service. One that looked the service up while it was disabled holds an invalidated
-# NSXPCConnection and never retries: measured on a tablet 2026-12-19, Siri AI (com.apple.campo, started 11:00
-# with duetexpertd disabled) answered every Apps-grid request with NSCocoaErrorDomain 4099 and no new lookup for
-# 41 minutes after duetexpertd was enabled and running; one kickstart of com.apple.campo filled the grid at once.
-# So when R2 brings a service into a GUI session that is already up, its loaded clients are restarted once.
-R2_GUI_CLIENTS='
-com.apple.campo
+OLD_UID=501   # the one account of the earlier seeds and policies
+TAB=$(printf '\t')
+NL='
 '
 
 say() {
@@ -199,65 +44,105 @@ say() {
 }
 
 usage() {
-  cat >&2 <<'EOF'
-Usage: piano-boot-quiet.sh [--profile recommended|minimal] [--include-home] [--uid N] --dry-run|--apply|--status|--rollback
-EOF
+  echo 'Usage: piano-boot-quiet.sh --boot|--apply|--dry-run|--status|--rollback' >&2
   exit 2
 }
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --dry-run|--apply|--status|--rollback|--boot)
-      [ -z "$MODE" ] || usage
-      MODE=$1
-      ;;
-    --profile)
-      shift; [ $# -gt 0 ] || usage
-      case "$1" in recommended|minimal) PROFILE=$1 ;; *) usage ;; esac
-      ;;
-    --include-home) INCLUDE_HOME=1 ;;
-    --uid)
-      shift; [ $# -gt 0 ] || usage
-      case "$1" in ''|*[!0-9]*) usage ;; *) TARGET_UID=$1 ;; esac
-      ;;
-    -h|--help) usage ;;
-    *) usage ;;
-  esac
-  shift
-done
-[ -n "$MODE" ] || usage
+[ $# = 1 ] || usage
+MODE=$1
 
-GUI_DOMAIN="gui/$TARGET_UID"
-
-# Emit "DOMAIN LABEL" lines for the selected profile.
-target_list() {
-  for l in $SYS_BROKEN $SYS_TELEMETRY; do
-    [ -n "$l" ] && printf 'system %s\n' "$l"
-  done
-  for l in $GUI_BROKEN $GUI_TELEMETRY; do
-    [ -n "$l" ] && printf '%s %s\n' "$GUI_DOMAIN" "$l"
-  done
-  if [ "$INCLUDE_HOME" = 1 ]; then
-    printf '%s %s\n' "$GUI_DOMAIN" "com.apple.homed"
+require_root() {
+  [ "${PIANO_BOOT_QUIET_NO_ROOT:-0}" = 1 ] && return 0
+  if [ "$(id -u)" != 0 ]; then
+    say "FAIL $MODE requires root (run with sudo)"
+    exit 1
   fi
 }
 
-# Every label any profile or option may apply ("DOMAIN LABEL"), whatever this run selected.
-all_labels() {
-  for l in $SYS_BROKEN $SYS_TELEMETRY; do
-    [ -n "$l" ] && printf 'system %s\n' "$l"
-  done
-  for l in $GUI_BROKEN $GUI_TELEMETRY com.apple.homed; do
-    [ -n "$l" ] && printf '%s %s\n' "$GUI_DOMAIN" "$l"
+acquire_lock() {
+  [ ! -L "$STATE" ] || { say "FAIL state directory is a symlink: $STATE"; exit 1; }
+  mkdir -p "$STATE" && chmod 700 "$STATE" || { say "FAIL cannot create $STATE"; exit 1; }
+  [ ! -L "$LOCK" ] || exit 1
+  exec 9>> "$LOCK"
+  /usr/bin/lockf -s -t 5 9 || { say "FAIL state is locked ($LOCK)"; exit 1; }
+}
+
+write_status() {
+  printf '%s\n' "$*" > "$STATE/status.new" && mv -f "$STATE/status.new" "$STATE/status"
+}
+
+# FILE CONTENT: replace a record, if it differs.
+record() {
+  [ -f "$1" ] && [ "$(cat "$1")" = "$2" ] && return 0
+  printf '%s' "${2:+$2$NL}" > "$1.new" && mv -f "$1.new" "$1"
+}
+
+# ---------------------------------------------------------------------------
+# The lists. A target is "DOMAIN<tab>LABEL", with the domain system or gui/<uid>; a set of targets is one a line.
+# ---------------------------------------------------------------------------
+# FILE...: "JOB CLASS" for each line, without the comments.
+list_jobs() { sed -e 's/#.*//' "$@" | awk 'NF { print $1, $2 }'; }
+
+# The accounts: every home in /Users that is not the system's.
+uids() {
+  local home uid
+  for home in "$R"/Users/*; do
+    uid=$(stat -f %u "$home" 2>/dev/null) && [ "$uid" -ge 501 ] && echo "$uid"
+  done | sort -u
+}
+
+# JOB UIDS
+targets() {
+  local uid
+  case $1 in
+    gui/*) for uid in $2; do printf 'gui/%s\t%s\n' "$uid" "${1#gui/}"; done ;;
+    *) printf 'system\t%s\n' "$1" ;;
+  esac
+}
+
+# What the list holds on this system now: a job with an IOKit class only while the kernel has no service of that class.
+held_targets() {
+  local job class accounts
+  accounts=$(uids)
+  list_jobs "$JOBS" | while read -r job class; do
+    [ -z "$class" ] || [ -z "$(ioreg -rc "$class" -d 1 </dev/null)" ] || continue
+    targets "$job" "$accounts"
   done
 }
 
-# DOM LABEL: true when a list still names LABEL for DOM's kind (system or a user's GUI).
-is_listed() {
-  local sys=0
-  [ "$1" = system ] && sys=1
-  all_labels | awk -v s="$sys" -v l="$2" '(($1 == "system") == (s == 1)) && $2 == l { f=1 } END { exit !f }'
+# What we had off before this run: the record, or on a system without one what our earlier seeds and policies turned off. There
+# every listed and restored label is ours whatever the receipt says of it: it recorded the override our seed had already set. Not
+# ours any more is a label the earlier helpers gave back (a settled line of r1- or r2-restore.tsv). Of the other labels the
+# receipt names, one it found disabled was so before the policy, and stays.
+previous_targets() {
+  local job _
+  if [ -f "$APPLIED" ]; then cat "$APPLIED"; return; fi
+  {
+    list_jobs "$JOBS" "$RESTORED" | while read -r job _; do targets "$job" "$OLD_UID"; done
+    [ ! -f "$RECEIPT" ] || awk -F '\t' '$3 != "true" { print $1 "\t" $2 }' "$RECEIPT"
+  } | awk -F '\t' -v r1="$STATE/r1-restore.tsv" -v r2="$STATE/r2-restore.tsv" '
+    function settled(f,  line, a) {
+      while ((getline line < f) > 0) { split(line, a, "\t"); if (a[3] != "" && a[3] != "kept") seen[a[1] "\t" a[2]] = 1 }
+    }
+    BEGIN { settled(r1); settled(r2) }
+    !seen[$0]++'
 }
+
+# TARGETS DOMAIN LABEL
+has() { case "$NL$1$NL" in *"$NL$2$TAB$3$NL"*) return 0 ;; esac; return 1; }
+
+# The targets of PREVIOUS that HELD has no more.
+released_targets() {
+  printf '%s\n' "$2" | while IFS=$TAB read -r dom label; do
+    [ -z "$dom" ] || has "$1" "$dom" "$label" || printf '%s\t%s\n' "$dom" "$label"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# launchd
+# ---------------------------------------------------------------------------
+domain_present() { launchctl print "$1" >/dev/null 2>&1; }
+job_loaded() { launchctl print "$1/$2" >/dev/null 2>&1; }
 
 plist_path() {
   if [ "$1" = system ]; then
@@ -267,22 +152,179 @@ plist_path() {
   fi
 }
 
-domain_present() { launchctl print "$1" >/dev/null 2>&1; }
-job_loaded() { launchctl print "$1/$2" >/dev/null 2>&1; }
+# DOMAIN: where launchctl reaches its overrides now. gui/<uid> and user/<uid> share one table. Fails without a session.
+live_domain() {
+  case $1 in
+    gui/*)
+      if domain_present "$1"; then echo "$1"
+      elif domain_present "user/${1#gui/}"; then echo "user/${1#gui/}"
+      else return 1
+      fi ;;
+    *) echo "$1" ;;
+  esac
+}
 
-# Return normalized override state: true | false | default. Non-zero on launchctl error.
+# DOMAIN: its overrides, "LABEL true|false" a line (true: disabled), from launchd or, without a session, from the account's file.
+# Fails when launchd does not answer.
+overrides() {
+  local live values
+  if live=$(live_domain "$1"); then
+    values=$(launchctl print-disabled "$live" 2>/dev/null) || return 1
+  else
+    values=$(/usr/libexec/PlistBuddy -c Print "$DB/disabled.${1#gui/}.plist" 2>/dev/null) || return 0
+  fi
+  printf '%s\n' "$values" | awk '
+    $2 == "=>" || $2 == "=" { gsub(/"/, "", $1); print $1, ($3 == "true" || $3 == "disabled") ? "true" : "false" }'
+}
+
+# TARGETS: read the overrides of their domains into TABLE, "DOMAIN<tab>LABEL true|false" a line; "DOMAIN<tab>!" for one that does
+# not answer.
+read_tables() {
+  TABLE=$NL$(printf '%s\n' "$1" | awk -F '\t' 'NF && !seen[$1]++ { print $1 }' | while read -r dom; do
+    values=$(overrides "$dom") || { printf '%s\t!\n' "$dom"; continue; }
+    printf '%s\n' "$values" | awk -v d="$dom" 'NF { print d "\t" $0 }'
+  done)$NL
+}
+
+# DOMAIN LABEL: the override TABLE has: true (disabled) | false | default. Fails when launchd did not answer.
 read_override() {
-  local dom="$1" label="$2" values
-  values=$(launchctl print-disabled "$dom" 2>/dev/null) || return 1
-  printf '%s\n' "$values" | awk -v k="\"$label\"" '
-    $1 == k && $2 == "=>" {
-      v=$3
-      if (v == "true" || v == "disabled") { print "true"; found=1; exit 0 }
-      if (v == "false" || v == "enabled") { print "false"; found=1; exit 0 }
-      print "unknown"; found=1; exit 0
-    }
-    END { if (!found) print "default" }
-  '
+  case $TABLE in
+    *"$NL$1$TAB!$NL"*) return 1 ;;
+    *"$NL$1$TAB$2 true$NL"*) echo true ;;
+    *"$NL$1$TAB$2 false$NL"*) echo false ;;
+    *) echo default ;;
+  esac
+}
+
+# DOMAIN LABEL true|false. An account's session reads its overrides from disabled.<uid>.plist when launchd creates the session,
+# and launchctl can only change those of a session that exists. So the file is written first, and launchd told as well when the
+# session is already up.
+set_override() {
+  local dom="$1" label="$2" value="$3" verb=enable live file
+  [ "$value" = false ] || verb=disable
+  case $dom in
+    gui/*)
+      file=$DB/disabled.${dom#gui/}.plist
+      (umask 022   # launchd's own files are 0644, and either command makes a missing one
+      /usr/libexec/PlistBuddy -c "Set :$label $value" "$file" || /usr/libexec/PlistBuddy -c "Add :$label bool $value" "$file") \
+        >/dev/null 2>&1
+      [ "$(/usr/libexec/PlistBuddy -c "Print :$label" "$file" 2>/dev/null)" = "$value" ] ||
+        { say "FAIL $dom/$label: cannot write $file"; return 1; } ;;
+  esac
+  live=$(live_domain "$dom") || return 0
+  if ! launchctl "$verb" "$live/$label" >/dev/null 2>&1 || ! overrides "$dom" | grep -qxF "$label $value"; then
+    say "FAIL $live/$label: launchctl $verb did not take"
+    return 1
+  fi
+}
+
+# DOMAIN LABEL: load an enabled job into a domain that is up. What lasts is the override: launchd loads the job itself at the next
+# boot or login, so a load that fails now is only reported.
+load_job() {
+  local plist
+  plist=$(plist_path "$1" "$2")
+  [ -f "$plist" ] && domain_present "$1" && ! job_loaded "$1" "$2" || return 0
+  launchctl bootstrap "$1" "$plist" >/dev/null 2>&1 || job_loaded "$1" "$2" ||
+    say "WARN $1/$2: enabled, but not loaded now; launchd loads it at the next boot or login"
+}
+
+# ---------------------------------------------------------------------------
+# --boot, --apply
+# ---------------------------------------------------------------------------
+# DOMAIN LABEL: a job we no longer hold. One somebody enabled meanwhile is as it should be.
+give_back() {
+  local cur
+  cur=$(read_override "$1" "$2") || { say "FAIL $1/$2: cannot read its override"; return 1; }
+  [ "$cur" = true ] || return 0
+  set_override "$1" "$2" false || return 1
+  load_job "$1" "$2"
+  GIVEN=$((GIVEN + 1))
+  say "enabled $1/$2"
+  # Siri AI looked the Apps grid's service up while it was disabled: it holds a dead connection and never asks again (measured on
+  # a tablet 2026-12-19: no new lookup in 41 minutes; one restart filled the grid).
+  if [ "$2" = com.apple.duetexpertd ] && job_loaded "$1" com.apple.campo; then
+    launchctl kickstart -k "$1/com.apple.campo" >/dev/null 2>&1 || say "WARN $1/com.apple.campo: restart failed"
+  fi
+  return 0
+}
+
+# DOMAIN LABEL: disabled, and gone from launchd.
+hold() {
+  local cur state
+  cur=$(read_override "$1" "$2") || { say "FAIL $1/$2: cannot read its override"; return 1; }
+  case "$NL$RECEIPTS" in
+    *"$NL$1$TAB$2$TAB"*) ;;
+    *)
+      RECEIPTS=$RECEIPTS$1$TAB$2$TAB$cur$NL
+      record "$RECEIPT" "${RECEIPTS%"$NL"}" || { say "FAIL $1/$2: cannot write the receipt"; return 1; } ;;
+  esac
+  if [ "$cur" != true ]; then
+    set_override "$1" "$2" true || return 1
+    say "disabled $1/$2"
+  fi
+  state=$(launchctl print "$1/$2" 2>/dev/null) || return 0
+  # Stopping a running watchdogd panics the kernel: it goes at the next boot. The others go now, running or not: launchd loads
+  # mobileactivationd at every boot whatever its override says.
+  case $2:$state in com.apple.watchdogd:*'state = running'*) say "$1/$2 runs until the next boot"; return 0 ;; esac
+  launchctl bootout "$1/$2" >/dev/null 2>&1 || ! job_loaded "$1" "$2" || { say "FAIL $1/$2: bootout failed"; return 1; }
+}
+
+do_apply() {
+  local held previous released applied dom label orig count=0 errs=0 kept=''
+  require_root
+  acquire_lock
+  if [ "$MODE" = --boot ] && [ -f "$STATE/retiring" ]; then
+    say 'automatic apply paused for installer rollback'
+    return 0
+  fi
+  [ -r "$JOBS" ] && [ -r "$RESTORED" ] || { say "FAIL cannot read $JOBS and $RESTORED"; write_status 'FAIL no list'; return 1; }
+  held=$(held_targets)
+  previous=$(previous_targets)
+  released=$(released_targets "$held" "$previous")
+  read_tables "$held$NL$released"
+  applied=$held
+  RECEIPTS=''
+  [ ! -f "$RECEIPT" ] || RECEIPTS=$(cat "$RECEIPT")$NL
+  GIVEN=0
+
+  while IFS=$TAB read -r dom label; do
+    [ -n "$dom" ] || continue
+    give_back "$dom" "$label" && continue
+    errs=$((errs + 1))
+    applied=$applied${applied:+$NL}$dom$TAB$label   # still ours: the next boot tries again
+  done <<EOF
+$released
+EOF
+  while IFS=$TAB read -r dom label; do
+    [ -n "$dom" ] || continue
+    count=$((count + 1))
+    hold "$dom" "$label" || errs=$((errs + 1))
+  done <<EOF
+$held
+EOF
+  # The receipt keeps what --rollback has to put back: the jobs that are still ours.
+  while IFS=$TAB read -r dom label orig; do
+    [ -n "$dom" ] || continue
+    if has "$applied" "$dom" "$label"; then
+      kept=$kept${kept:+$NL}$dom$TAB$label$TAB$orig
+    elif [ "$orig" = true ] && ! has "$previous" "$dom" "$label"; then
+      say "left $dom/$label as it is: it was off before this policy (launchctl enable $dom/$label turns it on)"
+    fi
+  done <<EOF
+$RECEIPTS
+EOF
+  if ! record "$RECEIPT" "$kept" || ! record "$APPLIED" "$applied"; then
+    say "FAIL cannot write the records in $STATE"
+    errs=$((errs + 1))
+  fi
+  retire_powernap || errs=$((errs + 1))
+  if [ "$errs" -gt 0 ]; then
+    write_status "FAIL held=$count enabled=$GIVEN errors=$errs"
+    say "FAIL held=$count enabled=$GIVEN errors=$errs"
+    return 1
+  fi
+  write_status "PASS held=$count enabled=$GIVEN" || return 1
+  say "PASS held=$count enabled=$GIVEN"
 }
 
 read_ac_powernap() {
@@ -294,233 +336,6 @@ read_ac_powernap() {
     in_ac && $1 == "powernap" { print $2; found=1; exit 0 }
     END { if (!found) print "unknown" }
   '
-}
-
-require_root() {
-  [ "${PIANO_BOOT_QUIET_NO_ROOT:-0}" = 1 ] && return 0
-  if [ "$(id -u)" != 0 ]; then
-    say "FAIL $MODE requires root (run with sudo)"
-    exit 1
-  fi
-}
-
-ensure_state_dir() {
-  [ ! -L "$STATE" ] || { say "FAIL state directory is a symlink: $STATE"; exit 1; }
-  mkdir -p "$STATE" && chmod 700 "$STATE" || { say "FAIL cannot create $STATE"; exit 1; }
-}
-
-acquire_lock() {
-  ensure_state_dir
-  [ ! -L "$LOCK" ] || exit 1
-  exec 9>> "$LOCK"
-  /usr/bin/lockf -s -t 5 9 || { say "FAIL state is locked ($LOCK)"; exit 1; }
-}
-
-cleanup() {
-  if [ -n "$NOTIFY_PID" ]; then
-    kill "$NOTIFY_PID" 2>/dev/null || true
-    wait "$NOTIFY_PID" 2>/dev/null || true
-  fi
-  if [ -n "$NOTIFY_DIR" ]; then
-    rm -f "$NOTIFY_DIR/events"
-    rmdir "$NOTIFY_DIR"
-  fi
-}
-
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
-
-receipt_has() {
-  [ -f "$RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$RECEIPT"
-}
-
-receipt_add() {
-  # Append domain<TAB>label<TAB>original once (atomic rewrite).
-  receipt_has "$1" "$2" && return 0
-  {
-    [ -f "$RECEIPT" ] && cat "$RECEIPT"
-    printf '%s\t%s\t%s\n' "$1" "$2" "$3"
-  } > "$RECEIPT.new" && mv -f "$RECEIPT.new" "$RECEIPT"
-}
-
-# DOM LABEL: the original the receipt recorded (true|false|default), or nothing.
-receipt_orig() {
-  [ -f "$RECEIPT" ] || return 0
-  awk -v d="$1" -v l="$2" '$1 == d && $2 == l { print $3; exit }' "$RECEIPT"
-}
-
-# DOM LABEL: take that entry out of the receipt (atomic rewrite; nothing to do without an entry).
-receipt_drop() {
-  [ -f "$RECEIPT" ] || return 0
-  awk -v d="$1" -v l="$2" '!($1 == d && $2 == l)' "$RECEIPT" > "$RECEIPT.drop" && mv -f "$RECEIPT.drop" "$RECEIPT"
-}
-
-write_status() {
-  printf '%s\n' "$*" > "$STATE/status.new" && mv -f "$STATE/status.new" "$STATE/status"
-}
-
-# ---------------------------------------------------------------------------
-# --dry-run
-# ---------------------------------------------------------------------------
-do_dry_run() {
-  local dom label gui_up=0 cur ld pn
-  domain_present "$GUI_DOMAIN" && gui_up=1
-  say "DRY-RUN profile=$PROFILE uid=$TARGET_UID home=$INCLUDE_HOME gui_present=$gui_up"
-  target_list | while read -r dom label; do
-    if [ "$dom" != system ] && [ "$gui_up" = 0 ]; then
-      printf '  PLAN  %-10s %-48s prior=PENDING (gui absent; %s)\n' "$dom" "$label" "$(keep_reason "$label")"
-      continue
-    fi
-    cur=$(read_override "$dom" "$label" 2>/dev/null || echo "err")
-    if job_loaded "$dom" "$label"; then ld=loaded; else ld=unloaded; fi
-    printf '  PLAN  %-10s %-48s prior=%-7s state=%-8s -> disable%s (%s)\n' \
-      "$dom" "$label" "$cur" "$ld" "$([ "$ld" = loaded ] && echo '+bootout' || echo '')" "$(keep_reason "$label")"
-  done
-  for label in $SYS_FORCE_ENABLED_BOOTOUT; do
-    [ -n "$label" ] || continue
-    if job_loaded system "$label"; then ld=loaded; else ld=unloaded; fi
-    printf '  BEST  %-10s %-48s force-enabled state=%-8s -> runtime bootout only (%s)\n' system "$label" "$ld" "$(keep_reason "$label")"
-  done
-  if [ -f "$RECEIPT" ]; then
-    while IFS='	' read -r dom label orig; do
-      [ -n "$dom" ] || continue
-      is_listed "$dom" "$label" || r2_waits "$dom" "$label" ||
-        printf '  RETIRE %-9s %-48s no list names it -> %s\n' "$dom" "$label" "$(retire_goal "$orig")"
-    done < "$RECEIPT"
-  fi
-  printf '  R1     one-time enable: %s of 8 label(s) still to look at (launchctl enable only; no bootstrap)\n' "$(r1_open)"
-  printf '  R2     one-time enable: %s of %s label(s) still to look at (launchctl enable + bootstrap into a live domain)\n' \
-    "$(r2_open)" "$(r2_labels | awk 'END { print NR }')"
-  pn=$(read_ac_powernap)
-  printf '  PMSET AC powernap=%s\n' "$pn"
-  if [ -f "$POWERNAP_ORIG" ]; then say "RETIRE pending AC Power Nap override"; fi
-  say "DRY-RUN complete (zero changes made)"
-}
-
-# ---------------------------------------------------------------------------
-# --apply
-# ---------------------------------------------------------------------------
-do_apply() {
-  local scope=${1:-all} dom label gui_up=0 cur after errs=0 applied=0 pending=0 fe_note=''
-  require_root
-  acquire_lock
-  if [ "$MODE" = --boot ] && [ -f "$STATE/retiring" ]; then
-    say 'automatic apply paused for installer rollback'
-    GUI_PENDING=0
-    return 0
-  fi
-
-  domain_present "$GUI_DOMAIN" && gui_up=1
-
-  # The one-time enable of the R1/R2 labels comes first: each is looked at once, then never again.
-  reenable_r1 || { say "FAIL cannot write $R1_RECEIPT"; exit 1; }
-  errs=$((errs + R1_ERRS))
-  pending=$((pending + R1_WAIT))
-  [ "$R1_GIVEN" -gt 0 ] && fe_note="$fe_note r1=$R1_GIVEN"
-
-  reenable_r2 || { say "FAIL cannot write $R2_RECEIPT"; exit 1; }
-  errs=$((errs + R2_ERRS))
-  pending=$((pending + R2_WAIT))
-  [ "$R2_GIVEN" -gt 0 ] && fe_note="$fe_note r2=$R2_GIVEN"
-
-  retire_stale || { say "FAIL cannot rewrite the receipt for retired labels"; exit 1; }
-  errs=$((errs + RETIRE_ERRS))
-  pending=$((pending + RETIRE_WAIT))
-  [ "$RETIRED" -gt 0 ] && fe_note="$fe_note retired=$RETIRED"
-
-  # Use a temp file for list iteration so variable mutations stay in this shell.
-  target_list > "$STATE/targets.tmp" || { say "FAIL cannot build target list"; exit 1; }
-
-  while read -r dom label; do
-    [ -n "$dom" ] || continue
-    if [ "$dom" = system ] && [ "$scope" = gui ]; then continue; fi
-    if [ "$dom" != system ] && [ "$gui_up" = 0 ]; then
-      pending=$((pending + 1))
-      continue
-    fi
-    cur=$(read_override "$dom" "$label") || {
-      say "FAIL $dom/$label: cannot read current disabled override"
-      errs=$((errs + 1))
-      continue
-    }
-    case "$cur" in
-      true|false|default) ;;
-      *)
-        say "FAIL $dom/$label: unrecognized override '$cur'"
-        errs=$((errs + 1))
-        continue
-        ;;
-    esac
-    if ! receipt_add "$dom" "$label" "$cur"; then
-      say "FAIL $dom/$label: cannot write receipt"
-      errs=$((errs + 1))
-      continue
-    fi
-    if [ "$cur" != true ]; then
-      if ! launchctl disable "$dom/$label" >/dev/null 2>&1; then
-        say "FAIL $dom/$label: launchctl disable failed"
-        errs=$((errs + 1))
-        continue
-      fi
-      after=$(read_override "$dom" "$label") || after=err
-      if [ "$after" != true ]; then
-        say "FAIL $dom/$label: disable did not persist (got '$after')"
-        errs=$((errs + 1))
-        continue
-      fi
-    fi
-    if job_loaded "$dom" "$label"; then
-      if ! launchctl bootout "$dom/$label" >/dev/null 2>&1; then
-        # Check if it already exited/unloaded concurrently.
-        if job_loaded "$dom" "$label"; then
-          say "FAIL $dom/$label: bootout failed and job remains loaded"
-          errs=$((errs + 1))
-          continue
-        fi
-      fi
-    fi
-    applied=$((applied + 1))
-  done < "$STATE/targets.tmp"
-  rm -f "$STATE/targets.tmp"
-
-  if [ "$scope" = all ]; then
-    quiet_system_extras
-  fi
-
-  # Retry on an existing login pass too. Missing AC alone must never start
-  # the login listener or prevent GUI work.
-  GUI_PENDING=$pending
-  retire_powernap || errs=$((errs + 1))
-  [ ! -f "$POWERNAP_ORIG" ] || pending=$((pending + 1))
-  if [ "$errs" -gt 0 ]; then
-    write_status "FAIL applied=$applied pending=$pending errors=$errs profile=$PROFILE policy=$POLICY_VER"
-    say "FAIL applied=$applied pending=$pending errors=$errs (receipt retained for retry/rollback)"
-    return 1
-  fi
-  if [ "$pending" -gt 0 ]; then
-    write_status "PENDING applied=$applied pending=$pending profile=$PROFILE uid=$TARGET_UID policy=$POLICY_VER" || return 1
-    say "PENDING applied=$applied gui_pending=$GUI_PENDING (waiting for login or apply)$fe_note"
-    return 0
-  fi
-  write_status "PASS applied=$applied pending=0 profile=$PROFILE uid=$TARGET_UID policy=$POLICY_VER" || return 1
-  say "PASS applied=$applied profile=$PROFILE uid=$TARGET_UID$fe_note"
-}
-
-quiet_system_extras() {
-  local label
-  # Best-effort runtime bootout for force-enabled looping jobs.
-  for label in $SYS_FORCE_ENABLED_BOOTOUT; do
-    [ -n "$label" ] || continue
-    if job_loaded system "$label"; then
-      if launchctl bootout "system/$label" >/dev/null 2>&1 && ! job_loaded system "$label"; then
-        fe_note="$fe_note $label=booted_out"
-      else
-        fe_note="$fe_note $label=force_enabled_kept"
-      fi
-    else
-      fe_note="$fe_note $label=already_unloaded"
-    fi
-  done
 }
 
 # Earlier versions forced AC Power Nap off. Restore the saved value only
@@ -551,464 +366,100 @@ retire_powernap() {
   rm -f "$POWERNAP_ORIG"
 }
 
-do_boot() {
-  local key
-  do_apply || return 1
-  exec 9>&-
-  [ "$GUI_PENDING" -gt 0 ] || return 0
-
-  # The existing Aqua agent posts SESSION once per login. SYNC closes the
-  # race between the first GUI check and registering the listener.
-  NOTIFY_DIR=$(mktemp -d "${TMPDIR:-/tmp}/piano-boot-quiet.XXXXXXXX") || return 1
-  mkfifo "$NOTIFY_DIR/events" || return 1
-  notifyutil -w "$SESSION" -w "$SYNC" -p "$SYNC" > "$NOTIFY_DIR/events" &
-  NOTIFY_PID=$!
-  exec 3< "$NOTIFY_DIR/events"
-  rm -f "$NOTIFY_DIR/events" && rmdir "$NOTIFY_DIR" && NOTIFY_DIR=''
-  while read -r key _ <&3; do
-    case "$key" in "$SESSION"|"$SYNC") ;; *) continue ;; esac
-    domain_present "$GUI_DOMAIN" || continue
-    do_apply gui || return 1
-    exec 9>&-
-    [ "$GUI_PENDING" = 0 ] && return 0
+# ---------------------------------------------------------------------------
+# --dry-run, --status
+# ---------------------------------------------------------------------------
+do_dry_run() {
+  local held released dom label state
+  held=$(held_targets)
+  released=$(released_targets "$held" "$(previous_targets)")
+  read_tables "$held$NL$released"
+  printf '%s\n' "$released" | while IFS=$TAB read -r dom label; do
+    [ -z "$dom" ] || [ "$(read_override "$dom" "$label")" != true ] || printf '  ENABLE  %s/%s\n' "$dom" "$label"
   done
-  say "FAIL login notification listener ended with $GUI_DOMAIN pending"
-  return 1
+  printf '%s\n' "$held" | while IFS=$TAB read -r dom label; do
+    [ -n "$dom" ] || continue
+    if job_loaded "$dom" "$label"; then state=loaded; else state='not loaded'; fi
+    printf '  DISABLE %s/%s (now %s, %s)\n' "$dom" "$label" "$(read_override "$dom" "$label" || echo unreadable)" "$state"
+  done
+  [ ! -f "$POWERNAP_ORIG" ] || echo '  RETIRE  the AC Power Nap override'
+  say 'DRY-RUN complete (zero changes made)'
 }
 
-# ---------------------------------------------------------------------------
-# --status
-# ---------------------------------------------------------------------------
 do_status() {
-  local dom label cur ld ok=0 drift=0 pending=0 pn last='' r1_wait r2_wait
-  if [ ! -f "$RECEIPT" ]; then
-    # The records are root's (0700). Read as the console user, an applied policy has no visible receipt:
-    # say that, not NOT_APPLIED (measured on a tablet 2026-12-19).
-    if [ -d "$STATE" ] && [ ! -r "$STATE" ]; then
-      say "UNREADABLE $STATE: the policy's records are root's; run --status with sudo"
-      exit 2
-    fi
-    say "NOT_APPLIED no receipt at $RECEIPT"
-    exit 1
+  local held released dom label cur state last='' ok=0 drift=0 pending=0
+  # The records are root's (0700). Read as the console user, an applied policy has no visible record: say that.
+  if [ -d "$STATE" ] && [ ! -r "$STATE" ]; then
+    say "UNREADABLE $STATE: the policy's records are root's; run --status with sudo"
+    exit 2
   fi
-  while IFS='	' read -r dom label orig; do
+  [ -f "$APPLIED" ] || { say "NOT_APPLIED no record at $APPLIED"; exit 1; }
+  held=$(held_targets)
+  released=$(released_targets "$held" "$(cat "$APPLIED")")
+  read_tables "$held$NL$released"
+  while IFS=$TAB read -r dom label; do
     [ -n "$dom" ] || continue
-    if ! is_listed "$dom" "$label"; then
-      r2_waits "$dom" "$label" && continue   # counted by r2_open below
-      say "RETIRE pending $dom/$label: no list names it; next apply: $(retire_goal "$orig")"
-      pending=$((pending + 1))
-      continue
-    fi
-    if [ "$dom" != system ] && ! domain_present "$dom"; then
-      pending=$((pending + 1))
-      continue
-    fi
-    cur=$(read_override "$dom" "$label" 2>/dev/null || echo err)
-    if job_loaded "$dom" "$label"; then ld=loaded; else ld=unloaded; fi
-    if [ "$cur" = true ] && [ "$ld" = unloaded ]; then
-      ok=$((ok + 1))
-    else
-      say "DRIFT $dom/$label override=$cur state=$ld (expected true/unloaded)"
-      drift=$((drift + 1))
-    fi
-  done < "$RECEIPT"
-  r1_wait=$(r1_open)
-  [ "$r1_wait" -eq 0 ] || say "R1 pending: the one-time enable of $r1_wait label(s) waits for the next apply or login pass"
-  r2_wait=$(r2_open)
-  [ "$r2_wait" -eq 0 ] || say "R2 pending: the one-time enable of $r2_wait label(s) waits for the next apply or login pass"
-  check_r2
-  drift=$((drift + R2_DRIFT))
-  pn=$(read_ac_powernap)
-  if [ -f "$POWERNAP_ORIG" ]; then
-    say "RETIRE pending AC Power Nap override"
-    pending=$((pending + 1))
-  fi
-  if [ "$drift" -gt 0 ]; then
-    say "FAIL ok=$ok drift=$drift pending=$pending ac_powernap=$pn"
-    exit 1
-  fi
-  if [ -f "$STATE/status" ]; then read -r last _ < "$STATE/status" || :; fi
-  if [ "$last" = FAIL ]; then
-    say "FAIL last policy run failed; inspect $STATE/status"
-    exit 1
-  fi
-  if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$r2_wait" -gt 0 ] || [ "$last" = PENDING ]; then
-    say "PENDING ok=$ok ac_powernap=$pn (waiting for login or apply)"
-    exit 0
-  fi
-  say "PASS ok=$ok drift=0 ac_powernap=$pn receipt=$RECEIPT"
-}
-
-# ---------------------------------------------------------------------------
-# Restoring one receipt entry (--rollback, and retire_stale during --apply/--boot)
-# ---------------------------------------------------------------------------
-# DOM LABEL ORIG: put the job's override back to ORIG (true|false|default) and, for an
-# enabled original in a live domain, load it again. 0 restored; 1 failed (said why);
-# 2 neither DOM nor user/<uid> exists yet (silent: the caller decides).
-restore_entry() {
-  local dom="$1" label="$2" orig="$3" eff_dom="$1" after plist
-  if [ "$dom" != system ] && ! domain_present "$dom"; then
-    eff_dom=user/${dom#gui/}
-    domain_present "$eff_dom" || return 2
-  fi
-  case "$orig" in
-    true)
-      if ! launchctl disable "$eff_dom/$label" >/dev/null 2>&1; then
-        say "FAIL $eff_dom/$label: restoring original disabled state failed"
-        return 1
-      fi
-      after=$(read_override "$eff_dom" "$label" 2>/dev/null || echo err)
-      if [ "$after" != true ]; then
-        say "FAIL $eff_dom/$label: original disabled state did not verify (got '$after')"
-        return 1
-      fi
-      ;;
-    false|default)
-      if ! launchctl enable "$eff_dom/$label" >/dev/null 2>&1; then
-        say "FAIL $eff_dom/$label: launchctl enable failed"
-        return 1
-      fi
-      after=$(read_override "$eff_dom" "$label" 2>/dev/null || echo err)
-      if [ "$after" != false ]; then
-        say "FAIL $eff_dom/$label: restored enabled state did not verify (got '$after')"
-        return 1
-      fi
-      # Re-bootstrap into live domain when plist exists and domain is active (system or gui).
-      plist=$(plist_path "$dom" "$label")
-      # Enabled is what lasts: a load that fails now does not hold up the other labels, as in reenable_r2.
-      if [ "$eff_dom" = "$dom" ] && [ -f "$plist" ] && ! job_loaded "$eff_dom" "$label"; then
-        launchctl bootstrap "$eff_dom" "$plist" >/dev/null 2>&1 || job_loaded "$eff_dom" "$label" ||
-          say "WARN $eff_dom/$label: enabled, but not loaded now; launchd loads it at the next boot or login"
-      fi
-      ;;
-    *)
-      say "FAIL $dom/$label: corrupt receipt original='$orig'"
-      return 1
-      ;;
-  esac
-  return 0
-}
-
-# A receipt entry whose label no list names any more (taken out of this script, as
-# com.apple.siriactionsd on 2026-12-01) is given its recorded original back and leaves
-# the receipt, so removing a label from a list undoes it on installed systems too. An
-# entry whose user domain does not exist yet waits for the login pass (RETIRE_WAIT). The
-# R1 labels are the one-time enable's (reenable_r1 below): an entry it has not settled
-# stays in the receipt untouched, and is never bootstrapped by hand.
-# A label recorded as `true` was off before this policy: nothing is given back and nothing is written, so it stays off, or
-# on where somebody enabled it since.
-retire_goal() {
-  if [ "$1" = true ]; then echo "left as it is (off before this policy)"; else echo "back to $1"; fi
-}
-
-RETIRED=0
-RETIRE_WAIT=0
-RETIRE_ERRS=0
-retire_stale() {
-  local dom label orig rc
-  RETIRED=0; RETIRE_WAIT=0; RETIRE_ERRS=0
-  [ -f "$RECEIPT" ] || return 0
-  : > "$RECEIPT.keep" || return 1
-  while IFS='	' read -r dom label orig; do
-    [ -n "$dom" ] || continue
-    if is_listed "$dom" "$label"; then
-      printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
-      continue
-    fi
-    if r1_is_open "$dom" "$label" || r2_waits "$dom" "$label"; then
-      printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
-      continue
-    fi
-    if [ "$orig" = true ]; then
-      say "left $dom/$label as it is: it was off before this policy (launchctl enable $dom/$label turns it on)"
-      continue
-    fi
-    restore_entry "$dom" "$label" "$orig"
-    rc=$?
-    case "$rc" in
-      0)
-        RETIRED=$((RETIRED + 1))
-        say "retired $dom/$label: no list names it any more; restored its recorded state '$orig'"
-        continue
-        ;;
-      2) RETIRE_WAIT=$((RETIRE_WAIT + 1)) ;;
-      *) RETIRE_ERRS=$((RETIRE_ERRS + 1)) ;;
-    esac
-    printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$RECEIPT.keep" || return 1
-  done < "$RECEIPT"
-  mv -f "$RECEIPT.keep" "$RECEIPT"
-}
-
-# r1-restore.tsv names DOM LABEL, whatever its state; "open" (an empty state, or "kept" from the
-# earlier helper, which reenable_r1 reopens) is a label the one-time enable has not settled yet.
-r1_has() {
-  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
-}
-
-r1_is_open() {
-  [ -f "$R1_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l && ($3 == "" || $3 == "kept") { f=1; exit 0 } END { exit !f }' "$R1_RECEIPT"
-}
-
-# The R1 labels the one-time enable still has to settle: the open lines of r1-restore.tsv, or all
-# of them before that receipt exists.
-r1_open() {
-  local n=0 dom label state
-  if [ -f "$R1_RECEIPT" ]; then
-    while IFS='	' read -r dom label state; do
-      [ -n "$dom" ] && { [ -z "$state" ] || [ "$state" = kept ]; } && n=$((n + 1))
-    done < "$R1_RECEIPT"
-  else
-    for label in $R1_SYS $R1_GUI; do n=$((n + 1)); done
-  fi
-  printf '%s\n' "$n"
-}
-
-# R1_GIVEN labels enabled again this run; R1_WAIT labels waiting for the login pass; R1_ERRS failures.
-R1_GIVEN=0
-R1_WAIT=0
-R1_ERRS=0
-reenable_r1() {
-  local dom label list state eff cur after
-  R1_GIVEN=0; R1_WAIT=0; R1_ERRS=0
-  # Every label of the lists gets its line once, open (no state) until it is settled. The unit's
-  # receipt cannot tell the owner's pre-unit disable from ours, so none is kept (see the R1 note
-  # above); a "kept" line of the earlier helper is reopened.
-  : > "$R1_RECEIPT.new" || return 1
-  [ ! -f "$R1_RECEIPT" ] || awk -F '\t' -v OFS='\t' '$3 == "kept" { $3 = "" } { print }' "$R1_RECEIPT" >> "$R1_RECEIPT.new"
-  for dom in system "$GUI_DOMAIN"; do
-    case "$dom" in system) list=$R1_SYS ;; *) list=$R1_GUI ;; esac
-    for label in $list; do
-      r1_has "$dom" "$label" && continue
-      printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.new" || return 1
-    done
-  done
-  mv -f "$R1_RECEIPT.new" "$R1_RECEIPT" || return 1
-  : > "$R1_RECEIPT.keep" || return 1
-  while IFS='	' read -r dom label state; do
-    [ -n "$dom" ] || continue
-    if [ -n "$state" ]; then
-      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R1_RECEIPT.keep"
-      continue
-    fi
-    eff=$dom
-    if [ "$dom" != system ] && ! domain_present "$dom"; then
-      # gui/<uid> and user/<uid> share the per-UID override table; with neither, the login pass.
-      eff=user/${dom#gui/}
-      if ! domain_present "$eff"; then
-        R1_WAIT=$((R1_WAIT + 1))
-        printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
-        continue
-      fi
-    fi
-    cur=$(read_override "$eff" "$label") || cur=err
-    case "$cur" in
-      false|default) ;;
-      true)
-        after=err
-        if launchctl enable "$eff/$label" >/dev/null 2>&1; then
-          after=$(read_override "$eff" "$label" 2>/dev/null) || after=err
-        fi
-        if [ "$after" != false ]; then
-          say "FAIL $eff/$label: the one-time enable did not take (got '$after')"
-          R1_ERRS=$((R1_ERRS + 1))
-          printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
-          continue
-        fi
-        R1_GIVEN=$((R1_GIVEN + 1))
-        say "restored $eff/$label: disabled before; enabled again, launchd schedules it"
-        ;;
-      *)
-        say "FAIL $eff/$label: unrecognized override '$cur' (one-time enable)"
-        R1_ERRS=$((R1_ERRS + 1))
-        printf '%s\t%s\t\n' "$dom" "$label" >> "$R1_RECEIPT.keep"
-        continue
-        ;;
-    esac
-    # Settled: the line records what the override was, and the unit's own receipt entry leaves.
-    receipt_drop "$dom" "$label"
-    printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R1_RECEIPT.keep"
-  done < "$R1_RECEIPT"
-  mv -f "$R1_RECEIPT.keep" "$R1_RECEIPT"
-}
-
-r2_has() {
-  [ -f "$R2_RECEIPT" ] && awk -v d="$1" -v l="$2" '$1 == d && $2 == l { f=1; exit 0 } END { exit !f }' "$R2_RECEIPT"
-}
-
-# "DOMAIN LABEL" for every R2 label.
-r2_labels() {
-  local label
-  for label in $R2_SYS; do printf 'system %s\n' "$label"; done
-  for label in $R2_GUI; do printf '%s %s\n' "$GUI_DOMAIN" "$label"; done
-}
-
-# The R2 labels the one-time enable has not settled: their line in r2-restore.tsv is open, or not written yet.
-r2_waiting() {
-  r2_labels | awk -v f="$R2_RECEIPT" '
-    BEGIN { while ((getline line < f) > 0) { split(line, a, "\t"); if (a[3] != "") settled[a[1] " " a[2]] = 1 } }
-    !($0 in settled)'
-}
-
-r2_waits() { r2_waiting | grep -qxF "$1 $2"; }
-
-r2_open() { r2_waiting | awk 'END { print NR }'; }
-
-R2_GIVEN=0
-R2_WAIT=0
-R2_ERRS=0
-R2_KICK=0
-reenable_r2() {
-  local dom label state eff cur after plist
-  R2_GIVEN=0; R2_WAIT=0; R2_ERRS=0; R2_KICK=0
-  : > "$R2_RECEIPT.new" || return 1
-  [ ! -f "$R2_RECEIPT" ] || cat "$R2_RECEIPT" >> "$R2_RECEIPT.new"
-  r2_labels | while read -r dom label; do
-    r2_has "$dom" "$label" && continue
-    printf '%s\t%s\t\n' "$dom" "$label" || exit 1
-  done >> "$R2_RECEIPT.new" || return 1
-  mv -f "$R2_RECEIPT.new" "$R2_RECEIPT" || return 1
-  : > "$R2_RECEIPT.keep" || return 1
-  while IFS='	' read -r dom label state; do
-    [ -n "$dom" ] || continue
-    if [ -n "$state" ]; then
-      printf '%s\t%s\t%s\n' "$dom" "$label" "$state" >> "$R2_RECEIPT.keep"
-      continue
-    fi
-    eff=$dom
-    if [ "$dom" != system ] && ! domain_present "$dom"; then
-      eff=user/${dom#gui/}
-      if ! domain_present "$eff"; then
-        R2_WAIT=$((R2_WAIT + 1))
-        printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
-        continue
-      fi
-    fi
-    cur=$(read_override "$eff" "$label") || cur=err
-    case "$cur" in
-      false|default) ;;
-      true)
-        after=err
-        if launchctl enable "$eff/$label" >/dev/null 2>&1; then
-          after=$(read_override "$eff" "$label" 2>/dev/null) || after=err
-        fi
-        if [ "$after" != false ]; then
-          say "FAIL $eff/$label: the one-time enable did not take (got '$after')"
-          R2_ERRS=$((R2_ERRS + 1))
-          printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
-          continue
-        fi
-        plist=$(plist_path "$dom" "$label")
-        if [ "$eff" = "$dom" ] && [ -f "$plist" ] && ! job_loaded "$dom" "$label"; then
-          # Enabled is what lasts: launchd loads the job itself at its next boot or login, so a load that fails now
-          # is reported and does not hold up the other labels (a failed system pass would skip the login pass).
-          launchctl bootstrap "$dom" "$plist" >/dev/null 2>&1 || job_loaded "$dom" "$label" ||
-            say "WARN $dom/$label: enabled, but not loaded now; launchd loads it at the next boot or login"
-        fi
-        # The session is up: its clients may hold a dead connection to the service (R2_GUI_CLIENTS).
-        [ "$dom" != system ] && [ "$eff" = "$dom" ] && R2_KICK=1
-        R2_GIVEN=$((R2_GIVEN + 1))
-        say "restored $eff/$label: disabled before; enabled again, as macOS has it"
-        ;;
-      *)
-        say "FAIL $eff/$label: unrecognized override '$cur' (one-time enable)"
-        R2_ERRS=$((R2_ERRS + 1))
-        printf '%s\t%s\t\n' "$dom" "$label" >> "$R2_RECEIPT.keep"
-        continue
-        ;;
-    esac
-    receipt_drop "$dom" "$label"
-    printf '%s\t%s\t%s\n' "$dom" "$label" "$cur" >> "$R2_RECEIPT.keep"
-  done < "$R2_RECEIPT"
-  mv -f "$R2_RECEIPT.keep" "$R2_RECEIPT" || return 1
-  [ "$R2_KICK" = 1 ] && restart_r2_clients
-  return 0
-}
-
-# Restart the loaded clients of the R2 services in the live GUI session (see R2_GUI_CLIENTS). A client that
-# is not loaded starts later and looks the service up fresh; a failed restart is reported, never fatal.
-restart_r2_clients() {
-  local client
-  for client in $R2_GUI_CLIENTS; do
-    job_loaded "$GUI_DOMAIN" "$client" || continue
-    if launchctl kickstart -k "$GUI_DOMAIN/$client" >/dev/null 2>&1; then
-      say "restarted $GUI_DOMAIN/$client: it looks the restored service up again"
-    else
-      say "WARN $GUI_DOMAIN/$client: restart failed; it keeps its old connection until it next starts"
-    fi
-  done
-}
-
-# DRIFT lines for the R2 labels: a service this policy says it restored must not read disabled again (an older
-# copy of this helper that still lists it, or anything else, turned it off). A label whose one-time enable is still
-# open is pending, not drift. The installed regression rows are boot-quiet-r2-* (tooling/regress/checks.tsv).
-R2_DRIFT=0
-check_r2() {
-  local dom label cur
-  R2_DRIFT=0
-  [ -f "$R2_RECEIPT" ] || return 0
-  while read -r dom label; do
-    if [ "$dom" != system ] && ! domain_present "$dom"; then continue; fi
-    r2_waits "$dom" "$label" && continue
-    cur=$(read_override "$dom" "$label" 2>/dev/null || echo err)
-    if [ "$cur" = true ] || [ "$cur" = err ]; then
-      say "DRIFT $dom/$label override=$cur (R2 restored it: expected enabled)"
-      R2_DRIFT=$((R2_DRIFT + 1))
-    fi
+    cur=$(read_override "$dom" "$label") || cur=unreadable
+    if job_loaded "$dom" "$label"; then state=loaded; else state='not loaded'; fi
+    if [ "$cur:$state" = 'true:not loaded' ]; then ok=$((ok + 1)); continue; fi
+    say "DRIFT $dom/$label override=$cur, $state (expected true, not loaded)"
+    drift=$((drift + 1))
   done <<EOF
-$(r2_labels)
+$held
 EOF
+  while IFS=$TAB read -r dom label; do
+    [ -n "$dom" ] && [ "$(read_override "$dom" "$label")" = true ] || continue
+    say "PENDING $dom/$label: the next boot enables it"
+    pending=$((pending + 1))
+  done <<EOF
+$released
+EOF
+  read -r last _ < "$STATE/status" || :
+  if [ "$drift" -gt 0 ] || [ "$last" = FAIL ]; then
+    say "FAIL ok=$ok drift=$drift pending=$pending last=$last (the last run: $STATE/status)"
+    exit 1
+  fi
+  say "PASS ok=$ok drift=0 pending=$pending"
 }
 
 # ---------------------------------------------------------------------------
-# --rollback
+# --rollback: every override back to what the receipt found; the installer runs it when the policy is taken off.
 # ---------------------------------------------------------------------------
 do_rollback() {
-  local dom label orig restored=0 errs=0 rc
+  local dom label orig restored=0 errs=0 kept=''
   require_root
   acquire_lock
-
   if [ ! -f "$RECEIPT" ] && [ ! -f "$POWERNAP_ORIG" ]; then
     say "RESTORED no prior policy receipt found"
     exit 0
   fi
-
   if [ -f "$RECEIPT" ]; then
-    : > "$STATE/pending-rollback.tsv" || return 1
-    while IFS='	' read -r dom label orig; do
+    while IFS=$TAB read -r dom label orig; do
       [ -n "$dom" ] || continue
-      restore_entry "$dom" "$label" "$orig"
-      rc=$?
-      if [ "$rc" != 0 ]; then
-        [ "$rc" = 2 ] && say "FAIL $dom/$label: neither $dom nor user/${dom#gui/} available; keeping receipt"
-        printf '%s\t%s\t%s\n' "$dom" "$label" "$orig" >> "$STATE/pending-rollback.tsv" || return 1
-        errs=$((errs + 1))
-        continue
-      fi
-      restored=$((restored + 1))
+      case $orig in
+        true) set_override "$dom" "$label" true ;;
+        false|default) set_override "$dom" "$label" false && load_job "$dom" "$label" ;;
+        *) say "FAIL $dom/$label: corrupt receipt original='$orig'"; false ;;
+      esac && { restored=$((restored + 1)); continue; }
+      errs=$((errs + 1))
+      kept=$kept${kept:+$NL}$dom$TAB$label$TAB$orig
     done < "$RECEIPT"
-
-    if [ -s "$STATE/pending-rollback.tsv" ]; then
-      mv -f "$STATE/pending-rollback.tsv" "$RECEIPT" || return 1
-    else
-      rm -f "$STATE/pending-rollback.tsv" "$RECEIPT" || return 1
-    fi
+    if [ -n "$kept" ]; then record "$RECEIPT" "$kept"; else rm -f "$RECEIPT"; fi || return 1
   fi
-
   retire_powernap || errs=$((errs + 1))
-
   if [ "$errs" -gt 0 ]; then
     write_status "FAIL rollback restored=$restored errors=$errs"
     say "FAIL rollback restored=$restored errors=$errs (unrestored entries kept in receipt)"
     exit 1
   fi
-  write_status "RESTORED count=$restored policy=$POLICY_VER"
+  write_status "RESTORED count=$restored"
   say "RESTORED count=$restored"
 }
 
 case "$MODE" in
-  --boot)     do_boot ;;
+  --boot|--apply) do_apply ;;
   --dry-run)  do_dry_run ;;
-  --apply)    do_apply ;;
   --status)   do_status ;;
   --rollback) do_rollback ;;
+  *) usage ;;
 esac

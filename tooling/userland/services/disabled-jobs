@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddMr6 and contributors
+# Copyright (c) 2026, Leo Zhang
+# Origin: yzddmr6/onepluspad-2pro-macos image/disabled-jobs at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (see NOTICE.full-services-1227.md)
+#
+# launchd jobs that do harm when they run on this tablet: a crash or respawn loop, a hang of their clients, or wrong data in the
+# user's library. Each line names the harm. A job runs in the system domain, or with gui/ in front in each account's session.
+# Disabled, a job is never loaded and a client's lookup of its services fails at once; a job that is loaded but cannot start keeps
+# its clients waiting on launchd's 10 s retries instead. Missing hardware alone is no reason: Macs without Touch ID, NFC or a
+# modem run those daemons, which find no device and answer so.
+#
+# LABEL [IOKit class]  # harm. With a class, the job is held only while the kernel publishes no service of it: kernel and userland
+# are installed separately, so a kernel that brings the driver gives the job back by itself, and one without it holds it again.
+# A label taken out of this file is enabled again on installed systems at the next boot (piano-boot-quiet.sh keeps the list as
+# last applied). The Data seed (seed.py) and the boot script read this one file.
+
+com.apple.watchdogd  # no IOWatchdog on this board: traps at every start, and the kernel panics when a running one is stopped
+com.apple.mobileactivationd  # crashes validating a factory identity (UIK, UCRT) only Apple hardware carries; lskdd and App Store hang on it
+com.apple.prngseedd  # seputil finds no Secure Enclave and exits; started again every 10 s
+com.apple.security.xprotectd EndpointSecurityDriver  # exits at once without the EndpointSecurity driver; started again every 10 s
+com.apple.endpointsecurity.endpointsecurityd EndpointSecurityDriver  # same driver: exits 35, started again every 30-70 s
+com.apple.fairplayd com_apple_driver_FairPlayIOKit  # exits without the FairPlay driver; started again every 10 s (360 an hour)
+com.apple.lskdd com_apple_driver_FairPlayIOKit  # same driver: exit 92 every 10 s
+gui/com.apple.mediaanalysisd  # stores what our Vision requests answer in the Photos library, and they are not right yet (W-223)
+
+# No harm of the kind above: telemetry, ads and search feedback that this tablet has had off since 2026-11-28. A privacy choice, the
+# owner's: taking a line out turns the job on again.
+com.apple.SubmitDiagInfo  # sends diagnostic reports to Apple
+com.apple.powerdatad  # power telemetry
+gui/com.apple.ap.adprivacyd  # Apple's ads
+gui/com.apple.parsec-fbf  # search feedback

@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026, Leo Zhang
+#
+# Jobs that our earlier Data seeds and quiet policies had off and that do no harm. launchd keeps a disable for good, so an upgraded
+# system still has them off, and nothing on it says who did that. piano-boot-quiet.sh enables them once, on a system that has no
+# record of an applied list yet; after that they are the user's. A seed built on an older one loses the entries (seed.py).
+# This is history: a job that leaves disabled-jobs from now on needs no line here, the record has it.
+
+com.apple.security.cryptexd  # cryptexes: Xcode mounts Simulator runtimes through it. The VM-era seed
+com.apple.AppSSODaemon  # single sign-on extensions. The VM-era seed
+com.apple.filesystems.fskitd  # FSKit file systems. The VM-era seed
+com.apple.msrpc.lsarpc  # Windows RPC of file sharing, five jobs. The VM-era seed; echosvc is off in Apple's own job file
+com.apple.msrpc.mdssvc
+com.apple.msrpc.netlogon
+com.apple.msrpc.srvsvc
+com.apple.msrpc.wkssvc
+com.apple.audiomxd  # media routing: Safari's video with sound, Now Playing. The "quiet" desktop image
+com.apple.nfcd  # the quiet policy until 2026-12-27
+com.apple.accessoryupdaterd
+gui/com.apple.duetexpertd  # serves com.apple.proactive.appDirectory: the Apps grid is empty without it
+com.apple.usbctelemetryd  # calendar jobs, eight. The quiet policy until 2026-12-09
+com.apple.csrutil.report
+com.apple.logkextloadsd
+com.apple.systemstats.daily
+gui/com.apple.pluginkit.pkreporter
+gui/com.apple.appleseed.seedusaged
+gui/com.apple.loginwindow.LWWeeklyMessageTracer
+gui/com.apple.speech.speechdatainstallerd
