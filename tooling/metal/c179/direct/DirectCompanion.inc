@@ -654,10 +654,9 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                 action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve, MTLStoreActionStore);
             auto clear = input.clearColor;
             if (codec->extended()) {
-                const auto range = directExtendedRange(*codec);
-                const double low = gfx_xr_minimum(range == GFX_RANGE_LINEAR), high = gfx_xr_maximum(range != GFX_RANGE_ENCODED);
+                const auto limits = gfx_xr_limits(gfx_extended_range(directExtendedRange(*codec)), true);
                 for (double* value : {&clear.red, &clear.green, &clear.blue})
-                    *value = std::clamp(std::isnan(*value) ? 0 : *value, low, high);
+                    *value = std::clamp(std::isnan(*value) ? 0 : *value, double(limits.low), double(limits.high));
                 clear.alpha = std::clamp(std::isnan(clear.alpha) ? 0 : clear.alpha, 0.0, 1.0);
             }
             if (!codec->alpha)

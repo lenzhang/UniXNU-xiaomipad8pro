@@ -142,9 +142,14 @@ constexpr FormatCaps project_caps(Format key, uint8_t bytes, uint16_t sp, uint16
     }
     if (blocked && sp == 0xffff) // PVRTC: FormatInfo::texture_unit()
         caps.sample = caps.filter = Path::shader;
-    // The render backend would blend and clear XR rows as biased codes: they render through the companion too.
-    if (numeric == Numeric::XR)
-        caps.render = caps.blend = Path::staged;
+    // XR stores and draws both encode from the float companion (DirectCompanion.inc).
+    // Raw reads unbias in the shader. Filter sRGB only after linearizing each tap.
+    if (numeric == Numeric::XR) {
+        caps.sample = Path::shader;
+        if (caps.srgb)
+            caps.filter = Path::staged;
+        caps.store = caps.render = caps.blend = Path::staged;
+    }
     // Blocked formats route through the retained-shadow staging path; native
     // block blits are added where the R2D support is proven.
     caps.blit = blocked ? Path::staged : (buffer_only ? Path::none : Path::native);

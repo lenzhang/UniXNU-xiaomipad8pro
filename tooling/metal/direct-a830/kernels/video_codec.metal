@@ -81,7 +81,9 @@ static float2 chroma_of(texture2d<float, access::read> luma, texture2d<float, ac
 static float4 extended_decoded(constant piano_video_codec& codec, float4 texel, float alpha)
 {
     const bool wide = codec.kind == PIANO_VIDEO_XR_WIDE;
-    float4 v = (texel * (wide ? 65535.0f / 64.0f : 1023.0f) - 384.0f) / 510.0f;
+    // read() returns an individual lane. Ignore the six low padding bits as in linearize_xr.
+    const float4 code = wide ? floor(texel * (65535.0f / 64.0f) + 0.5f / 64.0f) : texel * 1023.0f;
+    float4 v = (code - 384.0f) / 510.0f;
     if (wide)
         v = float4(v.zyx, saturate(v.w));
     else
@@ -97,6 +99,8 @@ static float4 extended_encoded(constant piano_video_codec& codec, float4 v)
         return float4(saturate(v.w));
     if (codec.flags & PIANO_VIDEO_SRGB)
         v.xyz = linear_to_srgb(v.xyz);
+    // A shader store can bypass the fragment export clamp. Alpha is linear in both wide formats.
+    v.w = saturate(v.w);
     const float4 code = clamp(rint(v * 510.0f + 384.0f), 0.0f, 1023.0f);
     if (codec.kind == PIANO_VIDEO_XR_WIDE)
         return code.zyxw * (64.0f / 65535.0f);
