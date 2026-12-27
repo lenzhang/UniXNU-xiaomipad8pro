@@ -134,7 +134,7 @@ public:
         d->bytes=bytes;d->mask=mask;d->physical_base=fixture.next_physical;d->contiguous=options&kIOMemoryPhysicallyContiguous;
         fixture.next_physical+=2*bytes+0x10000;
         const size_t stored=fixture.sparse_pageable && (options&kIOMemoryPageable)?4096:bytes+4096;
-        if(posix_memalign(&d->raw,4096,stored))std::abort();
+        if(posix_memalign(&d->raw,options&kIOMemoryKernelUserShared?bytes:4096,stored))std::abort();   /* a shared page is a page */
         std::memset(d->raw,0xa5,stored);++fixture.created;fixture.live.push_back(d);return d;
     }
     static IOBufferMemoryDescriptor *inTaskWithOptions(void *task,unsigned options,size_t bytes,size_t alignment) {
