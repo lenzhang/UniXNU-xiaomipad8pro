@@ -550,7 +550,7 @@ int em_build_fd_plan(
         // The base heap starts in Piano's ADSP window. Never copy an
         // ungranted heap or turn a held Kernel/PIL row into BootServicesData.
         if (sp_n == 0U && kind == EM_BASE_DXE_HEAP) return 0;
-        if (sp_n == 0U && kind != EM_BASE_SPLIT_BOOT) {
+        if (sp_n == 0U && kind == EM_BASE_OTHER_FIXED) {
             if (!em_push_entry(out, a, b, EM_FD_COPY_BASE, bidx, 0U)) return 0;
             continue;
         }
@@ -562,7 +562,7 @@ int em_build_fd_plan(
             for (em_u32 k = 0U; k < sp_n; ++k) {
                 if (!em_push_entry(out, spans[k].start, spans[k].end, EM_FD_DXE_HEAP, bidx, k)) return 0;
             }
-        } else if (kind == EM_BASE_SPLIT_BOOT) {
+        } else if (kind == EM_BASE_SPLIT_BOOT || kind == EM_BASE_OTHER_USABLE) {
             struct em_range self = {a, b};
             struct em_range held[EM_MAX_TEMP];
             em_u32 held_n = em_subtract_sorted(&self, 1U, spans, sp_n, held, EM_MAX_TEMP);
