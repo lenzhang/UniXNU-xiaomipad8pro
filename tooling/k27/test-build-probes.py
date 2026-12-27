@@ -395,9 +395,9 @@ class Case(unittest.TestCase):
         symbols = 'piano_cpuidle_enter piano_s2idle_enter '
         env = {name: fixture.write(f'in/{name}', symbols) for name in ('PM_KC', 'PM_ADT', 'PM_FD', 'PM_SEED', 'PM_TRUST')}
         def run():
-            result = fixture.run('tooling/k27/build-pm-test-images.sh', 'cancel0', **env)
+            result = fixture.run('tooling/k27/build-pm-test-images.sh', 'cancel', **env)
             return result[0], result[1] + fixture.called
-        built = '--out out/ram-pm-cancel0'
+        built = '--out out/ram-pm-cancel'
         _, text = run()
         self.assertIn('skipped', text)
         self.assertNotIn(built, text)

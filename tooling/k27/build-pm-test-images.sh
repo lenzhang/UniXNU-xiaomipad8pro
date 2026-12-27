@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # The power test images of docs/power.md §6 (k27 0061 CPU idle, 0062 suspend-to-idle; the ufs* images: the storage side,
-# docs/drivers/ufs.md §12.8; gsleep*, gmeasure: the GPU's part, G1-G3, GM; cancel0, cancel, llccsleep, llccidle3: k27
+# docs/drivers/ufs.md §12.8; gsleep*, gmeasure: the GPU's part, G1-G3, GM; cancel, llccsleep, llccidle3: k27
 # 0064's C0, C1, L2, L3, built only from a 0064 kernel), in the order of risk, from a KC whose kernel has 0061 and 0062. Each is a RAM image of the GPU profile (as the installed system boots: PianoA830 and Turnip,
 # vmm-present 0) plus PianoPower's battery lines every 10 s, the USB console and the buttons, with piano-reset-after as the
 # backstop and every reset into ABL fastboot (build-ram-images.py's K27_ARGS). Data: build-ram-images.py's store guard decides
@@ -33,19 +33,18 @@ ORDER="base probe idle1 idle2 idle1pd idle3 sleep0 sleep1 sleep2 sleepkey measur
 ORDER="$ORDER gsleep1 gsleep2 gsleep3 gmeasure"
 # k27 0064 (power.md §3.6, §3.7; tests C0, C1, L2, L3): the cancel (refused by default, then honoured) and the LLCC island read at each
 # decision. Only with a 0064 kernel in the KC (checked below for the images that need it).
-ORDER="$ORDER cancel0 cancel llccsleep llccidle3"
-K64="cancel0 cancel llccsleep llccidle3"
+ORDER="$ORDER cancel llccsleep llccidle3"
+K64="cancel llccsleep llccidle3"
 # The idle wakeup and cancel checks (power.md W1 and C2), into out/ram-p8-<name minus p8>.
 ORDER="$ORDER p8idle p8cancel"
 K64="$K64 p8cancel"
-# The storage side (docs/drivers/ufs.md §12): native-ufs-suspend=1 (NativeUfs's link into Hibern8 for each sleep, the Data disk held
-# and synced first when its store is open read-write) and native-ufs-ahit=MS (auto-hibernate at run time). The store follows
+# The storage side (docs/drivers/ufs.md §12): NativeUfs's link into Hibern8 for each sleep, the Data disk held
+# and synced first when its store is open read-write, and native-ufs-ahit=MS (auto-hibernate at run time). The store follows
 # build-ram-images.py's guard like every image here: with another seed than the installed one Data is volatile and only the root
 # windows take part; with the installed seed (data-persist=2) NativeRamBlock takes part too.
-UFS="native-ufs-suspend=1"
 # The GPU's part (docs/drivers/gpu.md "System suspend", "The LLCC island"; power.md §6 G1-G3, GM): PianoA830 with the
 # piano-gpu-suspend argument on top of the same base (every GPU image prints the island's line, L0).
-# G3 (the rails' votes gone) also takes the UFS link down in its own kOff ($UFS): the GPU's host votes are UFS's CX/MX too.
+# G3 (the rails' votes gone) also takes the UFS link down in its own kOff: the GPU's host votes are UFS's CX/MX too.
 GSUS="piano-gpu-suspend=1"
 # image NAME: sets A (its arguments) and R (its piano-reset-after, s)
 image() {
@@ -64,27 +63,26 @@ image() {
               # vol-, keyboard); the cover's close needs PianoKeyboard in the KC: PIANO_EXTRA_KEXTS=$PWD/out/k27/kext/PianoKeyboard.json
     measure)  A="piano-cpuidle=2 piano-sleep=1 piano-sleep-state=2 piano-sleep-test=240 piano-sleep-test-count=1"
               A="$A piano-sleep-max=1800";                      R=2400 ;;   # no cable: 30 min suspended between battery lines
-    ufssleep0) A="piano-sleep=1 piano-sleep-state=0 $CYCLES $UFS"; R=600 ;;   # S1 + the UFS link in Hibern8 (CPUs in WFI)
-    ufssleep1) A="piano-sleep=1 piano-sleep-state=1 $CYCLES $UFS"; R=600 ;;   # S2 + the same
+    ufssleep0) A="piano-sleep=1 piano-sleep-state=0 $CYCLES"; R=600 ;;   # S1 + the UFS link in Hibern8 (CPUs in WFI)
+    ufssleep1) A="piano-sleep=1 piano-sleep-state=1 $CYCLES"; R=600 ;;   # S2 + the same
     ufsahit)   A="native-ufs-ahit=1000";                          R=900 ;;    # auto-hibernate after 1 s idle; A/B with base
-    ufsahitsleep) A="native-ufs-ahit=1000 piano-sleep=1 piano-sleep-state=1 $CYCLES $UFS"; R=600 ;;   # both: AHIT off/on per sleep
+    ufsahitsleep) A="native-ufs-ahit=1000 piano-sleep=1 piano-sleep-state=1 $CYCLES"; R=600 ;;   # both: AHIT off/on per sleep
     ufsmeasure) A="piano-cpuidle=2 piano-sleep=1 piano-sleep-state=2 piano-sleep-test=240 piano-sleep-test-count=1"
-              A="$A piano-sleep-max=1800 $UFS";                 R=2400 ;;   # measure's A/B: the same with the link in Hibern8
+              A="$A piano-sleep-max=1800";                 R=2400 ;;   # measure's A/B: the same with the link in Hibern8
     gsleep1)  A="piano-sleep=1 piano-sleep-state=1 $CYCLES $GSUS"; R=600 ;; # G1: the GPU down, its votes at NOM_L1 / the display floor
     gsleep2)  A="piano-sleep=1 piano-sleep-state=1 $CYCLES $GSUS piano-dpu=1 piano-dpu-panel=1"; R=600 ;;   # G2: + panel sleep: DDR 0
     gsleep3)  A="piano-cpuidle=2 piano-sleep=1 piano-sleep-state=3 $CYCLES $GSUS piano-gpu-suspend-rails=0 piano-dpu=1"
-              A="$A piano-dpu-panel=1 $UFS"; R=600 ;;   # G3 (attended): rails 0, ss3, island
+              A="$A piano-dpu-panel=1"; R=600 ;;   # G3 (attended): rails 0, ss3, island
     gmeasure) A="piano-cpuidle=2 piano-sleep=1 piano-sleep-state=2 piano-sleep-test=240 piano-sleep-test-count=1"
               A="$A piano-sleep-max=1800 $GSUS";                R=2400 ;;   # GM: M with the GPU's part
-    cancel0)  A="piano-sleep=1 piano-sleep-state=1 $CYCLES piano-sleep-cancel-test=2"; R=600 ;;   # C0: the cancel refused (default)
-    cancel)   A="piano-sleep=1 piano-sleep-state=1 $CYCLES piano-sleep-cancel=1 piano-sleep-cancel-test=2"; R=600 ;;   # C1: 2 of 3 cancelled
+    cancel)   A="piano-sleep=1 piano-sleep-state=1 $CYCLES piano-sleep-cancel-test=2"; R=600 ;;   # C1: 2 of 3 cancelled
     llccsleep) A="piano-sleep=1 piano-sleep-state=1 $CYCLES piano-llcc-island-live=1"; R=600 ;;   # L2: the
               # island read again at each suspend's entry (no ss3: state 1)
     llccidle3) A="piano-cpuidle=3 piano-llcc-island-live=1"; R=300 ;;   # L3 (after L2, I1, I2): ss3 at run time
               # once the island reads reserved at an ss3 decision (no piano-llcc-island-ok)
     p8idle)   A="piano-cpuidle=1 piano-policy=1";               R=900 ;;    # W1: the new idle defaults (pm-idle1's A/B partner)
-    p8cancel) A="piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=1 piano-sleep-max=30 piano-sleep-cancel=1"
-              A="$A $UFS native-ufs-suspend-cancel=1 native-ufs-suspend-abort-test=1 $GSUS piano-gpu-suspend-cancel=1"
+    p8cancel) A="piano-sleep=1 piano-sleep-state=1 piano-sleep-test=150 piano-sleep-test-count=1 piano-sleep-max=30"
+              A="$A native-ufs-suspend-abort-test=1 $GSUS"
               A="$A piano-gpu-suspend-fail-test=1";             R=600 ;;    # C2: NativeUfs and PianoA830 cancel suspend 1
     *) return 1 ;;
   esac
