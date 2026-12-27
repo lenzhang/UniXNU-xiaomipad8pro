@@ -133,11 +133,10 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
   BatteryValues v;
   // The charger's half first: it does not wait for the gauges. On external power: a source's Rp on the Type-C port, else (no
   // port view) a battery that takes charge.
-  const bool portSeen = port && port->ok;
-  v.externalKnown = portSeen || pack.ok;
-  v.external = portSeen ? port->sourceSeen : pack.ok && pack.charging;
+  v.externalKnown = (port && port->ok) || pack.ok;
+  v.external = port && port->ok ? port->sourceSeen : pack.charging;
   v.chargeCapable = v.external;
-  if (v.external && portSeen) mapAdapter(v, *port, real);
+  if (v.external && port && port->ok) mapAdapter(v, *port, real);
   if (!pack.ok) return v;
   // A reading with implausible capacities is not published at all, not even as an update: powerd anchors the percentage it
   // shows on the values it sees first (2026-11-15: pmset said 12 % for a whole boot while the registry tracked 95 -> 90 %),
