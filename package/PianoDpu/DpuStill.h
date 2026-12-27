@@ -101,6 +101,8 @@ struct Still {
   constexpr explicit Still(Engine &engine) : e(engine) {}
   Engine &e;
   VblankGate vblank;
+  unsigned mode = 0;      // verified rate, under the flip transaction lock
+  bool prepared = false;  // common period across all Piano modes, replay after panel reset
   bool stretches = false, stretched = false, leaving = false, steady = false;
 
   bool longFrame() const { return __atomic_load_n(&stretched, __ATOMIC_ACQUIRE); }
@@ -133,10 +135,14 @@ struct Still {
     if (vblank.activity(kQuietFrames)) storeVsync(true);
     still(false);
   }
-  void resume(bool ready)
+  template <class Prepare>
+  void resume(unsigned hz, Prepare prepare)
   {
+    mode = hz;
+    const bool live = compatible(hz) && e.hw.irqLive() && !e.quarantined();
+    if (live && !prepared) prepared = prepare(unsigned(e.path.ctl), hz);
     e.hw.withIntrLock([&] {
-      stretches = ready && e.hw.irqLive();
+      stretches = live && prepared && e.hw.irqLive();
       activity();
     });
   }
@@ -208,7 +214,8 @@ struct Still {
     // If the miss guard retired SPI 83, use a *new* hardware frame in
     // this same bounded wait. A pending IRQ bit alone can be a frame old.
     const uint32_t frame = longFrame() ? e.frames() : 0;
-    for (uint32_t ms = 0; longFrame() && ms < e.cfg.latchMs; ++ms) {
+    const uint64_t limit = e.latchLimitUs();
+    for (uint64_t us = 0; longFrame() && us < limit; us += 1000) {
       e.hw.sleepMs(1);
       if (!e.hw.irqLive()) e.hw.withIntrLock([&] {
         if (leaving && e.frames() != frame && beforePorch()) stretch(false);
