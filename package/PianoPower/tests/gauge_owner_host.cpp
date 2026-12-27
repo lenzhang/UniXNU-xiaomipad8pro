@@ -52,7 +52,7 @@ void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *u)
 struct IOLock {};
 [[maybe_unused]] void IOLockLock(IOLock *) {}
 [[maybe_unused]] void IOLockUnlock(IOLock *) {}
-IOLock *gChargeLogLock;
+IOLock gLogLock, *gChargeLogLock = &gLogLock;
 char gPsText[512];
 
 // the boot defaults (PianoPower.cpp parseArgs)
@@ -61,6 +61,7 @@ struct Args {
   bool psGuard = true, psFields = true, psHealth = true, psAcSync = true, psAcDebounce = true;
 } gArgs;
 struct CpSession {PianoCpState st;} *gCpSess;
+[[maybe_unused]] bool gMippsLastVerified;       // an older tree names the pump by it
 
 GaugeModel gModel[2];
 struct Va {uintptr_t va = 1;};
@@ -355,7 +356,9 @@ void sampleTime()
   CHECK(b.off("TelemetryValid"));
   CHECK(!b.has("Temperature"));
   CHECK(b.num("UpdateTime") == stamp && b.num("CurrentCapacity") == 60);
+  CHECK(std::strstr(gPsText, "ps: gauges: unknown"));              // the status text does not repeat the old sample either
   b.step(200);
+  CHECK(std::strstr(gPsText, "ps: 60 %"));
   CHECK(b.on("TelemetryValid") && b.num("Temperature") == 3150 && b.num("UpdateTime") >= stamp + 3600);
 }
 
