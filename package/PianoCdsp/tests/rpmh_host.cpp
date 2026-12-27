@@ -83,21 +83,20 @@ struct Rsc {
 void crossCheckLayouts()
 {
     const QcomRscLayout power = qcom_rsc_layout(kId);
-    const auto video = pianovideo::rpmh::layoutFor(kId);
-    CHECK(Sm8750RpmhTcsBase == kIrqEnable && pianovideo::kRscTcsBlock == kIrqEnable);
-    CHECK(Sm8750RpmhTcsStride == kTcsStride && video.stride == kCmdStride);
+    CHECK(Sm8750RpmhTcsBase == kIrqEnable);
+    CHECK(Sm8750RpmhTcsStride == kTcsStride);
     CHECK(power.tcs_stride == kTcsStride && power.cmd_stride == kCmdStride);
-    CHECK(kIrqEnable + power.irq_status == kIrqStatus && pianovideo::rpmh::kIrqStatus == kIrqStatus);
-    CHECK(kIrqEnable + power.irq_clear == kIrqClear && pianovideo::rpmh::kIrqClear == kIrqClear);
-    CHECK(power.wait_for_cmpl == kWait && video.wait == kWait);
-    CHECK(power.control == kControl && video.control == kControl);
-    CHECK(power.status == kStatus && video.status == kStatus);
-    CHECK(power.cmd_enable == kEnable && video.enable == kEnable);
-    CHECK(power.cmd_msgid == kMsgId && video.msgid == kMsgId);
-    CHECK(power.cmd_addr == kAddr && video.msgid + 4 == kAddr);
-    CHECK(power.cmd_data == kData && video.msgid + 8 == kData);
-    CHECK(power.cmd_data + 4 == kCmdStatus && video.msgid + 12 == kCmdStatus);
-    CHECK(power.cmd_data + 8 == kResp && video.msgid + 16 == kResp);
+    CHECK(kIrqEnable + power.irq_status == kIrqStatus);
+    CHECK(kIrqEnable + power.irq_clear == kIrqClear);
+    CHECK(power.wait_for_cmpl == kWait);
+    CHECK(power.control == kControl);
+    CHECK(power.status == kStatus);
+    CHECK(power.cmd_enable == kEnable);
+    CHECK(power.cmd_msgid == kMsgId);
+    CHECK(power.cmd_addr == kAddr);
+    CHECK(power.cmd_data == kData);
+    CHECK(power.cmd_data + 4 == kCmdStatus);
+    CHECK(power.cmd_data + 8 == kResp);
 }
 
 void votes(unsigned slot)

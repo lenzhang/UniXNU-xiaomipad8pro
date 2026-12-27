@@ -117,7 +117,7 @@
 #include "HallSim.h"                                 // machdep.piano_keyboard_hall_sim (piano-keyboard-hall-sim=1)
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
 #include "CoverIrq.h"
-#include <PianoRscIrq.h>                             // K11 #7: the RSC TCS-done line wakes voteLocked's wait (piano-rsc-irq)
+#include <PianoRpmhVote.h>                           // the rails' votes through the kernel (k27 0205)
 #include "../PianoBacklight/PianoBacklightClient.h"  // the panel's brightness keys (piano-backlight-keys=1)
 #include "../PianoTouch/PianoTouchClient.h"          // the touch screen's last contact: a cover tap during a screen touch is dropped
 #include <IOKit/IOMessage.h>
@@ -377,64 +377,14 @@ bool readScl(void *) { return level(kScl); }
 void delayUs(void *, unsigned us) { IODelay(us); }
 
 // --------------------------------------------------------------------------------------------------------------- RPMh (rails)
-// apps_rsc (DT rsc@16500000, qcom,drv-id 2): this processor's DRV at 0x16520000, TCS block +0xd00, active TCSs 0-2; cmd-db at
-// 0x81c60000 + 0x20000 (package/PianoPower/PianoAdsp.cpp, hardware-verified there). One active-only request as PianoAdsp's vote():
-// an idle active TCS (DRV_STATUS non-zero; TCS 2 first, since PianoAdsp starts at 1 and PianoA830 at 0), its commands with the
-// response bit, WAIT_FOR_CMPL, CMD_ENABLE, the TCS's IRQ_ENABLE bit, CONTROL trigger; completion polled for at most 100 ms (IRQ_STATUS
-// and each command's status bit 16), the TCS reclaimed, IRQ_ENABLE as it was. A TCS that did not complete is never used again.
-constexpr uint64_t kRscDrv = 0x16520000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
-constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16, kCmdCompleted = 1u << 16;
-Region gRsc;
-RscLayout gLayout;
-bool gTcsStuck[3];
+// cmd-db at 0x81c60000 + 0x20000 (package/PianoPower/PianoAdsp.cpp, hardware-verified there) for the addresses; the votes go
+// through the kernel's RPMh transport (PianoRpmhVote.h, k27 0205).
+constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 struct Rail {
   const char *name, *what;
   uint32_t mv, address;
 };
 Rail gRails[2] = {{"ldob11", "vreg_l11b_1p8 (vddio)", 1800, 0}, {"ldob14", "vreg_l14b_3p3 (dvdd)", 3296, 0}};
-
-uint32_t rscRd(uint32_t at) { return rd32(gRsc.va + kRscTcs + at); }
-void rscWr(uint32_t at, uint32_t v) { wr32(gRsc.va + kRscTcs + at, v); }
-
-// The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word,
-// 0 = free, any other value = its owner's tag. PianoA830 holds it around its own TCS transactions (tag 'A830'), PianoPower around
-// its votes ('POWR'), so piano-gpu=2, piano-power>=2 and this driver never pick and program a TCS of DRV-2 (or its shared
-// IRQ_ENABLE) at once. PianoA830 is in configs/k27-native-kexts.txt and PianoKeyboard comes after the list (PIANO_EXTRA_KEXTS), so
-// the KC linker (no weak imports) resolves this to A830's single copy; PianoKeyboard.json names PianoA830 as a library. The protocol
-// is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, store 0 to release.
-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
-constexpr uint32_t kDrv2Tag = 0x4b425244;   // "KBRD"
-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
-
-// The owner tag as four characters when it is printable ('A830', 'POWR'), else "?".
-const char *tagName(uint32_t tag, char out[5])
-{
-  for (unsigned i = 0; i < 4; ++i) {
-    const char c = char(tag >> (24 - 8 * i));
-    if (c < 0x20 || c > 0x7e) return "?";
-    out[i] = c;
-  }
-  out[4] = 0;
-  return out;
-}
-
-// Takes the lock; *waits gets the 10 us waits. false: someone held it for 2 s (then nothing is programmed).
-bool drv2Acquire(uint32_t *waits)
-{
-  for (uint32_t n = 0;; ++n) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      *waits = n;
-      return true;
-    }
-    if (n == kDrv2Steps) {
-      *waits = n;
-      return false;
-    }
-    IODelay(kDrv2StepUs);
-  }
-}
-void drv2Release() { __atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE); }
 
 bool readRails()
 {
@@ -459,100 +409,13 @@ bool readRails()
   return ok;
 }
 
-// K11 #7 (PianoRscIrq.h): piano-rsc-irq (default 1) puts voteLocked's wait between the polls on the TCS-done wake word
-// (the shared SPI 5 line, 10 ms slices); the 1 ms sleeps run while the line is not ours to trust and after 3 completions
-// nobody woke us for. voteLocked sleeps already (IOSleep), so the wake is legal exactly where the sleep was.
-uint32_t gRscIrqArg = 1;
-PianoRscGuard gRscIrqGuard = {};
-
-bool voteLocked(const Rail &r)
-{
-  const RscLayout &l = gLayout;
-  static const unsigned kOrder[3] = {2, 1, 0};
-  int tcs = -1;
-  for (unsigned k = 0; k < 3 && tcs < 0; ++k)
-    if (!gTcsStuck[kOrder[k]] && rscRd(l.tcsStride * kOrder[k] + l.status)) tcs = int(kOrder[k]);
-  if (tcs < 0) {
-    note("rails: %s: no idle active TCS, no vote", r.name);
-    return false;
-  }
-  const uint32_t base = l.tcsStride * unsigned(tcs), bit = 1u << tcs, irqEnable = rscRd(0);
-  if (rscRd(l.irqStatus) & bit) rscWr(l.irqClear, bit);
-  const uint32_t addr[3] = {r.address + 8, r.address, r.address + 4}, data[3] = {7, r.mv, 1};   // mode HPM, mV, enable
-  for (unsigned c = 0; c < 3; ++c) {
-    const uint32_t cmd = base + l.cmdStride * c;
-    rscWr(cmd + l.cmdMsgid, kMsgidWriteResp);
-    rscWr(cmd + l.cmdAddr, addr[c]);
-    rscWr(cmd + l.cmdData, data[c]);
-  }
-  rscWr(base + l.waitForCmpl, 7);
-  rscWr(base + l.cmdEnable, 7);
-  rscWr(0, irqEnable | bit);
-  const uint32_t control = rscRd(base + l.control);
-  rscWr(base + l.control, control & ~kAmcTrigger);
-  rscWr(base + l.control, control & ~(kAmcTrigger | kAmcEnable));
-  rscWr(base + l.control, kAmcEnable);
-  const uint32_t rscSeen = pianorsc::now();
-  const bool armed = gRscIrqArg && !gRscIrqGuard.dead && piano_rsc_irq_arm(bit);
-  rscWr(base + l.control, kAmcEnable | kAmcTrigger);
-  bool done = false;
-  unsigned waited = 0;   // the ms waited (slices of the wake word or the 1 ms sleeps, as before ~100)
-  uint32_t s[3] = {};
-  int rscWoke = 0;
-  for (;;) {
-    for (unsigned c = 0; c < 3; ++c) s[c] = rscRd(base + l.cmdStride * c + l.cmdData + 4);
-    done = (rscRd(l.irqStatus) & bit) || ((s[0] & s[1] & s[2]) & kCmdCompleted);
-    if (done || waited >= 100) break;
-    uint32_t slice = 0;
-    if (pianoRscWaitStep(armed && pianorsc::live(), gRscIrqGuard.dead, 10, 100 - waited, &slice)) {
-      if (pianorsc::wait(rscSeen, slice)) rscWoke = 1;
-      waited += slice;
-    } else {
-      IOSleep(1);
-      ++waited;
-    }
-  }
-  // A completion the wake delivered — or whose kick landed before the first wait could (the word moved since the
-  // transaction began) — keeps the guard; one completed with no movement counts a miss — 3 in a row and the 1 ms
-  // sleeps return for this boot (PianoRscIrq.h).
-  if (armed) piano_rsc_irq_disarm();
-  if (done && pianorsc::live() && armed) {
-    if (rscWoke || pianorsc::now() != rscSeen) pianoRscDelivered(&gRscIrqGuard);
-    else if (waited && pianoRscMissed(&gRscIrqGuard, 3))
-      note("rsc: %d completions without a wake (SPI 5 entries %llu): the 1 ms polls from now on", gRscIrqGuard.total,
-           (unsigned long long)pianorsc::entries());
-  }
-  if (done) {
-    rscWr(base + l.cmdEnable, 0);
-    rscWr(l.irqClear, bit);
-    rscWr(base + l.control, rscRd(base + l.control) & ~kAmcTrigger);
-    rscWr(base + l.control, 0);
-  } else {
-    gTcsStuck[tcs] = true;
-  }
-  rscWr(0, irqEnable);
-  if (armed) piano_rsc_irq_finish(done ? bit : 0);
-  note("rails: %s (%s) %u mV, mode 7, enable: TCS %d %s after %u ms (cmd status %#x %#x %#x)", r.name, r.what, r.mv, tcs,
-       done ? "completed" : "NOT completed (left in flight, not used again)", waited, s[0], s[1], s[2]);
-  return done;
-}
-
-// Every vote runs with the DRV-2 owner word held: the idle TCS is picked, programmed, triggered and reclaimed inside it.
+// Mode HPM, the set point, enable: one request.
 bool vote(const Rail &r)
 {
-  char tag[5];
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("rails: %s: the DRV-2 lock is held by %#x ('%s'); waiting (at most 2 s)", r.name, held, tagName(held, tag));
-  if (!drv2Acquire(&waits)) {
-    const uint32_t owner = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    note("rails: %s: the DRV-2 lock stayed held by %#x ('%s') for 2 s: no vote sent", r.name, owner, tagName(owner, tag));
-    return false;
-  }
-  note("rails: %s: DRV-2 lock taken (tag 'KBRD') after %u waits of %u us", r.name, waits, kDrv2StepUs);
-  const bool done = voteLocked(r);
-  drv2Release();
-  return done;
+  const piano_rpmh_cmd cmds[3] = {{r.address + 8, 7, 1}, {r.address, r.mv, 1}, {r.address + 4, 1, 1}};
+  const int rc = pianoRpmhVote(cmds, 3);
+  note("rails: %s (%s) %u mV, mode 7, enable: %s (%d)", r.name, r.what, r.mv, pianoRpmhResult(rc), rc);
+  return rc == 0;
 }
 
 }  // namespace
@@ -946,22 +809,7 @@ void PianoKeyboard::survey()
   }
   surveyHall();
   surveyHall2();
-  if (gArgs.rails && readRails()) {
-    gRscIrqArg = bootArg("piano-rsc-irq", 1);
-    piano_rsc_irq_start();
-    if (mapRegion(gRsc, kRscDrv, 0x10000)) {
-      const uint32_t id = rd32(gRsc.va);
-      gLayout = rscLayout(id);
-      char line[160];
-      size_t used = 0;
-      for (unsigned t = 0; t < 3; ++t)
-        used += size_t(snprintf(line + used, sizeof line - used, "%sTCS %u %s", t ? ", " : "", t,
-                                rscRd(gLayout.tcsStride * t + gLayout.status) ? "idle" : "busy"));
-      note("rsc: DRV 2 id %#x (version %u.%u), %s", id, (id >> 16) & 0xff, (id >> 8) & 0xff, line);
-    } else {
-      note("rsc: cannot map %#llx", (unsigned long long)kRscDrv);
-    }
-  }
+  if (gArgs.rails) (void)readRails();
   uint32_t code = 0;
   const int image = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
   note("firmware: %llu bytes, %s (code %u bytes, %u blocks)", (unsigned long long)piano_keyboard_firmware_size,
@@ -1246,8 +1094,8 @@ bool PianoKeyboard::setupRails()
     note("rails: not voted (piano-keyboard-rails=0)");
     return true;
   }
-  if (!gRsc.va || !gRails[0].address || !gRails[1].address) {
-    stage(-3, "rails: no cmd-db address or RSC (see the survey)");
+  if (!gRails[0].address || !gRails[1].address) {
+    stage(-3, "rails: no cmd-db address (see the survey)");
     return false;
   }
   for (const Rail &r : gRails)

@@ -25,7 +25,7 @@ struct Block {
 };
 constexpr Block kBlocks[] = {
     {kGcc, 0x200000, "gcc"},          {kVideoCc, kVideoCcBytes, "videocc"}, {kIris, kIrisBytes, "iris"},
-    {kSmmu, kSmmuBytes, "smmu"},      {kRscDrv2, kRscDrv2Bytes, "rsc"},
+    {kSmmu, kSmmuBytes, "smmu"},
 };
 inline const char *blockOf(uint64_t pa, uint32_t *offset)
 {
@@ -133,6 +133,8 @@ enum Step : int {
   kStepPasSegments = 36, kStepPasAuth = 37, kStepMpVideoVar = 38, kStepPasShutdown = 39,
   kStepSmmuPlan = 40, kStepSmmuTables = 41, kStepSmmuRoute = 42, kStepQueues = 43, kStepBoot = 44, kStepCtrlStatus = 45,
   kStepHwMode = 46, kStepHfiSend = 47, kStepHfiWait = 48,
+  kStepPcPrep = 50, kStepRemoteSuspend = 51, kStepCollapsed = 52, kStepResume = 53, kStepRemoteResume = 54,
+  kStepReboot = 55,
   kStepSmmuTeardown = 58, kStepDone = 59,
 };
 
@@ -140,7 +142,7 @@ enum Error : int {
   kOk = 0, kErrArgument = -2, kErrRpmh = -3, kErrGcc = -4, kErrPll = -5, kErrRcg = -6, kErrDivider = -7,
   kErrBranch = -8, kErrGdsc = -9, kErrOffCheck = -11, kErrFwFile = -12, kErrFwPin = -13, kErrFwImage = -14,
   kErrNoMemory = -15, kErrScm = -16, kErrSmmu = -17, kErrBoot = -18, kErrHfi = -19, kErrHfiTimeout = -20, kErrSysError = -21,
-  kErrFault = -23, kErrWatchdog = -24, kErrStageRejected = -25,
+  kErrPc = -22, kErrFault = -23, kErrWatchdog = -24, kErrStageRejected = -25,
 };
 inline const char *errorName(int e)
 {
@@ -160,6 +162,7 @@ inline const char *errorName(int e)
   case kErrFwImage: return "the firmware image does not parse or does not fit the carveout";
   case kErrNoMemory: return "no memory";
   case kErrScm: return "a secure call failed";
+  case kErrPc: return "the firmware is not ready for a power collapse";
   case kErrSmmu: return "the SMMU bank could not be set up";
   case kErrBoot: return "the firmware did not start its HFI (CTRL_STATUS)";
   case kErrHfi: return "a malformed or failed HFI answer";

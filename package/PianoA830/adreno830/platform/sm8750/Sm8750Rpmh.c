@@ -2,10 +2,20 @@
 #include "Sm8750Rpmh.h"
 #include <stddef.h>
 
-/* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
- * name and type; the static kernel link coalesces the definitions into one word. */
+/* The DRV-2 lock word (ARCHITECTURE 4.3.4) and the kernel's record of the ACTIVE words this engine completes: its
+ * SLEEP and WAKE sets are written from them (k27 0205, piano_rpmh_record_active_locked). Both are the kernel's
+ * (tooling/k27/build-native-piano-a830.sh externalizes them); the weak ones here are for a link without it. */
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
+struct piano_rpmh_cmd {                     /* package/include/PianoRpmhVote.h */
+    uint32_t addr, data, wait;
+};
+void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
+__attribute__((weak)) void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count)
+{
+    (void)cmds;
+    (void)count;
+}
 
 /* DRV-2 registers outside the TCSes */
 enum {
@@ -541,6 +551,15 @@ static int clean_tcs(Ctx *c, Layout l, uint32_t base, uint32_t bit, uint32_t ori
     return wr_checked(c, RscIrqEnable, (current & ~bit) | (original_irq & bit));
 }
 
+/* Words the resources accepted: told to the kernel once, where the completion is seen, under the DRV-2 lock. */
+static void record(const Sm8750RpmhCmd *cmds, unsigned n)
+{
+    struct piano_rpmh_cmd told[Sm8750RpmhMaxCommands];
+    for (unsigned i = 0; i < n; i++)
+        told[i] = (struct piano_rpmh_cmd){cmds[i].addr, cmds[i].data, 1};
+    piano_rpmh_record_active_locked(told, n);
+}
+
 static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait_mask, uint32_t *response,
     uint32_t max_polls)
 {
@@ -605,6 +624,8 @@ static int transact(Ctx *c, const Sm8750RpmhCmd *cmds, unsigned n, uint32_t wait
             r->polls = p + 1;
             if (tcs_complete(c, l, base, bit, n, c->irq_only)) {
                 c->completed = 1;
+                if (!response)
+                    record(cmds, n);
                 rc = Sm8750RpmhOk;
                 break;
             }
@@ -646,8 +667,8 @@ static IccState Icc;
 static int CpuIccQualified;    /* stays set once the opt-in CPU caller has joined */
 static struct {
     unsigned count;
-    uint32_t irq_only;
-    uint32_t addresses[Sm8750RpmhMaxCommands];
+    uint32_t irq_only, read;
+    Sm8750RpmhCmd cmds[Sm8750RpmhMaxCommands];
     Sm8750RpmhResult transfer;
     IccState next;
 } IccPending;
@@ -694,19 +715,11 @@ static int reap_icc(Ctx *c)
     if (!tcs_complete(c, l, base, bit, IccPending.count, IccPending.irq_only))
         return Sm8750RpmhBusy;
 
+    if (!IccPending.read)
+        record(IccPending.cmds, IccPending.count);
     Icc = IccPending.next;
     IccPending.count = 0;
     return clean_tcs(c, l, base, bit, transfer.irq_enable);
-}
-
-int Sm8750RpmhReapPendingLocked(const Sm8750RpmhIo *drv2, int *reaped)
-{
-    Sm8750RpmhResult result = {0};
-    Ctx ctx = {.io = drv2, .result = &result};
-    const int pending = IccPending.count != 0;
-    const int rc = reap_icc(&ctx);
-    *reaped = pending && !IccPending.count;
-    return rc;
 }
 
 static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
@@ -716,7 +729,7 @@ static int overlaps_icc(const Sm8750RpmhCmd *cmds, unsigned n)
         if (overlay_index(&Icc.adsp, addr) >= 0 || overlay_index(&Icc.cpu, addr) >= 0)
             return 1;
         for (unsigned j = 0; j < IccPending.count; j++)
-            if (addr == IccPending.addresses[j])
+            if (addr == IccPending.cmds[j].addr)
                 return 1;
     }
     return 0;
@@ -729,8 +742,9 @@ static int transact_icc(Ctx *ctx, const Sm8750RpmhCmd *cmds, unsigned n, uint32_
     if (CpuIccQualified && rc == Sm8750RpmhTimeout) {
         IccPending.count = n;
         IccPending.irq_only = ctx->irq_only;
+        IccPending.read = response != NULL;
         for (unsigned i = 0; i < n; i++)
-            IccPending.addresses[i] = cmds[i].addr;
+            IccPending.cmds[i] = cmds[i];
         IccPending.transfer = *ctx->result;
         IccPending.next = next ? *next : Icc;
     } else if (next && (!rc || (CpuIccQualified && ctx->completed))) {
@@ -963,76 +977,6 @@ int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data
         return Sm8750RpmhArgument;
     const Sm8750RpmhCmd cmd = {addr, 0};
     return run_active(drv2, &cmd, 1, 1, result, data);
-}
-
-/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): the standing words of the ACTIVE TCSes ("the AMC": what the
- * boot chain and every finished transfer left in TCS RAM, the kernel's machdep.piano_rpmh_tcs dump of TCS 0..2).
- * The Layout and the version / NTCS / NCMD bounds are transact's; nothing is written and the commands are not
- * validated beyond their slave type, so a word a host vote would refuse still reads as what stands. */
-uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t max, Sm8750RpmhResult *result)
-{
-    Sm8750RpmhResult local;
-    Sm8750RpmhResult *r = result ? result : &local;
-    *r = (Sm8750RpmhResult){0};
-    r->tcs = 0xffffffffu;
-    if (!drv2 || !drv2->read || !drv2->delay || !out || !max || max > Sm8750RpmhMaxCommands) {
-        r->step = Sm8750RpmhStepNone;
-        return 0;
-    }
-    r->step = Sm8750RpmhStepLock;
-    if (Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &r->lock_waits))
-        return 0;
-    Ctx c = {.io = drv2, .result = r};
-    r->step = Sm8750RpmhStepHardware;
-    r->hardware = rd(&c, RscId);
-    r->config = rd(&c, RscConfig);
-    const uint32_t major = (r->hardware >> 16) & 0xff, ntcs = (r->config >> (6 * RscDrvId)) & 0x3f;
-    const uint32_t ncmd = (r->config >> 27) & 0x1f;
-    uint32_t count = 0;
-    int full = 0;
-    if ((major == 2 || major == 3) && ntcs >= 3 && ntcs <= 16 && ncmd >= 3 && ncmd <= 16) {
-        const Layout l = major == 2 ? (Layout){0x10, 0x14, 0x18, 0x1c, 0x30, 20} : (Layout){0x20, 0x24, 0x28, 0x2c, 0x34, 24};
-        r->step = Sm8750RpmhStepSelect;
-        for (uint32_t slot = 0; slot < Sm8750RpmhActiveTcs && slot < ntcs && !full; slot++) {
-            const uint32_t base = Sm8750RpmhTcsBase + slot * Sm8750RpmhTcsStride;
-            r->tcs = slot;
-            for (uint32_t i = 0; i < ncmd; i++) {
-                const uint32_t addr = rd(&c, base + l.msgid + 4 + i * l.stride);
-                if (!addr || (addr >> 16) != Sm8750CmdDbSlaveBcm)
-                    continue;
-                const uint32_t word = rd(&c, base + l.msgid + 8 + i * l.stride);
-                uint32_t at = count;
-                while (at > 0 && out[at - 1].addr != addr)
-                    at--;
-                if (at) {                           /* the address's last word wins, voted or not */
-                    out[at - 1].data = word;
-                    continue;
-                }
-                if (count == max) {
-                    full = 1;                       /* a further BCM address has no slot: the walk stops */
-                    break;
-                }
-                out[count].addr = addr;
-                out[count].data = word;
-                count++;
-            }
-        }
-        /* Only the addresses whose last word still votes stand (the valid bit or a vote; a commit-only or zero word
-         * is history). First-seen order kept. */
-        for (uint32_t i = 0; i < count;) {
-            if (out[i].data & 0x2fffffffu) {
-                i++;
-                continue;
-            }
-            for (uint32_t j = i + 1; j < count; j++)
-                out[j - 1] = out[j];
-            count--;
-        }
-        r->step = full ? Sm8750RpmhStepSelect : Sm8750RpmhStepDone;
-    }
-    Sm8750RpmhDrv2Release();
-    r->status = 1;
-    return count;
 }
 
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result)

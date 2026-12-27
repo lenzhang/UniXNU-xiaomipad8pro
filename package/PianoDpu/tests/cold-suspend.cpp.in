@@ -8,6 +8,7 @@
 #include "DpuModeSwitch.h"
 #include "DpuSliceArgs.h"
 #include "PianoMmVotes.h"
+#include "PianoRpmhVote.h"
 #include "tests/Ktz8866Chip.h"
 #include "../../NativeGopDisplay/GopPanelPower.h"
 #include <cstring>
@@ -285,15 +286,28 @@ using namespace pianodpu::slices;
 #include "ColdCaller.inc"
 #undef gIo
 
-IOReturn IOService::callPlatformFunction(const char *s, bool, void *p1, void *p2, void *p3, void *p4)
+// The kernel's table of RPMh votes (k27 0205): the wake value before the zero, the zero taken back before the ACTIVE vote.
+int piano_rpmh_write_batch(uint32_t state, const piano_rpmh_cmd *c, uint32_t n)
 {
-  if (this == &root) {
-    CHECK(s == "piano-rpmh-sleep-vote"sv && piano_mm_votes_owner);
-    CHECK(uintptr_t(p2) == testMmcx && !p3 && uintptr_t(p4) == 3);
-    CHECK(!rig->m.gdscOn() && !rig->m.vddioOn);
-    rig->armed = rig->fault != vote;
-    return rig->armed ? 0 : -1;
+  static bool wake;
+  CHECK(piano_mm_votes_owner && n == 1 && c->addr == testMmcx && !c->wait);
+  if (state == 2 && c->data == UINT32_MAX) {
+    rig->armed = wake = false;
+    return 0;
   }
+  CHECK(!rig->m.gdscOn() && !rig->m.vddioOn);
+  if (state == 1) {
+    CHECK(c->data == 3);
+    wake = true;
+    return 0;
+  }
+  CHECK(state == 2 && !c->data && wake);
+  rig->armed = rig->fault != vote;
+  return rig->armed ? 0 : 5;
+}
+
+IOReturn IOService::callPlatformFunction(const char *s, bool, void *p1, void *, void *, void *p4)
+{
   if (this == &backlight) {
     CHECK(!p1 && p4);
     return lampBarrier(false) ? 0 : -1;
@@ -442,6 +456,7 @@ void scenario(Fault f)
     CHECK(r.lamps.bothDark() && !r.lit && r.touch && !gPccApplies);
     CHECK(!state.held && !flipLock.held && !piano_mm_votes_owner);
     noViolations(m);
+    CHECK(!r.armed);   // no zero is left for the next sleep
     if (f == captureClock) {
       CHECK(!r.active && r.starts == 2 && gCold.phase == Suspend::retained);
       return;

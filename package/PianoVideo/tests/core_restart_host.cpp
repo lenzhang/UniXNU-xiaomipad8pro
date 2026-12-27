@@ -25,6 +25,25 @@ IOLock *gNativeOpLock = &opLock;
 unsigned gNativeOpYield;
 void IOLockLock(IOLock *) { CHECK(!lockDepth); ++lockDepth; }
 void IOLockUnlock(IOLock *) { CHECK(lockDepth == 1); --lockDepth; }
+// A worker that finds the system asleep: the lock is free while it waits, and the wake runs then.
+constexpr int THREAD_UNINT = 0;
+std::function<void()> whileAsleep;
+unsigned lockSleeps, lockWakes;
+int IOLockSleep(IOLock *, void *, int)
+{
+  CHECK(lockDepth == 1 && whileAsleep);
+  ++lockSleeps;
+  lockDepth = 0;
+  std::exchange(whileAsleep, nullptr)();
+  CHECK(!lockDepth);
+  lockDepth = 1;
+  return 0;
+}
+[[maybe_unused]] void IOLockWakeup(IOLock *, void *, bool) { CHECK(lockDepth == 1); ++lockWakes; }
+using IOReturn = int;
+class IOService;
+namespace pianopower { enum : unsigned long { kOff = 0, kOn = 1 }; constexpr IOReturn kAckNow = 0; }
+struct PianoVideo { IOReturn setPowerState(unsigned long state, IOService *); } gDriver;
 #include "core_restart_lock.inc"
 
 using IOByteCount = uint64_t;
@@ -87,7 +106,7 @@ struct KernelHw : Model {
     IOLockUnlock(gNativeOpLock);
     if (auto other = std::exchange(meanwhile, nullptr)) other();
     else sleepMs(5);
-    IOLockLock(gNativeOpLock);
+    nativeOpLock();
     gNativeOpYield = yield;
     return waiter.gen != seen;
   }
@@ -95,6 +114,7 @@ struct KernelHw : Model {
   unsigned irqStops = 0;
   bool irqStop() { ++irqStops; masked = true; return !handlerStays; }
   void attachIrq(uint32_t) { masked = false; }
+  void reattachIrq(uint32_t) { masked = false; }
   unsigned viewsDropped = 0;
   void dropRawView(const SessionArena &, unsigned) { ++viewsDropped; }
 };
@@ -542,9 +562,71 @@ void restartWithoutOutput()
 }
 }   // namespace
 
+// A system sleep with sessions open. The core goes off with its firmware kept; a worker that calls in meanwhile, or comes back
+// from its HFI wait, touches nothing until the wake; both sessions go on.
+void systemSleep()
+{
+  World w;
+  fresh(w);
+  // Nothing was ever decoded: no register is touched.
+  gDriver.setPowerState(pianopower::kOn, nullptr);
+  gDriver.setPowerState(pianopower::kOff, nullptr);
+  gDriver.setPowerState(pianopower::kOn, nullptr);
+  CHECK(!w.hw.reads && !w.hw.writes && !gSystemSleeping);
+  Decoder a = decoder(), b = decoder();
+  Encoder c = encoder();
+  const unsigned wakes = lockWakes;
+  gDriver.setPowerState(pianopower::kOff, nullptr);
+  CHECK(gSystemSleeping && w.core.residentCollapsed && w.hw.allOff() && w.hw.masked && w.hw.fw.authed && !w.core.life.failures);
+  unsigned reads = w.hw.reads, writes = w.hw.writes;
+  whileAsleep = [&] {
+    CHECK(w.hw.reads == reads && w.hw.writes == writes);
+    gDriver.setPowerState(pianopower::kOn, nullptr);
+  };
+  CHECK(!piano_video_native_close(a.sid) && !whileAsleep && lockWakes == wakes + 1);
+  CHECK(!w.core.residentCollapsed && w.core.pst.on && !w.hw.masked && w.hw.count("scm auth") == 1 && w.core.life.generation == 1);
+  CHECK(!b.owner->tx.pump() && !b.owner->tx.r.error && reaches(b.owner->mem) && reaches(c.owner->mem));
+
+  // The same, with the sleep and the wake inside a worker's HFI wait.
+  w.hw.meanwhile = [&] {
+    gDriver.setPowerState(pianopower::kOff, nullptr);
+    CHECK(w.core.residentCollapsed);
+    reads = w.hw.reads, writes = w.hw.writes;
+    whileAsleep = [&] {
+      CHECK(w.hw.reads == reads && w.hw.writes == writes);
+      gDriver.setPowerState(pianopower::kOn, nullptr);
+    };
+  };
+  {
+    NativeOp op;
+    CHECK(!b.owner->tx.wait([&] { return !w.hw.meanwhile; }) && !b.owner->tx.r.error);
+  }
+  CHECK(!whileAsleep && !w.core.residentCollapsed && w.core.rep.collapses == 2);
+  CHECK(!b.owner->tx.pump() && !piano_video_native_close(b.sid));
+  CHECK(!piano_video_native_encoder_close(c.sid));
+
+  // No session left: the core stays off through the wake, and the next prepare brings it back.
+  gDriver.setPowerState(pianopower::kOff, nullptr);
+  gDriver.setPowerState(pianopower::kOn, nullptr);
+  CHECK(w.core.residentCollapsed && w.hw.allOff() && !gSystemSleeping);
+  Decoder d = decoder();
+  CHECK(!w.core.residentCollapsed && w.core.pst.on && w.hw.count("scm auth") == 1);
+  CHECK(!piano_video_native_close(d.sid));
+
+  // A busy firmware keeps its core, and the interrupt comes back.
+  w.hw.fw.wfi = w.hw.fw.idle = w.hw.fw.pcReady = false;
+  gDriver.setPowerState(pianopower::kOff, nullptr);
+  CHECK(!w.core.residentCollapsed && w.core.pst.on && !w.hw.masked && !w.core.life.failures);
+  w.hw.fw.wfi = w.hw.fw.idle = true;
+  gDriver.setPowerState(pianopower::kOn, nullptr);
+  allGone(w);
+  finish(w, "a system sleep: the core collapsed, workers held off it, sessions resumed");
+}
+
 int main()
 {
   testram::bind();
+  systemSleep();
   localErrorStaysLocal();
   deadFirmware(true);
   deadFirmware(false);

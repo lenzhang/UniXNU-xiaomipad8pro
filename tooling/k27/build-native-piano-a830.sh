@@ -52,7 +52,7 @@ GEN8="Adreno830Status Adreno830Start A830Smmu A830GmuFirmware A830Gmu A830Votes 
 SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
 SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,SocInfo,AossQmp,Tsens}.c "$D/package/PianoPower/Sm8750Scm.c" "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
-SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$B/PianoRscIrq.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
+SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
 SRC+=("$O/gen/PianoFwSets.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
@@ -63,8 +63,10 @@ rm -f "$O"/*.o
 # coalescer keeps A830Irq.cpp's weak defaults and the KC's native linker binds kArmCpu to them (the fence line INTID 332 then
 # never attaches): externalize the two so kc-build.py resolve_native() takes the kernel's symbols. armcpu_spi_mask (the lines off
 # for the GPU's sleep) has no default in the driver at all; check-kext-imports.py below fails the build when the kernel lacks one of them.
-# The same rule applies to the display hand-off, which NativeGopDisplay exports.
+# The same rule applies to the display hand-off, which NativeGopDisplay exports, and to the DRV-2 owner word and the record of
+# finished votes, which the kernel's RPMh transport exports (k27 0205): with the weak ones no vote would reach its sleep and wake sets.
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O" --externalize armcpu_spi_attach --externalize armcpu_spi_count \
+  --externalize sm8750_rpmh_drv2_owner --externalize piano_rpmh_record_active_locked \
   --externalize native_gop_handoff_call --externalize native_gop_handoff_memory --externalize native_gop_handoff_closed
 python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
   --library-prefix _native_gop_handoff_call --library-prefix _native_gop_handoff_memory --library-prefix _native_gop_handoff_closed \

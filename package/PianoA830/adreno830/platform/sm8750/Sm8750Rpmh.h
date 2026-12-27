@@ -319,13 +319,6 @@ int Sm8750RpmhAdspIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request
 /* Query one validated cmd-db resource's current DRV-2 vote. Only the transport
  * registers are written. *data receives CMD_RESP_DATA on success. */
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *drv2, uint32_t addr, uint32_t *data, Sm8750RpmhResult *result);
-/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): the ACTIVE TCSes' standing words, read from TCS RAM under the
- * DRV-2 lock (reads only: no command is sent, no transport register is written): every BCM address (slave 5) that
- * TCS 0..2 carries, with the LAST word read for it, in first-seen order, keeping the addresses whose last word still
- * votes (the valid bit or a vote stands; a commit-only or zero word is history, not a standing vote). Returns the
- * count written to `out` (at most `max`; a further distinct address stops the walk, `result`->step = StepSelect),
- * 0 when the lock was not taken or the version / layout is not the expected one (`result`->step says where). */
-uint32_t Sm8750RpmhAmcBcm(const Sm8750RpmhIo *drv2, Sm8750RpmhCmd *out, uint32_t max, Sm8750RpmhResult *result);
 int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, Sm8750RpmhResult *result);
 
 /* Install/replace one CPU peak-only overlay on the same HLOS voter. Null
@@ -334,13 +327,8 @@ int Sm8750RpmhSend(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request, S
 int Sm8750RpmhCpuIcc(const Sm8750RpmhIo *drv2, const Sm8750RpmhRequest *request,
     uint32_t mask_votes, Sm8750RpmhResult *result);
 
-/* The caller holds the DRV-2 lock. Reclaim a completed, retained BCM request
- * through its normal completion path. Busy means it still owns the slot. */
-int Sm8750RpmhReapPendingLocked(const Sm8750RpmhIo *drv2, int *reaped);
-
-/* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, defined weak in
- * every user (this file and SOC kits/Sm8750Platform/Rpmh.h for the touch votes), so the kernel
- * link keeps a single copy: 0 = free, any other value = owner. Acquire swaps 0 for `owner`
+/* DRV-2 lock (ARCHITECTURE 4.3.4). One 32-bit word, `sm8750_rpmh_drv2_owner`, the kernel's (k27 0205): its own
+ * transport, the sleep and wake sets' flush and this engine take it: 0 = free, any other value = owner. Acquire swaps 0 for `owner`
  * atomically, waiting 10 us between tries, at most 2 s; release stores 0. Must not be held
  * across Sm8750RpmhWriteActive or Sm8750RpmhReadActive, which take it themselves.
  * `waits` (optional) gets the 10 us waits. */

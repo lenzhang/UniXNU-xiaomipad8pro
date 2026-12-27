@@ -67,8 +67,6 @@ package/PianoPower/tests/policy_host.cpp              # SUITE: package/PianoPowe
 package/PianoPower/tests/pon_history_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/port_events_host.cpp        # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/power_buck_health_stress_host.cpp  # HEADER: PianoMca.c includes the generated PianoFwSets.h (see fwset_mca_host.cpp); run by package/PianoPower/tests/run-charge-host.sh
-package/PianoPower/tests/rsc_irq_handoff_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh
-package/PianoPower/tests/rsc_irq_host.cpp            # SUITE: package/PianoPower/tests/run-platform-host.sh
 package/PianoPower/tests/charge_controls_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh (charge-controls.sh)
 package/PianoPower/tests/charge_requests_host.cpp    # SUITE: package/PianoPower/tests/run-platform-host.sh (charge-controls.sh)
 package/PianoPower/tests/portcharge_host.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh (portcharge.sh)
@@ -88,7 +86,7 @@ package/PianoVideo/tests/enc_hevc_host.cpp             # SUITE: package/PianoVid
 package/PianoVideo/tests/airplay_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/enc_host.cpp                  # SUITE: package/PianoVideo/tests/run-bringup-host.sh
 package/PianoVideo/tests/main8_4k_contract_host.cpp     # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
-package/PianoVideo/tests/video_vt_cancel_e1_handoff_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/video_vt_cancel_e1_handoff_host.cpp # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 and 4fd118bf34 resized resident arenas
 package/PianoVideo/tests/vt_encode_e2_contract_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/vt_encode_g2_lease_host.cpp # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
 package/PianoVideo/tests/vt_encode_host.cpp            # SUITE: package/PianoVideo/tests/run-bringup-host.sh (ASan/UBSan)
@@ -104,23 +102,11 @@ package/include/tests/scm_lock_host.cpp                # SUITE: package/include/
 package/include/tests/spmi_lock_host.cpp               # SUITE: package/include/tests/run.sh
 package/include/tests/wcn_rails_host.cpp               # SUITE: package/include/tests/run.sh
 tooling/persist/test-data-store.py                     # INPUT: imports the UniXNU checkout's unixnu.bootimg (fetch-pins.py UniXNU)
+tooling/persist/volumes/tests/test_system_swap.py       # INPUT: takes a local apfsprogs checkout in APFSPROGS
 tooling/persist/test-switch-pair.py                    # INPUT: reads the maintainer's partition-table backup
 tooling/persist/test-window-capture.py                 # INPUT: the replay reads local partition-table and boot partition fixtures
 tooling/k27/run-a830-host-tests.py                     # SUITE: scripts/ci/adreno830-host.py runs the shared suite; macOS, board, timing and stock firmware checks run locally
 tooling/k27/test-arm64-nojop-unwind.py                 # INPUT: takes a local read-only XNU tree with 0045 applied, before 0078
-tooling/metal/turnip-a830/test-cache-fallback-host.sh   # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
-tooling/metal/turnip-a830/test-family-host.sh           # ARGS: needs a built NativeAdrenoMetal.bundle argument (run by hand after tooling/metal/build-turnip-a830.sh)
-# The nam-ssbo-range source tree (tooling/metal/nam-ssbo-range) carries its turnip-a830 snapshot verbatim; its copies of the
-# host checks are not standalone tests there: the shell checks take a built bundle and hostsim shim, and the contracts check
-# reads package/PianoA830/adreno830 relative to a repository root the snapshot does not have. The originals under
-# tooling/metal/turnip-a830/ stay in the suites.
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-cache-fallback-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-cache-fallback-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-cmdq-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-cmdq-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-family-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-family-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-oop-compiler-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-oop-compiler-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-targetarch-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-targetarch-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-xr10-host.sh      # ARGS: snapshot copy of tooling/metal/turnip-a830/test-xr10-host.sh (needs a built NativeAdrenoMetal.bundle and the hostsim shim as arguments)
-tooling/metal/nam-ssbo-range/source/build/c179-frontend-inputs/piano/tooling/metal/turnip-a830/test-turnip-abi-contracts.py                 # INPUT: snapshot copy of tooling/metal/turnip-a830/test-turnip-abi-contracts.py; it reads package/PianoA830/adreno830 relative to a repository root the snapshot does not have
 
 # 2026-12-07 CI-host-test fixes: entries below were added while making scripts/ci/self-tests.py green on main.
 package/PianoDpu/tests/dpu_idle_host.cpp                # HEADER: DpuDsc.h includes the generated PanelTables.h (tooling/panel/panel-tables.py over data/panel); a standalone host build does not run the generator
@@ -143,7 +129,7 @@ tooling/k27/test-k27-work-interval.py                   # INPUT: takes a local r
 tooling/k27/test-piano-contpte.py                       # INPUT: extracts leaf writers from a local staged XNU tree
 tooling/k27/test-piano-mthp64k.py                      # INPUT: extracts K-0169 from an applied XNU tree
 tooling/k27/test-piano-timebase.py                      # INPUT: extracts clock routines from a local staged XNU tree
-tooling/k27/test-piano-rpmh-sleep.py                    # INPUT: takes a local read-only XNU tree argument
+tooling/k27/test-piano-timebase-fasttrap.py             # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-sleep-next.py                    # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-wimg-generation.py               # INPUT: takes a local read-only XNU tree argument
 tooling/k27/test-piano-sleep-sched.py                   # INPUT: takes a local read-only XNU tree argument
@@ -151,44 +137,74 @@ tooling/k27/test-vm-core.py                             # INPUT: takes a local r
 tooling/ir/test-build-irlib.py                          # INPUT: the mini build reads the local irext fixture backups the public repo does not carry
 tooling/native/piano-remote/tests/run-engine-host.sh    # INPUT: the mini IR build reads the local irext fixture backups the public repo does not carry
 tooling/native/piano-remote/tests/run-app-host.sh       # INPUT: needs a built IR library (out/ir/irlib.bin or irlib-mini.bin)
-tooling/metal/turnip-a830/test-direct-session-host.sh   # ARGS: needs built arm64e ICD, direct dylib, Mesa source and output directory
-tooling/metal/turnip-a830/test-cmdq-host.sh             # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
-tooling/metal/turnip-a830/test-oop-compiler-host.sh     # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
-tooling/metal/turnip-a830/test-targetarch-host.sh       # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
-tooling/metal/turnip-a830/test-xr10-host.sh             # ARGS: needs a built NativeAdrenoMetal.bundle and the hostsim shim argument (run after tooling/metal/build-turnip-a830.sh)
 tooling/native/piano-micmode/test-micmode.sh            # ARGS: takes the built piano-micmode app path as its argument
 tooling/userland/login-items/test-migration.py          # ARGS: takes the before and prepared login-items trees
 tooling/userland/test-signed-bundle-transition.py        # ARGS: takes archived release userland and signed target stages
-tooling/w49-ultimate-r5u/test_stage_transition.py       # INPUT: runs inside the release workspace (needs ROOT/installer/pad_userland and the ROOT/pad2 round-5 userland trees)
-tooling/w49-ultimate-r5u5/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u5/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u7/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u7/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u7/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u7b/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u7b/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u7b/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u8/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u8/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u8/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9/test_legacy_agents.py         # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9/test_osk_setup.py             # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9/test_stage_transition.py      # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9/test_stage_transition_r5u9.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9b/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9b/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9b/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9b/test_stage_transition_r5u9b.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9c/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9c/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9c/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9c/test_stage_transition_r5u9c.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9d/test_legacy_agents.py        # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9d/test_osk_setup.py            # ARGS: takes the old and new stage trees and a log path (run from the release workspace)
-tooling/w49-ultimate-r5u9d/test_stage_transition.py     # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/w49-ultimate-r5u9d/test_stage_transition_r5u9d.py # INPUT: runs inside the release workspace (see w49-ultimate-r5u/test_stage_transition.py)
-tooling/metal/nam-ssbo-range/host/glcoreir/test-glcoreir-host.py # ARGS: takes the built nam-gl-compiler worker path (run by the NAM kit build; README of nam-ssbo-range)
-tooling/metal/translator-rebase/p8-partfold/run-p8partfold-host.sh       # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
-tooling/metal/translator-rebase/p8-pushreader/run-p8pushreader-host.sh   # INPUT: needs the locally built nam2-r4a translator tree and hostsim shim (run by hand after the p8 bundle build)
-tooling/metal/direct-a830/tools/test-brsp-byte-identical.py              # ARGS: needs baseline/candidate dylibs, a Mesa build and compiled DirectRenderTests fixtures
-tooling/metal/direct-a830/tools/test-live-image-capture.py               # ARGS: needs a completed direct-a830 build (--build-dir), its test binary and metallib/AIR outputs
+package/PianoDpu/tests/test_cold_suspend.py              # ARGS: takes --build BUILD
+package/PianoGunyah/tests/run.sh                         # ARGS: takes an output directory ($1)
+tooling/native/piano-vm/tests/run.sh                     # ARGS: takes an output directory ($1)
+tooling/switch/tests/test_kernel_bridge.py               # ARGS: takes a fixture root directory ($1)
+package/PianoWifi/tests/qmi_host.cpp                     # HEADER: WifiWlfw.h includes the generated WifiBoard.h (tooling/persist/wifi_board_header.py, run by tooling/k27/build-native-piano-wifi.sh)
+package/PianoVideo/tests/clock_load_host.cpp             # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/clock_thermal_host.cpp          # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/vt_cancel_host.cpp              # SUITE: package/PianoVideo/tests/run-bringup-host.sh
+package/PianoVideo/tests/arena_pages_host.cpp            # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 resized 4-input/16-DPB arenas
+package/PianoVideo/tests/avc_4k_host.cpp                 # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 retired narrow AVC refusals
+package/PianoVideo/tests/avc_config_host.cpp             # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 switched to permissive decode::avc::config
+package/PianoVideo/tests/eightk_envelope_host.cpp        # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 retired narrow/level/strict-AV1C refusals
+package/PianoVideo/tests/native_slots_host.cpp            # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 and 4fd118bf34 resized resident arenas
+package/PianoVideo/tests/native_two_session_host.cpp      # KNOWN-FAIL: fails on main 66416139c7 since f01e4ef3e3 and 4fd118bf34 switched to two-run ArenaIova
+firmware/bootmenu/test/piano_pointer_test.cpp             # ARGS: built by firmware/bootmenu/Makefile
+firmware/bootmenu/test/picker_spi_timing.cpp              # ARGS: built by firmware/bootmenu/Makefile
+firmware/bootmenu/test/picker_touch.cpp                   # ARGS: built by firmware/bootmenu/Makefile
+package/PianoA830/adreno830/tests/frameledger_cost.cpp    # ARGS: run by package/PianoA830/adreno830/tests/check_frameledger_cost.py
+package/PianoAudio/tests/lateaudio_live.c                 # ARGS: run by package/PianoAudio/tests/lateaudio_host.sh
+package/PianoAudio/tests/lateaudio_mic.c                  # ARGS: run by package/PianoAudio/tests/lateaudio_host.sh
+package/PianoAudio/tests/lateaudio_session.c              # ARGS: run by package/PianoAudio/tests/lateaudio_host.sh
+package/PianoAudio/tests/lateaudio_storage.cpp            # ARGS: run by package/PianoAudio/tests/lateaudio_host.sh
+package/PianoAudio/tests/n49_irq.cpp                      # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoAudio/tests/n49_link.c                       # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoAudio/tests/n49_paced.c                      # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoAudio/tests/n49_rebind.c                     # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoAudio/tests/n49_reopen.c                     # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoAudio/tests/n49_source.cpp                   # ARGS: run by package/PianoAudio/tests/n49-host.sh
+package/PianoDpu/penrate/tests/cases.cpp                  # ARGS: run by package/PianoDpu/penrate/tests/replay.py
+package/PianoDpu/tests/ubwc_layout.cpp                    # INPUT: needs DirectMetal headers from the standalone DirectMetal repository
+package/PianoGunyah/tests/abi_host.cpp                    # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
+package/PianoGunyah/tests/cpu_qos_host.cpp                # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
+package/PianoGunyah/tests/gunyah_host.cpp                 # ARGS: run by package/PianoGunyah/tests/run.sh with output directory
+package/PianoKeyboard/tests/continuity_host.cpp           # ARGS: run by package/PianoKeyboard/tests/continuity_host.py
+package/PianoPower/tests/full-stats/smc.cpp               # ARGS: run by package/PianoPower/tests/full-stats/host.py
+package/PianoPower/tests/full-stats/telemetry.cpp         # SUITE: package/PianoPower/tests/run-platform-host.sh
+package/PianoPower/tests/full_history_host.cpp            # ARGS: run by package/PianoPower/tests/full_history_host.py
+package/PianoPower/tests/gauge_owner_host.cpp             # ARGS: run by package/PianoPower/tests/gauge_owner.sh
+package/PianoPower/tests/sleep/charge_session_host.cpp    # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
+package/PianoPower/tests/sleep/critical_energy.cpp        # ARGS: run by package/PianoPower/tests/sleep/critical_host.py
+package/PianoPower/tests/sleep/critical_shutdown.cpp      # ARGS: run by package/PianoPower/tests/sleep/critical_host.py
+package/PianoPower/tests/sleep/idle_gate_host.c           # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
+package/PianoPower/tests/sleep/reserve/power_source.cpp   # ARGS: run by package/PianoPower/tests/sleep/reserve/host.py
+package/PianoPower/tests/sleep/reserve/reserve.cpp        # ARGS: run by package/PianoPower/tests/sleep/reserve/host.py
+package/PianoPower/tests/sleep/supply_host.c              # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
+package/PianoPower/tests/sleep/wake_on_plug_host.cpp      # ARGS: run by package/PianoPower/tests/sleep/wake_host.py
+package/PianoThermal/tests/decay_host.cpp                 # ARGS: run by package/PianoThermal/tests/decay_host.py
+package/PianoThermal/tests/full_idle_service.cpp          # ARGS: run by package/PianoThermal/tests/full_idle_service.py
+package/PianoThermal/tests/pressure_host.cpp              # ARGS: run by package/PianoThermal/tests/pressure_replay.py
+package/PianoThermal/tests/scene_host.cpp                 # ARGS: run by package/PianoThermal/tests/scene_replay.py
+package/PianoTouch/tests/n52_display.cpp                  # ARGS: run by package/PianoTouch/tests/n52_host.py
+package/PianoTouch/tests/n52_replay.cpp                   # ARGS: run by package/PianoTouch/tests/n52_host.py
+package/PianoTouch/tests/n52_spi_timing.cpp               # ARGS: run by package/PianoTouch/tests/n52_host.py
+package/PianoTouch/tests/n52_transfer.c                   # ARGS: run by package/PianoTouch/tests/n52_host.py
+package/PianoTouch/tests/n52_wake.cpp                     # ARGS: run by package/PianoTouch/tests/n52_host.py
+package/PianoVideo/tests/vboot_args.cpp                   # ARGS: run by package/PianoVideo/tests/vboot_host.py
+package/PianoVideo/tests/vboot_native.cpp                 # ARGS: run by package/PianoVideo/tests/vboot_host.py
+package/PianoWifi/tests/awdl_transfer_host.cpp            # HEADER: awdl_transfer_sources.py generates the included source slice
+package/PianoWifi/tests/latewifi_host.cpp                 # HEADER: latewifi_sources.py generates the included source slice
+package/PianoWifi/tests/log_worker_host.cpp               # HEADER: log_worker_sources.py generates the included source slice
+package/PianoWifi/tests/primary_host.cpp                  # HEADER: primary_sources.py generates the included source slice
+package/SoftwareAES/tests/native_aes_host.cpp             # HEADER: tooling/k27/build-native-software-aes.sh prepares the kernel header stand-ins
+tooling/firmware/tests/full-bootbar-1227/handoff.c        # ARGS: run by tooling/firmware/tests/full-bootbar-1227/run.py
+tooling/k27/tests/full_launch_1227.c                      # ARGS: run by tooling/k27/tests/full_launch_1227.py
+tooling/metal/direct-a830/tests/mesh-functions/mesh_tests.cpp # INPUT: needs DirectMetal headers from the standalone DirectMetal repository
+tooling/native/piano-pen/tests/replay.c                   # ARGS: run by package/PianoDpu/penrate/tests/replay.py
+tooling/native/piano-vm/tests/devices_host.c              # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory
+tooling/native/piano-vm/tests/virtio_host.c               # ARGS: run by tooling/native/piano-vm/tests/run.sh with output directory

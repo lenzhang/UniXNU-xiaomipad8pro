@@ -216,12 +216,8 @@ constexpr uint32_t kH2xEnable = 1, kSoftIntH2a = 1;                 // HOST2XTEN
 constexpr uint32_t kHfiResponseMs = 1000;                           // HW_RESPONSE_TIMEOUT_VALUE
 
 // ------------------------------------------------------------------------------------------------------------- RPMh (V1)
-// The AOP command database (DT aop-cmd-db@81c60000, 0x20000, no-map) and the apps RSC's DRV-2 (DT rsc@16500000 "drv-2" at 0x16520000,
-// tcs-offset 0xd00, tcs-distance 0x2a0, three ACTIVE TCSes first): the same constants as PianoA830's Sm8750Rpmh.h and PianoWifi.
+// The AOP command database (DT aop-cmd-db@81c60000, 0x20000, no-map).
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
-constexpr uint32_t kRscTcsBlock = 0xd00, kRscTcsStride = 0x2a0;
-constexpr unsigned kRscActiveTcs = 3;
 // The resources (rpmhpd.c sm8750: mxc "mxc.lvl", mmcx_w_cx_parent "mmcx.lvl"; interconnect sm8750.c: BCM "MM1", enable_mask BIT(0)).
 constexpr const char *kArcMxc = "mxc.lvl", *kArcMmcx = "mmcx.lvl", *kBcmMm1 = "MM1";
 // Corners (RPMH_REGULATOR_LEVEL_*; DT rpmhpd opp table): what V1-V3 need. VIDEO_CC itself: MMCX and MXC at low_svs (its
@@ -245,7 +241,7 @@ static_assert(kOppMxcNeed[0] == kMxcNeed && kOppMmcxNeed[0] == kMmcxNeed, "OPP 0
 // CPUs' own traffic, so necessarily on), SH0/MC0/ACV (DDR: PianoA830's host vote or the boot's, both above anything V1-V3 move) and
 // CN0 (cpu-cfg: keepalive) are not voted here (docs/drivers/video.md section 12.1).
 constexpr uint32_t kBcmMm1On = 0x60000001, kBcmMm1Off = 0x40000000;
-constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": PianoVideo in sm8750_rpmh_drv2_owner
+constexpr uint32_t kDrv2Tag = 0x56494445;                           // "VIDE": PianoVideo in the shared multimedia votes
 
 // ------------------------------------------------------------------------------------------------- the firmware file (V2)
 // Read at run time through the shared firmware loader (package/include/PianoFirmware.h, docs/kc-space.md §6) against the pin the
@@ -258,6 +254,8 @@ constexpr uint8_t kFirmwareSha256[32] = {   // xiaomipad-8pro-mainline firmware/
     0xc3, 0x10, 0x48, 0x1e, 0x01, 0x7f, 0xa6, 0xb8, 0x2e, 0x0c, 0xe6, 0xcb, 0xb9, 0xea, 0xe0, 0x1b};
 constexpr uint32_t kScmPilShutdownCmd = 0x06;                       // QCOM_SCM_PIL_PAS_SHUTDOWN
 constexpr uint32_t kScmMpVideoVarArgs = 4;                          // QCOM_SCM_ARGS(4, VAL, VAL, VAL, VAL)
+constexpr uint32_t kPcPollUs = 2500, kPcStepUs = 250;   // iris_vpu_prepare_pc: readl_poll_timeout(.., 250, 2500)
+constexpr uint32_t kRemoteStateSuspend = 0;
 constexpr uint32_t kRemoteStateResume = 1; // iris_set_hw_state: qcom_scm_set_remote_state(resume, 0)
 
 // ------------------------------------------------------------------------------------------------------ the SMMU bank (V3)

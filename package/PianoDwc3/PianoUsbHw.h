@@ -86,7 +86,8 @@ constexpr uint8_t kRptForceEn5 = 0xe8, kRptForceVal5 = 0xed, kRptClk19p2 = 1u <<
 constexpr uint8_t kRptTuneFirst = 0x50, kRptTuneLast = 0x5b;
 // RPMh (apps_rsc, DT rsc@16500000, qcom,drv-id 2): this processor's DRV at 0x16520000, its TCS block +0xd00; the AOP command
 // database at 0x81c60000 + 0x20000 (package/PianoKeyboard, package/PianoBluetooth: the same addresses, hardware-verified there).
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000, kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint32_t kRscTcsBlock = 0xd00;
+constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
+// apps DRV-2, for PianoDp's MMCX vote and read-back (Sm8750Rpmh.c, which records it with the kernel); PianoDwc3 votes through the kernel
+constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
 
 }  // namespace pianohw

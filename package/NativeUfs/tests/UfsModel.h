@@ -419,6 +419,7 @@ static void doorbell (uint32_t value)
 
 static uint64_t io (unsigned op, uint64_t address, uint64_t value, void *)
 {
+  if (op <= 1) assert (hostPowerClocksUp ());   // a controller register with its clocks off stalls the bus
   if (op == 0) {
     if (address == 0x20 && m.exitAt && m.now >= m.exitAt) { reg (0x20) |= 0x20; m.exitAt = 0; }
     return m.registers.at (address / 4);
@@ -494,6 +495,10 @@ static void reset (Fault f = Fault::None)
   m.~Model ();
   new (&m) Model;
   m.fault = f;
+  gTestClocks = {};
+  gTestClockStuck = 0;
+  gTestClockRefused = false;
+  for (auto &branch : ufs_sleep_clocks::kBranches) gTestGcc[branch.pageOff >> 2] = 1;   // as UEFI leaves them: enabled and running
   m.attrs[2] = 0x11;                 // bCurrentPowerMode: active
   reg (0x00) = (1U << 23) | 0x1f;   // CAP: auto-hibernate, 32 request slots
   reg (0x34) = 1;                    // HCE

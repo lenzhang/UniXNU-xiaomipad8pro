@@ -65,5 +65,4 @@ python3 "$D/tooling/k27/check-kext-stack.py" "$O/PianoCamera.o" csidInterrupt --
 # PianoCamera.json, linked before PianoCamera in configs/k27-native-kexts.txt), resolved by the KC link.
 # From the kernel itself: ArmCpu's armcpu_spi_attach_masked (patches/armcpu/0007) and armcpu_spi_mask (in the pinned ArmCpu source).
 echo "PianoCamera: imports checked against $KERNEL (sha256 $(shasum -a 256 "$KERNEL" | cut -d' ' -f1))" >&2
-python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_mm_votes --library-prefix _piano_spmi_words >&2
+python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_mm_votes --library-prefix _piano_spmi_words >&2

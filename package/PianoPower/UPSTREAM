@@ -222,3 +222,11 @@ yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Cl
   GaugeOwner.h, PianoMca.{h,c} (owned fields), PianoBattery.cpp, PianoPower.cpp (the battery publication) and tests/power-source/,
   tests/gauge_owner*. Per revision and with the adaptations: NOTICE.full-gauge-1227.md. No battery authentication, OnePlus board,
   cell or charge data.
+
+System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. Commits 6ac2852dc15dce83abf14ab2b4f0ff7f34603329, ebb28e85adf32b3b162b1f52355ea0cc9848431c, 5067bf7cb992cb8f991e6a70ecb191d85d756c3d and
+4586f157cf269d80877cd8a681ea7f299dd8629e: drivers/soc/power/PianoPower/{PianoAdsp.cpp,PianoAdspFirmware.c} -> PianoAdsp.cpp, PianoAdspFirmware.c
+(the SoCCP's start and its D3 watch, the joined .mbn, the handover of the DSP's proxy votes, the drain of the doorbells after a wake).
+Changed: Piano's carveout (0x9ec00000 + 0x180000). PianoRscIrq.cpp and its tests are gone with the driver-side votes.
+The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
+the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.

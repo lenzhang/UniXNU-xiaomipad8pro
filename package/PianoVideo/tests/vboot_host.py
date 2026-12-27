@@ -36,7 +36,7 @@ run('vboot_args')
 # Keep this independent of its generated includes so both jobs may run concurrently.
 model = (tests / 'core_restart_host.cpp').read_text()
 prefix = model[:model.index('#include "core_restart_native.inc"')]
-prefix = prefix.replace('#include "core_restart_lock.inc"', section('struct NativeOp {', '\n};\n') + '\n};')
+prefix = prefix.replace('#include "core_restart_lock.inc"', section('bool gSystemSleeping;', '\n};\n') + '\n};')
 prefix = prefix.replace('#include "core_restart_owner.inc"', section('struct DirectTarget {', 'DirectChoice gLastDirectChoice;'))
 prefix = prefix.replace('struct KernelHw : Model {', 'struct KernelHw : Model {\n' +
                         section('  PianoFirmware fwFile', '  void sha256('))

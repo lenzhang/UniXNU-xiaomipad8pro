@@ -80,6 +80,7 @@
 #include "DpuPanel.h"
 #include "DpuSuspend.h"
 #include <PianoMmVotes.h>
+#include <PianoRpmhVote.h>          // the MMCX sleep value of a powered-off panel (k27 0205)
 #include "DpuBandwidth.h"
 #include "DpuModeSwitch.h"
 #include "DpuFlipKernel.h"

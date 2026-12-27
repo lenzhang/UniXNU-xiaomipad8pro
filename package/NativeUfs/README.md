@@ -85,7 +85,7 @@ ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 nativ
   MCQ is not used (no ITS in ArmCpu, and it needs a controller re-initialisation the takeover does not do).
   Host tests: `tests/CompletionIrq.cpp` (the model), `tests/CompletionIrqRace.cpp` (threads, also under TSan).
 - `gScratch` allocated at start (the KC has no gap for a 128 KiB `__bss`).
-- Power (`RootPower.h`, opt-in): `native-ufs-suspend=1` puts the link into Hibern8 for a system sleep and undoes everything on any
+- Power (`RootPower.h`): a system sleep puts the link into Hibern8 for a system sleep and undoes everything on any
   failure; `native-ufs-ahit=MS` the controller's auto-hibernate at run time. [docs/drivers/ufs.md](../../docs/drivers/ufs.md) §12.
 - Auto-hibernate with error recovery (`RootRecover.h`, 2026-11-29; off by default): `machdep.native_ufs_ahit` (live timer, ms),
   the auto-hibernate / UIC error rule at every poll, a link tier (Hibern8 exit) and a host reset (HCE, link start-up, power mode,

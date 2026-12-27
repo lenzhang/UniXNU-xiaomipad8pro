@@ -2,7 +2,7 @@
 // The production command, slot and queue path against the fault model (UfsModel.h): ShengUfs b11de87's tests/RootCommands.cpp (the
 // command path, the slots, quarantine) and UniXNU-Odin3 6d58c09's SM8750 link tests (MCQ guard, auto-hibernate off, Hibern8 exit,
 // aggregation off), unchanged in what they assert. UniXNU-piano: the same tests now run with the queue hold compiled in and
-// RootQueue.h's hostLinkCommand taking DME_HIBERNATE_ENTER too, which must change nothing here (native-ufs-suspend=0 is today's).
+// RootQueue.h's hostLinkCommand taking DME_HIBERNATE_ENTER too, which must change nothing here (no sleep).
 #include "UfsModel.h"
 
 // One release before every doorbell, a retry's too, and nothing of the payload written by the CPU after it; the response is read behind
@@ -309,7 +309,7 @@ int main ()
                         Fault::Tag, Fault::Residual, Fault::Underflow, Fault::Timeout, Fault::Fatal, Fault::StuckWithReply})
       checkReadBarriers (direct, fault);
   puts ("PASS: DMA barriers, 40 WRITE and 24 READ cases across bounce, direct, retry and faults");
-  // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
+  // No system sleep and native-ufs-ahit absent: nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   // combined13: the inherited command lists are logged once per bring-up from registers only (no write, no descriptor read)

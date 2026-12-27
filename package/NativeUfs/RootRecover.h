@@ -764,6 +764,7 @@ static int hostAh8ClockSet (uint32_t on)
 {
   if (on > 1) return 22;
   if (!gHost.ready || gHost.poisoned) return 5;
+  if (gPower.state != UfsPower::On || gHostHeld) return 16;             // EBUSY: a system sleep (its clocks are off)
   if (!gSnap.taken) hostRecoverSnapshot ();
   IOLockLock (gHost.lock);
   const uint32_t value = on ? (gSnap.vendor[7] | 0x3cU) : gSnap.vendor[7];
@@ -779,13 +780,14 @@ static int hostRecoverFormat (char *line, size_t size, uint32_t tx, Micros &&mic
 {
   const UfsRecoverState &r = gRecover;
   const uint64_t cold = recoverRead (r.cold), warm = recoverRead (r.warm);
+  const bool readable = gPower.state == UfsPower::On && !gHostHeld;     // else a system sleep has, or is taking, the clocks
   return snprintf (line, size, "ahit_ms=%llu ahit=%08x ah8_cfg=%08x ah8_clk=%u tx=%x h8_enter=%llu h8_exit=%llu ah8_errors=%llu "
                    "uic_errors=%llu uic_broken=%llu ah8_count_only=%u recover=%u armed=%u snapshot=%u recoveries=%llu healed=%llu link_ok=%llu reset_ok=%llu "
                    "failed=%llu requeued=%llu repolled=%llu auto_off=%llu tests=%llu last=%s last_why=%s last_us=%llu last_is=%08x "
                    "last_hcs=%08x last_db=%08x last_tx=%x last_uec=%08x/%08x/%08x/%08x/%08x cold=%llu cold_mean_us=%llu cold_max_us=%llu "
                    "warm=%llu warm_mean_us=%llu ah8_enters_inferred=%llu ah8_exits_inferred=%llu tx_fsm=%x",
-                   (unsigned long long) (ufsAhitMicros (gPower.ahitRuntime) / 1000), read32 (gHost.hc, 0x18), read32 (gHost.hc, 0xfc),
-                   gAh8Clk, tx, (unsigned long long) recoverRead (r.h8Enter), (unsigned long long) recoverRead (r.h8Exit),
+                   (unsigned long long) (ufsAhitMicros (gPower.ahitRuntime) / 1000), readable ? read32 (gHost.hc, 0x18) : 0,
+                   readable ? read32 (gHost.hc, 0xfc) : 0, gAh8Clk, tx, (unsigned long long) recoverRead (r.h8Enter), (unsigned long long) recoverRead (r.h8Exit),
                    (unsigned long long) recoverRead (r.ah8Errors), (unsigned long long) recoverRead (r.uicErrors),
                    (unsigned long long) recoverRead (r.uicBroken), r.ah8CountOnly ? 1U : 0U, r.mode, hostRecoverArmed () ? 1U : 0U, gSnap.taken ? 1U : 0U,
                    (unsigned long long) recoverRead (r.recoveries), (unsigned long long) recoverRead (r.healed),

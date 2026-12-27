@@ -83,10 +83,9 @@ using pianopower::Window;
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t piano_camera_stage = 0;
-// PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
-// PianoCamera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
+// PianoA830's lock word (Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
+// PianoCamera.json, so the KC link resolves it to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // The shared multimedia votes (package/include/PianoMmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
 extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[32];
@@ -114,8 +113,6 @@ struct Args {
   uint32_t faststart;      // piano-camera-faststart effective value (absent is 1); level 5 registers machdep.piano_camera_faststart
   bool faststartGiven;     // the token was on the boot line (0 or 1); it does not gate the level 5 registration
   uint32_t caf;            // piano-camera-caf (default 1): the initial value of machdep.piano_camera_caf
-  uint32_t irqOnly;        // piano-rpmh-irq-only (PianoRpmhIrqOnly.h): the RSC completion rule, read once at start
-  uint32_t rscIrq;         // piano-rsc-irq (PianoRscIrq.h): the TCS-done wake between the polls, read once at start
 };
 Args gArgs;
 char gPlanText[160];   // piano-camera-plan as given
@@ -300,8 +297,6 @@ void readArgs()
   // The front camera has no focus actuator (fixed focus): its part of this step is exposure for a close face.
   gArgs.frontPortrait = bootArg("piano-camera-front-portrait", gArgs.af) == 1;
   gArgs.caf = bootArg("piano-camera-caf", 1) == 0 ? 0 : 1;
-  gArgs.irqOnly = bootArg(PIANO_RPMH_IRQ_ONLY_ARG, 1);
-  gArgs.rscIrq = bootArg(PIANO_RSC_IRQ_ARG, 1);
   {
     // Governed default: absent is on (the installed value); the given bit still drives the machdep registration at level 5 together
     // with the level, so level 5 registers and prints the effective value whether or not the token was on the boot line.
@@ -566,50 +561,9 @@ void lockRelease(volatile uint32_t *word)
   __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-// --------------------------------------------------------------------------------------------------------------- RPMh DRV-2
-IOMemoryMap *gRscMap;
-uintptr_t gRscVa;
-Rsc gRsc;
-uint32_t rscRd(void *, uint32_t off) { return rd32(gRscVa + kRscTcsBlock + off); }
-void rscWr(void *, uint32_t off, uint32_t v)
-{
-  wr32(gRscVa + kRscTcsBlock + off, v);
-  dsb();
-}
-void rscSleep(void *, unsigned ms) { IOSleep(ms); }
-// K11 #7 (PianoRscIrq.h): the shared TCS-done line's wake word (SPI 5; PianoCamera wires the callbacks, the host tests
-// leave them null). rscWakeLive is the boot argument's AND the shared state: the sleeps run without the line.
-uint32_t rscWakeNow(void *) { return pianorsc::now(); }
-int rscWakeWait(void *, uint32_t seen, unsigned ms) { return pianorsc::wait(seen, ms); }
-int rscWakeLive(void *) { return gArgs.rscIrq && pianorsc::live(); }
-bool rscArm(void *, uint32_t bit) { return piano_rsc_irq_arm(bit); }
-void rscDisarm(void *) { piano_rsc_irq_disarm(); }
-void rscFinish(void *, uint32_t completed) { piano_rsc_irq_finish(completed); }
-const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep, rscWakeNow, rscWakeWait, rscWakeLive, rscArm, rscDisarm, rscFinish};
-bool mapRsc()
-{
-  if (gRscVa) return true;
-  stackCheck("DRV-2's mapping");
-  IODeviceMemory *m = IODeviceMemory::withRange(kRscDrv2, kRscDrv2Bytes);
-  gRscMap = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  if (!gRscMap) {
-    note("rsc: cannot map apps DRV-2 (%#llx)", (unsigned long long)kRscDrv2);
-    return false;
-  }
-  gRscVa = uintptr_t(gRscMap->getVirtualAddress());
-  const uint32_t id = rd32(gRscVa);
-  gRsc.layout = pianokeyboard::rscLayout(id);
-  gRsc.irqOnly = gArgs.irqOnly;
-  gRsc.rscIrq = gArgs.rscIrq;
-  note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x%s, %d completions without a wake so far", id, (id >> 16) & 0xff,
-       (id >> 8) & 0xff, kRscTcsBlock, gArgs.rscIrq ? ", tcs-done wake on" : ", piano-rsc-irq=0: the 1 ms sleeps", gRsc.guard.total);
-  return true;
-}
-
 // ------------------------------------------------------------------ the shared multimedia votes (PianoMmVotes.h): MXC, MMCX, MM1
 // This kext is the helper's camera client: CAMCC's domains (levels 2 and 3), MM1 for the camera NoC (level 3). The resources from
-// the cmd-db copy (the helper's reader), each transaction one TCS on apps DRV-2 under the DRV-2 lock (rpmhSend).
+// the cmd-db copy (the helper's reader), each request through the kernel's RPMh transport (rpmhSend).
 PianoMmArc gArc[2];   // mxc.lvl, mmcx.lvl
 uint32_t gMm1Addr;
 int gMmLookup = 1;    // 1 not looked up, 0 found, negative missing
@@ -641,24 +595,10 @@ uint32_t mmAddress(void *, unsigned r) { return r == PIANO_MM_MXC ? gArc[0].addr
 int mmLevel(void *, unsigned r, uint32_t vlvl, uint32_t *hlvl) { return r < 2 ? piano_mm_arc_level(&gArc[r], vlvl, hlvl) : -3; }
 int mmSend(void *, const PianoMmCmd *cmds, unsigned n)
 {
-  if (!mapRsc()) return -19;
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-  if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, 200000)) {
-    note("rsc: the DRV-2 lock stayed held by %#x for 2 s: the shared votes not sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-    return -16;
-  }
   RpmhCmd c[3];
   for (unsigned i = 0; i < n && i < 3; ++i) c[i] = {cmds[i].addr, cmds[i].data};
-  VrmResult res;
-  const int rc = rpmhSend(gRsc, gRscIo, c, n, res);
-  lockRelease(&sm8750_rpmh_drv2_owner);
-  if (res.tcs >= 0 && !res.done)   // once: what CMD_STATUS still said, now that it can no longer decide completion
-    note("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x %#x %#x", res.tcs, res.irq, res.status[0],
-         res.status[1], res.status[2]);
-  note("rsc: shared votes: %u command(s) (%#x=%#x%s) through TCS %d %s after %u ms", n, c[0].addr, c[0].data, n > 1 ? ", ..." : "", res.tcs,
-       res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waited);
+  const int rc = rpmhSend(c, n);
+  note("rsc: shared votes: %u command(s) (%#x=%#x%s) %s (%d)", n, c[0].addr, c[0].data, n > 1 ? ", ..." : "", pianoRpmhResult(rc), rc);
   return rc;
 }
 void mmSleep(void *, uint32_t ms) { IOSleep(ms); }
@@ -921,24 +861,11 @@ class Ops {
   int vrm(unsigned rail, const VrmCmd *cmds, unsigned n)
   {
     const uint32_t base = survey ? survey->rails[rail].address : 0;
-    if (!base || !mapRsc()) {
-      note("rsc: %s: no RPMh address (or no DRV-2 mapping), nothing sent", kRails[rail].cmdDb);
+    if (!base) {
+      note("rsc: %s: no RPMh address, nothing sent", kRails[rail].cmdDb);
       return -19;
     }
-    uint32_t waits = 0;
-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    if (held) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-    if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, 200000)) {
-      note("rsc: the DRV-2 lock stayed held by %#x for 2 s: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
-           kRails[rail].cmdDb);
-      return -16;
-    }
-    VrmResult res;
-    const int rc = vrmSend(gRsc, gRscIo, base, cmds, n, res);
-    lockRelease(&sm8750_rpmh_drv2_owner);
-    if (res.tcs >= 0 && !res.done)   // once: what CMD_STATUS still said, now that it can no longer decide completion
-      note("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x %#x %#x", res.tcs, res.irq, res.status[0],
-           res.status[1], res.status[2]);
+    const int rc = vrmSend(base, cmds, n);
     char line[120] = {};
     size_t at = 0;
     for (unsigned i = 0; i < n && at < sizeof line - 24; ++i) {
@@ -950,8 +877,7 @@ class Ops {
       }
       at += size_t(written);
     }
-    note("rsc: %s (%#x): %s through TCS %d %s after %u ms", kRails[rail].cmdDb, base, line, res.tcs,
-         res.done ? "completed" : rc == -16 ? "NOT sent (no idle TCS)" : "NOT completed (left in flight, not used again)", res.waited);
+    note("rsc: %s (%#x): %s %s (%d)", kRails[rail].cmdDb, base, line, pianoRpmhResult(rc), rc);
     return rc;
   }
   int pmic(unsigned rail, RailState &r)
@@ -1572,7 +1498,6 @@ IOService *PianoCamera::probe(IOService *provider, SInt32 *score)
 bool PianoCamera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  piano_rsc_irq_start();
   note("start: piano-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
        "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",
        gArgs.level, gArgs.sensor, gArgs.rearBus ? "gpio" : "cci", gArgs.mclk24, gArgs.cciKhz, gArgs.halfUs, gArgs.pull, gArgs.blind,

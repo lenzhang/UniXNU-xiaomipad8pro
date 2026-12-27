@@ -3,8 +3,8 @@
 # keyboard/pointer HID devices, with piano-usb-net=1 the CDC-NCM network function and its PianoUsbNet Ethernet controller;
 # docs/drivers/usb-device-debug.md) as a k27 native kext: the host tests first (package/PianoDwc3/tests/run.sh), then the objects in
 # out/native-kexts/PianoDwc3 for tooling/k27/kext/PianoDwc3.json. Inert without the boot argument piano-usb.
-# The cold start (UsbCold.h, piano-usb-cold) takes PianoA830's two lock words (sm8750_gcc_vote_owner, sm8750_rpmh_drv2_owner): PianoA830
-# is a library of the descriptor and links first (configs/k27-native-kexts.txt); its VRM transaction is PianoBluetooth's BtRpmh.h and
+# The cold start (UsbCold.h, piano-usb-cold) takes PianoA830's GCC lock word (sm8750_gcc_vote_owner): PianoA830
+# is a library of the descriptor and links first (configs/k27-native-kexts.txt); its VRM votes go through the kernel (PianoBluetooth's BtRpmh.h) and
 # its Type-C read PianoPower's ChargerPmic.h (both included, header only).
 #   environment: PIANO_K27_SDK (or legacy PIANO_K27_TREE),
 #                K27_OBJ (default k27-native-obj), K27_KERNEL (the kernel the KC links: its USB log producer, the import check; required)
@@ -63,7 +63,7 @@ esac
   --library-prefix __ZN19IONetworkController --library-prefix __ZNK19IONetworkController --library-prefix __ZN15IONetworkMedium \
   --library-prefix __ZN18IONetworkInterface --library-prefix __ZN19IOEthernetInterface \
   --library-prefix __ZN18IOBasicOutputQueue \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_spmi_words | cut -c1-160
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_spmi_words | cut -c1-160
 # The standalone build also checks the descriptor's extra vtables by linking PianoDwc3 with its dependencies.
 # A problem slot fails the build. Skipped without the kernel, KC base or library objects.
 A830=$D/out/k27/kext/PianoA830.json

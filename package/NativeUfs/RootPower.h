@@ -3,10 +3,10 @@
 // docs/drivers/ufs.md §12). Included after RootQueue.h and RootCommands.h; shared with the host harness (tests/), whose port
 // supplies the MMIO, the clock, the locks, IOSleep, hostPowerMicros, hostPowerLog and hostPowerPanic.
 //
-//   native-ufs-suspend=1  a system sleep (setPowerState off): hold the queue, drain it, SYNCHRONIZE CACHE when a window takes
+//   a system sleep (setPowerState off): hold the queue, drain it, SYNCHRONIZE CACHE when a window takes
 //                         writes, auto-hibernate off, the link into Hibern8; a wake (on): Hibern8 exit, a NOP OUT, auto-hibernate
 //                         as before, the queue released. Any failure before the link is down aborts NativeUfs's part: everything is
-//                         put back as it was (link active, queue released) and the system sleeps with UFS up, today's behaviour. A
+//                         put back as it was (link active, queue released) and the sleep is cancelled (ufsCancelWanted). A
 //                         wake that cannot bring the link back is logged at every attempt, retried, and ends in a panic (the root
 //                         disk is gone; every acknowledged write is on the medium: FUA, and the sync before the link went down).
 //   native-ufs-ahit=MS    runtime auto-hibernate: the controller puts the link into Hibern8 after MS ms without a command and
@@ -19,9 +19,12 @@
 //   UIC 0x17 DME_HIBERNATE_ENTER / 0x18 DME_HIBERNATE_EXIT: UCCS (IS bit 10) with UCMDARG2[7:0] = 0, then UHES (IS bit 6) / UHXS
 //   (bit 5), and HCS.UPMCRS (bits 10:8) = 1 PWR_LOCAL (what ufshcd_uic_pwr_ctrl requires of both); entered with the doorbells clear.
 //   MPHY TX_FSM_STATE (attribute 0x41, TX lane 0) = 1: the lane is in HIBERN8 (ufs-qcom's check of a hibernated link).
-// NativeUfs holds no clock, GDSC, regulator, RPMh or interconnect vote: UEFI's UFS driver left the controller, the PHY and their
-// clocks on, and nothing here writes GCC, TCSR, the PHY or the PMIC (GccUfs.h). In Hibern8 they stay as UEFI left them
-// (docs/drivers/ufs.md §12.3 lists them).
+// NativeUfs holds no GDSC, regulator or RPMh vote: UEFI's UFS driver left the controller, the PHY and their clocks on. While the link
+// is in Hibern8 for a system sleep the nine GCC branch clocks UEFI left enabled are gated (UfsSleepClocks.h), and the wake enables them
+// again before the first controller register is read. With gcc_aggre_ufs_phy_axi_clk left on, aggre1_noc never accepts idle once the
+// kernel's sleep set withdraws its vote, and the AOP stalls until the hardware watchdog resets the board
+// (onepluspad-2pro-macos bcd8c38c111635e1de8b797c643b2a3cbf01a1e3, BSD-2-Clause-Patent). The GDSCs, the TCSR reference clock, the PHY and
+// the PMIC stay as UEFI left them (docs/drivers/ufs.md §12.3).
 
 // UniXNU-piano 2026-11-29 (ufs-ahit): the link recovery (RootRecover.h, included after this file) as seen from a system sleep.
 #if defined(NATIVE_UFS_RECOVER) && NATIVE_UFS_RECOVER
@@ -33,8 +36,8 @@ static inline bool hostRecoverResumeReset (void) { return false; }
 #endif
 
 enum class UfsPower : uint32_t { On = 0, Suspended = 1, Failed = 2 };
-// Why the last suspend was aborted (2026-11-12, docs/power.md §3.7): native-ufs-suspend-cancel=1 asks the kernel (k27 0064,
-// piano-sleep-cancel=1) to cancel the whole system sleep for the kinds a sleep must not happen in: a power child's veto (the Data
+// Why the last suspend was aborted (docs/power.md §3.7): the kernel is asked to cancel the whole system sleep (k27 0064, 0207) for
+// the kinds a sleep must not happen in: a power child's veto (the Data
 // store not synced: data not yet safe), I/O still in flight, the cache not synced, a link that could not go into Hibern8 (or whose
 // state could not be read). A precondition (the transport not up, quarantined, a panic) is no reason: the disk is no worse asleep.
 enum class UfsAbort : uint8_t { None = 0, Precondition, Veto, InFlight, Sync, Link };
@@ -58,6 +61,7 @@ struct UfsPowerStatus {
   bool entered = false;              // the last suspend sent DME_HIBERNATE_ENTER (false: auto-hibernate had the link there)
   const char *lastStep = "", *lastWhy = "";
   uint64_t drainUs = 0, syncUs = 0, enterUs = 0, exitUs = 0, held = 0;
+  uint32_t clocksGated = 0;          // GCC branch clocks the last suspend gated (0 once the wake has them back)
 };
 static UfsPowerStatus gPower;
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
@@ -214,10 +218,12 @@ static bool hostLinkRestore (unsigned number, const char *what)
 static void hostLinkLost (unsigned number, const char *what)
 {
   gPower.state = UfsPower::Failed;
+  const bool readable = hostPowerClocksUp ();   // a clock that did not come back: no controller register answers
   static char text[300];
   snprintf (text, sizeof (text), "the UFS link did not come back (%s %u): %s: %s; IS %08x HCS %08x doorbell %08x; %u commands waited "
             "for it. Every write acknowledged before the sleep is on the medium.", what, number, gPower.lastStep, gPower.lastWhy,
-            read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x58), unsigned (gHoldWaits - gPower.held));
+            readable ? read32 (gHost.hc, 0x20) : 0, readable ? read32 (gHost.hc, 0x30) : 0,
+            readable ? read32 (gHost.hc, 0x58) : 0, unsigned (gHoldWaits - gPower.held));
   hostPowerPanic (text);
 }
 
@@ -296,15 +302,22 @@ static bool hostSuspend (void)
     gPower.enterUs = 0;
   }
   gPower.txAfter = tx;
+  step = "clock gate";
+  if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
+    IOLockUnlock (gHost.lock);
+    if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
+    linkTouched = true;
+    goto relink;
+  }
   IOLockUnlock (gHost.lock);
   hostOwnPark (true);
   gPower.state = UfsPower::Suspended;
-  hostPowerLog ("suspend %u: queue held and drained in %u ms, %s, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us; "
-                "%llu us in all", number, drained,
+  hostPowerLog ("suspend %u: queue held and drained in %u ms, %s, auto-hibernate %s, link %s (TX lane 0 %x -> %x) in %llu us, "
+                "%u clocks gated; %llu us in all", number, drained,
                 hostAnyWritable () ? "cache synced" : "nothing writable to sync",
                 gPower.ahitSaved ? "off for the sleep" : "was off",
                 gPower.entered ? "into Hibern8" : "already in Hibern8 (auto-hibernate)", gPower.txBefore, gPower.txAfter,
-                (unsigned long long) gPower.enterUs, (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
+                (unsigned long long) gPower.enterUs, gPower.clocksGated, (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));
   return true;
 
 relink:
@@ -337,12 +350,29 @@ aborted:
   return false;
 }
 
-// The wake: nothing to do unless the suspend left the link in Hibern8; else the link back (attempts logged), then the queue.
+// From a panic: later commands wait on no lock. A driver that panics after NativeUfs went to sleep finds the controller's clocks gated,
+// and the log write reads the controller: they come back first. false: they did not, and no command may be tried.
+static bool hostPanicEnter (void)
+{
+  gHostPanic = true;
+  const char *why = "";
+  return hostPowerRestoreClocks (&why);
+}
+
+// The wake: nothing to do unless the suspend left the link in Hibern8; else its clocks (before any controller register), the link back
+// (attempts logged), then the queue.
 static bool hostResume (void)
 {
   if (gPower.state != UfsPower::Suspended) return gPower.state == UfsPower::On;
   const unsigned number = gPower.suspends;
   const uint64_t t0 = mach_absolute_time ();
+  const char *clockWhy = "";
+  if (!hostPowerRestoreClocks (&clockWhy)) {
+    gPower.lastStep = "clock restore"; gPower.lastWhy = clockWhy;
+    hostLinkLost (number, "resume");
+    return false;
+  }
+  gPower.clocksGated = 0;
   if (!hostLinkRestore (number, "resume")) {
     // ufs-ahit: with recovery armed (mode 2), one host reset before the panic (RootRecover.h).
     if (!hostRecoverResumeReset ()) {

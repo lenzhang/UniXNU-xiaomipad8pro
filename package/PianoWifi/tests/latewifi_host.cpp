@@ -109,6 +109,7 @@ struct Machine {
   bool linkUp = false, smmuBusy = false, btEnHigh = false;
   bool rail[PIANO_WCN_RAIL_COUNT] = {};
   unsigned powerUps = 0, railCuts = 0, cutsUnderPins = 0, windowsFreed = 0, freedLive = 0;
+  unsigned quiesced = 0, quiescedLate = 0, pcieDowns = 0, pcieDownsLive = 0;
   bool firmware = true;
   int powerUpAnswer = 0;
 } machine;
@@ -295,7 +296,19 @@ template <class R, class W, class Late>
 const char *detach(int, unsigned, R, W, Late) { return machine.smmuBusy ? "a transaction is outstanding" : nullptr; }
 }
 static int pcieDdrFloor(uint32_t) { return 0; }
-static void nocVote(bool) {}
+// The power-down's two ends at PCIe0 (their register order: pcie_sleep_host.cpp): the endpoint quiesced while its pads are still
+// up, the controller's clocks and power domains off only with both pads low and nothing left on the link.
+static struct { bool done, msiOff; ChipReset reset; } gQuiesce;
+static void chipQuiesce()
+{
+  ++machine.quiesced;
+  if (machine.linkUp && !wlanEnHigh()) ++machine.quiescedLate;
+}
+static void pcieDownNow()
+{
+  ++machine.pcieDowns;
+  if (wlanEnHigh() || (machine.io[1] & 3u) || machine.linkUp || machine.smmuBusy) ++machine.pcieDownsLive;
+}
 static bool sleepRailReleaseEnabled() { return gArgs.sleepOff == 2 && (gArgs.sleepRelease || gArgs.wcnSleepRelease); }
 static bool scanPowerAvailable() { return !gUserControl.radioStop() && gWakes == gSleeps; }
 static bool chipCleanupNeeded() { return gDmaBuffer || gDdrFloor.cleanupNeeded(gChipHeld); }
@@ -734,7 +747,7 @@ static void outstandingDmaAtSleepAndOff()
   machine.smmuBusy = true;
   at(2000, systemSleep);
   at(9000, [] { CHECK(gParkedFor == 0 && gDmaBuffer && gChipHeld); machine.smmuBusy = machine.linkUp = false; });
-  at(12000, [] { CHECK(gParkedFor == 1 && !gDmaBuffer && !gChipHeld); });
+  at(12000, [] { CHECK(gParkedFor == 1 && !gDmaBuffer && !gChipHeld && machine.quiesced && machine.pcieDowns == 1); });
   at(30000, systemWake);
   CHECK(restart() > 0 && clockMs == 30000);
   pass(8, false);
@@ -856,7 +869,7 @@ static void normalEnds()
   CHECK(restart() == -1 && gChipHeld && wlanEnHigh());
   pass(7, true);
   at(clockMs + 7000, [] { joinFromAirportd(4); });
-  CHECK(restart() == 7000);
+  CHECK(restart() == 7000 + kPerstDelayMs);   // the power-down holds PERST# before the power goes
   // A shutdown ends the ladder from any wait.
   pass(5, true);
   at(clockMs + 300, [] { gRadioStopped = 1; gRestartWake.kick(); });
@@ -1142,6 +1155,7 @@ int main()
     scenarioFailures = 0;
     begin();
     s.run();
+    CHECK(machine.pcieDownsLive == 0);
     std::printf("%s %s\n", scenarioFailures ? "FAIL" : "ok  ", s.name);
     failures += scenarioFailures != 0;
   }

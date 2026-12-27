@@ -138,6 +138,34 @@ static void hostIacrNotice (const char *detail)
 {
   hostPowerLog ("interrupt aggregation: %s", detail);
 }
+// The clock port over UfsSleepClocks.h itself: a GCC page whose branches answer as clk-branch.c expects.
+#include "../UfsSleepClocks.h"
+static ufs_sleep_clocks::State gTestClocks;
+static uint32_t gTestGcc[0x400];
+static uint32_t gTestClockStuck;     // a branch (its page offset) that never comes on
+static bool gTestClockRefused;       // the gate reports a failure after its rollback
+static ufs_sleep_clocks::Io testClockIo ()
+{
+  ufs_sleep_clocks::Io io;
+  io.hasGcc = true;
+  io.gccRead = [] (void *, uint32_t off) { return gTestGcc[off >> 2]; };
+  io.gccWrite = [] (void *, uint32_t off, uint32_t v) {
+    const bool on = (v & 1) && off != gTestClockStuck;
+    gTestGcc[off >> 2] = on ? v & ~0x80000000U : v | 0x80000000U;
+  };
+  io.delayUs = [] (void *, uint32_t) {};
+  return io;
+}
+static bool hostPowerGateClocks (const char **why, uint32_t *gated)
+{
+  *gated = 0;
+  if (gTestClockRefused) { *why = "UFS GCC clock did not halt"; return false; }
+  const bool ok = ufs_sleep_clocks::gate (testClockIo (), gTestClocks, false, why);
+  if (ok) *gated = ufs_sleep_clocks::gatedCount (gTestClocks);
+  return ok;
+}
+static bool hostPowerRestoreClocks (const char **why) { return ufs_sleep_clocks::ungate (testClockIo (), gTestClocks, why); }
+static bool hostPowerClocksUp () { return !gTestClocks.active && !gTestClocks.gatedMask; }
 #include "../RootPower.h"
 // RootRecover.h's port: one thread (the recovery's own commands are this thread's), no interrupt, the hold's linger noted.
 static IOLock *gRecoverLock = nullptr;

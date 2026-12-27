@@ -523,22 +523,6 @@ static inline unsigned piano_wcn_rails_put(PianoWcnRails *r, unsigned flags)
 #ifdef __cplusplus
 }
 
-// Under the DRV-2 lock, check the active TCSes for an unfinished write to the enable register.
-// A resume may use another TCS, but it must wait until a timed-out disable can no longer arrive.
-template <typename Read, typename Layout>
-static inline bool piano_wcn_vrm_enable_pending(Read read, const Layout &layout, uint32_t base)
-{
-    for (unsigned t = 0; t < 3; ++t) {
-        const uint32_t at = t * layout.tcsStride;
-        if (read(at + layout.status)) continue;
-        const uint32_t enabled = read(at + layout.cmdEnable);
-        for (unsigned c = 0; c < 16; ++c) {
-            if ((enabled & (1u << c)) && read(at + c * layout.cmdStride + layout.cmdAddr) == base + PianoWcnVrmEnable)
-                return true;
-        }
-    }
-    return false;
-}
 #endif
 
 // ----------------------------------------------------------------------------------------------------- the kernel side (C++ kexts)

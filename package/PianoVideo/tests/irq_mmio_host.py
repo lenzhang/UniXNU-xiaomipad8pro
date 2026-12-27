@@ -22,7 +22,7 @@ def include(name, source, first, after):
 
 kernel = video / "PianoVideo.cpp"
 include("spi.inc", video.parent / "common/PianoIrq.h", "struct SpiLine {", "\n// The stock workloop")
-include("iris.inc", kernel, "  pianoirq::SpiLine line", "  // PianoA830's DRV-2 owner")
+include("iris.inc", kernel, "  pianoirq::SpiLine line", "  int rpmhVote(")
 include("worker.inc", kernel, 'extern "C" uint32_t piano_video_native_arm(void) {',
         'extern "C" int piano_video_native_frame_release')
 binary = build / "irq_mmio_host"

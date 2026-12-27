@@ -54,7 +54,7 @@ static UsbSleep gSleep;
 enum : uint32_t { kAskNone, kAskOff, kAskOn };
 static uint32_t gSleepAsk, gSleepSeq, gSleepDone, gSnpsId;
 static uint64_t gWedgeSimAtMs;
-static bool gSleepHalted;
+static bool gSleepGated;
 static uint64_t nowNs() { return 0; }
 static bool quiesceDeviceIrq(uint32_t) { return drains; }
 static void clearDomainSession() {}
@@ -127,7 +127,7 @@ int main()
   CHECK(sleepStep() && did == Order{"awake"});
   for (unsigned n = 1; n <= 2; ++n) {
     did.assign(1, "awake");
-    CHECK(!ask(kAskOff) && gSleepDone == gSleepSeq && gSleepHalted);
+    CHECK(!ask(kAskOff) && gSleepDone == gSleepSeq && gSleepGated);
     CHECK(did == (Order{"awake", "halted", "gated"}) && !glueClocked() && !(gRefs[0] & 1) && !(gRefs[1] & 1));
     CHECK(!sleepStep() && did.size() == 3);                            // a kick while asleep touches nothing
     CHECK(!gSleep.qscratchWrite(pianohw::kQsHsPhyCtrl, 7, false));     // the port's word came meanwhile
@@ -138,7 +138,7 @@ int main()
 
   reset();
   halts = false;   // a core that does not halt keeps its clocks
-  CHECK(!ask(kAskOff) && !gSleepHalted && gSleepDone == gSleepSeq && glueClocked() && did == (Order{"awake", "halted"}));
+  CHECK(!ask(kAskOff) && !gSleepGated && gSleepDone == gSleepSeq && glueClocked() && did == (Order{"awake", "halted"}));
   CHECK(ask(kAskOn) && did.back() == "takeover");
 
   for (bool *part : {&startsCold, &takesOver}) {   // a restore that fails: the core is left alone, and the next wake restores it
@@ -147,7 +147,8 @@ int main()
     *part = false;
     CHECK(!ask(kAskOn) && !sleepStep() && !gSleep.coreUsable());
     *part = true;
-    CHECK(!ask(kAskOff) && ask(kAskOn) && did.back() == "takeover");
+    CHECK(glueClocked() && !ask(kAskOff) && gSleepGated && !glueClocked());   // no USB clock runs through the next sleep
+    CHECK(ask(kAskOn) && did.back() == "takeover");
   }
 
   reset();

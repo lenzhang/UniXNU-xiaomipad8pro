@@ -390,15 +390,15 @@ class Power {
   {
     uint32_t last = 0;
     // 10, 11: the votes
-    step(kStepRails, "rails: MXC svs, MMCX at the display floor (RPMh, DRV-2 lock)");
+    step(kStepRails, "rails: MXC svs, MMCX at the display floor (RPMh)");
     if (!st.railsUp) {
-      if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, votes.last.status);
+      if (rpmh::railsUp(ops, res, votes)) return fail(kStepRails, kErrRpmh, uint32_t(votes.last));
       st.railsUp = true;
       st.oppRails = 0;   // these are OPP 0's corners
     }
     step(kStepBus, "bus: BCM MM1 on");
     if (!st.busOn) {
-      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, votes.last.status);
+      if (rpmh::bus(ops, res, votes, true)) return fail(kStepBus, kErrRpmh, uint32_t(votes.last));
       st.busOn = true;
     }
     // 12: GCC's video AHB/XO (critical in Linux)
@@ -482,7 +482,7 @@ class Power {
           ++st.cornerFailed;
           ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d) and its corners could not be voted: refused", kPllOppMHz[found],
                       found);
-          return fail(kStepCtrlClocks, kErrRpmh, votes.last.status);
+          return fail(kStepCtrlClocks, kErrRpmh, uint32_t(votes.last));
         }
         st.oppRails = found;
         if (frameLogging()) ops.hw.note("power: PLL0 already runs at %u MHz (OPP %d, %u MHz core): taken as that operating point, its corners voted",

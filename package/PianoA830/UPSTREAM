@@ -44,8 +44,8 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
       transitions' line rule and the board hooks' declarations.
     A830Suspend.h           (new)                                                            -> 179467c1bc8e47fcca176b12eb957fc86b909f5fe05852e4c6eca64dde066bbd
       2026-11-11, MIT, this repository's: the system suspend's configuration, the DDR and rail targets, the four-step machine, the
-      report and the orchestrator's entry points. 2026-11-12: cancelWanted (a failed entry) and the config's cancel, for the board's
-      opt-in cancel of the sleep (piano-gpu-suspend-cancel=1, k27 0064).
+      report and the orchestrator's entry points. 2026-11-12: cancelWanted, for the board's
+      cancel of the sleep (k27 0064); since 2026-12-27 without an argument and for a busy GPU too.
     A830Dcvs.h              2e3cfc36d1cedc7c912d42b5fdb743ca44326b7876f30379f0c9dabebd1944fa -> f2b18a507774a1beda67863c8d0dad5cd67e1100ddcde506de6efd8be4348ab3
     A830Dcvs.cpp            6e457f98e72fe052b4b7fb0057ea2a8003e78fbaa3cc8784b291270690a0f016 -> 661f3cdcc621bd83c26577085578765913d1915f7910a8645c08b83b88db6d51
       2026-11-11: A830DcvsConfig::idleWindowMs (the window while the governor idles at the floor; the first submission still wakes
@@ -255,3 +255,8 @@ bcad1b02565f74cd5fadb0d6820e4971c113016a ("gpu: allocate the alias scratch only 
   drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoVm.cpp/.h -> the same files here (a paged VM has no scratch and no scan of its own: the
     per-page index of 980a235be2d7aead2b41c31e1ddccb0ecab1e97c is its one alias check).
 Changed: a map whose index cannot grow is refused with VM_REFUSE's record and commits nothing.
+
+System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. Commits 0b18a992819c5a9125e9a16d58bb3d38ee3966bd (a GPU that stays up cancels the sleep, no block for the boot),
+91a7d6bc0cb22bc42c71e98abb29658dd4ebbde9 (the suspend rails' default of 0) and ce14afb663b786d6b18aa0535eadba9586bfbf94 (the driver's own sleep
+set gone). The transaction engine stays; platform/sm8750/Sm8750Rpmh.c records what it completed with the kernel (k27 0205).

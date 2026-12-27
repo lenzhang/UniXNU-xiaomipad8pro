@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// UniXNU-piano: RootPower.h (native-ufs-suspend=1, native-ufs-ahit=MS) against the model (UfsModel.h): the auto-hibernate encoding and
+// UniXNU-piano: RootPower.h (a system sleep, native-ufs-ahit=MS) against the model (UfsModel.h): the auto-hibernate encoding and
 // its refusals; a suspend and a wake (hold, drain, the cache sync only with a writable window and before the link, AHIT off for the
 // sleep and back after, Hibern8 enter or the controller's own, the exit, a NOP, the queue released, a command that arrived in the
 // sleep run after the link is back and never into Hibern8); every abort before the link (veto, quarantine, drain timeout, a foreign
@@ -217,7 +217,7 @@ static void failuresAtTheLink ()
                                                     : "ABORTED at Hibern8 enter: UIC link command failed"));
     assert (linesContain (inHibern8 ? "link up again (TX lane 0 1 -> 5, NOP OUT answered)"
                                     : "link up again (TX lane 0 5 -> 5, NOP OUT answered)"));
-    assert (gPower.abortKind == UfsAbort::Link && ufsCancelWanted (gPower.abortKind));   // native-ufs-suspend-cancel=1 cancels
+    assert (gPower.abortKind == UfsAbort::Link && ufsCancelWanted (gPower.abortKind));   // cancels
     m.fault = Fault::None;
     assertUp (0xfe8);
     assert (hostSuspend () && hostResume ());   // and the next sleep works
@@ -267,12 +267,43 @@ static void wakeFailures ()
         "then the panic (queue held); a NOP without answer ends the attempts at once");
 }
 
-static void panicPath ()
+static void sleepClocks ()
 {
-  // The panic path never waits on the hold (it would wait for ever): its command meets the hibernated link and times out.
+  using namespace ufs_sleep_clocks;
+  const uint32_t aggre = (GCC_AGGRE_UFS_PHY_AXI_ENABLE - GCC_UFS_PAGE_OFFSET) >> 2;
+  // Every branch UEFI left on is off while the link sleeps, the aggre1_noc bridge clock among them, and on again after the wake.
+  reset ();
+  assert (hostSuspend () && gPower.clocksGated == kBranchCount && !(gTestGcc[aggre] & kCbcrEnable));
+  for (auto &branch : kBranches) assert (!(gTestGcc[branch.pageOff >> 2] & kCbcrEnable));
+  assert (linesContain ("9 clocks gated"));
+  char line[1024];
+  assert (hostRecoverFormat (line, sizeof (line), 0xffffffff, [] (uint64_t ticks) { return ticks; }) > 0);   // the state line in the sleep
+  assert (hostAh8ClockSet (0) == 16 && hostAhitSet (0) == 16);
+  assert (hostResume () && gPower.clocksGated == 0 && hostPowerClocksUp ());
+  for (auto &branch : kBranches) assert (gTestGcc[branch.pageOff >> 2] & kCbcrEnable);
+  assertUp ();
+  // A gate that is refused: the link comes back and the queue is released, and the abort asks for the sleep's cancel.
+  reset (); gTestClockRefused = true;
+  assert (!hostSuspend () && gPower.abortKind == UfsAbort::Link && ufsCancelWanted (gPower.abortKind));
+  assert (linesContain ("suspend 1: clock gate FAILED: UFS GCC clock did not halt") && m.exitCommands == 1);
+  assertUp ();
+  // A clock that does not come back at the wake: the panic, without one register read.
   reset ();
   assert (hostSuspend ());
-  gHostPanic = true;
+  gTestClockStuck = GCC_AGGRE_UFS_PHY_AXI_ENABLE - GCC_UFS_PAGE_OFFSET;
+  assert (!hostResume () && gPanics == 1 && gPower.state == UfsPower::Failed && gHostHeld && m.exitCommands == 0);
+  assert (has (gPanicText, "clock restore: UFS GCC clock did not ungate; IS 00000000"));
+  puts ("PASS: the nine GCC branches gated in Hibern8 and back before the first register; a refused gate undone; a clock that stays off "
+        "ends in the panic without a register access");
+}
+
+static void panicPath ()
+{
+  // The panic path never waits on the hold (it would wait for ever): its command meets the hibernated link and times out. The
+  // controller's clocks are back first (the model asserts them at every register).
+  reset ();
+  assert (hostSuspend () && !hostPowerClocksUp ());
+  assert (hostPanicEnter () && hostPowerClocksUp ());
   assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnTimeout && m.doorbellInHibern8 == 1 && gHoldWaits == 0);
   puts ("PASS: the panic path is not held (its log write cannot reach a hibernated link and times out instead of blocking)");
 }
@@ -284,6 +315,7 @@ int main ()
   abortsBeforeTheLink ();
   failuresAtTheLink ();
   wakeFailures ();
+  sleepClocks ();
   panicPath ();
-  puts ("PASS: RootPower.h (native-ufs-suspend=1, native-ufs-ahit=MS)");
+  puts ("PASS: RootPower.h (a system sleep, native-ufs-ahit=MS)");
 }

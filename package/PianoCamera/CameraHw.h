@@ -32,8 +32,6 @@ constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0x100000;       // apps SMMU
 constexpr uint16_t kCamStream = 0x1c00;                             // DT camss iommus = <&apps_smmu 0x1c00 0x0>
 constexpr uint16_t kCamStreamScanLast = 0x1c1f;                     // the survey lists every group covering 0x1c00..0x1c1f
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;      // as PianoWifi/PianoBluetooth (reserved memory, read only)
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;  // apps RSC DRV-2 (the TCS block at +0xd00)
-constexpr uint32_t kRscTcsBlock = 0xd00;
 
 // The CAMSS register blocks (DT camss reg, reg-names). HW_VERSION at +0 for CSID and TFE (CAMSS: generation 31:28, revision 27:16,
 // step 15:0). A block is read only when TITAN_TOP is on, the camera AHB branch runs, and (when not 0) its GDSC is on and its own

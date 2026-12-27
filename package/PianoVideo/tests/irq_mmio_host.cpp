@@ -105,6 +105,7 @@ void *gNativeOpLock = nullptr;
 unsigned gNativeOpYield = 0;
 void IOLockLock(void *) {}
 void IOLockUnlock(void *) {}
+void nativeOpLock() { IOLockLock(gNativeOpLock); }   // no system sleep here: core_restart_host.cpp has it
 uint32_t bootArg(const char *name, uint32_t) { CHECK(!std::strcmp(name,"piano-video-irq")); return hw.enabled; }
 void IOSleep(uint32_t ms) { hw.polls.push_back(ms); hw.clock+=uint64_t(ms)*1000000; }
 void note(const char *fmt, ...) {

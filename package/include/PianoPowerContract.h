@@ -96,7 +96,7 @@ constexpr IOReturn kAckNow = kIOPMAckImplied;
 // covered by that floor; at 0 the rails' votes go and only blocks already off in their kOff are safe.
 // Refusing a suspend: a driver that cannot go down puts itself back up as it was (never half down: no gated clock with its users still
 // running, no vote dropped that its hardware still needs) and acknowledges; the suspend goes on without its saving (PianoA830 does so
-// and stops taking part for the boot after a failed entry). With k27 0064 and piano-sleep-cancel=1 it may also cancel the whole suspend
+// and stops taking part for the boot after a failed entry). With k27 0064 and 0207 it may also cancel the whole suspend
 // (cancelSystemSleep below, from its kOff or its PreSleep platform action): nothing is suspended, PostResume and every driver's kOn
 // follow at once (a normal wake, reason "piano.cancelled"). Only for a state the system must not sleep in (a disk link that would not
 // come back, data not yet safe), not for a lost saving: a cancelled sleep costs the whole suspend.
@@ -145,10 +145,10 @@ llccIslandReady()
 	return r == kIOReturnSuccess && ready;
 }
 
-// k27 0064: cancel the system sleep in progress (piano-sleep-cancel=1; docs/power.md §3.7). From the driver's kOff (setPowerState) or
+// k27 0064, 0207: cancel the system sleep in progress (docs/power.md §3.7). From the driver's kOff (setPowerState) or
 // its IOPlatformSleepAction (PreSleep), thread context; WHO (its class name is fine, at most 31 bytes shown) and WHY (at most 95) go to
 // the console. Through IOPMrootDomain's platform function, so a kext calling it links with any kernel: kIOReturnSuccess this suspend
-// will not happen (asked now or by an earlier driver); kIOReturnUnsupported refused (piano-sleep-cancel=0, no piano-sleep, or a kernel
+// will not happen (asked now or by an earlier driver); kIOReturnUnsupported refused (no piano-sleep, or a kernel
 // before 0064): the sleep goes on, so the driver must still be in a state it can sleep in; kIOReturnNotReady no system sleep in
 // progress; kIOReturnBusy too late.
 inline IOReturn

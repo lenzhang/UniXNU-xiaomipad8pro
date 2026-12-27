@@ -177,7 +177,5 @@ constexpr const char *kAddressProperty = "bt-address";
 
 // ---- RPMh for the rails (PianoWcnRails.h): the AOP command database and apps DRV-2, as PianoWifi's WifiHw.h has them ----
 constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
-constexpr uint32_t kRscTcsBlock = 0xd00;
 
 }  // namespace pianobt

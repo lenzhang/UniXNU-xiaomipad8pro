@@ -665,9 +665,9 @@ static unsigned gSlotPreferred = 0;
 // Commands only poll (TransferPoll.h), so they also run with interrupts masked.
 static UfsAtomicField<bool> gHostPanic;
 static bool gPanicSlotBusy, gPanicSingleReserved;
-// UniXNU-piano: the queue hold of a system sleep (RootPower.h, native-ufs-suspend=1; under gSlotLock). While it is set no command
+// UniXNU-piano: the queue hold of a system sleep (RootPower.h; under gSlotLock). While it is set no command
 // takes a slot: a taker waits (counted in gHoldWaits) until the link is back and the hold released, so nothing reaches the
-// controller with the link in Hibern8. The panic path does not wait. Never set without native-ufs-suspend=1.
+// controller with the link in Hibern8. The panic path does not wait.
 static bool gHostHeld = false;
 static uint64_t gHoldWaits = 0;
 

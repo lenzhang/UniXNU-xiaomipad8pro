@@ -17,8 +17,6 @@ T=$D/out/native-kexts/PianoPower/host-tests; mkdir -p "$T"
 if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$D/package/include" "$P/tests/observe_host.cpp" -o "$T/observe_host"
 "$T/observe_host" || { echo "Error: read-only ADSP observation host tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$D/package/include" "$P/tests/rpmh_irq_only_host.cpp" -o "$T/rpmh_irq_only_host"
-"$T/rpmh_irq_only_host" || { echo "Error: PianoAdsp RSC completion host tests failed" >&2; exit 1; }
 # The IPCC receive doorbell as an interrupt (AdspIpcc.h, piano-adsp-irq=1): the handler's drain over a fake RECV_ID
 # register (a wake ends the wait at once, a foreign doorbell wakes nobody, 32 per entry, strays/storm and the misses
 # fall back to the ladder), the wait's bound and the verdict's truth table.
@@ -196,11 +194,11 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoPower "$P/PianoPower.cpp" "$P
   "$P/QcomRpmh.c" "$P/QcomMdt.c" "$P/QcomQrtr.c" "$P/QrtrPorts.c" "$P/PortEvents.c" "$P/FatVolume.c" "$P/Sm8750Scm.c" "$P/UsbcRelay.c" \
   "$P/PianoUsbcRelay.cpp" "$P/ChargeMipps.c" "$P/AcDebounce.c" "$O/gen/PianoFwSets.c" ${MIPPS_SRC[@]+"${MIPPS_SRC[@]}"} \
   -I "$P" -I "$D/package/common" -I "$O/gen" --obj "${K27_OBJ:-k27-native-obj}"
-# The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's DRV-2 and secure-call
-# lock words (package/include/PianoScmLock.h, docs/scm-lock.md).
+# The imports the KC resolves from the libraries PianoPower.json names: NativeUfs's partition reads, PianoA830's secure-call
+# lock word (package/include/PianoScmLock.h, docs/scm-lock.md).
 # The kernel must define the remaining imports.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$D/out/native-kexts/PianoPower/objects.json" "$KERNEL" --library-prefix _piano_log_verbose \
-  --library-prefix _native_ufs_part_ --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat \
-  --library-prefix _piano_spmi_words --library-prefix _piano_rsc_irq_ \
+  --library-prefix _native_ufs_part_ --library-prefix _sm8750_scm_owner --library-prefix _sm8750_scm_beat \
+  --library-prefix _piano_spmi_words \
   --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbBcm \
   --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhAdspIcc | cut -c1-160 >&2

@@ -85,7 +85,7 @@ inline std::vector<uint8_t> makeCmdDb()
 
 // --------------------------------------------------------------------------------------------------------------- the model
 // VIDEO_CC's PLL0 (it locks at a table rate; LATCH_INPUT is acknowledged after one reference cycle unless withheld; LOCK_DET
-// comes back kRelockUs after a latch unless withheld) and apps DRV-2 (three ACTIVE TCSes that complete at once, or never).
+// comes back kRelockUs after a latch unless withheld) and the kernel's RPMh transport (every batch completes at once, or never).
 struct Model {
   std::map<uint64_t, uint32_t> r;
   std::vector<std::string> events;   // every register write and every RPMh vote, in order
@@ -93,8 +93,6 @@ struct Model {
   bool ackLatch = true, noLock = false, rpmhNoComplete = false;
   uint32_t mxc = 0, mmcx = kMmcxFloorH, mm1 = 0;   // the boot display holds MMCX at NOM_L1 (DRV-2 hlvl 8)
   uint32_t firstLatchReadUs = 0;
-  bool drv2Held = false, tcsBusy[kRscActiveTcs] = {};
-  uint32_t irqStatus = 0;
   std::vector<uint8_t> cmddb = makeCmdDb();
   volatile uint32_t mmWords_[PIANO_MM_WORDS] = {};
   volatile uint32_t mmLock_ = 0;
@@ -157,8 +155,6 @@ struct Model {
   }
 
   // The rails' and MM1's votes as the power-on leaves them, through the real functions.
-  bool drv2Take(uint32_t *waits) { *waits = 0; drv2Held = true; return true; }
-  void drv2Give() { drv2Held = false; }
   volatile uint32_t *mmWords() { return mmWords_; }
   volatile uint32_t *mmLock() { return &mmLock_; }
   void vote(uint32_t addr, uint32_t data)
@@ -176,43 +172,16 @@ struct Model {
       event(data == kBcmMm1On ? "mm1 on" : "mm1 off");
     } else event("VIOLATION unknown vote");
   }
-  uint32_t rscRd(uint32_t o)
+  int rpmhVote(const piano_rpmh_cmd *cmds, unsigned n)
   {
-    if (o == 0) return 0x00030000;                    // DRV id: version 3
-    if (o == 0xc) return 16u << 27 | 6u << 12;        // NCMD 16, NTCS of DRV 2: 6
-    if (o == rpmh::kIrqStatus) return irqStatus;
-    for (unsigned t = 0; t < kRscActiveTcs; ++t)
-      if (o == kRscTcsBlock + t * kRscTcsStride + 0x28) return tcsBusy[t] ? 0 : 1;   // STATUS
-    return R(kRscDrv2 + o);
-  }
-  void rscWr(uint32_t o, uint32_t v)
-  {
-    if (o == rpmh::kIrqClear) {
-      irqStatus &= ~v;
-      return;
-    }
-    R(kRscDrv2 + o) = v;
-    for (unsigned t = 0; t < kRscActiveTcs; ++t) {
-      const uint32_t b = kRscTcsBlock + t * kRscTcsStride;
-      if (o != b + 0x24 || v != (rpmh::kAmcEnable | rpmh::kAmcTrigger)) continue;
-      event("rsc trigger");
-      if (rpmhNoComplete) {
-        tcsBusy[t] = true;
-        return;
-      }
-      const uint32_t enable = R(kRscDrv2 + b + 0x2c);
-      for (unsigned i = 0; i < 16; ++i) {
-        if (!(enable & (1u << i))) continue;
-        vote(R(kRscDrv2 + b + 0x38 + 24 * i), R(kRscDrv2 + b + 0x3c + 24 * i));
-        R(kRscDrv2 + b + 0x40 + 24 * i) = rpmh::kCmdComplete;
-      }
-      irqStatus |= 1u << t;
-    }
+    event("rpmh batch");
+    if (rpmhNoComplete) return -60;
+    for (unsigned i = 0; i < n; ++i) vote(cmds[i].addr, cmds[i].data);
+    return 0;
   }
   uint32_t rd(uint64_t pa)
   {
     ++reads;
-    if (kRscDrv2 <= pa && pa < kRscDrv2 + kRscDrv2Bytes) return rscRd(uint32_t(pa - kRscDrv2));
     if (pa == kVideoCc + kCcPll0) {
       uint32_t v = R(pa) & ~(kPllLockDet | kPllAckLatch);
       if (pllLocked()) v |= kPllLockDet;
@@ -227,7 +196,6 @@ struct Model {
   void wr(uint64_t pa, uint32_t v)
   {
     ++writes;
-    if (kRscDrv2 <= pa && pa < kRscDrv2 + kRscDrv2Bytes) return rscWr(uint32_t(pa - kRscDrv2), v);
     if (kVideoCc <= pa && pa < kVideoCc + kVideoCcBytes) event("write videocc+" + std::to_string(pa - kVideoCc));
     if (pa == kVideoCc + kCcPll0) {
       const bool was = R(pa) & kPllLatchInput, is = v & kPllLatchInput;
@@ -270,7 +238,7 @@ struct Fixture {
   int pll() const { return m.firstEvent("write videocc+"); }            // the first VIDEO_CC write (PLL0's words are the only ones)
   int vote() const
   {
-    const int a = m.firstEvent("vote "), b = m.firstEvent("rsc trigger");
+    const int a = m.firstEvent("vote "), b = m.firstEvent("rpmh batch");
     return a < 0 ? b : b < 0 ? a : a < b ? a : b;
   }
   uint32_t l() const { return m.R(kVideoCc + kCcPll0 + kPllL); }

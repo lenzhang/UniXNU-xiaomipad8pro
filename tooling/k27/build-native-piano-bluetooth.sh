@@ -40,7 +40,6 @@ if probe_match "no WLAN_EN write" grep -nE 'kPinWlanEn[^;]*write|write[^;]*kPinW
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoBluetooth "$P/PianoBluetooth.cpp" "$D/tooling/k27/NativeKextGlue.cpp" \
   "$P/BtFirmware.c" "$P/QbtTty.c" "$D/package/PianoPower/FatVolume.c" "${INC[@]}" --obj "${K27_OBJ:-k27-native-obj}"
-# PianoA830's lock words (DRV-2, GCC votes) and the rails helper's two words, and NativeUfs's partition reader, come from those kexts
+# PianoA830's GCC vote lock word and the rails helper's two words, and NativeUfs's partition reader, come from those kexts
 # (libraries in PianoBluetooth.json, both linked before PianoBluetooth in configs/k27-native-kexts.txt), resolved by the KC link.
-[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \
-  --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_wcn_ --library-prefix _native_ufs_part_ --library-prefix _piano_spmi_words | cut -c1-160 >&2
+[ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner --library-prefix _piano_wcn_ --library-prefix _native_ufs_part_ --library-prefix _piano_spmi_words | cut -c1-160 >&2

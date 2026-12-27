@@ -19,7 +19,7 @@ def section(first, end, closing=''):
 
 
 C = 'extern "C" '
-(build / 'core_restart_lock.inc').write_text(section('struct NativeOp {', '\n};\n', '\n};'))
+(build / 'core_restart_lock.inc').write_text(section('bool gSystemSleeping;', '\n};\n', '\n};'))
 (build / 'core_restart_owner.inc').write_text(
     section('struct DirectTarget {', '} gDirectStats;', '} gDirectStats;'))
 (build / 'core_restart_native.inc').write_text(
@@ -34,7 +34,8 @@ C = 'extern "C" '
     + section('namespace {\nuint64_t directKey', C + 'void piano_video_direct_report')
     + section(C + 'int piano_video_native_output_arm(', C + 'void piano_video_native_cancel(')
     + section(C + 'void piano_video_native_cancel(', '\n}\n', '\n}\n')
-    + section(C + 'int piano_video_native_close(', '// ------'))
+    + section(C + 'int piano_video_native_close(', '// ------')
+    + section('IOReturn PianoVideo::setPowerState(', '\n}\n', '\n}\n'))
 checks = ['-O2'] if os.environ.get('PIANO_VIDEO_HOST_RELEASE') == '1' else [
     '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 cc, cxx = os.environ.get('CC', 'cc'), os.environ.get('CXX', 'c++')

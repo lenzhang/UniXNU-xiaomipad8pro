@@ -113,7 +113,6 @@ namespace {
 struct Args {
   uint32_t level, delay, se, smmu, hwcg, spmi;
   uint32_t baud, peri, ibs, reset0, loop, release, blind, addr, stop;
-  uint32_t irqOnly;   // piano-rpmh-irq-only (PianoRpmhIrqOnly.h): the RSC completion rule, read once at start
   bool spmiDefaulted, wcnSleepRelease, sampleBtEn;
 };
 Args gArgs;
@@ -150,7 +149,6 @@ void readArgs()
   gArgs.blind = bootArg("piano-bt-blind", 0);
   gArgs.addr = bootArg("piano-bt-addr", 1);
   gArgs.stop = bootArg("piano-bt-stop", 0);
-  gArgs.irqOnly = bootArg(PIANO_RPMH_IRQ_ONLY_ARG, 1);
   if (gArgs.level == 5) {
     // This endpoint is a fixed, already initialized H4 line; in-band sleep is not
     // a byte protocol the Apple POSIX client understands.
@@ -584,7 +582,6 @@ void hwStep(void *, int step, const char *what)
 // PianoBluetooth.json, so the KC linker resolves both to A830's single copy, as for PianoWifi, PianoTouch, PianoKeyboard).
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 }
 constexpr uint32_t kTag = PianoWcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
@@ -628,13 +625,10 @@ int hwVoteLock(void *, int take)
   return gVoteLocked ? 0 : EBUSY;
 }
 
-// ---- the rails: cmd-db for the six resources, one VRM transaction on apps DRV-2 under the DRV-2 lock (BtRpmh.h), the regulators over
+// ---- the rails: cmd-db for the six resources, one VRM request through the kernel's RPMh transport (BtRpmh.h), the regulators over
 // the observer channel. Wrapped by the shared helper (PianoWcnRails.h), whose words are PianoA830's.
 uint32_t gRailAddress[PIANO_WCN_VOTED_RAILS];
 bool gCmdDbRead;
-IOMemoryMap *gRscMap;
-uintptr_t gRscVa;
-Rsc gRsc;
 
 bool readCmdDb()
 {
@@ -671,73 +665,23 @@ bool readCmdDb()
   return all;
 }
 
-uint32_t rscRd(void *, uint32_t off) { return rd32(gRscVa + kRscTcsBlock + off); }
-void rscWr(void *, uint32_t off, uint32_t v)
-{
-  wr32(gRscVa + kRscTcsBlock + off, v);
-  dsb();
-}
-void rscSleep(void *, unsigned ms) { IOSleep(ms); }
-void rscDelay(void *, unsigned us) { IODelay(us); }   // the TCS poll runs under the DRV-2 lock: a busy wait, never a sleep (P17)
-const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep, rscDelay};
-
-bool mapRsc()
-{
-  if (gRscVa) return true;
-  IODeviceMemory *m = IODeviceMemory::withRange(kRscDrv2, kRscDrv2Bytes);
-  IOMemoryMap *map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
-  if (m) m->release();
-  if (!map) {
-    note("rsc: cannot map apps DRV-2 (%#llx)", (unsigned long long)kRscDrv2);
-    return false;
-  }
-  gRscMap = map;
-  gRscVa = uintptr_t(map->getVirtualAddress());
-  const uint32_t id = rd32(gRscVa);
-  gRsc.layout = pianokeyboard::rscLayout(id);
-  gRsc.irqOnly = gArgs.irqOnly;
-  note("rsc: apps DRV-2 id %#x (version %u.%u), TCS block +%#x", id, (id >> 16) & 0xff, (id >> 8) & 0xff, kRscTcsBlock);
-  return true;
-}
-
-int sendWcnVrm(const char *resource, const PianoWcnVrmCmd *cmds, unsigned count, unsigned lockSteps)
+int sendWcnVrm(const char *resource, const PianoWcnVrmCmd *cmds, unsigned count)
 {
   uint32_t base = 0;
   for (unsigned i = 0; i < PIANO_WCN_VOTED_RAILS; ++i)
     if (!strncmp(piano_wcn_rail_table[i].cmd_db, resource, 8)) base = gRailAddress[i];
-  if (!base || !gRscVa) {
-    note("rsc: %s: no RPMh resource of that name (or no DRV-2 mapping), nothing sent", resource);
+  if (!base) {
+    note("rsc: %s: no RPMh resource of that name, nothing sent", resource);
     return -19;
   }
-  uint32_t waits = 0;
-  const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-  if (held && lockSteps) note("rsc: the DRV-2 lock is held by %#x; waiting (at most 2 s)", held);
-  if (!lockAcquire(&sm8750_rpmh_drv2_owner, &waits, lockSteps)) {
-    note("rsc: the DRV-2 lock stayed held by %#x: %s not voted", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE),
-         resource);
-    return -16;
-  }
-  VrmResult res;
-  const int rc = vrmSend(gRsc, gRscIo, base, cmds, count, res);
-  lockRelease(&sm8750_rpmh_drv2_owner);
-  if (res.tcs >= 0 && !res.done)   // once: what CMD_STATUS still said, now that it can no longer decide completion
-    note("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x %#x %#x", res.tcs, res.irq, res.status[0],
-         res.status[1], res.status[2]);
-  note("rsc: %s (%#x): %u commands through TCS %d %s after %u us (status %#x %#x %#x)", resource, base, count, res.tcs,
-       res.done ? "completed" : rc == -16 ? "NOT sent (TCS busy)" : "NOT completed (left in flight, not used again)", res.waitedUs,
-       res.status[0], res.status[1], res.status[2]);
+  const int rc = vrmSend(base, cmds, count);
+  note("rsc: %s (%#x): %u commands %s (%d)", resource, base, count, pianoRpmhResult(rc), rc);
   return rc;
 }
 
 int wcnVrm(void *, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count)
 {
-  return sendWcnVrm(resource, cmds, count, 200000);
-}
-
-// The PM callback can skip the saving on contention. It still waits for completion of a sent transaction.
-int wcnSleepVrm(void *, const char *resource, const PianoWcnVrmCmd *cmds, unsigned count)
-{
-  return sendWcnVrm(resource, cmds, count, 0);
+  return sendWcnVrm(resource, cmds, count);
 }
 
 int wcnPmic(void *, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts)
@@ -770,7 +714,7 @@ int hwPmuLock(void *, int take) { return piano_wcn_pmu_lock(&gWcn.rails, take); 
 int hwRailsGet(void *)
 {
   gWcn.rails.blind = int(gArgs.blind);
-  if (!readCmdDb() || !mapRsc()) note("rails: not every resource is known; the helper refuses what it cannot vote");
+  if (!readCmdDb()) note("rails: not every resource is known; the helper refuses what it cannot vote");
   return piano_wcn_rails_get(&gWcn.rails, PIANO_WCN_BT);
 }
 int wcnBtOff(void *)
@@ -800,10 +744,10 @@ unsigned hwRailsPut(void *, bool release, bool systemSleep)
     const unsigned flags = wcnBtSampledPutFlags(release, wifiMayOwn, gArgs.wcnSleepRelease);
     if (!systemSleep && !(flags & PIANO_WCN_FINISH_WLAN_RELEASE))
       return piano_wcn_rails_put_checked(&gWcn.rails, flags, wcnSleepReleaseSafe);
-    // Both the opt-in PMU put and its RPMh transactions can skip the saving on contention.
+    // The opt-in PMU put can skip the saving on contention; its votes wait for the DRV-2 owner word as every other's.
     const uint32_t bound = gWcn.rails.bound_ms;
     gWcn.rails.bound_ms = 1;
-    const unsigned owners = piano_wcn_rails_put_with_vrm(&gWcn.rails, flags, wcnSleepReleaseSafe, wcnSleepVrm);
+    const unsigned owners = piano_wcn_rails_put_checked(&gWcn.rails, flags, wcnSleepReleaseSafe);
     gWcn.rails.bound_ms = bound;
     return owners;
   }

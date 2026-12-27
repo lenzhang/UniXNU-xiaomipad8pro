@@ -155,7 +155,7 @@ static void sequenceTests()
           x.pst.cornerFailed == 0 && x.pst.loadKhz == seven / 1000);
     CHECK(x.m.logged("video clock: opp 0 -> 2 (420 MHz) load-khz 397199 sessions 7 mxc hlvl 5 mmcx hlvl 8 latch ok"));
     // The latch itself: L, alpha, LATCH_INPUT, the acknowledge read a reference cycle later, LATCH_INPUT cleared, LOCK_DET, 100 us.
-    CHECK(x.firstEvent("rsc trigger") == 0 && x.firstEvent("write videocc+16") == 2 && x.firstEvent("write videocc+20") == 3 &&
+    CHECK(x.firstEvent("rpmh batch") == 0 && x.firstEvent("write videocc+16") == 2 && x.firstEvent("write videocc+20") == 3 &&
           x.firstEvent("write videocc+0") == 4 && x.firstEvent("latch") == 6 && x.count("write videocc+0") == 2 &&
           x.count("write videocc") == 4 && x.count("latch") == 1);
     CHECK(x.m.firstLatchReadUs == uint32_t(x.m.latchAtUs + 1) && x.m.now >= x.m.lockAtUs + 100);
@@ -204,7 +204,7 @@ static void sequenceTests()
     CHECK(x.power.setOpp(2, 7, seven) == kErrRpmh);
     CHECK(x.pll() == -1 && x.count("write videocc") == 0 && x.pst.opp == 0 && x.pst.oppRails == 0 && x.pst.cornerFailed == 1 &&
           x.pst.oppRaises == 0 && x.m.mxc == kMxcSvs && x.m.logged("corner-failed: no clock raise"));
-    CHECK(x.votes.stuck[0] + x.votes.stuck[1] + x.votes.stuck[2] == 1);
+    CHECK(x.votes.last == -60);
     x.m.rpmhNoComplete = false;
     CHECK(x.power.setOpp(2, 7, seven) == kOk && x.pst.opp == 2 && x.m.mxc == kMxcSvsL1 && x.count("vote mxc 5") == 1 && x.pst.oppRaises == 1);
   }

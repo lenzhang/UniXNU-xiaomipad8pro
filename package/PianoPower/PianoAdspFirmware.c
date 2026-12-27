@@ -2,7 +2,8 @@
 // The audio DSP's firmware files (they are never part of the build). UniXNU-sheng's AdspFirmware.c (UPSTREAM) with piano's layout:
 // - "modem:NAME": the device's own split image in /image of its firmware partition (modem_a, else modem_b), a FAT volume read in place
 //   through NativeUfs (read only; nothing is installed and the boot image does not grow). piano keeps the headers in NAME.mdt (no
-//   NAME.b00) and segment i in NAME.bNN; a segment without file bytes has no piece (adsp.b27 does not exist);
+//   NAME.b00) and segment i in NAME.bNN; a segment without file bytes has no piece (adsp.b27 does not exist); an image the vendor
+//   keeps joined (soccp.mbn: one ELF with its segments in place) is NAME.mbn, read as it is;
 // - any other path: a joined .mbn on a mounted volume, read through VFS (piano-power-fw=DIR).
 // Plain reads on the caller's thread: the DSP thread is the only caller.
 #include <sys/param.h>
@@ -81,6 +82,7 @@ static int mountPartition(void)
 struct modem_image {
     QcomMdtSplit split;
     FatFile piece[QCOM_MDT_MAX_SEGMENTS];
+    int joined;      // image/NAME.mbn: piece[0] is the whole file
 };
 
 static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
@@ -102,6 +104,18 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     if (rc == FatNotFound) {
         snprintf(path, sizeof path, "image/%s.mdt", name);
         rc = fat_open(gVolume, path, &headers);
+    }
+    if (rc == FatNotFound) {   // an image kept joined: NAME.mbn, read as it is
+        snprintf(path, sizeof path, "image/%s.mbn", name);
+        rc = fat_open(gVolume, path, &headers);
+        if (!rc) {
+            if (headers.size < 52) {IOFreeType(m, struct modem_image); return EFTYPE;}
+            m->joined = 1;
+            m->piece[0] = headers;
+            *image = m;
+            *size = headers.size;
+            return 0;
+        }
     }
     if (rc == FatNotFound) rc = ENOENT;
     else if (rc) rc = EIO;
@@ -161,6 +175,10 @@ int piano_fw_open(const char *path, void **handle, uint64_t *size)
 int piano_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct piano_fw *fw = handle;
+    if (fw->modem && fw->modem->joined) {
+        if (offset > fw->modem->piece[0].size || length > fw->modem->piece[0].size - offset) return EIO;
+        return fat_read(gVolume, &fw->modem->piece[0], offset, to, length) ? EIO : 0;
+    }
     if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;

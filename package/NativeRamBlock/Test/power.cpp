@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// UniXNU-piano host test of PowerHold.h (the Data disk's part of a system sleep, native-ufs-suspend=1) on a store model with the
+// UniXNU-piano host test of PowerHold.h (the Data disk's part of a system sleep) on a store model with the
 // device's volatile write cache: a write is durable at once with FUA, else only after a sync; a power cut (the tablet never waking
 // from the sleep: battery, watchdog) drops what the cache held.
 //   - the store as NativeRamBlock writes it (FUA, DirectDisk.h): a cut at any point loses no acknowledged write; off() syncs, holds

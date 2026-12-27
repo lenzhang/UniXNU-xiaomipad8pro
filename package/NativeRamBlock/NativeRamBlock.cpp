@@ -35,7 +35,7 @@
 #include "VolatilePool.h"
 #include <IOKit/storage/IOStorage.h>
 #include "PowerHold.h"
-#include <PianoPowerContract.h>   // UniXNU-piano: the Data disk's part of a system sleep (native-ufs-suspend=1, PowerHold.h)
+#include <PianoPowerContract.h>   // UniXNU-piano: the Data disk's part of a system sleep (PowerHold.h)
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOKitKeys.h>
 #include <PianoDiskIdentity.h>    // UniXNU-piano: the Data disk as an internal disk to diskutil (piano-disk-identity)
@@ -79,7 +79,7 @@ void native_ufs_nvram_attach(void);
 // (UniXNU-piano 2026-11-25, disk-speed lane: the device side of a Data request, without the gate/stage wait above it).
 extern volatile uint64_t native_ufs_store_rd_ops, native_ufs_store_rd_ticks, native_ufs_store_wr_ops, native_ufs_store_wr_ticks,
                          native_ufs_store_sync_ops, native_ufs_store_sync_ticks, native_ufs_store_max_ticks;
-// UniXNU-piano (NativeUfs, native-ufs-suspend=1): the Data disk's power parent (nullptr: no part in a system sleep), and the veto a
+// UniXNU-piano (NativeUfs): the Data disk's power parent (nullptr: no part in a system sleep), and the veto a
 // failed store sync sends it (its suspend then leaves the link up).
 IOService *native_ufs_power_parent(void);
 void native_ufs_power_veto(const char *who);
@@ -232,7 +232,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   DirectStagePool staging;
   uint32_t stageCap = kDirectStagePages;   // the longest staged command
   bool storeAttached = false;
-  // UniXNU-piano: a system sleep (native-ufs-suspend=1): off syncs the store and holds new requests, on releases them (PowerHold.h).
+  // UniXNU-piano: a system sleep: off syncs the store and holds new requests, on releases them (PowerHold.h).
   DataPowerHold power;
   bool powerJoined = false, powerSeenOn = false, powerViaUfs = false;
   uint64_t powerWaits = 0;
@@ -729,7 +729,7 @@ static void publishWhenBSDMatched(void *argument, wait_result_t)
   }
   if (native_data_persist_state == 2 && native_data_persist_gpt_after == 0)
     native_ufs_nvram_attach();
-  ram->joinPower();   // UniXNU-piano: native-ufs-suspend=1 with the store open read-write (PowerHold.h); else nothing
+  ram->joinPower();   // UniXNU-piano: with the store open read-write (PowerHold.h); else nothing
   if (NativeRamBlock::poolOnlyRequested()) native_ram_block_ready = 1;
   storeTrace("registering the disk");
   ram->registerService();

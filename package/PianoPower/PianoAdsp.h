@@ -21,6 +21,7 @@ void piano_adsp_quiet_set(uint32_t bits, int on);
 void piano_adsp_slow_callback(const char *who, uint32_t ms);
 /* Wakes the DSP thread (a client's open wants its server events). */
 void piano_adsp_wake(void);
+void piano_adsp_wake_drain(void);   /* the system woke: drain the DSP's FIFO and SMP2P bits (PianoPower's IOPlatformWakeAction) */
 /* Next parallel charge offer check, milliseconds from now (0 when idle). */
 uint32_t piano_power_offer_poll(void);
 /* Milliseconds since boot (mach_absolute_time). */

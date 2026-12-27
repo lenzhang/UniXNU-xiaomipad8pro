@@ -119,6 +119,9 @@ struct Hw {
   // One regulator read over the SPMI observer channel (never a PMIC write). 0, or negative.
   int (*pmic)(void *ctx, uint16_t ppid, uint8_t *status, uint8_t *enable, uint8_t *mode, uint16_t *millivolts) = nullptr;
   void (*step)(void *ctx, int step, const char *what) = nullptr;   // one line as each step starts
+  // The PCIe NoC's bandwidth vote withdrawn: pciePowerDown calls it once the controller's clocks are off and before its power
+  // domain collapses, where Linux's qcom_pcie_suspend_noirq disables its "pcie-mem" path (after deinit, before genpd's power-off).
+  void (*bus_release)(void *ctx) = nullptr;
   CompletionTimeout *completion = nullptr;    // null preserves the original unprotected ladder
   void (*armCompletionCounters)() = nullptr;
 };
@@ -381,14 +384,16 @@ inline bool initPhy(LinkState &l, const Hw &hw, bool fullSequence)
 
 }  // namespace detail
 
-// WLAN_EN low and PERST# asserted: where a failure of any step above level 1 leaves the hardware. Rails keep their votes (a
-// disable could cut a rail Bluetooth or another consumer needs); piano-wifi-release=1 withdraws the enable of the rails this
-// driver enabled itself, and nothing else.
+// PERST# asserted, then WLAN_EN low: where a failure of any step above level 1 leaves the hardware, and the endpoint's part of a
+// suspend. The order is Linux's qcom_pcie_host_deinit: PERST# held 1 ms (PERST_DELAY_US), then the endpoint's power goes (its
+// pwrctrl power-off). Rails keep their votes (a disable could cut a rail Bluetooth or another consumer needs);
+// piano-wifi-release=1 withdraws the enable of the rails this driver enabled itself, and nothing else.
 inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
 {
   using namespace detail;
   if (!detail::hwUsable(hw)) return;
   setPin(hw, kPins[kPinPerst].gpio, pinConfig(-1, 0, 2, true), 0, "PERST# asserted (safe state)");
+  hw.msleep(hw.ctx, kPerstDelayMs);
   setPin(hw, kPins[kPinWlanEn].gpio, pinConfig(-1, 0, 2, true), 0, "WLAN_EN low (safe state)");
   if (!opt.release || !hw.vrm) return;
   for (unsigned i = 0; i < kVotedRails; ++i) {
@@ -398,6 +403,174 @@ inline void safeOff(const Hw &hw, PowerState &p, const Options &opt)
     r.rc = hw.vrm(hw.ctx, kRails[i].cmdDb, &off, 1, &r.address);
     r.enabledByUs = false;
   }
+}
+
+// POLL_CFG_GDSCR bits at GDSCR + 0x4 per Linux drivers/clk/qcom/gdsc.c and gcc-sm8750.c.
+constexpr uint32_t kGdscCfgOff = 0x4, kGdscPowerDownComplete = 1u << 15, kGdscPowerUpComplete = 1u << 16;
+
+struct PcieSleepState {
+  bool parfPoweredDown = false;
+  bool votesCleared = false;
+  bool clocksOff = false;
+  bool gdscCollapsed = false;
+  bool clkRefCleared = false;
+  bool busReleased = false;   // hw.bus_release ran (on every path, as Linux disables the path whatever deinit managed)
+  int voteLock = 0;
+  uint32_t vote8After = 0, vote0After = 0;
+  uint32_t collapseAfter = 0, gdscAfter = 0, phyGdscAfter = 0, gdscCfgAfter = 0, phyGdscCfgAfter = 0, clkrefAfter = 0;
+  bool ok() const { return votesCleared && clocksOff && gdscCollapsed && clkRefCleared; }
+};
+
+inline bool gdscCfgOn(const Hw &hw, uint32_t gdsc)
+{
+  return (detail::rd(hw, kWinGcc, gdsc + kGdscCfgOff) & kGdscPowerUpComplete) != 0;
+}
+
+// Poll POLL_CFG_GDSCR (+4) per Linux drivers/clk/qcom/gdsc.c (gdsc_poll_status, 10 ms bound).
+inline bool gdscWaitOff(const Hw &hw, uint32_t gdsc)
+{
+  using namespace detail;
+  for (unsigned i = 0; i <= 1000; ++i) {
+    const uint32_t cfg = rd(hw, kWinGcc, gdsc + kGdscCfgOff);
+    const uint32_t raw = rd(hw, kWinGcc, gdsc);
+    if ((cfg & kGdscPowerDownComplete) || (!(cfg & kGdscPowerUpComplete) && !gdscOn(raw))) return true;
+    if (i < 1000) hw.udelay(hw.ctx, 10);   // Linux drivers/clk/qcom/gdsc.c (gdsc_poll_status)
+  }
+  return false;
+}
+
+// Power down the SM8750 PCIe0 root complex and QMP PHY after WLAN_EN=0, PERST#=0, and SN4 withdrawal,
+// following Linux drivers/pci/controller/dwc/pcie-qcom.c (qcom_pcie_deinit_2_7_0) and gcc-sm8750.c.
+// Only this driver's PCIe0 vote bits (kGccVote8/kGccVote0) and collapse bits (kGccCollapse) are modified;
+// GCC_APCS_CLOCK_BRANCH_ENA_VOTE_2 (PCIE_RSCC) is never touched.
+inline PcieSleepState pciePowerDown(const Hw &hw)
+{
+  using namespace detail;
+  PcieSleepState s;
+  if (!hwUsable(hw)) return s;
+  auto release = [&]() {
+    if (s.busReleased) return;
+    if (hw.bus_release) hw.bus_release(hw.ctx);
+    s.busReleased = true;
+  };
+
+  // Acquire the shared GCC vote lock before mutating PARF/PIPE mux so a busy lock touches nothing.
+  s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
+  if (s.voteLock) return release(), s;
+
+  const uint32_t prevVote8 = rd(hw, kWinGcc, kGccVote8) & kVote8Bits;
+  const uint32_t prevVote0 = rd(hw, kWinGcc, kGccVote0) & kVote0Bits;
+  const uint32_t prevMux = rd(hw, kWinGcc, kGccPcie0PipeMux);
+  const bool cfgVote = (prevVote8 & (1u << kBranches[kCfgAhb].bit)) != 0;
+  if (gdscCfgOn(hw, kGccPcie0Gdsc) && cfgVote) {
+    setBits(hw, kWinParf, kParfPhyCtrl, kParfPhyTestPwrDown, "PARF PHY control: test power-down on");
+    s.parfPoweredDown = true;
+  }
+
+  if ((prevMux & 3u) != kPipeMuxTcxo)
+    wr(hw, kWinGcc, kGccPcie0PipeMux, (prevMux & ~3u) | kPipeMuxTcxo, "GCC pcie0 pipe mux: TCXO");
+  if (prevVote8) clearBits(hw, kWinGcc, kGccVote8, kVote8Bits, "GCC branch votes VOTE_1 cleared (PCIe0)");
+  if (prevVote0) clearBits(hw, kWinGcc, kGccVote0, kVote0Bits, "GCC branch votes VOTE cleared (PCIe0 NoC, rchng)");
+  if (hw.vote_lock) hw.vote_lock(hw.ctx, 0);
+
+  s.vote8After = rd(hw, kWinGcc, kGccVote8);
+  s.vote0After = rd(hw, kWinGcc, kGccVote0);
+  s.votesCleared = (s.vote8After & kVote8Bits) == 0 && (s.vote0After & kVote0Bits) == 0;
+  if (!s.votesCleared) return release(), s;
+
+  // All PCIe0 branches in Linux drivers/clk/qcom/gcc-sm8750.c are BRANCH_HALT_VOTED (mstr_axi and pipe are
+  // BRANCH_HALT_SKIP); per Linux drivers/clk/qcom/clk-branch.c (clk_branch_wait), disable waits 10 us
+  // without polling CLK_OFF == 1 so HWCG/shared voters never abort PCIe0 GDSC collapse.
+  if (prevVote8 || prevVote0) hw.udelay(hw.ctx, 10);
+  s.clocksOff = true;
+  release();   // the controller's clocks are off: its NoC path goes, then its power domain
+
+  s.voteLock = hw.vote_lock ? hw.vote_lock(hw.ctx, 1) : 0;
+  if (s.voteLock) return s;
+  const uint32_t collapseBits = kCollapsePcie0 | kCollapsePcie0Phy;
+  if ((rd(hw, kWinGcc, kGccCollapse) & collapseBits) != collapseBits)
+    setBits(hw, kWinGcc, kGccCollapse, collapseBits, "GCC collapse vote: collapse PCIe0 and its PHY");
+  if (hw.vote_lock) hw.vote_lock(hw.ctx, 0);
+
+  s.collapseAfter = rd(hw, kWinGcc, kGccCollapse);
+  const bool collapsed = gdscWaitOff(hw, kGccPcie0Gdsc) && gdscWaitOff(hw, kGccPcie0PhyGdsc);
+  s.gdscAfter = rd(hw, kWinGcc, kGccPcie0Gdsc);
+  s.phyGdscAfter = rd(hw, kWinGcc, kGccPcie0PhyGdsc);
+  s.gdscCfgAfter = rd(hw, kWinGcc, kGccPcie0Gdsc + kGdscCfgOff);
+  s.phyGdscCfgAfter = rd(hw, kWinGcc, kGccPcie0PhyGdsc + kGdscCfgOff);
+  s.gdscCollapsed = collapsed && !gdscCfgOn(hw, kGccPcie0Gdsc) && !gdscCfgOn(hw, kGccPcie0PhyGdsc);
+  if (!s.gdscCollapsed) return s;
+
+  const uint32_t clkrefOff = uint32_t(kTcsrPcie0ClkRef & 0xfff);
+  if (rd(hw, kWinTcsr, clkrefOff) & kTcsrClkRefEnable)
+    clearBits(hw, kWinTcsr, clkrefOff, kTcsrClkRefEnable, "TCSR pcie0 clkref disable");
+  s.clkrefAfter = rd(hw, kWinTcsr, clkrefOff);
+  s.clkRefCleared = (s.clkrefAfter & kTcsrClkRefEnable) == 0;
+  return s;
+}
+
+// The controller's registers answer only while its power domain is up and its configuration clock is voted.
+inline bool pcieAccessible(const Hw &hw)
+{
+  using namespace detail;
+  return gdscCfgOn(hw, kGccPcie0Gdsc) && (rd(hw, kWinGcc, kGccVote8) & (1u << kBranches[kCfgAhb].bit)) != 0;
+}
+
+struct PcieL2 {
+  bool accessible = false, linkUp = false, sent = false, reached = false;
+  uint32_t ltssmBefore = 0, ltssmAfter = 0;
+  unsigned polls = 0;
+};
+
+// The link to L2 before the endpoint loses PERST# and power, as Linux's dw_pcie_suspend_noirq does with qcom's pme_turn_off: a link
+// that is up gets PME_Turn_Off and is polled for L2.Idle (or the link gone) every 1 ms for 10 ms; no answer is not a failure (PCIe
+// r7.0 5.3.3.2.1: the sequence goes on), and 1 us passes after it. A link that is not up gets nothing, and a controller that is
+// down is not touched at all.
+inline PcieL2 pcieEnterL2(const Hw &hw)
+{
+  using namespace detail;
+  PcieL2 l;
+  if (!hwUsable(hw)) return l;
+  l.accessible = pcieAccessible(hw);
+  if (!l.accessible) return l;
+  l.ltssmBefore = rd(hw, kWinParf, kParfLtssm);
+  l.linkUp = (rd(hw, kWinDbi, kPortDebug1) & kPortDebug1LinkUp) != 0;
+  if (!l.linkUp) return l;
+  wr(hw, kWinDbi, kElbiSysCtrl, kElbiPmeTurnOff, "ELBI SYS_CTRL: PME_Turn_Off");
+  l.sent = true;
+  for (unsigned i = 0; i <= kPmeToL2Polls; ++i) {
+    l.ltssmAfter = rd(hw, kWinParf, kParfLtssm);
+    ++l.polls;
+    const uint32_t state = l.ltssmAfter & kLtssmMask;
+    if (state == kLtssmL2Idle || state <= kLtssmDetectWait) {
+      l.reached = true;
+      break;
+    }
+    if (i < kPmeToL2Polls) hw.udelay(hw.ctx, kPmeToL2PollUs);
+  }
+  hw.udelay(hw.ctx, 1);   // Linux dw_pcie_suspend_noirq; PCIe r6.0 5.3.3.2.1: 100 ns after L2/L3 Ready before power goes
+  return l;
+}
+
+struct PcieSuspend {
+  PcieL2 l2;
+  PcieSleepState down;
+};
+
+// The whole suspend of PCIe0 in Linux's order (pcie-qcom.c qcom_pcie_suspend_noirq -> dw_pcie_suspend_noirq ->
+// qcom_pcie_host_deinit, then the interconnect paths and genpd): the link to L2; PERST# asserted and the endpoint's power cut
+// (safeOff); endpointOff() for the owner's part of the endpoint's power (the rails' owner bit, Linux's pwrctrl regulators); then
+// the PHY and the controller down with the NoC path withdrawn between the clocks and the power domain (pciePowerDown). The
+// endpoint itself is quiesced by its driver before this (ath12k_pci_power_down: MSI off, the chip's reset).
+template <class EndpointOff>
+inline PcieSuspend pcieSuspend(const Hw &hw, PowerState &p, const Options &opt, EndpointOff endpointOff)
+{
+  PcieSuspend s;
+  s.l2 = pcieEnterL2(hw);
+  safeOff(hw, p, opt);
+  endpointOff();
+  s.down = pciePowerDown(hw);
+  return s;
 }
 
 inline bool wifiOffPins(const Hw &hw)

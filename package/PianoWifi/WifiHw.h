@@ -173,8 +173,6 @@ constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbBytes = 0x20000;
 // The application processor's RSC (DT rsc@16500000, qcom,drv-id 2): the HLOS's DRV is DRV-2 at 0x16520000, its TCS block at +0xd00,
 // three ACTIVE TCSes first (qcom,tcs-config). The protocol and the register layout are PianoA830's Sm8750Rpmh.h / PianoPower's
 // QcomRpmh.c (same repository): a VRM resource takes the set point in mV at +0, the enable at +4 and the mode at +8 (7 = NPM/HPM).
-constexpr uint64_t kRscDrv2 = 0x16520000, kRscDrv2Bytes = 0x10000;
-constexpr uint32_t kRscTcsBlock = 0xd00;
 constexpr uint32_t kVrmVoltage = 0, kVrmEnable = 4, kVrmMode = 8, kVrmModeNpm = 7;
 // pwrseq-qcom-wcn's wcn7850/peach entry (behaviour, not code): the rails in DT order, then WLAN_EN high and 50 ms before the chip
 // answers. SHENG held WLAN_EN low 150 ms first so that an earlier start has stopped; PAGANI does the same.
@@ -210,6 +208,12 @@ constexpr uint32_t kAtuTypeMem = 0, kAtuTypeCfg0 = 4;
 // the divider field of 3, as mainline's and PAGANI's tables encode it); the pipe mux takes 0 = the PHY's pipe clock, 2 = TCXO.
 constexpr uint32_t kAuxCfgTcxo = 0, kRchngCfg100MHz = (6u << 8) | 5u, kRcgUpdate = 1u << 0;
 constexpr uint32_t kPipeMuxPhy = 0, kPipeMuxTcxo = 2, kTcsrClkRefEnable = 1u << 0;
+// The suspend's link handshake (Linux pcie-qcom.c, pme_turn_off and get_ltssm; dw_pcie_suspend_noirq): ELBI (DT reg "elbi",
+// 0x40000f20, inside the DBI window) SYS_CTRL +0x04 bit 4 sends PME_Turn_Off; the LTSSM state (PARF LTSSM 5:0) is then polled
+// for L2.Idle (0x15) or anything up to Detect.Wait (0x06, the link gone), every 1 ms for at most 10 ms (PCIE_PME_TO_L2_TIMEOUT_US),
+// and 1 us more passes before the endpoint's power goes. PERST# then stays asserted 1 ms (PERST_DELAY_US) before the power is cut.
+constexpr uint32_t kElbiSysCtrl = 0xf20 + 0x04, kElbiPmeTurnOff = 1u << 4;
+constexpr uint32_t kLtssmL2Idle = 0x15, kLtssmDetectWait = 0x06, kPmeToL2PollUs = 1000, kPmeToL2Polls = 10, kPerstDelayMs = 1;
 // The GCC branch vote bits level 3 sets (the words are shared: PianoA830 votes GPLL0 in 0x52000, PianoTouch the QUP branches)
 constexpr uint32_t kVote8Bits = 0x7f, kVote0Bits = (1u << 11) | (1u << 12) | (1u << 19) | (1u << 20) | (1u << 22);
 // Link speeds: the PHY is gen3x2, but Gen3 needs cx/mx at NOM (DT opp-table: opp-level 0x100 for the two fastest OPPs), which

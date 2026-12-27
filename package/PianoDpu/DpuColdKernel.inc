@@ -67,23 +67,26 @@ struct ColdIo {
     const uint32_t valid = piano_mm_load(&votes.words[PIANO_MM_SENT_VALID]);
     return (valid & (1u << PIANO_MM_MMCX)) && sent > nom ? sent : nom;
   }
+  enum { kRpmhWake = 1, kRpmhSleep = 2 };   // piano_rpmh.h's states: the kernel's table only, nothing is sent
+  int cached(uint32_t state, uint32_t data)
+  {
+    const piano_rpmh_cmd c{mmcx, data, 0};
+    return piano_rpmh_write_batch(state, &c, 1);
+  }
   bool mmcxSleep()
   {
     if (piano_mm_lock(&votes)) return false;
-    IOService *root = IOService::getPMRootDomain();
-    // k27 0086/0087 resets this table per attempt and pairs SLEEP with a
-    // response-required WAKE. No stale zero survives a refused next sleep.
-    const bool taken = !piano_mm_holders(&votes, PIANO_MM_MMCX) && root &&
-        root->callPlatformFunction("piano-rpmh-sleep-vote", false, const_cast<char *>("PianoDpu"),
-                                   reinterpret_cast<void *>(uintptr_t(mmcx)), nullptr,
-                                   reinterpret_cast<void *>(uintptr_t(held()))) == kIOReturnSuccess;
+    // k27 0205 keeps MMCX up asleep, for a display that keeps its registers. This one has none left: the kernel's
+    // table gets the wake value first, then zero asleep. mmcxActive takes the zero back at every wake.
+    const bool taken = !piano_mm_holders(&votes, PIANO_MM_MMCX) && !cached(kRpmhWake, held()) && !cached(kRpmhSleep, 0);
     piano_mm_unlock(&votes);
     return taken;
   }
   bool mmcxActive()
   {
     if (piano_mm_lock(&votes)) return false;
-    const bool ok = active(mmcx, held());
+    const bool kept = !cached(kRpmhSleep, UINT32_MAX);   // no sleep value: MMCX stays up asleep again
+    const bool ok = kept && active(mmcx, held());
     piano_mm_unlock(&votes);
     return ok;
   }

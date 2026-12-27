@@ -6,11 +6,11 @@ keeps ShengUfs's gUtrlPhys request-list address.
 
 UniXNU-piano 2026-11-11, the power contract's storage side (docs/drivers/ufs.md §12; UFSHCI and Linux ufshcd/ufs-qcom read as the
 specification only, nothing copied):
-- RootPower.h (new): native-ufs-suspend=1 (hold, drain, SYNCHRONIZE CACHE, AHIT 0, DME_HIBERNATE_ENTER; the undo of any failure;
+- RootPower.h (new): a system sleep (hold, drain, SYNCHRONIZE CACHE, AHIT 0, DME_HIBERNATE_ENTER; the undo of any failure;
   the wake's exit, NOP OUT, AHIT, release, its logged attempts and the panic) and native-ufs-ahit=MS (the run-time AHIT).
 - RootQueue.h: hostLinkCommand also takes DME_HIBERNATE_ENTER (0x17: UHES where the exit has UHXS, the same PWR_LOCAL check);
   DME_GET and the exit unchanged.
-- RootCommands.h: the queue hold in hostSlotTake (never set without native-ufs-suspend=1); hostSyncCache split into
+- RootCommands.h: the queue hold in hostSlotTake ; hostSyncCache split into
   hostAnyWritable / hostSyncOn / hostSyncCache (the same command, retries and refusal).
 - NativeUfs.cpp: the power-tree join, setPowerState, native_ufs_power_parent / native_ufs_power_veto for NativeRamBlock, the AHIT
   at the end of the bring-up, native_ufs_dme_get refused while held.
@@ -26,3 +26,8 @@ UniXNU-piano 2026-12-27, storage's memory and CPU votes (W-030):
   drivers/ufs/host/ufs-qcom.c (GPL-2.0, as the specification only); the memory linger is icc-bwmon's 16 windows of 4 ms.
 - RootCommands.h, RootRecover.h, RootPower.h: the hooks; NativeUfs.cpp: the port and its fields of machdep.native_ufs_slots_stats.
 - tests/CommandVotes.cpp: the reference model of before replaced by a test of the tracker over the driver's command path.
+
+System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. Commit bcd8c38c111635e1de8b797c643b2a3cbf01a1e3: drivers/soc/ufs/UfsSleepClocks.h -> UfsSleepClocks.h, its test -> tests/SleepClocks.cpp,
+the hooks in RootPower.h and NativeUfs.cpp. The GDSC collapse stays off, as there.
+Changed: NativeUfs always takes part in a system sleep and cancels one it cannot join (theirs keeps both behind arguments).

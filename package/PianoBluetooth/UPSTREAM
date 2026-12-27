@@ -142,3 +142,7 @@ LE link diagnostics (2026-12-27), adapted from the same tree, copyright and Orig
   drivers/soc/bluetooth/Sm8750Bluetooth.cpp -> PianoBluetooth.cpp registry counters.
   drivers/soc/bluetooth/tests/hci_shim.cpp -> tests/stock_h4_host.cpp linkReady, eventMask, counters.
   They replace Piano's own H4LeMaskPatcher and timed LeReadyAssist.
+
+RPMh votes, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
+the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.

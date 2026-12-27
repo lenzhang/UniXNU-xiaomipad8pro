@@ -30,9 +30,9 @@ The cold start (UsbCold.h, piano-usb-cold, 2026-11-12):
   The tables are this repository's: the M31 init (kM31Init, Project-SunUEFI's stock sequence, above), the repeater tuning and the
   rails (names, ranges, PMICs) from piano's boot DT (board facts; the same on every unit, no calibration).
   Reused from this repository (BSD-2-Clause-Patent, included, not copied): package/PianoBluetooth/BtRpmh.h (vrmSend: one VRM
-  transaction on apps DRV-2), package/PianoKeyboard/CmdDb.h (the cmd-db lookup, the RSC layout), package/PianoPower/ChargerPmic.h and
-  SpmiObserver.h (the PMIC's Type-C block found and read), the lock-word protocol of PianoA830's Sm8750GpuPower.c / Sm8750Rpmh.h
-  (sm8750_gcc_vote_owner, sm8750_rpmh_drv2_owner: imported from PianoA830, not defined here), the LDO page rule of
+  request through the kernel), package/PianoKeyboard/CmdDb.h (the cmd-db lookup, the RSC layout), package/PianoPower/ChargerPmic.h and
+  SpmiObserver.h (the PMIC's Type-C block found and read), the lock-word protocol of PianoA830's Sm8750GpuPower.c
+  (sm8750_gcc_vote_owner: imported from PianoA830, not defined here), the LDO page rule of
   package/include/PianoWcnRails.h.
 
 Specifications only (no code or text copied): mainline Linux drivers/usb/dwc3 (core.h, gadget.c, ep0.c, dwc3-qcom.c),

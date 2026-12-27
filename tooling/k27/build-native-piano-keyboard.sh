@@ -74,8 +74,7 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cp
 # IOHIDDevice's symbols and IOHIDSystemActivityTickle (PianoHidActivity.h) come from IOHIDFamily, the DRV-2 owner word from PianoA830
 # (both libraries of the descriptor; PianoA830 is in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle \
-  --library-prefix _sm8750_rpmh_drv2_owner --library-prefix _piano_rsc_irq_ | cut -c1-160 >&2
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _IOHIDSystemActivityTickle | cut -c1-160 >&2
 python3 "$D/tooling/k27/plugin-name.py" --header "$D/package/PianoA830/adreno830/NativeAdrenoABI.h" \
   --json "$D/tooling/k27/kext/PianoKeyboard.json" --out "$D/out/k27/kext/PianoKeyboard.json" --out-root "$D/out"
 echo "$D/out/k27/kext/PianoKeyboard.json"

@@ -25,6 +25,23 @@
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
 enum { TouchTag = 0x54434831 };
 
+/* The kernel's side of a completed write (k27 0205): told under the owner word, with each address and data waited for. */
+struct piano_rpmh_cmd {
+    uint32_t addr, data, wait;
+};
+enum { ToldMax = 64 };
+static struct piano_rpmh_cmd Told[ToldMax];
+static unsigned ToldCount;
+void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count);
+void piano_rpmh_record_active_locked(const struct piano_rpmh_cmd *cmds, uint32_t count)
+{
+    CHECK(__atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE) != 0);
+    for (uint32_t i = 0; i < count; i++) {
+        CHECK(cmds[i].wait == 1);
+        Told[ToldCount++ % ToldMax] = cmds[i];
+    }
+}
+
 static int touch_try_exchange(void)
 {
     return __atomic_exchange_n(&sm8750_rpmh_drv2_owner, (uint32_t)TouchTag, __ATOMIC_ACQUIRE) == 0;
@@ -933,78 +950,6 @@ static void test_tcs_read(unsigned major)
     free(m);
 }
 
-/* One standing word of the model's TCS RAM (the registers the AMC holds between transfers). */
-static void amc_word(Rsc *m, unsigned major, unsigned slot, unsigned i, uint32_t addr, uint32_t data)
-{
-    const uint32_t at = tcs(slot) + (major == 2 ? 0x30 : 0x34) + i * (major == 2 ? 20u : 24u);
-    m->regs[(at + 4) / 4] = addr;
-    m->regs[(at + 8) / 4] = data;
-}
-
-/* UniXNU-piano (2026-11-30, L2 stage 2's sleep set): Sm8750RpmhAmcBcm reads the standing words of the ACTIVE TCSes.
- * The model AMC is the real flush's TCS RAM (runs/run-l2s2p-11301206 post1.txt:18-41, the sleep-tagged word last):
- * the host's keepalive at TCS 0 cmd0..2, the boot chain's words behind them (two per address, awake- then
- * sleep-tagged), the already-harmless words, the ARC rails on TCS 1, SN4 and the VRM rails on TCS 2. */
-static void test_amc_bcm(unsigned major)
-{
-    Rsc *m = rsc_new(major, 16);
-    Sm8750RpmhIo io = rsc_io(m);
-    Sm8750RpmhResult r;
-    static const struct {
-        unsigned slot, i;
-        uint32_t addr, data;
-    } words[] = {
-        {0, 0, 0x50004, 0x60004001u}, {0, 1, 0x50000, 0x60004001u}, {0, 2, 0x50068, 0x40000000u},
-        {0, 3, 0x50018, 0x213c44f0u}, {0, 4, 0x50010, 0x613c44f0u}, {0, 5, 0x50030, 0x60000001u},
-        {0, 6, 0x50068, 0x40000000u}, {0, 7, 0x50018, 0x20004001u}, {0, 8, 0x50010, 0x60004001u},
-        {0, 9, 0x5002c, 0}, {0, 10, 0x50028, 0x628e109fu}, {0, 11, 0x50034, 0}, {0, 12, 0x50030, 0x60000001u},
-        {0, 13, 0x50038, 0x40000000u}, {0, 14, 0x50048, 0}, {0, 15, 0x50044, 0x60004001u},
-        {1, 0, 0x30030, 0}, {1, 1, 0x30040, 0},
-        {2, 0, 0x50020, 0x6000075eu}, {2, 1, 0x40500, 0x76cu}, {2, 2, 0x40504, 0x1},
-    };
-    for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++)
-        amc_word(m, major, words[i].slot, words[i].i, words[i].addr, words[i].data);
-    Sm8750RpmhCmd out[16];
-    /* Eight addresses stand (ACV's and 0x5002c/34/38/48's last words vote nothing; ARC and VRM are not BCMs), each
-     * with its last word: the boot chain's sleep-tagged ones for 0x50010 / 0x50018 / CN0, first-seen order. */
-    const Sm8750RpmhCmd want[8] = {
-        {0x50004, 0x60004001u}, {0x50000, 0x60004001u}, {0x50018, 0x20004001u}, {0x50010, 0x60004001u},
-        {0x50030, 0x60000001u}, {0x50028, 0x628e109fu}, {0x50044, 0x60004001u}, {0x50020, 0x6000075eu},
-    };
-    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 8);
-    for (unsigned i = 0; i < 8; i++)
-        CHECK(out[i].addr == want[i].addr && out[i].data == want[i].data);
-    CHECK(r.step == Sm8750RpmhStepDone && r.tcs < Sm8750RpmhActiveTcs && m->writes == 0 &&
-          Sm8750RpmhDrv2Owner() == 0);
-    /* A tighter max stops the walk at the fifth distinct address: the four it took keep the words read up to there
-     * (0x50018 keeps its awake-tagged one, the walk never reached its sleep-tagged cmd7), and the one that no longer
-     * votes (ACV) drops: three stand, the evidence says it did not finish. */
-    Sm8750RpmhCmd small[4];
-    CHECK(Sm8750RpmhAmcBcm(&io, small, 4, &r) == 3 && r.step == Sm8750RpmhStepSelect);
-    CHECK(small[0].addr == 0x50004 && small[1].addr == 0x50000 && small[2].addr == 0x50018);
-    CHECK(small[2].data == 0x213c44f0u);
-    free(m);
-
-    /* Refusals: an unknown layout, then the argument checks (nothing is read), then the lock held by the touch
-     * side, then an empty AMC. */
-    m = rsc_new(4, 16);
-    io = rsc_io(m);
-    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepHardware && Sm8750RpmhDrv2Owner() == 0);
-    free(m);
-    m = rsc_new(3, 16);
-    io = rsc_io(m);
-    const unsigned reads = m->reads;
-    CHECK(Sm8750RpmhAmcBcm(&io, NULL, 16, &r) == 0 && r.step == Sm8750RpmhStepNone);
-    CHECK(Sm8750RpmhAmcBcm(&io, out, 0, &r) == 0 && r.step == Sm8750RpmhStepNone);
-    CHECK(Sm8750RpmhAmcBcm(&io, out, Sm8750RpmhMaxCommands + 1, &r) == 0 && r.step == Sm8750RpmhStepNone);
-    CHECK(m->reads == reads && m->writes == 0);
-    CHECK(touch_try_exchange());
-    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepLock);
-    touch_release();
-    CHECK(Sm8750RpmhAmcBcm(&io, out, 16, &r) == 0 && r.step == Sm8750RpmhStepDone);
-    free(m);
-}
-
 static void test_tcs_busy(void)
 {
     Rsc *m = rsc_new(3, 16);
@@ -1836,6 +1781,7 @@ static void test_cpu_icc(void)
     /* A delayed CPU raise stays pending. Never send an overlapping GPU/ADSP
      * replacement until the old request is known complete. */
     m->complete_ms = 10;
+    const unsigned told_before = ToldCount;
     CHECK(Sm8750RpmhCpuIcc(&io, &high, 2, &r) == Sm8750RpmhTimeout && r.polls == 8);
     CHECK(m->nsent == 6 && !Sm8750RpmhDrv2Owner());
     CHECK(Sm8750RpmhWriteActive(&io, gpu2, 1, 1, &r) == Sm8750RpmhBusy && m->nsent == 6);
@@ -1852,17 +1798,16 @@ static void test_cpu_icc(void)
     m->pending = retained;
     m->triggered_at = started;
     m->complete_ms = 10;
-    int reaped = -1;
-    CHECK(Sm8750RpmhDrv2Acquire(&io, Sm8750RpmhLockOwnerGpu, NULL) == Sm8750RpmhOk);
-    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhBusy && !reaped);
+    /* The kernel's sleep and wake sets are written from what it is told: nothing of a raise that is still on its way, the
+     * raise once its completion is seen, and never a word the engine only read. */
+    CHECK(ToldCount == told_before + 1 && Told[(ToldCount - 1) % ToldMax].addr == 0x50020);
     rsc_delay(m, 1000);
-    CHECK(m->regs[(Sm8750RpmhTcsBase + 4) / 4] & (1u << retained));
-    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhOk && reaped);
-    CHECK(!(m->regs[(Sm8750RpmhTcsBase + 4) / 4] & (1u << retained)));
-    CHECK(Sm8750RpmhReapPendingLocked(&io, &reaped) == Sm8750RpmhOk && !reaped);
-    Sm8750RpmhDrv2Release();
     m->complete_ms = 1;
     CHECK(Sm8750RpmhCpuIcc(&io, &high, 2, &r) == Sm8750RpmhOk && m->nsent == 7);
+    CHECK(ToldCount == told_before + 3);
+    for (unsigned i = 0; i < 2; i++)
+        CHECK(Told[(ToldCount - 2 + i) % ToldMax].addr == m->sent[5].addr[i] &&
+              Told[(ToldCount - 2 + i) % ToldMax].data == m->sent[5].data[i]);
     CHECK(!m->regs[(stale + m->enable) / 4] && !m->regs[(stale + m->control) / 4]);
     CHECK(Sm8750RpmhAdspIcc(&io, NULL, 0, &r) == Sm8750RpmhOk);
     check_sent(&m->sent[7], 2, 2, addresses, (const uint32_t[]){Sm8750BcmCommand(0, 1, 10, 400), 0x60000003});
@@ -1996,8 +1941,6 @@ int main(void)
     test_tcs_read(2);
     test_tcs_read(3);
     test_adsp_icc();
-    test_amc_bcm(2);
-    test_amc_bcm(3);
     test_tcs_busy();
     test_tcs_refusals();
     test_tcs_lost_write();

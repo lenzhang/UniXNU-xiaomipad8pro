@@ -61,8 +61,7 @@ extern "C" { uint32_t piano_aoss_mailbox_owner; }
 #include "AdspTrace.h"
 #define PIANO_SCM_LOCK_KERNEL 1
 #include <PianoScmLock.h>
-#include <PianoRpmhIrqOnly.h>
-#include <PianoRscIrq.h>          // K11 #7: the TCS-done line (SPI 5) wakes voteLocked's wait instead of the 1 ms sleeps
+#include <PianoRpmhVote.h>
 #include <PianoPowerContract.h>   // piano-dark-idle bit 3: the ADSP thread's slice while dark (pianopower::DarkIdle)
 extern "C" {
 #include "QcomGlink.h"
@@ -83,7 +82,7 @@ constexpr uint32_t kClientAop = 0, kClientLpass = 3, kSignalGlinkQmp = 0, kSigna
 constexpr uint32_t ipccId(uint32_t client, uint32_t signal) { return client << 16 | (signal & 0xffff); }
 
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x406000, kAoss = 0xc300000;
-constexpr uint64_t kRscDrv = 0x16520000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
+constexpr uint64_t kRscDrv = 0x16520000, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
 constexpr uint64_t kAdspBase = 0xb8200000, kAdspSize = 0x5780000, kDtbBase = 0x9ed80000, kDtbSize = 0x80000;
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
@@ -175,6 +174,11 @@ bool begin(int step, const char *detail, void (*prepare)() = nullptr) {
     IOSleep(20);
     return true;
 }
+// An image that is not one of the bring-up's steps (the SoCCP's: first < 0) has no stage of its own.
+template <typename... Prepare> bool beginOf(int first, int offset, const char *name, Prepare... prepare) {
+    return first < 0 || begin(first + offset, name, prepare...);
+}
+void stageOf(int first, int offset) {if (first >= 0) stage(first + offset);}
 void note(const char *prefix, const char *text) {
     size_t at = 0;
     for (; prefix[at] && at < sizeof gText - 1; ++at) gText[at] = prefix[at];
@@ -191,7 +195,6 @@ int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
 bool gGlinkStarted;
-QcomRscLayout gLayout;
 volatile uint32_t gPending;
 uint32_t gSliceMs = kBringUpSliceMs;
 bool gDoorbellsOn;
@@ -592,18 +595,20 @@ bool lockSmem() {
     return false;
 }
 void unlockSmem() {wr(gMutex, 0, 0);}
-int allocItem(uint16_t item, uint32_t size) {
+int allocItemIn(const QcomSmemPartition &part, uint16_t item, uint32_t size) {
     if (!lockSmem()) return -16;
-    const int rc = qcom_smem_alloc(&gSmem, &gPart, item, size);
+    const int rc = qcom_smem_alloc(&gSmem, &part, item, size);
     unlockSmem();
     return rc == QcomSmemExists ? 0 : rc;
 }
-volatile uint8_t *item(uint16_t id, uint32_t *size) {
+volatile uint8_t *itemIn(const QcomSmemPartition &part, uint16_t id, uint32_t *size) {
     uint32_t at = 0, bytes = 0;
-    if (!gHavePart || qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) return nullptr;
+    if (qcom_smem_find(&gSmem, &part, id, &at, &bytes)) return nullptr;
     if (size) *size = bytes;
     return gSmemW.va + at;
 }
+int allocItem(uint16_t item, uint32_t size) {return allocItemIn(gPart, item, size);}
+volatile uint8_t *item(uint16_t id, uint32_t *size) {return gHavePart ? itemIn(gPart, id, size) : nullptr;}
 
 void readCrashReason(char *out, size_t capacity) {
     QcomSmemPartition global;
@@ -636,7 +641,6 @@ bool mapAll() {
     else if (!mapWindow(gRsc, kRscDrv, 0x10000)) which = 5;
     if (which) {gError = which; return false;}
     gSmem = {gSmemW.va, (uint32_t)kSmemSize};
-    gLayout = qcom_rsc_layout(rd(gRsc, 0));
     return true;
 }
 
@@ -668,6 +672,7 @@ void survey(PianoAdspSurvey *s) {
 }
 
 void service(uint32_t bits);
+void watchSoccp();
 
 // ---- RPMh proxy votes ----
 bool readCmdDb(uint8_t *copy) {
@@ -680,162 +685,11 @@ bool readCmdDb(uint8_t *copy) {
 QcomRpmhResource gLcx, gLmx;
 bool gVoted;
 
-// apps_rsc (DT rsc@16500000, qcom,drv-id 2): the HLOS's DRV is drv-2 at 0x16520000 with its TCS block at +0xd00 (qcom,tcs-offset), done
-// interrupt SPI 5 (level); tcs-config lists the active TCSs first (3: TCS 0-2), then sleep (3-4) and wake (5-6), no control TCS. One
-// active-only request as Linux's rpmh-rsc sends it: an idle active TCS (DRV_STATUS non-zero), its commands (MSGID with the response
-// bit: the RSC waits for RPMh's acknowledgement before it reports completion; address; data), WAIT_FOR_CMPL and CMD_ENABLE, the TCS's
-// IRQ_ENABLE bit (its IRQ_STATUS bit is what completion sets), then CONTROL: trigger off, AMC mode off, AMC mode on, AMC mode + trigger.
-// Completion is polled every millisecond for at most 100 ms: only the TCS's own IRQ_STATUS bit completes it (PianoRpmhIrqOnly.h;
-// piano-rpmh-irq-only=0, read once at start, keeps the old OR with each command's CMD_STATUS completed — bit 8 issued, bit 16
-// completed — for an A/B). A completed TCS is reclaimed (CMD_ENABLE 0, IRQ_CLEAR, CONTROL off); one that did not complete is left alone (touching
-// a TCS in flight is what the hardware forbids). IRQ_ENABLE is put back as it was either way, so no later completion raises SPI 5.
-constexpr unsigned kActiveTcs = 3;
-constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16;
-constexpr uint32_t kCmdIssued = 1u << 8, kCmdCompleted = 1u << 16;
-bool gTcsStuck[kActiveTcs];
-// piano-rpmh-irq-only (PianoRpmhIrqOnly.h, read once at start in piano_adsp_start): 1 (default) judges completion only on
-// the TCS's own IRQ_STATUS bit; 0 keeps the old OR with every command's CMD_STATUS completed.
-uint32_t gRpmhIrqOnly = 1;
-// K11 #7 (PianoRscIrq.h): the TCS-done line. piano-rsc-irq (read once at start, default 1): the wait between the polls
-// sits on PianoAdsp's shared wake word (the first DRV-2 user to start attached SPI 5) in 10 ms slices; the old 1 ms
-// sleep runs while the line is not live (piano-rsc-irq=0, no owner, storm) and after 3 completions nobody woke us for
-// (gRscIrqGuard: the line is dead for us, the sleeps from then on). voteLocked sleeps already (IOSleep), so the wake is
-// legal exactly where the sleep was.
-uint32_t gRscIrqArg = 1;
-PianoRscGuard gRscIrqGuard = {};
-
-// The DRV-2 owner word of PianoA830 (package/PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h §4.3.4): one 32-bit word, 0 = free,
-// any other value = its owner's tag. The A830 driver holds it around its own TCS transactions, so the installed system (piano-gpu=2)
-// and this driver cannot program the same TCS at once. PianoA830 is listed before PianoPower in configs/k27-native-kexts.txt, so the
-// KC linker (which has no weak imports) resolves this to A830's single copy; PianoPower.json names PianoA830 as a library. The
-// protocol is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, and store 0 to release.
-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
-constexpr uint32_t kDrv2Tag = 0x504f5752;   // "POWR"
-constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
-
-// Takes the lock; *waits gets the 10 us waits. false: someone held it for 2 s (then nothing is programmed).
-bool drv2Acquire(uint32_t *waits) {
-    for (uint32_t n = 0;; ++n) {
-        uint32_t expected = 0;
-        if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, kDrv2Tag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *waits = n;
-            return true;
-        }
-        if (n == kDrv2Steps) {*waits = n; return false;}
-        IODelay(kDrv2StepUs);
-    }
-}
-void drv2Release() {__atomic_store_n(&sm8750_rpmh_drv2_owner, 0, __ATOMIC_RELEASE);}
-
-uint32_t rscRead(uint64_t at) {return rd(gRsc, kRscTcs + at);}
-void rscWrite(uint64_t at, uint32_t value, const char *what) {
-    if (gKnobs.trace) say("rsc: write %s (+%#llx) = %#x", what, (unsigned long long)(kRscTcs + at), value);
-    wr(gRsc, kRscTcs + at, value);
-    if (gKnobs.trace) say("rsc: written %s, reads %#x", what, rd(gRsc, kRscTcs + at));
-}
-
-int voteLocked(uint32_t lcx, uint32_t lmx, const char *why) {
-    const QcomRscLayout &l = gLayout;
-    const uint32_t id = rd(gRsc, 0), major = (id >> 16) & 0xff;
-    say("rsc: %s: lcx index %u, lmx index %u; DRV id %#x (version %u.%u: %s register layout)", why, lcx, lmx, id, major, (id >> 8) & 0xff,
-        major >= 3 ? "v3" : "v2");
-    static const unsigned kOrder[kActiveTcs] = {1, 2, 0};
-    int tcs = -1;
-    for (unsigned t = 0; t < kActiveTcs; ++t) {
-        const uint64_t base = (uint64_t)l.tcs_stride * t;
-        const uint32_t status = rscRead(base + l.status), control = rscRead(base + l.control), enable = rscRead(base + l.cmd_enable);
-        say("rsc: TCS %u: DRV_STATUS %#x (%s), CONTROL %#x, CMD_ENABLE %#x%s", t, status, status ? "idle" : "busy", control, enable,
-            gTcsStuck[t] ? ", left in flight earlier" : "");
-    }
-    for (unsigned k = 0; k < kActiveTcs && tcs < 0; ++k) {
-        const unsigned t = kOrder[k];
-        if (!gTcsStuck[t] && rscRead((uint64_t)l.tcs_stride * t + l.status)) tcs = (int)t;
-    }
-    if (tcs < 0) {say("rsc: no idle active TCS: no vote sent"); return -16;}
-    const uint64_t base = (uint64_t)l.tcs_stride * (unsigned)tcs, cmdStatus = l.cmd_data + 4;
-    const uint32_t bit = 1u << tcs, irqEnable = rscRead(0), irqStatus = rscRead(l.irq_status);
-    say("rsc: using TCS %d; IRQ_ENABLE %#x, IRQ_STATUS %#x", tcs, irqEnable, irqStatus);
-    if (irqStatus & bit) rscWrite(l.irq_clear, bit, "IRQ_CLEAR (stale completion)");
-    const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
-    static const char *const kNames[2][3] = {{"cmd 0 MSGID", "cmd 0 ADDR (lcx.lvl)", "cmd 0 DATA"},
-                                             {"cmd 1 MSGID", "cmd 1 ADDR (lmx.lvl)", "cmd 1 DATA"}};
-    for (unsigned c = 0; c < 2; ++c) {
-        const uint64_t cmd = base + (uint64_t)l.cmd_stride * c;
-        rscWrite(cmd + l.cmd_msgid, kMsgidWriteResp, kNames[c][0]);
-        rscWrite(cmd + l.cmd_addr, addresses[c], kNames[c][1]);
-        rscWrite(cmd + l.cmd_data, values[c], kNames[c][2]);
-    }
-    rscWrite(base + l.wait_for_cmpl, 3, "WAIT_FOR_CMPL");
-    rscWrite(base + l.cmd_enable, 3, "CMD_ENABLE");
-    rscWrite(0, irqEnable | bit, "IRQ_ENABLE");
-    const uint32_t control = rscRead(base + l.control);
-    rscWrite(base + l.control, control & ~kAmcTrigger, "CONTROL (trigger off)");
-    rscWrite(base + l.control, control & ~(kAmcTrigger | kAmcEnable), "CONTROL (AMC mode off)");
-    rscWrite(base + l.control, kAmcEnable, "CONTROL (AMC mode on)");
-    const uint32_t rscSeen = pianorsc::now();
-    const bool armed = gRscIrqArg && !gRscIrqGuard.dead && piano_rsc_irq_arm(bit);
-    rscWrite(base + l.control, kAmcEnable | kAmcTrigger, "CONTROL (AMC mode on + trigger)");
-    uint32_t irq = 0, s0 = 0, s1 = 0;
-    unsigned waited = 0;   // the ms waited (slices of the wake word or the 1 ms sleeps, as before ~100)
-    int rscWoke = 0;
-    for (;;) {
-        irq = rscRead(l.irq_status) & bit;
-        s0 = rscRead(base + cmdStatus);
-        s1 = rscRead(base + l.cmd_stride + cmdStatus);
-        if ((gRpmhIrqOnly ? irq : (irq && (s0 & kCmdCompleted) && (s1 & kCmdCompleted))) || waited >= 100) break;
-        uint32_t slice = 0;
-        if (pianoRscWaitStep(armed && pianorsc::live(), gRscIrqGuard.dead, 10, 100 - waited, &slice)) {
-            if (pianorsc::wait(rscSeen, slice)) rscWoke = 1;
-            waited += slice;
-        } else {
-            IOSleep(1);
-            ++waited;
-        }
-    }
-    // The line's account (after the rule): a completion the wake delivered — or whose kick landed before the first
-    // wait could (the word moved since the transaction began) — keeps the guard; one completed with no movement in
-    // 10 ms slices counts a miss — 3 in a row and the 1 ms sleeps return for this boot.
-    const bool completed = pianoRpmhDone(gRpmhIrqOnly, irq, s0 & s1 & kCmdCompleted, kCmdCompleted);
-    if (armed) piano_rsc_irq_disarm();
-    if (completed && pianorsc::live() && armed) {
-        if (rscWoke || pianorsc::now() != rscSeen) pianoRscDelivered(&gRscIrqGuard);
-        else if (waited && pianoRscMissed(&gRscIrqGuard, 3))
-            say("rsc: %d completions without a wake (SPI 5 entries %llu): the 1 ms polls from now on", gRscIrqGuard.total,
-                (unsigned long long)pianorsc::entries());
-    }
-    say("rsc: %s after %u ms: IRQ_STATUS bit %s, cmd 0 status %#x (%s), cmd 1 status %#x (%s)", completed ? "completed" : "NOT completed",
-        waited, irq ? "set" : "clear", s0, s0 & kCmdCompleted ? "completed" : s0 & kCmdIssued ? "issued" : "not issued", s1,
-        s1 & kCmdCompleted ? "completed" : s1 & kCmdIssued ? "issued" : "not issued");
-    if (!completed)   // once: what CMD_STATUS still said, now that it can no longer decide completion
-        say("rpmh: tcs %d completion timeout: irq_status %#x, cmd_status %#x, %#x", tcs, irq, s0, s1);
-    if (completed) {
-        rscWrite(base + l.cmd_enable, 0, "CMD_ENABLE (reclaim)");
-        rscWrite(l.irq_clear, bit, "IRQ_CLEAR");
-        const uint32_t now = rscRead(base + l.control);
-        rscWrite(base + l.control, now & ~kAmcTrigger, "CONTROL (trigger off)");
-        rscWrite(base + l.control, 0, "CONTROL (AMC mode off)");
-    } else {
-        gTcsStuck[tcs] = true;
-        say("rsc: TCS %d left as it is (in flight); not used again", tcs);
-    }
-    rscWrite(0, irqEnable, "IRQ_ENABLE (as it was)");
-    if (armed) piano_rsc_irq_finish(completed ? bit : 0);
-    say("rails: lcx index %u, lmx index %u%s", lcx, lmx, completed ? "" : " (completion not seen)");
-    return completed ? 0 : -60;
-}
-
-// Every vote of ours runs with PianoA830's DRV-2 owner word held, so a GPU vote cannot be programming the same TCS.
+// LCX and LMX in one request through the kernel's RPMh transport (PianoRpmhVote.h, k27 0205).
 int vote(uint32_t lcx, uint32_t lmx, const char *why) {
-    uint32_t waits = 0;
-    const uint32_t held = __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE);
-    if (held) say("rsc: the DRV-2 lock is held by %#x; waiting", held);
-    if (!drv2Acquire(&waits)) {
-        say("rsc: the DRV-2 lock stayed held by %#x for 2 s: no vote sent", __atomic_load_n(&sm8750_rpmh_drv2_owner, __ATOMIC_ACQUIRE));
-        return -16;
-    }
-    if (waits) say("rsc: DRV-2 lock taken after %u waits of %u us", waits, kDrv2StepUs);
-    const int rc = voteLocked(lcx, lmx, why);
-    drv2Release();
+    const piano_rpmh_cmd cmds[2] = {{gLcx.address, lcx, 1}, {gLmx.address, lmx, 1}};
+    const int rc = pianoRpmhVote(cmds, 2);
+    say("rails: %s: lcx index %u, lmx index %u %s (%d)", why, lcx, lmx, pianoRpmhResult(rc), rc);
     return rc;
 }
 
@@ -1064,39 +918,39 @@ int startImageHeld(Image &image, const char *name, uint32_t pas, uint64_t base, 
     char what[64];
     uint64_t phys = 0;
     int rc;
-    if (!begin(firstStep, name)) return 1;
+    if (!beginOf(firstStep, 0, name)) return 1;
     if ((rc = prepareMetadata(image, &phys))) return rc;
     probeCarveout("before init_image", base);
-    stage(firstStep);
+    stageOf(firstStep, 0);
     if (gKnobs.loadFirst) {   // piano-power-load-first: the segments before init_image and mem_setup
-        if (!begin(firstStep + 3, name)) return 1;
+        if (!beginOf(firstStep, 3, name)) return 1;
         if ((rc = loadSegments(image, base, size))) return rc;
-        stage(firstStep + 3);
+        stageOf(firstStep, 3);
     }
-    if (!begin(firstStep + 1, name)) return 1;
+    if (!beginOf(firstStep, 1, name)) return 1;
     snprintf(what, sizeof what, "PAS init_image (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasInitImage(&gScm, pas, phys, r);})) return -1;
-    stage(firstStep + 1);
+    stageOf(firstStep, 1);
     if (image.mdt.relocatable) {
-        if (!begin(firstStep + 2, name)) return 1;
+        if (!beginOf(firstStep, 2, name)) return 1;
         const uint64_t span = qcom_mdt_span(&image.mdt);
         snprintf(what, sizeof what, "PAS mem_setup (%s, %#llx + %#llx)", name, (unsigned long long)base, (unsigned long long)span);
         if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasMemSetup(&gScm, pas, base, span, r);})) return -2;
-        stage(firstStep + 2);
+        stageOf(firstStep, 2);
     } else {
-        say("step %d (%s): not needed, a fixed image", firstStep + 2, piano_adsp_stage_name(firstStep + 2));
+        if (firstStep >= 0) say("step %d (%s): not needed, a fixed image", firstStep + 2, piano_adsp_stage_name(firstStep + 2));
     }
     if (!gKnobs.loadFirst) {
-        if (!begin(firstStep + 3, name)) return 1;
+        if (!beginOf(firstStep, 3, name)) return 1;
         probeCarveout("after mem_setup", base);
         if ((rc = loadSegments(image, base, size))) return rc;
-        stage(firstStep + 3);
+        stageOf(firstStep, 3);
     }
     // A stopped step skips its preparation too. The ICC vote is best-effort and precedes the DSP PAS step's announcement.
-    if (!begin(firstStep + 4, name, pas == kPasAdsp ? prepareAdspIcc : nullptr)) return 1;
+    if (!beginOf(firstStep, 4, name, pas == kPasAdsp ? prepareAdspIcc : nullptr)) return 1;
     snprintf(what, sizeof what, "PAS auth_and_reset (%s, PAS %u)", name, pas);
     if (!secure(what, [&](Sm8750SmcResult *r) {return Sm8750ScmPasAuthAndReset(&gScm, pas, r);})) return -3;
-    stage(firstStep + 4);
+    stageOf(firstStep, 4);
     return 0;
 }
 int startImage(Image &image, const char *name, uint32_t pas, uint64_t base, uint64_t size, int firstStep) {
@@ -1134,6 +988,7 @@ void serviceSmp2p() {
         say("handover raised again (%u; a DSP power collapse): ignored, it is one-shot per DSP boot", gHandoverAgain);
     if ((value & kHandover) && !gHandedOver) {
         gHandedOver = true;
+        piano_rpmh_adsp_handover();   // the kernel may drop LCX/LMX asleep from here on (k27 0205)
         say("handover: the DSP holds its own votes now");
         dropAdspIcc();
         if (gVoted) {vote(0, 0, "proxy votes off at handover"); gVoted = false;}
@@ -1191,7 +1046,7 @@ void serviceGlink() {
 }
 void service(uint32_t bits) {
     ObserveWrite observing;
-    if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
+    if (bits & (kEvSmp2p | kEvGlink)) {serviceSmp2p(); watchSoccp();}
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
     piano_qrtr_poll();   // server changes a client's open asked for (PianoQrtr.c)
 }
@@ -1494,6 +1349,139 @@ bool startGlink() {
     return true;
 }
 
+// ---- the SoCCP ----
+// The bootloader leaves an early SoCCP image running in D0 with no bus vote of its own; it reaches DDR through aggre2 and the
+// system NoC. The vendor's image, soccp.mbn from the device's own firmware partition (read as the DSP's images are), parks itself
+// in D3 once started through PAS 51. The kernel holds the SoCCP's path to DDR and the boot chain's bus votes in the sleep set until
+// a suspend's entry reads D3 (piano_rpmh_soccp_gate, k27 0205): that read is the gate, so this code only starts the image
+// and says how it went. Facts as Linux's remoteproc qcom_q6v5_pas.c (the SM8750 SoCCP) and sm8750.dtsi have them: PAS 51,
+// the carveout soccp_mem, the CX and MX proxy domains while it starts, SMP2P with remote pid 19 over SMEM items 617 (in) and 616
+// (out), IPCC client 46, a start that waits at most 5 s; the D-state bits 2 D0, 4 D1, 8 D3. Runs on the DSP thread: the firmware
+// reads and the secure calls are its own.
+constexpr uint32_t kPasSoccp = 51, kSoccpPid = 19, kSoccpItemIn = 617, kSoccpItemOut = 616, kClientSoccp = 46;
+constexpr uint32_t kSoccpD3 = 1u << 3, kSoccpStartMs = 5000, kSoccpPollMs = 10;
+constexpr uint64_t kSoccpBase = 0x9ec00000, kSoccpSize = 0x180000;
+Image gSoccpImage;
+QcomSmp2p gSoccpP2p;
+QcomSmemPartition gSoccpPart;
+bool gSoccpWatch;
+uint32_t gSoccpBits;
+QcomRpmhResource gCx, gMx;
+const char *soccpDstateName(uint32_t v) {
+    return v == 0xffffffffu ? "not read" : v & kSoccpD3 ? "D3" : v & 4u ? "D1" : v & 2u ? "D0" : "unknown";
+}
+
+// CX and MX at their highest level while the image starts (Linux's proxy power domains). piano_rpmh_proxy_arc sends the maximum
+// of the level and the HLOS's own vote and keeps the proxy out of the cache, so taking it back leaves the GPU's or the boot chain's
+// vote on DRV-2 as it was.
+bool soccpProxy(bool on) {
+    if (!on) {
+        if (!gCx.address) return true;
+        const kern_return_t cx = piano_rpmh_proxy_arc(gCx.address, 0xffffffffu), mx = piano_rpmh_proxy_arc(gMx.address, 0xffffffffu);
+        say("soccp: CX/MX proxy votes taken back (kr %d, %d)", cx, mx);
+        gCx = {}; gMx = {};
+        return !cx && !mx;
+    }
+    struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
+    uint32_t cx = 0, mx = 0;
+    if (!copy.bytes || !readCmdDb(copy.bytes) || qcom_cmd_db_find(copy.bytes, kCmdDbSize, "cx.lvl", &gCx) ||
+        qcom_cmd_db_find(copy.bytes, kCmdDbSize, "mx.lvl", &gMx) || qcom_rpmh_level_index(&gCx, 0xffffffffu, &cx) ||
+        qcom_rpmh_level_index(&gMx, 0xffffffffu, &mx)) {
+        gCx = {}; gMx = {};
+        say("soccp: cx.lvl/mx.lvl not found in cmd-db: no proxy votes, the start goes on at the rails' current levels");
+        return false;
+    }
+    const kern_return_t krc = piano_rpmh_proxy_arc(gCx.address, cx), krm = piano_rpmh_proxy_arc(gMx.address, mx);
+    say("soccp: CX/MX proxy votes for the start: cx.lvl %#x level %u (kr %d), mx.lvl %#x level %u (kr %d)", gCx.address, cx, krc,
+        gMx.address, mx, krm);
+    return !krc && !krm;
+}
+
+// SMP2P with the SoCCP, polled (its doorbell is not taken): our item made before the start, as Linux's smp2p does at its probe;
+// returns the slave-kernel bits seen so far (fatal 0, ready 1, handover 2), 0 before the SoCCP has made its item.
+uint32_t serviceSoccpSmp2p(const QcomSmemPartition &part) {
+    if (!gSoccpP2p.out) return 0;
+    if (!gSoccpP2p.in) {
+        if (volatile uint8_t *in = itemIn(part, kSoccpItemIn, nullptr)) gSoccpP2p.in = reinterpret_cast<volatile uint32_t *>(in);
+        else return 0;
+    }
+    uint32_t value = 0, changed = 0;
+    if (qcom_smp2p_service(&gSoccpP2p, "slave-kernel", &value, &changed)) ring(kClientSoccp, kSignalSmp2p);
+    return value;
+}
+
+// After the start, at every SMP2P event (each system wake drains them): a change of the SoCCP's slave-kernel bits (fatal 0, ready 1,
+// handover 2), with the D-state then. Linux takes the same bits as interrupts; an image that crashed or started again shows here.
+void watchSoccp() {
+    if (!gSoccpWatch) return;
+    const uint32_t bits = serviceSoccpSmp2p(gSoccpPart);
+    if (bits == gSoccpBits) return;
+    const uint32_t now = piano_soccp_dstate();
+    say("soccp: slave-kernel %#x -> %#x, D-state %#x (%s)%s", gSoccpBits, bits, now, soccpDstateName(now),
+        bits & ~gSoccpBits & kFatal ? ": FATAL" : "");
+    gSoccpBits = bits;
+}
+
+// Every outcome ends in one line that starts "soccp: result:", with the load's result and how long D3 took.
+void startSoccp(bool serviceDsp) {
+    const uint32_t before = piano_soccp_dstate();
+    if (before != 0xffffffffu && (before & kSoccpD3)) {
+        say("soccp: result: already in D3 (D-state %#x), nothing loaded; the kernel withdraws its votes asleep", before);
+        return;
+    }
+    Image &image = gSoccpImage;
+    int rc = openImage(image, "modem:soccp");
+    if (rc) {
+        release(image);
+        say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; the early image stays in %s (D-state %#x) and the "
+            "kernel keeps its votes asleep", rc, soccpDstateName(before), before);
+        return;
+    }
+    say("soccp: image/soccp.mbn, %llu bytes, %u segments (%s); the early image is in %s (D-state %#x)", (unsigned long long)image.size,
+        image.mdt.count, image.mdt.relocatable ? "relocatable" : "fixed", soccpDstateName(before), before);
+    QcomSmemPartition &part = gSoccpPart;
+    const bool smp2p = !qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kSoccpPid, &part) &&
+        !allocItemIn(part, kSoccpItemOut, QCOM_SMP2P_ITEM_BYTES);
+    if (volatile uint8_t *out = smp2p ? itemIn(part, kSoccpItemOut, nullptr) : nullptr) {
+        qcom_smp2p_init_out(&gSoccpP2p, reinterpret_cast<volatile uint32_t *>(out), 0, kSoccpPid);
+        (void)qcom_smp2p_add_entry(&gSoccpP2p, "master-kernel");
+        ring(kClientSoccp, kSignalSmp2p);
+        say("soccp: SMP2P item %u (master-kernel) made for pid %u", kSoccpItemOut, kSoccpPid);
+    } else {
+        say("soccp: no SMEM partition or item for SMP2P with pid %u: the image starts without it", kSoccpPid);
+    }
+    (void)soccpProxy(true);
+    rc = startImage(image, "SoCCP", kPasSoccp, kSoccpBase, kSoccpSize, -1);
+    release(image);
+    if (rc) {
+        (void)soccpProxy(false);
+        const uint32_t now = piano_soccp_dstate();
+        say("soccp: result: PAS %u start FAILED (%d); the SoCCP is in %s (D-state %#x) and the kernel keeps its votes asleep",
+            kPasSoccp, rc, soccpDstateName(now), now);
+        return;
+    }
+    // D3, a fatal report or kSoccpStartMs after auth_and_reset, whichever comes first.
+    const uint64_t started = nowMs();
+    uint32_t now = piano_soccp_dstate(), bits = serviceSoccpSmp2p(part);
+    while (!(now & kSoccpD3) && !(bits & kFatal) && nowMs() - started < kSoccpStartMs) {
+        if (serviceDsp) service(waitEvents(kSoccpPollMs));
+        else IOSleep(kSoccpPollMs);
+        bits = serviceSoccpSmp2p(part);
+        now = piano_soccp_dstate();
+    }
+    const uint64_t took = nowMs() - started;
+    gSoccpBits = bits;   // watchSoccp from here on
+    gSoccpWatch = true;
+    (void)soccpProxy(false);
+    if (now & kSoccpD3)
+        say("soccp: result: started through PAS %u, in D3 %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x); the "
+            "kernel withdraws its votes asleep from the next suspend", kPasSoccp, (unsigned long long)took, now, bits);
+    else
+        say("soccp: result: started through PAS %u but %s %llu ms after auth_and_reset (D-state %#x, SMP2P slave-kernel %#x%s); the "
+            "kernel keeps its votes asleep and reads the D-state again at each suspend", kPasSoccp, soccpDstateName(now),
+            (unsigned long long)took, now, bits, bits & kFatal ? ", FATAL" : "");
+}
+
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "piano-adsp");
     __atomic_store_n(&gThread, current_thread(), __ATOMIC_RELEASE);
@@ -1508,7 +1496,9 @@ void adspThread(void *, wait_result_t) {
         say("waiting %u s before the bring-up (piano-power-delay)", gKnobs.delay);
         IOSleep(gKnobs.delay * 1000);
     }
-    if (!start() || !startGlink()) return;
+    const bool dsp = start() && startGlink();
+    startSoccp(dsp);   // whether or not the DSP came up: the SoCCP's image is its own
+    if (!dsp) return;
     gSliceMs = kSteadySliceMs;
     gDarkAdsp.start(pianodark::kSlotAdsp, adspDarkChanged, nullptr);   // piano-dark-idle bit 3 (machdep.piano_dark_idle)
     // From here on the thread only answers doorbells and client sends; while a send waits for an intent or FIFO room it looks again
@@ -1669,6 +1659,11 @@ extern "C" int piano_adsp_on_thread(void) {
 
 extern "C" void piano_adsp_wake(void) {wake(kEvSend);}
 
+// After every suspend: what the DSP sent while the kernel's idle loop cleared its doorbells (k27 0206) is read now.
+extern "C" void piano_adsp_wake_drain(void) {
+    if (gStarted) wake(kEvGlink | kEvSmp2p | kEvAop);
+}
+
 extern "C" uint64_t piano_adsp_now_ms(void) {return nowMs();}
 
 extern "C" void piano_adsp_slow_callback(const char *who, uint32_t ms) {
@@ -1718,9 +1713,6 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-power-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-power-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn("piano-adsp-irq", &gKnobs.irq, sizeof gKnobs.irq);
-    PE_parse_boot_argn(PIANO_RPMH_IRQ_ONLY_ARG, &gRpmhIrqOnly, sizeof gRpmhIrqOnly);
-    PE_parse_boot_argn(PIANO_RSC_IRQ_ARG, &gRscIrqArg, sizeof gRscIrqArg);
-    piano_rsc_irq_start();
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
     uint32_t sensors = pianoboot::kDefaultSensorsLevel;
     PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);
