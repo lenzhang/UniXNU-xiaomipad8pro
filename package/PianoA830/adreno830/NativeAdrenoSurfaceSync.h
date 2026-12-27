@@ -116,9 +116,9 @@ struct NativeAdrenoSurfaceWaiter {
     void (*stalled)(const NativeAdrenoSurfaceStalled &);
 };
 
-/* The system's own wait has no limit: its GPU's restart ends it. So does ours: a hang is found after 2 s without progress, a third
- * failure within a minute loses the device, and either ends the wait or lets the GPU get on. These bounds are for a recovery that does
- * neither: 5 s without any progress are reported, and after 10 s the lock is given to the caller rather than hang the process for good.
+/* The system's own wait has no limit: its GPU's restart ends it. So does ours: what a hang costs is over after it, and the GPU gets on
+ * with the rest or is lost, which ends the wait too. These bounds are for a recovery that does neither: 5 s without any progress are
+ * reported, and after 10 s the lock is given to the caller rather than hang the process for good.
  * Slow work never gets there. */
 enum : uint64_t {NativeAdrenoSurfaceStallReportUs=5000000,NativeAdrenoSurfaceStallReleaseUs=10000000};
 

@@ -77,7 +77,7 @@ struct SubmitRig {
 
     SubmitRig()
     {
-        adreno830_ext_inflight=NativeAdrenoSubmitMaxExtInflight;   /* the installed value */
+        adreno830_ext_inflight=NativeAdrenoSubmitMaxExtInflight;   /* the most a program may have */
         CHECK(!tables.allocate(32*4096,40,true,32*4096));
         CHECK(!NativeAdrenoPrepareSmmuMemory(&tables,32,40,Va,Bytes+FreeBytes,0,(Bytes+FreeBytes)/4096,&arena,&state,&visibility));
         smmu->attach(arena,state);
