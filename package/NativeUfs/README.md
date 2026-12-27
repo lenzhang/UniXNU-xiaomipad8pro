@@ -62,16 +62,6 @@ slot and the one-slot fallback. `tests/check_arm64_root_commands.py` runs it on
 QEMU's UFS controller at EL1 with real cache maintenance, including eight
 outstanding commands and a 512 KiB zero-copy read.
 
-## Wi-Fi DMA window
-
-The optional WCN7850 window maps 128 MiB at IOVA 0x10000000 using 64 two-MiB
-blocks in its own SMMU context bank. The Wi-Fi allocator reports current use,
-peak use and failures. sheng device checks reach interface readiness and
-network traffic with zero DMA allocation failures.
-
-The consuming kernel build compiles the driver. The board's
-`scripts/check-wifi-dma.py` checks window capacity and allocation boundaries.
-
 ## UniXNU-piano copy
 
 ShengUfs b11de87 (`UPSTREAM`) with the piano/SM8750 deltas, built as a k27 native kext by `tooling/k27/build-native-ufs.sh`:

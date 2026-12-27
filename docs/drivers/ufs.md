@@ -88,7 +88,8 @@ Changes for piano:
    `scripts/dual_sys/partition.py` (F2FS userdata, TWRP).
 4. **Coherency:** DT says `dma-coherent`; ShengUfs assumes non-coherent (write-combined list page, cache maintenance).
    Keep the maintenance (harmless) and note it.
-5. The display SMMU window code also lives in this component (`dpuEnable`, see `display.md`); piano stream IDs there.
+5. Only the storage stream (SID 0x60) is routed here. ShengUfs's display and Wi-Fi windows are gone (2026-12-27): `PianoDpu` and
+   `PianoWifi` own those streams, each in a bank with its own ASID.
 
 ## 5. IOKit family / ABI
 
