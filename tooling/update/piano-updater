@@ -1,0 +1,5 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Started by the maintenance system's init: the drivers the base system has no use for (storage of macOS, Wi-Fi), then the updater.
+while read -r module; do insmod "$module"; done </etc/piano-update-modules
+exec python3 /usr/lib/piano-update/updater.py run

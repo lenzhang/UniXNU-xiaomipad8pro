@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tomllib
@@ -186,7 +187,8 @@ class Power:
 
         def fsync(fd):
             self.event('sync')
-            self.unsynced.discard(self.opened.pop(fd, None))
+            if stat.S_ISREG(os.fstat(fd).st_mode):      # a folder's descriptor can have a closed file's number
+                self.unsynced.discard(self.opened.pop(fd, None))
 
         def replace(a, b):
             self.event(f'rename {b}')

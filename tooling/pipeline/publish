@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Offer a finished build to the tablets of this home: split each pad's install kit into pieces named by their SHA-256, write the pad's
+manifest (MANIFEST.md) and sign it. Nothing leaves this Mac; tooling/pipeline/serve hands the store to the tablets.
+
+  publish [READY]                       READY: out/ready/<sha9> of tooling/pipeline/build (default: the newest one); every pad in it
+  publish --kit KIT --pad pad1          one kit folder (.../step36p92-pad1)
+  publish --new-key                     make the signing key, once; its public half goes into the maintenance system
+
+  --store DIR    where the packages are (default: private/update/store of the main checkout; never in git)
+  --maint DIR    also carry this maintenance system (tooling/update/build-maint.py's folder)
+  --tar FILE     also write one pad's package as a single file, for a USB stick or `piano-update install --from`"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from pathlib import Path
+
+TOP = Path(__file__).resolve().parents[2]
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(TOP / 'tooling/update'), str(TOP / 'tooling/persist'), str(TOP / 'tooling/adt')]
+import boot_args  # noqa: E402
+import common  # noqa: E402
+import package  # noqa: E402
+
+# Only the desktop ends the boot guard's watch over a new version: the kernel's milestone is the window server instead of launchd, and
+# the pre-XNU count (SDAM 0x4A) is cleared by macOS's update job instead of after 60 s (docs/boot-guard.md, docs/tablet-update.md).
+GUARD = ['piano-boot-guard-exec=WindowServer', 'piano-bootguard-clear-s=0']
+
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', TOP, *args], text=True).strip()
+
+
+def private():
+    return Path(git('rev-parse', '--path-format=absolute', '--git-common-dir')).parent / 'private/update'
+
+
+def one(folder, pattern):
+    found = sorted(folder.glob(pattern))
+    if len(found) != 1:
+        raise SystemExit(f'{folder}: {len(found)} files match {pattern}')
+    return found[0]
+
+
+class Store:
+    def __init__(self, path):
+        self.path, self.blobs = path, path / 'blobs'
+        self.blobs.mkdir(parents=True, exist_ok=True)
+
+    def add(self, data):
+        """The piece for DATA (bytes, or a file)."""
+        sha = package.file_sha(data) if isinstance(data, Path) else hashlib.sha256(data).hexdigest()
+        size = data.stat().st_size if isinstance(data, Path) else len(data)
+        target = self.blobs / sha
+        if not target.is_file():
+            with tempfile.NamedTemporaryFile(dir=self.blobs, delete=False) as out:
+                if isinstance(data, Path):
+                    with open(data, 'rb') as source:
+                        while part := source.read(1 << 20):
+                            out.write(part)
+                else:
+                    out.write(data)
+            os.chmod(out.name, 0o444)
+            os.replace(out.name, target)
+        return {'sha256': sha, 'bytes': size}
+
+
+def kit_manifest(store, kit, pad, *, commit, subject, maint):
+    """PAD's manifest of KIT: the kit's EFI image taken apart, its signed boot_a, its userland archive."""
+    inst = one(kit, 'inst-*')
+    pins = json.loads((inst / 'pins.json').read_text())
+    mine = pins['pads'][pad]
+    image = one(inst / f'persist/{pad}', f"esp-*-{pad}-{pins['tag']}.img")
+    if package.file_sha(image) != mine['new']:
+        raise SystemExit(f'{image}: not the image the kit names')
+    with open(image, 'rb') as f:
+        boot_sector = f.read(common.LBA)
+    files, base = common.fat32_read(image)['files'], package.ESP_CONFIG.rpartition('/')[0]
+    menu = tomllib.loads(files[package.ESP_CONFIG].decode())
+    default = menu['boot']['default']
+    entries = [e for e in menu['entry'] if e['type'] == 'xnu' and e['id'] != 'macos-rollback']
+    folders = {e['path'].rpartition('/')[0] for e in entries}
+    if len(folders) != 1:
+        raise SystemExit(f'{image}: its systems start from {sorted(folders)}, one folder expected')
+    folder = f'{base}/{folders.pop()}/'
+    system = {n.removeprefix(folder): store.add(d) for n, d in files.items() if n.startswith(folder)}
+    fixed = {n: store.add(d) for n, d in files.items() if package.fixed_path(n)}
+    for entry in entries:
+        for key in ('path', 'initrd'):
+            if key in entry:
+                entry[key] = entry[key].rpartition('/')[2]
+    live = one(kit, 'ul-*') / 'live'
+    boot = inst / f"persist/{pad}" / mine['selector_v2']['signed']['image']
+    manifest = {
+        'schema': package.SCHEMA, 'unit': pad, 'commit': commit, 'subject': subject,
+        'built': datetime.datetime.fromtimestamp(image.stat().st_mtime, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'esp': {'first_lba': int.from_bytes(boot_sector[28:32], 'little'), 'blocks': image.stat().st_size // common.LBA},
+        'default': default, 'menu': entries, 'system': system, 'files': fixed, 'boot_a': store.add(boot),
+        'userland': {'archive': store.add(live / 'userland-update.tar'), 'apply': store.add(live / 'apply-update.sh'),
+                     'stage': pins['stage_sums_sha256']}}
+    if manifest['boot_a']['sha256'] != mine['selector_v2']['signed']['sha256']:
+        raise SystemExit(f'{boot}: not the image the kit names')
+    if maint:
+        manifest['maint'] = {'args': (maint / 'cmdline.txt').read_text().strip(),
+                             'files': {n: store.add(maint / n) for n in ('Image', 'initrd.gz', 'piano.dtb')}}
+    digest = hashlib.sha256(json.dumps([system, fixed, manifest['boot_a'], manifest['userland'], entries], sort_keys=True).encode())
+    manifest['version'] = f'{commit[:9]}-{digest.hexdigest()[:6]}'
+    for entry in entries:
+        if entry['id'] == default:
+            args = [a for a in entry['args'].split() if a.partition('=')[0] not in {g.partition('=')[0] for g in GUARD}]
+            args += [*GUARD, f"piano-version={manifest['version']}"]
+            if len(' '.join(args)) > boot_args.line_max(args):
+                raise SystemExit(f"{pad}: the boot line has no room for the update's arguments ({len(' '.join(args))} bytes)")
+            entry['args'] = ' '.join(args)
+    return manifest
+
+
+def offer(store, manifest, key):
+    """The unit's package.json, replaced in one step."""
+    unit = store.path / manifest['unit']
+    unit.mkdir(exist_ok=True)
+    new = unit / 'package.json.new'
+    new.write_bytes(package.seal(manifest, key))
+    os.replace(new, unit / 'package.json')
+    size = sum({p['sha256']: p['bytes'] for p in package.pieces(manifest)}.values())
+    print(f"{manifest['unit']}: {manifest['version']} \"{manifest['subject']}\", {size / 1e6:.0f} MB in all pieces")
+
+
+def sweep(store):
+    """Pieces no unit's package names any more."""
+    used = set()
+    for path in store.path.glob('*/package.json'):
+        used |= {p['sha256'] for p in package.pieces(json.loads(json.loads(path.read_text())['manifest']))}
+    for blob in store.blobs.iterdir():
+        if blob.name not in used:
+            blob.unlink()
+
+
+def write_tar(store, manifest, path):
+    with tarfile.open(path, 'w', format=tarfile.USTAR_FORMAT) as tar:
+        tar.add(store.path / manifest['unit'] / 'package.json', 'package.json')
+        for sha in sorted({p['sha256'] for p in package.pieces(manifest)}):
+            tar.add(store.blobs / sha, f'blobs/{sha}')
+    print(f'{path}: {path.stat().st_size / 1e6:.0f} MB')
+
+
+def new_key(key):
+    if key.exists():
+        raise SystemExit(f'{key} exists: the tablets know its public half')
+    key.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as out:
+        out.write(subprocess.check_output(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout']))
+    subprocess.run(['openssl', 'ec', '-in', key, '-pubout', '-out', key.with_suffix('.pub')], check=True, capture_output=True)
+    print(f"{key.with_suffix('.pub')}: give it to tooling/update/build-maint.py --key")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('ready', nargs='?', type=Path)
+    p.add_argument('--kit', type=Path)
+    p.add_argument('--pad')
+    p.add_argument('--store', type=Path)
+    p.add_argument('--key', type=Path)
+    p.add_argument('--maint', type=Path)
+    p.add_argument('--tar', type=Path)
+    p.add_argument('--new-key', action='store_true')
+    args = p.parse_args()
+    key = args.key or private() / 'signing-key.pem'
+    if args.new_key:
+        return new_key(key)
+    kits = []
+    if args.kit:
+        if not args.pad:
+            p.error('--kit needs --pad')
+        commit = json.loads((args.kit / 'manifest.json').read_text())['source_head']
+        kits.append((args.kit, args.pad, commit, git('log', '-1', '--format=%s', commit)))
+    else:
+        ready = args.ready
+        if not ready:
+            builds = sorted(private().parents[1].glob('out/ready/*/manifest.json'), key=lambda m: m.stat().st_mtime)
+            if not builds:
+                p.error('no finished build in out/ready')
+            ready = builds[-1].parent
+        build = json.loads((ready / 'manifest.json').read_text())
+        kits += [(ready / pad['path'], name, build['commit'], build['subject']) for name, pad in build['pads'].items()]
+    if args.tar and len(kits) != 1:
+        p.error('--tar takes one pad: use --kit and --pad')
+    store = Store(args.store or private() / 'store')
+    for kit, pad, commit, subject in kits:
+        manifest = kit_manifest(store, kit, pad, commit=commit, subject=re.sub(r'[^\x20-\x7e]', '?', subject), maint=args.maint)
+        offer(store, manifest, key)
+        if args.tar:
+            write_tar(store, manifest, args.tar)
+    sweep(store)
+
+
+if __name__ == '__main__':
+    main()

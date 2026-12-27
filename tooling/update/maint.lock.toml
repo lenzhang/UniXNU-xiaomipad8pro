@@ -1,0 +1,172 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# What tooling/update/build-maint.py adds to the stock maintenance initramfs. [[deb]]: Ubuntu 24.04 (noble) arm64, release pocket; the
+# pins but openssl and hfsprogs are those of onepluspad-2pro-macos 8ba1bacd, pins/installer.lock.toml (BSD-2-Clause-Patent).
+# [[kernel]]: the Linux port's kernel (its modules have to match it) and the Wi-Fi firmware package.
+
+[[kernel]]
+name = "linux-image-7.4.0-rc2-piano113"
+version = "7.4.0~rc2-113.1"
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/apt/linux-image-7.4.0-rc2-piano113_7.4.0_7erc2-113.1_arm64.deb"
+sha256 = "7d3a46d8161a807def5558f66122bb5aeffa4b551ba08138a4682da8580e160c"
+
+[[kernel]]
+name = "piano-local-firmware"
+version = "0.9~bos3.0.303.0"
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/apt/piano-local-firmware_0.9_2bos3.0.303.0_all.deb"
+sha256 = "e70d9e0f0a054a5124b5bcb43d0cfac60932bc5ec0a6f7db6cb6aa50b2667aca"
+
+[[deb]]
+name = "libbz2-1.0"
+version = "1.0.8-5.1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/b/bzip2/libbz2-1.0_1.0.8-5.1_arm64.deb"
+sha256 = "89eefec795475ab9fd9bd13d74412a4ec49b06bffb3a3fbd3af78aed60941aa9"
+
+[[deb]]
+name = "libc6"
+version = "2.39-0ubuntu8"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/glibc/libc6_2.39-0ubuntu8_arm64.deb"
+sha256 = "04d7cb73e608b41713b63ef915577f7f5d75e95b1b33174e82e05687fdb6cfaf"
+
+[[deb]]
+name = "libcap2"
+version = "1:2.66-5ubuntu2"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libc/libcap2/libcap2_2.66-5ubuntu2_arm64.deb"
+sha256 = "88c75467ee09a14981661782bf62f4a0029458922245d7f22225c2ca4441eeee"
+
+[[deb]]
+name = "libdbus-1-3"
+version = "1.14.10-4ubuntu4"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4_arm64.deb"
+sha256 = "c269be28a2ed45d08f85ca2e7eb8a333f7ef5b01a052f4ad561e6834fe4c8964"
+
+[[deb]]
+name = "libexpat1"
+version = "2.6.1-2build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2build1_arm64.deb"
+sha256 = "f6cea0cbe617519480ab3501166eab7092a9a75332cb186c30eee8107da381b9"
+
+[[deb]]
+name = "libffi8"
+version = "3.4.6-1build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libf/libffi/libffi8_3.4.6-1build1_arm64.deb"
+sha256 = "a4d4607144bc599328a913d7312761fd8f4a650d67c7d5058f1f3667d771d37c"
+
+[[deb]]
+name = "libgcc-s1"
+version = "14-20240412-0ubuntu1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-14/libgcc-s1_14-20240412-0ubuntu1_arm64.deb"
+sha256 = "bb1c262f2ac9aeb357d3344a06f22f1057306694f6200896775a03ecced08b13"
+
+[[deb]]
+name = "libgcrypt20"
+version = "1.10.3-2build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libg/libgcrypt20/libgcrypt20_1.10.3-2build1_arm64.deb"
+sha256 = "ef72eafe2393bdc23d37750a2c8ee025b0d61f8158397bd8bca21b5319b5e2c6"
+
+[[deb]]
+name = "libgpg-error0"
+version = "1.47-3build2"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libg/libgpg-error/libgpg-error0_1.47-3build2_arm64.deb"
+sha256 = "0dd8e2b5abba5ebbdc33cbb403367cebc29db9ea0a68970689f433fcc2255c0a"
+
+[[deb]]
+name = "liblz4-1"
+version = "1.9.4-1build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/l/lz4/liblz4-1_1.9.4-1build1_arm64.deb"
+sha256 = "ca49b1a29c5fc04533248d9bbe1b7fca75e38f6b9e808683a62b569541ef9d98"
+
+[[deb]]
+name = "liblzma5"
+version = "5.6.1+really5.4.5-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/x/xz-utils/liblzma5_5.6.1+really5.4.5-1_arm64.deb"
+sha256 = "649856baf5e43a011c46b0fd3a2a1bad574f4663e0b90c39a3ac609f297d60b7"
+
+[[deb]]
+name = "libnl-3-200"
+version = "3.7.0-0.3build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libn/libnl3/libnl-3-200_3.7.0-0.3build1_arm64.deb"
+sha256 = "dac93582da210a157bc4d9e34c1a55214823ed94adceb43d641912b56e8e5094"
+
+[[deb]]
+name = "libnl-genl-3-200"
+version = "3.7.0-0.3build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libn/libnl3/libnl-genl-3-200_3.7.0-0.3build1_arm64.deb"
+sha256 = "d552b44c0fd50bd1d9f3e71c1a2bae321fc7ce0d0bd924813c59e0a8853c9e1d"
+
+[[deb]]
+name = "libnl-route-3-200"
+version = "3.7.0-0.3build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libn/libnl3/libnl-route-3-200_3.7.0-0.3build1_arm64.deb"
+sha256 = "978dc9ba1f36b2813138563776c7640bd6bd86fbe0a3a7da47cb8c93bfcd3807"
+
+[[deb]]
+name = "libpcsclite1"
+version = "2.0.3-1build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/pcsc-lite/libpcsclite1_2.0.3-1build1_arm64.deb"
+sha256 = "5b107b3dc85fa6f3b051c63b4cbbd064d13543e9881dd777653f0e48c3d85d51"
+
+[[deb]]
+name = "libpython3.12-minimal"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6"
+
+[[deb]]
+name = "libpython3.12-stdlib"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb"
+sha256 = "f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e"
+
+[[deb]]
+name = "libssl3t64"
+version = "3.0.13-0ubuntu3"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/o/openssl/libssl3t64_3.0.13-0ubuntu3_arm64.deb"
+sha256 = "d2207f12435060893997880a34d7ed91d14e163862d5d1394d51918d0723d7e0"
+
+[[deb]]
+name = "libsystemd0"
+version = "255.4-1ubuntu8"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/s/systemd/libsystemd0_255.4-1ubuntu8_arm64.deb"
+sha256 = "f608afcee73fd60999388deaa2a88e399601f5e55f6ff301f737602e0e76977e"
+
+[[deb]]
+name = "libtinfo6"
+version = "6.4+20240113-1ubuntu2"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/n/ncurses/libtinfo6_6.4+20240113-1ubuntu2_arm64.deb"
+sha256 = "e8d06277be81d0f6e7d49ce796a477a9fc88e755bf3048e0afe44fc14a310b72"
+
+[[deb]]
+name = "libzstd1"
+version = "1.5.5+dfsg2-2build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1_arm64.deb"
+sha256 = "98568129024af1a71702d5a13f2e01c53afd5e2c3f71b2ee97fdd9a19cd97eda"
+
+[[deb]]
+name = "python3.12-minimal"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f"
+
+[[deb]]
+name = "wpasupplicant"
+version = "2:2.10-21build4"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/w/wpa/wpasupplicant_2.10-21build4_arm64.deb"
+sha256 = "aa64de1a5773a6417d48874398f77fb4999c521ed6bd25ccc80537fd4addbb1d"
+
+[[deb]]
+name = "zlib1g"
+version = "1:1.3.dfsg-3.1ubuntu2"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_arm64.deb"
+sha256 = "66aaebb68401a88b4f70a5f48e1a516b611fdcaae15208d8aee677c556d2cf01"
+
+[[deb]]
+name = "openssl"
+version = "3.0.13-0ubuntu3"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/o/openssl/openssl_3.0.13-0ubuntu3_arm64.deb"
+sha256 = "9b7136b1af32fbdefc2eac61bae86f8304c603c7b9a0297b20a1e31c522b024b"
+
+[[deb]]
+name = "hfsprogs"
+version = "540.1.linux3-5build3"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/universe/h/hfsprogs/hfsprogs_540.1.linux3-5build3_arm64.deb"
+sha256 = "03e294bc518639ad4685f263788b49d46a396ef92bb9792746454df357134760"
