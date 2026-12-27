@@ -60,14 +60,17 @@
 //    the size of a point whose vertex shader exports none are Turnip's
 //    (1/16 and 1.0); MAX is kMaxPointSize, the device's maxPointSize, where
 //    Turnip clamps to its own pointSizeRange (4092).
-//  * Lines: GRAS_SU_CNTL.LINEHALFWIDTH is half of kLineWidth, Metal's one
-//    pixel, in the field's quarters of a pixel (radix 2), as Turnip writes
-//    line.width / 2; RECTANGULAR lines then cover each pixel centre within
-//    half a pixel of the line.
+//  * Lines: GRAS_SU_CNTL.LINEHALFWIDTH is half the line width in the field's
+//    quarters of a pixel (radix 2), as Turnip writes line.width / 2;
+//    RECTANGULAR lines then cover each pixel centre within half the width of
+//    the line. Metal's lines are one pixel; OpenGL's renderer sets glLineWidth.
 //  * Rasterization stream: the rasterizer group writes VPC_RAST_STREAM_CNTL
 //    (stream 0, DISCARD clear) on every draw, as Turnip's tu6_emit_rast does
 //    for a rasterizing pipeline, so a draw never inherits the value another
 //    process or pipeline left in the register.
+//  * Logic operation (OpenGL's glLogicOp): it replaces blending on every
+//    attachment and has no effect of its own on a float or sRGB one, Turnip's
+//    tu6_emit_blend and OpenGL's rule.
 
 #include <array>
 #include <cstdint>
@@ -83,8 +86,10 @@ inline constexpr uint32_t kMaxRenderSize = 1u << 14;   // MAX_VIEWPORT_SIZE, Tur
 inline constexpr uint32_t kMaxColorAttachments = 8;    // MAX_RTS
 // The largest point: GRAS_SU_POINT_MINMAX.MAX and the device's maxPointSize.
 inline constexpr float kMaxPointSize = 511.0f;
-// Metal's line width (the device's maxLineWidth): one pixel.
+// Metal's line width, the narrowest there is, and the widest: Turnip's line_width_max for the
+// A8XX (freedreno_devices.py), the most LINEHALFWIDTH's eight bits hold.
 inline constexpr float kLineWidth = 1.0f;
+inline constexpr float kMaxLineWidth = 127.5f;
 
 // Metal enumerations. The values are the NS_ENUM values of the SDK headers
 // (MTLDepthStencil.h, MTLRenderCommandEncoder.h, MTLRenderPipeline.h,
@@ -115,6 +120,12 @@ enum class BlendFactor : uint8_t {
     BlendAlpha = 13, OneMinusBlendAlpha = 14, Source1Color = 15,
     OneMinusSource1Color = 16, Source1Alpha = 17, OneMinusSource1Alpha = 18,
     Unspecialized = 19
+};
+// OpenGL's logic operation, for a pipeline of Apple's OpenGL renderer: MTLLogicOperation (the renderer's
+// descriptor property logicOperation) plus one, so that zero is a pipeline without one.
+enum class LogicOperation : uint8_t {
+    Disabled = 0, Clear, Set, Copy, CopyInverted, Noop, Invert, And, Nand, Or, Nor, Xor, Equivalence,
+    AndReverse, AndInverted, OrReverse, OrInverted
 };
 // 1, 2, 4 and 8 samples: MTLSampleCount values.
 enum class SampleCount : uint8_t { Count1 = 1, Count2 = 2, Count4 = 4, Count8 = 8 };
@@ -207,6 +218,9 @@ struct BlendAttachment {
 // and one of its four factors is a Source1 one.
 bool reads_second_source(const BlendAttachment& attachment);
 
+// The operation's result depends on what the attachment holds (Turnip's tu_logic_op_reads_dst).
+bool reads_destination(LogicOperation operation);
+
 // Whether the blend of colours inside a range that holds 0 and of alphas in [0, 1] cannot leave it: the blender
 // clamps nothing on a float attachment, Apple's GPUs clamp every blend of an extended-range one. False too for a
 // colour that depends on the destination, if the attachment may hold (clamp_destination) or a factor may be
@@ -221,6 +235,7 @@ struct BlendState {
     bool alpha_to_one = false;
     std::array<float, 4> blend_color = {0.0f, 0.0f, 0.0f, 0.0f};
     uint16_t sample_mask = 0xffff;
+    LogicOperation logic_operation = LogicOperation::Disabled;
 };
 
 // What the fragment stage does. The defaults are the worst case and select
@@ -256,6 +271,7 @@ struct RasterizerState {
     float depth_bias = 0.0f;
     float slope_scale = 0.0f;
     float clamp = 0.0f;
+    float line_width = kLineWidth;    // cut to kLineWidth .. kMaxLineWidth
     DepthPlaneMode depth_plane = DepthPlaneMode::Auto;
 };
 
@@ -343,6 +359,11 @@ enum class HwBlendFactor : uint8_t {
     OneMinusConstantAlpha = 15, SrcAlphaSaturate = 16, Src1Color = 20,
     OneMinusSrc1Color = 21, Src1Alpha = 22, OneMinusSrc1Alpha = 23
 };
+// a3xx_rop_code: bit (source << 1 | destination) is the result for those two bits.
+enum class HwRop : uint8_t {
+    Clear = 0, Nor = 1, AndInverted = 2, CopyInverted = 3, AndReverse = 4, Invert = 5, Xor = 6, Nand = 7,
+    And = 8, Equiv = 9, Noop = 10, OrInverted = 11, Copy = 12, OrReverse = 13, Or = 14, Set = 15
+};
 enum class HwSamples : uint8_t { One = 0, Two = 1, Four = 2, Eight = 3 };
 enum class HwPolygonMode : uint8_t { Points = 1, Lines = 2, Triangles = 3 };
 enum class HwDepthMode : uint8_t { EarlyZ = 0, LateZ = 1, EarlyZLateZ = 2 };
@@ -365,6 +386,8 @@ struct HwMrt {
     HwBlendFactor alpha_source = HwBlendFactor::Zero;
     HwBlendFactor alpha_destination = HwBlendFactor::Zero;
     HwBlendOp alpha_operation = HwBlendOp::DstPlusSrc;
+    bool logic = false;             // ROP_ENABLE
+    HwRop rop = HwRop::Clear;
 };
 struct HwScissor {
     uint16_t left = 0, top = 0, right = 0, bottom = 0;   // inclusive; left > right is empty
