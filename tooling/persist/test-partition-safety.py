@@ -317,12 +317,19 @@ class SelectorWriteSafety(unittest.TestCase):
         self.s.restore = Mock()
         self.s.region_sha.side_effect = [sha(self.old), common.ANDROID_VENDOR_BOOT_SHA256,
                                          common.ANDROID_INIT_BOOT_MAGISK_SHA256, sha(b'bad')]
-        with self.assertRaisesRegex(maint.Stop, 'boot_a read back .*the boot_a of before is back'):
+        self.s.starts_no_esp = Mock(return_value=False)     # an earlier macOS image: the mark stays, the next run writes the new one again
+        with self.assertRaisesRegex(maint.Stop, 'boot_a read back .*run boot-a again'):
+            maint.boot_a_step(self.s)
+        self.s.restore.assert_not_called()
+        self.assertEqual(self.s.save.call_args_list, [call(selector_write_sha256=self.digest), call(boot_a_writing=self.digest)])
+        self.s.starts_no_esp.return_value = True            # the tablet's own Android
+        self.s.region_sha.side_effect = [sha(self.old), common.ANDROID_VENDOR_BOOT_SHA256,
+                                         common.ANDROID_INIT_BOOT_MAGISK_SHA256, sha(b'bad')]
+        with self.assertRaisesRegex(maint.Stop, "boot_a read back .*the tablet's own boot_a is back"):
             maint.boot_a_step(self.s)
         self.s.restore.assert_called_once_with('boot_a', 'sde13', 0, maint.MiB)
-        self.assertEqual(self.s.save.call_args_list[:2], [call(selector_write_sha256=self.digest), call(boot_a_writing=self.digest)])
-        self.assertEqual(self.s.save.call_args_list[2], call(boot_a_written=None, boot_a_writing=None, selector_write_sha256=None,
-                                                             boot_a_sha256=sha(self.old)))
+        self.assertEqual(self.s.save.call_args_list[-1], call(boot_a_written=None, boot_a_writing=None, selector_write_sha256=None,
+                                                              boot_a_sha256=sha(self.old)))
 
     def test_rollback_refuses_wrong_or_mounted_partition(self):
         for mapped in ({'boot_a': 'sde13 618800 196607', 'mounted': '0'}, {'boot_a': 'sde13 618800 196608', 'mounted': '1'}):

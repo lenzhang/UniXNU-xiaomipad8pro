@@ -4357,8 +4357,11 @@ def boot_a_step(s):
     except LinkDrop:
         raise                       # no way to the tablet: the mark stays, and the next run goes on from here
     except Stop as exc:
+        saved = s.state.get('backups', {}).get('boot_a') or {}
+        if s.state.get('boot_rollback') or not s.starts_no_esp(saved.get('sha256')):
+            raise Stop(f'{exc}; boot_a is not whole: run boot-a again') from None      # the mark stays; an earlier macOS image never returns by itself
         put_boot_a_back(s, boot_a)
-        raise Stop(f'{exc}; the boot_a of before is back and reads back right') from None
+        raise Stop(f'{exc}; the tablet\'s own boot_a is back and reads back right') from None
     s.sim['boot_a'] = signed or f'planned:{s.a.boot_image}'
     if s.execute:
         s.save(boot_a_written=signed, boot_a_writing=None)

@@ -632,12 +632,12 @@ class Cuts(Case):
         self.ok(unit, 'rollback', 'boot-a', options=FIRST)
         self.assertEqual(unit.boot_a(), SHOTS['alone', 'before boot-a'].boot_a())
 
-    def test_what_does_not_read_back_is_put_back_at_once(self):
+    def test_the_tablets_own_boot_a_is_back_when_a_write_does_not_read_back(self):
         unit = self.unit('three', 'before boot-a')
         before = contents(unit.lun0), contents(unit.lun4)
         code, log = unit.run('map', 'boot-compose', 'boot-a', options=FIRST, spoil=0)
         self.assertEqual(code, 3)
-        self.assertIn('the boot_a of before is back', log)
+        self.assertIn('own boot_a is back', log)
         self.assertEqual((contents(unit.lun0), contents(unit.lun4)), before)
         unit = self.unit('three', 'before the mark')
         before = contents(unit.lun4)
@@ -771,6 +771,20 @@ class Update(Case):
             self.ok(unit, 'rollback', 'boot-a', options=options)
             self.assertEqual(unit.boot_a(), old)
             self.assertEqual(ti.sha_region(unit.lun0, *esp), common.sha(unit.out / 'esp-1.img'))
+
+    def test_a_write_that_does_not_read_back_goes_on_with_the_new_image(self):
+        """Only the tablet's own Android is put back by itself; an earlier macOS image never is."""
+        unit, options = self.armed('three')
+        old = unit.boot_a()
+        (unit.disk / GUARD).write_text('0')
+        code, log = unit.run(*self.second, options=options, spoil=0)
+        self.assertEqual(code, 3)
+        self.assertIn('run boot-a again', log)
+        self.assertEqual([(disk, start) for disk, start, _ in unit.tablet.writes], [('lun4.img', tp.LUN4['boot_a'][1])])
+        self.assertNotEqual(unit.boot_a(), old)
+        self.ok(unit, *self.second, options=options)
+        self.assertEqual(unit.boot_a(), (unit.out / options[-1]).read_bytes())
+        self.assertEqual(ti.sha_region(unit.lun0, *unit.part('esp')), common.sha(unit.out / 'esp-2.img'))
 
     def test_an_image_that_did_not_come_up_is_not_written(self):
         unit, options = self.armed('three')

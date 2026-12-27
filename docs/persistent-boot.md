@@ -373,7 +373,8 @@ What the steps check, besides the backups and read-backs:
 - `store`: the store window's SHA-256 before; forward `dd` inside `linux_rootfs`; the new place hashes the same; SHNGDATA.
 - `esp`: the image fetched and checked, written through `/dev/<partition 37>`, read back through the partition and through LUN 0.
 - `boot-a`: `vendor_boot_a`/`init_boot_a` unchanged; the signed image fetched and checked; written by `dd`; read back whole;
-  what does not read back is replaced at once by the image of before. A write that was cut off is remembered: the next run
+  what does not read back is replaced at once by the tablet's own Android or Linux `boot_a` when that was there before. Over an
+  earlier macOS image `boot-a` runs again with the new one. A write that was cut off is remembered: the next run
   keeps that backup set, even with `--new-backup`, and `boot-a` or `rollback boot-a` finishes from there.
 - `check`: root manifest, `boot_b`, `vendor_boot_a`, `init_boot_a` unchanged; GPT = the new tables; `sgdisk -v` clean; ESP = the
   image written; the store header in place.
