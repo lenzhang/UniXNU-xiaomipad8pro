@@ -103,7 +103,10 @@ MUTANTS = {
     'off_rcgs_not_parked': [(PARK, '')],
     'off_rcgs_parked_after_sources': [(PARK, ''), (
         "    trace->step = Sm8750GpuStepOffGdsc;", PARK + "    trace->step = Sm8750GpuStepOffGdsc;")],
-    'off_park_loses_rate': [('    return wr(c, Sm8750GpuGpuCc, cmd + 4, cfg);', '    return Sm8750GpuPowerOk;')],
+    'off_park_writes_rate_back': [(
+        '    return s ? s : update(c, Sm8750GpuGpuCc, cmd, RcgRootEn, 0);',
+        '    if (!s)\n        s = update(c, Sm8750GpuGpuCc, cmd, RcgRootEn, 0);\n'
+        '    return s ? s : wr(c, Sm8750GpuGpuCc, cmd + 4, 0x501);')],
     'off_pll_left_running': [(PLL_OFF, '')],
     'off_cxo_timeout_fatal': [('        if (s == Sm8750GpuPowerTimeout) {', '        if (s == Sm8750GpuPowerTimeout && 0) {')],
     'off_gdsc_not_given_time': [('(s = wait_us(c, 500)) ||\n', '\n')],
