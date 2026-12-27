@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Extend a verified c179 translator with the installed Metal lineage."""
+"""Prepare the plugin inputs of a verified c179 tree.
+
+usage: prepare-unified-lineage.py C179_PREPARED WORK_DIR [INSTALLED_PATCH ...]
+
+WORK_DIR/pure-direct takes the plugin and frontend sources from C179_PREPARED. The installed patches are the Hybrid
+bridge's: with them, WORK_DIR also gets the installed translator and adapter, their manifest and the Hybrid root.
+"""
 import hashlib
 import json
 from pathlib import Path
@@ -32,7 +38,8 @@ def apply(tree, patch, *options):
     run('git', '-C', tree, 'apply', '--unidiff-zero', '--whitespace=nowarn', *options, patch)
 
 
-def main(c179, work, installed_patches):
+def verified_series(c179):
+    """The c179 inputs and the installed series over them, every patch of it at its pinned digest."""
     start = c179 / 'bridge-inputs/c179.json'
     run(sys.executable, '-B', BRIDGE, start, '--check-inputs')
     manifest = SOURCE / 'bridge-inputs/bridge-manifest.json'
@@ -46,7 +53,20 @@ def main(c179, work, installed_patches):
         if sha(path) != entry['sha256']:
             raise ValueError(f'patch hash mismatch: {path.name}')
         entry['path'] = str(path)
+    return manifest, data, len(prefix)
 
+
+def prepare_pure(c179, work):
+    # Pure links the c179 plugin over the Direct library, which carries its own AIR compiler: no translator, no adapter.
+    sources = [(c179 / 'work' / name).resolve(strict=True) for name in ('frontend', 'piano')]
+    pure = work / 'pure-direct'
+    (pure / 'work').mkdir(parents=True)
+    for source in sources:
+        (pure / 'work' / source.name).symlink_to(source)
+    (pure / 'release').write_text((c179 / 'release').read_text())
+
+
+def prepare_hybrid(c179, work, manifest, data, prepared, installed_patches):
     translator, adapter = work / 'translator', work / 'adapter'
     native_metal = (manifest.parent / data['native_metal']['path']).resolve()
     if hash_tree(native_metal) != data['native_metal']['sha256']:
@@ -55,7 +75,7 @@ def main(c179, work, installed_patches):
     shutil.copytree(native_metal, adapter)
     for tree in (translator, adapter):
         run('git', '-C', tree, 'init', '-q')
-    for entry in data['patches'][len(prefix):]:
+    for entry in data['patches'][prepared:]:
         # The adapter snapshot already contains the manifest's adapter-side changes.
         apply(translator, entry['path'], '--include=crates/**')
 
@@ -89,12 +109,14 @@ def main(c179, work, installed_patches):
     (hybrid / 'frontend').symlink_to(FRONTEND / 'AdrenoMetal')
     (hybrid / 'piano').symlink_to(FRONTEND / 'piano')
     (hybrid.parent / 'release').write_text('installed-direct\n')
-    pure = work / 'pure-direct'
-    pure.mkdir()
-    # Pure only uses the c179 plugin and the same Direct device and AIR compiler.
-    (pure / 'work').symlink_to(c179 / 'work')
-    (pure / 'release').write_text((c179 / 'release').read_text())
     print(f'Unified c179 bridge inputs: {len(data["patches"])} lineage patches')
+
+
+def main(c179, work, installed_patches):
+    series = verified_series(c179)
+    prepare_pure(c179, work)
+    if installed_patches:
+        prepare_hybrid(c179, work, *series, installed_patches)
 
 
 if __name__ == '__main__':
