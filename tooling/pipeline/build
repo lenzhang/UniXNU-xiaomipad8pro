@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Make the trunk ready to install.
+
+    build [REV]     REV (default: the trunk's tip) -> READY/<short sha>/: kernel, collection, GPU userland, both pads' kits, manifest
+    build --watch   do that for the newest tip whenever the trunk moves, one build at a time
+
+Unchanged halves come from the cache. The kits run from where they are built, so a folder is ready when its manifest.json is there and
+is never moved. docs/pipeline.md.
+"""
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import KIT_KC, KIT_KERNEL, ensure_bundle, ensure_collection
+from kits import installed_kit, make_kit
+from pipelib import Red, Site, clone_file, commit_of, git, remove, say, sha256, write_json
+
+
+def newest(site, but=None):
+    """The newest ready build's (folder, manifest)."""
+    found = [(m.stat().st_mtime, m) for m in site.ready.glob('*/manifest.json') if m.parent != but]
+    return (max(found)[1].parent, json.loads(max(found)[1].read_text())) if found else (None, None)
+
+
+def copy_set(source, target):
+    for path in sorted(source.rglob('*')):
+        if path.is_file():
+            clone_file(path, target / path.relative_to(source))
+
+
+def adopt(folder, name, commit, key):
+    """A kept half was built at the commit that last changed its inputs; name this one, where they are the same."""
+    path = folder / name
+    if name.endswith('.json'):
+        record = json.loads(path.read_text())
+        record['built_at'], record['source_commit'] = record.get('built_at', record['source_commit']), commit
+        write_json(path, record)
+        sums = folder / 'SHA256SUMS'
+        lines = [l for l in sums.read_text().splitlines() if not l.endswith('  ' + name)]
+        sums.write_text('\n'.join([*lines, f'{sha256(path)}  {name}']) + '\n')
+    else:
+        path.write_text(commit + '\n')
+    return key
+
+
+def prune(site, keep):
+    """Drop the ready builds that no pad runs or would return to, but the newest KEEP."""
+    needed = set()
+    for pad in site.data.get('pads', {}):
+        try:
+            kit = installed_kit(site, pad)
+            before = json.loads((kit / 'manifest.json').read_text())['installed_predecessor']
+            needed |= {str(kit), before.get('kit', '') if isinstance(before, dict) else ''}
+        except (Red, OSError, KeyError, ValueError):
+            return      # what a pad runs is not known: keep everything
+    builds = sorted(site.ready.glob('*/manifest.json'), key=lambda m: m.stat().st_mtime, reverse=True)
+    for folder in (m.parent for m in builds[keep:]):
+        if not any(kit.startswith(f'{folder}/') for kit in needed):
+            say(f'old ready build {folder.name}: removed')
+            remove(folder)
+
+
+def build(site, rev):
+    commit = commit_of(site.repo, rev)
+    ready = site.ready / commit[:9]
+    if (ready / 'manifest.json').is_file():
+        print(f'ready {ready} (already)')
+        return 0
+    start, times = time.time(), {}
+    site.ready.mkdir(parents=True, exist_ok=True)
+    remove(ready)
+    logs = ready / 'logs'
+    logs.mkdir(parents=True)
+
+    def timed(name, step, *args):
+        begin = time.time()
+        result = step(*args)
+        times[name] = round(time.time() - begin)
+        return result
+
+    try:
+        bundle = timed('userland', ensure_bundle, site, commit, logs)
+        collection, kernel = timed('collection', ensure_collection, site, commit, bundle, logs)
+        copy_set(bundle, ready / 'userland')
+        copy_set(collection, ready / 'collection')
+        adopt(ready / 'userland', 'SOURCE_COMMIT.txt', commit, bundle.name)
+        adopt(ready / 'collection', 'kc-provenance.json', commit, collection.name)
+        git(site.repo, 'clone', '-q', '--shared', '--no-checkout', site.repo, ready / 'tree')
+        git(ready / 'tree', 'checkout', '-q', '--detach', commit)
+        pads = {pad: timed(f'kit {pad}', make_kit, site, ready, pad, logs) for pad in site.data.get('pads', {})}
+    except Red as error:
+        (ready / 'FAILED').write_text(f'{error}\n')
+        print(f'red build {commit[:9]}: {error}')
+        return 1
+    before, old = newest(site)
+    files = {p.relative_to(ready).as_posix(): sha256(p) for part in ('userland', 'collection') for p in sorted((ready / part).rglob('*'))
+             if p.is_file() and 'firmware' not in p.relative_to(ready).parts}      # a unit's private firmware settings are not listed
+    parts = {'kernel': kernel['sha256'], 'collection': files[f'collection/{KIT_KC}.bin'], 'userland': bundle.name + ' ' + ' '.join(
+        p['stage_sums_sha256'] for p in pads.values())}
+    write_json(ready / 'manifest.json', {
+        'commit': commit, 'subject': git(site.repo, 'log', '-1', '--format=%s', commit), 'built': time.strftime('%F %T'),
+        'kernel': {'uuid': kernel['uuid'], 'sha256': kernel['sha256'], 'file': f'collection/{KIT_KERNEL}'},
+        'parts': parts, 'previous': before.name if before else None,
+        'changed': [k for k, v in parts.items() if not old or old['parts'][k] != v],
+        'files': files, 'pads': pads, 'seconds': {**times, 'total': round(time.time() - start)}})
+    changed = json.loads((ready / 'manifest.json').read_text())['changed']
+    print(f"ready {ready} ({time.time() - start:.0f} s; changed: {', '.join(changed) or 'nothing'})")
+    prune(site, int(site.data.get('keep_ready', 2)))
+    return 0
+
+
+def watch(site):
+    """One build at a time of the tip there is when it starts: a tip that was passed over meanwhile is not built."""
+    seen = None
+    while True:
+        tip = commit_of(site.repo, f'refs/heads/{site.trunk}')
+        if tip != seen:
+            seen = tip
+            subprocess.run([sys.executable, '-B', __file__, tip])
+        else:
+            time.sleep(20)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('rev', nargs='?')
+    parser.add_argument('--watch', action='store_true')
+    args = parser.parse_args()
+    if args.watch and args.rev:
+        parser.error('--watch builds the trunk')
+    site = Site()
+    if args.watch:
+        with site.lock('watch', wait=False):
+            return watch(site)
+    with site.lock('build'):
+        return build(site, args.rev or f'refs/heads/{site.trunk}')
+
+
+if __name__ == '__main__':
+    sys.exit(main())

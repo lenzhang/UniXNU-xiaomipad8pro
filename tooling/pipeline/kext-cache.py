@@ -93,14 +93,14 @@ def shared():
 
 def environment():
     for name, value in sorted(os.environ.items()):
-        if name in NOT_INPUTS or not name.startswith(('PIANO_', 'K27_', 'K273_', 'KC_', 'IOMFB_')):
+        if name in NOT_INPUTS or name.endswith('_SERIAL') or not name.startswith(('PIANO_', 'K27_', 'K273_', 'KC_', 'IOMFB_')):
             continue
         path = Path(value) if value.startswith('/') else ROOT / value if '/' in value else None
         if path and path.is_file():
             value = sha256(path)
         elif path and path.is_dir():
             value = ' '.join(f'{p.name}:{p.stat().st_size if p.is_file() else "/"}' for p in sorted(path.iterdir()))
-        yield f'env {name} {value}'
+        yield f'env {name} {digest_of(value)[:16]}'     # the record names no private value
 
 
 def key(kext, builder, chain=()):

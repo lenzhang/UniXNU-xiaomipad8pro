@@ -115,9 +115,21 @@ class Site:
     def section(self, name, **names):
         return {k: self.expand(v, **names) if isinstance(v, str) else v for k, v in self.data.get(name, {}).items()}
 
-    def build_env(self, src, extra=None):
-        """The builders' environment: the site's [env] over the caller's, with no unit serial and no real device."""
-        env = clean_env(self.section('env', src=src))
+    def pad(self, name):
+        pads = self.data.get('pads', {})
+        if name not in pads:
+            raise SystemExit(f'{self.path}: no pads.{name}')
+        return {k: self.expand(v) if isinstance(v, str) else v for k, v in pads[name].items()}
+
+    def build_env(self, src, extra=None, driver=False):
+        """The builders' environment: the site's [env] over the caller's, with no unit serial and no real device. DRIVER adds the
+        Mac's private settings (env_file: where the firmware and signing inputs of the kext builders are)."""
+        env = clean_env()
+        if driver and 'env_file' in self.data:
+            out = subprocess.run(['bash', '-c', 'set -a; . "$1" >/dev/null 2>&1; exec env -0', 'bash', self.text('env_file')],
+                                 env=env, capture_output=True, check=True).stdout
+            env = clean_env(dict(item.split('=', 1) for item in out.decode().split('\0') if '=' in item))
+        env.update(self.section('env', src=src))
         for name in ('PIANO_SERIAL', 'PIANO_HW_SERIAL', 'PIANO_DEVICE_SERIAL'):
             env.pop(name, None)
         env.update(PIANO_TEST_NO_REAL_DEVICE='1', JOBS=str(self.jobs), PYTHONDONTWRITEBYTECODE='1')
