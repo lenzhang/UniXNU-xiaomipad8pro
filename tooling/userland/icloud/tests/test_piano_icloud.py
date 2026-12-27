@@ -39,9 +39,7 @@ if name != 'logger': w['calls'].append(' '.join([name, *args]))
 if name == 'launchctl':
     verb, target = args[0], args[1]
     domain, _, label = target.rpartition('/') if target.count('/') > (not target.startswith('system')) else (target, '', '')
-    if verb in w['fail'] or f'{verb} {label}' in w['fail']: leave(5)
     if verb == 'print-disabled':
-        if w['listing'] is not None: print(w['listing']); leave()
         print('\n\tdisabled services = {')
         for key, value in w['table'].items(): print(f'\t\t"{key}" => {value}')
         print('\t}'); leave()
@@ -91,8 +89,8 @@ class World:
         stub.write_text(f'#!{sys.executable} -IS\n' + STUB)
         stub.chmod(0o755)
         table = state.pop('table', {})
-        self.save(dict(dict(table=table, loaded=[l for l in SEED + PHOTOS + OTHERS if table.get(l) != 'disabled'], jobs={}, fail=[],
-                            listing=None, network=True, server=True, offset=0.2, push=True, hang=False, time=50, events=[], calls=[],
+        self.save(dict(dict(table=table, loaded=[l for l in SEED + PHOTOS + OTHERS if table.get(l) != 'disabled'], jobs={},
+                            network=True, server=True, offset=0.2, push=True, hang=False, time=50, events=[], calls=[],
                             private=PRIVATE), **state))
 
     def save(self, state):
@@ -122,11 +120,6 @@ class World:
     def changes(self):
         return [c for c in self.read()['calls'] if c.split()[:2][-1] in ('enable', 'disable', 'bootstrap', 'bootout')]
 
-    def restart(self):
-        """What launchd does: every job that is not switched off is loaded again."""
-        table = self.read()['table']
-        self.change(loaded=[l for l in SEED + PHOTOS + OTHERS if table.get(l) != 'disabled'], jobs={}, time=50)
-
 
 def seeded(photos='disabled'):
     return dict({l: 'disabled' for l in SEED}, **{l: photos for l in PHOTOS})
@@ -141,30 +134,21 @@ class Checks:
         self.assertEqual((result.returncode, result.stderr), (code, ''), result.stdout)
         self.assertNotIn(PRIVATE, result.stdout)
 
-    def test_seed_table_is_given_back_once(self):
-        # The second table is the one a tablet had on 2026-11-22: photos given back by hand, the rest still off.
-        for photos, given in (('disabled', 4), ('enabled', 2)):
-            for w in self.worlds(table=seeded(photos)):
-                self.ok(w.run())
-                state = w.read()
-                for label in PHOTOS + SEED[:2]:
-                    self.assertEqual(state['table'][label], 'enabled')
-                    self.assertIn(label, state['loaded'])
-                for label in SEED[2:]:
-                    self.assertEqual(state['table'][label], 'disabled')   # Find My is not this task's
-                self.assertEqual((w.status()['state'], w.status()['restored']), ('ready', str(given)))
-                w.restart()
-                self.ok(w.run())
-                self.assertEqual(w.changes(), [])
+    def test_it_changes_no_job(self):
+        # Not even in a table of the old seed: the boot step gives those back (test_account_agents.py).
+        for w in self.worlds(table=seeded()):
+            self.ok(w.run())
+            self.assertEqual((w.changes(), w.read()['table']), ([], seeded()))
+            self.assertEqual((w.status()['drive'], w.status()['photos']), ('com.apple.bird:disabled', 'com.apple.photolibraryd:disabled'))
 
-    def test_a_fresh_account_is_left_alone(self):
+    def test_a_fresh_account_is_ready(self):
         for w in self.worlds():
             self.ok(w.run())
             self.assertEqual(w.changes(), [])
             self.assertEqual((w.read()['table'], w.status()['state']), ({}, 'ready'))
 
-    def test_user_choice_before_the_first_run(self):
-        # One job switched off, on a new table and on a seed table that was given back earlier.
+    def test_a_job_the_user_switched_off(self):
+        # On a new table and on a seed table that was given back earlier.
         for before in ({}, {l: 'enabled' for l in SEED + PHOTOS}):
             for w in self.worlds(table=dict(before, **{'com.apple.bird': 'disabled'})):
                 self.ok(w.run())
@@ -172,23 +156,13 @@ class Checks:
                 self.assertEqual(w.read()['table']['com.apple.bird'], 'disabled')
                 self.assertEqual((w.status()['drive'], w.status()['photos']), ('com.apple.bird:disabled', 'ok'))
 
-    def test_user_choice_after_the_restore(self):
-        for w in self.worlds(table=seeded()):
-            self.ok(w.run())
-            w.change(table=dict(w.read()['table'], **{l: 'disabled' for l in SEED}))
-            w.restart()
-            self.ok(w.run())
-            self.assertEqual(w.changes(), [])
-            self.assertEqual(w.status()['drive'], 'com.apple.bird:disabled')
-
     def test_late_network_wrong_clock_late_push(self):
         # The network comes at 200 s, twelve days off; timed steps the clock at 212 s, apsd connects at 260 s.
-        for w in self.worlds(table=seeded(), network=False, offset=1036800, push=False,
+        for w in self.worlds(network=False, offset=1036800, push=False,
                              events=[[200, 'network', True], [212, 'offset', 0.1], [260, 'push', True]]):
             self.ok(w.run())
             calls = [c for c in w.read()['calls']]
             wait = calls.index('scutil -w State:/Network/Global/DNS -t 0')
-            self.assertLess(calls.index('launchctl enable gui/%d/com.apple.bird' % os.getuid()), wait)   # needs no network
             self.assertFalse([c for c in calls[:wait] if c.startswith(('sntp', 'nettop'))])
             status = w.status()
             self.assertEqual([status[k] for k in ('state', 'network', 'clock', 'push')], ['ready', 'ok', 'ok', 'connected'])
@@ -202,7 +176,7 @@ class Checks:
             self.assertEqual(w.changes(), [])
             now = w.run('--status')
             self.ok(now, 0 if value == 'ok' else 1)
-            self.assertIn(f'{field}={value} ', now.stdout)
+            self.assertIn(f'{field}={value}', now.stdout.split())
 
     def test_push_unconnected(self):
         self.not_ready('push', 'unconnected', push=False)
@@ -232,58 +206,6 @@ class Checks:
             self.ok(w.run('--status'), 1)
             self.assertEqual((w.changes(), w.read()['table'], list(w.home.iterdir())), ([], before, []))
 
-    def test_unreadable_listing_decides_nothing(self):
-        for state in (dict(listing=''), dict(listing='\n\tdisabled services = {\n\t\t"com.apple.bi'), dict(fail=['print-disabled'])):
-            for w in self.worlds(table=seeded(), **state):
-                self.ok(w.run(), 1)   # PianoHelper runs a failed task again
-                self.assertEqual((w.changes(), w.file('restored.tsv')), ([], ''))
-                w.change(listing=None, fail=[])
-                self.ok(w.run())
-                self.assertEqual(w.status()['restored'], '4')
-
-    def test_interrupted_restore_is_finished(self):
-        for w in self.worlds(table=seeded(), fail=['enable com.apple.mediastream.mstreamd']):
-            self.ok(w.run(), 1)
-            self.assertEqual(w.read()['table']['com.apple.bird'], 'enabled')
-            w.restart()
-            w.change(fail=[])
-            self.ok(w.run())   # the table no longer looks like the seed's; the recorded decision does
-            self.assertEqual(w.read()['table']['com.apple.mediastream.mstreamd'], 'enabled')
-            self.assertEqual(w.status()['restored'], '4')
-
-    def test_failed_load_waits_for_the_next_login(self):
-        for w in self.worlds(table=seeded(), fail=['bootstrap']):
-            self.ok(w.run())
-            self.assertEqual(w.status()['drive'], 'com.apple.bird:not-loaded')
-            w.restart()
-            self.ok(w.run())
-            self.assertEqual(w.status()['state'], 'ready')
-
-    def test_rollback_and_it_stays(self):
-        for w in self.worlds(table=seeded('enabled')):
-            before = w.read()
-            self.ok(w.run('--rollback'))
-            self.assertEqual(w.changes(), [])
-            self.ok(w.run())
-            self.ok(w.run('--rollback'))
-            after = w.read()
-            self.assertEqual(after['table'], before['table'])
-            self.assertEqual(sorted(after['loaded']), sorted(before['loaded']))
-            w.restart()
-            self.ok(w.run())
-            self.assertEqual(w.changes(), [])
-
-    def test_sign_out_and_restart(self):
-        # Signing out ends the push connection only. The jobs are the system's, not the account's: nothing is changed again.
-        for w in self.worlds(table=seeded()):
-            self.ok(w.run())
-            table = w.read()['table']
-            w.change(push=False)
-            w.restart()
-            self.ok(w.run())
-            self.assertEqual((w.changes(), w.read()['table']), ([], table))
-            self.assertEqual((w.status()['state'], w.status()['push']), ('incomplete', 'unconnected'))
-
     def test_stop_while_waiting(self):
         for w in self.worlds(network=False, hang=True):
             child = subprocess.Popen(**w.command(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -307,12 +229,10 @@ class Checks:
 
     def test_words_only(self):
         # The state folder holds launchd labels, fixed words and numbers.
-        for w in self.worlds(table=seeded()):
+        for w in self.worlds():
             self.ok(w.run())
             self.assertRegex(w.file('status'), r'\Astate=ready network=ok clock=ok push=connected account=ok calendar=ok drive=ok '
-                                               r'photos=ok restored=4 elapsed=\d+\n\Z')
-            for line in w.file('restored.tsv').splitlines():
-                self.assertRegex(line, r'\Acom\.apple\.[A-Za-z.]+\t(disabled|enabled|default)\t(restored|kept)\Z')
+                                               r'photos=ok elapsed=\d+\n\Z')
 
     def test_arguments(self):
         for w in self.worlds():
