@@ -67,7 +67,7 @@ static bool starts(bool stream, uint32_t last, int flags)
   p.streaming = t.streaming = stream;
   p.hw.attached = true;
   CHECK(t.g.configure(640, 480) && buildLayout(layout, t.g));
-  p.bind(t.g, layout);
+  p.bind(t.g, layout, nullptr, p.mem);
   const int rc = t.startSession();
   bool ok = p.starts == 2 && !p.early && routes.stale == 2;
   const auto line = layout.find(BufLine, 0);
@@ -84,6 +84,31 @@ static bool starts(bool stream, uint32_t last, int flags)
   return ok;
 }
 
+static bool diagnostics()
+{
+  Peer p;
+  session::Layout layout;
+  EncodeSelfTest<Peer> t(p, layout);
+  t.openSent = true;
+  auto enqueue = [](Peer &peer, const std::string &msg) {
+    std::vector<uint32_t> words((17 + msg.size() + 4) / 4);
+    words[0] = words.size() * 4;
+    words[1] = 8;
+    std::memcpy(reinterpret_cast<char *>(words.data()) + 17, msg.c_str(), msg.size());
+    CHECK(!hfi::write(peer.mem, hfi::kDbgq, words.data(), words[0], [] {}));
+  };
+  for (unsigned i = 0; i < 24; ++i) enqueue(p, "backlog");
+  enqueue(p, std::string(800, 'x') + "rejection detail");
+  struct Context { Peer &peer; decltype(enqueue) &write; } ctx{p, enqueue};
+  p.hw.armFire(1000, [](void *arg) {
+    auto &c = *static_cast<Context *>(arg);
+    c.write(c.peer, "late diagnostic");
+  }, &ctx);
+  t.fail(kErrHfi, Start, 4, PortRaw);
+  return p.hw.log.find("rejection detail") != std::string::npos &&
+         p.hw.log.find("late diagnostic") != std::string::npos;
+}
+
 int main()
 {
   unsigned passed = 0;
@@ -93,5 +118,7 @@ int main()
   std::printf("START %u/20\n", passed);
   const bool published = queuePublication();
   std::printf("MSGQ publication %s\n", published ? "PASS" : "FAIL");
-  return passed == 20 && published ? 0 : 1;
+  const bool diag = diagnostics();
+  std::printf("Q2 late rejection %s\n", diag ? "PASS" : "FAIL");
+  return passed == 20 && published && diag ? 0 : 1;
 }

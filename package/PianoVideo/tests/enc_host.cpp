@@ -728,8 +728,8 @@ static void sessionTests()
     CHECK(arpAt == 23 && p.arpPackets.size() == 1 && p.sent[arpAt].stage == InputConfig);
     if (arp && !p.arpPackets.empty()) {
       const std::vector<uint32_t> expected = {
-          128, r.t.sessionId, 23, 0, 0, 0, 0, 1,
-          96, 0x01000009, 1, 5, 0, 23, 0, 0,
+          128, r.t.sessionId, 24, 0, 0, 0, 0, 1,
+          96, 0x01000009, 1, 5, 0, 25, 0, 0,
           9, 0, arp->iova(), 0, 0, 204800, 0, 0, 0, 0, 0x00000200, 0, 0, 0, 0, 0,
       };
       CHECK(p.arpPackets[0] == expected && !(arp->iova() & 16383));

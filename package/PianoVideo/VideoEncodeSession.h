@@ -153,12 +153,57 @@ public:
     o.hw.stage(80 + int(s), streaming ? "VT encode session" : "E1 encode session");
     if (!streaming) o.hw.note("%s phase %u", streaming ? "VT encode" : "E1", unsigned(s));
   }
+  void dumpFwDiag()
+  {
+    if (coreGone() || !o.mem.uc) return;
+    const uint32_t qh = hfi::qhdr(hfi::kDbgq);
+    bool drained = false;
+    auto drainQ2 = [&] {
+      // Use the same boundary for every read, including malformed packet recovery.
+      const uint32_t end = o.mem.ld(qh + hfi::kQWrite);
+      uint32_t bytes = 0;
+      while (!hfi::read(o.mem, hfi::kDbgq, o.tx, sizeof o.tx, &bytes, [&] { o.hw.barrier(); }, &end)) {
+        char *line = reinterpret_cast<char *>(o.tx) + 16;
+        if (!hfi::debugText(o.tx, bytes, line, sizeof o.tx - 16)) continue;
+        while (*line) {
+          // Leave room for the prefix in the driver's 480-byte log line.
+          const size_t chunk = strnlen(line, 400);
+          o.hw.note("encoder fw-dbg level %08x [%.*s]", o.tx[1], int(chunk), line);
+          line += chunk;
+          drained = true;
+        }
+      }
+    };
+    drainQ2();
+    // MSGQ may publish an error before Q2 publishes its diagnostic text.
+    o.hw.sleepMs(2);
+    drainQ2();
+    if (!drained) {
+      o.hw.note("encoder fw-dbg empty q2 r=%u w=%u", o.mem.ld(qh + hfi::kQRead), o.mem.ld(qh + hfi::kQWrite));
+    }
+    o.hw.barrier();
+    char line[160];
+    hfi::sfrText(o.mem, line, sizeof line);
+    if (line[0]) o.hw.note("encoder SFR size %u [%s]", o.mem.ld(kSfrOffset), line);
+  }
+
+  int debugConfig()
+  {
+    // SM8750 Iris 3.5 system DEBUG_CONFIG and DEBUG_LOG_LEVEL (ERROR | FATAL | HIGH on Q2).
+    const uint32_t cfg = 0, level = 0x0b;
+    hfi::begin(o.tx, 0, o.ids);
+    hfi::add(o.tx, 0x0300000a, 0, PayloadEnum, &cfg, 1, o.ids);
+    hfi::add(o.tx, 0x0300000b, 0, PayloadEnum, &level, 1, o.ids);
+    const int rc = o.send(o.tx[0], "encoder debug");
+    return rc ? fail(rc) : 0;
+  }
   int fail(int code, uint32_t type = 0, uint32_t flags = 0, uint32_t port = 0)
   {
     if (!r.error) {
       r.error = code; r.failedStage = r.stage; r.errorType = type; r.errorFlags = flags; r.errorPort = port;
       o.hw.note("E1 first-error %d stage %u session %08x type %08x flags %08x port %u ETB %u EBD %u FBD %u drain %u/%u/%u",
                 code, r.stage, sessionId, type, flags, port, r.etb, r.ebd, r.fbd, unsigned(drainSent), unsigned(r.drainAck), unsigned(r.last));
+      if (openSent) dumpFwDiag();
     }
     return code;
   }
@@ -467,6 +512,8 @@ public:
     deadline = o.hw.nowUs() + 10000000;
     stage(Opening);
     const uint32_t codec = set.codec;
+    if (coreGone()) return coreStopped();
+    if (debugConfig()) return r.error;
     if (tx(Open, kHfiHostIntr | kHfiHostResponse, PortNone, PayloadU32, &sessionId, 1, true)) return r.error;
     openSent = true;
     if (streaming ? wait([this] { return openAck; }) : consumed()) return r.error;
