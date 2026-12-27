@@ -674,6 +674,7 @@ int main(int argc, char **argv)
   }
   flatFields();
   radialParity();
+  radialFlats();
   transfer();
   extremeGain();
   monotonicSharpen();

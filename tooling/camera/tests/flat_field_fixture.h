@@ -226,3 +226,212 @@ static void radialParity(void)
   }
   printf("PASS %u radial RAW10 meter/decode comparisons with packed references\n", count);
 }
+
+// Offline calibration, one fixed lens/mode/light at a time. Fit constant
+// corrected signal S + a*S*t + b*S*t² = C by least squares, t = radius².
+// Eliminate C by centering the columns. Its four values (including the
+// scene white and exposure) are nuisance parameters, never camera gains.
+typedef struct {
+  double n, s, x, z, xx, xz, zz, xs, zs;
+} FlatMoments;
+
+static int fitRadial(const Fixture *f, PianoLiveRadial *result, unsigned *excluded)
+{
+  FlatMoments phase[4] = {0};
+  *excluded = 0;
+  for (unsigned y = 0; y < f->h; ++y)
+    for (unsigned x = 0; x < f->w; ++x) {
+      const int s = pianoLiveCode(f->raw + (size_t)y * f->stride, x);
+      if (!s || s == kPianoLiveRange) {
+        ++*excluded;
+        continue;
+      }
+      FlatMoments *m = &phase[(y & 1) * 2 + (x & 1)];
+      const double t = pianoLiveRadius2(f->w, f->h, x, y)[0];
+      const double u = s * t, v = u * t;
+      ++m->n;
+      m->s += s;
+      m->x += u;
+      m->z += v;
+      m->xx += u * u;
+      m->xz += u * v;
+      m->zz += v * v;
+      m->xs += u * s;
+      m->zs += v * s;
+    }
+  PianoLiveRadial field = {.width = f->w, .height = f->h, .bayer = f->bayer};
+  for (unsigned i = 0; i < 4; ++i) {
+    const FlatMoments m = phase[i];
+    if (m.n < 3) return 0;
+    const double xx = m.xx - m.x * m.x / m.n, zz = m.zz - m.z * m.z / m.n;
+    const double xz = m.xz - m.x * m.z / m.n;
+    const double xs = m.xs - m.x * m.s / m.n, zs = m.zs - m.z * m.s / m.n;
+    const double det = xx * zz - xz * xz;
+    if (!(det > 0)) return 0;
+    const float a = (float)((xz * zs - zz * xs) / det);
+    const float b = (float)((xz * xs - xx * zs) / det);
+    // Require positive transmission throughout the fitted disk, including
+    // any interior minimum. A singular or nonphysical fit gives no profile.
+    if (!isfinite(a) || !isfinite(b) || 1 + a + b <= 0 ||
+        (b > 0 && a < 0 && -a < 2 * b && 4 * b <= a * a)) return 0;
+    field.r2[i] = a;
+    field.r4[i] = b;
+  }
+  *result = field;
+  return 1;
+}
+
+typedef struct {
+  double rgb[3], luma, green[2];  // Worst absolute corner error in percent.
+  double noise, edge[5];          // Corner pair RMS in codes, normalized edge slopes.
+  unsigned clipped;
+} FlatScore;
+
+static int fieldSample(const Fixture *f, unsigned x, unsigned y, const PianoLiveRadial *field)
+{
+  return pianoLiveSample(f->raw + (size_t)y * f->stride, x, y, field);
+}
+
+// Five equal patches in complete Bayer quads, centre then TL/TR/BL/BR.
+// A vertical dark-to-light step crosses the middle of each edge patch.
+// Average columns before measuring slope relative to plateau contrast.
+static double edgeSlope(const Fixture *edge, const PianoLiveRadial *field,
+                        unsigned x0, unsigned y0, unsigned w, unsigned h)
+{
+  double previous = 0, peak = 0, contrast = 0;
+  const unsigned green = edge->bayer ^ 1;
+  for (unsigned i = 0; i < w; ++i) {
+    double column = 0;
+    for (unsigned j = 0; j < h; ++j) {
+      const unsigned x = 2 * (x0 + i), y = 2 * (y0 + j);
+      column += fieldSample(edge, x + green % 2, y + green / 2, field);
+      column += fieldSample(edge, x + 1 - green % 2, y + 1 - green / 2, field);
+    }
+    if (i < w / 4) contrast -= column;
+    else if (i >= w - w / 4) contrast += column;
+    else peak = fmax(peak, column - previous);
+    previous = column;
+  }
+  return contrast > 0 ? peak * (w / 4) / contrast : NAN;
+}
+
+// Score held-out data in the linear sensor domain with no AWB, AE, tone
+// curve or sharpening. Normalize each channel to its own centre. The
+// luma proxy uses the same linear weights as the reference software ISP.
+static int scoreRadial(const Fixture *a, const Fixture *b, const Fixture *edge,
+                       const PianoLiveRadial *field, FlatScore *out)
+{
+  FlatScore score = {0};
+  const unsigned w = a->w / 2, h = a->h / 2, pw = w / 8, ph = h / 8;
+  const unsigned r = a->bayer, g1 = r ^ 1, g2 = r ^ 2, blue = r ^ 3;
+  double centre[4] = {0}, diff2 = 0;
+  for (unsigned y = 0; y < a->h; ++y)
+    for (unsigned x = 0; x < a->w; ++x) {
+      score.clipped += fieldSample(a, x, y, field) == kPianoLiveRange;
+      score.clipped += fieldSample(b, x, y, field) == kPianoLiveRange;
+    }
+  for (unsigned patch = 0; patch < 5; ++patch) {
+    const unsigned x0 = !patch ? (w - pw) / 2 : (patch - 1) % 2 ? w - pw : 0;
+    const unsigned y0 = !patch ? (h - ph) / 2 : patch > 2 ? h - ph : 0;
+    score.edge[patch] = edgeSlope(edge, field, x0, y0, pw, ph);
+    double sum[4] = {0};
+    for (unsigned y = 2 * y0; y < 2 * (y0 + ph); ++y)
+      for (unsigned x = 2 * x0; x < 2 * (x0 + pw); ++x) {
+        const int s = fieldSample(a, x, y, field), t = fieldSample(b, x, y, field);
+        sum[(y & 1) * 2 + (x & 1)] += s + t;
+        if (patch) diff2 += (s - t) * (s - t);
+      }
+    if (!patch) {
+      for (unsigned i = 0; i < 4; ++i)
+        if (!sum[i]) return 0;
+      memcpy(centre, sum, sizeof sum);
+      continue;
+    }
+    const double rgb[] = {sum[r] / centre[r], (sum[g1] + sum[g2]) / (centre[g1] + centre[g2]),
+                          sum[blue] / centre[blue]};
+    for (unsigned i = 0; i < 3; ++i) score.rgb[i] = fmax(score.rgb[i], 100 * fabs(rgb[i] - 1));
+    score.green[0] = fmax(score.green[0], 100 * fabs(sum[g1] / centre[g1] - 1));
+    score.green[1] = fmax(score.green[1], 100 * fabs(sum[g2] / centre[g2] - 1));
+    const double luma = .2126 * rgb[0] + .7152 * rgb[1] + .0722 * rgb[2];
+    score.luma = fmax(score.luma, 100 * fabs(luma - 1));
+  }
+  score.noise = sqrt(diff2 / (2. * 4 * 4 * pw * ph));
+  *out = score;
+  return 1;
+}
+
+static void printScore(const char *name, FlatScore s)
+{
+  printf("  %s worst %% Y %.3f RGB %.3f/%.3f/%.3f Gr/Gb %.3f/%.3f clip %u noise %.3f edge",
+         name, s.luma, s.rgb[0], s.rgb[1], s.rgb[2], s.green[0], s.green[1], s.clipped, s.noise);
+  for (unsigned i = 0; i < 5; ++i) printf(" %.4f", s.edge[i]);
+  putchar('\n');
+}
+
+// Synthetic optics only. Independent shot patterns, a non-quadratic
+// falloff, different site throughput and separate white points. Generate
+// an edge chart independently of the featureless training/validation set.
+static void radialScene(Fixture *f, int rear, unsigned warm, unsigned shot)
+{
+  const unsigned w = f->w / 2, pw = w / 8;
+  unsigned seed = 1 + shot;
+  for (unsigned y = 0; y < f->h; ++y)
+    for (unsigned x = 0; x < f->w; ++x) {
+      const double dx = 2. * x + 1 - f->w, dy = 2. * y + 1 - f->h;
+      const double t = (dx * dx + dy * dy) / (f->w * f->w + f->h * f->h);
+      const unsigned site = y % 2 * 2 + x % 2, ch = pianoBayerChannel(f->bayer, y, x);
+      const double slope = .14 + .04 * site + .09 * rear + .025 * warm * (3 - site);
+      const double falloff = pow(1 + slope * t, 2.2);
+      double level = shot ? 410 : 570;
+      if (shot == 3) {
+        const unsigned q = x / 2;
+        const unsigned mid = q < pw ? pw / 2 : q >= w - pw ? w - pw + pw / 2 : (w - pw) / 2 + pw / 2;
+        level = q < mid ? 115 : 470;
+      }
+      seed = 1664525u * seed + 1013904223u;
+      const int noise = (int)(seed >> 29) - 4;
+      const double signal = level * f->color.neutral[warm][ch] / falloff;
+      setCode(f, x, y, kPianoLiveBlack + lround(signal) + noise);
+    }
+}
+
+static void radialFlats(void)
+{
+  for (int rear = 0; rear <= 1; ++rear)
+    for (unsigned warm = 0; warm <= 1; ++warm) {
+      Fixture frames[4];
+      for (unsigned i = 0; i < 4; ++i) {
+        frames[i] = fixture(164, 128, 209, rear ? kPianoCameraGRBG : kPianoCameraBGGR, rear);
+        radialScene(&frames[i], rear, warm, i);
+      }
+      Fixture *train = frames, *a = frames + 1, *b = frames + 2, *edge = frames + 3;
+      PianoLiveCalibration cal = *a->cal;
+      unsigned excluded;
+      assert(fitRadial(train, &cal.radial, &excluded) && !excluded);
+      FlatScore before, after;
+      assert(scoreRadial(a, b, edge, NULL, &before));
+      assert(scoreRadial(a, b, edge, &cal.radial, &after));
+      printf("  Synthetic %s %s\n", rear ? "rear" : "front", warm ? "warm" : "daylight");
+      printScore("before", before);
+      printScore("after ", after);
+      assert(before.luma > 10 && after.luma < 1 && !before.clipped && !after.clipped);
+      for (unsigned i = 0; i < 3; ++i) assert(after.rgb[i] < 1 && after.rgb[i] < before.rgb[i]);
+      assert(after.green[0] < 1 && after.green[1] < 1);
+      assert(before.noise > 0 && after.noise > before.noise);
+      for (unsigned i = 0; i < 5; ++i)
+        assert(fabs(after.edge[i] - 1) < .02 && after.edge[i] > before.edge[i] - .1);
+
+      // Also drive the real prepared frame with this fit, including AWB.
+      a->cal = &cal;
+      render(a, rear);
+      assert(fabsf(a->color.warm - warm) < .02f);
+      assert(cornerError(a) < 12);
+      memset(train->raw, 0xff, train->h * train->stride);
+      assert(!fitRadial(train, &cal.radial, &excluded) && excluded == train->w * train->h);
+      memset(train->raw, 0, train->h * train->stride);
+      assert(!fitRadial(train, &cal.radial, &excluded));
+      assert(!scoreRadial(train, train, edge, NULL, &before));
+      for (unsigned i = 0; i < 4; ++i) dispose(&frames[i]);
+    }
+  puts("PASS 4 synthetic radial fits, held-out pairs and separate edge charts");
+}
