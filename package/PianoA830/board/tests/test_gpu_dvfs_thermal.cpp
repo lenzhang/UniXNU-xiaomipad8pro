@@ -653,7 +653,7 @@ void testSoftFloorStopLevel()
 pianopolicy::Config energyConfig()
 {
   pianopolicy::Config config;
-  config.act = config.lpmOnly = config.gpuNeeded = true;
+  config.act = config.lpmOnly = true;
   return config;
 }
 
