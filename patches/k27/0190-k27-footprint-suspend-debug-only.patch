@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 14:15:00 +0800
+Subject: [PATCH] k27 0190: vm.footprint_suspend only in DEBUG kernels
+
+The speech synthesis audio unit writes vm.footprint_suspend at every load. A Mac's release kernel has no such
+sysctl; this DEVELOPMENT kernel registered it, refused the write and logged it each time. It and
+vm.footprint_suspend_allowed are registered in DEBUG kernels only.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: yzddmr6/onepluspad-2pro-macos d2bca96fff687ab6875790f2ed3b8900afb0db9e
+  kernel/patches/xnu-12377.121.6/local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
+  (author yzddmr6; read at 8ba1bacd308cd8c9f370867ffa0f331450a854c4), unchanged.
+
+---
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+index 1f7bc74..0424000 100644
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -3466,7 +3466,7 @@ SYSCTL_UINT(_vm, OID_AUTO, upl_pages_tainted, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_p
+ extern uint32_t vm_page_iopl_tainted;
+ SYSCTL_UINT(_vm, OID_AUTO, iopl_pages_tainted, CTLFLAG_RD | CTLFLAG_LOCKED, &vm_page_iopl_tainted, 0, "");
+ 
+-#if __arm64__ && (DEVELOPMENT || DEBUG)
++#if __arm64__ && DEBUG
+ extern int vm_footprint_suspend_allowed;
+ SYSCTL_INT(_vm, OID_AUTO, footprint_suspend_allowed, CTLFLAG_RW | CTLFLAG_LOCKED, &vm_footprint_suspend_allowed, 0, "");
+ 
+@@ -3503,7 +3503,7 @@ sysctl_vm_footprint_suspend SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_vm, OID_AUTO, footprint_suspend,
+     CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+     0, 0, &sysctl_vm_footprint_suspend, "I", "");
+-#endif /* __arm64__ && (DEVELOPMENT || DEBUG) */
++#endif /* __arm64__ && DEBUG */
+ 
+ extern uint64_t vm_map_corpse_footprint_count;
+ extern uint64_t vm_map_corpse_footprint_size_avg;
