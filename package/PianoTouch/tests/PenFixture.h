@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Shared synthetic NT36532E packets from stylus_hid_host.cpp.
+// Synthetic NT36532E type-29 packets, with the made-up panel and pen of PenSynthetic.h in them.
 #pragma once
-#include "StylusHidModel.h"
+#include "StylusFrame.h"
+#include "PenSynthetic.h"
 #include <algorithm>
 #include <array>
 
@@ -31,37 +32,47 @@ inline void putChecksum(uint8_t *p, size_t header, size_t limit)
   writeLe(p + header + 16, ~words, 4);
 }
 
-inline PacketBytes stylusPacket(uint8_t quarter = 1, uint16_t frameNo = 7, uint16_t rawPressure = 1234,
-                                uint8_t distance = 0, uint8_t rate = 2, uint8_t scan = 4, uint8_t freq = 0)
+constexpr uint8_t kRateMode = 2;   // 240 Hz (kStylusRateHz)
+
+// planes null: the arrays hold a pattern, for a test of the packet alone.
+inline PacketBytes stylusPacket(const pensynthetic::Planes *planes = nullptr, uint8_t rate = kRateMode, uint8_t quarter = 1)
 {
   PacketBytes p{};
   p[0] = 0xa5;
-  p[24] = scan;
+  p[24] = 4;
   p[48] = 60;
   p[49] = 40;
   p[56] = kStylusFrameType;
   p[61] = rate;
-  writeLe(p.data() + 66, frameNo, 2);
-  writeLe(p.data() + 68, rawPressure, 2);
+  writeLe(p.data() + 68, 1234, 2);   // not the tip's force
   p[71] = 12;
   p[72] = 40;
   p[73] = 60;
   p[74] = 8;
   p[75] = quarter;
   writeLe(p.data() + 76, kStylusQuarterBytes, 2);
-  p[80] = distance;
-  p[81] = freq;
-  for (size_t i = 100; i < kStylusTrailerOffset; ++i) p[i] = uint8_t(i ^ 0x35);   // the four arrays
+  if (planes) {
+    p[80] = planes->special;
+    uint8_t *at = p.data() + kStylusPlanesOffset;
+    for (const auto *plane : {&planes->tip40, &planes->tip60, &planes->ring40, &planes->ring60})
+      for (int16_t v : *plane) {
+        writeLe(at, uint16_t(v), 2);
+        at += 2;
+      }
+  } else {
+    for (size_t i = kStylusPlanesOffset; i < kStylusTrailerOffset; ++i) p[i] = uint8_t(i ^ 0x35);
+  }
   putChecksum(p.data(), kStylusTrailerOffset, kStylusTrailerOffset);   // the pen trailer covers the arrays
   for (size_t i = kStylusTrailerOffset + 20; i < payloadBytes; ++i) p[i] = uint8_t(i);   // the hand quarter
   putChecksum(p.data(), 0, payloadBytes);   // the outer checksum covers everything
   return p;
 }
 
-inline FrameBytes stylusFrame(uint16_t number = 7, uint8_t quarter = 1)
+// The burst of packet number `number` (the transport's counter at +2, outside both checksums).
+inline FrameBytes stylusFrame(uint16_t number = 7, const pensynthetic::Planes *planes = nullptr)
 {
   FrameBytes f{};
-  auto packet = stylusPacket(quarter, number);
+  auto packet = stylusPacket(planes);
   writeLe(packet.data() + 2, number, 2);
   std::copy(packet.begin(), packet.end(), f.begin() + ptrdiff_t(kTransportBytes));
   return f;

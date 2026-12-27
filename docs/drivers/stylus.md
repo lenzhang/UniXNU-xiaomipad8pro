@@ -1,4 +1,67 @@
-# Xiaomi Focus Pen / M80p: static path analysis
+# Xiaomi Focus Pen / M80p
+
+PianoTouch takes the pen in macOS as a graphics tablet: hover, pressure, tilt, both side buttons. Written 2026-12-27 on the host;
+**not yet run on a tablet** (the first run is in "First run on the tablet"). The analysis of 2026-11-27 below is the background.
+
+## How it works
+
+```mermaid
+flowchart LR
+    P[M80p] -- capacitance --> N[NT36532E type-29 frames]
+    P -- Bluetooth LE HID: force, side buttons --> B[bluetoothd, IOHIDInterface]
+    N --> F[StylusFrame.h, PenSolver.h]
+    B --> R[PianoPenReports]
+    F --> E[PenEvents.h]
+    R --> E
+    E --> S[PianoPenService: tablet events] --> W[WindowServer, AppKit]
+    E --> T[touches cancelled, the hand kept out]
+```
+
+| Part | Where | What it does |
+|---|---|---|
+| Position and tilt | `StylusFrame.h`, `PenSolver.h` | A type-29 packet has four capacitance planes, no coordinates. The solver is piano's Ubuntu's, frame for frame the same result, in integers. Its numbers are this unit's own, from the calibration file the build reads (`tooling/k27/gen-touch-calibration.py`) |
+| Force and side buttons | `PianoPenReports`, `PenFrame.h` `PenForce` | The pen is an ordinary Bluetooth HID device (VID 0x0022, PID 0x4d80) that macOS pairs and connects. Report 5: force, 0..8191. Report 2: 0x4e the lower button, 0x4b the upper. A force older than 100 ms is none |
+| Scanning | `Nt36532.h` `setPenScan`, `PianoTouch.cpp` `penStep` | `BF 04=1`, then `7b 1` (the M80p) while a pen is connected and not on its charger; `BF 04=0` otherwise. Sent again after the display's return and after a firmware download |
+| Tablet events | `PenEvents.h`, `PianoPenService` | Proximity, moves, presses and drags as a tablet driver posts them. The lower side button held at the press makes it a right one. WindowServer turns the position with the display; the driver turns the tilt |
+| The hand | `PianoTouch.cpp` `penHere` | When the pen comes near, the touches going on are cancelled and no new one begins. A hand that stays on the glass after the pen left is no touch until the glass was clear |
+| The end | `penGone`, `penPass` | The display off, sleep, the controller's restart, the pen disconnected or docked, or 100 ms without a frame: the press ends, then the pen leaves |
+| The user's session | `tooling/native/piano-pen` | `piano-pen-agent`: no scan while the pen lies on its charger, the cursor to the panel when the pen comes near. `piano-pen status\|on\|off` |
+
+PianoTouch's registry entry carries `PianoPenScan` (writable by root and the console user: false keeps the scan off) and
+`PianoPenInUse` (the scan is on: what the panel's refresh rate follows; its clients get `kIOMessageServicePropertyChange`).
+A build whose calibration file has no pen numbers has no pen: the start log says so, and macOS keeps the pen's Bluetooth device.
+
+Taken from the OnePlus Pad 2 Pro port (`yzddmr6/onepluspad-2pro-macos`), which has the events, the arbitration and the session; its
+controller reports finished coordinates, so the solver and the Bluetooth force come from piano's Ubuntu. Files and commits:
+[UPSTREAM](../../package/PianoTouch/UPSTREAM).
+
+Two places differ from piano's Ubuntu on purpose:
+
+- **Tilt axes.** Its `pen.cpp` exchanges tilt X and Y a second time after the solver did. The solver's own origin
+  (`ianchb/xiaomi-sheng-thp`) does not, and the electrodes agree with it: a ring off along the 60 nodes is a lean along the long side.
+- **Orientation.** Its pen is mirrored in Y for every panel; its fingers only for CSOT. Both use the same electrodes, so the pen here
+  has the fingers' orientation.
+
+Not supported: the Focus Pen Pro (P81c). It needs a radio setup whose parameters may not be redistributed.
+
+## First run on the tablet
+
+In this order; stop at the first line that fails.
+
+| Check | Pass | Fails or missing |
+|---|---|---|
+| `piano-pen status` with no pen | `scan off`, fingers as before | `frames not reported`: the new kext is not loaded |
+| Start log | no line `this unit's calibration has no numbers for it` | the calibration file needs the pen's numbers (`extract-thp-calibration.py` of piano's Ubuntu) |
+| Pair the pen in System Settings, Bluetooth | `bluetooth connected`, `scan on`; the log has `pen: scan on taken` | connected but `PianoPenReports` absent: read the pen's report map in `ioreg` and compare the IDs above |
+| Hover, then tap the same corner with a finger and the pen | both in the same corner | mirrored: the orientation rule above is wrong for this panel |
+| Lean the pen right, then towards you, in a drawing app | the brush leans with it, in all four rotations | exchanged axes: the tilt rule above is wrong |
+| Press lightly, then hard | a thin, then a thick line | `penframes` counts but no press: no force report arrives |
+| Write with the hand on the glass | no touch, no scroll | note whether the finger frames go on during the pen's |
+| Close the cover, open it; sleep and wake; dock and lift | no press stays down, the pen works again | the last `pen:` lines of the log |
+
+---
+
+# Background: static path analysis of 2026-11-27
 
 Analysis date: **2026-11-27**. Target: Xiaomi Pad 8 Pro (`piano`, SM8750),
 macOS 27.3 (`26C5035r`). **Analysis only; no tablet access or pen qualification.**
@@ -165,10 +228,9 @@ does not imply an active-pen decoder. Similarly, the cover trackpad model's
 as pen pressure. [TouchMatrix.h:MatrixPoint, Tip, tipUpdate][t-matrix];
 [MtHid.h:40–41][t-mt].
 
-### Why scanning stays off, and what Linux adds
+### The start sequence, and what Linux adds
 
-By default `readArgs` sets `piano-touch-stylus=0`; `startScanning` passes
-`stylusOff=true` to `Nt36532.h:start`. After its calibration wait the driver
+After its calibration wait the driver
 sends host command `BF 04=0`, then `BF 19=1` for idle-baseline update and
 `BF 01=2` for operation mode. Host commands live at event-buffer `+0x50`.
 The unused-pen default follows the stock behavior described by Linux and avoids
@@ -178,10 +240,7 @@ here establishes a specific power saving or proves this alone fixes interference
 [Nt36532.h:hostCommand, start][t-protocol];
 [Linux firmware:nvt_thp_apply_host_commands][k-touch-command].
 
-**`piano-touch-stylus=1` only skips the disable command.** It does not send
-`BF 04=1`, select M80P, establish a Bluetooth link, decode a pen packet or
-publish a stylus. It is an existing diagnostic switch, not a pen-enablement
-procedure. Our host-command helper retries a write up to five times and
+Our host-command helper retries a write up to five times and
 continues startup on command timeouts while retaining their status; the pinned
 Linux startup instead requires bounded command completion after REK, first-frame
 and NORMAL_RUN readiness. These paths must not be described as identical.
@@ -204,12 +263,6 @@ The pinned Linux reference has a further runtime contract:
   Startup first disables scanning, then reapplies the requested model.
   Read-only `pen_scan_model` distinguishes inactive, applied and failed state.
   [core.c:398–424, 528–530, 861–873][k-thp-core].
-
-Darwin has no corresponding desired/applied model state, per-consumer ownership,
-`7b` command, reload replay or pen failure isolation. These are **ours-missing**;
-the exact firmware behavior after selecting M80P is **unknown** until a pen-aware
-consumer and actual reports are examined. [Nt36532.h:Chip, start][t-protocol];
-[PianoTouch.cpp:startScanning, restart][t-driver].
 
 ## Palm rejection, touch handoff and existing HID delivery
 
@@ -237,15 +290,6 @@ Loss, mute and power transitions already have cancellation machinery.
 There is no arbitration between pen and fingers and no cross-driver stream
 joining SPI samples to BLE samples. [TouchNative.h:cancelAll, nativeCancel,
 nativeUpdate][t-native]; [PianoTouch.cpp:lost, park, powerStep][t-driver].
-
-A **future design**, after report provenance is known, should have one owner of
-the logical pen state. On a validated pen-in-range transition it should cancel
-conflicting finger gestures and balance any held buttons before pen delivery;
-on pen exit, disconnect, stale data, panel-off or sleep it should release tip
-and barrel state, send out-of-range and discard stale samples. Finger re-entry
-must not turn a resting palm into a new tap. Whether simultaneous finger input
-is later safe needs an attended test. None of this policy is implemented by
-changing `piano-touch-stylus`.
 
 ## BLE, HOGP, security and connection state
 
@@ -503,7 +547,7 @@ subject to the gates in the next section.
 | Path / check | Status | Exact evidence and boundary | Evidence needed to close the pen item |
 |---|---|---|---|
 | NT36532E SPI transport, firmware and raw-frame integrity | ours-OK | `Nt36532.h:identify, readFrame, packetChecksum`; `PianoTouch.cpp:geniUp, frame`. [Protocol][t-protocol], [driver][t-driver]. | Reuse existing finger qualification; record pen-mode frame type/length/integrity later. |
-| Default pen scan suppression | ours-OK | `readArgs` sets stylus 0; `startScanning` invokes `start(..., stylusOff=true)`. [Driver][t-driver], [protocol][t-protocol]. | Confirm the future control preserves this default and reports applied state. |
+| Default pen scan suppression | ours-OK | `startScanning` sends the off command. [Driver][t-driver], [protocol][t-protocol]. | Confirm the future control preserves this default and reports applied state. |
 | Runtime M80P enable/model selection and replay | ours-missing | Our `start` can only omit disable; Linux supplies `nvt_thp_set_pen` and owner-scoped `PIANO_TOUCH_SET_PEN`. [Protocol][t-protocol], [model command][k-touch-model], [UAPI][k-touch-uapi]. | Desired/applied model state, bounded completion, lifecycle replay and isolated pen failure. |
 | Actual coordinate/tilt/hover report encoding | unknown | Raw THP transport and type-filtering matrix decoder contain no M80p field schema. [Linux core][k-thp-core], [matrixFeed][t-matrix]. | Pen-aware format source or sanitized attended SPI/report correlation. |
 | Darwin pen sample decoder | ours-missing | `PianoTouch::frame` feeds only `matrixFeed` and finger tracking. [Driver][t-driver], [MatrixPoint][t-matrix]. | A bounded parser with independent valid/range/tip/pressure/tilt state. |
@@ -622,10 +666,5 @@ M80p has been qualified on the target macOS build.
 
 Status: HOLD
 
-Analysis only. No fix image, driver change, scan enablement, pairing attempt,
-charging action or tablet test is authorized by this page. Pen work stays
-postponed until the daily items and Goal 11 Bluetooth hands-on pairing close.
-Any later pen bring-up requires a separately authorized session with the owner
-attending and the actual pen available; every stage starts from the read-only
-baseline above. Source completeness and documentation checks do not release
-this gate.
+The driver of 2026-12-27 has host tests only. The gate opens with the table "First run on the tablet" above, with the owner and the
+pen present.

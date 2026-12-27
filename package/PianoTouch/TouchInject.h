@@ -5,7 +5,8 @@
 // finger.
 // The script: segments separated by spaces, each "MS:" followed by the contacts at its end, separated by ';', each "x,y" or
 // "x,y,area" in panel pixels (TouchMatrix.h kPanelW x kPanelH; area in sensor nodes, default kFingerNodes; 48 or more is a palm
-// under the default piano-touch-palm). A segment with as many contacts as the one before moves them there in a straight line over MS
+// under the default piano-touch-palm). "px,y" or "px,y,force" is the pen (as the donor's script, onepluspad-2pro-macos 3bf6357a57):
+// it hovers without a force (1..8191), and a segment without it stops its frames with no word that it left. A segment with as many contacts as the one before moves them there in a straight line over MS
 // (one frame per frame period); otherwise the new contacts are there at once and held MS. "MS:" alone is no contact for MS (a lift).
 // Example, a two-finger spread about (1600, 1068): "60:1400,1068;1800,1068 400:1000,1068;2200,1068 60:".
 // Integer only, no allocation: tests/touch_native_host.cpp parses and plays scripts on the host.
@@ -23,7 +24,12 @@ constexpr int32_t kNodePx = 53;                // the sensor's node pitch in pan
 
 struct InjectContact {
   int32_t x, y;
-  uint16_t area;
+  uint16_t area;       // the pen's force
+  bool pen = false;
+};
+struct InjectPen {
+  bool there = false;
+  int32_t x = 0, y = 0, force = 0;
 };
 struct InjectSegment {
   uint32_t ms;
@@ -68,16 +74,18 @@ inline unsigned injectParse(const char *text, unsigned len, InjectScript &out)
     s.ms = uint32_t(ms);
     while (at(i) && at(i) != ' ' && at(i) != '\n' && at(i) != '\t') {
       if (s.n >= kInjectMaxContacts) return i + 1;
-      int32_t x, y, a = kFingerNodes;
+      const bool pen = at(i) == 'p';
+      if (pen) ++i;
+      int32_t x, y, a = pen ? 0 : kFingerNodes;
       if (!number(x) || at(i) != ',') return i + 1;
       ++i;
       if (!number(y)) return i + 1;
       if (at(i) == ',') {
         ++i;
-        if (!number(a) || a < 1 || a > 2400) return i + 1;
+        if (!number(a) || a < 1 || a > (pen ? 8191 : 2400)) return i + 1;
       }
       if (x < 0 || x >= kPanelW || y < 0 || y >= kPanelH) return i + 1;
-      s.c[s.n++] = InjectContact{x, y, uint16_t(a)};
+      s.c[s.n++] = InjectContact{x, y, uint16_t(a), pen};
       if (at(i) == ';') ++i;
       else if (at(i) && at(i) != ' ' && at(i) != '\n' && at(i) != '\t') return i + 1;
     }
@@ -87,16 +95,18 @@ inline unsigned injectParse(const char *text, unsigned len, InjectScript &out)
   return out.count ? 0 : 1;
 }
 
-// The contacts of the script at t ms from its start (0 .. totalMs), as decoder points: the count, and pts filled. A segment moving
+// The contacts of the script at t ms from its start (0 .. totalMs), as decoder points: the count, pts and the pen filled. A segment moving
 // from the one before interpolates linearly; peaks are strong (threshold + 50: the tracker's confirmation applies, not fastPeak).
-inline unsigned injectAt(const InjectScript &sc, uint32_t t, int32_t threshold, MatrixPoint *pts)
+inline unsigned injectAt(const InjectScript &sc, uint32_t t, int32_t threshold, MatrixPoint *pts, InjectPen &pen)
 {
+  pen = {};
   uint32_t start = 0;
   for (unsigned k = 0; k < sc.count; ++k) {
     const InjectSegment &s = sc.s[k];
     if (t < start + s.ms || k + 1 == sc.count) {
       const InjectSegment *prev = k ? &sc.s[k - 1] : nullptr;
       const bool move = prev && prev->n == s.n && s.n && s.ms;
+      unsigned fingers = 0;
       const uint32_t into = t < start ? 0 : t - start > s.ms ? s.ms : t - start;
       for (unsigned j = 0; j < s.n; ++j) {
         int32_t x = s.c[j].x, y = s.c[j].y;
@@ -105,11 +115,15 @@ inline unsigned injectAt(const InjectScript &sc, uint32_t t, int32_t threshold, 
           y = prev->c[j].y + int32_t((int64_t(s.c[j].y) - prev->c[j].y) * into / s.ms);
         }
         const uint16_t area = s.c[j].area;
+        if (s.c[j].pen) {
+          pen = {true, x, y, area};
+          continue;
+        }
         // the blob's bounding box: a square of `area` nodes about the peak (palm zones use it)
         int32_t half = 0;
         while ((2 * half + 1) * (2 * half + 1) < area && half < 40) ++half;
         const int32_t r = y / kNodePx, c = x / kNodePx;
-        MatrixPoint &p = pts[j];
+        MatrixPoint &p = pts[fingers++];
         p.x = x;
         p.y = y;
         p.peak = threshold + 50;
@@ -123,7 +137,7 @@ inline unsigned injectAt(const InjectScript &sc, uint32_t t, int32_t threshold, 
         p.r1 = uint8_t(r + half > 255 ? 255 : r + half);
         p.c1 = uint8_t(c + half > 255 ? 255 : c + half);
       }
-      return s.n;
+      return fingers;
     }
     start += s.ms;
   }

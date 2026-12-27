@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// The pen from its packets to macOS, through PianoTouch.cpp's own functions (pen_delivery_sources.py takes them out by name; the whole
+// source needs the kernel's headers): the M80p's Bluetooth reports into PianoPenReports, the controller's bursts into frame(), the
+// commands the controller gets, and the tablet events and touches that come out. What stands in for the kernel and for the controller is
+// in the first part; the events are read as the SDK's IOLLEvent.h declares them. Built by run-pen-delivery-host.sh; not standalone.
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <IOKit/IOReturn.h>
+#include <IOKit/hidsystem/IOHIDParameter.h>
+#include <IOKit/hidsystem/IOLLEvent.h>
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+#include "PenEvents.h"
+#include "PenFixture.h"
+#include "TouchInject.h"
+#include "TouchNative.h"
+#include "TouchPace.h"
+#include "TouchPower.h"
+#include "PianoHidActivity.h"
+
+static unsigned checks, failures;
+#define CHECK(c) do { ++checks; if (!(c)) { ++failures; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+// ------------------------------------------------------------------------------------------------------------------- the kernel
+using namespace pianotouch;
+#define AbsoluteTime uint64_t   // as the kernel's headers have it
+enum IOHIDReportType { kIOHIDReportTypeInput, kIOHIDReportTypeOutput };
+#define IOMax(a, b) ((a) > (b) ? (a) : (b))
+
+static uint64_t gNow = 100000;   // ms
+static uint64_t nowMs() { return gNow; }
+static void IOSleep(unsigned ms) { gNow += ms; }
+#define mach_absolute_time() (gNow * 1000000)
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+static void note(const char *, ...) {}
+static void stage(int, const char *) {}
+static const char *hex(const uint8_t *, unsigned, char *out, size_t) { return out[0] = 0, out; }
+static const char *command(int) { return ""; }
+
+struct IOLock { bool held = false; };
+static void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
+static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
+
+struct OSObject { virtual ~OSObject() = default; };
+struct OSNumber : OSObject {
+  uint64_t v;
+  explicit OSNumber(uint64_t n) : v(n) {}
+  uint32_t unsigned32BitValue() const { return uint32_t(v); }
+  uint64_t unsigned64BitValue() const { return v; }
+};
+struct OSBoolean : OSObject {
+  bool v;
+  explicit OSBoolean(bool b) : v(b) {}
+  bool isTrue() const { return v; }
+};
+struct OSDictionary : OSObject {
+  std::map<std::string, OSObject *> all;
+  OSObject *getObject(const char *key) const { auto i = all.find(key); return i == all.end() ? nullptr : i->second; }
+};
+template <class T> T *castTo(OSObject *o) { return dynamic_cast<T *>(o); }
+#define OSDynamicCast(type, o) castTo<type>(o)
+
+static constexpr uint32_t kIOMessageServicePropertyChange = 7;
+struct IOService : OSObject {
+  std::map<std::string, uint64_t> properties;
+  std::vector<std::string> messages;
+  void setProperty(const char *key, bool v) { properties[key] = v; }
+  void setProperty(const char *key, uint64_t v, unsigned) { properties[key] = v; }
+  void messageClients(uint32_t type, void *argument) { CHECK(type == kIOMessageServicePropertyChange); messages.push_back(static_cast<char *>(argument)); }
+  virtual IOService *probe(IOService *, SInt32 *) { return this; }
+  virtual bool start(IOService *) { return true; }
+  virtual void stop(IOService *) {}
+  virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
+  virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
+  uint64_t getRegistryEntryID() const { return 0x1234; }
+};
+static bool gPrivileged = true;
+enum { kIOClientPrivilegeAdministrator, kIOClientPrivilegeConsoleUser };
+struct IOUserClient {
+  static IOReturn clientHasPrivilege(int, int what) { return gPrivileged && what == kIOClientPrivilegeConsoleUser ? kIOReturnSuccess : kIOReturnNotPrivileged; }
+};
+static int current_task() { return 0; }
+
+struct IOMemoryDescriptor {
+  std::vector<uint8_t> bytes;
+  IOByteCount getLength() const { return bytes.size(); }
+  IOByteCount readBytes(IOByteCount at, void *out, IOByteCount n) const
+  {
+    CHECK(at + n <= bytes.size());
+    memcpy(out, bytes.data() + at, n);
+    return n;
+  }
+};
+struct IOHIDInterface : IOService {
+  using Report = void (*)(OSObject *, AbsoluteTime, IOMemoryDescriptor *, IOHIDReportType, UInt32, void *);
+  Report report = nullptr;
+  OSObject *client = nullptr;
+  bool refuses = false;
+  bool open(IOService *who, IOOptionBits, Report callback, void *)
+  {
+    if (refuses) return false;
+    client = who;
+    report = callback;
+    return true;
+  }
+  void close(IOService *) { report = nullptr; }
+};
+struct IOHIDEvent {
+  uint32_t page, usage;
+  NXEventExt event;
+  static IOHIDEvent *vendorDefinedEvent(uint64_t, uint32_t page, uint32_t usage, uint32_t, UInt8 *data, uint32_t length, uint32_t = 0)
+  {
+    CHECK(length == sizeof(NXEventExt));
+    auto *e = new IOHIDEvent{page, usage, {}};
+    memcpy(&e->event, data, sizeof e->event);
+    return e;
+  }
+  void release() { delete this; }
+};
+static std::vector<NXEventExt> gEvents;   // what macOS got of the pen
+struct IOHIDEventService : IOService {
+  void dispatchEvent(IOHIDEvent *e)
+  {
+    CHECK(e->page == 0xff00 && e->usage == 0x17);
+    gEvents.push_back(e->event);
+  }
+  virtual IOReturn setSystemProperties(OSDictionary *) { return kIOReturnSuccess; }
+};
+static unsigned gTickles;
+static void countTickle(int32_t, void *) { ++gTickles; }
+static uint64_t clockNs() { return gNow * 1000000; }
+namespace pianohid { struct SystemUserActivity : UserActivity { SystemUserActivity() : UserActivity(countTickle, clockNs) {} }; }
+namespace pianoperf { enum { kTouch }; }
+static struct { void notify(int) {} } gPerfInput;
+static struct { void note() {} } gGpuBoost;
+
+// --------------------------------------------------------------------------------------------------------------- the controller
+struct Panel {
+  uint32_t page = 0;
+  uint8_t status = 0;
+  bool takes = true, answers = true, keeps = true;
+  std::vector<std::pair<uint8_t, unsigned>> commands;   // command and value; the pen's model as 0x7b
+  bool scanning = false;
+  uint8_t model = 0;
+
+  static int xfer(void *self, const uint8_t *tx, uint8_t *rx, uint32_t len) { return static_cast<Panel *>(self)->transfer(tx, rx, len); }
+  int transfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
+  {
+    if (!answers) return -1;
+    if (tx[0] == 0xff) return page = uint32_t(tx[1]) << 15 | uint32_t(tx[2]) << 7, 0;
+    const uint32_t at = page + (tx[0] & 0x7f) - kEventCascadeE;
+    if (!rx) {
+      CHECK(at == kEvHostCmd);
+      if (tx[1] == 0xbf) {
+        CHECK(len == 6);
+        commands.push_back({tx[2], le16(tx + 4)});
+        if (takes && tx[2] == kCmdStylus) scanning = tx[4];
+      } else {
+        CHECK(len == 3 && tx[1] == kPenModelCommand);
+        commands.push_back({tx[1], tx[2]});
+        if (takes) model = tx[2];
+      }
+      status = takes ? 0 : tx[1];
+      return 0;
+    }
+    memset(rx, 0, len);
+    if (at == kEvHostCmd) rx[2] = status;
+    if (at == kEvFwInfo && keeps) memcpy(rx + 2, "\x21\xde\x3c\x28", 4);
+    if (at == kEvResetComplete) rx[2] = kResetStateCalibrated;
+    return 0;
+  }
+};
+
+// ------------------------------------------------------------------------------------------------------------------- the driver
+static constexpr const stylus::PenCalibration &kUnitPenCalibration = pensynthetic::kCalibration;
+static constexpr const char *kPenScanProperty = "PianoPenScan", *kPenInUseProperty = "PianoPenInUse";
+static struct { uint32_t level = 2, trace = 0, rotate = 1, baseline = 1, mode = 2, injectMs = 8; } gArgs;
+
+class PianoPenService : public IOHIDEventService {
+  static constexpr uint32_t kPageAppleVendor = 0xff00, kUsageNXEvent = 0x17;
+  static constexpr uint16_t kTabletId = 0x5055, kGeneralStylus = 0x0802;
+  uint32_t modifiers = 0, clickMs = 500;
+  pianohid::SystemUserActivity activity;
+
+public:
+  IOReturn setSystemProperties(OSDictionary *properties) override;
+  uint32_t doubleClickMs() const { return clickMs; }
+  void post(const stylus::PenEvent &pen);
+};
+
+struct PianoTouch : IOService {
+  enum class BusKind : uint8_t { none, geni, gpio };
+  BusKind fBus = BusKind::geni;
+  IOLock locks[3];
+  IOLock *fInjectLock = &locks[0], *fScreenLock = &locks[1], *fPenLock = &locks[2];
+  InjectScript scripts[2] = {};
+  InjectScript *fInjectNext = &scripts[0], *fInjectPlay = &scripts[1];
+  volatile bool fInjectPending = false;
+  uint32_t fInjectPlayed = 0, fInjectRefused = 0;
+  char fInjectStatus[160] = "none";
+  bool screen = true;
+  bool *fScreen = &screen;
+  NativeRouter fNative;
+  uint32_t fNativeSent = 0;
+  bool fScreenInputBusy = false, fScreenReplacing = false, fFramesStopped = false;
+  Chip fChip;
+  uint8_t tx[kMaxFrame] = {}, rx[kMaxFrame] = {}, fFrame[kMaxFrame] = {};
+  std::unique_ptr<Matrix> matrix = std::make_unique<Matrix>();
+  Matrix *fMatrix = matrix.get();
+  Tracker fTracker;
+  uint32_t fContactLines = 0;
+  FrameRecovery fRecovery;
+  TouchPower fPower;
+  TouchRearm fRearm, fPenHand;
+  uint64_t fLastReadMs = 0, fPrevReadMs = 0, fStartedMs = 0, fLastContactMs = 0;
+  ContactStall fStall;
+  uint32_t fReads = 0, fData = 0, fGood = 0, fBad = 0, fInconsistent = 0, fHand = 0, fWdt = 0, fGaps = 0, fStale = 0, fShown = 9;
+  uint32_t fTypes[8] = {}, fTypeCount[8] = {}, fWdtGapMs = 0, fFramesSinceStart = 0;
+  uint8_t fWdtState = 0;
+  ReadOn fReadOn = ReadOn::none, fPrevReadOn = ReadOn::none, fWdtOn = ReadOn::none, fWdtPrevOn = ReadOn::none;
+  FrameSequence fSequence;
+  StartGrace fStart;
+  Quiet fQuiet;
+  PatRotation fRotation = {0, 0, 0};
+  const char *fRotationSource = "none";
+  struct { bool ok = true; void mask() {} } fPin;
+  stylus::StylusStream fStylus;
+  stylus::PenInput fPen{kUnitPenCalibration};
+  stylus::PenPanel fPenPanel;
+  stylus::PenScan fPenScan;
+  stylus::PenForce fPenForce;
+  PianoPenService service;
+  PianoPenService *fPenService = &service;
+  volatile uint32_t fPenLinks = 0;
+  volatile bool fPenAllowed = true;
+  bool fPenPublished = false;
+
+  Panel panel;
+  MatrixConfig mc;
+  int display = 1;
+  unsigned wakes = 0, downloads = 0, tips = 0;   // tips: the touches down in the last report
+
+  bool inputQuiescing() const { return false; }
+  void wakeWorker() { ++wakes; }
+  int displayState(uint64_t) const { return display; }
+  void burst(uint64_t, bool, bool) {}
+  void park() {}
+  void latchIrq(bool) {}
+  bool geniUp() { return true; }
+  bool firmware() { return ++downloads, panel.scanning = false, panel.keeps = true; }
+  void nativeSwitch() {}
+  void nativeCheck(const char *) { CHECK(nativeBalanced(fNative)); }
+  void deliverNative(const NativeOut &o)
+  {
+    fNativeSent += o.count;
+    for (unsigned i = 0; i < o.count; ++i) {
+      tips = 0;
+      for (unsigned s = 0; s < kScreenSlots; ++s) tips += (o.report[i][1 + s * kScreenSlotBytes] & kSlotTip) != 0;
+    }
+  }
+
+  bool startScanning();
+  IOReturn setProperties(OSObject *properties) override;
+  void contacts(uint64_t now);
+  void touches(uint64_t now);
+  void lost(uint64_t now);
+  void cancelTouches(uint64_t now);
+  void penLink(bool connected);
+  void penReport(const uint8_t *data, size_t bytes);
+  void penStep();
+  void penFrame(const uint8_t *packet, uint64_t now);
+  void penHere(uint64_t now, bool was);
+  void penPass(uint64_t now);
+  void penGone();
+  void penRestart();
+  bool touchAccepting() const;
+  void endInjected(uint64_t now);
+  bool restart(const MatrixConfig &mc, bool forceDownload = false);
+  void powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now);
+  FrameResult frame(uint32_t readUs);
+  void playInject(const MatrixConfig &mc);
+};
+
+static PianoTouch *volatile gPenTouch = nullptr;
+class PianoPenReports : public IOService {
+  IOHIDInterface *fInterface = nullptr;
+  static void report(OSObject *, AbsoluteTime, IOMemoryDescriptor *report, IOHIDReportType type, UInt32, void *);
+
+public:
+  IOService *probe(IOService *provider, SInt32 *score) override;
+  bool start(IOService *provider) override;
+  bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+};
+
+#include PIANO_PEN_DELIVERY
+
+// ---------------------------------------------------------------------------------------------------------------------- the rig
+using pensynthetic::Planes;
+struct Peak { unsigned row, col; };
+
+static penfixture::FrameBytes fingerBurst(std::span<const Peak> peaks)
+{
+  constexpr unsigned kRows = 40, kCols = 60;
+  penfixture::FrameBytes f{};
+  uint8_t *p = f.data() + kTransportBytes;
+  p[0] = 0xa5;
+  p[24] = 2;
+  p[48] = kCols;
+  p[49] = kRows;
+  p[56] = 1;
+  for (unsigned n = 0; n < kRows * kCols; ++n) penfixture::writeLe(p + 64 + 2 * n, 1000, 2);
+  for (const Peak &k : peaks)
+    for (int r = -1; r <= 1; ++r)
+      for (int c = -1; c <= 1; ++c)
+        penfixture::writeLe(p + 64 + 2 * ((k.row + unsigned(r)) * kCols + k.col + unsigned(c)), 1000 + (r || c ? 300 : 700), 2);
+  penfixture::putChecksum(p, 0, penfixture::payloadBytes);
+  return f;
+}
+
+struct Rig {
+  std::unique_ptr<PianoTouch> held = std::make_unique<PianoTouch>();
+  PianoTouch &t = *held;
+  IOHIDInterface interface;
+  PianoPenReports pen;
+  pensynthetic::Random random{0x1234567};
+  uint16_t counter = 0;
+
+  explicit Rig(bool learned = true)
+  {
+    gEvents.clear();
+    gTickles = 0;
+    gPrivileged = true;
+    gPenTouch = &t;
+    t.fChip.bus = {&t.panel, Panel::xfer, [](void *, unsigned ms) { gNow += ms; }, 256, 256};
+    t.fChip.tx = t.tx;
+    t.fChip.rx = t.rx;
+    t.fChip.txBytes = t.fChip.rxBytes = sizeof t.tx;
+    t.fChip.eventBuf = kEventCascadeE;
+    matrixReset(*t.fMatrix, t.mc);
+    trackerReset(t.fTracker, {});
+    nativeReset(t.fNative, false);
+    CHECK(t.startScanning() && !t.panel.scanning);
+    t.panel.commands.clear();
+    if (learned)
+      for (unsigned i = 0; i < kProbeFrames + kRefFrames; ++i) fingers({});
+    CHECK(!learned || t.fMatrix->haveReference);
+  }
+  // One pass of the frame thread (serve): the power, the scan, a frame when there is one, the pen that stopped.
+  FrameResult pass(const penfixture::FrameBytes *burst, unsigned ms = 4)
+  {
+    gNow += ms;
+    t.powerStep(t.fPower.step(false, t.display), t.mc, gNow);
+    t.penStep();
+    FrameResult result = FrameResult::usable;
+    if (burst && t.fPower.reading()) {
+      memcpy(t.fFrame, burst->data(), burst->size());
+      penfixture::writeLe(t.fFrame + kTransportBytes + 2, ++counter, 2);
+      t.fPrevReadMs = t.fLastReadMs;
+      t.fLastReadMs = gNow;
+      result = t.frame(0);
+      t.fRecovery.observed(result);
+      if (interruptsContact(result) && (trackerLive(t.fTracker) || !nativeIdle(t.fNative))) t.lost(gNow);
+    }
+    t.penPass(gNow);
+    return result;
+  }
+  FrameResult fingers(std::vector<Peak> peaks)
+  {
+    const auto f = fingerBurst(peaks);
+    return pass(&f);
+  }
+  // The pen at a portrait place of the panel, its ring (rx, ry) from its tip.
+  FrameResult at(int x, int y, int rx = 0, int ry = 0)
+  {
+    const Planes planes = pensynthetic::pen(x, y, rx, ry, 4000, 2500, 0, random);
+    const auto f = penfixture::stylusFrame(0, &planes);
+    return pass(&f);
+  }
+  FrameResult empty()
+  {
+    const Planes none;
+    const auto f = penfixture::stylusFrame(0, &none);
+    return pass(&f);
+  }
+  void send(std::vector<uint8_t> bytes, IOHIDReportType type = kIOHIDReportTypeInput)
+  {
+    IOMemoryDescriptor d{std::move(bytes)};
+    interface.report(interface.client, 0, &d, type, 0, nullptr);
+  }
+  void force(int f)
+  {
+    std::vector<uint8_t> r(15);
+    r[0] = 5;
+    r[1] = uint8_t(f);
+    r[2] = uint8_t(f >> 8);
+    send(r);
+  }
+  void connect()
+  {
+    SInt32 score = 0;
+    CHECK(pen.probe(&interface, &score) == &pen && pen.start(&interface));
+    pass(nullptr);
+    CHECK(t.fPenScan.applied && t.panel.scanning && t.panel.model == 1);
+  }
+  void disconnect() { bool defer = false; CHECK(pen.didTerminate(&interface, 0, &defer)); }
+  // The kinds since the last call: E near, L left, m moved, d g u the tip, D G U with the lower side button.
+  std::string kinds(std::vector<NXEventExt> *out = nullptr)
+  {
+    std::string s;
+    for (const NXEventExt &e : gEvents) switch (e.payload.type) {
+      case NX_TABLETPROXIMITY: s += e.payload.data.proximity.enterProximity ? 'E' : 'L'; break;
+      case NX_MOUSEMOVED: s += 'm'; break;
+      case NX_LMOUSEDOWN: s += 'd'; break;
+      case NX_LMOUSEDRAGGED: s += 'g'; break;
+      case NX_LMOUSEUP: s += 'u'; break;
+      case NX_RMOUSEDOWN: s += 'D'; break;
+      case NX_RMOUSEDRAGGED: s += 'G'; break;
+      case NX_RMOUSEUP: s += 'U'; break;
+      default: s += '?';
+      }
+    if (out) *out = gEvents;
+    gEvents.clear();
+    return s;
+  }
+  bool inUse() { return t.properties[kPenInUseProperty] != 0; }
+  void stroke()   // the pen down at the panel's middle, three frames of it
+  {
+    for (int i = 0; i < 3; ++i) {
+      force(3000);
+      at(1068, 1600);
+    }
+    CHECK(kinds() == "Edgg");
+  }
+};
+
+static float asFloat(int32_t bits) { float f; memcpy(&f, &bits, sizeof f); return f; }
+static const NXTabletPointData &pointOf(const NXEventExt &e)
+{
+  return e.payload.type == NX_MOUSEMOVED || e.payload.type == NX_LMOUSEDRAGGED || e.payload.type == NX_RMOUSEDRAGGED
+             ? e.payload.data.mouseMove.tablet.point : e.payload.data.mouse.tablet.point;
+}
+
+// ------------------------------------------------------------------------------------------------------------------- the traces
+static void testConnection()
+{
+  Rig r;
+  // No pen connected: no scan, and a type-29 frame that came anyway is no pen.
+  r.at(1000, 1500);
+  CHECK(r.t.panel.commands.empty() && r.kinds().empty());
+  SInt32 score = 0;
+  gPenTouch = nullptr;
+  CHECK(!r.pen.probe(&r.interface, &score));   // no service for the pen: macOS keeps the device
+  gPenTouch = &r.t;
+  r.interface.refuses = true;
+  CHECK(!r.pen.start(&r.interface) && !r.t.fPenLinks);
+  r.interface.refuses = false;
+  r.connect();
+  const std::vector<std::pair<uint8_t, unsigned>> on = {{0x04, 1}, {0x7b, 1}}, off = {{0x04, 0}};
+  CHECK(r.t.panel.commands == on && r.inUse() && r.t.messages == std::vector<std::string>{"PianoPenInUse"});
+  for (int i = 0; i < 5; ++i) r.pass(nullptr);
+  CHECK(r.t.panel.commands == on && r.t.messages.size() == 1);   // once, not each pass
+  // Exit while drawing: the scan ends, and the press and the pen with it.
+  r.stroke();
+  r.t.panel.commands.clear();
+  r.disconnect();
+  r.pass(nullptr);
+  CHECK(r.t.panel.commands == off && r.kinds() == "uL" && !r.inUse() && r.t.messages.size() == 2);
+  r.at(1068, 1600);
+  CHECK(r.kinds().empty());
+}
+
+// The agent's word (the pen lies on its charger, or is turned off): from root or the console user only.
+static void testAllowed()
+{
+  Rig r;
+  r.connect();
+  OSBoolean no{false}, yes{true};
+  OSDictionary d;
+  d.all["PianoPenScan"] = &no;
+  gPrivileged = false;
+  CHECK(r.t.setProperties(&d) == kIOReturnNotPrivileged);
+  r.pass(nullptr);
+  CHECK(r.t.panel.scanning);
+  gPrivileged = true;
+  r.stroke();
+  CHECK(r.t.setProperties(&d) == kIOReturnSuccess);
+  r.pass(nullptr);
+  CHECK(!r.t.panel.scanning && r.kinds() == "uL" && !r.inUse());
+  d.all["PianoPenScan"] = &yes;
+  CHECK(r.t.setProperties(&d) == kIOReturnSuccess);
+  r.pass(nullptr);
+  CHECK(r.t.panel.scanning && r.inUse());
+  // The rotation still arrives by the same call.
+  OSNumber quarter{90};
+  OSDictionary turn;
+  turn.all[PAT_PROPERTY] = &quarter;
+  CHECK(r.t.setProperties(&turn) == kIOReturnSuccess && r.t.fRotation.requested == 90);
+}
+
+// Hover: the pen's place in the landscape panel, 0..1 of it, and its tilt, both to the event WindowServer reads.
+static void testHover()
+{
+  Rig r;
+  r.connect();
+  std::vector<NXEventExt> e;
+  for (int i = 0; i < 20; ++i) CHECK(r.at(534, 2400, 0, 60) == FrameResult::usable);
+  CHECK(r.kinds(&e) == "E" + std::string(20, 'm') && gTickles == 0);   // a pen over the glass is no user's doing
+  const auto &near = e[0].payload.data.proximity;
+  CHECK(near.vendorID == 0x22 && near.pointerType == NX_TABLET_POINTER_PEN && near.vendorPointerType == 0x0802 &&
+        near.capabilityMask == 0x5c7);   // device ID, x, y, buttons, tilt x and y, pressure (IOLLEvent.h's bits)
+  const NXEventExt &last = e.back();
+  CHECK(last.payload.data.mouseMove.subType == NX_SUBTYPE_TABLET_POINT && pointOf(last).pressure == 0 && pointOf(last).buttons == 0);
+  CHECK(last.extension.flags == (NX_EVENT_EXTENSION_LOCATION_TYPE_FLOAT | NX_EVENT_EXTENSION_LOCATION_DEVICE_SCALED));
+  CHECK(std::abs(asFloat(last.payload.location.x) - 0.75f) < 0.005f && std::abs(asFloat(last.payload.location.y) - 0.25f) < 0.007f);
+  // The ring lies toward +x of the landscape panel, and only there.
+  CHECK(pointOf(last).tilt.x > 5000 && std::abs(pointOf(last).tilt.y) < 2800);
+  // The fingers' orientation is the pen's: with y reversed the same electrodes are the other side.
+  Rig other;
+  other.connect();
+  other.t.fPenPanel = {false, true};
+  for (int i = 0; i < 20; ++i) other.at(534, 2400, 60, 0);
+  other.kinds(&e);
+  CHECK(std::abs(asFloat(e.back().payload.location.y) - 0.75f) < 0.007f && std::abs(pointOf(e.back()).tilt.x) < 2800);
+  const int toward = pointOf(e.back()).tilt.y;
+  Rig same;
+  same.connect();
+  for (int i = 0; i < 20; ++i) same.at(534, 2400, 60, 0);
+  same.kinds(&e);
+  CHECK(std::abs(asFloat(e.back().payload.location.y) - 0.25f) < 0.007f && toward > 5000 && pointOf(e.back()).tilt.y == -toward);
+}
+
+// A stroke: Bluetooth's force makes the press, and its end the lift.
+static void testStroke()
+{
+  Rig r;
+  r.connect();
+  std::vector<NXEventExt> e;
+  r.at(1068, 1600);
+  for (int f : {1, 4096, 8191}) {
+    r.force(f);
+    r.at(1068, 1600);
+  }
+  r.force(0);
+  r.at(1068, 1600);
+  CHECK(r.kinds(&e) == "Emdggu" && gTickles == 1);   // one per 100 ms
+  CHECK(pointOf(e[2]).pressure == 8 && e[2].payload.data.mouse.pressure == 1 && pointOf(e[2]).buttons == NX_TABLET_BUTTON_PENTIPMASK);
+  CHECK(pointOf(e[3]).pressure == 32771 && pointOf(e[4]).pressure == 65535 && pointOf(e[5]).pressure == 0);
+  CHECK(e[2].payload.data.mouse.eventNum == e[5].payload.data.mouse.eventNum && e[2].payload.data.mouse.click == 1);
+  // The lower side button makes the press a right one, the upper is only told; both are over with their report.
+  r.send({2, 0x4e});
+  r.force(500);
+  r.at(1068, 1600);
+  r.force(0);
+  r.send({2, 0x4b});
+  r.at(1068, 1600);
+  r.send({2, 0});
+  r.at(1068, 1600);
+  CHECK(r.kinds(&e) == "DUm" && pointOf(e[0]).buttons == (NX_TABLET_BUTTON_PENTIPMASK | NX_TABLET_BUTTON_PENLOWERSIDEMASK));
+  CHECK(pointOf(e[1]).buttons == NX_TABLET_BUTTON_PENUPPERSIDEMASK && pointOf(e[2]).buttons == 0);
+  // The modifier keys and the double-click speed macOS sends to the service.
+  OSNumber shift{NX_SHIFTMASK}, slow{900000000};
+  OSDictionary d;
+  d.all[kIOHIDKeyboardGlobalModifiersKey] = &shift;
+  d.all[kIOHIDClickTimeKey] = &slow;
+  r.t.service.setSystemProperties(&d);
+  r.at(1068, 1600);
+  r.kinds(&e);
+  CHECK(e.back().payload.flags == NX_SHIFTMASK && r.t.service.doubleClickMs() == 900);
+}
+
+// A report that is only its ID, one of another length, an output's; a frame whose pen part is damaged; a frame without the pen's
+// signal.
+static void testIdOnly()
+{
+  Rig r;
+  r.connect();
+  r.stroke();
+  for (auto bad : std::vector<std::vector<uint8_t>>{{}, {5}, {2}, {5, 0, 0}, std::vector<uint8_t>(16, 5), {2, 0x4e, 0}}) r.send(bad);
+  r.send({2, 0x4e}, kIOHIDReportTypeOutput);
+  std::vector<uint8_t> over(15);
+  over[0] = 5;
+  over[1] = 0xff;
+  over[2] = 0xff;
+  r.send(over);
+  r.at(1068, 1600);
+  std::vector<NXEventExt> e;
+  CHECK(r.kinds(&e) == "g" && pointOf(e[0]).pressure == 3000 * 65535 / 8191 && !(pointOf(e[0]).buttons & NX_TABLET_BUTTON_PENLOWERSIDEMASK));
+  const Planes planes = pensynthetic::pen(500, 500, 0, 0, 4000, 2500, 0, r.random);
+  auto f = penfixture::stylusFrame(0, &planes);
+  uint8_t *p = f.data() + kTransportBytes;
+  p[stylus::kStylusPlanesOffset] ^= 1;
+  penfixture::putChecksum(p, 0, penfixture::payloadBytes);
+  CHECK(r.pass(&f) == FrameResult::usable && r.kinds().empty() && r.t.fStylus.bad == 1 && r.t.fPen.near());
+  r.at(1068, 1600);
+  CHECK(r.kinds() == "g");   // the stroke goes on over it
+  r.empty();
+  CHECK(r.kinds() == "uL" && r.t.fPen.releases == 1);
+  r.empty();
+  CHECK(r.kinds().empty());
+}
+
+static void testLostContact()
+{
+  Rig r;
+  r.connect();
+  r.stroke();
+  // The controller stops: 100 ms later the press ends where the pen was, and it is gone.
+  const uint64_t last = gNow;
+  while (gNow + 4 < last + stylus::kPenGoneMs) r.pass(nullptr);
+  CHECK(r.kinds().empty());
+  r.pass(nullptr);
+  std::vector<NXEventExt> e;
+  CHECK(r.kinds(&e) == "uL" && pointOf(e[0]).pressure == 0 && std::abs(asFloat(e[0].payload.location.x) - 0.5f) < 0.005f);
+  CHECK(r.t.fPen.range.lost == 1 && r.t.panel.scanning);
+  // Bluetooth stops: the tip lifts, the pen stays near.
+  r.stroke();
+  for (int i = 0; i < 25; ++i) r.at(1068, 1600);
+  CHECK(r.kinds() == std::string(24, 'g') + "u" || r.kinds() == "");
+  r.at(1068, 1600);
+  CHECK(r.kinds() == "m" && r.t.fPen.near());
+}
+
+// The lid and the wake: the display off ends the press, nothing passes while it is off, and the scan is on again after it, whether the
+// controller kept its state or was loaded again.
+static void testLidAndWake()
+{
+  for (bool kept : {true, false}) {
+    Rig r;
+    r.connect();
+    r.stroke();
+    r.t.display = 0;
+    r.force(3000);
+    r.at(1068, 1600);
+    CHECK(r.kinds() == "uL" && r.t.fPower.muted());
+    r.at(1068, 1600);
+    CHECK(r.kinds().empty() && !r.t.fPen.near());
+    r.t.panel.commands.clear();
+    r.t.panel.scanning = false;   // the panel's sleep took it
+    r.t.panel.keeps = kept;
+    r.t.display = 1;
+    r.pass(nullptr);
+    CHECK(r.t.downloads == (kept ? 0u : 1u) && r.t.panel.scanning && r.t.panel.commands.back() == std::make_pair(uint8_t{0x7b}, 1u));
+    CHECK(r.inUse() && r.t.messages.size() == 1);   // it never stopped being used
+    r.force(3000);
+    r.at(1068, 1600);
+    CHECK(r.kinds() == "Ed");
+  }
+  // Away while the display was off: no scan after the wake.
+  Rig r;
+  r.connect();
+  r.t.display = 0;
+  r.pass(nullptr);
+  r.disconnect();
+  r.pass(nullptr);
+  r.t.display = 1;
+  r.pass(nullptr);
+  CHECK(!r.t.panel.scanning && !r.inUse());
+}
+
+// The controller's restart (recovery) with the pen down.
+static void testRecovery()
+{
+  Rig r;
+  r.connect();
+  r.stroke();
+  r.t.lost(gNow);
+  r.t.penGone();
+  CHECK(r.t.restart(r.t.mc, true) && r.t.downloads == 1 && !r.t.panel.scanning);
+  CHECK(r.kinds() == "uL");
+  r.pass(nullptr);
+  CHECK(r.t.panel.scanning);
+  r.stroke();
+}
+
+// A command the controller does not take is not sent each pass; the next connection sends it again.
+static void testNotTaken()
+{
+  Rig r;
+  r.t.panel.takes = false;
+  SInt32 score = 0;
+  CHECK(r.pen.probe(&r.interface, &score) && r.pen.start(&r.interface));
+  r.pass(nullptr);
+  const size_t tried = r.t.panel.commands.size();
+  CHECK(tried == 5 && !r.inUse());   // hostCommand's five
+  for (int i = 0; i < 50; ++i) r.pass(nullptr);
+  CHECK(r.t.panel.commands.size() == tried);
+  r.t.panel.takes = true;
+  r.disconnect();
+  r.pass(nullptr);
+  r.connect();
+  r.stroke();
+}
+
+// WindowServer turns the position; the tilt turns here, clockwise, by the rotation the pen came near under.
+static void testRotate()
+{
+  int32_t x0 = 0, tilt[4][2] = {};
+  for (unsigned q = 0; q < 4; ++q) {
+    Rig r;
+    r.connect();
+    r.t.fRotation.requested = 90 * q;
+    std::vector<NXEventExt> e;
+    for (int i = 0; i < 20; ++i) r.at(534, 2400, 30, 60);
+    r.kinds(&e);
+    if (!q) x0 = e.back().payload.location.x;
+    CHECK(e.back().payload.location.x == x0);
+    tilt[q][0] = pointOf(e.back()).tilt.x;
+    tilt[q][1] = -pointOf(e.back()).tilt.y;
+    r.t.fRotation.requested = 90 * ((q + 1) % 4);   // while it is near: the pen keeps its axes
+    r.at(534, 2400, 30, 60);
+    r.kinds(&e);
+    CHECK(std::abs(pointOf(e.back()).tilt.x - tilt[q][0]) < 1200 && std::abs(-pointOf(e.back()).tilt.y - tilt[q][1]) < 1200);
+  }
+  CHECK(tilt[0][0] > 5000 && tilt[0][1] > 2000 && tilt[0][0] > tilt[0][1] + 1000);
+  CHECK(tilt[1][0] == -tilt[0][1] && tilt[1][1] == tilt[0][0]);
+  CHECK(tilt[2][0] == -tilt[0][0] && tilt[2][1] == -tilt[0][1]);
+  CHECK(tilt[3][0] == tilt[0][1] && tilt[3][1] == -tilt[0][0]);
+}
+
+// The hand that writes: touches end as cancelled when the pen comes, none begins beside it, and one that rested through it stays out
+// until the glass is clear.
+static void testPalm()
+{
+  Rig r;
+  r.connect();
+  const std::vector<Peak> two = {{10, 10}, {10, 40}};
+  for (int i = 0; i < 6; ++i) r.fingers(two);
+  CHECK(nativeOpen(r.t.fNative) == 2 && r.t.tips == 2);
+  r.at(1068, 1600);
+  CHECK(r.kinds() == "Em" && nativeIdle(r.t.fNative) && r.t.fNative.cancels == 2 && !r.t.fNative.ups && !r.t.tips);
+  for (int i = 0; i < 12; ++i) {
+    r.fingers(two);
+    r.at(1068, 1600);
+  }
+  CHECK(r.t.fNative.downs == 2 && !trackerLive(r.t.fTracker));
+  r.empty();
+  for (int i = 0; i < 12; ++i) r.fingers(two);   // the hand still lies there
+  CHECK(!r.t.fPen.near() && r.t.fNative.downs == 2);
+  r.fingers({});
+  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});
+  CHECK(r.t.fNative.downs == 3 && r.t.tips == 1);
+  // A finger down while the pen is only connected is a finger: connection alone excludes nothing.
+  CHECK(r.t.panel.scanning);
+  // The controller sends no finger frame while it sends the pen's: the hand that lay there is still no touch after it.
+  for (int i = 0; i < 8; ++i) r.fingers({});
+  for (int i = 0; i < 6; ++i) r.fingers(two);
+  const uint32_t downs = r.t.fNative.downs;
+  for (int i = 0; i < 5; ++i) r.at(1068, 1600);
+  r.empty();
+  for (int i = 0; i < 12; ++i) r.fingers(two);
+  CHECK(r.t.fNative.downs == downs && nativeIdle(r.t.fNative));
+  // Pen and hand leave together and the controller goes quiet, no clear frame: the next finger counts.
+  for (int i = 0; i < 8; ++i) r.fingers({});
+  r.at(1068, 1600);
+  r.fingers(two);
+  r.empty();
+  CHECK(r.t.fPenHand.waiting);
+  r.t.fQuiet.quiet = true;
+  r.pass(nullptr);
+  CHECK(!r.t.fPenHand.waiting);
+  r.t.fQuiet.quiet = false;
+  for (int i = 0; i < 6; ++i) r.fingers({{20, 30}});
+  CHECK(r.t.fNative.downs == downs + 1 && nativeBalanced(r.t.fNative));
+}
+
+// The test script's pen goes the same way (TouchInject.h).
+static void testInject()
+{
+  Rig r;
+  auto play = [&](const char *text) {
+    CHECK(injectParse(text, unsigned(strlen(text)), *r.t.fInjectNext) == 0);
+    r.t.fInjectPending = true;
+    r.t.playInject(r.t.mc);
+  };
+  play("16:p800,534 16:p800,534,4000 16:p1600,534,4000 160:");
+  std::vector<NXEventExt> e;
+  const std::string k = r.kinds(&e);
+  CHECK(k.front() == 'E' && k.back() == 'L' && k[k.size() - 2] == 'u' && k.find('d') != std::string::npos && k.find('?') == std::string::npos);
+  CHECK(std::count(k.begin(), k.end(), 'd') == 1 && std::abs(asFloat(e.back().payload.location.x)) < 1e-6f);
+  CHECK(std::abs(asFloat(e[e.size() - 2].payload.location.x) - 0.375f) < 0.001f);   // 1200, half way: the segment after it has no pen
+  // A hand on the glass with the pen: no touch.
+  const uint32_t downs = r.t.fNative.downs;
+  play("80:p800,534;1500,1500 40:1500,1500");
+  CHECK(r.t.fNative.downs == downs);
+}
+
+int main()
+{
+  testConnection();
+  testAllowed();
+  testHover();
+  testStroke();
+  testIdOnly();
+  testLostContact();
+  testLidAndWake();
+  testRecovery();
+  testNotTaken();
+  testRotate();
+  testPalm();
+  testInject();
+  printf("pen_delivery_host: %u checks, %u failures\n", checks, failures);
+  return failures != 0;
+}

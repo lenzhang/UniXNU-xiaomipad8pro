@@ -6,8 +6,28 @@ a43f79c27444faff59576b1309e125f037448abc, device/piano-thp:
     ianchb/xiaomi-sheng-thp, commit 34046210932d654a4c0df0121ecc31c008f8148c"): the solver, ported to PenSolver.h. Its header says
     what changed; PenFloat.h stands in for the float type. Not taken: preprocessStylusInterference, which the reference's own live
     path never calls. tests/PenSolverReference.inc is what those sources give for the made-up frames of tests/PenSynthetic.h.
-  src/nvt_stylus_frame.cpp: the type-29 layout and its two checksums, protocol facts (StylusHidModel.h).
+  src/nvt_stylus_frame.cpp: the type-29 layout and its two checksums, protocol facts (StylusFrame.h).
+  src/pen.cpp, pen_connection.cpp, nvt_stylus_core.cpp (Apache-2.0): protocol facts for PenFrame.h: the M80p's Bluetooth identity and
+    reports 5 and 2, the queue of ten forces, one a frame, none older than 100 ms; the scan while the pen is connected and not docked.
+    Its second exchange of the tilt axes (pen.cpp) is not followed: the solver's origin, xiaomi-sheng-thp 34046210932d, posts them as
+    the solver gives them.
   No panel number is in this repository: the calibration is this unit's own file, read by the build.
+
+The pen as a graphics tablet, from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, BSD-2-Clause-Patent
+("Copyright (c) 2026 yzddMr6 and contributors"; the two headers Copyright (c) 2026 Leo Zhang):
+  drivers/board/erhai/touch/PenEvents.h (d1281e476bf7f7822bf24cc655520141b8c87b19): PenEvents.h. The panel's size and pixel pitch, the
+    second side button and no eraser are piano's; PenInput, over the solver, holds what the donor's class held.
+  drivers/board/erhai/touch/PenFrame.h (d1281e476bf7f7822bf24cc655520141b8c87b19, 3308201e33f849fd0f952d32792931f5bc9c2592,
+    7cd482ef032460735e7fc1d25d95571fbd0348ad): PenFrame.h. decodePen has no counterpart (PenSolver.h stands there), PenScan has one pen
+    type, PenForce is new.
+  drivers/board/erhai/touch/Nt36536.cpp, ErhaiPenService and the pen's steps (d1281e476bf7f7822bf24cc655520141b8c87b19,
+    26b350e77ded4583e616ab75061a25171e1a9fa9, b72876d1bfd75c59c6f1eef31f7c83d7c3530713): PianoTouch.cpp PianoPenService, penStep,
+    penFrame, penHere, penGone. nativeHold is TouchRearm here: piano's controller may send no finger frames beside the pen's.
+  drivers/board/erhai/touch/TouchInject.h (3bf6357a575cf9656ad0d4abe6d3044fdd18f042): the script's pen in TouchInject.h.
+  drivers/common/hid/IOKit/hid/IOHIDEvent.h (422db854c037da00d09441661b6168cc59662d66, d1281e476bf7f7822bf24cc655520141b8c87b19):
+    IOKit/hid/IOHIDEvent.h, only vendorDefinedEvent.
+  drivers/board/erhai/touch/tests/pen-events.cpp (d1281e476bf7f7822bf24cc655520141b8c87b19): in tests/stylus_hid_host.cpp.
+  New here: PianoPenReports (the Bluetooth side), tests/pen_delivery_host.cpp.
 
 NativeGeniSpi (UniXNU, github.com/Droid-VM/UniXNU, drivers/NativeGeniSpi, b5399b5646c4d7415deec6d887fd51715a97a024; the UniXNU
 catalog's QcomGeniSpi lineage), BSD-2-Clause-Patent:

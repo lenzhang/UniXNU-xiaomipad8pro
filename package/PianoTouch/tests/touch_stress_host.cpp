@@ -230,7 +230,6 @@ struct NativeRig {
       recovery.observed(result);
       if (interruptsContact(result)) {
         if (trackerLive(tracker) || !nativeIdle(native)) lose();
-        else penStream.lost();
       }
       return rr;
     };
@@ -272,7 +271,6 @@ struct NativeRig {
 
   void lose()
   {
-    penStream.lost();
     rearm.quiesce();
     trackerCancel(tracker);
     nativeCancel(native, out);
@@ -292,7 +290,6 @@ struct NativeRig {
     if (step == PowerStep::suspend || step == PowerStep::mute) lose();
     if (step == PowerStep::resume || step == PowerStep::unmute) {
       sequence = {};
-      penStream.lost();
       recovery = {};
     }
     return step;
@@ -559,37 +556,27 @@ void testSleep()
   }
 }
 
+// The pen's frames come between the fingers': none of them touches the fingers' reference, order or contacts.
 void testPenStream()
 {
   NativeRig r;
-  const auto &stream = r.penStream;
-  auto p = penfixture::stylusFrame(65535, 4);
-  CHECK(r.poll(p) == ReadResult::otherType && !r.out.count && !r.matrix->probeCount);
-  CHECK(stream.packets == 1 && stream.valid == 1 && stream.quarters == 8);
-  CHECK(r.poll(p) == ReadResult::duplicate && stream.packets == 1);
-  put16(p.data() + kTransportBytes + 2, 0);  // new transport, repeated pen matrix
-  CHECK(r.poll(p) == ReadResult::otherType && stream.repeated == 1);
-  CHECK(r.powerPass(true, 1) == PowerStep::suspend && !stream.quarters && !stream.planes.haveLast);
-  CHECK(r.powerPass(false, 1) == PowerStep::resume);
   r.learn();
-  CHECK(r.poll(scene(0)) == ReadResult::decoded && !r.rearm.waiting);   // clear glass after wake
+  const auto &stream = r.penStream;
   const auto one = fingers();
   CHECK(r.poll(scene(1, std::span(one).first(1))) == ReadResult::decoded && nativeOpen(r.native) == 1);
   const auto ids = slotIds(r.native);
-  p = penfixture::stylusFrame(2, 1);
+  auto p = penfixture::stylusFrame(2);
+  CHECK(r.poll(p) == ReadResult::otherType && stream.valid == 1 && !r.out.count);
+  CHECK(r.poll(p) == ReadResult::duplicate && stream.packets == 1);
+  p = penfixture::stylusFrame(3);
   p[kTransportBytes + 100] ^= 1;
   seal(p);  // only the outer sum matches
-  CHECK(r.poll(p) == ReadResult::otherType && stream.badTrailer == 1 && !stream.quarters);
-  CHECK(!r.out.count && slotIds(r.native) == ids && !r.native.cancels);
-  CHECK(r.poll(penfixture::stylusFrame(3, 2)) == ReadResult::otherType);
-  CHECK(stream.quarters == 2 && stream.packets == 4 && stream.valid == 3 && stream.planes.last == 3);
-  CHECK(r.matrix->lastFrameNo == 1 && slotIds(r.native) == ids);
-  CHECK(r.powerPass(false, 0) == PowerStep::mute && !stream.quarters && r.native.cancels == 1);
-  CHECK(r.powerPass(false, 1) == PowerStep::unmute && !r.panel.penScanning);
-  CHECK(r.poll(penfixture::stylusFrame(4)) == ReadResult::otherType && stream.quarters == 1);
+  CHECK(r.poll(p) == ReadResult::otherType && stream.bad == 1 && !stream.info.valid());
+  CHECK(!r.out.count && slotIds(r.native) == ids && !r.native.cancels && r.matrix->lastFrameNo == 1);
+  CHECK(r.poll(scene(4, std::span(one).first(1))) == ReadResult::decoded && slotIds(r.native) == ids);
   std::fill_n(p.data() + 1, 6, 0xfd);
-  CHECK(r.poll(p) == ReadResult::watchdog && !stream.quarters && !stream.planes.haveLast);
-  CHECK(r.native.cancels == 1 && nativeBalanced(r.native) && !r.out.count);
+  CHECK(r.poll(p) == ReadResult::watchdog && stream.packets == 2);
+  CHECK(r.native.cancels == 1 && nativeBalanced(r.native));
 }
 
 // Cold login has no pen session. Exercise only the native finger input
@@ -612,77 +599,6 @@ void testFingerOnlyLogin()
   for (uint16_t n = 7; n <= 12; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
   CHECK(nativeIdle(r.native) && nativeBalanced(r.native) && r.native.downs == 2 && r.native.ups == 1);
   CHECK(!r.panel.penScanning && r.panel.commandCount == 3);
-}
-
-void testPenInterleave()
-{
-  using namespace pianotouch::stylus;
-  enum class End { disconnect, detach, sleep, userChange, silence, watchdog };
-  for (auto reason : {End::disconnect, End::detach, End::sleep, End::userChange, End::silence, End::watchdog}) {
-    NativeRig r;
-    r.learn();
-    const auto two = fingers();
-    CHECK(r.poll(scene(1, std::span(two).first(2))) == ReadResult::decoded);
-    const auto ids = slotIds(r.native);
-    const auto last = r.stall.lastDecodedMs;
-    const PenBinding owner{7, {3, kPressureReportId, kInputReport}, {4, kButtonsReportId, kInputReport}};
-    PenFusion pen(owner, 100);
-    const uint8_t pressure[kAttHeaderBytes + kPressureReportBytes] = {kAttNotification, 3, 0, kPressureReportId, 1, 2};
-    CHECK(!pen.pressure(r.now, {7, r.now}, pressure, sizeof pressure).count);
-    const auto burst = penfixture::stylusFrame(2);
-    CHECK(r.poll(burst) == ReadResult::otherType && !r.out.count);
-    CHECK(r.matrix->lastFrameNo == 1);   // the last finger frame, never +28 of a type-29 packet
-    const PenSolution position{2, {987, 765}, -40, 31, Tool::nib, true, true};
-    auto readPen = [&] {
-      return pen.panelFrame(r.now, {7, r.now}, r.frame.data(), r.frame.size(), &position);
-    };
-    const auto start = readPen();
-    CHECK(start.count == 2 && start.changes[0].phase == Phase::arrive && start.changes[1].phase == Phase::down);
-    CHECK(r.poll(burst) == ReadResult::duplicate && !readPen().count);
-    CHECK(r.stall.lastDecodedMs == last && slotIds(r.native) == ids && nativeOpen(r.native) == 2);
-    CHECK(r.poll(scene(3, std::span(two).first(2))) == ReadResult::decoded && slotIds(r.native) == ids);
-
-    PenUpdate end;
-    if (reason == End::watchdog) {
-      auto reset = burst;
-      std::fill_n(reset.data() + 1, 6, 0xfe);
-      CHECK(r.poll(reset) == ReadResult::watchdog);
-      end = readPen();
-    } else if (reason == End::silence) {
-      // Finger traffic does not keep the last solved point alive.
-      for (uint16_t n = 4; n <= 15; ++n) CHECK(r.poll(scene(n, std::span(two).first(2))) == ReadResult::decoded);
-      end = pen.poll(r.now);
-    } else {
-      if (reason == End::sleep) CHECK(r.powerPass(true, 1) == PowerStep::suspend);
-      // All ownership losses close the same session. There is no live
-      // callback or sleep observer for the pen on this board yet.
-      end = pen.disconnect();
-    }
-    CHECK(end.count == 2 && end.changes[0].phase == Phase::up && end.changes[1].phase == Phase::depart);
-    PenSample up{}, leave{};
-    CHECK(decodePenReport(end.changes[0].report, kPenReportBytes, up) && up.axes.flags == kInRange && !up.axes.pressure);
-    CHECK(decodePenReport(end.changes[1].report, kPenReportBytes, leave) && !leave.axes.flags && !leave.axes.buttons);
-    CHECK(!pen.disconnect().count && !readPen().count);
-    // A replacement owner may receive callbacks from the last session
-    // with the same handles and even the same frame numbers.
-    if (reason == End::userChange || reason == End::detach) {
-      PenFusion next({8, owner.force, owner.usage}, 100);
-      CHECK(!next.pressure(r.now, {7, r.now}, pressure, sizeof pressure).count);
-      CHECK(!next.panelFrame(r.now, {7, r.now}, burst.data(), burst.size(), &position).count);
-      const auto again = next.panelFrame(r.now, {8, r.now}, burst.data(), burst.size(), &position);
-      CHECK(again.count == 2 && again.changes[1].phase == Phase::hover);
-      CHECK(next.disconnect().count == 1);
-    }
-    if (reason == End::sleep) CHECK(r.powerPass(false, 1) == PowerStep::resume);
-    if (reason == End::sleep || reason == End::watchdog) CHECK(r.native.cancels == 2);
-    else CHECK(slotIds(r.native) == ids && r.native.cancels == 0);
-    for (uint16_t n = 16; n <= 21; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
-    CHECK(nativeIdle(r.native) && nativeBalanced(r.native) && !r.rearm.waiting);
-    CHECK(r.poll(scene(22, std::span(two).first(1))) == ReadResult::decoded && nativeOpen(r.native) == 1);
-    CHECK(r.native.downs == 3 && nativeBalanced(r.native) && !r.panel.penScanning);
-    for (uint16_t n = 23; n <= 28; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
-    CHECK(nativeIdle(r.native) && nativeBalanced(r.native));
-  }
 }
 
 void testDuplicateFramesDuringGesture()
@@ -856,7 +772,6 @@ int main()
 {
   testPenStream();
   testFingerOnlyLogin();
-  testPenInterleave();
   testContactChurn();
   testContendedSlotReuse();
   testBounds();

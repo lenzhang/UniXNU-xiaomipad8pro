@@ -92,7 +92,6 @@ bool PianoTouch::restore(const MatrixConfig &mc)
   if (!fMatrix->haveReference || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum)
     matrixReset(*fMatrix, mc);
   fSequence = {};
-  fStylus.lost();
   fStall = {};
   fLastReadMs = fLastInteraction = nowMs();
   return true;
@@ -105,6 +104,7 @@ void PianoTouch::quiesce()
   fDoze.cancel();
   const uint64_t now = nowMs();
   lost(now);
+  penGone();
   burst(now, false, true);
 }
 
@@ -121,7 +121,7 @@ uint32_t PianoTouch::readAnnounced()
   ++fEdges;
   ++fEdgesSinceStats;
   fQuiet.edge(now);
-  const bool idle = fBus == BusKind::geni && !liveContact() && !fMachine.recovery.watchdog;
+  const bool idle = fBus == BusKind::geni && !liveContact() && !fPen.near() && !fMachine.recovery.watchdog;
   if (idle) fStorm.expire(now);
   else fStorm.reset();
   if (idle && fStorm.probeNext() && peekFrame(fChip, fSequence) == FramePeek::duplicate) {
@@ -150,11 +150,8 @@ uint32_t PianoTouch::readAnnounced()
       return 0;
     }
     if (idle) fStorm.observed(result, now);
-    if (result == FrameResult::usable && (liveContact() || since >= StaleIrq::kDozeIdleMs)) fLastInteraction = now;
-    if (interruptsContact(result)) {
-      if (liveContact()) lost(nowMs());
-      else fStylus.lost();
-    }
+    if (result == FrameResult::usable && (liveContact() || fPen.near() || since >= StaleIrq::kDozeIdleMs)) fLastInteraction = now;
+    if (interruptsContact(result) && liveContact()) lost(nowMs());   // the pen rides over a bad frame (PenRange)
   }
   const uint32_t pause = fStorm.backoffMs();
   if (pause) {
@@ -184,6 +181,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
     nativeSwitch();
     IOLockUnlock(fScreenLock);
   }
+  if (fMachine.phase == WakePhase::Active && !inputQuiescing()) penStep();
 
   struct Ops {
     PianoTouch &t;
@@ -228,6 +226,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   }
   if (fDoze.pending()) wakeBy(wait, pass, fDoze.pollMs);
   fQuiet.step(pass);
+  penPass(pass);
   if (fQuiet.quiet && !fMatrix->haveReference) matrixSettle(*fMatrix);
   const StallAction stall = fStall.action(liveContact(), pass);
   if (stall == StallAction::lift) {
@@ -238,7 +237,7 @@ uint32_t PianoTouch::serviceStep(const MatrixConfig &mc, bool &armed)
   if (stall != StallAction::none && liveContact()) lost(pass);
   if (liveContact()) wakeBy(wait, pass, fStall.lastDecodedMs + kStallMs);
   if (!fQuiet.quiet) wakeBy(wait, pass, fQuiet.lastEdgeMs + kQuietMs);
-  burst(pass, !fStorm.backoffMs() && (!fQuiet.quiet || liveContact()));
+  burst(pass, !fStorm.backoffMs() && (!fQuiet.quiet || liveContact() || fPen.near()));
   if (fBurst.held) wakeBy(wait, pass, fBurst.lastBusyMs + kHoldMs);
   return wait;
 }
@@ -252,6 +251,7 @@ void PianoTouch::serve()
   const Orientation o = chooseOrientation(fPanel, cal, gArgs.flip, kUnitInvertYOverride);
   mc.flipX = o.flipX;
   mc.flipY = o.flipY;
+  fPenPanel = {o.flipX, o.flipY};
   if (o.mismatch)
     note("WARNING: lcd-id gpio100 says %s but the calibration's project_vendor_id %d is %s: orientation follows the calibration, "
          "the firmware image gpio100", panelName(fPanel), cal->projectVendorId, panelName(o.calibrationPanel));

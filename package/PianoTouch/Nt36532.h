@@ -387,12 +387,30 @@ inline int hostCommand(Chip &c, uint8_t cmd, uint16_t value)
   return kErrTimeout;
 }
 
+// The scan for a pen: on, then the pen's model (1, the M80p; Ubuntu's PIANO_TOUCH_SET_PEN and the stock driver send the same two), or
+// off. The model is written again only while the firmware has not taken it up, polled as a host command is.
+constexpr uint8_t kPenModelM80p = 1, kPenModelCommand = 0x7b;
+inline int setPenScan(Chip &c, bool on)
+{
+  if (int r = hostCommand(c, kCmdStylus, on)) return r;
+  uint8_t st = 0;
+  for (unsigned t = 0; on && t < 5; ++t) {
+    const uint8_t b[2] = {kPenModelCommand, kPenModelM80p};
+    if (st != kPenModelCommand)
+      if (int r = write(c, c.eventBuf + kEvHostCmd, b, sizeof b)) return r;
+    sleepMs(c, 20);
+    if (int r = read(c, c.eventBuf + kEvHostCmd, &st, 1)) return r;
+    if (!st) return kOk;
+  }
+  return on ? kErrTimeout : kOk;
+}
+
 // After the download: the payload length, the firmware info, the calibration wait (reset state 0xa3), then stylus scanning off
-// (stylusOff), the idle baseline update (baseline) and the operating mode (mode <= 0xffff; > 0xffff: not sent), the order of the
+// (setPenScan puts it on for a pen), the idle baseline update (baseline) and the operating mode (mode <= 0xffff; > 0xffff: not sent), the order of the
 // stock driver and of piano's Ubuntu ("disable unused stylus scanning before finger idle setup"). Neither the calibration nor a
 // command that is not taken stops it (Project-SunUEFI, the sequence that ran on piano, sends no baseline command): their results are
 // in c. kOk, or the first bus error.
-inline int start(Chip &c, bool baseline, uint32_t mode, bool stylusOff = true)
+inline int start(Chip &c, bool baseline, uint32_t mode)
 {
   uint8_t b[40] = {};
   c.payload = kDefaultPayload;
@@ -414,7 +432,7 @@ inline int start(Chip &c, bool baseline, uint32_t mode, bool stylusOff = true)
     sleepMs(c, 10);
   }
   c.stylusRc = c.baselineRc = c.modeRc = 1;
-  if (stylusOff && (c.stylusRc = hostCommand(c, kCmdStylus, 0)) == kErrBus) return kErrBus;
+  if ((c.stylusRc = hostCommand(c, kCmdStylus, 0)) == kErrBus) return kErrBus;
   if (baseline && (c.baselineRc = hostCommand(c, kCmdIdleBaseline, kIdleBaselineUpdate)) == kErrBus) return kErrBus;
   if (mode <= 0xffff && (c.modeRc = hostCommand(c, kCmdOpMode, uint16_t(mode))) == kErrBus) return kErrBus;
   return kOk;

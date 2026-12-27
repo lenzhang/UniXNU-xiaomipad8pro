@@ -12,7 +12,6 @@
 //     states (a cancel of the live touches), the contact stall; Se2Bus.h's clock decoding.
 // Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. -I../../PianoDwc3 touch_host.cpp -o /tmp/touch_host && /tmp/touch_host [IMAGE.bin ...]
 #include "Nt36532.h"
-#include "PenFixture.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
 #include "TouchNative.h"
@@ -585,48 +584,6 @@ int32_t blob(uint32_t r, uint32_t c)
 }
 int32_t blobAndNoisyRow(uint32_t r, uint32_t c) { return blob(r, c) + (r == 30 ? 150 : 0); }
 int32_t drift(uint32_t, uint32_t) { return 40; }
-
-static void testPenMatrices()
-{
-  using namespace penfixture;
-  using namespace pianotouch::stylus;
-  StylusMatrices decoded{};
-  auto m = std::make_unique<Matrix>();
-  matrixReset(*m, {});
-  for (unsigned q = 1; q <= 4; ++q) {
-    auto f = stylusFrame(uint16_t(q), uint8_t(q));
-    auto *p = f.data() + kTransportBytes;
-    for (unsigned i = 0; i < 4; ++i) {
-      writeLe(p + 100 + 960 * i, 0x8000 + i, 2);
-      writeLe(p + 1058 + 960 * i, 0x7fff - i, 2);
-    }
-    writeLe(p + 3960, 0xffff, 2);
-    writeLe(p + 5158, q, 2);
-    putChecksum(p, 3940, 3940);
-    putChecksum(p, 0, payloadBytes);
-    CHECK(decodeStylusMatrices(f.data(), f.size(), decoded));
-    CHECK(decoded.info.valid() && decoded.info.quarter == q && decoded.info.frameNo == q);
-    CHECK(decoded.tip40[0] == -32768 && decoded.tip40[479] == 32767);
-    CHECK(decoded.tip60[0] == -32767 && decoded.tip60[479] == 32766);
-    CHECK(decoded.ring40[0] == -32766 && decoded.ring40[479] == 32765);
-    CHECK(decoded.ring60[0] == -32765 && decoded.ring60[479] == 32764);
-    CHECK(decoded.hand[0] == -1 && decoded.hand[599] == int(q));
-    CHECK(matrixFeed(*m, p, payloadBytes) == Feed::learning && !m->probeCount && !m->pointCount);
-    std::vector<uint8_t> padded(f.begin(), f.end());
-    padded.resize(kTransportBytes + 5192, 0xba);
-    CHECK(decodeStylusMatrices(padded.data(), padded.size(), decoded));
-    CHECK(!decodeStylusMatrices(f.data(), f.size() - 1, decoded) && !decoded.info.valid());
-    p[3939] ^= 1;
-    putChecksum(p, 0, payloadBytes);
-    CHECK(!decodeStylusMatrices(f.data(), f.size(), decoded) && decoded.info.reject == StylusReject::trailerChecksum);
-  }
-  CHECK(!decodeStylusMatrices(nullptr, kMaxFrame, decoded));
-  auto f = stylusFrame();
-  for (unsigned state : {0x77, 0xfd, 0xfe}) {
-    std::fill_n(f.data() + 1, 6, state);
-    CHECK(!decodeStylusMatrices(f.data(), f.size(), decoded) && !decoded.info.valid());
-  }
-}
 
 void testMatrix()
 {
@@ -2086,7 +2043,6 @@ int main(int argc, char **argv)
   testStaleIrqReDoze();
   testBringUpBits();
   testRealImages(argc, argv);
-  testPenMatrices();
   testMatrix();
   testPacketBounds();
   testCalibration();
