@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""What build-environment puts in the installation environment: the modules' order, a reproducible archive, sources that load on their own, and
+the check of its programs."""
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+BUILD = runpy.run_path(str(HERE.parent / 'build-environment'))
+
+
+class Environment(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def test_a_module_comes_after_what_it_needs(self):
+        needs = dict(wifi='cfg,mhi', cfg='', mhi='bus', bus='', usb='bus')
+        modules = {}
+        for name, depends in needs.items():
+            modules[name] = self.folder / f'{name}.ko'
+            modules[name].write_bytes(b'\x7fELF\0license=GPL\0depends=' + depends.encode() + b'\0name=' + name.encode() + b'\0')
+        order = [path.stem for path in BUILD['module_order'](modules, ('wifi', 'usb'))]
+        self.assertEqual(order, ['cfg', 'bus', 'mhi', 'wifi', 'usb'])
+
+    def test_the_archive_is_reproducible_and_names_no_owner(self):
+        root = self.folder / 'root'
+        (root / 'bin').mkdir(parents=True)
+        (root / 'bin/busybox').write_bytes(b'busybox')
+        (root / 'bin/busybox').chmod(0o755)
+        (root / 'bin/sh').symlink_to('busybox')
+        archives = []
+        for stamp in (1, 1000000):
+            os.utime(root / 'bin/busybox', (stamp, stamp))
+            BUILD['newc'](root, self.folder / 'archive')
+            archives.append((self.folder / 'archive').read_bytes())
+        self.assertEqual(*archives)
+        self.assertEqual(archives[0][:6], b'070701')
+        for text in (b'bin/busybox\0', b'bin/sh\0', b'TRAILER!!!\0'):
+            self.assertIn(text, archives[0])
+        fields = [int(archives[0][at:at + 8], 16) for at in range(6, 110, 8)]
+        self.assertEqual(fields[2:4], [0, 0])   # uid, gid
+
+    def test_the_environments_sources_load_the_installer_without_the_repository(self):
+        copy = self.folder / 'src'
+        for path in BUILD['source_files']():
+            target = copy / path.relative_to(BUILD['REPO'])
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, target)
+        # Up to the cryptography package, which a computer that runs the tests may not have.
+        code = BUILD['PYTHON_CHECK'].split('from cryptography')[0].replace('/opt/piano/src', str(copy))
+        result = subprocess.run([sys.executable, '-B', '-I', '-c', code], capture_output=True, text=True, cwd=self.folder)
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+
+    @unittest.skipUnless(shutil.which('llvm-readelf'), 'needs llvm-readelf')
+    def test_a_program_that_could_not_start_is_refused(self):
+        root = self.folder / 'root'
+        for name in ('bin', 'lib/aarch64-linux-gnu', 'usr/bin', 'opt'):
+            (root / name).mkdir(parents=True)
+
+        def program(name, text):
+            (root / name).write_text(text)
+            (root / name).chmod(0o755)
+        program('bin/sh', 'shell')
+        program('bin/tool', '#!/bin/sh\n')
+        program('opt/android', '#!/system/bin/sh\n')   # for Android's shell, by that line
+        BUILD['runnable'](root)
+        program('bin/other', '#!/usr/bin/env python3\n')
+        with self.assertRaisesRegex(ValueError, 'interpreter usr/bin/env missing'):
+            BUILD['runnable'](root)
+        program('usr/bin/env', 'env')
+        with self.assertRaisesRegex(ValueError, 'interpreter bin/python3 or usr/bin/python3 missing'):
+            BUILD['runnable'](root)
+        (root / 'bin/other').chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'other is not executable'):
+            BUILD['runnable'](root)
+
+
+if __name__ == '__main__':
+    unittest.main()
