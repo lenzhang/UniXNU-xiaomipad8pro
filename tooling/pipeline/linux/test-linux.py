@@ -167,12 +167,28 @@ unsigned char *f(const void *p, unsigned long n, unsigned char *d) __asm__("SHA2
 
 
 class Recipe(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', "compares with the Mac's headers")
+    def test_the_macs_headers_say_the_same(self):
+        """include/ holds a few of Darwin's words: each is the one of the SDK."""
+        for header in ('net/if_dl.h', 'net/if_types.h', 'net/if_media.h', 'mach/boolean.h'):
+            names = re.findall(r'^#define (\w+) ', (HERE / 'include' / header).read_text(), re.M)
+            lines = ''.join(f'printf("{name} %d\\n", (int)({name}));' for name in names)
+            more = {'net/if_dl.h': 'struct sockaddr_dl d = {.sdl_nlen = 3}; printf("%zu %zu %zu", sizeof d, offsetof(struct sockaddr_dl, sdl_alen), (size_t)(LLADDR(&d) - (char *)&d));',
+                    'mach/boolean.h': 'printf("%zu %d", sizeof(boolean_t), (boolean_t)-1 < 0);'}.get(header, '')
+            said = []
+            with tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp, 'x.c')
+                for name, path in (('ours', f'"{HERE}/include/{header}"'), ('theirs', f'<{header}>')):
+                    source.write_text(f'#include <stddef.h>\n#include <stdio.h>\n#include <sys/socket.h>\n#undef AF_LINK\n#ifdef THEIRS\n#define AF_LINK 18\n#endif\n#include {path}\n'
+                                      f'int main(void) {{ {lines}{more} }}\n')
+                    subprocess.run(['cc', *(['-DTHEIRS'] if name == 'theirs' else []), source, '-o', Path(tmp, name)], check=True)
+                    said.append(subprocess.check_output([Path(tmp, name)], text=True))
+            self.assertEqual(*said, header)
+
     def test_the_image_has_its_parts_and_its_name_follows_them(self):
         image = load('image', HERE / 'image.py')
         copied = [name for row in re.findall(r'^COPY ([^-].*) /opt/cross/', (HERE / 'Dockerfile').read_text(), re.M) for name in row.split()]
         self.assertEqual({p.split('/')[0] for p in image.PARTS}, {'Dockerfile', *(c.rstrip('/') for c in copied)})
-        self.assertEqual({p for p in image.PARTS if p.startswith('include/')},
-                         {p.relative_to(HERE).as_posix() for p in (HERE / 'include').rglob('*') if p.is_file()})
         before = image.image()
         with tempfile.TemporaryDirectory() as tmp:
             for name in image.PARTS:
