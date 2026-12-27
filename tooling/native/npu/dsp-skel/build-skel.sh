@@ -10,6 +10,7 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:?usage: build-skel.sh OUT_FILE}"
 case $out in /*) ;; *) out="$PWD/$out" ;; esac
+[ ! -d "$out" ] || { echo "build-skel: $out is a folder; name the file to write" >&2; exit 2; }
 
 takes_hexagon() { [ -n "$1" ] && command -v "$1" >/dev/null 2>&1 && "$1" --target=hexagon -mv73 -x c -c /dev/null -o /dev/null 2>/dev/null; }
 is_lld() { [ -n "$1" ] && command -v "$1" >/dev/null 2>&1 && "$1" --version 2>/dev/null | grep -q LLD; }
