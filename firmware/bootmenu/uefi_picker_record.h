@@ -29,7 +29,7 @@ enum uefi_picker_record_field {
     UEFI_REC_MAGIC = 0,     /* UEFI_PICKER_RECORD_MAGIC, written LAST */
     UEFI_REC_VERSION = 1,   /* 1 */
     UEFI_REC_FLAG_READ = 2, /* flag_ok << 8 | flag byte read at selector entry */
-    UEFI_REC_TARGET = 3,    /* the decision, enum piano_target as u32: 2 macOS, 4 Ubuntu */
+    UEFI_REC_TARGET = 3,    /* the decision, enum piano_target as u32: 2 macOS, 4 Ubuntu, 5 maintenance */
     UEFI_REC_KEYS = 4,      /* key_up | key_down << 1 */
     UEFI_REC_FLAG_NOW = 5   /* wrote << 32 | flag byte as it is NOW at handoff (low byte = freshness) */
 };
@@ -37,6 +37,7 @@ enum uefi_picker_record_field {
 /* Target values the record can name (enum piano_target from firmware/selector/bootflag.h). */
 #define UEFI_PICKER_TARGET_MACOS   2u
 #define UEFI_PICKER_TARGET_UBUNTU  4u
+#define UEFI_PICKER_TARGET_MAINT   5u
 
 /*
  * The picker's preferred item from a decision record.
@@ -54,5 +55,8 @@ enum uefi_picker_record_field {
 enum picker_item uefi_picker_preferred_from_record(const void *record, size_t len,
                                                    uint8_t live_flag, int record_valid,
                                                    enum picker_item config_default);
+
+/* 1 when this boot's selector consumed a once-maintenance request: the ESP's maint-linux entry starts, with no picker. */
+int uefi_picker_record_wants_maint(const void *record, size_t len, uint8_t live_flag, int record_valid);
 
 #endif

@@ -10,21 +10,26 @@
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-/* What a writer stores: 0x00, the frozen v1 set, and the v2 family (0xE0 included: valid-but-unstored, like 0xA0). */
+/* What a writer stores: 0x00, the frozen v1 set, the v2 family (0xE0 included: valid-but-unstored, like 0xA0) and once
+ * maintenance with each default. */
 static int is_ours(unsigned v)
 {
 	if (v == 0 || v == 0xA0)
 		return 1;
 	if (v >= 0xA1 && v <= 0xA6 && v != 0xA3)
 		return 1;
+	if (v == 0xB0 || v == 0xB4 || v == 0xB8 || v == 0xBC)
+		return 1;
 	return (v & 0xF0u) == 0xE0u;
 }
 
-/* What piano_bootflag_apply and the selector's consume write can output: 0x00 plus the 0xE0 family (a request never creates
+/* What piano_bootflag_apply and the selector's consume write can output: 0x00, the 0xE0 family and once maintenance (a request never creates
  * the reserved Windows default, but a byte that already carries it keeps it across one-shot requests). */
 static int is_stored_form(unsigned v)
 {
 	if (v == 0)
+		return 1;
+	if (v == 0xB0 || v == 0xB4 || v == 0xB8 || v == 0xBC)
 		return 1;
 	return v >= 0xE1 && v <= 0xEF;
 }
@@ -38,7 +43,7 @@ static void test_ours(void)
 	CHECK(!piano_bootflag_ours(0xA3) && !piano_bootflag_ours(0xA7), "both v1 once bits are not ours");
 	CHECK(!piano_bootflag_ours(0xA8) && !piano_bootflag_ours(0xFF) && !piano_bootflag_ours(0x01), "foreign values");
 	/* the v2 neighbours stay foreign */
-	CHECK(!piano_bootflag_ours(0xB1) && !piano_bootflag_ours(0xC4) && !piano_bootflag_ours(0xF3), "0xB0/0xC0/0xF0 foreign");
+	CHECK(!piano_bootflag_ours(0xB1) && !piano_bootflag_ours(0xC4) && !piano_bootflag_ours(0xF3), "0xB1/0xC0/0xF0 foreign");
 }
 
 static unsigned once_field(unsigned v)
@@ -71,11 +76,17 @@ static void test_decode(void)
 			CHECK(piano_bootflag_decode(v, &o, &d) == -1, "decode refuses foreign %#x", v);
 		else {
 			CHECK(piano_bootflag_decode(v, &o, &d) == 0, "decode ours %#x", v);
-			CHECK(o <= 3 && d <= 3, "decode fields in range %#x", v);
+			CHECK(o <= ((v & 0xF0u) == 0xB0u ? 4u : 3u) && d <= 3, "decode fields in range %#x", v);
 			if ((v & 0xF0u) == 0xE0u && v) {
 				CHECK(o == (v & 3u) && d == ((v >> 2) & 3u), "v2 fields %#x", v);
 			}
 		}
+	}
+	CHECK(piano_bootflag_decode(0xB0, &o, &d) == 0 && o == PIANO_ONCE_F_MAINT && d == PIANO_DEF_F_MACOS, "0xB0 once maintenance");
+	CHECK(piano_bootflag_decode(0xB8, &o, &d) == 0 && o == PIANO_ONCE_F_MAINT && d == PIANO_DEF_F_UBUNTU, "0xB8 keeps default ubuntu");
+	for (d = 0; d <= 3; d++) {
+		unsigned enc = piano_bootflag_encode(PIANO_ONCE_F_MAINT, d);
+		CHECK(once_field(enc) == PIANO_ONCE_F_MAINT && def_field(enc) == d, "encode(maintenance,%u) = %#x", d, enc);
 	}
 	/* encode/decode round trip over every pair */
 	for (o = 0; o <= 3; o++)
@@ -97,7 +108,7 @@ static void test_apply(void)
 	for (v = 0; v < 256; v++) {
 		for (req = 0; req <= 12; req++) {
 			int r = piano_bootflag_apply(v, req, &out);
-			if (!piano_bootflag_ours(v) || req < 1 || req > 8) {
+			if (!piano_bootflag_ours(v) || req < 1 || (req > 8 && req != PIANO_REQ_ONCE_MAINT)) {
 				/* foreign byte, request 0, the reserved WINDOWS requests and garbage all refuse */
 				CHECK(r == -1, "apply(%#x, %d) must refuse", v, req);
 				continue;
@@ -114,6 +125,9 @@ static void test_apply(void)
 				break;
 			case PIANO_REQ_ONCE_UBUNTU:
 				CHECK(once_field(out) == PIANO_ONCE_F_UBUNTU, "once ubuntu %#x", out);
+				break;
+			case PIANO_REQ_ONCE_MAINT:
+				CHECK(once_field(out) == PIANO_ONCE_F_MAINT && def_field(out) == def_field(v), "once maintenance %#x", out);
 				break;
 			case PIANO_REQ_ONCE_CLEAR:
 				CHECK(once_field(out) == PIANO_ONCE_F_NONE, "clear %#x", out);
@@ -190,6 +204,9 @@ static void test_named(void)
 		{ "default ubuntu + once ubuntu + vol-up -> macOS, 0xE8", { 1, 0, 1, 0, 1, 1, 0xEB }, PIANO_TARGET_MACOS, 1, 0xE8 },
 		{ "v1 once android read by v2 -> Android, consumed to 0x00", { 1, 0, 1, 0, 0, 1, 0xA1 }, PIANO_TARGET_ANDROID, 1, 0x00 },
 		{ "reserved windows default (0xEC) falls back to macOS", { 1, 0, 1, 0, 0, 1, 0xEC }, PIANO_TARGET_MACOS, 0, 0 },
+		{ "once maintenance -> maintenance, consumed to 0x00", { 1, 0, 1, 0, 0, 1, 0xB0 }, PIANO_TARGET_MAINT, 1, 0x00 },
+		{ "default android + once maintenance -> maintenance, back to 0xE4", { 1, 0, 1, 0, 0, 1, 0xB4 }, PIANO_TARGET_MAINT, 1, 0xE4 },
+		{ "once maintenance + vol-up -> macOS, consumed", { 1, 0, 1, 0, 1, 1, 0xB0 }, PIANO_TARGET_MACOS, 1, 0x00 },
 		{ "0xE0 (nothing set) -> macOS, untouched", { 1, 0, 1, 0, 0, 1, 0xE0 }, PIANO_TARGET_MACOS, 0, 0 },
 	};
 	unsigned i;
@@ -232,10 +249,10 @@ static void test_exhaustive(void)
 			/* and a byte with no one-shot is never written (vol-up flips are this-boot only) */
 			if (!pre && !in.key_down && in.flag_ok && piano_bootflag_ours(v) && once_field(v) == PIANO_ONCE_F_NONE)
 				CHECK(!o.write_flag, "spurious write %u %#x", bits, v);
-			/* the stock path is only reached from the guards; ANDROID, MACOS and UBUNTU are the only picks after them */
+			/* the stock path is only reached from the guards; ANDROID, MACOS, UBUNTU and MAINT are the only picks after them */
 			if (!pre && !in.key_down)
 				CHECK(o.target == PIANO_TARGET_ANDROID || o.target == PIANO_TARGET_MACOS ||
-				      o.target == PIANO_TARGET_UBUNTU, "pick %u %#x", bits, v);
+				      o.target == PIANO_TARGET_UBUNTU || o.target == PIANO_TARGET_MAINT, "pick %u %#x", bits, v);
 			/* without a key and without any ours-and-set bit, macOS */
 			if (!pre && !in.key_down && !in.key_up && (!in.flag_ok || !piano_bootflag_ours(v) || v == 0))
 				CHECK(o.target == PIANO_TARGET_MACOS, "default macos %u %#x", bits, v);

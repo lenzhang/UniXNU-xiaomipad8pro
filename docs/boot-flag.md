@@ -19,6 +19,7 @@ v13.1y12u switcher install after the read-only survey showed `0x00` across boots
 | `0x00` | baseline: nothing pending, default macOS (also the stored form of "default macOS, no one-shot") |
 | `0xA0 \| bits` | v1 family, frozen, honoured as input, never written by a v2 writer; ours = `0xA1`, `0xA2`, `0xA4`, `0xA5`, `0xA6`; `0xA3`/`0xA7` (both ONCE bits) stay foreign |
 | `0xE0 \| bits` | v2 family, what every writer stores: bits 1:0 ONCE field (0 none, 1 Android, 2 macOS, 3 Ubuntu), bits 3:2 DEFAULT field (0 macOS, 1 Android, 2 Ubuntu, 3 Windows reserved); stored as `0x00` when both fields are none/macOS, else `0xE0 \| once \| default << 2` |
+| `0xB0 \| default << 2` | once maintenance: the next boot starts the ESP's `maint-linux` entry without the picker, then the DEFAULT field stands again ([tablet-update.md](tablet-update.md)) |
 | anything else | foreign: never written by any of our writers; the selector boots macOS |
 
 A v1 selector reads a v2 byte as foreign and boots macOS without writing (fail-safe); a v2 selector honours both
@@ -38,12 +39,13 @@ families, so a byte written before a firmware update still works.
 | 8 | `default-ubuntu` | persistent default Ubuntu |
 | 9 | `once-windows` | reserved; refused everywhere (no writer may emit it — see below) |
 | 10 | `default-windows` | reserved; refused everywhere (no writer may emit it — see below) |
+| 11 | `once-maintenance` | next boot the maintenance Linux; written by `piano-update` on macOS. A selector without it reads the byte as foreign and boots macOS |
 
 ## Decision (2026-12-01, selector merge): Windows never rides the flag
 
 With the Windows tile merged ([windows-picker.md](windows-picker.md)), requests 9/10 and the v2 DEFAULT
 code 3 stay reserved and REFUSED: `piano_bootflag_apply` rejects them, every writer (FD menu actions,
-macOS sysctl whitelist 1..8, `bootflag.sh`, both `piano-boot` wrappers, the tools' Default Boot OS
+macOS sysctl requests 1..8 and 11, `bootflag.sh`, both `piano-boot` wrappers, the tools' Default Boot OS
 cycler) refuses to emit them, and no flag writer may emit them until a lane explicitly re-opens this.
 Windows is launched only from the picker tile — the tile's own detection already answers "is Windows
 there?", a flag would add a second source of truth the selector cannot act on (it boots the FD, not

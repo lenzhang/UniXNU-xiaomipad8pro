@@ -282,7 +282,7 @@ static void fb_clean(void)
  * The decision record, for the RAM test and for the FD's picker: the last page of the FD's Piano_Log reservation
  * (0xD7F00000 + 1 MiB), read by UniXNULib before the picker runs. Written only on the UEFI path (the stock kernel owns that
  * memory otherwise). Layout: r[1] version (1), r[2] flag_ok << 8 | flag read, r[3] the decision (piano_target: 2 macOS,
- * 4 Ubuntu; the picker prefers that OS when the entry exists), r[4] the keys, r[5] wrote << 32 | the flag byte as it is now
+ * 4 Ubuntu, 5 maintenance; the picker prefers that OS when the entry exists, and starts maintenance at once), r[4] the keys, r[5] wrote << 32 | the flag byte as it is now
  * (the consumed value when a one-shot was written, else the byte read at entry). The picker confirms freshness by comparing
  * r[5]'s low byte with a live SDAM read: equal means the record is this boot's; different or unreadable means the FD booted
  * without the selector (fastboot boot) and the record is stale - the config default applies.
@@ -337,7 +337,7 @@ static __attribute__((used)) int piano_sel_main(void *fdt, const struct piano_me
 		if (!wrote)
 			o.target = o.if_write_fails;
 	}
-	if (o.target == PIANO_TARGET_MACOS || o.target == PIANO_TARGET_UBUNTU) {
+	if (o.target == PIANO_TARGET_MACOS || o.target == PIANO_TARGET_UBUNTU || o.target == PIANO_TARGET_MAINT) {
 		fb_clean();
 		/* The record's flag byte must be the byte as it is now: the read-back after a write, else the entry read
 		 * (nothing changed it since). The FD's picker compares it with a live SDAM read for freshness. */

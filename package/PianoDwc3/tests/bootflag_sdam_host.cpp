@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host tests of package/include/PianoBootFlagSdam.h against a model of one SPMI channel pair (observer + owner) on a 256-byte SDAM:
 // the survey never stores to the owner channel and reads 0x40..0xbf; a request is refused before any store when writes are off,
-// the request is unknown or out of range (0, 11, -1), reserved (the Windows 9/10, refused as badRequest whatever the byte holds),
+// the request is unknown or out of range (0, 12, -1), reserved (the Windows 9/10, refused as badRequest whatever the byte holds),
 // the byte is foreign, or the APID is not EE 0's; a write changes byte 0x49 only and is read back; channel failures, a denied
 // write and a lying read-back are reported; the v2 Ubuntu requests, the frozen legacy 0xA0 family (decoded through the v2 fields,
 // re-encoded to the 0xE0 family) and every request over all 256 bytes agree with bootflag.h.
@@ -119,8 +119,8 @@ int main()
     CHECK(o.status == pb::Status::writeDisabled && m.ownerStores == 0, "writes off: refused, no store");
     o = req(m, 0);
     CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 0 refused");
-    o = req(m, 11);
-    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 11 (past PIANO_REQ_LAST) refused");
+    o = req(m, 12);
+    CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request 12 (past PIANO_REQ_LAST) refused");
     o = req(m, -1);
     CHECK(o.status == pb::Status::badRequest && m.ownerStores == 0, "request -1 refused");
     o = req(m, PIANO_REQ_ONCE_WINDOWS);

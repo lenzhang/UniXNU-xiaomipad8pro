@@ -143,7 +143,7 @@ static void test_bootflag_helpers(void)
           target == PIANO_TARGET_MACOS && next == 0x00u, "0xEC toggle -> macOS 0x00");
 
     /* Foreign bytes (0x01, both-once 0xA3/0xA7, 0xA8 reserved bit 3, 0xFF) MUST be refused! */
-    static const uint8_t foreign[] = {0x01, 0x55, 0xA3, 0xA7, 0xA8, 0xB0, 0xFF};
+    static const uint8_t foreign[] = {0x01, 0x55, 0xA3, 0xA7, 0xA8, 0xB1, 0xFF};
     for (size_t i = 0; i < sizeof(foreign); ++i) {
         piano_tools_decode_bootflag(foreign[i], &info);
         CHECK(!info.owned, "foreign bootflag marked !owned");

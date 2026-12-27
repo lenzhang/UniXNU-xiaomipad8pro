@@ -275,7 +275,7 @@
 +}
 --- a/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	1970-01-01 07:30:00
 +++ b/package/UniXNUPkg/Library/UniXNULib/PianoBootFlag.h	2026-11-24 06:44:55
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,257 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * The Android/macOS/Ubuntu boot flag of piano's combined boot_a (T-16 UEFI OS switch). Plain C99, no library calls: the selector
@@ -295,6 +295,8 @@
 + *                     bits 1:0 ONCE field (0 none, 1 Android, 2 macOS, 3 Ubuntu),
 + *                     bits 3:2 DEFAULT field (0 macOS, 1 Android, 2 Ubuntu, 3 Windows reserved)
 + *                     stored form: 0x00 when both fields are none/macOS, else 0xE0 | once | default << 2
++ *   0xB0 | def << 2   once maintenance: the next boot starts the ESP's maintenance Linux (entry maint-linux), then the DEFAULT
++ *                     field (bits 3:2, as above) stands again; bits 1:0 are 0 (0xB1..0xB3 and so on stay foreign)
 + *   anything else     foreign: never written by any of our writers; the selector boots macOS
 + *
 + * A v1 selector reading a v2 byte finds it foreign and boots macOS without writing (fail-safe); a v2 selector honours both
@@ -336,6 +338,11 @@
 +#define PIANO_ONCE_F_MACOS		0x2u
 +#define PIANO_ONCE_F_UBUNTU		0x3u
 +
++/* Not a value of the two ONCE bits (all four are taken): stored as its own family. */
++#define PIANO_BOOTFLAG_MAGIC_MAINT	0xB0u
++#define PIANO_BOOTFLAG_MAINT_MASK	0xF3u
++#define PIANO_ONCE_F_MAINT		0x4u
++
 +/* DEFAULT-field values (v2 bits 3:2). macOS is 0 so "nothing pending" stores 0x00. */
 +#define PIANO_DEF_F_MACOS		0x0u
 +#define PIANO_DEF_F_ANDROID		0x1u
@@ -348,7 +355,8 @@
 +	PIANO_TARGET_ANDROID = 1,	/* the stock kernel because the flag or the key asked for Android */
 +	PIANO_TARGET_MACOS = 2,		/* the UEFI payload (our FD), which boots macOS from the ESP */
 +	PIANO_TARGET_FASTBOOT = 3,	/* restart reason bootloader + PSCI reset: ABL fastboot */
-+	PIANO_TARGET_UBUNTU = 4		/* the UEFI payload, which hands the picker a Ubuntu preference (impl-os-switch) */
++	PIANO_TARGET_UBUNTU = 4,	/* the UEFI payload, which hands the picker a Ubuntu preference (impl-os-switch) */
++	PIANO_TARGET_MAINT = 5		/* the UEFI payload, which starts the ESP's maint-linux entry without the picker */
 +};
 +
 +/* 1 when the byte is ours (or the 0x00 baseline), 0 when another writer owns it. */
@@ -357,6 +365,8 @@
 +	if (v == 0)
 +		return 1;
 +	if ((v & PIANO_BOOTFLAG_MAGIC2_MASK) == PIANO_BOOTFLAG_MAGIC2)
++		return 1;
++	if ((v & PIANO_BOOTFLAG_MAINT_MASK) == PIANO_BOOTFLAG_MAGIC_MAINT)
 +		return 1;
 +	return (v & PIANO_BOOTFLAG_MAGIC_MASK) == PIANO_BOOTFLAG_MAGIC &&
 +	       (v & PIANO_BOOTFLAG_ONCE_MASK) != PIANO_BOOTFLAG_ONCE_MASK;
@@ -367,6 +377,11 @@
 +{
 +	if (!piano_bootflag_ours(v))
 +		return -1;
++	if ((v & PIANO_BOOTFLAG_MAINT_MASK) == PIANO_BOOTFLAG_MAGIC_MAINT) {
++		*once_f = PIANO_ONCE_F_MAINT;
++		*def_f = (v >> PIANO_BOOTFLAG_DEF_SHIFT) & 0x3u;
++		return 0;
++	}
 +	*once_f = v ? (v >> PIANO_BOOTFLAG_ONCE_SHIFT) & PIANO_BOOTFLAG_ONCE_MASK : PIANO_ONCE_F_NONE;
 +	*def_f = (v & PIANO_BOOTFLAG_MAGIC2_MASK) == PIANO_BOOTFLAG_MAGIC2 ?
 +		(v >> PIANO_BOOTFLAG_DEF_SHIFT) & 0x3u :
@@ -379,6 +394,8 @@
 +{
 +	if (once_f == PIANO_ONCE_F_NONE && def_f == PIANO_DEF_F_MACOS)
 +		return 0u;
++	if (once_f == PIANO_ONCE_F_MAINT)
++		return PIANO_BOOTFLAG_MAGIC_MAINT | ((def_f & 0x3u) << PIANO_BOOTFLAG_DEF_SHIFT);
 +	return PIANO_BOOTFLAG_MAGIC2 | ((once_f & 0x3u) << PIANO_BOOTFLAG_ONCE_SHIFT) |
 +	       ((def_f & 0x3u) << PIANO_BOOTFLAG_DEF_SHIFT);
 +}
@@ -401,10 +418,11 @@
 +	PIANO_REQ_ONCE_UBUNTU = 7,	/* next boot Ubuntu */
 +	PIANO_REQ_DEFAULT_UBUNTU = 8,	/* persistent default Ubuntu */
 +	PIANO_REQ_ONCE_WINDOWS = 9,	/* reserved for impl-picker-windows: apply refuses it today */
-+	PIANO_REQ_DEFAULT_WINDOWS = 10	/* reserved for impl-picker-windows: apply refuses it today */
++	PIANO_REQ_DEFAULT_WINDOWS = 10,	/* reserved for impl-picker-windows: apply refuses it today */
++	PIANO_REQ_ONCE_MAINT = 11	/* next boot the maintenance Linux on the ESP */
 +};
 +
-+#define PIANO_REQ_LAST		PIANO_REQ_DEFAULT_WINDOWS
++#define PIANO_REQ_LAST		PIANO_REQ_ONCE_MAINT
 +
 +/*
 + * The new byte for a request on the byte read now. Returns 0 and sets *out, or -1 when the byte is not ours (the writer must not
@@ -421,12 +439,13 @@
 +	case PIANO_REQ_ONCE_ANDROID:	once = PIANO_ONCE_F_ANDROID; break;
 +	case PIANO_REQ_ONCE_MACOS:	once = PIANO_ONCE_F_MACOS; break;
 +	case PIANO_REQ_ONCE_UBUNTU:	once = PIANO_ONCE_F_UBUNTU; break;
++	case PIANO_REQ_ONCE_MAINT:	once = PIANO_ONCE_F_MAINT; break;
 +	case PIANO_REQ_ONCE_CLEAR:	once = PIANO_ONCE_F_NONE; break;
 +	case PIANO_REQ_DEFAULT_ANDROID:	def = PIANO_DEF_F_ANDROID; break;
 +	case PIANO_REQ_DEFAULT_MACOS:	def = PIANO_DEF_F_MACOS; break;
 +	case PIANO_REQ_DEFAULT_UBUNTU:	def = PIANO_DEF_F_UBUNTU; break;
 +	case PIANO_REQ_RESET:		once = PIANO_ONCE_F_NONE; def = PIANO_DEF_F_MACOS; break;
-+	default:			/* 1..8 handled above; 9/10 (WINDOWS) and everything else refuse */
++	default:			/* 9/10 (WINDOWS) and everything else refuse */
 +		return -1;
 +	}
 +	*out = piano_bootflag_encode(once, def);
@@ -458,7 +477,7 @@
 + *   2. vol-down -> ABL fastboot (a second road; ABL's own vol-down at power-on is before us and unchanged).
 + *   3. the flag unreadable or not ours -> macOS, nothing written.
 + *   4. the ONCE field picks the system, else the DEFAULT field (reserved Windows code falls back to macOS); vol-up overrides
-+ *      with the flip pair Android<->macOS, Ubuntu->macOS.
++ *      with the flip pair Android<->macOS, Ubuntu->macOS, maintenance->macOS.
 + *   5. a one-shot is consumed (written back without it); if that write fails -> macOS.
 + * The FD's picker learns the macOS/Ubuntu choice from the selector's decision record (selector.c), not from the byte: the
 + * one-shot is already consumed when the picker runs.
@@ -503,7 +522,8 @@
 +		}
 +	} else {
 +		o.target = once == PIANO_ONCE_F_ANDROID ? PIANO_TARGET_ANDROID :
-+			once == PIANO_ONCE_F_UBUNTU ? PIANO_TARGET_UBUNTU : PIANO_TARGET_MACOS;
++			once == PIANO_ONCE_F_UBUNTU ? PIANO_TARGET_UBUNTU :
++			once == PIANO_ONCE_F_MAINT ? PIANO_TARGET_MAINT : PIANO_TARGET_MACOS;
 +	}
 +	if (had_once) {
 +		o.write_flag = 1;

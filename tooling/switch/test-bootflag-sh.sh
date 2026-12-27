@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Host tests of bootflag.sh: its codec equals bootflag.h's over all 256 values x 10 requests (a C table, the reserved 9/10
+# Host tests of bootflag.sh: its codec equals bootflag.h's over all 256 values x 11 requests (a C table, the reserved 9/10
 # included), the nvmem backend round trip on a fake SDAM file (only byte 0x49 changes), the v2 writes (0xE0 family), the frozen
 # legacy 0xA0 family read through the v2 fields, refusals (foreign bytes, reserved requests), the describe() view of every family,
 # and the sysctl backend with a fake sysctl.
@@ -16,15 +16,15 @@ cat > "$T/t.c" <<'C'
 #include <stdio.h>
 #include "bootflag.h"
 int main(void){ const char *nm[]={"","once-android","once-macos","once-clear","default-android","default-macos","reset",
- "once-ubuntu","default-ubuntu","once-windows","default-windows"};
- for(unsigned v=0;v<256;v++) for(int r=1;r<=10;r++){unsigned o; if(piano_bootflag_apply(v,r,&o)) printf("%u %s R\n",v,nm[r]); else printf("%u %s %u\n",v,nm[r],o);}
+ "once-ubuntu","default-ubuntu","once-windows","default-windows","once-maintenance"};
+ for(unsigned v=0;v<256;v++) for(int r=1;r<=11;r++){unsigned o; if(piano_bootflag_apply(v,r,&o)) printf("%u %s R\n",v,nm[r]); else printf("%u %s %u\n",v,nm[r],o);}
  return 0;}
 C
 cc -std=c99 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$R/firmware/selector" "$T/t.c" -o "$T/t" && "$T/t" > "$T/c.txt"
-for v in $(seq 0 255); do for r in once-android once-macos once-clear default-android default-macos reset once-ubuntu default-ubuntu once-windows default-windows; do
+for v in $(seq 0 255); do for r in once-android once-macos once-clear default-android default-macos reset once-ubuntu default-ubuntu once-windows default-windows once-maintenance; do
   o=$($SH "$S" __apply "$v" "$r") && echo "$v $r $o" || echo "$v $r R"; done; done > "$T/sh.txt"
-cmp -s "$T/c.txt" "$T/sh.txt"; ok $? "sh codec = bootflag.h codec over 256 x 10 ($(wc -l < "$T/c.txt" | tr -d ' ') rows)"
+cmp -s "$T/c.txt" "$T/sh.txt"; ok $? "sh codec = bootflag.h codec over 256 x 11 ($(wc -l < "$T/c.txt" | tr -d ' ') rows)"
 [ "$($SH "$S" __apply 0 bogus; echo "rc$?")" = rc1 ]; ok $? "unknown request refused"
 
 # the reserved 9/10 requests: accepted names with numbers 9/10, refused by apply (piano_bootflag_apply refuses them today)
@@ -160,6 +160,8 @@ ok $([ "$(dshow 233)" = "flag 0xe9: default Ubuntu, next boot once: Android" ]; 
 ok $([ "$(dshow 234)" = "flag 0xea: default Ubuntu, next boot once: macOS" ]; echo $?) "describe 0xea Ubuntu default + once macOS"
 ok $([ "$(dshow 236)" = "flag 0xec: default Windows (reserved, boots macOS), next boot once: none" ]; echo $?) "describe 0xec reserved Windows default"
 ok $([ "$(dshow 238)" = "flag 0xee: default Windows (reserved, boots macOS), next boot once: macOS" ]; echo $?) "describe 0xee reserved Windows default + once macOS"
+ok $([ "$(dshow 176)" = "flag 0xb0: default macOS, next boot once: maintenance Linux" ]; echo $?) "describe 0xb0 once maintenance"
+ok $([ "$(dshow 184)" = "flag 0xb8: default Ubuntu, next boot once: maintenance Linux" ]; echo $?) "describe 0xb8 Ubuntu default + once maintenance"
 ok $([ "$(dshow 161)" = "flag 0xa1: default macOS, next boot once: Android" ]; echo $?) "describe legacy 0xa1 (v1 wording kept)"
 ok $([ "$(dshow 162)" = "flag 0xa2: default macOS, next boot once: macOS" ]; echo $?) "describe legacy 0xa2 (v1 wording kept)"
 ok $([ "$(dshow 164)" = "flag 0xa4: default Android, next boot once: none" ]; echo $?) "describe legacy 0xa4 (v1 wording kept)"

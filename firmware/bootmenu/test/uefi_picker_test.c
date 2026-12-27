@@ -857,6 +857,15 @@ static void record_tests(void)
     static const uint64_t other_targets[] = {0, 1, 3, 5, 1000}; /* piano_target STOCK/ANDROID/FASTBOOT plus unknowns */
     uint8_t rec[UEFI_PICKER_RECORD_BYTES], window[UEFI_PICKER_RECORD_BYTES + 1];
 
+    /* Once maintenance: only this boot's record starts it, and it is no picker preference. */
+    fill_record(rec, UEFI_PICKER_RECORD_MAGIC, UEFI_PICKER_RECORD_VERSION, UEFI_PICKER_TARGET_MAINT, (1ull << 32) | 0x00);
+    assert(uefi_picker_record_wants_maint(rec, sizeof rec, 0x00, 1) == 1);
+    assert(uefi_picker_record_wants_maint(rec, sizeof rec, 0xE8, 1) == 0);
+    assert(uefi_picker_record_wants_maint(rec, sizeof rec, 0x00, 0) == 0);
+    assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0x00, 1, PICKER_MACOS) == PICKER_MACOS);
+    fill_record(rec, UEFI_PICKER_RECORD_MAGIC, UEFI_PICKER_RECORD_VERSION, UEFI_PICKER_TARGET_MACOS, 0x00);
+    assert(uefi_picker_record_wants_maint(rec, sizeof rec, 0x00, 1) == 0);
+
     /* Fresh records win over the config default in both directions. */
     fill_record(rec, UEFI_PICKER_RECORD_MAGIC, UEFI_PICKER_RECORD_VERSION, UEFI_PICKER_TARGET_UBUNTU, 0xE8);
     assert(uefi_picker_preferred_from_record(rec, sizeof rec, 0xE8, 1, PICKER_MACOS) == PICKER_UBUNTU);

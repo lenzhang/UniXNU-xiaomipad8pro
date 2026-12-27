@@ -6,9 +6,10 @@
 #   bootflag.sh show | once-android | once-macos | once-clear | default-android | default-macos | reset | once-ubuntu | default-ubuntu
 #   bootflag.sh ... | once-windows | default-windows: RESERVED for the coming Windows picker - piano_bootflag_apply refuses them
 #   today (request numbers 9/10), so they are refused here too, exit 3; they land together with the picker.
+#   bootflag.sh ... | once-maintenance: the next boot starts the ESP's maintenance Linux (request 11, docs/tablet-update.md)
 #   bootflag.sh --dry-run [--mock-byte DECIMAL] [REQUEST] (uses a synthetic byte, with no backend access)
 # Backends: PIANO_BOOTFLAG_NVMEM=FILE (Android; default: the nvmem device whose of_node is sdam@7100), or
-# PIANO_BOOTFLAG_BACKEND=sysctl (macOS, root): `sysctl machdep.piano_bootflag` reads the byte, writing a request number (1..8; 9/10
+# PIANO_BOOTFLAG_BACKEND=sysctl (macOS, root): `sysctl machdep.piano_bootflag` reads the byte, writing a request number (1..8, 11; 9/10
 # pass the kext's range gate and piano_bootflag_apply refuses them: package/include/PianoBootFlagSdam.h) needs the boot argument
 # piano-bootflag-write=1.
 # PIANO_BOOTFLAG_BACKEND=regmap (read-only): the SPMI regmap's debugfs address/count/data files (debugfs mounted privately and
@@ -33,30 +34,33 @@ ours() {  # $1 decimal byte (bootflag.h piano_bootflag_ours)
   v=$1
   [ "$v" -eq 0 ] && return 0
   [ $((v & 240)) -eq 224 ] && return 0                      # the v2 0xE0 family, what every writer stores
+  [ $((v & 243)) -eq 176 ] && return 0                      # 0xB0 | default << 2: once maintenance
   [ $((v & 248)) -eq 160 ] || return 1                      # the frozen v1 0xA0 family, honoured as input
   [ $((v & 3)) -ne 3 ]                                      # 0xA3 and 0xA7 (both ONCE bits) stay foreign
 }
 
-once_field() {  # $1 ours byte -> the v2 ONCE field 0..3 (bootflag.h piano_bootflag_decode; the legacy bits 0/1 carry the same values)
+once_field() {  # $1 ours byte -> the v2 ONCE field 0..3, 4 = maintenance (bootflag.h piano_bootflag_decode; the legacy bits 0/1 carry the same values)
   v=$1
   [ "$v" -eq 0 ] && { echo 0; return; }
+  [ $((v & 243)) -eq 176 ] && { echo 4; return; }
   echo $((v & 3))
 }
 
 def_field() {  # $1 ours byte -> the v2 DEFAULT field 0..3 (0 macOS, 1 Android, 2 Ubuntu, 3 Windows reserved)
   v=$1
   [ "$v" -eq 0 ] && { echo 0; return; }
-  if [ $((v & 240)) -eq 224 ]; then echo $(((v >> 2) & 3)); return; fi
+  if [ $((v & 240)) -eq 224 ] || [ $((v & 243)) -eq 176 ]; then echo $(((v >> 2) & 3)); return; fi
   [ $((v & 4)) -ne 0 ] && echo 1 || echo 0                  # legacy bit 2 = default Android
 }
 
 encode() {  # $1 once, $2 default -> the stored byte: 0x00 when nothing is pending (bootflag.h piano_bootflag_encode)
   o=$1; d=$2
   [ "$o" -eq 0 ] && [ "$d" -eq 0 ] && { echo 0; return; }
+  [ "$o" -eq 4 ] && { echo $((176 | (d << 2))); return; }
   echo $((224 | o | (d << 2)))
 }
 
-apply() {  # $1 old, $2 request -> prints the new byte (always 0x00 or the 0xE0 family); 1 = refuse: a foreign byte, an unknown
+apply() {  # $1 old, $2 request -> prints the new byte (always 0x00, the 0xE0 family or once maintenance); 1 = refuse: a foreign byte, an unknown
            # request, or the reserved once-/default-windows (9/10), which piano_bootflag_apply refuses today
   ours "$1" || return 1
   o=$(once_field "$1"); d=$(def_field "$1")
@@ -64,6 +68,7 @@ apply() {  # $1 old, $2 request -> prints the new byte (always 0x00 or the 0xE0 
     once-android) o=1 ;;
     once-macos) o=2 ;;
     once-ubuntu) o=3 ;;
+    once-maintenance) o=4 ;;
     once-clear) o=0 ;;
     default-android) d=1 ;;
     default-macos) d=0 ;;
@@ -89,7 +94,7 @@ describe() {
   esac
   o=$(once_field "$v")
   case "$o" in
-    0) o=none ;; 1) o=Android ;; 2) o=macOS ;; 3) o=Ubuntu ;;
+    0) o=none ;; 1) o=Android ;; 2) o=macOS ;; 3) o=Ubuntu ;; 4) o="maintenance Linux" ;;
   esac
   echo "flag $(printf '0x%02x' "$v"): default $d, next boot once: $o"
 }
@@ -164,7 +169,7 @@ rd() {
 
 reqnum() {
   case "$1" in once-android) echo 1;; once-macos) echo 2;; once-clear) echo 3;; default-android) echo 4;; default-macos) echo 5;;
-    reset) echo 6;; once-ubuntu) echo 7;; default-ubuntu) echo 8;; once-windows) echo 9;; default-windows) echo 10;;
+    reset) echo 6;; once-ubuntu) echo 7;; default-ubuntu) echo 8;; once-windows) echo 9;; default-windows) echo 10;; once-maintenance) echo 11;;
     *) return 1;; esac
 }
 
