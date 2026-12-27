@@ -4,14 +4,19 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Copied whole, by a memcpy that knows of two bytes and no more, as a loader copies a vector of bfloats.
+struct Five { ushort v[5]; };
+
 kernel void tile_fields(device const uchar *in [[buffer(0)]], device uint *out [[buffer(1)]],
                         device const uint &step [[buffer(2)]], uint lane [[thread_index_in_threadgroup]])
 {
-    threadgroup uint words[80];
+    threadgroup uint words[104];
     for (uint i = 0; i < 8; i++)
         words[lane * 8 + i] = 0xa5a5a5a5;
     words[64 + lane] = 0x5a5a5a5a;
     words[72 + lane] = 0x5a5a5a5a;
+    for (uint i = 0; i < 3; i++)
+        words[80 + lane * 3 + i] = 0x5a5a5a5a;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     threadgroup half *halves = reinterpret_cast<threadgroup half *>(words);
@@ -38,10 +43,15 @@ kernel void tile_fields(device const uchar *in [[buffer(0)]], device uint *out [
     // Words 72 to 79: the upper half of a float, as a bfloat is stored, above one of another thread's.
     shorts[144 + lane * 2 + 1] = as_type<ushort2>(float(in[lane * 4]) * 1.1f).y;
     shorts[144 + (lane ^ 1) * 2] = as_type<ushort2>(float(in[lane * 4 + 1]) * 1.1f).y;
+    // Words 80 to 103: five halves a thread from an even or an odd half on, from an odd half of the buffer.
+    *reinterpret_cast<threadgroup Five *>(shorts + 160 + lane * 6 + (lane & 1)) =
+        *reinterpret_cast<device const Five *>(in + 2 + lane * 2);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint i = 0; i < 8; i++)
         out[lane * 8 + i] = words[lane * 8 + i];
     out[64 + lane] = words[64 + lane];
     out[72 + lane] = words[72 + lane];
+    for (uint i = 0; i < 3; i++)
+        out[80 + lane * 3 + i] = words[80 + lane * 3 + i];
 }

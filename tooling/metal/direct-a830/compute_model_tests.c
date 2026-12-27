@@ -297,12 +297,12 @@ tile_fields(const char *path)
    unsigned wrong = 0;
    for (unsigned run = 0; run < 6; ++run) {
       const struct kernel k = build(path, "tile_fields", local, run & 1 ? UINT32_MAX : 0, 0, NULL, 0);
-      uint32_t step = run / 2, out[80], want[80];
+      uint32_t step = run / 2, out[104], want[104];
       uint8_t in[32];
       for (unsigned i = 0; i < ARRAY_SIZE(in); ++i)
          in[i] = 0x35 + 0x4b * i;
       memset(want, 0xa5, 64 * 4);
-      memset(want + 64, 0x5a, 16 * 4);
+      memset(want + 64, 0x5a, 40 * 4);
       uint16_t *const shorts = (uint16_t *)want;
       uint8_t *const bytes = (uint8_t *)want;
       for (unsigned lane = 0; lane < 8; ++lane) {
@@ -319,6 +319,7 @@ tile_fields(const char *path)
          bytes[272 + lane] = 0x30 + lane;
          shorts[144 + lane * 2 + 1] = fui(in[lane * 4] * 1.1f) >> 16;
          shorts[144 + (lane ^ 1) * 2] = fui(in[lane * 4 + 1] * 1.1f) >> 16;
+         memcpy(&shorts[160 + lane * 6 + (lane & 1)], in + 2 + lane * 2, 10);
       }
       memset(out, 0xff, sizeof(out));
       model_begin(&m, received, k.subgroup, k.views);

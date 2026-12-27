@@ -77,9 +77,17 @@ tile_field_shift(nir_def *shift, unsigned width)
                 (value == 24 && tile_literal(tile_operand(x, nir_op_ishl, 1), &by) && by == 3 &&
                  tile_even_byte(tile_operand(x, nir_op_ishl, 0)));
       }
-   if (!tile_literal(tile_operand(shift, nir_op_ishl, 1), &value) || value != 3)
+   if (!tile_literal(tile_operand(shift, nir_op_ishl, 1), &value))
       return false;
    nir_def *byte = tile_operand(shift, nir_op_ishl, 0);
+   if (value != 3) {
+      /* (y & 1) << 4: the bits of a place counted in halves. */
+      const unsigned by = value & 31;
+      for (unsigned i = 0; i < 2; ++i)
+         if (tile_literal(tile_operand(byte, nir_op_iand, i), &value))
+            return !((uint64_t)value << by & ~(uint64_t)(32 - width));
+      return false;
+   }
    for (unsigned i = 0; i < 2; ++i)
       if (tile_literal(tile_operand(byte, nir_op_iand, i), &value))
          return !(value & ~(4 - width / 8)) || (value == 3 && tile_even_byte(tile_operand(byte, nir_op_iand, !i)));
