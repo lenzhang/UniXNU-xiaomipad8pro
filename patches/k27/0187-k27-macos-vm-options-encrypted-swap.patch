@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 14:00:00 +0800
+Subject: [PATCH] k27 0187: the VM options of a Mac: swap is encrypted, jetsam and the freezer go
+
+What the tablet lost: this kernel swaps (vm_compressor_mode 4, the OSX default), but MASTER.arm64.bcm2837 kept the
+VM_BASE of MASTER.arm64.iPhoneOS, which has no encrypted_swap. vm_swap_encrypt() was not in the kernel, so the
+compressed pages of every process went to /System/Volumes/VM/swapfile* in plaintext, while vm.swapusage reads
+"(encrypted)" in any build. CONFIG_FREEZE only asked for protection class C on the file. CONFIG_JETSAM killed
+processes at iOS thresholds while swap was free, and turned swapping off (compressor_needs_to_swap()) when the pool
+was nearly full.
+
+VM_BASE is now the one of MASTER.arm64.MacOSX. Every segment is encrypted before vm_swap_put() (AES-XTS from
+corecrypto, two 256-bit keys from cc_rand_generate() made at the first swap-out of a boot, never stored) and
+decrypted after it is read back or when its write fails. There is no path that writes one unencrypted: a key or
+cipher that cannot be set up stops the kernel at the assertion ahead of the write, as on a Mac.
+
+k27 0122 gave a jetsam kernel a Mac's pageout balance by a boot argument. Without CONFIG_JETSAM that is the only
+balance there is (divisors 27 and 36, no file-cache override), so its argument and its branches go, and the
+CONFIG_JETSAM blocks read as Apple wrote them. The arguments of 0123 and 0137 move out of CONFIG_VPS_DYNAMIC_PRIO,
+which is gone too.
+
+SPDX-License-Identifier: APSL-2.0
+Origin: yzddmr6/onepluspad-2pro-macos 129356f7989673dd9fb6b5dd8068536587d4580c
+  kernel/patches/xnu-12377.121.6/local/config-adopt-macos-vm-options-and-encrypted-swap.patch
+  (author snwct; read at 8ba1bacd308cd8c9f370867ffa0f331450a854c4), which also drops the
+  vm-macos-pageout-balance.patch of 613ffad7dee2a08f7fd848b87bbac38260ba89b7.
+Piano: the 0122, 0123 and 0137 lines of vm_pageout.c.
+
+---
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 07b707e..fe327eb 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -14,7 +14,8 @@
+ #  BCM2837 (non-Apple ARMv8 SoC) configuration: MASTER.arm64.iPhoneOS of
+ #  this release without the Apple CPU counters (Apple PMU registers) and
+ #  without paravirtualization. Resource sizing follows arm64.MacOSX. It keeps the PPL-era pmap (config_pmap_ppl);
+-#  doconf is never given -sptm or -exclaves for this SoC.
++#  doconf is never given -sptm or -exclaves for this SoC. The VM options are those of arm64.MacOSX: they are
++#  operating system policy, not properties of the SoC.
+ #
+ ######################################################################
+ #
+@@ -88,7 +89,7 @@
+ #  VM_EXTRA =       [ ]
+ #  VM_EXTRA_DEV =   [ ]
+ #endif /* MASTER_CONFIG_ENABLE_KERNEL_TAG && MASTER_CONFIG_ENABLE_SPTM */
+-#  VM_BASE =        [ vps_dynamic_prio vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap config_deferred_reclaim config_map_ranges VM_EXTRA ]
++#  VM_BASE =        [ vm_pressure_events memorystatus config_code_decryption encrypted_swap config_deferred_reclaim VM_EXTRA ]
+ #  VM_RELEASE =     [ VM_BASE ]
+ #  VM_DEV =         [ VM_BASE dynamic_codesigning VM_EXTRA_DEV ]
+ #  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal VM_EXTRA_DEV ]
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+index 33d86be..f6ea602 100644
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -2855,7 +2855,9 @@ compressor_needs_to_swap()
+ 	/*
+ 	 * Thrashing detection disabled.
+ 	 */
++#if CONFIG_JETSAM
+ 	bool compressor_is_thrashing = false; /* port: still read after the label below */
++#endif /* CONFIG_JETSAM */
+ #else /* (XNU_TARGET_OS_OSX && __arm64__) */
+ 
+ 	bool compressor_is_thrashing = vm_compressor_is_thrashing();
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 17660f0..cecc6ad 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -163,17 +163,13 @@ extern void consider_vm_pressure_events(void);
+ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_scan_thread;
+ SECURITY_READ_ONLY_LATE(thread_t) vm_pageout_gc_thread;
+ sched_cond_atomic_t vm_pageout_gc_cond;
+-#if CONFIG_VPS_DYNAMIC_PRIO
+-#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
+-TUNABLE(bool, piano_vm_pageout_balance, "piano-vm-pageout-balance", true);
+-#endif
+-
+ #if XNU_TARGET_OS_OSX
+ TUNABLE(bool, piano_vm_4k_free_limits, "piano-vm-4k-free-limits", true);
+ /* piano (k27 0137): the memory budgets as shares of max_mem (vm/piano_vm_budget.h); =0 keeps the numbers before it */
+ TUNABLE(bool, piano_vm_budget, "piano-vm-budget", true);
+ #endif
+ 
++#if CONFIG_VPS_DYNAMIC_PRIO
+ TUNABLE(bool, vps_dynamic_priority_enabled, "vps_dynamic_priority_enabled", false);
+ #else
+ const bool vps_dynamic_priority_enabled = false;
+@@ -3165,11 +3161,7 @@ vps_choose_victim_page(vm_page_t *victim_page, int *anons_grabbed, boolean_t *gr
+ 
+ 	struct vm_pageout_queue *eq = &vm_pageout_queue_external;
+ 
+-	if (*grab_anonymous == TRUE && !VM_PAGE_Q_THROTTLED(eq)
+-#if XNU_TARGET_OS_OSX
+-	    && !piano_vm_pageout_balance
+-#endif
+-	    ) {
++	if (*grab_anonymous == TRUE && !VM_PAGE_Q_THROTTLED(eq)) {
+ 		if (vm_page_pageable_external_count >
+ 		    vm_pageout_state.vm_page_filecache_min) {
+ 			if ((vm_page_pageable_external_count *
+@@ -5880,17 +5872,8 @@ vm_pageout(void)
+ 	vm_pageout_state.vm_memory_pressure = 0;
+ 	vm_pageout_state.vm_page_filecache_min = 0;
+ #if CONFIG_JETSAM
+-#if XNU_TARGET_OS_OSX
+-	if (!piano_vm_pageout_balance) {
+-#endif
+-		vm_pageout_state.vm_page_filecache_min_divisor = 70;
+-		vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
+-#if XNU_TARGET_OS_OSX
+-	} else {
+-		vm_pageout_state.vm_page_filecache_min_divisor = 27;
+-		vm_pageout_state.vm_page_xpmapped_min_divisor = 36;
+-	}
+-#endif
++	vm_pageout_state.vm_page_filecache_min_divisor = 70;
++	vm_pageout_state.vm_page_xpmapped_min_divisor = 40;
+ #else
+ 	vm_pageout_state.vm_page_filecache_min_divisor = 27;
+ 	vm_pageout_state.vm_page_xpmapped_min_divisor = 36;

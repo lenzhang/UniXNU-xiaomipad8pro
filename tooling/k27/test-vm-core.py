@@ -76,33 +76,26 @@ int main(void) {
 
 
 class PageoutBalanceTests(KernelSourceTest):
-    def test_macos_divisors_and_legacy_jetsam_fallback(self):
+    def test_a_kernel_without_jetsam_has_the_macos_divisors(self):
+        """k27 0187 takes jetsam out of the port's options: XNU's own text then gives 27 and 36, not 70 and 40."""
         src = self.source('osfmk/vm/vm_pageout.c')
-        self.tunable(src, 'piano_vm_pageout_balance', 'piano-vm-pageout-balance')
-        self.assertRegex(src, r'if \(\*grab_anonymous == TRUE[^{}]+&& !piano_vm_pageout_balance')
         start = src.index('#if CONFIG_JETSAM', src.rindex('vm_pageout_state.vm_page_filecache_min = 0;'))
         end = src.index('\n#endif', src.index('#else\n\tvm_pageout_state.vm_page_filecache_min_divisor', start))
-        self.compile_and_run(r'''
+        for flags, filecache, xpmapped in (((), 27, 36), (('-DCONFIG_JETSAM=1',), 70, 40)):
+            with self.subTest(flags=flags):
+                self.compile_and_run(r'''
 #include <assert.h>
-#include <stdbool.h>
-#define CONFIG_JETSAM 1
 #define XNU_TARGET_OS_OSX 1
 static struct {
     int vm_page_filecache_min_divisor;
     int vm_page_xpmapped_min_divisor;
 } vm_pageout_state;
-static void set_divisors(bool piano_vm_pageout_balance) {
-''' + src[start:end + len('\n#endif')] + r'''
-}
 int main(void) {
-    set_divisors(false);
-    assert(vm_pageout_state.vm_page_filecache_min_divisor == 70);
-    assert(vm_pageout_state.vm_page_xpmapped_min_divisor == 40);
-    set_divisors(true);
-    assert(vm_pageout_state.vm_page_filecache_min_divisor == 27);
-    assert(vm_pageout_state.vm_page_xpmapped_min_divisor == 36);
-}
-''')
+''' + src[start:end + len('\n#endif')] + f'''
+    assert(vm_pageout_state.vm_page_filecache_min_divisor == {filecache});
+    assert(vm_pageout_state.vm_page_xpmapped_min_divisor == {xpmapped});
+}}
+''', *flags)
 
 
 class FreeLimitsTests(KernelSourceTest):
