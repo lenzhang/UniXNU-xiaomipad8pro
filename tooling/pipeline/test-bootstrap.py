@@ -157,6 +157,12 @@ class Bootstrap(unittest.TestCase):
             self.assertEqual(site['kernel_env']['LD_CLASSIC_SHA256'], inputs.describe(sample)['sha256'])
             self.assertEqual(site['collection_env']['KC_BASE'], site['kernel_env']['K273_KC'])
             self.assertNotIn('pads', site)
+            # A second developer can become the supplier without inheriting
+            # anything from the shell of the first developer.
+            with mock.patch.dict(os.environ, {}, clear=True):
+                next_sources = inputs.sources(self.root / '.config/piano/build-site.toml')
+            self.assertEqual(set(next_sources), set(json.loads(inputs.LOCK.read_text())))
+            self.assertEqual(next_sources['k27-kext-sdk.tar'], Path(site['env']['PIANO_K27_SDK']))
             check.reset_mock()
             blob = store / inputs.describe(sample)['sha256']
             blob.unlink()

@@ -18,12 +18,12 @@ MKBOOT = 'host-tools/aosp-mkbootimg-prefetched'
 
 
 def sources(site):
-    """Only build materials. Never walk a private checkout, env file, install kit or owner backup."""
+    """Only named build materials. Never copy a whole checkout, kit, env file or backup."""
     data = tomllib.loads(site.read_text())
     names = {'home': str(Path.home()), 'repo': data['repo'], 'work': data['work']}
 
     def path(section, key):
-        value = os.environ.get(key) or data.get(section, {})[key]
+        value = os.environ.get(key) or data.get(section, {}).get(key) or data.get('env', {})[key]
         for _ in range(2):  # site.toml permits {work} starting with {repo}
             value = re.sub(r'\{(\w+)\}', lambda m: names[m[1]], value)
         return Path(value).expanduser()
