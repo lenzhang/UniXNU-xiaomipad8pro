@@ -34,7 +34,7 @@ class FlashPmic {
 
   std::array<uint8_t, 256> reg{};
   unsigned writeAttempts = 0, writeFailures = 0, peakUa = 0;
-  bool denyWrites = false;
+  bool denyWrites = false, unplugged = false;
   struct WriteFault {
     unsigned attempt = 0;
     uint32_t status = 0;
@@ -46,7 +46,7 @@ class FlashPmic {
     return {this,
             [](void *ctx, uint8_t addr, uint8_t *out, unsigned bytes) {
               const auto &pmic = *static_cast<FlashPmic *>(ctx);
-              if (!pianospmi::validRange(addr, bytes)) return false;
+              if (pmic.unplugged || !pianospmi::validRange(addr, bytes)) return false;
               std::memcpy(out, pmic.reg.data() + addr, bytes);
               return true;
             },
@@ -95,8 +95,9 @@ class FlashPmic {
     }
     CHECK(offset == kChnlCmd && value == (uint32_t(uint8_t(value >> 4)) << 4));
     const bool failed = ++writeAttempts == fault.attempt;
-    status_ = denyWrites ? kStatusDone | pianospmi::kDenied : failed ? fault.status : kStatusDone;
-    if (denyWrites || (failed && !fault.applied)) return;
+    const bool denied = unplugged || denyWrites;
+    status_ = denied ? kStatusDone | pianospmi::kDenied : failed ? fault.status : kStatusDone;
+    if (denied || (failed && !fault.applied)) return;
     reg[uint8_t(value >> 4)] = data_;
     peakUa = std::max(peakUa, currentUa());
   }
@@ -439,6 +440,11 @@ void testConsoleRace()
     CHECK(host.queue(foreground, 100) && host.queue({}, 0) && !host.queue(foreground, 100));
     checkTeardown(pmic, torch, host.dispatch(8, foreground), Reason::user);
     CHECK(!host.dispatch(9, foreground).lit);
+
+    // An idle owner can disappear without any request to wake the worker.
+    CHECK(host.queue(foreground, 100) && host.dispatch(10, foreground).lit);
+    checkTeardown(pmic, torch, host.dispatch(11, next), Reason::user);
+    CHECK(!host.dispatch(12, foreground).lit);
   }
 }
 
@@ -457,6 +463,70 @@ void testForegroundTimeout()
   checkTeardown(pmic, torch, host.dispatch(1800001, foreground), Reason::timeout);
   const unsigned writes = pmic.writeAttempts;
   CHECK(!host.dispatch(1800002, foreground).lit && pmic.writeAttempts == writes);
+}
+
+void testForegroundFaults()
+{
+  // A disconnected LED on either Piano channel, a PMIC fault or a hot
+  // sample must also stop ordinary foreground work during a level change.
+  const struct { uint8_t reg, bits; Temperatures temperatures; Reason reason; } cases[] = {
+    {kRegStatus1, 0x02, {}, Reason::channelOpen},
+    {kRegStatus1, 0x08, {}, Reason::channelOpen},
+    {kRegStatus2, kSts2BclIbat, {}, Reason::pmicCurrent},
+    {kRegStatus2, kSts2Otst1, {}, Reason::pmicThermal},
+    {kRegIntRtSts, kRtFault, {}, Reason::pmicFault},
+    {kRegStatus2, 0, {.socValid = true, .socDeci = 850}, Reason::socHot},
+    {kRegStatus2, 0, {.batteryValid = true, .batteryCenti = 4500}, Reason::batteryHot},
+  };
+  for (const auto &[reg, bits, temperatures, reason] : cases) {
+    FlashPmic pmic;
+    Torch torch(pmic.bus(), {}, kDefaultMaxMa);
+    HostLifecycle host(torch, {{100, true, true}, {200, true, true}});
+    CHECK(host.queue(foreground, 100) && host.dispatch(1, foreground).lit);
+    CHECK(host.queue(foreground, 200));
+    pmic.reg[reg] = bits;
+    checkTeardown(pmic, torch, host.dispatch(2, foreground, temperatures), reason);
+    CHECK(pmic.peakUa == 100000);
+    pmic.reg[reg] = 0;
+    const unsigned writes = pmic.writeAttempts;
+    CHECK(host.queue(foreground, 200) && host.dispatch(3, foreground).reason == reason);
+    CHECK(!host.dispatch(60002, foreground).lit && pmic.writeAttempts == writes);
+    checkOff(pmic, torch);
+  }
+}
+
+void testUnpluggedBus()
+{
+  FlashPmic pmic;
+  Torch torch(pmic.bus(), {}, kDefaultMaxMa);
+  HostLifecycle host(torch, {{100, true, true}});
+  pmic.unplugged = true;
+  CHECK(host.queue(foreground, 100));
+  CHECK(host.dispatch(1, foreground).reason == Reason::statusUnreadable);
+  CHECK(!pmic.writeAttempts && !pmic.peakUa);
+  pmic.unplugged = false;
+  CHECK(!host.dispatch(2, foreground).lit && !pmic.writeAttempts);
+  checkOff(pmic, torch);
+
+  CHECK(host.queue(foreground, 100) && host.dispatch(3, foreground).lit);
+  CHECK(host.queue(foreground, 100));
+  pmic.unplugged = true;
+  const auto lost = host.stop(4, StopEvent::clientDisconnect);
+  CHECK(!lost.lit && !lost.steps.ok && torch.needsOff() && pmic.writeFailures > 0);
+  // Model a powered controller behind an unreachable bus. Software OFF
+  // cannot clear a latch while every write fails.
+  CHECK(pmic.currentUa() == 100000);
+  char state[128];
+  torch.describe(4, state, sizeof state);
+  CHECK(std::strstr(state, "off unconfirmed") == state);
+  const Owner next{2, 2};
+  CHECK(!host.dispatch(5, next).steps.ok && torch.needsOff());
+  CHECK(host.queue(next, 100));
+  pmic.unplugged = false;
+  checkTeardown(pmic, torch, host.dispatch(6, next), Reason::writeFailed);
+  const unsigned writes = pmic.writeAttempts;
+  CHECK(!host.dispatch(60006, next).lit && pmic.writeAttempts == writes);
+  checkOff(pmic, torch);
 }
 
 void testBootOff()
@@ -509,6 +579,8 @@ int main()
   testForegroundLevels();
   testConsoleRace();
   testForegroundTimeout();
+  testForegroundFaults();
+  testUnpluggedBus();
   testBootOff();
   testLifecycleTeardown();
   if (failures) return 1;
