@@ -41,15 +41,7 @@ static inline int pf_uc_method_index(uint32_t selector)
 #ifdef __cplusplus
 class IOMemoryDescriptor;
 
-/* One prepared invoke arg: inline (bounce) or a mapped buffer (memory). */
-struct PfKernArg {
-    uint8_t *bounce;             // inline: kernel memory with the input bytes (receives the output bytes when output)
-    uint64_t length;
-    uint64_t dsp;                // mapped: the buffer's DSP address
-    IOMemoryDescriptor *memory;  // mapped: the buffer, retained by the caller for the call's length
-    uint8_t output;              // the DSP writes this arg
-};
-
+struct PfKernArg;   // PianoFastrpcInline.h
 struct PfClient;
 PfClient *pf_uc_open();
 /* Ends the client's calls and its DSP process, and gives its buffers back. The object stays for calls still returning. */

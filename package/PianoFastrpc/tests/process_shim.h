@@ -166,9 +166,11 @@ inline void procshim_free(void *memory) {
 #define IOMallocData(bytes) procshim_alloc(bytes)
 #define IOFreeData(memory, bytes) procshim_free(memory)
 // The driver's barrier before a message is sent and after its answer: a case can hold the next one there.
+inline thread_local unsigned barriers;
 inline std::mutex barrierLock;
 inline std::function<void()> atBarrier;
 static inline void dmaBarrier() {
+    ++barriers;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     std::function<void()> held;
     {std::lock_guard<std::mutex> guard(barrierLock); held.swap(atBarrier);}
@@ -176,10 +178,65 @@ static inline void dmaBarrier() {
 }
 
 // ---- the DSP's memory ----
+using task_t = procshim::Task *;
+using IODirection = unsigned;
+using IOReturn = int;
+enum {kIODirectionIn = 1, kIODirectionOut = 2, kIOReturnSuccess = 0, kIOReturnTimeout = -1};
+namespace procshim {
+inline std::atomic<int> userDescriptors, prepared;
+inline std::atomic<uint64_t> readBytes, writtenBytes;
+inline thread_local IODirection shortCopy, failPrepare;
+inline thread_local std::function<void()> onPrepare;
+}
 class IOMemoryDescriptor {
+    void *address = nullptr;
+    IOByteCount length = 0;
+    IODirection direction = 0;
+    bool wired = false;
     std::atomic<int> references{1};
 public:
-    virtual ~IOMemoryDescriptor() {}
+    virtual ~IOMemoryDescriptor() {
+        procshim::rule(!wired, "user pages left prepared");
+        if (address) --procshim::userDescriptors;
+    }
+    static IOMemoryDescriptor *withAddressRange(uint64_t user, uint64_t bytes, IODirection dir, task_t task) {
+        procshim::rule(task && task == procshim::current->task, "wrong user task");
+        procshim::rule(procshim::held.empty(), "user access while locked");
+        if (!user) return nullptr;
+        auto *md = new IOMemoryDescriptor;
+        md->address = reinterpret_cast<void *>(user);
+        md->length = bytes;
+        md->direction = dir;
+        ++procshim::userDescriptors;
+        return md;
+    }
+    IOReturn prepare(IODirection dir) {
+        procshim::rule(dir == direction && !wired, "bad prepare");
+        if (procshim::onPrepare) procshim::onPrepare();
+        if (dir == procshim::failPrepare) return kIOReturnTimeout;
+        ++procshim::prepared;
+        wired = true;
+        return 0;
+    }
+    void complete(IODirection dir) {
+        procshim::rule(dir == direction && wired, "bad complete");
+        --procshim::prepared;
+        wired = false;
+    }
+    IOByteCount readBytes(IOByteCount off, void *slot, IOByteCount bytes) {
+        procshim::rule(!off && length == bytes && wired && direction == kIODirectionOut, "bad read");
+        bytes -= direction == procshim::shortCopy;
+        memcpy(slot, address, bytes);
+        procshim::readBytes += bytes;
+        return bytes;
+    }
+    IOByteCount writeBytes(IOByteCount off, const void *slot, IOByteCount bytes) {
+        procshim::rule(!off && length == bytes && wired && direction == kIODirectionIn, "bad write");
+        bytes -= direction == procshim::shortCopy;
+        memcpy(address, slot, bytes);
+        procshim::writtenBytes += bytes;
+        return bytes;
+    }
     void retain() {procshim::rule(references++ > 0, "a dead descriptor is retained");}
     void release() {
         procshim::mayBlock("releases memory under the innermost lock");

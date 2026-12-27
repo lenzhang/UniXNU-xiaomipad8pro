@@ -41,6 +41,7 @@ extern "C" {
 #include "PianoFastrpcFiles.h"
 #include "PianoFastrpcPool.h"
 #include "PianoFastrpcReply.h"
+#include "PianoFastrpcInline.h"
 
 namespace {
 constexpr uint32_t kMaxArgs = PF_INVOKE_MAX_ARGS;
@@ -68,6 +69,7 @@ struct PfMessage {
     int32_t ended;               // the errno that ends the wait without an answer
     PfMessageKind kind;
     bool driver;                 // for the DSP's root process: neither its client nor the end of the process ends the wait
+    bool dispatching;            // past the last locked check before GLINK, including a synchronous response
     bool sent;
     bool late;                   // its caller has left. The DSP may still use the pages
     uint32_t id, slot;
@@ -297,7 +299,9 @@ int enterTable(PfMessage *m, uint64_t bytes, bool client) {
         to->tidSlots |= 1ull << slot;
         gMessages[id] = m;
         ++p->refs;
-        ++p->busy;
+        // A user copy can fault. Its message owns a process reference and its span, but teardown
+        // need only drain actual sends. failProcessLocked cancels any still building their payload.
+        if (m->driver) ++p->busy;
         if (m->kind == PF_MESSAGE_CREATE) p->created = p->createOpen = true;
         if (release) p->releasing = true;
     }
@@ -306,12 +310,18 @@ int enterTable(PfMessage *m, uint64_t bytes, bool client) {
 }
 
 // Builds the payload and sends the message; an errno says that it was not sent and has left nothing with the DSP.
-int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, const PfWireArg *args, uint32_t n) {
+int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t n, const PfKernArg *user) {
     PfProcess *const from = memory(m);
     uint8_t *const payload = from->view + m->offset;
     const uint64_t address = arenaDsp(from, m->offset);
-    const int64_t used = pf_wire_build(payload, m->bytes, address, args, n, sc);
+    const int64_t used = user ? pf_wire_layout(payload, m->bytes, address, args, n, sc)
+                              : pf_wire_build(payload, m->bytes, address, args, n, sc);
     if (used < 0) return EINVAL;
+    for (uint32_t i = 0; user && i < n; ++i) {
+        if (args[i].mapped || args[i].output || !args[i].length) continue;
+        const int rc = user[i].transfer(const_cast<void *>(args[i].bytes));
+        if (rc) return rc;
+    }
     pf_dma_zero(payload + used, m->bytes - (uint64_t)used);  // page tail, after the builder filled metadata, gaps and body
     uint8_t wire[PF_MSG_BYTES];
     const uint32_t to = m->driver ? 0 : m->process->id;
@@ -328,6 +338,10 @@ int sendMessage(PfMessage *m, uint32_t handle, uint32_t sc, const PfWireArg *arg
     IOLockLock(gSendLock);
     IOLockLock(gBigLock);
     const int ended = m->ended;
+    if (!ended) {
+        m->dispatching = true;
+        if (!m->driver) ++m->process->busy;
+    }
     IOLockUnlock(gBigLock);
     const int rc = ended ? 0 : piano_cdsp_glink_send(PF_CHANNEL_NAME, wire, PF_MSG_BYTES);
     IOLockUnlock(gSendLock);
@@ -384,11 +398,11 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
         rules.args[i].memory->retain();
         m->pins[i] = rules.args[i].memory;
     }
-    rc = sendMessage(m, handle, sc, n ? args : &none, n);
+    rc = sendMessage(m, handle, sc, n ? args : &none, n, rules.args);
 
     IOLockLock(gBigLock);
     m->sent = !rc;
-    if (!m->driver) leaveBusyLocked(p);
+    if (!m->driver && m->dispatching) leaveBusyLocked(p);
     if (!rc) {
         ++p->waiting;
         rc = waitLocked(m, rules);
@@ -396,7 +410,9 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
     }
     if (m->driver) leaveBusyLocked(p);
     ++p->calls;
-    if (rc == ETIMEDOUT) {++p->timeouts; ++gFacts.timeouts;}
+    // A local descriptor failure is not a DSP timeout or a reason to touch the bank fault registers.
+    const bool transportError = rc && (!rules.client || m->dispatching || m->ended);
+    if (transportError && rc == ETIMEDOUT) {++p->timeouts; ++gFacts.timeouts;}
     const uint64_t context = m->reply.context;
     const int32_t value = m->reply.value;
     // The driver's own payloads go with the channel, as Linux's do. All others wait for the proof of the process's end.
@@ -410,11 +426,17 @@ int invoke(PfProcess *p, uint32_t handle, uint32_t sc, PfWireArg *args, uint32_t
 
     if (!rc) {
         dmaBarrier();
-        pf_wire_read_outputs(memory(m)->view + m->offset, n ? args : &none, n);
+        // The span remains ours until freeMessage. Use only the saved kernel slots, never DSP-returned pointers.
+        if (rules.args) {
+            for (uint32_t i = 0; !rc && i < n; ++i) {
+                if (!args[i].mapped && args[i].output && args[i].length)
+                    rc = rules.args[i].transfer(const_cast<void *>(args[i].bytes));
+            }
+        } else pf_wire_read_outputs(memory(m)->view + m->offset, n ? args : &none, n);
         *status = value;
     }
     if (!keep) freeMessage(m);      // a kept one is the table's: its late answer can have freed it already
-    if (rc) {
+    if (transportError) {
         pf_say("invoke: error %d: client %u handle %u sc %#x ctx %llx%s", rc, p->id, handle, sc,
                (unsigned long long)context, keep ? " (its memory waits for the late answer)" : "");
         pf_dma_check_fault();
@@ -464,7 +486,7 @@ void receiveResponse(void *, const uint8_t *data, uint32_t length) {
         m->next = gAnsweredLate;
         gAnsweredLate = m;
         wakeWorkerLocked();
-    } else if (m && m->reply.complete(context, value)) {
+    } else if (m && m->dispatching && m->reply.complete(context, value)) {
         IOLockWakeup(gBigLock, m, false);
     }
     IOLockUnlock(gBigLock);
@@ -1328,7 +1350,7 @@ int pf_uc_invoke(PfClient *client, uint32_t handle, uint32_t sc, const PfKernArg
     }
     for (uint32_t i = 0; i < n; ++i) {
         if (args[i].memory) wire[i] = (PfWireArg){args[i].dsp, nullptr, args[i].length, 1, args[i].output};
-        else wire[i] = (PfWireArg){0, args[i].bounce, args[i].length, 0, args[i].output};
+        else wire[i] = (PfWireArg){0, nullptr, args[i].length, 0, args[i].output};
     }
     IOLockLock(gBigLock);
     if (++gFacts.calls > gFacts.calls_max) gFacts.calls_max = gFacts.calls;

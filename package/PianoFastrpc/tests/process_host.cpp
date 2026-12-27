@@ -36,7 +36,10 @@ template<class Condition> static bool eventually(Condition c, int ms = 4 * kTime
 // ---- what PianoFastrpc.cpp gives ----
 static std::atomic<int> openFiles, readDelay, missingFiles, readers;
 static std::atomic<bool> readsHeld;                     // a library's file is read: the reverse call stays in service
+static std::atomic<unsigned> traces, errorsLogged;
 void pf_say(const char *format, ...) {
+    if (!strncmp(format, "invoke: client ", 15)) ++traces;
+    if (!strncmp(format, "invoke: error ", 14)) ++errorsLogged;
     static const bool print = getenv("PF_TEST_LOG");
     procshim::mayBlock("logs under the innermost lock");
     if (!print) return;
@@ -109,6 +112,7 @@ static void idleAt(int line) {
                (long long)(procshim::memoryBytes() - idleBytes), (long long)(procshim::objects - idleObjects));
     check(quiet, line, "everything is back at idle");
     check(!dspProcesses(), line, "the DSP has no process left");
+    check(!procshim::userDescriptors && !procshim::prepared, line, "all inline mappings released");
     check(!openFiles, line, "no file is open");
     check(!cdsp->broken, line, "the driver kept the DSP's rules");
     check(!procshim::memory.faults, line, "the DSP met no missing page");
@@ -159,7 +163,7 @@ struct Client {
         uint32_t n = 0, outs = 0;
         int rc = 0;
         for (const Data &d : data) {
-            args[n] = {static_cast<uint8_t *>(d.bytes), d.length, 0, nullptr, (uint8_t)d.output};
+            args[n] = {&task, (uintptr_t)d.bytes, d.length, 0, nullptr, (uint8_t)d.output};
             if (d.buffer) rc = pf_uc_buffer_pin(uc, d.buffer, d.length, &args[n].dsp, &args[n].memory);
             if (rc) break;
             outs += d.output;
@@ -297,6 +301,71 @@ struct Session {
 };
 
 // ---- the cases ----
+// The client's buffers may be retired while an earlier call is on the DSP. An independent
+// call must finish first, without reclaiming that payload or confusing its completion.
+static void directCopies() {
+    Client a;
+    const int module = a.open("echo");
+    CHECK(module > 0);
+    const unsigned before = traces, faults = procshim::faultChecks, timeouts = facts().timeouts;
+    uint8_t in[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8}, out[9] = {};
+    int32_t status = -1;
+    const auto echo = [&] {
+        return a.invoke(module, dsp::ECHO, {{in + 1, 7, false}, {out + 1, 7, true}}, &status);
+    };
+    const unsigned first = barriers;
+    unsigned transfers = 0;
+    procshim::onPrepare = [&] {CHECK_EQ(barriers, first + 2 * transfers++);};
+    CHECK_EQ(echo(), 0);
+    procshim::onPrepare = {};
+    CHECK_EQ(transfers, 2);
+    CHECK_EQ(barriers, first + 2);
+    CHECK_EQ(status, 0);
+    CHECK_EQ(out[0] | out[8], 0);
+    for (int i = 1; i <= 7; ++i) CHECK_EQ(out[i], in[i] + 1);
+    CHECK_EQ(traces, before);
+
+    // A failed or short input publishes nothing. A failed output retires the already answered call.
+    for (const auto direction : {kIODirectionOut, kIODirectionIn}) {
+        const unsigned start = barriers;
+        procshim::failPrepare = direction;
+        CHECK_EQ(echo(), ETIMEDOUT);
+        procshim::failPrepare = 0;
+        procshim::shortCopy = direction;
+        CHECK_EQ(echo(), EIO);
+        procshim::shortCopy = 0;
+        CHECK_EQ(barriers - start, direction == kIODirectionOut ? 0 : 4);
+        CHECK_EQ(procshim::userDescriptors, 0);
+        CHECK_EQ(procshim::prepared, 0);
+    }
+    CHECK_EQ(procshim::faultChecks, faults);
+    CHECK_EQ(facts().timeouts, timeouts);
+    cdsp->slowHeld = 1;
+    std::atomic<int> slow{-1};
+    std::thread call([&] {slow = a.echo(module, 129, 0);});
+    CHECK(eventually([] {return !cdsp->slowHeld;}));
+    CHECK_EQ(procshim::userDescriptors, 0);
+    CHECK_EQ(echo(), 0);
+    CHECK_EQ(slow, -1);
+    cdsp->sync([] {if (cdsp->heldSlow) cdsp->heldSlow();});
+    call.join();
+    CHECK_EQ(slow, 0);
+
+    // A task fault before send does not hold teardown open. Its old request cannot reach a reused id.
+    std::atomic<bool> paused{false}, resume{false};
+    std::thread staging([&] {
+        procshim::onPrepare = [&] {paused = true; CHECK(eventually([&] {return resume.load();}));};
+        CHECK_EQ(a.echo(module), ECONNRESET);
+    });
+    CHECK(eventually([&] {return paused.load();}));
+    CHECK_EQ(pf_uc_end_process(a.uc), 0);
+    const int next = a.open("echo");
+    CHECK_EQ(a.echo(next), 0);
+    resume = true;
+    staging.join();
+    CHECK_EQ(a.echo(next), 0);
+}
+
 static void lifecycle() {
     const PfProcessFacts before = facts();
     CHECK(pf_process_serving());
@@ -783,10 +852,11 @@ static void lateAnswers() {
     const int buffer = a.buffer(1 << 20);
     std::vector<uint8_t> in(1 << 20);
     int32_t status = 0;
-    const unsigned looked = procshim::faultChecks;
+    const unsigned looked = procshim::faultChecks, logged = errorsLogged;
     cdsp->slowHeld = 1;                                 // the DSP answers when the case lets it, long after the caller left
     CHECK_EQ(a.invoke((uint32_t)module, dsp::SLOW, {{in.data(), in.size(), false}, {nullptr, 1 << 20, true, buffer}}, &status, 100),
              ETIMEDOUT);
+    CHECK(errorsLogged > logged);
     CHECK(procshim::faultChecks > looked);              // a DSP fault can be behind it
     CHECK_EQ(pf_uc_free_buffer(a.uc, buffer), 0);
     CHECK(used() >= quiet + (1 << 20));
@@ -1413,7 +1483,7 @@ int main(int argc, char **argv) {
         {"cycles", cycles}, {"replaced", replaced}, {"unconfirmed", unconfirmed}, {"wedged", wedged}, {"lateCreate", lateCreate},
         {"lateAnswers", lateAnswers}, {"fullTable", fullTable}, {"manyQueries", manyQueries}, {"fullDriver", fullDriver},
         {"siege", siege}, {"busyTable", busyTable}, {"ownCalls", ownCalls}, {"unsent", unsent}, {"sameId", sameId}, {"oldLibrary", oldLibrary}, {"lateNotice", lateNotice}, {"restarts", restarts},
-        {"restartBeforeSend", restartBeforeSend},
+        {"restartBeforeSend", restartBeforeSend}, {"directCopies", directCopies},
         {"shortages", shortages}, {"storm", storm}, {"noAddress", noAddress}, {"unconfirmedMemory", unconfirmedMemory},
     };
     for (const auto &c : cases) {

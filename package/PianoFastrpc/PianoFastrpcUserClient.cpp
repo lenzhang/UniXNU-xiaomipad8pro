@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoFastrpcUserClient.cpp: the userland entry (the NPU lane's S3). The mainline ioctl semantics, selector per
-// ioctl; the user memory of inline args is bounced through IOMemoryDescriptors of the calling task; a buffer is mapped
+// ioctl; the user memory of inline args is copied directly to/from payload slots through IOMemoryDescriptors of the calling task; a buffer is mapped
 // with IOConnectMapMemory64(type = handle) through clientMemoryForType. Everything below runs on the caller's thread;
 // the kernel side (PianoFastrpcProcess.cpp's pf_uc_*) has the locks and the client's DSP process.
 // An invoke's wait option is an 8-byte trailer after the args that is present exactly when the structure's size says so.
@@ -11,7 +11,7 @@
 #include <IOKit/IOKitKeys.h>
 #include <sys/errno.h>
 #include <string.h>
-#include "PianoFastrpcUser.h"
+#include "PianoFastrpcInline.h"
 #include "PianoFastrpcPlan.h"
 #include "PianoFastrpcWire.h"
 
@@ -49,29 +49,6 @@ struct PfUcSimpleOut {int32_t rc; uint32_t value;};
 struct PfUcMemMapIn {int32_t fd; uint32_t flags; uint64_t offset; uint64_t length;};
 struct PfUcMemMapOut {int32_t rc; uint32_t dsp; uint64_t vaddrout;};   // dsp: the DSP's status when it refused
 struct PfUcMemUnmapIn {int32_t fd; uint32_t pad; uint64_t vaddrout; uint64_t length;};
-
-enum class BounceCopy {FromUser, ToUser};
-
-// IOKit directions are relative to the device. Reading user pages needs Out;
-// writing them needs In, which also requires a writable user VM mapping.
-static IOReturn bounce(task_t task, uint64_t userAddr, uint32_t len, void *kbuf, BounceCopy copy) {
-    if (!len) return kIOReturnSuccess;
-    const IODirection direction = copy == BounceCopy::FromUser ? kIODirectionOut : kIODirectionIn;
-    IOMemoryDescriptor *md =
-        IOMemoryDescriptor::withAddressRange(userAddr, len, direction, task);
-    if (!md) return EINVAL;
-    IOReturn rc = md->prepare(direction);
-    if (rc == kIOReturnSuccess) {
-        const IOByteCount copied = copy == BounceCopy::FromUser ? md->readBytes(0, kbuf, len)
-                                                               : md->writeBytes(0, kbuf, len);
-        if (copied != len) rc = EIO;
-        md->complete(direction);
-    }
-    md->release();
-    return rc;
-}
-
-static int ucErr(IOReturn r) {return r == kIOReturnSuccess ? 0 : r == kIOReturnTimeout ? ETIMEDOUT : EIO;}
 
 // The errnos a caller acts on (transport_ioconnect.c's krErr is the other half); the rest are kIOReturnError.
 static IOReturn ioReturn(int rc) {
@@ -115,8 +92,7 @@ static IOReturn parseInvoke(IOExternalMethodArguments *args, const PfUcInvokeIn 
 }
 
 // Each arg becomes a kern arg. A mapped buffer keeps its descriptor for the invoke's life, so its pages are nobody else's
-// even when its handle is freed meanwhile; an inline one gets its bounce, and the inline lengths together stay inside the
-// payload zone.
+// even when its handle is freed meanwhile. Inline addresses stay private to the calling thread.
 static int stageInvoke(task_t task, PfClient *client, const PfUcInvokeIn *in, PfUcScratch *scratch) {
     int rc = 0;
     uint64_t inlineBytes = 0;
@@ -134,29 +110,9 @@ static int stageInvoke(task_t task, PfClient *client, const PfUcInvokeIn *in, Pf
         }
         if (arg.length > PF_PAYLOAD_ZONE_BYTES - inlineBytes) {rc = EINVAL; break;}
         inlineBytes += arg.length;
-        if (!arg.length) continue;
-        kern.bounce = static_cast<uint8_t *>(IOMallocData(arg.length));
-        if (!kern.bounce) {rc = ENOMEM; break;}
+        kern.task = task;
+        kern.user = arg.ptr;
         kern.length = arg.length;
-        if (!kern.output) {
-            rc = ucErr(bounce(task, arg.ptr, (uint32_t)arg.length, kern.bounce, BounceCopy::FromUser));
-            if (rc) break;
-        }
-    }
-    return rc;
-}
-
-// After the invoke (or a failed staging): the inline outputs go back to the caller unless the transport failed,
-// then the bounces and the retained descriptors are released.
-static int finishInvoke(task_t task, const PfUcInvokeIn *in, PfUcScratch *scratch, int rc) {
-    for (uint32_t i = 0; !rc && i < in->n; ++i) {
-        const PfKernArg &kern = scratch->kern[i];
-        if (kern.output && kern.bounce)
-            rc = ucErr(bounce(task, in->args[i].ptr, (uint32_t)kern.length, kern.bounce, BounceCopy::ToUser));
-    }
-    for (const PfKernArg &kern : scratch->kern) {
-        if (kern.memory) kern.memory->release();
-        if (kern.bounce) IOFreeData(kern.bounce, kern.length);
     }
     return rc;
 }
@@ -175,7 +131,7 @@ IOReturn PianoFastrpcUserClient::methodInvoke(PianoFastrpcUserClient *self, void
     if (!rc)
         rc = pf_uc_invoke(self->fClient, in->handle, in->sc, scratch->kern, in->n, scratch->wire, &out.retval,
                           wait ? opt.timeoutMs : PF_UC_INVOKE_MS);
-    rc = finishInvoke(self->fTask, in, scratch, rc);
+    for (const PfKernArg &arg : scratch->kern) if (arg.memory) arg.memory->release();
     IOFreeType(scratch, PfUcScratch);
     if (rc) out.retval = -rc;
     return reply(args, &out, sizeof out, rc);
