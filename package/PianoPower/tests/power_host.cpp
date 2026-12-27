@@ -1624,10 +1624,10 @@ static void testMcaCodec()
   put32(resp + 20, 1);
   CHECK(piano_mca_receive(&m, resp, sizeof resp) == McaAnswer);
   CHECK(piano_mca_has(&m, McaBusVoltage) && m.value[McaBusVoltage] == 5000000);
-  // A notification starts another cycle once this one ends.
+  // Only the worker schedules a notification refresh.
   uint8_t notify[16] = {};
   put32(notify, PIANO_MCA_OWNER); put32(notify + 4, PIANO_MCA_TYPE_NOTIFY);
-  CHECK(piano_mca_receive(&m, notify, sizeof notify) == McaNotified && m.refresh_wanted);
+  CHECK(piano_mca_receive(&m, notify, sizeof notify) == McaNotified && !m.refresh_wanted);
   // A timeout skips the field.
   CHECK(piano_mca_next(&m, out) && le32(out + 12) == PIANO_MCA_BUS_CURRENT);
   piano_mca_timeout(&m);

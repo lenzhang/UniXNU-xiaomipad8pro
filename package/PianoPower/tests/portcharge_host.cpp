@@ -26,6 +26,7 @@
 #include "ChargeMipps.h"
 #include "ChargeLink.h"
 #include "ChargeHistory.h"
+#include "BatteryTelemetry.h"
 #include "GaugeAlerts.h"
 #include "UsbcObservation.h"
 #include "UsbcRelay.h"
@@ -81,7 +82,8 @@ __attribute__((format(printf, 1, 2))) void note(const char *fmt, ...)
   if (gVerbose) std::printf("%8llu %s\n", (unsigned long long)gNow, line);
 }
 
-struct Args {bool mipps = true, reverseVbus = false, sourceLease = false; uint32_t ucsi = 0, writeMs = 3000;} gArgs;
+[[maybe_unused]] static void pianoBatteryInvalidate() {}
+struct Args {bool ps = true, mipps = true, reverseVbus = false, sourceLease = false; uint32_t ucsi = 0, writeMs = 3000;} gArgs;
 [[maybe_unused]] char gMippsText[200];
 [[maybe_unused]] PianoMippsKeys gMippsKeys;
 PianoMipps gMipps;
@@ -188,6 +190,7 @@ class PianoPower {
   bool fWasUp = false, fChannelUp = false, fGateTimedOut = false;
   uint64_t fChannelSinceMs = 0, fContractRefresh = 0;
   uint32_t fPdUpsLinked = 0;
+  uint64_t fCycleStarted = 0;
   uint64_t fRequestDue = 0, fPanDue = 0, fUcsiDue = 0, fCycleDue = 0, fStartMs = 0;
   uint32_t fUcsiNotesLogged = 0, fIgnoredSeen = 0, fIgnoredLogged = 0, fContractLogCount = 0;
   uint8_t fContractLoggedStage = 0xff;
@@ -320,6 +323,8 @@ std::vector<uint32_t> writes(uint32_t property)
       v.push_back(get32(&s.data[20]));
   return v;
 }
+
+#include "full-stats/notifications.h"
 
 void unansweredPort()
 {
@@ -839,6 +844,7 @@ int main(int argc, char **argv)
 {
   const std::string only = argc > 1 ? argv[1] : "";
   const struct {const char *name; void (*run)();} cases[] = {
+    {"battery-notify", batteryNotifications},
     {"unanswered", unansweredPort}, {"switches-first", switchesFirst}, {"ports", otherPorts}, {"foldback-pps", [] {foldback(PIANO_MCA_PPS, (9000u / 20) << 16 | 3000u / 50);}},
     {"foldback-icl", [] {foldback(PIANO_MCA_ICL, 1500);}}, {"foldback-lost", [] {foldback(PIANO_MCA_ICL, 1500, true);}}, {"cancelled", cancelled},
     {"queue", queueFull}, {"reverse", reverseHold},

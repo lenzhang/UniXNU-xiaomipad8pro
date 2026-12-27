@@ -932,8 +932,7 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
     if (owner == PIANO_MCA_OWNER_UCSI) return receive_ucsi(m, data, length);
     if (owner != PIANO_MCA_OWNER) {m->ignored++; return McaIgnored;}
     if (type == PIANO_MCA_TYPE_NOTIFY) {
-        m->notifications++;
-        piano_mca_refresh(m);
+        m->notifications++;  /* The worker advances its refresh deadline (#618). */
         return McaNotified;
     }
     if (type != PIANO_MCA_TYPE_REQUEST || length != PIANO_MCA_RESPONSE_BYTES) {m->ignored++; return McaIgnored;}
@@ -1033,16 +1032,9 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         }
     }
     advance(m);
-    /* chg-events (2026-12-01): a notification that landed mid-cycle restarts the cycle here, at the first answer boundary.
-     * piano_mca_refresh defers to refresh_wanted while a cycle runs and finish() honors it only at the cycle end, so a type-2
-     * "changed" notification waited a whole pass-through before the bus (field 0) was re-read; the policy's attach term is that
-     * field. advance() is blind (cursor++ per answer), so the restart must happen at an answer boundary: the in-flight answer
-     * has landed and nothing is skipped (a mid-cycle read timeout defers the restart to the next answer). !queued keeps
-     * drop_write()'s write-then-readback order (the writes still go out first, the remembered refresh waits for them as before).
-     * finish() is unchanged: cycles++ only on a completed pass-through, and its own refresh_wanted handling stays as the
-     * fallback. The restart is capped at two in a row: a firmware that notifies between every answer would otherwise pin the
-     * cycle at field 0 forever (cycles, and with them the 5 s sweep's decisions and the cp capture, would stall); past the cap
-     * the notification goes back to the old wait-for-the-cycle-end path. */
+    /* An explicit owner refresh (pump, source or the due sweep) can still bring the bus read
+     * forward at an answer boundary. Raw notifications no longer request a restart here.
+     * Leave queued writes ahead of readback and preserve the existing progress bound. */
     if (m->refresh_wanted && !m->queued && m->cursor != NO_CYCLE && m->cursor < McaFields && m->refresh_restarts < 2) {
         m->refresh_wanted = 0;
         m->cursor = 0;

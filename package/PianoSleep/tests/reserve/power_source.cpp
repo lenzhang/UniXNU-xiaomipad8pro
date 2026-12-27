@@ -141,6 +141,7 @@ static void publicationCases() {
     CHECK(!gBattery->external && gBattery->warn && gBattery->remaining == 40);
     CHECK(!rootDomain.ac && flagIs("AppleRawExternalConnected", true));
     CHECK(numberIs("BatteryData", "StateOfCharge", 10, 32));
+    CHECK(numberIs("PowerTelemetryData", "BatteryPower", uint64_t(-5550), 64)); // still measured on a weak source
     CHECK(numberIs("BatteryData", "AvgTimeToEmpty", 40, 32));
     CHECK(numberIs("BatteryData", "InstantAmperage", uint64_t(-1500), 64));
     owner.fContract.updated_ms = 61000;

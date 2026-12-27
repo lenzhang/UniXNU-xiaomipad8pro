@@ -125,7 +125,7 @@ static void testChargerDataPure()
   {   // the SoC hold
     BatteryValues v = onPower(false);
     v.holdSoc = true;
-    CHECK(chargerData(v).notChargingReason == 0x400000u && chargerData(v).notChargingReason == kNotChargingSocHold);
+    CHECK(chargerData(v).notChargingReason == 0x01000000u && chargerData(v).notChargingReason == kNotChargingSocHold);
     v.holdThermal = v.holdRestart = true;   // the limit outranks a thermal stop and the restart
     CHECK(chargerData(v).notChargingReason == kNotChargingSocHold);
     v.holdPause = true;                      // the user's pause outranks the limit
@@ -244,7 +244,7 @@ static void testChargerDataFromPolicy()
   p.step();
   CHECK(p.plan.why_off == PIANO_CHG_OFF_LIMIT && p.enable == 0);
   d = chargerData(p.values());
-  CHECK(!d.isCharging && d.notChargingReason == 0x400000u && d.slowChargingReason == 0);
+  CHECK(!d.isCharging && d.notChargingReason == 0x01000000u && d.slowChargingReason == 0);
   // 76 %: still held (the hysteresis), still the SoC hold
   p.soc = 76;
   for (int i = 0; i < 3; ++i) p.step();

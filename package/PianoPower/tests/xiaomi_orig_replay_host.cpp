@@ -13,6 +13,7 @@
 // possible answer: the RDO moves to the fixed 9 V object (wire object 2), the RDO stays undecodable while the bus goes to 9 V,
 // the request is ignored, the request is refused.
 #include "../ChargeContract.h"
+#include "../BatteryTelemetry.h"
 #include "../ChargeLink.h"
 #include "../GaugeAlerts.h"
 #include "fixtures/xiaomi_orig_pad1_20261213.h"
@@ -53,7 +54,7 @@ struct Rig {
   uint64_t mippsStartedMs = 0;
   uint32_t icl_at_mipps = 0;
   unsigned cancelledInExchange = 0;
-  uint64_t now = 0, plug = 0, cycleDue = 0, contractRefresh = 0, requestDue = 0;
+  uint64_t now = 0, plug = 0, cycleStarted = 0, cycleDue = 0, contractRefresh = 0, requestDue = 0;
   // the charger firmware (0x800a) and the PPM (0x800b)
   std::map<uint32_t, uint32_t> props;
   uint32_t list[7][3] = {};
@@ -323,6 +324,7 @@ struct Rig {
       inbox.erase(inbox.begin());
       if (f.ucsi) {link.receiveContract(m, contract, now, f.data.data(), uint32_t(f.data.size())); continue;}
       const int r = piano_mca_receive(&m, f.data.data(), uint32_t(f.data.size()));
+      if (r == McaNotified) batteryRefreshOnNotification(cycleStarted, cycleDue);   // as the worker does
       if (r == McaAnswer || r == McaCycleDone || r == McaWritten) requestDue = 0;
       if (r == McaWritten) link.answered(m, now);
       if (contract.pdo_fallback && (r == McaCycleDone || (r == McaAnswer && m.sent_property == PIANO_MCA_PDOS))) offer(r == McaCycleDone);
@@ -334,7 +336,7 @@ struct Rig {
       wasFresh = fresh; wasHeld = held;
     }
     if (requestDue && now >= requestDue) {link.timeout(m); requestDue = 0;}
-    if (now >= cycleDue) {piano_mca_refresh(&m); cycleDue = now + 5000;}
+    if (now >= cycleDue) {cycleStarted = now; piano_mca_refresh(&m); cycleDue = now + 5000;}
     stepPolicy();
     uint8_t out[PIANO_CONTRACT_REQUEST_MAX];
     if (now >= contractRefresh) {piano_contract_refresh(&contract); contractRefresh = now + 5000;}

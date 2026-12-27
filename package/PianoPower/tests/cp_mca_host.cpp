@@ -569,7 +569,7 @@ void postStartVerified()
   sys.attached = 0; sys.physical_sink = 0;
   CHECK(!cp_post_start_verified(99500, o, sys, 1, 1));      // nothing attached
 }
-// chg-events (2026-12-01): a type-2 "changed" notification that lands mid-cycle restarts the cycle at the next answer boundary
+// A notification alone does not restart the cycle. An explicit owner refresh at its deadline still restarts
 // (PianoMca.c piano_mca_receive, after advance()), so the bus (field 0, the policy's attach term) is re-read at once instead
 // of after the whole pass-through; before, piano_mca_refresh only set refresh_wanted and finish() honored it at the cycle end.
 void notificationRestartsAtAnswerBoundary() {
@@ -589,8 +589,10 @@ void notificationRestartsAtAnswerBoundary() {
     CHECK(b.reply(req) == McaAnswer);
   }
   CHECK(b.m.cursor == McaIcl && b.m.cycles == cycles && !b.m.refresh_wanted && !b.m.queued);
-  // the notification mid-cycle: taken (McaNotified), remembered, the cursor untouched and the cycle count unchanged
+  // The worker requests a refresh only once due. The codec leaves the cursor and refresh flag alone.
   CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified && b.m.notifications == notes + 1);
+  CHECK(!b.m.refresh_wanted);
+  piano_mca_refresh(&b.m);
   CHECK(b.m.refresh_wanted && b.m.cursor == McaIcl && b.m.cycles == cycles);
   // ONE more read answer, the field in flight: the restart lands at this boundary (refresh_wanted spent, back at field 0)
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_ICL);
@@ -614,7 +616,8 @@ void notificationRestartsAtAnswerBoundary() {
   piano_mca_refresh(&b.m);
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE && b.reply(req) == McaAnswer);
   CHECK(piano_mca_queue(&b.m, PIANO_MCA_ICL, 1500, 4) == 0 && b.m.queued == 1);
-  CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified && b.m.refresh_wanted && b.m.cursor == McaBusCurrent);
+  CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified && !b.m.refresh_wanted && b.m.cursor == McaBusCurrent);
+  piano_mca_refresh(&b.m);
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_CURRENT);
   CHECK(b.reply(req) == McaAnswer && b.m.refresh_wanted && b.m.cursor == McaType);   // deferred: not restarted at the boundary
   r = McaAnswer;
@@ -630,40 +633,37 @@ void notificationRestartsAtAnswerBoundary() {
   CHECK(b.reply(req) == McaWritten && !b.m.queued && !b.m.refresh_wanted && b.m.cursor == McaBusVoltage);
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
 }
-// chg-events (2026-12-01): the answer-boundary restart is capped at two in a row, so a firmware that notifies between every
-// answer cannot pin the cycle at field 0: the third notification goes back to the old wait-for-the-cycle-end path, the cycle
+// chg-events (2026-12-01): the answer-boundary restart is capped at two in a row, so an owner that refreshes between every
+// answer cannot pin the cycle at field 0: the third refresh goes back to the old wait-for-the-cycle-end path, the cycle
 // completes (cycles counts, the 5 s sweep's decisions and the cp capture keep their pacing), and the counter resets.
-void notificationStormStillCompletesCycles() {
+void refreshStormStillCompletesCycles() {
   Replay b;
   uint8_t req[PIANO_MCA_REQUEST_BYTES]{};
-  uint8_t notify[16]{};
-  piano_contract_put32(notify, PIANO_MCA_OWNER);
-  piano_contract_put32(notify + 4, PIANO_MCA_TYPE_NOTIFY);
   const uint32_t cycles = b.m.cycles;
   piano_mca_refresh(&b.m);
-  // two restarts in a row land (the bus is re-read each time), a notification before every answer
+  // two restarts in a row land (the bus is re-read each time), a refresh before every answer
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
-  CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified);
+  piano_mca_refresh(&b.m);
   CHECK(b.reply(req) == McaAnswer && b.m.refresh_restarts == 1 && b.m.cursor == McaBusVoltage && !b.m.refresh_wanted);
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
-  CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified);
+  piano_mca_refresh(&b.m);
   CHECK(b.reply(req) == McaAnswer && b.m.refresh_restarts == 2 && b.m.cursor == McaBusVoltage);
-  // the third notify is capped: remembered only, the cycle continues past the bus
+  // the third refresh is capped: remembered only, the cycle continues past the bus
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
-  CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified);
+  piano_mca_refresh(&b.m);
   CHECK(b.reply(req) == McaAnswer && b.m.refresh_restarts == 2 && b.m.refresh_wanted && b.m.cursor == McaBusCurrent);
   // the storm keeps up before every answer and the cycle still completes; its end consumes the remembered refresh (queued 0)
   int r = McaAnswer;
   unsigned answers = 0;
   while (r != McaCycleDone && answers < 3 * McaFields) {
-    CHECK(piano_mca_receive(&b.m, notify, sizeof notify) == McaNotified);
+    piano_mca_refresh(&b.m);
     CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_READ);
     r = b.reply(req);
     CHECK(r == McaAnswer || r == McaCycleDone);
     ++answers;
   }
   CHECK(r == McaCycleDone && b.m.cycles == cycles + 1 && b.m.refresh_restarts == 0 && !b.m.refresh_wanted && b.m.queued == 0);
-  // the storm's last notify is consumed by finish()'s own restart (the fallback path), so the bus is re-read once more
+  // the storm's last refresh is consumed by finish()'s own restart (the fallback path), so the bus is re-read once more
   CHECK(piano_mca_next(&b.m, req) && piano_contract_u32(req + 8) == PIANO_MCA_OP_READ && piano_contract_u32(req + 12) == PIANO_MCA_BUS_VOLTAGE);
 }
 // The charger of 2026-12-27: PPS 5-11 V 5 A offered from the start, the firmware already on object 7 at 5 V, the first MiPPS
@@ -1023,8 +1023,8 @@ int main()
   wordGate();
   postStartVerified();
   notificationRestartsAtAnswerBoundary();
-  notificationStormStillCompletesCycles();
+  refreshStormStillCompletesCycles();
   offerWatch();
   unauthenticatedPps();
-  std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle notification restart and its storm cap, the unauthenticated PPS source passed");
+  std::puts("cp_mca_host: captured object 7, physical-proof gates, scoped PPS renewal, guarded 5 V return, the chgfast word gate, the post-start verified re-read, the mid-cycle owner refresh and its storm cap, the unauthenticated PPS source passed");
 }
