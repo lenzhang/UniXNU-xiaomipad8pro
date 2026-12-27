@@ -4,7 +4,9 @@
 //   ./mlcases [ROW ...]     one line per row, exit 1 when a row is wrong; run each row in a process of its own on a tablet
 // Rows: msaa.resolve, msaa.array, depth, stencil, d32s8.4x, fetch.rgba16f, fetch.r32f, fetch.layers, fetch.heap, fetch.clear (cleared, never written by a draw), fetch.many
 // (602 draws, copy and use in turn, CoreGraphics' canvas shape), fetch.screen (3048x2032, the composite pass), unused, twice,
-// refused.sample, refused.blit (the command buffer fails, as on Apple's driver).
+// refused.sample, refused.blit (the command buffer fails, as on Apple's driver). fetch.550 to fetch.555: the extended-range
+// formats, which RenderBox and Core Animation use, holding values below 0 and above 1; msaa.552 to msaa.555: resolved into a texture
+// of the format and read back from it (Apple's driver has no multisample 550 or 551).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -25,6 +27,11 @@ static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n
  // copy: colour 0 * 0.5 + 0.25 into colour 1; use: that undone, the components rotated by one, so every pair of draws shows
  "fragment C copy(float4 a [[color(0)]]) { return {a * 0.5f + 0.25f}; }\n"
  "fragment float4 use(P in) { return float4((in.b.gbr - 0.25f) * 2, 1); }\n"
+ // the same pair through -0.4 to 1.1, inside the extended range (-0.75 to 1.25) and outside 0 to 1
+ "fragment C copyx(float4 a [[color(0)]]) { return {float4(a.rgb * 1.5f - 0.4f, a.a)}; }\n"
+ "fragment float4 usex(P in) { return float4((in.b.gbr + 0.4f) / 1.5f, 1); }\n"
+ "fragment float4 fillx(F in [[stage_in]]) { return float4(in.c.rgb * 1.5f - 0.4f, 1); }\n"
+ "fragment float4 showx(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return float4((t.read(uint2(p.xy)).rgb + 0.4f) / 1.5f, 1); }\n"
  "struct C1 { float c [[color(1)]]; }; struct P1 { float4 a [[color(0)]]; float b [[color(1)]]; };\n"
  "fragment C1 copy1(float4 a [[color(0)]]) { return {a.r * 0.5f + 0.25f}; }\n"
  "fragment float4 use1(P1 in) { return float4(in.b, in.a.g, in.a.b, 1); }\n"
@@ -105,6 +112,15 @@ static NSString *row(NSString *name) {
     marked = dss(MTLCompareFunctionAlways, NO, MTLCompareFunctionEqual, MTLStencilOperationKeep);
 #define MEMORYLESS(v, ...) id<MTLTexture> v = tex(__VA_ARGS__); if (!v) return @"no memoryless texture"; \
   if (v.storageMode != ML || v.allocatedSize) return @"the memoryless texture has storage"
+  const int xr = [name hasPrefix:@"fetch.55"] || [name hasPrefix:@"msaa.55"] ? [name.pathExtension intValue] : 0;
+  if (xr && [name hasPrefix:@"msaa."]) {
+    id<MTLTexture> mid = tex((MTLPixelFormat)xr, N, N, 1, 1, PR, nil), out = tex(B, N, N, 1, 1, PR, nil); if (!mid) return @"no texture";
+    MEMORYLESS(ms, (MTLPixelFormat)xr, N, N, 4, 1, ML, nil); MTLRenderPassDescriptor *p = passInto(ms);
+    p.colorAttachments[0].resolveTexture = mid; p.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+    const Draw d[] = {{@"fillx", full(BLUE, 0)}, {@"fillx", left(RED, 0)}}, show[] = {{@"showx", full(RED, 0)}};
+    if ((why = run(p, d, 2, 1, nil)) || (why = run(passInto(out), show, 1, 1, mid))) return why;
+    return check(out, 0, RED, BLUE);
+  }
   if ([name hasPrefix:@"msaa."]) { // red over blue's left half, four samples, resolved
     const int layers = [name isEqual:@"msaa.array"] ? 3 : 1; id<MTLTexture> out = tex(B, N, N, 1, layers, PR, nil);
     MEMORYLESS(ms, B, N, N, 4, layers, ML, nil); MTLRenderPassDescriptor *p = passInto(ms);
@@ -136,7 +152,7 @@ static NSString *row(NSString *name) {
     id<MTLHeap> heap = nil;
     if ([name isEqual:@"fetch.heap"]) { MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = 1 << 20; hd.storageMode = PR; heap = [D newHeapWithDescriptor:hd]; if (!heap) return @"no heap"; }
     id<MTLTexture> out = tex(B, w, h, 1, layers, PR, nil), z = nil;
-    MEMORYLESS(m, one ? MTLPixelFormatR32Float : MTLPixelFormatRGBA16Float, w, h, 1, layers, ML, heap); if (heap.usedSize) return @"heap bytes used";
+    MEMORYLESS(m, xr ? (MTLPixelFormat)xr : one ? MTLPixelFormatR32Float : MTLPixelFormatRGBA16Float, w, h, 1, layers, ML, heap); if (heap.usedSize) return @"heap bytes used";
     MTLRenderPassDescriptor *p = passInto(out); put(p.colorAttachments[1], m, MTLStoreActionDontCare); p.colorAttachments[1].loadAction = MTLLoadActionDontCare;
     if (layers > 1) { MEMORYLESS(d, MTLPixelFormatDepth32Float, w, h, 1, layers, ML, nil); z = d; put(p.depthAttachment, z, MTLStoreActionDontCare); }
     if ([name isEqual:@"fetch.clear"]) { // the copy's clear value stands for RED * 0.5 + 0.25
@@ -145,7 +161,7 @@ static NSString *row(NSString *name) {
       return (why = run(p, d, 2, 1, nil)) ? why : check(out, 0, rot(RED, 1), BLUE); }
     if ([name isEqual:@"unused"]) { const Draw d[] = {{@"fill", full(BLUE, 0)}, {@"fill", left(RED, 0)}};
       return (why = run(p, d, 2, 1, nil)) ? why : check(out, 0, RED, BLUE); }
-    NSString *cp = one ? @"copy1" : @"copy", *us = one ? @"use1" : @"use";
+    NSString *cp = xr ? @"copyx" : one ? @"copy1" : @"copy", *us = xr ? @"usex" : one ? @"use1" : @"use";
     // the whole target copied, only its left half replaced
     Draw d[603] = {{@"fill", full(RED, 0)}}; int n = 1; simd_float4 l = RED;
     for (int i = 0; i < (many ? 301 : 1); ++i) { d[n++] = (Draw){cp, full(RED, 0)}; d[n++] = (Draw){us, left(RED, 0)};
@@ -171,7 +187,8 @@ int main(int argc, char **argv) { @autoreleasepool {
   printf("device %s supportsMemorylessRenderTargets=%s\n", D.name.UTF8String,
          [(id)D respondsToSelector:sel] ? [[(id)D valueForKey:@"supportsMemorylessRenderTargets"] boolValue] ? "YES" : "NO" : "-");
   NSArray *rows = [@"unused depth twice stencil msaa.resolve msaa.array d32s8.4x fetch.rgba16f fetch.r32f fetch.layers fetch.heap fetch.clear fetch.many "
-                    "fetch.screen refused.sample refused.blit" componentsSeparatedByString:@" "];
+                    "fetch.screen fetch.550 fetch.551 fetch.552 fetch.553 fetch.554 fetch.555 msaa.552 msaa.553 msaa.554 msaa.555 "
+                    "refused.sample refused.blit" componentsSeparatedByString:@" "];
   if (argc > 1) { NSMutableArray *a = [NSMutableArray array]; for (int i = 1; i < argc; ++i) [a addObject:@(argv[i])]; rows = a; }
   int bad = 0;
   for (NSString *n in rows) @autoreleasepool { NSString *why = row(n); bad += why != nil;
