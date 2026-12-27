@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright (c) 2026 Leo Zhang.
 // Receipt schema check: Snapdragon8Elite-Hackintosh tooling/camera/extension/camera-default.m (MIT).
-// Initialize the two stock camera apps through their own AVFoundation histories.
+// Initialize the two stock camera apps and the optional Face ID add-on through their own AVFoundation histories.
 // No AVCaptureSession, device input, or camera acquisition is created here.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -19,7 +19,7 @@ typedef BOOL (^PianoCameraSetter)(id camera, NSString *domain);
 
 static NSArray<NSString *> *targetDomains(void)
 {
-  return @[@"com.apple.PhotoBooth", @"com.apple.QuickTimePlayerX"];
+  return @[@"com.apple.PhotoBooth", @"com.apple.QuickTimePlayerX", @"ryo.RecognizeMe"];
 }
 
 static BOOL receiptSchemaValid(id value)

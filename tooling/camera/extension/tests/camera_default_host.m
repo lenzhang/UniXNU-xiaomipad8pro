@@ -40,6 +40,9 @@ int main(void)
     };
     assert([historyKey(@"com.apple.PhotoBooth") isEqual:@"camera-history/preferred-camera-history/com-apple-PhotoBooth"]);
     assert([historyKey(@"com.apple.QuickTimePlayerX") isEqual:@"camera-history/preferred-camera-history/com-apple-QuickTimePlayerX"]);
+    assert([historyKey(@"ryo.RecognizeMe") isEqual:@"camera-history/preferred-camera-history/ryo-RecognizeMe"]);
+    const unsigned targets = (unsigned)targetDomains().count;
+    assert(targets == 3 && [targetDomains() containsObject:@"ryo.RecognizeMe"]);
 
     // Automatic login work requires Aqua; explicit SSH actions require the
     // same non-root console UID and a proven GUI domain, not an Aqua manager.
@@ -56,7 +59,7 @@ int main(void)
     assert(!applyTargets(nil, YES, read, set) && reads == 0 && writes == 0);
     // nil is never inferred to be a genuinely absent history by automatic mode.
     assert(!applyTargets(front, NO, read, set) && writes == 0);
-    map = both(@[]); assert(applyTargets(front, NO, read, set) && writes == 2);
+    map = both(@[]); assert(applyTargets(front, NO, read, set) && writes == targets);
     assert(checkTargets(read, app));
     unsigned before = writes;
     assert(applyTargets(front, NO, read, set) && writes == before);
@@ -65,7 +68,7 @@ int main(void)
 
     // A current synthetic choice is replaceable. Older history may be retained by AVFoundation.
     map = both(history(PIANO_PATTERN_ID.lowercaseString));
-    assert(applyTargets(front, NO, read, set) && writes == before + 2); before = writes;
+    assert(applyTargets(front, NO, read, set) && writes == before + targets); before = writes;
     // A deliberate rear choice, including older history entries, survives automatic login policy.
     NSArray *rear = @[history(PIANO_REAR_ID)[0], history(PIANO_PATTERN_ID)[0]];
     map = both(rear); NSDictionary *unchanged = [map copy];
@@ -74,7 +77,7 @@ int main(void)
     map = both(history(@"fixture-disconnected-real-camera")); unchanged = [map copy];
     assert(applyTargets(front, NO, read, set) && writes == before && [map isEqual:unchanged]);
     // Only the explicit operation intentionally changes a real selected camera.
-    assert(applyTargets(front, YES, read, set) && writes == before + 2); before = writes;
+    assert(applyTargets(front, YES, read, set) && writes == before + targets); before = writes;
 
     for (id invalid in @[@YES, @"unknown", @{}, @[@{}],
         @[@{@"CreatorID":@"fixture", @"DeviceUID":PIANO_PATTERN_ID}],
@@ -96,12 +99,13 @@ int main(void)
 
     // --check reports what each app opens (verify-1 f1: QuickTime's own saved choice was the front, --check said not selected)
     assert([appChoiceKey(@"com.apple.QuickTimePlayerX") isEqual:@"MGDeviceRecordingDocumentViewControllerVideoDeviceSelectionUniqueID"]);
-    assert(!appChoiceKey(@"com.apple.PhotoBooth"));
+    assert(!appChoiceKey(@"com.apple.PhotoBooth") && !appChoiceKey(@"ryo.RecognizeMe"));
     map = both(nil); assert(checkTargets(read, app) && checkTargets(read, nil));   // no choice recorded: the discovery order, front first
     map = both(@[]); assert(checkTargets(read, app));
     map = both(history(PIANO_REAR_ID)); assert(!checkTargets(read, app));
     apps[qtChoice] = PIANO_FRONT_ID; assert(!checkTargets(read, app));             // Photo Booth still holds the rear
-    map[historyKey(@"com.apple.PhotoBooth")] = history(PIANO_FRONT_ID); assert(checkTargets(read, app));
+    map[historyKey(@"com.apple.PhotoBooth")] = history(PIANO_FRONT_ID); assert(!checkTargets(read, app));   // so does Face ID
+    map[historyKey(@"ryo.RecognizeMe")] = history(PIANO_FRONT_ID); assert(checkTargets(read, app));
     apps[qtChoice] = PIANO_FRONT_ID.lowercaseString; assert(checkTargets(read, app));
     map = both(history(PIANO_FRONT_ID)); apps[qtChoice] = PIANO_REAR_ID; assert(!checkTargets(read, app));   // the app's choice wins
     apps[qtChoice] = @""; assert(checkTargets(read, app));
@@ -121,7 +125,7 @@ int main(void)
     // A readable receipt whose target list differs (an older build's) re-applies; only a malformed one is a bad receipt.
     id current = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":targetDomains()};
     assert(receiptSchemaValid(current) && receiptValid(current));
-    id earlier = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":@[@"com.apple.PhotoBooth"]};
+    id earlier = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":@[@"com.apple.PhotoBooth", @"com.apple.QuickTimePlayerX"]};   // before Face ID
     assert(receiptSchemaValid(earlier) && !receiptValid(earlier));
     id malformed = @{@"format":@1, @"frontUID":PIANO_FRONT_ID, @"targets":@[@1]};
     assert(!receiptSchemaValid(malformed) && !receiptValid(malformed));
