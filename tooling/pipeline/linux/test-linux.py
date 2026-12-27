@@ -76,10 +76,32 @@ class Tools(unittest.TestCase):
 
     def test_a_host_test_compiles_as_on_a_mac(self):
         args = ['-std=c++20', '-Wall', '-Werror', 'x.cpp', '-o', 'x']
-        self.assertEqual(TOOL.clang_arguments(args, 'clang++'), args + TOOL.HOST + ['-stdlib=libc++'])
-        self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x'], 'clang'), ['x.o', '-o', 'x'])
-        self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x'], 'clang++'), ['x.o', '-o', 'x', '-stdlib=libc++'])
-        self.assertIn('-Wno-format', self.run_tool('clang', '-c', 'x.c').splitlines())
+        self.assertEqual(TOOL.clang_arguments(args, 'clang++'), args + TOOL.HOST + TOOL.HOST_INCLUDE + ['-stdlib=libc++', '-lcrypto'])
+        self.assertEqual(TOOL.clang_arguments(['x.o', '-o', 'x']), ['x.o', '-o', 'x', '-lcrypto'])
+        got = self.run_tool('clang', '-c', 'x.c').splitlines()
+        self.assertEqual((got[:2], got[-2:]), (['-c', 'x.c'], ['-isystem', str(self.top / 'include')]))
+
+    def test_commoncrypto_on_openssl_gives_the_macs_digests(self):
+        """On Linux against libcrypto; on a Mac the header's names go to a stand-in for it."""
+        source = self.top / 'x.c'
+        source.write_text('''#include <CommonCrypto/CommonDigest.h>
+#include <stdio.h>
+int main(void) { unsigned char d[64]; CC_SHA512_CTX c; CC_SHA512_Init(&c); CC_SHA512_Update(&c, "ab", 2); CC_SHA512_Update(&c, "c", 1);
+  CC_SHA512_Final(d, &c); for (int i = 0; i < 64; i++) printf("%02x", d[i]); CC_SHA256("abc", 3, d); for (int i = 0; i < 32; i++) printf("%02x", d[i]); }
+''')
+        libraries = ['-lcrypto']
+        if sys.platform == 'darwin':
+            (self.top / 'crypto.c').write_text('''#include <CommonCrypto/CommonDigest.h>
+int a(CC_SHA512_CTX *c) __asm__("SHA512_Init"); int a(CC_SHA512_CTX *c) { return CC_SHA512_Init(c); }
+int b(CC_SHA512_CTX *c, const void *p, unsigned long n) __asm__("SHA512_Update"); int b(CC_SHA512_CTX *c, const void *p, unsigned long n) { return CC_SHA512_Update(c, p, (CC_LONG)n); }
+int e(unsigned char *d, CC_SHA512_CTX *c) __asm__("SHA512_Final"); int e(unsigned char *d, CC_SHA512_CTX *c) { return CC_SHA512_Final(d, c); }
+unsigned char *f(const void *p, unsigned long n, unsigned char *d) __asm__("SHA256"); unsigned char *f(const void *p, unsigned long n, unsigned char *d) { return CC_SHA256(p, (CC_LONG)n, d); }
+''')
+            subprocess.run(['cc', '-Wno-deprecated-declarations', '-c', self.top / 'crypto.c', '-o', self.top / 'crypto.o'], check=True)
+            libraries = [self.top / 'crypto.o']
+        subprocess.run(['cc', '-Wall', '-Werror', '-I', HERE / 'include', source, '-o', self.top / 'x', *libraries], check=True)
+        out = subprocess.check_output([self.top / 'x'], text=True)
+        self.assertEqual(out, hashlib.sha512(b'abc').hexdigest() + hashlib.sha256(b'abc').hexdigest())
 
     def test_xcrun_answers_for_both_sdks(self):
         self.assertEqual(self.run_tool('xcrun', '-sdk', 'macosx', '--show-sdk-path').strip(), str(self.top / 'sdk/MacOSX.sdk'))
@@ -147,13 +169,15 @@ class Tools(unittest.TestCase):
 class Recipe(unittest.TestCase):
     def test_the_image_has_its_parts_and_its_name_follows_them(self):
         image = load('image', HERE / 'image.py')
-        copied = re.search(r'^COPY (.*) /opt/cross/src/$', (HERE / 'Dockerfile').read_text(), re.M)[1].split()
+        copied = [name for row in re.findall(r'^COPY ([^-].*) /opt/cross/', (HERE / 'Dockerfile').read_text(), re.M) for name in row.split()]
         self.assertEqual({p.split('/')[0] for p in image.PARTS}, {'Dockerfile', *(c.rstrip('/') for c in copied)})
+        self.assertEqual({p for p in image.PARTS if p.startswith('include/')},
+                         {p.relative_to(HERE).as_posix() for p in (HERE / 'include').rglob('*') if p.is_file()})
         before = image.image()
         with tempfile.TemporaryDirectory() as tmp:
             for name in image.PARTS:
                 path = Path(tmp, name)
-                path.parent.mkdir(exist_ok=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes((HERE / name).read_bytes())
             image.HERE = Path(tmp)
             self.assertEqual(image.image(), before)

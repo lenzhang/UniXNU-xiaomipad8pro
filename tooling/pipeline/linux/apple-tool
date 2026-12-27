@@ -43,6 +43,8 @@ KERNEL_ABI = ['-D__PTRAUTH_INTRINSICS__=1', '-D__ptrauth_abi_version__=0', '-fpt
 HOST = ['-Wno-format',      # uint64_t is `unsigned long` here, `unsigned long long` there: every %llx warns. The driver's own compile checks it.
         '-Wno-missing-designated-field-initializers',       # part of upstream's -Wextra, not of Apple's; the kexts' flags have it too
         *(['-mcx16'] if os.uname().machine == 'x86_64' else [])]      # 16-byte atomics without a lock, as every arm64 Mac has them
+HOST_INCLUDE = ['-isystem', str(HERE.parent / 'include')]       # include/ beside this file: CommonCrypto on OpenSSL
+HOST_LINK = ['-lcrypto']
 HOST_CXX = ['-stdlib=libc++']       # the Mac's C++ library: libstdc++'s headers bring in other headers
 SOURCE = ('.c', '.cc', '.cpp')
 
@@ -72,7 +74,8 @@ def clang_arguments(args, name='clang'):
             out.append(value)
             index += 1
     if '-apple-' not in target:
-        return out + (HOST if any(v.endswith(SOURCE) for v in out) else []) + (HOST_CXX if name == 'clang++' else [])
+        return (out + (HOST + HOST_INCLUDE if any(v.endswith(SOURCE) for v in out) else []) + (HOST_CXX if name == 'clang++' else [])
+                + ([] if {'-c', '-E', '-S', '-M', '-MM', '-fsyntax-only', '-r'} & set(out) else HOST_LINK))
     if not any(v in ('-target', '--target') or v.startswith('--target=') for v in out):
         out[:0] = ['-target', target]
     if target.startswith('arm64e') and ('-mkernel' in out or '-fapple-kext' in out):
