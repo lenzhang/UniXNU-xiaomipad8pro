@@ -1,0 +1,12 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026 Leo Zhang.
+
+Origin: UniXNU-piano s97 (d19df5865), package/NativeUfs/NativeUfs.cpp,
+NativeUfsSharedBlock::doAsyncReadWrite. SharedWrite.h splits out the shared
+write loop and lends its private snapshot to the existing tracked transport.
+See ../NativeUfs/{UPSTREAM,NOTICE,LICENSE} for that transport and its test
+model (UniXNU/ShengUfs b11de87c234cf4b8f80a8160fb15e6f37a8e5d0c and
+UniXNU-Odin3 6d58c09, blu-sharky). Those files are used in place.
+
+The OnePlus UFS code at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 was read
+for comparison only. No donor code, board values or firmware were imported.
