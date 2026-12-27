@@ -2,7 +2,8 @@
 // Shared textures between two processes, on whatever Metal device it is given: the system's, or with
 // --bundle this driver over the host's mock kernel. Both processes are runs of this program. A handle
 // crosses as its own coder writes it (a surface and a label). Every byte compared was copied by a
-// command buffer, or, for the planes of an ordinary surface, written by the CPU.
+// command buffer, or, for the planes of an ordinary surface, written by the CPU. Built with
+// SHARE_FIXTURE (run.py) it is the frontend without an engine, and the CPU copies through the surface.
 // The stream follows the donor's surface.between-processes case (tooling/conformance/direct-metal).
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
@@ -32,6 +33,14 @@ namespace {
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
 bool direct;   // this driver, not the reference
+#ifdef SHARE_FIXTURE
+constexpr bool engine = false;
+} // namespace
+id<MTLDevice> openFixture(uint64_t registryID);
+namespace {
+#else
+constexpr bool engine = true;
+#endif
 unsigned checks, failures, reference;
 char** arguments;
 constexpr const char* roleVariable = "NAM_SHARE_ROLE";
@@ -237,8 +246,32 @@ void encodeWrite(id<MTLCommandBuffer> commands, id<MTLTexture> texture, uint32_t
         destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
     [blit endEncoding];
 }
+// The rows of a linear texture in its surface, for a build without an engine.
+size_t eachByte(id<MTLTexture> texture, uint32_t seed, bool writes)
+{
+    IOSurfaceRef surface = texture.iosurface;
+    const unsigned size = bytesOf(texture.pixelFormat);
+    const NSUInteger plane = texture.iosurfacePlane;
+    const IOSurfaceLockOptions options = writes ? 0 : kIOSurfaceLockReadOnly;
+    need(surface && IOSurfaceLock(surface, options, nullptr) == kIOReturnSuccess, "lock a texture's surface");
+    auto* base = static_cast<uint8_t*>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
+    const size_t pitch = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+    size_t bad = 0;
+    for (size_t y = 0; y < texture.height; ++y)
+        for (size_t x = 0; x < texture.width * size; ++x)
+            if (writes)
+                base[y * pitch + x] = byteAt(seed, x, y, size);
+            else
+                bad += base[y * pitch + x] != byteAt(seed, x, y, size);
+    IOSurfaceUnlock(surface, options, nullptr);
+    return bad;
+}
 void write(id<MTLTexture> texture, uint32_t seed)
 {
+    if (!engine) {
+        eachByte(texture, seed, true);
+        return;
+    }
     auto commands = [queue commandBuffer];
     encodeWrite(commands, texture, seed);
     finish(commands, "write a texture");
@@ -246,6 +279,8 @@ void write(id<MTLTexture> texture, uint32_t seed)
 // How many bytes of the texture are not those of this seed.
 size_t wrong(id<MTLTexture> texture, uint32_t seed)
 {
+    if (!engine)
+        return eachByte(texture, seed, false);
     const unsigned size = bytesOf(texture.pixelFormat);
     const size_t row = texture.width * size, pitch = stride(row);
     id<MTLBuffer> buffer = [device newBufferWithLength:pitch * texture.height options:MTLResourceStorageModeShared];
@@ -391,6 +426,11 @@ void exitCase()
 
 // ---- reuse: storage made, opened and dropped over and over holds nothing back and never shows older bytes
 
+// Direct's currentAllocatedSize is always 0; the surfaces it holds imported are counted instead.
+NSUInteger held()
+{
+    return direct ? ((NSUInteger (*)(id, SEL))objc_msgSend)(device, sel_registerName("directIOSurfaceImportCacheCount")) : 0;
+}
 constexpr unsigned reuses = 64;
 void reusePeer()
 {
@@ -408,7 +448,7 @@ void reuseCase()
 {
     Peer peer("reuse");
     unsigned stale = 0;
-    NSUInteger before = 0;
+    const NSUInteger before = held();
     for (unsigned i = 0; i < reuses; ++i) {
         __weak id<MTLTexture> gone;
         @autoreleasepool {
@@ -420,13 +460,11 @@ void reuseCase()
             gone = texture;
         }
         check(!gone, "an opened texture is released when it is dropped");
-        if (i == 0)
-            before = device.currentAllocatedSize;
         peer.channel.send(dropped);
     }
     peer.finish();
     check(stale == 0, std::to_string(stale) + " of " + std::to_string(reuses) + " rounds showed other bytes");
-    check(!direct || device.currentAllocatedSize == before, "opened textures leave their memory behind");
+    check(held() == before, "dropped textures leave no surface imported");
 }
 
 // ---- frames: the writer hands over at Scheduled, the reader reads at once
@@ -617,7 +655,10 @@ void identityCase()
     identity("view, array", view(MTLPixelFormatBGRA8Unorm, MTLTextureType2DArray, plain), false);
     auto* swizzled = describe(MTLPixelFormatBGRA8Unorm, 61, 37);
     swizzled.swizzle = swapped;
-    identity("shared texture, swizzled", [device newSharedTextureWithDescriptor:swizzled], true);
+    id<MTLTexture> turned = [device newSharedTextureWithDescriptor:swizzled];
+    const auto kept = turned.swizzle;
+    check(!std::memcmp(&kept, &swapped, sizeof(kept)), "a shared texture has the swizzle of its descriptor");
+    identity("shared texture, swizzled", turned, true);
 
     // Other textures of a shared texture's surface.
     IOSurfaceRef surface = surfaceOf(shared);
@@ -661,6 +702,14 @@ template<class Fn> Fn symbol(const char* name)
     need(found, name);
     return found;
 }
+// A handle finds its device by the registry ID in the surface, among the system's: a device that is not
+// one of them answers with the ID of this Mac's.
+uint64_t systemID()
+{
+    static const uint64_t found = MTLCreateSystemDefaultDevice().registryID;
+    need(found, "this Mac has no Metal device for a handle to name");
+    return found;
+}
 void openBundle(const char* bundle)
 {
     unsetenv("NMB_DEVICE_BASE_NSOBJECT");
@@ -669,9 +718,7 @@ void openBundle(const char* bundle)
     need(dlopen(executable.fileSystemRepresentation, RTLD_LOCAL | RTLD_NOW), dlerror());
     device = [[NSClassFromString(@"NativeAdrenoMetalDevice") alloc] initWithAcceleratorPort:hostService];
     need(device, "open the bundle");
-    // A handle finds its device by the registry ID in the surface, among the system's. The mock's names none.
-    static uint64_t system = MTLCreateSystemDefaultDevice().registryID;
-    need(system, "this Mac has no Metal device for a handle to name");
+    static uint64_t system = systemID();
     Method method = class_getInstanceMethod(object_getClass(device), @selector(registryID));
     class_replaceMethod(object_getClass(device), @selector(registryID),
                         imp_implementationWithBlock(^uint64_t(id) { return system; }), method_getTypeEncoding(method));
@@ -688,6 +735,7 @@ constexpr Case cases[] = {
 int main(int argc, char** argv)
 {
     @autoreleasepool {
+        setvbuf(stdout, nullptr, _IOLBF, 0);
         arguments = argv;
         std::vector<std::string> chosen;
         const char* bundle = nullptr;
@@ -699,10 +747,15 @@ int main(int argc, char** argv)
         if (bundle)
             openBundle(bundle);
         else
+#ifdef SHARE_FIXTURE
+            device = openFixture(systemID());
+#else
             device = MTLCreateSystemDefaultDevice();
+#endif
         need(device, "no Metal device");
         direct = !std::strncmp(device.name.UTF8String, "Piano", 5);
-        queue = [device newCommandQueue];
+        if (engine)
+            queue = [device newCommandQueue];
         if (const char* role = getenv(roleVariable)) {
             for (const auto& entry : cases)
                 if (!std::strcmp(entry.name, role))
@@ -716,6 +769,10 @@ int main(int argc, char** argv)
         for (const auto& entry : cases) {
             if (!chosen.empty() && std::find(chosen.begin(), chosen.end(), entry.name) == chosen.end())
                 continue;
+            if (!engine && entry.run == framesCase) {
+                puts("SKIP frames: no engine in this build");
+                continue;
+            }
             const unsigned ran = checks, bad = failures;
             @autoreleasepool { entry.run(); }
             if (checks == ran)
