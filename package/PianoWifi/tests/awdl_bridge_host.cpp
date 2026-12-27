@@ -2,6 +2,7 @@
 // Host tests (ASan+UBSan) for WifiAwdlBridge STA-mode AWDL VDEV bringup, channel switch,
 // periodic PSF/MIF template stamping (including full 2048 B MIF), WMI Data TX,
 // per-radio HTT RX filter management, send-state timeout guards, and deterministic teardown.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. awdl_bridge_host.cpp -o /tmp/awdl_bridge_host && /tmp/awdl_bridge_host
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

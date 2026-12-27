@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for PianoAwdlState.h (ASan + UBSan, zero IOKit dependencies).
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. awdl_state_host.cpp -o /tmp/awdl_state_host && /tmp/awdl_state_host
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>

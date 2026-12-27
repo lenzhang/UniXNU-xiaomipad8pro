@@ -6,6 +6,7 @@
 // turn (tests/awdl_transfer_sources.py), with the firmware, the access point and the other devices as synthetic stand-ins. The radio
 // does not learn whose Apple Account a device is on. What differs is how long a device stays: one's own stays, somebody else's
 // comes, leaves and comes back under a new address.
+//   python3 awdl_transfer_sources.py $T/awdl_transfer.inc && c++ -std=c++20 -Wall -Wextra -Werror -I.. -I$T awdl_transfer_host.cpp
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

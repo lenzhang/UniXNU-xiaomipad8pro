@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests (ASan+UBSan) for multi-role WMI/DP extensions, AWDL 802.11/SNAP/RFC1042 framing,
 // QCC2072 hardware-metadata RX classification, and deterministic 16-slot peer lifecycle teardown.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. awdl_radio_host.cpp -o /tmp/awdl_radio_host && /tmp/awdl_radio_host
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
