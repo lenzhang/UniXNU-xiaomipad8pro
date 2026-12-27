@@ -179,6 +179,14 @@ struct PianoPower {
       {"Path", path}, {"PathReason", reason}, {"PeakMW", peak}, {"DurationMS", duration},
       {"PPSMinMV", count == 3 ? 3300u : 0u}, {"PPSMaxMV", count == 3 ? 11000u : 0u},
       {"PPSLimitMA", count == 3 ? 3000u : 0u}, {"PPSMV", mv}, {"PPSMA", ma}};
+    if (r.list) {
+      std::printf("record %s |", scenario);
+      for (auto key : {"Path", "PathReason", "PeakMW", "DurationMS", "PPSMinMV", "PPSMaxMV", "PPSLimitMA", "PPSMV", "PPSMA"})
+        std::printf(" %llu", (unsigned long long)r.n.at(key));
+      std::printf(" %zu", r.pdos.size());
+      for (auto word : r.pdos) std::printf(" %08x", word);
+      std::puts("");
+    }
     for (const auto &[key, value] : expected) {
       if (!r.n.count(key) || r.n.at(key) != value) std::printf("%s expected %llu: ", key.c_str(), (unsigned long long)value);
       CHECK(r.n.count(key) && r.n.at(key) == value);

@@ -1,6 +1,6 @@
 - Last completed charge in `package/PianoPower/ChargeHistory.h`,
   `package/PianoPower/PianoPower.cpp` (composition patch `package/PianoPower/full-history-1227.patch`)
-  and `package/PianoPower/tests/full_history_host.cpp` adapts
+  and `package/PianoPower/tests/{full_history_host.cpp,full_history_replay.py}` adapts
   `yzddmr6/onepluspad-2pro-macos` at `8ba1bacd308cd8c9f370867ffa0f331450a854c4`,
   `drivers/soc/power/ChargeFacts.h`, `drivers/soc/power/ChargeSupply.h`,
   `drivers/soc/power/ChargeModel.h`, `drivers/soc/power/ErhaiPower.cpp`
