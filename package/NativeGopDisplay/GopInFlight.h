@@ -30,6 +30,12 @@ struct InFlight {
 
   bool empty() const { return !count; }
   bool full() const { return count == N; }
+  bool contains(uint32_t id) const
+  {
+    for (unsigned i = 0; i < count; ++i)
+      if (entry[(first + i) % N].id == id) return true;
+    return false;
+  }
   const Entry &front() const { return entry[first]; }
   const Entry &last() const { return entry[(first + count - 1) % N]; }
   uint64_t lastSerial() const { return count ? last().serial : 0; }

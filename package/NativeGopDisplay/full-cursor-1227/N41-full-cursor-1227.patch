@@ -273,7 +273,15 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      gopframeinfo::Pending fFrameInfoPending;        // work loop
      IOMFBSwapIORequest *fRelbufInfoSwap = nullptr;   // work loop: one release-buffer callback during this swap's retirement
      gopframeinfo::Stats fFrameInfoStats;            // work loop (queries: atomic)
-@@ -883,7 +883,6 @@
+@@ -875,6 +875,7 @@
+     void cursorRefusal(PianoDpuCursorResult, uint32_t routeReason = 0);
+     static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
+     void recordCursor(const PianoDpuCursorRequest &, bool visible);
++    void recordLatch(const PianoDpuFlipRequest &, bool frame);
+     void invalidateCursorHoldImage();
+     bool runCursorJob(const Job &, IOSurface *, IOSurface *, const gopcompose::Overlay &, const Rect &, bool, bool &, bool leasedBase = false,
+                       bool *uncoveredFlip = nullptr);
+@@ -883,7 +884,6 @@
      // at file scope (gFlipTrace: the class is at its allocation bound); these only build the records, never inlined (frame limits).
      void __attribute__((noinline)) traceRecord(gopcompose::fliptrace::Present &present) const;
      void __attribute__((noinline)) traceFlip(const IOSurface *surface, const PianoDpuFlipRequest &request, bool answered, bool covered) const;
@@ -281,7 +289,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      void __attribute__((noinline)) traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed, uint32_t holdUs) const;
      void __attribute__((noinline)) traceDirect(const PianoDpuDirectRequest &request, const PianoDpuCursorRequest *cursor, bool latched,
                                                 uint32_t holdUs) const;
-@@ -937,12 +936,6 @@
+@@ -937,12 +937,6 @@
      bool __attribute__((noinline)) openVideo(const Job &);
      bool runCursorPosition(const Job &);
      bool cursorCanOutliveBase(const Job &);
@@ -294,7 +302,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      void prepareCursorRetry(Job &);
      bool readDirectFence(pianodisplay::Fence &);
      bool directProducerReady(const Job &);
-@@ -1001,7 +994,6 @@
+@@ -1001,7 +995,6 @@
      uint64_t pickSurfaceFence(const Job &);
      bool checkSurfaceFence(const Job &, uint32_t swapID, uint64_t picked, uint64_t &global);
      __attribute__((noinline)) gopfence::Acquire waitJobFence(const Job &, bool ordinary, uint64_t started = mach_absolute_time());
@@ -302,7 +310,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      gopfence::Acquire waitDirectFallback(const Job &);
      gopfence::WorkerAcquire acquireWorkerFence(const Job &, gopfence::Route);
      bool readGpuFenceSequence(uint64_t *issued, uint64_t *retired);
-@@ -1083,6 +1075,9 @@
+@@ -1083,6 +1076,9 @@
      bool bootCoverInterrupted = false; // a real display-off, published by the family gate
      unsigned submitting = 0;
      uint64_t timeouts = 0;
@@ -312,7 +320,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      uint32_t lastCursorSwapID = 0;
      bool hasCursorSwapID = false;
      IOInterruptEventSource *dpHeadEvent = nullptr;
-@@ -1109,23 +1104,6 @@
+@@ -1109,23 +1105,6 @@
      // Under fCopyLock. The image is only an eligibility hint. PianoDpu checks
      // its own active window before it honors a position-only request.
      gopcompose::CursorHoldImage cursorHoldImage;
@@ -336,11 +344,13 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      // Serialized by the family work loop. Each successful base completion while lit owes WindowServer two vsyncs; a later one
      // extends the same debt, since those vsyncs follow both. Dark drops the debt; cursor-only completions never take it.
      // taken counts the completions that took the debt (the known positive beside lt2's expected 0), idle those of them that found the
-@@ -1263,11 +1241,8 @@
+@@ -1262,12 +1241,9 @@
+ RouteRefusalCount gPlaneRouteRefusals[kPlaneRouteRefusals] = {};
 
  // The flip trace (GopFlipTrace.h, 2026-12-14), the built-in display's: file scope like the route refusals above. The copy thread
- // records presents into the ring and names its job by gFlipTraceJob; the family's gate (the swap threads, the work loop) writes
+-// records presents into the ring and names its job by gFlipTraceJob; the family's gate (the swap threads, the work loop) writes
 -// gFlipTraceWait for the swap that waits; the copy thread notes the job's last present for the work loop, which judges the completion.
++// records presents into the ring. The family gate uses the entry saved with each worker result.
  gopcompose::fliptrace::Ring gFlipTrace;
  gopcompose::fliptrace::JobInfo gFlipTraceJob;
 -gopcompose::fliptrace::JobInfo gFlipTraceWait;
@@ -348,7 +358,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  struct sysctl_oid gFlipTraceOid;
  bool gFlipTraceRegistered = false;
  // Full-frame presents kept off the DPU because no retired producer fence covered them. File scope: the class is at its allocation bound.
-@@ -2082,7 +2057,7 @@
+@@ -2082,7 +2058,7 @@
      GOPLOG("composition: layer 0 the frame, layer 1 the cursor %s; a swap completes %s; refresh copies %s; a frame is copied only "
             "once the GPU retired its fence (hang guard %u ms)\n",
             fCursorMode == 0 ? "not drawn (native-gop-display-cursor=0)" : fCursorMode == 2 ? "blended, its whole surface" :
@@ -357,7 +367,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
             deferNames[fDefer], refreshNames[fRefreshPolicy], fGpuFenceWaitMs);
      if (fDamageMode)
          GOPLOG("damage: a fence-covered frame whose swap names its dirty region recomposes only that region and the cursor's (its "
-@@ -2406,6 +2381,18 @@
+@@ -2406,6 +2382,18 @@
          sysctl_unregister_oid(&fShotOid);   // drains active handlers before the boot mapping is released
          fShotRegistered = false;
      }
@@ -376,7 +386,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOMobileFramebufferLegacy::stop(provider);
      releaseDisplayResources();
  }
-@@ -2502,7 +2489,7 @@
+@@ -2502,7 +2490,7 @@
                                                fFlipMode, fDefer == gopcompose::kDeferAlways, fPairRequested && !fBuiltin);
          fFrameInfoMode = on ? frameInfo : static_cast<unsigned>(gopframeinfo::kOff);
          if (frameInfo)
@@ -385,7 +395,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                     "flip reports its latch on the %s clock, moved by machdep.native_gop_frame_info_phase_us=%d; "
                     "machdep.native_gop_frame_info_send=%u, 0: no time sent, the heartbeat free-runs)\n", frameInfo,
                     on ? "on" : "off: needs the 27.3 layout, 120 Hz panel scanout and completion at the latch",
-@@ -2584,10 +2571,10 @@
+@@ -2584,10 +2572,10 @@
          unsigned relbufInfo = 1;
          PE_parse_boot_argn("gop-relbufinfo", &relbufInfo, sizeof(relbufInfo));
          if (relbufInfo == 1) {
@@ -398,7 +408,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
      }
      if (fExternal && !fPhysical) {   // D6: the plug schedule's timer, on the same work loop
-@@ -2746,6 +2733,11 @@
+@@ -2746,6 +2734,11 @@
      fPipe.swapDone(false);
      if (!swap || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != swap)
          return;
@@ -410,7 +420,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (shown) {
          fSwapTimeline->accounting.queue.confirmed(swap);
          swap_complete_gated();
-@@ -2783,6 +2775,7 @@
+@@ -2783,6 +2776,7 @@
      if (busy)
          return false;
      finishWaitingSwap(false);
@@ -418,7 +428,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      while (auto *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
          fSwapTimeline->accounting.queue.local(swap);
          dropSwap_gated(swap, false);
-@@ -3209,19 +3202,33 @@
+@@ -3209,19 +3203,33 @@
      using gopaccount::Path;
      auto &path = fSwapTimeline->accounting.queue.path;
      const auto previous = path;
@@ -462,7 +472,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // GopDisplayHold.h: whether the queue's head waits for a display hold taken before it was submitted (its frame's command buffer not
-@@ -3264,7 +3271,7 @@
+@@ -3264,7 +3272,7 @@
      }
  }
 
@@ -471,7 +481,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  {
      if (fMaxLayers <= 1 || fExternal || fPhysical || !fFlipMode || !fCursorMode || !cursorPlaneEnabled() ||
          fModeActive || fModeClosing || (fPowerPublished && !fPowerPublishedOn) || fPipe.layers.scaledWidth ||
-@@ -3282,12 +3289,12 @@
+@@ -3282,12 +3290,12 @@
      const auto image = fSwapTimeline->cursorHoldImage;
      // A forced/final refresh or repair in the slot can become a base job
      // when merged. Preserve its normally ordered path.
@@ -486,7 +496,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          gopcompose::slotKind(slot, ioSurfacePixelFormat(glyph), width, height, fVideo.v_width, fVideo.v_height) !=
              gopcompose::SlotKind::cursor)
          return false;
-@@ -3310,75 +3317,6 @@
+@@ -3310,75 +3318,6 @@
          at<IOMFBSwapIORequest **>(this, kSwapQueueLast) = prev;
      *prev = next;
      return next;
@@ -562,7 +572,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  gophold::Verdict NativeGopDisplay::holdDefers(IOMFBSwapIORequest *swap)
-@@ -3448,10 +3386,13 @@
+@@ -3448,10 +3387,13 @@
  NativeGopDisplay::SwapDrain __attribute__((noinline)) NativeGopDisplay::drainSwaps_gated(uint64_t pacedPeriod)
  {
      SwapDrain result;
@@ -580,7 +590,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          const uint64_t now = pacedPeriod ? mach_absolute_time() : 0;
          if (pacedPeriod && (result.pacedWake = fPresentationPace.deferUntil(now)))
              break;
-@@ -3476,19 +3417,10 @@
+@@ -3476,19 +3418,10 @@
          }
          at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
          iomfbUpdateSwapInfoState(this, swap, 2);
@@ -603,7 +613,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              const uint64_t prevFrames = fFrames;
              program_hardware_gated(cursorPositionOnly);
              if (pacedPeriod && (fFrames != prevFrames || at<IOMFBSwapIORequest *>(this, kCurrentSwap) != nullptr))
-@@ -3500,14 +3432,9 @@
+@@ -3500,14 +3433,9 @@
          }
      }
      IOLockLock(fCopyLock);
@@ -620,7 +630,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockUnlock(fCopyLock);
      return result;
  }
-@@ -3541,6 +3468,8 @@
+@@ -3541,6 +3469,8 @@
      const uint64_t pacedPeriod = softwarePaced() ? refreshAbsoluteTime(goprefresh::periodNs(fRefreshHz)) : 0;
      const uint64_t frames = fFrames;
      const auto [pacedWake, waitingForTime, waitingForHold] = drainSwaps_gated(pacedPeriod);
@@ -629,7 +639,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      // The refresh countdown of the frame on screen (none while a swap waits for the copy thread; the copy thread skips the ones a
      // fence-covered frame does not need, GopCompose.h refreshNeeded).
      auto &refresh = fSwapTimeline->refresh;
-@@ -3558,7 +3487,7 @@
+@@ -3558,7 +3488,7 @@
          queueRefresh(refresh);
      }
      switch (gopcompose::queueTick(at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr,
@@ -638,7 +648,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      case gopcompose::QueueTick::Behind:
          fBehind++;
          break;
-@@ -3892,7 +3821,7 @@
+@@ -3892,7 +3822,7 @@
      }
      // No queue tick while nothing needs one. Completion and new swaps call this directly.
      if (gopcompose::vblIdleStops(fFlipMode || fVblIdleStop, fPipe.refreshLeft, __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
@@ -647,7 +657,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (!fVblIdle) {
              fIdleStops++;
              // Keep two frames for the gaps between closely spaced swaps.
-@@ -3920,7 +3849,7 @@
+@@ -3920,7 +3850,7 @@
      fVblIdle = false;
      // The display off: no tick while nothing needs one (the panel is dark; a submitted swap calls this anyway, the power-on restarts it).
      if (gopcompose::vblStops(fVblDarkStop, fPowerPublished && !fPowerPublishedOn, fPipe.refreshLeft,
@@ -656,7 +666,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                               at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr)) {
          if (!fVblStopped && (++fVblStops <= 4 || fVblStops % 64 == 0))
              GOPLOG("display off: the VBL tick stopped, nothing queued or to refresh (stop %u; native-gop-display-vbl=0 keeps it)\n", fVblStops);
-@@ -3958,7 +3887,7 @@
+@@ -3958,7 +3888,7 @@
  bool NativeGopDisplay::swapActive_gated() const
  {
      auto *self = const_cast<NativeGopDisplay *>(this);
@@ -665,7 +675,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
             at<IOMFBSwapIORequest *>(self, kSwapQueueFirst) || at<IOMFBSwapIORequest *>(self, kFenceQueueFirst);
  }
 
-@@ -3966,11 +3895,10 @@
+@@ -3966,11 +3896,10 @@
  {
      if (!fModeGateAttached || fModeClosing || fExternal)
          return;
@@ -679,7 +689,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      fModeGate->commandWakeup(&fSwapTimeline, false);
  }
 
-@@ -3990,7 +3918,10 @@
+@@ -3990,7 +3919,10 @@
  IOReturn NativeGopDisplay::dropSwap_gated(IOMFBSwapIORequest *swap, bool complete)
  {
      fSwapTimeline->accounting.queue.drop(swap);
@@ -691,7 +701,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // The family's function has no status: its return register holds the owning client's pointer (rea-1222/REA-audit-family-returns-1224.md N2),
-@@ -4001,7 +3932,8 @@
+@@ -4001,7 +3933,8 @@
      const uint32_t id = swap ? at<uint32_t>(swap, kSwapID) : 0;
      fSwapTimeline->accounting.queue.aborted(swap, unsigned(state), current_thread());
      IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
@@ -701,7 +711,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return kIOReturnSuccess;
  }
 
-@@ -4012,13 +3944,12 @@
+@@ -4012,13 +3945,12 @@
  {
      IOMFBSwapIORequest *cur = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
      const uint32_t curID = cur ? at<uint32_t>(cur, kSwapID) : 0;
@@ -718,7 +728,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          fSwapTimeline->noteComplete(curID);
      swapChanged_gated();
      return kIOReturnSuccess;
-@@ -4046,10 +3977,6 @@
+@@ -4046,12 +3978,22 @@
          if (!fModeGateAttached || fModeClosing || !presentationOnline() ||
              ((at<uint8_t>(this, kHardwareStarted) & 1u) && !at<uint32_t>(this, kHardwarePowered)))
              return kIOReturnOffline;
@@ -727,9 +737,26 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
 -            return kIOReturnBusy;
 -        fSwapTimeline->syncCompleted(at<uint32_t>(this, kLastCompletedSwap));
          const bool active = swapActive_gated();
-         const auto d = fSwapTimeline->evaluate(id, options, 0, entry, active);
+-        const auto d = fSwapTimeline->evaluate(id, options, 0, entry, active);
++        auto d = fSwapTimeline->evaluate(id, options, 0, entry, active);
++        // A full ID table can evict a live request while a screenshot
++        // pins the FIFO and more submissions queue. The gate still owns
++        // the request lists, so an eviction never proves retirement.
++        if (id && active && fSwapTimeline->evicted && d.verdict == gopswap::WaitVerdict::CompleteNow) {
++            auto *current = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
++            bool live = (current && at<uint32_t>(current, kSwapID) == id) || fSwapTimeline->flight.contains(id);
++            const decltype(kSwapQueueFirst) heads[] = {kSwapQueueFirst, kFenceQueueFirst};
++            for (auto head : heads)
++                for (auto *it = at<IOMFBSwapIORequest *>(this, head); it && !live; it = at<IOMFBSwapIORequest *>(it, kSwapNext))
++                    live = at<uint32_t>(it, kSwapID) == id;
++            if (live)
++                d.verdict = options & gopswap::kSwapWaitNonBlocking ? gopswap::WaitVerdict::NonBlockingBusy
++                                                                    : gopswap::WaitVerdict::BlockForRetirement;
++        }
          if (d.verdict == gopswap::WaitVerdict::CompleteNow) {
-@@ -4066,7 +3993,7 @@
+             if (droppedTarget) {
+                 const auto &tl = *fSwapTimeline;
+@@ -4066,7 +4008,7 @@
          if (d.verdict == gopswap::WaitVerdict::NonBlockingBusy)
              return kIOReturnBusy;
          const uint64_t now = mach_absolute_time();
@@ -738,7 +765,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              ++fSwapTimeline->timeouts;
              dropped.timedOut += droppedTarget;
              return kIOReturnTimeout;
-@@ -4078,7 +4005,9 @@
+@@ -4078,7 +4020,9 @@
          }
          // Atomically release the gate so completion, cancel and stop can run.
          // Every wake uses the original deadline, even a spurious VBlank.
@@ -749,7 +776,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              return kIOReturnAborted;
      }
  }
-@@ -4088,22 +4017,13 @@
+@@ -4088,22 +4032,13 @@
      if (!presentationOnline())
          return kIOReturnOffline;
      const bool power = gopswap::isPowerWaitOption(options);
@@ -778,7 +805,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return fModeGate->runAction([](OSObject *owner, void *target, void *flags, void *until, void *) {
          return static_cast<NativeGopDisplay *>(owner)->waitForSwap_gated(*static_cast<unsigned *>(target),
              *static_cast<unsigned *>(flags), *static_cast<uint64_t *>(until));
-@@ -4159,8 +4079,10 @@
+@@ -4159,8 +4094,10 @@
          --d->fSwapTimeline->submitting;
          if (status != kIOReturnSuccess)
              tl.rollbackSubmit(submitted, prev, had);
@@ -790,7 +817,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          d->swapChanged_gated();
          return status;
      }, rec, client, out, &id);
-@@ -4832,18 +4754,24 @@
+@@ -4832,18 +4769,24 @@
      IOLockLock(fCopyLock);
      auto &admission = fSwapTimeline->admission;
      gopcompose::admitSwapInto(admission, fSlot, fBusy, job, change, fDefer);
@@ -821,7 +848,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              IOLockWakeup(fCopyLock, &fSlot, true);
      }
      IOLockUnlock(fCopyLock);
-@@ -4859,13 +4787,16 @@
+@@ -4859,13 +4802,16 @@
      if (wait) {
          fPipe.pending = true;
          fPipe.waitSerial = admission.waitSerial;
@@ -841,16 +868,19 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  // PianoDpu's "PianoDpuFlip" (the copy thread only): surface on the panel, or with nullptr the boot framebuffer back. True once the
-@@ -4987,7 +4918,7 @@
+@@ -4986,8 +4932,10 @@
+             linear.latchUs = u.flip.latchUs;
              linear.flushMask = u.flip.flushMask;
              linear.latchFrame = u.flip.latchFrame;
++            linear.latchTimeAbs = u.flip.latchTimeAbs;
++            linear.latchSeq = u.flip.latchSeq;
              if (cursor)
 -                traceCursor(*cursor, true, false, cursorHoldUs());
 +                traceCursor(*cursor, true, false, 0);
              else {
                  traceFlip(base, u.flip, true, true);
                  ++fLosslessFlips;
-@@ -5053,13 +4984,12 @@
+@@ -5053,13 +5001,12 @@
      cursor.frame.size = sizeof cursor;
      cursor.frame.version = positionOnly ? kPianoDpuCursorMoveVersion : kPianoDpuCursorVersion;
      const uintptr_t selector = positionOnly ? kPianoDpuFlipCursorMove : kPianoDpuFlipCursor;
@@ -865,7 +895,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return shown;
  }
 
-@@ -5102,13 +5032,12 @@
+@@ -5102,13 +5049,12 @@
          return kPianoDpuFlipOff;
      const uintptr_t info = request.flip.surface ? fSwapTimeline->fenceObservedUs : (cursorVisible ? kPianoDpuFlipKeepCursor : 0);
      void *cursorArg = cursorVisible ? static_cast<void *>(cursorVisible) : static_cast<void *>(cursor);
@@ -880,7 +910,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      return result;
  }
 
-@@ -5167,17 +5096,6 @@
+@@ -5167,17 +5113,6 @@
  }
 
  // A cursor request as PianoDpu answered it: the cursor alone, its frame with it (flipFrame), or the plane's removal.
@@ -898,7 +928,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  void __attribute__((noinline)) NativeGopDisplay::traceCursor(const PianoDpuCursorRequest &cursor, bool shown, bool armed,
                                                               uint32_t holdUs) const
  {
-@@ -5499,8 +5417,10 @@
+@@ -5499,8 +5434,10 @@
 
  void NativeGopDisplay::finishScaleQuarantine()
  {
@@ -910,7 +940,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (presentationOnline()) {
          __atomic_store_n(&fPresentation, uint8_t(gopmodes::Presentation::quarantined), __ATOMIC_RELEASE);
          fVBLDue = 0;
-@@ -5527,6 +5447,7 @@
+@@ -5527,6 +5464,7 @@
          return;  // the worker posts another event after it stops reading the swap's surfaces
 
      finishWaitingSwap(false);
@@ -918,7 +948,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      while (auto *swap = at<IOMFBSwapIORequest *>(this, kSwapQueueFirst)) {
          fSwapTimeline->accounting.queue.local(swap);
          dropSwap_gated(swap, false);
-@@ -5668,11 +5589,6 @@
+@@ -5668,11 +5606,6 @@
      display->fPanelPower.wakeComplete = false;
      const bool done = swap && display->fDoneSerial >= display->fWaitSerial;
      const uint64_t latched = display->fPhysical ? display->fDpLatchedGeneration : 0;
@@ -930,7 +960,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockUnlock(display->fCopyLock);
      if (wake) {
          display->darkIdleLit();   // piano-dark-idle: the drivers back at their lit state before the backlight
-@@ -5699,12 +5615,8 @@
+@@ -5699,12 +5632,8 @@
          if (!done)
              display->queueScanoutRepair();
      }
@@ -944,7 +974,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          bool shown = false;
          if (latched && latched == display->dpGeneration()) {
              pianodpd::Request request;
-@@ -5719,33 +5631,78 @@
+@@ -5719,33 +5648,77 @@
          display->finishWaitingSwap(shown);
          return;
      }
@@ -995,11 +1025,11 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
 +        if (!popped)
 +            break;
 +        completed = true;
-+        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
 +        if (!e.result.shown) {
 +            finishRequest(e.swap, false);
 +            continue;
 +        }
++        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
 +        uint64_t waited = 0;
 +        absolutetime_to_nanoseconds(mach_absolute_time() - e.start, &waited);
 +        ++fDeferred;
@@ -1039,7 +1069,6 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
 +    decltype(fSwapTimeline->flight)::Entry e;
 +    while (flight.popDone(e)) {
 +        IOLockUnlock(fCopyLock);
-+        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = e.swap;
 +        finishRequest(e.swap, false);
 +        IOLockLock(fCopyLock);
 +    }
@@ -1047,7 +1076,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  }
 
  void NativeGopDisplay::retainJob(const Job &job)
-@@ -5856,7 +5813,7 @@
+@@ -5856,7 +5829,7 @@
              GOPLOG("layer 1: %ux%u '%s' at (%d, %d) (swap %u): the cursor, %s\n", kind.width, kind.height, code, swap.x1, swap.y1, swapID,
                     !fCursorMode ? "not drawn (native-gop-display-cursor=0)"
                     : kind.format != gopcompose::kFormatBGRA ? "not drawn (only 'BGRA' is blended)"
@@ -1056,7 +1085,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          else
              GOPLOG("layer %u: %ux%u '%s' (swap %u): not composed (no position is known for layers 2 and 3)\n", layer, kind.width,
                     kind.height, code, swapID);
-@@ -5993,7 +5950,6 @@
+@@ -5993,7 +5966,6 @@
      if (cursor.newSeed) __atomic_add_fetch(&fPlaneSeedChanges, 1u, __ATOMIC_RELAXED);
      if (visible) __atomic_store_n(&fPlaneCacheMode, cursor.cacheMode, __ATOMIC_RELAXED);
      fCursorPlaneShown = visible;
@@ -1064,7 +1093,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      const gopcompose::CursorHoldImage image{cursor.glyph.surface, cursor.glyph.memory, cursor.glyphSeed,
                                             {cursor.glyphX, cursor.glyphY, cursor.glyphW, cursor.glyphH}};
      const bool movable = visible && image.permitsMove(image.surface, image.memory, image.seed, cursor.x, cursor.y,
-@@ -6009,10 +5965,7 @@
+@@ -6009,10 +5981,7 @@
          return;
      IOLockLock(fCopyLock);
      fSwapTimeline->cursorHoldImage = {};
@@ -1075,12 +1104,10 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      IOLockWakeup(fCopyLock, &fSlot, true);
      IOLockUnlock(fCopyLock);
  }
-@@ -6054,124 +6007,6 @@
-     const bool sameGlyph = fSwapTimeline->cursorHoldImage.surface == job.overlay;
-     IOLockUnlock(fCopyLock);
+@@ -6056,122 +6025,19 @@
      return sameGlyph;
--}
--
+ }
+
 -// A fence wait of the worker's job starts. A position that can move without
 -// the base gets a cutoff on each refresh, on whichever fence the job waits.
 -void NativeGopDisplay::openFenceCursor(const Job &job)
@@ -1088,7 +1115,13 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
 -    auto &state = *fSwapTimeline;
 -    state.cursorWait = {};
 -    if (!job.fenced)
--        return;
++// Only after the DPU accepted the transaction. A polling completion has
++// no IRQ timestamp, so retain the worker observation in that case. A
++// reshow without a flush supplies no timing sample.
++void NativeGopDisplay::recordLatch(const PianoDpuFlipRequest &request, bool frame)
++{
++    if (!request.flushMask && !request.latchUs && !request.latchTimeAbs)
+         return;
 -    bool kick = false;
 -    if (cursorCanOutliveBase(job)) {
 -        IOLockLock(fCopyLock);
@@ -1197,31 +1230,91 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
 -        fCapture.finishWrite();
 -        IOLockUnlock(fCopyLock);
 -    }
++    const uint64_t now = mach_absolute_time();
++    const uint64_t edge = request.latchTimeAbs ? request.latchTimeAbs : now;
++    if (fRelbufInfo)
++        fRelbufInfoLatch = edge;
++    if (frame && fFrameInfoMode)
++        fFrameInfoFlipTime = fFrameInfoMode == gopframeinfo::kAbsolute ? edge : mach_continuous_time() - (now - edge);
  }
 
  bool NativeGopDisplay::runCursorJob(const Job &job, IOSurface *base, IOSurface *glyph, const gopcompose::Overlay &o,
-@@ -6239,9 +6074,9 @@
+@@ -6239,9 +6105,9 @@
      }
      recordCursor(cursor, !onPanel.empty());
      flipped = cursor.flipFrame;
-+    if (fRelbufInfo && !job.refresh && (cursor.flushed || (flipped && cursor.frame.latchUs)))
-+        fRelbufInfoLatch = mach_absolute_time();
++    if (!job.refresh)
++        recordLatch(cursor.frame, flipped);
      if (flipped) {
 -        if (fRelbufInfo && !job.refresh && cursor.frame.latchUs)
 -            fRelbufInfoLatch = mach_absolute_time();
          gopcompose::Plan plan;
          plan.tryFlip = true;
          gopcompose::commitJob(fPanel, plan, true, {});
-@@ -6372,7 +6207,7 @@
+@@ -6357,11 +6223,6 @@
+     Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
+     const Rect whole = gopcompose::panelRect(width, height);
+     const bool frameCovered = job.refresh ? fFrameCovered : covered;
+-    const auto flipAccount = [&]() __attribute__((noinline)) {
+-        ++fFlips;
+-        if (fFrameInfoMode && !job.refresh)
+-            fFrameInfoFlipTime = fFrameInfoMode == gopframeinfo::kAbsolute ? mach_absolute_time() : mach_continuous_time();
+-    };
+     bool flipWithheld = false;
+     const bool cursorHandled = !job.scaledWidth && !job.scaledHeight &&
+         runCursorJob(job, base, cursor, o, onPanel, frameCovered, *flipped, false, &flipWithheld);
+@@ -6370,9 +6231,9 @@
+     if (flipWithheld)
+         __atomic_add_fetch(&gFlipWithheldUncovered, 1, __ATOMIC_RELAXED);
      if (cursorHandled) {
-         if (*flipped) flipAccount();
+-        if (*flipped) flipAccount();
++        if (*flipped) ++fFlips;
          else fSwapTimeline->accounting.work.cursorPresented();
 -        if (shown) *shown = *flipped;
 +        if (shown) *shown = true;
          if (!onPanel.empty()) {
              fCursorX = o.x;
              fCursorY = o.y;
-@@ -7008,17 +6843,7 @@
+@@ -6411,11 +6272,9 @@
+     // An uncovered swap is still being written: compose it into the boot framebuffer instead of scanning its live IOSurface.
+     if (plan.tryFlip && frameCovered && dpuFlip(base, &request, frameCovered)) {
+         *flipped = true;
+-        // PianoDpuFlip returns at the latch: this is the latch as the worker saw it (a new surface only, on the 120 Hz contract).
+-        flipAccount();
+-        // DpuFlip.h leaves latchUs zero for a reshow. A sub-microsecond wait also takes the release-time fallback.
+-        if (fRelbufInfo && !job.refresh && request.latchUs)
+-            fRelbufInfoLatch = mach_absolute_time();
++        ++fFlips;
++        if (!job.refresh)
++            recordLatch(request, true);
+     }
+     if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE))
+         return false;
+@@ -6493,8 +6352,12 @@
+         if (!restoreScaled())
+             return false;
+         // The copy never shows half done: the boot framebuffer goes back on the panel only now.
+-        if (plan.bootBack && !dpuFlip(nullptr, &request))
+-            copied = false;
++        if (plan.bootBack) {
++            if (!dpuFlip(nullptr, &request))
++                copied = false;
++            else if (!job.refresh && copied)
++                recordLatch(request, false);
++        }
+         if (job.flip && (plan.full || plan.damage) && !job.refresh) {
+             fFlipCopies++;
+             if (plan.cursorForced && !fCursorForced++)
+@@ -6716,6 +6579,8 @@
+                 refusal = outcome.refusal;
+                 const auto result = outcome.result;
+                 if (request.lease) {
++                    if (!job.refresh && (converted || result == kPianoDpuFlipShown))
++                        recordLatch(request.flip, true);
+                     auto *lease = static_cast<OSObject *>(request.lease);
+                     if (converted) {
+                         lease->release();
+@@ -7008,17 +6873,7 @@
      return acquire;
  }
 
@@ -1239,7 +1332,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
  {
      using S = gopfence::Source;
      auto &state = *fSwapTimeline;
-@@ -7110,12 +6935,10 @@
+@@ -7110,12 +6965,10 @@
          return ok;
      };
      const auto sleepPoll = [&](uint32_t delayNs) {
@@ -1253,7 +1346,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          wake = FenceWake::Ready;
          const auto noteSleep = [&](uint64_t requested) {
              if (mode != gopfence::Unavailable) {
-@@ -7138,12 +6961,8 @@
+@@ -7138,12 +6991,8 @@
                  if (wake == FenceWake::Event)
                      __atomic_fetch_add(&gGpuWatchWakes, 1, __ATOMIC_RELAXED);
                  if (wake == FenceWake::Slice) {
@@ -1268,7 +1361,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                  }
                  return;
              }
-@@ -7161,7 +6980,7 @@
+@@ -7161,7 +7010,7 @@
              }
              sharedEvent = false;
          }
@@ -1277,7 +1370,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
              // The interval uses a 1 ns scale. Only the display worker waits on this channel.
              if (assert_wait_timeout_with_leeway(reinterpret_cast<event_t>(&fGpuFencePollMode), THREAD_UNINT,
                      TIMEOUT_URGENCY_SYS_CRITICAL | TIMEOUT_URGENCY_LEEWAY,
-@@ -7359,16 +7178,9 @@
+@@ -7359,16 +7208,9 @@
              continue;
          }
          auto &job = fSwapTimeline->current;
@@ -1295,7 +1388,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
          if (!fPanelPower.canPresent() || (!retryJob.serial && !gopcompose::takeJob(fSlot, fBusy, &job))) {
              if (!fDirectLease) {
-@@ -7405,9 +7217,6 @@
+@@ -7405,9 +7247,6 @@
              retryJob = {};
          } else {
              accounting.begin();
@@ -1305,7 +1398,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          }
          uint64_t waited = 0;
          absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
-@@ -7421,7 +7230,7 @@
+@@ -7421,7 +7260,7 @@
              if (waited > fWakeMaxNs)
                  fWakeMaxNs = waited;
          }
@@ -1314,7 +1407,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          const auto acquire = acquireWorkerFence(job, fenceRoute);
          if (__atomic_load_n(&fScaleTerminal, __ATOMIC_ACQUIRE) || !presentationOnline()) {
              retryJob = job;
-@@ -7516,21 +7325,18 @@
+@@ -7516,21 +7355,18 @@
              __atomic_fetch_add(&fSwapTimeline->acquireFlips[unsigned(fSwapTimeline->acquireSource)], 1, __ATOMIC_RELAXED);
          __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
          uint64_t done = 0;
@@ -1342,7 +1435,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (signal && fJobDone)
              fJobDone->interruptOccurred(nullptr, nullptr, 0);
          IOLockLock(fCopyLock);
-@@ -7540,7 +7346,6 @@
+@@ -7540,7 +7376,6 @@
      accounting.discardWaiting();
      accounting.invalidateMove();
      IOLockUnlock(fCopyLock);
@@ -1350,7 +1443,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      clearCursorPlane();
      if (fDirectEnabled) {
          restoreDirect();
-@@ -7869,9 +7674,26 @@
+@@ -7869,9 +7704,26 @@
          return busy(gopshot::BusyReason::copyLock, epoch);
      epoch = display->fCapture.epoch;
      const int ready = display->shotCheckLocked(epoch);
@@ -1377,7 +1470,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      auto *chunk = static_cast<uint8_t *>(IOMallocData(GOP_SHOT_CHUNK_BYTES));
      if (!chunk)
          return ENOMEM;
-@@ -8884,8 +8706,9 @@
+@@ -8884,8 +8736,9 @@
              break;
          if (!(appendString(transport, "Upstream", "Other") && appendString(transport, "Downstream", "Other")))
              break;
@@ -1389,7 +1482,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
                appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
              break;
          if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", 4) && appendNumber(scalingLimits, "RGBLayer_MaxScale", 4)))
-@@ -8895,6 +8718,33 @@
+@@ -8895,6 +8748,33 @@
          // DMA4 cursor publishes 2 (the slots are mapped back to desktop/cursor roles, GopLayerRoles.h); every other display
          // keeps one composed plane. start_hardware runs before the family registers us; failing this contract must fail start.
          fMaxLayers = NATIVE_GOP_IOMFB_ABI == 2 && !fExternal && fFlipMode && fCursorMode && cursorPlaneEnabled() ? 2 : 1;
@@ -1423,7 +1516,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (!appendNumber(numLayers, "MaxNumLayers", fMaxLayers, 32) || !setProperty("IOMFBNumLayers", numLayers))
              break;
          // QuartzCore 27.3's AppleDisplay constructor reads this boolean (the AppleDisplay::sub_18def4f68 query at 0x18def5bf0, the
-@@ -9561,10 +9411,6 @@
+@@ -9561,10 +9441,6 @@
          return kIOReturnBadArgument;
      if (fFrameInfoMode) {
          ++fFrameInfoStats.masks;
@@ -1434,7 +1527,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          if (fFrameInfoStats.masks <= 3)
              GOPLOG("frame info: type 3 mask %#x selected\n", mask);
      }
-@@ -9573,23 +9419,23 @@
+@@ -9573,23 +9449,23 @@
  }
  IOReturn NativeGopDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*name)[64], unsigned int *flags)
  {
@@ -1463,7 +1556,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          at<uint64_t>(request, kNotifyLastTime) = 0;
          if (fRelbufInfo && !enable)
              at<uint32_t>(request, kNotifyMask) = 0;
-@@ -9602,7 +9448,7 @@
+@@ -9602,7 +9478,7 @@
  {
      const bool builtin = !fExternal && !fPhysical;
      // A cursor present releases no app drawable: it takes no grace debt and cannot re-arm an idle tick.
@@ -1472,7 +1565,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (fRelbufInfo)
          fRelbufInfoSwap = swap;
      const IOReturn status = swap_complete_gated();
-@@ -9646,8 +9492,8 @@
+@@ -9646,8 +9522,8 @@
          return kIOReturnOffline;
      IOMFBSwapIORequest *swap = at<IOMFBSwapIORequest *>(this, kCurrentSwap);
      uint64_t absoluteLatch = 0;
@@ -1483,7 +1576,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          return kIOReturnUnsupported;
      if (at<uint32_t>(swap, kSwapDropReasons))
          return kIOReturnUnsupported;
-@@ -9669,10 +9515,8 @@
+@@ -9669,10 +9545,8 @@
              GOPLOG("frame info: first swap reported with its latch (swap %u)\n", swapID);
      }
      SwapInfo *info = fSwapInfo.next();
@@ -1496,7 +1589,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
      if (gopswapinfo::held<NATIVE_GOP_IOMFB_ABI>(this)) {
          const bool dropped = fSwapInfo.hold();
          if (!fExternal) {
-@@ -9695,25 +9539,29 @@
+@@ -9695,25 +9569,29 @@
      if (!presentationOnline())
          return kIOReturnOffline;
      const SwapInfo *info = reinterpret_cast<const SwapInfo *>(blob);
@@ -1544,7 +1637,7 @@ diff --git a/package/NativeGopDisplay/NativeGopDisplay.cpp b/package/NativeGopDi
          ++fFrameInfoStats.packets;
          auto &delivery = fSwapTimeline->accounting.delivery;
          uint64_t elapsed = 0;
-@@ -9722,29 +9570,8 @@
+@@ -9722,29 +9600,8 @@
              absolutetime_to_nanoseconds(mach_absolute_time() - delivery.start, &elapsed);
          }
          delivery.sent(fFrameInfoStats.packets, result == kIOReturnSuccess, elapsed);
@@ -2000,10 +2093,65 @@ diff --git a/package/NativeGopDisplay/SwapChainTimeline.h b/package/NativeGopDis
          if (mode == kSwapWaitAllCompleted) {
              if (pipelineIdle) {
                  out.verdict = WaitVerdict::CompleteNow;
+diff --git a/package/PianoDpu/DpuFlip.cpp b/package/PianoDpu/DpuFlip.cpp
+--- a/package/PianoDpu/DpuFlip.cpp
++++ b/package/PianoDpu/DpuFlip.cpp
+@@ -227,6 +227,9 @@
+   pianoirq::MissGuard miss = pianoirq::missGuard(3);
+   volatile uint32_t sticky = 0;
+   uint32_t seen = 0;
++  uint64_t vsyncAbs = 0, vsyncSeq = 0;
++  uint64_t lastVsyncAbs() const { return __atomic_load_n(&vsyncAbs, __ATOMIC_ACQUIRE); }
++  uint64_t lastVsyncSeq() const { return __atomic_load_n(&vsyncSeq, __ATOMIC_ACQUIRE); }
+   bool attached = false;
+   volatile uint64_t gated = 0;   // SPI entries that found the display clocks off (machdep.piano_dpu_panel_state irq115_gated)
+
+@@ -302,6 +305,10 @@
+                                            });
+     dsb();
+     if (bits) {
++      if (bits & flip::kVsyncIntf1) {
++        __atomic_store_n(&h->vsyncAbs, mach_absolute_time(), __ATOMIC_RELEASE);
++        __atomic_add_fetch(&h->vsyncSeq, 1ull, __ATOMIC_RELEASE);
++      }
+       __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
+       h->waiter.kick();
+       // K11 #6: an armed client's vsync bit triggers its source (its action runs on its work loop). Review 2026-12-02 F3: the
+@@ -993,6 +1000,7 @@
+       return true;
+     }
+     auto &cursor = *static_cast<PianoDpuCursorRequest *>(request);
++    cursor.frame.latchTimeAbs = cursor.frame.latchSeq = 0;
+     IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+     IOLockLock(lock);
+     const bool before = gFlipper.watching();
+@@ -1025,6 +1033,7 @@
+     *result = kIOReturnBadArgument;
+     return true;
+   }
++  r->latchTimeAbs = r->latchSeq = 0;
+   const auto quarantined = [&] {
+     r->result = kPianoDpuFlipIndeterminate;
+     r->latchUs = r->workUs = 0;
 diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
 --- a/package/PianoDpu/DpuFlip.h
 +++ b/package/PianoDpu/DpuFlip.h
-@@ -509,9 +509,7 @@
+@@ -381,6 +381,14 @@
+   uint32_t us = 0, irqs = 0, slices = 0, flush = 0;
+   uint32_t mask = 0;       // the CTL_FLUSH bits this flush wrote (the base plan's, the cursor's, or both)
+   uint32_t frame = 0;      // INTF1's FRAME_COUNT at the latch as observed (0: no flush went out)
++  uint64_t latchTimeAbs = 0, latchSeq = 0;
++
++  void publish(PianoDpuFlipRequest &request) const
++  {
++    request.latchFrame = frame;
++    request.latchTimeAbs = ok ? latchTimeAbs : 0;
++    request.latchSeq = ok ? latchSeq : 0;
++  }
+ };
+ static_assert(kPianoDpuCursorPipeFlush == overlay::kCursorFlush, "the client's cursor pipe flush bit is DMA4's (DpuHw.h kPipes)");
+
+@@ -509,9 +517,7 @@
    uint64_t latchAnchorUs = 0;
    uint32_t latchAnchorClocks = 0;
    uint64_t latchCoarseSleeps = 0, latchFineSleeps = 0, latchCoarseOvershoots = 0;
@@ -2014,7 +2162,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
    overlay::CursorTarget cursorShown;
    Latch lastLatch;             // the flush present() answered last: a clear or display op reports its mask and frame (the flip trace)
    overlay::Plan cursorBase, cursorBaseBgra;
-@@ -521,6 +519,7 @@
+@@ -521,6 +527,7 @@
      scaler::YuvProgram pipe[2];
    } yuvBase;
    smmu::Slot cursorSlots[smmu::kCursorSlots];
@@ -2022,7 +2170,51 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
    struct MixerBlank {
      uint64_t source, border;
      uint32_t selector, color0, color1;
-@@ -1082,22 +1081,10 @@
+@@ -939,7 +946,17 @@
+     const uint64_t configured = uint64_t(cfg.latchMs) * 1000, frames = 2ull * framePeriodUs + 2000;
+     return framePeriodUs && frames > configured ? frames : configured;
+   }
+-  Latch waitLatch(uint32_t flush)
++  // A bonded drain can span another edge. Keep the interrupt of CTL
++  // acceptance, and never reuse a previous frame's timestamp on a poll.
++  void captureEdge(Latch &l, uint64_t beforeSeq)
++  {
++    const uint64_t seq = hw.lastVsyncSeq();
++    if (seq != beforeSeq) {
++      l.latchTimeAbs = hw.lastVsyncAbs();
++      l.latchSeq = seq;
++    }
++  }
++  Latch waitLatch(uint32_t flush, uint64_t beforeSeq = 0)
+   {
+     Latch l;
+     const uint64_t t0 = hw.nowUs(), limit = latchLimitUs();
+@@ -951,6 +968,7 @@
+       l.us = uint32_t(dt);
+       if (!(l.flush & flush)) {
+         if (poll.clocks && l.slices) finishLatchPoll(poll, t0 + dt, dt >= limit);
++        captureEdge(l, beforeSeq);
+         l.ok = true;
+         return l;
+       }
+@@ -971,7 +989,7 @@
+     const uint64_t configured = latchLimitUs();
+     return frames > configured ? frames : configured;
+   }
+-  Latch waitDirectLatch(uint64_t limit)
++  Latch waitDirectLatch(uint64_t limit, uint64_t beforeSeq = 0)
+   {
+     Latch l;
+     const uint64_t start = hw.nowUs();
+@@ -998,6 +1016,7 @@
+           left = a;
+           right = b;
+           accepted = true;
++          captureEdge(l, beforeSeq);
+           l.frame = a;   // the acceptance edge, including counter wrap through zero
+           l.acceptedFrame = true;
+         }
+@@ -1082,22 +1101,10 @@
      return l;
    }
 
@@ -2046,7 +2238,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      const uint32_t cursorMask = cursor ? (cursorStaged ? overlay::kCursorStageFlush :
                                          overlay::cursorFlush(cursorShown, *cursor, flushCursor)) : 0;
      // Every answer passes done(): a request's flushMask and latchFrame (the flip trace) are read from it.
-@@ -1112,38 +1099,10 @@
+@@ -1112,38 +1119,10 @@
      const bool retire = cursorMask && (cursorStaged || (cursorShown.visible() && cursorShown.slot != cursor->slot));
      const uint64_t ctl = path.flushPa() - kCtlFlush;
      const bool stages = cursorMask == overlay::kCursorStageFlush;   // the mixer stage is written: a show, a hide, a repair
@@ -2086,7 +2278,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
        if (cursor->visible() && !overlay::cursorPipe(hw, cursorShown, *cursor)) {
          cursorStaged = true;
          if (result) *result = Result::readback;
-@@ -1157,18 +1116,9 @@
+@@ -1157,29 +1136,21 @@
          return done({.ok = false, .readback = true});
        }
      }
@@ -2108,7 +2300,21 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      vsyncOn();
      if (frame) programFrame(*frame);
      hw.barrier();
-@@ -1189,11 +1139,6 @@
+     const bool sample = presentTiming.pending && frame && frame->surface && flush;
+     const uint32_t frameBefore = sample ? frames() : 0;
+     const uint64_t flushUs = sample ? hw.nowUs() : 0;
++    const uint64_t beforeSeq = hw.lastVsyncSeq();
+     hw.wr(path.flushPa(), flush | cursorMask);
+     hw.barrier();
+     // A second edge drains a replaced glyph before its IOVA can be recycled.
+-    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs())
+-                                    : waitLatch(waitMask);
++    Latch l = requireFrame || retire ? waitDirectLatch(scalerStaged ? scalerLatchLimitUs() : latchLimitUs(), beforeSeq)
++                                    : waitLatch(waitMask, beforeSeq);
+     if (sample) {
+       presentTiming.flush(flushUs);
+       if (l.ok && !l.acceptedFrame) {
+@@ -1189,11 +1160,6 @@
        presentTiming.latch(l, frameBefore);
      }
      vsyncOff();
@@ -2120,16 +2326,27 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      if (cursorMask) {
        if (l.ok && stages && !overlay::cursorStageReads(hw, ctl, cursor->visible())) {
          l.ok = false;
-@@ -1599,7 +1544,7 @@
+@@ -1499,6 +1465,7 @@
+                        const UbwcFrame *ubwc = nullptr)
+   {
+     const uint64_t t0 = hw.nowUs();
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (state != State::ready) return refuse(r, kPianoDpuFlipOff);
+     // A suspended engine (giveUp) serves nothing until its quiet time passed; the request that comes then is the re-arm flip.
+@@ -1599,9 +1566,9 @@
      if (s == slots.shown && !bootPending && current.video.scaled() == t.video.scaled() && current.ubwc == t.ubwc &&
          sameTarget(current, t)) {
        Latch c{};
 -      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult, false, CursorUpdate::async);
 +      if (cursor) c = present(nullptr, 0, false, cursor, cursorResult);
        r.flushMask = c.mask;   // a reshow flushes the cursor's bits alone (none without a cursor update)
-       r.latchFrame = c.frame;
+-      r.latchFrame = c.frame;
++      c.publish(r);
        if (cursor && !c.ok) {
-@@ -1631,7 +1576,7 @@
+         // A word that did not read back leaves the stage unknown: the memory safety's revert. A latch that did not come drops
+         // this cursor update alone (the frame under it is unchanged and stays shown).
+@@ -1631,7 +1598,7 @@
        return r.result;
      }
      const bool isolated = producerComplete && !cursor && !video && !ubwc && !rearm && !rec.held &&
@@ -2138,7 +2355,49 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
                            !cursorStaged && !videoStaged && !scalerStaged && !ubwcStaged && !panelRecoveryUsed &&
                            !(hw.smmuRd(plan.cb + smmu::kFsr) & smmu::kFsrFaults);
      submitted[s] = t;
-@@ -1792,11 +1737,9 @@
+@@ -1646,7 +1613,7 @@
+     const Latch l = flushTo(t, transitionFlush(t), cursor, cursorResult);
+     r.latchUs = l.us;
+     r.flushMask = l.mask;
+-    r.latchFrame = l.frame;
++    l.publish(r);
+     if (!l.ok) {
+       if (fsr() & smmu::kFsrFaults) {
+         revert("SMMU fault without a confirmed latch");
+@@ -1717,6 +1684,7 @@
+   uint32_t toBoot(PianoDpuFlipRequest &r, bool keepCursor = false)
+   {
+     r.result = kPianoDpuFlipShown;
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (directBusy()) return r.result = kPianoDpuFlipPaused;
+     const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
+@@ -1736,7 +1704,7 @@
+       late = l.ok;
+     }
+     r.flushMask = l.mask;
+-    r.latchFrame = l.frame;
++    l.publish(r);
+     if (late) {
+       // Flips off for the boot or suspended with the boot framebuffer on the panel: the request stands either way.
+       if (!troubled("the flip back to the boot framebuffer was late", "it latched at its second flush", true))
+@@ -1759,6 +1727,7 @@
+   {
+     if (r.size < sizeof(PianoDpuFlipRequest) || r.version != kPianoDpuFlipVersion) return r.result = kPianoDpuFlipVersionMismatch;
+     if (quarantined()) {
++      r.latchTimeAbs = r.latchSeq = 0;
+       r.latchUs = r.workUs = 0;
+       return r.result = kPianoDpuFlipIndeterminate;
+     }
+@@ -1770,6 +1739,7 @@
+   uint32_t requestUbwc(UbwcRequest &u, PianoDpuCursorRequest *cursor = nullptr)
+   {
+     auto &r = u.flip;
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (r.size < sizeof(u) || r.version != kUbwcVersion) return r.result = kPianoDpuFlipVersionMismatch;
+     if (r.surface && !r.memory) return r.result = kPianoDpuFlipMemory;
+@@ -1792,11 +1762,9 @@
 
    bool clearCursor()
    {
@@ -2151,7 +2410,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      Latch l = present(nullptr, 0, false, &hidden, nullptr);
      if (l.ok) return true;   // the cursor's own latch: no word for the streaks (latchClean)
      if (directShown) {
-@@ -1967,9 +1910,8 @@
+@@ -1967,9 +1935,8 @@
                                               : p.format[0] & ~(current.surface && path.alpha ? kFormatAlphaEnable : 0u);
        if (format != wanted) return fail(C::pipeFormat, side, format, wanted);
      }
@@ -2162,7 +2421,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
    }
 
    // The route check of a cursor request. Reading the route back is about a hundred register reads, so it is done when the route can
-@@ -2012,11 +1954,12 @@
+@@ -2012,11 +1979,12 @@
 
    CursorResult mapCursor(PianoDpuCursorRequest &r, overlay::CursorTarget &next, bool positionOnly = false)
    {
@@ -2177,7 +2436,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
          !overlay::inside(glyph, uint32_t(g.width), uint32_t(g.height))) return CursorResult::size;
      next.rect = overlay::cursorRect(glyph, r.x, r.y);
      if (!next.visible()) return positionOnly ? CursorResult::size : CursorResult::shown;
-@@ -2030,6 +1973,7 @@
+@@ -2030,6 +1998,7 @@
      for (unsigned i = first; i < end; ++i) {
        const auto &w = window(i);
        if (!w.quarantined && w.key == g.surface && w.key2 == g.memory) {
@@ -2185,7 +2444,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
          s = i;
          break;
        }
-@@ -2038,8 +1982,11 @@
+@@ -2038,8 +2007,11 @@
        if (positionOnly) return CursorResult::mapping;
        for (unsigned i = first; i < end; ++i)
          if (!window(i).quarantined && int(i) != cursorShown.slot && int(i) != rec.cursorHeld) {
@@ -2199,7 +2458,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
          }
        if (s == end) return CursorResult::mapping;
        auto &w = window(s);
-@@ -2063,6 +2010,8 @@
+@@ -2063,6 +2035,8 @@
          return CursorResult::mapping;
        }
      }
@@ -2208,7 +2467,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      const auto &w = window(s);
      if (g.offset + bytes > uint64_t(w.pages) * 4096) return CursorResult::size;
      next.addr = smmu::windowIova(s) + uint32_t(g.offset);
-@@ -2080,7 +2029,9 @@
+@@ -2080,7 +2054,9 @@
      }
      next.pixelsChanged = r.imageChanged || cursorShown.slot != next.slot || cursorShown.addr != next.addr ||
                           cursorShown.stride != next.stride || cursorShown.seed != next.seed;
@@ -2219,7 +2478,24 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      if (!hw.surfaceDirectCurrent(g, r.glyphSeed)) return CursorResult::mapping;
      const bool sameSurface = cursorShown.visible() && window(unsigned(cursorShown.slot)).key == g.surface;
      r.newSurface = !sameSurface;
-@@ -2159,12 +2110,10 @@
+@@ -2091,6 +2067,7 @@
+
+   static void resetCursorOutcome(PianoDpuCursorRequest &r)
+   {
++    r.frame.latchTimeAbs = r.frame.latchSeq = 0;
+     r.flushed = r.moved = r.newSurface = r.newSeed = false;
+     r.cacheMode = r.routeReason = 0;
+   }
+@@ -2136,7 +2113,7 @@
+     if (r.op != PianoDpuCursorOp::update) {
+       const bool ok = r.op == PianoDpuCursorOp::clear ? clearCursor() : cursorDisplay(r.op == PianoDpuCursorOp::displayOn);
+       r.frame.flushMask = lastLatch.mask;   // the removal's flush (a display op without a visible cursor: none)
+-      r.frame.latchFrame = lastLatch.frame;
++      lastLatch.publish(r.frame);
+       return r.result = ok ? R::shown : R::readback;
+     }
+     if ((cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe)) ||
+@@ -2159,12 +2136,10 @@
          return refuseCursor(reason);
        }
      } else {
@@ -2227,13 +2503,23 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
 -                              positionOnly ? CursorUpdate::position : CursorUpdate::async);
 +      const Latch l = present(nullptr, 0, false, &next, &r.result);
        r.frame.flushMask = l.mask;   // the cursor's own flush: its pipe's bit, or the mixer stage's with a show or a hide
-       r.frame.latchFrame = l.frame;
+-      r.frame.latchFrame = l.frame;
++      l.publish(r.frame);
        if (!l.ok) {
 -        if (positionOnly && !l.mask) return r.result;
          if (leased) directUncertain = directFailed = true;
          else if (!l.readback) {
            // A latch that did not come: this update is dropped (refused; the plane goes off below and the caller composes the
-@@ -2296,8 +2245,6 @@
+@@ -2266,7 +2241,7 @@
+       const Latch l = flushTo(Target{}, directFlush, preserve ? nullptr : &hidden);
+       r.latchUs = l.us;
+       r.flushMask = l.mask;
+-      r.latchFrame = l.frame;
++      l.publish(r);
+       if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns())
+         return holdDirect(r);
+       directShadowLatched = true;
+@@ -2296,8 +2271,6 @@
    overlay::Plan directBasePlan(uint32_t allowedPending = 0)
    {
      if (!directCounterVerified || !path.ok || path.ctl < 0 || path.count != 2 || cfg.flush || !bondedDirect()) return {};
@@ -2242,7 +2528,49 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      const bool pendingCursor = (allowedPending & ~overlay::kCursorFlush) && cursorStaged;
      const uint64_t ctl = path.flushPa() - kCtlFlush;
      const auto read = [&](uint64_t pa) {
-@@ -2817,9 +2764,8 @@
+@@ -2401,6 +2374,7 @@
+   {
+     auto &r = v.flip;
+     v.routeReason = 0;
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (r.size < sizeof(v) || r.version != kPianoDpuVideoVersion) return r.result = kPianoDpuFlipVersionMismatch;
+     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+@@ -2456,6 +2430,7 @@
+
+   uint32_t requestScale(PianoDpuFlipRequest &r, bool prepare)
+   {
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (r.size < sizeof(r) || r.version != kPianoDpuScaleVersion)
+       return r.result = kPianoDpuFlipVersionMismatch;
+@@ -2508,7 +2483,7 @@
+     const Latch l = flushTo(next, base.flush);
+     r.latchUs = l.us;
+     r.flushMask = l.mask;
+-    r.latchFrame = l.frame;
++    l.publish(r);
+     if (!l.ok || (fsr() & smmu::kFsrFaults) || (cfg.underrun && underruns())) {
+       revert("the RGB scaler flip did not latch cleanly");
+       return r.result = scalerStaged ? kPianoDpuFlipIndeterminate : kPianoDpuFlipLatch;
+@@ -2534,6 +2509,7 @@
+   uint32_t requestDirect(PianoDpuDirectRequest &request, PianoDpuCursorRequest *cursor = nullptr, bool keepCursor = false)
+   {
+     auto &r = request.flip;
++    r.latchTimeAbs = r.latchSeq = 0;
+     r.latchUs = r.workUs = 0;
+     if (r.size < sizeof(request) || r.version != kPianoDpuDirectVersion) return r.result = kPianoDpuFlipVersionMismatch;
+     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
+@@ -2610,7 +2586,7 @@
+                            &nextCursor, hasCursor ? &cursor->result : nullptr, hasCursor);
+     r.latchUs = l.us;
+     r.flushMask = l.mask;
+-    r.latchFrame = l.frame;
++    l.publish(r);
+     if (!l.ok || (fsr() & smmu::kFsrFaults) || underruns() || !hw.surfaceDirectProducer(request))
+       return holdDirect(r);
+
+@@ -2817,9 +2793,8 @@
    // word of it did not read back (or the UBWC decoder did not confirm off): the registers are not what software shows.
    Latch settle(bool frame)
    {
@@ -2253,7 +2581,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
        cursorStaged = true;   // the stage words go with this flush, whatever cursorFlush says of an unchanged cursor
        // Every word of the cursor shown, read back here: present sees no change in it and reads none.
        if (cursorShown.visible() && !overlay::cursorPipe(hw, overlay::CursorTarget{}, cursorShown)) return {.ok = false, .readback = true};
-@@ -2960,7 +2906,7 @@
+@@ -2960,7 +2935,7 @@
      ++rec.gaveUp;
      ++st.gaveUps;
      hw.note("recovery: gave up flips (%u): %s (%u in a row): the pipes back to the boot framebuffer", rec.gaveUp, what, streak);
@@ -2262,7 +2590,7 @@ diff --git a/package/PianoDpu/DpuFlip.h b/package/PianoDpu/DpuFlip.h
      const overlay::CursorTarget hidden;
      const Latch l = flushTo(Target{}, scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0, hasCursor ? &hidden : nullptr);
      if (!l.ok) {
-@@ -3015,7 +2961,7 @@
+@@ -3015,7 +2990,7 @@
    {
      hw.note("revert: %s: the pipes back to the boot framebuffer", why);
      fail(why);
@@ -2340,6 +2668,19 @@ diff --git a/package/PianoDpu/PianoDpuFlipClient.h b/package/PianoDpu/PianoDpuFl
  constexpr char kPianoDpuCursorSwitch[] = "native-gop-display-cursor-plane";
  constexpr uint32_t kPianoDpuScaleVersion = 3;
  constexpr bool pianoDpuScalerEnabled(uint32_t arg) { return arg == 1; }
+@@ -169,8 +170,10 @@
+   uint32_t latchUs;           // flush to latch
+   uint32_t workUs;            // the CPU time of the flip itself (map, clean, program)
+   uint32_t flushMask;         // the CTL_FLUSH bits this request wrote (0: nothing went out; a refused request: its last flush)
+-  uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out). Both: the flip trace
+-};                              // (docs/drivers/native-gop-display.md, "flip trace"). The request grew on 2026-12-14: both kexts of one kit.
++  uint32_t latchFrame;        // INTF1's FRAME_COUNT when the latch was observed (0: no flush went out)
++  uint64_t latchTimeAbs;      // absolute time of the INTF1 interrupt at CTL acceptance, zero without that IRQ
++  uint64_t latchSeq;          // panel IRQ sequence, independent of unrelated MDSS sources
++};
+ // Selector 7 is kernel-only. V5 carries the modifier and the producer-owned
+ // extent of each plane. V1 did not establish either property.
+ namespace pianodpu::flip {
 diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/NativeGopDisplay/tests/cursor_hold_fixture.h
 --- a/package/NativeGopDisplay/tests/cursor_hold_fixture.h
 +++ b/package/NativeGopDisplay/tests/cursor_hold_fixture.h
@@ -2383,7 +2724,7 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
  static uint32_t ioSurfaceUnlockSeed(const IOSurface *s) { return s->seed; }
  static IOSurfaceOriginAndExtents ioSurfaceOriginAndExtents(const IOSurface *s) { return s->extents; }
 
-@@ -72,191 +82,94 @@
+@@ -72,195 +82,100 @@
  static uint64_t mach_absolute_time() { return now.absolute; }
  static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns / 1000; }
  static void absolutetime_to_nanoseconds(uint64_t time, uint64_t *out) { *out = time * 1000; }
@@ -2520,13 +2861,8 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
 +  void admitProgrammed(IOMFBSwapIORequest *, const LayerChange &);
 +  bool completeInFlight();
 +  void discardInFlight();
-+  void finishRequest(IOMFBSwapIORequest *swap, bool shown)
-+  {
-+    assert(!shown && !lock.held && current == swap);
-+    dropped.push_back(swap->id);
-+    state.onAbortSwap(swap->id);
-+    current = nullptr;
-+  }
++  void finishRequest(IOMFBSwapIORequest *, bool);
++  void swap_complete_gated() { assert(false); }
 +  std::vector<uint32_t> completed, dropped;
 +  std::vector<uint64_t> stamps;
 +  void completeDisplaySwap_gated(IOMFBSwapIORequest *swap)
@@ -2630,7 +2966,19 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
    bool clean_queue_gated() const { return !current && queue; }
    bool deferTimedPresent(IOMFBSwapIORequest *) const { return false; }
    static bool cursorPlaneEnabled() { return true; }
-@@ -273,6 +186,7 @@
+-  void dropSwap_gated(IOMFBSwapIORequest *swap, bool) { assert(current == swap); current = nullptr; }
++  void dropSwap_gated(IOMFBSwapIORequest *swap, bool shown)
++  {
++    assert(!shown && !lock.held && !current && queue == swap && swap->prev == &queue);
++    assert(swap->next ? swap->next->prev == &swap->next : last == &swap->next);
++    unlinkQueuedSwap_gated(swap);
++    dropped.push_back(swap->id);
++    state.onAbortSwap(swap->id);
++  }
+   void dropHeldSwap_gated(IOMFBSwapIORequest *swap, IOMFBSwapIORequestHeadName *)
+   {
+     assert(swap == queue);
+@@ -273,6 +188,7 @@
    }
    void submit(IOMFBSwapIORequest &swap, bool cursor)
    {
@@ -2638,7 +2986,7 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
      swap.submittedAt = now.continuous;
      swap.prev = cursor ? &queue : last;
      swap.next = *swap.prev;
-@@ -282,67 +196,11 @@
+@@ -282,67 +198,11 @@
      else
        last = &swap.next;
    }
@@ -2711,7 +3059,7 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
 
  inline void NativeGopDisplay::program_hardware_gated(bool cursorPositionOnly)
  {
-@@ -363,15 +221,13 @@
+@@ -363,15 +223,13 @@
    LayerChange change;
    auto job = fPipe.swapJob(layers, !cursorPositionOnly, producerFence, fFlipMode, &change);
    job.cursorPositionOnly = cursorPositionOnly && job.kind == Job::kCursor;
@@ -2734,7 +3082,7 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
  }
 
  struct Scene {
-@@ -406,608 +262,6 @@
+@@ -406,608 +264,6 @@
      ++d.producerFence;
      assert(holdTable.end(this, hold));
    }
@@ -3349,7 +3697,23 @@ diff --git a/package/NativeGopDisplay/tests/cursor_hold_fixture.h b/package/Nati
 diff --git a/package/NativeGopDisplay/tests/cursor_path_fixture.h b/package/NativeGopDisplay/tests/cursor_path_fixture.h
 --- a/package/NativeGopDisplay/tests/cursor_path_fixture.h
 +++ b/package/NativeGopDisplay/tests/cursor_path_fixture.h
-@@ -167,8 +167,6 @@
+@@ -5,6 +5,7 @@
+ #include "../GopSwapAccounting.h"
+ #include "../GopBootCover.h"
+ #include "../GopCompose.h"
++#include "../GopFrameInfo.h"
+ #include "../GopFence.h"
+ #include "../GopShot.h"
+ #include "../GopLayerRoles.h"
+@@ -98,6 +99,7 @@
+ bool cursorPlaneEnabled() { return gEnabled; }
+ uint64_t clockUs = 10000000;
+ uint64_t mach_absolute_time() { return clockUs; }
++uint64_t mach_continuous_time() { return clockUs + 500; }
+ uint64_t ticketNowUs() { return clockUs; }
+ void invalidateForRead(const uint8_t *, uint64_t) {}
+ constexpr int kIOReturnSuccess = 0, kIOReturnUnsupported = 1;
+@@ -167,8 +169,6 @@
      gopdirect::LeaseStats leaseStats;
      PianoDpuCursorRequest planeCursor{}, directCursor{};
      gopcompose::CursorHoldImage cursorHoldImage;
@@ -3358,6 +3722,52 @@ diff --git a/package/NativeGopDisplay/tests/cursor_path_fixture.h b/package/Nati
      struct { const void *glyph = nullptr; } fenceCursor;
      bool fenceCursorNeedsDrain = false;
      gopdirect::Layer layer{};
+@@ -318,7 +318,7 @@
+       assert((request.activeSlots == 3) == bool(cursor));
+       assert(request.flip.width == 3200 && request.flip.height == 2136 && request.flip.format == gopcompose::kFormatBGRA);
+       if (cursor) {
+-        if (cursor->glyph.width > 128 || cursor->glyph.height > 128) {
++        if (cursor->glyph.width > 512 || cursor->glyph.height > 512) {
+           cursor->result = PianoDpuCursorResult::size;
+           return kPianoDpuFlipCursorRefused;
+         }
+@@ -326,6 +326,8 @@
+       } else {
+         dpu.visible = false;
+       }
++      request.flip.flushMask = 1;
++      request.flip.latchTimeAbs = clockUs - 100;
+       ++dpu.directFrames;
+     } else {
+       ++dpu.shadowFrames;
+@@ -357,7 +359,7 @@
+   IOMemoryDescriptor *fillFlip(IOSurface *, PianoDpuFlipRequest &, bool &normalized);
+   bool callCursor(PianoDpuCursorRequest &c, bool positionOnly = false)
+   {
+-    assert(!c.glyph.surface || (c.glyph.width <= 128 && c.glyph.height <= 128 && "a desktop is never sent as the DMA4 glyph"));
++    assert(!c.glyph.surface || (c.glyph.width <= 512 && c.glyph.height <= 512 && "a desktop is never sent as the DMA4 glyph"));
+     if (positionOnly) {
+       assert(c.op == PianoDpuCursorOp::update && !c.flipFrame && !c.imageChanged);
+       if (!dpu.visible || c.glyph.surface != dpu.surface || c.glyphSeed != dpu.seed) {
+@@ -374,6 +376,8 @@
+     }
+     c.result = PianoDpuCursorResult::shown;
+     c.flushed = true;
++    c.frame.flushMask = kPianoDpuCursorPipeFlush;
++    c.frame.latchTimeAbs = clockUs - 50;
+     const bool show = c.glyph.surface != nullptr;
+     c.newSurface = show && c.glyph.surface != dpu.surface;
+     c.newSeed = show && !c.newSurface && c.glyphSeed != dpu.seed;
+@@ -390,6 +394,9 @@
+   // The driver's own cursorRefusal (extracted by test_gop_cursor_path.py): the total per result, the route's checks by name.
+   void cursorRefusal(PianoDpuCursorResult r, uint32_t routeReason = 0);
+   static IOMemoryDescriptor *fillCursorGlyph(PianoDpuCursorRequest &, IOSurface *, const gopcompose::Overlay &);
++  uint32_t fFrameInfoMode = gopframeinfo::kContinuous;
++  uint64_t fFrameInfoFlipTime = 0;
++  void recordLatch(const PianoDpuFlipRequest &, bool);
+   void recordCursor(const PianoDpuCursorRequest &, bool);
+   void invalidateCursorHoldImage();
+   bool runCursorPosition(const Job &);
 diff --git a/package/NativeGopDisplay/tests/fence_wait_fixture.h b/package/NativeGopDisplay/tests/fence_wait_fixture.h
 --- a/package/NativeGopDisplay/tests/fence_wait_fixture.h
 +++ b/package/NativeGopDisplay/tests/fence_wait_fixture.h
@@ -4299,7 +4709,31 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_timeline_host.cpp b/package
 diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/NativeGopDisplay/tests/gop_swap_wait_host.inc
 --- a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc
 +++ b/package/NativeGopDisplay/tests/gop_swap_wait_host.inc
-@@ -317,7 +317,7 @@
+@@ -292,6 +292,23 @@
+
+ int main()
+ {
++    // A later desktop crossing wrap cannot retire a different queued
++    // desktop, even when the family exposes the newer last-completed ID.
++    {
++        NativeGopDisplay display;
++        IOMFBSwapIORequest early{0xfffffffeu};
++        display.queue = &early;
++        display.timeline.noteSubmit(early.id);
++        display.timeline.noteSubmit(0xffffffffu);
++        display.timeline.noteSubmit(1);
++        display.timeline.noteComplete(1);
++        display.lastCompleted = 1;
++        for (unsigned flags : {0u, 1u, 2u, 8u, 9u, 0x40u})
++            assert(display.swap_wait(nullptr, early.id, gopswap::kSwapWaitNonBlocking | flags, 0) == kIOReturnBusy);
++        for (unsigned id = 2; id <= 70; ++id)
++            display.timeline.noteSubmit(id);
++        assert(display.swap_wait(nullptr, early.id, gopswap::kSwapWaitNonBlocking, 0) == kIOReturnBusy);
++    }
+     testAbortOrder();
+     testFailedHoldUsesFamilyTimestamp();
+     testFailedHoldDropsBothQueues();
+@@ -317,7 +334,7 @@
          {10, 11, highBit, false, kIOReturnBusy},
          {0xfffffffeu, 1, highBit, false, kIOReturnBusy}, // still pending across wrap
          { 0,  0, highBit | 2u, false, kIOReturnBusy},          // no completed swap
@@ -4308,7 +4742,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
      };
 
      for (const auto &test : cases) {
-@@ -326,6 +326,8 @@
+@@ -326,6 +343,8 @@
          display.queue=&queued;
          display.timeline.noteSubmit(test.swapID);
          display.lastCompleted = test.lastCompleted;
@@ -4317,7 +4751,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
          display.fDirectMayFetch = test.directMayFetch;
          const IOReturn result = display.swap_wait(nullptr, test.swapID, test.options, 0);
          if (result != test.expected) {
-@@ -338,12 +340,13 @@
+@@ -338,12 +357,13 @@
      NativeGopDisplay d;
      IOMFBSwapIORequest fence{11};
      d.lastCompleted=10;
@@ -4332,7 +4766,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
      assert(d.timeline.completedSwapID==10);
      d.gate.sleeps=0;
      assert(d.swap_wait(nullptr,11,1,2)==kIOReturnTimeout && d.gate.sleeps==2);
-@@ -438,6 +441,7 @@
+@@ -438,6 +458,7 @@
          c.queue = &base31;
          c.current = &cursor32;
          c.timeline.markCursorSwap(32);
@@ -4340,7 +4774,7 @@ diff --git a/package/NativeGopDisplay/tests/gop_swap_wait_host.inc b/package/Nat
          // Simulate Apple's IOMobileFramebufferLegacy::swap_complete_gated advancing kLastCompletedSwap to 32.
          c.lastCompleted = 32;
          assert(!c.swap_complete_gated());
-@@ -465,6 +469,7 @@
+@@ -465,6 +486,7 @@
                  static IOMFBSwapIORequest b31{31};
                  g.queue = nullptr;
                  g.current = &b31;
@@ -4493,6 +4927,15 @@ diff --git a/package/NativeGopDisplay/tests/initial_start_fixture.h b/package/Na
    assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
    assert(!panel.sclCursor);
    // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor
+@@ -1087,7 +1122,7 @@
+   d.fPowerPublished = d.fPowerPublishedOn = true;
+   assert((d.fModeIDs = OSArray::withCapacity(gopmodes::kMaxTimings)) != nullptr);
+   for (unsigned i = 0; i < gopmodes::kMaxTimings; ++i)
+-    assert(d.fModeIDs->setObject(nullptr));
++    assert(d.fModeIDs->setObject(static_cast<OSObject *>(nullptr)));
+   d.fModeGate = Event::commandGate(&d);
+   for (int status : {kIOReturnBusy, kIOReturnNotReady}) {
+     d.status = status;
 @@ -1174,7 +1209,7 @@
      rejectJobDone = i == 8;
      assert(d.start(&nub) && d.registered);
@@ -4580,7 +5023,7 @@ diff --git a/package/NativeGopDisplay/tests/swap_wait_fixture.h b/package/Native
 diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py b/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
 --- a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
 +++ b/package/NativeGopDisplay/tests/test_gop_cursor_holds.py
-@@ -12,29 +12,11 @@
+@@ -12,29 +12,12 @@
  methods = (
      "bool __attribute__((noinline)) NativeGopDisplay::cursorHoldIndependent(",
      "IOMFBSwapIORequest *NativeGopDisplay::unlinkQueuedSwap_gated(",
@@ -4610,10 +5053,11 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py b/package/N
 +    "void NativeGopDisplay::admitProgrammed(",
 +    "bool NativeGopDisplay::completeInFlight(",
 +    "void NativeGopDisplay::discardInFlight(",
++    "void NativeGopDisplay::finishRequest(",
  )
  bodies = []
  for method in methods:
-@@ -50,10 +32,6 @@
+@@ -50,10 +33,6 @@
  assert power.index("invalidateCursorHoldImage()") < power.index("sendCursor(dpu, cursor)")
  worker = driver.split("void NativeGopDisplay::copyLoop()", 1)[1].split("\n}", 1)[0]
  assert worker.index("traceBegin(job.serial)") < worker.index("acquireWorkerFence(job, fenceRoute)")
@@ -4627,7 +5071,39 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_holds.py b/package/N
 diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/NativeGopDisplay/tests/test_gop_cursor_path.py
 --- a/package/NativeGopDisplay/tests/test_gop_cursor_path.py
 +++ b/package/NativeGopDisplay/tests/test_gop_cursor_path.py
-@@ -611,10 +611,9 @@
+@@ -11,7 +11,7 @@
+ driver = (tests.parent / 'NativeGopDisplay.cpp').read_text()
+ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLinear(',
+            'static gopdirect::Surface ioSurfacePackedRgb(', 'IOMemoryDescriptor *NativeGopDisplay::fillFlip(',
+-           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(',
++           'IOMemoryDescriptor *NativeGopDisplay::fillCursorGlyph(', 'void NativeGopDisplay::recordCursor(', 'void NativeGopDisplay::recordLatch(',
+            'void NativeGopDisplay::invalidateCursorHoldImage(',
+            'bool __attribute__((noinline)) NativeGopDisplay::runCursorPosition(',
+            'void __attribute__((noinline)) NativeGopDisplay::prepareCursorRetry(',
+@@ -373,7 +373,9 @@
+   ScanoutSource source[2]{};
+   IOSurface a{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
+   IOSurface b = a;
+-  IOSurface arrow{.memory = {65536}}, oversized{.width = 160, .rowBytes = 640, .memory = {81920}};
++  d.fRelbufInfo = true;
++  IOSurface arrow{.width = 512, .height = 512, .rowBytes = 2048, .memory = {1048576}};
++  IOSurface oversized{.width = 513, .rowBytes = 2064, .memory = {264192}};
+   Job job;
+   const auto swap = [&](uint8_t mask, IOSurface *base, IOSurface *cursor, int32_t x) {
+     const SwapLayers input{.mask = mask, .surface = {base, cursor}, .x1 = x, .y1 = 100, .dirty = {}};
+@@ -403,9 +405,11 @@
+   };
+   const auto cursorReason = unsigned(gopdirect::Reason::cursor);
+   assert(swap(3, &a, &arrow, 1577) && active == 3);
++  assert(d.fRelbufInfoLatch == clockUs - 100 && d.fFrameInfoFlipTime == clockUs + 400);
+   assert(d.fDirectHits == 1 && d.dpu.directFrames == 1 && !d.fDirectRefused[cursorReason] && !d.fDirectFallbacks);
+   assert(d.dpu.base == &a && d.dpu.visible && d.dpu.surface == &arrow && a.lease.refs == 2);
+   assert(!swap(2, nullptr, &arrow, 1701) && active == 3);
++  assert(d.fRelbufInfoLatch == clockUs - 50 && d.fFrameInfoFlipTime == clockUs + 400);
+   assert(d.fPlaneMoves == 1 && d.dpu.x == 1701 && d.dpu.base == &a && a.lease.refs == 2);
+   assert(!swap(2, nullptr, nullptr, 1701) && active == 1 && !d.dpu.visible);
+   assert(d.dpu.base == &a && a.lease.refs == 2 && d.fDirectHits == 1 && !d.fDirectFallbacks);
+@@ -611,10 +615,9 @@
    std::puts("NativeGopDisplay cursor path: refused final move replayed at the pipe position");
  }
 
@@ -4641,7 +5117,7 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
  {
    for (bool stale : {false, true}) {
      NativeGopDisplay d;
-@@ -640,10 +639,9 @@
+@@ -640,10 +643,9 @@
      job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed};
      job.scanout[1] = {d.producer, ioSurfaceMemory(&arrow), arrow.seed};
      if (stale) ++base.seed;
@@ -4653,7 +5129,7 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
      if (stale) {
        assert(!d.dpu.directFrames && d.dpu.calls.empty() && d.scratch.cursorHoldImage.surface == &arrow);
        job.kind = Job::kCursor;
-@@ -651,7 +649,7 @@
+@@ -651,7 +653,7 @@
      } else {
        assert(d.dpu.directFrames == 1);
      }
@@ -4662,7 +5138,7 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
      assert(stale || d.restoreDirect());
    }
  }
-@@ -665,10 +663,9 @@
+@@ -665,10 +667,9 @@
      d.fCopyLock = &lock;
      d.fCursorPlaneShown = d.dpu.visible = true;
      d.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
@@ -4674,7 +5150,7 @@ diff --git a/package/NativeGopDisplay/tests/test_gop_cursor_path.py b/package/Na
    }
  }
 
-@@ -680,7 +677,7 @@
+@@ -680,7 +681,7 @@
    directLeaseDiagnostics();
    uncoveredCombinedFrame();
    refusedFinalMove();
@@ -4704,7 +5180,17 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 
  #include "../GopCompose.h"
  #include "../GopModes.h"
-@@ -184,6 +185,8 @@
+@@ -132,7 +133,9 @@
+     uint32_t layers = 1, fenceReady = 1, dropReasons = 0, id = 1;
+     uint64_t requested = 0;
+     IOSurface *surface;
++    IOMFBSwapIORequest *next = nullptr;
+ };
++constexpr size_t kSwapNext = offsetof(IOMFBSwapIORequest, next);
+ constexpr size_t kSwapLayers = offsetof(IOMFBSwapIORequest, layers);
+ constexpr size_t kSwapFenceReady = offsetof(IOMFBSwapIORequest, fenceReady);
+ constexpr size_t kSwapDropReasons = offsetof(IOMFBSwapIORequest, dropReasons);
+@@ -184,6 +187,8 @@
              uint64_t taken = 0, idle = 0, lt2 = 0;
              unsigned left = 0;
          } completionVbl;
@@ -4713,7 +5199,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          unsigned submitting = 0;
          uint64_t timeouts = 0;
      } swapState, *fSwapTimeline = &swapState;
-@@ -193,7 +196,7 @@
+@@ -193,7 +198,7 @@
      goptimed::VblankPhase fTimedPhase;
      gopmodes::PresentationPace fPresentationPace;
      gopsubmit::SubmitTimes fSubmitTimes;
@@ -4722,7 +5208,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 
      IOMFBSwapIORequest *queued = nullptr, *current = nullptr, *fence = nullptr;
      uint32_t lastCompleted = 0, powered = 1;
-@@ -205,6 +208,7 @@
+@@ -205,6 +210,7 @@
      struct ModeGate {
          NativeGopDisplay *display;
          unsigned sleeps = 0;
@@ -4730,7 +5216,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          int commandSleep(void *, uint64_t deadline, int)
          {
              ++sleeps;
-@@ -314,7 +318,9 @@
+@@ -314,7 +320,9 @@
  static void completeCurrent(NativeGopDisplay &display, IOMFBSwapIORequest &swap)
  {
      display.current = &swap;
@@ -4740,7 +5226,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
  }
 
  static void testHardwareTimedPresent(IOInterruptEventSource &irq)
-@@ -602,7 +608,7 @@
+@@ -602,7 +610,7 @@
          assert(display.fVblankArmed);
          IOMFBSwapIORequest swap{};
          display.fPipe.refreshLeft = 0;
@@ -4749,7 +5235,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          display.swap_begin_gated();
          uint64_t edge = start + period;
          const uint64_t completion = start + latencyUs * 1000;
-@@ -613,7 +619,7 @@
+@@ -613,7 +621,7 @@
          }
          now = completion;
          assert(!display.fVblIdle);       // a waiting swap keeps the tick live at every latency
@@ -4758,7 +5244,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          completeCurrent(display, swap);
          display.swap_begin_gated();       // jobDoneAction's completion tail
          assert(display.familyCompletions == 1);
-@@ -698,7 +704,7 @@
+@@ -698,7 +706,7 @@
      display.swap_begin_gated();
      IOMFBSwapIORequest swap{};
      display.fPipe.refreshLeft = 0;
@@ -4767,7 +5253,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      display.swap_begin_gated();
      const uint64_t completion = now + 20000;
      while (display.timer.due && display.timer.due <= completion) {
-@@ -707,7 +713,7 @@
+@@ -707,7 +715,7 @@
      }
      now = completion;
      assert(!display.fVblIdle);
@@ -4776,7 +5262,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);
      display.swap_begin_gated();
      const uint64_t before = display.vsyncs;
-@@ -739,9 +745,9 @@
+@@ -739,9 +747,9 @@
      display.fPipe.refreshLeft = 1;
      assert(display.swap_begin_gated() == kIOReturnSuccess && display.fVblankArmed);
      display.fPipe.refreshLeft = 0;
@@ -4789,7 +5275,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);
      display.swap_begin_gated();       // jobDoneAction's completion tail
      assert(display.familyCompletions == 1 && display.fSwapTimeline->completionVbl.left == 2);
-@@ -824,12 +830,12 @@
+@@ -824,12 +832,12 @@
      display.swap_begin_gated();
      IOMFBSwapIORequest swap{};
      display.fPipe.refreshLeft = 0;
@@ -4804,7 +5290,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
      completeCurrent(display, swap);             // queued jobDoneAction completion while dark
      display.swap_begin_gated();
      const uint64_t before = display.vsyncs;
-@@ -872,9 +878,9 @@
+@@ -872,9 +880,9 @@
          assert(display.swapState.completedSwapID == 11 && display.vsyncs == 1);   // noteComplete, and the waiters are woken
 
          cursor.id = 12;
@@ -4816,7 +5302,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 
          reason.id = 13;
          reason.dropReasons = 8;                           // the driver programs it; the family does not record its ID
-@@ -895,7 +901,7 @@
+@@ -895,7 +903,7 @@
      IOMFBSwapIORequest cursor{};
      for (uint32_t id = 1; id <= 119; ++id) {              // one second of coalesced pointer moves at 120 Hz
          cursor.id = id;
@@ -4825,7 +5311,7 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
          completeCurrent(display, cursor);
          display.swap_begin_gated();
      }
-@@ -969,7 +975,7 @@
+@@ -969,7 +977,7 @@
      for (uint32_t id = 1; id <= 3; ++id)
          complete(id);
      assert(completion.taken == 3);
@@ -4837,7 +5323,25 @@ diff --git a/package/NativeGopDisplay/tests/vblank_dispatch_fixture.h b/package/
 diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/dpu_flip_host.cpp
 --- a/package/PianoDpu/tests/dpu_flip_host.cpp
 +++ b/package/PianoDpu/tests/dpu_flip_host.cpp
-@@ -849,7 +849,7 @@
+@@ -504,6 +504,9 @@
+   bool irq = true, deliver = true, irqDead = false;
+   unsigned misses = 0, handled = 0, strays = 0;
+   uint32_t gen = 0, armed = 0, sticky = 0;
++  uint64_t vsyncAbs = 0, vsyncSeq = 0;
++  uint64_t lastVsyncAbs() const { return vsyncAbs; }
++  uint64_t lastVsyncSeq() const { return vsyncSeq; }
+   std::vector<std::string> notes;
+   bool allocFails = false;
+   FakeSurface testGlyph{testram::kTopPage, 65536};        // the 24 GB top fixture page: managed
+@@ -557,6 +560,7 @@
+     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
+       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); });
+       if (bits) {
++        if (bits & kVsyncIntf1) { vsyncAbs = now; ++vsyncSeq; }
+         sticky |= bits;
+         ++handled;
+         ++gen;
+@@ -849,7 +853,7 @@
      sm::unmapSlot(t, sm::kSlots, [&](const void *p, size_t n) { ram.clean(p, n); });
      CHECK(!sm::lookup(t, sm::windowIova(sm::kSlots)).ok && sm::lookup(t, sm::windowIova(sm::kSlots + 1)).ok);
    }
@@ -4846,7 +5350,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
  }
 
-@@ -3230,7 +3230,7 @@
+@@ -3230,7 +3234,7 @@
 
    auto move = cursorReq(&glyph, 1701, 101);
    expectFlush(overlay::kCursorFlush, [&] { CHECK(r.f.requestCursor(move) == R::shown && move.moved); });
@@ -4855,7 +5359,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    r.hw.advance(r.hw.frameUs);
    CHECK(r.dpu.act(0, kSrc0Addr) == aIova && r.dpu.act(1, kSrc0Addr) == aIova && a.lease.references == 1);
    CHECK(r.dpu.act(overlay::kCursorPipe, kOutXy) == move.y * 65536u + move.x);
-@@ -3261,7 +3261,7 @@
+@@ -3261,7 +3265,7 @@
    scaled.rowBytes = 6400;
    CHECK(r.f.requestScale(scaled, true) == kPianoDpuFlipPlan);
    auto oversized = move;
@@ -4864,7 +5368,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    CHECK(r.f.requestDirect(qb, &oversized) == kPianoDpuFlipCursorRefused && oversized.result == R::size);
    CHECK(r.dpu.flushWrites == flushes && !b.refs && !b.lease.references && a.lease.references == 1);
    checkCursorStage(r, true);
-@@ -3333,11 +3333,7 @@
+@@ -3333,11 +3337,7 @@
      auto move = cursorReq(&glyph, p.x, p.y);
      r.dpu.writes.clear();
      CHECK(r.f.requestCursor(move) == R::shown && move.flushed && move.moved == (i != 0) && move.newSurface == (i == 0));
@@ -4877,7 +5381,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      checkCursorStage(r, true);
      CHECK(r.dpu.act(8, kSrcSize) == pack(p.src.h, p.src.w) && r.dpu.act(8, kSrcXy) == pack(p.src.y, p.src.x));
      CHECK(r.dpu.act(8, kOutSize) == pack(p.dst.h, p.dst.w) && r.dpu.act(8, kOutXy) == pack(p.dst.y, p.dst.x));
-@@ -3365,7 +3361,7 @@
+@@ -3365,7 +3365,7 @@
      }
    }
    for (unsigned side = 0; side < 2; ++side) {
@@ -4886,7 +5390,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      CHECK(r.dpu.rd(cursorStagePa(side) + kLmConstAlpha) == 0x03ff0000);
    }
    CHECK(r.dpu.act(8, kSrcFormat) == 0x237ff && r.dpu.rd(overlay::kCursorSspp + kUnpack) == 0x03020001);
-@@ -3408,9 +3404,10 @@
+@@ -3408,9 +3408,10 @@
    r.dpu.writes.clear();
    const auto start = r.hw.nowUs();
    CHECK(r.f.requestCursor(move, true) == R::shown && move.moved && move.flushed);
@@ -4900,7 +5404,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    CHECK(std::find(r.hw.cleanEvents.begin(), r.hw.cleanEvents.end(), "clean") == r.hw.cleanEvents.end());
 
    const auto refuse = [&](PianoDpuCursorRequest request, R expected) {
-@@ -3429,7 +3426,8 @@
+@@ -3429,7 +3430,8 @@
 
    r.dpu.latchNever = true;
    r.hw.advance(r.f.latchLimitUs());
@@ -4910,7 +5414,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    r.dpu.latchNever = false;
    CHECK(r.f.clearCursor());   // the mode worker removes DMA4 before changing timing
    refuse(move, R::mapping);
-@@ -3510,7 +3508,7 @@
+@@ -3510,7 +3512,7 @@
      switch (reason) {
        case R::off: r.f.state = State::off; break;
        case R::format: next.glyph.format = 1; break;
@@ -4919,7 +5423,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
        case R::mapping: alt.mapFails = true; break;
        case R::clean: r.hw.failCleanBytes = alt.length; break;
        case R::route:
-@@ -3632,9 +3630,8 @@
+@@ -3632,9 +3634,8 @@
      CHECK(r.f.requestCursor(show) == R::shown && r.f.window(sm::kSlots).key == &glyph);
      r.f.rec.cursorHeld = int(sm::kSlots) + 1;   // as a show that did not latch leaves it
      auto next = cursorReq(&alt, 1701);
@@ -4931,7 +5435,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      r.f.revert("model done");
      CHECK(!glyph.refs && !alt.refs && !r.hw.liveCookies);
    }
-@@ -3679,7 +3676,6 @@
+@@ -3679,7 +3680,6 @@
      r.dpu.underrunNext = true;
      move = cursorReq(&glyph, 1701);
      CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0);
@@ -4939,7 +5443,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      move = cursorReq(&glyph, 1705);
      CHECK(r.f.requestCursor(move) == R::shown && r.f.suspended() && r.f.rec.probes == 0 && r.f.st.underrunFrames == 1);
      r.hw.advance(r.hw.frameUs);
-@@ -4109,7 +4105,7 @@
+@@ -4109,7 +4109,7 @@
    }
    std::printf("PianoDpu DMA4: register reads: first request %u, a move %u, a position-only move %u, a move with a flip %u\n", first, move,
                position, flip);
@@ -4948,7 +5452,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
    r.f.revert("model done");
    CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
  }
-@@ -4272,174 +4268,29 @@
+@@ -4272,174 +4272,44 @@
    CHECK(!glyph.refs && !r.hw.liveCookies);
  }
 
@@ -5043,7 +5547,9 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
 +      move.frame = req(i & 1 ? &b : &a);
 +      move.flipFrame = move.producerComplete = true;
 +      const auto before = r.dpu.flushWrites;
++      const auto edge = r.hw.nextFrame, seq = r.hw.vsyncSeq;
 +      CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
++      CHECK(move.frame.latchTimeAbs == edge && move.frame.latchSeq == seq + 1);
 +      CHECK(r.dpu.flushWrites == before + 1 && !r.dpu.pendingFlush);
 +      CHECK(r.dpu.act(8, kOutXy) == (100u << 16 | x) && r.dpu.lastFetch.front() == (i & 1 ? b : a).pages[0]);
 +    }
@@ -5139,11 +5645,24 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
 -  std::puts("PianoDpu DMA4 async cursor: 0-VBlank cursor move, coalescing, 6 s 60/90/120/144 Hz drag, cursor-only 120 Hz, stuck fallback");
 +    CHECK(!r.hw.liveCookies);
 +  }
-+  std::puts("DMA4 combined drag: 414 frames at 60/90/120/144 Hz");
++  Rig r;
++  CHECK(readyCursor(r));
++  FakeSurface a(testram::kWindowStretch + 0x6000000, 65536), b(testram::kWindowStretch + 0x8000000, 65536);
++  auto move = cursorReq(&a);
++  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
++  const auto edge = r.hw.nextFrame;
++  move = cursorReq(&b);
++  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown);
++  CHECK(move.frame.latchTimeAbs == edge && move.frame.latchSeq + 1 == r.hw.vsyncSeq);
++  r.hw.irqDead = true;
++  ++move.x;
++  CHECK(r.f.requestCursor(move) == PianoDpuCursorResult::shown && !move.frame.latchTimeAbs && !move.frame.latchSeq);
++  r.f.revert("model done");
++  std::puts("DMA4 combined drag: 414 frames at 60/90/120/144 Hz, accepting IRQ, bonded drain and poll");
  }
 
  // A fullscreen video on the base pair (YUV base plane, increment 1): the route compares against the staged YUV program.
-@@ -4629,7 +4480,7 @@
+@@ -4629,7 +4499,7 @@
    Rig off, on;
    testLinearDirect(off);
    CHECK(on.ready());
@@ -5152,7 +5671,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
 
    FakeSurface surface(0x8d0000000ull, kUbwcBytes);
    const auto valid = ubwcRequest(&surface);
-@@ -4939,7 +4790,7 @@
+@@ -4939,7 +4809,7 @@
      CHECK(r.f.requestCursor(c, position) == R::shown);
      r.f.revert("model done");
    }
@@ -5161,7 +5680,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      Rig r;
      CHECK(readyCursor(r));
      auto c = cursorReq(&glyph, 200);
-@@ -4947,13 +4798,10 @@
+@@ -4947,13 +4817,10 @@
      r.hw.advance(9000);
      r.dpu.latchNever = true;
      c = cursorReq(&glyph, 201);
@@ -5176,7 +5695,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      // so a crossbar that is not the plan's is seen by the next request
      const uint64_t fetch1 = kMdp + kCtlBase + kCtlStride + kCtlFetchActive;
      r.dpu.regs[fetch1] = overlay::kCursorFetch;
-@@ -4961,7 +4809,7 @@
+@@ -4961,7 +4828,7 @@
      CHECK(r.f.requestCursor(c, true) == R::route && c.routeReason == pianoDpuRouteReason(C::ctlFetch, 1));
      r.dpu.regs[fetch1] = 0;
      c = cursorReq(&glyph, 204);
@@ -5185,7 +5704,7 @@ diff --git a/package/PianoDpu/tests/dpu_flip_host.cpp b/package/PianoDpu/tests/d
      r.f.revert("model done");
    }
    for (const uint32_t reg : {kSrc2Addr, kYStride1}) {   // the metadata plane a compressed flip wrote is not what the pipe holds
-@@ -5466,7 +5314,7 @@
+@@ -5466,7 +5333,7 @@
    testCursorDpLease();
    testCursorLifecycle();
    testCursorUnconfirmedRetirement();
