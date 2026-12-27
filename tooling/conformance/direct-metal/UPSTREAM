@@ -30,3 +30,8 @@ most four workers. MetalDevice.{h,mm} keeps only the installed-device
 branch of userland/bench/metal/MetalDevice.{h,mm}. Candidate loading
 belongs to the existing conformance redirect. No driver source, images,
 shared-cache readers or compiler/benchmark payloads are included.
+
+Capabilities.mm additionally checks dynamic imports by dispatch and tensor
+storage by readback. Mesh and tile probes distinguish an explicit positive
+answer from an optional refusal. Functions.mm uses a fresh sandbox probe
+path. Metal4.mm separates a missing object from bad returned properties.

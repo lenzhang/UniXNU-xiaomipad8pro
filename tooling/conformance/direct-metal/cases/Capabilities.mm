@@ -4,6 +4,14 @@
 // What the device says about itself, tried out: each YES by a small program, each limit at its edge, each NO by asking anyway.
 #import "../Gpu.h"
 
+// Direct exposes these feature answers independently of family membership.
+// Only ask for them when present. Always exercise a pipeline that was made.
+@protocol FeatureAnswers
+- (BOOL)supportsMeshShaders;
+- (BOOL)supportsTileShaders;
+- (BOOL)supportsTensors;
+@end
+
 namespace {
 
 // Ends the case: a feature the device does not claim has to be refused with a reason, not made and not dropped in silence.
@@ -180,6 +188,7 @@ CASE("capability.counters") {
         }
     });
     NSData *resolved = [samples resolveCounterRange:NSMakeRange(0, 4)];
+    require(resolved.length >= 4 * sizeof(MTLCounterResultTimestamp), @"only %lu bytes of timestamps", resolved.length);
     auto *times = static_cast<const MTLCounterResultTimestamp *>(resolved.bytes);
     for (int i = 1; i < 4; i++)
         expect(times[i].timestamp > times[i - 1].timestamp || (i == 2 && times[i].timestamp == times[1].timestamp),
@@ -243,7 +252,11 @@ fragment float4 f() { return 1; }
     NSError *error;
     id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithMeshDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
                                                                                   error:&error];
-    if (!state) expectRefusal(@"mesh pipelines", state, error);
+    if (!state) {
+        if ([device respondsToSelector:@selector(supportsMeshShaders)] && [(id<FeatureAnswers>)device supportsMeshShaders])
+            refused(@"no mesh pipeline: %@", error.localizedDescription);
+        expectRefusal(@"mesh pipelines", state, error);
+    }
     id<MTLTexture> image = target(32, 32);
     render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
         [encoder setRenderPipelineState:state];
@@ -272,7 +285,9 @@ kernel void run(imageblock<Pixel, imageblock_layout_implicit> pixels, ushort2 at
     NSError *error;
     id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
                                                                                   error:&error];
-    if (![device supportsFamily:MTLGPUFamilyApple4]) expectRefusal(@"the family Apple4", state, error);
+    if (!state && ![device supportsFamily:MTLGPUFamilyApple4] &&
+        !([device respondsToSelector:@selector(supportsTileShaders)] && [(id<FeatureAnswers>)device supportsTileShaders]))
+        expectRefusal(@"tile pipelines", state, error);
     requireAPI(state, @"no tile pipeline: %@", error.localizedDescription);
     id<MTLTexture> image = target(32, 32, MTLPixelFormatRGBA16Float);
     render(passTo(image, MTLClearColorMake(1, 2, 3, 4)), ^(id<MTLRenderCommandEncoder> encoder) {
@@ -290,11 +305,29 @@ CASE("capability.dynamic-libraries") {
     id<MTLLibrary> source = [device newLibraryWithSource:@"int shared(int x) { return x + 1; }" options:options error:&error];
     id<MTLDynamicLibrary> made = source ? [device newDynamicLibrary:source error:&error] : nil;
     if (!device.supportsDynamicLibraries) expectRefusal(@"supportsDynamicLibraries", made, error);
-    expect(made, @"no dynamic library: %@", error.localizedDescription);
+    requireAPI(made, @"no dynamic library: %@", error.localizedDescription);
+    MTLCompileOptions *caller = [MTLCompileOptions new];
+    caller.libraries = @[made];
+    id<MTLLibrary> executable = [device newLibraryWithSource:@R"metal(
+#include <metal_stdlib>
+using namespace metal;
+extern int shared(int);
+kernel void run(device int *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = shared(int(i) - 3);
+}
+)metal" options:caller error:&error];
+    requireAPI(executable, @"cannot link shared(): %@", error.localizedDescription);
+    id<MTLBuffer> out = buffer(8 * sizeof(int32_t));
+    dispatch(kernel(executable), MTLSizeMake(8, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:out offset:0 atIndex:0];
+    });
+    for (int i = 0; i < 8; ++i)
+        expect(contents<int32_t>(out)[i] == i - 2, @"shared(%d) gave %d", i - 3, contents<int32_t>(out)[i]);
 }
 
 CASE("capability.metal-4") {
-    // The cases of the group "metal4" try what the family stands for. What it leaves to a query of its own has to be refused.
+    // Metal 4 command support and tensor storage are independent. Test any
+    // storage the driver provides even without tensor arguments in shaders.
     NSError *error;
     id<MTL4CommandQueue> made = [device newMTL4CommandQueueWithDescriptor:[MTL4CommandQueueDescriptor new] error:&error];
     if (![device supportsFamily:MTLGPUFamilyMetal4]) expectRefusal(@"the family Metal4", made, error);
@@ -303,7 +336,21 @@ CASE("capability.metal-4") {
     numbers.dimensions = [[MTLTensorExtents alloc] initWithRank:1 values:(const NSInteger[]){16}];
     numbers.dataType = MTLTensorDataTypeFloat32;
     numbers.usage = MTLTensorUsageCompute;
+    numbers.storageMode = MTLStorageModeShared;
     error = nil;
     id<MTLTensor> tensor = [device newTensorWithDescriptor:numbers error:&error];
-    expect(tensor || error.localizedDescription.length, @"no tensor, and no reason");
+    if (!tensor) {
+        if ([device tensorSizeAndAlignWithDescriptor:numbers].size ||
+            ([device respondsToSelector:@selector(supportsTensors)] && [(id<FeatureAnswers>)device supportsTensors]))
+            refused(@"no advertised tensor: %@", error.localizedDescription);
+        expectRefusal(@"tensor storage", tensor, error);
+    }
+    MTLTensorExtents *zero = [[MTLTensorExtents alloc] initWithRank:1 values:(const NSInteger[]){0}];
+    MTLTensorExtents *unit = [[MTLTensorExtents alloc] initWithRank:1 values:(const NSInteger[]){1}];
+    float input[16], output[16] = {};
+    for (int i = 0; i < 16; ++i) input[i] = i + 0.5f;
+    [tensor replaceSliceOrigin:zero sliceDimensions:numbers.dimensions withBytes:input strides:unit];
+    [tensor getBytes:output strides:unit fromSliceOrigin:zero sliceDimensions:numbers.dimensions];
+    for (int i = 0; i < 16; ++i)
+        expect(output[i] == i + 0.5f, @"tensor element %d gave %g", i, output[i]);
 }

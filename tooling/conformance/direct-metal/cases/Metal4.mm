@@ -472,7 +472,8 @@ CASE("metal4.timestamps") {
     metal4();
     NSError *error;
     id<MTL4CounterHeap> heap = [device newCounterHeapWithDescriptor:descriptor error:&error];
-    require(heap && heap.count == 8, @"no heap of eight: %@", error);
+    requireAPI(heap, @"no timestamp heap: %@", error);
+    require(heap.count == 8, @"heap has %lu entries", heap.count);
     expect([device sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == 8, @"an entry has %lu bytes",
            [device sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp]);
     const double frequency = double([device queryTimestampFrequency]);
@@ -661,7 +662,8 @@ kernel void run(device uint *out [[buffer(1)]]) { *out = shared(2, 3) * factor; 
         later = state;
         why = problem;
     }];
-    requireAPI(task && task.compiler == compiler, @"no task of the compiler");
+    requireAPI(task, @"no task of the compiler");
+    require(task.compiler == compiler, @"task belongs to another compiler");
     [task waitUntilCompleted];
     require(later, @"the task ends without a pipeline: %@", why);
     expect(task.status == MTL4CompilerTaskStatusFinished, @"a finished task has the status %ld", task.status);

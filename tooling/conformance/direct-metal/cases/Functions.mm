@@ -87,8 +87,9 @@ kernel void run(constant Uniforms &uniforms [[buffer(3)]], device uint *out [[bu
     expect([functions.functionNames isEqualToArray:@[@"run"]], @"the library holds %@", functions.functionNames);
     id<MTLFunction> made = function(functions, @"run");
     expect(made.functionType == MTLFunctionTypeKernel && [made.name isEqualToString:@"run"], @"the function is %@", made);
-    [device newComputePipelineStateWithFunction:made options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&reflection
+    id<MTLComputePipelineState> reflected = [device newComputePipelineStateWithFunction:made options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&reflection
                                           error:&error];
+    requireAPI(reflected, @"no reflection pipeline: %@", error.localizedDescription);
     struct {
         NSString *name;
         MTLBindingType type;
@@ -122,7 +123,8 @@ CASE("function.compiling-in-a-sandbox") {
     // A process that may write no file has no cache of its own, and compiles all the same.
     char *problem = nullptr;
     require(!sandbox_init("(version 1) (allow default) (deny file-write*)", 0, &problem), @"no sandbox: %s", problem);
-    require(open("/tmp/erhai-metal-conformance", O_CREAT | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
+    NSString *probe = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    require(open(probe.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
     expectOutput(@"compiled without files", outputOf(kernel(@"kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(2, 7, 1, 8); }\n")),
                  {2, 7, 1, 8});
 }
