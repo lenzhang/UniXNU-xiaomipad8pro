@@ -18,7 +18,7 @@ class Runner(unittest.TestCase):
 
     def test_inventory_without_sources(self):
         doc = catalog({})
-        self.assertEqual(len(doc['local']),64)
+        self.assertEqual(len(doc['local']),70)
         self.assertEqual(doc['upstream'],[])
         self.assertIn('MLX Python tests',doc['missing'])
         self.assertIn('MLX native tests',doc['missing'])

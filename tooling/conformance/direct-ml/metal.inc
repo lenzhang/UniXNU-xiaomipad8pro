@@ -159,7 +159,14 @@ static NSDictionary *metal(NSString *op, NSDictionary *v, NSDictionary *plan) {
             auto words = static_cast<uint32_t *>(data.contents)+x.size();
             for (NSNumber *a in v[@"packed"]) *words++ = a.unsignedIntValue;
             src=data; threads=2; count=34;
-        } else if ([op isEqual:@"subgroups"]) {threads=77; count=154;}
+        } else if ([op isEqual:@"groups"]) {
+            threads=[v[@"rows"] unsignedIntValue]; count=threads*2;
+            x.push_back(0);
+        } else if ([op isEqual:@"complex64"]) {
+            x=floats([v[@"a"] arrayByAddingObjectsFromArray:v[@"b"]]);
+            threads=2;
+        } else if ([op isEqual:@"extrema"]) {threads=32; count=3;}
+        else if ([op isEqual:@"subgroups"]) {threads=77; count=154;}
         else if ([op isEqual:@"half3word"]) {threads=2; count=6;}
         else if ([op isEqual:@"precise"]) {threads=1; count=17;}
         else if ([op isEqual:@"constants"]) {threads=count=4;}
@@ -175,7 +182,9 @@ static NSDictionary *metal(NSString *op, NSDictionary *v, NSDictionary *plan) {
         [ce setBytes:&parameter length:4 atIndex:2];
         if (held.count)
             for (int i: {0,2}) [ce useResource:held[i] usage:MTLResourceUsageRead];
-        [ce dispatchThreads:MTLSizeMake(threads,1,1)
+        if ([op isEqual:@"groups"])
+            [ce dispatchThreadgroups:MTLSizeMake(threads,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)];
+        else [ce dispatchThreads:MTLSizeMake(threads,1,1)
             threadsPerThreadgroup:MTLSizeMake(MIN(threads,64UL),1,1)];
         [ce endEncoding];
         finish(cb);
@@ -189,6 +198,9 @@ static NSDictionary *metal(NSString *op, NSDictionary *v, NSDictionary *plan) {
         else if ([op isEqual:@"half_mad"]) return @{@"out":numbers(static_cast<__fp16 *>(dst.contents),64)};
         else if ([op isEqual:@"signed_window"]) return @{@"out":numbers(f+1,12), @"guards":@[@(f[0]),@(f[13])]};
         else if ([op isEqual:@"narrow6"]) return @{@"out":numbers(f,2), @"induction":numbers(f+2,32)};
+        else if ([op isEqual:@"complex64"]) return @{@"real":numbers(f,4), @"imag":numbers(f+4,4)};
+        else if ([op isEqual:@"extrema"]) return @{@"imin":numbers(f,1), @"imax":numbers(f+1,1),
+                                                    @"total":numbers(f+2,1)};
         else if ([op isEqual:@"subgroups"]) return @{@"lane":numbers(f,77), @"total":numbers(f+77,77)};
         else [values addObjectsFromArray:numbers(f,count)];
     }

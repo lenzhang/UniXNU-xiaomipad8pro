@@ -19,7 +19,7 @@ class Frameworks(unittest.TestCase):
             stream = ''.join(format(b, '08b')[::-1] for b in wire)
             codes = [int(stream[i:i+bits][::-1], 2) for i in range(0, len(stream), bits)]
             self.assertEqual(codes, d['q'])
-            self.assertEqual(len(set(expected(c)['out'])), 2)
+            self.assertGreaterEqual(len(set(expected(c)['out'])), 2)
 
     def test_17_and_training(self):
         ops = {c['op'] for c in inventory() if c['framework'] == 'torch'}

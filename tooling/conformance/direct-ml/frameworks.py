@@ -103,11 +103,11 @@ def mlx_case(c, backend):
     elif op == 'private_mm':
         y = a(d['x']).reshape(2,32) @ a(d['w']).reshape(32,3)
     elif op in ('qmm6', 'qmv4'):
-        weights = mx.array(list(packed(d)), dtype=mx.uint32).reshape(2,-1)
+        weights = mx.array(list(packed(d)), dtype=mx.uint32).reshape(d['n'],-1)
         dtype = mx.bfloat16 if op == 'qmv4' else mx.float32
-        y = mx.quantized_matmul(a(d['x']).astype(dtype).reshape(1,64), weights,
-                                a(d['scales']).astype(dtype).reshape(2,1),
-                                a(d['biases']).astype(dtype).reshape(2,1),
+        y = mx.quantized_matmul(a(d['x']).astype(dtype).reshape(d['m'],64), weights,
+                                a(d['scales']).astype(dtype).reshape(d['n'],1),
+                                a(d['biases']).astype(dtype).reshape(d['n'],1),
                                 transpose=True, group_size=64, bits=d['bits']).astype(mx.float32)
     elif op == 'attention':
         q, k, v = (a(d[key]).reshape(1,1,-1,2) for key in ('q','k','v'))

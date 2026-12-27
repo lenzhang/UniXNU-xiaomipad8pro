@@ -21,6 +21,7 @@ def inventory():
     for flags in range(4):
         rows.append(case('Metal', 'tile', 'a8dc2dbb', flags, flags=flags))
     for op, change in [('narrow6', '2b4e88cb'), ('bitcast', '76852541'),
+                       ('complex64','b929f529'), ('extrema','19692ca8'),
                        ('half_mad', 'a8dc2dbb'), ('subgroups', '1fb2dee9'),
                        ('precise', 'af204ca0'), ('half3word', 'b41d53e2'),
                        ('constants', '1266c4ef'), ('sample', 'cb23dd67'),
@@ -35,6 +36,7 @@ def inventory():
                          'matmul': '18df9066'}.get(op, 'local PyTorch'),
                          atol=2e-6 if op in ('sigmoid', 'tanh', 'exp', 'layer_norm') else 0))
     for n in (65535, 65536, 65537, 65539):
+        rows.append(case('Metal','groups','e33d049b',n,rows=n))
         rows.append(case('torch', 'softmax', 'e33d049b', n, rows=n, atol=2e-6))
     for op in ('sort', 'topk'):
         rows.append(case('MPSGraph', op, '3e33463b' if op == 'sort' else '133f2910'))
@@ -73,9 +75,10 @@ def inputs(c):
         return dict(a=[1, 3, 2, -1, -2, 5, 4, 2], b=[3, 2, -4, 1, 2, 6, 5, -3])
     if op in ('narrow6', 'qmm6', 'qmv4'):
         bits = 4 if op == 'qmv4' else 6
-        return dict(bits=bits, x=[i%7-3 for i in range(64)],
-                    q=[(13*i+i//7) % (1 << bits) for i in range(128)],
-                    scales=[.5, .25], biases=[-3, 1])
+        m,n=(64,64) if op=='qmm6' else (1,2)
+        return dict(bits=bits, m=m, n=n, x=[i%7-3 for i in range(m*64)],
+                    q=[(13*i+i//7) % (1 << bits) for i in range(n*64)],
+                    scales=[.5, .25]*(n//2), biases=[-3, 1]*(n//2))
     if op in ('bf16', 'bitcast'):
         return dict(x=[1+1/256, 1+3/256, -3.75, 0.125, 9.5, -13, 64, -0.5])
     if op == 'attention':
@@ -87,7 +90,7 @@ def inputs(c):
     if op == 'half_mad':
         return dict(a=[2048, 1, -2048, .5, 3, -1, .25, 1]*8,
                     b=[1+(i%8)/8 for i in range(64)])
-    if op == 'softmax':
+    if op in ('softmax','groups'):
         return dict(rows=c['params']['rows'])
     if op in ('sort', 'topk'):
         return dict(x=[3, -4, 1, 9, 6, 2, 0, 8])
@@ -133,8 +136,8 @@ def expected(c):
     if op == 'gradient':
         return dict(out=[3, 2*6])
     if op in ('qmm6', 'qmv4', 'narrow6'):
-        out = [sum(x[i]*(d['q'][r*64+i]*d['scales'][r]+d['biases'][r])
-                   for i in range(64)) for r in range(2)]
+        out = [sum(x[k*64+i]*(d['q'][r*64+i]*d['scales'][r]+d['biases'][r])
+                   for i in range(64)) for k in range(d['m']) for r in range(d['n'])]
         if op == 'narrow6':
             return dict(out=out, induction=list(range(16))+list(range(-16, 0)))
         return dict(out=out)
@@ -177,6 +180,8 @@ def expected(c):
         if op == 'topk':
             order = order[:3]
         return dict(out=[x[i] for i in order], indices=order)
+    if op == 'groups':
+        return dict(out=[v for i in range(d['rows']) for v in (i,2*i+1)])
     if op == 'softmax':
         pairs = [softmax([i-3, 0]) for i in range(7)]
         return dict(out=[v for i in range(d['rows']) for v in pairs[i%7]])

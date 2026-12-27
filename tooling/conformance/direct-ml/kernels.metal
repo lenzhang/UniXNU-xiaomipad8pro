@@ -59,6 +59,46 @@ kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)
     }
     y[i]=payload[2*i&7];
 }
+#elif defined(TEST_groups)
+kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
+                uint group [[threadgroup_position_in_grid]]) {
+    y[group*2]=group;
+    y[group*2+1]=2*group+1;
+}
+#elif defined(TEST_complex64)
+kernel void run(device const float2 *x [[buffer(0)]], device float *y [[buffer(1)]],
+                uint lane [[thread_position_in_grid]]) {
+    float2 products[4];
+    for (uint col=0; col<2; ++col)
+        for (uint k=0;k<2;k++) {
+            float2 a=x[2*lane+k], b=x[4+2*k+col];
+            products[2*col+k]=float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);
+        }
+    thread float *components=(thread float *)products;
+    for (uint j=0;j<2;j++)
+        for (uint d=0;d<2;d++)
+            y[4*d+2*lane+j]=components[4*j+d]+components[4*j+d+2];
+}
+#elif defined(TEST_extrema)
+kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
+                uint l [[thread_index_in_simdgroup]]) {
+    float lo=x[l], hi=x[l], sum=x[l];
+    uint imin=l, imax=l;
+    if (l<2) {
+        float v=x[l+32];
+        sum+=v;
+        if (v<lo) {lo=v; imin=l+32;}
+        if (v>hi) {hi=v; imax=l+32;}
+    }
+    for (ushort k=16;k;k>>=1) {
+        float a=simd_shuffle_down(lo,k), b=simd_shuffle_down(hi,k);
+        uint i=simd_shuffle_down(imin,k), j=simd_shuffle_down(imax,k);
+        if (a<lo || (a==lo && i<imin)) {lo=a; imin=i;}
+        if (b>hi || (b==hi && j<imax)) {hi=b; imax=j;}
+    }
+    float total=simd_sum(sum);
+    if (!l) {y[0]=imin; y[1]=imax; y[2]=total;}
+}
 #elif defined(TEST_subgroups)
 kernel void run(device const float *x [[buffer(0)]], device float *y [[buffer(1)]],
                 uint i [[thread_position_in_grid]], uint l [[thread_index_in_simdgroup]]) {
