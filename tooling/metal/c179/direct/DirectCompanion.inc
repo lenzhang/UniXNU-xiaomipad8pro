@@ -25,7 +25,7 @@ static uint8_t directExtendedRange(const tex::VideoCodec& codec)
     return codec.alpha ? GFX_RANGE_LINEAR : GFX_RANGE_SPLIT;
 }
 
-// The codec of a texture whose memory holds the coded texels. A multisample or memoryless XR texture is
+// The codec of a texture whose memory holds the coded texels. A memoryless or a multisample XR texture is
 // stored as the companion's format to begin with (directAttachmentStorage) and has none.
 static std::optional<tex::VideoCodec> directCodec(NAMDirectTexture* texture)
 {
@@ -466,11 +466,14 @@ static void directFinishRenderConversions(NAMDirectEncoder* encoder, NSUInteger 
     directFinishConversions(encoder);
 }
 
-// The storage of an attachment that has no memory to encode into.
+// The storage of an attachment that has no memory to encode into: the companion's format. A two-plane YCbCr or RGB
+// format has none, it exists over an IOSurface only (Apple's device returns nil without one, memoryless too).
 static std::optional<tex::Format> directAttachmentStorage(MTLTextureDescriptor* desc, tex::Format format)
 {
     const auto codec = tex::video_codec(format);
-    if (codec && codec->extended() && (desc.sampleCount > 1 || desc.storageMode == MTLStorageModeMemoryless))
+    if (!codec || codec->kind == PIANO_VIDEO_PVRTC || (codec->planes > 1 && !codec->extended()))
+        return std::nullopt;
+    if (desc.storageMode == MTLStorageModeMemoryless || (codec->extended() && desc.sampleCount > 1))
         return codec->image;
     return std::nullopt;
 }
@@ -503,8 +506,8 @@ static bool directSplitDepth16(__unsafe_unretained id<MTLTexture> depth, __unsaf
            directDepth16BesideStencil(u32(directAttachmentFacts((NAMDirectTexture*)depth).format), true);
 }
 
-// A texture like `texture` to draw depth into, of another format or with memory.
-static NAMDirectTexture* directNewDepthImage(NAMDirectTexture* texture, MTLPixelFormat format, bool memoryless)
+// A texture like `texture` to draw into, of another format or with memory.
+static NAMDirectTexture* directNewAttachment(NAMDirectTexture* texture, MTLPixelFormat format, bool memoryless)
 {
     MTLTextureDescriptor* desc = [texture.descriptor copy];
     desc.pixelFormat = format;
@@ -512,7 +515,7 @@ static NAMDirectTexture* directNewDepthImage(NAMDirectTexture* texture, MTLPixel
     desc.usage = MTLTextureUsageRenderTarget | (memoryless ? 0 : MTLTextureUsageShaderRead);
     auto* image = (NAMDirectTexture*)[texture.device newTextureWithDescriptor:desc];
     if (!image)
-        throw std::runtime_error("Direct depth image allocation failed");
+        throw std::runtime_error("Direct attachment allocation failed");
     return image;
 }
 
@@ -522,7 +525,7 @@ static NAMDirectTexture* directSplitDepthImage(NAMDirectTexture* texture, bool m
     @synchronized(texture) {
         if (auto* known = texture->_splitDepth[memoryless])
             return known;
-        return texture->_splitDepth[memoryless] = directNewDepthImage(texture, MTLPixelFormatDepth32Float, memoryless);
+        return texture->_splitDepth[memoryless] = directNewAttachment(texture, MTLPixelFormatDepth32Float, memoryless);
     }
 }
 
@@ -584,7 +587,7 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
         const bool loads = memory && input.loadAction == MTLLoadActionLoad;
         const bool stores = memory && (open || (action & MTLStoreActionStore));
         // The samples of a memoryless texture belong to one pass: another queue may be drawing into it too.
-        samples = !memory && resolves ? directNewDepthImage(texture, MTLPixelFormatDepth32Float, false)
+        samples = !memory && resolves ? directNewAttachment(texture, MTLPixelFormatDepth32Float, false)
                                       : directSplitDepthImage(texture, !loads && !stores && !resolves);
         if (loads)
             directDepthCopy(commands, {texture, input.level, 1, input.slice, layers, true, samples, input.level, input.slice, area.width, area.height});
@@ -593,7 +596,7 @@ static void directReplacedDepth(NAMDirectCommandBuffer* commands, MTLRenderPassD
                              MTLMultisampleDepthResolveFilterSample0, MTLStoreActionStore});
     } else if (!memory) {
         // The samples have to outlive the pass.
-        samples = directNewDepthImage(texture, texture.pixelFormat, false);
+        samples = directNewAttachment(texture, texture.pixelFormat, false);
         if (pass.stencilAttachment.texture == texture)
             pass.stencilAttachment.texture = samples;
     }
@@ -617,6 +620,9 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                              bool load, bool store, MTLStoreAction action) -> NAMDirectTexture* {
         if (directStoresCompanion(texture)) {
             const auto format = MTLPixelFormat(tex::format_info(texture->layout->spec().format).metal);
+            // A memoryless texture has no texels to view, and nothing of it outlives the pass: another one serves.
+            if (texture.storageMode == MTLStorageModeMemoryless)
+                return directNewAttachment(texture, format, true);
             return (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format];
         }
         const auto codec = directCodec(texture);
@@ -708,8 +714,8 @@ static uint64_t directVideoRowBytes(const tex::VideoCodec& codec, unsigned plane
 static const char* directVideoRefusal(MTLTextureDescriptor* desc, const tex::VideoCodec& codec, bool surface)
 {
     if (desc.textureType != MTLTextureType2D || desc.mipmapLevelCount != 1 || desc.arrayLength != 1 || desc.sampleCount != 1 ||
-        desc.storageMode == MTLStorageModeMemoryless || !desc.width || !desc.height || std::max(desc.width, desc.height) > 16384)
-        return "Direct video textures are single 2D images with memory";
+        !desc.width || !desc.height || std::max(desc.width, desc.height) > 16384)
+        return "Direct video textures are single 2D images";
     return codec.planes == 2 && !codec.extended() && !surface ? "two-plane video formats need an IOSurface" : nullptr;
 }
 
