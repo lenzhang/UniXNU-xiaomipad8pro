@@ -136,7 +136,7 @@ static void check_answer(const DspCall *k, uint32_t ctx, int32_t result, const u
     }
     static uint8_t copy[0x10000];
     CHECK(length <= sizeof copy);
-    memcpy(copy, blob, length);
+    if (length) memcpy(copy, blob, length);
     uint8_t *out[4] = {0};
     uint32_t at = 0;
     for (unsigned i = 0; i < k->out_count; ++i) {

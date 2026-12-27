@@ -149,6 +149,9 @@ def main():
         for path in [*(staged / 'PianoTest').iterdir(), src / 'short.bin', src / 'flipped.bin']:
             mtools('mcopy', '-i', image, path, f'::/EFI/UniXNU/firmware/PianoTest/{path.name}')
 
+        if sys.platform != 'darwin':   # the kext's symbols are Mach-O's: an ELF test binary names section and symbols its own way
+            symbols = t / 'symbols.c'
+            symbols.write_text(symbols.read_text().replace('.section __TEXT,__const', '.section .rodata').replace('_piano_fw_', 'piano_fw_'))
         # the loader, then the addon of the pins in the test binary itself
         exe = t / 'firmware_host'
         run(os.environ.get('CC', 'cc'), *CFLAGS, '-I', INCLUDE, '-I', COMMON, '-I', FAT, '-I', t, HERE / 'firmware_host.c',

@@ -15,6 +15,10 @@
 #ifndef IO_NDELAY
 #define IO_NDELAY 0x10
 #endif
+#ifndef __APPLE__
+typedef int64_t user_ssize_t;
+#define __unused __attribute__((unused))
+#endif
 struct proc;
 struct bt_termios64 {
     uint64_t iflag, oflag, cflag, lflag;

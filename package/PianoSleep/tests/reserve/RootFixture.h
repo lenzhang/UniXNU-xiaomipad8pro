@@ -39,6 +39,9 @@ static piano_cancel window{};
 static int piano_s2idle_cancel(const char *who, const char *why) {
     return piano_cancel_request(&window, true, who, why);
 }
+#ifndef __unused   // glibc has none
+#define __unused __attribute__((unused))
+#endif
 #include "worker.inc"
 #include "state.inc"
 static int shutdownRequest(void *param1, void *param2, void *param3)
