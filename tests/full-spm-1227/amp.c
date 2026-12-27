@@ -157,6 +157,7 @@ static void removals(void)
     struct pulled_thread_queue pulled = {};
     sched_amp_processor_queue_shutdown(&cpu1, &pulled);
     CHECK(!prime.pset_runq.count && pulled.count == 1);
+    CHECK(!late_unlinks);
     enqueue(&cpu0, &ui);
 #if REVISED
     struct piano_amp_bucket *state = piano_amp_bucket(&work, AMP_FG);

@@ -462,7 +462,7 @@ index 0023ac6ef..6fdc64cdf 100644
  		thread->th_sched_bucket = new_bucket;
  		thread->pri_shift = sched_pri_shifts[new_bucket];
 diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
-index 9503168a0..5dcae2b1d 100644
+index 9503168a0..b97a0b033 100644
 --- a/osfmk/kern/sched_amp.c
 +++ b/osfmk/kern/sched_amp.c
 @@ -124,9 +124,17 @@ sched_amp_thread_eligible_for_pset(thread_t thread, processor_set_t pset);
@@ -507,17 +507,18 @@ index 9503168a0..5dcae2b1d 100644
  	result = run_queue_enqueue(rq, thread, options);
  	thread_set_runq_locked(thread, processor);
 
-@@ -769,6 +787,9 @@ sched_amp_processor_queue_shutdown(processor_t processor, struct pulled_thread_q
+@@ -768,6 +786,10 @@ sched_amp_processor_queue_shutdown(processor_t processor, struct pulled_thread_q
+ 	/* We only need to migrate threads if this is the last active or last recommended processor in the pset */
  	if (pset->online_processor_count == 0 || !pset_is_recommended(pset)) {
  		while (rq->count > 0) {
- 			thread_t thread = run_queue_dequeue(rq, SCHED_HEADQ);
 +#if defined(ARM64_BOARD_CONFIG_BCM2837) && __AMP__ && !CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
-+			piano_amp_unlink(pset, thread, false, 0);
++			/* Finish group accounting before thread_clear_runq publishes NULL. */
++			piano_amp_unlink(pset, run_queue_peek(rq), false, 0);
 +#endif
+ 			thread_t thread = run_queue_dequeue(rq, SCHED_HEADQ);
  			pulled_thread_queue_enqueue(threadq, thread);
  		}
- 	}
-@@ -791,6 +812,11 @@ sched_amp_processor_queue_remove(
+@@ -791,6 +813,11 @@ sched_amp_processor_queue_remove(
  		 * that run queue.
  		 */
  		run_queue_t rq = amp_runq_for_thread(processor, thread);
@@ -529,7 +530,7 @@ index 9503168a0..5dcae2b1d 100644
  		run_queue_remove(rq, thread);
  	} else {
  		/*
-@@ -843,7 +869,11 @@ sched_amp_steal_thread(processor_set_t pset)
+@@ -843,7 +870,11 @@ sched_amp_steal_thread(processor_set_t pset)
  		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
  		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
  		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {

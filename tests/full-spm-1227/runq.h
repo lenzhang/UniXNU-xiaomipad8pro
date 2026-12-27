@@ -66,7 +66,10 @@ static unsigned changes;
 #define SCHED(x) x
 #define priority_is_urgent(p) ((p) > BASEPRI_USER_INITIATED)
 #define SCHED_STATS_RUNQ_CHANGE(r,c) (++changes)
-#define thread_clear_runq(t) ((t)->runq = NULL)
+/* XNU publishes a NULL runq after a release fence. At that point
+ * group changes can proceed without waiting for this pset lock. */
+static unsigned late_unlinks;
+#define thread_clear_runq(t) do { if ((t)->th_amp_queued_bucket) ++late_unlinks; (t)->runq = NULL; } while (0)
 #define thread_set_runq_locked(t,p) ((t)->runq = (p))
 #define thread_get_runq_locked(t) ((t)->runq)
 #define thread_assert_runq_nonnull(t) assert((t)->runq)
