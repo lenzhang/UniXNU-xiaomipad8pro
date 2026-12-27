@@ -84,6 +84,21 @@ template [[host_name("product_f32")]] kernel void product<float>(const device fl
 template [[host_name("product_f16")]] kernel void product<half>(const device half *, device half *, constant Product &, uint2);
 template [[host_name("product_bf16")]] kernel void product<bfloat>(const device bfloat *, device bfloat *, constant Product &, uint2);
 
+// Whole matrices in private memory, as Winograd's transforms and small solvers keep them. Unrolled, eight by
+// eight is more than the registers hold; sixteen by sixteen is tens of thousands of instructions.
+template <typename T, int N>
+kernel void tiles(const device T *x [[buffer(0)]], device T *y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    Tile<T, N, N> total, left, right;
+    left.load(x + i * 2 * N * N, N, N, N);
+    right.load(x + (i * 2 + 1) * N * N, N, N, N);
+    total.clear();
+    multiply(total, left, right);
+    UNROLL for (int j = 0; j < N * N; j++) y[i * N * N + j] = total.at[j];
+}
+#define TILES(name, T, N) template [[host_name(name)]] kernel void tiles<T, N>(const device T *, device T *, uint);
+TILES("tiles4_f32", float, 4) TILES("tiles6_f32", float, 6) TILES("tiles8_f32", float, 8) TILES("tiles16_f32", float, 16)
+TILES("tiles8_f16", half, 8) TILES("tiles8_bf16", bfloat, 8)
+
 // ---- complex products: the real and imaginary tiles add up as a line of scalars.
 struct Complex { float real, imag; };
 kernel void complex_product(const device float2 *x [[buffer(0)]], device float2 *y [[buffer(1)]], constant Product &size [[buffer(2)]],
@@ -177,7 +192,8 @@ template [[host_name("arg_max")]] kernel void arg_reduce<true>(const device floa
 kernel void past_the_end(device uint *y [[buffer(1)]], constant uint &far [[buffer(2)]], uint t [[thread_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
     const uint v = t + 1000;
-    y[t * 4] = simd_shuffle_down(v, ushort(far));
+    const uint down = simd_shuffle_down(v, ushort(far)), lanes = simd_sum(1u);
+    y[t * 4] = lane + far >= lanes && lane + far < 32 ? 0xabababab : down;
     y[t * 4 + 1] = simd_shuffle_up(v, ushort(far));
     y[t * 4 + 2] = quad_shuffle_down(v, ushort(far & 3));
     y[t * 4 + 3] = quad_shuffle_up(v, ushort(far & 3));
@@ -227,4 +243,37 @@ kernel void barriers(const device float *x [[buffer(0)]], device float *y [[buff
 struct Packed { packed_float3 a; uint8_t b; packed_half3 c; };
 kernel void aligned(const device Packed *x [[buffer(0)]], device packed_float3 *y [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     y[i] = float3(x[i].a) * float(x[i].b) + float3(half3(x[i].c));
+}
+// One step of gradient descent on y = W x under a squared error, W rows by columns: forward, back, update.
+kernel void linear_step(device float *w [[buffer(0)]], const device float *x [[buffer(1)]], const device float *want [[buffer(2)]],
+                        constant uint3 &size [[buffer(3)]], device float *loss [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+    const uint columns = size.x, samples = size.y;
+    device float *weights = w + row * columns;
+    float errors[4], squares = 0;
+    for (uint s = 0; s < samples; s++) {
+        float y = 0;
+        for (uint c = lane; c < columns; c += lanes) y += weights[c] * x[s * columns + c];
+        errors[s] = simd_sum(y) - want[s * size.z + row];
+        squares += errors[s] * errors[s];
+    }
+    simdgroup_barrier(mem_flags::mem_device);
+    for (uint c = lane; c < columns; c += lanes) {
+        float slope = 0;
+        for (uint s = 0; s < samples; s++) slope += errors[s] * x[s * columns + c];
+        weights[c] -= slope * 0.125f;
+    }
+    if (lane == 0) loss[row] = squares;
+}
+// Buffers inside a table inside a buffer.
+struct Layer { const device float *weights; const device float *bias; uint next; };
+struct Network { const device Layer *layers; device float *out; uint first, count; };
+kernel void nested(constant Network &net [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    float v = float(i);
+    for (uint at = net.first, n = 0; n < net.count; n++) {
+        const device Layer &layer = net.layers[at];
+        v = v * layer.weights[i & 3] + layer.bias[i];
+        at = layer.next;
+    }
+    net.out[i] = v;
 }

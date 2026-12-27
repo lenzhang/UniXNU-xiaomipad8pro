@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Reads what cases.py writes.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,8 @@ struct Case {
     std::string name, library, kernel;
     uint32_t local[3], groups[3], threadgroup = 0;
     std::map<int, std::vector<uint8_t>> in, want;
+    struct Pointer { int slot, offset, to; };
+    std::vector<Pointer> pointers;
 };
 
 inline std::vector<Case> readCases(const char *path) {
@@ -29,6 +32,10 @@ inline std::vector<Case> readCases(const char *path) {
             sscanf(local.c_str(), "%u,%u,%u", c.local, c.local + 1, c.local + 2);
             sscanf(groups.c_str(), "%u,%u,%u", c.groups, c.groups + 1, c.groups + 2);
             all.push_back(std::move(c));
+        } else if (tag == "ptr") {
+            Case::Pointer p;
+            words >> p.slot >> p.offset >> p.to;
+            all.back().pointers.push_back(p);
         } else if (tag == "in" || tag == "want") {
             int slot;
             words >> slot >> hex;
@@ -48,7 +55,8 @@ inline unsigned differences(const Case &c, int slot, const uint8_t *got, std::st
     for (size_t i = 0; i + 4 <= expected.size(); i += 4) {
         uint32_t a, b;
         memcpy(&a, expected.data() + i, 4), memcpy(&b, got + i, 4);
-        if (a == b) continue;
+        const bool pointer = std::any_of(c.pointers.begin(), c.pointers.end(), [&](auto &p) { return p.slot == slot && i - p.offset < 8; });
+        if (a == b || pointer) continue;
         if (!wrong++ && first.empty()) {
             char text[128];
             float x, y;

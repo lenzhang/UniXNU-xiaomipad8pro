@@ -76,7 +76,7 @@ fn check(prefixes: &[&str]) {
                     bound.spec.insert(SpecKey::LocalSize(axis), u64::from(n));
                 }
                 bound.spec.insert(SpecKey::FlatLocalSize, u64::from(threads));
-                bound.spec.insert(SpecKey::ThreadgroupLength(0), u64::from(r.threadgroup.next_multiple_of(16)));
+                bound.spec.insert(SpecKey::TgLength(0), u64::from(r.threadgroup.next_multiple_of(16)));
                 for order in [Order::Forward, Order::Reverse] {
                     let cfg = Config { workgroups: r.groups, subgroup: *subgroup, order, ..Config::default() };
                     runs += 1;
@@ -106,7 +106,7 @@ fn check(prefixes: &[&str]) {
 
 #[test]
 fn integers_of_other_widths() {
-    check(&["i5_", "i6_", "i24_"]);
+    check(&["i5_", "i6_", "i24_", "i40_"]);
 }
 
 #[test]

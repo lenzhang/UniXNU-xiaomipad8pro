@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0081.
+# Piano modification: decode llvm.smin.i5 and the other integer operations LLVM overloads on the
+# width it narrowed a value to. The lowering already takes any width.
+diff --git a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/families_tests.rs
+@@ -2158,6 +2158,7 @@
+         Elem::F16 => "f16",
+         Elem::BF16 => "bf16",
+         Elem::F32 => "f32",
++        Elem::IN(_) => unreachable!("no `air` name has this width"),
+     };
+     if n.lanes == 1 {
+         elem.to_string()
+diff --git a/crates/metal2vulkan-air/src/intrinsics/llvm.rs b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/llvm.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/llvm.rs
+@@ -488,7 +488,9 @@
+     };
+     let token = |i: usize| suffix.and_then(|s| s.split('.').nth(i));
+     let count = |n: usize| check(suffix.map_or(0, |s| s.split('.').count()) == n);
+-    let spells = |i: usize, ty: NumTy| check(token(i).and_then(NumTy::parse) == Some(ty));
++    // The optimizer overloads the integer operations on any width it narrows a value to.
++    let int = |id: TypeId| NumTy::of_int(types, id).map_or_else(|| num(id), Ok);
++    let spells = |i: usize, ty: NumTy| check(token(i) == Some(super::ty::token(ty).as_str()));
+     let spells_ptr = |i: usize, want: AddrSpace| {
+         let t = token(i)
+             .and_then(|t| t.strip_prefix('p'))
+@@ -506,7 +508,7 @@
+             LlvmIntrinsic::Float { op, ty }
+         }
+         Base::Int(op) => {
+-            let ty = num(*ret)?;
++            let ty = int(*ret)?;
+             let bswap_ok = op != LlvmIntOp::Bswap || ty.elem.bits() % 16 == 0;
+             check(ty.elem.is_int() && bswap_ok && params.len() == op.arity())?;
+             count(1)?;
+@@ -514,7 +516,7 @@
+             LlvmIntrinsic::Int { op, ty }
+         }
+         Base::Abs | Base::Cttz | Base::Ctlz => {
+-            let ty = num(*ret)?;
++            let ty = int(*ret)?;
+             check(ty.elem.is_int())?;
+             count(1)?;
+             spells(0, ty)?;
+diff --git a/crates/metal2vulkan-air/src/intrinsics/tests.rs b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/tests.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/tests.rs
+@@ -24,6 +24,7 @@
+             Elem::F16 => Type::Half,
+             Elem::BF16 => Type::BFloat,
+             Elem::F32 => Type::Float,
++            Elem::IN(bits) => Type::Int(bits),
+         };
+         t.intern(ty, m).unwrap()
+     };
+@@ -724,6 +725,31 @@
+         llvm("llvm.ctlz.i32", i32s, &[i32s, flag]),
+         DeclClass::Llvm(LlvmIntrinsic::Ctlz { .. })
+     ));
++    // The optimizer narrows its integer operations to any width; `air` names spell none of them.
++    for (bits, lanes, token) in [(5, 1, "i5"), (6, 2, "v2i6"), (24, 1, "i24"), (40, 1, "i40")] {
++        let ty = NumTy {
++            elem: Elem::IN(bits),
++            lanes,
++        };
++        let n = Operand::Num(ty);
++        assert_eq!(
++            llvm(&format!("llvm.smin.{token}"), n, &[n, n]),
++            DeclClass::Llvm(LlvmIntrinsic::Int {
++                op: LlvmIntOp::SMin,
++                ty,
++            }),
++            "{token}"
++        );
++        assert!(
++            matches!(
++                llvm(&format!("llvm.abs.{token}"), n, &[n, flag]),
++                DeclClass::Llvm(LlvmIntrinsic::Abs { .. })
++            ),
++            "{token}"
++        );
++        assert_eq!(llvm("llvm.smin.i32", n, &[n, n]), DeclClass::Mismatch);
++        assert_eq!(NumTy::parse(token), None, "{token}");
++    }
+     // Opaque and typed pointer manglings.
+     for name in ["llvm.memcpy.p0.p1.i64", "llvm.memcpy.p0i8.p1i8.i64"] {
+         assert_eq!(
+diff --git a/crates/metal2vulkan-air/src/intrinsics/ty.rs b/crates/metal2vulkan-air/src/intrinsics/ty.rs
+--- a/crates/metal2vulkan-air/src/intrinsics/ty.rs
++++ b/crates/metal2vulkan-air/src/intrinsics/ty.rs
+@@ -25,6 +25,10 @@
+     BF16,
+     /// `f32`: `float`.
+     F32,
++    /// An integer of any other width from 2 to 64 bits, such as `i5`. LLVM's optimizer overloads
++    /// its integer operations on the width it narrowed a value to; no `air` name spells one, so
++    /// only [`NumTy::of_int`] answers it.
++    IN(u8),
+ }
+ 
+ impl Elem {
+@@ -46,9 +50,12 @@
+         matches!(self, Elem::F16 | Elem::BF16 | Elem::F32)
+     }
+ 
+-    /// Whether this is an integer element of at least 8 bits (`i1` is a boolean).
++    /// Whether this is an integer element (`i1` is a boolean).
+     pub const fn is_int(self) -> bool {
+-        matches!(self, Elem::I8 | Elem::I16 | Elem::I32 | Elem::I64)
++        matches!(
++            self,
++            Elem::I8 | Elem::I16 | Elem::I32 | Elem::I64 | Elem::IN(_)
++        )
+     }
+ 
+     /// The width in bits.
+@@ -59,6 +66,7 @@
+             Elem::I16 | Elem::F16 | Elem::BF16 => 16,
+             Elem::I32 | Elem::F32 => 32,
+             Elem::I64 => 64,
++            Elem::IN(bits) => bits as u32,
+         }
+     }
+ 
+@@ -92,7 +100,10 @@
+ 
+     /// Whether IR type `ty` is this element.
+     fn is(self, ty: &Type) -> bool {
+-        Elem::of(ty) == Some(self)
++        match self {
++            Elem::IN(bits) => *ty == Type::Int(bits),
++            _ => Elem::of(ty) == Some(self),
++        }
+     }
+ }
+ 
+@@ -155,6 +166,22 @@
+         }
+     }
+ 
++    /// The shape of IR type `id`, when it is a scalar or vector of integers of any width from 2 to
++    /// 64 bits.
++    pub fn of_int(types: &TypeTable, id: TypeId) -> Option<NumTy> {
++        let int = |ty: &Type| match *ty {
++            Type::Int(bits @ 2..=64) => Elem::of(ty).or(Some(Elem::IN(bits))),
++            _ => None,
++        };
++        match types.get(id)? {
++            Type::Vector { elem, len } if *len >= 2 => Some(NumTy {
++                elem: int(types.get(*elem)?)?,
++                lanes: *len,
++            }),
++            scalar => int(scalar).map(NumTy::scalar),
++        }
++    }
++
+     /// Whether IR type `id` has exactly this shape.
+     pub fn matches(self, types: &TypeTable, id: TypeId) -> bool {
+         match types.get(id) {
+@@ -202,7 +229,6 @@
+ }
+ 
+ /// The name token of `ty` (the inverse of [`NumTy::parse`]).
+-#[cfg(test)]
+ pub(super) fn token(ty: NumTy) -> String {
+     let elem = match ty.elem {
+         Elem::I1 => "i1",
+@@ -213,6 +239,7 @@
+         Elem::F16 => "f16",
+         Elem::BF16 => "bf16",
+         Elem::F32 => "f32",
++        Elem::IN(bits) => &format!("i{bits}"),
+     };
+     if ty.is_vector() {
+         format!("v{}{elem}", ty.lanes)

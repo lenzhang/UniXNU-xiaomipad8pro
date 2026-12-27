@@ -4,7 +4,7 @@
 
 Integers of other widths, pointers that start before their buffer, private variables written through
 another type. Every kernel is k(device const uint *x [[buffer(0)]], device uint *y [[buffer(1)]],
-uint i [[thread_position_in_grid]]); shapes_test.rs has the answers.
+uint i [[thread_position_in_grid]]); cases.py has the answers.
 """
 import sys
 
@@ -16,7 +16,7 @@ kernels = {}
 
 
 def put(k, value, slot, ty='i32'):
-    """Store VALUE at word SLOT of thread %i's eight words."""
+    """Store VALUE at word SLOT of thread %i's words."""
     kind = '' if ty == 'i32' else f'  %pc{slot} = bitcast i32 addrspace(1)* %p{slot} to {ty} addrspace(1)*\n'
     return (f'  %a{slot} = add i32 %base, {slot}\n  %b{slot} = zext i32 %a{slot} to i64\n'
             f'  %p{slot} = getelementptr inbounds i32, i32 addrspace(1)* %y, i64 %b{slot}\n{kind}'
@@ -49,6 +49,38 @@ def arithmetic(width):
         body += ''.join(put(kernels, f'%r{s}', s) for s in (0, 1, 2, 3))
         body += put(kernels, '%r4', 4, 'float') + put(kernels, '%r5', 5, 'float') + put(kernels, '%r6', 6)
         kernels[f'i{width}_{op}'] = body
+
+
+CALLS = (('smin', 2), ('smax', 2), ('umin', 2), ('umax', 2), ('sadd.sat', 2), ('ssub.sat', 2), ('uadd.sat', 2), ('usub.sat', 2),
+         ('abs', 1), ('ctlz', 1), ('cttz', 1), ('ctpop', 1), ('bitreverse', 1), ('fshl', 3), ('fshr', 3))
+declared = []
+
+
+def calls(width, lanes=1):
+    """LLVM's own integer operations, which its optimizer overloads on the width it narrowed a value to."""
+    ty = f'i{width}' if lanes == 1 else f'<{lanes} x i{width}>'
+    over = f'i{width}' if lanes == 1 else f'v{lanes}i{width}'
+    body = '  %base = shl i32 %i, 4\n' + INPUTS.split('\n', 1)[1]
+    for n in 'ab':
+        x = f'%x{"ab".index(n)}'
+        # Wider than a word: the first word again above it.
+        body += (f'  %{n}w = zext i32 {x} to i64\n  %{n}h = shl i64 %{n}w, 32\n  %{n}l = or i64 %{n}h, %{n}w\n'
+                 f'  %{n}{"" if lanes == 1 else "s"} = trunc i64 %{n}l to i{width}\n')
+        if lanes > 1:
+            body += f'  %{n}v = insertelement {ty} undef, i{width} 1, i32 0\n  %{n} = insertelement {ty} %{n}v, i{width} %{n}s, i32 1\n'
+    for slot, (op, count) in enumerate(CALLS):
+        flag = [', i1 false', ', i1'] if op in ('abs', 'ctlz', 'cttz') else ['', '']
+        given = [f'{ty} %a', f'{ty} %b', f'{ty} ' + (str(3) if lanes == 1 else f'<{", ".join([f"i{width} 3"] * lanes)}>')][:count]
+        declared.append(f'declare {ty} @llvm.{op}.{over}({", ".join([ty] * count)}{flag[1]})')
+        body += f'  %v{slot} = call {ty} @llvm.{op}.{over}({", ".join(given)}{flag[0]})\n'
+        one = f'%v{slot}'
+        if lanes > 1:
+            one = f'%o{slot}'
+            body += f'  {one} = extractelement {ty} %v{slot}, i32 1\n'
+        # Folded to a word, high part first, so that every bit of a wide one counts.
+        body += (f'  %z{slot} = zext i{width} {one} to i64\n  %y{slot} = lshr i64 %z{slot}, 32\n  %w{slot} = xor i64 %z{slot}, %y{slot}\n'
+                 f'  %r{slot} = trunc i64 %w{slot} to i32\n') + put(0, f'%r{slot}', slot)
+    kernels[f'i{width}_calls' + ('' if lanes == 1 else f'_{lanes}')] = body
 
 
 def loops():
@@ -229,11 +261,14 @@ out:
 def main():
     for width in (5, 6, 24):
         arithmetic(width)
+        calls(width)
+    calls(6, 2), calls(40)
     loops(), pointers(), variables()
     text, names = HEAD, []
     for n, (name, body) in enumerate(kernels.items()):
         text += f'\ndefine void @{name}({X} noundef %x, {Y} noundef %y, i32 noundef %i) {{\n{body}  ret void\n}}\n'
         names.append(f'!{100 + n}')
+    text += '\n' + '\n'.join(declared) + '\n'
     sig = f'void ({X}, {Y}, i32)*'
     text += f'\n!air.kernel = !{{{", ".join(names)}}}\n'
     for n, name in enumerate(kernels):

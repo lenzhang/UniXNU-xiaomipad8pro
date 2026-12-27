@@ -8,6 +8,7 @@ One case is
     case NAME LIBRARY KERNEL THREADS-PER-GROUP GROUPS THREADGROUP-BYTES
     in SLOT HEX         a buffer before the run
     want SLOT HEX       the buffer after it, every byte (a buffer without one is not changed)
+    ptr SLOT OFFSET TO  buffer TO's address, written there before the run and not compared
     end
 Inputs are chosen so that every float operation is exact: an answer has one bit pattern, whatever the
 order of the sum. Integers of N bits are Python's, cut to N.
@@ -43,12 +44,13 @@ def poison(words):
     return u32(*[POISON] * words)
 
 
-def case(name, library, kernel, local, groups, inputs, wants, threadgroup=0):
+def case(name, library, kernel, local, groups, inputs, wants, threadgroup=0, pointers=()):
     out.append(f'case {name} {library} {kernel} {",".join(map(str, local))} {",".join(map(str, groups))} {threadgroup}')
     out.extend(f'in {slot} {data.hex()}' for slot, data in sorted(inputs.items()))
     for slot, data in sorted(wants.items()):
         assert len(data) == len(inputs[slot]), name
         out.append(f'want {slot} {data.hex()}')
+    out.extend(f'ptr {slot} {offset} {to}' for slot, offset, to in pointers)
     out.append('end')
 
 
@@ -101,6 +103,14 @@ def products():
             data = pack(*sum(a, []), *sum(b, []))
             case(f'product_{name}.{rows}x{inner}x{columns}', 'ml', f'product_{name}', (1, 1, 1), ((columns + 3) // 4, (rows + 3) // 4, 1),
                  {0: data + b'\0' * (-len(data) % 4), 1: b'\0' * (rows * columns * size) + pad, 2: u32(rows, inner, columns)}, {1: pack(*want) + pad})
+    for name, pack, n, most in (('4_f32', f32, 4, 9), ('6_f32', f32, 6, 9), ('8_f32', f32, 8, 9), ('16_f32', f32, 16, 9),
+                                ('8_f16', f16, 8, 9), ('8_bf16', bf16, 8, 3)):
+        data, want = [], []
+        for _ in range(3):
+            a, b = ([float(r.randrange(-most, most + 1)) for _ in range(n * n)] for _ in range(2))
+            data += a + b
+            want += [sum(a[i * n + k] * b[k * n + j] for k in range(n)) for i in range(n) for j in range(n)]
+        case(f'tiles{name}', 'ml', f'tiles{name}', (1, 1, 1), (3, 1, 1), {0: pack(*data), 1: b'\xab' * len(pack(*want))}, {1: pack(*want)})
     for rows, inner, columns in ((1, 4, 1), (3, 6, 5)):
         a, b = ([complex(r.randrange(-9, 10), r.randrange(-9, 10)) for _ in range(n)] for n in (rows * inner, inner * columns))
         want = [sum(a[i * inner + k] * b[k * columns + j] for k in range(inner)) for i in range(rows) for j in range(columns)]
@@ -154,6 +164,13 @@ def reductions():
                      1000 + t + (q if quad + q < 4 else 0), 1000 + t - (q if quad >= q else 0)]
         for local in (32, 64):
             case(f'past_the_end.{far}.{local}', 'ml', 'past_the_end', (local, 1, 1), (64 // local, 1, 1), {1: poison(256), 2: u32(far)}, {1: u32(*want)})
+        want = []
+        for t in range(80):
+            lane, lanes, quad, q = t % 40 % 32, 32 if t % 40 < 32 else 8, t % 4, far & 3
+            # What a lane that is not there holds, nobody knows.
+            want += [POISON if lanes <= lane + far < 32 else 1000 + t + (far if lane + far < 32 else 0), 1000 + t - (far if lane >= far else 0),
+                     1000 + t + (q if quad + q < 4 else 0), 1000 + t - (q if quad >= q else 0)]
+        case(f'past_the_end.{far}.40', 'ml', 'past_the_end', (40, 1, 1), (2, 1, 1), {1: poison(320), 2: u32(far)}, {1: u32(*want)})
 
 
 # ---- the rest
@@ -187,6 +204,26 @@ def others():
         want += [p * b + q for p, q in zip(a, c)]
     assert len(data) == 33 * 20
     case('aligned', 'ml', 'aligned', (1, 1, 1), (33, 1, 1), {0: data, 1: poison(99)}, {1: f32(*want)})
+    rows, columns, samples = 5, 48, 4
+    w = [[r.randrange(-8, 9) / 4 for _ in range(columns)] for _ in range(rows)]
+    x = [[float(r.randrange(-2, 3)) for _ in range(columns)] for _ in range(samples)]
+    t = [[float(r.randrange(-9, 10)) for _ in range(rows)] for _ in range(samples)]
+    errors = [[sum(a * b for a, b in zip(w[i], x[s])) - t[s][i] for s in range(samples)] for i in range(rows)]
+    after = [w[i][c] - sum(errors[i][s] * x[s][c] for s in range(samples)) / 8 for i in range(rows) for c in range(columns)]
+    case('linear_step', 'ml', 'linear_step', (32, 1, 1), (rows, 1, 1),
+         {0: f32(*sum(w, [])), 1: f32(*sum(x, [])), 2: f32(*sum(t, [])), 3: u32(columns, samples, rows, 0), 4: poison(rows)},
+         {0: f32(*after), 4: f32(*(sum(e * e for e in row) for row in errors))})
+    weights, biases = ([[float(r.randrange(-3, 4)) for _ in range(n)] for _ in range(2)] for n in (4, 16))
+    order, want = (1, 0, 1), []
+    for i in range(16):
+        v = float(i)
+        for layer in order: v = v * weights[layer][i & 3] + biases[layer][i]
+        want.append(v)
+    # Buffer 0 the network, 1 its two layers of 24 bytes, 2 to 5 their weights and biases, 6 the answer.
+    case('nested', 'ml', 'nested', (1, 1, 1), (16, 1, 1),
+         {0: u32(0, 0, 0, 0, order[0], len(order)), 1: u32(0, 0, 0, 0, 1, 0) + u32(0, 0, 0, 0, 0, 0), 2: f32(*weights[0]), 3: f32(*biases[0]),
+          4: f32(*weights[1]), 5: f32(*biases[1]), 6: poison(16)}, {6: f32(*want)}, 0,
+         ((0, 0, 1), (0, 8, 6), (1, 0, 2), (1, 8, 3), (1, 24, 4), (1, 32, 5)))
 
 
 # ---- shapes.py
@@ -223,6 +260,23 @@ def shapes():
                 want += u32(v, s(v), less, v < b) + f32(s(v), v) + u32(s(v) if less else s(b), POISON)
             case(f'i{width}_{op}', 'shapes', f'i{width}_{op}', (1, 1, 1), (len(use), 1, 1),
                  {0: u32(*(v for i in use for v in dirty[i])), 1: poison(8 * len(use))}, {1: want})
+    for width, name in ((5, 'i5_calls'), (6, 'i6_calls'), (24, 'i24_calls'), (6, 'i6_calls_2'), (40, 'i40_calls')):
+        ones, top = (1 << width) - 1, 1 << (width - 1)
+        edge = [0, 1, 3, 0x7fffffff, 0x80000000, 0xffffffff] + [v & 0xffffffff for v in (top - 1, top, top + 1, ones - 1, ones)]
+        pairs = [(a, b) for a in edge for b in edge]
+        want = b''
+        for pair in pairs:
+            a, b = ((v << 32 | v) & ones for v in pair)
+            sa, sb = signed(a, width), signed(b, width)
+            limit = lambda v, low, high: min(max(v, low), high)
+            bits = f'{a:0{width}b}'
+            turn = lambda n: ((a << width | b) >> n) & ones
+            values = [min(sa, sb), max(sa, sb), min(a, b), max(a, b), limit(sa + sb, -top, top - 1), limit(sa - sb, -top, top - 1),
+                      min(a + b, ones), max(a - b, 0), abs(sa), width - len(bits.lstrip('0')), width - len(bits.rstrip('0')), bits.count('1'),
+                      int(bits[::-1], 2), turn(width - 3), turn(3)]
+            values = [v & ones for v in values]
+            want += u32(*(v ^ v >> 32 for v in values), POISON)
+        case(name, 'shapes', name, (1, 1, 1), (len(pairs), 1, 1), {0: u32(*sum(pairs, ())), 1: poison(16 * len(pairs))}, {1: want})
     seeds = [(r.getrandbits(32), r.getrandbits(32)) for _ in range(16)] + [(15, 1), (16, 31), (0, 0), (31, 17)]
     want = b''
     for a, k in seeds:
