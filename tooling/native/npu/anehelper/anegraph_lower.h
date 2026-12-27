@@ -76,35 +76,24 @@ static int join(Plan *p, const int *values, int n)
                          .c=p->v[a].c+p->v[b].c, .h=p->v[a].h, .w=p->v[a].w});
 }
 
-static int lower_images(Plan *p, const Unit *src, const Unit *x, Unit op)
+// Grouped filters are stored as consecutive dense blocks. A depthwise
+// layer with multiplier one is already a native operation in both engines.
+static int convolution(Plan *p, Unit op)
 {
-    // ggml has direct dense and depthwise conv. Other groups are independent
-    // dense convolutions over disjoint input channels and output filters.
-    int groups = op.kind == kConv && (op.c != op.groups || op.cin != op.groups) ? op.groups : 1;
-    const int count = x->batch * x->depth * groups;
-    for (int k = 0; k < op.n_in; k++)
-        op.in[k] = frames(p, op.in[k], &src[x->in[k]], 0);
-    int *values = malloc((size_t)count * sizeof(int));
+    if (op.groups == 1 || (op.c == op.groups && op.cin == op.groups)) return emit(p, op);
+    const int groups = op.groups, input = op.in[0];
+    int *values = malloc((size_t)groups * sizeof(int));
     if (!values) return -1;
-    for (int i = 0; i < count; i++) {
-        Unit u = op;
-        for (int k = 0; k < op.n_in; k++) {
-            const Unit *t = &src[x->in[k]];
-            int batch = t->batch == 1 ? 0 : i / groups / x->depth;
-            int z = t->depth == 1 ? 0 : i / groups % x->depth;
-            int first = ((batch * t->depth + z) * groups + i % groups) * (t->c / groups);
-            u.in[k] = slice(p, op.in[k], first, t->c / groups);
-        }
-        if (groups > 1) {
-            u.cin /= groups; u.c /= groups; u.groups = 1;
-            u.kernel += (size_t)(i % groups) * u.cin * u.c * u.kh * u.kw;
-        }
-        values[i] = emit(p, u);
+    op.cin /= groups; op.c /= groups; op.groups = 1;
+    for (int i = 0; i < groups; i++) {
+        op.in[0] = slice(p, input, i * op.cin, op.cin);
+        values[i] = emit(p, op);
         if (values[i] < 0) { free(values); return -1; }
+        op.kernel += (size_t)op.cin * op.c * op.kh * op.kw;
     }
-    int result = join(p, values, count);
+    int result = join(p, values, groups);
     free(values);
-    return frames(p, result, x, 1);
+    return result;
 }
 
 // Storage order, from slowest varying to fastest.
@@ -113,6 +102,104 @@ static const int order[5] = {3, 0, 4, 1, 2};
 static int flat(Plan *p, int value, const Unit *x)
 {
     return reshape(p, value, x->batch * x->c * x->depth, x->h, x->w);
+}
+
+// Put B alongside D and H. A row-wise product or a channel table now
+// covers every image with one set of weights and one primitive.
+static int channel_first(Plan *p, int v, const Unit *x)
+{
+    v = swap_first(p, v, x->batch, x->c, x->depth * x->h * x->w);
+    return reshape(p, v, x->c, x->batch * x->depth * x->h, x->w);
+}
+
+static int channel_back(Plan *p, int v, const Unit *x)
+{
+    v = swap_first(p, v, x->c, x->batch, x->depth * x->h * x->w);
+    return flat(p, v, x);
+}
+
+// Stack images vertically on stride-aligned boundaries. Keep only windows
+// entirely contained in each padded image. No cross-image result escapes.
+// This avoids B*D copies of the kernel in ggml. If a packed intermediate
+// would exceed tensor capacity, use independent image views instead.
+static int lower_conv(Plan *p, const Unit *a, const Unit *x, Unit op)
+{
+    const int count = a->batch * a->depth;
+    if (count == 1) return convolution(p, op);
+    const long long height = (long long)a->h + x->pt + x->pb;
+    const long long rows = (height + x->sy - 1) / x->sy;
+    const long long pitch = rows * x->sy;
+    if (pitch > kMaxElems / count / a->c / a->w || rows > kMaxElems / count / x->c / x->w) {
+        const int input = frames(p, op.in[0], a, 0);
+        int *values = malloc((size_t)count * sizeof(int));
+        if (!values) return -1;
+        for (int i = 0; i < count; i++) {
+            op.in[0] = slice(p, input, i * a->c, a->c);
+            values[i] = convolution(p, op);
+            if (values[i] < 0) { free(values); return -1; }
+        }
+        int v = join(p, values, count);
+        free(values);
+        return frames(p, v, x, 1);
+    }
+    int v = channel_first(p, op.in[0], a);
+    if (pitch != a->h) {
+        v = reshape(p, v, a->c * count, a->h, a->w);
+        v = emit(p, (Unit){.kind=kPad, .in={v}, .n_in=1, .c=a->c * count, .h=(int)pitch, .w=a->w,
+                           .pt=op.pt, .pb=(int)pitch - a->h - op.pt});
+    }
+    op.in[0] = reshape(p, v, a->c, count * (int)pitch, a->w);
+    op.pt = op.pb = 0;
+    op.h = (count * (int)pitch - op.kh) / op.sy + 1;
+    v = convolution(p, op);
+    const int full = count * (int)rows;
+    if (op.h != full)
+        v = emit(p, (Unit){.kind=kPad, .in={v}, .n_in=1, .c=x->c, .h=full, .w=x->w, .pb=full - op.h});
+    if (rows != x->h) {
+        v = reshape(p, v, x->c * count, (int)rows, x->w);
+        v = emit(p, (Unit){.kind=kView, .in={v}, .n_in=1, .c=x->c * count, .h=x->h, .w=x->w, .axis=1});
+    }
+    return channel_back(p, v, x);
+}
+
+// Repeat a singleton logical axis with a logarithmic number of concats.
+static int repeat(Plan *p, int v, int outer, int length, int inner)
+{
+    int block = reshape(p, v, outer, 1, inner), result = -1;
+    for (int n = 1; n <= length; n *= 2) {
+        if (block < 0) return -1;
+        if (length & n) {
+            result = result < 0 ? block : emit(p, (Unit){.kind=kConcat, .in={result,block}, .n_in=2,
+                                                       .axis=1, .c=outer, .h=p->v[result].h+n, .w=inner});
+            if (result < 0) return -1;
+        }
+        if (n <= length / 2)
+            block = emit(p, (Unit){.kind=kConcat, .in={block,block}, .n_in=2, .axis=1, .c=outer, .h=n*2, .w=inner});
+    }
+    return result;
+}
+
+static int lower_elt(Plan *p, const Unit *src, const Unit *x, Unit op)
+{
+    // ggml broadcasts the second operand. Expand one operand if neither
+    // covers the full output, and any partially repeated B,C,D prefix.
+    const int target = elements(x);
+    const int expand = elements(&src[x->in[0]]) != target && elements(&src[x->in[1]]) != target;
+    for (int k = 0; k < 2; k++) {
+        const Unit *t = &src[x->in[k]];
+        const int planes = t->batch * t->c * t->depth, all = k == 0 && expand;
+        if (!all && (planes == 1 || planes == x->batch * x->c * x->depth)) continue;
+        int outer = 1, inner = elements(t), v = op.in[k];
+        for (int i = 0; i < (all ? 5 : 3); i++) {
+            int dim = extent(t, order[i]), want = extent(x, order[i]);
+            inner /= dim;
+            if (dim != want) v = repeat(p, v, outer, want, inner);
+            outer *= want;
+        }
+        op.in[k] = reshape(p, v, x->batch * x->c * x->depth, all ? x->h : t->h, all ? x->w : t->w);
+    }
+    op.c *= x->batch * x->depth;
+    return emit(p, op);
 }
 
 // A view, concatenation or softmax along one logical dimension is an
@@ -198,7 +285,6 @@ static int lower_graph(AGGraph *g, char *err, size_t n)
         Unit op = *x;
         for (int k = 0; k < x->n_in; k++) op.in[k] = index[x->in[k]];
         const int single = x->batch == 1 && x->depth == 1;
-        const int grouped = x->kind == kConv && x->groups > 1 && (x->cin != x->groups || x->c != x->groups);
         const Unit *a = x->n_in ? &g->v[x->in[0]] : NULL;
         if (x->kind == kPad && (!single || x->bf || x->bb || x->df || x->db)) {
             index[i] = lower_pad(&p, a, x, op);
@@ -208,13 +294,18 @@ static int lower_graph(AGGraph *g, char *err, size_t n)
                                             (!single && (x->axes & 1)))) ||
                    (x->kind == kTranspose && (!single || x->perm[3] != 3 || x->perm[4] != 4))) {
             index[i] = lower_permutation(&p, a, x, op);
-        } else if ((!grouped && single) || i < first || x->kind == kReshape || x->kind == kNeuron ||
-                   x->kind == kPool || x->kind == kResize || (x->kind == kGoc && !x->bias && !x->scale) ||
-                   x->kind == kReduce) {
+        } else if (x->kind == kConv) {
+            index[i] = lower_conv(&p, a, x, op);
+        } else if (x->kind == kElt) {
+            index[i] = lower_elt(&p, g->v, x, op);
+        } else if (!single && (x->kind == kMatMul || (x->kind == kGoc && (x->bias || x->scale)))) {
+            for (int k = 0; k < x->n_in; k++)
+                op.in[k] = channel_first(&p, op.in[k], &g->v[x->in[k]]);
+            op.h *= x->batch * x->depth;
+            index[i] = channel_back(&p, emit(&p, op), x);
+        } else {
             op.c *= op.batch * op.depth;
             index[i] = emit(&p, op);
-        } else {
-            index[i] = lower_images(&p, g->v, x, op);
         }
         if (index[i] < 0) { free(index); free(p.v); return fail(err, n, "out of memory"); }
     }

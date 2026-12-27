@@ -244,6 +244,55 @@ class CExecutor(unittest.TestCase):
         self.assertEqual(outs[0], [4, 6, 12, 15])
         self.assertEqual(outs[1], [0]*24 + [0, 4, 6, 0, 0, 0, 0, 12, 15, 0, 0, 0])
 
+    def test_packed_strided_convolution(self):
+        net = Net(2, 5, 4)
+        net.net["x"].update(BatchSize=2, InputDepth=3)
+        p = self.conv_params(net, [1, 2, 3, 4, 5, 6], 3, 1)
+        p.update(Step=[3, 1], PadTop=1, PadBot=2, Dilation=[2, 1])
+        net.add("c", unit("Conv", "x", p, OutputChannels=1), out=True)
+        x = [i % 23 - 11 for i in range(240)]
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        expected = []
+        for b in range(2):
+            for d in range(3):
+                for y in range(2):
+                    for w in range(4):
+                        value = 0
+                        for c in range(2):
+                            for tap in range(3):
+                                row = y*3 - 1 + tap*2
+                                if 0 <= row < 5:
+                                    value += (c*3 + tap + 1) * x[(((b*2+c)*3+d)*5+row)*4+w]
+                        expected.append(value)
+        self.close(outs[0], expected)
+
+    def test_volume_two_sided_broadcast(self):
+        net = Net(2, 2, 1)
+        net.net["x"].update(BatchSize=2, InputDepth=3)
+        net.constant("k", [1., 2., 3., 4., 5.], 1, 1, 5)
+        net.add("a", unit("ScaledElementWise", ["k", "x"], {"Type": "Mult"}), out=True)
+        net.add("v", unit("InputView", "x", {"Dimension": "Depth", "Offset": 1, "Size": 1}))
+        net.add("s", unit("ScaledElementWise", ["a", "v"], {"Type": "Add"}), out=True)
+        x = list(range(-12, 12))
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.close(outs[0], [v*w for v in x for w in range(1, 6)])
+        self.close(outs[1], [v*w + x[i//6*6 + 2 + i%2] for i, v in enumerate(x) for w in range(1, 6)])
+
+    def test_volume_channel_tables_and_matmul(self):
+        net = Net(2, 2, 2)
+        net.net["x"].update(BatchSize=2, InputDepth=3)
+        net.add("s", unit("GOC", "x", {"BiasScalar": half_bits(1), "BiasScaleGroupData": {
+            "ScaleCount": 2, "ScaleIndex": 1, "ScaleType": "Float16", "ScaleOffset": net.weights([2, 3])}}), out=True)
+        net.add("m", unit("MatrixMultiplication", ["s", "x"]), out=True)
+        x = [i % 9 - 4 for i in range(48)]
+        r, outs = self.run_graph(net, x)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        scaled = [(v+1)*(2 + i//12%2) for i, v in enumerate(x)]
+        self.close(outs[0], scaled)
+        self.close(outs[1], [sum(scaled[i//2*2+k] * x[i//24*24+k*12+i%12] for k in range(2)) for i in range(48)])
+
     def test_wide_shape_overflow(self):
         for attrs in (dict(BatchSize=1 << 48), dict(InputDepth=-1), dict(InputDepth=0),
                       dict(BatchSize=16384, InputDepth=16384),
