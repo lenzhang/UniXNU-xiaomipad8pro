@@ -903,9 +903,44 @@ static void test_rotation_batch(unsigned period)
     CHECK(edge_count == 2 && edges[0] == PS_EDGE_TOP && edges[1] == PS_EDGE_LEFT);
     CHECK(lag == ((SNO_HOLD_MS + period - 1) / period) * period + 200);
     CHECK(ch->reports == 10 && ch->samples == 2000 / period && !ch->dropped && !ch->malformed);
+    CHECK(!eng.accel_time_issues);
     CHECK(h->requests == 1 && !clean() && !motions);
     printf("PASS rotation batch: %u ms samples, %u samples in %u reports, edge lag %u ms, zero drops\n",
            period, ch->samples, ch->reports, lag);
+}
+
+static void test_full_batches(void)
+{
+    SsConfig cfg;
+    ss_defaults(&cfg);
+    cfg.accel_hz = 100;
+    fresh(&cfg);
+    bring_up(0);
+    conditions(0, 1, 1, 1, 0);
+    run(40);
+    CHECK(hub[SS_ACCEL].rate_bits == fb(100) && hub[SS_ACCEL].batch_us == 200000);
+    // Fill the fixture's 700-byte protobuf buffer exactly, wrap inside the
+    // first report, then reach fresh dwell on the last sample of the second.
+    const uint64_t step = 10 * 19200ull;
+    uint64_t next = UINT64_MAX - 14 * step + 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        HubEvent events[20];
+        uint64_t ticks[20];
+        for (unsigned j = 0; j < 20; ++j, next += step) {
+            events[j] = sensor_event((float[]){0, 9.81f, 0}, 3, 3, 1);
+            ticks[j] = next;
+        }
+        clock_ms += 200;
+        report_timed(SS_ACCEL, &kAccel, events, 20, ticks, 1);
+        CHECK(eng.last_accel_ticks == ticks[19] && eng.orient.since == 1);
+        CHECK(out.edge == (i ? PS_EDGE_LEFT : PS_EDGE_NONE));
+    }
+    const SsChannel *ch = &eng.ch[SS_ACCEL];
+    CHECK(ch->samples == 40 && !ch->dropped && !ch->malformed && eng.accel_time_issues == 1);
+    char status[320];
+    ss_status(&eng, SS_ACCEL, status, sizeof status);
+    CHECK(strstr(status, "batch_ms=200 time_issues=1") && strstr(status, "samples=40 dropped=0"));
+    puts("PASS full 20-sample reports, QTimer wrap inside a batch, fresh dwell at the last sample");
 }
 
 static void test_accel_tick_boundaries(void)
@@ -1879,6 +1914,7 @@ int main(int argc, char **argv)
     test_accel_sample_time(1);
     test_rotation_batch(100);
     test_rotation_batch(80);
+    test_full_batches();
     test_accel_tick_boundaries();
     test_accel_wake_sample_time();
     test_accel_ten_sleep_cycles();

@@ -694,8 +694,9 @@ static void sample(SsEngine *e, int i, const SscSensorEvent *se, uint64_t at, ui
         const uint64_t ticks_per_ms = 19200;   /* SSC's 19.2 MHz QTimer */
         const uint64_t max_gap = 2 * 1000 * ticks_per_ms / e->cfg.accel_hz;
         const uint64_t last = e->last_accel_ticks;
-        if (!ticks || ticks < last || (last && ticks - last > max_gap))
-            e->orient.candidate = e->orient.state;
+        const int discontinuity = !ticks || ticks < last || (last && ticks - last > max_gap);
+        if (discontinuity || ticks == last) e->accel_time_issues++;
+        if (discontinuity) e->orient.candidate = e->orient.state;
         e->last_accel_ticks = ticks;
         if (!ticks || ticks == last) return;
         state = ps_accel_sample_at(&e->orient, &e->cfg.axes, se->data, ticks, SNO_HOLD_MS * ticks_per_ms);
@@ -981,6 +982,7 @@ void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
     if (ch->hub_rate_milli) snt_km(&t, " hub Hz", ch->hub_rate_milli);
     if (i == SS_ACCEL && (e->cfg.accel_batch_ms || e->cfg.accel_sample_time)) {
         snt_kd(&t, "batch_ms", e->cfg.accel_batch_ms);
+        snt_kd(&t, "time_issues", e->accel_time_issues);
         snt_kx(&t, "qtimer", e->last_accel_ticks);
     }
     if (i == SS_AMD) {

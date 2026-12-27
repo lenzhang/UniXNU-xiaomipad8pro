@@ -157,6 +157,7 @@ typedef struct {
     PasStream amd;                       /* the AMD stream (AutoStream.h) */
     SnoState orient;
     uint64_t last_accel_ticks;           /* SSC timestamp of the last orientation input, or 0 before the first */
+    uint32_t accel_time_issues;          /* missing, repeated, backwards or widely spaced timestamps */
     SsChannel ch[SS_TOTAL_STREAMS];
     SxConfig extra_config;
     SsExtra extra[SS_TOTAL_STREAMS - SS_STREAMS];

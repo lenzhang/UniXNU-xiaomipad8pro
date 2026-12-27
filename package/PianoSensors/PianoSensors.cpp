@@ -188,6 +188,8 @@ void stage(int32_t value, const char *what)
 // Events of a thread: bits set by any thread (also PianoPower's DSP thread: no lock, only an atomic or and a wakeup), waited on
 // with a deadline (PianoAdsp's pattern).
 volatile uint32_t gMainEvents, gRpcEvents;
+// Main thread only. One blocked wait can return for multiple packets or a timer.
+uint64_t gMainBlockReturns, gPacketPasses;
 enum : uint32_t { kEvChannel = 1, kEvResponse = 2, kEvSns = 4, kEvPacket = 8, kEvPack = 16, kEvPower = 32, kEvConditions = 64 };
 
 void wake(volatile uint32_t *events, uint32_t bits)
@@ -211,6 +213,7 @@ uint32_t waitEvents(volatile uint32_t *events, uint32_t ms)
     bits = __atomic_exchange_n(events, 0, __ATOMIC_ACQ_REL);
     if (bits) {clear_wait(current_thread(), THREAD_AWAKENED); return bits;}
     thread_block(THREAD_CONTINUE_NULL);
+    if (events == &gMainEvents) ++gMainBlockReturns;
   }
 }
 
@@ -866,9 +869,12 @@ const uint32_t kSources[1 + SS_TOTAL_STREAMS] = {0, 1 + SS_LIGHT, 1 + SS_ACCEL, 
 template <unsigned Slots>
 bool queueSnsPacket(PacketRing<Slots> *ring, uint32_t source, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-  if (!ring || length > sizeof ring->slot[0].data) return false;
+  if (!ring) return false;
   const uint32_t head = __atomic_load_n(&ring->head, __ATOMIC_RELAXED), tail = __atomic_load_n(&ring->tail, __ATOMIC_ACQUIRE);
-  if (head - tail >= Slots) {__atomic_fetch_add(&ring->dropped, 1u, __ATOMIC_RELAXED); return false;}
+  if (length > sizeof ring->slot[0].data || head - tail >= Slots) {
+    __atomic_fetch_add(&ring->dropped, 1u, __ATOMIC_RELAXED);
+    return false;
+  }
   Packet &p = ring->slot[head % Slots];
   memcpy(p.data, data, length);
   p.length = length;
@@ -1414,6 +1420,9 @@ void PianoSensors::publishStatus(const SgDsp &d, const PianoAdspHealth &h)
   setProperty("piano-sensors-rpc", rpc);
   if (gEngine) {
     const PalLight &l = gEngine->light;
+    setProperty("piano-sensors-block-returns", gMainBlockReturns, 64);
+    setProperty("piano-sensors-packet-passes", gPacketPasses, 64);
+    setProperty("piano-sensors-queue-dropped", __atomic_load_n(&gRing->dropped, __ATOMIC_RELAXED), 32);
     setProperty("piano-sensors-light-raw", uint64_t(l.raw_bits), 32);
     setProperty("piano-sensors-light-sample-valid", bool(l.sample_valid));
     setProperty("piano-sensors-light-status", uint64_t(gEngine->ch[SS_LIGHT].sample_status), 64);
@@ -1495,7 +1504,7 @@ void PianoSensors::run()
     note("streams: joined the power tree (%#x): a system sleep disables them first", r);
   }
   for (;;) {
-    waitEvents(&gMainEvents, waitMs);
+    if (waitEvents(&gMainEvents, waitMs) & kEvPacket) ++gPacketPasses;
     const uint64_t t = nowMs();
     PianoAdspHealth h;
     piano_adsp_health(&h);
