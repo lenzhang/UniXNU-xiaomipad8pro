@@ -19,6 +19,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+typedef uint32_t mach_port_t;   // a Mac's C++ headers bring it in by themselves
 using task_t=void *;
 using proc_t=void *;
 using IOReturn=int;
