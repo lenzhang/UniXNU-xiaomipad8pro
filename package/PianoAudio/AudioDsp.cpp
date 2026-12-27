@@ -1133,7 +1133,8 @@ __attribute__((noinline)) void liveRun(const PianoAudioLevelArgs *a)
         if (!d) break;
         if (d <= 1u || audio_inbox_pending(&gInbox) >= AUDIO_WAKE_INBOX_WATERMARK) continue;
         const uint64_t elapsed = nowUs(nullptr) - sleepAt;
-        if (elapsed < d) liveSleep(uint32_t(d - elapsed), false);
+        const uint32_t remaining = audio_owner_remaining_us(d, elapsed);
+        if (remaining) liveSleep(remaining, false);
     }
     // The built-in devices are done. The display's graph is closed as long as the DSP takes commands: its link waits for that.
     pianoaudio::displayEnd();

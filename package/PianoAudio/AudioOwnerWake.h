@@ -11,6 +11,14 @@ enum {
 };
 #define AUDIO_WAKE_INBOX_WATERMARK 40u
 
+/* The deadline returned by the live tick is a full sleep slice, including the
+ * two-second slice with both device paths down. Account for work since it was
+ * sampled without turning an expired slice into another short poll. */
+static inline uint32_t audio_owner_remaining_us(uint32_t delay_us, uint64_t elapsed_us)
+{
+    return elapsed_us < delay_us ? delay_us - (uint32_t)elapsed_us : 0u;
+}
+
 static inline uint32_t audio_owner_take(uint32_t *events)
 {
     return __atomic_exchange_n(events, 0u, __ATOMIC_ACQ_REL) & ~(AudioWakeArmed | AudioWakeBatch);

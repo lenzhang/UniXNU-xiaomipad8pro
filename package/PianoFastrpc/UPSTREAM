@@ -16,3 +16,9 @@ The inline payload transfers in PianoFastrpcInline.h, buffer request locking,
 aggregate transfer counters and their transport fixtures are local Piano
 work under the same BSD-2-Clause-Patent licence. They use the existing
 Piano wire format, arena and descriptor lifetime rules.
+
+Idle-wakeup comparison (2026-12-27), no source text copied: sqlsec/Snapdragon-Hackintosh PR #131
+(MIT; Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors). This implementation has no FastRPC 1 ms idle
+poll to back off: replies, channel loss and process teardown complete PfMessage under gBigLock and IOLockWakeup ends the wait.
+Driver waits without a timeout use IOLockSleep; client waits use event-driven 500 ms slices solely to notice owner death,
+with earlier caller deadlines preserved. tests/fastrpc_host.cpp owner_death_wait pins those slice calculations and wakeups.

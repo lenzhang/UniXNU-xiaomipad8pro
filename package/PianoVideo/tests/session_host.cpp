@@ -1056,6 +1056,9 @@ static void av1CompletionRun()
     if (existing) ++showExisting;
   }
   CHECK(shown == 300 && intermediate == 149 && showExisting == 149 && m.tx.r.decoded == 300);
+  // Both zero-byte and populated NOSHOW references returned their RAW loan for
+  // reuse without becoming decode errors; genuine shown pictures still passed.
+  CHECK(m.tx.r.error == 0 && m.tx.r.corrupt == 0);
   CHECK(m.tx.r.etb == 300 && m.tx.r.ebd == 300 && m.tx.ledger.pending == 0 && m.tx.ledger.loansEmpty());
   CHECK(m.trace.openingCount == m.trace.Opening && m.trace.opening[0].sequence == 1);
   CHECK(m.trace.next > m.trace.Recent && m.last().sequence == m.trace.next);

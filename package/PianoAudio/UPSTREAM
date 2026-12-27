@@ -234,3 +234,10 @@ Who may open the devices and set their level (AudioClientGate.h), behaviour from
 d56e965740da7b7a7a63553c2ede178693087538 drivers/soc/audio/AudioDeviceControls.h (BSD-2-Clause-Patent, Copyright (c) 2026
 OnePlus Pad 2 Pro macOS Port Contributors): the HAL's hosts alone open a device, root included; root or the console user sets
 its level and mute. The code is this package's; the caller's privilege is package/include/PianoCallerPrivilege.h.
+
+Idle-wakeup comparison (2026-12-27), no source text copied: sqlsec/Snapdragon-Hackintosh PR #131
+(MIT; Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors). The live owner already sleeps its full computed
+slice (two seconds with speaker and Mic down, shorter for active work) and wakes directly on GLINK, playback, control, state
+and PM events through AudioOwnerWake.h; it has no 3 ms idle poll. audio_owner_remaining_us only makes the existing elapsed-time
+calculation host-testable. tests/session_host.c pins full, partial and expired slices; duplex_cold_open_host.c measures idle
+wakeups. The PR's AWDL changes are outside this package and were not taken.

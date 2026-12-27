@@ -1040,6 +1040,14 @@ static uint64_t ownerNowUs(void *ctx) {(void)ctx; return w.now_us;}
 
 static void testLiveOwnerReceiveLatency(void)
 {
+    // Idle and active slices both sleep for all their remaining time; a wake
+    // event, not a short polling deadline, interrupts the kernel wait early.
+    CHECK(audio_owner_remaining_us(2000000u, 0) == 2000000u);
+    CHECK(audio_owner_remaining_us(2000000u, 500u) == 1999500u);
+    CHECK(audio_owner_remaining_us(3000u, 100u) == 2900u);
+    CHECK(audio_owner_remaining_us(2000000u, 2000000u) == 0u);
+    CHECK(audio_owner_remaining_us(2000000u, 2000001u) == 0u);
+
     uint32_t events = AudioWakeRx | AudioWakeState;
     uint64_t rx_at_us = 10000, max_us = 0;
     w.now_us = 3510000;
