@@ -628,12 +628,6 @@ class BalanceGate {
 // The shared verdict: performance released on external power. PianoThermal's CPU thread computes it (machdep.piano_cpufreq_state
 // power_state=); the GPU side (PianoThermal.cpp's report to PianoA830) takes this instead of a latch of its own.
 inline bool acReleased(PowerState s) { return s == PowerState::acStrong; }
-// Battery High Power (owner 2026-12-20: on battery the ceiling may come down): the demand part of the schedutil target stops at
-// the cost-table knee (Schedutil.h kSatKneePermille: Prime 3513.6, Perf 2918.4 MHz); only the saturation curve (an unbroken run)
-// and the launch / input boosts go above it, up to the firmware's sustained level (PianoThermal.cpp: no 4204.8 / 4320 on battery).
-// Every other state: no such cap (0).
-constexpr uint32_t kBatteryHighOrdinaryPermille = 800;
-inline uint32_t ordinaryPermille(PowerState s) { return s == PowerState::batteryHigh ? kBatteryHighOrdinaryPermille : 0; }
 // On battery (owner 12-20: "on battery it may come down a little"; every Energy Mode on a measured battery: High Power,
 // Balanced, Low Power, the battery-low range), the last word over every branch (full table, policy 1/2, sweep), burst and boost:
 // at most the firmware's sustained level (Prime 4089.6), never a level over it (4204.8 / 4320); a lower scene / Low Power cap
