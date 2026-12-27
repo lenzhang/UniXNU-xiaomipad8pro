@@ -3,8 +3,8 @@
 """Host test of the per-unit maintenance image (docs/persistent-boot.md multi-unit section): unit_maint_identity's table (the
 two pads, the legacy mapping untouched), prepare_maint_image on a fixture boot image v2 (the cmdline carries
 androidboot.serialno, /etc/piano-network and usb-diag carry the per-unit MACs and /30, nothing of the legacy network is left,
-the record's sha256 matches), the gate (prepared_maint_record accepts the recorded image, rejects a tampered one and a foreign
-serial), determinism (two preparations hash the same) and the stock pin (a foreign stock image is refused). Nothing here
+the installer's serial channel is in it and /init starts it, the record's sha256 matches), the gate (prepared_maint_record accepts the recorded image, rejects a tampered one and a foreign
+serial, and one made with other channel files), determinism (two preparations hash the same) and the stock pin (a foreign stock image is refused). Nothing here
 touches a device."""
 import gzip
 import hashlib
@@ -65,17 +65,18 @@ def cpio_entry(name, data, mode=0o100755):
 
 
 def fixture_image(directory):
-    """A boot image v2 like the pinned maintenance one: kernel, gzip newc initramfs (/init with usb-diag's baked lines,
-    /etc/piano-network), dtb; page 2048; the stock command line."""
-    init = (b'#!/init\nserial=piano-diag\nfor arg in $(cat /proc/cmdline); do\n'
-            b'\tcase "$arg" in androidboot.serialno=*) serial=piano-${arg#*=} ;; esac\ndone\n'
-            b'. /etc/piano-network\necho "$PIANO_DEVICE_MAC" >"$g/functions/$function/dev_addr"\n'
-            b'echo "$PIANO_HOST_MAC" >"$g/functions/$function/host_addr"\n'
-            b'ip address add "$PIANO_DEVICE_IP/24" dev usb0\n'
-            b'\toption subnet 255.255.255.0\n')
+    """A boot image v2 like the pinned maintenance one: kernel, gzip newc initramfs (/init as far as the network shell,
+    usb-diag's baked lines, /etc/piano-network), dtb; page 2048; the stock command line."""
+    init = (b'#!/bin/busybox sh\nif [ "$mode" != console ]; then\n\tif /bin/usb-diag "$usb_mode"; then\n'
+            b'\t\tif [ "$usb_mode" = ncm ]; then\n\t\t\t. /etc/piano-network\n' + maint.MAINT_INIT_SHELL +
+            b'\t\tfi\n\tfi\nfi\n')
+    usb_diag = (b'#!/bin/busybox sh\nserial=piano-diag\nfor arg in $(cat /proc/cmdline); do\n'
+                b'\tcase "$arg" in androidboot.serialno=*) serial=piano-${arg#*=} ;; esac\ndone\n'
+                b'mkdir "$g/functions/ncm.usb0"\n')
     network = ''.join(f'PIANO_{key.upper()}={value}\n'
                       for key, value in maint.MAINT_NETWORK_LEGACY.items()).encode()
-    archive = (cpio_entry('init', init) + cpio_entry('etc/piano-network', network, 0o100644)
+    archive = (cpio_entry('init', init) + cpio_entry('bin/usb-diag', usb_diag) + cpio_entry('bin/busybox', b'busybox')
+               + cpio_entry('etc/piano-network', network, 0o100644)
                + cpio_entry('TRAILER!!!', b''))
     ramdisk = gzip.compress(archive, compresslevel=9, mtime=0)
     kernel = b'\x00\x00\x00\x00' + b'PianoTestKernel' * 4
@@ -93,6 +94,13 @@ def fixture_image(directory):
     path = directory / 'stock.img'
     path.write_bytes(bytes(blob))
     return path
+
+
+def entries(path):
+    raw = path.read_bytes()
+    values = maint.MAINT_BOOT_HEADER.unpack_from(raw, 0)
+    at = values[8] * (1 + -(-values[1] // values[8]))
+    return maint._cpio_entries(gzip.decompress(raw[at:at + values[3]]))
 
 
 def unpack(path):
@@ -164,9 +172,19 @@ with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     check(all(maint.valid_maint_mac(line.split('=')[1]) for line in network.splitlines() if '_MAC=' in line),
           'every MAC baked into the image is a strict six-octet locally administered unicast address')
     check(not any(value in network for value in maint.MAINT_NETWORK_LEGACY.values()), 'no legacy network value left in piano-network')
-    init = files['init'].decode()
-    check('"$PIANO_DEVICE_IP/30"' in init and 'option subnet 255.255.255.252' in init, 'usb-diag: the /30 and the udhcpd subnet')
-    check('androidboot.serialno=*) serial=piano-' in init, 'usb-diag: the serial rule still there (gadget serial piano-0a0b00c3)')
+    usb_diag = files['bin/usb-diag'].decode()
+    check('"$PIANO_DEVICE_IP/30"' in usb_diag and 'option subnet 255.255.255.252' in usb_diag, 'usb-diag: the /30 and the udhcpd subnet')
+    check('androidboot.serialno=*) serial=piano-' in usb_diag, 'usb-diag: the serial rule still there (gadget serial piano-0a0b00c3)')
+    # The installer's serial channel: in the gadget beside the network, its files as in the tree, started once by /init after
+    # the network shell; the BusyBox applets it calls that the pinned image has no link of.
+    check(all(f'functions/{function}' in usb_diag for function in ('ncm.usb0', 'acm.GS0')), 'usb-diag: NCM and ACM in one gadget')
+    check(all(files[name] == source.read_bytes() for name, source in maint.MAINT_CHANNEL_FILES.items() if name != 'bin/usb-diag'),
+          'the channel, its server and reboot-bootloader: as in the tree')
+    check(files['init'].count(b'/bin/installer-channel &\n') == 1 and
+          maint.MAINT_INIT_SHELL + maint.MAINT_INIT_CHANNEL in files['init'], '/init: starts the channel after the network shell')
+    check(all(files[f'bin/{applet}'] == b'busybox' for applet in ('stty', 'base64', 'gzip', 'gunzip')), 'the applets\' links')
+    modes = {name: fields[1] for name, fields, _ in entries(path)}
+    check(modes['bin/installer-server'] == 0o100755 and modes['bin/stty'] == 0o120777, 'programs executable, applets symbolic links')
     record = json.loads((out / 'prepared.json').read_text())
     check(record['prepared_sha256'] == hashlib.sha256(path.read_bytes()).hexdigest() and record['stock_sha256'] == fixture_sha
           and record['serial'] == '0a0b00c3' and record['kind'] == 'prepared-maint', 'the record: prepared sha, stock sha, serial')
@@ -187,6 +205,9 @@ with tempfile.TemporaryDirectory(prefix='prepared-maint-') as directory:
     (out / 'prepared.json').write_text(json.dumps(record))
     got, rec = maint.prepared_maint_record('0a0b00c3')
     check(got is None, 'another serial\'s record: refused')
+    for changed in ({'channel_sha256': '0' * 64}, {'channel_sha256': None}):
+        (out / 'prepared.json').write_text(json.dumps({**record, 'serial': '0a0b00c3', **changed}))
+        check(maint.prepared_maint_record('0a0b00c3')[0] is None, f'an image made with other channel files ({changed}): prepared again')
     (out / 'prepared.json').write_text(json.dumps({**record, 'serial': '0a0b00c3'}))
 
     # The second pad gets its own /30 out of the same stock image.

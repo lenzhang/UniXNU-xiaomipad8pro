@@ -154,6 +154,51 @@ def unit_maint_identity(serial):
             'gadget_serial': f'piano-{serial}'}
 
 
+# The installer's serial channel in the per-unit image: files put in the initramfs, over the pinned image's own or beside them,
+# and the line of its /init that starts the network shell, after which the channel starts too.
+INSTALLER = D / 'tooling/installer'
+MAINT_CHANNEL_FILES = {'bin/usb-diag': INSTALLER / 'maintenance/usb-diag',
+                       'bin/installer-channel': INSTALLER / 'maintenance/installer-channel',
+                       'bin/reboot-bootloader': INSTALLER / 'maintenance/reboot-bootloader',
+                       'bin/installer-server': INSTALLER / 'server'}
+MAINT_CHANNEL_APPLETS = ('stty', 'base64', 'gzip', 'gunzip')   # BusyBox applets the pinned image has without a link in /bin
+MAINT_INIT_SHELL = b'\t\t\ttelnetd -F -b "$PIANO_DEVICE_IP:2323" -l "$shell" &\n'
+MAINT_INIT_CHANNEL = b'\t\t\t[ "$mode" != maintenance ] || /bin/installer-channel &\n'
+
+
+def maint_channel_sha():
+    """One digest of what prepare_maint_image adds: a prepared image made with other channel files is prepared again."""
+    h = hashlib.sha256(MAINT_INIT_CHANNEL + ' '.join(MAINT_CHANNEL_APPLETS).encode())
+    for name, path in MAINT_CHANNEL_FILES.items():
+        h.update(name.encode() + b'\0' + path.read_bytes())
+    return h.hexdigest()
+
+
+def add_maint_channel(entries, stock):
+    """The initramfs entries with the installer's serial channel."""
+    names = {name for name, _, _ in entries}
+    if 'init' not in names or 'bin/usb-diag' not in names:
+        raise Stop(f'{stock}: the initramfs has no /init or no /bin/usb-diag to put the installer\'s serial channel in')
+    files = {name: path.read_bytes() for name, path in MAINT_CHANNEL_FILES.items()}
+    out = []
+    for name, fields, data in entries:
+        if name == 'init':
+            if data.count(MAINT_INIT_SHELL) != 1:
+                raise Stop(f'{stock}: /init does not start the network shell where the installer\'s serial channel follows it')
+            data = data.replace(MAINT_INIT_SHELL, MAINT_INIT_SHELL + MAINT_INIT_CHANNEL)
+        elif name in files:
+            data = files.pop(name)
+        elif name == 'TRAILER!!!':
+            ino = max(f[0] for _, f, _ in entries)
+            links = {f'bin/{applet}': b'busybox' for applet in MAINT_CHANNEL_APPLETS if f'bin/{applet}' not in names}
+            for added, content, mode in ([(n, d, 0o100755) for n, d in files.items()] +
+                                         [(n, d, 0o120777) for n, d in links.items()]):
+                ino += 1
+                out.append((added, (ino, mode, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(added) + 1, 0), content))
+        out.append((name, fields[:6] + (len(data),) + fields[7:], data))
+    return out
+
+
 MAINT_BOOT_HEADER = struct.Struct('<8s10I16s512s32s1024sIQII Q')   # boot_img_hdr_v2 (tooling/bootimg/verify-ram-images.py)
 # The pinned image's stock command line (tooling/k273/build-k273-esp.py DEFAULT_MAINT_CMDLINE; prepare writes the header's
 # own line when it carries piano.diag=maintenance, this one otherwise, both plus androidboot.serialno).
@@ -202,7 +247,8 @@ def prepared_maint_record(serial):
     except (OSError, ValueError):
         return None, None
     if not isinstance(record, dict) or record.get('serial') != str(serial).lower() \
-            or record.get('stock_sha256') != MAINT_IMAGE_SHA256 or record.get('kind') != 'prepared-maint':
+            or record.get('stock_sha256') != MAINT_IMAGE_SHA256 or record.get('kind') != 'prepared-maint' \
+            or record.get('channel_sha256') != maint_channel_sha():
         return None, None
     if common.sha(path) != record.get('prepared_sha256'):
         return None, None
@@ -211,8 +257,9 @@ def prepared_maint_record(serial):
 
 def prepare_maint_image(serial, stock, out_dir, log=lambda line: None):
     """The per-unit maintenance RAM image: the pinned stock image repacked with androidboot.serialno=<serial> in the v2 header's
-    command line and the initramfs' baked network identity (the /etc/piano-network values, usb-diag's MAC/IP lines and its /24)
-    rewritten to the unit's table (docs/persistent-boot.md multi-unit section). Writes out_dir/prepared.img (and prepared.json,
+    command line, the installer's serial channel in the initramfs (add_maint_channel), and its baked network identity (the
+    /etc/piano-network values, usb-diag's MAC/IP lines and its /24) rewritten to the unit's table (docs/persistent-boot.md
+    multi-unit section). Writes out_dir/prepared.img (and prepared.json,
     the record the gate reads back). The stock image must hash to MAINT_IMAGE_SHA256; every replacement must find its bytes."""
     ident = unit_maint_identity(serial)
     if ident is None:
@@ -253,7 +300,7 @@ def prepare_maint_image(serial, stock, out_dir, log=lambda line: None):
     want.update({old: f'usb-diag netmask {i}' for i, (old, _) in enumerate(MAINT_USB_DIAG_NETMASK)})
     counts = {old: 0 for old in want}
     rebuilt = []
-    for name, fields, data in _cpio_entries(archive):
+    for name, fields, data in add_maint_channel(_cpio_entries(archive), stock):
         if name != 'TRAILER!!!' and data and (fields[1] & 0o170000) == 0o100000:
             new = data
             for key, legacy in MAINT_NETWORK_LEGACY.items():
@@ -293,7 +340,7 @@ def prepare_maint_image(serial, stock, out_dir, log=lambda line: None):
     path.write_bytes(bytes(image))
     record = {'kind': 'prepared-maint', 'serial': ident['serial'], 'stock': str(stock), 'stock_sha256': stock_sha,
               'prepared_sha256': hashlib.sha256(bytes(image)).hexdigest(), 'bytes': len(image),
-              'cmdline': cmdline, 'identity': ident}
+              'cmdline': cmdline, 'identity': ident, 'channel_sha256': maint_channel_sha()}
     (out_dir / 'prepared.json').write_text(json.dumps(record, indent=1) + '\n')
     log(f'  host  prepared {path} ({len(image)} bytes, sha256 {record["prepared_sha256"][:16]}) from the pinned stock image: '
         f'gadget serial {ident["gadget_serial"]}, MACs {ident["device_mac"]}/{ident["host_mac"]}, '
