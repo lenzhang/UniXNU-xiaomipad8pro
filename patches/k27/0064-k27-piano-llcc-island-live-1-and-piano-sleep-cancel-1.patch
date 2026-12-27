@@ -23,18 +23,17 @@ Two follow-ups of 0061/0062 (UniXNU-piano docs/power.md §3.6, §7), each off un
   progress, too late) are logged (the first 16, then every 64th) and the sleep goes on as before.
   piano-sleep-cancel-test=N: the kernel's own test caller asks, through IOPMrootDomain's function, at PreSleep of suspend N.
 - A debounced reopen cancels lid sleep while the cancellation window is open. An open raw Hall baseline
-  also cancels lid sleep if the debounced notification has yet to arrive. PianoPolicy tags AC lid demand
-  separately from Sleep Now.
+  also cancels lid sleep if the debounced notification has yet to arrive.
 - The decisions are osfmk/arm64/piano_s2idle_policy.h = UniXNU-piano tooling/k27/piano-pm/piano_s2idle_policy.h (host-tested).
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  iokit/Kernel/IOCPU.cpp            |   9 +
- iokit/Kernel/IOPMrootDomain.cpp   |  44 ++++-
+ iokit/Kernel/IOPMrootDomain.cpp   |  35 ++++
  osfmk/arm64/piano_pm.c            | 357 ++++++++++++++++++++++++++++++++++++--
  osfmk/arm64/piano_pm.h            |  16 ++
  osfmk/arm64/piano_s2idle_policy.h | 196 +++++++++++++++++++++
- 5 files changed, 610 insertions(+), 12 deletions(-)
+ 5 files changed, 602 insertions(+), 11 deletions(-)
  create mode 100644 osfmk/arm64/piano_s2idle_policy.h
 
 diff --git a/iokit/Kernel/IOCPU.cpp b/iokit/Kernel/IOCPU.cpp
@@ -95,23 +94,7 @@ index 94dd5e8..11b5b25 100644
  		notifierThread = current_thread();
  
  #if HIBERNATION
-@@ -8904,7 +8915,14 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
- 	 * Sleep Now!
- 	 */
- 	if (msg & kIOPMSleepNow) {
--		privateSleepSystem(kIOPMSleepReasonSoftware);
-+		uint32_t reason = kIOPMSleepReasonSoftware;
-+#if defined(XNU_VM_GUEST) && defined(__arm64__)
-+		/* PianoPolicy::kLidSleepNow tags AC lid demand sleep without altering the reported AC state. */
-+		if (piano_sleep_enabled() && (msg & (1u << 19))) {
-+			reason = kIOPMSleepReasonClamshell;
-+		}
-+#endif
-+		privateSleepSystem(reason);
- 	}
- 
- 	/*
-@@ -8945,6 +8963,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
+@@ -8945,6 +8956,9 @@ IOPMrootDomain::handlePowerNotification( UInt32 msg )
  		// Update our internal state and tell general interest clients
  		clamshellClosed = false;
  		clamshellExists = true;
@@ -121,7 +104,7 @@ index 94dd5e8..11b5b25 100644
  
  		// Don't issue a hid tickle when lid is open and polled on wake
  		if (msg & kIOPMSetValue) {
-@@ -9279,6 +9300,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
+@@ -9279,6 +9293,12 @@ IOPMrootDomain::evaluatePolicy( int stimulus, uint32_t arg )
  
  	case kStimulusDemandSystemSleep:
  		DLOG("evaluatePolicy( %d, 0x%x )\n", stimulus, arg);
@@ -134,7 +117,7 @@ index 94dd5e8..11b5b25 100644
  		displayIdleForDemandSleep = true;
  		if (wrangler && wranglerIdleSettings) {
  			// Request wrangler idle only when demand sleep is triggered
-@@ -9976,6 +10003,21 @@ IOPMrootDomain::callPlatformFunction(
+@@ -9976,6 +9996,21 @@ IOPMrootDomain::callPlatformFunction(
  
  		return kIOReturnSuccess;
  	}

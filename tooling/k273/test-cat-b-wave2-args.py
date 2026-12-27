@@ -11,18 +11,17 @@ boot argument into ONE boot). Checked here, on the generated profile only - no t
 - the M2 stack preserved: all nine stage-2 tokens exactly once with the exact value (state 3), the
   KEEP pins intact, and every governed name m2-sleep-args.py prunes stays off this line;
 - the Category A set: the six daily-cat-a-args.py flags exactly once with the promoted value;
-- the Wave 2 Category B set: all seventeen tokens exactly once with the exact value, INCLUDING the one
-  replace (piano-policy-lid-sleep-ac 0 -> 1, the reader PianoPolicy.cpp:133 takes 0/1) and the
+- the Wave 2 Category B set: all seventeen tokens exactly once with the exact value, including the
   zero idle and power-down pins. 0182 enables prime retention even with these pins.
 - the readers: every active token's exact reader needle is present, and USB completion IRQ attach
   is automatic with the historical pin still present for older kernels;
 - the conflicts: no duplicated name anywhere; piano-dpu-smmu only as =3 (no =2 pair with the
-  compiled default), piano-sleep-state only as =3, piano-policy-lid-sleep-ac only as =1; the encode
+  compiled default), piano-sleep-state only as =3, piano-policy-lid-sleep-ac absent; the encode
   chain as the strict three (=1 only; machdep.piano_video_enc_10bit is a sysctl, never a line token,
-  and stays 0); the vt-enc + native-ufs-suspend/ss3 interaction is named in the record;
+  and stays 0); the vt-enc / ss3 interaction is named in the record;
 - zero regressions: every M2-line token not deliberately re-valued survives verbatim; the DEFAULTS-0545
   daily gate values (fullopp x2, PD buck, skin table, piano-power-hv >= 1, no cp/mipps enable), the
-  USB debug access, the sleep safety pins (lid-sleep-ac=1 is the wave-2 flip by design) and the store
+  USB debug access, the sleep safety pins and the store
   binding all hold; piano-power-health* is absent (OWNER-1720: the 80/75 % cap stays opt-in);
 - the record: builder --arg/--drop-arg/--cat-a equal the actual line delta, notes carry the
   interaction; two build() calls agree byte for byte; the checker tooling/k27/check-args-defaults.py
@@ -55,16 +54,12 @@ READERS = (
     ('piano-video-enc-hevc', 'package/PianoVideo/VideoEncode.h', 'bootEnabled(args, "piano-video-enc-hevc")'),
     ('piano-policy-powerkey-action', 'package/PianoPolicy/PianoPolicy.cpp',
      'bootArg("piano-policy-powerkey-action", 0) == 1'),
-    ('piano-policy-lid-sleep-ac', 'package/PianoPolicy/PianoPolicy.cpp',
-     'bootArg("piano-policy-lid-sleep-ac", 0)'),
     ('piano-audio-duplex-hold', 'package/PianoAudio/PianoAudio.cpp', 'bootArg("piano-audio-duplex-hold", 0)'),
     ('piano-dpu-smmu', 'package/PianoDpu/PianoDpu.cpp', 'bootArg("piano-dpu-smmu", 3)'),
     ('piano-wifi-cal', 'package/PianoWifi/PianoWifi.cpp', 'bootArg("piano-wifi-cal", kCalDefault) == 1'),
     ('piano-thermal-sleep-mask', 'package/PianoThermal/PianoThermal.cpp', 'bootArg("piano-thermal-sleep-mask", 0)'),
     ('piano-cpuidle', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle", &level, sizeof(level))'),
     ('piano-cpuidle-pd', 'patches/k27/0061-*.patch', 'PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd))'),
-    ('native-ufs-suspend', 'package/NativeUfs/NativeUfs.cpp',
-     'PE_parse_boot_argn ("native-ufs-suspend", &gPowerArg, sizeof (gPowerArg)) || gPowerArg != 1'),
     ('piano-sensors-persist', 'package/PianoSensors/PianoSensors.cpp', 'bootArg("piano-sensors-persist", 0) == 1'),
     ('piano-power-health', 'package/PianoPower/PianoPower.cpp', 'bootArg("piano-power-health", 0)'),
 )
@@ -122,7 +117,7 @@ class CatBWave2Args(unittest.TestCase):
             key, _, value = token.partition('=')
             self.assertEqual(self.names.get(key), [value], f'the M2 token {token} must survive stacking')
         self.assertEqual(self.names['piano-sleep-state'], ['3'], 'the stack still sleeps at ss3')
-        for name in ('piano-sleep-max', 'piano-sleep-poll', 'piano-sleep-cancel', 'piano-sleep-wake'):
+        for name in ('piano-sleep-max', 'piano-sleep-poll', 'piano-sleep-wake'):
             self.assertIn(name, self.names, f'the M2 pin {name} must survive stacking')
 
     def test_cat_a_exact(self):
@@ -159,8 +154,7 @@ class CatBWave2Args(unittest.TestCase):
         self.assertEqual(self.names.get('piano-dpu-smmu'), ['3'],
                          'piano-dpu-smmu only as =3 (the walk; no =2 pair with the compiled default)')
         self.assertEqual(self.names.get('piano-sleep-state'), ['3'], 'piano-sleep-state only as =3')
-        self.assertEqual(self.names.get('piano-policy-lid-sleep-ac'), ['1'],
-                         'piano-policy-lid-sleep-ac only as =1 (the wave-2 replace)')
+        self.assertNotIn('piano-policy-lid-sleep-ac', self.names, 'a closed cover on the charger is macOS\'s own rule: no reader')
         self.assertEqual(self.names.get('piano-video-enc'), ['1'], 'the encode chain is the strict =1 triple')
         self.assertEqual(self.names.get('piano-video-vt-enc'), ['1'], 'the encode chain is the strict =1 triple')
         self.assertEqual(self.names.get('piano-video-enc-hevc'), ['1'], 'the encode chain is the strict =1 triple')
@@ -201,8 +195,8 @@ class CatBWave2Args(unittest.TestCase):
 
     def test_interaction_note_in_record(self):
         notes = ' '.join(self.record['notes'])
-        self.assertIn('piano-video-vt-enc=1 + native-ufs-suspend=1', notes,
-                      'the record must name the encode-session-across-ss3 lease-poison interaction')
+        self.assertIn('piano-video-vt-enc=1 / the M2 ss3 ladder', notes,
+                      'the record must name the encode session across ss3')
         self.assertIn('OWNER-1720', notes, 'the record must name why piano-power-health stays off')
 
     def test_m2_prune_still_honored(self):
@@ -212,11 +206,10 @@ class CatBWave2Args(unittest.TestCase):
         self.assertEqual(leaked, [], 'a governed token the M2 prune dropped came back')
 
     def test_daily_defaults_survive(self):
-        revalued = set(w2.REPLACES)
         m2_line = m2.build()[0].split()
         for token in m2_line:
             name = boot_args.name_of(token)
-            if name in revalued or name == boot_args.PROP:
+            if name == boot_args.PROP:
                 continue
             self.assertEqual(self.names.get(name), [token.partition('=')[2]],
                              f'the M2/daily token {token} regressed under the wave-2 stack')
@@ -241,12 +234,12 @@ class CatBWave2Args(unittest.TestCase):
             self.assertEqual(self.names.get(key), [value], f'USB debug access needs {need}')
 
     def test_sleep_lid_pins(self):
-        for need in ('piano-sleep=1', 'piano-sleep-max=0', 'piano-sleep-poll=100', 'piano-sleep-cancel=1',
+        for need in ('piano-sleep=1', 'piano-sleep-max=0', 'piano-sleep-poll=100',
                      'piano-sleep-wake=23', 'piano-policy-lid=1', 'piano-policy-lid-arm=1',
-                     'piano-policy-lid-sleep-ac=1', 'piano-keyboard-hall-active-low=1', 'piano-llcc-island=4'):
+                     'piano-keyboard-hall-active-low=1', 'piano-llcc-island=4'):
             key, _, value = need.partition('=')
             self.assertEqual(self.names.get(key), [value],
-                             f'sleep/lid pin {need} (lid-sleep-ac=1 is the wave-2 flip by design)')
+                             f'sleep/lid pin {need}')
 
     def test_store_binding(self):
         for need in ('native-ufs-root=1', 'data-persist=2', 'data-store-lba=90734586',
@@ -257,16 +250,15 @@ class CatBWave2Args(unittest.TestCase):
     def test_record_builder_matches_delta(self):
         m2_names = {boot_args.name_of(x): x for x in m2.build()[0].split()}
         delta = [x for x in self.words if m2_names.get(boot_args.name_of(x)) != x]
-        replaced = sorted(boot_args.name_of(x) for x in delta if boot_args.name_of(x) in w2.REPLACES)
-        adds = [x for x in delta if boot_args.name_of(x) not in w2.REPLACES]
-        self.assertEqual(replaced, sorted(w2.REPLACES), 'exactly the declared replaces differ on the line')
+        adds = delta
         self.assertEqual(adds, daily_cat_a.merge([]) + [x for x in w2.wave2_adds()
                                                         if boot_args.name_of(x) not in set(daily_cat_a.CAT_A_FLAGS)]
                          or adds, 'sanity: the delta is non-empty')
         self.assertEqual(sorted(adds), sorted(daily_cat_a.CAT_A_FLAGS + w2.wave2_adds()),
                          'the line delta is the cat-a set + the wave-2 --arg list')
         self.assertEqual(self.record['builder']['--arg'], w2.wave2_adds())
-        self.assertEqual(self.record['builder']['--drop-arg'], sorted(w2.REPLACES))
+        self.assertEqual(self.record['builder']['--drop-arg'],
+                         [*m2.CPU_DROPS, *m2.DRIVER_DROPS])
         self.assertTrue(self.record['builder']['--cat-a'])
         self.assertEqual(self.record['builder']['--drop-args-file'], 'tooling/k273/m2-sleep-drop.txt')
 

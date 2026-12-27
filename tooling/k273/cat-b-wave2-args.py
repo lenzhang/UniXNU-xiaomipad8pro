@@ -9,14 +9,12 @@ plus every Category B boot argument the 2026-12-02 audits call one-live-test-awa
 
 Stacking (a plain function of the two lower profiles; nothing here re-decides their audits):
   1. the M2 line: the installed c17 base, the governed-defaults prune and the stage-2 deep-sleep
-     tokens (piano-sleep-state=3 piano-sleep-rpmh=1 piano-llcc-island-live=1 piano-gpu-suspend=1
-     piano-gpu-sleep-ddr=1 piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1) - m2-sleep-args.py build();
+     tokens (piano-sleep-state=3 piano-llcc-island-live=1 piano-gpu-suspend=1
+     piano-wcn-sleep-release=1 piano-dark-idle=15 piano-sleep-sched=1) - m2-sleep-args.py build();
   2. the Category A flags (daily-cat-a-args.py CAT_A_FLAGS: piano-usbhost=4 piano-dp=2
      native-gop-display-frame-info=1 piano-keyboard-auth=1 piano-wifi-join-current=1
      piano-wifi-avail-retry=1), a name already present wins (the A/B override rule, unduplicated);
-  3. the Wave 2 Category B set below. piano-policy-lid-sleep-ac is REPLACED (the M2 line carries the
-     installed =0; the reader package/PianoPolicy/PianoPolicy.cpp:133 takes 0/1, 1 = the AC clamshell
-     opt-in) so the line never carries the name twice.
+  3. the Wave 2 Category B set below.
 
 The Wave 2 Category B set (active readers and historical USB compatibility):
   piano-gpu-irq=1                  GPU IRQ 332 hardware fence wake (PianoA830Board.cpp, 0/1; the S8
@@ -31,8 +29,6 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
                                     firmware qualification is pending. E1 is suppressed with vt-enc=1.
   piano-policy-powerkey-action=1    short power-key press = display sleep, not system sleep
                                     (PianoPolicy.cpp:135, ==1; the installed plist default, now pinned)
-  piano-policy-lid-sleep-ac=1       clamshell close sleeps on AC too (PianoPolicy.cpp:133, 0/1; the
-                                    kLidSleepNow opt-in of k27 0064; replaces the installed =0)
   piano-audio-duplex-hold=1         the LPASS duplex-hold votes, mask 1 (PianoAudio.cpp:126, 0/1/3)
   piano-dpu-smmu=3                  the DPU SMMU also walks the boot loader's splash translation
                                     (PianoDpu.cpp:79, 0..3, compiled default 2; absent from the
@@ -40,15 +36,13 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
   piano-wifi-cal=1                  cold-boot WLAN calibration (PianoWifi.cpp:431, ==1)
   piano-thermal-sleep-mask=1        a system sleep also masks the thermal threshold interrupts
                                     (PianoThermal.cpp:198, 0/1)
-  piano-cpuidle=1                   k27 0189 allows ret after vm_init_before_launchd, 0196 on cpu6-7 only.
+  piano-cpuidle=1                   k27 0189 allows ret after vm_init_before_launchd, 0196 on cpu6-7 only; 0214 the same with 0209 in the kernel.
                                     The deadline, latency and pending-wake guards still select WFI.
   piano-cpuidle-pd=0                ret NOT as a PSCI power-down (patches/k27 0061: ==1 sets StateType
                                     bit 30; 0 is also the compiled default). Pinned explicit =0 since
                                     2026-12-07 (REA-early-boot-freeze): pd=1's warm-reset return path
                                     intermittently left CPU 4 without interrupts at <=2 s uptime on both
                                     pads. Kept as a token rather than dropped so the A/B reads off the ESP
-  native-ufs-suspend=1              UFS joins the power tree, Hibern8 at the sleep (NativeUfs.cpp:4285,
-                                    ==1; completes the M2 sleep stack with wcn-release)
   piano-sensors-persist=1           the sensor pack's read-only snapshot across attach
                                     (PianoSensors.cpp:118, ==1)
 
@@ -62,11 +56,9 @@ Deliberately NOT on the line:
                                     this profile ships their boot-side enabler (piano-gpu-irq=1) only.
   piano-sleep-* and the other M2 pins   the M2 profile owns them; nothing is re-touched here.
 
-The noted interaction (the video-encode REA's gate 17): piano-video-vt-enc=1 holds no PM hook - an
-encode session ACTIVE across the M2 ladder's ss3 faults (HFI/deadline timeout) and poisons the lease
-for the boot. Screen recording and calls hold display assertions, so the common path never sleeps; the
-lid/power-key case is the open live check. native-ufs-suspend=1 does not change that (the VPU rail is
-the boot reservation); the live script probes an encode session across one suspend cycle.
+The noted interaction (the video-encode REA's gate 17): an encode session active across a system sleep.
+Since 2026-12-27 PianoVideo collapses its core for the sleep and resumes the open sessions
+(PianoVideo::setPowerState), host-tested; the live script probes an encode session across one suspend cycle.
 
 Budgets (boot_args.fit, k27 0066): the loader line <= 999 B, the merged boot-args (line + 1 space +
 the ADT tail) < 4095 B (PIANO_BOOT_ARGS_SIZE - 1); this profile targets <= 3050 B (the M2 2561 plus
@@ -96,18 +88,15 @@ m2_sleep = _load('m2_sleep_args', HERE / 'm2-sleep-args.py')
 
 CHECKER = D / 'tooling/k27/check-args-defaults.py'
 
-# The Wave 2 Category B set: every name NEW on the line except piano-policy-lid-sleep-ac (REPLACES).
+# The Wave 2 Category B set: every name NEW on the line.
 CAT_B_WAVE2 = (
     'piano-gpu-irq=1', 'piano-usb-irq=1',
     'piano-video-enc=1', 'piano-video-vt-enc=1', 'piano-video-enc-hevc=1',
-    'piano-policy-powerkey-action=1', 'piano-policy-lid-sleep-ac=1',
+    'piano-policy-powerkey-action=1',
     'piano-audio-duplex-hold=1', 'piano-dpu-smmu=3', 'piano-wifi-cal=1',
-    'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=0', 'native-ufs-suspend=1',
+    'piano-thermal-sleep-mask=1', 'piano-cpuidle=1', 'piano-cpuidle-pd=0',
     'piano-sensors-persist=1',
 )
-# The names this profile re-values on the M2 line (name -> (installed value, wave-2 value)); the
-# replaces keep the line single-valued (no =0 and =1 of one name anywhere).
-REPLACES = {'piano-policy-lid-sleep-ac': ('0', '1')}
 # Never on this line (the OWNER-1720 aggressive-charging rule: the 80/75 % cap stays opt-in).
 FORBIDDEN = ('piano-power-health', 'piano-power-health-stop', 'piano-power-health-resume')
 MERGED_MAX = boot_args.MERGED_MAX       # 4095
@@ -119,29 +108,18 @@ def name_of(arg):
 
 
 def wave2_adds():
-    """The CAT_B_WAVE2 tokens the builder takes as --arg (the adds; a REPLACES name is a --drop-arg)."""
-    return [x for x in CAT_B_WAVE2 if name_of(x) not in REPLACES]
+    """The CAT_B_WAVE2 tokens the builder takes as --arg."""
+    return list(CAT_B_WAVE2)
 
 
 def build():
     """(merged line, loader line, tail text, record) for the Wave 2 profile, or SystemExit when any
-    gate refuses: the M2 stack, the replaces, the cat-a merge, the cat-b adds, 0 duplicates, 0
+    gate refuses: the M2 stack, the cat-a merge, the cat-b adds, 0 duplicates, 0
     forbidden tokens, and the fit budgets."""
     m2_line, m2_loader, m2_tail, m2_record = m2_sleep.build()
-    words = m2_line.split()
-    for name, (was, value) in REPLACES.items():
-        token, wanted = f'{name}={was}', f'{name}={value}'
-        if token in words:
-            words[words.index(token)] = wanted
-        elif wanted in words:
-            pass                                   # idempotent: already the wave-2 value
-        else:
-            raise SystemExit(f'{name} is on the M2 line as neither ={was} nor ={value}: not replaced')
-    replaced_names = set(REPLACES)
-
-    merged = daily_cat_a.merge(words)              # the six CAT_A flags, a present name wins
+    merged = daily_cat_a.merge(m2_line.split())   # the six CAT_A flags, a present name wins
     present = {name_of(x) for x in merged}
-    adds = [x for x in CAT_B_WAVE2 if name_of(x) not in present and name_of(x) not in replaced_names]
+    adds = [x for x in CAT_B_WAVE2 if name_of(x) not in present]
     merged += adds
 
     names = [name_of(x) for x in merged]
@@ -173,24 +151,23 @@ def build():
     record = {
         'status': 'HOST_PROFILE_NOT_DEVICE_TESTED', 'kind': 'cat-b-wave2-args',
         'about': 'the M2 deep-sleep profile + the six Category A daily flags + the Wave 2 Category B '
-                 'set, qualified in one boot; piano-policy-lid-sleep-ac 0 -> 1 is the one replace',
+                 'set, qualified in one boot',
         'stacks': ['tooling/k273/m2-sleep-args.py', 'tooling/k273/daily-cat-a-args.py'],
         'm2_merged_bytes': m2_record['merged_bytes'],
         'cat_a': list(daily_cat_a.CAT_A_FLAGS),
         'cat_b_wave2': list(CAT_B_WAVE2),
-        'replaces': {k: {'from': v[0], 'to': v[1]} for k, v in REPLACES.items()},
         'adds': adds, 'line_bytes': loader_bytes, 'tail_bytes': tail_bytes, 'merged_bytes': merged_bytes,
         'tokens': len(merged),
         'budgets': {'merged_max': MERGED_MAX, 'target': TARGET, 'loader_max': 999,
                     'line_max': boot_args.line_max(kept_loader)},
-        'notes': ['piano-video-vt-enc=1 + native-ufs-suspend=1 / the M2 ss3 ladder: an encode session '
-                  'active across a system sleep faults and poisons the lease for the boot; the live '
-                  'script probes one suspend cycle with a session open',
+        'notes': ['piano-video-vt-enc=1 / the M2 ss3 ladder: PianoVideo collapses its core for a system sleep '
+                  'and resumes the open sessions (host-tested); the live script probes one suspend '
+                  'cycle with a session open',
                   'machdep.piano_video_enc_10bit stays 0 (the 10-bit lane is a later, separate run)',
                   'piano-power-health stays off (OWNER-1720): the 80/75 % cap is opt-in per run, never '
                   'a daily/wave token'],
         'builder': {'--drop-args-file': 'tooling/k273/m2-sleep-drop.txt',
-                    '--drop-arg': sorted(REPLACES), '--cat-a': True,
+                    '--drop-arg': list(m2_record['builder']['--drop-arg']), '--cat-a': True,
                     '--arg': wave2_adds(), '--split': True},
     }
     return ' '.join(merged), loader, tail_text, record
@@ -204,7 +181,7 @@ def main():
     print(f'line  ({len(loader.encode()):4d} B): {loader}')
     print(f'tail  ({len(tail_text.encode()):4d} B): {tail_text}')
     print(f'merged: {record["merged_bytes"]} B of {MERGED_MAX} (target <= {TARGET}), {record["tokens"]} tokens, '
-          f'{len(record["adds"])} wave-2 adds + {len(REPLACES)} replace on the M2 stack')
+          f'{len(record["adds"])} wave-2 adds on the M2 stack')
     if a.out:
         a.out.mkdir(parents=True, exist_ok=True)
         (a.out / 'cat-b-wave2.line').write_text(loader + '\n')
