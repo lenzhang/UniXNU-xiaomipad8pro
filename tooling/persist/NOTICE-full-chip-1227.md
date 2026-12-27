@@ -28,3 +28,10 @@
     `drivers/board/erhai/gpu/ErhaiGpuInputs.h` by `1ba3a506533f10e7d4def3985d04cf5f81bb86a4`)
     informed `tooling/k27/gen-piano-gpu-inputs.py` and the SoC cases. Piano's own GPU
     input set and measured default supply the IDs.
+  - `drivers/soc/wifi/Sm8750Wifi/{WifiHw.h,WifiWlfw.h,Sm8750Wifi.cpp,tests/qmi_host.cpp}`
+    at `75c8154c82aeff43d3efc27f21cd2e33bbb4d777` supply the chip-bit and file
+    availability selection in `package/PianoWifi/{WifiHw.h,WifiWlfw.h,PianoWifi.cpp,tests/qmi_host.cpp}`.
+    The membership and digest logic above is adapted in
+    `tooling/persist/{wifi_board_header,test_wifi_board_header}.py`, `WifiWlfw.h` and
+    `tooling/k27/build-native-piano-wifi.sh`. One generated table drives DMA sizing,
+    logging and WLFW downloads. Only the sourced Piano API-1 name is configured.
