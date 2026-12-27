@@ -13,9 +13,11 @@
 #pragma once
 #include "KeyStoreDer.h"
 #include "KeyStoreSecret.h"
-extern "C" struct ccrng_state *ccrng(int *error);   // the header has no C linkage of its own
-#include <corecrypto/ccrng.h>
+#include <corecrypto/cc.h>
 #include <sys/random.h>
+extern "C" {
+#include <corecrypto/ccrng.h>   // it has no extern "C" of its own: ccrng() must keep its C name for the collection link
+}
 
 // com.apple.kec.corecrypto's exported functions that no SDK header declares.
 extern "C" {
