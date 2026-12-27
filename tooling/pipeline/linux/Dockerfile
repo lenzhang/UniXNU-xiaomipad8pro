@@ -59,10 +59,11 @@ COPY --from=toolchain /opt/apple-toolchain /opt/apple-toolchain
 RUN echo /opt/apple-toolchain/lib >/etc/ld.so.conf.d/apple-toolchain.conf && ldconfig
 # /opt/cross/bin comes first in PATH: Apple's tool names, and the names our scripts read Mach-O files with. The C compiler of the
 # host tests is the same clang; it stays a plain Linux compiler unless a command names an Apple target.
+# apple-tool names its interpreter: `env` would be one more program for each compiler call, and Ubuntu's refuses under an arm64 emulator.
 COPY apple-tool xnu-linux.mk cc_kext.c /opt/cross/src/
 COPY include/ /opt/cross/include/
 RUN set -eu; mkdir -p /opt/cross/bin /opt/cross/lib /opt/cross/sed; cd /opt/cross; chmod -R a+rX include; \
-    install -m755 src/apple-tool bin/apple-tool; install -m644 src/xnu-linux.mk .; \
+    { echo '#!/usr/bin/python3'; tail -n +2 src/apple-tool; } >bin/apple-tool; chmod 755 bin/apple-tool; install -m644 src/xnu-linux.mk .; \
     for name in clang clang++ xcrun xcodebuild iig plutil ditto; do ln bin/apple-tool bin/$name; done; \
     ln -s clang bin/cc; ln -s clang++ bin/c++; \
     for name in strip lipo otool; do ln -s /opt/apple-toolchain/bin/aarch64-apple-darwin-$name bin/$name; done; \
