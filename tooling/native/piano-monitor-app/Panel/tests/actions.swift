@@ -31,6 +31,7 @@ struct Actions {
     locks.post(name: MonitorModel.screenLocked, object: nil)
     precondition(model.samplingInterval == nil && reads == 2 && deliveries == 2)
     model.setPopoverOpen(false)
+    precondition(deliveries == 2) // closing during lock must not request a second close
     locks.post(name: MonitorModel.screenUnlocked, object: nil)
     precondition(model.samplingInterval == 10 && reads == 3)
     print("PASS Piano units, sampler open, lock, close, unlock")

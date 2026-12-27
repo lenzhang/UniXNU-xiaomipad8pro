@@ -12,7 +12,11 @@ StatusPopoverView, SystemMetrics and UpdateChecker (.h and .m), main.m,
 ErhaiVersion.h, StatusFormat.h, {en,zh-Hans}.lproj/Localizable.strings,
 AppIcon.icns and its .license, make-icon.py and tests/{format_test.c,
 localization_test.py,popover_test.m,version_test.c}. The source and framework
-list from build.py is adapted for Piano Monitor's Swift entry and build.
+list from `userland/menubar/build.py` is adapted in `compile-panel.sh` for
+Piano Monitor's Swift entry and build. The headless runner compiles the
+AppKit test against the macOS SDK as in the test change
+`8c51dfaa14715e62648e66b9cab309f8bedb0fb6`. Geometry from StatusPopoverView.m
+is also shared with the tests through PanelLayout.h.
 The status item uses Piano's samples, login choices, installed ESP targets
 and power service. The header and scrolling viewport use AppKit points.
 
@@ -40,7 +44,7 @@ The source history, including intermediate names, is pinned below.
 - `01507ca51cfbcf970495cdd874804d6e3e89208c` menubar: one More menu, link type as the network title, battery health
 - `70ef6ee1fb6c1eb752b5b0d480868f2049c7c21a` menubar: one source for each fact; panel rows by component
 
-The profile in the same destination adapts `boards/erhai/status-profile.json5`
+The file `status-profile.json5` in the same destination adapts `boards/erhai/status-profile.json5`
 from `8ba1bacd308cd8c9f370867ffa0f331450a854c4` to Piano hardware,
 rotation preferences, release metadata and boot routing. The external pin
 in UPSTREAM records `pins/erhaistatus.lock.toml` at that object.

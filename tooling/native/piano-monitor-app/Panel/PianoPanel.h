@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <AppKit/AppKit.h>
 #import "BootSwitch.h"
+#import "../../piano-power-settings/PowerSettingsModel.h"
 #import "SystemMetrics.h"
 #import "PanelLayout.h"
 

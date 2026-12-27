@@ -31,27 +31,36 @@ struct PanelBoot {
   // Return an error to the confirm dialog's caller. A cancel never restarts.
   func perform(_ id: String, persistent: Bool) -> String? {
     let target: StartupSystem
-    let code: Int
+    let code: ps_bootflag_req
     let expected: String
     switch id {
     case "fastboot":
       // ABL's restart reason is independent of the three OS slots in bootflag.h.
       return failure(request("restart-fastboot", nil))
     case "none":
-      let clear = request("bootflag-set", "3")
+      let clear = request("bootflag-set", String(PS_BF_REQ_ONCE_CLEAR.rawValue))
       if let error = failure(clear) { return error }
       let flag = BootFlag.decode(clear.bootflag)
       return flag.ours && flag.once == nil ? nil : "取消失败 / Pending request was not cleared"
-    case "android": target = .android; code = persistent ? 4 : 1; expected = BootFlag.android
-    case "macos": target = .macOS; code = persistent ? 5 : 2; expected = BootFlag.macos
-    case "ubuntu": target = .ubuntu; code = persistent ? 8 : 7; expected = BootFlag.ubuntu
+    case "android":
+      target = .android
+      code = persistent ? PS_BF_REQ_DEFAULT_ANDROID : PS_BF_REQ_ONCE_ANDROID
+      expected = BootFlag.android
+    case "macos":
+      target = .macOS
+      code = persistent ? PS_BF_REQ_DEFAULT_MACOS : PS_BF_REQ_ONCE_MACOS
+      expected = BootFlag.macos
+    case "ubuntu":
+      target = .ubuntu
+      code = persistent ? PS_BF_REQ_DEFAULT_UBUNTU : PS_BF_REQ_ONCE_UBUNTU
+      expected = BootFlag.ubuntu
     default: return BootFlag.errorText(2)
     }
     // The confirmation may have stayed open across an ESP change.
     guard let systems = try? probe.availableSystems(), systems.contains(target) else {
       return "未检测到系统 / No longer installed · " + expected
     }
-    let reply = request("bootflag-set", String(code))
+    let reply = request("bootflag-set", String(code.rawValue))
     if let error = failure(reply) { return error }
     let flag = BootFlag.decode(reply.bootflag)
     guard flag.ours, (persistent ? flag.def : flag.once) == expected else {
