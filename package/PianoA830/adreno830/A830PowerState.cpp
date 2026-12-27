@@ -432,11 +432,10 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
             fail(A830SlumberStepRpmh,kIOReturnTimeout,A830FaultSlumber);
             return kIOReturnTimeout;
         }
-    /* S5: stop the busy counter, PREPARE_SLUMBER at the default level, fence to ALLOW, keep GEMNOC out of collapse. */
+    /* S5: stop the busy counter, PREPARE_SLUMBER with a zero vote (Linux drivers/gpu/drm/msm/adreno/a6xx_hfi.c
+     * a6xx_hfi_send_prep_slumber sends bw=0, freq=0), fence to ALLOW, keep GEMNOC out of collapse. */
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_POWER_COUNTER_ENABLE),0);
-    uint8_t prepareLevel=config_.defaultLevel,prepareBus=config_.defaultBus;
-    limitQualification(prepareLevel,prepareBus);
-    const uint32_t prepare[2]={uint32_t(prepareBus)|A830_HFI_BW_NO_AB,prepareLevel};
+    const uint32_t prepare[2]={0,0};
     result=ops_.hfiSend(ops_.context,A830_HFI_H2F_PREPARE_SLUMBER,prepare,2);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AHB_FENCE_CTRL),A830_AHB_FENCE_CTRL_ALLOW);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_CX_FALNEXT_INTF),A830_GMU_CX_FAL_VETO);
