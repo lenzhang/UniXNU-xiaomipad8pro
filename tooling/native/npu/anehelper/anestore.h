@@ -44,6 +44,13 @@ typedef struct {
 int as_resolve(const ASConfig *cfg, const char *cache_id, const ASClient *client, char *graph_dir, size_t graph_len, char *source, size_t source_len,
                char *why, size_t why_len);
 
+// A network's program in the daemon's cache can be of no use: the compiler's input is gone (the daemon empties R/tmp) and
+// the store has no copy, because no helper was there when it was compiled. The daemon would load it forever and every load
+// would be refused. Such programs are removed from the daemon's cache, so that the next load compiles them again: only those
+// whose model is still there, and never an ML Program's (its model.mil is read instead). cache_id: that one program (as_resolve
+// does it for a program it has to refuse, once), or NULL: all of them (before the engine is offered). Returns how many.
+int as_drop_stale(const ASConfig *cfg, const char *cache_id);
+
 // The network file of a model as the daemon's record names it: the path itself when it names a file, else the one in the
 // model's folder. 0, or -1 when the path is too long or names an ML Program.
 int as_net_path(const char *source, char *out, size_t len);

@@ -122,7 +122,10 @@ class Program(unittest.TestCase):
                 if (folder / "piano-ane-dsp").exists():
                     self.assertIn("cpu_because=its configuration is being translated", routes, said)
 
-    def layout(d):
+    def test_old_programs_are_compiled_again(self):
+        """Before the engine is offered: the daemon's programs without the compiler's input and without a store entry are
+        removed; the one with its input stays and is served."""
+        def layout(d):
             cid = self.layout(d)
             self.layout(d / "before", with_graph=False)
             cache = "aned/27X1/ModelAssetsCache/com.example.models"

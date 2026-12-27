@@ -469,6 +469,8 @@ int main(int argc, char **argv)
 
     int ready = 0;
     if (!o.attach_only && !g_stop) {
+        const int stale = as_drop_stale(&o.store, NULL);       // nothing loads from the daemon's cache yet
+        if (stale) fprintf(log, "daemon cache: %d old program%s without the compiler's input removed, to be compiled again\n", stale, stale == 1 ? "" : "s");
         kr = set_ready(&link, 1, o.ane_type, o.arch);
         fprintf(log, "ready ane-type=0x%llx arch=%s rc=0x%x\n", (unsigned long long)o.ane_type, o.arch, kr);
         if (kr) { ah_destroy(core); IOServiceClose(link.conn); return 1; }

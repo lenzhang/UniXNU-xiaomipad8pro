@@ -250,6 +250,12 @@ published, no call is forwarded (section 2), nothing restarts it, and every clie
 the proof a mark is written to the disk (`/private/var/piano/ane-store.proof`) and taken away after it. If two proofs of the same
 helper never ended (the tablet went down in them), there is no third one.
 
+**Old programs.** The helper reads a network from the input graph the daemon's compiler leaves in `/Library/Caches/com.apple.aned/tmp`
+and keeps a copy in `/private/var/piano/ane-store`. The daemon's cached program outlives that folder: one that was compiled while no
+helper was there could only be refused, at every load. Before SetReady 1 the helper removes such programs from the daemon's cache (no
+input graph, no copy, not an ML Program, its model still on the disk), so that the next load compiles them again; the log has
+`daemon cache: N old programs without the compiler's input removed, to be compiled again`. One met later is refused and removed once.
+
 **After the gate.** Every program is run once when it is built, with made-up inputs, on the DSP and by the plain executor; when an
 output differs by more than 3 %, or the program has a unit the translation does not know, or it is too large to check (20 billion
 multiplications), it is the CPU child's. (Up to 10 % passes when it is at most four times what float16 itself makes of that output,

@@ -863,6 +863,47 @@ class Core(unittest.TestCase):
             self.assertIn("create status=0xe00002c7", out)
             self.assertIn("no compiler input graph on disk", out)
 
+    def cached(self, root):
+        """The programs in the daemon's cache, and what is left of any other."""
+        found = Path(root).glob("aned/27X1/ModelAssetsCache/*/*/*")
+        return sorted(p.parent.name + "_" + p.name for p in found)
+
+    def test_program_without_its_compiler_input_is_compiled_again(self):
+        """A program from before the store, whose compiler input is gone: refused, and taken out of the daemon's cache, so
+        that the next load compiles it. Every other program stays."""
+        with tempfile.TemporaryDirectory() as d:
+            cid = self.layout(d, with_graph=False)
+            h1, h2 = cid.split("_")
+            cache = Path(d) / "aned" / "27X1" / "ModelAssetsCache" / "com.example.models"
+            other = cache / h1 / sha("another key")                                  # the same model, compiled another way
+            shutil.copytree(cache / h1 / h2, other)
+            out = self.sim(d, cid, "ok")
+            self.assertIn("create status=0xe00002c7", out)
+            self.assertIn("reason=no compiler input graph on disk: its old compiled program is removed, the next load compiles it again", out)
+            self.assertEqual(self.cached(d), [h1 + "_" + other.name])
+            # The daemon compiles it: the same folder, and the compiler's input this time.
+            shutil.rmtree(Path(d) / "models")
+            shutil.rmtree(cache)
+            self.layout(d)
+            self.assertIn("request status=0x0", self.sim(d, cid, "ok", [0.5] * 24))
+            self.assertEqual(self.cached(d), [cid])
+
+    def test_old_program_stays_when_it_cannot_be_compiled_again(self):
+        """Not removed: its model is gone; the record is another program's; the record's folder is reached by a link."""
+        for what in ("no model", "record", "link"):
+            with self.subTest(what=what), tempfile.TemporaryDirectory() as d:
+                cid = self.layout(d, with_graph=False, **({"src_text": str(Path(d) / "models" / "other.mlmodelc")} if what == "record" else {}))
+                if what == "no model":
+                    shutil.rmtree(Path(d) / "models")
+                elif what == "record":
+                    two_outputs().write(Path(d) / "models" / "other.mlmodelc")
+                else:
+                    cache = Path(d) / "aned" / "27X1" / "ModelAssetsCache" / "com.example.models"
+                    cache.rename(Path(d) / "elsewhere")
+                    cache.symlink_to(Path(d) / "elsewhere")
+                self.assertIn("create status=0xe00002c7", self.sim(d, cid, "ok"))
+                self.assertEqual(self.cached(d), [cid])
+
     # ---- a Core ML "ML Program": no compiler input graph, the model's own model.mil
 
     E5 = "/clients/home/Library/Caches/tool/com.apple.e5rt.e5bundlecache/27X1/" + "0A" * 32

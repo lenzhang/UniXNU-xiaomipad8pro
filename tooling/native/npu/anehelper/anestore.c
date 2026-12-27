@@ -16,6 +16,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <libproc.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -497,6 +498,77 @@ int as_net_path(const char *source, char *out, size_t len)
     return ends(source, ".mil") || snprintf(out, len, ends(source, ".espresso.net") ? "%s" : "%s/model.espresso.net", source) >= (int)len ? -1 : 0;
 }
 
+// The daemon's record next to a program: the model's path. "" when there is none.
+static void read_source(const char *record, char *src, size_t len)
+{
+    const int fd = open_file(record);
+    ssize_t k = fd < 0 ? -1 : read(fd, src, len - 1);
+    if (fd >= 0) close(fd);
+    if (k < 0 || k == (ssize_t)len - 1) k = 0;
+    src[k] = 0;
+    while (k > 0 && (src[k - 1] == '\n' || src[k - 1] == 0)) src[--k] = 0;
+}
+
+// Is the program with this record one that nobody can read any more, and one the daemon can compile again?
+static int is_stale(const ASConfig *cfg, const char *record, const char *h1, const char *h2)
+{
+    char src[1100], net[1200], want[65], path[1700];
+    struct stat st;
+    read_source(record, src, sizeof src);
+    if (src[0] != '/' || as_net_path(src, net, sizeof net) || stat(net, &st) || !S_ISREG(st.st_mode)) return 0;   // an ML Program, or its model is gone
+    as_sha256_hex(src, want);
+    if (strcmp(want, h1)) return 0;
+    if (snprintf(path, sizeof path, "%s/%s_%s/net.plist", cfg->store_root, h1, h2) >= (int)sizeof path || !lstat(path, &st)) return 0;
+    as_sha256_hex(net, want);
+    return find_input(cfg, want, h2, "net.plist", path, sizeof path) != 0;
+}
+
+int as_drop_stale(const ASConfig *cfg, const char *cache_id)
+{
+    int dropped = 0;
+    for (int i = 0; i < cfg->n_roots && i < kASMaxRoots; i++) {
+        const char *root = cfg->daemon_root[i];
+        char pattern[1500], h1[65] = "*", h2[65] = "*", out[128];
+        if (cache_id) { memcpy(h1, cache_id, 64); h1[64] = 0; memcpy(h2, cache_id + 65, 64); h2[64] = 0; }
+        glob_t g = {0};
+        const int at = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (at < 0) continue;
+        if (snprintf(pattern, sizeof pattern, "%s/*/ModelAssetsCache/*/%s/%s/model.src", root, h1, h2) < (int)sizeof pattern && !glob(pattern, GLOB_NOSORT, NULL, &g))
+            for (size_t k = 0; k < g.gl_pathc; k++) {
+                // <root>/<build>/ModelAssetsCache/<identity>/<h1>/<h2>/model.src, from the end.
+                char *record = g.gl_pathv[k];
+                const size_t whole = strlen(record), tail = 64 + 1 + 64 + strlen("/model.src");
+                if (whole < strlen(root) + 2 + tail) continue;
+                char *a = record + whole - tail, *b = a + 65;
+                if (a[-1] != '/' || a[64] != '/' || b[64] != '/' || !is_hex64(a) || !is_hex64(b)) continue;
+                memcpy(h1, a, 64); h1[64] = 0; memcpy(h2, b, 64); h2[64] = 0;
+                if (!is_stale(cfg, record, h1, h2) || as_beside(h2, "old", out, sizeof out)) continue;
+                b[-1] = 0;
+                // Out of the daemon's sight in one step, then its files; never through a link below the root.
+                const int folder = openat(at, record + strlen(root) + 1, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+                if (folder >= 0 && !renameat(folder, h2, folder, out)) { each_file(folder, out, 0, 1); dropped++; }
+                if (folder >= 0) close(folder);
+            }
+        globfree(&g);
+        close(at);
+    }
+    return dropped;
+}
+
+// Once for each program in a helper's life: a compiler that leaves no input graph must not be run at every load.
+static int first_drop(const char *cache_id)
+{
+    static struct Dropped { struct Dropped *next; char id[130]; } *all;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    struct Dropped *d = all;
+    while (d && strcmp(d->id, cache_id)) d = d->next;
+    struct Dropped *made = d ? NULL : calloc(1, sizeof *made);
+    if (made) { snprintf(made->id, sizeof made->id, "%s", cache_id); made->next = all; all = made; }
+    pthread_mutex_unlock(&lock);
+    return made != NULL;
+}
+
 int as_resolve(const ASConfig *cfg, const char *cache_id, const ASClient *client, char *graph_dir, size_t graph_len, char *source, size_t source_len,
                char *why, size_t why_len)
 {
@@ -515,14 +587,7 @@ int as_resolve(const ASConfig *cfg, const char *cache_id, const ASClient *client
 
     // The model path, from the daemon's record next to the program; then the compiler's input folder for it.
     src[0] = 0;
-    if (!find_cached(cfg, h1, h2, "model.src", path, sizeof path)) {
-        const int fd = open_file(path);
-        ssize_t k = fd < 0 ? -1 : read(fd, src, sizeof src - 1);
-        if (fd >= 0) close(fd);
-        if (k < 0 || k == (ssize_t)sizeof src - 1) k = 0;
-        src[k] = 0;
-        while (k > 0 && (src[k - 1] == '\n' || src[k - 1] == 0)) src[--k] = 0;
-    }
+    if (!find_cached(cfg, h1, h2, "model.src", path, sizeof path)) read_source(path, src, sizeof src);
     if (source && source_len) snprintf(source, source_len, "%s", src);
     int have_input = 0;
     if (src[0]) {
@@ -546,7 +611,12 @@ int as_resolve(const ASConfig *cfg, const char *cache_id, const ASClient *client
     if (stored && (!have_input || (st.st_size == have.st_size && st.st_mtimespec.tv_sec == have.st_mtimespec.tv_sec &&
                                    st.st_mtimespec.tv_nsec == have.st_mtimespec.tv_nsec)))
         return 0;
-    if (!have_input) return import_mil(cfg, h1, h2, src, client, graph_dir, stored_table, source, source_len, why, why_len);
+    if (!have_input) {
+        const int rc = import_mil(cfg, h1, h2, src, client, graph_dir, stored_table, source, source_len, why, why_len);
+        if (rc && first_drop(cache_id) && as_drop_stale(cfg, cache_id))
+            why_fail(why, why_len, "no compiler input graph on disk: its old compiled program is removed, the next load compiles it again");
+        return rc;
+    }
 
     // Import the graph and the weight file the compiler wrote into <store>/<cache_id>/, replacing an older entry.
     char tmpdir[1700];
