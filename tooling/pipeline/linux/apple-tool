@@ -39,6 +39,9 @@ APPLE_ONLY_CC1 = re.compile(r'-clang-vendor-feature=|-fno-odr-hash-protocols$')
 # pointers and vtables are signed. A kext built without it traps in the first Apple driver it calls. BTI as Apple's default.
 KERNEL_ABI = ['-D__PTRAUTH_INTRINSICS__=1', '-D__ptrauth_abi_version__=0', '-fptrauth-function-pointer-type-discrimination',
               '-Xclang', '-fptrauth-block-descriptor-pointers', '-Xclang', '-fno-assume-unique-vtables', '-mbranch-protection=bti']
+# The host tests of the drivers, compiled for this computer: both have 64 bits, but uint64_t is `unsigned long` here and `unsigned long long`
+# on a Mac, so every %llx of a driver is a format warning here. The driver's own compile checks its formats.
+HOST = ['-Wno-format']
 
 
 class Unsupported(Exception):
@@ -66,7 +69,7 @@ def clang_arguments(args):
             out.append(value)
             index += 1
     if '-apple-' not in target:
-        return out
+        return out + HOST if any(v.startswith('-W') and not v.startswith('-Wl,') for v in out) else out
     if not any(v in ('-target', '--target') or v.startswith('--target=') for v in out):
         out[:0] = ['-target', target]
     if target.startswith('arm64e') and ('-mkernel' in out or '-fapple-kext' in out):

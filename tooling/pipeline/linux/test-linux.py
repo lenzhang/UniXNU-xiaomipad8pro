@@ -77,6 +77,7 @@ class Tools(unittest.TestCase):
     def test_a_host_compile_is_untouched(self):
         args = ['-std=c++20', '-fsanitize=address,undefined', 'x.cpp', '-o', 'x']
         self.assertEqual(TOOL.clang_arguments(args), args)
+        self.assertEqual(TOOL.clang_arguments(['-Wall', '-Werror', *args]), ['-Wall', '-Werror', *args, '-Wno-format'])
 
     def test_xcrun_answers_for_both_sdks(self):
         self.assertEqual(self.run_tool('xcrun', '-sdk', 'macosx', '--show-sdk-path').strip(), str(self.top / 'sdk/MacOSX.sdk'))
