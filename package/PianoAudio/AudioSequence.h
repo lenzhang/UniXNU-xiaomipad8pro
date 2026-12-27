@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* The rule of every DSP exchange of PianoAudio (docs/drivers/audio.md 10.1: the DSP also runs the charger firmware and nothing restarts
  * it natively): one command at a time, each answer checked; at the first error (an answer with a non-zero status, a missing answer, the
  * DSP going down, the owner's abort, e.g. its watchdog) the steps already done are undone in reverse order, and the amplifiers are
@@ -53,6 +53,7 @@ struct ArSeq {
     unsigned done;           /* steps completed, forward */
     unsigned undo_next;      /* while unwinding: steps [0, undo_next) are still to undo */
     int local_pending;
+    int cleanup;            /* next open replaying DSP undo only */
     int dsp_down;            /* unwinding without the DSP: only local undos run */
     int timed_out_step;      /* the forward step that may have half run (no answer, a failed local action): undone too, or -1 */
     uint32_t pending_token, pending_opcode, pending_port;
@@ -62,6 +63,8 @@ struct ArSeq {
     unsigned answers, ignored, timeouts, undo_errors, locals;
 };
 
+void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, uint32_t prm_port, uint32_t token_base,
+                         void *context, uint32_t handle);
 void ar_seq_init(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, uint32_t prm_port, uint32_t token_base, void *context);
 #define AR_SEQ_TOKEN_SPAN 0x200u
 /* Runs local steps inline and returns the next packet to send (the sequence then waits for its answer), or 0: waiting, local

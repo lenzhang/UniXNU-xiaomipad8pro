@@ -9,3 +9,14 @@ flags=(-Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-r
 sed -n '/^OSArray \*PianoAudioDevice::controls() const {/,/^}/p' "$p/PianoAudioDevice.cpp" > "$build/controls.inc"
 c++ -std=c++20 "${flags[@]}" "$here/n49_source.cpp" -o "$build/source"
 "$build/source"
+python3 -B "$here/../../../tooling/firmware/make-fwset-header.py" --sets "$p/tests/fixtures/fwsets" --out-dir "$build"
+sources=(AudioLive AudioSpkProt AudioMicNs AudioVa AudioSession AudioAmps Fs19xx AudioSha256 AudioSequence PianoAudioReach PianoGpr AudioSafety AudioDspLink)
+objects=()
+for file in "${sources[@]/#/$p/}" "$build/PianoFwSets"; do
+    cc -std=c11 "${flags[@]}" -c "$file.c" -o "$build/${file##*/}.o"
+    objects+=("$build/${file##*/}.o")
+done
+for test in n49_reopen; do
+    cc -std=c11 "${flags[@]}" -I"$p/tests" "$here/$test.c" "${objects[@]}" -lm -o "$build/$test"
+    "$build/$test"
+done

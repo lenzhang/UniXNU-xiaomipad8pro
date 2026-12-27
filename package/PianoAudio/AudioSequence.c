@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 #include "AudioSequence.h"
 #include "PianoGpr.h"
 
@@ -7,6 +7,16 @@ void ar_seq_init(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, u
     for (unsigned i = 0; i < sizeof *s; ++i) ((uint8_t *)s)[i] = 0;
     s->steps = steps; s->count = count; s->port = port; s->prm_port = prm_port; s->token_base = token_base; s->context = context;
     s->state = ArSeqIdle; s->failed_step = -1; s->timed_out_step = -1;
+}
+
+void ar_seq_init_cleanup(ArSeq *s, const ArStep *steps, unsigned count, uint32_t port, uint32_t prm_port, uint32_t token_base,
+                         void *context, uint32_t handle)
+{
+    ar_seq_init(s, steps, count, port, prm_port, token_base, context);
+    s->handle = handle;
+    s->cleanup = 1;
+    s->done = s->undo_next = count;
+    s->state = ArSeqUnwinding;
 }
 
 const char *ar_seq_step_name(const ArSeq *s, int step)
@@ -68,6 +78,7 @@ static uint32_t next_step(ArSeq *s, uint8_t *out, uint32_t capacity)
             if (!out && !st->undo_local && st->undo && !s->dsp_down) return 0;
             --s->undo_next;
             if (st->undo_local) {
+                if (s->cleanup) continue; /* Local shutdown already ran before clocks were released. */
                 if (!s->local_pending) s->locals++;
                 const int r = st->undo_local(s);
                 s->local_pending = r == ArLocalPending;
@@ -156,6 +167,7 @@ void ar_seq_unsent(ArSeq *s)
 {
     if (s->state != ArSeqWaiting) return;
     if (s->pending_undo) {
+        if (s->cleanup) s->timeouts++; /* No answer possible. */
         s->undo_errors++;
         if (s->pending_opcode == AR_OP_MEM_UNMAP) s->mapping_uncertain = 1;
         s->state = ArSeqUnwinding;

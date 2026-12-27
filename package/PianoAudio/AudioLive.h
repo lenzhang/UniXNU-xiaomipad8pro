@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* PianoAudio's levels 8-10 (docs/drivers/audio.md section 8): the macOS devices on the DSP, after levels 4-6 passed in the same boot
  * (the session hands over the four amplifiers configured and powered down, the TDM pins muxed, the PCM streams through bypass and
  * the audio slice mapped: AudioSessionConfig.keep):
@@ -270,6 +270,7 @@ typedef struct {
 
 typedef struct {
     ArSeq seq;
+    uint32_t opened; /* request generation which owns this attempt */
     int active, in_flight, pending_step, pending_undo;
     int quiet;                           /* no line per command (the protection monitor every 2 s): only errors */
     uint32_t unsent, sent_at, queued_at;

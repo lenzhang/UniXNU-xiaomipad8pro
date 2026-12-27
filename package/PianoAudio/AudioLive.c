@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent */
 /* Levels 8-10, the macOS devices on the DSP: see AudioLive.h. */
 #include "AudioLive.h"
 #include "MicTopology.h"
@@ -283,7 +283,7 @@ void audio_live_running(AudioLiveShared *sh, int output, int input)
         audio_ring_reset(&sh->in);
         zero(&sh->input_hal, sizeof sh->input_hal);
         store(&sh->input_primed, 0);
-        ++sh->input_runs;
+        __atomic_add_fetch(&sh->input_runs, 1u, __ATOMIC_RELEASE);
     }
     if (output && !load(&sh->want_out)) {
         /* The engine is stopped here. Publish the old/new PCM boundary, never
@@ -629,7 +629,7 @@ const char *audio_live_state(int state)
     case LiveStarting: return "starting";
     case LiveRunning: return "running";
     case LiveStopping: return "stopping";
-    case LiveOff: return "OFF for this boot";
+    case LiveOff: return "OFF until reopen";
     default: return "?";
     }
 }
@@ -655,12 +655,18 @@ static const char *op_name(uint32_t op)
 /* ------------------------------------------------------------------------------------------------ the plans (one command at a time) */
 _Static_assert(SPK_MAX_STEPS <= AR_SEQ_TOKEN_SPAN / 2u, "speaker plan exceeds its token range");
 
+static uint32_t next_plan_token(AudioLive *l)
+{
+    const uint32_t token = l->plan_token;
+    l->plan_token += AR_SEQ_TOKEN_SPAN;
+    if (!l->plan_token) l->plan_token = 0x8000u;
+    return token;
+}
+
 static void plan_init(AudioLive *l, AudioLivePlan *p, const ArStep *steps, unsigned count, void *context)
 {
     /* Every graph attempt and monitor round gets its own range, including the undo tokens. */
-    ar_seq_init(&p->seq, steps, count, l->ports->apm, l->ports->prm, l->plan_token, context);
-    l->plan_token += AR_SEQ_TOKEN_SPAN;
-    if (l->plan_token == 0) l->plan_token = 0x8000u;
+    ar_seq_init(&p->seq, steps, count, l->ports->apm, l->ports->prm, next_plan_token(l), context);
     p->active = 1;
     p->in_flight = 0;
     p->unsent = 0;
@@ -832,6 +838,36 @@ static void plan_send(AudioLive *l, AudioLivePlan *p, uint32_t now)
     l->sends++;
 }
 
+/* Keep the exact retired plan (including optional modules and held-clock
+ * prefix) and its handle until every DSP undo has answered. Refusals for
+ * already closed graphs do not stop the walk. A missing MAP response
+ * gives us no handle to retire, so only link replacement can clear it. */
+static int reopen_plan(AudioLive *l, AudioLivePlan *p, uint32_t epoch, int wanted)
+{
+    ArSeq *s = &p->seq;
+    if (!p->active) {
+        if (!wanted || p->opened == epoch || l->sleeping || l->held || l->aborting) return 0;
+        p->opened = epoch;
+        if (!s->undo_errors && !s->mapping_uncertain && !s->mapping_live) return 1;
+        if ((s->mapping_uncertain || s->mapping_live) && !s->handle) return 0;
+        ar_seq_init_cleanup(s, s->steps, s->count, s->port, s->prm_port, next_plan_token(l), s->context, s->handle);
+        p->active = 1;
+    }
+    plan_send(l, p, l->now);
+    if (!plan_settled(p)) return 0;
+    p->active = 0;
+    LOG(l, "live: %s cleanup: %u undo errors, %u unanswered", p->name, s->undo_errors, s->timeouts);
+    if (s->timeouts || s->dsp_down || s->mapping_uncertain) return 0;
+    s->undo_errors = s->handle = 0;
+    return 1;
+}
+
+static uint32_t input_epoch(const AudioLiveShared *sh)
+{
+    return __atomic_load_n(&sh->input_runs, __ATOMIC_ACQUIRE) +
+           (sh->tap ? __atomic_load_n(&sh->tap->opens, __ATOMIC_ACQUIRE) : 0);
+}
+
 static int plan_receive(AudioLive *l, AudioLivePlan *p, const uint8_t *in, uint32_t n, uint32_t now)
 {
     if (!p->active || !p->in_flight) return 0;
@@ -879,6 +915,7 @@ static int path_idle(int state) {return state == LiveDown || state == LiveOff;}
 /* Before a path begins (who: "speaker" or "Mic"). 1: begin now (the hold is up, not asked for, or not possible); 0: wait for it. */
 static int hold_gate(AudioLive *l, const char *who)
 {
+    if (l->hold_failed == 2 && l->hplan.active) return 0;
     if (l->hold_mask) {
         if (l->hplan.seq.state == ArSeqUp && plan_settled(&l->hplan)) return 1;
         l->hold_demand = 1;   /* coming up (or going down): wait; hold_tick keeps it for this path once up */
@@ -889,7 +926,7 @@ static int hold_gate(AudioLive *l, const char *who)
     if (gen != l->hold_gen) {
         l->hold_gen = gen;
         if (l->hold_failed == 1) LOG(l, HOLD ": a new request: the failure of this boot is cleared");
-        if (l->hold_failed == 1) l->hold_failed = 0;   /* 2 (an undo failed: a vote may still be held) stays for the boot */
+        if (l->hold_failed == 1) l->hold_failed = 0;   /* 2 requires a cleanup walk */
     }
     const int want = load(&l->sh->duplex_hold);
     if (!want || l->hold_failed) return 1;
@@ -897,6 +934,7 @@ static int hold_gate(AudioLive *l, const char *who)
     unsigned count;
     const ArStep *steps = ar_va_hold_steps((unsigned)want, &count);
     if (!steps) return 1;
+    l->hplan.opened = input_epoch(l->sh);
     l->hold_mask = (unsigned)want;
     l->hold_demand = 1;
     l->hold_starts++;
@@ -929,7 +967,7 @@ static int hold_tick(AudioLive *l, uint32_t now)
         l->hold_failures++;
         LOG(l, HOLD ": the hold plan failed at %s (status %#x, %u undo errors): no hold %s; the paths start as without it",
             ar_seq_step_name(&l->hplan.seq, l->hplan.seq.failed_step), l->hplan.seq.error_status, l->hplan.seq.undo_errors,
-            l->hold_failed == 2 ? "for this boot" : "until a new request");
+            l->hold_failed == 2 ? "until cleanup" : "until a new request");
     }
     l->hplan.active = 0;
     l->hold_mask = 0;
@@ -1379,7 +1417,7 @@ static void spk_begin(AudioLive *l, uint32_t now)
 {
     l->amp_action = AmpNoAction;
     l->amp_start_failed = 0;
-    l->amp_epoch = l->ledger_epoch;
+    l->splan.opened = l->amp_epoch = l->ledger_epoch;
     ar_speaker_defaults(&l->speaker);
     l->spk_dma_offset = l->cfg.lpi_playback && !l->probe_only ? AUDIO_DMA_LPI_SPEAKER : AUDIO_DMA_SPEAKER;
     l->speaker.buffer_phys = l->ops.dma_phys + l->spk_dma_offset;
@@ -2013,6 +2051,12 @@ static void probe_tick(AudioLive *l, uint32_t now)
 static void spk_tick(AudioLive *l, uint32_t now)
 {
     probe_tick(l, now);
+    if (l->spk_state == LiveOff) {
+        if (l->amp_reset_unconfirmed || !reopen_plan(l, &l->splan, l->ledger_epoch, load(&l->sh->want_out))) return;
+        l->spk_state = LiveDown;
+        l->spk_plan_fails = l->late_stops = 0;
+        l->amp_epoch_pending = AUDIO_AMPS_ALL & ~l->amps->fault;
+    }
     switch (l->spk_state) {
     case LiveDown: {
         /* held, muted, zero volume or no device: the sound flag stays set, so play() wakes nobody until it is taken (the control, the device's
@@ -2122,7 +2166,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
             l->spk_state = LiveDown;
             return;
         }
-        LOG(l, "live: speaker: the plan failed at %s (status %#x): the speaker path is OFF for this boot",
+        LOG(l, "live: speaker: the plan failed at %s (status %#x): the speaker path is OFF until the next open",
             ar_seq_step_name(&l->splan.seq, l->splan.seq.failed_step), l->splan.seq.error_status);
         l->splan.active = 0;
         l->prot_active = 0;
@@ -2143,7 +2187,7 @@ static void spk_tick(AudioLive *l, uint32_t now)
         l->mip_active = 0;
         l->probe_only = l->probe_noamps = 0;  /* its undo (amplifiers off first) has run */
         if (!down) {
-            LOG(l, "live: speaker: undoing the plan failed (%u undo errors): the speaker path is OFF for this boot", l->splan.seq.undo_errors);
+            LOG(l, "live: speaker: undoing the plan failed (%u undo errors): the speaker path is OFF until the next open", l->splan.seq.undo_errors);
             l->spk_state = LiveOff;
         } else if (fallback && mip) {
             l->mip_why = l->prot_why ? l->prot_why : "an error";
@@ -2162,14 +2206,14 @@ static void spk_tick(AudioLive *l, uint32_t now)
             l->spk_state = LiveDown;
             store(&l->sh->sound, 0);
         } else if (reason == AudioGuardLate && ++l->late_stops >= AUDIO_LIVE_LATE_STOPS) {
-            LOG(l, "live: speaker: %u late stops: the speaker path is OFF for this boot", l->late_stops);
+            LOG(l, "live: speaker: %u late stops: the speaker path is OFF until the next open", l->late_stops);
             l->spk_state = LiveOff;
         } else if (reason == AudioGuardAmplifier) {   /* the ones that failed are in reset; what is left plays on */
             LOG(l, "live: speaker: down (an amplifier failed); it comes back with the next sound on slots %#x", amps_usable(l));
             l->spk_state = LiveDown;
             store(&l->sh->sound, 0);
         } else if (reason && reason != AudioGuardLate && reason != AudioGuardQuiet) {
-            LOG(l, "live: speaker: stopped by %s: the speaker path is OFF for this boot", audio_guard_reason(reason));
+            LOG(l, "live: speaker: stopped by %s: the speaker path is OFF until the next open", audio_guard_reason(reason));
             l->spk_state = LiveOff;
         } else {
             LOG(l, "live: speaker: down%s", reason ? " (it comes back with the next sound)" : "");
@@ -2330,6 +2374,7 @@ static void mic_begin(AudioLive *l)
     } else if (mode == MicNsFluence && quad && l->ns_ready) {
         LOG(l, NS ": quad capture keeps the passthrough (the Endfire device-pp is a two-channel model)");
     }
+    l->mplan.opened = input_epoch(l->sh);
     l->mic_starts++;
     const AudioMicRouteStatus route = audio_live_mic_route_status(l->sh);
     LOG(l, "mic-route1: start request %d applied %d gen %u run %u", route.requested, route.applied, route.generation, l->mic_starts);
@@ -2621,17 +2666,21 @@ static void capture_tick(AudioLive *l, uint32_t now)
 static void mic_tick(AudioLive *l, uint32_t now)
 {
     if (!l->cfg.mic) return;
+    if (l->hold_failed == 2 && path_idle(l->mic_state)) {
+        /* A previous hold may still own a vote. Replay just that prefix
+         * before the next capture graph can take any of its clocks. */
+        if (!reopen_plan(l, &l->hplan, input_epoch(l->sh), mic_wanted(l->sh))) return;
+        l->hold_failed = 0;
+    }
+    if (l->mic_state == LiveOff) {
+        if (!reopen_plan(l, &l->mplan, input_epoch(l->sh), mic_wanted(l->sh))) return;
+        l->mic_state = LiveDown;
+        l->mic_late_stops = 0;
+        __atomic_fetch_or(&l->sh->mic_control, MicGraphReleased, __ATOMIC_RELEASE);
+    }
     switch (l->mic_state) {
     case LiveDown:
         if (l->sleeping || l->aborting) return;
-        if (l->hold_failed == 2) {
-            /* An unacknowledged PRM release can still own the Mic's votes. */
-            l->mic_state = LiveOff;
-            store(&l->sh->input_fault, 1);
-            __atomic_fetch_and(&l->sh->mic_control, ~(uint64_t)MicGraphReleased, __ATOMIC_ACQ_REL);
-            LOG(l, HOLD ": Mic unavailable: shared VA clock ownership is uncertain");
-            return;
-        }
         mic_apply_pending(l);
         if (l->held || !mic_wanted(l->sh)) return;
         if (!hold_gate(l, "Mic")) return;   /* duplex-hold1: the held clocks first */
@@ -2662,7 +2711,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
             mic_window_end(l, "ns-fallback", now);
             if (!down) {
                 LOG(l, NS ": the device-pp plan failed at %s (status %#x) and its unwind was not clean (%u undo errors, the mapping "
-                    "%s): the mic path is OFF for this boot — no passthrough retry on top of the uncertain ownership; a new "
+                    "%s): the mic path is OFF until the next open — no passthrough retry on top of the uncertain ownership; a new "
                     "machdep.piano_audio_mic_ns request clears the fallback", at, l->mplan.seq.error_status, l->mplan.seq.undo_errors,
                     l->mplan.seq.mapping_uncertain ? "uncertain" : "known");
                 l->mic_state = LiveOff;
@@ -2677,7 +2726,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
             } else l->mic_state = LiveStopping;   /* finish releasing the control gate on the next tick */
             return;
         }
-        LOG(l, "live: mic: the capture plan failed at %s (status %#x): the mic path is OFF for this boot",
+        LOG(l, "live: mic: the capture plan failed at %s (status %#x): the mic path is OFF until the next open",
             ar_seq_step_name(&l->mplan.seq, l->mplan.seq.failed_step), l->mplan.seq.error_status);
         l->mplan.active = 0;
         l->mic_state = LiveOff;
@@ -2702,7 +2751,7 @@ static void mic_tick(AudioLive *l, uint32_t now)
         else l->mic_state = LiveDown;
         l->ns_running = 0;
         if (!mic_wanted(l->sh) || l->sleeping) l->ns_restart = 0;
-        LOG(l, "live: mic: %s", l->mic_state == LiveOff ? "the mic path is OFF for this boot" : "down");
+        LOG(l, "live: mic: %s", l->mic_state == LiveOff ? "the mic path is OFF until the next open" : "down");
         LOG(l, "mic release: run %u down %d va %d retired-handle %#x undo-errors %u route %d gen %u", l->mic_starts, down, l->va_on,
             l->mplan.seq.handle, l->mplan.seq.undo_errors, l->mic_route, l->mic_route_generation);
         if (l->mic_state == LiveDown && !l->va_on && !l->sleeping && !l->aborting)
@@ -3052,6 +3101,9 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
         l->mic_state != LiveStarting && l->mic_state != LiveRunning && l->mic_state != LiveStopping && !l->hold_mask)
         finish(l, now_ms);
     if (l->finished) return 0;
+    /* A stop/start can arrive while the old graph is still closing. */
+    if ((old_spk_state != LiveOff && l->spk_state == LiveOff && out && l->splan.opened != epoch) ||
+        (old_mic_state != LiveOff && l->mic_state == LiveOff && mic_wanted(l->sh) && l->mplan.opened != input_epoch(l->sh))) return 1;
     if (l->sleep_failed) audio_live_sleep_fail(l);
     if (l->sleeping && !l->parked) (void)audio_live_parked(l);
     l->done_batch = 0;
