@@ -17,7 +17,7 @@ void expect(unsigned got, unsigned wanted, int line)
 
 // A busy task has just migrated. Its frequency-invariant history is high,
 // but its current run is too short for any saturation floor.
-void highPowerDemand(bool battery)
+void highPowerDemand(bool battery, bool partial = false)
 {
   gT->cpuPauseScheduler(w.now);
   auto &p = gT->cpuPolicy_;
@@ -31,16 +31,17 @@ void highPowerDemand(bool battery)
   p.loadTick = false;
   EXPECT(p.fullNow && p.schedutil && !p.perfMax, true);
   auto &sched = gT->sched_;
-  const uint32_t wanted[] = {3532800, battery ? 4089600u : 4320000u};
+  // 70% invariant work / 0.8 = 87.5% of peak, rounded up to delivered OPPs.
+  const uint32_t wanted[] = {partial ? 3321600u : 3532800u, partial ? 3801600u : battery ? 4089600u : 4320000u};
   for (unsigned d = 0; d < 2; ++d) {
     auto &ds = sched.domains[d];
     ds.idleSinceUpdate = true;
     auto &core = sched.cores[d ? 6 : 0];
     core.running = true;
     core.stamp = core.runStart = w.now;
-    core.fi = schedutil::kUtilOne * 4 / 5 + 1;
+    core.fi = schedutil::kUtilOne * (partial ? 7 : 8) / 10 + 1;
     const auto request = gT->cpuPlanDomain(d, p, {});
-    EXPECT(kMhz[d][request.ceiling], wanted[d]);
+    EXPECT(kMhz[d][request.ceiling], d ? (battery ? 4089600 : 4320000) : 3532800);
     EXPECT(kMhz[d][request.target], wanted[d]);
   }
   gT->cpuResumeScheduler(false, false);
@@ -52,14 +53,181 @@ void highPowerDemand(bool battery)
     EXPECT(schedTarget(sched, ds, ds.policy, w.now), ds.policy.floor);
   }
 }
+
+// Drive the comfort table explicitly. The daily skin envelope uses a
+// different temperature and has no step at 15 C.
+void sceneLimits()
+{
+  using namespace perf;
+  gT->cpuPauseScheduler(w.now);
+  auto &p = gT->cpuPolicy_;
+  p.profile = Profile::balanced;
+  p.highNow = p.envOn = false;
+  p.scene = sceneFor(false);
+  p.pstate = PowerState::acStrong;
+  p.power = gT->power_ = PowerSource::external;
+  p.bk = BoostKind::none;
+  p.launchNs = p.now = w.now;
+  gT->skin_ = {true, 15000, kSkinMask};
+  for (unsigned d = 0; d < 2; ++d) {
+    gT->skinCaps_[d].update(d, gT->skin_);
+    auto &g = gT->governor_[d];
+    const auto ceiling = [&] {
+      gT->cpuConfigureDomain(d, p);
+      return g.khz(g.ceiling(p.power));
+    };
+    const unsigned normal = d ? 3072000 : 2745600, launch = d ? 4089600 : 2745600;
+    EXPECT(ceiling(), normal);
+    for (const auto ms : {gArgs.burstMs, gArgs.launchMs}) {
+      const auto end = p.launchNs + ms * kMs;
+      p.bk = boostAt(end - 1, p.launchNs, ms, 0, 0);
+      EXPECT(ceiling(), launch);
+      EXPECT(g.khz(g.floorLevel()), launch);
+      p.bk = boostAt(end, p.launchNs, ms, 0, 0);
+      EXPECT(ceiling(), normal);
+      EXPECT(g.khz(g.floorLevel()) < launch, true);
+    }
+    p.pstate = PowerState::lowPower;
+    p.power = profilePower(gT->power_, Profile::saver);
+    EXPECT(ceiling(), d ? 1958400 : 1555200);
+    p.power = PowerSource::external;
+    p.pstate = PowerState::acStrong;
+    p.envOn = true;
+    gT->envCaps_[d].update(d, true, 36000);
+    EXPECT(ceiling(), d ? 4320000 : 3532800);
+    gT->envCaps_[d].update(d, false, 0);
+    EXPECT(ceiling(), d ? 1017600 : 748800);
+    gT->envCaps_[d].update(d, true, 36000);
+    p.envOn = false;
+  }
+}
+
+void protection()
+{
+  perf::WaltCore core;
+  EXPECT(core.push(perf::workKhz(800, 3072000)), 2457600);
+  EXPECT(core.push(0), 1228800);
+  EXPECT(core.push(0, true), 0);
+  for (bool proportional : {false, true}) {
+    Governor g;
+    g.init(CpuMode::govern, {}, kMhz[1].data(), kMhz[1].size(), 13, 0);
+    g.setRuntimeCaps(false, 0, 4320000, true);
+    g.setProportionalJunction(proportional);
+    g.setJunctionStages(clusterJunctionStages(1, cpuJunctionTrips({}, 95, true, 0)));
+    g.thermal({true, -100, -20, false, 850}, 1000);
+    EXPECT(g.khz(g.tick({800, PowerSource::external, 2457600})), 3072000);
+    g.thermal({false, 0, 0, false}, 1005);
+    EXPECT(g.khz(g.tick({1000, PowerSource::external, 4320000})), 1017600);
+  }
+  // A different bin cannot acquire a missing top row.
+  Governor shorter;
+  shorter.init(CpuMode::govern, {}, kMhz[1].data(), 14, 13, 0);
+  shorter.setRuntimeCaps(false, 0, 4320000, true);
+  EXPECT(shorter.khz(shorter.tick({1000, PowerSource::external, 4320000})), 4089600);
+}
+
+void refusal()
+{
+  auto &p = gT->cpuPolicy_;
+  p.highNow = true;
+  p.profile = Profile::performance;
+  p.scene = perf::sceneFor(true);
+  auto &g = gT->governor_[1];
+  const auto top = gT->cpuPlanDomain(1, p, {}).ceiling;
+  EXPECT(g.khz(top), 4320000);
+  // A 4320 request with two settled 4089.6 samples leads to one mailbox
+  // reassertion. A denial must hold when callbacks resume in *this* pass.
+  w.strict = true;
+  gT->readback_[1].accepted(top, w.now - 3 * kSec);
+  auto &ch = gT->channel_;
+  auto ring = ch.io.ring;
+  ch.io.ring = [](void *) {
+    const auto msg = scmi::decodeHeader(w.shm()[scmi::kHeader / 4]).message;
+    if (msg == scmi::kLevelGet) w.reply(0, {13});
+    else {
+      EXPECT(msg, scmi::kLevelSet);
+      EXPECT(w.shm()[scmi::kPayload / 4 + 1], 15);
+      w.reply(-3, {});
+    }
+    w.shm()[scmi::kChanStatus / 4] = scmi::kStatusFree;
+  };
+  gT->fwAtNs_[1] = 0;
+  EXPECT(gT->cpuReadback(1, w.now - 2 * kSec, p.power, top), false);
+  EXPECT(gAboveRefused[1], false);
+  EXPECT(gPd[1].fwKhz, 4089600);
+  EXPECT(gT->cpuReadback(1, w.now, p.power, top), false);
+  ch.io.ring = ring;
+  EXPECT(gAboveRefused[1], true);
+  EXPECT(gT->readback_[1].requested(), top);
+  EXPECT(gT->retry_[1].uncertain(), false);
+  gT->cpuResumeScheduler(false, false);
+  const auto &policy = gT->sched_.domains[1].policy;
+  EXPECT(policy.enabled, true);
+  EXPECT(g.khz(policy.ceiling), 4089600);
+  gT->cpuPauseScheduler(w.now);
+  gT->cpuConfigureDomain(1, p);
+  EXPECT(g.khz(g.ceiling(p.power)), 4089600);
+}
+
+void invalidRange()
+{
+  scmi::FastChannelDesc desc{};
+  desc.valid = true;
+  desc.chanSize = 4;
+  unsigned maps = 0;
+  for (auto addr : {scmi::kMboxRx, scmi::kSramBase + scmi::kSramBytes - 2, UINT64_MAX - 1}) {
+    desc.chanAddr = addr;
+    uint64_t refused = 0;
+    const auto fc = scmi::mapFastChannel(desc, [&](uint64_t, uint32_t) { ++maps; return uintptr_t(0); },
+                                        [](uint64_t) {}, refused);
+    EXPECT(!fc.ready() && refused == addr, true);
+  }
+  EXPECT(maps, 0);
+}
+
+// W-245. Lose the reply to an emergency downvote. The FastChannel word
+// must be issued in that pass without treating the write as confirmation.
+void missedDeadline()
+{
+  auto &ch = gT->channel_;
+  const uint64_t start = w.now;
+  const auto lowerings = gFcLowered;
+  const auto lost = ch.unanswered;
+  w.level[1] = 13;
+  w.lateNs = kSec;
+  gT->cpuApply(1, 0, start, 0);
+  EXPECT(ch.lastError == scmi::kErrTimeout, true);
+  EXPECT(ch.unanswered - lost, 1);
+  EXPECT(w.now - start >= ch.replyWaitUs * kUs && w.now - start < (ch.replyWaitUs + 1000) * kUs, true);
+  EXPECT(gFcLowered - lowerings, 1);
+  EXPECT(w.fcNext[1], 0);
+  EXPECT(gT->retry_[1].uncertain(), true);
+  EXPECT(gT->retry_[1].exceedsCeiling(0, 0), true);
+  w.run(w.now + 10 * kMs);
+  EXPECT(w.level[1], 0);
+  EXPECT(w.replyAt > w.now, true);
+  gT->cpuApply(1, 13, w.now, 13);
+  EXPECT(gT->readback_[1].requested(), 0);
+  EXPECT(gT->retry_[1].uncertain(), true);
+}
 }  // namespace
 
 int main()
 {
+  Result result{};
+  gResult = &result;
   boot();
   loop(w.now + 1500 * kMs);
   highPowerDemand(false);
   highPowerDemand(true);
+  highPowerDemand(true, true);
+  sceneLimits();
+  protection();
+  invalidRange();
+  refusal();
+  missedDeadline();
+  if (result.failed[0]) std::printf("model failure: %s\n", result.failed);
+  EXPECT(result.failed[0], 0);
   std::printf("scene: %u checks, %u failures\n", sceneChecks, failures);
   return failures != 0;
 }

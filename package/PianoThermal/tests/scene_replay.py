@@ -19,7 +19,7 @@ def main():
         if built.returncode:
             raise SystemExit(built.stdout)
         replay = out / "thermal_stall"
-        subprocess.run([replay], check=True)
+        raise SystemExit(subprocess.run([replay]).returncode)
 
 
 if __name__ == "__main__":
