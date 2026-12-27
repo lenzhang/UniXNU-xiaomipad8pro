@@ -582,6 +582,24 @@ static void outstandingDmaAtSleepAndOff()
   CHECK(restart() == 8000 && machine.freedLive == 0);
 }
 
+static void ownerKeptUnderLivePin()
+{
+  // Level 2 fails and WLAN_EN does not go low. Bluetooth, going to sleep, must not find itself the last owner.
+  gArgs.release = 1;
+  bluetoothOn();
+  machine.stuck = true;
+  machine.powerUpAnswer = -7;
+  CHECK(pass(2, true));
+  CHECK(wlanEnHigh() && (railState & PIANO_WCN_WLAN) && gChipHeld);
+  machine.btEnHigh = false;
+  piano_wcn_rails_put(&bluetooth, PIANO_WCN_BT | PIANO_WCN_RELEASE);
+  CHECK(machine.cutsUnderPins == 0 && railsUp());
+  // The pin follows at last: the power-down gives the owner up, and only then may the rails go.
+  at(20000, [] { machine.stuck = false; });
+  const int64_t w = restart();
+  CHECK(w >= 19000 && w <= 21000);
+  CHECK(!(railState & PIANO_WCN_CLIENTS) && machine.cutsUnderPins == 0);
+}
 static void ownerDroppedWhenOff()
 {
   bluetoothOn();
@@ -827,6 +845,7 @@ int main()
     {"a stop during the calibration", calibrationStopped},
     {"a timeout with outstanding DMA", outstandingDma},
     {"sleep and OFF with outstanding DMA", outstandingDmaAtSleepAndOff},
+    {"WLAN_EN stuck high after level 2: the rails stay owned", ownerKeptUnderLivePin},
     {"level 2 failed with both pins low: the owner bit goes", ownerDroppedWhenOff},
     {"OFF and ON during Bluetooth", toggleDuringBluetooth},
     {"sleep and wake during a back-off, Personal and Enterprise", sleepDuringBackoff},
