@@ -370,9 +370,12 @@ hardware. The values (`BatteryMap.h`, host-tested in `tests/battery_host.cpp`):
 | `ExternalConnected`, `ExternalChargeCapable` | a source's Rp on the Type-C port (else, without the port view, a charging battery) |
 | `IsCharging`, `FullyCharged` | on power and the packs take current / both report FC or 100 % |
 | `TimeRemaining`, `AvgTimeToEmpty`, `AvgTimeToFull` | minutes from the charge and the average current; 65535 when it cannot be computed |
-| `AdapterDetails` | Type-C family, 5 V, the Rp current, watts |
+| `AdapterDetails`, `AppleRawAdapterDetails` | the held USB PD contract and the source's offers (`UsbHvcMenu`), else the raised input or the Rp current; the second is an array of the same dictionary; both empty without a source |
+| `PowerTelemetryData` | measured input voltage, current and power, signed `BatteryPower` (positive into the packs) and `SystemLoad`, in mV, mA and mW |
+| `BatteryData` | the pack's charge, capacities, cycles and temperature; the same on the one `AppleSmartBatteryPack` and its one `AppleSmartBatteryBank` |
+| `TelemetryValid` | false after a lost or implausible reading or a lost charger link: the live values are cleared, the capacities stay |
 | `ChargerData` | `IsCharging`, `NotChargingReason`, `SlowChargingReason` (below; `ChargerData.h`) |
-| `AtWarnLevel`, `AtCriticalLevel` | always false |
+| `AtWarnLevel`, `AtCriticalLevel` | the reserve at 10 % and 2 % (Low charge, below) |
 
 **ChargerData, the root domain's AC adaptor and the AC debounce (2026-12-13, `[PianoAcSyncV1]`; host-tested in
 `tests/chargerdata_acsync_host.cpp`, not run on the tablet).** Clean-room from the behaviour the BSD-2-Clause-Patent UniXNU-sheng
@@ -380,11 +383,11 @@ port shows (its `ChargerData` dictionary, its root-domain AC sync and its AC deb
 
 - `ChargerData` (`ChargerData.h`) explains a connected source that does not charge, so powerd and the menu bar no longer have only
   a bare "AC attached; not charging". `NotChargingReason` (0 while charging or on battery): `0x8` the charge pause (`cfg.pause`),
-  `0x400000` the charge limit's SoC hold (stop 80 / resume 75 or the user's limit; the policy itself is unchanged), `0x2` a
+  `0x01000000` (bit 24, powerd's own) the charge limit's SoC hold (stop 80 / resume 75 or the user's limit; the policy itself is unchanged), `0x2` a
   temperature stop or a board thermistor holding the input (connector >= 60 degC: 100 mA; charger >= 85 degC: 500 mA), `0x4` the
   charging restart (`cfg.kick`) with the enable at 0, `0x1` anything else. `SlowChargingReason` (charging only): `0x1` a board
-  thermistor caps the input, `0x2` an SDP computer port (the 500 mA row). The values are this driver's; one value, the highest-priority
-  reason, in that order.
+  thermistor caps the input, `0x2` an SDP computer port (the 500 mA row). The other values are this driver's; one value, the
+  highest-priority reason, in that order.
 - `piano-power-ps-acsync` (default 1) tells `IOPMrootDomain` the published external power: `receivePowerNotification(
   kIOPMSetACAdaptorConnected | kIOPMSetValue)` on power, `kIOPMSetACAdaptorConnected` alone on battery (`IOPMPrivate.h`; xnu's
   handler takes `acAdaptorConnected = (msg & kIOPMSetValue) != 0`). The kernel starts with `acAdaptorConnected = true`, so a tablet
@@ -407,6 +410,12 @@ only after the first gauge reading, with its values already in the registry, so 
 a negative pack current with no charging must persist for 30 seconds first. At or below 10% it then publishes
 `ExternalConnected=false` until charging or disconnection. `AppleRawExternalConnected` still shows the port.
 The optional display floor does not change the reserve decision. Gauge errors mark telemetry stale.
+A change of supply, charging, percentage, hold, warning or critical level is announced at once, other readings
+at most once a second.
+
+**Charge limit.** The limit is the same worker transaction from every side: `ShipChargeLimitData`, the SMC key `BSCL`
+and the two-byte SMC key `CHLS` (`SmcChargeLimit.h`; 0 or 100 releases it, 55 to 100 stops there; platform clients with
+the SMC and `soc-limit` entitlements only). `CHLS` reads back what the worker applied (`PianoCHLS`).
 
 **Emergency sleep and shutdown.** With the daily sleep profile and `piano-power-crit=2` (default), the worker
 arms 0088's 60 second battery check at critical and signals the root domain. Patch 0188 requests emergency sleep
