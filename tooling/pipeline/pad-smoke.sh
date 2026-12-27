@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# pad-smoke.sh PAD IMAGE NEW_KERNEL INSTALLED_KERNEL OUT: ten minutes of a new kernel from RAM, before it may be written to a disk.
-# Rows, once each: boot, cpus, sound, wifi, display, sleep. The installed system is booted again whatever they say.
-# PIPE_DESKTOP=0: the installed userland speaks the older GPU ABI, so this boot has no desktop: display and sleep are not run.
+# pad-smoke.sh PAD IMAGE NEW_KERNEL INSTALLED_KERNEL OUT: a new kernel from RAM. PIPE_TRIAL=1: the 90 s trial (rows boot, cpus and
+# desktop only; the image resets itself to the bootloader at 90 s). Without it: the ten-minute smoke (boot, cpus, sound, wifi,
+# display, sleep). The installed system is booted again whatever they say.
+# PIPE_DESKTOP=0: the installed userland speaks the older GPU ABI, so this boot has no desktop: desktop (or display and sleep) not run.
 # Exit 0: every row passed. 1: a row did not. Both with the pad back on its installed system. 9: it is not back.
 set -uo pipefail
 PAD=${1:?usage: pad-smoke.sh PAD IMAGE NEW_KERNEL INSTALLED_KERNEL OUT}; IMAGE=${2:?}; NEW=${3:?}; OLD=${4:?}; OUT=${5:?}
@@ -25,6 +26,33 @@ rows() {   # the measured rows of the private row scripts
         timeout 700 bash "$PIPE_ROWS/r94.sh" "$PAD" "$OUT/r94" new "$@" 2>>"$OUT/r94.err" | grep '^ROW' >> "$OUT/rows.txt"; }
 
 [[ $(kernel) == "$OLD" ]] || { log "$PAD runs $(kernel), not its installed kernel $OLD: nothing done"; exit 1; }
+if [[ ${PIPE_TRIAL:-0} == 1 ]]; then
+    # 90 s trial: desktop and 8 CPUs only; the image was built with piano-reset-after=90 and resets itself to ABL.
+    to_fastboot smoke || { row FAIL boot 'the bootloader was not reached'; back 1; }
+    capture smoke; start=$SECONDS
+    timeout 600 "$PIPE_FASTBOOT" -s "$SER" boot "$IMAGE" > "$OUT/fastboot.txt" 2>&1 || { row FAIL boot "fastboot boot: $(tail -1 "$OUT/fastboot.txt")"; back 1; }
+    a=""
+    for i in $(seq "$(tries 120)"); do
+        a=$(T=10 U 'echo "$(sysctl -n kern.uuid) $(sysctl -n kern.bootargs | grep -c piano-reset-after=) $(sysctl -n hw.activecpu)"' 2>/dev/null | tr -d '\r')
+        [[ -n $a ]] && break
+        nap 3
+    done
+    [[ $a == "$NEW 1 "* ]] || { row FAIL boot "want kernel $NEW from RAM, got [${a:-no answer in 6 min}]"; back 1; }
+    row PASS boot "ssh after $((SECONDS - start)) s"
+    [[ $a == *' 8' ]] && row PASS cpus '8 of 8' || row FAIL cpus "${a##* } of 8"
+    if [[ ${PIPE_DESKTOP:-1} == 1 ]]; then
+        login smoke; if has_desktop; then row PASS desktop 'uid, WindowServer, Finder'; else row FAIL desktop "uid, WindowServer, Finder: $(desktop)"; fi
+    else row INFO desktop 'not run: the GPU ABI changes with this build'; fi
+    need='boot cpus'; [[ ${PIPE_DESKTOP:-1} != 1 ]] || need="$need desktop"
+    missing=""; for name in $need; do grep -q "^ROW PASS $name:" "$OUT/rows.txt" || missing="$missing $name"; done
+    if [[ -n $missing ]] || grep -q '^ROW FAIL' "$OUT/rows.txt"; then
+        log "trial not passed:${missing:-} $(grep '^ROW FAIL' "$OUT/rows.txt" | cut -d: -f1 | cut -d' ' -f3 | tr '\n' ' ')"; back 1
+    fi
+    dl=$((SECONDS + 120))
+    until in_fastboot; do (( SECONDS < dl )) || { row FAIL boot 'the RAM image did not reset to ABL within 120 s'; back 1; }; nap 5; done
+    log "$PAD RAM trial passed and reset to ABL ($((SECONDS - start)) s)"
+    back 0
+fi
 to_fastboot smoke || { row FAIL boot 'the bootloader was not reached'; back 1; }
 capture smoke; start=$SECONDS
 timeout 600 "$PIPE_FASTBOOT" -s "$SER" boot "$IMAGE" > "$OUT/fastboot.txt" 2>&1 || { row FAIL boot "fastboot boot: $(tail -1 "$OUT/fastboot.txt")"; back 1; }

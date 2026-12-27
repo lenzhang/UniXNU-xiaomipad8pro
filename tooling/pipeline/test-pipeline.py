@@ -392,9 +392,9 @@ class Install(unittest.TestCase):
         self.entry = {'kernel': {'uuid': 'NEW'}, 'stage_sums_sha256': 'S', 'installed_predecessor': {'kernel': {'uuid': 'OLD'}, 'kit': '/old'}}
         self.manifest = {'commit': 'c' * 40, 'kernel': {'sha256': 'k' * 64}}
 
-    def go(self, answers, image=None, desktop=True, wrote=False):
+    def go(self, answers, image=None, desktop=True, wrote=False, extra=None):
         """(good, text, scripts run, lock given back, the kit recorded as installed)"""
-        ran, test = [], self
+        ran, test, calls = [], self, []
         if wrote:
             (self.top / 'evidence/install/install.log').write_text('maint-boot\n')
 
@@ -403,11 +403,60 @@ class Install(unittest.TestCase):
 
             def run(self, name, *args, **more):
                 ran.append(name)
+                calls.append((name, args, more))
                 return answers.get(name, 0), name
         with self.tool.Lock(self.top / 'pad1.lock', 'me', 0) as lock:
             good, text = self.tool.on_tablet(self.site, Fake(), lock, None, self.manifest, self.top / 'kit', self.entry, image, desktop)
         record = self.top / 'installed/pad1.json'
+        self.calls = calls
         return good, text, ran, not lock.path.exists(), json.loads(record.read_text())['kit'] if record.is_file() else None
+
+    def run_install(self, **options):
+        """Run the real install() over stand-ins; (ran scripts, smoke_image calls, calls with their extra env)."""
+        ran, images, calls = [], [], []
+        self.site = mock.Mock(work=self.top, repo=self.top)
+        self.site.build_env.return_value = {}
+        self.site.pad.return_value = {'id': 'abcd1234'}
+        self.site.section.return_value = {'locks': str(self.top), 'evidence': str(self.top / 'evidence')}
+        entry = {'esp': {'image': 'new.img', 'sha256': 'n'}, 'kernel': {'uuid': 'NEW'}, 'new_kernel': True, 'path': 'kit',
+                 'stage_sums_sha256': 'S',
+                 'installed_predecessor': {'esp': {'image': 'old.img', 'sha256': 'o'}, 'kernel': {'uuid': 'OLD'}, 'kit': '/old'}}
+        manifest = {'commit': 'c' * 40, 'kernel': {'sha256': 'k' * 64}, 'pads': {'pad1': entry}}
+        folder = self.top / 'ready'
+        (folder / 'kit/metal/NativeAdrenoMetal6.bundle').mkdir(parents=True)
+        (folder / 'manifest.json').write_text(json.dumps(manifest))
+
+        class Fake:
+            pad, evidence, dry = 'pad1', self.top / 'evidence', False
+
+            def run(self, name, *args, **more):
+                ran.append(name)
+                calls.append((name, args, more))
+                return 0, name
+        with mock.patch.object(self.tool, 'find', return_value=(folder, manifest)), \
+                mock.patch.object(self.tool, 'check', return_value=(folder / 'kit', entry)), \
+                mock.patch.object(self.tool, 'ledger', return_value={'image': 'old.img', 'sha256': 'o'}), \
+                mock.patch.object(self.tool, 'same_abi', return_value=True), \
+                mock.patch.object(self.tool, 'smoke_image', side_effect=lambda *a, **k: images.append((a, k)) or {'image': 'i'}), \
+                mock.patch.object(self.tool, 'Tablet', return_value=Fake()):
+            self.tool.install(self.site, 'pad1', None, False, **options)
+        return ran, images, calls
+
+    def test_default_install_runs_no_ram_smoke_or_rollback(self):
+        ran, images, calls = self.run_install()
+        self.assertEqual((ran, images), (['install', 'gate'], []), 'the default install boots no RAM image')
+        self.assertNotIn('trial', [c[2].get('PIPE_TRIAL') for c in calls])
+        (self.top / 'installed/pad1.json').unlink(missing_ok=True)
+        self.assertEqual(self.go({'install': 1, 'judge': 1}, wrote=True)[2:], (['install', 'judge'], False, None))
+        import shutil
+        shutil.rmtree(self.top / 'pad1.lock')
+        self.assertEqual(self.go({'gate': 1, 'judge': 1}, wrote=True)[2:4], (['install', 'gate', 'judge'], False))
+
+    def test_ram_trial_90s_is_opt_in(self):
+        ran, images, calls = self.run_install(ram_trial=True)
+        self.assertEqual((ran, len(images)), (['smoke', 'install', 'gate'], 1))
+        self.assertEqual(calls[0][1][:3], ('i', 'NEW', 'OLD'))
+        self.assertEqual(calls[0][2].get('PIPE_TRIAL'), 1)
 
     def test_green(self):
         kit = str(self.top / 'kit')
@@ -415,9 +464,10 @@ class Install(unittest.TestCase):
         good, text, ran, free, _ = self.go({}, image={'image': 'i'})
         self.assertEqual((good, ran, free), (True, ['smoke', 'install', 'gate'], True))
         self.assertTrue((self.top / f"smoke/passed-pad1-{'k' * 16}.json").is_file())
-        self.assertIn('display and sleep not run', self.go({}, image={'image': 'i'}, desktop=False)[1])
+        self.assertEqual(self.calls[0][2].get('PIPE_TRIAL'), 1)
+        self.assertIn('desktop not run', self.go({}, image={'image': 'i'}, desktop=False)[1])
 
-    def test_a_red_smoke_installs_nothing(self):
+    def test_a_red_trial_installs_nothing(self):
         self.assertEqual(self.go({'smoke': 1}, image={'image': 'i'})[2:], (['smoke'], True, None))
         self.assertEqual(self.go({'smoke': 9}, image={'image': 'i'})[2:], (['smoke'], False, None))
 
@@ -426,14 +476,11 @@ class Install(unittest.TestCase):
         self.assertEqual((good, ran, free, kit), (False, ['install'], True, None))
         self.assertIn('REFUSED', text)
 
-    def test_only_an_unusable_written_pad_is_rolled_back(self):
-        self.assertEqual(self.go({'install': 1, 'judge': 1})[2:], (['install', 'judge'], False, None))
-
-    def test_rolled_back(self):
-        self.assertEqual(self.go({'install': 1, 'judge': 1}, wrote=True)[2:], (['install', 'judge', 'rollback'], True, '/old'))
-
-    def test_a_failed_rollback_keeps_the_lock(self):
-        self.assertEqual(self.go({'install': 1, 'judge': 1, 'rollback': 1}, wrote=True)[2:4], (['install', 'judge', 'rollback'], False))
+    def test_bad_install_is_left_as_it_is(self):
+        for wrote in (False, True):
+            self.assertEqual(self.go({'install': 1, 'judge': 1}, wrote=wrote)[2:], (['install', 'judge'], False, None))
+            import shutil
+            shutil.rmtree(self.top / 'pad1.lock')
 
     def test_usable_after_a_failed_install_waits_for_a_decision(self):
         self.assertEqual(self.go({'install': 1, 'judge': 0}, wrote=True)[2:4], (['install', 'judge'], False))
@@ -441,10 +488,7 @@ class Install(unittest.TestCase):
     def test_a_red_gate_on_a_usable_pad_stays_installed(self):
         good, text, ran, free, kit = self.go({'gate': 1})
         self.assertEqual((good, ran, free, kit), (False, ['install', 'gate', 'judge'], True, str(self.top / 'kit')))
-        self.assertEqual(self.go_red_gate_unusable(), ['install', 'gate', 'judge', 'rollback'])
-
-    def go_red_gate_unusable(self):
-        return self.go({'gate': 1, 'judge': 1})[2]
+        self.assertEqual(self.go({'gate': 1, 'judge': 1})[2:4], (['install', 'gate', 'judge'], False))
 
     def test_somebody_elses_lock_is_left_alone(self):
         import pipelib

@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Install a ready build on one tablet: the only way an agent does it.
 
-    install padN [SHA]            SHA: a ready build (default: the newest)
-    install padN [SHA] --dry-run  everything up to the first tablet command, then the commands
+    install padN [SHA]                SHA: a ready build (default: the newest)
+    install padN [SHA] --ram-trial-90s  first boot the new kernel from RAM for 90 s (desktop and 8 CPUs); no routine RAM smoke
+    install padN [SHA] --dry-run      everything up to the first tablet command, then the commands
 
-Checks the build, takes the tablet's lock, proves a new kernel from RAM once, installs through the kit's rehearsed installer, runs the
-installed gate once, and prints one result line. An install that leaves the tablet unusable is rolled back. The lock is given back when
-the tablet is proven on one of the two systems, else it stays held and the line says so. docs/pipeline.md.
+Checks the build, takes the tablet's lock, installs directly through the kit's rehearsed installer, runs the installed gate once,
+prints one result line, and gives the lock back when the gate passed or a refusal changed nothing. On failure the tablet is left as
+it is (fix forward). docs/pipeline.md.
 """
 import argparse
 import json
@@ -85,8 +86,8 @@ def boot_words(tree, kit, pad):
 
 
 def smoke_image(site, folder, manifest, pad, kit, installed, env):
-    """{'image', 'image_sha256'}: the new kernel, its collection and its boot words over the installed kit, signed for `fastboot boot`;
-    made once per pair."""
+    """{'image', 'image_sha256'}: the new kernel, its collection and its boot words over the installed kit, signed for a 90 s
+    `fastboot boot` trial; made once per pair."""
     work = site.work / 'smoke' / f"{manifest['commit'][:9]}-{pad}-{kit_esp(installed, pad)['sha256'][:8]}"
     done = work / 'image.json'
     if done.is_file() and Path(read(done)['image']).is_file() and sha256(read(done)['image']) == read(done)['image_sha256']:
@@ -111,7 +112,7 @@ def smoke_image(site, folder, manifest, pad, kit, installed, env):
     try:
         run_logged(['bash', site.section('tablet')['smoke_image'], pad, installed, collection, bundle], work / 'image.log', work, {
             **env, 'MODE': 'REAL', 'RP_TAG': name, 'RP_END': str(work / 'image.end'), 'RP_KC_END': str(work / 'collection.end'),
-            'RP_KERNEL_SHA': manifest['kernel']['sha256'], 'RP_RESET_AFTER': '3600',
+            'RP_KERNEL_SHA': manifest['kernel']['sha256'], 'RP_RESET_AFTER': '90',
             'RP_REPLACE_ARGS': ' '.join(changed), 'RP_EXTRA_ARGS': ' '.join(added)}, f'{pad} RAM image')
     except Red:     # rc 6 with only the "same userland as installed" finding is the expected end: the pad keeps its installed userland
         if not re.search(r'== END rc=6 .*PRECHECK FAIL d IMAGE', (work / 'image.log').read_text()):
@@ -191,22 +192,13 @@ def on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop):
     did = []
     if image:
         lock.safe = False
-        code, last = tablet.run('smoke', image['image'], new, old, out / 'smoke', PIPE_DESKTOP=int(desktop))
+        code, last = tablet.run('smoke', image['image'], new, old, out / 'smoke', PIPE_DESKTOP=int(desktop), PIPE_TRIAL=1)
         lock.safe = code != 9
         if code:
-            return False, f'RED smoke: {last}; ' + ('not installed, back on its installed system' if code != 9 else 'NOT back on its installed system')
-        did.append('smoke PASS' if desktop else 'smoke PASS (display and sleep not run: the GPU ABI changes with this build)')
+            return False, f'RED RAM trial: {last}; ' + ('not installed, back on its installed system' if code != 9 else 'NOT back on its installed system')
+        did.append('RAM trial PASS' if desktop else 'RAM trial PASS (desktop not run: the GPU ABI changes with this build)')
         if not tablet.dry:
             write_json(site.work / 'smoke' / f"passed-{pad}-{manifest['kernel']['sha256'][:16]}.json", {'commit': manifest['commit'], 'evidence': str(out)})
-    else:
-        did.append('no smoke: this kernel is installed or passed one')
-
-    def rollback(why):
-        code, last = tablet.run('rollback', kit, out / 'rollback', attached=True)
-        lock.safe = code == 0
-        if code == 0 and not tablet.dry:
-            write_json(record, {'kit': entry['installed_predecessor']['kit']})
-        return False, f'RED {why}; {last}'
 
     lock.safe = False
     code, last = tablet.run('install', kit, out / 'install', attached=True)
@@ -214,12 +206,10 @@ def on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop):
         lock.safe = True
         return False, f'REFUSED before the EFI volume was written, its installed system stands: {last}'
     if code:
-        usable, why = tablet.run('judge', new, out / 'judge')
+        _, why = tablet.run('judge', new, out / 'judge')
         log = out / 'install/install.log'
         wrote = log.is_file() and re.search(r'boot-a|esp-final|maint-boot', log.read_text(errors='replace'))
-        if usable == 1 and wrote:
-            return rollback(f'install ({last}); {why}')
-        return False, f"RED install: {last}; {why}; {'the EFI volume was written' if wrote else 'the EFI volume was not written'}, not rolled back"
+        return False, f"RED install: {last}; {why}; the EFI volume was {'written' if wrote else 'not written'}, left as it is"
     if not tablet.dry:
         write_json(record, {'kit': str(kit), 'commit': manifest['commit'], 'installed': time.strftime('%F %T')})
     did.append('installed')
@@ -227,24 +217,22 @@ def on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop):
     code, last = tablet.run('gate', new, entry['stage_sums_sha256'], bundle.name, out / 'gate')
     if code:
         usable, why = tablet.run('judge', new, out / 'judge')
-        if usable == 1:
-            return rollback(f'{last}; {why}')
         lock.safe = usable == 0
-        return False, f"RED {'; '.join(did)}; {last or 'the gate gave no verdict'}; {why}, stays installed"
+        return False, f"RED {'; '.join(did)}; {last or 'the gate gave no verdict'}; {why}; left as it is"
     lock.safe = True
     return True, f"{'; '.join(did)}; {last}"
 
 
-def install(site, pad, name, dry):
+def install(site, pad, name, dry, ram_trial=False):
     env = site.build_env(site.repo)
     folder, manifest = find(site, name)
     kit, entry = check(site, folder, manifest, pad, env)
     if {k: v for k, v in ledger(site, pad).items() if k in ('image', 'sha256')} == entry['esp']:
         return True, f'{folder.name} is what it runs: nothing done', None
     installed = Path(entry['installed_predecessor']['kit'])
-    smoke = entry['new_kernel'] and not (site.work / 'smoke' / f"passed-{pad}-{manifest['kernel']['sha256'][:16]}.json").is_file()
-    image = smoke_image(site, folder, manifest, pad, kit, installed, env) if smoke else None
-    desktop = not smoke or same_abi(folder, installed)
+    trial = ram_trial
+    image = smoke_image(site, folder, manifest, pad, kit, installed, env) if trial else None
+    desktop = not trial or same_abi(folder, installed)
     tools = site.section('tablet', pad=pad)
     evidence = Path(tools['evidence']) / f"{pad}-{folder.name}-{time.strftime('%Y%m%d-%H%M%S')}"
     tablet = Tablet(site, pad, evidence, dry)
@@ -253,7 +241,6 @@ def install(site, pad, name, dry):
     if dry:
         print(f"{pad}: {folder.name} is ready to install over {entry['installed_predecessor']['esp']['image']}. With {path} held, it would run:")
         on_tablet(site, tablet, lock, folder, manifest, kit, entry, image, desktop)
-        print(f'and, only if that leaves the tablet unusable:\n  /bin/bash {HERE}/pad-rollback.sh {pad} {kit} {evidence}/rollback')
         return True, 'dry run: no lock taken, nothing sent', None
     with lock:
         evidence.mkdir(parents=True)
@@ -269,11 +256,14 @@ def main():
     parser.add_argument('pad')
     parser.add_argument('sha', nargs='?')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--ram-trial-90s', action='store_true',
+                        help='boot the new kernel from RAM for 90 s first (desktop and 8 CPUs only): first cross-compiler output or '
+                             'early root/Data mount changes; no routine RAM smoke')
     args = parser.parse_args()
     site = Site()
     site.pad(args.pad)
     try:
-        good, text, evidence = install(site, args.pad, args.sha, args.dry_run)
+        good, text, evidence = install(site, args.pad, args.sha, args.dry_run, args.ram_trial_90s)
     except Red as error:
         good, text, evidence = False, f'nothing sent: {error}', None
     line = f"{args.pad} {text}{f' | {evidence}' if evidence else ''}"
