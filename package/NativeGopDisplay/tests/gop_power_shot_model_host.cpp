@@ -427,7 +427,7 @@ void testPanelFailures()
         const uint64_t wakeStarted = m.io.ns;
         CHECK(m.beginEdge());
         m.completeEdge();
-        CHECK(m.io.ns - wakeStarted < panel::kPanelReplyTimeoutMs * 1000000ull);
+        CHECK(m.io.ns - wakeStarted < 1500000000ull);
         CHECK(m.backlight.bothDark() && !m.backlightOnly && m.dpuGate.fallback == failWake);
         if (failWake) {
             // No engine runs: nothing lights, the touch stays parked, and no later power edge undoes that.

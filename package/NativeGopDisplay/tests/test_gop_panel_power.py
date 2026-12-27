@@ -3,6 +3,7 @@
 """Run the production panel sleep and wake path of NativeGopDisplay and PianoDpu together on the DPU register model.
 
 split: the two DSI links disagree after a completed 11/29. The backlight must stay dark, the touch parked and the display offline.
+late: PianoDpu's worker sends 28/10 long after the request. The touch must stay parked until those commands are over.
 normal: 20 sleep and wake cycles end lit with the touch released."""
 
 from argparse import ArgumentParser
@@ -102,7 +103,7 @@ int main(int, char **argv)
             CHECK(!gAsleep && !touchParked && d.lit && d.online && gIo.lit() && !gPaused);
         }
         CHECK(!dcsWithTouchRunning && gSleeps == 20 && gPanelWakes == 20 && !gPanelWakeFails);
-    } else {
+    } else if (mode == "split") {
         edge(false);
         CHECK(gAsleep && touchParked);
         gIo.regs[dsiReg(1, kDsiTotal)] ^= 1u << 16;
@@ -113,6 +114,19 @@ int main(int, char **argv)
         CHECK(gPanelUnsafe && gPaused);
         CHECK(!d.lit);
         CHECK(!d.online && touchParked && !d.fPanelPower.canPresent());
+    } else {
+        workerDelayMs = 100;   // past the 15 ms the 1500 ms reply deadline of s98a takes here
+        d.power(false);
+        std::thread w(worker);
+        d.run();
+        d.power(true);         // the user turns the display on again
+        std::thread w2;
+        if (d.fPanelNeedsWake) w2 = std::thread(worker);
+        d.run();
+        w.join();
+        if (w2.joinable()) w2.join();
+        CHECK(!dcsWithTouchRunning);
+        CHECK(!gAsleep && gSleeps == 1 && gPanelWakes == 1 && !touchParked && d.lit && gIo.lit());
     }
     std::printf("panel power %s: ok\n", argv[1]);
 }
@@ -176,7 +190,7 @@ def main():
         subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', temp,
                         '-I', tree / 'package/NativeGopDisplay/tests', '-I', tree / 'package/PianoDpu', source, '-o', binary], check=True)
-        return max([subprocess.run([binary, name]).returncode for name in ('normal', 'split')])
+        return max([subprocess.run([binary, name]).returncode for name in ('normal', 'split', 'late')])
 
 
 if __name__ == '__main__':

@@ -305,7 +305,8 @@ configuration the DPU's own DSC encoders run. `dcsAllowed` widens to the table's
 a hung replay record or PPS is taken back by the stopped hosts' reset and the wake stands, logging one on-command/PPS line.
 
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
-be restored, the driver attempts the bonded video restart. The copy worker waits at most 1.5 s for the panel wake reply.
+be restored, the driver attempts the bonded video restart. The copy worker waits for each sleep and wake to
+end, without a deadline: until then the touch stays parked and the backlight off (`drm_panel_unprepare` orders it so too).
 A wake that missed a command over verified scan-out answers `kIOReturnIOError`: the copy worker releases touch, resumes
 presentation and the backlight, and skips physical panel sleep for the rest of the boot. A wake that cannot verify both links
 (split DSI totals or INTF periods, a stopped engine, an unfinished DMA) leaves the flips paused and answers `kIOReturnOffline`:
