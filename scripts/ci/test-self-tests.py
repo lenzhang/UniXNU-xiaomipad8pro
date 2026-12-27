@@ -23,6 +23,7 @@ spec = importlib.util.spec_from_file_location('self_tests', Path(__file__).with_
 self_tests = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(self_tests)
 self_tests.MAC_FILE = Path(os.devnull)   # these tests make up their own test list
+os.environ['PIANO_COMPUTE'] = 'mac'   # and run it here: the build machine would run the repository's own list
 
 
 class ReleaseTests(unittest.TestCase):
