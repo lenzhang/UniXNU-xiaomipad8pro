@@ -3,7 +3,8 @@
 
 The two fixes may reach the integrated TIP by merge or by cherry-pick, so a SHA
 ancestry test refuses valid tips. This checks what the tree at TIP contains:
-  video : kPianoDpuYuvDefault == 0 and both governed piano-dpu-yuv rows at A|0
+  video : kPianoDpuYuvDefault == 0 and both governed piano-dpu-yuv rows at A|0; or, without the switch (s98 on),
+          420v offered only with its windowed composition in the driver
   camera: the extension publishes the device manufacturer and Back=1/Front=2
 Usage: tipcheck78.py [--repo REPO] [--video] [--camera] TIP   (default: both)
 Prints the resolved 40-character commit on success.
@@ -31,12 +32,26 @@ def resolve(repo, arg):
 
 def check_video(repo, tip):
     header = show(repo, tip, 'package/PianoDpu/PianoDpuFlipClient.h')
+    if 'kPianoDpuYuvDefault' not in header:
+        return check_video_composited(repo, tip)
     if not re.search(r'constexpr uint32_t kPianoDpuYuvDefault = 0;', header):
         raise SystemExit(f'{tip}: kPianoDpuYuvDefault is not 0 (video fix 95fc7208a missing)')
     rows = [line for line in show(repo, tip, 'tooling/k27/args-governed-defaults.txt').splitlines()
             if line.startswith('piano-dpu-yuv|')]
     if len(rows) != 2 or any(not line.startswith('piano-dpu-yuv|A|0|') for line in rows):
         raise SystemExit(f'{tip}: TIP does not carry exactly two governed piano-dpu-yuv A/0 rows')
+
+
+def check_video_composited(repo, tip):
+    """s98 on: the switch is gone. 420v may be offered to CoreAnimation only where a windowed movie can be shown: on the
+    built-in panel with two layers, and with the movie's rows written into the composed frame."""
+    driver = show(repo, tip, 'package/NativeGopDisplay/NativeGopDisplay.cpp')
+    for text, count in (('yuvCapability(', 1), ('yuvCapability(!fExternal && fMaxLayers > 1)', 1), ('videoPixels.row(', 1),
+                        ('#include "GopVideoPixels.h"', 1)):
+        if driver.count(text) != count:
+            raise SystemExit(f'{tip}: 420v is offered without its windowed composition ({text!r}: {driver.count(text)}, want {count})')
+    if any(line.startswith('piano-dpu-yuv|') for line in show(repo, tip, 'tooling/k27/args-governed-defaults.txt').splitlines()):
+        raise SystemExit(f'{tip}: piano-dpu-yuv is governed, but no driver reads it')
 
 
 def check_camera(repo, tip):
