@@ -244,6 +244,10 @@ Fixes and defaults:
   level write is preserved. CPU readiness polling and the prime-only exception end here. OSI needs
   FEATURES bit 0 and SET_SUSPEND_MODE support. A refusal or `piano-cpuidle-pc=1` leaves platform coordination.
   Both clusters may report P. MPIDR selects 560/129 µs or 686/130 µs minimum residency/exit (see §2.1).
+- **The first cluster stays in WFI (0196, 2026-12-27).** cpu0-5 never enter a PSCI state, awake, in the sleep park or in the
+  boot CPU's sleep loop, at any level: every CPU this tablet lost in `ret` was one of them (CPU 3 on 2026-12-10 to 13, CPU 5 in
+  the park of a system sleep on 2026-12-27). So `cl5` of that cluster and `ss3` are never completed either. The prime cores keep
+  `ret`. The cause of the loss is not proven. `machdep.piano_cpuidle` shows `ret off` for cpu0-5.
 - **Power-down states:** none on this platform (Gunyah hides any physical collapse; the guest's context survives). For the test of
   XNU's path anyway, `piano-cpuidle-pd=1` asks for `ret` with the power-down bit: Gunyah then restarts the vCPU at the reset vector,
   which takes `resume_idle_cpu → start_cpu → arm_init_idle_cpu → cpu_idle_exit(TRUE)` (XNU's power-gated idle path), where
@@ -273,7 +277,7 @@ Fixes and defaults:
 
 | Argument | Default | Meaning |
 |---|---|---|
-| `piano-cpuidle=N` | 0 | 0 WFI as before; 1 `ret`; 2 + `cl5`; 3 + `ss3` (refused at boot unless the LLCC island is reserved; with `piano-llcc-island-live=1` accepted, and ss3 waits for the slice) |
+| `piano-cpuidle=N` | 0 | cpu6-7 only since 0196: 0 WFI as before; 1 `ret`; 2 + `cl5`; 3 + `ss3` (refused at boot unless the LLCC island is reserved; with `piano-llcc-island-live=1` accepted, and ss3 waits for the slice) |
 | `piano-cpuidle-period=S` | 60 | the console summary's period; 0 none (the daily profile: 0 or 600) |
 | `piano-cpuidle-pc=1` | 0 | no OS-initiated mode (domain states as platform-coordinated votes) |
 | `piano-cpuidle-pd=1` | 0 | experimental: `ret` as a power-down, the reset-vector path. **Off on the daily line (pinned `=0`) since 2026-12-07**: that return path intermittently left CPU 4 without interrupts at <=2 s uptime on both pads (`REA-early-boot-freeze`); the token stays explicit so the A/B reads off the ESP |
@@ -708,7 +712,7 @@ Boot arguments of 0062:
 | Argument | Default | Meaning |
 |---|---|---|
 | `piano-sleep=1` | 0 | system sleep is suspend-to-idle; overrides the ADT's sleep-disabled |
-| `piano-sleep-state=N` | 1 | the deepest level while suspended: 0 WFI, 1 ret, 2 cl5, 3 ss3 (LLCC island required) |
+| `piano-sleep-state=N` | 1 | the deepest level while suspended, for cpu6-7 (cpu0-5 park in WFI since 0196, which also keeps ss3 out): 0 WFI, 1 ret, 2 cl5, 3 ss3 (LLCC island required) |
 | `piano-sleep-poll=MS` | 100 | the wake sources' poll period (20..1000) |
 | `piano-sleep-wake=MASK` | 1 | 1 power key, 2 cover open, 4 USB-C, 8 volume-down, 16 keyboard |
 | `piano-sleep-max=S` | 0 (30 with a test) | automatic wake after S s |

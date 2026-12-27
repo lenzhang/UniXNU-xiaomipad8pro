@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 15:30:00 +0800
+Subject: [PATCH] k27 0196: the first cluster stays in WFI, awake and in system sleep
+
+Every CPU this tablet lost in CPU_SUSPEND(ret) was one of cpu0-5: CPU 3 in
+the installed boots of December 10 to 13 (0182's record), CPU 5 in the park
+of system sleep on December 27 ("did not come back from the park"). No ret
+entry of cpu6-7 was lost, over 180000 of them in that last boot.
+
+Turn ret off for the first cluster where each CPU's states are set up. The
+picker then answers WFI for it in the idle loop, in the park and in the boot
+CPU's sleep loop, and a cluster or system state is never completed. A WFI
+returns for a pending interrupt with interrupts masked, which is all the
+park needs. The prime cores keep ret.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -421,7 +421,9 @@
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
+-	pc->table = piano_is_prime_affinity(cdp->cpu_phys_id) ? piano_pm_states_p : piano_pm_states_e;
++	const bool prime = piano_is_prime_affinity(cdp->cpu_phys_id);
++	pc->table = prime ? piano_pm_states_p : piano_pm_states_e;
++	pc->disabled[1] = !prime;   /* k27 0196: CPU_SUSPEND lost cpu3 and cpu5: the first cluster only does WFI */
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
+ 	}
+@@ -770,7 +772,7 @@
+ {
+ 	const int cur = piano_cpuidle_level();
+ 	size_t n = (size_t)snprintf(buf, len, "level %d of %d (prime cores %d, others %d), %s mode%s, latency limit %u us; psci version "
+-	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, cur, cur,
++	    "%#llx, CPU_SUSPEND features %lld\n", cur, piano_cpuidle_max, cur, 0,
+ 	    piano_osi ? "OS-initiated" : "platform-coordinated",
+ 	    piano_cpuidle_pd ? ", ret as power-down" : "", os_atomic_load(&piano_latency_us, relaxed), piano_psci_version, piano_psci_suspend_features);
+ 	unsigned max = (unsigned)ml_get_max_cpu_number();

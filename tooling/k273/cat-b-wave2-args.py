@@ -41,7 +41,7 @@ The Wave 2 Category B set (active readers and historical USB compatibility):
   piano-wifi-cal=1                  cold-boot WLAN calibration (PianoWifi.cpp:431, ==1)
   piano-thermal-sleep-mask=1        a system sleep also masks the thermal threshold interrupts
                                     (PianoThermal.cpp:198, 0/1)
-  piano-cpuidle=1                   k27 0189 allows ret after vm_init_before_launchd on both clusters.
+  piano-cpuidle=1                   k27 0189 allows ret after vm_init_before_launchd, 0196 on cpu6-7 only.
                                     The deadline, latency and pending-wake guards still select WFI.
   piano-cpuidle-pd=0                ret NOT as a PSCI power-down (patches/k27 0061: ==1 sets StateType
                                     bit 30; 0 is also the compiled default). Pinned explicit =0 since
