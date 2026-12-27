@@ -39,6 +39,9 @@ Port Contributors. Revisions carried (their subject, their paths, ours):
   31a81698eb08bd51e6c1e14c9e1d0e71314f69b9
     "the USB-C switch belongs to a driver every board has": drivers/common/usbss/UsbssSwitch.h, Sm8750Usbss.h, drivers/soc/dp/Usbss.cpp
     -> Dio4485.h (the board's DIO4485, this repository's engine), PianoUsbHost.cpp portSwitch()
+  b75aa3d7aa7c0c4e107aec5092bbd64e5fe51c1f
+    "the display goes down before USB takes the PHY's clocks": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp, drivers/soc/dp/Sm8750Dp.cpp
+    -> the order of PianoUsbHost.cpp's pass; the display's half is package/PianoDp's
   335dc45b8ff756543f96838e341ab5e4b1dd535c
     "the port returns to device mode at every end of a host session": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
     -> PianoUsbHost.cpp hostStop(), giveBack()
@@ -47,7 +50,7 @@ Port Contributors. Revisions carried (their subject, their paths, ours):
     -> the package: survey levels, probe xHCI, loan timers and the UCSI client are gone
   bd3bb736c66d36b762778b0e094ea8671dd58d09
     "leave a dock's data lines alone while it charges the tablet": drivers/soc/power/ChargeFacts.h
-    -> not in this package: the charger's D+/D- detection belongs to PianoPower
+    -> not in this package: package/PianoPower/{ChargeLink.h,ChargePolicy.c}
   9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5
     "one owner and one thread for the USB-C port": drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h, PortRole.h, Sm8750UsbHost.cpp, Ucsi.h, drivers/common/include/Sm8750UsbcPort.h, drivers/soc/usb/host/tests/
     -> the same names here; ../include/PianoUsbcPort.h; tests/port_notification_host.cpp

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 # The gadget's notes and its network's counters line reach the serial console whole: XNU keeps 254 characters of a line and glues the
 # next one onto a longer one. The driver's own functions run here, cut from the source.
 import os
