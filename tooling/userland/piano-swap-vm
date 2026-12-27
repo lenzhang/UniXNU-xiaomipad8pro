@@ -44,7 +44,7 @@ esac
 [ "$#" -le 1 ] || { printf 'usage: piano-swap-vm [--install|--check|--rollback]\n' >&2; exit 2; }
 wait_s=${PIANO_SWAPVM_WAIT:-$def_wait} period=${PIANO_SWAPVM_PERIOD:-2}
 case "${wait_s}${period}" in *[!0-9]*) wait_s=$def_wait period=2 ;; esac
-note= boot= cont= ceiling= pool_rows= vm_dev= vm_uuid= vm_roles= vm_change= vm_mounted= quota= w=0 st= p=
+note= boot= cont= pool_rows= vm_dev= vm_uuid= vm_roles= vm_change= vm_mounted= w=0 st= p=
 
 # say TEXT: the result line of a run: stdout, the system log and, from the job's pass only, the status file (the boot's
 # identity first, so a record of another boot is never taken for this one's). The installer's --install and --rollback lines
@@ -106,13 +106,12 @@ pool_ready() {
   case "${cont#disk}" in ''|*[!0-9]*) return 1 ;; esac
 }
 
-# list_pool: the container's volumes in pool_rows, one "dev<TAB>uuid<TAB>roles<TAB>name" a line (roles "-" when role-less),
-# and its size in ceiling; 1 when diskutil does not answer as expected
+# list_pool: the container's volumes in pool_rows, one "dev<TAB>uuid<TAB>roles<TAB>name" a line (roles "-" when role-less);
+# 1 when diskutil does not answer as expected
 list_pool() {
   apfs=$(diskutil apfs list -plist "$cont" 2> /dev/null) || return 1
   [ "$(printf '%s' "$apfs" | plist Containers array)" = 1 ] || return 1
   [ "$(printf '%s' "$apfs" | plist Containers.0.ContainerReference string)" = "$cont" ] || return 1
-  ceiling=$(printf '%s' "$apfs" | plist Containers.0.CapacityCeiling integer) || return 1
   count=$(printf '%s' "$apfs" | plist Containers.0.Volumes array) || return 1
   case "$count" in ''|*[!0-9]*) return 1 ;; esac
   pool_rows= i=0
@@ -150,19 +149,6 @@ EOF
   return 2
 }
 
-# quota_mib: the new volume's quota in whole MiB: min(1.5 x hw.memsize, a tenth of the pool), at least 1 (docs/swap.md)
-quota_mib() {
-  mem=$(sysctl -n hw.memsize 2> /dev/null) || return 1
-  case "$mem" in ''|*[!0-9]*|0) return 1 ;; esac
-  case "$ceiling" in ''|*[!0-9]*|0) return 1 ;; esac
-  mem=$((mem + mem / 2))
-  tenth=$((ceiling / 10))
-  [ "$mem" -le "$tenth" ] || mem=$tenth
-  mem=$((mem / 1048576))
-  [ "$mem" -ge 1 ] || mem=1
-  printf '%s\n' "$mem"
-}
-
 # record_volume: STATE/volume holds "dev uuid" of the pool's VM volume (through a new file)
 record_volume() {
   [ "$(cat "$STATE/volume" 2> /dev/null)" = "$vm_dev $vm_uuid" ] && return 0
@@ -185,9 +171,8 @@ ensure_volume() {
     record_volume
     return $?
   fi
-  quota=$(quota_mib) || { note="cannot size the quota (hw.memsize, the pool's size)"; return 1; }
-  # the quota in bytes: diskutil's "m" is a decimal megabyte ("102m" was 102000000 on a host image), "mib" the binary one
-  out=$(diskutil apfs addVolume "$cont" APFS "$NAME" -role V -quota "$((quota * 1048576))" -nomount 2>&1) ||
+  # no quota, as on a Mac: the kernel bounds its swap files itself (docs/swap.md)
+  out=$(diskutil apfs addVolume "$cont" APFS "$NAME" -role V -nomount 2>&1) ||
     { note="addVolume: $(printf '%s\n' "$out" | head -2 | tr '\n' ' ' | sed 's/ *$//')"; return 1; }
   new=$(printf '%s\n' "$out" | sed -n 's/^Created new APFS Volume \(disk[0-9]*s[0-9]*\).*/\1/p' | tail -1)
   [ -n "$new" ] || { note="addVolume named no new volume: $(printf '%s\n' "$out" | head -2 | tr '\n' ' ' | sed 's/ *$//')"; return 1; }
@@ -273,7 +258,7 @@ install_step() {
   fi
   pool_ready || { say "deferred: diskutil does not answer for $DATA; the job adds the VM volume"; exit 3; }
   ensure_volume || { say "refused: $note"; exit 1; }
-  say "volume: /dev/$vm_dev ($vm_uuid; $vm_change) in the pool $cont${quota:+, quota $quota MiB}; the job mounts it at $MNT"
+  say "volume: /dev/$vm_dev ($vm_uuid; $vm_change) in the pool $cont; the job mounts it at $MNT"
   exit 0
 }
 

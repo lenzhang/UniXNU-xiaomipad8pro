@@ -16,7 +16,6 @@ HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "piano-swap-vm"
 TASKS = HERE / "startup-jobs/tasks.h"
 REAL = "--real-apfs" in sys.argv
-MIB = 1 << 20
 PREFIX = "/System/Volumes/VM/swapfile"
 FALLBACK = "/private/var/vm/swapfile"
 failures = []
@@ -58,7 +57,7 @@ if args[:2] == ["apfs", "addVolume"]:
         save()
         sys.exit(1)
     dev = "%ss%d" % (db["container"], db["next_slice"])
-    quota = int(args[args.index("-quota") + 1])
+    quota = int(args[args.index("-quota") + 1]) if "-quota" in args else 0
     db["next_slice"] += 1
     db["volumes"].append({"dev": dev, "uuid": "AAAAAAAA-0000-4000-8000-%012d" % db["next_slice"], "name": args[4],
                           "roles": [db["role_names"].get(args[args.index("-role") + 1], "?")], "quota": quota})
@@ -247,24 +246,23 @@ def install_tests(tmp):
     print("1. the installer's step: the volume added once")
     rig = Rig(tmp / "install")
     rc, out = rig.run("--install")
-    check(rc == 0 and line(out) == "piano-swap-vm: volume: /dev/disk9s2 (AAAAAAAA-0000-4000-8000-000000000003; added) in the pool disk9, "
-          "quota 19962 MiB; the job mounts it at /System/Volumes/VM", f"--install on a pool without the volume adds it: {line(out)}")
-    check(rig.added() == [["diskutil", "apfs", "addVolume", "disk9", "APFS", "VM", "-role", "V", "-quota", str(19962 * MIB), "-nomount"]],
-          f"one addVolume, role V, the quota min(1.5 x 13308 MiB, a tenth of 200 GiB) = 19962 MiB, not mounted: {rig.added()}")
+    check(rc == 0 and line(out) == "piano-swap-vm: volume: /dev/disk9s2 (AAAAAAAA-0000-4000-8000-000000000003; added) in the pool disk9; "
+          "the job mounts it at /System/Volumes/VM", f"--install on a pool without the volume adds it: {line(out)}")
+    check(rig.added() == [["diskutil", "apfs", "addVolume", "disk9", "APFS", "VM", "-role", "V", "-nomount"]],
+          f"one addVolume, role V, not mounted: {rig.added()}")
     check((rig.state / "volume").read_text().split() == ["disk9s2", "AAAAAAAA-0000-4000-8000-000000000003"], "the volume is recorded")
     rc, out = rig.run("--install")
     check(rc == 0 and len(rig.added()) == 1 and "; recorded)" in line(out), f"a second --install adds nothing: {line(out)}")
     rc, out = rig.run("--install", shell="/bin/dash")
     check(rc == 0 and len(rig.added()) == 1, "and a third, under dash, neither")
 
-    print("2. the quota: min(1.5 x hw.memsize, a tenth of the pool), whole MiB, at least 1")
-    for mem_gib, ceiling, want in ((8, 100 * 2**30, 10240), (24, 512 * 2**30, 36864), (16, 512 * MIB, 51), (16, 4 * MIB, 1)):
-        rig = Rig(tmp / f"quota-{mem_gib}-{want}")
+    print("2. no quota, as on a Mac: none that a pool of 100 GiB would put below the kernel's swap budget")
+    for mem_gib, ceiling in ((8, 100 * 2**30), (24, 100 * 2**30), (24, 512 * 2**30)):
+        rig = Rig(tmp / f"pool-{mem_gib}-{ceiling >> 30}")
         rig.reset(memsize=mem_gib * 2**30, ceiling=ceiling)
         rc, out = rig.run("--install")
-        quota = int(rig.added()[0][rig.added()[0].index("-quota") + 1]) if rig.added() else 0
-        check(rc == 0 and quota == want * MIB and f"quota {want} MiB" in line(out),
-              f"hw.memsize {mem_gib} GiB, pool {ceiling} bytes: quota {quota} bytes = {want} MiB")
+        check(rc == 0 and len(rig.added()) == 1 and rig.db["volumes"][0]["quota"] == 0 and "quota" not in line(out),
+              f"{mem_gib} GiB of memory, a pool of {ceiling >> 30} GiB: {rig.db['volumes']}")
 
     print("3. recorded, adopted, added again, refused, deferred")
     rig = Rig(tmp / "recorded")
@@ -633,12 +631,9 @@ def real_apfs_tests(tmp):
     try:
         rc, out = install()
         vms = volumes()
-        quota = re.search(r"quota ([0-9]+) MiB", line(out))
-        quota = int(quota[1]) if quota else 0
         check(rc == 0 and "; added)" in line(out) and len(vms) == 1 and vms[0]["Roles"] == ["VM"],
               f"the real addVolume: one VM volume with the VM role ({line(out)})")
-        check(bool(vms) and vms[0]["CapacityQuota"] == quota * MIB and quota == 102,
-              f"the quota 102 MiB (min(1.5 GiB, a tenth of the image)) is 102 MiB on the real volume: {bool(vms) and vms[0]['CapacityQuota']}")
+        check(bool(vms) and not vms[0]["CapacityQuota"], f"no quota on the real volume: {bool(vms) and vms[0]['CapacityQuota']}")
         first = vms[0]["DeviceIdentifier"] if vms else ""
         rc, out = install()
         vms = volumes()

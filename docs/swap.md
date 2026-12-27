@@ -13,13 +13,32 @@ of 2026-12-07/08, not in this repository.
 - A dedicated thread creates a file when swap is needed and tries again every 15 s while it cannot
   (`vm_swapfile_should_create`, `vm_swapfile_creation_delay_ns`, `osfmk/vm/vm_compressor_backing_store.c:806-876`); a failure
   prints `low swap: failed to create swapfile`. So a volume mounted late in the boot is still used.
-- The piano port caps it at **5 files of at most 1 GiB** (`VM_MAX_SWAP_FILE_NUM 5`, `MAX_SWAP_FILE_SIZE` 1 GiB, minimum
-  256 MiB): at most 5 GiB of swap per boot. A real Mac (27.2.1) shows the same five 1 GiB files under `/System/Volumes/VM`.
+- At most **100 files of at most 1 GiB**, as on a Mac (`VM_MAX_SWAP_FILE_NUM` 100, `MAX_SWAP_FILE_SIZE` 1 GiB, minimum
+  256 MiB; k27 0188, the port had 5). What bounds swap in practice is the compressor's pool, which counts the segments in
+  memory and on the disk together: section 1a.
 - `dynamic_pager` runs once at boot and exits 0 (host: `launchctl print system/com.apple.dynamic_pager`: `runs = 1`,
   `last exit code = 0`). Started without `-F` it only reads the prefix and makes sure its directory exists: it does not undo
   the fallback (§2, item 4).
 - `/` is a read-only union (SystemOS over System). Until something is mounted at `/System/Volumes/VM`, the kernel's open fails
   and it retries: that is the whole of "the tablet has no swap".
+
+## 1a. The kernel's side (k27 0187 to 0190)
+
+- **Encrypted (0187).** The kernel has the VM options of `MASTER.arm64.MacOSX`. Each 64 KiB segment is encrypted in memory
+  (AES-XTS from corecrypto) before `vm_swap_put()` gives it to the file, and decrypted after it is read back or when its
+  write fails. The two 256-bit keys are random, made at the first swap-out of a boot and never stored, so what a swap file
+  holds after a reset cannot be read. If the key or the cipher cannot be set up the kernel stops at an assertion before the
+  write; it never writes a segment as it is. Before 0187 the segments went out in plaintext, and `vm.swapusage` said
+  `(encrypted)` all the same: that word is a constant of `macx_swapinfo()`, no proof.
+- **No jetsam, no freezer.** Both were options of the iOS kernel. Memory pressure is a Mac's: the compressor, then swap, then
+  the pressure notifications and the "out of application memory" path. k27 0124's idle compressor needs swap inactive
+  and so does nothing while swap is configured (`vm.compressor_mode` 4).
+- **The pool (0188).** Half of the kernel VA the other claims leave, and never less than the memory managed: 258,665 segments
+  of 64 KiB (15.8 GiB) on the 16 GB unit and 355,315 (21.7 GiB) on the 24 GB unit, in memory and on the disk together.
+- **The free-page reserve (0189)** has the bytes of a Mac with 16 KiB pages: 2 MiB for the compressor, not 512 KiB.
+
+Test: `python3 tooling/k27/test-piano-swap.py` runs the kernel's own swap-file, swap-out and swap-in code on the host with a
+stand-in disk and cipher.
 
 ## 2. What ships (S2; there is no boot-argument switch)
 
@@ -29,11 +48,10 @@ Unit `piano-swap-vm` of `configs/userland.toml`: `/usr/local/libexec/piano-swap-
 1. **The installer adds the volume once.** `install.sh` runs `piano-swap-vm --install` after its file receipt (in `--boot` and
    `--live`). One attempt, no waiting: the APFS volume `VM`, **role V**, is added to the macOS pool (the Data volume's
    container: `diskutil info -plist /System/Volumes/Data` gives `APFSContainerReference`; space is shared, no partition is
-   touched), not mounted, with a quota of **min(1.5 × `hw.memsize`, a tenth of the pool)** in whole MiB
-   (`diskutil apfs addVolume <container> APFS VM -role V -quota <bytes> -nomount`). Its device and UUID are recorded in
-   `/private/var/db/piano-swap-vm/volume`; a second run adds nothing. The quota in bytes because diskutil's `m` is a decimal
-   megabyte (`102m` made 102000000 bytes on a host image; `mib` is the binary one). A quota never limits the kernel: its cap
-   is 5 GiB, the quota is 19.5 GiB on a 16 GB unit with the 13 GiB window and a 200 GiB pool.
+   touched), not mounted, without a quota, as on a Mac (`diskutil apfs addVolume <container> APFS VM -role V -nomount`): the kernel's
+   pool is the bound (section 1a). Its device and UUID are recorded in `/private/var/db/piano-swap-vm/volume`; a second run
+   adds nothing. A volume added before 2026-12-27 keeps its quota, min(1.5 × `hw.memsize`, a tenth of the pool): the kernel
+   meets it as a full disk. To lose it, delete the volume by hand (below); the next boot adds it again.
    With Data not mounted, diskutil not answering, or a volatile or degraded Data volume the step defers (exit 3, no failure):
    its job has the time an installer must not take.
 2. **The job mounts it early, once a boot.** It waits (at most 120 s) for Data on the persistent store
@@ -60,7 +78,7 @@ Result: `/private/var/run/piano-swap-vm.status` (the boot session UUID, then one
 the system log (`logger -t piano-swap-vm`). The lines:
 
 ```
-piano-swap-vm: volume: /dev/disk3s6 (UUID; added) in the pool disk3, quota 19962 MiB; the job mounts it at /System/Volumes/VM
+piano-swap-vm: volume: /dev/disk3s6 (UUID; added) in the pool disk3; the job mounts it at /System/Volumes/VM
 piano-swap-vm: vm-volume: /dev/disk3s6 (UUID; recorded) mounted at /System/Volumes/VM (now) after 0 s; vm.swapfileprefix the kernel default
 piano-swap-vm: fallback: no VM volume (addVolume: Error: ...): vm.swapfileprefix=/private/var/vm/swapfile (on Data) after 2 s; the kernel default again at the next boot
 piano-swap-vm: none volatile: Data is the RAM disk of this boot (store state 7): no swap volume, no fallback
@@ -87,7 +105,7 @@ on `linux_data` through NativeUfs, like any Data write (with `data-store-write-b
 - **What a quarantined transport costs with swap.** After a quarantine the store takes no further I/O this boot: pages that
   were already swapped out cannot be read back, as on any Mac whose swap device fails. The link recovery
   (`native-ufs-recover=2`) exists for the faults it covers; swap adds no failure of its own.
-- Wear: at most 5 GiB of swap files per boot, each written where segments are swapped. The monitor app's `vm.swapusage`
+- Wear: swap files grow with the pressure, to the pool's bound (section 1a), and are deleted when it is over. The monitor app's `vm.swapusage`
   line (design, WP7) is not part of this change.
 
 ## 4. Open until the first run (each is a step of section 6)
@@ -97,21 +115,21 @@ on `linux_data` through NativeUfs, like any Data write (with `data-store-write-b
 | Does `/System/Volumes/VM` exist on the read-only root? (Apple's layout has it; the kernel's default names it.) | If it is absent, every boot takes the fallback: S1 on Data, never S2. |
 | What does DiskArbitration do with a role-V volume of this pool, whose boot volumes are role-less copies? (design §1.7: "mount it ourselves") | Mounted at `/System/Volumes/VM`: the job finds it there. At `/Volumes/VM`: the job undoes that mount and mounts its own. Not mounted: the job mounts it. All three are handled; only the first is known on a Mac. |
 | Does `diskutil apfs addVolume` work on the pool's disk through DiskManagement on the tablet? (It did for the two role-less copies, T-20.) | Refused or failed: the fallback, and `--check` says `fallback` with the reason. |
-| The memorystatus patches 0122/0127/0129 were tuned for a system without swap (design §1.7). | A requalification pass with swap active (Q9, Q15), not a redesign. |
+| The memorystatus patches 0127/0129 were tuned for a system without swap (design §1.7); 0122 is gone. | A requalification pass with swap active (Q9, Q15), not a redesign. |
 | Swap I/O through NativeRamBlock under real pressure, and sleep with pages swapped out. | Step 3 and step 8 of section 6. |
 
 ## 5. Host tests
 
 ```sh
-python3 tooling/userland/test-swap-vm.py               # 81 checks: the step, the quota, the job, the fallback, --check, --rollback,
+python3 tooling/userland/test-swap-vm.py               # 82 checks: the step, the job, the fallback, --check, --rollback,
                                                       # the job file and the manifest, the unit's layer through install.sh (sh, dash)
 python3 tooling/userland/test-swap-vm.py --real-apfs   # + 5: a fresh hdiutil APFS image, the real diskutil and plutil
 python3 tooling/userland/test-stage.py                 # 355: the manifest, install.sh, the real layer (the job loaded), the empty layer
 ```
 
 The default run has stand-ins for `diskutil`, `sysctl`, `mount` and `umount` whose state is one JSON file; the real `plutil`
-reads the stand-in's plists. The real-image run proves the command as the tablet will run it (`diskutil apfs addVolume
-diskN APFS VM -role V -quota 106954752 -nomount` → `Created new APFS Volume diskNs2`, role `VM`, `CapacityQuota` 106954752)
+reads the stand-in's plists. The real-image run checks the command as the tablet will run it (`diskutil apfs addVolume
+diskN APFS VM -role V -nomount` → `Created new APFS Volume diskNs2`, role `VM`, no quota)
 and that the second run adds nothing; the image is detached again.
 
 ## 6. Live first, on pad2 (by hand, nothing installed; take `/tmp/piano-tablet.lock` first)
@@ -142,8 +160,8 @@ sysctl -w vm.swapfileprefix=/private/var/vm/swapfile && sysctl -n vm.swapfilepre
 memory_pressure -l critical        # allocates until the kernel's critical notification, then waits
 ```
 With swap available the compressor may absorb all of it: if step 3 shows `used = 0.00M` after a minute, use
-`memory_pressure -p 2` instead (allocate until 2 % of memory is free), and expect the kernel to jetsam the allocator itself
-or background processes: that is the pressure working, not a failure.
+`memory_pressure -p 2` instead (allocate until 2 % of memory is free), and expect the pressure notifications and idle
+processes to exit: that is the pressure working, not a failure.
 
 **3. Watch while it runs** (a third shell):
 ```sh
@@ -165,11 +183,9 @@ ls -l /private/var/vm; rm -f /private/var/vm/swapfile*
 ```sh
 C=$(diskutil info -plist /System/Volumes/Data | plutil -extract APFSContainerReference raw -o - -)      # the pool, e.g. disk3
 diskutil apfs list "$C" | grep -e 'Volume' -e 'Name'                                                     # no VM volume yet
-M=$(sysctl -n hw.memsize); S=$(diskutil apfs list -plist "$C" | plutil -extract Containers.0.CapacityCeiling raw -o - -)
-Q=$(( (M + M / 2) < S / 10 ? (M + M / 2) / 1048576 : S / 10 / 1048576 ))                                  # the quota, MiB
-D=$(diskutil apfs addVolume "$C" APFS VM -role V -quota $((Q * 1048576)) -nomount | sed -n 's/^Created new APFS Volume \(disk[0-9]*s[0-9]*\).*/\1/p')
+D=$(diskutil apfs addVolume "$C" APFS VM -role V -nomount | sed -n 's/^Created new APFS Volume \(disk[0-9]*s[0-9]*\).*/\1/p')
 echo "$D"                                                                                                 # e.g. disk3s6; empty: read the error
-diskutil apfs list -plist "$C" | plutil -p - | grep -B6 '"VM"'                                            # Roles => VM, CapacityQuota = Q MiB
+diskutil apfs list -plist "$C" | plutil -p - | grep -B6 '"VM"'                                            # Roles => VM, CapacityQuota 0
 mount -t apfs -o noexec,noatime,nobrowse "/dev/$D" /System/Volumes/VM
 mount | grep /System/Volumes/VM; ( : > /System/Volumes/VM/.probe && rm /System/Volumes/VM/.probe ) && echo writable
 ```
