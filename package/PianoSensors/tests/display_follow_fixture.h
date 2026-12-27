@@ -115,6 +115,7 @@ public:
 	explicit OSNumber(uint32_t v) : value_(v) {}
 	static OSNumber *withNumber(uint64_t v, unsigned) { return new OSNumber(uint32_t(v)); }
 	uint32_t unsigned32BitValue() const { return value_; }
+	uint64_t unsigned64BitValue() const { return value_; }
 
 private:
 	uint32_t value_;

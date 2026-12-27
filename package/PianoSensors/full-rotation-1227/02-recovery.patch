@@ -1,0 +1,2197 @@
+diff --git a/package/PianoAuto/AutoRotate.c b/package/PianoAuto/AutoRotate.c
+index 39fa73ba1..4db9c04f9 100644
+--- a/package/PianoAuto/AutoRotate.c
++++ b/package/PianoAuto/AutoRotate.c
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+ /* The display rotation agent's policy: see AutoRotate.h. */
+ #include "AutoRotate.h"
+@@ -10,7 +11,6 @@ void par_defaults(ParConfig *c)
+     c->verify_ms = 2000;
+     c->retry_first_ms = 2000;
+     c->retry_max_ms = 60000;
+-    c->give_up = 5;
+     c->touch_retry_ms = 5000;
+     c->cover_lock = PAR_LOCK_HOLD;
+     c->unknown_cover_attached = 0;
+@@ -36,7 +36,6 @@ void par_init(ParAgent *a, const ParConfig *c)
+     a->manual_edge = PS_EDGE_NONE;
+     a->failures = a->backoff_ms = 0;
+     a->retry_at = 0;
+-    a->gave_up = 0;
+     a->touch = -1;
+     a->touch_retry_at = 0;
+     a->applies = a->confirmed = a->refused = a->unconfirmed = a->manual_changes = 0;
+@@ -97,6 +96,10 @@ void par_edge(ParAgent *a, int edge, uint64_t now_ms)
+ {
+     (void)now_ms;
+     if (edge < PS_EDGE_TOP || edge > PS_EDGE_RIGHT) edge = PS_EDGE_NONE;
++    if (edge != PS_EDGE_NONE && edge != a->edge) {   /* turned: a new request, not a retry of the failed one */
++        a->failures = a->backoff_ms = 0;
++        a->retry_at = 0;
++    }
+     if (edge != a->edge) a->rot.edge = PS_EDGE_NONE;
+     a->edge = edge;
+     if (a->manual && edge != PS_EDGE_NONE && edge != a->manual_edge) a->manual = 0;   /* turned to another edge: automatic again */
+@@ -113,7 +116,6 @@ static void failed(ParAgent *a, uint64_t now)
+     if (!a->backoff_ms) a->backoff_ms = a->cfg.retry_first_ms;
+     else a->backoff_ms = a->backoff_ms > a->cfg.retry_max_ms / 2 ? a->cfg.retry_max_ms : a->backoff_ms * 2;
+     a->retry_at = now + a->backoff_ms;
+-    if (a->failures >= a->cfg.give_up) a->gave_up = 1;
+     a->rot.rotation = a->shown;
+ }
+
+@@ -187,10 +189,6 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
+         d.why = "the rotation asked for did not show: backing off";
+         return d;
+     }
+-    if (a->gave_up) {
+-        d.why = "automatic rotation given up after repeated failures";
+-        return d;
+-    }
+     if (a->shown < 0) {
+         d.why = "the rotation shown is not known yet";
+         return d;
+@@ -241,7 +239,7 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms, int can_apply)
+     if (a->asked >= 0) {
+         const uint64_t verify = a->asked_ms + a->cfg.verify_ms;   /* read it back every 250 ms until then */
+         TAKE(now_ms + 250 < verify ? now_ms + 250 : verify);
+-    } else if (!a->gave_up && a->shown >= 0) {
++    } else if (a->shown >= 0) {
+         const int cover = cover_now(a, now_ms);
+         uint64_t at = 0;
+         int want = 0;
+diff --git a/package/PianoAuto/AutoRotate.h b/package/PianoAuto/AutoRotate.h
+index c3f629163..0c9455428 100644
+--- a/package/PianoAuto/AutoRotate.h
++++ b/package/PianoAuto/AutoRotate.h
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+ /* The display rotation agent's policy (piano-rotated, docs/drivers/sensors.md section 5a): the rotation WindowServer should show and
+  * the one PianoTouch is told, from the panel edge PianoSensors reports up, the keyboard cover (PianoKeyboard's piano-keyboard-attached),
+@@ -8,7 +9,7 @@
+  *     rotation made while attached is turned back, PAR_LOCK_HOLD); detached, the sensor counts again only after detach_hold_ms (a
+  *     cover being put on or taken off makes and breaks its contacts) and an edge that settled afresh;
+  *   - what is shown: every rotation asked for must be read back within verify_ms; a refused or unconfirmed one backs off (2 s, doubling
+- *     to 60 s) and give_up failures in a row end automatic rotation for the session; a rotation made by someone else (System Settings)
++ *     to 60 s) while wanted. A different edge clears the backoff. A rotation made by someone else (System Settings)
+  *     is adopted, and automatic rotation then waits until the tablet is turned to another edge;
+  *   - touch: PianoTouch is told the rotation shown, never one only asked for, again after every change (TouchRotation.h);
+  *   - audio: the speakers' stereo orientation (PianoAudio's machdep.piano_audio_miplay_rot, taken at its next speaker start)
+@@ -35,7 +36,6 @@ typedef struct {
+     uint32_t detach_hold_ms;       /* 1500 */
+     uint32_t verify_ms;            /* 2000: a rotation not read back by then has failed */
+     uint32_t retry_first_ms, retry_max_ms;   /* 2000, 60000 */
+-    uint32_t give_up;              /* 5 failures in a row: automatic rotation off until the agent restarts */
+     uint32_t touch_retry_ms;       /* 5000: PianoTouch not there or refusing */
+     int cover_lock;                /* PAR_LOCK_HOLD */
+     int unknown_cover_attached;    /* 0: no PianoKeyboard (or no answer) counts as detached */
+@@ -55,7 +55,6 @@ typedef struct {
+     int manual, manual_edge;       /* someone else rotated: automatic rotation waits for an edge other than manual_edge */
+     uint32_t failures, backoff_ms;
+     uint64_t retry_at;
+-    int gave_up;
+     int touch;                     /* degrees PianoTouch was told, -1 none */
+     uint64_t touch_retry_at;
+     uint32_t applies, confirmed, refused, unconfirmed, manual_changes;
+diff --git a/package/PianoAuto/AutoStream.c b/package/PianoAuto/AutoStream.c
+index 2aeeef502..6b145ea43 100644
+--- a/package/PianoAuto/AutoStream.c
++++ b/package/PianoAuto/AutoStream.c
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+ /* One sensor stream's on/off lifecycle: see AutoStream.h. */
+ #include "AutoStream.h"
+@@ -10,7 +11,6 @@ void pas_defaults(PasConfig *c)
+     c->rearms = 2;
+     c->retry_first_ms = 1000;
+     c->retry_max_ms = 32000;
+-    c->failures = 6;
+ }
+
+ void pas_init(PasStream *s, const PasConfig *c)
+@@ -33,7 +33,6 @@ static void failure(PasStream *s, uint64_t now)
+     if (!s->backoff_ms) s->backoff_ms = s->cfg.retry_first_ms;
+     else s->backoff_ms = s->backoff_ms > s->cfg.retry_max_ms / 2 ? s->cfg.retry_max_ms : s->backoff_ms * 2;
+     s->retry_at = now + s->backoff_ms;
+-    if (s->fails >= s->cfg.failures) s->state = PAS_FAILED;
+ }
+
+ static void success(PasStream *s)
+@@ -46,7 +45,11 @@ void pas_want(PasStream *s, int want, uint64_t now_ms)
+ {
+     (void)now_ms;
+     want = want != 0;
+-    if (want && !s->want) s->rearms_left = s->cfg.rearms;    /* a new period of wanting it */
++    if (want && !s->want) {                                    /* a new open: earlier failures do not hold it back */
++        s->rearms_left = s->cfg.rearms;
++        s->fails = s->backoff_ms = 0;
++        s->retry_at = 0;
++    }
+     s->want = want;
+     if (!want && s->outstanding != PAS_ACT_DISABLE) s->rearm = 0;   /* the disable that goes out now is no re-arm */
+ }
+@@ -54,7 +57,7 @@ void pas_want(PasStream *s, int want, uint64_t now_ms)
+ /* What would go out if nothing waited (the backoff, the guard). */
+ static int wanted_action(const PasStream *s)
+ {
+-    if (s->state == PAS_FAILED || s->outstanding != PAS_ACT_NONE) return PAS_ACT_NONE;
++    if (s->outstanding != PAS_ACT_NONE) return PAS_ACT_NONE;
+     if (s->dirty) return PAS_ACT_DISABLE;
+     if (s->state == PAS_OFF) return s->want ? PAS_ACT_ENABLE : PAS_ACT_NONE;
+     if (s->state == PAS_ON) return !s->want || s->rearm ? PAS_ACT_DISABLE : PAS_ACT_NONE;
+@@ -87,7 +90,6 @@ void pas_response(PasStream *s, int ok, uint64_t now_ms)
+     const int was = s->outstanding;
+     if (was == PAS_ACT_NONE) return;           /* late (after its timeout) or not ours */
+     s->outstanding = PAS_ACT_NONE;
+-    if (s->state == PAS_FAILED) return;        /* an error event ended it while the request was out */
+     if (was == PAS_ACT_ENABLE) {
+         if (ok) {
+             s->state = PAS_ON;
+@@ -126,7 +128,6 @@ int pas_event(PasStream *s, uint64_t now_ms)
+
+ void pas_error(PasStream *s, uint64_t now_ms)
+ {
+-    if (s->state == PAS_FAILED) return;
+     s->dirty = 1;
+     s->rearm = s->waiting = 0;
+     if (s->outstanding == PAS_ACT_NONE) s->state = PAS_OFF;
+@@ -135,7 +136,6 @@ void pas_error(PasStream *s, uint64_t now_ms)
+
+ void pas_tick(PasStream *s, uint64_t now_ms)
+ {
+-    if (s->state == PAS_FAILED) return;
+     if (s->outstanding != PAS_ACT_NONE) {
+         if (now_ms - s->sent_ms < s->cfg.response_ms) return;
+         ++s->timeouts;
+@@ -160,7 +160,6 @@ void pas_tick(PasStream *s, uint64_t now_ms)
+
+ uint64_t pas_deadline(const PasStream *s, uint64_t now_ms)
+ {
+-    if (s->state == PAS_FAILED) return 0;
+     if (s->outstanding != PAS_ACT_NONE) return s->sent_ms + s->cfg.response_ms;
+     uint64_t best = 0;
+     if (s->state == PAS_ON && s->waiting) best = s->on_ms + s->cfg.first_event_ms;
+@@ -178,7 +177,6 @@ const char *pas_state_name(int state)
+     case PAS_ENABLING: return "enabling";
+     case PAS_ON: return "on";
+     case PAS_DISABLING: return "disabling";
+-    case PAS_FAILED: return "failed";
+     }
+     return "?";
+ }
+diff --git a/package/PianoAuto/AutoStream.h b/package/PianoAuto/AutoStream.h
+index a99ee5b3c..b7c231ec2 100644
+--- a/package/PianoAuto/AutoStream.h
++++ b/package/PianoAuto/AutoStream.h
+@@ -1,4 +1,5 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+ /* One sensor stream of the hub, switched on and off as its consumer's conditions change (the ambient light with the display and the
+  * cover's lid, the accelerometer with the cover): PianoSensors' kext (level S4, docs/drivers/sensors.md section 5a) keeps one of these
+@@ -20,7 +21,7 @@
+  *     before the next enable; a late answer is ignored;
+  *   - an error event of the hub about the stream (message 130) is a failure that also leaves the hub's state unknown: its events are
+  *     dropped, and once no request is out a disable goes out first (after the backoff), then a fresh enable;
+- *   - failures back off (retry_first_ms doubling to retry_max_ms); failures in a row end the stream for the boot (PAS_FAILED), and the
++ *   - failures back off (retry_first_ms doubling to retry_max_ms) while wanted. A new open resets the backoff. The
+  *     guard (SensorsGuard) still counts each one.
+  * Portable C, integer only, no allocation, no C library; host-tested (tests/stream_tests.h). */
+ #ifndef PIANO_AUTO_STREAM_H
+@@ -30,7 +31,7 @@
+ extern "C" {
+ #endif
+
+-enum {PAS_OFF = 0, PAS_ENABLING = 1, PAS_ON = 2, PAS_DISABLING = 3, PAS_FAILED = 4};
++enum {PAS_OFF = 0, PAS_ENABLING = 1, PAS_ON = 2, PAS_DISABLING = 3};
+ enum {PAS_ACT_NONE = 0, PAS_ACT_ENABLE = 1, PAS_ACT_DISABLE = 2};
+ enum {PAS_EV_DROP = 0, PAS_EV_USE = 1, PAS_EV_FIRST = 2};
+
+@@ -39,7 +40,6 @@ typedef struct {
+     uint32_t first_event_ms;         /* 3000 */
+     uint32_t rearms;                 /* 2 */
+     uint32_t retry_first_ms, retry_max_ms;   /* 1000, 32000 */
+-    uint32_t failures;               /* 6 in a row: PAS_FAILED */
+ } PasConfig;
+
+ typedef struct {
+@@ -69,7 +69,7 @@ void pas_sent(PasStream *s, int action, uint64_t now_ms);
+ void pas_response(PasStream *s, int ok, uint64_t now_ms);
+ /* An event (an indication with this client's samples): PAS_EV_DROP, PAS_EV_USE, PAS_EV_FIRST. */
+ int pas_event(PasStream *s, uint64_t now_ms);
+-/* An error event of the hub about this stream (message 130): a failure (backoff, counted toward PAS_FAILED), the hub's state unknown
++/* An error event of the hub about this stream (message 130): a failure (backoff), the hub's state unknown
+  * (events dropped; a disable before the next enable). An enable out stays out: its answer ends it, and a success then does not reset
+  * the backoff the error started. */
+ void pas_error(PasStream *s, uint64_t now_ms);
+diff --git a/package/PianoAuto/tests/auto_host.c b/package/PianoAuto/tests/auto_host.c
+index edb1b345f..1806e1787 100644
+--- a/package/PianoAuto/tests/auto_host.c
++++ b/package/PianoAuto/tests/auto_host.c
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ // Copyright (c) 2026, Leo Zhang. All rights reserved.
+ // cc -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoSensors -I../../PianoSensors/tests -I../../include auto_host.c ../AutoRotate.c ../AutoStream.c ../AutoLight.c ../../PianoSensors/SensorsPolicy.c ../../PianoSensors/SensorsOrient.c ../../PianoSensors/SensorsFixed.c -o /tmp/piano-auto-host && /tmp/piano-auto-host
+ // Host tests of PianoAuto's portable C (docs/drivers/sensors.md section 5a), synthetic inputs only, ASan/UBSan:
+ //   touch    TouchRotation.h: the four rotations against CGDisplayRotation's definition (corners), round trips, clamping, the HID scale,
+ //            the latch at touch-down
+ //   rotate   AutoRotate.c over SensorsPolicy's ps_rotation_step: settle and interval, the cover (forced 0, held, at attach only,
+-//            ignored, unknown), the detach hold and contact bounce, confirmation by reading back, refusal and backoff, giving up,
++//            ignored, unknown), the detach hold and contact bounce, confirmation by reading back, refusal and bounded backoff,
+ //            rotations made by hand, the user's lock, observing only, touch retries, deadlines
+ //   audio    AutoRotate.c's speaker orientation (machdep.piano_audio_miplay_rot's rotation): the four degrees against Android's
+ //            MiSound rows and Ubuntu's speaker-rotation route table (the agent writes the rotation alone; the kext keeps the
+@@ -220,7 +221,7 @@ static void test_rotate(void)
+     par_observed(&a, 90, 0);
+     CHECK(at(1500).apply == 0);
+
+-    // refused: backoff 2, 4, 8, 16 s, then given up (5 in a row); the policy still says what it wants
++    // refused: backoff 2, 4, 8, 16, 32, 60 s while it keeps failing; turning to another edge asks at once
+     start(&c);
+     par_edge(&a, PS_EDGE_LEFT, 1000);
+     CHECK(at(1000).apply == -1 && at(1600).apply == 90);
+@@ -229,13 +230,16 @@ static void test_rotate(void)
+     d = at(2700);                                    // past the minimum interval, inside the backoff
+     CHECK(d.apply == -1 && d.want == 90 && par_deadline(&a, 2700, 1) == 3600);
+     uint64_t t = 3600;
+-    for (uint32_t backoff = 4000; a.failures < 5; backoff *= 2) {
++    for (uint32_t backoff = 4000; a.failures < 8; backoff = backoff * 2 > 60000 ? 60000 : backoff * 2) {
+         CHECK(at(t).apply == 90);
+         par_applied(&a, 90, 0, t);
+-        if (a.failures < 5) CHECK(a.retry_at == t + backoff);
++        CHECK(a.retry_at == t + backoff);
+         t = a.retry_at;
+     }
+-    CHECK(a.gave_up && a.refused == 5 && at(t + 100000).apply == -1);
++    CHECK(a.refused == 8 && at(t).apply == 90);
++    par_applied(&a, 90, 0, t);
++    par_edge(&a, PS_EDGE_RIGHT, t + 10);
++    CHECK(a.failures == 0 && at(t + 10).apply == -1 && at(t + 1010).apply == 270);
+     // unconfirmed: taken but never shown -> a failure at the verify deadline, then tried again after the backoff
+     start(&c);
+     par_edge(&a, PS_EDGE_LEFT, 1000);
+@@ -285,7 +289,7 @@ static void test_rotate(void)
+     par_touch_done(&a, 180, 0, 3000);
+     CHECK(at(4000).touch == -1 && par_deadline(&a, 4000, 1) == 8000 && at(8000).touch == 180);
+     printf("PASS rotate: settle and interval, the cover (held, at attach, ignored, unknown), detach hold and bounce, reading back, "
+-           "backoff and giving up, rotations by hand, the lock, observing only, touch retries, deadlines\n");
++           "bounded backoff, rotations by hand, the lock, observing only, touch retries, deadlines\n");
+ }
+
+ static void test_orientation(void)
+@@ -442,8 +446,8 @@ static void test_android_als(void)
+     pas_sent(&l.stream, PAS_ACT_ENABLE, 6);
+     CHECK(pal_event(&l, sfx_float_from_ratio(15000, 1), 7) == (int32_t)pa_sdr_permille(1952) && l.lux == 11165);
+     CHECK(l.stream.sessions == 2 && !pal_select_curve(&l, PS_ALS_REFERENCE, 1, 921));
+-    l.stream.state = PAS_FAILED;
+-    CHECK(pal_select_curve(&l, PS_ALS_LEGACY, 2, 921) && l.stream.state == PAS_FAILED);
++    pas_response(&l.stream, 0, 8);
++    CHECK(pal_select_curve(&l, PS_ALS_LEGACY, 2, 921) && l.stream.state == PAS_OFF);
+     CHECK(pal_event(&l, 0, 8) == -1 && pal_tick(&l, 20000) == -1);
+ }
+
+diff --git a/package/PianoAuto/tests/stream_tests.h b/package/PianoAuto/tests/stream_tests.h
+index 53207b2eb..bd826e0f7 100644
+--- a/package/PianoAuto/tests/stream_tests.h
++++ b/package/PianoAuto/tests/stream_tests.h
+@@ -1,9 +1,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
++// Upstream recovery portions SPDX-License-Identifier: BSD-2-Clause-Patent (PianoSensors/NOTICE-full-rotation-1227.md)
+ // Copyright (c) 2026, Leo Zhang. All rights reserved.
+ // Included by auto_host.c:
+ //   stream   AutoStream.c: one request outstanding, no nested close, the first event never dropped (also before the enable's answer),
+ //            readings resume after every off/on (Ubuntu v1.1.1's bug, 20 cycles), re-arm on a missing first event, timeouts and late
+-//            answers, the hub's error events, backoff and giving up, deadlines
++//            answers, the hub's error events, bounded backoff, deadlines
+ //   light    AutoLight.c over SensorsPolicy's ps_als_step: the first sample at once, smoothing to the curve with ticks only while moving,
+ //            the stream off with the display or the lid, and the fresh start at wake (no fade from the level before the sleep)
+ #ifndef PIANO_AUTO_STREAM_TESTS_H
+@@ -148,30 +149,33 @@ static void test_stream(void)
+     CHECK(send_now(&st, 1010) == PAS_ACT_DISABLE);
+     pas_response(&st, 1, 1020);
+     CHECK(send_now(&st, 1020) == PAS_ACT_ENABLE);
+-    // errors in a row end it; a late answer then changes nothing
+-    pas_init(&st, &c);
+-    pas_want(&st, 1, 0);
+-    for (unsigned i = 0; i < c.failures; ++i) pas_error(&st, 0);
+-    CHECK(st.state == PAS_FAILED);
+-    pas_init(&st, &c);
+-    pas_want(&st, 1, 0);
+-    send_now(&st, 0);
+-    for (unsigned i = 0; i < c.failures; ++i) pas_error(&st, 0);
+-    pas_response(&st, 1, 10);
+-    CHECK(st.state == PAS_FAILED && st.outstanding == PAS_ACT_NONE && send_now(&st, 100000) == PAS_ACT_NONE);
+-
+-    // refused enables: backoff 1, 2, 4, 8, 16 s, then failed for the boot
++    // refused enables: backoff 1, 2, 4, 8, 16, 32, 32 s while wanted, never an end
+     pas_init(&st, &c);
+     pas_want(&st, 1, 0);
+     uint64_t t = 0;
+-    for (uint32_t i = 0, backoff = 1000; i < 6; ++i, backoff *= 2) {
++    for (uint32_t i = 0, backoff = 1000; i < 12; ++i, backoff = backoff * 2 > 32000 ? 32000 : backoff * 2) {
+         CHECK(send_now(&st, t) == PAS_ACT_ENABLE);
+         pas_response(&st, 0, t);
+-        if (i < 5) CHECK(st.state == PAS_OFF && st.retry_at == t + backoff && send_now(&st, t + backoff - 1) == PAS_ACT_NONE);
++        CHECK(st.state == PAS_OFF && st.retry_at == t + backoff && send_now(&st, t + backoff - 1) == PAS_ACT_NONE);
++        CHECK(pas_deadline(&st, t) == t + backoff);
+         t = st.retry_at;
+     }
+-    CHECK(st.state == PAS_FAILED && st.errors == 6 && send_now(&st, t + 100000) == PAS_ACT_NONE && pas_deadline(&st, t) == 0);
+-    CHECK(pas_event(&st, t) == PAS_EV_DROP);
++    CHECK(st.errors == 12 && send_now(&st, t) == PAS_ACT_ENABLE);
++    pas_response(&st, 1, t + 5);
++    CHECK(st.state == PAS_ON && st.fails == 0 && pas_event(&st, t + 6) == PAS_EV_FIRST);
++    // the next open asks at once, whatever failed before
++    pas_init(&st, &c);
++    pas_want(&st, 1, 0);
++    for (unsigned i = 0; i < 6; ++i) {
++        send_now(&st, st.retry_at);
++        pas_response(&st, 0, st.retry_at);
++    }
++    t = st.retry_at - 1;
++    pas_want(&st, 0, t);
++    pas_want(&st, 1, t);
++    CHECK(send_now(&st, t) == PAS_ACT_ENABLE);
++    pas_response(&st, 1, t + 1);
++    CHECK(st.state == PAS_ON);
+
+     // 20 off/on cycles (the S4 test on the host): every session's readings resume, each first sample marked
+     pas_init(&st, &c);
+diff --git a/package/PianoSensors/PianoSensors.cpp b/package/PianoSensors/PianoSensors.cpp
+index 0bb2a5a74..5b0d6dbb1 100644
+--- a/package/PianoSensors/PianoSensors.cpp
++++ b/package/PianoSensors/PianoSensors.cpp
+@@ -2,22 +2,22 @@
+ // Copyright (c) 2026, Leo Zhang. All rights reserved.
+ // PianoSensors: the ADSP sensor hub of piano (SSC in msm/adsp/sensor_pd) for macOS 27, native at EL1, as a client of PianoPower's
+ // running DSP through package/include/PianoAdspContract.h (charging.md §9). Design, facts, ladder: docs/drivers/sensors.md. Never
+-// starts, stops or restarts the DSP, never votes a rail; everything stops on the guard's first strike (SensorsGuard.h, sensors.md §7).
++// starts, stops or restarts the DSP, never votes a rail; traffic follows service readiness and each session belongs to one generation.
+ //   piano-sensors=1  survey, read only: PianoPower's health (the DSP, the charger domain, the link) through the guard; the FastRPC
+ //                    channel registered (PianoPower answers the DSP's open, the state Linux keeps from boot; nothing is sent on it);
+ //                    a QRTR port following service 400 (no traffic); the sensor pack read from the ESP and checked; the apps SMMU's
+ //                    entries of the sensors PD's streams planned (loads only); the arena address checked, not mapped.
+ //   piano-sensors=2  + the FastRPC reverse file service (SensorsRpc.c): the arena mapped, the streams through a bypass bank, attach to
+ //                    the sensors PD, the listener, every DSP file call answered from the pack in memory, writes declined; the guard's
+-//                    tokens before the attach, its strikes after, its decline mode once off; between the attach and the listening a
++//                    tokens before the attach, bounded backoff after failures; between the attach and the listening a
+ //                    deadline and, at any stop, the session released first (sensors.md §7 rule 7: the PD is never left waiting).
+ //   piano-sensors=3  + the SNS client (SensorsClient.c): SUID lookups and attributes, the sensor list published; no stream.
+ //   piano-sensors=4  + the streams (SensorsStream.c, sensors.md §5c): the ambient light on change and the accelerometer at 10 Hz,
+ //                    each on a QRTR port (a QMI client) of its own, only while a consumer needs it (the light: PianoBacklight's
+ //                    automatic mode, the display on, the lid open; the accelerometer: piano-rotated, the display on, the cover
+ //                    detached); piano-sensors-lux, -light-target, -edge, -seq published; joins the power tree: a system sleep
+-//                    disables both first (a port closed if the hub does not answer in time); the guard's strike ends them.
+-// Other arguments: piano-sensors-delay=S, -settle=S (20), -rpc-pa=ADDR (the arena; default the sensors' slice of
++//                    disables both first (a port closed if the hub does not answer in time); lost services restart on return.
++// Other arguments: piano-sensors-delay=S, -settle=S (0), -rpc-pa=ADDR (the arena; default the sensors' slice of
+ // PianoDspMemory.h's split; 0: no file service), -bank=N (3),
+ // -smmu=0 (leave the SMMU alone), -nopack=1 (level 2 without a pack: every open fails, the paths are logged), -channel=0 (level 1
+ // does not register the channel), -log=0..2 (1), -rpc-frame=N (1: the file service's framing, SensorsRpc.h's SSR_FRAME_* bits: 1 Linux's
+@@ -78,6 +78,9 @@ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, voi
+ // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
+ volatile int32_t piano_sensors_stage = 0;
+ }
++#include "SensorsService.h"
++#include "SensorsWatch.h"
++#include "SensorsRotationClient.h"
+ #include "SmmuStream.h"
+ #include "PersistExt4Pack.h"
+ #include "SensorsRpcArena.h"
+@@ -112,7 +115,7 @@ void readArgs()
+   if (gArgs.level > 4) gArgs.level = 4;
+   gArgs.delay = bootArg("piano-sensors-delay", 0);
+   if (gArgs.delay > 600) gArgs.delay = 600;
+-  gArgs.settle = bootArg("piano-sensors-settle", 20);
++  gArgs.settle = bootArg("piano-sensors-settle", 0);
+   if (gArgs.settle > 600) gArgs.settle = 600;
+   gArgs.bank = bootArg("piano-sensors-bank", PS_CONTEXT_BANK);
+   gArgs.smmu = bootArg("piano-sensors-smmu", 1);
+@@ -146,7 +149,7 @@ void readArgs()
+   gArgs.backlight = bootArg("piano-backlight", pianoboot::kDefaultBacklightLevel);         // PianoBacklight's level: its automatic mode needs 2
+   gArgs.backlightAuto = bootArg("piano-backlight-auto", 0);
+   gArgs.backlightAndroid = bootArg("piano-backlight-android", 1) == 1;
+-  gArgs.rotateAgent = bootArg("piano-rotate", 0);          // piano-rotated exits at 0
++  gArgs.rotateAgent = bootArg("piano-rotate", 3);          // piano-rotated exits at 0
+   gArgs.rotateTest = bootArg("piano-rotate-test", 0);      // 1: the agent takes its edges from a preference, not from here
+   gArgs.rotateCover = bootArg("piano-rotate-cover", 2);    // piano-rotated still consumes docked edges in PAR_LOCK_IGNORE
+   SfxAxes gyro, mag;
+@@ -245,7 +248,6 @@ void guardResult(int ok)
+ int guardAdmit()
+ {
+   IOLockLock(gGuardLock);
+-  sg_file_call(&gGuard, nowMs());
+   const int serve = sg_serve_files(&gGuard);
+   IOLockUnlock(gGuardLock);
+   return serve;
+@@ -504,12 +506,10 @@ int loadPackFromEsp()
+ {
+   uint32_t lun = 0;
+   uint64_t first = 0, blocks = 0;
+-  for (unsigned waited = 0; !native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks); ++waited) {
+-    if (waited >= 120) {
+-      strlcpy(gPackText, "no ESP partition (NativeUfs did not publish \"" SL_PARTITION "\" within 120 s)", sizeof gPackText);
+-      return SL_NOT_FOUND;
+-    }
+-    IOSleep(1000);
++  // NativeUfs matches the same root device at a higher probe score and starts first, so its bring-up is decided by now.
++  if (!native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks)) {
++    strlcpy(gPackText, "no ESP partition (\"" SL_PARTITION "\" not in the UFS partition tables, or the UFS host is down)", sizeof gPackText);
++    return SL_NOT_FOUND;
+   }
+   Partition *part = IOMallocType(Partition);
+   FatVolume *volume = IOMallocType(FatVolume);
+@@ -600,13 +600,7 @@ int loadPersistPack(bool fromAddon)
+   using persist_ext4::Result;
+   uint32_t lun = 0;
+   uint64_t first = 0, blocks = 0;
+-  // Loading the ESP already waited for NativeUfs. A RAM addon can be ready first.
+-  unsigned retries = fromAddon ? 120 : 0;
+-  bool found;
+-  while (!(found = native_ufs_part_find("persist", &lun, &first, &blocks)) && retries) {
+-    --retries;
+-    IOSleep(1000);
+-  }
++  const bool found = native_ufs_part_find("persist", &lun, &first, &blocks);
+   Result rc = Result::NotFound;
+   if (found) {
+     Partition *part = IOMallocType(Partition);
+@@ -702,20 +696,32 @@ int opPackRead(void *, uint64_t offset, void *to, uint32_t length)
+ }
+ void *opAlloc(void *, uint32_t bytes) {return IOMallocData(bytes);}
+ int opAdmit(void *) {return guardAdmit();}
+-// The release may go only to the DSP we attached to and only while it shows no sign of dying (a fatal bit or report, a crash reason, the
+-// link or the charger domain in another generation): a dying DSP is never touched. PianoPower's quiet does not hold it back (one message,
+-// against a sensor PD that would otherwise wait into its watchdog, which takes charging with it).
+-int opTellable(void *)
+-{
+-  PianoAdspHealth h;
+-  piano_adsp_health(&h);
+-  IOLockLock(gGuardLock);
+-  const bool started = gGuard.started != 0;
+-  const uint32_t link0 = gGuard.link0, charger0 = gGuard.charger_ups0;
+-  IOLockUnlock(gGuardLock);
+-  return h.version == PIANO_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal && !h.fatal_reports && !h.crash[0] &&
+-         h.charger_pd == SG_CHARGER_UP && started && h.link_generation == link0 && h.charger_generation == charger0;
+-}
++// Each RPC thread retains its own attach identity. Never release a session
++// against a newer DSP or charger generation sampled by the main thread.
++struct RpcIdentity {
++  uint32_t link, charger;
++  bool valid;
++
++  void capture()
++  {
++    PianoAdspHealth h;
++    piano_adsp_health(&h);
++    valid = h.version == PIANO_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal && h.charger_pd == SG_CHARGER_UP;
++    link = h.link_generation;
++    charger = h.charger_generation;
++  }
++
++  bool tellable() const
++  {
++    PianoAdspHealth h;
++    piano_adsp_health(&h);
++    return valid && h.version == PIANO_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal &&
++           h.charger_pd == SG_CHARGER_UP && h.link_generation == link && h.charger_generation == charger;
++  }
++};
++RpcIdentity gRpcIdentity, gAudioIdentity;
++int opTellable(void *) { return gRpcIdentity.tellable(); }
++int audioTellable(void *) { return gAudioIdentity.tellable(); }
+ const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
+                         opTellable};
+
+@@ -731,7 +737,7 @@ int audioRead(void *ctx, uint64_t offset, void *to, uint32_t length)
+
+ int audioSend(void *ctx, const uint8_t *message, uint32_t length)
+ {
+-  if (!opTellable(nullptr) || !__atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE)) return -1;
++  if (!audioTellable(nullptr) || !__atomic_load_n(&gChannelUp, __ATOMIC_ACQUIRE)) return -1;
+   const int result = opSend(nullptr, message, length);
+   // Only publish after the first NEXT2 was actually queued. It blocks until
+   // AMDB asks for a file, so waiting for its response would deadlock OPEN.
+@@ -765,7 +771,7 @@ bool audioListen(PianoAudioPd *pd)
+   auto *core = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
+   if (!core) return false;
+   static SsrOps ops = {nullptr, opNow, audioSend, audioWait, audioTrace, opPublish, audioPrepare, nullptr, audioRead, nullptr,
+-                       opAdmit, opTellable};
++                       opAdmit, audioTellable};
+   ops.context = pd;
+   const SsrConfig cfg = {base, pa, bytes,
+                          static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE)), 2, gArgs.bank, gArgs.log,
+@@ -773,13 +779,14 @@ bool audioListen(PianoAudioPd *pd)
+                          gArgs.rpcDeadline * 1000u, static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES))};
+   ssr_core_init(core, &ops, &cfg);
+   if (ssr_core_audio(core, pd->data, pd->bytes, PIANO_AUDIO_PD_HEAP, PIANO_AUDIO_PD_HEAP_BYTES)) return false;
++  gAudioIdentity.capture();
+   core->audio_report = pd->report;
+   ssr_core_channel(core, 1);
+   __atomic_store_n(&gAudioCore, core, __ATOMIC_RELEASE);
+   for (;;) {
+     const bool serving = core->status.stage >= SsrStListen;
+     if (!serving) {
+-      if (!opTellable(nullptr) || guardState() == SG_OFF || ssr_core_overdue(core)) {
++      if (!audioTellable(nullptr) || ssr_core_overdue(core)) {
+         ssr_core_abort(core, "audio PD unavailable before listening");
+         break;
+       }
+@@ -1065,68 +1072,23 @@ void ssClosePort(void *, int stream)
+   gStreamServer[stream] = PianoQrtrServer{};
+ }
+
+-// The services whose properties are the streams' conditions, found by class (registered or not, as PianoBacklight finds PianoSensors):
+-// looked up every 2 s for 2 minutes, then every 30 s; retained once found. Their property-change messages (NativeGopDisplay's
+-// piano-display-power, PianoKeyboard's cover and hall) wake the main thread at once; the properties are read on each of its passes.
+-struct Watched {
+-  const char *cls;
+-  IOService *service;
+-  uint64_t next;
+-  unsigned lookups;
+-  IONotifier *interest;
+-};
+-Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr}, gKeyboard = {"PianoKeyboard", nullptr, 0, 0, nullptr},
+-        gBacklight = {"AppleARMBacklight", nullptr, 0, 0, nullptr};  // the backlight service class since the A5 rename (12-01; PianoBacklightClient.h kServiceClass)
+-
+-void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version)
+-{
+-  if (!gBacklight.service) return;  // the immutable registry snapshot is also available to the consumer
+-  const intptr_t target = out.light_valid && !out.light_fault ? out.target : -1;
+-  gBacklight.service->callPlatformFunction(pianoauto::kFunctionAmbient, false, reinterpret_cast<void *>(target),
+-      const_cast<char *>("PianoSensors"), reinterpret_cast<void *>(uintptr_t(out.lux)),
+-      const_cast<pianoauto::AmbientVersion *>(&version));
+-}
++pianosensors::ConditionWatch gWatch;
+
+-// Runs in the sender's context (NativeGopDisplay's gated power change, PianoKeyboard's thread): only wakes the main thread.
+-IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+-{
+-  if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
+-  return kIOReturnSuccess;
+-}
++void conditionWake(void *) { wake(&gMainEvents, kEvConditions); }
+
+-IOService *watched(Watched &w, uint64_t now)
++void conditionFound(void *, const char *cls, bool interested)
+ {
+-  if (w.service || now < w.next) return w.service;
+-  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
+-  OSDictionary *matching = IOService::serviceMatching(w.cls);
+-  w.service = matching ? IOService::copyMatchingService(matching) : nullptr;
+-  OSSafeReleaseNULL(matching);
+-  if (!w.service) {
+-    IOService *provider = gSelf->getProvider();
+-    OSIterator *it = provider ? provider->getChildIterator(gIOServicePlane) : nullptr;
+-    while (OSObject *o = it ? it->getNextObject() : nullptr)
+-      if (o->metaCast(w.cls) && (w.service = OSDynamicCast(IOService, o))) {
+-        w.service->retain();
+-        break;
+-      }
+-    OSSafeReleaseNULL(it);
+-  }
+-  if (w.service) {
+-    w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
+-    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
+-  }
+-  return w.service;
++  note("streams: %s %s", cls, interested ? "subscribed" : "notification unavailable");
+ }
+
+-// A number or boolean property of a watched service: its value, or fallback when absent.
+-int64_t property(IOService *s, const char *key, int64_t fallback)
++void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version)
+ {
+-  OSObject *o = s ? s->copyProperty(key) : nullptr;
+-  int64_t v = fallback;
+-  if (OSNumber *n = OSDynamicCast(OSNumber, o)) v = int64_t(n->unsigned64BitValue());
+-  else if (OSBoolean *b = OSDynamicCast(OSBoolean, o)) v = b->isTrue() ? 1 : 0;
+-  OSSafeReleaseNULL(o);
+-  return v;
++  IOService *backlight = gWatch.backlight();
++  if (!backlight) return;  // the immutable registry snapshot is also available to the consumer
++  const intptr_t target = out.light_valid && !out.light_fault ? out.target : -1;
++  backlight->callPlatformFunction(pianoauto::kFunctionAmbient, false, reinterpret_cast<void *>(target),
++      const_cast<char *>("PianoSensors"), reinterpret_cast<void *>(uintptr_t(out.lux)),
++      const_cast<pianoauto::AmbientVersion *>(&version));
+ }
+
+ void selectLightCurve(IOService *backlight)
+@@ -1152,61 +1114,7 @@ void selectLightCurve(IOService *backlight)
+   OSSafeReleaseNULL(snapshot);
+ }
+
+-const char *gLightWhy = "?", *gAccelWhy = "?";
+-
+-SsConditions readConditions(uint64_t now)
+-{
+-  SsConditions c;
+-  IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
+-  IOService *backlight = gArgs.backlightAuto == 1 && gArgs.backlight >= 2 &&
+-      (gArgs.als == 1 || (gArgs.als >= 2 && gArgs.backlightAndroid)) ? watched(gBacklight, now) : nullptr;
+-  if (backlight && gArgs.backlightAndroid) selectLightCurve(backlight);
+-  c.display = int(property(display, "piano-display-power", -1));   // unknown (not yet published) counts as on
+-  c.lid = int(property(keyboard, "piano-keyboard-hall", -1));
+-  c.attached = property(keyboard, "piano-keyboard-attached", 0) == 1;
+-  // The light: PianoBacklight's automatic mode takes the targets (piano-backlight=2, piano-backlight-auto=1), unless the user chose a
+-  // level (its published piano-backlight-auto false after a target was taken: manual by choice, until set to 1 again).
+-  if (gArgs.als == 0) {
+-    c.light_consumer = 0;
+-    gLightWhy = "piano-sensors-als=0";
+-  } else if (gArgs.als >= 2) {
+-    c.light_consumer = 1;
+-    gLightWhy = "piano-sensors-als=2";
+-  } else if (gArgs.backlight < 2 || gArgs.backlightAuto != 1) {
+-    c.light_consumer = 0;
+-    gLightWhy = "no automatic brightness (piano-backlight=2 piano-backlight-auto=1)";
+-  } else if (backlight) {
+-    c.light_consumer = property(backlight, "piano-backlight-auto-requested", 0) == 1 &&
+-                       property(backlight, "piano-backlight-control", 0) == 1;
+-    gLightWhy = c.light_consumer ? "PianoBacklight requests automatic light" : "PianoBacklight manual or control fault";
+-  } else {
+-    c.light_consumer = 0;
+-    gLightWhy = "no PianoBacklight service";
+-  }
+-  // The accelerometer: piano-rotated reads the edge (piano-rotate>=1) unless it tests with its own edges (piano-rotate-test=1).
+-  ss_rotation_demand(&c, gArgs.rotate, gArgs.rotateAgent, gArgs.rotateTest == 1, gArgs.rotateCover == 0, gArgs.accelCover);
+-  gAccelWhy = gArgs.rotate == 0 ? "piano-sensors-rotate=0" : gArgs.rotate >= 2 ? "piano-sensors-rotate=2"
+-              : c.accel_consumer ? "piano-rotated" : "no rotation agent (piano-rotate=0 or piano-rotate-test=1)";
+-  static int lastDisplay = -2, lastLid = -2, lastAttached = -2, lastWanted = -1;
+-  const int wanted = ss_accel_wanted(&c);
+-  if (gArgs.conditionTrace && (c.display != lastDisplay || c.lid != lastLid || c.attached != lastAttached || wanted != lastWanted)) {
+-    note("conditions: display=%d lid=%d attached=%d consumer=%d accel=%s (%s) with-cover=%d", c.display, c.lid, c.attached,
+-         c.accel_consumer, wanted ? "wanted" : "off", wanted ? "display on/cover permitted" : ss_accel_blocker(&c),
+-         c.accel_with_cover);
+-    lastDisplay = c.display; lastLid = c.lid; lastAttached = c.attached; lastWanted = wanted;
+-  }
+-  return c;
+-}
+-
+-// The light's consumer told to leave automatic mode (PianoBacklightAmbient -1, sensors.md 5a.4): the stream failed or the guard struck.
+-void ssLeave(void *)
+-{
+-  IOService *backlight = watched(gBacklight, ~0ull >> 1);
+-  const IOReturn r = backlight ? backlight->callPlatformFunction(pianoauto::kFunctionAmbient, false, reinterpret_cast<void *>(intptr_t(-1)),
+-                                                                 const_cast<char *>("PianoSensors"), nullptr, nullptr)
+-                               : kIOReturnNotFound;
+-  note("light: PianoBacklight told to leave automatic mode: %#x", r);
+-}
++#include "SensorsConditions.h"
+
+ // The engine's motion wake (one moving AMD state while armed, rate-limited there): PianoPolicy's user-active path. PianoPolicy
+ // gathers its own inputs and refuses when its display is on or the cover attached; here only the call and its outcome are logged.
+@@ -1222,39 +1130,33 @@ void ssMotion(void *)
+   note("amd: PianoPolicy's motion wake: %#x", r);
+ }
+
+-const SsOps kSsOps = {nullptr, ssNow, ssSend, scMayRequest, scResult, ssTrace, ssPublish, ssLeave, ssClosePort, ssMayExtra, ssMotion};
++const SsOps kSsOps = {nullptr, ssNow, ssSend, scMayRequest, scResult, ssTrace, ssPublish, ssClosePort, ssMayExtra, ssMotion};
+
+ // The power contract (PianoPowerContract.h): kOff asks the thread to disable the streams and acknowledge (at most kSleepWaitMs, then
+ // the ports of streams not off are closed); kOn lets them start again.
+ volatile uint32_t gAsleep, gAckDue;
+ constexpr uint32_t kSleepWaitMs = 800;
+-// The file service stopped for good. Before an attach was answered it is one failure (the guard's backoff, as before); after it, the
+-// sensors are off for the boot (SG_REASON_FILES: without its files the PD has no sensors, nothing more is asked of it), the session
+-// having been released (or withheld from a dying DSP: then the guard is off already).
++// Retry released sessions with backoff; an unconfirmed release waits for a new channel.
+ void fileServiceStopped()
+ {
+   static const char *const releases[] = {"no release needed", "released", "release refused", "release not answered", "release withheld"};
+   const SsrStatus &s = gCore->status;
+   const int r = s.release >= 0 && s.release <= SSR_RELEASE_WITHHELD ? s.release : 0;
+   note("file service stopped: stage %d error %d frame %s inits %u: %s", s.stage, s.error, ssr_frame_name(s.frame), s.inits, releases[r]);
+-  if (s.release == SSR_RELEASE_NONE) {
+-    guardResult(0);
+-    return;
+-  }
+-  IOLockLock(gGuardLock);
+-  sg_strike(&gGuard, SG_REASON_FILES);
+-  IOLockUnlock(gGuardLock);
+-  wake(&gMainEvents, kEvChannel);   // the main thread reports the strike and stops the SNS client and the streams
++  guardResult(0);
++  wake(&gMainEvents, kEvChannel);
+ }
+
+ }  // namespace
+
++void PianoRotationClient::demandChanged() { conditionWake(nullptr); }
++
+ // ------------------------------------------------------------------------------------------------------------ the service
+ class PianoSensors : public IOService {
+   OSDeclareDefaultStructors(PianoSensors)
+   void run();
+   void runRpc();
+-  uint32_t runStreams(uint64_t now, int state, int reason, const PianoAdspHealth &h);
++  uint32_t runStreams(uint64_t now, int state, const PianoAdspHealth &h);
+   void publishTypes();
+   void publishStatus(const SgDsp &d, const PianoAdspHealth &h);
+   static void mainThread(void *self, wait_result_t);
+@@ -1302,6 +1204,7 @@ bool PianoSensors::start(IOService *provider)
+   if (gArgs.level == 4) registerFaultObserve();
+   gSelf = this;
+   setProperty("piano-sensors", gArgs.level, 32);
++  if (gArgs.level >= 4) setProperty("IOUserClientClass", "PianoRotationClient");
+   registerService();   // consumers (PianoBacklight's automatic mode, piano-rotated) find the service by matching
+   gGuardLock = IOLockAlloc();
+   gCore = static_cast<SsrCore *>(IOMallocZeroData(sizeof(SsrCore)));
+@@ -1532,8 +1435,10 @@ void PianoSensors::run()
+   int lastState = -1;
+   uint64_t published = 0;
+   bool first = true;
+-  uint32_t waitMs = 1000;   // runStreams retunes it; the display's power and the cover arrive as messages (2026-12-01, K11 rank 9)
+-  if (gEngine) {   // joined once this loop runs, so that a sleep's kOff always finds the thread that acknowledges it
++  uint32_t waitMs = 0;  // take the initial health and service snapshots immediately
++  if (gEngine) {
++    gWatch.start(conditionWake, conditionFound, nullptr, gArgs.backlightAuto == 1 && gArgs.backlight >= 2 &&
++                 (gArgs.als == 1 || (gArgs.als >= 2 && gArgs.backlightAndroid)));
+     const IOReturn r = pianopower::join(this);
+     note("streams: joined the power tree (%#x): a system sleep disables them first", r);
+   }
+@@ -1544,6 +1449,7 @@ void PianoSensors::run()
+     piano_adsp_health(&h);
+     const SgDsp d = sensors_dsp_of(&h);
+     IOLockLock(gGuardLock);
++    const bool changed = pianosensors::generationChanged(gGuard, d);
+     const int state = sg_observe(&gGuard, &d, t), reason = gGuard.reason;
+     IOLockUnlock(gGuardLock);
+     if (first || h.stage != last.stage || h.dsp_up != last.dsp_up || h.fatal != last.fatal || h.fatal_reports != last.fatal_reports ||
+@@ -1555,32 +1461,13 @@ void PianoSensors::run()
+       last = h;
+     }
+     if (state != lastState) {
+-      note("guard: %s%s%s", sg_state_name(state), state == SG_OFF ? ": " : "", state == SG_OFF ? sg_reason_name(reason) : "");
+-      if (state == SG_OFF) note("off for the rest of the boot: no request is sent; the DSP's file calls are answered with an error");
++      note("guard: %s (%s)", sg_state_name(state), sg_reason_name(reason));
+       lastState = state;
++      wake(&gRpcEvents, kEvChannel);
+     }
+-    PianoQrtrServer s;
+-    if (gPort >= 0 && !piano_qrtr_server(gPort, &s) && (s.generation != gSns.generation || s.up != gSns.up)) {
+-      gSns = s;
+-      note("SNS service %#x: %s node %u port %u instance %#x (generation %u)", PS_QMI_SNS, s.up ? "announced at" : "not announced,", s.node,
+-           s.port, s.instance, s.generation);
+-      if (gClient) sc_service(gClient, s.up, s.generation);
+-    }
+-    if (gClient) {
+-      while (gRing->tail != __atomic_load_n(&gRing->head, __ATOMIC_ACQUIRE)) {
+-        const Packet &p = gRing->slot[gRing->tail % kRingSlots];
+-        if (!p.source) sc_receive(gClient, p.data, p.length);
+-        else if (gEngine && p.source <= SS_STREAMS) ss_receive(gEngine, int(p.source) - 1, p.data, p.length);
+-        __atomic_store_n(&gRing->tail, gRing->tail + 1, __ATOMIC_RELEASE);
+-      }
+-      if (state == SG_RUN || state == SG_BACKOFF) sc_tick(gClient);
+-      if (gTypesDirty) {
+-        gTypesDirty = 0;
+-        publishTypes();
+-        if (sc_settled(gClient)) note("sensor list settled (piano-sensors-types)");
+-      }
+-    }
+-    if (gEngine) waitMs = runStreams(t, state, reason, h);
++    if (changed || (state == SG_WAIT && reason != SG_REASON_NONE))
++      pianosensors::disconnect(gClient, gSns, gEngine, gStreamServer);
++    waitMs = runStreams(t, state, h);
+     if (first || t - published >= 1000) {
+       publishStatus(d, h);
+       published = t;
+@@ -1589,98 +1476,7 @@ void PianoSensors::run()
+   }
+ }
+
+-// Level 4, on the main thread after the list: the guard's word, the ports, the list's sensors, the conditions, a sleep under way, then
+-// the engine's tick. Returns how long the thread may wait: 250 ms while a stream is busy or the list is not settled, 1 s at rest —
+-// the display's power and the cover are messages (their property changes wake this thread, the properties are read on each pass),
+-// so the old 250 ms display-on poll became the 1 s bounded fallback (2026-12-01); shorter when the engine has a deadline, 20 ms
+-// while a sleep waits for the disables.
+-uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const PianoAdspHealth &h)
+-{
+-  static bool closedAfterStrike;
+-  static uint32_t engineAsleep;
+-  static uint64_t sleepSince, reopenAt;
+-  const uint32_t asleep = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);
+-  if (state == SG_OFF && !gEngine->off) ss_off(gEngine);
+-  if (gEngine->off) {
+-    // The ports that carried a request are closed (the hub forgets their streams) only while the DSP may still be told: the strike
+-    // was ours or the charger's restart, the DSP is up without a fatal sign, the charger domain up again and PianoPower not asking
+-    // for quiet. A dead or dying DSP is never touched.
+-    const bool tellable = reason == SG_REASON_ERRORS || reason == SG_REASON_FILE_STORM || reason == SG_REASON_DISABLED ||
+-                          reason == SG_REASON_CHARGER || reason == SG_REASON_FILES;
+-    if (!closedAfterStrike && tellable && h.version == PIANO_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal && !h.fatal_reports &&
+-        !h.crash[0] && !h.quiet && h.charger_pd == SG_CHARGER_UP) {
+-      ss_close_all(gEngine);
+-      closedAfterStrike = true;
+-    }
+-    if (__atomic_exchange_n(&gAckDue, 0u, __ATOMIC_ACQ_REL)) acknowledgeSetPowerState();
+-    return 1000;
+-  }
+-  // A port the engine closed (a sleep's wait ran out, a new default sensor) is opened again, never during a sleep.
+-  for (int i = 0; i < SS_STREAMS; ++i) {
+-    if (!ss_enabled(gEngine, i)) continue;
+-    if (gStreamPort[i] < 0 && !asleep && t >= reopenAt) {
+-      openStreamPort(i);
+-      if (gStreamPort[i] < 0) reopenAt = t + 5000;
+-    }
+-    PianoQrtrServer s;
+-    if (gStreamPort[i] >= 0 && !piano_qrtr_server(gStreamPort[i], &s) &&
+-        (s.generation != gStreamServer[i].generation || s.up != gStreamServer[i].up)) {
+-      gStreamServer[i] = s;
+-      ss_service(gEngine, i, s.up, s.generation);
+-    }
+-  }
+-  ss_from_list(gEngine, gClient);
+-  const SsConditions c = readConditions(t);
+-  ss_conditions(gEngine, &c);
+-  if (asleep != engineAsleep) {
+-    engineAsleep = asleep;
+-    sleepSince = t;
+-    ss_sleep(gEngine, int(asleep));
+-    note("streams: %s", asleep ? "system sleep: disabling them" : "awake");
+-  }
+-  static uint64_t extraReopenAt[SS_TOTAL_STREAMS - SS_STREAMS];
+-  for (int i = SS_STREAMS; i < SS_TOTAL_STREAMS; ++i) {
+-    if (!ss_enabled(gEngine, i)) continue;
+-    uint64_t &retry = extraReopenAt[i - SS_STREAMS];
+-    if (gStreamPort[i] < 0 && !asleep && gStreamPort[SS_LIGHT] >= 0 && gStreamPort[SS_ACCEL] >= 0 &&
+-        gEngine->ch[i].found && ss_can_open(gEngine, i) && t >= retry && ssMayExtra(nullptr)) {
+-      openStreamPort(i);
+-      if (gStreamPort[i] < 0) retry = t + 5000;
+-    }
+-    PianoQrtrServer s;
+-    if (gStreamPort[i] >= 0 && !piano_qrtr_server(gStreamPort[i], &s)) {
+-      // SUIDs belong to the hub that answered discovery. A port can follow a different instance during a service change.
+-      const bool match = s.up && gSns.up && s.node == gSns.node && s.port == gSns.port && s.instance == gSns.instance;
+-      if (s.generation != gStreamServer[i].generation || match != bool(gEngine->ch[i].up)) {
+-        clearExtraQueue(i);
+-        gStreamServer[i] = s;
+-        ss_service(gEngine, i, match, s.generation);
+-      }
+-    }
+-    if (ssMayExtra(nullptr)) drainExtraQueue(i);
+-    else clearExtraQueue(i);
+-  }
+-  ss_tick(gEngine);
+-  if (asleep && __atomic_load_n(&gAckDue, __ATOMIC_ACQUIRE)) {
+-    const bool idle = ss_idle(gEngine) != 0;
+-    if (!idle && t - sleepSince < kSleepWaitMs) return 20;
+-    // Not off in time: their ports are closed (the hub drops a gone client's requests), unless PianoPower asks for quiet (then they
+-    // stay on through the sleep: nothing is sent while it configures the charger).
+-    if (!idle && !h.quiet) ss_force_off(gEngine);
+-    if (gExtraRings && !h.quiet && guardState() != SG_OFF && !piano_adsp_quiet()) ss_force_extra_off(gEngine);
+-    note("streams: ready for the sleep after %llu ms%s", (unsigned long long)(t - sleepSince),
+-         idle ? "" : h.quiet ? " (not off: PianoPower asks for quiet)" : " (ports closed)");
+-    __atomic_store_n(&gAckDue, 0u, __ATOMIC_RELEASE);
+-    acknowledgeSetPowerState();
+-  }
+-  // The display's power is an event (NativeGopDisplay's property change): the conditions are re-read on every pass, so a missed
+-  // message costs at most the 1 s fallback, and the 250 ms poll runs only while a stream is busy or the list is not settled.
+-  uint32_t wait = !ss_idle(gEngine) || !sc_settled(gClient) ? 250 : 1000;
+-  const uint64_t due = ss_deadline(gEngine);
+-  if (due && due <= t) wait = 10;
+-  else if (due && due - t < wait) wait = due - t < 10 ? 10 : uint32_t(due - t);
+-  return wait;
+-}
++#include "SensorsWorker.h"
+
+ // The power contract (PianoPowerContract.h, docs/power.md §4): kOff is acknowledged by the thread once both streams are disabled (at
+ // most kSleepWaitMs: then the ports of those not off are closed); kOn lets them start again (fresh sessions: the room's light at once).
+@@ -1701,7 +1497,7 @@ IOReturn PianoSensors::setPowerState(unsigned long state, IOService *)
+
+ void PianoSensors::runRpc()
+ {
+-  // Level 2: a pack first (or piano-sensors-nopack=1), then the guard's word before each bring-up call, its strikes after.
++  // Level 2: a pack first (or piano-sensors-nopack=1), then the guard's word before each bring-up call, backoff after a failure.
+   while (__atomic_load_n(&gPackState, __ATOMIC_ACQUIRE) < 0) waitEvents(&gRpcEvents, 1000);
+   if (gPackState != SL_OK && (gArgs.persist || !gArgs.nopack)) {
+     note("file service: not started without a valid pack (%s)%s", gPackText,
+@@ -1709,44 +1505,41 @@ void PianoSensors::runRpc()
+     return;
+   }
+   stage(3, "the file service: attach when the guard allows, then serve");
+-  bool parked = false, registered = false;
++  bool registered = false;
+   for (;;) {
+     const int state = guardState();
+     const bool serving = gCore->status.stage >= SsrStListen;
+-    // Between the attach and the listening the sensor PD may already wait for us: the bring-up goes on without tokens (a handful of
+-    // calls), is held only while PianoPower asks for quiet, and ends at the guard's strike or the deadline with the session released
+-    // (SensorsRpc.c: never to a dying DSP), so no PD thread is left waiting into its watchdog (2026-11-14: the fatal 59 s after).
++    // Between the attach and the listening the sensor PD may already wait for us: the bring-up goes on without tokens and ends at the
++    // deadline with the session released (SensorsRpc.c), so no PD thread is left waiting into its watchdog.
+     if (ssr_core_bringing_up(gCore)) {
+-      if (state == SG_OFF || ssr_core_overdue(gCore)) {
+-        ssr_core_abort(gCore, state == SG_OFF ? "the guard is off before the listening" : "the listener was not up within the deadline");
++      if (ssr_core_overdue(gCore)) {
++        ssr_core_abort(gCore, "the listener was not up within the deadline");
+         fileServiceStopped();
+-        return;
++        continue;
+       }
+       if (state == SG_WAIT) {
+         waitEvents(&gRpcEvents, 100);
+         continue;
+       }
+     } else if (!serving) {
+-      if (state == SG_OFF) {
+-        if (!parked) {
+-          IOLockLock(gGuardLock);
+-          const int reason = gGuard.reason;
+-          IOLockUnlock(gGuardLock);
+-          note("file service: not attaching (the guard is off: %s)", sg_reason_name(reason));
+-        }
+-        parked = true;
+-        waitEvents(&gRpcEvents, 60000);
+-        continue;
+-      }
+       if (state != SG_RUN || (gCore->status.stage >= SsrStPack && !guardMayRequest())) {
+         waitEvents(&gRpcEvents, 250);
+         continue;
+       }
+     }
++    if (gCore->status.stage < 0) {
++      if (state != SG_RUN) { waitEvents(&gRpcEvents, 250); continue; }
++      if (!ssr_core_retry(gCore) &&
++          __atomic_load_n(&gCore->link_changes, __ATOMIC_ACQUIRE) == gCore->seen_changes) {
++        waitEvents(&gRpcEvents, 1000);
++        continue;
++      }
++    }
++    if (!gCore->attached) gRpcIdentity.capture();
+     const uint32_t attaches = gCore->status.attaches;
+     if (!ssr_core_step(gCore)) {
+       fileServiceStopped();
+-      return;
++      continue;
+     }
+     if (!registered && gCore->status.stage == SsrStListen) {
+       registered = true;
+diff --git a/package/PianoSensors/SensorsClient.h b/package/PianoSensors/SensorsClient.h
+index 06cd68ae3..f6363cecb 100644
+--- a/package/PianoSensors/SensorsClient.h
++++ b/package/PianoSensors/SensorsClient.h
+@@ -8,7 +8,7 @@
+  * One connection serves all of it (a client may ask about any SUID; the events name the sensor they are about): one request at a time,
+  * the next after its response (a response only says "received"; the data come in reports). The guard (SensorsGuard.h) is asked for
+  * each request and told each outcome: a refused request, a missing response (2 s) or an error event counts as a failure, so the
+- * guard's backoff paces the retries and its strikes end them. A SUID or attribute event that does not come within 5 s is asked again,
++ * guard's backoff paces the retries. A SUID or attribute event that does not come within 5 s is asked again,
+  * three times at most (a lookup given up counts as none found). A service that goes and comes back (a new generation) starts everything over. */
+ #ifndef SENSORS_CLIENT_H
+ #define SENSORS_CLIENT_H
+diff --git a/package/PianoSensors/SensorsGuard.c b/package/PianoSensors/SensorsGuard.c
+index 8e2bea4ec..e7f288d41 100644
+--- a/package/PianoSensors/SensorsGuard.c
++++ b/package/PianoSensors/SensorsGuard.c
+@@ -5,14 +5,11 @@
+
+ void sg_defaults(SgConfig *c)
+ {
+-    c->settle_ms = 20000;
++    c->settle_ms = 0;
+     c->backoff_first_ms = 1000;
+     c->backoff_max_ms = 64000;
+-    c->strikes = 6;
+-    c->window_ms = 600000;
+     c->bucket = 8;
+     c->refill_per_s = 4;
+-    c->file_calls_per_min = 3000;
+ }
+
+ void sg_init(SgGuard *g, const SgConfig *config)
+@@ -21,8 +18,6 @@ void sg_init(SgGuard *g, const SgConfig *config)
+     for (uint32_t i = 0; i < sizeof *g; ++i) p[i] = 0;
+     if (config) g->cfg = *config;
+     else sg_defaults(&g->cfg);
+-    if (g->cfg.strikes < 1) g->cfg.strikes = 1;
+-    if (g->cfg.strikes > 16) g->cfg.strikes = 16;
+     if (g->cfg.bucket < 1) g->cfg.bucket = 1;
+     if (g->cfg.backoff_first_ms < 1) g->cfg.backoff_first_ms = 1;
+     if (g->cfg.backoff_max_ms < g->cfg.backoff_first_ms) g->cfg.backoff_max_ms = g->cfg.backoff_first_ms;
+@@ -30,14 +25,7 @@ void sg_init(SgGuard *g, const SgConfig *config)
+     g->tokens_milli = g->cfg.bucket * 1000u;
+ }
+
+-static void off(SgGuard *g, int reason)
+-{
+-    if (g->state == SG_OFF) return;
+-    g->state = SG_OFF;
+-    g->reason = reason;
+-}
+-
+-/* RUN or BACKOFF by the clock (only once started and not quiet). */
++/* RUN or BACKOFF by the clock (only once started). */
+ static int running_state(const SgGuard *g, uint64_t now_ms)
+ {
+     return now_ms < g->backoff_until ? SG_BACKOFF : SG_RUN;
+@@ -45,21 +33,27 @@ static int running_state(const SgGuard *g, uint64_t now_ms)
+
+ int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms)
+ {
+-    if (g->state == SG_OFF) return SG_OFF;
+-    /* A dead or dying DSP is never touched, before or after we started. */
+-    if (d->fatal) {off(g, SG_REASON_FATAL); return SG_OFF;}
+-    if (d->crash && d->crash[0]) {off(g, SG_REASON_CRASH); return SG_OFF;}
+-    if (g->started) {
+-        if (!d->dsp_up || d->link_generation != g->link0) {off(g, SG_REASON_LINK); return SG_OFF;}
+-        if (d->charger_state != SG_CHARGER_UP || d->charger_ups != g->charger_ups0) {off(g, SG_REASON_CHARGER); return SG_OFF;}
+-        g->state = d->quiet ? SG_WAIT : running_state(g, now_ms);
+-        return g->state;
++    if (g->started && (d->link_generation != g->link0 || d->charger_ups != g->charger_ups0)) {
++        SgConfig config = g->cfg;
++        sg_init(g, &config);
+     }
+-    if (!d->dsp_up || d->charger_state != SG_CHARGER_UP || d->quiet) {
++    if (d->fatal || (d->crash && d->crash[0]) || !d->dsp_up ||
++        d->charger_state != SG_CHARGER_UP) {
++        g->reason = d->fatal ? SG_REASON_FATAL : (d->crash && d->crash[0]) ? SG_REASON_CRASH :
++                    !d->dsp_up ? SG_REASON_LINK : d->charger_state != SG_CHARGER_UP ? SG_REASON_CHARGER : SG_REASON_NONE;
++        g->state = SG_WAIT;
+         g->up_seen = 0;
++        return SG_WAIT;
++    }
++    g->reason = SG_REASON_NONE;
++    if (d->quiet) {
+         g->state = SG_WAIT;
+         return SG_WAIT;
+     }
++    if (g->started) {
++        g->state = running_state(g, now_ms);
++        return g->state;
++    }
+     /* the settling counts from the charger's newest generation (a restart we did not see as a down starts it over) */
+     if (!g->up_seen || d->charger_ups != g->charger_ups0) {
+         g->up_seen = 1;
+@@ -95,45 +89,17 @@ int sg_may_request(SgGuard *g, uint64_t now_ms)
+
+ void sg_result(SgGuard *g, int ok, uint64_t now_ms)
+ {
+-    if (g->state == SG_OFF) return;
+     if (ok) {g->backoff_ms = 0; return;}
+     g->failures++;
+-    const uint32_t n = g->cfg.strikes;
+-    g->strike_at[g->strike_next] = now_ms;
+-    g->strike_next = (g->strike_next + 1) % n;
+-    if (g->strike_count < n) g->strike_count++;
+-    /* the slot to be written next holds the oldest of the last n failures */
+-    if (g->strike_count == n && now_ms - g->strike_at[g->strike_next % n] <= g->cfg.window_ms) {off(g, SG_REASON_ERRORS); return;}
+     const uint32_t doubled = g->backoff_ms ? g->backoff_ms * 2u : g->cfg.backoff_first_ms;
+     g->backoff_ms = doubled > g->cfg.backoff_max_ms || doubled < g->backoff_ms ? g->cfg.backoff_max_ms : doubled;
+     g->backoff_until = now_ms + g->backoff_ms;
+     if (g->state == SG_RUN) g->state = SG_BACKOFF;
+ }
+
+-void sg_file_call(SgGuard *g, uint64_t now_ms)
+-{
+-    g->file_calls++;
+-    if (g->state == SG_OFF) return;
+-    if (!g->minute_calls || now_ms - g->minute_start >= 60000u) {
+-        g->minute_start = now_ms;
+-        g->minute_calls = 0;
+-    }
+-    if (++g->minute_calls > g->cfg.file_calls_per_min) off(g, SG_REASON_FILE_STORM);
+-}
+-
+ int sg_serve_files(const SgGuard *g)
+ {
+-    return g->state != SG_OFF;
+-}
+-
+-void sg_disable(SgGuard *g)
+-{
+-    off(g, SG_REASON_DISABLED);
+-}
+-
+-void sg_strike(SgGuard *g, int reason)
+-{
+-    off(g, reason);
++    return g->reason == SG_REASON_NONE;
+ }
+
+ const char *sg_state_name(int state)
+@@ -142,7 +108,6 @@ const char *sg_state_name(int state)
+     case SG_WAIT: return "wait";
+     case SG_RUN: return "run";
+     case SG_BACKOFF: return "backoff";
+-    case SG_OFF: return "off";
+     }
+     return "?";
+ }
+@@ -155,10 +120,6 @@ const char *sg_reason_name(int reason)
+     case SG_REASON_CRASH: return "a DSP crash reason";
+     case SG_REASON_CHARGER: return "the charger domain restarted";
+     case SG_REASON_LINK: return "the DSP link went down";
+-    case SG_REASON_ERRORS: return "repeated request failures";
+-    case SG_REASON_FILE_STORM: return "the DSP asks for files in a loop";
+-    case SG_REASON_DISABLED: return "disabled by the owner";
+-    case SG_REASON_FILES: return "the file service failed after the attach";
+     }
+     return "?";
+ }
+diff --git a/package/PianoSensors/SensorsGuard.h b/package/PianoSensors/SensorsGuard.h
+index 93f034389..c2f5bfa0c 100644
+--- a/package/PianoSensors/SensorsGuard.h
++++ b/package/PianoSensors/SensorsGuard.h
+@@ -1,23 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+-/* The safety governor of piano's sensors (docs/drivers/sensors.md section 7). The audio DSP that hosts the sensor protection domain also
+- * runs the charger firmware (charging.md); natively nothing restarts that DSP (no subsystem restart), so one DSP crash ends charging until
+- * the next boot, and Ubuntu's issue #3 showed the sensor PD's watchdog taking the whole DSP down (device.md section 2.14). The sensors are
+- * a client of the running DSP: they never start, stop or restart it and never vote its rails (PianoPower does, piano-power>=2). This file
+- * decides when the client may act at all. Portable C, integer only, no allocation, no C library; host-tested (tests/piano.c).
+- *
+- * The glue feeds it one observation of the DSP per tick (read only, from PianoPower's status) and asks it before each request it starts;
+- * the DSP's own file calls are never refused silently: in SG_OFF the file service still answers each call, with an error, at once (a call
+- * left unanswered blocks a sensor PD thread, which is what its watchdog kills the DSP for).
+- *
+- *   SG_WAIT     the DSP is not up, its charger domain is not up, PianoPower asks for quiet, or the charger's newest generation has not
+- *               been up for settle_ms: nothing is sent (the charger's own configuration goes first)
+- *   SG_RUN      requests may go, at most bucket at once, refilled at refill_per_s
+- *   SG_BACKOFF  a request failed: nothing new until the backoff ends (first_ms, doubling to max_ms; a success resets it)
+- *   SG_OFF      for the rest of the boot: the DSP's fatal bit or a crash reason, the charger domain restarted (a new generation) or the
+- *               link went down after we started, strikes failures within window_ms, the DSP asking for files in a loop, or the file
+- *               service failing after the attach (its session released: without its files the sensor PD has no sensors, and nothing
+- *               more is asked of it) */
++/* Requests follow DSP and charger readiness. Link generations reset the retry
++ * state. Failed requests retain bounded backoff; file calls always receive a reply. */
+ #ifndef SENSORS_GUARD_H
+ #define SENSORS_GUARD_H
+ #include <stdint.h>
+@@ -25,19 +9,16 @@
+ extern "C" {
+ #endif
+
+-enum {SG_WAIT = 0, SG_RUN = 1, SG_BACKOFF = 2, SG_OFF = 3};
++enum {SG_WAIT = 0, SG_RUN = 1, SG_BACKOFF = 2};
+ enum {
+-    SG_REASON_NONE = 0, SG_REASON_FATAL = 1, SG_REASON_CRASH = 2, SG_REASON_CHARGER = 3, SG_REASON_LINK = 4, SG_REASON_ERRORS = 5,
+-    SG_REASON_FILE_STORM = 6, SG_REASON_DISABLED = 7, SG_REASON_FILES = 8,
++    SG_REASON_NONE = 0, SG_REASON_FATAL = 1, SG_REASON_CRASH = 2, SG_REASON_CHARGER = 3, SG_REASON_LINK = 4,
+ };
+ #define SG_CHARGER_UP 0x1fffffffu        /* SERVREG_STATE_UP, as piano_qrtr_charger_pd() reports it */
+
+ typedef struct {
+-    uint32_t settle_ms;                  /* the charger domain up this long before the first action (default 20 s) */
++    uint32_t settle_ms;                  /* the charger domain up this long before the first action (default 0) */
+     uint32_t backoff_first_ms, backoff_max_ms;   /* 1 s, 64 s */
+-    uint32_t strikes, window_ms;         /* this many failures within the window: off (6 in 10 min) */
+     uint32_t bucket, refill_per_s;       /* our requests: 8 at once, 4 per second */
+-    uint32_t file_calls_per_min;         /* more DSP file calls than this in one minute: a loop (default 3000) */
+ } SgConfig;
+ void sg_defaults(SgConfig *c);
+
+@@ -45,7 +26,7 @@ void sg_defaults(SgConfig *c);
+ typedef struct {
+     int dsp_up;                          /* the DSP said ready on SMP2P and its GLINK link is up */
+     int fatal;                           /* the SMP2P fatal bit (slave-kernel bit 0) */
+-    int quiet;                           /* PianoPower asks clients to hold still (charger configuration in progress) */
++    int quiet;                           /* PianoPower holds traffic during charger configuration */
+     uint32_t charger_state;              /* SG_CHARGER_UP when the charger domain is up */
+     uint32_t charger_ups;                /* the charger domain's generation (its transitions to up) */
+     uint32_t link_generation;            /* the GLINK link's generation (moves on every down) */
+@@ -61,30 +42,20 @@ typedef struct {
+     uint32_t charger_ups0, link0;
+     uint64_t backoff_until;
+     uint32_t backoff_ms;
+-    uint64_t strike_at[16];              /* the last failures (a ring of cfg.strikes <= 16) */
+-    uint32_t strike_next, strike_count;
+     uint32_t tokens_milli;               /* the bucket, in thousandths of a token */
+     uint64_t refill_at;
+-    uint64_t minute_start;
+-    uint32_t minute_calls;
+-    uint32_t requests, refused, failures, file_calls;
++    uint32_t requests, refused, failures;
+ } SgGuard;
+
+ void sg_init(SgGuard *g, const SgConfig *config);
+ /* One observation; returns the state. */
+ int sg_observe(SgGuard *g, const SgDsp *d, uint64_t now_ms);
+-/* Before each request of ours (a QMI request, a FastRPC invoke we start): 1 and a token taken, or 0 (wait, backoff, off, no token). */
++/* Before each request of ours (a QMI request, a FastRPC invoke we start): 1 and a token taken, or 0 (wait, backoff, no token). */
+ int sg_may_request(SgGuard *g, uint64_t now_ms);
+-/* The outcome of a request (or an error event of the hub): failures back off and count toward SG_OFF; a success ends the backoff. */
++/* The outcome of a request (or an error event of the hub): failures back off without disabling the service; a success ends the backoff. */
+ void sg_result(SgGuard *g, int ok, uint64_t now_ms);
+-/* Each file call of the DSP served or declined: counts toward the loop detector. */
+-void sg_file_call(SgGuard *g, uint64_t now_ms);
+ /* 1 when the file service serves the DSP's calls; 0 when it declines them (answers with an error, at once). */
+ int sg_serve_files(const SgGuard *g);
+-/* The owner turns the sensors off (a boot argument, a sysctl): SG_OFF with SG_REASON_DISABLED. */
+-void sg_disable(SgGuard *g);
+-/* SG_OFF for the rest of the boot with that reason (the glue's own strikes: SG_REASON_FILES). */
+-void sg_strike(SgGuard *g, int reason);
+ const char *sg_state_name(int state);
+ const char *sg_reason_name(int reason);
+ /* 1 when a crash reason names the sensor framework (qsh_process, sns_, the sensor watchdog: device.md 2.14, Ubuntu's sensors-prepare). */
+diff --git a/package/PianoSensors/SensorsHealth.h b/package/PianoSensors/SensorsHealth.h
+index 33e84bdf2..cf624dbec 100644
+--- a/package/PianoSensors/SensorsHealth.h
++++ b/package/PianoSensors/SensorsHealth.h
+@@ -1,8 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Copyright (c) 2026, Leo Zhang. All rights reserved. */
+-/* PianoPower's health report (PianoAdspContract.h, charging.md §9) as the guard's observation (SensorsGuard.h). The strike rules read
+- * it exactly so: a fatal bit now or any fatal report since the start, a crash reason, the charger domain not up or in a new generation,
+- * a new link generation, the DSP not up after we started; quiet holds our traffic. A report of another contract version than the one
++/* PianoPower's health report (PianoAdspContract.h, charging.md §9) as the guard's observation (SensorsGuard.h): the fatal
++ * bit as it is now, and the crash reason only with it or while the DSP is down. A report of another contract version than the one
+  * built against counts as a fatal sign (the fields may mean something else). Header only, plain C; host-tested (tests/piano.c). */
+ #ifndef SENSORS_HEALTH_H
+ #define SENSORS_HEALTH_H
+@@ -14,12 +13,14 @@ static inline SgDsp sensors_dsp_of(const PianoAdspHealth *h)
+     SgDsp d;
+     const int known = h->version == PIANO_ADSP_HEALTH_VERSION;
+     d.dsp_up = known && h->dsp_up ? 1 : 0;
+-    d.fatal = !known || h->fatal || h->fatal_reports ? 1 : 0;
+-    d.quiet = h->quiet ? 1 : 0;
++    d.fatal = !known || h->fatal ? 1 : 0;
++    d.quiet = h->quiet != 0;
+     d.charger_state = h->charger_pd;
+     d.charger_ups = h->charger_generation;
+     d.link_generation = h->link_generation;
+-    d.crash = h->crash[0] ? h->crash : 0;
++    /* SMEM crash text and fatal_reports are historical. A ready link with
++     * the current fatal bit clear must not inherit the previous failure. */
++    d.crash = (!d.dsp_up || d.fatal) && h->crash[0] ? h->crash : 0;
+     return d;
+ }
+ #endif
+diff --git a/package/PianoSensors/SensorsRpc.c b/package/PianoSensors/SensorsRpc.c
+index 6a6549931..ae9392090 100644
+--- a/package/PianoSensors/SensorsRpc.c
++++ b/package/PianoSensors/SensorsRpc.c
+@@ -1401,19 +1401,34 @@ int ssr_core_audio(SsrCore *c, const uint8_t *pack, uint32_t bytes, uint64_t hea
+     return 0;
+ }
+
++int ssr_core_retry(SsrCore *c)
++{
++    /* Reuse the parsed pack, never reset callback-owned atomics or context IDs.
++     * A release not acknowledged needs a new channel, not another attach. */
++    if (c->phase != PhaseStopped) return 1;
++    if (c->status.release != SSR_RELEASE_NONE && c->status.release != SSR_RELEASE_DONE)
++        return 0;
++    forget_session(c);
++    c->phase = PhaseChannel;
++    c->status.stage = SsrStChannel;
++    c->status.release = SSR_RELEASE_NONE;
++    return 1;
++}
++
+ int ssr_core_step(SsrCore *c)
+ {
+     SntText t;
+     const uint32_t changes = __atomic_load_n(&c->link_changes, __ATOMIC_ACQUIRE);
+     if (changes != c->seen_changes) {
+         c->seen_changes = changes;
+-        if (c->phase > PhaseChannel && c->phase != PhaseStopped) {
++        if (c->phase > PhaseChannel && !(c->audio_heap_bytes && c->phase == PhaseStopped)) {
+             begin(c, &t, "channel went away: the session is over");
+             end(c);
+             if (c->audio_heap_bytes) {
+                 c->attached = 0;
+                 return stop(c, SsrStChannel, InvokeLink, "audio PD lost its link");
+             }
++            c->status.release = SSR_RELEASE_NONE;
+             forget_session(c);
+             c->phase = PhaseChannel;
+             c->status.stage = SsrStChannel;
+diff --git a/package/PianoSensors/SensorsRpc.h b/package/PianoSensors/SensorsRpc.h
+index 99d0fcd34..d1c600b5a 100644
+--- a/package/PianoSensors/SensorsRpc.h
++++ b/package/PianoSensors/SensorsRpc.h
+@@ -237,13 +237,15 @@ int ssr_core_audio(SsrCore *c, const uint8_t *pack, uint32_t bytes, uint64_t hea
+ /* On the DSP thread: the channel's state, a message of the channel. They only record; the glue wakes the thread. */
+ void ssr_core_channel(SsrCore *c, int up);
+ void ssr_core_receive(SsrCore *c, const uint8_t *data, uint32_t length);
+-/* One step of the thread (a stage, or one call of the DSP served): 1 go on, 0 stopped for good (the status says why). */
++/* One step of the thread (a stage, or one call of the DSP served): 1 go on, 0 stopped (the status says why). */
+ int ssr_core_step(SsrCore *c);
++/* Retry only after a session was released, or before one was attached. */
++int ssr_core_retry(SsrCore *c);
+ /* PianoSensors (UPSTREAM). 1 between an answered attach and the listening (the window in which the sensor PD may wait for us). */
+ int ssr_core_bringing_up(const SsrCore *c);
+ /* 1 when that window has lasted the deadline: the glue calls ssr_core_abort (also while it holds the steps back). */
+ int ssr_core_overdue(SsrCore *c);
+-/* Stops the service for good (if not stopped): a session between the attach and the listening is released first (tellable). */
++/* Stops the current session (if not stopped): a session between the attach and the listening is released first (tellable). */
+ void ssr_core_abort(SsrCore *c, const char *why);
+ /* The framing's name: "pag", "meta", "meta+ctx4", ... */
+ const char *ssr_frame_name(uint32_t frame);
+diff --git a/package/PianoSensors/SensorsStream.c b/package/PianoSensors/SensorsStream.c
+index ef9bbb66c..ec222f8b7 100644
+--- a/package/PianoSensors/SensorsStream.c
++++ b/package/PianoSensors/SensorsStream.c
+@@ -24,10 +24,8 @@ static const PasStream *cstream_of(const SsEngine *e, int i)
+ }
+
+ #define SS_EXTRA_REQUEST_MS 250u
+-#define SS_EXTRA_FAILURES 6u
+ #define SS_EXTRA_MAX_RATE_BITS 0x41c80000u   /* 25 Hz, fits the extra receive queue at the normal poll cadence */
+
+-static int extra_failed(const SsEngine *e, int i) {return cextra_of(e, i)->failures >= SS_EXTRA_FAILURES;}
+ static int may_extra(const SsEngine *e) {return e->ops->may_extra && e->ops->may_extra(e->ops->context);}
+
+ int ss_enabled(const SsEngine *e, int i)
+@@ -37,14 +35,9 @@ int ss_enabled(const SsEngine *e, int i)
+     return i == SS_GYRO ? e->cfg.gyro_log == 1 : e->cfg.extra == 1;
+ }
+
+-int ss_can_open(const SsEngine *e, int i)
+-{
+-    return ss_enabled(e, i) && (i < SS_STREAMS || !extra_failed(e, i));
+-}
+-
+ const SsExtra *ss_extra_sample(const SsEngine *e, int i)
+ {
+-    if (i < SS_STREAMS || !ss_can_open(e, i)) return 0;
++    if (i < SS_STREAMS || !ss_enabled(e, i)) return 0;
+     const SsExtra *extra = cextra_of(e, i);
+     return e->ch[i].open && extra->stream.state == PAS_ON && extra->sample.timestamp ? extra : 0;
+ }
+@@ -64,7 +57,7 @@ int ss_accel_wanted(const SsConditions *c)
+ const char *ss_accel_blocker(const SsConditions *c)
+ {
+     return !c || !c->accel_consumer ? "no consumer" : c->display == 0 ? "display off"
+-           : c->attached == 1 && !c->accel_with_cover ? "cover attached" : 0;
++           : c->attached == 1 && !c->accel_with_cover ? "cover attached" : c->lid == 0 ? "lid closed" : 0;
+ }
+
+ int ss_amd_wanted(const SsConditions *c)
+@@ -174,7 +167,6 @@ static void light_target(SsEngine *e, int32_t target, uint64_t at, unsigned colo
+         e->out.target = target;
+         changed |= SS_OUT_TARGET;
+     }
+-    if (target >= 0) e->target_given = 1;
+     if (e->light.lux != e->out.lux && (changed || at - e->lux_ms >= SS_LUX_MS || !e->lux_ms)) {
+         e->out.lux = e->light.lux;
+         e->lux_ms = at ? at : 1;
+@@ -184,33 +176,25 @@ static void light_target(SsEngine *e, int32_t target, uint64_t at, unsigned colo
+     publish(e, changed | colour_change);
+ }
+
+-static void light_invalid(SsEngine *e, int fault)
++static void light_invalid(SsEngine *e)
+ {
+-    unsigned changed = e->out.light_valid || (fault && !e->out.light_fault) ? SS_OUT_LIGHT_STATE : 0;
++    unsigned changed = e->out.light_valid ? SS_OUT_LIGHT_STATE : 0;
+     if (e->out.colour.status != SX_COLOUR_UNMAPPED) changed |= SS_OUT_COLOUR;
+     e->out.colour = (SxColour){0};
+     e->out.light_valid = 0;
+-    if (fault) e->out.light_fault = 1;
+     e->lux_pending = 0;
+     e->light.tick_at = 0;
+     publish(e, changed);
+ }
+
+-static void leave(SsEngine *e)
+-{
+-    if (e->left || !e->target_given) return;
+-    e->left = 1;
+-    if (e->ops->leave) e->ops->leave(e->ops->context);
+-}
+-
+ /* ---- the conditions -> what each stream wants ---- */
+ static void apply(SsEngine *e, uint64_t at)
+ {
+     const SsConditions *c = &e->cond;
+-    const char *held = e->off ? "the guard is off" : e->asleep ? "system sleep" : 0;
++    const char *held = e->asleep ? "system sleep" : 0;
+     const int light = !held && c->light_consumer;
+     pal_conditions(&e->light, light, c->display != 0, c->lid, at);
+-    if (!e->light.stream.want) light_invalid(e, e->off);
++    if (!e->light.stream.want) light_invalid(e);
+     e->ch[SS_LIGHT].why = held ? held : !c->light_consumer ? "no consumer" : c->display == 0 ? "display off"
+                         : c->lid == 0 ? "lid closed" : 0;
+     const int accel = !held && ss_accel_wanted(c);
+@@ -241,9 +225,7 @@ static void restart(SsEngine *e, int i, uint64_t at)
+ {
+     SsChannel *ch = &e->ch[i];
+     PasStream *s = stream_of(e, i);
+-    /* FAILED is for this boot, even if a port/service/SUID is replaced. */
+-    if (s->state == PAS_FAILED) return;
+-    if (i == SS_LIGHT) light_invalid(e, 0);
++    if (i == SS_LIGHT) light_invalid(e);
+     if (s->sessions || s->outstanding != PAS_ACT_NONE) ch->restarts++;
+     pas_init(s, &e->cfg.stream);
+     ch->timeouts_seen = 0;
+@@ -260,6 +242,7 @@ static void restart(SsEngine *e, int i, uint64_t at)
+         SsExtra *extra = extra_of(e, i);
+         extra->sample.timestamp = extra->last_ticks = 0;
+         extra->close_pending = 0;
++        extra->request_at = 0;
+     }
+     apply(e, at);
+ }
+@@ -301,12 +284,11 @@ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config)
+
+ void ss_port_opened(SsEngine *e, int i)
+ {
+-    if (!ss_can_open(e, i) || e->off) return;
++    if (!ss_enabled(e, i)) return;
+     SsChannel *ch = &e->ch[i];
+     ch->open = 1;
+     ch->up = 0;
+     ch->generation = 0;
+-    ch->ever_sent = 0;
+     ch->has_client = 0;
+     restart(e, i, now(e));
+ }
+@@ -316,7 +298,7 @@ void ss_service(SsEngine *e, int i, int up, uint32_t generation)
+     if (!ss_enabled(e, i)) return;
+     SsChannel *ch = &e->ch[i];
+     up = up ? 1 : 0;
+-    if (!ch->open || e->off || (up == ch->up && generation == ch->generation)) return;
++    if (!ch->open || (up == ch->up && generation == ch->generation)) return;
+     const int was = ch->up;
+     ch->up = up;
+     ch->generation = generation;
+@@ -341,7 +323,7 @@ static void close_port(SsEngine *e, int i)
+
+ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t stream_type, uint32_t lowest_rate_bits)
+ {
+-    if (!ss_enabled(e, i) || e->off) return;
++    if (!ss_enabled(e, i)) return;
+     SsChannel *ch = &e->ch[i];
+     found = found && suid;
+     /* the light on change unless its attributes say it streams (then at its lowest rate: the hub's least work); the accelerometer at
+@@ -388,11 +370,11 @@ void ss_sensor(SsEngine *e, int i, int found, const SscSuid *suid, int64_t strea
+     }
+     emit(e, i, &txt, t, 0);
+     if (replaced) {
+-        if (i == SS_LIGHT) light_invalid(e, 0);
++        if (i == SS_LIGHT) light_invalid(e);
+         if (i >= SS_STREAMS) extra_of(e, i)->sample.timestamp = 0;
+         close_port(e, i);
+     }
+-    else restart(e, i, t);
++    restart(e, i, t);
+ }
+
+ void ss_from_list(SsEngine *e, const ScClient *list)
+@@ -466,9 +448,7 @@ static uint32_t build(const SsEngine *e, int i, int action, uint16_t txn, uint8_
+
+ static void result(SsEngine *e, int i, int ok)
+ {
+-    if (i >= SS_STREAMS) {
+-        if (!ok) extra_of(e, i)->failures++;
+-    } else if (e->ops->result) e->ops->result(e->ops->context, ok);
++    if (i < SS_STREAMS && e->ops->result) e->ops->result(e->ops->context, ok);
+ }
+
+ /* Logs the stream's transitions and tells the guard about timeouts; a failed stream's outputs go to rest. */
+@@ -477,8 +457,8 @@ static void observe(SsEngine *e, int i, uint64_t at)
+     SsChannel *ch = &e->ch[i];
+     PasStream *s = stream_of(e, i);
+     SntText t;
+-    if (i == SS_LIGHT && (s->state == PAS_FAILED || s->dirty ||
+-        (s->state != PAS_ON && s->state != PAS_ENABLING))) light_invalid(e, s->state == PAS_FAILED);
++    if (i == SS_LIGHT && (s->dirty ||
++        (s->state != PAS_ON && s->state != PAS_ENABLING))) light_invalid(e);
+     if (i == SS_ACCEL && (s->dirty || (s->state != PAS_ON && s->state != PAS_ENABLING))) {
+         reset_accel(e);
+         set_edge(e, PS_EDGE_NONE, at);
+@@ -524,13 +504,6 @@ static void observe(SsEngine *e, int i, uint64_t at)
+         snt_kd(&t, "session", s->sessions);
+         snt_kd(&t, "samples_total", ch->samples);
+         emit(e, i, &t, at, 0);
+-    } else if (s->state == PAS_FAILED) {
+-        snt_str(&t, "failed for the boot (");
+-        snt_udec(&t, s->fails);
+-        snt_str(&t, " failures in a row); its outputs at rest");
+-        emit(e, i, &t, at, 1);
+-        if (i == SS_LIGHT) leave(e);
+-        else if (i == SS_ACCEL) set_edge(e, PS_EDGE_NONE, at);
+     }
+ }
+
+@@ -542,7 +515,7 @@ static void send_due(SsEngine *e, int i, uint64_t at)
+     if (action == PAS_ACT_NONE || !ch->open || !ch->up || !ch->found) return;
+     if (i >= SS_STREAMS) {
+         SsExtra *extra = extra_of(e, i);
+-        if (extra_failed(e, i) || at < extra->request_at || !may_extra(e)) return;
++        if (at < extra->request_at || !may_extra(e)) return;
+         extra->request_at = at + SS_EXTRA_REQUEST_MS;
+     } else if (e->ops->may_request && !e->ops->may_request(e->ops->context)) return;
+     uint8_t qmi[200];
+@@ -551,6 +524,8 @@ static void send_due(SsEngine *e, int i, uint64_t at)
+     const uint32_t n = build(e, i, action, txn, qmi, sizeof qmi);
+     if (!n || e->ops->send(e->ops->context, i, qmi, n)) {
+         ch->refused_port++;
++        /* Extra ports have no guard backoff. Keep their retries local to the stream. */
++        if (i >= SS_STREAMS) pas_error(s, at);
+         result(e, i, 0);
+         SntText t;
+         snt_str(line(e, i, &t), action == PAS_ACT_ENABLE ? "the port refused the enable" : "the port refused the disable");
+@@ -558,7 +533,6 @@ static void send_due(SsEngine *e, int i, uint64_t at)
+         return;
+     }
+     ch->requests++;
+-    ch->ever_sent = 1;
+     ch->txn = txn;
+     pas_sent(s, action, at);
+     if (i >= SS_STREAMS && action == PAS_ACT_ENABLE) extra_of(e, i)->last_ticks = 0;
+@@ -807,10 +781,10 @@ static void event(SsEngine *e, int i, const SscEvent *ev, uint64_t at)
+
+ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
+ {
+-    if (!ss_can_open(e, i)) return;
++    if (!ss_enabled(e, i)) return;
+     SsChannel *ch = &e->ch[i];
+     const int extra = i >= SS_STREAMS;
+-    if (e->off || !ch->open || (extra && !ch->up)) {ch->ignored++; return;}
++    if (!ch->open || !ch->up) {ch->ignored++; return;}
+     const uint64_t at = now(e);
+     SscQmi m;
+     if (ssc_qmi_parse(data, length, &m)) {ch->malformed++; return;}
+@@ -853,9 +827,8 @@ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
+         }
+     }
+     int rc;
+-    while ((rc = ssc_events_next(&events, &ev)) == 1 && !e->off) {
++    while ((rc = ssc_events_next(&events, &ev)) == 1) {
+         event(e, i, &ev, at);
+-        if (extra && extra_failed(e, i)) break;
+     }
+     if (rc < 0) ch->malformed++;
+     observe(e, i, at);
+@@ -863,12 +836,11 @@ void ss_receive(SsEngine *e, int i, const uint8_t *data, uint32_t length)
+
+ void ss_tick(SsEngine *e)
+ {
+-    if (e->off) return;
+     const uint64_t at = now(e);
+     for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+         if (!ss_enabled(e, i)) continue;
+         if (!e->ch[i].open) continue;
+-        if (i >= SS_STREAMS && (extra_failed(e, i) || cextra_of(e, i)->close_pending)) {
++        if (i >= SS_STREAMS && cextra_of(e, i)->close_pending) {
+             if (may_extra(e)) close_port(e, i);
+             continue;
+         }
+@@ -886,7 +858,6 @@ void ss_tick(SsEngine *e)
+
+ uint64_t ss_deadline(const SsEngine *e)
+ {
+-    if (e->off) return 0;
+     const uint64_t at = now(e);
+     uint64_t best = 0;
+     for (int i = 0; i < SS_STREAMS; ++i) {
+@@ -918,12 +889,11 @@ uint64_t ss_deadline(const SsEngine *e)
+
+ int ss_idle(const SsEngine *e)
+ {
+-    if (e->off) return 1;
+     for (int i = 0; i < SS_STREAMS; ++i) {
+         const SsChannel *ch = &e->ch[i];
+         const PasStream *s = cstream_of(e, i);
+         if (!ch->open || !ch->up) continue;
+-        if (s->outstanding != PAS_ACT_NONE || s->dirty || (s->state != PAS_OFF && s->state != PAS_FAILED)) return 0;
++        if (s->outstanding != PAS_ACT_NONE || s->dirty || s->state != PAS_OFF) return 0;
+     }
+     return 1;
+ }
+@@ -935,7 +905,7 @@ static void force_off(SsEngine *e, int first, int end)
+         SsChannel *ch = &e->ch[i];
+         const PasStream *s = stream_of(e, i);
+         if (!ch->open || !ch->up) continue;
+-        if (s->outstanding == PAS_ACT_NONE && !s->dirty && (s->state == PAS_OFF || s->state == PAS_FAILED) &&
++        if (s->outstanding == PAS_ACT_NONE && !s->dirty && s->state == PAS_OFF &&
+             (i < SS_STREAMS || !cextra_of(e, i)->close_pending)) continue;
+         const uint64_t at = now(e);
+         SntText t;
+@@ -949,28 +919,6 @@ static void force_off(SsEngine *e, int first, int end)
+ void ss_force_off(SsEngine *e) {force_off(e, 0, SS_STREAMS);}
+ void ss_force_extra_off(SsEngine *e) {force_off(e, SS_STREAMS, SS_TOTAL_STREAMS);}
+
+-void ss_off(SsEngine *e)
+-{
+-    if (e->off) return;
+-    const uint64_t at = now(e);
+-    e->off = 1;
+-    apply(e, at);
+-    set_edge(e, PS_EDGE_NONE, at);
+-    leave(e);
+-    for (int i = 0; i < SS_TOTAL_STREAMS; ++i) {
+-        if (!ss_enabled(e, i)) continue;
+-        SntText t;
+-        snt_str(line(e, i, &t), "the guard is off: nothing more is sent, every packet is ignored, the outputs at rest");
+-        emit(e, i, &t, at, 1);
+-    }
+-}
+-
+-void ss_close_all(SsEngine *e)
+-{
+-    for (int i = 0; i < SS_TOTAL_STREAMS; ++i)
+-        if (ss_enabled(e, i) && e->ch[i].open && e->ch[i].ever_sent) close_port(e, i);
+-}
+-
+ void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
+ {
+     SntText t;
+@@ -978,9 +926,7 @@ void ss_status(const SsEngine *e, int i, char *out, uint32_t size)
+     if (!ss_enabled(e, i)) return;
+     const SsChannel *ch = &e->ch[i];
+     const PasStream *s = cstream_of(e, i);
+-    snt_str(&t, e->off ? "off (the guard)" : !ss_can_open(e, i) ? "failed (extra stream)" :
+-              !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet"
+-                                                                                               : pas_state_name(s->state));
++    snt_str(&t, !ch->open ? "no port" : !ch->up ? "no service" : !ch->found ? "no sensor yet" : pas_state_name(s->state));
+     if (ch->why && s->state == PAS_OFF) {
+         snt_str(&t, " (");
+         snt_str(&t, ch->why);
+diff --git a/package/PianoSensors/SensorsStream.h b/package/PianoSensors/SensorsStream.h
+index 8acaed9df..c6368680f 100644
+--- a/package/PianoSensors/SensorsStream.h
++++ b/package/PianoSensors/SensorsStream.h
+@@ -28,9 +28,8 @@
+  *
+  * Teardown: a condition that goes away (display, lid, cover, consumer) disables the stream; a system sleep (ss_sleep) disables all
+  * and, for a stream that is not off within the glue's wait, ss_force_off closes its port (the hub forgets a client whose port is gone:
+- * QRTR DEL_CLIENT); the guard's strike (ss_off) sends nothing more: the outputs go to rest (the edge "none", the light's consumer told
+- * to leave automatic mode once), every later packet is ignored, and the ports that carried a stream are closed when the glue says the
+- * DSP may still be told (ss_close_all). Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
++ * QRTR DEL_CLIENT). A service change invalidates the session and its readings.
++ * Portable C, single threaded (the driver's own thread), integer only, no allocation, no C
+  * library; host-tested against a simulated hub (tests/streams.c). */
+ #ifndef SENSORS_STREAM_H
+ #define SENSORS_STREAM_H
+@@ -61,7 +60,7 @@ typedef struct {
+     int edge;                            /* piano-sensors-edge: PS_EDGE_* (ps_edge_name), PS_EDGE_NONE while the stream is off */
+     uint64_t seq;                        /* piano-sensors-seq: moves with every change of the three */
+     unsigned changed;                    /* SS_OUT_*: what moved in this publication */
+-    int light_valid, light_fault;         /* target belongs to this live session; fault latches for the boot */
++    int light_valid, light_fault;         /* target belongs to this live session; fault retained for the backlight ABI */
+     uint32_t light_session;
+     SxColour colour;
+ } SsOutputs;
+@@ -78,12 +77,9 @@ typedef struct {
+     void (*trace)(void *context, const char *line);
+     /* The outputs changed (SsOutputs.changed says which). */
+     void (*publish)(void *context, const SsOutputs *out);
+-    /* The light's consumer is told to leave automatic mode (PianoBacklightAmbient -1): the stream failed for the boot or the guard
+-     * struck after a target was given. At most once per boot. */
+-    void (*leave)(void *context);
+     /* Close the stream's port (the glue's piano_qrtr_close: DEL_CLIENT); a later ss_port_opened gives it a new one. */
+     void (*close_port)(void *context, int stream);
+-    /* Read-only guard admission for extra traffic. These requests have their own pacing and failure budget. */
++    /* Read-only guard admission for extra traffic. These requests have their own pacing and backoff. */
+     int (*may_extra)(void *context);
+     /* An AMD moving state while armed (display off, cover detached, awake), rate-limited: PianoPolicy's user-active request. */
+     void (*motion)(void *context);
+@@ -118,7 +114,7 @@ typedef struct {
+ } SsLog;
+
+ typedef struct {
+-    int open;                            /* the glue has a port for it (0 after ss_force_off / ss_close_all until ss_port_opened) */
++    int open;                            /* the glue has a port for it (0 after ss_force_off until ss_port_opened) */
+     int up;                              /* the port's view of service 400 */
+     uint32_t generation;
+     int found;                           /* the level-3 list has its default sensor */
+@@ -133,7 +129,6 @@ typedef struct {
+     uint32_t rearmed_seen;               /* ... and its re-arms already logged */
+     uint32_t sample_session;             /* the session whose first sample was logged */
+     int last_state;                      /* the stream's state as last logged */
+-    int ever_sent;                       /* a request went out on this port (its client exists at the hub) */
+     const char *why;                     /* why it is not wanted (the off line's reason) */
+     SsLog log;
+     uint32_t requests, refused_port, responses, refused_hub, timeouts, reports, samples, unreliable, physical, errors;
+@@ -147,7 +142,6 @@ typedef struct {
+     SxSample sample;                     /* timestamp 0 before this session's first sample */
+     uint64_t last_ticks;                  /* most recent accepted SSC timestamp in this session */
+     uint64_t request_at;                 /* extra requests are paced independently of light and accel */
+-    unsigned failures;                   /* boot-latched budget, across ports and sessions */
+     int close_pending;                   /* a refused disable left a subscription possibly active */
+     int32_t heading_mdeg;
+ } SsExtra;
+@@ -171,9 +165,6 @@ typedef struct {
+     int gyro_logged;                     /* the gyro log's burst is done: its stream stays off for the boot */
+     int gyro_first_logged;               /* its first sample line went out */
+     int asleep;                          /* ss_sleep: a system sleep is under way */
+-    int off;                             /* ss_off: the guard struck (for the rest of the boot) */
+-    int left;                            /* ops->leave was called */
+-    int target_given;                    /* a target was published (leaving automatic mode then means something) */
+     SsOutputs out;
+     int lux_pending;
+     uint64_t lux_ms;
+@@ -181,7 +172,6 @@ typedef struct {
+
+ void ss_init(SsEngine *e, const SsOps *ops, const SsConfig *config);
+ int ss_enabled(const SsEngine *e, int stream);
+-int ss_can_open(const SsEngine *e, int stream);
+ /* Last sample of an acknowledged extra session, or null. Includes unreliable status. */
+ const SsExtra *ss_extra_sample(const SsEngine *e, int stream);
+ /* Sleep acknowledgement depends on the base streams. Close remaining extras at the same boundary. */
+@@ -200,7 +190,7 @@ void ss_from_list(SsEngine *e, const ScClient *list);
+ void ss_conditions(SsEngine *e, const SsConditions *c);
+ /* Set only the two accelerometer demand fields from the level-4 mode and piano-rotated's existing settings. */
+ void ss_rotation_demand(SsConditions *c, unsigned mode, unsigned agent, int test_edges, int ignore_cover, int bench_cover);
+-/* The level-4 accelerometer gate: consumer, display on, and MCU cover detached unless the consumer needs docked samples. */
++/* The level-4 accelerometer gate: consumer, display on, lid open, and MCU cover detached unless the consumer needs docked samples. */
+ int ss_accel_wanted(const SsConditions *c);
+ /* The actual condition holding acquisition, or null when wanted. Sleep/guard are applied separately. */
+ const char *ss_accel_blocker(const SsConditions *c);
+@@ -221,10 +211,6 @@ uint64_t ss_deadline(const SsEngine *e);
+ int ss_idle(const SsEngine *e);
+ /* The sleep's wait is over: each stream not idle has its port closed (the hub drops its requests) and starts afresh on a new one. */
+ void ss_force_off(SsEngine *e);
+-/* The guard struck: nothing more is sent, the outputs go to rest, every later packet is ignored (for the rest of the boot). */
+-void ss_off(SsEngine *e);
+-/* After ss_off, when the DSP may still be told: the ports that carried a request are closed (the hub forgets their streams). */
+-void ss_close_all(SsEngine *e);
+ /* One line about the stream for the status property. */
+ void ss_status(const SsEngine *e, int stream, char *out, uint32_t size);
+ const char *ss_stream_name(int stream);
+diff --git a/package/PianoSensors/tests/bringup.c b/package/PianoSensors/tests/bringup.c
+index abec3eb58..b29dd7680 100644
+--- a/package/PianoSensors/tests/bringup.c
++++ b/package/PianoSensors/tests/bringup.c
+@@ -582,21 +582,6 @@ static void controls(void)
+     printf("PASS controls: a direct read of the arena faults, an unaligned word is refused, aligned words and bytes pass\n");
+ }
+
+-static void guard_strike(void)
+-{
+-    SgGuard g;
+-    sg_init(&g, 0);
+-    sg_strike(&g, SG_REASON_FILES);
+-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILES && !sg_serve_files(&g) && !sg_may_request(&g, 1));
+-    CHECK(!strcmp(sg_reason_name(SG_REASON_FILES), "the file service failed after the attach"));
+-    sg_init(&g, 0);
+-    const SgDsp fatal = {1, 1, 0, SG_CHARGER_UP, 1, 0, 0};
+-    CHECK(sg_observe(&g, &fatal, 1) == SG_OFF && g.reason == SG_REASON_FATAL);
+-    sg_strike(&g, SG_REASON_FILES);
+-    CHECK(g.reason == SG_REASON_FATAL);                                                  /* the first reason stays */
+-    printf("PASS guard: the file service's strike, off for the boot; an earlier reason kept\n");
+-}
+-
+ int main(void)
+ {
+     void *map = mmap(NULL, SSR_ARENA_BYTES, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+@@ -610,7 +595,6 @@ int main(void)
+     ladder();
+     withheld_and_deadline();
+     odd_offsets();
+-    guard_strike();
+     CHECK(arena_depth == 0);
+     munmap(map, SSR_ARENA_BYTES);
+     free(shadow);
+diff --git a/package/PianoSensors/tests/piano.c b/package/PianoSensors/tests/piano.c
+index dc865544e..89e1a773b 100644
+--- a/package/PianoSensors/tests/piano.c
++++ b/package/PianoSensors/tests/piano.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+ // Copyright (c) 2026, Leo Zhang. All rights reserved.
+ // Host tests of PianoSensors' own parts and independent cross-checks of the imported codecs (docs/drivers/sensors.md section 4):
+-//   guard     SensorsGuard.c: wait for the charger, settle, tokens, backoff, strikes, one-strike rules, the file-loop detector
++//   guard     SensorsGuard.c: wait for the charger, settle, tokens, backoff, generation changes
+ //   policy    SensorsPolicy.c: the light curve, smoothing and hysteresis; SSC accelerometer floats -> panel edge (Ubuntu's mount matrix
+ //             under iio-sensor-proxy 3.9's rule); the rotation with the keyboard cover's lock
+ //   qmi/sns   the SNS frames against libqmi's SSC service description (message 0x20/0x21/0x22, TLVs 0x01/0x02/0x10/0x11) and the
+@@ -43,6 +43,7 @@ static void guard(void)
+     SgGuard g;
+     SgConfig c;
+     sg_defaults(&c);
++    c.settle_ms = 5000;
+     sg_init(&g, &c);
+     SgDsp d = healthy();
+     // nothing before the DSP and its charger domain are up, and not before they settled
+@@ -53,9 +54,9 @@ static void guard(void)
+     CHECK(sg_observe(&g, &d, 2000) == SG_WAIT);
+     d = healthy();
+     CHECK(sg_observe(&g, &d, 3000) == SG_WAIT && !sg_may_request(&g, 3000));
+-    d.quiet = 1;   // PianoPower asks for quiet: the settling starts over
++    d.charger_state = 0;   // the charger domain went down: the settling starts over
+     CHECK(sg_observe(&g, &d, 10000) == SG_WAIT);
+-    d.quiet = 0;
++    d.charger_state = SG_CHARGER_UP;
+     CHECK(sg_observe(&g, &d, 11000) == SG_WAIT);
+     CHECK(sg_observe(&g, &d, 11000 + c.settle_ms - 1) == SG_WAIT);
+     CHECK(sg_observe(&g, &d, 11000 + c.settle_ms) == SG_RUN);
+@@ -74,26 +75,14 @@ static void guard(void)
+     sg_result(&g, 1, t + 3000);
+     sg_result(&g, 0, t + 3000);
+     CHECK(!sg_may_request(&g, t + 3999) && sg_may_request(&g, t + 4000) && sg_serve_files(&g));
+-    // strikes: the sixth failure within ten minutes is the end
+-    sg_init(&g, &c);
+-    d = healthy();
+-    sg_observe(&g, &d, 0);
+-    CHECK(sg_observe(&g, &d, c.settle_ms) == SG_RUN);
+-    t = c.settle_ms;
+-    for (unsigned i = 0; i < 5; ++i) {t += 70000; sg_result(&g, 0, t);}
+-    CHECK(g.state == SG_BACKOFF);
+-    t += 70000;
+-    sg_result(&g, 0, t);
+-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_ERRORS && !sg_serve_files(&g) && !sg_may_request(&g, t + 3600000));
+-    CHECK(sg_observe(&g, &d, t + 3600000) == SG_OFF);
+-    // spread out (one every 3 minutes) they never add up; the backoff saturates at 64 s
++    // the backoff saturates at 64 s
+     sg_init(&g, &c);
+     sg_observe(&g, &d, 0);
+     sg_observe(&g, &d, c.settle_ms);
+     t = c.settle_ms;
+     for (unsigned i = 0; i < 40; ++i) {t += 180000; sg_result(&g, 0, t);}
+-    CHECK(g.state != SG_OFF && g.backoff_ms == c.backoff_max_ms);
+-    // one strike: the fatal bit, a crash reason, the charger's new generation, its domain down, the link's new generation, link down
++    CHECK(g.state == SG_BACKOFF && g.backoff_ms == c.backoff_max_ms);
++    // the fatal bit, a crash reason, the charger domain or the link down: wait for them; a new generation of either: settle again
+     for (int k = 0; k < 6; ++k) {
+         sg_init(&g, &c);
+         d = healthy();
+@@ -106,16 +95,20 @@ static void guard(void)
+         if (k == 3) d.charger_state = 0;
+         if (k == 4) d.link_generation++;
+         if (k == 5) d.dsp_up = 0;
+-        static const int want[] = {SG_REASON_FATAL, SG_REASON_CRASH, SG_REASON_CHARGER, SG_REASON_CHARGER, SG_REASON_LINK, SG_REASON_LINK};
+-        CHECK(sg_observe(&g, &d, c.settle_ms + 5) == SG_OFF && g.reason == want[k] && !sg_serve_files(&g));
+-        d = healthy();
+-        CHECK(sg_observe(&g, &d, c.settle_ms + 600000) == SG_OFF);   // for the rest of the boot
++        static const int want[] = {SG_REASON_FATAL, SG_REASON_CRASH, SG_REASON_NONE, SG_REASON_CHARGER, SG_REASON_NONE, SG_REASON_LINK};
++        CHECK(sg_observe(&g, &d, c.settle_ms + 5) == SG_WAIT && g.reason == want[k]);
++        CHECK(sg_serve_files(&g) == (want[k] == SG_REASON_NONE));
++        d.fatal = 0;
++        d.crash = NULL;
++        d.charger_state = SG_CHARGER_UP;
++        d.dsp_up = 1;
++        CHECK(sg_observe(&g, &d, 2 * c.settle_ms + 5) == SG_RUN);
+     }
+     // a DSP that is already dead is never touched, not even before the settling
+     sg_init(&g, &c);
+     d = healthy();
+     d.fatal = 1;
+-    CHECK(sg_observe(&g, &d, 0) == SG_OFF && g.reason == SG_REASON_FATAL);
++    CHECK(sg_observe(&g, &d, 0) == SG_WAIT && g.reason == SG_REASON_FATAL);
+     // the charger may restart before we start (PianoPower's own business): we only begin from its newest generation
+     sg_init(&g, &c);
+     d = healthy();
+@@ -123,24 +116,11 @@ static void guard(void)
+     d.charger_ups = 2;   // a new generation: the settling starts over
+     CHECK(sg_observe(&g, &d, c.settle_ms) == SG_WAIT && sg_observe(&g, &d, 2 * c.settle_ms - 1) == SG_WAIT);
+     CHECK(sg_observe(&g, &d, 2 * c.settle_ms) == SG_RUN && g.charger_ups0 == 2);
+-    // the file-call loop: more than 3000 in one minute
+-    for (unsigned i = 0; i < 3000; ++i) sg_file_call(&g, 2 * c.settle_ms + 100 + i);
+-    CHECK(g.state == SG_RUN);
+-    sg_file_call(&g, 2 * c.settle_ms + 59000);
+-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILE_STORM && !sg_serve_files(&g));
+-    sg_init(&g, &c);
+-    sg_observe(&g, &d, 0);
+-    sg_observe(&g, &d, c.settle_ms);
+-    for (unsigned m = 0; m < 5; ++m)
+-        for (unsigned i = 0; i < 2900; ++i) sg_file_call(&g, c.settle_ms + 1 + m * 60000 + i * 20);
+-    CHECK(g.state == SG_RUN);
+-    sg_disable(&g);
+-    CHECK(g.state == SG_OFF && g.reason == SG_REASON_DISABLED);
+     CHECK(sg_crash_is_sensors("err_qdi.c:EF:qsh_process:0x4") && sg_crash_is_sensors("sns_watchdog.c:84:thread idx 1"));
+     CHECK(!sg_crash_is_sensors("charger_pd: battmngr") && !sg_crash_is_sensors(NULL));
+-    for (int s = 0; s < 4; ++s) CHECK(strcmp(sg_state_name(s), "?"));
+-    for (int r = 0; r < 8; ++r) CHECK(strcmp(sg_reason_name(r), "?"));
+-    printf("PASS guard: waiting, settling, tokens, backoff, strikes, one-strike rules, the file loop\n");
++    for (int s = 0; s <= SG_BACKOFF; ++s) CHECK(strcmp(sg_state_name(s), "?"));
++    for (int r = 0; r <= SG_REASON_LINK; ++r) CHECK(strcmp(sg_reason_name(r), "?"));
++    printf("PASS guard: waiting, settling, tokens, backoff, what makes it wait\n");
+ }
+
+ // ---------------------------------------------------------------- policy
+@@ -852,20 +832,24 @@ static void health_arena(void)
+     h.link_generation = 5;
+     SgDsp d = sensors_dsp_of(&h);
+     CHECK(d.dsp_up && !d.fatal && !d.quiet && d.charger_state == SG_CHARGER_UP && d.charger_ups == 2 && d.link_generation == 5 && !d.crash);
+-    h.fatal_reports = 1;   // a fatal report in the past is enough
+-    CHECK(sensors_dsp_of(&h).fatal);
++    h.fatal_reports = 1;   // historical only
++    CHECK(!sensors_dsp_of(&h).fatal);
+     h.fatal_reports = 0;
+     h.quiet = PIANO_ADSP_QUIET_CHARGER;
+     CHECK(sensors_dsp_of(&h).quiet);
+     h.quiet = 0;
+     strcpy(h.crash, "err_qdi.c:EF:qsh_process");
+     d = sensors_dsp_of(&h);
++    CHECK(!d.crash);
++    h.fatal = 1;
++    d = sensors_dsp_of(&h);
+     CHECK(d.crash && sg_crash_is_sensors(d.crash));
++    h.fatal = 0;
+     h.crash[0] = 0;
+     h.version = PIANO_ADSP_HEALTH_VERSION + 1;   // another contract: a fatal sign, never up
+     d = sensors_dsp_of(&h);
+     CHECK(d.fatal && !d.dsp_up);
+-    // ... and through the guard: quiet holds, a past fatal report ends it
++    // ... and through the guard: quiet holds, historical reports do not block return
+     SgGuard g;
+     sg_init(&g, NULL);
+     h.version = PIANO_ADSP_HEALTH_VERSION;
+@@ -878,7 +862,7 @@ static void health_arena(void)
+     CHECK(sg_observe(&g, &d, 80000) == SG_RUN);
+     h.fatal_reports = 1;
+     d = sensors_dsp_of(&h);
+-    CHECK(sg_observe(&g, &d, 80001) == SG_OFF && g.reason == SG_REASON_FATAL);
++    CHECK(sg_observe(&g, &d, 80001) == SG_RUN);
+     const char *why = NULL;
+     // the default: the sensors' slice, exactly the arena's size, the whole of it (PianoDspMemory.h's split)
+     CHECK(PS_ARENA_DEFAULT == PIANO_DSP_MEMORY_SENSORS && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+diff --git a/package/PianoSensors/tests/rpc.c b/package/PianoSensors/tests/rpc.c
+index eaabf15f1..5f0241e4e 100644
+--- a/package/PianoSensors/tests/rpc.c
++++ b/package/PianoSensors/tests/rpc.c
+@@ -74,6 +74,7 @@ static void op_trace(void *x, const char *line)
+     CHECK(!strncmp(line, "[sensors] ", 10) && n < (audio ? PIANO_AUDIO_RPC_LINE : 240));
+     pthread_mutex_lock(&lock);
+     if (logused + n + 2 < sizeof logbuf) {memcpy(logbuf + logused, line, n); logused += n; logbuf[logused++] = '\n'; logbuf[logused] = 0;}
++    pthread_cond_broadcast(&turn);
+     pthread_mutex_unlock(&lock);
+ }
+ static void dump_log(void) {fprintf(stderr, "---- log (end) ----\n%s", logused > 4000 ? logbuf + logused - 4000 : logbuf);}
+@@ -104,12 +105,16 @@ static int op_pack_read(void *x, uint64_t offset, void *to, uint32_t length)
+ static void *op_alloc(void *x, uint32_t bytes) {(void)x; return malloc(bytes);}
+
+ /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
++static int parked;                     /* the service sleeps in a next2: it has read the clock */
+ static void op_wait(void *x, uint32_t ms)
+ {
+     (void)x;
+     pthread_mutex_lock(&lock);
+     if (dsp.waiting) {
++        parked = 1;
++        pthread_cond_broadcast(&turn);
+         pthread_cond_wait(&turn, &lock);
++        parked = 0;
+     } else {
+         __atomic_fetch_add(&now_ms, (uint64_t)ms, __ATOMIC_RELEASE);
+     }
+@@ -1014,15 +1019,12 @@ static void rationing(void)
+     }
+     CHECK(count_lines("rpc open /sys") == 32 && count_lines("rpc missing /no") == 64 && core.status.opens == 200 && core.status.missing == 200);
+     CHECK(!logged("rpc quiet"));
+-    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
+     pthread_mutex_lock(&lock);
++    while (!parked) pthread_cond_wait(&turn, &lock);
++    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
+     pthread_cond_broadcast(&turn);
++    while (!strstr(logbuf, "rpc quiet")) pthread_cond_wait(&turn, &lock);
+     pthread_mutex_unlock(&lock);
+-    while (!logged("rpc quiet")) {
+-        pthread_mutex_lock(&lock);
+-        pthread_cond_broadcast(&turn);
+-        pthread_mutex_unlock(&lock);
+-    }
+     CHECK(logged("rpc quiet calls=") && logged("opens=200 missing=200"));
+     finish(thread);
+ }
+diff --git a/package/PianoSensors/tests/sensors_auto_stress_host.cpp b/package/PianoSensors/tests/sensors_auto_stress_host.cpp
+index 40925b6a8..6c392b5f8 100644
+--- a/package/PianoSensors/tests/sensors_auto_stress_host.cpp
++++ b/package/PianoSensors/tests/sensors_auto_stress_host.cpp
+@@ -50,7 +50,6 @@ struct Hub {
+     std::array<uint16_t, SS_STREAMS> txn{};
+     std::array<unsigned, SS_STREAMS> sends{};
+     unsigned errors = 0;
+-    unsigned leaves = 0;
+     const SsOps ops{
+         .context = this,
+         .now_ms = [](void *ctx) {return static_cast<Hub *>(ctx)->now;},
+@@ -74,7 +73,6 @@ struct Hub {
+             CHECK(!out->light_valid || (out->target >= 0 && out->target <= 1000));
+             h.published = *out;
+         },
+-        .leave = [](void *ctx) {++static_cast<Hub *>(ctx)->leaves;},
+         .close_port = nullptr,
+         .may_extra = nullptr,
+     };
+@@ -488,7 +486,7 @@ void testRecovery(bool sampleTime)
+         CHECK(h.sensors.accel.outstanding == PAS_ACT_ENABLE);
+         h.reply(SS_ACCEL, h.txn[SS_ACCEL]);
+         h.settle(right, PS_EDGE_NONE, PS_EDGE_RIGHT);
+-        CHECK(h.sensors.accel.state == PAS_ON && !h.sensors.accel.dirty && !h.sensors.accel.fails && !h.leaves);
++        CHECK(h.sensors.accel.state == PAS_ON && !h.sensors.accel.dirty && !h.sensors.accel.fails);
+         CHECK(h.poll().apply == -1);
+         h.light(100000);
+     }
+diff --git a/package/PianoSensors/tests/streams.c b/package/PianoSensors/tests/streams.c
+index 9b97adab4..5b347f969 100644
+--- a/package/PianoSensors/tests/streams.c
++++ b/package/PianoSensors/tests/streams.c
+@@ -14,7 +14,7 @@
+ //   amd       piano-sensors-amd=1: the on-change enable (514) with the display known off and the cover detached, one motion wake
+ //             per moving edge, the 3 s hold-off, the display-on/cover-attached gates, the SUID absent, amd=0 inert
+ //   gyro      piano-sensors-gyro-log=1: one burst at the lowest advertised rate, then "burst logged" and no stream for the boot
+-//   guard     no token no request, refusals, missing answers and error events told to the guard; a strike: nothing more, outputs at rest
++//   guard     no token no request, refusals, missing answers and error events told to the guard; service lost: nothing more, outputs at rest
+ //   sleep     disables before the sleep; a hub that does not answer: the port closed, a fresh client after the wake
+ //   service   a new generation and a new default sensor start over; the level-3 list feeding the streams end to end
+ //   log       the stream log's limiter
+@@ -38,7 +38,7 @@ static const SscSuid kMag = {31, 32}, kProx = {41, 42};
+ static SsEngine eng;
+ static uint64_t clock_ms;
+ static int allow = 1;
+-static uint32_t tokens_taken, results_ok, results_bad, publishes, leaves, closes[SS_TOTAL_STREAMS], trace_lines, motions;
++static uint32_t tokens_taken, results_ok, results_bad, publishes, closes[SS_TOTAL_STREAMS], trace_lines, motions;
+ static int allow_extra;
+ static int verbose;
+ static char last_trace[256];
+@@ -83,10 +83,9 @@ static void op_publish(void *c, const SsOutputs *o)
+     publishes++;
+     if ((o->changed & SS_OUT_EDGE) && edge_count < 64) edges[edge_count++] = o->edge;
+ }
+-static void op_leave(void *c) {(void)c; leaves++;}
+ static void op_close(void *c, int stream) {(void)c; closes[stream]++;}
+ static void op_motion(void *c) {(void)c; motions++;}
+-static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_leave, op_close, op_may_extra, op_motion};
++static const SsOps kOps = {NULL, op_now, op_send, op_may, op_result, op_trace, op_publish, op_close, op_may_extra, op_motion};
+
+ // ---------------------------------------------------------------- the simulated hub
+ typedef struct {
+@@ -452,7 +451,7 @@ static void fresh(const SsConfig *cfg)
+     for (int i = 0; i < SS_TOTAL_STREAMS; ++i) hub[i].client = 0x7700 + (uint64_t)i;
+     allow = allow_extra = 1;
+     memset(port_refuse, 0, sizeof port_refuse);
+-    tokens_taken = results_ok = results_bad = publishes = leaves = trace_lines = motions = 0;
++    tokens_taken = results_ok = results_bad = publishes = trace_lines = motions = 0;
+     accel_first_samples = accel_requests_logged = 0;
+     memset(closes, 0, sizeof closes);
+     memset(last_req_length, 0, sizeof last_req_length);
+@@ -1140,7 +1139,7 @@ static void test_accel_ten_sleep_cycles(void)
+     puts("PASS ten sleep cycles: each request and first QTimer logged, fresh edge after continuity, jumps and resets");
+ }
+
+-// ---------------------------------------------------------------- guard and strikes
++// ---------------------------------------------------------------- guard and service loss
+ static void test_accel_cover_acquisition(void)
+ {
+     SsConfig cfg;
+@@ -1184,12 +1183,12 @@ static void test_accel_cover_acquisition(void)
+     cond.accel_with_cover = 1;
+     ss_conditions(&eng, &cond);
+     run(600);
+-    ss_off(&eng);
++    ss_service(&eng, SS_ACCEL, 0, 2);
+     const uint32_t sent = hub[SS_ACCEL].requests, samples = eng.ch[SS_ACCEL].samples;
+     run(600);
+     CHECK(hub[SS_ACCEL].requests == sent && eng.ch[SS_ACCEL].samples == samples && out.edge == PS_EDGE_NONE);
+     CHECK(clean() == 0 && results_bad == 0 && hub[SS_LIGHT].requests == 0);
+-    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display, consumer and strike\n");
++    printf("PASS attached-cover bench acquisition: real cover retained, 513/1025/edge, default cover gate, guard, sleep, display, consumer and service loss\n");
+ }
+
+ static void test_guard(void)
+@@ -1240,47 +1239,16 @@ static void test_guard(void)
+     run(1200);
+     CHECK(hub[SS_LIGHT].enables == enables + 2 && hub[SS_LIGHT].enabled && eng.light.stream.state == PAS_ON && !eng.light.stream.dirty);
+     CHECK(clean() == 0);
+-    // the hub refuses every enable: the stream fails for the boot; the light's consumer told to leave automatic mode once
++    // The hub refuses more than the old six enables. Service return cancels the backoff.
+     hub[SS_LIGHT].refuse = 1;
+-    ss_service(&eng, SS_LIGHT, 1, 2);            // a restart of the service: a fresh client, which the hub now refuses
++    ss_service(&eng, SS_LIGHT, 1, 2);
+     hub[SS_LIGHT].enabled = 0;
+-    run(70000);
+-    CHECK(eng.light.stream.state == PAS_FAILED && leaves == 1 && hub[SS_LIGHT].enables == enables + 2 + 6);
+-    run(70000);
+-    CHECK(hub[SS_LIGHT].enables == enables + 8 && leaves == 1);
++    run(140000);
++    CHECK(eng.light.stream.state == PAS_OFF && !out.light_valid && !out.light_fault && hub[SS_LIGHT].enables > enables + 8);
++    hub[SS_LIGHT].refuse = 0;
+     ss_service(&eng, SS_LIGHT, 1, 3);
+-    conditions(0, 0, 0, 0, 0);
+-    conditions(1, 0, 1, 1, 0);
+-    run(1000);
+-    CHECK(eng.light.stream.state == PAS_FAILED && out.light_fault && !out.light_valid && leaves == 1);
+-    // a strike: nothing more is sent, packets are ignored, the outputs at rest; the ports that carried a request are closed when the
+-    // glue says the DSP may still be told
+-    fresh(&cfg);
+-    bring_up(0);
+-    conditions(1, 1, 1, 1, 0);
+-    hold_pose(0, 9.81f, 0, 600);
+-    CHECK(out.edge == PS_EDGE_LEFT && out.target == 370 && hub[0].enabled && hub[1].enabled);
+-    const uint32_t sent = hub[0].requests + hub[1].requests, s0 = out.seq;
+-    ss_off(&eng);
+-    CHECK(out.edge == PS_EDGE_NONE && leaves == 1 && out.seq == s0 + 2 && !out.light_valid && out.light_fault);
+-    run(10000);
+-    set_lux(5000.0f);
+-    conditions(1, 1, 0, 1, 1);
+     run(1000);
+-    CHECK(hub[0].requests + hub[1].requests == sent && out.seq == s0 + 2 && out.target == 370 && ss_deadline(&eng) == 0 && ss_idle(&eng));
+-    CHECK(eng.ch[SS_LIGHT].ignored > 0 && eng.ch[SS_ACCEL].ignored > 0);
+-    ss_close_all(&eng);
+-    CHECK(closes[SS_LIGHT] == 1 && closes[SS_ACCEL] == 1);
+-    ss_close_all(&eng);
+-    CHECK(closes[SS_LIGHT] == 1);
+-    // ... a stream that never sent anything keeps its port (nothing to forget at the hub); no target given: nobody to tell
+-    fresh(&cfg);
+-    bring_up(0);
+-    conditions(0, 1, 1, 1, 0);
+-    run(200);
+-    ss_off(&eng);
+-    ss_close_all(&eng);
+-    CHECK(closes[SS_LIGHT] == 0 && closes[SS_ACCEL] == 1 && leaves == 0);
++    CHECK(eng.light.stream.state == PAS_ON && out.light_valid && !out.light_fault);
+     // ... and through the real guard: its tokens pace the requests (8 at once, then 4 per second)
+     SgGuard g;
+     sg_init(&g, NULL);
+@@ -1290,8 +1258,7 @@ static void test_guard(void)
+     unsigned granted = 0;
+     for (unsigned k = 0; k < 40; ++k) granted += (unsigned)sg_may_request(&g, g.cfg.settle_ms);
+     CHECK(granted == g.cfg.bucket);
+-    printf("PASS guard: no token no request, port and hub refusals, missing answers and error events told to the guard, failed for the "
+-           "boot with one leave, a strike: nothing more, outputs at rest, ports closed\n");
++    printf("PASS guard: refusals, timeouts, error events, sustained backoff and reopen on service return\n");
+ }
+
+ // ---------------------------------------------------------------- sleep
+@@ -1706,14 +1673,15 @@ static void test_extra_streams(void)
+         respond(SS_PROX, hub[SS_PROX].txn, 1);
+         const HubEvent error = error_event(1);
+         report(SS_MAG, &kMag, &error, 1);
+-        CHECK(!ss_extra_sample(&eng, SS_MAG) && !results_bad && results_ok == 2 && tokens_taken == 2 && !leaves);
++        CHECK(!ss_extra_sample(&eng, SS_MAG) && !results_bad && results_ok == 2 && tokens_taken == 2);
+         CHECK(out.seq == base.seq && out.edge == base.edge && out.lux == base.lux && out.target == base.target);
+
+-        // Repeated extra transport failures retire only that channel, even after an earlier success.
++        // A refused extra backs off independently and remains available on return.
+         port_refuse[SS_MAG] = 1;
+         run(2500);
+-        CHECK(closes[SS_MAG] == 1 && !ss_can_open(&eng, SS_MAG) && ss_can_open(&eng, SS_PROX));
+-        CHECK(!results_bad && tokens_taken == 2 && out.seq == base.seq && !leaves);
++        CHECK(!closes[SS_MAG] && eng.extra[SS_MAG - SS_STREAMS].stream.retry_at > clock_ms);
++        port_refuse[SS_MAG] = 0;
++        CHECK(!results_bad && tokens_taken == 2 && out.seq == base.seq);
+
+         ss_sleep(&eng, 1);
+         CHECK(!ss_extra_sample(&eng, SS_PROX));
+@@ -1745,7 +1713,7 @@ static void test_extra_streams(void)
+         const uint64_t first[] = {1};
+         report_at(SS_PROX, &replacement, &reading, 1, first);
+         CHECK(ss_extra_sample(&eng, SS_PROX) && ss_extra_sample(&eng, SS_PROX)->sample.timestamp == 19200);
+-        ss_off(&eng);
++        ss_service(&eng, SS_PROX, 0, 3);
+         CHECK(!ss_extra_sample(&eng, SS_PROX));
+     }
+     printf("PASS extra streams: SUID discovery, opt-in, strict reports, status, independent failures and sleep\n");
+@@ -1846,7 +1814,7 @@ static void test_amd(void)
+     hub_sample(SS_AMD);
+     CHECK(motions == 3);
+
+-    // a system sleep holds it; the guard's strike ends it (nothing more sent, no wake)
++    // a system sleep holds it; service loss ends it (nothing more sent, no wake)
+     amd_state = 0.0f;
+     ss_sleep(&eng, 1);
+     CHECK(!eng.amd.want);
+@@ -1855,8 +1823,8 @@ static void test_amd(void)
+     ss_sleep(&eng, 0);
+     CHECK(eng.amd.want);
+     run(100);                                              // the fresh enable; the hub reports stationary
+-    ss_off(&eng);
+-    hub_sample(SS_AMD);                                    // ignored after the strike
++    ss_service(&eng, SS_AMD, 0, 2);
++    hub_sample(SS_AMD);                                    // ignored after service loss
+     CHECK(motions == 3 && hub[SS_AMD].disables == 2);
+     CHECK(clean() == 0 && results_bad == 0);
+
+base-commit: 56486f53c59ee32d1320db69c5017cc18afdf66b
