@@ -396,6 +396,7 @@ struct Cover {
         if (!width) return;
         const int x0 = std::max(0, int(std::floor(r.x))), y0 = std::max(0, int(std::floor(r.y)));
         const int x1 = std::min(int(width), int(std::ceil(r.x + r.w))), y1 = std::min(int(height), int(std::ceil(r.y + r.h)));
+        if (x1 <= x0) return;
         for (int y = y0; y < y1; y++) memset(texels.data() + size_t(y) * width + x0, 1, size_t(x1 - x0));
     }
     bool at(double px, double py) const {
@@ -554,7 +555,7 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
     std::set<uint64_t> defined;                   // what a clear wrote, or an earlier frame already held
     { std::lock_guard<std::mutex> lock(gLock); defined = gProducedEver; }
     std::map<uint64_t, size_t> order;         // a texture this frame wrote: the index of the first op that wrote it
-    std::map<uint64_t, Cover> cover;
+    Cover cover{uint32_t(gW), uint32_t(gH)};
     bool computeInFrame = false, backdropKernel = false;
     std::string undefinedExample;
     const auto note = [&](uint64_t address, size_t index) {
@@ -571,7 +572,7 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
             for (uint64_t address : op.sampled)
                 if (isPrivate(address) && !defined.count(address) && !produced.count(address) && r.undefined++ == 0)
                     undefinedExample = where(op) + " samples private texture 0x" + hex(address) + " that nothing wrote this frame";
-            if (op.opaqueWrite) cover[op.target].add(intersect(op.scissor, op.viewport));
+            if (op.target == gSurface && op.opaqueWrite) cover.add(intersect(op.scissor, op.viewport));
         } else {
             computeInFrame = true;
             backdropKernel |= op.function.find("backdrop") != std::string::npos;
@@ -591,7 +592,7 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
         }
     }
     r.privateTextures = int(produced.size());
-    r.surfaceDefined = damage.empty() || draws.empty() || cover[gSurface].missing(damage) == 0;
+    r.surfaceDefined = damage.empty() || draws.empty() || cover.missing(damage) == 0;
     r.path = "none";
     // A blurred texture made this frame from the desktop content: walk the frame's producers back to a source.
     const auto chain = [&](uint64_t start) {
@@ -652,7 +653,7 @@ inline Result frame(bool last, const Rect &damage, const std::vector<std::pair<d
     // of the wallpaper texture.
     const auto painted = [&](double px, double py) {
         for (const Op *op : draws)
-            if (op->opaqueWrite && covers(intersect(op->scissor, op->viewport), px, py) &&
+            if (op->target == gSurface && op->opaqueWrite && covers(intersect(op->scissor, op->viewport), px, py) &&
                 std::find(op->sampled.begin(), op->sampled.end(), gWallpaper) != op->sampled.end()) return true;
         return false;
     };
