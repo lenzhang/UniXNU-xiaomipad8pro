@@ -117,6 +117,11 @@ struct A830PowerOps {
      * cxPowerOn, completed before it clears SW_COLLAPSE; off once gmuStart succeeded (the GMU's RSC then votes both itself)
      * and after every cxPowerOff (nothing is sent when already off). May be null (no such supplies). */
     IOReturn (*gxSupply)(void *context,bool on)=nullptr;
+    /* After a wake's cxPowerOn: true when the hardware shows that the GPU's CX domain lost power since the last power-up
+     * (GPU_CC lost the words the power-up programs, or CX_MISC TCM_RET_CNTL is not 1: Linux a6xx_gmu.c a6xx_gmu_resume's
+     * cold boot test for A7xx/A8xx). The entry's own reading (Sm8750GpuOffCxStillOn) cannot see a collapse of the whole
+     * CX rail during a system sleep that came after it. May be null (no such reading: the entry's verdict stands). */
+    bool (*cxLostFound)(void *context)=nullptr;
 };
 
 struct A830IfpcResidency {
@@ -198,6 +203,7 @@ struct A830PowerStats {
     IOReturn lastError;
     uint32_t warnings;                /* Sm8750GpuPowerOff warnings of the last full slumber */
     uint32_t screenEntries,screenWakes;   /* slumbers entered by the screen rule; wakes because the display came back */
+    uint32_t coldFound;               /* wakes that cxLostFound turned cold after the entry had seen CX kept */
     bool screenBlocked;               /* a screen-rule slumber or its wake failed: the rule is off for the boot */
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Idle.h): a P1 slumber (config.slumber) or its wake failed: no P1 slumber for the rest of the boot (the

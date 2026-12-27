@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The CX_MISC interrupt (GIC 112) through a slumber: masked while the GPU sleeps, and back with GPU_CC's bit alone after the wake.
-// Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/gpu/tests/cx-interrupt.cpp (4bbec15cd0e7), the real A830PowerState and A830Irq.
+// Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/gpu/tests/cx-interrupt.cpp (4bbec15cd05a), the real A830PowerState and A830Irq.
 // host-test: A830PowerState.cpp A830Irq.cpp A830Fence.cpp Adreno830Status.cpp tests/A830HostSched.cpp
 #include "A830HostSched.h"
 #include "A830Irq.h"
@@ -79,6 +79,7 @@ void testSlumberCxMiscMaskAndRestore()
             }
         }};
     icfg.platform = &kPlat;
+    icfg.cx_host_irq = true;
     CHECK(r->irq.start(icfg) == kIOReturnSuccess);
     CHECK(r->irq.attachCxHost(112) == kIOReturnSuccess);
     CHECK(r->cxStatus == 0 && r->cxMask == A8XX_CX_MISC_INT_GPU_CC_IRQ && r->line112Enabled);
@@ -134,7 +135,7 @@ void testSlumberCxMiscMaskAndRestore()
     pops.oobSet = [](void *) -> IOReturn { return kIOReturnSuccess; };
     pops.oobClear = [](void *) {};
     pops.hfiSend = [](void *, uint8_t, const uint32_t *, uint8_t) -> IOReturn { return kIOReturnSuccess; };
-    pops.cpStart = [](void *, uint32_t, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
+    pops.cpStart = [](void *, auto...) -> IOReturn { return kIOReturnSuccess; };
     pops.secureResume = [](void *, uint16_t *) -> IOReturn { return kIOReturnSuccess; };
     pops.irqEnable = [](void *c, uint32_t lines, bool enable) {
         auto *x = static_cast<CxRig *>(c);

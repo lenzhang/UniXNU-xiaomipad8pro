@@ -108,6 +108,65 @@ struct A830SuspendMachine {
     }
 };
 
+/* What the first CX power-up after a CX power-off found (Adreno830Start opCxPowerOn and opCxLostFound): whether the GPU's CX
+ * domain kept its state through the sleep, and where a failed power-up stopped. kept/found are Sm8750GpuPowerReadKept's
+ * words after the last power-up and at this wake. */
+enum : uint32_t {A830CxKeptWords=7};
+/* The clocks a CX GDSC power-up may wait on, as bits: per always-on CBCR i (0x9004, 0x9008, 0x9064, 0x90cc, 0x93a4, 0x93a8) its
+ * CLK_OFF (bit 31) and enable (bit 0); gcc_gpu_cfg_ahb_clk's CLK_OFF and enable; GCC's votes for GPU_CC's GPLL0 branches (0x52000
+ * bits 15, 16) and GPLL0's LOCK_DET. valid 0: not read. */
+struct A830CxClocks {
+    uint8_t aonOff,aonEn,ahbOff,ahbEn,gpll0Vote,gpll0DivVote,gpll0Lock;
+    bool valid;
+};
+
+struct A830CxWakeReading {
+    uint32_t kept[A830CxKeptWords],found[A830CxKeptWords];
+    uint8_t compared;            /* words compared (0: no reading) */
+    uint32_t lost;               /* bit i: word i read otherwise than after the last power-up */
+    uint32_t tcmRet;             /* CX_MISC TCM_RET_CNTL after the power-up (UINT32_MAX: not read) */
+    bool coldFound;              /* the hardware showed the loss (A830PowerOps::cxLostFound's answer) */
+    uint8_t powerStatus,powerStep,powerBlock;  /* a failed Sm8750GpuPowerOn: Sm8750GpuPowerStatus, step, block */
+    uint32_t powerOffset,powerValue;           /* and its last register and value */
+    /* The CX GDSC's GDSCR, CFG_GDSCR and GDS_HW_CTRL (Sm8750GpuPowerReadGdsc) after the last power-up, after the last power-off,
+     * at this wake before the power-up, and where a failed power-up stopped (0 0 0 when it did not fail); and the GPU RSC's
+     * RSC_STATUS0_DRV0 at this wake. The previous wake's are those of the last wake that powered up, the comparison for a
+     * failed one (a slumber of the GPU alone, with the SoC's CX up). */
+    uint32_t gdscUp[3],gdscOff[3],gdscFound[3],gdscFail[3];
+    uint32_t rsccFound;
+    uint32_t gdscPrevOff[3],gdscPrevFound[3];
+    uint32_t rsccPrevFound;
+    bool prevValid;
+    /* The APPS gfx/gmxc votes this power-up sent before it (Sm8750RpmhHostGx): hlvls, and its Sm8750Rpmh result (0 ok). */
+    uint8_t gfxHlvl,gmxcHlvl;
+    int16_t gxRpmh;
+    bool gxSent;
+    /* Sm8750GpuPowerReadDiag after the last power-up and where a failed one stopped: GPU_CC 0x9088/0x908c/0x9090, the CLK_OFF bits
+     * (bit 31) of the six always-on CBCRs as bits 0..5, and gcc_gpu_cfg_ahb_clk's CLK_OFF. */
+    uint32_t cfgUp[3],cfgFail[3];
+    uint8_t aonOffUp,aonOffFail;
+    bool ahbOffUp,ahbOffFail;
+    /* The clocks at this wake before gxSupply and the power-up, and at the last good wake: A830CxClocks of Sm8750GpuPowerReadDiag. */
+    A830CxClocks clocksPre,clocksPrevPre;
+};
+
+/* A new wake's reading starts empty but carries the comparison: the last wake that powered up (its power-off and wake words,
+ * its RSC status), or, when the last one failed too, the comparison that one carried. */
+static inline void A830CxWakeCarry(const A830CxWakeReading &last,A830CxWakeReading *next)
+{
+    *next=A830CxWakeReading{};
+    next->tcmRet=UINT32_MAX;
+    const bool good=last.compared && !last.powerStatus;
+    if(!good && !last.prevValid)return;
+    for(unsigned i=0;i<3;++i) {
+        next->gdscPrevOff[i]=good?last.gdscOff[i]:last.gdscPrevOff[i];
+        next->gdscPrevFound[i]=good?last.gdscFound[i]:last.gdscPrevFound[i];
+    }
+    next->rsccPrevFound=good?last.rsccFound:last.rsccPrevFound;
+    next->clocksPrevPre=good?last.clocksPre:last.clocksPrevPre;
+    next->prevValid=true;
+}
+
 /* One step's evidence (the orchestrator fills it; the board prints it). Rails as RPMh vlvl, DDR in kBps. */
 struct A830SuspendReport {
     int32_t result;              /* IOReturn of the step */
@@ -118,6 +177,7 @@ struct A830SuspendReport {
     uint32_t ddrBefore,ddrAfter,cxBefore,cxAfter,mxBefore,mxAfter;
     bool cxCollapsed;            /* the entry's CX power-off completed */
     bool alreadyAsleep;          /* the GPU was in a full slumber already (piano-gpu-idle=2) */
+    A830CxWakeReading cx;        /* adreno830_resume_gpu: what the wake's CX power-up found */
 };
 
 /* ---- UniXNU-piano (2026-11-29): the DDR in the kernel's DRV2 sleep set (L2 stage 2, piano-gpu-sleep-ddr=1) --------------------
