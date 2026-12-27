@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Copyright (c) 2026, UniXNU contributors. All rights reserved. */
 #include "SensorsExtra.h"
+#include "Colour.h"
 
 void sx_defaults(SxConfig *c)
 {
@@ -151,4 +152,120 @@ int32_t sx_heading_mdeg(const SxSample *mag)
     }
     if (azimuth < 0) azimuth += 360000000;
     return ((azimuth + 500) / 1000) % 360000;
+}
+
+/* Origin: yzddmr6/onepluspad-2pro-macos, drivers/soc/sensors/Sm8750Sensors/SensorsColour.h
+ * at 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (BSD-2-Clause-Patent).
+ * Copyright (c) 2026, Leo Zhang. All rights reserved.
+ * M. Krystek, "An algorithm to calculate correlated colour temperature",
+ * Color Research & Application 10 (1985) 38-40. Adapted to integer arithmetic
+ * and searched in reverse: estimate CCT from measured XYZ, preserving tint. */
+#define UV_SCALE 10000000ull
+
+static uint64_t white_distance(uint64_t t, int64_t u, int64_t v)
+{
+    /* CIE 1960 u,v for 1000..15000 K. Coefficients scaled by 10^15.
+     * Each polynomial is positive and below 2^58. Reduce the denominators
+     * first so neither ratio needs a wide division or a floating point ABI. */
+    const uint64_t un = 860117757000000ull + 154118254000ull * t + 128641212ull * t * t;
+    const uint64_t ud = 1000000000000000ull + 842420235000ull * t + 708145163ull * t * t;
+    const uint64_t vn = 317398726000000ull + 42280624500ull * t + 42048169ull * t * t;
+    const uint64_t vd = 1000000000000000ull - 28974181600ull * t + 161456053ull * t * t;
+    const uint64_t a = (ud + UV_SCALE / 2) / UV_SCALE, b = (vd + UV_SCALE / 2) / UV_SCALE;
+    u -= (int64_t)((un + a / 2) / a);
+    v -= (int64_t)((vn + b / 2) / b);
+    return (uint64_t)(u * u + v * v);
+}
+
+static uint32_t colour_temperature(uint64_t x, uint64_t y, uint64_t z)
+{
+    /* Each input fits 32 bits, y > 0. Find the nearest white on the fit.
+     * Compare separated points until the final few K to avoid quantization
+     * noise in the slope at the cool end. The fit never clips measured XYZ. */
+    const uint64_t d = x + 15 * y + 3 * z;
+    const int64_t u = (int64_t)((4 * UV_SCALE * x + d / 2) / d);
+    const int64_t v = (int64_t)((6 * UV_SCALE * y + d / 2) / d);
+    uint32_t lo = 1000, hi = 15000;
+    while (hi - lo > 8) {
+        const uint32_t step = (hi - lo) / 3;
+        if (white_distance(lo + step, u, v) < white_distance(hi - step, u, v)) hi -= step;
+        else lo += step;
+    }
+    uint32_t best = lo;
+    uint64_t distance = white_distance(lo, u, v);
+    for (uint32_t t = lo + 1; t <= hi; ++t) {
+        const uint64_t next = white_distance(t, u, v);
+        if (next < distance) {best = t; distance = next;}
+    }
+    return best;
+}
+
+static SxColourStatus colour_sample(const SxColourCalibration *cal, const SscSensorEvent *se, SxColour *out)
+{
+    if (!se || !se->count) return SX_COLOUR_MISSING;
+    if (se->status == 0) return SX_COLOUR_UNRELIABLE;
+    if (!sfx_positive(se->data[0]) && (se->data[0] & 0x7fffffffu)) return SX_COLOUR_INVALID;
+    const int64_t lux = sfx_scale(se->data[0], 1000, 1, 0, 0, INT64_MAX);
+    if (lux > UINT32_MAX) return SX_COLOUR_SATURATED;
+    if (!lux) return SX_COLOUR_DARK;
+
+    /* Signed Q32 dot products. Even a full SSC event contributes fewer than
+     * 16 products of a <65-bit difference and a 32-bit coefficient. */
+    __int128 sum[3] = {0};
+    const int32_t *first = 0;
+    int spectral = 0;
+    for (unsigned i = 1; i < SSC_MAX_DATA; ++i) {
+        const SxColourColumn *column = &cal->columns[i - 1];
+        const int32_t *m = column->xyz_q16;
+        if (!(m[0] || m[1] || m[2])) continue;
+        if (i >= se->count) return SX_COLOUR_MISSING;
+        const uint32_t bits = se->data[i];
+        if ((bits & 0x7f800000u) == 0x7f800000u) return SX_COLOUR_INVALID;
+        if (column->saturation_bits && sfx_positive(bits) && bits >= column->saturation_bits)
+            return SX_COLOUR_SATURATED;
+        const int64_t raw = sfx_scale(bits, 1, 1, 16, INT64_MIN, INT64_MAX);
+        if (raw == INT64_MIN || raw == INT64_MAX) return SX_COLOUR_SATURATED;
+        if (!first) first = m;
+        for (unsigned j = 0; j < 3; ++j) {
+            sum[j] += ((__int128)raw - column->dark_q16) * m[j];
+            /* Proportional columns can only give one fixed chromaticity. */
+            const unsigned k = (j + 1) % 3;
+            if ((int64_t)m[j] * first[k] != (int64_t)m[k] * first[j]) spectral = 1;
+        }
+    }
+    if (!spectral) return SX_COLOUR_UNMAPPED;
+    if (sum[0] < 0 || sum[1] <= 0 || sum[2] < 0) return SX_COLOUR_INVALID;
+
+    /* Normalize the whole vector to measured lux. Keep 32 significant bits
+     * of its largest component so the multiply, rounding and divide all fit
+     * uint64_t, including UINT32_MAX squared plus half the divisor. */
+    while ((sum[0] | sum[1] | sum[2]) > UINT32_MAX)
+        for (unsigned j = 0; j < 3; ++j) sum[j] >>= 1;
+    const uint64_t y = (uint64_t)sum[1];
+    if (!y) return SX_COLOUR_SATURATED;
+    const uint64_t x = ((uint64_t)sum[0] * lux + y / 2) / y;
+    const uint64_t z = ((uint64_t)sum[2] * lux + y / 2) / y;
+    if (x > UINT32_MAX || z > UINT32_MAX) return SX_COLOUR_SATURATED;
+    out->xyz[0] = (uint32_t)x;
+    out->xyz[1] = (uint32_t)lux;
+    out->xyz[2] = (uint32_t)z;
+    out->kelvin = colour_temperature((uint64_t)sum[0], y, (uint64_t)sum[2]);
+    return SX_COLOUR_OK;
+}
+
+int sx_colour_update(SxColour *reading, const SxColourCalibration *cal, const SscSuid *source,
+                     const SscSensorEvent *sample, uint64_t ticks)
+{
+    if (!reading) return 0;
+    SxColour next = {0};
+    if (cal && source && ssc_suid_equal(source, &cal->suid)) {
+        const uint64_t delta = ticks - reading->ticks;
+        if (!ticks || (reading->ticks && (!delta || delta > INT64_MAX))) return 0;
+        next.ticks = ticks;
+        next.status = colour_sample(cal, sample, &next);
+    }
+    const int changed = next.status != reading->status || next.kelvin != reading->kelvin ||
+                        next.xyz[0] != reading->xyz[0] || next.xyz[1] != reading->xyz[1] || next.xyz[2] != reading->xyz[2];
+    *reading = next;
+    return changed;
 }
