@@ -200,7 +200,7 @@ struct Peer {
       if (mode == OutputReply::AtCapacity) nal.resize(out[5] - dataOffset, 0x80);
     } else put(1, 800);
     CHECK(nal.size() <= out[5] - dataOffset);
-    const uint32_t off = out[2] - session::kArenaBase;
+    const uint32_t off = layout->find(BufBitstream, out[1])->off;
     auto *base = const_cast<uint8_t *>(dma.arena + off + dataOffset);
     bitstreamDmaWrites.push_back({base, nal.size()});
     if (dma.mixedArena) hw.dmaWrites.push_back({base, nal});
@@ -276,7 +276,7 @@ struct Peer {
         // The frame really is the pattern of its timestamp's frame number (active pixels and the padding).
         const uint64_t timestamp = uint64_t(v[9]) << 32 | v[8];
         CHECK(timestamp == uint64_t(frame) * 1000000000ULL / fps);
-        const volatile uint8_t *base = dma.arena + (v[2] - session::kArenaBase);
+        const volatile uint8_t *base = dma.arena + b->off;
         const auto *address = const_cast<const uint8_t *>(base);
         rawDmaReads.push_back({address, v[7]});
         // Iris sees the snapshot at the clean, and each submission needs a new clean.

@@ -84,6 +84,64 @@ static bool starts(bool stream, uint32_t last, int flags)
   return ok;
 }
 
+// Both sessions publish onto the same MSGQ with identical timestamps and slot
+// numbers. Only the SID selects the arena and the owner of each completion.
+static bool pair(unsigned first)
+{
+  Delayed peer[2];
+  session::Layout layout[2];
+  EncodeSelfTest<Delayed> a(peer[0], layout[0]), b(peer[1], layout[1]);
+  EncodeSelfTest<Delayed> *tx[] = {&a, &b};
+  session::ResponseDispatcher<Delayed> routes;
+  for (unsigned i = 0; i < 2; ++i) {
+    auto &t = *tx[i];
+    auto &p = peer[i];
+    t.sessionId = 301 + 4*i;
+    p.streaming = t.streaming = p.hw.attached = true;
+    p.flags = 1;
+    p.last = i ? PortRaw : PortBitstream;
+    p.mem = peer[0].mem;
+    p.joinedIdr = {0, 0, 1, 0x65, uint8_t(10+i)};
+    p.inter = {0, 0, 1, 0x61, uint8_t(20+i)};
+    CHECK(routes.attach(i, t) && t.g.configure(640, 480) && buildLayout(layout[i], t.g));
+    CHECK(layout[i].place(session::kArenaBase + i * layout[0].arenaBytes()));
+    p.bind(t.g, layout[i]);
+    if (t.startSession() || p.early || !p.final) {
+      CHECK(!t.shutdown());
+      return false;
+    }
+  }
+  std::vector<uint8_t> raw(a.g.rawBytes);
+  auto send = [&](unsigned i, unsigned n) {
+    pattern(a.g, n, [&](uint32_t pos, uint8_t value) { raw[pos] = value; });
+    CHECK(!tx[i]->submitStream(raw.data(), raw.size(), frameNs(n, 30)));
+  };
+  auto take = [&](unsigned i, unsigned n) {
+    uint8_t out[5];
+    uint32_t size = 0;
+    uint64_t timestamp = UINT64_MAX;
+    CHECK(!tx[i]->takeStream(out, sizeof out, size, timestamp));
+    CHECK(size == 5 && out[4] == 10*(n+1)+i && timestamp == frameNs(n, 30));
+    CHECK(tx[i]->r.ebd == n+1 && tx[i]->r.fbd == n+1 && peer[i].patternOk == n+1);
+  };
+  const unsigned other = 1-first;
+  send(other, 0);
+  send(first, 0);
+  CHECK(!tx[first]->pump() && tx[other]->r.ebd == 1);
+  take(first, 0);
+  CHECK(!tx[first]->shutdown() && tx[first]->r.closed);
+  routes.detach(*tx[first]);
+  take(other, 0);
+  const auto stale = routes.stale;
+  peer[other].reply({Peer::packet(Start, 4, PortRaw, 0)}, tx[first]->sessionId);
+  send(other, 1);
+  CHECK(!tx[other]->pump() && routes.stale == stale+1);
+  take(other, 1);
+  CHECK(!tx[other]->shutdown() && tx[other]->r.closed);
+  routes.detach(*tx[other]);
+  return true;
+}
+
 static bool diagnostics()
 {
   Peer p;
@@ -120,5 +178,7 @@ int main()
   std::printf("MSGQ publication %s\n", published ? "PASS" : "FAIL");
   const bool diag = diagnostics();
   std::printf("Q2 late rejection %s\n", diag ? "PASS" : "FAIL");
-  return passed == 20 && published && diag ? 0 : 1;
+  const unsigned pairs = pair(0) + pair(1);
+  std::printf("Shared MSGQ pairs %u/2\n", pairs);
+  return passed == 20 && published && diag && pairs == 2 ? 0 : 1;
 }
