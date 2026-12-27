@@ -87,10 +87,10 @@ def replay(tree):
             code = code.replace(line, '    (void)' + call + ';')
         src.write_text(code)
         if name == 'bringup':
-            test(src, ['-D_DARWIN_C_SOURCE', '-DSAR_CHECK', sensors / 'SensorsArena.c'],
+            test(src, ['-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE', '-DSAR_CHECK', sensors / 'SensorsArena.c'],
                  [obj for obj in objects if obj.stem != 'SensorsArena'])
         else:
-            test(src, ['-D_DARWIN_C_SOURCE', '-lpthread'])
+            test(src, ['-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE', '-lpthread'])
     run('clang', *flags, '-fobjc-arc', '-fsyntax-only', auto / 'daemon/piano-rotated.m')
     test(auto / 'tests/daemon_boot.m', ['-fobjc-arc', '-framework', 'Foundation',
                                         '-framework', 'CoreGraphics', '-framework', 'IOKit'])

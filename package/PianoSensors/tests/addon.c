@@ -6,6 +6,12 @@
 // after the last entry):
 //   addon ADDON PACK
 #define _DARWIN_C_SOURCE
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <zlib.h>
 #include "check.h"
 #include "../SensorsAddon.h"

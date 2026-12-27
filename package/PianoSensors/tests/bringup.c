@@ -17,6 +17,9 @@
 // the glue, no release after a link loss, and recovery on a new channel.
 #include <signal.h>
 #include <sys/mman.h>
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #include "check.h"

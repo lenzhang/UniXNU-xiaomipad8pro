@@ -4,6 +4,9 @@
 // (nothing reported), shaking and free fall ignored, noise, the extremes of the input, and a sweep of every direction of the sphere
 // against the floating point geometry (the angles the header promises).
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include "check.h"
 #include "../SensorsOrient.h"
 

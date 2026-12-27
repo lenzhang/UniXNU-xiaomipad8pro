@@ -347,12 +347,12 @@ def main():
             (out / 'dump').mkdir()
             pack = pack_checks(out / 'dump', scratch)
         if 'rpc' in want:
-            run(build(out, 'rpc', [HERE / 'rpc.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c')], ['-D_DARWIN_C_SOURCE', '-lpthread']),
+            run(build(out, 'rpc', [HERE / 'rpc.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c')], ['-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE', '-lpthread']),
                 pack, audio_pack(scratch))
         if 'bringup' in want:
             # SAR_CHECK: every arena access reported and checked; the arena unreadable outside SensorsArena.c's functions
             run(build(out, 'bringup', [HERE / 'bringup.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsGuard.c')],
-                      ['-DSAR_CHECK', '-D_DARWIN_C_SOURCE']))
+                      ['-DSAR_CHECK', '-D_DARWIN_C_SOURCE', '-D_DEFAULT_SOURCE']))
         if 'piano' in want:
             run(build(out, 'piano', [HERE / 'piano.c', *src('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsFixed.c', 'SensorsOrient.c',
                                                            'SensorsSsc.c', 'SensorsPb.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c',
