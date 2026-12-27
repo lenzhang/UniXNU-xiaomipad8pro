@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sat, 26 Dec 2026 15:10:00 +0800
+Subject: [PATCH] k27 0183: OS-initiated PSCI mode for ret too
+
+Both initializers can request OSI. Use the same deferred call for
+retention and domain states. A refusal remains visible in the console
+and the idle report identifies the actual mode.
+
+SPDX-License-Identifier: APSL-2.0
+
+diff --git a/osfmk/arm64/piano_cpuidle_prime_policy.h b/osfmk/arm64/piano_cpuidle_prime_policy.h
+--- a/osfmk/arm64/piano_cpuidle_prime_policy.h
++++ b/osfmk/arm64/piano_cpuidle_prime_policy.h
+@@ -26,4 +26,13 @@
+ 	return prime || cur < argument ? cur : argument;
+ }
+
++/* k27 0183: ask PSCI for OS-initiated mode. Any CPU_SUSPEND state is reason enough, not only the domain states of level 2: Linux and
++ * Android run ret in that mode on this Gunyah, and every wake ret lost here was lost in the other one. PC_ARGUMENT:
++ * piano-cpuidle-pc=1 keeps the platform-coordinated mode. */
++static inline bool
++piano_idle_osi_wanted(int deepest, bool pc_argument)
++{
++	return deepest >= 1 && !pc_argument;
++}
++
+ #endif /* PIANO_CPUIDLE_PRIME_POLICY_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -945,7 +945,7 @@
+
+ /* ---- boot ---- */
+
+-/* The domain bookkeeping and, for domain states, OS-initiated mode: from the boot CPU, before any other CPU runs (EARLY_BOOT). */
++/* EARLY_BOOT records intent only. Idle and sleep share the deferred mode call. */
+ static void
+ piano_pm_domains_setup(int deepest)
+ {
+@@ -960,11 +960,11 @@
+ 	piano_quick_ticks = __builtin_arm_rsr64("CNTFRQ_EL0") / 100000;
+ 	uint32_t pc_mode = 0;
+ 	PE_parse_boot_argn("piano-cpuidle-pc", &pc_mode, sizeof(pc_mode));
+-	if (deepest < 2 || piano_osi || piano_osi_result != 1 || pc_mode == 1) {
++	if (!piano_idle_osi_wanted(deepest, pc_mode == 1) || piano_osi_wanted) {
+ 		return;
+ 	}
+ 	if (!piano_pm_osi_supported(piano_psci_suspend_features) || piano_psci_set_mode < 0) {
+-		printf("piano-pm: no OS-initiated mode (FEATURES %lld, SET_SUSPEND_MODE %lld): domain states as platform-coordinated votes\n",
++		printf("piano-pm: no OS-initiated mode (FEATURES %lld, SET_SUSPEND_MODE %lld): platform-coordinated votes\n",
+ 		    piano_psci_suspend_features, piano_psci_set_mode);
+ 		return;
+ 	}
+@@ -982,7 +982,7 @@
+ 	piano_osi = piano_osi_result == 0;
+ 	printf("piano-pm: PSCI_SET_SUSPEND_MODE(OS-initiated) = %d: %s\n", piano_osi_result, piano_osi ?
+ 	    "the last CPU of a cluster or of the system asks for its domain's state" :
+-	    "refused, domain states as platform-coordinated votes");
++	    "refused, platform-coordinated votes");
+ }
+
+ /* k27 0140: the clock of the gate, in ms from boot (the arming and the checks) */
