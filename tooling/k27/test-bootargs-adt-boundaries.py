@@ -363,6 +363,8 @@ class PatchGuards(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             (tools / 'python3').symlink_to(sys.executable)
+            # Use the Git that initialized this tree, even with the fixture's minimal PATH.
+            (tools / 'git').symlink_to(Path(shutil.which('git')).absolute())
             env = {'PATH': os.pathsep.join((str(tools), os.defpath)), 'HOME': tmp,
                    'PIANO_K27_TREE': str(source), 'K27_TREE_TOP': '0075', 'PIANO_K27_ARMDT_OPTIONS': '0'}
             command = ['bash', str(root / 'tooling/k273/prepare-k27-tree.sh')]

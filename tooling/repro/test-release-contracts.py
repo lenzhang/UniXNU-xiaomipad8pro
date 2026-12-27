@@ -343,6 +343,9 @@ class ChecksumContracts(unittest.TestCase):
             env = dict(child_env(root / 'bin'), TAG='v-fixture', ALLOW_NO_SKILL='0',
                        GIT_AUTHOR_DATE='2000-01-01T00:00:00Z', GIT_COMMITTER_DATE='2000-01-01T00:00:00Z')
 
+            # Keep the job's Git alongside python3 on the fixture's minimal PATH.
+            (root / 'bin/git').symlink_to(Path(shutil.which('git')).absolute())
+
             def run(*args, check=True):
                 return subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, timeout=15, check=check)
 
