@@ -1,101 +1,97 @@
-PianoUsbHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). Levels 1 and 2: a read-only survey; level 5: host mode with
-our own minimal xHCI probe; level 6: Apple's AppleUSBXHCI on our nub (path A1). What it takes from other work, and from where:
+PianoUsbHost: the USB-C port's owner and its USB host mode. GPL-2.0-or-later (LICENSE), with the parts below under their own terms.
 
-UniXNU-piano (this repository), BSD-2-Clause-Patent:
-  package/PianoAudio/PianoAudio.cpp (sha256 cb0499f7fa02dec2919101843c70a1d3d7b9eed389c77625ac032782321f6a8a): the kext's shape (probe
-    gate on the boot argument, a survey thread, the post-mortem stage word, MMIO pages mapped on demand and loaded with an explicit ldr,
-    one summary property), re-written for this driver; its decodePin / pullName copied into this namespace.
-  package/PianoAudio/tests/audio_host.cpp (sha256 dfe2b7d81ac2cbe4a0633bf4441107c192a352cb448e0df663a74e0709298833): the register-model
-    harness (Soc, CHECK), re-used in tests/usbhost_host.cpp (and its CHECK in the other two tests).
-  package/PianoDwc3/PianoUsbHw.h (sha256 3c07c280fdd57d4c2cff068bca75f59b6d9a4c1f3b6302a2b77f0c3de97240d6): included, not copied (GCC
-    clock and power-domain offsets, QSCRATCH, the repeater's PPID, the DWC3 base, SPI 133, the SMMU and stream 0x40); the core-clocked
-    rule is PianoDwc3's clocksOn(), extended by the sleep clock for the QSCRATCH store gate.
-  package/PianoDwc3/SmmuStream.h (sha256 8f566938f259730d15407aa2d84abb3f6ec3b06c7bf3dabaef78c7e7fbb930a3): included, not copied (level
-    5's bypass bank for stream 0x40); its planner's shape (geometry checks, bank search from one below the top, exact-entry redirect,
-    the global TLB sync with non-zero values) followed by SmmuIdentity.h. package/PianoDwc3/PianoDwc3.cpp: the DMA pattern (a
-    contiguous buffer, its cacheable alias cleaned once, a write-combined mapping only) and the selectUtmi() sequence, re-written.
-  package/PianoWifi/PianoWifi.cpp: cleanToPoc() (CTR_EL0 line size, dc civac), re-written.
-  package/common/PianoIrq.h (sha256 ef924cd402caa63f5fe2a46dc2686c2672790f8187a830f13011ab2e6b085a60): included, not copied (SpiLine over
-    armcpu_spi_attach with its distributor mapping, StormGuard, gicdIcenabler/gicdBit) for PianoUsbHostNub's interrupt 0.
-  package/PianoPower/SpmiObserver.h (sha256 4805d4fb7af91c210d75b9791e125f3789b7671e895afe6f80af27a36a849b07) and ChargerPmic.h (sha256
-    46fc0c720f26d0323fd4145cd6cbd3c0349043164c601e96852341b8819b94d4): included, not copied (the SPMI observer read, the charger and
-    Type-C block discovery). The Type-C bit meanings here follow Linux's register descriptions (below), which order the sink-status
-    Rp bits the other way round from ChargerPmic.h's inferred decode (docs/drivers/usb-host.md section 2.4).
-  package/PianoA830/adreno830/Adreno830Start.cpp: the pattern of loading a collection kext by identifier and checking a class by its
-    metaclass (OSKextLoadKextWithIdentifier, OSMetaClass::getMetaClassWithName), re-written.
+https://github.com/yzddmr6/onepluspad-2pro-macos, BSD-2-Clause-Patent unless marked, as it stands at
+8ba1bacd308cd8c9f370867ffa0f331450a854c4. Copyright (c) 2026, Leo Zhang. All rights reserved; Copyright (c) 2026 OnePlus Pad 2 Pro macOS
+Port Contributors. Revisions carried (their subject, their paths, ours):
+  38a09264299efaf20e30a490cf6a54df4b4b00dc
+    "keep host sessions without a lifetime": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h, Sm8750UsbHost.cpp
+    -> PortRole.h, PianoUsbHost.cpp: a session has no lifetime
+  b5efadc50bc6ba9222f5f2d95e72ce25d63a319e
+    "keep the host interrupt deliverable when Apple's xHCI registers it again": drivers/soc/usb/host/Sm8750UsbHost/NubInterrupt.h, tests/nub_interrupt.cpp
+    -> NubInterrupt.h, tests/nub_interrupt_host.cpp
+  9e71fc6e5680342de78ae8a8626b14fbd5fb3352
+    "put the PHY and the core in host mode while the controller is lent": drivers/soc/usb/host/Sm8750UsbHost/XhciHost.h
+    -> XhciHost.h: PHY and core in host mode while lent
+  c5ba54acf81378cf53f3443e47d19df3fde8a40a
+    "lend the controller with the host-mode settings of Linux": drivers/soc/usb/host/Sm8750UsbHost/XhciHost.h
+    -> XhciHost.h: Linux's host settings
+  0aacd487efcf986000b79cef3c199807f30853a5
+    "power a bus-powered device and switch to host for a powered dock": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
+    -> PortRole.h: a powered dock is a peripheral by its data role
+  da02c87dd5d2f6e75dbdc932b9545e97f0d58128
+    "cancel a timed-out controller release explicitly": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+    -> PianoUsbHost.cpp: a release that timed out is cancelled
+  eacee02193d63722a968182c4755f2f71ac0def7
+    "disable SM8750 USB 2.0 hardware LPM and wire UCSI wakeups": drivers/soc/usb/host/Sm8750UsbHost/XhciHost.h, drivers/soc/power/ErhaiPower.cpp
+    -> XhciHost.h (no USB 2 hardware LPM), PianoUsbHost.cpp (LPM policy 0). The UCSI wake-up is PianoUsbcContract.h's watch
+  e173eb2bedf88f48fb4c43db21fcde1a5a59e062
+    "keep a trace of the host hand-off across a reset": drivers/soc/usb/host/Sm8750UsbHost/HostTrace.h
+    -> HostTrace.h, without the four SDAM bytes (missing input: four free SDAM bytes of this board)
+  f6e9cf7e7517afabab57434740c3f44cd9fb5a1e
+    "keep the last loan's steps in the registry": drivers/soc/usb/host/Sm8750UsbHost/HostTrace.h
+    -> HostTrace.h (piano-usbhost-last-loan)
+  6414644eb4ce5da5d4c10eb304be59956fadea0b
+    "end the host session at a UCSI-confirmed detach": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
+    -> PortRole.h, ../PianoDwc3/UsbcPresence.h
+  8e85e37b2c78d3baa8a2b2b3c723700cefb04351
+    "resume host mode after a same-connection data-role swap": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h
+    -> PortRole.h: host mode again after a role swap on the same connection
+  31a81698eb08bd51e6c1e14c9e1d0e71314f69b9
+    "the USB-C switch belongs to a driver every board has": drivers/common/usbss/UsbssSwitch.h, Sm8750Usbss.h, drivers/soc/dp/Usbss.cpp
+    -> Dio4485.h (the board's DIO4485, this repository's engine), PianoUsbHost.cpp portSwitch()
+  335dc45b8ff756543f96838e341ab5e4b1dd535c
+    "the port returns to device mode at every end of a host session": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+    -> PianoUsbHost.cpp hostStop(), giveBack()
+  d7b245c2afa000cd04b77f16fe15f2c652eb08b1
+    "the host driver keeps only what runs": drivers/soc/usb/host/Sm8750UsbHost/
+    -> the package: survey levels, probe xHCI, loan timers and the UCSI client are gone
+  bd3bb736c66d36b762778b0e094ea8671dd58d09
+    "leave a dock's data lines alone while it charges the tablet": drivers/soc/power/ChargeFacts.h
+    -> not in this package: the charger's D+/D- detection belongs to PianoPower
+  9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5
+    "one owner and one thread for the USB-C port": drivers/soc/usb/host/Sm8750UsbHost/PortNotification.h, PortRole.h, Sm8750UsbHost.cpp, Ucsi.h, drivers/common/include/Sm8750UsbcPort.h, drivers/soc/usb/host/tests/
+    -> the same names here; ../include/PianoUsbcPort.h; tests/port_notification_host.cpp
+  85505357a899834d96e0d67b8fab71c2ac33dfdf
+    "acknowledge a port notification once its switches are set": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp, drivers/soc/power/UsbcPan.h
+    -> PianoUsbHost.cpp portEvent(), portSwitch()
+  8cdb78d149921a277c3ca50c7acedbe1477f9eec
+    "a busy or failed device side costs no replug and no debug channel": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h, Sm8750UsbHost.cpp
+    -> PortRole.h, PianoUsbHost.cpp
+  387a5fbac7e0f191c4e71a40f6877f4610c178c8
+    "USB 3 on the USB-C port, on the PHY it shares with the display": drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h (GPL-2.0-only), XhciHost.h
+    -> gpl-2.0-only/ComboPhy.h, XhciHost.h
+  68230b426827bb5e1ddd56886a3aa0ad1e582726
+    "answer the port's firmware while a session starts": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+    -> PianoUsbHost.cpp: portSwitch() inside the two long waits
+  f9c02ec8e46b01d1980df33f423c7383f698836c
+    "do not log the port while its status is being read": drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp
+    -> PianoUsbHost.cpp portLine()
+  cd82b82cb04b290281646b20506ba24da9bfec9e
+    "a session that could not start yet is asked for again": drivers/soc/usb/host/Sm8750UsbHost/PortRole.h, Sm8750UsbHost.cpp
+    -> PortRole.h later(), PianoUsbHost.cpp Start::busy
 
-QcomDwc3 (unixnu-research/QcomDwc3, main e4efe95c903a737e0f5955e5b50a8fb4d2a7d718; BSD-2-Clause-Patent except QcomEusb2Phy.h and
-QcomQmpUsb3.h, which are GPL-2.0-only and were not read for this). QcomDwc3.cpp (sha256
-4b29c0aa6ed893c9b11b1c129795a2c1ddd9bf44e39ad79e2294de61113250f2):
-  smmuIdentity(): adapted into SmmuIdentity.h (BSD-2-Clause-Patent, attribution kept there): the level-1 identity table (T0SZ 28, 1 GiB
-    blocks from 2 GiB, attribute 0 write-back, inner shareable, AF, unprivileged read/write) and the context bank words (CBA2R, CBAR,
-    TCR2, TCR, TTBR0/1, MAIR0/1, SCTLR M/TRE/AFE/CFRE/ASIDPNE); split into plan/apply, an existing exact entry redirected instead of
-    refused, TLBIALL instead of TLBIASID, non-zero TLB values.
-  QcomDwc3Nub and enterHost(): facts and shape for PianoUsbHostNub, written anew: an IODeviceMemory of 0x8000 bytes at the core as
-    memory 0, the name usb-host0, a 4-byte bus-number 0, interrupt source 0 as getInterruptType / registerInterrupt / unregister /
-    enable / disable with a level type, the nub attached to the platform expert and registered, the controller started on it, the
-    nub terminated to stop it; hostStats()'s count of IOUSBHostDevice services with idVendor/idProduct. Its armcpu_spi_mask (not in
-    our kernel) is replaced by the distributor's set/clear-enable bits. NOT used: its QcomDwc3Xhci subclass (three vtable overrides
-    of AppleUSBXHCI: path A2, the owner's decision), its PHY sequences.
-  setCoreRole(): the role change shape (a core soft reset, PRTCAPDIR, the PHY suspend bits) as one witness besides Linux.
-  QcomUcsi.h (sha256 5c688feeddd335ddc3e2f06baa9909fc7fbd1712285b6216d23bb85a60cf94b3): the GLINK framing facts of Ucsi.h (owner
-  32779, opcodes 0x11/0x12/0x13, the read answer as header + mailbox + return code, the write as a whole mailbox image). Its state
-  machine is not copied: UcsiClient.h is written anew after the UCSI specification and Linux's described order (below).
+What differs from it, and why:
+  The SBU switch is piano's DIO4485 on QUP1 SE3 (theirs is another chip): Dio4485.h is this repository's transfer engine, from
+    package/PianoDp/DpSm8750.cpp (GPL-2.0-or-later), with one owner instead of a journal for a borrower.
+  gpl-2.0-only/ComboPhy.h uses the word lists of UsbHostHw.h; the supplies are read, not voted: NativeUfs, the DSI PHY and the M31 PHY
+    hold them.
+  The completion line is package/common/UsbCompletionIrq.h, lent by PianoDwc3 (theirs: CoreLine and a borrower's pointer).
+  PianoDwc3 releases the controller by compare-and-swap, and refuses while its gadget is configured by a host (the debug channel).
+  The connector status comes through PianoUsbcContract.h's snapshot; a notification is claimed and answered through PortEvents.c.
+  Eusb2Repeater.h (the board's tuning), PortPowerHold.h, the DWC3 clock-gating words and GUCTL1's host value are piano's.
 
-The UCSI specification (Intel, USB Type-C Connector System Software Interface, revisions 1.2 and 2.0; public): the mailbox layout
-(VERSION, CCI, CONTROL, MESSAGE_IN, MESSAGE_OUT), the CCI indicators, the command codes and their CONTROL bits (ACK_CC_CI,
-SET_NOTIFICATION_ENABLE, GET_CONNECTOR_CAPABILITY, GET_CONNECTOR_STATUS, SET_UOR, SET_PDR, GET_ERROR_STATUS), the data structures
-Ucsi.h decodes.
+Copied inside this repository (BSD-2-Clause-Patent): package/PianoPower/SpmiObserver.h and ChargerPmic.h, package/common/PianoIrq.h,
+package/PianoDwc3/PianoUsbHw.h: included, not copied.
 
-Project-SunUEFI (unixnu-research/Project-SunUEFI, main 4ef87402e9d58465af871e4c4f4a5de87599d81c), BSD-2-Clause-Patent, facts only:
-docs/archive/storage-usb/usb-host-port-plan.md (sha256 8f6e2f6b57d3f9cd9b1adb1edc8d25daaa6610a908a904bac438ab40550df512) and
-docs/devel/boot/uefi-console.md (sha256 cf929a24a8053ec04d5a924e176d6a717ff7057b084b49d9ff3f32de4a92d193): the xHCI window
-(0xa600000, 32 KiB), the hi-lo 64-bit write order of the DWC3 xHCI, the No-Op command as the host-mode acceptance test, the Type-C
-block's MODE_CFG reading 0x02 (sink only) when UEFI starts, the repeater's host tuning overrides, DP_COM TYPEC_CTRL at 0x088e8010, no
-VBUS control in the stock UEFI; uefi/components/usb-host/PianoUsbHost.c (sha256
-b037dc7803d371bbc5947f6836e41ea9f87d981fd341b1b61a7f56f455462745): GUCTL.HSTINAUTORETRY (bit 14) in its host session with the stock
-UsbConfigDxe host values (the others, GSBUSCFG1/RXTHRCFG/GUCTL1/GUCTL3 bits, are not applied at level 5: docs/drivers/usb-host.md).
+QcomDwc3 (unixnu-research/QcomDwc3, e4efe95c903a737e0f5955e5b50a8fb4d2a7d718; BSD-2-Clause-Patent; QcomEusb2Phy.h and QcomQmpUsb3.h,
+GPL-2.0-only, not read), QcomDwc3.cpp:
+  smmuIdentity(): SmmuIdentity.h (the level-1 identity table and the context bank words), split into plan and apply.
+  QcomDwc3Nub: facts and shape of PianoUsbHostNub (usb-host0, 0x8000 bytes at the core, a bus number, interrupt source 0).
 
-The piano boot DT (out/inputs/piano-boot.dtb, sha256 50636effb5f54306ec0ab9a3061cd163d7f003d8797e04585a33205918856840; the running
-Ubuntu DT): every address, pin, bus address and power domain of UsbHostHw.h.
-
-The Linux sm8750 tree on disk (linux-sm8750-piano, 7.4-rc2 + the piano board patches; GPL-2.0, read as a specification only, nothing
-copied): drivers/usb/dwc3/{core.c,core.c's dwc3_core_setup_global_control,core.h} for GUCTL1.RESUME_OPMODE_HS_HOST
-(snps,resume-hs-terminations) and GCTL.DSBLCLKGTNG (STAR 4846132 with its GHWPARAMS words), drivers/phy/qualcomm/
-phy-qcom-eusb2-repeater.c for the pm8550b table and the DT override order, arch/arm64/boot/dts/qcom/{sm8750.dtsi,
-sm8750-xiaomi-piano.dts} for the board's repeater tuning values (the same values the boot DTB carries); docs/drivers/usb-host.md
-section 6.2c lines them up against ours.
-
-Specifications only (no code, comment or table copied): the Ubuntu piano kernel (piano/dev, 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01;
-GPL-2.0): drivers/usb/dwc3/{core.h,core.c,drd.c,host.c,dwc3-qcom.c}, drivers/usb/host/{xhci.c,xhci.h,xhci-mem.c,xhci-ring.c,
-xhci-hub.c,xhci-plat.c} (the reset, the rings, the port write-back mask, the 64-bit write order), drivers/phy/qualcomm/
-{phy-qcom-qmp-combo.c,phy-qcom-qmp-dp-com-v3.h,phy-qcom-qmp-pcs-v8.h,phy-qcom-eusb2-repeater.c},
-drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c, drivers/usb/typec/ucsi/{ucsi.h,ucsi.c,ucsi_glink.c} (UcsiClient.h's order:
-ucsi_init, ucsi_reset_ppm's polling and re-send, ucsi_run_command's acknowledgement, ucsi_handle_connector_change, the
-supported-notifications rule, ucsi_partner_change's roles, ucsi_glink's 5 s answers and its gpio orientation read), drivers/soc/qcom/
-{pmic_glink.c,pmic_glink_altmode.c} (the port notification's layout, Ucsi.h decodePort), drivers/usb/typec/mux/fsa4480.c, drivers/power/supply/{xiaomi_mca.c,sc8541_charger.c}; the xHCI
-1.2 specification (registers, TRBs, the programming model); the ARM SMMUv2 / MMU-500 programming model (context bank registers). Not
-read and not used for anything: any Apple binary beyond the kernel collection's kext names, class names, Info.plist matching
-dictionaries and the KC link report's symbol names (docs/drivers/usb-host.md section 5), any Qualcomm binary.
-
-USB A2b shared-domain transaction (2026-11-17), new code by Leo Zhang:
-  package/PianoVideo/VideoSmmu.h at UniXNU-piano 3cdda11e5f (BSD-2-Clause-Patent): studied the
-  verified apps-SMMU contract (required SCTLR bits, TCR2 field mask, bank-number ASID, valid
-  FSR bits and keeping legal S1 configuration on release); re-expressed in SmmuIdentity.h.
-  UsbDomain.h and ControllerLoan.h are new portable owner/borrower and bounded-loan models.
-  No third-party Linux source text or Apple binary payload was copied.
-
-yzddmr6/onepluspad-2pro-macos 6414644eb4ce5da5d4c10eb304be59956fadea0b (yzddmr6, 2026-12-11) "end the host session at a
-UCSI-confirmed detach" (files read: BSD-2-Clause-Patent only, each SPDX checked before reading; README.md, without an SPDX line, not
-read; 2026-12-12): drivers/soc/usb/host/PianoUsbHost/{PortRole.h,ControllerLoan.h,PianoUsbHost.cpp}, drivers/soc/usb/host/tests/
-host_session.cpp. PortSession, RoleSwitch::detached and loanEndBars adapted into PortRole.h and ControllerLoan.h; this repository
-keeps LoanEnd::relay, bounds the held view (PortSession::kHoldMs), keeps the source permit and the arbiter's epoch checked every pass
-(loanView), and publishes the presence word itself (package/PianoDwc3/UsbcPresence.h) from its committed UCSI status.
-
-yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
-  drivers/soc/usb/host/Sm8750UsbHost/PortRole.h -> package/PianoUsbHost/PortRole.h
-  BSD-2-Clause-Patent portions, Copyright (c) 2026 Leo Zhang. Adapted the deferred start for a busy
-  worker or a cancelled release after confirmed device return. Sm8750UsbHost.cpp hostStart and portSwitch
-  in that directory were behavior references only. PianoUsbHost.cpp retains the Piano admission checks,
-  media and DMA fences, resumable return, GUCTL policy and board ownership. PortRole.h and Ucsi.h
-  validate the PAN fields through offset 20 before use and ignore the optional tail.
+Linux, GPL-2.0-only, through yzddmr6/linux-sm8750@erhai-v1.0.2: drivers/phy/qualcomm/phy-qcom-qmp-combo.c with sm8750_usb3dpphy_cfg:
+  gpl-2.0-only/ComboPhy.h (Copyright (c) 2017, The Linux Foundation. All rights reserved.).
+Specifications only, nothing copied: Linux drivers/usb/dwc3/{core.c,core.h,drd.c,host.c,dwc3-qcom.c}, drivers/usb/typec/ucsi/ucsi.c,
+  drivers/soc/qcom/pmic_glink_altmode.c, drivers/usb/typec/mux/fsa4480.c, drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c; the UCSI and
+  xHCI 1.2 specifications; the ARM SMMUv2 programming model.
+Board facts: piano's boot device tree (addresses, pins, bus addresses, the repeater's tuning). No calibration, no firmware.
+No Apple code or binary: class and symbol names, and slot numbers through data/usb-xhci (package/PianoXhciHost/UPSTREAM).
