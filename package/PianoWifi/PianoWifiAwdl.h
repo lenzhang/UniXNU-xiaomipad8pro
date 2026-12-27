@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PianoWifiAwdl: milestone M1 of the AWDL port (docs/drivers/wifi-awdl.md), included once by PianoWifiEthernet.cpp after
-// PianoWifiEthernet's class: the macOS control plane of `awdl0` and the discovery callbacks. Off unless `piano-wifi-awdl=1`
-// (default 0): PianoWifi80211::start then spawns
+// PianoWifiEthernet's class: the macOS control plane of `awdl0` and the discovery callbacks. PianoWifi80211::start
+// spawns, when the radio has its side (level 8):
 //   PianoWifiAwdl           an IOEthernetController, a child of en0's controller (IOClassNameOverride IO80211Controller), whose
 //                           interface is
 //   PianoWifiAwdlInterface  an IOEthernetInterface subclass (getNamePrefix "awdl"; IFEF_AWDL_MASK 0x3e0000; subfamily Wi-Fi;
@@ -131,7 +131,7 @@ class PianoWifiAwdl : public IOEthernetController {
   void free() override;
 
  public:
-  static bool enabled();   // boot-arg piano-wifi-awdl=1
+  static bool enabled() { return piano_wifi_awdl_available() != 0; }   // the radio has AWDL's side
   static PianoWifiAwdl *spawn(IOService *parent, const uint8_t parentMac[6]);   // retained, or null
   IOWorkLoop *getWorkLoop() const override { return fWorkLoop; }
   bool initWithParent(const uint8_t parentMac[6]);
@@ -171,12 +171,6 @@ OSDefineMetaClassAndStructors(PianoWifiAwdl, IOEthernetController)
 
 // ---- the controller --------------------------------------------------------------------------------------------------------
 
-bool PianoWifiAwdl::enabled()
-{
-  uint32_t on = 0;
-  return PE_parse_boot_argn("piano-wifi-awdl", &on, sizeof on) && on == 1;
-}
-
 bool PianoWifiAwdl::initWithParent(const uint8_t parentMac[6])
 {
   if (!IOEthernetController::init(nullptr)) return false;
@@ -212,8 +206,8 @@ IONetworkInterface *PianoWifiAwdl::createInterface()
   return netif;
 }
 
-// Before the interface registers: its Wi-Fi subfamily, role, class name, grant and (by default) the whole BSD identity, so a
-// racing wifip2pd or InterfaceNamer finds "awdl0" complete (piano-wifi-awdl-name=0 leaves the naming to InterfaceNamer).
+// Before the interface registers: its Wi-Fi subfamily, role, class name, grant and the whole BSD identity, so a racing
+// wifip2pd or InterfaceNamer finds "awdl0" complete.
 bool PianoWifiAwdl::configureInterface(IONetworkInterface *netif)
 {
   if (!IOEthernetController::configureInterface(netif)) return false;
@@ -224,24 +218,21 @@ bool PianoWifiAwdl::configureInterface(IONetworkInterface *netif)
   netif->setProperty("NativeSandboxGrantProcess", "airportd,wifip2pd,sharingd,wifivelocityd,rapportd");
   netif->setProperty(kIOBuiltin, true);
   netif->setProperty(kIOPrimaryInterface, false);
-  uint32_t name = 1;
-  PE_parse_boot_argn("piano-wifi-awdl-name", &name, sizeof name);
-  if (name) {
-    OSString *ifname = OSString::withCString("awdl0");
-    OSNumber *unit = OSNumber::withNumber(0ULL, 32);
-    if (ifname && unit) {
-      netif->setProperty(kIOBSDNameKey, ifname);
-      netif->setProperty("BSD Name", ifname);
-      netif->setProperty("IOInterfaceName", ifname);
-      netif->setProperty("IOInterfaceNamePrefix", "awdl");
-      netif->setProperty("IOInterfaceUnit", unit);
-    }
-    OSSafeReleaseNULL(ifname);
-    OSSafeReleaseNULL(unit);
+  OSString *ifname = OSString::withCString("awdl0");
+  OSNumber *unit = OSNumber::withNumber(0ULL, 32);
+  const bool named = ifname && unit;
+  if (named) {
+    netif->setProperty(kIOBSDNameKey, ifname);
+    netif->setProperty("BSD Name", ifname);
+    netif->setProperty("IOInterfaceName", ifname);
+    netif->setProperty("IOInterfaceNamePrefix", "awdl");
+    netif->setProperty("IOInterfaceUnit", unit);
   }
+  OSSafeReleaseNULL(ifname);
+  OSSafeReleaseNULL(unit);
   note("awdl0: the interface is a Wi-Fi one (subfamily 3 %s), IO80211VirtualInterfaceRole AirLink, IOClassNameOverride "
        "IO80211P2PInterface, grant airportd,wifip2pd,sharingd,wifivelocityd,rapportd, BSD identity %s",
-       subtype ? "taken" : "REFUSED", name ? "preassigned awdl0" : "left to InterfaceNamer");
+       subtype ? "taken" : "REFUSED", named ? "preassigned awdl0" : "left to InterfaceNamer");
   return true;
 }
 

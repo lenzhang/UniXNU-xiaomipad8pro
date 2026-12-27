@@ -70,8 +70,10 @@ int main()
 {
   static const uint8_t mac[6] = {2, 1, 2, 3, 4, 5};
   int owner = 0;
-  REQUEST(0, -1, piano_wifi_awdl_configure(1, 1, mac));   // before the control exists
+  REQUEST(0, 0, piano_wifi_awdl_available());   // before the control exists there is no awdl0
+  REQUEST(0, -1, piano_wifi_awdl_configure(1, 1, mac));
   awdlInit();
+  REQUEST(0, 1, piano_wifi_awdl_available());
   auto &c = *gAwdlControl;
 
   pw_awdl_events sink = {};

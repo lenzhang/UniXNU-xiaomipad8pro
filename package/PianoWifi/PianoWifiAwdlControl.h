@@ -68,6 +68,12 @@ int awdlStore(Fn fn)
 }
 } // namespace
 
+// The radio has an AWDL side, so awdl0 may exist. Settled before the network interface is published.
+extern "C" int piano_wifi_awdl_available()
+{
+  return __atomic_load_n(&gAwdlControl, __ATOMIC_ACQUIRE) != nullptr;
+}
+
 extern "C" int piano_wifi_awdl_attach(const pw_awdl_events *ev)
 {
   if (!ev || !ev->ctx) return -1;

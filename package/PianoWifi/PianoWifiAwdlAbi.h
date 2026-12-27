@@ -95,7 +95,8 @@ struct pw_awdl_events {
 };
 
 // Inter-kext boundary exported by PianoWifi and called by PianoWifiEthernet (PianoWifiAwdl.h).
-// Inert (no-op / zero status) whenever piano-wifi-awdl=0.
+// Inert (no-op / zero status) while the radio has no AWDL side: piano_wifi_awdl_available() is 0.
+int  piano_wifi_awdl_available(void);
 int  piano_wifi_awdl_attach(const struct pw_awdl_events *ev);
 void piano_wifi_awdl_detach(void *ctx);
 int  piano_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac);
