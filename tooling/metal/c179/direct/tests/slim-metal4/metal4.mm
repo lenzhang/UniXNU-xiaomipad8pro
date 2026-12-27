@@ -339,6 +339,34 @@ static void failedCommits()
     drain();
 }
 
+// Events within a command buffer hold their place between its encoders.
+@protocol HostCommandEvents
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout;
+@end
+static void events()
+{
+    auto queue = [device newMTL4CommandQueue];
+    auto event = (id<MTLEvent>)[NSObject new];
+    commit(queue, {record([device newCommandAllocator], [&](id<MTL4CommandBuffer> commands) {
+        auto buffer = (id<HostCommandEvents>)commands;
+        if (![(id)commands respondsToSelector:@selector(encodeWaitForEvent:value:timeout:)])
+            return;
+        [buffer encodeWaitForEvent:event value:1];
+        auto encoder = kernels(commands);
+        dispatch(encoder, 1);
+        [encoder endEncoding];
+        [buffer encodeSignalEvent:event value:2];
+        [buffer encodeWaitForEvent:event value:3 timeout:100];
+        encoder = kernels(commands);
+        dispatch(encoder, 2);
+        [encoder endEncoding];
+    })});
+    expect("wait1 compute{ pipeline dispatch1 } signal2 wait3 compute{ pipeline dispatch2 } commit", "events of a command buffer");
+    drain();
+}
+
 static void errors()
 {
     auto queue = [device newMTL4CommandQueue];
@@ -392,6 +420,7 @@ int main()
         device = [HostDevice alloc];
         frames();
         failedCommits();
+        events();
         errors();
         std::printf("%u checks, %u failures, 0 skips\n", checks, failures);
         return failures != 0;

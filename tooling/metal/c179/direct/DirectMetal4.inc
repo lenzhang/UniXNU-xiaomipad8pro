@@ -61,9 +61,9 @@ struct Direct4Sample {
     DirectSamplePoint point;
 };
 
-// One encoder of a recording.
+// One encoder of a recording, or what stands between two.
 struct Direct4Part {
-    enum class Kind : uint8_t { compute, render, timestamp, resolve };
+    enum class Kind : uint8_t { compute, render, timestamp, resolve, event };
     Kind kind;
     Direct4Op* first = nullptr;
     Direct4Op* last = nullptr;
@@ -712,6 +712,7 @@ struct Direct4Replay {
                 break;
             case Direct4Part::Kind::timestamp: stamp(part->samples.front().heap, part->samples.front().index); break;
             case Direct4Part::Kind::resolve: resolvePart(); break;
+            case Direct4Part::Kind::event: part->first->run(part->first, *this); break;
             case Direct4Part::Kind::render: {
                 std::vector<Direct4Sample> samples;
                 bool waits = false;
@@ -1448,6 +1449,23 @@ static MTLRenderPassDescriptor* direct4Pass(MTL4RenderPassDescriptor* from)
 }
 - (void)pushDebugGroup:(NSString*)string {}
 - (void)popDebugGroup {}
+// System frameworks order the work of a command buffer by events, as in Metal 3.
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    if ([self records])
+        direct4Record(*_recording, _recording->parts.emplace_back(Direct4Part{.kind = Direct4Part::Kind::event}),
+                      [=](Direct4Replay& r) { [r.work encodeSignalEvent:event value:value]; });
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value
+{
+    if ([self records])
+        direct4Record(*_recording, _recording->parts.emplace_back(Direct4Part{.kind = Direct4Part::Kind::event}),
+                      [=](Direct4Replay& r) { [r.work encodeWaitForEvent:event value:value]; });
+}
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(uint32_t)timeout
+{
+    [self encodeWaitForEvent:event value:value];
+}
 - (void)writeTimestampIntoHeap:(id<MTL4CounterHeap>)heap atIndex:(NSUInteger)index
 {
     if ([self records] && direct4HeapIndex(self, heap, index))
