@@ -63,6 +63,7 @@ struct EncoderSession {
     uint64_t request = 0, deadline = 0;
     uint32_t surface = 0;
     bool sourceReady = false, fullRange = false;
+    uint32_t format = 0;
     SourcePin *pin = nullptr;
     FrameRecord frame;
   } input;
@@ -79,6 +80,14 @@ struct EncoderSession {
     int error = 0;
     bool final = false;
   } emission;
+  // What this stream really carried, for one log line at its first picture and one at its end. The numbers a screen
+  // sender's preferences cannot tell: that the hardware encoded, from which input, and when the pictures left.
+  struct Witness {
+    uint32_t sid = 0, format = 0, formats = 0;   // the latest input format and how many times it changed
+    uint64_t openedMs = 0, firstMs = 0, lastMs = 0, gapMs = 0;
+    unsigned long long accepted = 0, delivered = 0, failed = 0;
+    int64_t firstPts = 0, lastPts = 0;
+  } witness;
   uint64_t prepareRequest = 0, flushRequest = 0, flushDeadline = 0, invalidateRequest = 0, invalidateDeadline = 0;
   Time cutoff;
 
@@ -94,6 +103,33 @@ struct EncoderSession {
     return fault = Malfunction;
   }
 
+  // The caller holds the lock. `status` is the guest's or the encoder's verdict on the frame.
+  void delivered(const FrameRecord &f, int status) {
+    auto &w = witness;
+    if (status) { ++w.failed; return; }
+    const uint64_t now = nowMs();
+    const int64_t pts = f.pts.milliseconds();
+    if (!w.delivered++) {
+      w.firstMs = w.lastMs = now;
+      w.firstPts = pts;
+      const auto c = [&](unsigned shift) { const int v = int(w.format >> shift & 255); return v >= 32 && v < 127 ? v : '?'; };
+      // Every parameter set the framers admit is chroma_format_idc 1.
+      IOLog("PianoVideoVT encoder stream %08x pid %d first picture after %llu ms: %s 4:2:0 %u-bit %s range %ux%u from %c%c%c%c, "
+            "fps %u bitrate %u gop %u\n", w.sid, client->pid, (unsigned long long)(now - w.openedMs), isHevc() ? "HEVC" : "H.264",
+            settings.tenBit ? 10u : 8u, streamFullRange ? "full" : "video", geometry.width, geometry.height,
+            c(24), c(16), c(8), c(0), settings.fps, settings.bitrate, settings.gop);
+    }
+    if (now - w.lastMs > w.gapMs) w.gapMs = now - w.lastMs;
+    w.lastMs = now;
+    w.lastPts = pts;
+  }
+  void reportEnd() {
+    const auto &w = witness;
+    if (!w.accepted) return;
+    IOLog("PianoVideoVT encoder stream %08x pid %d end: accepted %llu delivered %llu failed %llu longest gap %llu ms "
+          "pts span %lld ms wall span %llu ms input changes %u\n", w.sid, client->pid, w.accepted, w.delivered, w.failed,
+          (unsigned long long)w.gapMs, (long long)(w.lastPts - w.firstPts), (unsigned long long)(w.lastMs - w.firstMs), w.formats);
+  }
   bool send(const Writer &w, const uint8_t *bytes) {
     return w.ok() && client->send(client->transport, bytes, w.size());
   }
@@ -278,6 +314,7 @@ struct EncoderSession {
     if (!mem || offset > mem->getLength() || view.size > mem->getLength() - offset || mem->prepare()) return false;
     // One range decision for direct, staged and pre-install fallback submissions.
     input.fullRange = serial ? streamFullRange : enc::isFullRange(view.format);
+    input.format = view.format;
     if (captureDirect(view, mem, offset)) return true; // The pin owns the outstanding prepare.
     // kIOMapAnywhere alone, as copyFrameKernel and captureDirect map: 27.3 refuses a read-only mapping of a
     // pool-backed surface's own descriptor (every frame of s36p20 was refused here). The copy only reads.
@@ -536,6 +573,10 @@ struct EncoderSession {
         *slot = input.frame;
         slot->timestamp = timestamp;
         slot->deadline = nowMs() + ProgressMs;
+        if (witness.format && witness.format != input.format) ++witness.formats;
+        witness.format = input.format;
+        witness.sid = sid;
+        ++witness.accepted;
       }
     }
     if (input.pin) {
@@ -702,6 +743,7 @@ struct EncoderSession {
       } else if (!abandon) IOLockSleep(lock, this, THREAD_UNINT);
     }
     closeHardware();
+    reportEnd();
     if (abandon) {
       IOLockUnlock(lock);
       freeBuffers();
@@ -886,6 +928,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     auto &e = s.emission;
     if (!error || surfaces || !e.frame || !e.final || e.request != request ||
         nowMs() >= e.deadline) return Parameter;
+    s.delivered(*e.frame, e.error ? e.error : int32_t(be32(error)));
     *e.frame = {};
     e = {};
     if (be32(error)) s.malfunction("guest-ack", int32_t(be32(error)));
@@ -948,6 +991,7 @@ int sessionMessage(EncoderSession &s, const Message &m, const uint32_t *ids, uns
     job.frame.pts = pts;
     job.frame.duration = duration;
     job.frame.forceKeyFrame = forceKeyFrame;
+    if (!s.witness.openedMs) s.witness.openedMs = nowMs();
     break;
   }
   case cc("ecfr"): {

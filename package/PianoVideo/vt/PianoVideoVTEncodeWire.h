@@ -80,6 +80,9 @@ struct Time {
     const auto kind = flags & ~2u;
     return numeric() ? value >= 0 && epoch == 0 : kind == 0 || kind == 17;
   }
+  int64_t milliseconds() const {
+    return scale > 0 ? int64_t(uint64_t(value / scale) * 1000 + uint64_t(value % scale * 1000 / scale)) : 0;
+  }
   bool atOrBefore(Time t) const {
     return epoch == t.epoch ? __int128(value) * t.scale <= __int128(t.value) * scale : epoch < t.epoch;
   }
