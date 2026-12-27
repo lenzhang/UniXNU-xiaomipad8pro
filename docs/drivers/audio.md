@@ -257,7 +257,7 @@ is selectable. The Mic receives the mono mix (or, with mic-dual1, the DEC0/DEC1 
 | `piano-audio-repeat=S`, `piano-audio-samples=N` | 0, 3 | resample the pins every S seconds, N times (one summary line each) |
 | `piano-audio-dsp=0` | 1 | level >= 2 without the DSP link (e.g. to look at the macOS devices alone) |
 | `piano-audio-dsp-wait=S` | live transport waits, diagnostics 300 | explicit timeout in seconds. The live transport retries silence or SPF not-ready at five-second intervals after the initial probes. An ADSP guard trip or exhausted explicit errors still stop it. |
-| `piano-audio-settle=S` | 0 | optional delay after the charger domain comes up. Both links must be up and PianoPower must have released quiet. |
+| `piano-audio-settle=S` | 20 | delay after the charger domain comes up. PianoPower first configures the charger 1 to 4 s after that (quiet raised twice); with 0 level 6 ran into it and failed for the whole boot (RAM boot 2026-12-27). Both links must be up and PianoPower must have released quiet. |
 | `piano-audio-device=0` | 1 | level >= 3 without the macOS devices |
 
 The DSP link needs `piano-power=2` in the same boot (PianoPower starts the DSP; PianoAudio never starts or stops it): without it the

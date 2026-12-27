@@ -20,7 +20,7 @@ enum {AdgWait = 0, AdgRun = 1, AdgOff = 2};
 enum {AdgReasonNone = 0, AdgReasonFatal, AdgReasonCrash, AdgReasonCharger, AdgReasonLink, AdgReasonError, AdgReasonContract,
       AdgReasonOwner};
 #define ADG_CHARGER_UP 0x1fffffffu
-#define ADG_SETTLE_MS 0u
+#define ADG_SETTLE_MS 20000u   /* PianoPower raises quiet 1-2 s AFTER charger_pd comes up: quiet 0 before that is not "released" */
 /* Keep probing for the live transport. Diagnostic levels can run without the DSP. */
 static inline uint32_t audio_link_wait_seconds(uint32_t level, uint32_t device)
 {

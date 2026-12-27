@@ -131,7 +131,15 @@ static void testLateReady(void)
     CHECK(!audio_link_expired(audio_link_wait_seconds(10, 1), 301000));
     CHECK(audio_link_expired(audio_link_wait_seconds(5, 1), 301000));
     CHECK(audio_link_expired(0, 0));
+    // RAM boot 2026-12-27: charger_pd up at 0 ms, PianoPower's first quiet at 1057 ms, the second until 2938 ms: nothing before both ended
     audio_link_init(&l, GPR_PORT_APM, 1, ADG_SETTLE_MS);
+    for (uint32_t t = 0; t < 3000; t += 20) {
+        o.quiet = (t >= 1057 && t < 1400) || (t >= 2518 && t < 2938);
+        CHECK(!audio_link_tick(&l, &o, t, q));
+    }
+    o.quiet = 0;
+    CHECK(audio_link_tick(&l, &o, ADG_SETTLE_MS, q) == 24);
+    audio_link_init(&l, GPR_PORT_APM, 1, 0u);
     o.quiet = 1;
     CHECK(!audio_link_tick(&l, &o, 301000, q));
     o.quiet = 0;
