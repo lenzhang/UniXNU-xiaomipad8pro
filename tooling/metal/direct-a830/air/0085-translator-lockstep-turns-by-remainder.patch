@@ -1,0 +1,607 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0084.
+# Piano modification: accesses whose addresses tell a loop's turns modulo a power of two take no lockstep barrier: two in
+# one turn, and in a loop inside others where a barrier stands each time round.
+diff --git a/crates/metal2vulkan/src/lower/simd/lockstep.rs b/crates/metal2vulkan/src/lower/simd/lockstep.rs
+--- a/crates/metal2vulkan/src/lower/simd/lockstep.rs
++++ b/crates/metal2vulkan/src/lower/simd/lockstep.rs
+@@ -32,10 +32,11 @@
+ //!   array whose earlier steps are all multiples of its size, and its bounds keep the offset
+ //!   inside the array, two addresses meet only where their offsets into it do, whatever the
+ //!   earlier indices are (so they need not be uniform, nor settled across iterations);
+-//! - one instruction on two turns of the only loop holding it, whose address tells the turn: its
+-//!   index is a counter of that loop below a power of two, plus multiples of that power, plus
+-//!   values the simdgroup shares (`out[id * 16 + i]` for `i < 16`), so equal addresses mean equal
+-//!   turns, whatever `id` is;
++//! - addresses that tell the turn of a loop: each is, modulo a power of two, a counter of that
++//!   loop scaled, plus a constant, plus values the simdgroup shares (`out[id * 16 + i]` for
++//!   `i < 16`), and the remainders of any two turns lie apart, whatever `id` is. One instruction
++//!   meets itself on another turn only, where no barrier-free path leaves the loop and enters it
++//!   again;
+ //! - two extended indices of one GEP shape where one is a sum `u + t` that does not wrap, `u`
+ //!   uniform in the simdgroup, and the other runs only under a branch that tested it below `u`
+ //!   (a tree reduction's `if (t < h) a[t] += a[t + h]`), unsigned for zero-extended indices and
+@@ -307,9 +308,42 @@ impl Shape<'_> {
+ }
+ 
+ impl Shape<'_> {
++    /// Whether the loop headed by `header` holds `a` and `b`, and no barrier-free path from `a` to
++    /// `b` leaves it: one that did would come back through the header of the loop around it.
++    fn confined(
++        &self,
++        (a, b): (BlockId, BlockId),
++        header: BlockId,
++        round: &mut Reach,
++        m: &mut Meter,
++    ) -> Result<bool, Error> {
++        let mut l = self.loops.innermost(a);
++        while let Some(lp) = l.filter(|&lp| self.loops.header(lp) != header) {
++            m.tick(1)?;
++            l = self.loops.parent(lp);
++        }
++        let Some(lp) = l.filter(|&lp| self.loops.contains(lp, b)) else {
++            return Ok(false);
++        };
++        let Some(around) = self.loops.parent(lp).map(|q| self.loops.header(q)) else {
++            return Ok(true);
++        };
++        let leaves = round.of(a, self, m)?.iter().any(|&(y, _)| y == around)
++            && !self.acc.has_barrier(around)
++            && round.of(around, self, m)?.iter().any(|&(y, _)| y == b);
++        Ok(!leaves)
++    }
++
+     /// Whether `a` then `b` may touch one byte from two threads of one simdgroup in an order
+     /// that matters, `b` reached across a back edge when `cross`.
+-    fn conflict(&self, (a, fa): (&Access, &Addr), (b, fb): (&Access, &Addr), cross: bool) -> bool {
++    /// `confined`: every such path stays within one entry of the loop whose turns `a` and `b` tell
++    /// ([`Shape::confined`]).
++    fn conflict(
++        &self,
++        (a, fa): (&Access, &Addr),
++        (b, fb): (&Access, &Addr),
++        (cross, confined): (bool, bool),
++    ) -> bool {
+         if !(a.write || b.write) {
+             return false;
+         }
+@@ -393,15 +427,11 @@ impl Shape<'_> {
+                 }
+             }
+         }
+-        // One instruction on two turns of a loop whose turn its address tells touches two places,
+-        // whichever threads they are; on one turn it is one dynamic instance, which lockstep
+-        // leaves unordered. Every path from an instruction back to itself goes round a loop
+-        // that holds it, so with one such loop the turns differ.
+-        if let (Some(t), Some(s), true, true) = (fa.turn, a.size, cross, a.at == b.at) {
+-            let only = self.loops.innermost(a.block).is_some_and(|l| {
+-                self.loops.header(l) == t.header && self.loops.parent(l).is_none()
+-            });
+-            if only && s <= t.stride {
++        // Addresses that tell a loop's turns modulo a power of two. Within one entry of the loop
++        // the values they share stay, and one instruction met again is on another turn; on one
++        // turn it is one dynamic instance, which lockstep leaves unordered.
++        if let (Some(ta), Some(tb), Some(sa), Some(sb)) = (&fa.turn, &fb.turn, a.size, b.size) {
++            if (!cross || confined) && ta.apart(sa, tb, sb, a.at != b.at) {
+                 return false;
+             }
+         }
+@@ -785,6 +815,7 @@ fn pairs<'a>(
+     let mut avoid = Avoid {
+         memo: BTreeMap::new(),
+     };
++    let mut round = Reach::new(acc.range.len(), false, m)?;
+     let want_bytes = tree_bytes(1, std::mem::size_of::<Want>());
+     let empty = Addr::default();
+     let mut consider = |(ai, bi): (usize, usize), inb: bool, flags: u8, m: &mut Meter| {
+@@ -796,7 +827,14 @@ fn pairs<'a>(
+             addrs.get(ai).unwrap_or(&empty),
+             addrs.get(bi).unwrap_or(&empty),
+         );
+-        if !shape.conflict((a, fa), (b, fb), flags & via::CROSS != 0) {
++        let cross = flags & via::CROSS != 0;
++        let confined = match (&fa.turn, &fb.turn) {
++            (Some(ta), Some(tb)) if cross && ta.header == tb.header => {
++                shape.confined((a.block, b.block), ta.header, &mut round, m)?
++            }
++            _ => false,
++        };
++        if !shape.conflict((a, fa), (b, fb), (cross, confined)) {
+             return Ok(());
+         }
+         let w = shape.place((a, b), inb, &mut avoid, m)?;
+diff --git a/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs b/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
+--- a/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
++++ b/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
+@@ -178,17 +178,51 @@ pub(super) struct Addr {
+     pub lone: Vec<Lone>,
+ }
+ 
+-/// The address names the turn of a loop: in the loop headed by `header`, two accesses of this
+-/// address and at most `stride` bytes, from any two threads of a simdgroup, touch one byte only
+-/// where both threads are on the same turn. The address steps by `stride` bytes per unit of an
+-/// index that is, modulo a power of two `P`, a counter of the loop below `P` (which starts alike
+-/// in every thread and takes a value once) plus one value every thread and turn share
+-/// (`out[id * 16 + i]`, `i < 16`): equal indices are equal counters, whatever the thread's part
+-/// is and wherever it wraps.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++/// An address modulo a power of two: `shared + step * i + off` (mod `modulus`) bytes, for the counter
++/// `i` of the loop headed by `header` (`0..=top`: it starts alike in every thread and takes a value
++/// once), and a sum `shared` of values every thread of the simdgroup holds alike, computed before
++/// that loop is entered. What else the address adds is a multiple of `modulus` in every thread
++/// (`out[id * 16 + i]`, `i < 16`), so two addresses of one `shared` and loop touch one byte only where
++/// these remainders do, whatever the threads' parts are and wherever they wrap.
++#[derive(Clone, Debug, PartialEq, Eq)]
+ pub(super) struct Turn {
+     pub header: BlockId,
+-    pub stride: u64,
++    pub modulus: u64,
++    pub step: u64,
++    pub top: u64,
++    pub off: u64,
++    /// The shared values and what each is scaled by, sorted.
++    pub shared: Vec<(Value, u64)>,
++}
++
++/// The widest counter whose turns are compared one by one.
++const MAX_TURNS: u64 = 64;
++
++impl Turn {
++    /// Whether `self`'s `sa` bytes and `other`'s `sb` are apart from any two threads on any two
++    /// turns, or on any two that differ when not `alike`.
++    pub fn apart(&self, sa: u64, other: &Turn, sb: u64, alike: bool) -> bool {
++        let p = self.modulus.min(other.modulus);
++        if self.header != other.header
++            || self.shared != other.shared
++            || self.step != other.step
++            || self.top != other.top
++            || sa.checked_add(sb).is_none_or(|s| s > p)
++        {
++            return false;
++        }
++        // `d` turns on, `self` starts `by` bytes past `other`, around the modulus.
++        let off = |d: u64| self.step.wrapping_mul(d);
++        let start = self.off.wrapping_sub(other.off);
++        let clear = |by: u64| {
++            let by = by & (p - 1);
++            by >= sb && by <= p - sa
++        };
++        (0..=self.top).all(|d| {
++            (d == 0 && !alike)
++                || (clear(start.wrapping_add(off(d))) && clear(start.wrapping_sub(off(d))))
++        })
++    }
+ }
+ 
+ /// A fact `x == c` wherever an access runs, where `x` differs between any two threads of a
+@@ -1228,187 +1262,188 @@ impl<'a> AddrFacts<'a> {
+         }))
+     }
+ 
+-    /// The [`Turn`] of `ptr`: a GEP (under constant steps, which move every thread's address
+-    /// alike) whose base and other indices are one value in every thread and on every turn, and
+-    /// whose last non-constant index is a sum of one loop counter, scaled by a power of two at
+-    /// most, terms that are multiples of a power of two above every value it takes, and terms
+-    /// that are one value in every thread and on every turn.
++    /// The [`Turn`] of `ptr`: a chain of GEPs whose indices are sums of scaled terms, one of them
++    /// a loop's counter.
+     fn turn(&self, ptr: Value, m: &mut Meter) -> Result<Option<Turn>, Error> {
+-        let konst = |k: Value| match k {
+-            Value::Const(c) => const_int(self.e, c),
+-            _ => None,
++        // Everything holds modulo a power of two: a sum or product of `w` bits is exact modulo
++        // `2^w`, and an extension or truncation keeps the value modulo the narrower width.
++        let mut modulus = 1u64 << 31;
++        let keep = |modulus: &mut u64, k: u64, bits: u32| {
++            let shift = k.trailing_zeros().saturating_add(bits).min(63);
++            *modulus = (*modulus).min(1 << shift);
+         };
++        let mut off = 0u64;
++        let mut terms: Vec<(Value, u64)> = Vec::new();
++        let mut shared: Vec<(Value, u64)> = Vec::new();
+         let mut v = ptr;
+-        for _ in 0..MAX_CHAIN {
++        let mut left = MAX_CHAIN;
++        loop {
+             m.tick(1)?;
+-            let (src_ty, base, indices) = match self.kind(v) {
++            left = match left.checked_sub(1) {
++                Some(n) => n,
++                None => return Ok(None),
++            };
++            match self.kind(v) {
+                 Some(InstKind::Cast {
+                     op: CastOp::Bitcast,
+                     v: base,
+-                }) => {
+-                    v = *base;
+-                    continue;
+-                }
++                }) => v = *base,
+                 Some(InstKind::Gep {
+                     src_ty,
+                     base,
+                     indices,
+                     ..
+-                }) => (*src_ty, *base, indices),
+-                _ => return Ok(None),
++                }) => {
++                    for (at, &x) in indices.iter().enumerate() {
++                        m.tick(1)?;
++                        if let Value::Const(c) = x {
++                            if const_int(self.e, c) == Some(0) {
++                                continue;
++                            }
++                        }
++                        let Some(step) = self.stride_at(*src_ty, indices, at) else {
++                            return Ok(None);
++                        };
++                        m.grow(&mut terms, 1)?;
++                        terms.push((x, step));
++                    }
++                    v = *base;
++                }
++                _ => break,
++            }
++        }
++        m.grow(&mut shared, 1)?;
++        shared.push((v, 1));
++        let mut counter: Option<(BlockId, u64, u64)> = None;
++        while let Some((t, k)) = terms.pop() {
++            m.tick(1)?;
++            left = match left.checked_sub(1) {
++                Some(n) => n,
++                None => return Ok(None),
+             };
+-            let Some(at) = indices.iter().rposition(|&k| konst(k).is_none()) else {
+-                v = base;
++            if let Value::Const(c) = t {
++                let Some(c) = const_int(self.e, c) else {
++                    return Ok(None);
++                };
++                off = off.wrapping_add(k.wrapping_mul(c as u64));
+                 continue;
+-            };
+-            let (Some(&index), Some(bits), Some(stride)) = (
+-                indices.get(at),
+-                self.index_bits(v),
+-                self.stride_at(src_ty, indices, at),
+-            ) else {
+-                return Ok(None);
+-            };
+-            // Distinct indices are at least `stride` bytes apart: from a narrower width the
+-            // products stay below half the address space, and in the address width a power of
+-            // two's multiples keep their distance where they wrap.
+-            let mut y = index;
+-            if let Some(InstKind::Cast {
+-                op: CastOp::ZExt | CastOp::SExt,
+-                v: x,
+-            }) = self.kind(y)
+-            {
+-                y = *x;
+             }
+-            let Some(w) = self.width(y).filter(|w| (2..=64).contains(w)) else {
++            let Some(w) = self.width(t) else {
+                 return Ok(None);
+             };
+-            let keeps = if w < bits {
+-                w <= 32 && bits == 64 && stride < 1 << 30
+-            } else {
+-                w == bits && stride.is_power_of_two() && stride < 1 << 16
++            keep(&mut modulus, k, w);
++            let konst = |x: Value| match x {
++                Value::Const(c) => const_int(self.e, c),
++                _ => None,
+             };
+-            if stride == 0 || !keeps {
+-                return Ok(None);
+-            }
+-            let mut fixed: Vec<Value> = vec![base];
+-            fixed.extend(indices.get(..at).unwrap_or(&[]).iter().copied());
+-            // The sum's terms: the counter, multiples of a power of two, and shared values.
+-            let mut terms: Vec<Value> = vec![y];
+-            let mut counter: Option<(BlockId, u64)> = None;
+-            let mut zeros = 64u32;
+-            let mut left = MAX_CHAIN;
+-            m.charge(crate::budget::vec_bytes(&fixed) + crate::budget::vec_bytes(&terms))?;
+-            while let Some(t) = terms.pop() {
+-                m.tick(1)?;
+-                left = match left.checked_sub(1) {
+-                    Some(n) => n,
+-                    None => return Ok(None),
+-                };
+-                if konst(t).is_some() {
++            let mut push = |x: Value, k: u64| -> Result<(), Error> {
++                m.grow(&mut terms, 1)?;
++                terms.push((x, k));
++                Ok(())
++            };
++            match self.kind(t) {
++                Some(InstKind::Cast {
++                    op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
++                    v: x,
++                }) => {
++                    push(*x, k)?;
+                     continue;
+                 }
+-                if let Some(InstKind::BinOp {
++                Some(InstKind::BinOp {
+                     op, flags, a, b, ..
+-                }) = self.kind(t)
+-                {
+-                    if *op == BinOp::Add
+-                        || (*op == BinOp::Or && flags.contains(IntFlags::DISJOINT))
+-                    {
+-                        terms.extend([*a, *b]);
++                }) => match (op, konst(*b)) {
++                    (BinOp::Add, _) => {
++                        push(*a, k)?;
++                        push(*b, k)?;
+                         continue;
+                     }
+-                }
+-                if let Some(found) = self.turn_counter(t, m)? {
+-                    if counter.replace(found).is_some() {
+-                        return Ok(None);
++                    (BinOp::Or, _) if flags.contains(IntFlags::DISJOINT) => {
++                        push(*a, k)?;
++                        push(*b, k)?;
++                        continue;
++                    }
++                    (BinOp::Mul, Some(c)) => {
++                        push(*a, k.wrapping_mul(c as u64))?;
++                        continue;
++                    }
++                    (BinOp::Shl, Some(c)) if (0..i128::from(w)).contains(&i128::from(c)) => {
++                        push(*a, k.wrapping_shl(c as u32))?;
++                        continue;
++                    }
++                    _ => {}
++                },
++                Some(InstKind::Phi { incoming, .. }) => {
++                    if let Some((header, top)) = self.turn_counter(t, incoming, w, m)? {
++                        if counter.replace((header, k, top)).is_some() {
++                            return Ok(None);
++                        }
++                        continue;
+                     }
+-                } else if self.uniform(t) {
+-                    fixed.push(t);
+-                } else {
+-                    zeros = zeros.min(self.low_zeros(t, 0, m)?);
+                 }
++                _ => {}
+             }
+-            let Some((header, top)) = counter else {
+-                return Ok(None);
+-            };
+-            // Every value of the counter's term lies below the power of two, inside the width.
+-            let p = 64 - top.leading_zeros();
+-            if p > zeros || p >= w {
++            if self.uniform(t) {
++                m.grow(&mut shared, 1)?;
++                shared.push((t, k));
++            } else {
++                let zeros = self.low_zeros(t, 0, m)?;
++                keep(&mut modulus, k, zeros);
++            }
++        }
++        let Some((header, step, top)) = counter else {
++            return Ok(None);
++        };
++        // The shared values are computed before the loop is entered; one that is not may differ
++        // between turns, and counts by its low bits as a thread's does.
++        let mut kept: Vec<(Value, u64)> = Vec::new();
++        m.reserve(&mut kept, shared.len())?;
++        for (x, k) in shared {
++            let before = self
++                .home_of(x)
++                .is_none_or(|h| self.e.dom.strictly_dominates(h, header));
++            if before && self.uniform(x) {
++                kept.push((x, k));
++            } else if self.width(x).is_some() {
++                let zeros = self.low_zeros(x, 0, m)?;
++                keep(&mut modulus, k, zeros);
++            } else {
+                 return Ok(None);
+             }
+-            // The shared values are computed before the loop is entered.
+-            let shared = fixed.iter().all(|&x| {
+-                self.uniform(x)
+-                    && self
+-                        .home_of(x)
+-                        .is_none_or(|h| self.e.dom.strictly_dominates(h, header))
+-            });
+-            return Ok(shared.then_some(Turn { header, stride }));
+         }
+-        Ok(None)
++        kept.sort_unstable();
++        Ok((top < MAX_TURNS && modulus > 1).then_some(Turn {
++            header,
++            modulus,
++            step,
++            top,
++            off,
++            shared: kept,
++        }))
+     }
+ 
+-    /// `t` as a loop counter ([`AddrFacts::counter`]), extended without its sign or scaled by a
+-    /// power of two: its loop's header and the largest value of `t`. The counter starts from a
+-    /// constant, steps without wrapping, and `t` does not wrap either.
+-    fn turn_counter(&self, t: Value, m: &mut Meter) -> Result<Option<(BlockId, u64)>, Error> {
+-        let mut v = t;
+-        let mut shift = 0u32;
+-        for _ in 0..MAX_CHAIN {
+-            m.tick(1)?;
+-            let Some(w) = self.width(v).filter(|w| (2..=64).contains(w)) else {
+-                return Ok(None);
+-            };
+-            match self.kind(v) {
+-                Some(InstKind::Cast {
+-                    op: CastOp::ZExt,
+-                    v: x,
+-                }) => v = *x,
+-                Some(InstKind::BinOp {
+-                    op: op @ (BinOp::Shl | BinOp::Mul),
+-                    a,
+-                    b: Value::Const(c),
+-                    ..
+-                }) => {
+-                    let Some(k) = const_int(self.e, *c).and_then(|k| u64::try_from(k).ok()) else {
+-                        return Ok(None);
+-                    };
+-                    let by = match op {
+-                        BinOp::Shl => u32::try_from(k).ok(),
+-                        _ => k.is_power_of_two().then(|| k.trailing_zeros()),
+-                    };
+-                    let Some(by) = by.filter(|&by| by < 32 && shift + by < 32) else {
+-                        return Ok(None);
+-                    };
+-                    // The scaled value stays in this width.
+-                    let Some((_, hi)) = self.range(*a, 0, m)? else {
+-                        return Ok(None);
+-                    };
+-                    if hi >= 1u64 << (w - 1).saturating_sub(by).min(62) {
+-                        return Ok(None);
+-                    }
+-                    shift += by;
+-                    v = *a;
+-                }
+-                Some(InstKind::Phi { incoming, .. }) => {
+-                    let Some(k) = self.counter(v, incoming, w, 0, m)? else {
+-                        return Ok(None);
+-                    };
+-                    let steps_up = k
+-                        .hi
+-                        .checked_add(k.step)
+-                        .is_some_and(|x| x <= u64::MAX >> (64 - w));
+-                    if k.once || !steps_up || !matches!(k.start, Value::Const(_)) {
+-                        return Ok(None);
+-                    }
+-                    return Ok(self
+-                        .home_of(v)
+-                        .zip(k.hi.checked_mul(1 << shift).filter(|&hi| hi < 1 << 62)));
+-                }
+-                _ => return Ok(None),
+-            }
++    /// Phi `v` of `w` bits as a loop counter ([`AddrFacts::counter`]) that starts from a constant
++    /// and steps without wrapping: its loop's header and its largest value.
++    fn turn_counter(
++        &self,
++        v: Value,
++        incoming: &[(Value, BlockId)],
++        w: u32,
++        m: &mut Meter,
++    ) -> Result<Option<(BlockId, u64)>, Error> {
++        if !(2..=64).contains(&w) {
++            return Ok(None);
+         }
+-        Ok(None)
++        let Some(k) = self.counter(v, incoming, w, 0, m)? else {
++            return Ok(None);
++        };
++        let steps_up = k
++            .hi
++            .checked_add(k.step)
++            .is_some_and(|x| x <= u64::MAX >> (64 - w));
++        if k.once || !steps_up || !matches!(k.start, Value::Const(_)) {
++            return Ok(None);
++        }
++        Ok(self.home_of(v).map(|h| (h, k.hi)))
+     }
+ 
+     /// How many of the low bits of `v` are zero in every thread (64 for zero).
+@@ -1452,7 +1487,8 @@ impl<'a> AddrFacts<'a> {
+                 BinOp::And => self
+                     .low_zeros(*a, depth + 1, m)?
+                     .max(self.low_zeros(*b, depth + 1, m)?),
+-                BinOp::Add | BinOp::Sub | BinOp::Or => self
++                // A remainder is `a` less a multiple of `b`.
++                BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::SRem | BinOp::URem => self
+                     .low_zeros(*a, depth + 1, m)?
+                     .min(self.low_zeros(*b, depth + 1, m)?),
+                 _ => 0,
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs b/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
+--- a/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
+@@ -156,7 +156,7 @@ done:
+ }
+ "#;
+ 
+-/// `rotate` with the program's simdgroup barrier of flags `{flags}` between the read and the write.
++/// `rotate` with the program's simdgroup barrier of flags `flags` between the read and the write.
+ fn rotate_barrier(name: &str, flags: u32) -> String {
+     let store = "  store i32 %11, ptr addrspace(3) %4, align 4\n";
+     let barrier = format!("  tail call void @air.simdgroup.barrier(i32 {flags}, i32 4)\n{store}");
+@@ -1056,6 +1056,38 @@ done:
+ }
+ "#;
+ 
++/// Two stores a turn, `out[t * 8 + 2 i]` and `second` words on, for `i < 3` and `t` the thread's index
++/// modulo 4 (so eight threads share each word).
++fn device_turn_pair(name: &str, second: u32) -> String {
++    format!(
++        r#"
++define void @{name}(ptr addrspace(1) %0, i32 %1, i32 %sg) #0 {{
++  %q = and i32 %1, 3
++  %b = shl i32 %q, 3
++  %w = zext i32 %b to i64
++  %row = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %w
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %2 ], [ %n, %loop ]
++  %x = shl nuw nsw i32 %i, 1
++  %z = zext i32 %x to i64
++  %p = getelementptr inbounds i32, ptr addrspace(1) %row, i64 %z
++  store i32 %i, ptr addrspace(1) %p, align 4
++  %s = getelementptr inbounds i32, ptr addrspace(1) %p, i64 {second}
++  %v = add i32 %i, 100
++  store i32 %v, ptr addrspace(1) %s, align 4
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 3
++  br i1 %c, label %done, label %loop
++
++done:
++  ret void
++}}
++"#
++    )
++}
++
+ /// `arms` through device memory, the shape Apple's front end gives the M3 probe's `arm` kernel: the
+ /// odd lanes store to their own word of `out` in one arm of a branch, and the even lanes read their
+ /// odd neighbour's word in the other and keep it in another object (the probe's second buffer; here
+@@ -1902,6 +1934,31 @@ fn a_store_whose_address_tells_the_turn_takes_no_barrier() {
+             let n = barriers(name, body, expect).expect("assembled");
+             assert!(n >= 1, "{name} on {profile_name}: no lockstep barrier");
+         }
++        // A barrier each time round the outer loop: only the inner loop's turns are left to tell.
++        let nest = DEVICE_TURN_NEST.replace("@device_turn_nest", "@device_turn_step").replace(
++            "[ %m, %next ]\n",
++            "[ %m, %next ]\n  tail call void @air.wg.barrier(i32 1, i32 1)\n",
++        );
++        // The odd words are the turn's second store's; two words on, the next turn's first store
++        // follows it.
++        let apart = |w: u32| match w % 8 {
++            0 | 2 | 4 => w % 8 / 2,
++            1 | 3 | 5 => 100 + w % 8 / 2,
++            _ => 0,
++        };
++        let meet = |w: u32| match w % 8 {
++            0 | 2 | 4 => w % 8 / 2,
++            6 => 102,
++            _ => 0,
++        };
++        for (name, body, expect, needs) in [
++            ("device_turn_step", nest, &(|_| 2u32) as &dyn Fn(u32) -> u32, false),
++            ("device_turn_apart", device_turn_pair("device_turn_apart", 1), &apart, false),
++            ("device_turn_meet", device_turn_pair("device_turn_meet", 2), &meet, true),
++        ] {
++            let n = barriers(name, &body, expect).expect("assembled");
++            assert_eq!(n > 0, needs, "{name} on {profile_name}: {n} lockstep barriers");
++        }
+     }
+ }
+ 
