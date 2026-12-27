@@ -28,6 +28,24 @@ static int piano_spmi_read(int id, uint8_t reg, uint8_t *out, unsigned n)
 }
 #include "poll.inc"
 
+// Sweep a phase relative to the last completed observation. Only the
+// sampling times are synthetic. Use the actual level and arm/check logic.
+static unsigned caught(uint32_t mask, unsigned step, unsigned width)
+{
+    unsigned detected = 0;
+    for (unsigned delay = 1; delay <= step; ++delay) {
+        struct piano_pm_wake b;
+        piano_sleep_wake = mask;
+        cc = rp = plug = 0;
+        piano_wake_baseline(&b);
+        cc = 1;
+        rp = 4;
+        plug = delay + width > step ? 0x10 : 0;
+        detected += observe(&b, step) == PIANO_PM_WAKE_USB;
+    }
+    return detected;
+}
+
 int main(void)
 {
     struct piano_pm_wake b;
@@ -64,7 +82,7 @@ int main(void)
     assert(!observe(&b, 1000));
     assert(piano_sched_woke(&schedule, true, true, PIANO_SCHED_MAINTENANCE) == PIANO_SCHED_MAINTENANCE);
     assert(schedule.fired[PIANO_SCHED_MAINTENANCE] == 1);
-#ifdef PIANO_COVER_OPEN_READS
+
     hall[1] = 0;
     assert(!observe(&b, 1100) && !observe(&b, 2099));
     hall[1] = 1;
@@ -74,6 +92,26 @@ int main(void)
     hall[1] = 1;
     assert(!observe(&b, 3400) && observe(&b, 3500) == PIANO_PM_WAKE_LID);
     puts("elapsed cover 0186 OK");
-#endif
+    piano_sleep_wake = 23;
+    piano_wake_baseline(&b);
+    hall[1] = 0;
+    keyboard[3] = 1;
+    for (unsigned i = 0; i < 4096; ++i)
+        assert(!observe(&b, 4000 + i / 8)); // repeated IRQs in the same timer tick
+    assert(!b.cover_closed && !(b.src & PIANO_SRC_KEYBOARD));
+    hall[1] = UINT32_MAX;
+    assert(!observe(&b, 4999));
+    hall[1] = 0;
+    assert(!observe(&b, 5000) && !observe(&b, 5999) && !b.cover_closed);
+    assert(!observe(&b, 6000) && b.cover_closed);
+    hall[1] = 1;
+    assert(!observe(&b, 6001) && observe(&b, 6002) == PIANO_PM_WAKE_LID);
+    keyboard[3] = 0;
+    puts("4096 cover IRQ polls, unreadable sample, closed key and reopen OK");
+    assert(caught(19, 100, 100) == 0);
+    assert(caught(23, 100, 100) == 100);
+    assert(caught(23, 100, 30) == 30);
+    assert(caught(23, 5000, 100) == 100);
+    puts("100 ms pulse: A 0/100, B 100/100, watchdog only 100/5000. 30 ms pulse: B 30/100");
     puts("supply gain/loss, role, unstable, read failures, key, RTC, mask OK");
 }

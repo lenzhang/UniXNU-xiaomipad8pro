@@ -29,11 +29,26 @@ def run(source, includes):
 
 
 if "idle" in sys.argv[2:]:
-    run("idle_gate_host.c", {"tick.inc": function("piano_idle_gate_tick")})
-    assert "piano_idle_launchd();" in (tree / "osfmk/vm/vm_resident.c").read_text()
-    assert "thread_call_enter_delayed" in function("piano_idle_launchd")
-    assert "thread_call_enter_delayed(piano_idle_gate_call" not in function("piano_cpuidle_init")
-    assert "piano_pm_call(PSCI_SET_SUSPEND_MODE" not in function("piano_pm_domains_setup")
+    names = ("piano_idle_gate_every_cpu_up", "piano_idle_live_level", "piano_cpuidle_level",
+             "piano_cpuidle_set_level", "piano_pm_domains_setup", "piano_idle_start_mode",
+             "piano_idle_gate_tick", "piano_idle_launchd", "piano_idle_primes", "piano_cpuidle_init",
+             "piano_idle_cpu_setup", "piano_domain_until", "piano_idle_pick", "piano_cpuidle_enter")
+    vm = (tree / "osfmk/vm/vm_resident.c").read_text()
+    assert vm.count("piano_idle_launchd();") == 1
+    assert vm.rindex("vm_page_unlock_queues();", 0, vm.index("piano_idle_launchd();")) < vm.index(
+        "piano_idle_launchd();") < vm.index('"piano-mem-row"')
+    assert pm.count("piano_pm_call(PSCI_SET_SUSPEND_MODE,") == 1
+    assert "piano_pm_call(PSCI_SET_SUSPEND_MODE," in function("piano_idle_start_mode")
+    assert pm.count("piano_idle_gate_arm(") == 1 and "piano_idle_gate_arm(" in function("piano_idle_launchd")
+    assert "piano_pm_domains_setup(" in function("piano_sleep_init")
+    assert "piano_idle_osi_wanted(" in function("piano_pm_domains_setup")
+    assert "piano_idle_live_level(max)" in function("piano_cpuidle_enter")
+    assert "piano_park_level" in function("piano_park_here")
+    run("idle_gate_host.c", {
+        "piano_prime_idle.h": (tree / "osfmk/kern/piano_prime_idle.h").read_text(),
+        "structures.inc": pm[pm.index("struct piano_idle_cpu {"):pm.index("\nbool piano_cpuidle_on;")],
+        "gate.inc": "\n".join(map(function, names)),
+    })
 
 if "supply" in sys.argv[2:]:
     clocked = "uint64_t frq" in function("piano_wake_poll")
