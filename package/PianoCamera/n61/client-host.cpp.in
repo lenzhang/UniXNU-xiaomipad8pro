@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Stand-ins end at XNU's object, allocation and scheduling boundaries.
+#include "CameraLiveArbiter.h"
+#include "CameraAntiBanding.h"
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <vector>
+
+using namespace pianocamera;
+using UInt32 = unsigned;
+using IOOptionBits = unsigned;
+using IOReturn = int;
+using task_t = const char *;
+enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnBadArgument, kIOReturnNotReady, kIOReturnNotPrivileged,
+       kIOReturnNotOpen, kIOReturnAborted, kIOReturnNoMemory, kIOReturnTimeout, kIOReturnUnsupported,
+       kIOClientPrivilegeAdministrator, kIODirectionInOut, kIOMemoryKernelUserShared, kIOMemoryMapperNone,
+       kMillisecondScale, THREAD_AWAKENED, THREAD_UNINT, THREAD_ABORTSAFE, THREAD_TIMED_OUT };
+struct OSObject { virtual ~OSObject() = default; void release() {} };
+OSObject entitled, *kOSBooleanTrue = &entitled;
+struct OSNumber : OSObject {
+  uint64_t raw;
+  uint64_t unsigned64BitValue() { return raw; }
+};
+struct OSDictionary : OSObject {
+  OSObject *value = nullptr;
+  OSObject *getObject(const char *key) { assert(!strcmp(key, "AntiBandingHz")); return value; }
+  unsigned getCount() { return 2; } // one unrelated optional key
+};
+#define OSDynamicCast(type, obj) dynamic_cast<type *>(obj)
+struct IOExternalMethodArguments {
+  const void *structureInput = nullptr;
+  size_t structureInputSize = 0;
+  void *structureOutput = nullptr;
+  size_t structureOutputSize = 0;
+};
+struct IOUserClient {
+  virtual ~IOUserClient() = default;
+  virtual bool initWithTask(task_t, void *, UInt32, OSDictionary *) { return true; }
+  virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
+  virtual IOReturn clientClose() = 0;
+  virtual void free() {}
+  static OSObject *copyClientEntitlement(task_t, const char *) { return kOSBooleanTrue; }
+  bool isInactive() { return false; }
+  void terminate() {}
+};
+int clientHasPrivilege(void *, int) { return kIOReturnNotPrivileged; }
+struct IOService {};
+struct PianoCamera { IOReturn setPowerState(unsigned long, IOService *); } camera;
+namespace pianopower { enum { kOff, kAckNow }; }
+const char a[] = "a", b[] = "b";
+task_t caller = a, kernel_task = nullptr;
+task_t current_task() { return caller; }
+void note(const char *, ...) {}
+uint64_t mach_absolute_time() { return 1; }
+void clock_interval_to_deadline(unsigned, unsigned, uint64_t *p) { *p = 2; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *p) { *p = t; }
+std::function<void()> onSleep, onAllocate;
+unsigned allocations;
+struct IOBufferMemoryDescriptor {
+  std::vector<uint8_t> bytes;
+  unsigned refs = 1;
+  static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, uint64_t n, unsigned)
+  {
+    if (onAllocate) onAllocate();
+    ++allocations;
+    return new IOBufferMemoryDescriptor{std::vector<uint8_t>(n)};
+  }
+  void *getBytesNoCopy() { return bytes.data(); }
+  void retain() { ++refs; }
+  void release() { if (!--refs) { --allocations; delete this; } }
+};
+struct { bool directRing, rearFocus, af, pix; } gArgs{};
+struct { void unmapped(uint64_t) {} } gRawLease;
+struct { unsigned frames; } gLiveClock;
+LiveRing gLiveRing{};
+PianoCameraLiveStatus gLiveStatus{};
+PianoCameraFocusStatus gFocusStatus{};
+IOBufferMemoryDescriptor *gLiveMemory;
+bool gLiveStop, gSuspended, gRequestPending, gServing = true, gHardwareUnsafe;
+uint32_t gLiveSensor, gLiveAntiBandingHz;
+uint64_t gLiveToken, gSleepToken;
+bool held, *gServeLock = &held, *gSequenceLock = nullptr;
+unsigned wakes, sleeps;
+void IOLockLock(bool *p) { assert(!*p); *p = true; }
+void IOLockUnlock(bool *p) { assert(*p); *p = false; }
+void IOLockWakeup(bool *p, void *key, bool) { assert(*p); if (key == &gSuspended) ++wakes; }
+void cancelLiveLocked() { assert(held); gLiveStop = true; }
+int IOLockSleep(bool *p, void *key, int mode)
+{
+  assert(key == &gSuspended && mode == THREAD_ABORTSAFE);
+  IOLockUnlock(p);
+  ++sleeps;
+  onSleep();
+  IOLockLock(p);
+  return THREAD_AWAKENED;
+}
+void done()
+{
+  if (gLiveMemory) gLiveMemory->release();
+  gLiveMemory = nullptr;
+  gLiveRing.active = false;
+}
+int IOLockSleepDeadline(bool *p, void *key, uint64_t, int)
+{
+  assert(*p && key == &gLiveStatus && gLiveStop);
+  done();
+  return THREAD_AWAKENED;
+}
+#define OSDeclareDefaultStructors(name) friend int main();
+// CLIENT METHODS
+
+int main()
+{
+  unsigned checks = 0, failed = 0;
+#define CHECK(x) do { ++checks; if (!(x)) { ++failed; printf("FAIL %s\n", #x); } } while (0)
+  PianoCameraUserClient first, second, closed, wake, late;
+  for (auto *client : {&first, &second, &closed, &wake, &late})
+    assert(client->initWithTask(client == &second ? b : a, nullptr, 0, nullptr));
+  OSDictionary props;
+  OSNumber hz;
+  CHECK(first.setProperties(&props) == kIOReturnBadArgument);
+  props.value = &hz;
+  for (uint64_t bad : {1ull, 55ull, (1ull << 32) + 60}) {
+    hz.raw = bad;
+    CHECK(first.setProperties(&props) == kIOReturnBadArgument);
+  }
+  hz.raw = 60;
+  CHECK(second.setProperties(&props) == kIOReturnNotPrivileged);
+  CHECK(first.setProperties(&props) == kIOReturnSuccess);
+  caller = b;
+  hz.raw = 0;
+  CHECK(second.setProperties(&props) == kIOReturnSuccess);
+  caller = a;
+  PianoCameraLiveStartArgs start{kPianoCameraLiveVersion, kPianoCameraFront};
+  IOExternalMethodArguments request{&start, sizeof start};
+  CHECK(first.liveMethod(kPianoCameraLiveStart, &request) == kIOReturnSuccess && gLiveAntiBandingHz == 60);
+  CHECK(first.setProperties(&props) == kIOReturnBusy && gLiveAntiBandingHz == 60);
+  caller = b;
+  start.sensor = kPianoCameraRear;
+  CHECK(second.liveMethod(kPianoCameraLiveStart, &request) == kIOReturnSuccess && gLiveAntiBandingHz == 0);
+  PianoCameraLiveFrame frame{};
+  IOExternalMethodArguments wait{nullptr, 0, &frame, sizeof frame};
+  CHECK(first.liveMethod(kPianoCameraLiveWait, &wait) == kIOReturnNotOpen);
+  camera.setPowerState(0, nullptr);
+  CHECK(gLiveStop && second.liveMethod(kPianoCameraLiveWait, &wait) == kIOReturnAborted);
+  done();
+  caller = a;
+  onSleep = [&] { closed.clientClose(); };
+  CHECK(closed.startLive(start) == kIOReturnAborted && allocations == 2);
+  CHECK(closed.setProperties(&props) == kIOReturnNotOpen && wakes == 1);
+  onSleep = [] { camera.setPowerState(1, nullptr); };
+  CHECK(wake.startLive(start) == kIOReturnSuccess && gLiveAntiBandingHz == 50 && wakes == 2 && sleeps == 2);
+  done();
+  camera.setPowerState(1, nullptr);
+  onAllocate = [] { camera.setPowerState(0, nullptr); };
+  onSleep = [&] { late.clientClose(); };
+  const unsigned before = allocations;
+  CHECK(late.startLive(start) == kIOReturnAborted && allocations == before && sleeps == 3);
+  for (auto *client : {&first, &second, &closed, &wake, &late}) client->free();
+  CHECK(!held && !allocations);
+  printf("camera client %u checks, %u failed\n", checks, failed);
+  return failed ? 1 : 0;
+}
