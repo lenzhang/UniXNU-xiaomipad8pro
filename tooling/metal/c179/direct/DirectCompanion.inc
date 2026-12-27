@@ -452,6 +452,20 @@ static void directFinishConversions(NAMDirectEncoder* encoder)
     }
 }
 
+// Loading a colour is not a write. In particular a matrix-less texture reads (Y, Cb, Cr) but stores
+// (G, B, R). Even an otherwise exact round trip would rotate the channels. Leave the raw bytes alone
+// when no draw was recorded. A clear or resolve still produces a result without a draw.
+static void directFinishRenderConversions(NAMDirectEncoder* encoder, NSUInteger draws, const piano_render_pass_desc* deferred)
+{
+    for (auto& item : encoder->_conversions) {
+        if (item.color < 0)
+            continue;
+        if ((item.loaded && !draws) || (deferred && !(deferred->colors[item.color].store & item.action)))
+            item.write = false;
+    }
+    directFinishConversions(encoder);
+}
+
 // The storage of an attachment that has no memory to encode into.
 static std::optional<tex::Format> directAttachmentStorage(MTLTextureDescriptor* desc, tex::Format format)
 {
@@ -599,7 +613,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
 {
     MTLRenderPassDescriptor* pass = nil;
     directReplacedDepth(commands, pass, descriptor, after);
-    const auto replace = [&](NAMDirectTexture* texture, NSUInteger level, NSUInteger slice, bool load, bool store) -> NAMDirectTexture* {
+    const auto replace = [&](NAMDirectTexture* texture, NSUInteger level, NSUInteger slice, NSUInteger color,
+                             bool load, bool store, MTLStoreAction action) -> NAMDirectTexture* {
         if (directStoresCompanion(texture)) {
             const auto format = MTLPixelFormat(tex::format_info(texture->layout->spec().format).metal);
             return (NAMDirectTexture*)[texture newTextureViewWithPixelFormat:format];
@@ -615,8 +630,12 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
                              (descriptor.renderTargetHeight && descriptor.renderTargetHeight < height);
         for (NSUInteger i = 0; (load || partial) && i < layers; ++i)
             directDecode(commands, texture, *codec, level, slice + i, true);
-        if (store)
-            after.push_back({texture, level, 1, slice, layers, true});
+        if (store) {
+            auto& item = after.emplace_back(DirectConversion{texture, level, 1, slice, layers, true});
+            item.color = int8_t(color);
+            item.loaded = load;
+            item.action = action;
+        }
         return directCompanion(texture, *codec)->image;
     };
     for (NSUInteger i = 0; i < 8; ++i) {
@@ -631,8 +650,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
             auto* texture = (NAMDirectTexture*)input.texture;
             const auto codec = tex::video_codec(directFormat(texture.pixelFormat)->texture);
             output.texture = replace(texture, input.level, texture.textureType == MTLTextureType3D ? input.depthPlane : input.slice,
-                input.loadAction == MTLLoadActionLoad,
-                action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve);
+                i, input.loadAction == MTLLoadActionLoad,
+                action != MTLStoreActionDontCare && action != MTLStoreActionMultisampleResolve, MTLStoreActionStore);
             auto clear = input.clearColor;
             if (codec->extended()) {
                 const auto range = directExtendedRange(*codec);
@@ -647,8 +666,8 @@ static MTLRenderPassDescriptor* directConvertedPass(NAMDirectCommandBuffer* comm
         }
         if (directConvertedAttachment(input.resolveTexture))
             output.resolveTexture = replace((NAMDirectTexture*)input.resolveTexture, input.resolveLevel,
-                input.resolveTexture.textureType == MTLTextureType3D ? input.resolveDepthPlane : input.resolveSlice, false,
-                action != MTLStoreActionDontCare && action != MTLStoreActionStore);
+                input.resolveTexture.textureType == MTLTextureType3D ? input.resolveDepthPlane : input.resolveSlice, i, false,
+                action != MTLStoreActionDontCare && action != MTLStoreActionStore, MTLStoreActionMultisampleResolve);
     }
     return pass ?: descriptor;
 }
