@@ -22,7 +22,7 @@ ends() {
   src ps /bin/ps -axww -o pid=,ppid=,time=,rss=,comm=
   value machdep.piano_cpufreq_state
 }
-sample() {
+each_second() {
   value machdep.piano_gpu_state
   value machdep.piano_gpu_busy
   value machdep.piano_gpu_frames
@@ -37,7 +37,7 @@ integer i left
 for (( i = 0; i <= $3; ++i )); do
   left=$(( 100 * (begin + i - EPOCHREALTIME) ))
   (( left > 0 )) && zselect -t $left
-  sample
+  each_second
   (( i % 30 == 29 )) && src ring flips
 done
 ends

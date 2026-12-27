@@ -1,0 +1,26 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "direct-perf-page-1: what page/scenes.html saves",
+ "type": "object",
+ "required": ["format", "run", "scene", "seconds", "viewport", "pixel_ratio", "wall_start_ms", "wall_end_ms", "hidden", "changed", "intervals_ms"],
+ "additionalProperties": false,
+ "properties": {
+  "format": {"const": "direct-perf-page-1"},
+  "run": {"type": "string", "minLength": 1},
+  "scene": {"enum": ["idle", "scroll", "content", "drag", "video"]},
+  "seconds": {"type": "number", "minimum": 1},
+  "viewport": {"type": "array", "minItems": 2, "maxItems": 2, "items": {"type": "integer", "minimum": 1}},
+  "pixel_ratio": {"type": "number", "minimum": 0.5},
+  "browser": {"type": "string"},
+  "wall_start_ms": {"type": "number", "minimum": 1},
+  "wall_end_ms": {"type": "number", "minimum": 1},
+  "hidden": {"type": "integer", "minimum": 0},
+  "changed": {"type": "integer", "minimum": 0},
+  "intervals_ms": {"type": "array", "minItems": 1, "items": {"type": "number"}},
+  "video": {
+   "type": "object",
+   "required": ["width", "height", "media_seconds", "total", "dropped", "presented"],
+   "properties": {"width": {"type": "integer"}, "height": {"type": "integer"}, "media_seconds": {"type": "number", "minimum": 0.001}, "total": {"type": "integer", "minimum": 1}, "dropped": {"type": "integer", "minimum": 0}, "presented": {"type": "integer", "minimum": 0}}
+  }
+ }
+}

@@ -13,7 +13,9 @@ from itertools import count
 from pathlib import Path
 
 import join
+import pair
 import replay
+import results
 from sources import Bad, clip_offset, load, merge_rings, parse_jobs, parse_ps, parse_ring
 
 HERE = Path(__file__).resolve().parent
@@ -268,6 +270,41 @@ class Rows(unittest.TestCase):
         r = self.edited('machdep.piano_gpu_state', lambda b: b.replace('mhz=1100', 'mhz=500', 1), [4])['gpu']['clock']
         self.no_number(r['cycles'], 'the GPU clock moved')
         self.assertLess(r['cycles']['range']['low'], 5.72)
+
+
+class IntoTheTable(unittest.TestCase):
+    """A capture and the page's file of the same seconds, through a run's metadata, into named metrics."""
+    def run_of(self, **page):
+        folder = Path(tmp.name) / 'table'
+        folder.mkdir(exist_ok=True)
+        (folder / 'c.txt').write_text(TEXT.replace('scene=weather', 'scene=scroll', 1))
+        start = (WALL + START) / 1000 + 500
+        (folder / 'p.json').write_text(json.dumps(dict(dict(
+            format='direct-perf-page-1', run='r', scene='scroll', seconds=2, viewport=[1, 1], pixel_ratio=2, wall_start_ms=start, wall_end_ms=start + 2000,
+            hidden=0, changed=240, intervals_ms=[1000 / 120] * 240), **page)))
+        (folder / 'run.json').write_text(json.dumps(dict(
+            format='direct-perf-run-1', id='r', side='change', started=1_798_000_000, revision=dict(direct='1234567', kernel='1234567'),
+            machine=dict(tablet='a', os_build='b', panel_hz=120, pixels=[1, 1], brightness=1, power='charger', low_power=False),
+            parts=dict(captures=[dict(file='c.txt', page='p.json', app='Weather')]))))
+        return pair.load_run(folder / 'run.json')
+
+    def test_names_and_values(self):
+        _, m, _ = self.run_of()
+        for name, value in (('page scroll, callbacks', 120), ('scroll latches', 60), ('scroll GPU cycles per latch', 5.72), ('scroll Weather GPU per latch', 3.2),
+                            ('scroll WindowServer GPU per latch', 2.0), ('scroll app pictures made', 72), ('scroll app pictures replaced unseen', 12)):
+            self.assertAlmostEqual(m[name]['samples'][0], value, delta=value * .01, msg=name)
+        self.assertEqual(m['scroll pointer-only updates']['samples'], [120])
+
+    def test_page_outside_the_capture(self):
+        start = (WALL + START) / 1000 + 2000
+        _, m, _ = self.run_of(wall_start_ms=start, wall_end_ms=start + 2000)
+        self.assertIn('truncated', m['scroll latches']['withheld'])
+
+    def test_processes_of_one_name(self):
+        point = lambda v: dict(value=v, low=v, high=v)
+        self.assertEqual(results.by_name({'a[1]': point(1), 'a[2]': point(2)})['a']['value'], 3)
+        self.assertEqual(results.by_name({'a[1]': dict(at_least=1), 'a[2]': dict(at_least=2)})['a'], {'at_least': 3})
+        self.assertNotIn('value', results.by_name({'a[1]': point(1), 'a[2]': dict(at_most=2)})['a'])
 
 
 class Published(unittest.TestCase):

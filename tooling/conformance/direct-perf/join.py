@@ -13,7 +13,7 @@ from sources import LEDGER_ROW, Bad, need, parse_busy, parse_cpufreq, parse_ledg
 
 # ANALYSIS-gpu-ms-per-frame-1226, common pass of T1-T4: time may be given to processes only within these.
 CLOSE_MS, CLOSE_SHARE, TIMED, MARKS_US = 0.30, 0.05, 0.99, 50_000
-APPS = {'finder': ('Finder',), 'maps': ('Maps',), 'weather': ('Weather',),
+APPS = {'finder': ('Finder',), 'desktop': ('Finder',), 'maps': ('Maps',), 'weather': ('Weather',),
         'browser': ('Safari', 'com.apple.WebKit.GPU', 'com.apple.WebKit.WebContent')}
 PAGES = ('safari', 'canvas', 'scroll', 'content', 'drag', 'video', 'idle')
 
