@@ -4,6 +4,7 @@
 // Interrupt source 0 of the nub through the sequence Apple's xHCI driver produces: a registration, an unregistration when its event
 // source leaves the work loop, a registration again when it comes back, then the enables; and across two loans, each with a nub
 // of its own.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include nub_interrupt_host.cpp -o /tmp/nub_interrupt_host && /tmp/nub_interrupt_host
 #include "NubInterrupt.h"
 #include <cassert>
 using namespace pianousbhost;

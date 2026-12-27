@@ -3,6 +3,7 @@
 // drivers/soc/usb/host/tests/port_notification.cpp, names changed.
 // PortNotification.h: which messages are the connector's, what every pin assignment gives DisplayPort, and the counters a late pass
 // goes by.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include port_notification_host.cpp -o /tmp/port_notification_host && /tmp/port_notification_host
 #include <array>
 #include <cstdio>
 #include <cstdlib>

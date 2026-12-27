@@ -4,6 +4,7 @@
 // Who has the controller (PortRole.h PortSession): PianoPower's contract commits the UCSI statuses and publishes the observation as its
 // worker does after each pass; the presence word follows it as PianoUsbHost's watch does. A status in flight leaves the session; a
 // detach UCSI confirmed ends it; the next plug enters host mode again. Then every short run of events, against the rules themselves.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../PianoPower -I../../include host_session_host.cpp -o /tmp/host_session_host && /tmp/host_session_host
 #include <cstdio>
 #include <initializer_list>
 #include "ChargeContract.h"

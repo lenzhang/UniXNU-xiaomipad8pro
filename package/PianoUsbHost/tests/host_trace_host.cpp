@@ -2,6 +2,7 @@
 // Origin: https://github.com/yzddmr6/onepluspad-2pro-macos, 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
 // drivers/soc/usb/host/tests/host_trace.cpp: its checks of the steps and of the loan's line; the persistent bytes are not here.
 // HostTrace.h: what a loan leaves for the registry.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include host_trace_host.cpp -o /tmp/host_trace_host && /tmp/host_trace_host
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

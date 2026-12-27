@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // XhciHost.h: the DWC3 role switch there and back and the xHCI's stop, against CoreModel.h.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include xhcihost_host.cpp -o /tmp/xhcihost_host && /tmp/xhcihost_host
 #include "CoreModel.h"
 #include <cstring>
 

@@ -63,6 +63,7 @@ struct Model {
   {
     if (!(usbsts & kUsbStsHalted)) violation("HCRST while running");
     usbcmd = kUsbCmdHcrst;
+    running = false;
     hcrstReads = 2;
     cnrReads = 2;
     usbsts |= kUsbStsCnr;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Eusb2Repeater.h: the forced clock and the board's host tuning go on for a session and come back as found, over a bus that fails.
+//   c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoDwc3 -I../../include repeater_host.cpp -o /tmp/repeater_host && /tmp/repeater_host
 #undef NDEBUG
 #include <algorithm>
 #include <array>

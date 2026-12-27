@@ -41,6 +41,7 @@
 #include "UsbDomain.h"
 #include "UsbHandoff.h"           // PianoDwc3's side of the hand-off
 #include "XhciHost.h"
+#include <Mmio.h>
 #include <PianoPowerContract.h>
 #include <PianoUsbcContract.h>   // PianoPower's connector status
 #include <PianoUsbcPort.h>
@@ -90,16 +91,6 @@ uint64_t nowMs()
   absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
   return ns / 1000000;
 }
-
-// Explicit ldr/str (a store's value always in a register, never the zero register: Qualcomm's trapped MMIO).
-inline uint32_t rd32(uintptr_t a)
-{
-  uint32_t v;
-  __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
-  return v;
-}
-inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]" ::"r"(v), "r"(a) : "memory"); }
-inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
 // ------------------------------------------------------------------------------------------------ MMIO pages, mapped on demand
 struct Page {
@@ -165,10 +156,7 @@ void unmapRegion(Region &r)
 uintptr_t windowBase(Window w) { return w == Window::core ? gCore.va : w == Window::cnfg ? gCnfg.va : gObsv.va; }
 uint32_t ioRd(void *, Window w, uint32_t offset) { return rd32(windowBase(w) + offset); }
 // The observer channel's command word: the read request itself (SpmiObserver.h). No PMIC register is written.
-void ioWr(void *, Window w, uint32_t offset, uint32_t value)
-{
-  __asm__ volatile("str %w0, [%1]" ::"r"(value), "r"(windowBase(w) + offset) : "memory");
-}
+void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w) + offset, value); }
 void ioDelay(void *, unsigned us) { IODelay(us); }
 const pianopower::Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
