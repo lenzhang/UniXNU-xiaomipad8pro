@@ -132,8 +132,8 @@ static void once(const char *root)
     create(program);
     int directory = open(root, O_RDONLY | O_DIRECTORY);
     assert(directory >= 0);
-    // Waits for the file "pass"; ends with status 3, which is an end too.
-    const char *const argv[] = {"/bin/sh", "-c", ": > \"$0\"; while [ ! -e \"$1\" ]; do sleep 0.02; done; exit 3", started, pass, NULL};
+    // Wait for the file "pass" and succeed. startup4 also checks nonzero exit and retry.
+    const char *const argv[] = {"/bin/sh", "-c", ": > \"$0\"; while [ ! -e \"$1\" ]; do sleep 0.02; done; exit 0", started, pass, NULL};
     const struct Task task = {.label = "once", .argv = argv, .flags = AT_LOAD | ONLY_ONCE, .payload = program};
     struct Child child;
 

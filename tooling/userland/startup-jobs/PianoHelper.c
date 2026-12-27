@@ -43,7 +43,7 @@ struct Task {
     const char *label;
     const char *const *argv;
     unsigned flags;
-    unsigned throttle;    // seconds between two starts, 0 = 10
+    unsigned throttle;    // seconds between two starts, 0 = adaptive
     unsigned stop;        // seconds from SIGTERM to SIGKILL, 0 = 15
     const char *path;
     const char *payload;
@@ -56,6 +56,7 @@ struct Task {
 struct Child {
     pid_t pid;
     uint64_t eligible;
+    uint64_t delay;
     uint64_t kill_at;     // SIGTERM was sent: SIGKILL is due then (0 = not stopping)
     bool pending;
     bool queued;
@@ -106,20 +107,6 @@ static bool legacy_owns(const struct Task *task)
 static uint64_t next_start(const struct Child *child)
 {
     return !child->pid && (child->pending || child->queued) ? child->eligible : UINT64_MAX;
-}
-
-static void started(const struct Task *task, struct Child *child, uint64_t now)
-{
-    child->pending = false;
-    child->eligible = now + (task->throttle ? task->throttle : 10) * NS;
-}
-
-static void finished(const struct Task *task, struct Child *child, bool failed)
-{
-    child->pid = 0;
-    child->kill_at = 0;
-    if ((task->flags & ALWAYS) || ((task->flags & ON_FAILURE) && failed))
-        child->pending = true;
 }
 
 static uint64_t uptime(void)
@@ -256,6 +243,8 @@ static int path_event(int queue, const struct Task *task, struct Child *child, s
     return 0;
 }
 
+#include "PianoSupport.c"
+
 static void read_disabled(bool disabled[COUNT(tasks)])
 {
     FILE *file = fopen(PREFERENCES, "r");
@@ -290,13 +279,11 @@ static int read_migrated(enum Scope scope, uid_t uid, bool disabled[COUNT(tasks)
     char *line = NULL;
     size_t capacity = 0;
     while (getline(&line, &capacity, file) >= 0) {
-        char *cursor = line;
-        const char *entry_domain = strsep(&cursor, " ");
-        const char *label = strsep(&cursor, " ");
-        const char *state = strsep(&cursor, " \t\r\n");
-        if (!label || !state || strcmp(entry_domain, domain) ||
-            (strcmp(state, "disabled") && strcmp(state, "default-off") &&
-             strcmp(state, "pending") && strcmp(state, "unregistered")))
+        char *cursor;
+        const char *entry_domain = strtok_r(line, " \t", &cursor);
+        const char *label = strtok_r(NULL, " \t", &cursor);
+        const char *state = strtok_r(NULL, " \t\r\n", &cursor);
+        if (!label || !state || strcmp(entry_domain, domain) || !migrated_opt_out(state))
             continue;
         for (size_t i = 0; i < COUNT(tasks); i++) {
             if (!strcmp(label, tasks[i].label))
@@ -398,7 +385,7 @@ static void reap(int directory, const char *session, const struct Task *task, st
     task_log(task, failed && !stopping ? LOG_WARNING : LOG_INFO,
              WIFEXITED(status) ? "exited" : "terminated by signal",
              WIFEXITED(status) ? WEXITSTATUS(status) : WTERMSIG(status));
-    if (run_once(task) && WIFEXITED(status) && !child->kill_at)   // it ended by itself: neither this helper nor a signal cut it off
+    if (run_once(task) && !failed && !child->kill_at)
         mark_finished(directory, session, task, child);
     finished(task, child, failed);
 }
@@ -428,7 +415,7 @@ static void refresh(const struct Task *task, struct Child *child, bool initializ
         // Only the task whose payload changed runs again; its neighbors are left alone.
         stop_child(task, child, now);
         child->pending = (task->flags & AT_LOAD) != 0;
-        child->eligible = 0;
+        ready(child);
     }
 }
 
@@ -474,17 +461,13 @@ static int supervise(enum Scope scope)
             continue;
         }
         enabled[i] = true;
-        refresh(task, &children[i], true, now);
-        children[i].pending = (task->flags & AT_LOAD) &&
-            (!run_once(task) || !already_finished(directory, session, task, &children[i]));
+        watches[i].fd = -1;
+        watch_program(queue, task, &children[i], &watches[i], true, now);
+        children[i].pending = (task->flags & AT_LOAD) != 0;
         if (task->flags & RELAY)
             relay_start();
-        watches[i].fd = -1;
-        if (task->path) {
-            if (bind_path(queue, task->path, &watches[i]) < 0)
-                return errno;
-            children[i].queued = (task->flags & QUEUE) && queue_nonempty(task->path);
-        }
+        if (task->flags & QUEUE)
+            watch_login(queue);
     }
 
     bool stopping = false;
@@ -507,12 +490,21 @@ static int supervise(enum Scope scope)
             if (child->queued && !child->pid)
                 child->queued = queue_nonempty(task->path);
             if (!stopping && child->available && next_start(child) <= now) {
+                // A missing binary may have reappeared unchanged since helper startup.
+                if (run_once(task) && already_finished(directory, session, task, child)) {
+                    child->pending = false;
+                    continue;
+                }
                 started(task, child, now);
                 child->ran = child->executable;
                 int rc = spawn_task(task, &child->pid);
                 if (rc) {
                     task_log(task, LOG_ERR, "spawn error", rc);
                     finished(task, child, true);
+                    if (task->flags & AT_LOAD)
+                        child->pending = true;  // a failed spawn never ran the task
+                    if (rc == ENOENT || rc == ENOTDIR)
+                        watch_program(queue, task, child, &watches[i], false, now);
                 } else {
                     task_log(task, LOG_INFO, "started pid", child->pid);
                 }
@@ -541,13 +533,22 @@ static int supervise(enum Scope scope)
         } else if (count && !stopping && event.filter == EVFILT_VNODE) {
             struct Watch *watch = event.udata;
             size_t i = (size_t)(watch - watches);
-            if ((uintptr_t)watch->fd == event.ident &&
-                path_event(queue, &tasks[i], &children[i], watch) < 0)
+            if ((uintptr_t)watch->fd != event.ident)
+                continue;
+            if (!children[i].available)
+                watch_program(queue, &tasks[i], &children[i], watch, false, uptime());
+            else if (path_event(queue, &tasks[i], &children[i], watch) < 0)
                 result = errno;
+            else
+                ready(&children[i]);
+        } else if (count && !stopping && event.filter == EVFILT_USER) {
+            for (size_t i = 0; i < COUNT(tasks); i++)
+                if (enabled[i] && (tasks[i].flags & QUEUE))
+                    wake_queue(&tasks[i], &children[i]);
         } else if (count && !stopping && event.filter == EVFILT_SIGNAL && event.ident == SIGUSR1) {
             for (size_t i = 0; i < COUNT(tasks); i++) {
                 if (enabled[i])
-                    refresh(&tasks[i], &children[i], false, uptime());
+                    watch_program(queue, &tasks[i], &children[i], &watches[i], false, uptime());
             }
         }
         if (!stopping && (result || (count > 0 && event.filter == EVFILT_SIGNAL &&
