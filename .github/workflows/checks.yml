@@ -113,8 +113,8 @@ jobs:
           counts = Counter(data["results"].values())
           print(f"T1 shard recorded {counts['pass']} passed, {counts['fail']} failed and {counts['skip']} runtime skips.")
           print(f"Across all shards the plan selects {len(plan['selected'])} runners. "
-                f"{len(plan['unavailable'])} candidates lack inputs, {len(plan['obsolete'])} are obsolete "
-                f"and {len(plan['unregistered'])} are unregistered.")
+                f"The inventory also lists {len(plan['unavailable'])} unavailable, "
+                f"{len(plan['obsolete'])} obsolete and {len(plan['unregistered'])} unregistered candidates.")
           print("T2 needs authorized local inputs. T3 distribution is unavailable.")
           PY
       - name: Verify pool capture with real APFS image attachments

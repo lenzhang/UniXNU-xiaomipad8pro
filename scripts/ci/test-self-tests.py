@@ -67,6 +67,8 @@ class ReleaseTests(unittest.TestCase):
         for line in ('real package: SKIP (no PACKAGE argument)',
                      'test-uva47: no XNU source provided: the constants check is skipped',
                      '== the session tests skip: no stock GPT bins',
+                     '== the rehearsal skips: no stock GPT bins',
+                     '== packer bitmap match skips: no packed set',
                      'Ran 0 tests in 0.000s', '2 passed, 1 skipped in 0.1s',
                      'test thing ... skipped "no kit"'):
             with self.subTest(line=line):
