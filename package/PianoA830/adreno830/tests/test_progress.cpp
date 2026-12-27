@@ -476,8 +476,18 @@ static void acceptedFree()
     CHECK(c.page->reclaimed==2 && !c.core.retiring() && fixture.released==released+2 && r.submit.outstanding());
     CHECK(!mapAt(c,next.handle,first.iova));   /* address reuse, once published */
     CHECK(!r.b.page->reclaimed);
+    /* Only the oldest of two is due: the page says one, and the other's addresses stay taken. */
+    const Bo older=mappedBo(c,4),newer=mappedBo(c,5);
+    CHECK(give(c,older.handle)==3);   /* f2 may use it */
+    const uint32_t f3=c.submit();
+    CHECK(give(c,newer.handle)==4);
     r.complete(f2);
-    CHECK(c.ask(f2)==kIOReturnSuccess);
+    retire(r);
+    CHECK(c.page->reclaimed==3 && c.core.retiring()==1 && c.ask(f2)==kIOReturnSuccess);
+    CHECK(!c.core.allocBo(&alloc,&next) && mapAt(c,next.handle,newer.iova)!=kIOReturnSuccess && !mapAt(c,next.handle,older.iova));
+    r.complete(f3);
+    retire(r);
+    CHECK(c.page->reclaimed==4 && !c.core.retiring());
 }
 /* The kernel, not a client's timer, finishes a free behind steady work; how many calls that takes. */
 static void freeTrips()
