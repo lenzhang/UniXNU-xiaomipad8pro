@@ -43,6 +43,11 @@ def parse_avb_footer(data):
     return checked(pack.avb_info, data)
 
 
+def has_linux(kernel):
+    """Whether KERNEL is an Android (Linux) kernel: a boot_a that starts macOS alone has the UEFI there, behind a Linux Image header too."""
+    return b'Linux version ' in kernel
+
+
 def unhook_kernel(kernel):
     """(the Android kernel, the UEFI payload) of a kernel pack-selector.wrap() made; None for one it did not."""
     mark = kernel.find(pack.META_MAGIC)

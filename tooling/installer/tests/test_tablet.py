@@ -4,6 +4,7 @@
 # Changed: the cuts are at every change of the storage, on tablet_files.py's tablet.
 """The installer's four transactions on file-backed storage, with the power gone at every change of it."""
 import json
+import shutil
 import unittest
 
 from tablet_files import NEXT_SYSTEM, Case, Release, Stop, System, assembly, identity, tablet
@@ -252,6 +253,18 @@ class Transactions(Case):
         self.app(t, 'install', 'linux-macos').run()
         self.check(t, 'linux-macos')
         self.assertEqual({name: data for name, data in t.files().items() if name.startswith(tablet.BACKUP)}, first)
+
+    def test_a_boot_a_without_android_stops_before_any_write(self):
+        for existing in ('stock', 'installed'):
+            with self.subTest(existing):
+                t = self.tablet() if existing == 'stock' else self.installed()
+                if existing == 'installed':   # by the computer: no backup of Android on the ESP
+                    shutil.rmtree(t.data('esp') / tablet.BACKUP)
+                (t.root / 'dev/disk/by-partlabel/boot_a').write_bytes(b'boot macos-only'.ljust(len(t.boot()), b'.'))
+                t.changes, t.log, parts = 0, [], t.parts
+                with self.assertRaisesRegex(ValueError, 'restore the stock boot image first'):
+                    self.app(t, 'install', 'android-macos').run()
+                self.assertEqual((t.log, t.parts, t.data('userdata').read_bytes()[:6]), ([], parts, b'photos' if existing == 'stock' else b''))
 
     def test_a_low_battery_stops_before_any_write(self):
         t = self.tablet()

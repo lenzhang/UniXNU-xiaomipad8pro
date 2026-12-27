@@ -288,14 +288,20 @@ class StoreWindow(Window):
 # A boot image of these tests is its text: the original Android's, or 'hooked SELECTOR UEFI ' in front of it.
 HOOK = '''
 from pathlib import Path
+def read_android(data):
+    return dict(kernel=data)
+def has_linux(kernel):
+    return b' android' in kernel
 def inspect_hooked_boot(data):
-    if data[:4] not in (b'boot', b'hook') or b' android' not in data[-16:]:
+    if data[:4] not in (b'boot', b'hook') or b' android' not in data[-16:] and b'macos-only' not in data:
         raise ValueError('part written')
     return data.split()[2] if data[:4] == b'hook' else None
 def is_hooked_with(data, selector, uefi):
     return data.split()[1:3] == [Path(p).read_bytes() for p in (selector, uefi)]
 def hook_boot_image(android, selector, uefi, output, live=None):
     data = Path(android).read_bytes()
+    if b' android' not in data:
+        raise ValueError('image_size leaves the FD kernel reservation')
     if data[:4] == b'hook':
         data = data.split(b'|', 1)[1].rjust(len(data), b'.')
     head = b'hook ' + b' '.join(Path(p).read_bytes() for p in (selector, uefi)) + b' |'

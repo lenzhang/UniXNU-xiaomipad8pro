@@ -6,10 +6,12 @@ import hashlib
 import importlib.util
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
 spec = importlib.util.spec_from_file_location('boot_hook', HERE.parent / 'boot-hook.py')
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
@@ -17,8 +19,9 @@ pack = hook.pack
 VERSION, PATCH = hook.BOOT_VERSION_PROPS
 
 
-def kernel(fill=b'\x5a', size=64 << 10):
-    head = bytearray(fill * size)
+def kernel(banner=b'Linux version 6.6.77-android15 ', size=64 << 10):
+    head = bytearray(b'\x5a' * size)
+    head[4096:4096 + len(banner)] = banner
     head[:2] = b'MZ'
     struct.pack_into('<I', head, 4, 0x14000000 | 32)   # b primary_entry
     struct.pack_into('<QQ', head, 16, size + 8192, 0)
@@ -52,9 +55,17 @@ class BootImage(unittest.TestCase):
         (self.folder / name).write_bytes(data)
         return self.folder / name
 
-    def sealed(self, name, patch):
+    def sealed(self, name, patch, **options):
         avb = dict(props={VERSION: '16', PATCH: patch, 'other': name}, rollback_index=7)
-        return hook.seal_boot_image(v4(kernel(), b'RAMDISK' * 999), avb, self.folder / name)
+        return hook.seal_boot_image(v4(kernel(**options), b'RAMDISK' * 999), avb, self.folder / name)
+
+    def test_what_is_kept_as_the_original_android(self):
+        import tablet
+        original = tablet.TabletInstaller.original_boot
+        self.assertTrue(original(self.android))
+        self.assertFalse(original(hook.hook_boot_image(self.android, self.selector, self.uefi, self.folder / 'hooked')))
+        # The computer's boot_a that starts macOS alone: BootShim and UEFI behind a Linux Image header (docs/persistent-boot.md).
+        self.assertFalse(original(self.sealed('macos-only', '2026-02', banner=b'BootShim')))
 
     def test_android_comes_back_out_of_a_hooked_image(self):
         image = hook.hook_boot_image(self.android, self.selector, self.uefi, self.folder / 'boot_a')

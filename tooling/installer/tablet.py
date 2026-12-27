@@ -336,10 +336,20 @@ class TabletInstaller(Environment):
         return result
 
     @staticmethod
+    def android_boot(path):
+        """Whether the boot_a image at PATH has an Android kernel, hooked or not: write_boot makes the new boot_a around it. The computer's
+        boot_a that starts macOS alone has none (docs/persistent-boot.md), nor has the installer's own image."""
+        hook = runpy.run_path(str(HOOK_TOOL))
+        try:
+            return hook['has_linux'](hook['read_android'](Path(path).read_bytes())['kernel'])
+        except (ValueError, struct.error):
+            return False
+
+    @staticmethod
     def original_boot(path):
         """Whether the boot_a image at PATH is an Android one that nothing of ours has changed. A stock GPT alone does not prove it."""
         whole, hooked = TabletInstaller.inspect_boot(path)
-        return whole and hooked is None and INSTALLER_MARK not in Path(path).read_bytes()[:PAGE]
+        return whole and hooked is None and INSTALLER_MARK not in Path(path).read_bytes()[:PAGE] and TabletInstaller.android_boot(path)
 
     def backup(self, esp):
         """The tablet as it is, in work/backup, with the original Android triplet: the ESP's when an earlier installation left one, or what
@@ -364,8 +374,8 @@ class TabletInstaller(Environment):
         elif self.original_boot(current / 'boot_a.img'):
             original, source = current, 'current'
         else:
-            need(self.existing != 'stock', 'boot_a is not the original Android one, and no installation on this tablet kept that: restore '
-                 'the stock boot image first')
+            need(self.existing != 'stock' and self.android_boot(current / 'boot_a.img'), 'boot_a is not the original Android one, and '
+                 'no installation on this tablet kept that: restore the stock boot image first')
             print('WARNING No original Android boot is on this tablet; restore-android stays unavailable', flush=True)
         record = {}
         for name in TRIPLET if original else ():
