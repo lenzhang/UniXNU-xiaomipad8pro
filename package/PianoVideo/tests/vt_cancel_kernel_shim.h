@@ -19,7 +19,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
-typedef uint32_t mach_port_t;   // a Mac's C++ headers bring it in by themselves
+#ifndef __APPLE__
+typedef uint32_t mach_port_t;
+#endif
 using task_t=void *;
 using proc_t=void *;
 using IOReturn=int;
@@ -124,6 +126,7 @@ public:
   virtual ~OSObject()=default;
   virtual bool init(){return true;}
   virtual void free(){}
+  virtual OSObject *metaCast(const char *){return nullptr;}
   void retain(){++refs;}
   void release(){if(!--refs)delete this;}
 };
@@ -156,13 +159,12 @@ using IOExternalMethodArgumentsOpaque=IOExternalMethodArguments;
 class IOUserClient;
 class IOService:public OSObject {
 public:
-  inline static IOService *matchingService=nullptr;
-  static OSDictionary *nameMatching(const char *){return matchingService?new OSDictionary:nullptr;}
-  static IOService *waitForMatchingService(OSDictionary *,uint64_t){
-    if(matchingService)matchingService->retain();
-    return matchingService;
+  inline static IOService *surfaceRoot=nullptr;   // the one service anything here looks for (VTSurfaceModel.h)
+  static OSDictionary *nameMatching(const char *name){return surfaceRoot&&!std::strcmp(name,"IOSurfaceRoot")?new OSDictionary:nullptr;}
+  static IOService *copyMatchingService(OSDictionary *matching){
+    if(!matching)return nullptr;
+    surfaceRoot->retain();return surfaceRoot;
   }
-  static IOService *copyMatchingService(OSDictionary *){return nullptr;}
   static IOService *getResourceService(){static IOService resources;return &resources;}
   virtual bool start(IOService *){return true;}
   virtual IOReturn newUserClient(task_t,task_t,unsigned,void *,IOUserClient **){return -1;}
@@ -206,30 +208,25 @@ protected:
   uintptr_t base=0;
   uint64_t length=0;
 public:
-  inline static bool (*readSource)(uint64_t,uint64_t,task_t)=nullptr;
-  inline static bool allowInOut=false;   // direct output: the destination's own memory, never read or mapped by the host model
   inline static bool shortSourceSegment=false, unalignedSourceSegment=false;
   inline static std::atomic<unsigned> prepares{0}, completes{0};
-  inline static unsigned inOut=0;
-  unsigned prepared=0;
-  static IOMemoryDescriptor *withAddressRange(uint64_t base,uint64_t bytes,int direction,task_t task){
-    if(direction==kIODirectionInOut){
-      assert(allowInOut&&base&&bytes);++inOut;
-      auto *md=new IOMemoryDescriptor;md->base=base;md->length=bytes;return md;
-    }
-    assert(direction==kIODirectionOut&&readSource);
-    if(!readSource(base,bytes,task))return nullptr;
+  inline static unsigned inOut=0;   // sub-ranges handed to the hardware to write
+  std::atomic<unsigned> prepared{0};
+  int prepareStatus=0;      // not 0: prepare() fails with it
+  bool refuseMap=false;     // no kernel address space for it
+  static IOMemoryDescriptor *over(uint64_t base,uint64_t bytes){
     auto *md=new IOMemoryDescriptor;
     md->base=base;md->length=bytes;
     return md;
   }
+  uint64_t address()const{return base;}
   uint64_t getLength()const{return length;}
   uint64_t getPhysicalSegment(uint64_t offset, IOByteCount *bytes, IOOptionBits flags) {
     assert(prepared && flags == kIOMemoryMapperNone && offset < length);
     if (bytes) *bytes = shortSourceSegment ? 4095 : length - offset;
     return 0x10000000 + offset + unalignedSourceSegment;
   }
-  int prepare(){assert(base);++prepared;++prepares;return 0;}
+  int prepare(){assert(base);if(prepareStatus)return prepareStatus;++prepared;++prepares;return 0;}
   int complete(){assert(base&&prepared);--prepared;++completes;return 0;}
   // Every kernel map the tests model asks for kIOMapAnywhere alone: the decoder's copyFrame, the encoder's staged
   // read and its direct-input map. A read-only mapping was the staged read's until s36p20 and is no map any more:
@@ -237,16 +234,17 @@ public:
   virtual IOMemoryMap *createMappingInTask(task_t task,uint64_t,int flags,uint64_t offset=0,uint64_t bytes=0){
     assert(task==kernel_task&&flags==kIOMapAnywhere&&base);
     assert(offset <= length && bytes <= length - offset);
+    if(refuseMap)return nullptr;
     return new IOMemoryMap(base+offset,bytes ? bytes : length-offset);
   }
 };
 
-// The borrowed kernel surface exposes its backing descriptor.
 class IOSubMemoryDescriptor {
 public:
   static IOMemoryDescriptor *withSubRange(IOMemoryDescriptor *parent,uint64_t offset,uint64_t length,int direction){
-    assert(parent&&offset==0&&length<=parent->getLength()&&direction==kIODirectionInOut);
-    parent->retain();return parent;
+    assert(parent&&length&&offset<=parent->getLength()&&length<=parent->getLength()-offset&&direction==kIODirectionInOut);
+    ++IOMemoryDescriptor::inOut;
+    return IOMemoryDescriptor::over(parent->address()+offset,length);
   }
 };
 
@@ -381,14 +379,4 @@ public:
   bool enqueue(void *bytes,uint32_t size){(void)bytes;(void)size;return true;}
 };
 
-// com.apple.iokit.IOSurface's lock of a surface object (PianoVideoVTHost.cpp calls it by this symbol). A test that has such an
-// object watches both calls; elsewhere they succeed.
-inline std::function<IOReturn(OSObject *surface,bool lock,uint32_t options)> kernelSurfaceLockHook;
-IOReturn ioSurfaceLock(OSObject *,uint32_t options,uint32_t *seed) __asm("__ZN9IOSurface11lockSurfaceEjPj");
-IOReturn ioSurfaceUnlock(OSObject *,uint32_t options,uint32_t *seed) __asm("__ZN9IOSurface13unlockSurfaceEjPj");
-IOReturn ioSurfaceLock(OSObject *surface,uint32_t options,uint32_t *){
-  return kernelSurfaceLockHook?kernelSurfaceLockHook(surface,true,options):kIOReturnSuccess;
-}
-IOReturn ioSurfaceUnlock(OSObject *surface,uint32_t options,uint32_t *){
-  return kernelSurfaceLockHook?kernelSurfaceLockHook(surface,false,options):kIOReturnSuccess;
-}
+#include "VTSurfaceModel.h"

@@ -89,6 +89,8 @@ int main()
     native_adreno_surface_ops.detach(imported);
     surface->asSurface()->release();
     std::puts("PASS: a surface the GPU wrote reports the accelerator's registry ID");
+    std::fflush(stdout);
+    std::_Exit(0);                                    /* the sync thread still waits: glibc's destructors would wait for it */
 }
 '''
 

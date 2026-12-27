@@ -146,6 +146,7 @@ def serve_run(ask, pipe_in, pipe_out):
     here = lambda text: text.replace(ask['source'], str(tree))
     env = {**os.environ, 'PATH': f"{mac_names()}:{os.environ['PATH']}",
            'ASAN_OPTIONS': 'detect_leaks=0',       # macOS has no leak check
+           'CI_SUBJOBS': '4',                      # host-test-jobs.sh's most; it takes 2 unasked, for a busy Mac
            'CPATH': str(tree / 'tooling/pipeline/linux/include'), **{key: here(value) for key, value in ask['env'].items()}}
     send(pipe_out, b'S', f'{time.time() - began:.2f}'.encode())
     try:
@@ -352,6 +353,8 @@ def pack_inputs(tree, wanted):
     with tarfile.open(fileobj=out, mode='w', dereference=True) as tar:
         for word in wanted:
             source, _, there = word.partition('=')
+            if not (tree / source).exists():
+                sys.exit(f'remote: no input {tree / source}')
             tar.add(tree / source, there or source)
     return out.getvalue()
 

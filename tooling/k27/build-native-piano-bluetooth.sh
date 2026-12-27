@@ -25,9 +25,9 @@ for t in bt_host bt_bringup_host bt_host_config_host bt_nvm_uart_unit_host poll_
 done
 python3 "$P/tests/run-firmware-host.py"
 python3 "$P/tests/run-sysctl-host.py"
-python3 "$D/tooling/native/piano-bluetooth/tests/test-start-runtime.py"
 fi
 host_tests_done
+python3 "$D/tooling/native/piano-bluetooth/tests/test-start-runtime.py"   # the tty's ioctl numbers are macOS's
 . "$D/tooling/k27/k27-sdk-env.sh"
 # The level 1 survey headers stay store-free: no str instruction and no assignment through a volatile pointer (the kext's stores are
 # in PianoBluetooth.cpp; levels 2..4 write only through BtBringup.h's callbacks).

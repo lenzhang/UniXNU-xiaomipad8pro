@@ -191,7 +191,7 @@ static void pictures(const Case &c, const codec::Config &cfg) {
 static const char *part = "";
 #define CHECK2(x) do { ++checks; if (!(x)) { std::printf("FAIL line %d (%s, %s): %s\n", __LINE__, current.c_str(), part, #x); ++failures; } } while (0)
 static bool sent(const codec::Config &cfg, const Bytes &sample, Bytes *out) {
-  std::unique_ptr<uint8_t[]> exact(new uint8_t[sample.size()]); memcpy(exact.get(), sample.data(), sample.size());
+  std::unique_ptr<uint8_t[]> exact(new uint8_t[sample.size()]); if (!sample.empty()) memcpy(exact.get(), sample.data(), sample.size());
   codec::Picture picture;
   if (!codec::accessUnit(exact.get(), uint32_t(sample.size()), cfg, &picture)) return false;
   for (bool first : {true, false}) {

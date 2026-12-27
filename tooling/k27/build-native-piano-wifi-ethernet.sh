@@ -16,14 +16,6 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoWifi; O=$D/out/native-kexts/PianoWifiEthernet
 mkdir -p "$O/host-tests" "$O/gen"
 if host_tests_here "$0" "$@"; then   # not indented: up to host_tests_done
-# en0's identity and naming: the drivers' own text and the descriptor's personalities on a model of IOKit, the network stack and
-# configd's namer, in every order of a cable, a radio and the namer (tests/primary_host.cpp).
-python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/primary_host.cpp" -o "$O/host-tests/primary_host"
-"$O/host-tests/primary_host" || { echo "Error: PianoWifiEthernet host tests failed (primary_host)" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
-"$O/host-tests/apple80211_host" || { echo "Error: PianoWifiEthernet host tests failed (apple80211_host)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/iouc_host.cpp" -o "$O/host-tests/iouc_host"
 "$O/host-tests/iouc_host" || { echo "Error: PianoWifiEthernet host tests failed (iouc_host)" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -37,6 +29,18 @@ python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
 "$O/host-tests/wifi_link_quality_host"
 fi
 host_tests_done
+# en0's identity and naming: the drivers' own text and the descriptor's personalities on a model of IOKit, the network stack and
+# configd's namer, in every order of a cable, a radio and the namer (tests/primary_host.cpp).
+python3 "$P/tests/primary_sources.py" "$O/gen/primary.inc"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" -I "$D/package/include" -I "$O/gen" "$P/tests/primary_host.cpp" -o "$O/host-tests/primary_host"
+"$O/host-tests/primary_host" || { echo "Error: PianoWifiEthernet host tests failed (primary_host)" >&2; exit 1; }
+# These two need macOS's <net/if_media.h> and <net/if_dl.h>.
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I "$P" "$P/tests/awdl_core_host.cpp" -o "$O/host-tests/awdl_core_host"
+"$O/host-tests/awdl_core_host" || { echo "Error: PianoWifiEthernet host tests failed (awdl_core_host)" >&2; exit 1; }
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/apple80211_host.cpp" -o "$O/host-tests/apple80211_host"
+"$O/host-tests/apple80211_host" || { echo "Error: PianoWifiEthernet host tests failed (apple80211_host)" >&2; exit 1; }
 . "$D/tooling/k27/k27-sdk-env.sh" headers
 python3 "$D/tooling/k27/build-native-kext.py" PianoWifiEthernet "$D/package/PianoWifi/PianoWifiEthernet.cpp" \
   "$D/tooling/k27/NativeKextGlue.cpp" -I "$K27_HEADER_ROOT/inc-net-piano" --obj "${K27_OBJ:-k27-native-obj}"

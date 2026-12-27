@@ -79,7 +79,8 @@ struct WireBatch {
 WireBatch *wireHead;
 unsigned wireThreads;
 #ifdef ADRENO830_HOST_TEST
-std::mutex wireMutex;std::condition_variable wireCv;
+std::mutex wireMutex;
+std::condition_variable &wireCv=*new std::condition_variable;   /* never destroyed: the detached workers wait on it past main() */
 struct WireLocked {std::unique_lock<std::mutex> l{wireMutex};};
 void wireWaitLocked(WireLocked &w) {wireCv.wait(w.l);}
 void wireWakeLocked() {wireCv.notify_all();}
