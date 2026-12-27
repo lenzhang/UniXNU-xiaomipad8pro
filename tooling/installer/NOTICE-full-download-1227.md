@@ -10,13 +10,13 @@ source; the licence texts are in `LICENSES/`.
 | `piano-self-image` | `boot/installer/erhai-self-image` | BSD-2-Clause-Patent | names |
 | `udhcpc.script` | `boot/installer/udhcpc.script` | as its header | none |
 | `fetch-inputs.py` | `tools/fetch-inputs.py` | GPL-2.0-only | this repository's pins; places in the IPSW read from the server |
-| `transfer.py`, `scratch.py` | `tools/build-support/tablet.py` | BSD-2-Clause-Patent | the download and scratch halves as files; no FCS key digest (the archive authenticates its key and the plain image is pinned) |
+| `transfer.py` | `tools/build-support/tablet.py` | BSD-2-Clause-Patent | the download half as a file; no FCS key digest (the archive authenticates its key and the plain image is pinned) |
 | `inputs.py` | `tools/build` (`stage_file`, `checkout`) | BSD-2-Clause-Patent | files come through `transfer.py` |
 | `progress.py`, `network.py` | `tools/installer/setup_server.py`, `tools/installer/tablet.py` (`latest_release`) | BSD-2-Clause-Patent | bases of the server; preview versions |
 | `environment.py` | `tools/installer/tablet.py`, `boot/menu/config.py` | BSD-2-Clause-Patent | a base of the installer; entry `maint-linux`, arguments in the menu |
 | `../linux-build/apple_aea.py` | `tools/apple_aea.py` | GPL-2.0-only | the later retry and its message merged in |
 | `tests/test_transfer.py`, `test_piano_net.py`, `test_session_network.py`, `test_environment.py` | `tests/installer/test_network.py`, `test_erhai_net.py`, `test_tablet.py`, `tests/image/test_tablet_assembly.py` | BSD-2-Clause-Patent | over real local servers; the cases named in each header |
-| `tests/test_progress_rate.py`, `test_scratch.py`, `test_inputs.py` | `tests/installer/test_tablet.py`, `tests/image/test_tablet_assembly.py`, `tests/build/test_build_cache.py` | BSD-2-Clause-Patent | as above |
+| `tests/test_progress_rate.py`, `test_inputs.py` | `tests/installer/test_tablet.py`, `tests/build/test_build_cache.py` | BSD-2-Clause-Patent | as above |
 
 `fetch-inputs.py` follows GunyahVM's macOS input code (`src/gunyahvm/macos_inputs.py`) and this repository's
 `tooling/k273/ipsw-members.py`.
@@ -38,8 +38,8 @@ source; the licence texts are in `LICENSES/`.
 | `cada3f4f9261b7021de89e4c36d1468c0ca4008f` | installer: the download step shows while the assembly downloads | `progress.py`, `environment.py` `transferred()` | own files |
 | `e6ee3fe013cd589de1d0426833959a354fda70a4` | installer-ui: a Wi-Fi error shows only with the network it came from | row 31 (`ui/ui.c`) | none |
 | `c89fdbd75f8995d08df91e6697d142895dd4545b` | erhai-net: the radio keeps the firmware's regulatory domain | `piano-net` | none |
-| `724158588aa732e94cee789df65a57336d17ba16` | tablet: a failed installation keeps its downloads for the next attempt | `scratch.py`, `transfer.py` | own files |
-| `9dba154c709a5b457bc83b9d90f1ff06bd835c67` | tablet: a finished install drops its scratch marker; a failed pin restarts | `scratch.py` `scratch_filesystem()`, `transfer.py` `download_member()` | own files |
+| `724158588aa732e94cee789df65a57336d17ba16` | tablet: a failed installation keeps its downloads for the next attempt | `tooling/persist/volumes/direct.py` `scratch_filesystem()`, `transfer.py` | the scratch filesystem is with the volumes |
+| `9dba154c709a5b457bc83b9d90f1ff06bd835c67` | tablet: a finished install drops its scratch marker; a failed pin restarts | `tooling/persist/volumes/direct.py` `scratch_filesystem()`, `transfer.py` `download_member()` | as above |
 | `0f22d68e039cd6d8cf6e794544c9f604114246f0` | tablet: the assembly reports its stages after its downloads | `transfer.py` `started()`, `progress.py` | own files |
 | `fd9dc1c78b5df6459632873cf357c617e7a77a74` | installer: show the download rate of the last 10 seconds | `progress.py`, `tests/test_progress_rate.py`; row 31 (`ui/`) | own file |
 | `358e6bc2e924bfd10bca3a23e64333b048b2ef17` | installer: an HTTP proxy typed on the Wi-Fi screen carries every download | `network.py`, `piano-net`, `tests/test_session_network.py`; row 31 (`ui/`) | own file |
@@ -55,4 +55,4 @@ source; the licence texts are in `LICENSES/`.
 | `65739f14ca0638ff6f057bafe6eb867806f1d7e6` | installer: allow non-range downloads without Content-Length | `transfer.py` `Piece.take()`, `tests/test_transfer.py` | own file |
 | `31a078eb7fcf5f4ee80b002f2e5d0b9d43084559` | installer: resolve source path before comparing in installer-pack | `transfer.py` `_same()`, `tests/test_transfer.py` | for every local source, not only the packer's |
 | `9482002a6f48700d5a3e61f63f79c3c48984d1cf` | installer: compare the file itself, not its path | `transfer.py` `_same()`, `tests/test_transfer.py` | the file itself is compared |
-| `8cbc202725c5405303e51d6f6a4baa6a322665d9` | installer: assemble in what the downloads leave of a small partition | `scratch.py` `workspace_of()`, `tests/test_scratch.py` | takes the store's first page |
+| `8cbc202725c5405303e51d6f6a4baa6a322665d9` | installer: assemble in what the downloads leave of a small partition | `tooling/persist/volumes/direct.py` `workspace_of()` | with the volumes |
