@@ -30,7 +30,8 @@ struct SliceArgs {
   bool panelTrace = false, panelVideoOnly = true;
   unsigned panelMode = 1;   // piano-dpu-panel-mode: machdep.piano_dpu_panel's boot value (DpuSlices.cpp)
   unsigned ahbVote = 0;   // piano-dpu-ahb-vote: 1 = the gate's Linux rule for GCC's display AHB (DpuAhbVote.h)
-  unsigned still = 1;    // piano-dpu-still: lit still frames at 30 Hz (DpuStill.h); 0 keeps the selected rate
+  unsigned still = 0;    // piano-dpu-still=1: lit still frames at 30 Hz (DpuStill.h); machdep.piano_dpu_still changes it live
+  unsigned cold = 0;     // piano-dpu-cold=1: the panel's and the MDSS's power goes off in system sleep (DpuCold.h)
   idle::Settings idle;    // piano-dpu-idle-refresh and its parameters (DpuIdle.h); the sysctls change them live
 
   // Only an actual direct handoff owns the flip path. The worker arms
@@ -137,7 +138,8 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   // The idle refresh: an invalid rate keeps the default (the sysctls refuse one with EINVAL).
   const unsigned idleDefault = args.presentationRefresh ? idle::kBitDark : 0u;
   args.idle.bits = argNumber("piano-dpu-idle-refresh", idleDefault, 0, UINT32_MAX) & idle::kBitsAll;
-  args.still = argNumber("piano-dpu-still", 1, 0, 1);
+  args.still = argNumber("piano-dpu-still", 0, 0, 1);
+  args.cold = argNumber("piano-dpu-cold", 0, 0, 1);
   args.idle.darkIdleUsesConfiguredRate = args.presentationRefresh;
   const unsigned darkHz = argNumber("piano-dpu-idle-dark-hz", args.idle.darkHz, 0, UINT32_MAX);
   if (idle::validRate(darkHz)) args.idle.darkHz = darkHz;

@@ -30,8 +30,9 @@
 //                                        stopped command window; bit 3 0x29 again in video mode after the restart. Root changes it live;
 //                                        machdep.piano_dpu_panel_state reads the gate, the counts and the last transition
 //   piano-dpu-panel-test=N               standalone level-1 DCS test, 5 s asleep and 5 s awake each
-//   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. Lit still frames are automatic (DpuStill.h).
-//   piano-dpu-still=0                    no lit still frames: every frame at the selected rate (default 1)
+//   piano-dpu-idle-refresh=N             bit 0 selects the dark transaction. The lit still frames have their own word.
+//   piano-dpu-still=1                    lit still frames at 30 Hz (default 0); live: machdep.piano_dpu_still
+//   piano-dpu-cold=1                     system sleep takes the panel's and the MDSS's power (default 0: the panel's sleep commands only)
 //   piano-dpu-idle-dark-hz=HZ, -idle-ms=MS   dark rate and wake-key hold (30, 1100)
 // Platform functions (IOService::callPlatformFunction on the PianoDpu service, registered when a slice is on; no link dependency):
 //   "PianoDpuSwap"          no parameters: a frame was shown (also the idle refresh's frame event)
@@ -1429,7 +1430,7 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
         gS.idle.displayOn() ? "on" : "off", unsigned(gS.idle.armed()));
     uint32_t exits[6];
     flipStillExits(exits);
-    add(" still_allowed=%u still_exits=%u late=%u boundary=%u max_reads=%u lines=%u/%u", gA.still, exits[0], exits[1], exits[2], exits[3],
+    add(" still_allowed=%u still_exits=%u late=%u boundary=%u max_reads=%u lines=%u/%u", unsigned(flipStillAllowed()), exits[0], exits[1], exits[2], exits[3],
         exits[4], exits[5]);
     add(" initial_window_retries=%u", __atomic_load_n(&gInitialWindowRetries, __ATOMIC_RELAXED));
     add(" content_frames=%u", gS.idle.contentFrames(now));   // swaps in the last second (capped at 66)
@@ -1464,9 +1465,19 @@ int idleStateSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   return SYSCTL_OUT(req, text, n + 1);
 }
 
+int stillSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = flipStillAllowed();
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (value != 0 && value != 1) return EINVAL;
+  return flipStillSwitch(value) ? 0 : EBUSY;
+}
+
 void registerIdleSysctls()
 {
-  static struct sysctl_oid oids[4];
+  static struct sysctl_oid oids[5];
   static bool registered = false;
   if (registered) return;
   registered = true;
@@ -1493,6 +1504,17 @@ void registerIdleSysctls()
     o.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&o);
   }
+  struct sysctl_oid &s = oids[4];
+  bzero(&s, sizeof s);
+  s.oid_parent = &sysctl__machdep_children;
+  s.oid_number = OID_AUTO;
+  s.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  s.oid_name = "piano_dpu_still";
+  s.oid_handler = stillSysctl;
+  s.oid_fmt = "I";
+  s.oid_descr = "PianoDpu lit still frames at 30 Hz (0 or 1)";
+  s.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&s);
   struct sysctl_oid &o = oids[3];
   bzero(&o, sizeof o);
   o.oid_parent = &sysctl__machdep_children;

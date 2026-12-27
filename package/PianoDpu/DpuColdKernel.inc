@@ -150,7 +150,7 @@ struct ColdIo {
 
 void coldInit(IOService *dpu)
 {
-  if (gA.level < 2 || !gA.panel) return;
+  if (gA.level < 2 || !gA.panel || !gA.cold) return;
   if (!gColdIo.resources()) {
     note("cold: panel L12B, MMCX or register mapping unavailable");
     return;

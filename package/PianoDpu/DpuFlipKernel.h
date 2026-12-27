@@ -39,6 +39,8 @@ void flipActivity();
 IOReturn steadyFunction(bool on);
 bool flipStillActive();
 void flipStillAllow(bool on);   // piano-dpu-still, before the first resume
+bool flipStillAllowed();
+bool flipStillSwitch(bool on);  // live; false: the panel is paused or a long frame did not end
 void flipStillExits(uint32_t (&words)[6]);   // starts, late, boundary, most reads, the two lines
 
 // The MM0 bandwidth vote with the fullscreen video's fetch added (DpuSlices.cpp; the flip engine's Config::videoVote).

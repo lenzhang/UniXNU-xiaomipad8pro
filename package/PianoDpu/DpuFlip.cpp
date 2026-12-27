@@ -920,6 +920,20 @@ IOReturn steadyFunction(bool on)
 bool flipStillActive() { return gFlipper.still.longFrame(); }
 bool flipStillHold() { return gFlipper.still.hold(); }
 void flipStillAllow(bool on) { gFlipper.still.allowed = on; }
+bool flipStillAllowed() { return gFlipper.still.allowed; }
+bool flipStillSwitch(bool on)
+{
+  IOLock *lock = flipTransactionLock();
+  if (!lock) return false;
+  IOLockLock(lock);
+  const bool ok = !gPanelPaused && !gFlipper.quarantined() && gFlipper.still.hold();
+  if (ok) {
+    gFlipper.still.allowed = on;
+    if (gFlipper.still.mode) flipStillResume(gFlipper.still.mode);
+  }
+  IOLockUnlock(lock);
+  return ok;
+}
 void flipStillExits(uint32_t (&words)[6])
 {
   gHw.withIntrLock([&] {

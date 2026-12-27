@@ -245,7 +245,7 @@ pcc::PanelColour gNightShiftBase, gNightShiftLast;
 bool gPccBroken;
 unsigned gPccApplies, gPccFailures;
 const auto noBootArg = [](const char *, void *, unsigned) { return false; };
-const auto gA = slices::readStartupArgs(noBootArg, noBootArg);
+auto gA = slices::readStartupArgs(noBootArg, noBootArg);   // piano-dpu-cold is 0 here, the scenarios turn it on
 bool gPanelUnsafe, gAsleep, gEnginesStopped, gPanelBroken, gDisplayOff, gNightShiftVerified;
 pcc::Replay gNightShiftReplay;
 void note(const char *, ...) {}
@@ -376,6 +376,10 @@ void scenario(Fault f)
   m.failDsiPll = f == linkPll;
   r.hz = gHz;
   CHECK(gA.panel && !gA.panelEngines && gA.nightShift && gA.idle.darkHz == gHz);
+  gA.cold = 0;
+  install(&dpu);
+  CHECK(r.actions == 0);   // without the word system sleep keeps the panel's sleep commands only
+  gA.cold = 1;
   install(&dpu);
   CHECK(r.actions == 2);
   NativeGopDisplay display;
