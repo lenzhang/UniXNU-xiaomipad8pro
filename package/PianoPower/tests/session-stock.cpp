@@ -134,8 +134,153 @@ static void fullDuringRetry() {
     CHECK(r.p.latched);
 }
 
+// The 42% Android snapshot is aggregate only. Replay the two profile
+// hypotheses with identical synthetic cell and bus inputs. The per-gauge
+// dual_iterm values label the hypotheses, never drive the session.
+static void splitAndCrossing() {
+    for (unsigned iterm : {226u, 1175u}) {
+        const bool fast = iterm == 1175;
+        Pump r(false);
+        r.y.ffc_eligible = fast;
+        r.cells(4100, 3000);
+        r.open();
+        CHECK(r.s.initial_ibus_ma == 3400 && r.s.curve.ffc == fast);
+        r.d.adc.ibus_ma = 2200;
+        r.tick(700);
+        CHECK(r.p.ibat_target_ma == 8000 && r.p.ibus_target_ma == 3400);
+        CHECK(r.p.out.buck_icl_ma == (fast ? 500u : 0u));
+        // At nominal 2:1 the no-share branch has room for only 6800.
+        // Compare a ceiling with the snapshot, never infer the actual split.
+        if (!fast) CHECK(2 * r.p.ibus_target_ma < 7529);
+        if (fast) {
+            r.y.buck_ibus_ma = 500;
+            r.tick(700); // exactly 2700 combined
+            CHECK(r.p.out.buck_icl_ma == 500 && r.p.out.buck_fcc_ma == 1000);
+            r.d.adc.ibus_ma = 2401;
+            r.tick(700); // wait for room for the new ICL
+            CHECK(r.p.out.buck_icl_ma == 500 && r.p.ibus_target_ma == 2400);
+            r.d.adc.ibus_ma = 2201;
+            r.y.buck_pending = 1;
+            r.tick(700);
+            CHECK(r.p.out.buck_icl_ma == 500);
+            r.y.buck_pending = 0;
+            r.tick(700);
+            CHECK(r.p.out.buck_icl_ma == 1500 && r.p.out.buck_fcc_ma == 2000);
+            CHECK(r.p.ibus_target_ma == 2400); // reserve 1500 before readback
+            r.y.buck_ibus_ma = 900;
+            r.tick(700);
+            CHECK(r.p.ibus_target_ma == 3000); // measured draw, also (8000 - 2000) / 2
+            CHECK(2 * r.p.ibus_target_ma + r.p.out.buck_fcc_ma >= 7529);
+        }
+        r.y.soc_pct = r.y.soc_high_pct = 42;
+        for (int mv : {4114, 4142, 4144, 4149, 4150}) {
+            r.cells(mv, 7529);
+            r.tick(700);
+            CHECK(r.s.state == PIANO_CPS_CC && r.p.ibat_target_ma == 8000);
+            CHECK(r.s.curve.stage == (fast && mv >= 4144));
+        }
+        r.cells(4150, 7231);
+        r.tick(700);
+        CHECK(r.p.ibat_target_ma == 8000);
+        r.cells(4150, 7230);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == (fast ? 8000u : 7230u));
+        std::printf("CN 40%% model, dual_iterm hypothesis %u: ICL %u, 4150/7230 target %u\n",
+                    iterm, r.p.out.buck_icl_ma, r.p.ibat_target_ma);
+    }
+    for (bool verified : {false, true}) {
+        Pump r(verified);
+        r.y.soc_pct = r.y.soc_high_pct = 70;
+        r.cells(4299, verified ? 9041 : 7500);
+        r.open();
+        if (verified) {
+            r.cells(4300, 9041);
+            r.tick(700);
+            CHECK(r.s.curve.stage == 1 && r.p.ibat_target_ma == 10650u);
+        }
+        r.cells(4300, verified ? 9040 : 7500);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 2 && r.p.ibat_target_ma == (verified ? 9040u : 8000u));
+        r.cells(4390, 7500);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 2 && r.p.state == PIANO_CPS_CC);
+        r.cells(4480, 7230);
+        r.tick(100);
+        CHECK(r.s.parallel_done && !r.p.out.buck_icl_ma);
+        r.cells(4475, 7230);
+        r.tick(700);
+        CHECK(r.s.curve.stage == 3 && !r.p.out.buck_icl_ma);
+    }
+}
+
+static void scenes() {
+    // Two possible halves of a normal-scene target at matched skin.
+    // No screen-to-column assignment is established by the capture.
+    struct Scene {unsigned packed, high, low;};
+    for (auto row : {Scene{200, 9000, 12400}, Scene{301, 8000, 10500}, Scene{808, 4400, 4400}}) {
+        CHECK(piano_cp_wired_limit(row.packed / 100) == row.high);
+        CHECK(piano_cp_wired_limit(row.packed % 100) == row.low);
+        std::printf("scene candidates %u: high %u low %u mA (12400 means no vote)\n",
+                    row.packed, row.high, row.low);
+    }
+    Pump r;
+    r.open();
+    struct Sample {int dc; unsigned target;};
+    for (auto sample : {Sample{350, 10500}, Sample{360, 10500}, Sample{390, 4400},
+                        Sample{-1, 4400}, Sample{371, 4400}, Sample{370, 9000}, Sample{320, 12000}}) {
+        r.y.skin_valid = sample.dc >= 0;
+        r.y.t_skin_dc = sample.dc;
+        r.tick(700);
+        CHECK(r.p.state == PIANO_CPS_CC && r.p.ibat_target_ma == sample.target);
+    }
+}
+
+static void mixedAndTaper() {
+    Pump mixed;
+    mixed.y.t_cool_dc = mixed.y.pack_dc[0] = 120;
+    mixed.cells(4459, 4000);
+    mixed.y.ibat_a_ma = 3000;
+    mixed.y.ibat_b_ma = 1000;
+    mixed.open();
+    mixed.tick(700);
+    CHECK(!mixed.s.cold_fv && mixed.p.state == PIANO_CPS_CV);
+    mixed.tick(500);
+    CHECK(mixed.p.ibat_target_ma == 3013 && !mixed.s.taper_polls);
+    mixed.cells(4460, 2999); // mixed CV 4473 - 13, not the all-cold 4493 - 13
+    mixed.tick(500);
+    CHECK(mixed.p.ibat_target_ma == 4320 && mixed.s.taper_polls == 1);
+
+    for (int warm : {344, 350}) {
+        Pump r;
+        r.y.soc_pct = r.y.soc_high_pct = 89;
+        r.y.t_cool_dc = r.y.pack_dc[0] = 344;
+        r.y.t_warm_dc = r.y.pack_dc[1] = warm;
+        r.cells(4527, 4000);
+        r.open();
+        r.tick(700);
+        CHECK(r.p.state == PIANO_CPS_CV && r.s.curve.stage == 3);
+        const int cutoff = warm == 350 ? 3500 : 3000;
+        for (int total : {cutoff - 1, cutoff, cutoff - 1, -1}) {
+            r.cells(4527, total);
+            r.tick(500);
+            CHECK(r.s.taper_polls == (total == cutoff - 1));
+        }
+        r.cells(4527, cutoff - 1);
+        for (int i = 1; i <= 3; ++i) {
+            r.tick(500);
+            CHECK(r.s.taper_polls == i && r.p.state == PIANO_CPS_CV);
+        }
+        r.tick(500);
+        r.stop(PIANO_CPS_EXIT_TAPER);
+        CHECK(r.p.latched && !r.s.chip_errors);
+    }
+}
+
 int main() {
     fullDuringRetry();
+    splitAndCrossing();
+    scenes();
+    mixedAndTaper();
     std::printf("session-stock: %u checks, %u failures\n", checks, failures);
     return failures != 0;
 }
