@@ -1,0 +1,44 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# This file alone can be copied to a new Mac. Everything else comes from main.
+set -euo pipefail
+umask 077
+die() { echo "$*" >&2; exit 1; }
+[ "$#" -le 1 ] || die 'usage: bootstrap [CHECKOUT]'
+command -v brew >/dev/null || die 'Install Homebrew and run its shellenv first. See docs/dev-on-tablet.md.'
+xcodebuild -version >/dev/null 2>&1 && xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1 &&
+  [ -d "$(xcrun -sdk macosx --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers" ] ||
+  die 'Select full Xcode with iOS and macOS platforms, accept its license and run first launch.'
+for tool in clang metal metallib; do
+  xcrun -sdk macosx --find "$tool" >/dev/null 2>&1 ||
+    die "Missing $tool. Install the Metal toolchain in Xcode Components."
+done
+
+export HOMEBREW_MAKE_JOBS=4 JOBS=4 CARGO_BUILD_JOBS=4
+missing=()
+for pkg in python@3.15 llvm gnu-sed bison ninja pkgconf mtools dtc zstd nasm mtoc acpica; do
+  [ -d "$(brew --prefix)/opt/$pkg" ] || missing+=("$pkg")
+done
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+if ! command -v rustup >/dev/null; then
+  missing+=(rustup)
+  export PATH="$(brew --prefix)/opt/rustup/bin:$PATH"
+fi
+if [ "${#missing[@]}" -gt 0 ]; then
+  nice -n 19 brew install "${missing[@]}"
+fi
+export PATH="$(brew --prefix python@3.15)/libexec/bin:$(brew --prefix)/bin:$PATH"
+if ! command -v ipsw >/dev/null; then nice -n 19 brew install blacktop/tap/ipsw; fi
+
+dest=${1:-$HOME/Developer/UniXNU-piano}
+if [ ! -e "$dest/.git" ]; then
+  if [ -z "${PIANO_GIT:-}" ]; then
+    read -rs -p 'Private Gitea clone URL (hidden): ' PIANO_GIT
+    echo
+  fi
+  git clone -q --branch main -- "${PIANO_GIT:?supply the clone URL}" "$dest" 2>/dev/null ||
+    die 'Clone failed. Check Gitea access, branch main and the destination.'
+fi
+unset PIANO_GIT
+cd "$dest"
+exec nice -n 19 python3 -B tooling/pipeline/setup-dev.py

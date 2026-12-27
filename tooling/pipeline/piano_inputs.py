@@ -23,11 +23,12 @@ def sources(site):
     names = {'home': str(Path.home()), 'repo': data['repo'], 'work': data['work']}
 
     def path(section, key):
-        value = os.environ.get(key) or data[section][key]
+        value = os.environ.get(key) or data.get(section, {})[key]
         for _ in range(2):  # site.toml permits {work} starting with {repo}
             value = re.sub(r'\{(\w+)\}', lambda m: names[m[1]], value)
         return Path(value).expanduser()
 
+    base_trust = Path(names['repo']) / 'out/inputs/kernel.macho.trustcache'
     result = {
         'k273/kc/kc273-mac17j.bin': path('kernel_env', 'K273_KC'),
         'k27/kc27.bin': path('collection_env', 'IOMFB_ABI_REFERENCE_KC'),
@@ -37,9 +38,17 @@ def sources(site):
         'kernel/baseline.tar': path('kernel_env', 'K27_BASELINE_DIR'),
         'k27-kext-sdk.tar': path('collection_env', 'PIANO_K27_SDK'),
         'piano-boot.dtb': path('inputs', 'piano-boot.dtb'),
-        'kernel.macho.trustcache': Path(names['repo']) / 'out/inputs/kernel.macho.trustcache',
+        'kernel.macho.trustcache': Path(data.get('env', {}).get('K273_BASE_TRUST', base_trust)),
     }
-    fw = Path(os.environ['PIANO_GPU_FW'])
+    # A test checkout may have a synthetic out/ir fixture. Take the shipped resource.
+    ir = os.environ.get('IR_LIB') or data.get('env', {}).get('IR_LIB')
+    if ir:
+        result['ir/irlib.bin'] = Path(ir)
+    else:
+        result['ir/irlib.bin'] = next(path('kit', 'base_kit').glob('*/live/staging/files/*/irlib.bin'), None)
+        if not result['ir/irlib.bin']:
+            raise SystemExit('Set IR_LIB to the full Piano Remote resource')
+    fw = path('env', 'PIANO_GPU_FW')
     gpu = json.loads((REPO / 'package/PianoA830/board/piano-gpu-firmware.json').read_text())
     for name in ['foursemi/piano/fs19xx.fsm', 'nanosic/piano/MCU_Upgrade.bin', 'qcom/sm8750/vpu35_4v.mbn',
                  'novatek/piano/novatek_nt36532_piano_fw_boe.bin', 'novatek/piano/novatek_nt36532_piano_fw_csot.bin',
@@ -48,7 +57,7 @@ def sources(site):
     result['firmware/npu.tar'] = fw / 'npu'
     for name in [AVB, MKBOOT + '/mkbootimg.py', MKBOOT + '/gki/generate_gki_certificate.py',
                  'release/boot/boot-profile.json', 'release/boot/boot-ram-maintenance.img']:
-        result['v110/' + name] = Path(os.environ['PIANO_V110']) / name
+        result['v110/' + name] = path('env', 'PIANO_V110') / name
     return result
 
 

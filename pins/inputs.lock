@@ -39,6 +39,10 @@
     "sha256": "bb9424138209bdee7e8e11e9a00eca7f103a4e715550be2b0f70c1a0245e0f19",
     "size": 12088
   },
+  "ir/irlib.bin": {
+    "sha256": "73d869280e2969d56cfef76250f8366297e563a874b3ecefa0787c8dabb1e969",
+    "size": 4094565
+  },
   "k27-kext-sdk.tar": {
     "sha256": "b57dfc6503762864b8ca9f59217a1bbeaac44c0e1eed2034b18cdbfd441c125d",
     "size": 13578240

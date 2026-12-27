@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Local fixtures only. No developer credentials, package downloads or hardware."""
 import http.server
+import importlib
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -91,6 +95,91 @@ class Store(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+
+
+class Bootstrap(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.setup = importlib.import_module('setup-dev')
+
+    def test_relocated_site_and_existing_private_env(self):
+        folder = self.root / "owner's folder"
+        folder.mkdir()
+        (folder / 'site.toml').write_text('ledgers = "{owner}/ledgers"\n[kit]\nmenu_icons = "{owner}/icons"\n')
+        config = self.root / 'config'
+        config.mkdir()
+        (config / 'env').write_text('untouched')
+        site = dict(env={'TEST_PATH': folder}, kernel_env={}, bundle_env={}, kit={'avbtool': 'from-pin'},
+                    inputs={'piano-boot.dtb': self.root / 'dtb'})
+        self.setup.add_owner(site, str(folder), self.root)
+        self.setup.configure(site, config)
+        self.assertEqual((config / 'env').read_text(), 'untouched')
+        for path in (config / 'build.env', config / 'build-site.toml'):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        data = tomllib.loads((config / 'build-site.toml').read_text())
+        self.assertEqual(data['kit'], dict(menu_icons=str(folder / 'icons'), avbtool='from-pin'))
+        self.assertEqual(data['inputs']['piano-boot.dtb'], str(self.root / 'dtb'))
+        subprocess.run(['bash', '-c', '. "$1/build.env" && test "$TEST_PATH" = "$2" && '
+                        'test "$PIANO_PIPELINE_CONFIG" = "$1/build-site.toml"', 'test', config, folder], check=True)
+
+    def test_clean_checkout_through_local_store(self):
+        setup = self.setup
+        store = self.root / 'store'
+        sample = self.root / 'source'
+        sample.write_bytes(b'fixture')
+        paths = {key: sample for key in ('kernel/ld-classic', 'kernel/reference.macho', 'piano-boot.dtb')}
+        for name, products in [('kernel/kdk.tar', ['include']), ('k27-kext-sdk.tar', setup.kernel.KEXT_HEADERS)]:
+            tree = paths[name] = self.root / name
+            for part in products:
+                directory = tree / ('headers' if name.startswith('k27') else '') / part
+                directory.mkdir(parents=True)
+                (directory / 'test.h').write_text('fixture')
+        with self.assertRaises(SystemExit):
+            inputs.pack(paths, store, {})
+        lock = self.root / 'inputs.lock'
+        lock.write_bytes((store / 'inputs.lock').read_bytes())
+        inputs.pack(paths, store, json.loads(lock.read_text()))
+        with mock.patch.dict(os.environ, HOME=str(self.root), PIANO_OWNER='', PIANO_STORE=str(store),
+                             PIANO_DEV_HOME=str(self.root / 'dev')), mock.patch.object(setup, 'LOCK', lock), \
+                mock.patch.object(setup, 'developer_tools', return_value={}), mock.patch.object(setup, 'upstreams'), \
+                mock.patch.object(setup, 'self_test') as check:
+            mask = os.umask(0o077)
+            self.addCleanup(os.umask, mask)
+            setup.main()
+            check.assert_called_once()
+            site = tomllib.loads((self.root / '.config/piano/build-site.toml').read_text())
+            self.assertEqual(Path(site['inputs']['piano-boot.dtb']).read_bytes(), b'fixture')
+            self.assertTrue(Path(site['env']['PIANO_K27_SDK']).is_dir())
+            self.assertEqual(site['kernel_env']['LD_CLASSIC_SHA256'], inputs.describe(sample)['sha256'])
+            self.assertEqual(site['collection_env']['KC_BASE'], site['kernel_env']['K273_KC'])
+            self.assertNotIn('pads', site)
+            check.reset_mock()
+            blob = store / inputs.describe(sample)['sha256']
+            blob.unlink()
+            blob.write_bytes(b'changed')
+            with self.assertRaisesRegex(SystemExit, 'SHA-256'):
+                setup.main()
+            check.assert_not_called()
+            self.assertEqual(Path(site['inputs']['piano-boot.dtb']).read_bytes(), b'fixture')
+
+    def test_bridge_respects_selected_tools_on_first_build(self):
+        script = HERE.parent / 'metal/nam-ssbo-range/build-env.sh'
+        subprocess.run(['/bin/bash', '-eu', '-c', '. "$1"; test "$DEVELOPER_DIR" = selected; test "$LLVM_AS" = assembler; '
+                        'test "${CARGO_NET_OFFLINE:-false}" = false; test "$PATH" = cargo/bin:llvm:bin',
+                        'test', script], env=dict(DEVELOPER_DIR='selected', LLVM_AS='assembler', LLVM_BIN='llvm',
+                                                  CARGO_HOME='cargo', PATH='bin'), check=True)
+
+    def test_upstream_recipes(self):
+        with mock.patch.object(self.setup, 'run') as run:
+            self.setup.upstreams(self.root)
+        fetches = [call.args for call in run.call_args_list if 'fetch' in call.args]
+        self.assertEqual([cmd[0] for cmd in fetches], ['translator', 'mesa'])
+        for cmd in fetches:
+            self.assertRegex(cmd[-1], r'^[a-f0-9]{40}$')
+        self.assertIn('rust-src', run.call_args_list[0].args)
 
 
 if __name__ == '__main__':
