@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: UniXNU-piano <noreply@unixnu-piano.invalid>
+Date: Sun, 27 Dec 2026 12:00:00 +0800
+Subject: [PATCH] k27 0188: the CPUs' and the GPU's slices of the system cache
+ are active from early boot
+
+Until a slice is active its traffic goes to the DRAM uncached. The CPUs'
+slice came up with the GPU driver, the GPU's on each of its starts, and
+the page-table walkers' and the write cache's never. Configure all of
+them, with the ADSP's island slice, once at early boot, before any kext
+starts the ADSP.
+
+All accesses use the broadcast-OR window and bank 0's own: the hypervisor
+does not grant the broadcast-AND window here.
+
+From yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+(kernel/patches/xnu-12377.121.6/local/arm64-activate-the-CPU-slices-of-the-
+system-cache.patch, arm64-activate-the-GPU-s-slices-of-the-system-cache.patch
+and arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch, APSL-2.0); Piano's
+differences are listed in piano_llcc_slices.h.
+
+SPDX-License-Identifier: APSL-2.0
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/osfmk/arm64/piano_llcc_slices.h b/osfmk/arm64/piano_llcc_slices.h
+new file mode 100644
+index 0000000..0b859e3
+--- /dev/null
++++ b/osfmk/arm64/piano_llcc_slices.h
+@@ -0,0 +1,113 @@
++/*
++ * SPDX-FileCopyrightText: 2026 yzddmr6
++ * SPDX-License-Identifier: APSL-2.0
++ *
++ * piano (k27 0188): the slices of the system cache (LLCC v6), configured once at early boot, before any kext starts the ADSP. Until
++ * a slice is active its traffic goes to the DRAM uncached, and nothing before the kernel activates one.
++ *
++ * From yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, kernel/patches/xnu-12377.121.6/local/
++ * arm64-activate-the-CPU-slices-of-the-system-cache.patch, arm64-activate-the-GPU-s-slices-of-the-system-cache.patch and
++ * arm64-align-LLCC-ISLAND1-views-with-llcc-qcom.patch. Piano's differences:
++ *  - Every access goes through the broadcast-OR window, but for the bank count, which only a bank's own window gives. Piano's
++ *    hypervisor does not grant the broadcast-AND window: its first load aborted the tablet. A write through the OR window reaches
++ *    every bank and a read is the OR of the banks, so "no bank inactive" is read directly, and it is what the end is judged on.
++ *  - ISLAND1 is a row of the same table, all four attributes written, as the ADSP's starter wrote them on this tablet.
++ *  - The CPUs' slice does not allocate on their writes: with the bit set Geekbench's multi-core score fell from 7121 to 6613.
++ *  - The replacement-policy bits of each slice are cleared, as Linux does for slices that name none.
++ *
++ * The host test (UniXNU-piano tooling/k27/piano-pm/test_piano_llcc_slices.c) compiles this file on a model of the banks.
++ */
++#ifndef PIANO_LLCC_SLICES_H
++#define PIANO_LLCC_SLICES_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* sm8750.dtsi's system-cache-controller, reg-names llcc_broadcast_base and llcc0_base; the offsets are llcc-qcom.c's for v6. */
++#define PIANO_LLCC_OR_PA        0x26800000ULL
++#define PIANO_LLCC_BANK0_PA     0x24800000ULL
++#define PIANO_LLCC_COMMON       0x64000u        /* HW_INFO; COMMON_STATUS0 at +0xc has the bank count in bits 31:28 */
++#define PIANO_LLCC_MAP_BYTES    0x4000u         /* a kernel page */
++#define PIANO_LLCC_POLL_US      100             /* llcc-qcom.c LLCC_STATUS_READ_DELAY */
++
++#define PIANO_LLCC_ACTIVE       (1u << 0)
++#define PIANO_LLCC_INACTIVE     (1u << 1)
++#define PIANO_LLCC_COMPLETE     (1u << 4)
++
++/* llcc-qcom.c sm8750_data: ISLAND1, the slices Linux activates at probe that something here uses, and the GPU's two. */
++static const struct piano_llcc_slice {
++	const char *name;
++	uint32_t id, kib, reserved, bonus, priority;
++	bool fixed, write_scid, write_cacheable, activate;
++} piano_llcc_slices[] = {
++	{ "ISLAND1", 12, 7936, 0x7fffffffu, 0, 7, .fixed = true },      /* the ADSP activates it */
++	{ "CPUSS", 1, 5120, 0, 0xffffffffu, 1, .activate = true },
++	{ "GPU", 9, 5632, 0, 0xffffffffu, 1, .fixed = true, .write_scid = true, .write_cacheable = true, .activate = true },
++	{ "GPUHTW", 11, 512, 0, 0xffffffffu, 1, .fixed = true, .activate = true },
++	{ "MMUHWT", 18, 768, 0, 0xffffffffu, 1, .fixed = true, .activate = true },
++	{ "WRCACHE", 31, 512, 0, 0xffffffffu, 1, .fixed = true, .activate = true },
++};
++
++static inline void
++piano_llcc_write(uintptr_t at, uint32_t value)
++{
++	ml_io_write32(at, value);
++	__builtin_arm_dsb(DSB_SY);
++}
++
++/* Thread context, once. The slices (a bit per SCID) that are active on every bank afterwards. */
++static uint32_t
++piano_llcc_program(void)
++{
++	const uintptr_t any = ml_io_map_unmappable(PIANO_LLCC_OR_PA, PIANO_LLCC_COMMON + PIANO_LLCC_MAP_BYTES, VM_WIMG_IO);
++	const uintptr_t bank0 = ml_io_map_unmappable(PIANO_LLCC_BANK0_PA + PIANO_LLCC_COMMON, PIANO_LLCC_MAP_BYTES, VM_WIMG_IO);
++	const uint32_t version = ml_io_read32(any + PIANO_LLCC_COMMON);
++	const uint32_t banks = version >> 24 >= 6 && version != 0xffffffffu ? ml_io_read32(bank0 + 0xc) >> 28 : 0;
++	uint32_t active = 0;
++
++	if (banks == 0) {
++		printf("piano-pm: LLCC version %#x is older than v6 or has no banks: no slice configured\n", version);
++	}
++	for (unsigned i = 0; banks != 0 && i < sizeof(piano_llcc_slices) / sizeof(piano_llcc_slices[0]); i++) {
++		const struct piano_llcc_slice *s = &piano_llcc_slices[i];
++		const uintptr_t control = any + 0x1000u * s->id, attr = any + 0x41000u + 64u * s->id;
++		const uint32_t found = ml_io_read32(control + 4);
++		uint32_t us = 0, status;
++
++		if (!s->activate && (found & PIANO_LLCC_ACTIVE)) {
++			printf("piano-pm: LLCC %s (SCID %u) is in use: left as it is\n", s->name, s->id);
++			continue;
++		}
++		piano_llcc_write(attr + 0x00, s->reserved);
++		piano_llcc_write(attr + 0x08, s->bonus);
++		piano_llcc_write(attr + 0x10, (s->fixed ? 1u << 8 : 0) | s->priority << 12);
++		piano_llcc_write(attr + 0x14, s->kib * 1024u / banks / 64u);
++		/* A bit per slice: WRS_EN, WRS_CACHEABLE_EN, then STALE_EN, STALE_CAP_EN, MRU0, MRU1 and ALLOC0..3. */
++		for (uint32_t word = 0; word < 10; word++) {
++			const uintptr_t at = any + (word < 2 ? 0x42080u + 8 * word : 0x42008u + 8 * (word - 2));
++			const bool set = (word == 0 && s->write_scid) || (word == 1 && s->write_cacheable);
++			piano_llcc_write(at, (ml_io_read32(at) & ~(1u << s->id)) | (uint32_t)set << s->id);
++		}
++		if (!s->activate) {
++			continue;       /* piano_llcc_island_ok() reads it back */
++		}
++		piano_llcc_write(control, 1u << 1 | 1u << 0);           /* activate, trigger */
++		piano_llcc_write(control, 1u << 1);
++		/* A bank has completed, and none is inactive. */
++		while (((status = ml_io_read32(control + 4)) & (PIANO_LLCC_COMPLETE | PIANO_LLCC_INACTIVE | PIANO_LLCC_ACTIVE)) !=
++		    (PIANO_LLCC_COMPLETE | PIANO_LLCC_ACTIVE) && us < PIANO_LLCC_POLL_US) {
++			delay(1);
++			us++;
++		}
++		if ((status & (PIANO_LLCC_INACTIVE | PIANO_LLCC_ACTIVE)) == PIANO_LLCC_ACTIVE) {
++			active |= 1u << s->id;
++		}
++		printf("piano-pm: LLCC %s (SCID %u) %u KiB: status %#x -> %#x after %u us\n", s->name, s->id, s->kib, found, status, us);
++		piano_llcc_write(control + 8, 1);                       /* clear the completion */
++	}
++	ml_io_unmap(bank0, PIANO_LLCC_MAP_BYTES);
++	ml_io_unmap(any, PIANO_LLCC_COMMON + PIANO_LLCC_MAP_BYTES);
++	return active;
++}
++
++#endif /* PIANO_LLCC_SLICES_H */
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index f0f7eae..125e6f6 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -261,24 +261,29 @@ piano_rpmh_line(char *buf, size_t len)
+  * The LLCC island check, before any ss3. Ubuntu on this tablet found that with the island slice's ways only as bonus ways (the
+  * upstream SM8750 table), every system sleep that reached CX collapse reset the SoC (PS_HOLD), and that reserving them (the
+  * downstream table) cured it (UniXNU-piano docs/ubuntu-history/kernel.md §2.2; the facts of its llcc-qcom change, GPL, read
+- * as data only). Natively nothing programs the LLCC slices, so the boot chain's table applies. LLCC v6 (SM8750): slice n's
++ * as data only). piano_llcc_slices.h programs the slices, this reads ISLAND1's back. LLCC v6 (SM8750): slice n's
+  * TRP_ATTR0 (reserved ways) at 0x41000 + 64 n and TRP_ATTR1 (bonus ways) at +8, through the broadcast base 0x26800000;
+- * ISLAND1 is SCID 12 and needs reserved ways 0x7fffffff and no bonus ways. Read only.
++ * ISLAND1 is SCID 12 and needs reserved ways 0x7fffffff and no bonus ways.
+  */
+ #define PIANO_LLCC_BROADCAST    0x26800000ULL
+ #define PIANO_LLCC_TRP_ATTR     0x41000ULL
+ #define PIANO_LLCC_ISLAND1      12
+ 
++#include <machine/machine_routines.h>    /* ml_io_read32, for the next */
++#include <arm64/piano_llcc_slices.h>     /* k27 0188 */
++
+ static int piano_llcc_island = -1;   /* -1 not read, 0 not reserved, 1 reserved */
+ static uint32_t piano_llcc_res, piano_llcc_bonus;
++static uint32_t piano_llcc_active;    /* k27 0188: the slices active on every bank, a bit per SCID */
+ static uint32_t piano_llcc_override;  /* piano-llcc-island-ok=1: ss3 even so (an experiment that may reset the SoC) */
+ static volatile uint32_t *piano_llcc_trp;   /* k27 0064: the TRP_ATTR page, kept for the readings at each decision */
+ 
+-/* The boot reading (thread context: the first call maps the window and logs it). */
++/* The boot reading (thread context: the first call programs the slices, maps the window and logs it). */
+ static bool
+ piano_llcc_island_ok(void)
+ {
+ 	if (piano_llcc_island < 0) {
++		piano_llcc_active = piano_llcc_program();
+ 		volatile uint32_t *trp = (volatile uint32_t *)ml_io_map(PIANO_LLCC_BROADCAST + PIANO_LLCC_TRP_ATTR, 0x1000);
+ 		piano_llcc_trp = trp;
+ 		if (trp == NULL) {
+@@ -297,6 +302,16 @@ piano_llcc_island_ok(void)
+ 	return piano_llcc_island == 1 || piano_llcc_override == 1;
+ }
+ 
++/* k27 0188: every native boot, whatever the idle and sleep arguments are; the kexts, and with them the ADSP, start later. */
++static void
++piano_llcc_init(void)
++{
++	if (ml_psci_conduit == PIANO_CONDUIT_SMC) {
++		(void)piano_llcc_island_ok();
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_llcc_init);
++
+ /* ==== k27 0064 begin: the LLCC island at each decision ==== */
+ /*
+  * piano-llcc-island-live=1: ss3 is decided on the two words read at that decision, not on the boot reading above (which comes
+@@ -383,11 +398,12 @@ static size_t
+ piano_llcc_line(char *buf, size_t len)
+ {
+ 	if (!piano_llcc_live) {
+-		return (size_t)snprintf(buf, len, "LLCC island %s", piano_llcc_island < 0 ? "not read" :
++		return (size_t)snprintf(buf, len, "LLCC slices %#x active, island %s", piano_llcc_active, piano_llcc_island < 0 ? "not read" :
+ 		           piano_llcc_island ? "reserved" : "not reserved");
+ 	}
+ 	const int seen = os_atomic_load(&piano_llcc_live_seen, relaxed);
+-	return (size_t)snprintf(buf, len, "LLCC island %s (live: %llu reads, %llu reserved, last %#x/%#x; boot %s)", seen < 0 ?
++	return (size_t)snprintf(buf, len, "LLCC slices %#x active, island %s (live: %llu reads, %llu reserved, last %#x/%#x; boot %s)",
++	           piano_llcc_active, seen < 0 ?
+ 	           "not read yet" : seen ? "reserved" : "not reserved", os_atomic_load(&piano_llcc_live_reads, relaxed),
+ 	           os_atomic_load(&piano_llcc_live_reserved, relaxed), os_atomic_load(&piano_llcc_live_res, relaxed),
+ 	           os_atomic_load(&piano_llcc_live_bonus, relaxed), piano_llcc_island < 0 ? "not read" : piano_llcc_island ? "reserved" :
