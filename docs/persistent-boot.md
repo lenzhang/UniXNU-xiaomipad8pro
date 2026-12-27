@@ -333,11 +333,15 @@ NAS: the store region takes about 8 minutes to export and as long to read back; 
 ### 5. The session (main session, with the tablet)
 
 `tooling/persist/maint-session.py` runs the steps (`--list` describes each; `--dry-run` prints every command and sends nothing).
-Commands reach the maintenance image's root shell through `tooling/native/maint-shell.py` (`PIANO_MAINT_HOST`); the tablet side is
-`tooling/persist/tablet.sh`, which the host serves (HTTP on the USB-link address, a fixed list of files, sha256 checked) together
-with the images; exports come back to a one-shot TCP receiver on the same address (ports 8000 and 9000; the Mac's application
-firewall is off, else allow python3). Long jobs run detached on the tablet (`setsid`) and are polled. State:
-`out/persistent/session/state.json`. Expect about 4 s per tablet command (maint-shell.py's login).
+With `--serial` the session drives the tablet over the installer's USB serial port (`tooling/installer/transport.py`), found by the
+tablet's serial number on macOS and Linux (`--port DEVICE` picks one by hand): commands, `tooling/persist/tablet.sh`, the images it
+writes and the region backups, in 4 MiB pieces that are checked one by one. A damaged piece is asked for again, and after a pulled
+cable the session goes on at the piece it was at. On Linux, install `tooling/installer/70-unixnu-piano-installer.rules` once; the
+session says how. Only the bulk streams (the stores, `linux_rootfs`, a root image) use the network link: the host serves them (HTTP
+on the USB-link address, a fixed list of files, sha256 checked), and exports come back to a one-shot TCP receiver on the same
+address (ports 8000 and 9000; the Mac's application firewall is off, else allow python3). The pinned stock image and a Maintenance
+OS without the serial port take everything over that link, commands through `tooling/native/maint-shell.py` (`PIANO_MAINT_HOST`,
+about 4 s each). Long jobs run detached on the tablet (`setsid`) and are polled. State: `out/persistent/session/state.json`.
 
 ```sh
 P=tooling/persist/maint-session.py
@@ -1087,6 +1091,9 @@ the stock image boots as always.
   (`PIANO_DEVICE_IP=10.80.<b2>.<(b3&fc)+2>`, `PIANO_HOST_IP=…+1`, MACs `02:00:00:<b2>:<b3&fe>`/`<b3|1>`) and usb-diag's own
   `/24`/subnet lines to the `/30`. `prepared.json` records the stock and prepared sha256; the gate refuses a tampered image or
   another serial's record and re-prepares from the pinned stock instead.
+- The installer's serial port is put beside the network link (`tooling/installer/maintenance/`): `usb-diag` makes one gadget with
+  both and binds it once, `installer-channel` starts `installer-server` on every open of `/dev/ttyGS0`. An image prepared with other
+  versions of these files is prepared again.
 - Two concurrent maintenance sessions then share no IP, no MAC and no TCP: each host binds its HTTP server (default port 8000)
   on its own `/30` address. Per-unit env (`~/.config/piano/<serial>/env`) sets `PIANO_MAINT_HOST=<the unit's .2>`; the tablet's
   DHCP lease is the `.1`, and `--http-port`/`--nc-port` stay as escape hatches.
