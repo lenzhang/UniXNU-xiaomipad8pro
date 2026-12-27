@@ -1,0 +1,1 @@
+| `package/PianoVideo/vt/PianoVideoNal.h` | BSD-2-Clause-Patent, Copyright (c) 2026 Leo Zhang | yzddmr6/onepluspad-2pro-macos `8ba1bacd308cd8c9f370867ffa0f331450a854c4`, `drivers/soc/video/vt/Sm8750VideoNal.h`. Adapted picture, set storage and byte walks for Piano's short AVC lengths and bounded in-place CRA edit on the copy. Origin and licence in `package/PianoVideo/vt/`. |
