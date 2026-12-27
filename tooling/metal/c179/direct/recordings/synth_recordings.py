@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Writes the synthetic front-end recordings (PFR1, see FrontendRecord.hpp) that stand in for tablet recordings.
 
-usage: synth_recordings.py OUTDIR [NAME ...]     NAME: vectorkit-fence-every-encoder, ws-loginwindow (default: both)
+usage: synth_recordings.py OUTDIR [NAME ...]     NAME: vectorkit-fence-every-encoder, vectorkit-pair, ws-loginwindow (default: all)
 
 vectorkit-fence-every-encoder (Maps on the Step 3.6.92 boot, 12-23: R92/mapsdiag direct.txt, 1393 command buffers,
 1364 of them gpu_submissions=4 tile_transfer_bytes=629145600 merged_passes=0; the shape of dm-187 on the Maps fix
@@ -11,6 +11,8 @@ depth/stencil target, clear->store, load->store, load->store and a drawless load
 indexed draws and 18 plain draws (287); every encoder binds vertex and uniform buffers and a sampled 256x256 tile
 texture and updates the pass fence after its fragment stage just before it ends (VectorKit's
 ggl::MetalDeviceContextPass destructor); presentDrawable; ~17 frames per second.
+
+vectorkit-pair: only the first two encoders of one such frame. Both store and update the fence. No present.
 
 ws-loginwindow (WindowServer at the idle login window on the first v6 boot, 12-23: ANALYSIS-v6-capture-black-1223.md:
 display holds taken ~70/s with 8 slots, at most one outstanding, full-screen 3200x2136 panel): per frame three command
@@ -59,8 +61,8 @@ def tex(w, ident, fmt, width, height, samples=1, usage=USAGE_RT, storage=PRIVATE
     w("tex", ident, TEX2DMS if samples > 1 else TEX2D, fmt, width, height, 1, 1, 1, samples, usage, storage, ios)
 
 
-def vectorkit(frames=60):
-    w = Writer("Maps", "vectorkit-fence-every-encoder")
+def vectorkit(frames=60, *, encoders=4):
+    w = Writer("Maps", "vectorkit-pair" if encoders == 2 else "vectorkit-fence-every-encoder")
     q = w.id(); w("queue", q)
     color, depth, tile = w.id(), w.id(), w.id()
     tex(w, color, BGRA8, 2048, 1536, samples=4)
@@ -80,7 +82,7 @@ def vectorkit(frames=60):
     for f in range(frames):
         cb = w.id(); w("cb", cb, q)
         drawable = drawables[f % 3]
-        for i in range(4):
+        for i in range(encoders):
             enc += 1
             e = f"e{enc}"
             load = LOAD_CLEAR if i == 0 else LOAD_LOAD
@@ -99,7 +101,8 @@ def vectorkit(frames=60):
                     w(e, "draw", TRIANGLE, 0, 3, 1)
             w(e, "ufence", fence, STAGE_FRAGMENT)
             w(e, "end")
-        w("present", cb)
+        if encoders == 4:  # Only the fourth encoder resolves into the drawable.
+            w("present", cb)
         w("commit", cb, 0, int(f * 1e6 / 17))
     return w.text()
 
@@ -189,7 +192,8 @@ def ws_loginwindow(frames=600):
     return w.text()
 
 
-RECORDINGS = {"vectorkit-fence-every-encoder": vectorkit, "ws-loginwindow": ws_loginwindow}
+RECORDINGS = {"vectorkit-fence-every-encoder": vectorkit, "vectorkit-pair": lambda: vectorkit(1, encoders=2),
+              "ws-loginwindow": ws_loginwindow}
 
 
 def main(argv):

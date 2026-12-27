@@ -40,6 +40,7 @@
 
 @interface NSObject (FrontendReplayDirectInit)
 - (instancetype)initWithAcceleratorPort:(uint32_t)port;
+- (uint64_t)globalTraceObjectID;
 @end
 
 namespace {
@@ -862,7 +863,8 @@ int main(int argc, char** argv)
             [[tail renderCommandEncoderWithDescriptor:pass] endEncoding];
             [tail commit];
             [tail waitUntilCompleted];
-            std::printf("replay-tail status=%ld\n", long(tail.status));
+            std::printf("replay-tail status=%ld render_cb=%llu\n", long(tail.status),
+                        (unsigned long long)[(id)tail globalTraceObjectID]);
         }
         std::fflush(stdout);
     }

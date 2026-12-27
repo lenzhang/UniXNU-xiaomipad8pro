@@ -61,12 +61,16 @@ before it is copied anywhere public anyway.
 
 ## Maps render-pass counter
 
-Use the fixed four-encoder stream to exercise the merge itself. All three boundaries
-can merge even though every encoder updates a fence. The generated recording has
-60 frames, so expect 180 merges.
+Replay the first two encoders of the Maps recording to check that one merge
+produces one GPU submission. The full recording has 60 four-encoder frames,
+so expect 180 merges. Every encoder updates a fence. The separate statistics
+probe at the end of the run contributes no recorded submissions.
 
 ```sh
-tooling/metal/c179/direct/frontend-replay.sh synthetic:vectorkit-fence-every-encoder . --fast --expect 'merged_passes==180'
+tooling/metal/c179/direct/frontend-replay.sh synthetic:vectorkit-pair . --fast \
+    --expect 'render_encoders==2' --expect 'merged_passes==1' --expect 'gpu_submissions==1' --expect 'host_render_passes==1'
+tooling/metal/c179/direct/frontend-replay.sh synthetic:vectorkit-fence-every-encoder . --fast \
+    --expect 'merged_passes==180' --expect 'gpu_submissions==60'
 ```
 
 For a saved Maps smoke log, run `python3 tooling/metal/c179/direct/tools/maps_pass_merge.py rpass-maps-open.txt 1`

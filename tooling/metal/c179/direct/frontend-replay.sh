@@ -8,7 +8,7 @@
 #
 # usage: frontend-replay.sh RECORDING TREE [--fast] [--keep DIR] [--record-to DIR] [--expect 'NAME OP VALUE' ...]
 #   RECORDING  a .pfr file, or synthetic:NAME (recordings/synth_recordings.py: vectorkit-fence-every-encoder,
-#              ws-loginwindow)
+#              vectorkit-pair, ws-loginwindow)
 #   TREE       a source tree built with the producer recipe (its bundle in TREE/out/metal-unified/pure-direct, named
 #              after TREE's ABI by plugin-name.py, and TREE/out/direct-a830/arm64e beside its mesa sources);
 #              DIRECT_BUNDLE / DIRECT_A830_BUILD override the two paths. The interposer and the mock kernel are

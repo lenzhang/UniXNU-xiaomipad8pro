@@ -27,6 +27,7 @@ def analyze(text):
     failures = Counter()
     direct_failures = Counter()
     cb_rows = []
+    tail_cb = None
     hold = None
     batch = {}
     host = {}
@@ -56,6 +57,8 @@ def analyze(text):
                 failures[m[2]] += int(m[1])
         elif line.startswith("replay-host "):
             host = fields(line)
+        elif line.startswith("replay-tail "):
+            tail_cb = fields(line).get("render_cb")
         elif "native-metal direct: render_cb=" in line:
             cb_rows.append(fields(line.split("native-metal direct: ", 1)[1]))
         elif "display_hold_lifecycle " in line:
@@ -82,6 +85,10 @@ def analyze(text):
     if out["sync_commits"] and out["swaps_named"] == 0:
         for key in ("taken", "refused", "unshown"):
             out[f"holds_{key}"] = "n/a (the recording names no swaps)"
+    # The extra clear that triggers the batch log is outside the recording. Its
+    # worker may print before the tail marker. A recorded clear also has zero draws.
+    if tail_cb is not None:
+        cb_rows = [row for row in cb_rows if row["render_cb"] != tail_cb]
     out["render_cb_lines"] = len(cb_rows)
     for key in ("merged_passes", "gpu_submissions", "tile_transfer_bytes", "tile_transfer_events", "kernel_submits",
                 "chunks", "ib_retries", "kernel_waits"):

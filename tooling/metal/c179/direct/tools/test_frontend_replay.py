@@ -55,6 +55,20 @@ class AnalyzerTest(unittest.TestCase):
         self.assertEqual(out["failure_details"], {"PianoA830 render WaitFence: Unknown error -536870186": 1})
         self.assertEqual(len(out["direct_failure_lines"]), 1)
 
+    def test_maps_pair_excludes_stats_tail(self):
+        # First two encoders of vectorkit-fence-every-encoder, then the replay host's own clear.
+        log = """\
+native-metal direct: render_cb=20 draws=260 gpu_submissions=1 merged_passes=1 pass_end_last=1
+replay-result program=Maps command_buffers=1 render_encoders=2 failed=0 not_completed=0 unknown_lines=0 missing_refs=0
+replay-host renders=1
+native-metal direct: render_cb=26 draws=0 gpu_submissions=1 merged_passes=0 pass_end_last=1
+replay-tail status=4 render_cb=26
+"""
+        out = analyzer.analyze(log)
+        self.assertEqual(analyzer.check(out, ["render_encoders==2", "merged_passes==1", "gpu_submissions==1",
+                                              "pass_end_last==1", "host_render_passes==1"]), [])
+        self.assertEqual(out["gpu_submissions_per_cb"], {"1": 1})
+
     def test_gate(self):
         out = analyzer.analyze(LOG)
         problems = analyzer.check(out, ["merged_passes>0", "gpu_submissions<=4", "pass_end_fence==0", "nope>1"])
@@ -112,7 +126,7 @@ class SyntheticTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(synth.main(["synth", d]), 0)
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
-                             ["vectorkit-fence-every-encoder.pfr", "ws-loginwindow.pfr"])
+                             ["vectorkit-fence-every-encoder.pfr", "vectorkit-pair.pfr", "ws-loginwindow.pfr"])
 
 
 def recording(*frames):
