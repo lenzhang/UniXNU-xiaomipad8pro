@@ -65,7 +65,8 @@ inline IntfSample sampleIntf(Rd rd)
 }
 
 template <class Rd, class Wr, class DelayUs>
-inline Outcome stop(Rd rd, Wr wr, DelayUs delayUs, bool gateOpen, const char *gateWhy, State &st)
+inline Outcome stop(Rd rd, Wr wr, DelayUs delayUs, bool gateOpen, const char *gateWhy, State &st,
+                    uint32_t frameUs = kConfirmWindowUs)
 {
   Outcome out;
   ++st.seq; st.stoppedMask = 0; st.stopped = false;
@@ -77,13 +78,14 @@ inline Outcome stop(Rd rd, Wr wr, DelayUs delayUs, bool gateOpen, const char *ga
   for (int i = 0; i < 2; ++i)
     if (mask & (1u << i)) wr(kIntfStride * uint32_t(i) + kIntfTe, 0u);
   out.wroteMask = mask;
-  for (uint32_t ms = 0; mask && ms < kPollMaxMs; ++ms) {
+  const uint32_t frameMs = (frameUs + 999) / 1000;
+  for (uint32_t ms = 0; mask && ms < (frameMs > kPollMaxMs ? frameMs : kPollMaxMs); ++ms) {
     delayUs(1000u);
     const IntfSample s = sampleIntf(rd);
     if (!(s.st[0] & 1u) && !(s.st[1] & 1u)) break;
   }
   const IntfSample b = sampleIntf(rd);
-  delayUs(kConfirmWindowUs);
+  delayUs(frameUs);
   const IntfSample c = sampleIntf(rd);
   out.after = c;
   if (!engineStill(b, c, 0) || !engineStill(b, c, 1)) {

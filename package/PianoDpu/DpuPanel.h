@@ -345,7 +345,7 @@ Sent sendDcs(Io &io, uint8_t command, const Options &o, bool commandOnly = false
 // hung wake DCS).
 struct Replay {
   bool attempted = false;
-  unsigned sent = 0, wanted = 0;
+  unsigned sent = 0, wanted = 0, stores = 0;
   int failedAt = -1;   // the first record that did not go out (-1: all of them did)
   Sent fail;           // that transfer, when there was one
   bool ok() const { return attempted && failedAt < 0; }
@@ -396,6 +396,7 @@ Replay sendOnCommand(Io &io, const Options &o)
       rp.fail = s;
       return rp;
     }
+    rp.stores += s.stores;
     ++rp.sent;
     at += len;
   }

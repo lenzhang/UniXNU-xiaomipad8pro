@@ -35,3 +35,37 @@ The existing Piano sources retain their own licences.
   `de536ad5426f6c4abce04eb0b3dcf024d15e798e`,
   `b3565354a03c48b915dce9fc6b4e486de4445f5e`,
   `460974573f0a562a165a059e622b5a2c3cccced3`.
+* `drivers/soc/display/Sm8750Dpu/DpuSlices.cpp` (earlier
+  `drivers/soc/display/PianoDpu/DpuSlices.cpp`) to
+  `package/PianoDpu/{DpuSuspend.h,DpuColdKernel.inc,DpuSlices.cpp,tests/cold-model.h,tests/cold-suspend.cpp.in,tests/test_cold_suspend.py}`.
+  System sleep actions, selected PLL and host recovery, shared MMCX sleep and wake votes,
+  scanout ordering and verified colour replay. Piano uses the paused flip path, its
+  per-attempt k27 sleep set and its own DDR and Night Shift workers. The model in
+  `tests/cold-model.h` is split from the cold-path test above. Revisions
+  `6d8ace2c1179a14febdf80153844ad3e39e3db91`,
+  `91a7d6bc0cb22bc42c71e98abb29658dd4ebbde9`,
+  `114611525c3dab9bff4d9c29f8cca4fa0e7de0d7`,
+  `133453ff7d9a7a4b29ee75c71effa65cbccf78c1`,
+  `a77b17dda5b40addfdd8f48d804d3cee4eeeeed3`,
+  `8f022a6d59d496744cc7b7cc4c028e93f03dd621`,
+  `b7e429b798cc377f6ea12c61c8b7da6e5e59f69d`,
+  `2a29c53109af2750de98f9eeaf2e0eb3716d8901`,
+  `52f92401cd15c12045fc8069248e4835e611e67b`,
+  `f16db3751a2ec35637ee72e19282e0fe8b84c863`,
+  `58672e490747a3ea2b39a358ebef879c54c54336`,
+  `1005031379c1f384fd4d13e76e45047933ab3ddc`,
+  `e3ed9db8fea59b617fc43c6990c09a34c02b0f54`,
+  `3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec`,
+  `f86b27f8ade88c58b5b5153cf5a9620025fb60f1`,
+  `b3565354a03c48b915dce9fc6b4e486de4445f5e`,
+  `460974573f0a562a165a059e622b5a2c3cccced3`.
+* `drivers/board/erhai/backlight/Backlight.cpp`, `drivers/board/erhai/backlight/BacklightLogic.h`
+  and `drivers/board/erhai/backlight/tests/backlight.cpp` to the sleep and unblank
+  sequence in `package/PianoBacklight/Ktz8866.h`, `package/NativeGopDisplay/NativeGopDisplay.cpp`
+  and `package/PianoDpu/tests/cold-suspend.cpp.in`. Synchronous dual-lamp shutdown and
+  dark wake tests adapted to Piano's existing KTZ8866 bus and display power gate.
+  Revisions `9537d329dace36ccdd69d6aa5f039fc631e6b9d3`,
+  `c8878114fe7d28ac53229d14e18b0d32918d475c`,
+  `1005031379c1f384fd4d13e76e45047933ab3ddc`.
+  Backlight.cpp credits Leo Zhang's ErhaiBacklight, lenzhang/UniXNU-xiaomipad8pro
+  `3365412ecd7bfe63fd7a7c83e309a25c8bec6119`. No Erhai board data is used.
