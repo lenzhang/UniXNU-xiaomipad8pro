@@ -5,18 +5,20 @@ table, pad1's own EFI volume, an HFSX Shared and a boot LUN, against tooling/pip
 it is run by hand:
 
   rehearse.py --maint DIR --store STORE --esp ESP.img --boot-a BOOT.img --key PUBLIC.pem --cache DEBS
-               --work DIR [--cuts N]
+               --work DIR [--cuts N] [--every-write]
 
 The first run is timed; then N runs are killed at evenly spaced times (QEMU's process ends: what Linux had not flushed is lost) and
 finished by a second one. After each: every partition but esp, shared_data and boot_a is untouched, the menu starts a whole
-version. Only the network is not the tablet's: the virtual card stands for the Wi-Fi."""
+version. --every-write logs one run's writes and looks at the EFI volume after each. Only the network is not the tablet's: the virtual card stands for the Wi-Fi."""
 import argparse
+import array
 import gzip
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,7 +52,9 @@ START = f'''#!/bin/sh
 while read -r module; do insmod "$module" 2>/dev/null; done </etc/piano-update-modules
 python3 -c "
 import sys; sys.path.insert(0, '/usr/lib/piano-update'); sys.argv = ['updater.py', 'run']
-import updater; updater.CONTROLLER = '{PCIE}'; updater.main()" 2>&1 | while read -r l; do echo "UPDATER $l"; done >/dev/console
+import updater; updater.CONTROLLER = '{PCIE}'
+updater.Screen.choose = lambda self, title, choices: print('menu:', title, '->', choices[0]) or 0
+updater.main()" 2>&1 | while read -r l; do echo "UPDATER $l"; done >/dev/console
 sync; reboot -f
 '''
 
@@ -109,12 +113,17 @@ def overlay(args, work, url):
     return paths
 
 
-def boot(args, work, disks, initrd, kill_after=None, log=None):
+def boot(args, work, disks, initrd, kill_after=None, log_to=None):
     """One start of the maintenance system; (seconds, its lines). KILL_AFTER seconds end it as a power cut would."""
     command = ['nice', 'qemu-system-aarch64', '-M', 'virt', '-accel', 'hvf', '-cpu', 'host', '-smp', '2', '-m', '4096', '-nographic',
                '-no-reboot', '-kernel', args.maint / 'Image', '-initrd', initrd, '-nic', 'user,model=virtio-net-pci',
                '-append', (args.maint / 'cmdline.txt').read_text().strip().replace('ttyMSM0,115200n8', 'ttyAMA0')]
     for i, disk in enumerate(disks):
+        if log_to and i == 0:
+            command += ['-blockdev', f'driver=file,node-name=f0,filename={disk}', '-blockdev', f'driver=file,node-name=l0,filename={log_to}',
+                        '-blockdev', f'driver=blklogwrites,node-name=d0,file=f0,log=l0,log-sector-size={B}',
+                        '-device', f'virtio-blk-pci,drive=d0,logical_block_size={B},physical_block_size={B}']
+            continue
         command += ['-drive', f'file={disk},if=none,id=d{i},format=raw,cache=writeback,discard=ignore',
                     '-device', f'virtio-blk-pci,drive=d{i},logical_block_size={B},physical_block_size={B}']
     start = time.monotonic()
@@ -166,12 +175,98 @@ def judge(work, disks, before, after):
     return version(entries[menu['boot']['default']]), rollback and version(rollback), boot_a.hexdigest(), files
 
 
+class Fat:
+    """The directory tree of the EFI volume at START of an open image: cheap enough to look at after every write."""
+    def __init__(self, f, start):
+        self.f, self.start = f, start
+        head = self.at(0, 512)
+        self.size = int.from_bytes(head[11:13], 'little')
+        self.cluster = head[13] * self.size
+        fats, blocks = head[16], int.from_bytes(head[36:40], 'little')
+        self.fat = int.from_bytes(head[14:16], 'little') * self.size
+        self.data = self.fat + fats * blocks * self.size
+        self.root = int.from_bytes(head[44:48], 'little')
+
+    def at(self, offset, size):
+        self.f.seek(self.start + offset)
+        return self.f.read(size)
+
+    def content(self, cluster, table):
+        parts = []
+        while 2 <= cluster < 0x0ffffff8:
+            parts.append(self.at(self.data + (cluster - 2) * self.cluster, self.cluster))
+            cluster = table[cluster] & 0x0fffffff
+        return b''.join(parts)
+
+    def tree(self):
+        """({short path: (first cluster, bytes)}, [directories whose cluster is not theirs yet])."""
+        table = array.array('I', self.at(self.fat, self.data - self.fat))
+        files, bad, todo = {}, [], [('', self.root)]
+        while todo:
+            path, cluster = todo.pop()
+            data = self.content(cluster, table)
+            if path and data[:11] != b'.          ':
+                bad.append(path)
+                continue
+            for at in range(0, len(data), 32):
+                e = data[at:at + 32]
+                if e[0] == 0:
+                    break
+                if e[0] == 0xe5 or e[11] & 8 or e[0] == 0x2e:
+                    continue
+                name = f"{path}/{e[:11].decode('latin-1')}"
+                first = int.from_bytes(e[26:28] + e[20:22], 'little')
+                if e[11] & 16:
+                    todo.append((name, first))
+                else:
+                    files[name] = first, int.from_bytes(e[28:32], 'little')
+        return files, bad
+
+
+def every_write(args, work, fresh, initrd):
+    """Runs the update once with every write of the tablet's own storage logged by QEMU, then does the writes again one by one on the
+    disk as it was, and looks at the EFI volume after each: a cut there may leave no directory that is named before it is written."""
+    log = work / 'writes.log'
+    log.touch()
+    disks = [work / 'lun0.img', work / 'boot.img']
+    before = work / 'replay.img'
+    subprocess.run(['cp', '-c', fresh[0], before], check=True)
+    for disk, copy in zip(disks, fresh):
+        disk.unlink(missing_ok=True)
+        subprocess.run(['cp', '-c', copy, disk], check=True)
+    boot(args, work, disks, initrd, log_to=log)
+    first, blocks = pad1_disk.ESP['first_lba'], pad1_disk.ESP['blocks']
+    writes, seen = 0, {}
+    with open(log, 'rb') as f, open(before, 'r+b') as disk:
+        _, _, entries, sector = struct.unpack('<QQQI', f.read(28))
+        at, fat = sector, Fat(disk, first * B)
+        for _ in range(entries):
+            f.seek(at)
+            block, count, flags, _ = struct.unpack('<QQQQ', f.read(32))
+            f.seek(at + sector)
+            at += sector + (0 if flags & 4 else count * sector)
+            if flags & 4 or not count or not first <= block < first + blocks:
+                continue
+            data = f.read(count * sector)
+            disk.seek(block * sector)
+            disk.write(data)
+            writes += 1
+            if len(data) <= 1 << 16:              # directories and the table; the files' data comes in larger pieces
+                for path in fat.tree()[1]:
+                    seen.setdefault(path, writes)
+    print(f'{writes} writes to the EFI volume, one cut after each: {len(seen)} directories named before they were written')
+    for path, n in seen.items():
+        print(f'  {path} after write {n}')
+    return not seen
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ('maint', 'store', 'esp', 'boot-a', 'key', 'cache', 'work'):
         p.add_argument(f'--{name}', type=Path, required=True)
     p.add_argument('--cuts', type=int, default=0)
     p.add_argument('--first', type=float, default=0.0, help='the first cut as a share of the timed run')
+    p.add_argument('--every-write', action='store_true', help='log the writes and look at the EFI volume after each')
     args = p.parse_args()
     sys.path.insert(0, str(TOP / 'tooling/persist'))
     import common
@@ -198,6 +293,8 @@ def main():
         default, rollback, boot_sha, files = judge(tmp, disks, before, after)
         print(f'finished in {took:.0f} s: starts {default}, falls back to {rollback}, boot_a {"new" if boot_sha == after["boot_a"]["sha256"] else "OLD"}')
         assert (default, rollback, boot_sha) == ('new', 'old', after['boot_a']['sha256'])
+        if args.every_write and not every_write(args, tmp, fresh, initrd):
+            sys.exit('FAIL')
         for i in range(args.cuts):
             at = took * (args.first + (1 - args.first) * (i + 0.5) / args.cuts)
             for disk, copy in zip(disks, fresh):
@@ -207,7 +304,8 @@ def main():
             default, rollback, boot_sha, _ = judge(tmp, disks, before, after)
             _, again = boot(args, tmp, disks, initrd)
             end = judge(tmp, disks, before, after)[:3]
-            print(f'cut at {at:.1f} s ({said[-1] if said else "before the updater"}): started {default}; the next run: {end[0]}, {end[1]}')
+            menu = ' from the menu' if any(line.startswith('menu:') for line in again) else ''
+            print(f'cut at {at:.1f} s ({said[-1] if said else "before the updater"}): started {default}; the next run{menu}: {end[0]}, {end[1]}')
             assert end == ('new', 'old', after['boot_a']['sha256']) or default == 'new', again[-3:]
     print('PASS')
 

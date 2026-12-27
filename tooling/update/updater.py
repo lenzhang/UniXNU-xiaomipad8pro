@@ -585,7 +585,9 @@ CONTROLLER = '1d84000'      # the UFS controller's address (dts/piano.dts): the 
 
 
 def open_tablet():
-    esp, place = mount('esp', 'vfat', '/run/piano-update/esp', 'umask=077')
+    # dirsync: without it vfat may write a new folder's name before the folder itself, and a power cut between the two leaves a folder
+    # full of old bytes, whose removal would free blocks of living files (tests/rehearse.py --every-write)
+    esp, place = mount('esp', 'vfat', '/run/piano-update/esp', 'umask=077,dirsync')
     shared, _ = mount('shared_data', 'hfsplus', '/run/piano-update/shared', 'umask=022')
     if os.statvfs(shared).f_flag & os.ST_RDONLY:
         raise Bad('the volume Shared needs First Aid in macOS\'s Disk Utility first')
