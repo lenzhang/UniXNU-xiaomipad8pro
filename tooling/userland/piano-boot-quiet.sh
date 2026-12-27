@@ -284,9 +284,11 @@ read_override() {
 }
 
 read_ac_powernap() {
-  pmset -g custom 2>/dev/null | awk '
-    /^AC Power:/ { in_ac=1; next }
-    /^[A-Za-z].*Power:/ { in_ac=0 }
+  local custom
+  custom=$(pmset -g custom 2>/dev/null) || { echo unknown; return; }
+  printf '%s\n' "$custom" | awk '
+    /^[[:space:]]*AC Power:/ { in_ac=1; next }
+    /^[[:space:]]*[^:]+:[[:space:]]*$/ { in_ac=0 }
     in_ac && $1 == "powernap" { print $2; found=1; exit 0 }
     END { if (!found) print "unknown" }
   '
@@ -388,7 +390,8 @@ do_dry_run() {
   printf '  R2     one-time enable: %s of %s label(s) still to look at (launchctl enable + bootstrap into a live domain)\n' \
     "$(r2_open)" "$(r2_labels | awk 'END { print NR }')"
   pn=$(read_ac_powernap)
-  printf '  PMSET AC powernap=%s -> 0\n' "$pn"
+  printf '  PMSET AC powernap=%s\n' "$pn"
+  if [ -f "$POWERNAP_ORIG" ]; then say "RETIRE pending AC Power Nap override"; fi
   say "DRY-RUN complete (zero changes made)"
 }
 
@@ -480,10 +483,13 @@ do_apply() {
 
   if [ "$scope" = all ]; then
     quiet_system_extras
-    configure_powernap || errs=$((errs + 1))
   fi
 
+  # Retry on an existing login pass too. Missing AC alone must never start
+  # the login listener or prevent GUI work.
   GUI_PENDING=$pending
+  retire_powernap || errs=$((errs + 1))
+  [ ! -f "$POWERNAP_ORIG" ] || pending=$((pending + 1))
   if [ "$errs" -gt 0 ]; then
     write_status "FAIL applied=$applied pending=$pending errors=$errs profile=$PROFILE policy=$POLICY_VER"
     say "FAIL applied=$applied pending=$pending errors=$errs (receipt retained for retry/rollback)"
@@ -491,7 +497,7 @@ do_apply() {
   fi
   if [ "$pending" -gt 0 ]; then
     write_status "PENDING applied=$applied pending=$pending profile=$PROFILE uid=$TARGET_UID policy=$POLICY_VER" || return 1
-    say "PENDING applied=$applied gui_pending=$pending (needs UID $TARGET_UID login)$fe_note"
+    say "PENDING applied=$applied gui_pending=$GUI_PENDING (waiting for login or apply)$fe_note"
     return 0
   fi
   write_status "PASS applied=$applied pending=0 profile=$PROFILE uid=$TARGET_UID policy=$POLICY_VER" || return 1
@@ -515,20 +521,32 @@ quiet_system_extras() {
   done
 }
 
-configure_powernap() {
-  local pn
+# Earlier versions forced AC Power Nap off. Restore the saved value only
+# while the old override is still in effect. A later user change wins.
+retire_powernap() {
+  local orig_pn pn
+  [ -f "$POWERNAP_ORIG" ] || return 0
+  orig_pn=$(cat "$POWERNAP_ORIG") || return 1
+  case "$orig_pn" in
+    0|1) ;;
+    *) say 'FAIL invalid powernap receipt'; return 1 ;;
+  esac
   pn=$(read_ac_powernap)
   case "$pn" in
-    0|1) ;;
-    *) say 'AC Power Nap setting unavailable; left as is'; return 0 ;;
+    1) ;;
+    0)
+      if [ "$orig_pn" = 1 ]; then
+        pmset -c powernap 1 >/dev/null 2>&1 && [ "$(read_ac_powernap)" = 1 ] ||
+          { say 'FAIL AC Power Nap restore failed'; return 1; }
+      fi
+      ;;
+    *)
+      say 'AC Power Nap unavailable, keeping receipt for retry'
+      [ "$MODE" != --rollback ] || return 1
+      return 0
+      ;;
   esac
-  if [ ! -f "$POWERNAP_ORIG" ]; then
-    if ! { printf '%s\n' "$pn" > "$POWERNAP_ORIG.new" && mv -f "$POWERNAP_ORIG.new" "$POWERNAP_ORIG"; }; then
-      say 'FAIL could not save AC Power Nap receipt'
-      return 1
-    fi
-  fi
-  [ "$pn" = 0 ] || pmset -c powernap 0 >/dev/null 2>&1 || { say 'FAIL pmset -c powernap 0 failed'; return 1; }
+  rm -f "$POWERNAP_ORIG"
 }
 
 do_boot() {
@@ -599,9 +617,9 @@ do_status() {
   check_r2
   drift=$((drift + R2_DRIFT))
   pn=$(read_ac_powernap)
-  if [ -f "$POWERNAP_ORIG" ] && [ "$pn" != 0 ]; then
-    say "DRIFT AC powernap=$pn (expected 0)"
-    drift=$((drift + 1))
+  if [ -f "$POWERNAP_ORIG" ]; then
+    say "RETIRE pending AC Power Nap override"
+    pending=$((pending + 1))
   fi
   if [ "$drift" -gt 0 ]; then
     say "FAIL ok=$ok drift=$drift pending=$pending ac_powernap=$pn"
@@ -613,7 +631,7 @@ do_status() {
     exit 1
   fi
   if [ "$pending" -gt 0 ] || [ "$r1_wait" -gt 0 ] || [ "$r2_wait" -gt 0 ] || [ "$last" = PENDING ]; then
-    say "PENDING ok=$ok ac_powernap=$pn (GUI policy waiting for login or apply)"
+    say "PENDING ok=$ok ac_powernap=$pn (waiting for login or apply)"
     exit 0
   fi
   say "PASS ok=$ok drift=0 ac_powernap=$pn receipt=$RECEIPT"
@@ -943,7 +961,7 @@ EOF
 # --rollback
 # ---------------------------------------------------------------------------
 do_rollback() {
-  local dom label orig restored=0 errs=0 orig_pn rc
+  local dom label orig restored=0 errs=0 rc
   require_root
   acquire_lock
 
@@ -974,23 +992,7 @@ do_rollback() {
     fi
   fi
 
-  if [ -f "$POWERNAP_ORIG" ]; then
-    orig_pn=$(cat "$POWERNAP_ORIG")
-    case "$orig_pn" in
-      0|1)
-        if pmset -c powernap "$orig_pn" >/dev/null 2>&1; then
-          rm -f "$POWERNAP_ORIG" || return 1
-        else
-          say "FAIL pmset -c powernap $orig_pn restore failed"
-          errs=$((errs + 1))
-        fi
-        ;;
-      *)
-        say "FAIL invalid powernap receipt '$orig_pn'"
-        errs=$((errs + 1))
-        ;;
-    esac
-  fi
+  retire_powernap || errs=$((errs + 1))
 
   if [ "$errs" -gt 0 ]; then
     write_status "FAIL rollback restored=$restored errors=$errs"

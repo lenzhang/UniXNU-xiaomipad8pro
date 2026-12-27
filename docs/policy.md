@@ -318,20 +318,17 @@ property `piano-gpu-ceiling-clients`. sysctl:
 
 ### 7. Idle sleep on battery: macOS's timers (pmset)
 
-The 5-minute idle sleep on battery (Ubuntu since v0.8.0) is macOS's own timer; PianoPolicy does not touch it:
-```sh
-sudo pmset -b sleep 5 displaysleep 5 hibernatemode 0 standby 0 powernap 0 tcpkeepalive 0
-sudo pmset -c sleep 0 displaysleep 15
-```
-(no hibernation natively; plugged in never sleeps, as stock and Ubuntu). `displaysleep` is the idle time in minutes before macOS puts
-the display dark: since 2026-12-09 **5 on battery, 15 on AC** (before: 2 and 10, which darkened a tablet nobody touched every 2 to
-10 minutes); the system sleep timers are unchanged. powerd picks the Battery or AC set from PianoPower's
-`ExternalConnected` (`piano-power-ps=1`). The lock: System Settings › Lock Screen › require the password immediately after the display
-turns off. Installed as the one-shot LaunchDaemon `piano-pmset-defaults` (`docs/userland.md` §6): each power source's timers
-are held, unless the owner set that source's timers first; a boot with nothing to change calls `pmset -b`/`-c` nothing, and an
-update of these values writes only the timers that differ. System sleep requires `piano-sleep=1` to override the ADT's
-sleep-disabled setting. Display sleep uses its own timer. The original suspend and display-wake checks are `power.md` §6 and
-`userland.md` U10.
+The powerd service selects the profile from PianoPower's `ExternalConnected`. The owner and macOS control
+battery sleep and display timers, standby, hibernate mode, Power Nap and TCP keepalive. Previously
+applied battery values remain until changed. `piano-pmset-defaults` seeds only the AC idle timers
+(`sleep 0 displaysleep 15`) unless the owner set either timer first (`userland.md` §6).
+
+A listed preference establishes neither a sleep transition nor resume support. Display blanking,
+lid sleep (§13), timer wake (§14), dark maintenance work and hibernate resume need separate evidence.
+The AC lid default turns the display off. Giving back AC Power Nap does not select lid sleep.
+System sleep requires `piano-sleep=1` to override the ADT's sleep-disabled setting. Display sleep uses
+its own timer. For immediate locking, choose System Settings › Lock Screen › require the password immediately
+after the display turns off. The original suspend and display-wake checks are `power.md` §6 and `userland.md` U10.
 
 ### 8. Lines
 
