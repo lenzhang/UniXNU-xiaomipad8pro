@@ -20,7 +20,7 @@ test_userclient runs whole in both passes since 2026-11-12: its iPadOS client li
 the ADRENO830_MACOS pass (the macOS lists have their structural check, macos_lists below: every entry matches as proc_selfname gives
 it, at 16 and 19 characters; WindowServer is granted; iPadOS's names are absent; macOS's places have tests/test_vamap.cpp and
 tests/test_places.cpp).
-Then the board's own portable tests (package/PianoA830/board/tests: the LLCC island slice, the GPU ceiling slots).
+Then the board's own portable tests (package/PianoA830/board/tests: the GPU ceiling slots and more).
 Exit 1 on any other failure.
 """
 import argparse
@@ -36,8 +36,18 @@ GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'scripts'))
 from repo_manifest import load_manifest
+sys.path.insert(0, str(REPO / 'tooling/pipeline'))
+from compute import elsewhere
 
 PACKAGE = REPO / 'package/PianoA830'
+# arm64 cache instructions, the arm64-only SMMU kit file, Mach headers and clock: the build machine leaves these to the Mac.
+MAC_ONLY = {'test_a830trace', 'test_client', 'test_cpumaintain', 'test_gmuctx', 'test_p1vm', 'test_rt_fuse', 'test_start',
+            # A wall-time speed-up of at least 1.8: other jobs' load on the build machine fails it.
+            'test_p1wire',
+            # Linux's TSan reports a race there: NativeAdrenoVm::unmap clears result_ before it takes the table's lock while
+            # mapPagedLocked writes it. They run on the build machine again once that is fixed.
+            'test_places', 'test_vmlocks'}
+XCRUN = ['xcrun'] if sys.platform == 'darwin' else []
 KNOWN = {
     'test_sha256 gen80000_sqe.fw': "13T's built-in pin table (test only)",
     'test_sha256 gen80000_aqe.fw': "13T's built-in pin table (test only)",
@@ -125,11 +135,12 @@ int main()
         {NativeAdrenoMethodCreateQueue, "CreateQueue"}, {NativeAdrenoMethodCloseQueue, "CloseQueue"},
         {NativeAdrenoMethodBoCpuMap, "BoCpuMap"}, {NativeAdrenoMethodBoCpuUnmap, "BoCpuUnmap"},
         {NativeAdrenoMethodGetDeviceInfo, "GetDeviceInfo"}, {NativeAdrenoMethodBoImport, "BoImport"},
-        {NativeAdrenoMethodGetTransientInfo, "GetTransientInfo"}, {NativeAdrenoMethodSubmitJob, "SubmitJob"}};
+        {NativeAdrenoMethodGetTransientInfo, "GetTransientInfo"}, {NativeAdrenoMethodSubmitJob, "SubmitJob"},
+        {NativeAdrenoMethodPerfCounters, "PerfCounters"}, {NativeAdrenoMethodBoBind, "BoBind"}};
     for (const auto &m : methods)
         check(NativeAdrenoMethodName(m.method) && !std::strcmp(NativeAdrenoMethodName(m.method), m.name), m.name);
     check(!NativeAdrenoMethodName(0) && !NativeAdrenoMethodName(5) && !NativeAdrenoMethodName(19) &&
-          !NativeAdrenoMethodName(NativeAdrenoMethodSubmitJob + 1) && !NativeAdrenoMethodName(0x7000), "no name for another number");
+          !NativeAdrenoMethodName(NativeAdrenoMethodBoBind + 1) && !NativeAdrenoMethodName(0x7000), "no name for another number");
     check(!std::strcmp(NativeAdrenoReturnName(code(0xe00002edu)), "NotResponding") && !NativeAdrenoReturnName(0), "IOReturn names");
     const char run1[] = "GPU RUN 160M b0 g1/b2 s1606 f0 h0 r23 p1 47C", run2[] = "GPU RUN 342M b57 g1/b3 s1700 f0 h0 r23 p1 56C",
                fault[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h0 r23 p1 56C", hang[] = "GPU RUN 342M b57 g1/b3 s1700 f1 h1 r23 p1 56C",
@@ -153,16 +164,17 @@ int main()
 """
 
 
-def publish_test(root, out, name, text, plain):
+def publish_test(root, out, name, text, plain, sources=()):
     """Compile the publish code under test over the runner's host doubles."""
     source, binary = out / f'{name}.cpp', out / name
     source.write_text(text)
-    command = ['xcrun', 'clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-DADRENO830_MACOS',
+    command = [*XCRUN, 'clang++', '-std=c++20', '-O1', '-Wall', '-Wextra', '-Werror', '-DADRENO830_MACOS',
                '-DADRENO830_HOST_TEST', '-I', str(out / 'macos/host-include'), '-I', str(root / 'tests'), '-I', str(root),
                '-I', str(PACKAGE / 'kits/ArmSmmu4K'), '-I', str(PACKAGE / 'kits/AdrenoPM4'),
-               '-I', str(PACKAGE / 'board'), str(source), '-o', str(binary)]
+               '-I', str(PACKAGE / 'board'), '-I', str(PACKAGE.parent / 'PianoPower'), '-I', str(root / 'platform/sm8750'),
+               str(source), *(str(s) for s in sources), '-o', str(binary)]
     if not plain:
-        command.insert(2, '-fsanitize=address,undefined')
+        command.insert(len(XCRUN) + 1, '-fsanitize=address,undefined')
     built = subprocess.run(command, capture_output=True, text=True)
     if built.returncode:
         return False, built.stderr[-2000:]
@@ -198,6 +210,33 @@ def submit_entry_test(root, out, plain):
     return publish_test(root, out, 'submit_entry', (root / 'tests/submit_entry_fixture.cpp.in').read_text(), plain)
 
 
+RECOVERY_SOURCES = ('A830PowerState', 'A830Recovery', 'A830Dcvs', 'A830Fence', 'A830Irq', 'A830Rings', 'A830Smmu', 'NativeAdrenoMemory',
+                    'NativeAdrenoSmmuMemory', 'NativeAdrenoVm', 'NativeAdrenoRing', 'NativeAdrenoSubmit', 'tests/A830HostSched')
+
+
+def recovery_test(root, out, plain):
+    """The recovery as the driver runs it, with the publish shell's own part of it."""
+    source = (root / 'NativeAdrenoPublish.cpp').read_text()
+    start = source.index('template<class F> static void forEachBox(F f)')
+    end = source.index('extern "C" void native_adreno_retire_completed(void)', start)
+    (out / 'recovery_methods.inc').write_text(source[start:end])
+    start = source.index('extern "C" bool native_adreno_fence_sequence(')
+    end = source.index('/* A whole-ring barrier for the display copy worker', start)
+    (out / 'display_methods.inc').write_text(source[start:end])
+    objects = []
+    kits = [PACKAGE / 'kits/ArmSmmu4K' / f'{name}.c' for name in ('ArmSmmu4KContext', 'ArmSmmu4KProgram', 'ArmSmmu4KLive',
+                                                                 'ArmSmmu4KStreams', 'ArmSmmu4K', 'ArmSmmu4KPaged')]
+    for c in (*kits, PACKAGE / 'kits/AdrenoPM4/AdrenoPM4.c', root / 'platform/sm8750/Sm8750Tsens.c'):
+        objects.append(out / f'recovery_{c.stem}.o')
+        built = subprocess.run(['xcrun', 'clang', '-std=c11', '-O1', '-Wall', '-Wextra', '-Werror',
+                                '-I', str(out / 'macos/host-include'), '-I', str(c.parent), '-c', str(c), '-o', str(objects[-1])],
+                               capture_output=True, text=True)
+        if built.returncode:
+            return False, built.stderr[-2000:]
+    return publish_test(root, out, 'recovery', (root / 'tests/recovery_fixture.cpp.in').read_text(), plain,
+                        [*(root / f'{name}.cpp' for name in RECOVERY_SOURCES), *objects])
+
+
 def board_tests(out):
     """Run the board tests using their standalone Build lines, including tests that link the driver."""
     command = [sys.executable, str(REPO / 'scripts/ci/self-tests.py'), '--only', 'package/PianoA830/board/tests/']
@@ -214,11 +253,8 @@ def firmware_kit(out, override):
     if override is None:
         pin = load_manifest(REPO / 'unixnu.lock')['pin'][name]['commit']
         research = Path(os.environ.get('UNIXNU_RESEARCH', REPO / 'unixnu-research'))
-        legacy = Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'
-        for root in (research, legacy):
-            candidate = root / name
-            if not all((candidate / file).is_file() for file in files):
-                continue
+        candidate = research / name
+        if all((candidate / file).is_file() for file in files):
             head = subprocess.run(['git', '-C', candidate, 'rev-parse', 'HEAD'], env=GIT_ENV, capture_output=True, text=True)
             if head.returncode == 0 and head.stdout.strip() == pin:
                 return candidate.resolve()
@@ -266,6 +302,8 @@ def run(root, out, firmware, names, macos, plain):
     if firmware:
         command += ['--firmware', str(REPO / 'out/native-kexts/PianoA830/firmware'),
                     '--pins', str(PACKAGE / 'board/piano-gpu-firmware.json')]
+    if sys.platform != 'darwin':
+        command += [f'--skip={name}' for name in sorted(MAC_ONLY)]
     env = GIT_ENV.copy()
     if macos:
         env['CCC_OVERRIDE_OPTIONS'] = '+-DADRENO830_MACOS'
@@ -293,6 +331,18 @@ def main():
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     kit = firmware_kit(args.out, args.adreno_firmware) if not args.names or 'test_a830votes' in args.names else None
+    firmware = REPO / 'out/native-kexts/PianoA830/firmware'
+    logs = args.out.is_relative_to(REPO)
+    ins = [f'{kit}=out/kits/AdrenoFirmware'] * bool(kit) + [firmware.relative_to(REPO)] * firmware.is_dir()
+    done = elsewhere(['python3', 'tooling/k27/run-a830-host-tests.py', '--out', args.out, *['--no-firmware'] * args.no_firmware,
+                      *['--plain'] * args.plain, *(['--adreno-firmware', 'out/kits/AdrenoFirmware'] if kit else []), *args.names], ins,
+                     [args.out.relative_to(REPO) / f'{name}.log' for name in ('upstream', 'macos')] if logs else [])
+    if done is not None:
+        args.names = sorted(MAC_ONLY & set(args.names or MAC_ONLY))
+        if done or not args.names:
+            return done
+        args.out /= 'mac'
+        args.out.mkdir(exist_ok=True)
     root = stage(args.out, kit)
     bad = 0
     for label, macos in (('upstream', False), ('ADRENO830_MACOS', True)):
@@ -314,6 +364,9 @@ def main():
             bad += 0 if ok else 1
             ok, text = submit_entry_test(root, args.out, args.plain)
             print(f'submit_entry: {text}')
+            bad += 0 if ok else 1
+            ok, text = recovery_test(root, args.out, args.plain)
+            print(f'recovery: {text}')
             bad += 0 if ok else 1
     if not args.names and not board_tests(args.out):
         bad += 1

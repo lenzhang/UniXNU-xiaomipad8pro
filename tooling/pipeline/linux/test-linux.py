@@ -198,6 +198,12 @@ class Recipe(unittest.TestCase):
             for test in re.findall(r'tests/(\w+)\.mm', text):
                 self.assertIn(test, on_mac)
 
+    def test_the_gpu_tests_linux_skips_run_on_the_mac(self):
+        source = (REPO / 'tooling/k27/run-a830-host-tests.py').read_text()
+        skipped = re.search(r"^MAC_ONLY = \((.*?)\)", source, re.M)[1].replace("'", '').split(', ')
+        on_mac = re.search(r'run-a830-host-tests.py .*? (test_[\w ]+) >', (HERE / 'mac-suites.sh').read_text())[1].split()
+        self.assertEqual(sorted(skipped), sorted(on_mac))
+
     def test_the_lock_names_digests_only(self):
         rows = json.loads((REPO / 'pins/linux-inputs.lock').read_text())
         self.assertEqual(set(rows), {'sdk.tar', 'iig.tar'})

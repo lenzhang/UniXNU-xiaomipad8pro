@@ -4,7 +4,8 @@ import hashlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-PARTS = ('Dockerfile', 'apple-tool', 'xnu-linux.mk', 'cc_kext.c', 'include/copyfile.h', 'include/CommonCrypto/CommonDigest.h')
+PARTS = ('Dockerfile', 'apple-tool', 'xnu-linux.mk', 'cc_kext.c', 'include/copyfile.h', 'include/CommonCrypto/CommonDigest.h',
+         'include/mach/boolean.h')
 
 
 def image():

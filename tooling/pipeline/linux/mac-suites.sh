@@ -16,6 +16,8 @@ jobs=()
 for i in "${!suites[@]}"; do
   bash "${suites[i]}" > "$logs/$i" 2>&1 & jobs+=($!)
 done
+suites+=(tooling/k27/run-a830-host-tests.py)
+python3 -B tooling/k27/run-a830-host-tests.py --no-firmware --out "$logs/a830" test_gmuctx test_p1vm > "$logs/$((${#suites[@]} - 1))" 2>&1 & jobs+=($!)
 failed=0
 for i in "${!suites[@]}"; do
   wait "${jobs[i]}" || { failed=1; echo "FAILED ${suites[i]}"; }
