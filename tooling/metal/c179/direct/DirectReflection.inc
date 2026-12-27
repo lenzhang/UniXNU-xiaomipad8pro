@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "compiler.h"
+#include "AirInput.hpp"
 
 struct NAMDirectReflectionAttrSpec {
     uint32_t attribute_index;
@@ -373,87 +373,36 @@ static NSArray<NAMDirectArgument*>* directBuildReflectionArguments(NSArray<NSDic
     return [result copy];
 }
 
-static NSDictionary* directDecodeReflectionJson(const void* bytes, size_t length)
+// What the AIR reader calls with its answer.
+static void directTakeReflection(void* decoded, const void* bytes, size_t length)
 {
-    if (!bytes || !length)
-        return nil;
     NSData* data = [NSData dataWithBytesNoCopy:const_cast<void*>(bytes) length:length freeWhenDone:NO];
-    id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    return [object isKindOfClass:NSDictionary.class] ? (NSDictionary*)object : nil;
+    *static_cast<__strong NSDictionary**>(decoded) = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
 }
 
-struct DirectReflectionStageWire {
-    std::vector<piano_direct_function_constant> constants;
-    std::vector<std::vector<piano_direct_function_constant>> linkConstantStorage;
-    std::vector<piano_direct_linked_function> links;
-
-    static std::vector<piano_direct_function_constant> packConstants(const std::vector<native::FunctionConstant>& values)
-    {
-        std::vector<piano_direct_function_constant> out;
-        out.reserve(values.size());
-        for (const auto& v : values) {
-            out.push_back({v.index, v.metal_data_type,
-                           reinterpret_cast<const uint8_t*>(v.bytes.data()), v.bytes.size(),
-                           v.name.data(), v.name.size()});
+// A stage with all its pipeline links, as the AIR reader takes it. The functions and libraries own what it points to.
+static native::AirInput directStageAir(NAMDirectFunction* function, MTLLinkedFunctions* links, NSArray* preloaded)
+{
+    std::vector<std::vector<native::FunctionConstant>> constants;
+    std::vector<native::LinkedAirFunction> linked;
+    auto append = [&](NSArray* list, native::LinkedAirVisibility visibility) {
+        for (NAMDirectFunction* item in list) {
+            const auto& values = constants.emplace_back(computeConstants(item));
+            NSData* bytes = item.libraryBytes;
+            linked.push_back({{static_cast<const std::byte*>(bytes.bytes), bytes.length},
+                              (item.entryName ?: item.name).UTF8String, item.entryName ? item.name.UTF8String : "",
+                              values, visibility});
         }
-        return out;
-    }
-
-    void build(NAMDirectFunction* fn, MTLLinkedFunctions* linked, NSArray* preloaded,
-               std::vector<native::FunctionConstant>& fnConstantOwner)
-    {
-        if (!fn)
-            return;
-        fnConstantOwner = computeConstants(fn);
-        constants = packConstants(fnConstantOwner);
-
-        std::vector<std::vector<native::FunctionConstant>> rawLinkConsts;
-        auto countFns = (linked ? linked.functions.count : 0) +
-                        (linked ? linked.privateFunctions.count : 0) +
-                        (linked ? linked.binaryFunctions.count : 0);
-        rawLinkConsts.reserve(countFns);
-        linkConstantStorage.reserve(countFns);
-        links.reserve(countFns + preloaded.count + fn.dependencies.count);
-
-        auto appendGroup = [&](NSArray* group, uint32_t visibility) {
-            for (NAMDirectFunction* item in group) {
-                const auto& raw = rawLinkConsts.emplace_back(computeConstants(item));
-                const auto& packed = linkConstantStorage.emplace_back(packConstants(raw));
-                NSData* libBytes = item.libraryBytes;
-                links.push_back({
-                    static_cast<const uint8_t*>(libBytes.bytes),
-                    libBytes.length,
-                    (item.entryName ?: item.name).UTF8String,
-                    item.entryName ? item.name.UTF8String : nullptr,
-                    packed.data(),
-                    packed.size(),
-                    visibility,
-                });
-            }
-        };
-        if (linked) {
-            appendGroup(linked.functions, 0);
-            appendGroup(linked.privateFunctions, 1);
-            appendGroup(linked.binaryFunctions, 2);
-        }
-        auto appendDylibs = [&](NSArray* libs) {
-            for (NAMDirectDynamicLibrary* lib in libs) {
-                NSData* libBytes = lib.bytes;
-                links.push_back({
-                    static_cast<const uint8_t*>(libBytes.bytes),
-                    libBytes.length,
-                    lib.installName.UTF8String,
-                    nullptr,
-                    nullptr,
-                    0,
-                    3,
-                });
-            }
-        };
-        appendDylibs(preloaded);
-        appendDylibs(fn.dependencies);
-    }
-};
+    };
+    append(links.functions, native::LinkedAirVisibility::public_function);
+    append(links.privateFunctions, native::LinkedAirVisibility::private_function);
+    append(links.binaryFunctions, native::LinkedAirVisibility::binary_function);
+    directAppendLibraries(linked, preloaded);
+    directAppendLibraries(linked, function.dependencies);
+    NSData* bytes = function.libraryBytes;
+    return {{static_cast<const std::byte*>(bytes.bytes), bytes.length}, (function.entryName ?: function.name).UTF8String,
+            computeConstants(function), linked};
+}
 
 static char kDirectFnRefBindingsKey, kDirectFnRefAnnotationKey;
 
@@ -488,9 +437,7 @@ static id directLibraryFunctionReflection(NAMDirectLibrary* library, NSString* n
     __strong NSDictionary* decoded = nil;
     if (!piano_nam_air_function_reflection(
             library.parsedAIR.get(), bytes.bytes, bytes.length, name.UTF8String,
-            &decoded, [](void* ctx, const void* ptr, size_t len) {
-                *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-            }) || !decoded)
+            &decoded, directTakeReflection) || !decoded)
         return nil;
     Class cls = directFunctionReflectionClass();
     if (!cls)
@@ -511,15 +458,13 @@ static NSArray<NAMDirectArgument*>* directFunctionStageReflection(NAMDirectFunct
         return @[];
     NSData* library = function.libraryBytes;
     const auto values = computeConstants(function);
-    const auto constants = DirectReflectionStageWire::packConstants(values);
+    const auto constants = native::air_constants(values);
     __strong NSDictionary* decoded = nil;
     if (!piano_nam_air_stage_reflection(
             function.parsedAIR.get(), library.bytes, library.length,
             (function.entryName ?: function.name).UTF8String,
             constants.data(), constants.size(),
-            &decoded, [](void* ctx, const void* ptr, size_t len) {
-                *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-            }) || !decoded)
+            &decoded, directTakeReflection) || !decoded)
         return @[];
     return directBuildReflectionArguments(decoded[@"bindings"], function);
 }
@@ -606,9 +551,7 @@ static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePip
     auto* function = (NAMDirectFunction*)descriptor.computeFunction;
     if (!function)
         return nil;
-    std::vector<native::FunctionConstant> fnConstantOwner;
-    DirectReflectionStageWire wire;
-    wire.build(function, descriptor.linkedFunctions, descriptor.preloadedLibraries, fnConstantOwner);
+    const auto air = directStageAir(function, descriptor.linkedFunctions, descriptor.preloadedLibraries);
 
     std::vector<NAMDirectReflectionAttrSpec> attrs;
     std::vector<NAMDirectReflectionLayoutSpec> layouts;
@@ -643,15 +586,12 @@ static NAMDirectComputeReflection* directComputePipelineReflection(MTLComputePip
     __strong NSDictionary* decoded = nil;
     if (!piano_nam_air_compute_pipeline_reflection(
             function.parsedAIR.get(), libBytes.bytes, libBytes.length,
-            (function.entryName ?: function.name).UTF8String,
-            wire.constants.data(), wire.constants.size(),
-            wire.links.data(), wire.links.size(), maxDepth,
+            air.name.c_str(), air.values.data(), air.values.size(),
+            air.links.data(), air.links.size(), maxDepth,
             attrs.data(), attrs.size(),
             layouts.data(), layouts.size(),
             indexType, indexBufferIndex,
-            &decoded, [](void* ctx, const void* ptr, size_t len) {
-                *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-            }) || !decoded)
+            &decoded, directTakeReflection) || !decoded)
         return nil;
 
     auto* reflection = [NAMDirectComputeReflection new];
@@ -667,11 +607,10 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
         return nil;
     auto* fs = (NAMDirectFunction*)descriptor.fragmentFunction;
 
-    std::vector<native::FunctionConstant> vsConstOwner, fsConstOwner;
-    DirectReflectionStageWire vsWire, fsWire;
-    vsWire.build(vs, descriptor.vertexLinkedFunctions, descriptor.vertexPreloadedLibraries, vsConstOwner);
+    const auto vsAir = directStageAir(vs, descriptor.vertexLinkedFunctions, descriptor.vertexPreloadedLibraries);
+    std::optional<native::AirInput> fsAir;
     if (fs)
-        fsWire.build(fs, descriptor.fragmentLinkedFunctions, descriptor.fragmentPreloadedLibraries, fsConstOwner);
+        fsAir.emplace(directStageAir(fs, descriptor.fragmentLinkedFunctions, descriptor.fragmentPreloadedLibraries));
 
     std::vector<NAMDirectReflectionAttrSpec> attrs;
     std::vector<NAMDirectReflectionLayoutSpec> layouts;
@@ -704,20 +643,17 @@ static NAMDirectRenderReflection* directRenderPipelineReflection(MTLRenderPipeli
     char cause[1024] = "";
     const bool reflected = piano_nam_air_render_pipeline_reflection(
             vs.parsedAIR.get(), vsBytes.bytes, vsBytes.length,
-            (vs.entryName ?: vs.name).UTF8String,
-            vsWire.constants.data(), vsWire.constants.size(),
-            vsWire.links.data(), vsWire.links.size(), vsDepth,
+            vsAir.name.c_str(), vsAir.values.data(), vsAir.values.size(),
+            vsAir.links.data(), vsAir.links.size(), vsDepth,
             fs ? fs.parsedAIR.get() : nullptr,
             fsBytes ? fsBytes.bytes : nullptr,
             fsBytes ? fsBytes.length : 0,
-            fs ? (fs.entryName ?: fs.name).UTF8String : nullptr,
-            fsWire.constants.data(), fsWire.constants.size(),
-            fsWire.links.data(), fsWire.links.size(), fsDepth,
+            fsAir ? fsAir->name.c_str() : nullptr,
+            fsAir ? fsAir->values.data() : nullptr, fsAir ? fsAir->values.size() : 0,
+            fsAir ? fsAir->links.data() : nullptr, fsAir ? fsAir->links.size() : 0, fsDepth,
             attrs.data(), attrs.size(),
             layouts.data(), layouts.size(),
-            &decoded, [](void* ctx, const void* ptr, size_t len) {
-                *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-            }, cause, sizeof(cause));
+            &decoded, directTakeReflection, cause, sizeof(cause));
     if (cause[0])
         note = cause;
     if (!reflected || !decoded)
@@ -896,7 +832,7 @@ static NAMDirectFunctionPropertiesSnapshot* directFunctionProperties(NAMDirectFu
         if (entry) {
             const bool specialized = (fn.constants != nil);
             const auto values = specialized ? computeConstants(fn) : std::vector<native::FunctionConstant>{};
-            const auto packed = DirectReflectionStageWire::packConstants(values);
+            const auto packed = native::air_constants(values);
             __strong NSDictionary* decoded = nil;
             if (piano_nam_air_function_properties(
                     fn.parsedAIR.get(),
@@ -906,10 +842,7 @@ static NAMDirectFunctionPropertiesSnapshot* directFunctionProperties(NAMDirectFu
                     specialized,
                     packed.data(),
                     packed.size(),
-                    &decoded,
-                    [](void* ctx, const void* ptr, size_t len) {
-                        *static_cast<__strong NSDictionary**>(ctx) = directDecodeReflectionJson(ptr, len);
-                    }) && decoded) {
+                    &decoded, directTakeReflection) && decoded) {
                 snap->patchType = MTLPatchType(directJsonU64(decoded, @"patchType"));
                 NSNumber* countNum = decoded[@"patchControlPointCount"];
                 snap->patchControlPointCount = [countNum isKindOfClass:NSNumber.class] ? countNum.integerValue : -1;
