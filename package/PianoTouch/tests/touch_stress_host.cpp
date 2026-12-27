@@ -13,6 +13,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 #include <memory>
 #include <span>
 #include <utility>

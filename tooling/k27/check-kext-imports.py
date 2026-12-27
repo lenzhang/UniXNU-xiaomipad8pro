@@ -273,6 +273,7 @@ def build_kext(repo, common, kext, script, binp, shared, timeout):
     env['CXX'] = str(binp / 'fastcc')
     env['CC'] = str(binp / 'fastcc')
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['PIANO_COMPUTE'] = 'mac'      # the stand-in tools are here
     env['PIANO_A830_HOST_TESTS'] = '0'
     dtb = shared['dtb']
     env['PIANO_DTB'] = str(dtb) if ('gen-piano-gpu-inputs.py' in text and dtb) else '/nonexistent-dtb'

@@ -280,6 +280,9 @@ class SuiteTests(unittest.TestCase):
                 runner = root / 'scripts/ci/self-tests.py'
                 runner.parent.mkdir(parents=True)
                 shutil.copyfile(self_tests.__file__, runner)
+                compute = root / 'tooling/pipeline/compute.py'
+                compute.parent.mkdir(parents=True)
+                shutil.copyfile(self_tests.ROOT / 'tooling/pipeline/compute.py', compute)
                 first = runner.with_name('test-a.sh')
                 first.write_text('sleep 30 &\nprintf "%s\\n" "$!" > active\nwait\n')
                 second = runner.with_name('test-b.sh')
@@ -288,7 +291,7 @@ class SuiteTests(unittest.TestCase):
                 subprocess.run(['git', '-C', tmp, 'add', 'scripts'], env=GIT_ENV, check=True)
                 active = root / 'active'
                 with subprocess.Popen([sys.executable, str(runner), '--jobs', '1'], stderr=subprocess.PIPE,
-                                      env=dict(GIT_ENV, SELFTEST_TIMEOUT='10')) as process:
+                                      env=dict(GIT_ENV, SELFTEST_TIMEOUT='10', PIANO_COMPUTE='mac')) as process:
                     deadline = time.monotonic() + 8
                     while not (active.exists() and active.stat().st_size) and time.monotonic() < deadline:
                         time.sleep(0.02)

@@ -101,7 +101,8 @@ def mac_names():
     folder.mkdir(exist_ok=True)
     for name, tool in (('cc', 'clang'), ('c++', 'clang++'), ('clang', 'clang'), ('clang++', 'clang++')):
         new = folder / f'{name}.{os.getpid()}'
-        new.write_text(f'#!/bin/sh\nexec /usr/bin/{tool} "$@" {AS_ON_THE_MAC}\n')
+        new.write_text(f'#!/bin/sh\ncase " $* " in *" -target "*|*" --target="*) exec /usr/bin/{tool} "$@" ;; esac\n'
+                       f'exec /usr/bin/{tool} "$@" {AS_ON_THE_MAC}\n')
         new.chmod(0o755)
         new.replace(folder / name)
     return folder
@@ -146,6 +147,7 @@ def serve_run(ask, pipe_in, pipe_out):
     here = lambda text: text.replace(ask['source'], str(tree))
     env = {**os.environ, 'PATH': f"{mac_names()}:{os.environ['PATH']}",
            'ASAN_OPTIONS': 'detect_leaks=0',       # macOS has no leak check
+           'PYTHONUNBUFFERED': '1',                # rows arrive as they are printed
            'CI_SUBJOBS': '4',                      # host-test-jobs.sh's most; it takes 2 unasked, for a busy Mac
            'CPATH': str(tree / 'tooling/pipeline/linux/include'), **{key: here(value) for key, value in ask['env'].items()}}
     send(pipe_out, b'S', f'{time.time() - began:.2f}'.encode())

@@ -8,6 +8,8 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/repo/package/PianoPower/tests" "$work/repo/scripts/ci"
 suite="$work/repo/package/PianoPower/tests/run-charge-host.sh"
 cp "$here/run-charge-host.sh" "$suite"
+mkdir -p "$work/repo/tooling/pipeline"
+cp "$here/../../../tooling/pipeline/compute.sh" "$work/repo/tooling/pipeline/"
 cp "$here/../../../scripts/ci/host-test-jobs.sh" "$work/repo/scripts/ci/host-test-jobs.sh"
 # The suite generates the firmware known-set tables before it compiles (PianoMca.c includes PianoFwSets.h): the generator
 # and the two sets it reads, the committed one and the fixtures beside this test.

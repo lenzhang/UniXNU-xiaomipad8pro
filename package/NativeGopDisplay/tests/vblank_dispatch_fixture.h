@@ -696,6 +696,7 @@ static void testCompletionWhileAlreadyIdle(IOInterruptEventSource &irq)
     display.fVBLDue = 0;
     completeCurrent(display, swap);
     assert(display.fSwapTimeline->completionVbl.lt2 == 1);
+    assert(display.vblankArm(false));   // gives its client slot back: the next test's edges would write into this dead display
     std::puts("GOP completion VBL: an already-idle completion rearms two vsyncs; idle and lt2 counters verified");
 }
 

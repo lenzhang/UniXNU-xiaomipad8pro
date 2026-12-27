@@ -16,7 +16,9 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$D/tooling/pipeline/compute.sh"
-if elsewhere "$0" "$@"; then exit 0; fi
+tests="sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split stagepool pipeline dataio daily log-quiet serial-parity async-snapshot"
+# depth wants 31 threads asleep at once for 300 us, which the build machine's scheduler does not give: always on the Mac.
+if elsewhere "$0" "$@"; then tests=depth; elif [ "$(uname -s)" = Darwin ]; then tests="$tests depth"; fi
 T=$(cd "$(dirname "$0")" && pwd)
 B=$(mktemp -d "${TMPDIR:-/tmp}/native-ram-block.XXXXXX"); trap 'rm -rf "$B"' EXIT
 fail=0
@@ -25,7 +27,7 @@ serial_hash=3ef1a172ffcdd70afaa4999ebf9b4bdedd5492505dff900f08169be9707c88b1
 for mode in plain san; do
   extra=(-O2)
   [ "$mode" = san ] && extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all)
-  for t in sparse persist direct seeddisk guard volatile volatile-stress volatile-pool power concurrent batch split stagepool pipeline depth dataio daily log-quiet serial-parity async-snapshot; do
+  for t in $tests; do
     if ! clang++ -std=c++17 -UNDEBUG -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -I "$T/.." \
          -Wframe-larger-than=2048 -pthread "${extra[@]}" -o "$B/$t" "$T/$t.cpp"; then
       echo "FAIL $t ($mode): does not build"
