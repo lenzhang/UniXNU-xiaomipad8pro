@@ -181,6 +181,29 @@ static void dm188(id<MTLDevice> device, char** argv)
         }
     }
 
+    // No draw in either pass. The final action applies to its own slot, even alongside an untouched load.
+    auto loaded = [device newTextureWithDescriptor:describe(501, 128, 9)];
+    auto cleared = [device newTextureWithDescriptor:describe(562, 128, 9)];
+    for (auto final : {MTLStoreActionStore, MTLStoreActionDontCare}) {
+        const auto result = run(queue, ^(id<MTLCommandBuffer> commands) {
+            auto* pass = [MTLRenderPassDescriptor new];
+            pass.colorAttachments[0].texture = loaded;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionUnknown;
+            pass.colorAttachments[1].texture = cleared;
+            pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[1].storeAction = MTLStoreActionUnknown;
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            require(encoder, "dm188 deferred colours");
+            [encoder setColorStoreAction:MTLStoreActionStore atIndex:0];
+            [encoder setColorStoreAction:final atIndex:1];
+            [encoder endEncoding];
+        });
+        expect(result.size() == (final == MTLStoreActionStore ? 2u : 1u) &&
+               (result.size() == 1 || result[1].target != result[0].sampled[0]),
+               "dm188 only the kept clear is encoded", result);
+    }
+
     // The matrix a descriptor leaves at 0, from the surface's fourcc and IOSurfaceYCbCrMatrix value.
     struct Matrix { uint32_t code; NSString* name; NSUInteger expected; };
     for (const auto& [code, name, expected] : {Matrix{'420v', nil, 5}, {'420f', nil, 6}, {'420v', @"ITU_R_709_2", 7},

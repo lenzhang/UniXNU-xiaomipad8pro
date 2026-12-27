@@ -353,6 +353,22 @@ void run_plain(unsigned format)
         std::vector<uint32_t> words(size_t(codec.elements(0, W)) * H);
         for (auto& word : words) word = uint32_t(random()) & (codec.kind == PIANO_VIDEO_WORD ? 0x3fffffffu : ~0u);
         [native replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:words.data() bytesPerRow:pitch];
+        // A real draw uses the store swizzle below. An encoder that only loads and stores must leave every
+        // word untouched. Read back after each encoder so a later permutation cannot hide the first one.
+        for (unsigned i = 0; i < 2; ++i) {
+            auto* pass = [MTLRenderPassDescriptor new];
+            pass.colorAttachments[0].texture = native;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            auto commands = [queue commandBuffer];
+            auto encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            require(encoder, name + ": load encoder");
+            [encoder endEncoding];
+            finish(commands);
+            std::vector<uint32_t> stored(words.size());
+            [native getBytes:stored.data() bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+            require(stored == words, name + ": idle load/store changed the raw words");
+        }
         [raw replaceRegion:region mipmapLevel:0 withBytes:words.data() bytesPerRow:pitch];
         auto companion = image2d(tex::Format::rgba32_float, W, H);
         draw(codecs, @"video_codec_vs", @"video_decode_fs", companion, raw, nil, &uniforms, sizeof uniforms);
