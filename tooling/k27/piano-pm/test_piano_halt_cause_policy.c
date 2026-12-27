@@ -26,8 +26,17 @@ static void halt_bus_give(boolean_t irq)
 	CHECK(!irq && held);
 	held = false;
 }
+#ifdef STAGED
+#define PIANO_FW_SITE_OFFSET 0x70
+#endif
 static bool halt_read(unsigned offset, uint8_t *byte)
 {
+#ifdef STAGED
+	if (offset == PIANO_FW_SITE_OFFSET) {
+		*byte = 0;
+		return true;
+	}
+#endif
 	CHECK(held && offset >= 0xa4 && offset <= 0xbf);
 	if (read_error) return false;
 	*byte = r[offset - 0xa4];
@@ -64,6 +73,55 @@ static void boot(const char *expected)
 		for (unsigned i = 2; i < PH_BYTES; ++i) CHECK(i == 25 || !r[i]);
 	}
 }
+
+#ifdef STAGED
+typedef int DTEntry;
+enum { kSuccess = 0, ml_psci_conduit = 2, ML_PSCI_CONDUIT_SMC = 2, PF_SELECTOR = 1 };
+#define SecureDTLookupEntry(a,b,c) ((void)(c), kSuccess)
+#define SecureDTGetProperty(a,b,c,d) ((void)(a), (void)(c), (void)(d), kSuccess)
+#define piano_map_sdam() 0
+#define piano_fw_ours(x) ((x) == PF_SELECTOR)
+#include "init.inc"
+
+static void successor(void)
+{
+	halt_previous = 0;
+	halt_ready = false;
+	tries = writes = 0;
+	strcpy(piano_last_halt, "unavailable");
+	piano_last_halt_init();
+	CHECK(!held && tries == 1);
+}
+
+static void health(void)
+{
+	memset(r, 0, sizeof(r));
+	r[0] = PH_MAGIC;
+	r[1] = PH_VERSION;
+	r[PH_CAUSE] = 0x43;
+	memset(r + PH_FIRST_EVENT, PH_PASS2_END, PH_LAST_EVENT - PH_FIRST_EVENT + 1);
+	const char *cause = "first-cause=guard-stuck-CPU3";
+	write_error = true;
+	successor();
+	CHECK(!halt_ready && strstr(message, cause) && strstr(message, "(recorder unavailable)"));
+	CHECK(strstr(piano_last_halt, cause));
+	piano_halt_healthy();
+	CHECK(r[PH_CAUSE] == 0x43 && !writes);
+	write_error = false;
+	successor();
+	CHECK(halt_ready && strstr(message, cause) && strstr(piano_last_halt, cause));
+	char frozen[sizeof(piano_last_halt)];
+	strcpy(frozen, piano_last_halt);
+	r[PH_CAUSE] = PHC_NO_EXEC;  /* a different verdict cannot be retired by this boot */
+	piano_halt_healthy();
+	CHECK(r[PH_CAUSE] == PHC_NO_EXEC);
+	r[PH_CAUSE] = 0x43;
+	piano_halt_healthy();
+	CHECK(!r[PH_CAUSE] && !strcmp(frozen, piano_last_halt));
+	successor();
+	CHECK(strstr(piano_last_halt, "first-cause=none"));
+}
+#endif
 
 #undef printf
 
@@ -218,6 +276,9 @@ int main(void)
 	busy = false;
 	piano_halt_healthy();
 	boot("none");
+#ifdef STAGED
+	health();
+#endif
 	printf("0184: %u checks, %u interrupted writes\n", checks, cuts);
 	return 0;
 }

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Replay the 0184 recorder on a byte bank. Run without a kernel tree."""
+"""Replay the 0184 recorder on a byte bank. Optionally pass an applied source export to run EARLY_BOOT."""
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parents[1]
@@ -49,6 +50,19 @@ def main():
     end = added.index('\n}', added.index('piano_halt_open(', start)) + 2
     with tempfile.TemporaryDirectory() as d:
         work = Path(d)
+        staged = []
+        if len(sys.argv) > 1:
+            arm = Path(sys.argv[1]) / 'osfmk/arm64'
+            machine = (arm / 'machine_routines.c').read_text()
+            assert added[start:end] in machine
+            assert machine.count('piano_halt_healthy();') == 1
+            assert 'piano_halt_healthy();' in machine.split('\npiano_guard_healthy(')[1].split('\n}')[0]
+            init = machine.index('static void\npiano_last_halt_init(void)')
+            (work / 'init.inc').write_text(machine[init:machine.index('\n}', init) + 2] + '\n')
+            assert (arm / HEADER).read_text() == header
+            for name in ('piano_halt_trace.h', 'piano_halt_record.h'):
+                (work / name).write_bytes((arm / name).read_bytes())
+            staged.append('-DSTAGED')
         (work / 'recorder.inc').write_text(added[start:end] + '\n')
         report = next(line for line in added.splitlines() if 'printf("piano-last-halt: first-cause=' in line)
         (work / 'report.inc').write_text(report + '\n')
@@ -57,7 +71,7 @@ def main():
         def run(policy, *flags):
             (work / HEADER).write_text(policy)
             subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra', '-Werror',
-                            '-I', HERE / 'piano-halt', *flags, 'test.c', '-o', 'test'], check=True, cwd=d)
+                            '-I', HERE / 'piano-halt', *staged, *flags, 'test.c', '-o', 'test'], check=True, cwd=d)
             return subprocess.run([work / 'test'], capture_output=True, text=True)
 
         for flags in (['-O2'], ['-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']):

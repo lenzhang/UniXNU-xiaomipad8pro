@@ -76,5 +76,6 @@ with tempfile.TemporaryDirectory() as tmp:
             path.write_text(src.replace(old, new))
     results = [sp.run([sys.executable, here / "wake_host.py", dest, test]).returncode for test in ("idle", "supply")]
     if args.xnu:
-        sp.run([sys.executable, root / "tooling/k27/piano-pm/test-piano-idle-phase.py", dest], check=True)
+        for test in ("test-piano-halt-cause.py", "test-piano-idle-phase.py"):
+            sp.run([sys.executable, root / "tooling/k27/piano-pm" / test, dest], check=True)
     sys.exit(int(any(results)))
