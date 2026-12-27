@@ -36,3 +36,7 @@ shaders:
 
 $(BUILD)/piano-metal: $(SOURCES) Runner.cpp $(wildcard *.h expect/*) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(METALFLAGS) -O2 $(SOURCES) Runner.cpp $(FRAMEWORKS) -o "$@"
+
+.PHONY: workflow
+workflow:
+	python3 -B host/check_workflow.py
