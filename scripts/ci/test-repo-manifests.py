@@ -14,7 +14,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from repo_manifest import parse_manifest
-import release_graph
 
 ROOT = Path(__file__).resolve().parents[2]
 KEXT_LIST = 'configs/k27-native-kexts.txt'
@@ -375,6 +374,8 @@ class RepositoryManifests(unittest.TestCase):
         validate_patches(ROOT)
 
     def test_registered_suites(self):
+        # Other fixtures import the manifest validators by path, outside scripts/ci.
+        import release_graph
         tests, skips = self_test_inventory()
         self.assertEqual(set(skips), {str(path) for path in skip_entries(ROOT)})
         names = {path for _, path, _ in tests}
