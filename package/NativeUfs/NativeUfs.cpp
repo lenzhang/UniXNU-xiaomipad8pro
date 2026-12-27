@@ -249,6 +249,10 @@ static void configureStorageStream (OSSharedPtr<IOMemoryMap> &keep, unsigned *ba
     __asm__ volatile ("dsb sy" ::: "memory");
   };
   const UfsSmmuPlan plan = planUfsSmmu (kUfsStream, dma, bytes, rd);
+  if (!plan.error && plan.smr && !plan.reuse) {   // the firmware's route (tooling/adt/audit-ram16g-owners.py reads this line)
+    IOLog ("NativeUfs: SID 0x60 found on bank %u (sctlr %x cbar %x cba2r %x); redirecting it\n", plan.s2cr & 255,
+           rd ((plan.pages + (plan.s2cr & 255)) * 4096), rd (0x1000 + 4 * (plan.s2cr & 255)), rd (0x1800 + 4 * (plan.s2cr & 255)));
+  }
   uint64_t deadline;
   clock_interval_to_deadline (100, kMillisecondScale, &deadline);
   const char *failure = attachUfsIdentity (plan, kUfsStream, tablePhys, rd, wr, [&] { return mach_absolute_time () >= deadline; });
