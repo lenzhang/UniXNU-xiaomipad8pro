@@ -18,3 +18,16 @@ Paths below are relative to the donor root and destinations are under `package/P
   `71ffd357b955826235af99b3efd872da6089ab27` and
   `405010e6382f5e698d8f049a437a74af6921644f`.
   GeniSpi.c, GeniSpi.h and tests/n52_transfer.c apply this scheduling to Piano's existing GENI FIFO and SE DMA engine.
+* `drivers/common/include/Sm8750DisplayFollow.h`, `drivers/common/include/tests/display_follow_fixture.h`,
+  `drivers/common/touch/TouchDisplaySync.h`, `drivers/common/touch/tests/display-sync.cpp`,
+  `drivers/common/touch/TouchScreen.cpp`, `drivers/common/touch/TouchScreen.h` and
+  `drivers/board/erhai/touch/Nt36536.cpp` become the publication and stop additions in
+  `package/include/PianoDisplayFollow.h` (existing GPL-2.0-or-later header), TouchDisplaySync.h,
+  PianoTouch.cpp, tests/n52_display_fixture.h and tests/n52_display.cpp.
+  Retain Piano power keys, D6 distinction, HID identity and first-publish binding.
+  Revisions `4220337596d18cdbdbff9b15fbd3aa30c0d637eb`,
+  `5dbf2bae8e27441912a5d2ce00cc9386fad90b79`,
+  `41e71b2fc68bf8139aacbae5b092a8859d279e5a` and
+  `8f97cc8b3b9c6da303fae35f3aa6edf01cfe1bfb`.
+  HID integration derived from ErhaiTouch, copyright 2026 Leo Zhang and macOS-DroidVM contributors.
+  Origin: lenzhang/UniXNU-xiaomipad8pro@ba3f4c833e93e47a319d8a6668f6b2baf06d4311 (package/PianoTouch/PianoTouch.cpp).
