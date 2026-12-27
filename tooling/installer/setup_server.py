@@ -1,0 +1,419 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Copyright (c) 2026 yzddmr6
+# Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/setup_server.py.
+# Changed: the network and the progress are network.py and progress.py; the sizes of the layouts name Shared too.
+"""The main process of the installer on the tablet. It starts the touch interface, drives it with one JSON
+message a line (the interface holds every text; this side sends identifiers and numbers), joins Wi-Fi (network.Network)
+and runs the transaction chosen (tablet.TabletInstaller). The log is kept in memory and copied to
+EFI/UniXNU/Installer/install.log once the ESP can be written."""
+import contextlib
+import io
+import json
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from board import REPO
+import account_recipe
+from network import Network
+from progress import NOMINAL_BYTES, STEPS, Progress, nominal_rate
+import tablet
+from layout import GIB, LAYOUT_SYSTEMS, LAYOUTS, LEAST_GIB, SHARED_NAME, need, plan, shares
+
+sys.path.insert(0, str(REPO / 'tooling/userland/account-setup'))
+import account_seed  # noqa: E402
+
+RELEASE = tablet.RELEASE
+UI = '/bin/piano-installer-ui'
+# Init restarts the tablet after a while without a mark: each user action and progress update makes one.
+MARK = '/bin/installer-mark'
+# installer-server leaves this once a computer has run a command in this session.
+HOST = '/run/installer-host'
+REBOOT_SECONDS = 10
+
+
+class Log(io.TextIOBase):
+    """Everything the transactions print, kept in memory."""
+
+    def __init__(self):
+        self.lines = []
+        self.lock = threading.Lock()
+
+    def write(self, text):
+        with self.lock:
+            self.lines.append(text)
+        return len(text)
+
+    def text(self):
+        with self.lock:
+            return ''.join(self.lines)
+
+
+class Server(tablet.Events, Network):
+    def __init__(self, send, installer=tablet.TabletInstaller, net=None, release=None, reboot=None,
+                 installer_options=None, mark=None, latest_release=None):
+        self.send_line = send
+        self.make = installer
+        self.options = installer_options or {}
+        self.net = net or self.net
+        self.release = release or {}
+        self.reboot_command = reboot or (lambda action: subprocess.run(['sh', '-c', f'sync; {action} -f']))
+        self.latest_release = latest_release or self.latest_release
+        self.log = Log()
+        self.lock = threading.Lock()
+        self.turn = threading.Lock()   # one action, or one release check's result, at a time
+        self.history = []
+        self.mode = self.layout = None
+        self.sizes = {}   # GiB by system, of the layout chosen
+        self.change = None   # what an update does to macOS (TabletInstaller.new_macos)
+        self.region = 'zh_CN'
+        self.account = {}
+        self.lang = 'zh'
+        self.worker = None
+        self.progress = None
+        self.last_sent = 0.0
+        self.esp_ready = False
+        self.probe = None
+        self.stopping = False
+        self.mark = mark or (lambda: subprocess.run([MARK]))
+
+    # Messages.
+
+    def send(self, message, remember=True):
+        with self.lock:
+            self.send_line(json.dumps(message, separators=(',', ':')))
+        if remember and message['screen'] not in ('progress', 'error'):
+            if not self.history or self.history[-1]['screen'] != message['screen']:
+                self.history.append(message)
+            else:
+                self.history[-1] = message
+
+    def current(self):
+        return self.history[-1] if self.history else None
+
+    def resend(self):
+        if self.current():
+            self.send(self.current())
+
+    def report(self, text):
+        self.log.write(time.strftime('%H:%M:%S ') + text + '\n')
+
+    # The tablet.
+
+    def start(self):
+        with contextlib.redirect_stdout(self.log):
+            try:
+                self.probe = self.make('install', **self.options)
+                self.probe.connect()
+                self.esp = self.probe.read_esp()
+                self.esp_ready = bool(self.esp)
+                self.stopped = self.esp.get('state') or {}
+                self.region = self.stopped.get('region', self.region)
+                self.send(self.welcome())
+            except Exception as error:
+                self.fail('check', error)
+
+    def welcome(self):
+        probe = self.probe
+        battery, charging = probe.power()
+        layout = self.present_layout()
+        systems = list(LAYOUT_SYSTEMS[layout]) if layout else ['android'] + (
+            ['linux'] if probe.existing == 'linux' else [])
+        version = (self.esp.get('version') or {}).get('version') if layout else None
+        modes = probe.modes(self.esp)
+        meminfo = probe.path('/proc/meminfo')
+        ram = int(meminfo.read_text().split()[1]) * 1024 if meminfo.is_file() else 0
+        disk = probe.table.sectors * 4096
+        device = dict(model=probe.model['name'].upper(), ram_gb=round(ram / 1e9 / 4) * 4,
+                      disk_gb=min((128, 256, 512, 1024), key=lambda size: abs(size * 1e9 - disk)), battery=battery,
+                      charging=charging, systems=systems)
+        return dict(screen='welcome', device=device, version=self.release.get('version'),
+                    macos=self.release.get('macos'),
+                    installed=dict(version=version, layout=layout, finished=not self.stopped) if layout else None, modes=modes,
+                    change=probe.macos_change(self.esp['version']) if 'update' in modes and
+                    self.esp['version'].get('macos') != self.release.get('macos') else None,
+                    update_check=None)
+
+    def present_layout(self):
+        """The layout the tablet has, also when the menu does not say it yet."""
+        installed = self.probe.installed_layout()
+        return installed and (self.stopped.get('layout') or installed)
+
+    def planned(self, layout, sizes):
+        return plan(self.probe.table, layout, {system: gib for system, gib in sizes.items() if system != 'macos'})
+
+    def sizes_with(self, layout):
+        """The GiB of each part with LAYOUT: chosen, the ones they have now, or the default."""
+        if layout == self.layout and self.sizes:
+            return self.sizes
+        if layout == self.present_layout():
+            now = shares(self.probe.table, layout)
+            if now.keys() == shares(self.planned(layout, {}), layout).keys() and \
+                    all(gib >= LEAST_GIB[system] for system, gib in now.items()):
+                return now
+        return shares(self.planned(layout, {}), layout)
+
+    def layouts(self):
+        """The layouts to choose from; each part is a system, its GiB and the least it can be given, None where the
+        partitions stay as they are."""
+        probe = self.probe
+        if self.mode == 'reinstall-macos':
+            name = probe.installed_layout()
+            options = [dict(id=name, parts=[[system, gib, None] for system, gib in shares(probe.table, name).items()])]
+        else:
+            options = [dict(id=name, parts=[[system, gib, LEAST_GIB[system]] for system, gib in
+                                            shares(self.planned(name, self.sizes_with(name)), name).items()])
+                       for name in LAYOUTS]
+        names = [option['id'] for option in options]
+        selected = next(name for name in (self.layout, self.stopped.get('layout'), names[0]) if name in names)
+        return dict(screen='layouts', disk_gb=probe.table.sectors * 4096 // GIB, options=options, selected=selected,
+                    region=self.region, regions=list(account_recipe.REGIONS))
+
+    def confirm(self):
+        probe = self.probe
+        installed = probe.installed_layout()
+        had = set(LAYOUT_SYSTEMS[installed]) if installed else {'android'} | (
+            {'linux'} if probe.existing == 'linux' else set())
+        layout = self.layout or installed
+        shared = ['shared_data'] if probe.table.has(SHARED_NAME) else []
+        keep, erase = [], []
+        if self.mode == 'install':
+            erase = ['android_data'] + [f'{s}_data' for s in ('linux', 'macos') if s in had] + shared
+            keep = ['android_system'] if 'android' in LAYOUT_SYSTEMS[layout] else []
+            table = self.planned(layout, self.sizes)
+        elif self.mode == 'reinstall-macos':
+            erase = ['macos_data']
+            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'))
+                    if s in had] + shared
+            table = probe.table
+        elif self.mode in ('update', 'update-installer'):
+            keep = [k for s, k in (('android', 'android_data'), ('android', 'android_system'), ('linux', 'linux_data'),
+                                   ('macos', 'macos_data')) if s in had] + shared
+            table = probe.table if self.mode == 'update' else None
+        else:
+            erase, keep, layout, table = ['all'], ['android_system'], None, None
+        sizes = [] if table is None else [[system, gib] for system, gib in reversed(shares(table, layout).items())]
+        progress = self.new_progress()
+        seconds = sum(progress.total[n] / nominal_rate(n) for n in progress.steps)
+        return dict(screen='confirm', mode=self.mode, erase=erase, keep=keep, sizes=sizes, minutes=max(1, round(seconds / 60)),
+                    reserved=self.reserved(layout), change=self.shown_change(),
+                    target_version=self.target_release['version'] if self.target_release else None)
+
+    def shown_change(self):
+        return self.change and {key: self.change[key] for key in ('from', 'to', 'gib')}
+
+    def reserved(self, layout):
+        """The systems whose partitions an installation creates empty, for their own projects to install."""
+        return ['linux'] if self.mode == 'install' and 'linux' in LAYOUT_SYSTEMS[layout] else []
+
+    def new_progress(self):
+        totals = dict(download=self.download_bytes())
+        if self.mode == 'restore-android':
+            totals['boot'] = 200 << 20
+        return Progress(STEPS['new-macos' if self.change else self.mode], totals)
+
+    def show_progress(self):
+        self.send(dict(self.progress.message(), mode=self.mode))
+
+    # Events from the transaction (tablet.Events).
+
+    def step(self, name):
+        self.report('STEP ' + name)
+        self.progress.activate(name)
+        self.mark()
+        self.flush_log()
+        self.show_progress()
+
+    def transferred(self, name, done, total):
+        if name == 'assemble' and total:
+            # The assembly counts its stages, not bytes: weigh them as the step's nominal bytes.
+            done, total = NOMINAL_BYTES['assemble'] * done // total, NOMINAL_BYTES['assemble']
+        self.progress.update(name, done, total)
+        now = time.monotonic()
+        if now - self.last_sent >= 0.5:
+            self.last_sent = now
+            self.mark()
+            self.show_progress()
+
+    def flush_log(self):
+        """Copy the log to the ESP once it holds the installer's directory."""
+        installer = getattr(self, 'installer', None)
+        if installer is None or not installer.has_esp():
+            return
+        state = getattr(installer, 'state', None) or {}
+        if not (state.get('esp') or self.esp_ready):
+            return
+        try:
+            with installer.esp(write=True) as root:
+                if (root / tablet.DIR).is_dir():
+                    installer.put_bytes(root, tablet.LOG, self.log.text().encode())
+                    self.esp_ready = True
+        except Exception as error:
+            self.report(f'Log not copied to the ESP: {error}')
+
+    # The transaction.
+
+    def run(self):
+        self.progress = self.new_progress()
+        self.show_progress()
+        try:
+            need(not self.probe.path(HOST).exists(), 'A computer is working on this tablet over USB. '
+                 'Finish there, or restart the tablet to install here')
+            with contextlib.redirect_stdout(self.log):
+                options = dict(self.options, events=self)
+                options['layout'] = self.layout
+                options['sizes'] = self.sizes
+                options['region'] = self.region
+                if self.account:
+                    options['account'] = self.account
+                if self.target_release:
+                    options['target_release'] = self.target_release
+                self.installer = self.make(self.mode, **options)
+                self.installer.run()
+        except Exception as error:
+            self.fail(self.active_step(), error)
+            return
+        self.progress.finish()
+        self.show_progress()
+        self.flush_log()
+        # The interface sends reboot when its countdown ends or the button is pressed; no countdown over a note to read.
+        unmarked = self.installer.boot_unmarked
+        self.send(dict(screen='done', mode=self.mode,
+                       reboot_in=0 if (unmarked or self.mode == 'update-installer') else REBOOT_SECONDS,
+                       reserved=self.reserved(self.installer.args.layout), unmarked=unmarked))
+
+    def active_step(self):
+        if self.progress is None:
+            return 'check'
+        active = [n for n in self.progress.steps if self.progress.state[n] == 'active']
+        return active[-1] if active else self.progress.steps[0]
+
+    def fail(self, step, error):
+        self.report('ERROR ' + ''.join(traceback.format_exception(error)))
+        self.flush_log()
+        detail = ' '.join(str(error).split())[:300] or type(error).__name__
+        self.send(dict(screen='error', step=step, detail=detail, log=tablet.LOG if self.esp_ready else None))
+
+    # Actions from the interface.
+
+    def handle(self, action):
+        self.guarded(self.dispatch, action)
+
+    def guarded(self, act, *args):
+        # A fault in any action ends on the error screen, not a frozen one with the interface gone.
+        with self.turn:
+            try:
+                act(*args)
+            except Exception as error:
+                self.fail(self.active_step(), error)
+
+    def dispatch(self, action):
+        self.mark()
+        kind = action.get('action')
+        self.report('ACTION ' + kind)
+        if self.worker and self.worker.is_alive() and kind not in ('lang',):
+            return
+        screen = (self.current() or {}).get('screen')
+        if kind == 'lang':
+            # The interface switches by itself; the language goes into the log only.
+            self.lang = action.get('value', self.lang)
+            return
+        self.checking = None   # any other action leaves the welcome screen, or asks anew
+        if kind == 'check_update':
+            self.mode = 'check-update'
+            self.change = self.target_release = None
+            if self.online():
+                self.check_for_update()
+            else:
+                self.send(self.wifi(networks=self.scan()))
+        elif kind == 'mode':
+            self.mode = action['value']
+            self.change = self.target_release = None
+            self.account = {}
+            self.layout, self.sizes = None, {}
+            if self.mode in ('install', 'reinstall-macos'):
+                self.send(self.layouts())
+            elif self.mode == 'update':
+                self.change = self.probe.new_macos()
+                self.layout = self.probe.installed_layout()
+                self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
+            else:
+                self.send(self.confirm())
+        elif kind == 'layout' and screen == 'layouts':
+            self.layout, self.sizes = action['id'], action.get('sizes') or {}
+            self.region = action.get('region', self.region)
+            self.history[-1] = self.layouts()   # what Back shows
+            self.send(dict(screen='account', error=None))
+        elif kind in ('account', 'default_account') and screen == 'account':
+            self.account = {}
+            if kind == 'account':
+                user, password = action['user'], action['password']
+                fault = account_seed.account_fault(user, password) or (password != action['confirm'] and 'password')
+                if fault:
+                    self.send(dict(screen='account', error=fault))
+                    return
+                self.account = dict(user=user, password=password)
+            # Back from the next screen shows the fields, not a fault that has been corrected.
+            self.history[-1] = dict(screen='account', error=None)
+            self.send(self.wifi(networks=self.scan()) if not self.online() else self.confirm())
+        elif kind == 'wifi_scan':
+            self.send(self.wifi(networks=self.scan()))
+        elif kind == 'wifi_connect':
+            self.connect(action['ssid'], action.get('psk', ''), action.get('proxy', ''))
+        elif kind == 'confirm' and screen == 'confirm':
+            self.worker = threading.Thread(target=self.run, daemon=True)
+            self.worker.start()
+        elif kind in ('back', 'retry'):
+            self.back()
+        elif kind in ('reboot', 'poweroff') and not self.stopping:
+            # The countdown and the button may both send it: the first one counts.
+            self.stopping = True
+            self.flush_log()
+            self.reboot_command(kind)
+
+    def back(self):
+        """From an error, the screen before it; elsewhere, the screen before this one."""
+        if not self.history:
+            self.start()
+            return
+        if self.history and self.history[-1]['screen'] in ('confirm',) and self.progress is not None:
+            self.progress = None
+            if self.mode == 'update':
+                self.change = self.probe.new_macos()   # none is left once the new system was committed
+            if self.needs_network() and not self.online():
+                self.send(self.wifi(networks=self.scan()))
+            else:
+                self.send(self.confirm())
+            return
+        if len(self.history) > 1:
+            self.history.pop()
+        self.resend()
+
+    def needs_network(self):
+        return self.mode != 'restore-android'
+
+
+def main():
+    release = json.loads(RELEASE.read_text()) if RELEASE.is_file() else {}
+    ui = subprocess.Popen([UI], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    def send(line):
+        ui.stdin.write(line + '\n')
+        ui.stdin.flush()
+
+    server = Server(send, release=release)
+    server.start()
+    for line in ui.stdout:
+        try:
+            action = json.loads(line)
+        except json.JSONDecodeError:
+            server.report('Unreadable message from the interface')
+            continue
+        server.handle(action)
+    sys.exit(ui.wait())
+
+
+if __name__ == '__main__':
+    main()
