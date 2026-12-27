@@ -175,7 +175,7 @@ static void profile_input(const PianoCpSys *sys, const PianoCpState *s, PianoCha
     ci->soc_max_pct = sys->soc_high_pct > sys->soc_pct ? sys->soc_high_pct : sys->soc_pct;
     ci->ffc_eligible = sys->ffc_eligible;
     ci->done = sys->done;
-    ci->ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
+    if (sys->cells_valid) ci->ibat_ma = sys->ibat_a_ma + sys->ibat_b_ma;
 }
 
 static int32_t cell_fv_mv(const PianoCpState *s)
@@ -731,6 +731,14 @@ void piano_cp_decide(const PianoCpSys *sys, const struct piano_cp_in *drv, Piano
     /* a new attach clears the latch and the fault count */
     if (!s->attach_known || sys->attach_seq != s->attach_seq || !sys->attached || sys->sleep_pending || !sys->awake)
         zero(&s->curve, sizeof s->curve);
+    /* Full can arrive on the buck while the pump waits to retry. Both
+     * start_gate and stop_reason return before selecting a row on done.
+     * Let the existing selector retire FFC before either early return. */
+    if (sys->done && sys->attached && sys->awake && !sys->sleep_pending) {
+        PianoChargeCpInput ci = {0};
+        profile_input(sys, s, &ci);
+        piano_charge_cp_select_profile(&ci, &s->curve);
+    }
     if (!s->attach_known || sys->attach_seq != s->attach_seq) {
         const int was_latched = s->state == PIANO_CPS_LATCHED;
         s->attach_known = 1;
