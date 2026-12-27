@@ -15,7 +15,9 @@
 #   --rollback   the fallback prefix of this boot undone while no swap file exists; the volume stays (docs/swap.md)
 # Never on a volatile Data volume (the RAM disk of a test image: a swap file there would be RAM), nor on a store that refuses
 # writes (state 5): nothing added, mounted or set. vm.swapfileprefix is written only while no swap file exists (vm.swapusage
-# total 0) and never by --check.
+# total 0) and never by --check. Stale swap files of an earlier boot (exact regular non-symlink swapfile0 to swapfile99: old
+# plaintext before 0197, or crash-left) are removed in both the VM and fallback locations before the prefix is set, only
+# while vm.swapusage total is 0; the kernel truncates a file only when it opens that same name again.
 # One "piano-swap-vm: ..." line with the result on stdout, in the system log and in the status file (its first line: the
 # boot session UUID). Test seams: PIANO_SWAPVM_ROOT (a directory standing for /), PIANO_SWAPVM_PATH (stub commands first),
 # PIANO_SWAPVM_WAIT, PIANO_SWAPVM_PERIOD, PIANO_SWAPVM_STATE, PIANO_SWAPVM_STATUS, PIANO_SWAPVM_DATA (the Data mount point, for
@@ -76,6 +78,25 @@ store_state() {
 swap_unused() {
   total=$(sysctl -n vm.swapusage 2> /dev/null | sed -n 's/^total = \([0-9][0-9.]*\).*/\1/p')
   case "$total" in ''|*[!0.]*) return 1 ;; *[1-9]*) return 1 ;; esac
+  return 0
+}
+
+# reclaim_stale: removes swap files left by an earlier boot in both locations (exact regular non-symlink swapfile0 to
+# swapfile99), only while vm.swapusage total is 0; never a symlink, directory or other name
+reclaim_stale() {
+  swap_unused || return 0
+  for r_dir in "$R$MNT" "$R$FALLBACK_DIR"; do
+    [ -d "$r_dir" ] && [ ! -L "$r_dir" ] || continue
+    r_n=0
+    while [ "$r_n" -le 99 ]; do
+      r_file=$r_dir/swapfile$r_n
+      if [ -f "$r_file" ] && [ ! -L "$r_file" ]; then
+        swap_unused || return 0
+        rm -f "$r_file"
+      fi
+      r_n=$((r_n + 1))
+    done
+  done
   return 0
 }
 
@@ -209,7 +230,10 @@ mount_vm() {
 fallback() {
   if ! mkdir -p "$R$FALLBACK_DIR" 2> /dev/null || [ ! -d "$R$FALLBACK_DIR" ] || [ -L "$R$FALLBACK_DIR" ]; then
     say "none: no VM volume ($1) and $FALLBACK_DIR is not a directory: nothing set after ${w} s"
-  elif [ "$(prefix_now)" = "$FALLBACK_PREFIX" ]; then
+    return 0
+  fi
+  reclaim_stale
+  if [ "$(prefix_now)" = "$FALLBACK_PREFIX" ]; then
     say "fallback: no VM volume ($1): vm.swapfileprefix is already $FALLBACK_PREFIX after ${w} s"
   elif set_prefix "$FALLBACK_PREFIX"; then
     printf '%s\n' "$(boot_now)" > "$STATE/fallback.boot.new" && mv -f "$STATE/fallback.boot.new" "$STATE/fallback.boot"
@@ -237,6 +261,7 @@ pass() {
     sleep "$period"; w=$((w + period))
   done
   if ensure_volume && mount_vm; then
+    reclaim_stale
     p=$(prefix_now)
     if [ "$p" = "$DEFAULT_PREFIX" ]; then p='the kernel default'
     elif set_prefix "$DEFAULT_PREFIX"; then rm -f "$STATE/fallback.boot"; p="set back to the default (it was $p)"

@@ -103,6 +103,10 @@ if args[:1] == ["-n"]:
     elif name == "vm.swapfileprefix":
         print(db["prefix"])
     elif name == "vm.swapusage":
+        if db["swapusage_fail"]:
+            print("sysctl: cannot read vm.swapusage", file=sys.stderr)
+            save()
+            sys.exit(1)
         total = db["swap_total_mib"]
         print("total = %.2fM  used = 0.00M  free = %.2fM  (encrypted)" % (total, total))
     elif name == "kern.bootsessionuuid":
@@ -190,7 +194,7 @@ class Rig:
     def reset(self, **changes):
         data = {"boot": "00000000-0000-4000-8000-000000000001", "memsize": 13954449408, "ceiling": 200 * 2**30,
                 "data_mounted": True, "diskutil_ready": True, "data_io": "mode=concurrent depth=8 store_rd=0/0us store_state=2",
-                "prefix": PREFIX, "swap_total_mib": 0, "sysctl_fail": False, "container": "disk9", "next_slice": 2,
+                "prefix": PREFIX, "swap_total_mib": 0, "swapusage_fail": False, "sysctl_fail": False, "container": "disk9", "next_slice": 2,
                 "role_names": {"V": "VM"}, "volumes": [], "mount_fail": False, "umount_fail": False, "add_fail": "", "calls": [],
                 "mounts": ["/dev/disk9s1 on /System/Volumes/Data (apfs, local, journaled, nobrowse)"]}
         data.update(changes)
@@ -509,6 +513,65 @@ def install_tests(tmp):
     check("[[" not in SCRIPT.read_text() and "<<<" not in SCRIPT.read_text() and " local " not in SCRIPT.read_text(),
           "the script is POSIX sh (no [[, no here-string, no local)")
 
+STALE_NAMES = ("swapfile0", "swapfile1", "swapfile2", "swapfile3", "swapfile4", "swapfile99")
+
+
+def stale_files(rig):
+    """Legacy plaintext and crash-left swap files in both the VM and the fallback location."""
+    fallback = rig.root / "private/var/vm"
+    fallback.mkdir(parents=True, exist_ok=True)
+    for name in STALE_NAMES:
+        (rig.vm / name).write_bytes(b"legacy plaintext memory")
+        (fallback / name).write_bytes(b"legacy plaintext memory")
+    return fallback
+
+
+def stale_tests(tmp):
+    print("10. stale swap files: legacy plaintext and crash-left files reclaimed while swap is unused")
+    rig = Rig(tmp / "stale-vm")
+    rig.volume()
+    fallback = stale_files(rig)
+    rc, out = rig.run()
+    check(rc == 0 and line(out).startswith("piano-swap-vm: vm-volume: ") and
+          not any((rig.vm / n).exists() for n in STALE_NAMES) and not any((fallback / n).exists() for n in STALE_NAMES),
+          f"a VM-volume boot removes swapfile0..4 and swapfile99 in both locations ({line(out)[:50]})")
+    rig = Rig(tmp / "stale-fallback")
+    rig.reset(add_fail="Could not add volume: -69830")
+    fallback = stale_files(rig)
+    rc, out = rig.run()
+    check(rc == 0 and rig.db["prefix"] == FALLBACK and line(out).startswith("piano-swap-vm: fallback: ") and
+          not any((rig.vm / n).exists() for n in STALE_NAMES) and not any((fallback / n).exists() for n in STALE_NAMES),
+          f"a fallback boot removes them in both locations too ({line(out)[:50]})")
+    for name, changes in (("vm-in-use", {"swap_total_mib": 512}),
+                          ("fallback-in-use", {"add_fail": "Could not add volume: -69830", "swap_total_mib": 512}),
+                          ("vm-unreadable", {"swapusage_fail": True}),
+                          ("fallback-unreadable", {"add_fail": "Could not add volume: -69830", "swapusage_fail": True})):
+        rig = Rig(tmp / ("stale-" + name))
+        rig.reset(**changes)
+        if name.startswith("vm"):
+            rig.volume()
+        fallback = stale_files(rig)
+        rc, out = rig.run()
+        check(rc == 0 and all((rig.vm / n).exists() and (fallback / n).exists() for n in STALE_NAMES),
+              f"vm.swapusage {name.split('-', 1)[1]}: no stale file is removed ({line(out)[:50]})")
+    rig = Rig(tmp / "stale-names")
+    rig.volume()
+    fallback = stale_files(rig)
+    for folder in (rig.vm, fallback):
+        (folder / "target").write_text("kept\n")
+        (folder / "swapfile0").unlink()
+        (folder / "swapfile0").symlink_to("target")
+        for name in ("swapfile100", "swapfileX", "keep"):
+            (folder / name).write_text("kept\n")
+    rc, out = rig.run()
+    kept = all((folder / "target").read_text() == "kept\n" and (folder / "swapfile0").is_symlink() and
+               all((folder / n).read_text() == "kept\n" for n in ("swapfile100", "swapfileX", "keep"))
+               for folder in (rig.vm, fallback))
+    gone = all(not (folder / n).exists() for folder in (rig.vm, fallback) for n in STALE_NAMES[1:])
+    check(rc == 0 and kept and gone,
+          f"symlink swapfile0 and unrelated names (swapfile100, swapfileX, keep) stay; regular swapfile1..4 and 99 go ({line(out)[:50]})")
+
+
 LAUNCHCTL = r'''import os, sys
 from pathlib import Path
 state = Path(os.environ["LAUNCHD"])
@@ -570,7 +633,7 @@ class Layer:
 
 
 def installer_tests(tmp):
-    print("10. install.sh's hook: the installer adds the volume once (the unit's layer on a scratch root)")
+    print("11. install.sh's hook: the installer adds the volume once (the unit's layer on a scratch root)")
     for shell in ("/bin/sh", "/bin/dash"):
         tag = Path(shell).name
         layer = Layer(tmp / f"{tag}-install", shell)
@@ -602,7 +665,7 @@ def installer_tests(tmp):
               f"{tag}: no diskutil yet: deferred to the job, no failure")
 
 def real_apfs_tests(tmp):
-    print("11. --real-apfs: a fresh APFS image, the real diskutil and plutil; only sysctl, logger and sleep are stand-ins")
+    print("12. --real-apfs: a fresh APFS image, the real diskutil and plutil; only sysctl, logger and sleep are stand-ins")
     rig = Rig(tmp / "real")
     stubs = tmp / "real-bin"
     stubs.mkdir()
@@ -650,6 +713,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="userland-swap-") as folder:
         tmp = Path(folder).resolve()
         install_tests(tmp)
+        stale_tests(tmp)
         installer_tests(tmp)
         if REAL:
             real_apfs_tests(tmp)

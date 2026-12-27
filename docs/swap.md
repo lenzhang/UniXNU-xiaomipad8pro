@@ -29,7 +29,9 @@ of 2026-12-07/08, not in this repository.
   write fails. The two 256-bit keys are random, made at the first swap-out of a boot and never stored, so what a swap file
   holds after a reset cannot be read. If the key or the cipher cannot be set up the kernel stops at an assertion before the
   write; it never writes a segment as it is. Before 0197 the segments went out in plaintext, and `vm.swapusage` said
-  `(encrypted)` all the same: that word is a constant of `macx_swapinfo()`, no proof.
+  `(encrypted)` all the same: that word is a constant of `macx_swapinfo()`, no proof. Since the kernel truncates a file
+  only when it reopens the same numbered name, the job's pass retires `swapfile0` to `swapfile4` left in plaintext by the
+  old kernel, and crash-left files, once per boot while swap is unused (§2, item 5).
 - **No jetsam, no freezer.** Both were options of the iOS kernel. Memory pressure is a Mac's: the compressor, then swap, then
   the pressure notifications and the "out of application memory" path. k27 0124's idle compressor needs swap inactive
   and so does nothing while swap is configured (`vm.compressor_mode` 4).
@@ -68,7 +70,14 @@ Unit `piano-swap-vm` of `configs/userland.toml`: `/usr/local/libexec/piano-swap-
    the job sets `vm.swapfileprefix=/private/var/vm/swapfile` for this boot: once, and only while `vm.swapusage` reads
    `total = 0.00M`. The kernel default is back at the next boot. Swap on Data shares the owner's space and is pinned by Data
    snapshots: that is why the VM volume is the shipped form and this only the fallback.
-5. **Read-only check and rollback.** `sudo sh /usr/local/libexec/piano-swap-vm --check` compares the record of this boot
+5. **Stale swap files retired while swap is unused.** XNU opens `<prefix><n>` with `O_TRUNC` only when it opens that numbered
+   name again: `swapfile0` to `swapfile4` written in plaintext before 0197 (after an upgrade), or `swapfile0` to
+   `swapfile99` left by a crash, would otherwise stay readable (the old plaintext) or allocated (many GiB in the shared pool)
+   indefinitely. Before it sets a prefix (and after it mounts the VM volume), the job's pass removes the exact names
+   `swapfile0` to `swapfile99` that are regular files and not symlinks (nothing else matches: not `swapfile100`, `swapfileX`
+   or a link) in both `/System/Volumes/VM` and `/private/var/vm`, only while `vm.swapusage` reads `total = 0.00M`. When swap
+   is in use, or `vm.swapusage` is unreadable, nothing is removed (the next pass with swap unused does it).
+6. **Read-only check and rollback.** `sudo sh /usr/local/libexec/piano-swap-vm --check` compares the record of this boot
    with the mount table and the prefix (0 as recorded; 1 a difference, or a run that set nothing; 3 nothing recorded for
    this boot yet, which `install.sh --check` reports as PENDING, not as a failure). `--rollback`, which `install.sh` runs
    when the unit leaves the manifest, undoes the fallback of this boot while no swap file exists and keeps the volume.
@@ -121,8 +130,8 @@ on `linux_data` through NativeUfs, like any Data write (with `data-store-write-b
 ## 5. Host tests
 
 ```sh
-python3 tooling/userland/test-swap-vm.py               # 82 checks: the step, the job, the fallback, --check, --rollback,
-                                                      # the job file and the manifest, the unit's layer through install.sh (sh, dash)
+python3 tooling/userland/test-swap-vm.py               # 87 checks: the step, the job, the fallback, stale-file reclamation,
+                                                      # --check, --rollback, the job file and the manifest, the unit's layer through install.sh (sh, dash)
 python3 tooling/userland/test-swap-vm.py --real-apfs   # + 5: a fresh hdiutil APFS image, the real diskutil and plutil
 python3 tooling/userland/test-stage.py                 # 355: the manifest, install.sh, the real layer (the job loaded), the empty layer
 ```
@@ -178,6 +187,7 @@ no `writes refused`, no I/O error, no `Failed to open swap file`. Stop the press
 ```sh
 ls -l /private/var/vm; rm -f /private/var/vm/swapfile*
 ```
+(The unit's next pass retires regular `swapfile0..99` there, and in `/System/Volumes/VM`, while swap is unused: §2, item 5.)
 
 **5. S2 by hand: the VM volume**, the unit's own commands:
 ```sh
