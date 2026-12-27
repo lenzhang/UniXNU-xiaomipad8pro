@@ -9,6 +9,8 @@ the sysctls and boot arguments the drivers rely on, and had both.
 
 Piano adaptation (2026-12-27): retain BCM2837's board and signing options.
 KASAN and SPTM share KERNEL_DEV here. Keep their POST and assertion coverage.
+The retained console parses pstore boot arguments even without XNUPOST.
+Keep its platform declarations with the unconditional includes.
 SPDX-License-Identifier: APSL-2.0
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -86,3 +88,21 @@ index b4293ab..6aef0aa 100644
 
 
  static inline bool
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -44,6 +44,7 @@
+ #include <console/serial_protos.h>
+ #include <kern/startup.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include <kern/thread.h>
+ #include <kern/cpu_data.h>
+ #include <kern/sched_prim.h>
+@@ -62,6 +63,5 @@
+ #ifdef CONFIG_XNUPOST
+ #include <tests/xnupost.h>
+-#include <pexpert/pexpert.h>
+ kern_return_t console_serial_test(void);
+ kern_return_t console_serial_parallel_log_tests(void);
+ #endif
