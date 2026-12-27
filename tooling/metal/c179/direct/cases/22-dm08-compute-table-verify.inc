@@ -201,7 +201,7 @@ static void dm22(id<MTLDevice> device, char** argv)
     requireRetained(command, heap, "the heap declaration is retained");
     requireRetained(command, extra, "a declaration outside the binding table is retained");
     require(residency(command).count == 3, "only the declared roots are retained");
-    require(writerCount(command, arg) == 2, "each recorded dispatch replays the potential write once");
+    require(writerCount(command, arg) == 1, "a declaration is one potential write for all the dispatches after it");
     require(writerCount(command, extra) == 1, "the unbound declaration becomes a potential writer once");
     require(!tracks(command, untracked), "the snapshot never reads the mutable argument bytes");
 
