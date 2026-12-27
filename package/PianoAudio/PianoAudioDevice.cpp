@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
 //
 // piano's speaker and microphone as the built-in audio devices macOS's HAL takes: IOAudio2Devices (HALS_IOA2Manager in audiomxd /
 // coreaudiod matches IOServiceMatching("IOAudio2Device") + IOObjectConformsTo), opened through an IOAudio2DeviceUserClient.
@@ -50,6 +50,7 @@
 #include "AudioDisplayHost.h"
 #include "AudioPcm.h"
 #include "AudioControl.h"
+#include "AudioDataSource.h"
 #include "AudioControlNotification.h"
 #include "AudioCapture.h"
 #include "AudioLive.h"
@@ -125,7 +126,7 @@ enum : uint32_t {
     FlagsS24High = 0x4 | 0x10,                            // signed integer, at the top of its 32 bits (the external display)
     TerminalSpeaker = 0x73706b72, TerminalMicrophone = 0x6d696372,   // 'spkr', 'micr'
     StatusType = 0, StreamMemory = 0x10000000,
-    ControlVolume = 1, ControlMute = 2,
+    ControlVolume = 1, ControlMute = 2, ControlDataSource = 3,
     LevelBaseClass = PIANO_AUDIO_CONTROL_BASE_LEVEL,
     LevelClass = PIANO_AUDIO_CONTROL_CLASS_VOLUME,
     MuteBaseClass = PIANO_AUDIO_CONTROL_BASE_TOGGLE,
@@ -283,8 +284,9 @@ OSDefineMetaClassAndStructors(PianoAudioDevice, IOService)
 OSDefineMetaClassAndStructors(PianoAudioUserClient, IOUserClient)
 
 namespace {
-void setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
-    if (OSNumber *n = OSNumber::withNumber(value, bits)) { d->setObject(key, n); n->release(); }
+bool setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
+    if (OSNumber *n = OSNumber::withNumber(value, bits)) { const bool ok = d->setObject(key, n); n->release(); return ok; }
+    return false;
 }
 void setNumber(IORegistryEntry *e, const char *key, uint64_t value, unsigned bits = 32) {
     if (OSNumber *n = OSNumber::withNumber(value, bits)) { e->setProperty(key, n); n->release(); }
@@ -461,7 +463,7 @@ void PianoAudioDevice::publish(IORegistryEntry *e) {
 }
 
 OSArray *PianoAudioDevice::controls() const {
-    OSArray *a = OSArray::withCapacity(2);
+    OSArray *a = OSArray::withCapacity(3);
     if (!a) return a;
     /* One level/mute over every input channel: mic-dual1 keeps the single inpt control. */
     const uint32_t ch = channels();
@@ -469,6 +471,8 @@ OSArray *PianoAudioDevice::controls() const {
     OSDictionary *mute = makeControl(ControlMute, MuteBaseClass, MuteClass, masterMute ? 1 : 0, true, isInput, ch);
     if (level) { a->setObject(level); level->release(); }
     if (mute) { a->setObject(mute); mute->release(); }
+    piano_audio_add_data_source<OSDictionary, OSNumber, OSString>(a, ControlDataSource, isInput, kOSBooleanTrue,
+        [](OSDictionary *d, const char *key, uint32_t v) { return setNumber(d, key, v); });
     return a;
 }
 
