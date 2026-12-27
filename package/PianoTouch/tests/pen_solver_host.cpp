@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PenSolver.h against the positions and tilts the reference's own StylusDecoder gives for the same synthetic frames
 // (PenSolverReference.inc; how it was made is in its header), and PenFloat.h against the host's floats.
+//
+// Build: c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -I.. pen_solver_host.cpp -o /tmp/pen_solver_host && /tmp/pen_solver_host
 #include "PenSynthetic.h"
 #include <algorithm>
 #include <bit>
