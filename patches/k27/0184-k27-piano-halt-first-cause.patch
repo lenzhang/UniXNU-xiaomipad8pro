@@ -105,7 +105,7 @@ index 96a7f67..f34d5ec 100644
  		delay(1);
  	}
  	return false;
-@@ -1352,6 +1360,82 @@ piano_halt_reset_site(unsigned site)
+@@ -1352,31 +1360,94 @@ piano_halt_reset_site(unsigned site)
  	piano_record(site, true);
  }
 
@@ -188,10 +188,8 @@ index 96a7f67..f34d5ec 100644
  static void
  piano_last_halt_init(void)
  {
-@@ -1362,26 +1446,13 @@ piano_last_halt_init(void)
- 	if (SecureDTLookupEntry(NULL, "/arm-io/piano-bt", &board) != kSuccess &&
- 	    (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
- 	     SecureDTGetProperty(chosen, "piano-extra-ram", &prop, &size) != kSuccess)) return;
+ 	/* SMC means native. piano_map_sdam checks the arbiter and the SDAM's owner. */
+ 	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) return;
 -	uint8_t record[PH_BYTES], firmware = 0;
 -	if (piano_map_sdam()) goto done;
 -	(void)halt_read(PIANO_FW_SITE_OFFSET, &firmware);
@@ -221,7 +219,7 @@ index 96a7f67..f34d5ec 100644
  	if (piano_fw_ours(firmware)) {
  		static const char *const names[] = {"selector-fastboot","picker-flag","bootguard-fastboot",
  		    "bootguard-off","tools-fastboot","UniXNU-restart","UniXNU-off","menu-restart","menu-off","fastboot-reboot"};
-@@ -1390,7 +1461,10 @@ done:
+@@ -1385,7 +1456,10 @@ done:
  		if (!halt_write(PIANO_FW_SITE_OFFSET, 0))
  			strlcat(piano_last_halt, " (firmware byte uncleared)", sizeof(piano_last_halt));
  	}
@@ -233,7 +231,7 @@ index 96a7f67..f34d5ec 100644
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, piano_last_halt_init);
 
-@@ -2134,6 +2208,7 @@ piano_guard_healthy(uint64_t now)
+@@ -2129,6 +2203,7 @@ piano_guard_healthy(uint64_t now)
  		}
  	}
  	piano_guard_retry_clear();   /* k27 0145: a healthy installed boot hands the next failure the full budget again */
@@ -241,7 +239,7 @@ index 96a7f67..f34d5ec 100644
  	piano_guard_log();
  }
 
-@@ -2150,10 +2225,11 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -2145,10 +2220,11 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		if (stuck >= 0 && piano_halt_claim(PH_EMERGENCY)) {
  			piano_guard_stuck = stuck;
  			piano_guard_silent = true;
@@ -255,7 +253,7 @@ index 96a7f67..f34d5ec 100644
  			piano_guard_dump(stuck, now / NSEC_PER_MSEC);   /* k27 0141: what every CPU was doing, before the reset */
  			delay(200000);
  			piano_psci_reset(PR_GUARD_CPU);
-@@ -2172,9 +2248,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -2167,9 +2243,10 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_decided_ns = now;
  		piano_guard_state = PIANO_GUARD_FAILED;
  		piano_guard_silent = true;

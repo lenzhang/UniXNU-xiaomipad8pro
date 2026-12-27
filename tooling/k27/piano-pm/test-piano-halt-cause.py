@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parents[1]
 PM = HERE / 'piano-pm'
 HEADER = 'piano_halt_cause_policy.h'
 PATCH = next((HERE.parents[1] / 'patches/k27').glob('0184-*.patch'))
+RECORD = next((HERE.parents[1] / 'patches/k27').glob('0097-*.patch'))
 MUTANTS = [
     ('PHC_PANIC = PH_PANIC', 'PHC_PANIC = 0x4a'),
     ('PHC_GUARD + cpu', 'PHC_GUARD + 1'),
@@ -46,6 +47,9 @@ def main():
     assert 'piano_debug_timeout(trap_is_stackshot, true, -1)' in added
     assert 'piano_halt_healthy();' in added and 'strlcat(piano_last_halt, cause,' in added
     assert not any(t in added for t in ('delay(', 'PE_parse_boot_arg', 'SYSCTL_', 'SDAM_RETRY', 'SDAM_REASON'))
+    # The record must not hang on an optional device-tree node: pad1's tree had no Bluetooth address and lost it.
+    init = RECORD.read_text().split('+piano_last_halt_init(void)\n')[1].split('\n+}')[0]
+    assert 'ml_psci_conduit' in init and 'SecureDT' not in init, 'the reset record depends on a device-tree node'
     start = added.index('static uint8_t halt_previous;')
     end = added.index('\n}', added.index('piano_halt_open(', start)) + 2
     with tempfile.TemporaryDirectory() as d:

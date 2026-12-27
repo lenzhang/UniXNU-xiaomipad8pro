@@ -350,7 +350,7 @@ index a87114a..4068fd1 100644
  {
  	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
  	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
-@@ -1152,23 +1219,173 @@ piano_set_restart_reason(uint8_t reason, const char *who)
+@@ -1152,23 +1219,168 @@ piano_set_restart_reason(uint8_t reason, const char *who)
  	if (obsv_page == 0 || chnl == NULL) {
  		return -4;
  	}
@@ -471,13 +471,8 @@ index a87114a..4068fd1 100644
 +static void
 +piano_last_halt_init(void)
 +{
-+	DTEntry chosen, board;
-+	const void *prop;
-+	unsigned size;
++	/* SMC means native. piano_map_sdam checks the arbiter and the SDAM's owner. */
 +	if (ml_psci_conduit != ML_PSCI_CONDUIT_SMC) return;
-+	if (SecureDTLookupEntry(NULL, "/arm-io/piano-bt", &board) != kSuccess &&
-+	    (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
-+	     SecureDTGetProperty(chosen, "piano-extra-ram", &prop, &size) != kSuccess)) return;
 +	uint8_t record[PH_BYTES], firmware = 0;
 +	if (piano_map_sdam()) goto done;
 +	(void)halt_read(PIANO_FW_SITE_OFFSET, &firmware);
@@ -537,7 +532,7 @@ index a87114a..4068fd1 100644
  static void
  piano_reset_init(void)
  {
-@@ -1393,7 +1610,16 @@ piano_pe_halt_restart(unsigned int type)
+@@ -1393,7 +1605,16 @@ piano_pe_halt_restart(unsigned int type)
  	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
  	    piano_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
  	__builtin_arm_dsb(0xf);
@@ -554,7 +549,7 @@ index a87114a..4068fd1 100644
  	printf("piano-psci-halt: PSCI %s returned %d\n", name, ret);
  	return ret != 0 ? ret : -1;
  }
-@@ -1548,16 +1774,18 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1548,16 +1769,18 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_max_gap_ns = now - piano_guard_last_ns;
  	}
  	piano_guard_last_ns = now;
@@ -576,7 +571,7 @@ index a87114a..4068fd1 100644
  			piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
  			return;   /* still here: no more pings, the watchdog bites within 32 s */
  		}
-@@ -1568,6 +1796,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1568,6 +1791,7 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		piano_guard_healthy(now);
  		break;
  	case PIANO_GUARD_GO_FAILED:
@@ -584,7 +579,7 @@ index a87114a..4068fd1 100644
  		piano_reset_reason_record(PRR_GUARD, "boot milestone deadline failed");
  		piano_guard_decided_ns = now;
  		piano_guard_state = PIANO_GUARD_FAILED;
-@@ -1576,7 +1805,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1576,7 +1800,9 @@ piano_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		    piano_guard_exec_name, into);
  		piano_guard_log();
  		delay(200000);
@@ -595,7 +590,7 @@ index a87114a..4068fd1 100644
  		piano_reset_reason_record(PRR_WATCHDOG, "guard PSCI reset returned; pings stopped");
  		return;   /* still here: no more pings, the watchdog bites within 32 s */
  	default:
-@@ -1609,11 +1840,13 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1609,11 +1835,13 @@ piano_guard_hang(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		printf("piano-boot-guard: test: the watchdog is off, so no CPU is stopped (nothing would reset the tablet)\n");
  		return;
  	}
@@ -609,7 +604,7 @@ index a87114a..4068fd1 100644
  	(void)cpu_broadcast_xcall(&piano_guard_spin_sync, TRUE, piano_guard_spin, &piano_guard_spin_sync);
  	piano_guard_spin(NULL);
  }
-@@ -1673,6 +1906,7 @@ piano_boot_guard_init(void)
+@@ -1673,6 +1901,7 @@ piano_boot_guard_init(void)
  	    piano_guard_cpus ? "on" : "off", secs, piano_guard_need_exec ? "the exec of " : "the uptime alone",
  	    piano_guard_need_exec ? piano_guard_exec_name : "");
  	if (wdt && !piano_guard_ping) {
@@ -617,7 +612,7 @@ index a87114a..4068fd1 100644
  		piano_reset_reason_record(PRR_WATCHDOG, "boot-guard test: watchdog enabled without pings");
  		printf("piano-boot-guard: test: no pings (piano-boot-guard-ping=0): the watchdog bites about 32 s from now, into %s\n",
  		    piano_guard_reason == 2 ? "ABL fastboot" : "the installed system");
-@@ -1901,12 +2135,16 @@ halt_all_cpus(boolean_t reboot)
+@@ -1901,12 +2130,16 @@ halt_all_cpus(boolean_t reboot)
  			    ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
  			__builtin_arm_dsb(0xf);
  		}

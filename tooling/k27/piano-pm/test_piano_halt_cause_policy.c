@@ -76,9 +76,11 @@ static void boot(const char *expected)
 
 #ifdef STAGED
 typedef int DTEntry;
-enum { kSuccess = 0, ml_psci_conduit = 2, ML_PSCI_CONDUIT_SMC = 2, PF_SELECTOR = 1 };
-#define SecureDTLookupEntry(a,b,c) ((void)(c), kSuccess)
-#define SecureDTGetProperty(a,b,c,d) ((void)(a), (void)(c), (void)(d), kSuccess)
+enum { kSuccess = 0, kError = -1, ML_PSCI_CONDUIT_HVC = 1, ML_PSCI_CONDUIT_SMC = 2, PF_SELECTOR = 1 };
+static int ml_psci_conduit = ML_PSCI_CONDUIT_SMC;
+/* pad1's device tree on 2026-12-27: no optional node (no private Bluetooth address). The record may not depend on one. */
+#define SecureDTLookupEntry(a,b,c) ((void)(c), kError)
+#define SecureDTGetProperty(a,b,c,d) ((void)(a), (void)(c), (void)(d), kError)
 #define piano_map_sdam() 0
 #define piano_fw_ours(x) ((x) == PF_SELECTOR)
 #include "init.inc"
@@ -93,8 +95,21 @@ static void successor(void)
 	CHECK(!held && tries == 1);
 }
 
+/* A VM (HVC) has no PMIC: nothing is touched. */
+static void vm(void)
+{
+	ml_psci_conduit = ML_PSCI_CONDUIT_HVC;
+	halt_ready = false;
+	tries = writes = 0;
+	strcpy(piano_last_halt, "unavailable");
+	piano_last_halt_init();
+	CHECK(!halt_ready && !tries && !writes && !strcmp(piano_last_halt, "unavailable"));
+	ml_psci_conduit = ML_PSCI_CONDUIT_SMC;
+}
+
 static void health(void)
 {
+	vm();
 	memset(r, 0, sizeof(r));
 	r[0] = PH_MAGIC;
 	r[1] = PH_VERSION;
