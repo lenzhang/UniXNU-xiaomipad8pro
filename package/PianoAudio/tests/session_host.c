@@ -66,7 +66,7 @@ struct World {
     uint8_t nack_address;              // ... to this address (0: to any)
     unsigned nacks, status_reads;      // the failures injected; the STATUS reads (one per amplifier per poll)
     uint64_t nack_us, answer_us;       // when the last one got no acknowledge, when that amplifier's STATUS was read again
-    int need_swap, swapped;           // the bus answers only once SDA and SCL are swapped
+    int silent_bus;
     int lpass_reads, pins_on, pins_calls, smmu_calls;
     // ---- the buffer handed to the DSP
     uint8_t dma[AUDIO_DMA_BYTES];
@@ -177,7 +177,7 @@ static int transfer(void *ctx, uint8_t address, const uint8_t *out, uint32_t out
         in[0] = 0; in[1] = 0x80;
         return 0;
     }
-    if (!a || (w.need_swap && !w.swapped)) return -1;
+    if (!a || w.silent_bus) return -1;
     if (status && w.nacks && !w.answer_us && address == w.nack_address) w.answer_us = w.now_us;   // its status read again
     amp_derive(a);
     if (out_len == 3 && !in_len) {
@@ -509,18 +509,12 @@ static void testNoTone(void)
     CHECK(w.writes >= 50 && w.writes <= 60 && logged("first STATUS"));
 }
 
-static int bus_swap(void *ctx) {(void)ctx; if (w.swapped) return 0; w.swapped = 1; return 1;}
-static void swapped_bus(AudioSessionConfig *c, AudioSessionOps *o) {(void)c; o->bus_swap = bus_swap; w.need_swap = 1;}
-static void wrong_bus(AudioSessionConfig *c, AudioSessionOps *o) {(void)c; o->bus_swap = 0; w.need_swap = 1;}
-static void testBusOrientation(void)
+static void silent_bus(AudioSessionConfig *c, AudioSessionOps *o) {(void)c; (void)o; w.silent_bus = 1;}
+static void testSilentBus(void)
 {
-    // SDA and SCL the other way round: nobody answers, the owner swaps them once, the four answer
     const struct Scenario sc = {5, 0, AudioPortsUbuntu, 0, 1, 1, 0, 30000, 0};
-    const AudioSession *s = run(&sc, swapped_bus);
-    CHECK(!w.violations && w.swapped && s->result[5] == AudioLevelPassed && logged("SDA and SCL swapped"));
-    // no swap offered (piano-audio-i2c-swap=0 or 1): level 5 fails, all held
-    s = run(&sc, wrong_bus);
-    CHECK(s->result[5] == AudioLevelFailed && !w.swapped && logged("no answer within 100 ms"));
+    const AudioSession *s = run(&sc, silent_bus);
+    CHECK(s->result[5] == AudioLevelFailed && logged("no answer within 100 ms"));
 }
 
 static void testLevels(void)
@@ -1130,7 +1124,7 @@ int main(void)
     testFullWalk(AudioPortsSun);
     testNoTone();
     testLevels();
-    testBusOrientation();
+    testSilentBus();
     testPreset();
     testMissingAmplifier();
     

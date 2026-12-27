@@ -7,11 +7,7 @@
 //     8 mA, no bias: the DT's sec-tdm-default-state, which Ubuntu's sound card applies; given back as found afterwards.
 //   the reset lines (level 5): GPIO, output enabled, the value written first (no glitch); an eGPIO-capable pin (gpio107/108, the
 //     right-hand pair) is claimed for this TLMM as Linux claims it when it muxes the pin (the eGPIO enable bit set).
-//   the bus (level 5): bit-banged on gpio64/65 as PianoBacklight drives its hub bus: GPIO with the 2.2 kOhm pull-up, a low is the output
-//     enabled with the value 0, a high is released to the pull-up; the pins stay so, idle high, as the DT's default state leaves them.
-// Why bit-banged and not the hub's GENI engine: the engine needs its GCC clocks (the hub's "se", "core" and the wrapper's "s-ahb")
-// and two interconnect votes ("qup-core", "qup-config": RPMh bandwidth votes) that no native driver sets up; PianoAudio touches
-// neither GCC nor RPMh. Software I2C needs only the two TLMM pins, and moves the 4348-byte preset in well under 2 s.
+//   the bus (level 5): i2chub0_se0, 2 mA, 2.2 kOhm pull-ups (DT hub_i2c0_data_clk), before reset release.
 #pragma once
 #include <stdint.h>
 #include "AudioHw.h"
@@ -21,7 +17,6 @@ namespace pianoaudio {
 constexpr uint32_t kCtlPull = 3u, kCtlFunction = 0xfu << 2, kCtlDrive = 7u << 6, kCtlOe = 1u << 9;
 constexpr uint32_t kCtlEgpioPresent = 1u << 11, kCtlEgpioEnable = 1u << 12;
 constexpr uint32_t kIoOut = 1u << 1;
-constexpr unsigned kI2cHalfUs = 2;      // the software bus's half bit: longer than Fast mode's minima, SCL read back high before each
 constexpr unsigned kFunctionI2s1 = 1;   // gpio121-124's first function
 constexpr unsigned kFunctionHub0 = 1;   // gpio64/65's first function (i2chub0_se0)
 constexpr unsigned kTdmDriveCode = 3;   // (8 mA / 2) - 1
@@ -45,9 +40,9 @@ inline uint32_t resetIo(bool release) { return release ? kIoOut : 0; }
 // The bus's pull-up is the pad's 2.2 kOhm I2C pull: the pull-up value with bit 13 (the DT's hub_i2c0_data_clk bias-pull-up = <2200>;
 // pinctrl-sm8750.c i2c_pull_bit). The board has no resistors of its own on this bus: both lines read low while the pads are unbiased.
 constexpr uint32_t kCtlPullUp = 3u, kCtlI2cPull = 1u << 13;
-inline uint32_t i2cCtl(uint32_t found, bool low)
+inline uint32_t i2cCtl(uint32_t found)
 {
-  return (found & ~(kCtlFunction | kCtlOe | kCtlPull)) | kCtlPullUp | kCtlI2cPull | (low ? kCtlOe : 0);
+  return (found & ~(kCtlFunction | kCtlOe | kCtlPull | kCtlDrive)) | (kFunctionHub0 << 2) | kCtlPullUp | kCtlI2cPull;
 }
 
 // ---- the LPASS registers level 4 loads while the macro and digital codec votes and the VA mclk hold (sheng: register access needs

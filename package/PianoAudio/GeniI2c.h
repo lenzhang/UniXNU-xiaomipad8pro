@@ -19,6 +19,18 @@ constexpr uint32_t kErrors = 0x3e | (1u << 9) | kNack | (1u << 12) | kArbitratio
 constexpr unsigned kWrite = 1, kRead = 2, kStop = 7, kHold = 4;
 constexpr unsigned kTimeoutUs = 300000;  // i2c-qcom-geni.c I2C_TIMEOUT_MIN_USEC dominates for 1–3 bytes
 
+// Linux GENI_DEFAULT_BW = 1 kB/s average and peak. Both endpoints are
+// one 4-byte channel. bcm-voter.c rounds nonzero requests up to at least
+// one at each division. BCM words carry 14 bits each for average and peak.
+inline uint32_t bandwidth(uint32_t current, uint16_t width, uint32_t unit, unsigned scale)
+{
+  const unsigned scaled = (width < 4 ? 1 : width / 4) * scale;
+  const unsigned vote = scaled < unit ? 1 : scaled / unit;
+  const unsigned floor = vote > 0x3fff ? 0x3fff : vote;
+  const unsigned avg = (current >> 14) & 0x3fff, peak = current & 0x3fff;
+  return 0x60000000u | ((avg < floor ? floor : avg) << 14) | (peak < floor ? floor : peak);
+}
+
 inline bool branchOn(uint32_t v)
 {
   // clk-branch.c clk_branch2_check_halt: CLK_OFF clear or NoC FSM ON.
@@ -138,7 +150,7 @@ template<class Io> Result transfer(Io &io, uint8_t address, const uint8_t *out, 
         r.nack = !leg || !r.byte;
         if (!(r.irq & (kErrors & ~(kNack | kFailed)))) {
           if (!r.nack && (r.irq & kDone)) break; // still require RX bytes below
-          if (!leg && r.byte == outLen) r.rc = -1;
+          if (!inLen && r.byte == outLen) r.rc = -1;
         }
       }
       finishError(io, r.irq);

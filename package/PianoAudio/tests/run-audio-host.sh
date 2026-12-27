@@ -98,14 +98,14 @@ run_test txmacro_host "$P/AudioTxMacro.c" "$P/AudioVa.c"
 run_test micpath_host
 run_test tap_host
 
-# The amplifiers' bus bit by bit; the timing and threaded GLINK suites reuse the live simulator against the real transport.
+# The amplifiers' GENI FIFO transport; the timing and threaded GLINK suites reuse the live simulator against the real transport.
 stress_objects=()
 for source in "$P/AudioLive.c" "${live[@]}" "$P/../PianoPower/QcomGlink.c"; do
   object="$temp_dir/$(basename "$source" .c).o"
   "${C[@]}" -c "$source" -o "$object"
   stress_objects+=("$object")
 done
-for test in amp_bus_host geni_i2c_host duplex_timing_model_host audio_glink_spkprot_stress_host; do
+for test in amp_bus_host duplex_timing_model_host audio_glink_spkprot_stress_host; do
   "${CXX:-c++}" -std=c++20 "${checks[@]}" -pthread "$P/tests/$test.cpp" "${stress_objects[@]}" -lm -o "$build_dir/$test"
   "$build_dir/$test"
 done

@@ -122,7 +122,7 @@ int audio_amps_start(AudioAmps *g, unsigned gain);
 /* The boot test's group start with an explicit cap. Runtime power uses
  * the transition below so it can keep servicing PCM. */
 int audio_amps_start_capped(AudioAmps *g, unsigned gain, unsigned cap);
-/* The live path's transitions. Every step sends at most ONE register transfer (the bus is bit-banged: the caller spins for all of it),
+/* The live path's transitions. Every step sends at most ONE register transfer (the caller polls SE0 for completion),
  * so the owner sees PCM, a stop, a sleep and the guard between any two registers. begin_* replaces a transition that is under way: a
  * stop may arrive after any transfer of a start, and locks the OTP again first when the start had it open. The register order and
  * the three waits are fs19xx_start's and fs19xx_shutdown's. phase is AudioAmpsIdle when the transition is over; result says how.

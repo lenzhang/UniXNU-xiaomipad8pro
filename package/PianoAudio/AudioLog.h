@@ -21,7 +21,7 @@ struct PianoAudioLevelArgs {
   int dsp;                            // level 2 reached "APM ready" in this boot
   uint32_t lpassRead, presetAny, mic, silenceMs;
   uint32_t tone, toneMask, toneMs, gapMs, toneGain;
-  uint32_t i2cSwap, i2cHalfUs, smmu;
+  uint32_t smmu;
   int micRoute, micRouteDiag;         // signed route and opt-in pre-mix diagnostic
   int micDual;                        // piano-audio-mic-dual: mic-array1, the DEC0/DEC1 endfire pair (default on; =0/bare token off)
   int micNs;                          // piano-audio-mic-ns: mic-ns1, the ADSP hardware Fluence Endfire in the capture plan when available

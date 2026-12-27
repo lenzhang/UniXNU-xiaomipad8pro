@@ -14,7 +14,7 @@
 //                  own clock, silence both ways: nothing reaches any hardware).
 //   piano-audio=4  also the LPASS clocks (AudioSession.c after level 2): the TDM bit clock, the VA macro's votes and mclk requested
 //                  and released through the DSP's resource manager; the VA macro's identity and the LPI DMIC pins loaded meanwhile.
-//   piano-audio=5  also the amplifiers (AudioAmps.c, AudioBoard.cpp): reset lines released, the bit-banged bus on gpio64/65, DEVID x 4,
+//   piano-audio=5  also the amplifiers (AudioAmps.c, AudioBoard.cpp): reset lines released, GENI SE0 on gpio64/65, DEVID x 4,
 //                  the owner's preset from the ESP (EFI/UniXNU/piano-fs19xx.fsm, the stock file only), configured powered down and
 //                  muted, held in reset again at the end. Without the DSP (piano-power<2 or piano-audio-dsp=0) this level runs alone.
 //   piano-audio=6  also the speaker graphs with a silent stream (the amplifiers stay down) and the microphone graphs opened and
@@ -34,8 +34,8 @@
 // alone), piano-audio-dsp=0 (skip the DSP link), piano-audio-dsp-wait=S (optional timeout, diagnostics default to 300),
 // piano-audio-settle=S (the charger domain up this long before the first packet, default 20), piano-audio-device=0 (no macOS
 // devices), piano-audio-ports=N (the GPR port set: 0 Ubuntu's, 1 sheng's, 2 SunUEFI's; AudioDspLink.h), piano-audio-ports-try=1
-// (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1, piano-audio-i2c-swap=0|1|2 (2),
-// piano-audio-i2c-half=US (2), piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
+// (walk the other sets while nobody answers), piano-audio-lpass-read=0, piano-audio-preset-any=1,
+// piano-audio-mic=0, piano-audio-silence=MS (2000), piano-audio-tone-mask=M (0xf),
 // piano-audio-tone-ms=MS (600), piano-audio-tone-gap=MS (150), piano-audio-tone-gain=G (160, never more),
 // piano-audio-vol-floor-db=DB (60: the master volume's floor in dB, 36..72 as -DB, -36 the old squared curve, 50% stays -9 dB;
 // machdep.piano_audio_vol_floor_db at run time, the Speaker's current volume re-applied).
@@ -124,8 +124,6 @@ void readArgs()
   l.toneMs = bootArg("piano-audio-tone-ms", 600);
   l.gapMs = bootArg("piano-audio-tone-gap", 150);
   l.toneGain = bootArg("piano-audio-tone-gain", 160);   // capped at 160 in AudioAmps.c whatever is given
-  l.i2cSwap = bootArg("piano-audio-i2c-swap", 2);
-  l.i2cHalfUs = bootArg("piano-audio-i2c-half", pianoaudio::kI2cHalfUs);
   l.smmu = gArgs.smmu;
   l.liveGain = bootArg("piano-audio-gain", 243);       // governed default: absent = 243 (applied under protection, capped else); =0 the level's own (AudioLive.c)
   l.liveCeilingDb = bootArg("piano-audio-ceiling", 1); // governed default: absent = 1 (-1 dBFS); =0: the level's own ceiling (AudioLive.c)

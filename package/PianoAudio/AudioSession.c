@@ -237,11 +237,7 @@ static void level5(AudioSession *s)
     }
     audio_amps_init(&s->amps, &s->ops.amps);
     s->amps.now_ms = s->ops.clock_ms ? s->ops.clock_ms(s->ops.ctx) : 0;
-    unsigned present = audio_amps_probe(&s->amps);
-    if (!present && s->ops.bus_swap && s->ops.bus_swap(s->ops.ctx)) {
-        LOG(s, "level 5: no amplifier answered: SDA and SCL swapped, the resets cycled and the four probed again");
-        present = audio_amps_probe(&s->amps);
-    }
+    const unsigned present = audio_amps_probe(&s->amps);
     for (unsigned i = 0; i < AUDIO_AMPS; ++i) {
         const Fs19xx *a = &s->amps.amp[i];
         if (present >> i & 1u) LOG(s, "amp %s %#x (slot %u): DEVID 0x%04x REVID 0x%02x", audio_amp_name(i), a->address, i, a->devid, a->revid);
@@ -383,9 +379,8 @@ static unsigned status_reread(AudioSession *s, unsigned slots)
 }
 
 /* Every 100 ms: the amplifiers' status. Level 6: they must all stay down; level 7, once unmuted: the group check.
- * A read that is not answered, or one that shows an amplifier up that was told down, proves nothing by itself: the bit-banged bus loses
- * a transfer now and then (pad1 r5u9z 2026-12-10 02:31, 2026-12-26 13:45 and 14:09; pad2 step2 22:26, gap16 21:46), and an amplifier
- * that took a bus edge for a START answers with another register. Those slots are read again, AUDIO_AMPS_RETRIES times at most. If a confirmed power mismatch persists through a
+ * Keep the existing confirmation of missing replies and power mismatches (AUDIO_AMPS_RETRIES).
+ * If a confirmed power mismatch persists through a
  * verified shutdown attempt the slot is lost at level 6: held in reset, and the level goes on (it proves the DSP's speaker and microphone
  * plans, which need no amplifier). At level 7, where the tone plays, it stops the stream. */
 static void status_sample(AudioSession *s, uint32_t now)

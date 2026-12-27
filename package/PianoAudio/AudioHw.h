@@ -22,7 +22,7 @@ constexpr uint32_t kTlmmStride = 0x1000;
 
 // The audio pins of the main TLMM (the DMIC and SoundWire pins are LPASS LPI pins, below, not read at level 1).
 //   bus:   hub-i2c0-data-clk-state: gpio64, gpio65, function "i2chub0_se0", 2 mA, pull-up (the I2C hub's SE0 = i2c@980000, 400 kHz;
-//          the four amplifiers are its only devices). Which of the two is SDA is the QUP lane order (first SDA): inferred.
+//          the four amplifiers are its only devices). SDA first, as in sm8750.dtsi hub_i2c0_data_clk.
 //   reset: the amplifiers' reset-gpios, active low (flag 1): 0x34 gpio128, 0x35 gpio129, 0x36 gpio107, 0x37 gpio108. No pin state
 //          in the DT (the driver drives them): low = the amplifier held in shutdown.
 //   irq:   interrupts-extended <tlmm N 8> (level low): 0x34 gpio66, 0x35 gpio84, 0x36 gpio81, 0x37 gpio67; speaker-amp-irq-*-state:

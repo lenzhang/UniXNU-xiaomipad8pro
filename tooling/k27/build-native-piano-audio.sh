@@ -21,9 +21,9 @@
 #   macro's DMIC path against a register model: values, order, waits), tests/tap_host.c (the microphone tap's ABI, AudioTap.h, shared
 #   with the "Mic (noise reduced)" plug-in: layout, wrap, lapped readers), tests/preset_host.c (the preset loader on an mtools FAT32
 #   image as build-esp.py makes the ESP, with a verdict-only fallback without mtools)
-# The copies stay byte for byte their originals but for their provenance lines (FatVolume from PianoPower, SmmuStream from PianoDwc3,
-# BitI2c from PianoKeyboard). Then the import check (PianoPower's client functions, package/include/PianoAdspContract.h, and NativeUfs's
-# partition reader are the library imports) and tooling/k27/check-audio2-family.py: IOAudio2Family's classes in the KC base, which
+# The copies stay byte for byte their originals but for their provenance lines (FatVolume from PianoPower, SmmuStream from PianoDwc3).
+# Then the import check (PianoPower's client functions, NativeUfs's partition reader and PianoA830's GCC lock and
+# RPMh helpers) and tooling/k27/check-audio2-family.py: IOAudio2Family's classes in the KC base, which
 # the macOS devices are linked under at run time.
 # The amplifier preset (docs/drivers/audio.md 10.3, docs/kc-space.md 6): the kext carries only its pin, PianoAudio/fs19xx.fsm (4348
 # bytes and the SHA-256 xiaomipad-8pro-mainline firmware/piano-audio.json publishes for OS3.0.303.0.WPYCNXM; AudioSha256.c holds
@@ -45,19 +45,13 @@ D=$(cd "$(dirname "$0")/../.." && pwd)
 P=$D/package/PianoAudio; O=$D/out/native-kexts/PianoAudio
 bash "$P/tests/run-audio-host.sh" --out "$O/host-tests"
 bash "$P/tests/run-dp-sound-host.sh"   # the external display's sound, with PianoDp's half of it
-# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change. BitI2c.h has
-# two more differences, the clock's 1 us poll and SDA's hold after the clock's falling edge (UPSTREAM), undone here for the comparison.
+# The copies stay byte for byte their originals (but for their provenance lines), which their owners never have to change.
 for f in FatVolume.c FatVolume.h; do
   probe_copy "$f is PianoPower's" "$P/$f" "$D/package/PianoPower/$f" \
     || { echo "Error: package/PianoAudio/$f has drifted from package/PianoPower/$f" >&2; exit 1; }
 done
 probe_copy "SmmuStream.h is PianoDwc3's" "$P/SmmuStream.h" "$D/package/PianoDwc3/SmmuStream.h" 's/namespace pianoaudio/namespace pianousb/' \
   || { echo "Error: package/PianoAudio/SmmuStream.h has drifted from package/PianoDwc3/SmmuStream.h" >&2; exit 1; }
-probe_copy "BitI2c.h is PianoKeyboard's" "$P/BitI2c.h" "$D/package/PianoKeyboard/BitI2c.h" \
-  's/namespace pianoaudio/namespace pianokeyboard/; s/PIANO_AUDIO_BIT_I2C_H/PIANO_KEYBOARD_BIT_I2C_H/
-  /^  \/\/ Linux.s bit-banged master splits/,/^  void setup() /d; /^    hold();$/d; s/^    setup();$/    wait();/
-  s/; ++waited) {/; waited += 5) {/; s/delayUs(io_.ctx, 1);/delayUs(io_.ctx, 5);/' \
-  || { echo "Error: package/PianoAudio/BitI2c.h has drifted from package/PianoKeyboard/BitI2c.h" >&2; exit 1; }
 python3 "$D/package/common/tests/run-firmware-tests.py"   # the shared run-time firmware loader (docs/kc-space.md 6)
 python3 -I "$D/tooling/audio/spk-prot-extract.py" --self-test    # the private files' tools, on synthetic data
 python3 -I "$D/tooling/audio/spk-dolby-extract.py" --self-test
@@ -160,10 +154,12 @@ python3 "$D/tooling/k27/build-native-kext.py" PianoAudio "$P/PianoAudio.cpp" "$P
   "$P/AudioLive.c" "$P/AudioSpkProt.c" "$P/AudioMicNs.c" "$P/AudioVa.c" "$P/AudioTxMacro.c" "$D/package/common/PianoFirmware.cpp" "$D/package/common/PianoFirmwareCore.c" "$D/package/common/PianoFirmwareZlib.c" \
   "$O/gen/PianoAudioFirmware.c" "$O/gen/PianoFwSets.c" -I "$P" -I "$D/package/common" -I "$O/gen" \
   --obj "${K27_OBJ:-k27-native-obj}"
-# PianoPower's client functions and NativeUfs's partition reader come from those kexts (listed before PianoAudio, named as libraries
-# by the descriptor): the KC link resolves them by name.
+# PianoPower, NativeUfs and PianoA830 are listed before PianoAudio. The KC link resolves their imports by name.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" \
-  --library-prefix _piano_adsp_ --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ | cut -c1-200 >&2
+  --library-prefix _piano_adsp_ --library-prefix _piano_qrtr_ --library-prefix _native_ufs_part_ \
+  --library-prefix _sm8750_gcc_vote_owner --library-prefix _Sm8750CmdDbCopy --library-prefix _Sm8750CmdDbFind \
+  --library-prefix _Sm8750CmdDbBcm --library-prefix _Sm8750BcmCommand --library-prefix _Sm8750RpmhReadActive \
+  --library-prefix _Sm8750RpmhWriteActive | cut -c1-200 >&2
 KC_BASE=${KC_BASE:-$K27_BASE}
 LOG=()
 [ ! -f "$D/out/k27/kc-k27-native.log" ] || LOG=(--kc-log "$D/out/k27/kc-k27-native.log")

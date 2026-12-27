@@ -869,8 +869,8 @@ void ampsText(char *line, size_t size)
     audio_amps_text(&gSession.amps, line, size);
     const pianoaudio::BoardBusCounts b = pianoaudio::boardBusCounts();
     const size_t n = strlen(line);
-    if (n < size) snprintf(line + n, size - n, " bus transfers %u errors %u line-recoveries %u no-acks %u reset %u/%u",
-                           b.transfers, b.errors, b.recoveries, b.noAcks, b.resetNoAcks, b.resetTransfers);
+    if (n < size) snprintf(line + n, size - n, " bus transfers %u errors %u no-acks %u reset %u/%u",
+                           b.transfers, b.errors, b.noAcks, b.resetNoAcks, b.resetTransfers);
 }
 
 int ampsStats(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -1216,7 +1216,7 @@ int piano_audio_levels(const PianoAudioLevelArgs *a, char *summary, size_t size)
     ops.clock_us = nowUs;
     ops.log = sessionLog;
     ops.send = sessionSend;
-    const pianoaudio::BoardArgs b = {a->level, a->i2cSwap, a->i2cHalfUs, a->smmu, a->micRoute, a->micGain,
+    const pianoaudio::BoardArgs b = {a->level, a->smmu, a->micRoute, a->micGain,
                                    a->lpiPlayback && gShared, liveWake, c.preset_any};
     pianoaudio::boardSetup(ops, b);
     audio_session_init(&gSession, &c, &ops, c.dsp ? &gLink.guard : nullptr);

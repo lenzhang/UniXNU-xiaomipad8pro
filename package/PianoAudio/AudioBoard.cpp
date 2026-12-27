@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-10, the kext side (AudioBoard.h): every store of these levels to the hardware is here, each one a value the
-// host-tested headers compute (AudioPins.h, SmmuStream.h, BitI2c.h, AudioVa.h), and only on the pins and registers listed below:
-//   TLMM   gpio64/65 (the amplifiers' bus, bit-banged, on its pull-ups from before the amplifiers leave reset), gpio129/108/128/107 (the amplifiers'
+// host-tested headers compute (AudioPins.h, SmmuStream.h, GeniI2c.h, AudioVa.h), and only on the pins and registers listed below:
+//   TLMM   gpio64/65 (the amplifiers' bus, hub SE0, on its pull-ups from before the amplifiers leave reset), gpio129/108/128/107 (the amplifiers'
 //          reset lines, driven), gpio121-124 (the TDM pins, the i2s1 function while levels 6-10 run, then given back)
 //   SMMU   the stream-match groups, S2CRs and bypass banks of the DSP's PCM streams 0x1001, 0x1081, 0x1041, 0x1061 (SmmuStream.h)
 //   DRAM   the first 128 KiB of PianoAudio's slice of the DSP-addressable memory (PianoDspMemory.h), mapped write-combined
@@ -12,7 +12,7 @@
 // and loads only of the VA macro's identity and the LPI DMIC pins (level 4, while the DSP's votes hold) and of the ESP (NativeUfs);
 // from level 8 the two private speaker-protection files through their pins, and the battery's voltage from PianoPower's power source
 // (AppleSmartBattery's "Voltage", a registry read).
-// Nothing here touches GCC, RPMh, AOSS, the PAS calls or the DSP.
+//   GENI   hub SE0 and its GCC clocks, active RPMh bandwidth votes through PianoA830.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -40,11 +40,13 @@
 #include "AudioSurvey.h"
 #include "AudioTxMacro.h"
 #include "AudioVa.h"
-#include "BitI2c.h"
+#include "GeniI2c.h"
+#include "../PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h"
 #include "SmmuStream.h"
 #include <PianoRam.h>
 
 extern "C" {
+extern volatile uint32_t sm8750_gcc_vote_owner;
 // NativeUfs (package/NativeUfs): GPT lookup by name and 4096-byte block reads of any LUN, read only.
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
@@ -122,7 +124,7 @@ inline uint32_t rd32(uintptr_t a)
   __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(a) : "memory");
   return v;
 }
-// A barrier after each store, as PianoKeyboard and PianoBacklight have it: a bus line has moved before the half-bit wait starts.
+// Complete MMIO writes in order, including each GENI command before its FIFO data.
 inline void wr32(uintptr_t a, uint32_t v) { __asm__ volatile("str %w0, [%1]\n dsb sy" ::"r"(v), "r"(a) : "memory"); }
 inline void dsb() { __asm__ volatile("dsb sy" ::: "memory"); }
 
@@ -195,87 +197,135 @@ int ampReset(void *, unsigned slot, int release)
   return ((rd32(p.page.va) ^ ctl) & mask) || ((rd32(p.page.va + 4) ^ resetIo(release != 0)) & kIoOut) ? -1 : 0;
 }
 
-// ---- the bus: BitI2c on gpio64/65, open drain through the output enable (released = input with the pull-up)
-struct Bus {
-  unsigned sda = kPinSda, scl = kPinSda + 1;
-  bool usable, acked, swapped;
-  BitI2c i2c;
-  BusMeter meter;
-  uint32_t maxUs;
-};
-Bus gBus;
-
-void lineSda(void *, bool release) { wr32(gPin[gBus.sda].page.va, i2cCtl(gPin[gBus.sda].ctl, !release)); }
-void lineScl(void *, bool release) { wr32(gPin[gBus.scl].page.va, i2cCtl(gPin[gBus.scl].ctl, !release)); }
-bool readSda(void *) { return rd32(gPin[gBus.sda].page.va + 4) & 1; }
-bool readScl(void *) { return rd32(gPin[gBus.scl].page.va + 4) & 1; }
-
-// The native kernel can block the thread in IODelay even for a single I2C edge.
-// Use the monotonic counter for these short waits, with interrupts and preemption enabled as before.
-void delayUs(void *, unsigned us)
-{
-  uint64_t interval;
-  nanoseconds_to_absolutetime(uint64_t(us) * 1000, &interval);
-  const uint64_t start = mach_absolute_time();
-  while (mach_absolute_time() - start < interval) __asm__ volatile("yield");
-}
-
-// Both lines released to the pads' pull-ups, for good: Linux applies hub_i2c0_data_clk once, before the amplifiers leave reset, and the
-// bus then idles high. The board has no pull-ups, so an unbiased line sinks low, and SDA sinking first is a START to all four amplifiers.
-void muxBus()
-{
-  const unsigned pins[2] = {gBus.sda, gBus.scl};
-  for (unsigned i : pins) {
-    wr32(gPin[i].page.va + 4, 0);
-    wr32(gPin[i].page.va, i2cCtl(gPin[i].ctl, false));
-  }
-  delayUs(nullptr, 20);   // both lines up from an unbiased pad
-}
-
-int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, uint8_t *in, uint32_t inLen)
-{
-  if (!gBus.usable) return FS19XX_BUS_INCOMPLETE;
-  const uint64_t start = mach_absolute_time();
-  if (!readSda(nullptr) || !readScl(nullptr)) {
-    __atomic_fetch_add(&gBus.meter.totals.recoveries, 1, __ATOMIC_RELAXED);
-    muxBus();   // re-establish open drain and pull-ups; BitI2c::run clocks out a still held SDA before START
-  }
-  const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
-  uint64_t ns;
-  absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
-  if (ns / 1000 > __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED)) __atomic_store_n(&gBus.maxUs, uint32_t(ns / 1000), __ATOMIC_RELAXED);
-  const int rc = r == I2c::ok ? 0 : r == I2c::nackData && gBus.i2c.failedByte == outLen ? -1 : FS19XX_BUS_INCOMPLETE;
-  gBus.meter.record(address, out, outLen, rc, r == I2c::nackAddress || r == I2c::nackData);
-  if (r == I2c::ok) {
-    if (!gBus.acked) {
-      gBus.acked = true;
-      piano_audio_log("bus: first acknowledge (%#x): SDA gpio%u, SCL gpio%u, software I2C, half bit %u us", address, kPins[gBus.sda].gpio,
-                      kPins[gBus.scl].gpio, gArgs.i2cHalfUs);
-    }
-    return 0;
-  }
-  if (gBus.meter.counts().errors <= 8 && gBus.acked)   // before the first acknowledge every probe poll fails: not logged one by one
-    piano_audio_log("bus: %#x %s %u bytes: %s", address, inLen ? "read" : "write", inLen ? inLen : outLen, i2cName(r));
-  // Only a NACK on the last byte can be the chip resetting as it accepts I2CR.
-  return rc;
-}
-
+// ---- Amplifier control: I2C master hub SE0. Clocks and interconnect
+// requests stay up for the owner, including playback and shutdown.
 void busSleep(void *, uint32_t us)
 {
   if (us >= 1000) IOSleep(us / 1000);
   if (us % 1000) IODelay(us % 1000);
 }
 
-int busSwap(void *)
+uint32_t windowRead(void *ctx, uint32_t off) { return rd32(static_cast<Region *>(ctx)->va + off); }
+void windowWrite(void *ctx, uint32_t off, uint32_t v) { wr32(static_cast<Region *>(ctx)->va + off, v); }
+
+// sm8750.c: qup-core uses QUP0. CPU -> I2C traverses SH1/CN0
+// (BIT(0) enables) and CN1, shared with display and the other QUPs.
+// Preserve larger inherited bandwidth requests. PianoA830 serializes
+// DRV-2 and merges the CPU and ADSP overlays with our standing request.
+int busBandwidth(const Sm8750CmdDb &db, const Sm8750RpmhIo &io)
 {
-  if (gArgs.i2cSwap != 2 || gBus.swapped || gBus.acked) return 0;
-  const unsigned t = gBus.sda;
-  gBus.sda = gBus.scl;
-  gBus.scl = t;
-  gBus.swapped = true;
-  piano_audio_log("bus: nobody answered with SDA on gpio%u: now SDA gpio%u, SCL gpio%u", kPins[gBus.scl].gpio, kPins[gBus.sda].gpio,
-                  kPins[gBus.scl].gpio);
-  return 1;
+  Sm8750RpmhResult result{};
+  Sm8750RpmhCmd cmds[4]{};
+  // sm8750.c bcm_qup0 scales by 1. CN1 uses icc-rpmh.c's default 1000.
+  const char *names[] = {"SH1", "CN0", "CN1", "QUP0"};
+  for (unsigned i = 0; i < 4; ++i) {
+    if (i < 2) {
+      Sm8750CmdDbEntry entry{};
+      const int rc = Sm8750CmdDbFind(&db, names[i], Sm8750CmdDbSlaveBcm, &entry);
+      if (rc) return rc;
+      cmds[i] = {entry.addr, Sm8750BcmCommand(1, 1, 0, 1)};
+    } else {
+      uint32_t unit, current;
+      uint16_t width;
+      uint8_t vcd;
+      int rc = Sm8750CmdDbBcm(&db, names[i], &cmds[i].addr, &unit, &width, &vcd);
+      if (rc) return rc;
+      if (!unit) return Sm8750RpmhCorrupt;
+      rc = Sm8750RpmhReadActive(&io, cmds[i].addr, &current, &result);
+      if (rc) return rc;
+      cmds[i].data = hub::bandwidth(current, width, unit, i == 2 ? 1000 : 1);
+    }
+  }
+  return Sm8750RpmhWriteActive(&io, cmds, 4, 0xf, &result);
+}
+
+bool voteBus()
+{
+  // Same cmd-db and apps DRV-2 windows as PianoPower/PianoAdsp.cpp.
+  Region db{}, rsc{};
+  auto *copy = static_cast<Sm8750CmdDb *>(IOMallocData(sizeof(Sm8750CmdDb)));
+  int rc = Sm8750RpmhIoError;
+  if (copy && mapRegion(db, 0x81c60000, Sm8750CmdDbBytes, kIOMapInhibitCache) &&
+      mapRegion(rsc, 0x16520000, 0x10000, kIOMapInhibitCache)) {
+    const Sm8750RpmhIo reader{&db, windowRead, nullptr, nullptr};
+    rc = Sm8750CmdDbCopy(&reader, copy);
+    if (!rc) rc = busBandwidth(*copy, {&rsc, windowRead, windowWrite, busSleep});
+  }
+  unmapRegion(rsc);
+  unmapRegion(db);
+  if (copy) IOFreeData(copy, sizeof(*copy));
+  if (rc) piano_audio_log("bus: qup-core/qup-config vote failed (%d)", rc);
+  return !rc;
+}
+
+struct Bus {
+  Region clocks, engine;
+  BusMeter meter;
+  uint32_t maxUs;
+  bool usable;
+
+  uint32_t gcc(unsigned off) { return rd32(clocks.va + off); }
+  void setGcc(unsigned off, uint32_t v) { wr32(clocks.va + off, v); }
+  uint32_t get(unsigned off) { return rd32(engine.va + off); }
+  void put(unsigned off, uint32_t v) { wr32(engine.va + off, v); }
+  void delayUs(unsigned us) { IODelay(us); }
+  uint64_t nowUs()
+  {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000;
+  }
+  bool vote(uint32_t bits)
+  {
+    // Same word and lock budget as PianoTouch::voteSe2Clocks.
+    for (unsigned i = 0; i < 5000; ++i) {
+      uint32_t free = 0;
+      if (__atomic_compare_exchange_n(&sm8750_gcc_vote_owner, &free, 0x41554430u /* AUD0 */, false,
+                                      __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        const uint32_t v = gcc(hub::kVote);
+        if (v != UINT32_MAX) setGcc(hub::kVote, v | bits);
+        __atomic_store_n(&sm8750_gcc_vote_owner, 0u, __ATOMIC_RELEASE);
+        return v != UINT32_MAX;
+      }
+      IODelay(10);
+    }
+    return false;
+  }
+};
+Bus gBus;
+
+bool busSetup()
+{
+  if (!pinMap(kPinSda) || !pinMap(kPinScl)) return false;
+  const auto &a = gPin[kPinSda], &b = gPin[kPinScl];
+  if (foreign(a.ctl) || foreign(b.ctl)) {
+    piano_audio_log("bus: GPIO64/65 routed to island TLMM");
+    return false;
+  }
+  // GCC window as mapped by PianoTouch, SE0 reg extent from sm8750.dtsi.
+  if (!mapRegion(gBus.clocks, hub::kGcc, 0x60000, kIOMapInhibitCache) ||
+      !mapRegion(gBus.engine, hub::kEngine, 0x4000, kIOMapInhibitCache) || !voteBus()) return false;
+  if (const char *why = hub::setup(gBus)) {
+    piano_audio_log("bus: GENI I2C hub SE0: %s", why);
+    return false;
+  }
+  wr32(a.page.va, i2cCtl(a.ctl));
+  wr32(b.page.va, i2cCtl(b.ctl));
+  piano_audio_log("bus: GENI I2C hub SE0 400 kHz FIFO, GPIO64/65 CTL %08x/%08x", rd32(a.page.va), rd32(b.page.va));
+  return true;
+}
+
+int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, uint8_t *in, uint32_t inLen)
+{
+  const uint64_t start = gBus.nowUs();
+  const hub::Result r = hub::transfer(gBus, address, out, outLen, in, inLen);
+  const uint32_t us = uint32_t(gBus.nowUs() - start);
+  if (us > __atomic_load_n(&gBus.maxUs, __ATOMIC_RELAXED)) __atomic_store_n(&gBus.maxUs, us, __ATOMIC_RELAXED);
+  gBus.meter.record(address, out, outLen, r.rc, r.nack);
+  if (r.rc && gBus.meter.counts().errors <= 8) // retain s97's per-boot log budget
+    piano_audio_log("bus: %#x reg %#x %s %s byte %u irq %#x", address, out[0], r.reading ? "RX" : "TX",
+                    r.nack ? "no ack" : "incomplete", r.byte, r.irq);
+  return r.rc;
 }
 
 // One amplifier's reset line by its bus address: the read-back's second attempt (Fs19xx.c configure_again) brings back an amplifier
@@ -293,25 +343,6 @@ int busResetLine(void *, uint8_t address, int release)
 void busNote(void *, const char *line) { piano_audio_log("%s", line); }
 
 const Fs19xxBus kBus = {nullptr, busTransfer, busSleep, busResetLine, busNote};
-
-bool busSetup()
-{
-  if (!pinMap(kPinSda) || !pinMap(kPinSda + 1)) return false;
-  if (gArgs.i2cSwap == 1) {
-    gBus.sda = kPinSda + 1;
-    gBus.scl = kPinSda;
-  }
-  const BoardPin &a = gPin[kPinSda], &b = gPin[kPinSda + 1];
-  gBus.usable = !foreign(a.ctl) && !foreign(b.ctl);
-  if (gBus.usable) muxBus();
-  gBus.i2c.configure({nullptr, lineSda, lineScl, readSda, readScl, delayUs}, gArgs.i2cHalfUs, 2000);
-  if (gBus.usable)
-    piano_audio_log("bus: gpio64 CTL %08x IO %08x, gpio65 CTL %08x IO %08x as found; now CTL %08x / %08x, software I2C, idle on the pads' "
-                    "pull-ups: SDA %u SCL %u", a.ctl, a.io, b.ctl, b.io, rd32(a.page.va), rd32(b.page.va), readSda(nullptr), readScl(nullptr));
-  else
-    piano_audio_log("bus: gpio64 CTL %08x, gpio65 CTL %08x as found: NOT used: a pin is routed to the other TLMM (eGPIO)", a.ctl, b.ctl);
-  return gBus.usable;
-}
 
 // ---- the TDM pins: the i2s1 function (AudioPins.h tdmCtl) while levels 6-7 run, then as found
 bool gTdmOn;
@@ -1060,13 +1091,10 @@ BoardBusCounts boardBusCounts() { return gBus.meter.counts(); }
 void boardSetup(AudioSessionOps &ops, const BoardArgs &args)
 {
   gArgs = args;
-  if (!gArgs.i2cHalfUs || gArgs.i2cHalfUs > 50) gArgs.i2cHalfUs = kI2cHalfUs;
   ops.lpass_read = lpassRead;
   if (args.level >= 5) {
-    if (busSetup()) {
-      ops.amps = AudioAmpsIo{nullptr, &kBus, ampReset};
-      ops.bus_swap = busSwap;
-    }
+    gBus.usable = busSetup();
+    if (gBus.usable) ops.amps = AudioAmpsIo{nullptr, &kBus, ampReset};
     presetLoad(ops);
     // A partial legacy ESP file can be replaced while the system is up.
     // Do not let its presence prevent a later pinned or valid alternate file.
@@ -1116,6 +1144,8 @@ void boardTeardown(bool dmaUncertain, bool retainTdm)
     strlcpy(gDmaText, "zeroed and unmapped", sizeof gDmaText);
   }
   unmapRegion(gSmmu);
+  unmapRegion(gBus.engine);
+  unmapRegion(gBus.clocks);
   for (BoardPin &p : gPin) unmapRegion(p.page);
   calibrationTeardown();
   OSSafeReleaseNULL(gBattery);
@@ -1124,8 +1154,8 @@ void boardTeardown(bool dmaUncertain, bool retainTdm)
 void boardSummary(char *line, size_t size)
 {
   const auto b = boardBusCounts();
-  snprintf(line, size, "bus %s%s (%u transfers, %u errors) no-acks %u reset %u/%u; preset %s; SMMU %s; DMA %s",
-           gBus.usable ? "software I2C" : "unused", gBus.swapped ? " swapped" : "", b.transfers, b.errors, b.noAcks,
+  snprintf(line, size, "bus %s (%u transfers, %u errors) no-acks %u reset %u/%u; preset %s; SMMU %s; DMA %s",
+           gBus.usable ? "GENI SE0" : "unused", b.transfers, b.errors, b.noAcks,
            b.resetNoAcks, b.resetTransfers, gPresetText, gSmmuText, gDmaText);
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // PianoAudio levels 4-6, the kext side: the hardware AudioSession.c drives through AudioSessionOps (AudioBoard.cpp): the amplifiers'
-// bit-banged bus on gpio64/65 and their reset lines, the TDM pins, the apps SMMU's entries for the DSP's PCM streams, the DMA buffers
+// GENI SE0 bus on gpio64/65 and their reset lines, the TDM pins, the apps SMMU's entries for the DSP's PCM streams, the DMA buffers
 // in PianoAudio's slice of the DSP-addressable memory, the VA macro and LPI pin loads, and the preset read from the ESP.
 #pragma once
 #include <stddef.h>
@@ -60,8 +60,6 @@ namespace pianoaudio {
 
 struct BoardArgs {
   uint32_t level;       // the highest level that runs: the bus and the preset from 5, the SMMU and the DMA slice from 6
-  uint32_t i2cSwap;     // 0: SDA on gpio64 (the DT's lane order), 1: on gpio65, 2: gpio64, and gpio65 once when no amplifier answers
-  uint32_t i2cHalfUs;   // the software bus's half bit time (kI2cHalfUs)
   uint32_t smmu;        // 0: the SMMU is left alone (the streams must bypass already)
   int micRoute;        // level 10: initial signed capture route
   uint32_t micGain;     // level 10: the VA decimators' gain (AudioVa.h: 0..124, 84 = 0 dB; 0 means the default 124)
@@ -78,7 +76,7 @@ uint32_t boardBusMaxUs();
 // One sample per Fs19xxBus call, including every repeat. Keep the reset subset
 // visible: Linux fs19xx_soft_reset deliberately ignores I2CR and the next read.
 struct BoardBusCounts {
-  uint32_t transfers, errors, noAcks, resetTransfers, resetNoAcks, recoveries;
+  uint32_t transfers, errors, noAcks, resetTransfers, resetNoAcks;
 };
 struct BusMeter {
   BoardBusCounts totals;
@@ -103,7 +101,7 @@ struct BusMeter {
     // The sysctl also reads these while playback runs.
     return {__atomic_load_n(&totals.transfers, __ATOMIC_RELAXED), __atomic_load_n(&totals.errors, __ATOMIC_RELAXED),
             __atomic_load_n(&totals.noAcks, __ATOMIC_RELAXED), __atomic_load_n(&totals.resetTransfers, __ATOMIC_RELAXED),
-            __atomic_load_n(&totals.resetNoAcks, __ATOMIC_RELAXED), __atomic_load_n(&totals.recoveries, __ATOMIC_RELAXED)};
+            __atomic_load_n(&totals.resetNoAcks, __ATOMIC_RELAXED)};
   }
 };
 BoardBusCounts boardBusCounts();
