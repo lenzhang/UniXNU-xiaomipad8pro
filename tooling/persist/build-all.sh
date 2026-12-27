@@ -9,8 +9,6 @@
 # Then: tooling/persist/sign.sh (signing host), tooling/persist/maint-session.py --dry-run ... (docs/persistent-boot.md section 5).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
-M=$R/Mu-Silicium-piano
 O=out/persistent
 PROFILE=${ESP_PROFILE:-base}
 UTC=${ESP_UTC:-$(date +%s)}

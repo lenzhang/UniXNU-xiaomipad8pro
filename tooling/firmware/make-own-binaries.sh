@@ -8,7 +8,8 @@
 set -euo pipefail
 [ $# = 2 ] || { echo "usage: $0 UEFI_A_IMG_ZST OUTDIR" >&2; exit 2; }
 [ -f "$1" ] || { echo "missing UEFI input image: $1" >&2; exit 1; }
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
+D=$(cd "$(dirname "$0")/../.." && pwd)
+R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 PU=$R/piano-uefi-UniXNU-piano
 DODGE=$R/Mu-Silicium-piano/Binaries/dodge
 for tool in extract-qcom-dxe.py patch-qcom-dxe.sh; do

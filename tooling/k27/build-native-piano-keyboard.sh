@@ -21,8 +21,7 @@ P=$D/package/PianoKeyboard; O=$D/out/native-kexts/PianoKeyboard
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
 mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
 FW_BYTES=83436 FW_SHA=c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407
-FW=${PIANO_KEYBOARD_FW:-$D/../xiaomipad-8pro-mainline/firmware/nanosic/piano/MCU_Upgrade.bin}
-[ -f "$FW" ] || FW=$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/nanosic/piano/MCU_Upgrade.bin   # a worktree
+FW=${PIANO_KEYBOARD_FW:-${PIANO_GPU_FW:-$D/../xiaomipad-8pro-mainline/firmware}/nanosic/piano/MCU_Upgrade.bin}
 GEN=$O/gen/PianoKeyboardFirmware.c
 if [ "${PIANO_KEYBOARD_NO_FIRMWARE:-0}" = 1 ]; then
   rm -f "$O/firmware/MCU_Upgrade.bin"

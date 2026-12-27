@@ -1,12 +1,12 @@
 #!/bin/bash
 # Run the pinned UniXNU checkout's CLI on this device with the pinned local checkouts of unixnu.lock (no network fetch).
 #   tooling/unixnu.sh <unixnu command> [args...]     e.g. tooling/unixnu.sh build firmware
-# Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research), the directory holding the
+# Environment: UNIXNU_RESEARCH (default ./unixnu-research), the directory holding the
 # checkouts named in unixnu.lock (UniXNU, UniXNU-sm8750-common, Mu-Silicium-piano, piano-uefi).
 # PIANO_EFI_MAP_AUDIT_FD=1 includes the optional DarwinBoot EFI map recorder for RAM qualification.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/.." && pwd)
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
+R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 U=$R/UniXNU
 cmd=$1; shift
 extra=()

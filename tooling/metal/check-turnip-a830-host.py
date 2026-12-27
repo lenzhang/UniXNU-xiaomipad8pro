@@ -66,7 +66,7 @@ import sys
 from pathlib import Path
 
 D = Path(__file__).resolve().parents[2]
-H = Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'
+H = Path(os.environ.get('UNIXNU_RESEARCH', D / 'unixnu-research'))
 PACKAGE = D / 'package/PianoA830'
 A830 = Path(os.environ.get('ADRENO830_TREE', PACKAGE / 'adreno830'))
 METAL = Path(os.environ.get('ADRENOMETAL_TREE', H / 'AdrenoMetal'))

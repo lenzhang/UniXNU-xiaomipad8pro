@@ -17,7 +17,8 @@ import zlib
 from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
-BACKUP = Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/CRITICAL-BACKUP'
+BACKUP = Path(os.environ.get('PIANO_GPT_BACKUP', DEVICE.parent / 'CRITICAL-BACKUP')).expanduser()
+V110 = Path(os.environ.get('PIANO_V110', DEVICE / 'private/v1.1.0')).expanduser()
 
 
 def toml_loads(text):

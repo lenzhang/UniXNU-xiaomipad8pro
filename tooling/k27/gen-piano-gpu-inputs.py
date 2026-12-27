@@ -28,6 +28,7 @@ The DTs are hardware descriptions; no Linux driver code is read or used (Linux i
 import argparse
 import hashlib
 import json
+import os
 import re
 import struct
 import subprocess
@@ -38,7 +39,7 @@ HERE = REPO / 'package/PianoA830/board'
 OUTPUT = HERE / 'PianoGpuInputs.h'
 PINS = HERE / 'piano-gpu-inputs.json'
 BOOT_DTB = REPO / 'out/inputs/piano-boot.dtb'
-LIVE_DTB = Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research/Unixnu-SM8750-Piano/inputs/piano-live.dtb'
+LIVE_DTB = Path(os.environ.get('UNIXNU_RESEARCH', REPO / 'unixnu-research')) / 'Unixnu-SM8750-Piano/inputs/piano-live.dtb'
 MAX_LEVELS, MAX_SKUS, BINS = 16, 4, 6
 LLCC_NAMES = ['llcc0_base', 'llcc1_base', 'llcc2_base', 'llcc3_base', 'llcc_broadcast_or_base', 'llcc_broadcast_and_base']
 # The mainline DT's names for the same six LLCC windows (in this order).

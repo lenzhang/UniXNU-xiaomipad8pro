@@ -163,6 +163,7 @@ exit 0
 
 XCRUN = """#!/bin/sh
 if [ "$1" = "--find" ]; then exec /usr/bin/xcrun "$@"; fi
+case " $* " in *" --show-sdk-path "*) exec /usr/bin/xcrun "$@";; esac
 out=
 prev=
 for a in "$@"; do
@@ -353,7 +354,6 @@ def find_firmware(repo, common):
     candidates.append(repo.parent / 'xiaomipad-8pro-mainline' / 'firmware')
     if common:
         candidates.append(common.parent / 'xiaomipad-8pro-mainline' / 'firmware')
-    candidates.append(Path.home() / 'Downloads' / 'XiaomiPad8Pro-Ubuntu' / 'xiaomipad-8pro-mainline' / 'firmware')
     root = first_dir(candidates)
     if not root:
         return None
@@ -372,8 +372,7 @@ def find_research(repo, common):
     candidates = []
     if os.environ.get('UNIXNU_RESEARCH'):
         candidates.append(Path(os.environ['UNIXNU_RESEARCH']))
-    candidates += [Path.home() / 'Downloads' / 'XiaomiPad8Pro-Ubuntu' / 'unixnu-research',
-                   Path.home() / 'scratch' / 'mirrors', repo.parent / 'mirrors']
+    candidates += [repo / 'unixnu-research', repo.parent / 'mirrors']
     if common:
         candidates.append(common.parent / 'unixnu-research')
     for path in candidates:

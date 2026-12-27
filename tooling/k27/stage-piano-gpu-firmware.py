@@ -53,8 +53,6 @@ def pins_header(pins, staged):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     default = os.environ.get('PIANO_GPU_FW') or str(REPO.parents[0] / 'xiaomipad-8pro-mainline/firmware')
-    if not Path(default).is_dir():   # a worktree under .claude/worktrees: the checkout's sibling
-        default = str(Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware')
     parser.add_argument('--source', type=Path, default=Path(default))
     parser.add_argument('--no-firmware', action='store_true')
     args = parser.parse_args()

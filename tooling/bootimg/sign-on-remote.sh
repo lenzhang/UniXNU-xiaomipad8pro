@@ -32,7 +32,7 @@ PY
   PROPS=$(python3 -I -c "import json,shlex,sys;print(' '.join('--prop '+shlex.quote(k+':'+v) for k,v in sorted(json.load(open(sys.argv[1]))['avb']['props'].items())))" "$PF")
   FIXED_PART=100663296
 else
-  PROFILE=${PIANO_V110:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0}/release/boot/boot-profile.json
+  PROFILE=${PIANO_V110:-$D/private/v1.1.0}/release/boot/boot-profile.json
   RI=$(python3 -I -c "import json,sys;print(json.load(open(sys.argv[1]))['boot']['rollback_index'])" "$PROFILE")
   PROPS=$(python3 -I -c "import json,shlex,sys;print(' '.join('--prop '+shlex.quote(k+':'+v) for k,v in json.load(open(sys.argv[1]))['boot']['avb_properties'].items()))" "$PROFILE")
 fi
@@ -59,7 +59,7 @@ else
   rsh() { ssh -o BatchMode=yes "$H" "$1"; }
   rcp() { scp -q "$1" "$2"; }
 fi
-V110=${PIANO_V110:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0}
+V110=${PIANO_V110:-$D/private/v1.1.0}
 AVB=${AVBTOOL:-$V110/upstream/xiaomipad-8pro-mainline-1.1.0/tools/local/aosp-avb/avbtool.py}
 [ "$(shasum -a 256 "$AVB" | cut -c1-64)" = e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b ] || { echo "not the pinned avbtool 1.3.0" >&2; exit 1; }
 if [ "$H" = local ]; then

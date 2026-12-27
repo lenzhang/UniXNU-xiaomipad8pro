@@ -626,7 +626,8 @@ def fake_session(tmp, root, out, pins):
         image.write_text(f'synthetic stock {name}')
         pins[pin] = common.sha(image)
     env = dict(os.environ, FAKE_ROOT=str(root), PIANO_PERSIST_OUT=str(out), PIANO_MAINT_HOST='127.0.0.1',
-               PIANO_BACKUP_DIR=str(nas), PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'),
+               PIANO_BACKUP_DIR=str(nas), PIANO_GPT_BACKUP=str(home / 'Downloads/XiaomiPad8Pro-Ubuntu/CRITICAL-BACKUP'),
+               PIANO_SERIAL='test', PIANO_MAINT_SHELL=str(tmp / 'fake-shell.py'),
                PIANO_LOCALNET_PREFLIGHT='off', PIANO_JOB_POLL='0.2', HOME=str(home),
                PIANO_TEST_NO_REAL_DEVICE='1',   # the guard: a fake tablet's session must never run a real fastboot
                PYTHONDONTWRITEBYTECODE='1')

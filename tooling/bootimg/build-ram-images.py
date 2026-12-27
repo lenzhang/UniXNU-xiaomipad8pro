@@ -73,7 +73,7 @@ except ModuleNotFoundError:
     sys.modules['tomllib'] = tomllib
 
 DEVICE = Path(__file__).resolve().parents[2]
-RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
+RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', DEVICE / 'unixnu-research'))
 sys.path.insert(0, str(RESEARCH / 'UniXNU/scripts'))
 sys.path.insert(0, str(DEVICE / 'tooling/persist'))
 import board_fdt  # noqa: E402
@@ -88,7 +88,7 @@ SHIM_TREE = RESEARCH / 'uefi-sheng'
 IMAGE_MAX_BYTES = int(os.environ.get('PIANO_IMAGE_MAX_BYTES', '250000000'))
 MIB = 1 << 20
 KERNEL_FIELD_ALLOWANCE = 4 * MIB   # BootShim + FD (3 MiB) + DTB + the v2 header pages, beside the payload
-MKBOOTIMG = Path(os.environ.get('PIANO_MKBOOTIMG', Path(os.path.expanduser(os.environ.get('PIANO_V110', str(Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0')))) / 'host-tools/aosp-mkbootimg-prefetched/mkbootimg.py'))
+MKBOOTIMG = Path(os.environ.get('PIANO_MKBOOTIMG', Path(os.path.expanduser(os.environ.get('PIANO_V110', str(DEVICE / 'private/v1.1.0')))) / 'host-tools/aosp-mkbootimg-prefetched/mkbootimg.py'))
 MKBOOTIMG_SHA256 = '37d84b3d162e0bc62e36c1f4e1c63c85ea0caa9f29be023eb2f8efe006ad948c'   # the Ubuntu RAM set's (maintenance-manifest.json)
 V2 = ['--header_version', '2', '--pagesize', '4096', '--base', '0', '--kernel_offset', '0x00008000',
       '--ramdisk_offset', '0x01000000', '--tags_offset', '0x00000100', '--dtb_offset', '0x01f00000']

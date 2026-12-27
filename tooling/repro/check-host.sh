@@ -94,7 +94,7 @@ if [ -f "${K273_BASE_TRUST:-$D/out/inputs/kernel.macho.trustcache}" ]; then ok "
 else gap "set K273_BASE_TRUST to the 27.0.1 trust bundle"; fi
 if [ -f "$D/out/inputs/scratch-data.img" ] || [ -n "${K273_SEED:-}" ]; then ok "a Data seed (out/inputs/scratch-data.img or K273_SEED)"
 else gap "no Data seed (out/inputs/scratch-data.img or K273_SEED): the macOS Data volume the RAM images start from"; fi
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
+R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 if [ -d "$R/UniXNU" ] && [ -d "$R/Mu-Silicium-piano" ]; then ok "UNIXNU_RESEARCH checkouts ($R)"
 else gap "UNIXNU_RESEARCH ($R): the unixnu.lock checkouts the UEFI FD is built from (public; clone them at their pins)"; fi
 

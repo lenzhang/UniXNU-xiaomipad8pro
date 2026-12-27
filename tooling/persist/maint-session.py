@@ -102,7 +102,7 @@ MAINT_SHELL = Path(os.environ.get('PIANO_MAINT_SHELL', D / 'tooling/native/maint
 JOB_POLL = float(os.environ.get('PIANO_JOB_POLL', '15'))   # s between a tablet job's status reads (a fake tablet's test: less)
 TABLET_SH = D / 'tooling/persist/tablet.sh'
 XNU_LOG = D / 'tooling/native/xnu-log.py'
-V110 = Path(os.path.expanduser(os.environ.get('PIANO_V110', str(Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0'))))   # the Ubuntu v1.1.0 release (or its few files)
+V110 = common.V110   # the Ubuntu v1.1.0 release (or its few files)
 MAINT_IMAGE = V110 / 'release/boot/boot-ram-maintenance.img'
 MAINT_IMAGE_SHA256 = '54001a50a13fe80c3bd8e926161608b71d91e57e2d6be6b83cdc2bc62b5f6fbc'
 
@@ -110,7 +110,7 @@ MAINT_IMAGE_SHA256 = '54001a50a13fe80c3bd8e926161608b71d91e57e2d6be6b83cdc2bc62b
 def maint_image():
     """(path or None, the paths tried): the maintenance RAM image, the first candidate that hashes to MAINT_IMAGE_SHA256 (the pin
     makes every candidate safe): $PIANO_V110's, then each PIANO_V110 of ~/.config/piano/env (plain or `export` lines), then this
-    checkout's private/v1.1.0, then the old default. 2026-11-23 18:40: a shell without PIANO_V110 looked only at the old default,
+    checkout's private/v1.1.0. 2026-11-23 18:40: a shell without PIANO_V110 looked only at the old default,
     where no file is any more, and maint-boot stopped."""
     roots = [V110]
     env = Path.home() / '.config/piano/env'
@@ -119,7 +119,7 @@ def maint_image():
             m = re.match(r'\s*(?:export\s+)?PIANO_V110=(.*)$', line)
             if m:
                 roots.append(Path(os.path.expanduser(m.group(1).strip().strip('"').strip("'"))))
-    roots += [D / 'private/v1.1.0', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0']
+    roots.append(D / 'private/v1.1.0')
     tried = []
     for root in roots:
         path = root / 'release/boot/boot-ram-maintenance.img'
@@ -358,7 +358,7 @@ def prepare_maint_image(serial, stock, out_dir, log=lambda line: None):
     return {'path': path, **record}
 
 
-PLATFORM_TOOLS = '/opt/homebrew/share/android-commandlinetools/platform-tools'
+PLATFORM_TOOLS = os.environ.get('PIANO_PLATFORM_TOOLS')
 B = common.LBA
 MiB = 1 << 20
 LUN0_BYTES = common.LUN0_BLOCKS * B
@@ -648,7 +648,7 @@ class Session:
             self.state.pop('backup_name', None)
             self.state.pop('backups', None)
             self.state.pop('companion_pair', None)     # Android may have been flashed anew since: the new set holds what is there now
-        if os.environ.get('PIANO_TEST_NO_REAL_DEVICE') != '1':   # a rehearsal's PATH already has the fake shims; never the real platform-tools
+        if PLATFORM_TOOLS and os.environ.get('PIANO_TEST_NO_REAL_DEVICE') != '1':   # a rehearsal's PATH already has the fake shims; never the real platform-tools
             os.environ['PATH'] = PLATFORM_TOOLS + os.pathsep + os.environ['PATH']
         self.gpt = json.loads((OUT / 'gpt.json').read_text()) if (OUT / 'gpt.json').is_file() else None
         self.boot = self.boot_records()

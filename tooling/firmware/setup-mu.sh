@@ -1,5 +1,5 @@
 #!/bin/bash
-# Make the UEFI build checkouts of unixnu.lock under UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research),
+# Make the UEFI build checkouts of unixnu.lock under UNIXNU_RESEARCH (default ./unixnu-research),
 # as piano-uefi's tools/setup-deps.sh does, plus this repository's deltas. Shallow and sparse; safe to rerun.
 #   Mu-Silicium-piano/                 Mu-Silicium e51cd877 + Common/Mu, Mu_OEM_Sample, Silicium-ACPI, openssl (no Mu_Basecore:
 #                                      UniXNU's edk2 feed is the same commit)
@@ -9,7 +9,7 @@
 #   links: Platforms/Xiaomi/pianoPkg, Resources/Configs/piano.toml, Binaries/piano, Resources/MuPatches/piano-mu-basecore.patch
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
+R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 pin() {
   python3 - "$D/unixnu.lock" "$1" "$2" <<'PY'
 import sys

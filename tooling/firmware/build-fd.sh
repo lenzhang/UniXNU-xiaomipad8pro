@@ -15,7 +15,7 @@
 #   PIANO_EFI_MAP_AUDIT_FD=1             Include the opt-in EFI map recorder for RAM qualification.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-R=${UNIXNU_RESEARCH:-$HOME/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research}
+R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 M=$R/Mu-Silicium-piano
 B=$M/Build/pianoPkg/DEBUG_CLANGPDB
 # The baker validates all five masters before setup touches the build tree.
