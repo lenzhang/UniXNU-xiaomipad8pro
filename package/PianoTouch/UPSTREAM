@@ -1,5 +1,11 @@
 PianoTouch is new code for UniXNU-piano (BSD-2-Clause-Patent, LICENSE). What it takes from other work, and from where:
 
+Piano Focus Pen (M80p), protocol facts only. yzddmr6/xiaomipad-8pro-mainline
+a43f79c27444faff59576b1309e125f037448abc, device/piano-thp (nvt_stylus_frame.cpp,
+nvt_stylus_core.cpp and pen.cpp), via the Piano source analysis. StylusHidModel.h uses
+the NT36532E type-29 layout and models the solved portrait axes and BLE reports 5 and 2.
+No solver, calibration or donor implementation is included.
+
 NativeGeniSpi (UniXNU, github.com/Droid-VM/UniXNU, drivers/NativeGeniSpi, b5399b5646c4d7415deec6d887fd51715a97a024; the UniXNU
 catalog's QcomGeniSpi lineage), BSD-2-Clause-Patent:
   GeniSpi.c (sha256 2042cfc9647391e24d5a558202046425ac62a05adfc73afe769367b8374e3f91), GeniSpi.h (sha256
