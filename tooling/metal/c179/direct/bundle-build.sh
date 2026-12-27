@@ -26,16 +26,15 @@ bundle_build_missing() {
 # metallib) from ROOT's kernel source. LLVM_AS picks the assembler; otherwise
 # PATH, then Homebrew's llvm.
 bundle_build_generic_private() {
-    local build=$1 root=$2 dir="$1/src/piano-direct-a830" assembler candidate
+    local build=$1 root=$2 dir="$1/src/piano-direct-a830" assembler
     [ -f "$dir/generic_private.metallib" ] && return 0
     if [ -n "${LLVM_AS+set}" ]; then
         assembler=$LLVM_AS
     else
         assembler=$(command -v llvm-as || true)
-        for candidate in /opt/homebrew/opt/llvm/bin/llvm-as /usr/local/opt/llvm/bin/llvm-as; do
-            [ -n "$assembler" ] && break
-            [ -x "$candidate" ] && assembler=$candidate
-        done
+        if [ -z "$assembler" ]; then
+            assembler=${LLVM_BIN:-$(brew --prefix llvm)/bin}/llvm-as
+        fi
     fi
     if [ -z "$assembler" ] || [ ! -x "$assembler" ]; then
         echo "FAIL: $dir/generic_private.metallib is missing and no llvm-as was found to build it" \

@@ -27,7 +27,7 @@ FRONTEND_PIN=829c1c85a2f80bc16c2e80dd6943d4384c40760fce90c082b008bb7d22f783c7
 BRIDGE_ID=$(sha "$BRIDGE")
 echo "bridge $BRIDGE_ID"
 
-export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p "$O/plugin"
 

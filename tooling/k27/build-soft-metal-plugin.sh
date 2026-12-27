@@ -2,10 +2,10 @@
 # Build package/NativeSoftMetal (the Metal plugin of NativeSoftGpu: a device without a GPU, so WindowServer composites in software) as
 # out/soft-metal/NativeSoftMetal.bundle, macOS layout, arm64e, signed ad hoc. tooling/k27/stage-soft-metal.py puts it into a Data seed and
 # its CDHash into a trust cache.
-#   environment: DEVELOPER_DIR (default /Applications/Xcode.app/Contents/Developer, whose macOS SDK has Metal's headers)
+#   environment: DEVELOPER_DIR (default $(xcode-select -p), whose macOS SDK has Metal's headers)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 P=$D/package/NativeSoftMetal
 O=$D/out/soft-metal

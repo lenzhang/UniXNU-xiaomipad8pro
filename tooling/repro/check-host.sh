@@ -54,16 +54,15 @@ done
 if PV=$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null) && vge "$PV" 3.11; then ok "python3 $PV"
 else bad "python3 3.11 or later is needed (found ${PV:-none})"; fi
 
-# 4 Homebrew packages, at the Apple-silicon prefix /opt/homebrew that several scripts name (PYTHON315, LLVM_NM, LLVM_BIN override some)
-if [ -d /opt/homebrew ]; then ok "Homebrew at /opt/homebrew"
-else bad "no /opt/homebrew (Apple silicon Homebrew): tooling/k27, tooling/metal and the k27 kernel script use it"; fi
-for spec in "python@3.15:/opt/homebrew/opt/python@3.15/bin/python3.15:the Turnip meson venv (PYTHON315)" \
-            "llvm:/opt/homebrew/opt/llvm/bin/llvm-nm:llvm-nm and the GOP display build (LLVM_NM, LLVM_BIN)" \
-            "gnu-sed:/opt/homebrew/opt/gnu-sed/libexec/gnubin/sed:the k27 kernel's GNU-style sed -i" \
-            "bison:/opt/homebrew/opt/bison/bin/bison:Mesa's parsers (Turnip)" \
-            "mtools:/opt/homebrew/bin/mformat:the FAT32 ESP (mformat, mcopy, minfo)" \
-            "dtc:/opt/homebrew/bin/dtc:device trees" \
-            "zstd:/opt/homebrew/bin/zstd:release archives"; do
+# 4 Use the same configured tool directories as the builders.
+prefix=$(brew --prefix 2>/dev/null || true)
+for spec in "python@3.15:${PYTHON315:-$(command -v python3.15)}:the Turnip meson venv (PYTHON315)" \
+            "llvm:${LLVM_NM:-${LLVM_BIN:-$prefix/opt/llvm/bin}/llvm-nm}:llvm-nm and the GOP display build (LLVM_NM, LLVM_BIN)" \
+            "gnu-sed:${K27_GNU_SED_BIN:-$prefix/opt/gnu-sed/libexec/gnubin}/sed:the k27 kernel's GNU-style sed -i" \
+            "bison:${BISON_BIN:-$prefix/opt/bison/bin}/bison:Mesa's parsers (Turnip)" \
+            "mtools:$(command -v mformat):the FAT32 ESP (mformat, mcopy, minfo)" \
+            "dtc:$(command -v dtc):device trees" \
+            "zstd:$(command -v zstd):release archives"; do
   IFS=: read -r pkg path why <<< "$spec"
   if [ -x "$path" ]; then ok "$pkg ($why)"; else bad "brew install $pkg: $path missing ($why)"; fi
 done

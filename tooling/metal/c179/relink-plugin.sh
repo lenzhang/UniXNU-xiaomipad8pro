@@ -99,7 +99,7 @@ if [ "$PURE" = 0 ]; then
   echo "bridge $BRIDGE_ID"
 fi
 
-export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p "$O/plugin"
 

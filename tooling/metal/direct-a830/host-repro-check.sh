@@ -34,17 +34,11 @@ stage_dylib=out/direct-a830/stage-arm64e/libpiano_a830_direct.dylib
 build_copy() {
   local clone=$1
   cd -P "$clone"
-  export ROOT=$PWD O=$PWD/out PATH="/opt/homebrew/opt/llvm@23/bin:/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
-  if [[ -z ${DIRECT_A830_TRANSLATOR_GIT+x} && -d "$HOME/scratch/upstream-check/translator.git" ]]; then
-    export DIRECT_A830_TRANSLATOR_GIT="$HOME/scratch/upstream-check/translator.git"
-  fi
-  if [[ -z ${DIRECT_A830_MESA_GIT+x} && -d "$HOME/scratch/mesa-upstream.git" ]]; then
-    export DIRECT_A830_MESA_GIT="$HOME/scratch/mesa-upstream.git"
-  fi
+  export ROOT=$PWD O=$PWD/out PATH="${LLVM_BIN:-$(brew --prefix llvm)/bin}:${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
   export PYTHONDONTWRITEBYTECODE=1 PIANO_TEST_NO_REAL_DEVICE=1
-  export TOOLCHAINS="${TOOLCHAINS:-com.apple.dt.toolchain.Metal.32023.922.4}"
-  export LLVM_AS="${LLVM_AS:-/opt/homebrew/opt/llvm@23/bin/llvm-as}"
-  export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+  xcrun -sdk macosx --find metallib >/dev/null
+  export LLVM_AS="${LLVM_AS:-$(command -v llvm-as)}"
+  export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
   mkdir -p "$O/tmp"
   export TMPDIR="$O/tmp/"
   rm -f "$stage_dylib"

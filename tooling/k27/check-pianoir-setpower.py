@@ -406,9 +406,12 @@ def find_llvm_mc():
     override = os.environ.get('PIANOIR_LLVM_MC')
     if override:
         return override
-    found = shutil.which('llvm-mc') or shutil.which('llvm-mc', path='/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin')
-    return found or next((p for p in ('/opt/homebrew/opt/llvm/bin/llvm-mc', '/usr/local/opt/llvm/bin/llvm-mc')
-                          if Path(p).exists()), None)
+    if found := shutil.which('llvm-mc', path=os.environ.get('LLVM_BIN')):
+        return found
+    if shutil.which('brew'):
+        prefix = subprocess.check_output(['brew', '--prefix', 'llvm'], text=True).strip()
+        return shutil.which('llvm-mc', path=str(Path(prefix) / 'bin'))
+    return None
 
 
 def kc_text(path):

@@ -2,9 +2,7 @@
 set -euo pipefail
 
 scope=$(cd "$(dirname "$0")" && pwd)
-export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
-export LLVM_AS=/opt/homebrew/opt/llvm/bin/llvm-as CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+. "$(dirname "$0")/build-env.sh"
 label=${1:-final7}
 [[ "$label" =~ ^[a-zA-Z0-9_-]+$ ]]
 export TMPDIR="$scope/temp"

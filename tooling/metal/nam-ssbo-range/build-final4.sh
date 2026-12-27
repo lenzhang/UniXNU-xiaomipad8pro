@@ -2,9 +2,7 @@
 set -euo pipefail
 
 scope=$(cd "$(dirname "$0")" && pwd)
-export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
-export LLVM_AS=/opt/homebrew/opt/llvm/bin/llvm-as CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+. "$(dirname "$0")/build-env.sh"
 export TMPDIR="$scope/temp"
 mkdir -p "$TMPDIR" "$scope/build/final4"
 archive="$scope/build/final4/libnative_metal_bridge.a"

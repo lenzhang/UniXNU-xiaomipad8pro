@@ -10,9 +10,11 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 . "$D/tooling/pipeline/compute.sh"
 . "$D/tooling/k27/probe.sh"
-# llvm-cxxfilt (gen-iomfb-abi.py): LLVM_BIN, else Homebrew's or /usr/local's llvm on macOS, else PATH (Linux's llvm).
+# llvm-cxxfilt (gen-iomfb-abi.py): LLVM_BIN, else Homebrew's llvm (selected via brew) or /usr/local's on macOS, else PATH (Linux's llvm).
 if [ -n "${LLVM_BIN:-}" ]; then
   export PATH="$LLVM_BIN:$PATH"
+elif command -v brew >/dev/null 2>&1 && llvm_bin=$(brew --prefix llvm 2>/dev/null) && [ -d "$llvm_bin/bin" ]; then
+  export PATH="$llvm_bin/bin:$PATH"
 elif [ -d /opt/homebrew/opt/llvm/bin ]; then
   export PATH="/opt/homebrew/opt/llvm/bin:$PATH"
 elif [ -d /usr/local/opt/llvm/bin ]; then

@@ -85,7 +85,7 @@ out, *sources = [Path(path).resolve() for path in sys.argv[1:]]
 if any(out.is_relative_to(source) or source.is_relative_to(out) for source in sources):
     sys.exit('TURNIP_BUILD_DIR must be disjoint from the verified source directories')
 PYTHON
-export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
+export DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 mkdir -p "$O/abi" "$O/plugin"
 O=$(cd "$O" && pwd -P)
@@ -155,7 +155,7 @@ fi
 
 # 3. Meson in a venv of the VM build's versions (its configure log: meson 1.12.1; mako 1.4.3, PyYAML 6.0.3, packaging 26.3).
 if [ ! -x "$O/venv/bin/meson" ]; then
-  "${PYTHON315:-/opt/homebrew/opt/python@3.15/bin/python3.15}" -m venv "$O/venv"
+  "${PYTHON315:-$(command -v python3.15)}" -m venv "$O/venv"
   "$O/venv/bin/pip" install -q --disable-pip-version-check meson==1.12.1 mako==1.4.3 PyYAML==6.0.3 packaging==26.3
 fi
 
@@ -198,7 +198,7 @@ OPTS=("${OPTS_COMMON[@]}" "-Dtu-darwin-abi-dir=$O/abi" "-Dtu-build-id=$BUILD_ID"
 for v in $(compgen -e); do   # bash's own list of the environment: a failed env or grep would leave them all set
   case $v in IR3_*|FD_MESA_*|NIR_*|MESA_SHADER_*|TU_*) unset "$v" ;; esac
 done
-export PATH="/opt/homebrew/opt/bison/bin:$O/venv/bin:/opt/homebrew/bin:$PATH" CC=$(tool clang) CXX=$(tool clang++) CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS=
+export PATH="${BISON_BIN:-$(brew --prefix bison)/bin}:$O/venv/bin:$PATH" CC=$(tool clang) CXX=$(tool clang++) CFLAGS= CXXFLAGS= CPPFLAGS= LDFLAGS=
 # Mesa's Python generators iterate sets in places: a fixed hash seed makes two cold builds byte for byte the same (the staged seed's
 # identity, and data-persist=2's store with it, then survives a rebuild).
 export PYTHONHASHSEED=0

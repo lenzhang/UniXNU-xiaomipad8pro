@@ -34,7 +34,7 @@ BUILDER=${KC_BUILDER:-$KC_TOOLS/kc-build.py}
 KEEP=$KC_TOOLS/kc-keep.txt
 LAYOUT=$KC_TOOLS/kc_layout.py
 CHECK_KC=$KC_TOOLS/check-kc-output.py
-NM=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}
+NM=${LLVM_NM:-${LLVM_BIN:-$(brew --prefix llvm)/bin}/llvm-nm}
 LEGACY=${KC_BUILDER:-}
 # An explicit tree override retains the original working directory, layout
 # and keep list. An absolute standalone override can use the owned layout.
