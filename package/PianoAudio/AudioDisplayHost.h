@@ -10,19 +10,16 @@ class IOService;
 
 namespace pianoaudio {
 
-// When the display's HAL device is there: while a stream carries sound, and through a mode change of the same sink, so what plays
-// goes on. An unplug takes it away at once, and so does a graph the DSP refused: macOS then goes back to the Speaker.
+// When the display's HAL device is there: while a stream carries sound, and as long as the same sink stays without one (a mode
+// change, the display's sleep), so what plays goes on. An unplug takes it away at once, and so does a graph the DSP refused: macOS
+// then goes back to the Speaker.
 class DisplayShown {
  public:
   enum Step { Nothing, Withdraw, Publish };
-  static constexpr uint32_t kReturnMs = 3000;   // longer than PianoDp's own attempts to bring a changed mode up
 
-  Step next(const pianodp::DpSoundOffer &o, uint64_t failed, uint32_t now)
+  Step next(const pianodp::DpSoundOffer &o, uint64_t failed)
   {
-    const bool away = !o.generation && o.returning;
-    if (away && !away_) since_ = now;
-    away_ = away;
-    const bool here = o.generation ? o.generation != failed : away && now - since_ < kReturnMs;
+    const bool here = o.generation ? o.generation != failed : o.returning;
     if (shown_ && !(here && o.sink == sink_)) {
       shown_ = false;
       return Withdraw;
@@ -34,13 +31,11 @@ class DisplayShown {
   }
   void notPublished() { shown_ = false; }
   bool shown() const { return shown_; }
-  bool away() const { return away_; }
   const pianodpd::Sink &sink() const { return sink_; }
 
  private:
   pianodpd::Sink sink_{};
-  uint32_t since_ = 0;
-  bool shown_ = false, away_ = false;
+  bool shown_ = false;
 };
 
 // wake: runs the owner's loop. send: one packet to the DSP, 0 when queued.

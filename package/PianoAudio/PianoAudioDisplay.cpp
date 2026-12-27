@@ -88,10 +88,8 @@ void deviceThread(void *, wait_result_t)
     if (__atomic_load_n(&gEnded, __ATOMIC_ACQUIRE)) o = {};
     // The family's classes are linked once macOS is up (PianoAudioDevice.cpp).
     const bool possible = piano_audio_devices_stage() >= 4;
-    uint64_t ns;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     DisplayShown::Step step = DisplayShown::Nothing;
-    if (possible) step = shown.next(o, __atomic_load_n(&gFailed, __ATOMIC_ACQUIRE), uint32_t(ns / 1000000));
+    if (possible) step = shown.next(o, __atomic_load_n(&gFailed, __ATOMIC_ACQUIRE));
     if (step == DisplayShown::Withdraw) {
       displayDeviceWithdraw(nub);
       nub = nullptr;
@@ -111,7 +109,7 @@ void deviceThread(void *, wait_result_t)
     }
     const char *say = !nub ? "no display with sound" : __atomic_load_n(&gStreaming, __ATOMIC_ACQUIRE) ? "playing" : "ready";
     if (say != said) piano_audio_set_property("piano-audio-display", said = say);
-    if (again || shown.away()) assert_wait_timeout((event_t)&gChanged, THREAD_UNINT, 500, kMillisecondScale);
+    if (again) assert_wait_timeout((event_t)&gChanged, THREAD_UNINT, 500, kMillisecondScale);
     else assert_wait((event_t)&gChanged, THREAD_UNINT);
     if (__atomic_exchange_n(&gChanged, 0u, __ATOMIC_ACQ_REL)) clear_wait(current_thread(), THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);

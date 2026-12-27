@@ -225,3 +225,6 @@ Amplifier control transport (GeniI2c.h, AudioBoard.cpp, tests/amp_bus_host.cpp, 
   In this repository at d19df5865, PianoDp/DpSm8750.cpp (DIO4485 FIFO command, abort and STOP),
   PianoTouch/PianoTouch.cpp (shared GCC vote lock), PianoPower/PianoAdsp.cpp (cmd-db and DRV-2 mapping).
   PianoA830/adreno830/platform/sm8750/Sm8750Rpmh.h (MIT) supplies the linked vote and cmd-db interfaces.
+
+The display's sleep (2026-12-27), same project and commit (ce665d9c, drivers/soc/dp/DpOutput.h), a design reference: the device stays, silent, as long as
+  the display is announced (AudioDisplayHost.h). No source copied.

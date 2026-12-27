@@ -345,7 +345,7 @@ struct Rig {
     }
     CHECK(audio_display_tick(&d, now, want, dspUp, dspUp && !quiet && !foreign) > 0);
     if (d.failed_generation) failed = d.failed_generation;
-    for (DisplayShown::Step step; hal && (step = shown.next(port.offer(), failed, now)) != DisplayShown::Nothing;) {
+    for (DisplayShown::Step step; hal && (step = shown.next(port.offer(), failed)) != DisplayShown::Nothing;) {
       want = step == DisplayShown::Publish;   // macOS plays on the display's device as soon as it is there
       ++(want ? published : withdrawn);
       if (want) audio_display_fifo_restart(&fifo);
@@ -382,10 +382,11 @@ struct Rig {
   }
   void plug(bool sound = true) { hpdLevel(true); stream(sound); }
   // PianoDp::drainStream(false) and the close after it. False: the route is kept and closed again later.
-  bool close(unsigned ms = 500)
+  // stays: the display does, and only its link goes (its sleep, a link that trains again).
+  bool close(unsigned ms = 500, bool stays = false)
   {
     video.revoke();
-    if (!port.drain(link, ms)) return false;
+    if (!port.drain(link, ms, stays)) return false;
     CHECK(audio_display_idle(&d) && !link.sounding() && !deviceOpen && !streamOpen);
     port.retire();
     video.drained();
@@ -610,9 +611,10 @@ static void speakerReturn()
   CHECK(r.d.streaming && r.published == 1 && !r.withdrawn);
   CHECK(r.port.drain(r.link, 500, true));                            // a mode that never comes
   r.port.retire();
-  r.pass(DisplayShown::kReturnMs / 50 - 20);
+  r.pass(100);
   CHECK(!r.withdrawn);
-  r.pass(40);
+  r.port.gone();                                                     // the display is taken away with it
+  r.pass();
   CHECK(r.withdrawn == 1 && !r.want && r.close());
   for (unsigned plug = 2; plug < 6; ++plug) {
     r.plug();
@@ -635,11 +637,33 @@ static void speakerReturn()
   // Another display in the same place is another device.
   DisplayShown s;
   DpSoundOffer o{1, false, {}};
-  CHECK(s.next(o, 0, 0) == DisplayShown::Publish && s.next(o, 0, 1) == DisplayShown::Nothing);
+  CHECK(s.next(o, 0) == DisplayShown::Publish && s.next(o, 0) == DisplayShown::Nothing);
   o.generation = 2;
-  CHECK(s.next(o, 0, 2) == DisplayShown::Nothing);
+  CHECK(s.next(o, 0) == DisplayShown::Nothing);
   o.sink.serial = 7;
-  CHECK(s.next(o, 0, 3) == DisplayShown::Withdraw && s.next(o, 0, 3) == DisplayShown::Publish);
+  CHECK(s.next(o, 0) == DisplayShown::Withdraw && s.next(o, 0) == DisplayShown::Publish);
+}
+
+// The display sleeps while something plays: the link and its clocks go, the device stays and sounds again with the picture.
+static void displaySleep()
+{
+  Rig r;
+  r.hal = true;
+  r.plug();
+  r.pass(12);
+  CHECK(r.d.streaming && r.published == 1);
+  CHECK(r.close(500, true) && r.silent() && !r.link.clocks && r.power.mayFreeze());
+  r.pass(200);
+  CHECK(r.published == 1 && !r.withdrawn && r.want && !r.d.streaming);
+  const auto periods = r.periodsBack;
+  r.stream();
+  r.pass(12);
+  CHECK(r.d.streaming && r.periodsBack > periods && r.published == 1 && !r.withdrawn);
+  // Unplugged in its sleep: the Speaker again, at once.
+  CHECK(r.close(500, true));
+  r.port.gone();
+  r.pass();
+  CHECK(r.withdrawn == 1 && !r.want && r.silent());
 }
 
 static void sleepWake()
@@ -739,7 +763,7 @@ int main()
   const std::pair<const char *, void (*)()> groups[] = {
     {"capability", capability}, {"registers", registers}, {"packets", packets}, {"channels", channels}, {"silent sink", silentSink},
     {"loss during start", lossDuringStart}, {"stuck", stuck}, {"stale", stale}, {"churn", churn}, {"mode switch", modeSwitch}, {"speaker return", speakerReturn},
-    {"sleep and wake", sleepWake}, {"refused", refused}, {"wire", wire}, {"drift", drift}};
+    {"display sleep", displaySleep}, {"sleep and wake", sleepWake}, {"refused", refused}, {"wire", wire}, {"drift", drift}};
   unsigned count = 0;
   for (const auto &[name, run] : groups) {
     group = name;
