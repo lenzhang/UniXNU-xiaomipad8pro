@@ -56,6 +56,7 @@
 #include "DpuLatchSchedule.h"
 #include "DpuBandwidth.h"
 #include "DpuModes.h"
+#include "DpuMdpClock.h"
 #include "DpuStill.h"
 #include "DpuOverlayPlan.h"
 #include "DpuScaler.h"
@@ -323,8 +324,9 @@ struct Config {
   bool irq = true;            // piano-dpu-irq: the vsync interrupt (else CTL_FLUSH polled every ~1 ms)
   bool directScanout = false;
   bool scaler = false;
-  // MM0 bandwidth for the video fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps the NV12 fetch to add on top
-  // of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host rigs without one).
+  // MM0 bandwidth for a video's or a larger scaled desktop's fetch (docs/drivers/dpu.md, increment 2): hz is the panel's refresh, kbps
+  // what to add on top of the base vote (0: back to the base vote alone). True when the vote is acknowledged. Null: no vote (the host
+  // rigs without one).
   bool (*videoVote)(uint32_t hz, uint32_t kbps) = nullptr;
   uint32_t flush = 0;         // piano-dpu-flush: a CTL_FLUSH mask instead of the pipes' bits (0)
   bool underrun = true;       // piano-dpu-underrun: an underrun reverts
@@ -594,7 +596,7 @@ class Flipper {
   bool videoNoted = false;           // the first video flip's register words were logged
   bool videoStaged = false;          // the pipes carry the NV12 video program: the BGRA words are restored by the next flip
   bool ubwcStaged = false;           // UBWC may be active or pending until a linear restore latches
-  uint32_t videoVotedKBps = 0;       // the video fetch the MM0 vote holds now (0: the base vote alone)
+  uint32_t videoVotedKBps = 0;       // the video's or scaled desktop's fetch the MM0 vote holds now (0: the base vote alone)
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
   // The cursor plane's route refusals by their first failing check (overlay::RouteRefusal): a check's first reason is noted once
   // with its words (noteRoute) and every refusal of that check is counted; the side or stage seen first names it.
@@ -1124,10 +1126,9 @@ class Flipper {
         scaler::YuvProgram program[2];
         if (videoPrograms(t, plan, program)) stageYuvBase(plan, program);
       }
-      if (leftVideo) {
-        hw.note("video: the BGRA base program is back (SRC_FORMAT, CSC off, inherited QSEED words)");
-        voteVideo(0);   // down after the flip that removed the video
-      }
+      if (leftVideo) hw.note("video: the BGRA base program is back (SRC_FORMAT, CSC off, inherited QSEED words)");
+      // Down after the flip that removed the video or the scaled desktop, or put a smaller one there.
+      if (videoVotedKBps && fetchKBps(t) < videoVotedKBps) voteVideo(fetchKBps(t));
     }
     return l;
   }
@@ -1462,7 +1463,7 @@ class Flipper {
     r.latchTimeAbs = r.latchSeq = 0;   // that latch presented nothing
     // The same memory shown from another offset: no whole picture there either. The boot framebuffer until the caller copied this frame.
     if (int(s) == slots.shown ||
-        (back.video.scaled() && !voteVideo(modes::videoFetchKBps(back.video.width, back.video.height, hzNow())))) back = Target{};
+        (fetchKBps(back) > videoVotedKBps && !voteVideo(fetchKBps(back)))) back = Target{};
     const bool program = scalerStaged || videoStaged || back.scale.scaled() || back.video.scaled();
     const Latch l = flushTo(back, program ? overlay::makePlan({true, 0}).flush : path.flushMask);
     if (!l.ok || !unambiguousBank() || (path.count == 2 && !cfg.flush && !program && !back.ubwc && !linearProgram(back))) {
@@ -2384,13 +2385,42 @@ class Flipper {
   {
     return framePeriodUs ? uint32_t((1000000ull + framePeriodUs / 2) / framePeriodUs) : modes::kInheritedModeHz;
   }
-  // The MM0 vote with the video fetch added (kbps; 0: the base vote alone). False when the vote was not acknowledged: the caller keeps
-  // the order up before the flip that stages the video, down after the flip that removes it.
+  Mode modeNow() const
+  {
+    const unsigned hz = hzNow();
+    for (const Mode &m : modes::kPanelModes)
+      if (m.hz == hz) return m;
+    const Mode family = modes::familyMode(hz);   // the idle refresh's
+    return family.hz ? family : kModes[1];
+  }
+  // A pipe puts out its half of the panel on every line of the frame, blank ones too, and takes proportionally more source rows a line
+  // when it shrinks the desktop: that is the core clock it needs (Linux dpu_plane.c _dpu_plane_calc_clk, whose atomic check refuses
+  // what the clock cannot carry). 144 Hz runs the core at 575 MHz, every other rate at 532 (DpuMdpClock.h).
+  bool scaleClockOk(overlay::BaseSize size) const
+  {
+    const Mode m = modeNow();
+    const uint64_t have = m.hz == modes::kHighModeHz ? mdpclock::kHighMdpHz : mdpclock::kInheritedMdpHz;
+    const uint32_t rows = size.height > kPanelHeight ? size.height : kPanelHeight;
+    return uint64_t(overlay::kSeam) * modeVtotal(m) * m.hz * rows <= have * kPanelHeight;
+  }
+  // What a frame fetches beyond the base vote (DpuBandwidth.h scanoutAvgKBps: a panel line at the line rate, 20 % margin): a scaled
+  // desktop its own longer lines and further rows, a video both its planes.
+  uint32_t fetchKBps(const Target &t) const
+  {
+    if (t.video.scaled()) return modes::videoFetchKBps(t.video.width, t.video.height, hzNow());
+    if (!t.scale.scaled()) return 0;
+    const Mode m = modeNow();
+    const uint32_t rows = t.scale.height > kPanelHeight ? t.scale.height : kPanelHeight, base = modes::scanoutAvgKBps(m);
+    const uint64_t kbps = uint64_t(t.scale.width) * 4 * modeVtotal(m) * m.hz * 120 / 100 * rows / kPanelHeight / 1000;
+    return kbps > base ? uint32_t(kbps - base) : 0;
+  }
+  // The MM0 vote with that fetch added (kbps; 0: the base vote alone). False when the vote was not acknowledged: the caller keeps the
+  // order up before the flip that stages it, down after the flip that removes it (flushTo).
   bool voteVideo(uint32_t kbps)
   {
     if (kbps == videoVotedKBps) return true;
     if (cfg.videoVote && !cfg.videoVote(hzNow(), kbps)) {
-      hw.note("video: the MM0 vote for %u kB/s of video fetch was not acknowledged", kbps);
+      hw.note("the MM0 vote for %u kB/s of a video's or scaled desktop's fetch was not acknowledged", kbps);
       return false;
     }
     videoVotedKBps = kbps;
@@ -2472,10 +2502,7 @@ class Flipper {
     const uint32_t kbps = modes::videoFetchKBps(uint32_t(r.width), uint32_t(r.height), hzNow());
     if (kbps > videoVotedKBps && !voteVideo(kbps)) return refuseVideo(kPianoDpuFlipPlan);
     const uint32_t result = flipSurface(r, v.producerComplete, nullptr, nullptr, &frame);
-    if (result != kPianoDpuFlipShown) return refuseVideo(result);
-    // A smaller frame gives the difference back after its flip.
-    if (kbps < videoVotedKBps) voteVideo(kbps);
-    return result;
+    return result == kPianoDpuFlipShown ? result : refuseVideo(result);
   }
 
   uint32_t requestScale(PianoDpuFlipRequest &r, bool prepare)
@@ -2503,6 +2530,9 @@ class Flipper {
     const uint32_t stride = overlay::scaledStride(size);
     if (!stride || r.rowBytes != stride)
       return reject("geometry, pitch or splash bounds");
+    // Asked of a size already on the panel too: the rate can have changed under it. The caller then brings the panel's own size back.
+    if (!scaleClockOk(size))
+      return reject("the core clock does not carry this size at the panel's rate");
     const Target next{uint32_t(kSplash), stride, false, size};
     if (sameTarget(next, current)) {
       for (unsigned side = 0; side < 2; ++side) {
@@ -2529,6 +2559,8 @@ class Flipper {
     }
     if (prepare) return r.result = kPianoDpuFlipShown;
 
+    // Up before the flip that needs it.
+    if (fetchKBps(next) > videoVotedKBps && !voteVideo(fetchKBps(next))) return reject("the bandwidth vote was not acknowledged");
     underruns();
     const Latch l = flushTo(next, base.flush);
     r.latchUs = l.us;

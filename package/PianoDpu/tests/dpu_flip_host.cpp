@@ -5493,6 +5493,89 @@ static void testPanelFaultGuards()
         sm::windowAt(sm::windowIova(sm::kSlots + sm::kCursorSlots)) == -1);
 }
 
+// Five desktop sizes, 150 to 250 % of the panel's density (two pixels a point, 3200x2136 at 200 %), at every rate the panel has.
+// Those the reserved framebuffer and the core clock carry are the scaler's, with the bandwidth they fetch voted first; the caller
+// composes the others at the panel's own size. The 200 % one is the panel's own and needs no scaler.
+static void testScaledChoices()
+{
+  struct Choice { overlay::BaseSize size; uint32_t stride; unsigned topHz; uint32_t kbps120; };
+  constexpr Choice choices[] = {
+      {{4266, 2848}, 0, 0, 0},                // 48.7 MB: beyond the 45 MB of the reserved framebuffer
+      {{3658, 2442}, 14720, 120, 1306662},    // 507 MHz at 120 Hz, 608 at 144
+      {{2844, 1898}, 12800, 144, 0},
+      {{2560, 1708}, 12800, 144, 0},
+  };
+  static_assert(overlay::scaledStride({kPanelWidth, kPanelHeight}) == 0);
+  unsigned shown = 0, refused = 0;
+  for (const Mode &mode : modes::kPanelModes)
+    for (const Choice &c : choices) {
+      Rig r;
+      directCrossbar(r);
+      CHECK(r.ready());
+      gVoteRig = &r;
+      gVotes.clear();
+      gVoteOk = true;
+      r.f.cfg.scaler = true;
+      r.f.cfg.videoVote = videoVoteHook;
+      r.f.framePeriodUs = (1000000 + mode.hz / 2) / mode.hz;
+      CHECK(overlay::scaledStride(c.size) == c.stride);
+      PianoDpuFlipRequest q{};
+      q.size = sizeof q;
+      q.version = kPianoDpuScaleVersion;
+      q.width = c.size.width;
+      q.height = c.size.height;
+      q.rowBytes = c.stride;
+      const auto writes = r.dpu.writes.size();
+      if (mode.hz > c.topHz) {
+        ++refused;
+        CHECK(r.f.requestScale(q, true) == kPianoDpuFlipPlan && r.f.requestScale(q, false) == kPianoDpuFlipPlan);
+        CHECK(r.dpu.writes.size() == writes && gVotes.empty() && r.f.state == State::ready);
+        continue;
+      }
+      ++shown;
+      CHECK(r.f.requestScale(q, true) == kPianoDpuFlipShown && gVotes.empty() && r.dpu.writes.size() == writes);
+      CHECK(r.f.requestScale(q, false) == kPianoDpuFlipShown && r.f.current.scale == c.size);
+      CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch.back() == kSplash + (c.size.height - 1) * c.stride + c.size.width * 4 - 1);
+      if (c.kbps120) {
+        // By line rate: the same at 120 Hz and below, but for 90 Hz and its fewer lines a second.
+        CHECK(gVotes.size() == 1 && gVotes[0].hz == mode.hz && gVotes[0].kbps == (mode.hz == 90 ? 979996u : c.kbps120));
+        CHECK(!gVotes.empty() && r.f.videoVotedKBps == gVotes[0].kbps);
+      } else CHECK(gVotes.empty());
+      auto native = req(nullptr);
+      CHECK(r.f.request(native) == kPianoDpuFlipShown && !r.f.current.scale.scaled() && !r.f.videoVotedKBps);
+      CHECK(gVotes.size() == (c.kbps120 ? 2u : 0u) && (gVotes.empty() || !gVotes.back().kbps));
+    }
+  CHECK(shown == 20 && refused == 8);
+  {   // 144 Hz chosen with the larger desktop on the panel: the next frame is refused by the scaler and the caller's own takes over
+    Rig r;
+    directCrossbar(r);
+    CHECK(r.ready());
+    gVoteRig = &r;
+    gVotes.clear();
+    r.f.cfg.scaler = true;
+    r.f.cfg.videoVote = videoVoteHook;
+    r.f.framePeriodUs = 8333;
+    PianoDpuFlipRequest q{};
+    q.size = sizeof q;
+    q.version = kPianoDpuScaleVersion;
+    q.width = 3658;
+    q.height = 2442;
+    q.rowBytes = 14720;
+    CHECK(r.f.requestScale(q, false) == kPianoDpuFlipShown);
+    r.f.framePeriodUs = 6944;
+    CHECK(r.f.requestScale(q, true) == kPianoDpuFlipPlan && r.f.state == State::ready && r.f.current.scale.scaled());
+    auto native = req(nullptr);
+    CHECK(r.f.request(native) == kPianoDpuFlipShown && !r.f.current.scale.scaled() && !r.f.videoVotedKBps);
+    r.f.framePeriodUs = 8333;
+    // A vote that is not acknowledged: nothing is staged on it.
+    gVoteOk = false;
+    const auto writes = r.dpu.writes.size();
+    CHECK(r.f.requestScale(q, false) == kPianoDpuFlipPlan && r.dpu.writes.size() == writes && !r.f.current.scale.scaled());
+    gVoteOk = true;
+  }
+  std::printf("PianoDpu scaled desktops: %u sizes and rates on the scaler, %u left to the caller\n", shown, refused);
+}
+
 int main(int argc, char **argv)
 {
   testram::bind();   // the probed PA domain, before any page is offered to a window
@@ -5525,6 +5608,7 @@ int main(int argc, char **argv)
   testPresentTiming();
   testLatchTimer();
   testRgbScaler();
+  testScaledChoices();
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();
