@@ -182,6 +182,10 @@ __attribute__((noinline)) void awdlDrainInbox()
   IOLockUnlock(gAwdlTxLock);
 }
 
+// awdlPublishProperty runs on the ladder's thread only (awdlTurn, awdlRadioUp and awdlEnd): its line lives here, not
+// under the thread's other frames (setProperty copies it before it returns).
+char gAwdlPropLine[448];
+
 __attribute__((noinline)) void awdlPublishProperty(uint64_t now, bool force)
 {
   if (!gAwdlOwner || !gAwdlBridge) return;
@@ -193,8 +197,8 @@ __attribute__((noinline)) void awdlPublishProperty(uint64_t now, bool force)
   gAwdlLastPropState = st;
   gAwdlLastPropMs = now;
   const piano_wifi_awdl_stats &s = gAwdlBridge->stats;
-  char line[448];
-  snprintf(line, sizeof line,
+  char *const line = gAwdlPropLine;
+  snprintf(line, sizeof gAwdlPropLine,
            "state=%u.%u up=%u type=%u freq=%u st=%u peers=%u tsf=%u rx_act=%u tx_act=%u/%u(to=%u,st=%u) rx_data=%u(snap=%u,amsdu=%u) tx_data=%u/%u(ok=%u,er=%u,rt=%u,fw=%u,r=%#x) td=%u rxf=%#x dp=rxd:%u/reo:%u/err:%u/rxe:%u ed=%u/%u/%u(c=%u/%u,p=%u,e=%u,d=%u,l=%u,i13=%#x,fc=%#x) lr=%u/%u reo_rx=%u",
            st, unsigned(gAwdlBridge->subStep), s.vdev_up, s.vdev_type, s.freq_mhz, s.last_start_status, s.peers_active,
            s.hw_tsf_seen, s.rx_action, s.tx_action_ok, s.tx_action_err, s.tx_action_timeout, s.last_tx_act_status,

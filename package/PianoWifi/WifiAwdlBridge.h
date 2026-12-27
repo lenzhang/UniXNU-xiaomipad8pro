@@ -613,17 +613,20 @@ struct WifiAwdlBridge {
     }
     if (id == kWmiEvtMgmtRx) {
       if (!rxActive()) return false;
-      WmiMgmtRx rx;
+      // The ladder's thread only: the parse result and the action frame live here, off the event stack.
+      static WmiMgmtRx rx;
+      rx = WmiMgmtRx{};
       if (wmiParseMgmtRx(rx, payload, length)) {
         if (rx.status & kWmiRxStatusBad) return false;
         if (rx.hasTsf && rx.rxTsf) observeHwTsf(rx.rxTsf, hostUs);
-        AwdlActionFrame av;
+        static AwdlActionFrame av;
         if (awdlParseActionFrame(rx.frame, rx.bytes, av)) {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
           peerHeard = true;
           if (io && io->onRxAction) {
-            piano_wifi_awdl_rx_action meta{};
+            static piano_wifi_awdl_rx_action meta;
+            meta = piano_wifi_awdl_rx_action{};
             meta.freq_mhz = rx.freq;
             meta.channel = uint8_t(rx.channel);
             meta.rssi_dbm = rx.signalDbm ? rx.signalDbm : rx.rssi;

@@ -1400,7 +1400,9 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     return true;
   }
   case kWmiEvtMgmtRx: {
-    WmiMgmtRx rx;
+    // The ladder's thread only: the parse result and the normalized frame live here, off the event stack.
+    static WmiMgmtRx rx;
+    rx = WmiMgmtRx{};
     if (!wmiParseMgmtRx(rx, payload, length) || (rx.status & kWmiRxStatusBad)) return false;
     ++s.mgmtSeen;
     if (!s.choice.found) return false;
@@ -1410,7 +1412,7 @@ inline bool staOnEvent(Sta &s, uint32_t id, const uint8_t *payload, uint32_t len
     // below reads the normalized frame. No other association takes this branch.
     const uint8_t *air = rx.frame;
     uint32_t airBytes = rx.bytes;
-    uint8_t normalized[kStaRobustNormBytes];
+    static uint8_t normalized[kStaRobustNormBytes];
     if (staPmfSettled(s) && dot11IsProtectedUnicastRobust(rx.frame, rx.bytes, s.env.ownMac, s.bssid)) {
       const bool end = (rx.frame[0] & kDot11FcSubtypeMask) != kDot11SubtypeActionFrame;
       Dot11Ccmp ccmp;
