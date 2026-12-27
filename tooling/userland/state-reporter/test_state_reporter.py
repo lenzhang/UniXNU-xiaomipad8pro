@@ -415,6 +415,104 @@ fi
             self.assertEqual(out.count('PIANO-CRASH process=AfterNtpStep'), 1)
             self.assertIn('PIANO-STATE settled', out)
 
+    def test_orderly_shutdown_is_not_a_crash_or_a_guard_vote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            halt = ('last=final-PEHaltRestart resetter=PE-off watchdog=off '
+                    'trail=reboot>final-PEHaltRestart first-cause=none')
+            (root / 'halt').write_text(halt + '\n')
+            (root / 'tail').write_text('normal shutdown\nPIANO-CRASH process=stale\n')
+            rc, err, out = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count('PIANO-RESET ' + halt), 1)
+            self.assertNotIn('PIANO-CRASH', out)
+            self.assertNotIn('PIANO-PANIC', out)
+            self.assertIn('PIANO-GUARD armed; holders guard', out)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 2)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+            queries = (root / 'queries').read_text().splitlines()
+            for key in ('piano_last_halt', 'piano_last_console_tail', 'piano_boot_guard'):
+                self.assertEqual(queries.count('-n machdep.' + key), 1)
+            self.assertFalse(any('=' in line for line in queries))
+
+    def test_previous_panic_and_current_crash_are_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'halt').write_text('last=panic resetter=panic-PE-reset watchdog=guard trail=panic first-cause=panic\n')
+            (root / 'tail').write_text('== PANIC of the previous boot, 532 ms after its start ==\n'
+                                       'panic(cpu 2 caller 0x1234): synthetic failure <- 0a000300\n'
+                                       '== the console before the panic (124 of 124 copies, intact) ==\n'
+                                       'PIANO-CRASH process=stale\n')
+            write_with_mtime(root / 'db/Finder.ips', make_crash_ips('Finder'), BOOT_TIME)
+            rc, err, out = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('first-cause=panic', out)
+            self.assertEqual(out.count('PIANO-PANIC == PANIC of the previous boot,'), 1)
+            self.assertIn('machdep.piano_last_console_tail', out)
+            self.assertNotIn('stale', out)
+            self.assertEqual(out.count('PIANO-CRASH '), 1)
+            self.assertIn('process=Finder', out)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+
+    def test_older_panic_does_not_replace_latest_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'halt').write_text('last=reboot resetter=PE-reset watchdog=off trail=reboot first-cause=guard-no-exec\n')
+            (root / 'tail').write_text('== PANIC of an OLDER boot (a kernel that does not read this record ran after it), 4 ms after its start ==\n')
+            rc, err, out = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            self.assertIn('PIANO-RESET last=reboot resetter=PE-reset', out)
+            self.assertIn('first-cause=guard-no-exec', out)
+            self.assertIn('PIANO-PANIC == PANIC of an OLDER boot', out)
+            self.assertNotIn('previous boot', out)
+            self.assertNotIn('PIANO-CRASH', out)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 2)
+
+    def test_missing_reset_evidence_does_not_invent_a_cause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rc, err, out = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count('PIANO-RESET unavailable'), 1)
+            self.assertNotIn('PIANO-PANIC', out)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+
+    def test_out_of_order_reports_across_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_with_mtime(root / 'lib-diag/A.ips', make_crash_ips('Worker', signal='LATER'), BOOT_TIME + 30)
+            write_with_mtime(root / 'mobile-crash/Z.IPS', make_crash_ips('Worker', signal='FIRST'), BOOT_TIME)
+            write_with_mtime(root / 'db/B.ips', make_crash_ips('Other'), BOOT_TIME + 10)
+            write_with_mtime(root / 'db/WindowServer_1.ips', make_crash_ips('WindowServer'), BOOT_TIME + 40)
+            write_with_mtime(root / 'lib-diag/metric.ips', json.dumps(
+                {'procName': 'Metric', 'threads': [], 'bug_type': '298'}), BOOT_TIME)
+            write_with_mtime(root / 'db/invalid.ips', json.dumps(
+                {'procName': 'Bad', 'threads': [], 'exception': 'malformed'}), BOOT_TIME)
+            (root / 'db/link.ips').symlink_to(root / 'lib-diag/A.ips')
+            rc, err, out = run_reporter(root, HEALTHY_PS)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(re.findall(r'^PIANO-CRASH process=(\w+)', out, re.M), ['WindowServer', 'Worker', 'Other'])
+            self.assertIn('signal=FIRST', out)
+            self.assertNotIn('LATER', out)
+            self.assertIn('00 Worker+0x10 main+4', out)
+            self.assertEqual(len((root / 'opens').read_text().splitlines()), 6)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 3)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+
+    def test_no_quiet_credit_for_failed_process_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ps = HEALTHY_PS + '''
+if [ ! -e "$STUB_ROOT/sampled" ]; then
+    touch "$STUB_ROOT/sampled"
+    exit 1
+fi
+'''
+            rc, err, out = run_reporter(root, ps)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.count('PIANO-STATE uptime_s='), 3)
+            self.assertTrue(out.endswith('PIANO-STATE settled\n'))
+
 
 if __name__ == '__main__':
     unittest.main()

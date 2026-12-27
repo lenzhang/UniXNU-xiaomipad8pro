@@ -11,17 +11,32 @@ use JSON::PP;
 use POSIX qw(strftime);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 
-sub read_boot_time {
-    if (open(my $bt, '-|', '/usr/sbin/sysctl', '-n', 'kern.boottime')) {
-        my $line = <$bt>;
-        close $bt;
-        return $1 if defined $line && $line =~ /\bsec\s*=\s*(\d+)/;
-    }
-    return 0;
+sub kernel_value {
+    my ($key) = @_;
+    open(my $in, '-|', '/usr/sbin/sysctl', '-n', $key) or return 'unavailable';
+    local $/;
+    my $value = <$in>;
+    return 'unavailable' unless close($in) && defined $value;
+    $value =~ s/[\r\n]+\z//;
+    return length($value) ? $value : 'unavailable';
 }
-my $boot_time = read_boot_time();
+
+sub read_boot_time {
+    my $line = kernel_value('kern.boottime');
+    return $line =~ /\bsec\s*=\s*(\d+)/ ? $1 : 0;
+}
+my $boot_time = 0;
 open(STDOUT, '>', '/dev/console') or die "console: $!";
 $| = 1;
+
+# 0184's first cause can predate the last shutdown. Keep it with the trail.
+# 0175 labels older or damaged records itself. Never replay console text as
+# this boot's output or infer a panic from a line in the tail.
+print "PIANO-RESET ", kernel_value('machdep.piano_last_halt'), "\n";
+my $tail = kernel_value('machdep.piano_last_console_tail');
+if ($tail =~ /\A(== PANIC of [^\r\n]+ ==)/) {
+    print "PIANO-PANIC $1 see machdep.piano_last_console_tail\n";
+}
 
 my @services = qw(WindowServer loginwindow Dock Finder SystemUIServer opendirectoryd fskitd logd cryptexd apsd);
 my (%read_file, %incomplete, %reported);
@@ -237,7 +252,7 @@ while (1) {
         $sampled = close $ps;
     }
     my $uid = (stat('/dev/console'))[4];
-    my $user = !defined($uid) ? 'unknown' : ($uid == 0 ? 'root' : (getpwuid($uid) // $uid));
+    my $user = !defined($uid) ? 'unknown' : ($uid == 0 ? 'root' : 'user');
     printf "PIANO-STATE uptime_s=%d %s console_user=%s\n", clock_gettime(CLOCK_MONOTONIC),
         join(' ', map { "$_=" . ($running{$_} // 0) } @services), $user;
     my $window_exited = 0;
@@ -259,6 +274,8 @@ while (1) {
         && !$window_exited && !$reported_now && !%incomplete) {
         ++$healthy_passes;
         if ($healthy_passes >= 2) {
+            # Sampling the desktop never clears the guard's attempt counter.
+            print "PIANO-GUARD ", kernel_value('machdep.piano_boot_guard'), "\n";
             print "PIANO-STATE settled\n";
             last;
         }
