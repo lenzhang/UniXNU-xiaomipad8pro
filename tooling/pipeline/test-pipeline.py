@@ -282,6 +282,34 @@ class Build(Scratch):
         self.assertEqual(built, ['kernel', 'PianoTwo'], 'only PianoTwo is checked against the kernel')
         self.assertEqual(kernel['changed'], ['kernel', 'collection'])
 
+    def test_kernel_keeps_its_persistent_root_across_patch_changes(self):
+        root = self.site.work / 'kernel-build'
+        root.mkdir(parents=True)
+        (root / 'marker').write_text('kept\n')
+        logs = self.site.work / 'logs'
+        calls = []
+        real = self.builds.remove
+
+        def spy(path):
+            calls.append(Path(path))
+            real(path)
+
+        self.commit({'patches/k27/one.patch': 'k2\n'})
+        with mock.patch.object(self.builds, 'remove', side_effect=spy):
+            kernel, _ = self.builds.ensure_kernel(self.site, self.repo, self.git('rev-parse', 'main'), logs)
+        self.assertNotIn(root, calls, 'a cache miss keeps the persistent build root')
+        self.assertEqual((root / 'marker').read_text(), 'kept\n')
+        self.assertEqual(kernel.read_text(), 'k2\n')
+        self.assertIn(str(root / 'kernel'), (logs / 'kernel.log').read_text())
+        self.commit({'patches/k27/one.patch': 'k3\n'})
+        calls.clear()
+        with mock.patch.object(self.builds, 'remove', side_effect=spy):
+            kernel, _ = self.builds.ensure_kernel(self.site, self.repo, self.git('rev-parse', 'main'), logs)
+        self.assertNotIn(root, calls)
+        self.assertEqual((root / 'marker').read_text(), 'kept\n')
+        self.assertEqual(kernel.read_text(), 'k3\n')
+        self.assertIn(str(root / 'kernel'), (logs / 'kernel.log').read_text())
+
     def test_the_manifest_names_every_file_and_this_commit(self):
         import pipelib
         _, manifest, _ = self.make()
