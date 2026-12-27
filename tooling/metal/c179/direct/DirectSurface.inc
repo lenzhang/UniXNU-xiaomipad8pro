@@ -15,7 +15,7 @@ static SurfacePixels directSurfacePixels(IOSurfaceRef surface)
     return surfacePixels({IOSurfaceGetPixelFormat(surface), 1, IOSurfaceGetCompressionTypeOfPlane(surface, 0),
         uintptr_t(IOSurfaceGetBaseAddressOfPlane(surface, 0)) - uintptr_t(IOSurfaceGetBaseAddress(surface)),
         IOSurfaceGetWidthOfPlane(surface, 0), IOSurfaceGetHeightOfPlane(surface, 0),
-        IOSurfaceGetBytesPerElementOfPlane(surface, 0), IOSurfaceGetAllocSize(surface)});
+        IOSurfaceGetBytesPerElementOfPlane(surface, 0), IOSurfaceGetAllocSize(surface)}, directDesktopTiles());
 }
 
 // The desktop's tiles in the surface itself. The image must be the layout the DPU was promised, to the byte.

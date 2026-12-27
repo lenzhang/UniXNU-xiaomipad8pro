@@ -52,6 +52,8 @@ static BufferHandle tryImportMetal(void* address, size_t length, IOSurfaceID, st
 }
 
 static uint32_t compressionType;
+static bool desktopTiles;   // the switch, the same for both ends (GopDesktopTiles.h)
+static bool directDesktopTiles() { return desktopTiles; }
 extern "C" uint32_t testCompressionType(IOSurfaceRef, size_t plane) { return plane ? 0 : compressionType; }
 #define IOSurfaceGetCompressionTypeOfPlane testCompressionType
 #include "../../c179/direct/DirectSurface.inc"
@@ -85,7 +87,7 @@ static gopdirect::Surface displayed(IOSurfaceRef surface)
     s.bytesPerElement = uint32_t(IOSurfaceGetBytesPerElementOfPlane(surface, 0));
     s.allocation = IOSurfaceGetAllocSize(surface);
     s.layout = gopdirect::storageLayout(false, compressionType);
-    gopdirect::placeLossless(s, compressionType, IOSurfaceGetAllocSize(surface));
+    gopdirect::placeLossless(s, compressionType, IOSurfaceGetAllocSize(surface), desktopTiles);
     s.layout = gopdirect::packedRgbLayout(s.layout, s);
     return s;
 }
@@ -94,6 +96,13 @@ static void desktop()
 {
     // Step 93's console: WindowServer's desktop is '&BGA' 3200x2136, one plane at 0, rows of 12800, 27983872 bytes.
     auto surface = makeSurface('&BGA', 3200, 2136, 12800, 27983872);
+    // The switch off: the same surface is rows to both.
+    compressionType = 2;
+    const auto plain = planeSpan(surface, 0, describe(3200, 2136));
+    const auto linear = displayed(surface);
+    CHECK(!plain.error && !plain.offset && plain.pitch == 12800 && plain.length == 12800 * 2136 && !directSurfacePixels(surface).compressed());
+    CHECK(linear.layout == gopdirect::Layout::linear && !linear.offset && linear.rowBytes == 12800 && !gopdirect::compressedPlane(linear, 1).modifier);
+    desktopTiles = true;
     for (uint32_t type : {1u, 2u}) {
         compressionType = type;
         for (auto format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB}) {

@@ -24,7 +24,8 @@ whole = ['static gopdirect::Layout ioSurfaceLayout(', 'static gopdirect::Surface
          'IOReturn NativeGopDisplay::queryDpHead(', 'void NativeGopDisplay::finishWaitingSwap(', 'bool NativeGopDisplay::clearDpFrames(',
          'bool NativeGopDisplay::removeDpHead(', 'void NativeGopDisplay::setDpGeometry(', 'bool NativeGopDisplay::installDpHead(',
          'void NativeGopDisplay::dpHeadChanged(', 'bool NativeGopDisplay::pollDpHead(', 'bool NativeGopDisplay::tickDp_gated(',
-         'IOService *NativeGopDisplay::dpPort(', 'void NativeGopDisplay::powerDp(', 'bool NativeGopDisplay::runDpJob(',
+         'IOService *NativeGopDisplay::dpPort(', 'static __attribute__((noinline)) IOMemoryDescriptor *fillExternal(',
+         'static __attribute__((noinline)) IOMemoryDescriptor *fillExternalCursor(', 'void NativeGopDisplay::powerDp(', 'bool NativeGopDisplay::runDpJob(',
          'bool NativeGopDisplay::vblankArm(', 'void NativeGopDisplay::vblFired(', 'void NativeGopDisplay::retainJob(',
          'void NativeGopDisplay::releaseJob(', 'void NativeGopDisplay::queueRefresh(', 'void NativeGopDisplay::queueRetry(', 'void NativeGopDisplay::noteJobFence(',
          'bool NativeGopDisplay::panelFenceReady(']

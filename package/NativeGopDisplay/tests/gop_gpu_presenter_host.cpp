@@ -283,6 +283,17 @@ int main()
     CHECK(f.worker().get() == Result::noClient && f.cpuCopies == 1 && f.retirements == 1);
     CHECK(native_gop_handoff_call(NGP_METHOD_MODE, &f.owner, nullptr, 1, &mode, sizeof(mode)) == kIOReturnBadArgument);
     CHECK(native_gop_handoff_call(1, &f.owner, nullptr, 0, nullptr, 0) == kIOReturnUnsupported);
+    NGPDesktopTiles desktop{77, 9};
+    const auto ask = [&](size_t in, size_t out) {
+        return native_gop_handoff_call(NGP_METHOD_DESKTOP_TILES, &f.owner, &desktop, in, &desktop, out);
+    };
+    CHECK(ask(sizeof(desktop) - 1, sizeof(desktop)) == kIOReturnBadArgument && ask(sizeof(desktop), 4) == kIOReturnBadArgument);
+    CHECK(ask(sizeof(desktop), sizeof(desktop)) == kIOReturnSuccess && !desktop.tiles);
+    goptiles::desktop.want(true);
+    desktop = {77, 9};
+    CHECK(ask(sizeof(desktop), sizeof(desktop)) == kIOReturnSuccess && !desktop.tiles);
+    desktop = {78, 0};
+    CHECK(ask(sizeof(desktop), sizeof(desktop)) == kIOReturnSuccess && desktop.tiles == 1 && desktop.window_server == 78);
 
     f.connect();
     CHECK(f.owner.refs == 2 && f.modeFor(&f.stranger, mode) == kIOReturnExclusiveAccess);

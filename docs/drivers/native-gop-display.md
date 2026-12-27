@@ -76,7 +76,7 @@ relaunched 6 times in 240 s. Without it and without a display, WindowServer laun
 | `piano-dpu-dyn-refresh=0\|1` | 1 for built-in presentation, 0 for external | On ABI 2 after verified 120 Hz startup, the built-in panel offers 120 and 60 Hz presentation over 120 Hz lit scanout. An external presentation can opt into hardware switching. See [the M3 runtime contract](dpu-m3.md#runtime-60120-hz-pair). |
 | `native-gop-display-color-log=1` | 0 | B1 milestone 1 (`GopColorLog.h`): Night Shift's two 27.3 entry points, `set_matrix` (slot 309: location, nine two's-complement S31.32 words, row-major) and `setBrightnessCorrection` (slot 314, 16.16), logged as they change (first 16, then every 100th); both answered `kIOReturnUnsupported` as the family's own do, with or without the argument, so nothing changes for WindowServer |
 | `native-gop-display-shot=1` | 0 | Root-only still capture of the internal panel's scanout backing, via `machdep.native_gop_display_shot` (§9) |
-| `native-gop-display-flip-compressed=1` | 0 | An `&BGA` frame is encoded by the GPU and fetched compressed (UBWC 5) by the DPU; live through `machdep.native_gop_flip_compressed`. 0: flipped linearly. Off since 2026-12-27: on pad1 the compressed frames showed only their constant-colour tiles, the rest black, so the screen flickered. Cause: nothing programmed MDSS top's UBWC words (`DpuUbwc.h`: bank bit, swizzle, macrotiles, version). PianoDpu now does, and logs `MDSS UBWC decoder: static … -> …` once; still off until filmed on a tablet |
+| `native-gop-display-flip-compressed=1` | 0 | The desktop is UBWC tiles, drawn by the GPU into WindowServer's own `&BGA` surface and decoded by the DPU, with no conversion. Also `machdep.native_gop_flip_compressed`; a value is for the next WindowServer (`GopDesktopTiles.h`: Metal and the display hold one answer for its whole life). 0: linear rows at both ends. Off since 2026-12-27: on pad1 compressed frames showed only their constant-colour tiles, the rest black. Cause: nothing programmed MDSS top's UBWC words (`DpuUbwc.h`: bank bit, swizzle, macrotiles, version). PianoDpu now does, and logs `MDSS UBWC decoder: static … -> …` once; still off until filmed on a tablet |
 | `native-gop-display-night-shift=1` | 0 | Routes location-9 `set_matrix` (nine row-major two's-complement S31.32 words) and `setBrightnessCorrection` (unsigned 16.16) to PianoDpu on the physical panel (`piano-dpu>=1`). Enables the call log and requests PCC replay on wake and mode set. See the [M4 test plan](dpu.md#84-m4-ram-boot-read-list). |
 | `native-gop-display-mm=WxH` | ADT, else 239x163 | physical size, so the density and macOS's HiDPI ("looks like 1600x1068") modes |
 | `native-gop-display-builtin=1` | 0 | the panel's IOMFB says `external` false (a Mac's internal panel): CGDisplayIsBuiltin and System Settings then call it built-in ("Built-in Display"). WindowServer treats a built-in display differently (CoreBrightness, [backlight.md](backlight.md) §5). Without it the driver publishes an external "Xiaomi Pad 8 Pro" with ProductAttributes ManufacturerID `XMI`, LegacyManufacturerID `0x61a9` and ProductID `0x8750`. These attributes do not guarantee the same CG numbers on every 27.3 display path; see [the identity trace](presented-time.md#panel-identity-driver-attributes-versus-coregraphics). The supplied y12l report does not record this boot arg or its actual CG identity. |
@@ -707,15 +707,16 @@ that window's IOSurface, prepared descriptor and any CPU alias as a unit. It dro
 reference on return and checks for a presentation race. With the boot framebuffer selected, NativeGopDisplay reads its existing
 GOP mapping. No readable backing gives `ENXIO`. A changing scanout gives `EBUSY` and the CLI retries a bounded number of times.
 The binary sysctl reply is a version 1 header followed by 3200×2136 pixels. The header carries the FourCC of the pinned
-IOSurface for a flip and `BGRA` for the GOP fallback. Copyout uses at most 64 KiB at a time and skips any row padding.
+IOSurface for a flip and `BGRA` for the GOP fallback and for a desktop in UBWC tiles, which the GPU decodes for the reader. Copyout uses at most 64 KiB at a time and skips any row padding.
 Capture reads the backing pixels before the DPU's colour-processing stages.
 
-The Showcase uses `gop-shot` with its default format detection. `BGRA` and the linear plane 0 of `&BGA` both decode as
-8-bit BGRA. CoreVideo's `CVPixelBuffer.h` defines `&BGA` as lossless 32BGRA, and the DPU flip path scans its plane 0 as
-linear BGRA. Previous version 1 replies use the same FourCCs and decode with the updated CLI.
+The Showcase uses `gop-shot` with its default format detection. CoreVideo's `CVPixelBuffer.h` defines `&BGA` as lossless
+32BGRA. The DPU scans its plane 0 as linear BGRA, and a capture reports `&BGA`. With `native_gop_flip_compressed` the panel's
+3200×2136 frame holds UBWC tiles instead, one layout from `SurfacePixels.h` for the GPU and the DPU; a capture then gets rows
+the GPU decoded and reports `BGRA`. The CLI decodes both as 8-bit BGRA.
 
 The CLI also accepts `l10r` (full-range little-endian ARGB2101010). It takes B from bits 0–9, G from 10–19 and R from
-20–29, and rounds each code to 8 bits. The current DPU flip path admits only linear BGRA, so it produces `BGRA` and `&BGA`
+20–29, and rounds each code to 8 bits. The current DPU flip path admits only linear BGRA and those tiles, so it produces `BGRA` and `&BGA`
 replies. Both decoders write opaque sRGB PNGs. For diagnostics, pass `--bga8` or `--10bit` to the CLI or wrapper to override
 the decoder while retaining the reported source FourCC. The CLI rejects unsupported FourCCs and malformed replies.
 

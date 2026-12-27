@@ -123,7 +123,7 @@ static void desktopPixels()
 {
   static_assert(SurfacePanelWidth == pianodpu::kPanelWidth && SurfacePanelHeight == pianodpu::kPanelHeight);
   static_assert(SurfaceLosslessBgra == kFourccLosslessBgra);
-  constexpr auto p = surfacePixels(kDesktop);
+  constexpr auto p = surfacePixels(kDesktop, true);
   static_assert(p.compressed() && !p.flagsOffset && p.offset == p.flagsBytes);
   tex::TextureSpec spec{};
   spec.format = tex::Format::bgra8_unorm;
@@ -151,12 +151,13 @@ static void desktopPixels()
   const auto plain = [](auto change) {
     auto plane = kDesktop;
     change(plane);
-    return !surfacePixels(plane).compressed();
+    return !surfacePixels(plane, true).compressed();
   };
+  static_assert(!surfacePixels(kDesktop, false).compressed());   // the switch off: rows at both ends
   // The last tile has to fit: one byte less and both ends see rows.
   auto tight = kDesktop;
   tight.surfaceBytes = layout.size_bytes();
-  assert(surfacePixels(tight).compressed() && plain([&](auto &s) { s.surfaceBytes = layout.size_bytes() - 1; }));
+  assert(surfacePixels(tight, true).compressed() && plain([&](auto &s) { s.surfaceBytes = layout.size_bytes() - 1; }));
   assert(plain([](auto &s) { s.surfaceBytes = 0; }));
   // Linear frames, XR's formats, video, two-plane surfaces and an element that is no pixel keep IOSurface's rows.
   assert(plain([](auto &s) { s.compressionType = 0; }));

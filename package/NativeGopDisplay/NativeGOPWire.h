@@ -26,6 +26,10 @@ struct NGPHold {uint64_t ticket;};
 // server only.
 enum { NGP_METHOD_SURFACE_SHOWN=7 };
 struct NGPSurface {uint32_t surface_id,shown;};
+// PianoA830 alone asks 8, for each connection it opens (GopDesktopTiles.h): in the pid of a WindowServer, 0 for anyone else; out whether the
+// desktop is tiles. No process can call it.
+enum { NGP_METHOD_DESKTOP_TILES=8 };
+struct NGPDesktopTiles {uint32_t window_server,tiles;};
 struct NGPWait {uint64_t timeout_ms;};
 struct NGPSwap {uint64_t sequence,address,bytes,stride;uint32_t width,height,format,reserved;};
 struct NGPComplete {uint64_t sequence;uint32_t status,reserved;};
@@ -33,9 +37,8 @@ static_assert(sizeof(NGPWait)==8 && sizeof(NGPSwap)==48 && sizeof(NGPComplete)==
 static_assert(sizeof(NGPMode)==40 && sizeof(NGPTransfer)==16,"GOP transfer ABI");
 
 // A decoded frame for a CPU reader (a capture, software composition): the source is the UBWC frame at NGPSource.layout, the answer
-// a new, completed IOSurface of rows. The panel scans the source itself. The mapping id remains in NGPSwap. Format 4 was the
-// conversion of rows for the panel: neither end sends or answers it any more.
-enum { NGP_ENCODE_BGRA = 4, NGP_DECODE_BGRA = 5 };
+// a new, completed IOSurface of rows. The panel scans the source itself. The mapping id remains in NGPSwap.
+enum { NGP_DECODE_BGRA = 5 };
 struct NGPImage {
     uint64_t modifier, offset, pitch, bytes, flagsOffset, flagsPitch, flagsBytes;
 };

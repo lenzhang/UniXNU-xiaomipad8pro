@@ -287,7 +287,11 @@ static void windowServerLosslessDesktop()
   IOSurface desktop{.format = 0x26424741, .width = 3200, .height = 2136, .rowBytes = 12800,
                     .memory = {bytes.size(), bytes.data()}, .planes = 1, .plane = {3200, 2136, 0, 12800, 4}};
   IOSurface rows{.memory = {decodedBytes.size(), decodedBytes.data()}};
-  for (uint32_t compression : {0u, 1u, 2u}) for (bool glyph : {false, true}) for (bool client : {false, true}) {
+  uint32_t server = 0;
+  for (bool tiles : {false, true}) for (uint32_t compression : {0u, 1u, 2u}) for (bool glyph : {false, true}) for (bool client : {false, true}) {
+    goptiles::desktop.want(tiles);
+    goptiles::desktop.connected(++server);   // each WindowServer draws what the switch said when it came
+    const bool compressed = tiles && compression;
     // The direct swap: one lease on the desktop, no offer to the GPU client whether or not one is there.
     desktop.compression = compression;
     gGpu = {.rows = client ? &rows : nullptr};
@@ -310,8 +314,8 @@ static void windowServerLosslessDesktop()
     const auto before = desktop.lease.refs;
     assert(d.runDirectJob(job, true, false, flipped, nullptr, true));
     assert(flipped && d.fDirectNeedsShadow && d.dpu.directFrames == 1 && desktop.lease.refs == before + 2);
-    assert(!gGpu.offers && !d.copies && d.fSwapTimeline->compressedShown == (compression != 0) && d.fLosslessFlips == 1);
-    if (compression) expectOwnTiles(d.dpu, desktop);
+    assert(!gGpu.offers && !d.copies && d.fSwapTimeline->compressedShown == compressed && d.fLosslessFlips == 1);
+    if (compressed) expectOwnTiles(d.dpu, desktop);
     else assert(d.dpu.scanned.surface == &desktop && !d.dpu.scanned.plane.modifier && d.dpu.scanned.format == kFormatBGRA &&
                 d.dpu.scanned.planes == 1 && !d.dpu.scanned.offset);
     assert(d.restoreDirect() && desktop.lease.refs == before);

@@ -25,7 +25,8 @@ REPO = Path(os.environ.get('BUILD_PROBES_REPO') or Path(__file__).resolve().pare
 UNDECIDED = 'could not decide'
 HOLD = '_piano_cpuidle_latency_hold'
 USB_LOG = ('_piano_usb_log_select', '_piano_usb_wake_generation')
-LAYOUT = ('__ZN9IOSurface7isTiledEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj')
+LAYOUT = ('__ZN9IOSurface7isTiledEv', '__ZNK9IOSurface25getCompressionTypeOfPlaneEj',
+          '__ZNK9IOSurface12getAllocSizeEv')
 SURFACE_ID = '__ZNK9IOSurface12getSurfaceIDEv'
 CACHE_MODE = '__ZNK9IOSurface12getCacheModeEv'
 BASE_VA = 0xffffffe001004000

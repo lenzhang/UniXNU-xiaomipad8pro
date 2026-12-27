@@ -15,6 +15,7 @@
 
 #include "GopFrameTrace.h"
 #include "NativeGOPPresenter.h"
+#include "GopDesktopTiles.h"
 #include "../include/PianoTemporary.h"
 
 SYSCTL_DECL(_machdep);
@@ -656,6 +657,15 @@ native_gop_handoff_call(uint32_t op, task_t task, const void *in, size_t inSize,
     }
     case NGP_METHOD_HOLD:
         return gophold::call(task, in, inSize, out, outSize);
+    case NGP_METHOD_DESKTOP_TILES: {
+        NGPDesktopTiles asked;
+        if (!in || inSize != sizeof(asked) || !out || outSize != sizeof(asked))
+            return kIOReturnBadArgument;
+        memcpy(&asked, in, sizeof(asked));
+        asked.tiles = goptiles::desktop.connected(asked.window_server);
+        memcpy(out, &asked, sizeof(asked));
+        return kIOReturnSuccess;
+    }
     default:
         return kIOReturnUnsupported;
     }

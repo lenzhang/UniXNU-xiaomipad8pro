@@ -106,7 +106,7 @@ struct NativeGopDisplay {
         goptrace::Shown shown;
         struct { bool enabled = false; uint64_t coveredUs = 0; } bootCover;
         uint64_t acquiredFence = 0, needFence = 0;
-        bool needFenceExact = false, needStrictFence = false, conversionStale = false;
+        bool needFenceExact = false, needStrictFence = false, frameHeld = false;
         gopvideo::Image videoPixels;
         const uint8_t *videoBytes = nullptr;
         gopcompose::Plan plan;

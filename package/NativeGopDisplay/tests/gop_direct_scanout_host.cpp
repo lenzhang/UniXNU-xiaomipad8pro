@@ -480,6 +480,19 @@ static void allocationLayout()
   assert(compositorHandoff(true, 1, 1, desktop) == Reason::bounds);
 }
 
+// What a WindowServer draws was settled when it opened the GPU; the switch is for the next one.
+static void desktopTilesSwitch()
+{
+  goptiles::Desktop d;
+  assert(!d.active() && !d.connected(0) && !d.connected(88));
+  d.want(true);
+  assert(d.wants() && !d.active() && !d.connected(0) && !d.connected(88));   // the same one opens again: still rows
+  assert(d.connected(412) && d.active() && d.connected(0));                  // the next one, and every process after it
+  d.want(false);
+  assert(d.active() && d.connected(412) && d.connected(0));
+  assert(!d.connected(413) && !d.active());
+}
+
 static void windowServerLosslessLayout()
 {
   Layer desktop = fullscreen();
@@ -490,10 +503,16 @@ static void windowServerLosslessLayout()
   const Surface plain = s;
   const auto describe = [](Surface s, bool tiled, uint32_t compression) {
     s.layout = storageLayout(tiled, compression);
-    placeLossless(s, compression, s.allocation);
+    placeLossless(s, compression, s.allocation, goptiles::desktop.active());
     s.layout = packedRgbLayout(s.layout, s);
     return s;
   };
+  // The switch off: the desktop is Direct's rows, whatever its surface advertises.
+  s = describe(plain, false, 2);
+  assert(s.layout == Layout::linear && !s.ubwc.compressed() && s.offset == plain.offset && s.rowBytes == plain.rowBytes);
+  assert(bgraFetchFormat(s) == gopcompose::kFormatBGRA && bgraReadFormat(s) && !compressedPlane(s, 7).modifier);
+  goptiles::desktop.want(true);
+  assert(goptiles::desktop.connected(1));
   // Without compression '&BGA' holds rows.
   s = describe(plain, false, 0);
   assert(s.layout == Layout::linear && !s.ubwc.compressed() && bgraFetchFormat(s) == gopcompose::kFormatBGRA);
@@ -775,6 +794,7 @@ int main()
   shadowWorkerCompletion();
   resetDuringShadowCopy();
   allocationLayout();
+  desktopTilesSwitch();
   windowServerLosslessLayout();
   scaledSwapSnapshots();
   scaledCopyKeepsSourceEdges();

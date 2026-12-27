@@ -68,6 +68,7 @@ struct IOSurfaceOriginAndExtents { uint32_t words[6]; };
 static uint32_t ioSurfacePlaneCount(const IOSurface *) { return 0; }
 static uint32_t ioSurfacePixelFormat(const IOSurface *s) { return s->format; }
 static IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *s) { return &s->memory; }
+static uint64_t ioSurfaceAllocSize(const IOSurface *s) { return s->memory.getLength(); }
 static uint32_t ioSurfaceUnlockSeed(const IOSurface *s) { return s->seed; }
 static uint64_t ioSurfacePlaneOffset(const IOSurface *, unsigned) { return 0; }
 static uint64_t ioSurfaceBaseOffset(const IOSurface *) { return 0; }

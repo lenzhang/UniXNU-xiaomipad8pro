@@ -23,7 +23,7 @@ struct DirectHostStats {
     unsigned inlineBlits = 0, dispatchesAtLastInlineBlit = 0;
     uint64_t waitTimeoutNs = 0;
     unsigned swaps = 0, scanoutSuccess = 0;
-    bool scanoutFlagsClearAtImport = false;
+    unsigned surfacesCreated = 0; // IOSurfaces made in this process, the test's own among them.
     uint32_t pixel = 0;
     uint64_t order = 0; // Four-bit operation IDs, appended at fence retirement.
     unsigned peakInFlight = 0;

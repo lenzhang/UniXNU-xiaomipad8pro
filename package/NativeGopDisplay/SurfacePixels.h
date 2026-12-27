@@ -30,16 +30,17 @@ struct SurfacePixels {
 };
 
 static constexpr uint64_t surfaceAlign(uint64_t value, uint64_t alignment) { return (value + alignment - 1) / alignment * alignment; }
-static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane)
+/* tiles: whether this WindowServer's desktop is compressed at all, one value for both ends (GopDesktopTiles.h). */
+static constexpr SurfacePixels surfacePixels(const SurfacePlane &plane, bool tiles)
 {
     /* Offset zero: the shader binding of an optimally laid out texture starts at its allocation. */
-    if (plane.pixelFormat != SurfaceLosslessBgra || plane.planes != 1 || !plane.compressionType || plane.bytesPerElement != 4 ||
+    if (!tiles || plane.pixelFormat != SurfaceLosslessBgra || plane.planes != 1 || !plane.compressionType || plane.bytesPerElement != 4 ||
         plane.width != SurfacePanelWidth || plane.height != SurfacePanelHeight || plane.offset)
         return {};
     const uint64_t flagsRow = surfaceAlign(surfaceAlign(plane.width, 16) / 16, 64);
     const uint64_t flags = surfaceAlign(flagsRow * surfaceAlign(surfaceAlign(plane.height, 4) / 4, 16), 4096);
-    const uint64_t row = surfaceAlign(plane.width * 4, 256), tiles = surfaceAlign(row * surfaceAlign(plane.height, 16), 4096);
-    if (flags + tiles > plane.surfaceBytes)
+    const uint64_t row = surfaceAlign(plane.width * 4, 256), data = surfaceAlign(row * surfaceAlign(plane.height, 16), 4096);
+    if (flags + data > plane.surfaceBytes)
         return {};
-    return {0, flagsRow, flags, flags, row, tiles};
+    return {0, flagsRow, flags, flags, row, data};
 }
