@@ -114,6 +114,11 @@ def pack_collection(site, src, kernel, record, bundle, out, logs):
             'gpu-abi': ['tooling/k27/check-gpu-abi-match.py', '--kc', kc, '--nam', next((bundle / 'pure-direct').glob('*.bundle'))],
             'kc-output': ['tooling/kc/check-kc-output.py', kc, *sorted((src / 'out/k27/kext').glob('*.json'))]}.items():
         run_logged(['python3', '-B', *command], logs / f'check-{name}.log', src, env, f'collection {name}')
+    # Every feature set of the tree but the one of the abandoned native clock (k0161) must be in the collection.
+    for pins in sorted((src / 'tooling/kc').glob('*-fileset-features.json')):
+        if not pins.name.startswith('k0161'):
+            run_logged(['python3', '-B', 'tooling/kc/check-fileset-features.py', kc, pins, '--natives', kc.with_suffix('.natives.json'), '--out',
+                        src / f'out/{pins.stem}.evidence.json'], logs / f'check-{pins.stem}.log', src, env, f'collection {pins.stem}')
     data = kc.read_bytes()
     parsed = Kernelcache(data)
 
