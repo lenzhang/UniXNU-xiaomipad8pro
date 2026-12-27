@@ -4,8 +4,8 @@
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos tests/image/test_project_links.py (DisabledJobs and its stand-ins) at
 # 8ba1bacd308cd8c9f370867ffa0f331450a854c4, adapted for Piano (../NOTICE.md).
-"""piano-account-agents.sh on a model of launchd and of two accounts, with macOS's own PlistBuddy and
-lockf on synthetic files. Everything the script names by an absolute path is replaced; nothing outside a temporary folder is used."""
+"""piano-account-agents.sh and piano-computer-name.sh on a model of launchd and of two accounts, with macOS's own PlistBuddy and
+lockf on synthetic files. Everything the scripts name by an absolute path is replaced; nothing outside a temporary folder is used."""
 from concurrent.futures import ThreadPoolExecutor
 import plistlib
 import subprocess
@@ -16,7 +16,7 @@ from pathlib import Path
 import unittest
 
 HERE = Path(__file__).resolve().parents[1]
-AGENTS = HERE / 'piano-account-agents.sh'
+AGENTS, NAME = HERE / 'piano-account-agents.sh', HERE / 'piano-computer-name.sh'
 SEED = ['com.apple.bird', 'com.apple.mediastream.mstreamd', 'com.apple.findmy.findmylocateagent',
         'com.apple.findmymacmessenger', 'com.apple.icloud.findmydeviced.findmydevice-user-agent']
 PHOTOS = ['com.apple.photolibraryd', 'com.apple.cloudphotod']
@@ -262,6 +262,59 @@ class Dash(Checks, unittest.TestCase):
     shell = '/bin/dash'
 
 
+IOREG = '''+-o chosen  <class IOService, id 0x100000115, registered, matched, active, busy 0 (0 ms), retain 9>
+    {
+      "piano-hw-serial" = <"%s">
+      "mac-address-wifi0" = <%s>
+      "name" = <"chosen">
+    }
+'''
+
+
+class ComputerName(unittest.TestCase):
+    def run_name(self, mac, serial, computer=None, boots=1, refuse=False):
+        with tempfile.TemporaryDirectory() as folder:
+            t = Tablet(folder)
+            (t.root / 'ioreg.txt').write_text(IOREG % (serial, mac))
+            if computer:
+                (t.root / 'ComputerName').write_text(computer)
+            t.tool('ioreg', '#!/bin/sh\ncat "$W/ioreg.txt"\n')
+            t.tool('scutil', '#!/bin/sh\ncase $1 in --get) cat "$W/$2" 2> /dev/null ;; --set) %s printf %%s "$3" > "$W/$2" ;; esac\n' %
+                   ('exit 1;' if refuse else ''))
+            text = NAME.read_text()
+            for old, new in (('/private/var/db/piano-userland', t.root / 'state'), ('/usr/sbin/scutil', t.root / 'bin/scutil'),
+                             ('/usr/sbin/ioreg', t.root / 'bin/ioreg'), ('/usr/bin/logger', t.root / 'bin/logger')):
+                self.assertIn(old, text)
+                text = text.replace(old, str(new))
+            for _ in range(boots):
+                run = subprocess.run(['/bin/sh', '-c', text], env={'PATH': '/usr/bin:/bin', 'W': folder}, capture_output=True, text=True)
+            names = [(t.root / key).read_text() if (t.root / key).exists() else None for key in ('ComputerName', 'LocalHostName')]
+            return run.returncode, *names, (t.root / 'state/computer-name').exists()
+
+    def test_two_tablets_have_two_names(self):
+        # The product name is what macOS gives both; the address is a unit's.
+        self.assertEqual(self.run_name('0c0d0e0fab12', '00112233', 'Xiaomi Pad 8 Pro'),
+                         (0, 'Xiaomi Pad 8 Pro (AB12)', 'Xiaomi-Pad-8-Pro-AB12', True))
+        self.assertEqual(self.run_name('0c0d0e0fab13', '00112233')[1], 'Xiaomi Pad 8 Pro (AB13)')
+
+    def test_the_shared_placeholder_is_no_address(self):
+        names = {self.run_name('025049414e01', serial)[1] for serial in ('00112233', '00112234')}
+        self.assertEqual(len(names), 2)
+        for name in names:
+            self.assertRegex(name, r'\AXiaomi Pad 8 Pro \([0-9A-F]{4}\)\Z')
+            self.assertNotRegex(name, '4E01|2233|2234')
+        self.assertEqual(self.run_name('025049414e01', 'a1b2c3d4'), self.run_name('025049414e01', 'A1B2C3D4'))
+
+    def test_a_name_somebody_gave_stays(self):
+        self.assertEqual(self.run_name('0c0d0e0fab12', '00112233', 'Kitchen'), (0, 'Kitchen', None, True))
+        with_time = self.run_name('0c0d0e0fab12', '00112233', 'Kitchen', boots=2)
+        self.assertEqual(with_time[1:3], ('Kitchen', None))
+
+    def test_no_identity_or_a_refused_change_is_tried_at_the_next_boot(self):
+        self.assertEqual(self.run_name('025049414e01', '', 'Xiaomi Pad 8 Pro'), (0, 'Xiaomi Pad 8 Pro', None, False))
+        self.assertEqual(self.run_name('0c0d0e0fab12', '00112233', refuse=True), (1, None, None, False))
+
+
 def run_one(test):
     result = unittest.TestResult()
     test.run(result)
@@ -269,7 +322,7 @@ def run_one(test):
 
 
 if __name__ == '__main__':
-    cases = [test for kind in (Sh, Dash) for test in unittest.defaultTestLoader.loadTestsFromTestCase(kind)]
+    cases = [test for kind in (Sh, Dash, ComputerName) for test in unittest.defaultTestLoader.loadTestsFromTestCase(kind)]
     with ThreadPoolExecutor(6) as pool:
         results = list(pool.map(run_one, cases))
     for name, faults in results:

@@ -3,6 +3,7 @@
 | File | On the tablet | What it does |
 | --- | --- | --- |
 | `piano-account-agents.sh` | `/usr/local/libexec/piano-account-agents`, a boot task, as root | gives back the iCloud and Find My jobs an old Data seed had off, before anybody logs in |
+| `piano-computer-name.sh` | `/usr/local/libexec/piano-computer-name`, a boot task, as root | gives each tablet its own name once, for the network and the account's device list |
 | `piano-icloud.sh` | `/usr/local/libexec/piano-icloud`, a task of each desktop login, as the user | records whether the local parts are ready |
 | `round_trip.py` | never; runs on the Mac beside the tablet | keeps the result of the attended trial |
 
@@ -33,6 +34,13 @@ twice and its `--rollback` stands.) With a session already up, launchd is told a
 - What is due is recorded in `/private/var/db/piano-userland/account-agents/<uid>` before the first change. A run that was cut is
   finished at the next boot. A job switched off after that stays off.
 - `sudo /usr/local/libexec/piano-account-agents --rollback` switches the restored jobs off again, and later boots leave them so.
+
+## The name
+
+macOS names every tablet after the product, so two of them looked the same in Finder and in the account's device list.
+`piano-computer-name` replaces only that name, once for each Data volume, with "Xiaomi Pad 8 Pro (XXXX)". XXXX comes from the Wi-Fi
+address in the device tree or, where the tree has the shared placeholder, from a hash of the hardware serial. A name somebody gave
+in System Settings stays.
 
 ## The readiness line
 
