@@ -21,6 +21,8 @@
 
 API_AVAILABLE_BEGIN(macos(26.0))
 
+#include "DirectMetal4Tensor.inc"
+
 namespace {
 
 struct Direct4Replay;
