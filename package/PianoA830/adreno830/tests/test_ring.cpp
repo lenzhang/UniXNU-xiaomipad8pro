@@ -431,6 +431,7 @@ int main()
         CHECK(r.recover()==kIOReturnIOError && r.poisoned() && memptrs[1]==1);
         CHECK(r.submit(one,1,&fence)==kIOReturnNotReady);
         CHECK(r.recover()==kIOReturnSuccess && r.lastSubmitted()==3 && !r.poisoned() && r.writeIndex()==0);
+        const uint32_t last=r.lastSubmitted();
         CHECK(memptrs[0]==0 && memptrs[2]==0 && memptrs[1]==3 && memptrs[3]==3 && r.completedFence()==3 && r.outstanding()==0);
         for(uint32_t v:ring)CHECK(v==0);
         uint32_t observed=0;
@@ -438,11 +439,11 @@ int main()
         CHECK(r.submitFramed(one,1,&fence)==kIOReturnSuccess && fence==4 && op(ring[2])==0x14 && ring[6]==3);
         // The ring's fabricated completion of fence 3 cannot certify the
         // failed render or a swap first observed after recovery.
-        epoch.endReset(r.lastSubmitted());
+        epoch.endReset(last);
         const auto newRender=sample();
         CHECK(newRender.fresh() && !newRender.covers(failed) && !newRender.covers(newRender));
         auto fabricated=newRender;
-        fabricated.issued=fabricated.completed=r.lastSubmitted();
+        fabricated.issued=fabricated.completed=last;
         CHECK(!fabricated.fresh() && !newRender.covers(fabricated));
         memptrs[1]=fence;
         CHECK(sample().covers(newRender));

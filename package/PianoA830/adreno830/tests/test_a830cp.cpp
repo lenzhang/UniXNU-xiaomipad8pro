@@ -221,6 +221,7 @@ std::vector<Expect> annibaleSequence(uint32_t scid)
     add(0x84e,0xffff000b,1);add(0x84e,0xffff000b,2);                               /* row 24 */
     for(uint32_t i=0;i<A830_HWINIT_PROTECT_COUNT;++i)add(0x850+A830HwInitProtectRegs[i].index,A830HwInitProtectRegs[i].value);
     add(0x8af,0x80027c02,1);add(0x8af,0x80027c02,2);                               /* rows 25-26 */
+    add(0x8e50,1,1);                                                               /* the switch between rings saves GMEM */
     for(uint32_t pipe:{1u,2u,4u,5u,6u,7u}) {add(0x84d,pipe==1?0x6f:0x0f,pipe);add(0x8b8,0x07e83f7f,pipe);add(0x8b4,0x77f,pipe);}   /* 27 */
     add(0x8b6,0x007f007f);                                                         /* row 28 */
     add(0xf803,0);add(0xf800,0);add(0xf801,0);add(0xf802,0);                       /* rows 29-31: SECVID last */
@@ -581,7 +582,7 @@ int main()
     /* ---- annibale profile (the default): kernel-sequences 9.2, 9.4, 9.7; section 14 rows 29, 32, 33, 35 ------------- */
     CHECK(A830ProfileAnnibale==1 && A830ProfileDesign==0);
     /* hw_init: exactly annibale's list in annibale's order (RBBM_INT_0_MASK = 0 right after the halts, SECVID last), none of
-     * the design's eight extra writes, every aperture write and both halt releases read back after a barrier, the status
+     * the design's seven extra writes, every aperture write and both halt releases read back after a barrier, the status
      * check (RBBM_INT_0_STATUS, CP_INTERRUPT_STATUS_GLOBAL) after the final barrier and outside the lock. */
     for(uint32_t scid:{0u,9u}) {
         reset(A830ProfileAnnibale);NativeAdrenoRing r;A830Cp cp;
@@ -591,7 +592,7 @@ int main()
         A830HwInitConfig config=A830HwInitDefaults();config.llcc_scid=scid;
         CHECK(cp.hwInit(config)==kIOReturnSuccess);
         CHECK(sameSequence(withoutAperture(),annibaleSequence(scid)));
-        for(uint32_t reg:{0x460u,0x500u,0x8d0u,0xf04u,0xf05u,0xf06u,0xf07u,0xb606u,0x8e50u,0x61u})CHECK(!writesTo(reg));
+        for(uint32_t reg:{0x460u,0x500u,0x8d0u,0xf04u,0xf05u,0xf06u,0xf07u,0xb606u,0x61u})CHECK(!writesTo(reg));
         CHECK(writesTo(0x62)==1 && m.regs[0x62]==0);                    /* the interrupt mask stays 0 */
         for(auto &w:m.writes)if(w.reg==0xb600)CHECK(w.value==0x10100000u);   /* row 30: the 13T TPL1_DBG_ECO_CNTL */
         CHECK(checkedWrites(A8XX_CP_APERTURE_CNTL_HOST) && checkedWrites(0x3c45) && checkedWrites(0x0a));
