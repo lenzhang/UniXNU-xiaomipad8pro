@@ -1,0 +1,273 @@
+diff --git a/package/PianoPower/PianoPower.cpp b/package/PianoPower/PianoPower.cpp
+index 7643ca9cc..d8f9984ec 100644
+--- a/package/PianoPower/PianoPower.cpp
++++ b/package/PianoPower/PianoPower.cpp
+@@ -103,6 +103,7 @@ extern "C" {
+ #include "UsbcRelay.h"   // the USB-C owners for one client kext (package/include/PianoUsbcContract.h, PianoUsbcRelay.cpp)
+ #include <PianoUsbcArbiter.h>   // the connector plan (the wake-on-plug edge; PianoUsbcRelay.cpp is the same kext's side)
+ #include "ChargeLink.h"
++#include "ChargeHistory.h"
+ #include "ChargeLog.h"
+ #include "ChargeState.h"  // the effective charge state text (machdep.piano_power_charge; c17.3 governance)
+ #include "WakeOnPlug.h"   // wake-on-plug (piano-power-wake-on-plug, machdep.piano_power_wake_on_plug; owner UX 2026-12-01)
+@@ -351,75 +352,6 @@ uint64_t sessionTimeMs()
+   return ns / 1000000;
+ }
+
+-// Owned by the policy worker. Protocol names are static ChargePathName strings.
+-// One session per physical source, independent of pump handback and codec generations.
+-struct ChargeHistory {
+-  struct Summary {
+-    const char *protocol = "unknown";
+-    uint64_t durationMs = 0, samples = 0;
+-    uint32_t peakMW = 0;   // charging only, net into both packs, after conversion
+-  } live, last;
+-  uint64_t count = 0, published = 0, started = 0, after = 0;
+-  bool active = false, committed = false, disconnected = false, replug = false;
+-  unsigned orientation = 0;
+-
+-  // A disconnect or a connect change the port controller latched while the system slept ended the session, however short it was:
+-  // the sample after the wake, which may show the same source on the same pin, closes it.
+-  void resume(uint64_t now)
+-  {
+-    after = now;
+-    replug |= active && committed && disconnected;
+-    committed = disconnected = false;
+-  }
+-
+-  // An initial UCSI confirmation can lag the PMIC. It must not close the
+-  // session just opened from CC. A later connect change can span both edges.
+-  void connector(bool sink, bool change)
+-  {
+-    if (active && committed && sink && (change || disconnected)) replug = true;
+-    disconnected = !sink;
+-    if (sink) committed = true;
+-  }
+-
+-  void observe(uint64_t now, bool sink, bool gone, unsigned cc)
+-  {
+-    edge(now, sink, gone, replug || (sink && orientation && cc && cc != orientation));
+-    if (gone) {
+-      orientation = 0;
+-      committed = false;
+-    } else if (sink && cc) orientation = cc;
+-    replug = false;
+-  }
+-
+-  void edge(uint64_t now, bool supply, bool gone, bool replaced)
+-  {
+-    if (active && (gone || replaced)) {
+-      last = live;
+-      last.durationMs = now >= started ? now - started : 0;
+-      ++count;
+-      active = false;
+-    }
+-    if (!active && supply && !gone) {
+-      live = {};
+-      started = after = now;
+-      active = true;
+-    }
+-  }
+-
+-  void measure(uint64_t now, uint64_t sampled, int32_t netMW, const char *protocol)
+-  {
+-    // Same maximum age as LinkView. Do not relabel cached gauge data after a path change.
+-    if (!active || sampled <= after || sampled > now || now - sampled > 45000) return;
+-    after = sampled;
+-    const uint32_t charge = netMW > 0 ? uint32_t(netMW) : 0;
+-    if (!live.samples || charge > live.peakMW) {
+-      live.peakMW = charge;
+-      live.protocol = protocol;
+-    }
+-    ++live.samples;
+-  }
+-};
+-
+ // Explicit ldr/str, as PianoDwc3 does: every store from a general register.
+ inline uint32_t rd32(uintptr_t a)
+ {
+@@ -920,6 +852,7 @@ class PianoPower : public IOService {
+   void sampleSafety(uint64_t now, I2cBus *cpBus = nullptr);
+   ChargeHistory fHistory{};
+   uint64_t fPackContinuousMs = 0;
++  void recordCharge(const LinkView &v, const LinkOutcome &o);
+   void publishLastCharge();
+   void publishCharge(uint64_t now, const piano_board_temps *board);
+   void publishVotes(OSDictionary *d);
+@@ -1372,10 +1305,33 @@ void PianoPower::sampleSafety(uint64_t now, I2cBus *cpBus)
+
+ // A single property replacement on completion. A failed allocation leaves the
+ // previous dictionary intact and the worker retries on the next decision.
++void PianoPower::recordCharge(const LinkView &v, const LinkOutcome &o)
++{
++  // Prefer the fresh CC observation. A voltage dip, policy generation reset or
++  // wake resync alone is not a disconnect. Keep a committed
++  // replug that completed between two samples, even on the same CC pin.
++  if (!fHandover.active() && !fShutdownSeen && (v.port || o.decided || fHistory.replug)) {
++    const bool known = v.port && v.port->ok;
++    const bool gone = known ? !v.port->attached || v.port->sinkSeen :
++                      o.decided && (fLink.in.physical_detach || fLink.plan.own_bus);
++    const bool sink = known ? v.port->sourceSeen :
++                      o.decided && (fLink.in.valid & PIANO_CHG_IN_TYPEC) && fLink.in.typec_source;
++    fHistory.observe(sessionTimeMs(), sink && !fLink.plan.own_bus, gone, known ? v.port->cc : 0);
++    if (o.decided) {
++      if (piano_contract_status_held(&fContract, v.nowMs)) fHistory.source(fContract);
++      fHistory.decision(fLink.st, fLink.plan, fLink.in, fContract, gCpSess && piano_charge_pump(&fLink.cfg));
++    }
++    publishLastCharge();
++  }
++}
++
++// Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
++// Origin: yzddmr6/onepluspad-2pro-macos@8ba1bacd308cd8c9f370867ffa0f331450a854c4
++// drivers/soc/power/ErhaiPower.cpp, publishLastCharge (BSD-2-Clause-Patent).
+ void PianoPower::publishLastCharge()
+ {
+   if (fHistory.published == fHistory.count) return;
+-  OSDictionary *record = OSDictionary::withCapacity(5);
++  OSDictionary *record = OSDictionary::withCapacity(14);
+   if (!record) return;
+   auto add = [&](const char *key, uint64_t value) {
+     OSNumber *number = OSNumber::withNumber(value, 64);
+@@ -1386,10 +1342,24 @@ void PianoPower::publishLastCharge()
+   };
+   const auto &last = fHistory.last;
+   OSString *protocol = OSString::withCString(last.protocol);
+-  if (protocol && record->setObject("Protocol", protocol) && add("Completion", fHistory.count) &&
+-      add("DurationMS", last.durationMs) && add("Samples", last.samples) &&
+-      (!last.samples || add("PeakNetBatteryMW", last.peakMW)) && setProperty("PianoLastCharge", record))
++  OSData *data = OSData::withBytes(last.pdo, last.pdos * sizeof(last.pdo[0]));
++  if (protocol && data && record->setObject("Protocol", protocol) && record->setObject("SourcePDOs", data) &&
++      add("Completion", fHistory.count) && add("DurationMS", last.durationMs) && add("Samples", last.samples) &&
++      (!last.samples || add("PeakNetBatteryMW", last.peakMW)) && add("PeakMW", last.peakInputMW) &&
++      add("Path", last.path) && add("PathReason", last.reason) && add("PPSMinMV", last.ppsMinMv) &&
++      add("PPSMaxMV", last.ppsMaxMv) && add("PPSLimitMA", last.ppsLimitMa) &&
++      add("PPSMV", last.ppsMv) && add("PPSMA", last.ppsMa) && setProperty("PianoLastCharge", record)) {
+     fHistory.published = fHistory.count;
++    constexpr unsigned width = sizeof("00000000,") - 1;
++    char pdos[sizeof(last.pdo) / sizeof(last.pdo[0]) * width + 1] = {};
++    for (unsigned i = 0; i < last.pdos; ++i)
++      snprintf(pdos + i * width, width + 1, "%08x%s", last.pdo[i], i + 1 < last.pdos ? "," : "");
++    note("LastCharge Path=%u PathReason=%u PeakMW=%llu DurationMS=%llu "
++         "PPSMinMV=%u PPSMaxMV=%u PPSLimitMA=%u PPSMV=%u PPSMA=%u SourcePDOs=[%s]",
++         unsigned(last.path), unsigned(last.reason), (unsigned long long)last.peakInputMW,
++         (unsigned long long)last.durationMs, last.ppsMinMv, last.ppsMaxMv, last.ppsLimitMa, last.ppsMv, last.ppsMa, pdos);
++  }
++  if (data) data->release();
+   if (protocol) protocol->release();
+   record->release();
+ }
+@@ -2654,7 +2624,9 @@ void PianoPower::runCpSession(uint64_t now, I2cBus &bus)
+   IOLockLock(gOfferLock);
+   if (gOffer.folded) y.mca_ready = 0;  // normal contract exit, including off proof
+   IOLockUnlock(gOfferLock);
++  fHistory.pumpInput(y, S.st, S.drv);
+   piano_cp_decide(&y, &S.drv, &S.st, &S.plan);
++  fHistory.pumpReason(y, S.st);
+   if (!S.plan.owns_volt || S.st.active_service != fMca.links || !fWasUp || y.source_loan)
+     watchOffer(nullptr, 0);
+   else if (gArgs.write && fMca.policy && fMca.external && fMca.pump && S.st.state == PIANO_CPS_CC && S.plan.out.buck_icl_ma)
+@@ -2744,6 +2716,7 @@ bool PianoPower::cpAnswered(uint64_t now)
+     if (fMca.last_result == 0 && S.ppsAck.attach == S.attachSeq) {
+       S.ppsTaken = S.ppsWord;
+       S.ppsAck.acknowledge(fMca, now);
++      fHistory.recordPpsPair(fMca);
+       if (fCycleDue > now + 300) fCycleDue = now + 300;
+     }
+     return true;  // a pump ACK cannot advance the buck's voltage state
+@@ -3736,7 +3709,10 @@ void PianoPower::pumpCharger(uint64_t now)
+   if (gCpSess && gCpSess->ppsPending && fMca.sent_write &&
+       fMca.sent_property == PIANO_MCA_PPS && fMca.queue[0].value == gCpSess->ppsWord)
+     gCpSess->ppsAck.sequence = fMca.seq;
+-  if (fPolicyOn) fLink.sent(fMca);
++  if (fPolicyOn) {
++    fLink.sent(fMca);
++    fHistory.sent(fMca);
++  }
+   fRequestDue = now + (fMca.sent_write ? gArgs.writeMs : 1000);   // a write's answer may take the firmware longer than a read's
+ }
+
+@@ -4029,6 +4005,8 @@ void PianoPower::serviceMca(uint64_t now)
+         }
+       }
+     }
++    if (fPolicyOn && (r == McaAnswer || r == McaCycleDone))
++      fHistory.reading(fMca, fLink.st, gCpSess && gCpSess->plan.owns_volt);
+     if (gCpSess && (r == McaAnswer || r == McaCycleDone) && fMca.sent_property == PIANO_MCA_BUS_VOLTAGE) {
+       gCpSess->busReadMs = piano_mca_has(&fMca, McaBusVoltage) ? now : 0;
+     }
+@@ -4051,7 +4029,13 @@ void PianoPower::serviceMca(uint64_t now)
+            fMca.last_result == 0 ? "ok" : "refused by the firmware", fMca.last_result);
+       fMca.events &= ~uint32_t(McaEvWrite);
+       const bool cp = cpAnswered(now);
+-      if (!cp) fLink.answered(fMca, now);
++      if (!cp) {
++        const auto &s = fLink.st;
++        if (fMca.external && fMca.last_property == PIANO_MCA_PPS && s.volt_want_prop == PIANO_CHG_PPS &&
++            s.volt_want_value == fMca.last_value && (s.pending & (1u << PIANO_CHG_S_VOLT)) &&
++            !piano_charge_pps_expired(&s, now)) fHistory.recordPpsPair(fMca);
++        fLink.answered(fMca, now);
++      }
+       if (gCpSess && gCpSess->plan.owns_volt && !fMca.last_result &&
+           (fMca.last_property == PIANO_MCA_ICL || fMca.last_property == PIANO_MCA_FCC)) {
+         gCpSess->buckCycle = fMca.cycles;
+@@ -4899,18 +4883,7 @@ void PianoPower::stepPolicy(uint64_t now)
+   LinkOutcome o;
+   if (reachable) fLink.step(fMca, v, o);
+   else o.handoverReady = !fLink.st.disabled && !fLink.st.pending && !(fLink.cfg.writes && fLink.cfg.limit);
+-  // Prefer the fresh CC observation. A voltage dip, policy generation reset or
+-  // wake resync alone is not a disconnect. Keep a committed
+-  // replug that completed between two samples, even on the same CC pin.
+-  if (!fHandover.active() && !fShutdownSeen && (v.port || o.decided || fHistory.replug)) {
+-    const bool known = v.port && v.port->ok;
+-    const bool gone = known ? !v.port->attached || v.port->sinkSeen :
+-                      o.decided && (fLink.in.physical_detach || fLink.plan.own_bus);
+-    const bool sink = known ? v.port->sourceSeen :
+-                      o.decided && (fLink.in.valid & PIANO_CHG_IN_TYPEC) && fLink.in.typec_source;
+-    fHistory.observe(sessionTimeMs(), sink && !fLink.plan.own_bus, gone, known ? v.port->cc : 0);
+-    publishLastCharge();
+-  }
++  recordCharge(v, o);
+   if (fLink.in.physical_detach || (o.events & PIANO_CHG_EV_DETACH)) fWopAttachedBeforeSleep = false;
+   if (o.events & PIANO_CHG_EV_ATTACH) wakeOnPlug(pianopower::kWopEdgeSource);   // owner UX 12-01: the source attach edge (WakeOnPlug.h)
+   // chg-events (2026-12-01): the pump session evaluates on the attach/detach edge, not on its next idle tick. serviceCp's
+diff --git a/package/PianoPower/tests/portcharge_source.py b/package/PianoPower/tests/portcharge_source.py
+index 8dfc7b041..cb07e7576 100644
+--- a/package/PianoPower/tests/portcharge_source.py
++++ b/package/PianoPower/tests/portcharge_source.py
+@@ -24,7 +24,7 @@ def function(name, optional=False):
+
+
+ (out / "portcharge_types.inc").write_text(
+-    between("struct ChargeHistory {", "\n};") + between("struct SourcePower {", "SourcePower gSourcePower;") +
++    between("struct SourcePower {", "SourcePower gSourcePower;") +
+     between("struct CpSession {", "constexpr size_t kPumpText", False) +
+     between('extern "C" uint32_t piano_power_offer_poll(void)', "\n}\n"))
+ logged = re.search(r"^static bool panLogged.*$", source, re.M)
+diff --git a/package/PianoPower/tests/portcharge_host.cpp b/package/PianoPower/tests/portcharge_host.cpp
+index ea0cf6821..85743a84f 100644
+--- a/package/PianoPower/tests/portcharge_host.cpp
++++ b/package/PianoPower/tests/portcharge_host.cpp
+@@ -24,6 +24,7 @@
+ #include "ChargePumpMca.h"
+ #include "ChargeMipps.h"
+ #include "ChargeLink.h"
++#include "ChargeHistory.h"
+ #include "GaugeAlerts.h"
+ #include "UsbcObservation.h"
+ #include "UsbcRelay.h"
+diff --git a/package/PianoSleep/tests/wake_host.py b/package/PianoSleep/tests/wake_host.py
+index 22cd35adc..8ea21158c 100644
+--- a/package/PianoSleep/tests/wake_host.py
++++ b/package/PianoSleep/tests/wake_host.py
+@@ -66,8 +66,8 @@ if "supply" in sys.argv[2:]:
+ if "charge" in sys.argv[2:]:
+     power = (tree / "package/PianoPower/PianoPower.cpp").read_text()
+     assert 'setProperty("PianoLastCharge"' in power, 'no completed session survives reconnect'
+-    start = power.index("struct ChargeHistory {")
+-    code = power[start:power.index("\n};", start) + 3]
++    header = tree / "package/PianoPower/ChargeHistory.h"
++    code = f'#include "{header.resolve()}"\nusing pianopower::ChargeHistory;\n'
+     with tempfile.TemporaryDirectory() as tmp:
+         path = pathlib.Path(tmp)
+         (path / "session.inc").write_text(code)
