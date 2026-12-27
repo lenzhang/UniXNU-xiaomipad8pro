@@ -126,16 +126,16 @@ static void verifyArena(const Layout &l) {
   const uint64_t saved = pages[last];
   // The probed PA domain (IMPL-WP3): the WP3 fixture pages are arena pages wherever they lie: an adopted region0 page, a
   // region1 page below the old window base, the 24 GB top's last page.
-  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, testram::kRegion0Page + 4096, testram::kRegion1Page, testram::kTopPage, 0xdfffff000ull}) {
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, testram::kRegion0Page + 4096, testram::kRegion1Page, testram::kTopPage, uint64_t(0xdfffff000)}) {
     pages[last] = good;
     CHECK(buildArena(t, l, pages.data()));
     CHECK(vsmmu::walk(t, kArenaBase + last * 4096) == good);
   }
   // Firmware memory is refused wherever a gate looks: the video carve-out, cdsp, the splash, region1's holes, the DDR gap,
   // the top, an unaligned address.
-  for (uint64_t bad : std::initializer_list<uint64_t>{saved + 1, testram::kRegion0Page + 1, 0x9c300000ull /* the video carve-out */, 0x9d200000ull /* cdsp */,
-                       0xfc800000ull /* the splash */, 0x8af700000ull, 0x8b8000000ull /* region1 holes */, 0x100000000ull /* the DDR gap */,
-                       kXnuDramEnd, 0xa7600000ull /* an EFI runtime slab: held, not adopted */}) {
+  for (uint64_t bad : std::initializer_list<uint64_t>{saved + 1, testram::kRegion0Page + 1, uint64_t(0x9c300000) /* the video carve-out */, uint64_t(0x9d200000) /* cdsp */,
+                       uint64_t(0xfc800000) /* the splash */, uint64_t(0x8af700000), uint64_t(0x8b8000000) /* region1 holes */, uint64_t(0x100000000) /* the DDR gap */,
+                       kXnuDramEnd, uint64_t(0xa7600000) /* an EFI runtime slab: held, not adopted */}) {
     pages[last] = bad;
     CHECK(!buildArena(t, l, pages.data()));
   }
@@ -215,15 +215,15 @@ static void main10PageTableTest() {
   // One firmware page anywhere in the reservation refuses the whole build.
   const unsigned at = lowPages + 1000;
   const uint64_t saved = pages[at];
-  for (uint64_t bad : std::initializer_list<uint64_t>{0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, pages[at] + 1})
+  for (uint64_t bad : std::initializer_list<uint64_t>{uint64_t(0x9c300000), uint64_t(0x9d200000), uint64_t(0xfc800000), uint64_t(0x8b8000000), pages[at] + 1})
     { pages[at] = bad; CHECK(!buildArena(t, layout, pages.data())); }
   pages[at] = saved;
   CHECK(buildArena(t, layout, pages.data()));
   // The table storage: the adopted run's pages and the window's top both hold it; firmware memory and the top do not.
   const uint64_t tablePa = t.pa;
-  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + 0x40000000ull, 0xe00000000ull - uint64_t(tables) * 4096})
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + uint64_t(0x40000000), uint64_t(0xe00000000) - uint64_t(tables) * 4096})
     { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
-  for (uint64_t bad : std::initializer_list<uint64_t>{0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, 0xe00000000ull - 4096, tablePa + 1})
+  for (uint64_t bad : std::initializer_list<uint64_t>{uint64_t(0x9d200000), uint64_t(0xfc800000), uint64_t(0x8b8000000), uint64_t(0xe00000000) - 4096, tablePa + 1})
     { t.pa = bad; CHECK(!buildArena(t, layout, pages.data()) && !vsmmu::validTableStorage(t)); }
   t.pa = tablePa;
   CHECK(vsmmu::validTableStorage(t));
@@ -467,9 +467,9 @@ static void fourWideArenasTest() {
   // Table storage: any managed pages, whole; firmware memory, the top's last page alone or a misaligned base refuse.
   const uint64_t tablePa = t.pa;
   const uint64_t whole = uint64_t(count) * 4096;
-  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + 0x40000000ull, testram::kWindowEnd - whole})
+  for (uint64_t good : std::initializer_list<uint64_t>{testram::kRegion0Page, kWin + uint64_t(0x40000000), testram::kWindowEnd - whole})
     { t.pa = good; CHECK(vsmmu::validTableStorage(t)); }
-  for (uint64_t bad : std::initializer_list<uint64_t>{0x9c300000ull, 0x9d200000ull, 0xfc800000ull, 0x8b8000000ull, testram::kWindowEnd - 4096,
+  for (uint64_t bad : std::initializer_list<uint64_t>{uint64_t(0x9c300000), uint64_t(0x9d200000), uint64_t(0xfc800000), uint64_t(0x8b8000000), testram::kWindowEnd - 4096,
                        testram::kWindowEnd - whole + 4096, tablePa + 1})
     { t.pa = bad; CHECK(!buildArena(t, layout[2], pa[2].data()) && !vsmmu::validTableStorage(t)); }
   t.pa = tablePa;
@@ -807,6 +807,16 @@ static void av1Tests() {
       Av1Geometry::align(uint64_t(metaUv0) * metaUv1, 4096) +
       Av1Geometry::align(uint64_t(yStride) * uvScanlines, 4096);
     CHECK(g.dpb == tp10Bytes);
+    if (c.w == 3840 && c.h == 2176) {
+      // Independent AV1 Main 10 vector: P010 linear capture and QC10C/TP10
+      // reference strides, scanlines, metadata and total allocation.
+      const auto s = Av1Geometry::tp10UbwcShape(c.w, c.h);
+      Vp9Geometry vp9;
+      CHECK(g.stride == 7680 && g.raw == 25067520 && g.dpb == 16818176);
+      CHECK(s.yStride == 5120 && s.yScanlines == 2176 && s.uvStride == 5120 && s.uvScanlines == 1088);
+      CHECK(s.metaYStride == 128 && s.metaYScanlines == 544 && s.metaUvStride == 128 && s.metaUvScanlines == 272);
+      CHECK(s.bytes() == 16818176 && vp9.configure(c.w, c.h, 10) && vp9.dpb == g.dpb);
+    }
     for (unsigned i = 0; i < l.maxN(); ++i)
       CHECK(l.find(Dpb, i) && l.find(Dpb, i)->capacity == tp10Bytes);
     if (c.singleRun) {
