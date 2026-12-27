@@ -36,7 +36,7 @@
       "_piano_cpuidle_burst", "_piano_cpuidle_set_burst", "_piano_cpuidle_wake_format"
     ],
     "branches": ["_piano_cpuidle_enter", "_piano_idle_pick", "_ml_set_decrementer", "_piano_idle_do"],
-    "hex": ["0b0040b9 8a4a40b9 28008052 09c138d5 7f110071"]
+    "hex": ["0b0040b9 ??4a40b9 28008052 09c138d5 7f110071"]
   },
   "CPU idle wake guard sysctls": {
     "entry": "com.apple.kernel",
