@@ -186,8 +186,8 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   0012-frontend-drawable-completion.patch: schedule presentation only after the command buffer completes successfully.
   0013-frontend-apps-answers.patch (2026-11-30, MIT as the file): the six SPI device properties answered truthfully for
   this device, targetDeviceArchitecture for MTLAssetUpgraderD, and every nil buffer or texture on the log.
-  0014-frontend-memoryless-fallback.patch (2026-11-30, MIT as the file): every Memoryless texture request succeeds,
-  backed as private, reported Memoryless (SkyLight's AddMemorylessTarget assert on the refused backing).
+  0014-frontend-memoryless-fallback.patch (2026-11-30, MIT as the file): historical private backing for the
+  composite target, superseded by the transient attachment patch below.
   0015-frontend-gld-apple7.patch (2026-11-30, MIT as the file): supportsFamily MTLGPUFamilyApple7 for the
   AppleMetalOpenGLRenderer caller alone; sampler maxAnisotropy clamped to 16.
   0016-frontend-app-mac2-barycentrics.patch (2026-11-30, MIT as the file): MTLGPUFamilyMac2 for an app's own image;
@@ -234,7 +234,10 @@ Frontend (MIT): UniXNU-turnip drivers/AdrenoMetal (NativeMetal fb063de per the V
   frontend series continues with the family answers below.
   0028-frontend-device-families.patch (MIT as the file, installed counterpart 0165) replaces the caller-specific
   overrides with the same Apple1–7, Common1–3, Mac1–2 and Metal3 answers for all clients. Runtime flags still
-  control individual operations. WindowServer retains the eight-bit scanout constraint.
+  control individual operations. The attached presenter needs compatible XR packing. Unbound clients
+  retain the runtime answer and NMB_CLIENT_XR10 choice. XR imports check the current plane pitch and allocation.
+  0029-frontend-transient-attachments.patch (MIT as the file, installed counterpart 0166) uses the bridge's
+  memoryless mode and per-queue backing. Only persistent textures take a texture allocation charge.
   frontend/runtime/0001-piano-native-bo-purgeability.patch (GPL-2.0-or-later OR LGPL-3.0-or-later): applies to the c179
   metal2vulkan runtime at 624bab3918de plus the recorded c179 patches. Existing Metal resource eligibility precedes an
   optional Turnip callback for exclusive private storage; the normal upstream state path serves shared and imported storage.

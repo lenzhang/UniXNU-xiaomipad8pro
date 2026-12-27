@@ -1,14 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Host check of frontend 0028 (extended-range 10-bit formats withheld from the render server only), on the build Mac over the hostsim:
-#   tooling/metal/turnip-a830/test-xr10-host.sh BUNDLE SHIM
-# BUNDLE: a NativeAdrenoMetal.bundle; SHIM: the hostsim's IOKit shim, the macOS kernel build (check-turnip-a830-host.py's
-# hostsim/macos/libhostiokit.dylib). Exercise the scanout process and several clients:
-#   WeatherLike   a client: supportsExtendedXR10Formats = 1 and CAMetalLayer accepts the four formats (Weather's astronomy view);
-#   WindowServer  the render server: 0, and the layer raises "unsupported extended range format" for each (the known-positive of
-#                 CAMetalLayer's gate, and what every client got before 0017);
-#   PosterBoard, backboardd and AstroPoster are ordinary clients on macOS.
-#   NMB_CLIENT_XR10=0 disables the formats for all clients, including posters.
+# Run renamed client devices over hostsim. Opening the bridge without
+# the scanout presenter gives identical answers under every name.
+# Usage: test-xr10-host.sh BUNDLE SHIM
 # The runtime makes the textures (own and over a 'w30r' / 'w40a' surface) for every process. Exit 0 when all hold.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -39,7 +33,7 @@ expect() {   # expect LABEL 0|1: the answer, the four layers and the textures of
   want "$label" "DONE"
 }
 run client WeatherLike;          expect client 1
-run server WindowServer;         expect server 0
+run server WindowServer;         expect server 1
 run board PosterBoard;           expect board 1
 run back backboardd;             expect back 1
 run poster AstroPoster;          expect poster 1
