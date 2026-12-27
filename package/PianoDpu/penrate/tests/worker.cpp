@@ -106,6 +106,10 @@ extern "C" unsigned scan()
   }
   return gHz;
 }
+extern "C" void lastPorch()
+{
+  gIo.advanceTo(gIo.intf[1].start + gIo.frameNs(1) - 1);
+}
 extern "C" void *connectPen(unsigned type)
 {
   IOUserClient *c = nullptr;
@@ -153,11 +157,12 @@ bool extra(const char *name)
   assert(!strcmp(name, "boundary"));
   // Enter during the extended front porch. The first timing store must
   // follow the old frame's end. No shortened frame, even on bonded DSI.
-  gIo.advanceTo(gIo.intf[1].start + gIo.frameNs(1) - 1);
   const auto end = gIo.ns + 1;
   const auto first = gIo.stores.size();
   if (!gS.wake || scan() != 120 || first == gIo.stores.size()) return false;
   const auto last = gIo.stores.size();
+  std::printf("model: first store after %llu ns, transaction %u us, %zu stores, client callbacks 0 stores\n",
+              (unsigned long long)(gIo.stores[first].ns - end + 1), gS.idleStats.lastUs, last - first);
   quiet();
   return gIo.stores[first].ns >= end && scan() == 120 && last == gIo.stores.size();
 }

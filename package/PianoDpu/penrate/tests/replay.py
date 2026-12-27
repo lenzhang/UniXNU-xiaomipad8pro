@@ -57,6 +57,9 @@ with tempfile.TemporaryDirectory(dir=args.build) as path:
         test = args.desktop / 'tooling/native/piano-pen/tests/replay.c'
         agent = work / 'agent.o'
         subprocess.run(['clang', '-std=c11', *flags, '-c', test, '-o', agent], check=True)
-        subprocess.run(['clang++', *flags, obj, agent, '-framework', 'CoreFoundation', '-o', exe], check=True)
+        touch = work / 'touch.o'
+        subprocess.run(['clang++', '-std=c++20', *flags, '-I', args.dpu.parent / 'PianoTouch',
+                        '-c', tests / 'proximity.cpp', '-o', touch], check=True)
+        subprocess.run(['clang++', *flags, obj, agent, touch, '-framework', 'CoreFoundation', '-o', exe], check=True)
         failures += subprocess.run([exe]).returncode != 0
     raise SystemExit(failures)

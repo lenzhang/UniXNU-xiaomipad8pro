@@ -7,7 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 extern "C" {
-void boot(), quiet(), choose(unsigned), closePen(void *), power(bool);
+void boot(), lastPorch(), quiet(), choose(unsigned), closePen(void *), power(bool);
 void *connectPen(unsigned);
 unsigned scan();
 }
@@ -16,6 +16,7 @@ int main(int, char **argv)
 {
   const char *name = argv[1];
   boot();
+  if (!strcmp(name, "boundary")) lastPorch();
   void *pen = connectPen(0x70656e72);
   bool ok = true;
   if (!strcmp(name, "selected")) {
@@ -30,6 +31,13 @@ int main(int, char **argv)
     power(true);
     quiet();
     ok &= scan() == 120;
+    power(false);
+    closePen(pen);
+    pen = nullptr;
+    ok &= scan() == 30;
+    power(true);
+    quiet();
+    ok &= scan() == 60;
   } else if (!strcmp(name, "sessions")) {
     void *next = connectPen(0x70656e72);
     closePen(pen);
