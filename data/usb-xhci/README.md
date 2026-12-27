@@ -3,7 +3,7 @@
 `abi-26C5035r-mac17j.json` is what `PianoXhciHost` (`package/PianoXhciHost`, path **A2** of `docs/drivers/usb-host.md` §5) needs in
 order to be a direct subclass of the generic Apple xHCI driver of **one** kernel collection: the class's 427 virtual slots with the
 PAC diversity and the symbol each slot must reach, the instance size `0xf88`, synthetic declarations for the private slots, and the
-four slots the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
+four of them the subclass implements. It holds **numbers and names only**: no Apple code, no Apple bytes, no Apple field layout.
 Nothing generated from it is committed either — the declaration header `OriginalUsbXhciABI.h` is a build output under
 `out/native-kexts/PianoXhciHost/`.
 
@@ -14,6 +14,7 @@ Nothing generated from it is committed either — the declaration header `Origin
 | Collection SHA-256 | `d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9` |
 | Slots / instance size | 427 / `0xf88`; IOService prefix 272 slots; no pure virtual slot |
 | Overridden slots | **292** desired power state (`XHCI_DESIRED_POWER`, diversity `0x4c77`), **395** primary interrupt (`XHCI_PRIMARY_INTERRUPT`, `0x4133`), **419** 64-bit register read (`XHCI_READ64`, `0xe26f`), **421** 64-bit register write (`XHCI_WRITE64`, `0x6089`) |
+| Overridden slot of IOService | **260** `maxCapabilityForDomainState` (`0x2b52`): the collection's own is `AppleUSBHostController`'s, which ours calls on to |
 | Isochronous work word | `0xf40`: bit 0 tells slot 391 (the isochronous interrupt) that completed requests wait |
 
 ## Provenance
@@ -39,7 +40,7 @@ constructor passes. The `slots` column with the symbol names is ours, from that 
   then traps (the collection builder's own vtable check compares inherited targets only: not diversities, not the slot count, not
   the instance size).
 - `xhci-abi.py check-object OBJECT.o` refuses a compiled subclass whose vtable is not exactly the original's 427 slots, whose
-  entries are not IA + address-diversified with the original diversities, or which implements any slot other than 292, 395, 419 and 421.
+  entries are not IA + address-diversified with the original diversities, or which implements any slot other than 260, 292, 395, 419 and 421.
 - `xhci-abi.py self-test` (also run by the build) proves on synthetic objects that those gates refuse a changed diversity, an added
   virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
   collection.

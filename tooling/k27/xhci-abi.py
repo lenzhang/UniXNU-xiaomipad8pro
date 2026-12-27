@@ -17,7 +17,8 @@ changed collection or a drifted vtable (docs/drivers/usb-host.md §5.4, path A2)
 The data file is `data/usb-xhci/abi-26C5035r-mac17j.json` (numbers and names only, its provenance in `data/usb-xhci/README.md`):
 the class's 427 vtable slots with the PAC diversity and the symbol each one must reach, the instance size, the synthetic
 declarations of the private slots, the four the Piano subclass implements (slot 292 the desired power state, 395 the primary
-interrupt, 419 the 64-bit register read, 421 the 64-bit register write), and the word that asks for the isochronous drain.
+interrupt, 419 the 64-bit register read, 421 the 64-bit register write), and the word that asks for the isochronous drain. The
+subclass also implements slot 260, a method of IOService (SERVICE_SLOTS_OURS).
 
 Why each gate exists (private/host-checks/20261114-xhci/REPORT.md §5): the kernel-collection builder's own vtable check compares
 inherited *targets*, not PAC diversities, not the slot count and not the instance size, so "0 problem slots" does not prove the
@@ -105,6 +106,9 @@ SERVICE_OVERRIDES = [
 ]
 # The slots a concrete Libkern subclass always fills with its own: the two destructors and getMetaClass.
 STRUCTOR_SLOTS = (0, 1, 7)
+# The slots of IOService the subclass implements, each calling on to the original through a thunk of this name (adapted, with
+# our_slots, from yzddmr6/onepluspad-2pro-macos 4a07c1b1899f38cb93f9311ac9164a3a344c4fc9, BSD-2-Clause-Patent).
+SERVICE_SLOTS_OURS = {260: '__ZN12AppleUSBXHCI27maxCapabilityForDomainStateEm'}
 # The classes of the kernel itself in the prefix. A slot held by one of them is our kernel's to fill: it is the only place where
 # the name may differ from the collection's and still be right, because our kernel is a source build of xnu-12377 with the k27
 # patches, not the kernel the collection shipped (27.3's OSMetaClassBase has `Dispatch(IORPC)` where ours has a reserved slot).
@@ -585,11 +589,15 @@ def object_vtable(obj, symbol_name, slots):
 THUNK_SECTION = ('__TEXT', '__text')
 
 
+def our_slots(abi):
+    return {int(k) for k in abi['macros']} | set(SERVICE_SLOTS_OURS)
+
+
 def thunk_plan(abi, obj):
     """{fabricated symbol: (the collection's symbol, the slots that use it)} for every slot the subclass does not implement."""
     rows = object_vtable(obj, SUBCLASS_VTABLE, len(abi['slots']))
-    ours = {int(k) for k in abi['macros']} | set(STRUCTOR_SLOTS)
-    plan = {}
+    ours = our_slots(abi) | set(STRUCTOR_SLOTS)
+    plan = {name: (abi['slots'][slot][2], [slot]) for slot, name in SERVICE_SLOTS_OURS.items()}
     for slot, target, _auth, _diversity, _addr_div, _key in rows:
         if slot in ours or target == abi['slots'][slot][2]:
             continue                                       # ours, or already the collection's own name
@@ -624,7 +632,7 @@ def check_object(abi, path, symbol_name=SUBCLASS_VTABLE, data=None, thunks=None)
     thunk of THUNKS (the assembled xhci-thunks.o) whose only branch goes to that symbol."""
     obj = MachObject(bytearray(Path(path).read_bytes() if data is None else data))
     rows = object_vtable(obj, symbol_name, len(abi['slots']))
-    ours = {int(k) for k in abi['macros']}
+    ours = our_slots(abi)
     # Every concrete Libkern subclass has its own destructors (slots 0 and 1) and getMetaClass (slot 7); those are not behaviour.
     structors = set(STRUCTOR_SLOTS)
     mine = f'__ZN{len(SUBCLASS)}{SUBCLASS}', f'__ZNK{len(SUBCLASS)}{SUBCLASS}'
@@ -757,7 +765,7 @@ def self_test(abi):
     missing slot, a wrong signing key. Built from synthetic objects: no collection and no Apple file is needed."""
     problems = []
     slots = len(abi['slots'])
-    ours = sorted(int(k) for k in abi['macros'])
+    ours = our_slots(abi)
 
     def fake_object(entries):
         """A minimal relocatable arm64 object with one __DATA_CONST,__const section holding SUBCLASS_VTABLE and its fixups.

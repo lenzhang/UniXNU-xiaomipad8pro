@@ -1,4 +1,4 @@
-PianoXhciHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the four-override subclass of the kernel
+PianoXhciHost is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE): the five-override subclass of the kernel
 collection's generic Apple xHCI driver that PianoUsbHost's nub needs (path A2, docs/drivers/usb-host.md §5.4). What it takes
 from other work, and from where:
 
@@ -11,6 +11,10 @@ UniXNU-piano (this repository), BSD-2-Clause-Patent:
 
 yzddmr6/onepluspad-2pro-macos 8a23d1c11b95ffafcf94838780212e0745eab81f (BSD-2-Clause-Patent):
   PianoXhciHost.cpp, XHCI_PRIMARY_INTERRUPT: the isochronous hand-over after the original primary interrupt.
+  4a07c1b1899f38cb93f9311ac9164a3a344c4fc9, as it stands at 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+    drivers/soc/usb/host/Sm8750XhciHost/Sm8750XhciHost.cpp: slot 260 (maxCapabilityForDomainState: a controller that comes back
+    from a system sleep is started afresh) and interruptsOn(); drivers/soc/usb/host/tooling/k27/xhci-abi.py: SERVICE_SLOTS_OURS and
+    our_slots(), which let that slot of IOService be ours.
   tests/isochronous_completion.py: their test, with our class name and paths and more cases; the licence header is kept.
   tooling/k27/xhci-abi.py: reading the isochronous work word from the collection, and its self-test cases.
 

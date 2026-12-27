@@ -1,8 +1,13 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-or-later AND BSD-2-Clause-Patent
 // PianoXhciHost: the smallest subclass of this kernel collection's generic Apple xHCI driver that a Qualcomm DWC3 controller needs
 // (path **A2** of docs/drivers/usb-host.md §5.4; the owner approved the binary analysis behind it on 2026-11-14). It adds no
-// instance field and exactly four behavioural overrides of the 427 virtual slots:
+// instance field and exactly five behavioural overrides of the 427 virtual slots:
 //
+//   slot 260  the highest power state a power domain allows: off, once, when the domain comes back from a system sleep. The
+//             controller's saved state does not survive one (the event ring's restored write pointer has a wrong upper half),
+//             and this is how AppleUSBXHCIPCI starts a controller afresh that cannot sleep: the slots of the old session are
+//             discarded, reset() follows, and the ports enumerate their devices again. From yzddmr6/onepluspad-2pro-macos
+//             4a07c1b1899f38cb93f9311ac9164a3a344c4fc9 (BSD-2-Clause-Patent; UPSTREAM), as is interruptsOn() below.
 //   slot 292  the desired/default power state: always on (3) for a bounded host session. Once the root ports exist, Apple's family
 //             leaves the controller's power to them, and an idle port would let it fall to off; what wakes it on Apple's hardware
 //             is the Type-C transport's cable report, which this provider does not have. Our role manager only creates this
@@ -22,20 +27,16 @@
 // ARM layer (AppleUSBXHCIARM) and its SoC leaves are deliberately **not** the base class: they want AppleARMIODevice resources,
 // Apple's Type-C PHY, mapper and clock sessions, and they do not override the 64-bit accessors anyway.
 //
-// Sleep (X6, docs/drivers/sleep-wake-audit.md): this class has NO local pianopower::join / setPowerState - the ABI gate keeps the
-// vtable at these four overrides, and a second PM registration would fight the Apple family's own power plane. The sleep lane is
-// the loan's: PianoUsbHost's hostSleepInterest ends the loan (LoanEnd::suspend, host-tested in role_vbus_host's Abort::sleep over
-// every loan phase) before the power-tree kOff wave, xhciStop touches nothing without glueClocked() (the SoC-reset hazard,
-// host-tested in xhcihost_host), and PianoUsbHost::setPowerState cancels a suspend whose controller could not retire. While an A2
-// session is up, the accessors only run from Apple's started stack, which the loan tears down first.
+// Sleep: the class has no power registration of its own; Apple's family has one, below PianoUsbHostNub. The session lasts through a
+// system sleep and slot 260 starts the controller afresh after it.
 //
 // The base-class declarations come from OriginalUsbXhciABI.h, generated at build time by tooling/k27/xhci-abi.py from
 // data/usb-xhci/abi-26C5035r-mac17j.json (slot numbers, PAC diversities and names; no Apple code). The build refuses to link
 // unless the collection is the one that data file was made from and the compiled vtable is slot for slot the original's with only
-// these four entries ours (tooling/k27/build-native-piano-xhcihost.sh).
+// these five entries ours (tooling/k27/build-native-piano-xhcihost.sh).
 //
-// Linked only with PIANO_USBHOST_A2=1 (tooling/k27/build-native-image.sh); it matches nothing until PianoUsbHost's level 6 makes
-// the nub (`piano-usbhost=6 piano-usbhost-a2=1`), because its only personality's provider class is PianoUsbHostNub.
+// Linked only with PIANO_USBHOST_A2=1 (tooling/k27/build-native-image.sh); it matches nothing until PianoUsbHost makes
+// the nub, because its only personality's provider class is PianoUsbHostNub.
 #include "OriginalUsbXhciABI.h"
 #include "Reg64.h"
 #include <IOKit/IOLib.h>
@@ -58,13 +59,21 @@ struct Window {
 };
 
 // Evidence for the first tablet boot at no cost in the steady state: the first few accesses of each kind only. Those are the ones
-// that matter (the rings are programmed once: DCBAAP, CRCR, ERSTBA, ERDP), and they happen in Apple's start() on its work loop,
-// not in interrupt context; later accesses (an ERDP update per event batch) log nothing, so no IOLog can reach a primary
-// interrupt handler. The totals go out in the module's stop line.
+// that matter (the rings are programmed once: DCBAAP, CRCR, ERSTBA, ERDP, in Apple's start() on its work loop). Start may make
+// fewer than eight of a kind, so an access is logged only with interrupts unmasked (interruptsOn below); later accesses (an ERDP
+// update per event batch) log nothing. The totals go out in the module's stop line.
 uint64_t gReads, gWrites;
 constexpr uint64_t kLogFirst = 8;
 
-bool logging(uint64_t count) { return count <= kLogFirst; }
+// Never with interrupts masked: Apple's interrupt filter reaches these accessors in primary interrupt context (and from the nub's
+// poll thread with interrupts off), where IOLog must not run. DAIF.I read directly: this kext imports no machine routine.
+bool interruptsOn()
+{
+  uint64_t daif;
+  __asm__ volatile("mrs %0, daif" : "=r"(daif));
+  return !(daif & (1u << 7));
+}
+bool logging(uint64_t count) { return count <= kLogFirst && interruptsOn(); }
 
 }   // namespace
 
@@ -72,6 +81,13 @@ class PianoXhciHost : public AppleUSBXHCI {
   OSDeclareDefaultStructors(PianoXhciHost)
 
 public:
+  // Slot 260: a controller still in its sleep state (1) while the domain has power again has lost its state.
+  unsigned long maxCapabilityForDomainState(IOPMPowerFlags domain) override
+  {
+    if ((domain & kIOPMPowerOn) && getPowerState() == 1) return 0;
+    return AppleUSBXHCI::maxCapabilityForDomainState(domain);
+  }
+
   // Slot 292: the power state this controller asks for while it exists.
   uint32_t XHCI_DESIRED_POWER() override { return 3; }
 
@@ -116,9 +132,8 @@ extern "C" {
 // instance size is the original's (a size the static_assert of the generated header already proved at compile time).
 kern_return_t piano_xhcihost_start(kmod_info_t *, void *)
 {
-  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 4 overrides: desired power, primary interrupt, read64, write64; instance size "
-        "%u bytes, the original's); it matches only PianoUsbHostNub (piano-usbhost=6 piano-usbhost-a2=1); sleep is the loan's lane "
-        "(PianoUsbHost's hostSleepInterest and setPowerState, no local PM)\n", unsigned(sizeof(PianoXhciHost)));
+  IOLog("PianoXhciHost: linked (AppleUSBXHCI subclass, 5 overrides: power after a sleep, desired power, primary interrupt, read64, write64; "
+        "instance size %u bytes, the original's); it matches only PianoUsbHostNub\n", unsigned(sizeof(PianoXhciHost)));
   return KERN_SUCCESS;
 }
 

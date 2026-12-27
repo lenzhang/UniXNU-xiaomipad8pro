@@ -1,11 +1,11 @@
 #!/bin/bash
-# Build package/PianoXhciHost (path A2: the four-override subclass of this collection's generic Apple xHCI driver,
+# Build package/PianoXhciHost (path A2: the five-override subclass of this collection's generic Apple xHCI driver,
 # docs/drivers/usb-host.md §5.4) as a k27 native kext: objects in out/native-kexts/PianoXhciHost for
 # tooling/k27/kext/PianoXhciHost.json. Linked only with PIANO_USBHOST_A2=1 (tooling/k27/build-native-image.sh).
 #
 # The build fails closed on ABI drift, in this order:
 #   1. tooling/k27/xhci-abi.py self-test      the gates themselves still refuse a drifted vtable and a changed collection
-#   2. sanitized host tests                  split MMIO, DMA rings and controller loan teardown
+#   2. sanitized host tests                  split MMIO, DMA rings and what the xHCI stop leaves of them
 #   3. xhci-abi.py check-kc KC_BASE           the collection matches the selected ABI data
 #                                             (sha256, all 427 slot targets and diversities, IA + address, instance size)
 #   4. xhci-abi.py header                     OriginalUsbXhciABI.h generated into out/native-kexts/PianoXhciHost (never committed)
@@ -14,7 +14,7 @@
 #                                             fabricated declaration name no collection defines; the branches are resolved by
 #                                             name by the collection builder, so no address is hard-coded
 #   7. xhci-abi.py check-object               the compiled vtable: exactly 427 slots, every entry signed with the collection's
-#                                             diversity, only slots 292/395/419/421 (and the destructors/getMetaClass) ours, and every
+#                                             diversity, only slots 260/292/395/419/421 (and the destructors/getMetaClass) ours, and every
 #                                             other slot reaching the recorded symbol - directly or through a checked thunk
 #
 #   environment: KC_BASE (the Apple collection the KC is built from; default the 27.3 mac17j input),
@@ -30,7 +30,7 @@ mkdir -p "$O/host-tests"
 xhci_abi self-test
 for t in reg64_host xhci_dma_ring_model_host; do
   "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -I "$P" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
+    -I "$P" -I "$D/package/PianoUsbHost" -I "$D/package/PianoDwc3" -I "$D/package/include" "$P/tests/$t.cpp" -o "$O/host-tests/$t"
   "$O/host-tests/$t" || { echo "Error: PianoXhciHost host test $t failed" >&2; exit 1; }
 done
 [ -f "$KC" ] || { echo "Error: no Apple collection at $KC (KC_BASE): the A2 ABI gate needs the collection it is pinned to" >&2; exit 1; }
