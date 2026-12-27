@@ -461,6 +461,7 @@ constexpr uint32_t kFirmwareModeCalibration = 7;
 constexpr const char *kHostVersionString = "WIN";   // the host version string the service expects
 constexpr uint32_t kWlfwTimeoutMs = 10000;          // the service's own request timeout
 // CNSS2 cnss_get_bdf_file_name, CHIP_ID_GF_MASK. The board supplies the optional filename.
+constexpr const char *kBoardNameSecondFoundry = "bdwlang.elf";   // cnss2's name for a chip with the identity bit below
 constexpr uint32_t kChipIdSecondFoundry = 0x10;
 
 // The copy engine configuration level 5 sends the firmware (the chip's own pipes, which the data path of level 6 then uses).

@@ -1610,6 +1610,17 @@ static void testFlowControl()
     CHECK(std::strcmp(wlfwBoardFile(h.client, &why).name, "bd_p81.elf") == 0 && why && std::strstr(why, "0xff"));
     gSimPhyBoard = gSimBoard = 0x21;
   }
+  for (const bool shipped : {true, false}) {   // a chip of the second foundry: its own board file, where there is one
+    gSimChip = 0x30;
+    Host h;
+    h.bring();
+    stockFiles(h);
+    if (shipped) h.files["bdwlang.elf"] = h.files["bd_p81.elf"] + "g";
+    CHECK(wlfwStart(h.client, ioOf(h), 0, 0));
+    CHECK(h.run(512) == kWlfwStepDone);
+    CHECK(h.firmware.board == h.files[shipped ? "bdwlang.elf" : "bd_p81.elf"]);
+    gSimChip = 0x20;
+  }
   {   // a chip capability without board information: 0xff, whatever the radio's capability said (it is only logged)
     gSimCapBoard = false;
     Host h;

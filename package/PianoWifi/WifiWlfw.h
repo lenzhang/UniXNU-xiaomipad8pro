@@ -270,10 +270,13 @@ struct WlfwClient {
 };
 
 // Origin: yzddmr6/onepluspad-2pro-macos, Sm8750Wifi/WifiWlfw.h (see UPSTREAM).
-// The chip capability supplies the file identifier. A PHY board ID is diagnostic only.
+// The chip capability supplies the file identifier. A PHY board ID is diagnostic only. A chip of the second foundry has its
+// own copy where the image ships one (cnss2 qmi.c cnss_get_bdf_file_name, CHIP_ID_GF_MASK): the layout's second member, else
+// stock's name bdwlang.elf.
 inline const WifiMember &wlfwBoardFile(const WlfwClient &c, const char **why)
 {
-  const auto &other = c.io.files.second;
+  static constexpr WifiMember kStockSecond{kBoardNameSecondFoundry};
+  const WifiMember &other = c.io.files.second.name ? c.io.files.second : kStockSecond;
   const bool second = (c.chipId & kChipIdSecondFoundry) && other.name && c.io.file_size &&
                       c.io.file_size(c.io.ctx, other.name);
   if (why)
