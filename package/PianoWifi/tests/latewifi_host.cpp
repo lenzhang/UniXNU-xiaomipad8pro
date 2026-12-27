@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// PianoWifi's waits for something late (the firmware partition, the firmware's service, a calibration) and the
+// PianoWifi's waits for something late (the firmware partition, the firmware's service, a calibration, the supplicant) and the
 // power-down between two passes, on a virtual clock. The driver's own functions run here: latewifi_sources.py takes their text out
 // of PianoWifi.cpp. The pins, the rails' regulators, the link and the SMMU are a model; PianoWcnRails.h, WifiBringup.h's
 // power-off, WifiCal.h, WifiUserControl.h and WifiWlfw.h are the real ones.
@@ -680,6 +680,136 @@ static void normalEnds()
   CHECK(restart() == -2);
 }
 
+// Level 7's idle loop and a join's wait for its profile, as far as the request, the profile and the client go.
+struct Station {
+  uint32_t generation = 0;
+  uint64_t takenAt = 0;
+  bool withClient = false;
+  unsigned joins = 0;
+};
+static Station station(uint64_t forMs)
+{
+  Station s;
+  bool joining = false;
+  uint64_t waitFrom = 0;
+  for (const uint64_t end = clockMs + forMs; clockMs < end && !s.joins; IOSleep(20)) {
+    const uint64_t now = clockMs;
+    if (!joining) {
+      clientJoinReturns(now);
+      if (!gUserControl.allowed(gUserControl.read()) || !gJoinRequest.canStart(now) || !gProfileSet) {
+        if (gJoinRequest.nativeOwner && !gJoinRequest.terminal && gJoinRequest.result(now) == 9)
+          gJoinRequest.finish(gJoinRequest.generation, 9, now, gRestarts);
+        continue;
+      }
+      joining = true;
+      waitFrom = 0;
+      gSta = {};
+      gSta.step = kStaProfileWait;
+    }
+    if (!gUserControl.allowed(gUserControl.read()) || !gJoinRequest.canStart(now)) {
+      if (!gUserControl.allowed(gUserControl.read())) gUserControl.stopped(gUserControl.read());
+      joining = false;
+      continue;
+    }
+    if (clientWaitHold(now, waitFrom, 0)) continue;
+    gJoinRequest.consume(now);
+    s = {gProfileGeneration, now, gCtlUnit != 0, s.joins + 1};
+  }
+  return s;
+}
+static void connectClient() { gCtlUnit = 1; ++gCtlConnects; }
+
+static void supplicantLate()
+{
+  for (const uint8_t security : {PianoWifiSecWpa2Psk, PianoWifiSecSae}) {
+    begin();
+    gProfile.security = security;
+    joinFromAirportd(5);
+    at(47000, connectClient);            // 46 s, past the request's 22 s and the 30 s of s97
+    const Station s = station(120000);
+    CHECK(s.joins == 1 && s.withClient && s.generation == 5 && s.takenAt >= 47000 && s.takenAt < 47200);
+  }
+  // Within the request's life nothing is opened twice.
+  begin();
+  joinFromAirportd(6);
+  at(9000, connectClient);
+  const Station s = station(120000);
+  CHECK(s.joins == 1 && s.withClient && s.takenAt < 9200);
+  gJoinRequest.finish(6, 1, clockMs, 0);
+  const Station again = station(60000);
+  CHECK(!again.joins && gJoinRequest.result(clockMs) == 1);
+}
+static void supplicantLateFileProfile()
+{
+  // Without airportd the profile has no request, and no deadline takes it away.
+  gProfileSet = true;
+  gProfileGeneration = 1;
+  at(301000, connectClient);
+  const Station s = station(400000);
+  CHECK(s.joins == 1 && s.withClient && s.takenAt >= 301000);
+}
+static void supplicantNotNeeded()
+{
+  // Open needs none, and a managed association waits for its client by itself.
+  for (const uint8_t security : {PianoWifiSecOpen, PianoWifiSecEnterprise, PianoWifiSecEnterprise256}) {
+    begin();
+    gProfile.security = security;
+    joinFromAirportd(5);
+    const Station s = station(120000);
+    CHECK(s.joins == 1 && s.takenAt < 1100);
+    gJoinRequest.finish(5, 9, clockMs + 60000, 0);
+    connectClient();
+    CHECK(!station(60000).joins);        // and is never opened again behind airportd's back
+  }
+}
+static void noStaleAuthorization()
+{
+  // A leave, an OFF, another network or a cancelled request, while the client is missing: the old generation stays closed.
+  for (int how = 0; how < 5; ++how) {
+    begin();
+    joinFromAirportd(5);
+    at(30000, [how] {
+      switch (how) {
+      case 0: gUserControl.disconnect(); break;
+      case 1: gUserControl.setPower(false); break;
+      case 2: gJoinRequest.terminal = 0; gJoinRequest.cancel(); break;
+      case 3: gProfileSet = false; break;
+      default: ++gProfileGeneration; gProfile.security = PianoWifiSecOpen; gJoinRequest.cancel(); break;
+      }
+    });
+    at(50000, connectClient);
+    at(50100, [] { CHECK(!gJoinRequest.canStart(clockMs)); });
+    CHECK(!station(120000).joins);
+    CHECK(!gJoinRequest.canStart(clockMs));
+    CHECK(!gJoinRequest.currentReceipt(clockMs, gRestarts, 5, true, true));
+  }
+  // The rule by itself.
+  WifiJoinRequest request;
+  WifiUserControl user;
+  request.accept(5, 1000, 0);
+  CHECK(!lateClientRejoins(request, user, 5, 22999) && lateClientRejoins(request, user, 5, 23000));
+  CHECK(!lateClientRejoins(request, user, 0, 23000) && !lateClientRejoins(request, user, 4, 23000));
+  WifiJoinRequest had = request;         // its attempt
+  had.consume(2000);
+  CHECK(had.result(23000) == 9 && !lateClientRejoins(had, user, 5, 23000));
+  had = request;
+  had.finish(5, 1, 3000, 0);
+  CHECK(!lateClientRejoins(had, user, 5, 23000));
+  had = request;
+  had.cancel();
+  CHECK(!lateClientRejoins(had, user, 5, 23000));
+  user.disconnect();
+  user.stopped(user.read());
+  CHECK(!lateClientRejoins(request, user, 5, 23000));
+  // A replacement while it waits: only the new one is joined.
+  begin();
+  joinFromAirportd(5);
+  at(15000, [] { joinFromAirportd(6); });
+  at(40000, connectClient);
+  const Station s = station(120000);
+  CHECK(s.joins == 1 && s.generation == 6);
+}
+
 int main()
 {
   static const struct { const char *name; void (*run)(); } scenarios[] = {
@@ -703,6 +833,10 @@ int main()
     {"a new join during a back-off", joinDuringBackoff},
     {"an idle scan engine that stays stuck", idleScanStuck},
     {"a normal end, no profile, a shutdown", normalEnds},
+    {"the supplicant 46 s late, WPA2 and WPA3", supplicantLate},
+    {"the supplicant 5 minutes late, no airportd", supplicantLateFileProfile},
+    {"open and enterprise do not wait for it", supplicantNotNeeded},
+    {"no join from a request that was withdrawn", noStaleAuthorization},
   };
   for (const auto &s : scenarios) {
     scenarioFailures = 0;

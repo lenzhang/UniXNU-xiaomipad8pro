@@ -74,4 +74,12 @@ inline uint32_t wlfwPatienceMs(const Client &c, bool calibrating, uint32_t answe
   return calibrating ? calibrationMs : c.waiting ? answerMs : silenceMs;
 }
 
+// The supplicant came after the join request it was needed for had run out, unserved: the request may open again. A request the
+// user or airportd cancelled, one another SET20 replaced, or one that had its attempt never does.
+inline bool lateClientRejoins(const WifiJoinRequest &request, const WifiUserControl &user, uint32_t missed, uint64_t now)
+{
+  return missed && request.nativeOwner && request.generation == missed && !request.consumed && request.result(now) == 9 &&
+         user.allowed(user.read());
+}
+
 }  // namespace pianowifi
