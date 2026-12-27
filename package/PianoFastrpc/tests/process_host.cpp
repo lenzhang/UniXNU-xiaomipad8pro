@@ -1399,7 +1399,7 @@ int main(int argc, char **argv) {
     cdsp = &chip;
     {PfProcessLine line; CHECK(!pf_process_line(0, &line) && !pf_process_serving() && !facts().live);}   // before the start
     pf_process_request_stop();
-    CHECK(pf_process_init(true));
+    CHECK(pf_process_init(pf_knobs_default().trace));
     procshim::strict = gBigLock;
     worker = std::thread(runWorker);
     CHECK(eventually([] {return pf_process_serving();}));

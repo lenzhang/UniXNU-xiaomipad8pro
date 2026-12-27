@@ -13,7 +13,7 @@ const char *pf_stage_name(int stage) {
 }
 
 PfKnobs pf_knobs_default(void) {
-    PfKnobs k = {1, 3, 0, 1};  /* enabled: piano-fastrpc defaults on (S47+); piano-fastrpc=0 turns it off */
+    PfKnobs k = {1, 3, 0, 0};  /* enabled: piano-fastrpc defaults on (S47+); piano-fastrpc=0 turns it off */
     return k;
 }
 
