@@ -7,17 +7,15 @@ transaction and its failures are modeled with byte-array writes. Recovery after
 a power cut runs once the simulated disk is available again.
 """
 import hashlib
-import importlib.util
 import struct
+import sys
 import unittest
 import zlib
 from pathlib import Path
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location(
-    'maint', Path(__file__).resolve().parents[1] / 'persist' / 'maint-session.py')
-maint = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(maint)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'persist'))
+import slot_mark  # noqa: E402
 
 PAGE = 4096
 BOOT_ENTRY = 13  # 1-based, as on LUN 4
@@ -126,6 +124,29 @@ class MemoryDisk:
         return {name: bytes(data) for name, data in self.regions.items()}
 
 
+class LunFour:
+    """The two GPT regions of a MemoryDisk as the disk slot_mark.py reads and writes."""
+    sector = PAGE
+
+    def __init__(self, disk):
+        self.disk = disk
+
+    def place(self, lba):
+        region = 'gpt-primary' if lba < GPT_LAYOUT['gpt-backup'][0] else 'gpt-backup'
+        return region, (lba - GPT_LAYOUT[region][0]) * PAGE
+
+    def read(self, lba, count):
+        region, at = self.place(lba)
+        return self.disk.read(region)[at:at + count * PAGE]
+
+    def write(self, lba, data):
+        region, at = self.place(lba)
+        self.disk.write(region, at, data)
+
+    def flush(self):
+        pass
+
+
 def write_boot(disk, image):
     for offset in range(PAGE, len(image), PAGE):
         disk.write('boot_a', offset, image[offset:offset + PAGE])
@@ -172,11 +193,7 @@ def simulate_switch(disk, target, image, allowlist, backups, manifest, *, mark_s
         return f'aborted: {failure}; rollback verified'
 
     if mark_slot_success:
-        updated = maint.gpt_set_attr_bit(primary, 0, 1, BOOT_ENTRY, 54)
-        entries = updated[2 * PAGE:2 * PAGE + TABLE_SIZE]
-        disk.write('gpt-backup', 0, entries)
-        disk.write('gpt-backup', len(backup) - PAGE, maint.gpt_backup_header_with(backup[-PAGE:], entries))
-        disk.write('gpt-primary', PAGE, updated[PAGE:])
+        slot_mark.mark(LunFour(disk), (BOOT_ENTRY, 3 * BOOT_ENTRY, 3 * BOOT_ENTRY + 2), lambda copies: None)
     return 'switch verified'
 
 
@@ -304,10 +321,11 @@ class SwitchSafety(unittest.TestCase):
     def test_slot_success_changes_only_boot_a_attribute_and_both_crcs(self):
         backups, manifest = self.backups.copy(), self.manifest.copy()
         self.assertEqual(self.switch(mark_slot_success=True), 'switch verified')
-        self.assertEqual(self.disk.trace[-7:], self.boot_writes + [self.boot_read] + [
-            ('write', 'gpt-backup', 0, TABLE_SIZE),
+        self.assertEqual(self.disk.writes(), self.boot_writes + [
+            ('write', 'gpt-backup', 0, PAGE),
             ('write', 'gpt-backup', 6 * PAGE, PAGE),
-            ('write', 'gpt-primary', PAGE, 5 * PAGE),
+            ('write', 'gpt-primary', 2 * PAGE, PAGE),
+            ('write', 'gpt-primary', PAGE, PAGE),
         ])
         after = self.disk.snapshot()
         self.assertEqual(after.pop('boot_a'), self.image)

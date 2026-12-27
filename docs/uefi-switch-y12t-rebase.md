@@ -118,7 +118,7 @@ python3 "$P" --session "$BACKUP_SESSION" --esp "$ESP_IMAGE" \
 python3 "$P" --session "$BACKUP_SESSION" --esp "$ESP_IMAGE" abl-final
 ```
 
-`maint-boot` verifies ABL before loading maintenance. `slot-success-crc` skips writes if ABL already reported slot A successful. If it reported `no`, the step backs up and checks both LUN 4 GPT copies, sets only bit 54 in the `boot_a` entry and recomputes the entry-array and header CRCs. It reads each written region back. `check` compares `vendor_boot_a`, `init_boot_a` and `boot_b` with the hashes from `map`, and verifies the expected ESP and LUN 0 GPT. `abl-final` checks that ABL is unlocked and slot A is current, bootable and successful. A refusal or mismatch stops the sequence ahead of reboot. This procedure uses no ESP write step.
+`maint-boot` verifies ABL before loading maintenance. `slot-success-crc` reads `boot_a`'s entry in both LUN 4 GPT copies and writes nothing when slot A is already marked. Otherwise it saves both copies, changes only the A/B byte of that entry and the entry-array and header CRCs, and reads each copy back before it touches the other. What does not read back is put back at once. `check` compares `vendor_boot_a`, `init_boot_a` and `boot_b` with the hashes from `map`, and verifies the expected ESP and LUN 0 GPT. `abl-final` checks that ABL is unlocked and slot A is current, bootable and successful. A refusal or mismatch stops the sequence ahead of reboot. This procedure uses no ESP write step.
 
 ### Recover through ABL and roll back `boot_a`
 

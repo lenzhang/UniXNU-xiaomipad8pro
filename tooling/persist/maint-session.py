@@ -21,7 +21,7 @@ Order (sessions as in the plan; s = the maintenance RAM image, a = ABL fastboot)
   a  abl-check                                       getvar only
   s  maint-boot map backup gpt store esp check maint-exit
   a  ram-esp-test ram-v4-signed ram-precedence       fastboot boot only (RAM)
-  s  maint-boot map backup boot-a [esp-final] [slot-success] check maint-exit
+  s  maint-boot map backup boot-a [esp-final] [slot-success-crc] check maint-exit
   a  abl-final reboot
   after selecting Maintenance OS from ESP Tools:
   s  maint-attach map backup check
@@ -86,6 +86,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import layout_pad2  # noqa: E402
 import localnet  # noqa: E402
+import slot_mark  # noqa: E402
 import unit_profile  # noqa: E402
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'installer'))
 import transport  # noqa: E402
@@ -627,7 +628,9 @@ class Session:
             if not self.execute:
                 self.dry_failures.append('PIANO_SERIAL is not set (--serial or ~/.config/piano/env): a real run stops at its first '
                                          'fastboot command')
-        if a.new_backup and self.execute:
+        # A write that was cut off leaves its mark here until it is finished or put back: the set of before it is the only good copy.
+        self.interrupted = [key for key in ('slot_mark_writing',) if self.state.get(key)]
+        if a.new_backup and self.execute and not self.interrupted:
             self.state.pop('backup_name', None)
             self.state.pop('backups', None)
         if os.environ.get('PIANO_TEST_NO_REAL_DEVICE') != '1':   # a rehearsal's PATH already has the fake shims; never the real platform-tools
@@ -991,8 +994,8 @@ class Session:
                 'vendor_boot_a': bool(st.get('vendor_boot_a_written')), 'init_boot_a': bool(st.get('init_boot_a_written')),
                 # the store region changes with the move and whenever macOS runs from the ESP (data-persist=2)
                 'linux_rootfs-store': st.get('gpt_state') == 'new', 'linux_rootfs-store-header': st.get('gpt_state') == 'new',
-                'lun4-gpt-primary': bool(st.get('slot_success_written')),
-                'lun4-gpt-backup': bool(st.get('slot_success_written'))}.get(key, False)
+                **dict.fromkeys(('lun4-gpt-primary', 'lun4-gpt-backup', 'lun4-gpt-backup-entries'),
+                                bool(st.get('slot_mark_writing')))}.get(key, False)
 
     def require_backup(self, key, sha=None):
         entry = self.state.get('backups', {}).get(key)
@@ -2579,6 +2582,16 @@ def backup_step(s):
         s.save(store_plan=plan)
 
 
+def region_bytes(s, name, dev, lba, count):
+    """COUNT blocks of DEV, as the medium holds them: received, and their hash the one the tablet reads there."""
+    path = s.dir / f'{name}.bin'
+    n, sha = s.receive(dev, lba, count, B, [path])
+    want = s.region_sha(dev, lba, count, name=f'sha-{name}')
+    if n != count * B or sha != want:
+        raise Stop(f'{name}: received {n} bytes, sha256 {sha}; the tablet reads {want}')
+    return path.read_bytes()
+
+
 @step('gpt', 'maintenance, WRITE LUN 0 GPT (backup copy first, then the primary)', writes='LUN 0 LBA 0-5 and the last 5 LBAs')
 def gpt_step(s):
     """The new tables (out/persistent/gpt-head.bin, gpt-tail.bin): on pad1 linux_rootfs ends at 71527423 and partition 37 esp
@@ -3960,42 +3973,6 @@ def esp_final(s):
     write_esp(s, s.a.esp_final)
 
 
-def gpt_set_attr_bit(blob, blob_lba, header_lba, number, bit, bs=B):
-    """Return a copy of blob (bs-byte blocks starting at LBA blob_lba) with attribute bit `bit` set in partition entry `number`
-    (1-based) of the GPT whose header is at LBA header_lba, and that header's entry-array CRC and header CRC recomputed. Nothing else
-    changes: no protective MBR, no other header field, no other entry (sgdisk -A rewrites the protective MBR on save, 2026-11-20)."""
-    import zlib
-    out = bytearray(blob)
-    h = (header_lba - blob_lba) * bs
-    if out[h:h + 8] != b'EFI PART':
-        raise Stop(f'no GPT header at LBA {header_lba}')
-    hsize, = struct.unpack_from('<I', out, h + 12)
-    entries_lba, count, esize = struct.unpack_from('<QII', out, h + 72)
-    e = (entries_lba - blob_lba) * bs
-    if not (0 < number <= count) or e < 0 or e + count * esize > len(out):
-        raise Stop(f'entry {number} or the entry array (LBA {entries_lba}, {count} x {esize}) is outside the copy')
-    a = e + (number - 1) * esize + 48
-    attrs, = struct.unpack_from('<Q', out, a)
-    struct.pack_into('<Q', out, a, attrs | (1 << bit))
-    struct.pack_into('<I', out, h + 88, zlib.crc32(bytes(out[e:e + count * esize])) & 0xffffffff)
-    struct.pack_into('<I', out, h + 16, 0)
-    struct.pack_into('<I', out, h + 16, zlib.crc32(bytes(out[h:h + hsize])) & 0xffffffff)
-    return bytes(out)
-
-
-def gpt_backup_header_with(header_block, entries):
-    """The backup GPT header block with its entry-array CRC set from `entries` and its header CRC recomputed (nothing else)."""
-    import zlib
-    out = bytearray(header_block)
-    if out[:8] != b'EFI PART':
-        raise Stop('no backup GPT header')
-    hsize, = struct.unpack_from('<I', out, 12)
-    struct.pack_into('<I', out, 88, zlib.crc32(bytes(entries)) & 0xffffffff)
-    struct.pack_into('<I', out, 16, 0)
-    struct.pack_into('<I', out, 16, zlib.crc32(bytes(out[:hsize])) & 0xffffffff)
-    return bytes(out)
-
-
 def lun4_layout(s, number):
     """boot_a's LUN: disk node, size in blocks, and the backup copy's layout read from the verified backups (the backup header is the
     last LBA; its entry array can start BEFORE the 5 backed-up LBAs: on piano LUN 4 it is at total-7, 3 blocks)."""
@@ -4009,102 +3986,91 @@ def lun4_layout(s, number):
     return old_p, old_b, bh, (pe, pc, ps), (my, alt), (be, bc, bs_)
 
 
-def slot_crc_layout(primary, backup, total, number):
-    """Validate both GPT headers and locate the exact boot_a attribute and backup entry array."""
-    if len(primary) != 6 * B or len(backup) != 5 * B:
-        raise Stop('LUN 4 GPT backups have the wrong size')
-    ph, bh = primary[B:2 * B], backup[-B:]
-    for header, at, other in ((ph, 1, total - 1), (bh, total - 1, 1)):
-        sig, rev, size, crc, reserved, current, alternate = struct.unpack_from('<8sIIIIQQ', header)
-        if ((sig, rev, size, reserved, current, alternate) != (b'EFI PART', 0x10000, 92, 0, at, other) or
-                zlib.crc32(header[:16] + bytes(4) + header[20:92]) != crc):
-            raise Stop('LUN 4 GPT header geometry or CRC is invalid')
-    pe, count, size, crc = struct.unpack_from('<QIII', ph, 72)
-    be, backup_count, backup_size, backup_crc = struct.unpack_from('<QIII', bh, 72)
-    first, last = struct.unpack_from('<QQ', ph, 40)
-    nblk = (count * size + B - 1) // B
-    if (ph[40:72] != bh[40:72] or (pe, size) != (2, 128) or (count, size, crc) != (backup_count, backup_size, backup_crc) or
-            not (0 < number <= count and 1 <= nblk <= 4 and pe + nblk <= first <= last < be <= total - 1 - nblk)):
-        raise Stop('LUN 4 GPT copies disagree or the entry arrays are outside their reserved regions')
-    entries = primary[2 * B:2 * B + count * size]
-    if zlib.crc32(entries) != crc:
-        raise Stop('LUN 4 primary entry array CRC is invalid')
-    entry = entries[(number - 1) * size:number * size]
-    start, end = struct.unpack_from('<QQ', entry, 32)
-    name = 'boot_a'.encode('utf-16-le').ljust(72, b'\0')
-    if (not any(entry[:16]) or entry[56:] != name or
-            start * (B // 512) != common.BOOT_A_START_512 or (end - start + 1) * (B // 512) != common.BOOT_A_SIZE_512 or
-            not first <= start <= end <= last):
-        raise Stop('LUN 4 GPT entry does not describe the exact boot_a partition')
-    return bh, entries, be, nblk
+class TabletDisk:
+    """A disk of the tablet for slot_mark: each read comes from the medium, each write is synced by the tablet before it returns."""
+    sector = B
 
+    def __init__(self, s, node):
+        self.s, self.node = s, node
 
-@step('slot-success-crc', 'maintenance, WRITE LUN 4 GPT (boot_a attribute bit 54 and the two CRCs only, both copies)',
-      writes='LUN 4 GPT: backup entry array + backup header, then primary header + entries (bit 54 of boot_a and CRCs only)')
-def slot_success_crc(s):
-    """Like slot-success, without sgdisk (sgdisk -A rewrites the protective MBR and its rollback misses the backup entry array, which
-    on LUN 4 starts 2 blocks before the 5 backed-up LBAs; 2026-11-20). From the verified backups: bit 54 of boot_a's entry set in the
-    primary entry array, its CRC and the primary header CRC recomputed; the backup entry array = the new primary entries, the backup
-    header's two CRCs recomputed. Written backup entries, backup header, then primary (LBA 1-5), each read back against the computed
-    bytes; the protective MBR (LBA 0) is never written. Never set_active."""
-    if require_abl_check(s) == 'yes' and s.execute:
-        s.log('  info  slot A is already marked successful: nothing to do')
-        return
-    boot_a = map_boot_a(s)
-    if s.execute:
-        now = s.tablet_boot_a()
-        written = s.state.get('boot_a_written')
-        original = s.state.get('boot_a_sha256')
-        s.need(bool(original) and now is not None and now in (original, written),
-               'slot-success-crc: boot_a still matches the mapped or verified written image')
-        s.require_backup('boot_a', None if now == written else now)
-    disk = re.sub(r'\d+$', '', boot_a)
-    part = s.shell(f'cat /sys/class/block/{boot_a}/partition')
-    number = int(part.strip().splitlines()[-1]) if part else 0
-    s.shell(f'sgdisk -i {number or "<n>"} /dev/{disk}')
-    head_sha = s.backup('lun4-gpt-primary', disk, 0, 6, B, f'{disk} LBA 0-5 (boot_a\'s LUN, primary GPT)')
-    blocks = s.shell(f'blockdev --getsize64 /dev/{disk}')
-    total = int(blocks.strip().splitlines()[-1]) // B if blocks else 0
-    tail_sha = s.backup('lun4-gpt-backup', disk, total - 5 if total else '<last-5>', 5, B, f'{disk} last 5 LBAs (backup GPT)')
-    if not s.execute:
-        s.log(f'  WRITE computed: backup entries (from its header), backup header (last LBA), primary LBA 1-5; bit 54 of entry <n> + CRCs')
-        return
-    old_p, old_b = ((s.dir / f'lun4-gpt-{name}.img').read_bytes() for name in ('primary', 'backup'))
-    for name, data, digest in (('primary', old_p, head_sha), ('backup', old_b, tail_sha)):
-        s.need(hashlib.sha256(data).hexdigest() == digest, f'local LUN 4 {name} GPT copy matches the verified backup')
-    bh, entries, be, nblk = slot_crc_layout(old_p, old_b, total, number)
-    entries_sha = s.backup('lun4-gpt-backup-entries', disk, be, nblk, B, f'{disk} LBA {be}+{nblk} (backup entry array, as found)')
-    old_entries = (s.dir / 'lun4-gpt-backup-entries.img').read_bytes()
-    s.need(hashlib.sha256(old_entries).hexdigest() == entries_sha and old_entries[:len(entries)] == entries,
-           'LUN 4 primary and backup GPT entry arrays match their verified backups')
-    new_p = gpt_set_attr_bit(old_p, 0, 1, number, 54)
-    if new_p == old_p:
-        s.log('  info  boot_a GPT bit 54 is already set in both copies')
-        return
-    new_entries = new_p[2 * B:2 * B + len(entries)]
-    index = number - 1
-    allowed_p = set(range(B + 16, B + 20)) | set(range(B + 88, B + 92)) | set(range(2 * B + index * 128 + 48, 2 * B + index * 128 + 56))
-    diff_p = {i for i in range(len(old_p)) if old_p[i] != new_p[i]}
-    s.need(diff_p and diff_p <= allowed_p, f'computed primary: {len(diff_p)} bytes differ, all in entry {number}\'s attributes and the '
-           f'two CRCs (protective MBR untouched)')
-    new_bh = gpt_backup_header_with(bh, new_entries)
-    new_be = new_entries + old_entries[len(entries):]  # keep the backup array's own sector padding
-    pieces = (('lun4-gpt-backup-entries-bit54', new_be, be), ('lun4-gpt-backup-header-bit54', new_bh, total - 1),
-              ('lun4-gpt-primary-bit54', new_p[B:], 1))
-    for key, data, seek in pieces:
-        path = s.dir / f'{key}.img'
+    def read(self, lba, count):
+        try:
+            return region_bytes(self.s, f'{self.node}-{lba}', self.node, lba, count)
+        except Stop as exc:
+            raise OSError(str(exc)) from None
+
+    def write(self, lba, data):
+        name = f'{self.node}-{lba}-new.bin'
+        path = self.s.dir / name
         path.write_bytes(data)
-        digest = hashlib.sha256(data).hexdigest()
-        if s.write(f'{key} -> /dev/{disk} at block {seek} of {B} bytes ({len(data) // B} blocks)'):
-            s.put(f'{key}.img', path, disk, seek, B)
-        got = s.region_sha(disk, seek, len(data) // B, B, name=f'check-{key}')
-        s.need(got == digest, f'{key} written: read back {got[:16]} = computed {digest[:16]}')
-    v = s.shell(f'partx -u /dev/{disk}; sgdisk -A {number}:show /dev/{disk}; sgdisk -v /dev/{disk}')
-    s.need('No problems found' in (v or '') and 'ERROR' not in (v or '') and "don't match" not in (v or ''),
-           'sgdisk -v: both headers and both partition tables OK')
-    attrs = int.from_bytes(new_p[2 * B + index * 128 + 48:2 * B + index * 128 + 56], 'little')
-    s.need(attrs >> 54 & 1 == 1, f'boot_a attributes {attrs:#x}: bit 54 set')
-    s.save(slot_success_written=True)
+        try:
+            self.s.fetch(name, path, hashlib.sha256(data).hexdigest())
+            self.s.write(f'{name} -> /dev/{self.node} at LBA {lba} ({len(data) // B} blocks)')
+            self.s.t('write', name, self.node, lba, B)
+        except Stop as exc:
+            raise OSError(str(exc)) from None
+
+    def flush(self):
+        """tablet.sh write ends in fsync."""
+
+
+SLOT_BACKUPS = ('lun4-gpt-backup-entries', 'lun4-gpt-backup', 'lun4-gpt-primary')
+
+
+def slot_mark_undo(s, disk):
+    """LUN 4's table as the set has it: the backup copy whole before the primary is touched."""
+    for key in SLOT_BACKUPS:
+        e = s.require_backup(key)
+        s.restore(key, disk, (e or {}).get('skip', '<lba>'), B)
+    s.shell(f'partx -u /dev/{disk}; sgdisk -v /dev/{disk}')
+    if s.execute:
+        s.save(slot_mark_writing=None)
+
+
+@step('slot-success-crc', 'maintenance, WRITE LUN 4 GPT (boot_a\'s A/B byte and the CRCs over it only, both copies)',
+      writes='LUN 4 GPT: backup copy, then primary (one entry sector and the header of each)')
+def slot_success_crc(s):
+    """Mark slot A as started successfully in both copies of the GPT that holds boot_a (slot_mark.py), nothing when it is marked: dd
+    leaves the mark a fastboot flash or ABL took away as it was, and without it ABL starts slot A 7 times and then stops in fastboot.
+    Each copy is read back before the other is touched; what does not read back is put back at once, and a run that was cut off puts
+    the saved sectors back first. Never set_active, and never sgdisk -A, which rewrites the protective MBR (2026-11-20)."""
+    boot_a = map_boot_a(s)
+    disk = re.sub(r'\d+$', '', boot_a)
+    if not s.execute:
+        s.write(f'/dev/{disk}: boot_a marked successful in both GPT copies, unless it is')
+        return
+    if s.state.get('slot_mark_writing'):
+        s.log('  info  the last run was cut off while it wrote: the saved table goes back first')
+        slot_mark_undo(s, disk)
+    number = int(s.shell(f'cat /sys/class/block/{boot_a}/partition').strip().splitlines()[-1])
+    total = int(s.shell(f'blockdev --getsize64 /dev/{disk}').strip().splitlines()[-1]) // B
+    first, size = (int(x) * 512 // B for x in s.state['map']['boot_a'].split()[1:])
+
+    def keep(copies):
+        # The mark is only missing after somebody else wrote this table: an earlier set's copy of it is not the table of now.
+        backups = {key: e for key, e in s.state.get('backups', {}).items() if key not in SLOT_BACKUPS}
+        s.save(backups=backups)
+        s.backup('lun4-gpt-primary', disk, 0, 6, B, f'{disk} LBA 0-5 (boot_a\'s LUN, primary GPT)')
+        s.backup('lun4-gpt-backup', disk, total - 5, 5, B, f'{disk} last 5 LBAs (backup GPT)')
+        (lba, entries), _ = copies[0].runs()
+        saved = s.backup('lun4-gpt-backup-entries', disk, lba, len(entries) // B, B, f'{disk} LBA {lba}: the backup GPT\'s entries')
+        s.need(saved == hashlib.sha256(entries).hexdigest(), 'the saved entries are those the mark goes into')
+        s.save(slot_mark_writing=True)
+
+    try:
+        written = slot_mark.mark(TabletDisk(s, disk), (number, first, first + size - 1), keep)
+    except slot_mark.Damaged as exc:
+        raise Stop(f'{exc}. The other copy is whole: do not restart the tablet, run slot-success-crc again (it puts the saved table back '
+                   'first)') from None
+    except (OSError, ValueError) as exc:
+        s.save(slot_mark_writing=None)
+        raise Stop(f'boot_a is not marked as started successfully: {exc}') from None
+    if not written:
+        s.log('  ok    boot_a is marked as started successfully in both copies: nothing written')
+        return
+    v = s.shell(f'partx -u /dev/{disk}; sgdisk -v /dev/{disk}') or ''
+    s.need('No problems found' in v and 'ERROR' not in v and "don't match" not in v, 'sgdisk -v: both headers and both partition tables OK')
+    s.save(slot_mark_writing=None)
 
 
 @step('lun4-backup-entries-repair', 'maintenance, WRITE LUN 4 backup GPT entry array (= the verified primary entries)',
@@ -4147,64 +4113,11 @@ def lun4_backup_entries_repair(s):
            'sgdisk -v: both headers and both partition tables OK')
 
 
-@step('slot-success', 'maintenance, WRITE LUN 4 GPT (boot_a attribute bit 54 only)', writes='LUN 4 GPT entry of boot_a')
-def slot_success(s):
-    """Only when abl-check found slot-successful:a = no: set bit 54 of boot_a's GPT entry (piano-slot-success's single-bit
-    write), after verified NAS backups of both GPT copies of boot_a's LUN. Read back: the new primary copy may differ from its
-    backup only in that entry's attribute field and the two CRCs. Never set_active."""
-    raise Stop('slot-success (sgdisk -A) is retired: sgdisk rewrites LUN 4\'s protective MBR and its rollback misses the backup entry '
-               'array (2026-11-20); use slot-success-crc')
-    if s.execute and (s.state.get('abl') or {}).get('slot-successful:a') == 'yes':
-        s.log('  info  slot A is already marked successful: nothing to do')
-        return
-    boot_a = s.nodes['boot_a']
-    disk = re.sub(r'\d+$', '', boot_a)
-    part = s.shell(f'cat /sys/class/block/{boot_a}/partition')
-    number = int(part.strip().splitlines()[-1]) if part else 0
-    s.shell(f'sgdisk -i {number or "<n>"} /dev/{disk}')
-    s.backup('lun4-gpt-primary', disk, 0, 6, B, f'{disk} LBA 0-5 (boot_a\'s LUN, primary GPT)')
-    blocks = s.shell(f'blockdev --getsize64 /dev/{disk}')
-    total = int(blocks.strip().splitlines()[-1]) // B if blocks else 0
-    s.backup('lun4-gpt-backup', disk, total - 5 if total else '<last-5>', 5, B, f'{disk} last 5 LBAs (backup GPT)')
-    if s.write(f'sgdisk -A {number or "<n>"}:set:54 /dev/{disk} (boot_a successful)'):
-        s.shell(f'sgdisk -A {number}:set:54 /dev/{disk}')
-        s.save(slot_success_written=True)
-    s.shell(f'sgdisk -A {number or "<n>"}:show /dev/{disk}; sgdisk -v /dev/{disk}')
-    if s.execute:
-        s.t('drop-caches')
-        n, _ = s.receive(disk, 0, 6, B, [s.dir / 'lun4-gpt-primary-after.bin'])
-        old, new = (s.dir / 'lun4-gpt-primary.img').read_bytes(), (s.dir / 'lun4-gpt-primary-after.bin').read_bytes()
-        index = number - 1
-        allowed = set(range(B + 16, B + 20)) | set(range(B + 88, B + 92)) | set(range(2 * B + index * 128 + 48, 2 * B + index * 128 + 56))
-        diff = [i for i in range(len(old)) if old[i] != new[i]]
-        s.need(n == 6 * B and diff and set(diff) <= allowed, f'LUN 4 primary GPT: {len(diff)} bytes changed, all in entry {number}\'s '
-               f'attributes and the CRCs')
-        attrs = int.from_bytes(new[2 * B + index * 128 + 48:2 * B + index * 128 + 56], 'little')
-        s.need(attrs >> 54 & 1 == 1, f'boot_a attributes {attrs:#x}: bit 54 set')
-
-
-@rollback('slot-success')
-def slot_back(s):
-    """LUN 4's GPT copies as backed up (lun4-gpt-backup, then lun4-gpt-primary), read back."""
-    map_nodes(s)
-    disk = re.sub(r'\d+$', '', s.nodes['boot_a'])
-    e = s.require_backup('lun4-gpt-backup')
-    s.restore('lun4-gpt-backup', disk, (e or {}).get('skip', '<last-5>'), B)
-    s.restore('lun4-gpt-primary', disk, 0, B)
-    s.shell(f'partx -u /dev/{disk}; sgdisk -v /dev/{disk}')
-
-
 @rollback('slot-success-crc')
 def slot_crc_back(s):
-    """LUN 4's GPT as backed up by slot-success-crc: the backup entry array (lun4-gpt-backup-entries, before the 5 LBAs), the backup
-    copy's 5 LBAs (lun4-gpt-backup), then the primary (lun4-gpt-primary); each read back."""
+    """LUN 4's GPT as slot-success-crc saved it: the backup copy's entries and its last 5 LBAs, then the primary; each read back."""
     map_nodes(s)
-    disk = re.sub(r'\d+$', '', s.nodes['boot_a'])
-    for key in ('lun4-gpt-backup-entries', 'lun4-gpt-backup'):
-        e = s.require_backup(key)
-        s.restore(key, disk, (e or {}).get('skip', '<lba>'), B)
-    s.restore('lun4-gpt-primary', disk, 0, B)
-    s.shell(f'partx -u /dev/{disk}; sgdisk -v /dev/{disk}')
+    slot_mark_undo(s, re.sub(r'\d+$', '', s.nodes['boot_a']))
 
 
 @step('abl-final', 'ABL fastboot, read only')
@@ -4856,6 +4769,8 @@ def main():
                 raise Stop('another maintenance session is active in this output directory') from None
         s = Session(a)
         s.log(f'== {time.strftime("%Y-%m-%d %H:%M:%S")} {"RUN" if s.execute else "DRY RUN"}: {" ".join(a.steps)}')
+        if a.new_backup and s.interrupted:
+            s.log(f'  info  a write was cut off ({", ".join(s.interrupted)}): this run goes on in its backup set, not in a new one')
         s.log(f'  layout {a.layout.kind} ({layout_source})' +
               (f'; serial {a.serial} (-s on every fastboot call, state {OUT})' if a.serial else ''))
         hold = OUT / 'HOLD'
