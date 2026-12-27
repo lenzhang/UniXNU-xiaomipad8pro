@@ -62,6 +62,7 @@ void ramps()
   sweep(2, 949);
   events({});
   sweep(2, 950);
+  COUNT(pressureProperties["gpu-temp-deci-c"] == 950);
   events({1005, 2100, 3008, 4100, 1});
   refuseLimits = true;
   sweep(2, 1050);
@@ -98,6 +99,7 @@ void ramps()
   sweep(0, 450);
   events({-1});
   COUNT(!pressureProperties.count("thermal-state"));
+  COUNT(!pressureProperties.count("hottest-cpu-deci-c") && !pressureProperties.count("gpu-temp-deci-c"));
   sweep(0, 450);
   events({});
   w.unreadable = false;
@@ -124,33 +126,71 @@ void modes()
   w.setLoad(Load::eight);
   loop(w.now + 100 * kMs);
   pressureEvents.clear();
-  for (unsigned flags : {2, 3, 1, 0, 1, 2}) {
+  auto change = [&](unsigned flags, bool guarded) {
     const bool low = flags & 1;
     in.setEnergyFlags(flags);
     const auto a = policy.step(in, w.now / kMs);
+    bool accepted = true;
     for (unsigned i = 0; i < a.n; ++i) {
       const auto &x = a.a[i];
       if (x.kind == pianopolicy::Kind::thermalProfile) {
-        COUNT(gT->callPlatformFunction(&key, false, (void *)uintptr_t(x.value), nullptr, nullptr, nullptr) == kIOReturnSuccess);
+        accepted &= gT->callPlatformFunction(&key, false, (void *)uintptr_t(x.value), nullptr, nullptr, nullptr) == kIOReturnSuccess;
         policy.profileDone(x.value, pianopolicy::Result::taken);
       } else if (x.kind == pianopolicy::Kind::gpuCeiling) {
-        COUNT(slots.set(x.client, x.value, nullptr));
+        accepted &= slots.set(x.client, x.value, nullptr);
         policy.gpuDone(x.value, pianopolicy::Result::taken, in.thermal, x.client);
       }
     }
     onePass();
-    COUNT(pressureProperties["low-power-mode"] == low);
-    COUNT(slots.effective == (low ? 342000u : 0u));
+    COUNT(accepted);
+    COUNT(pressureProperties.count("low-power-mode") && pressureProperties["low-power-mode"] == low);
+    COUNT(slots.khz[pianogpu::kCeilingPolicy] == (low ? 342000u : 0u));
+    COUNT(slots.effective == (guarded ? 160000u : low ? 342000u : 0u));
     COUNT(gT->profile_ == (low ? 1u : flags == 2 ? 3u : 2u));
     for (unsigned d = 0; d < 2; ++d) {
       const auto &ds = gT->sched_.domains[d];
-      const auto want = low ? (d ? 2246400u : 2400000u) : kMhz[d].back();
+      const auto want = guarded ? (d ? 1017600u : 748800u) : low ? (d ? 2246400u : 2400000u) : kMhz[d].back();
       COUNT(kMhz[d][ds.policy.ceiling] == want);
       COUNT(kMhz[d][schedTarget(gT->sched_, gT->sched_.domains[d], ds.policy, w.now)] == want);
     }
     events({});
-  }
+  };
+  for (unsigned flags : {2, 3, 1, 0, 1, 2}) change(flags, false);
+  // Removing the paired Energy Mode votes cannot undo an independent cap.
+  sweep(0, 440, 45000);
+  events({1005, 2021, 3008, 4100, 2});
+  COUNT(slots.set(pianogpu::kCeilingThermal, 160000, nullptr));
+  change(1, true);
+  change(2, true);
+  COUNT(slots.set(pianogpu::kCeilingThermal, 0, nullptr) && !slots.effective);
+  sweep(0, 440);
+  events({1000, 2100, 3008, 4100, 0});
+  change(2, false);
   w.setLoad(Load::none);
+}
+
+void guardCaps()
+{
+  gT->cpuPauseScheduler(w.now);
+  auto &config = gT->cpuPolicy_;
+  for (unsigned d = 0; d < 2; ++d) {
+    auto &g = gT->governor_[d];
+    const auto ceiling = [&] {
+      gT->cpuConfigureDomain(d, config);
+      return g.khz(g.ceiling(config.power));
+    };
+    config.battHeat = perf::BatteryHeat::normal;
+    config.pstate = perf::PowerState::batteryLow;
+    COUNT(ceiling() == (d ? 1958400u : 1555200u));
+    config.pstate = perf::PowerState::acWeak;
+    config.battHeat = perf::BatteryHeat::hot;
+    COUNT(ceiling() == (d ? 1958400u : 1555200u));
+    config.battHeat = perf::BatteryHeat::critical;
+    COUNT(ceiling() == kMhz[d].front());
+    config.battHeat = perf::BatteryHeat::normal;
+    COUNT(ceiling() == kMhz[d].back());
+  }
+  gT->cpuResumeScheduler(false, false);
 }
 
 void critical()
@@ -173,6 +213,7 @@ int main()
   boot();
   ramps();
   modes();
+  guardCaps();
   critical();
   COUNT(!r.failed[0]);
   if (r.failed[0]) std::puts(r.failed);

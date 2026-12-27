@@ -51,7 +51,7 @@ constexpr uint32_t cpuSpeedLimitPercent(uint32_t ceilingKhz, uint32_t maxKhz)
 struct Reading {
     Stage stage = Stage::Nominal;
     uint32_t speed = 100;
-    int32_t peak = INT32_MIN;
+    int32_t peak = INT32_MIN, gpuPeak = INT32_MIN;
 
     void raise(Stage value) { if (value > stage) stage = value; }
 
@@ -68,6 +68,7 @@ struct Reading {
                 const auto bits = tripsNow.reached(c, s);
                 const auto hit = [bits](trips::Role r) { return bits & (1u << unsigned(r)); };
                 if (trips::isGpuDie(c, s)) {
+                    if (m.fresh(c, s) && m.deci(c, s) > gpuPeak) gpuPeak = m.deci(c, s);
                     if (hit(trips::Role::second)) raise(Stage::Serious);
                     else if (hit(trips::Role::limit)) raise(Stage::Fair);
                 } else if (trips::isCpuZone(c, s)) {
@@ -100,7 +101,7 @@ class Publisher {
     const OSSymbol *warningKey = nullptr, *limitsKey = nullptr;
     int state = -1, rootState = -1;
     uint32_t warning = UINT32_MAX, speed = 0;
-    int32_t lastSkin = INT32_MIN, lastPeak = INT32_MIN;
+    int32_t lastSkin = INT32_MIN, lastPeak = INT32_MIN, lastGpu = INT32_MIN;
 
     static void temperature(IOService &owner, const char *name, int32_t value, int32_t &last)
     {
@@ -148,6 +149,7 @@ class Publisher {
     {
         temperature(owner, "skin-mC", skin.valid ? skin.milliC : INT32_MIN, lastSkin);
         temperature(owner, "hottest-cpu-deci-c", r.peak, lastPeak);
+        temperature(owner, "gpu-temp-deci-c", r.gpuPeak, lastGpu);
         const int next = valid ? int(r.stage) : -1;
         if (valid) {
             const auto warn = iopmThermalWarningLevel(r.stage);
