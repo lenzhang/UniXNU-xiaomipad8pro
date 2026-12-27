@@ -18,6 +18,7 @@
 #                "cc": xcrun clang for `arch` (arm64, or arm64e), macOS `min_os` (default 14.0), -O2 -Wall -Wextra -Werror, `cflags`,
 #                      `frameworks`; `source` (or `sources`) compiled and linked in one step, output named as dest (the linker's ad
 #                      hoc signature names the file, so the CDHash is the installed file's)
+#                "directinfer" reads source from the verified pack pinned in feeds.toml
 #                "script": `command` (an argv, run from the repository root) builds `output`; `inputs` (globs) are what the build
 #                      stamp covers: unchanged inputs, no rebuild, the same bytes and the same CDHash
 #   trust        a Mach-O's CDHash goes into the trust cache (default true; a script or plist has none)
@@ -71,8 +72,30 @@ mode = "0755"
 
 
 [[unit]]
+name = "piano-bluetooth-firmware"
+about = "tells Apple's BlueTool to leave the Bluetooth controller's firmware to the driver: it knows no file for this chip, and bluetoothd starts over after its failure"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-bluetooth/SkipBluetoothAutomaticFirmwareUpdate"
+build = "copy"
+dest = "/private/etc/bluetool/SkipBluetoothAutomaticFirmwareUpdate"
+mode = "0644"
+
+[[unit]]
+name = "piano-display-scales"
+about = "Add the five exact-eighth HiDPI backings to the built-in panel's macOS display modes"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/display/DisplayProductID-8750"
+build = "copy"
+dest = "/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-61a9/DisplayProductID-8750"
+mode = "0644"
+
+[[unit]]
 name = "piano-passd-policy"
-about = "UID 501 passd disable + bootout, applied once and never over the owner's own launchctl enable (receipt passd-policy/applied; defaults audit A8); original override restored when the unit is removed; native lacks the AppleKeyStore unlock contract (docs/userland.md)"
+about = "passd (Wallet) of UID 501: stock while the AppleKeyStore service and nfcd are there, disabled while one is absent (its payment queries would never be answered); never over the owner's own launchctl enable or disable (receipts passd-policy/{applied,original}); original override restored when the unit is removed (docs/userland.md)"
 default_on = true
 
 [[unit.file]]
@@ -82,14 +105,54 @@ dest = "/usr/local/libexec/piano-passd-policy"
 mode = "0755"
 
 [[unit]]
+name = "piano-battery-history"
+about = "Return the old desktop seed's power log services to launchd once, for Battery usage history"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/battery_history/piano-battery-history.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-battery-history"
+mode = "0755"
+
+[[unit]]
 name = "piano-boot-quiet"
-about = "receipt-backed boot storm policy for system and UID 501 jobs plus AC Power Nap; preserves Weather and widgets, restores prior policy when turned off or removed"
+about = "keeps the launchd jobs that do harm on this tablet disabled, for every account, and gives back the ones that no longer do"
 default_on = true
 
 [[unit.file]]
 source = "tooling/userland/piano-boot-quiet.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-boot-quiet.sh"
+mode = "0755"
+
+# install.sh takes piano-boot-quiet as its helper and nothing else, so the helper's lists are a unit of their own.
+[[unit]]
+name = "piano-job-lists"
+about = "the launchd jobs piano-boot-quiet keeps disabled, and the ones our earlier seeds had off that it gives back once"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/services/disabled-jobs"
+build = "copy"
+dest = "/usr/local/libexec/piano-disabled-jobs"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/userland/services/restored-jobs"
+build = "copy"
+dest = "/usr/local/libexec/piano-restored-jobs"
+mode = "0644"
+
+[[unit]]
+name = "piano-state"
+about = "Report the previous reset and current boot crashes until the desktop settles"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/state-reporter/piano-state.pl"
+build = "copy"
+dest = "/usr/local/libexec/piano-state"
 mode = "0755"
 
 [[unit]]
@@ -114,7 +177,7 @@ mode = "0644"
 # TODO(macos-27.3-ga): remove this temporary workaround after upgrading to a newer macOS release.
 [[unit]]
 name = "piano-lw-quiet"
-about = "Temporary workaround for macOS 27.3 beta login-window BTAudioRoutingRequest/audioaccessoryd spin (Owner 2026-12-10); remove after upgrading to a newer macOS release. Holds audiomxd (SIGSTOP) while nobody is logged in, continues it at login and on unload; off with piano-lw-quiet=0"
+about = "Temporary workaround for macOS 27.3 beta login-window BTAudioRoutingRequest/audioaccessoryd spin (Owner 2026-12-10); remove after upgrading to a newer macOS release. Stops audiomxd (SIGSTOP) once it is seen spinning while nobody is logged in, continues it within a second of a login and on unload; off with piano-lw-quiet=0"
 default_on = true
 
 [[unit.file]]
@@ -152,8 +215,23 @@ dest = "/usr/local/libexec/piano-data-concurrent"
 mode = "0755"
 
 [[unit]]
+name = "piano-thermald"
+about = "Publish PianoThermal pressure to ProcessInfo and mirror Low and High Power Mode to PianoPolicy"
+default_on = true
+
+[[unit.file]]
+source = "userland/piano-thermald/piano-thermald.m"
+inputs = ["userland/piano-thermald/ThermalNotifyMap.h"]
+build = "cc"
+arch = "arm64e"
+cflags = ["-fobjc-arc", "-fblocks"]
+frameworks = ["Foundation", "CoreFoundation", "IOKit"]
+dest = "/usr/local/libexec/piano-thermald"
+mode = "0755"
+
+[[unit]]
 name = "piano-policy-agent"
-about = "PianoPolicy's agent (docs/policy.md section 4): mirrors Energy Mode to machdep.piano_policy_energy, sleeps the display when closing the cover leaves the system awake, and manages the power state of background services (section 4.1); event driven"
+about = "PianoPolicy's agent (docs/policy.md section 4): sleeps the display when closing the cover leaves the system awake, and manages the power state of background services (section 4.1); event driven"
 default_on = true
 
 [[unit.file]]
@@ -164,7 +242,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-battery-saver"
-about = "on battery (macOS's own power source, debounced 30 s): the console user's animated Aerial desktop becomes the still picture of piano-still-wallpaper, processes named in battery-saver/defer go to the background band; on external power all of it comes back; Spotlight is not touched any more (a volume's indexing flag is macOS's and the owner's; an earlier version's pause receipt is put back once; defaults audit A18); kill switch /private/var/db/piano-userland/battery-saver/off; never touches the CPU/GPU performance mode (docs/policy.md section 4.2)"
+about = "on battery (macOS's own power source, debounced 30 s): processes named in battery-saver/defer go to the background band; on external power they come back; the desktop picture is not touched any more (an Aerial an earlier version replaced on battery is put back once); Spotlight is not touched any more (a volume's indexing flag is macOS's and the owner's; an earlier version's pause receipt is put back once; defaults audit A18); kill switch /private/var/db/piano-userland/battery-saver/off; never touches the CPU/GPU performance mode (docs/policy.md section 4.2)"
 default_on = true
 
 [[unit.file]]
@@ -182,6 +260,17 @@ default_on = true
 source = "tooling/userland/piano-spotlight-index.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-spotlight-index"
+mode = "0755"
+
+[[unit]]
+name = "piano-update-notices"
+about = "macOS updates cannot be installed on this tablet, so they are neither announced nor downloaded: once per Data store the two macOS update keys of /Library/Preferences/com.apple.SoftwareUpdate.plist go false and absent security data keys true; once per boot com.apple.SoftwareUpdateNotificationManager is disabled for each account that has no override of its own. softwareupdated (XProtect's data) and app updates stay macOS's"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/piano-update-notices.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-update-notices"
 mode = "0755"
 
 [[unit]]
@@ -203,7 +292,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-desktop-ux"
-about = "the safe desktop-UX daemons and agents enabled and loaded (docs/userland.md section 6d): once per boot launchctl enable + bootstrap-if-present, each entry naming its launchd label and its plist file separately, for system's com.apple.GameController.gamecontrollerd and gui/501's com.apple.GamePolicyAgent, com.apple.WindowManager.agent (plist file com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (Game Mode, Stage Manager, Notification Center, Focus); none was ever disabled by our policy, they were simply unlaunched; a missing job file is skipped; kill switch desktop-ux/off"
+about = "the safe desktop-UX daemons and agents loaded unless somebody disabled them (docs/userland.md section 6d): once per boot launchctl bootstrap-if-present, a label in launchd's disabled list stays off; each entry naming its launchd label and its plist file separately, for system's com.apple.GameController.gamecontrollerd and gui/501's com.apple.GamePolicyAgent, com.apple.WindowManager.agent (plist file com.apple.WindowManager.plist), com.apple.usernoted and com.apple.chronod (Game Mode, Stage Manager, Notification Center, Focus); none was ever disabled by our policy, they were simply unlaunched; a missing job file is skipped; kill switch desktop-ux/off"
 default_on = true
 
 [[unit.file]]
@@ -213,8 +302,30 @@ dest = "/usr/local/libexec/piano-desktop-ux"
 mode = "0755"
 
 [[unit]]
+name = "piano-account-agents"
+about = "once a boot, before anybody logs in: iCloud Drive's, shared albums', the photo library's and Find My's jobs given back once in every account whose launchd table is still the VM-era seed's; a job the user switched off stays off (tooling/userland/icloud/README.md)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/icloud/piano-account-agents.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-account-agents"
+mode = "0755"
+
+[[unit]]
+name = "piano-computer-name"
+about = "once for each Data volume: a tablet that still has the product's name gets its own, 'Xiaomi Pad 8 Pro (XXXX)', for the network and the account's device list; a name somebody gave stays (tooling/userland/icloud/README.md)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/icloud/piano-computer-name.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-computer-name"
+mode = "0755"
+
+[[unit]]
 name = "piano-icloud"
-about = "at each desktop login, as the user: iCloud Drive's, shared albums' and the photo library's jobs given back once where the VM-era seed's launchd table still has them off (a job the user switched off stays off), then one line on whether network, clock, push and the jobs of Calendar, Drive and Photos are ready (tooling/userland/icloud/README.md)"
+about = "at each desktop login, as the user: one line on whether network, clock, push and the jobs of Calendar, Drive and Photos are ready (tooling/userland/icloud/README.md)"
 default_on = true
 
 [[unit.file]]
@@ -224,8 +335,21 @@ dest = "/usr/local/libexec/piano-icloud"
 mode = "0755"
 
 [[unit]]
+name = "piano-store-apps"
+about = "at login, an app in /Applications that LaunchServices does not record at that path gets its record, so the App Store offers Open (tooling/userland/store/README.md); --check only reads"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/store/piano-store-apps.c"
+build = "cc"
+arch = "arm64"
+frameworks = ["CoreServices"]
+dest = "/usr/local/libexec/piano-store-apps"
+mode = "0755"
+
+[[unit]]
 name = "piano-swap-vm"
-about = "swap for the compressor (docs/swap.md): the APFS VM volume (role V, quota min(1.5 x hw.memsize, a tenth of the pool)) added to the macOS pool, the Data volume's container, once by install.sh's step or by the job; the job mounts it once a boot at /System/Volumes/VM so the kernel's own swap files (vm.swapfileprefix /System/Volumes/VM/swapfile) have a writable place; with no usable volume the fallback for the boot, vm.swapfileprefix=/private/var/vm/swapfile on Data; nothing on a volatile Data volume; ships on, no boot-argument switch; state piano-swap-vm/ under /private/var/db, result /private/var/run/piano-swap-vm.status"
+about = "swap for the compressor (docs/swap.md): the APFS VM volume (role V) added to the macOS pool, the Data volume's container, once by install.sh's step or by the job; the job mounts it once a boot at /System/Volumes/VM so the kernel's own swap files (vm.swapfileprefix /System/Volumes/VM/swapfile) have a writable place; with no usable volume the fallback for the boot, vm.swapfileprefix=/private/var/vm/swapfile on Data; nothing on a volatile Data volume; ships on, no boot-argument switch; state piano-swap-vm/ under /private/var/db, result /private/var/run/piano-swap-vm.status"
 default_on = true
 
 [[unit.file]]
@@ -236,7 +360,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-rotated"
-about = "PianoAuto's display rotation agent (docs/drivers/sensors.md section 5a); exits at once without the kernel argument piano-rotate"
+about = "PianoAuto's display rotation agent (docs/drivers/sensors.md section 5a) starts with rotation and touch enabled unless overridden by piano-rotate"
 default_on = true
 
 [[unit.file]]
@@ -250,11 +374,12 @@ mode = "0755"
 
 [[unit]]
 name = "piano-torch"
-about = "the rear torch from macOS (docs/drivers/torch.md section 5): sudo piano-torch on|off|toggle|status; needs PianoTorch at piano-torch=2"
+about = "Piano Monitor flashlight and piano-torch on [MA [SECONDS]] | off | toggle | status for the console user or root"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-torch/piano-torch.c"
+inputs = ["tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-torch/piano-torch-args.h"]
 build = "cc"
 arch = "arm64"
 frameworks = ["IOKit", "CoreFoundation"]
@@ -305,7 +430,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-usbc"
-about = "the USB-C dock's live switches (docs/drivers/usb-host.md; PianoPower's connector arbiter): sudo piano-usbc state|arm NAME [LEASE_S]|set SWITCH VALUE|renew|keep|off|reset|arms drives machdep.piano_usbc.*; a command-line tool (POSIX sh), inert without the node and without the arms' boot structure"
+about = "the USB-C display's live switches and the port's state (docs/drivers/usb-host.md; PianoPower's connector arbiter): sudo piano-usbc state|arm NAME [LEASE_S]|set SWITCH VALUE|renew|keep|off|reset|arms drives machdep.piano_usbc.*; a command-line tool (POSIX sh), inert without the node and without the arms' boot structure"
 default_on = true
 
 [[unit.file]]
@@ -332,7 +457,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-pmset-defaults"
-about = "the recommended pmset timers (docs/policy.md section 7) set once per power source, unless the owner set that source's timers first"
+about = "seeds AC idle timers unless the owner set them first. Leaves battery settings alone (docs/policy.md section 7)"
 default_on = true
 
 [[unit.file]]
@@ -343,13 +468,14 @@ mode = "0755"
 
 [[unit]]
 name = "piano-keepawake"
-about = "no idle sleep while the tablet is worked on over USB (docs/userland.md section 6a): PreventUserIdleSystemSleep only on external power with the USB debug link up (PianoUsbNet's IOLinkStatus), nothing on battery or without the link; the cover, the power key and pmset sleepnow still sleep it; /private/var/piano/keepawake.force keeps the old caffeinate -dims behaviour, keepawake.display adds the display; retires the hand-installed com.unixnu.piano.keepawake job once, its plist copied to /private/var/db/piano-keepawake/legacy/"
+about = "no idle sleep while the tablet is worked on over USB (docs/userland.md section 6a): PreventUserIdleSystemSleep only on external power with a debug session on the USB link (PianoUsbNet up, and a connection, traffic or the USB console in the last 30 min), nothing on battery, without the link or on a Mac that only charges; the cover, the power key and pmset sleepnow still sleep it; /private/var/piano/keepawake.force keeps the old caffeinate -dims behaviour, keepawake.display adds the display; retires the hand-installed com.unixnu.piano.keepawake job once, its plist copied to /private/var/db/piano-keepawake/legacy/"
 default_on = true
 
 [[unit.file]]
 source = "tooling/native/piano-keepawake/piano-keepawake.c"
 build = "cc"
-inputs = ["tooling/native/piano-keepawake/KeepAwakePolicy.h", "tooling/native/piano-keepawake/LegacyJob.h"]
+inputs = ["tooling/native/piano-keepawake/DebugSession.h", "tooling/native/piano-keepawake/KeepAwakePolicy.h",
+          "tooling/native/piano-keepawake/LegacyJob.h"]
 arch = "arm64"
 frameworks = ["IOKit", "CoreFoundation"]
 dest = "/usr/local/libexec/piano-keepawake"
@@ -357,7 +483,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-power-settings"
-about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), cover close on power (display off | sleep), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _lid_sleep_ac / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so the pane and PianoMonitor read it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
+about = "the cover and power-button choices (docs/policy.md section 13): cover close on battery (sleep | display off), power button short press (display off and lock | sleep), stored in /Library/Preferences/com.unixnu.piano.plist (only the choices that were made; without one a cover value from the boot arguments or sysctl stays) and applied to PianoPolicy's live sysctls (machdep.piano_policy_lid_sleep_batt / _powerkey_action); serves the power key's display-off request (pmset displaysleepnow, written back to machdep.piano_policy_display_sleep_served) and the Mach service com.unixnu.piano.power-settings (root or admin peers) that the settings pane writes through; without PianoPolicy's 2026-11-29 sysctls it only retries once a minute. It also owns the OS switch's boot flag (firmware/selector/bootflag.h): the service reads machdep.piano_bootflag (root-only both ways, so the pane and PianoMonitor read it here) and writes a whitelisted request as root - 1..8 valid, 9/10 (once-/default-Windows) reserved with the reserved note, anything else refused - and only when the boot argument piano-bootflag-write=1 is set, mapping the kext's EPERM refusal and the other errno/kext refusals to a status the client surfaces (the restart itself is the client's job, shutdown -r now)"
 default_on = true
 
 [[unit.file]]
@@ -449,7 +575,7 @@ mode = "0755"
 
 [[unit]]
 name = "piano-monitor-app"
-about = "PianoMonitor.app (/Applications, LSUIElement, arm64, ad hoc, shown as 'Piano Monitor'; tooling/native/piano-monitor-app): a menu-bar item 'CPU 2.7 GHz · GPU 607 · 41°C · 8.2 W' (the segments are toggles), a popover with the live values and 5-minute sparklines (CPU/GPU MHz, skin temp, system watts) and machdep.piano_policy, a launch-at-login toggle (SMAppService), and a '重启到 / Restart into' section (macOS / HyperOS / Ubuntu, once and default) that writes the OS switch's boot-flag request through the piano-power-settings Mach service (firmware/selector/bootflag.h; the byte is root-only both ways so the app never touches a sysctl), confirms, and restarts with its own /sbin/shutdown -r now - the section is disabled with a hint when the daemon is absent and a refused write (piano-bootflag-write=0, a reserved request) surfaces a clean alert; the same parsers and sources as piano-top (its binary must be trusted: the unit puts the CDHash in the boot trust cache; stage.py computes it)"
+about = "Piano Monitor shows live metrics, graphs, quick controls and installed startup systems. The power service handles confirmed restarts. The app uses SMAppService for launch at login."
 default_on = true
 
 [[unit.file]]
@@ -458,7 +584,11 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/MacOS/PianoMonitor"
 mode = "0755"
 
@@ -474,7 +604,11 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/PkgInfo"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/PkgInfo"
 mode = "0644"
 trust = false
@@ -485,8 +619,92 @@ command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-m
 output = "out/piano-monitor-app/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
 inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
           "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
-          "tooling/native/piano-monitor-app/Info-app.plist"]
+          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
 dest = "/Applications/PianoMonitor.app/Contents/_CodeSignature/CodeResources"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/AppIcon.icns"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/AppIcon.icns"
+staged = "files/piano-monitor-app/Resources/AppIcon.icns"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/xiaohongshu-avatar.png"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/xiaohongshu-avatar.png"
+staged = "files/piano-monitor-app/Resources/xiaohongshu-avatar.png"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/follow-xiaohongshu.png"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/follow-xiaohongshu.png"
+staged = "files/piano-monitor-app/Resources/follow-xiaohongshu.png"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/status-profile.json5"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/status-profile.json5"
+staged = "files/piano-monitor-app/Resources/status-profile.json5"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/en.lproj/Localizable.strings"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/en.lproj/Localizable.strings"
+staged = "files/piano-monitor-app/Resources/en.lproj/Localizable.strings"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "copy"
+source = "tooling/native/piano-monitor-app/Panel/zh-Hans.lproj/Localizable.strings"
+dest = "/Applications/PianoMonitor.app/Contents/Resources/zh-Hans.lproj/Localizable.strings"
+staged = "files/piano-monitor-app/Resources/zh-Hans.lproj/Localizable.strings"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/Resources/VERSION"
+inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
+          "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
+          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
+dest = "/Applications/PianoMonitor.app/Contents/Resources/VERSION"
+staged = "files/piano-monitor-app/Resources/VERSION"
+mode = "0644"
+trust = false
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-monitor-app/build-app.sh", "out/piano-monitor-app"]
+output = "out/piano-monitor-app/PianoMonitor.app/Contents/Resources/NOTICE"
+inputs = ["tooling/native/piano-monitor-app/build-app.sh", "tooling/native/piano-monitor-app/PianoMonitorApp.swift",
+          "tooling/native/piano-monitor-app/MonitorCore.swift", "tooling/native/piano-monitor-app/LoginItems.swift",
+          "tooling/native/piano-torch/TorchCommands.swift", "tooling/native/piano-torch/TorchPanel.swift",
+          "tooling/native/piano-torch/piano-torch-client.h", "tooling/native/piano-monitor-app/Info-app.plist",
+          "tooling/native/piano-monitor-app/Panel/*", "tooling/native/piano-monitor-app/Panel/*.lproj/*.strings", "VERSION",
+          "tooling/native/piano-power-settings/PowerSettingsModel.h",
+          "userland/piano-startup-disk/Sources/StartupDiskCore/*.swift"]
+dest = "/Applications/PianoMonitor.app/Contents/Resources/NOTICE"
+staged = "files/piano-monitor-app/Resources/NOTICE"
 mode = "0644"
 trust = false
 
@@ -502,8 +720,30 @@ dest = "/usr/local/libexec/piano-keyboard-type"
 mode = "0755"
 
 [[unit]]
+name = "piano-setup-pages"
+about = "once macOS is set up, an account made later and every account after a change of macOS go straight to the desktop: Setup Assistant's managed preference names all its pages (SkipSetupItems = All), with the flag that keeps the file at a start; pages set by a file of somebody else or by a configuration profile stay theirs; taken back by --remove when the unit goes"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/account-setup/piano-setup-pages.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-setup-pages"
+mode = "0755"
+
+[[unit]]
+name = "piano-securetoken"
+about = "an account (UID 501) that an earlier installer kept out of SecureToken may have one once the running kernel's keystore makes them: removes the ';DisabledTags;SecureToken' mark from its AuthenticationAuthority, once a boot, nothing else"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/piano-securetoken.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-securetoken"
+mode = "0755"
+
+[[unit]]
 name = "piano-still-wallpaper"
-about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): writes absent wallpaper choices and replaces our earlier UniXNU Still/generated choices; an Aerial desktop or login-picture choice is replaced ONCE per account (stamp in /private/var/piano/still-wallpaper-aerial-migrated, WallpaperAerialsExtension crashes), an Aerial picked again later is kept; other user pictures are never touched; no software video decode"
+about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): writes absent wallpaper choices and replaces our earlier UniXNU Still/generated choices; every other choice, an Aerial too, is the user's and never touched"
 default_on = true
 
 [[unit.file]]
@@ -568,6 +808,43 @@ dest = "/usr/local/libexec/piano-brightness-sync"
 mode = "0755"
 
 [[unit]]
+name = "piano-pen-rate"
+about = "Keep the selected panel rate during built-in pen proximity. PianoHelper runs this in the desktop session."
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-pen/piano-pen-rate.c"
+build = "cc"
+arch = "arm64"
+frameworks = ["CoreFoundation", "CoreGraphics", "IOKit"]
+dest = "/usr/local/libexec/piano-pen-rate"
+mode = "0755"
+
+[[unit]]
+name = "piano-pen"
+about = "the Focus Pen in the desktop (tooling/native/piano-pen/README.md): piano-pen-agent, a task of PianoHelper, tells the touch screen whether the pen lies on its charger and brings the cursor to the panel when the pen comes near it; piano-pen shows how far the pen got and keeps the user's choice"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-pen/piano-pen-agent.m"
+build = "cc"
+inputs = ["tooling/native/piano-pen/PenSession.h"]
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["AppKit", "IOKit"]
+dest = "/usr/local/libexec/piano-pen-agent"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-pen/piano-pen.c"
+build = "cc"
+inputs = ["tooling/native/piano-pen/PenSession.h"]
+arch = "arm64"
+frameworks = ["CoreFoundation", "IOKit"]
+dest = "/usr/local/bin/piano-pen"
+mode = "0755"
+
+[[unit]]
 name = "piano-osk"
 about = "the on-screen keyboard (docs/on-screen-keyboard.md; from the sister tablet port, tooling/native/piano-osk/NOTICE): without the cover's or an external keyboard PianoTouchKeyboard, an input method of the palette kind, rises when a text field takes the focus and types as a HID keyboard; at the login window and on the lock screen it is the system's Accessibility Keyboard. piano-osk, a task of PianoHelper in both sessions, decides which"
 default_on = true
@@ -624,6 +901,19 @@ staged = "files/piano-osk/PianoTouchKeyboard.app/Contents/Resources/zh-Hans.lpro
 mode = "0644"
 
 [[unit]]
+name = "piano-panel-rate"
+about = "the built-in panel's refresh rate where macOS has no choice of the user's: WindowServer starts every new combination of displays at the panel's highest rate (144 Hz), this agent starts it at 120 Hz or at the rate the panel had when a display came or went, once per combination; a rate picked in System Settings stays (from the sister tablet port, tooling/native/piano-panel-rate/UPSTREAM)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-panel-rate/piano-panel-rate.c"
+build = "cc"
+arch = "arm64"
+frameworks = ["CoreFoundation", "CoreGraphics", "ColorSync"]
+dest = "/usr/local/libexec/piano-panel-rate"
+mode = "0755"
+
+[[unit]]
 name = "piano-wifi-supplicant"
 about = "the WPA2-Personal key handshake of PianoWifi's station over its 802.1X port (docs/drivers/wifi.md section 13.7): reads the root-only join profile, answers the four-way and group handshakes, hands the keys to the kext and opens the port; logs states and lengths only"
 default_on = true
@@ -663,8 +953,39 @@ dest = "/usr/local/libexec/piano-mic-probe"
 mode = "0755"
 
 [[unit]]
+name = "piano-bt-probe"
+about = "Bluetooth from a shell: --status, --power 0|1, --scan SECONDS, --paired, --pair ADDR, --connect ADDR, --unpair ADDR, --le-connect NAME-OR-ID, --tone HZ SECONDS [ADDR], and the test-peer modes (docs/drivers/bluetooth.md 8.9 and 8.10); signed ad hoc with com.apple.private.tcc.allow = [kTCCServiceBluetoothAlways, kTCCServiceListenEvent], so AMFI runs it only once its CDHash is in the boot's trust cache"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-bluetooth/build.sh", "out/piano-bt-probe"]
+output = "out/piano-bt-probe/piano-bt-probe"
+inputs = ["tooling/native/piano-bluetooth/build.sh", "tooling/native/piano-bluetooth/probe.m",
+          "tooling/native/piano-bluetooth/probe-util.h", "tooling/native/piano-bluetooth/piano-bt-probe.entitlements"]
+dest = "/usr/local/libexec/piano-bt-probe"
+mode = "0755"
+
+[[unit]]
+name = "piano-vm"
+about = "run one arm64 Linux guest under the stock Gunyah hypervisor through PianoGunyah: virtio console, disk and network; --m MiB, -c vCPUs, -r read-only disk, -a kernel arguments Image disk.img (docs/drivers/gunyah.md); root only, signed ad hoc so its CDHash is in the trust cache"
+default_on = true
+
+[[unit.file]]
+build = "script"
+command = ["bash", "tooling/native/piano-vm/build.sh", "out/piano-vm"]
+output = "out/piano-vm/piano-vm"
+inputs = ["tooling/native/piano-vm/build.sh", "tooling/native/piano-vm/piano-vm.c",
+          "tooling/native/piano-vm/Devices.h", "tooling/native/piano-vm/GuestTree.h",
+          "tooling/native/piano-vm/Virtio.h", "tooling/native/piano-vm/tests/run.sh",
+          "tooling/native/piano-vm/tests/devices_host.c", "tooling/native/piano-vm/tests/virtio_host.c",
+          "package/PianoGunyah/PianoGunyahClient.h"]
+dest = "/usr/local/bin/piano-vm"
+mode = "0755"
+
+[[unit]]
 name = "piano-wifi-join"
-about = "native Wi-Fi profile provisioning and one CoreWLAN fallback after airportd adopts the interface; fallback requires a fresh SET20"
+about = "native Wi-Fi profile provisioning and a CoreWLAN fallback after airportd adopts the interface; waits for late services, and ends with the join or with another request"
 default_on = true
 
 [[unit.file]]
@@ -756,8 +1077,19 @@ dest = "/usr/local/libexec/piano-first-login"
 mode = "0755"
 
 [[unit]]
+name = "piano-airdrop-defaults"
+about = "once a boot: AirDrop's pairing codes (PINPairingAirDrop in /Library/Preferences/com.apple.Sharing) are off unless somebody set them, so a device of the same Apple Account is recognized by the account's certificate; a value that is there stands, other keys stay (tooling/userland/airdrop)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/airdrop/piano-airdrop-defaults.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-airdrop-defaults"
+mode = "0755"
+
+[[unit]]
 name = "piano-airplay-420"
-about = "the AirPlay 4:2:0 preferences merged with defaults at boot into /Library/Preferences/com.apple.airplay, each of the three keys set to false unless already false, other keys kept. The SM8750 Qualcomm Iris VPU supports 4:2:0 only and rejects 4-tile 4:4:4 HEVC ('444f') with -12910 (kVTVideoDecoderUnsupportedDataFormatErr). The keys receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices make AirPlay IN/OUT negotiate 4:2:0 without binary patches"
+about = "PianoHelper merges four system AirPlay preferences at boot and on a script upgrade. The Iris encoder sends 4:2:0. Set senderSupports4k60444 to integer 0 and keep receiverSupports444, AVConfBasedMirroringReceiverAllowAllDevices and AVConfBasedMirroringSenderAllowAllDevices false. Preserve all other keys in /Library/Preferences/com.apple.airplay."
 default_on = true
 
 [[unit.file]]
@@ -765,6 +1097,52 @@ source = "tooling/userland/piano-airplay-420.sh"
 build = "copy"
 dest = "/usr/local/libexec/piano-airplay-420"
 mode = "0755"
+
+[[unit]]
+name = "piano-screen-sharing"
+about = "once a boot, hostSettings/preventHighPerformanceConnections in /Library/Preferences/com.apple.ScreenSharingServer: Screen Sharing offers viewers Standard mode only, because High Performance needs an HEVC 4:4:4 encoder and the tablet's does 4:2:0; every other key is kept, and whether sharing is on and who may connect is not touched"
+default_on = true
+
+[[unit.file]]
+source = "tooling/userland/piano-screen-sharing.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-screen-sharing"
+mode = "0755"
+
+[[unit]]
+name = "piano-update"
+about = "the tablet's self-update from the home server (docs/tablet-update.md): check, install, previous and setup on the command line and for Piano Monitor; its startup task confirms to the boot guard that this version reached the desktop, and puts a new version's userland in place"
+default_on = true
+
+[[unit.file]]
+source = "tooling/update/piano-update.sh"
+build = "copy"
+dest = "/usr/local/bin/piano-update"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/update/install-pack.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/install-pack.sh"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/update/updater.py"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/updater.py"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/update/package.py"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/package.py"
+mode = "0644"
+
+[[unit.file]]
+source = "tooling/update/enhancement.py"
+build = "copy"
+dest = "/usr/local/libexec/piano-update/enhancement.py"
+mode = "0644"
 
 [[unit]]
 name = "piano-iconcache-sync"
@@ -778,6 +1156,61 @@ dest = "/usr/local/libexec/piano-iconcache-sync"
 mode = "0755"
 
 
+[[unit]]
+name = "piano-ane-helper"
+about = "The neural engine: answers PianoAne's clients (Live Text, Copy Subject, Core ML) with the DSP's matrix and vector units, and with the system's own CPU runtime for what those do not cover. It offers an engine only after the DSP has computed three proof programs as the CPU does; until then, and without a DSP, clients see a Mac without a neural engine. Switch: the file /private/var/db/piano-ane-disabled (docs/drivers/ane.md)"
+default_on = true
+
+[[unit.file]]
+build = "directinfer"
+source = "piano-ane/piano-aned-helper"
+dest = "/usr/local/libexec/piano-aned-helper"
+mode = "0755"
+
+[[unit.file]]
+build = "directinfer"
+source = "piano-ane/piano-ane-cpu"
+dest = "/usr/local/libexec/piano-ane-cpu"
+mode = "0755"
+
+[[unit.file]]
+build = "directinfer"
+source = "piano-ane/piano-ane-dsp"
+dest = "/usr/local/libexec/piano-ane-dsp"
+mode = "0755"
+
+# The DSP's side, beside the stock files of unit piano-npu-dsp (stage.py add_npu_runtime) where PianoFastrpc looks for libraries. Our own
+# code, from the DirectInfer pack; not a Mach-O, so nothing of it is in the trust cache.
+[[unit.file]]
+build = "directinfer"
+source = "piano-ane/libpiano_npu_skel.so"
+dest = "/private/var/piano/npu-dsp/libpiano_npu_skel.so"
+mode = "0644"
+trust = false
+
+[[unit]]
+name = "piano-fastrpc-tools"
+about = "DirectInfer FastRPC library and diagnostics"
+default_on = true
+
+[[unit.file]]
+build = "directinfer"
+source = "fastrpc/libcdsprpc.dylib"
+dest = "/usr/local/libexec/piano-fastrpc/libcdsprpc.dylib"
+mode = "0755"
+
+[[unit.file]]
+build = "directinfer"
+source = "fastrpc/piano-fastrpc-hello"
+dest = "/usr/local/libexec/piano-fastrpc/piano-fastrpc-hello"
+mode = "0755"
+
+[[unit.file]]
+build = "directinfer"
+source = "fastrpc/piano-fastrpc-dspqueue"
+dest = "/usr/local/libexec/piano-fastrpc/piano-fastrpc-dspqueue"
+mode = "0755"
+
 # Every startup task is a child of these two launchd jobs (docs/startup-jobs.md). A new task is one row of tasks.h and its program's unit.
 [[unit]]
 name = "piano-helper"
@@ -786,7 +1219,7 @@ default_on = true
 
 [[unit.file]]
 source = "tooling/userland/startup-jobs/PianoHelper.c"
-inputs = ["tooling/userland/startup-jobs/tasks.h", "tooling/userland/startup-jobs/relay.h"]
+inputs = ["tooling/userland/startup-jobs/PianoSupport.c", "tooling/userland/startup-jobs/tasks.h", "tooling/userland/startup-jobs/relay.h"]
 build = "cc"
 arch = "arm64"
 dest = "/usr/local/libexec/PianoHelper"
@@ -803,3 +1236,100 @@ source = "tooling/userland/startup-jobs/com.unixnu.piano-session.plist"
 build = "copy"
 dest = "@startup/LaunchAgents/com.unixnu.piano-session.plist"
 mode = "0644"
+
+
+[[unit]]
+name = "piano-boot-switch"
+about = "Select an installed OS for the next boot and acknowledge arrival at LoginWindow"
+default_on = true
+
+[[unit.file]]
+source = "tooling/switch/boot-switch.c"
+build = "cc"
+arch = "arm64"
+dest = "/usr/local/bin/boot-switch"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/switch/org.unixnu.piano.boot-healthy.plist"
+build = "copy"
+dest = "@startup/LaunchAgents/org.unixnu.piano.boot-healthy.plist"
+mode = "0644"
+
+[[unit]]
+name = "piano-bench"
+about = "commands that measure: where a shown frame's time went (piano-bench, from the drivers' timeline rings), CPU, memory, storage and Metal timing, scripted drags; none runs by itself (tooling/benchmarks/README.md)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/benchmarks/piano-bench.c"
+inputs = ["tooling/benchmarks/FrameTraceAnalyze.h", "package/include/PianoFrameTrace.h"]
+build = "cc"
+arch = "arm64"
+frameworks = ["CoreFoundation", "CoreGraphics", "IOKit"]
+dest = "/usr/local/bin/piano-bench"
+mode = "0755"
+
+[[unit.file]]
+sources = ["tooling/benchmarks/metal/MetalDevice.mm", "tooling/benchmarks/metal/Benchmark.mm"]
+inputs = ["tooling/benchmarks/metal/*.h"]
+build = "cc"
+arch = "arm64"
+min_os = "26.0"
+cflags = ["-fobjc-arc", "-std=c++20", "-lc++"]
+frameworks = ["CoreVideo", "Foundation", "IOKit", "IOSurface", "Metal", "QuartzCore"]
+dest = "/usr/local/bin/piano-metal-bench"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/perf-suite/cpu_mem_bw.c"
+build = "cc"
+arch = "arm64"
+cflags = ["-O3"]
+dest = "/usr/local/bin/piano-mem-bw"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/perf-suite/gpu_microbench.mm"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc", "-std=c++17", "-lc++"]
+frameworks = ["Foundation", "Metal", "OpenCL"]
+dest = "/usr/local/bin/piano-gpu-microbench"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/stage4-native-metal/probes/pixel_regression.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["AppKit", "CoreImage", "Foundation", "IOSurface", "Metal", "QuartzCore"]
+dest = "/usr/local/bin/piano-pixel-regression"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/perf-suite/real_mouse_drag.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Cocoa", "CoreGraphics"]
+dest = "/usr/local/bin/piano-mouse-drag"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/frame-pacing/native_window_drag.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Cocoa", "CoreVideo", "QuartzCore"]
+dest = "/usr/local/bin/piano-window-drag"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/benchmarks/snapdragon-hackintosh/tools/frame-pacing/auto_safari_drag.m"
+build = "cc"
+arch = "arm64"
+cflags = ["-fobjc-arc"]
+frameworks = ["Cocoa", "Carbon", "CoreGraphics", "CoreVideo", "QuartzCore"]
+dest = "/usr/local/bin/piano-safari-drag"
+mode = "0755"
