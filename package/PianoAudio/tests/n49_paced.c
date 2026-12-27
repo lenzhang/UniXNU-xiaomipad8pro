@@ -13,7 +13,7 @@ static unsigned base_pulls;
 
 static void ready(void *ctx, uint32_t epoch, uint64_t host)
 {
-    CHECK(live.pump.returned == AUDIO_LIVE_DEPTH && host <= live.rx_time);
+    CHECK(!sh.out.data && live.pump.returned == AUDIO_LIVE_DEPTH && host <= live.rx_time);
     CHECK(!ready_count || host > last);
     ++ready_count;
     base_pulls = pulls;
