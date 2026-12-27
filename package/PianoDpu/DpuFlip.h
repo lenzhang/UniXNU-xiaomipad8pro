@@ -222,7 +222,8 @@ struct Need {
 inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
 {
   if (u.modifier != kQcomCompressed || (r.format != kFourccBgra && r.format != kFourccLosslessBgra)) return {kPianoDpuFlipFormat};
-  if (r.planes != 2) return {kPianoDpuFlipPlanes};
+  // Only the named data and flag planes are fetched. Auxiliary metadata is inert.
+  if (r.planes < 2) return {kPianoDpuFlipPlanes};
   if (r.width < kPanelWidth || r.height < kPanelHeight || r.width > UINT16_MAX || r.height > UINT16_MAX)
     return {kPianoDpuFlipSize};
   const auto align = [](uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); };

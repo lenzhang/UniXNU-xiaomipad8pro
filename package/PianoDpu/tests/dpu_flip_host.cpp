@@ -4668,6 +4668,10 @@ static void testUbwcAdmission()
   invalid([](auto &u) { --u.plane.metaBytes; }, kPianoDpuFlipSize);
   invalid([](auto &u) { --u.plane.dataBytes; }, kPianoDpuFlipSize);
   invalid([](auto &u) { u.flip.planes = 1; }, kPianoDpuFlipPlanes);
+  auto auxiliary = valid;
+  auxiliary.flip.planes = 3;
+  auxiliary.flip.size += 16;
+  CHECK(checkSurface(auxiliary.flip, kUbwcVersion, &auxiliary.plane).bytes == kUbwcBytes);
   invalid([](auto &u) { u.flip.format = kFourcc420v; }, kPianoDpuFlipFormat);
   invalid([](auto &u) { u.flip.width = UINT64_MAX; }, kPianoDpuFlipSize);
   invalid([](auto &u) { u.flip.height = UINT64_MAX; }, kPianoDpuFlipSize);

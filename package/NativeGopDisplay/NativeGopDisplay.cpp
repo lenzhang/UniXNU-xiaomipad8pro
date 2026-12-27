@@ -4604,7 +4604,7 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
     // Snapshot the same raw slot and readiness as the job. A later swap
     // may replace it while this job waits for a producer or for panel wake.
     const auto videoSlot = roleMapped && !fExternal ? fRoles.videoSlot() : gopcompose::LayerRoles::kNoSlot;
-    const bool videoEdge = fPipe.videoSlot != videoSlot;
+    bool videoEdge = fPipe.videoSlot != videoSlot;
     for (unsigned i = gopcompose::kFirstPassThroughSlot; i < gopcompose::kLayers; ++i) {
         auto &input = fSwapTimeline->underlay[i];
         if (fRoles.role(i) != gopcompose::SlotKind::video) {
@@ -4620,7 +4620,14 @@ void NativeGopDisplay::prepareProgrammed(IOMFBSwapIORequest *swap, uint8_t rawCh
             memcpy(&input.source, data + kSwapLayerSourceRect + 16 * i, sizeof(Rect));
             memcpy(&input.destination, data + kSwapLayerDestRect + 16 * i, sizeof(Rect));
         }
-        input.ready = (uint8_t(fRoles.kind[i]) & gopcompose::LayerRoles::kReady) != 0;
+        const bool ready = (uint8_t(fRoles.kind[i]) & gopcompose::LayerRoles::kReady) != 0;
+        if (ready && !input.ready && input.surface) {
+            // The family can signal a retained decoder slot without sending
+            // its IOSurface or crop again. Snapshot the completed revision.
+            input.seed = ioSurfaceUnlockSeed(static_cast<const IOSurface *>(input.surface));
+            if (i == videoSlot) videoEdge = true;
+        }
+        input.ready = ready;
     }
     gopcompose::LayerChange change;
     auto &job = fSwapTimeline->programmed;
