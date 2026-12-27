@@ -310,5 +310,6 @@ def main(t):
     sys.exit(1 if fails else 0)
 
 
-with tempfile.TemporaryDirectory(prefix='packsel-') as work:
-    main(work)
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory(prefix='packsel-') as work:
+        main(work)

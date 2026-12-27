@@ -81,6 +81,11 @@ class Plans(unittest.TestCase):
                     plan.read_gpt(bytes(torn), new_tail)
             with self.assertRaisesRegex(ValueError, 'differ'):              # written half
                 plan.read_gpt(head, new_tail)
+            half_head, half_tail = new_head[:3 * B] + head[3 * B:], new_tail[:3 * B] + tail[3 * B:]
+            for pair, whole in (((head, new_tail), table), ((head, half_tail), table), ((half_head, new_tail), new), ((new_head, half_tail), new)):
+                self.assertEqual(plan.read_either(*pair), whole)            # the primary when it is whole, else the backup copy
+            with self.assertRaisesRegex(ValueError, 'both copies'):
+                plan.read_either(half_head, half_tail)
 
     def test_the_guard_partition_moves_nothing_of_an_installed_table(self):
         for blocks, head, tail, table in self.each():

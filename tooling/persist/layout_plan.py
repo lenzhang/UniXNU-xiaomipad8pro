@@ -30,7 +30,6 @@ MIB = 1024 ** 2
 GIB = 1024 ** 3
 ALIGN = pad.ALIGN
 DISK = '/dev/disk/internal'   # the installation environment links it to LUN 0
-ESP_GIB = pad.ESP_BLOCKS // pad.GIB
 ESP_LABEL = 'PIANOESP'        # build-esp.py LABEL
 ESP_NAME, NVRAM_NAME, MACOS_NAME = 'esp', pad.NVRAM_NAME, 'macos_data'
 LINUX_NAME, SHARED_NAME = 'linux_rootfs', 'shared_data'
@@ -153,6 +152,31 @@ def _guid(raw):
     return str(uuid.UUID(bytes_le=bytes(raw))).upper()
 
 
+def read_either(head, tail):
+    """The table of a disk one of whose copies a cut write may have damaged or left behind: the primary's, else the backup's."""
+    blank = bytes(SECTOR)
+    for source in ('primary', 'backup'):
+        # A copy describes itself; the other one is made from it.
+        if source == 'primary':
+            other = bytearray(tail[-5 * SECTOR:])
+            fields = bytearray(head[SECTOR:2 * SECTOR])
+            other[:4 * SECTOR] = head[2 * SECTOR:6 * SECTOR]
+            struct.pack_into('<QQ', fields, 24, *struct.unpack_from('<QQ', fields, 24)[::-1])
+            struct.pack_into('<Q', fields, 72, struct.unpack_from('<Q', fields, 24)[0] - 4)
+            other[4 * SECTOR:] = _sealed(fields)
+            pair = head, bytes(other)
+        else:
+            fields = bytearray(tail[-SECTOR:])
+            struct.pack_into('<QQ', fields, 24, *struct.unpack_from('<QQ', fields, 24)[::-1])
+            struct.pack_into('<Q', fields, 72, 2)
+            pair = blank + _sealed(fields) + tail[-5 * SECTOR:-SECTOR], tail
+        try:
+            return read_gpt(*pair)
+        except ValueError as error:
+            problem = error
+    raise ValueError(f'both copies of the GPT are damaged ({problem})')
+
+
 def _copy(block, blob, lba, other, entries_lba):
     """(fields the two copies share, the entries) of one copy whose header is BLOCK, both CRCs and its place on the disk checked."""
     signature, revision, size, crc, reserved, at, alternate, first, last, guid, entries, count, entry, entries_crc = HEADER.unpack_from(block)
@@ -162,6 +186,13 @@ def _copy(block, blob, lba, other, entries_lba):
          f'the GPT header at sector {lba} describes another disk')
     need(zlib.crc32(blob) == entries_crc, f'the GPT entries at sector {entries_lba} are damaged')
     return (first, last, guid), blob
+
+
+def _sealed(header):
+    header = bytearray(header)
+    struct.pack_into('<I', header, 16, 0)
+    struct.pack_into('<I', header, 16, zlib.crc32(header[:HEADER.size]))
+    return bytes(header)
 
 
 def read_gpt(head, tail):
@@ -283,7 +314,7 @@ def plan(table, layout, sizes=None):
         need(type(gib) is int and gib >= LEAST_GIB[system], f'{system} needs at least {LEAST_GIB[system]} GiB')
     user = replace(table.parts[KEPT], last=pad.USERDATA_FIRST + wanted['android'] * pad.GIB - 1)
     esp_first = pad.align8(user.last + 1)
-    macos_first = esp_first + ESP_GIB * pad.GIB
+    macos_first = esp_first + pad.ESP_BLOCKS
     after = sum(wanted.get(system, 0) for system in ('linux', 'shared')) * pad.GIB
     end = (table.last + 1 - pad.TAIL_MIN) // ALIGN * ALIGN   # what the reserved tail leaves, on the partition grid
     macos_blocks = end - after - macos_first
@@ -291,7 +322,7 @@ def plan(table, layout, sizes=None):
          f'macOS needs at least {LEAST_GIB["macos"]} GiB; these sizes leave it {max(0, macos_blocks) // pad.GIB}')
     parts = table.parts[:KEPT] + [user]
     cursor = esp_first
-    for name, blocks in ((ESP_NAME, ESP_GIB * pad.GIB), (MACOS_NAME, macos_blocks), (LINUX_NAME, wanted.get('linux', 0) * pad.GIB),
+    for name, blocks in ((ESP_NAME, pad.ESP_BLOCKS), (MACOS_NAME, macos_blocks), (LINUX_NAME, wanted.get('linux', 0) * pad.GIB),
                          (SHARED_NAME, wanted.get('shared', 0) * pad.GIB)):
         if blocks:
             parts.append(_made(table, len(parts) + 1, cursor, blocks, name))

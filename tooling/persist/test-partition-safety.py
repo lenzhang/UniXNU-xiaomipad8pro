@@ -197,7 +197,7 @@ class PartitionSafety(unittest.TestCase):
             with self.assertRaisesRegex(maint.Stop, 'backup GPT read back'):
                 maint.gpt_step(self.s)
         self.s.t.assert_called_once_with('write', 'gpt-tail.bin', 'fixture-disk', maint.TAIL_LBA, B)
-        self.s.save.assert_not_called()
+        self.s.save.assert_called_once_with(gpt_writing=True)      # the set of before the write stays the one to go back to
 
     def test_gpt_resumes_checks_after_both_copies_were_written(self):
         self.s.state['gpt_state'] = 'new'  # A separate map can already have recorded both on-disk hashes.
@@ -310,15 +310,19 @@ class SelectorWriteSafety(unittest.TestCase):
     def test_exact_partition_is_the_only_write_and_readback_must_match(self):
         maint.boot_a_step(self.s)
         self.s.t.assert_any_call('write', 'boot.img', 'sde13', 0, maint.MiB, timeout=600)
-        self.assertEqual([c.args[0] for c in self.s.t.call_args_list], ['write', 'peek'])
-        self.assertEqual(self.s.save.call_args_list, [call(selector_write_sha256=self.digest),
-                                                     call(boot_a_written=self.digest)])
+        self.assertEqual([c.args[0] for c in self.s.t.call_args_list], ['write'])
+        self.assertEqual(self.s.save.call_args_list, [call(selector_write_sha256=self.digest), call(boot_a_writing=self.digest),
+                                                     call(boot_a_written=self.digest, boot_a_writing=None)])
         self.s.save.reset_mock()
+        self.s.restore = Mock()
         self.s.region_sha.side_effect = [sha(self.old), common.ANDROID_VENDOR_BOOT_SHA256,
                                          common.ANDROID_INIT_BOOT_MAGISK_SHA256, sha(b'bad')]
-        with self.assertRaisesRegex(maint.Stop, 'boot_a read back'):
+        with self.assertRaisesRegex(maint.Stop, 'boot_a read back .*the boot_a of before is back'):
             maint.boot_a_step(self.s)
-        self.s.save.assert_called_once_with(selector_write_sha256=self.digest)
+        self.s.restore.assert_called_once_with('boot_a', 'sde13', 0, maint.MiB)
+        self.assertEqual(self.s.save.call_args_list[:2], [call(selector_write_sha256=self.digest), call(boot_a_writing=self.digest)])
+        self.assertEqual(self.s.save.call_args_list[2], call(boot_a_written=None, boot_a_writing=None, selector_write_sha256=None,
+                                                             boot_a_sha256=sha(self.old)))
 
     def test_rollback_refuses_wrong_or_mounted_partition(self):
         for mapped in ({'boot_a': 'sde13 618800 196607', 'mounted': '0'}, {'boot_a': 'sde13 618800 196608', 'mounted': '1'}):

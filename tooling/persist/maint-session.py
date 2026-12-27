@@ -86,6 +86,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import layout_pad2  # noqa: E402
 import localnet  # noqa: E402
+import boot_hook  # noqa: E402
 import slot_mark  # noqa: E402
 import unit_profile  # noqa: E402
 sys.path.insert(1, str(Path(__file__).resolve().parents[1] / 'installer'))
@@ -629,7 +630,7 @@ class Session:
                 self.dry_failures.append('PIANO_SERIAL is not set (--serial or ~/.config/piano/env): a real run stops at its first '
                                          'fastboot command')
         # A write that was cut off leaves its mark here until it is finished or put back: the set of before it is the only good copy.
-        self.interrupted = [key for key in ('slot_mark_writing',) if self.state.get(key)]
+        self.interrupted = [key for key in ('gpt_writing', 'boot_a_writing', 'slot_mark_writing') if self.state.get(key)]
         if a.new_backup and self.execute and not self.interrupted:
             self.state.pop('backup_name', None)
             self.state.pop('backups', None)
@@ -989,8 +990,9 @@ class Session:
     def written_by_install(self, key):
         """Whether this install has written region KEY since its backup (then a different SHA-256 now is expected)."""
         st = self.state
-        return {'lun0-gpt-primary': st.get('gpt_state') == 'new', 'lun0-gpt-backup': st.get('gpt_state') == 'new',
-                self.layout.esp_backup_key: bool(self.esp_state()[0]), 'boot_a': bool(st.get('boot_a_written')),
+        gpt = st.get('gpt_state') == 'new' or bool(st.get('gpt_writing'))
+        return {'lun0-gpt-primary': gpt, 'lun0-gpt-backup': gpt,
+                self.layout.esp_backup_key: bool(self.esp_state()[0]), 'boot_a': bool(st.get('boot_a_written') or st.get('boot_a_writing')),
                 'vendor_boot_a': bool(st.get('vendor_boot_a_written')), 'init_boot_a': bool(st.get('init_boot_a_written')),
                 # the store region changes with the move and whenever macOS runs from the ESP (data-persist=2)
                 'linux_rootfs-store': st.get('gpt_state') == 'new', 'linux_rootfs-store-header': st.get('gpt_state') == 'new',
@@ -1711,6 +1713,22 @@ def expected_store_lba(s):
     return store_new(s) if s.layout.legacy else s.layout.data_store_lba
 
 
+def gpt_state_of(s, head, tail):
+    """What the two copies of LUN 0's table with these hashes are: 'old' (the unit's stock table) or 'new' (gpt.json's), each also when a
+    cut left the backup copy written and the primary not yet: the kernel reads the primary, so that is what the unit has. The tables
+    gpt.json was made from (nvram-part) already hold every partition of the profile: 'new'. After a write of ours that was cut off
+    either copy may be half of one: a whole primary still says what the unit has, and with half a primary the kernel lists no
+    partition of LUN 0 ('cut'). Else 'unknown'."""
+    gpt = s.gpt or {}
+    new = tuple(gpt.get(name, {}).get('sha256') for name in ('gpt-head.bin', 'gpt-tail.bin'))
+    before = tuple((gpt.get('before') or {}).get(name) for name in ('gpt-head.bin', 'gpt-tail.bin'))
+    known, cut = (('new', new), ('old', s.layout.gpt_old_pins or (None, None)), ('new', before)), s.state.get('gpt_writing')
+    for state, (old_head, old_tail) in known:
+        if old_head and head == old_head and (cut or tail in (old_tail, new[1])):
+            return state
+    return 'cut' if cut and any(old_tail and tail == old_tail for _, (_, old_tail) in known) else 'unknown'
+
+
 def check_profile_layout(s, *, state=None):
     """The pad2 profile's disk checks (the analogue of check_phase_a_layout, driven by the unit profile's size-rule table):
     LUN 0 unmounted and 4 KiB, and every partition's mapped extent exactly the table's — the stock table state (gpt_state
@@ -1749,6 +1767,11 @@ def check_profile_layout(s, *, state=None):
         extents.append((want['first'], want['last'], name))
     if state == 'old':
         return
+    guard = mapping.get(layout_pad2.NVRAM_NAME, 'none').split()
+    if guard != ['none']:
+        start, size = (int(x) * 512 // B for x in guard[1:])
+        s.need(start + size - 1 <= s.layout.table['last_usable'], f'{layout_pad2.NVRAM_NAME} is inside the usable range (LBA {start}+{size})')
+        extents.append((start, start + size - 1, layout_pad2.NVRAM_NAME))
     extents.sort()
     for (_, end, left), (start, _, right) in zip(extents, extents[1:]):
         s.need(end <= start, f'{left} and {right} have disjoint GPT extents')
@@ -2402,11 +2425,12 @@ def map_step(s):
     new = (s.gpt or {}).get('gpt-head.bin', {}).get('sha256'), (s.gpt or {}).get('gpt-tail.bin', {}).get('sha256')
     current = getattr(s.layout, 'gpt_current_pins', None)       # a recorded-table profile's pins (unit_profile)
     if current is not None:
-        s.need(new == current, f'gpt.json ({OUT}) pins the unit profile\'s recorded tables ({current[0][:16]}/{current[1][:16]})'
-                               + ('' if new == current else f', not {str(new[0])[:16]}/{str(new[1])[:16]}'))
+        before = (s.gpt or {}).get('before') or {}            # nvram-part's record of the tables it added the partition to
+        s.need(current in (new, (before.get('gpt-head.bin'), before.get('gpt-tail.bin'))), f'gpt.json ({OUT}) pins the unit profile\'s recorded tables ({current[0][:16]}/{current[1][:16]})'
+                               f' or was made from them (it has {str(new[0])[:16]}/{str(new[1])[:16]})')
     old_pins = s.layout.gpt_old_pins
     if s.execute:
-        state = 'old' if old_pins and (head, tail) == old_pins else 'new' if (head, tail) == new else 'unknown'
+        state = gpt_state_of(s, head, tail)
         if phase_a:
             s.need(state == 'new', 'Phase A requires both GPT copies to match the reviewed gpt.json')
         elif not s.layout.legacy:
@@ -2418,10 +2442,12 @@ def map_step(s):
         else:
             s.need(state != 'unknown', f'GPT copies are the known old (CRITICAL-BACKUP) or the new (gpt.json) tables: {state}')
         s.save(gpt_state=state, gpt_head=head, gpt_tail=tail)
+        if state == 'cut':
+            s.log('  info  the last write of the partition table was cut off in the primary copy: write it again (or rollback) now')
     else:
         old = f'{old_pins[0][:16]}/{old_pins[1][:16]}' if old_pins else 'stock (no pins)'
         s.log(f'  check GPT head/tail = {old} (old) or gpt.json\'s (new)')
-    if not s.layout.legacy:
+    if not s.layout.legacy and s.state.get('gpt_state') != 'cut':
         check_profile_layout(s)
     rootfs = s.nodes.get('rootfs') if s.layout.legacy else None
     signed = ((s.boot or {}).get('signed') or {}).get(s.a.boot_image, {}).get('sha256')
@@ -2565,6 +2591,7 @@ def backup_step(s):
                'the GPT backups equal the known old tables (pad1 CRITICAL-BACKUP / the profile stock_gpt pins)')
     for key in ('boot_a', 'boot_b', 'vendor_boot_a', 'init_boot_a'):
         s.backup(key, s.nodes[key], 0, s.sizes[key] // MiB, MiB, f'partition {key} (whole)')
+    whole_boot_a(s)
     s.backup(s.layout.esp_backup_key, lun0, s.layout.esp_first, s.layout.esp_blocks, B, s.layout.esp_backup_what)
     if not s.layout.legacy:
         s.log(f'  info  Data store: fresh on macos_store (data-store-lba {s.layout.data_store_lba}); no store region backup '
@@ -2580,6 +2607,31 @@ def backup_step(s):
         s.backup('linux_rootfs-store-header', lun0, store_old(s), 1, B, f'LUN 0 LBA {store_old(s)}: the old store header (fresh store)')
     if s.execute:
         s.save(store_plan=plan)
+
+
+def write_lun0_tables(s, lun0, head_file, tail_file, head, tail):
+    """The backup copy, then the primary, each read back before the next write: one of the two is whole at every moment."""
+    s.fetch('gpt-tail.bin', tail_file, tail)
+    s.fetch('gpt-head.bin', head_file, head)
+    if s.execute:
+        s.save(gpt_writing=True)
+    if s.write(f'gpt-tail.bin -> /dev/{lun0} LBA {s.layout.tail_lba} (backup GPT)'):
+        s.t('write', 'gpt-tail.bin', lun0, s.layout.tail_lba, B)
+    got = s.region_sha(lun0, s.layout.tail_lba, 5)
+    s.need(got == tail if s.execute else None, f'backup GPT read back {got} = {tail[:16]}')
+    if s.write(f'gpt-head.bin -> /dev/{lun0} LBA 0 (protective MBR + primary GPT)'):
+        s.t('write', 'gpt-head.bin', lun0, 0, B)
+    got = s.region_sha(lun0, 0, 6)
+    s.need(got == head if s.execute else None, f'primary GPT read back {got} = {head[:16]}')
+    if s.execute:
+        s.save(gpt_writing=None)
+
+
+def reread_lun0(s, lun0):
+    s.t('rereadpt', lun0)
+    v = s.shell(f'sgdisk -v /dev/{lun0}')
+    s.need('No problems found' in v if v is not None else None, 'sgdisk -v: No problems found')
+    s.shell(f'sgdisk -p /dev/{lun0} | tail -4')
 
 
 def region_bytes(s, name, dev, lba, count):
@@ -2608,11 +2660,12 @@ def gpt_step(s):
         now_head = s.region_sha(lun0, 0, 6)
         now_tail = s.region_sha(lun0, s.layout.tail_lba, 5)
         already_written = (now_head, now_tail) == (head, tail)
+        cut = s.state.get('gpt_writing') and gpt_state_of(s, now_head, now_tail) != 'unknown'
         if not s.layout.legacy and old_pins:
-            s.need(already_written or (now_head == old_pins[0] and now_tail in (old_pins[1], tail)),
+            s.need(already_written or cut or (now_head == old_pins[0] and now_tail in (old_pins[1], tail)),
                    'live GPT is the known stock tables, the complete update, or the stock primary with the new backup copy')
         else:
-            s.need(already_written or (now_head == common.GPT_PRIMARY_SHA256 and now_tail in (common.GPT_BACKUP_SHA256, tail)),
+            s.need(already_written or cut or (now_head == common.GPT_PRIMARY_SHA256 and now_tail in (common.GPT_BACKUP_SHA256, tail)),
                    'live GPT is the known original, the complete update, or the original primary with the new backup copy')
         if not already_written or s.state.get('gpt_state') != 'new':
             validate_gpt_update(s, head, tail)
@@ -2622,20 +2675,8 @@ def gpt_step(s):
         s.require_backup('lun0-gpt-primary')
         s.require_backup('lun0-gpt-backup')
     if not already_written:
-        s.fetch('gpt-tail.bin', OUT / 'gpt-tail.bin', tail)
-        s.fetch('gpt-head.bin', OUT / 'gpt-head.bin', head)
-        if s.write(f'gpt-tail.bin -> /dev/{lun0} LBA {s.layout.tail_lba} (backup GPT)'):
-            s.t('write', 'gpt-tail.bin', lun0, s.layout.tail_lba, B)
-        got = s.region_sha(lun0, s.layout.tail_lba, 5)
-        s.need(got == tail if s.execute else None, f'backup GPT read back {got} = {tail[:16]}')
-        if s.write(f'gpt-head.bin -> /dev/{lun0} LBA 0 (protective MBR + primary GPT)'):
-            s.t('write', 'gpt-head.bin', lun0, 0, B)
-        got = s.region_sha(lun0, 0, 6)
-        s.need(got == head if s.execute else None, f'primary GPT read back {got} = {head[:16]}')
-    s.t('rereadpt', lun0)
-    v = s.shell(f'sgdisk -v /dev/{lun0}')
-    s.need('No problems found' in v if v is not None else None, 'sgdisk -v: No problems found')
-    s.shell(f'sgdisk -p /dev/{lun0} | tail -4')
+        write_lun0_tables(s, lun0, OUT / 'gpt-head.bin', OUT / 'gpt-tail.bin', head, tail)
+    reread_lun0(s, lun0)
     r = map_nodes(s)
     s.need(bool(r) if s.execute else None, 'the kernel reports the remapped partitions')
     if s.execute:
@@ -2706,12 +2747,14 @@ def gpt_back(s):
     store (or accept fresh Data)."""
     map_legacy_partitions(s)
     lun0 = s.nodes['lun0']
+    if s.execute:
+        s.save(gpt_writing=True)
     s.restore('lun0-gpt-backup', lun0, s.layout.tail_lba, B)
     s.restore('lun0-gpt-primary', lun0, 0, B)
     s.t('rereadpt', lun0)
     s.shell(f'sgdisk -v /dev/{lun0}; sgdisk -p /dev/{lun0} | tail -3')
     if s.execute:
-        s.save(gpt_state='old')
+        s.save(gpt_state='old', gpt_writing=None)
 
 
 def profile_store_part(s):
@@ -2920,7 +2963,7 @@ def store_fresh(s):
     s.need(ok, text)
     if s.execute:
         s.save(store_fresh={'partition': e['name'], 'first': first, 'blocks': window, 'pages': pages_count,
-                            'identity': identity, 'runs': len(runs), 'present_pages': present if runs else None,
+                            'identity': identity, 'runs': len(runs or ()), 'present_pages': present if runs else None,
                             'bitmap': "the packer head's bytes" if packed else ('the runs' if runs else 'empty'),
                             'bitmap_only': bitmap_only,
                             'header_sha256': hashlib.sha256(header_raw).hexdigest(),
@@ -3676,6 +3719,29 @@ def map_boot_a(s):
     return s.nodes['boot_a']
 
 
+def saved_boot_a(s):
+    entry = s.require_backup('boot_a')
+    return s.backup_root() / s.state['backup_name'] / entry['file']
+
+
+def whole_boot_a(s):
+    """A half-written boot_a is never the image to go back to. dd writes from the front: such a boot_a begins as one of the images here,
+    and its AVB digest does not match. (An Android boot image patched for root has a stale digest too, and is whole.)"""
+    if not s.execute:
+        return
+    data = saved_boot_a(s).read_bytes()
+    try:
+        boot_hook.parse_avb_footer(data)
+    except ValueError as exc:
+        begins = [name for name in s.boot['signed'] if (OUT / name).is_file() and (OUT / name).open('rb').read(MiB) == data[:MiB]]
+        if not begins:
+            s.log(f'  info  boot_a: {exc} (an image changed after it was sealed)')
+            return
+        s.save(backups={key: e for key, e in s.state['backups'].items() if key != 'boot_a'})
+        raise Stop(f'boot_a on the tablet begins as {begins[0]} and is not whole ({exc}): a write to it was cut off. Go on in the session and backup set of that '
+                   'write, or put an older boot_a back with rollback boot-a there') from None
+
+
 def check_boot_image_pair(s, sha, what, *, require_esp=False):
     """Before boot_a gets the contents SHA: the ESP on the tablet (read from it) must boot with their DarwinBoot (the pair rule).
     An FD whose DarwinBoot takes every window and writes every memory-plan placeholder needs no read; Ubuntu's boot_a boots
@@ -3852,6 +3918,11 @@ def boot_a_step(s):
         s.need(s.a.selector_r1 == [signed, esp['sha256']] if esp else False,
                'operator R1 pass names the exact signed selector and live ESP SHA-256 values (--selector-r1)')
     now = s.region_sha(boot_a, 0, s.sizes['boot_a'] // MiB, MiB, name='sha-boot_a')
+    if s.execute and now == signed:
+        s.log(f'  ok    boot_a holds {image.name} already: nothing to write')
+        s.save(boot_a_written=signed, boot_a_writing=None)
+        return
+    cut = s.execute and bool(s.state.get('boot_a_writing'))      # a write that was cut off: what boot_a holds is no image of anybody's
     if s.execute and s.layout.legacy and now == common.ANDROID_BOOT_A_SHA256:
         s.need(False, f'boot_a holds stock Android ({now[:16]}): switch to macOS first (piano-switch), then run boot-a')
     got_pair = [s.region_sha(s.nodes[key], 0, s.sizes[key] // MiB, MiB, name=f'sha-{key}') for key in ('vendor_boot_a', 'init_boot_a')]
@@ -3873,8 +3944,9 @@ def boot_a_step(s):
             else:
                 ok = False
             s.need(ok, f'{key} matches the verified companion SHA-256 recorded with the boot_a backup or written by companion-pair')
-        s.need(any(e.get('sha256') == now for e in s.boot['signed'].values()), 'selector replaces a known signed macOS boot_a')
-        s.pair(now, esp, 'the boot_a being replaced remains compatible for rollback')
+        if not cut:
+            s.need(any(e.get('sha256') == now for e in s.boot['signed'].values()), 'selector replaces a known signed macOS boot_a')
+            s.pair(now, esp, 'the boot_a being replaced remains compatible for rollback')
     elif selector and s.execute:
         # First install on a unit profile (pad2): the selector takes the place of this unit's own stock boot_a — exactly the
         # verified backup of this session's set — and the companions stay the recorded baseline (no companion writes here).
@@ -3883,10 +3955,17 @@ def boot_a_step(s):
             s.need(saved.get('verified') is True and saved.get('sha256') == digest and not s.state.get(f'{key}_written'),
                    f'{key} is this unit\'s verified baseline (the first-install selector never writes companions)')
             s.require_backup(key, digest)
-        s.pair(now, esp, 'the boot_a being replaced remains compatible for rollback')
+        if not cut:
+            s.pair(now, esp, 'the boot_a being replaced remains compatible for rollback')
     saved = s.state.get('backups', {}).get('boot_a')
     source = None
-    if selector or saved or not s.execute:
+    if cut:
+        s.log('  info  the last write of boot_a was cut off; the image of before it is still the one to go back to')
+        back = s.state.get('boot_rollback')
+        source = verify_boot_rollback(s, back['image'], back['sha256']) if back else None
+        if not source:
+            s.require_backup('boot_a')
+    elif selector or saved or not s.execute:
         s.require_backup('boot_a', now if s.execute else None)
         s.require_backup('boot_b')
     else:
@@ -3895,22 +3974,47 @@ def boot_a_step(s):
         source = verify_boot_rollback(s, name, now)
         check_boot_image_pair(s, now, 'the boot_a being replaced remains compatible for rollback')
     s.fetch('boot.img', image, signed or '<signed sha256>')
-    if s.execute and source and now != signed:
+    if cut:
+        pass
+    elif s.execute and source and now != signed:
         s.save(boot_rollback={'image': source.name, 'sha256': now})
     elif s.execute and not source and s.state.get('boot_rollback'):
         s.save(boot_rollback=None)
     if selector and s.execute:
         # Keep the selector recovery gate even if the partition write or read-back is interrupted.
         s.save(selector_write_sha256=signed)
-    if s.write(f'{image.name} -> /dev/{boot_a} ({common.BOOT_PARTITION_BYTES} bytes)'):
-        s.t('write', 'boot.img', boot_a, 0, MiB, timeout=600)
-    got = s.region_sha(boot_a, 0, s.sizes['boot_a'] // MiB, MiB, name='boot_a-check')
-    s.need(got == signed if s.execute else None, f'boot_a read back {got} = {signed and signed[:16]}')
-    h = s.t('peek', boot_a, 0, 0, 8)
-    s.need(bytes.fromhex(h['hex']) == b'ANDROID!' if h else None, 'boot_a starts with ANDROID!')
+    if s.execute:
+        s.save(boot_a_writing=signed)
+    try:
+        if s.write(f'{image.name} -> /dev/{boot_a} ({common.BOOT_PARTITION_BYTES} bytes)'):
+            s.t('write', 'boot.img', boot_a, 0, MiB, timeout=600)
+        got = s.region_sha(boot_a, 0, s.sizes['boot_a'] // MiB, MiB, name='boot_a-check')
+        s.need(got == signed if s.execute else None, f'boot_a read back {got} = {signed and signed[:16]}')
+    except LinkDrop:
+        raise                       # no way to the tablet: the mark stays, and the next run goes on from here
+    except Stop as exc:
+        put_boot_a_back(s, boot_a)
+        raise Stop(f'{exc}; the boot_a of before is back and reads back right') from None
     s.sim['boot_a'] = signed or f'planned:{s.a.boot_image}'
     if s.execute:
-        s.save(boot_a_written=signed)
+        s.save(boot_a_written=signed, boot_a_writing=None)
+
+
+def put_boot_a_back(s, boot_a):
+    """boot_a as it was before boot-a: the signed image of the last install, else this set's backup; read back."""
+    saved = s.state.get('boot_rollback')
+    if saved:
+        source = verify_boot_rollback(s, saved['image'], saved['sha256'])
+        s.fetch('boot-rollback.img', source, saved['sha256'])
+        if s.write(f'rollback {source.name} -> /dev/{boot_a} ({saved["sha256"]})'):
+            s.job('boot-a-rollback', 'write', 'boot-rollback.img', boot_a, 0, MiB, timeout=600)
+        got = s.region_sha(boot_a, 0, common.BOOT_PARTITION_BYTES // MiB, MiB, name='boot_a-check')
+        s.need(got == saved['sha256'] if s.execute else None, f'boot_a restored: read back {got}')
+    else:
+        s.restore('boot_a', boot_a, 0, MiB)
+    if s.execute:
+        sha = saved['sha256'] if saved else s.state['backups']['boot_a']['sha256']
+        s.save(boot_a_written=None, boot_a_writing=None, boot_a_sha256=sha, selector_write_sha256=None)
 
 
 def verify_boot_rollback(s, name, digest):
@@ -3938,7 +4042,6 @@ def boot_a_back(s):
         require_abl_check(s)
     boot_a = map_boot_a(s)
     saved = s.state.get('boot_rollback')
-    source = verify_boot_rollback(s, saved['image'], saved['sha256']) if saved else None
     entry = saved or s.state.get('backups', {}).get('boot_a') or {}
     if entry.get('sha256'):
         check_boot_image_pair(s, entry['sha256'], f'the boot_a backup ({s.boot_identity(entry["sha256"])[0]}) with the ESP on the tablet',
@@ -3954,17 +4057,8 @@ def boot_a_back(s):
             s.require_backup(key, saved)
             pair.append(got)
         need_companion_pair(s, *pair, 'rollback boot-a (live companions)')
-    if source:
-        s.fetch('boot-rollback.img', source, entry['sha256'])
-        if s.write(f'rollback {source.name} -> /dev/{boot_a} ({entry["sha256"]})'):
-            s.job('boot-a-rollback', 'write', 'boot-rollback.img', boot_a, 0, MiB, timeout=600)
-        got = s.region_sha(boot_a, 0, common.BOOT_PARTITION_BYTES // MiB, MiB, name='boot_a-check')
-        s.need(got == entry['sha256'] if s.execute else None, f'boot_a restored: read back {got}')
-    else:
-        s.restore('boot_a', boot_a, 0, MiB)
+    put_boot_a_back(s, boot_a)
     s.sim['boot_a'] = entry.get('sha256')
-    if s.execute:
-        s.save(boot_a_written=None, boot_a_sha256=entry['sha256'], selector_write_sha256=None)
 
 
 @step('esp-final', 'maintenance, WRITE partition 37 (daily-use ESP)', writes='LUN 0: the unit layout\'s esp partition')
