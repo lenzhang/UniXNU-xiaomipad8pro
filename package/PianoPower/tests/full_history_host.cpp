@@ -131,6 +131,7 @@ struct PianoPower {
     observe();
     pump();
     cp.st.gate = PIANO_CPS_GATE_RUNNING;
+    cp.st.state = PIANO_CPS_SET_START;
     cp.plan.owns_volt = 1;
     fLink.in.cp_buck_owned = 1;
   }
@@ -346,6 +347,33 @@ int main()
     p.adc(9000, 4200);
     ++wall; p.observe(false);
     p.compare(0, 9, 0, 1, 3);
+  });
+  test("pump hands back before acknowledgement", [](PianoPower &p) {
+    p.pps();
+    p.request(8800, 2000); p.ack();
+    p.request(9000, 2500);
+    p.cp.plan.owns_volt = 0;
+    p.ack();
+    ++wall; p.observe(false);
+    p.compare(0, 9, 0, 1, 3, 8800, 2000);
+  });
+  test("buck uses the matching object in a multi-APDO list", [](PianoPower &p) {
+    p.fContract.pdos = 4;
+    p.fContract.source_pdo[2] = 0xc0dc213c;
+    p.fContract.source_pdo[3] = 0xc1902164; // covers 9 V but beyond Piano's buck range
+    p.fContract.valid = 1;
+    LinkView v;
+    v.contract = &p.fContract;
+    v.nowMs = p.fContract.updated_ms = wall;
+    p.fMca.valid = (1u << McaBusVoltage) | (1u << McaIcl);
+    p.fMca.value[McaBusVoltage] = 5000000;
+    p.fMca.value[McaIcl] = 1500;
+    ChargeLink::fill(p.fLink.in, p.fMca, v, false, true);
+    CHECK(p.fLink.in.pps9_object == 3);
+    p.observe();
+    ++wall; p.observe(false);
+    CHECK(p.published.pdos.size() == 4 && p.published.pdos[3] == 0xc1902164);
+    CHECK(p.published.n["PPSLimitMA"] == 3000 && p.published.n["PPSMaxMV"] == 11000);
   });
   test("failed dictionary insertion", [](PianoPower &p) {
     p.observe(); p.buck(9000000, 2100000);

@@ -102,7 +102,7 @@ struct ChargeHistory {
 
   // A complete source list survives short or missing reads. UCSI (including Piano's
   // committed MCA offer) carries at most seven objects, with empty slots preserved.
-  void source(const PianoChargeContract &c)
+  void source(const PianoChargeContract &c, const PianoChargeInput &x, const PianoChargeState &s)
   {
     if (!active || !c.connected || !c.sink || !c.pd || !c.pdos || c.pdos > 7) return;
     const uint32_t first = c.source_pdo[0];
@@ -111,7 +111,8 @@ struct ChargeHistory {
     // actual source limit selected by CpMcaObservation::fill.
     bool changed = live.pdos != c.pdos;
     for (unsigned i = 0; i < c.pdos; ++i) changed |= c.source_pdo[i] != live.pdo[i];
-    if (!changed) return;
+    const unsigned selected = x.pps9_object;
+    if (!changed && !(selected && s.hv_pps && !x.cp_buck_owned)) return;
     live.pdos = c.pdos;
     uint32_t best = 0;
     for (unsigned i = 0; i < c.pdos; ++i) {
@@ -120,7 +121,8 @@ struct ChargeHistory {
       // MCA range and grant separately, including Xiaomi's verified 6 A offers.
       const uint32_t lo = ((word >> 8) & 255u) * 100u, hi = ((word >> 17) & 255u) * 100u;
       const uint32_t ma = (word & 127u) * 50u;
-      if (word >> 28 == 12 && lo <= 9000 && hi >= 9000 && ma > best) {
+      if (selected && i + 1 != selected) continue;
+      if (word >> 28 == 12 && lo < hi && lo <= 9000 && hi >= 9000 && ma > best) {
         best = ma;
         range(lo, hi, ma);
       }

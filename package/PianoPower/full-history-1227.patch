@@ -1,5 +1,5 @@
 diff --git a/package/PianoPower/PianoPower.cpp b/package/PianoPower/PianoPower.cpp
-index 7643ca9cc..d8f9984ec 100644
+index 7643ca9cc..5f3f5318f 100644
 --- a/package/PianoPower/PianoPower.cpp
 +++ b/package/PianoPower/PianoPower.cpp
 @@ -103,6 +103,7 @@ extern "C" {
@@ -111,7 +111,7 @@ index 7643ca9cc..d8f9984ec 100644
 +                      o.decided && (fLink.in.valid & PIANO_CHG_IN_TYPEC) && fLink.in.typec_source;
 +    fHistory.observe(sessionTimeMs(), sink && !fLink.plan.own_bus, gone, known ? v.port->cc : 0);
 +    if (o.decided) {
-+      if (piano_contract_status_held(&fContract, v.nowMs)) fHistory.source(fContract);
++      if (piano_contract_status_held(&fContract, v.nowMs)) fHistory.source(fContract, fLink.in, fLink.st);
 +      fHistory.decision(fLink.st, fLink.plan, fLink.in, fContract, gCpSess && piano_charge_pump(&fLink.cfg));
 +    }
 +    publishLastCharge();
@@ -171,7 +171,7 @@ index 7643ca9cc..d8f9984ec 100644
      if (fMca.last_result == 0 && S.ppsAck.attach == S.attachSeq) {
        S.ppsTaken = S.ppsWord;
        S.ppsAck.acknowledge(fMca, now);
-+      fHistory.recordPpsPair(fMca);
++      if (S.plan.owns_volt && S.st.state != PIANO_CPS_STOPPING) fHistory.recordPpsPair(fMca);
        if (fCycleDue > now + 300) fCycleDue = now + 300;
      }
      return true;  // a pump ACK cannot advance the buck's voltage state
