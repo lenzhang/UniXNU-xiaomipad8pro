@@ -13,11 +13,19 @@ enum {
   kPianoLiveGammaSteps = 4096
 };
 
+// One lens/mode, in the unrotated RAW raster. Each site has unit gain at
+// the centre. Keep both green phases independent until after correction.
+typedef struct {
+  uint32_t width, height, bayer;
+  float r2[4], r4[4];
+} PianoLiveRadial;
+
 typedef struct {
   int16_t unit[3];
   int16_t xyzToReference[2][3][3];
   int16_t forward[2][3][3];
   float radiusX;  // Horizontal share of squared corner radius.
+  PianoLiveRadial radial;  // Empty until qualified flats exist for this lens.
 } PianoLiveCalibration;
 
 // Camera2 static metadata, in RGB channel order and units of 1/128.
@@ -29,7 +37,7 @@ static const PianoLiveCalibration pianoLiveFront = {
    {{203, -102, 26}, {-52, 170, 42}, {17, -6, 151}}},
   {{{88, 44, -8}, {15, 154, -41}, {-25, -29, 159}},
    {{83, 39, 1}, {24, 118, -14}, {-21, -11, 138}}},
-  .76f
+  .76f, {0}
 };
 static const PianoLiveCalibration pianoLiveRear = {
   {125, 128, 132},
@@ -37,7 +45,7 @@ static const PianoLiveCalibration pianoLiveRear = {
    {{177, -60, -27}, {-41, 171, 6}, {-6, 32, 91}}},
   {{{84, 7, 32}, {15, 107, 6}, {-2, -92, 200}},
    {{84, 7, 32}, {15, 107, 6}, {-2, -92, 200}}},
-  .64f
+  .64f, {0}
 };
 
 typedef float PianoLiveVector __attribute__((ext_vector_type(4)));
@@ -110,6 +118,34 @@ static inline int pianoLiveCode(const uint8_t *line, uint32_t x)
   return v > 0 ? v : 0;
 }
 
+// Pixel-centre squared radius relative to the half-diagonal, four sites
+// of the same phase at a time. Meter, vector unpack and tail use the same
+// arithmetic, including clipping before the histogram and chroma math.
+static inline float32x4_t pianoLiveRadius2(uint32_t w, uint32_t h, uint32_t x, uint32_t y)
+{
+  const float32x4_t dx = (2.f * x + 1.f - w) + (float32x4_t){0, 4, 8, 12};
+  const float dy = 2.f * y + 1.f - h;
+  return (dx * dx + dy * dy) / ((float)w * w + (float)h * h);
+}
+
+static inline uint16x4_t pianoLiveShade4(const PianoLiveRadial *field, uint32_t x, uint32_t y, uint16x4_t code)
+{
+  const unsigned site = (y & 1) * 2 + (x & 1);
+  const float32x4_t t = pianoLiveRadius2(field->width, field->height, x, y);
+  const float32x4_t gain = 1.f + t * (field->r2[site] + t * field->r4[site]);
+  const float32x4_t signal = vcvtq_f32_u32(vmovl_u16(code)) * gain;
+  const uint16x4_t corrected = vqmovn_u32(vcvtq_u32_f32(signal + .5f));
+  const uint16x4_t white = vdup_n_u16(kPianoLiveRange);
+  // A saturated site cannot recover colour even if its fitted gain is < 1.
+  return vbsl_u16(vceq_u16(code, white), white, vmin_u16(corrected, white));
+}
+
+static inline int pianoLiveSample(const uint8_t *row, uint32_t x, uint32_t y, const PianoLiveRadial *field)
+{
+  const int code = pianoLiveCode(row, x);
+  return field ? pianoLiveShade4(field, x, y, vdup_n_u16(code))[0] : code;
+}
+
 // R/B locations are opposite corners of the Bayer quad (x is bit 0, y is bit 1).
 static inline unsigned pianoLiveRedSite(uint32_t bayer)
 {
@@ -118,7 +154,7 @@ static inline unsigned pianoLiveRedSite(uint32_t bayer)
 }
 
 static inline float pianoLiveMeter(PianoLiveColor *color, const uint8_t *raw, uint32_t w, uint32_t h,
-                                  uint32_t stride, unsigned redSite)
+                                  uint32_t stride, unsigned redSite, const PianoLiveRadial *field)
 {
   const uint32_t dx = 2 * ((w + 191) / 192), dy = 2 * ((h + 143) / 144);
   const unsigned rx = redSite & 1, bx = rx ^ 1;
@@ -132,13 +168,14 @@ static inline float pianoLiveMeter(PianoLiveColor *color, const uint8_t *raw, ui
   for (uint32_t y = 0; y < h; y += dy) {
     const uint8_t *top = raw + (size_t)y * stride, *bottom = top + stride;
     const uint8_t *rRow = redSite & 2 ? bottom : top, *bRow = redSite & 2 ? top : bottom;
+    const uint32_t ry = y + (redSite >> 1), by = ry ^ 1;
     for (uint32_t x = 0; x < w; x += dx) {
-      const int gr = pianoLiveCode(rRow, x + bx), gb = pianoLiveCode(bRow, x + rx);
+      const int gr = pianoLiveSample(rRow, x + bx, ry, field), gb = pianoLiveSample(bRow, x + rx, by, field);
       const int g = (gr + gb + 1) / 2;
       ++hist[g];
       ++n;
       if (g < 32 || g > kPianoLiveRange - 32 || abs(gr - gb) > g / 12 + 4) continue;
-      const int r = pianoLiveCode(rRow, x + rx), b = pianoLiveCode(bRow, x + bx);
+      const int r = pianoLiveSample(rRow, x + rx, ry, field), b = pianoLiveSample(bRow, x + bx, by, field);
       if (r < 12 || b < 12 || r > kPianoLiveRange - 24 || b > kPianoLiveRange - 24) continue;
       const float rr = (float)r / g - color->neutral[0][0], bb = (float)b / g - color->neutral[0][2];
       const float t = fminf(1.f, fmaxf(0.f, (rr * dr + bb * db) * locus));
@@ -192,28 +229,17 @@ static inline uint16x8x2_t pianoLiveUnpack(const uint8_t *raw)
                          vqsubq_u16(vshll_high_n_u8(hi, 2) | vmovl_high_u8(lo), black)}};
 }
 
-static inline void pianoLiveDecode(PianoLiveQuad *dst, const uint8_t *raw, uint32_t width, uint32_t stride,
-                                   unsigned redSite, int rn, int bn)
+static inline uint16x8x2_t pianoLiveUnpackRow(const uint8_t *row, uint32_t x, uint32_t y,
+                                              const PianoLiveRadial *field)
 {
-  const unsigned rx = redSite & 1, bx = rx ^ 1;
-  const uint8_t *r = redSite & 2 ? raw + stride : raw, *b = redSite & 2 ? raw : raw + stride;
-  // Average the two greens for luma; store white-balanced-relative chroma for phase alignment.
-  uint32_t x = 0;
-  for (; x + 16 <= width; x += 16) {
-    const uint16x8x2_t rr = pianoLiveUnpack(r + (size_t)x * 5 / 4);
-    const uint16x8x2_t bb = pianoLiveUnpack(b + (size_t)x * 5 / 4);
-    const int16x8_t g = (int16x8_t)vrhaddq_u16(rr.val[bx], bb.val[rx]);
-    const int16x8_t twice = vshlq_n_s16(g, 1);
-    const int16x8x3_t quads = {{g, (int16x8_t)rr.val[rx] - vqrdmulhq_s16(twice, vdupq_n_s16(rn * 64)),
-                                  (int16x8_t)bb.val[bx] - vqrdmulhq_s16(twice, vdupq_n_s16(bn * 64))}};
-    vst3q_s16((int16_t *)(dst + x / 2 + 1), quads);
-  }
-  for (; x < width; x += 2) {
-    const int g = (pianoLiveCode(r, x + bx) + pianoLiveCode(b, x + rx) + 1) / 2;
-    dst[x / 2 + 1] = (PianoLiveQuad){g, pianoLiveCode(r, x + rx) - ((rn * g + 128) >> 8),
-                                      pianoLiveCode(b, x + bx) - ((bn * g + 128) >> 8)};
-  }
-  pianoIspPadRow(dst, width / 2);
+  uint16x8x2_t pair = pianoLiveUnpack(row + (size_t)x * 5 / 4);
+  if (field)
+    for (unsigned i = 0; i < 2; ++i) {
+      const uint16x8_t code = pair.val[i];
+      pair.val[i] = vcombine_u16(pianoLiveShade4(field, x + i, y, vget_low_u16(code)),
+                                 pianoLiveShade4(field, x + 8 + i, y, vget_high_u16(code)));
+    }
+  return pair;
 }
 
 static inline uint8_t pianoLiveGamma(const PianoLiveColor *color, float linear)
@@ -319,6 +345,7 @@ typedef struct {
   float neutral[3], clipScale[3], radiusX;
   PianoLiveVector matrix[3];
   PianoIspPolish polish;
+  PianoLiveRadial radial;
 } PianoLiveRenderFrame;
 
 // Meter once on the capture queue. The prepared parameters and gamma table
@@ -337,10 +364,16 @@ static inline int pianoLivePrepare(PianoLiveRenderFrame *frame, const uint8_t *r
       pitch > SIZE_MAX / layout.height) return 0;
 
   const unsigned site = pianoLiveRedSite(bayer);
-  const float digital = pianoLiveMeter(color, raw, width, height, stride, site);
+  const PianoLiveRadial *field = &cal->radial;
+  if (field->width != width || field->height != height || field->bayer != bayer) field = NULL;
+  const float digital = pianoLiveMeter(color, raw, width, height, stride, site, field);
   *frame = (PianoLiveRenderFrame){.raw = raw, .dst = dst, .pitch = pitch,
       .width = layout.width, .height = layout.height, .stride = stride, .site = site, .rotate = rotate,
       .color = color, .radiusX = cal->radiusX, .polish = pianoIspPolish(analogGain, digital)};
+  if (field) {
+    frame->radial = *field;
+    frame->polish.shading = 0;  // Already compensated before WB. Never lift the rim twice.
+  }
   const float warm = fmaxf(0.f, color->warm);
   const float *neutral = frame->neutral;
   pianoLiveMatrix(cal, color, warm, digital, frame->neutral, frame->matrix);
@@ -351,26 +384,54 @@ static inline int pianoLivePrepare(PianoLiveRenderFrame *frame, const uint8_t *r
   return 1;
 }
 
+static inline void pianoLiveDecode(PianoLiveQuad *dst, const PianoLiveRenderFrame *frame, uint32_t row)
+{
+  const uint32_t y = row * 2, width = frame->width * 2, stride = frame->stride;
+  const unsigned redSite = frame->site;
+  const int rn = frame->rn, bn = frame->bn;
+  const uint8_t *raw = frame->raw + (size_t)y * stride;
+  const PianoLiveRadial *field = frame->radial.width ? &frame->radial : NULL;
+  const uint32_t ry = y + (redSite >> 1), by = ry ^ 1;
+  const unsigned rx = redSite & 1, bx = rx ^ 1;
+  const uint8_t *r = redSite & 2 ? raw + stride : raw, *b = redSite & 2 ? raw : raw + stride;
+  // Average the two greens for luma; store white-balanced-relative chroma for phase alignment.
+  uint32_t x = 0;
+  for (; x + 16 <= width; x += 16) {
+    const uint16x8x2_t rr = pianoLiveUnpackRow(r, x, ry, field);
+    const uint16x8x2_t bb = pianoLiveUnpackRow(b, x, by, field);
+    const int16x8_t g = (int16x8_t)vrhaddq_u16(rr.val[bx], bb.val[rx]);
+    const int16x8_t twice = vshlq_n_s16(g, 1);
+    const int16x8x3_t quads = {{g, (int16x8_t)rr.val[rx] - vqrdmulhq_s16(twice, vdupq_n_s16(rn * 64)),
+                                  (int16x8_t)bb.val[bx] - vqrdmulhq_s16(twice, vdupq_n_s16(bn * 64))}};
+    vst3q_s16((int16_t *)(dst + x / 2 + 1), quads);
+  }
+  for (; x < width; x += 2) {
+    const int g = (pianoLiveSample(r, x + bx, ry, field) + pianoLiveSample(b, x + rx, by, field) + 1) / 2;
+    dst[x / 2 + 1] = (PianoLiveQuad){g, pianoLiveSample(r, x + rx, ry, field) - ((rn * g + 128) >> 8),
+                                      pianoLiveSample(b, x + bx, by, field) - ((bn * g + 128) >> 8)};
+  }
+  pianoIspPadRow(dst, width / 2);
+}
+
 // Render [first, end) in sensor row order using private scratch. Phase alignment
 // and filtering each need one neighbor on either side, so prime the strip with
 // its preceding RAW and aligned rows. Clamp only at the frame edges.
 static inline void pianoLiveRenderRows(const PianoLiveRenderFrame *frame, PianoLiveQuad *scratch,
                                        uint32_t first, uint32_t end)
 {
-  const uint32_t w = frame->width, h = frame->height, stride = frame->stride;
+  const uint32_t w = frame->width, h = frame->height;
   const unsigned site = frame->site;
-  const int rn = frame->rn, bn = frame->bn, rotate = frame->rotate;
-  const uint8_t *raw = frame->raw;
+  const int rotate = frame->rotate;
   uint8_t *dst = frame->dst;
   const size_t pitch = frame->pitch;
   const size_t rowSamples = pianoIspRowSamples(w);
   PianoLiveQuad *prev = scratch, *curr = prev + rowSamples, *next = curr + rowSamples;
   PianoLiveQuad *above = next + rowSamples, *center = above + rowSamples, *below = center + rowSamples;
   const uint32_t firstAligned = first ? first - 1 : 0;
-  if (firstAligned) pianoLiveDecode(prev, raw + (size_t)(firstAligned - 1) * 2 * stride, w * 2, stride, site, rn, bn);
-  pianoLiveDecode(curr, raw + (size_t)firstAligned * 2 * stride, w * 2, stride, site, rn, bn);
+  if (firstAligned) pianoLiveDecode(prev, frame, firstAligned - 1);
+  pianoLiveDecode(curr, frame, firstAligned);
   for (uint32_t y = firstAligned; y < h && y <= end; ++y) {
-    if (y + 1 < h) pianoLiveDecode(next, raw + (size_t)(y + 1) * 2 * stride, w * 2, stride, site, rn, bn);
+    if (y + 1 < h) pianoLiveDecode(next, frame, y + 1);
     const PianoLiveQuad *top = y ? prev : curr, *bottom = y + 1 < h ? next : curr;
     // A lower/right site is interpolated toward samples above/left, and vice versa.
     pianoLiveAlign(below, w, curr, site & 2 ? top : bottom, site & 2 ? bottom : top, site & 1 ? -1 : 1);
