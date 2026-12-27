@@ -179,6 +179,8 @@ class DynamicMemoryTest(unittest.TestCase):
         rows = json.loads(subprocess.check_output([self.binary, path, old, new]))
         if not rows:
             return [], {}
+        self.assertEqual(self.mp.prepared_size(old.read_bytes()), new.stat().st_size)
+        self.assertEqual(self.mp.prepared_size(new.read_bytes()), new.stat().st_size)
         return rows, parse_adt_chosen(new.read_bytes())
 
     def test_recorded_grants_and_published_holes(self):

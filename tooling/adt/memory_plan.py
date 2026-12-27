@@ -64,6 +64,33 @@ class MemoryPlan:
 #include <stddef.h>
 #include "MemoryPlan.h"
 #include "PianoBoard.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef uint8_t UINT8;
+typedef uint32_t UINT32;
+typedef size_t UINTN;
+typedef char CHAR8;
+typedef int BOOLEAN;
+typedef void VOID;
+#define TRUE 1
+#define FALSE 0
+#define MAX_UINTN SIZE_MAX
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define CompareMem memcmp
+#define ZeroMem(p,n) memset(p,0,n)
+#define CopyMem memmove
+#include "PianoMemoryAdt.inc"
+size_t mp_prepared_size(const unsigned char *adt, size_t size) {
+  if (size > SIZE_MAX - DARWIN_ADT_EXTRA_BYTES) return 0;
+  size_t capacity = size + DARWIN_ADT_EXTRA_BYTES;
+  unsigned char *copy = malloc(capacity);
+  if (!copy) return 0;
+  memcpy(copy, adt, size);
+  if (!PianoMemoryAdt(copy, &size, capacity)) size = 0;
+  free(copy);
+  return size;
+}
 size_t mp_plan_size(void) { return sizeof(MEMORY_PLAN); }
 size_t mp_efi_size(void) { return sizeof(MEMORY_PLAN_EFI_RANGE); }
 size_t mp_alloc_size(void) { return sizeof(MEMORY_PLAN_ALLOC); }
@@ -126,6 +153,8 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
         assert self.lib.mp_plan_size() == ctypes.sizeof(Plan), (self.lib.mp_plan_size(), ctypes.sizeof(Plan))
         assert self.lib.mp_efi_size() == ctypes.sizeof(EfiRange)
         assert self.lib.mp_alloc_size() == ctypes.sizeof(Alloc), (self.lib.mp_alloc_size(), ctypes.sizeof(Alloc))
+        self.lib.mp_prepared_size.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        self.lib.mp_prepared_size.restype = ctypes.c_size_t
         self.lib.mp_build.argtypes = [ctypes.POINTER(Plan), ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
                                       ctypes.POINTER(EfiRange), ctypes.c_uint, ctypes.c_uint64, ctypes.c_uint64]
         self.lib.mp_finalize.argtypes = [ctypes.POINTER(Plan), ctypes.POINTER(EfiRange), ctypes.c_uint,
@@ -161,6 +190,13 @@ void mp_encode_held(const MEMORY_PLAN_HELD *rows, unsigned int count, unsigned c
         self.lib.mp_build(ctypes.byref(plan), data, len(fdt) if fdt is not None else 0, fdt_address,
                           descriptors, len(descriptors), used, kernel_offset)
         return plan
+
+    def prepared_size(self, adt):
+        """Byte count used for payload placement after the loader prepares /chosen and /pram."""
+        size = self.lib.mp_prepared_size(bytes(adt), len(adt))
+        if not size:
+            raise ValueError("Cannot prepare the memory properties in this ADT")
+        return size
 
     def preflight(self, fdt, used=0):
         """Plan the maintenance FDT before installation. EFI ownership is resolved at boot."""
