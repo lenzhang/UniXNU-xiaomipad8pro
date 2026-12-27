@@ -12,7 +12,21 @@ def section(text, start, stop):
     return text[begin:text.index(stop, begin)]
 
 
-def run(xnu):
+def desktop_case(desktop, build, flags):
+    patch = desktop / 'tooling/metal/turnip-a830/frontend/0023-frontend-unified-memory-working-set.patch'
+    additions = '\n'.join(line[1:] for line in patch.read_text().splitlines() if line.startswith('+'))
+    reader = section(additions, 'static uint64_t readRecommendedWorkingSet()', '\n}')
+    (build / 'reader.inc').write_text(reader + '\n}\n')
+    server = build / 'server.o'
+    binary = build / 'reader'
+    subprocess.run(['clang', '-std=gnu11', *flags, '-Dmain=server_test_main', '-c',
+                    Path(__file__).with_suffix('.c'), '-o', server], check=True)
+    subprocess.run(['clang++', '-std=c++17', *flags, server,
+                    Path(__file__).with_name('full_vmstats_reader.cpp'), '-o', binary], check=True)
+    return subprocess.run([binary]).returncode
+
+
+def run(xnu, desktop):
     here = Path(__file__).resolve().parent
     osfmk = xnu / 'osfmk'
     vm = (osfmk / 'mach/vm_statistics.h').read_text()
@@ -35,16 +49,21 @@ def run(xnu):
         (build / 'abi.inc').write_text('\n'.join(abi))
         (build / 'server.inc').write_text('\n'.join(server))
         binary = build / 'vmstats'
-        subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror',
-                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
-                        '-I', build, here / 'full_vmstats.c', '-o', binary], check=True)
+        flags = ['-Wall', '-Wextra', '-Werror', '-fsanitize=address,undefined',
+                 '-fno-sanitize-recover=all', '-I', build]
+        subprocess.run(['clang', '-std=gnu11', *flags, here / 'full_vmstats.c',
+                        '-o', binary], check=True)
         results = [subprocess.run([binary, case]).returncode
                    for case in ('layouts', 'warnings', 'readers')]
+        if desktop:
+            results.append(desktop_case(desktop, build, flags))
         if any(results):
-            raise SystemExit(f'{sum(bool(code) for code in results)}/3 VM statistics cases failed')
+            raise SystemExit(f'{sum(bool(code) for code in results)}/{len(results)} VM statistics cases failed')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--xnu', required=True, type=Path)
-    run(parser.parse_args().xnu)
+    parser.add_argument('--desktop', type=Path, help='also link the reader from a desktop export')
+    args = parser.parse_args()
+    run(args.xnu, args.desktop)
