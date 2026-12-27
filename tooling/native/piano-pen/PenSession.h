@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026 Leo Zhang.
+// Origin: https://github.com/yzddmr6/onepluspad-2pro-macos commit 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+// userland/stylus/PenSession.h and what ErhaiPen.m and erhai-pen.c both did with the registry. Adapted for piano: the M80p is an
+// ordinary Bluetooth keyboard-class device that macOS pairs and connects itself, so the donor's vendor GATT commands and scan types
+// have nothing to do here; what is left is when the panel may look for the pen.
+#pragma once
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <stdbool.h>
+
+#define kPenApp CFSTR("com.unixnu.piano.pen")
+#define kPenChoice CFSTR("Scan")   // the user's: absent or true for on
+
+static inline bool penFlag(CFTypeRef value, bool missing) {
+    return value && CFGetTypeID(value) == CFBooleanGetTypeID() ? CFBooleanGetValue(value) : missing;
+}
+
+static inline bool penProperty(io_service_t service, CFStringRef key) {
+    CFTypeRef value = IORegistryEntryCreateCFProperty(service, key, NULL, 0);
+    const bool on = penFlag(value, false);
+    if (value) CFRelease(value);
+    return on;
+}
+
+static inline bool penChosen(void) {
+    CFPreferencesAppSynchronize(kPenApp);
+    CFTypeRef value = CFPreferencesCopyAppValue(kPenChoice, kPenApp);
+    const bool on = penFlag(value, true);
+    if (value) CFRelease(value);
+    return on;
+}
+
+// PianoPenCharger's: the pen lies on the tablet's edge (package/PianoPower/PenCharger). False without the charger's driver.
+static inline bool penDocked(io_service_t charger) {
+    CFTypeRef state = IORegistryEntryCreateCFProperty(charger, CFSTR("PenCharger"), NULL, 0);
+    const bool docked = state && CFGetTypeID(state) == CFDictionaryGetTypeID() && penFlag(CFDictionaryGetValue(state, CFSTR("Attached")), false);
+    if (state) CFRelease(state);
+    return docked;
+}
+
+// Tells the touch driver whether it may scan: it does while the pen is also connected. A docked pen never writes, whatever the user chose.
+static inline kern_return_t penApply(io_service_t touch, io_service_t charger) {
+    return IORegistryEntrySetCFProperty(touch, CFSTR("PianoPenScan"), penChosen() && !penDocked(charger) ? kCFBooleanTrue : kCFBooleanFalse);
+}
