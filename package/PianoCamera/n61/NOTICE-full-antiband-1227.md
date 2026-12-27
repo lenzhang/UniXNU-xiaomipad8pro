@@ -11,3 +11,11 @@
     `9e54739ab59cd0cd19e690d40131850adadfab10`, map to the same filenames under
     `package/PianoCamera/`. Reuse matching Rivian and Taycan standby configurations,
     including both Piano TFE routes. Retain Piano sensor clocks and test both routes.
+  - `drivers/soc/camera/CameraLease.h`, `CameraStream.h`, `Sm8750Camera.cpp` and
+    `tests/camera_host.cpp` from `685abc0774e7cd144c3a64b97666d9e85fac847c`,
+    `80c08064956e6487cccdd42259d096cb46a66d66`,
+    `a8ea7803487eafc005c06620c6f59050c737eb84` and
+    `6ab5b173ead44024344311e0f08a49e6237adf36` map to
+    `package/PianoCamera/CameraAntiBanding.h`, `CameraStream.h`, `PianoCamera.cpp`
+    and `tests/camera_host.cpp`. Adapted to Piano's S5KJN1/OV32D40 timing, RAW
+    and NV12 live metering, existing receiver interrupt, lease handover and sleep.
