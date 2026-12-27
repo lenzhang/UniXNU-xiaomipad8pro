@@ -476,7 +476,6 @@ struct Job {
   const void *overlay = nullptr;   // layer 1 (nullptr: hidden)
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
-  uint64_t displayGeneration = 0;  // physical DP only
   bool scanoutFullscreen = false, scanoutFamilyReady = false;
   bool gpuRepair = false; // rebuild the firmware framebuffer after an expired writer retires
   bool cursorPositionOnly = false;   // the overlay change only moves an already mapped DMA4 image

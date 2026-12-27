@@ -2,7 +2,6 @@
 // Boot options for the writing slices. The caller supplies the boot-argument readers.
 #pragma once
 #include "../include/PianoDriverDefaults.h"
-#include "../include/PianoDpDisplay.h"
 #include <string.h>
 #include "DpuIdle.h"
 #include "DpuModes.h"
@@ -79,11 +78,8 @@ SliceArgs readStartupArgs(ReadNumber readNumber, ReadString readString)
   const bool pair = dynamic == 1 && args.modeHz == modes::kInheritedModeHz && args.modesEnabled();
   args.dynamicRefresh = pair && !builtin && refreshDb <= 2;
   args.presentationRefresh = pair && builtin;
-  const auto dpStream = pianodpd::streamProfile([&](const char *name, uint32_t fallback) {
-    return argNumber(name, fallback, 0, UINT32_MAX);
-  });
-  args.nativeRefresh = pair && refreshDb <= 2 && dpStream != pianodpd::Stream::pattern;
-  args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1, unsigned(dpStream));
+  args.nativeRefresh = pair && refreshDb <= 2;
+  args.directScanout = pianoDpuDirectEnabled(direct, args.refresh == kRefreshAuto, !builtin && dynamic == 1);
   args.refreshTest = argNumber("piano-dpu-refresh-test", 0, 0, 1000);
   args.policy.idleMs = argNumber("piano-dpu-refresh-idle", 1000, 100, 60000);
   args.policy.burstSwaps = argNumber("piano-dpu-refresh-burst", 2, 1, 8);

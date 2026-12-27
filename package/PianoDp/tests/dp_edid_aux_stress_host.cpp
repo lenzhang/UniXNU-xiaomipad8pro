@@ -172,12 +172,11 @@ void testAdmission()
     }
   }
 
-  // HBR2 payload and the two framing symbols per TU give different ceilings.
+  // Everything the HBR2 payload carries is offered.
   for (unsigned lanes : {1u, 2u, 4u}) {
     const DpLink link{kDpHbr2Khz, lanes};
-    const uint32_t payloadCeiling = 180000 * lanes, tuCeiling = 174375 * lanes;
-    for (uint32_t clock : {tuCeiling - 1, tuCeiling, tuCeiling + 1, payloadCeiling - 1,
-                           payloadCeiling, payloadCeiling + 1}) {
+    const uint32_t payloadCeiling = 180000 * lanes;
+    for (uint32_t clock : {payloadCeiling - 1, payloadCeiling, payloadCeiling + 1}) {
       Block did = displayId();
       setDisplayIdClock(did, clock);
       const auto bytes = makeEdid(kUhd60, {did});
@@ -185,13 +184,10 @@ void testAdmission()
       CHECK(parseEdid(bytes.data(), bytes.size(), info) == EdidStatus::Ok && info.modeCount == 2);
       const DpTiming &timing = info.modes[1].timing;
       CHECK(timing.pixelKhz == clock && edidModeFits(timing, link) == (clock <= payloadCeiling));
-      DpMsaTu msa;
-      CHECK(computeDpMsaTu(timing, link, msa) == (clock <= tuCeiling));
-      if (clock == tuCeiling)
-        CHECK(msa.validSymbols == 62 && msa.validSymbolsFloor == 62 && msa.validSymbolsNumerator == 0);
+      CHECK(dpStreamFits(timing, link) == (clock <= payloadCeiling));
       if (lanes < 4) {
         const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
-        CHECK(modes.count == (clock <= tuCeiling ? 1u : 0u));
+        CHECK(modes.count == (clock <= payloadCeiling ? 1u : 0u));
         if (modes.count) CHECK(modes.modes[0].pixelHz == clock * 1000u);
       }
     }
@@ -200,6 +196,8 @@ void testAdmission()
   const auto uhd = makeEdid(kUhd60);
   EdidInfo info;
   CHECK(parseEdid(uhd.data(), uhd.size(), info) == EdidStatus::Ok);
+  CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
+  info.modes[0].timing.pixelKhz = kDpMaxPixelKhz;
   CHECK(buildDpExternalModes(info, fullLink, DpPixelFormat::Rgb8).count == 1);
   ++info.modes[0].timing.pixelKhz;
   CHECK(dpStreamFits(info.modes[0].timing, fullLink));

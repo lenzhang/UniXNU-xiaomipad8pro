@@ -9,6 +9,7 @@
 //   uint32_t smmuRd(uint32_t off); void smmuWr(uint32_t off, uint32_t v)        the apps SMMU (offsets from kSmmu)
 //   uint64_t nowUs(); void delayUs(uint32_t); void sleepMs(uint32_t); void sleepLatchPollUs(uint32_t)
 //   uint32_t clientVsync() const                  the vsync bits a PianoDpuVblank client owns (0: none)
+//   void withTlbLock(f)                           f with the bank's TLB and fault registers to itself (the DisplayPort output uses them too)
 //   void vsyncArm(); bool waitVsync(uint32_t us)   the vsync wake-up (true: the interrupt woke it; polled: false after ~1 ms)
 //   void attachIrq()                                the MDSS SPI's handler (serviceIrq), once, after setup() found the line low
 //   bool irqLive(); void irqMiss(); void irqDelivered(); uint32_t takeIrqBits()   the SPI's state, the status bits its handler cleared
@@ -49,7 +50,7 @@
 #endif
 #include "DpuClean.h"
 #include "DpuSmmu.h"
-#include "DpuDpDma.h"
+#include "DpuExternalDma.h"
 #include "DpuCadence.h"
 #include "DpuCursorPlan.h"
 #include "DpuFlipRing.h"
@@ -224,12 +225,16 @@ struct Need {
   uint32_t result = kPianoDpuFlipShown;
   uint64_t bytes = 0, offset = 0; // descriptor span covering every fetched plane
 };
-inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
+// An output's size and the bytes of one of its windows.
+struct Extent {
+  uint32_t width = kPanelWidth, height = kPanelHeight, slotBytes = smmu::kSlotBytes;
+};
+inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u, const Extent &x = {})
 {
   if (u.modifier != kQcomCompressed || (r.format != kFourccBgra && r.format != kFourccLosslessBgra)) return {kPianoDpuFlipFormat};
   // Only the named data and flag planes are fetched. Auxiliary metadata is inert.
   if (r.planes < 2) return {kPianoDpuFlipPlanes};
-  if (r.width < kPanelWidth || r.height < kPanelHeight || r.width > UINT16_MAX || r.height > UINT16_MAX)
+  if (r.width < x.width || r.height < x.height || r.width > UINT16_MAX || r.height > UINT16_MAX)
     return {kPianoDpuFlipSize};
   const auto align = [](uint64_t n, uint64_t a) { return (n + a - 1) & ~(a - 1); };
   if (r.rowBytes < r.width * 4 || r.rowBytes > UINT16_MAX || r.rowBytes % 256 ||
@@ -237,7 +242,7 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
   if (r.offset % 4096 || u.metaOffset % 64) return {kPianoDpuFlipAlign};
 
   // DPU RGB UBWC reserves padded scanlines and rounds each plane's footprint up to 4 KiB.
-  constexpr uint64_t limit = smmu::kSlotBytes - smmu::kGuardPages * 4096ull;
+  const uint64_t limit = x.slotBytes - smmu::kGuardPages * 4096ull;
   const uint64_t dataBytes = align(r.rowBytes * align(r.height, 16), 4096);
   const uint64_t metaBytes = align(u.metaStride * align((r.height + 3) / 4, 16), 4096);
   if (dataBytes > u.dataBytes || metaBytes > u.metaBytes ||
@@ -250,20 +255,20 @@ inline Need checkUbwc(const PianoDpuFlipRequest &r, const UbwcFrame &u)
 }
 
 inline Need checkSurface(const PianoDpuFlipRequest &r, uint32_t version = kPianoDpuFlipVersion,
-                         const UbwcFrame *ubwc = nullptr)
+                         const UbwcFrame *ubwc = nullptr, const Extent &x = {})
 {
   Need n;
   if (r.size < sizeof(PianoDpuFlipRequest) || r.version != version) return {kPianoDpuFlipVersionMismatch};
-  if (ubwc) return checkUbwc(r, *ubwc);
+  if (ubwc) return checkUbwc(r, *ubwc, x);
   if (r.format != kFourccBgra) n.result = kPianoDpuFlipFormat;
   else if (r.planes > 1) n.result = kPianoDpuFlipPlanes;
-  else if (r.width < kPanelWidth || r.height < kPanelHeight) n.result = kPianoDpuFlipSize;
-  else if (r.rowBytes > 0xffff || r.rowBytes < uint64_t(kPanelWidth) * 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
+  else if (r.width < x.width || r.height < x.height) n.result = kPianoDpuFlipSize;
+  else if (r.rowBytes > 0xffff || r.rowBytes < uint64_t(x.width) * 4 || r.rowBytes % kRowAlign) n.result = kPianoDpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kPianoDpuFlipAlign;
   if (n.result != kPianoDpuFlipShown) return n;
   n.offset = r.offset;
-  n.bytes = (uint64_t(kPanelHeight) - 1) * r.rowBytes + uint64_t(kPanelWidth) * 4;
-  if (r.offset > smmu::kSlotBytes || r.offset + n.bytes + 4096 > smmu::kSlotBytes - smmu::kGuardPages * 4096ull)
+  n.bytes = (uint64_t(x.height) - 1) * r.rowBytes + uint64_t(x.width) * 4;
+  if (r.offset > x.slotBytes || r.offset + n.bytes + 4096 > x.slotBytes - smmu::kGuardPages * 4096ull)
     n.result = kPianoDpuFlipSize;
   return n;
 }
@@ -336,9 +341,7 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   bool latch2Stage = false;   // piano-dpu-latch-2stage=1: adaptive polling when the vsync IRQ is unavailable
-  // DP reserves its fetch pipes before acquisition and until retirement. The cursor checks DMA4;
-  // producer-leased direct scanout yields to the shadow path for the life of either DP route.
-  bool (*dpHoldsPipe)(unsigned) = nullptr;
+  // The external output scans (DpuFlip.cpp): its frames and the panel's share the bank, so several faults at once name no one read.
   bool (*dpHoldsScanout)() = nullptr;
   // A frame the hardware did not take (Recovery below; fixed policy, not a boot argument). missStreak drops in a row, the last one
   // within missWindowMs of the first, give flips up: the boot framebuffer back, copies, until a flip latches again. That flip is
@@ -695,7 +698,7 @@ class Flipper {
     f.owner = FaultOwner::unclear;
     if (f.high || (f.syndrome & smmu::kFsynr0Write) ||
         (f.status & smmu::kFsrFaults & ~(smmu::kFsrUnmapped | smmu::kFsrMulti)) || !unambiguousBank()) return f;
-    const bool external = sharedContext && dp::externalIova(f.address);
+    const bool external = sharedContext && external::externalIova(f.address);
     if ((f.status & smmu::kFsrMulti) && (external || (cfg.dpHoldsScanout && cfg.dpHoldsScanout()))) return f;
     if (external) f.owner = FaultOwner::external;
     else if (smmu::windowAt(f.address) >= 0) f.owner = FaultOwner::panel;
@@ -707,8 +710,10 @@ class Flipper {
     shownFaults += f.owner == FaultOwner::panel;
     uint64_t &count = st.faults[f.owner == FaultOwner::external];
     if (++count <= 8 || count % 1000 == 0) noteFault(f, what);
-    hw.smmuWr(plan.cb + smmu::kFsr, (f.status & smmu::kFsrFaults) | smmu::kFsrMulti);
-    hw.barrier();
+    hw.withTlbLock([&] {
+      hw.smmuWr(plan.cb + smmu::kFsr, (f.status & smmu::kFsrFaults) | smmu::kFsrMulti);
+      hw.barrier();
+    });
   }
   void noteFault(const Fault &f, const char *what)
   {
@@ -728,7 +733,27 @@ class Flipper {
     chargeFault(f, what);
     return true;
   }
-  uint32_t fsr() { return smmuOn ? hw.smmuRd(plan.cb + smmu::kFsr) : 0; }
+  // A stalled request, MULTI, a write, or a syndrome that changes while sampling cannot be assigned to one scanout read.
+  struct ReadFault {
+    uint32_t address, syndrome;
+  };
+  static constexpr uint32_t translation = 1u << 1;
+  bool singleRead(ReadFault &out)
+  {
+    if (!unambiguousBank() || hw.smmuRd(plan.cb + smmu::kFsr) != translation) return false;
+    out = {hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0)};
+    return !(out.syndrome & (1u << 4)) && !hw.smmuRd(plan.cb + smmu::kFarHi) &&
+           hw.smmuRd(plan.cb + smmu::kFsr) == translation;
+  }
+  uint32_t fsr()
+  {
+    if (!smmuOn) return 0;
+    const uint32_t status = hw.smmuRd(plan.cb + smmu::kFsr);
+    ReadFault fault;
+    if (sharedContext && status == translation && singleRead(fault) && external::externalIova(fault.address))
+      return 0; // the external output's: it counts and clears it (DpuExternal.h)
+    return status;
+  }
   // The external output's question before it maps or shows a frame (DpuFlip.cpp dpDmaHealth). A fault of either output has cost its
   // frame; the bank goes on for both.
   bool externalHealthy()
@@ -1729,19 +1754,17 @@ class Flipper {
     r.latchTimeAbs = r.latchSeq = 0;
     r.latchUs = r.workUs = 0;
     if (directBusy()) return r.result = kPianoDpuFlipPaused;
-    const bool yieldCursor = cursorShown.visible() && cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe);
-    if (!yieldCursor && (!keepCursor || cursorStaged) && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
-    if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged && !yieldCursor)) return r.result;
-    const overlay::CursorTarget hidden;
+    if ((!keepCursor || cursorStaged) && !clearCursor()) return r.result = kPianoDpuFlipIndeterminate;
+    if (state != State::ready || (slots.shown < 0 && !scalerStaged && !videoStaged)) return r.result;
     const uint32_t mask = scalerStaged || videoStaged ? overlay::makePlan({true, 0}).flush : 0;
     const bool base = mask != 0 || slots.shown >= 0;   // a flush of the base pipes (else the cursor's bits alone)
-    Latch l = flushTo(Target{}, mask, yieldCursor ? &hidden : nullptr);
+    Latch l = flushTo(Target{}, mask);
     r.latchUs = l.us;
     bool late = false;
     if (!l.ok && !l.readback) {
       // The caller holds the boot framebuffer as shown once this returns, whatever the answer (it copied a frame there): the same
       // flush once more, the registers already holding its words. Latched: the request stands and the lateness is counted.
-      l = flushTo(Target{}, mask, yieldCursor ? &hidden : nullptr);
+      l = flushTo(Target{}, mask);
       r.latchUs += l.us;
       late = l.ok;
     }
@@ -1834,22 +1857,6 @@ class Flipper {
   {
     cursorDisplayOn = on;
     return on || clearCursor();
-  }
-
-  bool yieldDpPipes(uint32_t pipes)
-  {
-    if (directBusy() || quarantined() || needsNativeCopy()) return false;
-    if ((pipes & (1u << overlay::kCursorPipe)) && !clearCursor()) return false;
-    // Check the primary CTL even when the software cursor was already hidden.
-    uint32_t fetch = 0, flush = 0;
-    for (unsigned i = 0; i < kPipeCount; ++i) {
-      if (!(pipes & (1u << i))) continue;
-      fetch |= 1u << kPipes[i].activeBit;
-      flush |= 1u << kPipes[i].flushBit;
-    }
-    const uint64_t ctl = kMdp + kCtlBase;
-    return state == State::ready && !((hw.rd(ctl + kCtlFetchActive) | hw.rd(ctl + kCtlPipeActive)) & fetch) &&
-           !(hw.rd(ctl + kCtlFlush) & flush);
   }
 
   using CursorResult = PianoDpuCursorResult;
@@ -2153,9 +2160,7 @@ class Flipper {
       lastLatch.publish(r.frame);
       return r.result = ok ? R::shown : R::readback;
     }
-    if ((cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe)) ||
-        (leased && (r.flipFrame || directUncertain || (cfg.dpHoldsScanout && cfg.dpHoldsScanout()))))
-      return r.result = R::direct;
+    if (leased && (r.flipFrame || directUncertain)) return r.result = R::direct;
     overlay::CursorTarget next;
     const R prepared = prepareCursor(r, next, positionOnly);
     if (prepared != R::shown) return refuseCursor(prepared);
@@ -2281,8 +2286,7 @@ class Flipper {
       // if the drain below cannot prove a clean stop.
       underruns();
       static constexpr overlay::CursorTarget hidden{};
-      const bool preserve = keepCursor && !directUncertain && !cursorStaged &&
-                            !(cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe));
+      const bool preserve = keepCursor && !directUncertain && !cursorStaged;
       const Latch l = flushTo(Target{}, directFlush, preserve ? nullptr : &hidden);
       r.latchUs = l.us;
       r.flushMask = l.mask;
@@ -2604,7 +2608,6 @@ class Flipper {
     if (quarantined()) return r.result = kPianoDpuFlipIndeterminate;
     if (needsNativeCopy()) return r.result = kPianoDpuFlipPaused;
     if (!cfg.directScanout) return r.result = kPianoDpuFlipOff;
-    if (r.surface && cfg.dpHoldsScanout && cfg.dpHoldsScanout()) return r.result = kPianoDpuFlipOff;
     if (!r.surface) return retireDirect(r, keepCursor);
     if (directUncertain) return r.result = kPianoDpuFlipIndeterminate;
     if (state != State::ready || !smmuOn || directFailed || rec.suspended())
@@ -2612,9 +2615,7 @@ class Flipper {
     if (!request.lease || !hw.surfaceDirectProducer(request)) return r.result = kPianoDpuFlipFence;
     const bool hasCursor = request.activeSlots & 2u;
     if (!overlay::singleBaseSwap(request.activeSlots, request.changedSlots, hasCursor)) return r.result = kPianoDpuFlipPlan;
-    if (hasCursor && (!cursor || !cursor->glyph.surface ||
-                      (cfg.dpHoldsPipe && cfg.dpHoldsPipe(overlay::kCursorPipe))))
-      return r.result = kPianoDpuFlipCursorRefused;
+    if (hasCursor && (!cursor || !cursor->glyph.surface)) return r.result = kPianoDpuFlipCursorRefused;
     const Need need = checkSurface(r, kPianoDpuDirectVersion);
     if (need.result != kPianoDpuFlipShown) return r.result = need.result;
     if (r.width != kPanelWidth || r.height != kPanelHeight) return r.result = kPianoDpuFlipSize;
@@ -3217,8 +3218,12 @@ class Flipper {
   };
   bool syncPrimarySlot(SmmuIo &io, unsigned slot, unsigned count)
   {
-    if (!sharedContext) return smmu::tlbSync(io, plan.cb);
-    return smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages);
+    bool synced = false;
+    hw.withTlbLock([&] {
+      synced = sharedContext ? smmu::invalidateLeaves(io, plan, smmu::windowIova(slot), count + smmu::kGuardPages)
+                             : smmu::tlbSync(io, plan.cb);
+    });
+    return synced;
   }
   static const char *routeName(Route r)
   {

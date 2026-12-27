@@ -49,8 +49,6 @@ constexpr bool validDpTiming(const DpTiming &timing)
 }
 
 constexpr unsigned kDpRgb8BitsPerPixel = 24;
-constexpr unsigned kDpTuSize = 64, kDpTuMaxValidSymbols = kDpTuSize - 2; // reserve FS and FE
-constexpr uint32_t kDpNvid = 0x8000;
 
 constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
 {
@@ -58,11 +56,9 @@ constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
          modeFits(timing.pixelKhz, kDpRgb8BitsPerPixel, link.lanes, link.rateKhz / 100);
 }
 
-constexpr uint32_t dpLinkPayloadKbps(DpLink link) { return link.rateKhz * link.lanes * 8; }
-
 // The first predicate of dpStreamFits that refuses a timing (exact order; logs name it).
 enum class DpStreamRefusal : uint8_t {
-  None, InvalidTiming, InvalidLink, Bandwidth, Interlaced, SeparateSync, HSyncWidth, VSyncWidth, MvidRatio, TuFits,
+  None, InvalidTiming, InvalidLink, Bandwidth, Interlaced, SeparateSync, HSyncWidth, VSyncWidth,
 };
 
 constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink link)
@@ -74,9 +70,6 @@ constexpr DpStreamRefusal dpStreamFitsRefusal(const DpTiming &timing, DpLink lin
   if (!timing.separateSync) return DpStreamRefusal::SeparateSync;
   if (timing.hSyncWidth > 0x7fff) return DpStreamRefusal::HSyncWidth;
   if (timing.vSyncWidth > 0x7fff) return DpStreamRefusal::VSyncWidth;
-  if (!(uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz)) return DpStreamRefusal::MvidRatio;
-  if (!(uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
-        uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols)) return DpStreamRefusal::TuFits;
   return DpStreamRefusal::None;
 }
 
@@ -91,8 +84,6 @@ constexpr const char *dpStreamRefusalName(DpStreamRefusal refusal)
     case DpStreamRefusal::SeparateSync: return "!timing.separateSync";
     case DpStreamRefusal::HSyncWidth: return "hSyncWidth > 0x7fff";
     case DpStreamRefusal::VSyncWidth: return "vSyncWidth > 0x7fff";
-    case DpStreamRefusal::MvidRatio: return "pixelKhz*NVID + rate/2 < rate (MVID)";
-    case DpStreamRefusal::TuFits: return "pixelKhz*24*64 > payloadKbps*62 (TU)";
   }
   return "?";
 }

@@ -23,35 +23,70 @@ int main()
 
   gopdp::HeadState state;
   Head head;
-  CHECK(!gopdp::publishable(head) && !state.observe(head).unplug && !state.accepts(0, 0));
+  CHECK(!gopdp::publishable(head) && !state.observe(head).unplug && !state.lit());
   head = {2, {0x4c2d, 1, 527, 296, 12345},
           {{2200, 1920, 44, 148, 88, true}, {1125, 1080, 5, 36, 4, true}, 148500000, 60u << 16},
-          1000, UINT32_MAX, 0};
-  CHECK(gopdp::publishable(head) && state.observe(head).plug);
+          1000, UINT32_MAX};
+  // A display that never showed anything is not plugged.
+  auto dark = head;
+  dark.dark = true;
+  CHECK(!state.observe(dark).plug && !state.lit());
+  CHECK(gopdp::publishable(head) && state.observe(head).plug && state.lit());
   CHECK(!state.observe(head).plug && !state.observe(head).vblank);
-  CHECK(!state.accepts(1, 1) && !state.accepts(2, 0) && state.accepts(2, 1) && !state.accepts(2, 2));
   head.frame = 0;
-  head.frontSlot = 1;
-  CHECK(state.observe(head).vblank && state.accepts(2, 0) && !state.accepts(2, 1));
+  CHECK(state.observe(head).vblank);
   auto stale = head;
   stale.frame = UINT32_MAX;
-  stale.frontSlot = 0;
-  CHECK(!state.observe(stale).vblank && state.accepts(2, 0));
+  CHECK(!state.observe(stale).vblank);
   stale.frame = 0;
-  CHECK(!state.observe(stale).vblank && state.accepts(2, 0));
+  CHECK(!state.observe(stale).vblank);
   stale.generation = 1;
-  CHECK(!state.observe(stale).plug && state.accepts(2, 0));
+  CHECK(!state.observe(stale).plug && state.lit());
   auto changed = head;
   changed.timingId++;
   changed.frame++;
-  CHECK(!state.observe(changed).vblank && state.accepts(2, 0));
-  head.generation++;
-  const auto replacement = state.observe(head);
-  CHECK(replacement.unplug && replacement.plug && !replacement.vblank);
-  CHECK(!state.accepts(2, 0) && state.accepts(3, 0));
-  CHECK(state.observe({}).unplug && !state.accepts(3, 0));
-  CHECK(!state.observe({}).unplug && !state.observe(head).plug);
-  head.generation++;
-  CHECK(state.observe(head).plug && state.accepts(4, 0));
+  CHECK(!state.observe(changed).vblank);
+
+  // Its sleep, or a link that trains again: no unplug, no vsync, and the same display back with a new session.
+  dark = head;
+  dark.dark = true;
+  auto change = state.observe(dark);
+  CHECK(!change.unplug && !change.plug && !change.vblank && !state.lit());
+  dark.frame += 5;
+  CHECK(!state.observe(dark).vblank);
+  auto again = head;
+  again.generation = 3;
+  again.frame = 1;
+  CHECK(state.same(again));
+  change = state.observe(again);
+  CHECK(change.resumed && !change.unplug && !change.plug && !change.vblank && state.lit());
+  CHECK(!state.observe(again).resumed);
+  // The dark head of the session before comes late.
+  CHECK(!state.observe(dark).unplug && state.lit());
+
+  // Dark, then away.
+  dark = again;
+  dark.dark = true;
+  state.observe(dark);
+  CHECK(state.observe({}).unplug && !state.lit() && !state.observe({}).unplug);
+  // The same monitor plugged again is a new display.
+  CHECK(!state.observe(again).plug);
+  again.generation = 4;
+  change = state.observe(again);
+  CHECK(change.plug && !change.unplug && !change.resumed);
+  // Another mode, and another monitor, at the next session.
+  again.generation = 5;
+  again.timingId++;
+  CHECK(!state.same(again));
+  change = state.observe(again);
+  CHECK(change.plug && change.unplug);
+  again.generation = 6;
+  again.sink.serial++;
+  change = state.observe(again);
+  CHECK(change.plug && change.unplug && state.lit());
+
+  // Jobs: a paused or shown frame owes nothing, a refused one is brought again, black has nothing to bring.
+  CHECK(gopdp::settled(true, true, false) && gopdp::settled(true, false, true) && !gopdp::settled(true, false, false));
+  CHECK(gopdp::settled(false, false, false));
   std::printf("NativeGopDisplay DP head: %u checks, 0 failures\n", checks);
 }

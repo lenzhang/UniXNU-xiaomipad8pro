@@ -178,12 +178,11 @@ void testDynamicStartup()
   boot.numbers.erase("piano-dpu-direct-scanout");
   CHECK(panel.idle.bits == idle::kBitDark && panel.allowsIdleBits(idle::kBitsAll));
   CHECK(!panel.idleRefusal());
-  boot.numbers["piano-dp-stream"] = 1;
-  CHECK(!boot.slices().nativeRefresh && !boot.slices().directScanout && boot.slices().fixedPanel());
-  boot.numbers["piano-dp-stream"] = 2;
-  CHECK(boot.slices().nativeRefresh && boot.slices().directScanout && boot.slices().fixedPanel());
-  boot.numbers["piano-dp-stream"] = 0;
-  CHECK(boot.slices().nativeRefresh && boot.slices().directScanout);
+  // The external display has its own output: whatever it does, the panel's modes and direct scanout stay.
+  for (const uint32_t external : {0u, 1u, 2u}) {
+    boot.numbers["piano-dp-stream"] = external;
+    CHECK(boot.slices().nativeRefresh && boot.slices().directScanout && boot.slices().fixedPanel());
+  }
   boot.numbers.erase("piano-dp-stream");
 
   boot.numbers["piano-dpu-idle-refresh"] = idle::kBitsAll;
@@ -655,6 +654,7 @@ struct DailyFlipIo {
   void vsyncArm() {}
   bool irqLive() { return false; }
   uint32_t clientVsync() const { return 0; }   // no PianoDpuVblank client in this model (K11 #6)
+  template <class F> void withTlbLock(F f) { f(); }
   uint64_t irqCount() { return 0; }
   uint32_t takeIrqBits() { return 0; }
   void irqDelivered() { CHECK(false); }

@@ -19,53 +19,13 @@ struct PixelClock {
   uint32_t m, n, d, cfg;
 };
 
-constexpr PixelClock pixelClock(DpLink link, uint32_t hz)
+// PIXEL0's MND words for m/n of the PHY's vco_div clock (clk-rcg2.c: D at half of N, within what M and N allow).
+constexpr PixelClock pixelClock(uint32_t m, uint32_t n)
 {
-  if (!validDpLink(link) || link.rateKhz > kPianoDpMaxRateKhz || !hz) return {};
-  const uint32_t parent = link.rateKhz * (link.rateKhz == kDpHbr2Khz ? 2500u : 5000u);
-  if (hz > parent) return {};
-  uint32_t a = hz, b = parent;
-  while (b) {
-    const uint32_t rem = a % b;
-    a = b;
-    b = rem;
-  }
-  uint32_t m = hz / a, n = parent / a;
-  if (n > 0xffff) {
-    // Choose the closest 16-bit fraction by walking continued-fraction
-    // convergents. On the limit, also consider the last partial quotient.
-    uint32_t prevM = 0, prevN = 1, nextM = 1, nextN = 0;
-    while (n) {
-      const uint32_t q = m / n;
-      const uint32_t cap = nextN ? (0xffff - prevN) / nextN : q;
-      if (q > cap) {
-        prevM += cap * nextM;
-        prevN += cap * nextN;
-        const auto error = [hz, parent](uint32_t num, uint32_t den) {
-          const int64_t difference = int64_t(hz) * den - int64_t(parent) * num;
-          return uint64_t(difference < 0 ? -difference : difference);
-        };
-        if (error(prevM, prevN) * nextN < error(nextM, nextN) * prevN) {
-          nextM = prevM;
-          nextN = prevN;
-        }
-        break;
-      }
-      const uint32_t followingM = prevM + q * nextM, followingN = prevN + q * nextN;
-      prevM = nextM;
-      prevN = nextN;
-      nextM = followingM;
-      nextN = followingN;
-      const uint32_t rest = m % n;
-      m = n;
-      n = rest;
-    }
-    m = nextM;
-    n = nextN;
-  }
-  if (!m || !n) return {};
+  if (!m || m > n || n > 0xffff) return {};
   if (m == n) return {0, 0, 0, 0x0201};
-  return {m, ~(n - m) & 0xffff, ~n & 0xffff, 0x2201};
+  const uint32_t twice = 2 * (n - m), d = n > twice ? (twice > m ? twice : m) : n;
+  return {m, ~(n - m) & 0xffff, ~d & 0xffff, 0x2201};
 }
 
 } // namespace pianodp

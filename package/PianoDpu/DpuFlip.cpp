@@ -35,9 +35,9 @@
 #include <vm/memory_types.h>
 #include "../include/PianoRam.h"   // piano_ram_page_managed (IMPL-WP3), piano_memory_wimg_generation; after the mach headers (ppnum_t)
 #include "DpuFlip.h"
+#include "DpuExternal.h"
 #include "DpuFlipKernel.h"
 #include "DpuDpKernel.h"
-#include "../include/PianoDpDisplay.h"
 #include "../common/PianoIrq.h"
 
 extern "C" task_t kernel_task;
@@ -157,6 +157,14 @@ void fireVblankClients(uint32_t bits)
       }
 }
 
+// TOP INTR_EN holds what each of the two outputs wants of it: the panel's engine (with the vsync clients' bits) and the DisplayPort
+// output's. Taken alone or inside the client gate; the handler only reads the register.
+enum : unsigned { kPanelIntr, kExternalIntr };
+IOSimpleLock *gIntrGate;
+uint32_t gIntrEnabled[2];
+// The bank's TLB invalidations and its fault status belong to one output at a time (Linux arm_smmu_device cb_lock).
+IOLock *gTlbLock;
+
 // A window owns the surface and its wired backing.
 struct Cookie {
   OSObject *surface;
@@ -249,12 +257,33 @@ class KernelHw {
   }
   void wr(uint64_t pa, uint32_t v)
   {
+    if (pa == kMdp + kTopIntrEn) return enableIntr(kPanelIntr, v);
+    store(pa, v);
+  }
+  void store(uint64_t pa, uint32_t v)
+  {
     if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4 || !clocksReady()) {
       pianoirq::bump(refusedStores);
       return;
     }
     wr32(mdss + uintptr_t(pa - kMdss), v);
     pianoirq::bump(stores);
+  }
+  void enableIntr(unsigned output, uint32_t bits)
+  {
+    if (!gIntrGate) return;   // a vsync client leaves without a flip engine: nothing was enabled
+    const IOInterruptState irq = IOSimpleLockLockDisableInterrupt(gIntrGate);
+    gIntrEnabled[output] = bits;
+    store(kMdp + kTopIntrEn, gIntrEnabled[kPanelIntr] | gIntrEnabled[kExternalIntr]);
+    dsb();
+    IOSimpleLockUnlockEnableInterrupt(gIntrGate, irq);
+  }
+  template <class F>
+  void withTlbLock(F f)
+  {
+    IOLockLock(gTlbLock);
+    f();
+    IOLockUnlock(gTlbLock);
   }
   void barrier() { dsb(); }
   uint32_t smmuRd(uint32_t off)
@@ -298,40 +327,7 @@ class KernelHw {
     if (gate) IOSimpleLockUnlockEnableInterrupt(gate, irq);
   }
 
-  static void handler(void *context)
-  {
-    KernelHw *h = static_cast<KernelHw *>(context);
-    if (!h->clocksReady()) {
-      // Nothing of MDSS may be read, so nothing can drop the line: returning alone, a line that stays up is taken again for ever
-      // (gpu-sleep-irq, 2026-12-26). Nothing here switches these clocks off (DpuMdpClock.h moves PLL0 under a running branch), so
-      // there is no off and on to tie the line to: such an entry is a stray, and the storm guard takes the line off at the
-      // distributor after 2000 in 100 ms, the waits poll.
-      pianoirq::bump(h->gated);
-      if (h->line.stray()) h->waiter.kick();
-      return;
-    }
-    uint32_t bits = 0;
-    h->withIntrLock([&] {
-      bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
-                              [h](uint64_t pa, uint32_t v) {
-                                if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
-                              });
-      dsb();
-      if (!bits) return;
-      if (bits & flip::kVsyncIntf1) {
-        __atomic_store_n(&h->vsyncAbs, mach_absolute_time(), __ATOMIC_RELEASE);
-        __atomic_add_fetch(&h->vsyncSeq, 1ull, __ATOMIC_RELEASE);
-      }
-      __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
-      if (bits & flip::kVsyncIntf1) panelFrameStarted();
-      if (bits & vblankClientBits()) fireVblankClients(bits);
-    });
-    if (bits) {
-      h->waiter.kick();
-      return;
-    }
-    if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
-  }
+  static void handler(void *context);
   void attachIrq()
   {
     if (!vblankGate()) return;
@@ -503,9 +499,9 @@ class KernelHw {
     const auto *io = reinterpret_cast<const IOSurface *>(surface);
     return io && ioSurfaceMemory(io) == r.memory;
   }
-  bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes)
+  bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes, uint64_t window = smmu::kSlotBytes)
   {
-    if (offset > smmu::kSlotBytes || bytes > smmu::kSlotBytes - offset) return false;
+    if (offset > window || bytes > window - offset) return false;
     // Use the same wired pages the DPU sees. The DRAM aperture is used solely for maintenance.
     // Bound each contiguous run and finish its DSB on the issuing CPU.
     while (bytes) {
@@ -585,6 +581,123 @@ class KernelHw {
 };
 
 constinit KernelHw gHw;
+
+// The DisplayPort output's Hw (DpuExternal.h): the panel's mappings and surfaces, its own interrupts and waits.
+class ExternalHw {
+ public:
+  pianoirq::Waiter waiter{};
+  pianoirq::MissGuard miss = pianoirq::missGuard(3);
+  volatile uint32_t sticky = 0;
+  uint32_t seen = 0;
+
+  uint32_t rd(uint64_t pa) { return gHw.rd(pa); }
+  void wr(uint64_t pa, uint32_t v) { gHw.store(pa, v); }
+  void barrier() { dsb(); }
+  uint32_t smmuRd(uint32_t off) { return gHw.smmuRd(off); }
+  void smmuWr(uint32_t off, uint32_t v) { gHw.smmuWr(off, v); }
+  void smmuWr64(uint32_t off, uint64_t v) { gHw.smmuWr64(off, v); }
+  template <class F> void withTlbLock(F f) { gHw.withTlbLock(f); }
+  void clean(const void *p, size_t n) { cleanRange(p, n); }
+  uint64_t nowUs() { return pianodpu::nowUs(); }
+  void delayUs(uint32_t us) { IODelay(us); }
+  void sleepMs(uint32_t ms) { IOSleep(ms); }
+  void enable(uint32_t bits) { gHw.enableIntr(kExternalIntr, bits); }
+  bool vsyncClient() const { return vblankClientBits() & external::kVsync; }
+  void vsyncArm() { seen = waiter.now(); }
+  bool waitVsync(uint32_t us)
+  {
+    if (!irqLive()) {
+      IOSleep(1);
+      return false;
+    }
+    const uint32_t ms = (us + 999) / 1000;
+    const bool woke = waiter.wait(seen, ms ? ms : 1);
+    seen = waiter.now();
+    return woke;
+  }
+  bool irqLive() const { return gHw.attached && gHw.line.live() && !miss.dead; }
+  void irqMiss()
+  {
+    if (!miss.dead && miss.miss()) pianodpu::note("external: %u waits with a vsync pending and no interrupt: polled from now on", miss.run);
+  }
+  void irqDelivered() { miss.delivered(); }
+  uint32_t takeIrqBits() { return __atomic_exchange_n(&sticky, 0u, __ATOMIC_ACQ_REL); }
+  uint64_t surfaceLength(const PianoDpuFlipRequest &r) { return gHw.surfaceLength(r); }
+  bool surfaceMap(const PianoDpuFlipRequest &r, uint64_t *pages, unsigned max, unsigned *count, void **cookie, const char **why,
+                  void *lease, bool cursor)
+  {
+    return gHw.surfaceMap(r, pages, max, count, cookie, why, lease, cursor);
+  }
+  void surfaceRelease(void *cookie) { gHw.surfaceRelease(cookie); }
+  uint32_t surfaceCacheMode(void *cookie) { return gHw.surfaceCacheMode(cookie); }
+  uint64_t surfaceWimgGeneration(void *cookie) { return gHw.surfaceWimgGeneration(cookie); }
+  flip::CleanPages surfaceAttributes(const uint64_t *pages, unsigned count) { return gHw.surfaceAttributes(pages, count); }
+  bool surfaceCleanPhysical(const uint64_t *ptes, uint64_t offset, uint64_t bytes, uint64_t window)
+  {
+    return gHw.surfaceCleanPhysical(ptes, offset, bytes, window);
+  }
+  void note(const char *fmt, ...) __attribute__((format(printf, 2, 3)))
+  {
+    char text[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    IOLog("PianoDpu: %s\n", text);
+  }
+};
+constinit ExternalHw gExternalHw;
+
+void KernelHw::handler(void *context)
+{
+  KernelHw *h = static_cast<KernelHw *>(context);
+  if (!h->clocksReady()) {
+    // Nothing of MDSS may be read, so nothing can drop the line: returning alone, a line that stays up is taken again for ever
+    // (gpu-sleep-irq, 2026-12-26). Nothing here switches these clocks off (DpuMdpClock.h moves PLL0 under a running branch), so
+    // there is no off and on to tie the line to: such an entry is a stray, and the storm guard takes the line off at the
+    // distributor after 2000 in 100 ms, the waits poll.
+    pianoirq::bump(h->gated);
+    if (h->line.stray()) {
+      h->waiter.kick();
+      gExternalHw.waiter.kick();
+    }
+    return;
+  }
+  uint32_t bits = 0;
+  bool panelBits = false, externalBits = false;
+  h->withIntrLock([&] {
+    bits = flip::serviceIrq([h](uint64_t pa) { return h->rd(pa); },
+                            [h](uint64_t pa, uint32_t v) {
+                              if (h->clocksReady()) wr32(h->mdss + uintptr_t(pa - kMdss), v);
+                            });
+    dsb();
+    if (!bits) return;
+    if (const uint32_t mine = bits & (external::kVsync | external::kUnderrun)) {
+      __atomic_fetch_or(&gExternalHw.sticky, mine, __ATOMIC_RELEASE);
+      externalBits = true;
+    }
+    if (const uint32_t panel = bits & ~(external::kVsync | external::kUnderrun)) {
+      if (panel & flip::kVsyncIntf1) {
+        __atomic_store_n(&h->vsyncAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+        __atomic_add_fetch(&h->vsyncSeq, 1ull, __ATOMIC_RELEASE);
+      }
+      __atomic_fetch_or(&h->sticky, panel, __ATOMIC_RELEASE);
+      if (panel & flip::kVsyncIntf1) panelFrameStarted();
+      panelBits = true;
+    }
+    if (bits & vblankClientBits()) fireVblankClients(bits);
+  });
+  if (bits) {
+    if (panelBits) h->waiter.kick();
+    if (externalBits) gExternalHw.waiter.kick();
+    return;
+  }
+  if (h->line.stray()) {   // a storm: the line is off at the GIC now, the waits poll
+    h->waiter.kick();
+    gExternalHw.waiter.kick();
+  }
+}
+
 constinit flip::Flipper<KernelHw> gFlipper(gHw);
 void panelFrameStarted() { gFlipper.still.frameStarted(); }
 
@@ -596,48 +709,23 @@ IOInterruptEventSource *gScaleClient;  // under gLock, detached before the IOMFB
 uint64_t gPanelEpoch;              // under gLock: invalidate readers across complete panel cycles
 pianoirq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
-constinit dp::DmaArena gDpArena;
-IOBufferMemoryDescriptor *gDpTables;
-IOBufferMemoryDescriptor *gDpFrames[dp::kSlotCount];
-struct DpSmmuIo {
-  uint32_t rd(uint32_t off) { return gHw.smmuRd(off); }
-  void wr(uint32_t off, uint32_t v) { gHw.smmuWr(off, v); }
-  void wr64(uint32_t off, uint64_t v) { gHw.smmuWr64(off, v); }
-  void delayUs(unsigned us) { gHw.delayUs(us); }
-  void barrier() { gHw.barrier(); }
-  void clean(const void *p, size_t n) { gHw.clean(p, n); }
-};
+// The DisplayPort output. gExternalLock: its flips, start and stop, taken alone.
+constinit external::Output<ExternalHw> gExternal(gExternalHw);
+constinit external::Windows gExternalWindows;
+IOBufferMemoryDescriptor *gExternalTables;
+IOLock *gExternalLock;
+uint64_t gExternalGeneration;   // under gExternalLock: the DP service's head whose frames are taken, 0 while the output is down
+volatile bool gExternalReady;   // the bank translates with the output's tables under it, for the boot
+volatile bool gExternalScanning;   // the output's timing engine runs: its frames and the panel's share the bank
 
-bool dpBankFormatMatches(const smmu::BankPlan &plan, DpSmmuIo &io)
+// The bank as its owner found and planned it, and room for the output's tables under its root.
+bool reserveExternal(const smmu::Tables &primary)
 {
-  return io.rd(smmu::cbarOffset(plan.bank)) == plan.cbar && io.rd(smmu::cba2rOffset(plan.bank)) == plan.cba2r;
-}
-
-bool reserveDpDma(const smmu::Tables &primary)
-{
-  DpSmmuIo io;
+  const auto &plan = gFlipper.plan;
   uint64_t pa = 0;
-  if (!dpBankFormatMatches(gFlipper.plan, io) || !gHw.contiguous(gDpTables, dp::kDmaTableBytes, &pa)) return false;
-  return gDpArena.reserve(primary, static_cast<uint64_t *>(gDpTables->getBytesNoCopy()), pa, cleanRange);
-}
-
-// The external path can only use the exact bank configuration published by
-// the primary owner. Reads and leaf edits share the primary transaction lock.
-bool dpBankOwned()
-{
-  return gFlipper.sharedContext && gFlipper.bankOwned();
-}
-
-bool dpBankHealthy() { return gFlipper.externalHealthy(); }
-
-bool completeDpFrame(unsigned slot)
-{
-  auto *&memory = gDpFrames[slot];
-  if (!memory) return true;
-  if (memory->complete(kIODirectionOut) != kIOReturnSuccess) return false;
-  memory->release();
-  memory = nullptr;
-  return true;
+  return gHw.smmuRd(smmu::cbarOffset(plan.bank)) == plan.cbar && gHw.smmuRd(smmu::cba2rOffset(plan.bank)) == plan.cba2r &&
+         gHw.contiguous(gExternalTables, external::kDmaTableBytes, &pa) &&
+         gExternalWindows.reserve(primary, static_cast<uint64_t *>(gExternalTables->getBytesNoCopy()), pa, cleanRange);
 }
 
 // The boot loader's table memory for the walk of a bank it translates (piano-dpu-smmu=3): pages mapped on demand, read only.
@@ -753,93 +841,46 @@ IOLock *flipTransactionLock()
   return lock;
 }
 
-namespace dp {
+bool externalReady() { return __atomic_load_n(&gExternalReady, __ATOMIC_ACQUIRE); }
+bool externalScanning() { return __atomic_load_n(&gExternalScanning, __ATOMIC_ACQUIRE); }
 
-IOReturn dpDmaHealth(bool wait)
+bool externalStart(uint64_t generation, const external::Timing &timing)
 {
-  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
-  if (!lock) return kIOReturnNotReady;
-  if (wait) IOLockLock(lock);
-  else if (!IOLockTryLock(lock)) return kIOReturnBusy;
-  const bool healthy = dpBankHealthy();
-  IOLockUnlock(lock);
-  return healthy ? kIOReturnSuccess : kIOReturnOffline;
-}
-
-bool mapDpDma(unsigned slot, uint32_t bytes, void *&pixels)
-{
-  pixels = nullptr;
-  if (slot >= kSlotCount || !bytes || bytes > kMaxPages * kDmaPage) return false;
-  auto *lock = flipTransactionLock();
-  if (!lock) return false;
-  const unsigned pages = (bytes + kDmaPage - 1) / kDmaPage;
-  const size_t listBytes = pages * sizeof(uint64_t);
-  auto *list = static_cast<uint64_t *>(IOMallocData(listBytes));
-  const IOOptionBits options = IOOptionBits(kIODirectionOut) | IOOptionBits(kIOMemoryMapperNone);
-  auto *memory = list ? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options,
-                                                                    pages * kDmaPage, kDmaPage) : nullptr;
-  void *cpu = memory ? memory->getBytesNoCopy() : nullptr;
-  const bool pinned = cpu && memory->prepare(kIODirectionOut) == kIOReturnSuccess;
-  bool mapped = false;
-  if (pinned) {
-    unsigned count = 0;
-    const char *why = nullptr;
-    const bool listed = listPages(memory, list, pages, &count, &why);
-    bzero(cpu, pages * kDmaPage);
-    IOLockLock(lock);
-    const uint64_t started = nowUs();
-    const uint32_t frameBefore = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
-    DpSmmuIo io;
-    if (!gDpFrames[slot]) {
-      gDpFrames[slot] = memory;
-      memory = nullptr;
-      mapped = listed && count == pages && dpBankHealthy() && gDpArena.map(slot, list, count, gFlipper.plan, io);
-      if (!mapped && !gDpArena.owns(slot)) completeDpFrame(slot);
-    }
-    const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
-    const uint32_t irqAfter = gHw.rd(kMdp + kTopIntrStatus);
-    const uint32_t underruns = irqAfter == UINT32_MAX ? irqAfter : (irqAfter | flipPendingUnderruns(false)) & flip::kUnderrunBits;
-    const uint64_t elapsed = nowUs() - started;
-    IOLockUnlock(lock);
-    note("DP DMA map slot %u pages %u, flip lock %llu us, INTF1 %08x -> %08x, underruns %#x: %s", slot, count,
-         (unsigned long long)elapsed, frameBefore, frameAfter, underruns, mapped ? "mapped" : "failed");
+  if (!externalReady() || !generation) return false;
+  IOLockLock(gExternalLock);
+  const bool ok = gExternal.start(timing, gExternalWindows, gFlipper.plan, gFlipper.guardPa);
+  if (ok) {
+    gExternalGeneration = generation;
+    __atomic_store_n(&gExternalScanning, true, __ATOMIC_RELEASE);
   }
-  if (memory) {
-    if (pinned) memory->complete(kIODirectionOut);
-    memory->release();
-  }
-  if (list) IOFreeData(list, listBytes);
-  if (mapped) pixels = cpu;
-  return mapped;
-}
-
-bool retireDpDma(bool fetchRetired)
-{
-  IOLock *lock = flipTransactionLock();
-  if (!lock || !fetchRetired) return false;
-  IOLockLock(lock);
-  const uint64_t started = nowUs();
-  const uint32_t frameBefore = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
-  DpSmmuIo io;
-  bool mapped = false;
-  for (unsigned slot = 0; slot < kSlotCount; ++slot) mapped |= gDpArena.owns(slot);
-  bool ok = !mapped || (dpBankOwned() && gDpArena.retire(fetchRetired, gFlipper.plan, io));
-  if (ok)
-    for (unsigned slot = 0; slot < kSlotCount; ++slot)
-      ok &= completeDpFrame(slot);
-  const uint32_t frameAfter = gHw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount);
-  const uint32_t irqAfter = gHw.rd(kMdp + kTopIntrStatus);
-  const uint32_t underruns = irqAfter == UINT32_MAX ? irqAfter : (irqAfter | flipPendingUnderruns(false)) & flip::kUnderrunBits;
-  const uint64_t elapsed = nowUs() - started;
-  IOLockUnlock(lock);
-  if (mapped) note("DP DMA retire: flip lock %llu us, INTF1 %08x -> %08x, underruns %#x: %s", (unsigned long long)elapsed,
-                   frameBefore, frameAfter, underruns, ok ? "retired" : "held");
+  IOLockUnlock(gExternalLock);
+  flipRouteChanged();
+  if (ok) gWatch.kick();
   return ok;
 }
 
-void cleanDpDma(const void *p, size_t bytes) { cleanRange(p, bytes); }
+bool externalStop()
+{
+  if (!externalReady()) return true;
+  IOLockLock(gExternalLock);
+  gExternalGeneration = 0;
+  const bool ok = gExternal.stop();
+  __atomic_store_n(&gExternalScanning, false, __ATOMIC_RELEASE);
+  IOLockUnlock(gExternalLock);
+  flipRouteChanged();
+  return ok;
+}
 
-}  // namespace dp
+uint32_t externalFrames() { return gExternal.frames(); }
+
+void externalIntfWords(pianodp::IntfWords &w)
+{
+  const auto rd = [](uint32_t off) { return gHw.rd(external::intf(off)); };
+  w = {rd(kIntfEn), rd(kIntfConfig), rd(kIntfConfig2), rd(kIntfPanelFormat), rd(kIntfCountEn), rd(kIntfHsyncCtl), rd(kIntfVsyncPeriod),
+       rd(kIntfVsyncWidth), rd(kIntfDispHctl), rd(kIntfActHctl), rd(kIntfDataHctl), rd(kIntfActDataHctl), rd(kIntfDispVStart),
+       rd(kIntfDispVEnd), rd(kIntfActVStart), rd(kIntfActVEnd), rd(kIntfPolarity), rd(kIntfBorder), rd(kIntfUnderflowColor),
+       rd(kIntfHsyncSkew), rd(kIntfMux), rd(kIntfStatus), rd(kIntfFrameCount)};
+}
 
 void flipInvalidateCleanEpochs()
 {
@@ -885,24 +926,6 @@ bool flipClearCursor()
 }
 
 static void notifyScaleClient();
-
-static bool cursorYieldRequested()
-{
-  return gFlipper.cursorVisible() && dp::dpScanoutHoldsPipe(overlay::kCursorPipe);
-}
-
-bool flipYieldDirectAndCursor(IOLock *lock, uint32_t pipes)
-{
-  // The GOP copy worker owns the shadow pixels. Keep the currently scanned
-  // surface wired while that worker composes and flushes a complete shadow.
-  uint64_t deadline;
-  clock_interval_to_deadline(250, kMillisecondScale, &deadline);
-  if (cursorYieldRequested()) notifyScaleClient();
-  while ((gFlipper.directBusy() || (gScaleClient && cursorYieldRequested())) && !gPanelPaused && !gFlipper.quarantined()) {
-    if (IOLockSleepDeadline(lock, &gFlipper, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
-  }
-  return !gPanelPaused && gFlipper.yieldDpPipes(pipes);
-}
 
 void flipActivity()
 {
@@ -1016,7 +1039,6 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
   case PianoDpuScaleRecovery::status:
     if (gFlipper.quarantined()) result = kIOReturnOffline;
     else if (gFlipper.needsNativeCopy()) result = kIOReturnNotReady;
-    else if (cursorYieldRequested()) result = kIOReturnBusy;
     break;
   case PianoDpuScaleRecovery::complete:
     if (source != gScaleClient || !source) result = kIOReturnBadArgument;
@@ -1025,12 +1047,6 @@ IOReturn scaleRecoveryFunction(void *operation, void *eventSource)
       result = kIOReturnOffline;
       notifyScaleClient();
     }
-    break;
-  case PianoDpuScaleRecovery::directYieldRequested:
-    if (!dp::dpScanoutBlocksDirect() || !gFlipper.directBusy()) result = kIOReturnNotReady;
-    break;
-  case PianoDpuScaleRecovery::cursorYieldRequested:
-    if (!dp::dpScanoutHoldsPipe(overlay::kCursorPipe)) result = kIOReturnNotReady;
     break;
   default:
     result = kIOReturnBadArgument;
@@ -1047,6 +1063,20 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   PianoDpuFlipRequest *r = static_cast<PianoDpuFlipRequest *>(request);
   *result = kIOReturnSuccess;
   const auto kind = reinterpret_cast<uintptr_t>(handoff);
+  if (kind == kPianoDpuFlipExternal) {
+    auto *frame = static_cast<PianoDpuExternalRequest *>(request);
+    if (!r || r->size < sizeof *frame || r->version != kPianoDpuExternalVersion) {
+      *result = kIOReturnBadArgument;
+    } else if (!externalReady()) {
+      r->result = kPianoDpuFlipOff;
+    } else {
+      IOLockLock(gExternalLock);
+      if (frame->generation == gExternalGeneration) gExternal.request(*frame);
+      else r->result = kPianoDpuFlipPaused;
+      IOLockUnlock(gExternalLock);
+    }
+    return true;
+  }
   const bool direct = kind == kPianoDpuFlipDirect;
   const bool scale = kind == kPianoDpuScalePrepare || kind == kPianoDpuScalePresent;
   const bool cursorMove = kind == kPianoDpuFlipCursorMove;
@@ -1067,7 +1097,6 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
       gFlipper.requestCursor(cursor, cursorMove);
     else
       flip::Flipper<KernelHw>::cursorNotServing(cursor);   // not serving: "off" (copy fallback), never the zero result "shown"
-    if (dp::dpScanoutBlocksDirect() && !cursorYieldRequested()) IOLockWakeup(lock, &gFlipper, false);
     cursor.usingBoot = !gFlipper.quarantined() && !gFlipper.current.surface;
     const bool after = gFlipper.watching();
     if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
@@ -1155,8 +1184,6 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *dire
   if (cursorVisible)
     *cursorVisible = r->result == kPianoDpuFlipShown && gFlipper.cursorVisible();
   timing.pending = false;
-  if (!r->surface && dp::dpScanoutBlocksDirect() && !gFlipper.directBusy() && !cursorYieldRequested())
-    IOLockWakeup(lock, &gFlipper, false);
   const bool after = gFlipper.watching();
   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
   if (gFlipper.quarantined()) {
@@ -1401,6 +1428,28 @@ void registerPresentTimingSysctl()
   sysctl_register_oid(&oid);
 }
 
+// The DisplayPort output's watch, and its counts in the registry.
+bool watchExternal(IOService *owner)
+{
+  if (!externalReady()) return false;
+  IOLockLock(gExternalLock);
+  const bool running = gExternal.running();
+  if (running) gExternal.watch();
+  const uint32_t frames = running ? gExternal.frames() : 0;
+  const external::Stats st = gExternal.st;
+  IOLockUnlock(gExternalLock);
+  owner->setProperty("piano-dpu-external", running);
+  owner->setProperty("piano-dpu-external-frames", frames, 32);
+  owner->setProperty("piano-dpu-external-flips", st.flips, 64);
+  owner->setProperty("piano-dpu-external-compressed-flips", st.compressed, 64);
+  owner->setProperty("piano-dpu-external-cursor-flips", st.cursorFlips, 64);
+  owner->setProperty("piano-dpu-external-underruns", st.underruns, 64);
+  owner->setProperty("piano-dpu-external-latch-timeouts", st.latchTimeouts, 64);
+  owner->setProperty("piano-dpu-external-smmu-faults", st.smmuFaults, 64);
+  owner->setProperty("piano-dpu-external-decode-errors", st.decodeErrors, 64);
+  return running;
+}
+
 }  // namespace
 
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel, bool reserveDp, uint32_t measuredFramePeriodUs)
@@ -1418,9 +1467,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   const bool autonomousRefresh = PE_parse_boot_arg_str("piano-dpu-refresh", refresh, sizeof refresh) && !strcmp(refresh, "auto");
   const bool hardwarePair = bootArg("native-gop-display-builtin", 1) != 1 && bootArg("piano-dpu-dyn-refresh", 0) == 1;
   cfg.directScanout = pianoDpuDirectEnabled(bootArg("piano-dpu-direct-scanout", kPianoDpuDirectDefault), autonomousRefresh,
-                                           hardwarePair, unsigned(pianodpd::streamProfile(bootArg)));
-  cfg.dpHoldsPipe = dp::dpScanoutHoldsPipe;
-  cfg.dpHoldsScanout = dp::dpScanoutBlocksDirect;
+                                           hardwarePair);
   cfg.videoVote = voteVideoBandwidth;
   cfg.flush = bootArg("piano-dpu-flush", 0);
   cfg.underrun = bootArg("piano-dpu-underrun", 1) != 0;
@@ -1432,6 +1479,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.watchS > 3600) cfg.watchS = 3600;
   cfg.cadenceS = bootArg("piano-dpu-cadence", 0);
   if (cfg.cadenceS > 3600) cfg.cadenceS = 3600;
+  cfg.dpHoldsScanout = externalScanning;
   registerFlipRing();
   stage(6, "B1b: zero-copy flips (docs/drivers/dpu.md section 8)");
   note("B1b: piano-dpu-flip=%u irq=%u flush=%#x underrun=%u latch=%u ms watch=%u s smmu=%u cadence=%u s", level, cfg.irq, cfg.flush,
@@ -1481,13 +1529,17 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   IOLock *lock = flipTransactionLock();
   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kPianoDpuFlipFunction);
-  if (!lock || !symbol) {
+  gIntrGate = IOSimpleLockAlloc();
+  gTlbLock = IOLockAlloc();
+  gExternalLock = IOLockAlloc();
+  if (!lock || !symbol || !gIntrGate || !gTlbLock || !gExternalLock) {
     stage(-6, "B1b: no lock");
     publish("failed: no lock");
     return;
   }
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
   gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kSlotPages * sizeof(uint64_t)));   // kept for the boot
+  if (reserveDp) gExternal.pages = static_cast<uint64_t *>(IOMalloc(external::kSurfaces.slotPages() * sizeof(uint64_t)));
   stage(7, "B1b step 4: the DPU's SMMU bank in place and flips for NativeGopDisplay");
   IOLockLock(lock);
   if (flipPresentationQuarantined()) {
@@ -1499,9 +1551,10 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (page) gHw.smmu1 = uintptr_t(page->getVirtualAddress());
   }
   gFlipper.measuredFramePeriodUs = measuredFramePeriodUs;
-  const bool ok = gFlipper.startServing(s, m, identity, reserveDp && gHw.smmu1 ? reserveDpDma : nullptr) &&
+  const bool ok = gFlipper.startServing(s, m, identity, reserveDp && gHw.smmu1 ? reserveExternal : nullptr) &&
                   (level < 5 || gFlipper.cursorProbe());
-  const bool dpReady = reserveDp && dpBankHealthy();
+  const bool dpReady = gFlipper.sharedContext && gExternal.pages;
+  __atomic_store_n(&gExternalReady, dpReady, __ATOMIC_RELEASE);
   IOLockUnlock(lock);
   if (reserveDp) owner->setProperty("piano-dpu-dp-arena", dpReady ? "ready" : "unavailable");
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
@@ -1519,7 +1572,6 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.latch2Stage) owner->setProperty("piano-dpu-latch-2stage", 1ULL, 32);
   registerPresentTimingSysctl();
   __atomic_store_n(&gServing, true, __ATOMIC_RELEASE);
-  if (dpReady) dp::dpPanelReady();
   // The watch: every piano-dpu-watch s while a surface is on the panel, else asleep until one is (an idle desktop on the boot
   // framebuffer wakes nothing here).
   for (;;) {
@@ -1531,7 +1583,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
     if (gFlipper.needsNativeCopy() || gFlipper.quarantined()) notifyScaleClient();
     IOLockUnlock(lock);
-    if (failed) {
+    const bool outputRuns = watchExternal(owner);
+    if (failed && !outputRuns) {
       IOLockLock(lock);
       gFlipper.summary(true);
       IOLockUnlock(lock);
@@ -1540,7 +1593,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
       stage(-8, "B1b: off for the boot (copies); the revert lines above say why");
       return;
     }
-    if (watching) gWatch.wait(seen, cfg.watchS * 1000);
+    if ((watching || outputRuns) && cfg.watchS) gWatch.wait(seen, cfg.watchS * 1000);
     else gWatch.wait(seen);
   }
 }

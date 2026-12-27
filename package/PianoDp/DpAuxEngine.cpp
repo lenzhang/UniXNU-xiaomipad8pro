@@ -807,7 +807,8 @@ bool DpAuxEngine::sendVideo()
 {
   if (!trained_ || closing_ || !connected()) return false;
   io().write(kLinkState, kMainlinkSendVideo);
-  videoOn_ = io().waitSet(kDpLink + kLinkMainlinkReady, kMainlinkVideoReady, 1000, 10, &activeTicket_);
+  // WAIT_FOR_VIDEO_READY_TIMEOUT_JIFFIES
+  videoOn_ = io().waitSet(kDpLink + kLinkMainlinkReady, kMainlinkVideoReady, 1000, 500, &activeTicket_);
   // Observation only: the controller's state and video-ready bits right after the command (before any failure reset).
   videoObs_ = {};
   videoObs_.attempted = true;
@@ -836,7 +837,7 @@ bool DpAuxEngine::pushIdle(const DpTrainingTicket *ticket)
     return false;
   }
   io().write(kLinkState, kMainlinkPushIdle);
-  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 10, ticket);
+  const bool idle = io().waitSet(kLinkIrq, kMainlinkIdleSent, 1000, 30, ticket);   // IDLE_PATTERN_COMPLETION_TIMEOUT_JIFFIES
   io().write(kLinkIrq, masks | ack);
   if (idle) videoOn_ = false;
   return idle;

@@ -30,7 +30,6 @@ struct WorkerAcquire {
     Acquire fence;
     bool deferred = false;
     bool recoverNative = false;
-    bool yieldCursor = false;
 };
 constexpr uint32_t kPollNs = 1000000;
 constexpr uint64_t kWatchSafetyNs = 16000000;

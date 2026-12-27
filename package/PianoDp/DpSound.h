@@ -69,7 +69,8 @@ template <class Env, class Link> class DpSoundPort {
   }
 
   // Before the stream, the link or a clock of either stops: no new claim, then the claim's end and the link's sound off. False: the
-  // graph is not known to be closed yet. Nothing may be stopped then; call again. returning: for a mode change.
+  // graph is not known to be closed yet. Nothing may be stopped then; call again. returning: the display stays (a mode change, its
+  // sleep, a link that trains again), and with it the device, silent until the next stream or gone().
   bool drain(Link &link, unsigned ms, bool returning = false)
   {
     env_.lock();
@@ -96,6 +97,16 @@ template <class Env, class Link> class DpSoundPort {
     returning_ = false;
     env_.unlock();
     changed();
+  }
+
+  // The display went away without another stream.
+  void gone()
+  {
+    env_.lock();
+    const bool told = returning_;
+    returning_ = false;
+    env_.unlock();
+    if (told) changed();
   }
 
   void retire()

@@ -253,64 +253,56 @@ void testTransport()
       Vector{241500, 2, 2560, 2720, 28980, 64800, 0x34, 0x00200024, 0x00450047},
       Vector{297000, 2, 3840, 4400, 36025, 65500, 0x27, 0x000f0021, 0},
       Vector{594000, 4, 3840, 4400, 72050, 65500, 0x27, 0x000b0021, 0}}) {
-    const auto p = planStream({540000, v.lanes}, v.khz * 1000, v.width, v.total);
+    const DpExternalTiming mode{{uint16_t(v.total), uint16_t(v.width), 44, 100, 0, true}, {1125, 1080, 5, 36, 4, true},
+                                v.khz * 1000, 60u << 16};
+    const DpLink link{540000, v.lanes};
+    const auto p = planStream(link, mode);
     CHECK(p.mn.m == v.m && p.mn.n == v.n && p.tu.tu == v.size &&
           p.tu.validBoundary == v.boundary && p.tu.validBoundary2 == v.moderation);
+    CHECK(p.matches(link, mode) && !p.matches({270000, v.lanes}, mode));
   }
-  constexpr DpLink link{540000, 2};
-  for (auto bad : {DpLink{}, DpLink{540000, 0}, DpLink{0, 2}, DpLink{810000, 4}})
-    CHECK(!planStream(bad, 148500000, 1920, 2200).fullHz);
-  for (auto hz : {0u, 1000u, 148500001u, 594000000u, UINT32_MAX})
-    CHECK(!planStream(link, hz, 1920, 2200).fullHz);
-  for (auto width : {0u, 1u, 2200u, UINT32_MAX})
-    CHECK(!planStream(link, 148500000, width, 2200).fullHz);
-  CHECK(!planStream(link, 148500000, 1920, UINT32_MAX).fullHz);
-  for (auto h : {1919u, 1920u, 1921u})
-    for (auto blank : {1u, 4u, 280u, 65535u - h})
-      CHECK(planStream(link, 148351000, h, h + blank).mn.n);
-  CHECK(planStream({162000, 1}, 25175000, 640, 800).mn.m);
+  for (auto bad : {DpLink{}, DpLink{540000, 0}, DpLink{0, 2}, DpLink{810000, 4}}) CHECK(!planStream(bad, kTest1080p60));
+  auto mode = kTest1080p60;
+  mode.pixelHz = 0;
+  CHECK(!planStream({540000, 2}, mode));
 }
 
 void testPixelAndStream()
 {
   constexpr uint64_t pixel = kDisp + kCcDpPixel0, rcg = kDisp + kCcDpPixel0Rcg;
-  const auto fractional = pixelClock({540000, 4}, 73003500);
-  const uint32_t denominator = uint16_t(~fractional.d);
-  CHECK(fractional.m && denominator && fractional.cfg == 0x2201);
-  const auto generatedHz = uint64_t(fractional.m) * 1350000000 / denominator;
-  CHECK(generatedHz >= 73003490 && generatedHz <= 73003510);
-  const DpTiming mode{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+  // 675 MHz of a 675 MHz parent needs no counter; 533.25 MHz of 1350 MHz is 79/200, D held to what M and N allow.
+  CHECK(pixelClock(1, 1).cfg == 0x0201 && !pixelClock(1, 1).m && !pixelClock(0, 1).cfg && !pixelClock(3, 2).cfg);
+  const auto uhd = pixelClock(79, 200);
+  CHECK(uhd.cfg == 0x2201 && uhd.m == 79 && uint16_t(~uhd.n) == 200 - 79 && uint16_t(~uhd.d) == 200);
   for (uint32_t rate : {162000u, 270000u, 540000u}) {
     for (uint64_t blocked : {uint64_t(0), rcg, pixel, kDpP0 + kP0IntfConfig, kLink + 0x10}) {
       Board hw;
       hw.regs[rcg + kRcgCfg] = 0x400;
-      hw.regs[kDpP0 + kP0IntfConfig] = 2;
+      hw.regs[kDpP0 + kP0IntfConfig] = 0x12;   // left in wide bus
+      hw.regs[kDpP0 + kP0DscDto] = 7;
       DpSm8750 board(hw.io());
       const auto ops = board.ops();
       DpComboPhy combo(ops);
       DpAuxEngine aux(2, combo);
-      DpMsaTu msa;
       const DpLink link{rate, rate == 540000 ? 2u : 4u};
-      const auto plan = planStream(link, 148500000, 1920, 2200);
-      CHECK(computeDpMsaTu(mode, link, msa));
+      const auto plan = planStream(link, kTest1080p60);
       CHECK(aux.hpd(route(3, false)));
       CHECK(ops.acquire(ops.mmio.context, DpResource::LinkClocks, rate * 1000));
       const auto beforeUpdate = hw.stores.size();
-      CHECK(!board.startStream(link, UINT32_MAX, msa, plan) && hw.stores.size() == beforeUpdate);
-      CHECK(!board.startStream(link, 74250000, msa, {}) && hw.stores.size() == beforeUpdate);
+      CHECK(!board.startStream({}) && hw.stores.size() == beforeUpdate);
       CHECK(!board.soundOn(link) && hw.stores.size() == beforeUpdate); // no stream to carry it
       hw.regs[rcg] = 1; // An inherited UPDATE is still in flight.
-      CHECK(!board.startStream(link, 74250000, msa, plan) && hw.stores.size() == beforeUpdate);
+      CHECK(!board.startStream(plan) && hw.stores.size() == beforeUpdate);
       hw.regs[rcg] = 0;
       if (blocked == rcg) hw.blockedRcg = rcg;
       else hw.ignoredWrite = blocked;
-      CHECK(board.startStream(link, 74250000, msa, plan) == !blocked);
+      CHECK(board.startStream(plan) == !blocked);
       CHECK(!ops.release(ops.mmio.context, DpResource::LinkClocks));
       if (!blocked) {
-        const auto clock = pixelClock(link, 74250000);
-        CHECK(clock.m == 11 && uint16_t(~clock.d) == (rate == 162000 ? 120 : 200));
+        const auto clock = pixelClock(plan.clock.m, plan.clock.n);
+        CHECK(clock.m == 11 && uint16_t(~clock.n) == (rate == 162000 ? 60 : 100) - 11);   // 148.5 of 810 or 1350 MHz
         CHECK(hw.regs[rcg + kRcgCfg] == 0x2201 && hw.regs[pixel] == 1);
-        CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 0x12 && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
+        CHECK(hw.regs[kDpP0 + kP0IntfConfig] == 2 && !hw.regs[kDpP0 + kP0DscDto] && hw.regs[kDpP0 + kP0TimingEngineEn] == 0);
         CHECK((hw.regs[kLink + kLinkConfigCtrl] & 1) && hw.regs[kLink + kLinkMisc] == 0x21);
         CHECK(hw.regs[kLink + kLinkMvid] == plan.mn.m && hw.regs[kLink + kLinkNvid] == plan.mn.n);
         CHECK(hw.regs[kLink + kLinkTotalHorVer] == (1125u << 16 | 2200) && hw.regs[kLink + kLinkStartHorVer] == (41u << 16 | 192));
@@ -323,7 +315,7 @@ void testPixelAndStream()
         CHECK(board.readStreamSource(src));
         CHECK(src.pixBranch == 1 && src.pixRcgCmd == 0 && src.pixRcgCfg == 0x2201);
         CHECK(src.pixRcgM == clock.m && src.pixRcgN == clock.n && src.pixRcgD == clock.d);
-        CHECK(src.p0IntfConfig == 0x12 && src.p0Bist == 0 && src.p0TimingEn == 0);
+        CHECK(src.p0IntfConfig == 2 && src.p0Bist == 0 && src.p0TimingEn == 0);
         CHECK(src.hwVersion == 0x10020000 && src.mainlinkReady != UINT32_MAX && src.intrStatus2 != UINT32_MAX);
         CHECK(src.mainlinkCtrl == hw.regs[kLink + kLinkMainlinkCtrl]);
         CHECK(src.laneMap == hw.regs[kLink + kLinkLaneMap] && src.configCtrl == hw.regs[kLink + kLinkConfigCtrl]);
@@ -348,7 +340,8 @@ void testPixelAndStream()
       }
       hw.ignoredWrite = hw.blockedRcg = 0;
       CHECK(board.stopStream() && board.stopStream());
-      CHECK(!hw.regs[pixel] && hw.regs[rcg + kRcgCfg] == 0x400 && hw.regs[kDpP0 + kP0IntfConfig] == 2);
+      CHECK(!hw.regs[pixel] && hw.regs[rcg + kRcgCfg] == 0x400 && hw.regs[kDpP0 + kP0IntfConfig] == 0x12 &&
+            hw.regs[kDpP0 + kP0DscDto] == 7);
       CHECK(!hw.regs[kLink + 0x10] && !hw.regs[kLink + 0x4c] && !hw.regs[rcg + kRcgM]);
       CHECK(ops.release(ops.mmio.context, DpResource::LinkClocks) && aux.close());
     }
@@ -368,19 +361,17 @@ void testGate()
 void testClockLossDuringRetirement()
 {
   const DpLink link{540000, 4};
-  const DpTiming mode{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
-  DpMsaTu msa;
-  CHECK(computeDpMsaTu(mode, link, msa));
-  const auto plan = planStream(link, 148500000, 1920, 2200);
+  const auto plan = planStream(link, kTest1080p60);
   for (const auto gate : {kGcc + 0x27004, kDisp + 0x9000, kDisp + 0x80b0, kAuxCbcr,
                           kLinkCbcr, kIntfCbcr, kDisp + kCcDpPixel0, kQmpPower, kQmpAux, kQmpComAux}) {
     Board hw;
+    hw.regs[kDpP0 + kP0IntfConfig] = 0x10;   // left in wide bus: a word to give back on the pixel clock
     DpSm8750 board(hw.io());
     const auto ops = board.ops();
     DpComboPhy combo(ops);
     DpAuxEngine aux(2, combo);
     CHECK(aux.hpd(route(3, true)) && ops.acquire(ops.mmio.context, DpResource::LinkClocks, 540000000));
-    CHECK(board.startStream(link, 74250000, msa, plan) && board.soundOn(link));
+    CHECK(board.startStream(plan) && board.soundOn(link));
     const auto saved = hw.regs[gate];
     if (gate == kQmpPower) hw.regs[gate] |= 1;
     else hw.regs[gate] = gate == kDisp + 0x9000 ? 1 : 0;

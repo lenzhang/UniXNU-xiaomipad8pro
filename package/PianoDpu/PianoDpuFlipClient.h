@@ -96,9 +96,9 @@ constexpr bool pianoDpuScalerEnabled(uint32_t arg) { return arg == 1; }
 // Version 1 used a boolean producer flag. It must never be mistaken for a lease.
 constexpr uint32_t kPianoDpuDirectVersion = 2;
 constexpr unsigned kPianoDpuDirectDefault = 1;
-constexpr bool pianoDpuDirectEnabled(uint32_t arg, bool autonomousRefresh, bool dynamicRefresh, unsigned dpStream)
+constexpr bool pianoDpuDirectEnabled(uint32_t arg, bool autonomousRefresh, bool dynamicRefresh)
 {
-  return arg == 1 && !autonomousRefresh && !dynamicRefresh && dpStream != 1;
+  return arg == 1 && !autonomousRefresh && !dynamicRefresh;
 }
 
 // K11 #6: the DPU's vsync as the display tick (NativeGopDisplay's GOP vblank timer and DP head poll, audit #37/#38).
@@ -149,11 +149,10 @@ enum PianoDpuFlipResult : uint32_t {
 };
 
 // The panel's IOMFB work loop subscribes with a provider-less IOInterruptEventSource
-// in p2. Status returns NotReady for a blanked scanout awaiting native pixels,
-// Busy for a DP cursor handoff, and Offline for permanent quarantine.
-// The copy worker queries pending handoffs and acknowledges them by flipping to the splash.
+// in p2. Status returns NotReady for a blanked scanout awaiting native pixels
+// and Offline for permanent quarantine.
 constexpr char kPianoDpuScaleRecoveryFunction[] = "PianoDpuScaleRecovery";
-enum class PianoDpuScaleRecovery : uintptr_t { status, attach, detach, complete, directYieldRequested, cursorYieldRequested };
+enum class PianoDpuScaleRecovery : uintptr_t { status, attach, detach, complete };
 
 struct PianoDpuFlipRequest {
   uint32_t size;              // sizeof(PianoDpuFlipRequest)
@@ -192,6 +191,33 @@ struct UbwcRequest {
   bool producerComplete = false;
 };
 } // namespace pianodpu::flip
+
+// Selector 9 is kernel-only: a frame, a cursor or both for the DisplayPort output (DpuExternal.h). The output runs between the DP
+// service's connect and disconnect, and only for the generation of its head: kPianoDpuFlipPaused means it does not, and the caller
+// keeps the frame for the next one. A cursor the hardware cannot show is left out and the frame still shows.
+// Adapted from yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 drivers/soc/display/Sm8750Dpu/Sm8750DpuFlipClient.h
+// (SPDX-License-Identifier: BSD-2-Clause-Patent; Copyright (c) 2026, Leo Zhang. All rights reserved.).
+constexpr uintptr_t kPianoDpuFlipExternal = 9;
+constexpr uint32_t kPianoDpuExternalVersion = 6;
+enum class PianoDpuExternalCursorOp : uint32_t { keep, hide, show };
+struct PianoDpuExternalCursor {
+  PianoDpuExternalCursorOp op = PianoDpuExternalCursorOp::keep;
+  uint32_t format = 0;                                  // 'BGRA', straight alpha
+  void *surface = nullptr, *memory = nullptr;           // as in PianoDpuFlipRequest
+  uint64_t offset = 0, rowBytes = 0, width = 0, height = 0;
+  int32_t x = 0, y = 0;                                 // where the surface's pixel (0, 0) goes
+  int32_t glyphX = 0, glyphY = 0, glyphW = 0, glyphH = 0; // the part of it that is drawn
+  uint32_t result = kPianoDpuFlipShown;                 // out
+};
+struct PianoDpuExternalRequest {
+  PianoDpuFlipRequest flip;   // size == sizeof(PianoDpuExternalRequest); version == kPianoDpuExternalVersion
+  uint64_t generation = 0;
+  bool producerComplete = false;
+  bool keepBase = false;      // the frame on the output stays: only the cursor
+  bool compressed = false;    // plane says how
+  pianodpu::flip::UbwcFrame plane;
+  PianoDpuExternalCursor cursor;
+};
 
 // CTL_FLUSH's bit of the cursor plane's own pipe (DMA4; DpuHw.h kPipes, pinned in DpuFlip.h against overlay::kCursorFlush). A cursor
 // request that flushed anything beside it re-latched the mixer stages or the CTL with it (a show, a hide): what the flip trace counts.

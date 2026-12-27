@@ -216,6 +216,7 @@ bool voteDisplayBandwidth(const Mode &mode, uint32_t videoKBps = 0)
     return false;
   }
   const Sm8750RpmhCmd cmd{addr, Sm8750BcmCommand(1, 1, vote.average, vote.peak)};
+  const dp::DisplayResources hold;
   if (dp::dpOwnsDisplayResources()) return dp::dpUpdatePanelVote(cmd.addr, cmd.data);
 
   IOMemoryMap *drv = mapVoteRange(0x16520000, 0x10000);
@@ -406,6 +407,7 @@ struct MdpClockHal {
 mdpclock::Step kernelStepMdpClock(uint64_t mdpHz)
 {
   MdpClockHal hal{gIo};
+  const dp::DisplayResources hold;
   const uint64_t target = dp::dpPanelMdpTarget(mdpHz);
   const mdpclock::Step s = mdpclock::step(hal, target);
   if (s.ok) {

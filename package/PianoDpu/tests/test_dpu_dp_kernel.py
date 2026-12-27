@@ -13,13 +13,13 @@ driver = tests.parent
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--source', type=Path, default=driver / 'DpuDpKernel.cpp')
 parser.add_argument('--sanitize', action='store_true')
-parser.add_argument('--case', choices=('release', 'bandwidth'))
+parser.add_argument('--case', choices=('session', 'release', 'bandwidth'))
 args = parser.parse_args()
 
 with tempfile.TemporaryDirectory(prefix='dpu-dp-kernel-') as temporary:
     build = Path(temporary)
     # Replace the platform includes. Keep the provider and its public host-portable
-    # declarations verbatim, including acquisition, release, and the panel queries.
+    # declarations verbatim, including the session, the resources and the panel queries.
     source = args.source.read_text()
     body = source[source.index('namespace pianodpu::dp {'):]
     (build / 'DpuDpKernel.inc').write_text(f'#line 1 "{args.source.name}"\n' + body)
@@ -29,12 +29,12 @@ with tempfile.TemporaryDirectory(prefix='dpu-dp-kernel-') as temporary:
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
     binary = build / 'dpu-dp-kernel'
-    subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags, '-I', str(driver), '-I', str(build),
-                    str(tests / 'dpu_dp_kernel_fixture.cpp'), str(driver / 'DpuDpScanout.cpp'),
+    subprocess.run([*shlex.split(os.environ.get('CXX', 'c++')), *flags, '-I', str(driver), '-I', str(driver.parent), '-I', str(build),
+                    str(tests / 'dpu_dp_kernel_fixture.cpp'),
                     '-o', str(binary)], check=True)
     groups = {
-        'release': [(phase, fault) for phase in ('after-yield', 'online')
-                    for fault in ('gate', 'step', 'rpmh-read', 'third-vote')],
+        'session': [('session', scenario) for scenario in ('life', 'clock', 'failures')],
+        'release': [('release', fault) for fault in ('gate', 'step', 'rpmh-read', 'third-vote')],
         'bandwidth': [('bandwidth', operation) for operation in ('raise', 'panel-vote', 'restore')],
     }
     failed = False

@@ -4,6 +4,7 @@
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
 #include "DpQmpPhy.h"
+#include "gpl-2.0-only/DpStreamMath.h"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <vector>
 
 using namespace pianodp;
+using namespace sm8750dp;
 using Pattern = DpTrainingPattern;
 using Aux = DpAuxStatus;
 using Train = DpTrainStatus;
@@ -489,8 +491,7 @@ static void testModeBudget()
   const DpLink link{kDpHbr2Khz, 2};
   const EdidMode *mode = preferredFittingMode(info, link);
   CHECK(mode && mode->vic == 95);
-  DpMsaTu stream;
-  CHECK(mode && computeDpMsaTu(mode->timing, link, stream) && stream.validSymbols == 53);
+  CHECK(mode && dpStreamFits(mode->timing, link));
 }
 
 using StatusBytes = std::array<uint8_t, 6>;
@@ -887,58 +888,16 @@ static void testReceiverCaps()
   CHECK(result.status == Train::AuxError && result.auxStatus == Aux::ShortTransfer && !result.attempts && !malformed.writes);
 }
 
-static void testMsaTu()
+// The words Linux's msm_dp_catalog_ctrl_config_msa and msm_dp_ctrl_calc_tu_parameters write for the same streams.
+static void testStreamMath()
 {
-  struct Case {
-    DpTiming mode;
-    DpLink link;
-    unsigned hTotal, vTotal, hStart, vStart;
-    unsigned mvid, validSymbols, wholeSymbols;
-  };
-  constexpr Case cases[] = {
-    {k1080p60, {kDpRbrKhz, 4}, 2200, 1125, 192, 41, 30037, 44, 44},
-    {k1440p60, {kDpHbr2Khz, 2}, 2720, 1481, 112, 38, 14655, 43, 42},
-    {k4k30, {kDpHbr2Khz, 2}, 4400, 2250, 384, 82, 18022, 53, 52},
-    {k4k60Rb, {kDpHbr2Khz, 4}, 4000, 2222, 112, 59, 32358, 48, 47},
-  };
-  DpMsaTu out;
-  for (const auto &c : cases) {
-    CHECK(computeDpMsaTu(c.mode, c.link, out));
-    CHECK(out.hTotal == c.hTotal && out.vTotal == c.vTotal && out.hStart == c.hStart && out.vStart == c.vStart);
-    CHECK(out.hBlank && out.vBlank && out.hActive == c.mode.hActive && out.vActive == c.mode.vActive);
-    CHECK(out.hSyncWidth == c.mode.hSyncWidth && out.vSyncWidth == c.mode.vSyncWidth);
-    CHECK(out.hSyncPositive == c.mode.hSyncPositive && out.vSyncPositive == c.mode.vSyncPositive);
-    CHECK(out.misc0 == 0x20 && out.misc1 == 0 && out.nvid == 32768 && out.mvid == c.mvid);
-    CHECK(out.tuSize == 64 && out.validSymbols == c.validSymbols && out.validSymbols <= 64);
-    CHECK(out.validSymbolsFloor == c.wholeSymbols && out.validSymbolsNumerator < out.validSymbolsDenominator);
-    CHECK(uint64_t(out.validSymbolsFloor) * out.validSymbolsDenominator + out.validSymbolsNumerator ==
-          uint64_t(c.mode.pixelKhz) * 24 * 64);
-  }
-  CHECK(!computeDpMsaTu(k4k60Rb, {kDpHbr2Khz, 2}, out) && !out.tuSize && !out.mvid);
-  CHECK(!computeDpMsaTu(k4k60Rb, {0, 4}, out));
-  CHECK(!computeDpMsaTu(k4k60Rb, {kDpHbr2Khz, 0}, out));
-  auto bad = k1080p60;
-  bad.pixelKhz = UINT32_MAX;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad.pixelKhz = 0;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.hActive = UINT16_MAX;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.vBlank = 0;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.interlaced = true;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  bad = k1080p60;
-  bad.separateSync = false;
-  CHECK(!computeDpMsaTu(bad, {kDpHbr2Khz, 4}, out));
-  auto edge = k1080p60;
-  edge.pixelKhz = 348750; // 62 symbols exactly on two HBR2 lanes
-  CHECK(computeDpMsaTu(edge, {kDpHbr2Khz, 2}, out) && out.validSymbols == 62 && !out.validSymbolsNumerator);
-  ++edge.pixelKhz;
-  CHECK(edidModeFits(edge, {kDpHbr2Khz, 2}) && !computeDpMsaTu(edge, {kDpHbr2Khz, 2}, out));
+  const DpFraction uhd = dpPixelFraction(533250, 1350000), qhd = dpPixelFraction(241500, 1350000), whole = dpPixelFraction(675000, 675000);
+  CHECK(uhd.m == 79 && uhd.n == 200 && qhd.m == 161 && qhd.n == 900 && whole.m == whole.n);
+  const DpMvidNvid msa = dpMvidNvid(uhd, kDpHbr3Khz);
+  CHECK(uint64_t(msa.m) * kDpHbr3Khz == uint64_t(533250) * msa.n);
+  const DpTransferUnit wide = dpTransferUnit(533250, 3840, 160, kDpHbr3Khz, 2), one = dpTransferUnit(241500, 2560, 160, kDpHbr3Khz, 2);
+  CHECK(wide.tu == 0x1f && wide.validBoundary == 0xc0020 && wide.validBoundary2 == 0x23003f);
+  CHECK(one.tu == 0x23 && one.validBoundary == 0x260011 && one.validBoundary2 == 0x910021);
 }
 
 static void testBandwidthMatrix()
@@ -946,56 +905,33 @@ static void testBandwidthMatrix()
   // Each mask is RBR/HBR/HBR2/HBR3 from low to high bit on 1, 2 and 4 lanes.
   constexpr struct {
     DpTiming timing;
-    unsigned payload[3], tu[3];
+    unsigned payload[3];
   } cases[] = {
-    {k1080p60, {0xc, 0xe, 0xf}, {0xc, 0xe, 0xf}},
-    {k1440p120, {0, 0x8, 0xc}, {0, 0x8, 0xc}},
-    {k4k60Rb, {0, 0x8, 0xc}, {0, 0, 0xc}},
-    {k4k60Cta, {0, 0, 0xc}, {0, 0, 0xc}},
+    {k1080p60, {0xc, 0xe, 0xf}},
+    {k1440p120, {0, 0x8, 0xc}},
+    {k4k60Rb, {0, 0x8, 0xc}},
+    {k4k60Cta, {0, 0, 0xc}},
   };
   constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
   constexpr uint32_t payloadPerLane[] = {1296000, 2160000, 4320000, 6480000};
-  DpMsaTu out;
   for (unsigned l = 0; l < 3; ++l) {
     const unsigned lanes = 1u << l;
     for (unsigned r = 0; r < std::size(rates); ++r) {
       const DpLink link{rates[r], lanes};
-      const uint32_t payload = lanes * payloadPerLane[r];
-      for (const auto &c : cases) {
-        const bool fits = (c.tu[l] >> r) & 1;
-        CHECK(edidModeFits(c.timing, link) == bool((c.payload[l] >> r) & 1));
-        CHECK(computeDpMsaTu(c.timing, link, out) == fits);
-        if (fits) {
-          const uint64_t wanted = uint64_t(c.timing.pixelKhz) * 24 * 64;
-          CHECK(out.validSymbolsDenominator == payload && out.validSymbols <= 62);
-          CHECK(uint64_t(out.validSymbolsFloor) * payload + out.validSymbolsNumerator == wanted);
-          CHECK(out.validSymbols == (wanted + payload - 1) / payload);
-        } else {
-          CHECK(!out.tuSize && !out.mvid && !out.validSymbolsDenominator);
-        }
-      }
+      for (const auto &c : cases) CHECK(dpStreamFits(c.timing, link) == bool((c.payload[l] >> r) & 1));
       auto edge = k1080p60;
-      edge.pixelKhz = uint32_t(uint64_t(payload) * 62 / (24 * 64));
-      CHECK(computeDpMsaTu(edge, link, out) && out.validSymbols == 62);
+      edge.pixelKhz = lanes * payloadPerLane[r] / 24;
+      CHECK(dpStreamFits(edge, link));
       ++edge.pixelKhz;
-      CHECK(edidModeFits(edge, link) && !computeDpMsaTu(edge, link, out));
-      edge.pixelKhz = payload / 24;
-      CHECK(edidModeFits(edge, link));
-      ++edge.pixelKhz;
-      CHECK(!edidModeFits(edge, link));
+      CHECK(!dpStreamFits(edge, link));
     }
   }
-  auto slow = k1080p60;
-  slow.pixelKhz = 12;
-  CHECK(!computeDpMsaTu(slow, {kDpHbr3Khz, 1}, out));
-  ++slow.pixelKhz;
-  CHECK(computeDpMsaTu(slow, {kDpHbr3Khz, 1}, out) && out.mvid == 1);
 
   EdidInfo edid;
   edid.modeCount = 2;
-  edid.modes[0].timing = k4k60Rb;
+  edid.modes[0].timing = k4k60Cta;
   edid.modes[1].timing = k1440p120;
-  CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]); // raw bandwidth alone ranks 4K first
+  CHECK(preferredFittingMode(edid, {kDpHbr3Khz, 2}) == &edid.modes[1]);
   CHECK(!buildDpExternalModes(edid, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count); // piano's board cap
   edid.modes[1].timing.interlaced = true;
   CHECK(!preferredFittingMode(edid, {kDpHbr3Khz, 2}));
@@ -1067,14 +1003,25 @@ static void testExternalModes()
   edid.modeCount = 1;
   DpTiming &t = edid.modes[0].timing;
   t = k4k30;
-  t.pixelKhz = 348750;
+  t.pixelKhz = 360000;   // two HBR2 lanes carry 8.64 Gbit/s
   CHECK(buildDpExternalModes(edid, narrow, rgb8).count == 1);
   ++t.pixelKhz;
-  CHECK(edidModeFits(t, narrow) && !buildDpExternalModes(edid, narrow, rgb8).count);
+  CHECK(!buildDpExternalModes(edid, narrow, rgb8).count);
   t = k4k60Cta;
   ++t.pixelKhz;
-  DpMsaTu stream;
-  CHECK(computeDpMsaTu(t, wide, stream) && !buildDpExternalModes(edid, wide, rgb8).count);
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
+  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) &&
+        !buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8, kDpHbr3Khz).count);   // past the pixel clock
+  t = k1440p120;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t = {586586, 2560, 160, 48, 32, 1440, 83, 3, 5, true, false};   // 1440p at 144 Hz: two mixers
+  const auto fast = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(fast.count == 1 && fast.modes[0].refresh16_16 >> 16 >= 141);
+  t = {580000, 5120, 160, 48, 32, 1440, 41, 3, 5, true, false};
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t.hActive = 5122;   // two mixers are 5120 wide
+  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   t = k1080p60;
   t.pixelKhz = 0;
@@ -1095,15 +1042,17 @@ static void testExternalModes()
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
   t = k1080p60;
   ++t.hActive;
-  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
+  t = {556750, 4096, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 4096x2160 at 60 Hz, CVT-RB2
+  CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
 
   t = {9600, 640, 160, 16, 96, 480, 20, 2, 2}; // 800 * 500 pixels per frame
   CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (24u << 16));
-  --t.pixelKhz;
-  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
-  t.pixelKhz = 48000;
-  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (120u << 16));
-  ++t.pixelKhz;
+  t.pixelKhz = 8000;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (20u << 16));
+  t.pixelKhz = 96000;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).modes[0].refresh16_16 == (240u << 16));
+  t = {300000, 1, 1, 0, 1, 1, 1, 0, 1}; // four pixels a frame: no 16.16 refresh
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
 
   edid.modeCount = EdidInfo::kMaxModes;
@@ -1498,7 +1447,7 @@ int main()
   testTrainFallback();
   testTrainErrors();
   testReceiverCaps();
-  testMsaTu();
+  testStreamMath();
   testBandwidthMatrix();
   testExternalModes();
   testCtaModesOnTrainedLink();

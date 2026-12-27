@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpuBandwidth.h"
-#include "DpuDpScanout.h"
+#include "DpuDpSession.h"
 #include "DpuMdpClock.h"
 #include "DpuModes.h"
-#include "PianoDpuFlipClient.h"
+#include "../PianoDp/DpObserve.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <map>
 #include <span>
+#include <string>
 #include <string_view>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
@@ -22,10 +23,11 @@ using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnBusy, kIOReturnUnsupported, kIOReturnBadArgument, kIOReturnNotPermitted };
 enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2 };
 struct IOLock { bool held = false; };
-IOLock requestLock, flipLock;
+IOLock resourceLock, requestLock;   // in the order the provider makes them
+unsigned lockCount;
 using IOSimpleLock = IOLock;
 IOSimpleLock headWatchLock;
-IOLock *IOLockAlloc() { return &requestLock; }
+IOLock *IOLockAlloc() { return lockCount++ ? &requestLock : &resourceLock; }
 void IOLockLock(IOLock *);
 void IOLockUnlock(IOLock *);
 bool IOLockTryLock(IOLock *lock) { IOLockLock(lock); return true; }
@@ -71,6 +73,7 @@ struct IODeviceMemory : IOMemoryMap {
 void *IOMallocData(size_t n) { return std::malloc(n); }
 void IOFreeData(void *p, size_t) { std::free(p); }
 void IOLog(const char *, unsigned long long, const char *);
+void IOLog(const char *);
 void IOSleep(unsigned);
 void IODelay(unsigned);
 uint64_t mach_absolute_time();
@@ -82,26 +85,30 @@ void dsb() {}
 uint32_t bootArg(const char *, uint32_t fallback) { return fallback; }
 }
 namespace pianodpu {
-IOLock *flipTransactionLock() { return &flipLock; }
-bool flipPanelPaused() { return false; }
-bool flipYieldDirectAndCursor(IOLock *, uint32_t);
-void flipRouteChanged();
+bool externalReady();
+bool externalStart(uint64_t, const external::Timing &);
+bool externalStop();
+uint32_t externalFrames();
+void externalIntfWords(pianodp::IntfWords &);
 }
 
 #include "DpuDpKernelApi.inc"
 #include "DpuDpKernel.inc"
 
 namespace {
-constexpr uint32_t mm0 = 0x1234, pipes = (1u << 8) | (1u << 9);
+constexpr uint32_t mm0 = 0x1234;
 constexpr uint32_t savedVote = 0x20000000 | (400u << 14) | 500u;
 constexpr uint32_t thirdVote = 0x20000000 | (100u << 14) | 120u;
-constexpr uint32_t dpCtl = kMdp + kCtlBase + kCtlStride;
-constexpr uint32_t dpIntf = kMdp + kIntfBase;
 constexpr auto inheritedHz = mdpclock::kInheritedMdpHz, highHz = mdpclock::kHighMdpHz;
 constexpr Connection uhd{{0x4c2d, 0x1234, 527, 296, 12345},
                          {{4400, 3840, 88, 296, 176, true}, {2250, 2160, 10, 72, 8, true}, 594000000, 60u << 16},
                          {pianodp::kDpHbr2Khz, 4}};
 
+// 1440p60 stays under the low core clock with one mixer.
+constexpr Connection qhd{{0x4c2d, 0x1234, 527, 296, 12345},
+                         {{2720, 2560, 32, 80, 48, true}, {1481, 1440, 5, 33, 3, false}, 241500000, 3928919},
+                         {pianodp::kDpHbr2Khz, 4}};
+static_assert(minimumMdpHz(external::timing(uhd.mode)) == kMdpLowHz && external::mixers(external::timing(uhd.mode)) == 2);
 enum class Fault { none, gate, step, rpmhRead, thirdValue };
 
 struct RpmhOp {
@@ -137,145 +144,75 @@ void transact(std::initializer_list<RpmhOp> operations, Operation operation, boo
 
 struct Hardware {
   std::map<uintptr_t, uint32_t> regs{
-    {kMdp + kCtlBase + kCtlIntfActive, 6}, {kMdp + kCtlBase + kCtlIntfMaster, 2},
-    {kMdp + kCtlBase + kCtlLayerActive, 3},
-    {dpIntf + kIntfMux, 0x40f}, {dpIntf + kIntfStride + kIntfEn, 1}, {dpIntf + 2 * kIntfStride + kIntfEn, 1},
-    {dpIntf + kIntfStride + kIntfStatus, 1}, {dpIntf + 2 * kIntfStride + kIntfStatus, 1},
-    {dpIntf + 2 * kIntfStride + kIntfMux, 1},
-    {kDispCc + kCcMdssGdsc, 1u << 31}, {kDispCc + kCcMdpRcg + 4, 0x105},
-    {mdpclock::kMode, mdpclock::kLockDet | 1u}, {kDispCc + 4, 1},
+    {kDispCc + kCcMdssGdsc, 1u << 31}, {kDispCc + kCcMdpRcg + 4, 0x105}, {mdpclock::kMode, mdpclock::kLockDet | 1u}, {kDispCc + 4, 1},
   };
   Fault fault = Fault::none;
   uint64_t ns = 0;
-  uint32_t actualVote = savedVote;
-  const char *stepResult = nullptr;
-  unsigned reads = 0, writes = 0, steps = 0, retired = 0, unconfigured = 0, vbifReleased = 0;
-  unsigned routeStores = 0, routeChanges = 0;
-  bool early = false, current = true, configured = false, video = false, enteredRelease = false;
-  bool observeUnlock = false;
-  unsigned vbifReleaseReads = 0;
-  uint32_t pipesAtLock = 0, pipesAtUnlock = 0;
+  uint32_t actualVote = savedVote, frames = 0;
+  unsigned steps = 0;
+  bool ready = true, current = true, nomL1 = true, engineStops = true;
+  std::string fail;            // the callback that fails, by its name below
+  std::string calls;           // the source's and the engine's calls, one letter each
+  external::Timing timing{};
 
+  bool call(char name)
+  {
+    CHECK(!resourceLock.held && requestLock.held);   // the panel may vote and step meanwhile
+    calls += name;
+    return fail.find(name) == std::string::npos;
+  }
   void clock(mdpclock::Words words)
   {
     regs[mdpclock::kL] = words.l;
     regs[mdpclock::kAlpha] = words.alpha;
   }
-
-  void tick(unsigned us)
-  {
-    ns += uint64_t(us) * 1000;
-    regs[dpIntf + kIntfStatus] = regs[dpIntf + kIntfEn];
-    if (regs[dpIntf + kIntfStatus]) ++regs[dpIntf + kIntfFrameCount];
-    regs[dpCtl + kCtlSwReset] = regs[dpCtl + kCtlFlush] = 0;
-  }
-
-  void inject()
-  {
-    enteredRelease = true;
-    observeUnlock = true;
-    if (fault == Fault::thirdValue) actualVote = thirdVote;
-  }
 } hw;
 
 OSObject owner;
-uint32_t pixels[kSlotCount];   // The desktop fixture never supplies a producer.
 } // namespace
 
 void IOLockLock(IOLock *lock)
 {
   CHECK(!lock->held);
-  if (lock == &flipLock && hw.observeUnlock) hw.pipesAtLock = gHeldPipes;
   lock->held = true;
 }
 void IOLockUnlock(IOLock *lock)
 {
   CHECK(lock->held);
-  if (lock == &flipLock && hw.observeUnlock && hw.pipesAtLock) {
-    CHECK(gScanout.ownsLease());
-    hw.pipesAtUnlock = gHeldPipes;
-    hw.observeUnlock = false;
-  }
   lock->held = false;
 }
-void IOLog(const char *, unsigned long long, const char *why) { ++hw.steps; hw.stepResult = why; }
-void IOSleep(unsigned ms) { hw.tick(ms * 1000); }
-void IODelay(unsigned us) { hw.tick(us); }
+void IOLog(const char *, unsigned long long, const char *) { ++hw.steps; }
+void IOLog(const char *) {}
+void IOSleep(unsigned ms) { hw.ns += uint64_t(ms) * 1000000; }
+void IODelay(unsigned us) { hw.ns += uint64_t(us) * 1000; }
 uint64_t mach_absolute_time() { return hw.ns; }
 
 uint32_t pianoirq::rd32(uintptr_t addr)
 {
-  if (hw.enteredRelease && addr == kDispCc + kCcMdssGdsc && hw.fault == Fault::gate) return UINT32_MAX;
-  if (hw.enteredRelease && addr == kDispCc + kCcMdpRcg && hw.fault == Fault::step) return 1; // RCG update still busy.
-  const uint32_t value = hw.regs[addr];
-  if ((addr == kVbif + kVbifHaltStatus || addr == kVbif + kVbifHaltRequest) &&
-      hw.vbifReleaseReads && !--hw.vbifReleaseReads) {
-    CHECK(!value && !hw.configured && !hw.video && !gLive.dmaPinned);
-    hw.inject();
-  }
-  return value;
+  if (addr == kDispCc + kCcMdssGdsc && hw.fault == Fault::gate) return UINT32_MAX;
+  if (addr == kDispCc + kCcMdpRcg && hw.fault == Fault::step) return 1;   // RCG update still busy
+  return hw.regs[addr];
 }
-
 void pianoirq::wr32(uintptr_t addr, uint32_t value)
 {
-  if (addr == mdpclock::kMode) {
-    CHECK(flipLock.held);
+  CHECK(resourceLock.held);
+  if (addr == mdpclock::kMode)
     value = (value & ~mdpclock::kAckLatch) | ((value & mdpclock::kLatchInput) ? mdpclock::kAckLatch : 0);
-  }
-  if (addr == kVbif + kVbifHaltRequest) {
-    hw.regs[kVbif + kVbifHaltStatus] = value;
-    if (!value) {
-      CHECK(hw.retired == 1 && hw.unconfigured == 1);
-      ++hw.vbifReleased;
-      hw.vbifReleaseReads = 2;
-    }
-  }
   hw.regs[addr] = value;
-  const uint64_t ctl = addr - kMdp - kCtlBase, lm = addr - kMdp - kLmBase;
-  CHECK(hw.routeStores == hw.routeChanges);
-  if ((ctl < kCtlCount * kCtlStride && ctl % kCtlStride != kCtlFlush) || lm < kLmCount * kLmStride) ++hw.routeStores;
 }
 
-// Each store to a controller or a mixer is told to the flip engine, after it went out; a frame's flush is not.
-void pianodpu::flipRouteChanged()
+// The engine: B its start (black), E its stop.
+bool pianodpu::externalReady() { return hw.ready; }
+bool pianodpu::externalStart(uint64_t generation, const external::Timing &t)
 {
-  CHECK(++hw.routeChanges == hw.routeStores);
+  CHECK(generation && gLive.bandwidth.pending && gLive.coreClock().mdpHz >= minimumMdpHz(t));
+  hw.timing = t;
+  return hw.call('B');
 }
-
-bool pianodpu::flipYieldDirectAndCursor(IOLock *lock, uint32_t mask)
-{
-  CHECK(lock == &flipLock && lock->held && requestLock.held);
-  CHECK(mask == pipes && dpScanoutBlocksDirect() && dpScanoutHoldsPipe(overlay::kCursorPipe));
-  if (hw.early) {
-    // Inject an outstanding shared lease at the yield boundary, then lose the
-    // generation before this acquisition can touch VBIF or configure a stream.
-    gLive.mdpLease = {inheritedHz, uint32_t(highHz)};
-    gLive.bandwidth.pending = true;
-    gLive.bandwidth.saved = savedVote;
-    gLive.bandwidth.target = gLive.bandwidth.attempted = thirdVote + 1;
-    hw.actualVote = gLive.bandwidth.target;
-    hw.clock(mdpclock::kHigh);
-    hw.current = false;
-    hw.inject();
-  }
-  return true;
-}
-
-bool pianodpu::dp::dpMmcxAtNomL1() { return true; }
-IOReturn pianodpu::dp::dpDmaHealth(bool) { return kIOReturnSuccess; }
-bool pianodpu::dp::mapDpDma(unsigned slot, uint32_t, void *&address)
-{
-  CHECK(hw.configured && slot < kSlotCount);
-  address = &pixels[slot];
-  return true;
-}
-void pianodpu::dp::cleanDpDma(const void *, size_t) {}
-bool pianodpu::dp::retireDpDma(bool quiescent)
-{
-  CHECK(quiescent && !hw.video && !hw.regs[dpIntf + kIntfEn] && gLive.haltAcknowledged);
-  ++hw.retired;
-  return true;
-}
+bool pianodpu::externalStop() { return hw.call('E') && hw.engineStops; }
+uint32_t pianodpu::externalFrames() { return ++hw.frames; }
+void pianodpu::externalIntfWords(pianodp::IntfWords &w) { w = {}; w.en = 1; }
+bool pianodpu::dp::dpMmcxAtNomL1() { return hw.nomL1; }
 
 int Sm8750CmdDbCopy(const Sm8750RpmhIo *, Sm8750CmdDb *) { return Sm8750RpmhNotFound; }
 int Sm8750CmdDbBcm(const Sm8750CmdDb *, const char *, uint32_t *, uint32_t *, uint16_t *, uint8_t *) { return Sm8750RpmhNotFound; }
@@ -285,32 +222,29 @@ uint32_t Sm8750BcmCommand(int commit, int valid, uint32_t x, uint32_t y)
 }
 int Sm8750RpmhReadActive(const Sm8750RpmhIo *, uint32_t addr, uint32_t *value, Sm8750RpmhResult *)
 {
-  CHECK(flipLock.held && addr == mm0);
+  CHECK(resourceLock.held && addr == mm0);
   if (rpmhScript) {
     const auto op = rpmhScript->next(false);
     if (!op.rc) *value = op.value;
     return op.rc;
   }
-  ++hw.reads;
-  if (hw.enteredRelease && hw.fault == Fault::rpmhRead) return Sm8750RpmhBusy;
+  if (hw.fault == Fault::rpmhRead) return Sm8750RpmhBusy;
   *value = hw.actualVote;
   return Sm8750RpmhOk;
 }
 int Sm8750RpmhWriteActive(const Sm8750RpmhIo *, const Sm8750RpmhCmd *cmd, unsigned count, uint32_t wait, Sm8750RpmhResult *)
 {
-  CHECK(flipLock.held && count == 1 && wait == 1 && cmd->addr == mm0 && (cmd->data & (1u << 30)));
+  CHECK(resourceLock.held && count == 1 && wait == 1 && cmd->addr == mm0 && (cmd->data & (1u << 30)));
   if (rpmhScript) {
     const auto op = rpmhScript->next(true);
     CHECK(cmd->data == op.value);
     return op.rc;
   }
-  ++hw.writes;
   hw.actualVote = cmd->data;
   return Sm8750RpmhOk;
 }
 
 namespace {
-constexpr Vote dpVote{.addedAverageBps = 1200000000, .aggregatePeakBps = 2000000000};
 constexpr uint32_t panelFloor = modes::mm0Field(modes::scanoutAvgKBps(kModes[1]), 1000000, 16, 2);
 constexpr uint32_t bcm(uint32_t average, uint32_t peak) { return (1u << 29) | (average << 14) | peak; }
 static_assert(panelFloor > 400);
@@ -320,9 +254,9 @@ constexpr uint32_t raised = combined(panelFloor + 300, 1000);
 void checkBandwidth(std::string_view operation)
 {
   Bandwidth vote{.addr = mm0, .unit = 1000000, .width = 16, .drv = 1};
-  const auto raise = [&] { return vote.raise(dpVote); };
+  const auto raise = [&] { return vote.raise(1200000, 2000000); };
   const auto restore = [&] { return vote.restore(); };
-  IOLockLock(&flipLock);
+  IOLockLock(&resourceLock);
   for (int rc : {Sm8750RpmhTimeout, Sm8750RpmhIoError, Sm8750RpmhTimeout, Sm8750RpmhIoError}) {
     if (operation == "raise") {
       transact({readVote(0, rc)}, raise, false);
@@ -382,90 +316,179 @@ void checkBandwidth(std::string_view operation)
     }
     CHECK(!vote.pending);
   }
-  IOLockUnlock(&flipLock);
+  IOLockUnlock(&resourceLock);
 }
 
+// Letters: C the pixel clock and the stream's words, V the controller sends, I it idles, U the clocks down.
 const Source source{
   &hw,
   [](void *, uint64_t generation) { return generation == 1 && hw.current; },
-  [](void *, uint32_t, const pianodp::DpMsaTu &) { hw.configured = true; return true; },
-  [](void *) { CHECK(hw.configured); hw.video = true; return true; },
-  [](void *) { CHECK(gLive.haltAcknowledged && hw.video); hw.video = false; return true; },
-  [](void *) { CHECK(hw.configured && !hw.video && hw.retired == 1); hw.configured = false; ++hw.unconfigured; return true; },
+  [](void *) { return hw.call('C'); },
+  [](void *) { return hw.call('V'); },
+  [](void *) { return hw.call('I'); },
+  [](void *) { return hw.call('U'); },
 };
 
-Request request(Action action)
+Request request(Action action, const Connection &connection = uhd, uint64_t generation = 1, OSObject *who = &owner)
 {
-  Request r{.action = action, .generation = 1};
-  CHECK(dpScanoutRequest(&r, &uhd, &source, &owner) == kIOReturnSuccess);
+  Request r{.action = action, .generation = generation};
+  CHECK(dpScanoutRequest(&r, action == Action::query ? nullptr : static_cast<const void *>(&connection), &source, who) == kIOReturnSuccess);
   return r;
 }
+bool restored()
+{
+  return !gSession.owned() && !gOwner && owner.refs == 1 && !gLive.bandwidth.pending && !gLive.mdpLease.minimumHz &&
+         gLive.coreClock().mdpHz == inheritedHz && (hw.actualVote & 0x3fffffffu) == savedVote;
+}
 
-void checkRelease(bool early, Fault fault)
+void setup()
 {
   CHECK(startDpScanout(true));
-  IOInterruptEventSource watch, other;
-  CHECK(dpHeadWatch(&watch, true) == kIOReturnSuccess);
-  CHECK(dpHeadWatch(&other, true) == kIOReturnBusy);
-  dpPanelReady();
-  gStream = Stream::desktop;
   gLive.gcc = kGcc + kGccDispAhb;
   gLive.disp = kDispCc;
-  gLive.mdp = kMdp;
-  gLive.vbif = kVbif;
   gLive.bandwidth.addr = mm0;
   gLive.bandwidth.unit = 1000000;
   gLive.bandwidth.width = 16;
   gLive.bandwidth.drv = 1;
   hw.clock(mdpclock::kInherited);
-  hw.early = early;
-  hw.fault = fault;
+}
 
-  const auto connection = request(Action::connect);
-  if (early) {
-    CHECK(connection.result == Result::held);
-    CHECK(watch.triggers == 0);
-  } else {
-    CHECK(watch.triggers == 1 && other.triggers == 0);
-    CHECK(connection.result == Result::ok && gScanout.head().generation == 1 && gLive.width == 3840 && gLive.height == 2160);
-    CHECK(gHeldPipes == pipes && gScanout.heldPipes() == pipes && gLive.coreClock().mdpHz == highHz);
-    CHECK(hw.configured && hw.video && gLive.dmaPinned && gLive.bandwidth.pending);
-    CHECK(request(Action::disconnect).result == Result::held);
-    CHECK(watch.triggers == 2);
+void checkSession()
+{
+  setup();
+  IOInterruptEventSource watch, other;
+  CHECK(dpHeadWatch(&watch, true) == kIOReturnSuccess && dpHeadWatch(&other, true) == kIOReturnBusy);
+  hw.ready = false;
+  CHECK(request(Action::connect).result == Result::busy && hw.calls.empty() && restored());   // the display is not translated yet
+  hw.ready = true;
+
+  Connection c = uhd;
+  HeadMode list[2] = {{uhd.mode, 7}, {qhd.mode, 8}};
+  c.timingId = 7;
+  c.headModes = {list, 2, 1, 2560, 1440};
+  const Request up = request(Action::connect, c);
+  CHECK(up.result == Result::ok && hw.calls == "CVB" && watch.triggers == 1);
+  CHECK(hw.timing == external::timing(uhd.mode) && up.head.generation == 1 && up.head.timingId == 7 && up.head.frame && owner.refs == 2);
+  CHECK(gLive.bandwidth.pending && gLive.coreClock().mdpHz == inheritedHz);
+  HeadMode out[pianodp::kMaxExternalTimingModes]{};
+  Request q{.action = Action::query};
+  CHECK(dpScanoutRequest(&q, out, nullptr, nullptr) == kIOReturnSuccess && q.head.generation == 1 && q.modes.count == 2 && out[1] == list[1]);
+  pianodp::IntfWords words;
+  CHECK(dpScanoutIntfWords(1, words) && words.en == 1 && !dpScanoutIntfWords(2, words));
+  CHECK(request(Action::connect).result == Result::busy);
+  CHECK(request(Action::disconnect, uhd, 2).result == Result::stale && gSession.owned());
+  Request foreign{.action = Action::disconnect, .generation = 1};
+  CHECK(dpScanoutRequest(&foreign, nullptr, nullptr, nullptr) == kIOReturnNotPermitted);
+
+  // The panel goes to 144 Hz and back while the output runs: its own clock and vote, the output's on top.
+  {
+    const DisplayResources hold;
+    CHECK(dpOwnsDisplayResources() && dpPanelMdpTarget(highHz) == highHz && dpPanelMdpTarget(inheritedHz) == inheritedHz);
+    CHECK(dpUpdatePanelVote(mm0, savedVote));
   }
-  CHECK(hw.routeStores == hw.routeChanges && (hw.routeStores > 0) == !early);
-  CHECK(dpHeadWatch(&watch, false) == kIOReturnSuccess && gHeadWatch == nullptr);
-  CHECK(hw.enteredRelease && !hw.observeUnlock && hw.pipesAtLock == pipes);
-  CHECK(hw.retired == unsigned(!early) && hw.unconfigured == unsigned(!early) && hw.vbifReleased == unsigned(!early));
-  CHECK(!gLive.dmaPinned && !gLive.streamAttempted && !gLive.haltRequested && !gLive.haltAcknowledged);
-  for (auto *frame : gLive.frames) CHECK(!frame);
-  CHECK(!hw.configured && !hw.video);
-  CHECK(!gScanout.head().generation && gScanout.ownsLease() && gScanout.heldPipes() == pipes && owner.refs == 2);
-  CHECK(gLive.mdpLease.panelHz == inheritedHz && gLive.mdpLease.minimumHz == highHz);
-  CHECK(gLive.bandwidth.pending && gLive.bandwidth.saved == savedVote);
-  const bool triedClock = fault != Fault::gate;
-  CHECK(hw.steps == unsigned(!early) + unsigned(triedClock));
-  if (fault == Fault::step)
-    CHECK(std::string_view(hw.stepResult) == mdpclock::text(mdpclock::Fail::rcgBusy, false));
-  CHECK(hw.pipesAtUnlock == 0); // Observe the store while the flip lock is still held.
-  IOLockLock(&flipLock);
-  CHECK(gHeldPipes == 0 && !dpScanoutBlocksDirect() && !dpScanoutHoldsPipe(overlay::kCursorPipe) && !dpScanoutHoldsPipe(9));
-  IOLockUnlock(&flipLock);
+  // The link's session ends: the display goes dark at once, the hardware with the port's disconnect, in the reverse order. It stays
+  // announced with its modes until it is withdrawn: its sleep and a link that trains again are no unplug.
+  const auto dark = [&] {
+    HeadMode modes[pianodp::kMaxExternalTimingModes]{};
+    Request r{.action = Action::query};
+    CHECK(dpScanoutRequest(&r, modes, nullptr, nullptr) == kIOReturnSuccess);
+    return r.head.dark && r.head.generation == 1 && r.head.sink == c.sink && r.head.mode == c.mode && r.head.timingId == 7 &&
+           r.modes.count == 2 && modes[1] == list[1];
+  };
+  CHECK(!up.head.dark && !q.head.dark);
+  hw.current = false;
+  hw.calls.clear();
+  CHECK(dark() && hw.calls.empty() && gSession.owned());
+  CHECK(request(Action::withdraw).result == Result::busy && watch.triggers == 1 && dark());   // the hardware first
+  CHECK(request(Action::disconnect).result == Result::ok && hw.calls == "IEU" && watch.triggers == 2 && restored() && dark());
+  CHECK(request(Action::disconnect).result == Result::ok && hw.calls == "IEU" && dark());   // nothing left
+  hw.current = true;
+  // It lights again from there, and a try that fails leaves it dark.
+  hw.fail = "V";
+  CHECK(request(Action::connect, c).result == Result::backend && restored() && dark());
+  hw.fail = "";
+  const Request lit = request(Action::connect, c);
+  CHECK(lit.result == Result::ok && !lit.head.dark && lit.head.timingId == 7);
+  CHECK(request(Action::disconnect).result == Result::ok && dark());
+  const unsigned before = watch.triggers;
+  CHECK(request(Action::withdraw).result == Result::ok && watch.triggers == before + 1);
+  CHECK(!request(Action::query).head.generation && request(Action::query).result == Result::offline);
 
-  const auto target = gLive.bandwidth.target;
-  const auto attempts = hw.reads;
-  const auto writes = hw.writes;
-  CHECK(request(Action::disconnect).result == Result::held);
-  CHECK(gScanout.ownsLease() && gHeldPipes == 0 && gLive.bandwidth.pending && hw.writes == writes);
-  CHECK(gLive.mdpLease.panelHz == inheritedHz && gLive.mdpLease.minimumHz == highHz && gLive.bandwidth.target == target);
-  CHECK(hw.reads - attempts == unsigned(fault == Fault::rpmhRead || fault == Fault::thirdValue));
+  // A timing engine that does not stop holds nothing up.
+  CHECK(request(Action::connect, qhd).result == Result::ok);
+  hw.engineStops = false;
+  hw.calls.clear();
+  CHECK(request(Action::disconnect).result == Result::ok && hw.calls == "IEU" && restored());
+  hw.engineStops = true;
+  // Too much for two mixers; a generation that is gone.
+  Connection big = uhd;
+  big.mode.horizontal = {7840, 7680, 32, 80, 48, true};
+  CHECK(request(Action::connect, big).result == Result::mode && restored());
+  CHECK(request(Action::connect, uhd, 2).result == Result::stale && restored());
+  CHECK(dpHeadWatch(&watch, false) == kIOReturnSuccess && !gHeadWatch);
+}
+
+// The panel at 144 Hz when the output comes, and the clock the output needs when the panel is slower.
+void checkClock()
+{
+  setup();
+  Connection c = uhd;
+  c.mode.horizontal = {2640, 2560, 32, 40, 8, true};
+  c.mode.vertical = {1543, 1440, 8, 6, 89, false};
+  c.mode.pixelHz = 540000000;   // 550 MHz of core clock for one mixer
+  CHECK(minimumMdpHz(external::timing(c.mode)) == kMdpHighHz);
+  hw.nomL1 = false;
+  CHECK(request(Action::connect, c).result == Result::backend && hw.calls.empty() && restored());
+  hw.nomL1 = true;
+  CHECK(request(Action::connect, c).result == Result::ok && gLive.coreClock().mdpHz == highHz && hw.steps == 1);
+  {
+    const DisplayResources hold;
+    CHECK(dpPanelMdpTarget(inheritedHz) == highHz);
+    dpPanelMdpApplied(inheritedHz);
+  }
+  CHECK(request(Action::disconnect).result == Result::ok && restored());
+}
+
+// Each step of the way up fails: what went before goes down again.
+void checkFailures()
+{
+  setup();
+  const struct { const char *fail, *calls; } cases[] = {{"C", "CU"}, {"V", "CVIU"}, {"B", "CVBIU"}};
+  for (const auto &c : cases) {
+    hw.fail = c.fail;
+    hw.calls.clear();
+    CHECK(request(Action::connect).result == Result::backend && hw.calls == c.calls && restored());
+  }
+  // The link's clocks do not go down: held, and the next try finishes.
+  hw.fail = "";
+  CHECK(request(Action::connect).result == Result::ok);
+  hw.fail = "U";
+  hw.calls.clear();
+  CHECK(request(Action::disconnect).result == Result::held && hw.calls == "IEU" && gSession.owned() && owner.refs == 2);
+  CHECK(request(Action::connect).result == Result::busy);
+  hw.fail = "";
+  CHECK(request(Action::disconnect).result == Result::ok && hw.calls == "IEUU" && restored());
+}
+
+void checkRelease(Fault fault)
+{
+  setup();
+  Connection c = uhd;
+  c.mode.horizontal = {2640, 2560, 32, 40, 8, true};
+  c.mode.vertical = {1543, 1440, 8, 6, 89, false};
+  c.mode.pixelHz = 540000000;
+  CHECK(request(Action::connect, c).result == Result::ok);
+  const uint32_t target = gLive.bandwidth.target;
+  hw.fault = fault;
+  if (fault == Fault::thirdValue) hw.actualVote = thirdVote;
+  hw.calls.clear();
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(request(Action::disconnect).result == Result::held && hw.calls == "IEU" && owner.refs == 2 && gLive.bandwidth.pending);
+    if (fault == Fault::thirdValue) CHECK(hw.actualVote == thirdVote);   // somebody else's vote stays
+  }
   hw.fault = Fault::none;
   hw.actualVote = target;
-  CHECK(request(Action::disconnect).result == Result::ok);
-  CHECK(!gScanout.ownsLease() && !gScanout.heldPipes() && owner.refs == 1);
-  CHECK(!gLive.bandwidth.pending && !gLive.mdpLease.panelHz && !gLive.mdpLease.minimumHz);
-  CHECK(gLive.coreClock().mdpHz == inheritedHz && (hw.actualVote & 0x3fffffffu) == savedVote && hw.writes == writes + 1);
-  CHECK(hw.retired == unsigned(!early) && hw.unconfigured == unsigned(!early) && hw.vbifReleased == unsigned(!early));
+  CHECK(request(Action::disconnect).result == Result::ok && hw.calls == "IEU" && restored());
 }
 } // namespace
 
@@ -473,19 +496,21 @@ int main(int argc, char **argv)
 {
   CHECK(argc == 3);
   const std::string_view phase = argv[1], scenario = argv[2];
+  std::fprintf(stderr, "PianoDpu DP provider: %s / %s\n", argv[1], argv[2]);
   if (phase == "bandwidth") {
     CHECK(scenario == "raise" || scenario == "panel-vote" || scenario == "restore");
-    std::fprintf(stderr, "PianoDpu Bandwidth: %s\n", argv[2]);
     checkBandwidth(scenario);
-    return 0;
+  } else if (phase == "session") {
+    CHECK(scenario == "life" || scenario == "clock" || scenario == "failures");
+    scenario == "life" ? checkSession() : scenario == "clock" ? checkClock() : checkFailures();
+  } else {
+    CHECK(phase == "release");
+    Fault fault = Fault::none;
+    if (scenario == "gate") fault = Fault::gate;
+    if (scenario == "step") fault = Fault::step;
+    if (scenario == "rpmh-read") fault = Fault::rpmhRead;
+    if (scenario == "third-vote") fault = Fault::thirdValue;
+    CHECK(fault != Fault::none);
+    checkRelease(fault);
   }
-  CHECK(phase == "after-yield" || phase == "online");
-  Fault fault = Fault::none;
-  if (scenario == "gate") fault = Fault::gate;
-  if (scenario == "step") fault = Fault::step;
-  if (scenario == "rpmh-read") fault = Fault::rpmhRead;
-  if (scenario == "third-vote") fault = Fault::thirdValue;
-  CHECK(fault != Fault::none);
-  std::fprintf(stderr, "PianoDpu provider release: %s / %s\n", argv[1], argv[2]);
-  checkRelease(phase == "after-yield", fault);
 }

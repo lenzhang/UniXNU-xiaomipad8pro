@@ -619,6 +619,8 @@ struct HostHw {
   void attachIrq() { attached = irq; }
   bool irqLive() const { return attached && !irqDead; }
   uint32_t clientVsync() const { return clientBits; }
+  unsigned tlbDepth = 0;
+  template <class F> void withTlbLock(F f) { CHECK(!tlbDepth++); f(); --tlbDepth; }
   void irqMiss()
   {
     if (++misses >= 3) irqDead = true;
@@ -909,7 +911,7 @@ static void testPlan()
     CHECK(!sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), false).ok);
     const sm::BankPlan p = sm::planBank(m, smmu.rd(0x20), smmu.rd(0x28), true);
     CHECK(p.ok && p.route == Route::bankOn);
-    CHECK(sm::wantRegs(p, sm::BankRegs{0x1e5, 0, 0, 0, 0, 0, 0}, 0x8c1000000ull).sctlr == 0x165);   // CFCFG off, M CFRE CFIE on
+    CHECK(sm::wantRegs(p, sm::BankRegs{0x1e5, 0, 0, 0, 0, 0, 0}, 0x8c1000000ull).sctlr == 0x165);   // CFCFG off, M CFRE CFIE HUPCF on
   }
   {   // bypass, none, fault, level 1: refused
     SmmuModel smmu(0);
@@ -3001,7 +3003,7 @@ static void testDirectFaultOwnership()
     FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
     auto frame = directRequest(r, &surface), shadow = directRequest(r, nullptr);
     CHECK(r.f.requestDirect(frame) == kPianoDpuFlipShown);
-    r.smmu.fault(sibling ? dp::slotIova(0) : r.f.current.base, 3, 2);
+    r.smmu.fault(sibling ? external::kSurfaces.iova(0) : r.f.current.base, 3, 2);
     r.f.watch();
     CHECK(!faultPending(r) && r.f.st.faults[sibling] == 1 && r.f.directUncertain == !sibling);
     CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown);
@@ -3049,7 +3051,7 @@ static void testSharedBankPrimaryRecovery()
   CHECK(r.ready());
   r.f.sharedContext = r.hw.sharedSmmu = true;
   const auto cb = r.smmu.cb();
-  const uint64_t dpPage = dp::slotIova(0) >> 12;
+  const uint64_t dpPage = external::kSurfaces.iova(0) >> 12;
   r.smmu.tlb[dpPage] = 0x8c1000;
   r.smmu.writes.clear();
   FakeSurface surface(0x8c3000000ull, kSplashStride * kPanelHeight);
@@ -3058,7 +3060,7 @@ static void testSharedBankPrimaryRecovery()
   const auto count = unsigned(surface.pages.size()) + sm::kGuardPages;
   CHECK(r.hw.leafInvalidations == count);
   const auto panel = r.ram.cpu;
-  r.smmu.fault(dp::slotIova(0) - 4096, 3, 1u << 1);
+  r.smmu.fault(external::kSurfaces.iova(0), 3, 1u << 1);
   // The external output's fault: the panel's next frame is whole, the fault is the external output's, both go on.
   r.hw.advance(9000);
   CHECK(r.dpu.lastFetch.size() == 4 && r.f.externalHealthy());
@@ -3070,7 +3072,7 @@ static void testSharedBankPrimaryRecovery()
   r.f.watch();
   CHECK(r.f.state == State::ready && r.f.watchUnderruns == 1 && surface.refs == 1);
   r.smmu.writes.clear();
-  r.smmu.fault(dp::slotIova(0) - 4096, 3, 1u << 1);
+  r.smmu.fault(external::kSurfaces.iova(0), 3, 1u << 1);
   r.smmu.fault(sm::slotIova(0), 3, 1u << 1); // MULTI means attribution is ambiguous
   CHECK(!r.f.externalHealthy() && faultPending(r));
   r.f.watch();
@@ -3712,6 +3714,16 @@ static void testCursorRouteReasons()
   CHECK(readyCursor(r, true));
   overlay::RouteRefusal why;
   CHECK(r.f.cursorRoute(&why) && why.check == C::none && !why.reason());
+  // The DisplayPort output on CTL1 with its own mixers, DMA0 to DMA2 and INTF0 (DpuExternal.h) leaves the panel's route alone.
+  {
+    const uint64_t output = kMdp + kCtlBase + kCtlStride;
+    const std::pair<uint32_t, uint32_t> words[] = {{kCtlIntfActive, 1}, {kCtlLayerActive, 0x30}, {kCtlFetchActive, 7}, {kCtlPipeActive, 7}};
+    for (const auto &[off, value] : words) r.dpu.regs[output + off] = value;
+    r.f.routeChanged();
+    CHECK(r.f.cursorRoute(&why) && why.check == C::none);
+    for (const auto &[off, value] : words) r.dpu.regs[output + off] = 0;
+    r.f.routeChanged();
+  }
   // The names as PianoDpu and NativeGopDisplay print them.
   const auto named = [&](uint32_t reason) {
     char n[40];
@@ -4050,91 +4062,6 @@ static void testCursorReads()
   CHECK(first > 100 && move <= 18 && position <= 18 && flip <= 24);
   r.f.revert("model done");
   CHECK(!glyph.refs && !a.refs && !b.refs && !r.hw.liveCookies);
-}
-
-// A DP lease that routes the cursor plane's pipe is the plane's other owner: the cursor request is refused like one beside a direct
-// scanout (the cursor is composed), and the plane comes back as soon as the lease no longer holds the pipe.
-static void testCursorDpLease()
-{
-  using R = PianoDpuCursorResult;
-  Rig r;
-  CHECK(readyCursor(r));
-  r.hw.frameUs = r.f.framePeriodUs = 6944;
-  FakeSurface base(0x8c3000000ull, kSplashStride * kPanelHeight);
-  FakeSurface glyph(testram::kRegion0Page, 65536), alt(testram::kRegion1Page, 65536);   // adopted region0 and region1 pages: managed
-  auto show = cursorReq(&glyph), next = cursorReq(&alt, 1701);
-  show.flipFrame = true;
-  show.frame = req(&base);
-  CHECK(r.f.requestCursor(show) == R::shown && r.f.current.surface && r.dpu.lastFetch.front() != kSplash);
-  static bool held;
-  held = true;
-  r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return held && pipe == overlay::kCursorPipe; };
-  const uint32_t widePipes = (1u << 8) | (1u << 9);
-  const auto oldFlush = r.dpu.flushWrites;
-  const auto oldMappings = r.smmu.writes.size();
-  CHECK(r.f.requestCursor(next) == R::direct && !next.flushed);
-  checkCursorStage(r, true);  // the old glyph remains until the worker has composed its shadow
-  CHECK(r.dpu.flushWrites == oldFlush && r.smmu.writes.size() == oldMappings);
-  auto shadow = req(nullptr);
-  CHECK(r.f.request(shadow) == kPianoDpuFlipShown && shadow.latchUs && r.dpu.flushWrites == oldFlush + 1);
-  CHECK(!r.f.current.surface && r.dpu.lastFetch.front() == kSplash);
-  CHECK(r.f.yieldDpPipes(widePipes) && r.smmu.writes.size() == oldMappings);
-  checkCursorStage(r, false);
-  // A hidden software cursor does not prove DMA5 is idle on the primary CTL.
-  const uint64_t fetch = kMdp + kCtlBase + kCtlFetchActive;
-  const auto oldFetch = r.dpu.regs[fetch];
-  r.dpu.regs[fetch] |= 1u << kPipes[9].activeBit;
-  CHECK(!r.f.yieldDpPipes(widePipes));
-  r.dpu.regs[fetch] = oldFetch;
-  CHECK(r.f.requestCursor(next) == R::direct && !next.flushed);
-  // Another pipe of a DP lease is not this plane's: the cursor is shown again.
-  held = false;
-  CHECK(r.f.requestCursor(next) == R::shown);
-  r.f.cfg.dpHoldsPipe = nullptr;
-  CHECK(r.f.requestCursor(show) == R::shown);
-  CHECK(r.f.clearCursor());
-  if (r.f.smmuOn) r.f.revert("model done");
-  CHECK(!base.refs && !glyph.refs && !alt.refs && !r.hw.liveCookies);
-  std::puts("PianoDpu DMA4: a DP lease on the cursor pipe refuses the plane, any other pipe does not");
-}
-
-static void testDirectDpLease()
-{
-  Rig r;
-  CHECK(readyCursor(r, true));
-  r.hw.frameUs = r.f.framePeriodUs = 6944;
-  r.f.cfg.directScanout = true;
-  static bool dpHeld;
-  dpHeld = false;
-  r.f.cfg.dpHoldsScanout = [] { return dpHeld; };
-  r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return dpHeld && (pipe == 8 || pipe == 9); };
-  FakeSurface a(0x8c3000000ull, kSplashStride * kPanelHeight), b(0x8d3000000ull, kSplashStride * kPanelHeight);
-  FakeSurface glyph(testram::kWindowStretch + 0x6000000, 65536);
-  auto show = cursorReq(&glyph);
-  auto qa = directRequest(r, &a), qb = directRequest(r, &b), shadow = directRequest(r, nullptr);
-  qa.activeSlots = qa.changedSlots = 3;
-  auto ordinaryShadow = req(nullptr);
-  const auto baseTtbr = r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo);
-  CHECK(r.f.requestDirect(qa, &show) == kPianoDpuFlipShown && r.f.directBusy() && a.lease.references == 1);
-  checkCursorStage(r, true);
-  dpHeld = true;   // DP reserves DMA4/5 before asking the copy worker to retire the current direct frame.
-  const uint32_t pipes = (1u << 8) | (1u << 9);
-  const auto writes = r.dpu.writes.size(), maps = r.smmu.writes.size();
-  CHECK(!r.f.yieldDpPipes(pipes));
-  show.x += 15;
-  CHECK(r.f.requestCursor(show) == PianoDpuCursorResult::direct && !show.flushed);
-  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipPaused);
-  CHECK(r.dpu.writes.size() == writes && r.smmu.writes.size() == maps && a.lease.references == 1 && !b.refs);
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && shadow.flip.latchUs && r.f.yieldDpPipes(pipes));
-  checkCursorStage(r, false);
-  CHECK(!a.refs && !a.lease.references && !r.f.directBusy() && r.dpu.lastFetch.front() == kSplash);
-  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipOff && r.f.request(ordinaryShadow) == kPianoDpuFlipShown);
-  CHECK(r.smmu.rd(r.f.plan.cb + smmu::kTtbr0Lo) == baseTtbr && !r.f.fsr());
-  dpHeld = false;
-  CHECK(r.f.requestDirect(qb) == kPianoDpuFlipShown && b.lease.references == 1);
-  CHECK(r.f.requestDirect(shadow) == kPianoDpuFlipShown && !b.lease.references);
-  r.f.revert("model done");
-  CHECK(!glyph.refs && !r.hw.liveCookies);
 }
 
 static void testCursorLifecycle()
@@ -5433,12 +5360,12 @@ static void testPanelFaultGuards()
       ++edge;
       if (edge == 1 && which != stale) {
         bad(which == splash ? uint32_t(kSplash) : which == outside ? 0x1000 : which == outgoing ? sm::slotIova(1) :
-            which == padding ? sm::slotIova(0) + kSplashStride : which == external ? dp::slotIova(0) : sm::slotIova(0));
+            which == padding ? sm::slotIova(0) + kSplashStride : which == external ? external::kSurfaces.iova(0) : sm::slotIova(0));
         if (which == highAddress) r.smmu.regs[cb + sm::kFarHi] = 1;
         if (which == write) r.smmu.regs[cb + sm::kFsynr0] |= sm::kFsynr0Write;
         if (which == stalled) r.smmu.regs[cb + sm::kFsr] |= sm::kFsrSs;
         if (which == tlbConflict) r.smmu.regs[cb + sm::kFsr] |= 1u << 5;
-        if (which == bothScan) bad(dp::slotIova(0));
+        if (which == bothScan) bad(external::kSurfaces.iova(0));
         if (which == changedBank) r.smmu.regs[sm::s2crOffset(5)] = 3;
         if (which == duplicate) r.smmu.regs[sm::smrOffset(6)] = 0x80000802;
       }
@@ -5614,7 +5541,6 @@ int main(int argc, char **argv)
   testDirectScanout();
   testRecoveryDirectVictim();
   testDirectLeaseHandoff();
-  testDirectDpLease();
   testDirectTimeoutAndReset();
   testModeQuarantineHoldsScanout();
   testFaultCostsItsFrame();
@@ -5645,7 +5571,6 @@ int main(int argc, char **argv)
   testCursorRouteEpoch();
   testCursorReads();
   testCursorRouteHealth();
-  testCursorDpLease();
   testCursorLifecycle();
   testCursorUnconfirmedRetirement();
   testCursorJoinedDrag();

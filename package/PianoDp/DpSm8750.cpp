@@ -165,14 +165,13 @@ bool DpSm8750::linkClocks(Journal &j, uint32_t hz)
          set(j, kDisp + kCcDpLink, 1, 1) && set(j, kDisp + kCcDpLinkIntf, 1, 1);
 }
 
-bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa, const StreamPlan &plan)
+bool DpSm8750::startStream(const StreamPlan &plan)
 {
-  if (pixelHz > UINT32_MAX / 2 || !plan.matches(link, pixelHz * 2, msa.hActive, msa.hTotal)) return false;
-  const auto clock = pixelClock(link, pixelHz);
+  const auto clock = pixelClock(plan.clock.m, plan.clock.n);
   const auto &tu = plan.tu;
+  const auto &h = plan.mode.horizontal, &v = plan.mode.vertical;
   const uint64_t rcg = kDisp + kCcDpPixel0Rcg, branch = kDisp + kCcDpPixel0;
-  if (!clock.cfg || !tu.tu || pixelUpdate_ || !ready(DpResource::LinkClocks) ||
-      !clockOff(read(branch)) || !wait(rcg, 1, 0))
+  if (!clock.cfg || pixelUpdate_ || !ready(DpResource::LinkClocks) || !clockOff(read(branch)) || !wait(rcg, 1, 0))
     return false;
   pixelUpdate_ = true;
   if (!set(pixel_, rcg + kRcgM, 0xffff, clock.m) || !set(pixel_, rcg + kRcgN, 0xffff, clock.n) ||
@@ -180,26 +179,24 @@ bool DpSm8750::startStream(DpLink link, uint32_t pixelHz, const DpMsaTu &msa, co
       !updateRcg(rcg) || !set(pixel_, branch, 1, 1) || !wait(branch, kCbcrClkOff, 0))
     return false;
 
-  // INTF_0 supplies timing. P0 is in wide bus with its own TPG and
-  // standalone timing engine idle. MSA still describes the full raster.
+  // INTF_0 supplies the timing, one pixel a clock; P0's TPG and own timing engine are idle.
   if (!matches(read(kDpP0 + kP0BistEnable), 1, 0) ||
       !matches(read(kDpP0 + kP0TimingEngineEn), 1, 0) ||
-      !set(stream_, kDpP0 + kP0IntfConfig, 1u << 4, 1u << 4))
+      !set(stream_, kDpP0 + kP0IntfConfig, kP0WideBus, 0) || !set(stream_, kDpP0 + kP0DscDto, UINT32_MAX, 0))
     return false;
   const uint32_t version = read(kDpAhb + kAhbHwVersion);
   if (!version || version == UINT32_MAX) return false;
   const auto pair = [](uint32_t h, uint32_t v) { return v << 16 | h; };
-  const uint32_t sync = pair(msa.hSyncWidth | (uint32_t(!msa.hSyncPositive) << 15),
-                             msa.vSyncWidth | (uint32_t(!msa.vSyncPositive) << 15));
+  const uint32_t sync = pair(h.syncWidth | (uint32_t(!h.positiveSync) << 15), v.syncWidth | (uint32_t(!v.positiveSync) << 15));
   return set(stream_, kDpLink + kLinkMainlinkCtrl, 3u << 23, (version >= 0x10020000 ? 3u : 1u) << 23) &&
          set(stream_, kDpLink + kLinkConfigCtrl, 1, 1) &&
          set(stream_, kDpLink + kLinkMvid, UINT32_MAX, plan.mn.m) &&
          set(stream_, kDpLink + kLinkNvid, UINT32_MAX, plan.mn.n) &&
-         set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(msa.hTotal, msa.vTotal)) &&
-         set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(msa.hStart, msa.vStart)) &&
+         set(stream_, kDpLink + kLinkTotalHorVer, UINT32_MAX, pair(h.total, v.total)) &&
+         set(stream_, kDpLink + kLinkStartHorVer, UINT32_MAX, pair(h.syncWidth + h.backPorch, v.syncWidth + v.backPorch)) &&
          set(stream_, kDpLink + kLinkSyncWidth, UINT32_MAX, sync) &&
-         set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(msa.hActive, msa.vActive)) &&
-         set(stream_, kDpLink + kLinkMisc, 0xffff, pair(msa.misc0 | 1u | uint32_t(msa.misc1) << 8, 0)) &&
+         set(stream_, kDpLink + kLinkActiveHorVer, UINT32_MAX, pair(h.active, v.active)) &&
+         set(stream_, kDpLink + kLinkMisc, 0xffff, 0x21) &&
          set(stream_, kDpLink + kLinkTuBoundary, UINT32_MAX, tu.validBoundary) &&
          set(stream_, kDpLink + kLinkTuModeration, UINT32_MAX, tu.validBoundary2) &&
          set(stream_, kDpLink + kLinkTu, UINT32_MAX, tu.tu);

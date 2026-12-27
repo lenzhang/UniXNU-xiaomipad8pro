@@ -97,8 +97,8 @@ constexpr unsigned kPipeCount = sizeof kPipes / sizeof kPipes[0];
 // Registers (msm dpu_hw_sspp.c). Sizes and positions are height << 16 | width, y << 16 | x. Rect 1 (multirect) has its own copies.
 constexpr uint32_t kSrcSize = 0x00, kSrcXy = 0x08, kOutSize = 0x0c, kOutXy = 0x10, kSrc0Addr = 0x14, kSrc1Addr = 0x18,
                    kSrc2Addr = 0x1c, kSrc3Addr = 0x20, kYStride0 = 0x24, kYStride1 = 0x28, kSrcFormat = 0x30, kUnpack = 0x34,
-                   kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kQosCtrl = 0x6c,
-                   kAddrSwStatus = 0x70, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
+                   kOpMode = 0x38, kConstColor = 0x3c, kUbwcStatic = 0x44, kFetchConfig = 0x48, kDangerLut = 0x60, kSafeLut = 0x64,
+                   kQosCtrl = 0x6c, kAddrSwStatus = 0x70, kCreqLut0 = 0x74, kCreqLut1 = 0x78, kCdpCntl = 0x134, kUbwcError = 0x138, kOutSizeRec1 = 0x160, kOutXyRec1 = 0x164, kSrcXyRec1 = 0x168,
                    kSrcSizeRec1 = 0x16c, kMultirect = 0x170, kSrcFormatRec1 = 0x174, kUnpackRec1 = 0x178, kOpModeRec1 = 0x17c;
 // Multirect (MULTIRECT_OPMODE): bit 0 rect 1 enabled (as written by msm: the rect index ORed in), bit 2 time-multiplexed (else
 // parallel). Rect 0 fetches from SRC0 (plane 0) / SRC2, rect 1 from SRC1 / SRC3; YSTRIDE0 = rect 1 pitch << 16 | rect 0 pitch.
@@ -147,7 +147,8 @@ inline int32_t pccSignedQ15(uint32_t raw)
 }
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
-constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
+constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // msm dpu_hw_merge3d.c
+constexpr uint32_t kMerge3dMux = 0x0, kMerge3dMode = 0x4;
 // DSC 1.2 cores dce_0..3 at 0x80000 + 0x1000 n, two encoders each (msm dpu_hw_dsc_1_2.c): common MAIN_CNF +0 (bit 0 split panel,
 // bit 1 multiplex, 8:7 active slices per encoder); encoder n at +0x100 / +0x200: DF_CTRL +0 (bit 9 video), MAIN_CONF +0x30 (bpc 3:0,
 // bpp<<4 at 19:10, block prediction bit 20, minor version 31:28), PICTURE_SIZE +0x34 (h<<16|w), SLICE_SIZE +0x38 (h<<16|w);
@@ -167,7 +168,7 @@ constexpr unsigned kIntfCount = 4;
 constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, kIntfVsyncPeriod = 0x00c, kIntfVsyncWidth = 0x014,
                    kIntfDispVStart = 0x01c, kIntfDispVEnd = 0x024, kIntfActVStart = 0x02c, kIntfActVEnd = 0x034,
                    kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
-                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064,
+                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064, kIntfActDataHctl = 0x068,
                    kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
                    kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
                    kIntfIntrStatus = 0x1c4;

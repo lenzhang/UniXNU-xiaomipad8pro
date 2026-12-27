@@ -24,11 +24,9 @@ python3 "$D/tooling/panel/panel-tables.py" header "$D/data/panel" "$G/PanelTable
 # dpu_mode_switch_host exercises the runtime transaction on the register model.
 for test in "$P"/tests/*_host.cpp "$P"/tests/{cold-link,cold-path,sleep-scanout}.cpp; do
   name=$(basename "$test" .cpp)
-  sources=("$test")
-  if [ "$name" = dpu_dp_scanout_host ]; then sources+=("$P/DpuDpScanout.cpp"); fi
   "${CXX:-c++}" -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread \
     -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    -I "$P" -I "$G" "${sources[@]}" -o "$O/host-tests/$name"
+    -I "$P" -I "$G" "$test" -o "$O/host-tests/$name"
   "$O/host-tests/$name" || { echo "Error: PianoDpu $name failed" >&2; exit 1; }
 done
 python3 "$P/tests/test_cold_suspend.py" --build "$O/host-tests"
@@ -43,7 +41,7 @@ if [ "$IOSURFACE_CACHE_MODE" = 0 ]; then
   echo "PianoDpu: IOSurface cache-mode accessor unavailable; every flip will clean its rows" >&2
 fi
 python3 "$D/tooling/k27/build-native-kext.py" PianoDpu "$P/PianoDpu.cpp" "$P/DpuFlip.cpp" "$P/DpuSlices.cpp" "$P/DpuSnapshot.cpp" \
-  "$P/DpuDpScanout.cpp" "$P/DpuDpKernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" -I "$G" \
+  "$P/DpuDpKernel.cpp" "$D/tooling/k27/NativeKextGlue.cpp" -I "$P" -I "$G" \
   -D "PIANO_DPU_IOSURFACE_CACHE_MODE=$IOSURFACE_CACHE_MODE" --obj "${K27_OBJ:-k27-native-obj}"
 # The AHB lock and RPMh helpers come from PianoA830, a library of PianoDpu.json.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_gcc_vote_owner \

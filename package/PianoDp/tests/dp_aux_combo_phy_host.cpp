@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "DpSession.h"
-#include "DpuDpScanout.h"
-#include "../../PianoDpu/tests/RamModel.h"
+#include "DpuDpSession.h"
 #include "../../NativeGopDisplay/GopDpHead.h"
 #include "DpAuxEngine.h"
 #include "DpConnector.h"
@@ -1401,63 +1400,53 @@ void testDockCapture()
   CHECK(!ticket.current() && port.pass(work, ticket) && !activeDpRoute(work));
 }
 
+// The DPU's session over the port's real link. order: A the shared clock and bandwidth, C the pixel clock, V the controller sends,
+// S the timing engine starts, I the link idles, E the engine ends, U the pixel clock off, R the shared clock released, L the link gone.
 struct StreamFixture {
-  static constexpr uint32_t cb = 0x24000;
-  static constexpr uint16_t asid = 7;
   using Result = pianodpd::Result;
-  using Backend = pianodpu::dp::Backend;
-  using Scanout = pianodpu::dp::Scanout;
+  struct Output {
+    StreamFixture &f;
+    bool ready() { return f.ready; }
+    bool acquire(const pianodpu::external::Timing &t)
+    {
+      CHECK(!f.shared && t.width);
+      f.order += 'A';
+      return f.shared = true;
+    }
+    bool start(uint64_t generation, const pianodpu::external::Timing &)
+    {
+      CHECK(f.session.current(generation) && f.pixelClock && f.order.back() == 'V');
+      f.order += 'S';
+      return f.running = true;
+    }
+    void stop()
+    {
+      CHECK(f.pixelClock);   // the timing engine ends at a frame's end: it still needs its clock
+      f.order += 'E';
+      f.running = false;
+    }
+    uint32_t frames() { return f.frame; }
+    bool release()
+    {
+      CHECK(!f.pixelClock && !f.running);
+      if (f.holdClocks) { ++f.held; return false; }
+      f.order += 'R';
+      f.shared = false;
+      return true;
+    }
+  };
 
   DpAuxEngine &aux;
   StreamSession session;
-  Scanout scanout;
-  gopdp::HeadState display;
-  std::map<uint32_t, uint32_t> regs;
-  std::vector<char> order;
-  std::vector<uint64_t> primaryPtes = std::vector<uint64_t>(pianodpu::smmu::kTableBytes / 8);
-  std::vector<uint64_t> dpPtes = std::vector<uint64_t>(pianodpu::dp::kDmaTableBytes / 8);
-  std::vector<uint64_t> primarySnapshot;
-  pianodpu::smmu::BankPlan bank;
-  pianodpu::dp::DmaArena arena;
-  unsigned tlbiCount = 0, synced = 0;
-  unsigned framePages = 0, stride = 0, frameBytes = 0;
-  // With the cursor plane on (the daily line) its pipe is reserved: the lease stages DMA5 (kPipes 9) instead of DMA4.
-  uint32_t reservedFetch = 0, firstPipe = 8;
-  bool yieldCursor = false;
-  bool mapped = false, stream = false, halted = false, holdDrain = false, detachOnLatch = false;
-  bool mdssOn = true, mdpClock = true, vbifClock = true;
-  unsigned gated = 0;
-  unsigned flips = 0;
-  static constexpr uint32_t intf = 0x34000, flush = 0x16018;
+  Output output{*this};
+  pianodpu::dp::Session<Output> scanout{output};
+  std::string order;
+  uint32_t frame = 0;
+  unsigned held = 0;
+  bool ready = true, shared = false, pixelClock = false, running = false, holdClocks = false;
 
-  StreamFixture(DpAuxEngine &engine, bool flip) : aux(engine)
+  explicit StreamFixture(DpAuxEngine &engine) : aux(engine)
   {
-    using namespace pianodpu;
-    bank.stage = flip ? smmu::Stage::s2 : smmu::Stage::s1;
-    bank.cb = cb;
-    bank.bank = asid;   // the bank's number is its ASID (PianoSmmuLeaf.h)
-    smmu::Tables primary{primaryPtes.data(), testram::kWindowStretch + 0x100000, bank.stage};
-    const auto noClean = [](const void *, size_t) {};
-    smmu::buildTables(primary, noClean);
-    const uint64_t pages[] = {testram::kRegion1Page};
-    const char *why = nullptr;
-    for (unsigned slot = 0; slot < smmu::kSlots; ++slot)
-      CHECK(smmu::mapSlot(primary, slot, pages, 1, testram::kRegion0Page, noClean, &why));
-    CHECK(arena.reserve(primary, dpPtes.data(), testram::kTopPage, noClean));
-    primarySnapshot = primaryPtes;
-    regs = {
-      {kCtlBase + kCtlIntfActive, 6}, {kCtlBase + kCtlIntfMaster, 2},
-      {kCtlBase + kCtlLayerActive, 3}, {kCtlBase + kCtlFetchActive, 3u << 16},
-      {kCtlBase + kCtlPipeActive, 3u << 16},
-      {kIntfBase + kIntfStride + kIntfEn, 1}, {kIntfBase + 2 * kIntfStride + kIntfEn, 1},
-      {kIntfBase + kIntfStride + kIntfStatus, 1}, {kIntfBase + 2 * kIntfStride + kIntfStatus, 1},
-      {kIntfBase + 2 * kIntfStride + kIntfMux, 1},
-      {kPipes[0].base + kSrc0Addr, 0xfc800000}, {kDsppBase + kPcc, 1}, {kTopIntrEn, 0x08000000},
-      // LM4 as an unused mixer is found: nothing staged anywhere, arbitrary words in the blend op, the constant alpha and the op mode.
-      {kLmBase + 4 * kLmStride + kLmBgSrcSel, 0xc0c0}, {kLmBase + 4 * kLmStride + lmStage(0) + kLmFgSrcSel, 0xc0c0},
-      {kLmBase + 4 * kLmStride + lmStage(0) + kLmBlendOp, 0x250}, {kLmBase + 4 * kLmStride + lmStage(0) + kLmConstAlpha, 0x01ff0000},
-      {kLmBase + 4 * kLmStride + kLmOpMode, 0x3},
-    };
     aux.beforeClose([](void *p) {
       auto &f = *static_cast<StreamFixture *>(p);
       const auto old = f.session.generation();
@@ -1465,180 +1454,22 @@ struct StreamFixture {
       f.session.revoke();
       if (f.scanout.disconnect(old) != Result::ok) return false;
       f.session.drained();
-      CHECK(f.primaryPtes == f.primarySnapshot && !f.arena.owns(0) && !f.arena.owns(1));
-      f.order.push_back('L'); // link may now be stopped
+      f.order += 'L';   // the link may now be stopped
       return true;
     }, this);
   }
 
-  void clean(const void *p, size_t bytes)
+  pianodpu::dp::Source source()
   {
-    using namespace pianodpu::dp;
-    const auto *pte = static_cast<const uint64_t *>(p);
-    const auto base = synced % kSlotCount * kSlotPages;
-    CHECK(pte == dpPtes.data() + base + 1 && bytes == framePages * sizeof(*pte));
-    CHECK(dpPtes[base] == 0 && dpPtes[base + framePages + 1] == 0 && dpPtes[base + kSlotPages - 1] == 0);
-    CHECK(primaryPtes == primarySnapshot);
-    CHECK(bool(dpPtes[base + 1]) == !halted);
-  }
-  void wr64(uint32_t reg, uint64_t operand)
-  {
-    using namespace pianodpu;
-    const bool stage1 = bank.stage == smmu::Stage::s1;
-    CHECK(reg == cb + (stage1 ? smmu::kTlbival : smmu::kTlbiipas2l));
-    const unsigned slot = synced % dp::kSlotCount;
-    CHECK(operand == ((stage1 ? uint64_t(asid) << 48 : 0) | ((dp::slotIova(slot) >> 12) + tlbiCount)));
-    ++tlbiCount;
-  }
-  void barrier() { CHECK(tlbiCount == framePages); }
-  void wr(uint32_t reg, uint32_t value)
-  {
-    CHECK(reg == cb + pianodpu::smmu::kTlbSync && value == UINT32_MAX && tlbiCount == framePages);
-    tlbiCount = 0;
-    ++synced;
-  }
-  uint32_t rd(uint32_t reg) { CHECK(reg == cb + pianodpu::smmu::kTlbStatus); return 0; }
-  void delayUs(unsigned) { CHECK(false); }
-
-  bool mdpReady() const { return mdssOn && mdpClock; }
-  uint32_t readMdp(uint32_t reg) { CHECK(mdpReady()); return regs[reg]; }
-  void writeMdp(uint32_t reg, uint32_t value) { CHECK(mdpReady()); regs[reg] = value; }
-
-  Backend backend()
-  {
-    using namespace pianodpu;
-    using namespace pianodpu::dp;
     static constexpr auto get = [](void *p) -> StreamFixture & { return *static_cast<StreamFixture *>(p); };
     return {
       this,
-      [](void *p, uint64_t gen) { return get(p).session.current(gen); },
-      [](void *p, const Connection &, Occupancy &, Budget &b) {
-        b = {5109350400, 4257792000, 575000000, 18900000000, 28500000000, 575000000};
-        b.reservedFetch = get(p).reservedFetch;
-        b.yieldablePanelFetch = get(p).yieldCursor ? overlay::kCursorFetch : 0;
-        return true;
-      },
-      [](void *p, uint32_t reg, uint32_t &out) {
-        auto &f = get(p);
-        if (!f.mdpReady()) { ++f.gated; return false; }
-        out = f.readMdp(reg);
-        return true;
-      },
-      [](void *p, uint32_t reg, uint32_t value) {
-        auto &f = get(p);
-        const bool external = (reg >= 0x16000 && reg < 0x17000) ||
-                              (reg >= intf && reg < intf + 0x1000) ||
-                              (reg >= 0x48000 && reg < 0x4a000) ||
-                              (reg >= kPipes[8].base && reg < kPipes[9].base + 0x400) ||
-                              (reg >= 0x50000 && reg <= 0x50004);
-        CHECK(external && f.stream);
-        if (reg == 0x16000 + kCtlSwReset || (reg == intf + kIntfEn && !value))
-          CHECK(f.halted && f.mapped);
-        if (!f.mdpReady()) { ++f.gated; return false; }
-        f.writeMdp(reg, value);
-        return true;
-      },
-      [](void *) {},
-      [](void *p, unsigned) {
-        auto &f = get(p);
-        if (!f.mdpReady()) return;
-        f.regs[intf + kIntfStatus] = f.regs[intf + kIntfEn];
-        if (f.regs[intf + kIntfStatus]) ++f.regs[intf + kIntfFrameCount];
-        f.regs[flush] = 0;
-        f.regs[0x16000 + kCtlSwReset] = 0;
-        if (f.detachOnLatch) {
-          f.detachOnLatch = false;
-          PortEvent work;
-          DpTrainingTicket ticket;
-          livePort->notify(3, true, false);
-          livePort->pass(work, ticket);
-        }
-      },
-      [](void *p, uint64_t generation, const Plan &plan) {
-        auto &f = get(p);
-        CHECK(f.order.empty() || f.order.back() == 'L');
-        CHECK(plan.vote.dpPixelHz && plan.stream.nvid == 0x8000);
-        if (f.yieldCursor) {
-          CHECK(plan.path.count == 2 && plan.path.pipeMask() == ((1u << 8) | (1u << 9)));
-          CHECK(plan.vote.minimumMdpHz == 575000000 && plan.vote.dpPixelHz == 297000000);
-          CHECK(f.regs[kCtlBase + kCtlFetchActive] & overlay::kCursorFetch);
-          f.regs[kCtlBase + kCtlFetchActive] &= ~overlay::kCursorFetch;
-          f.regs[kCtlBase + kCtlPipeActive] &= ~overlay::kCursorFetch;
-        }
-        f.order.push_back('P');
-        f.mapped = f.stream = true;
-        f.halted = false;
-        f.stride = (plan.width * 4 + 63u) & ~63u;
-        f.frameBytes = f.stride * plan.height;
-        f.framePages = (f.frameBytes + 4095) / 4096;
-        std::vector<uint64_t> pages(f.framePages);
-        for (unsigned slot = 0; slot < kSlotCount; ++slot) {
-          for (unsigned i = 0; i < f.framePages; ++i)
-            pages[i] = testram::kWindowStretch + (generation * 2 + slot) * 0x2000000 + i * 4096;
-          CHECK(f.arena.map(slot, pages.data(), f.framePages, f.bank, f));
-        }
-        return Result::ok;
-      },
-      [](void *p, uint64_t, unsigned slot, Frame &frame) {
-        CHECK(get(p).mapped && slot < kSlotCount && get(p).arena.owns(slot));
-        frame = {get(p).stride, get(p).frameBytes};
-        return true;
-      },
-      [](void *p, uint64_t) {
-        CHECK(get(p).mapped && get(p).regs[intf + kIntfEn] == 1);
-        get(p).order.push_back('V');
-        return get(p).aux.sendVideo();
-      },
-      [](void *p, uint64_t) {
-        CHECK(get(p).mapped && get(p).halted && get(p).regs[intf + kIntfEn] == 1);
-        if (!get(p).aux.quiesceVideo()) return false;
-        get(p).order.push_back('I');
-        return true;
-      },
-      [](void *p, uint64_t) {
-        auto &f = get(p);
-        if (f.holdDrain || !f.mdpReady() || !f.vbifClock) { ++f.gated; return false; }
-        CHECK(f.readMdp(intf + kIntfStatus) && f.readMdp(intf + kIntfEn));
-        f.halted = true;
-        f.order.push_back('R');
-        return true;
-      },
-      [](void *p, uint64_t, bool wasStaged) {
-        auto &f = get(p);
-        CHECK(wasStaged && f.mapped && f.halted && f.stream);
-        if (!f.mdpReady() || !f.vbifClock) { ++f.gated; return false; }
-        CHECK(!f.readMdp(intf + kIntfStatus) && !f.readMdp(0x16000 + kCtlIntfActive));
-        CHECK(f.arena.retire(f.halted, f.bank, f));
-        f.mapped = false;
-        f.stream = false;
-        f.order.push_back('C');
-        return true;
-      },
+      [](void *p, uint64_t generation) { return get(p).session.current(generation); },
+      [](void *p) { get(p).order += 'C'; return get(p).pixelClock = true; },
+      [](void *p) { get(p).order += 'V'; return get(p).aux.sendVideo(); },
+      [](void *p) { get(p).order += 'I'; return get(p).aux.quiesceVideo(); },
+      [](void *p) { get(p).order += 'U'; get(p).pixelClock = false; return true; },
     };
-  }
-
-  // While the lease is up, each DP pipe carries the words the live DMA4 cursor and the reference use (op-mode override, format,
-  // unpack, a zero pixel extension whose window is the source size), and sits on its mixer's first numbered stage under the opaque
-  // blend: the base stage and the stages above it blend nothing. The mixers' other op-mode bits are the ones they were found with.
-  void checkStagedPipe(unsigned count, uint32_t width, uint32_t height)
-  {
-    using namespace pianodpu;
-    constexpr uint32_t foundOpMode = 0x3;   // what the unused mixers were found with (above)
-    const uint32_t w = width / count, size = height << 16 | w;
-    CHECK(regs.count(kPipes[8].base + kSrcFormat) == (firstPipe == 8) && regs.count(kPipes[9].base + kSrcFormat) == (firstPipe == 9 || count == 2));
-    for (unsigned i = 0; i < count; ++i) {
-      const uint32_t s = kPipes[firstPipe + i].base, m = kLmBase + (4 + i) * kLmStride;
-      CHECK(regs.at(s + kOpMode) == dp::kPipeOpMode && regs.at(s + kSrcFormat) == dp::kPipeFormat &&
-            regs.at(s + kUnpack) == dp::kPipeUnpack && regs.at(s + kMultirect) == 0);
-      CHECK(regs.at(s + kSrcSize) == size && regs.at(s + kOutSize) == size && regs.at(s + kSrcXy) == i * w && regs.at(s + kOutXy) == 0);
-      for (uint32_t ext : dp::kPipePixelExt)
-        CHECK(regs.at(s + ext) == 0 && regs.at(s + ext + 4) == 0 && regs.at(s + ext + 8) == size);
-      CHECK(regs.at(m + kLmBgSrcSel) == 0xc0c0 && regs.at(m + kLmOutSize) == size);
-      CHECK(regs.at(m + lmStage(0) + kLmFgSrcSel) == (0xc000u | kPipes[firstPipe + i].id) &&
-            regs.at(m + lmStage(0) + kLmBlendOp) == dp::kPipeStageBlend && regs.at(m + lmStage(0) + kLmConstAlpha) == dp::kPipeStageAlpha);
-      for (unsigned stage = 1; stage < kLmStages; ++stage) CHECK(regs.at(m + lmStage(stage) + kLmFgSrcSel) == 0xc0c0);
-      CHECK(regs.at(m + kLmOpMode) == (i ? 0x80000000u : foundOpMode));
-    }
   }
 };
 
@@ -1651,10 +1482,10 @@ void testStreamLifecycle()
   // G4 (2026-12-02): the governed panel/modes/flip terms are absent here, so they read the installed defaults (1/120/1):
   // the DP stream structure now coexists with the live 120 Hz panel and the panel flip path.
   const auto boot = [&](const char *key, uint32_t fallback) { return args.contains(key) ? args.at(key) : fallback; };
-  CHECK(!streamRequested(0) && streamRequested(1) && streamRequested(2) && !streamRequested(3));
+  CHECK(!streamRequested(0) && !streamRequested(1) && streamRequested(2) && !streamRequested(3));
   CHECK(streamProfile(boot) == Stream::desktop);
   args[kStreamArg] = 1;
-  CHECK(streamProfile(boot) == Stream::pattern);
+  CHECK(streamProfile(boot) == Stream::off);
   args[kStreamArg] = 2;
   CHECK(streamProfile(boot) == Stream::desktop);
   for (auto key : {kStreamArg, kBootArg, "piano-dpu-flip", "piano-dpu-smmu"}) {
@@ -1689,110 +1520,89 @@ void testStreamLifecycle()
     args.erase(key);
   }
 
-  for (const auto profile : {Stream::pattern, Stream::desktop}) {
-    for (bool flip : {false, true}) {
-      const bool wide = profile == Stream::desktop && flip;
-      Port port;
-      livePort = &port;
-      Fake link;
-      prepareEdid(link, 1);
-      if (wide) {
-        // 3840x2160 at 60 Hz, 594 MHz, separate positive sync.
-        constexpr uint8_t dtd[] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e};
-        std::copy(std::begin(dtd), std::end(dtd), link.edid.begin() + 54);
-      }
-      link.edid[10] = 0x34;
-      link.edid[11] = 0x12;
-      link.edid[12] = 0x78;
-      link.edid[13] = 0x56;
-      link.edid[16] = 19;
-      link.edid[17] = 32;
-      link.edid[21] = 60;
-      link.edid[22] = 34;
-      const uint8_t name[] = {0, 0, 0, 0xfc, 0, 'D', 'P', ' ', 'S', 'i', 'n', 'k', 10};
-      std::copy(std::begin(name), std::end(name), link.edid.begin() + 72);
-      sealEdid(link.edid.data());
-      auto combo = DpComboPhy(link.ops());
-      DpAuxEngine aux(2, combo);
-      StreamFixture f(aux, flip);
-      // A narrow DP stream can stay on DMA5. 4K60 takes DMA4 after the primary yields it.
-      f.yieldCursor = wide;
-      f.reservedFetch = flip && !wide ? pianodpu::overlay::kCursorFetch : 0;
-      f.firstPipe = f.reservedFetch ? 9 : 8;
-      const auto panel = f.regs;
-      uint64_t previous = 0;
-      for (unsigned cycle = 0; cycle < 16; ++cycle) {
-        PortEvent work;
-        DpTrainingTicket ticket;
-        DpDiscovery result;
-        port.notify(3, flip);
-        CHECK(port.pass(work, ticket));
-        CHECK(aux.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
-        const auto modes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
-        CHECK(modes.count == 1);
-        const auto &mode = modes.modes[0];
-        if (wide) {
-          CHECK(mode.horizontal.active == 3840 && mode.vertical.active == 2160 && mode.refresh16_16 == (60u << 16));
-          f.regs[pianodpu::kCtlBase + pianodpu::kCtlFetchActive] |= pianodpu::overlay::kCursorFetch;
-          f.regs[pianodpu::kCtlBase + pianodpu::kCtlPipeActive] |= pianodpu::overlay::kCursorFetch;
-        } else {
-          CHECK(mode == kTest1080p60);
-        }
-        const auto sink = displaySink(result.edid);
-        CHECK(sink.manufacturer == 0x5274 && sink.product == 0x1234 && sink.serial == 0x5678 &&
-              sink.week == 19 && sink.year == 2022 && sink.widthMm == 600 && sink.heightMm == 340);
-        CHECK(std::string_view(sink.name.text) == "DP Sink");
-        CHECK(!f.scanout.head().generation);
-        f.session.begin(ticket.route());
-        const auto generation = f.session.generation();
-        CHECK(generation > previous);
-        CHECK(f.scanout.connect(generation, {sink, mode, result.training.link}, f.backend()) == Result::ok);
-        f.checkStagedPipe(wide ? 2 : 1, mode.horizontal.active, mode.vertical.active);
-        if (profile == Stream::desktop) {
-          CHECK(f.display.observe(f.scanout.head()).plug);
-          CHECK(f.scanout.head().sink == sink && f.scanout.head().mode == mode);
-          for (unsigned i = 0; i < 6; ++i) {
-            const unsigned slot = (i + 1) % 2;
-            CHECK(f.display.accepts(generation, slot));
-            CHECK(f.scanout.present(generation, slot) == Result::ok);
-            CHECK(f.display.observe(f.scanout.head()).vblank && f.scanout.head().frontSlot == slot);
-            CHECK(!f.display.accepts(generation, slot) && !f.display.accepts(previous, slot ^ 1));
-            ++f.flips;
-          }
-        } else {
-          CHECK(f.scanout.head().frontSlot == 0);
-        }
-        f.holdDrain = true;
-        if (cycle == 1 && profile == Stream::desktop && flip) {
-          f.detachOnLatch = true;
-          CHECK(f.scanout.present(generation, 1) == Result::held);
-        } else {
-          port.notify(3, flip, false);
-          port.pass(work, ticket);
-        }
-        CHECK(!f.scanout.head().generation);
-        if (profile == Stream::desktop) CHECK(f.display.observe(f.scanout.head()).unplug);
-        CHECK(!aux.close() && aux.restorePending() && f.mapped && f.stream);
-        CHECK(f.regs[StreamFixture::intf + pianodpu::kIntfEn] == 1);
-        CHECK(f.scanout.connect(generation + 1, {sink, modes.modes[0], result.training.link}, f.backend()) == Result::busy);
-        f.holdDrain = false;
-        if (!cycle) {
-          link.holdMainlink = true;
-          CHECK(!aux.close() && f.mapped && f.halted && f.stream && link.claimed);
-          CHECK(f.regs[StreamFixture::intf + pianodpu::kIntfEn] == 1);
-          link.holdMainlink = false;
-        }
-        CHECK(aux.close() && !f.mapped && !f.stream && !f.scanout.ownsLease());
-        const auto n = f.order.size();
-        CHECK(n >= 6 && f.order[n - 4] == 'R' && f.order[n - 3] == 'I' && f.order[n - 2] == 'C' && f.order[n - 1] == 'L');
-        for (auto [reg, value] : panel) CHECK(f.regs[reg] == value);
-        CHECK(f.scanout.present(generation, 1) == Result::offline);
-        checkUsbRestored(link, combo);
-        previous = generation;
-      }
-      CHECK(f.flips == (profile == Stream::desktop ? 96 : 0));
-      CHECK(f.synced == 16 * 4 && std::all_of(f.dpPtes.begin(), f.dpPtes.end(), [](uint64_t pte) { return pte == 0; }));
+  for (bool wide : {false, true}) {
+    const bool flip = wide;
+    Port port;
+    livePort = &port;
+    Fake link;
+    prepareEdid(link, 1);
+    if (wide) {
+      // 3840x2160 at 60 Hz, 594 MHz, separate positive sync.
+      constexpr uint8_t dtd[] = {0x08, 0xe8, 0x00, 0x30, 0xf2, 0x70, 0x5a, 0x80, 0xb0, 0x58, 0x8a, 0, 0, 0, 0, 0, 0, 0x1e};
+      std::copy(std::begin(dtd), std::end(dtd), link.edid.begin() + 54);
     }
+    link.edid[10] = 0x34;
+    link.edid[11] = 0x12;
+    link.edid[12] = 0x78;
+    link.edid[13] = 0x56;
+    link.edid[16] = 19;
+    link.edid[17] = 32;
+    link.edid[21] = 60;
+    link.edid[22] = 34;
+    const uint8_t name[] = {0, 0, 0, 0xfc, 0, 'D', 'P', ' ', 'S', 'i', 'n', 'k', 10};
+    std::copy(std::begin(name), std::end(name), link.edid.begin() + 72);
+    sealEdid(link.edid.data());
+    auto combo = DpComboPhy(link.ops());
+    DpAuxEngine aux(2, combo);
+    StreamFixture f(aux);
+    gopdp::HeadState display;
+    uint64_t previous = 0;
+    for (unsigned cycle = 0; cycle < 16; ++cycle) {
+      PortEvent work;
+      DpTrainingTicket ticket;
+      DpDiscovery result;
+      port.notify(3, flip);
+      CHECK(port.pass(work, ticket));
+      CHECK(aux.trainingEvent(1, work, ticket, result) == DpDiscoveryStatus::Trained);
+      const auto modes = buildDpExternalModes(result.edid, result.training.link, DpPixelFormat::Rgb8);
+      CHECK(modes.count == 1);
+      const auto &mode = modes.modes[0];
+      if (wide) CHECK(mode.horizontal.active == 3840 && mode.vertical.active == 2160 && mode.refresh16_16 == (60u << 16));
+      else CHECK(mode == kTest1080p60);
+      const auto sink = displaySink(result.edid);
+      CHECK(sink.manufacturer == 0x5274 && sink.product == 0x1234 && sink.serial == 0x5678 &&
+            sink.week == 19 && sink.year == 2022 && sink.widthMm == 600 && sink.heightMm == 340);
+      CHECK(std::string_view(sink.name.text) == "DP Sink");
+      f.session.begin(ticket.route());
+      const auto generation = f.session.generation();
+      CHECK(generation > previous);
+      f.order.clear();
+      const pianodpu::dp::Connection connection{sink, mode, result.training.link};
+      CHECK(f.scanout.connect(generation, connection, f.source()) == Result::ok && f.order == "ACVS");
+      // The first time a plug. A link that came back to the same display is the same display, showing again.
+      const auto change = display.observe(f.scanout.head());
+      const bool back = cycle % 2;   // it stayed announced over the end of every other cycle
+      CHECK(back ? change.resumed && !change.plug && !change.unplug : change.plug && !change.resumed);
+      CHECK(display.lit() && f.scanout.head().sink == sink && f.scanout.head().mode == mode && !f.scanout.head().dark);
+      for (unsigned i = 0; i < 6; ++i) {
+        ++f.frame;
+        CHECK(display.observe(f.scanout.head()).vblank && !display.observe(f.scanout.head()).vblank);
+      }
+      port.notify(3, flip, false);
+      port.pass(work, ticket);
+      CHECK(f.scanout.head().dark && f.scanout.head().generation == generation);
+      const auto ended = display.observe(f.scanout.head());
+      CHECK(!ended.unplug && !ended.vblank && !display.lit());
+      // The shared clock does not go down: the link waits for it, and nobody else gets the output.
+      f.holdClocks = true;
+      link.holdMainlink = !cycle;   // the controller does not let go: the DPU's side comes down, the link's restore waits
+      CHECK(!aux.close() && aux.restorePending() && f.shared && link.claimed && f.order == "ACVSIEU");
+      CHECK(f.scanout.connect(generation + 1, connection, f.source()) == Result::busy);
+      f.holdClocks = false;
+      if (!cycle) {
+        CHECK(!aux.close() && !f.shared && link.claimed && f.order == "ACVSIEURL");
+        link.holdMainlink = false;
+      }
+      CHECK(aux.close() && !f.shared && !f.pixelClock && !f.running && !f.scanout.owned() && f.order == "ACVSIEURL");
+      CHECK(f.scanout.head().dark);
+      if (back) {
+        f.scanout.withdraw();
+        CHECK(!f.scanout.head().generation && display.observe(f.scanout.head()).unplug);
+      }
+      checkUsbRestored(link, combo);
+      previous = generation;
+    }
+    CHECK(f.held == 16);
   }
 }
 
@@ -1879,10 +1689,9 @@ struct PortBench {
   DpTrainingTicket ticket;
   DpExternalTiming timing{};
 
-  PortBench(bool reversed, unsigned panelHz)
-      : display(aux, reversed), charging(pianopower::test::fixedOnly(), stockBuck()), flip(reversed)
+  explicit PortBench(bool reversed)
+      : display(aux), charging(pianopower::test::fixedOnly(), stockBuck()), flip(reversed)
   {
-    using namespace pianodpu;
     wire.owner = &phy;
     prepareEdid(wire, 2);
     // A CTA-only monitor with a vendor-specific/empty manufacturer word.
@@ -1893,7 +1702,6 @@ struct PortBench {
     std::copy(std::begin(cta), std::end(cta), wire.edid.begin() + 128);
     sealEdid(wire.edid.data());
     sealEdid(wire.edid.data() + 128);
-    for (unsigned i : {1u, 2u}) display.regs[kIntfBase + kIntfStride * i + kIntfVsyncPeriod] = panelHz == 120 ? 11760000 : 9800000;
   }
 
   PianoUsbcObservation sample() { return piano_usbc_observe(&charging.contract, true, true, charging.now); }
@@ -1928,9 +1736,9 @@ struct PortBench {
     if (!providerReady) return Result::busy;
     display.session.begin(ticket.route());
     const auto gen = display.session.generation();
-    const auto result = display.scanout.connect(gen, {displaySink(discovery.edid), timing, link}, display.backend());
+    const auto result = display.scanout.connect(gen, {displaySink(discovery.edid), timing, link}, display.source());
     if (result == Result::ok) CHECK(display.scanout.head().generation == gen);
-    else if (!display.scanout.ownsLease()) {
+    else if (!display.scanout.owned()) {
       display.session.revoke();
       display.session.drained();
     }
@@ -1941,7 +1749,7 @@ struct PortBench {
 
   void retired()
   {
-    CHECK(!aux.active() && !display.scanout.ownsLease() && !display.session.generation());
+    CHECK(!aux.active() && !display.scanout.owned() && !display.session.generation());
     checkUsbRestored(wire, combo);
   }
   void retire()
@@ -1951,10 +1759,9 @@ struct PortBench {
   }
 };
 
-void directDp(unsigned pin, bool flip, unsigned panelHz)
+void directDp(unsigned pin, bool flip)
 {
-  PortBench port(flip, panelHz);
-  const auto panel = port.display.regs;
+  PortBench port(flip);
   CHECK(port.pan(pin) == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
   CHECK(port.discovery.caps.maxRateKhz == kDpHbr3Khz && port.discovery.training.link.rateKhz == kDpHbr2Khz);
   CHECK(!port.usb3(true));   // the display has all lanes; high speed needs none of them
@@ -1962,10 +1769,10 @@ void directDp(unsigned pin, bool flip, unsigned panelHz)
   port.wire.dpcd[0x202] = port.wire.dpcd[0x203] = port.wire.dpcd[0x204] = 0;
   port.wire.trainingStatus.assign(5, {}); // Fail HBR2 clock recovery, then accept HBR at four lanes.
   port.wire.holdIdle = true;
-  CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Ignored && port.display.scanout.ownsLease());
+  CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Ignored && port.display.scanout.owned());
   port.charging.now += 200;
   CHECK(port.pan(pin, true, true) == DpDiscoveryStatus::Trained && port.discovery.training.link.rateKhz == kDpHbrKhz);
-  CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.ownsLease());
+  CHECK(port.discovery.training.attempts == 2 && !port.display.scanout.owned());
   port.connect(297000000);
   CHECK(port.pan(pin, false) == DpDiscoveryStatus::Disconnected);
   port.retired();
@@ -1977,13 +1784,11 @@ void directDp(unsigned pin, bool flip, unsigned panelHz)
     CHECK(port.pan(pin, false) == DpDiscoveryStatus::Ignored);
   }
   port.retired();
-  for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
 }
 
 void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
 {
-  PortBench port(flip, 120);
-  const auto panel = port.display.regs;
+  PortBench port(flip);
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.charging.bus == 9000);
   CHECK(port.usb3(true));
@@ -2008,17 +1813,13 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
   if (unplugMonitorFirst) {
     CHECK(port.pass(false) == DpDiscoveryStatus::Ignored);
   } else {
-    // The DPU cannot let go while its clocks are gated: the link stays, and with it the PHY, until it can.
-    for (bool dropMdss : {false, true}) {
-      port.display.mdssOn = !dropMdss;
-      port.display.mdpClock = dropMdss;
-      port.display.vbifClock = false;
-      if (dropMdss) CHECK(!port.aux.close());
-      else CHECK(port.pass(false) == DpDiscoveryStatus::RouteError);
-      CHECK(port.aux.restorePending() && port.display.mapped && port.wire.claimed);
-    }
-    port.display.mdssOn = port.display.mdpClock = port.display.vbifClock = true;
-    CHECK(port.display.gated >= 2 && port.aux.close());
+    // The DPU cannot let go while its shared clock is still raised: the link stays, and with it the PHY, until it can.
+    port.display.holdClocks = true;
+    CHECK(port.pass(false) == DpDiscoveryStatus::RouteError);
+    CHECK(port.aux.restorePending() && port.display.shared && port.wire.claimed);
+    CHECK(!port.aux.close() && port.aux.restorePending() && port.display.shared && port.wire.claimed);
+    port.display.holdClocks = false;
+    CHECK(port.display.held == 2 && port.aux.close());
   }
   port.retired();
   CHECK(port.usbBoard.usb3Up() && port.usb3(false));
@@ -2027,14 +1828,13 @@ void hubSequence(unsigned pin, bool flip, bool unplugMonitorFirst)
   ++port.charging.wakes;
   port.charging.tick();
   CHECK(!port.charging.contract.connected && port.pan(pin, false) == DpDiscoveryStatus::Ignored);
-  for (auto [reg, value] : panel) CHECK(port.display.regs[reg] == value);
 }
 
 // The dock's supply goes and comes back on the same cable: the power roles change, the pins do not.
 void hubPowerRoleSwap(bool flip)
 {
   using namespace pianopower::test;
-  PortBench port(flip, 120);
+  PortBench port(flip);
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
@@ -2062,7 +1862,7 @@ void hubPowerRoleSwap(bool flip)
 void hubPdRamp(bool flip)
 {
   using namespace pianopower::test;
-  PortBench port(flip, 120);
+  PortBench port(flip);
   setCable(port.charging, true, qc(PIANO_CHG_T_DCP), true);
   CHECK(port.usb3(true) && port.pan(4) == DpDiscoveryStatus::Trained);
   port.connect(297000000);
@@ -2094,12 +1894,12 @@ void hubPdRamp(bool flip)
 // The dock moves the display from two lanes to all four: not before the port's owner took USB 3 off them.
 void hotDp4(bool flip)
 {
-  PortBench port(flip, 120);
+  PortBench port(flip);
   port.charging.hub = true;
   CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(4) == DpDiscoveryStatus::Trained);
   port.connect(297000000);
-  CHECK(port.pan(5) == DpDiscoveryStatus::RouteError && !port.display.scanout.ownsLease() && port.usbBoard.usb3Up());
+  CHECK(port.pan(5) == DpDiscoveryStatus::RouteError && !port.display.scanout.owned() && port.usbBoard.usb3Up());
   CHECK(port.usb3(false));
   port.aux.forget();
   CHECK(port.pass() == DpDiscoveryStatus::Trained && port.discovery.training.link.lanes == 4);
@@ -2110,21 +1910,18 @@ void hotDp4(bool flip)
 
 void earlyPlugAndSleep()
 {
-  using namespace pianodpu;
   using pianodpd::Result;
-  PortBench port(false, 144);
+  PortBench port(false);
   CHECK(port.pan(3) == DpDiscoveryStatus::Trained);
   const auto first = port.charging.now;
   while (port.charging.now - first < 65000) {
     CHECK(port.connectAttempt(594000000, false) == Result::busy && port.ticket.current());
     port.charging.now += 500;
   }
-  port.display.regs[kCtlBase + kCtlIntfActive] = 4;
-  port.display.regs[kCtlBase + kCtlIntfMaster] = 0;
+  port.display.ready = false;   // the DPU has not translated its display yet
   CHECK(port.connectAttempt(594000000) == Result::busy);
   CHECK(port.display.order.empty());
-  port.display.regs[kCtlBase + kCtlIntfActive] = 6;
-  port.display.regs[kCtlBase + kCtlIntfMaster] = 2;
+  port.display.ready = true;
   port.connect(594000000);
   const auto gen = port.display.session.generation();
   CHECK(port.pass(false) == DpDiscoveryStatus::Disconnected);
@@ -2138,7 +1935,7 @@ void earlyPlugAndSleep()
 // A display that stays plugged over the sleep, alone or behind a dock whose USB 3 session ends and begins again around it.
 void resumeAttached(bool hub)
 {
-  PortBench port(hub, 120);
+  PortBench port(hub);
   port.charging.hub = hub;
   if (hub) CHECK(port.charging.untilOn() && port.usb3(true));
   CHECK(port.pan(hub ? 4 : 3) == DpDiscoveryStatus::Trained);
@@ -2914,7 +2711,6 @@ void testObservationIrq()
 
 int main()
 {
-  pianodpu::testram::bind();
   testRoutes();
   testAux();
   testEdid();
@@ -2943,12 +2739,12 @@ int main()
   testByteLaneDock();
   const unsigned before = checks;
   testStreamLifecycle();
-  std::printf("Phase 2D end-to-end: %u checks, 64 generations, 192 desktop swaps, 0 failures\n", checks - before);
+  std::printf("Phase 2D end-to-end: %u checks, 32 generations, 0 failures\n", checks - before);
   const auto matrix = checks;
   chargerSwaps();
   for (bool flip : {false, true}) {
     for (unsigned pin : {3u, 5u})
-      for (unsigned panelHz : {120u, 144u}) directDp(pin, flip, panelHz);
+      directDp(pin, flip);
     for (unsigned pin : {4u, 6u})
       for (bool monitorFirst : {false, true}) hubSequence(pin, flip, monitorFirst);
     hubPowerRoleSwap(flip);

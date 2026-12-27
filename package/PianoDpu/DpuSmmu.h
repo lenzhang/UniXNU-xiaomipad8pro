@@ -477,7 +477,8 @@ struct Slot {
   uint64_t used = 0;
   bool quarantined = false;  // cleared PTEs with an unacknowledged invalidation
 };
-struct Slots {
+template <unsigned kSlots>
+struct SlotsOf {
   Slot slot[kSlots];
   uint64_t clock = 0;
   int shown = -1, pending = -1;
@@ -515,6 +516,7 @@ struct Slots {
     return n;
   }
 };
+using Slots = SlotsOf<kSlots>;
 
 }  // namespace smmu
 }  // namespace pianodpu

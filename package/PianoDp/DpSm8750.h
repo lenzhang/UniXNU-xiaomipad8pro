@@ -19,7 +19,7 @@ class DpSm8750 {
  public:
   explicit DpSm8750(DpBoardIo io) : io_(io) {}
   DpComboOps ops();
-  bool startStream(DpLink, uint32_t pixelHz, const DpMsaTu &, const StreamPlan &);
+  bool startStream(const StreamPlan &);
   bool stopStream();
   // The link's sound (gpl-2.0-only/DpSoundLink.h) of the running stream. False: the registers are not clocked or did not take it.
   bool soundOn(DpLink);

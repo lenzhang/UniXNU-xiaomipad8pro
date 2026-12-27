@@ -5,6 +5,12 @@
 
 namespace pianodp {
 
+// Whether NOW is the plug that BEFORE was, with its display still there (the reference's DpOutput::reconcile).
+inline bool samePlug(const PianoPortDisplay &now, const PianoPortDisplay &before)
+{
+  return now.hpd && before.hpd && now.plugs == before.plugs && now.lanes == before.lanes && now.orientation == before.orientation;
+}
+
 // The port as its owner's pass shows it (PianoUsbcPort.h), as the routes and tickets of the training. The port lock serializes both.
 class DpConnector {
  public:

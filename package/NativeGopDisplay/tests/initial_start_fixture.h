@@ -45,24 +45,6 @@ void logMessage(const char *, ...) {}
 #define OSSafeReleaseNULL(p) releaseAndClear(p)
 template <class T> void releaseAndClear(T *&p) { p = nullptr; }
 
-constexpr int kernel_task = 0, kIODirectionInOut = 0;
-struct IOBufferMemoryDescriptor {
-  uint64_t length;
-  uint8_t storage = 0;
-  static inline bool allocationFails = false;
-  static IOBufferMemoryDescriptor *inTaskWithOptions(int, int, uint64_t length, unsigned alignment)
-  {
-    assert(length && alignment == 4096);
-    return allocationFails ? nullptr : new IOBufferMemoryDescriptor{length};
-  }
-  void *getBytesNoCopy() { return &storage; }
-  void release() { delete this; }
-};
-void releaseAndClear(IOBufferMemoryDescriptor *&ram)
-{
-  if (ram) ram->release();
-  ram = nullptr;
-}
 constexpr bool kOSBooleanTrue = true, kOSBooleanFalse = false;
 unsigned slept, delayCalls;
 void IOSleep(unsigned ms)
@@ -94,6 +76,8 @@ uint64_t gRetriedPanel;
 void registerInitialModeSysctl() {}
 unsigned lastNativeWidth, lastNativeHeight;
 uint64_t lastAspect;
+unsigned lastColorSpace, lastMinScale, lastMaxScale;   // ioavColorWithCapabilities' sixth word; RGBLayer_{MinScaleFraction,MaxScale}
+bool lastSRGB;
 void countInitial(unsigned &count) { ++count; }
 template <class T> T &at(void *, unsigned offset)
 {
@@ -136,7 +120,12 @@ struct OSDictionary : OSObject {
     object = {};
     return &object;
   }
-  template <class T> bool setObject(const char *, T) { return true; }
+  template <class T> bool setObject(const char *key, T value)
+  {
+    if constexpr (std::is_same_v<T, bool>)
+      if (!strcmp(key, "DefaultColorSpaceIsSRGB")) lastSRGB = value;
+    return true;
+  }
 };
 struct OSArray : OSObject {
   unsigned count = 0;
@@ -184,12 +173,17 @@ bool appendNumber(OSDictionary *dictionary, const char *key, uint64_t value, uns
     lastNativeHeight = unsigned(value);
   if (!strcmp(key, "PreciseAspectRatio"))
     lastAspect = value;
+  if (!strcmp(key, "RGBLayer_MinScaleFraction"))
+    lastMinScale = unsigned(value);
+  if (!strcmp(key, "RGBLayer_MaxScale"))
+    lastMaxScale = unsigned(value);
   return true;
 }
 template <class... Args> bool appendString(Args...) { return true; }
 template <class... Args> bool appendDictionary(Args...) { return true; }
-template <class... Args> OSObject *ioavColorWithCapabilities(Args...)
+template <class... Args> OSObject *ioavColorWithCapabilities(int, int, int, int, int, int space, Args...)
 {
+  lastColorSpace = unsigned(space);
   static OSObject color;
   return &color;
 }
@@ -327,8 +321,6 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   uint64_t fDpGeneration = 0;
   unsigned fDpPitch = 96, dpFramesCleared = 0, dpModeCalls = 0;
   uint64_t dpGeneration() const { return fDpGeneration; }
-  IOBufferMemoryDescriptor *fRamSurface = nullptr;
-  uint8_t *fScanout = nullptr;
   IOService *fDpPort = nullptr;
   IOService *dpPort() { return fDpPort; }
   IOReturn dpModeStatus = kIOReturnSuccess;
@@ -344,8 +336,6 @@ struct NativeGopDisplay : IOMobileFramebufferLegacy {
   bool removeDpHead()
   {
     clearDpFrames();
-    OSSafeReleaseNULL(fRamSurface);
-    fScanout = nullptr;
     fPlugged = false;
     return true;
   }
@@ -817,8 +807,9 @@ void testCursorLayerPolicy()
     rejectJobDone = i == 4;
     assert(d.start(&nub) && d.registered);
     // Off the built-in DMA4 flip path one composed layer, a 32-bit 1 (republished when flip mode is lost in start_hardware).
-    // The ordinary built-in path (i == 5) publishes two layers through GPLite.
-    if (i == 5) {
+    // The ordinary built-in path (i == 5) publishes two layers through GPLite, and so does the USB-C display (i == 1): its cursor
+    // has a plane of its own.
+    if (i == 5 || i == 1) {
       assert(!d.sclCursor && d.maxLayers == 2 && d.fMaxLayers == 2 && d.layerPublications == 1);
     } else {
       assert(!d.sclCursor && d.maxLayers == 1 && d.fMaxLayers == 1 && d.maxLayersBits == 32);
@@ -826,9 +817,9 @@ void testCursorLayerPolicy()
     }
     // The dedicated cursor plane is published exactly with the two layers chosen in createDisplayAttributes (i == 4 and 5),
     // and i == 4 (no work-loop source: flip mode lost in start_hardware) took it back with the one layer, both before
-    // registration; i == 5 keeps both.
-    assert(d.gplite == (i == 5));
-    assert(d.gplitePublications == (i >= 4 ? 1u : 0u));
+    // registration; i == 5 and the USB-C display keep both.
+    assert(d.gplite == (i == 5 || i == 1));
+    assert(d.gplitePublications == (i >= 4 || i == 1 ? 1u : 0u));
     assert(d.gpliteRemovals == (i == 4 ? 1u : 0u));
   }
   rejectJobDone = false;
@@ -850,21 +841,22 @@ void testGpliteFollowsLayers()
   panel.status = kIOReturnSuccess;
   panel.reportedHz = 120;
   assert(panel.start(&nub) && panel.registered && panel.connected);
+  assert(lastColorSpace == 16 && !lastSRGB && lastMinScale == 4 && lastMaxScale == 4);   // the built-in panel's stay
   // start_hardware creates the hold's kick source and registers it on the work loop (GopDisplayHold.h, 2026-12-14).
   assert(panel.fSwapTimeline->hold.kick && panel.fSwapTimeline->hold.queue.registered);
   assert(cursorLimits == 2);
   assert(panel.fMaxLayers == 2 && panel.maxLayers == 2 && panel.gplite && panel.gplitePublications == 1 && panel.gpliteRemovals == 0);
   assert(!panel.sclCursor);
-  // Every display that keeps one composed plane registers without the key: external, physical DP, the cursor off, no DMA4 cursor
-  // plane, flip mode off, the firmware framebuffer, and the built-in panel on the 27.0.1 family layout.
-  const char *why[] = {"external", "physical DP", "cursor off", "no cursor plane", "flip mode off", "firmware framebuffer"};
+  // Every display that keeps one composed plane registers without the key: the rehearsal display, the USB-C display with the cursor off,
+  // the cursor off, no DMA4 cursor plane, flip mode off, the firmware framebuffer, and the built-in panel on the 27.0.1 family layout.
+  const char *why[] = {"external", "USB-C display, cursor off", "cursor off", "no cursor plane", "flip mode off", "firmware framebuffer"};
   for (unsigned i = 0; i < 6; ++i) {
     NativeGopDisplay d;
     d.status = kIOReturnSuccess;
     d.reportedHz = 120;
     d.fExternal = i < 2;
     d.fPhysical = i == 1;
-    d.fCursorMode = i == 2 ? 0 : 1;
+    d.fCursorMode = i == 1 || i == 2 ? 0 : 1;
     cursorPlaneAvailable = i != 3;
     d.fFlipMode = i != 4;
     d.notReady = i == 5 ? 80 : 0;
@@ -927,8 +919,6 @@ void testDpModePublication()
   d.fModeWorkLoop = d.getWorkLoop();
   d.fHardwareAttached = d.fPlugged = true;
   d.fVBL = Event::source();
-  d.fRamSurface = IOBufferMemoryDescriptor::inTaskWithOptions(0, 0, 1920 * 1080 * 4, 4096);
-  d.fScanout = static_cast<uint8_t *>(d.fRamSurface->getBytesNoCopy());
   IOService port;
   d.fDpPort = &port;
   port.dpContext = &d;
@@ -980,24 +970,21 @@ void testDpModePublication()
          elements[2].id == uhd);
   assert(lastNativeWidth == 3840 && lastNativeHeight == 2160 && lastAspect == ((uint64_t(3840) << 16) / 2160));
   assert(d.timing == hd);
+  // The output flips single-plane BGRA at its own size and has a cursor plane: BT.709, sRGB, no scaling, two layers.
+  assert(lastColorSpace == 1 && lastSRGB && lastMinScale == 1 && lastMaxScale == 1 && d.fMaxLayers == 2);
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && !d.dpModeCalls);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnSuccess);
   assert(d.fDpMode.timingId == uhd && d.timing == uhd && d.width == 3840 && d.height == 2160 && d.fRefreshHz == 30);
   assert(d.dpGeneration() == 8 && d.dpFramesCleared == 1 && d.fVideo.v_rowBytes == 3840 * 4);
-  assert(d.fRamSurface->length == 3840 * 2160 * 4 && d.fScanout == d.fRamSurface->getBytesNoCopy());
-  auto *uhdRam = d.fRamSurface;
   d.dpModeStatus = kIOReturnAborted;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 8);
   d.dpRollback = true;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnAborted && d.dpGeneration() == 9);
-  assert(d.fRamSurface == uhdRam && d.fDpMode.timingId == uhd && d.fRefreshHz == 30);
+  assert(d.fDpMode.timingId == uhd && d.fRefreshHz == 30);
   d.dpModeStatus = kIOReturnSuccess;
   d.dpRollback = false;
-  IOBufferMemoryDescriptor::allocationFails = true;
-  assert(d.set_digital_out_mode(100, hd) == kIOReturnNoResources && d.dpGeneration() == 9 && d.dpModeCalls == 3);
-  IOBufferMemoryDescriptor::allocationFails = false;
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess && d.dpGeneration() == 10);
-  assert(d.fRamSurface->length == 1920 * 1080 * 4 && d.timing == hd && d.fRefreshHz == 60);
+  assert(d.timing == hd && d.fRefreshHz == 60);
   assert(d.set_digital_out_mode(100, hd + 1) == kIOReturnBadArgument);
   assert(d.set_digital_out_mode(101, hd) == kIOReturnBadArgument);
   // Training down compacts the list, while saved IDs retain their meanings.
@@ -1006,7 +993,6 @@ void testDpModePublication()
   assert(d.createDisplayAttributes() && elements.size() == 1 && elements[0].id == hd);
   assert(d.set_digital_out_mode(100, hd) == kIOReturnSuccess);
   assert(d.set_digital_out_mode(100, uhd) == kIOReturnBadArgument);
-  OSSafeReleaseNULL(d.fRamSurface);
 }
 
 void testInternalDisplayOpen()

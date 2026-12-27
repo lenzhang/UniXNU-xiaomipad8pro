@@ -11,18 +11,15 @@ constexpr char kHeadFunction[] = "NativeGopDisplayDpHead";
 constexpr char kHeadWatchFunction[] = "PianoDpuDpHeadWatch";
 constexpr char kIntfWordsFunction[] = "PianoDpuDpIntfWords"; // observation: staged INTF_0 words for one generation
 constexpr char kSubmitFunction[] = "PianoDpSubmit";
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 5;
 
 constexpr bool enabled(uint32_t arg) { return arg == 1; }
 
-enum class Stream : uint32_t { off, pattern, desktop };
+enum class Stream : uint32_t { off, desktop = 2 };
 
-constexpr bool streamRequested(uint32_t arg)
-{
-  return arg == uint32_t(Stream::pattern) || arg == uint32_t(Stream::desktop);
-}
+constexpr bool streamRequested(uint32_t arg) { return arg == uint32_t(Stream::desktop); }
 
-// The IOMFB personality registers at boot. Desktop DP coordinates the shared DMA4 cursor, MDP clock and MM0 vote at plug time.
+// The IOMFB personality registers at boot. DP coordinates the shared MDP clock and MM0 vote at plug time.
 // Legacy panel refresh and the external-presentation hardware pair retain their own boot profiles.
 constexpr char kStreamArg[] = "piano-dp-stream";
 constexpr uint32_t kDefaultDpStream = 2;
@@ -38,10 +35,8 @@ Stream streamProfile(Read arg)
       arg("piano-dp-live", 1) != 1 || arg("piano-dp-fake", 0) || arg("piano-dp-fake-boot", 0) ||
       arg("piano-dpu-refresh", 0) || hardwarePair)
     return Stream::off;
-  return Stream(stream);
+  return Stream::desktop;
 }
-
-constexpr unsigned kBufferSlots = 2;
 
 // From the validated sink EDID. Generation is a nonzero, increasing session
 // number, including after retrain on the same attachment. Timing IDs identify
@@ -64,7 +59,7 @@ struct Head {
   pianodp::DpExternalTiming mode{};
   uint32_t timingId = 0;
   uint32_t frame = 0;    // INTF_0 counter, modulo 2^32
-  uint8_t frontSlot = 0; // only the other slot may be written by the producer
+  bool dark = false;     // the sink stays announced while its link is down: the display sleeps, or the link trains again
 };
 
 struct HeadMode {
@@ -90,24 +85,18 @@ struct HeadModes {
   }
 };
 
-enum class Action : uint32_t { query, connect, present, disconnect, setMode };
-enum class Result : uint32_t { offline, ok, stale, busy, mode, resources, budget, backend, held };
-
-// Borrowed kernel RAM for one synchronous submit. The caller owns the
-// composed pixels until return. DPU copies into its inactive wired slot.
-struct Pixels {
-  const void *address = nullptr;
-  uint32_t stride = 0, bytes = 0;
-};
+// disconnect keeps the head announced, dark; withdraw takes it away. power is the display's own sleep (on: awake).
+enum class Action : uint32_t { query, connect, disconnect, withdraw, setMode, power };
+enum class Result : uint32_t { offline, ok, stale, busy, mode, backend, held };
 
 struct Request {
   uint32_t size = sizeof(Request), version = kVersion;
   Action action = Action::query;
   uint64_t generation = 0;
-  uint8_t slot = 0;
   Result result = Result::offline;
   Head head;
   uint32_t timingId = 0; // setMode input; generation identifies the currently installed head
+  bool on = true;        // power input
   HeadModes modes; // query reply: the supported mode list and true native size of head.generation
 };
 

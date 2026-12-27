@@ -54,7 +54,8 @@ constexpr uint32_t kLinkMainlinkCtrl = 0x00, kLinkStateCtrl = 0x04, kLinkConfigC
                    kLinkLevels = 0x44, kLinkTu = 0x4c;
 // p0 (msm dp_reg.h, MMSS_DP_*): TIMING_ENGINE_EN bit 0, INTF_CONFIG, HSYNC_CTL, VSYNC_PERIOD_F0, DISPLAY_HCTL, TPG_MAIN_CONTROL.
 constexpr uint32_t kP0BistEnable = 0x00, kP0TimingEngineEn = 0x10, kP0IntfConfig = 0x14, kP0HsyncCtl = 0x18, kP0VsyncPeriodF0 = 0x1c,
-                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60;
+                   kP0DisplayHctl = 0x4c, kP0TpgMain = 0x60, kP0DscDto = 0x7c;
+constexpr uint32_t kP0WideBus = 1u << 4;
 
 // ---------------------------------------------------------------------------------------------------- DISPCC's DP clocks (cc)
 // Branch CBCRs (bit 31 CLK_OFF, bit 0 enable): DPTX0 LINK 0x804c, USB_ROUTER_LINK_INTF 0x8050, LINK_INTF 0x8054, CRYPTO 0x8058,

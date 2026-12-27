@@ -94,10 +94,14 @@ The display's sound (2026-12-27), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9
   drivers/soc/dp/DpOutput.h: a design reference for DpSound.h (the states, the wait for the sound client before a stream stops); no
   source copied. Local difference: a client that does not answer keeps the link instead of losing it.
 
-The display's turn on the USB-C port (2026-12-27), yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent), as they stand at
-  8ba1bacd308cd8c9f370867ffa0f331450a854c4:
-  9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5 "one owner and one thread for the USB-C port",
-  b75aa3d7aa7c0c4e107aec5092bbd64e5fe51c1f (the display's PHY goes down before USB takes the clocks),
-  387a5fbac7e0f191c4e71a40f6877f4610c178c8 "USB 3 on the USB-C port, on the PHY it shares with the display":
-    drivers/soc/dp/Sm8750Dp.cpp, drivers/common/include/Sm8750UsbcPort.h -> PianoDp.cpp, DpConnector.h, DpPort.h, DpComboPhy.cpp,
-    DpSm8750.cpp, DpSm8750Kernel.cpp. Piano's worker keeps the link and meets the port's thread in its pass (piano_port_display).
+The link and the modes of the external output (2026-12-27; host-tested), yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4,
+BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.:
+  drivers/soc/dp/DpExternalModes.h (2ab3441b, 7d750869) -> DpExternalModes.h: what a display is offered;
+  drivers/soc/dp/DpEdid.h (7d750869, b836bea5) -> DpEdid.h: an extension that does not answer leaves the base block's timings;
+  drivers/soc/dp/DpOutput.h (7d750869, b726634b, 9ea54d66, 1732f323, 387a5fba, ce665d9c, db5ddb4f) and Sm8750Dp.cpp: a design reference for DpStream.h and PianoDp.cpp
+  (the order the stream goes up and down in, the display's sleep, the mode kept over a retrain); no source copied.
+  drivers/soc/dp/DpSource.h (GPL-2.0-only) -> gpl-2.0-only/DpTransport.h: one pixel a clock in place of the wide bus' two.
+  drivers/soc/dp/tests/dp_d0_host.cpp and dp_edid_aux_stress_host.cpp -> tests/ of the same names, on Piano's own engine.
+  Local differences: Piano's training, tickets, route replay and USB-C arbiter stay; HBR2 is the board's limit.
+  The port's one owner, 9ea54d6613a21ff669bedfc4d0d4cf89efffe2f5 and 387a5fbac7e0f191c4e71a40f6877f4610c178c8: PianoDp works in the passes of
+  PianoUsbHost (PianoUsbcPort.h). samePlug() in DpConnector.h is the comparison of drivers/soc/dp/DpOutput.h, reconcile(); no source copied.

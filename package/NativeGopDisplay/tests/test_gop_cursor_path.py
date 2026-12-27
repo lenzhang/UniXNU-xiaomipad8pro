@@ -27,7 +27,7 @@ methods = ['static gopdirect::Layout ioSurfaceLayout(', 'static bool ioSurfaceLi
            'void __attribute__((noinline)) NativeGopDisplay::recordDirectLeaseFailure(',
            'gopfence::Acquire NativeGopDisplay::waitDirectFallback(', 'bool __attribute__((noinline)) NativeGopDisplay::runOrdinaryFallback(',
            'bool NativeGopDisplay::leaveDirectUndrawn(', 'void NativeGopDisplay::leaveUndrawn(',
-           'bool NativeGopDisplay::runDirectJob(', 'bool NativeGopDisplay::runDpCursorShadow(',
+           'bool NativeGopDisplay::runDirectJob(',
            'int NativeGopDisplay::directStats(',
            'gopfence::WorkerAcquire __attribute__((noinline)) NativeGopDisplay::acquireWorkerFence(']
 assert 'fSwapTimeline->bootCover.enabled = keepBootPicture;' in driver
@@ -74,11 +74,10 @@ static void deferredOrdinaryAcquire()
   std::puts("GOP lease route: 2 scenarios passed (real lease uses producer, refusal acquires ordinary surface before latch)");
 }
 
-void NativeGopDisplay::testLateHandoff(bool eligible)
+void NativeGopDisplay::testDeferredAcquire()
 {
   auto &d = *this;
   d.fDirectEnabled = d.fShotEnabled = true;
-  d.cursorYieldAllowed = eligible;
   IOSurface base{.width = 3200, .height = 2136, .rowBytes = 12800, .memory = {2136 * 12800}};
   Job job{};
   job.kind = Job::kFull;
@@ -88,14 +87,9 @@ void NativeGopDisplay::testLateHandoff(bool eligible)
   base.seed = 0;
   job.scanout[0] = {d.producer, ioSurfaceMemory(&base), base.seed}; // zero seed refuses the lease
   job.serial = job.fence = 1;
-  d.fDpCursorYield = true;
   const auto acquireStarted = mach_absolute_time();
   const auto acquire = d.acquireWorkerFence(job, gopfence::Route::tryLease);
-  if (eligible) {
-    assert(acquire.yieldCursor && !acquire.deferred && acquire.fence.covered && d.globalAcquires == 1 && !d.ordinaryAcquires);
-    return;
-  }
-  assert(!acquire.yieldCursor && acquire.deferred && !d.globalAcquires && !d.ordinaryAcquires);
+  assert(acquire.deferred && !d.globalAcquires && !d.ordinaryAcquires);
   bool flipped = false, shown = false;
   d.scratch.drawAt = acquireStarted;
   d.fCapture.beginWrite();
@@ -108,11 +102,9 @@ void NativeGopDisplay::testLateHandoff(bool eligible)
 
 static void deferredCapture()
 {
-  for (bool eligible : {false, true}) {
-    NativeGopDisplay d;
-    d.testLateHandoff(eligible);
-  }
-  std::puts("GOP deferred acquire: one wait per late handoff, capture readable while waiting, wake timestamp after retirement");
+  NativeGopDisplay d;
+  d.testDeferredAcquire();
+  std::puts("GOP deferred acquire: one wait on the way to the composed frame, capture readable while waiting, wake timestamp after retirement");
 }
 
 static void retiredDesktopAfterGpuLoss()
@@ -422,16 +414,12 @@ static void directDesktopWithCursor()
   assert(d.fDirectRefused[cursorReason] == 1 && d.fDirectFallbacks == 1 && d.copies == 1);
   assert(!d.dpu.base && !d.dpu.visible && d.dpu.shadowFrames == 1 && !a.lease.refs && !b.lease.refs);
 
-  assert(swap(3, &b, &arrow, 900) && d.fDirectHits == 3 && b.lease.refs == 2);
-  assert(d.runDpCursorShadow(job, true, true) && d.dpu.shadowFrames == 2 && d.copies == 2);
-  assert(!d.dpu.visible && !b.lease.refs && !d.fPanel.cursor.empty());
-
-  assert(swap(3, &a, &arrow, 850) && d.fDirectHits == 4 && a.lease.refs == 2);
+  assert(swap(3, &a, &arrow, 850) && d.fDirectHits == 3 && a.lease.refs == 2);
   d.fDirectClosedThrough = job.serial;  // the GPU's detach closes this producer's swap stream
   bool flipped = false;
   assert(d.runDirectJob(job, true, true, flipped, nullptr));
-  assert(d.dpu.shadowFrames == 3 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
-  std::puts("NativeGopDisplay direct cursor: 4 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
+  assert(d.dpu.shadowFrames == 2 && !d.dpu.base && !d.dpu.visible && !a.refs && !a.lease.refs && !d.fDirectNeedsShadow);
+  std::puts("NativeGopDisplay direct cursor: 3 leased desktop hits, cursor=0 for valid glyphs, move/hide and both lease owners retired");
 }
 
 static void directBootCover()
@@ -468,7 +456,7 @@ static void directBootCover()
   const auto arm = [&](NativeGopDisplay &d) {
     clockUs = 10000000;
     d.fScanout = gop.data();
-    d.fDirectEnabled = pianoDpuDirectEnabled(kPianoDpuDirectDefault, false, false, 0);
+    d.fDirectEnabled = pianoDpuDirectEnabled(kPianoDpuDirectDefault, false, false);
     assert(d.fDirectEnabled);
     d.scratch.bootCover.enabled = true;
   };
@@ -676,15 +664,15 @@ static void stalePairDoesNotMove()
 
 static void shadowFallbackInvalidatesHeldCursor()
 {
-  for (bool direct : {false, true}) {
+  {
     NativeGopDisplay d;
     IOLock lock;
     IOSurface arrow;
     d.fCopyLock = &lock;
     d.fCursorPlaneShown = d.dpu.visible = true;
     d.scratch.cursorHoldImage = {&arrow, &arrow.memory, arrow.seed, {0, 0, 64, 64}};
-    d.fDirectNeedsShadow = direct;
-    assert(direct ? d.restoreDirect() : d.runDpCursorShadow(Job{}, true, true));
+    d.fDirectNeedsShadow = true;
+    assert(d.restoreDirect());
     assert(!d.fCursorPlaneShown && !d.scratch.cursorHoldImage.surface);
   }
 }

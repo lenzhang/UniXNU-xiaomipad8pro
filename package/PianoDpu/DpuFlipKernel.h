@@ -7,6 +7,7 @@
 
 class IOService;
 class OSSymbol;
+namespace pianodp { struct IntfWords; }
 struct PianoDpuScanoutRequest;
 struct PianoDpuScanoutDiagnostics;
 
@@ -14,6 +15,7 @@ namespace pianodpu {
 
 namespace flip { struct Stats; struct CleanQualification; struct CursorSnapshot; }
 namespace scaler { struct Snapshot; }
+namespace external { struct Timing; }
 
 // piano-dpu=2: B1b flip startup (docs/drivers/dpu.md section 8) on the calling thread, after the survey s and m
 // (smmuLevel: piano-dpu-smmu, 3 lets a bank the boot loader translates be walked and taken over). On success, the thread watches the surface on the panel (piano-dpu-watch) and logs the summaries.
@@ -53,7 +55,6 @@ void flipRouteChanged();   // after a store that may have changed what the curso
 void flipSetFramePeriodUs(uint32_t us);   // caller holds flipTransactionLock(); 0 = 120 Hz (the latch timeout as configured)
 bool flipDirectBusy();             // caller holds flipTransactionLock()
 bool flipClearCursor();            // caller holds flipTransactionLock()
-bool flipYieldDirectAndCursor(IOLock *lock, uint32_t pipes);  // caller reserves the DP pipes and holds lock; waits for the copy worker
 bool flipPresentationQuarantined();
 void flipQuarantinePresentation();  // caller holds flipTransactionLock()
 uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the interrupt handler
@@ -62,6 +63,15 @@ uint32_t flipPendingUnderruns(bool clear);   // underruns acknowledged by the in
 bool flipPanelBegin(bool requireShadow = false);
 void flipPanelEnd(bool paused);
 bool flipPanelPaused();  // Caller holds the flip transaction lock.
+
+// The DisplayPort output (DpuExternal.h), for the DP service's head. Start: black at the timing, frames of that generation taken from
+// then on; the pixel clock runs and the shared clock and bandwidth are voted. Stop: false when the timing engine did not stop at a
+// frame's end; the output is down and its windows are gone either way. None of them takes the panel's flip lock.
+bool externalReady();
+bool externalStart(uint64_t generation, const external::Timing &timing);
+bool externalStop();
+uint32_t externalFrames();
+void externalIntfWords(pianodp::IntfWords &);
 
 uint64_t flipIrqGated();  // display interrupts taken with the display clocks off: nothing read or acknowledged
 

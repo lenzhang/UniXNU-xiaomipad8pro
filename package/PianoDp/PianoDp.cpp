@@ -196,18 +196,15 @@ const char *scanoutResultName(pianodpd::Result result)
     case Result::offline: return "PianoDpu has no DP scanout (its arena is off this boot)";
     case Result::ok: return "accepted";
     case Result::stale: return "the generation retired during the connect";
-    case Result::busy: return "the scanout is busy (the panel is not ready, or its lock is taken)";
-    case Result::mode: return "the timing does not fit (wide bus, link cap, refresh)";
-    case Result::resources:
-      return "the DPU path is taken (a CTL, the mixer pair, MERGE_3D, or a free pipe: the cursor plane reserves DMA4 while it is enabled)";
-    case Result::budget: return "the MDP clock or the bandwidth vote cannot carry it beside the panel";
+    case Result::busy: return "the output is busy (the display's translation is not up yet, or another lease holds it)";
+    case Result::mode: return "the timing takes more than two mixers";
     case Result::backend: return "the provider or the DPU failed while bringing it up";
     case Result::held: return "the previous lease is still held";
   }
   return "?";
 }
 constexpr unsigned kConnectTries = 4;   // connect attempts per trained link across the admitted modes
-constexpr unsigned kResourceRetries = 8, kConnectRetryMs = 500;
+constexpr unsigned kConnectRetryMs = 500;
 
 // ------------------------------------------------------------------------------------------------------------ the report
 void reportGate(const Survey &s)
@@ -414,6 +411,7 @@ class PianoDp : public IOService {
   // The port owner's pass (PianoUsbcPort.h): its thread waits while ours works on the route. Under the port lock.
   DpConnector fConnector;
   PianoPortDisplay fPort{};
+  PianoPortDisplay fSeenPort{}, fRoutePort{};   // the worker's: as the last pass showed it, and as the last route had it
   bool fPassWanted = false;
   bool fTrainingAvailable = false;
   pianodpd::Stream fStream = pianodpd::Stream::off;
@@ -435,10 +433,11 @@ class PianoDp : public IOService {
   pianodpd::HeadMode fPublishedModes[pianodp::kMaxExternalTimingModes]{};
   pianodpd::HeadModes fHeadModes;
   uint32_t fCurrentTimingId = 0;
+  uint32_t fChosenTimingId = 0;   // the mode the display's client chose, kept over its sleep and a retrain, until the unplug
+  bool fDisplayOn = true;         // the display does not sleep; its client writes it from its own thread
+  bool fAnnounced = false;        // the DPU still shows the head of a stream, dark between two of them
   uint64_t fNextConnect = 0;
   unsigned fConnectTries = 0;
-  uint32_t fResourceGeneration = 0;
-  unsigned fResourceFailures = 0;
   bool fStreamOnline = false;
   uint32_t fFrame = 0;
   uint64_t fLastFrameMs = 0, fFrameReportDue = 0;
@@ -489,6 +488,9 @@ class PianoDp : public IOService {
   IOReturn switchStreamMode(pianodpd::Request &);
   bool drainStream(bool switchingMode = false);
   bool serviceStream();
+  bool displayOn() const { return __atomic_load_n(&fDisplayOn, __ATOMIC_ACQUIRE); }
+  bool sinkHere();
+  void withdrawDisplay();
   IOReturn scanout(pianodpd::Request &, const void *connection = nullptr, const void *data = nullptr);
 
  public:
@@ -673,16 +675,18 @@ IOReturn PianoDp::callPlatformFunction(const OSSymbol *name, bool wait, void *p1
   if (!name || !name->isEqualTo(kSubmitFunction))
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
   auto *r = static_cast<Request *>(p1);
-  if (!r || !valid(*r) || (r->action != pianodpd::Action::setMode && (r->action != pianodpd::Action::present || !p2)))
+  if (!r || !valid(*r) || (r->action != pianodpd::Action::setMode && r->action != pianodpd::Action::power))
     return kIOReturnBadArgument;
   if (fStream != Stream::desktop) return kIOReturnUnsupported;
+  if (r->action == pianodpd::Action::power) {
+    __atomic_store_n(&fDisplayOn, r->on, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)this);
+    r->result = Result::ok;
+    return kIOReturnSuccess;
+  }
   if (!IOLockTryLock(fStreamLock)) return kIOReturnBusy;
   r->result = Result::offline;
-  IOReturn status = kIOReturnSuccess;
-  if (r->action == pianodpd::Action::setMode)
-    status = switchStreamMode(*r);
-  else if (fStreamOnline && fSession.current(r->generation))
-    status = scanout(*r, nullptr, p2);
+  const IOReturn status = switchStreamMode(*r);
   IOLockUnlock(fStreamLock);
   return status;
 }
@@ -693,22 +697,13 @@ void PianoDp::connectStream()
   using namespace pianodpu::dp;
   fNextConnect = 0;
   if (!fTicket.current()) return;
-  if (fResourceGeneration != fTicket.generation) {
-    fResourceGeneration = fTicket.generation;
-    fResourceFailures = 0;
-  }
   // Only this worker changes fModes/fLink. While offline, submissions
   // cannot enter the backend. Drop the stream lock for the bounded search
   // and check cancellation between modes and before publishing anything.
   if (fStreamOnline || fSession.generation()) return;
   IOLockUnlock(fStreamLock);
-  for (size_t i = 0; i < fModes.count && fTicket.current(); ++i) {
-    const auto &t = fModes.modes[i];
-    const auto &h = t.horizontal;
-    if (!fPlans[i].matches(fLink, t.pixelHz, h.active, h.total) &&
-        !pianodpu::dp::timingRefusal({fSink, t, fLink}))
-      fPlans[i] = planStream(fLink, t.pixelHz, h.active, h.total);
-  }
+  for (size_t i = 0; i < fModes.count && fTicket.current(); ++i)
+    if (!fPlans[i].matches(fLink, fModes.modes[i])) fPlans[i] = planStream(fLink, fModes.modes[i]);
   IOLockLock(fStreamLock);
   if (!fTicket.current()) return;
   if (!fDpu) {
@@ -719,20 +714,16 @@ void PianoDp::connectStream()
     }
   }
   Result reason = Result::busy;
-  bool resourceConflict = false;
   if (fDpu) {
     reason = Result::mode;
     size_t untriedFrom = 0;
     const char *untriedWhy = nullptr;
-    // The real supported-mode list: every candidate fitting the trained link and the DPU timing admission, in fModes
-    // preference order (EDID preferred DTD first, then descending pixel clock). The true native size comes from the EDID,
-    // not from whichever mode is driven now. Candidates failing the timing predicate are still attempted and logged below.
+    // The supported modes, in fModes' order (the EDID's preferred timing first, then descending pixel clock). The true native
+    // size comes from the EDID, not from whichever mode is driven now.
     fHeadModes = {fPublishedModes, 0, 0, fModes.nativeWidth, fModes.nativeHeight};
     for (size_t m = 0; m < fModes.count && fHeadModes.count < pianodp::kMaxExternalTimingModes; ++m) {
       const auto &timing = fModes.modes[m];
-      if (fStream == Stream::pattern && timing != kTest1080p60) continue;
-      const Connection probe{fSink, timing, fLink};
-      if (pianodpu::dp::timingRefusal(probe) != nullptr || !fPlans[m].fullHz) continue;
+      if (!fPlans[m]) continue;
       fPublishedModes[fHeadModes.count++] = {timing, fModes.timingId(m)};
     }
     if (fHeadModes.nativeWidth && fHeadModes.nativeHeight) {
@@ -744,6 +735,11 @@ void PianoDp::connectStream()
         }
       }
     }
+    // The mode the client chose first, when the link still carries it.
+    size_t chosen = 0;
+    for (size_t m = 0; m < fModes.count; ++m)
+      if (fChosenTimingId && fModes.timingId(m) == fChosenTimingId) chosen = m;
+    const auto at = [chosen](size_t n) { return n == 0 ? chosen : n <= chosen ? n - 1 : n; };
     size_t i = 0;
     for (; i < fModes.count; ++i) {
       if (!fTicket.current() || !fAux->trained()) {
@@ -751,32 +747,17 @@ void PianoDp::connectStream()
         untriedWhy = "route ticket no longer current";
         break;
       }
-      const auto &timing = fModes.modes[i];
-      if (fStream == Stream::pattern && timing != kTest1080p60) {
-        note("D5 obs route %u gen %llu: %ux%u@%u not tried: pattern profile offers only 1080p60", fTicket.generation,
-             (unsigned long long)fSession.generation(), timing.horizontal.active, timing.vertical.active,
-             (timing.refresh16_16 + 32768) >> 16);
-        continue;
-      }
+      const auto &timing = fModes.modes[at(i)];
       Request request;
-      const Connection connection{fSink, timing, fLink, fModes.timingId(i), fHeadModes};
+      const Connection connection{fSink, timing, fLink, fModes.timingId(at(i)), fHeadModes};
       reason = connectMode(connection, request);
-      resourceConflict |= reason == Result::resources;
       if (reason != Result::busy) ++fConnectTries;
-      if (reason != Result::ok && reason != Result::busy && reason != Result::resources) {
-        if (reason == Result::mode) {
-          const char *predicate = pianodpu::dp::timingRefusal(connection);
-          note("D5: %ux%u@%u refused: %s [%s]", timing.horizontal.active, timing.vertical.active,
-               (timing.refresh16_16 + 32768) >> 16, scanoutResultName(reason),
-               predicate ? predicate : "timingRefusal: admitted");
-        } else {
-          note("D5: %ux%u@%u refused: %s", timing.horizontal.active, timing.vertical.active,
-               (timing.refresh16_16 + 32768) >> 16, scanoutResultName(reason));
-        }
-      }
+      if (reason != Result::ok && reason != Result::busy)
+        note("D5: %ux%u@%u refused: %s", timing.horizontal.active, timing.vertical.active,
+             (timing.refresh16_16 + 32768) >> 16, scanoutResultName(reason));
       if (reason == Result::ok) {
         for (size_t j = i + 1; j < fModes.count; ++j) {
-          const auto &later = fModes.modes[j];
+          const auto &later = fModes.modes[at(j)];
           note("D5 obs route %u gen %llu: %ux%u@%u not tried: an earlier candidate (%ux%u) was accepted", fTicket.generation,
                (unsigned long long)fSession.generation(), later.horizontal.active, later.vertical.active,
                (later.refresh16_16 + 32768) >> 16, timing.horizontal.active, timing.vertical.active);
@@ -808,7 +789,7 @@ void PianoDp::connectStream()
     }
     if (untriedWhy) {
       for (size_t j = untriedFrom; j < fModes.count; ++j) {
-        const auto &later = fModes.modes[j];
+        const auto &later = fModes.modes[at(j)];
         note("D5 obs route %u gen %llu: %ux%u@%u not tried: %s", fTicket.generation,
              (unsigned long long)fSession.generation(), later.horizontal.active, later.vertical.active,
              (later.refresh16_16 + 32768) >> 16, untriedWhy);
@@ -816,19 +797,8 @@ void PianoDp::connectStream()
     }
   }
   if (!fTicket.current()) return;
-  if (reason == Result::resources || (reason == Result::busy && resourceConflict)) {
-    // A pipe may still be retiring after unplug. Count failed passes across
-    // all modes and keep the budget across retraining on the same ticket.
-    if (fResourceFailures < kResourceRetries) {
-      ++fResourceFailures;
-      fNextConnect = nowMs() + kConnectRetryMs;
-    } else if (fResourceFailures == kResourceRetries) {
-      ++fResourceFailures;
-      note("DP stream refused: %s (resource retry budget exhausted after %u retries)",
-           scanoutResultName(Result::resources), kResourceRetries);
-    }
-  } else if (reason == Result::busy) {
-    // The provider can still be running boot diagnostics or waiting for panel wake.
+  if (reason == Result::busy) {
+    // The DPU still builds its translation at boot, or the last head's clocks have not come down.
     fNextConnect = nowMs() + kConnectRetryMs;
   } else {
     note("DP stream refused: %s (%u mode(s) admitted, %u connect attempt(s))", scanoutResultName(reason), unsigned(fModes.count),
@@ -843,23 +813,22 @@ pianodpd::Result PianoDp::connectMode(const pianodpu::dp::Connection &connection
   fSelected = {};
   for (size_t i = 0; i < fModes.count; ++i)
     if (connection.mode == fModes.modes[i]) { fSelected = fPlans[i]; break; }
-  if (!fSelected.fullHz && !timingRefusal(connection)) return Result::mode;
+  if (!fSelected) return Result::mode;
   const Source source{
     this,
     [](void *p, uint64_t gen) { return static_cast<PianoDp *>(p)->fSession.current(gen); },
-    [](void *p, uint32_t hz, const DpMsaTu &msa) {
+    [](void *p) {
       auto *dp = static_cast<PianoDp *>(p);
-      return dp->fTicket.current() && dpBoard().startStream(dp->fLink, hz, msa, dp->fSelected);
+      return dp->fTicket.current() && dpBoard().startStream(dp->fSelected);
     },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->sendVideo(); },
     [](void *p) { return static_cast<PianoDp *>(p)->fAux->quiesceVideo(); },
     [](void *) { return dpBoard().stopStream(); },
   };
   fSession.begin(fTicket);
-  if (fSelected.fullHz)
-    note("D5 obs route %u gen %llu requested sync 1 misc 21 pixel0 %u full %u Hz M/N %u/%u TU %x/%08x/%08x",
-         fTicket.generation, (unsigned long long)fSession.generation(), fSelected.fullHz / 2, fSelected.fullHz,
-         fSelected.mn.m, fSelected.mn.n, fSelected.tu.tu, fSelected.tu.validBoundary, fSelected.tu.validBoundary2);
+  note("D5 obs route %u gen %llu requested sync 1 misc 21 pixel %u kHz M/N %u/%u TU %x/%08x/%08x",
+       fTicket.generation, (unsigned long long)fSession.generation(), connection.mode.pixelHz / 1000,
+       fSelected.mn.m, fSelected.mn.n, fSelected.tu.tu, fSelected.tu.validBoundary, fSelected.tu.validBoundary2);
   request = {.action = pianodpd::Action::connect, .generation = fSession.generation()};
   const IOReturn status = scanout(request, &connection, &source);
   const Result result = status == kIOReturnBusy ? Result::busy :
@@ -877,13 +846,12 @@ void PianoDp::streamConnected(const pianodpu::dp::Connection &connection)
 {
   const auto &timing = connection.mode;
   fCurrentTimingId = connection.timingId;
-  fStreamOnline = true;
+  fStreamOnline = fAnnounced = true;
   fLastFrameMs = nowMs();
   fFrameReportDue = fLastFrameMs + 1000;
   fFrame = 0;
   setProperty("piano-dp-stream-generation", fSession.generation(), 64);
-  note("D%u: generation %llu, INTF_0 latched %ux%u at %u kHz", fStream == pianodpd::Stream::pattern ? 4 : 5,
-       fSession.generation(), timing.horizontal.active, timing.vertical.active, timing.pixelHz / 1000);
+  note("D5: generation %llu, INTF_0 started %ux%u at %u kHz", fSession.generation(), timing.horizontal.active, timing.vertical.active, timing.pixelHz / 1000);
   // Lane 2 observation, once per stream generation: the source configuration written, the send-video state, the staged
   // INTF_0 words and the frame counter at enable. Read only; a failed read is logged and does not change the outcome.
   fAux->setSessionGeneration(fSession.generation());
@@ -951,14 +919,15 @@ IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
     return status == kIOReturnSuccess && !query.head.generation ? kIOReturnOffline : status;
   }
 
-  // Keep the trained link and its ticket. The DPU retires DMA and idles the
-  // source before releasing the old slots. Normal connect then latches the
-  // new INTF, P0 timing and matching slots behind a new stream generation.
+  // Keep the trained link and its ticket. The source idles, the DPU stops and
+  // the pixel clock goes; the connect then starts the new timing on black
+  // behind a new stream generation.
   if (!drainStream(true)) return fStreamOnline ? kIOReturnBusy : kIOReturnIOError;
   if (!fTicket.current()) return kIOReturnOffline;
   Request attempt;
   const Result result = connectMode({fSink, target->timing, fLink, target->id, fHeadModes}, attempt);
   if (result == Result::ok) {
+    fChosenTimingId = target->id;
     selection.head = attempt.head;
     return kIOReturnSuccess;
   }
@@ -972,7 +941,7 @@ IOReturn PianoDp::switchStreamMode(pianodpd::Request &selection)
       fNextConnect = nowMs() + kConnectRetryMs;
     }
   }
-  return result == Result::busy || result == Result::resources ? kIOReturnBusy : kIOReturnAborted;
+  return result == Result::busy ? kIOReturnBusy : kIOReturnAborted;
 }
 
 bool PianoDp::drainStream(bool switchingMode)
@@ -997,7 +966,7 @@ bool PianoDp::drainStream(bool switchingMode)
   fObservePending = false;
   fObserveGeneration = 0;
   fSession.revoke();
-  if (!switchingMode && !fSound.drain(fSoundLink, 500)) return false;
+  if (!switchingMode && !fSound.drain(fSoundLink, 500, sinkHere())) return false;
   if (!request.generation) return true;
   if (!switchingMode) status = scanout(request);
   if (status != kIOReturnSuccess || request.result != Result::ok) return false;
@@ -1008,6 +977,28 @@ bool PianoDp::drainStream(bool switchingMode)
   fSound.retire();
   fSession.drained();
   return true;
+}
+
+// Whether the port still has the sink of the route that ran, as its owner knows it: the system's sleep does not change that.
+bool PianoDp::sinkHere()
+{
+  return samePlug(fSeenPort, fRoutePort);
+}
+
+// The display stays announced while its link may come back: it sleeps, the system does, or the link trains again. A port that lost
+// the sink, or a link that did not come up, takes it away. The caller holds the stream lock.
+void PianoDp::withdrawDisplay()
+{
+  using namespace pianodpd;
+  if (!fAnnounced || fStreamOnline || !fSeenPort.awake) return;
+  // The route comes and goes in the port's passes: one that is due, or follows a pass cut short, still has its say.
+  const bool passOwed = fLinkOver || fRestoreDue || piano_port_stale() || policyKey(liveLevel()) != fAppliedKey;
+  if (sinkHere() && (!displayOn() || fNextConnect || fRouteRetryDue || passOwed)) return;
+  Request request{.action = pianodpd::Action::withdraw};
+  if (scanout(request) != kIOReturnSuccess || request.result != Result::ok) return;   // the stream is still going down: the next pass
+  fAnnounced = false;
+  fChosenTimingId = 0;
+  fSound.gone();
 }
 
 // False: the link is of no use any more, and the route is to be closed.
@@ -1021,7 +1012,7 @@ bool PianoDp::serviceStream()
     Request request;
     const IOReturn status = scanout(request);
     if (status == kIOReturnBusy) return true;
-    if (status == kIOReturnSuccess && request.head.generation == fSession.generation()) {
+    if (status == kIOReturnSuccess && request.head.generation == fSession.generation() && !request.head.dark) {
       const uint64_t frameSampleMs = nowMs();
       if (request.head.frame != fFrame) {
         fFrame = request.head.frame;
@@ -1094,7 +1085,9 @@ void PianoDp::trainLink(const PortEvent &e, DpAuxEngine &aux, const DpTrainingTi
     if (fStream != pianodpd::Stream::off && fModes.count && fAppliedLevel >= 3) {
       fTicket = ticket.route();
       fLink = result.training.link;
-      fSink = displaySink(result.edid);
+      const auto sink = displaySink(result.edid);
+      if (sink != fSink) fChosenTimingId = 0;
+      fSink = sink;
       fSoundUsable = dpSoundUsable(result.edidRaw, 1u + result.edid.extensionCount);
       fConnectTries = 0;
       connectStream();
@@ -1127,10 +1120,13 @@ void PianoDp::passRoute(DpAuxEngine &aux)
   DpTrainingTicket ticket;
   IOSimpleLockLock(fLock);
   const bool have = fConnector.take(event, ticket);
-  const bool awake = fPort.awake;
+  const PianoPortDisplay port = fPort;
   IOSimpleLockUnlock(fLock);
+  const bool awake = port.awake;
   if (!have) return;
   fRoute = activeDpRoute(event) != 0;
+  fSeenPort = port;
+  if (fRoute && !sinkHere()) __atomic_store_n(&fDisplayOn, true, __ATOMIC_RELEASE);   // a new plug
   if (ticket.generation != fRouteGeneration) {
     fRouteGeneration = ticket.generation;
     fRouteRetries = kRouteRetries;
@@ -1174,6 +1170,7 @@ void PianoDp::passRoute(DpAuxEngine &aux)
       }
     }
   }
+  if (fRoute) fRoutePort = port;
   if (fStreamLock) IOLockUnlock(fStreamLock);
 }
 
@@ -1259,6 +1256,10 @@ unsigned PianoDp::liveLevel()
     fLevelWhy = policy.expired ? "dead-man timer" : "machdep.piano_usbc.dp=0";
     return 0;
   }
+  if (!displayOn()) {
+    fLevelWhy = "the display sleeps";
+    return 0;
+  }
   return unsigned(level);
 }
 
@@ -1310,7 +1311,7 @@ void PianoDp::run()
   uint64_t statusDue = nowMs() + 180000;
   for (;;) {
     IOSimpleLockLock(fLock);
-    const bool pass = fPassWanted, awake = fPort.awake;
+    const bool pass = fPassWanted, awake = fPort.awake, onAtStart = displayOn();
     const uint32_t dropped = fDropped;
     IOSimpleLockUnlock(fLock);
     // Read inside a pass of an awake system: the clocks cannot go away under it.
@@ -1355,6 +1356,7 @@ void PianoDp::run()
     reportPlan(aux, fAppliedLevel);
     if (fStreamLock) IOLockLock(fStreamLock);
     if (fStreamLock && !aux.restorePending() && !fLinkOver && !serviceStream()) fLinkOver = true;
+    if (fStreamLock) withdrawDisplay();
     const bool streamPolling = fStreamOnline;
     const uint64_t nextConnect = fNextConnect;
     if (fStreamLock) IOLockUnlock(fStreamLock);
@@ -1397,7 +1399,7 @@ void PianoDp::run()
       assert_wait((event_t)this, THREAD_UNINT);
     }
     IOSimpleLockLock(fLock);
-    const bool pending = fCount != 0 || fPassWanted;
+    const bool pending = fCount != 0 || fPassWanted || displayOn() != onAtStart;
     IOSimpleLockUnlock(fLock);
     if (pending) clear_wait(current_thread(), THREAD_AWAKENED);
     else thread_block(THREAD_CONTINUE_NULL);

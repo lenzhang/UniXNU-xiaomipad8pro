@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
+// Adapted portions (what a display is offered: yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+// drivers/soc/dp/DpExternalModes.h)
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Copyright (c) 2026, Leo Zhang. All rights reserved.
+// The timings a display is offered with. No allocation or I/O.
 #pragma once
-#include "DpFake.h"
 #include "DpLinkTrain.h"
-#include "../include/PianoDpTiming.h"
+#include "../include/PianoDpuOutput.h"
 
 namespace pianodp {
 
@@ -22,15 +25,12 @@ struct DpExternalModes {
   constexpr uint32_t timingId(size_t index) const { return index < count ? timingIds[index] : 0; }
 };
 
-constexpr uint32_t kDpExternalMaxPixelKhz = 594000;  // CTA UHD at 60 Hz
-// Nominal 30/60 Hz standard timings: 29.97/59.94 (NTSC 1000/1001) and EDID clock rounding (e.g. 60.0002 Hz) fit within
-// +-0.5 Hz; anything further outside is refused.
-constexpr uint32_t kDpRefreshToleranceMilliHz = 500;
+constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.c DP_MAX_PIXEL_CLK_KHZ, one pixel a clock
 
 // The exact filter that refused a parsed EDID timing in buildDpExternalModes (None: admitted).
 enum class DpModeRefusal : uint8_t {
-  None, Format, InvalidLink, LinkRateCap, ModeCount, Tile, NotRgb, Raster, PixelKhzCap, StreamFits,
-  RefreshLow, RefreshHigh, Duplicate, TableFull, NoTrainedLink,
+  None, Format, InvalidLink, LinkRateCap, ModeCount, Tile, NotRgb, PixelKhzCap, StreamFits,
+  Refresh, Mixers, Duplicate, TableFull, NoTrainedLink,
 };
 
 struct DpModeVerdict {
@@ -50,11 +50,10 @@ constexpr const char *dpModeRefusalName(DpModeRefusal refusal, DpStreamRefusal s
     case DpModeRefusal::ModeCount: return "edid.modeCount > kMaxModes";
     case DpModeRefusal::Tile: return "edid.tile.multiTile()";
     case DpModeRefusal::NotRgb: return "!mode.rgb";
-    case DpModeRefusal::Raster: return "!validFakeRaster(hActive, vActive)";
-    case DpModeRefusal::PixelKhzCap: return "pixelKhz > kDpExternalMaxPixelKhz";
+    case DpModeRefusal::PixelKhzCap: return "pixelKhz > kDpMaxPixelKhz";
     case DpModeRefusal::StreamFits: return dpStreamRefusalName(stream);
-    case DpModeRefusal::RefreshLow: return "pixelHz < framePixels*30 (refresh < 30 Hz)";
-    case DpModeRefusal::RefreshHigh: return "pixelHz > framePixels*60 (refresh > 60 Hz)";
+    case DpModeRefusal::Refresh: return "refresh not representable in 16.16";
+    case DpModeRefusal::Mixers: return "more than two mixers carry";
     case DpModeRefusal::Duplicate: return "duplicate of an earlier admitted timing";
     case DpModeRefusal::TableFull: return "mode table full (kMaxModes = 16), not evaluated";
     case DpModeRefusal::NoTrainedLink: return "no trained link";
@@ -174,37 +173,27 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     const DpTiming &t = mode.timing;
     DpModeVerdict v;
     v.evaluated = true;
-    DpMsaTu stream;
+    const DpStreamRefusal r = dpStreamFitsRefusal(t, link);
     if (!mode.rgb) v.refusal = DpModeRefusal::NotRgb;
-    else if (!validFakeRaster(t.hActive, t.vActive)) v.refusal = DpModeRefusal::Raster;
-    else if (t.pixelKhz > kDpExternalMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
+    else if (r != DpStreamRefusal::None) {
+      v.refusal = DpModeRefusal::StreamFits;
+      v.stream = r;
+    } else if (t.pixelKhz > kDpMaxPixelKhz) v.refusal = DpModeRefusal::PixelKhzCap;
     else {
-      const DpStreamRefusal r = dpStreamFitsRefusal(t, link);
-      if (r != DpStreamRefusal::None) {
-        v.refusal = DpModeRefusal::StreamFits;
-        v.stream = r;
-      } else if (!computeDpMsaTu(t, link, stream)) {
-        v.refusal = DpModeRefusal::StreamFits;
-        v.stream = DpStreamRefusal::InvalidTiming;
-      }
-    }
-    if (v.refusal == DpModeRefusal::None) {
-      const uint32_t pixelHz = t.pixelKhz * 1000;
-      const uint32_t framePixels = uint32_t(stream.hTotal) * stream.vTotal;
-      if (pixelHz < uint64_t(framePixels) * kFakeMinRefreshHz) v.refusal = DpModeRefusal::RefreshLow;
-      else if (pixelHz > uint64_t(framePixels) * kFakeMaxRefreshHz) v.refusal = DpModeRefusal::RefreshHigh;
-      else {
-        const uint32_t refresh = uint32_t(((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels);
-        v.timing = {
-          {stream.hTotal, t.hActive, t.hSyncWidth, uint16_t(stream.hStart - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
-          {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-          pixelHz, refresh,
-        };
-        size_t index = 0;
-        while (index < table.count && table.modes[index] != v.timing) ++index;
-        if (index != table.count) v.refusal = DpModeRefusal::Duplicate;
-        else v.admitted = true;
-      }
+      const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
+      const uint32_t pixelHz = t.pixelKhz * 1000, framePixels = uint32_t(hTotal) * vTotal;
+      const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
+      v.timing = {
+        {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
+        {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
+        pixelHz, uint32_t(refresh),
+      };
+      size_t index = 0;
+      while (index < table.count && table.modes[index] != v.timing) ++index;
+      if (refresh > UINT32_MAX) v.refusal = DpModeRefusal::Refresh;
+      else if (!pianodpu::external::mixers(pianodpu::external::timing(v.timing))) v.refusal = DpModeRefusal::Mixers;
+      else if (index != table.count) v.refusal = DpModeRefusal::Duplicate;
+      else v.admitted = true;
     }
     if (verdict && i < EdidInfo::kMaxModes) verdict[i] = v;
     if (!v.admitted) continue;
