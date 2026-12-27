@@ -18,8 +18,7 @@ def section(text, start, end):
 with tempfile.TemporaryDirectory(dir=here) as tmp:
     p = Path(tmp)
     (p / 'binding.inc').write_text(
-        section(commands, 'struct Direct4Bindings {', 'struct Direct4Sample') +
-        section(commands, 'struct Direct4Bound {', '// Order between') +
+        section(commands, 'struct Direct4Binding {', 'struct Direct4Sample') +
         section(commands, '@interface NAMDirect4ArgumentTable', 'namespace {'))
     (p / 'stage.inc').write_text(section(commands, '- (void)setArgumentTable:(id<MTL4ArgumentTable>)table atStages:',
                                        '- (void)setRenderPipelineState:'))

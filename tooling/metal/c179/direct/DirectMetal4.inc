@@ -14,8 +14,9 @@
 //  - An error in a recording, or in how a commit puts recordings together, fails that commit: nothing of
 //    it runs, its feedback carries the error in its turn, and the next commit is not affected: what the queue
 //    was told to wait for before the failed one holds for the next.
-//  - An argument table is read at the draw or dispatch, as Metal 4 has it: addresses and resource IDs are
-//    looked up among the living objects there (DirectObjectAddresses, DirectObjectIDs in DirectMetal.inc).
+//  - An argument table is read at the draw or dispatch, as Metal 4 has it: the addresses and resource IDs that
+//    are not what the encoder has bound already are looked up among the living objects there
+//    (DirectObjectAddresses, DirectObjectIDs in DirectMetal.inc) and recorded as the Metal 3 bindings they are.
 //    What names no living object binds nothing and is counted.
 //  - Metal 4 tracks no hazards between commands. Direct's command buffer does, for every access it sees,
 //    and members of the residency sets count as accessed; a queue barrier states the rest.
@@ -42,17 +43,14 @@ struct Direct4Call : Direct4Op {
     }}, fn(std::move(call)) {}
 };
 
-// What an argument table named at one draw or dispatch, looked up and held.
-struct Direct4Bindings {
-    struct Buffer {
-        NAMDirectBuffer* buffer;
-        NSUInteger offset, stride;
-    };
-    uint32_t buffers = 0, textures = 0, samplers = 0;
-    Buffer* buffer = nullptr;
-    NAMDirectTexture* __strong* texture = nullptr;
-    NAMDirectSampler* __strong* sampler = nullptr;
-    NAMDirectTable* __strong* table = nullptr;   // the function table whose storage `buffer` is
+// One slot of an argument table that a draw or dispatch found changed: what it names now, looked up and held.
+struct Direct4Binding {
+    enum class Kind : uint8_t { buffer, texture, sampler };
+    Kind kind;
+    uint8_t index;
+    id object = nil;   // nil: nothing
+    NSUInteger offset = 0, stride = MTLAttributeStrideStatic;
+    NAMDirectTable* table = nil;   // the function table whose storage `object` is
 };
 
 struct Direct4Sample {
@@ -127,12 +125,13 @@ static id direct4Refuse(NSError** error, NSString* reason, NSString* domain)
 
 @interface NAMDirect4ArgumentTable : NAMDirectObject <MTL4ArgumentTable> {
 @public
-    struct Address {
-        uint64_t value;
-        NSUInteger stride;
-        bool resource;   // a resource ID, not an address
+    struct Direct4Address {
+        uint64_t value = 0;
+        NSUInteger stride = MTLAttributeStrideStatic;
+        bool resource = false;   // a resource ID, not an address
+        bool operator==(const Direct4Address&) const = default;
     };
-    std::vector<Address> _buffers;
+    std::vector<Direct4Address> _buffers;
     std::vector<uint64_t> _textures, _samplers;
     uint64_t _version;   // of its contents, unlike any other table's
 }
@@ -153,7 +152,7 @@ static uint64_t direct4NextVersion()
     if ((self = [super init])) {
         self.device = device;
         self.label = descriptor.label;
-        _buffers.resize(descriptor.maxBufferBindCount, {0, MTLAttributeStrideStatic, false});
+        _buffers.resize(descriptor.maxBufferBindCount);
         _textures.resize(descriptor.maxTextureBindCount);
         _samplers.resize(descriptor.maxSamplerStateBindCount);
         _strides = descriptor.supportAttributeStrides;
@@ -171,7 +170,7 @@ static uint64_t direct4NextVersion()
     if (std::exchange(slots[index], value) != value)
         _version = direct4NextVersion();
 }
-- (void)setBuffer:(Address)value index:(NSUInteger)index __attribute__((objc_direct))
+- (void)setBuffer:(Direct4Address)value index:(NSUInteger)index __attribute__((objc_direct))
 {
     if (index >= _buffers.size()) {
         piano::direct::record_failure(piano::direct::FailureReason::dispatch_buffer_unbindable,
@@ -179,7 +178,7 @@ static uint64_t direct4NextVersion()
         return;
     }
     auto& slot = _buffers[index];
-    if (slot.value == value.value && slot.stride == value.stride && slot.resource == value.resource)
+    if (slot == value)
         return;
     slot = value;
     _version = direct4NextVersion();
@@ -229,52 +228,68 @@ static NAMDirectBuffer* direct4Buffer(uint64_t address, NSUInteger& offset)
     return buffer;
 }
 
-static const Direct4Bindings* direct4Resolve(Direct4Recording& recording, NAMDirect4ArgumentTable* table)
-{
-    using piano::direct::FailureReason;
-    auto& arena = recording.arena;
-    auto* result = arena.make<Direct4Bindings>();
-    if (!table)
-        return result;
-    result->buffers = uint32_t(table->_buffers.size());
-    result->textures = uint32_t(table->_textures.size());
-    result->samplers = uint32_t(table->_samplers.size());
-    result->buffer = arena.make_array<Direct4Bindings::Buffer>(result->buffers);
-    result->texture = arena.make_array<NAMDirectTexture* __strong>(result->textures);
-    result->sampler = arena.make_array<NAMDirectSampler* __strong>(result->samplers);
-    for (size_t i = 0; i < result->buffers; ++i) {
-        const auto& slot = table->_buffers[i];
-        auto& bound = result->buffer[i];
-        bound = {nil, 0, slot.stride};
-        if (!slot.value)
-            continue;
-        if (!slot.resource) {
-            bound.buffer = direct4Buffer(slot.value, bound.offset);
-        } else if (id object = directObjectIDs().find(slot.value); [object isKindOfClass:NAMDirectTable.class]) {
-            if (!result->table)
-                result->table = arena.make_array<NAMDirectTable* __strong>(result->buffers);
-            result->table[i] = object;
-            bound.buffer = (NAMDirectBuffer*)result->table[i].storage;
+// What one stage of an encoder has bound, in the names of the table. What the recording has bound it holds, so a
+// name stays its object's; a name without an object is not bound and is looked up again at the next change.
+struct Direct4Stage {
+    std::array<Direct4Address, native::buffer_slots> buffers{};
+    std::array<uint64_t, native::texture_slots> textures{};
+    std::array<uint64_t, native::sampler_slots> samplers{};
+    uint64_t version = 0;   // of the table it was read from; 0: no table
+
+    // Gives `bind` each slot of `table` that is not bound yet.
+    template <class Fn>
+    void change(NAMDirect4ArgumentTable* table, Fn&& bind)
+    {
+        using piano::direct::FailureReason;
+        using Kind = Direct4Binding::Kind;
+        const uint64_t next = table ? table->_version : 0;
+        if (std::exchange(version, next) == next)
+            return;
+        for (size_t i = 0; i < buffers.size(); ++i) {
+            auto wanted = table && i < table->_buffers.size() ? table->_buffers[i] : Direct4Address{};
+            if (!wanted.value)
+                wanted = {};
+            if (wanted == buffers[i])
+                continue;
+            Direct4Binding binding{.kind = Kind::buffer, .index = uint8_t(i), .stride = wanted.stride};
+            if (wanted.resource) {
+                if (id object = directObjectIDs().find(wanted.value); [object isKindOfClass:NAMDirectTable.class]) {
+                    binding.table = object;
+                    binding.object = binding.table.storage;
+                }
+            } else {
+                binding.object = direct4Buffer(wanted.value, binding.offset);
+            }
+            if (wanted.value && !binding.object) {
+                direct4Unbound(FailureReason::dispatch_buffer_unbindable, wanted.resource ? "resource" : "address", i, wanted.value);
+                wanted = {};
+                binding.stride = MTLAttributeStrideStatic;
+            }
+            if (std::exchange(buffers[i], wanted) != wanted)
+                bind(std::move(binding));
         }
-        if (!bound.buffer)
-            direct4Unbound(FailureReason::dispatch_buffer_unbindable, slot.resource ? "resource" : "address", i, slot.value);
+        const auto named = [&](auto& bound, const std::vector<uint64_t>* slots, Kind kind, Class type, FailureReason reason, const char* name) {
+            for (size_t i = 0; i < bound.size(); ++i) {
+                uint64_t wanted = slots && i < slots->size() ? (*slots)[i] : 0;
+                if (wanted == bound[i])
+                    continue;
+                Direct4Binding binding{.kind = kind, .index = uint8_t(i)};
+                if (id object = wanted ? directObjectIDs().find(wanted) : nil; [object isKindOfClass:type]) {
+                    binding.object = object;
+                } else if (wanted) {
+                    direct4Unbound(reason, name, i, wanted);
+                    wanted = 0;
+                }
+                if (std::exchange(bound[i], wanted) != wanted)
+                    bind(std::move(binding));
+            }
+        };
+        named(textures, table ? &table->_textures : nullptr, Kind::texture, NAMDirectTexture.class,
+              FailureReason::dispatch_texture_unbindable, "texture");
+        named(samplers, table ? &table->_samplers : nullptr, Kind::sampler, NAMDirectSampler.class,
+              FailureReason::dispatch_sampler_unbindable, "sampler");
     }
-    for (size_t i = 0; i < result->textures; ++i)
-        if (const uint64_t id = table->_textures[i]) {
-            if (auto object = directObjectIDs().find(id); [object isKindOfClass:NAMDirectTexture.class])
-                result->texture[i] = (NAMDirectTexture*)object;
-            else
-                direct4Unbound(FailureReason::dispatch_texture_unbindable, "texture", i, id);
-        }
-    for (size_t i = 0; i < result->samplers; ++i)
-        if (const uint64_t id = table->_samplers[i]) {
-            if (auto object = directObjectIDs().find(id); [object isKindOfClass:NAMDirectSampler.class])
-                result->sampler[i] = (NAMDirectSampler*)object;
-            else
-                direct4Unbound(FailureReason::dispatch_sampler_unbindable, "sampler", i, id);
-        }
-    return result;
-}
+};
 
 #pragma mark - Replay
 
@@ -284,36 +299,33 @@ struct Direct4Member {
     bool heap;
 };
 
-// What one Metal 3 encoder has bound for one stage. The recording and the command buffer hold the objects.
+// What the encoder being replayed has bound for one stage: the bindings as they are in the recording.
 struct Direct4Bound {
-    struct Buffer {
-        const void* buffer = nullptr;
-        NSUInteger offset = 0, stride = MTLAttributeStrideStatic;
-        bool operator==(const Buffer&) const = default;
-    };
-    std::array<Buffer, native::buffer_slots> buffers{};
-    std::array<const void*, native::texture_slots> textures{};
-    std::array<const void*, native::sampler_slots> samplers{};
+    std::array<const Direct4Binding*, native::buffer_slots> buffers{};
+    std::array<const Direct4Binding*, native::texture_slots> textures{};
+    std::array<const Direct4Binding*, native::sampler_slots> samplers{};
 
-    template <class SetBuffer, class SetTexture, class SetSampler>
-    void bind(const Direct4Bindings& next, SetBuffer&& setBuffer, SetTexture&& setTexture, SetSampler&& setSampler)
+    void keep(const Direct4Binding& binding)
     {
-        for (size_t i = 0; i < buffers.size(); ++i) {
-            const auto wanted = i < next.buffers && next.buffer[i].buffer
-                ? Buffer{(__bridge const void*)next.buffer[i].buffer, next.buffer[i].offset, next.buffer[i].stride} : Buffer{};
-            if (std::exchange(buffers[i], wanted) != wanted)
-                setBuffer(i, wanted.buffer ? next.buffer[i].buffer : nil, wanted.offset, wanted.stride);
+        const auto* bound = binding.object ? &binding : nullptr;
+        switch (binding.kind) {
+        case Direct4Binding::Kind::buffer: buffers[binding.index] = bound; break;
+        case Direct4Binding::Kind::texture: textures[binding.index] = bound; break;
+        case Direct4Binding::Kind::sampler: samplers[binding.index] = bound; break;
         }
-        for (size_t i = 0; i < textures.size(); ++i) {
-            __unsafe_unretained NAMDirectTexture* wanted = i < next.textures ? next.texture[i] : nil;
-            if (std::exchange(textures[i], (__bridge const void*)wanted) != (__bridge const void*)wanted)
-                setTexture(i, wanted);
-        }
-        for (size_t i = 0; i < samplers.size(); ++i) {
-            __unsafe_unretained NAMDirectSampler* wanted = i < next.samplers ? next.sampler[i] : nil;
-            if (std::exchange(samplers[i], (__bridge const void*)wanted) != (__bridge const void*)wanted)
-                setSampler(i, wanted);
-        }
+    }
+    template <class Fn>
+    void each(Fn&& fn) const
+    {
+        for (const auto* binding : buffers)
+            if (binding)
+                fn(*binding);
+        for (const auto* binding : textures)
+            if (binding)
+                fn(*binding);
+        for (const auto* binding : samplers)
+            if (binding)
+                fn(*binding);
     }
 };
 
@@ -342,7 +354,6 @@ struct Direct4Replay {
     id<MTLComputePipelineState> kernel = nil;
     std::array<NSUInteger, native::buffer_slots> threadgroup{};
     MTLSize imageblock{};
-    const Direct4Bindings* bindings = nullptr;
     std::array<Direct4Bound, 2> bound{};
 
     MTLRenderPassDescriptor* pass = nil;   // of the open render pass's first part
@@ -426,7 +437,6 @@ struct Direct4Replay {
             else
                 [compute useResource:member.object usage:member.usage];
         }
-        bound[0] = {};
         if (kernel)
             [compute setComputePipelineState:kernel];
         for (size_t i = 0; i < threadgroup.size(); ++i)
@@ -434,8 +444,7 @@ struct Direct4Replay {
                 [compute setThreadgroupMemoryLength:threadgroup[i] atIndex:i];
         if (imageblock.width)
             [compute setImageblockWidth:imageblock.width height:imageblock.height];
-        if (bindings)
-            bindKernel(*bindings);
+        bound[0].each([&](const Direct4Binding& binding) { bindKernel(binding); });
         return compute;
     }
     NAMDirectBlitEncoder* copies()
@@ -448,20 +457,18 @@ struct Direct4Replay {
             open(blit);
         return blit;
     }
-    void bindKernel(const Direct4Bindings& next)
+    void bindKernel(const Direct4Binding& binding)
     {
-        bindings = &next;
-        if (!compute)
-            return;
         __unsafe_unretained NAMDirectComputeEncoder* encoder = compute;
-        bound[0].bind(next,
-            [&](size_t i, NAMDirectBuffer* buffer, NSUInteger offset, NSUInteger) {
-                // A shared table can specify a vertex fetch stride. Kernel arguments
-                // use the address alone. bindStage still passes the stride to vertex.
-                [encoder setBuffer:buffer offset:offset atIndex:i];
-            },
-            [&](size_t i, NAMDirectTexture* texture) { [encoder setTexture:texture atIndex:i]; },
-            [&](size_t i, NAMDirectSampler* sampler) { [encoder setSamplerState:sampler atIndex:i]; });
+        switch (binding.kind) {
+        case Direct4Binding::Kind::buffer:
+            // A shared table can specify a vertex fetch stride. Kernel arguments
+            // use the address alone. bindStage still passes the stride to vertex.
+            [encoder setBuffer:binding.object offset:binding.offset atIndex:binding.index];
+            break;
+        case Direct4Binding::Kind::texture: [encoder setTexture:binding.object atIndex:binding.index]; break;
+        case Direct4Binding::Kind::sampler: [encoder setSamplerState:binding.object atIndex:binding.index]; break;
+        }
     }
     void encoderBarrier()
     {
@@ -491,7 +498,7 @@ struct Direct4Replay {
         kernel = nil;
         threadgroup = {};
         imageblock = {};
-        bindings = nullptr;
+        bound[0] = {};
         for (Direct4Op* op = part->first; op; op = op->next)
             op->run(op, *this);
         if (!compute && !blit && (!part->updates.empty() || !waited && !part->waits.empty()))
@@ -598,26 +605,29 @@ struct Direct4Replay {
         [render setStencilReferenceValue:0];
         [render setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
         [render setVertexAmplificationCount:1 viewMappings:nil];
-        static const Direct4Bindings nothing;
-        bindStage(0, nothing);
-        bindStage(1, nothing);
+        for (unsigned stage = 0; stage < 2; ++stage)
+            std::exchange(bound[stage], {}).each([&](const Direct4Binding& binding) {
+                bindStage(stage, {.kind = binding.kind, .index = binding.index});
+            });
     }
-    void bindStage(unsigned stage, const Direct4Bindings& next)
+    void bindStage(unsigned stage, const Direct4Binding& binding)
     {
         __unsafe_unretained NAMDirectRenderEncoder* encoder = render;
-        bound[stage].bind(next,
-            [&](size_t i, NAMDirectBuffer* buffer, NSUInteger offset, NSUInteger stride) {
-                if (stage)
-                    [encoder setFragmentBuffer:buffer offset:offset atIndex:i];
-                else
-                    [encoder setVertexBuffer:buffer offset:offset attributeStride:stride atIndex:i];
-            },
-            [&](size_t i, NAMDirectTexture* texture) {
-                stage ? [encoder setFragmentTexture:texture atIndex:i] : [encoder setVertexTexture:texture atIndex:i];
-            },
-            [&](size_t i, NAMDirectSampler* sampler) {
-                stage ? [encoder setFragmentSamplerState:sampler atIndex:i] : [encoder setVertexSamplerState:sampler atIndex:i];
-            });
+        const NSUInteger i = binding.index;
+        switch (binding.kind) {
+        case Direct4Binding::Kind::buffer:
+            if (stage)
+                [encoder setFragmentBuffer:binding.object offset:binding.offset atIndex:i];
+            else
+                [encoder setVertexBuffer:binding.object offset:binding.offset attributeStride:binding.stride atIndex:i];
+            break;
+        case Direct4Binding::Kind::texture:
+            stage ? [encoder setFragmentTexture:binding.object atIndex:i] : [encoder setVertexTexture:binding.object atIndex:i];
+            break;
+        case Direct4Binding::Kind::sampler:
+            stage ? [encoder setFragmentSamplerState:binding.object atIndex:i] : [encoder setVertexSamplerState:binding.object atIndex:i];
+            break;
+        }
     }
     void setPipeline(id<MTLRenderPipelineState> pipeline)
     {
@@ -879,8 +889,8 @@ struct Direct4Replay {
 
 @interface NAMDirect4ComputeEncoder : NAMDirect4Encoder <MTL4ComputeCommandEncoder> {
     NAMDirect4ArgumentTable* _table;
-    uint64_t _version;
-    bool _bound, _hasPipeline;
+    Direct4Stage _bound;
+    bool _hasPipeline;
     MTLStages _stages;
 }
 @end
@@ -943,12 +953,13 @@ struct Direct4Replay {
 - (void)bindTable __attribute__((objc_direct))
 {
     _stages |= MTLStageDispatch;
-    const uint64_t version = _table ? _table->_version : 0;
-    if (_bound && _version == version)
-        return;
-    _bound = true;
-    _version = version;
-    direct4Record(*_recording, *_part, [next = direct4Resolve(*_recording, _table)](Direct4Replay& r) { r.bindKernel(*next); });
+    _bound.change(_table, [&](Direct4Binding binding) {
+        direct4Record(*_recording, *_part, [binding = std::move(binding)](Direct4Replay& r) {
+            r.bound[0].keep(binding);
+            if (r.compute)
+                r.bindKernel(binding);
+        });
+    });
 }
 - (void)dispatchThreads:(MTLSize)size threadsPerThreadgroup:(MTLSize)local
 {
@@ -1095,8 +1106,7 @@ struct Direct4Replay {
 
 @interface NAMDirect4RenderEncoder : NAMDirect4Encoder <MTL4RenderCommandEncoder> {
     std::array<NAMDirect4ArgumentTable*, 2> _tables;
-    std::array<uint64_t, 2> _versions;
-    std::array<bool, 2> _bound;
+    std::array<Direct4Stage, 2> _bound;
     bool _hasPipeline;
 }
 @end
@@ -1202,16 +1212,13 @@ struct Direct4Replay {
 }
 - (void)bindTables __attribute__((objc_direct))
 {
-    for (unsigned stage = 0; stage < 2; ++stage) {
-        const uint64_t version = _tables[stage] ? _tables[stage]->_version : 0;
-        if (_bound[stage] && _versions[stage] == version)
-            continue;
-        _bound[stage] = true;
-        _versions[stage] = version;
-        direct4Record(*_recording, *_part, [stage, next = direct4Resolve(*_recording, _tables[stage])](Direct4Replay& r) {
-            r.bindStage(stage, *next);
+    for (unsigned stage = 0; stage < 2; ++stage)
+        _bound[stage].change(_tables[stage], [&](Direct4Binding binding) {
+            direct4Record(*_recording, *_part, [stage, binding = std::move(binding)](Direct4Replay& r) {
+                r.bound[stage].keep(binding);
+                r.bindStage(stage, binding);
+            });
         });
-    }
 }
 - (void)drawPrimitives:(MTLPrimitiveType)primitive vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base

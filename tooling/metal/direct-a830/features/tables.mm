@@ -54,10 +54,6 @@ void record_failure(FailureReason, const char*) { assert(false); }
 @end
 struct Replay {
     NAMDirectComputeEncoder* compute = [NAMDirectComputeEncoder new];
-    Direct4Bound bound[1];
-    const Direct4Bindings* bindings = nullptr;
-    bool failed = false;
-    void fail(const char*) { failed = true; }
 #include "kernel.inc"
 };
 
@@ -111,15 +107,15 @@ int main()
                                                  MTLRenderStageTile | MTLRenderStageObject | MTLRenderStageMesh];
         [encoder setArgumentTable:nil atStages:MTLRenderStageFragment | MTLRenderStageTile];
         auto slot = table->_buffers[0];
-        Direct4Bindings::Buffer buffer{[NAMDirectBuffer new], NSUInteger(slot.value - 0x1000), slot.stride};
-        buffer.buffer.word = 37;
-        Direct4Bindings bindings{1, 0, 0, &buffer};
+        auto* buffer = [NAMDirectBuffer new];
+        buffer.word = 37;
         Replay replay;
-        replay.bindKernel(bindings);
+        replay.bindKernel({.kind = Direct4Binding::Kind::buffer, .index = 0, .object = buffer,
+                           .offset = NSUInteger(slot.value - 0x1000), .stride = slot.stride});
         const bool renderOK = !encoder->failed && encoder->_tables[0] == table && !encoder->_tables[1];
-        const bool computeOK = !replay.failed && replay.compute.word == 37 && table->_buffers[0].stride == 24;
+        const bool computeOK = replay.compute.word == 37 && table->_buffers[0].stride == 24;
         printf("pipeline=1 fallbacks=2 mixed-stages=%d compute=%d\n", renderOK, computeOK);
-        replay.bindKernel({});
+        replay.bindKernel({.kind = Direct4Binding::Kind::buffer, .index = 0});
         return !(renderOK && computeOK && !replay.compute.word);
     }
 }
