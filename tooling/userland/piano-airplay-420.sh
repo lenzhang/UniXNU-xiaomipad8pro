@@ -19,7 +19,7 @@ if [ "${1:-}" = --observe ]; then
   m=${2:-10}
   case $m in '' | *[!0-9]*) echo 'usage: piano-airplay-420 --observe [minutes]' >&2; exit 64 ;; esac
   for k in $keys; do
-    v=$(/usr/bin/defaults read "$D" "$k" 2> /dev/null) || v=unset
+    v=$(/usr/bin/defaults read "$D" "$k" 2> /dev/null) || v='unset'
     echo "preference $k: $v (not a negotiation result)"
   done
   /usr/sbin/sysctl -n machdep.piano_video_vt_state 2> /dev/null | /usr/bin/grep '^encoder_' || echo 'encoder inputs since boot: unknown'
