@@ -29,6 +29,12 @@ inline constexpr uint64_t directDeclaredComputeStage = uint64_t{1} << 0;
 - (NSSet*)declared;   // the same, as one object until a further declaration makes another; nil for none
 @end
 
+struct DirectSamplerTable;
+// A dispatch's own table is freed with it: the dispatches own what they share.
+struct DirectSharedArguments {
+    std::weak_ptr<native::ArgumentResources> found;
+    std::shared_ptr<const DirectSamplerTable> samplers;   // the live ones when it was made
+};
 // What the declarations of a compute encoder come to. They only grow, and each dispatch has those before it: the
 // dispatches up to the next declaration share all of this. A program can declare a thousand resources and dispatch a
 // thousand times.
@@ -37,6 +43,8 @@ inline constexpr uint64_t directDeclaredComputeStage = uint64_t{1} << 0;
     NSSet* used;                 // the declarations that the command buffer has retained, and their export
     NSArray<NSValue*>* uses;
     NSMutableArray* heaps;
+    NSSet* looked;               // the declarations that `shared` is of
+    std::array<DirectSharedArguments, 8> shared;   // by the tables a pipeline looks up (directArgumentResources)
 }
 @end
 @implementation NAMDirectDeclaredOnce
