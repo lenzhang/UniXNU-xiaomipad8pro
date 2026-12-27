@@ -477,6 +477,20 @@ inline uint64_t get64(const uint8_t *at)
   for (unsigned i = 0; i < 8; ++i) v |= uint64_t(at[i]) << (8 * i);
   return v;
 }
+// A ring's read pointer as the device last wrote it (a context's offset 28): one load, since the device writes it while this side
+// looks, and then a barrier, so that no element it points past is read before it.
+inline uint64_t load64(const uint8_t *at)
+{
+  uint64_t v = 0;
+#if defined(__aarch64__)
+  __asm__ volatile("ldr %0, [%1]" : "=r"(v) : "r"(at) : "memory");
+  __asm__ volatile("dmb oshld" ::: "memory");
+#else
+  __builtin_memcpy(&v, at, sizeof v);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+#endif
+  return v;
+}
 inline void reg64(const MhiIo &io, uint32_t low, uint64_t v)
 {
   io.write(io.ctx, low, uint32_t(v));
@@ -562,6 +576,16 @@ inline void mhiContextsProgram(MhiContexts &c, const MhiIo &io, uint32_t reglen)
   ++c.writes;
 }
 
+// Whether the device filled an event ring entry nobody has walked yet.
+inline bool mhiEventPending(const MhiContexts &c)
+{
+  using namespace mhidetail;
+  if (!c.va) return false;
+  for (unsigned r = 0; r < kMhiEventRings; ++r)
+    if (load64(mhiEventCtx(c, r) + 28) != c.acked[r]) return true;
+  return false;
+}
+
 // Gives the device back the event ring entries it filled; returns how many rings moved.
 inline unsigned mhiEventAck(MhiContexts &c, const MhiIo &io, uint32_t reglen)
 {
@@ -572,7 +596,7 @@ inline unsigned mhiEventAck(MhiContexts &c, const MhiIo &io, uint32_t reglen)
   unsigned moved = 0;
   for (unsigned r = 0; r < kMhiEventRings; ++r) {
     uint8_t *ctx = mhiEventCtx(c, r);
-    const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), read = get64(ctx + 28);
+    const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), read = load64(ctx + 28);
     if (read == c.acked[r] || read < base || read >= base + length) continue;
     c.acked[r] = read;
     const uint64_t write = read == base ? base + length - kMhiElement : read - kMhiElement;

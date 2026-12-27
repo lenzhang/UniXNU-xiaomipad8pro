@@ -975,11 +975,13 @@ struct Host {
     side->run();
     const MhiIo io = device.io();
     unsigned packets = 0;
-    ipcrPoll(transport, contexts, io, [&](uint32_t kind, uint32_t, uint32_t, uint32_t length, uint8_t *va) {
+    const bool pending = mhiEventPending(contexts);
+    const unsigned events = ipcrPoll(transport, contexts, io, [&](uint32_t kind, uint32_t, uint32_t, uint32_t length, uint8_t *va) {
       if (kind != kIpcrPacket) return;
       ++packets;
       qcom_qrtr_receive(&router, va, length);
     });
+    CHECK(pending == (events != 0) && !mhiEventPending(contexts));   // what the driver sleeps by
     ipcrPostRx(transport, io);   // as the driver's pump: after every walk (the transport itself refuses before 21 runs)
     qcom_qrtr_poll(&router);     // and a flow-control answer the link refused, again
     return packets;

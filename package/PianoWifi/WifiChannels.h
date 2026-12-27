@@ -357,7 +357,7 @@ inline unsigned ipcrPollRing(Ipcr &p, MhiContexts &contexts, const MhiIo &io, un
   using namespace ipcrdetail;
   if (ring >= kMhiEventRings || !contexts.va || !p.erdb) return 0;
   uint8_t *ctx = mhiEventCtx(contexts, ring);
-  const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), rp = get64(ctx + 28);
+  const uint64_t base = get64(ctx + 12), length = get64(ctx + 20), rp = mhidetail::load64(ctx + 28);
   if (!length || rp < base || rp >= base + length || (rp - base) % kMhiElement) {
     if (rp != base) ++p.dropped;
     return 0;
