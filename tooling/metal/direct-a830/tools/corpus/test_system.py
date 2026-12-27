@@ -72,3 +72,51 @@ class System(unittest.TestCase):
         libs = self.scan(1)["libraries"]
         self.assertEqual([lib["state"] for lib in libs], ["ok", "parse-loss", "parsed-zero", "empty", "parsed-zero"])
         self.assertEqual(libs[1]["count"], 4)
+
+    def test_default_and_alternate_counts(self):
+        from score import reconcile, totals
+        lib = self.scan()["libraries"][0]
+        lib["options"] = [["repair", "one", "125:33:01000000"]]
+        rows = [ok("shared", "fragment"), ok("shared", "vertex"),
+                "shared\tfragment\tFAIL\tir3\tregisters\t",
+                "repair\tkernel\tFAIL\tAIR->SPIR-V\ttranslation\t"]
+        records, faults = reconcile(lib, False, rows)
+        self.assertFalse(faults)
+        self.assertEqual([r["ordinal"] for r in records], [0, 1, 2, 3])
+        self.assertEqual([r["category"] for r in records], ["pass", "pass", "compile-failure", "compile-failure"])
+        self.assertTrue(all("125=1" in r["constants"] for r in records))
+        alternate, faults = reconcile(lib, True, [ok("repair#one", "kernel")])
+        self.assertFalse(faults)
+        self.assertEqual((alternate[0]["ordinal"], alternate[0]["constants"]), (3, "125:33:01000000"))
+        before = totals(records)
+        self.assertEqual((before["raw"], before["eligible"], before["passed"]), (4, 4, 2))
+        self.assertEqual(totals(alternate)["passed"], 1)
+
+    def test_loss_and_exclusions(self):
+        from score import reconcile, totals
+        self.a.write_bytes(container(("table", 4), ("mesh", 7), ("ray_query", 2), ("late", 0),
+                                     ("broken", 1), ("skip", 2), ("gone", 0), ("bad", 2), ("unlisted", 2)))
+        lib = self.scan()["libraries"][0]
+        rows = ["table\tvisible\tSKIP\tstage\tvisible\t", "mesh\tmesh\tSKIP\tstage\tmesh\t",
+                ok("ray_query", "kernel"), "late\tvertex\tFAIL\ttimeout\tlate\t",
+                "broken\tfragment\tFAIL\tcrash\tsignal\t", "skip\tkernel\tSKIP\tstage\tskipped\t",
+                "bad\tkernel\tOK\t\t\tcs:hash=2,instrs=x", "unlisted\tkernel\tFAIL\tAIR-list\tmissing\t",
+                "corrupt"]
+        records, faults = reconcile(lib, False, rows)
+        self.assertTrue(faults)
+        self.assertEqual([r["category"] for r in records], ["non-stage", "skipped", "pass", "timeout",
+                                                            "crash", "skipped", "missing", "parse-loss", "parse-loss"])
+        stats = totals(records)
+        self.assertEqual((stats["raw"], stats["eligible"], stats["passed"]), (9, 7, 1))
+        self.assertEqual(stats["non_rt"], {"eligible": 6, "passed": 0})
+        self.assertEqual(stats["categories"]["skipped"], 2)
+        # Replacing missing rows with a repeated success must not repair the table.
+        extra, faults = reconcile(lib, False, rows[:-1] + [rows[2]])
+        self.assertTrue(faults)
+        self.assertEqual(totals(extra)["passed"], 0)
+
+
+def ok(name, stage, code="ab"):
+    tag = {"vertex": "vs", "fragment": "fs", "kernel": "cs"}[stage]
+    return (f"{name}\t{stage}\tOK\t\t\t{tag}:hash={code},instrs=2,waves=4,full=3,half=0,"
+            "cat6=1,stp=0,ldp=0")
