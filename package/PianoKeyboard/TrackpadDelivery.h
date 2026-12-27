@@ -9,7 +9,7 @@
 
 namespace pianokeyboard {
 struct TrackpadDelivery {
-  pianotouch::MtFinger delivered[kFingers] = {};
+  pianotouch::MtFinger delivered[kMtFrameFingers] = {};
   unsigned count = 0;
   bool resync = false;
 

@@ -888,21 +888,18 @@ class Pointer {
       xs[index] = cfg_.invertX ? int32_t(kTouchXMax) - int32_t(le16(p + 4)) : int32_t(le16(p + 4));
       ys[index] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
     }
-    // Native MT owns the whole gesture. Once a followed finger loses
+    // Both HID routes share cancellation. Once a followed finger loses
     // confidence, lift the delivered set without a tap and wait for all
     // tips and buttons to clear. A resting palm alone never cancels it.
     if (palmBlocked_) {
       if (!occupied) palmBlocked_ = false;
       return 0;
     }
-    if (cfg_.mt && palmFollowed && !ignored_) {
-      const bool held = buttons_ != 0;
-      if (held) release(out[0]);
-      if (mt) mt_.release(mt);
-      reset();
-      palmBlocked_ = occupied;
-      return held ? 1 : 0;
+    if (palmFollowed && !ignored_) {
+      seen = 0;   // use the normal end sequence on both devices
+      palmBlocked_ = true;
     }
+    const uint8_t switches = palmBlocked_ ? 0 : tp[1];
     // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
     bool above = false;
     for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
@@ -933,7 +930,7 @@ class Pointer {
     // A new set starts its own gesture. An explicit lift can also finish the outgoing tap.
     if (fingers && !continued) {
       if (touching_ && !palmFollowed && lifted == (1u << fingers_) - 1) {
-        tapButton = finishTouch(ms, tp[1] & 3);
+        tapButton = finishTouch(ms, switches & 3);
         if (tapButton && claimedBefore) claimedTap = true;   // the outgoing touch was claimed: the MT header pulses its tap
       }
       touching_ = true;
@@ -958,17 +955,17 @@ class Pointer {
     // fingers, through the end sequence) silences the plain engine's motion, wheel and Control+arrow swipes below (the
     // plugin scrolls, swipes and taps); its physical buttons stay (the frame header's bit reaches nothing under TopCase).
     if (cfg_.mt) {
-      mt_.update(ids, mtx, mty, fingers, (tp[1] & 1) != 0, ignored_, &mo);
+      mt_.update(ids, mtx, mty, fingers, (switches & 1) != 0, ignored_, &mo);
       frameClaim_ = mo.claimed;
       if (frameClaim_) claimedTouch_ = true;
     }
     if (fingers) { g_.x1 = x; g_.y1 = y; }
     if (fingers > most_) most_ = uint8_t(fingers);
     if (restCount && touching_) g_.rested = true;
-    if (tp[1] & 3) pressed_ = true;
+    if (switches & 3) pressed_ = true;
     // The press (button 1): which button it is is decided when it starts; motion settles after each change. Two fingers far
     // apart (millimetres: 34 X counts, 51 Y counts each) are one finger pressing and one resting.
-    const bool press = tp[1] & 1;
+    const bool press = switches & 1;
     if (press && !pressing_) {
       const int32_t dx = fx[1] - fx[0], dy = (fy[1] - fy[0]) * kYNum / kYDen;
       const int64_t far = int64_t(cfg_.secondaryMm) * 34;
@@ -976,11 +973,11 @@ class Pointer {
       pressButton_ = fingers >= 2 && !apart ? 2 : 1;
       if (touching_) g_.pressButton = pressButton_;
     }
-    if (press != pressing_ || bool(tp[1] & 2) != second_) settleUntil_ = ms + cfg_.pressSettleMs;
+    if (press != pressing_ || bool(switches & 2) != second_) settleUntil_ = ms + cfg_.pressSettleMs;
     pressing_ = press;
-    second_ = tp[1] & 2;
+    second_ = switches & 2;
     uint8_t buttons = press ? pressButton_ : 0;
-    if (tp[1] & 2) buttons |= 2;
+    if (switches & 2) buttons |= 2;
     const bool threeSwipe = fingers >= 3;
     // Rebase when membership changes. Slot reordering alone preserves motion.
     if (fingers != fingers_ || replaced) {
