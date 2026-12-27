@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="3200" height="2136" viewBox="0 0 3200 2136"
+     font-family="sans-serif" fill="#162c42">
+  <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+  <title>PEN1 · Piano landscape grid and single stroke</title>
+  <desc>Blue crosses are perimeter anchors. Orange diamonds are independent checks. Hover at P0, draw through P1 to P5 and lift at P6.</desc>
+  <defs>
+    <g id="target" fill="none" stroke="currentColor" stroke-width="4">
+      <circle r="32"/><path d="M-54 0H54M0 -54V54"/><circle r="6"/>
+    </g>
+    <g id="check" color="#ab4618">
+      <use href="#target"/><path d="M0 -56L56 0 0 56 -56 0Z" fill="none" stroke="currentColor" stroke-width="3"/>
+    </g>
+  </defs>
+  <rect width="3200" height="2136" fill="#f7f9fa"/>
+  <path d="M96 96H3103V2039H96ZM96 1068H3103M1600 96V2039" fill="none" stroke="#c6d2df" stroke-width="2" stroke-dasharray="12 12"/>
+  <g color="#00669a" font-size="32">
+    <g transform="translate(96 96)"><use href="#target"/><text x="72" y="10">A  96, 96</text></g>
+    <g transform="translate(1600 96)"><use href="#target"/><text x="72" y="10">B  1600, 96</text></g>
+    <g transform="translate(3103 96)"><use href="#target"/><text x="-72" y="10" text-anchor="end">C  3103, 96</text></g>
+    <g transform="translate(96 1068)"><use href="#target"/><text x="72" y="10">D  96, 1068</text></g>
+    <g transform="translate(1600 1068)"><use href="#check"/><text x="72" y="10">E  1600, 1068</text></g>
+    <g transform="translate(3103 1068)"><use href="#target"/><text x="-72" y="10" text-anchor="end">F  3103, 1068</text></g>
+    <g transform="translate(96 2039)"><use href="#target"/><text x="72" y="10">G  96, 2039</text></g>
+    <g transform="translate(1600 2039)"><use href="#target"/><text x="72" y="10">H  1600, 2039</text></g>
+    <g transform="translate(3103 2039)"><use href="#target"/><text x="-72" y="10" text-anchor="end">I  3103, 2039</text></g>
+    <g transform="translate(864 624)"><use href="#check"/><text x="72" y="10">J  864, 624</text></g>
+    <g transform="translate(2312 824)"><use href="#check"/><text x="72" y="10">K  2312, 824</text></g>
+  </g>
+  <g text-anchor="middle">
+    <text x="1600" y="312" font-size="58" font-weight="bold">PEN1 · Piano · 3200 × 2136</text>
+    <text x="1600" y="384" font-size="34">Top edge ↑    •    +X right    •    +Y down    •    Hover, tap upright, lift at A–K</text>
+    <text x="1600" y="1292" font-size="42" font-weight="bold">One stroke →    y = 1512    •    Lean the shaft toward each arrow</text>
+    <path d="M160 1512H3040" stroke="#8598a6" stroke-width="3" stroke-dasharray="16 12"/>
+    <g font-size="35" color="#006c59">
+      <g transform="translate(160 1512)"><use href="#target"/><text y="-92">P0</text><text y="112">Hover</text></g>
+      <g transform="translate(640 1512)"><use href="#target"/><text y="-92">P1  →</text><text y="112">Light</text></g>
+      <g transform="translate(1120 1512)"><use href="#target"/><text y="-92">P2  ←</text><text y="112">Medium</text></g>
+      <g transform="translate(1600 1512)"><use href="#target"/><text y="-92">P3  upright</text><text y="112">Firm</text></g>
+      <g transform="translate(2080 1512)"><use href="#target"/><text y="-92">P4  ↓</text><text y="112">Medium</text></g>
+      <g transform="translate(2560 1512)"><use href="#target"/><text y="-92">P5  ↑</text><text y="112">Light</text></g>
+      <g transform="translate(3040 1512)"><use href="#target"/><text y="-92">P6</text><text y="112">Lift</text></g>
+    </g>
+    <text x="1600" y="1828" font-size="32">Use the blue perimeter for alignment. Reserve the orange diamonds for error checks.</text>
+  </g>
+</svg>

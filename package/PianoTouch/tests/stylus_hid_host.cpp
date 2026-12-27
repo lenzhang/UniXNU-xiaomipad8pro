@@ -528,6 +528,53 @@ static void testPortraitSolution()
   }
 }
 
+// tooling/native/piano-pen/pen1.svg. Only the targets are prescribed.
+// Coordinates, force and tilt below are synthetic reference inputs.
+static void testAnnotatedStroke()
+{
+  constexpr PanelPoint grid[]{{96, 96}, {1600, 96}, {3103, 96}, {96, 1068}, {1600, 1068}, {3103, 1068},
+                              {96, 2039}, {1600, 2039}, {3103, 2039}, {864, 624}, {2312, 824}};
+  constexpr PanelPoint portrait[]{{203999, 9600}, {203999, 160000}, {203999, 310300},
+                                  {106799, 9600}, {106799, 160000}, {106799, 310300},
+                                  {9699, 9600}, {9699, 160000}, {9699, 310300}, {151199, 86400}, {131199, 231200}};
+  for (unsigned i = 0; i < std::size(grid); ++i) {
+    const auto target = m80pSolution(i, true, portrait[i].x, portrait[i].y, nullptr);
+    CHECK(target.inRange && !target.tiltValid && samePoint(target.point, grid[i]));
+  }
+  constexpr struct {
+    int x, pressure;
+    PortraitTilt ring;
+    int tx, ty;
+    Phase phase;
+  } stroke[] = {
+    {160, 0, {0, 0}, 0, 0, Phase::hover},
+    {640, 564, {0, 30}, 30, 0, Phase::down},
+    {1120, 3100, {0, -30}, -30, 0, Phase::drag},
+    {1600, 6900, {0, 0}, 0, 0, Phase::drag},
+    {2080, 3100, {-30, 0}, 0, 30, Phase::drag},
+    {2560, 564, {30, 0}, 0, -30, Phase::drag},
+    {3040, 0, {0, 0}, 0, 0, Phase::up},
+  };
+  PenFusion m(owner, 100);
+  uint16_t n = 0;
+  for (const auto &step : stroke) {
+    const uint64_t t = 16 * ++n;
+    phases(force(m, t, step.pressure), {});
+    const auto f = stylusFrame(n, (n - 1) % 4 + 1);
+    const auto answer = m80pSolution(n, true, 62399, step.x * 100, &step.ring);
+    const auto change = m.panelFrame(t + 1, {owner.epoch, t + 1}, f.data(), f.size(), &answer);
+    if (n == 1) phases(change, {Phase::arrive, Phase::hover});
+    else phases(change, {step.phase});
+    const unsigned index = n == 1 ? 1 : 0;
+    const auto point = sample(change, index);
+    CHECK(change.changes[index].pressureValid && change.changes[index].tiltValid);
+    CHECK(samePoint(point.point, {step.x, 1512}));
+    CHECK(point.axes.pressure == step.pressure && point.axes.tiltX == step.tx && point.axes.tiltY == step.ty);
+    CHECK(point.axes.flags == (step.pressure ? kTip | kInRange : kInRange));
+  }
+  phases(m.disconnect(), {Phase::depart});
+}
+
 static void testContinuousForce()
 {
   // A replacement arrived before the old sample expired. At the frame
@@ -670,6 +717,7 @@ int main()
   testLostOutput();
   testOrigin();
   testPortraitSolution();
+  testAnnotatedStroke();
   testContinuousForce();
   testTools();
   testExpiry();

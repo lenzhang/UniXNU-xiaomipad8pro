@@ -600,6 +600,28 @@ void testPenStream()
   CHECK(r.native.cancels == 1 && nativeBalanced(r.native) && !r.out.count);
 }
 
+// Cold login has no pen session. Exercise only the native finger input
+// beneath the login UI, including cancellation and the first tap after wake.
+void testFingerOnlyLogin()
+{
+  NativeRig r;
+  r.learn();
+  const auto contacts = fingers();
+  const auto tap = std::span(contacts).first(1);
+  CHECK(r.poll(scene(1, tap)) == ReadResult::decoded && nativeOpen(r.native) == 1);
+  CHECK(r.poll(penfixture::stylusFrame(2)) == ReadResult::otherType && !r.out.count);
+  CHECK(r.native.downs == 1 && r.native.cancels == 0 && r.penStream.valid == 1);
+  CHECK(r.powerPass(true, 1) == PowerStep::suspend && nativeIdle(r.native) && r.native.cancels == 1);
+  CHECK(r.powerPass(false, 1) == PowerStep::resume);
+  CHECK(r.poll(penfixture::stylusFrame(3)) == ReadResult::otherType && r.rearm.waiting);
+  CHECK(r.poll(scene(4, tap)) == ReadResult::decoded && !r.out.count && r.rearm.waiting);
+  CHECK(r.poll(scene(5)) == ReadResult::decoded && !r.out.count && !r.rearm.waiting);
+  CHECK(r.poll(scene(6, tap)) == ReadResult::decoded && nativeOpen(r.native) == 1);
+  for (uint16_t n = 7; n <= 12; ++n) CHECK(r.poll(scene(n)) == ReadResult::decoded);
+  CHECK(nativeIdle(r.native) && nativeBalanced(r.native) && r.native.downs == 2 && r.native.ups == 1);
+  CHECK(!r.panel.penScanning && r.panel.commandCount == 3);
+}
+
 void testPenInterleave()
 {
   using namespace pianotouch::stylus;
@@ -841,6 +863,7 @@ void testCorruptedBursts()
 int main()
 {
   testPenStream();
+  testFingerOnlyLogin();
   testPenInterleave();
   testContactChurn();
   testContendedSlotReuse();
