@@ -7,6 +7,7 @@ from pathlib import Path
 import pwd
 import subprocess
 import sys
+import tomllib
 
 GIT_ENV = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
 
@@ -14,13 +15,25 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 
 
-def _user_home():
+def _site_inputs():
     # self-tests.py runs with an empty HOME and strips PIANO_*/K27_* variables;
     # the passwd entry still locates the build host's documented local inputs.
     try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError:
-        return Path.home()
+        home = Path.home()
+    site = Path(os.environ.get('PIANO_PIPELINE_CONFIG', home / '.config/piano/build-site.toml'))
+    if not site.is_file():
+        common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                                env=GIT_ENV, cwd=REPO, capture_output=True, text=True)
+        if common.returncode:
+            return {}
+        site = Path(common.stdout.strip()).parent / 'private/pipeline/site.toml'
+    if not site.is_file():
+        return {}
+    data = tomllib.loads(site.read_text())
+    return {key: value.replace('{home}', str(home)).replace('{repo}', data['repo'])
+            for key, value in data.get('kernel_env', {}).items() if key in ('K27_SOURCE_REPO', 'K27_BASELINE_DIR')}
 
 
 def _k27_source():
@@ -30,27 +43,26 @@ def _k27_source():
     return importlib.import_module('k27-source')
 
 
-def _find_baseline_dir(pin, user_home):
+def _find_baseline_dir(pin, site):
     candidates = []
     if env_dir := os.environ.get('K27_BASELINE_DIR'):
         candidates.append(Path(env_dir))
     if tree := os.environ.get('PIANO_K27_TREE'):
         candidates.append(Path(tree) / 'patches/xnu-12377')
-    candidates.extend([
-        user_home / 'piano-build/inputs/k27-tree/patches/xnu-12377',
-        user_home / 'scratch/sleep-selfwake-baseline',
-    ])
+    if 'K27_BASELINE_DIR' in site:
+        candidates.append(Path(site['K27_BASELINE_DIR']))
     for candidate in candidates:
         if candidate.is_dir() and all((candidate / row['path']).is_file() for row in pin['upstream']):
             return candidate
     return None
 
 
-def _find_xnu_mirror(commit, user_home):
+def _find_xnu_mirror(commit, site):
     candidates = []
     if env_repo := os.environ.get('K27_SOURCE_REPO'):
         candidates.append(Path(env_repo))
-    candidates.append(user_home / 'scratch/mirrors/xnu')
+    if 'K27_SOURCE_REPO' in site:
+        candidates.append(Path(site['K27_SOURCE_REPO']))
     for candidate in candidates:
         if not candidate.is_dir():
             continue
@@ -61,13 +73,13 @@ def _find_xnu_mirror(commit, user_home):
     return None
 
 
-def _stage_subset(scratch, needed, user_home):
+def _stage_subset(scratch, needed, site):
     k27s = _k27_source()
     inp = k27s.inputs
     commit = inp.source_pins()['xnu']['commit']
     pin = inp.baseline_pin()
-    mirror = _find_xnu_mirror(commit, user_home)
-    baseline = _find_baseline_dir(pin, user_home)
+    mirror = _find_xnu_mirror(commit, site)
+    baseline = _find_baseline_dir(pin, site)
     if not mirror or not baseline:
         return None
     plan = k27s.patch_plan(None, 'k273', 'native-wc-options', 66)
@@ -117,4 +129,4 @@ def resolve_xnu(cli_xnu, needed, scratch):
     for candidate in candidates:
         if candidate.is_dir() and all((candidate / rel).is_file() for rel in needed):
             return candidate.resolve(strict=True)
-    return _stage_subset(scratch, needed, _user_home())
+    return _stage_subset(scratch, needed, _site_inputs())

@@ -7,6 +7,7 @@ import mmap
 import os
 import re
 import struct
+import subprocess
 from collections import defaultdict
 from pathlib import Path
 
@@ -146,6 +147,7 @@ def main():
         for name, path in embedded(args.cache273, args.output / "cache273"):
             candidates.append(("cache273", name, path))
 
+    developer = Path(os.getenv("DEVELOPER_DIR") or subprocess.check_output(["xcode-select", "-p"], text=True).strip())
     cryptex = Path("/System/Volumes/Preboot/Cryptexes")
     for root in (cryptex / "OS", cryptex / "App", cryptex / "Rosetta", cryptex / "ExclaveOS"):
         for path in paths(root, errors):
@@ -154,7 +156,7 @@ def main():
                            str(Path.home() / "Applications"))):
         for path in paths(root, errors):
             source = "host_apps" if ".app/" in str(path) and not str(path).startswith("/System/")                 else "host_system"
-            if str(path).startswith("/Applications/Xcode.app/Contents/Developer/"):
+            if path.is_relative_to(developer):
                 source = "host_xcode_platforms"
             candidates.append((source, str(path), path))
     for path in paths(Path.home() / "Library", errors):
