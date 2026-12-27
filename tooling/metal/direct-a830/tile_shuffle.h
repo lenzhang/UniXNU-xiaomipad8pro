@@ -7,6 +7,7 @@
  * ir3 otherwise serializes a varying shuffle in a loop over all distinct
  * relative indices. Recognize lane-wise bit operations after NIR folding.
  * Evaluating at zero and all ones gives the two possible outputs per bit.
+ * A tile multiply reads at lane ^ distance: one exchange per value.
  *
  * A block the translator cannot prove whole-subgroup guards each read as
  * bcsel(on, idx, lane): on is idx's ballot bit, a clear bit reads the invoking
@@ -35,14 +36,14 @@ lane_bits(nir_def *def, unsigned depth, uint32_t *zero, uint32_t *ones)
    if (!nir_def_is_alu(def))
       return false;
    nir_alu_instr *alu = nir_def_as_alu(def);
-   if (alu->op != nir_op_iand && alu->op != nir_op_ior)
+   if (alu->op != nir_op_iand && alu->op != nir_op_ior && alu->op != nir_op_ixor)
       return false;
    uint32_t a, b, c, d;
    if (!lane_bits(alu->src[0].src.ssa, depth - 1, &a, &b) ||
        !lane_bits(alu->src[1].src.ssa, depth - 1, &c, &d))
       return false;
-   *zero = alu->op == nir_op_iand ? a & c : a | c;
-   *ones = alu->op == nir_op_iand ? b & d : b | d;
+   *zero = alu->op == nir_op_iand ? a & c : alu->op == nir_op_ior ? a | c : a ^ c;
+   *ones = alu->op == nir_op_iand ? b & d : alu->op == nir_op_ior ? b | d : b ^ d;
    return true;
 }
 
@@ -102,11 +103,12 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    uint32_t zero, ones;
    if (!lane_bits(index, 5, &zero, &ones))
       return false;
-   /* AND/OR cannot invert a bit. A constant bit is one even at zero,
-    * or zero even at all ones. Change at most three bits inside one
-    * Metal SIMD group, bounding expansion to seven XOR reads. */
-   const uint32_t bits = zero | ~ones;
-   if (!bits || (bits & ~31u) || __builtin_popcount(bits) > 3)
+   /* An inverted bit is one at zero and zero at all ones: every lane reads
+    * at that distance. A constant bit is the same at both. Fix at most three
+    * bits, and stay inside one Metal SIMD group, bounding expansion to eight
+    * XOR reads. */
+   const uint32_t flip = zero & ~ones, bits = ~(zero ^ ones);
+   if (!(bits | flip) || ((bits | flip) & ~31u) || __builtin_popcount(bits) > 3)
       return false;
 
    struct tile_exchanges *cache = data;
@@ -124,7 +126,7 @@ lower_tile_shuffle(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *result = select_lane(b, ex, nir_load_subgroup_invocation(b),
-                                 bits, zero, 0);
+                                 bits, zero, flip);
    if (guard)
       result = nir_bcsel(b, guard, index_first ? result : value,
                          index_first ? value : result);
