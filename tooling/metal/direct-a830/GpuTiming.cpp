@@ -217,6 +217,8 @@ bool instrument_endpoints(GpuRange samples, std::span<const uint32_t> primary,
         append_completion_barrier(output);
         append_counter(output, destination += sizeof(uint64_t));
         append_counter(output, destination += sizeof(uint64_t));
+        // The next dispatch may follow without a barrier of its own (pm4.cpp, begin_batch_work).
+        output.push_back(pm4_pkt7_hdr(CP_WAIT_FOR_ME, 0));
     }
     output.insert(output.end(), rest.begin(), rest.end());
     // REG_TO_MEM orders the microengine. Drain SP and cache work first.

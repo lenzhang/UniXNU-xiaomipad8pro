@@ -350,7 +350,8 @@ static void verify_routing(const Fixture& fixture, NSData *air, bool image_depen
     require(pm4.cche == (turnip ? dependencies : 0) &&
             pm4.invalidate == (turnip ? 0 : dependencies) &&
             pm4.clean == (turnip ? size_t(image_dependency) : dependencies), "wrong compute cache barrier");
-    require(pm4.idle >= 2 * pm4.cche && pm4.me == (turnip ? 0 : pm4.idle), "wrong stage waits");
+    // One ME wait per barrier, behind its last WFI: the CP can leave a dispatch that others wait for.
+    require(pm4.idle >= 2 * pm4.cche && pm4.me == pm4.idle - pm4.cche, "wrong stage waits");
 }
 
 static void verify_partition()
