@@ -68,6 +68,9 @@ struct boot_guard_io {
 struct boot_guard_state {
 	struct boot_guard g;
 	boot_guard_u32    sequence;
+	/* Piano keeps the donor stage pair and non-OS request in CRC-covered
+	 * spare bytes. SDAM 0x4a and 0x4b already belong to other guards. */
+	boot_guard_u8     current, previous, request;
 	int               slot;
 };
 
@@ -157,6 +160,7 @@ static inline void boot_guard_load(const struct boot_guard_io *io, struct boot_g
 
 	boot_guard_zero(&st->g);
 	st->sequence = 0u;
+	st->current = st->previous = st->request = 0u;
 	st->slot = -1;
 	for (slot = 0u; io && io->read && slot < BOOT_GUARD_SLOTS; ++slot) {
 		if (io->read(io->ctx, slot, record) != 0 || !boot_guard_decode(record, &g, &sequence))
@@ -164,13 +168,17 @@ static inline void boot_guard_load(const struct boot_guard_io *io, struct boot_g
 		if (st->slot < 0 || (boot_guard_s32)(sequence - st->sequence) > 0) {
 			st->g = g;
 			st->sequence = sequence;
+			st->current = record[16];
+			st->previous = record[17];
+			st->request = record[18];
 			st->slot = (int)slot;
 		}
 	}
 }
 
 /* Writes `g` over the older slot unless it equals the loaded counters; updates `st`. */
-static inline int boot_guard_store(const struct boot_guard_io *io, struct boot_guard_state *st, const struct boot_guard *g)
+static inline int boot_guard_commit(const struct boot_guard_io *io, struct boot_guard_state *st,
+	const struct boot_guard *g, boot_guard_u8 current, boot_guard_u8 previous, boot_guard_u8 request)
 {
 	boot_guard_u8 record[BOOT_GUARD_RECORD_BYTES];
 	unsigned slot = st->slot == 0 ? 1u : 0u;
@@ -178,15 +186,28 @@ static inline int boot_guard_store(const struct boot_guard_io *io, struct boot_g
 	if (!io || !io->write)
 		return -1;
 	if (st->slot >= 0 && st->g.launcher == g->launcher && st->g.boot_bin == g->boot_bin &&
-	    st->g.macos == g->macos && st->g.linux_os == g->linux_os)
+	    st->g.macos == g->macos && st->g.linux_os == g->linux_os &&
+	    st->current == current && st->previous == previous && st->request == request)
 		return 0;
 	boot_guard_encode(g, st->sequence + 1u, record);
+	record[16] = current;
+	record[17] = previous;
+	record[18] = request;
+	boot_guard_put32(record + BOOT_GUARD_RECORD_BODY, boot_guard_crc32(record, BOOT_GUARD_RECORD_BODY));
 	if (io->write(io->ctx, slot, record) != 0)
 		return -1;
 	st->g = *g;
+	st->current = current;
+	st->previous = previous;
+	st->request = request;
 	st->sequence += 1u;
 	st->slot = (int)slot;
 	return 0;
+}
+
+static inline int boot_guard_store(const struct boot_guard_io *io, struct boot_guard_state *st, const struct boot_guard *g)
+{
+	return boot_guard_commit(io, st, g, st->current, st->previous, st->request);
 }
 
 static inline void boot_guard_read(const struct boot_guard_io *io, struct boot_guard *g)
