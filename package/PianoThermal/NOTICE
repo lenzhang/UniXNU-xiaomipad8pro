@@ -7,6 +7,10 @@ SCMI firmware tables, and thermal policies.
 Schedutil.h and SchedulerCallbacks.inc adapt drivers/soc/thermal/Governor.h
 and SchedulerCallbacks.inc from onepluspad-2pro-macos e96b233 (changes
 01c9e00, 6911d48, a9fc5a5, 44818cd). The FastChannel read follows Scmi.h.
+The runnable-wait and UTIL_EST changes in the same two files adapt
+6b11008088c7ef3ebfcfccbc6d2d0ddc6e90c95d as present at 8e6a69cf.
+Copyright (c) 2026, Leo Zhang. All rights reserved.
+BSD-2-Clause-Patent, reproduced in LICENSES/BSD-2-Clause-Patent.txt.
 
 The stepped thermal plant replay is in tests/junction_host.cpp.
 Copyright (c) 2026, Leo Zhang. All rights reserved.

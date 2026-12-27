@@ -1,5 +1,10 @@
-PianoThermal is new code for UniXNU-piano (GPL-2.0-or-later, LICENSE). No source file was copied from anywhere. What it takes
-from other work, and from where:
+PianoThermal is GPL-2.0-or-later (LICENSE) with individually licensed files as marked. See NOTICE for adaptations.
+
+Schedutil.h and SchedulerCallbacks.inc (BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang. All rights reserved.):
+  yzddmr6/onepluspad-2pro-macos, drivers/soc/thermal/Governor.h and SchedulerCallbacks.inc, e96b233 and
+  6b11008088c7ef3ebfcfccbc6d2d0ddc6e90c95d as replayed at 8e6a69cfe3eafa2b886deb2fc21282c79df5cd08.
+  The incoming same-priority wait and the downward estimate update are unchanged through
+  8ba1bacd308cd8c9f370867ffa0f331450a854c4. Piano retains its domain locks, policy and saturation curve.
 
 Adreno830 (github.com/Shad0w23333/Adreno830, main 1a1321056ffc5428ae925f4680093718b46ca7c2, unixnu.lock pin."Adreno830"), MIT;
 in this repository unchanged as package/PianoA830/adreno830/platform/sm8750/Sm8750Tsens.h (sha256

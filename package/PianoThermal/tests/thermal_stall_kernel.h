@@ -277,7 +277,7 @@ inline boolean_t thread_call_free(thread_call_t c) { delete c; return true; }
 constexpr unsigned PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_BACKGROUND = 4, PERFCONTROL_CLASS_UTILITY = 5;
 constexpr unsigned SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5;
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY };
-struct perfcontrol_thread_data { unsigned perfctl_class; void *perfctl_state; };
+struct perfcontrol_thread_data { unsigned perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
   unsigned version;

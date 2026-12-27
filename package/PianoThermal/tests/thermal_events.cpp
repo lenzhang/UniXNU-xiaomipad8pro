@@ -53,6 +53,7 @@ enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY };
 struct perfcontrol_thread_data {
   unsigned perfctl_class;
   void *perfctl_state;
+  uint64_t scheduling_latency_at_same_basepri = 0;
 };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
