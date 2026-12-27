@@ -47,7 +47,7 @@ int main()
     Path q;
     CHECK(exposed(q)==kIOReturnSuccess);
     CHECK(q.client.close()==kIOReturnSuccess);
-    CHECK(q.client.open(NativeAdrenoAbiVersion,&q.vm,&q.execbuf,&q.ring,32,36,NativeAdrenoClientMinObjects)==kIOReturnSuccess);
+    CHECK(q.client.open(NativeAdrenoAbiVersion,&q.vm,&q.execbuf,32,36,NativeAdrenoClientMinObjects)==kIOReturnSuccess);
     std::vector<uint64_t> held;
     for(unsigned i=0;i<NativeAdrenoClientMinObjects;++i) {
         NativeAdrenoAbiBoAlloc request_{4096,12,0};
