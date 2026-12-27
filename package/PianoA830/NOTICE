@@ -48,3 +48,13 @@ native path's removed 16 ms touch poll) from Snapdragon8Elite-Hackintosh
 (https://github.com/mccding/Snapdragon8Elite-Hackintosh) tree 7e83fa0, drivers/PianoA830/adreno830/A830Dcvs.cpp
 and A830Dcvs.h (commit ab5a122, 2026-12-21; MIT, adreno830/LICENSE). Copyright (c) 2026 mccding and the
 Snapdragon8Elite-Hackintosh contributors; the A830Dcvs files carry the MIT licence text of adreno830/LICENSE.
+
+The four hardware rings, the CP's switch between them inside a job, the
+election of the next ring, the submission to them and the recovery of one
+queue (A830Rings, GpuPlatform.h, and parts of the files named in
+ATTRIBUTION-full-rings-1227.md and ATTRIBUTION-full-isolate-1227.md) are
+adapted from yzddmr6/onepluspad-2pro-macos
+(https://github.com/yzddmr6/onepluspad-2pro-macos), commit
+8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/gpu/Sm8750Gpu.
+Copyright (c) 2026 yzddmr6 and contributors. MIT license in
+adreno830/LICENSE.

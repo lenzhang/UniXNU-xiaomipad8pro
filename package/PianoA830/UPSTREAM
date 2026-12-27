@@ -221,6 +221,11 @@ IOAccelerator subclass carrying MetalPluginName/MetalPluginClassName, the logged
 vtable check, in board/PianoA830.cpp and tooling/k27/kext/PianoA830.json. Removed: the starter class, the virtio-gpu hooks and the
 weak NativeAdreno 805c7e4 stubs. The source kext is not linked (the native kext rule, docs/PROJECT-MAP.md rule 8).
 
+yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos) 8ba1bacd308cd8c9f370867ffa0f331450a854c4, MIT:
+drivers/soc/gpu/Sm8750Gpu/{adreno830,core} and drivers/soc/gpu/tests -> adreno830/ (four hardware rings and the switch between them;
+a hang found and paid for by one queue, which retires the boot argument piano-gpu-hang-ms and adreno830_board_hang_ms).
+Paths, revisions, adaptations and sha256: ATTRIBUTION-full-rings-1227.md, ATTRIBUTION-full-isolate-1227.md.
+
 This repository's own, not from upstream: board/ (BSD-2-Clause-Patent, but for the derived files above), abi/NativeAdrenoABI.h (a
 wrapper that includes Adreno830's v2 header unchanged and adds the one v1 name Turnip's darwin KMD uses; MIT like the header it
 wraps) and abi/abi_handshake.cpp (BSD-2-Clause-Patent; the KMD's call sequence, run on Adreno830's tests/hostsim by
