@@ -54,4 +54,14 @@ constexpr uint64_t nextDeadline(uint64_t due, uint64_t now, uint64_t period)
     return due + ((now - due) / period + 1) * period;
 }
 
+// Whether the GPU's clock follows this display's frames: of the lit ones (hz: their refresh rates, 0 for a dark one) the fastest, as
+// WindowServer keeps time with that one; the first of two equals. From yzddmr6/onepluspad-2pro-macos (NOTICE.md).
+template <unsigned N> constexpr bool setsGpuClock(const uint32_t (&hz)[N], unsigned display)
+{
+    for (unsigned i = 0; i < N; ++i)
+        if (hz[i] > hz[display] || (hz[i] == hz[display] && i < display))
+            return false;
+    return hz[display] != 0;
+}
+
 }   // namespace goprefresh

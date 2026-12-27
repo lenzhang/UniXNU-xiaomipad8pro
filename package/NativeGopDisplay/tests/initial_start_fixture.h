@@ -299,6 +299,7 @@ struct IOMobileFramebufferLegacy : OSObject {
   IOReturn last_client_close() { ++clientCloses; return 0x4c1a2e80; }   // its body is `ret`: the low word of "this"
 };
 struct NativeGopDisplay : IOMobileFramebufferLegacy {
+  static inline NativeGopDisplay *sDisplays[2];
   bool fExternal = false, fPhysical = false, fPairRequested = false, fBuiltin = true, fDynamicRefresh = false,
        fNativeModes = false, fHardwareAttached = false;
   bool nativeReady = false;

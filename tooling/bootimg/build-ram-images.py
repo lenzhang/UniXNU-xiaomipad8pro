@@ -295,8 +295,8 @@ EXTRA_TAIL_KEYS = ('native-gop-display-night-shift', 'data-store-write-back', 'n
                    # (PIANO_EXACT_ARGS) places them the same way. ArmCpu and the kexts read them with PE_parse_boot_argn (k27 0066).
                    'native-ufs-irq', 'native-gop-display-vblank-irq', 'native-ufs-direct-read', 'native-gop-display-timed-present',
                    'edge-prime-cpu', 'armcpu-idle-latency-us', 'armcpu-timer-priority', 'armcpu-timer-stats', 'sheng-fb-gpu',
-                   'a830-dcvs-display-bound', 'wifi-link-quality', 'wifi-rx-meta-heap', 'a830-fault-continue', 'wifi-sleep-scans',
-                   'gop-relbufinfo', 'ufs-rpmb', 'native-gop-display-late-boost')
+                   'wifi-link-quality', 'wifi-rx-meta-heap', 'a830-fault-continue', 'wifi-sleep-scans',
+                   'gop-relbufinfo', 'ufs-rpmb')
 
 
 def boot_entry_args(ba, base, *, force=False, set_name=BOOT_ARGS_SET):

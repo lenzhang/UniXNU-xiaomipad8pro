@@ -26,16 +26,12 @@ struct Adreno830Level {             /* one GPU frequency (ascending; GMU level 0
 static_assert(sizeof(Adreno830Level)==16 && offsetof(Adreno830Level,acd)==12,
               "the generated Sm8750GpuLevel tables are handed over as they are");
 struct Adreno830Firmware {const uint8_t *bytes;uint64_t length;uint8_t sha256[32];};   /* length: embedded; sha256: pinned */
-/* LLCC v6 windows of the runtime DT cache-controller@24800000 (ARCHITECTURE 3.2 B, 4.15), in reg-names order. */
-enum Adreno830Llcc : unsigned {Adreno830Llcc0,Adreno830Llcc1,Adreno830Llcc2,Adreno830Llcc3,Adreno830LlccBroadcastOr,
-                               Adreno830LlccBroadcastAnd,Adreno830LlccWindows};
-
 /* Boot-argument knobs (ARCHITECTURE 3.6), in this order. Adreno830ParseKnobs sets bit (1 << index) of Adreno830Board::flags
  * for every knob given on the command line, so a stage can tell a default from an explicit value (coherent, perf, ddr). */
 enum Adreno830Knob : uint32_t {
     Adreno830KnobStop,Adreno830KnobStatus,Adreno830KnobRails,Adreno830KnobDdrBoot,Adreno830KnobDdrFloor,
     Adreno830KnobActlr,Adreno830KnobCoherent,Adreno830KnobDcvs,Adreno830KnobDcvsMin,Adreno830KnobDcvsMax,Adreno830KnobPerf,
-    Adreno830KnobLlcc,Adreno830KnobSpeedbin,Adreno830KnobAcd,Adreno830KnobHfi,Adreno830KnobDiag,Adreno830KnobQmp,
+    Adreno830KnobSpeedbin,Adreno830KnobAcd,Adreno830KnobHfi,Adreno830KnobDiag,Adreno830KnobQmp,
     Adreno830KnobCohtest,
 #ifndef ADRENO830_MACOS   /* paged: the aperture is the SMMU's whole input range, nothing to choose */
     Adreno830KnobVa,
@@ -83,7 +79,6 @@ struct Adreno830Board {
     uint32_t magic,version;
     Adreno830Window gpu,rscc,cx_dbgc,cx_misc,gmu,gmu_ao,gpucc,gcc,smmu,cmd_db,smem,zap,qfprom,rsc_drv2,
                     aoss_msgram,ipcc,tsens_tm;           /* the last three are optional: the M3 QMP step, M11 thermal */
-    Adreno830Window llcc[Adreno830LlccWindows];      /* optional (M11): zero windows leave the LLCC slices untouched */
     uint32_t chip_id,soc_id;                          /* 0x44050001, 618 */
     uint32_t irq_gpu,irq_cx_host,irq_hfi,irq_gmu;    /* 332, 112, 336, 337 */
     uint32_t irq_smmu_global,irq_smmu_cb[4];         /* 706, 710..713 */
@@ -103,7 +98,7 @@ struct Adreno830Board {
     Adreno830Firmware gmu_fw,sqe_fw,aqe_fw,zap_fw;
     uint32_t flags;                                  /* Adreno830Knob bits and Adreno830BoardFlag*: boot arguments given */
     struct Adreno830Knobs {uint32_t stop,status,rails,ddr_boot,ddr_floor,actlr,coherent,
-                           dcvs,dcvs_min_mhz,dcvs_max_mhz,perf,llcc,speedbin,acd,hfi,diag,
+                           dcvs,dcvs_min_mhz,dcvs_max_mhz,perf,speedbin,acd,hfi,diag,
                            qmp,cohtest,
 #ifndef ADRENO830_MACOS
                            va,
@@ -119,10 +114,8 @@ struct Adreno830Board {
     uint32_t qualification_exit_test;
     uint32_t qualification_daily;                 /* pagani-gpu-daily=1: the R3b guard as the daily policy (auto-armed, no expiry) */
     /* gpu/fullopp1 (private evidence notes): pagani-gpu-fullopp=1 qualifies Android's whole bin-2 curve on the
-     * R3b line (speedbin 1, tops 7..14, ACD allowed, Android's thermal table); pagani-gpu-governor=2 the KGSL-style DCVS constants. */
+     * R3b line (speedbin 1, tops 7..14, ACD allowed, Android's thermal table). */
     uint32_t qualification_fullopp;
-    uint32_t dcvs_governor;
-    uint32_t input_floor_mhz;                     /* pagani-gpu-input-floor=M: every submission holds >= M MHz for 64 ms (0 off) */
     uint32_t system_diag;                            /* pagani-diag: not a knob of this driver (no flag bit, no table row, 0 when absent) */
     /* Optional board access to the distributor where ArmCpu exports registration but lacks a line mask. */
     bool (*prepare_smmu_irqs)();
@@ -144,7 +137,6 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
     {"pagani-gpu-dcvs-min",&Adreno830Board::Adreno830Knobs::dcvs_min_mhz},
     {"pagani-gpu-dcvs-max",&Adreno830Board::Adreno830Knobs::dcvs_max_mhz},
     {"pagani-gpu-perf",&Adreno830Board::Adreno830Knobs::perf},
-    {"pagani-gpu-llcc",&Adreno830Board::Adreno830Knobs::llcc},
     {"pagani-gpu-speedbin",&Adreno830Board::Adreno830Knobs::speedbin},
     {"pagani-gpu-acd",&Adreno830Board::Adreno830Knobs::acd},
     {"pagani-gpu-hfi",&Adreno830Board::Adreno830Knobs::hfi},
@@ -207,10 +199,6 @@ static inline void Adreno830ParseKnobs(Adreno830Board *board,bool (*get)(void *c
     (void)get(cookie,"pagani-gpu-daily",&board->qualification_daily);
     board->qualification_fullopp=0;
     (void)get(cookie,"pagani-gpu-fullopp",&board->qualification_fullopp);
-    board->dcvs_governor=0;
-    (void)get(cookie,"pagani-gpu-governor",&board->dcvs_governor);
-    board->input_floor_mhz=607;
-    (void)get(cookie,"pagani-gpu-input-floor",&board->input_floor_mhz);
     board->system_diag=0;
     (void)get(cookie,Adreno830SystemDiagName,&board->system_diag);
     /* pagani-gpu-ddr-floor defaults to the boot level, explicit or not: the host DDR vote is not lowered unless asked. */

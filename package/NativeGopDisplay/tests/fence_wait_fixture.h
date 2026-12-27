@@ -74,14 +74,13 @@ struct IOService {
 struct NativeGopDisplay {
     IOService *fGpu;
     uint32_t fGpuFencePollMode = gopfence::Deadline, fGpuFenceWaitMs = 1000;
-    bool fExternal = false, fLateBoostRegistered = false;
+    bool fExternal = false;
     const char *fGpuFenceSymbol = "fences", *fGpuFenceEventSymbol = "event";
     void *fCopyLock = nullptr;
     struct FencePollTiming {
         uint64_t waits = 0, sleeps = 0, sleepNs = 0, lateSleeps = 0;
     } fFencePollTiming[2]{};
     uint64_t fGpuWaits = 0, fGpuWaitNs = 0, fGpuWaitMaxNs = 0, fGpuTimeouts = 0, fGpuEventWakes = 0, fGpuSliceWakes = 0;
-    void lateBoost(IOService *, uint64_t, bool) {}
     bool readGpuFenceSequence(uint64_t *, uint64_t *) { return false; }
     bool waitGpuFence(uint64_t sequence, bool *answered, uint64_t acquireStarted, bool exact = false);
 };

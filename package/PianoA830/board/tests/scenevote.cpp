@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The GPU's work drives its clock inside the chosen Energy Mode (PianoGpuCeiling.h): PianoThermal's real power states go through the
-// "piano-gpu-power-state" handler, ceiling slots, knob reader and board setting of PianoA830.cpp / PianoA830Board.cpp (cut out below
+// "piano-gpu-power-state" handler, ceiling slots, knob reader and board setting of PianoA830.cpp (cut out below
 // with sed) into the production governor, which votes for a GPU that runs its frames at the voted clock.
 //   scenevote                  the scenes
 //   scenevote --w141 < trace   the W-141 flips (adreno830/tests/replay_w141.py writes the trace)
-// cc -std=c11 -O1 -c ../../adreno830/platform/sm8750/Sm8750Tsens.c -o "$(dirname /tmp/scenevote)/sv_tsens.o" && D="$(dirname /tmp/scenevote)" && sed -n '/^knobs::Table gGpuKnobs/,/^\/\/ The GPU.s idle policy/p' ../PianoA830.cpp > "$D/sv_knobs.inc" && sed -n '/^IOReturn ceilingSet(uintptr_t client, uintptr_t khz)$/,/^}/p' ../PianoA830.cpp > "$D/sv_ceiling.inc" && sed -n '/^volatile uint32_t gLowCapMhz/,/^}/p' ../PianoA830.cpp > "$D/sv_policy.inc" && sed -n '/^bool selectGpuKnobs/,/^}/p' ../PianoA830.cpp > "$D/sv_select.inc" && sed -n '/^    uint32_t lowCap = bootArg/,/^    registerGpuPowerPolicy/p' ../PianoA830.cpp > "$D/sv_start.inc" && sed -n '/isEqualTo("piano-gpu-power-state")/,/^  }$/p' ../PianoA830.cpp > "$D/sv_report.inc" && sed -n '/^  board.input_floor_mhz = /p' ../PianoA830Board.cpp > "$D/sv_board.inc" && c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$D" -I.. -Ihost-include -I../../adreno830 -I../../adreno830/tests -I../../adreno830/platform/sm8750 -I../../../include scenevote.cpp ../../adreno830/A830Dcvs.cpp ../../adreno830/A830PowerState.cpp ../../adreno830/A830Recovery.cpp "$D/sv_tsens.o" -o /tmp/scenevote && /tmp/scenevote
+// cc -std=c11 -O1 -c ../../adreno830/platform/sm8750/Sm8750Tsens.c -o "$(dirname /tmp/scenevote)/sv_tsens.o" && D="$(dirname /tmp/scenevote)" && sed -n '/^knobs::Table gGpuKnobs/,/^\/\/ The GPU.s idle policy/p' ../PianoA830.cpp > "$D/sv_knobs.inc" && sed -n '/^IOReturn ceilingSet(uintptr_t client, uintptr_t khz)$/,/^}/p' ../PianoA830.cpp > "$D/sv_ceiling.inc" && sed -n '/^volatile uint32_t gLowCapMhz/,/^}/p' ../PianoA830.cpp > "$D/sv_policy.inc" && sed -n '/^bool selectGpuKnobs/,/^}/p' ../PianoA830.cpp > "$D/sv_select.inc" && sed -n '/^    uint32_t lowCap = bootArg/,/^    registerGpuPowerPolicy/p' ../PianoA830.cpp > "$D/sv_start.inc" && sed -n '/isEqualTo("piano-gpu-power-state")/,/^  }$/p' ../PianoA830.cpp > "$D/sv_report.inc" && c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$D" -I.. -Ihost-include -I../../adreno830 -I../../adreno830/tests -I../../adreno830/platform/sm8750 -I../../../include scenevote.cpp ../../adreno830/A830Dcvs.cpp ../../adreno830/A830PowerState.cpp ../../adreno830/A830Recovery.cpp "$D/sv_tsens.o" -o /tmp/scenevote && /tmp/scenevote
 #include "A830PowerFakes.h"
 #include "A830QualificationTop.h"
-#include "PianoGpuDisplayActivity.h"
 #include "PianoGpuCeiling.h"
 #include "PianoGpuInputs.h"
 #include "PianoGpuKnobs.h"
-#include "../../../NativeGopDisplay/GopLateBoost.h"
 #include "../../../PianoThermal/Envelope.h"
 #include <algorithm>
 #include <cstdarg>
@@ -72,13 +70,6 @@ IOReturn powerReport(void *param1, void *param2, void *param3, void *param4)
 #include "sv_report.inc"
   return kIOReturnUnsupported;
 }
-uint32_t boardFloor()
-{
-  struct { uint32_t input_floor_mhz = 607; } board;   // Adreno830Board.h's default
-#include "sv_board.inc"
-  return board.input_floor_mhz;
-}
-
 // ---- the scene --------------------------------------------------------------------------------------------------------------------
 constexpr Adreno830Level bin2[] = PIANO_GPU_BIN2_LEVELS;
 constexpr uint32_t ddr[] = PIANO_GPU_DDR_KBPS;
@@ -138,17 +129,14 @@ void boot(const Scene &scene, bool recovers = false, uint8_t slumber = A830Slumb
   gGpuKnobLock = &knobLock;
   readGpuKnobs();
   startPolicy();
-  // The daily policy's governor (Adreno830Start.cpp): KGSL's 10 ms windows, the whole bin-2 table, 222 MHz under demand.
+  // The daily policy's governor (Adreno830Start.cpp): the whole bin-2 table, 222 MHz under demand.
   A830DcvsConfig c;
-  c.qualificationR3b = c.kgsl = c.acd = c.maxGiven = true;
+  c.qualificationR3b = c.acd = c.maxGiven = true;
   c.qualification607 = recovers;
   c.maxLevel = 14; c.maxMhz = 1100; c.minMhz = 222; c.initialLevel = 2;
-  c.windowMs = 10; c.idleMs = 80; c.sustainKhz = 0; c.wakeBoostKhz = 0;
-  c.inputFloorKhz = boardFloor() * 1000;
   A830DcvsOps ops = gDcvsOps;
   ops.qualificationThermal = [](void *) -> uint64_t { return 1ull << 40 | 14; };
   CHECK(!dcvs.init(c, table, gIo, gPowerEnv, ops, &power, &recovery, nullptr) && !dcvs.start());
-  adreno830_dcvs_set_display_bound(gEnv.now);   // a830-dcvs-display-bound, on by default
   applyGpuLiveKnobs();
   CHECK(scene.report() == kIOReturnSuccess);
 }
@@ -164,13 +152,13 @@ struct Run {
 };
 uint32_t mhzNow() { return power.votedLevel() ? table.levels[power.votedLevel() - 1].khz / 1000 : 0; }
 
-// The GPU executes `plan` in order at the voted clock; the display's late-fence request (GopLateBoost.h) and `at` act on it.
+// The GPU executes `plan` in order at the voted clock; the display reports each frame (A830Dcvs::noteFenceDeadline) and `at` acts on it.
 template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
 {
   Run r;
   const uint64_t start = gEnv.now, dt = 50'000;
   std::deque<Frame> queue;
-  goplateboost::State lateBoost;
+  uint64_t busySince = 0;
   uint64_t next = start;
   unsigned wakes = gEnv.wakes;
   size_t n = 0;
@@ -184,7 +172,8 @@ template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
       f.fence = ++gOps.lastSubmitted;
       dcvs.noteSubmit();
       power.release();
-      dcvs.noteFenceDeadline(f.fence, start + f.due);
+      if (queue.empty()) busySince = gEnv.now;
+      dcvs.noteFenceDeadline(f.fence, start + f.due, vsync);
       queue.push_back(f);
     }
     if (gEnv.wakes != wakes || gEnv.now >= next) next = dcvs.serviceTick(gEnv.now);
@@ -200,7 +189,7 @@ template <class At> Run play(std::vector<Frame> plan, uint64_t span, At at)
       busy += need; left -= need;
       const uint64_t done = t + dt - uint64_t(left);
       ++r.frames; r.late += done > f.due;
-      if (goplateboost::decide(lateBoost, 607, done - f.at, true, start + done)) adreno830_dcvs_boost(607, goplateboost::kHoldMs);
+      gOps.runs[f.fence] = {busySince, start + done};
       gOps.retired = f.fence;
       queue.pop_front();
     }
@@ -239,7 +228,6 @@ void testModes()
             boot(s);
             const uint32_t top = mode == 1 ? 342 : 1100;
             EXPECT(gCeiling.effective == (mode == 1 ? 342'000u : 0u), "%s at %d %%: ceiling %u kHz", name(s), soc, gCeiling.effective);
-            EXPECT(!dcvs.inputFloor() && !dcvs.acFloor(), "%s at %d %%: floors %u/%u kHz", name(s), soc, dcvs.inputFloor(), dcvs.acFloor());
             const Run load = play(flood(), 400 * ms);
             EXPECT(load.highest == top, "%s at %d %%: a saturated GPU reached %u MHz", name(s), soc, load.highest);
             const auto levels = [&] { for (const auto &l : bin2) if (l.khz / 1000 == top) return true; return false; };
@@ -266,9 +254,10 @@ void testLowBattery()
 {
   for (const int soc : {80, 29, 5}) {
     boot(Scene{.soc = soc});
+    play({}, 1'000 * ms);
     const Run r = play(frames(2700, 5, 1, 120, 120), 5'000 * ms);
     std::printf("gesture at %2d %%         %4u frames, %u late, %4.0f MHz on average\n", soc, r.frames, r.late, r.mhz());
-    EXPECT(r.late <= 1, "Automatic at %d %%: %u late of %u", soc, r.late, r.frames);   // the first frame after a quiet second
+    EXPECT(!r.late, "Automatic at %d %%: %u late of %u", soc, r.late, r.frames);   // nor the first frame after a quiet second
   }
 }
 
@@ -306,7 +295,7 @@ void testSwitch()
 }
 
 // Two frames in flight, their fences overlapping, and Low Power chosen between them: the vote stays under the ceiling at once and the
-// deadline request of the later frame ends with its fence.
+// ask of the later frames ends with their windows.
 void testOverlap()
 {
   Scene s;
@@ -319,13 +308,13 @@ void testOverlap()
     if (t > 501 * ms) above = std::max(above, mhzNow());
   });
   EXPECT(r.frames == 120 && r.highest >= 389 && above <= 342, "%u frames, %u MHz before, %u MHz after Low Power", r.frames, r.highest, above);
-  // Overlapping one-shot fences: the display OPP is held for the pending ones and is gone once both have retired.
+  // Two overlapping frames after a pause start at the resume clock, and nothing of it is left once both are done.
   s.low = false;
   boot(s);
   const Run idle = play({}, 200 * ms);
   EXPECT(idle.highest == 222, "%u MHz without work", idle.highest);
   play({{ms, 9 * ms, 1000}, {2 * ms, 12 * ms, 1000}}, 13 * ms);
-  EXPECT(dcvs.stats().deadlineBoosts, "no onset request");
+  EXPECT(dcvs.stats().resumes, "no resume");
   const Run after = play({}, 1'000 * ms);
   EXPECT(mhzNow() == 222 && after.share607() < 60, "%u MHz, %.1f %% at 607 MHz or more after both fences", mhzNow(), after.share607());
 }
@@ -342,13 +331,13 @@ void testFailedVote()
     EXPECT(dcvs.stats().voteFailures == 1 && recovery.stats().recoveries == 1 && !recovery.lost(), "%u failures, %u recoveries",
            dcvs.stats().voteFailures, recovery.stats().recoveries);
     EXPECT(r.highest <= top && r.frames >= 200, "%u MHz, %u frames", r.highest, r.frames);
-    EXPECT(!dcvs.inputFloor() && !dcvs.acFloor(), "floors %u/%u kHz after the recovery", dcvs.inputFloor(), dcvs.acFloor());
     CHECK(s.report() == kIOReturnSuccess);   // PianoThermal's next report, 10 s apart at the most
     EXPECT(gCeiling.effective == (low ? 342'000u : 0u), "%u kHz", gCeiling.effective);
   }
 }
 
-// Slumber: a wake votes the demand floor, not a mode's floor; a mode chosen while the GPU sleeps is in the wake's own vote.
+// Slumber: a wake votes the resume clock, and the floor again when no work came of it; a mode chosen while the GPU sleeps is in the
+// wake's own vote.
 void testSlumber()
 {
   Scene s{true, true};
@@ -370,7 +359,9 @@ void testSlumber()
   CHECK(power.enterSlumber(A830SlumberCxKeep) == kIOReturnSuccess);
   CHECK(!power.acquire());
   power.release();
-  EXPECT(mhzNow() == 222, "woke at %u MHz", mhzNow());
+  EXPECT(mhzNow() == 734, "woke at %u MHz", mhzNow());
+  play({}, 500 * ms);
+  EXPECT(mhzNow() == 222, "%u MHz without work after the wake", mhzNow());
 }
 
 // `interval panel-tick busy-permille` rows in 12 runs, each ended by 0 0 0. The trace has no per-frame GPU time: a frame's work is the

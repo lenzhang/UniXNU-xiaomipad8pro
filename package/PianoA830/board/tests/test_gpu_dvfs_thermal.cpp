@@ -71,15 +71,12 @@ void boot(uint32_t maxMhz = 1100, uint8_t skinTable = 1)
   guard.thermal().skinTable = skinTable;
 
   A830DcvsConfig config;
-  config.qualificationR3b = config.qualification607 = config.kgsl = config.acd = true;
+  config.qualificationR3b = config.qualification607 = config.acd = true;
   config.maxGiven = true;
   config.maxLevel = 14;
   config.maxMhz = maxMhz;
   config.minMhz = 222;
   config.initialLevel = 1;
-  config.windowMs = 10;
-  config.idleMs = 80;
-  config.sustainKhz = 0;
   A830DcvsOps ops = gDcvsOps;
   ops.qualificationService = [](void *, uint64_t now) { guard.checkLease(now); };
   ops.qualificationThermal = [](void *) { return guard.thermalSnapshot(); };
@@ -1141,10 +1138,9 @@ void testEnvelope()
               "tighter than the old 607 MHz floor at %u points; against the docked table (table 1), rising: higher at %u points, equal at %u, lower at %u\n",
               sweep.size(), newFloor, higher, equal, lower);
 
-  // 2. the ceiling holds against a floor and a boost at the top
+  // 2. the ceiling holds against a saturated GPU and a boost at the top
   sensors.setSkin(30000);
   expectThermalVote(14);
-  dcvs.setAcFloor(1100000);
   sensors.setSkin(48000);
   expectThermalVote(9);
   dcvs.requestBoost(1100000, 1000);
@@ -1162,7 +1158,6 @@ void testEnvelope()
   expectThermalVote(9);   // the ceiling leaves under 46 C
   sensors.setSkin(45999);
   expectThermalVote(11);
-  dcvs.setAcFloor(0);
   for (unsigned i = 0; i < 12; ++i) sensors.tick();   // the boost's hold ends
 
   // 3. a skin fault on the envelope: 734 (the ceiling rung); a fresh reading releases

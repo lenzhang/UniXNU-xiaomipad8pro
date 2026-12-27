@@ -83,7 +83,6 @@
 #include "DpuFlipKernel.h"
 #include "DpuDpKernel.h"
 #include <PianoPowerContract.h>   // piano-dark-idle bit 0 (pianopower::DarkIdle) and the scan-out the GPU's DDR vote follows
-#include <PianoGpuDisplayActivity.h>
 
 using namespace pianodpu;
 using namespace pianodpu::slices;
@@ -2355,7 +2354,6 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     }
     IOLockLock(gLock);
     const uint64_t t = nowUs();
-    if (gS.idle.displayOn() && adreno830_dcvs_display_bound()) adreno830_dcvs_display_activity(t * 1000);
     if (gS.idle.input(t / 1000)) {
       gS.wake = true;
       IOLockWakeup(gLock, &gS, false);
@@ -2373,7 +2371,6 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     }
     IOLockLock(gLock);
     const uint64_t t0 = nowUs();
-    if (!on && adreno830_dcvs_display_bound()) adreno830_dcvs_display_activity(0);
     // piano-dark-idle: the display-off mode ends with the display (the slot reports lit after the wait for 120 Hz below)
     const bool darkIdleBack = on && gDarkIdle.phase() != pianodark::kLit;
     if (darkIdleBack) gS.idle.setDarkIdle(false);
@@ -2419,14 +2416,12 @@ bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p
     else ++gS.swapCalls;
     if (!gIdleRefusal) {
       const uint64_t t = nowUs();
-      bool litBurst = false;
       const bool raise = cursorOnly ? gS.idle.cursor(t / 1000)
-                                    : gS.idle.frame(t / 1000, adreno830_dcvs_display_bound() ? &litBurst : nullptr);
+                                    : gS.idle.frame(t / 1000);
       if (raise) {
         gS.wake = true;
         IOLockWakeup(gLock, &gS, false);
       }
-      if (litBurst) adreno830_dcvs_display_activity(t * 1000);
     }
     const bool wake = cursorOnly ? false : gS.policy.swap(nowMs());
     if (wake) {

@@ -15,8 +15,6 @@ namespace idle {
 // select a lit policy. Activity goes to the panel IRQ gate unconditionally.
 constexpr unsigned kBitDark = 1u, kBitsAll = 15u;
 constexpr unsigned kHighHz = modes::kInheritedModeHz;   // published rate of the dark worker's 120 Hz profile
-constexpr unsigned kBurstFrames = 2;
-constexpr uint32_t kBurstWindowMs = 250;
 // Keep the existing one-second swap count for diagnostics only.
 constexpr uint32_t kContentWindowMs = 1000;
 constexpr unsigned kContentRing = 66;
@@ -84,18 +82,12 @@ class Controller {
   bool armed() const { return armed_; }
   void holdFixed(unsigned hz) { armed_ = false; hz_ = hz; }
 
-  // Swaps also supply the GPU's lit burst signal. Cursor-only presents
-  // count separately and never enter the GPU's composition history.
-  bool frame(uint64_t nowMs, bool *litBurst = nullptr)
+  // Cursor-only presents count separately (cursor()).
+  bool frame(uint64_t nowMs)
   {
     ++frames_;
     cring_[chead_] = nowMs;
     chead_ = (chead_ + 1) % kContentRing;
-    ring_[head_] = nowMs;
-    head_ = (head_ + 1) % kBurstFrames;
-    if (count_ < kBurstFrames) ++count_;
-    const bool burst = count_ >= kBurstFrames && nowMs - ring_[head_] <= kBurstWindowMs;   // ring_[head_]: the oldest of the last N
-    if (litBurst) *litBurst = displayOn_ && burst && ring_[head_] > displayMs_;
     lastWhy_ = Reason::frame;
     return armed_ && displayOn_ && hz_ != kHighHz;
   }
@@ -164,8 +156,6 @@ class Controller {
   bool armed_ = false, broken_ = false, displayOn_ = true, darkIdle_ = false;
   uint64_t displayMs_ = 0, lastInput_ = 0;
   Reason lastWhy_ = Reason::none;
-  uint64_t ring_[kBurstFrames] = {};
-  unsigned head_ = 0, count_ = 0;
   uint64_t cring_[kContentRing] = {};
   unsigned chead_ = 0;
   uint64_t frames_ = 0, cursors_ = 0, inputs_ = 0;

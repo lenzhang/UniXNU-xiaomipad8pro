@@ -23,7 +23,7 @@ def package(name, stems, suffix='cpp'):
         NATIVE[f'package/{name}/tests/{stem}_host.{suffix}'] = name
 
 
-package('NativeGopDisplay', 'gop_color_block gop_dp_head gop_frame_info gop_gpu_presenter gop_late_boost '
+package('NativeGopDisplay', 'gop_color_block gop_dp_head gop_frame_info gop_gpu_presenter '
         'gop_swapinfo_hold gop_timed_present gop_vblank_teardown gop_video_role '
         'gop_power_shot_model gop_vbl_nightshift_stress')
 package('PianoDpu', 'dpu_dp_scanout dpu_dp_smmu dpu_flip_ring dpu_initial_mode dpu_vblank_client '

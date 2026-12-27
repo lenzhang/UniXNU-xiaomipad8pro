@@ -74,7 +74,7 @@ The pinned Ubuntu OPP table matches these frequency/corner/nominal-bandwidth fac
 including the separate 900 MHz bandwidth row for a 900 MHz maximum SKU. It does not encode our three bus bounds per point.
 
 [PianoGpuAndroidPreset.h](../../package/include/PianoGpuAndroidPreset.h), `kAndroidCurve`, `presetActive`, supplies the
-default active-driver curve: R3b daily/fullopp, governor 2, fused table, max level 14, 1100 MHz maximum, **222 MHz demand
+default active-driver curve: R3b daily/fullopp, fused table, max level 14, 1100 MHz maximum, **222 MHz demand
 floor**, ACD enabled, HFI profile options 0, rails enabled and host DDR boot/floor 11. Thus 160 MHz exists and remains the
 safety floor even though ordinary preset demand starts at 222 MHz. Any explicitly supplied preset argument disables the
 whole preset; partial experimental arguments cannot be assumed to inherit the other defaults.
@@ -161,33 +161,32 @@ provide synchronized aggregate CX/MX corner readings at 1050 or 1100 MHz.
 
 ## Closed-loop path and guard ownership
 
-The demand loop is in [A830Dcvs.cpp](../../package/PianoA830/adreno830/A830Dcvs.cpp), `window`, `decide`, `wanted`,
-`ceiling`, `steer`, `vote`, `serviceTick`. `Adreno830Start.cpp` configures governor 2 with **10 ms timer windows**, an
-**80 ms idle rule**, and a **734 MHz sustain cap** (`A830DcvsConfig::KgslSustainKhz`; `sustainKhz=0` until 2026-12-20). The GMU busy-counter delta and elapsed
-window produce busy permille. Demand is current kHz × busy / 750. At 900 permille busy the upward decision asks for at least
-two levels, with a 1.25 demand margin; ordinary increases use 1.10. Decreases require 4 windows, or 6 after a raise, with
-the configured down margin. The accumulated 50 ms busy-burst rule can request the top. Input/wake/launch floors remain
-requests under every ceiling. These constants are native KGSL-style behavior, not proof of an identical stock governor.
-Since 2026-12-20 (smooth-1220 round 4) a raise from these rules stops at 734 MHz; 12 saturated windows in a row (>= 90 % busy at
-734 MHz or above) lift that limit by one level, so a saturating load climbs 734 -> 1,100 MHz stepwise, 640 ms from its first
-saturated window in the host replay. Before it, one saturated window from >= 660 MHz reached the top and the one-level-per-60 ms way
-down held pad1's Apps grid (WindowServer-bound, ~15 fps, ~22 % busy) at 967-1,100 MHz; capped at 734 MHz it ran 14.8 fps against
-15.5 with the hottest CPU 10 C cooler. `machdep.piano_gpu_busy`'s `boosts:` line counts the up rule's raises (`up_jumps`) and
-the ones the cap cut (`up_held`).
+The demand loop is [A830Governor.h](../../package/PianoA830/adreno830/A830Governor.h), upstream's (yzddmr6/onepluspad-2pro-macos,
+`A830Governor.UPSTREAM`), closed by `A830Dcvs::window` every **16 ms** while the GPU has work. It asks for the lowest clock that keeps
+up: the highest ask of the last six windows, each the larger of
+- **work**: the window's busy cycles at 75 % of the clock; twice the clock when the window was 90 % busy or more;
+- **frames**: the clock at which each frame of the display was done for its refresh, with 10 %. Slow frames (eight in a row 1.5 periods or
+  more apart, the GPU less than half busy: a video) get a whole refresh and count as work at 45 %. After eight late frames that a higher
+  clock did not bring in time, frames get a refresh more for a second.
 
-The display-bound rule (`machdep.piano_gpu_dcvs_display_bound`, on by default) is a light floor only since 2026-12-20: at
-at least the display floor - the first OPP at or above 550 MHz whose DDR vote reaches 10.7 GB/s, 734 MHz (GMU level 9) on
-piano's table - while a window is 3 % busy or more, with its 410 ms idle extension.
-Until then a window within 250 ms of display activity also jumped to the top clock at 3 % busy and lifted the sustain limit,
-which held the Apps grid at 1,100 MHz between its bursts on pad1 (`why=top`, 17-20 % busy). Neither KGSL's msm-adreno-tz
-nor drm/msm's simple_ondemand has such a jump. A load now reaches the top through the rules above only: a saturated one
-from its first window (the wake goes to the ceiling), by host trace `testDisplayBoundBenchmark` and `testDisplayBoundDesktop`
-in [test_a830dcvs.cpp](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp). The CPU floor that follows the GPU's load is
+After 64 ms without work the clock goes to the floor and the timer stops; the next work starts at twice its last ask and at least
+700 MHz (734 MHz on piano's table) for one window. The floor under work is 222 MHz (`piano-gpu-dcvs-min`), 160 MHz while an idle desktop
+has nothing to show. A vote the GMU refuses is asked again by a later window, one it does not answer goes to the recovery. Every ceiling
+of the next sections bounds every ask.
+
+One display's frames count ([NativeGopDisplay](native-gop-display.md)): of the lit ones the fastest, the panel of two equals. It names
+each frame's fence and the refresh it is for as it programs it (`piano-gpu-fence-deadline`); once that fence is done `A830Fence::ran` knows
+since when the ring had been busy and when the work ended. The DDR vote is the one of the voted level, `machdep.piano_gpu_busy`'s `frames:` line has the counts since boot. The KGSL step
+table (`piano-gpu-governor`), the display floor of a busy window (`piano_gpu_dcvs_display_bound`), the fence deadline boost
+(`piano_gpu_deadline_boost`), the input and AC floors and the late-frame boost (`native-gop-display-late-boost`) are gone with their
+switches. Tests: [test_gpudesk.cpp](../../package/PianoA830/adreno830/tests/test_gpudesk.cpp),
+[test_a830dcvs.cpp](../../package/PianoA830/adreno830/tests/test_a830dcvs.cpp) and, for the election and the report,
+[test_gop_frame_clock.py](../../package/NativeGopDisplay/tests/test_gop_frame_clock.py). The CPU floor that follows the GPU's load is
 [section 17 of thermal.md](thermal.md#17-the-gpu-active-cpu-floor-machdeppiano_cpufreq_gpu_floor-2026-12-16-updated-2026-12-17-and-2026-12-20).
 
 ```text
-Metal submissions + GMU busy counter
-  -> demand policy / boost request
+Metal submissions + GMU busy counter + the display's finished frames
+  -> A830Governor / touch boost
   -> minimum of knob-and-ACD, thermal snapshot, external slots, boost cap
   -> power-state qualification/lease clamp
   -> clamp again after power lock and immediately before HFI enqueue
@@ -503,7 +502,7 @@ available source or published capture does not establish the property. No status
 | Host rail and bandwidth ownership | `ours-OK` | `Adreno830Start.cpp::stagePower`, `stageSecureCx`, `gmuStartOnce`; `Sm8750Rpmh.c::Sm8750RpmhHostRails` and `Sm8750RpmhHostDdr`; S1 host MX/CX, S2 host CNOC and DDR, and the S5 floor handoff. |
 | ACD handshake and ACD-off ceiling | `ours-OK` | `A830Hfi.cpp::A830Hfi::start`, `acdLocked`; `A830Dcvs.cpp::setAcd`; no ACD means ≤ 734 MHz. |
 | Physical voltage, frequency, DDR service and transient current margin at each newly qualified tier | `unknown` | AOP, RPMh and GMU ACKs establish acceptance of the encoded votes. S2 reads `SW_FUSE_FREQ_LIMIT_STATUS` for diagnostics. The capture still needs physical clock and margin evidence, including any independent silicon/firmware clamp. |
-| Demand measurement and bounded request | `ours-OK` | `A830Dcvs.cpp::window`, `decide`, `wanted`; `Adreno830Start.cpp::stageDcvs` configures governor 2. |
+| Demand measurement and bounded request | `ours-OK` | `A830Governor.h`, `A830Dcvs.cpp::window`, `noteFrame`, `wanted`. |
 | Independent clients cannot clear each other's ceiling | `ours-OK` | `PianoGpuCeiling.h::CeilingSlots::set`; `PianoA830.cpp::ceilingSet`; thermal slot 0 / profile slot 1. |
 | Cap remains across wake, power-lock waits and HFI enqueue | `ours-OK` | `A830PowerState.h::limitQualification`; `A830Dcvs.cpp::vote`; `A830Hfi.cpp::perfVoteLocked`. |
 | Eight-zone die guard and two advancing board rounds | `ours-OK` | `A830R3bThermal.h::tick`; `A830Qualification.h::tickR3b`; `Adreno830Start.cpp::qualificationThread`. |

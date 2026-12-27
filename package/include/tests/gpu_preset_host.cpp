@@ -24,7 +24,7 @@ int main()
   CHECK(presetActive(get, &none, 2) && !presetActive(get, &none, 1) && !presetActive(get, &none, 0));
   CHECK(presetArg(get, &none, 2, "piano-gpu-fullopp", 0) == 1 && presetArg(get, &none, 2, "piano-gpu-maxlevel", 0) == 14 &&
         presetArg(get, &none, 2, "piano-gpu-dcvs-max", 342) == 1100 && presetArg(get, &none, 2, "piano-gpu-dcvs-min", 160) == 222 &&
-        presetArg(get, &none, 2, "piano-gpu-governor", 0) == 2 && presetArg(get, &none, 2, "piano-gpu-hfi", 7) == 1);
+        presetArg(get, &none, 2, "piano-gpu-hfi", 7) == 1);
   bool given = false;
   CHECK(presetArg(get, &none, 2, "piano-gpu-dcvs-max", 342, &given) == 1100 && given);
   CHECK(presetArg(get, &none, 1, "piano-gpu-dcvs-max", 342, &given) == 342 && !given);   // survey only: no preset
@@ -46,7 +46,7 @@ int main()
   for (unsigned i = 0; i < kAndroidCurveCount; ++i) {
     CHECK(!std::strncmp(kAndroidCurve[i].name, "piano-gpu-", 10) && presetEntry(kAndroidCurve[i].name) == &kAndroidCurve[i]);
   }
-  CHECK(kAndroidCurveCount == 15 && !presetEntry("piano-gpu-android-curve") && !presetActive(nullptr, nullptr, 2));
+  CHECK(kAndroidCurveCount == 14 && !presetEntry("piano-gpu-android-curve") && !presetActive(nullptr, nullptr, 2));
   if (gFails) return 1;
   std::printf("gpu_preset_host: all passed (%u checks)\n", gChecks);
   return 0;

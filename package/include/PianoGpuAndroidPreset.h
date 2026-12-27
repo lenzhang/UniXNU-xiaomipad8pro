@@ -15,7 +15,7 @@ struct PresetArg {
   uint32_t value;
 };
 inline constexpr PresetArg kAndroidCurve[] = {
-    {"piano-gpu-r3b", 1},        {"piano-gpu-daily", 1},     {"piano-gpu-fullopp", 1},     {"piano-gpu-governor", 2},
+    {"piano-gpu-r3b", 1},        {"piano-gpu-daily", 1},     {"piano-gpu-fullopp", 1},
     {"piano-gpu-profile", 1},    {"piano-gpu-speedbin", 1},  {"piano-gpu-dcvs", 1},        {"piano-gpu-maxlevel", 14},
     {"piano-gpu-dcvs-max", 1100}, {"piano-gpu-dcvs-min", 222}, {"piano-gpu-acd", 1},        {"piano-gpu-hfi", 1},
     {"piano-gpu-rails", 1},      {"piano-gpu-ddr", 11},      {"piano-gpu-ddr-floor", 11}};

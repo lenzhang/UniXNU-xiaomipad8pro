@@ -619,26 +619,11 @@ void latchLimit()
 
 }  // namespace
 
-static void displayActivityBurst()
-{
-  Controller c;
-  bool burst = true;
-  CHECK(!c.frame(100, &burst) && !burst);
-  CHECK(!c.frame(350, &burst) && burst);
-  CHECK(!c.frame(601, &burst) && !burst);
-  c.display(false, 602);
-  CHECK(!c.frame(610, &burst) && !burst);
-  c.display(true, 615);
-  CHECK(!c.frame(618, &burst) && !burst);
-  CHECK(!c.frame(626, &burst) && burst);
-}
-
 int main()
 {
   pianodpu::testram::bind();   // the probed PA domain, before any page is offered to a window
   family();
   litHasOneOwner();
-  displayActivityBurst();
   darkThenOnBeforeBacklight();
   darkIdleMode();
   settingsMidState();

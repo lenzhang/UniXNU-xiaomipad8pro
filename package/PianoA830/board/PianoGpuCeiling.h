@@ -70,8 +70,7 @@ struct CeilingSlots {
 //   state           power, or High Power on battery); neither the supply nor the state of charge moves the GPU's clock.
 // Until 2026-12-27 kPowerFloor held 607 MHz through every submission stream, a second 607 MHz input floor did so in all states, and a
 // battery under 30 % got the Low Power ceiling in every mode. On pad1 607 MHz alone was 54..61 % of the time at 2.8..3.9 % busy
-// (2026-12-22). What a late frame needs comes from its own signals: the fence deadline (A830Dcvs::checkDeadlineBoost), the display's
-// late-fence request (GopLateBoost.h) and the display floor of a window with work in it (A830Dcvs::decide).
+// (2026-12-22). What a frame needs in time it asks for itself (A830Governor::frame).
 // The ceiling's level comes from one model of the compositor's fence wait: a light desktop's frame took 7.4 ms from WindowServer's
 // heartbeat to the flush at 222 MHz (installed line, fence wait 7-9 ms); with about 1 ms that does not scale with frequency and 0.5 ms
 // of the display worker's 1 ms fence poll: wait = 1.5 + 6.4 x 222 / MHz ms (powerFenceUs).

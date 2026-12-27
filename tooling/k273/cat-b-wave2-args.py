@@ -57,8 +57,8 @@ Deliberately NOT on the line:
                                     (docs/BACKLOG-hardware.md B4a/B4c) and the reader itself pins the
                                     rule (PianoPower.cpp:139, "the owner rule: it never does"). Opt-in
                                     per charge-qualification run only, never a daily/wave token.
-  machdep.piano_gpu_ext_inflight, machdep.piano_data_zero_copy=2,
-  native-gop-display-late-boost     live sysctls (or later tokens) of the perf-booster promotion order;
+  machdep.piano_gpu_ext_inflight, machdep.piano_data_zero_copy=2
+                                    live sysctls (or later tokens) of the perf-booster promotion order;
                                     this profile ships their boot-side enabler (piano-gpu-irq=1) only.
   piano-sleep-* and the other M2 pins   the M2 profile owns them; nothing is re-touched here.
 
