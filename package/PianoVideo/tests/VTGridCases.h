@@ -34,75 +34,32 @@ using Bytes=std::vector<uint8_t>;
 using Pixels=e2host::EncoderSurfaceFixture;
 constexpr uint32_t ID=79;
 static unsigned accepted,terminals,refused;
-struct Pool : IOService {
-  struct Target {
+struct Pool {
+  // One client task and its canvas.
+  struct Target : SurfaceTask {
     Pixels pixels;
-    Pixels::Record record;
-    std::atomic<unsigned> held{0},locks{0},lookups{0},invalidates{0},releases{0};
-    bool deny=false,change=false,failLock=false;
-    unsigned pauseAt=0;
+    surfacemodel::Surface kernel;
+    std::atomic<unsigned> releases{0};
+    bool deny=false;
+    std::atomic<int> pauseAt{-1};   // a surfacemodel::Step
     WorkerSleepGate gate;
     explicit Target(unsigned depth=8):
-      pixels(333,251,depth==8?cc("420v"):cc("x420"),64,depth==10,true),
-      record(pixels.record(ID)){
+      pixels(333,251,depth==8?cc("420v"):cc("x420"),64,depth==10,true){
       std::fill(pixels.bytes.begin(),pixels.bytes.end(),0x5c);
+      kernel.back(pixels.bytes.data(),pixels.bytes.size());
+      pixels.describe(kernel.layout);
+      kernel.step=[this](surfacemodel::Step step){
+        if(step==surfacemodel::Step::Release)++releases;
+        if(int(step)==pauseAt)gate.pause();
+      };
     }
+    surfacemodel::Surface *surface(uint32_t id) override {return id==ID&&!deny?&kernel:nullptr;}
     void drained() const {
-      assert(!held&&!locks&&lookups==invalidates&&lookups==releases);
+      assert(!kernel.held&&!kernel.locked&&kernel.lookups==releases&&kernel.locks==kernel.unlocks);
     }
-    ~Target(){drained();}
+    ~Target() override {drained();}
   };
-  struct Connection : IOUserClient {
-    Target &t;
-    bool handle=false,buffer=false,locked=false;
-    explicit Connection(Target &target):t(target){}
-    IOReturn callExternalMethod(uint32_t op,IOExternalMethodArguments *a) override {
-      if(op==2||op==3){
-        const auto &args=*static_cast<const pianovideo::vtsurface::WriteRequest *>(a->structureInput);
-        assert(args.id==ID&&!args.options&&handle&&buffer);
-        if(op==2){
-          assert(!locked);
-          if(t.failLock)return kIOReturnNoMemory;
-          locked=true;++t.locks;
-        }else{
-          assert(locked&&a->structureOutputSize==4);
-          locked=false;--t.locks;
-        }
-      }else{
-        assert(a->scalarInputCount==1);
-        if(op==4){
-          if(t.deny||*a->scalarInput!=ID)return kIOReturnBadArgument;
-          assert(!handle&&!buffer);
-          handle=buffer=true;++t.held;++t.lookups;
-        }else{
-          assert(!locked&&*a->scalarInput==ID);
-          if(op==56){assert(handle);handle=false;++t.invalidates;}
-          else {assert(op==1&&buffer&&!handle);buffer=false;--t.held;++t.releases;}
-        }
-      }
-      if(op==t.pauseAt)t.gate.pause();
-      if(op==4||op==2){
-        auto record=t.record;
-        if(op==2&&t.change)Pixels::put(record,0x138,t.pixels.planes[1].offset+2);
-        assert(a->structureOutputSize==record.size());
-        memcpy(a->structureOutput,record.data(),record.size());
-      }
-      return 0;
-    }
-    IOReturn clientClose() override {assert(!buffer&&!handle&&!locked);return 0;}
-  };
-  IOReturn newUserClient(task_t task,task_t owner,unsigned,void *,IOUserClient **out) override {
-    assert(task&&owner==task);
-    *out=new Connection(*static_cast<Target *>(task));return 0;
-  }
-  Pool(){
-    assert(!IOService::matchingService);
-    IOService::matchingService=this;IOMemoryDescriptor::allowInOut=true;
-  }
-  ~Pool(){
-    IOService::matchingService=nullptr;IOMemoryDescriptor::allowInOut=false;
-    native.reset();nativeSessionLimit=1;
-  }
+  ~Pool(){native.reset();nativeSessionLimit=1;}
 };
 
 struct Crop {
@@ -150,7 +107,7 @@ struct Peer {
   std::map<uint64_t,unsigned> counts;
   std::vector<uint64_t> pages;
   explicit Peer(unsigned depth=8):target(depth),tile(depth,true,320,240){
-    h.client->task=&target;
+    h.client->task=static_cast<SurfaceTask *>(&target);
     start();
   }
   void start(){
@@ -265,7 +222,7 @@ static void patterns(unsigned depth,bool arm){
     p.receive(cc("dtil"),0,tokens[i]);
     p.expect(expected,tokens[i],regions[i]);
   }
-  assert(p.submit(42)!=0&&target.held==4);
+  assert(p.submit(42)!=0&&target.kernel.held==4);
   assert(p.h.submitFrame(p.h.session()->uuid,123,1)!=0);
   p.h.requestType(cc("dtfi"),31);
   assert(p.submit(123)!=0);
@@ -288,42 +245,44 @@ static void badCanvases(unsigned depth){
   native.reset();native.submitLimit=4;native.copyImages=true;
   Peer p(depth);
   auto &t=p.target;
-  const auto original=t.record;
+  auto &kernel=t.kernel;
+  const auto original=kernel.layout;
+  const auto offset=kernel.offset;
   const auto clean=t.pixels.bytes;
   auto reject=[&](Crop c={},unsigned id=ID){
     assert(p.submit(1,c,1,false,id)!=0);
     assert(!native.submits&&p.h.messages.empty()&&t.pixels.bytes==clean);
-    t.drained();t.record=original;
+    t.drained();kernel.layout=original;kernel.offset=offset;
   };
   reject({},0);reject({},ID+1);
   assert(p.submit(1,{},1,false,ID,ID+1)!=0); // conflicting canvas IDs for a single UUID
-  t.deny=true;reject();t.deny=false;
+  t.deny=true;reject();t.deny=false;         // the surface of another task
   for(Crop c:{Crop{.x=1},Crop{.y=1},Crop{.dx=1},Crop{.dy=1},Crop{.w=0},Crop{.h=0},
               Crop{.w=UINT32_MAX},Crop{.h=INT32_MAX},Crop{.dx=UINT32_MAX},Crop{.dy=252},
               Crop{.dx=334},Crop{.x=14},Crop{.y=12}})reject(c);
-  auto corrupt=[&](unsigned offset,uint64_t value,unsigned size=8){
-    Pixels::put(t.record,offset,value,size);reject();
-  };
-  corrupt(0,UINT64_MAX-32);corrupt(0x58,1,4);corrupt(0x18,ID+1,4);
-  corrupt(0x48,depth==8?cc("x420"):cc("420v"),4);
-  corrupt(0x20,clean.size()-1);corrupt(0x20,UINT64_MAX);
-  corrupt(0x138,t.pixels.planes[0].offset);
-  corrupt(0x120,166);corrupt(0x128,125);
-  for(unsigned plane:{0x88,0x120}){
-    corrupt(plane,UINT64_MAX);corrupt(plane+8,UINT64_MAX);
-    corrupt(plane+0x18,UINT64_MAX-1);corrupt(plane+0x20,UINT64_MAX);
-    corrupt(plane+0x20,depth==8?332:664);
-    corrupt(plane+0x6c,1,1);corrupt(plane+0x30,8,2);
-    if(depth==10){corrupt(plane+0x18,1);corrupt(plane+0x20,779);}
+  auto corrupt=[&](auto &field,uint64_t value){field=std::remove_reference_t<decltype(field)>(value);reject();};
+  auto &v=kernel.layout;
+  corrupt(kernel.offset,UINT64_MAX-32);corrupt(kernel.offset,offset+1);   // the allocation leaves its memory
+  corrupt(v.planes,1);corrupt(v.format,depth==8?cc("x420"):cc("420v"));
+  corrupt(v.size,clean.size()-1);corrupt(v.size,UINT64_MAX);
+  corrupt(v.plane[1].offset,v.plane[0].offset);
+  corrupt(v.plane[1].width,166);corrupt(v.plane[1].height,125);
+  for(auto &plane:{std::ref(v.plane[0]),std::ref(v.plane[1])}){
+    auto &q=plane.get();
+    corrupt(q.width,UINT64_MAX);corrupt(q.height,UINT64_MAX);
+    corrupt(q.offset,UINT64_MAX-1);corrupt(q.stride,UINT64_MAX);
+    corrupt(q.stride,depth==8?332:664);
+    corrupt(q.nonlinear,1);corrupt(q.bytesPerElement,8);
+    if(depth==10){corrupt(q.offset,1);corrupt(q.stride,779);}
   }
-  // Admission refusals leave a working decoder. A changed lock record,
-  // a failed lock and a short source are errors with the original UUID.
+  // Admission refusals leave a working decoder. Memory that cannot be wired
+  // or mapped and a short source are errors with the original UUID.
   unsigned turn=0;
   native.fillRaw=[&](Frame &f){
     p.raw(f);if(++turn==3)f.layout.uvOffset+=2;
   };
   for(unsigned i=1;i<=4;++i){
-    t.change=i==1;t.failLock=i==2;
+    kernel.memory->prepareStatus=i==1?kIOReturnNoMemory:0;kernel.memory->refuseMap=i==2;
     assert(!p.submit(i));p.receive(cc("dtil"),0,i);
     if(i<4){p.terminal(i,kDecodeError,3);assert(t.pixels.bytes==clean);}
     else p.terminal(i);
@@ -355,13 +314,13 @@ static void reversedReturns(){
 static void lookupRace(){
   native.reset();
   Peer p;
-  p.target.pauseAt=4;
+  p.target.pauseAt=int(surfacemodel::Step::Lookup);
   int rc=0;
   std::thread selector([&]{rc=p.submit(1);});
   p.target.gate.wait();
   native.failPoll=1;
   p.h.workerThread.join();
-  assert(p.target.held==1);
+  assert(p.target.kernel.held==1);
   p.target.gate.resume();selector.join();
   assert(rc&&!native.submits&&p.counts.empty());
   p.drained();
@@ -417,7 +376,7 @@ static void ordinarySibling(){
   auto *surface=new TestSurface;
   surface->pooled=true;
   {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;assert(!lookup.held);}
-  IOLockLock(s->lock);s->surfaces=surface;s->surfaceOpens=1;IOLockUnlock(s->lock);
+  h.serve(surface);
   const auto token=h.token(1);
   assert(!p.submit(token)&&!h.submitFrame(s->uuid,token,1));
   waitSubmitted(2);p.receive(cc("dtil"),0,token);
@@ -443,7 +402,7 @@ static void pending(bool fault,bool deadline){
     if(i<=4)p.receive(cc("dtil"),0,i);
   }
   waitSubmitted(4);
-  assert(p.target.held==6);
+  assert(p.target.kernel.held==6);
   p.h.requestType(cc("dtfi"),31);
   if(fault)native.failPoll=1;
   else if(deadline)testClockMs=10901;
@@ -458,22 +417,24 @@ static void pending(bool fault,bool deadline){
   p.drained();
   testClockMs=0;
 }
-// Pause after the loan, at write lock, unlock, invalidate and last release.
+// Pause after the loan, at write lock, unlock and the surface's release.
 // Cancellation fences the callback even when the copy already finished.
-static void cancelAt(unsigned op){
+enum class At {Loan,Lock,Unlock,Release};
+static void cancelAt(At at){
+  using surfacemodel::Step;
   native.reset();native.copyImages=true;native.submitLimit=1;
   Peer p;
-  p.target.pauseAt=op;
-  native.fillRaw=[&](Frame &f){p.raw(f);if(op==0)p.target.gate.pause();};
+  p.target.pauseAt=at==At::Loan?-1:int(at==At::Lock?Step::Lock:at==At::Unlock?Step::Unlock:Step::Release);
+  native.fillRaw=[&](Frame &f){p.raw(f);if(at==At::Loan)p.target.gate.pause();};
   Bytes expected=p.target.pixels.bytes;
   assert(!p.submit(8));p.receive(cc("dtil"),0,8);
   p.target.gate.wait();
-  assert(p.target.held==unsigned(op!=1));
+  assert(p.target.kernel.held==unsigned(at!=At::Release));
   p.h.requestType(cc("dinv"),20);
   p.target.gate.resume();
   p.terminal(8,kDecodeError,3);
   p.receive(cc("dinv"));p.h.workerThread.join();
-  if(op!=0&&op!=2)p.expect(expected,8,{});
+  if(at!=At::Loan&&at!=At::Lock)p.expect(expected,8,{});
   assert(p.target.pixels.bytes==expected);
   p.drained();
 }
@@ -482,7 +443,7 @@ static void loss(bool abandoned){
   Peer p;
   assert(!p.submit(9));p.receive(cc("dtil"),0,9);
   for(unsigned i=0;i<3000&&!native.armed;++i)IOSleep(1);
-  assert(native.armed&&!native.armsDirect&&p.target.held==1);
+  assert(native.armed&&!native.armsDirect&&p.target.kernel.held==1);
   if(abandoned)p.h.closeClient();
   else p.h.requestType(cc("-dec"),20);
   p.h.workerThread.join();
@@ -524,11 +485,11 @@ static void twoClients(){
   // Same session UUID, tile token and ID on both transports.
   assert(!a.submit(77)&&!b.submit(77));waitSubmitted(2);
   a.receive(cc("dtil"),0,77);b.receive(cc("dtil"),0,77);
-  assert(a.target.held==1&&b.target.held==1);
+  assert(a.target.kernel.held==1&&b.target.kernel.held==1);
   a.h.requestType(cc("dinv"),44);
   a.terminal(77,kDecodeError,3);
   a.receive(cc("dinv"));a.h.workerThread.join();
-  assert(a.target.pixels.bytes==original&&b.target.held==1);
+  assert(a.target.pixels.bytes==original&&b.target.kernel.held==1);
   a.drained();
   native.copyFbdBudget=1;
   b.terminal(77);
@@ -550,7 +511,7 @@ static void suite(){
   for(unsigned depth:{8,10})badCanvases(depth);
   reversedReturns();lookupRace();transportErrors();ordinarySibling();
   pending(false,false);pending(true,false);pending(false,true);
-  for(unsigned op:{0,2,3,56,1})cancelAt(op);
+  for(At at:{At::Loan,At::Lock,At::Unlock,At::Release})cancelAt(at);
   loss(false);loss(true);
   reopen();twoClients();dropped(false);dropped(true);
   assert(accepted==terminals);

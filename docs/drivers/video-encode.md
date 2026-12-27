@@ -519,13 +519,11 @@ The required E2 input path is therefore an explicit new contract:
    result/error retires it. RAW input-done releases a private DMA slot;
    `Eemt` retires the guest frame. These fences can occur in either order.
 
-Decode lookup uses IOSurfaceRoot method 4 with a `0xc68` result, validates
-layout, and accounts for invalidate56/release1; it also contains a
-version-specific kernel-surface fallback
-([PianoVideoVTHost.cpp](../../package/PianoVideo/vt/PianoVideoVTHost.cpp):250–325).
-That fallback is not evidence of encode authorization. Avoid importing it
-into E2 without a separate ownership proof. Rejected inputs need bounded
-cleanup and exactly one public error disposition.
+Decode and encode reach a client's surface in one way: `IOSurfaceRoot::lookupSurface` with the task that opened the user
+client ([PianoVideoVTCallerSurface.h](../../package/PianoVideo/vt/PianoVideoVTCallerSurface.h)). A surface that task may
+not see is refused with -12902. The reference, the read-only device lock and the prepared memory are held until the pixels
+are in the RAW slot or, read in place, until the encoder returns them. Rejected inputs need bounded cleanup and exactly one
+public error disposition.
 
 ### Encoded sample delivery, fragmentation, and errors
 

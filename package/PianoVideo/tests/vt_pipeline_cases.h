@@ -20,11 +20,10 @@ static void pipelineCase(const char *scenario){
   const uint32_t originalPark=piano_video_vt_park_ms;
   Harness h(false,webkit?vtclient::Identity{vtclient::Kind::WebKitGpu,true}:vtclient::Identity{});
   native.reset();native.direct=direct;native.plan=0;native.copyImages=!direct;native.submitLimit=100;
-  IOMemoryDescriptor::allowInOut=true;
   {
     std::lock_guard<std::mutex> l(lookup.mutex);
     lookup.proceed=true;lookup.locked=false;
-    lookup.held=lookup.released=lookup.invalidated=lookup.locks=lookup.unlocks=lookup.closed=0;
+    lookup.held=lookup.released=lookup.locks=lookup.unlocks=0;
   }
   wideHeld=webkit;
   const hevcfixture::Fixture hevc(8,true,320,240);
@@ -33,7 +32,7 @@ static void pipelineCase(const char *scenario){
   auto *s=h.session();
   assert(s&&s->workerRunning);
   auto *surfaces=new TestSurface;surfaces->pooled=true;
-  IOLockLock(s->lock);s->surfaces=surfaces;s->surfaceOpens=1;IOLockUnlock(s->lock);
+  h.serve(surfaces);
   assert(h.messages.size()==3&&replyStatus(h)==0);h.messages.clear();
   h.distinctSurfaces=!is("same-surface");h.holdAck=true;
   const auto hevcAU=avcfixture::lengthPrefixed({hevc.slice()});
@@ -199,7 +198,7 @@ static void pipelineCase(const char *scenario){
     }
   }
   assert(native.closes==1&&!native.loans&&!lookup.held&&!lookup.locked&&lookup.locks==lookup.unlocks);
-  IOMemoryDescriptor::allowInOut=false;wideHeld=false;testClockMs=0;
+  wideHeld=false;testClockMs=0;
   std::printf("pipeline %s PASS\n",scenario);
 }
 
@@ -229,7 +228,7 @@ static void pipelineGolden(const char *samplesPath,const char *pixelsPath){
     assert(std::fread(native.raw.data(),stride,height,pixels)==height);
     assert(std::fread(native.raw.data()+l.uvOffset,stride,height/2,pixels)==height/2);
   };
-  IOMemoryDescriptor::allowInOut=true;wideHeld=true;
+  wideHeld=true;
   Harness h(false);h.distinctSurfaces=h.holdAck=true;
   std::vector<uint8_t> reference(active);
   for(unsigned pass=0;pass<3;++pass){
@@ -238,7 +237,7 @@ static void pipelineGolden(const char *samplesPath,const char *pixelsPath){
     assert(h.messages.size()==3&&replyStatus(h)==0);h.messages.clear();
     auto *s=h.session();auto *surfaces=new TestSurface(width,height);
     surfaces->pooled=surfaces->tenBit=true;
-    IOLockLock(s->lock);s->surfaces=surfaces;s->surfaceOpens=1;IOLockUnlock(s->lock);
+    h.serve(surfaces);
     {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;}
     const auto submit=[&](unsigned i){
       assert(!h.submitLargeFrame(s->uuid,h.token(i),i,aus.at(i-1),0,i-1,30,1));
@@ -264,6 +263,6 @@ static void pipelineGolden(const char *samplesPath,const char *pixelsPath){
     h.requestType(cc("-dec"),620+pass);h.drain();h.target=true;
   }
   std::fclose(pixels);std::fclose(expected);
-  native.fillRaw={};wideHeld=false;IOMemoryDescriptor::allowInOut=false;
+  native.fillRaw={};wideHeld=false;
   std::puts("pipeline golden PASS: 36/36 token-ordered 4K Main10 P010 images identical to 12 pinned SHA-256 references over three opens");
 }

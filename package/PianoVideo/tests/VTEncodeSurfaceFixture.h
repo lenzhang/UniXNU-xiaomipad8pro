@@ -6,7 +6,6 @@
 namespace e2host {
 
 struct EncoderSurfaceFixture {
-  using Record = std::array<uint8_t, 0xc68>;
   static constexpr size_t Page = 16384;
   uint32_t width, height, format;
   size_t planeCount;
@@ -95,34 +94,13 @@ struct EncoderSurfaceFixture {
       }
   }
 
-  static void put(Record &record, size_t at, uint64_t value, size_t length = 8) {
-    memcpy(record.data() + at, &value, length);
-  }
-
-  Record record(uint32_t id) const {
-    Record b{};
-    put(b, 0, uintptr_t(bytes.data()));
-    put(b, 0x18, id, 4);
-    put(b, 0x20, bytes.size());
-    put(b, 0x28, width);
-    put(b, 0x30, height);
-    put(b, 0x48, format, 4);
-    if (planeCount == 1) {
-      put(b, 0x38, planes[0].stride);
-      put(b, 0x40, planes[0].offset);
-    } else {
-      put(b, 0x58, planeCount, 4);
-      for (unsigned p = 0; p < planeCount; ++p) {
-        const size_t at = 0x88 + p * 0x98;
-        put(b, at, p ? (size_t(width) + 1) / 2 : width);
-        put(b, at + 8, rows(p));
-        put(b, at + 0x18, planes[p].offset);
-        put(b, at + 0x20, planes[p].stride);
-        put(b, at + 0x30, bytesPerElement(p) | 0x01010000, 4);
-        b[at + 0x6d] = 0xa5;
-      }
-    }
-    return b;
+  // What the kernel object reports of it (VTSurfaceModel.h); a packed picture is the main record.
+  void describe(pianovideo::vtcontract::Surface &v) const {
+    v.format = format;
+    v.planes = planeCount == 1 ? 0 : uint32_t(planeCount);
+    for (unsigned p = 0; p < planeCount; ++p)
+      v.plane[p] = {p ? (size_t(width) + 1) / 2 : width, rows(p), planes[p].offset, planes[p].stride, 0,
+                    planeCount == 1 ? 4u : bytesPerElement(p)};
   }
 
   uint16_t bytesPerElement(unsigned p) const {

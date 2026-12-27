@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
-// c++ -std=c++20 -Wall -Wextra -Werror -I ../vt vt_surface_host.cpp -o /tmp/vt_surface_host && /tmp/vt_surface_host
+// c++ -std=c++20 -Wall -Wextra -Werror -I .. -I ../vt -I ../../include vt_surface_host.cpp -o /tmp/vt_surface_host && /tmp/vt_surface_host
+// callerTest: Origin https://github.com/yzddmr6/onepluspad-2pro-macos drivers/soc/video/tests/vt_surface_host.cpp,
+// commits c99d4f6e1c2477b2045036f7f126910bde5bb725 and 99d859374a0ba14bcdd493947586e5d0def44692,
+// Copyright (c) 2026 yzddMr6 and contributors.
+#include "vt_cancel_kernel_shim.h"
 #include "PianoVideoVTSurface.h"
 #include <cassert>
 #include <cstdio>
@@ -8,27 +12,75 @@
 #include <vector>
 using namespace pianovideo::vtsurface;
 
-// The independently decoded 27.3 contract: lookup installs two references;
-// invalidate removes the handle, release removes the buffer, stop revokes the
-// creator task. This models that contract, not hardware or IOKit qualification.
-struct Peer {
-  bool creator=true, handle=false, buffer=false;
-  uint32_t liveID=0, fail=0;
-  std::vector<uint32_t> calls;
-  bool lookup(uint32_t id) {
-    if (!creator || handle || buffer) return false;
-    liveID=id; handle=buffer=true; return true;
-  }
-  int call(uint32_t selector,uint32_t id) {
-    calls.push_back(selector);
-    assert(id==liveID);
-    if (selector==fail) return -1;
-    if (selector==Invalidate) { assert(handle); handle=false; }
-    else { assert(selector==Release && buffer); buffer=false; }
-    return 0;
-  }
-  void close() { creator=handle=buffer=false; }
-};
+// IOSurface with one 320x240 '420v' surface (ID 7) that only ownerTask may see, its pixels 8 KiB into its memory. A
+// surface is reached only with the caller's task, held until release(), and every device lock is undone exactly once with
+// the options it was taken with.
+static void callerTest() {
+  int ownerTag,otherTag;
+  const task_t ownerTask=&ownerTag,otherTask=&otherTag;
+  task_t lastTask=nullptr;
+  std::vector<uint8_t> backing(115200);
+  surfacemodel::Surface s;
+  s.back(backing.data(),backing.size(),8192);
+  s.layout.format=vtwire::cc("420v");s.layout.planes=2;
+  s.layout.plane[0]={320,240,0,320};s.layout.plane[1]={160,120,76800,320};
+  surfacemodel::find=[&](task_t task,uint32_t id){lastTask=task;return id==7&&task==ownerTask?&s:nullptr;};
+  Caller c;
+  assert(!resolve(otherTask,7,c)&&lastTask==otherTask&&!c.surface);
+  assert(!resolve(ownerTask,0,c)&&!resolve(nullptr,7,c)&&!resolve(ownerTask,8,c)&&!s.lookups);
+  assert(resolve(ownerTask,7,c)&&lastTask==ownerTask&&s.held==1);
+  assert(c.memory->getLength()==backing.size()+8192&&c.offset==8192);
+  assert(c.layout.id==7&&c.layout.size==115200&&pianovideo::vtcontract::surface(c.layout));
+  lock(c,kLockWrite);
+  lock(c,kLockReadOnly);
+  assert(s.locks==1&&s.options==kLockWrite);
+  release(c);
+  assert(s.unlocks==1&&!c.surface&&!c.locked&&!s.held);
+  release(c);
+  assert(resolve(ownerTask,7,c));
+  lock(c,kLockReadOnly);
+  unlock(c);
+  unlock(c);
+  assert(s.locks==2&&s.unlocks==2&&s.options==kLockReadOnly);
+  assert(waitForGpu(c)&&s.cpuLocks==1);
+  s.cpuLockStatus=kIOReturnNoResources;
+  assert(!waitForGpu(c)&&s.cpuLocks==1);
+  s.cpuLockStatus=0;
+  release(c);
+  assert(s.unlocks==2&&!s.held);
+  // Another holder, a second reader of the same surface, keeps its own reference.
+  Caller d;
+  assert(resolve(ownerTask,7,c)&&resolve(ownerTask,7,d)&&s.held==2);
+  release(c);
+  assert(d.layout.id==7&&s.held==1);
+  release(d);
+  // An allocation that leaves its memory, and memory that is gone.
+  s.layout.size=backing.size()+1;
+  assert(!resolve(ownerTask,7,c)&&!c.surface&&!s.held);
+  s.layout.size=backing.size();
+  s.offset=UINT64_MAX;
+  assert(!resolve(ownerTask,7,c)&&!s.held);
+  s.offset=8192;
+  auto *memory=std::exchange(s.memory,nullptr);
+  assert(!resolve(ownerTask,7,c)&&!s.held);
+  s.memory=memory;
+  // A packed picture is the surface's main record: no plane is asked for.
+  s.layout.format=pianovideo::enc::kBgra;s.layout.planes=0;s.layout.plane[0]={160,120,512,704,0,4};s.layout.plane[1]={};
+  assert(resolve(ownerTask,7,c)&&!c.layout.planes&&c.layout.plane[0].width==160&&c.layout.plane[0].offset==512);
+  assert(c.layout.plane[0].stride==704&&c.layout.plane[0].bytesPerElement==4&&!c.layout.plane[0].nonlinear);
+  release(c);
+  surfacemodel::find={};
+  // cachedSurfaceRoot() reuses one retained instance and releaseSurfaceRoot() drops it cleanly.
+  IOService *root=cachedSurfaceRoot();
+  assert(root&&root==cachedSurfaceRoot());
+  releaseSurfaceRoot();
+  releaseSurfaceRoot();
+  // No IOSurface service: nothing is found, and nothing is cached in its place.
+  IOService::surfaceRoot=nullptr;
+  assert(!cachedSurfaceRoot()&&!resolve(ownerTask,7,c));
+  IOService::surfaceRoot=root;
+  assert(cachedSurfaceRoot()==root);
+}
 static void copyTest(bool ten,bool deviceMemory=false,bool packed=false) {
   using namespace pianovideo;
   native::Layout l;
@@ -42,7 +94,7 @@ static void copyTest(bool ten,bool deviceMemory=false,bool packed=false) {
     l.yOffset=l.cropLeft*(ten?2:1);l.uvOffset+=l.yOffset;
   }
   const unsigned rowBytes=l.width*(ten?2:1);
-  vtcontract::Surface s;s.base=0x1000;s.id=7;s.format=l.format;s.planes=2;
+  vtcontract::Surface s;s.id=7;s.format=l.format;s.planes=2;
   const uint64_t dstStride=packed?rowBytes:ten?8000:352;
   s.plane[0]={l.width,l.height,256,dstStride,0};
   s.plane[1]={l.width/2,l.height/2,256+dstStride*l.height+512,dstStride,0};
@@ -136,34 +188,6 @@ int main() {
   copyTest(false);copyTest(true);
   copyTest(false,false,true);copyTest(true,false,true);
   copyTest(false,true);copyTest(true,true);
-  Peer old;
-  assert(old.lookup(30)); old.close(); assert(!old.lookup(30));
-  Peer p; Lease lease;
-  assert(!lease.acquire(0));
-  for (unsigned frame=0;frame<120;++frame) {
-    // Repeated IDs and fresh IDs; the client never stops between pictures.
-    const uint32_t id=frame<60?30:frame;
-    assert(p.lookup(id) && lease.acquire(id));
-    assert(!lease.acquire(id+1)); // at most one output reference pair
-    // Identical disposal on success, invalid layout, copy failure or cancel.
-    assert(lease.dispose(p) && !lease.held() && !p.handle && !p.buffer);
-    assert(p.creator);
-    const auto calls=p.calls.size(); assert(lease.dispose(p));
-    assert(p.calls.size()==calls); // no duplicate decrement
-  }
-  assert(p.calls.size()==240);
-  for (unsigned i=0;i<240;i+=2)
-    assert(p.calls[i]==Invalidate && p.calls[i+1]==Release);
-  for (const uint32_t failure : {Invalidate,Release}) {
-    Peer bad; Lease pending; bad.fail=failure;
-    assert(bad.lookup(30) && pending.acquire(30));
-    assert(!pending.dispose(bad));
-    assert(bad.calls.size()==2); // second obligation survives first failure
-    assert(pending.held() && !pending.acquire(31));
-    assert(pending.handle==(failure==Invalidate));
-    assert(pending.buffer==(failure==Release));
-    bad.close(); pending.closed(); assert(!pending.held());
-  }
-  p.close(); lease.closed();
-  puts("PianoVideo VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication repeated-ID/ref-pair/error/cancel pass");
+  callerTest();
+  puts("PianoVideo VT surface tests: NV12/P010 gradients arbitrary-stride/offset padding 4K/64MiB bounds reused-noncoherent-publication caller-task-only device-lock pass");
 }

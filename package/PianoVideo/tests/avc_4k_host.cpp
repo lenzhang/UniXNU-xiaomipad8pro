@@ -231,7 +231,7 @@ void layoutAndCopy(uint32_t width, uint32_t codedHeight) {
 
   // Today's copy-path surface (CoreVideo, 64 / 256 / no extension): plane 0 at 512, UV at stride x 2160.
   vtcontract::Surface surface;
-  surface.base = 0x1000; surface.id = 9; surface.format = cc("420v"); surface.planes = 2;
+  surface.id = 9; surface.format = cc("420v"); surface.planes = 2;
   surface.plane[0] = {width, 2160, 512, width, 0};
   surface.plane[1] = {width / 2, 1080, 512 + uint64_t(width) * 2160, width, 0};
   surface.size = width == 4096 ? 13279744 : 12450304;

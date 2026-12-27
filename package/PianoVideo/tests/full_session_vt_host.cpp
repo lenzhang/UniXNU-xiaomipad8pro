@@ -128,9 +128,10 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
     pixels.planes[1].offset = 512 + 2176 * pixels.planes[0].stride;
     pixels.bytes.assign(pixels.planes[1].offset + 1088 * pixels.planes[1].stride, 0xca);
     pixels.fill();
-    auto record = pixels.record(SurfaceID);
-    EncoderSurfaceFixture::put(record, 0x90, 2176);
-    EncoderSurfaceFixture::put(record, 0x128, 1088);
+    damage = [](surfacemodel::Surface &s) {
+      s.layout.plane[0].height = 2176;
+      s.layout.plane[1].height = 1088;
+    };
     // Build the expected RAW outside the worker's timed request. Check every
     // active byte, padded row and page tail in a single comparison at submit.
     const auto &g = iris.preparedGeometry;
@@ -142,7 +143,6 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
                w * (ten ? 2 : 1));
     iris.repeatRaw = &expected;
     paddedSource = &pixels;
-    paddedRecord = &record;
     const hevcfixture::Fixture sets(ten ? 10 : 8, false, w, 2176, ten ? 153 : 150, 16, 0);
     iris.probeSets = &sets;
     assert(!h.send(h.frame(), SurfaceID));
@@ -163,12 +163,27 @@ bool negotiate(uint32_t codec, uint32_t w, uint32_t height, bool ten, uint32_t f
     iris.repeatRaw = nullptr;
     iris.probeSets = nullptr;
     paddedSource = nullptr;
-    paddedRecord = nullptr;
+    damage = {};
   }
   h.control(cc("einv"), 0);
   h.waitWorker();
   return true;
 }
+
+// The surface's own descriptor for pageCopy: its mapping is the one the kernel asked for, [offset, offset + bytes).
+// `mappings` counts what the copy mapped through it; `deny` refuses every mapping so only stagePages can read.
+struct CopyDescriptor : IOMemoryDescriptor {
+  unsigned mappings = 0, refusals = 0, denials = 0;
+  bool deny = false;
+  CopyDescriptor(uintptr_t address, uint64_t bytes) { base = address; length = bytes; }
+  IOMemoryMap *createMappingInTask(task_t owner, uint64_t at, int options, uint64_t offset, uint64_t bytes) override {
+    assert(owner == kernel_task && prepared && !at && bytes && offset <= length && bytes <= length - offset);
+    if (deny) { ++denials; return nullptr; }
+    if (options != kIOMapAnywhere) { ++refusals; return nullptr; }
+    ++mappings;
+    return new IOMemoryMap(base + offset, bytes);
+  }
+};
 
 bool pageCopy(bool src10, bool dst10)
 {
@@ -185,29 +200,44 @@ bool pageCopy(bool src10, bool dst10)
   view.size = 512 + pitch*h*3/2;
   Bytes pixels(prefix + view.size);
   for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = uint8_t(i*13);
-  view.base = uintptr_t(pixels.data()+prefix);
-  if (!vtcontract::encoderSurface(view, SurfaceID, w, h, dst10)) return false;
+  if (!vtcontract::encoderSurface(view, w, h, dst10)) return false;
   encoder::EncoderSession s{};
   assert(s.geometry.configure(w,h,enc::CodecEncodeHevc,enc::RcVbrCfr,dst10));
   Bytes expected(s.geometry.rawBytes, 0xcd), raw(expected.size(), 0xef);
   s.raw = expected.data();
   assert(s.stageSource(view, pixels.data()+prefix));
   s.raw = raw.data();
-  SurfaceDescriptor memory(uintptr_t(pixels.data()), pixels.size());
-  memory.deny = true;
+  Client client{};
+  client.task = &task;
+  client.pid = 1;
+  s.client = &client;
+  surfacemodel::Surface surf;
+  surf.layout = view;
+  surf.offset = prefix;
+  auto *memory = new CopyDescriptor(uintptr_t(pixels.data()), pixels.size());
+  memory->deny = true;
+  surf.memory = memory;
+  surfacemodel::find = [&](task_t owner, uint32_t id) -> surfacemodel::Surface * {
+    return owner == &task && id == SurfaceID ? &surf : nullptr;
+  };
+  const bool direct = iris.directEnabled;
+  iris.directEnabled = false;
   aperture::bytes = pixels.data();
   aperture::reads = 0;
-  const bool copied = s.readMappedSource(view, &memory, prefix);
-  bool ok = copied && raw == expected && !memory.denials && !memory.mappings && aperture::reads > 1 && !memory.prepared;
+  const bool copied = s.readSource(SurfaceID);
+  bool ok = copied && raw == expected && !memory->denials && !memory->mappings && aperture::reads > 1 && !memory->prepared;
   // A later non-cacheable page must switch the whole copy to the descriptor.
-  memory.deny = false;
+  memory->deny = false;
   aperture::noncacheable = pianoram::pageOf(aperture::base) + 1;
   aperture::reads = 0;
   std::fill(raw.begin(), raw.end(), 0xab);
-  ok &= s.readMappedSource(view, &memory, prefix) && raw == expected && aperture::reads == 1 &&
-        memory.mappings == 1 && !memory.prepared;
+  ok &= s.readSource(SurfaceID) && raw == expected && aperture::reads == 1 &&
+        memory->mappings == 1 && !memory->prepared && surf.held == 0 && surf.locked == false &&
+        surf.locks == surf.unlocks;
+  iris.directEnabled = direct;
   aperture::bytes = nullptr;
   aperture::noncacheable = 0;
+  surfacemodel::find = {};
   return ok;
 }
 
@@ -224,8 +254,7 @@ bool padded(uint32_t w, uint32_t h, bool src10, bool dst10)
   view.plane[1] = {pw/2,ph/2,512 + pitch*ph,pitch,0};
   view.size = 512 + pitch*ph*3/2;
   Bytes pixels(view.size, 0xca);
-  view.base = uintptr_t(pixels.data());
-  auto valid = [&] { return vtcontract::encoderSurface(view, SurfaceID, w, h, dst10); };
+  auto valid = [&] { return vtcontract::encoderSurface(view, w, h, dst10); };
   if (!valid()) return false;
   encoder::EncoderSession s{};
   assert(s.geometry.configure(w,h,enc::CodecEncodeHevc,enc::RcVbrCfr,dst10));
@@ -266,27 +295,18 @@ int main()
   iris.slots.limit = 2;
   iris.wideHevc = iris.wideAvc = true;
   piano_video_enc_10bit = 1;
-  root = new SurfaceRoot;
-  IOService::matchingService = root;
-  IOMemoryDescriptor::readSource = [](uint64_t address, uint64_t bytes, task_t owner) {
-    const auto &buffer = currentSource(sourceFormat);
-    assert(sourceLocked && address == uintptr_t(buffer.data()) && bytes == buffer.size() && owner == &task);
-    ++maps;
-    return true;
-  };
   unsigned surfaces = 0;
   for (bool src : {false,true}) for (bool dst : {false,true}) surfaces += padded(3840,2160,src,dst);
   unsigned pages = 0;
   for (bool src : {false,true}) for (bool dst : {false,true}) pages += pageCopy(src,dst);
   std::printf("VT segment copies %u/4\n", pages);
+  surfacemodel::find = serviceSurface;
   unsigned pools = negotiate(cc("avc1"),640,480,false,30,9);
   pools += negotiate(cc("avc1"),4096,2160,false,120,17);
   pools += negotiate(cc("hvc1"),4096,2160,false,30,7);
   pools += negotiate(cc("hvc1"),4096,2160,true,60,8);
   unsigned pairs = concurrent(false) + concurrent(true);
-  IOService::matchingService = nullptr;
-  root->release();
-  assert(unlocks == locks && releases == leases && !sourceLocked);
+  assert(kernel.unlocks == kernel.locks && !kernel.held);
   std::printf("VT padded %u/4, pools %u/4, same-client pairs %u/2\n", surfaces, pools, pairs);
   return pages != 4 || surfaces != 4 || pools != 4 || pairs != 2;
 }

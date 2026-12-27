@@ -756,23 +756,14 @@ Production's empty inventory continues to prevent selection of this E2 peer.
 ### Decode comparison: reuse mechanisms, establish a separate lease
 
 The native decoder SMMU-maps its **own guarded arena**, obtains a frame loan,
-and CPU-copies active NV12/P010 rows into the guest's IOSurface. In
-`lookupSurface`/`copyFrame`, the conventional lookup owns a handle and buffer
-reference; `WriteLock=2` / `WriteUnlock=3` are the pinned **write** external
-methods. `copyFrame` prepares a task descriptor with `kIODirectionInOut`, maps
-it in the kernel, copies rows, cleans written destination cache lines with
-`dc cvac` followed by `dsb sy`, unmaps/completes, unlocks and disposes references.
-`vtsurface::Lease` tracks invalidate-56 and release-1 separately, including
-partial failures; a borrowed IOSurface client must never be closed per frame.
-
-The current default `copyFrameKernel` alternative retains the kernel surface
-under the root table lock, checks its ID/plane/bounds at pinned 27.3 offsets,
-maps the surface descriptor's allocation slice, copies/publishes, then releases
-the mapping/prepare/object reference. It bypasses the conventional lookup and
-write-lease path. Neither alternative installs the **guest IOSurface's pages**
-in the VPU SMMU. Table-offset access and diagnostic foreign-client/owner lookup
-are not a general encoder authorization or read-lock API. G2 must not silently
-reuse them as one.
+and CPU-copies active NV12/P010 rows into the guest's IOSurface.
+`lookupSurface`/`copyFrame` hold one reference to the surface that
+`IOSurfaceRoot::lookupSurface` returns for the client's own task, prepare its
+memory, take IOSurface's device lock, map the allocation, copy rows, clean
+written destination cache lines with `dc cvac` followed by `dsb sy`, then
+unlock, complete and release. The encoder's read uses the same lookup with the
+read-only lock. The earlier IOSurfaceRoot user client and the surface table read
+at pinned 27.3 offsets are gone (`vt/PianoVideoVTCallerSurface.h`).
 
 `a426ce70` supplies the cancellation pattern: fence success sends, stop native
 work, discharge resources, settle each accepted token exactly once, and defer

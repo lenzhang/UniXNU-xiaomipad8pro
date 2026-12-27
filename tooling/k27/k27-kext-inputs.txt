@@ -796,6 +796,7 @@ xnu/iokit/IOKit/IOSharedDataQueue.h
 xnu/iokit/IOKit/IOSharedLock.h
 xnu/iokit/IOKit/IOStatistics.h
 xnu/iokit/IOKit/IOStatisticsPrivate.h
+xnu/iokit/IOKit/IOSubMemoryDescriptor.h
 xnu/iokit/IOKit/IOTimeStamp.h
 xnu/iokit/IOKit/IOTimerEventSource.h
 xnu/iokit/IOKit/IOTypes.h

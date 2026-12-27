@@ -53,12 +53,8 @@ void set(Harness &h, const char *name, const std::function<int(Plist &)> &make, 
 // One IOSurface behind the client's next frames.
 struct Shown {
   const EncoderSurfaceFixture &pixels;
-  EncoderSurfaceFixture::Record record;
-  explicit Shown(const EncoderSurfaceFixture &p) : pixels(p), record(p.record(SurfaceID)) {
-    paddedSource = &pixels;
-    paddedRecord = &record;
-  }
-  ~Shown() { paddedSource = nullptr; paddedRecord = nullptr; }
+  explicit Shown(const EncoderSurfaceFixture &p) : pixels(p) { paddedSource = &pixels; }
+  ~Shown() { paddedSource = nullptr; }
 };
 
 // A Main10 session publishes the P010 pool when its profile arrives.
@@ -97,7 +93,7 @@ void formats()
       const bool known = enc::isP010(layout) || layout == enc::k420v || layout == enc::k420f || layout == enc::kf420 || layout == enc::kBgra;
       const EncoderSurfaceFixture pixels(geometry.width, geometry.height, known ? layout : enc::k420v, 64);
       Shown shown(pixels);
-      EncoderSurfaceFixture::put(shown.record, 0x48, layout, 4);
+      damage = [=](surfacemodel::Surface &named) { named.layout.format = layout; };
       iris.probeSets = ten ? &main10(enc::isFullRange(layout)) : nullptr;
       Harness h;
       h.anyFragments = true;
@@ -116,6 +112,7 @@ void formats()
         assert(iris.submits == submits && iris.reserves == reserves);
         ++refused;
       }
+      damage = {};
       finish(h);
     }
   iris.probeSets = nullptr;
@@ -144,7 +141,7 @@ void staleExport()
     assert(!h.send(h.frame(), SurfaceID));
     h.expect(cc("efrm"), vtencode::Parameter);
   }
-  assert(iris.submits == submits && maps == mapped && locks == unlocks && leases == releases);
+  assert(iris.submits == submits && maps == mapped && kernel.locks == kernel.unlocks && !kernel.held);
   iris.probeSets = &main10(false);
   {
     Shown shown(ten);
@@ -159,13 +156,14 @@ void staleExport()
 
   Harness moved;
   moved.create();
-  for (auto *change : {&changedLayout, &changedFormat}) {
-    *change = true;
+  for (void (*change)(surfacemodel::Surface &) : {+[](surfacemodel::Surface &s) { s.layout.size /= 2; },
+                                                  +[](surfacemodel::Surface &s) { s.layout.format = cc("RGBA"); }}) {
+    damage = change;
     assert(!moved.send(moved.frame(), SurfaceID));
     moved.expect(cc("efrm"), vtencode::Parameter);
-    *change = false;
+    damage = {};
   }
-  assert(iris.submits == submits + 1 && locks == unlocks && leases == releases);
+  assert(iris.submits == submits + 1 && kernel.locks == kernel.unlocks && !kernel.held);
   assert(!moved.send(moved.frame(), SurfaceID));   // the refusals did not harm the session
   moved.expect(cc("efrm"), 0);
   const auto [id, sample] = moved.emission(0, true);
@@ -530,22 +528,13 @@ constexpr struct { const char *name; void (*run)(); } Cases[] = {
 int main(int argc, char **argv)
 {
   iris.slots.limit = 1;
-  root = new SurfaceRoot;
-  IOService::matchingService = root;
-  IOMemoryDescriptor::readSource = [](uint64_t address, uint64_t bytes, task_t owner) {
-    const auto &buffer = currentSource(sourceFormat);
-    assert(sourceLocked && address == uintptr_t(buffer.data()) && bytes == buffer.size() && owner == &task);
-    ++maps;
-    return true;
-  };
+  surfacemodel::find = serviceSurface;
   unsigned ran = 0;
   for (const auto &item : Cases) {
     if (argc > 1 && strcmp(argv[1], item.name)) continue;
     item.run();
     ++ran;
   }
-  assert(ran && unlocks == locks && releases == leases && !sourceLocked);
-  IOService::matchingService = nullptr;
-  root->release();
+  assert(ran && kernel.unlocks == kernel.locks && !kernel.held);
   printf("airplay_host: %u cases PASS\n", ran);
 }

@@ -180,7 +180,6 @@ void copyPlanes(const native::Layout &l) {
   assert(!vtcontract::layout(badLayout, badLayout.bytes));
 
   vtcontract::Surface s;
-  s.base = 0x1000;
   s.id = 7;
   s.format = l.format;
   s.planes = 2;
@@ -215,9 +214,6 @@ void copyPlanes(const native::Layout &l) {
   bad.plane[1].offset = s.plane[0].offset + (Height - 1) * s.plane[0].stride + rowBytes;
   assert(surfaceOK(bad));
   bad.plane[1].offset -= ten ? 2 : 1;
-  assert(!surfaceOK(bad));
-  bad = s;
-  bad.base = UINT64_MAX - s.size + 1;
   assert(!surfaceOK(bad));
   if (ten) {
     for (unsigned p = 0; p < 2; ++p) {

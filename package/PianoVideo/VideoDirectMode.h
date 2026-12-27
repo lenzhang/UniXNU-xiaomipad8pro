@@ -31,7 +31,7 @@ constexpr DirectChoice chooseDirectMode(uint32_t setting)
 
 enum class CopyReason : uint8_t {
   None, ExplicitCopy, PageList, Geometry, Stride, PlaneAlignment, UvOffset, Short,
-  PartialPage, CropOrigin, NoWriteLease, WriteLock, Descriptor,
+  PartialPage, CropOrigin, Descriptor,
   ChangedGeometry, Wire, BusySlots, Mapping, Retarget, Count
 };
 
@@ -39,7 +39,7 @@ inline const char *copyReasonName(CopyReason reason)
 {
   constexpr const char *names[] = {
     "none", "explicit-copy", "page-list", "geometry", "stride", "plane-0-not-on-4KiB", "uv-offset", "short",
-    "partial-last-frame", "crop-origin", "no-write-lease", "write-lock", "descriptor",
+    "partial-last-frame", "crop-origin", "descriptor",
     "changed-geometry", "wire", "busy-slots", "mapping", "retarget"
   };
   static_assert(sizeof names / sizeof *names == unsigned(CopyReason::Count));

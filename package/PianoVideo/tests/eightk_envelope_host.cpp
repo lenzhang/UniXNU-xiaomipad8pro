@@ -62,7 +62,7 @@ vtcontract::Surface surfaceOf(uint32_t width, uint32_t height, uint32_t format) 
   const bool ten = format == cc("x420");
   const uint64_t row = uint64_t(width) * (ten ? 2 : 1);
   vtcontract::Surface s;
-  s.base = 0x1000; s.id = 7; s.format = format; s.planes = 2;
+  s.id = 7; s.format = format; s.planes = 2;
   s.plane[0] = {width, height, 0, row, 0}; s.plane[1] = {width / 2, height / 2, row * height, row, 0};
   s.size = row * height * 3 / 2;
   return s;

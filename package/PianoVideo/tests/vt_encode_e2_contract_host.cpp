@@ -1932,20 +1932,20 @@ void convertedInputContract() {
 }
 
 void iosurfaceGeometryContract() {
-  constexpr uint32_t id = 19;
   unsigned accepted = 0, rejected = 0;
   const auto check = [&](const EncoderSurfaceFixture &fixture) {
     enc::Geometry g;
     assert(g.configure(fixture.width, fixture.height));
-    vtcontract::Surface parsed;
-    auto record = fixture.record(id);
-    assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
+    vtcontract::Surface sound;
+    fixture.describe(sound);
+    sound.size = fixture.bytes.size();
+    assert(vtcontract::encoderSurface(sound, g.width, g.height, false));
     const enc::InputPlane planes[] = {
-      {parsed.plane[0].offset, parsed.plane[0].stride}, {parsed.plane[1].offset, parsed.plane[1].stride},
-      {parsed.plane[2].offset, parsed.plane[2].stride}
+      {sound.plane[0].offset, sound.plane[0].stride}, {sound.plane[1].offset, sound.plane[1].stride},
+      {sound.plane[2].offset, sound.plane[2].stride}
     };
-    const enc::InputView input{fixture.bytes.data(), size_t(parsed.size), parsed.format, g.width, g.height,
-                               planes, parsed.planes ? parsed.planes : 1u};
+    const enc::InputView input{fixture.bytes.data(), size_t(sound.size), sound.format, g.width, g.height,
+                               planes, sound.planes ? sound.planes : 1u};
     Bytes raw(g.rawBytes + 2, 0xa5);
     const bool fullRange = enc::isFullRange(input.format);
     assert(enc::copyEncoderInput(input, raw.data() + 1, g.rawBytes, g));
@@ -1953,51 +1953,51 @@ void iosurfaceGeometryContract() {
     assert(raw.front() == 0xa5 && raw.back() == 0xa5);
     ++accepted;
 
-    const auto reject = [&](size_t at, uint64_t value, size_t length = 8) {
-      EncoderSurfaceFixture::put(record, at, value, length);
-      assert(!vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
-      record = fixture.record(id);
+    vtcontract::Surface v = sound;
+    const auto reject = [&](auto &field, uint64_t value) {
+      field = std::remove_reference_t<decltype(field)>(value);
+      assert(!vtcontract::encoderSurface(v, g.width, g.height, false));
+      v = sound;
       ++rejected;
     };
     const bool bgra = fixture.planeCount == 1;
-    reject(0x48, cc("RGBA"), 4);
-    reject(bgra ? 0x28 : 0x88, fixture.width - 1);
-    reject(bgra ? 0x38 : 0xa8, fixture.rowBytes(0) - 1);
-    reject(bgra ? 0x38 : 0xa8, UINT64_MAX - 3);
-    reject(0x20, fixture.activeEnd() - 1);
-    reject(0, UINT64_MAX - fixture.bytes.size() + 1);
+    reject(v.format, cc("RGBA"));
+    reject(v.plane[0].width, fixture.width - 1);
+    reject(v.plane[0].stride, fixture.rowBytes(0) - 1);
+    reject(v.plane[0].stride, UINT64_MAX - 3);
+    reject(v.size, fixture.activeEnd() - 1);
     if (bgra) {
-      reject(0x38, fixture.planes[0].stride - 1);
+      reject(v.plane[0].stride, fixture.planes[0].stride - 1);
+      reject(v.plane[0].bytesPerElement, 2);
+      reject(v.plane[0].nonlinear, 1);
+      reject(v.planes, 2);
     } else {
-      reject(0x128, fixture.rows(1) - 1);
-      reject(0x140, fixture.rowBytes(1) - 1);
-      reject(0x138, fixture.planes[0].offset);
-      reject(0x138, UINT64_MAX);
-      reject(0x120 + 0x6c, 1, 1);
+      reject(v.plane[1].height, fixture.rows(1) - 1);
+      reject(v.plane[1].stride, fixture.rowBytes(1) - 1);
+      reject(v.plane[1].offset, fixture.planes[0].offset);
+      reject(v.plane[1].offset, UINT64_MAX);
+      reject(v.plane[1].nonlinear, 1);
     }
     if (fixture.planeCount == 3) {
-      reject(0x58, 2, 4);
-      reject(0x48, enc::k420f, 4);
-      reject(0x48, enc::k420v, 4);
+      reject(v.planes, 2);
+      reject(v.format, enc::k420f);
+      reject(v.format, enc::k420v);
       for (unsigned p = 0; p < 3; ++p) {
-        const size_t at = 0x88 + p * 0x98;
-        reject(at + 0x30, 0, 2);
-        reject(at + 0x30, 2, 2);
-        reject(at + 0x30, 257, 2);
+        reject(v.plane[p].bytesPerElement, 0);
+        reject(v.plane[p].bytesPerElement, 2);
+        reject(v.plane[p].bytesPerElement, 257);
       }
       for (unsigned p = 1; p < 3; ++p) {
-        const size_t at = 0x88 + p * 0x98;
-        reject(at + 0x18, fixture.planes[3 - p].offset);
-        reject(at + 0x18, fixture.bytes.size() - (fixture.end(p) - fixture.planes[p].offset) + 1);
-        reject(at + 0x20, fixture.rowBytes(p) - 1);
-        reject(at + 0x20, UINT64_MAX);
+        reject(v.plane[p].offset, fixture.planes[3 - p].offset);
+        reject(v.plane[p].offset, fixture.bytes.size() - (fixture.end(p) - fixture.planes[p].offset) + 1);
+        reject(v.plane[p].stride, fixture.rowBytes(p) - 1);
+        reject(v.plane[p].stride, UINT64_MAX);
       }
-      reject(0x1b8 + 8, fixture.rows(2) - 1);
-      assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, parsed, g.width, g.height, false));
-      const vtcontract::EncoderSurfaceMapping mapping(parsed);
-      --parsed.plane[2].stride;
-      assert(vtcontract::encoderSurface(parsed, id, g.width, g.height, false) && !mapping.matches(parsed));
+      reject(v.plane[2].height, fixture.rows(2) - 1);
     }
+    // 420v/420f can be widened into P010; planar f420 and packed BGRA are 8-bit-only sources.
+    assert(vtcontract::encoderSurface(sound, g.width, g.height, true) ==
+           (fixture.format == enc::k420v || fixture.format == enc::k420f));
   };
 
   for (const auto [width, height] : {std::pair{1920u, 1080u}, std::pair{3840u, 2160u}}) {
@@ -2011,42 +2011,6 @@ void iosurfaceGeometryContract() {
     check(EncoderSurfaceFixture(1919, 1079, format, 128, false, true));
   }
   check(EncoderSurfaceFixture(1920, 1080, enc::kf420, 128, false, true));
-  // The borrowed IOSurface object's record must satisfy the same layout rule as a client lookup.
-  {
-    const EncoderSurfaceFixture fixture(1920, 1080, enc::kf420, 128);
-    enc::Geometry g;
-    assert(g.configure(fixture.width, fixture.height));
-    vtcontract::Surface v;
-    auto record = fixture.record(id);
-    assert(vtcontract::encoderSurfaceResult(record.data(), record.size(), id, v, g.width, g.height, false) &&
-           vtcontract::encoderSurface(v, id, g.width, g.height, false));
-    const vtcontract::Surface sound = v;
-    const auto refuses = [&](vtcontract::Surface damaged, bool tenBit = false) {
-      assert(!vtcontract::encoderSurface(damaged, id, g.width, g.height, tenBit));
-    };
-    v = sound;
-    v.planes = 2;
-    refuses(v);
-    v = sound;
-    v.format = cc("y420");
-    refuses(v);
-    v = sound;
-    v.format = cc("x420");
-    refuses(v);
-    v = sound;
-    v.base = 0;
-    refuses(v);   // nothing to map
-    v = sound;
-    v.size = fixture.activeEnd() - 1;
-    refuses(v);
-    v = sound;
-    v.id = id + 1;
-    refuses(v);   // another surface's record
-    v = sound;
-    v.plane[1].offset = v.plane[0].offset;
-    refuses(v);   // the planes overlap
-    refuses(sound, true);   // planar f420 on a bi-planar Main10 session
-  }
   std::printf("VT IOSurface geometry PASS: %u staged records, %u rejected records\n", accepted, rejected);
 }
 

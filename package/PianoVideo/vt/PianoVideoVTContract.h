@@ -696,11 +696,9 @@ inline bool layout(const native::Layout &l, uint64_t length) {
 }
 struct Plane { uint64_t width = 0, height = 0, offset = 0, stride = 0; uint32_t nonlinear = 0, bytesPerElement = 0; };
 struct Surface {
-  uint64_t base = 0, size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[3];
+  uint64_t size = 0; uint32_t id = 0, format = 0, planes = 0; Plane plane[3];
 };
-inline bool mappedSurfaceBounds(const Surface &s) {
-  return s.base && s.size && s.size <= kMaxSurfaceBytes && s.base <= UINT64_MAX - s.size;
-}
+inline bool allocationBounds(const Surface &s) { return s.size && s.size <= kMaxSurfaceBytes; }
 // Compute the destination spans once at admission. Coordinates are luma
 // pixels. Odd origins would share a chroma pair with a neighbouring tile.
 // Odd extents consume the final whole pair and the last chroma row.
@@ -708,7 +706,7 @@ struct TileSpan { uint64_t offset=0; uint32_t bytes=0, rows=0; };
 inline bool tileSpans(const Surface &v,const TileRegion &r,uint32_t width,uint32_t height,
                       uint32_t format,TileSpan (&span)[2]) {
   const auto &y=v.plane[0], &uv=v.plane[1];
-  if (!mappedSurfaceBounds(v) || v.planes!=2 || v.format!=format ||
+  if (!allocationBounds(v) || v.planes!=2 || v.format!=format ||
       (format!=enc::k420v && format!=enc::k420f && format!=enc::kX420) ||
       y.width>CanvasSide || y.height>CanvasSide || r.destX>=y.width || r.destY>=y.height ||
       !r.columns || !r.rows || r.left>=width || r.top>=height ||
@@ -724,7 +722,7 @@ inline bool tileSpans(const Surface &v,const TileRegion &r,uint32_t width,uint32
     const uint32_t element=unit<<i;
     if (p.nonlinear || p.width>v.size/element || p.stride>v.size ||
         (p.bytesPerElement && p.bytesPerElement!=element) ||
-        ((v.base|p.offset|p.stride)&(unit-1)) ||
+        ((p.offset|p.stride)&(unit-1)) ||
         !extent(p.offset,p.stride,p.height,p.width*element,v.size)) return false;
     ends[i]=p.offset+(p.height-1)*p.stride+p.width*element;
     const uint64_t start=p.offset+(r.destY>>i)*p.stride+uint64_t(r.destX)*unit;
@@ -735,7 +733,7 @@ inline bool tileSpans(const Surface &v,const TileRegion &r,uint32_t width,uint32
 }
 inline bool surfaceBounds(const Surface &s, uint32_t width, uint32_t height) {
   return width >= 96 && height >= 96 && width <= session::kWideHevcWidth && height <= session::kWideHevcHeight &&
-    enc::valid420Dimensions(width, height) && mappedSurfaceBounds(s);
+    enc::valid420Dimensions(width, height) && allocationBounds(s);
 }
 inline bool biPlanarSurface(const Surface &s, uint32_t width, uint32_t height, bool ten) {
   const uint64_t rowBytes=uint64_t(width)*(ten?2:1);
@@ -752,34 +750,9 @@ inline bool surface(const Surface &s, uint32_t width = 320, uint32_t height = 24
   return s.format == format && (format == enc::k420v || format == enc::k420f || ten) &&
     biPlanarSurface(s,width,height,ten);
 }
-// Native 27.3 IOSurface lookup lock result. Plane+0x6c is a byte:
-// IOSurfaceClientGetBytesPerRowOfPlane 0x1876b7978 uses ldrb, as does
-// GetBaseAddressOfPlane 0x1876b7c2c. Neighbouring bytes are not this flag.
-inline bool parseSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v) {
-  if (!b || n != 0xc68) return false;
-  auto u64 = [&](uint32_t at) { uint64_t x; memcpy(&x,b+at,8); return x; };
-  auto u32 = [&](uint32_t at) { uint32_t x; memcpy(&x,b+at,4); return x; };
-  v.base=u64(0); v.id=u32(0x18); v.size=u64(0x20); v.format=u32(0x48); v.planes=u32(0x58);
-  for (unsigned p=0;p<3 && p<v.planes;++p) {
-    const uint32_t at=0x88+p*0x98;
-    uint16_t bytesPerElement;
-    memcpy(&bytesPerElement, b + at + 0x30, sizeof bytesPerElement);
-    v.plane[p]={u64(at),u64(at+8),u64(at+0x18),u64(at+0x20),b[at+0x6c],bytesPerElement};
-  }
-  // Packed IOSurfaces have no plane records. The main record has their
-  // width, height, stride and pixel offset within the allocation.
-  if (v.format == enc::kBgra && !v.planes) v.plane[0]={u64(0x28),u64(0x30),u64(0x40),u64(0x38),0};
-  return v.id==id;
-}
-inline bool surfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v, uint32_t width = 320, uint32_t height = 240, uint32_t format = enc::k420v) {
-  return parseSurfaceResult(b,n,id,v) && surface(v,width,height,format);
-}
-// Padded encoder planes adapted from Sm8750VideoVTContract.h, BSD-2-Clause-Patent.
-// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119
-// An encoder source record, from a lookup's bytes (encoderSurfaceResult) or from the surface object itself
-// (piano-video-vt-borrow=3). Validate the complete active layout before mapping pixels.
-inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32_t height, bool tenBit) {
-  if (v.id != id || !mappedSurfaceBounds(v)) return false;
+// An encoder source. Validate the complete active layout before mapping pixels.
+inline bool encoderSurface(const Surface &v, uint32_t width, uint32_t height, bool tenBit) {
+  if (!allocationBounds(v)) return false;
   const auto &y = v.plane[0];
   if (y.nonlinear) return false;
   if (enc::isP010(v.format) || v.format == enc::k420v || v.format == enc::k420f) {
@@ -798,7 +771,7 @@ inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32
   }
   if (y.width != width || y.height != height) return false;
   if (!tenBit && v.format == enc::kBgra)
-    return v.planes <= 1 && enc::bgraInputFits({y.offset, y.stride}, width, height, v.size);
+    return v.planes <= 1 && y.bytesPerElement == 4 && enc::bgraInputFits({y.offset, y.stride}, width, height, v.size);
 
   if (!tenBit && v.format == enc::kf420) {
     if (v.planes != 3) return false;
@@ -813,28 +786,6 @@ inline bool encoderSurface(const Surface &v, uint32_t id, uint32_t width, uint32
   }
   return false;
 }
-inline bool encoderSurfaceResult(const uint8_t *b, uint32_t n, uint32_t id, Surface &v,
-                                 uint32_t width, uint32_t height, bool tenBit) {
-  return parseSurfaceResult(b,n,id,v) && encoderSurface(v,id,width,height,tenBit);
-}
-// Geometry and linearity have already been checked in both records. Keep
-// only the mapping fields from lookup while reusing its storage for lock.
-struct EncoderSurfaceMapping {
-  uint64_t base, size;
-  uint32_t format, planes;
-  enc::InputPlane layout[3];
-  explicit EncoderSurfaceMapping(const Surface &s)
-    : base(s.base), size(s.size), format(s.format), planes(s.planes), layout{} {
-    for (unsigned i = 0; i < 3; ++i) layout[i] = {s.plane[i].offset, s.plane[i].stride};
-  }
-  bool matches(const Surface &s) const {
-    if (base != s.base || size != s.size || format != s.format || planes != s.planes) return false;
-    const unsigned count = planes ? planes : 1;
-    for (unsigned i = 0; i < count && i < 3; ++i)
-      if (layout[i].offset != s.plane[i].offset || layout[i].stride != s.plane[i].stride) return false;
-    return true;
-  }
-};
 // All calls under the session lock. Invalid input does not consume the one-AU
 // budget. Cancellation suppresses success, settles an accepted frame once.
 struct RejectedFrame { int64_t token = 0; int error = 0; };

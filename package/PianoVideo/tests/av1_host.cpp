@@ -604,7 +604,7 @@ int main() {
         }
         const uint64_t row = uint64_t(w) * (isTen ? 2 : 1);
         vtcontract::Surface s;
-        s.base = 0x1000; s.id = 9; s.format = cc(isTen ? "x420" : "420v"); s.planes = 2;
+        s.id = 9; s.format = cc(isTen ? "x420" : "420v"); s.planes = 2;
         s.plane[0] = {w, h, 0, row, 0}; s.plane[1] = {w / 2, h / 2, row * h, row, 0};
         s.size = row * h * 3 / 2;
         CHECK(vtcontract::surface(s, w, h, cc(isTen ? "x420" : "420v")));

@@ -15,8 +15,6 @@ static void finish(Harness &h) {
 static void seek() {
   native.reset();native.direct=true;native.plan=0;native.submitLimit=500;
   wideHeld=true;lastMediaMbps=0;
-  const auto allow=IOMemoryDescriptor::allowInOut;
-  IOMemoryDescriptor::allowInOut=true;
   {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;}
   Harness h(false,webKit);
   const auto before=h.client->stats();
@@ -26,7 +24,7 @@ static void seek() {
   assert(!h.startAvc(3840,2160,clip.hvcc.data(),unsigned(clip.hvcc.size()),true)&&!replyStatus(h));
   h.messages.clear();
   auto *s=h.session();
-  IOLockLock(s->lock);s->surfaces=new TestSurface(3840,2160);s->surfaceOpens=1;IOLockUnlock(s->lock);
+  h.serve(new TestSurface(3840,2160));
   unsigned sent=0;
   for(unsigned jump=0;jump<10;++jump){
     // Alternate forward/backward seeks. Swap adjacent PTS within the DPB.
@@ -57,7 +55,6 @@ static void seek() {
   assert(!h.dinvStatus&&native.closes==1&&!native.loans&&native.releases==sent);
   assert(h.client->stats().declined==before.declined&&h.admissions==sent);
   for(unsigned i=1;i<=sent;++i)assert(h.emitOrder.at(i-1)==h.token(i)&&h.completions.at(h.token(i))==1);
-  IOMemoryDescriptor::allowInOut=allow;
   wideHeld=false;native.reset();
   std::puts("Cadence seek PASS: 10 VFR runs, 400 ordered images, 10 joins, one lease");
 }
@@ -147,8 +144,6 @@ static void capacity() {
 static void siblings() {
   native.reset();native.direct=true;native.plan=0;native.submitLimit=4;
   nativeSessionLimit=2;wideHeld=true;testClockMs=1000;
-  const auto allow=IOMemoryDescriptor::allowInOut;
-  IOMemoryDescriptor::allowInOut=true;
   {std::lock_guard<std::mutex> lock(lookup.mutex);lookup.proceed=true;}
   Harness h(false,webKit);h.twoLive=true;
   const hevcfixture::Fixture clip(8,true,320,240);
@@ -158,7 +153,7 @@ static void siblings() {
     auto *s=h.client->live[slot];assert(s);
     assert(!h.startAvc(320,240,clip.hvcc.data(),unsigned(clip.hvcc.size()),true,cc("dsta"),s->uuid)&&!replyStatus(h));
     h.messages.clear();
-    IOLockLock(s->lock);s->surfaces=new TestSurface;s->surfaceOpens=1;IOLockUnlock(s->lock);
+    h.serve(new TestSurface);
     return s;
   };
   auto *first=start(0);
@@ -191,7 +186,6 @@ static void siblings() {
   finish(h);
   h.removeUuid(first->uuid);h.workerThread.join();
   assert(h.images==3&&native.opens==3&&native.closes==3&&!nativeLive()&&!native.loans);
-  IOMemoryDescriptor::allowInOut=allow;
   nativeSessionLimit=1;testClockMs=0;wideHeld=false;native.reset();
   std::puts("Cadence siblings PASS: held ACK, busy create, UUID reuse, stale ACK and sibling images");
 }
