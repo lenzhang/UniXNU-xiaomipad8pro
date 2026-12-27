@@ -1,0 +1,33 @@
+{
+  "Game controller family": {
+    "entry": "com.apple.iokit.IOGameControllerFamily",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN22IOGCDynamicDeviceProbe5startEP9IOService", "__ZN13IOHIDGCDevice5startEP9IOService"]
+  },
+  "Game controller personalities": {
+    "entry": "com.apple.driver.AppleGameControllerPersonality",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["__ZN25AppleGCHIDUserEventDriver5probeEP9IOServicePi",
+                "__ZN37AppleGCIOHIDEventDriverPropertyMerger5probeEP9IOServicePi"]
+  },
+  "ISO 9660 file system": {
+    "entry": "com.apple.filesystems.cd9660",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_cd9660_module_start"]
+  },
+  "PPP, the library of L2TP and PPPoE": {
+    "entry": "com.apple.nke.ppp",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_ppp_module_start"]
+  },
+  "L2TP": {
+    "entry": "com.apple.nke.l2tp",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_l2tp_domain_module_start"]
+  },
+  "PPPoE": {
+    "entry": "com.apple.nke.pppoe",
+    "section": ["__TEXT_EXEC", "__text"],
+    "symbols": ["_pppoe_domain_module_start"]
+  }
+}

@@ -16,3 +16,8 @@ com.apple.driver.AppleMultitouchDriver
 com.apple.driver.driverkit.serial
 com.apple.driver.AppleCredentialManager
 com.apple.driver.AppleTopCaseHIDEventDriver
+com.apple.iokit.IOGameControllerFamily
+com.apple.driver.AppleGameControllerPersonality
+com.apple.filesystems.cd9660
+com.apple.nke.l2tp
+com.apple.nke.pppoe
