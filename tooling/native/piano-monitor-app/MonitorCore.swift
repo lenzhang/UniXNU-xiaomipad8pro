@@ -404,25 +404,6 @@ struct MenuLabel: Equatable {
     if parts.isEmpty && includePower { return fallback }
     return MenuLabel(text: parts.joined(separator: " · "), widthSample: widths.joined(separator: " · "))
   }
-
-  // MenuBarExtra sizes a text status item to its title even inside a fixed SwiftUI frame.
-  // Changing its intrinsic width animates the entire menu bar for ~400 ms. A template
-  // keeps the selected fields stable and lets AppKit draw at the display's scale and tint.
-  @MainActor func image() -> NSImage {
-    let font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)
-    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.black]
-    let title = NSAttributedString(string: text, attributes: attributes)
-    let natural = title.size()
-    let reserved = (widthSample as NSString).size(withAttributes: attributes)
-    let size = NSSize(width: ceil(max(natural.width, reserved.width)), height: ceil(max(natural.height, reserved.height)))
-    let icon = NSImage(size: size, flipped: false) { rect in
-      title.draw(at: NSPoint(x: floor(rect.midX - natural.width / 2), y: floor(rect.midY - natural.height / 2)))
-      return true
-    }
-    icon.isTemplate = true
-    icon.accessibilityDescription = text
-    return icon
-  }
 }
 
 /* ---- history + the model the views observe ---------------------------------------------------- */
@@ -688,13 +669,6 @@ struct UpdateState: Equatable, Sendable {
   }
 }
 
-// One "重启到 / Restart into" choice: a boot-flag request and its bilingual title.
-struct BootChoice: Identifiable {
-  let id: Int
-  let req: Int
-  let title: String
-}
-
 // The boot flag byte decoded into what starts next, mirroring bootflag.h (v2 encode, the v1 0xA0 family still honoured as input).
 // once is a pending one-shot target or nil; def the persistent default. Android is HyperOS on this tablet.
 enum BootFlag {
@@ -715,16 +689,6 @@ enum BootFlag {
     if v == 0 { return (true, nil, macos) }   // the baseline: nothing pending, default macOS
     return (false, nil, macos)                // another writer owns it
   }
-
-  // once and default for each of the three systems, in display order; the request numbers are bootflag.h's (1..8)
-  static let choices: [BootChoice] = [
-    BootChoice(id: 0, req: 1, title: "重启到 HyperOS（一次） · Restart into HyperOS once"),
-    BootChoice(id: 1, req: 4, title: "设为默认 HyperOS · Make HyperOS the default"),
-    BootChoice(id: 2, req: 2, title: "重启到 macOS（一次） · Restart into macOS once"),
-    BootChoice(id: 3, req: 5, title: "设为默认 macOS · Make macOS the default"),
-    BootChoice(id: 4, req: 7, title: "重启到 Ubuntu（一次） · Restart into Ubuntu once"),
-    BootChoice(id: 5, req: 8, title: "设为默认 Ubuntu · Make Ubuntu the default"),
-  ]
 
   // the Chinese hint for a refused request (the monitor's error surface); the daemon's status enum values (ps_bootflag_status)
   static func errorText(_ status: Int) -> String {
@@ -876,8 +840,6 @@ enum MonitorSelfTest {
     expect(UpdateState(check: "up to date: 6ff31f3f6-a7bc97").available == nil
              && UpdateState(status: "last update: no Wi-Fi").failure == "no Wi-Fi",
            "update: nothing newer; the reason of a failed one")
-    expect(BootFlag.choices.count == 6 && BootFlag.choices.map(\.req) == [1, 4, 2, 5, 7, 8],
-           "bootflag: the six Restart-into requests are 1,4,2,5,7,8")
     expect(BootFlag.errorText(3).contains("piano-bootflag-write=1") && BootFlag.errorText(1).contains("Windows"),
            "bootflag: the refused hints name piano-bootflag-write and the Windows reserved note")
 
@@ -901,24 +863,19 @@ enum MonitorSelfTest {
     changed.battery.external = true
     changed.battery.netMw = 21400
     let high = MenuLabel.reading(sample: changed, cpuMhz: 3532, defaults: defaults)
-    let a = low.image(), b = high.image()
     expect(low.text != high.text && high.text == "CPU 3.5 GHz · GPU 1.1 GHz · 51°C · ⚡+21.4 W",
            "status: new frequencies, temperature and signed power reach the label")
-    expect(a.size == b.size && a.size.width > 0 && a.size.height > 0,
+    // The panel's bar reserves the width of widthSample.
+    expect(low.widthSample == high.widthSample && !low.widthSample.isEmpty,
            "status: changing digits, units and sign preserves the menu item extent")
-    expect(b.isTemplate && b.accessibilityDescription == high.text && a.accessibilityDescription == low.text,
-           "status: adaptive tint and current accessible text")
-    let pixels = a.tiffRepresentation
-    expect(pixels != nil && b.tiffRepresentation != nil && b.tiffRepresentation != pixels,
-           "status: equal-sized labels render different pixels")
     changed.keyboardLinkFailed = true
     let warning = MenuLabel.reading(sample: changed, cpuMhz: 3532, defaults: defaults)
-    expect(warning.image().size.width > b.size.width && warning.text.hasPrefix("⌨⚠ · "),
+    expect(warning.widthSample.hasSuffix(" · " + high.widthSample) && warning.text.hasPrefix("⌨⚠ · "),
            "status: reserve the cover warning when present")
     defaults.set(false, forKey: "showGPU")
     defer { defaults.removeObject(forKey: "showGPU") }
     let cpu = MenuLabel.reading(sample: initial, cpuMhz: 384, defaults: defaults)
-    expect(!cpu.text.contains("GPU") && cpu.image().size.width < a.size.width,
+    expect(!cpu.text.contains("GPU") && cpu.widthSample.count < low.widthSample.count,
            "status: hiding a field releases its space")
   }
 
