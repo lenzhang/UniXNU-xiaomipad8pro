@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The Linux lane's own tools, tested on any computer: no Docker, no Xcode, no private file. test-hand-over.py has the Mac's half."""
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+TOOL = load('apple_tool', HERE / 'apple-tool')
+# How build-native-kext.py calls the compiler for PianoBacklight.cpp (the recipe of XNU's IOPlatformExpert.cpp, shortened).
+KEXT = ['--driver-mode=g++', '-target', 'arm64e-apple-ios27.0', '-isysroot', '/SDK', '-Xclang', '-clang-vendor-feature=+disableNonDependentMemberExprInCurrentInstantiation',
+        '-mno-implicit-sme', '-Xclang', '-fno-odr-hash-protocols', '-mkernel', '-fapple-kext', '-O2', '-nostdinc', '-DAPPLE', '-DKERNEL', '-DPIANO_KEXT_NAME="PianoBacklight"',
+        '-I', '/sdk/headers', '-I', 'package/PianoBacklight', '-Xclang', '-mllvm', '-Xclang', '-foo', '-c', 'package/PianoBacklight/PianoBacklight.cpp', '-o', 'x.o']
+
+
+class Tools(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.top = Path(self.tmp.name)
+        self.bin = self.top / 'bin'
+        self.bin.mkdir()
+        for name in ('clang', 'clang++', 'xcrun', 'xcodebuild', 'iig', 'plutil', 'ditto', 'cc', 'gcc'):
+            (self.bin / name).symlink_to(HERE / 'apple-tool')
+        for folder, version in (('iPhoneOS.sdk', '27.3'), ('MacOSX.sdk', '27.3.1')):
+            (self.top / 'sdk' / folder).mkdir(parents=True)
+            (self.top / 'sdk' / folder / 'SDKSettings.json').write_text(json.dumps({'Version': version}))
+        self.program(self.top / 'llvm/clang', 'printf "%s\\n" "$@"')
+        self.env = {'PATH': os.environ['PATH'], 'CROSS_LLVM': str(self.top / 'llvm'), 'CROSS_CCTOOLS': str(self.top / 'cct'),
+                    'CROSS_SDKS': str(self.top / 'sdk'), 'CROSS_IIG': str(self.top / 'iig')}
+
+    def program(self, path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\n{text}\n')
+        path.chmod(0o755)
+
+    def run_tool(self, name, *args, ok=True):
+        done = subprocess.run([self.bin / name, *args], capture_output=True, text=True, env=self.env)
+        self.assertEqual(done.returncode == 0, ok, done.stderr)
+        return done.stdout if ok else done.stderr
+
+    def test_a_kext_compiles_with_the_macs_sources_and_defines(self):
+        got = self.run_tool('clang', *KEXT).splitlines()
+        left_out = ['-Xclang', '-clang-vendor-feature=+disableNonDependentMemberExprInCurrentInstantiation', '-mno-implicit-sme', '-Xclang', '-fno-odr-hash-protocols']
+        want = [a for a in KEXT if a not in left_out or a == '-Xclang']
+        for _ in range(2):
+            want.remove('-Xclang')
+        self.assertEqual(sorted(got), sorted(want + TOOL.KERNEL_ABI))
+        order = [a for a in got if a.startswith(('-D', '-I', '/', 'package'))]
+        self.assertEqual(order[:-2], [a for a in KEXT if a.startswith(('-D', '-I', '/', 'package'))])
+
+    def test_the_kernels_pointer_signing_only_for_kernel_code(self):
+        self.assertIn('-fptrauth-function-pointer-type-discrimination', TOOL.clang_arguments(['-target', 'arm64e-apple-ios27.0', '-mkernel', 'a.c']))
+        self.assertNotIn('-fptrauth-function-pointer-type-discrimination', TOOL.clang_arguments(['-target', 'arm64e-apple-ios27.0', 'a.c']))
+        self.assertEqual(TOOL.clang_arguments(['-arch', 'arm64e', 'a.c'])[:2], ['-target', 'arm64e-apple-ios'])
+
+    def test_a_host_compile_is_untouched(self):
+        args = ['-std=c++20', '-fsanitize=address,undefined', 'x.cpp', '-o', 'x']
+        self.assertEqual(TOOL.clang_arguments(args), args)
+
+    def test_xcrun_answers_for_both_sdks(self):
+        self.assertEqual(self.run_tool('xcrun', '-sdk', 'macosx', '--show-sdk-path').strip(), str(self.top / 'sdk/MacOSX.sdk'))
+        self.assertEqual(self.run_tool('xcrun', '-sdk', 'iphoneos', '-show-sdk-version').strip(), '27.3')
+        self.assertEqual(self.run_tool('xcrun', '--find', 'clang').strip(), str(self.bin / 'clang'))
+        self.assertEqual(self.run_tool('xcrun', '-sdk', 'macosx', '-find', 'libtool').strip(), str(self.top / 'cct/aarch64-apple-darwin-libtool'))
+
+    def test_what_linux_does_not_have_stops_the_build(self):
+        for name, *args in (('xcrun', 'metal', 'x.metal'), ('xcrun', '--find', 'codesign'), ('xcrun', '-sdk', 'watchos', '--show-sdk-path'),
+                            ('xcodebuild', 'install', '-target', 'libsystem'), ('plutil', '-replace', 'A'), ('ditto', '-x', 'a', 'b'), ('gcc', 'a.c')):
+            with self.subTest(name=name, args=args):
+                self.run_tool(name, *args, ok=False)
+
+    def test_iig_gives_back_the_output_of_the_same_files_only(self):
+        source = self.top / 'src/OSObject.iig'
+        source.parent.mkdir()
+        source.write_text('class OSObject;\n')
+        neighbour = source.with_name('IOService.iig')
+        neighbour.write_text('class IOService;\n')
+        kept = self.top / 'iig' / TOOL.iig_key(source)
+        kept.mkdir(parents=True)
+        (kept / 'header').write_text('H')
+        (kept / 'impl').write_text('I')
+        call = ('--def', source, '--header', self.top / 'o.h', '--impl', self.top / 'o.cpp', '--framework-name', 'DriverKit', '--', '-I/x')
+        self.run_tool('iig', *call)
+        self.assertEqual(((self.top / 'o.h').read_text(), (self.top / 'o.cpp').read_text()), ('H', 'I'))
+        neighbour.write_text('class IOService; // changed\n')
+        self.assertIn('--pack', self.run_tool('iig', *call, ok=False))
+
+    def test_plutil(self):
+        value, source = {'CFBundleName': 'k', 'n': [1, True]}, self.top / 'a.plist'
+        source.write_bytes(plistlib.dumps(value))
+        self.assertEqual(self.run_tool('plutil', '-extract', 'CFBundleName', 'raw', '-n', source), 'k')
+        for form in ('binary1', 'xml1'):
+            self.run_tool('plutil', '-convert', form, '-o', self.top / form, source)
+            self.assertEqual(plistlib.loads((self.top / form).read_bytes()), value)
+        self.assertEqual(json.loads(self.run_tool('plutil', '-convert', 'json', '-o', '-', source)), value)
+        source.write_text('<plist><dict>')
+        self.run_tool('plutil', '-lint', source, ok=False)
+
+    def test_firehose_with_another_source_stops(self):
+        project = self.top / 'libdispatch/libdispatch.xcodeproj'
+        project.mkdir(parents=True)
+        (project / 'project.pbxproj').write_text(
+            '\t\tAAAAAAAAAAAAAAAAAAAAAAAA /* libfirehose_kernel */ = {\n\t\t\tisa = PBXNativeTarget;\n\t\t\tbuildPhases = (\n'
+            '\t\t\t\tBBBBBBBBBBBBBBBBBBBBBBBB /* Sources */,\n\t\t\t);\n\t\t\tname = libfirehose_kernel;\n\t\t};\n'
+            '\t\tBBBBBBBBBBBBBBBBBBBBBBBB /* Sources */ = {\n\t\t\tfiles = (\n\t\t\t\tC /* firehose_buffer.c in Sources */,\n'
+            '\t\t\t\tD /* new.c in Sources */,\n\t\t\t);\n\t\t};\n')
+        self.assertIn('new.c', self.run_tool('xcodebuild', 'install', '-project', project, '-target', 'libfirehose_kernel', '-sdk', 'iphoneos', ok=False))
+
+    def test_xnus_makefiles_get_the_sdk_they_ask_for(self):
+        """The fragment as XNU's make reads it, twice: the headers' step asks for macosx, the kernel for iphoneos."""
+        self.program(self.bin / 'nproc', 'echo 16')
+        self.program(self.bin / 'awk', 'echo 34359738368')      # no /proc on a Mac
+        fragment = self.top / 'xnu-linux.mk'
+        fragment.write_text((HERE / 'xnu-linux.mk').read_text().replace('CROSS := /opt/cross', f'CROSS := {self.top}'))
+        makefile = self.top / 'Makefile'
+        makefile.write_text(f'include {fragment}\nCC = apple\nall:\n\t@echo $(SDKROOT_RESOLVED) $(SDKVERSION) $(PLATFORM) $(CC) $(DO_CTFMERGE) $(SYSCTL_HW_LOGICALCPU)\n'
+                            '\t@[ -z "$(NEXT)" ] || $(MAKE) --no-print-directory SDKROOT=$(NEXT) NEXT=\n')
+        out = subprocess.run(['make', '-f', makefile, 'SDKROOT=iphoneos', 'NEXT=macosx', f'MAKE=make -f {makefile}'], capture_output=True, text=True,
+                             env={**self.env, 'PATH': f'{self.bin}:{self.env["PATH"]}'}, check=True).stdout.splitlines()
+        self.assertEqual(out, [f'{self.top}/sdk/iPhoneOS.sdk 27.3 iPhoneOS {self.bin}/clang 0 16', f'{self.top}/sdk/MacOSX.sdk 27.3.1 MacOSX {self.bin}/clang 0 16'])
+
+
+class Recipe(unittest.TestCase):
+    def test_the_image_has_its_parts_and_its_name_follows_them(self):
+        image = load('image', HERE / 'image.py')
+        copied = re.search(r'^COPY (.*) /opt/cross/src/$', (HERE / 'Dockerfile').read_text(), re.M)[1].split()
+        self.assertEqual({p.split('/')[0] for p in image.PARTS}, {'Dockerfile', *(c.rstrip('/') for c in copied)})
+        before = image.image()
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in image.PARTS:
+                path = Path(tmp, name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes((HERE / name).read_bytes())
+            image.HERE = Path(tmp)
+            self.assertEqual(image.image(), before)
+            Path(tmp, 'cc_kext.c').write_text('int changed;')
+            self.assertNotEqual(image.image(), before)
+
+    def test_every_suite_with_an_apple_framework_runs_on_the_mac(self):
+        builders = {p.name: p.read_text() for p in (REPO / 'tooling/k27').glob('build-native-*.sh')}
+        listed = re.findall(r'^  (package/\S+)$', (HERE / 'mac-suites.sh').read_text(), re.M)
+        on_mac = ''.join((REPO / name).read_text() for name in listed)
+        for suite in (REPO / 'package').glob('*/tests/*.sh'):
+            if '-framework ' in suite.read_text() and any(f'tests/{suite.name}' in text for text in builders.values()):
+                self.assertIn(suite.relative_to(REPO).as_posix(), listed)
+                self.assertIn('uname -s', suite.read_text(), f'{suite} would fail on Linux')
+        for name, text in builders.items():
+            for_all = re.sub(r'^if \[\[ \$OSTYPE == darwin\* \]\]; then.*?^fi$', '', text, flags=re.M | re.S)
+            self.assertNotIn('-framework ', for_all, f'{name} would fail on Linux')
+            for test in re.findall(r'tests/(\w+)\.mm', text):
+                self.assertIn(test, on_mac)
+
+    def test_the_lock_names_digests_only(self):
+        rows = json.loads((REPO / 'pins/linux-inputs.lock').read_text())
+        self.assertEqual(set(rows), {'sdk.tar', 'iig.tar'})
+        for row in rows.values():
+            self.assertEqual(set(row), {'size', 'sha256'})
+            self.assertRegex(row['sha256'], r'^[0-9a-f]{64}$')
+
+    def test_packing_twice_gives_the_same_bytes(self):
+        inputs, digests = load('apple_inputs', HERE / 'apple_inputs.py'), []
+        import tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            for turn in range(2):
+                root = Path(tmp, f'{turn}/usr/include')
+                root.mkdir(parents=True)
+                (root / 'b.h').write_text('b')
+                (root / 'a.h').symlink_to('b.h')
+                os.utime(root / 'b.h', (turn, turn))
+                with tarfile.open(Path(tmp, f'{turn}.tar'), 'w') as tar:
+                    inputs.add_tree(tar, Path(tmp, str(turn)), 'usr/include', 'X.sdk')
+                digests.append(hashlib.sha256(Path(tmp, f'{turn}.tar').read_bytes()).hexdigest())
+        self.assertEqual(*digests)
+
+
+if __name__ == '__main__':
+    unittest.main()

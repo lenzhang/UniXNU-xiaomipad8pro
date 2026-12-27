@@ -1,0 +1,24 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The Mac's half of the kexts' host tests: the suites that skip a part on Linux because it needs Apple's frameworks.
+# test-linux.py checks that every such suite the kext builders run is here.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+suites=(
+  package/PianoPower/tests/run-battery-health-host.sh
+  package/PianoVideo/tests/run-bringup-host.sh
+  package/PianoAudio/tests/run-audio-host.sh
+  package/PianoAne/tests/run-ane-host.sh
+)
+logs=$(mktemp -d "${TMPDIR:-/tmp}/mac-suites.XXXXXX")
+trap 'rm -r -- "$logs"' EXIT
+jobs=()
+for i in "${!suites[@]}"; do
+  bash "${suites[i]}" > "$logs/$i" 2>&1 & jobs+=($!)
+done
+failed=0
+for i in "${!suites[@]}"; do
+  wait "${jobs[i]}" || { failed=1; echo "FAILED ${suites[i]}"; }
+  tail -n 20 "$logs/$i"
+done
+exit "$failed"
