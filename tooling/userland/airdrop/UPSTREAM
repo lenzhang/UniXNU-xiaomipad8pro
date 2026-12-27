@@ -1,0 +1,17 @@
+piano-airdrop-defaults: AirDrop between devices of one Apple Account.
+
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos
+Final revision: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Licence: BSD-2-Clause-Patent (the donor's root LICENSE; the same text is package/PianoWifi/PianoAwdl/LICENSE)
+Copyright (c) 2026 yzddMr6 and contributors. All rights reserved.
+
+Donor path                              Here
+image/project-links.sh (last lines)     piano-airdrop-defaults.sh
+tests/image/test_seed_settings.py       test-airdrop-defaults.py (its AirDrop case, run against defaults itself)
+
+Imported revision:
+a039a53665df94f8f7595689622fef4564ed7a0e  image: turn AirDrop's pairing codes off by default
+
+Adaptation: a task of PianoHelper runs it, where the donor's boot job runs project-links.sh; it logs through logger.
+Not needed here: 8862b51855e00d10546d8c3e4048784bcab19a9c and 89f3523a2db5ba373a43415a37c908cc0924a7cb take back a seed that switched
+bluetoothd's scan enhancements off. Piano never wrote that key; the test keeps it so.
