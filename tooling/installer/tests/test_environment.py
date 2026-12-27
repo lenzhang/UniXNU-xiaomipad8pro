@@ -32,7 +32,29 @@ import environment  # noqa: E402
 import transfer  # noqa: E402
 
 BOOT_BYTES = 96 << 20 >> 6   # a small boot_a
-MENU = '[boot]\ndefault = "macos"\n\n[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\npath = "/EFI/DARWIN/BOOT.BIN"\n'
+# As tooling/k273/build-k273-esp.py writes it with a maintenance Linux.
+MENU = '''version = 1
+[boot]
+timeout = 0
+default = "macos"
+[kits]
+autoload = false
+[[entry]]
+id = "macos"
+title = "macOS"
+type = "xnu"
+path = "Payloads/k273/kernel.macho"
+initrd = "Payloads/k273/scratch-data.img"
+args = "debug=0x44"
+'''
+MAINT = '''[[entry]]
+id = "maint-linux"
+title = "Maintenance"
+type = "linux"
+path = "Payloads/maint-1/Image"
+initrd = "Payloads/maint-1/initrd.gz"
+args = "rdinit=/init"
+'''
 # piano-self-image as the tablet runs it, with its two inputs from the tablet's files read from the test's.
 SELF_IMAGE = '''
 import pathlib, runpy, sys
@@ -180,7 +202,7 @@ class OnTheEsp(unittest.TestCase):
             for name, data in OLD.files.items():
                 (folder / 'esp' / directory).mkdir(exist_ok=True)
                 (folder / 'esp' / directory / name).write_bytes(data)
-            (folder / 'esp' / environment.MENU).parent.mkdir(parents=True)
+            (folder / 'esp' / environment.MENU).parent.mkdir(parents=True, exist_ok=True)
             (folder / 'esp' / environment.MENU).write_text(environment.set_installer(MENU, directory, OLD.line))
         return folder
 
@@ -199,10 +221,10 @@ class OnTheEsp(unittest.TestCase):
     def started(self, folder):
         """The environment the boot menu starts: its directory, and whose files are there."""
         files = self.held(folder)
-        entry = next(e for e in tomllib.loads(files[environment.MENU].decode())['entry'] if e['id'] == 'installer')
-        directory = str(Path(entry['path']).parent).lstrip('/')
+        entry = next(e for e in tomllib.loads(files[environment.MENU].decode())['entry'] if e['id'] == 'maint-linux')
+        directory = 'EFI/UniXNU/' + str(Path(entry['path']).parent)
         found = {name: files.get(f'{directory}/{name}') for name in environment.ENV}
-        self.assertEqual([entry[key] for key in environment.ENTRY], [f'/{directory}/{name}' for name in environment.ENTRY.values()])
+        self.assertEqual([entry[key] for key in environment.ENTRY], [f'{directory}/{name}'.removeprefix('EFI/UniXNU/') for name in environment.ENTRY.values()])
         self.assertEqual(entry['args'].encode() + b'\n', found['cmdline'])
         return directory, next((r.version for r in (OLD, NEW) if r.files == found), None)
 
@@ -253,6 +275,19 @@ class OnTheEsp(unittest.TestCase):
                     mock.patch.object(environment.os, 'statvfs', lambda path: types.SimpleNamespace(f_frsize=4096, f_bavail=next(free))):
                 self.update(folder)
             self.assertEqual(self.held(folder), before)
+
+    def test_the_updaters_maintenance_system_keeps_its_files(self):
+        folder = self.tablet(directory=None)
+        files = {environment.MENU: (MENU + MAINT).encode(), 'EFI/UniXNU/Payloads/maint-1/Image': b'kernel',
+                 'EFI/UniXNU/Payloads/maint-1/initrd.gz': b'initrd'}
+        for name, data in files.items():
+            (folder / 'esp' / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / 'esp' / name).write_bytes(data)
+        self.update(folder)
+        self.assertEqual(self.started(folder), (NEW.directory, NEW.version))
+        held = self.held(folder)
+        self.assertEqual({name: held.get(name) for name in files if name != environment.MENU},
+                         {name: data for name, data in files.items() if name != environment.MENU})
 
     def test_another_build_of_the_same_version_has_a_directory_of_its_own(self):
         self.assertNotEqual(*(Release('0.2.0', build).directory for build in (b'1', b'2')))
@@ -319,16 +354,20 @@ class OnTheEsp(unittest.TestCase):
 
 
 class Menu(unittest.TestCase):
-    def test_only_the_installers_entry_changes(self):
-        first = environment.set_installer(MENU, 'EFI/piano-installer/a', 'console=tty0 quoted="x"')
-        self.assertTrue(first.startswith(MENU))
-        self.assertIsNone(environment.installer_directory(MENU))
-        self.assertEqual(environment.installer_directory(first), 'EFI/piano-installer/a')
-        tail = '\n[[entry]]\nid = "tools"\npath = "Payloads/x"\nargs = "y"\n'
-        second = environment.set_installer(first + tail, 'EFI/piano-installer/b', r'a=\1')
-        entries = {e['id']: e for e in tomllib.loads(second)['entry']}
-        self.assertEqual((entries['installer']['path'], entries['installer']['args']), ('/EFI/piano-installer/b/Image', r'a=\1'))
-        self.assertTrue(second.endswith(tail) and second.startswith(MENU))
+    def test_only_the_entry_the_picker_starts_changes(self):
+        tail = '[[entry]]\nid = "tools"\ntitle = "Tools"\ntype = "action"\naction = "tools"\n'
+        for before, where in ((MENU, None), (MENU + tail, None), (MENU + MAINT + tail, 'EFI/UniXNU/Payloads/maint-1')):
+            with self.subTest(before=before):
+                self.assertEqual(environment.installer_directory(before), where)
+                after = before
+                for args in ('console=tty0 quoted="x"', r'a=\1'):
+                    after = environment.set_installer(after, environment.DIR + '/b', args)
+                    entry = tomllib.loads(after)['entry']
+                    self.assertEqual(environment.installer_directory(after), environment.DIR + '/b')
+                    self.assertEqual([e for e in entry if e['id'] == 'maint-linux'], [dict(
+                        id='maint-linux', title='Install and update', type='linux', path='Installer/b/Image',
+                        initrd='Installer/b/initramfs.img', dtb='Installer/b/piano.dtb', args=args)])
+                self.assertTrue(after.startswith(MENU) and (tail in before) == (tail in after))
 
 
 if __name__ == '__main__':

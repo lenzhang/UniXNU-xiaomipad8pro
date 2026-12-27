@@ -2,7 +2,8 @@
 # Copyright (c) 2026 yzddMr6 and contributors
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, tools/installer/tablet.py (the
 # installer environment on the ESP) and boot/menu/config.py (installer_directory, set_installer).
-# Changed: a base of the installer of its own; the menu entry carries the kernel command line, since this board's UniXNU has no args_file.
+# Changed: a base of the installer of its own. The menu entry is the one the picker's Tools page starts (maint-linux) and carries the kernel
+# command line, since this board's UniXNU has no args_file. The files it started before are the updater's maintenance system: they stay.
 """The installation environment the boot menu starts, on the ESP: this release's, fetched before an assembly, or a newer one in its
 place ("update-installer"). environment.Environment is a base of the installer on the tablet (tablet.TabletInstaller), which has the
 disk (esp, put, put_bytes, path, channel, fb), the battery check, the events and the transfers (assembly: transfer.py's names)."""
@@ -16,11 +17,12 @@ import tomllib
 
 from transfer import digest
 
-DIR = 'EFI/piano-installer'
+DIR = 'EFI/UniXNU/Installer'
 KEEP = (DIR + '/backup', DIR + '/work')   # beside the environments: the backup of the original system, a stopped installation's work
 MENU = 'EFI/UniXNU/unixnu.toml'
 # The installer environment the boot menu entry starts, in a directory of its own (env_directory).
 ENV = ('Image', 'initramfs.img', 'piano.dtb', 'cmdline')
+INSTALLER = 'maint-linux'   # firmware/bootmenu/piano_tools_logic.c piano_tools_classify_entry_id()
 ENTRY = dict(path='Image', initrd='initramfs.img', dtb='piano.dtb')
 
 
@@ -37,24 +39,23 @@ def env_directory(version, cmdline):
 
 def installer_directory(text):
     """The ESP directory of the installer environment that unixnu.toml's "Install and update" starts, or None."""
-    entry = next((e for e in tomllib.loads(text).get('entry', []) if e.get('id') == 'installer'), None)
-    return entry and str(PurePosixPath(entry['path']).parent).lstrip('/')
+    entry = next((e for e in tomllib.loads(text).get('entry', []) if e.get('id') == INSTALLER), None)
+    return entry and str(PurePosixPath('/EFI/UniXNU', entry['path']).parent).lstrip('/')   # relative to UniXNU's or absolute
 
 
 def set_installer(text, directory, cmdline):
     """unixnu.toml with "Install and update", added when it has none, starting the environment in DIRECTORY on the ESP with CMDLINE."""
-    want = {key: f'/{directory}/{name}' for key, name in ENTRY.items()} | {'args': cmdline.strip()}
-    if installer_directory(text) is None:
-        updated = text + '\n[[entry]]\nid = "installer"\ntitle = "Install and update"\ntype = "linux"\n' + ''.join(
-            f'{key} = {json.dumps(value)}\n' for key, value in want.items())
-    else:
-        blocks = re.split(r'^(?=[ \t]*\[)', text, flags=re.M)
-        at = next(i for i, block in enumerate(blocks) if re.search(r"""^\s*id\s*=\s*["']installer["']""", block, re.M))
-        for key, value in want.items():
-            blocks[at] = re.sub(rf'^(\s*{key}\s*=\s*).*$', lambda match: match[1] + json.dumps(value), blocks[at], flags=re.M)
-        updated = ''.join(blocks)
-    entry = next(e for e in tomllib.loads(updated)['entry'] if e['id'] == 'installer')
-    if {key: entry.get(key) for key in want} != want:
+    folder = PurePosixPath(directory).relative_to('EFI/UniXNU')
+    want = dict(id=INSTALLER, title='Install and update', type='linux', **{key: f'{folder}/{name}' for key, name in ENTRY.items()},
+                args=cmdline.strip())
+    entry = '[[entry]]\n' + ''.join(f'{key} = {json.dumps(value)}\n' for key, value in want.items())
+    blocks = re.split(r'^(?=[ \t]*\[)', text, flags=re.M)
+    at = [i for i, block in enumerate(blocks) if re.search(rf"""^\s*id\s*=\s*["']{INSTALLER}["']""", block, re.M)]
+    updated = ''.join([*blocks[:at[0]], entry, *blocks[at[0] + 1:]]) if at else text.rstrip('\n') + '\n' + entry
+    others = lambda menu: [e for e in menu['entry'] if e['id'] != INSTALLER]  # noqa: E731
+    old, new = tomllib.loads(text), tomllib.loads(updated)
+    if [e for e in new['entry'] if e['id'] == INSTALLER] != [want] or others(new) != others(old) or \
+            dict(new, entry=0) != dict(old, entry=0):
         raise ValueError('Could not change the installer entry in place in unixnu.toml')
     return updated
 
@@ -110,9 +111,6 @@ class Environment:
         if used != directory and text is not None:
             self.put_bytes(root, MENU, set_installer(text, directory, args).encode())
             self.channel.run('sync')
-        if used and used != directory:
-            for name in ENV:
-                (root / used / name).unlink(missing_ok=True)
         self.drop_envs(root, directory)
         self.environment = directory, args
 
