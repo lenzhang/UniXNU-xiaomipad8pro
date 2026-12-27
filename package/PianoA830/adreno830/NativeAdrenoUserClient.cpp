@@ -423,6 +423,7 @@ IOReturn NativeAdrenoUserClient::close()
     for(size_t i=1;i<sizeof(queues_)/sizeof(*queues_);++i)if(queues_[i])return kIOReturnBusy;
     entries_.release();entry_count_=0;index_.release();
     free_oldest_=free_newest_=0;fresh_=0;
+    retiring_oldest_=retiring_newest_=0;accepted_=reclaimed_=0;
     residency_failed_=false;suspended_maps_=resume_maps_=0;   /* every object left through freeBo, which balanced them */
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
     setSource(NativeAdrenoRingSourceExternal);
@@ -440,13 +441,14 @@ IOReturn NativeAdrenoUserClient::releaseAll(const NativeAdrenoRingClock *clock,u
     /* Every object that can go goes; the first refusal is the answer. Objects never handed out (unreleasable, handle 0) and objects
      * whose release failed before stay, so the connection stays an orphan, but it no longer keeps everything after them. */
     IOReturn first=kIOReturnSuccess;
+    retiring_oldest_=retiring_newest_=0;   /* the accepted frees are among the objects below */
     for(size_t index=0;index<fresh_;++index) {
         Entry &entry=entries_[index];
         if(!entry.used)continue;
         if(entry.unreleasable || !entry.handle) {if(!first)first=kIOReturnBusy;continue;}
         entry.mapping_leases=0;
-        NativeAdrenoAbiBoFree request{entry.handle};
-        status=freeBo(&request);
+        ClientVmAccess access(entry.mapped?vm_access_begin_:nullptr,entry.mapped?vm_access_end_:nullptr);
+        status=access.allowed()?releaseBo(entry):kIOReturnBusy;
         if(status && !first)first=status;
     }
     if(first)return first;
@@ -519,6 +521,7 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         (request->contiguous>1 && !gpuPrivate))
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
+    reclaimWithAccess();
     IOReturn none;
     Entry *entry=free(&none);
     if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,none,live_,entry_count_,0);
@@ -623,6 +626,7 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
      * physical range (ARCHITECTURE 5.3.2). */
     uint64_t offset=0;
     const bool scanout=isScanoutAddress(task,request->address,request->bytes,&offset);
+    reclaimWithAccess();
     IOReturn refused;
     Entry *entry=free(&refused);
     if(!entry) {
@@ -886,16 +890,63 @@ static void noteFreeRefused(bool imported,uint64_t handle,IOReturn status)
     if(!imported)return;
     native_adreno_import_live[1]=native_adreno_import_live[1]+1;native_adreno_import_live[2]=(uint32_t)status;noteImportState(handle,3);
 }
-IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
+IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request,NativeAdrenoAbiBoFreeReply *reply)
 {
     if(!request)return kIOReturnBadArgument;
+    if(reply)*reply={};
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
     if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
+    IOReturn status;
+    {
+        ClientVmAccess access(entry->mapped?vm_access_begin_:nullptr,entry->mapped?vm_access_end_:nullptr);
+        status=access.allowed()?releaseBo(*entry):kIOReturnBusy;
+    }
+    if(status!=kIOReturnBusy || !reply || !entry->mapped)return status;
+    /* Jobs in flight (or the display's last use, or a reset) hold the mapping: the kernel keeps object and address until they let
+     * go. The client can name neither again. */
+    index_.erase(entry->handle);
+    entry->next_free=0;
+    if(retiring_newest_)entries_[retiring_newest_-1].next_free=entry->index+1;else retiring_oldest_=entry->index+1;
+    retiring_newest_=entry->index+1;
+    reply->sequence=accepted_+1;
+    __atomic_store_n(&accepted_,reply->sequence,__ATOMIC_RELAXED);
+    return kIOReturnSuccess;
+}
+void NativeAdrenoUserClient::reclaimRetired()
+{
+    if(!open_)return;
+    uint64_t reclaimed=reclaimed_;
+    while(retiring_oldest_) {
+        Entry &entry=entries_[retiring_oldest_-1];
+        const uint32_t next=entry.next_free;   /* a released slot joins the freed ones */
+        if(const IOReturn status=releaseBo(entry)) {
+            if(entry.mapped)break;
+            /* Off the GPU, so its address is free, but the backing would not go: out of circulation, as a failed allocation is. */
+            (void)status;
+            entry.unreleasable=true;entry.next_free=0;
+        }
+        retiring_oldest_=next;
+        if(!next)retiring_newest_=0;
+        ++reclaimed;
+    }
+    if(reclaimed==reclaimed_)return;
+    __atomic_store_n(&reclaimed_,reclaimed,__ATOMIC_RELAXED);
+    if(status_)status_->noteReclaimed(reclaimed);
+}
+/* A call that takes a slot first gives back what is due: the retire pass skips a connection whose lock is taken. */
+void NativeAdrenoUserClient::reclaimWithAccess()
+{
+    if(!retiring_oldest_)return;
+    ClientVmAccess access(vm_access_begin_,vm_access_end_);
+    if(access.allowed())reclaimRetired();
+}
+/* The unmap and release of one object, with VM access held if it is mapped. */
+IOReturn NativeAdrenoUserClient::releaseBo(Entry &object)
+{
+    Entry *const entry=&object;
     if(entry->mapped) {
-        ClientVmAccess access(vm_access_begin_,vm_access_end_);
-        if(!access.allowed())return kIOReturnBusy;
         /* Jobs list their IBs. An indirect data reference can reach any live
          * mapping in the scoped window, just as it can when parking a BO. */
         IOReturn blocked=kIOReturnSuccess;
@@ -1233,7 +1284,9 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     IOReturn status=kIOReturnSuccess;
     /* SubmitJob's record is variable and was read once into the pin table (NativeAdrenoPinTable::prepare); its input is not read here. */
     const bool job=method==NativeAdrenoMethodSubmitJob;
-    if((!job && input_size!=expected_in) || output_size!=expected_out)status=kIOReturnBadArgument;
+    /* BoFree's reply is optional: a client that passes none gets kIOReturnBusy for an object in use, and asks again. */
+    const bool accepts=method==NativeAdrenoMethodBoFree && output_size==sizeof(NativeAdrenoAbiBoFreeReply);
+    if((!job && input_size!=expected_in) || (output_size!=expected_out && !accepts) || (accepts && !output))status=kIOReturnBadArgument;
     else if((expected_in && !input) || (expected_out && !output))status=kIOReturnBadArgument;
     else switch(method) {
     case NativeAdrenoMethodQuery: {
@@ -1292,7 +1345,9 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
     case NativeAdrenoMethodBoFree: {
         NativeAdrenoAbiBoFree request{};
         memcpy(&request,input,sizeof(request));
-        status=freeBo(&request);
+        NativeAdrenoAbiBoFreeReply reply{};
+        status=freeBo(&request,accepts?&reply:nullptr);
+        if(!status && accepts)memcpy(output,&reply,sizeof(reply));
         break;
     }
     case NativeAdrenoMethodSubmitJob: {

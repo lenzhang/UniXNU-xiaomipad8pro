@@ -422,10 +422,153 @@ static void lateMap()
     CHECK(!plain.releaseAll(&ringclock,0));
 }
 
+/* Frees the kernel finishes (NativeAdrenoAbiBoFreeReply). */
+struct Bo {uint64_t handle,iova;};
+static Bo mappedBo(Client &c,unsigned page)
+{
+    const NativeAdrenoAbiBoAlloc alloc{4096,12,0};NativeAdrenoAbiBoAllocReply bo{};
+    CHECK(!c.core.allocBo(&alloc,&bo));
+    const NativeAdrenoAbiBoMap map{bo.handle,c.iova+page*4096ull,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+    CHECK(!c.core.mapBo(&map,&mapped));
+    return {bo.handle,map.iova};
+}
+static IOReturn mapAt(Client &c,uint64_t handle,uint64_t iova)
+{
+    const NativeAdrenoAbiBoMap map{handle,iova,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+    return c.core.mapBo(&map,&mapped);
+}
+static uint64_t give(Client &c,uint64_t handle)
+{
+    const NativeAdrenoAbiBoFree request{handle};NativeAdrenoAbiBoFreeReply reply{UINT64_MAX};
+    CHECK(c.core.dispatch(NativeAdrenoMethodBoFree,&request,sizeof request,&reply,sizeof reply,&ringclock)==kIOReturnSuccess);
+    return reply.sequence;
+}
+/* What native_adreno_retire_completed does after a fence interrupt. */
+static void retire(Rig &r)
+{
+    CHECK(!r.submit.retireCompleted());
+    for(Client *c:{&r.a,&r.b})if(c->core.retiring())c->core.reclaimRetired();
+}
+static void acceptedFree()
+{
+    Rig r;
+    Client &c=r.a;
+    const Bo first=mappedBo(c,1),second=mappedBo(c,2),idle=mappedBo(c,3);
+    CHECK(give(c,idle.handle)==0 && !c.core.retiring());   /* nothing in flight: released by the call */
+    const uint32_t f1=c.submit();
+    /* A client that passes no reply keeps the answer it had. */
+    const NativeAdrenoAbiBoFree request{first.handle};
+    CHECK(c.core.dispatch(NativeAdrenoMethodBoFree,&request,sizeof request,nullptr,0,&ringclock)==kIOReturnBusy && c.core.mapped(first.handle));
+    uint8_t wrong[16];
+    CHECK(c.core.dispatch(NativeAdrenoMethodBoFree,&request,sizeof request,wrong,4,&ringclock)==kIOReturnBadArgument &&
+          c.core.dispatch(NativeAdrenoMethodBoFree,&request,sizeof request,nullptr,8,&ringclock)==kIOReturnBadArgument);
+    const size_t live=c.core.liveObjects();
+    const unsigned released=fixture.released;
+    CHECK(give(c,first.handle)==1 && give(c,second.handle)==2 && c.core.retiring()==2 && !c.page->reclaimed);
+    /* The handles are gone, the memory and its addresses are not. */
+    CHECK(c.core.freeBo(&request)==kIOReturnBadArgument && !c.core.mapped(first.handle) && !c.core.tokenOf(first.handle));
+    CHECK(fixture.released==released && c.core.liveObjects()==live);
+    const NativeAdrenoAbiBoAlloc alloc{4096,12,0};NativeAdrenoAbiBoAllocReply next{};
+    CHECK(!c.core.allocBo(&alloc,&next) && next.handle!=first.handle && mapAt(c,next.handle,first.iova)!=kIOReturnSuccess);
+    const uint32_t f2=c.submit();   /* cannot name the objects: does not hold them */
+    r.complete(f1);
+    retire(r);
+    CHECK(c.page->reclaimed==2 && !c.core.retiring() && fixture.released==released+2 && r.submit.outstanding());
+    CHECK(!mapAt(c,next.handle,first.iova));   /* address reuse, once published */
+    CHECK(!r.b.page->reclaimed);
+    r.complete(f2);
+    CHECK(c.ask(f2)==kIOReturnSuccess);
+}
+/* The kernel, not a client's timer, finishes a free behind steady work; how many calls that takes. */
+static void freeTrips()
+{
+    unsigned refused=0,accepted=0;
+    for(const bool reply:{false,true}) {
+        Rig r;
+        const Bo bo=mappedBo(r.a,1);
+        const NativeAdrenoAbiBoFree request{bo.handle};
+        uint32_t fence=r.a.submit();
+        unsigned calls=0;
+        bool gone=false;
+        for(unsigned job=0;job<4 && !gone;++job) {
+            if(reply) {if(!calls) {++calls;CHECK(give(r.a,bo.handle)==1);}}
+            else {++calls;gone=r.a.core.freeBo(&request)==kIOReturnSuccess;}
+            const uint32_t next=r.a.submit();
+            r.complete(fence);fence=next;
+            retire(r);
+            if(reply)gone=r.a.page->reclaimed==1;
+        }
+        CHECK(gone);
+        (reply?accepted:refused)=calls;
+        r.complete(fence);
+    }
+    std::printf("BoFree calls for one object in use: %u refused and asked again, %u accepted\n",refused,accepted);
+    CHECK(refused==2 && accepted==1);
+}
+static void freesHeld()
+{
+    Rig r;
+    Client &c=r.a;
+    /* A CPU lease is the client's own: refused, and still its object. */
+    const Bo leased=mappedBo(c,1),shown=mappedBo(c,2),behind=mappedBo(c,3);
+    const NativeAdrenoAbiBoCpuMap cpu{leased.handle};NativeAdrenoAbiBoCpuMapReply view{};
+    CHECK(!c.core.cpuMap(&cpu,&view));
+    const NativeAdrenoAbiBoFree free{leased.handle};NativeAdrenoAbiBoFreeReply reply{};
+    CHECK(c.core.freeBo(&free,&reply)==kIOReturnBusy && !reply.sequence && c.core.mapped(leased.handle));
+    const NativeAdrenoAbiBoCpuUnmap unmap{leased.handle,view.token,0};
+    CHECK(!c.core.cpuUnmap(&unmap) && !give(c,leased.handle));
+    /* The display's last use: kept until its lease ends, and a later free keeps its place in the order. */
+    NativeAdrenoMemory *const memory=c.core.memoryOf(shown.handle);
+    CHECK(memory->displayLease().begin());
+    const uint32_t fence=c.submit();
+    CHECK(give(c,shown.handle)==1 && give(c,behind.handle)==2);
+    r.complete(fence);
+    retire(r);
+    CHECK(!c.page->reclaimed && c.core.retiring()==2 && !memory->displayLease().effective());   /* it was asked to let go */
+    memory->displayLease().end();
+    retire(r);
+    CHECK(c.page->reclaimed==2 && !c.core.retiring());
+    /* A Submit in progress may still land a job that began before the free. */
+    const Bo late=mappedBo(c,1);
+    c.core.submitBegin();
+    CHECK(give(c,late.handle)==3);
+    retire(r);
+    CHECK(c.page->reclaimed==2);
+    const uint32_t landed=c.submit();
+    c.core.submitEnd();
+    retire(r);
+    CHECK(c.page->reclaimed==2);
+    r.complete(landed);
+    /* A pass that could not take the connection's lock is made up for by its next allocation. */
+    CHECK(!r.submit.retireCompleted() && c.core.retiring()==1);
+    const NativeAdrenoAbiBoAlloc alloc{4096,12,0};NativeAdrenoAbiBoAllocReply next{};
+    CHECK(!c.core.allocBo(&alloc,&next) && c.page->reclaimed==3 && !c.core.retiring());
+}
+/* A recovery discards the job that held the object, and a close takes what is still queued. */
+static void freesLost()
+{
+    Rig r;
+    const Bo bo=mappedBo(r.a,1),other=mappedBo(r.b,1),last=mappedBo(r.b,2);
+    const uint32_t hung=r.a.submit(),client=r.b.submit();
+    CHECK(give(r.a,bo.handle)==1 && give(r.b,other.handle)==1);
+    CHECK(r.recover(true).culprit_fence==hung);
+    for(Client *c:{&r.a,&r.b})c->core.reclaimRetired();
+    CHECK(r.a.page->reclaimed==1 && !r.b.page->reclaimed);   /* the replayed job still reaches its object */
+    CHECK(give(r.b,last.handle)==2);
+    const unsigned released=fixture.released;
+    r.b.status.closeProgress();
+    CHECK(r.b.core.releaseAll(&ringclock,0)==kIOReturnTimeout && fixture.released==released && r.b.core.retiring()==2);
+    r.complete(client);
+    CHECK(!r.b.core.releaseAll(&ringclock,0) && !r.b.core.capacity() && !r.b.core.retiring() && fixture.released==released+3);
+    CHECK(!r.b.page->reclaimed);
+}
+
 int main()
 {
     completion();trips();overtaken();replayed();wrap();publication();retiredOnce();protection();closedClient();lateMap();
+    acceptedFree();freeTrips();freesHeld();freesLost();
     std::puts("PASS: progress page: completion per queue and connection, a sibling past a failed fence, exact errors kept, replay, "
-              "revive, fence wrap, publication order, one claim per job, read-only mapping, closed client, late map");
+              "revive, fence wrap, publication order, one claim per job, read-only mapping, closed client, late map; accepted frees: handle gone, address after the page says so, order, lease, "
+              "display use, submit in progress, recovery, close");
     return 0;
 }
