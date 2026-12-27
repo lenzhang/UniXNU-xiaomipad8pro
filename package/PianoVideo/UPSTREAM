@@ -196,3 +196,31 @@ PianoVideo.cpp and VideoBringup.h pass the parsed reservation and visibility
 to the existing Piano arena and stream ledger. See drivers/soc/video/Sm8750Video.cpp
 and drivers/soc/video/tests/stream_host.cpp. The independent Piano geometry
 arithmetic is retained. Decoder parser details are in vt/UPSTREAM.
+
+No unique-page hash beside a session's arena (2026-12-27): adapted from yzddmr6/onepluspad-2pro-macos at
+048037bee69758f7178901d96080e6ee67d3c6a7 ("video: keep the arena page ledger in IOMalloc without a unique-page hash", by snwct),
+BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and contributors. Their files carry "Origin:
+https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 3365412ecd7bfe63fd7a7c83e309a25c8bec6119".
+  drivers/soc/video/Sm8750Video.cpp (dmaAlloc, dmaAllocArena) -> PianoVideo.cpp (dmaAlloc, wireArena).
+The hash proved only that the allocator had given no page twice; each page is still checked where it is mapped (VideoSmmu.h build,
+VideoArena.h buildArena). Changed: the arena stays a page list without a kernel mapping, so it also keeps one page handle per page
+to free by, where theirs is a descriptor.
+
+Upstream comparison (2026-12-27), no source text copied:
+  sqlsec/Snapdragon-Hackintosh PR #100, "feat(video): support AV1 Main 10-bit hardware decode and P010 output"
+  (MIT; Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors). Its av1C depth admission, P010/x420 output,
+  QC10C stride/scanline/metadata shape and buffer sizing were already present (notably bb8bcf60c and b620b1e1c). The local
+  linear-RAW programming decision is retained. tests/av1_host.cpp and tests/geometry_host.cpp independently pin admission,
+  rejection and the 3840x2176 geometry constants.
+  UniXNU/QcomIris PR #3, "fix(av1,vp9): recycle HFI_GEN2_PICTURE_NOSHOW frames instead of flagging error"
+  (GPL-2.0; behaviour facts only). AV1/VP9 already recycle both empty and populated NOSHOW RAW loans without a decode error,
+  while real corruption remains an error. tests/session_host.cpp av1CompletionRun records that existing contract explicitly.
+
+System sleep, 2026-12-27 · yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4 (final state), BSD-2-Clause-Patent, Copyright (c) 2026 yzddmr6 and
+contributors. Commit 0be515d501eb3c94006e5aa5edcbb0c35c138a8a, drivers/soc/video/erhai-video.patch.
+Taken: the resident core's collapse with its firmware kept and its resume (VideoBringup.h suspendResident, resumeResident, VideoOps.h's
+steps, VideoHw.h's polls), PianoVideo::setPowerState, the tests' model of a suspended firmware.
+Changed: a call that arrives while the pad sleeps waits for the wake (nativeOpLock); theirs answers -35. Both context banks' TLBs are
+synchronised at the resume; a resume that fails quarantines the core.
+The votes go through package/include/PianoRpmhVote.h (ff2fd8cce231cce2f9a68321705289f26a0d97cf, 3f00ed5f62d8b6eec98f1c7ca7974f389bcbe0ec):
+the kernel owns the APPS RSC (k27 0205). This package's own writes to DRV-2's TCSes are gone.

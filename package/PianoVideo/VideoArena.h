@@ -288,7 +288,7 @@ struct NoStageNotes {
   static void pool(unsigned &free, unsigned &target, unsigned &reserved, unsigned &wired) { free = target = reserved = wired = 0; }
 };
 // The steps are REA-arena-boot-hang §2's: 0 the fresh backing begins, 1 its pages, 2 the wiring, 3 the clean, 5 the descriptor
-// (4, the ledger, is the kernel's own between attach and takeViews), 6 a view. `format` is the line after the step: at most
+// (4 is unused), 6 a view. `format` is the line after the step: at most
 // two conversions, both %llu, filled from a and b. A line that has a duration ends in " us" and that duration, appended here
 // from `us`; a line without one leaves it at kStageNoUs.
 constexpr uint64_t kStageNoUs = ~0ull;
