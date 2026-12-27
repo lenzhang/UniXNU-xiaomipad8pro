@@ -14,6 +14,12 @@
 //
 // Reserve uses the source after AC debounce. Keep the physical attachment
 // in AppleRawExternalConnected and mirror the effective supply to XNU.
+//
+// Two owners (GaugeOwner.h): external power, the adapter and the charge limit follow the charger whether the gauges answer or not;
+// a gauge value that is not known leaves the registry instead of standing as if it were measured. TelemetryValid says which.
+// Origin of the TelemetryValid contract (true with a measured sample, false with the last level left when it is stale):
+// yzddmr6/onepluspad-2pro-macos 8ba1bacd308cd8c9f370867ffa0f331450a854c4, drivers/soc/power/PowerSource.cpp,
+// Copyright (c) 2026 Leo Zhang, Copyright (c) 2026 yzddMr6 and contributors, BSD-2-Clause-Patent.
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -43,10 +49,10 @@ PianoAcRootSync gRootAc;   // what IOPMrootDomain was last told about the AC ada
 // piano-power-ps-acsync: tell the root domain the published external power once at the first publication (its acAdaptorConnected
 // starts true: a tablet booted on battery would stay "on AC" to the kernel's CPU PM, BSD power source and clamshell rules) and on
 // every change of it afterwards; nothing while it already knows. No root domain yet: the next publication tries again.
-void syncRootAc(bool enabled, bool external)
+void syncRootAc(const BatteryValues &v, bool external)
 {
   uint32_t msg = 0;
-  if (!enabled || !piano_ac_root_sync_due(&gRootAc, external, &msg)) return;
+  if (!v.rootAcSync || !v.externalKnown || !piano_ac_root_sync_due(&gRootAc, external, &msg)) return;
   IOPMrootDomain *root = IOService::getPMRootDomain();
   if (!root) return;
   const bool first = !gRootAc.sent;
@@ -55,6 +61,16 @@ void syncRootAc(bool enabled, bool external)
   IOLog("PianoPower: battery: root domain AC adaptor %s (%s, receivePowerNotification %#x)\n",
         external ? "connected" : "disconnected", first ? "first publication" : "edge", msg);
 }
+}  // namespace
+
+class AppleSmartBattery;
+
+namespace {
+// Both publishers run on the PianoPower worker. The watch must still
+// see its supply if allocation or attachment of the service fails.
+Reserve gReserve;
+ReserveView gLevel = {true, false, false, kTimeUnknown};
+AppleSmartBattery *gBattery;
 }  // namespace
 
 // macOS 27.3's powerd reads the battery per pack and per bank: the pack's BatteryData, then each AppleSmartBatteryBank child's
@@ -78,6 +94,12 @@ class AppleSmartBattery : public IOPMPowerSource {
   unsigned percent = 0;
   bool valid = false, attached = false, charging = false, full = false, held = false;
   ReserveView reported = {true, false, false, kTimeUnknown};
+  GaugeShown shown = GaugeShown::complete;   // the last gauge state applied
+  // The last measured level and the times made for it (GaugeOwner.h): a held or unknown sample
+  // publishes them and the reserve is decided on them, not on a missing sample's zeroes.
+  unsigned lastPercent = 0, lastRawMah = 0, lastFullMah = 0, lastTimeToEmpty = kTimeUnknown, lastTimeToFull = kTimeUnknown;
+  int lastInstantMa = 0;
+  bool lastClamped = false, fTimedExternal = false;   // the external power the published times were made for
 
   // The native 27.3 write surface (20261201-smc-battery): powerd's IORegistryEntrySetCFProperties carries exactly one number,
   // ShipChargeLimitData (0 limit off, non-zero on at 80/75, 50..99 at that stop, ChargePolicy.h piano_charge_config_ship). It
@@ -257,6 +279,7 @@ class AppleSmartBattery : public IOPMPowerSource {
     OSSafeReleaseNULL(pack);
     IOPMPowerSource::free();
   }
+  bool hasHealthPack() const { return pack != nullptr; }
 
   void stale()
   {
@@ -277,16 +300,37 @@ class AppleSmartBattery : public IOPMPowerSource {
     updateStatus();
   }
 
-  void apply(BatteryValues v, const ReserveView &level)
+  void apply(BatteryValues v)
   {
-    gOwner->setProperty("LastValidSampleUptimeMS", v.sampleMs, 64);
+    if (v.shown == GaugeShown::held) {
+      // This sample missed: whether it charges is the last complete one's word, as long as the source is still there.
+      v.charging = charging && (!v.externalKnown || v.external);
+      v.full = full && (!v.externalKnown || v.external);
+    } else if (v.shown == GaugeShown::unknown) {
+      v.charging = v.full = false;
+    }
+    // The reserve, the published level and the times: a held or unknown sample keeps the last measured level.
+    if (v.shown == GaugeShown::complete || v.shown == GaugeShown::partial) {
+      lastPercent = v.percent; lastRawMah = v.rawMah; lastFullMah = v.fullMah; lastClamped = v.clamped;
+      lastInstantMa = v.instantMa; lastTimeToEmpty = v.timeToEmpty; lastTimeToFull = v.timeToFull;
+    } else {
+      v.percent = lastPercent; v.rawMah = lastRawMah; v.fullMah = lastFullMah; v.clamped = lastClamped;
+      v.instantMa = lastInstantMa; v.timeToEmpty = lastTimeToEmpty; v.timeToFull = lastTimeToFull;
+    }
+    gLevel = reserve(gReserve, v, v.sampleMs);
+    const ReserveView &level = gLevel;
+    gOwner->setProperty("TelemetryValid", v.shown == GaugeShown::complete ? kOSBooleanTrue : kOSBooleanFalse);
+    gOwner->setProperty("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
+    if (v.shown == GaugeShown::complete) gOwner->setProperty("LastValidSampleUptimeMS", v.sampleMs, 64);
+    else gOwner->removeProperty("LastValidSampleUptimeMS");
     // #618: the weak-port burst can exceed 40 reports/s. Coalesce before
     // allocating the registry dictionaries. A change that powerd acts on is
     // published and announced immediately, even on the same uptime tick.
     if (v.gaugeFields && cycles.update(v.cycles < kCycleCountUnknown, v.cycles)) v.cycles = cycles.count;
     const bool edge = level.external != reported.external || level.warn != reported.warn ||
                       level.critical != reported.critical || v.external != attached || v.charging != charging ||
-                      v.percent != percent || v.full != full || v.healthHold != held || (!pack && healthPackReady(v));
+                      v.percent != percent || v.full != full || v.healthHold != held || (!pack && healthPackReady(v)) ||
+                      v.shown != shown;
     if (valid && !edge && v.sampleMs - updated < 1000) return;
     updated = v.sampleMs;
     reported = level;
@@ -295,11 +339,35 @@ class AppleSmartBattery : public IOPMPowerSource {
     percent = v.percent;
     full = v.full;
     held = v.healthHold;
+    shown = v.shown;
     valid = true;
-    gOwner->setProperty("TelemetryValid", kOSBooleanTrue);
-    gOwner->setProperty("AdapterContractKnown", v.adapterContractKnown ? kOSBooleanTrue : kOSBooleanFalse);
-    flag("TelemetryValid", true);
+    flag("TelemetryValid", v.shown == GaugeShown::complete);
     health(v);
+    applyLimit(v);
+    if (v.externalKnown) applyCharger(v, level);
+    switch (v.shown) {
+      case GaugeShown::complete: applyGauges(v, level); break;
+      case GaugeShown::held:
+        if (v.externalKnown && v.external != fTimedExternal) noTimes(v);   // they were for the other source
+        break;
+      case GaugeShown::partial: applyGauges(v, level); withdrawTotals(v); break;
+      case GaugeShown::unknown: withdrawTotals(v); withdrawPack(); break;
+    }
+    setIsCharging(v.charging);
+    flag("FullyCharged", v.full);
+    setAtWarnLevel(level.warn);
+    setAtCriticalLevel(level.critical);
+    flag("built-in", true);
+    text("DeviceName", "bq27z561 x2");
+    text("Manufacturer", "Texas Instruments");
+    powerTelemetry(v);
+    updateStatus();
+  }
+
+ private:
+  // The charge limit: the policy's own state.
+  void applyLimit(const BatteryValues &v)
+  {
     flag("PianoChargeLimitEnabled", v.healthEnabled);
     flag("PianoChargeHold", v.healthHold);
     flag("PianoChargePending", v.healthPending);
@@ -324,18 +392,45 @@ class AppleSmartBattery : public IOPMPowerSource {
       OSSafeReleaseNULL(status);
       OSSafeReleaseNULL(dict);
     }
+  }
+
+  // External power, the adapter and why it does not charge: the charger's.
+  void applyCharger(const BatteryValues &v, const ReserveView &level)
+  {
     flag("PianoAdapterContractKnown", v.adapterContractKnown);
     text("PianoAdapterSource", v.adapterContractKnown ? "UCSI RDO" : "Rp/unknown");
-    if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
-    else clear("PianoNetPowerMW");
     if (v.pathName[0]) text("PianoChargePathName", v.pathName);
     else clear("PianoChargePathName");
-    setBatteryInstalled(v.installed);
     setExternalConnected(level.external);
     setExternalChargeCapable(v.chargeCapable);
-    setIsCharging(v.charging);
-    setAtWarnLevel(level.warn);
-    setAtCriticalLevel(level.critical);
+    flag("AppleRawExternalConnected", v.external);
+    adapter(v);
+    charger(v);
+  }
+
+  void charger(const BatteryValues &v)
+  {
+    const ChargerDataPub cd = chargerData(v);
+    OSDictionary *charger = OSDictionary::withCapacity(3);
+    OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
+             *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
+    if (charger && notCharging && slowCharging) {
+      charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
+      charger->setObject("NotChargingReason", notCharging);
+      charger->setObject("SlowChargingReason", slowCharging);
+      property("ChargerData", charger);
+    }
+    OSSafeReleaseNULL(slowCharging);
+    OSSafeReleaseNULL(notCharging);
+    OSSafeReleaseNULL(charger);
+  }
+
+  // Everything the two gauges measure.
+  void applyGauges(const BatteryValues &v, const ReserveView &level)
+  {
+    if (v.netValid) number("PianoNetPowerMW", v.netMw);   // charge-parity: the top bar's net battery power
+    else clear("PianoNetPowerMW");
+    setBatteryInstalled(v.installed);
     setCurrentCapacity(v.percent);
     setMaxCapacity(v.maxCapacity);
     setVoltage(v.voltageMv);
@@ -343,7 +438,6 @@ class AppleSmartBattery : public IOPMPowerSource {
     if (!v.gaugeFields || v.cycles != kCycleCountUnknown) setCycleCount(v.cycles);
     else clear(kIOPMPSCycleCountKey);
     setTimeRemaining(v.gaugeFields && level.remaining == kTimeUnknown ? -1 : int(level.remaining));
-    flag("FullyCharged", v.full);
     number("InstantAmperage", v.instantMa);
     number("AppleRawCurrentCapacity", v.rawMah);
     number("AppleRawMaxCapacity", v.fullMah);
@@ -364,50 +458,42 @@ class AppleSmartBattery : public IOPMPowerSource {
     }
     number("AvgTimeToEmpty", v.timeToEmpty);
     number("AvgTimeToFull", v.timeToFull);
+    fTimedExternal = v.external;
     // What a Mac's AppleSmartBattery publishes next to these (this Mac's own node is the reference): the update stamp, the
     // built-in mark and the raw duplicates. powerd tracks the battery through these keys (2026-11-15 CHGUI: it showed 12 % all
     // boot while the registry tracked 95 -> 90 %, so the shape it expects matters as much as the values).
     if (v.updateSec) number("UpdateTime", v.updateSec);
-    flag("built-in", true);
-    flag("AppleRawExternalConnected", v.external);
     if (v.temperatureValid) number("Temperature", v.temperatureCenti);
     else clear("Temperature");
-    text("DeviceName", "bq27z561 x2");
-    text("Manufacturer", "Texas Instruments");
-    adapter(v);
-    powerTelemetry(v);
-    charger(v);
-    updateStatus();
   }
 
- private:
-  void charger(const BatteryValues &v)
+  void noTimes(const BatteryValues &v)
   {
-    const ChargerDataPub cd = chargerData(v);
-    OSDictionary *charger = OSDictionary::withCapacity(3);
-    OSNumber *notCharging = OSNumber::withNumber(cd.notChargingReason, 64),
-             *slowCharging = OSNumber::withNumber(cd.slowChargingReason, 32);
-    if (charger && notCharging && slowCharging) {
-      charger->setObject("IsCharging", cd.isCharging ? kOSBooleanTrue : kOSBooleanFalse);
-      charger->setObject("NotChargingReason", notCharging);
-      charger->setObject("SlowChargingReason", slowCharging);
-      property("ChargerData", charger);
-    }
-    OSSafeReleaseNULL(slowCharging);
-    OSSafeReleaseNULL(notCharging);
-    OSSafeReleaseNULL(charger);
+    setTimeRemaining(v.gaugeFields ? -1 : int(kTimeUnknown));
+    number("AvgTimeToEmpty", kTimeUnknown);
+    number("AvgTimeToFull", kTimeUnknown);
+  }
+
+  // What takes both packs: half of a sum is not a reading.
+  void withdrawTotals(const BatteryValues &v)
+  {
+    static const char *const kKeys[] = {
+      kIOPMPSAmperageKey, "InstantAmperage", "PianoNetPowerMW", "AppleRawCurrentCapacity", "AppleRawMaxCapacity",
+      "NominalChargeCapacity", kIOPMPSDesignCapacityKey, kIOPMPSCycleCountKey, kIOPMPSBatteryHealthKey, "PianoGaugeFullyDischarged",
+    };
+    for (const char *key : kKeys) clear(key);
+    noTimes(v);
+  }
+
+  // What one pack can say. The level stays, as the last measurement (no 0 %: that reads as an empty battery), with its UpdateTime.
+  void withdrawPack()
+  {
+    clear(kIOPMPSVoltageKey);
+    clear("Temperature");
   }
 };
 
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
-
-namespace {
-// Both publishers run on the PianoPower worker. The watch must still
-// see its supply if allocation or attachment of the service fails.
-Reserve gReserve;
-ReserveView gLevel = {true, false, false, kTimeUnknown};
-AppleSmartBattery *gBattery;
-}
 
 const ReserveView &pianopower::batteryReserve()
 {
@@ -421,15 +507,12 @@ void pianoBatteryInvalidate()
 
 bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
 {
-  if (!v.known || !v.installed) {
-    gReserve.draining = false; // a gap is not evidence of uninterrupted drain
-    if (!gBattery && owner) owner->setProperty("TelemetryValid", kOSBooleanFalse);
-    pianoBatteryInvalidate();
-    return gBattery != nullptr;
-  }
-  gLevel = reserve(gReserve, v, v.sampleMs);
   if (!gBattery) {
-    if (!owner) return false;
+    if (!owner || (v.shown != GaugeShown::complete && v.shown != GaugeShown::partial)) {   // no measured level yet
+      gReserve.draining = false; // a gap is not evidence of uninterrupted drain
+      if (owner) owner->setProperty("TelemetryValid", kOSBooleanFalse);
+      return false;
+    }
     AppleSmartBattery *b = OSTypeAlloc(AppleSmartBattery);
     if (!b || !b->init() || !b->attach(owner)) {
       IOLog("PianoPower: battery: FAILED to create the power source\n");
@@ -438,15 +521,15 @@ bool pianoBatteryUpdate(IOService *owner, const BatteryValues &v)
     }
     gOwner = owner;
     // The values are in the registry before anyone can find the service.
-    b->apply(v, gLevel);
+    b->apply(v);
     b->registerService();
     gBattery = b;   // the attachment keeps it; this reference is the driver's
     IOLog("PianoPower: battery: AppleSmartBattery (IOPMPowerSource) published: %u %%, %s%s\n", v.percent,
           gLevel.external ? (v.charging ? "on power, charging" : v.full ? "on power, full" : "on power, not charging") : "on battery",
           v.clamped ? " (shown at the floor)" : "");
   } else {
-    gBattery->apply(v, gLevel);
+    gBattery->apply(v);
   }
-  syncRootAc(v.rootAcSync, gLevel.external);
+  syncRootAc(v, gLevel.external);
   return true;
 }

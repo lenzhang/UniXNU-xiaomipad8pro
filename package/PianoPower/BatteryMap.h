@@ -17,6 +17,7 @@
 #include "Gauge.h"
 #include "BatteryTelemetry.h"
 #include "ChargerPmic.h"
+#include "GaugeOwner.h"
 
 namespace pianopower {
 
@@ -28,6 +29,8 @@ struct BatteryValues {
   uint64_t sampleMs = 0;       // monotonic worker timestamp for announcements
   bool known = false;          // a reading to show (until the first one, nothing is published)
   bool implausible = false;    // a reading was there but its capacities are not believable: not published either
+  GaugeShown shown = GaugeShown::complete;   // what the gauges' half may say (GaugeOwner.h); the publisher sets it
+  bool externalKnown = false;  // the charger's half was seen this time, by the port, the firmware or a battery taking charge
   bool installed = false, external = false, chargeCapable = false, charging = false, full = false;
   bool clamped = false;        // the percentage shown was raised to the floor
   unsigned percent = 0, maxCapacity = 100;
@@ -101,6 +104,26 @@ inline unsigned minutes(long mah, long ma)
   return m >= long(kTimeUnknown) ? kTimeUnknown - 1 : unsigned(m);
 }
 
+// The source as the port and the charger firmware show it.
+inline void mapAdapter(BatteryValues &v, const PortState &port, const AdapterReal *real)
+{
+  v.adapter = true;
+  v.adapterFamily = kFamilyTypeC;
+  if (real && real->ok && real->mv >= 4000 && real->mv <= 22000 && real->ma > 0) {
+    // The firmware's own numbers: the bus it reports (a PD contract at its settled voltage, or 5 V) and the offer in force
+    v.adapterMv = unsigned(real->mv);
+    v.adapterMa = unsigned(real->ma > 5000 ? 5000 : real->ma);
+    v.adapterPd = real->pd;
+    v.adapterContractKnown = real->pd;
+  } else {
+    v.adapterMv = 5000;
+    v.adapterMa = rpMilliamps(port.rpBits);
+    v.adapterPd = false;
+  }
+  v.power.adapterKind = v.adapterPd ? AdapterKind::UsbPd : AdapterKind::TypeC;
+  v.adapterWatts = (v.adapterMv * v.adapterMa + 500000) / 1000000;
+}
+
 // packs: the two readings (either may be missing); pack: their combination; port: null when the Type-C block is not readable;
 // floorPct: piano-power-ps-floor; real: the charger firmware's view of the source (null at level 1); nowSec: the reading's
 // calendar time (0: unknown).
@@ -108,6 +131,13 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
                                 unsigned floorPct, const AdapterReal *real = nullptr, uint32_t nowSec = 0, bool guard = true)
 {
   BatteryValues v;
+  // The charger's half first: it does not wait for the gauges. On external power: a source's Rp on the Type-C port, else (no
+  // port view) a battery that takes charge.
+  const bool portSeen = port && port->ok;
+  v.externalKnown = portSeen || pack.ok;
+  v.external = portSeen ? port->sourceSeen : pack.ok && pack.charging;
+  v.chargeCapable = v.external;
+  if (v.external && portSeen) mapAdapter(v, *port, real);
   if (!pack.ok) return v;
   // A reading with implausible capacities is not published at all, not even as an update: powerd anchors the percentage it
   // shows on the values it sees first (2026-11-15: pmset said 12 % for a whole boot while the registry tracked 95 -> 90 %),
@@ -121,9 +151,6 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
   v.known = true;
   v.installed = true;
   v.updateSec = nowSec;
-  // On external power: a source's Rp on the Type-C port, else (no port view) a battery that takes charge.
-  v.external = port && port->ok ? port->sourceSeen : pack.charging;
-  v.chargeCapable = v.external;
   v.charging = v.external && pack.charging;
   v.full = v.external && (pack.full || pack.socPct >= 100);
   v.percent = unsigned(pack.socPct > 100 ? 100 : pack.socPct < 0 ? 0 : pack.socPct);
@@ -157,23 +184,6 @@ inline BatteryValues mapBattery(const GaugeReading *packs, unsigned n, const Pac
   if (pack.discharging) v.timeToEmpty = minutes(v.rawMah, -average > 0 ? -average : -long(pack.currentMa));
   if (pack.charging && v.fullMah > v.rawMah) v.timeToFull = minutes(long(v.fullMah) - long(v.rawMah), average > 0 ? average : pack.currentMa);
   v.timeRemaining = v.charging ? v.timeToFull : !v.external ? v.timeToEmpty : kTimeUnknown;
-  if (v.external && port && port->ok) {
-    v.adapter = true;
-    v.adapterFamily = kFamilyTypeC;
-    if (real && real->ok && real->mv >= 4000 && real->mv <= 22000 && real->ma > 0) {
-      // The firmware's own numbers: the bus it reports (a PD contract at its settled voltage, or 5 V) and the offer in force
-      v.adapterMv = unsigned(real->mv);
-      v.adapterMa = unsigned(real->ma > 5000 ? 5000 : real->ma);
-      v.adapterPd = real->pd;
-      v.adapterContractKnown = real->pd;
-    } else {
-      v.adapterMv = 5000;
-      v.adapterMa = rpMilliamps(port->rpBits);
-      v.adapterPd = false;
-    }
-    v.power.adapterKind = v.adapterPd ? AdapterKind::UsbPd : AdapterKind::TypeC;
-    v.adapterWatts = (v.adapterMv * v.adapterMa + 500000) / 1000000;
-  }
   return v;
 }
 

@@ -8,7 +8,9 @@
 
 // Publishes the power source on the first call with a reading (nothing before: 0 % would read as an empty battery) and updates it
 // afterwards; a lost sample marks telemetry stale and clears what is live, retaining the last valid capacities.
-// owner: the service it is attached under. Returns true once published.
+// v.shown says what the gauges' half may show (GaugeOwner.h) and v.externalKnown whether the charger's half was seen;
+// each is updated without the other, and a gauge value that is not known is taken out. owner: the service it is attached under.
+// Returns true once published.
 bool pianoBatteryUpdate(IOService *owner, const pianopower::BatteryValues &v);
 void pianoBatteryInvalidate();
 

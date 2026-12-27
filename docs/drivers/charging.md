@@ -373,9 +373,29 @@ hardware. The values (`BatteryMap.h`, host-tested in `tests/battery_host.cpp`):
 | `AdapterDetails`, `AppleRawAdapterDetails` | the held USB PD contract and the source's offers (`UsbHvcMenu`), else the raised input or the Rp current; the second is an array of the same dictionary; both empty without a source |
 | `PowerTelemetryData` | measured input voltage, current and power, signed `BatteryPower` (positive into the packs) and `SystemLoad`, in mV, mA and mW |
 | `BatteryData` | the pack's charge, capacities, cycles and temperature; the same on the one `AppleSmartBatteryPack` and its one `AppleSmartBatteryBank` |
-| `TelemetryValid` | false after a lost or implausible reading or a lost charger link: the live values are cleared, the capacities stay |
+| `TelemetryValid` | true when the gauge values are this sample's, from both packs; false while a value is held or unknown (`GaugeOwner.h`) or after a lost charger link |
+| `UpdateTime` | when the gauges were sampled, not when the values were published |
 | `ChargerData` | `IsCharging`, `NotChargingReason`, `SlowChargingReason` (below; `ChargerData.h`) |
 | `AtWarnLevel`, `AtCriticalLevel` | the reserve at 10 % and 2 % (Low charge, below) |
+
+**A gauge that misses (`GaugeOwner.h`; host-tested in `tests/gauge_owner_host.cpp` through PianoPower.cpp and PianoBattery.cpp, not
+run on the tablet).** The gauges own the level, voltage, currents, capacities, temperature, cycles and times; the charger owns
+external power, the adapter, `ChargerData` and the root domain's AC adaptor. Each half is published without the other: a cable pulled
+while the gauges miss is seen at once. The gauges' half:
+
+| Sample | Published |
+|---|---|
+| both packs | everything, `TelemetryValid` true |
+| missed, or one pack only, and the last complete sample is at most 10 s old (`GaugeAlerts::kKeepMs`, two sample periods) | the last complete sample, `TelemetryValid` false |
+| one pack only for longer (or from the start) | that pack's level, voltage and temperature; what takes both packs is taken out |
+| none for longer, or not believable | only the last level, with its own `UpdateTime`; voltage, currents, capacities, temperature, cycles and health are taken out, times unknown, not charging |
+
+A key that is not known is absent, never 0 and never the old value: PianoTorch and PianoBacklight skip an absent `Temperature`,
+PianoAudio does not send an absent `Voltage`. `PowerTelemetryData` is filled with a measured level (one pack or two) and empty while
+the last level is held or unknown. The charger codec does not ask the firmware for the pack voltage and current
+(`0x2026`, `0x2027`) once the gauges are found (`piano_mca_own`): the gauges give it those, or nothing. The firmware's battery
+temperature (`0x202a`) stays the firmware's, an extra vote in the policy that is never shown as the gauges'. Line: `ps: gauges: ...`,
+when the state changes.
 
 **ChargerData, the root domain's AC adaptor and the AC debounce (2026-12-13, `[PianoAcSyncV1]`; host-tested in
 `tests/chargerdata_acsync_host.cpp`, not run on the tablet).** Clean-room from the behaviour the BSD-2-Clause-Patent UniXNU-sheng
