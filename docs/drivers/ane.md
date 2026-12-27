@@ -274,7 +274,12 @@ By hand on the tablet: `sudo /usr/local/libexec/piano-ane-dsp --probe` runs the 
 
 The helper: `bash tooling/native/npu/anehelper/tests/run-anehelper-host.sh` and `python3 tooling/native/npu/dsp-skel/tests/test_skel.py`.
 The skeleton's own operator code runs there on a model of the DSP's units; the model rounds as IEEE does where the vector unit has its
-own format, and says nothing about speed. Not yet run on a tablet with this skeleton.
+own format (a sum of zeros included, `dsp-skel/UPSTREAM`), and says nothing about speed.
+
+On a tablet (macOS 27.3, 2026-12-27, `ane_sweep vision`): the proof passes 4 of 4 in 0.12 s. 36 Vision requests give 27 answers,
+1 error and 8 "not offered", as on a Mac. On the DSP: the three networks of text recognition (44 ms for the detector, 69 ms for each
+recognizer, whose CPU time is 37 ms), subject lifting (604 of 604 operations) and the two saliency heads; every other network names
+its reason in `cpu_because`. No SMMU fault. Text recognition takes 1.8 s from the second picture on, subject lifting 0.2 s.
 
 Host (`bash package/PianoAne/tests/run-ane-host.sh`, also in CI): the core under ASan+UBSan and under TSan (state
 machine, deadlines, queue full, helper death with callers, async pending and live mappings, client close, every bound
