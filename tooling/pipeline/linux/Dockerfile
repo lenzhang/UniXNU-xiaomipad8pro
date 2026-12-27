@@ -16,7 +16,7 @@ RUN sed -i "s#http://archive.ubuntu.com/ubuntu/#https://snapshot.ubuntu.com/ubun
  && DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y -qq --allow-downgrades >/dev/null \
  && rm -f /etc/apt/preferences.d/snapshot \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    autoconf automake bison build-essential ccache clang-21 cmake device-tree-compiler file flex git libbsd-dev \
+    autoconf automake bison build-essential ccache clang-21 cmake device-tree-compiler ffmpeg file flex git libbsd-dev \
     libc++-21-dev libc++abi-21-dev libclang-rt-21-dev libssl-dev libtool llvm-21 llvm-21-dev lld-21 m4 mtools ninja-build patch pax perl pkg-config \
     python3 rsync tcsh unifdef uuid-dev xz-utils zlib1g-dev >/dev/null \
  && rm -rf /var/lib/apt/lists/*
