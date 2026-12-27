@@ -109,6 +109,7 @@ nice -n 19 python3 -B "$D/package/PianoSleep/tests/reserve/host.py"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all -I "$P" \
   "$P/tests/chargerdata_acsync_host.cpp" "$T/AcDebounce_san.o" "$T/ChargePolicy_acsync_san.o" -o "$T/chargerdata_acsync_host"
 PIANO_TEST_NO_REAL_DEVICE=1 "$T/chargerdata_acsync_host" || { echo "Error: PianoPower ChargerData / AC sync host tests failed" >&2; exit 1; }
+bash "$P/tests/gauge_owner.sh"   # a gauge that misses: what the battery still shows (GaugeOwner.h), from PianoPower.cpp itself
 # The DSP client contract (package/include/PianoAdspContract.h): the QRTR port table against the router codec, the health pieces and
 # the quiet flag (QrtrPorts.c, AdspHealth.h), the charger codec's "configured", GLINK's late registration (QcomGlink.c).
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$D/package/include" "$P/tests/ports_host.cpp" "$T/QrtrPorts.o" "$T/QcomQrtr.o" \

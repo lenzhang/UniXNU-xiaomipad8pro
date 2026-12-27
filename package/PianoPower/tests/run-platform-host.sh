@@ -64,3 +64,4 @@ run rsc_irq_host.cpp
 run rsc_irq_handoff_host.cpp
 "$P/tests/portcharge.sh"
 "$P/tests/charge-controls.sh"
+"$P/tests/gauge_owner.sh"
