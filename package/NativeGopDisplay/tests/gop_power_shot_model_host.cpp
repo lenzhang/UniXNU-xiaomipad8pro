@@ -207,7 +207,7 @@ struct PowerModel {
         needsWake = true; // success or a failure from a dispatched DPU sleep
     }
 
-    void panelOn()
+    bool panelOn()
     {
         if (needsWake) {
             needsWake = false;
@@ -217,11 +217,13 @@ struct PowerModel {
                 wakeResult = panel::panelOn(io, panelPath, panel::Options{}, sleepResult.enginesStopped, sleepResult.fetch);
                 panelAsleep = false;
                 panelUnsafe = !wakeResult.scanoutRestored;
-                backlightOnly = !wakeResult.ok || panelUnsafe;
-            } else {
-                backlightOnly = panelUnsafe; // safe sleep rollback: panelWake has nothing to restore
-            }
+                backlightOnly = !wakeResult.ok && !panelUnsafe;
+            } // else a safe sleep rollback: panelWake has nothing to restore
             dpuGate.wakePending = false;
+            if (panelUnsafe) {
+                dpuGate.latchFallback();
+                return false;   // kIOReturnOffline: the touch stays parked
+            }
             if (backlightOnly)
                 dpuGate.latchFallback();
             else
@@ -233,19 +235,21 @@ struct PowerModel {
             touchHeld = false;
             events.push_back(releaseTouch);
         }
+        return true;
     }
 
     void completeEdge()
     {
         CHECK(workerEdge && !copy.serial);
         const bool on = workerEdge->on;
+        bool scanout = true;
         if (on)
-            panelOn();
+            scanout = panelOn();
         else
             panelOff(*workerEdge);
         workerEdge.reset();
-        power.finish(on);  // a failed hardware wake still completes the software wake
-        jobDonePosted |= power.wakeComplete;
+        power.finish(on, scanout);
+        jobDonePosted |= power.wakeComplete || power.offline;
     }
 
     void swapBegin()
@@ -424,14 +428,20 @@ void testPanelFailures()
         CHECK(m.beginEdge());
         m.completeEdge();
         CHECK(m.io.ns - wakeStarted < panel::kPanelReplyTimeoutMs * 1000000ull);
-        CHECK(m.power.canPresent() && m.power.wakeComplete && !m.touchHeld && m.backlight.bothDark());
-        CHECK(m.backlightOnly == failWake && m.dpuGate.fallback == failWake);
+        CHECK(m.backlight.bothDark() && !m.backlightOnly && m.dpuGate.fallback == failWake);
         if (failWake) {
+            // No engine runs: nothing lights, the touch stays parked, and no later power edge undoes that.
             CHECK(!m.wakeResult.ok && !m.wakeResult.scanoutRestored && m.panelUnsafe);
-            CHECK(m.events == (std::vector<PowerEvent>{blank, parkTouch, sleep, wake, releaseTouch}));
-        } else {
-            CHECK(m.events == (std::vector<PowerEvent>{blank, parkTouch, sleep, wake, replay, releaseTouch}));
+            CHECK(m.power.offline && !m.power.wakeComplete && !m.power.canPresent() && m.jobDonePosted && m.touchHeld);
+            m.powerChange(1, 0);
+            CHECK(!m.beginEdge());
+            m.powerChange(1, 1);
+            CHECK(!m.beginEdge() && !m.power.canPresent() && !m.takeCopy() && m.backlight.bothDark());
+            CHECK(m.events == (std::vector<PowerEvent>{blank, parkTouch, sleep, wake}));
+            continue;
         }
+        CHECK(m.power.canPresent() && m.power.wakeComplete && !m.touchHeld);
+        CHECK(m.events == (std::vector<PowerEvent>{blank, parkTouch, sleep, wake, replay, releaseTouch}));
         m.jobDone();
         CHECK(m.events[m.events.size() - 2] == publishOn && m.events.back() == light);
         CHECK(m.vbl.due > m.io.ns && !m.familyQueued && m.takeCopy());
@@ -442,17 +452,6 @@ void testPanelFailures()
         m.vbl.fire(m.io.ns);
         m.swapBegin();
         CHECK(m.vbl.ticks == 1 && m.vbl.scheduled > m.io.ns);
-        if (failWake) {
-            m.events.clear();
-            m.powerChange(0, 1);
-            CHECK(m.beginEdge());
-            m.completeEdge();
-            m.powerChange(1, 1);
-            CHECK(m.beginEdge());
-            m.completeEdge();
-            m.jobDone();
-            CHECK(m.events == (std::vector<PowerEvent>{publishOn, light}) && m.wakeNotifications == 2);
-        }
     }
 }
 

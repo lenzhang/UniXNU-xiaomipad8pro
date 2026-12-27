@@ -2015,7 +2015,10 @@ void serve()
         gS.panelGate.ready = !gPanelBroken;
         gS.panelGate.wakePending = gPanelBroken && !want;
       }
-      gS.panelResult = panelOk ? kIOReturnSuccess : kIOReturnIOError;
+      // Offline: this wake left the flips paused (split or stopped scan-out, panel still asleep), so nothing may light the
+      // panel. IOError on a wake: the panel missed a command over verified scan-out, backlight-only power goes on.
+      const bool dark = want && (flipPanelPaused() || flipPresentationQuarantined());
+      gS.panelResult = panelOk ? kIOReturnSuccess : dark ? kIOReturnOffline : kIOReturnIOError;
       gS.panelDone = true;
       IOLockWakeup(gLock, &gS.panelDone, false);
       IOLockUnlock(gLock);

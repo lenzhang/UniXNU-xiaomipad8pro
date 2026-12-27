@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Run the production panel sleep and wake path of NativeGopDisplay and PianoDpu together on the DPU register model.
+
+split: the two DSI links disagree after a completed 11/29. The backlight must stay dark, the touch parked and the display offline.
+normal: 20 sleep and wake cycles end lit with the touch released."""
+
+from argparse import ArgumentParser
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+
+CASE = r'''
+#define PANEL_POWER_RESULT @RESULT@
+#include "DpuModes.h"
+struct SliceArgsDouble {
+    bool panel = true, directScanout = false, nightShift = false, panelEngines = false;
+    unsigned pcc = 0, ahbVote = 0;
+    bool modesEnabled() const { return true; }
+};
+#include "panel_power_fixture.h"
+
+#define CHECK(expr) do { if (!(expr)) { std::printf("FAIL %s line %d: %s\n", argv[1], __LINE__, #expr); std::exit(1); } } while (0)
+
+namespace dpu {
+@REREAD@
+@SLEEP@
+@WAKE@
+IOReturn requestPanel(void *p1)
+{
+  IOReturn answer = kIOReturnNotReady, *result = &answer;
+  IOLockLock(gLock);
+  if (false) {
+@REQUEST@
+  IOLockUnlock(gLock);
+  return answer;
+}
+
+// serve(): one request, taken at once and carried out workerDelayMs later.
+void worker()
+{
+  IOLockLock(gLock);
+  while (gS.panelWant < 0) IOLockSleep(gLock, &gS, THREAD_UNINT);
+  const int want = gS.panelWant;
+  gS.panelWant = -1;
+  IOLockUnlock(gLock);
+  std::this_thread::sleep_for(std::chrono::milliseconds(workerDelayMs));
+  if (!want && !touchParked) dcsWithTouchRunning = true;
+  const bool panelOk = want ? panelWake() : panelSleep();
+  if (!want && !touchParked) dcsWithTouchRunning = true;
+@REPLY@
+}
+}  // namespace dpu
+
+@SETPOWER@
+
+void NativeGopDisplay::copyWorkerEdge()
+{
+    IOLockLock(fCopyLock);
+    do {
+        bool on;
+@EDGE@
+    } while (false);
+    IOLockUnlock(fCopyLock);
+}
+
+void NativeGopDisplay::jobDone(NativeGopDisplay *display)
+{
+    const bool done = false;
+    IOLockLock(display->fCopyLock);
+@TAKE@
+    IOLockUnlock(display->fCopyLock);
+@COMPLETE@
+    (void)done;
+}
+
+int main(int, char **argv)
+{
+    using namespace dpu;
+    const std::string mode = argv[1];
+    gIo = model::modeSwitchFixture();
+    gHz = 30;   // the dark rate, engines retained: the default light sleep
+    CHECK(!modes::switchTiming(gIo, gHz, {.fixedHz = gHz}).why);
+    gPath = readPath(gIo);
+    gPanelOptions.engines = false;
+    NativeGopDisplay d;
+    const auto edge = [&](bool on) {
+        d.power(on);
+        std::thread w(worker);
+        d.run();
+        w.join();
+    };
+    if (mode == "normal") {
+        for (unsigned i = 0; i < 20; ++i) {
+            edge(false);
+            CHECK(gAsleep && touchParked && !d.lit && !gIo.lit());
+            edge(true);
+            CHECK(!gAsleep && !touchParked && d.lit && d.online && gIo.lit() && !gPaused);
+        }
+        CHECK(!dcsWithTouchRunning && gSleeps == 20 && gPanelWakes == 20 && !gPanelWakeFails);
+    } else {
+        edge(false);
+        CHECK(gAsleep && touchParked);
+        gIo.regs[dsiReg(1, kDsiTotal)] ^= 1u << 16;
+        gIo.dsi[1].total ^= 1u << 16;
+        edge(true);
+        const auto p = readPath(gIo);
+        CHECK(p.link[0].period == p.link[1].period && p.link[0].dsiTotal != p.link[1].dsiTotal);
+        CHECK(gPanelUnsafe && gPaused);
+        CHECK(!d.lit);
+        CHECK(!d.online && touchParked && !d.fPanelPower.canPresent());
+    }
+    std::printf("panel power %s: ok\n", argv[1]);
+}
+'''
+
+
+def between(source, start, first, last):
+    begin = source.index(first, source.index(start))
+    return source[begin:source.index(last, begin)]
+
+
+def method(source, signature):
+    begin = source.index('\n' + signature) + 1
+    return source[begin:source.index('\n}', begin) + 2]
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('--revision', help='read both drivers from this Git revision')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temp:
+        tree = ROOT
+        if args.revision:
+            tree = Path(temp) / 'tree'
+            tree.mkdir()
+            packages = ['package/' + name for name in ('NativeGopDisplay', 'PianoDpu', 'PianoA830/adreno830/platform', 'include')]
+            archive = subprocess.run(['git', 'archive', args.revision, *packages], cwd=ROOT, check=True,
+                                     stdout=subprocess.PIPE).stdout
+            subprocess.run(['tar', '-xf', '-', '-C', tree], input=archive, check=True)
+            fixture = 'package/NativeGopDisplay/tests/panel_power_fixture.h'
+            (tree / fixture).write_text((ROOT / fixture).read_text())
+        subprocess.run([sys.executable, '-B', ROOT / 'tooling/panel/panel-tables.py', 'header', ROOT / 'data/panel',
+                        Path(temp) / 'PanelTables.h'], check=True, stdout=subprocess.DEVNULL)
+        gop = (tree / 'package/NativeGopDisplay/NativeGopDisplay.cpp').read_text()
+        dpu = (tree / 'package/PianoDpu/DpuSlices.cpp').read_text()
+        power = 'bool' if '\nbool NativeGopDisplay::setPanelPower(' in gop else 'void'
+        matching = 'IOService::serviceMatching(pianotouch::kServiceClass)', 'serviceMatchingDouble()'
+        found = 'match ? IOService::copyMatchingService(match) : nullptr', 'match ? &touchService : nullptr'
+        done = '\nvoid NativeGopDisplay::jobDoneAction('
+        parts = {
+            'RESULT': power,
+            'REREAD': method(dpu, 'bool reread('),
+            'SLEEP': method(dpu, 'bool panelSleep('),
+            'WAKE': method(dpu, 'bool panelWake('),
+            'REQUEST': between(dpu, '\nbool dpuSlicesPlatformFunction(', '    } else if (!gS.panelGate.admit(',
+                               '    IOLockUnlock(gLock);\n    return true;'),
+            'REPLY': between(dpu, '\nvoid serve()', '    if (want >= 0 && gA.panel) {\n      IOLockLock(gLock);',
+                             '    if (gA.refresh == kRefreshAuto &&'),
+            'SETPOWER': method(gop, power + ' NativeGopDisplay::setPanelPower(').replace(*matching).replace(*found),
+            'EDGE': between(gop, '\nvoid NativeGopDisplay::copyThread', '        if (fPanelPower.begin(on)) {',
+                            '        auto &job = '),
+            'TAKE': between(gop, done, '    const bool wake = ', '    const bool done = '),
+            'COMPLETE': between(gop, done, '    IOLockUnlock(display->fCopyLock);\n', '    // An expired client').split('\n', 1)[1],
+        }
+        case = CASE
+        for name, text in parts.items():
+            case = case.replace(f'@{name}@', text)
+        source = Path(temp) / 'gop_panel_power.cpp'
+        source.write_text('#include <string>\n' + case)
+        binary = source.with_suffix('')
+        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++20', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pthread',
+                        '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I', temp,
+                        '-I', tree / 'package/NativeGopDisplay/tests', '-I', tree / 'package/PianoDpu', source, '-o', binary], check=True)
+        return max([subprocess.run([binary, name]).returncode for name in ('normal', 'split')])
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -10,6 +10,7 @@ struct PanelPower {
     bool pending = false;
     bool ready = true;
     bool wakeComplete = false;
+    bool offline = false;   // a wake without verified scan-out: final, nothing lights the panel
 
     bool request(bool on)
     {
@@ -23,7 +24,7 @@ struct PanelPower {
 
     bool begin(bool &on)
     {
-        if (!pending)
+        if (!pending || offline)
             return false;
         on = wantedOn;
         pending = false;
@@ -31,10 +32,12 @@ struct PanelPower {
         return true;
     }
 
-    // Both a panel wake and a backlight-only wake release presentation.
-    void finish(bool on)
+    // A panel wake and a backlight-only wake both release presentation. A wake
+    // that leaves the flips paused does not: the work loop takes the display offline.
+    void finish(bool on, bool scanout = true)
     {
-        ready = on;
+        offline = !scanout;
+        ready = on && scanout;
         wakeComplete = ready && wantedOn && !pending;
     }
 

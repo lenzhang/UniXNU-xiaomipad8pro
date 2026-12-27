@@ -305,10 +305,13 @@ configuration the DPU's own DSC encoders run. `dcsAllowed` widens to the table's
 a hung replay record or PPS is taken back by the stopped hosts' reset and the wake stands, logging one on-command/PPS line.
 
 A failed wake aborts an owned DMA in the stopped command path before restoring its saved settings. When the hosts can
-be restored, the driver attempts the bonded video restart. The copy worker waits at most 1.5 s for the panel wake reply,
-then releases touch and uses the normal work-loop signal to resume presentation, VBL and the backlight even on error.
-It logs the fallback once and skips physical panel sleep for the rest of the boot. A panel that missed a wake command can
-still stay dark. See the [y12p wake analysis](dpu-m5-analysis.md#y12p-qual1-first-wake) for register and reset evidence.
+be restored, the driver attempts the bonded video restart. The copy worker waits at most 1.5 s for the panel wake reply.
+A wake that missed a command over verified scan-out answers `kIOReturnIOError`: the copy worker releases touch, resumes
+presentation and the backlight, and skips physical panel sleep for the rest of the boot. A wake that cannot verify both links
+(split DSI totals or INTF periods, a stopped engine, an unfinished DMA) leaves the flips paused and answers `kIOReturnOffline`:
+the backlight stays off, touch stays parked and the work loop takes the display offline, as after an unverified mode switch.
+Linux orders it the same way: a failed panel enable returns before `backlight_enable` and before the panel's touch resumes
+(`drm_panel.c`, `drm_panel_prepare` / `drm_panel_enable`). See the [y12p wake analysis](dpu-m5-analysis.md#y12p-qual1-first-wake) for register and reset evidence.
 
 **4.6 External DisplayPort (B8) needs:** the DP controller `af54000` (INTF0, INTF3 for MST) and the USB/DP combo PHY (lanes 4,
 1.62–8.1 Gbit/s), AUX + link training (DPCD), HPD and orientation from the DSP's altmode service and the Type-C mux (B7, PianoPower's
