@@ -15,7 +15,9 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pad_userland import safe_path
-from pad_userland_gate import Expected, expected_userland, signatures, verify_live
+from pad_userland_gate import (
+    Expected, RECOGNIZEME_APP, RECOGNIZEME_CLIENT, expected_userland, signatures, verify_live,
+)
 from packaged_desktop import AGENT_DIR, DESKTOP_BUNDLES, MONITOR, MONITOR_APP, SEAL, verify_bundles
 
 
@@ -257,6 +259,281 @@ class AdrenoLinkTests(unittest.TestCase):
 
         unspecified = self.expected(pad=None)[dest.casefold()]
         self.assertFalse(self.verify({dest: unspecified}, [(dest, app_link_sha, sha, unavailable)]))
+
+
+RECOGNIZEME_FRAMEWORK = RECOGNIZEME_APP + "/Contents/Frameworks/Foo.framework"
+RECOGNIZEME_FOO = RECOGNIZEME_FRAMEWORK + "/Versions/B/Foo"
+RECOGNIZEME_CURRENT = RECOGNIZEME_FRAMEWORK + "/Versions/Current"
+RECOGNIZEME_FOO_LINK = RECOGNIZEME_FRAMEWORK + "/Foo"
+RECOGNIZEME_RESOURCES = RECOGNIZEME_FRAMEWORK + "/Resources"
+RECOGNIZEME_INFO = RECOGNIZEME_FRAMEWORK + "/Versions/B/Resources/Info.plist"
+RECOGNIZEME_ABSOLUTE_LINK = "/usr/local/bin/recognizeme-foo"
+RECOGNIZEME_PANE = "/Library/PreferencePanes/RecognizeMe.prefPane/Contents/MacOS/RecognizeMe"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class RecognizeMeFixture:
+    """A synthetic Recognizeme.app stage: signed thin Mach-Os, plain resources, and framework link rows."""
+
+    def __init__(self, root):
+        self.staging = root / "staging"
+        self.rows = []
+        self.link_paths = {}
+        self.main = self.binary(RECOGNIZEME_CLIENT, "com.unixnu.gate.main")
+        self.foo = self.binary(RECOGNIZEME_FOO, "com.unixnu.gate.foo")
+        self.text(RECOGNIZEME_INFO, b"<plist/>\n", "0644")
+        self.link(RECOGNIZEME_CURRENT, "B")
+        self.link(RECOGNIZEME_FOO_LINK, "Versions/Current/Foo")
+        self.link(RECOGNIZEME_RESOURCES, "Versions/Current/Resources")
+        self.link(RECOGNIZEME_ABSOLUTE_LINK, RECOGNIZEME_FOO)
+        self.write_manifest()
+
+    def _row(self, kind, path, dest, mode):
+        staged = path.relative_to(self.staging).as_posix()
+        self.rows.append("\t".join(("recognizeme", kind, "1", mode, "root", "wheel", sha(path.read_bytes()), staged, dest, "-")))
+
+    def binary(self, dest, identifier):
+        path = self.staging / f"files/recognizeme{dest}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["/usr/bin/lipo", "-thin", "arm64e", "/bin/echo", "-output", str(path)],
+                       check=True, capture_output=True)
+        path.chmod(0o755)
+        subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--identifier", identifier, str(path)],
+                       check=True, capture_output=True)
+        self._row("file", path, dest, "0755")
+        return path
+
+    def text(self, dest, data, mode):
+        path = self.staging / f"files/recognizeme{dest}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(int(mode, 8))
+        self._row("file", path, dest, mode)
+        return path
+
+    def link(self, dest, target):
+        path = self.staging / f"files/recognizeme/links{dest}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(target.encode())
+        self.link_paths[dest] = path
+        self._row("link", path, dest, "0755")
+        return path
+
+    def update_link(self, dest, target):
+        self.link_paths[dest].write_bytes(target.encode())
+        for index, row in enumerate(self.rows):
+            cols = row.split("\t")
+            if cols[8] == dest:
+                cols[6] = sha(target.encode())
+                self.rows[index] = "\t".join(cols)
+                break
+        self.write_manifest()
+
+    def write_manifest(self):
+        self.manifest = self.staging / "manifest.tsv"
+        self.manifest.parent.mkdir(parents=True, exist_ok=True)
+        self.manifest.write_text("\n".join(self.rows) + "\n")
+        self.manifest_sha = sha(self.manifest.read_bytes())
+
+    def untrusted(self):
+        return {RECOGNIZEME_CLIENT: {"thin": next(iter(signatures(self.main).values()))}}
+
+    def esp(self, trusted, untrusted=None, *, userland=None, record=None):
+        if record is None:
+            info = {"directory": ".", "manifest_sha256": self.manifest_sha}
+            if untrusted is not None:
+                info["untrusted_cdhashes"] = untrusted
+            if userland:
+                info.update(userland)
+            record = {"userland": info}
+        return SimpleNamespace(directory=self.staging, cdhashes=frozenset(trusted), record=record)
+
+
+class RecognizeMeGateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.count = 0
+
+    def fixture(self):
+        self.count += 1
+        return RecognizeMeFixture(self.root / f"case{self.count}")
+
+    @staticmethod
+    def trusted(fixture):
+        return set(signatures(fixture.foo).values())
+
+    @staticmethod
+    def evidence_rows(expected):
+        rows = []
+        for item in expected.values():
+            hashes = ",".join(f"{arch}={cd}" for arch, cd in item.cdhashes.items())
+            if item.target is None:
+                rows.append((item.dest, "-", item.digest, f"{hashes}," if hashes else "-"))
+            elif item.target_sha is None:
+                rows.append((item.dest, item.digest, "unavailable", "-"))
+            else:
+                rows.append((item.dest, item.digest, item.target_sha, f"{hashes},"))
+        return rows
+
+    def verify(self, expected, cache, rows=None, exit_code=0):
+        rows = self.evidence_rows(expected) if rows is None else rows
+        output = "".join(f"PIANO_LIVE\t{dest}\t{link}\t{sha}\t{hashes}\n" for dest, link, sha, hashes in rows)
+        remote = Mock(return_value=subprocess.CompletedProcess([], exit_code, output))
+        messages = []
+        result = verify_live(SimpleNamespace(remote=remote, log=messages.append), expected, cache, Path("gate.log"))
+        return result, messages
+
+    def test_recorded_untrusted_client_and_relative_framework_links(self):
+        fixture = self.fixture()
+        client = set(signatures(fixture.main).values())
+        self.assertEqual(len(client), 1)
+        trusted = self.trusted(fixture)
+        expected = expected_userland(fixture.esp(trusted, fixture.untrusted()))
+        for dest in (RECOGNIZEME_CLIENT, RECOGNIZEME_FOO, RECOGNIZEME_INFO, RECOGNIZEME_CURRENT,
+                     RECOGNIZEME_FOO_LINK, RECOGNIZEME_RESOURCES, RECOGNIZEME_ABSOLUTE_LINK):
+            self.assertIn(dest.casefold(), expected)
+        main = expected[RECOGNIZEME_CLIENT.casefold()]
+        self.assertTrue(main.untrusted)
+        self.assertEqual(set(main.cdhashes.values()), client)
+        self.assertFalse(expected[RECOGNIZEME_FOO.casefold()].untrusted)
+        current = expected[RECOGNIZEME_CURRENT.casefold()]
+        self.assertEqual((current.target, current.target_sha, current.cdhashes), ("B", None, {}))
+        self.assertEqual(current.digest, sha(b"B"))
+        resource_link = expected[RECOGNIZEME_RESOURCES.casefold()]
+        self.assertEqual(resource_link.target, "Versions/Current/Resources")
+        self.assertIsNone(resource_link.target_sha)
+        self.assertEqual(resource_link.cdhashes, {})
+        foo_link = expected[RECOGNIZEME_FOO_LINK.casefold()]
+        self.assertEqual(foo_link.target, "Versions/Current/Foo")
+        self.assertEqual(foo_link.target_sha, sha(fixture.foo.read_bytes()))
+        self.assertEqual(set(foo_link.cdhashes.values()), trusted)
+        absolute = expected[RECOGNIZEME_ABSOLUTE_LINK.casefold()]
+        self.assertEqual(absolute.target, RECOGNIZEME_FOO)
+        self.assertEqual(absolute.target_sha, sha(fixture.foo.read_bytes()))
+        good, messages = self.verify(expected, trusted)
+        self.assertTrue(good, messages)
+        self.assertTrue(any("Userland verified at" in line for line in messages))
+        present, messages = self.verify(expected, trusted | client)
+        self.assertFalse(present)
+        self.assertTrue(any("Present in ESP trust cache" in line for line in messages), messages)
+        rows = self.evidence_rows(expected)
+        index = next(i for i, row in enumerate(rows) if row[0] == RECOGNIZEME_CLIENT)
+        arch = next(iter(main.cdhashes))
+        rows[index] = (RECOGNIZEME_CLIENT, "-", main.digest, f"{arch}={'f' * 40},")
+        wrong, _ = self.verify(expected, trusted, rows)
+        self.assertFalse(wrong)
+
+    def test_client_cdhash_must_match_recorded_untrusted_cdhash(self):
+        fixture = self.fixture()
+        trusted = self.trusted(fixture)
+        client = next(iter(signatures(fixture.main).values()))
+        cases = (
+            ("mismatch", {RECOGNIZEME_CLIENT: {"thin": "0" * 40}}),
+            ("missing entry", {}),
+            ("other destination", {"/Applications/RecognizeMe.app/Contents/MacOS/Other": {"thin": client}}),
+            ("extra recorded hash", {RECOGNIZEME_CLIENT: {"thin": client, "arm64e": "1" * 40}}),
+            ("invalid hash", {RECOGNIZEME_CLIENT: {"thin": "abc"}}),
+        )
+        for name, untrusted in cases:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "absent from the ESP trust cache|Invalid untrusted CDHash"):
+                    expected_userland(fixture.esp(trusted, untrusted))
+        with self.subTest(name="no untrusted record"):
+            with self.assertRaisesRegex(ValueError, "absent from the ESP trust cache"):
+                expected_userland(fixture.esp(trusted))
+        with self.subTest(name="recorded hash in trust cache is ordinary"):
+            expected = expected_userland(fixture.esp(trusted | {client}, {RECOGNIZEME_CLIENT: {"thin": "0" * 40}}))
+            self.assertFalse(expected[RECOGNIZEME_CLIENT.casefold()].untrusted)
+
+    def test_untrusted_record_only_applies_to_the_client_path(self):
+        fixture = self.fixture()
+        trusted = self.trusted(fixture)
+        client = next(iter(signatures(fixture.main).values()))
+        foo = next(iter(signatures(fixture.foo).values()))
+        with self.subTest(name="other path recorded in untrusted_cdhashes"):
+            untrusted = {RECOGNIZEME_CLIENT: {"thin": client}, RECOGNIZEME_FOO: {"thin": foo}}
+            with self.assertRaisesRegex(ValueError, r"Foo\.framework/Versions/B/Foo"):
+                expected_userland(fixture.esp(set(), untrusted))
+        with self.subTest(name="another bundle binary not recorded"):
+            fixture.binary(RECOGNIZEME_PANE, "com.unixnu.gate.pane")
+            fixture.write_manifest()
+            untrusted = {RECOGNIZEME_CLIENT: {"thin": client}}
+            with self.assertRaisesRegex(ValueError, r"RecognizeMe\.prefPane"):
+                expected_userland(fixture.esp(trusted, untrusted))
+
+    def test_relative_link_rules(self):
+        fixture = self.fixture()
+        trusted = self.trusted(fixture)
+        esp = lambda: fixture.esp(trusted, fixture.untrusted())
+
+        for name, target in (("parent traversal", "../B"), ("inner traversal", "B/../B"),
+                             ("deep traversal", "../../../../etc"), ("dot component", "./B")):
+            with self.subTest(name=name):
+                fixture.update_link(RECOGNIZEME_CURRENT, target)
+                with self.assertRaisesRegex(ValueError, "Invalid expected link target"):
+                    expected_userland(esp())
+                fixture.update_link(RECOGNIZEME_CURRENT, "B")
+
+        with self.subTest(name="absolute link inside the app"):
+            fixture.update_link(RECOGNIZEME_CURRENT, RECOGNIZEME_FRAMEWORK + "/Versions/B")
+            with self.assertRaisesRegex(ValueError, "Invalid expected link target"):
+                expected_userland(esp())
+            fixture.update_link(RECOGNIZEME_CURRENT, "B")
+
+        with self.subTest(name="relative link outside a framework"):
+            fixture.link(RECOGNIZEME_APP + "/Contents/Resources/link", "Foo")
+            fixture.write_manifest()
+            with self.assertRaisesRegex(ValueError, "Invalid expected link target"):
+                expected_userland(esp())
+            fixture.rows = [row for row in fixture.rows if row.split("\t")[8] != RECOGNIZEME_APP + "/Contents/Resources/link"]
+            fixture.write_manifest()
+
+        with self.subTest(name="relative link outside the app"):
+            fixture.link("/usr/local/bin/relative-link", "Foo")
+            fixture.write_manifest()
+            with self.assertRaisesRegex(ValueError, "Invalid expected link target"):
+                expected_userland(esp())
+            fixture.rows = [row for row in fixture.rows if row.split("\t")[8] != "/usr/local/bin/relative-link"]
+            fixture.write_manifest()
+
+        with self.subTest(name="dangling relative link"):
+            fixture.update_link(RECOGNIZEME_FOO_LINK, "Versions/Current/Missing")
+            with self.assertRaisesRegex(ValueError, "Missing or cyclic expected link target"):
+                expected_userland(esp())
+            fixture.update_link(RECOGNIZEME_FOO_LINK, "Versions/Current/Foo")
+
+        with self.subTest(name="cyclic framework links"):
+            fixture.link(RECOGNIZEME_FRAMEWORK + "/A", "B")
+            fixture.link(RECOGNIZEME_FRAMEWORK + "/B", "A")
+            fixture.write_manifest()
+            with self.assertRaisesRegex(ValueError, "Missing or cyclic expected link target"):
+                expected_userland(esp())
+
+    def test_recorded_untrusted_input_shapes(self):
+        fixture = self.fixture()
+        trusted = self.trusted(fixture)
+        client = next(iter(signatures(fixture.main).values()))
+        records = (
+            ("flat arch map", {"userland": {"directory": ".", "manifest_sha256": fixture.manifest_sha,
+                                            "untrusted_cdhashes": {"thin": client}}}),
+            ("flat hash list", {"userland": {"directory": ".", "manifest_sha256": fixture.manifest_sha,
+                                             "untrusted_cdhashes": [client]}}),
+            ("client list", {"userland": {"directory": ".", "manifest_sha256": fixture.manifest_sha,
+                                          "untrusted_cdhashes": {RECOGNIZEME_CLIENT: [client]}}}),
+            ("file records", {"userland": {"directory": ".", "manifest_sha256": fixture.manifest_sha,
+                                           "files": [{"dest": RECOGNIZEME_CLIENT, "untrusted_cdhashes": {"thin": client}}]}}),
+            ("entry list", {"userland": {"directory": ".", "manifest_sha256": fixture.manifest_sha,
+                                         "untrusted_cdhashes": [{"dest": RECOGNIZEME_CLIENT, "cdhashes": {"thin": client}}]}}),
+        )
+        for name, record in records:
+            with self.subTest(name=name):
+                expected = expected_userland(fixture.esp(trusted, record=record))
+                self.assertTrue(expected[RECOGNIZEME_CLIENT.casefold()].untrusted)
 
 
 if __name__ == "__main__":

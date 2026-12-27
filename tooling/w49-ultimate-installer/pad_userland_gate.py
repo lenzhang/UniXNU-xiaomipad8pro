@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import os
 from pathlib import Path
+import posixpath
 import re
 import shlex
 
@@ -36,6 +37,15 @@ ADRENO_FRAMEWORKS = (
     "/private/var/ngpu/app-library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/",
     "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle/Contents/MacOS/",
 )
+# The Face ID add-on (stage.py --recognizeme-dir). The consent client is deliberately outside the trust cache, and only
+# the recorded untrusted CDHash may be absent from it. A framework's own relative links stay inside its bundle.
+RECOGNIZEME_APP = "/Applications/RecognizeMe.app"
+RECOGNIZEME_CLIENT = RECOGNIZEME_APP + "/Contents/MacOS/RecognizeMe"
+RECOGNIZEME_LINK = re.compile(
+    r"/Applications/RecognizeMe\.app/Contents/Frameworks/[A-Za-z0-9_-]+\.framework"
+    r"(?:/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)+")
+RELATIVE_TARGET = re.compile(r"[A-Za-z0-9_+][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+][A-Za-z0-9._+-]*)*")
+MAX_LINK_DEPTH = 64
 
 
 @dataclass(frozen=True)
@@ -49,6 +59,123 @@ class Expected:
     target_sha: str | None = None
     fields: tuple | None = None
     alternate_link_sha: str | None = None
+    untrusted: bool = False
+
+
+def _untrusted_hashes(value, where):
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, dict):
+        values = list(value.values())
+    elif isinstance(value, (list, tuple)):
+        values = list(value)
+    else:
+        raise ValueError(f"Invalid untrusted CDHash record for {where}: {value!r}")
+    hashes = set()
+    for item in values:
+        check(isinstance(item, str) and CDHASH.fullmatch(item.lower()),
+              f"Invalid untrusted CDHash for {where}: {item!r}")
+        hashes.add(item.lower())
+    check(hashes, f"Untrusted CDHash record for {where} is empty")
+    return frozenset(hashes)
+
+
+def _untrusted_block(raw, out):
+    if isinstance(raw, dict):
+        dests = [key for key in raw if isinstance(key, str) and key.startswith("/")]
+        if dests:
+            for dest in dests:
+                out[dest.casefold()] = _untrusted_hashes(raw[dest], dest)
+        elif raw:
+            if all(isinstance(value, str) and CDHASH.fullmatch(value.lower()) for value in raw.values()):
+                out[RECOGNIZEME_CLIENT.casefold()] = _untrusted_hashes(raw, RECOGNIZEME_CLIENT)
+            else:
+                raise ValueError(f"Invalid untrusted_cdhashes record: {raw!r}")
+    elif isinstance(raw, list):
+        if all(isinstance(item, str) for item in raw):
+            if raw:
+                out[RECOGNIZEME_CLIENT.casefold()] = _untrusted_hashes(raw, RECOGNIZEME_CLIENT)
+        elif all(isinstance(item, dict) for item in raw):
+            for entry in raw:
+                dest = entry.get("dest")
+                check(isinstance(dest, str), f"Invalid untrusted CDHash entry: {entry!r}")
+                value = entry.get("untrusted_cdhashes", entry.get("cdhashes"))
+                if value is not None:
+                    out[dest.casefold()] = _untrusted_hashes(value, dest)
+        else:
+            raise ValueError(f"Invalid untrusted_cdhashes record: {raw!r}")
+    elif isinstance(raw, str):
+        out[RECOGNIZEME_CLIENT.casefold()] = _untrusted_hashes(raw, RECOGNIZEME_CLIENT)
+    else:
+        raise ValueError(f"Invalid untrusted_cdhashes record: {raw!r}")
+
+
+def recorded_untrusted(record):
+    """The CDHashes stage.py recorded as untrusted, by casefolded destination, for an ESP userland build record."""
+    out = {}
+    if not isinstance(record, dict):
+        return out
+    userland = record.get("userland")
+    if isinstance(userland, dict):
+        if userland.get("untrusted_cdhashes") is not None:
+            _untrusted_block(userland["untrusted_cdhashes"], out)
+        entries = userland.get("files")
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("dest"), str) and entry.get("untrusted_cdhashes") is not None:
+                    out[entry["dest"].casefold()] = _untrusted_hashes(entry["untrusted_cdhashes"], entry["dest"])
+        elif isinstance(entries, dict):
+            for dest, entry in entries.items():
+                if isinstance(dest, str) and isinstance(entry, dict) and entry.get("untrusted_cdhashes") is not None:
+                    out[dest.casefold()] = _untrusted_hashes(entry["untrusted_cdhashes"], dest)
+    if not out and record.get("untrusted_cdhashes") is not None:
+        _untrusted_block(record["untrusted_cdhashes"], out)
+    return out
+
+
+def relative_link_target(dest, target):
+    """A framework's own relative target inside RecognizeMe.app (stage.py and install.sh rule): no '..', stays inside."""
+    if not RECOGNIZEME_LINK.fullmatch(dest) or not RELATIVE_TARGET.fullmatch(target) or ".." in target.split("/"):
+        return False
+    return posixpath.normpath(posixpath.join(posixpath.dirname(dest), target)).startswith(RECOGNIZEME_APP + "/")
+
+
+def check_link_target(dest, target):
+    if target.startswith("/"):
+        check(safe_path(target) and not dest.startswith(RECOGNIZEME_APP + "/"),
+              f"Invalid expected link target for {dest}: {target!r}")
+    else:
+        check(relative_link_target(dest, target), f"Invalid expected link target for {dest}: {target!r}")
+
+
+def _resolve_link_target(dest, target, link_map):
+    """Follow TARGET of the link at DEST through the expected links, component by component; return its absolute path."""
+    def joined(base, value):
+        return posixpath.normpath(value if value.startswith("/") else posixpath.join(posixpath.dirname(base), value))
+
+    path = joined(dest, target)
+    seen = set()
+    for _ in range(MAX_LINK_DEPTH):
+        state = path.casefold()
+        check(state not in seen, f"Missing or cyclic expected link target: {dest} -> {target}")
+        seen.add(state)
+        if entry := link_map.get(state):
+            link_dest, link_target = entry
+            path = joined(link_dest, link_target)
+            continue
+        parts = [part for part in path.split("/") if part]
+        prefix = ""
+        for index, part in enumerate(parts):
+            prefix += "/" + part
+            if entry := link_map.get(prefix.casefold()):
+                link_dest, link_target = entry
+                resolved = joined(link_dest, link_target)
+                rest = "/".join(parts[index + 1:])
+                path = posixpath.normpath(resolved + ("/" + rest if rest else ""))
+                break
+        else:
+            return path
+    check(False, f"Missing or cyclic expected link target: {dest} -> {target}")
 
 
 def installed_manifest(text):
@@ -149,12 +276,14 @@ def build_input(esp):
             owners[key] = (mode, f"{user}:{group}")
             if kind == "link":
                 target = source.read_text()
-                check(safe_path(target) and target.startswith("/"), f"Invalid expected link target for {dest}: {target!r}")
+                check_link_target(dest, target)
                 links[dest] = target
             else:
                 files[key] = (dest, sha, source)
         targets = userland.get("link_target_sha256", {})
         for target in set(links.values()):
+            if not target.startswith("/"):
+                continue
             key = target.casefold()
             if key not in files and key not in rows:
                 sha = targets.get(target)
@@ -209,27 +338,40 @@ def expected_userland(esp, *, pad=None):
     return expected_paths(esp, rows, files, owners, links, pad=pad)
 
 
-def expected_paths(esp, rows, files, owners, links, *, pad=None):
+def expected_paths(esp, rows, files, owners, links, *, pad=None, untrusted=None):
+    cache = set(esp.cdhashes)
+    if untrusted is None:
+        untrusted = recorded_untrusted(getattr(esp, "record", None))
     hashes = {}
+    untrusted_keys = set()
     for key, (dest, _, source) in files.items():
         hashes[key] = signatures(source)
-        outside = set(hashes[key].values()) - esp.cdhashes
-        check(not outside, f"{dest}: expected CDHash {', '.join(sorted(outside))} is absent from the ESP trust cache")
+        values = set(hashes[key].values())
+        outside = values - cache
+        if outside and dest == RECOGNIZEME_CLIENT:
+            recorded = untrusted.get(RECOGNIZEME_CLIENT.casefold())
+            check(recorded is not None and values == recorded and not (values & cache),
+                  f"{dest}: expected CDHash {', '.join(sorted(outside))} is absent from the ESP trust cache"
+                  + ("" if recorded is None else " or differs from the recorded untrusted CDHash"))
+            untrusted_keys.add(key)
+        else:
+            check(not outside, f"{dest}: expected CDHash {', '.join(sorted(outside))} is absent from the ESP trust cache")
     expected = {
-        key: Expected(dest, sha, *owners[key], hashes[key], fields=tuple(rows[key]) if key in rows else None)
+        key: Expected(dest, sha, *owners[key], hashes[key],
+                      fields=tuple(rows[key]) if key in rows else None, untrusted=key in untrusted_keys)
         for key, (dest, sha, _) in files.items() if key in owners
     }
+    link_map = {}
     for dest, target in links.items():
         key = dest.casefold()
-        resolved = target
-        seen = {key}
-        while resolved.casefold() not in files:
-            next_key = resolved.casefold()
-            check(next_key not in seen and rows.get(next_key, ["", ""])[1] == "link",
-                  f"Missing or cyclic expected link target: {dest} -> {resolved}")
-            seen.add(next_key)
-            resolved = links[rows[next_key][8]]
-        target_key = resolved.casefold()
+        check(key not in link_map, f"Repeated expected link destination: {dest}")
+        link_map[key] = (dest, target)
+    staged_keys = set(rows) | set(files) | set(link_map)
+    for dest, target in links.items():
+        key = dest.casefold()
+        check_link_target(dest, target)
+        resolved = _resolve_link_target(dest, target, link_map)
+        resolved_key = resolved.casefold()
         alternate = None
         name = Path(dest).name
         if pad in ("pad1", "pad2") and name in ("NativeAdrenoMetal", "libvulkan_freedreno.dylib") and dest == ADRENO_ADDON + name:
@@ -237,9 +379,17 @@ def expected_paths(esp, rows, files, owners, links, *, pad=None):
             if target in (app_library, cryptex):
                 alternate_target = cryptex if target == app_library else app_library
                 alternate = sha256(alternate_target.encode()).hexdigest()
-        expected[key] = Expected(dest, sha256(target.encode()).hexdigest(), *owners.get(key, ("0755", "root:wheel")),
-                                 hashes[target_key], target, files[target_key][1],
-                                 tuple(rows[key]) if key in rows else None, alternate)
+        fields = tuple(rows[key]) if key in rows else None
+        digest = sha256(target.encode()).hexdigest()
+        if resolved_key in files:
+            expected[key] = Expected(dest, digest, *owners.get(key, ("0755", "root:wheel")),
+                                     hashes[resolved_key], target, files[resolved_key][1], fields, alternate,
+                                     resolved_key in untrusted_keys)
+        else:
+            check(any(staged.startswith(resolved_key + "/") for staged in staged_keys),
+                  f"Missing or cyclic expected link target: {dest} -> {resolved}")
+            expected[key] = Expected(dest, digest, *owners.get(key, ("0755", "root:wheel")),
+                                     {}, target, None, fields, alternate)
     check(expected, "ESP userland manifest has no files")
     return expected
 
@@ -356,7 +506,7 @@ def verify_live(run, expected, cache, log, differing_files=None):
             good = False
         for item in batch:
             link, sha, hashes = evidence.get(item.dest, ("unavailable",) * 3)
-            want_sha = item.target_sha if item.target else item.digest
+            want_sha = (item.target_sha if item.target_sha is not None else "unavailable") if item.target else item.digest
             want_link = item.digest if item.target else "-"
             link_matches = link in (want_link, item.alternate_link_sha)
             want_hashes = ",".join(f"{arch}={cd}" for arch, cd in item.cdhashes.items()) or "-"
@@ -369,17 +519,18 @@ def verify_live(run, expected, cache, log, differing_files=None):
                     if cd == "unavailable" and arch in item.cdhashes:
                         checked_hashes[index] = f"{arch}={item.cdhashes[arch]}"
             checked_cd = {pair.partition("=")[2] for pair in checked_hashes} if item.cdhashes else set()
-            outside = checked_cd - cache
+            outside = checked_cd & cache if item.untrusted else checked_cd - cache
             verified_hashes = ",".join(checked_hashes)
             if differing_files is not None and scan_ok and sha != want_sha and re.fullmatch(r"[0-9a-f]{64}", sha):
                 differing_files.append(item.dest)
             if not link_matches or sha != want_sha or verified_hashes != want_hashes or outside:
                 good = False
                 path = f"{item.dest} -> {item.target}" if item.target else item.dest
+                detail = (f". Present in ESP trust cache: {', '.join(sorted(outside))}" if item.untrusted
+                          else f". Absent from ESP trust cache: {', '.join(sorted(outside))}") if outside else ""
                 run.log(f"userland-mismatch {path}: expected SHA-256 {want_sha}, live {sha}. "
                         f"Expected link SHA-256 {want_link}, live {link}. "
-                        f"Expected CDHash {want_hashes}, live {live_hashes}"
-                        + (f". Absent from ESP trust cache: {', '.join(sorted(outside))}" if outside else ""))
+                        f"Expected CDHash {want_hashes}, live {live_hashes}" + detail)
             elif verified_hashes != live_hashes:
                 run.log(f"{item.dest}: CDHash verified using the matching ESP payload SHA-256")
     if good:
