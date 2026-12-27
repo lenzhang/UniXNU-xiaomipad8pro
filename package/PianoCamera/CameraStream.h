@@ -3,7 +3,7 @@
 // into one physically contiguous buffer, a bounded number of them, one frame's statistics logged, everything down again in
 // reverse. No ISP. Portable over level 2's ops class O (CameraPower.h), which adds for this level:
 //   int mmBus(bool on);                          MM1 (the camera NoC) through the shared multimedia votes (PianoMmVotes.h)
-//   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d);  void dmaFree(Dma &d, bool reusable);   the frame buffer and table pages
+//   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d);  void dmaFree(Dma &d);   the frame buffer and table pages
 //   void cacheClean(const void *p, uint64_t n);  void cacheInvalidate(const void *p, uint64_t n);   to/from the point of coherency
 //   uint64_t nowUs();
 //   bool irqOn(const CsidIrqRegs &r);  CsidIrqCounts irqOff();   the CSID's interrupt: on once its clocks run; off (and no handler
@@ -284,7 +284,7 @@ inline const char *streamFailureName(StreamFailure f)
   return "?";
 }
 
-// The owner's scatter-backed frame buffer has a contiguous cacheable CPU view. The SMMU tables are separate.
+// The owner's scatter-backed frame buffer, wired for one stream: taken before its route, given back after it. It has a contiguous cacheable CPU view. The SMMU tables are separate.
 struct Dma {
   uint64_t pa = 0, bytes = 0;
   uint8_t *cpu = nullptr;
@@ -294,66 +294,6 @@ struct Dma {
   uint8_t *sharedCpu = nullptr;
   void *sharedCookie = nullptr;
 };
-
-// The camera worker owns the lease. Only its safe teardown path can set an idle deadline.
-// A smaller sensor maps only its requested extent, never the spare capacity.
-class DmaLease {
- public:
-  void install(const Dma &d) { backing_ = d; }
-  bool ready() const { return backing_.cookie != nullptr; }
-  bool busy() const { return busy_; }
-  uint64_t deadline() const { return deadline_; }
-  bool take(uint64_t bytes, bool tables, Dma &d)
-  {
-    if (!ready() || busy_ || !bytes || bytes > backing_.bytes || (tables && !backing_.tables)) return false;
-    d = backing_;
-    d.bytes = bytes;
-    busy_ = true;
-    deadline_ = 0;
-    return true;
-  }
-  bool giveBack(Dma &d, uint64_t deadline = 0)
-  {
-    if (!busy_ || d.cookie != backing_.cookie || d.cpu != backing_.cpu || d.pa != backing_.pa) return false;
-    busy_ = false;
-    deadline_ = deadline;
-    d = Dma();
-    return true;
-  }
-
-  Dma expire(uint64_t now)
-  {
-    if (busy_ || !deadline_ || now < deadline_) return {};
-    Dma expired = backing_;
-    backing_ = {};
-    deadline_ = 0;
-    return expired;
-  }
-
-  // The VM pressure call's early expiry (k27 0136, the background class): it does not free anything itself —
-  // freeing the frame backing stays the worker's single-owner path (reapDma). It pulls the idle deadline in to
-  // an instant already past, so the worker's own wait times out at once and reaps; a taken lease (a stream
-  // writing) is never touched, whatever the pressure.
-  bool pressureExpire()
-  {
-    if (busy_ || !deadline_) return false;
-    deadline_ = 1;
-    return true;
-  }
-
- private:
-  Dma backing_;
-  uint64_t deadline_ = 0;
-  bool busy_ = false;
-};
-
-// The pressure call's whole decision (PianoCamera.cpp pressureIdleDma, k27 0136 the background class): with a live
-// stream, a capture queued, or the worker holding the serve lock there is nothing to take back; otherwise the idle
-// window's 30 s expiry comes now, and the worker's own timeout path frees the backing.
-inline bool pressureIdleDmaWanted(bool liveRingActive, bool captureQueued, bool workerHoldsLock, DmaLease &lease)
-{
-  return !liveRingActive && !captureQueued && !workerHoldsLock && lease.pressureExpire();
-}
 
 struct ChannelStats {
   uint32_t min = 1023, max = 0;
@@ -2251,7 +2191,7 @@ class Stream {
     s.end();   // level 2's power-down: the sensor, its bus, TITAN_TOP collapsed, the MCLK, the rails, GCC, CAMCC's domains
     if (u_.dma) {
       if ((!wmEver_ || r_.wmStopped) && ifeLiteOff && pixOff && !u_.route) {
-        ops.dmaFree(d_, r_.failure != StreamFailure::memory);
+        ops.dmaFree(d_);
         u_.dma = false;
         r_.bufferFreed = true;
       } else {

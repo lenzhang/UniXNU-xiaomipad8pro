@@ -110,13 +110,13 @@ class DmaPath {
     regs_[iova::kIdr2 / 4] = iova::kIdr2Ptfs4k | 2u << 4;
     regs_[iova::s2crOffset(0) / 4] = kS2crFault;
     regs_[iova::cbarOffset(0) / 4] = iova::kCbarStage1;
-    reserve_.install({kTargetPa, kPianoCameraSlotBytes, backing_.get(), tables_.data(), this});
   }
 
   void map(uint32_t arena)
   {
     expectUnmapped();
-    assert(reserve_.take(arena, true, lease_));
+    assert(!lease_.cookie && arena <= kPianoCameraSlotBytes);
+    lease_ = {kTargetPa, arena, backing_.get(), tables_.data(), this};
     route_ = planRoute(sizeof regs_, kDramTop, read());
     assert(route_.route == Route::window && !route_.matches);
     assert(iova::buildWindow(window_, lease_.tables, [](uint32_t off) { return kTablePa + off; }, arena, kIovaWindowBase, 1ull << 40,
@@ -130,7 +130,7 @@ class DmaPath {
 
   uint8_t *address(size_t offset) const
   {
-    assert(reserve_.busy() && offset < lease_.bytes);
+    assert(lease_.cookie && offset < lease_.bytes);
     assert(regs_.at(route_.window.cb / 4) & iova::kSctlrM);
     assert(regs_.at(iova::smrOffset(route_.slot) / 4) == (0x80000000u | kCamStream));
     const uint64_t pa = iova::translate(window_, kIovaWindowBase + offset);
@@ -140,16 +140,16 @@ class DmaPath {
 
   void unmap()
   {
-    assert(reserve_.busy());
+    assert(lease_.cookie);
     assert(!releaseRoute(route_, read(), write(), [] { return true; }).error);
-    assert(reserve_.giveBack(lease_));
+    lease_ = {};
     ++unmaps_;
     expectUnmapped();
   }
 
   void expectUnmapped() const
   {
-    assert(maps_ == unmaps_ && !reserve_.busy() && !lease_.cpu && !lease_.tables);
+    assert(maps_ == unmaps_ && !lease_.cookie && !lease_.cpu && !lease_.tables);
     const RoutePlan idle = planRoute(sizeof regs_, kDramTop, read());
     assert(idle.route == Route::window && !idle.matches);
     assert(regs_.at(iova::s2crOffset(0) / 4) == kS2crFault);
@@ -163,7 +163,6 @@ class DmaPath {
   std::array<uint32_t, 4096> regs_{};
   std::array<uint64_t, iova::tableBytes(kPianoCameraSlotBytes) / sizeof(uint64_t)> tables_{};
   std::unique_ptr<uint8_t[]> backing_{new uint8_t[kPianoCameraSlotBytes]};
-  DmaLease reserve_;
   Dma lease_;
   RoutePlan route_;
   iova::Window window_;
@@ -504,9 +503,6 @@ void testAlternatingCorners()
 
 void testGeometry()
 {
-  std::array<uint64_t, 1024> tables{};
-  DmaLease reserve;
-  reserve.install({0, kPianoCameraSlotBytes, nullptr, tables.data(), &reserve});
   const struct Mode {
     uint32_t width, height, stride, payload, arenaMiB;
     bool daily;
@@ -522,17 +518,12 @@ void testGeometry()
     assert(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
     assert(layout.stride % 16 == 0 && layout.stride - layout.packed < 16);
     assert((layout.payload <= kPianoCameraSlotBytes) == mode.daily);
-    Dma lease, extra;
-    assert(reserve.take(layout.arena, true, lease) == mode.daily);
     if (mode.daily) {
-      assert(!reserve.take(1, true, extra));
-      assert(reserve.giveBack(lease) && !reserve.giveBack(lease));
       PianoIspLayout isp;
       assert(!pianoIspLayout(mode.width, mode.height, layout.stride, layout.payload, 2, &isp));
       const size_t lastPacked = layout.payload - (layout.stride - layout.packed);
       assert(pianoIspLayout(mode.width, mode.height, layout.stride, lastPacked - 1, 2, &isp) == -1);
     }
-    assert(!reserve.busy());
   }
   FrameLayout overflow;
   assert(!frameLayout(UINT32_MAX - 3, UINT32_MAX, overflow) && !overflow.arena);

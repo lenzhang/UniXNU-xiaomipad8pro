@@ -1037,14 +1037,6 @@ class Ops {
       else ::note("dma: backing kept after complete failed (%#x)", rc);
     }
   }
-  void reapDma(uint64_t now)
-  {
-    Dma expired = dmaLease.expire(now);
-    if (expired.cookie) {
-      releaseDma(expired);
-      ::note("dma: dropped idle frame backing (%llu bytes)", (unsigned long long)expired.bytes);
-    }
-  }
   bool dmaAllocBacking(uint64_t bytes, uint32_t windowBytes, Dma &out)
   {
     stackCheck("the frame buffer's allocation");
@@ -1075,28 +1067,15 @@ class Ops {
       releaseDma(backing);
       return false;
     }
-    ::note("dma: leased %llu bytes on demand, first page %#llx, tables %#llx", (unsigned long long)bytes,
+    ::note("dma: wired %llu bytes for this stream, first page %#llx, tables %#llx", (unsigned long long)bytes,
            (unsigned long long)backing.pa, (unsigned long long)dmaTablePage(backing, 0));
     out = backing;
     return true;
   }
-  bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
-  {
-    if (dmaLease.busy() || !tables) return false;
-    reapDma(mach_absolute_time());
-    if (dmaLease.take(bytes, tables, d)) return true;
-    // A larger mode needs new backing. The worker has sole ownership of the idle lease.
-    reapDma(UINT64_MAX);
-    Dma backing;
-    if (!dmaAllocBacking(bytes, uint32_t(bytes), backing)) return false;
-    dmaLease.install(backing);
-    return dmaLease.take(bytes, tables, d);
-  }
+  bool dmaAlloc(uint64_t bytes, bool tables, Dma &d) { return tables && dmaAllocBacking(bytes, uint32_t(bytes), d); }
   bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
   {
     // The worker owns gLiveMemory until the stream finishes. Take an independent prepared reference for DMA quarantine.
-    if (dmaLease.busy()) return false;
-    reapDma(UINT64_MAX);   // Direct streams have their own backing and can keep the worker busy past the idle deadline.
     if (!dmaAllocBacking(privateBytes, windowBytes, d)) return false;
     auto *ring = gLiveMemory;
     if (ring->prepare() != kIOReturnSuccess) {
@@ -1109,18 +1088,10 @@ class Ops {
     d.sharedCpu = static_cast<uint8_t *>(ring->getBytesNoCopy());
     return true;
   }
-  void dmaFree(Dma &d, bool reusable)
+  void dmaFree(Dma &d)
   {
-    if (d.sharedCookie) {
-      // Session-specific pages are never reused by a later connection.
-      releaseDma(d);
-      d = {};
-      return;
-    }
-    uint64_t deadline = mach_absolute_time();
-    const bool retainIdle = keepIdleDma && reusable;
-    if (retainIdle) clock_interval_to_deadline(30000, kMillisecondScale, &deadline);
-    if (dmaLease.giveBack(d, deadline) && !retainIdle) reapDma(deadline);
+    releaseDma(d);
+    d = {};
   }
   static void cacheLines(const void *p, uint64_t n)
   {
@@ -1340,8 +1311,6 @@ class Ops {
     }
     IOLockUnlock(gServeLock);
   }
-  DmaLease dmaLease;
-  bool keepIdleDma = false;
   const Survey *survey = nullptr;
   bool gccHeld = false;
 };
@@ -1574,20 +1543,6 @@ struct Work {
 };
 Work gWork;
 
-// The VM pressure call (k27 0136, the background class; ADDENDUM-arbitration.md 2): the idle frame backing goes
-// now instead of at the 30 s window's end, so a thread wiring memory gets its pages. It frees nothing itself —
-// releasing the backing stays the worker's single-owner timeout path (serve's reapDma): it pulls the idle
-// deadline in and wakes that wait. While the worker holds the serve lock, while a live stream runs or a capture
-// is queued, the link's hardware may still be writing and there is nothing to take back: the call does nothing.
-void pressureIdleDma(void *ref, uint32_t reasons, uint32_t level)
-{
-  (void)ref; (void)reasons; (void)level;
-  if (!gServeLock || !IOLockTryLock(gServeLock)) return;   // the worker holds it: serving now
-  const bool wanted = pressureIdleDmaWanted(gLiveRing.active, gRequestPending && !gRequestDone, false, gWork.ops.dmaLease);
-  if (wanted) IOLockWakeup(gServeLock, &gRequestPending, false);   // its wait times out at once: the reap runs now
-  IOLockUnlock(gServeLock);
-}
-
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
@@ -1716,10 +1671,6 @@ bool PianoCamera::start(IOService *provider)
   }
   thread_deallocate(t);
   if (gArgs.level >= 2) pianopower::join(this);   // setPowerState(kOff) waits for a running sequence's power-down
-  // The published service and its locks have boot lifetime; the pressure call (k27 0136, the background class)
-  // does nothing until level 5 serves with an idle lease, so it is registered once, here.
-  if (piano_vm_pressure_register_class(pressureIdleDma, nullptr, PIANO_VM_PRESSURE_CLASS_BACKGROUND) != KERN_SUCCESS)
-    note("the VM pressure call could not be registered; an idle frame backing will wait out its 30 s window");
   registerService();
   return true;
 }
@@ -2081,24 +2032,17 @@ void PianoCamera::serve()
   IOLockUnlock(gServeLock);
   stage(7, "level 5: ready for captures (PianoCameraUserClient)");
   Ops &ops = gWork.ops;
-  ops.keepIdleDma = true;
   for (;;) {
     IOLockLock(gServeLock);
     while ((!gRequestPending || gRequestDone) && !gLiveRing.active) {
-      // The idle deadline sleep: the earlier of the frame backing's lease (ops.dmaLease, the memory line's WP6) and the last
-      // frame buffer's (gRawLease, CameraLastFrame.h). Its timeout runs both reaps, each nothing when its own lease is not due;
-      // the lock is dropped for the releases.
-      const uint64_t dmaDeadline = ops.dmaLease.deadline();
-      const uint64_t rawDeadline = gRawLease.deadline();
-      const uint64_t deadline = dmaDeadline && rawDeadline ? (dmaDeadline < rawDeadline ? dmaDeadline : rawDeadline)
-                                                           : dmaDeadline ? dmaDeadline : rawDeadline;
+      // The idle deadline sleep: the last frame buffer's (gRawLease, CameraLastFrame.h). The lock is dropped for the release.
+      const uint64_t deadline = gRawLease.deadline();
       if (!deadline) {
         IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
       } else if (IOLockSleepDeadline(gServeLock, &gRequestPending, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
         IOBufferMemoryDescriptor *expired = rawExpireLocked(mach_absolute_time());
         IOLockUnlock(gServeLock);
         if (expired) expired->release();
-        ops.reapDma(mach_absolute_time());
         IOLockLock(gServeLock);
       }
     }

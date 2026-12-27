@@ -1569,7 +1569,6 @@ struct TestOps {
   }
   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
   {
-    if (dmaReserve.ready()) return dmaReserve.take(bytes, tables, d);
     if (b.dmaFail) return false;
     b.mem.assign(bytes, 0x5a);
     d.pa = b.memPa;
@@ -1589,7 +1588,7 @@ struct TestOps {
   uint64_t dmaPage(const Dma &d, uint32_t off) const { return off == invalidDmaOffset ? 0 : d.pa + off; }
   bool dmaAllocDirect(uint32_t privateBytes, uint32_t windowBytes, Dma &d)
   {
-    CHECK(b.sharedMem.size() == kLiveRingBytes && !dmaReserve.ready());
+    CHECK(b.sharedMem.size() == kLiveRingBytes);
     if (!dmaAlloc(privateBytes, false, d)) return false;
     b.tableMem.assign(iova::tableBytes(windowBytes) / sizeof(uint64_t), 0);
     d.tables = b.tableMem.data();
@@ -1601,22 +1600,10 @@ struct TestOps {
   {
     return Board::sharedPa + 2 * (kLiveRingBytes - iova::kPageBytes - off);
   }
-  void dmaFree(Dma &d, bool reusable)
+  void dmaFree(Dma &d)
   {
-    if (dmaReserve.ready()) {
-      CHECK(dmaReserve.giveBack(d, reusable ? 0 : 1));
-      if (!reusable && dmaReserve.expire(1).cookie) ++b.frees;
-      return;
-    }
     ++b.frees;
     d = Dma();
-  }
-  DmaLease dmaReserve;
-  void reserveDma()
-  {
-    Dma d;
-    CHECK(dmaAlloc(16u << 20, true, d));
-    dmaReserve.install(d);
   }
   void cacheClean(const void *, uint64_t) { ++b.cleans; }
   std::function<void(const void *, uint64_t)> invalidateHook;
@@ -3228,12 +3215,11 @@ static void testLiveHighlightMeter()
   CHECK(meter.count == 0 && st.above == 160 && st.p99 == 850 && aeLiveTarget(st, 160) == ev);
 }
 
-// Reuse the powered board and DMA reservation across extreme scenes. Verify the
+// Reuse the powered board across extreme scenes. Verify the
 // controls read back before stream-on, not just the final converged image.
 static void testExposureSwitchReset()
 {
   L3Rig r;
-  r.ops.reserveDma();
   StreamOptions opt;
   opt.pattern = false;
   for (Sensor sensor : {Sensor::front, Sensor::rear, Sensor::front, Sensor::rear}) {
@@ -3242,7 +3228,7 @@ static void testExposureSwitchReset()
     r.b.sceneBlack = !rear;
     r.b.scene[rear ? 0 : 1] = rear ? 1000000 : 1;
     const auto result = r.run(sensor, opt);
-    CHECK(result.ok && result.cleanOff && result.bufferFreed && !r.ops.dmaReserve.busy());
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && r.b.allocs == r.b.frees);
     CHECK(result.readBack && result.readExposure == (rear ? 3840u : facts.eDefault));
     CHECK(result.readGain == facts.gDefault && result.aeCount >= 2);
     CHECK(result.ae[0].exposure == result.readExposure && result.ae[0].gain == facts.gDefault);
@@ -3250,7 +3236,7 @@ static void testExposureSwitchReset()
     CHECK(result.exposure == (rear ? facts.eMin : 2808) && result.gain == (rear ? facts.gMin : facts.gMax));
     CHECK(r.b.violations.empty() && r.b.smmuFaults == 0 && r.b.aupFifo.empty());
   }
-  CHECK(r.b.allocs == 1 && r.b.frees == 0);
+  CHECK(r.b.allocs == 4 && r.b.frees == 4);
 }
 
 // A live stream must keep metering after converged/dark verdicts. Step the scene
@@ -3610,7 +3596,6 @@ static void testLiveStream()
 static void testBoundedLiveStream()
 {
   L3Rig r;
-  r.ops.reserveDma();
   r.b.r[kCsidLite0 + kCsidRdiMeasure0] = 1836u << 16 | 4080u;
   r.b.r[kCsidLite0 + kCsidRdiBytesPing] = 7490880;
   bool sawCountersEnabled = false;
@@ -3625,7 +3610,7 @@ static void testBoundedLiveStream()
   opt.liveProbeFrames = 30;
   const auto bounded = r.run(Sensor::front, opt);
   CHECK(bounded.ok && bounded.cleanOff && bounded.bufferFreed && bounded.bufDone == 30);
-  CHECK(r.b.framesWritten == 30 && r.b.aupFifo.empty() && r.ops.liveFrames == 0 && !r.ops.dmaReserve.busy());
+  CHECK(r.b.framesWritten == 30 && r.b.aupFifo.empty() && r.ops.liveFrames == 0 && r.b.allocs == r.b.frees);
   CHECK(sawCountersEnabled);
   CHECK(r.ops.logIndex("dma context sensor=2 phase=bounded") >= 0);
   CHECK(r.ops.logIndex("dma frame sensor=2 phase=bounded n=20 ") >= 0);
@@ -3663,26 +3648,25 @@ static void testCameraSmmuFaultModeReadback()
   }
 }
 
-// Desktop-era contiguous allocations may fail while the boot reservation must
-// still serve both geometries. Real Stream teardown, not a test shortcut,
-// returns each lease; an unconfirmed WM stop must retain it.
-static void testReservedLiveDma()
+// Each stream takes its own mode's memory and has given it back when it ends, in any order of modes; an unconfirmed stop of the
+// write master keeps it, and a stream that gets none starts nothing.
+static void testStreamDmaLifetime()
 {
   L3Rig r;
-  r.ops.reserveDma();
-  r.b.dmaFail = true;   // all later physical allocations are unavailable
   StreamOptions opt;
   opt.live = true;
   opt.pattern = false;
+  unsigned streams = 0;
   for (Sensor sensor : {Sensor::front, Sensor::rear, Sensor::front}) {
     r.ops.liveFrames = 0;
     r.ops.liveSequence = r.ops.liveSOF = 0;
     r.ops.liveLimit = 3;
+    CHECK(r.b.allocs == r.b.frees);
     const auto result = r.run(sensor, opt);
-    CHECK(result.ok && result.cleanOff && result.bufferFreed && !r.ops.dmaReserve.busy());
+    CHECK(result.ok && result.cleanOff && result.bufferFreed);
     CHECK(r.ops.liveFrames == 3 && result.pa == r.b.memPa);
-    CHECK(result.bytes == (sensor == Sensor::rear ? 16u << 20 : 8u << 20));
-    CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
+    CHECK(result.bytes == (sensor == Sensor::rear ? 16u << 20 : 8u << 20) && r.b.mem.size() == result.bytes);
+    CHECK(r.b.allocs == ++streams && r.b.frees == streams && r.b.violations.empty());
     // This is the one-boot evidence contract consumed by the tablet spec.
     // A missing completion marker must fail here, before spending a boot.
     for (unsigned step : {201, 202, 203, 205, 210, 213, 214, 215, 230, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309,
@@ -3691,33 +3675,18 @@ static void testReservedLiveDma()
       CHECK(r.ops.logIndex(prefix.c_str()) >= 0);
     }
   }
-  // Refuse oversize or simultaneous leases without losing the reservation.
-  Dma d, other;
-  CHECK(!r.ops.dmaReserve.take((16u << 20) + 1, true, d));
-  CHECK(r.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(!r.ops.dmaReserve.take(8u << 20, true, other));
-  CHECK(!r.ops.dmaReserve.giveBack(other) && r.ops.dmaReserve.busy());
-  CHECK(!r.ops.dmaReserve.expire(UINT64_MAX).cookie);
-  CHECK(r.ops.dmaReserve.giveBack(d, 30000));
-  CHECK(r.ops.dmaReserve.deadline() == 30000 && !r.ops.dmaReserve.expire(29999).cookie);
-  CHECK(r.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(!r.ops.dmaReserve.deadline() && !r.ops.dmaReserve.expire(30000).cookie);
-  CHECK(r.ops.dmaReserve.giveBack(d, 59000));
-  CHECK(!r.ops.dmaReserve.expire(58999).cookie && r.ops.dmaReserve.expire(59000).cookie);
-  CHECK(!r.ops.dmaReserve.ready() && !r.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(!r.ops.dmaAlloc(8u << 20, true, d));
-  r.b.dmaFail = false;
-  r.ops.reserveDma();
-  CHECK(r.ops.dmaReserve.take(8u << 20, true, d) && r.ops.dmaReserve.giveBack(d));
+  r.b.dmaFail = true;
+  const unsigned stores = r.b.smmuStores;
+  const auto none = r.run(Sensor::front, opt);
+  CHECK(none.failure == StreamFailure::memory && none.cleanOff && r.b.allocs == streams && r.b.frees == streams);
+  CHECK(r.b.smmuStores == stores && r.b.violations.empty());
 
   L3Rig unsafe;
-  unsafe.ops.reserveDma();
   unsafe.b.wmStopStuck = true;
   unsafe.ops.liveLimit = 2;
   const auto result = unsafe.run(Sensor::front, opt);
   CHECK(!result.ok && !result.cleanOff && !result.wmStopped && !result.bufferFreed);
-  CHECK(unsafe.ops.dmaReserve.busy() && !unsafe.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0 && !unsafe.ops.dmaReserve.expire(UINT64_MAX).cookie);
+  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0);
 }
 
 // The window's release ends in two fences, the bank's own and the global one. Either one that does not drain keeps the backing.
@@ -3727,7 +3696,6 @@ static void releaseTimeout(bool context)
   probe.run(Sensor::rear);
   const uint32_t cb = probe.plan.window.cb;   // the plan is the board's: the next run takes the same bank
   L3Rig r;
-  r.ops.reserveDma();
   r.ops.liveLimit = 2;
   r.ops.stepHook = [&](int step) {
     if (step != kStepL3Down) return;
@@ -3745,8 +3713,6 @@ static void releaseTimeout(bool context)
   CHECK(r.plan.window.cb == cb && reset >= 0 && (context ? sync < reset : reset < sync && sync < r.b.lastEvent("camnoc off")));
   CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
   CHECK((r.b.v(kSmmu + cb + iova::kCbTtbr0Lo) == uint32_t(r.b.tablePa)) == context);   // the bank's words go back after its fence
-  Dma next;
-  CHECK(r.ops.dmaReserve.busy() && !r.ops.dmaReserve.take(8u << 20, true, next));
   CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
 }
 
@@ -3774,7 +3740,6 @@ static void testLiveDmaFence()
   }
   for (bool stuck : {false, true}) {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.wmStopStuck = stuck;
     r.b.sensorMute = true;   // no BUF_DONE: damage must still be detected
     bool injected = false;
@@ -3787,7 +3752,7 @@ static void testLiveDmaFence()
     const auto result = r.run(Sensor::front, opt);
     CHECK(injected && result.failure == StreamFailure::guard && !result.ok && !result.cleanOff);
     CHECK(!result.bufferFreed && result.bufDone == 0 && result.stats.guardFirstBad == 0);
-    CHECK(result.wmStopped == !stuck && r.ops.dmaReserve.busy());
+    CHECK(result.wmStopped == !stuck && r.b.allocs == r.b.frees + 1);
     CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
     CHECK(r.b.titan() && r.b.mm1On && r.b.cameraNocUp() && r.b.violations.empty());
     CHECK(r.ops.logIndex("dma fence sensor=2") >= 0 && r.ops.logIndex("dma quarantine sensor=2") >= 0);
@@ -3802,7 +3767,6 @@ static void testLiveDmaFence()
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.ops.liveLimit = 2;
     bool injected = false;
     r.ops.invalidateHook = [&](const void *p, uint64_t) {
@@ -3813,21 +3777,19 @@ static void testLiveDmaFence()
     };
     const auto result = r.run(Sensor::front, opt);
     CHECK(injected && result.failure == StreamFailure::guard && result.failedStep == -kStepL3Stop);
-    CHECK(!result.cleanOff && !result.bufferFreed && result.wmStopped && r.ops.dmaReserve.busy());
+    CHECK(!result.cleanOff && !result.bufferFreed && result.wmStopped && r.b.allocs == r.b.frees + 1);
     CHECK(r.b.lastEvent("rdi stop") == -1 && r.ops.logIndex("step 340") == -1 && r.b.violations.empty());
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.extraLines = 1;
     const auto result = r.run(Sensor::front, opt);
     CHECK(result.failure == StreamFailure::guard && r.ops.liveFrames == 0 && !result.bufferFreed);
-    CHECK(result.stats.guardFirstBad == 0 && result.wmStopped && r.ops.dmaReserve.busy());
+    CHECK(result.stats.guardFirstBad == 0 && result.wmStopped && r.b.allocs == r.b.frees + 1);
     CHECK(r.b.smmuFaults == 0 && r.b.violations.empty());
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     bool injected = false;
     r.ops.invalidateHook = [&](const void *, uint64_t) {
       if (injected) return;
@@ -3843,7 +3805,7 @@ static void testLiveDmaFence()
     };
     const auto result = r.run(Sensor::front, opt);
     CHECK(result.failure == StreamFailure::smmu && result.fault.fsr == 2);
-    CHECK(result.fault.farLo == kIovaWindowBase + (8u << 20) && !result.bufferFreed && r.ops.dmaReserve.busy());
+    CHECK(result.fault.farLo == kIovaWindowBase + (8u << 20) && !result.bufferFreed && r.b.allocs == r.b.frees + 1);
     CHECK(result.fault.fsynr0 == 0x10);
     CHECK(r.ops.logIndex("dma fault sensor=2 fsr=00000002 far=0000000020800000 fsynr=00000010") >= 0);
     CHECK(result.wmStopped && r.b.violations.empty() && r.ops.liveFrames == 0);
@@ -3925,12 +3887,6 @@ static void testModeLayouts()
   std::vector<uint64_t> pages(iova::tableBytes(62u << 20) / sizeof(uint64_t));
   iova::Window window;
   constexpr uint64_t pa = 4ull << 30;
-  DmaLease reserve;
-  Dma backing;
-  backing.bytes = kPianoCameraSlotBytes;
-  backing.cookie = &reserve;
-  backing.tables = pages.data();
-  reserve.install(backing);
   for (const Mode &mode : modes) {
     const auto *table = tableMode(mode.sensor, mode.width, mode.height);
     CHECK(table && tableSection(mode.sensor, "mode", table->name));
@@ -3946,12 +3902,7 @@ static void testModeLayouts()
     CHECK(iova::translate(window, kIovaWindowBase) == pa);
     CHECK(iova::translate(window, kIovaWindowBase + layout.arena - 1) == pa + layout.arena - 1);
     CHECK(iova::translate(window, kIovaWindowBase + layout.arena) == 0);
-    Dma lease;
-    const bool fits = reserve.take(layout.arena, true, lease);
-    CHECK(fits == (mode.arenaMiB <= 16));
-    CHECK(fits == (layout.payload <= kPianoCameraSlotBytes));
-    if (fits) CHECK(reserve.giveBack(lease));
-
+    CHECK((mode.arenaMiB <= 16) == (layout.payload <= kPianoCameraSlotBytes));
     if (mode.daily) continue;
     const uint32_t scale = 8;
     PianoIspLayout isp{};
@@ -3989,12 +3940,11 @@ static void testStartUnwind()
   }
   for (bool table : {false, true}) {   // one unusable page of the frame or of the tables: refused before any SMMU store
     L3Rig missing;
-    missing.ops.reserveDma();
     if (table) missing.ops.invalidTableOffset = 3 * iova::kPageBytes;
     else missing.ops.invalidDmaOffset = kIovaBlockBytes + iova::kPageBytes;
     const auto result = missing.run(Sensor::front);
     CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
-    CHECK(missing.b.allocs == 1 && missing.b.frees == 1 && !missing.ops.dmaReserve.ready());
+    CHECK(missing.b.allocs == 1 && missing.b.frees == 1);
     CHECK(!missing.b.smmuStores && missing.b.violations.empty());
   }
   StreamResult early;
@@ -4019,20 +3969,19 @@ static void testStartUnwind()
     CHECK(changed.b.allocs == 1 && changed.b.frees == 1 && !changed.b.smmuStores);
   }
   L3Rig r;
-  r.ops.reserveDma();
   StreamOptions live;
   live.live = true;
   for (int checkpoint : {kStepL3Memory, kStepL3Wm, kStepL3Csid, kStepL3Phy, kStepL3Sensor2}) {
     r.ops.cancelStep = checkpoint;
     const auto result = r.run(Sensor::front, live);
-    CHECK(result.ok && result.cleanOff && result.bufferFreed && !result.streamed && !r.ops.dmaReserve.busy());
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && !result.streamed && r.b.allocs == r.b.frees);
     CHECK(!r.b.windowLive() && !r.b.titan() && r.b.aupFifo.empty() && r.b.violations.empty());
   }
   r.ops.cancelStep = 0;
   r.ops.liveLimit = 2;
   const auto result = r.run(Sensor::rear, live);
-  CHECK(result.ok && result.cleanOff && result.bufferFreed && r.ops.liveFrames == 2 && !r.ops.dmaReserve.busy());
-  CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
+  CHECK(result.ok && result.cleanOff && result.bufferFreed && r.ops.liveFrames == 2 && r.b.allocs == r.b.frees);
+  CHECK(r.b.violations.empty());
 }
 
 // The plan (CameraPlan.h): the names parse to their images' arguments; on one board (c1's tablet) c3rp, c2fx, c3r, c3rs and c3f run
@@ -4343,7 +4292,6 @@ static void testPixStream()
     const bool rear = which == Sensor::rear;
     const unsigned si = rear ? 0 : 1;
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[si] = rear ? 20 : 3;
     r.b.pixTint[0] = 1536;   // a warm scene: red 1.5x, blue 0.7x of green before white balance
     r.b.pixTint[1] = 717;
@@ -4360,7 +4308,7 @@ static void testPixStream()
     const auto snapshot = l3Snapshot(r.b);
     const StreamResult res = r.run(which, pixOptions());
     for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
-    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && !r.ops.dmaReserve.busy() && res.refusedStores == 0);
+    CHECK(res.ok && res.pix && res.cleanOff && res.bufferFreed && r.b.allocs == r.b.frees && res.refusedStores == 0);
     CHECK(r.b.violations.empty() && r.b.smmuFaults == 0);
     CHECK(res.csidFullVersion == 0x90800000u && res.tfeFullVersion == 0x90800001u && res.pixSlots == 5);
     // Every sensor frame: none dropped for want of a target, none re-armed over, none missing between publications.
@@ -4416,7 +4364,6 @@ static void testPixAf()
   opt.af = opt.awbNeutral = opt.frontPortrait = true;
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.ops.liveLimit = 420;
@@ -4482,7 +4429,6 @@ static void testPixAf()
     CHECK(res.aeCount >= 10 && res.aeVerdict != AeVerdict::failed);
     // The administrator's control on this path: a DAC code holds the lens (no search), `scan` hands it back.
     L3Rig m;
-    m.ops.reserveDma();
     m.b.scene[0] = 20;
     m.b.pixLensPeak = 420;
     m.ops.liveLimit = 260;
@@ -4502,7 +4448,6 @@ static void testPixAf()
   // The front camera has no actuator; af without the pixel path, and the pixel path without af: no actuator traffic at all.
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[1] = 3;
     r.ops.liveLimit = 90;
     const StreamResult front = r.run(Sensor::front, opt);
@@ -4515,7 +4460,6 @@ static void testPixAf()
     if (!(front.aeCount >= 5 && luma >= 110 && luma <= 215))
       std::printf("  front portrait: log=%ld ae=%u verdict=%u luma=%u\n", r.ops.logIndex("pix 3a sensor=2: portrait metering"), front.aeCount, unsigned(front.aeVerdict), luma);
     L3Rig off;
-    off.ops.reserveDma();
     off.b.scene[0] = 20;
     off.b.pixLensPeak = 420;
     off.ops.liveLimit = 40;
@@ -4523,7 +4467,6 @@ static void testPixAf()
     CHECK(plain.ok && plain.cleanOff && off.b.focusTraffic == 0 && plain.afScans == 0 && off.ops.logIndex("af") < 0);
     CHECK(off.ops.logIndex("pix 3a sensor=2: portrait metering") < 0);
     L3Rig raw;
-    raw.ops.reserveDma();
     raw.ops.liveLimit = 6;
     StreamOptions rawOpt;
     rawOpt.live = rawOpt.af = true;
@@ -4534,7 +4477,6 @@ static void testPixAf()
   // The actuator fails (no acknowledge; a move that times out): the picture continues, autofocus is off for the stream.
   for (auto fault : {Board::FocusFault::nack, Board::FocusFault::moveTimeout}) {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.b.focusFault = fault;
@@ -4563,7 +4505,6 @@ static void testPixCaf()
   // twice the light at frame 200
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.ops.liveLimit = 420;
@@ -4586,7 +4527,6 @@ static void testPixCaf()
   // the subject moves a little (420 -> 470) at frame 200: a short search
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.ops.liveLimit = 420;
@@ -4610,7 +4550,6 @@ static void testPixCaf()
   // the switch: off at frame 150, the subject moves at 200 (nothing happens), on again at 300 (found)
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.ops.liveLimit = 420;
@@ -4636,7 +4575,6 @@ static void testPixCaf()
   // off from the start: one search, then the lens stays through a change
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     r.b.pixLensPeak = 420;
     r.ops.liveLimit = 300;
@@ -4667,7 +4605,6 @@ static void testFaststart()
   const auto go = [](Sensor which, bool fast, int injection) {
     Run out;
     L3Rig r;
-    r.ops.reserveDma();
     Slave &sl = which == Sensor::rear ? r.b.rearSlave : r.b.frontSlave;
     sl.noAutoIncrement = injection == 1;
     sl.nackFourthValue = injection == 2;
@@ -4729,7 +4666,6 @@ static void testFaststart()
 static void testPixNotApplied()
 {
   L3Rig r;
-  r.ops.reserveDma();
   r.ops.liveLimit = 3;
   StreamOptions opt = pixOptions();
   opt.pix = false;
@@ -4738,7 +4674,6 @@ static void testPixNotApplied()
   CHECK(raw.ok && !raw.pix && r.ops.pixFrames == 0 && r.ops.liveFrames == 3 && r.b.pixFramesWritten == 0 && r.b.violations.empty());
   CHECK(r.b.lastEvent("tfe gdsc off") < 0 && raw.csidFullVersion == 0);
   L3Rig probe;
-  probe.ops.reserveDma();
   opt.pix = true;
   opt.liveDiagnostics = true;
   opt.liveProbeFrames = 5;
@@ -4781,7 +4716,6 @@ static void testPixFallback()
   };
   for (const Case &k : cases) {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.scene[0] = 20;
     k.inject(r.b);
     r.ops.liveLimit = 5;
@@ -4790,7 +4724,7 @@ static void testPixFallback()
     if (!(failed.failedStep == -k.step && failed.failure == k.failure)) std::printf("  pix fallback %s: step %d\n", k.name, failed.failedStep);
     CHECK(!failed.ok && failed.pix && failed.failedStep == -k.step && failed.failure == k.failure && r.ops.pixFrames == 0);
     // (a failure before the frame memory's step never leased it)
-    CHECK(failed.cleanOff && (failed.bufferFreed || k.step < kStepL3Memory) && !r.ops.dmaReserve.busy());
+    CHECK(failed.cleanOff && (failed.bufferFreed || k.step < kStepL3Memory) && r.b.allocs == r.b.frees);
     if (!failed.cleanOff)
       std::printf("  pix fallback %s: clean=%u freed=%u wmStopped=%u warnings=%u why=%s\n", k.name, failed.cleanOff, failed.bufferFreed,
                   failed.wmStopped, failed.offWarnings, failed.why ? failed.why : "-");
@@ -4807,7 +4741,6 @@ static void testPixFallback()
   }
   // A cancel in the middle of a pixel-path stream, and one before its first frame: clean both times, and a restart works.
   L3Rig r;
-  r.ops.reserveDma();
   r.b.scene[1] = 3;
   for (const int step : {int(kStepL3Clocks), int(kStepL3Wm), int(kStepL3Csid), int(kStepL3Phy), 0}) {
     r.ops.cancelStep = step;
@@ -4817,7 +4750,7 @@ static void testPixFallback()
     r.ops.steps.clear();
     const StreamResult res = r.run(Sensor::front, pixOptions());
     for (auto &v : r.b.violations) std::printf("  violation (cancel %d): %s\n", step, v.c_str());
-    CHECK(res.cleanOff && (res.bufferFreed || (step && step < kStepL3Memory)) && !r.ops.dmaReserve.busy() && r.b.violations.empty() &&
+    CHECK(res.cleanOff && (res.bufferFreed || (step && step < kStepL3Memory)) && r.b.allocs == r.b.frees && r.b.violations.empty() &&
           !r.b.pixWmEnabled());
     CHECK(step ? r.ops.pixFrames == 0 : (res.ok && r.ops.pixFrames == 4));
     if (!res.cleanOff)
@@ -4954,7 +4887,6 @@ static const IrqCase kIrqCases[] = {
 };
 static StreamResult irqRun(L3Rig &r, const IrqCase &k, unsigned frames)
 {
-  if (!r.ops.dmaReserve.ready()) r.ops.reserveDma();
   r.b.scene[0] = r.b.scene[1] = 20;
   r.ops.expectMissing = true;   // (the tests that lose none say so)
   r.ops.liveLimit = frames;
@@ -4967,7 +4899,7 @@ static StreamResult irqRun(L3Rig &r, const IrqCase &k, unsigned frames)
 }
 static bool irqClean(const L3Rig &r, const StreamResult &res)
 {
-  return res.cleanOff && res.bufferFreed && !r.b.wmEnabled() && !r.b.pixWmEnabled() && !r.ops.dmaReserve.busy();
+  return res.cleanOff && res.bufferFreed && !r.b.wmEnabled() && !r.b.pixWmEnabled() && r.b.allocs == r.b.frees;
 }
 // Runs `at` once, when the stream has delivered `frame` frames.
 static void atFrame(L3Rig &r, unsigned frame, std::function<void()> at)
@@ -5066,14 +4998,13 @@ static void testIrqStall()
     CHECK(irqRun(r, k, 3).ok);
     // A guard changed while no frame came is found at the stall, before anything is restarted.
     L3Rig bad;
-    bad.ops.reserveDma();
     atFrame(bad, 10, [&] {
       bad.b.sensorMute = true;
       std::fill(bad.b.mem.end() - 65536, bad.b.mem.end(), uint8_t(0x19));
       std::fill(bad.b.mem.begin() + (8 << 20) - 65536, bad.b.mem.begin() + (8 << 20), uint8_t(0x19));
     });
     const StreamResult hurt = irqRun(bad, k, 20);
-    CHECK(!hurt.ok && hurt.failure == StreamFailure::guard && hurt.restarts == 0 && !hurt.bufferFreed && bad.ops.dmaReserve.busy());
+    CHECK(!hurt.ok && hurt.failure == StreamFailure::guard && hurt.restarts == 0 && !hurt.bufferFreed && bad.b.allocs == bad.b.frees + 1);
   }
 }
 
@@ -5169,7 +5100,7 @@ int main(int argc, char **argv)
   T(testL3Diagnostics), T(testExposureLoop), T(testAeHighlightBoundary), T(testAeV2Highlights), T(testAeV2Damping),
   T(testAeV2Bounds), T(testAeV2Stream), T(testLiveShutterGrid), T(testLiveHighlightMeter), T(testExposureSwitchReset),
   T(testLiveExposureSteps), T(testFocusSweep), T(testLiveFocus), T(testFocusFailSoft), T(testFocusGuards), T(testIsp),
-  T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testReservedLiveDma),
+  T(testLiveStream), T(testBoundedLiveStream), T(testCameraSmmuFaultModeReadback), T(testStreamDmaLifetime),
   T(testLiveReleaseTimeout), T(testLiveDmaFence), T(testPixRingGeometry), T(testPixDirectRing), T(testPixRingCopyFallback),
   T(testAntiBanding), T(testLiveControlFailure), T(testMainsReplay), T(testMeterInvalidation), T(testPllStandbyReopen), T(testPixStream), T(testPixAf), T(testPixCaf), T(testPixNotApplied), T(testPixFallback), T(testFaststart), T(testPlan), T(testIrqFrames),
     T(testIrqLost), T(testIrqStall), T(testIrqDead), T(testIrqTeardown), T(testIrqErrors), T(testIrqLateLoop),

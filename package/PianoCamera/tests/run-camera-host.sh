@@ -33,10 +33,14 @@ build_suite() {
 # camera_host, the longest, runs in four parts (each test is in exactly one: --part I/N).
 run_suite() {
   local -a arguments=()
+  if [[ $1 == dma_lifetime_host ]]; then   # the kext's own allocation functions, extracted
+    python3 package/PianoCamera/tests/dma_lifetime_host.py "$build_dir"
+    return
+  fi
   [[ $1 != *:* ]] || arguments=(--part "${1#*:}/4")
   PIANO_CAMERA_MANIFEST=data/camera/MANIFEST "$build_dir/${1%%:*}" ${arguments[@]+"${arguments[@]}"}
 }
-suites=() runs=()
+suites=() runs=(dma_lifetime_host)
 for source in package/PianoCamera/tests/*_host.cpp; do
   name=$(basename "$source" .cpp)
   suites+=("$name")
