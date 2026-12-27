@@ -452,12 +452,14 @@ static void reasons()
 static void scheduledSignal()
 {
     auto* commands = work();
+    auto* queue = [NAMDirectQueue new];     // it tells the scheduled handlers
+    commands.queue = queue;
     auto* event = [NAMDirectSharedEvent new];
     event.device = device;
     [(id)commands encodeSignalEventScheduled:event value:7];
     check(!event.signaledValue, "nothing is signaled before the buffer is scheduled");
     [commands markScheduled];
-    dispatch_sync(gDirectDeviceState->callbacks, ^{});
+    dispatch_sync([queue scheduledQueue], ^{});
     check(event.signaledValue == 7, "scheduled, the event reads %llu", event.signaledValue);
     check(commands.status == MTLCommandBufferStatusScheduled && !commands.error, "and the buffer has not completed");
 }
