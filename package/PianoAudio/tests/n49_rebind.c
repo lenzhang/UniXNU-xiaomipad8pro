@@ -5,7 +5,7 @@
 
 static AudioLink link;
 static AudioInbox inbox;
-static unsigned stage, probes;
+static unsigned stage, probes, input_first;
 static int spf(void *ctx, const uint8_t *data, uint32_t length)
 {
     (void)ctx;
@@ -47,6 +47,7 @@ static void duplex(uint32_t t)
         memset(w.vote_on, 0, sizeof w.vote_on);
         memset(w.slot_busy, 0, sizeof w.slot_busy);
         w.cap_until_us = w.play_until_us = w.now_us;
+        if (input_first) device(0, 1);
         live.ops.send = spf;
         w.o.dsp_up = 1;
         const uint32_t up = audio_channel_state(down, 1);
@@ -57,6 +58,9 @@ static void duplex(uint32_t t)
         live.ops.send = dsp_send;
         w.wake = 1;
         ++stage;
+    } else if (stage == 2 && input_first && t >= 1900 && !w.out_running) {
+        CHECK(sh.capturing && live.amps->configured == AUDIO_AMPS_ALL && !any_powered());
+        device(1, 1);
     } else if (stage == 2 && t >= 2600) {
         CHECK(live.unmuted && sh.capturing && live.mic_starts == 2 && live.spk_starts == 2);
         CHECK(live.pump.returned > 20 && live.cap.returned > 20 && live.amps->configured == AUDIO_AMPS_ALL);
@@ -68,7 +72,10 @@ int main(void)
 {
     preset_bytes = sfsm_build(preset, sizeof preset, 0);
     const struct Scenario sc = {10, 160, 6, 600, 3000, AudioPortsUbuntu, 0, duplex};
-    run(&sc);
-    CHECK(stage == 3 && !w.violations && !w.map_spk && !w.map_mic);
+    for (input_first = 0; input_first <= 1; ++input_first) {
+        stage = probes = 0;
+        run(&sc);
+        CHECK(stage == 3 && !w.violations && !w.map_spk && !w.map_mic);
+    }
     printf("rebind: PASS (%u checks)\n", checks);
 }

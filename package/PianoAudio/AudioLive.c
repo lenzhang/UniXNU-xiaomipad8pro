@@ -1067,7 +1067,8 @@ static void amp_note(AudioLive *l)
  * starting: a speaker start waits for them. Returns 1 when one was made (its caller comes back at once for the next). */
 static int amp_recover_allowed(const AudioLive *l)
 {
-    return l->spk_state == LiveDown && path_idle(l->mic_state) && (!mic_wanted(l->sh) || (load(&l->sh->want_out) && l->amp_epoch_pending)) && !plan_busy(&l->hplan) && !l->hold_mask &&
+    return l->spk_state == LiveDown && path_idle(l->mic_state) && (!mic_wanted(l->sh) || l->amp_epoch_pending) &&
+           !plan_busy(&l->hplan) && !l->hold_mask &&
            !l->sleeping && !l->held && !l->aborting && !l->off && !l->sleep_failed && !l->amp_transition.phase;
 }
 
@@ -3170,7 +3171,7 @@ uint32_t audio_live_tick(AudioLive *l, const AdgObservation *o, uint32_t now_ms)
     l->was_held = l->held;
     /* Re-establish the reset group before a returning capture acquires
      * clocks. The per-slot probe sleeps and cannot run alongside capture. */
-    if (out && l->amp_epoch_pending && mic_wanted(l->sh) &&
+    if (l->amp_epoch_pending && mic_wanted(l->sh) &&
         l->spk_state == LiveDown && l->mic_state == LiveDown && amp_recover_tick(l, 1)) return 1;
     if (l->ops.late) audio_board_refresh(l, mic_wanted(l->sh));
     int hold_retry = 0;

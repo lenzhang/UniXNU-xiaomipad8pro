@@ -70,7 +70,13 @@ struct PianoAudioDevice {
 
 static PianoAudioDevice dev;
 static PianoAudioIoClient client;
-static void start() { dev.outputReady(*dev.outputEpoch, 10000); }
+static void start()
+{
+    dev.outputReady(*dev.outputEpoch, 10000);
+    // A loss after ready but before the StartIO waiter runs belongs to
+    // the running session. It must not undo an already delivered answer.
+    dev.outputStopped(*dev.outputEpoch);
+}
 extern "C" void bind_test_device(PianoOutputSink *sink, const uint32_t *epoch)
 {
     dev.outputEpoch = epoch;
