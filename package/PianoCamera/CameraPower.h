@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+// Write verification (pins, branches, RCG, MCLK PLL): Snapdragon8Elite-Hackintosh drivers/PianoCamera/CameraPower.h (MIT).
 // PianoCamera level 2 (piano-camera=2): one sensor powered as its Linux driver powers it, its chip ID read over its bus, and the
 // sensor powered down again; then the other one. Portable over an ops class O (the kernel's in PianoCamera.cpp; the host tests'
 // board model in tests/camera_host.cpp), with:
@@ -300,6 +301,12 @@ class Session {
     }
     ++r_.writes;
     ops.wr(pa, v, what);
+    // A pin word that does not read back as written is a failed write, not a silent one.
+    for (unsigned i = 0; i < kPinCount; ++i) {
+      if (pa != tlmmCfg(kPins[i].gpio) && pa != tlmmIo(kPins[i].gpio)) continue;
+      const uint32_t mask = pa == tlmmIo(kPins[i].gpio) ? kTlmmOut : UINT32_MAX;
+      if ((ops.rd(pa) ^ v) & mask) { ++r_.offWarnings; return false; }
+    }
     return true;
   }
   bool putQuiet(uint64_t pa, uint32_t v)
@@ -400,30 +407,31 @@ class Session {
   {
     const uint32_t v = ops.rd(cbcr);
     if (!put(cbcr, v & ~kCbcrEnable, what)) return;
-    if (!poll(cbcr, kCbcrClkOff, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;   // a branch another vote keeps running
+    if (!poll(cbcr, kCbcrClkOff | kCbcrEnable, kCbcrClkOff, kBranchPollUs)) ++r_.offWarnings;   // a branch another vote keeps running
   }
   // GCC's camera branches: CLK_ENABLE set where clear; then, by Linux's rule, a hardware-gated branch (HW_CTL: the tablet's camera
   // and MCLK-controller AHB, c1 2026-11-12) counts as on without a CLK_OFF wait (it reads CLK_OFF set while idle); any other must
   // show CLK_OFF clear within 500 us.
   bool gccBranchOn(unsigned i, uint32_t off, const char *what)
   {
+    const uint32_t initial = ops.rd(kGcc + off);
+    if (branchEnabled(initial) && gccClockOn(initial)) return true;
+    if (!ops.gccLock(true)) return false;
     const uint32_t v = ops.rd(kGcc + off);
-    if (branchEnabled(v) && gccClockOn(v)) return true;
-    ops.gccLock(true);
-    const bool ok = put(kGcc + off, v | kCbcrEnable, what);
-    ops.gccLock(false);
+    const bool ok = branchEnabled(v) || put(kGcc + off, v | kCbcrEnable, what);
+    u_.gcc[i] = ok && !branchEnabled(v);
+    if (!ops.gccLock(false)) { ++r_.offWarnings; return false; }
     if (!ok) return false;
-    u_.gcc[i] = !(v & kCbcrEnable);
     if (branchHwGated(v)) return true;
     return poll(kGcc + off, kCbcrClkOff, 0, kBranchPollUs);
   }
   void gccBranchOff(unsigned i, uint32_t off, const char *what)
   {
     if (!u_.gcc[i]) return;
-    ops.gccLock(true);
-    put(kGcc + off, ops.rd(kGcc + off) & ~kCbcrEnable, what);
-    ops.gccLock(false);
-    u_.gcc[i] = false;
+    if (!ops.gccLock(true)) { ++r_.offWarnings; return; }
+    if (put(kGcc + off, ops.rd(kGcc + off) & ~kCbcrEnable, what) && !branchEnabled(ops.rd(kGcc + off)))
+      u_.gcc[i] = false;
+    if (!ops.gccLock(false) || u_.gcc[i]) ++r_.offWarnings;
   }
 
   // An RCG to a configuration (the shared-RCG way: the root forced on for the switch, then released): CFG's source/divider/mode,
@@ -442,9 +450,13 @@ class Session {
       const uint32_t old = ops.rd(base + kRcgCfg);
       ok = put(base + kRcgCfg, (old & ~kRcgCfgMask) | cfg, what);
       ok = ok && put(base, ops.rd(base) | kRcgUpdate, "RCG CMD: UPDATE");
-      ok = ok && poll(base, kRcgUpdate, 0, kRcgUpdatePolls);
+      ok = ok && poll(base, kRcgUpdate, 0, kRcgUpdatePolls) && (ops.rd(base + kRcgCfg) & kRcgCfgMask) == cfg;
+      if (ok && mnd) ok = ops.rd(base + kRcgM) == m && ops.rd(base + kRcgN) == n && ops.rd(base + kRcgD) == d;
     }
-    put(base, ops.rd(base) & ~kRcgRootEn, "RCG CMD: ROOT_EN released");
+    if (!put(base, ops.rd(base) & ~kRcgRootEn, "RCG CMD: ROOT_EN released") || (ops.rd(base) & kRcgRootEn)) {
+      ++r_.offWarnings;   // Even a root already configured for XO was forced on.
+      return false;
+    }
     return ok;
   }
 
@@ -602,7 +614,9 @@ class Session {
     put(p, ops.rd(p) & ~kPllOutctrl, "MCLK PLL0 MODE: OUTCTRL off");
     put(p + kPllRivianUserCtl, ops.rd(p + kPllRivianUserCtl) & ~7u, "MCLK PLL0 USER_CTL: outputs off");
     put(p + 4, 0, "MCLK PLL0 OPMODE: standby");
-    u_.pll = false;
+    if (ops.rd(p + kPllOpmode) || (ops.rd(p) & kPllOutctrl) || (ops.rd(p + kPllRivianUserCtl) & kPllOutputs))
+      ++r_.offWarnings;
+    else u_.pll = false;
   }
   bool mclkOn(int step)
   {
