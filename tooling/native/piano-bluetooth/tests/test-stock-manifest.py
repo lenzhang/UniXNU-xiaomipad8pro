@@ -25,6 +25,9 @@ class Stock(unittest.TestCase):
         self.assertIn(other, plan['addons'])
         self.assertFalse(hasattr(stage, 'add_bluetooth_runtime'))
         self.assertFalse((root / 'tooling/native/piano-bluetooth' / Path(job).name).exists())
+        tasks = root / 'tooling/userland/startup-jobs/tasks.h'   # the helper's own jobs, in the desktop's tree
+        if tasks.exists():
+            self.assertNotIn(old, tasks.read_text())
 
     def test_carry(self):
         with tempfile.TemporaryDirectory() as tmp:

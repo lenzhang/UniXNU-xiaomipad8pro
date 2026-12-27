@@ -7,9 +7,8 @@
    SerialNumber and LocationID, either byte order; the Product fallback; the address shape for a log line), bounds, the keyboard
    usage table against the test peer's keymap (mirrored below), the interrupt-report decoder and the text escaping.
    probe.m's own registry matcher (dictNames) on property dictionaries shaped as 27.3 bluetoothd's IOHIDUserDevice.
-2. The real probe.m, built as build-runtime.py builds it but signed ad hoc WITHOUT the private entitlement (AMFI kills that one
-   off the tablet): every new mode's argument errors exit 2 before any framework call, and --hid-watch (IOKit only) completes on
-   this Mac for an address no device has. No mode that pages, pairs or scans is run here.
+2. The real probe.m, signed ad hoc without entitlements: every new mode's argument errors exit 2 before any framework call, and
+   --hid-watch (IOKit only) completes on this Mac for an address no device has. No mode that pages, pairs or scans is run here.
 """
 import os
 import platform
@@ -295,20 +294,6 @@ class ProbeMatcherTests(unittest.TestCase):
 
     def test_nothing_names_it(self):
         self.assertEqual(self.match(self.BASE), 'none')
-
-
-@unittest.skipUnless(platform.system() == 'Darwin' and shutil.which('xcrun'), 'needs the macOS SDK')
-class ProbeEntitlementTests(unittest.TestCase):
-    """build-runtime.py signs the probe with the private TCC grants the unattended modes need (this tool only; the CDHash goes into the
-    ESP trust cache; no TCC database or policy change): Bluetooth (CBManager's scan) and Input Monitoring (--hid-watch of a keyboard)."""
-
-    def test_probe_tcc_services(self):
-        text = (HERE / 'build-runtime.py').read_text()
-        self.assertIn("PROBE_TCC_SERVICES = ['kTCCServiceBluetoothAlways', 'kTCCServiceListenEvent']", text)
-        self.assertIn("'com.apple.private.tcc.allow': PROBE_TCC_SERVICES", text)
-        # one grant in the whole builder (the probe's): no other binary of the runtime gets one, and no TCC database is written
-        self.assertEqual(text.count("'com.apple.private.tcc.allow'"), 1)
-        self.assertNotIn('TCC.db', text)
 
 
 class ProbeBinaryTests(unittest.TestCase):

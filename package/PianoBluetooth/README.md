@@ -30,7 +30,8 @@ measure idle wakeups, since `wakeups/s` reflects the last completed counting win
 - `piano-bt=5`: the level-4 controller at fixed 3.2 Mbit/s, IBS disabled, followed by a persistent byte-stream worker and
   `/dev/cu.BLTH` (root:wheel 0600, one open). The daemon's termios/IOSSIOSPEED calls record line settings; the worker owns the
   actual hardware configuration. RX backpressure retains bytes and leaves the hardware FIFO untouched when full. The controller worker registers
-  the radio and releases the stack resource after the initial climb succeeds. It owns firmware and cold restart.
+  the radio and releases the stack resource when the initial climb has ended, also after a failure: the daemon's open then starts
+  the next climb. It owns firmware and cold restart.
   The daemon's POSIX H4 close retires the session and completes after the radio is parked. A later open
   runs the full bring-up, including the baud change, rampatch and board NVM. Publishes `bluetooth` with OSData transport
   properties (encoding 3) and the same valid address written to HCI,
@@ -54,12 +55,13 @@ batched tablet test list with its expected lines: `docs/drivers/bluetooth.md`.
 | `QbtTty.c`, `qbt_transport.h` | BSD POSIX H4 frontend from UniXNU QcaBluetooth; see `NOTICE.md` |
 | `Address.h` | private-address validation and the domain-separated stable local fallback for level 5 |
 | `BtFirmware.c`, `BtFirmware.h` | `bluetooth_a`/`_b` through NativeUfs's partition reader and PianoPower's FatVolume.c, read only |
-| `StockH4.h` | The single worker owns a full H4 write, passes standard commands through the existing coexistence and voice filters and returns real scan status. WBS requires a reported codec and a live link. Unsupported vendor requests return Unknown HCI Command. |
+| `StockH4.h` | the endpoint the installed bluetoothd and BlueTool talk to: whole host frames, the replies a Mac's controller gives (version, settings, erroneous data reporting), Apple's scan and wide-band commands as standard ones with the controller's status, random addresses set before they are used, the LE event mask without what the chip does not have; other vendor commands get Unknown HCI Command |
 | `HciH4.h` | portable: H4 encoding and the incremental decoder (IBS bytes between packets, resynchronisation, bounded packets), and the check of the raw stream for a failed controller |
 | `QcaCodec.h` | portable: the QCA vendor commands and replies, file names, the NVM tag patcher, the download plan, the controller set-up sequence (steps 400..412) over callbacks |
 | `tests/bt_host.cpp` | host tests: the survey against register models, the plans, the RCG table, H4, the codec, the set-up against a simulated controller with faults |
 | `tests/bt_bringup_host.cpp` | host tests: levels 2..4 whole against a board model (GCC, TLMM, SE6 as a GENI UART, BT_EN over SPMI, the rails through the real shared helper) wired to the simulated controller, with faults at every level, sleep and wake, Wi-Fi first; the RSC transaction |
 | `tests/bt_nvm_uart_unit_host.cpp` | host tests: Bluetooth power toggles and H4 lifecycle with the controller and board models, including an active connection, sleep while off and Wi-Fi rail ownership |
+| `tests/stock_h4_host.cpp`, `tests/tty_host.c` | host tests: the stock endpoint with invented packets split at every byte; the serial device's own read and ioctl code against a sleep, a fault and a flush |
 | `tests/QcaSim.h` | the simulated controller both host tests use |
 
 Build: `tooling/k27/build-native-piano-bluetooth.sh` (the shared helper's tests, the host tests, a store check of the survey headers,

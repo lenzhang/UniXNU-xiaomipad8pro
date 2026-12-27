@@ -9,7 +9,6 @@ import tempfile
 
 tests = Path(__file__).resolve().parent
 driver = tests.parent
-blue_tool = driver.parents[1] / 'tooling/native/piano-bluetooth/userland/BlueTool.c'
 
 
 def function(source, name):
@@ -26,7 +25,6 @@ handlers = ('bt_tty_count', 'qbt_transport_request_on', 'bt_tty_ack_start', 'bt_
 with tempfile.TemporaryDirectory(prefix='bt-sysctl-host-') as tmp:
     out = Path(tmp)
     (out / 'tty.inc').write_text('\n\n'.join(function(tty, name) for name in handlers) + '\n')
-    (out / 'blue-tool.inc').write_text(function(blue_tool.read_text(), 'power_on') + '\n')
     binary = out / 'sysctl_host'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                     '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer',

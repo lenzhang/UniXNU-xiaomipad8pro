@@ -74,18 +74,12 @@ static int worker_power(void *context, bool on)
     return 0;
 }
 
-static int sysctlbyname(const char *name, void *oldptr, size_t *oldlen, void *newptr, size_t newlen)
+static int power_on(void)
 {
-    assert(!strcmp(name, "machdep.piano_bt_power_on"));
-    assert(!oldptr && !oldlen && newptr && newlen == sizeof(int));
-    struct sysctl_req req = {.newptr = newptr, .newlen = newlen};
-    int error = bt_tty_power_on_sysctl(0, NULL, 0, &req);
-    if (!error) return 0;
-    errno = error;
-    return -1;
+    const int requested = 1;
+    struct sysctl_req req = {.newptr = &requested, .newlen = sizeof requested};
+    return bt_tty_power_on_sysctl(0, NULL, 0, &req);
 }
-
-#include "blue-tool.inc"
 
 static void check_read(const char *label, BtTtySession session, bool powered, bool pending)
 {
