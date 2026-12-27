@@ -1,0 +1,478 @@
+# SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
+# Origin: steelbrain/metal2vulkan 624bab3918de5b978e1101517abca2b4fa426565, with the Direct AIR series through 0081.
+# Piano modification: an access whose address tells its loop's turn (out[id * 16 + i], i < 16) takes no lockstep barrier.
+diff --git a/crates/metal2vulkan/src/lower/simd/lockstep.rs b/crates/metal2vulkan/src/lower/simd/lockstep.rs
+--- a/crates/metal2vulkan/src/lower/simd/lockstep.rs
++++ b/crates/metal2vulkan/src/lower/simd/lockstep.rs
+@@ -32,6 +32,10 @@
+ //!   array whose earlier steps are all multiples of its size, and its bounds keep the offset
+ //!   inside the array, two addresses meet only where their offsets into it do, whatever the
+ //!   earlier indices are (so they need not be uniform, nor settled across iterations);
++//! - one instruction on two turns of the only loop holding it, whose address tells the turn: its
++//!   index is a counter of that loop below a power of two, plus multiples of that power, plus
++//!   values the simdgroup shares (`out[id * 16 + i]` for `i < 16`), so equal addresses mean equal
++//!   turns, whatever `id` is;
+ //! - two extended indices of one GEP shape where one is a sum `u + t` that does not wrap, `u`
+ //!   uniform in the simdgroup, and the other runs only under a branch that tested it below `u`
+ //!   (a tree reduction's `if (t < h) a[t] += a[t + h]`), unsigned for zero-extended indices and
+@@ -387,6 +391,18 @@
+                 {
+                     return false;
+                 }
++            }
++        }
++        // One instruction on two turns of a loop whose turn its address tells touches two places,
++        // whichever threads they are; on one turn it is one dynamic instance, which lockstep
++        // leaves unordered. Every path from an instruction back to itself goes round a loop
++        // that holds it, so with one such loop the turns differ.
++        if let (Some(t), Some(s), true, true) = (fa.turn, a.size, cross, a.at == b.at) {
++            let only = self.loops.innermost(a.block).is_some_and(|l| {
++                self.loops.header(l) == t.header && self.loops.parent(l).is_none()
++            });
++            if only && s <= t.stride {
++                return false;
+             }
+         }
+         if let (Some(ra), Some(rb), Some(sa), Some(sb)) = (&fa.row, &fb.row, a.size, b.size) {
+diff --git a/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs b/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
+--- a/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
++++ b/crates/metal2vulkan/src/lower/simd/lockstep/facts.rs
+@@ -165,6 +165,8 @@
+     /// The blocks computing the values the anchor's group is made of (its base and the indices
+     /// before its core).
+     pub group_homes: Vec<BlockId>,
++    /// The loop whose turn the address tells ([`Turn`]).
++    pub turn: Option<Turn>,
+     /// When the anchor's core is a sum `x + y` that does not wrap: the operands it is at least
+     /// in its group's order, with their blocks.
+     pub sum: Vec<(Value, Option<BlockId>)>,
+@@ -174,6 +176,19 @@
+     /// The equalities that leave one thread of a simdgroup at most to run the access
+     /// ([`Lone`]): the conditions of the branch edges that dominate its block.
+     pub lone: Vec<Lone>,
++}
++
++/// The address names the turn of a loop: in the loop headed by `header`, two accesses of this
++/// address and at most `stride` bytes, from any two threads of a simdgroup, touch one byte only
++/// where both threads are on the same turn. The address steps by `stride` bytes per unit of an
++/// index that is, modulo a power of two `P`, a counter of the loop below `P` (which starts alike
++/// in every thread and takes a value once) plus one value every thread and turn share
++/// (`out[id * 16 + i]`, `i < 16`): equal indices are equal counters, whatever the thread's part
++/// is and wherever it wraps.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) struct Turn {
++    pub header: BlockId,
++    pub stride: u64,
+ }
+ 
+ /// A fact `x == c` wherever an access runs, where `x` differs between any two threads of a
+@@ -751,7 +766,9 @@
+             }
+         }
+         let Guards { below, lone } = self.guards(access.block, m)?;
++        let turn = self.turn(ptr, m)?;
+         Ok(Addr {
++            turn,
+             roots: self.roots(ptr, m)?,
+             span: self.span(ptr, m)?,
+             anchor,
+@@ -1209,8 +1226,241 @@
+             spread,
+             homes,
+         }))
++    }
++
++    /// The [`Turn`] of `ptr`: a GEP (under constant steps, which move every thread's address
++    /// alike) whose base and other indices are one value in every thread and on every turn, and
++    /// whose last non-constant index is a sum of one loop counter, scaled by a power of two at
++    /// most, terms that are multiples of a power of two above every value it takes, and terms
++    /// that are one value in every thread and on every turn.
++    fn turn(&self, ptr: Value, m: &mut Meter) -> Result<Option<Turn>, Error> {
++        let konst = |k: Value| match k {
++            Value::Const(c) => const_int(self.e, c),
++            _ => None,
++        };
++        let mut v = ptr;
++        for _ in 0..MAX_CHAIN {
++            m.tick(1)?;
++            let (src_ty, base, indices) = match self.kind(v) {
++                Some(InstKind::Cast {
++                    op: CastOp::Bitcast,
++                    v: base,
++                }) => {
++                    v = *base;
++                    continue;
++                }
++                Some(InstKind::Gep {
++                    src_ty,
++                    base,
++                    indices,
++                    ..
++                }) => (*src_ty, *base, indices),
++                _ => return Ok(None),
++            };
++            let Some(at) = indices.iter().rposition(|&k| konst(k).is_none()) else {
++                v = base;
++                continue;
++            };
++            let (Some(&index), Some(bits), Some(stride)) = (
++                indices.get(at),
++                self.index_bits(v),
++                self.stride_at(src_ty, indices, at),
++            ) else {
++                return Ok(None);
++            };
++            // Distinct indices are at least `stride` bytes apart: from a narrower width the
++            // products stay below half the address space, and in the address width a power of
++            // two's multiples keep their distance where they wrap.
++            let mut y = index;
++            if let Some(InstKind::Cast {
++                op: CastOp::ZExt | CastOp::SExt,
++                v: x,
++            }) = self.kind(y)
++            {
++                y = *x;
++            }
++            let Some(w) = self.width(y).filter(|w| (2..=64).contains(w)) else {
++                return Ok(None);
++            };
++            let keeps = if w < bits {
++                w <= 32 && bits == 64 && stride < 1 << 30
++            } else {
++                w == bits && stride.is_power_of_two() && stride < 1 << 16
++            };
++            if stride == 0 || !keeps {
++                return Ok(None);
++            }
++            let mut fixed: Vec<Value> = vec![base];
++            fixed.extend(indices.get(..at).unwrap_or(&[]).iter().copied());
++            // The sum's terms: the counter, multiples of a power of two, and shared values.
++            let mut terms: Vec<Value> = vec![y];
++            let mut counter: Option<(BlockId, u64)> = None;
++            let mut zeros = 64u32;
++            let mut left = MAX_CHAIN;
++            m.charge(crate::budget::vec_bytes(&fixed) + crate::budget::vec_bytes(&terms))?;
++            while let Some(t) = terms.pop() {
++                m.tick(1)?;
++                left = match left.checked_sub(1) {
++                    Some(n) => n,
++                    None => return Ok(None),
++                };
++                if konst(t).is_some() {
++                    continue;
++                }
++                if let Some(InstKind::BinOp {
++                    op, flags, a, b, ..
++                }) = self.kind(t)
++                {
++                    if *op == BinOp::Add
++                        || (*op == BinOp::Or && flags.contains(IntFlags::DISJOINT))
++                    {
++                        terms.extend([*a, *b]);
++                        continue;
++                    }
++                }
++                if let Some(found) = self.turn_counter(t, m)? {
++                    if counter.replace(found).is_some() {
++                        return Ok(None);
++                    }
++                } else if self.uniform(t) {
++                    fixed.push(t);
++                } else {
++                    zeros = zeros.min(self.low_zeros(t, 0, m)?);
++                }
++            }
++            let Some((header, top)) = counter else {
++                return Ok(None);
++            };
++            // Every value of the counter's term lies below the power of two, inside the width.
++            let p = 64 - top.leading_zeros();
++            if p > zeros || p >= w {
++                return Ok(None);
++            }
++            // The shared values are computed before the loop is entered.
++            let shared = fixed.iter().all(|&x| {
++                self.uniform(x)
++                    && self
++                        .home_of(x)
++                        .is_none_or(|h| self.e.dom.strictly_dominates(h, header))
++            });
++            return Ok(shared.then_some(Turn { header, stride }));
++        }
++        Ok(None)
++    }
++
++    /// `t` as a loop counter ([`AddrFacts::counter`]), extended without its sign or scaled by a
++    /// power of two: its loop's header and the largest value of `t`. The counter starts from a
++    /// constant, steps without wrapping, and `t` does not wrap either.
++    fn turn_counter(&self, t: Value, m: &mut Meter) -> Result<Option<(BlockId, u64)>, Error> {
++        let mut v = t;
++        let mut shift = 0u32;
++        for _ in 0..MAX_CHAIN {
++            m.tick(1)?;
++            let Some(w) = self.width(v).filter(|w| (2..=64).contains(w)) else {
++                return Ok(None);
++            };
++            match self.kind(v) {
++                Some(InstKind::Cast {
++                    op: CastOp::ZExt,
++                    v: x,
++                }) => v = *x,
++                Some(InstKind::BinOp {
++                    op: op @ (BinOp::Shl | BinOp::Mul),
++                    a,
++                    b: Value::Const(c),
++                    ..
++                }) => {
++                    let Some(k) = const_int(self.e, *c).and_then(|k| u64::try_from(k).ok()) else {
++                        return Ok(None);
++                    };
++                    let by = match op {
++                        BinOp::Shl => u32::try_from(k).ok(),
++                        _ => k.is_power_of_two().then(|| k.trailing_zeros()),
++                    };
++                    let Some(by) = by.filter(|&by| by < 32 && shift + by < 32) else {
++                        return Ok(None);
++                    };
++                    // The scaled value stays in this width.
++                    let Some((_, hi)) = self.range(*a, 0, m)? else {
++                        return Ok(None);
++                    };
++                    if hi >= 1u64 << (w - 1).saturating_sub(by).min(62) {
++                        return Ok(None);
++                    }
++                    shift += by;
++                    v = *a;
++                }
++                Some(InstKind::Phi { incoming, .. }) => {
++                    let Some(k) = self.counter(v, incoming, w, 0, m)? else {
++                        return Ok(None);
++                    };
++                    let steps_up = k
++                        .hi
++                        .checked_add(k.step)
++                        .is_some_and(|x| x <= u64::MAX >> (64 - w));
++                    if k.once || !steps_up || !matches!(k.start, Value::Const(_)) {
++                        return Ok(None);
++                    }
++                    return Ok(self
++                        .home_of(v)
++                        .zip(k.hi.checked_mul(1 << shift).filter(|&hi| hi < 1 << 62)));
++                }
++                _ => return Ok(None),
++            }
++        }
++        Ok(None)
+     }
+ 
++    /// How many of the low bits of `v` are zero in every thread (64 for zero).
++    fn low_zeros(&self, v: Value, depth: u32, m: &mut Meter) -> Result<u32, Error> {
++        if depth >= 8 {
++            return Ok(0);
++        }
++        m.tick(1)?;
++        if let Value::Const(c) = v {
++            return Ok(const_int(self.e, c).map_or(0, |k| (k as u64).trailing_zeros()));
++        }
++        Ok(match self.kind(v) {
++            Some(InstKind::Cast {
++                op: CastOp::ZExt | CastOp::SExt,
++                v: x,
++            }) => {
++                // All of a zero's bits, and no more than the narrower width shows.
++                let w = self.width(*x).unwrap_or(0);
++                self.low_zeros(*x, depth + 1, m)?.min(w)
++            }
++            Some(InstKind::Cast {
++                op: CastOp::Trunc,
++                v: x,
++            }) => self.low_zeros(*x, depth + 1, m)?,
++            Some(InstKind::BinOp { op, a, b, .. }) => match op {
++                BinOp::Shl => match b {
++                    Value::Const(c) => {
++                        let by = const_int(self.e, *c)
++                            .and_then(|k| u32::try_from(k).ok())
++                            .filter(|&k| k < 64);
++                        match by {
++                            Some(k) => (self.low_zeros(*a, depth + 1, m)? + k).min(64),
++                            None => 0,
++                        }
++                    }
++                    _ => self.low_zeros(*a, depth + 1, m)?,
++                },
++                BinOp::Mul => (self.low_zeros(*a, depth + 1, m)?
++                    + self.low_zeros(*b, depth + 1, m)?)
++                .min(64),
++                BinOp::And => self
++                    .low_zeros(*a, depth + 1, m)?
++                    .max(self.low_zeros(*b, depth + 1, m)?),
++                BinOp::Add | BinOp::Sub | BinOp::Or => self
++                    .low_zeros(*a, depth + 1, m)?
++                    .min(self.low_zeros(*b, depth + 1, m)?),
++                _ => 0,
++            },
++            _ => 0,
++        })
++    }
++
+     /// The bytes index `at` of a GEP over `src_ty` with `indices` steps by: the source type's
+     /// size for the first index, an array or vector element's for a later one.
+     fn stride_at(&self, src_ty: TypeId, indices: &[Value], at: usize) -> Option<u64> {
+diff --git a/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs b/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
+--- a/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
++++ b/crates/metal2vulkan/src/tests/engine_simd_lockstep.rs
+@@ -920,10 +920,111 @@
+   %5 = load i32, ptr addrspace(1) %4, align 4
+   %6 = add i32 %5, 1
+   store i32 %6, ptr addrspace(1) %4, align 4
++  ret void
++}
++"#;
++
++/// Each thread stores the turn `i` of its loop at `out[t * 4 + i]`, `i < 4` (with `t` the
++/// thread's index modulo 8, so four threads share each word): whichever thread it is, one word is
++/// one turn's, so no store meets another turn's.
++const DEVICE_TURN: &str = r#"
++define void @device_turn(ptr addrspace(1) %0, i32 %1, i32 %sg) #0 {
++  %q = and i32 %1, 7
++  %b = shl i32 %q, 2
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %2 ], [ %n, %loop ]
++  %x = add i32 %i, %b
++  %z = zext i32 %x to i64
++  %p = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %z
++  store i32 %i, ptr addrspace(1) %p, align 4
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 4
++  br i1 %c, label %done, label %loop
++
++done:
++  ret void
++}
++"#;
++
++/// [`DEVICE_TURN`] with `i < 5`: the last turn of thread `t` stores to the first word of thread
++/// `t + 1`, after that thread's own store there.
++const DEVICE_TURN_OVER: &str = r#"
++define void @device_turn_over(ptr addrspace(1) %0, i32 %1, i32 %sg) #0 {
++  %q = and i32 %1, 3
++  %b = shl i32 %q, 2
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %2 ], [ %n, %loop ]
++  %x = add i32 %i, %b
++  %z = zext i32 %x to i64
++  %p = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %z
++  store i32 %i, ptr addrspace(1) %p, align 4
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 5
++  br i1 %c, label %done, label %loop
++
++done:
+   ret void
+ }
+ "#;
+ 
++/// [`DEVICE_TURN`] at `out[t * 2 + i]`: words two threads store to on different turns.
++const DEVICE_TURN_START: &str = r#"
++define void @device_turn_start(ptr addrspace(1) %0, i32 %1, i32 %sg) #0 {
++  %q = and i32 %1, 7
++  %b = shl i32 %q, 1
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %2 ], [ %n, %loop ]
++  %x = add i32 %i, %b
++  %z = zext i32 %x to i64
++  %p = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %z
++  store i32 %i, ptr addrspace(1) %p, align 4
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 4
++  br i1 %c, label %done, label %loop
++
++done:
++  ret void
++}
++"#;
++
++/// [`DEVICE_TURN`] inside another loop, which stores `j` over each word again: the inner turn does
++/// not tell the outer one.
++const DEVICE_TURN_NEST: &str = r#"
++define void @device_turn_nest(ptr addrspace(1) %0, i32 %1, i32 %sg) #0 {
++  %q = and i32 %1, 7
++  %b = shl i32 %q, 2
++  br label %outer
++
++outer:
++  %j = phi i32 [ 0, %2 ], [ %m, %next ]
++  br label %loop
++
++loop:
++  %i = phi i32 [ 0, %outer ], [ %n, %loop ]
++  %x = add i32 %i, %b
++  %z = zext i32 %x to i64
++  %p = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %z
++  store i32 %j, ptr addrspace(1) %p, align 4
++  %n = add nuw nsw i32 %i, 1
++  %c = icmp eq i32 %n, 4
++  br i1 %c, label %next, label %loop
++
++next:
++  %m = add nuw nsw i32 %j, 1
++  %d = icmp eq i32 %m, 3
++  br i1 %d, label %done, label %outer
++
++done:
++  ret void
++}
++"#;
++
+ /// `arms` through device memory, the shape Apple's front end gives the M3 probe's `arm` kernel: the
+ /// odd lanes store to their own word of `out` in one arm of a branch, and the even lanes read their
+ /// odd neighbour's word in the other and keep it in another object (the probe's second buffer; here
+@@ -1705,6 +1806,42 @@
+     };
+     assert_eq!(uses(&plan, "barrier.lockstep.simdgroup"), 1);
+     assert_eq!(plan.simd.1, Tier::Direct);
++}
++
++/// A store whose address tells its loop's turn takes no barrier, whatever the thread's part of the
++/// index is, and a store that meets another turn's keeps it: a counter past the thread's own words,
++/// threads whose words overlap, and an outer loop the address does not tell.
++#[test]
++fn a_store_whose_address_tells_the_turn_takes_no_barrier() {
++    for profile_name in ["lavapipe", "moltenvk-m3", "vk12-floor"] {
++        let barriers = |name: &str, body: &str, expect: &dyn Fn(u32) -> u32| {
++            let plan = check(name, body, profile_name, 32, &CHUNKED, expect)?;
++            Some(LOCKSTEP_NAMES.iter().map(|n| uses(&plan, n)).sum::<u32>())
++        };
++        let Some(n) = barriers("device_turn", DEVICE_TURN, &|w| w % 4) else {
++            return;
++        };
++        assert_eq!(n, 0, "device_turn on {profile_name}");
++        // The turn that stores last wins, as in lockstep.
++        let over = |w: u32| match w {
++            4 | 8 | 12 | 16 => 4,
++            0..16 => w % 4,
++            _ => 0,
++        };
++        let half = |w: u32| match w {
++            0 | 1 => w,
++            2..18 => 2 + w % 2,
++            _ => 0,
++        };
++        for (name, body, expect) in [
++            ("device_turn_over", DEVICE_TURN_OVER, &over as &dyn Fn(u32) -> u32),
++            ("device_turn_start", DEVICE_TURN_START, &half),
++            ("device_turn_nest", DEVICE_TURN_NEST, &|_| 2),
++        ] {
++            let n = barriers(name, body, expect).expect("assembled");
++            assert!(n >= 1, "{name} on {profile_name}: no lockstep barrier");
++        }
++    }
+ }
+ 
+ /// Each thread's own device word takes no barrier.
