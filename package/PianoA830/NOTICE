@@ -37,3 +37,7 @@ cache-class index from yzddmr6/onepluspad-2pro-macos 980a235, using the
 MIT NativeAdrenoVm.h and NativeAdrenoVm.cpp in drivers/soc/gpu/PianoA830/
 adreno830 at e96b233. Piano uses sparse radix buckets and also tracks the
 unique display owner. The non-paged VM keeps its original owner index.
+
+The memory budget, the retired-fence page, the deferred unmap, the null page and the render server's window are adapted from
+yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos). NOTICE.gpu-memory-1227.md lists the full commits,
+paths, licences and adaptations.

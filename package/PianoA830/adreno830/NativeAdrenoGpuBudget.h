@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* The rule and the figures are those of the OnePlus Pad 2 Pro port's Adreno driver (NOTICE.md, the GPU memory budget). */
+/* The rule and the figures are those of the OnePlus Pad 2 Pro port's Adreno driver (../NOTICE.gpu-memory-1227.md). */
 #ifndef NATIVE_ADRENO_GPU_BUDGET_H
 #define NATIVE_ADRENO_GPU_BUDGET_H
 #include <stddef.h>

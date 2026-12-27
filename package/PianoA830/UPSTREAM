@@ -183,6 +183,11 @@ Adreno830 (github.com/Shad0w23333/Adreno830; local unixnu-research/Adreno830), m
   NativeAdrenoBoard.cpp (host-only), tests/ and scripts/ (host tools). The source lists are those of scripts/build-adreno830.py.
   NativeAdrenoABI.h preserves the v2 wire layout. The optional GPU-private tier adds a Query flag and a value for
   BoAlloc's existing contiguous field.
+  2026-12-27, GPU memory under many windows, after https://github.com/yzddmr6/onepluspad-2pro-macos (MIT; the full commits, paths and
+    adaptations are in NOTICE.gpu-memory-1227.md): the read-only page of completed fences (NativeAdrenoABI.h, A830Fence, A830Irq), an unmap
+    while the SMMU sleeps leaves the TLB to the next job (NativeAdrenoVm settle), the null page, the render server's 63.5 GiB window and
+    objects up to a window's size (NativeAdrenoPlaces.h), the memory budget (NativeAdrenoGpuBudget.h, new), the render server's flag in
+    DeviceInfo. The GPU userland ABI stays v6. Tests: test_gpuvm (new), test_a830fence, test_a830smmu, test_places, test_userclient.
 
 ArmSmmu4K (github.com/UniXNU/ArmSmmu4K), 3ba92451bd44bb742d11758fbfcd3a446ecad685, MIT (kits/ArmSmmu4K/LICENSE, sha256
 7a730b868c1ff986cdfc210a7b140ab4e0a31bf7db1d15db901427973efaa70f). The revision Adreno830 1a13210 was built and tested against
