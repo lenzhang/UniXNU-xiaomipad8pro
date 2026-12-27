@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Included by cursor_hold_fixture.h with the real queue, admission and
+// completion methods. The simulated worker cannot choose a completion ID.
+static Job takeBatch(NativeGopDisplay &d)
+{
+  Job work{};
+  assert(!d.state.draining && takeJob(d.fSlot, d.fBusy, &work));
+  d.state.accounting.work.begin();
+  return work;
+}
+
+static void finishBatch(NativeGopDisplay &d, uint64_t stamp, bool latched = true)
+{
+  assert(d.fBusy.serial);
+  finishJob(d.fBusy, &d.fDoneSerial, d.fWaitSerial);
+  d.state.flight.finish(d.fDoneSerial, {latched, stamp, stamp, 0});
+  d.state.accounting.work.finish(latched);
+}
+
+static void joined()
+{
+  Scene s;
+  auto &d = s.d;
+  IOSurface third{3200, 2136};
+  IOSurface *desktop[] = {&s.nextBase, &third, &s.scanout};
+  uint32_t id = UINT32_MAX - 2;
+  const auto next = [&] { if (!++id) ++id; return id; };
+  for (unsigned frame = 0; frame < 720; ++frame) {
+    now = {1000 + 8333ull * frame, 1000 + 8333ull * frame};
+    auto base = s.base(next());
+    base.surface[0] = desktop[frame % 3];
+    auto first = s.move(next(), 1400);
+    auto last = s.move(next(), frame & 1 ? 1597 : 1610);
+    d.submit(base, false);
+    d.submit(first, true);
+    d.submit(last, true);
+    const auto wakes = d.lock.wakes;
+    d.drainSwaps_gated(0);
+    assert(!d.queue && !d.current && d.state.flight.count == 3 && d.lock.wakes == wakes + 1);
+    const auto job = takeBatch(d);
+    assert(job.kind == Job::kFull && job.base == base.surface[0] && job.overlay == &s.glyph);
+    assert(job.x1 == last.destination[3].x && job.fenced);
+    assert(!d.completeInFlight());
+    d.state.noteVblank(frame + 1, now.absolute);
+    for (auto target : {last.id, first.id, base.id}) {
+      using namespace gopswap;
+      for (unsigned flags : {0u, 1u, 2u, 8u, 9u, 0x40u}) {
+        assert(d.state.evaluate(target, flags | kSwapWaitNonBlocking, 0, 0, true).verdict == WaitVerdict::NonBlockingBusy);
+        assert(d.state.evaluate(target, flags, 5, 0, true, true).verdict == WaitVerdict::TimedOut);
+      }
+    }
+    finishBatch(d, now.absolute + 8333);
+    assert(d.completeInFlight() && !d.fPipe.pending && !d.state.outstandingCount);
+    assert(d.completed[frame * 3] == last.id && d.completed[frame * 3 + 1] == first.id && d.completed.back() == base.id);
+  }
+  assert(d.completed.size() == 2160 && d.dropped.empty());
+}
+
+static void heldAndLate()
+{
+  Scene s;
+  auto &d = s.d;
+  now = {1000, 1000};
+  const auto hold = s.take();
+  auto base = s.base(10), move = s.move(11);
+  d.submit(base, false);
+  d.submit(move, true);
+  assert(d.drainSwaps_gated(0).waitingForHold && d.queue == &base);
+  assert(takeBatch(d).onlyCursorPosition());
+  ++d.state.flight.readers;
+  ++d.state.flight.readers;
+  finishBatch(d, 100);
+  s.end(hold);
+  d.drainSwaps_gated(0);
+  const auto job = takeBatch(d);
+  assert(job.kind == Job::kFull && job.fence == d.producerFence);
+  finishBatch(d, 200);
+  assert(!d.completeInFlight());
+  --d.state.flight.readers;
+  assert(!d.completeInFlight() && d.completed.empty());
+  --d.state.flight.readers;
+  assert(d.completeInFlight() && d.completed == std::vector<uint32_t>({11, 10}));
+  assert(d.stamps == std::vector<uint64_t>({100, 200}));
+
+  auto late = s.move(12, 250);
+  d.submit(late, true);
+  d.drainSwaps_gated(0);
+  takeBatch(d);
+  assert(!d.completeInFlight() && d.state.isOutstanding(12));
+  finishBatch(d, 0, false);
+  assert(d.completeInFlight() && d.dropped == std::vector<uint32_t>{12} && d.completed.size() == 2);
+
+  IOMFBSwapIORequest batch[17];
+  for (unsigned i = 0; i < 17; ++i) {
+    batch[i] = s.move(20 + i, 1510 + i);
+    d.submit(batch[i], true);
+  }
+  d.drainSwaps_gated(0);
+  assert(d.state.flight.full() && d.queue == &batch[0]);
+  takeBatch(d);
+  finishBatch(d, 300);
+  assert(d.completeInFlight() && d.completed.size() == 18);
+  d.drainSwaps_gated(0);
+  assert(!d.queue && d.state.flight.empty() && d.completed.size() == 19);
+
+  auto stop = s.base(40);
+  d.submit(stop, false);
+  d.drainSwaps_gated(0);
+  d.discardInFlight();
+  assert(d.state.flight.empty() && d.dropped.back() == 40);
+}
+
+static void orderedCases()
+{
+  for (unsigned test = 0; test < 9; ++test) {
+    Scene s;
+    IOSurface otherGlyph{64, 64};
+    now = {1000, 1000};
+    const auto hold = s.take();
+    auto swap = s.move(1);
+    switch (test) {
+    case 0: swap.surface[3] = &otherGlyph; break;
+    case 1: ++s.glyph.seed; break;
+    case 2: s.d.fModeActive = true; break;
+    case 3: s.d.fPowerPublishedOn = false; break;
+    case 4:
+      s.d.fExternal = true;
+      s.d.fFlipMode = false;
+      s.d.fMaxLayers = 1;
+      s.d.fPipe.layers.surface[1] = s.d.fPipe.layers.surface[3] = nullptr;
+      swap = s.base(1);
+      break;
+    case 5: swap.destination[3].x = -8; break;
+    case 6: swap.surface[3] = nullptr; break;
+    case 7:
+      s.d.fSlot.busy = s.d.fPipe.forcedRefreshJob(&s.d.fSlot.job);
+      assert(s.d.fSlot.busy);
+      break;
+    case 8: s.glyph.extents = {{0, 0, 24, 24}}; break;
+    }
+    now = {2000, 2000};
+    s.d.submit(swap, test != 4);
+    assert(s.d.drainSwaps_gated(0).waitingForHold && s.d.state.flight.empty() && !s.d.state.hold.cursorBypasses);
+    // Continuous time advanced in sleep while the awake-time guard did not.
+    if (test == 3)
+      now = {5002000, 2100};
+    if (test == 2 || test == 3) {
+      s.d.state.cursorHoldImage = {};
+      s.d.fModeActive = false;
+      s.d.fPowerPublishedOn = true;
+      assert(s.d.drainSwaps_gated(0).waitingForHold);
+    }
+    s.end(hold);
+    assert(!s.d.drainSwaps_gated(0).waitingForHold);
+    auto work = takeBatch(s.d);
+    assert(work.fenced && !work.cursorPositionOnly && work.fence == s.d.producerFence);
+    assert(!s.d.state.hold.cursorBypasses && s.d.state.hold.deferredSwaps == 1);
+    finishBatch(s.d, 300);
+    assert(s.d.completeInFlight());
+  }
+}
+
+int main()
+{
+  joined();
+  heldAndLate();
+  orderedCases();
+  std::puts("N41: 720 joined triple-buffer frames, wrap, priority, two readers, miss, full ring, shutdown, nine hold cases");
+}

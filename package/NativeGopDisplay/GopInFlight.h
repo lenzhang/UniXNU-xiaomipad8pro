@@ -3,7 +3,6 @@
 // Origin: yzddmr6/onepluspad-2pro-macos drivers/soc/display/NativeGopDisplay/GopCompose.h
 #pragma once
 #include <stdint.h>
-#include "GopFlipTrace.h"
 
 namespace gopcompose {
 
@@ -11,7 +10,7 @@ namespace gopcompose {
 // can finish several batches before the work loop runs, especially during
 // capture. Keep the outcome and stamps of the covering job on each entry.
 // The gate owns request pointers. fCopyLock serializes results and readers.
-template <typename Swap, unsigned N = 16>
+template <typename Swap, typename Trace = uint32_t, unsigned N = 16>
 struct InFlight {
   struct Result {
     bool shown;
@@ -22,7 +21,7 @@ struct InFlight {
     uint32_t id;
     uint64_t serial, start;
     bool cursor;
-    fliptrace::JobInfo info;
+    Trace info;
     Result result;
     bool ready;
   };
@@ -37,12 +36,12 @@ struct InFlight {
   bool mustWait(uint64_t serial, uint64_t done) const { return count || readers || serial > done; }
 
   void push(Swap *swap, uint32_t id, uint64_t serial, uint64_t start, bool cursor,
-            const fliptrace::JobInfo &info, uint64_t done)
+            const Trace &info, uint64_t done)
   {
     if (serial < lastSerial()) serial = lastSerial();
     // No new drawing (e.g. a stale priority move) still follows older work.
     const bool ready = serial <= done;
-    const Result result = ready && count ? last().result : Result{true, 0, 0, fliptrace::kNoEntry};
+    const Result result = ready && count ? last().result : Result{true, 0, 0, ~uint64_t(0)};
     entry[(first + count++) % N] = {swap, id, serial, start, cursor, info, result, ready};
   }
 
