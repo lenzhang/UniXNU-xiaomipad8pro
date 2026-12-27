@@ -4,7 +4,8 @@
 #include <cassert>
 #include <string>
 #include "tex/VideoFormats.hpp"
-#include "tex/DirectTextureIO.hpp"
+#include "tex/FormatCaps.hpp"
+#include "rop/DirectClear.hpp"
 
 @interface Answers : NSObject
 @end
@@ -45,6 +46,23 @@ int main()
         const auto y = video_codec(Format::ycbcr10_420_2p_packed);
         assert(!answers("supportsYCBCRPackedFormats12") && !answers("supportsYCBCRFormats12"));
         assert(y && y->ten_bit && y->elements(0, 7) == 3 && y->elements(1, 7) == 3 && y->rows(1, 5) == 3);
+        // P012 is a pair of 16-bit carrier views. Odd widths round only the chroma plane.
+        const auto luma = planeProjection('P012', 0, Aspect::all);
+        const auto uv = planeProjection('P012', 1, Aspect::all);
+        assert(luma && uv && luma->physical == Format::r16_unorm && uv->physical == Format::rg16_unorm);
+        const auto chroma = TextureLayout::create({.format = uv->physical, .width = 4, .height = 3,
+                                                   .linear_import = LinearImport{256, 512, 'P012', 1}});
+        const auto encoding = chroma.encoding();
+        assert(encoding.width(7) == 4 && encoding.height(5) == 3 && chroma.logical_end() == 1040);
+        assert(encoding.valid_bits == 12 && encoding.lsb == 4);
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < 4096; ++i) {
+            const auto word = piano::a830::rop::pack_unorm(double(i) / 4095, encoding.valid_bits) << encoding.lsb;
+            assert(word == i * 16);
+            sum += word;
+        }
+        assert(sum == 134184960);
+        printf("P012 sum=%llu ", (unsigned long long)sum);
         printf("families=%ld/6002 Metal4=%d legacy=2 UBWC=%llu packed10=3/3/3\n",
                long(yes), four, (unsigned long long)plane.flag_bytes);
     }
