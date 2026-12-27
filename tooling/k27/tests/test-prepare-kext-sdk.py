@@ -37,6 +37,8 @@ class KextSDK(unittest.TestCase):
         write(self.repo / '.gitignore', '/out/\n')
         for name in ('k27_tree.py', 'k27-tree.sh', 'k27-sdk-env.sh', 'build-native-kext.py', 'prepare-kext-sdk.py'):
             shutil.copyfile(HERE / name, self.tools / name)
+        (self.tools.parent / 'pipeline').mkdir()
+        shutil.copyfile(HERE.parent / 'pipeline/ccache.py', self.tools.parent / 'pipeline/ccache.py')
         write(self.tools.parent / 'kernel/xnu.json', '{"tag":"synthetic"}')
         self.tree = self.root / 'configured tree'
         self.sdk = self.repo / 'out' / NAME
