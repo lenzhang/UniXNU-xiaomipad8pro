@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <fcntl.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/param.h>
@@ -34,6 +35,23 @@ struct uio {
     uint8_t *to;
     size_t left;
 };
+#if !defined(__APPLE__) || (defined(_POSIX_C_SOURCE) && !defined(_DARWIN_C_SOURCE))
+typedef int64_t user_ssize_t;
+typedef unsigned long u_long;
+typedef char *caddr_t;
+#endif
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef FREAD
+#define FREAD 0x00000001
+#endif
+#ifndef FWRITE
+#define FWRITE 0x00000002
+#endif
 static user_ssize_t uio_resid(struct uio *uio) { return (user_ssize_t)uio->left; }
 static int uiomove(const char *from, int n, struct uio *uio)
 {
