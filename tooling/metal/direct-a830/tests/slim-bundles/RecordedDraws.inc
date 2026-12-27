@@ -305,7 +305,7 @@ void recorded_tiles(std::span<const uint8_t> library)
     auto reached = std::make_shared<IndirectResources>();
     reached->buffers.push_back({records});
     encoder.fragment().indirect = reached;
-    encoder.draw({.primitive = vfd::PrimitiveType::Points, .vertex_count = 64, .instance_count = 1});
+    encoder.draw({.primitive = vfd::PrimitiveType::Point, .vertex_count = 64, .instance_count = 1});
     const auto reachable = std::make_shared<const std::vector<BufferView>>(
         std::vector<BufferView>{{numbers}, {values}, {narrow}, {wide}});
     for (size_t i = 0; i < 64; ++i) {
